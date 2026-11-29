@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# LumiCraft 门禁：格式、静态检查、测试与仓库洁净度。
+#
+# 用法：
+#   ./scripts/check.sh            全量
+#   ./scripts/check.sh --staged   仅暂存内容（pre-commit）
+#   ./scripts/check.sh --hygiene  仅洁净度
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+MODE="${1:-all}"
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+file_size() {
+  # macOS 与 Linux 的 stat 参数不同
+  if stat -f%z "$1" >/dev/null 2>&1; then
+    stat -f%z "$1"
+  else
+    stat -c%s "$1"
+  fi
+}
+
+hygiene() {
+  local list
+  if [ "$MODE" = "--staged" ]; then
+    list=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null || true)
+  else
+    list=$(git ls-files 2>/dev/null || find . -type f -not -path './.git/*' -not -path './target/*')
+  fi
+
+  [ -n "$list" ] || return 0
+
+  local bad=0
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -f "$f" ] || continue
+    case "$f" in
+      *.DS_Store|*/.DS_Store)
+        printf '  .DS_Store 不得入库: %s\n' "$f" >&2
+        bad=1
+        continue
+        ;;
+    esac
+    local size
+    size=$(file_size "$f")
+    if [ "$size" -gt 10485760 ]; then
+      if ! grep -q "^$f[[:space:]]" .git-hygiene-allowlist 2>/dev/null; then
+        printf '  超过 10MB 且未登记豁免: %s (%s bytes)\n' "$f" "$size" >&2
+        bad=1
+      fi
+    fi
+  done <<EOF
+$list
+EOF
+  [ "$bad" -eq 0 ] || fail "仓库洁净度检查未通过"
+  echo "hygiene: ok"
+}
+
+case "$MODE" in
+  --hygiene)
+    hygiene
+    ;;
+  --staged)
+    hygiene
+    cargo fmt --all -- --check || fail "cargo fmt"
+    echo "fmt: ok"
+    ;;
+  all)
+    hygiene
+    cargo fmt --all -- --check || fail "cargo fmt"
+    cargo clippy --workspace --all-targets -- -D warnings || fail "cargo clippy"
+    cargo test --workspace || fail "cargo test"
+    echo "all gates: ok"
+    ;;
+  *)
+    echo "unknown mode: $MODE" >&2
+    exit 2
+    ;;
+esac

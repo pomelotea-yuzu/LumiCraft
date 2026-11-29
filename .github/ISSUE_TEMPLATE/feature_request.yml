@@ -1,0 +1,25 @@
+name: Feature request
+description: 提出功能建议
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+  - type: dropdown
+    id: area
+    attributes:
+      label: 领域
+      options:
+        - 引擎/算法
+        - 参数与预设
+        - 界面
+        - MCP/自动化
+        - 导出/批处理
+        - 工程/流程

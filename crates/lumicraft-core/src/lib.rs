@@ -1,0 +1,20 @@
+//! LumiCraft 引擎核心。
+//!
+//! 设计不变量：
+//! 1. 参数只存归一化值，滑杆值域与内部单位分离；
+//! 2. op 列表是唯一事实来源，预览与导出跑同一份 op；
+//! 3. mask 与像素处理解耦；
+//! 4. 后端可替换，CPU 是基准与降级路径。
+
+pub mod backend;
+pub mod op;
+pub mod param;
+pub mod pipeline;
+
+pub use backend::{Backend, EngineError, Frame};
+pub use op::{BlendMode, EdgeMode, HslRange, Op};
+pub use param::{Domain, ParamKey, ParamSet, ParamSpec, ParamType, ParamValue};
+pub use pipeline::{Effect, Pipeline, RenderCtx};
+
+/// 引擎语义版本：参数迁移与工程兼容都以它为准。
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

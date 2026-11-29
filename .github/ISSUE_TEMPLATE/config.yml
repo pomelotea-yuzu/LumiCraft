@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全问题
+    url: https://github.com/lumicraft/lumicraft/security/policy
+    about: 请勿在公开 issue 披露可利用细节

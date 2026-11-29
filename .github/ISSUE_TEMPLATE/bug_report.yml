@@ -1,0 +1,27 @@
+name: Bug report
+description: 报告缺陷
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 现象
+      description: 实际结果与期望结果
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 提交号或引擎版本
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境
+      description: 系统、芯片、Rust 版本

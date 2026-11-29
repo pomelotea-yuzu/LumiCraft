@@ -1,0 +1,41 @@
+# LumiCraft · 入库排除清单
+#
+# 口径：本文件是兜底，强制门禁是 scripts/check.sh 的洁净度检查（pre-commit 与 CI 双跑）。
+# 大文件与模型不入库：模型按哈希寻址、按需下载，仓库只保留清单与校验信息。
+
+# ── Rust 构建产物 ─────────────────────────────────────────────
+target/
+**/target/
+*.rlib
+*.rmeta
+
+# ── 依赖与包管理 ─────────────────────────────────────────────
+node_modules/
+apps/desktop/node_modules/
+pnpm-store/
+
+# ── 本机运行数据与产物 ───────────────────────────────────────
+artifacts/
+!artifacts/.gitkeep
+*.log
+*.trace
+*.png.tmp
+
+# ── 对照实验样本（内容不入库，保留说明）──────────────────────
+datasets/*
+!datasets/README.md
+
+# ── 模型与素材（不入库）──────────────────────────────────────
+models/
+*.onnx
+*.mnn
+*.mlmodelc/
+assets/models/
+
+# ── 系统与编辑器 ─────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~

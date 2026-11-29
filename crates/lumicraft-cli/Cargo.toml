@@ -1,0 +1,18 @@
+[package]
+name = "lumicraft-cli"
+description = "LumiCraft 命令行：批处理与对照实验入口"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lumicraft-core = { path = "../lumicraft-core" }
+
+[[bin]]
+name = "lumicraft"
+path = "src/main.rs"

@@ -1,0 +1,8 @@
+{
+  "app.name": "LumiCraft",
+  "exposure.exposure": "Exposure",
+  "exposure.contrast": "Contrast",
+  "skin.smooth": "Skin smoothing",
+  "blemish.spot_removal": "Blemish removal",
+  "export.start": "Export"
+}

@@ -1,0 +1,13 @@
+[package]
+name = "lumicraft-core"
+description = "LumiCraft 修图引擎：参数模型、op IR、管线与后端抽象"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
