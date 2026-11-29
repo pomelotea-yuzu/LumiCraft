@@ -27,10 +27,10 @@ See [docs/development/workflow.md](docs/development/workflow.md).
 
 ## Commit messages
 
-Use `type(scope): subject`, for example:
+Use `type(scope): subject`, with an English type/scope and a Chinese subject; for example:
 
 ```
-feat(core): add exposure effect and grade op
-fix(cpu): clamp convolution radius
-docs(roadmap): mark M0 acceptance criteria
+feat(core): 添加曝光效果与调色 op
+fix(cpu): 修正卷积半径的边界处理
+docs(roadmap): 补充 M0 验收标准
 ```

@@ -1,0 +1,45 @@
+# LumiCraft CI 质量门禁（Gitee Go 流水线）
+#
+# 与 .github/workflows/ci.yml 共用 ./scripts/check.sh，判据不重复实现。
+#
+# 状态：未在 Gitee Go 实测。首次运行后请把结论补到本文件注释，未验证不得当通过。
+#
+# 两条经验沿用：
+#   1. 步骤插件对运行时版本的支持不可靠，真正的 Rust 版本由命令自行安装并打印校验；
+#   2. Gitee Go 的 commands 逐条执行、单条失败不短路，因此门禁必须用 && 串成一条命令，
+#      由最终退出码判败，避免"前面红了整体还绿"。
+
+version: '1.0'
+name: ci-gates
+displayName: CI 质量门禁
+
+triggers:
+  push:
+    branches:
+      precise:
+        - main
+  pr:
+    branches:
+      precise:
+        - main
+
+stages:
+  - stage: gates
+    displayName: 校验门禁
+    strategy: fast
+    trigger: auto
+    steps:
+      - step: build@nodejs
+        name: check_gates
+        displayName: 'Rust 1.99.1 + 仓库门禁'
+        # 占位：本步骤只借用 Linux 运行环境，Node 版本不参与 Rust 构建
+        nodeVersion: 24.21.0
+        commands:
+          - >-
+            export RUSTUP_DIST_SERVER=https://rsproxy.cn
+            && export RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+            && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
+            | sh -s -- -y --profile minimal --default-toolchain 1.99.1 -c rustfmt -c clippy
+            && . "$HOME/.cargo/env"
+            && rustc --version && cargo --version
+            && ./scripts/check.sh

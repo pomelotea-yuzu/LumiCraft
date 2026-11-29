@@ -27,10 +27,10 @@
 
 ## 提交信息
 
-采用 `type(scope): subject`，例如：
+采用 `type(scope): 描述`，类型与作用域用英文，描述用中文；例如：
 
 ```
-feat(core): add exposure effect and grade op
-fix(cpu): clamp convolution radius
-docs(roadmap): mark M0 acceptance criteria
+feat(core): 添加曝光效果与调色 op
+fix(cpu): 修正卷积半径的边界处理
+docs(roadmap): 补充 M0 验收标准
 ```
