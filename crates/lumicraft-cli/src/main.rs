@@ -1,8 +1,8 @@
 use std::process::ExitCode;
 
 use lumicraft_core::{
-    Domain, ENGINE_VERSION, ParamKey, ParamSet, ParamValue, Pipeline, RenderCtx, backend::cpu::CpuBackend,
-    pipeline::ExposureEffect,
+    Backend, Domain, ENGINE_VERSION, ParamKey, ParamSet, ParamValue, Pipeline, RenderCtx,
+    backend::cpu::CpuBackend, pipeline::ExposureEffect,
 };
 
 fn main() -> ExitCode {
@@ -44,9 +44,20 @@ fn plan() -> ExitCode {
     println!("ops: {ops:?}");
 
     let mut backend = CpuBackend::new();
-    match pipeline.run(&mut backend, &ctx, &params, lumicraft_core::Frame::empty(64, 64)) {
+    match pipeline.run(
+        &mut backend,
+        &ctx,
+        &params,
+        lumicraft_core::Frame::empty(64, 64),
+    ) {
         Ok(frame) => {
-            println!("backend={} executed={} out={}x{}", backend.name(), backend.executed(), frame.width, frame.height);
+            println!(
+                "backend={} executed={} out={}x{}",
+                backend.name(),
+                backend.executed(),
+                frame.width,
+                frame.height
+            );
             ExitCode::SUCCESS
         }
         Err(err) => {

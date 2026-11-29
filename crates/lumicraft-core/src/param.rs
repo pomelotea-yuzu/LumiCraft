@@ -146,7 +146,9 @@ impl ParamSet {
 
     #[must_use]
     pub fn f32(&self, key: &ParamKey, fallback: f32) -> f32 {
-        self.get(key).and_then(ParamValue::as_f32).unwrap_or(fallback)
+        self.get(key)
+            .and_then(ParamValue::as_f32)
+            .unwrap_or(fallback)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &ParamValue)> {

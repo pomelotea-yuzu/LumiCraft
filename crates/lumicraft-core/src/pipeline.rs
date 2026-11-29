@@ -10,6 +10,12 @@ pub struct RenderCtx {
 /// 效果：把参数翻译成 op 列表，无状态、可单测。
 pub trait Effect: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// 生成该效果的 op。
+    ///
+    /// # Errors
+    ///
+    /// 参数缺失或非法时返回 [`EngineError`]。
     fn build_ops(&self, ctx: &RenderCtx, params: &ParamSet) -> Result<Vec<Op>, EngineError>;
 }
 
@@ -40,11 +46,11 @@ impl Pipeline {
     }
 
     /// 生成完整 op 列表；预览与导出共用。
-    pub fn build_ops(
-        &self,
-        ctx: &RenderCtx,
-        params: &ParamSet,
-    ) -> Result<Vec<Op>, EngineError> {
+    ///
+    /// # Errors
+    ///
+    /// 任一效果构建失败时返回 [`EngineError`]。
+    pub fn build_ops(&self, ctx: &RenderCtx, params: &ParamSet) -> Result<Vec<Op>, EngineError> {
         let mut ops = Vec::new();
         for step in &self.steps {
             ops.extend(step.build_ops(ctx, params)?);
@@ -53,6 +59,10 @@ impl Pipeline {
     }
 
     /// 在指定后端执行。
+    ///
+    /// # Errors
+    ///
+    /// op 构建或后端执行失败时返回 [`EngineError`]。
     pub fn run(
         &self,
         backend: &mut dyn Backend,
@@ -99,7 +109,13 @@ mod tests {
         params.set(&key, ParamValue::F32(1.5));
 
         let ops = pipeline
-            .build_ops(&RenderCtx { width: 64, height: 64 }, &params)
+            .build_ops(
+                &RenderCtx {
+                    width: 64,
+                    height: 64,
+                },
+                &params,
+            )
             .expect("build ops");
         assert_eq!(ops.len(), 1);
     }
@@ -108,9 +124,15 @@ mod tests {
     fn empty_pipeline_builds_nothing() {
         let pipeline = Pipeline::new();
         let ops = pipeline
-            .build_ops(&RenderCtx { width: 8, height: 8 }, &ParamSet::new())
+            .build_ops(
+                &RenderCtx {
+                    width: 8,
+                    height: 8,
+                },
+                &ParamSet::new(),
+            )
             .expect("build ops");
-        assert!(ops.is_empty());
+        assert_eq!(ops.len(), 0);
         assert!(pipeline.is_empty());
     }
 }

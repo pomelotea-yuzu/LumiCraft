@@ -52,5 +52,11 @@ impl std::error::Error for EngineError {}
 /// 后端：同一份 op 列表，CPU 与 GPU 两种实现。
 pub trait Backend {
     fn name(&self) -> &'static str;
+
+    /// 执行 op 列表。
+    ///
+    /// # Errors
+    ///
+    /// 当 op 未实现、输入非法或后端资源不足时返回 [`EngineError`]。
     fn run(&mut self, ops: &[Op], input: Frame) -> Result<Frame, EngineError>;
 }

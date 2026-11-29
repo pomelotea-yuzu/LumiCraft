@@ -48,7 +48,24 @@ impl core::fmt::Display for IoError {
 impl std::error::Error for IoError {}
 
 pub trait Codec {
+    /// 探测文件格式。
+    ///
+    /// # Errors
+    ///
+    /// 文件不存在或格式无法识别时返回 [`IoError`]。
     fn probe(path: &Path) -> Result<ImageFormat, IoError>;
+
+    /// 解码为帧。
+    ///
+    /// # Errors
+    ///
+    /// 文件不存在、格式不支持或数据损坏时返回 [`IoError`]。
     fn decode(path: &Path) -> Result<Frame, IoError>;
+
+    /// 编码并写出。
+    ///
+    /// # Errors
+    ///
+    /// 格式不支持或写入失败时返回 [`IoError`]。
     fn encode(frame: &Frame, format: ImageFormat, out: &Path) -> Result<(), IoError>;
 }
