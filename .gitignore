@@ -17,6 +17,7 @@ pnpm-store/
 # ── 本机运行数据与产物 ───────────────────────────────────────
 artifacts/
 !artifacts/.gitkeep
+/.workbuddy/memory/
 *.log
 *.trace
 *.png.tmp

@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1344" height="860" viewBox="0 0 1344 860" role="img" aria-labelledby="title description">
+  <title id="title">LumiCraft 单界面修图 · 界面概念稿</title>
+  <desc id="description">打开按钮和导出按钮在顶栏，大图在中间，基础滑块和预设圆盘在同一个右侧栏，底部照片条可以切换一组照片。</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Heiti SC', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; fill: #e7e9ef; font-size: 14px; }
+      .bold { font-weight: 600; } .small { font-size: 12px; } .tiny { font-size: 10px; }
+      .muted { fill: #9ca4b3; } .accent { fill: #beb9ff; } .dark { fill: #201d38; }
+      .icon { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; color: #c4c9d5; }
+      .line { stroke: #30343e; } .track { stroke: #414654; stroke-width: 3; stroke-linecap: round; }
+    </style>
+    <linearGradient id="back" x2="0.85" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#1c2230"/><stop offset="1" stop-color="#14171f"/>
+    </linearGradient>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#526e86"/><stop offset=".57" stop-color="#9aafb7"/><stop offset="1" stop-color="#e3c3a0"/>
+    </linearGradient>
+    <linearGradient id="sea" x2="0" y2="1">
+      <stop stop-color="#939e9e"/><stop offset=".48" stop-color="#5c8088"/><stop offset="1" stop-color="#385d68"/>
+    </linearGradient>
+    <linearGradient id="land" x2="0" y2="1">
+      <stop stop-color="#667267"/><stop offset="1" stop-color="#283e40"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".7" cy=".85" r=".65">
+      <stop stop-color="#f7d4ab" stop-opacity=".62"/><stop offset="1" stop-color="#ead1bb" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="dial">
+      <stop stop-color="#2b303b"/><stop offset="1" stop-color="#353449"/>
+    </radialGradient>
+    <symbol id="landscape" viewBox="0 0 900 562" preserveAspectRatio="xMidYMid slice">
+      <path fill="url(#sky)" d="M0 0h900v357H0z"/>
+      <path fill="url(#glow)" d="M0 0h900v357H0z"/>
+      <g fill="#d9dad5">
+        <path opacity=".21" d="M-12 103c81 8 133 32 199 30 41-2 60-13 115-10 62 5 100 29 178 25-78 11-149 12-204 2-82-13-158 14-288-21z"/>
+        <path opacity=".37" d="M356 192c96-5 154 16 212 11 64-6 83-18 135-15 52 1 121 11 207 0v18c-119 13-166 8-222 6-62-3-75 13-148 9-68-4-112-22-184-29z"/>
+        <path opacity=".25" d="M-5 230c97 2 143-22 205-22 42 1 88 14 137 16-73-1-97 3-143 12-79 15-128 7-199 14z"/>
+      </g>
+      <path fill="#8a9b9e" d="M0 285l62-21 42 15 59-25 52 17 39-31 57 43 49-22 37 9 53-43 27 17 33-21 34 27 23-10 37 31 54-38 23 11 27-24 32 15 24 23 52-39 26 12 43-28 24 20v130H0z"/>
+      <path fill="#6e858b" d="M0 305l47-8 63-14 31 11 45-9 47-21 42 2 62 34 38-10 26 9 59-34 34 5 54 27 39-13 54 11 45-19 41 5 62-29 37 23 74 7v56H0z"/>
+      <path fill="#546f76" d="M0 319l48-11 27-21 82-28 40 10 26 29 63 13 35-7 57 21 97-14 64 21 52-21 40 5 58-17 40 8 67-23 48 15 56-8v72H0z"/>
+      <path fill="url(#sea)" d="M0 339c164-6 338 7 482 1 94-5 200-9 254-8 68 1 139-1 164 1v229H0z"/>
+      <g fill="none" stroke-linecap="round">
+        <path d="M177 360h99m21 0h45m24 5h122m147-5h124m50 3h48m-422 21h199m-10 10h162m-474 8h146m-62 35h191m16-16h117m46-13h88m-241 65h185m-331 42h201m-83 17h120" stroke="#d8c6af" opacity=".34"/>
+        <path d="M135 376h144m16 24h82m-155 23h108m-40 34h105m190-40h78m14 9h187m-53 34h92m-441 24h141m-61 8h95m-355 35h144" stroke="#abc1c1" opacity=".54"/>
+        <path d="M118 410h125m88 19h116m-93 42h111m194-24h112m-24 40h137m-243 27h80m-319 29h118" stroke="#365760" opacity=".46" stroke-width="2"/>
+      </g>
+      <path d="M0 334l42-7 45 15 37 3 45 18 18 13 53 3 35 15-28 11-85 15-41 20-51 5-31 14H0z" fill="#38555a"/>
+      <path d="M0 403l25-11 12 6 30-22 18-3 23 9 25-1 19 16-21 16-31 16-29 4-40 20H0z" fill="#50666a"/>
+      <path d="M0 461l48-18 38 6 54-14 43 14 46 1 39 19 38 5 24 15-31 14-47 5-51 23-51 8-17 23H0z" fill="url(#land)"/>
+      <path d="M0 484l48-13 18 8 45-11 38 14 29 2 16 17-30 11-58 14-26 12-49-3-31 12z" fill="#859081" opacity=".48"/>
+      <path d="M900 454l-41-14-34 4-31 17-42 1-16 15 19 9-9 12-27 12-14 13 14 13-38 26h219z" fill="url(#land)"/>
+      <path d="M900 481l-34-6-42 13-35 2 8 11 36 3 30 14 37-5zm0 52l-48-8-48 10-25 19-37 8h158z" fill="#1f3339" opacity=".82"/>
+      <path fill="#c2c4ac" opacity=".38" d="M76 486l22-4 36 9-28 5zm111 4l35-8 42 12-27 8-39-1zm589 16l19 4 17 11-39 6-16-4zm55-39l26-12 23 12-18 6z"/>
+      <g fill="#263e3f" opacity=".9">
+        <path d="M34 502l9-38 8 38-8-5v18h-3v-18zm23-8l7-29 9 30-8-4v17h-3v-17zm-36 16l8-25 5 25-4-4v13h-2v-13z"/>
+        <path d="M838 495l9-36 8 37-7-3v16h-3v-16zm18 5l11-43 10 45-9-7v17h-3v-17zm28 3l10-45 10 45-9-7v18h-3v-18z"/>
+      </g>
+    </symbol>
+    <clipPath id="preview"><rect x="52" y="168" width="888" height="525" rx="8"/></clipPath>
+    <clipPath id="thumb"><rect width="86" height="49" rx="5"/></clipPath>
+    <g id="thumbnail" clip-path="url(#thumb)"><use xlink:href="#landscape" width="86" height="49"/></g>
+    <g id="chevron" class="icon"><path d="m1 3 4 4 4-4"/></g>
+    <g id="grid" class="icon"><rect x="1" y="1" width="5" height="5" rx="1"/><rect x="9" y="1" width="5" height="5" rx="1"/><rect x="1" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></g>
+  </defs>
+
+  <!-- Window and global controls -->
+  <rect width="1344" height="860" fill="url(#back)"/>
+  <rect x="24" y="24" width="1296" height="812" rx="16" fill="#191c23" stroke="#393e4a"/>
+  <path d="M25 40a15 15 0 0 1 15-15h1264a15 15 0 0 1 15 15v49H25z" fill="#222630"/>
+  <path class="line" d="M25 89h1294"/>
+  <g fill="#777c88"><circle cx="49" cy="56" r="5.5"/><circle cx="67" cy="56" r="5.5"/><circle cx="85" cy="56" r="5.5"/></g>
+  <text x="112" y="62" class="bold" style="font-size:18px">LumiCraft</text>
+  <rect x="221" y="39" width="100" height="34" rx="7" fill="#2b303c" stroke="#414655"/>
+  <path class="icon" d="M234 60V50h6l2 2h9v8z"/>
+  <text x="258" y="61" class="small bold">打开</text><use xlink:href="#chevron" x="298" y="51"/>
+  <text x="672" y="54" text-anchor="middle" class="bold">海边旅行</text>
+  <text x="672" y="72" text-anchor="middle" class="tiny muted">本地文件夹 · 18 张照片</text>
+  <g class="icon"><path d="M1161 50l-5 4 5 4m-5-4h8a5 5 0 0 1 0 10"/><path opacity=".38" d="m1192 50 5 4-5 4m5-4h-8a5 5 0 0 0 0 10"/></g>
+  <rect x="1211" y="39" width="88" height="34" rx="7" fill="#c1bbff"/>
+  <text x="1255" y="61" text-anchor="middle" class="dark bold">导出…</text>
+
+  <!-- Canvas controls and preview -->
+  <text x="53" y="130" class="bold">DSC_0428.ARW</text>
+  <rect x="169" y="114" width="36" height="21" rx="4" fill="#292c37"/>
+  <text x="187" y="128" text-anchor="middle" class="tiny muted">RAW</text>
+  <text x="220" y="129" class="small muted">6000 × 4000</text>
+  <rect x="654" y="108" width="94" height="31" rx="6" fill="#272b35"/>
+  <path class="icon" d="M666 117h10v13h-10zm5 0v13"/>
+  <text x="686" y="128" class="small">看原片</text>
+  <rect x="757" y="108" width="80" height="31" rx="6" fill="#272b35"/>
+  <path class="icon" d="M770 115v12h11m-7-12v8h10m-3-4v12"/>
+  <text x="792" y="128" class="small">裁剪</text>
+  <rect x="847" y="108" width="93" height="31" rx="6" fill="#272b35"/>
+  <text x="860" y="128" class="small">适合窗口</text><use xlink:href="#chevron" x="921" y="118"/>
+  <rect x="36" y="149" width="920" height="562" rx="10" fill="#11141a"/>
+  <g clip-path="url(#preview)"><use xlink:href="#landscape" x="52" y="168" width="888" height="525"/></g>
+
+  <!-- Inspector: editing and presets alongside each other -->
+  <path class="line" d="M970 90v633"/>
+  <path fill="#20242d" d="M971 90h348v632H971z"/>
+  <text x="992" y="124" class="bold" style="font-size:16px">基础调整</text>
+  <text x="1294" y="123" text-anchor="end" class="small muted">重置</text>
+  <g>
+    <text x="993" y="157" class="small">曝光</text><text x="1295" y="157" text-anchor="end" class="small muted">+0.30 EV</text>
+    <path class="track" d="M995 170h298"/><path d="M1144 170h29" stroke="#a19aee" stroke-width="3" stroke-linecap="round"/><circle cx="1173" cy="170" r="5.5" fill="#c1bbff"/>
+    <text x="993" y="196" class="small">高光</text><text x="1295" y="196" text-anchor="end" class="small muted">−24</text>
+    <path class="track" d="M995 209h298"/><path d="M1087 209h57" stroke="#a19aee" stroke-width="3" stroke-linecap="round"/><circle cx="1087" cy="209" r="5.5" fill="#c1bbff"/>
+    <text x="993" y="235" class="small">阴影</text><text x="1295" y="235" text-anchor="end" class="small muted">+18</text>
+    <path class="track" d="M995 248h298"/><path d="M1144 248h45" stroke="#a19aee" stroke-width="3" stroke-linecap="round"/><circle cx="1189" cy="248" r="5.5" fill="#c1bbff"/>
+    <text x="993" y="274" class="small">色温</text><text x="1295" y="274" text-anchor="end" class="small muted">5,600 K</text>
+    <path class="track" d="M995 287h298"/><path d="M1144 287h14" stroke="#a19aee" stroke-width="3" stroke-linecap="round"/><circle cx="1158" cy="287" r="5.5" fill="#c1bbff"/>
+  </g>
+  <text x="993" y="321" class="small muted">更多调整</text><use xlink:href="#chevron" x="1056" y="312"/>
+  <path class="line" d="M992 341h306"/>
+  <text x="993" y="371" class="bold" style="font-size:16px">预设</text>
+  <rect x="1207" y="352" width="90" height="28" rx="6" fill="#2a2f3b"/>
+  <text x="1220" y="370" class="small">切换预设</text><use xlink:href="#chevron" x="1278" y="362"/>
+  <rect x="991" y="391" width="307" height="287" rx="10" fill="#262b36" stroke="#353b49"/>
+  <text x="1009" y="418" class="bold">山野</text>
+  <text x="1280" y="417" text-anchor="end" class="small muted">当前预设</text>
+  <circle cx="1144" cy="523" r="68" fill="url(#dial)" stroke="#656182"/>
+  <circle cx="1144" cy="523" r="44" fill="none" stroke="#67627d" stroke-dasharray="2 4"/>
+  <path d="M1076 523h136m-68-68v136" stroke="#67627d"/>
+  <text x="1144" y="448" text-anchor="middle" class="small muted">清透</text>
+  <text x="1144" y="610" text-anchor="middle" class="small muted">柔和</text>
+  <text x="1050" y="527" text-anchor="middle" class="small muted">偏冷</text>
+  <text x="1238" y="527" text-anchor="middle" class="small muted">偏暖</text>
+  <path d="M1144 523l-29-26" stroke="#b4acf1" stroke-width="1.4"/>
+  <circle cx="1144" cy="523" r="4" fill="#262b36" stroke="#b4acf1"/>
+  <text x="1153" y="541" class="tiny muted">原味</text>
+  <circle cx="1115" cy="497" r="7" fill="#c1bbff" stroke="#343247" stroke-width="2"/>
+  <text x="1009" y="640" class="small">预设用量</text>
+  <text x="1280" y="640" text-anchor="end" class="small muted">70%</text>
+  <path class="track" d="M1010 654h268"/><path d="M1010 654h188" stroke="#a19aee" stroke-width="3" stroke-linecap="round"/><circle cx="1198" cy="654" r="5.5" fill="#c1bbff"/>
+  <text x="993" y="704" class="small muted">曲线 / HSL</text><text x="1100" y="704" class="small muted">局部调整</text><text x="1222" y="704" class="small muted">人像工具</text>
+
+  <!-- Filmstrip appears in folder mode only -->
+  <path d="M25 723h1294v97a15 15 0 0 1-15 15H40a15 15 0 0 1-15-15z" fill="#21252f"/>
+  <path class="line" d="M25 723h1294"/>
+  <rect x="47" y="747" width="80" height="33" rx="6" fill="#2b303c"/>
+  <use xlink:href="#grid" x="57" y="756"/><text x="81" y="769" class="small">网格</text>
+  <text x="47" y="806" class="small muted">3 / 18</text>
+  <rect x="346" y="736" width="96" height="82" rx="8" fill="#36374e" stroke="#b3a8ff"/>
+  <use xlink:href="#thumbnail" x="143" y="741"/><rect x="143" y="741" width="86" height="49" rx="5" fill="#323e69" opacity=".35"/>
+  <use xlink:href="#thumbnail" x="247" y="741"/><rect x="247" y="741" width="86" height="49" rx="5" fill="#ba9766" opacity=".28"/>
+  <use xlink:href="#thumbnail" x="351" y="741"/>
+  <use xlink:href="#thumbnail" x="455" y="741"/><rect x="455" y="741" width="86" height="49" rx="5" fill="#d8d2ad" opacity=".25"/>
+  <use xlink:href="#thumbnail" x="559" y="741"/><rect x="559" y="741" width="86" height="49" rx="5" fill="#55487c" opacity=".32"/>
+  <use xlink:href="#thumbnail" x="663" y="741"/><rect x="663" y="741" width="86" height="49" rx="5" fill="#6a7652" opacity=".23"/>
+  <g text-anchor="middle">
+    <text x="186" y="806" class="tiny muted">DSC_0422.ARW</text><text x="290" y="806" class="tiny muted">IMG_1826.HEIC</text>
+    <text x="394" y="806" class="tiny accent">DSC_0428.ARW</text><text x="498" y="806" class="tiny muted">IMG_1827.HEIC</text>
+    <text x="602" y="806" class="tiny muted">DSC_0429.ARW</text><text x="706" y="806" class="tiny muted">IMG_1831.HEIC</text>
+  </g>
+  <text x="778" y="775" class="muted" style="font-size:22px">···</text>
+  <text x="1296" y="775" text-anchor="end" class="small muted">原片不修改</text>
+</svg>
