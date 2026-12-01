@@ -8,7 +8,7 @@ TAG="${2:-$SCEN}"
 LOG="$ROOT/artifacts/tauri-editing-pipeline/logs"
 mkdir -p "$LOG"
 
-BEFORE=$(grep -c "\"event\":\"autotest-complete\",\"scen\":\"$SCEN\"" "$LOG/js-samples.jsonl" 2>/dev/null || echo 0)
+BEFORE=$(grep -c "\"event\":\"autotest-complete\",\"scen\":\"$SCEN\"" "$LOG/js-samples.jsonl" 2>/dev/null); BEFORE=${BEFORE:-0}
 pkill -f lumicraft-desktop-proto 2>/dev/null || true
 sleep 1
 
@@ -33,7 +33,7 @@ echo "app pid $APP, sampler $SAMPLER, scenario $SCEN, tag $TAG"
 
 OK=0
 for _ in $(seq 1 1800); do
-  NOW=$(grep -c "\"event\":\"autotest-complete\",\"scen\":\"$SCEN\"" "$LOG/js-samples.jsonl" 2>/dev/null || echo 0)
+  NOW=$(grep -c "\"event\":\"autotest-complete\",\"scen\":\"$SCEN\"" "$LOG/js-samples.jsonl" 2>/dev/null); NOW=${NOW:-0}
   if [ "$NOW" -gt "$BEFORE" ]; then OK=1; break; fi
   kill -0 $APP 2>/dev/null || { echo "app exited early"; break; }
   sleep 1

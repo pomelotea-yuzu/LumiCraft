@@ -678,6 +678,43 @@ async function scenarioT03() {
   await report({ event: "t03-queue", enqueued: at.enq, completed: at.done, maxDepth: at.maxQueue });
 }
 
+async function scenarioR04() {
+  const ids = state.photos.filter((p) => p.id.startsWith("nef-")).map((p) => p.id);
+  if (ids.length === 0) {
+    await report({ event: "r04-error", msg: "no nef-* photos registered (rawdev missing?)" });
+    return;
+  }
+  await setView("1080p", "B", "full100");
+  for (const id of ids) {
+    const t0 = performance.now();
+    selectPhoto(id);
+    await new Promise((res) => {
+      const watch = setInterval(() => {
+        if (sched.lastRenderedMeta && sched.lastRenderedMeta.photoId === id) {
+          clearInterval(watch);
+          res();
+        }
+      }, 5);
+      setTimeout(res, 30000);
+    });
+    const firstFrameMs = Math.round(performance.now() - t0);
+    for (let r = 1; r <= 3; r += 1) {
+      await replay(`R04-${id}-r${r}`);
+      await sleep(8000);
+    }
+    let cmp = { error: "skipped" };
+    try {
+      const out = await exportAndWaitOne(id, 0.5);
+      cmp = await invoke("compare_crop", {
+        req: { photoId: id, exposure: 0.5, x: 200, y: 150, width: 640, height: 400, exportName: out },
+      });
+    } catch (e) {
+      cmp = { error: String(e), pass: false };
+    }
+    await report({ event: "r04", photoId: id, firstFrameMs, ...cmp });
+  }
+}
+
 async function runAutoTest(scenCsv) {
   await sleep(1200);
   for (const s of scenCsv.split(",").map((x) => x.trim()).filter(Boolean)) {
@@ -694,6 +731,8 @@ async function runAutoTest(scenCsv) {
         await scenarioT02();
       } else if (s === "T03") {
         await scenarioT03();
+      } else if (s === "R04") {
+        await scenarioR04();
       } else {
         await report({ event: "autotest-scenario-error", scen: s, msg: "unknown scenario" });
       }

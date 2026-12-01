@@ -406,6 +406,62 @@ fn orient(dynamic: image::DynamicImage, path: &Path) -> image::RgbImage {
     img.into_rgb8()
 }
 
+/// R 线整链：调用本机 rawdev（CIRAWFilter 桥）把真实 NEF 显影为源图并登记。
+/// 显影 JSON 证据（decoderVersion / previewProbe / RawMetadata）写 logs/。
+fn register_raw_samples(
+    root: &Path,
+    logs: &Path,
+    fixture_dir: &Path,
+    map: &mut HashMap<String, Arc<Photo>>,
+) {
+    let dev_bin = root.join("apps/desktop/bin/rawdev");
+    if !dev_bin.exists() {
+        println!("rawdev 未构建（npm run rawdev），跳过 NEF 登记");
+        return;
+    }
+    let dir = root.join("datasets/raw-samples");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("nef")))
+        .collect();
+    files.sort();
+    for (i, nef) in files.iter().take(2).enumerate() {
+        let stem = nef
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let out = fixture_dir.join(format!("nef-{stem}.png"));
+        let probe = std::process::Command::new(&dev_bin)
+            .args([
+                "dev",
+                &nef.to_string_lossy(),
+                "--out",
+                &out.to_string_lossy(),
+                "--probe",
+            ])
+            .output();
+        match probe {
+            Ok(o) if o.status.success() => {
+                let _ = std::fs::write(logs.join(format!("nef-dev-{stem}.json")), &o.stdout);
+                if let Ok(img) = image::open(&out).map(|d| orient(d, &out)) {
+                    let id = format!("nef-{}", i + 1);
+                    println!("photo registered: {id} (NEF {stem} 经 CIRAWFilter 显影)");
+                    map.insert(id.clone(), Arc::new(Photo::new(id, out, img)));
+                }
+            }
+            Ok(o) => eprintln!(
+                "rawdev failed for {stem}: {}",
+                String::from_utf8_lossy(&o.stdout)
+            ),
+            Err(e) => eprintln!("rawdev spawn failed: {e}"),
+        }
+    }
+}
+
 fn load_photos(fixture_dir: &Path, user_dir: &Path) -> HashMap<String, Arc<Photo>> {
     let mut map = HashMap::new();
     for fixture in fixtures::ensure_fixtures(fixture_dir, user_dir) {
@@ -440,7 +496,8 @@ pub fn run() {
     for dir in [&fixture_dir, &log_dir, &export_dir] {
         let _ = std::fs::create_dir_all(dir);
     }
-    let photos = load_photos(&fixture_dir, &root.join("datasets/proto-photos"));
+    let mut photos = load_photos(&fixture_dir, &root.join("datasets/proto-photos"));
+    register_raw_samples(&root, &log_dir, &fixture_dir, &mut photos);
     if photos.is_empty() {
         eprintln!("no photos loaded; check artifacts fixtures dir");
     }

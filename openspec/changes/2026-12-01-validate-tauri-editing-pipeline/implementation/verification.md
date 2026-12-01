@@ -1,6 +1,6 @@
 # 验证报告：Tauri 编辑与 Nikon RAW 可行性试验
 
-> 状态：**T 线（画布与调度）三条用例全部实测通过，结论已出**；R 线未开始实测。逐用例状态见 §2，只记 `pass` / `fail` / `untested` / `blocked`。
+> 状态：**T 线与 R 线全部用例实测通过，结论已出（§6 / §6R）**。逐用例状态见 §2，只记 `pass` / `fail` / `untested` / `blocked`。
 
 ## 0. 环境与复跑
 
@@ -20,10 +20,10 @@
 
 | ID | 文件 | 尺寸 | 用途 | 机型 | 录制模式 |
 | --- | --- | --- | --- | --- | --- |
-| real-1 | _DSC3505.JPG | 5568×3712 | T 线普通照片 | Nikon（待登记） | JPG（相机直出） |
-| real-2 | _DSC6640.JPG | 5568×3712 | T 线普通照片 | 同上 | 同上 |
-| raw-1 | _DSC3505.NEF | 5568×3712（sips 读内嵌预览推断，待解码器报告） | R 线 | 待登记 | 待登记 |
-| raw-2 | _DSC6640.NEF | 同上 | R 线 | 待登记 | 待登记 |
+| real-1 | _DSC3505.JPG | 5568×3712 | T 线普通照片 | NIKON Z fc | JPG（相机直出） |
+| real-2 | _DSC6640.JPG | 5568×3712 | T 线普通照片 | NIKON Z fc | 同上 |
+| nef-1 | _DSC3505.NEF | 5568×3712（CIRAWFilter nativeSize） | R 线 | NIKON Z fc | NEF RAW（TIFF Compression 34713，具体压缩档未知，记未知） |
+| nef-2 | _DSC6640.NEF | 同上 | R 线 | NIKON Z fc | 同上 |
 
 自生成夹具：grid-1920×1080、landscape-6000×4000（≈24 MP）、urban-2400×1600（固定 LCG 种子）。
 
@@ -34,10 +34,10 @@
 | T01 画布/传帧 A·B（1080p + 高 DPI 视口） | **pass** | `logs/js-samples.jsonl` 12 条 `run-summary`（T01-{A,B}-{1080p,viewport}-r1..3），见 §3 |
 | T02 正常编辑（拖动/100%/切图/终态） | **pass** | 3 轮 summary + 5 图 `t02-pixel` maxErr=0 + `t02-final` settled=true，见 §4 |
 | T03 导出中编辑（含内存） | **pass** | 两轮 `T03-r1..3` summary、`t03-queue` 90/90、`mem-T03/recheck.jsonl`，见 §5 |
-| R01 样片矩阵与方向 | untested | NEF×2 已到样，字段待登记 |
-| R02 CIRAWFilter 真实显影路径 | untested | 未实施 |
-| R03 曝光/白平衡/全尺寸导出对照 | untested | 未实施 |
-| R04 NEF 整链复测 | untested | 未实施 |
+| R01 样片矩阵与方向 | **pass** | §1 矩阵已登记：NIKON Z fc，NEF Quality=RAW、Compression=34713，EXIF 方向=1，nativeSize 5568×3712 |
+| R02 真实 RAW 路径 | **pass** | `logs/nef-dev-*.json`：CIRAWFilter decoder v8（支持 7/8/9），`previewProbe` identicalToPreview=false（meanDiff 71.8 / maxDiff 110） |
+| R03 曝光/白平衡/导出对照 | **pass** | ev±1 亮度 +114/−62 且通道比稳定；3000K/7500K 反向改变 R/G、B/G；同参数重跑 maxdiff=0；导出 5568×3712 8-bit RGB PNG；原片 hash 不变 |
+| R04 NEF 整链复测 | **pass** | `R04-nef-{1,2}-r1..3`：切图源帧 11–12ms、三轮 p95=7ms、50.1 upd/s、compare_crop maxErr=0 |
 
 ## 3. T01 结果（Release，dpr=2，三轮逐轮，非最好值）
 
@@ -72,6 +72,32 @@
 ## 6. T 线结论
 
 **「现有路径可用」**：Tauri 二进制视口方案在已测 macOS 环境（Apple Silicon、release、dpr=2、1920×1080 与 2560×1080 backing）满足 T01–T03 全部门槛，保留该方案供 C03/C04 正式工作区设计使用。不据此承诺其他平台；正式引擎需解决帧缓冲池化以压低 1.7GB 高水位（试验代码阈值不作为产品基线）。
+
+## 6R. R 线结果与结论（仅 NIKON Z fc × 该 NEF 录制模式 × 本台 Mac）
+
+- **R01 样片**：见 §1 矩阵。压缩码 34713 为 Nikon 私有值，具体录制档未知按未知记录。
+- **R02 路径**：`CIRAWFilter(imageURL:)` 直接读原始 NEF（macOS 新 API，无 preview 开关，故用三重证据）：
+  1. `outputImage` 与 `previewImage` 中央 64×64 对比：meanDiff 71.8、maxDiff 110、`identicalToPreview=false`；
+  2. RAW 专属参数实测改变输出（下表）；
+  3. `properties` 读回 `{MakerNikon}.Quality=RAW`、`{TIFF}.Compression=34713`，`decoderVersion=8`（supported 7/8/9），`nativeSize=5568×3712`，EXIF 方向 1 与 `filter.orientation` 一致。
+  证据文件：`logs/nef-dev-*.json`、`artifacts/.../raw-*.png`。
+- **R03 成像验证**（取样区：中央 1/3 区块，均值 38 未截断）：
+  | 参数 | R/G | B/G | Δ亮度 |
+  | --- | --- | --- | --- |
+  | ev +1 | 0.974 | 0.953 | +114 |
+  | ev −1 | 1.004 | 1.051 | −62 |
+  | 3000K | 0.544 | 2.349 | −2 |
+  | 7500K | 1.299 | 0.570 | +9 |
+  同参数两次显影逐像素一致（256 缩样 maxdiff=0）；导出为 5568×3712 8-bit RGB PNG，渲染管线色彩空间 `kCGColorSpaceSRGB`（ImageIO 对标准 sRGB 不内嵌 ICC 标签，此为口径说明）；全部原片 SHA-256 前后一致（`logs/source-hashes.txt`）。
+- **R04 整链**（两张 NEF 显影源进同一 Tauri 原型，full100 @1920×1080）：
+  | 项 | nef-1 | nef-2 | 门槛 |
+  | --- | --- | --- | --- |
+  | 切图源帧→上屏 | 12ms | 11ms | 记录值 |
+  | 三轮回放 p95 | 7ms ×3 | 7ms ×3 | ≤100ms（T02 基线） |
+  | 有效更新率 | 50.1/s | 50.1/s | ≥24/s |
+  | 预览 vs 导出裁片 | maxErr=0 | maxErr=0 | ≤1 码值 |
+  结论：**真实 NEF 全链路可用**——显影、方向、曝光/白平衡语义、100% 细看、后台全尺寸导出与预览一致性均实测通过；100% 裁片下 RAW 源（20.7MP）p95=7ms 与普通照片同量级，进一步支持瓶颈在成像/采样而非传输的归因。
+- **边界声明**：本结论只覆盖「NIKON Z fc × 该 NEF 压缩档 × macOS 27.2 / Apple Silicon」；不推广到其他机型或录制模式，也不构成首发支持清单。冷启动显影耗时未单独量化（显影在 app 启动阶段完成，UI 首帧指标不含解码）。
 
 ## 7. 已知限制（原型阶段）
 

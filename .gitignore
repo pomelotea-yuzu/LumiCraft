@@ -44,3 +44,6 @@ Thumbs.db
 # 原型前端 vendored 依赖与 tauri 生成物
 apps/desktop/src/vendor/
 apps/desktop/src-tauri/gen/
+
+# rawdev 编译产物（由 npm run rawdev 生成）
+apps/desktop/bin/
