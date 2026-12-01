@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=1120" />
+<title>C01 · 圆盘与滑块对照原型</title>
+<link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+<header>
+  <h1>C01 · 三只圆盘 / 六只滑块（本地原型）</h1>
+  <span class="muted" id="env-line">环境采集中…</span>
+  <button id="mode-A" aria-pressed="true">模式 A（圆盘＋标识）</button>
+  <button id="mode-B" aria-pressed="false">模式 B（等高空白）</button>
+</header>
+
+<main>
+  <section id="stage">
+    <canvas id="preview" width="720" height="540"></canvas>
+    <div id="stage-note">先用本地文件选择器装载一张普通 sRGB JPEG/PNG；照片只留在内存。</div>
+  </section>
+
+  <section id="rail" aria-label="调整控件"></section>
+
+  <section class="column">
+    <div class="card">
+      <h2>实图对照任务（开发者本人）</h2>
+      <h2 id="task-title" tabindex="-1"></h2>
+      <div class="row">
+        <select id="task-select"></select>
+        <select id="photo-role">
+          <option value="light">样片代号 light</option>
+          <option value="color">样片代号 color</option>
+        </select>
+        <input type="file" id="photo-input" accept="image/jpeg,image/png" />
+      </div>
+      <div class="row" id="task-prompt"></div>
+      <div class="row">
+        <button id="reference-btn" aria-pressed="false">查看视觉参考</button>
+        <button id="confirm-coarse">确认粗调</button>
+        <button id="confirm-fine">完成精调</button>
+        <span id="stage-label" class="muted">阶段：粗调（不显示目标数值）</span>
+      </div>
+      <div class="row">
+        <button id="reset-values">恢复全零并记为新一次运行</button>
+        <span id="run-label" class="muted"></span>
+      </div>
+      <div id="stage-result"></div>
+    </div>
+
+    <div class="card">
+      <h2>机械与像素证据</h2>
+      <div class="row">
+        <button id="record-frames" aria-pressed="false">记录松手前提交帧</button>
+        <span id="frame-count" class="muted">已记录 0 帧</span>
+      </div>
+      <div class="row">
+        <button id="run-direction">六项正反区域判据</button>
+        <button id="run-parity">A/B 同图同值像素对照</button>
+        <button id="dump-layout">布局与滑块等价对照</button>
+      </div>
+      <div class="row">
+        <button id="dump-manifest">导出 run-manifest</button>
+        <button id="dump-runs">导出运行记录</button>
+      </div>
+      <div id="check-output"></div>
+    </div>
+
+    <div class="card">
+      <h2>取样区域（图像内容内像素，用于方向判据）</h2>
+      <table id="region-table"></table>
+      <div class="row"><span class="muted">角色：midtone 中间调、neutral 近中性、bright 亮区、dark 暗区、lowSat 低饱和区。</span></div>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+import {
+  DIALS, LAYOUT, PARAM_LABELS, PARAM_ORDER,
+  buildControlSpec, cancelGesture, beginGesture, cloneValues, commitGesture,
+  createEditor, dialFor,
+  invalidateDraft, isSnapshotCurrent,
+  markerOffset, moveGesture, neutralValues, resetEditor, setSlider, snapshot,
+} from './src/dials.mjs';
+import { MIXED_VECTOR, applyParams, bufferHash, compareBuffers, directionReport } from './src/render.mjs';
+import { PROTO_VERSION, TASKS, activeRun, buildManifest, commitStage, createRunRecorder, ensureRun, noteOperation, recordFrame, setStage, toText } from './src/study.mjs';
+
+const ui = {
+  rail: document.getElementById('rail'),
+  preview: document.getElementById('preview'),
+  note: document.getElementById('stage-note'),
+  env: document.getElementById('env-line'),
+  taskSelect: document.getElementById('task-select'),
+  taskPrompt: document.getElementById('task-prompt'),
+  taskTitle: document.getElementById('task-title'),
+  stageLabel: document.getElementById('stage-label'),
+  stageResult: document.getElementById('stage-result'),
+  runLabel: document.getElementById('run-label'),
+  frameCount: document.getElementById('frame-count'),
+  check: document.getElementById('check-output'),
+  regionTable: document.getElementById('region-table'),
+};
+
+const ctx = ui.preview.getContext('2d', { willReadFrequently: true });
+const scratch = document.createElement('canvas');
+scratch.width = LAYOUT.canvasWidth;
+scratch.height = LAYOUT.canvasHeight;
+scratch.hidden = true;
+const offCtx = scratch.getContext('2d', { willReadFrequently: true });
+document.body.append(scratch);
+
+const app = {
+  mode: 'A',
+  editor: createEditor(),
+  recorder: createRunRecorder(),
+  source: null,
+  sourceName: '',
+  taskId: TASKS[0].id,
+  stage: 'coarse',
+  showReference: false,
+  recordFrames: false,
+  gesture: null,
+  controls: [],
+  photoRole: document.getElementById('photo-role').value,
+  fileHash: null,
+  regions: {
+    midtone: { x: 180, y: 180, width: 160, height: 120 },
+    neutral: { x: 380, y: 180, width: 120, height: 120 },
+    bright: { x: 40, y: 40, width: 120, height: 120 },
+    dark: { x: 40, y: 380, width: 120, height: 120 },
+    lowSat: { x: 400, y: 380, width: 160, height: 120 },
+  },
+};
+
+let queued = snapshot(app.editor);
+let rafId = 0;
+
+function requestPaint() {
+  queued = snapshot(app.editor);
+  syncSliderReadouts();
+  drawDialMarkers(queued.values);
+  if (!rafId) rafId = requestAnimationFrame(paint);
+}
+
+function imageDataToBuffer(img) {
+  return { width: img.width, height: img.height, data: img.data };
+}
+
+function paint() {
+  rafId = 0;
+  if (!app.source) return;
+  if (!isSnapshotCurrent(app.editor, queued)) return;
+  const out = applyParams(app.source, queued.values);
+  ctx.putImageData(new ImageData(out.data, out.width, out.height), 0, 0);
+  drawDialMarkers(queued.values);
+  if (app.recordFrames) {
+    recordFrame(app.recorder, {
+      revision: queued.revision,
+      values: queued.values,
+      hash: bufferHash(out),
+      phase: app.gesture ? 'pre-release' : 'settled',
+    });
+    ui.frameCount.textContent = `已记录 ${app.recorder.frames.length} 帧`;
+  }
+}
+
+function drawDialMarkers(values) {
+  for (const control of app.controls) {
+    if (!control.canvas) continue;
+    const c = control.ctx;
+    const r = LAYOUT.dialDiameter / 2;
+    c.clearRect(0, 0, LAYOUT.dialDiameter, LAYOUT.dialDiameter);
+    c.strokeStyle = '#2c313a';
+    c.lineWidth = 1;
+    c.beginPath();
+    c.arc(r, r, r - 1, 0, Math.PI * 2);
+    c.stroke();
+    c.beginPath();
+    c.moveTo(r, 6); c.lineTo(r, LAYOUT.dialDiameter - 6);
+    c.moveTo(6, r); c.lineTo(LAYOUT.dialDiameter - 6, r);
+    c.stroke();
+    const offset = markerOffset(values[control.dial.horizontal], values[control.dial.vertical], r - 6);
+    c.fillStyle = '#5ac8fa';
+    c.beginPath();
+    c.arc(r + offset.x, r + offset.y, 5, 0, Math.PI * 2);
+    c.fill();
+  }
+}
+
+function renderRail() {
+  ui.rail.textContent = '';
+  app.controls = [];
+  const spec = buildControlSpec(app.mode);
+  for (const group of spec) {
+    const dial = dialFor(group.dialId);
+    const box = document.createElement('div');
+    box.className = 'group';
+    const title = document.createElement('div');
+    title.className = 'group-title';
+    title.textContent = group.label;
+    box.append(title);
+
+    const row = document.createElement('div');
+    row.className = 'dial-row';
+    if (group.dialVisible) {
+      const wrap = document.createElement('div');
+      wrap.className = 'dial-wrap';
+      const canvas = document.createElement('canvas');
+      canvas.className = 'dial';
+      canvas.width = LAYOUT.dialDiameter;
+      canvas.height = LAYOUT.dialDiameter;
+      canvas.dataset.dial = group.dialId;
+      for (const side of ['left', 'right', 'top', 'bottom']) {
+        const label = document.createElement('span');
+        label.className = `end-label ${side}`;
+        label.textContent = group.endLabels[side];
+        wrap.append(label);
+      }
+      wrap.append(canvas);
+      row.append(wrap);
+      attachDial(canvas, dial);
+      app.controls.push({ dial, canvas, ctx: canvas.getContext('2d') });
+    } else {
+      const blank = document.createElement('div');
+      blank.className = 'dial-blank';
+      row.append(blank);
+      app.controls.push({ dial, canvas: null, ctx: null });
+    }
+    box.append(row);
+
+    // 两种模式占用同一高度的轴说明槽位：B 只留空白，避免盘面标签把六只滑块往下推。
+    const captions = document.createElement('div');
+    captions.className = 'axis-captions';
+    for (const axis of ['horizontal', 'vertical']) {
+      const caption = document.createElement('div');
+      caption.className = 'axis-caption';
+      caption.textContent = group.axisLabels[axis];
+      captions.append(caption);
+    }
+    box.append(captions);
+
+    for (const slider of group.sliders) {
+      const line = document.createElement('div');
+      line.className = 'slider-row';
+      const label = document.createElement('label');
+      const name = document.createElement('span');
+      name.textContent = slider.label;
+      const value = document.createElement('span');
+      value.textContent = String(app.editor.draft[slider.param]);
+      label.append(name, value);
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = String(slider.min);
+      input.max = String(slider.max);
+      input.step = String(slider.step);
+      input.value = String(app.editor.draft[slider.param]);
+      input.dataset.param = slider.param;
+      input.setAttribute('aria-label', slider.label);
+      attachSlider(input, slider, value);
+      line.append(label, input);
+      box.append(line);
+    }
+    ui.rail.append(box);
+  }
+  drawDialMarkers(app.editor.draft);
+}
+
+function localPoint(canvas, event) {
+  const rect = canvas.getBoundingClientRect();
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
+
+function attachDial(canvas, dial) {
+  canvas.addEventListener('pointerdown', (event) => {
+    if (app.stage === 'fine') return;
+    try {
+      canvas.setPointerCapture(event.pointerId);
+    } catch {
+      /* 合成事件或指针已释放时捕获失败，不影响手势计算 */
+    }
+    const p = localPoint(canvas, event);
+    app.gesture = beginGesture(app.editor, dial.id, p.x, p.y);
+    requestPaint();
+  });
+  canvas.addEventListener('pointermove', (event) => {
+    if (!app.gesture || app.gesture.cancelled) return;
+    const p = localPoint(canvas, event);
+    moveGesture(app.editor, app.gesture, p.x, p.y);
+    requestPaint();
+  });
+  canvas.addEventListener('pointerup', (event) => {
+    const gesture = app.gesture;
+    app.gesture = null;
+    if (!gesture) return;
+    const p = localPoint(canvas, event);
+    if (commitGesture(app.editor, gesture)) {
+      noteOperation(app.recorder, { kind: 'dialDrag', values: app.editor.draft });
+    }
+    syncSliderReadouts();
+    requestPaint();
+    if (app.recordFrames) {
+      const out = applyParams(app.source, app.editor.draft);
+      recordFrame(app.recorder, { revision: app.editor.revision, values: cloneValues(app.editor.draft), hash: bufferHash(out), phase: 'final' });
+      ui.frameCount.textContent = `已记录 ${app.recorder.frames.length} 帧`;
+    }
+  });
+  canvas.addEventListener('pointercancel', () => {
+    const gesture = app.gesture;
+    app.gesture = null;
+    if (!gesture) return;
+    cancelGesture(app.editor, gesture);
+    noteOperation(app.recorder, { kind: 'pointerCancel', values: app.editor.draft });
+    syncSliderReadouts();
+    requestPaint();
+  });
+}
+
+function attachSlider(input, slider, readout) {
+  let dragging = false;
+  input.addEventListener('pointerdown', () => { dragging = true; });
+  input.addEventListener('pointerup', () => {
+    if (!dragging) return;
+    dragging = false;
+    noteOperation(app.recorder, { kind: 'sliderDrag', values: app.editor.draft });
+  });
+  input.addEventListener('input', () => {
+    setSlider(app.editor, slider.param, Number(input.value));
+    readout.textContent = String(app.editor.draft[slider.param]);
+    syncSliderReadouts();
+    requestPaint();
+  });
+  input.addEventListener('keydown', (event) => {
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    if (event.repeat) {
+      noteOperation(app.recorder, { kind: 'autoRepeat', repeat: true, values: app.editor.draft });
+    } else {
+      noteOperation(app.recorder, { kind: 'keyStep', values: app.editor.draft });
+    }
+    queueMicrotask(() => { readout.textContent = String(app.editor.draft[slider.param]); });
+  });
+}
+
+function syncSliderReadouts() {
+  for (const input of ui.rail.querySelectorAll('input[type="range"]')) {
+    input.value = String(app.editor.draft[input.dataset.param]);
+    const row = input.closest('.slider-row');
+    row.querySelector('label span:last-child').textContent = String(app.editor.draft[input.dataset.param]);
+  }
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || !app.gesture) return;
+  const gesture = app.gesture;
+  app.gesture = null;
+  cancelGesture(app.editor, gesture);
+  noteOperation(app.recorder, { kind: 'escapeCancel', values: app.editor.draft });
+  requestPaint();
+});
+
+function currentTask() {
+  return TASKS.find((task) => task.id === app.taskId);
+}
+
+function applyStage() {
+  const task = currentTask();
+  ui.stageLabel.textContent = app.stage === 'coarse'
+    ? '阶段：粗调（不显示目标数值）'
+    : '阶段：精调（显示两项目标数值，只用滑块）';
+  ui.taskPrompt.textContent = `任务提示：${task.prompt}`;
+  for (const control of app.controls) {
+    if (!control.canvas) continue;
+    control.canvas.style.opacity = app.stage === 'fine' ? '0.4' : '1';
+    control.canvas.style.pointerEvents = app.stage === 'fine' ? 'none' : 'auto';
+  }
+  ui.stageResult.textContent = '';
+}
+
+function beginRun() {
+  const task = currentTask();
+  app.stage = 'coarse';
+  app.showReference = false;
+  document.getElementById('reference-btn').setAttribute('aria-pressed', 'false');
+  resetEditor(app.editor, neutralValues());
+  ensureRun(app.recorder, { taskId: task.id, mode: app.mode, photo: app.photoRole });
+  setStage(app.recorder, 'coarse');
+  syncSliderReadouts();
+  applyStage();
+  requestPaint();
+  ui.taskTitle.textContent = `任务 ${task.id}（模式 ${app.mode}）`;
+  ui.taskTitle.focus();
+  const run = activeRun(app.recorder);
+  ui.runLabel.textContent = `第 ${run.runIndex} 次运行 · 六值起点全零 · 样片 ${app.photoRole}`;
+}
+
+function renderReference() {
+  if (!app.source) return;
+  const task = currentTask();
+  const values = { ...neutralValues(), ...task.targets };
+  const out = applyParams(app.source, values);
+  ctx.putImageData(new ImageData(out.data, out.width, out.height), 0, 0);
+  ui.note.textContent = `正在显示同一画布上的视觉参考（同图、目标六值现场渲染，不写入编辑状态）：${JSON.stringify(values)}`;
+}
+
+function renderLive() {
+  requestPaint();
+  ui.note.textContent = `正在编辑：样片 ${app.photoRole}${app.sourceName ? `（${app.sourceName}）` : ''}`;
+}
+
+document.getElementById('reference-btn').addEventListener('click', (event) => {
+  app.showReference = !app.showReference;
+  event.currentTarget.setAttribute('aria-pressed', String(app.showReference));
+  if (app.showReference) renderReference();
+  else renderLive();
+});
+
+document.getElementById('confirm-coarse').addEventListener('click', () => {
+  const result = commitStage(app.recorder, app.editor.draft);
+  app.stage = 'fine';
+  setStage(app.recorder, 'fine');
+  applyStage();
+  const task = currentTask();
+  ui.stageResult.textContent = `粗调达标：${result.pass ? '是' : '否'}（继续精调）；目标 ${JSON.stringify(task.targets)}`;
+});
+
+document.getElementById('confirm-fine').addEventListener('click', () => {
+  const result = commitStage(app.recorder, app.editor.draft);
+  const lines = Object.entries(result.perTarget).map(([key, item]) =>
+    `${PARAM_LABELS[key]} 当前 ${item.value} / 目标 ${item.target} / 偏差 ${item.deviation} ${item.within ? '达标' : '未达标'}`);
+  ui.stageResult.textContent = `精调达标：${result.pass ? '是' : '否'}；其余四项未变：${result.untouchedOk ? '是' : '否'}\n${lines.join('\n')}`;
+});
+
+document.getElementById('reset-values').addEventListener('click', beginRun);
+
+TASKS.forEach((task) => {
+  const option = document.createElement('option');
+  option.value = task.id;
+  option.textContent = task.id;
+  ui.taskSelect.append(option);
+});
+ui.taskSelect.addEventListener('change', () => { app.taskId = ui.taskSelect.value; beginRun(); });
+document.getElementById('photo-role').addEventListener('change', (event) => { app.photoRole = event.target.value; });
+
+for (const [id, button] of [['mode-A', 'A'], ['mode-B', 'B']]) {
+  document.getElementById(id).addEventListener('click', () => {
+    app.mode = button;
+    document.getElementById('mode-A').setAttribute('aria-pressed', String(button === 'A'));
+    document.getElementById('mode-B').setAttribute('aria-pressed', String(button === 'B'));
+    renderRail();
+    beginRun();
+  });
+}
+
+document.getElementById('photo-input').addEventListener('change', async (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  app.fileHash = await sha256(file);
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(LAYOUT.canvasWidth / bitmap.width, LAYOUT.canvasHeight / bitmap.height);
+  const w = Math.round(bitmap.width * scale);
+  const h = Math.round(bitmap.height * scale);
+  offCtx.fillStyle = '#000';
+  offCtx.fillRect(0, 0, LAYOUT.canvasWidth, LAYOUT.canvasHeight);
+  offCtx.drawImage(bitmap, (LAYOUT.canvasWidth - w) / 2, (LAYOUT.canvasHeight - h) / 2, w, h);
+  app.source = imageDataToBuffer(offCtx.getImageData(0, 0, LAYOUT.canvasWidth, LAYOUT.canvasHeight));
+  app.sourceName = file.name;
+  invalidateDraft(app.editor);
+  beginRun();
+  ui.note.textContent = `已装载 ${app.photoRole}：等比适配 ${w}×${h} 于 ${LAYOUT.canvasWidth}×${LAYOUT.canvasHeight}，原片与元数据不进仓库、不上传。`;
+});
+
+async function sha256(file) {
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function renderRegionTable() {
+  ui.regionTable.textContent = '';
+  const head = document.createElement('tr');
+  for (const text of ['角色', 'x', 'y', '宽', '高']) {
+    const th = document.createElement('th');
+    th.textContent = text;
+    head.append(th);
+  }
+  ui.regionTable.append(head);
+  for (const [role, region] of Object.entries(app.regions)) {
+    const tr = document.createElement('tr');
+    const name = document.createElement('td');
+    name.textContent = role;
+    tr.append(name);
+    for (const key of ['x', 'y', 'width', 'height']) {
+      const td = document.createElement('td');
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.value = String(region[key]);
+      input.addEventListener('change', () => { region[key] = Number(input.value); });
+      td.append(input);
+      tr.append(td);
+    }
+    ui.regionTable.append(tr);
+  }
+}
+
+function showTable(rows) {
+  ui.check.textContent = '';
+  const table = document.createElement('table');
+  const head = document.createElement('tr');
+  for (const key of Object.keys(rows[0] ?? {})) {
+    const th = document.createElement('th');
+    th.textContent = key;
+    head.append(th);
+  }
+  table.append(head);
+  for (const row of rows) {
+    const tr = document.createElement('tr');
+    for (const [key, value] of Object.entries(row)) {
+      const td = document.createElement('td');
+      td.textContent = typeof value === 'boolean' ? (value ? '✓' : '✗') : String(value);
+      if (typeof value === 'boolean') td.className = value ? 'ok' : 'bad';
+      tr.append(td);
+    }
+    table.append(tr);
+  }
+  ui.check.append(table);
+}
+
+document.getElementById('record-frames').addEventListener('click', (event) => {
+  app.recordFrames = !app.recordFrames;
+  event.currentTarget.setAttribute('aria-pressed', String(app.recordFrames));
+});
+
+document.getElementById('run-direction').addEventListener('click', () => {
+  if (!app.source) { ui.check.textContent = '先装载实图。'; return; }
+  const rows = directionReport(app.source, app.regions).map((row) => ({
+    参数: PARAM_LABELS[row.param],
+    方向: row.sign > 0 ? '+' : '−',
+    区域: row.region,
+    指标: row.metric,
+    基线: row.baseline,
+    调节后: row.adjusted,
+    变化: row.delta,
+    对侧变化: row.guardDelta ?? '',
+    判定: row.pass,
+  }));
+  showTable(rows);
+  download('direction-report.json', JSON.stringify({ photo: app.photoRole, hash: app.fileHash, regions: app.regions, rows: directionReport(app.source, app.regions) }, null, 2));
+});
+
+document.getElementById('run-parity').addEventListener('click', () => {
+  if (!app.source) { ui.check.textContent = '先装载实图。'; return; }
+  const cases = [
+    { name: 'zero', vector: [0, 0, 0, 0, 0, 0] },
+    { name: 'mixed', vector: MIXED_VECTOR },
+  ];
+  const rows = [];
+  const dump = [];
+  for (const item of cases) {
+    const values = Object.fromEntries(PARAM_ORDER.map((key, index) => [key, item.vector[index]]));
+    const a = renderThroughCanvas(values);
+    const b = renderThroughCanvas(values);
+    const pure = applyParams(app.source, values);
+    const ab = compareBuffers(a, b);
+    const ap = compareBuffers(a, pure);
+    rows.push({ 用例: item.name, 'A/B 尺寸一致': ab.sameSize, 'A/B 最大差': ab.maxDiff, 'A/B 哈希相同': ab.hashA === ab.hashB, '与纯函数最大差': ap.maxDiff });
+    dump.push({ case: item.name, values, hashCanvasA: ab.hashA, hashCanvasB: ab.hashB, hashPure: bufferHash(pure), ab, ap });
+  }
+  showTable(rows);
+  download('pixel-parity.json', JSON.stringify({ photo: app.photoRole, hash: app.fileHash, cases: dump }, null, 2));
+});
+
+function renderThroughCanvas(values) {
+  const out = applyParams(app.source, values);
+  offCtx.putImageData(new ImageData(out.data, out.width, out.height), 0, 0);
+  return imageDataToBuffer(offCtx.getImageData(0, 0, LAYOUT.canvasWidth, LAYOUT.canvasHeight));
+}
+
+document.getElementById('dump-layout').addEventListener('click', () => {
+  const record = layoutRecord();
+  showTable(record.sliders.map((row) => ({ 模式: row.mode, 参数: PARAM_LABELS[row.param], 标签: row.label, 最小: row.min, 最大: row.max, 步长: row.step, 宽: row.width, 命中高: row.height, 盘面渲染: row.dialRendered })));
+  download('layout-record.json', JSON.stringify(record, null, 2));
+});
+
+function layoutRecord() {
+  const railInputs = Array.from(ui.rail.querySelectorAll('input[type="range"]')).map((input) => {
+    const rect = input.getBoundingClientRect();
+    return { param: input.dataset.param, x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
+  });
+  const dialRects = Array.from(ui.rail.querySelectorAll('.dial, .dial-blank')).map((el) => {
+    const rect = el.getBoundingClientRect();
+    return { kind: el.className, x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
+  });
+  return {
+    proto: PROTO_VERSION,
+    mode: app.mode,
+    constants: LAYOUT,
+    viewport: { innerWidth: innerWidth, innerHeight: innerHeight, devicePixelRatio, fitsBaseline: innerWidth >= LAYOUT.viewportMinWidth && innerHeight >= LAYOUT.viewportMinHeight },
+    canvasRect: rectOf(ui.preview),
+    railRect: rectOf(ui.rail),
+    sliders: railInputs.map((row) => ({ ...row, ...specOf(row.param), mode: app.mode, dialRendered: app.mode === 'A' })),
+    dialRects,
+    aOnly: app.mode === 'A' ? DIALS.map((dial) => ({ dial: dial.id, axisLabels: dial.axisLabels, endLabels: dial.endLabels })) : [],
+    bPlaceholder: '等高空白，不渲染盘框、标记或轴标签',
+  };
+}
+
+function specOf(param) {
+  const group = buildControlSpec(app.mode).find((item) => item.sliders.some((slider) => slider.param === param));
+  const slider = group.sliders.find((item) => item.param === param);
+  return { label: slider.label, min: slider.min, max: slider.max, step: slider.step, width: Math.round(slider.widthPx), height: Math.round(slider.hitHeightPx) };
+}
+
+function rectOf(el) {
+  const rect = el.getBoundingClientRect();
+  return { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
+}
+
+document.getElementById('dump-manifest').addEventListener('click', () => {
+  download('run-manifest.json', JSON.stringify(buildManifest({
+    environment: environmentRecord(),
+    regions: app.regions,
+    samples: { [app.photoRole]: { hash: app.fileHash, previewSize: [LAYOUT.canvasWidth, LAYOUT.canvasHeight], sourceNameRecorded: false } },
+    proto: PROTO_VERSION,
+  }), null, 2));
+});
+
+document.getElementById('dump-runs').addEventListener('click', () => {
+  download('runs.jsonl', toText(app.recorder));
+});
+
+function environmentRecord() {
+  return {
+    proto: PROTO_VERSION,
+    userAgent: navigator.userAgent,
+    platform: navigator.platform,
+    osCPU: navigator.oscpu ?? null,
+    devicePixelRatio,
+    innerWidth,
+    innerHeight,
+    screen: { width: screen.width, height: screen.height },
+    zoom: null,
+    inputDevice: '待记录（触控板／鼠标）',
+  };
+}
+
+function download(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+ui.env.textContent = `${PROTO_VERSION} · ${navigator.platform} · ${innerWidth}×${innerHeight} @${devicePixelRatio}x`;
+renderRail();
+renderRegionTable();
+beginRun();
+ui.taskPrompt.textContent = `任务提示：${currentTask().prompt}`;
+</script>
+</body>
+</html>
