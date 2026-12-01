@@ -1,6 +1,6 @@
 # 任务 · C01 基础调色圆盘验证
 
-提案复核及授权后再实施。原型、机械验证与本人实图对照均未开始；开发者本人可独立执行全部验收，使用[验证计划](verification-plan.md)的任务、回放值和记录模板。
+提案已复核并获授权实施。原型与机械验证完成，本人实图对照未开始；开发者本人可独立执行全部验收，使用[验证计划](verification-plan.md)的任务、回放值和记录模板。逐场景状态见 [implementation/verification.md](implementation/verification.md)。
 
 ## 0. 独立审阅
 
@@ -10,8 +10,11 @@
 ## 1. 原型与机械验证
 
 - [ ] 1.1 创建 `apps/adjustment-dials-proto/`、本地静态入口与复跑说明；固定两组视口、滑块位置／行为、焦点、参数状态和实图渲染，保留布局、A 独有标识和六滑块键盘步进／长按计次检查（C01-03）。
-- [ ] 1.2 落地三只圆盘、轴标签、拖动、端点、取消和圆盘／滑块联动；逐盘回放正反单轴、斜拖、非中性偏心起点、死区／量化、拖回起点、单轴饱和及 `pointercancel` 与 `Escape` 两条取消路径（C01-01、C01-02）。
+  - 进展：原型、A/B 同规格控件、布局与标识对照按钮、README 复跑说明已就位；`layout-record.json` 等对照件待在 Mac/Safari 导出后落入 `artifacts/adjustment-dials/`。
+- [x] 1.2 落地三只圆盘、轴标签、拖动、端点、取消和圆盘／滑块联动；逐盘回放正反单轴、斜拖、非中性偏心起点、死区／量化、拖回起点、单轴饱和及 `pointercancel` 与 `Escape` 两条取消路径（C01-01、C01-02）。
+  - 证据：`node --test apps/adjustment-dials-proto/tests/*.test.mjs` 29/29 通过，见 [implementation/verification.md](implementation/verification.md) §1。
 - [ ] 1.3 固定六项正反实图区域判据，跑两组中性与混合值的同值像素对照；在实际 Mac 留 A 圆盘、A/B 滑块松手前的提交帧和最终帧，记录环境与复跑步骤（C01-03）。
+  - 进展：判据、像素对照与帧记录已在代码与合成夹具上验证通过；实图取样区域、Safari 实际缓冲与三入口松手前提交帧待本人实测。
 
 ## 2. 对照与交接
 

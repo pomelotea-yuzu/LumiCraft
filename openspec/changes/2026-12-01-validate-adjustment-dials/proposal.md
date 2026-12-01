@@ -1,6 +1,6 @@
 # C01 · 基础调色圆盘交互验证
 
-日期：2026-12-01。里程碑：M0。平台：macOS。当前为提案，未实施、未实测。
+日期：2026-12-01。里程碑：M0。平台：macOS。原型与机械回放已实施；实图区域判据与本人实机对照未实测，状态见 [implementation/verification.md](implementation/verification.md)。
 
 ## 为什么做
 

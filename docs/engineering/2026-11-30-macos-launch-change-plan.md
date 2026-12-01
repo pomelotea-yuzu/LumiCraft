@@ -6,7 +6,7 @@
 
 | Change | 要开发什么 | 独立验收与边界 |
 |---|---|---|
-| **C01 · 圆盘交互原型** [`validate-adjustment-dials`](../../openspec/changes/2026-12-01-validate-adjustment-dials/proposal.md) | 做出能拖动、能实时看照片变化的三只圆盘。每只圆盘配对应滑块，另提供仅用滑块的对照版本；验证沿轴调一项、斜拖调两项，以及圆盘和滑块的数值联动。 | 单人验收方案已复核，未实施、未实测。开发者本人用相同普通照片和任务完成两种路径，记录达标、操作与返工，不要求招募。陌生用户首次上手仍属 L02 正式验收，不是 C01 前置。不等 RAW，不做正式编辑器和全部十四项调色。 |
+| **C01 · 圆盘交互原型** [`validate-adjustment-dials`](../../openspec/changes/2026-12-01-validate-adjustment-dials/proposal.md) | 做出能拖动、能实时看照片变化的三只圆盘。每只圆盘配对应滑块，另提供仅用滑块的对照版本；验证沿轴调一项、斜拖调两项，以及圆盘和滑块的数值联动。 | 单人验收方案已复核；`apps/adjustment-dials-proto/` 原型与机械回放已完成（C01-01、C01-02 通过），实图区域判据与本人实机 A/B 对照待实测。开发者本人用相同普通照片和任务完成两种路径，记录达标、操作与返工，不要求招募。陌生用户首次上手仍属 L02 正式验收，不是 C01 前置。不等 RAW，不做正式编辑器和全部十四项调色。 |
 | **C02 · Tauri 编辑与 Mac RAW 验证** [`validate-tauri-editing-pipeline`](../../openspec/changes/archive/2026-12-01-validate-tauri-editing-pipeline/proposal.md) | T 线验证二进制视口、预览调度和后台导出；R 线验证真实 RAW 显影、曝光／白平衡与全尺寸一致性。 | 已归档，T/R 两线在已测组合通过；[结论和未验证边界](../knowledge/desktop-editing-feasibility.md)供 C03/C04 使用，不是首发支持清单。 |
 
 C01 不依赖 C02。C02 已完成，不替代 C01 的圆盘交互和本人实图对照。
