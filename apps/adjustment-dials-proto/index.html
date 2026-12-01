@@ -27,11 +27,13 @@
       <h2>实图对照任务（开发者本人）</h2>
       <h2 id="task-title" tabindex="-1"></h2>
       <div class="row">
-        <select id="task-select"></select>
-        <select id="photo-role">
-          <option value="light">样片代号 light</option>
-          <option value="color">样片代号 color</option>
-        </select>
+        <label class="field">任务 <select id="task-select"></select></label>
+        <label class="field">样片代号
+          <select id="photo-role">
+            <option value="light">light</option>
+            <option value="color">color</option>
+          </select>
+        </label>
         <input type="file" id="photo-input" accept="image/jpeg,image/png" />
       </div>
       <div class="row" id="task-prompt"></div>

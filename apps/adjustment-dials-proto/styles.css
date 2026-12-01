@@ -78,6 +78,7 @@ button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent);
 .card:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.field { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 table { border-collapse: collapse; width: 100%; font-size: 12px; margin-top: 6px; }
 th, td { border-bottom: 1px solid var(--line); padding: 2px 4px; text-align: left; }
 th { color: var(--muted); font-weight: 500; }
