@@ -63,7 +63,20 @@
       </div>
       <div class="row">
         <button id="export-all">导出全部证据（存文件）</button>
-        <span id="export-hint" class="muted">跑完再点一次，统一存五件。</span>
+        <span id="export-hint" class="muted">跑完再点一次，统一存六件。</span>
+      </div>
+      <div class="row" id="export-single-row">
+        <span class="muted">逐件下载：</span>
+        <button data-export="run-manifest.json">清单</button>
+        <button data-export="runs.jsonl">运行</button>
+        <button data-export="layout-record.A.json">布局A</button>
+        <button data-export="layout-record.B.json">布局B</button>
+        <button data-export="direction-report.json">判据</button>
+        <button data-export="pixel-parity.json">像素</button>
+      </div>
+      <div class="row">
+        <button id="export-bundle">打包成一个文件（兜底）</button>
+        <span class="muted">单次下载含全部证据；拆包见 README。</span>
       </div>
       <div id="check-output"></div>
     </div>
@@ -327,7 +340,12 @@ function attachDial(canvas, dial) {
 
 function attachSlider(input, slider, readout) {
   let dragging = false;
-  input.addEventListener('pointerdown', () => { dragging = true; });
+  input.title = '点击后用方向键 ±1';
+  input.addEventListener('pointerdown', () => {
+    input.focus({ preventScroll: true });
+    dragging = true;
+  });
+  input.addEventListener('click', () => input.focus({ preventScroll: true }));
   input.addEventListener('pointerup', () => {
     if (!dragging) return;
     dragging = false;
@@ -341,12 +359,19 @@ function attachSlider(input, slider, readout) {
   });
   input.addEventListener('keydown', (event) => {
     if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-    if (event.repeat) {
-      noteOperation(app.recorder, { kind: 'autoRepeat', repeat: true, values: app.editor.draft });
-    } else {
-      noteOperation(app.recorder, { kind: 'keyStep', values: app.editor.draft });
+    event.preventDefault();
+    const delta = event.key === 'ArrowUp' || event.key === 'ArrowRight' ? slider.step : -slider.step;
+    const changed = setSlider(app.editor, slider.param, Number(input.value) + delta);
+    if (changed) {
+      noteOperation(app.recorder, {
+        kind: event.repeat ? 'autoRepeat' : 'keyStep',
+        repeat: event.repeat,
+        values: app.editor.draft,
+      });
     }
-    queueMicrotask(() => { readout.textContent = String(app.editor.draft[slider.param]); });
+    readout.textContent = String(app.editor.draft[slider.param]);
+    syncSliderReadouts();
+    requestPaint();
   });
 }
 
@@ -631,19 +656,21 @@ document.getElementById('dump-layout').addEventListener('click', () => {
 });
 
 function layoutRecord() {
+  // 页面坐标 = 视口坐标 + 滚动，避免 A/B 两次捕获之间滚动造成假差异。
   const railInputs = Array.from(ui.rail.querySelectorAll('input[type="range"]')).map((input) => {
     const rect = input.getBoundingClientRect();
-    return { param: input.dataset.param, x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
+    return { param: input.dataset.param, x: Math.round(rect.x + scrollX), y: Math.round(rect.y + scrollY), width: Math.round(rect.width), height: Math.round(rect.height) };
   });
   const dialRects = Array.from(ui.rail.querySelectorAll('.dial, .dial-blank')).map((el) => {
     const rect = el.getBoundingClientRect();
-    return { kind: el.className, x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
+    return { kind: el.className, x: Math.round(rect.x + scrollX), y: Math.round(rect.y + scrollY), width: Math.round(rect.width), height: Math.round(rect.height) };
   });
   return {
     proto: PROTO_VERSION,
     mode: app.mode,
     constants: LAYOUT,
     viewport: { innerWidth: innerWidth, innerHeight: innerHeight, devicePixelRatio, fitsBaseline: innerWidth >= LAYOUT.viewportMinWidth && innerHeight >= LAYOUT.viewportMinHeight },
+    scroll: { x: Math.round(scrollX), y: Math.round(scrollY) },
     canvasRect: rectOf(ui.preview),
     railRect: rectOf(ui.rail),
     sliders: railInputs.map((row) => ({ ...row, ...specOf(row.param), mode: app.mode, dialRendered: app.mode === 'A' })),
@@ -661,10 +688,10 @@ function specOf(param) {
 
 function rectOf(el) {
   const rect = el.getBoundingClientRect();
-  return { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
+  return { x: Math.round(rect.x + scrollX), y: Math.round(rect.y + scrollY), width: Math.round(rect.width), height: Math.round(rect.height) };
 }
 
-document.getElementById('export-all').addEventListener('click', () => {
+function buildEvidenceFiles() {
   const files = [];
   files.push(['run-manifest.json', JSON.stringify(buildManifest({
     environment: environmentRecord(),
@@ -678,9 +705,40 @@ document.getElementById('export-all').addEventListener('click', () => {
   }
   if (app.evidence.direction) files.push(['direction-report.json', JSON.stringify(app.evidence.direction, null, 2)]);
   if (app.evidence.parity) files.push(['pixel-parity.json', JSON.stringify(app.evidence.parity, null, 2)]);
+  return files;
+}
+
+document.getElementById('export-all').addEventListener('click', () => {
+  const files = buildEvidenceFiles();
   for (const [name, text] of files) download(name, text);
   const skipped = app.evidence.direction && app.evidence.parity ? '' : '（判据或像素对照还没跑，本次只存了清单、运行记录与布局）';
-  setExportHint(`已存 ${files.length} 件：${files.map((item) => item[0]).join('、')}${skipped}`);
+  setExportHint(`已触发 ${files.length} 个下载：${files.map((item) => item[0]).join('、')}${skipped}。若 Safari 只存了部分文件，用下方逐件下载。`);
+});
+
+for (const button of document.querySelectorAll('#export-single-row button[data-export]')) {
+  button.addEventListener('click', () => {
+    const name = button.dataset.export;
+    const entry = buildEvidenceFiles().find((item) => item[0] === name);
+    if (!entry) {
+      const missing = {
+        'layout-record.A.json': '先在模式 A 看一次布局与滑块等价对照。',
+        'layout-record.B.json': '先在模式 B 看一次布局与滑块等价对照。',
+        'direction-report.json': '先跑六项正反区域判据。',
+        'pixel-parity.json': '先跑 A/B 同值像素对照。',
+      };
+      setExportHint(`${name} 还没生成：${missing[name] ?? '先完成对应检查。'}`);
+      return;
+    }
+    download(entry[0], entry[1]);
+    setExportHint(`已触发 ${entry[0]} 下载。`);
+  });
+}
+
+document.getElementById('export-bundle').addEventListener('click', () => {
+  const files = Object.fromEntries(buildEvidenceFiles());
+  const bundle = JSON.stringify({ proto: PROTO_VERSION, exportedAt: new Date().toISOString(), files }, null, 2);
+  download('c01-evidence-bundle.json', bundle);
+  setExportHint('已触发 c01-evidence-bundle.json 下载；用 tools/split-evidence.mjs 拆成六件。');
 });
 
 function environmentRecord() {
@@ -707,7 +765,10 @@ function download(name, text) {
   const link = document.createElement('a');
   link.href = url;
   link.download = name;
+  link.style.display = 'none';
+  document.body.append(link);
   link.click();
+  link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 

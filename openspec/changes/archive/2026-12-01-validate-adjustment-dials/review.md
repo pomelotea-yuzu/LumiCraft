@@ -18,7 +18,7 @@
 
 ### 2. 已定轴向 —— 通过（逐项核对）
 
-与[首发范围 §1](../../../docs/product/2026-11-30-launch-scope-and-acceptance.md#1-已确认的交互) 的圆盘表逐轴对照：
+与[首发范围 §1](../../../../docs/product/2026-11-30-launch-scope-and-acceptance.md#1-已确认的交互) 的圆盘表逐轴对照：
 
 | 圆盘 | 首发已定语义 | 本 Change 设计表 | 一致 |
 | --- | --- | --- | --- |

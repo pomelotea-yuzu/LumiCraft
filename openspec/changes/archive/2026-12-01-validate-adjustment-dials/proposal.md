@@ -4,7 +4,7 @@
 
 ## 为什么做
 
-[首发交互](../../../docs/product/2026-11-30-launch-scope-and-acceptance.md#1-已确认的交互)已定三只圆盘与对应滑块。C01 用实图检查方向映射、斜拖和精调是否正常，并记录独立开发者自己用两种方式完成相同任务时的操作与返工，为 [C05 正式基础调色](../../../docs/engineering/2026-11-30-macos-launch-change-plan.md)提供依据。C02 验证了成像链路，不代验这组交互；本 Change 不以 C02、RAW 样片或 C03/C04 产品基础为前置。
+[首发交互](../../../../docs/product/2026-11-30-launch-scope-and-acceptance.md#1-已确认的交互)已定三只圆盘与对应滑块。C01 用实图检查方向映射、斜拖和精调是否正常，并记录独立开发者自己用两种方式完成相同任务时的操作与返工，为 [C05 正式基础调色](../../../../docs/engineering/2026-11-30-macos-launch-change-plan.md)提供依据。C02 验证了成像链路，不代验这组交互；本 Change 不以 C02、RAW 样片或 C03/C04 产品基础为前置。
 
 ## 交付
 

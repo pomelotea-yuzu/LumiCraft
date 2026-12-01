@@ -11,4 +11,6 @@
 
 ## 复核后的文档同步
 
-非作者已在 [review.md](review.md) 第二轮确认单人验收版收敛，任务 0.2 已勾选。针对唯一的非阻塞观察，当前 [Change 清单的 C01 行](../../../docs/engineering/2026-11-30-macos-launch-change-plan.md)已明确已复核、未实施，并区分本人实机验收与 L02 正式验收的首次上手证据；活动索引同步为待授权实施。没有新增测试人员或改动验收条件。C01-01～05 仍全部 `untested`。
+非作者已在 [review.md](review.md) 第二轮确认单人验收版收敛，任务 0.2 已勾选。针对唯一的非阻塞观察，当前 [Change 清单的 C01 行](../../../../docs/engineering/2026-11-30-macos-launch-change-plan.md)已明确已复核、未实施，并区分本人实机验收与 L02 正式验收的首次上手证据；活动索引同步为待授权实施。没有新增测试人员或改动验收条件。C01-01～05 仍全部 `untested`。
+
+归档时状态（2026-12-01）：C01-01～05 均已通过，最终证据见 [implementation/verification.md](implementation/verification.md)；上一段的 `untested` 为复核当时记录。
