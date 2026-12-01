@@ -72,8 +72,14 @@ case "$MODE" in
   all)
     hygiene
     cargo fmt --all -- --check || fail "cargo fmt"
-    cargo clippy --workspace --all-targets -- -D warnings || fail "cargo clippy"
-    cargo test --workspace || fail "cargo test"
+    # 桌面原型依赖 Tauri/GTK，仅 macOS 构建；非 Darwin 环境只跑可移植 crates。
+    desktop_exclude=""
+    if [ "$(uname -s)" != "Darwin" ]; then
+      desktop_exclude="--exclude lumicraft-desktop-proto"
+      printf 'skip: lumicraft-desktop-proto（仅 macOS；当前门禁只跑可移植 crates）\n'
+    fi
+    cargo clippy --workspace $desktop_exclude --all-targets -- -D warnings || fail "cargo clippy"
+    cargo test --workspace $desktop_exclude || fail "cargo test"
     echo "all gates: ok"
     ;;
   *)

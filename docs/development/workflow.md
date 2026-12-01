@@ -8,6 +8,8 @@
 ./scripts/check.sh --staged   # 只查暂存内容（pre-commit 调用）
 ```
 
+非 Darwin 环境（CI 的 Ubuntu job）会跳过 `lumicraft-desktop-proto`，只跑可移植 crates；macOS 跑全 workspace。桌面原型依赖 Tauri/GTK，仅 macOS 构建。
+
 首次克隆后：`git config core.hooksPath .githooks`。
 
 ## Change 生命周期

@@ -38,14 +38,5 @@ jobs:
       - name: Report versions
         run: cargo --version && rustc --version
 
-      - name: Hygiene
-        run: ./scripts/check.sh --hygiene
-
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace
+      - name: Gates
+        run: ./scripts/check.sh
