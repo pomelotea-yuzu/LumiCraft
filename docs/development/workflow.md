@@ -12,10 +12,12 @@
 
 ## Change 生命周期
 
+按独立开发者的条件写 Change：默认由开发者一人即可实施和验收，不预设合作者、外部测试者或记录人员。若某项结论确实需要额外人员，说明依赖并先向用户确认；不能把单人验证写成多人实测。非作者 Agent 的提案审阅与实机验收分开。
+
 1. **提案**：`openspec/changes/<yyyy-mm-dd>-<english-name>/` 下写 `proposal.md`（问题、范围、不做）、`design.md`（方案与权衡）、`tasks.md`（可勾选任务）、`specs/<capability>/spec.md`（Requirement/Scenario 增量）。
 2. **审阅**：作者不得自审；非作者 Agent 在 change 内写 `review.md`，逐条给结论。
 3. **回应**：作者修订并在 `review-response.md` 记录每条意见的处理与依据；未采纳要写理由。
-4. **实施**：由用户另选执行者；实施记录写 `implementation/`。
+4. **实施**：经用户授权后，由用户本人实施或由用户按需指定执行者；实施记录写 `implementation/`。
 5. **归档**：任务全勾选、门禁通过后，把增量 spec 并入 `openspec/specs/`，change 移入 `openspec/changes/archive/`，并在 `openspec/changes/README.md` 更新索引。
 
 ## 状态口径
