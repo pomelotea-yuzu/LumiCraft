@@ -1,15 +1,15 @@
 # LumiCraft macOS 首发 Change 清单（讨论稿）
 
-本清单把[新版路线图](2026-11-30-macos-launch-roadmap.md)拆成能分别开发、审阅和验收的 Change。首发范围以[首发能力与验收表](../product/2026-11-30-launch-scope-and-acceptance.md)为准。`C01`–`C12` 是规划编号；表中另有链接时，以对应活动 Change 的范围和状态为准。
+本清单把[新版路线图](2026-11-30-macos-launch-roadmap.md)拆成能分别开发、审阅和验收的 Change。首发范围以[首发能力与验收表](../product/2026-11-30-launch-scope-and-acceptance.md)为准。`C01`–`C12` 是规划编号；表中另有链接时，以实际 Change 的范围和状态为准。各切片对应的模块、数据契约和验收入口见[首版架构 §6](../architecture/2026-12-01-macos-editor-architecture-v1.md#6-功能路线图对照)。
 
 ## M0 · 先验证两个独立风险
 
 | Change | 要开发什么 | 独立验收与边界 |
 |---|---|---|
 | **C01 · 圆盘交互原型** `validate-adjustment-dials` | 做出能拖动、能实时看照片变化的三只圆盘。每只圆盘配对应滑块，另提供仅用滑块的对照版本；验证沿轴调一项、斜拖调两项，以及圆盘和滑块的数值联动。 | 用相同照片和调色任务比较两种方式：第一次用能不能看懂方向、做了多少操作、是否增加返工。记录应保留或修改的交互。可以先用普通照片，不等 RAW；不做正式编辑器和全部十四项调色。 |
-| **C02 · Mac RAW 最小验证** `validate-macos-raw` | 写一个可重复运行的验证工具，读取真实 RAW 数据而不是嵌入 JPEG，验证方向、曝光、白平衡，并导出全尺寸照片；记录测试机型、录制模式和 Mac 环境。 | 用可用样片实测，记录通过、失败和未测；没有 RAW 样片就不签通过。只确定可行路径，不把一台相机能跑通当作首发支持清单。 |
+| **C02 · Tauri 编辑与 Mac RAW 验证** [`validate-tauri-editing-pipeline`](../../openspec/changes/archive/2026-12-01-validate-tauri-editing-pipeline/proposal.md) | T 线验证二进制视口、预览调度和后台导出；R 线验证真实 RAW 显影、曝光／白平衡与全尺寸一致性。 | 已归档，T/R 两线在已测组合通过；[结论和未验证边界](../knowledge/desktop-editing-feasibility.md)供 C03/C04 使用，不是首发支持清单。 |
 
-C01 和 C02 可以并行。C02 现由 [Tauri 编辑与 Nikon RAW 验证](../../openspec/changes/2026-12-01-validate-tauri-editing-pipeline/proposal.md) 的 R 线承接，同一 Change 另设 T 线用普通照片验证实时画布和导出调度，不等 RAW 样片。C01 仍单独验证圆盘相对滑块的可用性，不由曝光试验替代。
+C01 不依赖 C02。C02 已完成，不替代 C01 对圆盘相对滑块的可用性验证。
 
 ## M1 · 做出两条交付线共用的基础
 

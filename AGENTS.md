@@ -4,7 +4,7 @@
 
 ## 一句话
 
-LumiCraft 是 Rust + Tauri 的修图应用：以"参数模型 + op 列表 IR + CPU/GPU 双后端"为引擎核心，GUI、MCP、CLI 共用同一套修图能力。
+LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的非破坏编辑，预览与导出共用成像计划。多后端、GUI／MCP／CLI 共用引擎是演进方向，不是首发前置。
 
 ## 权威性
 
@@ -13,9 +13,10 @@ LumiCraft 是 Rust + Tauri 的修图应用：以"参数模型 + op 列表 IR + C
 ## 必读
 
 - `docs/knowledge/decisions.md` —— 已定决策与仍有效边界。
-- `docs/architecture/2026-11-29-engine-layering.md` —— crate 分层、op IR、后端与 mask 抽象。
-- `docs/product/2026-11-29-product-scope.md` —— 场景矩阵与优先级（P0/P1/P2）。
-- `docs/engineering/2026-11-29-roadmap.md` —— M0–M6 里程碑与验收。
+- `docs/knowledge/desktop-editing-feasibility.md` —— C02 实测、适用边界和待补验证。
+- `docs/architecture/2026-12-01-macos-editor-architecture-v1.md` —— 首版软件架构设计稿，对应产品能力与交付切片。
+- `docs/product/2026-11-30-launch-scope-and-acceptance.md` —— 首发范围与 L01–L11 验收。
+- `docs/engineering/2026-11-30-macos-launch-roadmap.md` —— 首发 M0–M3；配套 Change 清单定义 C01–C12。
 - `docs/development/workflow.md` —— Change 双审、归档与门禁。
 
 ## 红线
@@ -41,7 +42,7 @@ LumiCraft 是 Rust + Tauri 的修图应用：以"参数模型 + op 列表 IR + C
 
 ```
 crates/            引擎与工具（core / io / gpu / ai / mcp / cli）
-apps/desktop/      Tauri 应用（M5）
+apps/desktop/      Tauri 桌面原型（正式工作区从 M1 起）
 assets/            wgsl、luts、presets
 fixtures/          合成测试图
 datasets/          对照实验样本（不入库）

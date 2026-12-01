@@ -1,13 +1,14 @@
 # apps/desktop · Tauri 应用
 
 当前为**验证原型**（change `2026-12-01-validate-tauri-editing-pipeline`），仅 macOS，用于验证
-Tauri + Rust 实时编辑链路与后续 RAW 接入，不是正式编辑器。
+Tauri + Rust 实时编辑链路与预先显影的 Nikon RAW 样片，不是正式编辑器。
 
 ## 运行
 
 ```bash
 cd apps/desktop
 npm install && npm run vendor     # 前端依赖与 @tauri-apps/api 拷贝
+npm run rawdev                    # 仅复跑 RAW 验证时需要构建 Swift 显影桥
 npm run build:release             # Release 构建（性能验收口径）
 ../../target/release/lumicraft-desktop-proto   # 启动 Release 原型
 # 或开发调试：npm run dev（debug 构建，性能数据不作数）
@@ -20,12 +21,13 @@ src/                无打包器前端：main.js（调度/A-B 帧路径/计时/�
   vendor/           @tauri-apps/api 拷贝产物（生成物，不入库）
 src-tauri/          Rust：imaging.rs（共享成像入口）、fixtures.rs（固定夹具）、
                     lib.rs（preview/export_batch/report_samples 命令）
-scripts/            vendor.mjs、make-icon.mjs（占位图标生成）
+scripts/            vendor.mjs、make-icon.mjs（占位图标）、rawdev.swift（显影桥）
 ```
 
 ## 数据与产物（均不入库）
 
 - 真实照片放 `datasets/proto-photos/`（JPG/PNG，自动登记为 `real-*`，EXIF 方向在登记时应用）。
+- 经许可的 RAW 样片放 `datasets/raw-samples/`；原型启动时调用显影桥处理前两张 NEF，再以试验 PNG 登记为 `nef-*`。
 - 自生成夹具与全部导出、trace、采样日志写 `artifacts/tauri-editing-pipeline/`。
 - 导出禁止覆盖：同名自动追加序号；预览与导出共用 `imaging::expose_region_to_rgba`。
 
@@ -36,4 +38,4 @@ scripts/            vendor.mjs、make-icon.mjs（占位图标生成）
 - 调度：每窗口最多一个在途 + 一个可替换待处理预览；帧标记照片/代次/修订/序号。
 - 导出并发基线串行（`EXPORT_CONCURRENCY = 1`），支持注入单项失败。
 
-正式化时（M5）按归档结论重写；命令与 MCP 工具同名同参的约定届时生效。
+正式实现从 M1 的 C03/C04 开始。见[实验结论](../../docs/knowledge/desktop-editing-feasibility.md)和[首版架构](../../docs/architecture/2026-12-01-macos-editor-architecture-v1.md)；原型命令、临时 PNG 和帧封包不作为产品 API。

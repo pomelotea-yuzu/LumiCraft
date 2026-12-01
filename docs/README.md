@@ -5,9 +5,10 @@
 ## 入口
 
 - [已定决策](knowledge/decisions.md)：当前方向、有效边界与被替代内容。
-- [架构设计](architecture/README.md)：本轮软件与系统架构讨论、验证计划与早期草案。
-- [场景与优先级](product/2026-11-29-product-scope.md)：P0/P1/P2 与"不做"清单。
-- [路线图](engineering/2026-11-29-roadmap.md)：M0–M6 与验收标准。
+- [桌面编辑实验结论](knowledge/desktop-editing-feasibility.md)：C02 实测、适用边界与各阶段要补的验证。
+- [首版软件架构](architecture/2026-12-01-macos-editor-architecture-v1.md)：从编辑、渲染到保存与交付，包含 L01–L11 × C01–C12 对照。
+- [首发功能与验收](product/2026-11-30-launch-scope-and-acceptance.md)：macOS 首发范围、工作区与真实修片任务。
+- [首发路线图](engineering/2026-11-30-macos-launch-roadmap.md)与 [Change 清单](engineering/2026-11-30-macos-launch-change-plan.md)：M0–M3 的交付顺序与依赖。
 - [开发流程](development/workflow.md)：change 双审、归档、门禁与提交规范。
 - [调研索引](research/README.md)：公开资料与开源实现的调研结论。
 

@@ -2,6 +2,8 @@
 
 日期：2026-12-01。状态：**讨论纪要；未定稿、未实施、未验收。** 本轮没有创建 OpenSpec Change，也没有改写现有决策或首发范围。以下把用户明确的方向、架构建议和待验证事项分开记录。
 
+> 后续：C02 已完成，见[实测结论](../knowledge/desktop-editing-feasibility.md)与[首版软件架构](2026-12-01-macos-editor-architecture-v1.md)。下文保留讨论当时的状态。
+
 ## 1. 已明确的讨论前提
 
 - **Tauri + Rust** 是应用方向。LumiCraft 要保持小型桌面应用的体量，不因此降低对 RAW、实时预览和批量交付的要求。
@@ -53,7 +55,7 @@ Tauri 工作区 ──编辑命令──→ Rust 编辑服务 ──→ 照片�
 
 如果以后立项，可考虑独立的**架构验证 Change**。现有[首发 Change 讨论稿](../engineering/2026-11-30-macos-launch-change-plan.md)中的 C02 回答 RAW 读写是否可行；架构验证回答读进来后编辑、预览与交付的边界是否成立。合成图验证不必等待 C02，真实 RAW 复测依赖可用样片和经验证的读写路径；结论供 C03/C04 使用。本段记录讨论时的状态。
 
-> 后续落地入口（2026-12-01）：[Tauri 编辑与 Nikon RAW 验证](../../openspec/changes/2026-12-01-validate-tauri-editing-pipeline/proposal.md) 替代旧 M0，把系统边界和真实 RAW 分两条线验收。裁剪、渐变和修补的完整成像边界试验仍留后续，不在该 Change 内。
+> 后续落地入口（2026-12-01）：[Tauri 编辑与 Nikon RAW 验证](../../openspec/changes/archive/2026-12-01-validate-tauri-editing-pipeline/proposal.md) 替代旧 M0，把系统边界和真实 RAW 分两条线验收。裁剪、渐变和修补的完整成像边界试验仍留后续，不在该 Change 内。
 
 ## 4. 功能以外的议题：方向建议，不是新增发布承诺
 
