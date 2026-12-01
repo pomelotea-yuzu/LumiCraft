@@ -14,7 +14,7 @@
 - [x] 1.2 落地三只圆盘、轴标签、拖动、端点、取消和圆盘／滑块联动；逐盘回放正反单轴、斜拖、非中性偏心起点、死区／量化、拖回起点、单轴饱和及 `pointercancel` 与 `Escape` 两条取消路径（C01-01、C01-02）。
   - 证据：`node --test apps/adjustment-dials-proto/tests/*.test.mjs` 29/29 通过，见 [implementation/verification.md](implementation/verification.md) §1。
 - [ ] 1.3 固定六项正反实图区域判据，跑两组中性与混合值的同值像素对照；在实际 Mac 留 A 圆盘、A/B 滑块松手前的提交帧和最终帧，记录环境与复跑步骤（C01-03）。
-  - 进展：判据、像素对照与帧记录已在代码与合成夹具上验证通过；实图取样区域、Safari 实际缓冲与三入口松手前提交帧待本人实测。
+  - 进展：判据、像素对照与帧记录已在代码与合成夹具上验证通过；两张真图在 Chromium／脚本预演中区域判据 12/12、同值像素 `maxDiff=0`、松手前帧哈希互异，见 [implementation/verification.md](implementation/verification.md) §2.5。Safari 实际缓冲、本人手动的三入口提交帧与键盘步进／长按计次仍待实测。
 
 ## 2. 对照与交接
 
