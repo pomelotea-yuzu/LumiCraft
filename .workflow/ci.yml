@@ -10,7 +10,7 @@
 #      由最终退出码判败，避免"前面红了整体还绿"。
 #
 # 卡住排查：若页面长期「排队中」，先查 Gitee Go 额度与构建机；若「构建中」无日志，
-# 看 [1/4]–[4/4] 检查点。rustup 走 rsproxy，curl 120 秒、门禁 20 分钟超时，不再无限挂。
+# 看 [1/4]–[4/4] 检查点。rustup 与 Cargo 索引都走 rsproxy，curl 120 秒、门禁 20 分钟超时，不再无限挂。
 
 version: '1.0'
 name: ci-gates
@@ -47,6 +47,8 @@ stages:
             && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.99.1 -c rustfmt -c clippy
             && . "$HOME/.cargo/env"
             && echo "[2/4] rust ready" && date && rustc --version && cargo --version
-            && echo "[3/4] gates" && date
+            && echo "[3/4] cargo mirror + gates" && date
+            && mkdir -p "$HOME/.cargo"
+            && printf '%s\n' '[source.crates-io]' 'replace-with = "rsproxy-sparse"' '' '[source.rsproxy-sparse]' 'registry = "sparse+https://rsproxy.cn/index/"' > "$HOME/.cargo/config.toml"
             && timeout 1200 ./scripts/check.sh
             && echo "[4/4] done" && date
