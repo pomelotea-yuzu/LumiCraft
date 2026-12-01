@@ -1,6 +1,8 @@
 # openspec/specs/ · 能力规范
 
-能力规范按 `<capability>/spec.md` 组织，由归档 change 的增量并入。当前为空；验证提案仍未验收，不提前并入能力规范。
+能力规范按 `<capability>/spec.md` 组织，由归档 change 的增量并入。当前包含：
+
+- [desktop-editing-feasibility](desktop-editing-feasibility/spec.md)：Tauri 画布、预览调度、后台导出与 Nikon RAW 显影的验证口径与实测结论（来自已归档的 `2026-12-01-validate-tauri-editing-pipeline`，仅 macOS 已测组合）。
 
 约定：
 

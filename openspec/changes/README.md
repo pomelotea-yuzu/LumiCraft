@@ -4,6 +4,7 @@
 
 | Change | 里程碑 | 状态 |
 | --- | --- | --- |
-| [validate-tauri-editing-pipeline](2026-12-01-validate-tauri-editing-pipeline/proposal.md) | M0（仅 macOS）：Tauri 画布、任务调度与 Nikon RAW 验证 | 首轮独立审阅完成，作者已回应，待复核；未实施、未验收 |
+| （当前无活动 change） | — | — |
 
-`2026-11-29-establish-m0-skeleton` 已被上表提案替代，未实施；旧稿保留在 Git 历史，不列作已归档能力。
+- [validate-tauri-editing-pipeline](archive/2026-12-01-validate-tauri-editing-pipeline/proposal.md)（已归档，2026-12-01）：M0（仅 macOS）Tauri 画布、任务调度与 Nikon RAW 验证；T/R 两线全用例 pass，增量规范已并入 [desktop-editing-feasibility](../specs/desktop-editing-feasibility/spec.md)。
+- `2026-11-29-establish-m0-skeleton` 已被上述 change 替代，未实施；旧稿保留在 Git 历史，不列作已归档能力。
