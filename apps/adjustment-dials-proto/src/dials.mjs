@@ -24,7 +24,7 @@ export const LAYOUT = {
   railWidth: 328,
   dialDiameter: 100,
   dialPlaceholderHeight: 100,
-  axisCaptionHeight: 28,
+  axisCaptionHeight: 40,
   sliderWidth: 288,
   sliderHitHeight: 28,
 };
