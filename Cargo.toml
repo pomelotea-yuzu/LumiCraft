@@ -4,6 +4,7 @@ members = [
   "crates/lumicraft-core",
   "crates/lumicraft-io",
   "crates/lumicraft-cli",
+  "apps/desktop/src-tauri",
 ]
 
 [workspace.package]

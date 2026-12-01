@@ -1,0 +1,476 @@
+// 验证原型命令层：Rust 持有源图、修订与像素处理；WebView 只发小参数。
+// 二进制帧 = 4 字节 LE 元数据长度 + JSON 元数据 + 紧凑 RGBA8 像素。
+
+mod fixtures;
+mod imaging;
+
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
+
+use serde::Deserialize;
+use serde::Serialize;
+use tauri::ipc::Response;
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::Semaphore;
+
+use imaging::{Photo, RenderMode, render, render_full_rgb8};
+
+/// 导出并发基线：串行。
+pub const EXPORT_CONCURRENCY: usize = 1;
+
+static EXPORT_SEM: Semaphore = Semaphore::const_new(EXPORT_CONCURRENCY);
+static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub struct AppState {
+    photos: Mutex<HashMap<String, Arc<Photo>>>,
+    log_dir: PathBuf,
+    export_dir: PathBuf,
+}
+
+impl AppState {
+    fn photo(&self, id: &str) -> Result<Arc<Photo>, String> {
+        self.photos
+            .lock()
+            .expect("photos lock")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("unknown photo id: {id}"))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewReq {
+    photo_id: String,
+    epoch: u64,
+    revision: u64,
+    seq: u64,
+    exposure: f32,
+    /// "fit" | "full100"
+    mode: String,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameMeta {
+    photo_id: String,
+    epoch: u64,
+    revision: u64,
+    seq: u64,
+    width: u32,
+    height: u32,
+    mode: String,
+    exposure: f32,
+    render_us: u64,
+}
+
+fn encode_frame(meta: &FrameMeta, pixels: &[u8]) -> Vec<u8> {
+    let meta_bytes = serde_json::to_vec(meta).expect("meta serializes");
+    let mut out = Vec::with_capacity(4 + meta_bytes.len() + pixels.len());
+    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(pixels);
+    out
+}
+
+#[tauri::command]
+fn list_photos(state: State<'_, AppState>) -> Vec<serde_json::Value> {
+    let photos = state.photos.lock().expect("photos lock");
+    let mut ids: Vec<&String> = photos.keys().collect();
+    ids.sort();
+    ids.into_iter()
+        .map(|id| {
+            let p = &photos[id];
+            serde_json::json!({
+                "id": p.id,
+                "width": p.width,
+                "height": p.height,
+                "revision": p.revision,
+                "file": p.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn preview(state: State<'_, AppState>, req: PreviewReq) -> Result<Response, String> {
+    if req.width == 0 || req.height == 0 || req.width > 16384 || req.height > 16384 {
+        return Err("invalid preview request".into());
+    }
+    let photo = state.photo(&req.photo_id)?;
+    let t0 = Instant::now();
+    let mode = match req.mode.as_str() {
+        "fit" => RenderMode::Fit {
+            tw: req.width as usize,
+            th: req.height as usize,
+        },
+        "full100" => RenderMode::Crop {
+            x: req.x as usize,
+            y: req.y as usize,
+            w: req.width as usize,
+            h: req.height as usize,
+        },
+        other => return Err(format!("unknown mode: {other}")),
+    };
+    let (rw, rh, pixels) = render(&photo, &mode, req.exposure);
+    let meta = FrameMeta {
+        photo_id: req.photo_id,
+        epoch: req.epoch,
+        revision: req.revision,
+        seq: req.seq,
+        width: rw as u32,
+        height: rh as u32,
+        mode: req.mode,
+        exposure: req.exposure,
+        render_us: t0.elapsed().as_micros() as u64,
+    };
+    Ok(Response::new(encode_frame(&meta, &pixels)))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportItem {
+    photo_id: String,
+    output_name: String,
+    exposure: f32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportReq {
+    items: Vec<ExportItem>,
+    /// 注入第 index 项失败（试验用），None 为正常批次。
+    fail_item: Option<usize>,
+}
+
+/// 只保留文件名安全字符，禁止任何路径成分改写原片的可能。
+fn sanitize_name(raw: &str) -> String {
+    let stem = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let stem = stem.trim_matches('_');
+    if stem.is_empty() {
+        "export".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+/// 单个导出项：成像复用预览同一入口（render_full_rgb8），再无损写盘。
+async fn run_export_item(photo: Arc<Photo>, item: ExportItem, out: PathBuf) -> Result<u64, String> {
+    let _permit = EXPORT_SEM.acquire().await.map_err(|e| e.to_string())?;
+    let render_started = Instant::now();
+    let rgb = render_full_rgb8(&photo, item.exposure);
+    let render_ms = render_started.elapsed().as_millis() as u64;
+    let img = image::RgbImage::from_raw(photo.width, photo.height, rgb)
+        .ok_or_else(|| "buffer size mismatch".to_string())?;
+    if let Err(e) = img.save_with_format(&out, image::ImageFormat::Png) {
+        return Err(format!("write failed: {e}"));
+    }
+    Ok(render_ms)
+}
+
+#[tauri::command]
+fn export_batch(app: AppHandle, state: State<'_, AppState>, req: ExportReq) -> Result<u64, String> {
+    if req.items.is_empty() {
+        return Err("empty export batch".into());
+    }
+    // 入队快照：固定源图身份与编辑参数，之后的滑杆改动不影响本批输出。
+    let mut snapshots = Vec::with_capacity(req.items.len());
+    for (i, item) in req.items.iter().enumerate() {
+        let photo = state.photo(&item.photo_id)?;
+        let stem = sanitize_name(&item.output_name);
+        let mut out = state.export_dir.join(format!("{stem}.png"));
+        let mut n = 1;
+        while out.exists() {
+            out = state.export_dir.join(format!("{stem}-{n}.png"));
+            n += 1;
+        }
+        snapshots.push((i, photo, out, item.clone()));
+    }
+    let fail_item = req.fail_item;
+    let task_id = TASK_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_for_task = app.clone();
+    let log_dir = state.log_dir.clone();
+    tauri::async_runtime::spawn(async move {
+        for (index, photo, out, item) in snapshots {
+            let payload = serde_json::json!({
+                "taskId": task_id,
+                "index": index,
+                "photoId": item.photo_id,
+                "exposure": item.exposure,
+                "output": out.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            });
+            if fail_item == Some(index) {
+                let _ = append_line(
+                    &log_dir,
+                    "export.jsonl",
+                    &serde_json::json!({"event":"export-item","task":task_id,"index":index,"result":"injected-failure"}).to_string(),
+                );
+                let _ = app_for_task.emit("export-item", serde_json::json!({
+                    "status": "failed", "error": "injected failure", "ms": 0, "payload": payload,
+                }));
+                continue;
+            }
+            let _ = app_for_task.emit(
+                "export-item",
+                serde_json::json!({
+                    "status": "running", "payload": payload,
+                }),
+            );
+            let started = Instant::now();
+            let result = run_export_item(Arc::clone(&photo), item, out.clone()).await;
+            let ms = started.elapsed().as_millis() as u64;
+            let _ = append_line(
+                &log_dir,
+                "export.jsonl",
+                &serde_json::json!({
+                    "event": "export-item", "task": task_id, "index": index,
+                    "photo": photo.id, "totalMs": ms, "result": result,
+                })
+                .to_string(),
+            );
+            match result {
+                Ok(render_ms) => {
+                    let _ = app_for_task.emit(
+                        "export-item",
+                        serde_json::json!({
+                            "status": "done", "ms": ms, "renderMs": render_ms, "payload": payload,
+                        }),
+                    );
+                }
+                Err(err) => {
+                    let _ = app_for_task.emit(
+                        "export-item",
+                        serde_json::json!({
+                            "status": "failed", "error": err, "ms": ms, "payload": payload,
+                        }),
+                    );
+                }
+            }
+        }
+        let _ = app_for_task.emit(
+            "export-batch",
+            serde_json::json!({
+                "taskId": task_id, "status": "batch-done",
+            }),
+        );
+    });
+    Ok(task_id)
+}
+
+#[tauri::command]
+fn autotest_config() -> Option<String> {
+    std::env::var("LUMICRAFT_AUTOTEST")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompareReq {
+    photo_id: String,
+    exposure: f32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    export_name: String,
+}
+
+/// 100% 预览裁片 vs 全尺寸无损导出重解码同坐标裁片。
+/// 判据：逐通道最大绝对误差 ≤ 1 个 8-bit 码值（与 R 线统一口径）。
+#[tauri::command]
+fn compare_crop(state: State<'_, AppState>, req: CompareReq) -> Result<serde_json::Value, String> {
+    let photo = state.photo(&req.photo_id)?;
+    let mode = RenderMode::Crop {
+        x: req.x as usize,
+        y: req.y as usize,
+        w: req.width as usize,
+        h: req.height as usize,
+    };
+    let (rw, rh, preview) = render(&photo, &mode, req.exposure);
+    if rw != req.width as usize || rh != req.height as usize {
+        return Err(format!(
+            "geometry mismatch: preview {rw}x{rh}, requested {}x{}",
+            req.width, req.height
+        ));
+    }
+    let path = state.export_dir.join(&req.export_name);
+    let reference = image::open(&path)
+        .map_err(|e| format!("open export {}: {e}", path.display()))?
+        .to_rgb8();
+    let (rw_u, rh_u) = (rw as u32, rh as u32);
+    if req.x + rw_u > reference.width() || req.y + rh_u > reference.height() {
+        return Err("crop outside reference bounds".into());
+    }
+    let ref_w = reference.width();
+    let ref_rgb = reference.into_raw();
+    let ref_stride = ref_w as usize * 3;
+    let mut max_err = 0u32;
+    let mut sum: u64 = 0;
+    let mut n: u64 = 0;
+    for yy in 0..rh_u {
+        for xx in 0..rw_u {
+            let pi = ((yy as usize * rw) + xx as usize) * 4;
+            let ri = ((req.y + yy) as usize * ref_stride) + (req.x + xx) as usize * 3;
+            for ch in 0..3 {
+                let d = preview[pi + ch] as i32 - ref_rgb[ri + ch] as i32;
+                let d = d.unsigned_abs();
+                if d > max_err {
+                    max_err = d;
+                }
+                sum += u64::from(d);
+                n += 1;
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "photoId": req.photo_id,
+        "x": req.x, "y": req.y, "width": rw, "height": rh,
+        "maxErr": max_err,
+        "meanErr": (sum as f64 / n as f64),
+        "pass": max_err <= 1,
+    }))
+}
+
+#[tauri::command]
+fn report_samples(state: State<'_, AppState>, line: String) -> Result<(), String> {
+    if line.len() > 64 * 1024 || !line.starts_with('{') || !line.ends_with('}') {
+        return Err("sample line must be a JSON object".into());
+    }
+    append_line(&state.log_dir, "js-samples.jsonl", &line)
+}
+
+fn append_line(dir: &Path, file: &str, line: &str) -> Result<(), String> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(file))
+        .map_err(|e| e.to_string())?;
+    writeln!(f, "{line}").map_err(|e| e.to_string())
+}
+
+fn now_stamp() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn exif_orientation(path: &Path) -> image::metadata::Orientation {
+    use image::metadata::Orientation;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Orientation::NoTransforms;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+        return Orientation::NoTransforms;
+    };
+    let Some(field) = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY) else {
+        return Orientation::NoTransforms;
+    };
+    Orientation::from_exif(field.value.get_uint(0).unwrap_or(1) as u8)
+        .unwrap_or(Orientation::NoTransforms)
+}
+
+fn orient(dynamic: image::DynamicImage, path: &Path) -> image::RgbImage {
+    // EXIF 方向在登记时统一应用，后续所有裁片/导出坐标都基于定向后源图。
+    let orientation = exif_orientation(path);
+    let img = match orientation {
+        image::metadata::Orientation::NoTransforms => dynamic,
+        image::metadata::Orientation::Rotate180 => dynamic.rotate180(),
+        image::metadata::Orientation::Rotate90 => dynamic.rotate90(),
+        image::metadata::Orientation::Rotate270 => dynamic.rotate270(),
+        image::metadata::Orientation::FlipHorizontal => dynamic.fliph(),
+        image::metadata::Orientation::FlipVertical => dynamic.flipv(),
+        image::metadata::Orientation::Rotate90FlipH => dynamic.rotate90().fliph(),
+        image::metadata::Orientation::Rotate270FlipH => dynamic.rotate270().fliph(),
+    };
+    img.into_rgb8()
+}
+
+fn load_photos(fixture_dir: &Path, user_dir: &Path) -> HashMap<String, Arc<Photo>> {
+    let mut map = HashMap::new();
+    for fixture in fixtures::ensure_fixtures(fixture_dir, user_dir) {
+        match image::open(&fixture.path).map(|d| orient(d, &fixture.path)) {
+            Ok(img) => {
+                let (w, h) = img.dimensions();
+                let id = fixture.id.clone();
+                let path = fixture.path.clone();
+                println!("photo registered: {id} {w}x{h} from {}", path.display());
+                map.insert(id.clone(), Arc::new(Photo::new(id, path, img)));
+            }
+            Err(e) => eprintln!("fixture {} load failed: {e}", fixture.path.display()),
+        }
+    }
+    map
+}
+
+fn workspace_root() -> PathBuf {
+    // apps/desktop/src-tauri -> 仓库根
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+pub fn run() {
+    let root = workspace_root();
+    let fixture_dir = root.join("artifacts/tauri-editing-pipeline/fixtures");
+    let log_dir = root.join("artifacts/tauri-editing-pipeline/logs");
+    let export_dir = root.join("artifacts/tauri-editing-pipeline/exports");
+    for dir in [&fixture_dir, &log_dir, &export_dir] {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let photos = load_photos(&fixture_dir, &root.join("datasets/proto-photos"));
+    if photos.is_empty() {
+        eprintln!("no photos loaded; check artifacts fixtures dir");
+    }
+    let _ = append_line(
+        &log_dir,
+        "session.jsonl",
+        &serde_json::json!({
+            "event": "session-start",
+            "ts": now_stamp(),
+            "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "photos": photos.keys().collect::<Vec<_>>(),
+            "exportConcurrency": EXPORT_CONCURRENCY,
+        })
+        .to_string(),
+    );
+
+    tauri::Builder::default()
+        .manage(AppState {
+            photos: Mutex::new(photos),
+            log_dir,
+            export_dir,
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_photos,
+            preview,
+            export_batch,
+            report_samples,
+            autotest_config,
+            compare_crop
+        ])
+        .run(tauri::generate_context!())
+        .expect("run prototype");
+}

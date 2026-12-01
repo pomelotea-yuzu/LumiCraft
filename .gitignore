@@ -40,3 +40,7 @@ Thumbs.db
 .vscode/
 *.swp
 *~
+
+# 原型前端 vendored 依赖与 tauri 生成物
+apps/desktop/src/vendor/
+apps/desktop/src-tauri/gen/
