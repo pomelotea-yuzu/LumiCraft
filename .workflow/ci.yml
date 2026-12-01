@@ -8,6 +8,9 @@
 #   1. 步骤插件对运行时版本的支持不可靠，真正的 Rust 版本由命令自行安装并打印校验；
 #   2. Gitee Go 的 commands 逐条执行、单条失败不短路，因此门禁必须用 && 串成一条命令，
 #      由最终退出码判败，避免"前面红了整体还绿"。
+#
+# 卡住排查：若页面长期「排队中」，先查 Gitee Go 额度与构建机；若「构建中」无日志，
+# 看 [1/4]–[4/4] 检查点。rustup 走 rsproxy，curl 120 秒、门禁 20 分钟超时，不再无限挂。
 
 version: '1.0'
 name: ci-gates
@@ -36,10 +39,14 @@ stages:
         nodeVersion: 24.21.0
         commands:
           - >-
-            export RUSTUP_DIST_SERVER=https://rsproxy.cn
+            echo "[1/4] rustup-init" && date
+            && export RUSTUP_DIST_SERVER=https://rsproxy.cn
             && export RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
-            && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
-            | sh -s -- -y --profile minimal --default-toolchain 1.99.1 -c rustfmt -c clippy
+            && curl --connect-timeout 10 --max-time 120 -sSf
+            https://rsproxy.cn/rustup-init.sh -o /tmp/rustup-init.sh
+            && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.99.1 -c rustfmt -c clippy
             && . "$HOME/.cargo/env"
-            && rustc --version && cargo --version
-            && ./scripts/check.sh
+            && echo "[2/4] rust ready" && date && rustc --version && cargo --version
+            && echo "[3/4] gates" && date
+            && timeout 1200 ./scripts/check.sh
+            && echo "[4/4] done" && date
