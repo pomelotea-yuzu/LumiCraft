@@ -10,19 +10,19 @@
 <header>
   <h1>C01 · 三只圆盘 / 六只滑块（本地原型）</h1>
   <span class="muted" id="env-line">环境采集中…</span>
+  <button id="open-photo">打开照片</button>
   <button id="mode-A" aria-pressed="true">模式 A（圆盘＋标识）</button>
   <button id="mode-B" aria-pressed="false">模式 B（等高空白）</button>
 </header>
 
 <main>
-  <section id="stage">
-    <canvas id="preview" width="720" height="540"></canvas>
-    <div id="stage-note">先用本地文件选择器装载一张普通 sRGB JPEG/PNG；照片只留在内存。</div>
-  </section>
+  <section id="left">
+    <section id="stage">
+      <canvas id="preview" width="720" height="540"></canvas>
+      <div id="stage-note">点画布或把 JPEG/PNG 拖到画布上即可装载；照片只留在内存，不上传、不落盘。</div>
+    </section>
 
-  <section id="rail" aria-label="调整控件"></section>
-
-  <section class="column">
+    <section class="column">
     <div class="card">
       <h2>实图对照任务（开发者本人）</h2>
       <h2 id="task-title" tabindex="-1"></h2>
@@ -71,7 +71,10 @@
       <table id="region-table"></table>
       <div class="row"><span class="muted">角色：midtone 中间调、neutral 近中性、bright 亮区、dark 暗区、lowSat 低饱和区。</span></div>
     </div>
+    </section>
   </section>
+
+  <section id="rail" aria-label="调整控件"></section>
 </main>
 
 <script type="module">
@@ -472,6 +475,28 @@ async function sha256(file) {
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
+
+async function loadFile(file) {
+  if (!file || !/^image\/(jpeg|png)$/.test(file.type)) {
+    ui.note.textContent = '只接受本地 sRGB JPEG/PNG。';
+    return;
+  }
+  const input = document.getElementById('photo-input');
+  const store = new DataTransfer();
+  store.items.add(file);
+  input.files = store.files;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+document.getElementById('open-photo').addEventListener('click', () => document.getElementById('photo-input').click());
+ui.preview.addEventListener('click', () => {
+  if (!app.source) document.getElementById('photo-input').click();
+});
+ui.preview.addEventListener('dragover', (event) => event.preventDefault());
+ui.preview.addEventListener('drop', (event) => {
+  event.preventDefault();
+  loadFile(event.dataTransfer?.files?.[0]);
+});
 
 function renderRegionTable() {
   ui.regionTable.textContent = '';
