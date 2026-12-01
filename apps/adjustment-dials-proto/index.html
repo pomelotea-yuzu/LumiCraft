@@ -57,21 +57,25 @@
         <span id="frame-count" class="muted">已记录 0 帧</span>
       </div>
       <div class="row">
-        <button id="run-direction">六项正反区域判据</button>
-        <button id="run-parity">A/B 同图同值像素对照</button>
-        <button id="dump-layout">布局与滑块等价对照</button>
+        <button id="run-direction">跑六项正反区域判据（只显示）</button>
+        <button id="run-parity">跑 A/B 同值像素对照（只显示）</button>
+        <button id="dump-layout">看布局与滑块等价对照</button>
       </div>
       <div class="row">
-        <button id="dump-manifest">导出 run-manifest</button>
-        <button id="dump-runs">导出运行记录</button>
+        <button id="export-all">导出全部证据（存文件）</button>
+        <span id="export-hint" class="muted">跑完再点一次，统一存五件。</span>
       </div>
       <div id="check-output"></div>
     </div>
 
     <div class="card">
       <h2>取样区域（图像内容内像素，用于方向判据）</h2>
+      <div class="row">
+        <button id="auto-regions">按判据自动选区</button>
+        <span id="region-hint" class="muted">先看一眼画面，再按需要在下方改动。</span>
+      </div>
       <table id="region-table"></table>
-      <div class="row"><span class="muted">角色：midtone 中间调、neutral 近中性、bright 亮区、dark 暗区、lowSat 低饱和区。</span></div>
+      <div class="row"><span class="muted">角色：midtone 中间调、neutral 近中性、bright 亮区、dark 暗区、lowSat 低饱和区。亮区要整块都在高光带上、暗区要整块都在阴影带内，混了明暗的窗口会让对侧守卫误判。</span></div>
     </div>
     </section>
   </section>
@@ -87,7 +91,7 @@ import {
   invalidateDraft, isSnapshotCurrent,
   markerOffset, moveGesture, neutralValues, resetEditor, setSlider, snapshot,
 } from './src/dials.mjs';
-import { MIXED_VECTOR, applyParams, bufferHash, compareBuffers, directionReport } from './src/render.mjs';
+import { MIXED_VECTOR, applyParams, bufferHash, compareBuffers, directionReport, suggestRegions } from './src/render.mjs';
 import { PROTO_VERSION, TASKS, activeRun, buildManifest, commitStage, createRunRecorder, ensureRun, noteOperation, recordFrame, setStage, toText } from './src/study.mjs';
 
 const ui = {
@@ -126,6 +130,7 @@ const app = {
   recordFrames: false,
   gesture: null,
   controls: [],
+  evidence: {},
   photoRole: document.getElementById('photo-role').value,
   fileHash: null,
   regions: {
@@ -527,6 +532,21 @@ function renderRegionTable() {
   }
 }
 
+document.getElementById('auto-regions').addEventListener('click', () => {
+  if (!app.source) {
+    document.getElementById('region-hint').textContent = '先装载照片。';
+    return;
+  }
+  const suggested = suggestRegions(app.source);
+  for (const [role, region] of Object.entries(suggested.regions)) app.regions[role] = region;
+  renderRegionTable();
+  const found = suggested.picked.map((item) => `${item.role} 均值${item.mean}`).join(' · ');
+  document.getElementById('region-hint').textContent = suggested.missing.length
+    ? `已取 ${Object.keys(suggested.regions).length}/5；缺 ${suggested.missing.join('、')}——该样片没有整块落在带内的区域，换照片或按判据手动指定。`
+    : `五个区域已按带内判据填好（内容框 ${suggested.content.width}×${suggested.content.height}）。${found}`;
+  showTable(suggested.picked.map((item) => ({ 角色: item.role, 最低: item.min, 最高: item.max, 均值: item.mean, '通道差均值': item.spread })));
+});
+
 function showTable(rows) {
   ui.check.textContent = '';
   const table = document.createElement('table');
@@ -569,7 +589,8 @@ document.getElementById('run-direction').addEventListener('click', () => {
     判定: row.pass,
   }));
   showTable(rows);
-  download('direction-report.json', JSON.stringify({ photo: app.photoRole, hash: app.fileHash, regions: app.regions, rows: directionReport(app.source, app.regions) }, null, 2));
+  app.evidence.direction = { photo: app.photoRole, hash: app.fileHash, regions: app.regions, rows: directionReport(app.source, app.regions) };
+  setExportHint(`区域判据已跑：${app.evidence.direction.rows.filter((row) => row.pass).length}/${app.evidence.direction.rows.length} 达标，未存文件。`);
 });
 
 document.getElementById('run-parity').addEventListener('click', () => {
@@ -591,7 +612,8 @@ document.getElementById('run-parity').addEventListener('click', () => {
     dump.push({ case: item.name, values, hashCanvasA: ab.hashA, hashCanvasB: ab.hashB, hashPure: bufferHash(pure), ab, ap });
   }
   showTable(rows);
-  download('pixel-parity.json', JSON.stringify({ photo: app.photoRole, hash: app.fileHash, cases: dump }, null, 2));
+  app.evidence.parity = { photo: app.photoRole, hash: app.fileHash, cases: dump };
+  setExportHint('像素对照已跑，未存文件。');
 });
 
 function renderThroughCanvas(values) {
@@ -603,7 +625,9 @@ function renderThroughCanvas(values) {
 document.getElementById('dump-layout').addEventListener('click', () => {
   const record = layoutRecord();
   showTable(record.sliders.map((row) => ({ 模式: row.mode, 参数: PARAM_LABELS[row.param], 标签: row.label, 最小: row.min, 最大: row.max, 步长: row.step, 宽: row.width, 命中高: row.height, 盘面渲染: row.dialRendered })));
-  download('layout-record.json', JSON.stringify(record, null, 2));
+  app.evidence.layouts = app.evidence.layouts || {};
+  app.evidence.layouts[record.mode] = record;
+  setExportHint(`模式 ${record.mode} 布局已看：视口 ${record.viewport.innerWidth}×${record.viewport.innerHeight}，fitsBaseline=${record.viewport.fitsBaseline}。A、B 各看一次后再统一导出。`);
 });
 
 function layoutRecord() {
@@ -640,17 +664,23 @@ function rectOf(el) {
   return { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
 }
 
-document.getElementById('dump-manifest').addEventListener('click', () => {
-  download('run-manifest.json', JSON.stringify(buildManifest({
+document.getElementById('export-all').addEventListener('click', () => {
+  const files = [];
+  files.push(['run-manifest.json', JSON.stringify(buildManifest({
     environment: environmentRecord(),
     regions: app.regions,
     samples: { [app.photoRole]: { hash: app.fileHash, previewSize: [LAYOUT.canvasWidth, LAYOUT.canvasHeight], sourceNameRecorded: false } },
     proto: PROTO_VERSION,
-  }), null, 2));
-});
-
-document.getElementById('dump-runs').addEventListener('click', () => {
-  download('runs.jsonl', toText(app.recorder));
+  }), null, 2)]);
+  files.push(['runs.jsonl', toText(app.recorder)]);
+  for (const mode of ['A', 'B']) {
+    if (app.evidence.layouts?.[mode]) files.push([`layout-record.${mode}.json`, JSON.stringify(app.evidence.layouts[mode], null, 2)]);
+  }
+  if (app.evidence.direction) files.push(['direction-report.json', JSON.stringify(app.evidence.direction, null, 2)]);
+  if (app.evidence.parity) files.push(['pixel-parity.json', JSON.stringify(app.evidence.parity, null, 2)]);
+  for (const [name, text] of files) download(name, text);
+  const skipped = app.evidence.direction && app.evidence.parity ? '' : '（判据或像素对照还没跑，本次只存了清单、运行记录与布局）';
+  setExportHint(`已存 ${files.length} 件：${files.map((item) => item[0]).join('、')}${skipped}`);
 });
 
 function environmentRecord() {
@@ -666,6 +696,10 @@ function environmentRecord() {
     zoom: null,
     inputDevice: '待记录（触控板／鼠标）',
   };
+}
+
+function setExportHint(text) {
+  document.getElementById('export-hint').textContent = text;
 }
 
 function download(name, text) {

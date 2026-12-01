@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   MIXED_VECTOR, ZERO_VECTOR, applyParams, bufferHash, compareBuffers,
-  directionReport, lumaOfPixel, regionStats, valuesOf,
+  directionReport, lumaOfPixel, regionStats, suggestRegions, valuesOf,
 } from '../src/render.mjs';
 import { PARAM_ORDER, neutralValues } from '../src/dials.mjs';
 
@@ -98,4 +98,65 @@ test('C01-03 混合向量按参数顺序装配', () => {
   const values = valuesOf(MIXED_VECTOR);
   assert.deepEqual(Object.keys(values), PARAM_ORDER);
   assert.deepEqual(Object.values(values), MIXED_VECTOR);
+});
+
+// 带黑边场景：等比适配后上下各 20px 为纯黑，中间分布亮区、暗区、近中性与低饱和块。
+function scene() {
+  const width = 240;
+  const height = 180;
+  const buf = { width, height, data: new Uint8ClampedArray(width * height * 4) };
+  const fill = (x0, y0, w, h, fn) => {
+    for (let y = y0; y < y0 + h; y += 1) {
+      for (let x = x0; x < x0 + w; x += 1) {
+        const i = (y * width + x) * 4;
+        const c = fn(x, y);
+        buf.data[i] = c[0];
+        buf.data[i + 1] = c[1];
+        buf.data[i + 2] = c[2];
+        buf.data[i + 3] = 255;
+      }
+    }
+  };
+  fill(0, 0, width, height, () => [128, 128, 128]);
+  fill(0, 0, width, 20, () => [0, 0, 0]);
+  fill(0, height - 20, width, 20, () => [0, 0, 0]);
+  fill(20, 30, 60, 60, () => [224, 224, 224]);
+  fill(150, 90, 60, 60, () => [28, 28, 28]);
+  fill(20, 100, 60, 60, () => [129, 131, 130]);
+  fill(150, 30, 60, 60, () => [140, 132, 124]);
+  fill(100, 60, 40, 40, (x) => {
+    const v = (x * 7) % 40 > 20 ? 150 : 110;
+    return [v, v, v];
+  });
+  return buf;
+}
+
+test('C01-03 自动选区落在判据带内且不取黑边', () => {
+  const buf = scene();
+  const suggested = suggestRegions(buf);
+  assert.deepEqual(suggested.missing, [], `五个角色应全部找得到：${JSON.stringify(suggested)}`);
+  assert.deepEqual(suggested.content, { x: 0, y: 20, width: 240, height: 140 }, '内容框应排除上下黑边');
+  const byRole = Object.fromEntries(suggested.picked.map((item) => [item.role, item]));
+  assert.ok(byRole.bright.mean >= 176, '亮区窗口均值必须吃得到高光权重');
+  assert.ok(byRole.dark.mean <= 84, '暗区窗口均值必须吃得到阴影权重');
+  assert.ok(byRole.dark.min > 8, '暗区不得取到等比适配的黑边');
+  const placed = Object.values(suggested.regions);
+  for (let i = 0; i < placed.length; i += 1) {
+    for (let j = i + 1; j < placed.length; j += 1) {
+      const a = placed[i];
+      const b = placed[j];
+      const overlap = a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+      assert.equal(overlap, false, `${i} 与 ${j} 号区域重叠`);
+    }
+  }
+  for (const row of directionReport(buf, suggested.regions)) {
+    assert.equal(row.pass, true, `自动选区下 ${row.param} ${row.sign > 0 ? '+' : '-'} 未达标：${JSON.stringify(row)}`);
+  }
+});
+
+test('C01-03 样片缺带内区域时报缺而不是硬凑', () => {
+  const flat = solid(160, 160, [128, 128, 128]);
+  const suggested = suggestRegions(flat);
+  assert.ok(suggested.missing.includes('bright'), '全图无成片高光时 bright 必须进 missing');
+  assert.ok(suggested.missing.includes('dark'), '全图无成片暗部时 dark 必须进 missing');
 });

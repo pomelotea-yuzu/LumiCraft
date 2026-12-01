@@ -146,6 +146,115 @@ export function compareBuffers(a, b) {
 
 export const REGION_ROLES = ['midtone', 'neutral', 'bright', 'dark', 'lowSat'];
 
+// 选区带内门槛：高光照进 HIGHLIGHT_START 之上、暗光照进 SHADOW_END 之下，用码值表示。
+export const BRIGHT_MIN_CODE = 176;
+export const DARK_MAX_CODE = 84;
+export const MID_TARGET_CODE = 140;
+export const NEUTRAL_LUMA_RANGE = [110, 200];
+
+function pixelFields(buf) {
+  const count = buf.width * buf.height;
+  const luma = new Float64Array(count);
+  const spread = new Float64Array(count);
+  for (let i = 0, p = 0; p < count; i += 4, p += 1) {
+    const r = buf.data[i];
+    const g = buf.data[i + 1];
+    const b = buf.data[i + 2];
+    luma[p] = lumaOfPixel(r, g, b);
+    spread[p] = Math.max(r, g, b) - Math.min(r, g, b);
+  }
+  return { luma, spread };
+}
+
+// 只认画面内容，避免等比适配留下的黑边被当成暗部或中性区。
+function contentBox(buf, luma) {
+  const lit = (x, y) => luma[y * buf.width + x] > 8;
+  let x0 = 0;
+  let y0 = 0;
+  let x1 = buf.width - 1;
+  let y1 = buf.height - 1;
+  outer: for (let y = 0; y < buf.height; y += 1) {
+    for (let x = 0; x < buf.width; x += 1) if (lit(x, y)) { y0 = y; break outer; }
+  }
+  outer2: for (let y = buf.height - 1; y >= 0; y -= 1) {
+    for (let x = 0; x < buf.width; x += 1) if (lit(x, y)) { y1 = y; break outer2; }
+  }
+  outer3: for (let x = 0; x < buf.width; x += 1) {
+    for (let y = 0; y < buf.height; y += 1) if (lit(x, y)) { x0 = x; break outer3; }
+  }
+  outer4: for (let x = buf.width - 1; x >= 0; x -= 1) {
+    for (let y = 0; y < buf.height; y += 1) if (lit(x, y)) { x1 = x; break outer4; }
+  }
+  return { x0, y0, x1: x1 + 1, y1: y1 + 1 };
+}
+
+function windowStats(luma, spread, width, x, y, size) {
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  let spreadSum = 0;
+  const count = size * size;
+  for (let j = 0; j < size; j += 1) {
+    const row = (y + j) * width + x;
+    for (let i = 0; i < size; i += 1) {
+      const value = luma[row + i];
+      if (value < min) min = value;
+      if (value > max) max = value;
+      sum += value;
+      spreadSum += spread[row + i];
+    }
+  }
+  return { x, y, size, min, max, mean: sum / count, spread: spreadSum / count };
+}
+
+function apart(list, cand, gap) {
+  return list.every((done) => Math.abs(done.x - cand.x) > gap || Math.abs(done.y - cand.y) > gap);
+}
+
+// 按判据需要自动给五个角色出候选区，并把找不到的角色显式报出来。
+export function suggestRegions(buf, { sizes = [48, 32, 24, 16], stride = 8 } = {}) {
+  const { luma, spread } = pixelFields(buf);
+  const width = buf.width;
+  const box = contentBox(buf, luma);
+  const all = [];
+  const missing = [];
+  const take = (role, filter, score) => {
+    for (const size of sizes) {
+      let best = null;
+      for (let y = box.y0; y + size <= box.y1; y += stride) {
+        for (let x = box.x0; x + size <= box.x1; x += stride) {
+          const stats = windowStats(luma, spread, width, x, y, size);
+          if (!filter(stats)) continue;
+          if (!apart(all, stats, Math.max(size, 48))) continue;
+          if (!best || score(stats) < score(best)) best = stats;
+        }
+      }
+      if (best) {
+        all.push(best);
+        return { role, region: { x: best.x, y: best.y, width: best.size, height: best.size }, stats: { min: Math.round(best.min), max: Math.round(best.max), mean: Math.round(best.mean), spread: Number(best.spread.toFixed(2)) } };
+      }
+    }
+    missing.push(role);
+    return null;
+  };
+
+  const picked = [];
+  const bright = take('bright', (w) => w.mean >= BRIGHT_MIN_CODE && w.max - w.min < 96, (w) => -w.mean);
+  const dark = take('dark', (w) => w.mean <= DARK_MAX_CODE && w.max - w.min < 96, (w) => w.mean);
+  const mid = take('midtone', (w) => Math.abs(w.mean - MID_TARGET_CODE) <= 24 && w.max - w.min > 8, (w) => Math.abs(w.mean - MID_TARGET_CODE));
+  const neutral = take('neutral', (w) => w.mean >= NEUTRAL_LUMA_RANGE[0] && w.mean <= NEUTRAL_LUMA_RANGE[1], (w) => w.spread);
+  const lowSat = take('lowSat', (w) => w.mean >= NEUTRAL_LUMA_RANGE[0] && w.mean <= NEUTRAL_LUMA_RANGE[1] && w.spread > 2, (w) => w.spread);
+
+  const regions = {};
+  for (const item of [bright, dark, mid, neutral, lowSat]) {
+    if (item) {
+      regions[item.role] = item.region;
+      picked.push({ role: item.role, ...item.stats });
+    }
+  }
+  return { regions, picked, missing, content: { x: box.x0, y: box.y0, width: box.x1 - box.x0, height: box.y1 - box.y0 } };
+}
+
 export function valuesOf(vector) {
   return Object.fromEntries(PARAM_ORDER.map((key, index) => [key, vector[index] ?? 0]));
 }
