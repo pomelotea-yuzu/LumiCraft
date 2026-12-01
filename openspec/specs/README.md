@@ -1,6 +1,6 @@
 # openspec/specs/ · 能力规范
 
-能力规范按 `<capability>/spec.md` 组织，由归档 change 的增量并入。当前为空，随 M0 归档后新增 `engine-core`。
+能力规范按 `<capability>/spec.md` 组织，由归档 change 的增量并入。当前为空；验证提案仍未验收，不提前并入能力规范。
 
 约定：
 

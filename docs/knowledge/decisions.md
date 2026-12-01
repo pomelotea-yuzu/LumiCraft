@@ -58,8 +58,12 @@ RAW 不是单一系统专属能力；全桌面平台目标按 macOS、Windows、
 
 ## D14 · macOS 优先首发并支持 RAW（2026-11-30）
 
-替代 D13 的首发平台范围。首发只验收 macOS，RAW 仍是首发门槛；Windows 和 Linux 留待后续评估。具体 macOS 版本、芯片架构和 RAW 支持清单由实测确定。依据：用户确认先做 Mac。见[RAW 样片与 macOS 验收](../product/2026-11-30-launch-scope-and-acceptance.md#4-raw-样片与-macos-验收)。
+替代 D13 的首发平台范围。首发只验收 macOS，RAW 仍是首发门槛；Windows 和 Linux 留待后续评估。具体 macOS 版本、芯片架构和 RAW 支持清单由实测确定。依据：用户确认先做 Mac。当前其他平台是否立项见 D16。见[RAW 样片与 macOS 验收](../product/2026-11-30-launch-scope-and-acceptance.md#4-raw-样片与-macos-验收)。
 
 ## D15 · 常规精修纳入首发门槛（2026-11-30）
 
 首发在同一工作区交付构图（裁剪、旋转、拉水平）、曲线与 HSL、画笔与渐变局部调整、基础修补。镜头与透视校正、主体与天空自动选择、进阶人像工具保留在总体路线，不以这些能力齐备作为首发前提。依据：用户确认常规精修的首发边界。见[首发能力与验收 L03–L06](../product/2026-11-30-launch-scope-and-acceptance.md#2-首发能力与验收)。
+
+## D16 · 当前只做 macOS，其他平台按用户需求启动（2026-12-01）
+
+细化 D14，不改变 macOS 首发的 RAW 门槛。当前开发、试验、验收和交付只面向 macOS；不安排 Windows、Linux 或移动端的适配、复测或支持承诺。有明确用户需求时再评估目标平台与范围，不因框架具备多端能力而提前开展。依据：用户确认。

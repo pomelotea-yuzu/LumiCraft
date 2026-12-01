@@ -4,4 +4,6 @@
 
 | Change | 里程碑 | 状态 |
 | --- | --- | --- |
-| [establish-m0-skeleton](2026-11-29-establish-m0-skeleton/proposal.md) | M0：workspace 与闭环骨架 | 活动中，未审阅 |
+| [validate-tauri-editing-pipeline](2026-12-01-validate-tauri-editing-pipeline/proposal.md) | M0（仅 macOS）：Tauri 画布、任务调度与 Nikon RAW 验证 | 首轮独立审阅完成，作者已回应，待复核；未实施、未验收 |
+
+`2026-11-29-establish-m0-skeleton` 已被上表提案替代，未实施；旧稿保留在 Git 历史，不列作已归档能力。

@@ -5,7 +5,7 @@
 ## 入口
 
 - [已定决策](knowledge/decisions.md)：当前方向、有效边界与被替代内容。
-- [引擎分层](architecture/2026-11-29-engine-layering.md)：crate 结构、op IR、后端与 mask 抽象。
+- [架构设计](architecture/README.md)：本轮软件与系统架构讨论、验证计划与早期草案。
 - [场景与优先级](product/2026-11-29-product-scope.md)：P0/P1/P2 与"不做"清单。
 - [路线图](engineering/2026-11-29-roadmap.md)：M0–M6 与验收标准。
 - [开发流程](development/workflow.md)：change 双审、归档、门禁与提交规范。
