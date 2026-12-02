@@ -25,12 +25,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use lumicraft_core::WorkingImage;
 use lumicraft_core::grid::Orientation;
+use lumicraft_core::{ExposurePlan, WorkingImage};
 use lumicraft_io::{
     AppliedBy, ColorLabel, Container, DEFAULT_MAX_SOURCE_BYTES, IoErrorCode, Limits,
     OrientationState, RawDeveloper, RawFlavor, RawRequest, RawSettings, ReadOnlyInput,
-    VerifiedBytes, inspect, neutral_targets, normalize_with, platform_developer,
+    VerifiedBytes, exposure_plan, inspect, neutral_targets, normalize_with, platform_developer,
+    working_with_exposure,
 };
 
 /// 登记文件里每份样片的代号与 IFD0 方向（本机独立核对的结论）。
@@ -587,4 +588,78 @@ fn extreme_offsets_do_not_collapse_into_each_other() {
     assert!(rb_cold < rb_base && rb_base < rb_hot, "极值处单调性丢失");
     assert!(cold.as_slice().iter().all(|v| v.is_finite()));
     assert!(hot.as_slice().iter().all(|v| v.is_finite()));
+}
+
+/// 全图均值，用来量"变亮了多少倍"。
+fn mean_r(image: &WorkingImage) -> f64 {
+    let mut sum = 0.0;
+    let mut n = 0.0;
+    let step_x = (image.width() / 64).max(1);
+    let step_y = (image.height() / 64).max(1);
+    let mut y = 0;
+    while y < image.height() {
+        let mut x = 0;
+        while x < image.width() {
+            if let Some(px) = image.pixel(x, y) {
+                sum += f64::from(px[0]);
+                n += 1.0;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    sum / n
+}
+
+#[test]
+#[ignore = "需要本机许可 NEF 样片（不入库），由任务 3.5／7.2 执行并记录"]
+fn raw_exposure_goes_to_the_developer_exactly_once() {
+    // V08、V09：RAW 的 EV 只进显影参数，工作图上不得再叠同一增益。
+    // 判据用倍率而不是"看着变亮了"：本机实测 RAW 显影曲线在 0→+1EV 约 ×2.2，
+    // 若又被叠了一次 2^EV，比值会跳到 ≈4.9，直接越过上界。
+    let table = register();
+    let sample = &SAMPLES[0];
+    let bytes = verified_for(sample, &table);
+    let limits = Limits::default();
+    let source = inspect(&bytes, &limits).unwrap();
+    assert_eq!(source.source_kind(), lumicraft_core::SourceKind::Raw);
+
+    let plan0 = exposure_plan(&source, 0.0).unwrap();
+    assert_eq!(plan0.stages(), Vec::<&'static str>::new());
+    let base = normalize_with(&source, &bytes, &limits).unwrap();
+    let via_plan = working_with_exposure(&source, &bytes, &limits, &plan0).unwrap();
+    assert_eq!(
+        via_plan.data(),
+        base.data(),
+        "零 EV 必须与零调整显影逐样本一致"
+    );
+
+    let mut ratios = Vec::new();
+    for ev in [-1.0f32, 1.0, 2.0] {
+        let plan = exposure_plan(&source, ev).unwrap();
+        assert_eq!(plan.stages(), vec!["raw_develop.exposure"]);
+        assert_eq!(plan.working_gain_ev(), None, "RAW 计划不得携带工作图增益");
+        let img = working_with_exposure(&source, &bytes, &limits, &plan).unwrap();
+        assert_eq!(
+            (img.width(), img.height()),
+            (base.width(), base.height()),
+            "改 EV 不该改变尺寸"
+        );
+        ratios.push((ev, mean_r(&img) / mean_r(&base)));
+    }
+    for (ev, r) in &ratios {
+        println!("RAW {ev:+.1}EV 相对 0EV 的 R 均值倍率：{r:.4}");
+    }
+    // 单调
+    assert!(ratios[0].1 < 1.0 && ratios[1].1 > 1.0 && ratios[2].1 > ratios[1].1);
+    // 一次而非两次：+1EV 的倍率落在 (1, 3) 而不是 (2, 9)
+    assert!(
+        ratios[1].1 > 1.2 && ratios[1].1 < 3.0,
+        "+1EV 倍率 {:.3} 不像只施加了一次",
+        ratios[1].1
+    );
+    // 漏调：把计划换成普通图增益，RAW 源必须拒绝
+    let mismatch = ExposurePlan::compile(lumicraft_core::SourceKind::Ordinary, 1.0);
+    let e = working_with_exposure(&source, &bytes, &limits, &mismatch).unwrap_err();
+    assert_eq!(e.stage(), lumicraft_io::Stage::Param);
 }

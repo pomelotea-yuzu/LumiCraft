@@ -10,6 +10,7 @@
 use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat as ImageCrateFormat, ImageReader};
+use lumicraft_core::ExposurePlan;
 use lumicraft_core::grid::Orientation;
 use lumicraft_core::{WorkingImage, estimate_bytes};
 
@@ -355,7 +356,7 @@ pub fn normalize_with(
         ));
     }
     if source.container.is_raw() {
-        return develop_raw(source, bytes, limits);
+        return develop_raw_with(source, bytes, limits, RawSettings::default());
     }
     let (w, h, samples) = decode_to_rgba16(bytes.bytes(), source.container)?;
     if (w, h) != source.stored_size {
@@ -407,15 +408,88 @@ pub fn normalize_with(
     Ok(work)
 }
 
+/// 按源编译曝光计划（任务 3.5）。计划是**唯一**决定曝光落在哪一层的地方，
+/// 预览与导出都必须拿同一份，否则两条路径可能各算一遍。
+///
+/// # Errors
+///
+/// 非有限 EV → `param/invalid_value`（越界归 `ParamSpec`，见 3.3）。
+pub fn exposure_plan(source: &SourceRef, ev: f32) -> Result<ExposurePlan, IoError> {
+    if !ev.is_finite() {
+        return Err(IoError::with_note(
+            Stage::Param,
+            IoErrorCode::InvalidValue,
+            "曝光值非有限",
+        ));
+    }
+    Ok(ExposurePlan::compile(source.source_kind(), ev))
+}
+
+/// 用同一份计划把工作像素取出来（任务 3.5 的执行侧）。
+///
+/// 普通图 = 规范化 + **一次**线性增益；RAW = 把 EV 交显影后端，工作图上不再叠同一增益 op。
+/// 两条分支都过 [`ExposurePlan::audit_chain`]：漏调与双调在这里就会失败，
+/// 而不是留到肉眼比较"好像变亮了"。
+///
+/// # Errors
+///
+/// 沿用 [`inspect`]／[`normalize`] 的分类，外加 `param/invalid_value` 表示审计不通过。
+pub fn working_with_exposure(
+    source: &SourceRef,
+    bytes: &VerifiedBytes,
+    limits: &Limits,
+    plan: &ExposurePlan,
+) -> Result<WorkingImage, IoError> {
+    if plan.source != source.source_kind() {
+        return Err(IoError::with_note(
+            Stage::Param,
+            IoErrorCode::InvalidValue,
+            "计划的源类型与当前源不符",
+        ));
+    }
+    ExposurePlan::audit_chain(&[plan.step])
+        .map_err(|e| IoError::with_note(Stage::Param, IoErrorCode::InvalidValue, e.note()))?;
+    plan.audit(plan.ev)
+        .map_err(|_| IoError::with_note(Stage::Param, IoErrorCode::InvalidValue, "曝光漏调"))?;
+    match plan.source {
+        lumicraft_core::SourceKind::Raw => {
+            if plan.working_gain_ev().is_some() {
+                // 显影已经吃了 EV，这里出现工作图增益就是双调
+                return Err(IoError::with_note(
+                    Stage::Param,
+                    IoErrorCode::InvalidValue,
+                    "RAW 计划不得携带工作图增益",
+                ));
+            }
+            develop_raw_with(
+                source,
+                bytes,
+                limits,
+                RawSettings {
+                    exposure_ev: plan.develop_exposure().unwrap_or(0.0),
+                    temperature_offset: 0.0,
+                    tint_offset: 0.0,
+                },
+            )
+        }
+        lumicraft_core::SourceKind::Ordinary => {
+            let mut image = normalize_with(source, bytes, limits)?;
+            plan.apply_working(&mut image);
+            Ok(image)
+        }
+    }
+}
+
 /// 零调整显影：把 RAW 直接送到工作像素（任务 3.1）。
 ///
 /// 这里**只**做三件事：把已核对的字节交给适配器、核对适配器结论与 `inspect` 一致、
 /// 确认方向由适配器应用。任何不一致都报错，不用"看起来能用"糊过去。
 /// 用户曝光属于成像计划（3.5），不在这一层叠加。
-fn develop_raw(
+fn develop_raw_with(
     source: &SourceRef,
     bytes: &VerifiedBytes,
     limits: &Limits,
+    settings: RawSettings,
 ) -> Result<WorkingImage, IoError> {
     let exif_orientation = match source.orientation {
         OrientationState::Missing => None,
@@ -430,7 +504,7 @@ fn develop_raw(
     let req = RawRequest {
         bytes,
         container: source.container,
-        settings: RawSettings::default(),
+        settings,
         limits,
         exif_orientation,
     };
@@ -569,6 +643,68 @@ mod tests {
         let v = fake_nikon_tiff();
         let e = decode_to_rgba16(&v, Container::Raw(crate::probe::RawFlavor::Nikon)).unwrap_err();
         assert_eq!(e.code(), IoErrorCode::UnsupportedFormat);
+    }
+
+    #[test]
+    fn ordinary_exposure_is_applied_exactly_once_on_the_working_image() {
+        // V08：普通图走工作图上的一次线性增益，倍率精确 2^EV，alpha 不动
+        let png = png_2x2(&[64, 64, 64, 255]);
+        let bytes = verified(png);
+        let source = inspect(&bytes, &Limits::default()).unwrap();
+        assert_eq!(source.source_kind(), lumicraft_core::SourceKind::Ordinary);
+        let base = normalize_with(&source, &bytes, &Limits::default()).unwrap();
+        let base_v = base.pixel(1, 1).unwrap()[0];
+        assert!(base_v > 0.0, "灰块应解出正的线性值");
+
+        for (ev, want) in [(1.0f32, 2.0f32), (-1.0, 0.5), (2.0, 4.0)] {
+            let plan = exposure_plan(&source, ev).unwrap();
+            assert_eq!(plan.stages(), vec!["working.linear_gain"]);
+            assert_eq!(plan.develop_exposure(), None, "普通图不得走显影旋钮");
+            let got = working_with_exposure(&source, &bytes, &Limits::default(), &plan).unwrap();
+            for y in 0..2 {
+                for x in 0..2 {
+                    let px = got.pixel(x, y).unwrap();
+                    assert!(
+                        (px[0] - base_v * want).abs() < 1e-6,
+                        "{ev}EV 处 ({x},{y}) = {px:?}，期望 {}",
+                        base_v * want
+                    );
+                    assert_eq!(px[3], 1.0, "增益不得动 alpha");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ev_zero_changes_nothing_and_nan_is_refused() {
+        let png = png_2x2(&[128, 96, 40, 255]);
+        let bytes = verified(png);
+        let source = inspect(&bytes, &Limits::default()).unwrap();
+        let base = normalize_with(&source, &bytes, &Limits::default()).unwrap();
+        let plan = exposure_plan(&source, 0.0).unwrap();
+        assert_eq!(plan.stages(), Vec::<&'static str>::new());
+        let same = working_with_exposure(&source, &bytes, &Limits::default(), &plan).unwrap();
+        assert_eq!(same.data(), base.data());
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let e = exposure_plan(&source, v).unwrap_err();
+            assert_eq!(e.stage(), Stage::Param);
+            assert_eq!(e.code(), IoErrorCode::InvalidValue);
+        }
+    }
+
+    #[test]
+    fn plan_built_for_the_wrong_source_is_rejected() {
+        // 双调的另一种形态：拿普通图增益计划去喂 RAW 源（或反之），必须在执行前就被拒
+        let png = png_2x2(&[64, 64, 64, 255]);
+        let bytes = verified(png);
+        let source = inspect(&bytes, &Limits::default()).unwrap();
+        let wrong = ExposurePlan::compile(lumicraft_core::SourceKind::Raw, 1.0);
+        let e = working_with_exposure(&source, &bytes, &Limits::default(), &wrong).unwrap_err();
+        assert_eq!(e.stage(), Stage::Param);
+        assert_eq!(
+            e.to_string(),
+            "io.param.invalid_value (计划的源类型与当前源不符)"
+        );
     }
 
     #[test]

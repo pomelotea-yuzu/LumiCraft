@@ -100,6 +100,16 @@ pub struct SourceRef {
 }
 
 impl SourceRef {
+    /// 参数适用性判定用的源类型（选型 §3）。RAW 走显影参数，普通图走工作图增益。
+    #[must_use]
+    pub fn source_kind(&self) -> lumicraft_core::SourceKind {
+        if self.container.is_raw() {
+            lumicraft_core::SourceKind::Raw
+        } else {
+            lumicraft_core::SourceKind::Ordinary
+        }
+    }
+
     /// 用于日志／IPC 的稳定标识：**只有**内容身份短前缀与容器类别。
     #[must_use]
     pub fn log_label(&self) -> String {
