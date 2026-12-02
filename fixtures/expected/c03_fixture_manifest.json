@@ -1,0 +1,94 @@
+{
+  "generator": "fixtures/tools/gen_c03_fixtures.py",
+  "canonical": {
+    "size": [320, 192],
+    "file": "o_canonical.png",
+    "sha256": "8830fb8d2c870a757887a0e4d063d63b29ad5ca2abdb375fe95e7ccfe6633a95",
+    "background": [190, 190, 190]
+  },
+  "orientation_definition_check": ["orientation 1: 往返恒等成立（0 像素差）", "orientation 2: 往返恒等成立（0 像素差）", "orientation 3: 往返恒等成立（0 像素差）", "orientation 4: 往返恒等成立（0 像素差）", "orientation 5: 往返恒等成立（0 像素差）", "orientation 6: 往返恒等成立（0 像素差）", "orientation 7: 往返恒等成立（0 像素差）", "orientation 8: 往返恒等成立（0 像素差）"],
+  "profiles": {
+    "wide_input": {
+      "source_path": "/System/Library/ColorSync/Profiles/Display P3.icc",
+      "sha256": "0ff6958f98684c61f6bbdce1368ddeaf3873baf84545baba482e920d92a914c0",
+      "bytes": 536,
+      "parsed": {
+        "name": "system Display P3",
+        "bytes": 536,
+        "matrix_rows": [
+          [0.515121, 0.291977, 0.157104],
+          [0.241196, 0.692245, 0.066574],
+          [-0.001053, 0.041885, 0.784073]
+        ],
+        "wtpt": [0.964188, 1.0, 0.82489],
+        "trc": [
+          {
+            "kind": "para",
+            "params": {
+              "g": 2.399994,
+              "a": 0.947861,
+              "b": 0.052139,
+              "c": 0.077393,
+              "d": 0.040451
+            }
+          },
+          {
+            "kind": "para",
+            "params": {
+              "g": 2.399994,
+              "a": 0.947861,
+              "b": 0.052139,
+              "c": 0.077393,
+              "d": 0.040451
+            }
+          },
+          {
+            "kind": "para",
+            "params": {
+              "g": 2.399994,
+              "a": 0.947861,
+              "b": 0.052139,
+              "c": 0.077393,
+              "d": 0.040451
+            }
+          }
+        ],
+        "chad": [
+          [1.047882, 0.022919, -0.050201],
+          [0.029587, 0.990479, -0.017059],
+          [-0.009232, 0.015076, 0.751678]
+        ]
+      },
+      "note": "macOS 自带标准 profile，不入库；按路径+SHA-256 固定身份"
+    },
+    "srgb_reference": {
+      "sha256": "f05e871ae8d9f56127c6d4c5af6e77b7a2980e1fce8c2155188a813b71e323df",
+      "source": "Little CMS built-in sRGB"
+    }
+  },
+  "reference_tool": {
+    "engine": "Little CMS 2.17",
+    "host": "Pillow (system python3)",
+    "intent": "relative colorimetric (1)",
+    "bpc": false,
+    "command": "python3 fixtures/tools/gen_c03_fixtures.py --out artifacts/c03-fixtures"
+  },
+  "counts": {
+    "direction_rows": 11,
+    "color_blocks": 15,
+    "declarations": 13
+  },
+  "tables": ["c03_direction_table.json", "c03_color_table.json", "c03_precision_alpha_table.json", "c03_ev_reference_table.json"],
+  "v06": {
+    "order": "straight -> premultiply -> weighted linear sum -> unpremultiply -> sRGB EOCF -> round",
+    "workspace": "线性、扩展值、f32；到共享输出阶段才钳位与量化",
+    "transparent_normalization": "alpha 为 0 时输出 RGBA 全 0",
+    "rounding": "half-up 到最近整数",
+    "alpha_quantization": "linear: round(A · 255)，不做 sRGB 编码"
+  },
+  "v08": {
+    "exposure.ev=0": 0.0212190104,
+    "exposure.ev=+1": 0.0424380208,
+    "exposure.ev=-1": 0.0106095052
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "block_code": 40,
+  "block_xy": [32, 64, 32],
+  "linear_at_0ev": 0.0212190104,
+  "expected_linear": {
+    "exposure.ev=0": 0.0212190104,
+    "exposure.ev=+1": 0.0424380208,
+    "exposure.ev=-1": 0.0106095052
+  },
+  "gain_definition": "gain = 2^EV，普通图在工作线性空间只乘一次",
+  "tolerance_absolute": 1e-06,
+  "must_not": ["提前钳到 [0,1] 之前的 8-bit 域", "预览与导出各乘一次（双调）"]
+}

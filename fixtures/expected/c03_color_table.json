@@ -1,0 +1,381 @@
+{
+  "profiles": {
+    "wide_input": {
+      "source_path": "/System/Library/ColorSync/Profiles/Display P3.icc",
+      "sha256": "0ff6958f98684c61f6bbdce1368ddeaf3873baf84545baba482e920d92a914c0",
+      "bytes": 536,
+      "parsed": {
+        "name": "system Display P3",
+        "bytes": 536,
+        "matrix_rows": [
+          [0.515121, 0.291977, 0.157104],
+          [0.241196, 0.692245, 0.066574],
+          [-0.001053, 0.041885, 0.784073]
+        ],
+        "wtpt": [0.964188, 1.0, 0.82489],
+        "trc": [
+          {
+            "kind": "para",
+            "params": {
+              "g": 2.399994,
+              "a": 0.947861,
+              "b": 0.052139,
+              "c": 0.077393,
+              "d": 0.040451
+            }
+          },
+          {
+            "kind": "para",
+            "params": {
+              "g": 2.399994,
+              "a": 0.947861,
+              "b": 0.052139,
+              "c": 0.077393,
+              "d": 0.040451
+            }
+          },
+          {
+            "kind": "para",
+            "params": {
+              "g": 2.399994,
+              "a": 0.947861,
+              "b": 0.052139,
+              "c": 0.077393,
+              "d": 0.040451
+            }
+          }
+        ],
+        "chad": [
+          [1.047882, 0.022919, -0.050201],
+          [0.029587, 0.990479, -0.017059],
+          [-0.009232, 0.015076, 0.751678]
+        ]
+      },
+      "note": "macOS 自带标准 profile，不入库；按路径+SHA-256 固定身份"
+    },
+    "srgb_reference": {
+      "sha256": "f05e871ae8d9f56127c6d4c5af6e77b7a2980e1fce8c2155188a813b71e323df",
+      "source": "Little CMS built-in sRGB"
+    }
+  },
+  "reference_tool": {
+    "engine": "Little CMS 2.17",
+    "host": "Pillow (system python3)",
+    "intent": "relative colorimetric (1)",
+    "bpc": false,
+    "command": "python3 fixtures/tools/gen_c03_fixtures.py --out artifacts/c03-fixtures"
+  },
+  "color_blocks": [
+    {
+      "src_rgb": [124, 240, 244],
+      "block_xy": [24, 128],
+      "group": "strict_in_gamut",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.050915, 0.899542, 0.921092],
+      "clipped": false,
+      "expected_srgb_lcms": [64, 243, 246],
+      "crosscheck_srgb_analytic": [64, 243, 246],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 60,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [124, 240, 124],
+      "block_xy": [48, 128],
+      "group": "strict_in_gamut",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.050915, 0.899542, 0.148873],
+      "clipped": false,
+      "expected_srgb_lcms": [64, 243, 108],
+      "crosscheck_srgb_analytic": [64, 243, 108],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 60,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [104, 188, 240],
+      "block_xy": [72, 128],
+      "group": "strict_in_gamut",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.056466, 0.518217, 0.914748],
+      "clipped": false,
+      "expected_srgb_lcms": [67, 191, 245],
+      "crosscheck_srgb_analytic": [67, 191, 245],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 37,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [248, 244, 100],
+      "block_xy": [96, 128],
+      "group": "strict_in_gamut",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.946338, 0.90323, 0.05037],
+      "clipped": false,
+      "expected_srgb_lcms": [249, 244, 63],
+      "crosscheck_srgb_analytic": [249, 244, 63],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 37,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [236, 188, 88],
+      "block_xy": [120, 128],
+      "group": "strict_in_gamut",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.914346, 0.488757, 0.051148],
+      "clipped": false,
+      "expected_srgb_lcms": [245, 186, 64],
+      "crosscheck_srgb_analytic": [245, 186, 64],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 24,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [128, 188, 244],
+      "block_xy": [144, 128],
+      "group": "strict_in_gamut",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.151308, 0.51496, 0.949794],
+      "clipped": false,
+      "expected_srgb_lcms": [108, 190, 249],
+      "crosscheck_srgb_analytic": [108, 190, 249],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 20,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [150, 70, 68],
+      "block_xy": [168, 128],
+      "group": "strict_in_gamut",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.359805, 0.050994, 0.052679],
+      "clipped": false,
+      "expected_srgb_lcms": [162, 64, 65],
+      "crosscheck_srgb_analytic": [162, 64, 65],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 12,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [184, 184, 84],
+      "block_xy": [192, 128],
+      "group": "strict_in_gamut",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.47932, 0.47932, 0.050254],
+      "clipped": false,
+      "expected_srgb_lcms": [184, 184, 63],
+      "crosscheck_srgb_analytic": [184, 184, 63],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 21,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [64, 64, 64],
+      "block_xy": [24, 148],
+      "group": "neutral",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.051269, 0.051269, 0.051269],
+      "clipped": false,
+      "expected_srgb_lcms": [64, 64, 64],
+      "crosscheck_srgb_analytic": [64, 64, 64],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 0,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [128, 128, 128],
+      "block_xy": [48, 148],
+      "group": "neutral",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.215861, 0.215861, 0.215861],
+      "clipped": false,
+      "expected_srgb_lcms": [128, 128, 128],
+      "crosscheck_srgb_analytic": [128, 128, 128],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 0,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [192, 192, 192],
+      "block_xy": [72, 148],
+      "group": "neutral",
+      "channel_grades": ["strict", "strict", "strict"],
+      "target_linear": [0.527115, 0.527115, 0.527115],
+      "clipped": false,
+      "expected_srgb_lcms": [192, 192, 192],
+      "crosscheck_srgb_analytic": [192, 192, 192],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 0,
+      "strict_channels": [0, 1, 2],
+      "usable_for_2_code_tolerance": true
+    },
+    {
+      "src_rgb": [236, 28, 36],
+      "block_xy": [96, 148],
+      "group": "saturated_out_of_gamut",
+      "channel_grades": ["clipped", "clipped", "toe"],
+      "target_linear": [1.024834, -0.023182, 0.001985],
+      "clipped": true,
+      "expected_srgb_lcms": [255, 0, 6],
+      "crosscheck_srgb_analytic": [255, 0, 7],
+      "per_channel_crosscheck_delta": [0, 0, 1],
+      "max_delta_on_strict_channels": null,
+      "retie_delta": 29,
+      "strict_channels": [],
+      "usable_for_2_code_tolerance": false
+    },
+    {
+      "src_rgb": [0, 168, 82],
+      "block_xy": [120, 148],
+      "group": "saturated_out_of_gamut",
+      "channel_grades": ["clipped", "strict", "strict"],
+      "target_linear": [-0.088065, 0.408043, 0.061872],
+      "clipped": true,
+      "expected_srgb_lcms": [0, 171, 70],
+      "crosscheck_srgb_analytic": [0, 171, 70],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 12,
+      "strict_channels": [1, 2],
+      "usable_for_2_code_tolerance": false
+    },
+    {
+      "src_rgb": [0, 90, 170],
+      "block_xy": [144, 148],
+      "group": "saturated_out_of_gamut",
+      "channel_grades": ["clipped", "strict", "strict"],
+      "target_linear": [-0.022994, 0.106542, 0.43345],
+      "clipped": true,
+      "expected_srgb_lcms": [0, 92, 176],
+      "crosscheck_srgb_analytic": [0, 92, 176],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 6,
+      "strict_channels": [1, 2],
+      "usable_for_2_code_tolerance": false
+    },
+    {
+      "src_rgb": [226, 0, 122],
+      "block_xy": [168, 148],
+      "group": "saturated_out_of_gamut",
+      "channel_grades": ["strict", "clipped", "strict"],
+      "target_linear": [0.931567, -0.03199, 0.198808],
+      "clipped": true,
+      "expected_srgb_lcms": [247, 0, 123],
+      "crosscheck_srgb_analytic": [247, 0, 123],
+      "per_channel_crosscheck_delta": [0, 0, 0],
+      "max_delta_on_strict_channels": 0,
+      "retie_delta": 21,
+      "strict_channels": [0, 2],
+      "usable_for_2_code_tolerance": false
+    }
+  ],
+  "declarations": [
+    {
+      "kind": "jpeg_wide_icc",
+      "file": "c_wide.jpg",
+      "sha256": "4611d0231b0e0af6c7665163ffffcf6dc2b9c4fece780ca99ff25351eddd4599",
+      "chunks_or_markers": "APP2 icc_profile present=True"
+    },
+    {
+      "kind": "png_wide_iccp",
+      "file": "c_wide.png",
+      "sha256": "ce398bc271a2eae208dfad584a184ea04cdba6adf768aea7f0bf05e3c9b79d68",
+      "chunks_or_markers": "iCCP(lumiwide)"
+    },
+    {
+      "kind": "png_srgb_intent_perceptual",
+      "file": "c_srgb.png",
+      "sha256": "35fafee37d35b14d146c837550eb7d34ee808ba83b9e471f9633d84e204c414b",
+      "chunks_or_markers": "sRGB intent=0"
+    },
+    {
+      "kind": "png_srgb_intent_relative",
+      "file": "c_srgb_relative.png",
+      "sha256": "cdff9c5214e037f503e23b696b12759d744a50ceb56a79963a069430473409d1",
+      "chunks_or_markers": "sRGB intent=1"
+    },
+    {
+      "kind": "jpeg_srgb_icc",
+      "file": "c_srgb.jpg",
+      "sha256": "320cd4a03f31f47617226d1faf7dc7d35212e8bc9c6a416a2df00a2a4e541231",
+      "chunks_or_markers": "APP2 icc_profile = built-in sRGB"
+    },
+    {
+      "kind": "jpeg_no_declaration",
+      "file": "c_undeclared.jpg",
+      "sha256": "b5b187c35079c257f271c11825907832b82656770b6b41559f6befcd3657036c",
+      "chunks_or_markers": "icc present=False"
+    },
+    {
+      "kind": "png_no_declaration",
+      "file": "c_undeclared.png",
+      "sha256": "89632f0ea3921b2ef2413e06a7d239b60c92dfa8fdd50a24eb2c99225bedaf53",
+      "chunks_or_markers": "no iCCP/sRGB/gAMA/cHRM"
+    },
+    {
+      "kind": "png_corrupt_icc",
+      "file": "c_corrupt_icc.png",
+      "sha256": "ed00073b2f8be90a83a8da784f6d553eddc9e90dab3963a34b1544cb2eef5fe2",
+      "chunks_or_markers": "iCCP payload mutated (tag count byte + name byte)"
+    },
+    {
+      "kind": "png_truncated_icc",
+      "file": "c_truncated_icc.png",
+      "sha256": "d56ca73b613423dc322d836b65b82238ce7cb7f0aa8a4eaf96a3142701e2d2de",
+      "chunks_or_markers": "iCCP payload truncated to half"
+    },
+    {
+      "kind": "png_iccp_plus_srgb",
+      "file": "c_conflicting.png",
+      "sha256": "56685bc94339bfbe42ca60f5e51c62c87e5a0105fcbf7f04348bf7be9a1b2ad6",
+      "chunks_or_markers": "iCCP(lumiwide) + sRGB(1) — 冲突声明"
+    },
+    {
+      "kind": "png_gama_chrm_only",
+      "file": "c_gamma_chrm_only.png",
+      "sha256": "f4169478c44c0d9d672c22133a2c775bc55d863742d19bff3452385f27adcfec",
+      "chunks_or_markers": "gAMA 1/2.2 + cHRM(sRGB) — 未被当前实现覆盖的声明"
+    },
+    {
+      "kind": "png_16bit_gray_steps",
+      "file": "c_16bit_gray.png",
+      "sha256": "9765f4f4ccfc75f69fc5ad1155a272758adbf99686495613ca4bede4149b7057",
+      "chunks_or_markers": "adjacent 16-bit steps [0, 1, 2, 3, 65280, 65281, 65534, 65535]"
+    },
+    {
+      "kind": "png_alpha_edge_hidden_color",
+      "file": "c_alpha_edge.png",
+      "sha256": "6f62a5bacdf00cf18a3cf3ca390093e66ad8c0d9d8db60792ecd51faf34becf0",
+      "chunks_or_markers": "opaque|a=128|a=0 带隐藏色 (255,0,255)"
+    }
+  ],
+  "block_layout": {
+    "size": 16,
+    "y": 120,
+    "x0": 16,
+    "pitch": 24
+  }
+}

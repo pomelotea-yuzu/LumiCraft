@@ -1,0 +1,40 @@
+{
+  "formula": {
+    "order": "straight -> premultiply -> weighted linear sum -> unpremultiply -> sRGB EOCF -> round",
+    "workspace": "线性、扩展值、f32；到共享输出阶段才钳位与量化",
+    "transparent_normalization": "alpha 为 0 时输出 RGBA 全 0",
+    "rounding": "half-up 到最近整数",
+    "alpha_quantization": "linear: round(A · 255)，不做 sRGB 编码"
+  },
+  "input_samples": {
+    "opaque_red": {
+      "rgba8": [200, 40, 40, 255],
+      "note": "不透明侧"
+    },
+    "semi_blue": {
+      "rgba8": [40, 120, 220, 128],
+      "note": "半透明边缘"
+    },
+    "transparent_hidden": {
+      "rgba8": [255, 0, 255, 0],
+      "note": "全透明下隐藏色，不得混入"
+    },
+    "opaque_white": {
+      "rgba8": [255, 255, 255, 255],
+      "note": "白底参照"
+    }
+  },
+  "expected_rgba8": {
+    "two_opaque_half": [230, 189, 189, 255],
+    "opaque_plus_semi_half": [168, 78, 138, 192],
+    "semi_plus_full_transparent_half": [40, 120, 220, 64],
+    "opaque_plus_full_transparent_half": [200, 40, 40, 128],
+    "all_full_transparent": [0, 0, 0, 0]
+  },
+  "bit16_adjacent_steps": {
+    "inputs": [0, 1, 2, 3, 32767, 32768, 65532, 65533, 65534, 65535],
+    "requirement": "相邻级差（含 0/1、65534/65535）在工作缓存里必须仍可区分，即 16-bit 输入不得先降到 8-bit 再升精度",
+    "expected_linear": [0.0, 1.5259e-05, 3.0518e-05, 4.57771e-05, 0.4999923705, 0.5000076295, 0.9999542229, 0.999969482, 0.999984741, 1.0],
+    "note": "16-bit 灰阶按线性编码夹具处理；若实现按 16-bit sRGB 存储，须另行登记 EOTF，不默认与 8-bit sRGB 同曲线"
+  }
+}

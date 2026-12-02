@@ -11,3 +11,13 @@
 - 人像边缘：mask 羽化。
 
 约定：生成脚本可复现；大于 10MB 需登记豁免。
+
+## C03 方向／色彩夹具
+
+- `tools/gen_c03_fixtures.py`：生成 O（方向 1–8／缺失／非法）与 C（宽色域 ICC、无声明、
+  损坏／冲突／仅 gamma-chrm、16-bit 级差、透明彩边）夹具，并写出**独立期望值表**。
+- `tools/verify_c03_fixtures.py`：用独立解码器复验期望表（方向坐标映射、色彩期望值）。
+- `tools/c03_color.py`、`tools/c03_profile.py`、`tools/c03_png.py`：色彩数学、ICC 读取、
+  chunk 级 PNG 容器。三者只增测试工具，不进入应用运行依赖。
+- 期望表写入 `fixtures/expected/`（入库）；图片产物写入 `artifacts/c03-fixtures/`（不入库）。
+- 口径与实测偏差见 `openspec/changes/2026-12-02-establish-macos-image-pipeline/implementation/03-fixtures.md`。
