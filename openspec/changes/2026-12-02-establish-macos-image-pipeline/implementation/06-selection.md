@@ -46,7 +46,7 @@
 | 显影器 | `CIRAWFilter(imageData:identifierHint:)`（字节入口，实测等价于 URL 入口） |
 | 厂商 RAW UTI | 由**内容**识别（NEF 在 ImageIO 里只报 `public.tiff`，不可用）；本机登记 `com.nikon.raw-image` |
 | 零调整基准 | **解码器原始中性值**（`neutralTemperature` / `neutralTint` 的初值），不是任何 UI 数字 |
-| 用户曝光 | 只映射到 `filter.exposure`，**不再追加同一曝光 op**；基础解码器偏置不算第二个用户增益 |
+| 用户曝光 | 只映射到 `filter.exposure`，**不再追加同一曝光 op**（3.5 已在计划层分开）；基础解码器偏置不算第二个用户增益。注意 `filter.exposure` 不是纯线性增益：本机 +1EV 实测 ×2.22（普通图增益精确 ×2.000），**同一 EV 在两类源上观感不等价** |
 | 两轴独立性 | 单改一轴不得覆盖另一轴的选择或基准；组合后可各自复位 —— **3.4 实测成立**：单轴归零后画面与"只动另一轴"逐样本一致 |
 | 映射版本 | `RAW_MAPPING_VERSION = "1"`（3.4 定案，见 [12](./12-raw-mapping.md)）：色温 `mired = 基准mired − 偏移×100` 再取倒数，色调 `tint = 基准tint + 偏移×100`；符号由独立扫描确认（抬高 `neutralTemperature` 变暖） |
 | 可用区间 | **`[-1, +1]` 全程可用**：本机三张样片在 9 档网格上 `R−B`／`G−B` 均严格单调、相邻档不同值、无 NaN，端点换算后为 2711–5919K（R-C）／3228–9108K（R-A）／3289–9611K（R-B），全部落在独立扫描确认的单调窗口（2200–11000K）之内 |
