@@ -65,6 +65,11 @@ fn references() -> Vec<Reference> {
         .expect("read refs dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        // 同目录下还有 raw_param_sweep.swift 写的 params-*.json，别把它当成样片对照
+        .filter(|p| {
+            !p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("params-"))
+        })
         .collect();
     entries.sort();
     assert!(!entries.is_empty(), "{} 下没有对照 JSON", dir.display());
@@ -290,5 +295,144 @@ fn reference_records_defaults_and_neutral_baseline() {
             n["temperature"].as_f64().unwrap() > 1000.0,
             "中性色温应为开尔文量级"
         );
+    }
+}
+
+/// 目录里所有 `params-*.json`（扫描产物）。
+fn sweep_files() -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(refs_dir())
+        .expect("读目录")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("params-"))
+        })
+        .collect();
+    assert!(
+        !files.is_empty(),
+        "先跑 raw_param_sweep.swift 生成 params 扫描"
+    );
+    files.sort();
+    files
+}
+
+/// 从一份扫描表里按前缀取档。
+///
+/// 必须**逐文件**判单调：三份样片的基准色温和画面内容都不同，跨样片混排会把
+/// R-A 的 11000K 和 R-C 的 2200K 摆在同一条曲线上比。
+#[allow(clippy::type_complexity)]
+fn sweep_rows(path: &Path, prefix: &str) -> Vec<(String, f64, f64, f64)> {
+    // (label, 旋钮值, mean_r−mean_b, mean_g−mean_b)
+    let rows: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    rows.iter()
+        .filter_map(|row| {
+            let label = row["label"].as_str()?.strip_prefix(prefix)?;
+            let value = label.parse::<f64>().ok()?;
+            Some((
+                row["label"].as_str().unwrap().to_owned(),
+                value,
+                row["mean_r"].as_f64().unwrap() - row["mean_b"].as_f64().unwrap(),
+                row["mean_g"].as_f64().unwrap() - row["mean_b"].as_f64().unwrap(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "需要 raw_param_sweep.swift 的扫描产物"]
+fn independent_sweep_pins_the_axis_signs() {
+    // 符号不是从我们的映射里推出来的，而是独立扫描的原生响应：
+    // `neutralTemperature` 抬高 ⇒ R−B 单调上升（变暖）；`neutralTint` 抬高 ⇒ G−B 单调下降（偏品红）。
+    for path in sweep_files() {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let mut temps = sweep_rows(&path, "temp=");
+        assert!(temps.len() >= 7, "{name} 色温档数不足：{}", temps.len());
+        temps.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut last = f64::NEG_INFINITY;
+        for (label, value, rb, _) in &temps {
+            assert!(
+                *rb > last + 1e-4,
+                "{name} {label}（{value:.0}K）R−B 未随色温上升：{rb} vs {last}"
+            );
+            last = *rb;
+        }
+        let mut tints = sweep_rows(&path, "tint=");
+        assert!(tints.len() >= 7, "{name} 色调档数不足：{}", tints.len());
+        tints.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut last = f64::INFINITY;
+        for (label, value, _, gb) in &tints {
+            assert!(
+                *gb < last - 1e-4,
+                "{name} {label}（{value}）G−B 未随色调下降：{gb} vs {last}"
+            );
+            last = *gb;
+        }
+        println!("{name}: 色温与色调两向单调性均由独立扫描确认");
+    }
+}
+
+#[test]
+#[ignore = "需要 raw_param_sweep.swift 的扫描产物"]
+fn platform_reset_is_clean_and_our_domain_stays_out_of_the_collapse_zone() {
+    // 全复位必须逐值等于基线（平台自己不会留下 WB 残差）；
+    // 而绝对档位推到极端时两极会同值（本机三份样片都复现）——
+    // 所以映射后的可用端点必须落在实测单调窗口内部。
+    for path in sweep_files() {
+        let rows: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let find = |label: &str| -> &Value {
+            rows.iter()
+                .find(|r| r["label"].as_str() == Some(label))
+                .unwrap_or_else(|| panic!("{} 缺 {label} 档", path.display()))
+        };
+        let base = find("baseline");
+        let reset = find("全复位");
+        for key in ["mean_r", "mean_g", "mean_b"] {
+            assert_eq!(
+                reset[key].as_f64().unwrap(),
+                base[key].as_f64().unwrap(),
+                "{} 全复位与基线不逐位一致（{key}）",
+                path.display()
+            );
+        }
+        let hot = find("极值两档");
+        let cold = find("负极值两档");
+        assert_eq!(
+            hot["mean_r"].as_f64().unwrap(),
+            cold["mean_r"].as_f64().unwrap(),
+            "极端档意外地不同——塌陷区结论需要重新核对"
+        );
+        // 我们的端点：由同一份基准值经产品映射算出，必须留在实测单调窗口内
+        let neutral = lumicraft_io::RawNeutral {
+            temperature: base["readback_temp"].as_f64().unwrap() as f32,
+            tint: base["readback_tint"].as_f64().unwrap() as f32,
+        };
+        let cool = lumicraft_io::neutral_targets(
+            neutral,
+            &lumicraft_io::RawSettings {
+                exposure_ev: 0.0,
+                temperature_offset: -1.0,
+                tint_offset: 0.0,
+            },
+        )
+        .unwrap()
+        .0;
+        let warm = lumicraft_io::neutral_targets(
+            neutral,
+            &lumicraft_io::RawSettings {
+                exposure_ev: 0.0,
+                temperature_offset: 1.0,
+                tint_offset: 0.0,
+            },
+        )
+        .unwrap()
+        .0;
+        println!(
+            "{} 基准 {:.1}K ⇒ 端点 [{cool:.1}, {warm:.1}]K，实测单调窗口 [2200, 11000]K",
+            path.file_name().unwrap().to_string_lossy(),
+            neutral.temperature
+        );
+        assert!(cool > 2200.0 && warm < 11000.0, "端点越出实测单调窗口");
+        assert!(cool < neutral.temperature && neutral.temperature < warm);
     }
 }

@@ -25,10 +25,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use lumicraft_core::WorkingImage;
 use lumicraft_core::grid::Orientation;
 use lumicraft_io::{
-    AppliedBy, ColorLabel, DEFAULT_MAX_SOURCE_BYTES, IoErrorCode, Limits, OrientationState,
-    ReadOnlyInput, VerifiedBytes, inspect, normalize_with,
+    AppliedBy, ColorLabel, Container, DEFAULT_MAX_SOURCE_BYTES, IoErrorCode, Limits,
+    OrientationState, RawDeveloper, RawFlavor, RawRequest, RawSettings, ReadOnlyInput,
+    VerifiedBytes, inspect, neutral_targets, normalize_with, platform_developer,
 };
 
 /// 登记文件里每份样片的代号与 IFD0 方向（本机独立核对的结论）。
@@ -341,4 +343,248 @@ fn tight_budget_fails_before_allocating() {
     };
     let e = inspect(&bytes, &tight).expect_err("1000 像素预算必须放不下真 RAW");
     assert_eq!(e.code(), IoErrorCode::MemoryBudget, "实际 {e}");
+}
+
+/// 采样网格上的 R−G−B 均值差：判据看的是**色度走向**，不是"看着变了"。
+fn chroma(image: &lumicraft_core::WorkingImage) -> (f64, f64) {
+    let (mut sr, mut sg, mut sb) = (0f64, 0f64, 0f64);
+    let mut n = 0u64;
+    let step_x = (image.width() / 64).max(1);
+    let step_y = (image.height() / 64).max(1);
+    let mut y = 0;
+    while y < image.height() {
+        let mut x = 0;
+        while x < image.width() {
+            if let Some(px) = image.pixel(x, y) {
+                sr += f64::from(px[0]);
+                sg += f64::from(px[1]);
+                sb += f64::from(px[2]);
+                n += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let n = f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    ((sr - sb) / n, (sg - sb) / n)
+}
+
+fn develop_at(table: &BTreeMap<String, PathBuf>, sample: &Sample, s: RawSettings) -> WorkingImage {
+    let bytes = verified_for(sample, table);
+    let req = RawRequest {
+        bytes: &bytes,
+        container: Container::Raw(RawFlavor::Nikon),
+        settings: s,
+        limits: &Limits::default(),
+        exif_orientation: sample.exif_orientation,
+    };
+    platform_developer()
+        .develop(&req)
+        .expect("显影应成功")
+        .image
+}
+
+#[test]
+#[ignore = "需要本机许可 NEF 样片（不入库），由任务 3.4／7.2 执行并记录"]
+fn raw_axis_mapping_moves_pixels_in_the_promised_direction() {
+    // V09：两轴的符号、单调性与"相邻档不得无声同值"都要在真像素上量出来
+    let table = register();
+    let sample = &SAMPLES[0];
+    let mut rb = Vec::new();
+    let mut gb = Vec::new();
+    for i in 0..=8u8 {
+        let off = -1.0 + 2.0 * f32::from(i) / 8.0;
+        let warm = develop_at(
+            &table,
+            sample,
+            RawSettings {
+                exposure_ev: 0.0,
+                temperature_offset: off,
+                tint_offset: 0.0,
+            },
+        );
+        let magenta = develop_at(
+            &table,
+            sample,
+            RawSettings {
+                exposure_ev: 0.0,
+                temperature_offset: 0.0,
+                tint_offset: off,
+            },
+        );
+        rb.push((off, chroma(&warm).0));
+        gb.push((off, chroma(&magenta).1));
+    }
+    println!("色温 R−B：");
+    for (off, v) in &rb {
+        println!("  {off:+.2} → {v:+.5}");
+    }
+    println!("色调 G−B：");
+    for (off, v) in &gb {
+        println!("  {off:+.2} → {v:+.5}");
+    }
+    for w in rb.windows(2) {
+        assert!(
+            w[1].1 > w[0].1 + 1e-3,
+            "色温 +{} 没有比 +{} 更暖：{:?} → {:?}",
+            w[1].0,
+            w[0].0,
+            w[0].1,
+            w[1].1
+        );
+    }
+    for w in gb.windows(2) {
+        assert!(
+            w[1].1 < w[0].1 - 1e-3,
+            "色调 +{} 没有比 +{} 更偏品红：{:?} → {:?}",
+            w[1].0,
+            w[0].0,
+            w[0].1,
+            w[1].1
+        );
+    }
+}
+
+#[test]
+#[ignore = "需要本机许可 NEF 样片（不入库），由任务 3.4／7.2 执行并记录"]
+fn single_axis_reset_and_full_reset_are_exact() {
+    // 单轴复位：把色调推回去，画面必须与"从没动过色调"逐样本一致；
+    // 全复位：两轴都归零，必须与 normalize 的零调整路径一致。
+    let table = register();
+    let sample = &SAMPLES[0];
+    let warm_only = develop_at(
+        &table,
+        sample,
+        RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: 0.6,
+            tint_offset: 0.0,
+        },
+    );
+    let both = develop_at(
+        &table,
+        sample,
+        RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: 0.6,
+            tint_offset: 0.4,
+        },
+    );
+    let back = develop_at(
+        &table,
+        sample,
+        RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: 0.6,
+            tint_offset: 0.0,
+        },
+    );
+    assert_ne!(
+        both.as_slice(),
+        warm_only.as_slice(),
+        "加色调偏移却完全没变化，映射没生效"
+    );
+    assert_eq!(
+        back.as_slice(),
+        warm_only.as_slice(),
+        "单轴复位后与\"只动色温\"的基准不逐样本一致"
+    );
+    // 反向复位：把色温归零、色调保留，必须等于"只动色调"
+    let green_only = develop_at(
+        &table,
+        sample,
+        RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: 0.0,
+            tint_offset: 0.4,
+        },
+    );
+    let temp_reset = develop_at(
+        &table,
+        sample,
+        RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: 0.0,
+            tint_offset: 0.4,
+        },
+    );
+    assert_eq!(temp_reset.as_slice(), green_only.as_slice());
+    // 全复位 == normalize 的零调整路径
+    let bytes = verified_for(sample, &table);
+    let source = inspect(&bytes, &Limits::default()).unwrap();
+    let via_normalize = normalize_with(&source, &bytes, &Limits::default()).unwrap();
+    let via_develop = develop_at(&table, sample, RawSettings::default());
+    assert_eq!(via_normalize.as_slice(), via_develop.as_slice());
+}
+
+#[test]
+#[ignore = "需要本机许可 NEF 样片（不入库），由任务 3.4／7.2 执行并记录"]
+fn filter_actually_accepts_the_mapped_values() {
+    // "实际生效值"：换算出来的目标必须能在滤镜上逐位读回，否则映射只是纸面数字。
+    let table = register();
+    let sample = &SAMPLES[0];
+    let bytes = verified_for(sample, &table);
+    let req = RawRequest {
+        bytes: &bytes,
+        container: Container::Raw(RawFlavor::Nikon),
+        settings: RawSettings {
+            exposure_ev: 1.5,
+            temperature_offset: 0.5,
+            tint_offset: -0.25,
+        },
+        limits: &Limits::default(),
+        exif_orientation: Some(1),
+    };
+    let out = platform_developer().develop(&req).unwrap();
+    assert_eq!(out.exposure_applied, 1.5, "曝光未被滤镜接受");
+    let (want_k, want_t) = neutral_targets(out.info.neutral, &req.settings).unwrap();
+    assert!(
+        (out.neutral_applied.temperature - want_k).abs() < 1.0,
+        "色温回读 {}，期望 {want_k}",
+        out.neutral_applied.temperature
+    );
+    assert!(
+        (out.neutral_applied.tint - want_t).abs() < 1.0,
+        "色调回读 {}，期望 {want_t}",
+        out.neutral_applied.tint
+    );
+    assert!(want_k > out.info.neutral.temperature, "正偏移应抬高色温");
+    assert!(want_t < out.info.neutral.tint, "负偏移应压低色调");
+}
+
+#[test]
+#[ignore = "需要本机许可 NEF 样片（不入库），由任务 3.4／7.2 执行并记录"]
+fn extreme_offsets_do_not_collapse_into_each_other() {
+    // 平台在 ±1000 的绝对档位上会让两极给出同一张图（10 号文档 §3）；
+    // 归一化 ±1 必须离塌陷区足够远：两个极端各自单调、且互不相同。
+    let table = register();
+    let sample = &SAMPLES[0];
+    let cold = develop_at(
+        &table,
+        sample,
+        RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: -1.0,
+            tint_offset: -1.0,
+        },
+    );
+    let hot = develop_at(
+        &table,
+        sample,
+        RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: 1.0,
+            tint_offset: 1.0,
+        },
+    );
+    let base = develop_at(&table, sample, RawSettings::default());
+    assert_ne!(cold.as_slice(), hot.as_slice(), "两极同值：支持域必须收缩");
+    assert_ne!(cold.as_slice(), base.as_slice());
+    assert_ne!(hot.as_slice(), base.as_slice());
+    let (rb_cold, _) = chroma(&cold);
+    let (rb_base, _) = chroma(&base);
+    let (rb_hot, _) = chroma(&hot);
+    assert!(rb_cold < rb_base && rb_base < rb_hot, "极值处单调性丢失");
+    assert!(cold.as_slice().iter().all(|v| v.is_finite()));
+    assert!(hot.as_slice().iter().all(|v| v.is_finite()));
 }

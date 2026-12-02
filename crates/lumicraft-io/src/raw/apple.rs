@@ -28,7 +28,10 @@ use objc2_core_image::{
 };
 use objc2_foundation::{NSData, NSDictionary, NSNull, NSString};
 
-use super::{RawAdapterInfo, RawDevelopOutput, RawDeveloper, RawNeutral, RawRequest, require_uti};
+use super::{
+    RawAdapterInfo, RawDevelopOutput, RawDeveloper, RawNeutral, RawRequest, neutral_targets,
+    require_uti,
+};
 use crate::decode::Limits;
 use crate::error::{IoError, IoErrorCode, Stage};
 use crate::source::AppliedBy;
@@ -53,9 +56,20 @@ impl RawDeveloper for AppleRawDeveloper {
         let opened = Opened::open(req)?;
         req.settings.validate()?;
 
+        // 映射版本 1（选型 §4）：曝光直进滤镜；两轴都从**刚建好时读到的中性基准**出发换算，
+        // 所以单轴归零必然回到基准，不会连带改掉另一轴。
         unsafe { opened.filter.setExposure(req.settings.exposure_ev) };
+        let (target_temperature, target_tint) = neutral_targets(opened.neutral, &req.settings)?;
+        unsafe {
+            opened.filter.setNeutralTemperature(target_temperature);
+            opened.filter.setNeutralTint(target_tint);
+        }
         // 回读实际生效值：请求值与滤镜值不等必须能被看见（V09 的单轴复位判据依赖它）
         let exposure_applied = unsafe { opened.filter.exposure() };
+        let neutral_applied = RawNeutral {
+            temperature: unsafe { opened.filter.neutralTemperature() },
+            tint: unsafe { opened.filter.neutralTint() },
+        };
 
         let output: Option<Retained<CIImage>> = unsafe { msg_send![&opened.filter, outputImage] };
         let output = output.ok_or_else(|| raw_failed("outputImage 为 nil"))?;
@@ -117,6 +131,7 @@ impl RawDeveloper for AppleRawDeveloper {
             image,
             info,
             exposure_applied,
+            neutral_applied,
             applied_by: AppliedBy::Adapter,
         })
     }

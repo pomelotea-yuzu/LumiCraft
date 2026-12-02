@@ -17,45 +17,138 @@ use crate::verify::VerifiedBytes;
 #[cfg(target_os = "macos")]
 mod apple;
 
-/// 当前平台的 RAW 显影参数映射表版本（选型 §7）。
+/// RAW 参数映射表版本（选型 §7）。
 ///
-/// 它随映射表一起发布：任何一轴的符号、比例或可用区间变化都要 bump，
-/// 缓存身份必须能区分前后两版。3.1 只落曝光一条轴，故为 `0`；3.4 定案两轴后填实际值。
-pub const RAW_MAPPING_VERSION: &str = "0";
+/// 任何一轴的符号、比例或可用区间变化都要 bump，缓存与存档身份必须能区分前后两版。
+/// `1` = 3.4 定案的映射：曝光直进 `CIRAWFilter.exposure`，色温按 mired 线性偏移
+/// （满幅 [`TEMPERATURE_FULL_SWING_MIREDS`]），色调按原生单位线性偏移
+/// （满幅 [`TINT_FULL_SWING`]），两轴均以解码器原始中性值为原点。
+pub const RAW_MAPPING_VERSION: &str = "1";
 
-/// 交给显影后端的用户设置。
+/// 交给显影后端的用户设置。三个值都已在计划编译层按 [`crate::ParamSpec`] 校验过。
 ///
-/// 3.1 只承接曝光：`exposure.ev` 的口径已经定死为"直接进 `CIRAWFilter.exposure`，
-/// 不再追加同一增益 op"（选型 §4）。色温／色调两轴的映射表要由 3.4 的正负探针定案，
-/// 在此之前不在本结构里出现，免得按猜好的比例先上屏、再回头改判据。
+/// 单位口径（选型 §3）：`exposure_ev` 是 EV，两轴偏移是 `[-1, +1]` 归一量，
+/// **不是**滤镜的原始旋钮值——换算见 [`neutral_targets`]。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RawSettings {
     pub exposure_ev: f32,
+    /// 色温偏移：负=偏冷，正=偏暖。
+    pub temperature_offset: f32,
+    /// 色调偏移：负=偏绿，正=偏品红。
+    pub tint_offset: f32,
 }
 
 impl Default for RawSettings {
     fn default() -> Self {
-        Self { exposure_ev: 0.0 }
+        Self {
+            exposure_ev: 0.0,
+            temperature_offset: 0.0,
+            tint_offset: 0.0,
+        }
     }
 }
 
 impl RawSettings {
-    /// 分配前的取值校验：非有限值一律拒绝，越界交计划编译层（3.3）按 `ParamSpec` 报错。
+    /// 取值校验：非有限一律拒绝；两轴偏移还必须在归一化闭区间内。
+    ///
+    /// 越界**报错而不是钳制**（3.3 定的口径）：`ParamSpec` 之外再兜一道，
+    /// 免得有人绕过计划编译层直接把 `2.0` 塞进适配器。
     ///
     /// # Errors
     ///
-    /// NaN／±inf 报 `param/invalid_value`。
+    /// 非有限或越界报 `param/invalid_value`、`param/out_of_range`。
     pub fn validate(&self) -> Result<(), IoError> {
-        if !self.exposure_ev.is_finite() {
-            return Err(IoError::with_note(
-                Stage::Param,
-                IoErrorCode::InvalidValue,
-                "曝光值非有限",
-            ));
+        for (value, key) in [
+            (self.exposure_ev, "exposure.ev"),
+            (self.temperature_offset, "color.temperature"),
+            (self.tint_offset, "color.tint"),
+        ] {
+            if !value.is_finite() {
+                return Err(IoError::with_note(
+                    Stage::Param,
+                    IoErrorCode::InvalidValue,
+                    if key == "exposure.ev" {
+                        "曝光值非有限"
+                    } else {
+                        "白平衡偏移非有限"
+                    },
+                ));
+            }
+        }
+        for (value, key) in [
+            (self.temperature_offset, "color.temperature"),
+            (self.tint_offset, "color.tint"),
+        ] {
+            if !(-1.0..=1.0).contains(&value) {
+                return Err(IoError::with_note(
+                    Stage::Param,
+                    IoErrorCode::OutOfRange,
+                    if key == "color.temperature" {
+                        "色温偏移超出归一化区间"
+                    } else {
+                        "色调偏移超出归一化区间"
+                    },
+                ));
+            }
         }
         Ok(())
     }
 }
+
+/// 色温一轴的满幅跨度（mired）。
+///
+/// 3.4 扫描依据：本机 R-A 基准 4766.5K（209.8 mired）下，`R−B` 对 mired 的变化率
+/// 在 `±43 / ±85 / ±124 / ±245 mired` 各档都是 1.0e−3～1.3e−3，**在 mired 空间近似线性**，
+/// 而在开尔文空间严重不对称（4766→11000K 只挪 +0.116，4766→2200K 挪 −0.322）。
+/// 取 100 mired 满幅 ⇒ 本机 R-A 上 `[-1,+1]` 覆盖 3228K～9108K，全段单调、无饱和、也不逼近
+/// 平台在 ±1000 处"上下两档同值"的塌陷区。
+pub const TEMPERATURE_FULL_SWING_MIREDS: f32 = 100.0;
+
+/// 色调一轴的满幅跨度（滤镜原生 tint 单位）。
+///
+/// 3.4 扫描依据：基准 11.18 处 `G−B` 随 tint 单调下降（−60→+0.097、基准→+0.057、+60→+0.013），
+/// 每单位约 −9e−4；取 100 满幅后两向偏移量级与色温轴相当（±0.07～0.09），
+/// 且离 ±1000 的塌陷区还有一个数量级的余量。
+pub const TINT_FULL_SWING: f32 = 100.0;
+
+/// 把归一化偏移换算成滤镜的**绝对**中性基准值。
+///
+/// 符号由实测钉死，不靠"色温越高越冷"的直觉：`neutralTemperature` **调高画面变暖**
+/// （R-A 上 11000K 时 R−B=+0.167、2200K 时 −0.271），而选型 §3 定的是"正=暖"，
+/// 所以正偏移必须**降低 mired**（等价抬高开尔文）。色调一侧 `neutralTint` 调高使
+/// `G−B` 下降即偏品红，正好与"正=品红"同号，故直接相加。
+///
+/// 关键口径（选型 §4）：**先读原始中性值再施加偏移**，两轴都从同一个基准出发。
+/// 于是"单轴归零"必然回到基准，不会把另一轴的选择一起改掉——3.4 实测已确认
+/// 滤镜自身也不会连带改写另一轴。
+///
+/// # Errors
+///
+/// 换算后 mired ≤ 0（色温落到无穷大）时报 `decode/raw_decode_failed`。
+pub fn neutral_targets(base: RawNeutral, settings: &RawSettings) -> Result<(f32, f32), IoError> {
+    if !(base.temperature.is_finite() && base.temperature > 0.0) {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::RawDecodeFailed,
+            "解码器未给出有效中性色温",
+        ));
+    }
+    let mired = MIREDS_PER_KELVIN / base.temperature
+        - settings.temperature_offset * TEMPERATURE_FULL_SWING_MIREDS;
+    if mired <= 0.0 || !mired.is_finite() {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::RawDecodeFailed,
+            "色温偏移换算后超出可用区间",
+        ));
+    }
+    Ok((
+        MIREDS_PER_KELVIN / mired,
+        base.tint + settings.tint_offset * TINT_FULL_SWING,
+    ))
+}
+
+const MIREDS_PER_KELVIN: f32 = 1_000_000.0;
 
 /// 解码器自身的白平衡基准（"零调整"的锚点，不是任何 UI 数字）。
 ///
@@ -100,6 +193,8 @@ pub struct RawDevelopOutput {
     pub info: RawAdapterInfo,
     /// 滤镜上**实际生效**的曝光值。与请求值不等时必须能被看见（V09 的复位判据依赖它）。
     pub exposure_applied: f32,
+    /// 滤镜上**实际生效**的中性基准。单轴归零时另一轴必须与基准逐位相同。
+    pub neutral_applied: RawNeutral,
     /// RAW 的方向应用者恒为适配器：规范化层再转一次就是双转（V07）。
     pub applied_by: AppliedBy,
 }
@@ -191,6 +286,12 @@ mod tests {
     use super::*;
     use lumicraft_core::grid::Orientation;
 
+    /// 本机 R-A（`_DSC3505.NEF`）实测的解码器中性基准，见 implementation/10 §3.1。
+    const RAW_BASE: RawNeutral = RawNeutral {
+        temperature: 4766.5396,
+        tint: 11.180_282,
+    };
+
     fn request_for(container: Container) -> RawRequest<'static> {
         let input = crate::input::ReadOnlyInput::from_bytes(b"II\x2a\x00\x08\x00\x00\x00".to_vec());
         let verified = VerifiedBytes::establish(input);
@@ -242,13 +343,213 @@ mod tests {
     #[test]
     fn non_finite_exposure_is_rejected_not_clamped() {
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let e = RawSettings { exposure_ev: v }
-                .validate()
-                .expect_err("非有限值必须报错");
+            let e = RawSettings {
+                exposure_ev: v,
+                ..RawSettings::default()
+            }
+            .validate()
+            .expect_err("非有限值必须报错");
             assert_eq!(e.stage(), Stage::Param);
             assert_eq!(e.code(), IoErrorCode::InvalidValue);
         }
-        assert!(RawSettings { exposure_ev: 9.0 }.validate().is_ok());
+        assert!(
+            RawSettings {
+                exposure_ev: 9.0,
+                ..RawSettings::default()
+            }
+            .validate()
+            .is_ok(),
+            "越界归 ParamSpec 拦，适配器只兜非有限与归一化区间"
+        );
+    }
+
+    #[test]
+    fn offsets_outside_the_normalized_range_are_rejected() {
+        for (key, value) in [("temperature", 1.000_1f32), ("tint", -1.5)] {
+            let settings = if key == "temperature" {
+                RawSettings {
+                    temperature_offset: value,
+                    ..RawSettings::default()
+                }
+            } else {
+                RawSettings {
+                    tint_offset: value,
+                    ..RawSettings::default()
+                }
+            };
+            let e = settings.validate().expect_err("{key} 越界必须报错");
+            assert_eq!(e.stage(), Stage::Param);
+            assert_eq!(e.code(), IoErrorCode::OutOfRange, "{key}: {e}");
+        }
+        // 端点本身合法
+        assert!(
+            RawSettings {
+                temperature_offset: -1.0,
+                tint_offset: 1.0,
+                ..RawSettings::default()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn non_finite_offsets_are_rejected_before_any_arithmetic() {
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let e = RawSettings {
+                temperature_offset: v,
+                ..RawSettings::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(e.code(), IoErrorCode::InvalidValue);
+            // 绕过 validate 直接换算也不得产出 NaN
+            assert!(
+                neutral_targets(
+                    RAW_BASE,
+                    &RawSettings {
+                        temperature_offset: v,
+                        ..RawSettings::default()
+                    }
+                )
+                .is_err(),
+                "NaN 偏移必须被换算层拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_offsets_return_the_decoder_baseline_exactly() {
+        let (k, t) = neutral_targets(RAW_BASE, &RawSettings::default()).unwrap();
+        assert_eq!(k, RAW_BASE.temperature, "零调整必须逐位回到基准色温");
+        assert_eq!(t, RAW_BASE.tint, "零调整必须逐位回到基准色调");
+    }
+
+    #[test]
+    fn temperature_sign_and_linearity_follow_the_measured_response() {
+        // 实测：neutralTemperature 调高 → 画面变暖。选型 §3 定的"正=暖"必须与之一致。
+        let (cool, _) = neutral_targets(
+            RAW_BASE,
+            &RawSettings {
+                temperature_offset: -1.0,
+                ..RawSettings::default()
+            },
+        )
+        .unwrap();
+        let (zero, _) = neutral_targets(RAW_BASE, &RawSettings::default()).unwrap();
+        let (warm, _) = neutral_targets(
+            RAW_BASE,
+            &RawSettings {
+                temperature_offset: 1.0,
+                ..RawSettings::default()
+            },
+        )
+        .unwrap();
+        assert!(cool < zero && zero < warm, "暖偏移必须抬高开尔文");
+        assert!((cool - 3227.9).abs() < 1.0, "冷端约 3228K，实际 {cool}");
+        assert!((warm - 9107.8).abs() < 1.0, "暖端约 9108K，实际 {warm}");
+        // 全段严格单调，且相邻档不得"无声同值"（选型 §4 的红线）
+        let mut prev = f32::NEG_INFINITY;
+        for i in 0..=20u8 {
+            let off = -1.0 + 2.0 * f32::from(i) / 20.0;
+            let (k, _) = neutral_targets(
+                RAW_BASE,
+                &RawSettings {
+                    temperature_offset: off,
+                    ..RawSettings::default()
+                },
+            )
+            .unwrap();
+            assert!(k > prev + 1.0, "偏移 {off} 与上一档几乎同值：{k} vs {prev}");
+            prev = k;
+        }
+    }
+
+    #[test]
+    fn tint_sign_follows_the_measured_response() {
+        // 实测：neutralTint 调高 → G−B 下降 → 偏品红。"正=品红"因此是直接相加。
+        let (_, green) = neutral_targets(
+            RAW_BASE,
+            &RawSettings {
+                tint_offset: -1.0,
+                ..RawSettings::default()
+            },
+        )
+        .unwrap();
+        let (_, magenta) = neutral_targets(
+            RAW_BASE,
+            &RawSettings {
+                tint_offset: 1.0,
+                ..RawSettings::default()
+            },
+        )
+        .unwrap();
+        assert!(green < RAW_BASE.tint && magenta > RAW_BASE.tint);
+        assert_eq!(magenta - green, 2.0 * TINT_FULL_SWING);
+    }
+
+    #[test]
+    fn the_two_axes_do_not_reach_into_each_other() {
+        // 单轴动、另一轴必须逐位停在基准；组合后单轴归零也要回到"只有那一轴动"的状态
+        let (k_only, t_only) = neutral_targets(
+            RAW_BASE,
+            &RawSettings {
+                temperature_offset: 0.7,
+                ..RawSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(t_only, RAW_BASE.tint, "动色温不得改写色调");
+        let (k_both, t_both) = neutral_targets(
+            RAW_BASE,
+            &RawSettings {
+                exposure_ev: 0.0,
+                temperature_offset: 0.7,
+                tint_offset: -0.4,
+            },
+        )
+        .unwrap();
+        assert_eq!(k_both, k_only, "动色调不得改写色温");
+        assert!(t_both < RAW_BASE.tint);
+        let reset = RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: 0.7,
+            tint_offset: 0.0,
+        };
+        let (k_after_reset, t_after_reset) = neutral_targets(RAW_BASE, &reset).unwrap();
+        assert_eq!((k_after_reset, t_after_reset), (k_only, t_only));
+    }
+
+    #[test]
+    fn unusable_neutral_baseline_is_refused() {
+        for bad in [0.0, -100.0, f32::NAN, f32::INFINITY] {
+            let e = neutral_targets(
+                RawNeutral {
+                    temperature: bad,
+                    tint: 0.0,
+                },
+                &RawSettings::default(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                e.code(),
+                IoErrorCode::RawDecodeFailed,
+                "基准 {bad} 应被拒绝"
+            );
+        }
+        // 基准高到 mired 容不下满幅暖偏移时也要报错，而不是算出负 mired / 无穷色温
+        let e = neutral_targets(
+            RawNeutral {
+                temperature: 40_000.0,
+                tint: 0.0,
+            },
+            &RawSettings {
+                temperature_offset: 1.0,
+                ..RawSettings::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), IoErrorCode::RawDecodeFailed);
     }
 
     #[test]

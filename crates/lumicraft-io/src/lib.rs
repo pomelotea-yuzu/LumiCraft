@@ -30,7 +30,8 @@ pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
 pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
 pub use raw::{
     RAW_MAPPING_VERSION, RawAdapterInfo, RawDevelopOutput, RawDeveloper, RawNeutral, RawRequest,
-    RawSettings, UnsupportedRawDeveloper, platform_developer,
+    RawSettings, TEMPERATURE_FULL_SWING_MIREDS, TINT_FULL_SWING, UnsupportedRawDeveloper,
+    neutral_targets, platform_developer,
 };
 pub use source::{AppliedBy, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags};
 pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
