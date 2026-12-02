@@ -20,4 +20,4 @@
 - `tools/c03_color.py`、`tools/c03_profile.py`、`tools/c03_png.py`：色彩数学、ICC 读取、
   chunk 级 PNG 容器。三者只增测试工具，不进入应用运行依赖。
 - 期望表写入 `fixtures/expected/`（入库）；图片产物写入 `artifacts/c03-fixtures/`（不入库）。
-- 口径与实测偏差见 `openspec/changes/2026-12-02-establish-macos-image-pipeline/implementation/03-fixtures.md`。
+- 口径与实测偏差见 `openspec/changes/archive/2026-12-02-establish-macos-image-pipeline/implementation/03-fixtures.md`。

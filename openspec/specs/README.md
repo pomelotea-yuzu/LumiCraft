@@ -4,6 +4,7 @@
 
 - [desktop-editing-feasibility](desktop-editing-feasibility/spec.md)：Tauri 画布、预览调度、后台导出与 Nikon RAW 显影的验证口径与实测结论（来自已归档的 `2026-12-01-validate-tauri-editing-pipeline`，仅 macOS 已测组合）。
 - [adjustment-dial-validation](adjustment-dial-validation/spec.md)：三只圆盘与六滑块的机械、像素、键盘与本人 A/B 实图验证口径及结论（来自已归档的 `2026-12-01-validate-adjustment-dials`，Safari 27.2 单人实测）。
+- [macos-image-pipeline](macos-image-pipeline/spec.md)：只读输入、方向与色彩规范化、RAW 显影、预览／导出共享计划、过期帧与资源约束、安全发布及可验证入口契约（来自已归档的 `2026-12-02-establish-macos-image-pipeline`，V01–V22 全通过；主动检测源变化由 C04、正式调色由 C05 定义）。
 
 约定：
 

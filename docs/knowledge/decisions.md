@@ -74,4 +74,4 @@ RAW 不是单一系统专属能力；全桌面平台目标按 macOS、Windows、
 
 ## D18 · C03 的 RAW 显影后端用 Rust 绑定 Apple 框架（2026-12-02）
 
-首版 RAW 显影走 `objc2-core-image` 从 Rust 调 `CIRAWFilter`，并在 `lumicraft-io` 内部定义 `RawDeveloper` 接口：只有该接口的实现依赖 Apple 框架，`lumicraft-core` 与 Tauri 不实现显影，非 macOS 平台不加载 Apple 模块。不采用构建期 Swift／ObjC 桥（第二条工具链与 C ABI 接缝无收益）；不采用 `rawler`：其 0.8.0 上游 manifest 标注 `LGPL-2.1`，与 D9 的许可红线冲突。平台绑定来自 `CIRAWFilter` 本身而非调用语言，与 D16 的 macOS 首发范围一致；将来其他平台需要的是接入并重新验收新的显影后端，不是重做成像链。依据：用户确认选 B。见 [C03 RAW 后端选型](../../openspec/changes/2026-12-02-establish-macos-image-pipeline/implementation/08-raw-backend-recommendation.md)。
+首版 RAW 显影走 `objc2-core-image` 从 Rust 调 `CIRAWFilter`，并在 `lumicraft-io` 内部定义 `RawDeveloper` 接口：只有该接口的实现依赖 Apple 框架，`lumicraft-core` 与 Tauri 不实现显影，非 macOS 平台不加载 Apple 模块。不采用构建期 Swift／ObjC 桥（第二条工具链与 C ABI 接缝无收益）；不采用 `rawler`：其 0.8.0 上游 manifest 标注 `LGPL-2.1`，与 D9 的许可红线冲突。平台绑定来自 `CIRAWFilter` 本身而非调用语言，与 D16 的 macOS 首发范围一致；将来其他平台需要的是接入并重新验收新的显影后端，不是重做成像链。依据：用户确认选 B。见 [C03 RAW 后端选型](../../openspec/changes/archive/2026-12-02-establish-macos-image-pipeline/implementation/08-raw-backend-recommendation.md)。
