@@ -122,8 +122,6 @@ impl Staged {
         let mut file = opts
             .open(&tmp)
             .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?;
-        // 临时文件不许落到别的卷上：跨卷 link 必然 EXDEV
-        same_parent(target, &tmp)?;
         file.flush()
             .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?;
         Ok(Self {
@@ -203,15 +201,8 @@ impl Staged {
             self.cleanup_temp();
             return Err(e);
         }
-        let result = std::fs::hard_link(&self.tmp, &self.target);
-        if let Err(e) = result {
-            let code = if matches!(e.kind(), std::io::ErrorKind::AlreadyExists) {
-                IoErrorCode::TargetExists
-            } else if matches!(e.raw_os_error(), Some(EXDEV | EPERM)) {
-                IoErrorCode::UnsupportedVolume
-            } else {
-                IoErrorCode::CommitFailed
-            };
+        if let Err(e) = std::fs::hard_link(&self.tmp, &self.target) {
+            let code = link_error_code(&e);
             let err = classify(&e, code);
             let _ = journal.record(TerminalState::Failed(err.stage_code()));
             // 失败方不得删别人的文件，但自己的临时文件要收掉
@@ -297,6 +288,19 @@ impl IoError {
     }
 }
 
+/// `link` 失败的分类。与 `classify` 分开是有意的：
+/// 同一个 `EPERM` 在 `open()` 上是"目录不可写"，在 `link()` 上则是卷不支持该操作
+/// （网络卷与跨卷符号链接的常见返回值），不能共用一套判据。
+fn link_error_code(err: &std::io::Error) -> IoErrorCode {
+    if matches!(err.kind(), std::io::ErrorKind::AlreadyExists) {
+        return IoErrorCode::TargetExists;
+    }
+    if matches!(err.raw_os_error(), Some(EXDEV | EPERM)) {
+        return IoErrorCode::UnsupportedVolume;
+    }
+    IoErrorCode::CommitFailed
+}
+
 fn publish_error(code: IoErrorCode, note: &'static str) -> IoError {
     IoError::with_note(Stage::Publish, code, note)
 }
@@ -314,18 +318,6 @@ fn classify(err: &std::io::Error, fallback: IoErrorCode) -> IoError {
             publish_error(IoErrorCode::UnsupportedVolume, "跨卷或不受支持的卷")
         }
         _ => publish_error(fallback, "写盘失败"),
-    }
-}
-
-/// `link` 只在同一目录/同一卷上有原子语义。
-fn same_parent(target: &Path, tmp: &Path) -> Result<(), IoError> {
-    if target.parent() == tmp.parent() {
-        Ok(())
-    } else {
-        Err(publish_error(
-            IoErrorCode::UnsupportedVolume,
-            "临时文件必须与目标同目录",
-        ))
     }
 }
 
@@ -609,36 +601,78 @@ mod tests {
     }
 
     #[test]
-    fn cross_volume_target_is_refused_at_staging() {
-        // 目标名与临时名不同父目录（调用方拼错或被符号链接换卷）：直接拒，
-        // 绝不退化成"复制到别处再改名"
-        let d = dir("xdev");
+    fn temp_name_always_lives_next_to_the_target() {
+        // 结构性事实：临时名建在目标的父目录里，所以 link 永远在同卷同目录。
+        // 跨卷不是靠运行期判断拦的，而是压根构造不出跨卷的 link
+        let d = dir("same");
         let sub = d.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
-        let target = d.join("out.png");
-        let staged = Staged::stage(&target, "t11").unwrap();
-        assert_eq!(
-            staged.target_path().parent(),
-            Some(staged.temp_path().parent().unwrap())
-        );
-        drop(staged);
+        for target in [d.join("out.png"), sub.join("nested.png")] {
+            let staged = Staged::stage(&target, "t11").unwrap();
+            assert_eq!(
+                staged.target_path().parent(),
+                staged.temp_path().parent(),
+                "临时文件必须与目标同目录"
+            );
+            assert!(staged.temp_path().exists(), "暂存应已独占建出临时文件");
+            let temp = staged.temp_path().to_path_buf();
+            drop(staged);
+            assert!(!temp.exists(), "丢弃后不得留下临时文件");
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn error_mapping_covers_the_supported_volume_case() {
-        let io_err = std::io::Error::from_raw_os_error(EXDEV);
-        let mapped = classify(&io_err, IoErrorCode::CommitFailed);
-        assert_eq!(mapped.code(), IoErrorCode::UnsupportedVolume);
+    fn link_failures_are_classified_by_what_they_actually_mean() {
+        // link 与 open 的错误必须分开判：同一个 EPERM，在 open() 上是"目录不可写"，
+        // 在 link() 上是"这个卷不支持"（网络卷与跨卷符号链接的常见返回值）
+        for raw in [EXDEV, EPERM] {
+            let err = std::io::Error::from_raw_os_error(raw);
+            assert_eq!(
+                link_error_code(&err),
+                IoErrorCode::UnsupportedVolume,
+                "errno {raw} 应判成不受支持的卷"
+            );
+            // 而 open 路径上同样的 EPERM 仍按权限报，不冒充卷问题
+            let via_open = classify(&err, IoErrorCode::DiskWriteFailed);
+            if raw == EPERM {
+                assert_eq!(via_open.code(), IoErrorCode::Permission);
+            } else {
+                assert_eq!(via_open.code(), IoErrorCode::UnsupportedVolume);
+            }
+        }
+        assert_eq!(
+            link_error_code(&std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+            IoErrorCode::TargetExists
+        );
+        assert_eq!(
+            link_error_code(&std::io::Error::from_raw_os_error(28)),
+            IoErrorCode::CommitFailed,
+            "写满一类的其它错误应落 commit_failed 而不是被吞掉"
+        );
+    }
+
+    #[test]
+    fn staging_errors_keep_their_own_classification() {
         let perm = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert_eq!(
             classify(&perm, IoErrorCode::CommitFailed).code(),
             IoErrorCode::Permission
         );
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(
+            classify(&gone, IoErrorCode::CommitFailed).code(),
+            IoErrorCode::NotFound
+        );
         let exists = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
         assert_eq!(
             classify(&exists, IoErrorCode::CommitFailed).code(),
             IoErrorCode::TargetExists
+        );
+        let other = std::io::Error::from_raw_os_error(28);
+        assert_eq!(
+            classify(&other, IoErrorCode::DiskWriteFailed).code(),
+            IoErrorCode::DiskWriteFailed
         );
     }
 }

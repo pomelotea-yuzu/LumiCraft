@@ -15,7 +15,10 @@ create_new → write → sync_all → hard_link → remove_file
 
 - **不用** `exists()` 做前置判断（探针对照组证明"`!exists()` + rename"会让迟到文件被静默覆盖）；
 - **不用** `renamex_np(RENAME_EXCL)`（本机退化成普通 rename）；
-- 临时文件与目标同目录、带 `.lumicraft-<token>-` 前缀；
+- 临时文件直接建在**目标的父目录**里（带 `.lumicraft-<token>-` 前缀）：跨卷不是靠运行期
+  判断拦的，而是压根构造不出跨卷的 `link`；
+- `link` 与 `open` 的错误**分开判**：同一个 `EPERM` 在 `open()` 上是"目录不可写"，
+  在 `link()` 上是"这个卷不支持"，共用一套判据会把权限问题说成卷问题（或反过来）；
 - `hard_link` 成功 = **取消截止点**，之后取消不得动成片；
 - `Drop` 兜住没走到 publish/cancel 的路径，不留临时文件。
 
@@ -32,7 +35,7 @@ create_new → write → sync_all → hard_link → remove_file
 | 目标名是原片软链／硬链 | 拒绝，原片字节一字未动 |
 | 大小写别名（APFS 不敏感卷） | 拒绝，`out.png` 内容不被 `Out.PNG` 覆盖 |
 | 不可写目录 | 暂存阶段就失败，不退化成"写到别处" |
-| `EXDEV`／`EPERM` | `publish/unsupported_volume`，绝不做"复制再改名" |
+| `link` 带回 `EXDEV`／`EPERM`（跨卷、网络卷、指向别卷的符号链接） | `publish/unsupported_volume`，绝不做"复制再改名" |
 
 `Faults` 枚举注入四处失败——编码前、写入中（只落半截到临时名）、`sync_all`、发布前放弃：
 任一注入都满足"目标位置一次都没出现过、原片未变、无残留临时文件、落了一个终态"。
@@ -81,7 +84,9 @@ cargo test -p lumicraft-io --test pipeline_e2e -- --ignored --nocapture --test-t
 1. **同主干名撞车**：`_DSC3505.NEF` 与 `_DSC3505.JPG` 都写成 `_DSC3505-full.png`，
    第三例被 `target_exists` 拒了。这是**发布行为的正确一面**，不是 bug——
    测试改成每例一个子目录，而不是放宽发布。
-2. **有损门槛的位置选错会自欺**：第一版把锚点放在 2 px 棋盘硬边缘上，JPEG 偏差 9 码值
+2. **`same_parent` 是同义反复，已删**：临时名既然建在目标父目录，"不同父目录"这个分支永远走不到，测试也就没在验证任何东西。改成断言真正成立的结构性事实
+   （父目录恒等 + 丢弃不留临时文件）。
+3. **有损门槛的位置选错会自欺**：第一版把锚点放在 2 px 棋盘硬边缘上，JPEG 偏差 9 码值
    直接爆掉。V13 的 ≤5 是**平坦区**口径，于是给合成图加了真平坦块与方位标记：
    平坦区判有损、方位块判转置、渐变判错位，各管各的。
 

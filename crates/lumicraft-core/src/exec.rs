@@ -671,8 +671,8 @@ mod tests {
     }
 
     #[test]
-    fn cols_helper_partitions_the_row() {
-        // 内部工具的最小组合断言：覆盖区间不重不漏
+    fn spans_partition_each_axis_without_gaps() {
+        // 覆盖区间不重不漏，且权重和为 1
         let span = spans(8, 4);
         assert_eq!(span.len(), 4);
         assert_eq!((span[0].lo, span[0].hi), (0, 2));
