@@ -13,9 +13,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("plan") => plan(),
+        Some("regress") => regress(&args[1..]),
         Some(other) => {
             eprintln!("unknown command: {other}");
-            eprintln!("usage: lumicraft [version|plan]");
+            eprintln!("usage: lumicraft [version|plan|regress <输入> <输出目录> [EV]]");
             ExitCode::FAILURE
         }
     }
@@ -66,6 +67,39 @@ fn plan() -> ExitCode {
         }
         Err(err) => {
             eprintln!("run failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// 端到端回归入口（C03 任务 4.6）：同一源跑完闭环并输出可对账报告。
+fn regress(args: &[String]) -> ExitCode {
+    let (Some(source), Some(out_dir)) = (args.first(), args.get(1)) else {
+        eprintln!("用法: lumicraft regress <输入> <输出目录> [EV]");
+        return ExitCode::FAILURE;
+    };
+    let ev: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let path = std::path::Path::new(source);
+    let out = std::path::Path::new(out_dir);
+    if let Err(e) = std::fs::create_dir_all(out) {
+        eprintln!("输出目录建不出来: {e}");
+        return ExitCode::FAILURE;
+    }
+    match lumicraft_io::regress::run_one(path, out, ev, true) {
+        Ok(report) => {
+            print!("{}", report.text());
+            println!(
+                "codec policy      {}",
+                lumicraft_io::regress::codec_policy()
+            );
+            if report.max_code_diff > 1 || !report.alpha_exact {
+                eprintln!("回归未过：无损门槛被突破");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("回归失败: {e}");
             ExitCode::FAILURE
         }
     }

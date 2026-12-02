@@ -15,6 +15,7 @@ pub mod output;
 pub mod probe;
 pub mod publish;
 pub mod raw;
+pub mod regress;
 pub mod source;
 pub mod tiff;
 pub mod verify;
@@ -41,6 +42,8 @@ pub use raw::{
     RawSettings, TEMPERATURE_FULL_SWING_MIREDS, TINT_FULL_SWING, UnsupportedRawDeveloper,
     neutral_targets, platform_developer,
 };
+pub use regress::Report as RegressionReport;
+pub use regress::Report;
 pub use source::{AppliedBy, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags};
 pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
 

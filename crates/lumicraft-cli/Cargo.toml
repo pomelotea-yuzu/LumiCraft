@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 lumicraft-core = { path = "../lumicraft-core" }
+lumicraft-io = { path = "../lumicraft-io" }
 
 [[bin]]
 name = "lumicraft"
