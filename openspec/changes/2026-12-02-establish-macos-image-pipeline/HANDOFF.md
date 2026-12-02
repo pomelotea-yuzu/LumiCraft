@@ -5,19 +5,19 @@
 ## 1. 一句话状态
 
 第 1 节（基线／夹具／选型）与第 2 节（只读输入、方向、ICC 规范化链）已完成并提交；
-RAW 后端已定案（**D18**＝方案 B）；**3.1 与 3.2 已实施并在本机真样片跑通**，见
-[09-raw-adapter.md](implementation/09-raw-adapter.md) 与
-[10-raw-reference.md](implementation/10-raw-reference.md)。3.3–3.5 未开始。
+RAW 后端已定案（**D18**＝方案 B）；**3.1／3.2 已在真样片上跑通，3.3 参数规格已落地**，见
+[09](implementation/09-raw-adapter.md)、[10](implementation/10-raw-reference.md)、
+[11](implementation/11-param-spec.md)。3.4／3.5 未开始。
 
 ## 2. 提交与门禁状态
 
 | 项 | 值 |
 | --- | --- |
 | 提交 | `9dfe6ea chore(c03): 完成第 1 节基线、夹具与平台选型`<br>`469b5f6 feat(io): 建立只读输入、方向映射与 ICC 规范化链`<br>`d4ec44e docs(c03): 修正平台接入结论并加 RAW 后端交接` |
-| 工作树 | 3.1 已提交（`154f71f`／`1c18a43`）；**3.2 的实现与文档未提交**（`raw_reference.swift`／`raw_reference_e2e.rs`／`10` + tasks／HANDOFF） |
+| 工作树 | 3.1／3.2 已提交（`154f71f` `1c18a43` `ec3ddf8` `70708d3`）；3.3 见后续提交 |
 | 门禁 | `./scripts/check.sh` 全绿（fmt／clippy `-D warnings`／test／洁净度） |
-| 测试 | **92 通过、0 失败、13 ignored**（夹具 2 + RAW 判据 3 + RAW e2e 4 + RAW 对照 4，全都要本机样片或夹具） |
-| 任务勾选 | [tasks.md](tasks.md)：14 项已勾（1.1–1.6、2.1–2.6、3.1、3.2），25 项待办（3.3–7.7） |
+| 测试 | **99 通过、0 失败、13 ignored**（夹具 2 + RAW 判据 3 + RAW e2e 4 + RAW 对照 4，全都要本机样片或夹具） |
+| 任务勾选 | [tasks.md](tasks.md)：15 项已勾（1.1–1.6、2.1–2.6、3.1–3.3），24 项待办（3.4–7.7） |
 | 是否推送 | **未推送**（AGENTS.md：未经指示不 push；要推需同时推 gitee 与 origin） |
 
 那 13 个 ignored 分三批：`tests/fixtures_e2e.rs` 读 `artifacts/c03-fixtures/`（夹具不入库）；
@@ -140,8 +140,9 @@ scripts/probes/                        原子发布、平台接入、浮点路�
    [10-raw-reference.md](implementation/10-raw-reference.md)。顺带得到一条影响 4.3／4.4 的事实：
    CI 的 8-bit 直出与 RGBAf 工作值单点可差到 12 码值，**成片必须自己从工作像素编码**，不能拿
    `writePNGRepresentation` 当等价输出。
-4. `3.3` 最小 `ParamSpec`
-   （三个稳定 key，越界**报错**而非钳制——`param.rs:114` 现有 `clamp` 语义要换掉）。
+4. ~~`3.3` 最小 `ParamSpec`~~ → **已完成**（[11](implementation/11-param-spec.md)）：
+   三个 key 冻结、越界**报错**而非钳制，`ParamSpec::clamp` 直接删掉（当时只有自己的单测在用），
+   `ParamSet` 只剩 `insert` 一个写入口。
 5. `3.4` 定 RAW 参数映射（中性基准已在 10 §3.1 拿到）；`3.5` 普通图一次曝光，
    RAW 不再叠加同一增益 op。
 6. 之后按 4.x → 5.x → 6.x → 7.x 顺序；**7.x 才正式填 `verification.md` 的 22 项结论**，
