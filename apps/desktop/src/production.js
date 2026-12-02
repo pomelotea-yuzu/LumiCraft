@@ -1,6 +1,7 @@
 // C03 生产服务验证页：只发小参数，收二进制 sRGB RGBA8 帧，不重算像素。
 import { invoke } from "./vendor/@tauri-apps/api/core.js";
 import { listen } from "./vendor/@tauri-apps/api/event.js";
+import { clampRegion } from "./region.js";
 
 const canvas = document.getElementById("view-canvas");
 const ctx = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
@@ -90,15 +91,18 @@ async function requestPreview() {
   const requestedView = state.viewGeneration;
   const requestedEdit = state.editGeneration;
   const vp = resizeCanvas();
+  // 100% 是 1:1 物理像素取片，裁片区域必须落在源图有效尺寸内；小图整图居中，
+  // 不能拿画布尺寸当区域发给服务（否则 geometry.invalid_region）。
+  const region = clampRegion(vp, state.size, state.pan.x, state.pan.y, viewEl.value);
   const req = {
     seq,
     viewGeneration: state.viewGeneration,
     viewport: { width: vp.width, height: vp.height, dprMilli: vp.dprMilli, panX: 0, panY: 0 },
     mode: viewEl.value,
-    x: state.pan.x,
-    y: state.pan.y,
-    width: vp.width,
-    height: vp.height,
+    x: region.x,
+    y: region.y,
+    width: region.width,
+    height: region.height,
   };
   const tSent = performance.now();
   try {

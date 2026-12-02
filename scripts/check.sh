@@ -80,6 +80,12 @@ case "$MODE" in
     fi
     cargo clippy --workspace $desktop_exclude --all-targets -- -D warnings || fail "cargo clippy"
     cargo test --workspace $desktop_exclude || fail "cargo test"
+    if command -v node >/dev/null 2>&1; then
+      node --test apps/desktop/src/region.test.js || fail "node region test"
+      echo "node tests: ok"
+    else
+      echo "skip: node 未安装，跳过前端 region 回归"
+    fi
     echo "all gates: ok"
     ;;
   *)

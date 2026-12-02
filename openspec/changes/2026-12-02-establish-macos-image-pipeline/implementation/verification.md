@@ -117,3 +117,24 @@ RAW 工作图约 315 MiB，3 张即占满默认 1.1 GiB 上限；第 4 次改参
 Release GUI／内存采样仍需真人在原生对话框与 WebContent 上完成。
 
 修复后 `./scripts/check.sh` 全绿：**209 通过 / 0 失败 / 22 ignored**。
+
+## V21 手测第二类缺陷：小图 100% 区域越界（2026-12-02 21:19）
+
+用户按流程开 `artifacts/c03-fixtures/o_canonical.png`（320×192）并切 100%，
+状态栏显示 `ordinary 320×192 | seq=1 帧=320×192`，随后报
+`service.exec.geometry.invalid_region (区域 [0,2560) × [0,1280) 越出 (320, 192))`。
+
+根因：前端 `requestPreview()` 把画布物理尺寸（DPR=2 下 2560×1280）直接当作
+`RenderTarget::Region` 的宽高发给服务。服务侧 `validate_region` 按契约拒绝越界
+（半开区间右／下边界必须落在源图内），行为正确；错在前端没按源图有效尺寸钳制。
+
+修法：新增 `apps/desktop/src/region.js` 的纯函数 `clampRegion(canvas, source, x, y, mode)`，
+在发请求前把 100% 裁片区域钳进源图：源图小于画布时可平移范围取 0、整图 1:1 居中，
+不放大；源图大于画布时按 pan 裁画布大小一块，pan 超界钳到右下。前端仍发小参数，
+服务侧校验未放宽。`production.js` 接入该函数。
+
+证据：`apps/desktop/src/region.test.js` 5 条 `node:test` 回归（小图整图、RAW 大图裁片、
+pan 越界钳制、负 pan／边界、fit 模式），已纳入 `scripts/check.sh` 门禁。
+`./scripts/check.sh` 全绿（209 Rust 通过 / 0 失败 / 22 ignored + 5 node 测试通过）。
+强制重编 Release（21:19），确认 `/region.js` 已进二进制资源清单。
+V21/V22 仍标 `untested`，本记录只说明缺陷已修，不代替真人 GUI 手测结论。
