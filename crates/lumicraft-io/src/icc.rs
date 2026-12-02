@@ -410,6 +410,156 @@ pub fn encode_u8(linear: f32) -> u8 {
     }
 }
 
+/// s15Fixed16 编码。数值先落到 `i32` 再拆字节——直接写浮点字节会得到完全不同的数。
+fn put_fixed15(out: &mut Vec<u8>, v: f64) {
+    let scaled = (v * 65_536.0).round();
+    let clamped = scaled.clamp(-2_147_483_648.0, 2_147_483_647.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    out.extend_from_slice(&(clamped as i32).to_be_bytes());
+}
+
+fn put_xyz(out: &mut Vec<u8>, xyz: [f32; 3]) {
+    out.extend_from_slice(b"XYZ ");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    for v in xyz {
+        put_fixed15(out, f64::from(v));
+    }
+}
+
+/// sRGB 的分段传递函数在 ICC 里是 `para` 函数 3：
+/// `X > d ⇒ (aX + b)^g`，否则 `cX`。参数顺序是 g, a, b, c, d。
+fn put_srgb_curve(out: &mut Vec<u8>) {
+    out.extend_from_slice(b"para");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    put_fixed15(out, 2.4);
+    put_fixed15(out, 1.0 / 1.055);
+    put_fixed15(out, 0.055 / 1.055);
+    put_fixed15(out, 1.0 / 12.92);
+    put_fixed15(out, 0.04045);
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "mluc 记录长度远小于 u32 上限"
+)]
+fn put_mluc(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(b"mluc");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&1u32.to_be_bytes()); // 一条记录
+    out.extend_from_slice(&12u32.to_be_bytes()); // 单条记录长度（不含本字段之前的头部）
+    out.extend_from_slice(b"en\0\0"); // 语言 + 国家
+    let bytes = text.as_bytes();
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// 自撰的最小合法 sRGB ICC（v4.3，RGB 显示设备）。
+///
+/// 只使用公开标准里的常数（IEC 61966-2-1 原色、白点与分段曲线），不复制任何第三方
+/// profile 字节——红线要求自研或明确可授权的内容。原色列直接取 `SRGB_D50_MATRIX`，
+/// 与 `to_linear_srgb` 的口径同源，因此本仓库解析回来的结果必然与内置 sRGB 一致。
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "profile 尺寸与偏移都在 usize 可表达范围内，写进 u32 字段时必然装得下"
+)]
+pub fn srgb_profile() -> Vec<u8> {
+    let mut tags = Vec::<([u8; 4], Vec<u8>)>::new();
+    let mut desc = Vec::new();
+    put_mluc(&mut desc, "sRGB IEC61966-2.1 (LumiCraft)");
+    tags.push((*b"desc", desc));
+    let mut cprt = Vec::new();
+    put_mluc(
+        &mut cprt,
+        "Public standard constants; no third-party profile bytes.",
+    );
+    tags.push((*b"cprt", cprt));
+    let mut xyz = Vec::new();
+    put_xyz(&mut xyz, [0.964_2, 1.0, 0.824_9]);
+    tags.push((*b"wtpt", xyz));
+    for (sig, col) in [
+        (
+            *b"rXYZ",
+            [
+                SRGB_D50_MATRIX[0][0],
+                SRGB_D50_MATRIX[1][0],
+                SRGB_D50_MATRIX[2][0],
+            ],
+        ),
+        (
+            *b"gXYZ",
+            [
+                SRGB_D50_MATRIX[0][1],
+                SRGB_D50_MATRIX[1][1],
+                SRGB_D50_MATRIX[2][1],
+            ],
+        ),
+        (
+            *b"bXYZ",
+            [
+                SRGB_D50_MATRIX[0][2],
+                SRGB_D50_MATRIX[1][2],
+                SRGB_D50_MATRIX[2][2],
+            ],
+        ),
+    ] {
+        let mut b = Vec::new();
+        put_xyz(&mut b, col);
+        tags.push((sig, b));
+    }
+    for sig in [*b"rTRC", *b"gTRC", *b"bTRC"] {
+        let mut b = Vec::new();
+        put_srgb_curve(&mut b);
+        tags.push((sig, b));
+    }
+    tags.sort_by_key(|(sig, _)| *sig);
+
+    let header_and_table = 132usize;
+    let mut offset = header_and_table + tags.len() * 12;
+    let mut entries = Vec::new();
+    let mut body = Vec::new();
+    for (sig, data) in &tags {
+        entries.push((*sig, offset as u32, data.len() as u32));
+        body.extend_from_slice(data);
+        // 每个数据块 4 字节对齐
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+        offset += data.len().div_ceil(4) * 4;
+    }
+    let total = header_and_table + tags.len() * 12 + body.len();
+    let mut out = vec![0u8; 128];
+    out[0..4].copy_from_slice(&(total as u32).to_be_bytes());
+    // 4..8 平台：无制造商
+    out[8..12].copy_from_slice(&0x0430_0000u32.to_be_bytes()); // v4.3.0
+    out[12..16].copy_from_slice(b"mntr");
+    out[16..20].copy_from_slice(b"RGB ");
+    out[20..24].copy_from_slice(b"XYZ ");
+    // 24..36 日期保持为 0：同一版本每次导出都得到逐字节一致的 profile（夹具可复现的前提）
+    out[36..40].copy_from_slice(b"acsp");
+    out[40..44].copy_from_slice(b"Lumi");
+    out[64..68].copy_from_slice(&0u32.to_be_bytes()); // 渲染意图：感知（本 profile 与目标同域）
+    // 68..80 是 PCS 白点 D50（XYZ 类型去掉签名与保留字后的三个数）
+    let d50 = {
+        let mut b = Vec::new();
+        put_xyz(&mut b, [0.964_2, 1.0, 0.824_9]);
+        b
+    };
+    out[68..80].copy_from_slice(&d50[8..]);
+    out[84..88].copy_from_slice(b"desc");
+    out.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (sig, off, size) in entries {
+        out.extend_from_slice(&sig);
+        out.extend_from_slice(&off.to_be_bytes());
+        out.extend_from_slice(&size.to_be_bytes());
+    }
+    out.extend_from_slice(&body);
+    debug_assert_eq!(out.len(), total, "profile 头部声明尺寸与实际不一致");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -488,6 +638,35 @@ mod tests {
             off += size;
         }
         d
+    }
+
+    #[test]
+    fn self_authored_srgb_profile_round_trips_to_builtin_curve() {
+        // 写出的 profile 必须能被自家严格解析器收下，且逐码值等价于内置 sRGB。
+        // 只看"长度对、签名在"不够：曲线参数错位照样能通过这些检查。
+        let bytes = srgb_profile();
+        let p = RgbProfile::parse(&bytes).expect("自撰 sRGB profile 应通过解析");
+        assert_eq!(
+            bytes.len(),
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+        );
+        assert_eq!(&bytes[36..40], b"acsp");
+        assert_eq!(&bytes[16..20], b"RGB ");
+        // 日期字段必须为 0，否则每次导出都得到不同字节，夹具与缓存身份都不可复现
+        assert_eq!(&bytes[24..36], &[0u8; 12]);
+        for code in [0u8, 1, 8, 64, 128, 192, 254, 255] {
+            let via_profile = p.code8_to_linear_srgb([code, code, code]);
+            let want = srgb_eotf(f32::from(code) / 255.0);
+            for v in via_profile {
+                // s15Fixed16 只能表达到 1/65536 一档，线性残差 ~1e-4 是该数字格式的地板；
+                // 真正要守住的是它对 8-bit 码值没有影响——下面一起断言。
+                assert!(
+                    (f64::from(v) - f64::from(want)).abs() < 2e-4,
+                    "码值 {code}: {via_profile:?} vs {want}"
+                );
+                assert_eq!(encode_u8(v), code, "码值 {code} 被 profile 挪位了");
+            }
+        }
     }
 
     #[test]

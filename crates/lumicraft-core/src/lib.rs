@@ -7,6 +7,7 @@
 //! 4. 后端可替换，CPU 是基准与降级路径。
 
 pub mod backend;
+pub mod exec;
 pub mod exposure;
 pub mod grid;
 pub mod op;
@@ -16,6 +17,7 @@ pub mod plan;
 pub mod work;
 
 pub use backend::{Backend, EngineError, Frame};
+pub use exec::{ExecError, execute, target_extent};
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
 pub use op::{BlendMode, EdgeMode, HslRange, Op};

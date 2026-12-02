@@ -1,0 +1,572 @@
+//! 共享输出变换与编码（任务 4.3、4.4）。
+//!
+//! 一条链，两个动作：**先**把扩展线性工作图一次性变换到 8-bit sRGB（钳位只发生在这里），
+//! **再**按格式编码。预览与导出共用同一个变换，JPEG 与 PNG 只在最后一步分叉——
+//! 分叉发生在编码，不在调整算法（红线）。
+//!
+//! 写出的标签是硬要求，不是"顺手带上"：
+//! - PNG：`sRGB` 块（渲染意图 = 相对色度）+ `gAMA`/`cHRM` 都不写，`iCCP` 不写，
+//!   也不写 `eXIf` 方向——像素已经是 sRGB 且已转向，再留方向标签会被二次旋转；
+//! - JPEG：APP2 `ICC_PROFILE` 装自撰的 sRGB profile，基线 4:4:4（不做色度二次采样），
+//!   不写 APP1/EXIF、不写缩略图。
+
+use std::io::Write;
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use lumicraft_core::work::{SAMPLES_PER_PIXEL, WorkingImage};
+
+use crate::error::{IoError, IoErrorCode, Stage};
+use crate::icc::{encode_u8, srgb_profile};
+
+/// 本切片固定的 JPEG 质量（选型 §6）。不做设置面板，值变了要评审并记进报告。
+pub const JPEG_QUALITY: u8 = 92;
+/// 本切片固定的 PNG zlib 等级。
+pub const PNG_ZLIB_LEVEL: u8 = 6;
+
+/// alpha 在输出时的处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaHandling {
+    /// 保留 alpha（PNG）。
+    Keep,
+    /// 合成到**线性白**（JPEG：sRGB 没有 alpha 通道）。
+    FlattenOnLinearWhite,
+}
+
+/// 8-bit sRGB 成品像素。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Srgb8 {
+    pub width: u32,
+    pub height: u32,
+    /// 紧凑 RGBA，每像素 4 字节。
+    pub rgba: Vec<u8>,
+    /// 全部像素 alpha=255 ⇒ PNG 可以用无 alpha 的颜色类型。
+    pub opaque: bool,
+}
+
+impl Srgb8 {
+    #[must_use]
+    pub fn rgb(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity((self.rgba.len() / 4) * 3);
+        for px in self.rgba.chunks(SAMPLES_PER_PIXEL) {
+            out.extend_from_slice(&px[..3]);
+        }
+        out
+    }
+}
+
+/// 唯一的钳位点：`[0,1]` 之外的扩展值在这里被夹住，之前任何阶段都不许夹。
+///
+/// 半透明像素合成到线性白时按 `c·a + 1·(1−a)` 计算——**在线性域**做，
+/// 不能在编码后的码值上做，否则边缘会发灰。
+#[must_use]
+pub fn to_srgb8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
+    let mut rgba = Vec::with_capacity(image.as_slice().len());
+    let mut opaque = true;
+    for px in image.as_slice().chunks(SAMPLES_PER_PIXEL) {
+        let a = px[3].clamp(0.0, 1.0);
+        let flat = 1.0 - a;
+        let (red, green, blue, out_alpha) = match alpha {
+            AlphaHandling::Keep if a == 0.0 => (0.0, 0.0, 0.0, 0.0),
+            AlphaHandling::Keep => (px[0], px[1], px[2], a),
+            AlphaHandling::FlattenOnLinearWhite => {
+                (px[0] * a + flat, px[1] * a + flat, px[2] * a + flat, 1.0)
+            }
+        };
+        let enc = [
+            encode_u8(red),
+            encode_u8(green),
+            encode_u8(blue),
+            encode_u8(out_alpha),
+        ];
+        if enc[3] != 255 {
+            opaque = false;
+        }
+        rgba.extend_from_slice(&enc);
+    }
+    Srgb8 {
+        width: image.width(),
+        height: image.height(),
+        rgba,
+        opaque,
+    }
+}
+
+/// PNG 的固定设置，供测试与报告核对（选型 §6）。
+#[must_use]
+pub fn png_settings() -> Vec<(&'static str, String)> {
+    vec![
+        ("bit_depth", "8".into()),
+        ("color_type", "6 (RGBA) 或 2 (RGB，全不透明时)".into()),
+        ("compression", format!("zlib level {PNG_ZLIB_LEVEL}")),
+        ("filter", "逐行最小字节和（None/Sub/Up/Avg/Paeth）".into()),
+        ("interlace", "0".to_string()),
+        ("sRGB chunk", "relative colorimetric (intent=1)".to_string()),
+        ("iCCP / eXIf", "不写".to_string()),
+    ]
+}
+
+/// JPEG 的固定设置，供测试与报告核对。
+#[must_use]
+pub fn jpeg_settings() -> Vec<(&'static str, String)> {
+    vec![
+        ("quality", JPEG_QUALITY.to_string()),
+        ("subsampling", "4:4:4（不做色度二次采样）".into()),
+        ("APP2 ICC_PROFILE", "自撰 sRGB profile".into()),
+        ("APP1 / EXIF", "不写".into()),
+        ("thumbnail", "不写".into()),
+    ]
+}
+
+/// 编码 PNG。无损：独立重解码必须逐字节等于 [`Srgb8`] 的输入。
+///
+/// # Errors
+///
+/// 尺寸非法或压缩失败。
+pub fn encode_png(pixels: &Srgb8) -> Result<Vec<u8>, IoError> {
+    if pixels.width == 0 || pixels.height == 0 {
+        return Err(IoError::with_note(
+            Stage::Encode,
+            IoErrorCode::EncodeFailed,
+            "输出尺寸为 0",
+        ));
+    }
+    let channels = if pixels.opaque { 3 } else { 4 };
+    // PNG 的颜色类型编号不是通道数：2 = RGB，6 = RGBA
+    let color_type = if pixels.opaque { 2 } else { 6 };
+    let src = if pixels.opaque {
+        pixels.rgb()
+    } else {
+        pixels.rgba.clone()
+    };
+    let bpp = channels;
+    let row = usize::try_from(
+        u64::from(pixels.width)
+            * u64::try_from(channels).map_err(|_| encode_failed("通道数越界"))?,
+    )
+    .map_err(|_| encode_failed("行长度溢出"))?;
+    let raw_len = row
+        .checked_mul(usize::try_from(pixels.height).map_err(|_| encode_failed("高度溢出"))?)
+        .ok_or_else(|| encode_failed("原始数据长度溢出"))?;
+    if src.len() != raw_len {
+        return Err(encode_failed("像素缓冲与尺寸不符"));
+    }
+
+    // 逐行挑"过滤后字节绝对值和"最小的一种，与 zlib 的固定等级一起构成可复现设置
+    let mut filtered = Vec::with_capacity(raw_len + usize::try_from(pixels.height).unwrap_or(0));
+    let mut prev = vec![0u8; row];
+    for y in 0..pixels.height as usize {
+        let line = &src[y * row..(y + 1) * row];
+        let mut best_cost = u64::MAX;
+        let mut best_filter = 0u8;
+        let mut best_line: Vec<u8> = Vec::new();
+        for filter in 0u8..=4 {
+            let candidate = apply_filter(filter, line, &prev, bpp);
+            let cost = candidate.iter().fold(0u64, |acc, b| {
+                // 距 0 与距 256 取较小者：这就是"逐行最小字节和"的判据
+                let v = u64::from(*b);
+                acc + v.min(256 - v)
+            });
+            if cost < best_cost {
+                best_cost = cost;
+                best_filter = filter;
+                best_line = candidate;
+            }
+        }
+        let (filter, candidate) = (best_filter, best_line);
+        filtered.push(filter);
+        filtered.extend_from_slice(&candidate);
+        prev = line.to_vec();
+    }
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(u32::from(PNG_ZLIB_LEVEL)));
+    encoder
+        .write_all(&filtered)
+        .map_err(|_| encode_failed("zlib 写入失败"))?;
+    let idat = encoder
+        .finish()
+        .map_err(|_| encode_failed("zlib 收尾失败"))?;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&pixels.width.to_be_bytes());
+    ihdr.extend_from_slice(&pixels.height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(color_type);
+    ihdr.push(0); // compression method
+    ihdr.push(0); // filter method
+    ihdr.push(0); // interlace: none
+    write_chunk(&mut out, *b"IHDR", &ihdr);
+    write_chunk(&mut out, *b"sRGB", &[1u8]); // 相对色度
+    write_chunk(&mut out, *b"gAMA", &45_454u32.to_be_bytes()); // 1/2.2 的精确整数形式
+    write_chunk(&mut out, *b"cHRM", &srgb_chrm());
+    write_chunk(&mut out, *b"IDAT", &idat);
+    write_chunk(&mut out, *b"IEND", &[]);
+    Ok(out)
+}
+
+fn srgb_chrm() -> [u8; 32] {
+    // 白点 D65 (0.3127, 0.3290) 与三原色，全部乘 100000 后按标准大端写出
+    let values: [u32; 8] = [
+        31_270, 32_900, // 白
+        64_000, 33_000, // 红
+        30_000, 60_000, // 绿
+        15_000, 6_000, // 蓝
+    ];
+    let mut out = [0u8; 32];
+    for (i, v) in values.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "字节相减按模 256 回绕，正是 PNG 滤波的定义"
+)]
+/// 写一个 PNG 辅助块：长度 + 类型与数据 + CRC（CRC 覆盖类型与数据，不含长度）。
+fn write_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut body = Vec::with_capacity(4 + data.len());
+    body.extend_from_slice(&kind);
+    body.extend_from_slice(data);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(&body).to_be_bytes());
+}
+
+/// 逐行滤波。字节相减按模 256 回绕，正是 PNG 滤波的定义，因此这里刻意用 `wrapping_sub`。
+fn apply_filter(filter: u8, line: &[u8], prev: &[u8], bpp: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len());
+    for (i, &cur) in line.iter().enumerate() {
+        let left = i.checked_sub(bpp).map_or(0, |j| i32::from(line[j]));
+        let up = i32::from(prev[i]);
+        let up_left = i.checked_sub(bpp).map_or(0, |j| i32::from(prev[j]));
+        let cur = i32::from(cur);
+        let predictor = match filter {
+            0 => 0,
+            1 => left,
+            2 => up,
+            // PNG 定义：floor((left+up)/2)。两个入参都是字节量，相加不会溢出
+            3 => left.midpoint(up),
+            _ => paeth(left, up, up_left),
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "模 256 取低字节就是滤波定义"
+        )]
+        out.push((cur - predictor) as u8);
+    }
+    out
+}
+
+/// Paeth 预测子。三个入参都是字节量，用 i32 计算不会溢出也不会回绕。
+fn paeth(left: i32, up: i32, up_left: i32) -> i32 {
+    let p = left + up - up_left;
+    let (near_left, near_up, near_corner) = ((p - left).abs(), (p - up).abs(), (p - up_left).abs());
+    if near_left <= near_up && near_left <= near_corner {
+        left
+    } else if near_up <= near_corner {
+        up
+    } else {
+        up_left
+    }
+}
+
+/// IEEE CRC-32，PNG 块校验用。按位算，不建表：块数量有限，代码量比表更划算。
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// 编码 JPEG。质量与取样固定，APP2 里带自撰 sRGB profile。
+///
+/// # Errors
+///
+/// 尺寸非法或编码失败。
+pub fn encode_jpeg(pixels: &Srgb8) -> Result<Vec<u8>, IoError> {
+    if pixels.width == 0 || pixels.height == 0 {
+        return Err(IoError::with_note(
+            Stage::Encode,
+            IoErrorCode::EncodeFailed,
+            "输出尺寸为 0",
+        ));
+    }
+    let mut out = Vec::new();
+    {
+        // JPEG 没有 alpha：进来的必须已经是展平后的缓冲
+        let buffer = pixels.rgb();
+        let rgb = image::RgbImage::from_raw(pixels.width, pixels.height, buffer)
+            .ok_or_else(|| encode_failed("RGB 缓冲与尺寸不符"))?;
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+        encoder
+            .encode_image(&rgb)
+            .map_err(|_| encode_failed("JPEG 编码失败"))?;
+    }
+    if out.len() < 4 || out[0..2] != [0xFF, 0xD8] {
+        return Err(encode_failed("编码器没有产出 SOI"));
+    }
+    let profile = srgb_profile();
+    let mut segment = Vec::with_capacity(profile.len() + 16);
+    segment.extend_from_slice(b"ICC_PROFILE\0");
+    segment.push(1); // 段序号
+    segment.push(1); // 总段数（profile 远小于 65519，恒为单段）
+    segment.extend_from_slice(&profile);
+    let mut app2 = Vec::with_capacity(segment.len() + 4);
+    app2.extend_from_slice(&[0xFF, 0xE2]);
+    let body_len = segment.len() + 2;
+    let Ok(len) = u16::try_from(body_len) else {
+        return Err(encode_failed("ICC 段超出 JPEG 段长度上限"));
+    };
+    app2.extend_from_slice(&len.to_be_bytes());
+    app2.extend_from_slice(&segment);
+    // 插在第一个段（JFIF APP0）之后、量化表之前：这是 ICC 注册规范允许的位置
+    let insert_at = first_segment_end(&out).ok_or_else(|| encode_failed("找不到段边界"))?;
+    out.splice(insert_at..insert_at, app2);
+    Ok(out)
+}
+
+fn first_segment_end(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 6 || bytes[2] != 0xFF {
+        return None;
+    }
+    let len = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    4usize.checked_add(len)
+}
+
+fn encode_failed(note: &'static str) -> IoError {
+    IoError::with_note(Stage::Encode, IoErrorCode::EncodeFailed, note)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+
+    use super::*;
+    use crate::declarations::{jpeg_declarations, png_declarations};
+
+    fn working(px: [f32; 4], w: u32, h: u32) -> WorkingImage {
+        let mut img = WorkingImage::zeros(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                img.set_pixel(x, y, px);
+            }
+        }
+        img
+    }
+
+    /// 直接从已编码字节里取 PNG 块，验证"写了什么标签"而不是"我以为写了什么"。
+    fn chunks(bytes: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut off = 8usize;
+        while off + 8 <= bytes.len() {
+            let len =
+                u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    as usize;
+            let tag = bytes[off + 4..off + 8].to_vec();
+            let data = bytes[off + 8..off + 8 + len].to_vec();
+            out.push((tag, data));
+            off += 12 + len;
+        }
+        out
+    }
+
+    #[test]
+    fn clamping_happens_only_at_the_output_transform() {
+        // V06：扩展值必须一路活到这里才被夹掉，之前任何阶段都不许夹
+        let mut img = WorkingImage::zeros(2, 1).unwrap();
+        img.set_pixel(0, 0, [-0.5, 0.0, 0.0, 1.0]);
+        img.set_pixel(1, 0, [2.0, 1.0, -0.000_1, 1.0]);
+        let out = to_srgb8(&img, AlphaHandling::Keep);
+        assert_eq!(&out.rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&out.rgba[4..8], &[255, 255, 0, 255]);
+        assert!(out.opaque);
+    }
+
+    #[test]
+    fn png_is_lossless_and_declares_srgb_without_a_direction_tag() {
+        let img = working([0.25, 0.5, 0.75, 0.4], 8, 6);
+        let pixels = to_srgb8(&img, AlphaHandling::Keep);
+        assert!(!pixels.opaque, "带半透明时不能报成不透明");
+        let bytes = encode_png(&pixels).unwrap();
+
+        // 独立解码器重读
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!((decoded.width(), decoded.height()), (8, 6));
+        for (i, got) in decoded.pixels().enumerate() {
+            let want = &pixels.rgba[i * 4..i * 4 + 4];
+            assert_eq!(got.0[..], want[..], "像素 {i} 不是无损往返");
+        }
+
+        let list = chunks(&bytes);
+        let ihdr = &list.iter().find(|(t, _)| t == b"IHDR").unwrap().1;
+        assert_eq!(ihdr[8], 8, "位深必须是 8");
+        assert_eq!(ihdr[9], 6, "有 alpha 时颜色类型必须是 6 (RGBA)");
+        assert_eq!(ihdr[10], 0, "压缩方法");
+        assert_eq!(ihdr[11], 0, "滤波方法");
+        assert_eq!(ihdr[12], 0, "不得交错");
+        let srgb = list
+            .iter()
+            .find(|(t, _)| t == b"sRGB")
+            .expect("必须写 sRGB 块");
+        assert_eq!(srgb.1, vec![1], "渲染意图必须是相对色度 1");
+        for forbidden in [b"iCCP".to_vec(), b"eXIf".to_vec(), b"iTXt".to_vec()] {
+            assert!(
+                !list.iter().any(|(t, _)| *t == forbidden),
+                "不得写 {forbidden:?}：像素已是 sRGB 且已转向"
+            );
+        }
+        // 自家分流器也要认这份声明
+        let (_, verdict) = png_declarations(&list);
+        assert!(
+            matches!(verdict, crate::declarations::ColorDeclaration::Srgb),
+            "自家分流器没把 sRGB 块认出来：{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn opaque_png_drops_the_alpha_channel() {
+        let img = working([0.1, 0.2, 0.3, 1.0], 4, 4);
+        let pixels = to_srgb8(&img, AlphaHandling::Keep);
+        let bytes = encode_png(&pixels).unwrap();
+        let ihdr = chunks(&bytes)
+            .into_iter()
+            .find(|(t, _)| t == b"IHDR")
+            .unwrap()
+            .1;
+        assert_eq!(ihdr[9], 2, "全不透明时应走颜色类型 2 (RGB)");
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(decoded.width(), 4);
+    }
+
+    #[test]
+    fn jpeg_flattens_alpha_on_linear_white() {
+        // 半透明纯黑：合成在线性域发生 ⇒ 0.5 → sRGB 码值 188（不是 128，也不是黑）
+        let img = working([0.0, 0.0, 0.0, 0.5], 8, 8);
+        let pixels = to_srgb8(&img, AlphaHandling::FlattenOnLinearWhite);
+        assert!(pixels.opaque, "展平后必须全不透明");
+        assert_eq!(&pixels.rgba[0..4], &[188, 188, 188, 255]);
+        let bytes = encode_jpeg(&pixels).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        for px in decoded.pixels() {
+            // 平坦区有损门槛：每通道 ≤5 码值（V13）
+            for c in 0..3 {
+                assert!(
+                    (i32::from(px.0[c]) - 188).abs() <= 5,
+                    "平坦区偏差过大：{:?}",
+                    px.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_is_444_with_app2_icc_and_no_exif() {
+        let img = working([0.2, 0.6, 0.4, 1.0], 16, 16);
+        let pixels = to_srgb8(&img, AlphaHandling::FlattenOnLinearWhite);
+        let bytes = encode_jpeg(&pixels).unwrap();
+        assert_eq!(&bytes[0..2], &[0xFF, 0xD8], "SOI");
+
+        let mut sof = None;
+        let mut app2 = None;
+        let mut has_app1 = false;
+        let mut off = 2usize;
+        while off + 4 <= bytes.len() {
+            assert_eq!(bytes[off], 0xFF, "段结构损坏");
+            let marker = bytes[off + 1];
+            let len = u16::from_be_bytes([bytes[off + 2], bytes[off + 3]]) as usize;
+            let body = &bytes[off + 4..off + 2 + len];
+            match marker {
+                0xC0 | 0xC2 => sof = Some(body.to_vec()),
+                0xE2 if body.starts_with(b"ICC_PROFILE\0") => app2 = Some(body.to_vec()),
+                0xE1 => has_app1 = true,
+                0xDA => break,
+                _ => {}
+            }
+            off += 2 + len;
+        }
+        assert!(!has_app1, "不得写 EXIF/APP1：方向已由显影或规范化应用");
+        let sof = sof.expect("找不到 SOF0");
+        // SOF: 精度(1) 高(2) 宽(2) 分量数(1) 然后每分量 id + hv + tq
+        assert_eq!(sof[5], 3, "基线 JPEG 应是三分量");
+        for c in 0..3 {
+            let hv = sof[6 + c * 3 + 1];
+            assert_eq!(hv, 0x11, "分量 {c} 的取样因子不是 1x1");
+        }
+        let app2 = app2.expect("JPEG 必须带 APP2 ICC_PROFILE");
+        assert_eq!(&app2[12..14], &[1, 1], "应为第 1 段、共 1 段");
+        // "ICC_PROFILE\0" 占 12 字节，随后才是段序号与总段数
+        let profile = &app2[14..];
+        assert_eq!(&profile[16..20], b"RGB ");
+        // 写出去的 profile 必须能被自家解析器收下，且等价于内置 sRGB
+        let parsed = crate::icc::RgbProfile::parse(profile).expect("APP2 里的 profile 无效");
+        // 断言的是"与内置 sRGB 等价"，不是三通道逐位相同：
+        // s15Fixed16 只有 1/65536 的分辨率，矩阵行之间会留下 ~1e-5 的残差
+        let want = crate::icc::srgb_eotf(128.0 / 255.0);
+        for v in parsed.code8_to_linear_srgb([128, 128, 128]) {
+            assert!(
+                (f64::from(v) - f64::from(want)).abs() < 2e-4,
+                "APP2 profile 与内置 sRGB 不等价：{v} vs {want}"
+            );
+        }
+        let (_, verdict) = jpeg_declarations(&bytes);
+        // 分流器把这份 APP2 ICC 认成"标准 sRGB 标记"（不是泛泛的"带 ICC"）——
+        // 说明写出的 profile 与内置 sRGB 同源，导出件重开不会再被当成陌生配置空间
+        assert!(
+            matches!(verdict, crate::declarations::ColorDeclaration::Srgb),
+            "自家分流器应把 APP2 ICC 认成 sRGB：{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn zero_sized_output_is_refused_not_encoded() {
+        let empty = Srgb8 {
+            width: 0,
+            height: 4,
+            rgba: Vec::new(),
+            opaque: true,
+        };
+        for e in [encode_png(&empty), encode_jpeg(&empty)] {
+            let err = e.unwrap_err();
+            assert_eq!(err.stage(), Stage::Encode);
+            assert_eq!(err.code(), IoErrorCode::EncodeFailed);
+        }
+    }
+
+    #[test]
+    fn fixed_settings_are_exposed_for_the_report() {
+        // 选型 §6 的固定值必须可被报告引用，而不是散落在实现里
+        assert_eq!(JPEG_QUALITY, 92);
+        assert_eq!(PNG_ZLIB_LEVEL, 6);
+        let png: Vec<&str> = png_settings().iter().map(|(k, _)| *k).collect();
+        for key in [
+            "bit_depth",
+            "color_type",
+            "compression",
+            "filter",
+            "interlace",
+        ] {
+            assert!(png.contains(&key), "PNG 设置表缺少 {key}");
+        }
+        let jpeg = jpeg_settings();
+        assert!(jpeg.iter().any(|(k, v)| *k == "quality" && v == "92"));
+        assert!(jpeg.iter().any(|(k, _)| *k == "subsampling"));
+    }
+
+    #[test]
+    fn crc32_matches_the_known_png_vector() {
+        // 校验和写错的话整张 PNG 都会被解码器拒收，先用公开向量钉住实现
+        assert_eq!(crc32(b"IEND"), 0xAE_42_60_82);
+        assert_eq!(crc32(&[]), 0);
+    }
+}

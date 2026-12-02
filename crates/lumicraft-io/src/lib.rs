@@ -11,6 +11,7 @@ pub mod decode;
 pub mod error;
 pub mod icc;
 pub mod input;
+pub mod output;
 pub mod probe;
 pub mod raw;
 pub mod source;
@@ -28,6 +29,10 @@ pub use decode::{
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
 pub use icc::RgbProfile;
 pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
+pub use output::{
+    AlphaHandling, JPEG_QUALITY, PNG_ZLIB_LEVEL, Srgb8, encode_jpeg, encode_png, jpeg_settings,
+    png_settings, to_srgb8,
+};
 pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
 pub use raw::{
     RAW_MAPPING_VERSION, RawAdapterInfo, RawDevelopOutput, RawDeveloper, RawNeutral, RawRequest,
