@@ -5,42 +5,46 @@
 ## 1. 一句话状态
 
 第 1 节（基线／夹具／选型）与第 2 节（只读输入、方向、ICC 规范化链）已完成并提交；
-**第 3 节被一个待确认的后端选型挡住**：RAW 显影用哪种方式调 Apple 框架。
+RAW 后端已定案（**D18**＝方案 B）；**3.1 已实施并在本机真样片跑通**，见
+[09-raw-adapter.md](implementation/09-raw-adapter.md)。3.2–3.5 未开始。
 
 ## 2. 提交与门禁状态
 
 | 项 | 值 |
 | --- | --- |
-| 提交 | `9dfe6ea chore(c03): 完成第 1 节基线、夹具与平台选型`<br>`469b5f6 feat(io): 建立只读输入、方向映射与 ICC 规范化链` |
-| 工作树 | 本次交接的文档修订未提交（`04`／`06`／`08` + `scripts/probes/ci_float_path.swift` + 本文件） |
+| 提交 | `9dfe6ea chore(c03): 完成第 1 节基线、夹具与平台选型`<br>`469b5f6 feat(io): 建立只读输入、方向映射与 ICC 规范化链`<br>`d4ec44e docs(c03): 修正平台接入结论并加 RAW 后端交接` |
+| 工作树 | **3.1 的实现与文档未提交**（`raw.rs`／`raw/apple.rs`／`raw_e2e.rs`／`09` + `io` 的 `decode·error·source·lib`、4 份文档） |
 | 门禁 | `./scripts/check.sh` 全绿（fmt／clippy `-D warnings`／test／洁净度） |
-| 测试 | **84 通过、0 失败、2 ignored** |
-| 任务勾选 | [tasks.md](tasks.md)：12 项已勾（1.1–1.6、2.1–2.6），27 项待办（3.x–7.x） |
+| 测试 | **92 通过、0 失败、9 ignored**（2 个夹具 e2e + 3 个 RAW 判据 + 4 个 RAW e2e 都要本机样片） |
+| 任务勾选 | [tasks.md](tasks.md)：13 项已勾（1.1–1.6、2.1–2.6、3.1），26 项待办（3.2–7.7） |
 | 是否推送 | **未推送**（AGENTS.md：未经指示不 push；要推需同时推 gitee 与 origin） |
 
-那 2 个 ignored 是 `crates/lumicraft-io/tests/fixtures_e2e.rs`：它要读 `artifacts/c03-fixtures/`
-（夹具图片不入库，CI 上没有），**不代表通过**。本机执行：
+那 9 个 ignored 分两批：`tests/fixtures_e2e.rs` 读 `artifacts/c03-fixtures/`（夹具不入库），
+`tests/raw_e2e.rs` + `raw/apple.rs` 的 3 条判据读 `datasets/raw-samples/` 与登记过的真 NEF
+（原片不入库）——CI 上都跑不到，**不代表通过**。本机执行：
 
 ```bash
 python3 fixtures/tools/gen_c03_fixtures.py            # 生成夹具 + 期望表（可复现，逐字节一致）
 python3 fixtures/tools/verify_c03_fixtures.py          # 用独立解码器复验期望表
 cargo test -p lumicraft-io --test fixtures_e2e -- --ignored   # 真实夹具端到端
+cargo test -p lumicraft-io --test raw_e2e -- --ignored --nocapture --test-threads=1
+cargo test -p lumicraft-io --lib -- --ignored --nocapture     # 错误 hint / 回退态读数
 ```
 
 本机实测记录：方向 **164 项断言**通过；strict 色块逐通道 **≤2 码值**；四类异常声明全部
 拒绝且不被归为"无声明"；16-bit 相邻级差在工作图里仍可区分。
+RAW 侧：三张真 NEF 显影到 5568×3712（R-C 按 IFD0 方向 6 交换成 3712×5568）、decoder 8、
+同输入两次逐样本一致；三种错误 hint 全部报 `decode/raw_decode_failed` 而非预览像素。
 
-## 3. 唯一挡路的决定（需要用户拍板）
+## 3. 唯一挡路的决定（已定案 · D18）
 
-**RAW 显影后端**：A 构建期 Swift 桥 / B `objc2-core-image` 从 Rust 调 / C 纯 Rust `rawler`。
+**RAW 显影后端**：用户于 2026-12-02 选定 **B：`objc2-core-image` 从 Rust 调 `CIRAWFilter` + `RawDeveloper` trait**，
+已登记为 `docs/knowledge/decisions.md` **D18**；`08` 与 `06` §9 的状态同步改为"已定案"。第 3 节自此**不再阻塞**。
 
-- 建议：**B + `RawDeveloper` trait**。理由与核对结果见
-  [08-raw-backend-recommendation.md](08-raw-backend-recommendation.md)。
-- 用户曾质疑"用 Swift 是不是就等于绑定 Mac"。答案：**不是**——绑定点是 `CIRAWFilter`
-  这个 Apple 框架 API，与调用语言无关；A 和 B 的 macOS 耦合完全相同，B 省掉的是
-  第二条工具链和 C ABI 接缝，不是平台依赖。真正"不绑 Mac"的只有 C。
-- **C 已被许可挡下**：`rawler 0.8.0` 实测是 **LGPL-2.1**（其 `Cargo.toml` 与 `LICENSE` 已核对）。
-  我 1.4 原先记成 MIT/Apache-2.0，属事实错误，已在 `04` §4 改正。
+- 落选理由：**A 构建期 Swift 桥**——第二条工具链与 C ABI 接缝没有收益，macOS 耦合与 B 相同；
+  **C 纯 Rust `rawler`**——`rawler 0.8.0` 实测是 **LGPL-2.1**（其 `Cargo.toml` 与 `LICENSE` 已核对），
+  与 D9 的 MIT 兼容红线冲突。我 1.4 原先记成 MIT/Apache-2.0，属事实错误，已在 `04` §4 改正。
+- 绑定点是 `CIRAWFilter` 这个 Apple 框架 API，与调用语言无关；B 省掉的是工具链，不是平台依赖。
 
 ## 4. 已核实事实（别重新推导，也别与之矛盾）
 
@@ -54,8 +58,11 @@ cargo test -p lumicraft-io --test fixtures_e2e -- --ignored   # 真实夹具端�
 - 方向：`outputImage` **已原生应用 EXIF 方向**（真·方向 6 样片输出 3712×5568），
   而 `nativeSize`／`previewImage` 仍是传感器横向。→ RAW 的方向应用者是**适配器**，不得再转。
 - 时序：冷首显影 38.7–50.5 ms，暖 8.5–9.8 ms。
-- **扩展高光不存在**：`RGBAf` 读回时 0EV 与 +2EV 的 R 通道**都没有 >1 的像素**（钳位发生在
-  CIRAWFilter 内部）。所以 V06 的"到共享输出才裁剪"只能对普通图断言。
+- **扩展高光"一定被钳掉"是以偏概全**（本节上一条结论已由 3.1 实测推翻）：正式接缝读回
+  R-A 确实没有 `>1` 样本，但 R-B 有 3 536 个（上界 1.036）、R-C 有 17 869 个（上界 1.101），
+  负值同样活着。1.4 当时只测了 R-A 一张。所以 V06 的"到共享输出才裁剪"**对 RAW 也能断言**，
+  但逐样片的钳位行为要登记，反过来宣称"RAW 必保留扩展高光"同样不成立。见
+  [09 §4](implementation/09-raw-adapter.md)。
 
 **色彩／像素路径**
 - 平台**整数**缓冲会塌精度：`CGContext` RGBA16 把 16-bit 输入变成 `1→256`。
@@ -105,7 +112,9 @@ crates/lumicraft-io/src/error.rs       stage + code 稳定码（Display 不含�
 crates/lumicraft-io/src/verify.rs      VerifiedBytes：解码入口只接受已核对字节
 crates/lumicraft-io/src/declarations.rs PNG 块级/JPEG 段级声明分流 + validate_icc
 crates/lumicraft-io/src/icc.rs         ICC → 线性 sRGB（复现 Little CMS 数值）
-crates/lumicraft-io/src/decode.rs      inspect / normalize 端到端接缝
+crates/lumicraft-io/src/decode.rs      inspect / normalize 端到端接缝（含 RAW 分支）
+crates/lumicraft-io/src/raw.rs         RAW 显影契约：trait、判据、无后端 stub（可移植）
+crates/lumicraft-io/src/raw/apple.rs   全仓库唯一的 Apple FFI 接缝（CIRAWFilter → 工作像素）
 fixtures/tools/                        夹具生成、独立复验、色彩数学、chunk 级 PNG 写入
 scripts/probes/                        原子发布、平台接入、浮点路径探针（仅测量，不入库产物）
 ```
@@ -115,9 +124,11 @@ scripts/probes/                        原子发布、平台接入、浮点路�
 
 ## 7. 下一步顺序
 
-1. **让用户确认 §3 的后端选择**（倾向 B）。未定案前不要开写 3.1。
-2. `3.1` 定 `RawDeveloper` trait：macOS impl + 显式"此平台不支持" stub；
-   判据用 **`nativeSize`**（返回 `CGSize`，无 nil 风险），别去读那个不可空 getter。
+1. ~~让用户确认 §3 的后端选择~~ → **已确认 B，登记为 D18**，可直接写 3.1。
+2. ~~`3.1` 定 `RawDeveloper` trait~~ → **已完成**，见
+   [09-raw-adapter.md](implementation/09-raw-adapter.md)。补一条本机测量：错误 hint 时滤镜
+   **仍然建得出来**，但 `nativeSize` 报 `160×120` 且 `decoderVersion` 为 `nil`——两条判据都看得见
+   回退，所以 `nativeSize` 与可空 `decoderVersion` **都要留**，别只信一条。
 3. `3.2` 建独立全尺寸显影对照（只作测量，不进运行依赖）；`3.3` 最小 `ParamSpec`
    （三个稳定 key，越界**报错**而非钳制——`param.rs:114` 现有 `clamp` 语义要换掉）。
 4. `3.4` 定 RAW 参数映射；`3.5` 普通图一次曝光，RAW 不再叠加同一增益 op。

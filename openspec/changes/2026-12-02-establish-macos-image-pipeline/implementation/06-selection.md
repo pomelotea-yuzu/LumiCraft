@@ -106,13 +106,13 @@
 | **V05 期望值以 Little CMS 为主口径** | 自造 synthetic ICC 与 Little CMS 在彩色且未钳位样本上差到 30 码值，系统 profile 上差 0（[1.3](./03-fixtures.md) §1） | 解析值降级为第二意见；若正式路径也选 Little CMS，需先解决这条独立口径 |
 | **不承诺断电后成片完整性** | std 无目录同步 API；`renamex_np(RENAME_EXCL)` 在本机实测退化为覆盖（[1.5](./05-atomic-publish-probe.md)） | 发布用 `link()+unlink()`；进程强杀安全，掉电不保证，与设计一致 |
 
-## 9. RAW 后端选型（未定）
+## 9. RAW 后端选型（已定案：D18）
 
 1.4/1.6 当时倾向"构建期 Swift 桥"，已修正：平台绑定来自 `CIRAWFilter` 本身，与调用语言无关。
-当前倾向 **objc2 + `RawDeveloper` trait（待确认）**，`rawler` 因许可证为 **LGPL-2.1**
+定案为 **objc2-core-image 0.3.2 + `RawDeveloper` trait（`decisions.md` D18）**，`rawler` 因许可证为 **LGPL-2.1**
 （本表此前误记 MIT/Apache-2.0，已改）而不按现行政策视为可直接交付的替代品。
 详见 [08-raw-backend-recommendation.md](08-raw-backend-recommendation.md)。
-后端定案前，§4 的 RAW 默认与映射只算草案，不得当作已冻结。
+后端已定案，但 §4 的两轴可用区间与映射比例仍待 3.4 实测回填，**在此之前不算已冻结**。
 
 ## 10. 待 3.4／5.5 回填
 

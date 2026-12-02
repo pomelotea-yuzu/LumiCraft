@@ -133,7 +133,7 @@ JPEG 的 APP2/APP1 段），ImageIO 的属性只能作为补充，不能作为�
 
 > **已被修正**：本节当时选"方案 A（构建期 Swift 桥）"。后续核对发现 A 的 macOS 绑定与
 > B 完全相同（都调 `CIRAWFilter`），Swift 只是额外的构建期成本，且 `objc2-core-image`
-> 的绑定已够用。**当前倾向改为 B（Rust 调 Apple 框架 + `RawDeveloper` trait），待确认**，
+> 的绑定已够用。**已定案为 B（Rust 调 Apple 框架 + `RawDeveloper` trait），见 D18**，
 > 见 [08-raw-backend-recommendation.md](08-raw-backend-recommendation.md)。
 > 下面的"分层使用"原则不受影响，仍然成立。
 

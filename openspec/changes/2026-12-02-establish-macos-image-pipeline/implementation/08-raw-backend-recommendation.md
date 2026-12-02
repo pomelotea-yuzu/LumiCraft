@@ -1,8 +1,8 @@
 # C03 · RAW 显影后端选型建议与跨平台边界
 
-日期：2026-12-02。状态：**选型建议，待确认；不是正式决策或验收报告。** 本文补充[先前的平台接入对比](04-platform-access.md)和[工作像素与参数选型](06-selection.md)，不替代 [C03 验证矩阵](../verification-plan.md)，不勾选实施任务。
+日期：2026-12-02。状态：**已定案（`decisions.md` D18）**；本页仍是选型依据，不是验收报告。本文补充[先前的平台接入对比](04-platform-access.md)和[工作像素与参数选型](06-selection.md)，不替代 [C03 验证矩阵](../verification-plan.md)，不勾选实施任务。
 
-## 建议：首发用 Apple 显影，优先走 Rust 绑定
+## 结论：首发用 Apple 显影，走 Rust 绑定
 
 C03 首选 **B：`objc2-core-image 0.3.2` 调 `CIRAWFilter`，加一个 `lumicraft-io` 内部的 `RawDeveloper` 接口**。A 和 B 都用 Apple 的解码器，平台绑定、机型覆盖和按需资源风险相同。B 省去的是自维护的 Swift 构建和 C ABI 接缝，不是 macOS 依赖。
 
