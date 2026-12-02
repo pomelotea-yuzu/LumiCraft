@@ -11,7 +11,9 @@ pub mod cache;
 pub mod error;
 pub mod export;
 pub mod faults;
+pub mod frame;
 pub mod preview;
+pub mod trace;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,19 +30,22 @@ use lumicraft_io::{
 
 use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudget};
 use cache::{CacheStats, WorkCache};
-use error::ServiceError;
-use export::{CancelOutcome, ExportGate, ExportSpec, ExportStart, ExportTask, OutputFormat};
+use export::{ExportGate, ExportTask};
 use faults::{FaultInjector, FaultPoint};
-use preview::{
-    PreviewCompletion, PreviewDecision, PreviewFrame, PreviewGate, PreviewIdentity, PreviewTask,
-    ViewportSignature,
-};
+use preview::{PreviewCompletion, PreviewFrame, PreviewGate, PreviewIdentity, PreviewTask};
 
 pub use budget::BudgetSnapshot as ResourceSnapshot;
 pub use cache::CacheStats as WorkCacheStats;
+pub use error::ServiceError;
 pub use error::ServiceError as Error;
+pub use export::{CancelOutcome, ExportSpec, ExportStart, OutputFormat};
 pub use export::{CancelOutcome as ExportCancel, ExportStart as StartResult};
-pub use preview::PreviewEvent;
+pub use frame::{FRAME_VERSION, FrameMeta};
+pub use preview::{PreviewDecision, PreviewEvent, ViewportSignature};
+pub use trace::{
+    IPC_BOUNDARY, MEMORY_BOUNDARY, TraceContext, TraceEvent, TraceLog, TraceLog as ServiceTrace,
+    TraceSummary,
+};
 
 /// 一个已打开、已核对不可变字节的会话。路径只用于导出前的重新核对。
 #[derive(Debug)]
@@ -100,6 +105,7 @@ pub struct EditorService {
     state: Mutex<ServiceState>,
     preview: Mutex<PreviewGate>,
     export: Mutex<ExportGate>,
+    trace: Arc<TraceLog>,
 }
 
 impl EditorService {
@@ -120,6 +126,7 @@ impl EditorService {
             state: Mutex::new(ServiceState::default()),
             preview: Mutex::new(PreviewGate::new()),
             export: Mutex::new(ExportGate::new()),
+            trace: Arc::new(TraceLog::new()),
         }
     }
 
@@ -128,12 +135,28 @@ impl EditorService {
         &self.budget
     }
 
+    #[must_use]
+    pub const fn trace(&self) -> &Arc<TraceLog> {
+        &self.trace
+    }
+
+    #[must_use]
+    pub fn trace_events(&self) -> Vec<TraceEvent> {
+        self.trace.events()
+    }
+
+    #[must_use]
+    pub fn trace_summary(&self) -> Vec<TraceSummary> {
+        self.trace.summary()
+    }
+
     /// 5.1：打开一张图。失败不改变当前会话，下一次打开仍可成功（V02）。
     ///
     /// # Errors
     ///
     /// 打开、身份、格式、方向或预算错误沿用 io 的分类。
     pub fn open(&self, path: &Path) -> Result<OpenInfo, ServiceError> {
+        let mut span = self.trace.timed("open", TraceContext::source("session"));
         let input = ReadOnlyInput::open(path, self.budget.config().max_source_bytes)?;
         let bytes = VerifiedBytes::establish(input.clone());
         let limits = limits_from(self.budget.config());
@@ -149,6 +172,7 @@ impl EditorService {
             limits,
             _source_lease: source_lease,
         });
+        span.set_detail(format!("source={}", session.source.log_label()));
         let info = OpenInfo {
             source_id: session.source.log_label(),
             identity: session.source.identity.as_hex(),
@@ -405,6 +429,10 @@ impl EditorService {
         self.faults.pause(FaultPoint::BeforeVerify);
         self.require_not_cancelled(task)?;
         // 执行前重开并核对：缓存命中也不能绕过这一步（V03）。
+        let _identity = self.trace.timed(
+            "identity",
+            TraceContext::source(session.source.log_label()).with_task(task.id),
+        );
         let verified = reopen_and_verify(
             &session.path,
             session.source.identity,
@@ -419,7 +447,15 @@ impl EditorService {
             RenderTarget::Full,
             &task.plan_id,
         )?;
+        let _output = self.trace.timed(
+            "output",
+            TraceContext::source(session.source.log_label()).with_task(task.id),
+        );
         let pixels = to_srgb8(&delivered, task.spec.format.alpha());
+        let _encode = self.trace.timed(
+            "encode",
+            TraceContext::source(session.source.log_label()).with_task(task.id),
+        );
         let encoded = match task.spec.format {
             OutputFormat::Png => lumicraft_io::encode_png(&pixels)?,
             OutputFormat::Jpeg => lumicraft_io::encode_jpeg(&pixels)?,
@@ -441,6 +477,10 @@ impl EditorService {
             staged.cancel(&mut journal)?;
             return Err(ServiceError::Cancelled("export"));
         }
+        let _publish = self.trace.timed(
+            "publish",
+            TraceContext::source(session.source.log_label()).with_task(task.id),
+        );
         let written = staged.publish(&faults, &mut journal)?;
         lock(&self.export)?.mark_published(task.id);
         self.faults.pause(FaultPoint::AfterPublish);
@@ -485,6 +525,8 @@ impl EditorService {
             return Err(ServiceError::Stale("plan"));
         }
         let working = self.working_for(source, bytes, snapshot)?;
+        let ctx = TraceContext::source(session_label(source));
+        let _span = self.trace.timed("execute", ctx);
         Ok(execute(&working, &target, self.budget.config().max_pixels)?)
     }
 
@@ -495,9 +537,12 @@ impl EditorService {
         snapshot: &ImagingSnapshot,
     ) -> Result<Arc<lumicraft_core::WorkingImage>, ServiceError> {
         let key = snapshot.imaging_id();
+        let ctx = TraceContext::source(session_label(source));
         if let Some(hit) = lock(&self.cache)?.get(&key) {
+            self.trace.emit("cache", ctx, 0, "hit");
             return Ok(hit);
         }
+        self.trace.emit("cache", ctx, 0, "miss");
         let needed =
             ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
         // 先做一次短期租约：预算不够时在分配之前就失败；缓存条目会另行长期持有。
@@ -557,6 +602,10 @@ pub struct ExportResult {
     pub published: PathBuf,
     pub bytes: u64,
     pub terminal: TerminalState,
+}
+
+fn session_label(source: &SourceRef) -> String {
+    source.log_label()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ServiceError> {

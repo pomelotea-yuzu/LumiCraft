@@ -3,6 +3,7 @@
 
 mod fixtures;
 mod imaging;
+mod production;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -153,7 +154,7 @@ struct ExportReq {
 }
 
 /// 只保留文件名安全字符，禁止任何路径成分改写原片的可能。
-fn sanitize_name(raw: &str) -> String {
+pub(crate) fn sanitize_name(raw: &str) -> String {
     let stem = raw
         .chars()
         .map(|c| {
@@ -358,7 +359,7 @@ fn report_samples(state: State<'_, AppState>, line: String) -> Result<(), String
     append_line(&state.log_dir, "js-samples.jsonl", &line)
 }
 
-fn append_line(dir: &Path, file: &str, line: &str) -> Result<(), String> {
+pub(crate) fn append_line(dir: &Path, file: &str, line: &str) -> Result<(), String> {
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -515,6 +516,11 @@ pub fn run() {
     );
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(production::ProdState::new(
+            log_dir.clone(),
+            export_dir.clone(),
+        ))
         .manage(AppState {
             photos: Mutex::new(photos),
             log_dir,
@@ -526,7 +532,15 @@ pub fn run() {
             export_batch,
             report_samples,
             autotest_config,
-            compare_crop
+            compare_crop,
+            production::prod_open,
+            production::prod_set_params,
+            production::prod_commit,
+            production::prod_preview,
+            production::prod_export,
+            production::prod_cancel_export,
+            production::prod_diagnostics,
+            production::prod_record_frontend
         ])
         .run(tauri::generate_context!())
         .expect("run prototype");

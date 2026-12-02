@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "prototype window ipc",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:allow-open"]
 }

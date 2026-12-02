@@ -9,7 +9,8 @@ use lumicraft_io::Srgb8;
 
 use crate::error::ServiceError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ViewportSignature {
     /// 物理像素尺寸（DPR 已折算进宽高，原始 DPR 另记以便诊断）。
     pub width: u32,

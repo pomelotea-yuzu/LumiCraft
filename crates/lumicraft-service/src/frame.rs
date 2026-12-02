@@ -1,0 +1,186 @@
+//! 视口帧的二进制协议（任务 6.2）。
+//!
+//! 布局：4 字节小端元数据长度 + JSON 元数据 + 紧凑 RGBA8 像素。控制消息永远不带像素；
+//! 全尺寸成片也绝不走这条 IPC。解码端必须校验版本、长度、物理尺寸、色彩空间和接纳标识，
+//! 否则截断帧和旧帧会变成画布上的脏数据。
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::ServiceError;
+use crate::preview::ViewportSignature;
+
+/// 协议版本。任何字段语义变化都要 bump，旧前端必须拒绝而不是"尽力显示"。
+pub const FRAME_VERSION: u8 = 1;
+/// 元数据上限，防止一个坏长度把对端拖进大分配。
+pub const MAX_META_BYTES: usize = 64 * 1024;
+const HEADER_LEN: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameMeta {
+    pub version: u8,
+    /// 源内容短标识，不含路径。
+    pub source_id: String,
+    pub view_generation: u64,
+    pub viewport: ViewportSignature,
+    pub edit_generation: u64,
+    pub seq: u64,
+    pub plan_id: String,
+    /// 物理像素尺寸，不是 CSS 尺寸。
+    pub width: u32,
+    pub height: u32,
+    /// 画布口径只能是 sRGB；不是 sRGB 的帧必须被拒绝。
+    pub color_space: String,
+    /// 服务状态机是否接纳这帧。false 时前端必须丢弃。
+    pub accepted: bool,
+    /// 服务侧执行耗时（微秒），供 6.3 分段观测。
+    pub render_us: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedFrame {
+    pub meta: FrameMeta,
+    pub rgba: Vec<u8>,
+}
+
+/// 编码一帧。像素必须是服务给出的紧凑 RGBA8；长度不符即失败，不补零、不截断。
+///
+/// # Errors
+///
+/// 尺寸为 0、字节数不符、元数据过大或序列化失败。
+pub fn encode(meta: &FrameMeta, rgba: &[u8]) -> Result<Vec<u8>, ServiceError> {
+    let expected = usize::try_from(u64::from(meta.width) * u64::from(meta.height) * 4)
+        .map_err(|_| ServiceError::Fault("frame_size_overflow"))?;
+    if meta.width == 0 || meta.height == 0 || rgba.len() != expected {
+        return Err(ServiceError::Fault("frame_length"));
+    }
+    let meta_bytes = serde_json::to_vec(meta).map_err(|_| ServiceError::Fault("frame_meta"))?;
+    if meta_bytes.is_empty() || meta_bytes.len() > MAX_META_BYTES {
+        return Err(ServiceError::Fault("frame_meta_size"));
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + meta_bytes.len() + rgba.len());
+    let meta_len =
+        u32::try_from(meta_bytes.len()).map_err(|_| ServiceError::Fault("frame_meta_size"))?;
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(rgba);
+    Ok(out)
+}
+
+/// 解码并校验一帧。**只做协议校验**，帧是否上画布还要由视图代次与序号判定。
+///
+/// # Errors
+///
+/// 头部截断、元数据长度越界、JSON 损坏、版本／色彩空间不符、像素长度与尺寸不一致。
+pub fn decode(bytes: &[u8]) -> Result<DecodedFrame, ServiceError> {
+    if bytes.len() < HEADER_LEN {
+        return Err(ServiceError::Fault("frame_truncated_header"));
+    }
+    let meta_len = u32::from_le_bytes(
+        bytes[..HEADER_LEN]
+            .try_into()
+            .map_err(|_| ServiceError::Fault("frame_truncated_header"))?,
+    ) as usize;
+    if meta_len == 0 || meta_len > MAX_META_BYTES {
+        return Err(ServiceError::Fault("frame_meta_size"));
+    }
+    let meta_end = HEADER_LEN
+        .checked_add(meta_len)
+        .ok_or(ServiceError::Fault("frame_meta_size"))?;
+    let meta_bytes = bytes
+        .get(HEADER_LEN..meta_end)
+        .ok_or(ServiceError::Fault("frame_truncated_meta"))?;
+    let meta: FrameMeta =
+        serde_json::from_slice(meta_bytes).map_err(|_| ServiceError::Fault("frame_meta_json"))?;
+    if meta.version != FRAME_VERSION {
+        return Err(ServiceError::Fault("frame_version"));
+    }
+    if meta.color_space != "srgb" {
+        return Err(ServiceError::Fault("frame_color_space"));
+    }
+    if meta.width == 0 || meta.height == 0 {
+        return Err(ServiceError::Fault("frame_dimension"));
+    }
+    let expected = usize::try_from(u64::from(meta.width) * u64::from(meta.height) * 4)
+        .map_err(|_| ServiceError::Fault("frame_size_overflow"))?;
+    let rgba = bytes
+        .get(meta_end..)
+        .filter(|p| p.len() == expected)
+        .ok_or(ServiceError::Fault("frame_pixel_length"))?;
+    Ok(DecodedFrame {
+        meta,
+        rgba: rgba.to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn meta() -> FrameMeta {
+        FrameMeta {
+            version: FRAME_VERSION,
+            source_id: "sha256:abc#png".to_string(),
+            view_generation: 2,
+            viewport: ViewportSignature {
+                width: 640,
+                height: 480,
+                dpr_milli: 2000,
+                pan_x: 0,
+                pan_y: 0,
+            },
+            edit_generation: 3,
+            seq: 9,
+            plan_id: "plan-9".to_string(),
+            width: 2,
+            height: 2,
+            color_space: "srgb".to_string(),
+            accepted: true,
+            render_us: 1234,
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_header_pixels_and_metadata() {
+        let frame = encode(&meta(), &[7; 16]).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize,
+            frame.len() - 4 - 16
+        );
+        let decoded = decode(&frame).unwrap();
+        assert_eq!(decoded.meta, meta());
+        assert_eq!(decoded.rgba, vec![7; 16]);
+    }
+
+    #[test]
+    fn rejects_truncation_wrong_length_and_wrong_colorspace() {
+        let frame = encode(&meta(), &[0; 16]).unwrap();
+        for bad in [&frame[..2], &frame[..frame.len() - 1], &[0u8; 4]] {
+            assert!(decode(bad).is_err());
+        }
+        let mut wrong = meta();
+        wrong.color_space = "display-p3".to_string();
+        let encoded = encode(&wrong, &[0; 16]).unwrap();
+        assert_eq!(
+            decode(&encoded).unwrap_err(),
+            ServiceError::Fault("frame_color_space")
+        );
+        let mut wrong = meta();
+        wrong.version += 1;
+        let encoded = encode(&wrong, &[0; 16]).unwrap();
+        assert_eq!(
+            decode(&encoded).unwrap_err(),
+            ServiceError::Fault("frame_version")
+        );
+    }
+
+    #[test]
+    fn encoder_refuses_pixel_length_mismatch() {
+        assert_eq!(
+            encode(&meta(), &[0; 15]).unwrap_err(),
+            ServiceError::Fault("frame_length")
+        );
+    }
+}
