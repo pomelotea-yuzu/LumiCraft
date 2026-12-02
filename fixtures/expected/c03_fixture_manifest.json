@@ -3,7 +3,7 @@
   "canonical": {
     "size": [320, 192],
     "file": "o_canonical.png",
-    "sha256": "8830fb8d2c870a757887a0e4d063d63b29ad5ca2abdb375fe95e7ccfe6633a95",
+    "sha256": "d5af57a6bdf7d2b49798740e10af755d9852344108bcb12f7117b8cce8afeb52",
     "background": [190, 190, 190]
   },
   "orientation_definition_check": ["orientation 1: 往返恒等成立（0 像素差）", "orientation 2: 往返恒等成立（0 像素差）", "orientation 3: 往返恒等成立（0 像素差）", "orientation 4: 往返恒等成立（0 像素差）", "orientation 5: 往返恒等成立（0 像素差）", "orientation 6: 往返恒等成立（0 像素差）", "orientation 7: 往返恒等成立（0 像素差）", "orientation 8: 往返恒等成立（0 像素差）"],
@@ -67,7 +67,7 @@
     }
   },
   "reference_tool": {
-    "engine": "Little CMS 2.17",
+    "engine": "Little CMS 2.19",
     "host": "Pillow (system python3)",
     "intent": "relative colorimetric (1)",
     "bpc": false,

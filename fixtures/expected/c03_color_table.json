@@ -59,7 +59,7 @@
     }
   },
   "reference_tool": {
-    "engine": "Little CMS 2.17",
+    "engine": "Little CMS 2.19",
     "host": "Pillow (system python3)",
     "intent": "relative colorimetric (1)",
     "bpc": false,

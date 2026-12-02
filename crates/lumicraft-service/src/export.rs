@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lumicraft_core::ImagingSnapshot;
 use lumicraft_io::AlphaHandling;
+use lumicraft_io::SourceRef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -46,6 +47,9 @@ pub struct ExportSpec {
 pub struct ExportTask {
     pub id: u64,
     pub spec: ExportSpec,
+    /// 入场冻结的源结论与定位：切图后旧任务仍消费自己的源。
+    pub source: SourceRef,
+    pub path: PathBuf,
     /// 入场时编译的 `Full` 计划身份，执行时再核对一次。
     pub plan_id: String,
 }
@@ -105,8 +109,9 @@ impl ExportGate {
     }
 
     /// 第二项提交直接返回忙，不排无界队列。
+    /// 入场即冻结源结论与定位：任务票随后不再读当前会话。
     #[must_use]
-    pub fn submit(&mut self, spec: ExportSpec) -> ExportStart {
+    pub fn submit(&mut self, spec: ExportSpec, source: SourceRef, path: PathBuf) -> ExportStart {
         if self.in_flight.is_some() {
             return ExportStart::Busy;
         }
@@ -117,6 +122,8 @@ impl ExportGate {
         let task = ExportTask {
             id: self.next_id,
             spec,
+            source,
+            path,
             plan_id: String::new(),
         };
         self.in_flight = Some(task.clone());
@@ -202,6 +209,21 @@ mod tests {
         }
     }
 
+    fn snapshot_source() -> SourceRef {
+        SourceRef {
+            identity: lumicraft_io::ReadOnlyInput::from_bytes(vec![7u8; 32]).identity(),
+            container: lumicraft_io::Container::Png,
+            byte_len: 4,
+            stored_size: (2, 2),
+            effective_size: (2, 2),
+            orientation: lumicraft_io::OrientationState::Missing,
+            orientation_applied_by: lumicraft_io::AppliedBy::IoNormalize,
+            color: lumicraft_io::ColorLabel::AssumedSrgb,
+            raw: None,
+            versions: snapshot().versions,
+        }
+    }
+
     fn spec() -> ExportSpec {
         ExportSpec {
             snapshot: snapshot(),
@@ -214,20 +236,28 @@ mod tests {
     fn second_submission_is_busy_without_a_queue() {
         let mut gate = ExportGate::new();
         assert!(matches!(
-            gate.submit(spec()),
+            gate.submit(spec(), snapshot_source(), PathBuf::from("source.png")),
             ExportStart::Accepted(t) if t.id == 1
         ));
-        assert_eq!(gate.submit(spec()), ExportStart::Busy);
+        assert_eq!(
+            gate.submit(spec(), snapshot_source(), PathBuf::from("source.png")),
+            ExportStart::Busy
+        );
         assert_eq!(gate.in_flight().map(|t| t.id), Some(1));
         gate.finish(1);
         assert!(!gate.is_busy());
-        assert!(matches!(gate.submit(spec()), ExportStart::Accepted(t) if t.id == 2));
+        assert!(matches!(
+            gate.submit(spec(), snapshot_source(), PathBuf::from("source.png")),
+            ExportStart::Accepted(t) if t.id == 2
+        ));
     }
 
     #[test]
     fn cancel_after_publish_cannot_roll_back() {
         let mut gate = ExportGate::new();
-        let ExportStart::Accepted(task) = gate.submit(spec()) else {
+        let ExportStart::Accepted(task) =
+            gate.submit(spec(), snapshot_source(), PathBuf::from("source.png"))
+        else {
             panic!("首个任务必须接纳")
         };
         assert_eq!(gate.cancel(task.id), CancelOutcome::Pending);

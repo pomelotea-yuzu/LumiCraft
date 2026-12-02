@@ -3,6 +3,10 @@
 > 来源：`2026-12-01-validate-tauri-editing-pipeline`（已归档，T/R 两线全用例 pass，仅 macOS 已测组合）。
 > 本规范固化验证过程中确立的可复跑口径与证据要求，供 C03/C04 正式实现沿用。
 
+## Purpose
+
+固化桌面编辑可行性验证中确立的可复跑口径与证据要求，供 C03/C04 正式实现沿用；不替代正式编辑器契约。
+
 ## Requirements
 
 ### Requirement: 画布诊断对照可复跑

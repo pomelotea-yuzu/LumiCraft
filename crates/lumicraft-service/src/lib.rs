@@ -362,8 +362,12 @@ impl EditorService {
             return Err(ServiceError::Stale("export_snapshot"));
         }
         let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+        let session = {
+            let state = lock(&self.state)?;
+            Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?)
+        };
         let mut gate = lock(&self.export)?;
-        match gate.submit(spec) {
+        match gate.submit(spec, session.source.clone(), session.path.clone()) {
             ExportStart::Accepted(mut task) => {
                 task.plan_id.clone_from(&plan.plan_id);
                 gate.bind_plan(task.id, plan.plan_id);
@@ -416,11 +420,7 @@ impl EditorService {
     }
 
     fn export_inner(&self, task: &ExportTask) -> Result<ExportResult, ServiceError> {
-        let session = {
-            let state = lock(&self.state)?;
-            Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?)
-        };
-        if task.spec.snapshot.source.as_hex() != session.source.identity.as_hex() {
+        if task.spec.snapshot.source.as_hex() != task.source.identity.as_hex() {
             return Err(ServiceError::Io(lumicraft_io::IoError::new(
                 lumicraft_io::Stage::Identity,
                 lumicraft_io::IoErrorCode::SourceChanged,
@@ -431,17 +431,17 @@ impl EditorService {
         // 执行前重开并核对：缓存命中也不能绕过这一步（V03）。
         let _identity = self.trace.timed(
             "identity",
-            TraceContext::source(session.source.log_label()).with_task(task.id),
+            TraceContext::source(task.source.log_label()).with_task(task.id),
         );
         let verified = reopen_and_verify(
-            &session.path,
-            session.source.identity,
+            &task.path,
+            task.source.identity,
             self.budget.config().max_source_bytes,
         )?;
         self.faults.pause(FaultPoint::BeforeExecute);
         self.require_not_cancelled(task)?;
         let delivered = self.render(
-            &session.source,
+            &task.source,
             &verified,
             &task.spec.snapshot,
             RenderTarget::Full,
@@ -449,12 +449,12 @@ impl EditorService {
         )?;
         let _output = self.trace.timed(
             "output",
-            TraceContext::source(session.source.log_label()).with_task(task.id),
+            TraceContext::source(task.source.log_label()).with_task(task.id),
         );
         let pixels = to_srgb8(&delivered, task.spec.format.alpha());
         let _encode = self.trace.timed(
             "encode",
-            TraceContext::source(session.source.log_label()).with_task(task.id),
+            TraceContext::source(task.source.log_label()).with_task(task.id),
         );
         let encoded = match task.spec.format {
             OutputFormat::Png => lumicraft_io::encode_png(&pixels)?,
@@ -479,7 +479,7 @@ impl EditorService {
         }
         let _publish = self.trace.timed(
             "publish",
-            TraceContext::source(session.source.log_label()).with_task(task.id),
+            TraceContext::source(task.source.log_label()).with_task(task.id),
         );
         let written = staged.publish(&faults, &mut journal)?;
         lock(&self.export)?.mark_published(task.id);
@@ -487,7 +487,7 @@ impl EditorService {
         Ok(ExportResult {
             task_id: task.id,
             plan_id: task.plan_id.clone(),
-            source_label: session.source.log_label(),
+            source_label: task.source.log_label(),
             published: task.spec.target.clone(),
             bytes: written,
             terminal: TerminalState::Published,

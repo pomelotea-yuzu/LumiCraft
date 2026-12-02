@@ -3,6 +3,10 @@
 > 来源：`2026-12-01-validate-adjustment-dials`（已归档，C01-01～05 本机单人实测通过，Safari 27.2）。
 > 本规范固化 M0 圆盘交互原型的验证口径、证据要求与实测结论，供 C05 接入正式渲染沿用；不是正式编辑器契约，也不是正式 `ParamSpec`。
 
+## Purpose
+
+固化 M0 圆盘交互原型的验证口径、证据要求与实测结论，供 C05 正式渲染沿用；不是正式编辑器契约或正式 `ParamSpec`。
+
 ## Requirements
 
 ### Requirement: 两轴独立与滑块联动
