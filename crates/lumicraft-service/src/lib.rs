@@ -262,6 +262,17 @@ impl EditorService {
         next
     }
 
+    /// 采纳外部（GUI）的视图代次，作为唯一权威写入服务状态。
+    ///
+    /// 生产壳每次预览请求前调用：视图切换完全由前端驱动，后端不再自己推进计数，
+    /// 否则两份计数失步会让每一帧都被 `accepted=false` 丢弃、画布永远停在旧图。
+    /// 直接赋值而非取 max：前端是唯一权威，迟到请求的顺序由序号栅栏单独防御。
+    pub fn set_view_generation(&self, generation: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.view_generation = generation;
+        }
+    }
+
     /// 5.2：登记一次预览请求。视口尺寸是物理像素，DPR 只作诊断，不进编辑快照。
     ///
     /// # Errors

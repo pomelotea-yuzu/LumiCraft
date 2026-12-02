@@ -156,6 +156,9 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
     if req.width == 0 || req.height == 0 || req.width > 16_384 || req.height > 16_384 {
         return Err(state.fail(ServiceError::Fault("invalid_viewport")));
     }
+    // 视图代次由前端唯一驱动：每次请求前把前端代次写进服务，避免两份计数失步后
+    // 每一帧都因 accepted=false 被丢弃、画布永远停在旧图（切视图后换图不刷新）。
+    state.service.set_view_generation(req.view_generation);
     let viewport = ViewportSignature {
         width: req.viewport.width,
         height: req.viewport.height,

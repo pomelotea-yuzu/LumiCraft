@@ -80,3 +80,12 @@ cargo build --release -p lumicraft-desktop-proto
 - `npx @fission-ai/openspec@2.2.0 validate --all --strict --no-interactive`：**3 passed / 0 failed**。为通过严格结构校验，给 C01/C02 两个既有 spec 补了 `## Purpose` 段，只加结构标题，不动 Requirement/Scenario 语义。
 - **不归档、不合并主 spec**：V21/V22 未测，按 proposal 与验证矩阵口径，C03 保持活动；7.7 不勾选。未 push、未打 tag。
 - 日志与产物：`artifacts/c03-verification/`、`artifacts/c03-fixtures/`、`artifacts/c03-raw-ref/`，全部不入库。
+
+## V21 手测中发现的缺陷与修复（2026-12-02 晚）
+
+用户在 Release GUI 手测时发现两个真 bug，均在服务／壳层修复并加了回归证据，不影响 V01–V20 的结论：
+
+1. **切视图后换图画面不刷新**：前端 `viewGeneration` 与后端 `view_generation` 双份维护，切适窗/100% 只让前端 +1，后端跟不上，之后每帧 `accepted=false` 被丢弃，画布停在旧图。修法：`EditorService::set_view_generation` 让前端成为视图代次唯一权威，`prod_preview` 每次请求前同步；回归测试 `frontend_view_generation_is_authoritative_after_view_switch_and_source_change` 覆盖切视图+换图后帧仍被接纳。
+2. **触控板 100% 视图拖不动**：触控板 wheel 的 `deltaX/deltaY` 是小数，累加成浮点 `pan` 上送 Rust 的 `u32` 字段时反序列化失败、被前端 `catch` 吞掉；且 `pan.y` 上界误用 `width`。修法：`production.js` 中 `Math.round` 取整后累加，`y` 上界改用 `height`。
+
+修复后 `./scripts/check.sh` 全绿（**208 通过 / 0 失败 / 22 ignored**，含新增回归 1 条），强制重编 Release 把前端改动嵌入二进制。**V21/V22 仍需真人在 GUI 复跑**，这两项保持 `untested`，本记录只说明缺陷已修，不代替手测结论。

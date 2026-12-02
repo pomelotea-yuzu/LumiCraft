@@ -554,3 +554,72 @@ fn v16_raw_axis_changes_cache_key() {
         cool.imaging_id()
     );
 }
+
+/// 回归：生产壳每次预览前用前端代次覆盖服务计数。切视图再换图时，
+/// 若只靠 `open()` 内部自增，前端与后端计数失步会让每一帧 `accepted=false`、
+/// 画布停在旧图。`set_view_generation` 必须让 identity 与请求代次一致。
+#[test]
+fn frontend_view_generation_is_authoritative_after_view_switch_and_source_change() {
+    let d = dir("viewgen");
+    let a = d.join("a.png");
+    let b = d.join("b.png");
+    std::fs::write(&a, png(60, 70, 80)).unwrap();
+    std::fs::write(&b, png(10, 20, 30)).unwrap();
+
+    let service = EditorService::new();
+    service.open(&a).unwrap();
+    let _ = service.commit().unwrap();
+
+    // 前端切到视图代次 7 并请求首帧。
+    service.set_view_generation(7);
+    let first = request(
+        &service,
+        1,
+        RenderTarget::Fit {
+            width: 4,
+            height: 4,
+        },
+    );
+    assert_eq!(
+        first.identity.view_generation, 7,
+        "identity 必须采纳前端代次"
+    );
+    let first_frame = service.execute_preview(&first).unwrap();
+    let done = service.complete_preview(first.token, Ok(first_frame));
+    assert!(
+        done.events
+            .iter()
+            .any(|e| matches!(e, PreviewEvent::FrameAccepted(_)))
+    );
+
+    // 换图：open() 内部会把计数 +1，前端继续推进到 8。
+    service.open(&b).unwrap();
+    let _ = service.commit().unwrap();
+    service.set_view_generation(8);
+    let second = request(
+        &service,
+        1,
+        RenderTarget::Fit {
+            width: 4,
+            height: 4,
+        },
+    );
+    assert_eq!(second.identity.view_generation, 8, "换图后仍须采纳前端代次");
+    let second_frame = service.execute_preview(&second).unwrap();
+    let done = service.complete_preview(second.token, Ok(second_frame));
+    assert!(
+        done.events
+            .iter()
+            .any(|e| matches!(e, PreviewEvent::FrameAccepted(_))),
+        "切视图+换图后帧必须被接纳，否则画布停在旧图"
+    );
+    assert!(
+        !done
+            .events
+            .iter()
+            .any(|e| matches!(e, PreviewEvent::Discarded { .. })),
+        "不得有失步丢弃"
+    );
+    println!("视图代次权威：切视图→换图帧仍被接纳");
+    std::fs::remove_dir_all(&d).ok();
+}

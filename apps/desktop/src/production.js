@@ -206,8 +206,12 @@ canvas.addEventListener("wheel", async (event) => {
   if (viewEl.value !== "full100") return;
   event.preventDefault();
   const scale = canvas.width / (canvas.clientWidth || 1);
-  state.pan.x = Math.max(0, Math.min(state.size.width - canvas.width, state.pan.x + event.deltaX * scale));
-  state.pan.y = Math.max(0, Math.min(state.size.height - canvas.height, state.pan.y + event.deltaY * scale));
+  // Rust 侧 x/y 是 u32：触控板 delta 是小数，必须取整后再累加／上送，
+  // 否则反序列化失败被 catch 吞掉，表现为「拖不动」。
+  const nx = Math.round(state.pan.x + event.deltaX * scale);
+  const ny = Math.round(state.pan.y + event.deltaY * scale);
+  state.pan.x = Math.max(0, Math.min(state.size.width - canvas.width, nx));
+  state.pan.y = Math.max(0, Math.min(state.size.height - canvas.height, ny));
   await requestPreview();
 }, { passive: false });
 
