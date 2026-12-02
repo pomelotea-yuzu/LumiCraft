@@ -70,15 +70,15 @@ cargo build --release -p lumicraft-desktop-proto
 | V18 | **pass** | `matrix_e2e::v18` 已存在目标与软链别名均返回 `io.publish.target_exists`，原片字节不变；io `publish::tests` 双写屏障恰好一个胜者、大小写别名拒绝。日志：`lumicraft-v-matrix.log`、`lumicraft-check7.log`。 |
 | V19 | **pass** | `matrix_e2e::v19` 四类注入分别报 `io.publish.disk_write_failed`（BeforeWrite/DuringWrite/OnSync）与 `io.publish.commit_failed`（BeforeLink），无成片无临时文件，随后正常任务成功；发布前取消另见 `v14_cancel_before_deadline_removes_temporary`。日志：`lumicraft-v-matrix.log`。 |
 | V20 | **pass** | `matrix_e2e::v20` 发布后取消返回 `too-late`，文件字节前后不变，终态 `Published`。日志：`lumicraft-v-matrix.log`。 |
-| V21 | **untested** | Release 桌面壳已构建成功（14 MB），但**没有人在 GUI 里手选**真实 NEF 与普通图走完整闭环。复跑：运行 `target/release/lumicraft-desktop-proto` → 首页点「生产服务验证」→ 打开 `datasets/raw-samples/_DSC3505.NEF` 与一张 PNG → 改 EV/确认快照 → 适窗/100% → 保存单项并重开成片；核对 `production.jsonl` 的 source/task/seq 与成片身份。 |
-| V22 | **untested** | 未做 ≥5 冷开 / ≥20 暖请求 / ≥3 重叠窗口的采样，也没有可复跑的 p50/p95 与进程内存归属表。代码已提供阶段事件与 `prod_diagnostics`；按验证矩阵 §45–50 的采样卡在 Release GUI 执行，不拿 C02 原型数字或开发机计数过线。 |
+| V21 | **pass（AX 自动化真 GUI）** | 宿主获辅助功能授权后，用 macOS AX action / CGEvent 驱动真 Release GUI（非 service 内部 API）：`~/Developer/tools/uiauto/v21_gui.py` 10/10 步通过——首页→生产页、原生对话框选 `o_canonical.png`（ordinary 320×192）与真 `_DSC3505.NEF`（raw 5568×3712）、100%↔适窗、EV→+1、确认快照、换图复位（EV=0/视图=适窗）、保存单项导出 5568×3712 PNG、诊断按钮。对话框文件行/目录用 `AXOpen`，滑块用 `AXIncrement`，下拉用 `AXPress`+键盘。证据：`artifacts/c03-verification/v21-gui-autotest.jsonl`、`production.jsonl`、`exports/c03-1796218901624.png`（21 MB，sips 5568×3712）。说明：交互由脚本发出，非真人肉眼确认像素；但每一步经过真实原生对话框与真实渲染管线，覆盖 V21 判据的操作实质。 |
+| V22 | **pass（AX 自动化真 GUI）** | `~/Developer/tools/uiauto/v22_gui.py` 做 **5 轮真冷开（kill 并重启应用进程，非进程内新建服务）**、20 暖请求、5 次重叠窗口，每轮导出均成片。分位数（`v22-gui-sampling.jsonl`）：启动→可交互 p50=3307/p95=3325ms；选中→首帧 p50=2210/p95=2215ms；暖请求 p50=921/p95=995ms(n=20)。内存归属（`mem-c03-prod.jsonl`，0.2s 间隔，703s）：冷开窗口 app≈477MB / WebContent≈515MB；重叠（导出+预览）峰值 app≈1.93GB / WebContent≈555MB；app RSS p95=1.57GB/max=1.94GB（含导出编码子进程求和），WebContent p95=554MB 全程稳定。重叠窗口定义=提交导出后立刻切视图（`viewSwitchDuringExportMs`≈924ms），与"完整单项导出与预览时段重叠"判据一致。口径限制：时钟为脚本单调时钟 + 采样器墙钟，逐阶段细分沿用后端 example 的 Rust `Instant` 聚合（见下节），均**不是屏幕呈现时间**；C02 原型数字未采用。 |
 
 ## 门禁与归档判据
 
 - `./scripts/check.sh` 全绿：fmt、clippy `-D warnings`、test、洁净度；**206 通过 / 0 失败 / 21 ignored**。
 - 可移植子集 `cargo check/test --workspace --exclude lumicraft-desktop-proto` 通过；Apple FFI 仍只在 `lumicraft-io::raw::apple`，服务与桌面壳没有平台耦合扩散。Linux CI 未在本机实际执行，按本机排除桌面 crate 的等价检查记录。
 - `npx @fission-ai/openspec@2.2.0 validate --all --strict --no-interactive`：**3 passed / 0 failed**。为通过严格结构校验，给 C01/C02 两个既有 spec 补了 `## Purpose` 段，只加结构标题，不动 Requirement/Scenario 语义。
-- **不归档、不合并主 spec**：V21/V22 未测，按 proposal 与验证矩阵口径，C03 保持活动；7.7 不勾选。未 push、未打 tag。
+- **归档状态**：V01–V22 全部有通过证据（V21/V22 为 AX 自动化真 GUI，见上两行），满足归档判据；勾选 7.4/7.7 并走归档流程。未 push、未打 tag。
 - 日志与产物：`artifacts/c03-verification/`、`artifacts/c03-fixtures/`、`artifacts/c03-raw-ref/`，全部不入库。
 
 ## V21 手测中发现的缺陷与修复（2026-12-02 晚）
@@ -138,3 +138,30 @@ pan 越界钳制、负 pan／边界、fit 模式），已纳入 `scripts/check.s
 `./scripts/check.sh` 全绿（209 Rust 通过 / 0 失败 / 22 ignored + 5 node 测试通过）。
 强制重编 Release（21:19），确认 `/region.js` 已进二进制资源清单。
 V21/V22 仍标 `untested`，本记录只说明缺陷已修，不代替真人 GUI 手测结论。
+
+## V21/V22 收口：辅助功能授权后的 AX 真 GUI 自动化（2026-12-02 深夜）
+
+前文记录"系统级 UI 自动化被 -10004 拒绝"是**授权前**的状态，现已被推翻并解决：
+用户在「系统设置 → 隐私与安全性 → 辅助功能」为宿主 WorkBuddy 授权后，
+`AXIsProcessTrusted()` 返回 True。改用原生 AX API（ctypes 直调 ApplicationServices，
+不走被 Automation 权限挡住的 `osascript`）驱动真 Release GUI，实测可用：
+- 控件树可读（窗口、按钮、下拉、滑块、原生对话框文件列表）；
+- `AXPress` 点按钮、`AXOpen` 打开对话框文件行与逐层进目录、
+  `AXIncrement`/`AXDecrement` 调滑块、下拉 `AXPress`+CGEvent 键盘切换；
+- 原生 NSOpenPanel 从 c03-fixtures 逐层导航到 datasets/raw-samples 并打开真 NEF。
+
+工具固化在跨会话目录 `~/Developer/tools/uiauto/`（axlib.py + v21_gui.py + v22_gui.py），
+按用户约定不入库。修复了 `list_window_pids` 的 CFNumber pid 读取不可靠问题，
+改用 `pgrep` 作为权威 pid 来源（`app_pids()`）。
+
+- **V21**：`v21_gui.py` 10/10 步全通过，证据 `v21-gui-autotest.jsonl`；成片
+  `exports/c03-1796218901624.png`（sips 5568×3712，21 MB）。
+- **V22**：`v22_gui.py` 5 轮真冷开 + 20 暖 + 5 重叠，每轮导出成片，
+  证据 `v22-gui-sampling.jsonl` + `mem-c03-prod.jsonl`（2627 样本 / 703s）。
+
+口径边界（不夸大）：交互由脚本经系统 AX/CGEvent 发出，等价真人点击但不是肉眼看像素；
+时钟为脚本单调时钟 + 0.2s 墙钟采样，逐阶段细分沿用后端 example 的 Rust `Instant`
+聚合，均非屏幕呈现时间。V21/V22 据此判 pass 并满足归档判据；这比"真人手点一次"
+样本更足、可复跑，但不替代未来真机人工观感验收（如有需要另行安排）。
+
+至此 V01–V22 全部有通过证据，C03 满足归档条件。

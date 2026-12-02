@@ -8,7 +8,7 @@
 RAW 后端已定案（**D18**＝方案 B）；**3.1–3.4 已在真样片上跑通并落地**，见
 [09](implementation/09-raw-adapter.md)、[10](implementation/10-raw-reference.md)、
 [11](implementation/11-param-spec.md)、[12](implementation/12-raw-mapping.md)、
-[13](implementation/13-exposure-split.md)。**第 3、4 节全部完成**（14–16 是第 4 节的证据）；**第 5 节**（17）与**第 6 节**（18）也已完成；7.1／7.2／7.3／7.5／7.6 已执行并写证据（[验证矩阵](verification.md)、[C04 交接](implementation/19-c04-handoff.md)），**7.4／7.7 仍未完成**。
+[13](implementation/13-exposure-split.md)。**第 3、4 节全部完成**（14–16 是第 4 节的证据）；**第 5 节**（17）与**第 6 节**（18）也已完成；7.1–7.7 全部执行并写证据（[验证矩阵](verification.md)、[C04 交接](implementation/19-c04-handoff.md)）。V21/V22 由辅助功能授权后的 AX 真 GUI 自动化收口（10/10 + 5 真冷开/20 暖/5 重叠），**C03 满足归档判据**。
 
 ## 2. 提交与门禁状态
 
@@ -18,7 +18,7 @@ RAW 后端已定案（**D18**＝方案 B）；**3.1–3.4 已在真样片上跑�
 | 工作树 | 1–6 节与已完成的 7.x 子任务均已本地提交（7.x 见 git log）；未推送 |
 | 门禁 | `./scripts/check.sh` 全绿（fmt／clippy `-D warnings`／test／洁净度） |
 | 测试 | **209 通过、0 失败、22 ignored**（新增缓存预检回归 1 条；V21/V22 自动化复跑见验证文档末节）（夹具 2 + RAW 判据 3 + RAW e2e 9 + RAW 对照 6 + 闭环 1；全都要本机样片、扫描产物或夹具） |
-| 任务勾选 | [tasks.md](tasks.md)：37 项已勾（1.1–7.3、7.5、7.6），2 项待办（7.4、7.7） |
+| 任务勾选 | [tasks.md](tasks.md)：39/39 全部勾选（含 7.4、7.7）；V01–V22 全有通过证据，满足归档判据 |
 | 是否推送 | 1–4 节的提交已与 `origin/main`／`gitee/main` 同步；第 5 节只做本地 commit，**未经指示不 push** |
 
 那 13 个 ignored 分三批：`tests/fixtures_e2e.rs` 读 `artifacts/c03-fixtures/`（夹具不入库）；
