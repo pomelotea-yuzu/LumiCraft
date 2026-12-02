@@ -16,6 +16,31 @@ sha2 = "0.11"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
+# RAW 显影后端（D18）：Apple 框架只允许在 macOS 侧编译并链接。
+# 非 macOS 构建既不引入这些依赖，也不会看到任何 Apple 符号（任务 3.1）。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = { version = "0.3", features = ["CGColorSpace", "CGImage"] }
+objc2-core-image = { version = "0.3", default-features = false, features = [
+  "std",
+  "CIContext",
+  "CIFilter",
+  "CIImage",
+  "CIRAWFilter",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSArray",
+  "NSDictionary",
+  "NSData",
+  "NSNull",
+  "NSObject",
+  "NSString",
+] }
+
 [dev-dependencies]
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

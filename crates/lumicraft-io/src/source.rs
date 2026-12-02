@@ -44,15 +44,20 @@ pub enum ColorLabel {
     Conflicting { present: Vec<String> },
     /// ICC 存在但损坏／截断。
     Corrupt { reason: &'static str },
+    /// RAW：像素由显影后端直接产出在工作空间，源侧没有可分流的 ICC 声明。
+    ///
+    /// 与 [`ColorLabel::AssumedSrgb`] 严格分开——后者意味着"我们没有声明只好假设"，
+    /// 而 RAW 的色彩解释由适配器负责，不存在被假设的源 profile。
+    RawNative,
 }
 
 impl ColorLabel {
-    /// 该标签能否安全进入工作空间。只有前三类可以。
+    /// 该标签能否安全进入工作空间。只有前三类加上 RAW 的原生产出可以。
     #[must_use]
     pub fn is_actionable(&self) -> bool {
         matches!(
             self,
-            Self::Icc { .. } | Self::DeclaredSrgb | Self::AssumedSrgb
+            Self::Icc { .. } | Self::DeclaredSrgb | Self::AssumedSrgb | Self::RawNative
         )
     }
 }

@@ -17,8 +17,9 @@ use crate::declarations::{ColorDeclaration, jpeg_declarations, png_declarations}
 use crate::error::{IoError, IoErrorCode, Stage};
 use crate::icc::RgbProfile;
 use crate::input::DEFAULT_MAX_SOURCE_BYTES;
-use crate::probe::{Container, probe};
-use crate::source::{AppliedBy, ColorLabel, OrientationState, SourceRef, VersionTags};
+use crate::probe::{Container, Probe, probe};
+use crate::raw::{RawDeveloper, RawRequest, RawSettings};
+use crate::source::{AppliedBy, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags};
 use crate::tiff::parse_tiff;
 use crate::verify::VerifiedBytes;
 
@@ -151,14 +152,12 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
             let (_, verdict) = jpeg_declarations(bytes.bytes());
             ((w, h), verdict, p.meta.as_ref().and_then(|m| m.orientation))
         }
-        Container::Raw(_) | Container::Tiff => {
-            // RAW 的像素来自显影适配器（任务 3.1），不在普通图路径里偷偷解一张预览
-            let dims = parse_tiff(bytes.bytes());
-            let _ = dims;
+        Container::Raw(_) => return inspect_raw(&p, bytes, limits),
+        Container::Tiff => {
             return Err(IoError::with_note(
                 Stage::Decode,
                 IoErrorCode::UnsupportedFormat,
-                "RAW 必须经显影适配器，不能按普通图解码",
+                "TIFF 不在 C03 的输入候选集",
             ));
         }
         Container::Unknown => {
@@ -192,6 +191,57 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
         raw: None,
         versions: versions(),
     })
+}
+
+/// RAW 的源结论只来自显影适配器（任务 3.1、V07）。
+///
+/// 尺寸、方向、解码器版本与中性基准都由适配器给出；缺厂商 UTI 或平台没有后端时在这里
+/// 就得到稳定错误，**不会**改走通用 ImageIO——1.4 实测那条路会把 NEF 解成一张缩略图而且
+/// 不报错。
+fn inspect_raw(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoError> {
+    let exif_orientation = p.meta.as_ref().and_then(|m| m.orientation);
+    let req = RawRequest {
+        bytes,
+        container: p.container,
+        settings: RawSettings::default(),
+        limits,
+        exif_orientation,
+    };
+    let info = crate::raw::platform_developer().probe(&req)?;
+    let state = match exif_orientation {
+        None => OrientationState::Missing,
+        Some(v) => match Orientation::from_exif(v) {
+            Ok(o) => OrientationState::Declared(o),
+            Err(_) => OrientationState::Illegal(v),
+        },
+    };
+    Ok(SourceRef {
+        identity: bytes.identity(),
+        container: p.container,
+        byte_len: bytes.len() as u64,
+        stored_size: info.native_size,
+        effective_size: info.rendered_size,
+        orientation: state,
+        // 显影像素已由适配器转向，规范化层不得再动
+        orientation_applied_by: AppliedBy::Adapter,
+        color: ColorLabel::RawNative,
+        raw: Some(RawInfo {
+            uti: info.uti,
+            decoder_version: info.decoder_version,
+            make: p.meta.as_ref().and_then(|m| m.make.clone()),
+            model: p.meta.as_ref().and_then(|m| m.model.clone()),
+            native_size: info.native_size,
+        }),
+        versions: raw_versions(),
+    })
+}
+
+/// RAW 源要带上参数映射版本，缓存身份才能区分映射前后（选型 §7）。
+fn raw_versions() -> VersionTags {
+    VersionTags {
+        raw_mapping: Some(crate::raw::RAW_MAPPING_VERSION.to_string()),
+        ..versions()
+    }
 }
 
 fn color_label(d: &ColorDeclaration) -> ColorLabel {
@@ -237,7 +287,19 @@ fn decode_to_rgba16(bytes: &[u8], container: Container) -> Result<(u32, u32, Vec
     let expect = match container {
         Container::Png => Some(ImageCrateFormat::Png),
         Container::Jpeg => Some(ImageCrateFormat::Jpeg),
-        _ => None,
+        // 关键守卫：ImageIO 一类通用解码器能"成功"解出 NEF 的内嵌预览（1.4 实测
+        // type = public.tiff、160×120、无错误）。所以 RAW 必须在进解码器之前就被拒，
+        // 而不是指望它报错。
+        Container::Raw(_) => {
+            return Err(IoError::with_note(
+                Stage::Decode,
+                IoErrorCode::UnsupportedFormat,
+                "RAW 必须经显影适配器，不能按普通图解码",
+            ));
+        }
+        Container::Tiff | Container::Unknown => {
+            return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat));
+        }
     };
     if let (Some(exp), Some(got)) = (expect, guessed.format())
         && exp != got
@@ -259,12 +321,25 @@ fn decode_to_rgba16(bytes: &[u8], container: Container) -> Result<(u32, u32, Vec
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
-/// 把源规范化到扩展线性 sRGB 工作图。
+/// 把源规范化到扩展线性 sRGB 工作图（默认预算）。
 ///
 /// # Errors
 ///
 /// 方向非法、声明不可解释、解码失败或超预算时报对应阶段的错误。
 pub fn normalize(source: &SourceRef, bytes: &VerifiedBytes) -> Result<WorkingImage, IoError> {
+    normalize_with(source, bytes, &Limits::default())
+}
+
+/// [`normalize`] 的预算显式版：RAW 的 300 MiB 级工作缓冲必须按调用方上限收账（V17、5.5）。
+///
+/// # Errors
+///
+/// 与 [`normalize`] 相同。
+pub fn normalize_with(
+    source: &SourceRef,
+    bytes: &VerifiedBytes,
+    limits: &Limits,
+) -> Result<WorkingImage, IoError> {
     if let OrientationState::Illegal(_) = source.orientation {
         return Err(IoError::with_note(
             Stage::Geometry,
@@ -278,6 +353,9 @@ pub fn normalize(source: &SourceRef, bytes: &VerifiedBytes) -> Result<WorkingIma
             IoErrorCode::UnsupportedColor,
             "声明未通过分流，拒绝进入工作空间",
         ));
+    }
+    if source.container.is_raw() {
+        return develop_raw(source, bytes, limits);
     }
     let (w, h, samples) = decode_to_rgba16(bytes.bytes(), source.container)?;
     if (w, h) != source.stored_size {
@@ -327,6 +405,53 @@ pub fn normalize(source: &SourceRef, bytes: &VerifiedBytes) -> Result<WorkingIma
         _ => {}
     }
     Ok(work)
+}
+
+/// 零调整显影：把 RAW 直接送到工作像素（任务 3.1）。
+///
+/// 这里**只**做三件事：把已核对的字节交给适配器、核对适配器结论与 `inspect` 一致、
+/// 确认方向由适配器应用。任何不一致都报错，不用"看起来能用"糊过去。
+/// 用户曝光属于成像计划（3.5），不在这一层叠加。
+fn develop_raw(
+    source: &SourceRef,
+    bytes: &VerifiedBytes,
+    limits: &Limits,
+) -> Result<WorkingImage, IoError> {
+    let exif_orientation = match source.orientation {
+        OrientationState::Missing => None,
+        OrientationState::Declared(o) => Some(o.exif_value()),
+        OrientationState::Illegal(_) => {
+            return Err(IoError::new(
+                Stage::Geometry,
+                IoErrorCode::InvalidOrientation,
+            ));
+        }
+    };
+    let req = RawRequest {
+        bytes,
+        container: source.container,
+        settings: RawSettings::default(),
+        limits,
+        exif_orientation,
+    };
+    let out = crate::raw::platform_developer().develop(&req)?;
+    if out.applied_by != AppliedBy::Adapter {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::RawDecodeFailed,
+            "显影后端未声明由它应用方向",
+        ));
+    }
+    if out.info.native_size != source.stored_size
+        || (out.image.width(), out.image.height()) != source.effective_size
+    {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::RawDecodeFailed,
+            "显影结论与源结论不一致",
+        ));
+    }
+    Ok(out.image)
 }
 
 fn profile_from_bytes(bytes: &[u8], container: Container) -> Result<RgbProfile, IoError> {
@@ -420,8 +545,52 @@ mod tests {
     }
 
     #[test]
-    fn raw_bytes_are_refused_on_the_ordinary_path() {
-        // 1.4 的教训：把 NEF 交给通用解码会静默拿到内嵌预览
+    fn fake_raw_bytes_never_become_working_pixels() {
+        // 1.4 的教训：把 NEF 交给通用解码会静默拿到内嵌预览。
+        // 这里只有 IFD0 的 Make 标签、没有任何可显影数据：必须失败，不得给出像素。
+        let v = fake_nikon_tiff();
+        let e = inspect(&verified(v.clone()), &Limits::default())
+            .expect_err("无数据的伪 RAW 不得被接受");
+        assert_eq!(e.stage(), Stage::Decode);
+        assert!(
+            matches!(
+                e.code(),
+                IoErrorCode::RawDecodeFailed | IoErrorCode::UnsupportedFormat
+            ),
+            "实际分类 {e}"
+        );
+        // 无论后端是否可用，都不允许留下"半个源"
+        assert!(!e.to_string().contains('/'), "错误文本不得含路径: {e}");
+    }
+
+    #[test]
+    fn ordinary_decoder_refuses_raw_containers() {
+        // 显影走适配器；普通图解码器必须从类型上就接不到 RAW
+        let v = fake_nikon_tiff();
+        let e = decode_to_rgba16(&v, Container::Raw(crate::probe::RawFlavor::Nikon)).unwrap_err();
+        assert_eq!(e.code(), IoErrorCode::UnsupportedFormat);
+    }
+
+    #[test]
+    fn plain_tiff_is_still_out_of_scope() {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"II\x2a\x00\x08\x00\x00\x00");
+        v.extend_from_slice(&1u16.to_le_bytes());
+        let make = b"Generic Scanner\0";
+        v.extend_from_slice(&0x010Fu16.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&(make.len() as u32).to_le_bytes());
+        v.extend_from_slice(&26u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(make);
+        let e = inspect(&verified(v), &Limits::default()).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "io.decode.unsupported_format (TIFF 不在 C03 的输入候选集)"
+        );
+    }
+
+    fn fake_nikon_tiff() -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(b"II\x2a\x00\x08\x00\x00\x00");
         v.extend_from_slice(&1u16.to_le_bytes());
@@ -432,12 +601,7 @@ mod tests {
         v.extend_from_slice(&26u32.to_le_bytes());
         v.extend_from_slice(&0u32.to_le_bytes());
         v.extend_from_slice(make);
-        let e = inspect(&verified(v), &Limits::default()).unwrap_err();
-        assert_eq!(e.code(), IoErrorCode::UnsupportedFormat);
-        assert_eq!(
-            e.to_string(),
-            "io.decode.unsupported_format (RAW 必须经显影适配器，不能按普通图解码)"
-        );
+        v
     }
 
     #[test]
@@ -667,11 +831,21 @@ mod extension_tests {
         std::fs::write(&fake, &nef).unwrap();
         let verified =
             VerifiedBytes::establish(ReadOnlyInput::open(&fake, DEFAULT_MAX_SOURCE_BYTES).unwrap());
-        let e = inspect(&verified, &Limits::default()).unwrap_err();
+        // RAW 伪装成 .jpg：容器仍按内容判成 RAW，结论只能来自显影适配器。
+        // 通用解码器对 NEF 会"成功"解出一张缩略图，所以这里要断言的是**路由**，
+        // 而不是某个具体错误码（macOS 报显影失败，无后端平台报不支持）。
         assert_eq!(
-            e.code(),
-            IoErrorCode::UnsupportedFormat,
-            "RAW 不得走普通图解码"
+            probe(&nef).container,
+            Container::Raw(crate::probe::RawFlavor::Nikon)
+        );
+        let e = inspect(&verified, &Limits::default()).unwrap_err();
+        assert_eq!(e.stage(), Stage::Decode, "RAW 不得走普通图解码: {e}");
+        assert!(
+            matches!(
+                e.code(),
+                IoErrorCode::RawDecodeFailed | IoErrorCode::UnsupportedFormat
+            ),
+            "实际分类 {e}"
         );
         let _ = Path::new(&dir);
         std::fs::remove_dir_all(&dir).ok();

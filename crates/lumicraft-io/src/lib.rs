@@ -12,6 +12,7 @@ pub mod error;
 pub mod icc;
 pub mod input;
 pub mod probe;
+pub mod raw;
 pub mod source;
 pub mod tiff;
 pub mod verify;
@@ -20,11 +21,17 @@ pub use declarations::{
     ColorDeclaration, JpegDeclarations, PngDeclarations, jpeg_declarations, png_declarations,
     validate_icc,
 };
-pub use decode::{CODEC_POLICY_VERSION, Limits, SOURCE_INTERPRETATION_VERSION, inspect, normalize};
+pub use decode::{
+    CODEC_POLICY_VERSION, Limits, SOURCE_INTERPRETATION_VERSION, inspect, normalize, normalize_with,
+};
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
 pub use icc::RgbProfile;
 pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
 pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
+pub use raw::{
+    RAW_MAPPING_VERSION, RawAdapterInfo, RawDevelopOutput, RawDeveloper, RawNeutral, RawRequest,
+    RawSettings, UnsupportedRawDeveloper, platform_developer,
+};
 pub use source::{AppliedBy, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags};
 pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
 
