@@ -100,13 +100,21 @@
 
 | 偏离 | 证据 | 影响 |
 | --- | --- | --- |
-| **工作像素不经平台 API** | 平台 RGBA16 把 16-bit 输入塌成 8-bit 再放大（`1→256`），float 组合不可用（[1.4](./04-platform-access.md) §1.3） | 普通图必须自有解码；平台只做元数据／声明探测／RAW 显影 |
+| **工作像素不经平台的整数缓冲** | `CGContext` RGBA16 把 16-bit 输入塌成 8-bit 再放大（`1→256`）。float 侧二次实测：`CIFormat.RGBAf` 可达且保住 `code/65535` 的相邻级差，但 **RAW 输出没有任何 >1 的值**（0EV 与 +2EV 都钳在 1.0）（[1.4](./04-platform-access.md) §1.3） | 工作像素可以是平台给的 float，但**不能假定它已是线性、也不能对 RAW 宣称扩展高光**；传递函数与 RAW 钳位行为都要显式登记 |
 | **声明分流不靠 ImageIO** | 损坏 iCCP 仍报 `has_icc=true`、`iCCP+sRGB` 冲突被静默择一、仅 `gAMA/cHRM` 与无声明混同（1.4 §1.4） | io 需自己按块级证据判定，V05 才能拒绝"只重贴标签" |
-| **RAW 显影需硬断言** | hint 缺失／错误时 CIRAWFilter 静默返回 160×120 内嵌预览且 `decoderVersion` 为空（1.4 §1.1） | 3.1 以 `decoderVersion` 非空 + `nativeSize` 合理作为"确实显影"的判据 |
+| **RAW 显影需硬断言** | hint 缺失／错误时 CIRAWFilter 静默返回 160×120 内嵌预览且 `decoderVersion` 为 ObjC `nil`（1.4 §1.1） | 3.1 以 **`nativeSize` 是否符合全尺寸**为主判据（返回 `CGSize` 结构体，无 nil 风险）。`decoderVersion` 只作辅助：objc2 绑定把它声明成不可空 `Retained<NSString>`，回退态会先违反契约再报错，必须单独做可空封装才敢读 |
 | **V05 期望值以 Little CMS 为主口径** | 自造 synthetic ICC 与 Little CMS 在彩色且未钳位样本上差到 30 码值，系统 profile 上差 0（[1.3](./03-fixtures.md) §1） | 解析值降级为第二意见；若正式路径也选 Little CMS，需先解决这条独立口径 |
 | **不承诺断电后成片完整性** | std 无目录同步 API；`renamex_np(RENAME_EXCL)` 在本机实测退化为覆盖（[1.5](./05-atomic-publish-probe.md)） | 发布用 `link()+unlink()`；进程强杀安全，掉电不保证，与设计一致 |
 
-## 9. 待 3.4／5.5 回填
+## 9. RAW 后端选型（未定）
+
+1.4/1.6 当时倾向"构建期 Swift 桥"，已修正：平台绑定来自 `CIRAWFilter` 本身，与调用语言无关。
+当前倾向 **objc2 + `RawDeveloper` trait（待确认）**，`rawler` 因许可证为 **LGPL-2.1**
+（本表此前误记 MIT/Apache-2.0，已改）而不按现行政策视为可直接交付的替代品。
+详见 [08-raw-backend-recommendation.md](08-raw-backend-recommendation.md)。
+后端定案前，§4 的 RAW 默认与映射只算草案，不得当作已冻结。
+
+## 10. 待 3.4／5.5 回填
 
 - §4 的 RAW 两轴实际可用区间、符号与比例的实测值。
 - 默认资源预算的最终数值（[1.2](./02-baseline-and-samples.md) §3 目前只是暂定值，须由样机实测确认）。

@@ -1,5 +1,7 @@
 # 1.4 · 平台接入办法对比
 
+> 后续选型意见及补测见 [C03 RAW 显影后端选型建议](08-raw-backend-recommendation.md)，含 `rawler` 许可证核对；本文保留原试验和当时的方案 A 记录。
+
 测量工具（不入库产物，代码入库，Release 运行不依赖它们）：
 
 - [`scripts/probes/colorpath.swift`](../../../../scripts/probes/colorpath.swift) — 同一份不可变字节走 ImageIO / CIRAWFilter
@@ -46,7 +48,7 @@ CGImageSourceCreateWithData(NEF bytes) → type = public.tiff → image[0] = 160
 这同时说明 V01"RAW 不被路由到 JPEG／普通解码"不能靠 ImageIO 的类型判定完成——
 必须自己按内容识别厂商 RAW UTI（`com.nikon.raw-image` 等）再决定路由。
 
-### 1.3 平台像素路径不保留 16-bit，也拿不到扩展线性 float
+### 1.3 平台的 **整数** 像素路径不保留 16-bit；float 路径可达但不给"扩展范围"
 
 对 1.3 的 16-bit 灰阶夹具（输入 R 通道相邻值 `0,1,2,3,32767,32768,65532,65533,65534,65535`）：
 
@@ -54,11 +56,29 @@ CGImageSourceCreateWithData(NEF bytes) → type = public.tiff → image[0] = 160
 | --- | --- | --- |
 | RGBA16（`CGContext` bpc=16） | `0 256 512 768 255 511 65279 65535` | **先塌到 8-bit 再放大**（1→256=1/255·65535），V06 直接不成立 |
 | RGBA8 | `0 0 0 0 254 254 255 255` | 8-bit 预期行为 |
-| RGBAFloat（`CGContext` bpc=32 + `kCGBitmapFloatComponents`，含 `extendedLinearSRGB`） | 垃圾值／全 0 | **该组合在此路径不可用**，且分配不报错 |
-| `CIContext.render(..., format: .RGBA16Float, ...)` | — | **`CIFormat` 无 float 成员**，公开 API 无法直接渲染 float |
+| `CGContext` bpc=32 + `kCGBitmapFloatComponents` | 垃圾值／全 0 | 该组合不可用，且分配不报错 |
+| `CIFormat` 的 `.RGBA16Float` | — | 该成员名不存在（我当时据此误判"拿不到 float"） |
 
-结论：**不能用平台像素 API 生成工作缓冲**。普通图必须由我们自己的解码器出 16-bit 真值，
-再在 Rust 侧转 `f32` 线性；平台只用于元数据、方向、ICC 声明探测与 RAW 显影。
+**修正（2026-12-02 二次实测，`scripts/probes/ci_float_path.swift`）**：float 路径是**可达**的——
+正确名字是 `CIFormat.RGBAf`（对应 `kCIFormatRGBAf`），走公开 API
+`CIContext.render(_:toBitmap:rowBytes:bounds:format:colorSpace:)` 即可：
+
+| 输入 | 顶行 R 逐像素实测 | 判定 |
+| --- | --- | --- |
+| 16-bit 灰阶 PNG（无声明）→ RGBAf + `extendedLinearSRGB` | `0.000000 0.000015 0.000031 0.000046 0.996109 0.996124 0.999985 1.000000` | **恰为 `code/65535`**：16-bit 相邻级差完整保住，未塌成 8-bit |
+| `R-A` NEF，`filter.exposure = 0` → RGBAf | R ∈ [−2.06e−09, 0.92521]，>1 的像素 **0 个** | 无扩展高光 |
+| `R-A` NEF，`filter.exposure = +2EV` → RGBAf | R ∈ [−2.33e−09, 1.00000]，>1 的像素 **0 个** | **高光是被 CIRAWFilter 自己的显影曲线钳掉的**，不是渲染路径钳的 |
+
+两条由此明确：
+
+1. **平台能把像素交成 `f32` 且保住 16-bit**，所以"必须由我们自己的解码器出 16-bit 真值"这句
+   下得太死；正确表述是"**不能走平台的整数缓冲**（RGBA8/RGBA16），float 缓冲可用"。
+2. **不能把"拿到 float"当成"拿到扩展值"**。RAW 侧 `>1` 一个都没有，负值只有 ~1e−9 的色匹配
+   数值噪声。因此 V06 的"到共享输出阶段才裁剪"**只能对普通图断言**；RAW 要改成
+   "记录解码器自身的钳位行为"，不得宣称工作层保留了扩展高光。
+3. 顺带一条陷阱：上面那次 16-bit 读数说明平台把这个无声明 16-bit 灰**当作已是线性**
+   （输出 `code/65535`，而不是 sRGB EOTF 后的值）。所以"float = 已线性化"不成立，
+   传递函数由谁应用必须我们自己显式决定并登记。
 
 ### 1.4 ImageIO 分不清"损坏／冲突／仅 gamma-chrm"这三类声明
 
@@ -101,8 +121,8 @@ JPEG 的 APP2/APP1 段），ImageIO 的属性只能作为补充，不能作为�
 | 方案 | 构建依赖 | 运行依赖 | 许可 | 最低 API | 能否提供可验证字节入口 |
 | --- | --- | --- | --- | --- | --- |
 | **A. 平台桥（Swift/ObjC）：ImageIO 元数据 + CIRAWFilter 显影 + Rust 自有像素链** | 构建期 `swiftc`/`clang` + 桥接代码 | 系统框架，无额外运行时；**无脚本、无外部二进制** | 系统框架无需分发 | **macOS 12.0**（`CIRAWFilter` 新类，SDK 头文件 `NS_CLASS_AVAILABLE(12_0, 15_0)`） | ✔（`imageData:` 已实测等价于 URL 入口） |
-| B. 纯 Rust crate 接 CoreImage（`objc2`/`core-graphics` crate） | Cargo 依赖 + 链接系统框架 | 同上 | `objc2` MIT/Apache-2.0，与 MIT 兼容 | 同 A | ✔，但 `unsafe` 面更大，需逐处评审 |
-| C. `rawler` crate 纯 Rust RAW 解码 | 仅 Cargo | 无 | MIT/Apache-2.0 | 任意 | ✔，但机型覆盖与 Apple 解码器不同，**与 C02 已验证的 `CIRAWFilter` 证据不同源**，切换等于放弃已验证结论 |
+| B. 纯 Rust crate 接 CoreImage（`objc2-core-image`） | Cargo 依赖 + 链接系统框架 | 同上 | `objc2` 系 MIT/Apache-2.0，与 MIT 兼容 | 同 A | ✔；`v0.3.2` 已绑定 `CIRAWFilter`（含 `filterWithImageData_identifierHint`、`nativeSize`、`orientation`、`exposure`、`neutralTemperature/Tint`、`previewImage`）与 `CIRenderDestination`。注意 **未绑定 `CIContext.task(from:to:)`**，且 `decoderVersion` 返回**不可空** `Retained<NSString>`。`unsafe` 面在方法级，见 [08](08-raw-backend-recommendation.md) |
+| C. `rawler` crate 纯 Rust RAW 解码 | 仅 Cargo | 无 | **LGPL-2.1**（已核对该版 `Cargo.toml` 与 `LICENSE`；本表此前误记为 MIT/Apache-2.0） | 任意 | ✔，但**许可不按现行政策视为可直接交付的替代品**；且机型覆盖与 Apple 解码器不同源，切换等于放弃 C02 已验证结论 |
 | D. 运行时子进程桥（C02 的 `bin/rawdev` 模式） | 需 `swiftc` **在运行时或安装前** | ✘ 需要外部二进制/脚本 | — | — | **不符合**："Release 运行不要求 swift／外部工具" |
 
 补充风险：`CIRAWFilter` 头文件说明解码器可能需要**按需下载资源**（on-demand resources）。
@@ -111,7 +131,13 @@ JPEG 的 APP2/APP1 段），ImageIO 的属性只能作为补充，不能作为�
 
 ## 5. 选定办法（写入 [1.6](./06-selection.md)）
 
-**方案 A**：分层使用——
+> **已被修正**：本节当时选"方案 A（构建期 Swift 桥）"。后续核对发现 A 的 macOS 绑定与
+> B 完全相同（都调 `CIRAWFilter`），Swift 只是额外的构建期成本，且 `objc2-core-image`
+> 的绑定已够用。**当前倾向改为 B（Rust 调 Apple 框架 + `RawDeveloper` trait），待确认**，
+> 见 [08-raw-backend-recommendation.md](08-raw-backend-recommendation.md)。
+> 下面的"分层使用"原则不受影响，仍然成立。
+
+**方案 A（当时结论）**：分层使用——
 
 1. `lumicraft-io` 自己按内容识别格式与厂商 RAW UTI（不信任后缀，也不信任 `public.tiff`）；
 2. 普通图：自有解码出**真实位深**的像素（16-bit 不被平台塌成 8-bit），声明分流按块级证据判定；
