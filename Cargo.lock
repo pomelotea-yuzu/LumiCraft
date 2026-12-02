@@ -1828,7 +1828,11 @@ dependencies = [
 name = "lumicraft-io"
 version = "0.1.0"
 dependencies = [
+ "flate2",
+ "image",
  "lumicraft-core",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -1,11 +1,34 @@
-//! 图像 I/O：解码、编码、色彩空间与元数据。
+//! 图像 I/O：只读输入、内容识别、色彩配置与编码。
 //!
-//! 骨架阶段只定义接口；具体格式实现按里程碑补（PNG/JPEG 优先）。
+//! C03 的边界（设计稿 §1）：本 crate 负责识别文件、保存原片内容标识、解码／显影适配、
+//! 色彩配置与临时输出／提交；**不依赖 Tauri**，也不决定 UI 调整的单位和顺序。
+//!
+//! 入口一律是**已核对的字节**（[`verify::VerifiedBytes`]）而不是路径：
+//! 探测、身份与解码必须消费同一份不可变输入，"先校验路径再按路径重开"在类型上走不通。
 
-use lumicraft_core::Frame;
-use std::path::Path;
+pub mod declarations;
+pub mod decode;
+pub mod error;
+pub mod icc;
+pub mod input;
+pub mod probe;
+pub mod source;
+pub mod tiff;
+pub mod verify;
 
-/// 支持的输出格式。PNG 已纳入 P0。
+pub use declarations::{
+    ColorDeclaration, JpegDeclarations, PngDeclarations, jpeg_declarations, png_declarations,
+    validate_icc,
+};
+pub use decode::{CODEC_POLICY_VERSION, Limits, SOURCE_INTERPRETATION_VERSION, inspect, normalize};
+pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
+pub use icc::RgbProfile;
+pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
+pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
+pub use source::{AppliedBy, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags};
+pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
+
+/// 支持的输出格式。C03 的候选只有 JPEG／PNG，其余保留给后续切片。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
     Png,
@@ -24,48 +47,24 @@ impl ImageFormat {
             Self::Tiff => "tiff",
         }
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IoError {
-    UnsupportedFormat(String),
-    NotFound(String),
-    Decode(String),
-    Encode(String),
-}
-
-impl core::fmt::Display for IoError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::UnsupportedFormat(what) => write!(f, "unsupported format: {what}"),
-            Self::NotFound(what) => write!(f, "not found: {what}"),
-            Self::Decode(what) => write!(f, "decode error: {what}"),
-            Self::Encode(what) => write!(f, "encode error: {what}"),
-        }
+    /// 本切片真正能编码的格式。其余必须明确报"不支持"，不得静默换成 PNG。
+    #[must_use]
+    pub const fn supported_in_c03(self) -> bool {
+        matches!(self, Self::Png | Self::Jpeg)
     }
 }
 
-impl std::error::Error for IoError {}
-
-pub trait Codec {
-    /// 探测文件格式。
+/// C03 交接给 core 的解码契约：字节进、工作图出（实现见 `decode`，任务 2.5／2.6）。
+pub trait OrdinaryDecoder {
+    /// 从已核对字节解码并规范化到工作表示。
     ///
     /// # Errors
     ///
-    /// 文件不存在或格式无法识别时返回 [`IoError`]。
-    fn probe(path: &Path) -> Result<ImageFormat, IoError>;
-
-    /// 解码为帧。
-    ///
-    /// # Errors
-    ///
-    /// 文件不存在、格式不支持或数据损坏时返回 [`IoError`]。
-    fn decode(path: &Path) -> Result<Frame, IoError>;
-
-    /// 编码并写出。
-    ///
-    /// # Errors
-    ///
-    /// 格式不支持或写入失败时返回 [`IoError`]。
-    fn encode(frame: &Frame, format: ImageFormat, out: &Path) -> Result<(), IoError>;
+    /// 格式不支持、内容损坏、声明无法解释或超预算时返回带阶段的 [`IoError`]。
+    fn decode(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+    ) -> Result<lumicraft_core::WorkingImage, IoError>;
 }

@@ -705,10 +705,11 @@ def generate(out_dir: Path, expected_dir: Path) -> dict:
     add_decl("png_no_declaration", p, "no iCCP/sRGB/gAMA/cHRM")
     p = out_dir / "c_corrupt_icc.png"
     broken = bytearray(wide)
-    broken[132] ^= 0xFF
-    broken[40] = 0x41
+    # 破坏两处都能被校验器看见的位置：头部声明尺寸、以及一个标签签名的首字节
+    broken[2] ^= 0x40
+    broken[132] = 0x41
     PG.write_png(p, wide_img.tobytes(), CANON_W, CANON_H, "rgb", 8, [PG.iccp_chunk("icc", bytes(broken))])
-    add_decl("png_corrupt_icc", p, "iCCP payload mutated (tag count byte + name byte)")
+    add_decl("png_corrupt_icc", p, "iCCP payload mutated (header size field + tag signature)")
     p = out_dir / "c_truncated_icc.png"
     PG.write_png(p, wide_img.tobytes(), CANON_W, CANON_H, "rgb", 8, [PG.iccp_chunk("icc", wide[: len(wide) // 2])])
     add_decl("png_truncated_icc", p, "iCCP payload truncated to half")

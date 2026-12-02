@@ -338,8 +338,8 @@
     {
       "kind": "png_corrupt_icc",
       "file": "c_corrupt_icc.png",
-      "sha256": "ed00073b2f8be90a83a8da784f6d553eddc9e90dab3963a34b1544cb2eef5fe2",
-      "chunks_or_markers": "iCCP payload mutated (tag count byte + name byte)"
+      "sha256": "d1ffa4ab1a682df1bafc6a3673d881b5dda3e7b994fe83f8bd5dd83e14729745",
+      "chunks_or_markers": "iCCP payload mutated (header size field + tag signature)"
     },
     {
       "kind": "png_truncated_icc",

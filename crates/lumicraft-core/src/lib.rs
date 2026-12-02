@@ -7,14 +7,18 @@
 //! 4. 后端可替换，CPU 是基准与降级路径。
 
 pub mod backend;
+pub mod grid;
 pub mod op;
 pub mod param;
 pub mod pipeline;
+pub mod work;
 
 pub use backend::{Backend, EngineError, Frame};
+pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
 pub use op::{BlendMode, EdgeMode, HslRange, Op};
 pub use param::{Domain, ParamKey, ParamSet, ParamSpec, ParamType, ParamValue};
 pub use pipeline::{Effect, Pipeline, RenderCtx};
+pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 
 /// 引擎语义版本：参数迁移与工程兼容都以它为准。
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

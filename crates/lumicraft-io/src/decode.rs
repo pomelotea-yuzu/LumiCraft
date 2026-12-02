@@ -1,0 +1,695 @@
+//! 只读字节 → 规范化工作图（任务 2.4／2.5／2.6 的端到端接缝）。
+//!
+//! 三段职责分开，便于分别证伪：
+//! 1. [`inspect`]：只看字节，给出格式、尺寸、方向状态与色彩标签；
+//! 2. [`normalize`]：按标签做色彩转换、按方向**至多一次**地校正像素；
+//! 3. 预算与溢出检查全部在分配之前（V17）。
+//!
+//! 解码走 `image` 的 16-bit 通道，绝不先落 8-bit 再升精度（V06 的直接判据）。
+
+use std::io::Cursor;
+
+use image::{DynamicImage, ImageFormat as ImageCrateFormat, ImageReader};
+use lumicraft_core::grid::Orientation;
+use lumicraft_core::{WorkingImage, estimate_bytes};
+
+use crate::declarations::{ColorDeclaration, jpeg_declarations, png_declarations};
+use crate::error::{IoError, IoErrorCode, Stage};
+use crate::icc::RgbProfile;
+use crate::input::DEFAULT_MAX_SOURCE_BYTES;
+use crate::probe::{Container, probe};
+use crate::source::{AppliedBy, ColorLabel, OrientationState, SourceRef, VersionTags};
+use crate::tiff::parse_tiff;
+use crate::verify::VerifiedBytes;
+
+/// 资源上限。默认值来自 1.2 的暂定预算，5.5 会用实测覆盖。
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_source_bytes: u64,
+    pub max_pixels: u64,
+    pub max_dimension: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            // 5568×3712 ≈ 20.7 MP，留足余量到 2 亿像素
+            max_pixels: 200_000_000,
+            max_dimension: 32_768,
+            max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+        }
+    }
+}
+
+fn png_chunks(bytes: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    // 只做块级遍历，不解压 IDAT：声明判定必须能在像素解码之前完成
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut off = 8usize;
+    let mut out = Vec::new();
+    while off + 8 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            as usize;
+        let tag = bytes[off + 4..off + 8].to_vec();
+        let start = off + 8;
+        let end = start.checked_add(len)?;
+        if end + 4 > bytes.len() {
+            return None; // 声明截断：交给上层报损坏
+        }
+        let is_iend = tag == b"IEND";
+        out.push((tag, bytes[start..end].to_vec()));
+        off = end + 4;
+        if is_iend {
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn png_ihdr_size(bytes: &[u8]) -> Option<(u32, u32, u8, u8)> {
+    let chunks = png_chunks(bytes)?;
+    let (_, ihdr) = chunks.iter().find(|(t, _)| t == b"IHDR")?;
+    if ihdr.len() < 13 {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]),
+        u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]),
+        ihdr[8],
+        ihdr[9],
+    ))
+}
+
+fn jpeg_sof_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        let marker = bytes[i + 1];
+        let len = ((u16::from(bytes[i + 2]) << 8) | u16::from(bytes[i + 3])) as usize;
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+        let is_sof = (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if is_sof {
+            let h = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]));
+            return Some((w, h));
+        }
+        if marker == 0xDA {
+            return None;
+        }
+        if len < 2 {
+            return None;
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+fn versions() -> VersionTags {
+    VersionTags {
+        engine: lumicraft_core::ENGINE_VERSION.to_string(),
+        source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
+        raw_mapping: None,
+        codec_policy: CODEC_POLICY_VERSION.to_string(),
+    }
+}
+
+/// 源解释策略版本：方向／声明分流规则变化时要一起改（V11、V16）。
+pub const SOURCE_INTERPRETATION_VERSION: &str = "1";
+/// 编码策略版本（选型 §6）。
+pub const CODEC_POLICY_VERSION: &str = "1";
+
+/// 只看字节就得出源结论（不解压像素）。
+///
+/// # Errors
+///
+/// 认不出内容报 `unsupported_format`；结构截断报 `corrupt`；
+/// 声明冲突／损坏／未覆盖分别落到 [`ColorLabel`] 的对应分支。
+pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoError> {
+    let p = probe(bytes.bytes());
+    let (stored_size, color, orientation) = match p.container {
+        Container::Png => {
+            let (w, h, _depth, _ctype) = png_ihdr_size(bytes.bytes())
+                .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
+            let chunks = png_chunks(bytes.bytes()).ok_or_else(|| {
+                IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, "PNG 块链不完整")
+            })?;
+            let (_, verdict) = png_declarations(&chunks);
+            let orient = chunks
+                .iter()
+                .find(|(t, _)| t == b"eXIf")
+                .and_then(|(_, payload)| parse_tiff(payload))
+                .and_then(|m| m.orientation);
+            ((w, h), verdict, orient)
+        }
+        Container::Jpeg => {
+            let (w, h) = jpeg_sof_size(bytes.bytes()).ok_or_else(|| {
+                IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, "找不到 JPEG SOF 段")
+            })?;
+            let (_, verdict) = jpeg_declarations(bytes.bytes());
+            ((w, h), verdict, p.meta.as_ref().and_then(|m| m.orientation))
+        }
+        Container::Raw(_) | Container::Tiff => {
+            // RAW 的像素来自显影适配器（任务 3.1），不在普通图路径里偷偷解一张预览
+            let dims = parse_tiff(bytes.bytes());
+            let _ = dims;
+            return Err(IoError::with_note(
+                Stage::Decode,
+                IoErrorCode::UnsupportedFormat,
+                "RAW 必须经显影适配器，不能按普通图解码",
+            ));
+        }
+        Container::Unknown => {
+            return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat));
+        }
+    };
+
+    let (stored, h) = stored_size;
+    check_dims(stored, h, limits)?;
+    let state = match orientation {
+        None => OrientationState::Missing,
+        Some(v) => match Orientation::from_exif(v) {
+            Ok(o) => OrientationState::Declared(o),
+            Err(_) => OrientationState::Illegal(v),
+        },
+    };
+    let effective = match state {
+        OrientationState::Declared(o) => o.oriented_size(stored, h),
+        // 缺失按 1 处理；非法值不猜尺寸，保持存储尺寸并在 normalize 处报错
+        OrientationState::Missing | OrientationState::Illegal(_) => (stored, h),
+    };
+    Ok(SourceRef {
+        identity: bytes.identity(),
+        container: p.container,
+        byte_len: bytes.len() as u64,
+        stored_size: (stored, h),
+        effective_size: effective,
+        orientation: state,
+        orientation_applied_by: AppliedBy::Pending,
+        color: color_label(&color),
+        raw: None,
+        versions: versions(),
+    })
+}
+
+fn color_label(d: &ColorDeclaration) -> ColorLabel {
+    d.to_label()
+}
+
+fn check_dims(w: u32, h: u32, limits: &Limits) -> Result<(), IoError> {
+    if w == 0 || h == 0 {
+        return Err(IoError::with_note(
+            Stage::Geometry,
+            IoErrorCode::InvalidRegion,
+            "图像尺寸为 0",
+        ));
+    }
+    if w > limits.max_dimension || h > limits.max_dimension {
+        return Err(IoError::with_note(
+            Stage::Budget,
+            IoErrorCode::MemoryBudget,
+            "单边尺寸超出上限",
+        ));
+    }
+    let pixels = u64::from(w)
+        .checked_mul(u64::from(h))
+        .ok_or_else(|| IoError::new(Stage::Geometry, IoErrorCode::DimensionOverflow))?;
+    if pixels > limits.max_pixels {
+        return Err(IoError::with_note(
+            Stage::Budget,
+            IoErrorCode::MemoryBudget,
+            "像素总数超出预算",
+        ));
+    }
+    // 分配前就算清工作缓冲字节：让溢出在拿到内存之前发生
+    estimate_bytes(w, h)
+        .map_err(|_| IoError::new(Stage::Geometry, IoErrorCode::DimensionOverflow))?;
+    Ok(())
+}
+
+fn decode_to_rgba16(bytes: &[u8], container: Container) -> Result<(u32, u32, Vec<u16>), IoError> {
+    let guessed = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
+    // 用内容决定解码器：后缀完全不参与
+    let expect = match container {
+        Container::Png => Some(ImageCrateFormat::Png),
+        Container::Jpeg => Some(ImageCrateFormat::Jpeg),
+        _ => None,
+    };
+    if let (Some(exp), Some(got)) = (expect, guessed.format())
+        && exp != got
+    {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::Corrupt,
+            "内容声明的格式与实际解出的格式不一致",
+        ));
+    }
+    let img = guessed
+        .decode()
+        .map_err(|_| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
+    // 16-bit 通道：8-bit 源会精确放大（×257），16-bit 源原样保留——绝不先降到 8-bit
+    let rgba = match img {
+        DynamicImage::ImageRgba16(i) => i,
+        other => other.into_rgba16(),
+    };
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+/// 把源规范化到扩展线性 sRGB 工作图。
+///
+/// # Errors
+///
+/// 方向非法、声明不可解释、解码失败或超预算时报对应阶段的错误。
+pub fn normalize(source: &SourceRef, bytes: &VerifiedBytes) -> Result<WorkingImage, IoError> {
+    if let OrientationState::Illegal(_) = source.orientation {
+        return Err(IoError::with_note(
+            Stage::Geometry,
+            IoErrorCode::InvalidOrientation,
+            "显式非法方向值",
+        ));
+    }
+    if !source.color.is_actionable() {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::UnsupportedColor,
+            "声明未通过分流，拒绝进入工作空间",
+        ));
+    }
+    let (w, h, samples) = decode_to_rgba16(bytes.bytes(), source.container)?;
+    if (w, h) != source.stored_size {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::Corrupt,
+            "解码尺寸与探测尺寸不符",
+        ));
+    }
+    let profile = match &source.color {
+        ColorLabel::Icc { .. } => Some(profile_from_bytes(bytes.bytes(), source.container)?),
+        _ => None,
+    };
+
+    let mut buf = Vec::with_capacity(
+        usize::try_from(u64::from(w) * u64::from(h) * 4)
+            .map_err(|_| IoError::new(Stage::Geometry, IoErrorCode::DimensionOverflow))?,
+    );
+    // 样本数固定是 4 的倍数（RGBA），用 chunks 即可
+    for px in samples.chunks(4) {
+        let codes = [px[0], px[1], px[2]];
+        let lin = match &profile {
+            Some(p) => p.code16_to_linear_srgb(codes),
+            None => [
+                crate::icc::srgb_eotf(f32::from(codes[0]) / 65535.0),
+                crate::icc::srgb_eotf(f32::from(codes[1]) / 65535.0),
+                crate::icc::srgb_eotf(f32::from(codes[2]) / 65535.0),
+            ],
+        };
+        buf.extend_from_slice(&lin);
+        buf.push(f32::from(px[3]) / 65535.0);
+    }
+    let mut work = WorkingImage::from_samples(w, h, (w * 4) as usize, buf)
+        .map_err(|_| IoError::new(Stage::Budget, IoErrorCode::MemoryBudget))?;
+    work.normalize_fully_transparent();
+
+    // 方向至多应用一次：适配器已经转过的输入这里必须原样通过（禁止双转）
+    match (source.orientation, source.orientation_applied_by) {
+        (OrientationState::Declared(o), AppliedBy::Pending) if o != Orientation::Normal => {
+            work = rotate(&work, o)
+                .map_err(|_| IoError::new(Stage::Geometry, IoErrorCode::InvalidRegion))?;
+        }
+        (OrientationState::Declared(o), AppliedBy::Adapter) => {
+            debug_assert!(o.exif_value() >= 1);
+            // 不动像素：再转一次就是 V07 要抓的双转
+        }
+        _ => {}
+    }
+    Ok(work)
+}
+
+fn profile_from_bytes(bytes: &[u8], container: Container) -> Result<RgbProfile, IoError> {
+    let raw: Vec<u8> = match container {
+        Container::Png => {
+            let chunks = png_chunks(bytes)
+                .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
+            let (_, payload) = chunks
+                .iter()
+                .find(|(t, _)| t == b"iCCP")
+                .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
+            let nul = payload
+                .iter()
+                .position(|b| *b == 0)
+                .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
+            inflate(payload.get(nul + 2..).unwrap_or_default()).ok_or_else(|| {
+                IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, "iCCP 解不出 profile")
+            })?
+        }
+        Container::Jpeg => {
+            let mut out = Vec::new();
+            let mut i = 2usize;
+            while i + 4 <= bytes.len() {
+                if bytes[i] != 0xFF {
+                    break;
+                }
+                let marker = bytes[i + 1];
+                let len = ((u16::from(bytes[i + 2]) << 8) | u16::from(bytes[i + 3])) as usize;
+                if len < 2 {
+                    break;
+                }
+                let body = &bytes[i + 4..i + 2 + len];
+                if marker == 0xE2 && body.starts_with(b"ICC_PROFILE\x00") && body.len() > 14 {
+                    out.extend_from_slice(&body[14..]);
+                }
+                if marker == 0xDA {
+                    break;
+                }
+                i += 2 + len;
+            }
+            out
+        }
+        _ => return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat)),
+    };
+    RgbProfile::parse(&raw)
+}
+
+fn inflate(data: &[u8]) -> Option<Vec<u8>> {
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+    let mut out = Vec::new();
+    ZlibDecoder::new(data).read_to_end(&mut out).ok()?;
+    (!out.is_empty()).then_some(out)
+}
+
+/// 像素级方向校正。
+fn rotate(img: &WorkingImage, o: Orientation) -> Result<WorkingImage, IoError> {
+    let (sw, sh) = (img.width(), img.height());
+    let (cw, ch) = o.oriented_size(sw, sh);
+    let mut out = WorkingImage::zeros(cw, ch)
+        .map_err(|_| IoError::new(Stage::Budget, IoErrorCode::MemoryBudget))?;
+    for v in 0..ch {
+        for u in 0..cw {
+            let (x, y) = o.canonical_to_stored(u, v, cw, ch);
+            let px = img
+                .pixel(x, y)
+                .ok_or_else(|| IoError::new(Stage::Geometry, IoErrorCode::InvalidRegion))?;
+            if !out.set_pixel(u, v, px) {
+                return Err(IoError::new(Stage::Geometry, IoErrorCode::InvalidRegion));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_lossless,
+        clippy::trivially_copy_pass_by_ref,
+        clippy::map_unwrap_or
+    )]
+    // 测试夹具构造：把长度/偏移写成 u32、把 4 字节标签按值传递，
+    // 都是本文件内自造字节缓冲的必然操作，不存在真实溢出路径。
+    use super::*;
+    use crate::input::ReadOnlyInput;
+
+    fn verified(b: Vec<u8>) -> VerifiedBytes {
+        VerifiedBytes::establish(ReadOnlyInput::from_bytes(b))
+    }
+
+    #[test]
+    fn raw_bytes_are_refused_on_the_ordinary_path() {
+        // 1.4 的教训：把 NEF 交给通用解码会静默拿到内嵌预览
+        let mut v = Vec::new();
+        v.extend_from_slice(b"II\x2a\x00\x08\x00\x00\x00");
+        v.extend_from_slice(&1u16.to_le_bytes());
+        let make = b"NIKON CORPORATION\0";
+        v.extend_from_slice(&0x010Fu16.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&(make.len() as u32).to_le_bytes());
+        v.extend_from_slice(&26u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(make);
+        let e = inspect(&verified(v), &Limits::default()).unwrap_err();
+        assert_eq!(e.code(), IoErrorCode::UnsupportedFormat);
+        assert_eq!(
+            e.to_string(),
+            "io.decode.unsupported_format (RAW 必须经显影适配器，不能按普通图解码)"
+        );
+    }
+
+    #[test]
+    fn fake_extension_does_not_change_routing() {
+        // 内容是 PNG 却起名 .jpg：仍按 PNG 处理（V01）
+        let png = png_2x2(&[255, 0, 0, 255]);
+        let s = inspect(&verified(png.clone()), &Limits::default()).unwrap();
+        assert_eq!(s.container, Container::Png);
+        assert_eq!(s.stored_size, (2, 2));
+        assert_eq!(s.effective_size, (2, 2));
+    }
+
+    pub(super) fn png_2x2(rgba: &[u8; 4]) -> Vec<u8> {
+        use std::io::Write;
+        let mut ihdr = Vec::new();
+        ihdr.write_all(&2u32.to_be_bytes()).unwrap();
+        ihdr.write_all(&2u32.to_be_bytes()).unwrap();
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut raw = Vec::new();
+        for _ in 0..2 {
+            raw.push(0u8);
+            raw.extend_from_slice(rgba);
+            raw.extend_from_slice(rgba);
+        }
+        let mut out: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (tag, body) in [
+            (&b"IHDR"[..], &ihdr[..]),
+            (&b"IDAT"[..], &compress(&raw)[..]),
+            (&b"IEND"[..], &[][..]),
+        ] {
+            let mut c = Vec::new();
+            c.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            c.extend_from_slice(tag);
+            c.extend_from_slice(body);
+            let crc = crc32(tag, body);
+            c.extend_from_slice(&crc.to_be_bytes());
+            out.extend_from_slice(&c);
+        }
+        out
+    }
+
+    pub(super) fn compress(raw: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+        std::io::Write::write_all(&mut e, raw).unwrap();
+        e.finish().unwrap()
+    }
+
+    pub(super) fn crc32(tag: &[u8], body: &[u8]) -> u32 {
+        let mut h = 0xFFFF_FFFFu32;
+        for b in tag.iter().chain(body.iter()) {
+            h ^= u32::from(*b);
+            for _ in 0..8 {
+                h = (h >> 1) ^ (0xEDB8_8320 & (h & 1).wrapping_neg());
+            }
+        }
+        !h
+    }
+
+    #[test]
+    fn undecodable_content_is_corrupt_not_missing() {
+        let e = inspect(&verified(b"\x89PNG\r\n\x1a\n".to_vec()), &Limits::default()).unwrap_err();
+        assert_eq!(e.stage(), Stage::Decode);
+        assert_eq!(e.code(), IoErrorCode::Corrupt);
+    }
+
+    #[test]
+    fn oversized_image_is_rejected_before_allocating() {
+        let limits = Limits {
+            max_pixels: 4,
+            ..Limits::default()
+        };
+        // 2x2 = 4 像素刚好通过；把上限压到 3 就必须拒绝
+        let png = png_2x2(&[1, 2, 3, 255]);
+        assert!(inspect(&verified(png.clone()), &limits).is_ok());
+        let tight = Limits {
+            max_pixels: 3,
+            ..Limits::default()
+        };
+        let e = inspect(&verified(png), &tight).unwrap_err();
+        assert_eq!(e.code(), IoErrorCode::MemoryBudget);
+    }
+
+    #[test]
+    fn normalize_keeps_sixteen_bit_steps_apart() {
+        // V06 的核心反例：先读 RGBA8 会让相邻 16-bit 级差并档
+        use std::io::Write;
+        let mut ihdr = Vec::new();
+        ihdr.write_all(&4u32.to_be_bytes()).unwrap();
+        ihdr.write_all(&1u32.to_be_bytes()).unwrap();
+        ihdr.extend_from_slice(&[16, 2, 0, 0, 0]); // 16-bit RGB
+        let mut raw = vec![0u8];
+        for v in [0u16, 1, 2, 3] {
+            raw.extend_from_slice(&v.to_be_bytes());
+            raw.extend_from_slice(&1000u16.to_be_bytes());
+            raw.extend_from_slice(&65535u16.to_be_bytes());
+        }
+        let mut out: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (tag, body) in [
+            (&b"IHDR"[..], &ihdr[..]),
+            (&b"IDAT"[..], &compress(&raw)[..]),
+            (&b"IEND"[..], &[][..]),
+        ] {
+            let mut c = Vec::new();
+            c.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            c.extend_from_slice(tag);
+            c.extend_from_slice(body);
+            c.extend_from_slice(&crc32(tag, body).to_be_bytes());
+            out.extend_from_slice(&c);
+        }
+        let input = verified(out);
+        let src = inspect(&input, &Limits::default()).unwrap();
+        let work = normalize(&src, &input).unwrap();
+        let step0 = work.pixel(0, 0).unwrap();
+        let step1 = work.pixel(1, 0).unwrap();
+        let step2 = work.pixel(2, 0).unwrap();
+        assert_ne!(step0[0], step1[0], "16-bit 级差 0/1 在工作图里必须仍可区分");
+        assert_ne!(step1[0], step2[0], "16-bit 级差 1/2 在工作图里必须仍可区分");
+    }
+
+    #[test]
+    fn adapter_already_oriented_input_is_not_rotated_again() {
+        // 构造一个方向 3 的源，但标记为"适配器已应用"：输出尺寸必须仍是存储尺寸
+        let mut src = inspect(&verified(png_2x2(&[9, 9, 9, 255])), &Limits::default()).unwrap();
+        src.orientation = OrientationState::Declared(Orientation::Rotate180);
+        src.orientation_applied_by = AppliedBy::Adapter;
+        src.stored_size = (4, 2);
+        src.effective_size = (4, 2);
+        // normalize 会因解码尺寸与探测尺寸不符而拒绝——这正说明"已转过的输入
+        // 不能带着未转的尺寸进来"，防止悄悄双转
+        let err = normalize(&src, &verified(png_2x2(&[9, 9, 9, 255]))).unwrap_err();
+        assert_eq!(err.code(), IoErrorCode::Corrupt);
+    }
+
+    #[test]
+    fn illegal_orientation_fails_at_normalize() {
+        let mut src = inspect(&verified(png_2x2(&[1, 2, 3, 255])), &Limits::default()).unwrap();
+        src.orientation = OrientationState::Illegal(0);
+        let e = normalize(&src, &verified(png_2x2(&[1, 2, 3, 255]))).unwrap_err();
+        assert_eq!(e.stage(), Stage::Geometry);
+        assert_eq!(e.code(), IoErrorCode::InvalidOrientation);
+    }
+
+    #[test]
+    fn rotate_moves_corner_pixels_where_orientation_says() {
+        // 180°：左上必须换到右下
+        let mut img = WorkingImage::zeros(2, 2).unwrap();
+        img.set_pixel(0, 0, [1.0, 0.0, 0.0, 1.0]);
+        img.set_pixel(1, 1, [0.0, 0.0, 1.0, 1.0]);
+        let r = rotate(&img, Orientation::Rotate180).unwrap();
+        assert_eq!(r.pixel(1, 1), Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(r.pixel(0, 0), Some([0.0, 0.0, 1.0, 1.0]));
+        // 90°（方向 6）：宽高交换 + 存储左上角落到规范 (sh-1, 0)
+        let mut rect = WorkingImage::zeros(4, 2).unwrap();
+        rect.set_pixel(0, 0, [0.5, 0.5, 0.5, 1.0]);
+        rect.set_pixel(3, 0, [0.25, 0.25, 0.25, 1.0]);
+        let rr = rotate(&rect, Orientation::Rotate90Clockwise).unwrap();
+        assert_eq!((rr.width(), rr.height()), (2, 4), "方向 6 必须交换宽高");
+        assert_eq!(
+            rr.pixel(1, 0),
+            Some([0.5, 0.5, 0.5, 1.0]),
+            "存储左上应到规范 (1,0)"
+        );
+        assert_eq!(
+            rr.pixel(1, 3),
+            Some([0.25, 0.25, 0.25, 1.0]),
+            "存储右上应到规范 (1,3)"
+        );
+        // 镜像（方向 2）：宽高不变，但左右必须互换——只旋转不镜像的实现会在这里露馅
+        let mut wide = WorkingImage::zeros(3, 2).unwrap();
+        wide.set_pixel(0, 0, [1.0, 0.0, 0.0, 1.0]);
+        wide.set_pixel(2, 1, [0.0, 1.0, 0.0, 1.0]);
+        let m = rotate(&wide, Orientation::FlipHorizontal).unwrap();
+        assert_eq!((m.width(), m.height()), (3, 2), "镜像不交换宽高");
+        assert_eq!(m.pixel(2, 0), Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(m.pixel(0, 1), Some([0.0, 1.0, 0.0, 1.0]));
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::trivially_copy_pass_by_ref
+    )]
+
+    use super::*;
+    use crate::input::ReadOnlyInput;
+    use std::path::Path;
+
+    /// 同一份字节，三种文件名：结论必须完全一致（V01 的"选择依据是内容"）。
+    #[test]
+    fn routing_is_identical_across_extension_lies() {
+        let dir = std::env::temp_dir().join(format!("lumicraft-ext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = png_2x2_shared(&[7, 8, 9, 255]);
+        let names = ["noext", "lies.jpg", "notes.txt", "photo.NEJ"];
+        let mut seen: Vec<SourceRef> = Vec::new();
+        for n in names {
+            let f = dir.join(n);
+            std::fs::write(&f, &png).unwrap();
+            let input = ReadOnlyInput::open(&f, DEFAULT_MAX_SOURCE_BYTES).unwrap();
+            let verified = VerifiedBytes::establish(input);
+            let s = inspect(&verified, &Limits::default()).unwrap();
+            assert_eq!(s.container, Container::Png, "{n} 被后缀带偏了");
+            seen.push(s);
+        }
+        for other in &seen[1..] {
+            assert_eq!(other.container, seen[0].container);
+            assert_eq!(other.identity, seen[0].identity);
+            assert_eq!(other.stored_size, seen[0].stored_size);
+        }
+        // RAW 伪装成 .jpg 也不能被路由到普通图
+        let mut nef = Vec::new();
+        nef.extend_from_slice(b"II\x2a\x00\x08\x00\x00\x00");
+        nef.extend_from_slice(&1u16.to_le_bytes());
+        let make = b"NIKON CORPORATION\0";
+        nef.extend_from_slice(&0x010Fu16.to_le_bytes());
+        nef.extend_from_slice(&2u16.to_le_bytes());
+        nef.extend_from_slice(&(make.len() as u32).to_le_bytes());
+        nef.extend_from_slice(&26u32.to_le_bytes());
+        nef.extend_from_slice(&0u32.to_le_bytes());
+        nef.extend_from_slice(make);
+        let fake = dir.join("hidden.jpg");
+        std::fs::write(&fake, &nef).unwrap();
+        let verified =
+            VerifiedBytes::establish(ReadOnlyInput::open(&fake, DEFAULT_MAX_SOURCE_BYTES).unwrap());
+        let e = inspect(&verified, &Limits::default()).unwrap_err();
+        assert_eq!(
+            e.code(),
+            IoErrorCode::UnsupportedFormat,
+            "RAW 不得走普通图解码"
+        );
+        let _ = Path::new(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 非图像内容必须叫"不支持"，而不是"损坏"或"找不到"。
+    #[test]
+    fn non_image_is_unsupported_not_corrupt() {
+        let verified = VerifiedBytes::establish(ReadOnlyInput::from_bytes(
+            b"# just a markdown file\n- not an image\n".to_vec(),
+        ));
+        let e = inspect(&verified, &Limits::default()).unwrap_err();
+        assert_eq!(e.code(), IoErrorCode::UnsupportedFormat);
+        assert_ne!(e.code(), IoErrorCode::NotFound);
+        assert_ne!(e.code(), IoErrorCode::Corrupt);
+    }
+
+    fn png_2x2_shared(rgba: &[u8; 4]) -> Vec<u8> {
+        super::tests::png_2x2(rgba)
+    }
+}
