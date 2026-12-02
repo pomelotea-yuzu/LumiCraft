@@ -13,6 +13,7 @@ pub mod icc;
 pub mod input;
 pub mod output;
 pub mod probe;
+pub mod publish;
 pub mod raw;
 pub mod source;
 pub mod tiff;
@@ -34,6 +35,7 @@ pub use output::{
     png_settings, to_srgb8,
 };
 pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
+pub use publish::{Faults, OutcomeJournal, Staged, TerminalState, cleanup_task_temps};
 pub use raw::{
     RAW_MAPPING_VERSION, RawAdapterInfo, RawDevelopOutput, RawDeveloper, RawNeutral, RawRequest,
     RawSettings, TEMPERATURE_FULL_SWING_MIREDS, TINT_FULL_SWING, UnsupportedRawDeveloper,
