@@ -408,6 +408,31 @@ pub fn normalize_with(
     Ok(work)
 }
 
+/// 把已核对的源结论翻成 core 的成像输入（任务 4.1）。
+///
+/// 快照里**只有**内容与编辑状态：尺寸、区域、DPR 属于 `RenderTarget`，
+/// 从这条边界过不去（V11、V12）。参数必须已经按 [`lumicraft_core::ParamSpec`] 校验过，
+/// 未通过的键会在 [`lumicraft_core::RenderPlan::compile`] 阶段被拒。
+#[must_use]
+pub fn snapshot_for(
+    source: &SourceRef,
+    params: lumicraft_core::ParamSet,
+    revision: u64,
+) -> lumicraft_core::ImagingSnapshot {
+    lumicraft_core::ImagingSnapshot {
+        source: lumicraft_core::SourceIdentity::new(source.identity.as_hex()),
+        source_kind: source.source_kind(),
+        params,
+        versions: lumicraft_core::ImageVersions {
+            engine: lumicraft_core::ENGINE_VERSION.to_string(),
+            source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
+            raw_mapping: source.versions.raw_mapping.clone(),
+            codec_policy: CODEC_POLICY_VERSION.to_string(),
+        },
+        revision,
+    }
+}
+
 /// 按源编译曝光计划（任务 3.5）。计划是**唯一**决定曝光落在哪一层的地方，
 /// 预览与导出都必须拿同一份，否则两条路径可能各算一遍。
 ///
@@ -705,6 +730,92 @@ mod tests {
             e.to_string(),
             "io.param.invalid_value (计划的源类型与当前源不符)"
         );
+    }
+
+    #[test]
+    fn snapshot_carries_only_content_and_edit_state() {
+        // V11／V12 的分界：快照里没有任何目标几何，换了窗口大小不该产生新快照
+        use lumicraft_core::{
+            Domain, ParamKey, ParamSet, ParamValue, RenderPlan, RenderTarget, SourceKind,
+        };
+
+        let png = png_2x2(&[64, 128, 200, 255]);
+        let bytes = verified(png);
+        let source = inspect(&bytes, &Limits::default()).unwrap();
+        let mut params = ParamSet::new();
+        params
+            .insert(
+                &ParamKey::new(Domain::Exposure, "ev"),
+                ParamValue::F32(0.5),
+                SourceKind::Ordinary,
+            )
+            .unwrap();
+        let snapshot = snapshot_for(&source, params.clone(), 3);
+        assert_eq!(snapshot.source_kind, SourceKind::Ordinary);
+        assert_eq!(snapshot.source.as_hex().len(), 64, "身份应是完整摘要");
+        assert_eq!(snapshot.source.as_hex(), {
+            // 同一份字节必须翻出同一个身份，不同路径重读也一样
+            let again = verified(bytes.bytes().to_vec());
+            snapshot_for(
+                &inspect(&again, &Limits::default()).unwrap(),
+                params.clone(),
+                9,
+            )
+            .source
+            .as_hex()
+            .to_string()
+        });
+        assert_eq!(snapshot.versions.engine, lumicraft_core::ENGINE_VERSION);
+        assert_eq!(
+            snapshot.versions.source_interpretation,
+            SOURCE_INTERPRETATION_VERSION
+        );
+        assert_eq!(snapshot.versions.codec_policy, CODEC_POLICY_VERSION);
+        assert_eq!(
+            snapshot.versions.raw_mapping, None,
+            "普通图不该带 RAW 映射版本"
+        );
+        assert_eq!(snapshot.revision, 3);
+
+        // 同一快照换目标：成像身份恒定，计划身份可区分
+        let full = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let fit = RenderPlan::compile(
+            &snapshot,
+            RenderTarget::Fit {
+                width: 320,
+                height: 240,
+            },
+        )
+        .unwrap();
+        assert_eq!(full.imaging_id, fit.imaging_id);
+        assert_ne!(full.plan_id, fit.plan_id);
+        assert_eq!(full.stages(), vec!["io.normalize", "working.linear_gain"]);
+    }
+
+    #[test]
+    fn plan_identity_tracks_the_version_strings() {
+        use lumicraft_core::{ImagingSnapshot, ParamSet, RenderPlan, RenderTarget};
+
+        let png = png_2x2(&[10, 20, 30, 255]);
+        let bytes = verified(png);
+        let source = inspect(&bytes, &Limits::default()).unwrap();
+        let snapshot = snapshot_for(&source, ParamSet::new(), 1);
+        let base = snapshot.imaging_id();
+        let mut moved = snapshot.clone();
+        moved.versions.source_interpretation = "下一版分流规则".into();
+        assert_ne!(moved.imaging_id(), base, "源解释策略变了必须换身份");
+        let mut moved = snapshot.clone();
+        moved.versions.raw_mapping = Some("2".into());
+        assert_ne!(moved.imaging_id(), base, "映射版本变了必须换身份");
+        // 版本串确实进了规范文本，而不是恰好没参与
+        let canonical: ImagingSnapshot = snapshot.clone();
+        assert!(
+            canonical
+                .canonical()
+                .iter()
+                .any(|p| p == SOURCE_INTERPRETATION_VERSION)
+        );
+        assert!(RenderPlan::compile(&snapshot, RenderTarget::Full).is_ok());
     }
 
     #[test]

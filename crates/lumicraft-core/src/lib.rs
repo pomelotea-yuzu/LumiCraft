@@ -12,6 +12,7 @@ pub mod grid;
 pub mod op;
 pub mod param;
 pub mod pipeline;
+pub mod plan;
 pub mod work;
 
 pub use backend::{Backend, EngineError, Frame};
@@ -23,6 +24,10 @@ pub use param::{
     ParamUnit, ParamValue, SourceKind, c03_specs, spec_for, spec_for_str,
 };
 pub use pipeline::{Effect, Pipeline, RenderCtx};
+pub use plan::{
+    ImageVersions, ImagingSnapshot, PlanError, PlanStep, RenderPlan, RenderTarget, SourceIdentity,
+    TargetError, digest,
+};
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 
 /// 引擎语义版本：参数迁移与工程兼容都以它为准。

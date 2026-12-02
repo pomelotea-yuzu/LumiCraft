@@ -284,7 +284,7 @@ pub fn spec_for_str(key: &str) -> Option<&'static ParamSpec> {
 }
 
 /// 参数集合。按 key 有序，序列化稳定。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParamSet {
     values: std::collections::BTreeMap<String, ParamValue>,
 }
@@ -313,6 +313,14 @@ impl ParamSet {
         spec.validate(&value, source)?;
         self.values.insert(key.as_str().to_owned(), value);
         Ok(())
+    }
+
+    /// 只给单测用的后门：塞进一个**校验表之外**的值，用来覆盖迁移期旧快照带着
+    /// 已下线 key 的分支。生产路径必须走 [`Self::insert`]，本函数不带 `#[must_use]`
+    /// 也不对外可见。
+    #[cfg(test)]
+    pub(crate) fn insert_unchecked(&mut self, key: &ParamKey, value: ParamValue) {
+        self.values.insert(key.as_str().to_owned(), value);
     }
 
     #[must_use]

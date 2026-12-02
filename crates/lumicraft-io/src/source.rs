@@ -74,13 +74,10 @@ pub struct RawInfo {
 }
 
 /// 版本标记：任一项变化都要能在计划身份上区分出来（任务 4.1）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VersionTags {
-    pub engine: String,
-    pub source_interpretation: String,
-    pub raw_mapping: Option<String>,
-    pub codec_policy: String,
-}
+///
+/// 定义在 `lumicraft-core::plan::ImageVersions`——版本字段只有一份真相，
+/// 否则 I/O 与计划两侧会各自漂移。
+pub type VersionTags = lumicraft_core::ImageVersions;
 
 /// 已识别源的结构化结论。
 #[derive(Debug, Clone, PartialEq, Eq)]

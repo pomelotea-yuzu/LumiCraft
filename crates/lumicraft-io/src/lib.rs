@@ -23,7 +23,7 @@ pub use declarations::{
 };
 pub use decode::{
     CODEC_POLICY_VERSION, Limits, SOURCE_INTERPRETATION_VERSION, exposure_plan, inspect, normalize,
-    normalize_with, working_with_exposure,
+    normalize_with, snapshot_for, working_with_exposure,
 };
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
 pub use icc::RgbProfile;

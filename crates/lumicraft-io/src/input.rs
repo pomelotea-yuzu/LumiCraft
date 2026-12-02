@@ -28,6 +28,17 @@ impl ContentIdentity {
         &self.0
     }
 
+    /// 完整十六进制摘要，交给计划身份使用。日志请用 [`Self::short_label`]。
+    #[must_use]
+    pub fn as_hex(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(64);
+        for b in self.0 {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
     /// 日志标识：短十六进制前缀。**不含路径、不含内容**。
     #[must_use]
     pub fn short_label(&self) -> String {
