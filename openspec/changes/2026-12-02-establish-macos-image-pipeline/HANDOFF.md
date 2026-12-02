@@ -8,18 +8,17 @@
 RAW 后端已定案（**D18**＝方案 B）；**3.1–3.4 已在真样片上跑通并落地**，见
 [09](implementation/09-raw-adapter.md)、[10](implementation/10-raw-reference.md)、
 [11](implementation/11-param-spec.md)、[12](implementation/12-raw-mapping.md)、
-[13](implementation/13-exposure-split.md)。**第 3 节全部完成**；4.1 计划身份也已落地
-（[14](implementation/14-plan-identity.md)）。
+[13](implementation/13-exposure-split.md)。**第 3、4 节全部完成**（14–16 是第 4 节的证据）。
 
 ## 2. 提交与门禁状态
 
 | 项 | 值 |
 | --- | --- |
 | 提交 | `9dfe6ea chore(c03): 完成第 1 节基线、夹具与平台选型`<br>`469b5f6 feat(io): 建立只读输入、方向映射与 ICC 规范化链`<br>`d4ec44e docs(c03): 修正平台接入结论并加 RAW 后端交接` |
-| 工作树 | 3.1–3.5 已提交（`154f71f`→`5244cb9` 共 10 个 commit）；4.1 见后续提交 |
+| 工作树 | 3.1–4.6 已提交（`154f71f`→`b6db90a` 共 15 个 commit）；本节文档随最后一个 commit |
 | 门禁 | `./scripts/check.sh` 全绿（fmt／clippy `-D warnings`／test／洁净度） |
-| 测试 | **127 通过、0 失败、20 ignored**（夹具 2 + RAW 判据 3 + RAW e2e 9 + RAW 对照 6，全都要本机样片、扫描产物或夹具） |
-| 任务勾选 | [tasks.md](tasks.md)：18 项已勾（1.1–1.6、2.1–2.6、3.1–3.5、4.1），21 项待办（4.2–7.7） |
+| 测试 | **166 通过、0 失败、21 ignored**（夹具 2 + RAW 判据 3 + RAW e2e 9 + RAW 对照 6 + 闭环 1；全都要本机样片、扫描产物或夹具） |
+| 任务勾选 | [tasks.md](tasks.md)：23 项已勾（1.1–1.6、2.1–2.6、3.1–3.5、4.1–4.6），16 项待办（5.1–7.7） |
 | 是否推送 | **未推送**（AGENTS.md：未经指示不 push；要推需同时推 gitee 与 origin） |
 
 那 13 个 ignored 分三批：`tests/fixtures_e2e.rs` 读 `artifacts/c03-fixtures/`（夹具不入库）；
@@ -160,8 +159,14 @@ scripts/probes/                        原子发布、平台接入、浮点路�
    **进不了快照**，`revision` 不进身份。`io::VersionTags` 已改成 core 的
    `ImageVersions` 别名，版本字段不再有第二份定义。摘要用带长度前缀的 FNV-1a/64，
    是**对照身份**而非防篡改指纹（原片防伪仍归 io 的 SHA-256）。
-8. 之后按 4.2 → 4.3 → … → 7.x 顺序；**7.x 才正式填 `verification.md` 的 22 项结论**，
-   本节 e2e 通过不等于 V04–V06 已验收。
+8. **第 4 节全部完成**（4.2 执行／4.3 输出变换／4.4 编码／4.5 发布／4.6 回归入口），
+   证据见 [15](implementation/15-execution-and-output.md)、
+   [16](implementation/16-publish-and-regression.md)。两条必须记住的事实：
+   `image` 的 JPEG 编码器**不暴露取样与 ICC**，靠解析 SOF0 + 自拼 APP2 兜住，
+   **换编码器要重跑 15 §4 全部断言**；`"ICC_PROFILE\0"` 是 12 字节，段号在第 12、13 字节。
+   有损门槛只能按**平坦区**判——硬边缘的 DCT 过冲实测 9 码值，放锚点时别混。
+9. 之后按 5.x → 6.x → 7.x 顺序；**7.x 才正式填 `verification.md` 的 22 项结论**，
+   本节 e2e 通过不等于 V11–V13、V18–V20 已验收。
 
 ## 8. 红线提醒
 
