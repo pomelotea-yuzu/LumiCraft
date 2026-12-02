@@ -1,0 +1,245 @@
+//! 单张导出调度：全局一项在途、第二项明确忙、取消截止点是成功发布（任务 5.3、V14/V20）。
+//!
+//! 这里只管任务槽与冻结的值；真正的渲染／编码／发布在 [`crate::EditorService::run_export`]，
+//! 由调用方放到后台线程执行。取消用原子标志，不需要杀线程，也不会在发布后回滚成片。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use lumicraft_core::ImagingSnapshot;
+use lumicraft_io::AlphaHandling;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Png,
+    Jpeg,
+}
+
+impl OutputFormat {
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+        }
+    }
+
+    #[must_use]
+    pub const fn alpha(self) -> AlphaHandling {
+        match self {
+            Self::Png => AlphaHandling::Keep,
+            Self::Jpeg => AlphaHandling::FlattenOnLinearWhite,
+        }
+    }
+}
+
+/// 入场即冻结：快照、输出规格与目的地都不再读当前草稿或画布。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportSpec {
+    pub snapshot: ImagingSnapshot,
+    pub format: OutputFormat,
+    pub target: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportTask {
+    pub id: u64,
+    pub spec: ExportSpec,
+    /// 入场时编译的 `Full` 计划身份，执行时再核对一次。
+    pub plan_id: String,
+}
+
+// 任务票只在接纳时构造一次；Box 化只会给 C04 的调用点增加解引用噪声。
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExportStart {
+    Accepted(ExportTask),
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// 截止点之前取消，临时文件会被清掉。
+    Pending,
+    /// 已成功发布，不能回滚。
+    TooLate,
+    Unknown,
+}
+
+#[derive(Debug)]
+pub struct ExportGate {
+    in_flight: Option<ExportTask>,
+    cancel: Arc<AtomicBool>,
+    published: bool,
+    /// 最近一次成功发布的任务：任务槽释放后迟到的取消仍要被识别为"太晚了"（V20）。
+    last_published_id: Option<u64>,
+    next_id: u64,
+}
+
+impl ExportGate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            in_flight: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            published: false,
+            last_published_id: None,
+            next_id: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn in_flight(&self) -> Option<&ExportTask> {
+        self.in_flight.as_ref()
+    }
+
+    #[must_use]
+    pub const fn is_busy(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    #[must_use]
+    pub const fn cancel_flag(&self) -> &Arc<AtomicBool> {
+        &self.cancel
+    }
+
+    /// 第二项提交直接返回忙，不排无界队列。
+    #[must_use]
+    pub fn submit(&mut self, spec: ExportSpec) -> ExportStart {
+        if self.in_flight.is_some() {
+            return ExportStart::Busy;
+        }
+        self.next_id += 1;
+        self.cancel.store(false, Ordering::SeqCst);
+        self.published = false;
+        self.last_published_id = None;
+        let task = ExportTask {
+            id: self.next_id,
+            spec,
+            plan_id: String::new(),
+        };
+        self.in_flight = Some(task.clone());
+        ExportStart::Accepted(task)
+    }
+
+    /// 由服务在计划编译后填入 `plan_id`，仍保持同一任务槽。
+    pub fn bind_plan(&mut self, id: u64, plan_id: String) {
+        if let Some(task) = self.in_flight.as_mut()
+            && task.id == id
+        {
+            task.plan_id = plan_id;
+        }
+    }
+
+    pub fn mark_published(&mut self, id: u64) {
+        if self.in_flight.as_ref().is_some_and(|t| t.id == id) {
+            self.published = true;
+            self.last_published_id = Some(id);
+        }
+    }
+
+    #[must_use]
+    pub fn cancel(&self, id: u64) -> CancelOutcome {
+        let Some(task) = self.in_flight.as_ref() else {
+            return if self.last_published_id == Some(id) {
+                CancelOutcome::TooLate
+            } else {
+                CancelOutcome::Unknown
+            };
+        };
+        if task.id != id {
+            return CancelOutcome::Unknown;
+        }
+        if self.published {
+            return CancelOutcome::TooLate;
+        }
+        self.cancel.store(true, Ordering::SeqCst);
+        CancelOutcome::Pending
+    }
+
+    /// 成功、失败、取消都走这里释放忙状态；迟到的取消不会再找到任务。
+    pub fn finish(&mut self, id: u64) {
+        if self.in_flight.as_ref().is_some_and(|t| t.id == id) {
+            self.in_flight = None;
+            self.published = false;
+            self.cancel.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Default for ExportGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::manual_let_else,
+        clippy::match_wildcard_for_single_variants
+    )]
+
+    use super::*;
+    use lumicraft_core::{
+        ENGINE_VERSION, ImageVersions, ImagingSnapshot, ParamSet, SourceIdentity,
+    };
+
+    fn snapshot() -> ImagingSnapshot {
+        ImagingSnapshot {
+            source: SourceIdentity::new("a".repeat(64)),
+            source_kind: lumicraft_core::SourceKind::Ordinary,
+            params: ParamSet::new(),
+            versions: ImageVersions {
+                engine: ENGINE_VERSION.to_string(),
+                source_interpretation: "1".into(),
+                raw_mapping: None,
+                codec_policy: "1".into(),
+            },
+            revision: 1,
+        }
+    }
+
+    fn spec() -> ExportSpec {
+        ExportSpec {
+            snapshot: snapshot(),
+            format: OutputFormat::Png,
+            target: PathBuf::from("out.png"),
+        }
+    }
+
+    #[test]
+    fn second_submission_is_busy_without_a_queue() {
+        let mut gate = ExportGate::new();
+        assert!(matches!(
+            gate.submit(spec()),
+            ExportStart::Accepted(t) if t.id == 1
+        ));
+        assert_eq!(gate.submit(spec()), ExportStart::Busy);
+        assert_eq!(gate.in_flight().map(|t| t.id), Some(1));
+        gate.finish(1);
+        assert!(!gate.is_busy());
+        assert!(matches!(gate.submit(spec()), ExportStart::Accepted(t) if t.id == 2));
+    }
+
+    #[test]
+    fn cancel_after_publish_cannot_roll_back() {
+        let mut gate = ExportGate::new();
+        let ExportStart::Accepted(task) = gate.submit(spec()) else {
+            panic!("首个任务必须接纳")
+        };
+        assert_eq!(gate.cancel(task.id), CancelOutcome::Pending);
+        assert!(gate.cancel_flag().load(Ordering::SeqCst));
+        gate.mark_published(task.id);
+        assert_eq!(gate.cancel(task.id), CancelOutcome::TooLate);
+        gate.finish(task.id);
+        assert_eq!(
+            gate.cancel(task.id),
+            CancelOutcome::TooLate,
+            "发布后迟到取消永远太晚"
+        );
+        assert!(!gate.cancel_flag().load(Ordering::SeqCst));
+    }
+}

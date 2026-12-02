@@ -1,0 +1,1047 @@
+//! 普通 Rust 服务：会话、预览、导出、缓存与资源调度（C03 任务 5.x）。
+//!
+//! 这一层**不依赖 Tauri**：桌面壳只把选文件、视口、参数和错误显示接过来，不在这里重算
+//! 曝光／方向／颜色。所有方法都接 `&self`，内部状态用短临界区的 mutex 保护，便于 6.x
+//! 放到后台线程；渲染不持状态锁，因此一个导出在跑时草稿、视图与取消仍可推进。
+//!
+//! 边界：core 不含路径与平台对象；io 不依赖 Tauri；Apple FFI 只存在于 io 的 `raw/apple.rs`。
+
+pub mod budget;
+pub mod cache;
+pub mod error;
+pub mod export;
+pub mod faults;
+pub mod preview;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use lumicraft_core::{
+    Domain, ImagingSnapshot, ParamKey, ParamSet, ParamValue, RenderPlan, RenderTarget, SourceKind,
+    execute,
+};
+use lumicraft_io::{
+    Limits, OutcomeJournal, RawAxes, ReadOnlyInput, SourceRef, Staged, TerminalState,
+    VerifiedBytes, exposure_plan, inspect, reopen_and_verify, reuse_session, snapshot_for,
+    to_srgb8, working_with_axes,
+};
+
+use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudget};
+use cache::{CacheStats, WorkCache};
+use error::ServiceError;
+use export::{CancelOutcome, ExportGate, ExportSpec, ExportStart, ExportTask, OutputFormat};
+use faults::{FaultInjector, FaultPoint};
+use preview::{
+    PreviewCompletion, PreviewDecision, PreviewFrame, PreviewGate, PreviewIdentity, PreviewTask,
+    ViewportSignature,
+};
+
+pub use budget::BudgetSnapshot as ResourceSnapshot;
+pub use cache::CacheStats as WorkCacheStats;
+pub use error::ServiceError as Error;
+pub use export::{CancelOutcome as ExportCancel, ExportStart as StartResult};
+pub use preview::PreviewEvent;
+
+/// 一个已打开、已核对不可变字节的会话。路径只用于导出前的重新核对。
+#[derive(Debug)]
+pub struct Session {
+    path: PathBuf,
+    source: SourceRef,
+    input: ReadOnlyInput,
+    limits: Limits,
+    /// 会话持有源字节的实际占用；换源或关闭时随 `Arc` 归还。
+    _source_lease: BudgetLease,
+}
+
+impl Session {
+    #[must_use]
+    pub const fn source(&self) -> &SourceRef {
+        &self.source
+    }
+
+    #[must_use]
+    pub const fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// 会话内预览复用已核对缓冲：不逐帧重读磁盘，也不接受换了内容的同路径文件。
+    ///
+    /// # Errors
+    ///
+    /// 缓冲身份与会话基准不符时返回 `identity/source_changed`。
+    pub fn verified(&self) -> Result<VerifiedBytes, ServiceError> {
+        Ok(reuse_session(&self.input, self.source.identity)?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenInfo {
+    pub source_id: String,
+    pub identity: String,
+    pub source_kind: SourceKind,
+    pub effective_size: (u32, u32),
+}
+
+#[derive(Debug, Default)]
+struct ServiceState {
+    session: Option<Arc<Session>>,
+    draft: ParamSet,
+    committed: Option<ImagingSnapshot>,
+    revision: u64,
+    view_generation: u64,
+    seq: u64,
+}
+
+#[derive(Debug)]
+pub struct EditorService {
+    budget: Arc<ResourceBudget>,
+    cache: Mutex<WorkCache>,
+    faults: FaultInjector,
+    state: Mutex<ServiceState>,
+    preview: Mutex<PreviewGate>,
+    export: Mutex<ExportGate>,
+}
+
+impl EditorService {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_config(BudgetConfig::default(), FaultInjector::none())
+    }
+
+    #[must_use]
+    pub fn with_config(config: BudgetConfig, faults: FaultInjector) -> Self {
+        let config = faults.budget_override.unwrap_or(config);
+        let budget = Arc::new(ResourceBudget::new(config));
+        let cache_bytes = config.max_work_bytes;
+        Self {
+            cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
+            budget,
+            faults,
+            state: Mutex::new(ServiceState::default()),
+            preview: Mutex::new(PreviewGate::new()),
+            export: Mutex::new(ExportGate::new()),
+        }
+    }
+
+    #[must_use]
+    pub const fn budget(&self) -> &Arc<ResourceBudget> {
+        &self.budget
+    }
+
+    /// 5.1：打开一张图。失败不改变当前会话，下一次打开仍可成功（V02）。
+    ///
+    /// # Errors
+    ///
+    /// 打开、身份、格式、方向或预算错误沿用 io 的分类。
+    pub fn open(&self, path: &Path) -> Result<OpenInfo, ServiceError> {
+        let input = ReadOnlyInput::open(path, self.budget.config().max_source_bytes)?;
+        let bytes = VerifiedBytes::establish(input.clone());
+        let limits = limits_from(self.budget.config());
+        let source = inspect(&bytes, &limits)?;
+        let source_lease = self.budget.try_acquire(
+            BudgetKind::Source,
+            u64::try_from(input.len()).unwrap_or(u64::MAX),
+        )?;
+        let session = Arc::new(Session {
+            path: path.to_path_buf(),
+            source,
+            input,
+            limits,
+            _source_lease: source_lease,
+        });
+        let info = OpenInfo {
+            source_id: session.source.log_label(),
+            identity: session.source.identity.as_hex(),
+            source_kind: session.source.source_kind(),
+            effective_size: session.source.effective_size,
+        };
+        let mut state = lock(&self.state)?;
+        state.session = Some(session);
+        state.draft = ParamSet::new();
+        state.committed = None;
+        state.revision = 0;
+        state.seq = 0;
+        state.view_generation += 1;
+        drop(state);
+        lock(&self.preview)?.reset();
+        lock(&self.cache)?.clear();
+        Ok(info)
+    }
+
+    #[must_use]
+    pub fn open_info(&self) -> Option<OpenInfo> {
+        let state = self.state.lock().ok()?;
+        let session = state.session.as_ref()?;
+        Some(OpenInfo {
+            source_id: session.source.log_label(),
+            identity: session.source.identity.as_hex(),
+            source_kind: session.source.source_kind(),
+            effective_size: session.source.effective_size,
+        })
+    }
+
+    /// 5.1：写草稿参数。表外 key、越界、非有限和 RAW 专用参数落到普通图都在这里被拒。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、未知 key、值不合法或不适用。
+    pub fn set_param(&self, key: &str, value: ParamValue) -> Result<(), ServiceError> {
+        let mut state = lock(&self.state)?;
+        let kind = state
+            .session
+            .as_ref()
+            .ok_or(ServiceError::NoSession)?
+            .source
+            .source_kind();
+        let spec = lumicraft_core::spec_for_str(key).ok_or_else(|| {
+            ServiceError::Plan(lumicraft_core::PlanError::UnknownParameter(key.to_string()))
+        })?;
+        spec.validate(&value, kind)
+            .map_err(|e| lumicraft_io::error::param_error(&e))?;
+        state
+            .draft
+            .insert(&spec.key, value, kind)
+            .map_err(|e| lumicraft_io::error::param_error(&e))?;
+        Ok(())
+    }
+
+    /// 5.1：把草稿固定成快照。导出只接受这里交出去的值。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话，或草稿与源类型不自洽。
+    pub fn commit(&self) -> Result<ImagingSnapshot, ServiceError> {
+        let mut state = lock(&self.state)?;
+        let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+        state.revision += 1;
+        let snapshot = snapshot_for(&session.source, state.draft.clone(), state.revision);
+        snapshot.validate_params()?;
+        state.committed = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    #[must_use]
+    pub fn committed(&self) -> Option<ImagingSnapshot> {
+        self.state.lock().ok()?.committed.clone()
+    }
+
+    pub fn bump_view_generation(&self) -> u64 {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        state.view_generation += 1;
+        let next = state.view_generation;
+        drop(state);
+        if let Ok(mut gate) = self.preview.lock() {
+            gate.bump_view_generation();
+        }
+        next
+    }
+
+    /// 5.2：登记一次预览请求。视口尺寸是物理像素，DPR 只作诊断，不进编辑快照。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话／快照、目标几何非法或与当前上下文不符。
+    pub fn request_preview(
+        &self,
+        seq: u64,
+        viewport: ViewportSignature,
+        target: RenderTarget,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let (session, snapshot, view) = {
+            let state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let snapshot = state.committed.clone().ok_or(ServiceError::NotCommitted)?;
+            (session, snapshot, state.view_generation)
+        };
+        let plan = RenderPlan::compile(&snapshot, target)?;
+        let identity = PreviewIdentity {
+            source_id: session.source.log_label(),
+            view_generation: view,
+            viewport,
+            edit_generation: snapshot.revision,
+        };
+        let mut gate = lock(&self.preview)?;
+        gate.observe(identity.clone());
+        gate.request(identity, seq, plan.plan_id, target)
+    }
+
+    /// 执行一张预览票。可由调用方放到后台线程；不持状态锁。
+    ///
+    /// # Errors
+    ///
+    /// 上下文已变、计划身份不符、解码／执行／预算失败。
+    pub fn execute_preview(&self, task: &PreviewTask) -> Result<PreviewFrame, ServiceError> {
+        let (session, snapshot) = {
+            let state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let snapshot = state.committed.clone().ok_or(ServiceError::NotCommitted)?;
+            (session, snapshot)
+        };
+        if snapshot.revision != task.identity.edit_generation
+            || session.source.log_label() != task.identity.source_id
+        {
+            return Err(ServiceError::Stale("preview_context"));
+        }
+        self.faults.pause(FaultPoint::BeforeExecute);
+        let bytes = session.verified()?;
+        let delivered = self.render(
+            &session.source,
+            &bytes,
+            &snapshot,
+            task.target,
+            &task.plan_id,
+        )?;
+        let pixels = to_srgb8(&delivered, lumicraft_io::AlphaHandling::Keep);
+        let frame_bytes = u64::try_from(pixels.rgba.len()).unwrap_or(u64::MAX);
+        // 预览帧与 IPC 拷贝分开记账（5.5）：这里各占一次执行期租约。
+        let _frame = self
+            .budget
+            .try_acquire(BudgetKind::PreviewFrame, frame_bytes)?;
+        let _ipc = self.budget.try_acquire(BudgetKind::IpcCopy, frame_bytes)?;
+        Ok(PreviewFrame {
+            token: task.token,
+            seq: task.seq,
+            identity: task.identity.clone(),
+            plan_id: task.plan_id.clone(),
+            pixels,
+        })
+    }
+
+    /// 把执行结果交回状态机。**只有当前在途票**能改变画布。
+    #[must_use]
+    pub fn complete_preview(
+        &self,
+        token: u64,
+        outcome: Result<PreviewFrame, ServiceError>,
+    ) -> PreviewCompletion {
+        match lock(&self.preview) {
+            Ok(mut gate) => gate.complete(token, outcome),
+            Err(_) => PreviewCompletion {
+                events: vec![preview::PreviewEvent::Discarded {
+                    token,
+                    reason: preview::RejectReason::UnknownToken,
+                }],
+            },
+        }
+    }
+
+    /// 5.3：提交一次单张导出。只接受当前已提交快照；第二项明确忙。
+    ///
+    /// # Errors
+    ///
+    /// 没有快照、传入的不是已提交值、目标格式不受支持或计划编译失败。
+    pub fn submit_export(&self, spec: ExportSpec) -> Result<ExportStart, ServiceError> {
+        let snapshot = self.committed().ok_or(ServiceError::NotCommitted)?;
+        if spec.snapshot != snapshot {
+            return Err(ServiceError::Stale("export_snapshot"));
+        }
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+        let mut gate = lock(&self.export)?;
+        match gate.submit(spec) {
+            ExportStart::Accepted(mut task) => {
+                task.plan_id.clone_from(&plan.plan_id);
+                gate.bind_plan(task.id, plan.plan_id);
+                Ok(ExportStart::Accepted(task))
+            }
+            ExportStart::Busy => Ok(ExportStart::Busy),
+        }
+    }
+
+    #[must_use]
+    pub fn export_busy(&self) -> bool {
+        self.export.lock().is_ok_and(|g| g.is_busy())
+    }
+
+    /// 取消句柄可以跨线程调用，不必等渲染线程释放服务锁。
+    #[must_use]
+    pub fn export_cancel_handle(&self) -> Option<(u64, Arc<std::sync::atomic::AtomicBool>)> {
+        let gate = self.export.lock().ok()?;
+        let task = gate.in_flight()?;
+        Some((task.id, Arc::clone(gate.cancel_flag())))
+    }
+
+    #[must_use]
+    pub fn cancel_export(&self, id: u64) -> CancelOutcome {
+        match self.export.lock() {
+            Ok(gate) => gate.cancel(id),
+            Err(_) => CancelOutcome::Unknown,
+        }
+    }
+
+    /// 在一次导出任务里执行：重验源 → 渲染 → 编码 → 原子发布。
+    ///
+    /// 草稿／视图／新快照在此之后怎么变都不影响这个任务：它消费的是入场时冻结的
+    /// [`ExportSpec`]，不是服务的当前状态。
+    ///
+    /// # Errors
+    ///
+    /// 来源变化、取消、预算、编码或发布失败。
+    pub fn run_export(&self, id: u64) -> Result<ExportResult, ServiceError> {
+        let task = {
+            let gate = lock(&self.export)?;
+            gate.in_flight()
+                .filter(|t| t.id == id)
+                .cloned()
+                .ok_or(ServiceError::Stale("export_task"))?
+        };
+        let result = self.export_inner(&task);
+        lock(&self.export)?.finish(id);
+        result
+    }
+
+    fn export_inner(&self, task: &ExportTask) -> Result<ExportResult, ServiceError> {
+        let session = {
+            let state = lock(&self.state)?;
+            Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?)
+        };
+        if task.spec.snapshot.source.as_hex() != session.source.identity.as_hex() {
+            return Err(ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Identity,
+                lumicraft_io::IoErrorCode::SourceChanged,
+            )));
+        }
+        self.faults.pause(FaultPoint::BeforeVerify);
+        self.require_not_cancelled(task)?;
+        // 执行前重开并核对：缓存命中也不能绕过这一步（V03）。
+        let verified = reopen_and_verify(
+            &session.path,
+            session.source.identity,
+            self.budget.config().max_source_bytes,
+        )?;
+        self.faults.pause(FaultPoint::BeforeExecute);
+        self.require_not_cancelled(task)?;
+        let delivered = self.render(
+            &session.source,
+            &verified,
+            &task.spec.snapshot,
+            RenderTarget::Full,
+            &task.plan_id,
+        )?;
+        let pixels = to_srgb8(&delivered, task.spec.format.alpha());
+        let encoded = match task.spec.format {
+            OutputFormat::Png => lumicraft_io::encode_png(&pixels)?,
+            OutputFormat::Jpeg => lumicraft_io::encode_jpeg(&pixels)?,
+        };
+        let _encode = self.budget.try_acquire(
+            BudgetKind::Encode,
+            u64::try_from(encoded.len()).unwrap_or(u64::MAX),
+        )?;
+        let _slot = self.budget.try_acquire(BudgetKind::ExportSlot, 1)?;
+        let faults = self.faults.file_fault();
+        let mut journal = OutcomeJournal::new();
+        let mut staged = Staged::stage(&task.spec.target, &format!("export{}", task.id))?;
+        if let Err(e) = staged.write(&encoded, &faults) {
+            let _ = journal.record(TerminalState::Failed("write"));
+            return Err(e.into());
+        }
+        self.faults.pause(FaultPoint::BeforePublish);
+        if self.cancelled(task) {
+            staged.cancel(&mut journal)?;
+            return Err(ServiceError::Cancelled("export"));
+        }
+        let written = staged.publish(&faults, &mut journal)?;
+        lock(&self.export)?.mark_published(task.id);
+        self.faults.pause(FaultPoint::AfterPublish);
+        Ok(ExportResult {
+            task_id: task.id,
+            plan_id: task.plan_id.clone(),
+            source_label: session.source.log_label(),
+            published: task.spec.target.clone(),
+            bytes: written,
+            terminal: TerminalState::Published,
+        })
+    }
+
+    fn require_not_cancelled(&self, task: &ExportTask) -> Result<(), ServiceError> {
+        if self.cancelled(task) {
+            Err(ServiceError::Cancelled("export"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn cancelled(&self, task: &ExportTask) -> bool {
+        let flag = match lock(&self.export) {
+            Ok(gate) => Arc::clone(gate.cancel_flag()),
+            Err(_) => return false,
+        };
+        let _ = task;
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 渲染入口：先编译计划，再从缓存取（或构建）工作图，最后按目标执行。
+    fn render(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        expected_plan: &str,
+    ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
+        let plan = RenderPlan::compile(snapshot, target)?;
+        if !expected_plan.is_empty() && plan.plan_id != expected_plan {
+            return Err(ServiceError::Stale("plan"));
+        }
+        let working = self.working_for(source, bytes, snapshot)?;
+        Ok(execute(&working, &target, self.budget.config().max_pixels)?)
+    }
+
+    fn working_for(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        snapshot: &ImagingSnapshot,
+    ) -> Result<Arc<lumicraft_core::WorkingImage>, ServiceError> {
+        let key = snapshot.imaging_id();
+        if let Some(hit) = lock(&self.cache)?.get(&key) {
+            return Ok(hit);
+        }
+        let needed =
+            ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
+        // 先做一次短期租约：预算不够时在分配之前就失败；缓存条目会另行长期持有。
+        drop(self.budget.try_acquire(BudgetKind::Work, needed)?);
+        let ev = snapshot.params.f32(&ParamKey::new(Domain::Exposure, "ev"));
+        let exposure = exposure_plan(source, ev)?;
+        let axes = RawAxes::from_snapshot(snapshot);
+        let image = working_with_axes(
+            source,
+            bytes,
+            &limits_from(self.budget.config()),
+            &exposure,
+            axes,
+        )?;
+        lock(&self.cache)?.insert(&key, image)
+    }
+
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache
+            .lock()
+            .map_or(CacheStats::default(), |c| c.stats())
+    }
+
+    #[must_use]
+    pub fn budget_snapshot(&self) -> BudgetSnapshot {
+        self.budget.snapshot()
+    }
+
+    /// 5.6：故意驱逐一个缓存键并重算，像素必须相同（V16）。
+    pub fn evict_work_cache(&self, key: &str) -> bool {
+        self.cache.lock().is_ok_and(|mut c| c.evict(key))
+    }
+
+    /// 5.6：切换源解释版本，用于验证快照身份与缓存随之失效。
+    #[must_use]
+    pub fn apply_version_override(&self) -> Option<String> {
+        let version = self.faults.version_override?;
+        let mut state = self.state.lock().ok()?;
+        let snapshot = state.committed.as_mut()?;
+        snapshot.versions.source_interpretation = version.to_string();
+        let id = snapshot.imaging_id();
+        drop(state);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+        Some(id)
+    }
+}
+
+/// 导出结果。只带稳定标识与路径，不带像素缓冲——全尺寸成片不走 IPC。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportResult {
+    pub task_id: u64,
+    pub plan_id: String,
+    pub source_label: String,
+    pub published: PathBuf,
+    pub bytes: u64,
+    pub terminal: TerminalState,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ServiceError> {
+    mutex.lock().map_err(|_| ServiceError::Fault("state_lock"))
+}
+
+fn limits_from(config: &BudgetConfig) -> Limits {
+    Limits {
+        max_source_bytes: config.max_source_bytes,
+        max_pixels: config.max_pixels,
+        max_dimension: 32_768,
+    }
+}
+
+impl Default for EditorService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::manual_let_else,
+        clippy::match_wildcard_for_single_variants,
+        clippy::trivially_copy_pass_by_ref
+    )]
+
+    use super::*;
+    use lumicraft_io::Faults;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    fn png_2x2(rgba: &[u8; 4]) -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.write_all(&2u32.to_be_bytes()).unwrap();
+        ihdr.write_all(&2u32.to_be_bytes()).unwrap();
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut raw = Vec::new();
+        for _ in 0..2 {
+            raw.push(0u8);
+            raw.extend_from_slice(rgba);
+            raw.extend_from_slice(rgba);
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (tag, body) in [
+            (&b"IHDR"[..], &ihdr[..]),
+            (&b"IDAT"[..], &compress(&raw)[..]),
+            (&b"IEND"[..], &[][..]),
+        ] {
+            let mut chunk = Vec::new();
+            chunk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            chunk.extend_from_slice(tag);
+            chunk.extend_from_slice(body);
+            let crc = crc32(tag, body);
+            chunk.extend_from_slice(&crc.to_be_bytes());
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    fn compress(raw: &[u8]) -> Vec<u8> {
+        use flate2::write::ZlibEncoder;
+        let mut e = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(raw).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn crc32(tag: &[u8], body: &[u8]) -> u32 {
+        let mut h = 0xFFFF_FFFFu32;
+        for b in tag.iter().chain(body.iter()) {
+            h ^= u32::from(*b);
+            for _ in 0..8 {
+                h = (h >> 1) ^ (0xEDB8_8320 & (h & 1).wrapping_neg());
+            }
+        }
+        !h
+    }
+
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn dir(tag: &str) -> PathBuf {
+        let n = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+        let p = std::env::temp_dir().join(format!(
+            "lumicraft-service-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn open_service(rgba: &[u8; 4]) -> (PathBuf, EditorService) {
+        let d = dir("open");
+        let path = d.join("source.png");
+        std::fs::write(&path, png_2x2(rgba)).unwrap();
+        let service = EditorService::new();
+        service.open(&path).unwrap();
+        (d, service)
+    }
+
+    fn viewport() -> ViewportSignature {
+        ViewportSignature {
+            width: 4,
+            height: 4,
+            dpr_milli: 2000,
+            pan_x: 0,
+            pan_y: 0,
+        }
+    }
+
+    fn first_frame(service: &EditorService, seq: u64) -> PreviewFrame {
+        let decision = service
+            .request_preview(
+                seq,
+                viewport(),
+                RenderTarget::Fit {
+                    width: 4,
+                    height: 4,
+                },
+            )
+            .unwrap();
+        let task = match decision {
+            PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
+        };
+        let frame = service.execute_preview(&task).unwrap();
+        let _ = service.complete_preview(task.token, Ok(frame.clone()));
+        frame
+    }
+
+    #[test]
+    fn open_preview_commit_export_closed_loop() {
+        let (d, service) = open_service(&[64, 96, 128, 255]);
+        service
+            .set_param("exposure.ev", ParamValue::F32(1.0))
+            .unwrap();
+        let snapshot = service.commit().unwrap();
+        let decision = service
+            .request_preview(
+                1,
+                viewport(),
+                RenderTarget::Fit {
+                    width: 4,
+                    height: 4,
+                },
+            )
+            .unwrap();
+        let PreviewDecision::Start(task) = decision else {
+            panic!("首个预览请求必须开跑")
+        };
+        let frame = service.execute_preview(&task).unwrap();
+        assert_eq!(
+            (frame.pixels.width, frame.pixels.height),
+            (2, 2),
+            "只缩不放"
+        );
+        let accepted = service.complete_preview(task.token, Ok(frame));
+        assert!(
+            accepted
+                .events
+                .iter()
+                .any(|e| matches!(e, PreviewEvent::FrameAccepted(_)))
+        );
+
+        let target = d.join("out.png");
+        let spec = ExportSpec {
+            snapshot,
+            format: OutputFormat::Png,
+            target: target.clone(),
+        };
+        let task = match service.submit_export(spec).unwrap() {
+            ExportStart::Accepted(t) => t,
+            _ => panic!("首个导出必须接纳"),
+        };
+        let result = service.run_export(task.id).unwrap();
+        assert_eq!(result.published, target);
+        assert_eq!(result.terminal, TerminalState::Published);
+        let reopened = image::open(&target).unwrap().to_rgba8();
+        assert_eq!((reopened.width(), reopened.height()), (2, 2));
+        let got = reopened.get_pixel(1, 1).0;
+        assert_eq!(got[3], 255, "PNG 保留 alpha");
+        assert!(got[0] > 64, "+1EV 必须真的变亮");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn export_freezes_committed_snapshot_and_rejects_second() {
+        let (d, service) = open_service(&[40, 60, 80, 255]);
+        let a = service.commit().unwrap();
+        let first = d.join("a.png");
+        let task = match service
+            .submit_export(ExportSpec {
+                snapshot: a.clone(),
+                format: OutputFormat::Png,
+                target: first.clone(),
+            })
+            .unwrap()
+        {
+            ExportStart::Accepted(t) => t,
+            _ => panic!(),
+        };
+        assert_eq!(
+            service.submit_export(ExportSpec {
+                snapshot: a.clone(),
+                format: OutputFormat::Png,
+                target: d.join("b.png"),
+            }),
+            Ok(ExportStart::Busy)
+        );
+        // 执行前改草稿并提交 B；在途任务仍只能用 A
+        service
+            .set_param("exposure.ev", ParamValue::F32(2.0))
+            .unwrap();
+        let b = service.commit().unwrap();
+        assert_ne!(a.imaging_id(), b.imaging_id());
+        service.run_export(task.id).unwrap();
+        let second = d.join("c.png");
+        let task_b = match service
+            .submit_export(ExportSpec {
+                snapshot: b,
+                format: OutputFormat::Png,
+                target: second.clone(),
+            })
+            .unwrap()
+        {
+            ExportStart::Accepted(t) => t,
+            _ => panic!(),
+        };
+        service.run_export(task_b.id).unwrap();
+        let a_bytes = std::fs::read(&first).unwrap();
+        let b_bytes = std::fs::read(&second).unwrap();
+        assert_ne!(a_bytes, b_bytes, "+2EV 的 B 必须与 A 不同");
+        let reopened = image::open(&first).unwrap().to_rgba8();
+        assert!(
+            reopened.get_pixel(0, 0).0[0] < 200,
+            "第一次导出的是 A 而非 B"
+        );
+        assert!(!d.join("b.png").exists(), "忙任务不该产出第二个成片");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn export_reverifies_source_before_execution() {
+        let (d, service) = open_service(&[30, 50, 70, 255]);
+        let snapshot = service.commit().unwrap();
+        let target = d.join("out.png");
+        let task = match service
+            .submit_export(ExportSpec {
+                snapshot,
+                format: OutputFormat::Png,
+                target: target.clone(),
+            })
+            .unwrap()
+        {
+            ExportStart::Accepted(t) => t,
+            _ => panic!(),
+        };
+        let source = d.join("source.png");
+        std::fs::write(&source, png_2x2(&[90, 90, 90, 255])).unwrap();
+        let err = service.run_export(task.id).unwrap_err();
+        assert_eq!(err.stable_code(), "io.identity.source_changed");
+        assert!(!target.exists(), "源变了不得发布成片");
+        assert!(!service.export_busy(), "失败后忙状态必须释放");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn cache_hit_eviction_and_version_override() {
+        let (_d, service) = open_service(&[11, 22, 33, 255]);
+        let snapshot = service.commit().unwrap();
+        let a = first_frame(&service, 1).pixels;
+        let b = first_frame(&service, 2);
+        assert_eq!(a, b.pixels, "驱逐与命中都不能改变像素");
+        assert!(service.cache_stats().hits >= 1);
+        assert!(service.evict_work_cache(&snapshot.imaging_id()));
+        let c = first_frame(&service, 3).pixels;
+        assert_eq!(a, c, "驱逐后重算必须像素等价");
+
+        let tight = EditorService::with_config(
+            BudgetConfig::default(),
+            FaultInjector::none().with_version_override("probe-2"),
+        );
+        let d2 = dir("version");
+        let source = d2.join("s.png");
+        std::fs::write(&source, png_2x2(&[10, 20, 30, 255])).unwrap();
+        tight.open(&source).unwrap();
+        let before = tight.commit().unwrap().imaging_id();
+        let after = tight.apply_version_override().unwrap();
+        assert_ne!(before, after, "源解释版本切换必须换快照身份");
+        std::fs::remove_dir_all(&d2).ok();
+    }
+
+    #[test]
+    fn stale_viewport_and_edit_generation_are_refused() {
+        let (_d, service) = open_service(&[70, 80, 90, 255]);
+        service.commit().unwrap();
+        let task = match service
+            .request_preview(
+                1,
+                viewport(),
+                RenderTarget::Fit {
+                    width: 4,
+                    height: 4,
+                },
+            )
+            .unwrap()
+        {
+            PreviewDecision::Start(t) => t,
+            _ => panic!(),
+        };
+        service.bump_view_generation();
+        let done = service.complete_preview(task.token, service.execute_preview(&task));
+        assert!(
+            done.events.iter().any(|e| matches!(
+                e,
+                PreviewEvent::Discarded {
+                    reason: preview::RejectReason::StaleView,
+                    ..
+                }
+            )),
+            "视图代次变化后旧帧不能上画布"
+        );
+        assert!(
+            matches!(
+                service.request_preview(
+                    2,
+                    viewport(),
+                    RenderTarget::Fit {
+                        width: 4,
+                        height: 4
+                    }
+                ),
+                Ok(PreviewDecision::Start(_))
+            ),
+            "新视图的下一帧仍可正常开跑"
+        );
+    }
+
+    #[test]
+    fn tight_budget_fails_before_allocation_then_recovers() {
+        let d = dir("budget");
+        let source = d.join("s.png");
+        std::fs::write(&source, png_2x2(&[5, 5, 5, 255])).unwrap();
+        let tight = BudgetConfig {
+            max_frame_bytes: 1,
+            ..BudgetConfig::default()
+        };
+        let service = EditorService::with_config(tight, FaultInjector::none());
+        service.open(&source).unwrap();
+        service.commit().unwrap();
+        let task = match service
+            .request_preview(
+                1,
+                viewport(),
+                RenderTarget::Fit {
+                    width: 4,
+                    height: 4,
+                },
+            )
+            .unwrap()
+        {
+            PreviewDecision::Start(t) => t,
+            _ => panic!(),
+        };
+        assert_eq!(
+            service.execute_preview(&task).unwrap_err(),
+            ServiceError::Budget("preview_frame")
+        );
+        assert_eq!(
+            service.budget_snapshot().preview_frame,
+            0,
+            "归还后不得留占用"
+        );
+        assert!(service.budget_snapshot().rejects > 0);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn file_faults_leave_no_output_and_next_task_succeeds() {
+        for fault in [
+            Faults::BeforeWrite,
+            Faults::DuringWrite,
+            Faults::OnSync,
+            Faults::BeforeLink,
+        ] {
+            let d = dir("fault");
+            let source = d.join("s.png");
+            std::fs::write(&source, png_2x2(&[20, 40, 60, 255])).unwrap();
+            let service = EditorService::with_config(
+                BudgetConfig::default(),
+                FaultInjector::none().with_file_fault(fault),
+            );
+            service.open(&source).unwrap();
+            let snapshot = service.commit().unwrap();
+            let target = d.join("out.png");
+            let task = match service
+                .submit_export(ExportSpec {
+                    snapshot,
+                    format: OutputFormat::Png,
+                    target: target.clone(),
+                })
+                .unwrap()
+            {
+                ExportStart::Accepted(t) => t,
+                _ => panic!(),
+            };
+            assert!(service.run_export(task.id).is_err(), "{fault:?} 必须失败");
+            assert!(!target.exists(), "{fault:?} 留下了成片名");
+            assert!(!service.export_busy());
+            let leftovers: Vec<_> = std::fs::read_dir(&d)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".lumicraft-"))
+                .collect();
+            assert!(leftovers.is_empty(), "{fault:?} 留下了临时文件");
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    #[test]
+    fn cancel_before_publish_removes_temp_and_late_cancel_is_too_late() {
+        let (d, _ignored) = open_service(&[60, 70, 80, 255]);
+        let source = d.join("source.png");
+        let delayed = Arc::new(EditorService::with_config(
+            BudgetConfig::default(),
+            FaultInjector::none().with_delay(FaultPoint::BeforePublish, Duration::from_millis(200)),
+        ));
+        delayed.open(&source).unwrap();
+        let snapshot = delayed.commit().unwrap();
+        let target = d.join("cancelled.png");
+        let task = match delayed
+            .submit_export(ExportSpec {
+                snapshot,
+                format: OutputFormat::Png,
+                target: target.clone(),
+            })
+            .unwrap()
+        {
+            ExportStart::Accepted(t) => t,
+            _ => panic!(),
+        };
+        let worker = {
+            let service = Arc::clone(&delayed);
+            let id = task.id;
+            std::thread::spawn(move || service.run_export(id))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!worker.is_finished(), "注入的发布前延迟应仍在等待");
+        assert_eq!(delayed.cancel_export(task.id), CancelOutcome::Pending);
+        let result = worker.join().unwrap();
+        assert_eq!(result, Err(ServiceError::Cancelled("export")));
+        assert!(!target.exists(), "截止点之前取消不得留下成片");
+        assert!(!delayed.export_busy(), "失败／取消后忙状态必须释放");
+
+        // 发布成功后迟到取消
+        let normal = EditorService::new();
+        normal.open(&source).unwrap();
+        let snapshot = normal.commit().unwrap();
+        let target2 = d.join("published.png");
+        let t2 = match normal
+            .submit_export(ExportSpec {
+                snapshot,
+                format: OutputFormat::Png,
+                target: target2.clone(),
+            })
+            .unwrap()
+        {
+            ExportStart::Accepted(t) => t,
+            _ => panic!(),
+        };
+        normal.run_export(t2.id).unwrap();
+        assert_eq!(normal.cancel_export(t2.id), CancelOutcome::TooLate);
+        assert!(target2.exists(), "迟到取消不得回滚成片");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn service_entry_does_not_depend_on_tauri_types() {
+        // 编译期事实：本 crate 的依赖只有 core 与 io（见 Cargo.toml）。
+        let service = EditorService::new();
+        assert!(!service.export_busy());
+        assert_eq!(service.open_info(), None);
+        assert_eq!(service.committed(), None);
+    }
+}

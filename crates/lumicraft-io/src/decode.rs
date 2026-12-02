@@ -450,9 +450,54 @@ pub fn exposure_plan(source: &SourceRef, ev: f32) -> Result<ExposurePlan, IoErro
     Ok(ExposurePlan::compile(source.source_kind(), ev))
 }
 
+/// RAW 的两轴归一化偏移，与 [`ExposurePlan`] 一起构成一次完整的工作图请求（任务 5.1）。
+///
+/// 曝光仍只由 [`ExposurePlan`] 决定在哪一层生效；这里只补上"显影时要同时交给后端"的
+/// 色温／色调。普通图源带着非零轴进来会被拒，不会被静默忽略。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RawAxes {
+    pub temperature_offset: f32,
+    pub tint_offset: f32,
+}
+
+impl RawAxes {
+    /// 从快照的已冻结参数取两轴。缺少键按默认零值读（键已由 `ParamSet` 校验）。
+    #[must_use]
+    pub fn from_snapshot(snapshot: &lumicraft_core::ImagingSnapshot) -> Self {
+        use lumicraft_core::ParamKey;
+        Self {
+            temperature_offset: snapshot
+                .params
+                .f32(&ParamKey::new(lumicraft_core::Domain::Color, "temperature")),
+            tint_offset: snapshot
+                .params
+                .f32(&ParamKey::new(lumicraft_core::Domain::Color, "tint")),
+        }
+    }
+
+    fn validated(self, source_kind: lumicraft_core::SourceKind) -> Result<Self, IoError> {
+        let settings = RawSettings {
+            exposure_ev: 0.0,
+            temperature_offset: self.temperature_offset,
+            tint_offset: self.tint_offset,
+        };
+        settings.validate()?;
+        if source_kind == lumicraft_core::SourceKind::Ordinary
+            && (self.temperature_offset != 0.0 || self.tint_offset != 0.0)
+        {
+            return Err(IoError::with_note(
+                Stage::Param,
+                IoErrorCode::UnsupportedForSource,
+                "普通图不接受 RAW 白平衡偏移",
+            ));
+        }
+        Ok(self)
+    }
+}
+
 /// 用同一份计划把工作像素取出来（任务 3.5 的执行侧）。
 ///
-/// 普通图 = 规范化 + **一次**线性增益；RAW = 把 EV 交显影后端，工作图上不再叠同一增益 op。
+/// 普通图 = 规范化 + **一次**线性增益；RAW = 把 EV 与两轴交显影后端，工作图上不再叠同一增益 op。
 /// 两条分支都过 [`ExposurePlan::audit_chain`]：漏调与双调在这里就会失败，
 /// 而不是留到肉眼比较"好像变亮了"。
 ///
@@ -465,6 +510,25 @@ pub fn working_with_exposure(
     limits: &Limits,
     plan: &ExposurePlan,
 ) -> Result<WorkingImage, IoError> {
+    working_with_axes(source, bytes, limits, plan, RawAxes::default())
+}
+
+/// [`working_with_exposure`] 的完整参数版：RAW 两轴在同一次显影里生效（5.1、V09）。
+///
+/// 这里不是第二条曝光分流：曝光在哪一层生效仍由唯一的 [`ExposurePlan`] 决定，
+/// 本函数只是把**已经由计划指定的**显影旋钮连同两轴一起交给后端，避免为了加白平衡
+/// 再显影一次（那会造成双调）。
+///
+/// # Errors
+///
+/// 两轴非有限／越界、普通图带 RAW 轴、计划与源不符、显影或审计失败。
+pub fn working_with_axes(
+    source: &SourceRef,
+    bytes: &VerifiedBytes,
+    limits: &Limits,
+    plan: &ExposurePlan,
+    axes: RawAxes,
+) -> Result<WorkingImage, IoError> {
     if plan.source != source.source_kind() {
         return Err(IoError::with_note(
             Stage::Param,
@@ -472,6 +536,7 @@ pub fn working_with_exposure(
             "计划的源类型与当前源不符",
         ));
     }
+    let axes = axes.validated(plan.source)?;
     ExposurePlan::audit_chain(&[plan.step])
         .map_err(|e| IoError::with_note(Stage::Param, IoErrorCode::InvalidValue, e.note()))?;
     plan.audit(plan.ev)
@@ -492,8 +557,8 @@ pub fn working_with_exposure(
                 limits,
                 RawSettings {
                     exposure_ev: plan.develop_exposure().unwrap_or(0.0),
-                    temperature_offset: 0.0,
-                    tint_offset: 0.0,
+                    temperature_offset: axes.temperature_offset,
+                    tint_offset: axes.tint_offset,
                 },
             )
         }

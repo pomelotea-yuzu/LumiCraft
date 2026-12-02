@@ -25,8 +25,8 @@ pub use declarations::{
     validate_icc,
 };
 pub use decode::{
-    CODEC_POLICY_VERSION, Limits, SOURCE_INTERPRETATION_VERSION, exposure_plan, inspect, normalize,
-    normalize_with, snapshot_for, working_with_exposure,
+    CODEC_POLICY_VERSION, Limits, RawAxes, SOURCE_INTERPRETATION_VERSION, exposure_plan, inspect,
+    normalize, normalize_with, snapshot_for, working_with_axes, working_with_exposure,
 };
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
 pub use icc::RgbProfile;

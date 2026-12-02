@@ -1842,6 +1842,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumicraft-service"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "image",
+ "lumicraft-core",
+ "lumicraft-io",
+]
+
+[[package]]
 name = "markup5ever"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

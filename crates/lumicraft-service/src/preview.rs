@@ -1,0 +1,435 @@
+//! 预览状态机：每窗口一在途、一可替换待处理（任务 5.2、V15）。
+//!
+//! 帧接纳看五个维度：源身份、视图代次、视口签名、编辑代次、序号。任何一个不合就丢弃；
+//! 旧帧与旧错误只能被丢在门口，不能覆盖当前画面。停手时最后那个请求要么得到自己的帧，
+//! 要么得到一条明确失败——不允许停在"旧成功还在画布上"的状态。
+
+use lumicraft_core::RenderTarget;
+use lumicraft_io::Srgb8;
+
+use crate::error::ServiceError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportSignature {
+    /// 物理像素尺寸（DPR 已折算进宽高，原始 DPR 另记以便诊断）。
+    pub width: u32,
+    pub height: u32,
+    /// DPR ×1000，整数化避免浮点比较。
+    pub dpr_milli: u32,
+    pub pan_x: i32,
+    pub pan_y: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewIdentity {
+    pub source_id: String,
+    pub view_generation: u64,
+    pub viewport: ViewportSignature,
+    pub edit_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewTask {
+    pub token: u64,
+    pub seq: u64,
+    pub identity: PreviewIdentity,
+    pub plan_id: String,
+    pub target: RenderTarget,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewFrame {
+    pub token: u64,
+    pub seq: u64,
+    pub identity: PreviewIdentity,
+    pub plan_id: String,
+    pub pixels: Srgb8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    StaleSource,
+    StaleView,
+    StaleViewport,
+    StaleEdit,
+    StaleSequence,
+    UnknownToken,
+    Superseded,
+    MismatchedFrame,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewDecision {
+    /// 现在可以开跑。
+    Start(PreviewTask),
+    /// 已有在途任务，存入待处理槽（旧的待处理被替换，不无限增长）。
+    Queue(PreviewTask),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreviewEvent {
+    FrameAccepted(PreviewFrame),
+    Discarded {
+        token: u64,
+        reason: RejectReason,
+    },
+    Failed {
+        seq: u64,
+        code: String,
+    },
+    /// 在途结束后自动提升待处理槽；调用方接着跑这张票。
+    Next(PreviewTask),
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct PreviewCompletion {
+    pub events: Vec<PreviewEvent>,
+}
+
+#[derive(Debug, Default)]
+pub struct PreviewGate {
+    in_flight: Option<PreviewTask>,
+    pending: Option<PreviewTask>,
+    context: Option<PreviewIdentity>,
+    latest_seq: u64,
+    accepted_seq: u64,
+    next_token: u64,
+    last_error: Option<(u64, String)>,
+}
+
+impl PreviewGate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 打开新源时清掉旧帧栅栏与待处理槽。在途任务不在这里取消：它完成后会因身份不合被丢弃。
+    pub fn reset(&mut self) {
+        self.context = None;
+        self.latest_seq = 0;
+        self.accepted_seq = 0;
+        self.pending = None;
+        self.last_error = None;
+    }
+
+    /// 同步当前视图／编辑代次。所有后续请求都必须与这个上下文一致。
+    pub fn observe(&mut self, context: PreviewIdentity) {
+        self.context = Some(context);
+    }
+
+    /// 换视图（分屏、布局切换等）时推进代次，使在途帧立刻过期。
+    pub fn bump_view_generation(&mut self) {
+        if let Some(context) = self.context.as_mut() {
+            context.view_generation += 1;
+        }
+    }
+
+    /// 登记最新请求序号。序号只许前进，避免乱序返回时把旧请求当最新。
+    pub fn observe_seq(&mut self, seq: u64) {
+        self.latest_seq = self.latest_seq.max(seq);
+    }
+
+    #[must_use]
+    pub const fn in_flight(&self) -> Option<&PreviewTask> {
+        self.in_flight.as_ref()
+    }
+
+    #[must_use]
+    pub const fn pending(&self) -> Option<&PreviewTask> {
+        self.pending.as_ref()
+    }
+
+    #[must_use]
+    pub const fn last_error(&self) -> Option<&(u64, String)> {
+        self.last_error.as_ref()
+    }
+
+    /// 接受一个请求。结果与当前上下文不符时报错，不进入队列。
+    ///
+    /// # Errors
+    ///
+    /// 源／视图／视口／编辑代次或序号落后于当前上下文。
+    pub fn request(
+        &mut self,
+        identity: PreviewIdentity,
+        seq: u64,
+        plan_id: String,
+        target: RenderTarget,
+    ) -> Result<PreviewDecision, ServiceError> {
+        match self.context.as_ref() {
+            None => return Err(ServiceError::Stale("source")),
+            Some(current) if current != &identity => {
+                let reason = if current.source_id != identity.source_id {
+                    "source"
+                } else if current.view_generation != identity.view_generation {
+                    "view"
+                } else if current.viewport != identity.viewport {
+                    "viewport"
+                } else {
+                    "edit"
+                };
+                return Err(ServiceError::Stale(reason));
+            }
+            Some(_) => {}
+        }
+        if seq <= self.latest_seq {
+            return Err(ServiceError::Stale("seq"));
+        }
+        self.observe_seq(seq);
+        self.next_token += 1;
+        let task = PreviewTask {
+            token: self.next_token,
+            seq,
+            identity,
+            plan_id,
+            target,
+        };
+        if self.in_flight.is_none() {
+            self.in_flight = Some(task.clone());
+            Ok(PreviewDecision::Start(task))
+        } else {
+            self.pending = Some(task.clone());
+            Ok(PreviewDecision::Queue(task))
+        }
+    }
+
+    /// 交付一次执行结果。无论成功失败，只有当前在途票有权改变画布。
+    #[must_use]
+    pub fn complete(
+        &mut self,
+        token: u64,
+        outcome: Result<PreviewFrame, ServiceError>,
+    ) -> PreviewCompletion {
+        let Some(running) = self.in_flight.take() else {
+            return PreviewCompletion {
+                events: vec![PreviewEvent::Discarded {
+                    token,
+                    reason: RejectReason::UnknownToken,
+                }],
+            };
+        };
+        if running.token != token {
+            // 不是当前在途票：放回原位，旧结果不得顶掉它。
+            self.in_flight = Some(running);
+            return PreviewCompletion {
+                events: vec![PreviewEvent::Discarded {
+                    token,
+                    reason: RejectReason::Superseded,
+                }],
+            };
+        }
+        let mut events = Vec::new();
+        let stale_reason = self.stale_reason(&running);
+        match (stale_reason, outcome) {
+            (Some(reason), _) => events.push(PreviewEvent::Discarded { token, reason }),
+            (None, Err(error)) => {
+                let code = error.stable_code();
+                self.last_error = Some((running.seq, code.clone()));
+                if running.seq >= self.latest_seq {
+                    events.push(PreviewEvent::Failed {
+                        seq: running.seq,
+                        code,
+                    });
+                } else {
+                    events.push(PreviewEvent::Discarded {
+                        token,
+                        reason: RejectReason::StaleSequence,
+                    });
+                }
+            }
+            (None, Ok(frame)) => {
+                let matches = frame.token == token
+                    && frame.seq == running.seq
+                    && frame.identity == running.identity
+                    && frame.plan_id == running.plan_id;
+                let in_order = frame.seq > self.accepted_seq && frame.seq <= self.latest_seq;
+                if matches && in_order {
+                    self.accepted_seq = frame.seq;
+                    self.last_error = None;
+                    events.push(PreviewEvent::FrameAccepted(frame));
+                } else {
+                    events.push(PreviewEvent::Discarded {
+                        token,
+                        reason: if in_order {
+                            RejectReason::MismatchedFrame
+                        } else {
+                            RejectReason::StaleSequence
+                        },
+                    });
+                }
+            }
+        }
+        if let Some(next) = self.pending.take() {
+            self.in_flight = Some(next.clone());
+            events.push(PreviewEvent::Next(next));
+        }
+        PreviewCompletion { events }
+    }
+
+    fn stale_reason(&self, task: &PreviewTask) -> Option<RejectReason> {
+        let Some(current) = self.context.as_ref() else {
+            return Some(RejectReason::StaleSource);
+        };
+        if current.source_id != task.identity.source_id {
+            Some(RejectReason::StaleSource)
+        } else if current.view_generation != task.identity.view_generation {
+            Some(RejectReason::StaleView)
+        } else if current.viewport != task.identity.viewport {
+            Some(RejectReason::StaleViewport)
+        } else if current.edit_generation != task.identity.edit_generation {
+            Some(RejectReason::StaleEdit)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::manual_let_else)]
+
+    use super::*;
+
+    fn viewport(w: u32) -> ViewportSignature {
+        ViewportSignature {
+            width: w,
+            height: 100,
+            dpr_milli: 2000,
+            pan_x: 0,
+            pan_y: 0,
+        }
+    }
+
+    fn context(view: u64, width: u32, edit: u64) -> PreviewIdentity {
+        PreviewIdentity {
+            source_id: "sha256:abc#png".to_string(),
+            view_generation: view,
+            viewport: viewport(width),
+            edit_generation: edit,
+        }
+    }
+
+    fn frame(task: &PreviewTask) -> PreviewFrame {
+        PreviewFrame {
+            token: task.token,
+            seq: task.seq,
+            identity: task.identity.clone(),
+            plan_id: task.plan_id.clone(),
+            pixels: Srgb8 {
+                width: 2,
+                height: 2,
+                rgba: vec![0; 16],
+                opaque: true,
+            },
+        }
+    }
+
+    #[test]
+    fn one_in_flight_one_replacable_pending() {
+        let mut gate = PreviewGate::new();
+        gate.reset();
+        gate.observe(context(1, 100, 1));
+        let a = match gate.request(context(1, 100, 1), 1, "pa".into(), RenderTarget::Full) {
+            Ok(PreviewDecision::Start(t)) => t,
+            _ => panic!("首个请求必须开跑"),
+        };
+        let b = match gate.request(context(1, 100, 1), 2, "pb".into(), RenderTarget::Full) {
+            Ok(PreviewDecision::Queue(t)) => t,
+            _ => panic!("第二个请求进待处理槽"),
+        };
+        let c = match gate.request(context(1, 100, 1), 3, "pc".into(), RenderTarget::Full) {
+            Ok(PreviewDecision::Queue(t)) => t,
+            _ => panic!("第三个请求替换待处理槽"),
+        };
+        assert_eq!(gate.pending().map(|t| t.seq), Some(3));
+        assert_ne!(b.token, c.token);
+        let done = gate.complete(a.token, Ok(frame(&a)));
+        assert_eq!(
+            done.events,
+            vec![
+                PreviewEvent::FrameAccepted(frame(&a)),
+                PreviewEvent::Next(c.clone()),
+            ]
+        );
+        assert_eq!(gate.in_flight().map(|t| t.seq), Some(3));
+    }
+
+    #[test]
+    fn stale_frames_and_errors_never_overwrite_the_canvas() {
+        let mut gate = PreviewGate::new();
+        gate.reset();
+        gate.observe(context(1, 100, 1));
+        let old = match gate.request(context(1, 100, 1), 1, "p".into(), RenderTarget::Full) {
+            Ok(PreviewDecision::Start(t)) => t,
+            _ => panic!(),
+        };
+        // 视口变了：同一个 token 的旧帧必须被丢掉，而且不能提升待处理槽
+        gate.observe(context(1, 200, 1));
+        let done = gate.complete(old.token, Ok(frame(&old)));
+        assert_eq!(
+            done.events,
+            vec![PreviewEvent::Discarded {
+                token: old.token,
+                reason: RejectReason::StaleViewport
+            }]
+        );
+        assert!(gate.in_flight().is_none());
+        assert!(gate.last_error().is_none());
+
+        let last = match gate.request(context(1, 200, 1), 2, "p2".into(), RenderTarget::Full) {
+            Ok(PreviewDecision::Start(t)) => t,
+            _ => panic!(),
+        };
+        let done = gate.complete(last.token, Err(ServiceError::Budget("preview_frame")));
+        assert_eq!(
+            done.events,
+            vec![PreviewEvent::Failed {
+                seq: 2,
+                code: "service.budget.preview_frame".to_string()
+            }]
+        );
+        assert_eq!(gate.last_error().map(|(seq, _)| *seq), Some(2));
+        // 恢复：下一次请求仍可开跑
+        assert!(matches!(
+            gate.request(context(1, 200, 1), 3, "p3".into(), RenderTarget::Full),
+            Ok(PreviewDecision::Start(_))
+        ));
+    }
+
+    #[test]
+    fn old_token_cannot_displace_the_running_task() {
+        let mut gate = PreviewGate::new();
+        gate.reset();
+        gate.observe(context(1, 100, 1));
+        let t = match gate.request(context(1, 100, 1), 1, "p".into(), RenderTarget::Full) {
+            Ok(PreviewDecision::Start(t)) => t,
+            _ => panic!(),
+        };
+        let done = gate.complete(t.token.wrapping_sub(1), Ok(frame(&t)));
+        assert_eq!(
+            done.events,
+            vec![PreviewEvent::Discarded {
+                token: t.token.wrapping_sub(1),
+                reason: RejectReason::Superseded
+            }]
+        );
+        assert_eq!(gate.in_flight().map(|x| x.token), Some(t.token));
+    }
+
+    #[test]
+    fn newer_intermediate_frame_is_accepted_within_latest_request() {
+        let mut gate = PreviewGate::new();
+        gate.reset();
+        gate.observe(context(1, 100, 1));
+        let t = match gate.request(context(1, 100, 1), 1, "p".into(), RenderTarget::Full) {
+            Ok(PreviewDecision::Start(t)) => t,
+            _ => panic!(),
+        };
+        gate.observe_seq(3); // 期间又来了 seq=2、3
+        let done = gate.complete(t.token, Ok(frame(&t)));
+        assert!(matches!(
+            done.events.as_slice(),
+            [PreviewEvent::FrameAccepted(_)]
+        ));
+    }
+}

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/lumicraft-core",
   "crates/lumicraft-io",
+  "crates/lumicraft-service",
   "crates/lumicraft-cli",
   "apps/desktop/src-tauri",
 ]

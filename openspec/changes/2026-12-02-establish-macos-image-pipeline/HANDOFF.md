@@ -8,18 +8,18 @@
 RAW 后端已定案（**D18**＝方案 B）；**3.1–3.4 已在真样片上跑通并落地**，见
 [09](implementation/09-raw-adapter.md)、[10](implementation/10-raw-reference.md)、
 [11](implementation/11-param-spec.md)、[12](implementation/12-raw-mapping.md)、
-[13](implementation/13-exposure-split.md)。**第 3、4 节全部完成**（14–16 是第 4 节的证据）。
+[13](implementation/13-exposure-split.md)。**第 3、4 节全部完成**（14–16 是第 4 节的证据）；**第 5 节也已完成**（17 是证据）。
 
 ## 2. 提交与门禁状态
 
 | 项 | 值 |
 | --- | --- |
 | 提交 | `9dfe6ea chore(c03): 完成第 1 节基线、夹具与平台选型`<br>`469b5f6 feat(io): 建立只读输入、方向映射与 ICC 规范化链`<br>`d4ec44e docs(c03): 修正平台接入结论并加 RAW 后端交接` |
-| 工作树 | 3.1–4.6 已提交（`154f71f`→`b6db90a` 共 15 个 commit）；本节文档随最后一个 commit |
+| 工作树 | 1–5 节实现均已本地提交（第 5 节见 git log）；未推送 |
 | 门禁 | `./scripts/check.sh` 全绿（fmt／clippy `-D warnings`／test／洁净度） |
-| 测试 | **166 通过、0 失败、21 ignored**（夹具 2 + RAW 判据 3 + RAW e2e 9 + RAW 对照 6 + 闭环 1；全都要本机样片、扫描产物或夹具） |
-| 任务勾选 | [tasks.md](tasks.md)：23 项已勾（1.1–1.6、2.1–2.6、3.1–3.5、4.1–4.6），16 项待办（5.1–7.7） |
-| 是否推送 | **未推送**（AGENTS.md：未经指示不 push；要推需同时推 gitee 与 origin） |
+| 测试 | **191 通过、0 失败、21 ignored**（第 5 节新增 24 条服务单测）（夹具 2 + RAW 判据 3 + RAW e2e 9 + RAW 对照 6 + 闭环 1；全都要本机样片、扫描产物或夹具） |
+| 任务勾选 | [tasks.md](tasks.md)：29 项已勾（1.1–5.6），10 项待办（6.1–7.7） |
+| 是否推送 | 1–4 节的提交已与 `origin/main`／`gitee/main` 同步；第 5 节只做本地 commit，**未经指示不 push** |
 
 那 13 个 ignored 分三批：`tests/fixtures_e2e.rs` 读 `artifacts/c03-fixtures/`（夹具不入库）；
 `tests/raw_e2e.rs` 与 `raw/apple.rs` 的 3 条判据读登记过的真 NEF；
@@ -165,7 +165,8 @@ scripts/probes/                        原子发布、平台接入、浮点路�
    `image` 的 JPEG 编码器**不暴露取样与 ICC**，靠解析 SOF0 + 自拼 APP2 兜住，
    **换编码器要重跑 15 §4 全部断言**；`"ICC_PROFILE\0"` 是 12 字节，段号在第 12、13 字节。
    有损门槛只能按**平坦区**判——硬边缘的 DCT 过冲实测 9 码值，放锚点时别混。
-9. 之后按 5.x → 6.x → 7.x 顺序；**7.x 才正式填 `verification.md` 的 22 项结论**，
+9. **第 5 节全部完成**（[17](implementation/17-service-and-scheduling.md)）：服务独立成 `lumicraft-service`，不依赖 Tauri；RAW 两轴经 `working_with_axes` 在同一次显影里生效，曝光分流仍只有 3.5 一处；缓存键用 `imaging_id`，不做计划输出缓存；预算分项 + 租约归还；注入默认关闭。预算是进程内计数，不是 RSS 保证。
+10. 之后按 6.x → 7.x 顺序；**7.x 才正式填 `verification.md` 的 22 项结论**，
    本节 e2e 通过不等于 V11–V13、V18–V20 已验收。
 
 ## 8. 红线提醒

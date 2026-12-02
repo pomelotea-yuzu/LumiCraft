@@ -1,0 +1,19 @@
+[package]
+name = "lumicraft-service"
+description = "LumiCraft 普通 Rust 服务：源会话、预览调度、导出调度与资源记账"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lumicraft-core = { path = "../lumicraft-core" }
+lumicraft-io = { path = "../lumicraft-io" }
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

@@ -1,0 +1,207 @@
+//! 源／工作图缓存（任务 5.4、V16）。
+//!
+//! 键只用 [`lumicraft_core::ImagingSnapshot::imaging_id`]：它已含源内容身份、源解释版本、
+//! RAW 映射版本、引擎版本和**全部已冻结参数**。换区域、尺寸、DPR 不会让工作图缓存失效
+//! （那些属于 `RenderTarget`，本来就不该进编辑身份）；计划输出缓存本切片**不做**，
+//! 因此不存在"按区域复用却忘了取样规则"的第二套键。
+//!
+//! 缓存命中不豁免导出的执行前重验：那条检查永远在缓存之前发生。
+
+use std::collections::{HashMap, VecDeque};
+use std::mem::size_of;
+use std::sync::Arc;
+
+use lumicraft_core::WorkingImage;
+
+use crate::budget::{BudgetKind, BudgetLease, ResourceBudget};
+use crate::error::ServiceError;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub inserts: u64,
+    /// 单项大到缓存上限也放不下而跳过的次数（不是质量退路，只是不缓存）。
+    pub skipped: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug)]
+struct CachedWork {
+    image: Arc<WorkingImage>,
+    /// 缓存持有的实际占用；驱逐或清空时随租约一起归还。
+    _lease: BudgetLease,
+    bytes: u64,
+}
+
+#[derive(Debug)]
+pub struct WorkCache {
+    entries: HashMap<String, CachedWork>,
+    lru: VecDeque<String>,
+    max_bytes: u64,
+    bytes: u64,
+    stats: CacheStats,
+    budget: Arc<ResourceBudget>,
+}
+
+impl WorkCache {
+    #[must_use]
+    pub fn new(budget: &Arc<ResourceBudget>, max_bytes: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+            max_bytes,
+            bytes: 0,
+            stats: CacheStats::default(),
+            budget: Arc::clone(budget),
+        }
+    }
+
+    /// 命中返回共享工作图。**只读**使用：`execute` 不修改输入，无需复制像素。
+    pub fn get(&mut self, key: &str) -> Option<Arc<WorkingImage>> {
+        let hit = self.entries.get(key).map(|e| Arc::clone(&e.image));
+        if hit.is_some() {
+            self.lru.retain(|k| k != key);
+            self.lru.push_back(key.to_string());
+            self.stats.hits += 1;
+        } else {
+            self.stats.misses += 1;
+        }
+        hit
+    }
+
+    /// 存入一份工作图。超过缓存上限时按 LRU 驱逐自己的条目；单项超限则只跳过缓存，
+    /// 不把工作图降精度或改成预览尺寸。
+    ///
+    /// # Errors
+    ///
+    /// 预算锁损坏或实际占用估算溢出。
+    pub fn insert(
+        &mut self,
+        key: &str,
+        image: WorkingImage,
+    ) -> Result<Arc<WorkingImage>, ServiceError> {
+        let bytes = u64::try_from(image.as_slice().len())
+            .map_err(|_| ServiceError::Budget("cache_overflow"))?
+            .saturating_mul(u64::try_from(size_of::<f32>()).unwrap_or(4));
+        if bytes > self.max_bytes {
+            self.stats.skipped += 1;
+            return Ok(Arc::new(image));
+        }
+        while self.bytes > self.max_bytes.saturating_sub(bytes) && !self.lru.is_empty() {
+            let victim = self
+                .lru
+                .pop_front()
+                .ok_or(ServiceError::Fault("cache_lru"))?;
+            self.drop_entry(&victim);
+            self.stats.evictions += 1;
+        }
+        let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
+        let shared = Arc::new(image);
+        self.entries.insert(
+            key.to_string(),
+            CachedWork {
+                image: Arc::clone(&shared),
+                _lease: lease,
+                bytes,
+            },
+        );
+        self.lru.retain(|k| k != key);
+        self.lru.push_back(key.to_string());
+        self.bytes += bytes;
+        self.stats.inserts += 1;
+        Ok(shared)
+    }
+
+    /// 主动驱逐一个键。返回是否确实移除了条目（V16 的"故意驱逐再算"入口）。
+    pub fn evict(&mut self, key: &str) -> bool {
+        if self.entries.contains_key(key) {
+            self.drop_entry(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[must_use]
+    pub const fn stats(&self) -> CacheStats {
+        self.stats
+    }
+
+    pub fn clear(&mut self) {
+        let keys: Vec<String> = self.entries.keys().cloned().collect();
+        for key in keys {
+            self.drop_entry(&key);
+        }
+        self.lru.clear();
+    }
+
+    fn drop_entry(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::budget::BudgetConfig;
+
+    fn image(v: f32) -> WorkingImage {
+        let mut img = WorkingImage::zeros(2, 2).unwrap();
+        for y in 0..2 {
+            for x in 0..2 {
+                img.set_pixel(x, y, [v, v, v, 1.0]);
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn keys_are_opaque_and_hits_do_not_reallocate() {
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig::default()));
+        let mut cache = WorkCache::new(&budget, 1024 * 1024);
+        assert!(cache.get("a").is_none());
+        assert_eq!(cache.stats().misses, 1);
+        let first = cache.insert("a", image(0.25)).unwrap();
+        let hit = cache.get("a").unwrap();
+        assert!(Arc::ptr_eq(&first, &hit), "命中不应复制工作图");
+        assert!(cache.get("b").is_none());
+        assert_eq!(cache.stats().hits, 1);
+        assert!(cache.get("a").is_some());
+        assert_eq!(budget.snapshot().work, 2 * 2 * 4 * 4);
+    }
+
+    #[test]
+    fn eviction_reclaims_bytes_and_keeps_pixels_available() {
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig::default()));
+        let per = 2 * 2 * 4 * 4;
+        let mut cache = WorkCache::new(&budget, per * 2);
+        cache.insert("a", image(0.1)).unwrap();
+        cache.insert("b", image(0.2)).unwrap();
+        assert_eq!(cache.stats().evictions, 0);
+        // 再插一条必须驱逐最久未用的 a
+        cache.insert("c", image(0.3)).unwrap();
+        assert_eq!(cache.stats().evictions, 1);
+        assert!(cache.get("a").is_none());
+        assert_eq!(cache.get("c").unwrap().pixel(0, 0).unwrap()[0], 0.3);
+        assert!(cache.evict("c"));
+        assert!(!cache.evict("c"));
+        assert_eq!(budget.snapshot().work, per, "驱逐后只留一条工作图");
+    }
+
+    #[test]
+    fn oversized_entry_is_skipped_not_degraded() {
+        let per = 2 * 2 * 4 * 4;
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig::default()));
+        let mut cache = WorkCache::new(&budget, per - 1);
+        let returned = cache.insert("huge", image(0.5)).unwrap();
+        assert_eq!(returned.pixel(0, 0).unwrap()[0], 0.5, "像素不能被降精度");
+        assert_eq!(cache.stats().skipped, 1);
+        assert!(cache.get("huge").is_none());
+    }
+}
