@@ -89,3 +89,31 @@ cargo build --release -p lumicraft-desktop-proto
 2. **触控板 100% 视图拖不动**：触控板 wheel 的 `deltaX/deltaY` 是小数，累加成浮点 `pan` 上送 Rust 的 `u32` 字段时反序列化失败、被前端 `catch` 吞掉；且 `pan.y` 上界误用 `width`。修法：`production.js` 中 `Math.round` 取整后累加，`y` 上界改用 `height`。
 
 修复后 `./scripts/check.sh` 全绿（**208 通过 / 0 失败 / 22 ignored**，含新增回归 1 条），强制重编 Release 把前端改动嵌入二进制。**V21/V22 仍需真人在 GUI 复跑**，这两项保持 `untested`，本记录只说明缺陷已修，不代替手测结论。
+
+## V21/V22 自动化复跑与发现的缓存预检缺陷（2026-12-02 夜）
+
+系统级 UI 自动化（`System Events`）在本机返回权限违例 -10004，无法代为点击 GUI。
+改为在桌面壳同一批生产命令的后端（`EditorService`）上做自动化复跑：
+`crates/lumicraft-service/examples/v21_v22_autotest.rs`，
+一条命令 `cargo run --release -p lumicraft-service --example v21_v22_autotest`。
+
+覆盖范围：真 NEF（`_DSC3505.NEF`，5568×3712）与普通图（320×192）各自走
+打开 → 改参 → 快照 → 适窗／100% 裁片 → 二进制帧 encode/decode → 状态机接纳 →
+PNG/JPEG 导出 → `image` 独立重开核对尺寸与 SHA-256；再做 5 次冷开（进程内新服务）、
+20 次暖请求（含重复命中与改参失效）、3 轮重叠（提交导出后改草稿并继续预览）、
+预算收紧拒绝与恢复。证据：`artifacts/c03-verification/v21-v22-autotest.jsonl`。
+
+**自动化跑出一个真缺陷**：`working_for` 的 Work 短期预检租约在缓存驱逐之前执行。
+RAW 工作图约 315 MiB，3 张即占满默认 1.1 GiB 上限；第 4 次改参时预检被自己缓存
+持有的租约挡住，报 `service.budget.work`，显影根本没开始。修法：给 `WorkCache`
+增加 `reserve(needed)`，在预检前按所需字节驱逐 LRU、立即归还租约；单测
+`reserve_frees_lease_before_budget_precheck` 锁住该行为。修复后 20 次暖请求全过
+（p50=46ms、p95=230ms，命中 15／失效 5／驱逐 2）。
+
+边界如实记录：自动化的 cold 是进程内新建服务实例（工作图缓存空），
+**不等于重启应用**，也不宣称清了系统磁盘缓存；时钟是 Rust `Instant`，
+不含 WebContent 绘制与屏幕呈现时间。因此这次自动化**不把 V21/V22 改判为 pass**：
+它补上了生产链路与性能基线的机器证据，但 V21 的"从桌面壳手选"和 V22 的
+Release GUI／内存采样仍需真人在原生对话框与 WebContent 上完成。
+
+修复后 `./scripts/check.sh` 全绿：**209 通过 / 0 失败 / 22 ignored**。

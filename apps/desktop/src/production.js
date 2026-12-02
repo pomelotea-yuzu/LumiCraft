@@ -15,6 +15,7 @@ const formatEl = document.getElementById("format");
 
 const state = {
   sourceId: null,
+  sourceLabel: null,
   viewGeneration: 0,
   editGeneration: 0,
   imagingId: null,
@@ -119,8 +120,9 @@ async function requestPreview() {
     state.lastFrameSeq = meta.seq;
     clearError();
     status(
-      `seq=${meta.seq} ${meta.width}×${meta.height} ${(meta.renderUs / 1000).toFixed(1)}ms ` +
-        `帧→绘制 ${(tDrawn - tBytes).toFixed(1)}ms 快照 ${state.imagingId?.slice(0, 12) ?? "-"}`,
+      `${state.sourceLabel ?? "?"} | seq=${meta.seq} 帧=${meta.width}×${meta.height} ` +
+        `${(meta.renderUs / 1000).toFixed(1)}ms 绘制=${(tDrawn - tBytes).toFixed(1)}ms ` +
+        `快照=${state.imagingId?.slice(0, 12) ?? "-"}`,
     );
     await recordFrontend("ipc", state.sourceId, seq, Math.round(tBytes - tSent), "bytes");
     await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
@@ -142,6 +144,21 @@ function markDirty() {
   document.getElementById("commit").textContent = "确认快照 *";
 }
 
+// 换图必须把整个编辑会话复位，不只是画布。后端 open() 已清空草稿／快照／
+// 序号，前端若不归零，滑块残留值会在下次 commit 被重新写进新图。
+function resetSessionUi() {
+  for (const el of [evEl, tempEl, tintEl]) {
+    el.value = "0";
+    document.getElementById(`${el.id}-out`).textContent = "0.00";
+  }
+  viewEl.value = "fit";
+  formatEl.value = "png";
+  diagEl.textContent = "";
+  state.taskId = null;
+  state.draftDirty = false;
+  document.getElementById("commit").textContent = "确认快照";
+}
+
 document.getElementById("open").addEventListener("click", async () => {
   try {
     const path = await invoke("plugin:dialog|open", {
@@ -159,8 +176,8 @@ document.getElementById("open").addEventListener("click", async () => {
     state.seq = 0;
     state.lastFrameSeq = 0;
     state.pan = { x: 0, y: 0 };
-    state.draftDirty = false;
-    document.getElementById("commit").textContent = "确认快照";
+    resetSessionUi();
+    state.sourceLabel = `${info.sourceKind} ${info.width}×${info.height}`;
     status(`${info.sourceKind} ${info.width}×${info.height} ${info.sourceId}`);
     clearError();
     const snap = await invoke("prod_commit");

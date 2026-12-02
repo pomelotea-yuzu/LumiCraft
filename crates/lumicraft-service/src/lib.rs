@@ -556,6 +556,9 @@ impl EditorService {
         self.trace.emit("cache", ctx, 0, "miss");
         let needed =
             ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
+        // 缓存条目自身持有 Work 租约：必须先按所需字节驱逐腾位，否则预检会被
+        // 自己的缓存挡住（真 RAW 约 315 MiB × 3 张即占满默认上限）。
+        let _ = lock(&self.cache)?.reserve(needed);
         // 先做一次短期租约：预算不够时在分配之前就失败；缓存条目会另行长期持有。
         drop(self.budget.try_acquire(BudgetKind::Work, needed)?);
         let ev = snapshot.params.f32(&ParamKey::new(Domain::Exposure, "ev"));

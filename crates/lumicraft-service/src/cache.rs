@@ -114,6 +114,26 @@ impl WorkCache {
         Ok(shared)
     }
 
+    /// 按所需字节先驱逐 LRU，给下一次显影的短期预检租约腾出预算额度。
+    ///
+    /// 调用方（服务 `working_for`）在 `try_acquire(Work, needed)` **之前**调它：
+    /// 缓存条目本身持有 Work 租约，若不先驱逐，预检会被自己缓存的占用挡住
+    /// （真 RAW 约 315 MiB × 3 张即可占满默认上限）。驱逐后额度立即归还。
+    /// 返回是否驱逐过条目；`needed` 大于缓存上限时尽力驱逐后仍可能预检失败，
+    /// 那是明确的预算拒绝，不是质量退路。
+    pub fn reserve(&mut self, needed: u64) -> bool {
+        let mut evicted = false;
+        while self.bytes > self.max_bytes.saturating_sub(needed) {
+            let Some(victim) = self.lru.pop_front() else {
+                break;
+            };
+            self.drop_entry(&victim);
+            self.stats.evictions += 1;
+            evicted = true;
+        }
+        evicted
+    }
+
     /// 主动驱逐一个键。返回是否确实移除了条目（V16 的"故意驱逐再算"入口）。
     pub fn evict(&mut self, key: &str) -> bool {
         if self.entries.contains_key(key) {
@@ -159,6 +179,34 @@ mod tests {
             }
         }
         img
+    }
+
+    #[test]
+    fn reserve_frees_lease_before_budget_precheck() {
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig {
+            max_work_bytes: 64,
+            ..BudgetConfig::default()
+        }));
+        let mut cache = WorkCache::new(&budget, 64);
+        // 单张 64 字节条目占满 Work 额度；插第二张会先驱逐旧的，额度仍满。
+        let _ = cache.insert("a", image(0.25)).unwrap();
+        let _ = cache.insert("b", image(0.5)).unwrap();
+        assert_eq!(budget.snapshot().work, 64);
+        assert!(
+            budget
+                .try_acquire(crate::budget::BudgetKind::Work, 32)
+                .is_err()
+        );
+
+        // 服务在预检前 reserve：驱逐现存条目，租约立即归还。
+        assert!(cache.reserve(32));
+        assert_eq!(budget.snapshot().work, 0);
+        assert!(
+            budget
+                .try_acquire(crate::budget::BudgetKind::Work, 32)
+                .is_ok()
+        );
+        assert_eq!(cache.stats().evictions, 2);
     }
 
     #[test]
