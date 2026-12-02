@@ -58,6 +58,9 @@ pub enum IoErrorCode {
     InvalidRegion,
     DimensionOverflow,
     InvalidValue,
+    OutOfRange,
+    UnknownKey,
+    UnsupportedForSource,
     MemoryBudget,
     TaskBusy,
     Cancelled,
@@ -85,6 +88,9 @@ impl IoErrorCode {
             Self::InvalidRegion => "invalid_region",
             Self::DimensionOverflow => "dimension_overflow",
             Self::InvalidValue => "invalid_value",
+            Self::OutOfRange => "out_of_range",
+            Self::UnknownKey => "unknown_key",
+            Self::UnsupportedForSource => "unsupported_for_source",
             Self::MemoryBudget => "memory_budget",
             Self::TaskBusy => "task_busy",
             Self::Cancelled => "cancelled",
@@ -153,6 +159,24 @@ impl fmt::Display for IoError {
 
 impl std::error::Error for IoError {}
 
+/// 把核心层的参数校验失败翻译成对外的 `param` 阶段稳定码。
+///
+/// 五类内部原因收敛到选型 §7 的四个对外码：类型不符与非有限值同属"值不合法"，
+/// 细分留在 core 供诊断，不额外扩张对外契约。
+#[must_use]
+pub fn param_error(err: &lumicraft_core::ParamError) -> IoError {
+    let code = match err {
+        lumicraft_core::ParamError::UnknownKey(_) => IoErrorCode::UnknownKey,
+        lumicraft_core::ParamError::TypeMismatch { .. }
+        | lumicraft_core::ParamError::NotFinite { .. } => IoErrorCode::InvalidValue,
+        lumicraft_core::ParamError::OutOfRange { .. } => IoErrorCode::OutOfRange,
+        lumicraft_core::ParamError::UnsupportedForSource { .. } => {
+            IoErrorCode::UnsupportedForSource
+        }
+    };
+    IoError::new(Stage::Param, code)
+}
+
 /// 把 `std::io::ErrorKind` 映射到打开阶段的稳定分类。
 #[must_use]
 pub fn classify_open_error(kind: std::io::ErrorKind) -> IoError {
@@ -179,6 +203,55 @@ mod tests {
         let text = e.to_string();
         assert_eq!(text, "io.open.permission (read-only volume)");
         assert!(!text.contains('/'), "展示文本不应出现路径: {text}");
+    }
+
+    #[test]
+    fn param_codes_cover_the_frozen_table() {
+        // 选型 §7 的 param 行只有这四个码，多一个少一个都是契约变化
+        for (err, want) in [
+            (
+                lumicraft_core::ParamError::UnknownKey("x.y".into()),
+                IoErrorCode::UnknownKey,
+            ),
+            (
+                lumicraft_core::ParamError::TypeMismatch {
+                    key: "exposure.ev".into(),
+                    expected: lumicraft_core::ParamType::F32,
+                },
+                IoErrorCode::InvalidValue,
+            ),
+            (
+                lumicraft_core::ParamError::NotFinite {
+                    key: "exposure.ev".into(),
+                },
+                IoErrorCode::InvalidValue,
+            ),
+            (
+                lumicraft_core::ParamError::OutOfRange {
+                    key: "exposure.ev".into(),
+                    value: 9.0,
+                    min: -5.0,
+                    max: 5.0,
+                },
+                IoErrorCode::OutOfRange,
+            ),
+            (
+                lumicraft_core::ParamError::UnsupportedForSource {
+                    key: "color.tint".into(),
+                    source: lumicraft_core::SourceKind::Ordinary,
+                },
+                IoErrorCode::UnsupportedForSource,
+            ),
+        ] {
+            let mapped = param_error(&err);
+            assert_eq!(mapped.stage(), Stage::Param);
+            assert_eq!(mapped.code(), want);
+            assert!(mapped.to_string().starts_with("io.param."));
+            assert!(
+                !mapped.to_string().contains("9.0"),
+                "对外文本不得带用户数据"
+            );
+        }
     }
 
     #[test]

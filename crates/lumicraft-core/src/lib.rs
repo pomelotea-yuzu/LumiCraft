@@ -16,7 +16,10 @@ pub mod work;
 pub use backend::{Backend, EngineError, Frame};
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
 pub use op::{BlendMode, EdgeMode, HslRange, Op};
-pub use param::{Domain, ParamKey, ParamSet, ParamSpec, ParamType, ParamValue};
+pub use param::{
+    Applicability, C03_KEYS, Domain, ParamError, ParamKey, ParamSet, ParamSpec, ParamType,
+    ParamUnit, ParamValue, SourceKind, c03_specs, spec_for, spec_for_str,
+};
 pub use pipeline::{Effect, Pipeline, RenderCtx};
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 

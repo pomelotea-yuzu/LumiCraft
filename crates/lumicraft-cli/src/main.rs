@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use lumicraft_core::{
     Backend, Domain, ENGINE_VERSION, ParamKey, ParamSet, ParamValue, Pipeline, RenderCtx,
-    backend::cpu::CpuBackend, pipeline::ExposureEffect,
+    SourceKind, backend::cpu::CpuBackend, pipeline::ExposureEffect,
 };
 
 fn main() -> ExitCode {
@@ -23,9 +23,13 @@ fn main() -> ExitCode {
 
 /// 跑一遍"参数 → op 列表 → CPU 后端"链路，验证骨架闭环。
 fn plan() -> ExitCode {
-    let exposure = ParamKey::new(Domain::Exposure, "exposure");
+    // CLI 也只能经校验入口写参数：与桌面共用同一套规格，不开第二道门
+    let exposure = ParamKey::new(Domain::Exposure, "ev");
     let mut params = ParamSet::new();
-    params.set(&exposure, ParamValue::F32(1.5));
+    if let Err(err) = params.insert(&exposure, ParamValue::F32(1.5), SourceKind::Ordinary) {
+        eprintln!("param rejected: {err}");
+        return ExitCode::FAILURE;
+    }
 
     let ctx = RenderCtx {
         width: 64,

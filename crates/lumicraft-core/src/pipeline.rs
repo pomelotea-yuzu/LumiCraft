@@ -84,8 +84,8 @@ impl Effect for ExposureEffect {
     }
 
     fn build_ops(&self, _ctx: &RenderCtx, params: &ParamSet) -> Result<Vec<Op>, EngineError> {
-        let key = crate::ParamKey::new(crate::Domain::Exposure, "exposure");
-        let ev = params.f32(&key, 0.0);
+        // 用冻结的稳定 key（选型 §3），不再自造 "exposure.exposure"
+        let ev = params.f32(&crate::ParamKey::new(crate::Domain::Exposure, "ev"));
         Ok(vec![Op::Grade {
             curve: Some("exposure".to_owned()),
             lut: None,
@@ -104,9 +104,14 @@ mod tests {
         let mut pipeline = Pipeline::new();
         pipeline.push(ExposureEffect);
 
-        let key = ParamKey::new(Domain::Exposure, "exposure");
         let mut params = ParamSet::new();
-        params.set(&key, ParamValue::F32(1.5));
+        params
+            .insert(
+                &ParamKey::new(Domain::Exposure, "ev"),
+                ParamValue::F32(1.5),
+                crate::SourceKind::Ordinary,
+            )
+            .expect("合法曝光值应通过校验");
 
         let ops = pipeline
             .build_ops(
