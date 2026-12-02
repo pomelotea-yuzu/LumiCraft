@@ -5,9 +5,9 @@
 ## 1. 一句话状态
 
 第 1 节（基线／夹具／选型）与第 2 节（只读输入、方向、ICC 规范化链）已完成并提交；
-RAW 后端已定案（**D18**＝方案 B）；**3.1／3.2 已在真样片上跑通，3.3 参数规格已落地**，见
+RAW 后端已定案（**D18**＝方案 B）；**3.1–3.4 已在真样片上跑通并落地**，见
 [09](implementation/09-raw-adapter.md)、[10](implementation/10-raw-reference.md)、
-[11](implementation/11-param-spec.md)。3.4／3.5 未开始。
+[11](implementation/11-param-spec.md)、[12](implementation/12-raw-mapping.md)。只剩 3.5。
 
 ## 2. 提交与门禁状态
 
@@ -16,8 +16,8 @@ RAW 后端已定案（**D18**＝方案 B）；**3.1／3.2 已在真样片上跑�
 | 提交 | `9dfe6ea chore(c03): 完成第 1 节基线、夹具与平台选型`<br>`469b5f6 feat(io): 建立只读输入、方向映射与 ICC 规范化链`<br>`d4ec44e docs(c03): 修正平台接入结论并加 RAW 后端交接` |
 | 工作树 | 3.1／3.2 已提交（`154f71f` `1c18a43` `ec3ddf8` `70708d3`）；3.3 见后续提交 |
 | 门禁 | `./scripts/check.sh` 全绿（fmt／clippy `-D warnings`／test／洁净度） |
-| 测试 | **99 通过、0 失败、13 ignored**（夹具 2 + RAW 判据 3 + RAW e2e 4 + RAW 对照 4，全都要本机样片或夹具） |
-| 任务勾选 | [tasks.md](tasks.md)：15 项已勾（1.1–1.6、2.1–2.6、3.1–3.3），24 项待办（3.4–7.7） |
+| 测试 | **106 通过、0 失败、19 ignored**（夹具 2 + RAW 判据 3 + RAW e2e 8 + RAW 对照 6，全都要本机样片、扫描产物或夹具） |
+| 任务勾选 | [tasks.md](tasks.md)：16 项已勾（1.1–1.6、2.1–2.6、3.1–3.4），23 项待办（3.5–7.7） |
 | 是否推送 | **未推送**（AGENTS.md：未经指示不 push；要推需同时推 gitee 与 origin） |
 
 那 13 个 ignored 分三批：`tests/fixtures_e2e.rs` 读 `artifacts/c03-fixtures/`（夹具不入库）；
@@ -32,7 +32,8 @@ cargo test -p lumicraft-io --test fixtures_e2e -- --ignored   # 真实夹具端�
 cargo test -p lumicraft-io --test raw_e2e -- --ignored --nocapture --test-threads=1
 cargo test -p lumicraft-io --lib -- --ignored --nocapture     # 错误 hint / 回退态读数
 swiftc -O scripts/probes/raw_reference.swift -o /tmp/raw_ref  # 独立对照（见 implementation/10）
-for f in datasets/raw-samples/_DSC3505.NEF datasets/raw-samples/_DSC6640.NEF ~/Pictures/精选/_DSC2916.NEF; do /tmp/raw_ref "$f" artifacts/c03-raw-ref; done
+swiftc -O scripts/probes/raw_param_sweep.swift -o /tmp/raw_sweep  # 两轴扫描（见 implementation/12）
+for f in datasets/raw-samples/_DSC3505.NEF datasets/raw-samples/_DSC6640.NEF ~/Pictures/精选/_DSC2916.NEF; do /tmp/raw_ref "$f" artifacts/c03-raw-ref; /tmp/raw_sweep "$f" artifacts/c03-raw-ref; done
 cargo test -p lumicraft-io --test raw_reference_e2e -- --ignored --nocapture --test-threads=1
 ```
 
@@ -143,9 +144,14 @@ scripts/probes/                        原子发布、平台接入、浮点路�
 4. ~~`3.3` 最小 `ParamSpec`~~ → **已完成**（[11](implementation/11-param-spec.md)）：
    三个 key 冻结、越界**报错**而非钳制，`ParamSpec::clamp` 直接删掉（当时只有自己的单测在用），
    `ParamSet` 只剩 `insert` 一个写入口。
-5. `3.4` 定 RAW 参数映射（中性基准已在 10 §3.1 拿到）；`3.5` 普通图一次曝光，
-   RAW 不再叠加同一增益 op。
-6. 之后按 4.x → 5.x → 6.x → 7.x 顺序；**7.x 才正式填 `verification.md` 的 22 项结论**，
+5. ~~`3.4` 定 RAW 参数映射~~ → **已完成**（[12](implementation/12-raw-mapping.md)）：
+   色温走 **mired 空间**（`mired₀ − offset×100`，实测响应在 mired 上线性、在开尔文上不对称），
+   色调 `tint₀ + offset×100`；`RAW_MAPPING_VERSION = "1"`，`[-1,+1]` 全程单调可用。
+   符号由独立扫描钉死：抬高 `neutralTemperature` **变暖**，所以正偏移要降 mired。
+6. `3.5` 普通图一次曝光，RAW 不再叠加同一增益 op。注意 12 §8 记的那条：
+   `filter.exposure` 不是纯线性增益（0→+1EV 实测 ×2.22 而非 ×2.0），与普通图的
+   `apply_linear_gain` 观感不等价，别在文档里当成同一件事。
+7. 之后按 4.x → 5.x → 6.x → 7.x 顺序；**7.x 才正式填 `verification.md` 的 22 项结论**，
    本节 e2e 通过不等于 V04–V06 已验收。
 
 ## 8. 红线提醒
