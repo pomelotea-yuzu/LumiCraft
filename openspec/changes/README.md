@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（当前无活动提案。）
+- [establish-nondestructive-workspace](2026-12-02-establish-nondestructive-workspace/proposal.md)：M1 · C04 单张工作区、非破坏编辑与自动保存；独立复核通过，待实施授权。
 
 ## 已归档与替代记录
 
