@@ -5,23 +5,25 @@
 ## 1. 一句话状态
 
 第 1 节（基线／夹具／选型）与第 2 节（只读输入、方向、ICC 规范化链）已完成并提交；
-RAW 后端已定案（**D18**＝方案 B）；**3.1 已实施并在本机真样片跑通**，见
-[09-raw-adapter.md](implementation/09-raw-adapter.md)。3.2–3.5 未开始。
+RAW 后端已定案（**D18**＝方案 B）；**3.1 与 3.2 已实施并在本机真样片跑通**，见
+[09-raw-adapter.md](implementation/09-raw-adapter.md) 与
+[10-raw-reference.md](implementation/10-raw-reference.md)。3.3–3.5 未开始。
 
 ## 2. 提交与门禁状态
 
 | 项 | 值 |
 | --- | --- |
 | 提交 | `9dfe6ea chore(c03): 完成第 1 节基线、夹具与平台选型`<br>`469b5f6 feat(io): 建立只读输入、方向映射与 ICC 规范化链`<br>`d4ec44e docs(c03): 修正平台接入结论并加 RAW 后端交接` |
-| 工作树 | **3.1 的实现与文档未提交**（`raw.rs`／`raw/apple.rs`／`raw_e2e.rs`／`09` + `io` 的 `decode·error·source·lib`、4 份文档） |
+| 工作树 | 3.1 已提交（`154f71f`／`1c18a43`）；**3.2 的实现与文档未提交**（`raw_reference.swift`／`raw_reference_e2e.rs`／`10` + tasks／HANDOFF） |
 | 门禁 | `./scripts/check.sh` 全绿（fmt／clippy `-D warnings`／test／洁净度） |
-| 测试 | **92 通过、0 失败、9 ignored**（2 个夹具 e2e + 3 个 RAW 判据 + 4 个 RAW e2e 都要本机样片） |
-| 任务勾选 | [tasks.md](tasks.md)：13 项已勾（1.1–1.6、2.1–2.6、3.1），26 项待办（3.2–7.7） |
+| 测试 | **92 通过、0 失败、13 ignored**（夹具 2 + RAW 判据 3 + RAW e2e 4 + RAW 对照 4，全都要本机样片或夹具） |
+| 任务勾选 | [tasks.md](tasks.md)：14 项已勾（1.1–1.6、2.1–2.6、3.1、3.2），25 项待办（3.3–7.7） |
 | 是否推送 | **未推送**（AGENTS.md：未经指示不 push；要推需同时推 gitee 与 origin） |
 
-那 9 个 ignored 分两批：`tests/fixtures_e2e.rs` 读 `artifacts/c03-fixtures/`（夹具不入库），
-`tests/raw_e2e.rs` + `raw/apple.rs` 的 3 条判据读 `datasets/raw-samples/` 与登记过的真 NEF
-（原片不入库）——CI 上都跑不到，**不代表通过**。本机执行：
+那 13 个 ignored 分三批：`tests/fixtures_e2e.rs` 读 `artifacts/c03-fixtures/`（夹具不入库）；
+`tests/raw_e2e.rs` 与 `raw/apple.rs` 的 3 条判据读登记过的真 NEF；
+`tests/raw_reference_e2e.rs` 另需先跑 `raw_reference.swift` 生成 `artifacts/c03-raw-ref/`——
+CI 上都跑不到，**不代表通过**。本机执行：
 
 ```bash
 python3 fixtures/tools/gen_c03_fixtures.py            # 生成夹具 + 期望表（可复现，逐字节一致）
@@ -29,12 +31,17 @@ python3 fixtures/tools/verify_c03_fixtures.py          # 用独立解码器复�
 cargo test -p lumicraft-io --test fixtures_e2e -- --ignored   # 真实夹具端到端
 cargo test -p lumicraft-io --test raw_e2e -- --ignored --nocapture --test-threads=1
 cargo test -p lumicraft-io --lib -- --ignored --nocapture     # 错误 hint / 回退态读数
+swiftc -O scripts/probes/raw_reference.swift -o /tmp/raw_ref  # 独立对照（见 implementation/10）
+for f in datasets/raw-samples/_DSC3505.NEF datasets/raw-samples/_DSC6640.NEF ~/Pictures/精选/_DSC2916.NEF; do /tmp/raw_ref "$f" artifacts/c03-raw-ref; done
+cargo test -p lumicraft-io --test raw_reference_e2e -- --ignored --nocapture --test-threads=1
 ```
 
 本机实测记录：方向 **164 项断言**通过；strict 色块逐通道 **≤2 码值**；四类异常声明全部
 拒绝且不被归为"无声明"；16-bit 相邻级差在工作图里仍可区分。
 RAW 侧：三张真 NEF 显影到 5568×3712（R-C 按 IFD0 方向 6 交换成 3712×5568）、decoder 8、
-同输入两次逐样本一致；三种错误 hint 全部报 `decode/raw_decode_failed` 而非预览像素。
+同输入两次逐样本一致；三种错误 hint 全部报 `decode/raw_decode_failed` 而非预览像素；
+与独立对照（URL 入口 + `CIRenderDestination`）在 108 个浮点锚点上最大差 **2.98e−8**，
+行序由"恒等 1.1–2.3 vs 翻行 33–44 码值"钉死，预览差异 max 0.53–1.00 证明交付的不是预览。
 
 ## 3. 唯一挡路的决定（已定案 · D18）
 
@@ -129,10 +136,15 @@ scripts/probes/                        原子发布、平台接入、浮点路�
    [09-raw-adapter.md](implementation/09-raw-adapter.md)。补一条本机测量：错误 hint 时滤镜
    **仍然建得出来**，但 `nativeSize` 报 `160×120` 且 `decoderVersion` 为 `nil`——两条判据都看得见
    回退，所以 `nativeSize` 与可空 `decoderVersion` **都要留**，别只信一条。
-3. `3.2` 建独立全尺寸显影对照（只作测量，不进运行依赖）；`3.3` 最小 `ParamSpec`
+3. ~~`3.2` 建独立全尺寸显影对照~~ → **已完成**，见
+   [10-raw-reference.md](implementation/10-raw-reference.md)。顺带得到一条影响 4.3／4.4 的事实：
+   CI 的 8-bit 直出与 RGBAf 工作值单点可差到 12 码值，**成片必须自己从工作像素编码**，不能拿
+   `writePNGRepresentation` 当等价输出。
+4. `3.3` 最小 `ParamSpec`
    （三个稳定 key，越界**报错**而非钳制——`param.rs:114` 现有 `clamp` 语义要换掉）。
-4. `3.4` 定 RAW 参数映射；`3.5` 普通图一次曝光，RAW 不再叠加同一增益 op。
-5. 之后按 4.x → 5.x → 6.x → 7.x 顺序；**7.x 才正式填 `verification.md` 的 22 项结论**，
+5. `3.4` 定 RAW 参数映射（中性基准已在 10 §3.1 拿到）；`3.5` 普通图一次曝光，
+   RAW 不再叠加同一增益 op。
+6. 之后按 4.x → 5.x → 6.x → 7.x 顺序；**7.x 才正式填 `verification.md` 的 22 项结论**，
    本节 e2e 通过不等于 V04–V06 已验收。
 
 ## 8. 红线提醒
