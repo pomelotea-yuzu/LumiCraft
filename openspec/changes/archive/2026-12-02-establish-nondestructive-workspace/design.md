@@ -1,6 +1,6 @@
 # C04 · 设计
 
-状态：独立复核通过，待实施；以 [C03 主规范](../../specs/macos-image-pipeline/spec.md)和[接口交接](../archive/2026-12-02-establish-macos-image-pipeline/implementation/19-c04-handoff.md)为输入。
+状态：独立复核通过，待实施；以 [C03 主规范](../../../specs/macos-image-pipeline/spec.md)和[接口交接](../2026-12-02-establish-macos-image-pipeline/implementation/19-c04-handoff.md)为输入。
 
 ## 1. 边界与编辑模型
 

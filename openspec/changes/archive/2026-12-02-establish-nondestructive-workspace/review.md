@@ -10,9 +10,9 @@
 
 | 文件 | 首审结论 |
 | --- | --- |
-| `proposal.md` | **通过（范围）**。符合 [C04 清单](../../../docs/engineering/2026-11-30-macos-launch-change-plan.md#m1--做出两条交付线共用的基础)、[M1 路线图](../../../docs/engineering/2026-11-30-macos-launch-roadmap.md)及[首发验收](../../../docs/product/2026-11-30-launch-scope-and-acceptance.md) L07；L02/L03/L05/L09 仅取最小切片，PNG 不是对外格式清单，C05–C12 边界未提前交付。 |
+| `proposal.md` | **通过（范围）**。符合 [C04 清单](../../../../docs/engineering/2026-11-30-macos-launch-change-plan.md#m1--做出两条交付线共用的基础)、[M1 路线图](../../../../docs/engineering/2026-11-30-macos-launch-roadmap.md)及[首发验收](../../../../docs/product/2026-11-30-launch-scope-and-acceptance.md) L07；L02/L03/L05/L09 仅取最小切片，PNG 不是对外格式清单，C05–C12 边界未提前交付。 |
 | `design.md` | **需修订**。Rust 服务持有语义、导出独立于保存、源坐标和局部曝光数学合理；状态转换、单写者边界、预览 mode/票据接线需定案（C04-R01–R05）。 |
-| `tasks.md` | **需修订**。单开发者可验收、不把 C03 或 ignored 代签、未通过不归档均符合[流程](../../../docs/development/workflow.md)；仍需补交错与实际取证判据（C04-R01–R07）。 |
+| `tasks.md` | **需修订**。单开发者可验收、不把 C03 或 ignored 代签、未通过不归档均符合[流程](../../../../docs/development/workflow.md)；仍需补交错与实际取证判据（C04-R01–R07）。 |
 | `specs/nondestructive-workspace/spec.md` | **需修订**。主要 Requirement 齐备；恢复、对比与导出的判据尚不足以区分下列交错和错误实现（C04-R01–R06）。 |
 | `specs/macos-image-pipeline/spec.md` | **建议修订**。保全 V11–V14，将跨目标身份修正为 `imaging_id` 相同、`plan_id` 含目标，与源码和归档证据一致；需明确 V11/W06 的判据分层、裁后目标及与源变化要求的分工（C04-R04、R05、R07）。 |
 
@@ -20,7 +20,7 @@
 
 ### C04-R01｜阻塞｜确认、离页和导出缺少明确的线性化点
 
-- **依据**：`design.md:9–10,16` 定义手势、保存队列和换图/退出，但未规定活跃草稿如何处理、离页等待哪一版、等待期间还接不接受编辑、失败后怎样继续。`tasks.md` W02/W03/W06 分别测结果，没覆盖彼此交错。现行 [`production.js:151–213,239–249`](../../../apps/desktop/src/production.js#L151) 打开后用 `prod_commit` 造默认快照，有草稿时又拒绝导出；[`EditorService::submit_export`](../../../crates/lumicraft-service/src/lib.rs#L370) 分两次读状态取得快照与会话，不能照搬为原子的接纳动作。
+- **依据**：`design.md:9–10,16` 定义手势、保存队列和换图/退出，但未规定活跃草稿如何处理、离页等待哪一版、等待期间还接不接受编辑、失败后怎样继续。`tasks.md` W02/W03/W06 分别测结果，没覆盖彼此交错。现行 [`production.js:151–213,239–249`](../../../../apps/desktop/src/production.js#L151) 打开后用 `prod_commit` 造默认快照，有草稿时又拒绝导出；[`EditorService::submit_export`](../../../../crates/lumicraft-service/src/lib.rs#L370) 分两次读状态取得快照与会话，不能照搬为原子的接纳动作。
 - **可执行修订**：在 design 和 workspace spec 明确：新开无档时如何建立可预览/可导出的默认确认基线且不把开图当用户编辑；恢复时装载已保存修订，不产生假确认。规定换图/退出开始时草稿取消或显式处理的规则，锁定当前待离开会话及其最新确认修订，等待该版成功或用户明确放弃；期间冻结新提交或重新判定离页目标，写失败/用户取消时留在当前会话。明确“放弃”不承诺回滚已提交的事务，也不能让尚可取消的待办稍后无声落盘。导出接纳时一致地捕获同一会话的已确认文档、源引用和目标，不等保存，也不偷提交草稿；如用户在目标选择或接纳期间切图，明确拒绝过期请求或以哪次接纳为准。
 - **结论**：阻塞。给 W02/W03/W06 加可控交错：草稿取消后迟到确认、保存 N 未完已提交 N+1 并请求离页、旧通知先到、失败后留页/重试或明确放弃，以及有草稿、确认修订未保存甚至保存失败时导出；验证输出只对应约定的确认快照，保存和撤销状态不动。
 
@@ -32,19 +32,19 @@
 
 ### C04-R03｜阻塞｜生产入口的草稿预览与待办提升还没有闭环
 
-- **依据**：`design.md:9,25` 要求草稿可预览、只启动 `Start`、从完成事件接续 `Next`，方向正确。但 [`request_preview` / `execute_preview`](../../../crates/lumicraft-service/src/lib.rs#L281) 当前只读 `committed`，以提交修订作为 `edit_generation`；[`prod_preview`](../../../apps/desktop/src-tauri/src/production.rs#L153) 将 `Start` 和 `Queue` 一起执行，且不消费 `Next`。[C03 交接示例](../archive/2026-12-02-establish-macos-image-pipeline/implementation/19-c04-handoff.md#1-调用链与最小例子)也把两者写成同一分支，不能当作可直接复用的调度契约；定义以 [`PreviewDecision` / `PreviewEvent`](../../../crates/lumicraft-service/src/preview.rs#L62) 为准。
+- **依据**：`design.md:9,25` 要求草稿可预览、只启动 `Start`、从完成事件接续 `Next`，方向正确。但 [`request_preview` / `execute_preview`](../../../../crates/lumicraft-service/src/lib.rs#L281) 当前只读 `committed`，以提交修订作为 `edit_generation`；[`prod_preview`](../../../../apps/desktop/src-tauri/src/production.rs#L153) 将 `Start` 和 `Queue` 一起执行，且不消费 `Next`。[C03 交接示例](../2026-12-02-establish-macos-image-pipeline/implementation/19-c04-handoff.md#1-调用链与最小例子)也把两者写成同一分支，不能当作可直接复用的调度契约；定义以 [`PreviewDecision` / `PreviewEvent`](../../../../crates/lumicraft-service/src/preview.rs#L62) 为准。
 - **可执行修订**：在 design / task 2.2 说明从当前确认或候选草稿生成不可变预览输入，票据关联会话、视图/视口、编辑/草稿代次及序号；执行消费票据自己的输入或确认仍等价后执行，不把当前 `committed` 填进旧票。说明 `Queue` 请求怎样得到其有效二进制帧或明确被替换、`Next` 由谁驱动；帧元数据及错误来自对应票而非完成时的 `open_info`，过期请求不能倒拨当前视图上下文。
 - **结论**：阻塞。W07 在生产适配层阻塞 A、依次排队 B/C，断言期间只有 A 执行、B 被替换、A 完成（含失败分支）后 C 恰好执行一次；再用同一内容重开或取消草稿，验证旧票/旧错误无权覆盖最终画面。
 
 ### C04-R04｜建议修订｜比较态、全图工具态和 C03 viewport mode 应分开定义
 
-- **依据**：`design.md:21,23–24` 选对了源锚点，却未说明手势基于哪一帧/哪一几何、在「前」是否允许编辑、进入全图工具后怎样退出和恢复视口。[`PreviewReq.mode`](../../../apps/desktop/src-tauri/src/production.rs#L69) 只认 `fit`/`full100`，后者直接构造源网格 `Region`；[`clampRegion`](../../../apps/desktop/src/region.js#L14) 也按源尺寸钳制。原样接到裁后视图会在非零裁剪原点、裁后小图或边缘平移处错位。
+- **依据**：`design.md:21,23–24` 选对了源锚点，却未说明手势基于哪一帧/哪一几何、在「前」是否允许编辑、进入全图工具后怎样退出和恢复视口。[`PreviewReq.mode`](../../../../apps/desktop/src-tauri/src/production.rs#L69) 只认 `fit`/`full100`，后者直接构造源网格 `Region`；[`clampRegion`](../../../../apps/desktop/src/region.js#L14) 也按源尺寸钳制。原样接到裁后视图会在非零裁剪原点、裁后小图或边缘平移处错位。
 - **可执行修订**：在 design 列出正交状态：`fit/full100` 只定义缩放，`前/后` 只决定观察配方，整图工具视图独立。明确常态按裁后尺寸适窗/钳制与居中，100% 由有明确坐标类型的转换边界映到源网格一次；C03 原 `Region` 不改义。用已接纳帧对应的实际 X/Y backing 比率、居中偏移和取片原点逆映射；定下整数裁剪边界取整规则及构图/帧切换时手势是固定起始变换还是取消。为「前」遇活跃草稿或开始编辑定规则（如取消草稿且禁编辑），「前」用默认全局＋无局部的独立预览成像输入，保留相同裁剪/目标，不把「前」当成 `RenderTarget` 或导出输入；明确全图工具显示何种效果和退出方式。
 - **结论**：建议修订。W02/W05 用非零裁剪原点、裁后小图、DPR 1/2、平移边缘与留白，验证前后切换不改变真实取片/指针定位，并验证全图扩大裁剪后回到约定的视口、端点不漂移。
 
 ### C04-R05｜建议修订｜定义源变化提示的最小时点与多摘要匹配优先级
 
-- **依据**：[C03 主规范原片条款](../../specs/macos-image-pipeline/spec.md#requirement-原片必须作为可核对的只读输入)将主动检测和工作区提示交给 C04；`design.md:15–17` 只规定重开时的部分行为。若同路径有 A/B 两条记录，「同路径不同摘要提示」与「原字节回归接续」可能同时命中。现行 [`EditorService::open` / `export_inner`](../../../crates/lumicraft-service/src/lib.rs#L158) 打开时保留传入路径，在导出执行前用冻结路径重验；不能另取未经同一打开流程绑定的路径/字节配对。
+- **依据**：[C03 主规范原片条款](../../../specs/macos-image-pipeline/spec.md#requirement-原片必须作为可核对的只读输入)将主动检测和工作区提示交给 C04；`design.md:15–17` 只规定重开时的部分行为。若同路径有 A/B 两条记录，「同路径不同摘要提示」与「原字节回归接续」可能同时命中。现行 [`EditorService::open` / `export_inner`](../../../../crates/lumicraft-service/src/lib.rs#L158) 打开时保留传入路径，在导出执行前用冻结路径重验；不能另取未经同一打开流程绑定的路径/字节配对。
 - **可执行修订**：在 design/spec 明确先查规范路径＋摘要的精确匹配，只有无精确匹配且该路径存在其他存档时才走源变化确认。规定定位路径如何与打开的已验证字节绑定、会话用于重验的路径（尤其是从链接打开时），不让保存重新绑定内容。至少定下重开、预览必要重读、导出重验发现变化或不可读时的工作区提示；若 C04 不持续扫描/监视，明确会话预览仍可用已核对的输入，变化在约定事件才可见，不把后台监控加入范围。
 - **结论**：建议修订。W04 验证同路径 A→B 确认并保存后再放回 A、再放回 B，两次都精确命中且不覆盖对方；W06 验证会话仍用旧缓冲时导出重验拒绝新内容，并给出与旧任务对应的提示。
 
@@ -56,7 +56,7 @@
 
 ### C04-R07｜建议修订｜分开 C03 兼容门槛、C04 精确门槛和证据采集层
 
-- **依据**：C04 管线增量 V11 保留 RGB ≤1、alpha 精确，而 workspace spec 和 W06 要求 RGBA8 完全相等；两者可并存，但未明确适用范围。[C03 验证矩阵](../archive/2026-12-02-establish-macos-image-pipeline/implementation/verification.md)已见九锚点 max=0，同时验证 `imaging_id` 跨目标恒定、`plan_id` 不同。[`production.js:6–7,118–122`](../../../apps/desktop/src/production.js#L6) 的 canvas 是 `alpha:false`，从绘制后画布或截图取像素不能替代 RGBA8 帧证据。W07 的“无持续内存增长”也未指定重复窗口和回落检查口径。
+- **依据**：C04 管线增量 V11 保留 RGB ≤1、alpha 精确，而 workspace spec 和 W06 要求 RGBA8 完全相等；两者可并存，但未明确适用范围。[C03 验证矩阵](../2026-12-02-establish-macos-image-pipeline/implementation/verification.md)已见九锚点 max=0，同时验证 `imaging_id` 跨目标恒定、`plan_id` 不同。[`production.js:6–7,118–122`](../../../../apps/desktop/src/production.js#L6) 的 canvas 是 `alpha:false`，从绘制后画布或截图取像素不能替代 RGBA8 帧证据。W07 的“无持续内存增长”也未指定重复窗口和回落检查口径。
 - **可执行修订**：保留 C03 V11 沿用的基线容差和采样场景；显式指定 C04 裁剪/渐变 W06 必须 max=0，不能用 V11 ≤1 代签。规定以最终接纳的二进制 RGBA8 帧（绘制前）对独立 PNG 解码、对齐裁后坐标和色彩/alpha 口径；合成半透明样本比较局部前后 alpha，另断言至少一处预期有效变化。验证同一编辑跨目标 `imaging_id` 相同且 `plan_id` 区分目标，同时改变裁剪或有效渐变值而全局参数不变时，成像描述/身份随之变化。W07 沿用 C03 同口径的预先声明重复轮数，并区分各进程 RSS、预算租约回落与有界缓存驻留；不能归属的指标如实标记，不增设首发性能数字。
 - **结论**：建议修订。任务矩阵分别记录 V11 兼容回归、W06 精确结果与 W07 的测量边界；不降低任何既有判据。
 

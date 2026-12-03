@@ -3,8 +3,8 @@
 日期：2026-12-03。状态：**已冻结并落地为类型**，不是纸面约定。
 落点：`crates/lumicraft-core/src/document.rs`、`crates/lumicraft-service/src/gesture.rs`。
 
-对照输入：[C03 主规范](../../../specs/macos-image-pipeline/spec.md)、
-[C03→C04 交接](../../archive/2026-12-02-establish-macos-image-pipeline/implementation/19-c04-handoff.md)、
+对照输入：[C03 主规范](../../../../specs/macos-image-pipeline/spec.md)、
+[C03→C04 交接](../../2026-12-02-establish-macos-image-pipeline/implementation/19-c04-handoff.md)、
 现行源码 `crates/lumicraft-core/src/plan.rs`、`crates/lumicraft-service/src/lib.rs`。
 
 ## 1. 文档结构（存档里唯一被持久化的东西）

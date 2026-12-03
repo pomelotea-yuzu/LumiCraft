@@ -37,7 +37,7 @@ W05／W06 的合成夹具像素对照已随 2.1 取证；W01–W07 的真 GUI �
 
 - [x] 3.1 按下表逐项记录命令、样片与环境、期望与实测、结论和证据位置；单开发者可完成，不假定外部参与人员。取证见 [10](10-c04-verification.md) §4：W01 50/50、W02 10/10、W03 13/13、W04 9/9、W05 10/10、W06 服务层 + GUI 交叉、W07 采样与 C03 同口径补测；原始日志、截图与成片在 `artifacts/c04-verification/`（不入库）。
 - [x] 3.2 执行 `./scripts/check.sh` 与依赖本机样片的专项测试；复跑 C03 受影响的读图、无损输出、调度和安全发布用例，不把 ignored 计为通过。见 [10](10-c04-verification.md) §1／§2／§5：最终代码全量门禁 295 passed／0 failed、node 17/17，22 条 ignored 全部以专项 `--ignored` 命令实跑并登记。
-- [ ] 3.3 记录给 C05/C06/C07/C09/C10/C11 的接口与边界（参数、修订、坐标、记录与任务快照）；证据全齐后，按流程合并规范、更新索引并归档。
+- [x] 3.3 记录给 C05/C06/C07/C09/C10/C11 的接口与边界（参数、修订、坐标、记录与任务快照）；证据全齐后，按流程合并规范、更新索引并归档。见 [11 交接与边界](11-c05-onwards-handoff.md)；增量规范已并入 `openspec/specs/nondestructive-workspace/spec.md`（新建）与 `openspec/specs/macos-image-pipeline/spec.md`（`imaging_id`／`plan_id` 分界与别名接纳点）。
 
 ## 验收矩阵
 

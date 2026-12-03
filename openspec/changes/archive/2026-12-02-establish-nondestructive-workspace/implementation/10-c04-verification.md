@@ -102,8 +102,8 @@ W01–W07 在 Release 构建 + 辅助功能／截屏授权的 AX 自动化下逐
 
 ### 真 GUI 复跑中发现并修掉的产品问题
 
-服务层测试全部为绿的同时，真 GUI 一跑就暴露出六处只有"看得见屏幕"才能发现的缺陷——
-这正是 3.1 必须真跑一遍的理由（`b8922ca`／`f24cda6`／`427f71c`／`c190377`／`7cd8922`）：
+服务层测试全部为绿的同时，真 GUI 一跑就暴露出七处只有"看得见屏幕／读得到实测数"才能发现的缺陷——
+这正是 3.1 必须真跑一遍的理由（`b8922ca`／`f24cda6`／`427f71c`／`c190377`／`7cd8922`，第 7 处随 W07 采样修）：
 
 1. **另存为默认落点**：`defaultPath` 原先只给文件名，面板于是停在"上次会话记住的目录"，
    真人看到的就是把成片写进无关目录。现在 `prod_open` 回 `sourceDir`，面板默认打开
@@ -122,6 +122,12 @@ W01–W07 在 Release 构建 + 辅助功能／截屏授权的 AX 自动化下逐
 6. **退出对比后控件永久禁用、历史按钮不反映深度**：对比态的禁用状态靠各处零散设置，
    退出时漏恢复；撤销／重做按钮则完全不感知服务侧历史。统一收进
    `syncControlsFrom()` 与 `historyEnabled()`＋`syncHistory()`。
+7. **诊断里的缓存驻留永远是 0**：`WorkCache` 把驻留字节记在私有字段 `bytes` 上，
+   `stats()` 返回的 `CacheStats.bytes` 从未被赋值——W07 第一次实采就报
+   `inserts=1 hits=4 但 bytes=0`。改为单一来源（`stats.bytes`），回归
+   `cache::tests::stats_report_resident_bytes_not_always_zero` 要求它与 Work 租约相等，
+   驱逐与清空后回到 0。同一轮把 `prod_diagnostics` 的快照落到 `production.jsonl`，
+   否则"有观测、无复核出口"这件事本身就会让后续 change 重犯。
 
 ### 自动化侧的坑（不是产品缺陷，但记录以免重复踩）
 
@@ -303,6 +309,37 @@ W06 的"用已接纳的绘制前二进制 RGBA8 比较"这条只能在服务层�
 | 重叠峰值 app | ≈1.93GB（p95 1.57GB） | 2.23GB（p95 2.16GB） | 同量级；C04 峰值出现在"RAW 全幅 + 导出编码"，且 C04 每个编辑动作还要落一次 SQLite |
 | 预算拒绝 / 未归因错误 | 未记录到空 | `budgetOrIoRejections: []` | C04 侧 5 轮零命中 |
 
+**预算租约与有界缓存驻留（GUI 侧实采，`c04_w07c.py`，62 次采样）**：先前只报"无拒绝"是不够的，
+tasks.md W07 要求把租约与缓存驻留也分列出来。桌面页的「诊断」按钮走 `prod_diagnostics`，
+它本来只把 JSON 回给前端；实测 `#diag` 里的文本**不进 AXStaticText**，读屏取不到，
+因此让同一份快照落一行 `production.jsonl`（事件名 `diag`）后再采。NEF 会话的实测值：
+
+| 租约／计数 | 空闲 | 导出与切视图重叠（峰值） | 导出落定后 |
+| --- | --- | --- | --- |
+| `source` | 24,238,625 B | — | 24,238,625 B |
+| `work`（线性工作图） | 330,694,656 B | 330,694,656 B | 330,694,656 B |
+| `previewFrame` | 0 | 0 | 0 |
+| `encode` | 0 | **25,527,654 B** | 0（已归还） |
+| `exportSlot` | 0 | **1** | 0（已归还） |
+| `ipcCopy` | 0 | 0 | 0 |
+| `peakWork` / `peakFrame` | 330,694,656 / 12,226,560 B | 同左 | 同左 |
+| `rejects` | 0 | 0 | 0 |
+| 缓存驻留 `cache.bytes` | 330,694,656 B | — | 330,694,656 B |
+| 缓存计数 | hits 2 / misses 1 / inserts 1 / evictions 0 / skipped 0 | — | hits 4 / misses 1 / inserts 1 / evictions 0 / skipped 0 |
+
+读法与如实登记的两点：
+
+- Work 租约 315.4 MiB 与"5568×3712 线性 RGBA32F 工作图"逐字节对得上，
+  `cache.bytes` 与之相等 ⇒ **驻留确实由缓存持有**（不是又一份拷贝）；导出期间新增的
+  `encode` 24.3 MiB 与 `exportSlot=1` 在任务落定后都归零，租约没有泄漏。
+- **`ipcCopy` 全程为 0**：生产链路的视口帧走二进制 IPC，但该租约kind在这条路径上从未被申请。
+  这与 C03 §17 的分账口径不一致，属于**记账缺位**而非性能问题，记为交给 C05/C06 的观察点，
+  不在本 change 里顺手放宽判据。
+- 采样暴露并修掉一处真缺陷：`CacheStats.bytes` 永远是 0（驻留记在 `WorkCache` 的私有字段上，
+  `stats()` 返回的是另一份从未更新的计数）。改为单一来源并加回归
+  `cache::tests::stats_report_resident_bytes_not_always_zero`。修之前 `cache.bytes` 报 0，
+  修之后与 Work 租约相等——诊断数字以前是不可信的。
+
 结论：C04 相对 C03 **没有可判定的启动或渲染回归**（同定义的冷开还略快），峰值内存高约
 15%，且新增的每编辑一次即写一次存档是 C05/C06 需要盯的预算点。以上都不是发布指标。
 
@@ -320,9 +357,11 @@ W06 的"用已接纳的绘制前二进制 RGBA8 比较"这条只能在服务层�
 （缺帧计数，见 §3）；RSS 是整机采样值，不含 GPU/IOSurface 占用。峰值 2.2GB 记为
 C05/C06 需要盯的预算风险，不在本 change 里当作已通过的性能目标。
 
-## 5. 任务 3.2 复跑（GUI 修正之后，HEAD `f4d1b15`）
+## 5. 任务 3.2 复跑（GUI 修正之后）
 
-§1 的门禁是在 `b8922ca…7cd8922` 这六处真 GUI 修正**之前**跑的，所以按最终代码复跑一次全量门禁：
+§1 的门禁是在 `b8922ca…7cd8922` 这五处真 GUI 修正**之前**跑的，按最终代码重跑一次全量门禁
+（HEAD `0a21efe`，日志 `artifacts/c04-verification/gate-final.log`）。第 7 处缺陷
+（诊断缓存驻留）在其后的 W07 实采中发现，故 §5 之后又跑了一轮，见 §5b。
 
 ```bash
 ./scripts/check.sh        # 日志 artifacts/c04-verification/gate-final.log
@@ -340,6 +379,21 @@ C05/C06 需要盯的预算风险，不在本 change 里当作已通过的性能�
 22 条按目标分布为 `lumicraft-io` lib 3、`fixtures_e2e` 2、`pipeline_e2e` 1、`raw_e2e` 9、
 `raw_reference_e2e` 6、`matrix_e2e` 1，§1 已用对应的 `--ignored` 专项命令**逐条实跑并记录**，
 因此这里不把它们当作通过证据，只当作"已用专项命令覆盖"的登记。
+
+## 5b. 第 7 处缺陷修复后的最终门禁（工作树 = `0a21efe` + 缓存诊断修正）
+
+W07 的租约实采暴露 `CacheStats.bytes` 恒 0（§4 第 7 条）与诊断无落盘出口，两处修改后重跑：
+
+```bash
+./scripts/check.sh        # 日志 artifacts/c04-verification/gate-final2.log
+```
+
+| 步骤 | 实测 | 结论 |
+| --- | --- | --- |
+| hygiene / fmt / clippy `-D warnings` | 全 ok | pass |
+| `cargo test --workspace` | **296 passed / 0 failed / 22 ignored**（新增 `cache::tests::stats_report_resident_bytes_not_always_zero`） | pass |
+| `node --test apps/desktop/src/region.test.js` | 17 passed / 0 failed | pass |
+| Release 重编 + W07c 复跑 | `c04_w07c.py` **10/10 步通过**，`gui/w07c-budget-cache.json` | pass |
 
 ## 6. 矩阵「必测交错与取证」逐条覆盖核对
 
@@ -369,9 +423,10 @@ tasks.md 的验收矩阵在 W01–W07 之外还有一节**必测交错**条目�
 | W07 阻塞 A、排队 B/C；只执行 A、B 被替换、A 结束后 C 恰执行一次 | `preview::one_in_flight_one_replacable_pending`、`old_token_cannot_displace_the_running_task` | 服务 | pass |
 | C 入队后注入旧会话、旧视口、同上下文较小序号的迟到请求，均在调度前拒绝 | `lib.rs::stale_viewport_and_edit_generation_are_refused`、`matrix_e2e::v15_late_frames_and_errors_are_rejected_then_recovered`、`frontend_view_generation_is_authoritative_after_view_switch_and_source_change` | 服务 | pass |
 | 同内容重开／取消草稿使旧帧和旧错误失效 | `exit_export_injection::a_cancelled_draft_invalidates_its_frame_and_its_late_error`、`matrix_e2e::v20_late_cancel_keeps_published_bytes` | 服务 | pass |
-| 分列各进程 RSS、**预算租约**与**有界缓存驻留** | RSS 已分列（主进程 / WebContent 两列，0.2s×855 点）；**预算租约占用与缓存驻留深度在 GUI 采样里没有可观测出口，本轮未采**——租约行为只有服务层 `v17_budget_and_busy_reject_then_resources_return` 与 `budget::tests` 的归还断言 | GUI 部分未采 | **untested（GUI 侧）** |
-| 无法归属的读数如实记录 | 峰值 2.2GB 出现在"RAW 全幅 + 导出编码 + 存档写"并发窗口，**无法拆到单一缓冲**，已按不可归属登记 | GUI | 已登记 |
+| 分列各进程 RSS、**预算租约**与**有界缓存驻留** | RSS 主进程 / WebContent 两列（0.2s×855 点）；租约与驻留由 `prod_diagnostics` 落盘 `production.jsonl` 后在 GUI 侧连采 62 次（数值见 W07 节的租约表），服务层同口径另有 `v17_budget_and_busy_reject_then_resources_return` | GUI + 服务 | pass |
+| 无法归属的读数如实记录 | 峰值 2.2GB 出现在"RAW 全幅 + 导出编码 + 存档写"并发窗口；进程内可对上账（work 315.4MiB + encode 24.3MiB），**平台解码器与 WebContent 的内存不可归属**（`memoryScope` 字段自己就这么声明） | GUI | 已登记 |
 
-**唯一没补齐的项**：GUI 采样没有把 `ResourceBudget` 的实时占用/等待和 LRU 缓存驻留深度打出来
-（服务侧有断言，界面侧无观测点）。这属于 6.3 观测面板的缺位，记为 `untested`，
-并作为接口交接项写进 §7 交给 C05/C06，不把它算作 W07 已通过的一部分。
+**采出来但没被本 change 掩盖的两处缺位**：`ipcCopy` 租约在生产链路上从未被申请（记账缺位，
+不是性能问题，交给 C05/C06 的观察点）；`prod_diagnostics` 原先只把 JSON 回给前端、
+`#diag` 又不进 AXStaticText，等于"有观测、无复核出口"——本轮改为同时落 `production.jsonl`，
+W07 的租约项才成为可复跑证据。

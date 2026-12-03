@@ -45,4 +45,4 @@
 - **异常：** 损坏文件不拦住能修的照片；保存中断不破坏原片或上一份编辑；同名默认不覆盖；磁盘空间不足或批量中断时，成功项仍可用，失败项能定位与单独重试。
 - **轻量：** 在目标 Mac 上测冷启动到首图、空闲内存、切图与后台导出期间的拖动；观察用户是否能直接完成任务并记录返工；断网、无账号、未装模型时仍可完成打开、编辑、保存和导出。口径见[首版架构的轻量回归](../architecture/2026-12-01-macos-editor-architecture-v1.md#轻量回归)。
 
-**当前入口：** [C02 结论](../knowledge/desktop-editing-feasibility.md)已可用于设计 C03 图像管线与 C04 工作区；C01 已完成圆盘与滑块对照并归档，C05 依据它的结论落地正式交互。设计和实验不代表实施授权或首发验收。
+**当前入口：** C01–C04 均已归档。[C02 结论](../knowledge/desktop-editing-feasibility.md)、[C03 交接](../../openspec/changes/archive/2026-12-02-establish-macos-image-pipeline/HANDOFF.md)与 [C04 交接](../../openspec/changes/archive/2026-12-02-establish-nondestructive-workspace/HANDOFF.md)构成 M2 的共用基础；C05 依据 C01 的圆盘结论落地正式交互，C09 可直接在 C04 的单图闭环上组多张。归档与验收证据齐全不代表首发验收，L01–L11 由 C12 收口。
