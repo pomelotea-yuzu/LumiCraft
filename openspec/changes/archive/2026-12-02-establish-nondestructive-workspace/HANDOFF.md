@@ -17,7 +17,7 @@
 | --- | --- |
 | 关键提交 | `e024f32` Schema v1／账本／存档 · `43cd34d` 裁剪渐变进计划 · `efb9c65` 桌面接线 · `ac51bae`–`3119186` 2.3 贯通 · `b8922ca`–`7cd8922` 真 GUI 修的五处 · `0a21efe` 3.1／3.2 收口 |
 | 门禁 | `./scripts/check.sh` 全绿（hygiene／fmt／clippy `-D warnings`／test／node） |
-| 测试 | **296 通过、0 失败、22 ignored** + `region.test.js` **17 通过**。22 条 ignored 全部以专项 `--ignored` 命令实跑并登记，未当作通过 |
+| 测试 | **296 通过、0 失败、22 ignored** + `region.test.js` **17 通过**。22 条 ignored 在 Release 重编后又逐条 `--ignored` 实跑一遍（raw 9／对照 6／夹具 2／管线 1／io lib 3／矩阵 1），未当作通过 |
 | 任务勾选 | [tasks.md](tasks.md) 第 1／2／3 节全勾；W01 50/50、W02 10/10、W03 13/13、W04 9/9、W05 10/10、W06 服务层+GUI 交叉、W07 采样 |
 | 是否推送 | 仅本机提交；**未经指示不 push、不打 tag**（推送需同时覆盖 `gitee` 与 `origin`） |
 

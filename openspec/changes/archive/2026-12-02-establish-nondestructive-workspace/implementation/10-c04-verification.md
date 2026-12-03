@@ -145,13 +145,13 @@ W01–W07 在 Release 构建 + 辅助功能／截屏授权的 AX 自动化下逐
 
 | ID | 状态 | 证据与关键数值 |
 | --- | --- | --- |
-| W01 | **pass（AX 自动化真 GUI + 截图）** | 见下方「W01 执行记录」。日志 `gui-automation/w01-run15.log`、步骤 jsonl `gui/w01-gui-autotest.jsonl`、截图 `gui/W01-*.png`、成片 `gui/{tag}-pass1/pass2/global-only/crop-only.png`。 |
-| W02 | **pass（AX 自动化真 GUI，10/10 步）** | 见「W02 执行记录」。`gui-automation/w02-run4.log`、`gui/w02-gui-autotest.jsonl`、`gui/W02-during-compare.png`。 |
-| W03 | **pass（AX 自动化真 GUI，13/13 步）** | 见「W03 执行记录」。`gui-automation/w03-run4.log`、`gui/w03-gui-autotest.jsonl`。故障由 `LUMICRAFT_VERIFY_FAULT=archive-write` 注入。 |
-| W04 | **pass（AX 自动化真 GUI，9/9 步）** | 见「W04 执行记录」。`gui-automation/w04-run2.log`、`gui/w04-gui-autotest.jsonl`。 |
-| W05 | **pass（AX 自动化真 GUI，10/10 步）** | 见「W05 执行记录」。`gui-automation/w05-run8.log`、`gui/w05-*.png`、`gui/w05-summary.json`。 |
+| W01 | **pass（AX 自动化真 GUI + 截图）** | 见下方「W01 执行记录」。步骤逐条落 `gui/w01-gui-autotest.jsonl`（**累计多轮，最后 50 行即最终轮 50/50 全过**；更早的失败轮次如 44/50 的控制台日志留在 `gui-automation/w01-run*.log`，只作过程记录，不作结论出处）；汇总 `gui/w01-summary.json`；截图 `gui/W01-*.png`；成片 `gui/{tag}-pass1/pass2/global-only/crop-only.png`。 |
+| W02 | **pass（AX 自动化真 GUI，10/10 步）** | 见「W02 执行记录」。`gui/w02-gui-autotest.jsonl`（最后 10 行全过）+ `gui/w02-summary.json`（10 步 ok=10 fail=0）；截图 `gui/W02-during-compare.png`。 |
+| W03 | **pass（AX 自动化真 GUI，13/13 步）** | 见「W03 执行记录」。`gui/w03-gui-autotest.jsonl`（最后 13 行全过）+ `gui/w03-export-despite-failure.png`。故障由 `LUMICRAFT_VERIFY_FAULT=archive-write` 注入。 |
+| W04 | **pass（AX 自动化真 GUI，9/9 步）** | 见「W04 执行记录」。`gui/w04-gui-autotest.jsonl`（最后 9 行全过）。 |
+| W05 | **pass（AX 自动化真 GUI，10/10 步）** | 见「W05 执行记录」。`gui/w05-gui-autotest.jsonl`（最后 10 行全过）、`gui/w05-summary.json`、`gui/w05-*.png`（全幅／裁片／扩大／重开／alpha 夹具）。 |
 | W06 | **pass（服务层为主 + 真 GUI 交叉）** | 见「W06 执行记录」。像素级逐通道比对在服务层 `composition_pixels`／`observation` 取证，GUI 侧由 W05 的子矩形检查与 W03／W04 的导出行为交叉印证。 |
-| W07 | **pass（真 GUI 采样 + C03 同口径补测 + 租约／驻留实采）** | 见「W07 执行记录」。`gui/w07-stats.json`、`gui/w07-supplement.json`、`gui/w07c-budget-cache.json`、逐事件 `gui/w07-gui-sampling.jsonl`、`gui/w07c-gui-autotest.jsonl`（10/10 步）、逐 200ms 内存曲线 `gui/w07-mem.jsonl`。 |
+| W07 | **pass（真 GUI 采样 + C03 同口径补测 + 租约／驻留实采）** | 见「W07 执行记录」。`gui/w07-stats.json`、`gui/w07-supplement.json`、`gui/w07c-budget-cache.json`、逐事件 `gui/w07-gui-sampling.jsonl`、`gui/w07c-gui-autotest.jsonl`（最后 10 行全过）、控制台 `gui-automation/w07b-final.log`／`w07c-final.log`、逐 200ms 内存曲线 `gui/mem-c04-prod.jsonl`。 |
 
 ### W01 执行记录（Release 真 GUI，50/50 步通过）
 
@@ -393,7 +393,20 @@ W07 的租约实采暴露 `CacheStats.bytes` 恒 0（§4 第 7 条）与诊断�
 | hygiene / fmt / clippy `-D warnings` | 全 ok | pass |
 | `cargo test --workspace` | **296 passed / 0 failed / 22 ignored**（新增 `cache::tests::stats_report_resident_bytes_not_always_zero`） | pass |
 | `node --test apps/desktop/src/region.test.js` | 17 passed / 0 failed | pass |
-| Release 重编 + W07c 复跑 | `c04_w07c.py` **10/10 步通过**，`gui/w07c-budget-cache.json` | pass |
+| Release 重编 + W07c 复跑 | `c04_w07c.py` **10/10 步通过**，`gui/w07c-budget-cache.json`、`gui-automation/w07c-final.log` | pass |
+
+重编之后那 22 条 ignored 不能沿用 §1 的旧结果，逐条以 `--ignored` 重跑（日志同目录 `rr-*.log`）：
+
+| 步骤 | 命令 | 实测 | 结论 |
+| --- | --- | --- | --- |
+| RAW 后端 | `cargo test -p lumicraft-io --test raw_e2e -- --ignored --test-threads=1` | 9 passed / 0 failed，18.32s | pass |
+| RAW 对照 | `cargo test -p lumicraft-io --test raw_reference_e2e -- --ignored --test-threads=1` | 6 passed / 0 failed，8.32s | pass |
+| 夹具端到端 | `cargo test -p lumicraft-io --test fixtures_e2e -- --ignored` | 2 passed / 0 failed | pass |
+| 管线端到端 | `cargo test -p lumicraft-io --test pipeline_e2e -- --ignored --test-threads=1` | 1 passed / 0 failed，105.72s | pass |
+| io 定向单测 | `cargo test -p lumicraft-io --lib -- --ignored` | 3 passed / 0 failed | pass |
+| 服务矩阵 RAW | `cargo test -p lumicraft-service --test matrix_e2e -- --ignored` | 1 passed / 0 failed | pass |
+
+合计 **9+6+2+1+3+1 = 22**，与门禁里的 ignored 数一一对上，无一条以"被跳过"充当通过。
 
 ## 6. 矩阵「必测交错与取证」逐条覆盖核对
 

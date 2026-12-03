@@ -78,6 +78,10 @@
 
 ## 未覆盖项（如实登记，不并入契约）
 
-- GUI 采样侧的 `ResourceBudget` 实时占用／等待与 LRU 缓存驻留深度**没有可观测出口**，
-  C04 未采（`untested`）；租约行为只有服务层断言。补观测点由 C05／C06 的接口交接提出，
-  见 `archive/2026-12-02-establish-nondestructive-workspace/implementation/11-c05-onwards-handoff.md`。
+- 诊断原先把缓存驻留只回给前端：`CacheStats.bytes` 恒 0（驻留记在私有字段、`stats()` 从未带上），
+  C04 已在 W07 实采中发现并修正为单一来源，同时让快照落 `production.jsonl` 才有复核出口。
+- **`BudgetKind::IpcCopy` 在生产链路上从未被申请**（实测恒 0），而视口帧确实走二进制 IPC——
+  属记账缺位，本规范不追认"IPC 无拷贝"。补记账或删除该 kind 由 C05／C06 处理。
+- 内存归属只到"主进程 + WebContent"两列 RSS；平台解码器与 IOSurface 不可归属。
+  C04 的采样数字**不是**发布性能基线（留给 C12）。
+  交接细节见 `openspec/changes/archive/2026-12-02-establish-nondestructive-workspace/implementation/11-c05-onwards-handoff.md`。
