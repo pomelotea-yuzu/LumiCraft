@@ -129,7 +129,10 @@ fn killed_inside_transaction_restores_the_previous_revision() {
     let archive = Archive::open(&dir).unwrap();
     let stored = archive.stored_revision(&binding).unwrap();
     assert_eq!(stored, Some(1), "未提交的那版不得留下");
-    let record = match archive.lookup(&binding, &versions()).unwrap() {
+    let record = match archive
+        .lookup(&binding, SourceKind::Raw, (100, 100))
+        .unwrap()
+    {
         Lookup::Matched(record) => record,
         other => panic!("必须读回完整 A: {other:?}"),
     };
@@ -174,7 +177,10 @@ fn killed_after_commit_recovers_the_committed_revision() {
 
     let archive = Archive::open(&dir).unwrap();
     assert_eq!(archive.stored_revision(&binding).unwrap(), Some(2));
-    let record = match archive.lookup(&binding, &versions()).unwrap() {
+    let record = match archive
+        .lookup(&binding, SourceKind::Raw, (100, 100))
+        .unwrap()
+    {
         Lookup::Matched(record) => record,
         other => panic!("提交后强杀必须恢复完整 B: {other:?}"),
     };
