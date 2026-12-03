@@ -48,6 +48,12 @@ const state = {
   doc: { global: {}, crop: null, gradient: null },
   draft: null,
   gesture: null,
+  gesturePending: null,
+  intent: 0,
+  patchSeq: 0,
+  patchInFlight: null,
+  pendingPatches: null,
+  pendingCommit: false,
   panel: null,
   panelModel: null,
   revision: 0,
@@ -300,35 +306,83 @@ async function requestPreview() {
   }
 }
 
-// ---- 手势：一次拖动 = 一个修订 ----
+// ---- 手势：显式意图 + 补丁序号；一次拖动 = 一个修订 ----
 async function ensureGesture() {
   if (state.compare) throw new Error("「前」对比下不可编辑");
-  if (!state.gesture) {
-    state.gesture = await invoke("prod_gesture_begin");
-  }
-  return state.gesture;
+  if (state.gesture) return state.gesture;
+  if (state.gesturePending) return state.gesturePending;
+  state.gesturePending = (async () => {
+    const intent = ++state.intent;
+    const token = await invoke("prod_gesture_begin_intent", { req: { intent } });
+    state.gesture = { ...token, intent };
+    state.patchSeq = 0;
+    return state.gesture;
+  })().finally(() => {
+    state.gesturePending = null;
+  });
+  return state.gesturePending;
 }
 
-async function applyPatches(patches, { commit = false } = {}) {
-  if (!patches.length) return;
-  const token = await ensureGesture();
-  const out = await invoke("prod_gesture_apply", { token, patches });
-  state.draft = out.draft;
-  state.editGeneration = out.renderGeneration ?? state.editGeneration;
-  syncControlsFrom(state.draft);
-  await refreshStatus();
-  if (commit) {
-    await commitGesture();
-  } else {
-    await requestPreview();
+async function sendBatch(patches) {
+  const gesture = await ensureGesture();
+  const seq = ++state.patchSeq;
+  try {
+    const out = await invoke("prod_gesture_apply_intent", {
+      req: { token: { session: gesture.session, gesture: gesture.gesture }, intent: gesture.intent, seq, patches },
+    });
+    state.draft = out.draft;
+    state.editGeneration = out.renderGeneration ?? state.editGeneration;
+    syncControlsFrom(state.draft);
+    await refreshStatus();
+  } catch (error) {
+    // 首批非法由 Rust 作废该意图：不留草稿，下一次输入重新登记
+    if (seq === 1) {
+      state.gesture = null;
+      state.pendingPatches = null;
+      state.pendingCommit = false;
+    }
+    throw error;
   }
+}
+
+/** 最多一个在途补丁、一个可替换的待办目标；松手优先冲刷最新目标再确认。 */
+function applyPatches(patches, { commit = false } = {}) {
+  if (!patches.length) return Promise.resolve();
+  if (state.patchInFlight) {
+    state.pendingPatches = patches;
+    state.pendingCommit = state.pendingCommit || commit;
+    return state.patchInFlight;
+  }
+  state.patchInFlight = (async () => {
+    let next = patches;
+    let doCommit = commit;
+    while (next) {
+      await sendBatch(next);
+      next = state.pendingPatches;
+      state.pendingPatches = null;
+      doCommit = doCommit || state.pendingCommit;
+      state.pendingCommit = false;
+    }
+    if (doCommit) {
+      await commitGesture();
+    } else {
+      await requestPreview();
+    }
+  })().finally(() => {
+    state.patchInFlight = null;
+  });
+  return state.patchInFlight;
 }
 
 async function commitGesture() {
   if (!state.gesture) return;
-  const token = state.gesture;
+  const gesture = state.gesture;
   state.gesture = null;
-  const out = await invoke("prod_gesture_commit", { token });
+  state.pendingPatches = null;
+  state.pendingCommit = false;
+  const out = await invoke("prod_gesture_commit_intent", {
+    req: { token: { session: gesture.session, gesture: gesture.gesture }, intent: gesture.intent },
+  });
   state.revision = out.revision;
   state.imagingId = out.imagingId;
   state.doc = out.document ?? state.doc;
@@ -340,11 +394,29 @@ async function commitGesture() {
   await requestPreview();
 }
 
+/** 松手先冲刷最新目标，再确认一次；在途补丁期间只登记"待确认"。 */
+async function finishGesture() {
+  if (state.patchInFlight) {
+    state.pendingCommit = true;
+    await state.patchInFlight;
+    return;
+  }
+  await commitGesture();
+}
+
 async function cancelGesture() {
-  if (!state.gesture) return;
-  const token = state.gesture;
+  const gesture = state.gesture;
+  const pendingIntent = state.gesturePending ? state.intent : null;
   state.gesture = null;
-  await invoke("prod_gesture_cancel", { token }).catch(() => {});
+  state.pendingPatches = null;
+  state.pendingCommit = false;
+  if (gesture) {
+    await invoke("prod_gesture_cancel_intent", { req: { intent: gesture.intent } }).catch(() => {});
+  } else if (pendingIntent !== null) {
+    // 取消先于 begin/apply 抵达：Rust 登记墓碑，迟到的 begin 不得复活
+    await invoke("prod_gesture_cancel_intent", { req: { intent: pendingIntent } }).catch(() => {});
+  }
+  if (!gesture && pendingIntent === null) return;
   state.draft = null;
   syncControlsFrom(state.doc);
   await requestPreview();
@@ -546,7 +618,7 @@ canvas.addEventListener("pointercancel", async () => {
 // 设计 §1 的 Esc 入口：画布与滑杆的未完成手势都整笔丢弃，回到已确认显示。
 // 此前只有 pointercancel 走这条路，键盘用户按 Esc 什么都不会发生。
 window.addEventListener("keydown", async (event) => {
-  if (event.key !== "Escape" || !state.gesture) return;
+  if (event.key !== "Escape" || (!state.gesture && !state.gesturePending)) return;
   event.preventDefault();
   state.pendingPointer = null;
   await cancelGesture();
@@ -585,7 +657,7 @@ function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
     if (!open) return;
     open = false;
     try {
-      await commitGesture();
+      await finishGesture();
     } catch (error) {
       fail(error?.message || String(error));
     }
@@ -701,7 +773,7 @@ function bindDisc(disc, face) {
     drag = null;
     face.releasePointerCapture?.(event.pointerId);
     try {
-      await commitGesture();
+      await finishGesture();
     } catch (error) {
       fail(error?.message || String(error));
     }
@@ -718,8 +790,8 @@ function bindDisc(disc, face) {
 // ---- 按钮与切换 ----
 document.getElementById("commit").addEventListener("click", async () => {
   try {
-    if (state.gesture) {
-      await commitGesture();
+    if (state.gesture || state.gesturePending) {
+      await finishGesture();
     } else {
       status("没有待确认的草稿（同值提交本来就不产生修订）");
     }
@@ -976,6 +1048,11 @@ async function pickAndOpen() {
     state.lastFrameSeq = 0;
     state.pan = { x: 0, y: 0 };
     state.gesture = null;
+    state.intent = 0;
+    state.patchSeq = 0;
+    state.patchInFlight = null;
+    state.pendingPatches = null;
+    state.pendingCommit = false;
     state.draft = null;
     state.taskId = null;
     state.compare = false;

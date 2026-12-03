@@ -506,6 +506,98 @@ impl EditorService {
         Ok(restored)
     }
 
+    /// 登记显式意图；注册阶段不动草稿，第一批合法有效变化到来才建。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、冻结、意图已结算或已有其它编辑权持有者。
+    pub fn begin_gesture_intent(&self, intent: u64) -> Result<GestureToken, ServiceError> {
+        let mut state = lock(&self.state)?;
+        state
+            .ledger
+            .as_mut()
+            .ok_or(ServiceError::NoSession)?
+            .begin_intent(intent)
+            .map_err(Into::into)
+    }
+
+    /// 显式意图的批量补丁：整批先校验再落地，补丁序号必须严格递增。
+    ///
+    /// # Errors
+    ///
+    /// 令牌／意图／序号不符、内容非法或冻结。
+    pub fn draft_apply_intent(
+        &self,
+        token: GestureToken,
+        intent: u64,
+        seq: u64,
+        patches: &[EditPatch],
+    ) -> Result<EditDocument, ServiceError> {
+        {
+            let mut state = lock(&self.state)?;
+            state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let draft = ledger.apply_intent(token, intent, seq, patches)?;
+            if draft.content_key() != ledger.confirmed().content_key() {
+                state.draft = draft.global.clone();
+            }
+            Ok(draft)
+        }
+        .inspect(|_| self.sync_preview_generations())
+    }
+
+    /// 确认显式意图：内容变了才产生一个修订；重复结束返回受控回执。
+    ///
+    /// # Errors
+    ///
+    /// 令牌／意图过期或冻结。
+    pub fn draft_commit_intent(
+        &self,
+        token: GestureToken,
+        intent: u64,
+    ) -> Result<CommitOutcome, ServiceError> {
+        let outcome = {
+            let mut state = lock(&self.state)?;
+            let outcome = {
+                let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+                let outcome = ledger.commit_intent(token, intent)?;
+                (
+                    outcome,
+                    ledger.revision(),
+                    ledger.confirmed().global.clone(),
+                )
+            };
+            state.revision = outcome.1;
+            state.draft = outcome.2;
+            outcome.0
+        };
+        self.sync_preview_generations();
+        if matches!(outcome, CommitOutcome::Committed { .. }) {
+            self.publish_committed()?;
+        }
+        Ok(outcome)
+    }
+
+    /// 取消显式意图；可以早于 begin 抵达（登记墓碑，迟到 begin 被拒）。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话。
+    pub fn draft_cancel_intent(&self, intent: u64) -> Result<EditDocument, ServiceError> {
+        let restored = {
+            let mut state = lock(&self.state)?;
+            let restored = state
+                .ledger
+                .as_mut()
+                .ok_or(ServiceError::NoSession)?
+                .cancel_intent(intent);
+            state.draft = restored.global.clone();
+            restored
+        };
+        self.sync_preview_generations();
+        Ok(restored)
+    }
+
     /// 撤销：恢复完整文档内容，作为**新修订**发布并排队保存。
     ///
     /// # Errors

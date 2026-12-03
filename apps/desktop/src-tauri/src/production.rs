@@ -811,6 +811,107 @@ pub fn prod_gesture_cancel(
     Ok(json!({ "document": document_json(&restored) }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentBeginReq {
+    pub intent: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentApplyReq {
+    pub token: GestureTokenReq,
+    pub intent: u64,
+    pub seq: u64,
+    pub patches: Vec<PatchReq>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentRefReq {
+    pub intent: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentCommitReq {
+    pub token: GestureTokenReq,
+    pub intent: u64,
+}
+
+/// 登记一次显式意图（会话内单调编号）；不建草稿。
+#[tauri::command]
+pub fn prod_gesture_begin_intent(
+    state: State<'_, ProdState>,
+    req: IntentBeginReq,
+) -> Result<serde_json::Value, String> {
+    let token = state
+        .service
+        .begin_gesture_intent(req.intent)
+        .map_err(|e| state.fail(e))?;
+    Ok(token_json(token))
+}
+
+/// 应用一批补丁：整批校验、序号严格递增；首批非法不建草稿。
+#[tauri::command]
+pub fn prod_gesture_apply_intent(
+    state: State<'_, ProdState>,
+    req: IntentApplyReq,
+) -> Result<serde_json::Value, String> {
+    if req.patches.is_empty() || req.patches.len() > 8 {
+        return Err(state.fail(ServiceError::Fault("bad_patch_batch")));
+    }
+    let mut built = Vec::with_capacity(req.patches.len());
+    for patch in req.patches {
+        built.push(to_patch(patch).map_err(|code| state.fail(ServiceError::Fault(code)))?);
+    }
+    let draft = state
+        .service
+        .draft_apply_intent(req.token.token(), req.intent, req.seq, &built)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "draft": document_json(&draft),
+        "renderGeneration": state.service.render_generation(),
+    }))
+}
+
+/// 确认显式意图；重复结束返回 `unchanged` 回执。
+#[tauri::command]
+pub fn prod_gesture_commit_intent(
+    state: State<'_, ProdState>,
+    req: IntentCommitReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .draft_commit_intent(req.token.token(), req.intent)
+        .map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    Ok(json!({
+        "outcome": if matches!(outcome, CommitOutcome::Committed { .. }) { "committed" } else { "unchanged" },
+        "revision": snapshot.revision,
+        "imagingId": snapshot.imaging_id(),
+        "document": state.service.document().map(|d| document_json(&d)),
+        "renderGeneration": state.service.render_generation(),
+        "save": save_state_json(&state.service.save_state()),
+    }))
+}
+
+/// 取消显式意图（可早于 begin 抵达）。
+#[tauri::command]
+pub fn prod_gesture_cancel_intent(
+    state: State<'_, ProdState>,
+    req: IntentRefReq,
+) -> Result<serde_json::Value, String> {
+    let restored = state
+        .service
+        .draft_cancel_intent(req.intent)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "document": document_json(&restored) }))
+}
+
 /// 撤销：恢复完整文档内容并作为新修订发布（同时排队保存）。
 #[tauri::command]
 pub fn prod_undo(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {

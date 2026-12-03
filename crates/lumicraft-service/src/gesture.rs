@@ -92,6 +92,8 @@ pub enum LedgerError {
     StaleGesture,
     /// 没有活跃手势。
     NoGesture,
+    /// 活跃手势已由显式意图持有：旧入口不得接管。
+    GestureOwned,
     /// 离页冻结中：不得开始新手势或确认。
     Frozen,
     /// 历史里没有可撤销／可重做的条目。
@@ -110,6 +112,7 @@ impl LedgerError {
             Self::StaleSession => "service.stale.session",
             Self::StaleGesture => "service.stale.gesture",
             Self::NoGesture => "service.gesture.none",
+            Self::GestureOwned => "service.gesture.owned",
             Self::Frozen => "service.stale.frozen",
             Self::HistoryEmpty => "service.history.empty",
             Self::Document(_) => "service.document.invalid",
@@ -134,9 +137,20 @@ impl std::error::Error for LedgerError {}
 #[derive(Debug)]
 struct ActiveGesture {
     token: GestureToken,
+    /// 显式意图编号；旧隐式手势为 `None`，显式手势的补丁序号从 1 起严格递增。
+    intent: Option<u64>,
     draft: EditDocument,
     /// 草稿代次：每次 `apply` 递增，供渲染侧区分同一手势内的连续预览。
     generation: u64,
+    last_seq: u64,
+}
+
+/// 已登记、尚未落下第一批合法变化的显式意图。
+#[derive(Debug, Clone, Copy)]
+struct PendingGesture {
+    intent: u64,
+    token: GestureToken,
+    last_seq: u64,
 }
 
 /// 编辑账本。
@@ -150,6 +164,9 @@ pub struct EditLedger {
     opened_revision: u64,
     confirmed: RevisionRecord,
     gesture: Option<ActiveGesture>,
+    pending: Option<PendingGesture>,
+    /// 已结算（确认或取消）的最大意图号：迟到 begin 一律拒绝。
+    settled_high: u64,
     next_gesture: u64,
     /// 渲染代次：任何会改变画面的状态变化（草稿、确认、撤销、重做、取消）都推进它。
     /// 预览票据用它作栅栏，因此**草稿帧与确认帧也不会互相覆盖**。
@@ -186,6 +203,8 @@ impl EditLedger {
             opened_revision: revision,
             confirmed,
             gesture: None,
+            pending: None,
+            settled_high: 0,
             next_gesture: 0,
             render_generation: 0,
             undo: Vec::new(),
@@ -280,6 +299,9 @@ impl EditLedger {
     ///
     /// 见 [`LedgerError`]。
     pub fn apply_implicit(&mut self, patches: &[EditPatch]) -> Result<EditDocument, LedgerError> {
+        if self.gesture.as_ref().is_some_and(|g| g.intent.is_some()) || self.pending.is_some() {
+            return Err(LedgerError::GestureOwned);
+        }
         if self.gesture.is_none() {
             self.begin_gesture()?;
         }
@@ -293,6 +315,9 @@ impl EditLedger {
     ///
     /// 见 [`LedgerError`]。
     pub fn commit_current(&mut self) -> Result<CommitOutcome, LedgerError> {
+        if self.gesture.as_ref().is_some_and(|g| g.intent.is_some()) || self.pending.is_some() {
+            return Err(LedgerError::GestureOwned);
+        }
         match self.gesture.as_ref().map(|g| g.token) {
             Some(token) => self.commit(token),
             None => Ok(CommitOutcome::Unchanged {
@@ -311,6 +336,9 @@ impl EditLedger {
         if self.frozen {
             return Err(LedgerError::Frozen);
         }
+        if self.pending.is_some() || self.gesture.as_ref().is_some_and(|g| g.intent.is_some()) {
+            return Err(LedgerError::GestureOwned);
+        }
         self.next_gesture += 1;
         let token = GestureToken {
             session: self.session_generation,
@@ -318,10 +346,187 @@ impl EditLedger {
         };
         self.gesture = Some(ActiveGesture {
             token,
+            intent: None,
             draft: self.confirmed.document.clone(),
             generation: 0,
+            last_seq: 0,
         });
         Ok(token)
+    }
+
+    /// 登记一个显式意图（前端在发出任何异步请求前分配的单调编号）。
+    /// 注册阶段**不动草稿**：第一批合法且有效的变化到来时才建。
+    ///
+    /// # Errors
+    ///
+    /// 冻结、意图已结算、或已有其它手势／意图持有编辑权。
+    pub fn begin_intent(&mut self, intent: u64) -> Result<GestureToken, LedgerError> {
+        if self.frozen {
+            return Err(LedgerError::Frozen);
+        }
+        if intent <= self.settled_high {
+            return Err(LedgerError::StaleGesture);
+        }
+        if self.gesture.is_some() || self.pending.is_some() {
+            return Err(LedgerError::GestureOwned);
+        }
+        self.next_gesture += 1;
+        let token = GestureToken {
+            session: self.session_generation,
+            gesture: self.next_gesture,
+        };
+        self.pending = Some(PendingGesture {
+            intent,
+            token,
+            last_seq: 0,
+        });
+        Ok(token)
+    }
+
+    /// 显式意图的批量补丁：整批先校验再落地，序号必须严格递增。
+    ///
+    /// 第一批非法会作废该意图且不留草稿；手势中途的非法批保持上一候选，
+    /// 不推进补丁序号。
+    ///
+    /// # Errors
+    ///
+    /// 会话／令牌／意图／序号不符、冻结或文档非法。
+    pub fn apply_intent(
+        &mut self,
+        token: GestureToken,
+        intent: u64,
+        seq: u64,
+        patches: &[EditPatch],
+    ) -> Result<EditDocument, LedgerError> {
+        if self.frozen {
+            return Err(LedgerError::Frozen);
+        }
+        if token.session != self.session_generation {
+            return Err(LedgerError::StaleSession);
+        }
+        if let Some(active) = self.gesture.as_ref() {
+            if active.intent != Some(intent) || active.token != token {
+                return Err(LedgerError::StaleGesture);
+            }
+            if seq != active.last_seq + 1 {
+                return Err(LedgerError::StaleGesture);
+            }
+            let normalized = self.apply_batch(active.draft.clone(), patches)?;
+            let same = active.draft.content_key().eq(&normalized.content_key());
+            let active = self.gesture.as_mut().ok_or(LedgerError::NoGesture)?;
+            active.last_seq = seq;
+            if !same {
+                active.draft = normalized.clone();
+                active.generation += 1;
+                self.render_generation += 1;
+            }
+            return Ok(normalized);
+        }
+        let Some(pending) = self.pending.as_ref() else {
+            return Err(LedgerError::NoGesture);
+        };
+        if pending.intent != intent || pending.token != token {
+            return Err(LedgerError::StaleGesture);
+        }
+        if seq != pending.last_seq + 1 {
+            return Err(LedgerError::StaleGesture);
+        }
+        let normalized = match self.apply_batch(self.confirmed.document.clone(), patches) {
+            Ok(doc) => doc,
+            Err(error) => {
+                // 首批非法：意图作废，不留草稿，也不接受迟到的确认
+                self.pending = None;
+                self.settled_high = self.settled_high.max(intent);
+                return Err(error);
+            }
+        };
+        if normalized.content_key() == self.confirmed.content_key {
+            if let Some(pending) = self.pending.as_mut() {
+                pending.last_seq = seq;
+            }
+            return Ok(normalized);
+        }
+        self.pending = None;
+        self.gesture = Some(ActiveGesture {
+            token,
+            intent: Some(intent),
+            draft: normalized.clone(),
+            generation: 1,
+            last_seq: seq,
+        });
+        self.render_generation += 1;
+        Ok(normalized)
+    }
+
+    /// 确认显式意图：只有内容真的变了才产生一个修订；重复结束返回受控回执。
+    ///
+    /// # Errors
+    ///
+    /// 冻结、会话不符、或意图从未登记（号大于已结算高点）。
+    pub fn commit_intent(
+        &mut self,
+        token: GestureToken,
+        intent: u64,
+    ) -> Result<CommitOutcome, LedgerError> {
+        if self.frozen {
+            return Err(LedgerError::Frozen);
+        }
+        if token.session != self.session_generation {
+            return Err(LedgerError::StaleSession);
+        }
+        if let Some(active) = self.gesture.as_ref() {
+            if active.intent == Some(intent) && active.token == token {
+                let active = self.gesture.take().ok_or(LedgerError::NoGesture)?;
+                self.settled_high = self.settled_high.max(intent);
+                return Ok(self.commit_active(active));
+            }
+            return Err(LedgerError::StaleGesture);
+        }
+        if let Some(pending) = self.pending
+            && pending.intent == intent
+            && pending.token == token
+        {
+            self.pending = None;
+            self.settled_high = self.settled_high.max(intent);
+            return Ok(CommitOutcome::Unchanged {
+                revision: self.revision,
+                document: self.confirmed.document.clone(),
+            });
+        }
+        if intent <= self.settled_high {
+            // 重复结束／已被取消：受控回执，不复活草稿
+            return Ok(CommitOutcome::Unchanged {
+                revision: self.revision,
+                document: self.confirmed.document.clone(),
+            });
+        }
+        Err(LedgerError::StaleGesture)
+    }
+
+    /// 取消显式意图；允许先于 begin 抵达（登记为已结算，迟到 begin 被拒）。
+    ///
+    /// # Errors
+    ///
+    /// 不报错：取消总是收敛到当前确认文档。
+    pub fn cancel_intent(&mut self, intent: u64) -> EditDocument {
+        if let Some(active) = self.gesture.as_ref()
+            && active.intent == Some(intent)
+        {
+            self.gesture = None;
+            self.settled_high = self.settled_high.max(intent);
+            self.render_generation += 1;
+            return self.confirmed.document.clone();
+        }
+        if self.pending.is_some_and(|pending| pending.intent == intent) {
+            self.pending = None;
+            self.settled_high = self.settled_high.max(intent);
+            return self.confirmed.document.clone();
+        }
+        if intent > self.settled_high {
+            // 取消先于 begin：登记墓碑，迟到的 begin 不得复活
+            self.settled_high = intent;
+        }
+        self.confirmed.document.clone()
     }
 
     /// 批量应用补丁到草稿：**整批校验通过才一次落地**，中途失败不留半个字段。
@@ -335,17 +540,17 @@ impl EditLedger {
         patches: &[EditPatch],
     ) -> Result<EditDocument, LedgerError> {
         self.check_token(token)?;
-        let mut candidate = self
-            .gesture
-            .as_ref()
-            .ok_or(LedgerError::NoGesture)?
-            .draft
-            .clone();
-        for patch in patches {
-            candidate = apply_patch(&candidate, patch, self.source_kind, self.extent)?;
+        if self.gesture.as_ref().is_some_and(|g| g.intent.is_some()) {
+            return Err(LedgerError::GestureOwned);
         }
-        let normalized = candidate.normalized(self.extent);
-        normalized.validate(self.extent, self.source_kind)?;
+        let normalized = self.apply_batch(
+            self.gesture
+                .as_ref()
+                .ok_or(LedgerError::NoGesture)?
+                .draft
+                .clone(),
+            patches,
+        )?;
         // 整批校验通过才落地：中途失败时草稿保持原样，不会留下半个字段。
         // 与当前草稿同值（含 ±0、重复同值、空批）不推进草稿代次或渲染代次。
         let same_as_draft = self
@@ -372,15 +577,22 @@ impl EditLedger {
             return Err(LedgerError::Frozen);
         }
         self.check_token(token)?;
+        if self.gesture.as_ref().is_some_and(|g| g.intent.is_some()) {
+            return Err(LedgerError::GestureOwned);
+        }
         let active = self.gesture.take().ok_or(LedgerError::NoGesture)?;
+        Ok(self.commit_active(active))
+    }
+
+    fn commit_active(&mut self, active: ActiveGesture) -> CommitOutcome {
         let draft = active.draft.normalized(self.extent);
         let key = draft.content_key();
         if key == self.confirmed.content_key {
             // 同值提交：修订号不动、历史不增、存档不写。
-            return Ok(CommitOutcome::Unchanged {
+            return CommitOutcome::Unchanged {
                 revision: self.revision,
                 document: self.confirmed.document.clone(),
-            });
+            };
         }
         self.push_undo(RevisionRecord {
             revision: self.confirmed.revision,
@@ -395,11 +607,11 @@ impl EditLedger {
             content_key: key,
             document: draft.clone(),
         };
-        Ok(CommitOutcome::Committed {
+        CommitOutcome::Committed {
             revision: self.revision,
             document: draft,
             changed: true,
-        })
+        }
     }
 
     /// 取消草稿：令牌立刻失效，之后的迟到确认必须被拒（Esc／pointercancel）。
@@ -409,6 +621,9 @@ impl EditLedger {
     /// 令牌过期。
     pub fn cancel(&mut self, token: GestureToken) -> Result<EditDocument, LedgerError> {
         self.check_token(token)?;
+        if self.gesture.as_ref().is_some_and(|g| g.intent.is_some()) {
+            return Err(LedgerError::GestureOwned);
+        }
         self.gesture = None;
         // 取消也要推进渲染代次：草稿期间发出的帧无权留在画布上
         self.render_generation += 1;
@@ -511,6 +726,23 @@ impl EditLedger {
 /// # Errors
 ///
 /// 见 [`LedgerError`]。
+impl EditLedger {
+    /// 整批先校验再归一化；中途失败不留半个字段。
+    fn apply_batch(
+        &self,
+        base: EditDocument,
+        patches: &[EditPatch],
+    ) -> Result<EditDocument, LedgerError> {
+        let mut candidate = base;
+        for patch in patches {
+            candidate = apply_patch(&candidate, patch, self.source_kind, self.extent)?;
+        }
+        let normalized = candidate.normalized(self.extent);
+        normalized.validate(self.extent, self.source_kind)?;
+        Ok(normalized)
+    }
+}
+
 fn apply_patch(
     doc: &EditDocument,
     patch: &EditPatch,
@@ -1166,5 +1398,185 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first.content_key(), second.content_key());
+    }
+
+    #[test]
+    fn intent_gesture_commits_latest_complete_target_as_one_revision() {
+        let mut l = ledger();
+        let token = l.begin_intent(1).unwrap();
+        assert!(l.draft().is_none(), "begin 阶段不得建草稿");
+        // A：+1 EV、+0.20 色温
+        l.apply_intent(
+            token,
+            1,
+            1,
+            &[patch("exposure.ev", 1.0), patch("color.temperature", 0.2)],
+        )
+        .unwrap();
+        // C：最新完整目标 +0.30 色温、EV 回 0
+        let candidate = l
+            .apply_intent(token, 1, 2, &[patch("color.temperature", 0.3), ev(0.0)])
+            .unwrap();
+        assert_eq!(global_of(&candidate, "color.temperature"), 0.3);
+        assert_eq!(ev_of(&candidate), 0.0);
+        assert_eq!(
+            l.confirmed().content_key(),
+            EditDocument::baseline().content_key()
+        );
+        assert_eq!(l.revision(), 0, "确认前修订不动");
+        let outcome = l.commit_intent(token, 1).unwrap();
+        assert!(matches!(
+            outcome,
+            CommitOutcome::Committed { revision: 1, .. }
+        ));
+        assert_eq!(l.undo_depth(), 1, "恰一修订");
+        assert_eq!(global_of(l.confirmed(), "color.temperature"), 0.3);
+        // 重复结束：受控回执，不复活草稿
+        assert!(matches!(
+            l.commit_intent(token, 1).unwrap(),
+            CommitOutcome::Unchanged { revision: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn final_target_returning_to_start_commits_zero_revisions() {
+        let mut l = ledger();
+        let token = l.begin_intent(1).unwrap();
+        l.apply_intent(
+            token,
+            1,
+            1,
+            &[patch("exposure.ev", 1.0), patch("color.temperature", 0.2)],
+        )
+        .unwrap();
+        l.apply_intent(
+            token,
+            1,
+            2,
+            &[patch("exposure.ev", 0.0), patch("color.temperature", 0.0)],
+        )
+        .unwrap();
+        assert!(matches!(
+            l.commit_intent(token, 1).unwrap(),
+            CommitOutcome::Unchanged { revision: 0, .. }
+        ));
+        assert_eq!(l.revision(), 0);
+        assert_eq!(l.undo_depth(), 0);
+        assert!(!l.has_draft());
+    }
+
+    #[test]
+    fn first_batch_invalid_leaves_no_draft_and_settles_the_intent() {
+        let mut l = ledger();
+        let token = l.begin_intent(1).unwrap();
+        assert!(matches!(
+            l.apply_intent(token, 1, 1, &[patch("exposure.ev", 99.0)]),
+            Err(LedgerError::Document(_))
+        ));
+        assert!(l.draft().is_none(), "首批非法不得留草稿");
+        assert_eq!(l.revision(), 0);
+        // 迟到的确认不复活旧候选
+        assert!(matches!(
+            l.commit_intent(token, 1).unwrap(),
+            CommitOutcome::Unchanged { revision: 0, .. }
+        ));
+        // 该意图已结算：迟到 begin 与复用都被拒
+        assert_eq!(l.begin_intent(1), Err(LedgerError::StaleGesture));
+        assert!(l.begin_intent(2).is_ok());
+    }
+
+    #[test]
+    fn invalid_middle_batch_keeps_candidate_and_does_not_advance_seq() {
+        let mut l = ledger();
+        let token = l.begin_intent(1).unwrap();
+        l.apply_intent(token, 1, 1, &[patch("exposure.ev", 1.0)])
+            .unwrap();
+        let before = l.draft().cloned().unwrap();
+        assert!(matches!(
+            l.apply_intent(token, 1, 2, &[patch("exposure.ev", 99.0)]),
+            Err(LedgerError::Document(_))
+        ));
+        assert_eq!(l.draft(), Some(&before), "中间批失败保留上一候选");
+        // 同一个序号可以重发合法批
+        l.apply_intent(token, 1, 2, &[patch("exposure.ev", 2.0)])
+            .unwrap();
+        assert_eq!(ev_of(l.draft().unwrap()), 2.0);
+        // 乱序序号被拒
+        assert_eq!(
+            l.apply_intent(token, 1, 2, &[patch("exposure.ev", 1.0)]),
+            Err(LedgerError::StaleGesture)
+        );
+    }
+
+    #[test]
+    fn invalid_final_batch_cancels_without_committing_the_old_candidate() {
+        let mut l = ledger();
+        let token = l.begin_intent(1).unwrap();
+        l.apply_intent(token, 1, 1, &[patch("exposure.ev", 1.0)])
+            .unwrap();
+        assert!(matches!(
+            l.apply_intent(token, 1, 2, &[patch("color.temperature", 9.0)]),
+            Err(LedgerError::Document(_))
+        ));
+        let restored = l.cancel_intent(1);
+        assert_eq!(
+            restored.content_key(),
+            EditDocument::baseline().content_key()
+        );
+        assert_eq!(l.revision(), 0, "失败不得确认旧候选");
+        assert!(!l.has_draft());
+    }
+
+    #[test]
+    fn cancel_before_begin_blocks_the_late_intent_and_duplicate_cancel_is_calm() {
+        let mut l = ledger();
+        l.cancel_intent(7);
+        assert_eq!(l.begin_intent(7), Err(LedgerError::StaleGesture));
+        assert!(l.begin_intent(8).is_ok());
+        // 重复取消不报错、不改状态
+        let restored = l.cancel_intent(8);
+        assert_eq!(
+            restored.content_key(),
+            EditDocument::baseline().content_key()
+        );
+        assert_eq!(
+            l.cancel_intent(8).content_key(),
+            EditDocument::baseline().content_key()
+        );
+    }
+
+    #[test]
+    fn slow_begin_commits_without_a_draft_and_old_entries_cannot_take_the_token() {
+        let mut l = ledger();
+        let token = l.begin_intent(1).unwrap();
+        // 慢 begin：第一批还没来就结束，受控回执且不产生修订
+        assert!(matches!(
+            l.commit_intent(token, 1).unwrap(),
+            CommitOutcome::Unchanged { revision: 0, .. }
+        ));
+        // 旧入口不能接管显式意图
+        let _token = l.begin_intent(2).unwrap();
+        assert_eq!(
+            l.apply_implicit(&[patch("exposure.ev", 1.0)]),
+            Err(LedgerError::GestureOwned)
+        );
+        assert_eq!(l.commit_current(), Err(LedgerError::GestureOwned));
+        assert_eq!(l.begin_gesture(), Err(LedgerError::GestureOwned));
+        let bogus = GestureToken {
+            session: l.session_generation(),
+            gesture: 99,
+        };
+        assert_eq!(
+            l.apply(bogus, &[patch("exposure.ev", 1.0)]),
+            Err(LedgerError::NoGesture)
+        );
+        // 显式意图取消后，旧入口恢复可用
+        l.cancel_intent(2);
+        let legacy = l.begin_gesture().unwrap();
+        l.apply(legacy, &[patch("exposure.ev", 0.5)]).unwrap();
+        assert!(matches!(
+            l.commit(legacy).unwrap(),
+            CommitOutcome::Committed { revision: 1, .. }
+        ));
     }
 }
