@@ -4,10 +4,10 @@
 
 ## 1. 现状
 
-- **T01–T23 完成**（T23 本轮闭环）；**T24–T35、B01–B12 未执行**。
-- 最新提交见 `git log`；最近一次全量门禁 `./scripts/check.sh` 全绿（Node 31/31、cargo 全过），日志 `artifacts/c05-verification/t23-gate.log`。
+- **T01–T24 完成**（T24 本轮闭环，含两处缺陷修复）；**T25–T35、B01–B12 未执行**。
+- 最近一次全量门禁 `./scripts/check.sh` 全绿（Node 36/36、cargo 全过），日志 `artifacts/c05-verification/t24-fix2-gate.log`。
 - 应用当前可继续：普通图 `DSC_0055.JPG` 开着、参数全零、r96（T23 撤销链末端）。RAW 存档为 r72（全零）。
-- 本 change 的逐项记录在 `implementation/`（01–23），其中本轮新增/改写：`22-controls.md`（上一轮）、`23-disc-linkage.md`。
+- 本 change 的逐项记录在 `implementation/`（01–24），本轮新增 `24-input-undo.md`。
 
 ## 2. 环境要点（先读，能省一天）
 
@@ -44,18 +44,18 @@ swiftc -O artifacts/c05-verification/tools/t22.swift -o /tmp/t22
 - T20：`t20-release-build.log`；`t20-ordinary-zero-baseline-r9.png`、`t20-ordinary-after-drag-r4.png`、`t20-ordinary-first-drag-committed.png`、`t20-ordinary-undo-r5.png`、`t20-ordinary-compare-before-fixed.png`、`t20-raw-zero-baseline-r0.png`、`t20-raw-compare-before.png`；导出 `lumicraft-r12.png`（3712×5568）、`lumicraft-r3.png`（5568×3712）。
 - T22：`t22-raw-sweep.jsonl`、`t22-ordinary-sweep.jsonl`（逐行 right/left/reset 值与「已保存 rN」）。
 - T27 夹具级（提前跑过，未勾）：`t27-reference-run.log`（`c05_reference` 7 项全过；实图差分未做）。
-- T23：`t23-disc-linkage.jsonl`（32 行，含首轮失败 5 行）、`t23-gate.log`；工具 `tools/t23.swift`、`t23-run.py`、`t23-run2.py`。
+- T23：`t23-disc-linkage.jsonl`；T24：`t24-input-undo.jsonl`、`t24-final.jsonl`、`t24-fix2-gate.log`；工具 `tools/t23.swift`、`t23-run*.py`。
 
 ## 5. 已修缺陷与未决观察
 
 - 已修：对比切换回填 `renderGeneration`，否则 before 首帧必被 `stale_edit` 拒绝、画面停在「后」（`3868cd0`）。
 - 已修：诊断落盘窗口与盘面几何（`77ee78d`）。
-- 未决：`pointerup` 丢失（转 T24）；WebKit 滑轨上限差一步（归入 T22 记录，服务层已覆盖）；普通图首盘曾出现「一笔被拆成两笔」的两修订（r3/r4，见 `20-gui.md`），与前台切换相关，T24 复查；`tools/` 脚本建议下一步正式挪进 `scripts/probes/`（当前在本机 artifacts，不入库）。
+- `pointerup` 丢失已由 T24 修复（900ms idle 落定／确认快照补）；WebKit 滑轨上限差一步（归入 T22 记录，服务层已覆盖）；普通图首盘曾出现「一笔被拆成两笔」的两修订（r3/r4，见 `20-gui.md`），与前台切换相关，T24 复查；`tools/` 脚本建议下一步正式挪进 `scripts/probes/`（当前在本机 artifacts，不入库）。
 
 ## 6. 下一步（按 `tasks.md`）
 
 - **T23 已完成**：CGEvent 拖动在 WKWebView 盘面真实生效，三盘 19 项＋滑块＋键盘全过；工具 `t23.swift`／`t23-run.py`／`t23-run2.py` 与证据 `t23-disc-linkage.jsonl` 见 `artifacts/c05-verification/`。两个可复用结论：`leftMouseUp` 前留 900 ms 空闲可稳定落定；**裸 CGEvent 键盘不达，须先 AX 设 `kAXFocusedAttribute` 焦点再发方向键**（`focuskey`）。
-- **T24 输入与撤销**：把 `pointerup` 丢失、键盘连发、辅助功能单步、点按、回起点、Escape、窗口失焦纳入；撤销深度与 T18 一致。批量操作前先 `t23 frames` 取实时 AX frame，滚动后坐标会整段平移（滑块可被移出屏外）。
+- **T24 已完成**：全判据真机取证；修了 `bindSlider`（连发/合成 change/失焦）与 `bindDisc`（lostpointercapture/window blur）两处缺陷，见 `implementation/24-input-undo.md`。
 - **T25 对比与离页**（对比修复已入 T20，但按 T25 判据全量）；T26 缓存/单次效果；**T27 实图差分**（夹具级已完成）；T28 质感；T29 像素对照；T30 导出接纳；T31 重开与旧版；T32–T35。
 - T35 归档前：最终构建上由 T23–T31 全量复验，再合并增量规范、移动 change、更新活动与索引。
 

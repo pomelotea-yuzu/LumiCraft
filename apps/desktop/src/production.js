@@ -18,6 +18,7 @@ import {
 import { createPanel, formatValue, panelModel } from "./panel.js";
 import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
+import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
 
 const canvas = document.getElementById("view-canvas");
@@ -668,15 +669,21 @@ canvas.addEventListener("wheel", async (event) => {
   await requestPreview();
 }, { passive: false });
 
-// ---- 滑杆：一次拖动 = 一个手势 ----
+// ---- 滑杆：一段连续输入 = 一个手势（指针 pointerup / 键盘 keyup / 辅助功能 change）----
 function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
-  let open = false;
-  el.addEventListener("pointerdown", () => {
-    open = true;
-  });
-  el.addEventListener("keydown", () => {
-    open = true;
-  });
+  const gesture = createSliderGesture();
+  async function settle(action) {
+    if (!action) return;
+    try {
+      if (action === "cancel") await cancelGesture();
+      else await finishGesture();
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  }
+  el.addEventListener("pointerdown", () => { gesture.pointerDown(); });
+  el.addEventListener("keydown", () => { gesture.keyPressed(); });
+  el.addEventListener("keyup", () => { settle(gesture.keyReleased()); });
   el.addEventListener("input", async () => {
     outEl.textContent = format(Number(el.value));
     try {
@@ -685,18 +692,12 @@ function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
       fail(error?.message || String(error));
     }
   });
-  const finish = async () => {
-    if (!open) return;
-    open = false;
-    try {
-      await finishGesture();
-    } catch (error) {
-      fail(error?.message || String(error));
-    }
-  };
-  el.addEventListener("change", finish);
-  el.addEventListener("pointerup", finish);
-  el.addEventListener("blur", finish);
+  // 浏览器为键盘/辅助功能合成 change：只接受辅助功能单步的独立收尾。
+  el.addEventListener("change", () => { settle(gesture.changed()); });
+  el.addEventListener("pointerup", () => { settle(gesture.pointerUp()); });
+  el.addEventListener("pointercancel", () => { settle(gesture.pointerCancel()); });
+  el.addEventListener("blur", () => { settle(gesture.elementBlur()); });
+  window.addEventListener("blur", () => { settle(gesture.windowBlur()); });
 }
 
 bindSlider(localEl, (v) => {
@@ -811,12 +812,16 @@ function bindDisc(disc, face) {
     }
   };
   face.addEventListener("pointerup", finish);
-  face.addEventListener("pointercancel", async (event) => {
+  const abort = async (event) => {
     if (!drag) return;
     drag = null;
-    face.releasePointerCapture?.(event.pointerId);
-    await cancelGesture();
-  });
+    if (event?.pointerId !== undefined) face.releasePointerCapture?.(event.pointerId);
+    try { await cancelGesture(); } catch (error) { fail(error?.message || String(error)); }
+  };
+  face.addEventListener("pointercancel", abort);
+  face.addEventListener("lostpointercapture", abort);
+  // 窗口失焦时捕获会丢失，pointercancel 可能不到；应用级失焦一律整笔作废。
+  window.addEventListener("blur", abort);
 }
 
 // ---- 按钮与切换 ----
