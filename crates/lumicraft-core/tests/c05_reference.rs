@@ -78,6 +78,10 @@ fn y_of(rgb: [f32; 3]) -> f64 {
     0.2126 * f64::from(rgb[0]) + 0.7152 * f64::from(rgb[1]) + 0.0722 * f64::from(rgb[2])
 }
 
+fn chroma_of(rgb: [f32; 3]) -> f64 {
+    f64::from(rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]))
+}
+
 fn window_rgb(table: &Value, window: &str) -> [f64; 3] {
     let arr = table["windows"][window]["input_rgb"]
         .as_array()
@@ -119,6 +123,15 @@ fn is_contrast_case(params: &Value) -> bool {
     ];
     let map = params.as_object().expect("params");
     map.contains_key("tone.contrast") && map.keys().all(|k| KEYS.contains(&k.as_str()))
+}
+
+fn is_chroma_case(params: &Value) -> bool {
+    const KEYS: [&str; 2] = ["color.vibrance", "color.saturation"];
+    params
+        .as_object()
+        .expect("params")
+        .keys()
+        .all(|k| KEYS.contains(&k.as_str()))
 }
 
 #[test]
@@ -266,6 +279,117 @@ fn contrast_pivots_midgray_and_runs_after_light_with_independent_resets() {
     assert_eq!(render(&contrast_zero, input), out_brightness);
     assert_ne!(out_combo, out_contrast);
     assert_ne!(out_combo, out_brightness);
+}
+
+#[test]
+fn chroma_adjustments_match_the_frozen_reference_table() {
+    let table = table();
+    let cases = table["point_cases"].as_array().expect("cases");
+    let mut checked = 0;
+    for case in cases {
+        let params = &case["params"];
+        if !is_chroma_case(params) {
+            continue;
+        }
+        let id = case["id"].as_str().unwrap();
+        let window = case["window"].as_str().unwrap();
+        let input = window_rgb(&table, window);
+        let out = render(params, input);
+        let expected: Vec<f64> = case["measurements"]["mean_rgb"]
+            .as_array()
+            .expect("mean_rgb")
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        for c in 0..3 {
+            let got = f64::from(out[c]);
+            assert!(
+                (got - expected[c]).abs() <= tol(expected[c]),
+                "{id}[c{c}] {got} vs {} (tol {})",
+                expected[c],
+                tol(expected[c])
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked >= 14, "浓淡用例太少: {checked}");
+}
+
+#[test]
+fn vibrance_weights_low_chroma_and_saturation_is_uniform_with_independent_resets() {
+    let table = table();
+    let ratio_at = |window: &str, params: &Value| {
+        let input = window_rgb(&table, window);
+        let out = render(params, input);
+        chroma_of([out[0], out[1], out[2]])
+            / chroma_of([input[0] as f32, input[1] as f32, input[2] as f32])
+    };
+    let unchanged_at = |window: &str, params: &Value| {
+        let input = window_rgb(&table, window);
+        let out = render(params, input);
+        assert_eq!(
+            [out[0], out[1], out[2]],
+            [input[0] as f32, input[1] as f32, input[2] as f32],
+            "{window} 必须不动"
+        );
+    };
+    let vibrance = |p: f64| params(&[("color.vibrance", p)]);
+    let saturation = |p: f64| params(&[("color.saturation", p)]);
+
+    // 自然饱和度：低色度变化更大；高色度 S≥.70 完全不动；灰块不染色
+    let v_plus = vibrance(0.5);
+    let r_low = ratio_at("chroma_low", &v_plus);
+    let r_mid = ratio_at("chroma_mid", &v_plus);
+    let r_high = ratio_at("chroma_high", &v_plus);
+    assert!(r_low > r_mid && r_mid > r_high, "{r_low} {r_mid} {r_high}");
+    assert!((r_low - 1.3).abs() <= 3e-6);
+    unchanged_at("chroma_high", &v_plus);
+    unchanged_at("chroma_gray", &v_plus);
+    let v_minus = vibrance(-0.5);
+    let m_low = ratio_at("chroma_low", &v_minus);
+    let m_mid = ratio_at("chroma_mid", &v_minus);
+    let m_high = ratio_at("chroma_high", &v_minus);
+    assert!(
+        (1.0 - m_low).abs() > (1.0 - m_mid).abs() && (1.0 - m_mid).abs() > (1.0 - m_high).abs(),
+        "{m_low} {m_mid} {m_high}"
+    );
+    assert!((m_low - 0.7).abs() <= 3e-6);
+    unchanged_at("chroma_high", &v_minus);
+    unchanged_at("chroma_gray", &v_minus);
+
+    // 统一饱和度：低、高色度两块率相同；灰块不染色
+    for (amount, expected) in [(0.5, 1.3), (-0.5, 0.7)] {
+        let p = saturation(amount);
+        let low = ratio_at("chroma_low", &p);
+        let high = ratio_at("chroma_high", &p);
+        assert!((low - high).abs() <= 1e-6, "两块率不一致 {low} vs {high}");
+        assert!((low - expected).abs() <= 3e-6);
+        unchanged_at("chroma_gray", &p);
+    }
+
+    // 组合：先自然饱和度、后统一饱和度；归零一轴等于只保留另一轴
+    let combo = params(&[("color.vibrance", 0.5), ("color.saturation", 0.5)]);
+    let plan = RenderPlan::compile(&snapshot(&combo), RenderTarget::Full).unwrap();
+    assert_eq!(
+        plan.stages(),
+        vec!["io.normalize", "working.vibrance", "working.saturation"]
+    );
+    let input = window_rgb(&table, "chroma_mid");
+    let out_combo = render(&combo, input);
+    let vibrance_zero = params(&[("color.vibrance", 0.0), ("color.saturation", 0.5)]);
+    let saturation_zero = params(&[("color.vibrance", 0.5), ("color.saturation", 0.0)]);
+    assert_eq!(
+        render(&vibrance_zero, input),
+        render(&saturation(0.5), input)
+    );
+    assert_eq!(
+        render(&saturation_zero, input),
+        render(&vibrance(0.5), input)
+    );
+    assert_ne!(out_combo, render(&vibrance(0.5), input));
+    assert_ne!(out_combo, render(&saturation(0.5), input));
+    // 低色度块（S<.18）两步连乘：1.3 × 1.3
+    assert!((ratio_at("chroma_low", &combo) - 1.69).abs() <= 1e-5);
 }
 
 fn params(pairs: &[(&str, f64)]) -> Value {

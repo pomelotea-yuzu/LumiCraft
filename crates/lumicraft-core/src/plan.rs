@@ -182,6 +182,10 @@ pub enum PlanStep {
     LightAdjustments(LightAdjustments),
     /// 中灰反差：在光调之后按本步骤入口 `Y` 与 `.18` 的距离乘一次增益。
     ContrastAdjustment(ContrastAdjustment),
+    /// 自然饱和度：保留 `Y`，低饱和区域增益更大。
+    VibranceAdjustment(VibranceAdjustment),
+    /// 统一饱和度：保留 `Y` 的等比色度增益。
+    SaturationAdjustment(SaturationAdjustment),
     /// **显影后**的局部渐变曝光：按源坐标权重在线性工作 RGB 上乘 `2^(w×EV)`，alpha 不变。
     ///
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
@@ -202,6 +206,8 @@ impl PlanStep {
             Self::OrdinaryWhiteBalance { .. } => "working.white_balance",
             Self::LightAdjustments(_) => "working.light",
             Self::ContrastAdjustment(_) => "working.contrast",
+            Self::VibranceAdjustment(_) => "working.vibrance",
+            Self::SaturationAdjustment(_) => "working.saturation",
             Self::LocalGradientExposure { .. } => "working.local_gradient",
             Self::Crop => "compose.crop",
         }
@@ -379,8 +385,8 @@ impl ImagingSnapshot {
                 if ev != 0.0 {
                     steps.push(PlanStep::WorkingLinearGain { ev });
                 }
-                let temperature = self.param_offset("temperature");
-                let tint = self.param_offset("tint");
+                let temperature = self.param_color("temperature");
+                let tint = self.param_color("tint");
                 if temperature != 0.0 || tint != 0.0 {
                     steps.push(PlanStep::OrdinaryWhiteBalance {
                         temperature_offset: temperature,
@@ -401,6 +407,14 @@ impl ImagingSnapshot {
         let contrast = self.contrast_adjustment();
         if let Some(contrast) = contrast {
             steps.push(PlanStep::ContrastAdjustment(contrast));
+        }
+        let vibrance = self.vibrance_adjustment();
+        if let Some(vibrance) = vibrance {
+            steps.push(PlanStep::VibranceAdjustment(vibrance));
+        }
+        let saturation = self.saturation_adjustment();
+        if let Some(saturation) = saturation {
+            steps.push(PlanStep::SaturationAdjustment(saturation));
         }
         if let Some(gradient) = &self.gradient
             && gradient.exposure_ev != 0.0
@@ -426,7 +440,7 @@ impl ImagingSnapshot {
             .f32(&crate::ParamKey::new(crate::Domain::Exposure, "ev"))
     }
 
-    fn param_offset(&self, name: &str) -> f32 {
+    fn param_color(&self, name: &str) -> f32 {
         self.params
             .f32(&crate::ParamKey::new(crate::Domain::Color, name))
     }
@@ -456,6 +470,24 @@ impl ImagingSnapshot {
             contrast: self.param_tone("contrast"),
         };
         (!contrast.is_identity()).then_some(contrast)
+    }
+
+    /// 自然饱和度；零时返回 `None`。
+    #[must_use]
+    pub fn vibrance_adjustment(&self) -> Option<VibranceAdjustment> {
+        let vibrance = VibranceAdjustment {
+            vibrance: self.param_color("vibrance"),
+        };
+        (!vibrance.is_identity()).then_some(vibrance)
+    }
+
+    /// 统一饱和度；零时返回 `None`。
+    #[must_use]
+    pub fn saturation_adjustment(&self) -> Option<SaturationAdjustment> {
+        let saturation = SaturationAdjustment {
+            saturation: self.param_color("saturation"),
+        };
+        (!saturation.is_identity()).then_some(saturation)
     }
 }
 
@@ -519,6 +551,46 @@ impl ContrastAdjustment {
     pub fn exponent_at(self, y: f32) -> f32 {
         let anchor = (y.max(1e-6) / 0.18).log2().clamp(-2.0, 2.0);
         0.30 * self.contrast * anchor / 2.0
+    }
+}
+
+/// 自然饱和度（设计 §3）：`Y+(RGB−Y)·(1+.60p·(1−s(.18,.70,S)))`，`S` 取本步骤入口。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VibranceAdjustment {
+    pub vibrance: f32,
+}
+
+impl VibranceAdjustment {
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.vibrance == 0.0
+    }
+
+    /// 设计 §3 的色度增益；`S=(max−min)/max(max,1e−6)`，高饱和（`S≥.70`）不动。
+    #[must_use]
+    pub fn gain_at(self, rgb: [f32; 3]) -> f32 {
+        let max = rgb[0].max(rgb[1]).max(rgb[2]);
+        let min = rgb[0].min(rgb[1]).min(rgb[2]);
+        let saturation = (max - min) / max.max(1e-6);
+        1.0 + 0.60 * self.vibrance * (1.0 - smoothstep(0.18, 0.70, saturation))
+    }
+}
+
+/// 统一饱和度（设计 §3）：`Y+(RGB−Y)·(1+.60p)`，`Y` 取本步骤入口。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SaturationAdjustment {
+    pub saturation: f32,
+}
+
+impl SaturationAdjustment {
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.saturation == 0.0
+    }
+
+    #[must_use]
+    pub fn gain(self) -> f32 {
+        1.0 + 0.60 * self.saturation
     }
 }
 
@@ -600,6 +672,18 @@ impl RenderPlan {
     #[must_use]
     pub fn contrast_adjustment(&self) -> Option<ContrastAdjustment> {
         self.snapshot.contrast_adjustment()
+    }
+
+    /// 计划里的自然饱和度；零时为 `None`。
+    #[must_use]
+    pub fn vibrance_adjustment(&self) -> Option<VibranceAdjustment> {
+        self.snapshot.vibrance_adjustment()
+    }
+
+    /// 计划里的统一饱和度；零时为 `None`。
+    #[must_use]
+    pub fn saturation_adjustment(&self) -> Option<SaturationAdjustment> {
+        self.snapshot.saturation_adjustment()
     }
 
     /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。

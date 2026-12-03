@@ -13,14 +13,17 @@ use crate::document::{CropRect, LinearGradient};
 use crate::grid::PixelRegion;
 use crate::plan::LightAdjustments;
 use crate::plan::{ContrastAdjustment, RenderPlan, RenderTarget};
+use crate::plan::{SaturationAdjustment, VibranceAdjustment};
 use crate::work::{SAMPLES_PER_PIXEL, WorkingImage};
 
-/// 逐源像素的全局点算子：白平衡 → 五光调 → 中灰反差 →（后续 T10 再扩）。
+/// 逐源像素的全局点算子：白平衡 → 五光调 → 中灰反差 → 浓淡。
 #[derive(Debug, Clone, Copy, Default)]
 struct PointOps {
     white_balance: Option<[f32; 3]>,
     light: Option<LightAdjustments>,
     contrast: Option<ContrastAdjustment>,
+    vibrance: Option<VibranceAdjustment>,
+    saturation: Option<SaturationAdjustment>,
 }
 
 impl PointOps {
@@ -28,10 +31,19 @@ impl PointOps {
         let white_balance = plan.ordinary_white_balance_gains();
         let light = plan.light_adjustments();
         let contrast = plan.contrast_adjustment();
-        (white_balance.is_some() || light.is_some() || contrast.is_some()).then_some(Self {
+        let vibrance = plan.vibrance_adjustment();
+        let saturation = plan.saturation_adjustment();
+        (white_balance.is_some()
+            || light.is_some()
+            || contrast.is_some()
+            || vibrance.is_some()
+            || saturation.is_some())
+        .then_some(Self {
             white_balance,
             light,
             contrast,
+            vibrance,
+            saturation,
         })
     }
 
@@ -53,11 +65,24 @@ impl PointOps {
             rgb[1] *= gain;
             rgb[2] *= gain;
         }
+        if let Some(vibrance) = self.vibrance {
+            scale_around(luma(rgb), rgb, vibrance.gain_at(*rgb));
+        }
+        if let Some(saturation) = self.saturation {
+            scale_around(luma(rgb), rgb, saturation.gain());
+        }
     }
 }
 
 fn luma(rgb: &[f32; 3]) -> f32 {
     0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
+/// 保留入口 `Y` 的色度缩放：`RGB = Y + (RGB−Y)·gain`（设计 §3 的浓淡）。
+fn scale_around(y: f32, rgb: &mut [f32; 3], gain: f32) {
+    for channel in rgb.iter_mut() {
+        *channel = y + (*channel - y) * gain;
+    }
 }
 
 /// 构图配方：裁剪成片网格 + 显影后的局部渐变。
