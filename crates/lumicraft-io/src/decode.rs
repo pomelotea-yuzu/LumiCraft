@@ -889,9 +889,14 @@ mod tests {
         let mut moved = snapshot.clone();
         moved.versions.source_interpretation = "下一版分流规则".into();
         assert_ne!(moved.imaging_id(), base, "源解释策略变了必须换身份");
+        // C05：普通图不持 RAW 映射版本；它不在身份文本里，且编译会拒绝这个非法组合
         let mut moved = snapshot.clone();
         moved.versions.raw_mapping = Some("2".into());
-        assert_ne!(moved.imaging_id(), base, "映射版本变了必须换身份");
+        assert_eq!(moved.imaging_id(), base, "普通图的 raw_mapping 不进身份");
+        assert!(matches!(
+            RenderPlan::compile(&moved, RenderTarget::Full),
+            Err(lumicraft_core::PlanError::InvalidVersionCombination)
+        ));
         // 版本串确实进了规范文本，而不是恰好没参与
         let canonical: ImagingSnapshot = snapshot.clone();
         assert!(

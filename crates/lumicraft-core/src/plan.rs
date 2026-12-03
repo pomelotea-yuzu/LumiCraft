@@ -184,6 +184,8 @@ pub enum PlanError {
     ParameterNotApplicable(String),
     /// 快照里出现校验表之外的 key。
     UnknownParameter(String),
+    /// 版本组与源类型不自洽（普通图持 `raw_mapping`、或 RAW 缺映射版本）。
+    InvalidVersionCombination,
 }
 
 impl core::fmt::Display for PlanError {
@@ -194,13 +196,62 @@ impl core::fmt::Display for PlanError {
             // key 是稳定标识，可以进日志；用户数值不进
             Self::ParameterNotApplicable(k) => write!(f, "param.unsupported_for_source ({k})"),
             Self::UnknownParameter(k) => write!(f, "param.unknown_key ({k})"),
+            Self::InvalidVersionCombination => write!(f, "plan.invalid_version_combination"),
         }
     }
 }
 
 impl std::error::Error for PlanError {}
 
+fn kind_str(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Ordinary => "ordinary",
+        SourceKind::Raw => "raw",
+    }
+}
+
+/// 显影阶段真正消费的上游带值输入；缓存键与 I/O 必须共用这一份。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DevelopInputs {
+    pub exposure_ev: f32,
+    /// RAW 显影轴；普通图恒为 0（普通图颜色偏移不在显影阶段消费）。
+    pub temperature: f32,
+    pub tint: f32,
+}
+
+/// 真正进入显影工作图的上游参数。颜色偏移与其余项在显影之后执行。
+fn develop_param_keys(kind: SourceKind) -> &'static [&'static str] {
+    match kind {
+        SourceKind::Ordinary => &["exposure.ev"],
+        SourceKind::Raw => &["exposure.ev", "color.temperature", "color.tint"],
+    }
+}
+
 impl ImagingSnapshot {
+    /// 从快照一次性取出上游带值输入，避免 I/O 与缓存各从参数表推导一遍。
+    #[must_use]
+    pub fn develop_inputs(&self) -> DevelopInputs {
+        let fetch = |key: &str| {
+            self.params
+                .iter()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v.as_f32())
+                .unwrap_or(0.0)
+        };
+        match self.source_kind {
+            SourceKind::Ordinary => DevelopInputs {
+                exposure_ev: fetch("exposure.ev"),
+                temperature: 0.0,
+                tint: 0.0,
+            },
+            SourceKind::Raw => DevelopInputs {
+                exposure_ev: fetch("exposure.ev"),
+                temperature: fetch("color.temperature"),
+                tint: fetch("color.tint"),
+            },
+        }
+    }
+
     /// 成像身份：同一快照不管要交付多大一片，这个值都一样（V11）。
     ///
     /// 参数自洽性由 [`RenderPlan::compile`] 与 [`Self::validate_params`] 负责，
@@ -213,9 +264,31 @@ impl ImagingSnapshot {
     /// 身份的规范文本。抽出来是为了让测试能直接断言"顺序无关"，而不是只看摘要相等。
     #[must_use]
     pub fn canonical(&self) -> Vec<String> {
-        // 显影部分与缓存键共用一份文本，只在尾部追加构图与局部两项：
-        // 两处各写一遍迟早会漂移成"改了裁剪但缓存没换"。
-        let mut parts = self.canonical_develop();
+        let mut parts = vec![
+            "source".to_string(),
+            self.source.as_hex().to_string(),
+            "kind".to_string(),
+            kind_str(self.source_kind).to_string(),
+            "engine".to_string(),
+            self.versions.engine.clone(),
+            "interpretation".to_string(),
+            self.versions.source_interpretation.clone(),
+        ];
+        if self.source_kind == SourceKind::Raw {
+            parts.push("raw_mapping".to_string());
+            parts.push(self.versions.raw_mapping.clone().unwrap_or_default());
+        }
+        parts.push("codec".to_string());
+        parts.push(self.versions.codec_policy.clone());
+        // 全部非默认参数；缺席与显式 ±0 在计划入口就等价，不依赖账本先归一化
+        for (key, value) in self.params.iter() {
+            if crate::document::is_default_value(key, value) {
+                continue;
+            }
+            parts.push("param".to_string());
+            parts.push(key.to_string());
+            parts.push(canonical_value(value));
+        }
         parts.push("crop".to_string());
         parts.push(canonical_crop(self.crop));
         parts.push("gradient".to_string());
@@ -223,10 +296,10 @@ impl ImagingSnapshot {
         parts
     }
 
-    /// 显影缓存键：只含**实际影响缓存像素**的上游项（源、版本、全局参数）。
+    /// 显影缓存键：只含**实际影响缓存像素**的上游项。
     ///
-    /// 裁剪与局部渐变发生在显影之后，把它们算进缓存键会让"拖一下裁剪框"重跑一次 RAW
-    /// 显影；反过来，如果局部效果进了这个键，缓存就可能把带错像素的结果复用出去。
+    /// 普通图只有一次 EV 属于上游；RAW 是三轴显影参数。普通图颜色偏移与其余
+    /// 十一项都在显影之后执行，改它们不得重跑显影；编码策略与目标同样不在键里。
     #[must_use]
     pub fn develop_key(&self) -> String {
         digest(&self.canonical_develop())
@@ -239,25 +312,25 @@ impl ImagingSnapshot {
             "source".to_string(),
             self.source.as_hex().to_string(),
             "kind".to_string(),
-            match self.source_kind {
-                SourceKind::Ordinary => "ordinary",
-                SourceKind::Raw => "raw",
-            }
-            .to_string(),
+            kind_str(self.source_kind).to_string(),
             "engine".to_string(),
             self.versions.engine.clone(),
             "interpretation".to_string(),
             self.versions.source_interpretation.clone(),
-            "raw_mapping".to_string(),
-            self.versions.raw_mapping.clone().unwrap_or_default(),
-            "codec".to_string(),
-            self.versions.codec_policy.clone(),
         ];
-        // ParamSet 内部按 key 有序，因此写入顺序不会影响这里
-        for (key, value) in self.params.iter() {
-            parts.push("param".to_string());
-            parts.push(key.to_string());
-            parts.push(canonical_value(value));
+        if self.source_kind == SourceKind::Raw {
+            parts.push("raw_mapping".to_string());
+            parts.push(self.versions.raw_mapping.clone().unwrap_or_default());
+        }
+        for key in develop_param_keys(self.source_kind) {
+            if let Some((_, value)) = self.params.iter().find(|(k, _)| k == key) {
+                if crate::document::is_default_value(key, value) {
+                    continue;
+                }
+                parts.push("param".to_string());
+                parts.push((*key).to_string());
+                parts.push(canonical_value(value));
+            }
         }
         parts
     }
@@ -266,6 +339,7 @@ impl ImagingSnapshot {
     #[must_use]
     pub fn steps(&self) -> Vec<PlanStep> {
         let ev = self.param_ev();
+        let upstream = self.develop_inputs();
         let mut steps = Vec::with_capacity(2);
         match self.source_kind {
             SourceKind::Ordinary => {
@@ -275,13 +349,9 @@ impl ImagingSnapshot {
                 }
             }
             SourceKind::Raw => steps.push(PlanStep::DevelopRaw {
-                ev,
-                temperature_offset: self
-                    .params
-                    .f32(&crate::ParamKey::new(crate::Domain::Color, "temperature")),
-                tint_offset: self
-                    .params
-                    .f32(&crate::ParamKey::new(crate::Domain::Color, "tint")),
+                ev: upstream.exposure_ev,
+                temperature_offset: upstream.temperature,
+                tint_offset: upstream.tint,
             }),
         }
         if let Some(gradient) = &self.gradient
@@ -391,6 +461,13 @@ impl ImagingSnapshot {
     ///
     /// 见 [`PlanError`]。
     pub fn validate_params(&self) -> Result<(), PlanError> {
+        // 版本组与源类型必须自洽：普通图不带 RAW 映射版本，RAW 必须带
+        match (self.source_kind, self.versions.raw_mapping.is_some()) {
+            (SourceKind::Ordinary, true) | (SourceKind::Raw, false) => {
+                return Err(PlanError::InvalidVersionCombination);
+            }
+            _ => {}
+        }
         for (key, value) in self.params.iter() {
             let spec = crate::spec_for_str(key)
                 .ok_or_else(|| PlanError::UnknownParameter(key.to_string()))?;
@@ -487,8 +564,8 @@ pub fn digest(parts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ImageVersions, ImagingSnapshot, PlanError, PlanStep, RenderPlan, RenderTarget,
-        SourceIdentity, TargetError, digest,
+        DevelopInputs, ImageVersions, ImagingSnapshot, PlanError, PlanStep, RenderPlan,
+        RenderTarget, SourceIdentity, TargetError, digest,
     };
     use crate::grid::PixelRegion;
     use crate::param::{C03_KEYS, Domain, ParamKey, ParamSet, ParamValue, SourceKind, c03_specs};
@@ -509,6 +586,8 @@ mod tests {
             let domain = match domain {
                 "exposure" => Domain::Exposure,
                 "color" => Domain::Color,
+                "tone" => Domain::Tone,
+                "detail" => Domain::Detail,
                 "skin" => Domain::Skin,
                 other => panic!("测试里没有 {other} 域"),
             };
@@ -841,10 +920,178 @@ mod tests {
         let mut versioned = base.clone();
         versioned.versions.engine = "0.2.0".into();
         assert_ne!(versioned.develop_key(), key, "成像语义版本变化必须作废缓存");
+        // 编码策略只在成像/计划身份里，不得进工作图键
+        let mut codec = base.clone();
+        codec.versions.codec_policy = "2".into();
+        assert_eq!(codec.develop_key(), key, "编码策略不进工作图键");
+        assert_ne!(codec.imaging_id(), base.imaging_id());
         // 两个键的规范文本只差尾部两项，便于诊断时看清"缓存为什么命中"
         assert_eq!(
             cropped.canonical().len() - cropped.canonical_develop().len(),
             base.canonical().len() - base.canonical_develop().len()
+        );
+    }
+
+    #[test]
+    fn three_identity_layers_follow_the_field_table() {
+        let ordinary = snapshot(SourceKind::Ordinary, &[("exposure.ev", 0.5)]);
+        let dev = ordinary.develop_key();
+        let img = ordinary.imaging_id();
+        let plan = RenderPlan::compile(&ordinary, RenderTarget::Full)
+            .unwrap()
+            .plan_id;
+
+        // 普通图上游：EV 变 ⇒ 三层都变
+        let ev = snapshot(SourceKind::Ordinary, &[("exposure.ev", 0.6)]);
+        assert_ne!(ev.develop_key(), dev);
+        assert_ne!(ev.imaging_id(), img);
+        assert_ne!(
+            RenderPlan::compile(&ev, RenderTarget::Full)
+                .unwrap()
+                .plan_id,
+            plan
+        );
+        // 普通图颜色偏移与十一项下游：显影键不变，成像与计划变
+        for (key, value) in [
+            ("color.temperature", 0.3),
+            ("color.tint", -0.2),
+            ("tone.brightness", 0.3),
+            ("tone.contrast", 0.2),
+            ("color.vibrance", 0.4),
+            ("detail.texture", 0.25),
+            ("detail.dehaze", -0.3),
+        ] {
+            let s = snapshot(SourceKind::Ordinary, &[("exposure.ev", 0.5), (key, value)]);
+            assert_eq!(s.develop_key(), dev, "{key} 不该重跑显影");
+            assert_ne!(s.imaging_id(), img, "{key} 必须换成像身份");
+            assert_ne!(
+                RenderPlan::compile(&s, RenderTarget::Full).unwrap().plan_id,
+                plan,
+                "{key} 必须换计划身份"
+            );
+        }
+        // 裁剪与局部只换成像/计划
+        let mut composed = ordinary.clone();
+        composed.crop = Some(crop());
+        composed.gradient = Some(gradient(1.0));
+        assert_eq!(composed.develop_key(), dev);
+        assert_ne!(composed.imaging_id(), img);
+        // RAW 三轴都进显影键
+        let raw = snapshot(SourceKind::Raw, &[("exposure.ev", 0.5)]);
+        for (key, value) in [
+            ("exposure.ev", 0.8),
+            ("color.temperature", 0.3),
+            ("color.tint", -0.2),
+        ] {
+            let s = snapshot(SourceKind::Raw, &[("exposure.ev", 0.5), (key, value)]);
+            assert_ne!(s.develop_key(), raw.develop_key(), "RAW {key} 必须重显影");
+            assert_ne!(s.imaging_id(), raw.imaging_id());
+        }
+        // raw_mapping 只属于 RAW；变化三层都换
+        let mut mapped = raw.clone();
+        mapped.versions.raw_mapping = Some("2".into());
+        assert_ne!(mapped.develop_key(), raw.develop_key());
+        assert_ne!(mapped.imaging_id(), raw.imaging_id());
+        // 普通图持 raw_mapping、RAW 缺映射都是非法组合
+        let mut bad = ordinary.clone();
+        bad.versions.raw_mapping = Some("1".into());
+        assert!(matches!(
+            RenderPlan::compile(&bad, RenderTarget::Full),
+            Err(PlanError::InvalidVersionCombination)
+        ));
+        let mut unmapped = raw.clone();
+        unmapped.versions.raw_mapping = None;
+        assert!(matches!(
+            RenderPlan::compile(&unmapped, RenderTarget::Full),
+            Err(PlanError::InvalidVersionCombination)
+        ));
+        // 目标只换计划身份
+        let fit = RenderPlan::compile(
+            &ordinary,
+            RenderTarget::Fit {
+                width: 8,
+                height: 6,
+            },
+        )
+        .unwrap();
+        assert_eq!(fit.imaging_id, img);
+        assert_ne!(fit.plan_id, plan);
+        // 修订号不进任何一层；显式 ±0 与缺席在计划入口等价
+        let mut revision = ordinary.clone();
+        revision.revision = 9_999;
+        assert_eq!(revision.develop_key(), dev);
+        assert_eq!(revision.imaging_id(), img);
+        let zero = snapshot(SourceKind::Ordinary, &[("exposure.ev", -0.0)]);
+        let absent = snapshot(SourceKind::Ordinary, &[]);
+        assert_eq!(zero.develop_key(), absent.develop_key());
+        assert_eq!(zero.imaging_id(), absent.imaging_id());
+        // 参数写入顺序不影响身份（Snapshot 直接构造，不经账本）
+        let a = snapshot(
+            SourceKind::Ordinary,
+            &[
+                ("exposure.ev", 0.5),
+                ("tone.brightness", 0.3),
+                ("tone.contrast", 0.2),
+            ],
+        );
+        let b = snapshot(
+            SourceKind::Ordinary,
+            &[
+                ("tone.contrast", 0.2),
+                ("exposure.ev", 0.5),
+                ("tone.brightness", 0.3),
+            ],
+        );
+        assert_eq!(a.canonical(), b.canonical());
+        assert_eq!(a.develop_key(), b.develop_key());
+    }
+
+    #[test]
+    fn develop_inputs_share_the_upstream_field_table() {
+        let ordinary = snapshot(
+            SourceKind::Ordinary,
+            &[
+                ("exposure.ev", 0.5),
+                ("color.temperature", 0.3),
+                ("tone.brightness", 0.2),
+            ],
+        );
+        assert_eq!(
+            ordinary.develop_inputs(),
+            DevelopInputs {
+                exposure_ev: 0.5,
+                temperature: 0.0,
+                tint: 0.0,
+            },
+            "普通图颜色偏移与下游项不进入显影输入"
+        );
+        let raw = snapshot(
+            SourceKind::Raw,
+            &[
+                ("exposure.ev", 0.5),
+                ("color.temperature", 0.3),
+                ("color.tint", -0.2),
+            ],
+        );
+        assert_eq!(
+            raw.develop_inputs(),
+            DevelopInputs {
+                exposure_ev: 0.5,
+                temperature: 0.3,
+                tint: -0.2,
+            }
+        );
+        let zero = snapshot(
+            SourceKind::Raw,
+            &[("exposure.ev", -0.0), ("color.temperature", 0.0)],
+        );
+        assert_eq!(
+            zero.develop_inputs(),
+            DevelopInputs {
+                exposure_ev: 0.0,
+                temperature: 0.0,
+                tint: 0.0,
+            }
         );
     }
 

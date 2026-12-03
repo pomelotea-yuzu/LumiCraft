@@ -463,7 +463,7 @@ impl From<crate::ParamError> for DocumentError {
     clippy::float_cmp,
     reason = "默认值命中判定要求逐位相等，与 ParamSpec::validate 同一口径"
 )]
-fn is_default_value(key: &str, value: &ParamValue) -> bool {
+pub(crate) fn is_default_value(key: &str, value: &ParamValue) -> bool {
     let Some(spec) = spec_for_str(key) else {
         return false;
     };
