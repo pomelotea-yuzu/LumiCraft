@@ -1,4 +1,4 @@
-//! 邻域步骤的源块几何与滑动窗原语（设计 §4）。
+//! 邻域步骤的源块几何、滑动窗原语与三质感执行（设计 §3–§4）。
 //!
 //! 邻域在方向校正后的**未裁剪源网格**上执行：块核心以 `(0,0)` 对齐、`256×128`，
 //! 输入含各活跃步骤半径之和的 halo（全开 46），逐阶段只向中心核心交付。
@@ -7,7 +7,7 @@
 
 use crate::exec::ExecError;
 use crate::grid::PixelRegion;
-use crate::work::{SAMPLES_PER_PIXEL, WorkingImage};
+use crate::work::WorkingImage;
 
 /// 源块核心宽度。
 pub const BLOCK_WIDTH: u32 = 256;
@@ -21,6 +21,43 @@ pub const DEHAZE_RADIUS: u32 = 32;
 pub const CLARITY_RADIUS: u32 = 12;
 /// 纹理的窗口半径。
 pub const TEXTURE_RADIUS: u32 = 2;
+
+/// 三项质感的带值配置；零值时该阶段不执行。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NeighborhoodOps {
+    pub dehaze: f32,
+    pub clarity: f32,
+    pub texture: f32,
+}
+
+impl NeighborhoodOps {
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.dehaze == 0.0 && self.clarity == 0.0 && self.texture == 0.0
+    }
+
+    /// 活跃阶段的半径，固定次序去雾 → 清晰度 → 纹理。
+    #[must_use]
+    pub fn radii(self) -> Vec<u32> {
+        let mut radii = Vec::new();
+        if self.dehaze != 0.0 {
+            radii.push(DEHAZE_RADIUS);
+        }
+        if self.clarity != 0.0 {
+            radii.push(CLARITY_RADIUS);
+        }
+        if self.texture != 0.0 {
+            radii.push(TEXTURE_RADIUS);
+        }
+        radii
+    }
+
+    /// 全开时的单边 halo；无活跃阶段为 0。
+    #[must_use]
+    pub fn total_halo(self) -> u32 {
+        self.radii().iter().sum()
+    }
+}
 
 /// 源块核心网格：与源原点对齐的块，裁到源边界；末行／列可能不满。
 #[must_use]
@@ -107,6 +144,261 @@ pub fn block_scratch_bytes(radii: &[u32]) -> u64 {
 /// # Errors
 ///
 /// 坐标或尺寸换算溢出。
+pub fn box_mean_core(
+    image: &WorkingImage,
+    input: PixelRegion,
+    core: PixelRegion,
+    radius: u32,
+    select: impl Fn([f32; 4]) -> f32,
+) -> Result<Vec<f32>, ExecError> {
+    box_mean_with(
+        input,
+        core,
+        radius,
+        |x, y| image.pixel(x, y).unwrap_or([0.0; 4]),
+        select,
+    )
+}
+
+/// 执行一个源块核心：先逐源像素施加点算子，再按设计顺序跑活跃的质感阶段。
+///
+/// 只读取该块输入区（核心加 [`NeighborhoodOps::total_halo`]）内的源像素；
+/// `A=0` 的像素在各阶段后仍归零，非零 alpha 原样保留。
+///
+/// # Errors
+///
+/// 坐标或尺寸换算溢出。
+pub fn process_core(
+    image: &WorkingImage,
+    core: PixelRegion,
+    ops: NeighborhoodOps,
+    apply_point: impl Fn(&mut [f32; 3]),
+) -> Result<Vec<[f32; 4]>, ExecError> {
+    let bounds = (image.width(), image.height());
+    let radii = ops.radii();
+    let halo = ops.total_halo();
+    let input_rect = padded_region(core, halo, bounds);
+    let mut current = BlockBuffer::load(image, input_rect, &apply_point);
+    let mut scratch = BlockBuffer::blank(input_rect);
+    let mut current_rect = input_rect;
+    for (index, stage) in stages(ops).into_iter().enumerate() {
+        // 本阶段只交付「核心 + 余下半径」，其窗口恰好落在上一步的有效区内
+        let out_rect = stage_input_region(core, &radii, index + 1, bounds);
+        apply_stage(&current, current_rect, out_rect, stage, &mut scratch)?;
+        std::mem::swap(&mut current, &mut scratch);
+        current_rect = out_rect;
+    }
+    let mut out = Vec::with_capacity(area(core));
+    for y in core.y..core.y + core.height {
+        for x in core.x..core.x + core.width {
+            out.push(current.get(x, y));
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StageKind {
+    Dehaze,
+    Clarity,
+    Texture,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Stage {
+    kind: StageKind,
+    amount: f32,
+    radius: u32,
+}
+
+fn stages(ops: NeighborhoodOps) -> Vec<Stage> {
+    let mut list = Vec::new();
+    if ops.dehaze != 0.0 {
+        list.push(Stage {
+            kind: StageKind::Dehaze,
+            amount: ops.dehaze,
+            radius: DEHAZE_RADIUS,
+        });
+    }
+    if ops.clarity != 0.0 {
+        list.push(Stage {
+            kind: StageKind::Clarity,
+            amount: ops.clarity,
+            radius: CLARITY_RADIUS,
+        });
+    }
+    if ops.texture != 0.0 {
+        list.push(Stage {
+            kind: StageKind::Texture,
+            amount: ops.texture,
+            radius: TEXTURE_RADIUS,
+        });
+    }
+    list
+}
+
+/// 一块带 halo 的 RGBA 工作缓冲；坐标一律用源坐标。
+struct BlockBuffer {
+    rect: PixelRegion,
+    pixels: Vec<[f32; 4]>,
+}
+
+impl BlockBuffer {
+    fn load(image: &WorkingImage, rect: PixelRegion, point: &impl Fn(&mut [f32; 3])) -> Self {
+        let mut pixels = Vec::with_capacity(area(rect));
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                let source = image.pixel(x, y).unwrap_or([0.0; 4]);
+                let mut rgb = [source[0], source[1], source[2]];
+                if source[3] == 0.0 {
+                    rgb = [0.0; 3];
+                } else {
+                    point(&mut rgb);
+                }
+                pixels.push([rgb[0], rgb[1], rgb[2], source[3]]);
+            }
+        }
+        Self { rect, pixels }
+    }
+
+    fn blank(rect: PixelRegion) -> Self {
+        Self {
+            rect,
+            pixels: vec![[0.0; 4]; area(rect)],
+        }
+    }
+
+    fn get(&self, x: u32, y: u32) -> [f32; 4] {
+        debug_assert!(x >= self.rect.x && x < self.rect.x + self.rect.width);
+        debug_assert!(y >= self.rect.y && y < self.rect.y + self.rect.height);
+        let index =
+            ((y - self.rect.y) as usize) * (self.rect.width as usize) + (x - self.rect.x) as usize;
+        self.pixels[index]
+    }
+
+    fn set(&mut self, x: u32, y: u32, value: [f32; 4]) {
+        let index =
+            ((y - self.rect.y) as usize) * (self.rect.width as usize) + (x - self.rect.x) as usize;
+        self.pixels[index] = value;
+    }
+}
+
+fn area(rect: PixelRegion) -> usize {
+    (rect.width as usize).saturating_mul(rect.height as usize)
+}
+
+/// 在一个阶段的有效区上求值并写进另一块缓冲；alpha 不变，`A=0` 归零。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::float_arithmetic,
+    reason = "标量与增益的中间量按设计公式求值，落回 f32 的值域由工作图约定限制"
+)]
+fn apply_stage(
+    input: &BlockBuffer,
+    input_rect: PixelRegion,
+    out_rect: PixelRegion,
+    stage: Stage,
+    out: &mut BlockBuffer,
+) -> Result<(), ExecError> {
+    match stage.kind {
+        StageKind::Dehaze => {
+            let veil = box_mean_in(input, input_rect, out_rect, stage.radius, min_channel)?;
+            for (index, y) in (out_rect.y..out_rect.y + out_rect.height).enumerate() {
+                for (column, x) in (out_rect.x..out_rect.x + out_rect.width).enumerate() {
+                    let px = input.get(x, y);
+                    let value = luma(px);
+                    let veil_value = f64::from(veil[index * out_rect.width as usize + column]);
+                    let coefficient = 0.32
+                        * f64::from(stage.amount)
+                        * smoothstep(0.08, 0.55, veil_value)
+                        * smoothstep(0.02, 0.12, f64::from(value))
+                        * (1.0 - smoothstep(0.78, 0.98, f64::from(value)));
+                    let mut rgb = [0f32; 3];
+                    for channel in 0..3 {
+                        let channel_value = f64::from(px[channel]);
+                        rgb[channel] = (channel_value + coefficient * (channel_value - 1.0)) as f32;
+                    }
+                    out.set(x, y, finish(rgb, px[3]));
+                }
+            }
+        }
+        StageKind::Clarity => {
+            let fine = box_mean_in(input, input_rect, out_rect, 2, luma)?;
+            let coarse = box_mean_in(input, input_rect, out_rect, stage.radius, luma)?;
+            for (index, y) in (out_rect.y..out_rect.y + out_rect.height).enumerate() {
+                for (column, x) in (out_rect.x..out_rect.x + out_rect.width).enumerate() {
+                    let px = input.get(x, y);
+                    let value = luma(px);
+                    let delta = f64::from(stage.amount)
+                        * 0.60
+                        * smoothstep(0.08, 0.22, f64::from(value))
+                        * (1.0 - smoothstep(0.65, 0.90, f64::from(value)))
+                        * (f64::from(fine[index * out_rect.width as usize + column])
+                            - f64::from(coarse[index * out_rect.width as usize + column]));
+                    let rgb = [
+                        (f64::from(px[0]) + delta) as f32,
+                        (f64::from(px[1]) + delta) as f32,
+                        (f64::from(px[2]) + delta) as f32,
+                    ];
+                    out.set(x, y, finish(rgb, px[3]));
+                }
+            }
+        }
+        StageKind::Texture => {
+            let fine = box_mean_in(input, input_rect, out_rect, stage.radius, luma)?;
+            for (index, y) in (out_rect.y..out_rect.y + out_rect.height).enumerate() {
+                for (column, x) in (out_rect.x..out_rect.x + out_rect.width).enumerate() {
+                    let px = input.get(x, y);
+                    let delta = 0.45
+                        * f64::from(stage.amount)
+                        * (f64::from(luma(px))
+                            - f64::from(fine[index * out_rect.width as usize + column]));
+                    let rgb = [
+                        (f64::from(px[0]) + delta) as f32,
+                        (f64::from(px[1]) + delta) as f32,
+                        (f64::from(px[2]) + delta) as f32,
+                    ];
+                    out.set(x, y, finish(rgb, px[3]));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finish(rgb: [f32; 3], alpha: f32) -> [f32; 4] {
+    if alpha == 0.0 {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        [rgb[0], rgb[1], rgb[2], alpha]
+    }
+}
+
+fn luma(px: [f32; 4]) -> f32 {
+    0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]
+}
+
+fn min_channel(px: [f32; 4]) -> f32 {
+    px[0].min(px[1]).min(px[2])
+}
+
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn box_mean_in(
+    input: &BlockBuffer,
+    input_rect: PixelRegion,
+    core: PixelRegion,
+    radius: u32,
+    select: impl Fn([f32; 4]) -> f32,
+) -> Result<Vec<f32>, ExecError> {
+    box_mean_with(input_rect, core, radius, |x, y| input.get(x, y), select)
+}
+
+/// 滑动窗方窗平均的通用内核：按 `read` 取像素，源边由 `input` 截窗。
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -114,11 +406,11 @@ pub fn block_scratch_bytes(radii: &[u32]) -> u64 {
     clippy::float_arithmetic,
     reason = "窗口坐标已由调用方裁进源边界；中间量用 f64，落回 f32 的值域由工作图约定限制"
 )]
-pub fn box_mean_core(
-    image: &WorkingImage,
+fn box_mean_with(
     input: PixelRegion,
     core: PixelRegion,
     radius: u32,
+    read: impl Fn(u32, u32) -> [f32; 4],
     select: impl Fn([f32; 4]) -> f32,
 ) -> Result<Vec<f32>, ExecError> {
     let input_left = i64::from(input.x);
@@ -141,10 +433,10 @@ pub fn box_mean_core(
     let first_hi = (core_top + r).min(input_bottom - 1);
     for sy in first_lo..=first_hi {
         accumulate_row(
-            image,
             input,
             sy as usize,
             1.0,
+            &read,
             &select,
             &mut col_value,
             &mut col_weight,
@@ -153,7 +445,6 @@ pub fn box_mean_core(
 
     for oy in 0..core_h {
         let abs_y = core_top + i64::try_from(oy).map_err(|_| ExecError::Overflow)?;
-        // 该核心行的横窗初值
         let mut sum_value = 0f64;
         let mut sum_weight = 0f64;
         let lo = (core_left - r).max(input_left);
@@ -169,7 +460,6 @@ pub fn box_mean_core(
             } else {
                 0.0
             };
-            // 横窗滑到下一列：加右沿、减左沿
             let ox_i64 = i64::try_from(ox).map_err(|_| ExecError::Overflow)?;
             let add = core_left + ox_i64 + r + 1;
             let remove = core_left + ox_i64 - r;
@@ -185,15 +475,14 @@ pub fn box_mean_core(
             }
         }
         // 纵窗滑到下一核心行：加下沿、减上沿
-        let next = abs_y + 1;
-        let add_row = next + r;
-        let remove_row = next - r - 1;
+        let add_row = abs_y + r + 1;
+        let remove_row = abs_y - r;
         if add_row < input_bottom {
             accumulate_row(
-                image,
                 input,
                 add_row as usize,
                 1.0,
+                &read,
                 &select,
                 &mut col_value,
                 &mut col_weight,
@@ -201,10 +490,10 @@ pub fn box_mean_core(
         }
         if remove_row >= input_top {
             accumulate_row(
-                image,
                 input,
                 remove_row as usize,
                 -1.0,
+                &read,
                 &select,
                 &mut col_value,
                 &mut col_weight,
@@ -222,20 +511,19 @@ pub fn box_mean_core(
     reason = "列累计的中间量用 f64；行的加入与移除使用同一算法，减法可逐位抵消"
 )]
 fn accumulate_row(
-    image: &WorkingImage,
     input: PixelRegion,
     sy: usize,
     sign: f64,
+    read: &impl Fn(u32, u32) -> [f32; 4],
     select: &impl Fn([f32; 4]) -> f32,
     col_value: &mut [f64],
     col_weight: &mut [f64],
 ) {
-    let base = sy * image.stride() + input.x as usize * SAMPLES_PER_PIXEL;
     for (col, (value, weight)) in col_value.iter_mut().zip(col_weight.iter_mut()).enumerate() {
-        let i = base + col * SAMPLES_PER_PIXEL;
-        let s = &image.as_slice()[i..i + SAMPLES_PER_PIXEL];
-        let alpha = f64::from(s[3]);
-        *value += sign * f64::from(select([s[0], s[1], s[2], s[3]])) * alpha;
+        let x = input.x + u32::try_from(col).unwrap_or(u32::MAX);
+        let px = read(x, u32::try_from(sy).unwrap_or(u32::MAX));
+        let alpha = f64::from(px[3]);
+        *value += sign * f64::from(select(px)) * alpha;
         *weight += sign * alpha;
     }
 }
@@ -245,7 +533,8 @@ mod tests {
     #![allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::cast_precision_loss
+        clippy::cast_precision_loss,
+        clippy::float_cmp
     )]
 
     use super::*;
@@ -274,10 +563,6 @@ mod tests {
         }
         image.normalize_fully_transparent();
         image
-    }
-
-    fn min_channel(px: [f32; 4]) -> f32 {
-        px[0].min(px[1]).min(px[2])
     }
 
     /// 独立双精度参考：逐像素直接截窗求和。
@@ -427,5 +712,388 @@ mod tests {
         // 两块 348×220 RGBAf32 加清晰度并行两列累计
         assert_eq!(peak, 2_449_920 + 11_136);
         println!("source block peak (halo {HALO_MAX}): {peak} B");
+    }
+
+    fn cosine_image(width: u32, height: u32, period: f64) -> WorkingImage {
+        let mut image = WorkingImage::zeros(width, height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                let value = 0.35 + 0.08 * (std::f64::consts::TAU * f64::from(x) / period).cos();
+                #[allow(clippy::cast_possible_truncation)]
+                image.set_pixel(x, y, [value as f32, value as f32, value as f32, 1.0]);
+            }
+        }
+        image
+    }
+
+    fn flat_image(width: u32, height: u32, value: f32) -> WorkingImage {
+        let mut image = WorkingImage::zeros(width, height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                image.set_pixel(x, y, [value, value, value, 1.0]);
+            }
+        }
+        image
+    }
+
+    fn process_whole(image: &WorkingImage, ops: NeighborhoodOps) -> Vec<[f32; 4]> {
+        let core = PixelRegion {
+            x: 0,
+            y: 0,
+            width: image.width(),
+            height: image.height(),
+        };
+        process_core(image, core, ops, |_| {}).unwrap()
+    }
+
+    fn input_pixels(image: &WorkingImage) -> Vec<[f32; 4]> {
+        let mut pixels = Vec::with_capacity(area(PixelRegion {
+            x: 0,
+            y: 0,
+            width: image.width(),
+            height: image.height(),
+        }));
+        for y in 0..image.height() {
+            for x in 0..image.width() {
+                pixels.push(image.pixel(x, y).unwrap());
+            }
+        }
+        pixels
+    }
+
+    fn peak_to_valley(pixels: &[[f32; 4]], x0: u32, x1: u32) -> f64 {
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for x in x0..x1 {
+            let value = f64::from(luma(pixels[x as usize]));
+            min = min.min(value);
+            max = max.max(value);
+        }
+        max - min
+    }
+
+    fn scale_delta(image: &WorkingImage, ops: NeighborhoodOps, x0: u32, x1: u32) -> f64 {
+        let base = peak_to_valley(&input_pixels(image), x0, x1);
+        let out = process_whole(image, ops);
+        peak_to_valley(&out, x0, x1) - base
+    }
+
+    #[test]
+    fn identity_ops_reproduce_the_source_without_stages() {
+        let image = pattern_image(40, 20);
+        let out = process_whole(&image, NeighborhoodOps::default());
+        for y in 0..20u32 {
+            for x in 0..40u32 {
+                assert_eq!(
+                    out[(y * 40 + x) as usize],
+                    image.pixel(x, y).unwrap(),
+                    "({x},{y}) 默认不得改动像素"
+                );
+            }
+        }
+        assert_eq!(NeighborhoodOps::default().radii(), Vec::<u32>::new());
+        assert_eq!(NeighborhoodOps::default().total_halo(), 0);
+    }
+
+    fn flat_window_stays_flat(ops_list: [NeighborhoodOps; 2]) {
+        let flat = flat_image(400, 8, 0.4);
+        for ops in ops_list {
+            let out = process_whole(&flat, ops);
+            for px in &out {
+                assert!(
+                    (f64::from(px[0]) - 0.4).abs() <= 1e-6,
+                    "平坦窗被改动: {px:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn texture_separates_fine_scale_and_flat_windows() {
+        let (width, height) = (400u32, 8u32);
+        let (x0, x1) = (120u32, 152u32);
+        let fine_image = cosine_image(width, height, 4.0);
+        let coarse_image = cosine_image(width, height, 32.0);
+        let texture_plus = scale_delta(
+            &fine_image,
+            NeighborhoodOps {
+                texture: 0.5,
+                ..NeighborhoodOps::default()
+            },
+            x0,
+            x1,
+        );
+        let texture_minus = scale_delta(
+            &fine_image,
+            NeighborhoodOps {
+                texture: -0.5,
+                ..NeighborhoodOps::default()
+            },
+            x0,
+            x1,
+        );
+        assert!(
+            texture_plus * texture_minus < 0.0,
+            "4 px 纹理 ±.5 必须反向: {texture_plus} {texture_minus}"
+        );
+        let texture_coarse = scale_delta(
+            &coarse_image,
+            NeighborhoodOps {
+                texture: 0.5,
+                ..NeighborhoodOps::default()
+            },
+            x0,
+            x1,
+        );
+        assert!(
+            texture_plus.abs() >= 2.0 * texture_coarse.abs(),
+            "纹理 4px {} vs 32px {}",
+            texture_plus.abs(),
+            texture_coarse.abs()
+        );
+        flat_window_stays_flat([
+            NeighborhoodOps {
+                texture: 0.5,
+                ..NeighborhoodOps::default()
+            },
+            NeighborhoodOps {
+                texture: -0.5,
+                ..NeighborhoodOps::default()
+            },
+        ]);
+    }
+
+    #[test]
+    fn clarity_separates_coarse_scale_and_flat_windows() {
+        let (width, height) = (400u32, 8u32);
+        let (x0, x1) = (120u32, 152u32);
+        let fine_image = cosine_image(width, height, 4.0);
+        let coarse_image = cosine_image(width, height, 32.0);
+        let clarity_plus = scale_delta(
+            &coarse_image,
+            NeighborhoodOps {
+                clarity: 0.5,
+                ..NeighborhoodOps::default()
+            },
+            x0,
+            x1,
+        );
+        let clarity_minus = scale_delta(
+            &coarse_image,
+            NeighborhoodOps {
+                clarity: -0.5,
+                ..NeighborhoodOps::default()
+            },
+            x0,
+            x1,
+        );
+        assert!(
+            clarity_plus * clarity_minus < 0.0,
+            "32 px 清晰度 ±.5 必须反向: {clarity_plus} {clarity_minus}"
+        );
+        let clarity_fine = scale_delta(
+            &fine_image,
+            NeighborhoodOps {
+                clarity: 0.5,
+                ..NeighborhoodOps::default()
+            },
+            x0,
+            x1,
+        );
+        assert!(
+            clarity_plus.abs() >= 2.0 * clarity_fine.abs(),
+            "清晰度 32px {} vs 4px {}",
+            clarity_plus.abs(),
+            clarity_fine.abs()
+        );
+        flat_window_stays_flat([
+            NeighborhoodOps {
+                clarity: 0.5,
+                ..NeighborhoodOps::default()
+            },
+            NeighborhoodOps {
+                clarity: -0.5,
+                ..NeighborhoodOps::default()
+            },
+        ]);
+    }
+
+    #[test]
+    fn dehaze_moves_haze_and_protects_black() {
+        let haze = flat_image(64, 64, 0.55);
+        for amount in [0.5f32, -0.5] {
+            let out = process_whole(
+                &haze,
+                NeighborhoodOps {
+                    dehaze: amount,
+                    ..NeighborhoodOps::default()
+                },
+            );
+            let delta = f64::from(luma(out[0])) - 0.55;
+            if amount > 0.0 {
+                assert!(delta <= -0.02, "正向去雾应压暗雾幕: {delta}");
+            } else {
+                assert!(delta >= 0.02, "负向去雾应提亮雾幕: {delta}");
+            }
+        }
+        let black = flat_image(32, 32, 0.01);
+        for amount in [0.5f32, -0.5] {
+            let out = process_whole(
+                &black,
+                NeighborhoodOps {
+                    dehaze: amount,
+                    ..NeighborhoodOps::default()
+                },
+            );
+            for px in &out {
+                assert!(
+                    (f64::from(luma(*px)) - 0.01).abs() <= 1e-6,
+                    "黑保护窗被改动: {px:?}"
+                );
+            }
+        }
+    }
+
+    /// 独立双精度参考：纹理单项，直接截窗求 Y 的半径 2 均值。
+    fn texture_reference(image: &WorkingImage, amount: f32) -> Vec<[f64; 4]> {
+        let (w, h) = (image.width(), image.height());
+        let mut out = Vec::with_capacity((w * h) as usize);
+        for y in 0..i64::from(h) {
+            for x in 0..i64::from(w) {
+                let center = image.pixel(x as u32, y as u32).unwrap();
+                let (mut value, mut weight) = (0f64, 0f64);
+                for sy in (y - 2).max(0)..=(y + 2).min(i64::from(h) - 1) {
+                    for sx in (x - 2).max(0)..=(x + 2).min(i64::from(w) - 1) {
+                        let px = image.pixel(sx as u32, sy as u32).unwrap();
+                        let alpha = f64::from(px[3]);
+                        value += f64::from(luma(px)) * alpha;
+                        weight += alpha;
+                    }
+                }
+                let fine = if weight > 0.0 { value / weight } else { 0.0 };
+                let delta = 0.45 * f64::from(amount) * (f64::from(luma(center)) - fine);
+                let alpha = f64::from(center[3]);
+                let rgb = [
+                    f64::from(center[0]) + delta,
+                    f64::from(center[1]) + delta,
+                    f64::from(center[2]) + delta,
+                ];
+                out.push(if alpha == 0.0 {
+                    [0.0; 4]
+                } else {
+                    [rgb[0], rgb[1], rgb[2], alpha]
+                });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn neighborhood_edges_match_independent_truncated_sums_with_alpha() {
+        let (w, h) = (300u32, 40u32);
+        let image = pattern_image(w, h);
+        let ops = NeighborhoodOps {
+            texture: 0.5,
+            ..NeighborhoodOps::default()
+        };
+        let reference = texture_reference(&image, 0.5);
+        // 逐块处理并拼接：块交界（x=255/256）与源四边都必须与直接截窗求和一致
+        let mut stitched = vec![[f32::NAN; 4]; (w * h) as usize];
+        for core in block_cores((w, h)) {
+            let got = process_core(&image, core, ops, |_| {}).unwrap();
+            for row in 0..core.height {
+                for col in 0..core.width {
+                    stitched[((core.y + row) * w + core.x + col) as usize] =
+                        got[(row * core.width + col) as usize];
+                }
+            }
+        }
+        for (index, expected) in reference.iter().enumerate() {
+            for channel in 0..4 {
+                let got = f64::from(stitched[index][channel]);
+                assert!(
+                    (got - expected[channel]).abs() <= 3e-6 * expected[channel].abs().max(1.0),
+                    "像素 {index} ch{channel} 块拼接 {got} vs 直接求和 {}",
+                    expected[channel]
+                );
+            }
+            let source = image.pixel(index as u32 % w, index as u32 / w).unwrap();
+            assert_eq!(stitched[index][3], source[3]);
+            if source[3] == 0.0 {
+                assert_eq!(stitched[index], [0.0; 4], "A=0 不得染上颜色");
+            }
+        }
+    }
+
+    #[test]
+    fn neighborhood_axes_are_distinct_and_individually_removable() {
+        let image = cosine_image(64, 32, 8.0);
+        let base = process_whole(&image, NeighborhoodOps::default());
+        let dehaze = process_whole(
+            &image,
+            NeighborhoodOps {
+                dehaze: 0.4,
+                ..NeighborhoodOps::default()
+            },
+        );
+        let clarity = process_whole(
+            &image,
+            NeighborhoodOps {
+                clarity: 0.4,
+                ..NeighborhoodOps::default()
+            },
+        );
+        let texture = process_whole(
+            &image,
+            NeighborhoodOps {
+                texture: 0.4,
+                ..NeighborhoodOps::default()
+            },
+        );
+        let combo = process_whole(
+            &image,
+            NeighborhoodOps {
+                dehaze: 0.4,
+                clarity: 0.4,
+                texture: 0.4,
+            },
+        );
+        let same = |a: &[[f32; 4]], b: &[[f32; 4]]| a.iter().zip(b).all(|(p, q)| p == q);
+        assert!(!same(&base, &dehaze));
+        assert!(!same(&base, &clarity));
+        assert!(!same(&base, &texture));
+        assert!(!same(&dehaze, &clarity));
+        assert!(!same(&dehaze, &texture));
+        assert!(!same(&clarity, &texture));
+        // 组合撤去任一轴都与组合不同：三项都在贡献
+        for (axis, removed) in [
+            (
+                "dehaze",
+                NeighborhoodOps {
+                    dehaze: 0.0,
+                    clarity: 0.4,
+                    texture: 0.4,
+                },
+            ),
+            (
+                "clarity",
+                NeighborhoodOps {
+                    dehaze: 0.4,
+                    clarity: 0.0,
+                    texture: 0.4,
+                },
+            ),
+            (
+                "texture",
+                NeighborhoodOps {
+                    dehaze: 0.4,
+                    clarity: 0.4,
+                    texture: 0.0,
+                },
+            ),
+        ] {
+            let out = process_whole(&image, removed);
+            assert!(!same(&combo, &out), "撤去 {axis} 应与三项组合不同");
+        }
     }
 }
