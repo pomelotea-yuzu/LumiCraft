@@ -421,7 +421,45 @@ fn take_window(
         .map_err(|_| ExecError::Overflow)
 }
 
-/// 盒式面积平均，**预乘**空间求值。
+/// Fit 行带预算：累加面与权重暂存合计 ≤4 MiB（设计 §4）。
+const FIT_BAND_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
+/// 每目标像素的累加面：预乘 RGB 与 alpha 各一个 `f64`。
+const ACC_BYTES_PER_PIXEL: u64 = 4 * 8;
+
+/// 一行目标所需的暂存：累加面一行 + 一个源区间描述。
+fn fit_row_bytes(width: u32) -> Option<u64> {
+    u64::from(width)
+        .checked_mul(ACC_BYTES_PER_PIXEL)
+        .and_then(|row| row.checked_add(core::mem::size_of::<Span>() as u64))
+}
+
+/// 按 4 MiB 预算算出 Fit 的行带高度（至少 1 行）。
+fn fit_band_rows(width: u32, height: u32) -> Result<u32, ExecError> {
+    let col_bytes = u64::from(width)
+        .checked_mul(core::mem::size_of::<Span>() as u64)
+        .ok_or(ExecError::Overflow)?;
+    let per_row = fit_row_bytes(width).ok_or(ExecError::Overflow)?;
+    let budget = FIT_BAND_BUDGET_BYTES.saturating_sub(col_bytes);
+    let rows = (budget / per_row.max(1))
+        .max(1)
+        .min(u64::from(height.max(1)));
+    u32::try_from(rows).map_err(|_| ExecError::Overflow)
+}
+
+/// 该目标宽高下 Fit 行带的实际峰值（列描述 + 带内累加面与行描述）。
+#[cfg(test)]
+pub(crate) fn fit_band_peak_bytes(width: u32, height: u32) -> Result<u64, ExecError> {
+    let rows = u64::from(fit_band_rows(width, height)?);
+    let col_bytes = u64::from(width)
+        .checked_mul(core::mem::size_of::<Span>() as u64)
+        .ok_or(ExecError::Overflow)?;
+    let per_row = fit_row_bytes(width).ok_or(ExecError::Overflow)?;
+    col_bytes
+        .checked_add(rows.checked_mul(per_row).ok_or(ExecError::Overflow)?)
+        .ok_or(ExecError::Overflow)
+}
+
+/// 盒式面积平均，**预乘**空间求值；目标按行带累加，累加面不超过 4 MiB。
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -435,25 +473,65 @@ fn scale_window(
     gradient: Option<LinearGradient>,
     point: Option<PointOps>,
 ) -> Result<WorkingImage, ExecError> {
-    let (iw, ih) = (window.width, window.height);
     let (ow, oh) = out;
     let stride = usize::try_from(u64::from(ow) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
     let mut data = vec![0f32; stride * oh as usize];
+    // 每个输出像素覆盖到的源列区间先算一次：纵横独立，乘起来就是二维面积权重
+    let col_spans = spans(window.width, ow);
+    let band = fit_band_rows(ow, oh)?;
+    let mut sink = BandSink {
+        window,
+        out_height: oh,
+        col_spans: &col_spans,
+        data: &mut data,
+        stride,
+    };
+    let mut start = 0u32;
+    while start < oh {
+        let end = (start + band).min(oh);
+        accumulate_band(input, &mut sink, start..end, gradient, point)?;
+        start = end;
+    }
+    WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
+}
 
-    // 每个输出像素覆盖到的源区间先算一次：纵横独立，乘起来就是二维面积权重
-    let col_spans = spans(iw, ow);
-    let row_spans = spans(ih, oh);
+/// 一条行带的输出侧：窗口、列区间与预分配的输出缓冲。
+struct BandSink<'a> {
+    window: PixelRegion,
+    out_height: u32,
+    col_spans: &'a [Span],
+    data: &'a mut [f32],
+    stride: usize,
+}
 
-    for (oy, row) in row_spans.iter().enumerate() {
-        for (ox, col) in col_spans.iter().enumerate() {
-            let (mut pr, mut pg, mut pb, mut pa) = (0f64, 0f64, 0f64, 0f64);
-            for (sy, ay) in weights(row) {
-                // spans 是在**窗格**上算的，加回窗口原点才是源图坐标
-                let abs_y = window.y as usize + sy;
-                let src_row = abs_y * input.stride();
+/// 累加一条目标行带：按源行、源列顺序把预乘贡献加到 32 B／像素的 `f64` 面，
+/// 再反预乘写回行带。与逐像素局部累加的顺序一致，跨带不改变任何值。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::float_arithmetic,
+    reason = "像素累加：中间量用 f64，落回 f32 时值域已由工作图约定限制"
+)]
+fn accumulate_band(
+    input: &WorkingImage,
+    sink: &mut BandSink<'_>,
+    rows: core::ops::Range<u32>,
+    gradient: Option<LinearGradient>,
+    point: Option<PointOps>,
+) -> Result<(), ExecError> {
+    let (band_start, band_end) = (rows.start, rows.end);
+    let band_len = usize::try_from(band_end - band_start).map_err(|_| ExecError::Overflow)?;
+    let mut acc = vec![[0f64; 4]; band_len * sink.col_spans.len()];
+    for (band_row, oy) in (band_start..band_end).enumerate() {
+        let span = span_at(sink.window.height, sink.out_height, oy);
+        for (sy, ay) in weights(&span) {
+            let abs_y = sink.window.y as usize + sy;
+            let src_row = abs_y * input.stride();
+            for (ox, col) in sink.col_spans.iter().enumerate() {
+                let cell = &mut acc[band_row * sink.col_spans.len() + ox];
                 for (sx, ax) in weights(col) {
-                    let abs_x = window.x as usize + sx;
+                    let abs_x = sink.window.x as usize + sx;
                     let i = src_row + abs_x * SAMPLES_PER_PIXEL;
                     let s = &input.as_slice()[i..i + SAMPLES_PER_PIXEL];
                     let w = ay * ax;
@@ -465,26 +543,35 @@ fn scale_window(
                     if let Some(point) = point {
                         point.apply(&mut rgb);
                     }
-                    pr += f64::from(rgb[0]) * gain * f64::from(s[3]) * w;
-                    pg += f64::from(rgb[1]) * gain * f64::from(s[3]) * w;
-                    pb += f64::from(rgb[2]) * gain * f64::from(s[3]) * w;
-                    pa += f64::from(s[3]) * w;
+                    let alpha = f64::from(s[3]);
+                    cell[0] += f64::from(rgb[0]) * gain * alpha * w;
+                    cell[1] += f64::from(rgb[1]) * gain * alpha * w;
+                    cell[2] += f64::from(rgb[2]) * gain * alpha * w;
+                    cell[3] += alpha * w;
                 }
-            }
-            let o = oy * stride + ox * SAMPLES_PER_PIXEL;
-            if pa == 0.0 {
-                // 全透明：按约定 RGBA 归零，不留"透明下藏色"
-                data[o..o + SAMPLES_PER_PIXEL].copy_from_slice(&[0.0; SAMPLES_PER_PIXEL]);
-            } else {
-                let a = pa as f32;
-                data[o] = (pr / pa) as f32;
-                data[o + 1] = (pg / pa) as f32;
-                data[o + 2] = (pb / pa) as f32;
-                data[o + 3] = a;
             }
         }
     }
-    WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
+    for (band_row, oy) in (band_start..band_end).enumerate() {
+        for (ox, cell) in acc
+            [band_row * sink.col_spans.len()..(band_row + 1) * sink.col_spans.len()]
+            .iter()
+            .enumerate()
+        {
+            let o = oy as usize * sink.stride + ox * SAMPLES_PER_PIXEL;
+            let pa = cell[3];
+            if pa == 0.0 {
+                // 全透明：按约定 RGBA 归零，不留"透明下藏色"
+                sink.data[o..o + SAMPLES_PER_PIXEL].copy_from_slice(&[0.0; SAMPLES_PER_PIXEL]);
+            } else {
+                sink.data[o] = (cell[0] / pa) as f32;
+                sink.data[o + 1] = (cell[1] / pa) as f32;
+                sink.data[o + 2] = (cell[2] / pa) as f32;
+                sink.data[o + 3] = pa as f32;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 一个输出像素在源坐标上覆盖的半开区间。
@@ -501,18 +588,18 @@ struct Span {
     clippy::cast_sign_loss,
     reason = "u0/u1 由 src、dst 直接算出，恒落在 [0, src] 内"
 )]
-fn spans(src: u32, dst: u32) -> Vec<Span> {
+fn span_at(src: u32, dst: u32, i: u32) -> Span {
     let s = f64::from(src);
     let d = f64::from(dst);
-    (0..dst)
-        .map(|i| {
-            let u0 = f64::from(i) * s / d;
-            let u1 = f64::from(i + 1) * s / d;
-            let lo = u0.floor() as usize;
-            let hi = (u1.ceil() as usize).clamp(lo + 1, src as usize);
-            Span { lo, hi, u0, u1 }
-        })
-        .collect()
+    let u0 = f64::from(i) * s / d;
+    let u1 = f64::from(i + 1) * s / d;
+    let lo = u0.floor() as usize;
+    let hi = (u1.ceil() as usize).clamp(lo + 1, src as usize);
+    Span { lo, hi, u0, u1 }
+}
+
+fn spans(src: u32, dst: u32) -> Vec<Span> {
+    (0..dst).map(|i| span_at(src, dst, i)).collect()
 }
 
 /// 精确面积权重：被覆盖的每个源像素按其与该输出区间的重叠比例计权。
@@ -1318,5 +1405,135 @@ mod tests {
         let reset_plan = RenderPlan::compile(&reset, RenderTarget::Full).unwrap();
         let ev_only = execute_plan(&reset_plan, &src_ev, ALL).unwrap();
         assert_eq!(ev_only.as_slice(), src_ev.as_slice());
+    }
+
+    /// 独立双精度参考：逐输出像素扫描整个源窗，直接算覆盖比例后再预乘平均。
+    #[allow(clippy::too_many_lines)]
+    fn reference_fit(
+        input: &WorkingImage,
+        window: PixelRegion,
+        out: (u32, u32),
+        gradient: LinearGradient,
+    ) -> Vec<[f64; 4]> {
+        let (ow, oh) = out;
+        let mut result = vec![[0f64; 4]; (ow * oh) as usize];
+        for oy in 0..oh {
+            let v0 = f64::from(oy) * f64::from(window.height) / f64::from(oh);
+            let v1 = f64::from(oy + 1) * f64::from(window.height) / f64::from(oh);
+            for ox in 0..ow {
+                let u0 = f64::from(ox) * f64::from(window.width) / f64::from(ow);
+                let u1 = f64::from(ox + 1) * f64::from(window.width) / f64::from(ow);
+                let (mut pr, mut pg, mut pb, mut pa) = (0f64, 0f64, 0f64, 0f64);
+                for sy in 0..window.height {
+                    let wy = overlap(v0, v1, sy) / (v1 - v0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    for sx in 0..window.width {
+                        let wx = overlap(u0, u1, sx) / (u1 - u0);
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let px = input.pixel(window.x + sx, window.y + sy).unwrap();
+                        let gain = f64::from(gradient.gain_at_pixel(window.x + sx, window.y + sy));
+                        let w = wy * wx;
+                        pr += f64::from(px[0]) * gain * f64::from(px[3]) * w;
+                        pg += f64::from(px[1]) * gain * f64::from(px[3]) * w;
+                        pb += f64::from(px[2]) * gain * f64::from(px[3]) * w;
+                        pa += f64::from(px[3]) * w;
+                    }
+                }
+                result[(oy * ow + ox) as usize] = if pa == 0.0 {
+                    [0.0; 4]
+                } else {
+                    [pr / pa, pg / pa, pb / pa, pa]
+                };
+            }
+        }
+        result
+    }
+
+    fn overlap(u0: f64, u1: f64, index: u32) -> f64 {
+        let edge = f64::from(index);
+        (u1.min(edge + 1.0) - u0.max(edge)).max(0.0)
+    }
+
+    #[test]
+    fn fit_matches_independent_linear_area_reference_with_alpha_and_gradient() {
+        let (w, h) = (37u32, 23u32);
+        let mut src = WorkingImage::zeros(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let alpha = match (x + y) % 4 {
+                    0 => 0.0,
+                    1 => 1.0 / 65535.0,
+                    2 => 0.5,
+                    _ => 1.0,
+                };
+                let r = 0.1 + 0.8 * f64::from(x) / f64::from(w - 1);
+                let g = 0.2 + 0.6 * f64::from(y) / f64::from(h - 1);
+                #[allow(clippy::cast_possible_truncation)]
+                src.set_pixel(x, y, [r as f32, g as f32, (1.0 - r) as f32, alpha]);
+            }
+        }
+        src.normalize_fully_transparent();
+        let gradient = LinearGradient {
+            start: crate::GradientEnd { x: 3.5, y: 2.0 },
+            end: crate::GradientEnd { x: 30.0, y: 18.0 },
+            exposure_ev: 1.2,
+        };
+        let out = execute_composed(
+            &src,
+            &Composition {
+                crop: None,
+                gradient: Some(gradient),
+            },
+            &RenderTarget::Fit {
+                width: 16,
+                height: 10,
+            },
+            ALL,
+        )
+        .unwrap();
+        assert_eq!((out.width(), out.height()), (16, 10), "非整数比缩放");
+        let window = PixelRegion {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        let reference = reference_fit(&src, window, (16, 10), gradient);
+        for y in 0..out.height() {
+            for x in 0..out.width() {
+                let got = out.pixel(x, y).unwrap();
+                let want = reference[(y * out.width() + x) as usize];
+                for channel in 0..4 {
+                    let tolerance = 3e-6 * want[channel].abs().max(1.0);
+                    assert!(
+                        (f64::from(got[channel]) - want[channel]).abs() <= tolerance,
+                        "({x},{y})[c{channel}] {} vs {}",
+                        got[channel],
+                        want[channel]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_row_band_peak_is_bounded_and_smaller_than_full_accumulation() {
+        let mut peaks = Vec::new();
+        for (w, h) in [(64u32, 48u32), (1600u32, 1000u32), (3840u32, 2160u32)] {
+            let peak = fit_band_peak_bytes(w, h).unwrap();
+            assert!(
+                peak <= FIT_BAND_BUDGET_BYTES,
+                "{w}x{h} 行带峰值 {peak} 超 4 MiB"
+            );
+            peaks.push((w, h, peak));
+        }
+        // 生产预览尺寸的整目标累加面是 51.2 MB，行带必须显著小于它
+        let whole = 1600u64 * ACC_BYTES_PER_PIXEL * 1000;
+        assert!(fit_band_peak_bytes(1600, 1000).unwrap() < whole);
+        println!("fit band peaks (w, h, bytes): {peaks:?}");
     }
 }
