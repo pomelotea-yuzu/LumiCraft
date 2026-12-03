@@ -1010,7 +1010,7 @@ impl EditorService {
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
         }
-        let working = self.working_for(source, bytes, snapshot)?;
+        let working = self.working_for(source, bytes, &plan)?;
         let ctx = TraceContext::source(session_label(source));
         let _span = self.trace.timed("execute", ctx);
         // 计划里带着裁剪与局部渐变：预览与导出都从同一份 RenderPlan 取值执行
@@ -1025,8 +1025,9 @@ impl EditorService {
         &self,
         source: &SourceRef,
         bytes: &VerifiedBytes,
-        snapshot: &ImagingSnapshot,
+        plan: &RenderPlan,
     ) -> Result<Arc<lumicraft_core::WorkingImage>, ServiceError> {
+        let snapshot = &plan.snapshot;
         // 缓存的是**显影工作图**，按键只含实际影响它的上游项：改裁剪或改局部渐变
         // 都不该重跑 RAW 显影，而带局部效果的像素也绝不能被这个缓存复用出去。
         let key = snapshot.develop_key();
@@ -1043,9 +1044,19 @@ impl EditorService {
         let _ = lock(&self.cache)?.reserve(needed);
         // 先做一次短期租约：预算不够时在分配之前就失败；缓存条目会另行长期持有。
         drop(self.budget.try_acquire(BudgetKind::Work, needed)?);
-        let ev = snapshot.params.f32(&ParamKey::new(Domain::Exposure, "ev"));
-        let exposure = exposure_plan(source, ev)?;
-        let axes = RawAxes::from_snapshot(snapshot);
+        // 上游 EV 与 RAW 两轴都从计划一次性取出：缓存键与显影参数同源。
+        let upstream = plan.develop_inputs();
+        let exposure = exposure_plan(source, upstream.exposure_ev)?;
+        let axes = match source.source_kind() {
+            lumicraft_core::SourceKind::Raw => RawAxes {
+                temperature_offset: upstream.temperature,
+                tint_offset: upstream.tint,
+            },
+            lumicraft_core::SourceKind::Ordinary => RawAxes {
+                temperature_offset: 0.0,
+                tint_offset: 0.0,
+            },
+        };
         let image = working_with_axes(
             source,
             bytes,

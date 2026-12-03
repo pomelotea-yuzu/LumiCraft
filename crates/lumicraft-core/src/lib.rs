@@ -33,7 +33,7 @@ pub use param::{
 pub use pipeline::{Effect, Pipeline, RenderCtx};
 pub use plan::{
     DevelopInputs, ImageVersions, ImagingSnapshot, PlanError, PlanStep, RenderPlan, RenderTarget,
-    SourceIdentity, TargetError, digest,
+    SourceIdentity, TargetError, digest, ordinary_white_balance_gains,
 };
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 

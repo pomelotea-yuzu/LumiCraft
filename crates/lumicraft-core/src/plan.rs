@@ -173,6 +173,11 @@ pub enum PlanStep {
     },
     /// 普通图工作图上的一次线性增益。
     WorkingLinearGain { ev: f32 },
+    /// 普通图白平衡：在**一次 EV 之后**的校色，不进入 RAW 显影参数。
+    OrdinaryWhiteBalance {
+        temperature_offset: f32,
+        tint_offset: f32,
+    },
     /// **显影后**的局部渐变曝光：按源坐标权重在线性工作 RGB 上乘 `2^(w×EV)`，alpha 不变。
     ///
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
@@ -190,6 +195,7 @@ impl PlanStep {
             Self::NormalizeInput => "io.normalize",
             Self::DevelopRaw { .. } => "raw.develop",
             Self::WorkingLinearGain { .. } => "working.linear_gain",
+            Self::OrdinaryWhiteBalance { .. } => "working.white_balance",
             Self::LocalGradientExposure { .. } => "working.local_gradient",
             Self::Crop => "compose.crop",
         }
@@ -367,6 +373,14 @@ impl ImagingSnapshot {
                 if ev != 0.0 {
                     steps.push(PlanStep::WorkingLinearGain { ev });
                 }
+                let temperature = self.param_offset("temperature");
+                let tint = self.param_offset("tint");
+                if temperature != 0.0 || tint != 0.0 {
+                    steps.push(PlanStep::OrdinaryWhiteBalance {
+                        temperature_offset: temperature,
+                        tint_offset: tint,
+                    });
+                }
             }
             SourceKind::Raw => steps.push(PlanStep::DevelopRaw {
                 ev: upstream.exposure_ev,
@@ -397,6 +411,22 @@ impl ImagingSnapshot {
         self.params
             .f32(&crate::ParamKey::new(crate::Domain::Exposure, "ev"))
     }
+
+    fn param_offset(&self, name: &str) -> f32 {
+        self.params
+            .f32(&crate::ParamKey::new(crate::Domain::Color, name))
+    }
+}
+
+/// 普通图白平衡的三通道增益（设计 §3）：`R×2^(0.24t+0.10m)`、`G×2^(−0.18m)`、
+/// `B×2^(−0.24t+0.10m)`。只在 EV 之后、线性工作 RGB 上生效，alpha 不变。
+#[must_use]
+pub fn ordinary_white_balance_gains(temperature: f32, tint: f32) -> [f32; 3] {
+    [
+        2.0f32.powf(0.24 * temperature + 0.10 * tint),
+        2.0f32.powf(-0.18 * tint),
+        2.0f32.powf(-0.24 * temperature + 0.10 * tint),
+    ]
 }
 
 /// 一份可执行的计划：成像侧身份 + 目标。
@@ -448,6 +478,27 @@ impl RenderPlan {
     #[must_use]
     pub fn stages(&self) -> Vec<&'static str> {
         self.steps.iter().map(|s| s.stage()).collect()
+    }
+
+    /// 显影阶段的上游带值输入：缓存、I/O 与步骤都从这里取值。
+    #[must_use]
+    pub fn develop_inputs(&self) -> DevelopInputs {
+        self.snapshot.develop_inputs()
+    }
+
+    /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。
+    #[must_use]
+    pub fn ordinary_white_balance_gains(&self) -> Option<[f32; 3]> {
+        self.steps.iter().find_map(|step| match step {
+            PlanStep::OrdinaryWhiteBalance {
+                temperature_offset,
+                tint_offset,
+            } => Some(ordinary_white_balance_gains(
+                *temperature_offset,
+                *tint_offset,
+            )),
+            _ => None,
+        })
     }
 }
 
@@ -1112,6 +1163,76 @@ mod tests {
                 temperature: 0.0,
                 tint: 0.0,
             }
+        );
+    }
+
+    #[test]
+    fn ordinary_white_balance_follows_ev_and_raw_keeps_axes_in_develop() {
+        let ordinary = snapshot(
+            SourceKind::Ordinary,
+            &[
+                ("exposure.ev", 0.5),
+                ("color.temperature", 0.25),
+                ("color.tint", -0.1),
+            ],
+        );
+        assert_eq!(
+            ordinary.steps(),
+            vec![
+                PlanStep::NormalizeInput,
+                PlanStep::WorkingLinearGain { ev: 0.5 },
+                PlanStep::OrdinaryWhiteBalance {
+                    temperature_offset: 0.25,
+                    tint_offset: -0.1,
+                },
+            ],
+            "普通图校色必须排在一次 EV 之后"
+        );
+        let plan = RenderPlan::compile(&ordinary, RenderTarget::Full).unwrap();
+        assert_eq!(
+            plan.ordinary_white_balance_gains(),
+            Some(crate::ordinary_white_balance_gains(0.25, -0.1))
+        );
+        let zero = snapshot(
+            SourceKind::Ordinary,
+            &[("exposure.ev", 0.5), ("color.temperature", 0.0)],
+        );
+        assert_eq!(
+            zero.steps(),
+            vec![
+                PlanStep::NormalizeInput,
+                PlanStep::WorkingLinearGain { ev: 0.5 }
+            ],
+            "零偏移不插校色步骤"
+        );
+        assert!(
+            RenderPlan::compile(&zero, RenderTarget::Full)
+                .unwrap()
+                .ordinary_white_balance_gains()
+                .is_none()
+        );
+        let raw = snapshot(
+            SourceKind::Raw,
+            &[
+                ("exposure.ev", 0.5),
+                ("color.temperature", 0.25),
+                ("color.tint", -0.1),
+            ],
+        );
+        assert_eq!(
+            raw.steps(),
+            vec![PlanStep::DevelopRaw {
+                ev: 0.5,
+                temperature_offset: 0.25,
+                tint_offset: -0.1,
+            }],
+            "RAW 三轴仍在同一次显影里"
+        );
+        assert!(
+            RenderPlan::compile(&raw, RenderTarget::Full)
+                .unwrap()
+                .ordinary_white_balance_gains()
+                .is_none()
         );
     }
 

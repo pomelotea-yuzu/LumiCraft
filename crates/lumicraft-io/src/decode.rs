@@ -786,6 +786,41 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_source_rejects_nonzero_raw_axes_but_accepts_zero() {
+        // C03-V08 仍有效：普通图把非零 RAW 轴直接送进显影接口必须被拒
+        let png = png_2x2(&[64, 64, 64, 255]);
+        let bytes = verified(png);
+        let source = inspect(&bytes, &Limits::default()).unwrap();
+        let plan = exposure_plan(&source, 0.0).unwrap();
+        for axes in [
+            RawAxes {
+                temperature_offset: 0.2,
+                tint_offset: 0.0,
+            },
+            RawAxes {
+                temperature_offset: 0.0,
+                tint_offset: -0.3,
+            },
+        ] {
+            let e =
+                working_with_axes(&source, &bytes, &Limits::default(), &plan, axes).unwrap_err();
+            assert_eq!(e.code(), IoErrorCode::UnsupportedForSource);
+            assert_eq!(e.stage(), Stage::Param);
+        }
+        // 全零轴等价于不带轴：普通图白平衡属于下游步骤，不在这里
+        let with_zero = working_with_axes(
+            &source,
+            &bytes,
+            &Limits::default(),
+            &plan,
+            RawAxes::default(),
+        )
+        .unwrap();
+        let without = working_with_exposure(&source, &bytes, &Limits::default(), &plan).unwrap();
+        assert_eq!(with_zero.data(), without.data());
+    }
+
+    #[test]
     fn ev_zero_changes_nothing_and_nan_is_refused() {
         let png = png_2x2(&[128, 96, 40, 255]);
         let bytes = verified(png);

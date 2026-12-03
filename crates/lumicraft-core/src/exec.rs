@@ -141,7 +141,13 @@ pub fn execute_plan(
     input: &WorkingImage,
     max_pixels: u64,
 ) -> Result<WorkingImage, ExecError> {
-    execute_composed(input, &Composition::of(plan), &plan.target, max_pixels)
+    execute_composed_with_gain(
+        input,
+        &Composition::of(plan),
+        &plan.target,
+        max_pixels,
+        plan.ordinary_white_balance_gains(),
+    )
 }
 
 /// 带构图配方的执行。
@@ -155,11 +161,22 @@ pub fn execute_composed(
     target: &RenderTarget,
     max_pixels: u64,
 ) -> Result<WorkingImage, ExecError> {
+    execute_composed_with_gain(input, composition, target, max_pixels, None)
+}
+
+/// 带白平衡增益的执行：普通图的校色发生在取样之前、局部渐变之前。
+fn execute_composed_with_gain(
+    input: &WorkingImage,
+    composition: &Composition,
+    target: &RenderTarget,
+    max_pixels: u64,
+    white_balance: Option<[f32; 3]>,
+) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
     // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
     let frame = composed_frame(composition.crop, bounds)?;
-    // 无裁剪且无渐变时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
-    if composition.is_identity() {
+    // 无裁剪、无渐变且无校色时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
+    if composition.is_identity() && white_balance.is_none() {
         match target {
             RenderTarget::Full => {
                 require_budget(bounds, max_pixels)?;
@@ -168,7 +185,7 @@ pub fn execute_composed(
             RenderTarget::Region(region) => {
                 validate_region(*region, bounds)?;
                 require_budget((region.width, region.height), max_pixels)?;
-                return take_window(input, *region, None);
+                return take_window(input, *region, None, None);
             }
             RenderTarget::Fit { width, height } => {
                 let out = fit_extent(bounds, *width, *height);
@@ -177,14 +194,14 @@ pub fn execute_composed(
                     return Ok(input.clone());
                 }
                 require_budget(out, max_pixels)?;
-                return scale_window(input, frame, out, None);
+                return scale_window(input, frame, out, None, None);
             }
         }
     }
     match target {
         RenderTarget::Full => {
             require_budget((frame.width, frame.height), max_pixels)?;
-            take_window(input, frame, composition.gradient)
+            take_window(input, frame, composition.gradient, white_balance)
         }
         RenderTarget::Region(region) => {
             // 区域按**裁后**网格校验，再平移回源网格
@@ -196,17 +213,17 @@ pub fn execute_composed(
                 height: region.height,
             };
             require_budget((region.width, region.height), max_pixels)?;
-            take_window(input, in_source, composition.gradient)
+            take_window(input, in_source, composition.gradient, white_balance)
         }
         RenderTarget::Fit { width, height } => {
             let base = (frame.width, frame.height);
             let out = fit_extent(base, *width, *height);
             if out == base {
                 require_budget(base, max_pixels)?;
-                return take_window(input, frame, composition.gradient);
+                return take_window(input, frame, composition.gradient, white_balance);
             }
             require_budget(out, max_pixels)?;
-            scale_window(input, frame, out, composition.gradient)
+            scale_window(input, frame, out, composition.gradient, white_balance)
         }
     }
 }
@@ -269,6 +286,7 @@ fn take_window(
     input: &WorkingImage,
     region: PixelRegion,
     gradient: Option<LinearGradient>,
+    white_balance: Option<[f32; 3]>,
 ) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
@@ -292,6 +310,7 @@ fn take_window(
         if let Some(gradient) = gradient {
             // 局部增益按**源像素中心**计算：裁剪只是换起点，不得移动权重场
             let sy = region.y as usize + row;
+            let wb = white_balance.unwrap_or([1.0; 3]);
             for (col, dst) in out[dst_from..dst_from + stride]
                 .chunks_mut(SAMPLES_PER_PIXEL)
                 .enumerate()
@@ -302,9 +321,20 @@ fn take_window(
                     u32::try_from(sy).unwrap_or(u32::MAX),
                 );
                 let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
-                dst[0] = s[0] * gain;
-                dst[1] = s[1] * gain;
-                dst[2] = s[2] * gain;
+                dst[0] = s[0] * wb[0] * gain;
+                dst[1] = s[1] * wb[1] * gain;
+                dst[2] = s[2] * wb[2] * gain;
+                dst[3] = s[3];
+            }
+        } else if let Some(wb) = white_balance {
+            for (col, dst) in out[dst_from..dst_from + stride]
+                .chunks_mut(SAMPLES_PER_PIXEL)
+                .enumerate()
+            {
+                let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
+                dst[0] = s[0] * wb[0];
+                dst[1] = s[1] * wb[1];
+                dst[2] = s[2] * wb[2];
                 dst[3] = s[3];
             }
         } else {
@@ -327,8 +357,10 @@ fn scale_window(
     window: PixelRegion,
     out: (u32, u32),
     gradient: Option<LinearGradient>,
+    white_balance: Option<[f32; 3]>,
 ) -> Result<WorkingImage, ExecError> {
     let (iw, ih) = (window.width, window.height);
+    let wb = white_balance.unwrap_or([1.0; 3]);
     let (ow, oh) = out;
     let stride = usize::try_from(u64::from(ow) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
@@ -353,10 +385,10 @@ fn scale_window(
                     let gain = gradient.map_or(1.0, |g| {
                         f64::from(g.gain_at_pixel(abs_x as u32, abs_y as u32))
                     });
-                    // 非预乘 → 预乘后再平均；局部增益作用在线性工作 RGB，alpha 不变
-                    pr += f64::from(s[0]) * gain * f64::from(s[3]) * w;
-                    pg += f64::from(s[1]) * gain * f64::from(s[3]) * w;
-                    pb += f64::from(s[2]) * gain * f64::from(s[3]) * w;
+                    // 非预乘 → 先校色再预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
+                    pr += f64::from(s[0]) * f64::from(wb[0]) * gain * f64::from(s[3]) * w;
+                    pg += f64::from(s[1]) * f64::from(wb[1]) * gain * f64::from(s[3]) * w;
+                    pb += f64::from(s[2]) * f64::from(wb[2]) * gain * f64::from(s[3]) * w;
                     pa += f64::from(s[3]) * w;
                 }
             }
@@ -1132,5 +1164,80 @@ mod tests {
         assert!(execute_composed(&src, &composition, &RenderTarget::Full, 16).is_ok());
         let big = execute(&src, &RenderTarget::Full, 100).unwrap_err();
         assert!(matches!(big, ExecError::OverBudget { .. }));
+    }
+
+    fn wb_snapshot(ev: f32, temperature: f32, tint: f32) -> crate::ImagingSnapshot {
+        use crate::{Domain, ImageVersions, ParamKey, ParamSet, ParamValue, SourceKind};
+        let mut params = ParamSet::new();
+        for (key, value) in [
+            ("exposure.ev", ev),
+            ("color.temperature", temperature),
+            ("color.tint", tint),
+        ] {
+            let domain = if key.starts_with("exposure") {
+                Domain::Exposure
+            } else {
+                Domain::Color
+            };
+            let name = key.split_once('.').unwrap().1;
+            params
+                .insert(
+                    &ParamKey::new(domain, name),
+                    ParamValue::F32(value),
+                    SourceKind::Ordinary,
+                )
+                .unwrap();
+        }
+        crate::ImagingSnapshot {
+            source: crate::SourceIdentity::new("a".repeat(64)),
+            source_kind: SourceKind::Ordinary,
+            params,
+            crop: None,
+            gradient: None,
+            versions: ImageVersions {
+                engine: crate::ENGINE_VERSION.into(),
+                source_interpretation: "1".into(),
+                raw_mapping: None,
+                codec_policy: "2".into(),
+            },
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn ordinary_white_balance_applies_after_ev_and_keeps_alpha() {
+        // EV 由 io 的工作图入口施加；执行器只负责 EV 之后的校色
+        let src = asymmetric(3, 2);
+        let mut src_ev = src.clone();
+        for y in 0..src.height() {
+            for x in 0..src.width() {
+                let p = src.pixel(x, y).unwrap();
+                src_ev.set_pixel(x, y, [p[0] * 2.0, p[1] * 2.0, p[2] * 2.0, p[3]]);
+            }
+        }
+        let snapshot = wb_snapshot(1.0, 0.5, -0.25);
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let out = execute_plan(&plan, &src_ev, ALL).unwrap();
+        let wb = crate::ordinary_white_balance_gains(0.5, -0.25);
+        for y in 0..src.height() {
+            for x in 0..src.width() {
+                let before = src_ev.pixel(x, y).unwrap();
+                let after = out.pixel(x, y).unwrap();
+                for c in 0..3 {
+                    let expected = before[c] * wb[c];
+                    assert!(
+                        (after[c] - expected).abs() <= 1e-6 * expected.abs().max(1.0),
+                        "({x},{y})[c{c}] {} != {expected}",
+                        after[c]
+                    );
+                }
+                assert_eq!(after[3], before[3], "alpha 必须不变");
+            }
+        }
+        // 只复位白平衡：与从未设过白平衡的 EV-only 工作图像素逐样本一致
+        let reset = wb_snapshot(1.0, 0.0, 0.0);
+        let reset_plan = RenderPlan::compile(&reset, RenderTarget::Full).unwrap();
+        let ev_only = execute_plan(&reset_plan, &src_ev, ALL).unwrap();
+        assert_eq!(ev_only.as_slice(), src_ev.as_slice());
     }
 }

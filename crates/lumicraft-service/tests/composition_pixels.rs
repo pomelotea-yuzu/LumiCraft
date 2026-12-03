@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use lumicraft_core::{PixelRegion, RenderTarget};
 use lumicraft_service::{
-    EditPatch, EditorService, ExportSpec, ExportStart, OutputFormat, PreviewDecision, SaveState,
-    ViewportSignature,
+    EditPatch, EditorService, ExportSpec, ExportStart, OutputFormat, ParamValue, PreviewDecision,
+    SaveState, ViewportSignature,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -493,6 +493,81 @@ fn draft_is_previewable_but_never_reaches_the_archive() {
         archive.record_count().unwrap(),
         0,
         "未确认的草稿不得写进存档"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+fn mean_channel(rgba: &[u8], channel: usize) -> f64 {
+    let sum: f64 = rgba.chunks(4).map(|p| f64::from(p[channel])).sum::<f64>();
+    sum / f64::from(u32::try_from(rgba.len() / 4).unwrap_or(1))
+}
+
+/// T07：普通图白平衡在 EV 之后按协议方向生效，两轴复位互不影响。
+#[test]
+fn ordinary_white_balance_directions_and_resets_are_independent() {
+    let dir = workdir("wb");
+    let shot = dir.join("ramp.png");
+    std::fs::write(&shot, ramp_png(40, 24, 255)).unwrap();
+    let service = EditorService::new();
+    service.open(&shot).unwrap();
+    let region = PixelRegion {
+        x: 4,
+        y: 4,
+        width: 8,
+        height: 6,
+    };
+    let commit = |pairs: &[(&str, f32)]| {
+        let patches: Vec<EditPatch> = pairs
+            .iter()
+            .map(|(key, value)| EditPatch::Global {
+                key: (*key).into(),
+                value: ParamValue::F32(*value),
+            })
+            .collect();
+        let token = service.begin_gesture().unwrap();
+        service.draft_apply(token, &patches).unwrap();
+        service.draft_commit(token).unwrap();
+    };
+
+    commit(&[("exposure.ev", 0.5)]);
+    let ev_only = tile(&service, 1, region);
+    commit(&[("color.tint", 0.5)]);
+    let tint_only = tile(&service, 2, region);
+    commit(&[("color.temperature", 0.5)]);
+    let both = tile(&service, 3, region);
+
+    // 色温：R 升、B 降、G 不变（与仅 EV 比）
+    commit(&[("color.temperature", 0.0)]);
+    let temp_reset = tile(&service, 4, region);
+    assert!(
+        mean_channel(&both, 0) > mean_channel(&tint_only, 0),
+        "色温正向必须提红"
+    );
+    assert!(
+        mean_channel(&both, 2) < mean_channel(&tint_only, 2),
+        "色温正向必须压蓝"
+    );
+    assert_eq!(
+        both.chunks(4).map(|p| p[1]).collect::<Vec<_>>(),
+        tint_only.chunks(4).map(|p| p[1]).collect::<Vec<_>>(),
+        "色温不改变 G"
+    );
+    // 复位色温：与只设色调的参考逐字节一致
+    assert_eq!(temp_reset, tint_only, "色温复位必须回到仅色调参考");
+
+    // 色调：G 降、R/B 升（与仅 EV 比）
+    let tint_again = tile(&service, 5, region);
+    assert_eq!(tint_again, tint_only);
+    commit(&[("color.tint", 0.0)]);
+    let ev_again = tile(&service, 6, region);
+    assert_eq!(ev_again, ev_only, "两轴复位必须回到仅 EV 参考");
+    assert!(
+        mean_channel(&tint_only, 1) < mean_channel(&ev_only, 1),
+        "色调正向必须压绿"
+    );
+    assert!(
+        mean_channel(&tint_only, 0) > mean_channel(&ev_only, 0)
+            && mean_channel(&tint_only, 2) > mean_channel(&ev_only, 2),
+        "色调正向必须同时提红蓝"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
