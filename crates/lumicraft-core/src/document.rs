@@ -406,22 +406,9 @@ impl EditDocument {
             "schema".to_string(),
             self.schema.to_string(),
             "crop".to_string(),
-            match &self.crop {
-                Some(c) => format!("{},{},{},{}", c.x, c.y, c.width, c.height),
-                None => "none".to_string(),
-            },
+            crate::plan::canonical_crop(self.crop),
             "gradient".to_string(),
-            match &self.gradient {
-                Some(g) => format!(
-                    "{},{},{},{},{}",
-                    crate::plan::canonical_f32(g.start.x),
-                    crate::plan::canonical_f32(g.start.y),
-                    crate::plan::canonical_f32(g.end.x),
-                    crate::plan::canonical_f32(g.end.y),
-                    crate::plan::canonical_f32(g.exposure_ev),
-                ),
-                None => "none".to_string(),
-            },
+            crate::plan::canonical_gradient(self.gradient),
         ];
         for (key, value) in self.global.iter() {
             parts.push("param".to_string());

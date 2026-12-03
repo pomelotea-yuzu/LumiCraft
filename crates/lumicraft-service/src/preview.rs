@@ -29,13 +29,19 @@ pub struct PreviewIdentity {
     pub edit_generation: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 一张预览票据。**入场即冻结**成像输入：执行时只用 `snapshot`，
+/// 不从服务当下的可变状态里再取一次（设计 §3）。
+///
+/// 因此它只能比 `PartialEq`：快照带 f32 参数，不存在 `Eq` 的语义。
+#[derive(Debug, Clone, PartialEq)]
 pub struct PreviewTask {
     pub token: u64,
     pub seq: u64,
     pub identity: PreviewIdentity,
     pub plan_id: String,
     pub target: RenderTarget,
+    /// 请求时被固定的成像输入（已确认修订或候选草稿）。
+    pub snapshot: lumicraft_core::ImagingSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,7 +65,7 @@ pub enum RejectReason {
     MismatchedFrame,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PreviewDecision {
     /// 现在可以开跑。
     Start(PreviewTask),
@@ -156,6 +162,7 @@ impl PreviewGate {
         seq: u64,
         plan_id: String,
         target: RenderTarget,
+        snapshot: lumicraft_core::ImagingSnapshot,
     ) -> Result<PreviewDecision, ServiceError> {
         match self.context.as_ref() {
             None => return Err(ServiceError::Stale("source")),
@@ -184,6 +191,7 @@ impl PreviewGate {
             identity,
             plan_id,
             target,
+            snapshot,
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
@@ -291,6 +299,24 @@ mod tests {
 
     use super::*;
 
+    /// 票据现在自带冻结的成像输入，测试里给一份最小快照。
+    fn snap() -> lumicraft_core::ImagingSnapshot {
+        lumicraft_core::ImagingSnapshot {
+            source: lumicraft_core::SourceIdentity::new("0".repeat(64)),
+            source_kind: lumicraft_core::SourceKind::Ordinary,
+            params: lumicraft_core::ParamSet::new(),
+            crop: None,
+            gradient: None,
+            versions: lumicraft_core::ImageVersions {
+                engine: "0.1.0".into(),
+                source_interpretation: "1".into(),
+                raw_mapping: None,
+                codec_policy: "1".into(),
+            },
+            revision: 0,
+        }
+    }
+
     fn viewport(w: u32) -> ViewportSignature {
         ViewportSignature {
             width: w,
@@ -330,15 +356,33 @@ mod tests {
         let mut gate = PreviewGate::new();
         gate.reset();
         gate.observe(context(1, 100, 1));
-        let a = match gate.request(context(1, 100, 1), 1, "pa".into(), RenderTarget::Full) {
+        let a = match gate.request(
+            context(1, 100, 1),
+            1,
+            "pa".into(),
+            RenderTarget::Full,
+            snap(),
+        ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!("首个请求必须开跑"),
         };
-        let b = match gate.request(context(1, 100, 1), 2, "pb".into(), RenderTarget::Full) {
+        let b = match gate.request(
+            context(1, 100, 1),
+            2,
+            "pb".into(),
+            RenderTarget::Full,
+            snap(),
+        ) {
             Ok(PreviewDecision::Queue(t)) => t,
             _ => panic!("第二个请求进待处理槽"),
         };
-        let c = match gate.request(context(1, 100, 1), 3, "pc".into(), RenderTarget::Full) {
+        let c = match gate.request(
+            context(1, 100, 1),
+            3,
+            "pc".into(),
+            RenderTarget::Full,
+            snap(),
+        ) {
             Ok(PreviewDecision::Queue(t)) => t,
             _ => panic!("第三个请求替换待处理槽"),
         };
@@ -360,7 +404,13 @@ mod tests {
         let mut gate = PreviewGate::new();
         gate.reset();
         gate.observe(context(1, 100, 1));
-        let old = match gate.request(context(1, 100, 1), 1, "p".into(), RenderTarget::Full) {
+        let old = match gate.request(
+            context(1, 100, 1),
+            1,
+            "p".into(),
+            RenderTarget::Full,
+            snap(),
+        ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
         };
@@ -377,7 +427,13 @@ mod tests {
         assert!(gate.in_flight().is_none());
         assert!(gate.last_error().is_none());
 
-        let last = match gate.request(context(1, 200, 1), 2, "p2".into(), RenderTarget::Full) {
+        let last = match gate.request(
+            context(1, 200, 1),
+            2,
+            "p2".into(),
+            RenderTarget::Full,
+            snap(),
+        ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
         };
@@ -392,7 +448,13 @@ mod tests {
         assert_eq!(gate.last_error().map(|(seq, _)| *seq), Some(2));
         // 恢复：下一次请求仍可开跑
         assert!(matches!(
-            gate.request(context(1, 200, 1), 3, "p3".into(), RenderTarget::Full),
+            gate.request(
+                context(1, 200, 1),
+                3,
+                "p3".into(),
+                RenderTarget::Full,
+                snap()
+            ),
             Ok(PreviewDecision::Start(_))
         ));
     }
@@ -402,7 +464,13 @@ mod tests {
         let mut gate = PreviewGate::new();
         gate.reset();
         gate.observe(context(1, 100, 1));
-        let t = match gate.request(context(1, 100, 1), 1, "p".into(), RenderTarget::Full) {
+        let t = match gate.request(
+            context(1, 100, 1),
+            1,
+            "p".into(),
+            RenderTarget::Full,
+            snap(),
+        ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
         };
@@ -422,7 +490,13 @@ mod tests {
         let mut gate = PreviewGate::new();
         gate.reset();
         gate.observe(context(1, 100, 1));
-        let t = match gate.request(context(1, 100, 1), 1, "p".into(), RenderTarget::Full) {
+        let t = match gate.request(
+            context(1, 100, 1),
+            1,
+            "p".into(),
+            RenderTarget::Full,
+            snap(),
+        ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
         };

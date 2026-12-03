@@ -151,6 +151,9 @@ pub struct EditLedger {
     confirmed: RevisionRecord,
     gesture: Option<ActiveGesture>,
     next_gesture: u64,
+    /// 渲染代次：任何会改变画面的状态变化（草稿、确认、撤销、重做、取消）都推进它。
+    /// 预览票据用它作栅栏，因此**草稿帧与确认帧也不会互相覆盖**。
+    render_generation: u64,
     undo: Vec<RevisionRecord>,
     redo: Vec<RevisionRecord>,
     frozen: bool,
@@ -184,6 +187,7 @@ impl EditLedger {
             confirmed,
             gesture: None,
             next_gesture: 0,
+            render_generation: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             frozen: false,
@@ -208,6 +212,13 @@ impl EditLedger {
     #[must_use]
     pub fn confirmed_record(&self) -> &RevisionRecord {
         &self.confirmed
+    }
+
+    /// 渲染代次：预览票据的编辑栅栏用它，而不是修订号
+    /// （草稿改了但没提交时修订不变，画面却必须换）。
+    #[must_use]
+    pub const fn render_generation(&self) -> u64 {
+        self.render_generation
     }
 
     #[must_use]
@@ -338,6 +349,7 @@ impl EditLedger {
             active.draft = normalized.clone();
             active.generation += 1;
         }
+        self.render_generation += 1;
         Ok(normalized)
     }
 
@@ -368,6 +380,7 @@ impl EditLedger {
         });
         self.redo.clear();
         self.revision += 1;
+        self.render_generation += 1;
         self.confirmed = RevisionRecord {
             revision: self.revision,
             content_key: key,
@@ -388,6 +401,8 @@ impl EditLedger {
     pub fn cancel(&mut self, token: GestureToken) -> Result<EditDocument, LedgerError> {
         self.check_token(token)?;
         self.gesture = None;
+        // 取消也要推进渲染代次：草稿期间发出的帧无权留在画布上
+        self.render_generation += 1;
         Ok(self.confirmed.document.clone())
     }
 
@@ -435,6 +450,7 @@ impl EditLedger {
             document: target.document.clone(),
         };
         self.confirmed = restored.clone();
+        self.render_generation += 1;
         // 恢复动作之后不允许再接着确认一个旧草稿
         self.gesture = None;
         restored
@@ -444,6 +460,7 @@ impl EditLedger {
     pub fn freeze_for_exit(&mut self) -> EditDocument {
         self.gesture = None;
         self.frozen = true;
+        self.render_generation += 1;
         self.confirmed.document.clone()
     }
 

@@ -32,10 +32,10 @@ fn workdir(tag: &str) -> PathBuf {
 
 fn versions() -> ImageVersions {
     ImageVersions {
-        engine: env!("CARGO_PKG_VERSION").to_string(),
-        source_interpretation: "1".into(),
+        engine: lumicraft_core::ENGINE_VERSION.to_string(),
+        source_interpretation: lumicraft_io::SOURCE_INTERPRETATION_VERSION.to_string(),
         raw_mapping: Some("1".into()),
-        codec_policy: "1".into(),
+        codec_policy: lumicraft_io::CODEC_POLICY_VERSION.to_string(),
     }
 }
 

@@ -55,6 +55,21 @@ impl Srgb8 {
     }
 }
 
+/// 线性 alpha → 8-bit 码值：**不**经过 sRGB 传输曲线。
+///
+/// PNG 的 alpha 通道按规范就是线性强度，解码侧也没有对它做线性化，因此编码侧必须
+/// 一一对应地线性量化。给它套颜色曲线会把 53.7% 不透明度写成 76%，半透明边缘直接偏白。
+/// 编码政策版本随这条修正从 `1` 升到 `2`（`CODEC_POLICY_VERSION`）：不透明图在两者下
+/// 逐位相同，只有半透明样本的成片会变。
+#[must_use]
+pub fn encode_alpha(linear: f32) -> u8 {
+    let scaled = (linear.clamp(0.0, 1.0) * 255.0 + 0.5).floor();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        scaled.clamp(0.0, 255.0) as u8
+    }
+}
+
 /// 唯一的钳位点：`[0,1]` 之外的扩展值在这里被夹住，之前任何阶段都不许夹。
 ///
 /// 半透明像素合成到线性白时按 `c·a + 1·(1−a)` 计算——**在线性域**做，
@@ -77,7 +92,10 @@ pub fn to_srgb8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
             encode_u8(red),
             encode_u8(green),
             encode_u8(blue),
-            encode_u8(out_alpha),
+            // alpha 不跟着颜色走 sRGB 传输曲线：PNG 的 alpha 通道本来就是线性强度，
+            // 解码时也没有线性化它（见 decode 里的 `px[3] / 65535`）。给它套一层
+            // 编码曲线会把 53.7% 不透明度写成 76%，半透明边缘直接偏白。
+            encode_alpha(out_alpha),
         ];
         if enc[3] != 255 {
             opaque = false;

@@ -12,6 +12,7 @@
 //! 摘要用带长度前缀的 FNV-1a，是**可对照身份**而不是防篡改指纹：它只需要做到
 //! "输入变了就一定能看出来、输入没变就一定相同"，不承诺抗碰撞。
 
+use crate::document::{CropRect, LinearGradient};
 use crate::grid::PixelRegion;
 use crate::param::{ParamSet, ParamValue, SourceKind};
 
@@ -58,12 +59,20 @@ pub struct ImageVersions {
 }
 
 /// 一次成像的输入契约。**不含**任何目标几何。
+///
+/// C04 把构图与局部调整也变成成像事实：`crop`／`gradient` 进 `imaging_id`（改一刀就是
+/// 另一张成片），但**不进** [`ImagingSnapshot::develop_key`]（显影工作图的缓存键）——
+/// 裁剪不该重跑 RAW 显影，局部渐变也不该污染缓存像素。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImagingSnapshot {
     pub source: SourceIdentity,
     pub source_kind: SourceKind,
     /// 已提交的有效调整值。顺序无关（内部按 key 有序）。
     pub params: ParamSet,
+    /// 轴对齐裁剪；`None` 表示全图（C03 的既有语义保持不变）。
+    pub crop: Option<CropRect>,
+    /// 唯一的线性渐变；`None` 表示无局部调整。
+    pub gradient: Option<LinearGradient>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -144,6 +153,13 @@ pub enum PlanStep {
     },
     /// 普通图工作图上的一次线性增益。
     WorkingLinearGain { ev: f32 },
+    /// **显影后**的局部渐变曝光：按源坐标权重在线性工作 RGB 上乘 `2^(w×EV)`，alpha 不变。
+    ///
+    /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
+    /// 与这条局部增益是两件事，混在一起会让 RAW 分流规则失去意义。
+    LocalGradientExposure { ev: f32 },
+    /// 裁剪成片网格。出现在局部调整之后、取样／输出之前（顺序语义见设计 §3）。
+    Crop,
 }
 
 impl PlanStep {
@@ -154,6 +170,8 @@ impl PlanStep {
             Self::NormalizeInput => "io.normalize",
             Self::DevelopRaw { .. } => "raw.develop",
             Self::WorkingLinearGain { .. } => "working.linear_gain",
+            Self::LocalGradientExposure { .. } => "working.local_gradient",
+            Self::Crop => "compose.crop",
         }
     }
 }
@@ -195,6 +213,28 @@ impl ImagingSnapshot {
     /// 身份的规范文本。抽出来是为了让测试能直接断言"顺序无关"，而不是只看摘要相等。
     #[must_use]
     pub fn canonical(&self) -> Vec<String> {
+        // 显影部分与缓存键共用一份文本，只在尾部追加构图与局部两项：
+        // 两处各写一遍迟早会漂移成"改了裁剪但缓存没换"。
+        let mut parts = self.canonical_develop();
+        parts.push("crop".to_string());
+        parts.push(canonical_crop(self.crop));
+        parts.push("gradient".to_string());
+        parts.push(canonical_gradient(self.gradient));
+        parts
+    }
+
+    /// 显影缓存键：只含**实际影响缓存像素**的上游项（源、版本、全局参数）。
+    ///
+    /// 裁剪与局部渐变发生在显影之后，把它们算进缓存键会让"拖一下裁剪框"重跑一次 RAW
+    /// 显影；反过来，如果局部效果进了这个键，缓存就可能把带错像素的结果复用出去。
+    #[must_use]
+    pub fn develop_key(&self) -> String {
+        digest(&self.canonical_develop())
+    }
+
+    /// [`Self::develop_key`] 的规范文本，供诊断与测试直接比对。
+    #[must_use]
+    pub fn canonical_develop(&self) -> Vec<String> {
         let mut parts = vec![
             "source".to_string(),
             self.source.as_hex().to_string(),
@@ -244,7 +284,23 @@ impl ImagingSnapshot {
                     .f32(&crate::ParamKey::new(crate::Domain::Color, "tint")),
             }),
         }
+        if let Some(gradient) = &self.gradient
+            && gradient.exposure_ev != 0.0
+        {
+            steps.push(PlanStep::LocalGradientExposure {
+                ev: gradient.exposure_ev,
+            });
+        }
+        if self.crop.is_some() {
+            steps.push(PlanStep::Crop);
+        }
         steps
+    }
+
+    /// 成片网格尺寸（相对源图）；无裁剪时即源尺寸，需要源尺寸才能算绝对像素，故返回偏移。
+    #[must_use]
+    pub const fn crop_rect(&self) -> Option<CropRect> {
+        self.crop
     }
 
     fn param_ev(&self) -> f32 {
@@ -306,13 +362,25 @@ impl RenderPlan {
 }
 
 impl PlanStep {
-    /// 本步骤是否会施加用户曝光。
+    /// 本步骤是否会施加**全局**用户曝光（局部渐变不算，见类型注释）。
     #[must_use]
     pub const fn touches_exposure(self) -> bool {
         matches!(
             self,
             Self::WorkingLinearGain { .. } | Self::DevelopRaw { .. }
         )
+    }
+
+    /// 本步骤是否是局部渐变增益。
+    #[must_use]
+    pub const fn is_local_gradient(self) -> bool {
+        matches!(self, Self::LocalGradientExposure { .. })
+    }
+
+    /// 本步骤是否改变成片网格（裁剪）。
+    #[must_use]
+    pub const fn is_crop(self) -> bool {
+        matches!(self, Self::Crop)
     }
 }
 
@@ -364,6 +432,29 @@ pub(crate) fn canonical_f32(v: f32) -> u32 {
         0.0f32.to_bits()
     } else {
         v.to_bits()
+    }
+}
+
+/// 裁剪的规范文本。`None` 与"覆盖全图"在文档层已归一，这里不再关心源尺寸。
+pub(crate) fn canonical_crop(crop: Option<CropRect>) -> String {
+    match crop {
+        Some(c) => format!("{},{},{},{}", c.x, c.y, c.width, c.height),
+        None => "none".to_string(),
+    }
+}
+
+/// 渐变的规范文本：端点与 EV 全部按位模式入身份。
+pub(crate) fn canonical_gradient(gradient: Option<LinearGradient>) -> String {
+    match gradient {
+        Some(g) => format!(
+            "{},{},{},{},{}",
+            canonical_f32(g.start.x),
+            canonical_f32(g.start.y),
+            canonical_f32(g.end.x),
+            canonical_f32(g.end.y),
+            canonical_f32(g.exposure_ev)
+        ),
+        None => "none".to_string(),
     }
 }
 
@@ -442,6 +533,8 @@ mod tests {
             source: SourceIdentity::new("a".repeat(64)),
             source_kind: kind,
             params: params(pairs, kind),
+            crop: None,
+            gradient: None,
             versions: v,
             revision: 7,
         }
@@ -669,6 +762,163 @@ mod tests {
         }
     }
 
+    // ---- C04 任务 2.1：裁剪与渐变进入成像身份 ----
+
+    fn crop() -> crate::CropRect {
+        crate::CropRect {
+            x: 4,
+            y: 6,
+            width: 80,
+            height: 60,
+        }
+    }
+
+    fn gradient(ev: f32) -> crate::LinearGradient {
+        crate::LinearGradient {
+            start: crate::GradientEnd { x: 0.0, y: 0.0 },
+            end: crate::GradientEnd { x: 100.0, y: 50.0 },
+            exposure_ev: ev,
+        }
+    }
+
+    #[test]
+    fn crop_and_gradient_change_the_imaging_identity() {
+        // W06：单改裁剪或有效渐变都必须换成像身份，否则缓存会把旧成片端出来
+        let base = snapshot(SourceKind::Ordinary, &[("exposure.ev", 1.0)]);
+        let base_id = base.imaging_id();
+        let mut cropped = base.clone();
+        cropped.crop = Some(crop());
+        assert_ne!(cropped.imaging_id(), base_id, "改裁剪必须换成像身份");
+        let mut local = base.clone();
+        local.gradient = Some(gradient(1.0));
+        assert_ne!(local.imaging_id(), base_id, "加局部渐变必须换成像身份");
+        // 只改局部 EV 也算新成像
+        let mut a = base.clone();
+        a.gradient = Some(gradient(1.0));
+        let mut b = base.clone();
+        b.gradient = Some(gradient(-1.0));
+        assert_ne!(a.imaging_id(), b.imaging_id());
+        // 端点末位变化同样可分辨
+        let mut c = base.clone();
+        c.gradient = Some(gradient(1.0));
+        let mut d = base.clone();
+        d.gradient = Some(crate::LinearGradient {
+            start: crate::GradientEnd { x: 0.0, y: 0.0 },
+            end: crate::GradientEnd {
+                x: 100.0,
+                y: 50.000_004,
+            },
+            exposure_ev: 1.0,
+        });
+        assert_ne!(c.imaging_id(), d.imaging_id());
+        // 身份跨目标仍恒定
+        let p1 = RenderPlan::compile(&cropped, RenderTarget::Full).unwrap();
+        let p2 = RenderPlan::compile(
+            &cropped,
+            RenderTarget::Region(PixelRegion {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            }),
+        )
+        .unwrap();
+        assert_eq!(p1.imaging_id, p2.imaging_id);
+        assert_ne!(p1.plan_id, p2.plan_id);
+    }
+
+    #[test]
+    fn develop_key_ignores_crop_and_gradient_but_not_global_params() {
+        // 显影缓存键：改裁剪／改局部都不该重跑显影，改全局 EV 必须重跑
+        let base = snapshot(SourceKind::Raw, &[("exposure.ev", 1.0)]);
+        let key = base.develop_key();
+        let mut cropped = base.clone();
+        cropped.crop = Some(crop());
+        assert_eq!(cropped.develop_key(), key, "裁剪不得触发重新显影");
+        assert_ne!(cropped.imaging_id(), base.imaging_id());
+        let mut local = base.clone();
+        local.gradient = Some(gradient(2.0));
+        assert_eq!(local.develop_key(), key, "局部效果不得进显影缓存键");
+        let mut moved = base.clone();
+        moved.params = params(&[("exposure.ev", 1.5)], SourceKind::Raw);
+        assert_ne!(moved.develop_key(), key, "全局曝光变了必须重显影");
+        let mut versioned = base.clone();
+        versioned.versions.engine = "0.2.0".into();
+        assert_ne!(versioned.develop_key(), key, "成像语义版本变化必须作废缓存");
+        // 两个键的规范文本只差尾部两项，便于诊断时看清"缓存为什么命中"
+        assert_eq!(
+            cropped.canonical().len() - cropped.canonical_develop().len(),
+            base.canonical().len() - base.canonical_develop().len()
+        );
+    }
+
+    #[test]
+    fn steps_follow_develop_local_crop_order() {
+        // 顺序语义（设计 §3）：显影 → 局部 → 裁剪；不得出现第二次全局曝光步骤
+        let mut s = snapshot(SourceKind::Raw, &[("exposure.ev", 1.0)]);
+        s.gradient = Some(gradient(2.0));
+        s.crop = Some(crop());
+        assert_eq!(
+            s.steps(),
+            vec![
+                PlanStep::DevelopRaw {
+                    ev: 1.0,
+                    temperature_offset: 0.0,
+                    tint_offset: 0.0,
+                },
+                PlanStep::LocalGradientExposure { ev: 2.0 },
+                PlanStep::Crop,
+            ]
+        );
+        let plan = RenderPlan::compile(&s, RenderTarget::Full).unwrap();
+        assert_eq!(
+            plan.stages(),
+            vec!["raw.develop", "working.local_gradient", "compose.crop"]
+        );
+        assert_eq!(
+            plan.steps.iter().filter(|st| st.touches_exposure()).count(),
+            1,
+            "全局曝光仍恰好由一步负责（局部增益不计入）"
+        );
+        // 普通图：规范化 → 全局增益 → 局部 → 裁剪
+        let mut o = snapshot(SourceKind::Ordinary, &[("exposure.ev", 0.5)]);
+        o.gradient = Some(gradient(-1.0));
+        o.crop = Some(crop());
+        assert_eq!(
+            o.steps(),
+            vec![
+                PlanStep::NormalizeInput,
+                PlanStep::WorkingLinearGain { ev: 0.5 },
+                PlanStep::LocalGradientExposure { ev: -1.0 },
+                PlanStep::Crop,
+            ]
+        );
+        // EV 为 0 的渐变不产生步骤（像素确实没变），但身份仍随端点变化
+        let mut zero = snapshot(SourceKind::Ordinary, &[]);
+        zero.gradient = Some(gradient(0.0));
+        assert_eq!(zero.steps(), vec![PlanStep::NormalizeInput]);
+        assert_eq!(zero.imaging_id().len(), 16, "身份是定宽摘要");
+    }
+
+    #[test]
+    fn empty_document_keeps_c03_identity_shape() {
+        // C03 的兼容基线：无裁剪无渐变时规范文本只在尾部多出两个 "none"，
+        // 步骤序列与阶段名与 C03 完全一致
+        let s = snapshot(SourceKind::Ordinary, &[("exposure.ev", 2.0)]);
+        assert_eq!(
+            s.steps(),
+            vec![
+                PlanStep::NormalizeInput,
+                PlanStep::WorkingLinearGain { ev: 2.0 }
+            ]
+        );
+        let canonical = s.canonical();
+        assert_eq!(
+            canonical[canonical.len() - 4..],
+            ["crop", "none", "gradient", "none"]
+        );
+    }
+
     #[test]
     fn digest_is_not_confusable_by_field_boundaries() {
         // "ab"+"c" 不能与 "a"+"bc" 撞同一个身份
@@ -710,9 +960,13 @@ mod tests {
     }
 
     mod golden {
-        // 由本机实测填入：改动规范文本或字段顺序都会让这三条同时红
-        pub const RAW_ID: &str = "fd87b61cfa202dbd";
-        pub const RAW_FULL: &str = "76b12857826584e1";
-        pub const RAW_FIT: &str = "3e4d5a4c325988e1";
+        // 由本机实测填入：改动规范文本或字段顺序都会让这三条同时红。
+        // C04 起规范文本尾部多出 crop／gradient 两项（无裁剪无渐变时写作 "none"）：
+        // 身份串因此换值。存档依赖的是 image_versions 与文档本身而非这个摘要，
+        // 缓存是进程内的，所以这次换值不改变任何持久化语义——但它必须是有意识的改动，
+        // 于是三条金值一起更新。
+        pub const RAW_ID: &str = "761a00829f851403";
+        pub const RAW_FULL: &str = "7e4ee8932a45101b";
+        pub const RAW_FIT: &str = "11ba17596af36067";
     }
 }

@@ -24,12 +24,12 @@ use std::time::Duration;
 
 pub use lumicraft_core::{
     Domain, EditDocument, ImagingSnapshot, ParamKey, ParamSet, ParamValue, RenderPlan,
-    RenderTarget, SourceKind, execute,
+    RenderTarget, SourceKind, execute, execute_plan,
 };
 use lumicraft_io::{
     Limits, OutcomeJournal, RawAxes, ReadOnlyInput, SourceRef, Staged, TerminalState,
-    VerifiedBytes, exposure_plan, inspect, reopen_and_verify, reuse_session, snapshot_for,
-    to_srgb8, working_with_axes,
+    VerifiedBytes, exposure_plan, inspect, reopen_and_verify, reuse_session, to_srgb8,
+    working_with_axes,
 };
 
 use archive::{Archive, ArchiveError, Lookup, SourceBinding, TxBarrier};
@@ -37,9 +37,8 @@ use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudg
 use cache::{CacheStats, WorkCache};
 use export::{ExportGate, ExportTask};
 use faults::{FaultInjector, FaultPoint};
-use gesture::{CommitOutcome, EditLedger, GestureToken, RevisionRecord};
-pub use gesture::{EditPatch, GestureToken as EditGestureToken, RevisionRecord as EditRevision};
-use preview::{PreviewCompletion, PreviewFrame, PreviewGate, PreviewIdentity, PreviewTask};
+
+use preview::{PreviewGate, PreviewIdentity};
 pub use save::{AbandonOutcome, AckOutcome, SaveState};
 use save::{SaveQueue, SaveWorker};
 
@@ -51,9 +50,14 @@ pub use error::ServiceError as Error;
 pub use export::{CancelOutcome, ExportSpec, ExportStart, OutputFormat};
 pub use export::{CancelOutcome as ExportCancel, ExportStart as StartResult};
 pub use frame::{FRAME_VERSION, FrameMeta};
-pub use gesture::CommitOutcome as EditCommitOutcome;
+pub use gesture::{
+    CommitOutcome, EditLedger, EditPatch, GestureToken, LedgerError, MAX_UNDO_HISTORY,
+    RevisionRecord,
+};
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
-pub use preview::{PreviewDecision, PreviewEvent, ViewportSignature};
+pub use preview::{
+    PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame, PreviewTask, ViewportSignature,
+};
 
 pub use trace::{
     IPC_BOUNDARY, MEMORY_BOUNDARY, TraceContext, TraceEvent, TraceLog, TraceLog as ServiceTrace,
@@ -603,9 +607,10 @@ impl EditorService {
         let state = lock(&self.state)?;
         let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
         let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-        let snapshot = snapshot_for(
+        // 文档（全局 + 裁剪 + 渐变）是唯一来源：预览与导出编译的是同一份成像描述
+        let snapshot = lumicraft_io::snapshot_with_document(
             &session.source,
-            ledger.confirmed().global.clone(),
+            ledger.confirmed(),
             ledger.revision(),
         );
         snapshot.validate_params()?;
@@ -657,6 +662,10 @@ impl EditorService {
 
     /// 5.2：登记一次预览请求。视口尺寸是物理像素，DPR 只作诊断，不进编辑快照。
     ///
+    /// C04 起预览渲染的是**候选文档**（有活跃草稿时是草稿，否则是确认修订），
+    /// 并把该输入冻结进票据；`edit_generation` 用账本的渲染代次而非修订号，
+    /// 因此"改了但没提交"的帧也能被后续状态作废。
+    ///
     /// # Errors
     ///
     /// 没有会话／快照、目标几何非法或与当前上下文不符。
@@ -666,22 +675,33 @@ impl EditorService {
         viewport: ViewportSignature,
         target: RenderTarget,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, snapshot, view) = {
+        let (session, snapshot, view, edit) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
-            let snapshot = state.committed.clone().ok_or(ServiceError::NotCommitted)?;
-            (session, snapshot, state.view_generation)
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let candidate = ledger.candidate().clone();
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &session.source,
+                &candidate,
+                ledger.revision(),
+            );
+            (
+                session,
+                snapshot,
+                state.view_generation,
+                ledger.render_generation(),
+            )
         };
         let plan = RenderPlan::compile(&snapshot, target)?;
         let identity = PreviewIdentity {
             source_id: session.source.log_label(),
             view_generation: view,
             viewport,
-            edit_generation: snapshot.revision,
+            edit_generation: edit,
         };
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
-        gate.request(identity, seq, plan.plan_id, target)
+        gate.request(identity, seq, plan.plan_id, target, snapshot)
     }
 
     /// 执行一张预览票。可由调用方放到后台线程；不持状态锁。
@@ -690,23 +710,20 @@ impl EditorService {
     ///
     /// 上下文已变、计划身份不符、解码／执行／预算失败。
     pub fn execute_preview(&self, task: &PreviewTask) -> Result<PreviewFrame, ServiceError> {
-        let (session, snapshot) = {
+        let session = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
-            let snapshot = state.committed.clone().ok_or(ServiceError::NotCommitted)?;
-            (session, snapshot)
+            if session.source.log_label() != task.identity.source_id {
+                return Err(ServiceError::Stale("preview_context"));
+            }
+            session
         };
-        if snapshot.revision != task.identity.edit_generation
-            || session.source.log_label() != task.identity.source_id
-        {
-            return Err(ServiceError::Stale("preview_context"));
-        }
         self.faults.pause(FaultPoint::BeforeExecute);
         let bytes = session.verified()?;
         let delivered = self.render(
             &session.source,
             &bytes,
-            &snapshot,
+            &task.snapshot,
             task.target,
             &task.plan_id,
         )?;
@@ -920,7 +937,12 @@ impl EditorService {
         let working = self.working_for(source, bytes, snapshot)?;
         let ctx = TraceContext::source(session_label(source));
         let _span = self.trace.timed("execute", ctx);
-        Ok(execute(&working, &target, self.budget.config().max_pixels)?)
+        // 计划里带着裁剪与局部渐变：预览与导出都从同一份 RenderPlan 取值执行
+        Ok(execute_plan(
+            &plan,
+            &working,
+            self.budget.config().max_pixels,
+        )?)
     }
 
     fn working_for(
@@ -929,7 +951,9 @@ impl EditorService {
         bytes: &VerifiedBytes,
         snapshot: &ImagingSnapshot,
     ) -> Result<Arc<lumicraft_core::WorkingImage>, ServiceError> {
-        let key = snapshot.imaging_id();
+        // 缓存的是**显影工作图**，按键只含实际影响它的上游项：改裁剪或改局部渐变
+        // 都不该重跑 RAW 显影，而带局部效果的像素也绝不能被这个缓存复用出去。
+        let key = snapshot.develop_key();
         let ctx = TraceContext::source(session_label(source));
         if let Some(hit) = lock(&self.cache)?.get(&key) {
             self.trace.emit("cache", ctx, 0, "hit");
@@ -1485,7 +1509,10 @@ mod tests {
         let b = first_frame(&service, 2);
         assert_eq!(a, b.pixels, "驱逐与命中都不能改变像素");
         assert!(service.cache_stats().hits >= 1);
-        assert!(service.evict_work_cache(&snapshot.imaging_id()));
+        assert!(
+            service.evict_work_cache(&snapshot.develop_key()),
+            "显影缓存按键只含上游项"
+        );
         let c = first_frame(&service, 3).pixels;
         assert_eq!(a, c, "驱逐后重算必须像素等价");
 

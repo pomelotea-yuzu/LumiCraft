@@ -9,9 +9,43 @@
 //! 缩放是工作空间里的盒式面积平均，且对**预乘样本**求值后再还原（选型 §1）——
 //! 直接平均非预乘 RGB 会让透明像素把颜色"白送"进边缘。
 
+use crate::document::{CropRect, LinearGradient};
 use crate::grid::PixelRegion;
-use crate::plan::RenderTarget;
+use crate::plan::{RenderPlan, RenderTarget};
 use crate::work::{SAMPLES_PER_PIXEL, WorkingImage};
+
+/// 构图配方：裁剪成片网格 + 显影后的局部渐变。
+///
+/// 单独成类型是为了让"执行"只认这一份描述：预览与导出拿同一个 `RenderPlan` 派生出的
+/// 配方，不可能一条路应用裁剪、另一条路忘了应用。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Composition {
+    pub crop: Option<CropRect>,
+    pub gradient: Option<LinearGradient>,
+}
+
+impl Composition {
+    /// 无裁剪、无局部调整——C03 的既有语义。
+    pub const NONE: Self = Self {
+        crop: None,
+        gradient: None,
+    };
+
+    /// 从已编译计划取配方（身份的同一份来源）。
+    #[must_use]
+    pub fn of(plan: &RenderPlan) -> Self {
+        Self {
+            crop: plan.snapshot.crop,
+            gradient: plan.snapshot.gradient,
+        }
+    }
+
+    /// 没有裁剪也没有渐变时不需要重新读像素。
+    #[must_use]
+    pub const fn is_identity(&self) -> bool {
+        self.crop.is_none() && self.gradient.is_none()
+    }
+}
 
 /// 执行失败。对外分类由 `lumicraft-io` 映射。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,28 +127,108 @@ pub fn execute(
     target: &RenderTarget,
     max_pixels: u64,
 ) -> Result<WorkingImage, ExecError> {
+    execute_composed(input, &Composition::NONE, target, max_pixels)
+}
+
+/// 按计划执行：成片网格 = 裁剪后的网格，`Region` 的坐标是**裁后坐标**，
+/// 在这里一次性映射回源网格（设计 §3：不让同一个公共区域参数在两种网格间混用）。
+///
+/// # Errors
+///
+/// 见 [`execute`]；裁剪越出工作图边界同样报 `geometry.invalid_region`。
+pub fn execute_plan(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    max_pixels: u64,
+) -> Result<WorkingImage, ExecError> {
+    execute_composed(input, &Composition::of(plan), &plan.target, max_pixels)
+}
+
+/// 带构图配方的执行。
+///
+/// # Errors
+///
+/// 见 [`execute`]。
+pub fn execute_composed(
+    input: &WorkingImage,
+    composition: &Composition,
+    target: &RenderTarget,
+    max_pixels: u64,
+) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
-    match target {
-        RenderTarget::Full => {
-            require_budget(bounds, max_pixels)?;
-            Ok(input.clone())
-        }
-        RenderTarget::Region(region) => {
-            validate_region(*region, bounds)?;
-            require_budget((region.width, region.height), max_pixels)?;
-            crop(input, *region)
-        }
-        RenderTarget::Fit { width, height } => {
-            let out = fit_extent(bounds, *width, *height);
-            if out == bounds {
-                // 装得下：直接给整图。放大交付是 V12 明确禁止的
+    // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
+    let frame = composed_frame(composition.crop, bounds)?;
+    // 无裁剪且无渐变时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
+    if composition.is_identity() {
+        match target {
+            RenderTarget::Full => {
                 require_budget(bounds, max_pixels)?;
                 return Ok(input.clone());
             }
-            require_budget(out, max_pixels)?;
-            scale(input, out)
+            RenderTarget::Region(region) => {
+                validate_region(*region, bounds)?;
+                require_budget((region.width, region.height), max_pixels)?;
+                return take_window(input, *region, None);
+            }
+            RenderTarget::Fit { width, height } => {
+                let out = fit_extent(bounds, *width, *height);
+                if out == bounds {
+                    require_budget(bounds, max_pixels)?;
+                    return Ok(input.clone());
+                }
+                require_budget(out, max_pixels)?;
+                return scale_window(input, frame, out, None);
+            }
         }
     }
+    match target {
+        RenderTarget::Full => {
+            require_budget((frame.width, frame.height), max_pixels)?;
+            take_window(input, frame, composition.gradient)
+        }
+        RenderTarget::Region(region) => {
+            // 区域按**裁后**网格校验，再平移回源网格
+            validate_region(*region, (frame.width, frame.height))?;
+            let in_source = PixelRegion {
+                x: frame.x + region.x,
+                y: frame.y + region.y,
+                width: region.width,
+                height: region.height,
+            };
+            require_budget((region.width, region.height), max_pixels)?;
+            take_window(input, in_source, composition.gradient)
+        }
+        RenderTarget::Fit { width, height } => {
+            let base = (frame.width, frame.height);
+            let out = fit_extent(base, *width, *height);
+            if out == base {
+                require_budget(base, max_pixels)?;
+                return take_window(input, frame, composition.gradient);
+            }
+            require_budget(out, max_pixels)?;
+            scale_window(input, frame, out, composition.gradient)
+        }
+    }
+}
+
+/// 裁剪后的成片网格（源坐标）。
+fn composed_frame(crop: Option<CropRect>, bounds: (u32, u32)) -> Result<PixelRegion, ExecError> {
+    let Some(crop) = crop else {
+        return Ok(PixelRegion {
+            x: 0,
+            y: 0,
+            width: bounds.0,
+            height: bounds.1,
+        });
+    };
+    let region = PixelRegion {
+        x: crop.x,
+        y: crop.y,
+        width: crop.width,
+        height: crop.height,
+    };
+    validate_region(region, bounds)?;
+    Ok(region)
 }
 
 /// 半开区间校验：右／下边界必须严格落在图内。
@@ -150,8 +264,12 @@ fn require_budget(size: (u32, u32), max_pixels: u64) -> Result<(), ExecError> {
     Ok(())
 }
 
-/// 1:1 拷贝：逐样本照搬，包括行跨距尾部的填充不参与。
-fn crop(input: &WorkingImage, region: PixelRegion) -> Result<WorkingImage, ExecError> {
+/// 1:1 取片：逐样本照搬（可选按源坐标施加局部增益），行跨距尾部的填充不参与。
+fn take_window(
+    input: &WorkingImage,
+    region: PixelRegion,
+    gradient: Option<LinearGradient>,
+) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
     let len = stride
@@ -170,7 +288,28 @@ fn crop(input: &WorkingImage, region: PixelRegion) -> Result<WorkingImage, ExecE
             });
         }
         let dst_from = row * stride;
-        out[dst_from..dst_from + stride].copy_from_slice(&input.as_slice()[src_start..src_end]);
+        let src = &input.as_slice()[src_start..src_end];
+        if let Some(gradient) = gradient {
+            // 局部增益按**源像素中心**计算：裁剪只是换起点，不得移动权重场
+            let sy = region.y as usize + row;
+            for (col, dst) in out[dst_from..dst_from + stride]
+                .chunks_mut(SAMPLES_PER_PIXEL)
+                .enumerate()
+            {
+                let sx = region.x as usize + col;
+                let gain = gradient.gain_at_pixel(
+                    u32::try_from(sx).unwrap_or(u32::MAX),
+                    u32::try_from(sy).unwrap_or(u32::MAX),
+                );
+                let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
+                dst[0] = s[0] * gain;
+                dst[1] = s[1] * gain;
+                dst[2] = s[2] * gain;
+                dst[3] = s[3];
+            }
+        } else {
+            out[dst_from..dst_from + stride].copy_from_slice(src);
+        }
     }
     WorkingImage::from_samples(region.width, region.height, stride, out)
         .map_err(|_| ExecError::Overflow)
@@ -183,8 +322,13 @@ fn crop(input: &WorkingImage, region: PixelRegion) -> Result<WorkingImage, ExecE
     clippy::float_arithmetic,
     reason = "像素累加：中间量用 f64，落回 f32 时值域已由工作图约定限制"
 )]
-fn scale(input: &WorkingImage, out: (u32, u32)) -> Result<WorkingImage, ExecError> {
-    let (iw, ih) = (input.width(), input.height());
+fn scale_window(
+    input: &WorkingImage,
+    window: PixelRegion,
+    out: (u32, u32),
+    gradient: Option<LinearGradient>,
+) -> Result<WorkingImage, ExecError> {
+    let (iw, ih) = (window.width, window.height);
     let (ow, oh) = out;
     let stride = usize::try_from(u64::from(ow) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
@@ -198,15 +342,21 @@ fn scale(input: &WorkingImage, out: (u32, u32)) -> Result<WorkingImage, ExecErro
         for (ox, col) in col_spans.iter().enumerate() {
             let (mut pr, mut pg, mut pb, mut pa) = (0f64, 0f64, 0f64, 0f64);
             for (sy, ay) in weights(row) {
-                let src_row = sy * input.stride();
+                // spans 是在**窗格**上算的，加回窗口原点才是源图坐标
+                let abs_y = window.y as usize + sy;
+                let src_row = abs_y * input.stride();
                 for (sx, ax) in weights(col) {
-                    let i = src_row + sx * SAMPLES_PER_PIXEL;
+                    let abs_x = window.x as usize + sx;
+                    let i = src_row + abs_x * SAMPLES_PER_PIXEL;
                     let s = &input.as_slice()[i..i + SAMPLES_PER_PIXEL];
                     let w = ay * ax;
-                    // 非预乘 → 预乘后再平均
-                    pr += f64::from(s[0]) * f64::from(s[3]) * w;
-                    pg += f64::from(s[1]) * f64::from(s[3]) * w;
-                    pb += f64::from(s[2]) * f64::from(s[3]) * w;
+                    let gain = gradient.map_or(1.0, |g| {
+                        f64::from(g.gain_at_pixel(abs_x as u32, abs_y as u32))
+                    });
+                    // 非预乘 → 预乘后再平均；局部增益作用在线性工作 RGB，alpha 不变
+                    pr += f64::from(s[0]) * gain * f64::from(s[3]) * w;
+                    pg += f64::from(s[1]) * gain * f64::from(s[3]) * w;
+                    pb += f64::from(s[2]) * gain * f64::from(s[3]) * w;
                     pa += f64::from(s[3]) * w;
                 }
             }
@@ -687,5 +837,300 @@ mod tests {
             let sum: f64 = weights(s).map(|(_, w)| w).sum();
             assert!((sum - 1.0).abs() < 1e-12, "非整数比 {s:?} 权重和 {sum}");
         }
+    }
+
+    // ---- C04 任务 2.1：裁剪与局部渐变的像素规则 ----
+
+    use crate::document::GradientEnd;
+
+    /// `WorkingImage::pixel` 返回 Option：越界就该炸测试，不想每处都 unwrap
+    fn px(img: &WorkingImage, x: u32, y: u32) -> [f32; 4] {
+        img.pixel(x, y).expect("夹具内坐标必然在界内")
+    }
+
+    fn grad(x0: f32, y0: f32, x1: f32, y1: f32, ev: f32) -> LinearGradient {
+        LinearGradient {
+            start: GradientEnd { x: x0, y: y0 },
+            end: GradientEnd { x: x1, y: y1 },
+            exposure_ev: ev,
+        }
+    }
+
+    /// 从取样定义独立重算一遍期望增益（不复用实现的辅助函数）。
+    fn expected_gain(g: &LinearGradient, px: u32, py: u32) -> f32 {
+        let cx = px as f32 + 0.5;
+        let cy = py as f32 + 0.5;
+        let dx = g.end.x - g.start.x;
+        let dy = g.end.y - g.start.y;
+        let denom = dx * dx + dy * dy;
+        let t = ((cx - g.start.x) * dx + (cy - g.start.y) * dy) / denom;
+        (2f32).powf(t.clamp(0.0, 1.0) * g.exposure_ev)
+    }
+
+    #[test]
+    fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
+        // 8×6 的不对称图：裁 [2,3) × [1,5)，100% 取片按**裁后**坐标给
+        let src = asymmetric(8, 6);
+        let crop = CropRect {
+            x: 3,
+            y: 2,
+            width: 5,
+            height: 4,
+        };
+        let composition = Composition {
+            crop: Some(crop),
+            gradient: None,
+        };
+        let full = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
+        assert_eq!((full.width(), full.height()), (5, 4), "成片尺寸 = 裁剪宽高");
+        // 裁后 (0,0) 必须等于源 (3,2)：错位一格就会被这条抓到
+        assert_eq!(px(&full, 0, 0), px(&src, 3, 2));
+        assert_eq!(px(&full, 4, 3), px(&src, 7, 5));
+        // 裁后网格上的 100% 取片与"先裁再取"结果一致
+        let tile = execute_composed(
+            &src,
+            &composition,
+            &RenderTarget::Region(PixelRegion {
+                x: 1,
+                y: 1,
+                width: 3,
+                height: 2,
+            }),
+            ALL,
+        )
+        .unwrap();
+        assert_eq!((tile.width(), tile.height()), (3, 2));
+        for y in 0..2 {
+            for x in 0..3 {
+                assert_eq!(px(&tile, x, y), px(&full, x + 1, y + 1));
+            }
+        }
+        // 裁后坐标越界必须被拒（不是静默夹到边界）
+        assert!(matches!(
+            execute_composed(
+                &src,
+                &composition,
+                &RenderTarget::Region(PixelRegion {
+                    x: 3,
+                    y: 0,
+                    width: 3,
+                    height: 2,
+                }),
+                ALL
+            ),
+            Err(ExecError::RegionOutside { .. })
+        ));
+    }
+
+    #[test]
+    fn crop_outside_the_working_image_is_refused() {
+        let src = asymmetric(8, 6);
+        let composition = Composition {
+            crop: Some(CropRect {
+                x: 6,
+                y: 0,
+                width: 4,
+                height: 4,
+            }),
+            gradient: None,
+        };
+        assert!(matches!(
+            execute_composed(&src, &composition, &RenderTarget::Full, ALL),
+            Err(ExecError::RegionOutside { .. })
+        ));
+    }
+
+    #[test]
+    fn local_gain_follows_source_coordinates_and_leaves_alpha_alone() {
+        // 半透明样本：alpha 必须逐位不变，RGB 按源坐标乘增益
+        let mut src = WorkingImage::zeros(10, 4).unwrap();
+        for y in 0..4 {
+            for x in 0..10 {
+                src.set_pixel(x, y, [0.5, 0.25, 0.75, 0.4]);
+            }
+        }
+        let g = grad(2.0, 0.0, 6.0, 0.0, 1.5);
+        let composition = Composition {
+            crop: None,
+            gradient: Some(g),
+        };
+        let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
+        for x in 0..10 {
+            let gain = expected_gain(&g, x, 0);
+            let got = px(&out, x, 2);
+            assert_eq!(got[3], 0.4, "alpha 不得被局部增益改写");
+            assert_eq!(got[0], 0.5 * gain, "x={x} 的线性 RGB 增益");
+            assert_eq!(got[1], 0.25 * gain);
+            assert_eq!(got[2], 0.75 * gain);
+        }
+        // 起点侧恰为 1、终点侧恰为 2^EV、两侧之外截断
+        assert_eq!(px(&out, 0, 0)[0], 0.5);
+        assert_eq!(px(&out, 9, 0)[0], 0.5 * (2f32).powf(1.5));
+    }
+
+    #[test]
+    fn crop_does_not_move_the_gradient_field() {
+        // 先设渐变再裁剪：被裁掉的区域不改变保留区域的权重；扩大裁剪时
+        // 新露出的区域仍按原源坐标计算（W05 的"端点不漂移"）
+        let src = asymmetric(12, 3);
+        let g = grad(0.0, 0.0, 12.0, 0.0, 1.0);
+        let small = Composition {
+            crop: Some(CropRect {
+                x: 4,
+                y: 0,
+                width: 4,
+                height: 3,
+            }),
+            gradient: Some(g),
+        };
+        let big = Composition {
+            crop: Some(CropRect {
+                x: 2,
+                y: 0,
+                width: 8,
+                height: 3,
+            }),
+            gradient: Some(g),
+        };
+        let a = execute_composed(&src, &small, &RenderTarget::Full, ALL).unwrap();
+        let b = execute_composed(&src, &big, &RenderTarget::Full, ALL).unwrap();
+        // 重叠区域逐位相同：裁剪没有把渐变场跟着平移
+        for x in 0..4 {
+            for y in 0..3 {
+                assert_eq!(px(&a, x, y), px(&b, x + 2, y), "重叠列 {x}");
+            }
+        }
+        // 新露出的列按源坐标取值，而不是按新起点重算
+        assert_eq!(px(&b, 0, 1)[0], px(&src, 2, 1)[0] * expected_gain(&g, 2, 1));
+    }
+
+    #[test]
+    fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
+        // 60×40 裁到 30×20，再适窗 10×10：只缩不放，且缩放的是裁后网格
+        let src = asymmetric(60, 40);
+        let composition = Composition {
+            crop: Some(CropRect {
+                x: 10,
+                y: 5,
+                width: 30,
+                height: 20,
+            }),
+            gradient: None,
+        };
+        let fit = execute_composed(
+            &src,
+            &composition,
+            &RenderTarget::Fit {
+                width: 10,
+                height: 10,
+            },
+            ALL,
+        )
+        .unwrap();
+        assert_eq!(
+            (fit.width(), fit.height()),
+            (10, 7),
+            "按裁后 30×20 等比缩放"
+        );
+        let small_frame = execute_composed(
+            &src,
+            &Composition {
+                crop: Some(CropRect {
+                    x: 10,
+                    y: 5,
+                    width: 30,
+                    height: 20,
+                }),
+                gradient: None,
+            },
+            &RenderTarget::Fit {
+                width: 64,
+                height: 64,
+            },
+            ALL,
+        )
+        .unwrap();
+        assert_eq!(
+            (small_frame.width(), small_frame.height()),
+            (30, 20),
+            "框够大时交付裁后原尺寸，绝不放大"
+        );
+    }
+
+    #[test]
+    fn uniform_field_with_gain_stays_exact_after_scaling() {
+        // 均匀场 + 局部增益 + 缩放：每个输出像素都应等于同一个值（面积权重和为 1）
+        let mut src = WorkingImage::zeros(16, 16).unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                src.set_pixel(x, y, [0.5, 0.5, 0.5, 1.0]);
+            }
+        }
+        let g = grad(0.0, 0.0, 16.0, 0.0, 1.0);
+        let out = execute_composed(
+            &src,
+            &Composition {
+                crop: None,
+                gradient: Some(g),
+            },
+            &RenderTarget::Fit {
+                width: 4,
+                height: 4,
+            },
+            ALL,
+        )
+        .unwrap();
+        // 每列跨 4 个源像素，增益在该列内不恒定 → 得到该列的平均增益，
+        // 但同一列的 4 行必须完全相同（横向无关的渐变不该纵向变化）
+        for x in 0..4 {
+            let first = px(&out, x, 0);
+            for y in 1..4 {
+                assert_eq!(px(&out, x, y), first, "列 {x} 上下必须一致");
+            }
+            assert!(first[0] > 0.5, "渐变正向必须变亮");
+            assert_eq!(first[3], 1.0);
+        }
+        assert!(px(&out, 3, 0)[0] > px(&out, 0, 0)[0], "权重沿渐变方向递增");
+    }
+
+    #[test]
+    fn identity_composition_is_bitwise_identical_to_c03_path() {
+        // 无裁剪无渐变必须走 C03 的既有语义：逐位相同，且不额外拷贝
+        let src = asymmetric(13, 7);
+        for target in [
+            RenderTarget::Full,
+            RenderTarget::Region(PixelRegion {
+                x: 2,
+                y: 1,
+                width: 5,
+                height: 4,
+            }),
+            RenderTarget::Fit {
+                width: 6,
+                height: 6,
+            },
+        ] {
+            let legacy = execute(&src, &target, ALL).unwrap();
+            let composed = execute_composed(&src, &Composition::NONE, &target, ALL).unwrap();
+            assert_eq!(composed.as_slice(), legacy.as_slice(), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn budget_is_checked_against_the_cropped_extent() {
+        let src = asymmetric(40, 40);
+        let composition = Composition {
+            crop: Some(CropRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            }),
+            gradient: None,
+        };
+        // 裁后只有 16 像素：按成片网格判预算，而不是按源 1600 像素
+        assert!(execute_composed(&src, &composition, &RenderTarget::Full, 16).is_ok());
+        let big = execute(&src, &RenderTarget::Full, 100).unwrap_err();
+        assert!(matches!(big, ExecError::OverBudget { .. }));
     }
 }

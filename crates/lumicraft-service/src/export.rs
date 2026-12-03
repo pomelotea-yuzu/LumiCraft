@@ -199,6 +199,8 @@ mod tests {
             source: SourceIdentity::new("a".repeat(64)),
             source_kind: lumicraft_core::SourceKind::Ordinary,
             params: ParamSet::new(),
+            crop: None,
+            gradient: None,
             versions: ImageVersions {
                 engine: ENGINE_VERSION.to_string(),
                 source_interpretation: "1".into(),

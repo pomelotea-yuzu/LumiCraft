@@ -121,7 +121,9 @@ fn versions() -> VersionTags {
 /// 源解释策略版本：方向／声明分流规则变化时要一起改（V11、V16）。
 pub const SOURCE_INTERPRETATION_VERSION: &str = "1";
 /// 编码策略版本（选型 §6）。
-pub const CODEC_POLICY_VERSION: &str = "1";
+// `2`：交付编码不再对 alpha 通道套用 sRGB 传输曲线（`to_srgb8` 里的 `encode_alpha`）。
+// 不透明图（alpha=1）在 1 与 2 下逐位相同，只有半透明样本的成片会变。
+pub const CODEC_POLICY_VERSION: &str = "2";
 
 /// 只看字节就得出源结论（不解压像素）。
 ///
@@ -423,6 +425,8 @@ pub fn snapshot_for(
         source: lumicraft_core::SourceIdentity::new(source.identity.as_hex()),
         source_kind: source.source_kind(),
         params,
+        crop: None,
+        gradient: None,
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
@@ -431,6 +435,22 @@ pub fn snapshot_for(
         },
         revision,
     }
+}
+
+/// 按编辑文档构造快照（C04 任务 2.1）。
+///
+/// 全局参数、裁剪与局部渐变一次带入：**成像描述只有一个来源**，导出与预览不可能
+/// 各拿一份"半个文档"。版本标记仍由 io 统一持有。
+#[must_use]
+pub fn snapshot_with_document(
+    source: &SourceRef,
+    document: &lumicraft_core::EditDocument,
+    revision: u64,
+) -> lumicraft_core::ImagingSnapshot {
+    let mut snapshot = snapshot_for(source, document.global.clone(), revision);
+    snapshot.crop = document.crop;
+    snapshot.gradient = document.gradient;
+    snapshot
 }
 
 /// 按源编译曝光计划（任务 3.5）。计划是**唯一**决定曝光落在哪一层的地方，

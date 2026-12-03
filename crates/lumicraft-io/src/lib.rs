@@ -26,14 +26,15 @@ pub use declarations::{
 };
 pub use decode::{
     CODEC_POLICY_VERSION, Limits, RawAxes, SOURCE_INTERPRETATION_VERSION, exposure_plan, inspect,
-    normalize, normalize_with, snapshot_for, working_with_axes, working_with_exposure,
+    normalize, normalize_with, snapshot_for, snapshot_with_document, working_with_axes,
+    working_with_exposure,
 };
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
 pub use icc::RgbProfile;
 pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
 pub use output::{
-    AlphaHandling, JPEG_QUALITY, PNG_ZLIB_LEVEL, Srgb8, encode_jpeg, encode_png, jpeg_settings,
-    png_settings, to_srgb8,
+    AlphaHandling, JPEG_QUALITY, PNG_ZLIB_LEVEL, Srgb8, encode_alpha, encode_jpeg, encode_png,
+    jpeg_settings, png_settings, to_srgb8,
 };
 pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
 pub use publish::{Faults, OutcomeJournal, Staged, TerminalState, cleanup_task_temps};

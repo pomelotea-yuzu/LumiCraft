@@ -533,12 +533,14 @@ fn unreadable_path_is_an_open_failure_not_a_missing_archive() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// 与 io 的版本常量对齐，而不是抄死数字：编码政策 bump（例如 alpha 不再走颜色曲线）
+/// 会让存档判定为"成像版本不符"，测试应当跟着真实常量走。
 fn service_versions() -> lumicraft_core::ImageVersions {
     lumicraft_core::ImageVersions {
-        engine: env!("CARGO_PKG_VERSION").to_string(),
-        source_interpretation: "1".into(),
+        engine: lumicraft_core::ENGINE_VERSION.to_string(),
+        source_interpretation: lumicraft_io::SOURCE_INTERPRETATION_VERSION.to_string(),
         raw_mapping: None,
-        codec_policy: "1".into(),
+        codec_policy: lumicraft_io::CODEC_POLICY_VERSION.to_string(),
     }
 }
 
