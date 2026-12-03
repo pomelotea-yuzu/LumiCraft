@@ -8,7 +8,7 @@
 | --- | --- |
 | 基线提交 | `fa1e05c`（C04 归档提交） |
 | 工作树 | `/Users/yangzhicheng/Developer/project/lumicraft-c04`（detached） |
-| 探针差异 | `artifacts/c05-verification/c04-probe.patch`，SHA-256 `8b002845be9b2edd…`（含服务层 harness 源码） |
+| 探针差异 | `artifacts/c05-verification/c04-probe.patch`，SHA-256 `8937864d232a9e1d…`（含服务层 harness 与 T06 旧构建门；T02 采样时为 `8b0028…`） |
 | 构建入口 | `npm run vendor && touch apps/desktop/src-tauri/build.rs && npm run build:release`（`--no-bundle`） |
 | 产物 | `lumicraft-c04/target/release/lumicraft-desktop-proto`，SHA-256 `e5dbe79caf0df727…42e53f29`，15.9 MB |
 | 构建日志 | `artifacts/c05-verification/c04-probe-build.log` |

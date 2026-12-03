@@ -58,6 +58,26 @@ pub struct ImageVersions {
     pub codec_policy: String,
 }
 
+impl ImageVersions {
+    /// 本构建接受的完整版本组：engine 0.1.0（旧）或 0.2.0，
+    /// 解释与编码策略固定，RAW 映射只允许空或 "1"。
+    #[must_use]
+    pub fn is_supported_group(&self) -> bool {
+        matches!(
+            self.engine.as_str(),
+            crate::LEGACY_ENGINE_VERSION | crate::ENGINE_VERSION
+        ) && self.source_interpretation == "1"
+            && self.codec_policy == "2"
+            && matches!(self.raw_mapping.as_deref(), None | Some("1"))
+    }
+
+    /// C04 旧标签：文档只允许三个旧 key，普通图白平衡只能为零或缺席。
+    #[must_use]
+    pub fn is_legacy_engine(&self) -> bool {
+        self.engine == crate::LEGACY_ENGINE_VERSION
+    }
+}
+
 /// 一次成像的输入契约。**不含**任何目标几何。
 ///
 /// C04 把构图与局部调整也变成成像事实：`crop`／`gradient` 进 `imaging_id`（改一刀就是

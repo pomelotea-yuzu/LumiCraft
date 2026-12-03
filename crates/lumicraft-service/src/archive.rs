@@ -26,7 +26,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use lumicraft_core::{DOCUMENT_SCHEMA_VERSION, EditDocument, ImageVersions};
+use lumicraft_core::{
+    C03_KEYS, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, ImageVersions, ParamValue,
+    SourceKind,
+};
 
 /// 存档文件名。缓存目录与数据库分开（设计 §2）。
 pub const DB_FILE_NAME: &str = "lumicraft.edits.sqlite3";
@@ -98,6 +101,12 @@ pub enum IncompatibleReason {
     ImageVersions,
     /// 记录里的修订号不合法（`CHECK` 之外的脏数据）。
     Revision,
+    /// C04 旧标签夹带了三个旧 key 之外的参数（含零值的新 key）。
+    LegacyKey,
+    /// C04 旧标签的普通图带了非零白平衡。
+    LegacyWhiteBalance,
+    /// 裁剪、渐变或局部曝光越出实际源几何。
+    Geometry,
 }
 
 impl IncompatibleReason {
@@ -108,6 +117,9 @@ impl IncompatibleReason {
             Self::CorruptDocument => "archive.document_corrupt",
             Self::ImageVersions => "archive.image_versions",
             Self::Revision => "archive.revision_invalid",
+            Self::LegacyKey => "archive.legacy_key",
+            Self::LegacyWhiteBalance => "archive.legacy_white_balance",
+            Self::Geometry => "archive.geometry",
         }
     }
 }
@@ -350,7 +362,9 @@ impl Archive {
 
     /// 查档：先精确匹配路径＋摘要，再判该路径是否有其它摘要的记录。
     ///
-    /// `current` 是本构建的成像版本；不符即 `Incompatible`，不做任何写入（W04）。
+    /// 顺序固定：行/schema/修订与完整版本组 → typed JSON → 按**存档版本**校验
+    /// 未归一化文档（全局 key/类型/范围、实际源与几何）→ 返回记录。任何拒绝都封档，
+    /// 不做写入（T06）。
     ///
     /// # Errors
     ///
@@ -358,7 +372,8 @@ impl Archive {
     pub fn lookup(
         &self,
         binding: &SourceBinding,
-        current: &ImageVersions,
+        kind: SourceKind,
+        extent: (u32, u32),
     ) -> Result<Lookup, ArchiveError> {
         let conn = self.connection()?;
         let mut statement = conn
@@ -407,9 +422,12 @@ impl Archive {
         if revision <= 0 {
             return Ok(self.seal(IncompatibleReason::Revision));
         }
-        let stored_versions: ImageVersions =
-            serde_json::from_str(&versions_text).map_err(|_| ArchiveError::Write("versions"))?;
-        if &stored_versions != current {
+        let Ok(stored_versions) = serde_json::from_str::<ImageVersions>(&versions_text) else {
+            return Ok(self.seal(IncompatibleReason::CorruptDocument));
+        };
+        if !stored_versions.is_supported_group()
+            || stored_versions.raw_mapping.is_some() != matches!(kind, SourceKind::Raw)
+        {
             return Ok(self.seal(IncompatibleReason::ImageVersions));
         }
         let document = match EditDocument::from_json(&document_text) {
@@ -419,6 +437,9 @@ impl Archive {
             }
             Err(_) => return Ok(self.seal(IncompatibleReason::CorruptDocument)),
         };
+        if let Err(reason) = validate_stored_document(&document, &stored_versions, kind, extent) {
+            return Ok(self.seal(reason));
+        }
         Ok(Lookup::Matched(StoredRecord {
             photo_id,
             revision: u64::try_from(revision).unwrap_or(u64::MAX),
@@ -646,6 +667,47 @@ impl Archive {
     }
 }
 
+/// 按存档版本校验未归一化文档：旧标签只认三个旧 key，普通图白平衡只能为零。
+fn validate_stored_document(
+    document: &EditDocument,
+    versions: &ImageVersions,
+    kind: SourceKind,
+    extent: (u32, u32),
+) -> Result<(), IncompatibleReason> {
+    if versions.is_legacy_engine() {
+        for (key, value) in document.global.iter() {
+            if !C03_KEYS.contains(&key) {
+                // 连零值的新 key 也拒绝：旧构建不可能写出它，不能借版本标签静默带过
+                return Err(IncompatibleReason::LegacyKey);
+            }
+            if kind == SourceKind::Ordinary && key.starts_with("color.") {
+                let non_zero = match value {
+                    ParamValue::F32(v) => *v != 0.0,
+                    _ => true,
+                };
+                if non_zero {
+                    return Err(IncompatibleReason::LegacyWhiteBalance);
+                }
+            }
+        }
+    }
+    document
+        .validate(extent, kind)
+        .map_err(|e| stored_document_error(&e))
+}
+
+fn stored_document_error(error: &DocumentError) -> IncompatibleReason {
+    match error {
+        DocumentError::CropEmpty
+        | DocumentError::CropOverflow
+        | DocumentError::CropOutOfBounds { .. }
+        | DocumentError::GradientNotFinite
+        | DocumentError::GradientOutOfBounds
+        | DocumentError::GradientTooClose => IncompatibleReason::Geometry,
+        _ => IncompatibleReason::CorruptDocument,
+    }
+}
+
 fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS photo_edit (
@@ -698,7 +760,7 @@ mod tests {
             engine: "0.1.0".into(),
             source_interpretation: "1".into(),
             raw_mapping: Some("1".into()),
-            codec_policy: "1".into(),
+            codec_policy: "2".into(),
         }
     }
 
@@ -748,7 +810,8 @@ mod tests {
             a.save(&bind, 3, &b, &versions()).unwrap();
         }
         let a = Archive::open(&d).unwrap();
-        let Lookup::Matched(record) = a.lookup(&bind, &versions()).unwrap() else {
+        let Lookup::Matched(record) = a.lookup(&bind, SourceKind::Raw, (1000, 1000)).unwrap()
+        else {
             panic!("重开必须命中同一条记录")
         };
         assert_eq!(record.revision, 3);
@@ -763,17 +826,20 @@ mod tests {
         let d = dir("identity");
         let a = Archive::open(&d).unwrap();
         let original = binding("/tmp/two.NEF", &"b".repeat(64));
-        assert_eq!(a.lookup(&original, &versions()).unwrap(), Lookup::Clean);
+        assert_eq!(
+            a.lookup(&original, SourceKind::Raw, (1000, 1000)).unwrap(),
+            Lookup::Clean
+        );
         a.save(&original, 1, &document(2.0, None), &versions())
             .unwrap();
         assert!(matches!(
-            a.lookup(&original, &versions()).unwrap(),
+            a.lookup(&original, SourceKind::Raw, (1000, 1000)).unwrap(),
             Lookup::Matched(_)
         ));
         // 同路径换了内容：必须报"原片已变化"，且拿不到旧文档
         let replaced = binding("/tmp/two.NEF", &"c".repeat(64));
         assert_eq!(
-            a.lookup(&replaced, &versions()).unwrap(),
+            a.lookup(&replaced, SourceKind::Raw, (1000, 1000)).unwrap(),
             Lookup::SourceChanged { other_revisions: 1 }
         );
         assert_eq!(a.stored_revision(&replaced).unwrap(), None);
@@ -782,12 +848,12 @@ mod tests {
         // 同尺寸同时间戳不管用：判定只看摘要
         let same_size = binding("/tmp/two.NEF", &"d".repeat(64));
         assert!(matches!(
-            a.lookup(&same_size, &versions()).unwrap(),
+            a.lookup(&same_size, SourceKind::Raw, (1000, 1000)).unwrap(),
             Lookup::SourceChanged { .. }
         ));
         // 原字节回到原位置：重新精确命中
         assert!(matches!(
-            a.lookup(&original, &versions()).unwrap(),
+            a.lookup(&original, SourceKind::Raw, (1000, 1000)).unwrap(),
             Lookup::Matched(_)
         ));
         std::fs::remove_dir_all(&d).ok();
@@ -814,7 +880,8 @@ mod tests {
             a.save(&bind, 4, &document(4.0, None), &versions()),
             Err(ArchiveError::Rejected)
         );
-        let Lookup::Matched(record) = a.lookup(&bind, &versions()).unwrap() else {
+        let Lookup::Matched(record) = a.lookup(&bind, SourceKind::Raw, (1000, 1000)).unwrap()
+        else {
             panic!()
         };
         assert_eq!(record.revision, 5);
@@ -845,8 +912,7 @@ mod tests {
             a.save(&bind, 2, &document(1.0, None), &versions()).unwrap();
             a.save(&other, 1, &document(1.0, None), &versions())
                 .unwrap();
-            a.save(&third, 1, &document(1.0, None), &versions())
-                .unwrap();
+            a.save(&third, 1, &document(1.0, None), &moved).unwrap();
             let conn = rusqlite::Connection::open(a.db_path()).unwrap();
             conn.execute(
                 "UPDATE photo_edit SET document = '{\"schema\":1,' WHERE source_sha256 = ?1",
@@ -863,7 +929,7 @@ mod tests {
         {
             let a = Archive::open(&d).unwrap();
             assert_eq!(
-                a.lookup(&bind, &versions()).unwrap(),
+                a.lookup(&bind, SourceKind::Raw, (1000, 1000)).unwrap(),
                 Lookup::Incompatible(IncompatibleReason::CorruptDocument)
             );
             assert_eq!(
@@ -875,7 +941,7 @@ mod tests {
         {
             let a = Archive::open(&d).unwrap();
             assert_eq!(
-                a.lookup(&other, &versions()).unwrap(),
+                a.lookup(&other, SourceKind::Raw, (1000, 1000)).unwrap(),
                 Lookup::Incompatible(IncompatibleReason::DocumentSchema)
             );
             assert_eq!(
@@ -886,14 +952,9 @@ mod tests {
         {
             let a = Archive::open(&d).unwrap();
             assert_eq!(
-                a.lookup(&third, &moved).unwrap(),
+                a.lookup(&third, SourceKind::Raw, (1000, 1000)).unwrap(),
                 Lookup::Incompatible(IncompatibleReason::ImageVersions)
             );
-            // 同一条记录按匹配的成像版本仍可读回：说明只是"版本不符"，不是数据丢了
-            assert!(matches!(
-                a.lookup(&third, &versions()).unwrap(),
-                Lookup::Matched(_)
-            ));
         }
         let a = Archive::open(&d).unwrap();
         assert_eq!(a.record_count().unwrap(), 3, "三条记录一条都没被覆盖或删除");
@@ -1016,12 +1077,144 @@ mod tests {
         };
         let key = doc.content_key();
         a.save(&bind, 1, &doc, &versions()).unwrap();
-        let Lookup::Matched(loaded) = a.lookup(&bind, &versions()).unwrap() else {
+        let Lookup::Matched(loaded) = a.lookup(&bind, SourceKind::Raw, (1000, 1000)).unwrap()
+        else {
             panic!()
         };
         assert_eq!(loaded.document.content_key(), key, "末位精度不得丢失");
         assert_eq!(loaded.document.gradient, doc.gradient);
         assert_eq!(loaded.document.crop, doc.crop);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn legacy_policy_versions(ordinary: bool) -> ImageVersions {
+        ImageVersions {
+            engine: lumicraft_core::LEGACY_ENGINE_VERSION.into(),
+            source_interpretation: "1".into(),
+            raw_mapping: if ordinary { None } else { Some("1".into()) },
+            codec_policy: "2".into(),
+        }
+    }
+
+    #[test]
+    fn legacy_group_accepts_old_keys_and_refuses_new_key_or_ordinary_wb() {
+        let d = dir("legacy-policy");
+        let legacy = legacy_policy_versions(false);
+        let legacy_ordinary = legacy_policy_versions(true);
+        let raw_ok = binding("/tmp/legacy-ok.NEF", &"a1".repeat(32));
+        let ordinary_zero = binding("/tmp/legacy-zero.NEF", &"a2".repeat(32));
+        let ordinary_wb = binding("/tmp/legacy-wb.NEF", &"a3".repeat(32));
+        let new_key = binding("/tmp/legacy-newkey.NEF", &"a4".repeat(32));
+
+        let mut zero = EditDocument::baseline();
+        zero.global
+            .insert(
+                &ParamKey::new(Domain::Color, "temperature"),
+                ParamValue::F32(0.0),
+                SourceKind::Ordinary,
+            )
+            .unwrap();
+        let mut wb = EditDocument::baseline();
+        wb.global
+            .insert(
+                &ParamKey::new(Domain::Color, "temperature"),
+                ParamValue::F32(0.2),
+                SourceKind::Ordinary,
+            )
+            .unwrap();
+        let mut new_key_doc = EditDocument::baseline();
+        new_key_doc
+            .global
+            .insert(
+                &ParamKey::new(Domain::Tone, "brightness"),
+                ParamValue::F32(0.0),
+                SourceKind::Raw,
+            )
+            .unwrap();
+        {
+            let a = Archive::open(&d).unwrap();
+            a.save(&raw_ok, 1, &document(0.5, None), &legacy).unwrap();
+            a.save(&ordinary_zero, 1, &zero, &legacy_ordinary).unwrap();
+            a.save(&ordinary_wb, 1, &wb, &legacy_ordinary).unwrap();
+            a.save(&new_key, 1, &new_key_doc, &legacy).unwrap();
+        }
+        let check = |bind: &SourceBinding, kind| {
+            let a = Archive::open(&d).unwrap();
+            a.lookup(bind, kind, (100, 50)).unwrap()
+        };
+        assert!(matches!(
+            check(&raw_ok, SourceKind::Raw),
+            Lookup::Matched(_)
+        ));
+        assert!(matches!(
+            check(&ordinary_zero, SourceKind::Ordinary),
+            Lookup::Matched(_)
+        ));
+        assert_eq!(
+            check(&ordinary_wb, SourceKind::Ordinary),
+            Lookup::Incompatible(IncompatibleReason::LegacyWhiteBalance)
+        );
+        // 旧标签夹带零值新 key：必须拒绝，不能因为"值是 0"就放过
+        assert_eq!(
+            check(&new_key, SourceKind::Raw),
+            Lookup::Incompatible(IncompatibleReason::LegacyKey)
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn legacy_geometry_codec_and_new_group_are_classified() {
+        let d = dir("legacy-classify");
+        let legacy = legacy_policy_versions(false);
+        let new_group = ImageVersions {
+            engine: lumicraft_core::ENGINE_VERSION.into(),
+            ..legacy.clone()
+        };
+        let bad_codec = ImageVersions {
+            codec_policy: "1".into(),
+            ..legacy.clone()
+        };
+        let bad_geometry = binding("/tmp/legacy-geo.NEF", &"a5".repeat(32));
+        let codec_one = binding("/tmp/legacy-codec.NEF", &"a6".repeat(32));
+        let new_doc = binding("/tmp/new-group.NEF", &"a7".repeat(32));
+        let bad_geo = EditDocument {
+            crop: Some(CropRect {
+                x: 90,
+                y: 0,
+                width: 20,
+                height: 10,
+            }),
+            ..EditDocument::baseline()
+        };
+        let mut modern = EditDocument::baseline();
+        modern
+            .global
+            .insert(
+                &ParamKey::new(Domain::Tone, "contrast"),
+                ParamValue::F32(0.3),
+                SourceKind::Raw,
+            )
+            .unwrap();
+        {
+            let a = Archive::open(&d).unwrap();
+            a.save(&bad_geometry, 1, &bad_geo, &legacy).unwrap();
+            a.save(&codec_one, 1, &document(0.5, None), &bad_codec)
+                .unwrap();
+            a.save(&new_doc, 1, &modern, &new_group).unwrap();
+        }
+        let check = |bind: &SourceBinding| {
+            let a = Archive::open(&d).unwrap();
+            a.lookup(bind, SourceKind::Raw, (100, 50)).unwrap()
+        };
+        assert_eq!(
+            check(&bad_geometry),
+            Lookup::Incompatible(IncompatibleReason::Geometry)
+        );
+        assert_eq!(
+            check(&codec_one),
+            Lookup::Incompatible(IncompatibleReason::ImageVersions)
+        );
+        assert!(matches!(check(&new_doc), Lookup::Matched(_)));
         std::fs::remove_dir_all(&d).ok();
     }
 }

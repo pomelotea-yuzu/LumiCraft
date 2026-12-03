@@ -265,7 +265,7 @@ impl EditorService {
             effective_size: session.source.effective_size,
         };
         let binding = SourceBinding::new(canonical, session.source.identity.as_hex());
-        let (ledger, note) = self.restore_ledger(&session, &binding);
+        let (ledger, note, seal_queue) = self.restore_ledger(&session, &binding);
         let mut state = lock(&self.state)?;
         state.session = Some(session);
         state.draft = ledger.candidate().global.clone();
@@ -285,6 +285,11 @@ impl EditorService {
         // 没接入存档的会话（诊断入口）不参与保存队列：既不排队也不显示待保存。
         if self.archive_attached() {
             self.queue.attach(binding, persisted);
+            // attach 会清 sealed；不兼容／不可用必须在本会话内持续封档，
+            // 只靠 Archive::save 的封档会让重试队列一直转圈（T06）。
+            if seal_queue {
+                self.queue.seal();
+            }
         } else {
             state = lock(&self.state)?;
             state.binding = None;
@@ -298,25 +303,26 @@ impl EditorService {
     }
 
     /// 查档并建立账本：四种结果都必须可区分，且任何一种都不写库（W04）。
+    /// 第三个返回值表示本会话是否必须持续封档（不兼容或存档不可用）。
     fn restore_ledger(
         &self,
         session: &Arc<Session>,
         binding: &SourceBinding,
-    ) -> (EditLedger, ArchiveNote) {
+    ) -> (EditLedger, ArchiveNote, bool) {
         let extent = session.source.effective_size;
         let kind = session.source.source_kind();
         let baseline = || {
             (
                 EditLedger::new(EditDocument::baseline(), 0, kind, extent, 1),
                 ArchiveNote::Detached,
+                false,
             )
         };
         let Some(archive) = self.archive_handle() else {
-            let (ledger, _) = baseline();
-            return (ledger, ArchiveNote::Detached);
+            let (ledger, _, _) = baseline();
+            return (ledger, ArchiveNote::Detached, false);
         };
-        let versions = lumicraft_io::snapshot_for(&session.source, ParamSet::new(), 0).versions;
-        match archive.lookup(binding, &versions) {
+        match archive.lookup(binding, kind, extent) {
             Ok(Lookup::Matched(record)) => {
                 let doc = record.document.clone();
                 (
@@ -324,37 +330,39 @@ impl EditorService {
                     ArchiveNote::Restored {
                         revision: record.revision,
                     },
+                    false,
                 )
             }
             Ok(Lookup::Clean) => {
-                let (ledger, _) = baseline();
-                (ledger, ArchiveNote::Fresh)
+                let (ledger, _, _) = baseline();
+                (ledger, ArchiveNote::Fresh, false)
             }
             Ok(Lookup::SourceChanged { other_revisions }) => {
-                let (ledger, _) = baseline();
+                let (ledger, _, _) = baseline();
                 (
                     ledger,
                     ArchiveNote::SourceChanged {
                         records: other_revisions,
                     },
+                    false,
                 )
             }
             Ok(Lookup::Incompatible(reason)) => {
-                let (ledger, _) = baseline();
+                let (ledger, _, _) = baseline();
                 self.queue.seal();
-                (ledger, ArchiveNote::Incompatible(reason))
+                (ledger, ArchiveNote::Incompatible(reason), true)
             }
             Err(ArchiveError::Busy) => {
                 // 拿不到写权的工作区不允许编辑保存：这里已经在打开流程里持锁，
                 // 因此只剩"存档不可用"一种可能，报告并保持会话可读。
-                let (ledger, _) = baseline();
+                let (ledger, _, _) = baseline();
                 self.queue.seal();
-                (ledger, ArchiveNote::Detached)
+                (ledger, ArchiveNote::Detached, true)
             }
             Err(_) => {
-                let (ledger, _) = baseline();
+                let (ledger, _, _) = baseline();
                 self.queue.seal();
-                (ledger, ArchiveNote::Detached)
+                (ledger, ArchiveNote::Detached, true)
             }
         }
     }

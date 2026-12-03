@@ -37,5 +37,8 @@ pub use plan::{
 };
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 
-/// 引擎语义版本：参数迁移与工程兼容都以它为准。
-pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 引擎语义版本：参数迁移与工程兼容都以它为准。独立于包版本（设计 §1）。
+pub const ENGINE_VERSION: &str = "0.2.0";
+
+/// C04 写出的旧引擎版本：只允许三个旧 key，读档时按旧规则校验。
+pub const LEGACY_ENGINE_VERSION: &str = "0.1.0";

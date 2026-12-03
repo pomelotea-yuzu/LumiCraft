@@ -13,7 +13,7 @@ use std::time::Duration;
 use lumicraft_service::archive::{Archive, Lookup, SourceBinding};
 use lumicraft_service::{
     ArchiveNote, CommitOutcome, CropRect, Domain, EditDocument, EditPatch, EditorService,
-    LeaveStatus, ParamValue, SaveState,
+    LeaveStatus, ParamKey, ParamValue, SaveState, SourceKind,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -169,7 +169,10 @@ fn continuous_drag_yields_one_revision_and_cancel_writes_nothing() {
     {
         let archive = Archive::open(&db).unwrap();
         assert_eq!(archive.record_count().unwrap(), 1);
-        let Lookup::Matched(record) = archive.lookup(&binding, &service_versions()).unwrap() else {
+        let Lookup::Matched(record) = archive
+            .lookup(&binding, SourceKind::Ordinary, (1000, 1000))
+            .unwrap()
+        else {
             panic!("应命中刚保存的记录")
         };
         assert_eq!(record.revision, 1);
@@ -419,10 +422,10 @@ fn switching_photos_keeps_states_isolated() {
     let (ra, rb) = {
         let archive = Archive::open(&db).unwrap();
         let ra = archive
-            .lookup(&binding_for(&a), &service_versions())
+            .lookup(&binding_for(&a), SourceKind::Ordinary, (1000, 1000))
             .unwrap();
         let rb = archive
-            .lookup(&binding_for(&b), &service_versions())
+            .lookup(&binding_for(&b), SourceKind::Ordinary, (1000, 1000))
             .unwrap();
         (ra, rb)
     };
@@ -685,17 +688,6 @@ fn unreadable_path_is_an_open_failure_not_a_missing_archive() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// 与 io 的版本常量对齐，而不是抄死数字：编码政策 bump（例如 alpha 不再走颜色曲线）
-/// 会让存档判定为"成像版本不符"，测试应当跟着真实常量走。
-fn service_versions() -> lumicraft_core::ImageVersions {
-    lumicraft_core::ImageVersions {
-        engine: lumicraft_core::ENGINE_VERSION.to_string(),
-        source_interpretation: lumicraft_io::SOURCE_INTERPRETATION_VERSION.to_string(),
-        raw_mapping: None,
-        codec_policy: lumicraft_io::CODEC_POLICY_VERSION.to_string(),
-    }
-}
-
 fn binding_for(path: &Path) -> SourceBinding {
     let canonical = path.canonicalize().unwrap();
     let bytes = std::fs::read(&canonical).unwrap();
@@ -764,5 +756,167 @@ fn failed_batch_keeps_revision_history_generation_and_save_state() {
     ));
     assert_eq!(service.revision(), Some(revision.unwrap_or(0) + 1));
     assert_eq!(service.undo_depth(), undo + 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn legacy_image_versions(ordinary: bool) -> lumicraft_core::ImageVersions {
+    lumicraft_core::ImageVersions {
+        engine: lumicraft_core::LEGACY_ENGINE_VERSION.into(),
+        source_interpretation: lumicraft_io::SOURCE_INTERPRETATION_VERSION.into(),
+        raw_mapping: if ordinary { None } else { Some("1".into()) },
+        codec_policy: lumicraft_io::CODEC_POLICY_VERSION.into(),
+    }
+}
+
+struct StoredRow {
+    revision: i64,
+    document: String,
+    image_versions: String,
+}
+
+fn read_row(dir: &Path, sha: &str) -> StoredRow {
+    let conn = rusqlite::Connection::open(dir.join("lumicraft.edits.sqlite3")).unwrap();
+    conn.query_row(
+        "SELECT revision, document, image_versions FROM photo_edit WHERE source_sha256 = ?1",
+        [sha],
+        |row| {
+            Ok(StoredRow {
+                revision: row.get(0)?,
+                document: row.get(1)?,
+                image_versions: row.get(2)?,
+            })
+        },
+    )
+    .unwrap()
+}
+
+/// T06：旧档打开不写库、保留修订与内容身份；下一次有效确认按原事务落新标签。
+#[test]
+fn legacy_archive_opens_without_write_and_migrates_on_next_commit() {
+    let dir = workdir("legacy-migrate");
+    let shot = source(&dir, "photo.png", [90, 120, 150, 255]);
+    let db = data(&dir);
+    let binding = binding_for(&shot);
+    let mut legacy = EditDocument::baseline();
+    legacy
+        .global
+        .insert(
+            &ParamKey::new(Domain::Exposure, "ev"),
+            ParamValue::F32(1.0),
+            SourceKind::Ordinary,
+        )
+        .unwrap();
+    legacy.crop = Some(CropRect {
+        x: 1,
+        y: 1,
+        width: 4,
+        height: 3,
+    });
+    {
+        let archive = Archive::open(&db).unwrap();
+        archive
+            .save(&binding, 4, &legacy, &legacy_image_versions(true))
+            .unwrap();
+    }
+    let before = read_row(&db, &binding.sha256);
+    let normalized_key = legacy.clone().normalized((8, 6)).content_key();
+
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    assert_eq!(
+        service.archive_note(),
+        Some(ArchiveNote::Restored { revision: 4 })
+    );
+    assert_eq!(service.undo_depth(), 0, "重开不带历史");
+    assert_eq!(service.document().unwrap().content_key(), normalized_key);
+    let after_open = read_row(&db, &binding.sha256);
+    assert_eq!(after_open.revision, before.revision, "打开不得写库");
+    assert_eq!(after_open.document, before.document);
+    assert_eq!(after_open.image_versions, before.image_versions);
+
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[EditPatch::Global {
+                key: "exposure.ev".into(),
+                value: ParamValue::F32(1.3),
+            }],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    service.close_archive().unwrap();
+    drop(service);
+
+    let migrated = read_row(&db, &binding.sha256);
+    assert_eq!(migrated.revision, 5, "确认恰好推进一版");
+    assert!(
+        migrated.image_versions.contains("\"engine\":\"0.2.0\""),
+        "下一次有效确认落新标签: {}",
+        migrated.image_versions
+    );
+    assert!(migrated.document.contains("\"f32\":1.3"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// T06：不兼容旧档在整个会话内拒绝保存与重试，行内容一条不写。
+#[test]
+fn incompatible_legacy_record_seals_session_and_never_overwrites() {
+    let dir = workdir("legacy-sealed");
+    let shot = source(&dir, "photo.png", [30, 60, 90, 255]);
+    let db = data(&dir);
+    let binding = binding_for(&shot);
+    let mut legacy = EditDocument::baseline();
+    legacy
+        .global
+        .insert(
+            &ParamKey::new(Domain::Tone, "brightness"),
+            ParamValue::F32(0.0),
+            SourceKind::Ordinary,
+        )
+        .unwrap();
+    {
+        let archive = Archive::open(&db).unwrap();
+        archive
+            .save(&binding, 4, &legacy, &legacy_image_versions(true))
+            .unwrap();
+    }
+    let before = read_row(&db, &binding.sha256);
+
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    assert_eq!(
+        service.archive_note(),
+        Some(ArchiveNote::Incompatible(
+            lumicraft_service::IncompatibleReason::LegacyKey
+        ))
+    );
+    // 连续确认把会话修订推过原存档的 4，重试也不能写
+    for value in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6] {
+        let token = service.begin_gesture().unwrap();
+        service
+            .draft_apply(
+                token,
+                &[EditPatch::Global {
+                    key: "exposure.ev".into(),
+                    value: ParamValue::F32(value),
+                }],
+            )
+            .unwrap();
+        service.draft_commit(token).unwrap();
+    }
+    assert!(service.revision().unwrap_or(0) > 4);
+    let _ = service.retry_save();
+    let _ = service.flush_saves(Duration::from_secs(2));
+    service.close_archive().unwrap();
+    drop(service);
+
+    let after = read_row(&db, &binding.sha256);
+    assert_eq!(after.revision, before.revision, "行修订不得被覆盖");
+    assert_eq!(after.document, before.document, "行文档不得被覆盖");
+    assert_eq!(after.image_versions, before.image_versions);
     std::fs::remove_dir_all(&dir).ok();
 }
