@@ -121,6 +121,7 @@ test("规格建出 14 个具名滑块、三个圆盘，值/复位/禁用都生�
   const disc = panel.discs.get("tone");
   assert.equal(disc.xOut.textContent, "0");
   assert.equal(disc.yOut.textContent, "0.50");
+  assert.match(disc.face.attributes["aria-valuetext"], /color\.temperature 0；exposure\.ev 0\.50/);
 
   const reset = panel.root.children[0].children[1].children[3];
   reset.listeners.click();

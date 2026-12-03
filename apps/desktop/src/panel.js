@@ -165,6 +165,11 @@ export function createPanel(doc, model, handlers = {}) {
       const position = markerPosition(xValue, xItem, yValue, yItem);
       marker.style.left = `${50 + position.x * 46}%`;
       marker.style.top = `${50 - position.y * 46}%`;
+      // 读数同步到可访问名称：外部（AX）只读这里，不能只在创建时写一次
+      discs.get(disc.id).face.setAttribute(
+        "aria-valuetext",
+        `${disc.x.key} ${xOut.textContent}；${disc.y.key} ${yOut.textContent}`,
+      );
     }
   }
 
