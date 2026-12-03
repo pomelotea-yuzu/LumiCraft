@@ -6,21 +6,25 @@
 //!
 //! 边界：core 不含路径与平台对象；io 不依赖 Tauri；Apple FFI 只存在于 io 的 `raw/apple.rs`。
 
+pub mod archive;
 pub mod budget;
 pub mod cache;
 pub mod error;
 pub mod export;
 pub mod faults;
 pub mod frame;
+pub mod gesture;
 pub mod preview;
+pub mod save;
 pub mod trace;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use lumicraft_core::{
-    Domain, ImagingSnapshot, ParamKey, ParamSet, ParamValue, RenderPlan, RenderTarget, SourceKind,
-    execute,
+pub use lumicraft_core::{
+    Domain, EditDocument, ImagingSnapshot, ParamKey, ParamSet, ParamValue, RenderPlan,
+    RenderTarget, SourceKind, execute,
 };
 use lumicraft_io::{
     Limits, OutcomeJournal, RawAxes, ReadOnlyInput, SourceRef, Staged, TerminalState,
@@ -28,12 +32,18 @@ use lumicraft_io::{
     to_srgb8, working_with_axes,
 };
 
+use archive::{Archive, ArchiveError, Lookup, SourceBinding, TxBarrier};
 use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudget};
 use cache::{CacheStats, WorkCache};
 use export::{ExportGate, ExportTask};
 use faults::{FaultInjector, FaultPoint};
+use gesture::{CommitOutcome, EditLedger, GestureToken, RevisionRecord};
+pub use gesture::{EditPatch, GestureToken as EditGestureToken, RevisionRecord as EditRevision};
 use preview::{PreviewCompletion, PreviewFrame, PreviewGate, PreviewIdentity, PreviewTask};
+pub use save::{AbandonOutcome, AckOutcome, SaveState};
+use save::{SaveQueue, SaveWorker};
 
+pub use archive::{IncompatibleReason, StoredRecord, WorkspaceLock};
 pub use budget::BudgetSnapshot as ResourceSnapshot;
 pub use cache::CacheStats as WorkCacheStats;
 pub use error::ServiceError;
@@ -41,7 +51,10 @@ pub use error::ServiceError as Error;
 pub use export::{CancelOutcome, ExportSpec, ExportStart, OutputFormat};
 pub use export::{CancelOutcome as ExportCancel, ExportStart as StartResult};
 pub use frame::{FRAME_VERSION, FrameMeta};
+pub use gesture::CommitOutcome as EditCommitOutcome;
+pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
 pub use preview::{PreviewDecision, PreviewEvent, ViewportSignature};
+
 pub use trace::{
     IPC_BOUNDARY, MEMORY_BOUNDARY, TraceContext, TraceEvent, TraceLog, TraceLog as ServiceTrace,
     TraceSummary,
@@ -87,14 +100,52 @@ pub struct OpenInfo {
     pub effective_size: (u32, u32),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ServiceState {
     session: Option<Arc<Session>>,
+    /// 草稿镜像：C03 的逐字段入口仍按 `ParamSet` 读写，真正的事实来源是 `ledger`。
     draft: ParamSet,
     committed: Option<ImagingSnapshot>,
     revision: u64,
     view_generation: u64,
     seq: u64,
+    /// 编辑账本：修订、草稿、撤销／重做历史（任务 1.2）。
+    ledger: Option<EditLedger>,
+    /// 本次会话绑定的原片身份（规范路径 + 已验证摘要，任务 1.3）。
+    binding: Option<SourceBinding>,
+    /// 查档结论，供 UI 提示"原片已变化／存档不可解释"。
+    archive_note: Option<ArchiveNote>,
+}
+
+impl Default for ServiceState {
+    fn default() -> Self {
+        Self {
+            session: None,
+            draft: ParamSet::new(),
+            committed: None,
+            revision: 0,
+            view_generation: 0,
+            seq: 0,
+            ledger: None,
+            binding: None,
+            archive_note: None,
+        }
+    }
+}
+
+/// 打开照片时关于存档的结论。四种情况必须能区分（W04）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveNote {
+    /// 命中已保存修订，从该修订继续编辑。
+    Restored { revision: u64 },
+    /// 无档：建立可预览／可导出的默认基线，不写库。
+    Fresh,
+    /// 同路径但内容变了：不加载也不覆盖旧记录。
+    SourceChanged { records: u64 },
+    /// 记录存在但这份构建无法安全解释：保留记录，禁止自动重存。
+    Incompatible(IncompatibleReason),
+    /// 存档未接入（诊断入口）。
+    Detached,
 }
 
 #[derive(Debug)]
@@ -106,6 +157,11 @@ pub struct EditorService {
     preview: Mutex<PreviewGate>,
     export: Mutex<ExportGate>,
     trace: Arc<TraceLog>,
+    /// 已接入的本机存档（`None` = 只读诊断路径）。
+    archive: Mutex<Option<Arc<Archive>>>,
+    /// 保存队列＋后台写入线程（任务 1.3）。
+    queue: Arc<SaveQueue>,
+    writer: Mutex<Option<SaveWorker>>,
 }
 
 impl EditorService {
@@ -127,6 +183,9 @@ impl EditorService {
             preview: Mutex::new(PreviewGate::new()),
             export: Mutex::new(ExportGate::new()),
             trace: Arc::new(TraceLog::new()),
+            archive: Mutex::new(None),
+            queue: Arc::new(SaveQueue::new()),
+            writer: Mutex::new(None),
         }
     }
 
@@ -152,12 +211,28 @@ impl EditorService {
 
     /// 5.1：打开一张图。失败不改变当前会话，下一次打开仍可成功（V02）。
     ///
+    /// C04 追加两件事（任务 1.3）：路径先解析成规范定位路径再同次只读打开；开图后立刻按
+    /// （规范路径，已验证摘要）查档，命中就接着已保存修订编辑，未命中只建基线**不写库**。
+    /// 换图前该图的在途写入必须先排空，否则查到的可能是旧修订。
+    ///
     /// # Errors
     ///
     /// 打开、身份、格式、方向或预算错误沿用 io 的分类。
     pub fn open(&self, path: &Path) -> Result<OpenInfo, ServiceError> {
         let mut span = self.trace.timed("open", TraceContext::source("session"));
-        let input = ReadOnlyInput::open(path, self.budget.config().max_source_bytes)?;
+        // 先解析（含链接）得到规范定位路径，再用它同次只读打开并建立身份（设计 §2）。
+        // 路径解析失败按"打开失败"报告并保持原会话不变，不能降级成"没有存档"。
+        let canonical = path.canonicalize().map_err(|_| {
+            ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Open,
+                lumicraft_io::IoErrorCode::NotFound,
+            ))
+        })?;
+        // 同图重开前排空该图尚未落定的写入（设计 §2）。
+        if self.queue.is_dirty(None) {
+            let _settled = self.queue.settle(REOPEN_DRAIN_TIMEOUT);
+        }
+        let input = ReadOnlyInput::open(&canonical, self.budget.config().max_source_bytes)?;
         let bytes = VerifiedBytes::establish(input.clone());
         let limits = limits_from(self.budget.config());
         let source = inspect(&bytes, &limits)?;
@@ -166,7 +241,7 @@ impl EditorService {
             u64::try_from(input.len()).unwrap_or(u64::MAX),
         )?;
         let session = Arc::new(Session {
-            path: path.to_path_buf(),
+            path: canonical.clone(),
             source,
             input,
             limits,
@@ -179,17 +254,97 @@ impl EditorService {
             source_kind: session.source.source_kind(),
             effective_size: session.source.effective_size,
         };
+        let binding = SourceBinding::new(canonical, session.source.identity.as_hex());
+        let (ledger, note) = self.restore_ledger(&session, &binding);
         let mut state = lock(&self.state)?;
         state.session = Some(session);
-        state.draft = ParamSet::new();
+        state.draft = ledger.candidate().global.clone();
         state.committed = None;
-        state.revision = 0;
+        state.revision = ledger.revision();
         state.seq = 0;
         state.view_generation += 1;
+        state.ledger = Some(ledger);
+        state.binding = Some(binding.clone());
+        let persisted = state_persisted(&note);
+        state.archive_note = Some(note);
         drop(state);
         lock(&self.preview)?.reset();
         lock(&self.cache)?.clear();
+        // 没接入存档的会话（诊断入口）不参与保存队列：既不排队也不显示待保存。
+        if self.archive_attached() {
+            self.queue.attach(binding, persisted);
+        } else {
+            state = lock(&self.state)?;
+            state.binding = None;
+            drop(state);
+            self.queue.detach();
+        }
+        // 打开本身即建立可预览／可导出的确认基线（修订 0 或存档修订）。
+        let snapshot = self.snapshot_of_confirmed()?;
+        lock(&self.state)?.committed = Some(snapshot);
         Ok(info)
+    }
+
+    /// 查档并建立账本：四种结果都必须可区分，且任何一种都不写库（W04）。
+    fn restore_ledger(
+        &self,
+        session: &Arc<Session>,
+        binding: &SourceBinding,
+    ) -> (EditLedger, ArchiveNote) {
+        let extent = session.source.effective_size;
+        let kind = session.source.source_kind();
+        let baseline = || {
+            (
+                EditLedger::new(EditDocument::baseline(), 0, kind, extent, 1),
+                ArchiveNote::Detached,
+            )
+        };
+        let Some(archive) = self.archive_handle() else {
+            let (ledger, _) = baseline();
+            return (ledger, ArchiveNote::Detached);
+        };
+        let versions = lumicraft_io::snapshot_for(&session.source, ParamSet::new(), 0).versions;
+        match archive.lookup(binding, &versions) {
+            Ok(Lookup::Matched(record)) => {
+                let doc = record.document.clone();
+                (
+                    EditLedger::new(doc, record.revision, kind, extent, 1),
+                    ArchiveNote::Restored {
+                        revision: record.revision,
+                    },
+                )
+            }
+            Ok(Lookup::Clean) => {
+                let (ledger, _) = baseline();
+                (ledger, ArchiveNote::Fresh)
+            }
+            Ok(Lookup::SourceChanged { other_revisions }) => {
+                let (ledger, _) = baseline();
+                (
+                    ledger,
+                    ArchiveNote::SourceChanged {
+                        records: other_revisions,
+                    },
+                )
+            }
+            Ok(Lookup::Incompatible(reason)) => {
+                let (ledger, _) = baseline();
+                self.queue.seal();
+                (ledger, ArchiveNote::Incompatible(reason))
+            }
+            Err(ArchiveError::Busy) => {
+                // 拿不到写权的工作区不允许编辑保存：这里已经在打开流程里持锁，
+                // 因此只剩"存档不可用"一种可能，报告并保持会话可读。
+                let (ledger, _) = baseline();
+                self.queue.seal();
+                (ledger, ArchiveNote::Detached)
+            }
+            Err(_) => {
+                let (ledger, _) = baseline();
+                self.queue.seal();
+                (ledger, ArchiveNote::Detached)
+            }
+        }
     }
 
     #[must_use]
@@ -204,7 +359,9 @@ impl EditorService {
         })
     }
 
-    /// 5.1：写草稿参数。表外 key、越界、非有限和 RAW 专用参数落到普通图都在这里被拒。
+    /// 5.1：写草稿参数（C03 兼容入口）。表外 key、越界、非有限和 RAW 专用参数落到
+    /// 普通图都在这里被拒。写进的是**当前隐式手势**的草稿，因此与新手势入口共用一套
+    /// 修订与历史语义，不会出现两条写入路径各自的"提交"规则。
     ///
     /// # Errors
     ///
@@ -222,11 +379,187 @@ impl EditorService {
         })?;
         spec.validate(&value, kind)
             .map_err(|e| lumicraft_io::error::param_error(&e))?;
-        state
-            .draft
-            .insert(&spec.key, value, kind)
-            .map_err(|e| lumicraft_io::error::param_error(&e))?;
+        let patch = EditPatch::Global {
+            key: spec.key.as_str().to_string(),
+            value,
+        };
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        let draft = ledger.apply_implicit(&[patch])?;
+        state.draft = draft.global.clone();
         Ok(())
+    }
+
+    /// 当前已确认的成像快照（导出与预览的唯一入口）。
+    #[must_use]
+    pub fn committed(&self) -> Option<ImagingSnapshot> {
+        self.state.lock().ok()?.committed.clone()
+    }
+
+    /// 一次手势的起点令牌（任务 1.2）。同一次拖动内的所有预览共用它，确认只算一次修订。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话，或账本处于离页冻结。
+    pub fn begin_gesture(&self) -> Result<GestureToken, ServiceError> {
+        let mut state = lock(&self.state)?;
+        state
+            .ledger
+            .as_mut()
+            .ok_or(ServiceError::NoSession)?
+            .begin_gesture()
+            .map_err(Into::into)
+    }
+
+    /// 把手势补丁应用到草稿，返回候选文档（渲染用）。整批校验后才落地。
+    ///
+    /// # Errors
+    ///
+    /// 令牌过期、内容非法。
+    pub fn draft_apply(
+        &self,
+        token: GestureToken,
+        patches: &[EditPatch],
+    ) -> Result<EditDocument, ServiceError> {
+        let mut state = lock(&self.state)?;
+        state.session.as_ref().ok_or(ServiceError::NoSession)?;
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        let draft = ledger.apply(token, patches)?;
+        if draft.content_key() != ledger.confirmed().content_key() {
+            state.draft = draft.global.clone();
+        }
+        Ok(draft)
+    }
+
+    /// 确认手势：有效变更才递增修订并入队保存。
+    ///
+    /// # Errors
+    ///
+    /// 令牌过期或已冻结。
+    pub fn draft_commit(&self, token: GestureToken) -> Result<CommitOutcome, ServiceError> {
+        let outcome = {
+            let mut state = lock(&self.state)?;
+            let outcome = {
+                let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+                let outcome = ledger.commit(token)?;
+                (
+                    outcome,
+                    ledger.revision(),
+                    ledger.confirmed().global.clone(),
+                )
+            };
+            state.revision = outcome.1;
+            state.draft = outcome.2;
+            outcome.0
+        };
+        if matches!(outcome, CommitOutcome::Committed { .. }) {
+            self.publish_committed()?;
+        }
+        Ok(outcome)
+    }
+
+    /// 取消手势草稿：令牌立即失效，迟到的确认会被拒（Esc／pointercancel）。
+    ///
+    /// # Errors
+    ///
+    /// 令牌过期。
+    pub fn draft_cancel(&self, token: GestureToken) -> Result<EditDocument, ServiceError> {
+        let mut state = lock(&self.state)?;
+        let restored = state
+            .ledger
+            .as_mut()
+            .ok_or(ServiceError::NoSession)?
+            .cancel(token)?;
+        state.draft = restored.global.clone();
+        Ok(restored)
+    }
+
+    /// 撤销：恢复完整文档内容，作为**新修订**发布并排队保存。
+    ///
+    /// # Errors
+    ///
+    /// 历史为空。
+    pub fn undo(&self) -> Result<RevisionRecord, ServiceError> {
+        let record = {
+            let mut state = lock(&self.state)?;
+            let record = {
+                let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+                let record = ledger.undo()?;
+                (record, ledger.revision(), ledger.confirmed().global.clone())
+            };
+            state.revision = record.1;
+            state.draft = record.2;
+            record.0
+        };
+        self.publish_committed()?;
+        Ok(record)
+    }
+
+    /// 重做。
+    ///
+    /// # Errors
+    ///
+    /// 无内容可重做。
+    pub fn redo(&self) -> Result<RevisionRecord, ServiceError> {
+        let record = {
+            let mut state = lock(&self.state)?;
+            let record = {
+                let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+                let record = ledger.redo()?;
+                (record, ledger.revision(), ledger.confirmed().global.clone())
+            };
+            state.revision = record.1;
+            state.draft = record.2;
+            record.0
+        };
+        self.publish_committed()?;
+        Ok(record)
+    }
+
+    /// 当前编辑文档（已确认修订）。
+    #[must_use]
+    pub fn document(&self) -> Option<EditDocument> {
+        let state = self.state.lock().ok()?;
+        state.ledger.as_ref().map(|l| l.confirmed().clone())
+    }
+
+    /// 草稿候选文档（渲染预览用，**不**入档也不参与导出）。
+    #[must_use]
+    pub fn draft_document(&self) -> Option<EditDocument> {
+        let state = self.state.lock().ok()?;
+        state.ledger.as_ref().and_then(|l| l.draft().cloned())
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .ok()?
+            .ledger
+            .as_ref()
+            .map(EditLedger::revision)
+    }
+
+    #[must_use]
+    pub fn undo_depth(&self) -> usize {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.ledger.as_ref().map(EditLedger::undo_depth))
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn redo_depth(&self) -> usize {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.ledger.as_ref().map(EditLedger::redo_depth))
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn archive_note(&self) -> Option<ArchiveNote> {
+        self.state.lock().ok()?.archive_note.clone()
     }
 
     /// 5.1：把草稿固定成快照。导出只接受这里交出去的值。
@@ -235,18 +568,67 @@ impl EditorService {
     ///
     /// 没有会话，或草稿与源类型不自洽。
     pub fn commit(&self) -> Result<ImagingSnapshot, ServiceError> {
-        let mut state = lock(&self.state)?;
-        let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
-        state.revision += 1;
-        let snapshot = snapshot_for(&session.source, state.draft.clone(), state.revision);
-        snapshot.validate_params()?;
-        state.committed = Some(snapshot.clone());
+        let changed = {
+            let mut state = lock(&self.state)?;
+            let outcome = {
+                let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+                let outcome = ledger.commit_current()?;
+                (
+                    outcome,
+                    ledger.revision(),
+                    ledger.confirmed().global.clone(),
+                )
+            };
+            state.revision = outcome.1;
+            state.draft = outcome.2;
+            matches!(outcome.0, CommitOutcome::Committed { .. })
+        };
+        if changed {
+            return self.publish_committed();
+        }
+        // 同值／空提交：修订不变，返回当前确认快照，不写库也不进历史。
+        self.snapshot_of_confirmed()
+    }
+
+    /// 把账本里的确认文档编成快照，更新 `committed` 并排队保存。
+    fn publish_committed(&self) -> Result<ImagingSnapshot, ServiceError> {
+        let snapshot = self.snapshot_of_confirmed()?;
+        lock(&self.state)?.committed = Some(snapshot.clone());
+        self.enqueue_save();
         Ok(snapshot)
     }
 
-    #[must_use]
-    pub fn committed(&self) -> Option<ImagingSnapshot> {
-        self.state.lock().ok()?.committed.clone()
+    /// 从账本的确认文档构造成像快照。**确认状态是唯一事实来源**：草稿不会被这条路偷走。
+    fn snapshot_of_confirmed(&self) -> Result<ImagingSnapshot, ServiceError> {
+        let state = lock(&self.state)?;
+        let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        let snapshot = snapshot_for(
+            &session.source,
+            ledger.confirmed().global.clone(),
+            ledger.revision(),
+        );
+        snapshot.validate_params()?;
+        Ok(snapshot)
+    }
+
+    /// 确认修订变了 ⇒ 入队一次保存。基线（修订 0）与未接入存档都不写。
+    fn enqueue_save(&self) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        let Some(binding) = state.binding.clone() else {
+            return;
+        };
+        let (Some(ledger), Some(snapshot)) = (state.ledger.as_ref(), state.committed.clone())
+        else {
+            return;
+        };
+        let revision = ledger.revision();
+        let document = ledger.confirmed().clone();
+        let versions = snapshot.versions.clone();
+        drop(state);
+        self.queue.enqueue(&binding, revision, &document, &versions);
     }
 
     pub fn bump_view_generation(&self) -> u64 {
@@ -574,6 +956,185 @@ impl EditorService {
         lock(&self.cache)?.insert(&key, image)
     }
 
+    /// 接入本机存档目录（任务 1.3）。取得进程级排他锁后才打开数据库，
+    /// 已经有一个可写工作区时明确拒绝且不动库文件（W03 双进程）。
+    ///
+    /// # Errors
+    ///
+    /// 锁被占用或数据库不可用时返回 [`ServiceError::Archive`]。
+    pub fn attach_archive(&self, data_dir: &Path) -> Result<(), ServiceError> {
+        self.attach_archive_with_barrier(data_dir, None)
+    }
+
+    /// 带事务屏障的接入：仅测试与诊断使用，用来复现"已写未提交"的崩溃窗口。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`Self::attach_archive`]。
+    pub fn attach_archive_with_barrier(
+        &self,
+        data_dir: &Path,
+        barrier: Option<TxBarrier>,
+    ) -> Result<(), ServiceError> {
+        let archive = Arc::new(Archive::with_barrier(data_dir, barrier)?);
+        let mut slot = lock(&self.archive)?;
+        let mut writer = lock(&self.writer)?;
+        if writer.is_none() {
+            *writer = Some(SaveWorker::start(
+                Arc::clone(&archive),
+                Arc::clone(&self.queue),
+            ));
+        }
+        *slot = Some(archive);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn archive_attached(&self) -> bool {
+        self.archive.lock().is_ok_and(|a| a.is_some())
+    }
+
+    /// 已接入的存档句柄（诊断与故障注入用）。
+    #[must_use]
+    pub fn archive(&self) -> Option<Arc<Archive>> {
+        self.archive_handle()
+    }
+
+    fn archive_handle(&self) -> Option<Arc<Archive>> {
+        self.archive.lock().ok().and_then(|a| a.clone())
+    }
+
+    /// 当前保存状态：未保存／保存中／已保存／保存失败（设计 §2）。
+    ///
+    /// 无会话或无存档时返回 [`SaveState::Detached`]，不是错误。
+    #[must_use]
+    pub fn save_state(&self) -> SaveState {
+        let confirmed = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.ledger.as_ref().map(EditLedger::revision));
+        self.queue.state(confirmed)
+    }
+
+    /// 是否有未落定的编辑（离页与关闭确认的判据）。
+    #[must_use]
+    pub fn has_unsaved_edits(&self) -> bool {
+        let confirmed = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.ledger.as_ref().map(EditLedger::revision));
+        self.queue.is_dirty(confirmed)
+    }
+
+    /// 重试最近一次失败的保存（"失败可重试"）。
+    ///
+    /// # Errors
+    ///
+    /// 没有失败记录可重试时返回 `service.stale.nothing_to_retry`。
+    pub fn retry_save(&self) -> Result<(), ServiceError> {
+        self.queue
+            .retry()
+            .map(|_| ())
+            .ok_or(ServiceError::Stale("nothing_to_retry"))
+    }
+
+    /// 等待保存落定并返回最终状态。
+    #[must_use]
+    pub fn flush_saves(&self, timeout: Duration) -> SaveState {
+        let _ = self.queue.settle(timeout);
+        self.save_state()
+    }
+
+    /// 明确放弃：移除未开始写入的待办，在途事务不回滚（设计 §1）。
+    pub fn abandon_saves(&self) -> AbandonOutcome {
+        self.queue.abandon()
+    }
+
+    /// 离页请求：取消草稿、冻结提交，然后按"该修订是否已落库"决定能否离开。
+    ///
+    /// 旧回执不能放行——只有与当前确认修订相符的成功提交才算已保存（W03）。
+    #[must_use]
+    pub fn request_leave(&self) -> LeaveStatus {
+        let frozen = {
+            let Ok(mut state) = self.state.lock() else {
+                return LeaveStatus::NoSession;
+            };
+            let Some(ledger) = state.ledger.as_mut() else {
+                return LeaveStatus::NoSession;
+            };
+            let had_edit = ledger.has_user_edit();
+            let revision = ledger.revision();
+            ledger.freeze_for_exit();
+            (had_edit, revision)
+        };
+        let (had_edit, revision) = frozen;
+        if !had_edit || self.queue.saved_revision().is_some_and(|s| s >= revision) {
+            return LeaveStatus::Free;
+        }
+        if self.queue.settle(LEAVE_WAIT_TIMEOUT) {
+            return if self.queue.saved_revision().is_some_and(|s| s >= revision) {
+                LeaveStatus::Free
+            } else {
+                self.blocked_status(revision)
+            };
+        }
+        self.blocked_status(revision)
+    }
+
+    fn blocked_status(&self, revision: u64) -> LeaveStatus {
+        match self.save_state() {
+            SaveState::Failed { code, .. } => LeaveStatus::Blocked { revision, code },
+            // 保存中与未落定都算"还不能走"：区分它们的价值在 UI 文案，不在放行判定
+            _ => LeaveStatus::Waiting { revision },
+        }
+    }
+
+    /// 取消离页：解除冻结，确认修订与历史都没被动过。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话时返回 `service.session.none`。
+    pub fn cancel_leave(&self) -> Result<(), ServiceError> {
+        let mut state = lock(&self.state)?;
+        state
+            .ledger
+            .as_mut()
+            .ok_or(ServiceError::NoSession)?
+            .unfreeze();
+        Ok(())
+    }
+
+    /// 明确放弃后离开：先移除未开写的待办，等待在途落定，不回滚已提交事务。
+    #[must_use]
+    pub fn give_up_and_leave(&self) -> AbandonOutcome {
+        let outcome = self.queue.abandon();
+        let _ = self.queue.settle(LEAVE_WAIT_TIMEOUT);
+        outcome
+    }
+
+    /// 会话结束：停写入线程并做一次 checkpoint，随后释放工作区锁。
+    ///
+    /// # Errors
+    ///
+    /// 连接锁中毒或 checkpoint 失败时返回对应的 `service.archive.*` 码。
+    pub fn close_archive(&self) -> Result<(), ServiceError> {
+        self.queue.request_stop();
+        let worker = lock(&self.writer)?.take();
+        if let Some(worker) = worker {
+            worker.join();
+        }
+        let archive = lock(&self.archive)?.take();
+        if let Some(archive) = archive {
+            // 仍有其它 Arc 引用（例如在途任务）时不强制关闭。
+            if let Some(archive) = Arc::into_inner(archive) {
+                archive.close()?;
+            }
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn cache_stats(&self) -> CacheStats {
         self.cache
@@ -607,6 +1168,19 @@ impl EditorService {
     }
 }
 
+/// 离页结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaveStatus {
+    /// 可以直接离开：没有用户编辑，或最新确认修订已成功落库。
+    Free,
+    /// 这一版仍在写：等待中，调用方应留在当前页。
+    Waiting { revision: u64 },
+    /// 这一版写失败：留在当前页，允许重试、取消离页或明确放弃。
+    Blocked { revision: u64, code: &'static str },
+    /// 没有会话。
+    NoSession,
+}
+
 /// 导出结果。只带稳定标识与路径，不带像素缓冲——全尺寸成片不走 IPC。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportResult {
@@ -616,6 +1190,20 @@ pub struct ExportResult {
     pub published: PathBuf,
     pub bytes: u64,
     pub terminal: TerminalState,
+}
+
+/// 换图前排空在途写入的等待上限。
+const REOPEN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 离页等待落定的上限。超时不等于失败，只是还没落定，UI 因此留在当前页。
+const LEAVE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 存档查档结论对应的已保存修订（用于队列初始状态）。
+fn state_persisted(note: &ArchiveNote) -> Option<u64> {
+    match note {
+        ArchiveNote::Restored { revision } => Some(*revision),
+        _ => None,
+    }
 }
 
 fn session_label(source: &SourceRef) -> String {

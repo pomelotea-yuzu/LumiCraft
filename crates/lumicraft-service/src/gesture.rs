@@ -1,0 +1,990 @@
+//! 手势、草稿与不可变修订（任务 1.2）。
+//!
+//! 账本只管**编辑事实**：谁是当前确认修订、草稿改了哪些字段、撤销栈里有什么。它不知道
+//! SQLite，也不知道 Tauri——存档在 [`crate::save`]，渲染在 [`crate`] 的服务入口。
+//! 这条分工让"连续拖动只产生一次撤销项"这类判据可以在纯内存里被钉住（W02）。
+//!
+//! 四条不可让的语义：
+//! 1. **一次手势一个修订**：草稿可反复预览，确认只在内容真的变了时递增修订；
+//! 2. **令牌即作用域**：会话代次、手势编号、冻结状态三者任一不符，命令一律按过期拒绝，
+//!    未取消的迟到确认不可能写进另一张图；
+//! 3. **撤销不发明历史**：撤销／重做恢复完整文档内容，但发出的是**新的**单调修订，
+//!    历史本身只在内存里且有界；
+//! 4. **默认值不等于编辑**：把参数写回规格默认值、或给出覆盖全图的裁剪，归一后与基线同
+//!    内容，因此不产生修订也不触发保存。
+
+use lumicraft_core::{
+    CropRect, DocumentError, EditDocument, LinearGradient, ParamScope, ParamValue, SourceKind,
+    spec_for_str,
+};
+
+/// 撤销历史上限：超过就丢最旧的一条（设计 §1）。
+pub const MAX_UNDO_HISTORY: usize = 100;
+
+/// 活跃手势：令牌、从确认状态复制来的草稿、草稿代次。
+///
+/// 不另存"基线内容身份"：同一时刻只有一个活跃手势，确认时与当前确认内容比较即可，
+/// 多存一份反而可能出现两份互相矛盾的判定依据。
+/// 一次手势的凭据。`session` 绑会话代次，`gesture` 绑本会话内的手势编号。
+///
+/// 两个号都会前进，所以"旧会话的手势"与"同会话上一次已取消的手势"都无法通过核对。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GestureToken {
+    pub session: u64,
+    pub gesture: u64,
+}
+
+/// 草稿补丁：全局参数、裁剪、渐变三类。
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditPatch {
+    /// 全局参数：`scope` 必须是 [`ParamScope::Global`]，局部值只能随渐变走。
+    Global { key: String, value: ParamValue },
+    /// 裁剪矩形；`None` 表示回到全图。
+    Crop(Option<CropRect>),
+    /// 唯一的线性渐变；`None` 表示删除局部调整。
+    Gradient(Option<LinearGradient>),
+}
+
+/// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevisionRecord {
+    pub revision: u64,
+    pub document: EditDocument,
+    /// 内容身份，用于"同值不产生新修订"的判定与存档对照。
+    pub content_key: String,
+}
+
+impl RevisionRecord {
+    #[must_use]
+    pub fn new(document: EditDocument) -> Self {
+        let content_key = document.content_key();
+        Self {
+            revision: 0,
+            document,
+            content_key,
+        }
+    }
+}
+
+/// 确认结果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommitOutcome {
+    /// 产生了新修订。
+    Committed {
+        revision: u64,
+        document: EditDocument,
+        /// 该修订是否比会话里已有的确认内容更新（供保存队列判定）。
+        changed: bool,
+    },
+    /// 空提交／同值提交：修订不变，不写历史也不写库。
+    Unchanged {
+        revision: u64,
+        document: EditDocument,
+    },
+}
+
+/// 账本层的拒绝原因。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LedgerError {
+    /// 令牌属于旧会话（切图后不得影响另一张图）。
+    StaleSession,
+    /// 令牌属于已取消／已确认的手势。
+    StaleGesture,
+    /// 没有活跃手势。
+    NoGesture,
+    /// 离页冻结中：不得开始新手势或确认。
+    Frozen,
+    /// 历史里没有可撤销／可重做的条目。
+    HistoryEmpty,
+    /// 文档内容不合法。
+    Document(DocumentError),
+    /// key 不在该作用域的允许集合里。
+    ScopeMismatch { key: String, scope: &'static str },
+}
+
+impl LedgerError {
+    /// 稳定码：不含参数值，只带 key（与 C03 同一口径）。
+    #[must_use]
+    pub const fn stable_code(&self) -> &'static str {
+        match self {
+            Self::StaleSession => "service.stale.session",
+            Self::StaleGesture => "service.stale.gesture",
+            Self::NoGesture => "service.gesture.none",
+            Self::Frozen => "service.stale.frozen",
+            Self::HistoryEmpty => "service.history.empty",
+            Self::Document(_) => "service.document.invalid",
+            Self::ScopeMismatch { .. } => "service.param.scope_mismatch",
+        }
+    }
+}
+
+impl core::fmt::Display for LedgerError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ScopeMismatch { key, scope } => {
+                write!(f, "{} ({scope}:{key})", self.stable_code())
+            }
+            other => f.write_str(other.stable_code()),
+        }
+    }
+}
+
+impl std::error::Error for LedgerError {}
+
+#[derive(Debug)]
+struct ActiveGesture {
+    token: GestureToken,
+    draft: EditDocument,
+    /// 草稿代次：每次 `apply` 递增，供渲染侧区分同一手势内的连续预览。
+    generation: u64,
+}
+
+/// 编辑账本。
+#[derive(Debug)]
+pub struct EditLedger {
+    session_generation: u64,
+    source_kind: SourceKind,
+    extent: (u32, u32),
+    revision: u64,
+    /// 打开时的起点修订：无档为 0，有档为存档修订。用于区分"用户改过"与"只是打开"。
+    opened_revision: u64,
+    confirmed: RevisionRecord,
+    gesture: Option<ActiveGesture>,
+    next_gesture: u64,
+    undo: Vec<RevisionRecord>,
+    redo: Vec<RevisionRecord>,
+    frozen: bool,
+}
+
+impl EditLedger {
+    /// 建立账本。
+    ///
+    /// `revision`：无档打开传 `0`（会话基线，不写库）；有档打开传存档里的修订，
+    /// 之后从该值继续递增，**不**为"确认默认值"再补一次提交（设计 §1）。
+    #[must_use]
+    pub fn new(
+        document: EditDocument,
+        revision: u64,
+        source_kind: SourceKind,
+        extent: (u32, u32),
+        session_generation: u64,
+    ) -> Self {
+        let document = document.normalized(extent);
+        let confirmed = RevisionRecord {
+            revision,
+            content_key: document.content_key(),
+            document,
+        };
+        Self {
+            session_generation,
+            source_kind,
+            extent,
+            revision,
+            opened_revision: revision,
+            confirmed,
+            gesture: None,
+            next_gesture: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            frozen: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn session_generation(&self) -> u64 {
+        self.session_generation
+    }
+
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[must_use]
+    pub fn confirmed(&self) -> &EditDocument {
+        &self.confirmed.document
+    }
+
+    #[must_use]
+    pub fn confirmed_record(&self) -> &RevisionRecord {
+        &self.confirmed
+    }
+
+    #[must_use]
+    pub const fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// 当前是否有草稿（供 UI 显示与"导出只读确认状态"判定）。
+    #[must_use]
+    pub fn has_draft(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    #[must_use]
+    pub fn draft(&self) -> Option<&EditDocument> {
+        self.gesture.as_ref().map(|g| &g.draft)
+    }
+
+    #[must_use]
+    pub fn draft_generation(&self) -> Option<u64> {
+        self.gesture.as_ref().map(|g| g.generation)
+    }
+
+    /// 活跃手势的候选文档（渲染用）；无手势时就是确认修订。
+    #[must_use]
+    pub fn candidate(&self) -> &EditDocument {
+        self.draft().unwrap_or(&self.confirmed.document)
+    }
+
+    /// 会话内是否发生过用户编辑（决定离页要不要等待保存）。
+    #[must_use]
+    pub fn has_user_edit(&self) -> bool {
+        self.revision > self.opened_revision || !self.confirmed.document.is_unmodified(self.extent)
+    }
+
+    /// 打开时的起点修订：无档为 0，有档为存档修订。
+    /// 打开时的起点修订。不靠 `revision == 0` 猜：有档打开时修订从存档值继续。
+    #[must_use]
+    pub const fn baseline_revision(&self) -> u64 {
+        self.opened_revision
+    }
+
+    #[must_use]
+    pub const fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    #[must_use]
+    pub const fn redo_depth(&self) -> usize {
+        self.redo.len()
+    }
+
+    /// 隐式手势：旧入口（逐字段写参数）没有令牌概念，这里为它维持一个"当前手势"，
+    /// 保证两条路径共用同一份修订与历史语义，而不是各写一套。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`LedgerError`]。
+    pub fn apply_implicit(&mut self, patches: &[EditPatch]) -> Result<EditDocument, LedgerError> {
+        if self.gesture.is_none() {
+            self.begin_gesture()?;
+        }
+        let token = self.gesture.as_ref().ok_or(LedgerError::NoGesture)?.token;
+        self.apply(token, patches)
+    }
+
+    /// 确认当前（含隐式）手势。无草稿时返回未变更。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`LedgerError`]。
+    pub fn commit_current(&mut self) -> Result<CommitOutcome, LedgerError> {
+        match self.gesture.as_ref().map(|g| g.token) {
+            Some(token) => self.commit(token),
+            None => Ok(CommitOutcome::Unchanged {
+                revision: self.revision,
+                document: self.confirmed.document.clone(),
+            }),
+        }
+    }
+
+    /// 开始一次手势。同一次拖动内的多次预览共用这个令牌与基线。
+    ///
+    /// # Errors
+    ///
+    /// 冻结中返回 [`LedgerError::Frozen`]。
+    pub fn begin_gesture(&mut self) -> Result<GestureToken, LedgerError> {
+        if self.frozen {
+            return Err(LedgerError::Frozen);
+        }
+        self.next_gesture += 1;
+        let token = GestureToken {
+            session: self.session_generation,
+            gesture: self.next_gesture,
+        };
+        self.gesture = Some(ActiveGesture {
+            token,
+            draft: self.confirmed.document.clone(),
+            generation: 0,
+        });
+        Ok(token)
+    }
+
+    /// 批量应用补丁到草稿：**整批校验通过才一次落地**，中途失败不留半个字段。
+    ///
+    /// # Errors
+    ///
+    /// 令牌过期、作用域不符、文档非法。
+    pub fn apply(
+        &mut self,
+        token: GestureToken,
+        patches: &[EditPatch],
+    ) -> Result<EditDocument, LedgerError> {
+        self.check_token(token)?;
+        let mut candidate = self
+            .gesture
+            .as_ref()
+            .ok_or(LedgerError::NoGesture)?
+            .draft
+            .clone();
+        for patch in patches {
+            candidate = apply_patch(&candidate, patch, self.source_kind, self.extent)?;
+        }
+        let normalized = candidate.normalized(self.extent);
+        normalized.validate(self.extent, self.source_kind)?;
+        // 整批校验通过才落地：中途失败时草稿保持原样，不会留下半个字段
+        if let Some(active) = self.gesture.as_mut() {
+            active.draft = normalized.clone();
+            active.generation += 1;
+        }
+        Ok(normalized)
+    }
+
+    /// 确认一次手势：内容变了才产生新修订。
+    ///
+    /// # Errors
+    ///
+    /// 令牌过期或冻结。
+    pub fn commit(&mut self, token: GestureToken) -> Result<CommitOutcome, LedgerError> {
+        if self.frozen {
+            return Err(LedgerError::Frozen);
+        }
+        self.check_token(token)?;
+        let active = self.gesture.take().ok_or(LedgerError::NoGesture)?;
+        let draft = active.draft.normalized(self.extent);
+        let key = draft.content_key();
+        if key == self.confirmed.content_key {
+            // 同值提交：修订号不动、历史不增、存档不写。
+            return Ok(CommitOutcome::Unchanged {
+                revision: self.revision,
+                document: self.confirmed.document.clone(),
+            });
+        }
+        self.push_undo(RevisionRecord {
+            revision: self.confirmed.revision,
+            content_key: self.confirmed.content_key.clone(),
+            document: self.confirmed.document.clone(),
+        });
+        self.redo.clear();
+        self.revision += 1;
+        self.confirmed = RevisionRecord {
+            revision: self.revision,
+            content_key: key,
+            document: draft.clone(),
+        };
+        Ok(CommitOutcome::Committed {
+            revision: self.revision,
+            document: draft,
+            changed: true,
+        })
+    }
+
+    /// 取消草稿：令牌立刻失效，之后的迟到确认必须被拒（Esc／pointercancel）。
+    ///
+    /// # Errors
+    ///
+    /// 令牌过期。
+    pub fn cancel(&mut self, token: GestureToken) -> Result<EditDocument, LedgerError> {
+        self.check_token(token)?;
+        self.gesture = None;
+        Ok(self.confirmed.document.clone())
+    }
+
+    /// 撤销：恢复上一份完整文档，并作为**新修订**发布。
+    ///
+    /// # Errors
+    ///
+    /// 历史为空。
+    pub fn undo(&mut self) -> Result<RevisionRecord, LedgerError> {
+        let Some(target) = self.undo.pop() else {
+            return Err(LedgerError::HistoryEmpty);
+        };
+        self.redo.push(RevisionRecord {
+            revision: self.confirmed.revision,
+            content_key: self.confirmed.content_key.clone(),
+            document: self.confirmed.document.clone(),
+        });
+        Ok(self.publish_restored(&target))
+    }
+
+    /// 重做。
+    ///
+    /// # Errors
+    ///
+    /// 无内容可重做。
+    pub fn redo(&mut self) -> Result<RevisionRecord, LedgerError> {
+        let Some(target) = self.redo.pop() else {
+            return Err(LedgerError::HistoryEmpty);
+        };
+        self.undo.push(RevisionRecord {
+            revision: self.confirmed.revision,
+            content_key: self.confirmed.content_key.clone(),
+            document: self.confirmed.document.clone(),
+        });
+        Ok(self.publish_restored(&target))
+    }
+
+    fn publish_restored(&mut self, target: &RevisionRecord) -> RevisionRecord {
+        // 撤销／重做不改写历史里的旧修订号：当前修订继续单调递增，
+        // 否则存档的"严格更新才写"与在途任务的归属都会失去参照。
+        self.revision += 1;
+        let restored = RevisionRecord {
+            revision: self.revision,
+            content_key: target.content_key.clone(),
+            document: target.document.clone(),
+        };
+        self.confirmed = restored.clone();
+        // 恢复动作之后不允许再接着确认一个旧草稿
+        self.gesture = None;
+        restored
+    }
+
+    /// 离页：取消活跃草稿并冻结新提交，把会话钉在最新确认修订上。
+    pub fn freeze_for_exit(&mut self) -> EditDocument {
+        self.gesture = None;
+        self.frozen = true;
+        self.confirmed.document.clone()
+    }
+
+    /// 取消离页：恢复编辑能力，确认状态与修订号都没变。
+    pub fn unfreeze(&mut self) {
+        self.frozen = false;
+    }
+
+    /// 换图／退出之后账本就作废：调用方用新会话的代次重建。
+    #[must_use]
+    pub const fn next_session_generation(&self) -> u64 {
+        self.session_generation + 1
+    }
+
+    fn push_undo(&mut self, record: RevisionRecord) {
+        self.undo.push(record);
+        if self.undo.len() > MAX_UNDO_HISTORY {
+            self.undo.remove(0);
+        }
+    }
+
+    fn check_token(&self, token: GestureToken) -> Result<(), LedgerError> {
+        if token.session != self.session_generation {
+            return Err(LedgerError::StaleSession);
+        }
+        match &self.gesture {
+            Some(active) if active.token == token => Ok(()),
+            Some(_) => Err(LedgerError::StaleGesture),
+            None => Err(LedgerError::NoGesture),
+        }
+    }
+}
+
+/// 补丁应用：返回**新草稿**，原值不变（校验失败时不会留下半个字段）。
+///
+/// 定义在服务层而不是给 core 的类型加方法：`EditPatch` 是会话概念，文档 schema
+/// 本身不认识"补丁"，两者分开才不会让存档格式跟着交互手势一起漂。
+///
+/// # Errors
+///
+/// 见 [`LedgerError`]。
+fn apply_patch(
+    doc: &EditDocument,
+    patch: &EditPatch,
+    source: SourceKind,
+    extent: (u32, u32),
+) -> Result<EditDocument, LedgerError> {
+    let mut next = doc.clone();
+    match patch {
+        EditPatch::Global { key, value } => {
+            if !ParamScope::Global.accepts(key) {
+                return Err(LedgerError::ScopeMismatch {
+                    key: key.clone(),
+                    scope: ParamScope::Global.as_str(),
+                });
+            }
+            let spec = spec_for_str(key).ok_or(DocumentError::UnknownGlobalKey(key.clone()))?;
+            next.global
+                .insert(&spec.key, value.clone(), source)
+                .map_err(|e| LedgerError::Document(e.into()))?;
+        }
+        EditPatch::Crop(crop) => {
+            if let Some(crop) = crop {
+                crop.validate(extent).map_err(LedgerError::Document)?;
+            }
+            next.crop = *crop;
+        }
+        EditPatch::Gradient(gradient) => {
+            if let Some(gradient) = gradient {
+                gradient.validate(extent).map_err(LedgerError::Document)?;
+            }
+            next.gradient = *gradient;
+        }
+    }
+    Ok(next)
+}
+
+impl From<DocumentError> for LedgerError {
+    fn from(value: DocumentError) -> Self {
+        Self::Document(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::float_cmp)]
+
+    use super::{
+        CommitOutcome, EditLedger, EditPatch, GestureToken, LedgerError, MAX_UNDO_HISTORY,
+    };
+    use lumicraft_core::{
+        CropRect, Domain, EditDocument, GradientEnd, LinearGradient, ParamKey, ParamValue,
+        SourceKind,
+    };
+
+    const EXTENT: (u32, u32) = (200, 100);
+
+    fn ledger() -> EditLedger {
+        EditLedger::new(EditDocument::baseline(), 0, SourceKind::Raw, EXTENT, 1)
+    }
+
+    fn ev(v: f32) -> EditPatch {
+        EditPatch::Global {
+            key: "exposure.ev".into(),
+            value: ParamValue::F32(v),
+        }
+    }
+
+    fn crop(x: u32, y: u32, w: u32, h: u32) -> EditPatch {
+        EditPatch::Crop(Some(CropRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        }))
+    }
+
+    fn grad(ev_local: f32) -> EditPatch {
+        EditPatch::Gradient(Some(LinearGradient {
+            start: GradientEnd { x: 0.0, y: 0.0 },
+            end: GradientEnd { x: 100.0, y: 0.0 },
+            exposure_ev: ev_local,
+        }))
+    }
+
+    fn drag(ledger: &mut EditLedger, values: &[f32]) -> CommitOutcome {
+        let token = ledger.begin_gesture().unwrap();
+        for value in values {
+            ledger.apply(token, &[ev(*value)]).unwrap();
+        }
+        ledger.commit(token).unwrap()
+    }
+
+    fn draft_of(ledger: &EditLedger) -> EditDocument {
+        ledger
+            .draft()
+            .cloned()
+            .unwrap_or_else(EditDocument::baseline)
+    }
+
+    #[test]
+    fn one_gesture_many_previews_yields_exactly_one_revision() {
+        // W02 的第一条：连续拖动只产生一次撤销项
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        for value in [0.1, 0.4, 0.9, 1.2] {
+            let preview = l.apply(token, &[ev(value)]).unwrap();
+            assert_eq!(ev_of(&preview), value, "预览必须实时反映草稿");
+            assert_eq!(l.revision(), 0, "预览不得递增修订");
+            assert_eq!(l.undo_depth(), 0, "预览不得进历史");
+        }
+        let out = l.commit(token).unwrap();
+        assert!(matches!(out, CommitOutcome::Committed { revision: 1, .. }));
+        assert_eq!(l.undo_depth(), 1);
+        assert_eq!(l.redo_depth(), 0);
+        assert_eq!(l.revision(), 1);
+    }
+
+    #[test]
+    fn same_value_and_empty_commit_produce_no_revision() {
+        let mut l = ledger();
+        // 空提交：没有草稿
+        let token = l.begin_gesture().unwrap();
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Unchanged { revision: 0, .. }
+        ));
+        assert_eq!(l.revision(), 0);
+        assert_eq!(l.undo_depth(), 0, "同值提交不得污染撤销栈");
+
+        // 重复同值
+        drag(&mut l, &[1.0]);
+        let before = l.revision();
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[ev(1.0)]).unwrap();
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Unchanged { revision, .. } if revision == before
+        ));
+        assert_eq!(l.revision(), before);
+        assert_eq!(l.undo_depth(), 1);
+
+        // 把 +1.0 拖回 0.0 相对"当前确认内容"仍是新变化（存档里可能还留着 +1.0），
+        // 但它归一后与基线同内容：不产生编辑负担
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[ev(0.0)]).unwrap();
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Committed { revision, .. } if revision == before + 1
+        ));
+        assert!(
+            l.confirmed().is_unmodified(EXTENT),
+            "回到默认值的内容就是基线"
+        );
+        // 同值再提交一次才是不产生修订
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[ev(0.0)]).unwrap();
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Unchanged { .. }
+        ));
+    }
+
+    #[test]
+    fn full_frame_crop_and_untouched_defaults_stay_unmodified() {
+        let mut l = ledger();
+        drag(&mut l, &[0.0]);
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[crop(0, 0, EXTENT.0, EXTENT.1)]).unwrap();
+        // 覆盖全图的裁剪被归一成 None：与基线同内容
+        assert_eq!(draft_of(&l).crop, None);
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Unchanged { .. }
+        ));
+        assert!(!l.has_user_edit(), "显式全图裁剪不算用户编辑");
+        // 真裁一刀就是编辑
+        drag(&mut l, &[0.5]);
+        assert!(l.has_user_edit());
+    }
+
+    #[test]
+    fn cancel_restores_confirmed_state_and_blocks_late_commit() {
+        let mut l = ledger();
+        drag(&mut l, &[1.0]);
+        let before = l.confirmed().clone();
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[ev(4.0)]).unwrap();
+        let restored = l.cancel(token).unwrap();
+        assert_eq!(restored, before, "取消必须回到已确认显示");
+        assert_eq!(l.revision(), 1, "取消不产生修订");
+        assert!(!l.has_draft());
+        // 迟到确认：令牌已失效
+        assert_eq!(l.commit(token), Err(LedgerError::NoGesture));
+        assert_eq!(l.apply(token, &[ev(4.0)]), Err(LedgerError::NoGesture));
+        assert_eq!(l.revision(), 1, "取消后的迟到确认不得提交");
+        // 手势期间产生的草稿不会留在下一次手势里
+        let next = l.begin_gesture().unwrap();
+        assert_eq!(draft_of(&l), before);
+        assert_ne!(next, token);
+    }
+
+    #[test]
+    fn stale_tokens_from_other_session_or_older_gesture_are_refused() {
+        let mut l = ledger();
+        let old_session = GestureToken {
+            session: 99,
+            gesture: 1,
+        };
+        let token = l.begin_gesture().unwrap();
+        assert_eq!(
+            l.apply(old_session, &[ev(2.0)]),
+            Err(LedgerError::StaleSession)
+        );
+        assert_eq!(l.commit(old_session), Err(LedgerError::StaleSession));
+        assert_eq!(l.cancel(old_session), Err(LedgerError::StaleSession));
+        // 同会话内被更新的令牌取代（未完成的手势不会溜进下一张图）
+        let second = l.begin_gesture().unwrap();
+        // 同会话里被更新的令牌取代：旧令牌的补丁必须报"过期手势"
+        assert_eq!(l.apply(token, &[ev(2.0)]), Err(LedgerError::StaleGesture));
+        assert_eq!(l.commit(token), Err(LedgerError::StaleGesture));
+        assert_eq!(l.cancel(token), Err(LedgerError::StaleGesture));
+        // 新令牌仍然可用
+        l.apply(second, &[ev(2.0)]).unwrap();
+        assert!(matches!(
+            l.commit(second).unwrap(),
+            CommitOutcome::Committed { revision: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn undo_and_redo_issue_new_revisions_and_restore_full_document() {
+        let mut l = ledger();
+        drag(&mut l, &[1.0]); // rev1: 全局 +1
+        let after_grad = {
+            let token = l.begin_gesture().unwrap();
+            l.apply(token, &[grad(2.0)]).unwrap();
+            l.apply(token, &[crop(10, 10, 50, 40)]).unwrap();
+            l.commit(token).unwrap()
+        };
+        let CommitOutcome::Committed { document, .. } = after_grad else {
+            panic!("第二次手势必须产生新修订")
+        };
+        let committed_key = document.content_key();
+        // 撤销一次＝回到第二次手势之前：裁剪与渐变一起消失，全局仍是 +1
+        let back = l.undo().unwrap();
+        assert_eq!(back.revision, 3, "撤销产生新修订");
+        assert!(back.revision > 2, "修订必须单调递增");
+        assert_eq!(ev_of(&back.document), 1.0);
+        assert!(back.document.crop.is_none());
+        assert!(back.document.gradient.is_none());
+        assert_eq!(l.confirmed(), &back.document);
+        // 撤销两次才回到第一次手势之前的完整基线
+        let to_base = l.undo().unwrap();
+        assert_eq!(to_base.revision, 4);
+        assert_eq!(ev_of(&to_base.document), 0.0);
+        assert!(to_base.document.is_baseline());
+        // 撤销栈与重做栈各就各位
+        assert_eq!(l.undo_depth(), 0);
+        assert_eq!(l.redo_depth(), 2);
+        l.redo().unwrap();
+        let again = l.redo().unwrap();
+        assert_eq!(again.revision, 6);
+        assert_eq!(ev_of(&again.document), 1.0);
+        assert!(again.document.crop.is_some());
+        assert!(again.document.gradient.is_some());
+        // 重做回到的是"撤销前那份内容"，内容身份必须逐字节相同
+        assert_eq!(again.document.content_key(), committed_key);
+        assert_eq!(l.undo_depth(), 2);
+    }
+
+    #[test]
+    fn undo_restores_each_field_independently_without_cross_scope_leak() {
+        // 全局与局部互不串用：撤销渐变不能顺手改掉全局曝光
+        let mut l = ledger();
+        drag(&mut l, &[1.5]);
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[grad(-2.0)]).unwrap();
+        l.commit(token).unwrap();
+        let with_local = l.confirmed().clone();
+        assert_eq!(ev_of(&with_local), 1.5);
+        assert_eq!(with_local.gradient.unwrap().exposure_ev, -2.0);
+        l.undo().unwrap();
+        let only_global = l.confirmed();
+        assert_eq!(ev_of(only_global), 1.5, "撤销局部不影响全局");
+        assert!(only_global.gradient.is_none());
+        // 先 redo 把局部带回来，再改全局：改全局不得动局部
+        l.redo().unwrap();
+        assert_eq!(l.confirmed().gradient.unwrap().exposure_ev, -2.0);
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[ev(-1.0)]).unwrap();
+        l.commit(token).unwrap();
+        let both = l.confirmed();
+        assert_eq!(ev_of(both), -1.0);
+        assert_eq!(both.gradient.as_ref().unwrap().exposure_ev, -2.0);
+        // 撤销回到"只改全局之前"：局部仍在，全局回到 +1.5
+        l.undo().unwrap();
+        assert_eq!(ev_of(l.confirmed()), 1.5);
+        assert_eq!(l.confirmed().gradient.as_ref().unwrap().exposure_ev, -2.0);
+    }
+
+    #[test]
+    fn commit_after_undo_forks_and_clears_redo() {
+        let mut l = ledger();
+        drag(&mut l, &[1.0]);
+        drag(&mut l, &[2.0]);
+        drag(&mut l, &[3.0]);
+        assert_eq!(l.revision(), 3);
+        l.undo().unwrap();
+        assert_eq!(ev_of(l.confirmed()), 2.0);
+        assert_eq!(l.redo_depth(), 1);
+        // 分叉：撤销后新提交清空 redo
+        drag(&mut l, &[-4.0]);
+        assert_eq!(l.redo_depth(), 0, "分叉提交必须清空重做栈");
+        assert_eq!(l.revision(), 5, "3 → 撤销 4 → 新提交 5");
+        assert_eq!(l.redo(), Err(LedgerError::HistoryEmpty));
+        assert_eq!(ev_of(l.confirmed()), -4.0);
+        // 撤销仍可用
+        assert_eq!(ev_of(&l.undo().unwrap().document), 2.0);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, reason = "循环下标远小于 2^24")]
+    fn history_is_bounded_and_oldest_entries_fall_off() {
+        let mut l = ledger();
+        for i in 0..(MAX_UNDO_HISTORY + 25) {
+            let value = 0.001 * (i as f32 + 1.0);
+            if value > 5.0 {
+                break;
+            }
+            drag(&mut l, &[value]);
+        }
+        assert_eq!(l.undo_depth(), MAX_UNDO_HISTORY, "历史上限必须生效");
+        // 每次提交都是不同的曝光值，内容身份因此各不相同
+        let latest = l.confirmed().content_key();
+        let mut back = 0;
+        while l.undo().is_ok() {
+            back += 1;
+        }
+        assert_eq!(back, MAX_UNDO_HISTORY);
+        assert_eq!(l.undo(), Err(LedgerError::HistoryEmpty));
+        assert_eq!(l.redo_depth(), MAX_UNDO_HISTORY);
+        // 栈底是"还够得着的最旧内容"：更早的提交已被挤出历史
+        let oldest = l.confirmed().content_key();
+        assert_ne!(oldest, latest, "历史上限之外的内容回不来");
+        let before_redo = l.revision();
+        for _ in 0..MAX_UNDO_HISTORY {
+            l.redo().unwrap();
+        }
+        assert_eq!(
+            l.revision(),
+            before_redo + MAX_UNDO_HISTORY as u64,
+            "重做逐次推进修订"
+        );
+        assert_eq!(
+            l.confirmed().content_key(),
+            latest,
+            "重做必须一路回到最新内容"
+        );
+        assert_eq!(l.redo(), Err(LedgerError::HistoryEmpty));
+    }
+
+    #[test]
+    fn freeze_cancels_draft_and_refuses_new_work_until_unfrozen() {
+        let mut l = ledger();
+        drag(&mut l, &[1.0]);
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[ev(3.0)]).unwrap();
+        let pinned = l.freeze_for_exit();
+        assert_eq!(ev_of(&pinned), 1.0, "离页只认最新确认修订");
+        assert!(!l.has_draft());
+        // 冻结优先于令牌核对：离页窗口里任何提交命令都被拒
+        assert_eq!(l.commit(token), Err(LedgerError::Frozen));
+        // 冻结时草稿已被取消，因此这里报的是"没有手势"而不是"令牌过期"
+        assert_eq!(l.apply(token, &[ev(2.0)]), Err(LedgerError::NoGesture));
+        assert_eq!(l.begin_gesture(), Err(LedgerError::Frozen));
+        let rev = l.revision();
+        l.unfreeze();
+        drag(&mut l, &[2.5]);
+        assert_eq!(l.revision(), rev + 1, "取消离页后恢复编辑");
+    }
+
+    #[test]
+    fn invalid_patches_leave_document_untouched() {
+        let mut l = ledger();
+        drag(&mut l, &[1.0]);
+        let token = l.begin_gesture().unwrap();
+        // 越界裁剪
+        assert!(matches!(
+            l.apply(token, &[crop(190, 0, 50, 50)]),
+            Err(LedgerError::Document(_))
+        ));
+        // 退化渐变（端点距离 < 1 源像素）
+        assert!(matches!(
+            l.apply(
+                token,
+                &[EditPatch::Gradient(Some(LinearGradient {
+                    start: GradientEnd { x: 0.0, y: 0.0 },
+                    end: GradientEnd { x: 0.5, y: 0.0 },
+                    exposure_ev: 1.0,
+                }))]
+            ),
+            Err(LedgerError::Document(_))
+        ));
+        // 非有限端点
+        assert!(matches!(
+            l.apply(
+                token,
+                &[EditPatch::Gradient(Some(LinearGradient {
+                    start: GradientEnd {
+                        x: f32::NAN,
+                        y: 0.0,
+                    },
+                    end: GradientEnd { x: 10.0, y: 0.0 },
+                    exposure_ev: 1.0,
+                }))]
+            ),
+            Err(LedgerError::Document(_))
+        ));
+        // 越界曝光
+        assert!(matches!(
+            l.apply(token, &[ev(5.5)]),
+            Err(LedgerError::Document(_))
+        ));
+        // 局部 key 不能走全局通道
+        assert_eq!(
+            l.apply(
+                token,
+                &[EditPatch::Global {
+                    key: "local.exposure.ev".into(),
+                    value: ParamValue::F32(0.5),
+                }]
+            ),
+            Err(LedgerError::ScopeMismatch {
+                key: "local.exposure.ev".into(),
+                scope: "global"
+            })
+        );
+        // 一批补丁里有一个非法 → 整批不落地
+        l.apply(token, &[crop(0, 0, 10, 10)]).unwrap();
+        assert!(l.apply(token, &[crop(0, 0, 5, 5), ev(99.0)]).is_err());
+        assert_eq!(
+            draft_of(&l).crop,
+            Some(CropRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10
+            })
+        );
+        assert_eq!(ev_of(&draft_of(&l)), 1.0);
+        // 会话代次不同 ⇒ 一切作废
+        let mut other = EditLedger::new(EditDocument::baseline(), 0, SourceKind::Raw, EXTENT, 2);
+        assert_eq!(
+            other.apply(token, &[ev(2.0)]).err(),
+            Some(LedgerError::StaleSession),
+            "会话代次不同的令牌一律作废：未完成的手势不会溜进另一张图"
+        );
+        other.begin_gesture().unwrap();
+        assert_eq!(other.undo(), Err(LedgerError::HistoryEmpty));
+        assert_eq!(other.redo(), Err(LedgerError::HistoryEmpty));
+        // 稳定码不带用户数值
+        for case in [
+            LedgerError::Frozen,
+            LedgerError::HistoryEmpty,
+            LedgerError::StaleSession,
+            LedgerError::ScopeMismatch {
+                key: "exposure.ev".into(),
+                scope: "global",
+            },
+        ] {
+            assert!(case.stable_code().starts_with("service."));
+            assert!(case.to_string().starts_with("service."));
+        }
+    }
+
+    #[test]
+    fn loaded_revision_continues_without_fake_commit() {
+        // 有档打开：从存档修订继续递增，不补一次"确认默认值"的提交
+        let mut doc = EditDocument::baseline();
+        doc.global
+            .insert(
+                &ParamKey::new(Domain::Exposure, "ev"),
+                ParamValue::F32(2.0),
+                SourceKind::Raw,
+            )
+            .unwrap();
+        let mut l = EditLedger::new(doc.clone(), 7, SourceKind::Raw, EXTENT, 3);
+        assert_eq!(l.revision(), 7);
+        assert_eq!(l.undo_depth(), 0, "重开不带历史");
+        assert_eq!(l.redo_depth(), 0);
+        assert_eq!(l.confirmed(), &doc);
+        assert!(l.has_user_edit(), "存档内容本身就是编辑");
+        drag(&mut l, &[2.5]);
+        assert_eq!(l.revision(), 8, "从持久化修订继续递增");
+        assert_eq!(l.undo_depth(), 1);
+        assert_eq!(l.baseline_revision(), 7);
+    }
+
+    /// 测试辅助：读全局曝光，避免每处都拼一遍 key。
+    fn ev_of(doc: &EditDocument) -> f32 {
+        doc.global.f32(&ParamKey::new(Domain::Exposure, "ev"))
+    }
+}

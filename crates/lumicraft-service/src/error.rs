@@ -5,10 +5,15 @@
 
 use core::fmt;
 
-use lumicraft_core::{ExecError, PlanError};
+use lumicraft_core::{DocumentError, ExecError, PlanError};
+
+use crate::archive::ArchiveError;
+use crate::gesture::LedgerError;
 use lumicraft_io::IoError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 服务层错误。`Document` 与 `Ledger` 带 f32 相关的校验细节，因此本枚举只到
+/// `PartialEq`：稳定码才是对外可比对的等价关系。
+#[derive(Debug, Clone, PartialEq)]
 pub enum ServiceError {
     /// 来自 io 的打开／身份／解码／编码／发布失败。
     Io(IoError),
@@ -28,6 +33,12 @@ pub enum ServiceError {
     NotCommitted,
     /// 请求与当前会话／代次不符。
     Stale(&'static str),
+    /// 文档内容不合法（裁剪、渐变、参数作用域）。
+    Document(DocumentError),
+    /// 账本层的命令被拒（过期令牌、冻结、历史为空）。
+    Ledger(LedgerError),
+    /// 存档层失败（锁、事务、封档）。
+    Archive(ArchiveError),
     /// 诊断注入点触发。
     Fault(&'static str),
 }
@@ -46,6 +57,9 @@ impl ServiceError {
             Self::NoSession => "service.session.none".to_string(),
             Self::NotCommitted => "service.session.not_committed".to_string(),
             Self::Stale(what) => format!("service.stale.{what}"),
+            Self::Document(e) => format!("service.document.{e}"),
+            Self::Ledger(e) => e.stable_code().to_string(),
+            Self::Archive(e) => e.stable_code().to_string(),
             Self::Fault(what) => format!("service.fault.{what}"),
         }
     }
@@ -62,6 +76,24 @@ impl std::error::Error for ServiceError {}
 impl From<IoError> for ServiceError {
     fn from(value: IoError) -> Self {
         Self::Io(value)
+    }
+}
+
+impl From<DocumentError> for ServiceError {
+    fn from(value: DocumentError) -> Self {
+        Self::Document(value)
+    }
+}
+
+impl From<LedgerError> for ServiceError {
+    fn from(value: LedgerError) -> Self {
+        Self::Ledger(value)
+    }
+}
+
+impl From<ArchiveError> for ServiceError {
+    fn from(value: ArchiveError) -> Self {
+        Self::Archive(value)
     }
 }
 
@@ -88,6 +120,9 @@ mod tests {
         assert_eq!(e.stable_code(), "io.identity.source_changed");
         for e in [
             ServiceError::Busy("export"),
+            ServiceError::Document(lumicraft_core::DocumentError::CropEmpty),
+            ServiceError::Ledger(LedgerError::StaleGesture),
+            ServiceError::Archive(ArchiveError::Busy),
             ServiceError::Cancelled("export"),
             ServiceError::Budget("work"),
             ServiceError::NoSession,

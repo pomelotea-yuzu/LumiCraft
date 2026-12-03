@@ -1,5 +1,7 @@
 use core::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// 参数域。与 UI 分组、MCP 工具域保持一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Domain {
@@ -64,8 +66,9 @@ pub enum ParamType {
     Text,
 }
 
-/// 参数值。序列化时保持稳定形态。
-#[derive(Debug, Clone, PartialEq)]
+/// 参数值。序列化时保持稳定形态：带类型标签，`{"f32":0.5}` 与 `"0.5"` 不是一回事。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ParamValue {
     F32(f32),
     I32(i32),
@@ -283,8 +286,9 @@ pub fn spec_for_str(key: &str) -> Option<&'static ParamSpec> {
     c03_specs().iter().find(|s| s.key.as_str() == key)
 }
 
-/// 参数集合。按 key 有序，序列化稳定。
-#[derive(Debug, Clone, Default, PartialEq)]
+/// 参数集合。按 key 有序，序列化稳定（`BTreeMap` 的迭代序就是存档序）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ParamSet {
     values: std::collections::BTreeMap<String, ParamValue>,
 }
@@ -343,6 +347,19 @@ impl ParamSet {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// 批量移除：用于把"写回规格默认值"归一成"没动过"。未知 key 静默跳过。
+    pub fn remove_many(&mut self, keys: &[String]) {
+        for key in keys {
+            self.values.remove(key.as_str());
+        }
+    }
+
+    /// 该 key 是否已被用户显式写过（存档里出现即视为写过）。
+    #[must_use]
+    pub fn contains(&self, key: &ParamKey) -> bool {
+        self.values.contains_key(key.as_str())
     }
 }
 

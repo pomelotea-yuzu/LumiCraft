@@ -40,9 +40,12 @@ impl SourceIdentity {
 
 /// 版本标记（选型 §7）：四项互相独立，任一变化都要能在身份上区分出来。
 ///
+/// 存档里带这份标记（C04 任务 1.3）：成像语义变了就必须能在读档时区分出来，
+/// 不能拿旧文档配新语义渲染。
+///
 /// 这是 I/O 与核心共用的唯一定义：`lumicraft-io::VersionTags` 是本类型的别名，
 /// 免得两处各写一份字段然后悄悄漂移。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImageVersions {
     /// 成像语义／参数映射变化（含 `exposure.ev` 基准变更）。
     pub engine: String,
@@ -336,24 +339,27 @@ impl ImagingSnapshot {
 }
 
 /// `ParamValue` 的规范文本：覆盖全部变体，避免以后新增参数时身份把它漏掉。
-fn canonical_value(value: &ParamValue) -> String {
+///
+/// 文档身份（[`crate::document::EditDocument::canonical_parts`]）与快照身份共用这一份，
+/// 否则同一个值会在两套身份里被写成不同文本，缓存与存档就对不上了。
+pub(crate) fn canonical_value(value: &ParamValue) -> String {
     match value {
-        ParamValue::F32(v) => format!("f32:{}", bits_of(*v)),
+        ParamValue::F32(v) => format!("f32:{}", canonical_f32(*v)),
         ParamValue::I32(v) => format!("i32:{v}"),
         ParamValue::Bool(v) => format!("bool:{}", u8::from(*v)),
         ParamValue::Enum(v) => format!("enum:{v}"),
         ParamValue::Color(c) => format!(
             "color:{},{},{}",
-            bits_of(c[0]),
-            bits_of(c[1]),
-            bits_of(c[2])
+            canonical_f32(c[0]),
+            canonical_f32(c[1]),
+            canonical_f32(c[2])
         ),
         ParamValue::Text(t) => format!("text:{}:{}", t.len(), t),
     }
 }
 
 /// 浮点取位模式做身份：与十进制打印格式无关，也不会把 `-0.0` 当成另一种请求。
-fn bits_of(v: f32) -> u32 {
+pub(crate) fn canonical_f32(v: f32) -> u32 {
     if v == 0.0 {
         0.0f32.to_bits()
     } else {

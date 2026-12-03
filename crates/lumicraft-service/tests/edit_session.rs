@@ -1,0 +1,556 @@
+//! 单张工作区的编辑与存档端到端（任务 1.2／1.3 的 W02–W04 单元侧证据）。
+//!
+//! 这里跑的是**真实服务入口 + 真实 SQLite 文件**：合成 PNG 夹具、临时数据目录、
+//! 真实的第二次进程内会话。跨进程强杀与第二进程拒绝在 [`archive_crash`] 里取证。
+
+use sha2::{Digest as _, Sha256};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use lumicraft_service::archive::{Archive, Lookup, SourceBinding};
+use lumicraft_service::{
+    ArchiveNote, CropRect, Domain, EditDocument, EditorService, LeaveStatus, ParamValue, SaveState,
+};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn workdir(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "lumicraft-workspace-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    // 每行一个 filter 字节 0（None），后接 RGBA8 像素
+    let mut row = vec![0u8];
+    row.extend_from_slice(&rgba.repeat(width as usize));
+    let mut raw = Vec::new();
+    for _ in 0..height {
+        raw.extend_from_slice(&row);
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (tag, body) in [
+        (&b"IHDR"[..], &ihdr[..]),
+        (&b"IDAT"[..], &zlib(&raw)[..]),
+        (&b"IEND"[..], &[][..]),
+    ] {
+        let mut chunk = Vec::new();
+        let len = u32::try_from(body.len()).expect("夹具远小于 4 GiB");
+        chunk.extend_from_slice(&len.to_be_bytes());
+        chunk.extend_from_slice(tag);
+        chunk.extend_from_slice(body);
+        chunk.extend_from_slice(&crc32(tag, body).to_be_bytes());
+        out.extend_from_slice(&chunk);
+    }
+    out
+}
+
+fn zlib(raw: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    let mut e = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(raw).unwrap();
+    e.finish().unwrap()
+}
+
+fn crc32(tag: &[u8], body: &[u8]) -> u32 {
+    let mut h = 0xFFFF_FFFFu32;
+    for b in tag.iter().chain(body.iter()) {
+        h ^= u32::from(*b);
+        for _ in 0..8 {
+            h = (h >> 1) ^ (0xEDB8_8320 & (h & 1).wrapping_neg());
+        }
+    }
+    !h
+}
+
+fn source(dir: &Path, name: &str, rgba: [u8; 4]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, png(8, 6, rgba)).unwrap();
+    path
+}
+
+fn data(dir: &Path) -> PathBuf {
+    let d = dir.join("app-data");
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// 补丁别名：让测试读起来像用户动作。
+mod patches {
+    use lumicraft_core::{CropRect, GradientEnd, LinearGradient};
+    use lumicraft_service::EditPatch;
+
+    pub fn crop(x: u32, y: u32, width: u32, height: u32) -> EditPatch {
+        EditPatch::Crop(Some(CropRect {
+            x,
+            y,
+            width,
+            height,
+        }))
+    }
+
+    pub fn gradient() -> EditPatch {
+        EditPatch::Gradient(Some(LinearGradient {
+            start: GradientEnd { x: 0.0, y: 0.0 },
+            end: GradientEnd { x: 8.0, y: 0.0 },
+            exposure_ev: -1.0,
+        }))
+    }
+}
+
+#[test]
+fn continuous_drag_yields_one_revision_and_cancel_writes_nothing() {
+    let dir = workdir("drag");
+    let db = data(&dir);
+    let shot = source(&dir, "a.png", [30, 40, 50, 255]);
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    let token = service.begin_gesture().unwrap();
+    for value in [0.2, 0.7, 1.1, 1.4] {
+        service
+            .draft_apply(
+                token,
+                &[lumicraft_service::EditPatch::Global {
+                    key: "exposure.ev".into(),
+                    value: ParamValue::F32(value),
+                }],
+            )
+            .unwrap();
+        // 草稿期间存档里没有任何东西
+        assert_eq!(service.revision(), Some(0));
+    }
+    assert_eq!(
+        service
+            .draft_document()
+            .unwrap()
+            .global
+            .f32(&lumicraft_core::ParamKey::new(Domain::Exposure, "ev")),
+        1.4
+    );
+    service.draft_commit(token).unwrap();
+    assert_eq!(service.revision(), Some(1), "连续拖动只产生一次修订");
+    assert_eq!(service.undo_depth(), 1);
+    // 取消第二个手势：显示恢复原状，且不落库
+    let second = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            second,
+            &[lumicraft_service::EditPatch::Global {
+                key: "exposure.ev".into(),
+                value: ParamValue::F32(4.0),
+            }],
+        )
+        .unwrap();
+    let restored = service.draft_cancel(second).unwrap();
+    assert_eq!(
+        restored.content_key(),
+        service.document().unwrap().content_key()
+    );
+    // 迟到确认必须无效
+    assert!(service.draft_commit(second).is_err());
+    let _ = service.flush_saves(Duration::from_secs(5));
+    service.close_archive().unwrap();
+    drop(service);
+    let binding = binding_for(&shot);
+    {
+        let archive = Archive::open(&db).unwrap();
+        assert_eq!(archive.record_count().unwrap(), 1);
+        let Lookup::Matched(record) = archive.lookup(&binding, &service_versions()).unwrap() else {
+            panic!("应命中刚保存的记录")
+        };
+        assert_eq!(record.revision, 1);
+        assert_eq!(ev_of(&record.document), 1.4, "取消的第 4.0 不得进存档");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn ev_of(doc: &EditDocument) -> f32 {
+    doc.global
+        .f32(&lumicraft_core::ParamKey::new(Domain::Exposure, "ev"))
+}
+
+#[test]
+fn open_edit_save_reopen_restores_the_saved_revision() {
+    let dir = workdir("roundtrip");
+    let db = data(&dir);
+    let shot = source(&dir, "a.png", [40, 80, 120, 255]);
+
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    // 打开本身即建立可预览的确认基线，且无档时不写库
+    assert_eq!(service.archive_note(), Some(ArchiveNote::Fresh));
+    assert_eq!(service.revision(), Some(0));
+    assert_eq!(service.undo_depth(), 0, "打开不建撤销项");
+    assert_eq!(service.save_state(), SaveState::Saved { revision: 0 });
+    service.close_archive().unwrap();
+    drop(service);
+    assert_eq!(Archive::open(&db).unwrap().record_count().unwrap(), 0);
+
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.5))
+        .unwrap();
+    service.commit().unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(2.0))
+        .unwrap();
+    service.commit().unwrap();
+    assert_eq!(service.revision(), Some(2));
+    assert_eq!(
+        service.flush_saves(Duration::from_secs(5)),
+        SaveState::Saved { revision: 2 },
+        "两次提交合并成一次落库"
+    );
+    service.close_archive().unwrap();
+    drop(service);
+
+    // 重开：命中之前的修订，历史为空，从该修订继续递增
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    assert_eq!(
+        service.archive_note(),
+        Some(ArchiveNote::Restored { revision: 2 })
+    );
+    assert_eq!(service.revision(), Some(2));
+    assert_eq!(ev_of(&service.document().unwrap()), 2.0);
+    assert_eq!(service.undo_depth(), 0, "重开不带撤销历史");
+    assert_eq!(service.redo_depth(), 0);
+    assert_eq!(
+        service.save_state(),
+        SaveState::Saved { revision: 2 },
+        "刚恢复的版本天然已保存"
+    );
+    // 恢复后继续编辑三类内容互不影响
+    service
+        .set_param("exposure.ev", ParamValue::F32(0.5))
+        .unwrap();
+    service.commit().unwrap();
+    assert_eq!(service.revision(), Some(3), "从持久化修订继续递增");
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(token, &[patches::crop(1, 1, 6, 4), patches::gradient()])
+        .unwrap();
+    service.draft_commit(token).unwrap();
+    let doc = service.document().unwrap();
+    assert_eq!(ev_of(&doc), 0.5);
+    assert_eq!(
+        doc.crop,
+        Some(CropRect {
+            x: 1,
+            y: 1,
+            width: 6,
+            height: 4
+        })
+    );
+    assert!(doc.gradient.is_some());
+    let _ = service.flush_saves(Duration::from_secs(5));
+    service.close_archive().unwrap();
+    drop(service);
+
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    let restored = service.document().unwrap();
+    assert_eq!(
+        restored.content_key(),
+        doc.content_key(),
+        "三类内容一起回读"
+    );
+    assert_eq!(service.revision(), Some(4));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn undo_redo_are_new_revisions_and_persist() {
+    let dir = workdir("undo");
+    let db = data(&dir);
+    let shot = source(&dir, "a.png", [20, 30, 40, 255]);
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.0))
+        .unwrap();
+    service.commit().unwrap();
+    let with_crop = service.begin_gesture().unwrap();
+    service
+        .draft_apply(with_crop, &[patches::crop(0, 0, 4, 4)])
+        .unwrap();
+    service.draft_commit(with_crop).unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    assert_eq!(service.save_state(), SaveState::Saved { revision: 2 });
+
+    let back = service.undo().unwrap();
+    assert_eq!(back.revision, 3, "撤销是新修订");
+    assert!(back.document.crop.is_none());
+    assert_eq!(ev_of(&service.document().unwrap()), 1.0);
+    let _ = service.flush_saves(Duration::from_secs(5));
+    assert_eq!(service.save_state(), SaveState::Saved { revision: 3 });
+    service.close_archive().unwrap();
+    drop(service);
+
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    assert_eq!(service.revision(), Some(3));
+    assert!(service.document().unwrap().crop.is_none());
+    // 重开后没有历史，但存档内容就是撤销后的那一份
+    assert_eq!(ev_of(&service.document().unwrap()), 1.0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn replaced_source_is_reported_and_old_record_survives() {
+    let dir = workdir("replace");
+    let db = data(&dir);
+    let shot = source(&dir, "a.png", [10, 20, 30, 255]);
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.0))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    service.close_archive().unwrap();
+    drop(service);
+
+    // 同路径换内容（同尺寸、同时间戳也不行：判定只看摘要）
+    let second_bytes = png(8, 6, [200, 210, 220, 255]);
+    std::fs::write(&shot, &second_bytes).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    assert_eq!(
+        service.archive_note(),
+        Some(ArchiveNote::SourceChanged { records: 1 }),
+        "必须提示原片已变化"
+    );
+    assert_eq!(service.revision(), Some(0), "旧记录的修订不得套用");
+    assert!(service.document().unwrap().is_baseline(), "不得加载旧编辑");
+    assert!(!service.has_unsaved_edits());
+    // 新内容自己编辑一版，旧记录仍完整保留
+    service
+        .set_param("exposure.ev", ParamValue::F32(3.0))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    service.close_archive().unwrap();
+    drop(service);
+
+    {
+        // 句柄必须在这一段结束时释放，否则工作区锁会把下一个打开者挡在外面
+        let archive = Archive::open(&db).unwrap();
+        assert_eq!(
+            archive.record_count().unwrap(),
+            2,
+            "两条记录并存，旧记录未被覆盖"
+        );
+    }
+    // 原字节放回原位仍能精确命中当初的编辑
+    std::fs::write(&shot, png(8, 6, [10, 20, 30, 255])).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    assert_eq!(
+        service.archive_note(),
+        Some(ArchiveNote::Restored { revision: 1 })
+    );
+    assert_eq!(ev_of(&service.document().unwrap()), 1.0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn switching_photos_keeps_states_isolated() {
+    let dir = workdir("switch");
+    let db = data(&dir);
+    let a = source(&dir, "a.png", [10, 10, 10, 255]);
+    let b = source(&dir, "b.png", [90, 90, 90, 255]);
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+
+    service.open(&a).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.0))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+
+    service.open(&b).unwrap();
+    assert_eq!(service.archive_note(), Some(ArchiveNote::Fresh));
+    assert!(
+        service.document().unwrap().is_baseline(),
+        "B 不该继承 A 的编辑"
+    );
+    service
+        .set_param("exposure.ev", ParamValue::F32(-2.0))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+
+    service.open(&a).unwrap();
+    assert_eq!(
+        service.archive_note(),
+        Some(ArchiveNote::Restored { revision: 1 })
+    );
+    assert_eq!(ev_of(&service.document().unwrap()), 1.0);
+    assert_eq!(service.undo_depth(), 0);
+    service.close_archive().unwrap();
+    drop(service);
+
+    let (ra, rb) = {
+        let archive = Archive::open(&db).unwrap();
+        let ra = archive
+            .lookup(&binding_for(&a), &service_versions())
+            .unwrap();
+        let rb = archive
+            .lookup(&binding_for(&b), &service_versions())
+            .unwrap();
+        (ra, rb)
+    };
+    let (Lookup::Matched(a_rec), Lookup::Matched(b_rec)) = (ra, rb) else {
+        panic!("两张图各自命中自己的记录")
+    };
+    assert_eq!(ev_of(&a_rec.document), 1.0);
+    assert_eq!(ev_of(&b_rec.document), -2.0);
+    assert_eq!(a_rec.photo_id, b_rec.photo_id - 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn write_failure_leaves_page_dirty_and_retry_recovers() {
+    let dir = workdir("fault");
+    let db = data(&dir);
+    let shot = source(&dir, "a.png", [33, 44, 55, 255]);
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.0))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    assert_eq!(service.save_state(), SaveState::Saved { revision: 1 });
+
+    // 注入一次写失败：状态必须是失败而不是"已保存"，且允许重试
+    service
+        .archive()
+        .unwrap()
+        .inject_write_failure(true)
+        .unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(2.0))
+        .unwrap();
+    service.commit().unwrap();
+    let state = service.flush_saves(Duration::from_secs(5));
+    assert!(
+        matches!(state, SaveState::Failed { revision: 2, .. }),
+        "写失败必须显式报告: {state:?}"
+    );
+    assert!(service.has_unsaved_edits());
+    // 离页被挡住：失败时留在当前页
+    assert!(
+        matches!(service.request_leave(), LeaveStatus::Blocked { .. }),
+        "保存失败时不得放行离页"
+    );
+    service.cancel_leave().unwrap();
+    service
+        .archive()
+        .unwrap()
+        .inject_write_failure(false)
+        .unwrap();
+    service.retry_save().unwrap();
+    let state = service.flush_saves(Duration::from_secs(5));
+    assert_eq!(state, SaveState::Saved { revision: 2 }, "重试必须落同一版");
+    assert!(!service.has_unsaved_edits());
+    assert_eq!(
+        service.request_leave(),
+        LeaveStatus::Free,
+        "落定后可以直接离开"
+    );
+    service.close_archive().unwrap();
+    drop(service);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn unattached_service_still_edits_and_exports_without_persisting() {
+    // 没接存档（诊断入口）：编辑可用、状态是 Detached、不产生任何数据库文件
+    let dir = workdir("detached");
+    let shot = source(&dir, "a.png", [15, 25, 35, 255]);
+    let service = EditorService::new();
+    service.open(&shot).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.0))
+        .unwrap();
+    service.commit().unwrap();
+    assert_eq!(service.save_state(), SaveState::Detached);
+    assert_eq!(service.revision(), Some(1));
+    assert_eq!(ev_of(&service.document().unwrap()), 1.0);
+    assert!(!dir.join("app-data").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn unreadable_path_is_an_open_failure_not_a_missing_archive() {
+    let dir = workdir("missing");
+    let db = data(&dir);
+    let shot = source(&dir, "a.png", [15, 25, 35, 255]);
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    let err = service
+        .open(&dir.join("does-not-exist.png"))
+        .expect_err("路径不存在必须报错");
+    assert_eq!(err.stable_code(), "io.open.not_found");
+    // 打开失败不改会话：仍是原来那张图、修订仍是 0、没有写任何记录
+    let before = service.open_info().unwrap();
+    service
+        .open(&dir.join("does-not-exist.png"))
+        .expect_err("路径不存在必须报错");
+    assert_eq!(service.open_info().unwrap().identity, before.identity);
+    assert_eq!(service.revision(), Some(0));
+    service.close_archive().unwrap();
+    drop(service);
+    assert_eq!(Archive::open(&db).unwrap().record_count().unwrap(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn service_versions() -> lumicraft_core::ImageVersions {
+    lumicraft_core::ImageVersions {
+        engine: env!("CARGO_PKG_VERSION").to_string(),
+        source_interpretation: "1".into(),
+        raw_mapping: None,
+        codec_policy: "1".into(),
+    }
+}
+
+fn binding_for(path: &Path) -> SourceBinding {
+    let canonical = path.canonicalize().unwrap();
+    let bytes = std::fs::read(&canonical).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in &digest {
+        write!(hex, "{byte:02x}").expect("写进 String 不会失败");
+    }
+    SourceBinding::new(canonical, hex)
+}
