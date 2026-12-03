@@ -12,6 +12,7 @@ import {
   gradientWeight,
   pointerToComposed,
   previewTarget,
+  savePending,
 } from "./region.js";
 
 const canvas = document.getElementById("view-canvas");
@@ -104,6 +105,32 @@ function syncControlsFrom(doc) {
   document.getElementById("clear-gradient").disabled = !hasLocal;
 }
 
+// 保存落库是后台线程的事，回执不会自己推给页面：不盯一下，角标会一直停在「保存中」，
+// 用户看到的状态与库里真实版本脱节（真 GUI 复跑发现，W02／W03 判据依赖这个角标）。
+let saveWatch = null;
+
+function watchSave() {
+  if (saveWatch) return;
+  let ticks = 0;
+  saveWatch = setInterval(async () => {
+    try {
+      const st = await invoke("prod_edit_status");
+      setSave(st.save);
+    } catch (error) {
+      clearInterval(saveWatch);
+      saveWatch = null;
+      return;
+    }
+    if (!savePending(state.save)) {
+      clearInterval(saveWatch);
+      saveWatch = null;
+    } else if (++ticks >= 40) {
+      clearInterval(saveWatch);
+      saveWatch = null;
+    }
+  }, 300);
+}
+
 function setSave(save) {
   if (!save) return;
   state.save = save.state;
@@ -116,6 +143,7 @@ function setSave(save) {
     failed: `保存失败${save.code ? ` · ${save.code}` : ""}`,
   }[save.state];
   saveChip.textContent = label ?? save.state;
+  if (savePending(save.state)) watchSave();
 }
 
 function resizeSurfaces() {

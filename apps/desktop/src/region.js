@@ -152,3 +152,8 @@ export function previewTarget(mode, grid, viewport) {
   }
   return { width: viewport.width, height: viewport.height };
 }
+
+/** 保存角标是否还没落定：只有这两种状态值得继续盯，其余都是终态。 */
+export function savePending(state) {
+  return state === "saving" || state === "unsaved";
+}

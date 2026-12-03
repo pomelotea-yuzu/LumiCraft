@@ -45,6 +45,7 @@ import {
   gradientWeight,
   pointerToComposed,
   previewTarget,
+  savePending,
 } from "./region.js";
 
 const near = (value, expected, eps = 1e-9) => {
@@ -208,4 +209,12 @@ test("fit targets the canvas, not the source size", () => {
   assert.deepEqual(previewTarget("full100", region, vp), { width: 2560, height: 1194 });
   const small = { width: 320, height: 192 };
   assert.deepEqual(previewTarget("full100", small, vp), { width: 320, height: 192 });
+});
+
+test("角标只在未落定时继续盯，终态立刻停表", () => {
+  assert.equal(savePending("saving"), true);
+  assert.equal(savePending("unsaved"), true);
+  for (const done of ["saved", "failed", "detached"]) {
+    assert.equal(savePending(done), false, done);
+  }
 });
