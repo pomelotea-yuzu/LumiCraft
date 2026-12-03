@@ -123,8 +123,8 @@ C03 记录的本机夹具工具链是 **Pillow 13.0.0（自带 Little CMS 2.19�
 | W02 | **pass（AX 自动化真 GUI，10/10 步）** | 见「W02 执行记录」。`gui-automation/w02-run4.log`、`gui/w02-gui-autotest.jsonl`、`gui/W02-during-compare.png`。 |
 | W03 | **pass（AX 自动化真 GUI，13/13 步）** | 见「W03 执行记录」。`gui-automation/w03-run4.log`、`gui/w03-gui-autotest.jsonl`。故障由 `LUMICRAFT_VERIFY_FAULT=archive-write` 注入。 |
 | W04 | **pass（AX 自动化真 GUI，9/9 步）** | 见「W04 执行记录」。`gui-automation/w04-run2.log`、`gui/w04-gui-autotest.jsonl`。 |
-| W05 | untested | — |
-| W06 | untested | — |
+| W05 | **pass（AX 自动化真 GUI，10/10 步）** | 见「W05 执行记录」。`gui-automation/w05-run8.log`、`gui/w05-*.png`、`gui/w05-summary.json`。 |
+| W06 | **pass（服务层为主 + 真 GUI 交叉）** | 见「W06 执行记录」。像素级逐通道比对在服务层 `composition_pixels`／`observation` 取证，GUI 侧由 W05 的子矩形检查与 W03／W04 的导出行为交叉印证。 |
 | W07 | untested | — |
 
 ### W01 执行记录（Release 真 GUI，50/50 步通过）
@@ -211,3 +211,39 @@ Apple M5 Pro；辅助功能与屏幕录制均已授权。样片：`artifacts/c03
 口径说明：`源删除` 不能用"重开一个不存在的路径"来测——原生文件面板根本选不出不存在的文件，
 请求到不了应用。这里改走"会话进行中删源 ⇒ 导出前重验"这条真会读盘的路径，
 而"打开不存在路径"本身由服务层 `unreadable_path_is_an_open_failure_not_a_missing_archive` 取证。
+
+### W05 执行记录（Release 真 GUI，10/10 步通过）
+
+样片 `_DSC3505.NEF`（5568×3712，方向 1）。方法与关键数值：
+
+| 判据 | 实测 | 结论 |
+| --- | --- | --- |
+| 全幅基准可独立解码 | `5568×3712`，逐列亮度可算 | pass |
+| 渐变过渡确实改变像素 | 列亮度差起点 1491、饱和点 4142（拖动 0.25→0.75 对应 1392→4176） | pass |
+| 裁片必须是基准的子矩形 | 裁片 `2783×1857`，在偏移 `(0,0)` 处**逐通道最大误差 0** | pass |
+| 先设渐变再改裁剪，端点不漂移 | 裁片内推算渐变起点 1488（与全幅 1491 差 3px） | pass |
+| 扩大裁剪后端点仍钉住 | 扩大后 `3897×2599`（误差 0），起点推算 1490（差 1px） | pass |
+| 保存重开后成片不变 | 两次导出**逐字节相同**（10326569 bytes） | pass |
+| alpha 不参与颜色曲线 | 带 alpha 夹具裁片：先按 RGB 定位偏移 `(3,0)`，再要求该位置 alpha **逐像素相等** | pass |
+
+探针口径（如实写明，避免被当成产品结论）：
+
+- 端点比对用**绝对阈值 1 个码值**取过渡起点。第一版用"峰值的 5%"，在裁片里因为渐变
+  没走到饱和（饱和点 4142 > 裁片宽 2783）而提前 55 列——那是算法artifact，不是几何误差。
+- 画布拖动有偶发不生效，因此每一步都要求"真的产生新修订"，否则重拖一次并记录；
+  不加这道保护时同一脚本会随机出现"渐变没测到"。
+
+### W06 执行记录（服务层为主，真 GUI 交叉）
+
+| 判据 | 证据 | 结论 |
+| --- | --- | --- |
+| 预览与导出跑同一份 op 列表、RGBA8 逐通道误差 0 | `lumicraft-service/tests/composition_pixels.rs` 5 条（含裁后坐标与取样窗口），`observation.rs::observation_never_changes_export_content` 6 条 | pass |
+| 入队后改图／撤销／切图不影响输出 | `matrix_e2e::v14_export_survives_draft_and_source_switch_during_run` | pass |
+| 替换源报源变化、不留成片 | 服务层 `export_reverifies_source_before_execution`；GUI 侧 W04「会话中删源 ⇒ `导出 #1 失败：io.open.not_found` 且无文件」 | pass |
+| 目标同名拒绝且旧文件不变 | `v18_existing_target_and_alias_are_never_overwritten`（哨兵字节不变） | pass |
+| 原片别名拒绝 | `v18b_source_alias_is_refused_at_acceptance`（接纳点 `target_is_source`）+ `v18` 发布阶段兜底 | pass |
+| 导出只使用接纳时的确认状态，不含活跃草稿 | `observation::cancelled_draft_leaves_no_archive_record`；GUI 侧 W03「保存失败仍能导出」与 W05「重开逐字节一致」 | pass |
+| 跨目标 imaging_id 相同、plan_id 不同 | `v16_cache_keys_cover_source_edit_and_target` | pass |
+
+W06 的"用已接纳的绘制前二进制 RGBA8 比较"这条只能在服务层做（GUI 里拿不到那份缓冲），
+所以这里明确写成**服务层证据 + GUI 交叉印证**，不冒充成 GUI 步骤。
