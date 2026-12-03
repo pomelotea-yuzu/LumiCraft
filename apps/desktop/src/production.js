@@ -1187,10 +1187,35 @@ document.getElementById("cancel").addEventListener("click", async () => {
   status(`取消 #${state.taskId}: ${result}`);
 });
 
+// 外部自动化按「窗口内容区原点 + 视口内中心」换算屏幕点；只报矩形，不报像素。
+function geometrySnapshot() {
+  const discs = [];
+  for (const face of document.querySelectorAll("[data-testid^='disc-face-']")) {
+    const rect = face.getBoundingClientRect();
+    discs.push({
+      id: face.dataset.testid.slice("disc-face-".length),
+      cx: rect.left + rect.width / 2,
+      cy: rect.top + rect.height / 2,
+      radius: rect.width / 2,
+    });
+  }
+  return {
+    screenX: window.screenX,
+    screenY: window.screenY,
+    dpr: window.devicePixelRatio,
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    discs,
+  };
+}
+
 document.getElementById("refresh").addEventListener("click", async () => {
   try {
     const diag = await invoke("prod_diagnostics");
-    diagEl.textContent = JSON.stringify(diag, null, 2);
+    const geometry = await invoke("prod_gui_geometry", {
+      geometry: geometrySnapshot(),
+    });
+    diagEl.textContent = JSON.stringify({ ...diag, geometry }, null, 2);
     clearError();
   } catch (error) {
     fail(error?.message || String(error));

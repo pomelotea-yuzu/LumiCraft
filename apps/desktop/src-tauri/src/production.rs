@@ -1204,6 +1204,40 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
     out
 }
 
+/// T20：GUI 自动化的落点几何。窗口内容区原点由 Rust 权威给出（AX 树不提供 frame），
+/// 页面元素矩形由前端测量；同一行落盘后，外部指针落点才能被独立换算与复核。
+#[tauri::command]
+pub fn prod_gui_geometry(
+    state: State<'_, ProdState>,
+    window: tauri::WebviewWindow,
+    geometry: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if geometry.to_string().len() > 4096 {
+        return Err("geometry_too_large".to_string());
+    }
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let origin = window
+        .inner_position()
+        .map(|p| p.to_logical::<f64>(scale))
+        .map_err(|e| e.to_string())?;
+    let size = window
+        .inner_size()
+        .map(|s| s.to_logical::<f64>(scale))
+        .map_err(|e| e.to_string())?;
+    let out = json!({
+        "event": "geometry",
+        "window": {
+            "x": origin.x, "y": origin.y,
+            "width": size.width, "height": size.height,
+            "scale": scale,
+        },
+        "dom": geometry,
+        "memoryScope": lumicraft_service::MEMORY_BOUNDARY,
+    });
+    append_line(&state.log_dir, "production.jsonl", &out.to_string())?;
+    Ok(out)
+}
+
 /// 6.3：前端只回传 ipc/draw 两个时间点和脱敏细节，不回传像素或路径。
 #[tauri::command]
 pub fn prod_record_frontend(

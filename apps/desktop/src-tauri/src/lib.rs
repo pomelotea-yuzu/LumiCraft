@@ -553,6 +553,7 @@ pub fn run() {
             production::prod_export,
             production::prod_cancel_export,
             production::prod_diagnostics,
+            production::prod_gui_geometry,
             production::prod_record_frontend,
             production::prod_gesture_begin,
             production::prod_gesture_begin_intent,
