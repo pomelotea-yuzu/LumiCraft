@@ -33,6 +33,8 @@ const leaveText = document.getElementById("leave-text");
 
 const state = {
   sourceId: null,
+  // 原片 sha256：导出与原生对话框用它当会话令牌，换图即变
+  sessionToken: null,
   sourceLabel: null,
   size: { width: 0, height: 0 },
   doc: { global: {}, crop: null, gradient: null },
@@ -790,6 +792,7 @@ async function pickAndOpen() {
     }
     const info = await invoke("prod_open", { path });
     state.sourceId = info.sourceId;
+    state.sessionToken = info.identity;
     state.size = { width: info.width, height: info.height };
     state.viewGeneration += 1;
     state.seq = 0;
@@ -843,16 +846,45 @@ document.getElementById("open").addEventListener("click", pickAndOpen);
 
 document.getElementById("export").addEventListener("click", async () => {
   try {
-    const session = state.sourceId;
-    // 导出的是已确认修订：活跃草稿不参与，UI 先提示一次
-    if (state.gesture) {
-      await commitGesture().catch(() => {});
-    }
-    if (session !== state.sourceId) throw new Error("会话已变，取消本次导出");
-    state.taskId = await invoke("prod_export", {
-      req: { outputName: `c04-${Date.now()}`, format: formatEl.value },
+    if (!state.sessionToken) throw new Error("service.session.none");
+    const session = state.sessionToken;
+    const confirmed = state.revision;
+    const jpeg = formatEl.value === "jpeg";
+    // 设计 §1／W06：导出不含活跃草稿。草稿留在原处，用户松手后仍能继续编辑，
+    // 成片内容是点击这一刻之前最后一次确认的修订——UI 必须把这点说明白。
+    const note = state.gesture
+      ? `存在未确认草稿：本次导出第 ${confirmed} 版的已确认编辑`
+      : `导出第 ${confirmed} 版的已确认编辑`;
+    const chosen = await invoke("plugin:dialog|save", {
+      options: {
+        title: "导出为",
+        defaultPath: `lumicraft-r${confirmed}.${jpeg ? "jpg" : "png"}`,
+        filters: [
+          {
+            name: jpeg ? "JPEG" : "PNG",
+            extensions: jpeg ? ["jpg", "jpeg"] : ["png"],
+          },
+        ],
+      },
     });
-    status(`导出任务 #${state.taskId} 已提交（内容＝已确认编辑）`);
+    if (!chosen) {
+      status("已取消导出：未写任何文件");
+      return;
+    }
+    // 迟到对话框不得替另一张照片接纳；Rust 侧在接纳点还会用同一令牌复核一次
+    if (session !== state.sessionToken) {
+      fail("会话已变：本次导出不为另一张照片接纳");
+      return;
+    }
+    state.taskId = await invoke("prod_export", {
+      req: {
+        outputName: `c04-${Date.now()}`,
+        format: formatEl.value,
+        session,
+        targetPath: chosen,
+      },
+    });
+    status(`${note} → ${chosen}（任务 #${state.taskId}）`);
     clearError();
   } catch (error) {
     fail(error?.message || String(error));

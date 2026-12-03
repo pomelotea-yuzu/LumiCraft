@@ -825,15 +825,25 @@ impl EditorService {
     ///
     /// 没有快照、传入的不是已提交值、目标格式不受支持或计划编译失败。
     pub fn submit_export(&self, spec: ExportSpec) -> Result<ExportStart, ServiceError> {
-        let snapshot = self.committed().ok_or(ServiceError::NotCommitted)?;
+        // 接纳点一次性取会话与确认快照：分两次从可变状态读，换图正好插在中间就会把 A 的
+        // 内容绑到 B 的重验路径上（设计 §1）。
+        let (session, snapshot) = {
+            let state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            (
+                session,
+                state.committed.clone().ok_or(ServiceError::NotCommitted)?,
+            )
+        };
         if spec.snapshot != snapshot {
             return Err(ServiceError::Stale("export_snapshot"));
         }
+        if same_file(&spec.target, &session.path) {
+            // "目标就是原片"要在接纳点拒掉：不覆盖式发布只挡"目标已存在"，
+            // 挡不住用户把另存为指回原片（W06）。
+            return Err(ServiceError::Fault("target_is_source"));
+        }
         let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
-        let session = {
-            let state = lock(&self.state)?;
-            Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?)
-        };
         let mut gate = lock(&self.export)?;
         match gate.submit(spec, session.source.clone(), session.path.clone()) {
             ExportStart::Accepted(mut task) => {
@@ -1367,6 +1377,30 @@ fn session_label(source: &SourceRef) -> String {
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ServiceError> {
     mutex.lock().map_err(|_| ServiceError::Fault("state_lock"))
+}
+
+/// 两个路径是否指向同一个文件。先比规范路径（挡符号链接别名），
+/// 再比设备号＋inode（挡硬链接别名）；任一方不存在即视为不同文件。
+#[must_use]
+fn same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) else {
+        return false;
+    };
+    ca == cb || same_inode(&ca, &cb)
+}
+
+#[cfg(unix)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    ma.dev() == mb.dev() && ma.ino() == mb.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 fn limits_from(config: &BudgetConfig) -> Limits {

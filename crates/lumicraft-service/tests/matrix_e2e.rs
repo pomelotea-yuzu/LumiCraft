@@ -374,13 +374,70 @@ fn v18_existing_target_and_alias_are_never_overwritten() {
         "原片被改动"
     );
 
+    // C04 2.3 起，指回原片的别名在接纳点就被拒（见 v18b），不再等到发布阶段才发现
     let alias = d.join("alias.png");
     std::os::unix::fs::symlink(&source, &alias).unwrap();
-    let task = export(&service, alias);
-    let error = service.run_export(task).unwrap_err();
-    assert!(is_target_exists(&error), "软链别名实际 {error}");
+    let accepted = service.submit_export(ExportSpec {
+        snapshot: service.committed().expect("已提交快照"),
+        format: OutputFormat::Png,
+        target: alias,
+    });
+    assert!(
+        matches!(accepted, Err(ServiceError::Fault("target_is_source"))),
+        "软链别名应在接纳点被拒: {accepted:?}"
+    );
     assert_eq!(std::fs::read(&source).unwrap(), png(20, 30, 40));
-    println!("V18 target_exists 两次，原片与已有成片字节不变");
+    println!("V18 同名目标在发布阶段拦住，原片别名在接纳点拦住，已有成片与原片字节不变");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// C04 2.3：另存为指回原片时，要在接纳点就拒掉，而不是渲染完再撞发布失败。
+#[test]
+fn v18b_source_alias_is_refused_at_acceptance() {
+    let d = dir("v18b");
+    let source = d.join("source.png");
+    std::fs::write(&source, png(20, 30, 40)).unwrap();
+    let service = EditorService::new();
+    service.open(&source).unwrap();
+    service.commit().unwrap();
+    let snapshot = service.committed().expect("已提交快照");
+    let submit = |target: PathBuf| {
+        service.submit_export(ExportSpec {
+            snapshot: snapshot.clone(),
+            format: OutputFormat::Png,
+            target,
+        })
+    };
+
+    let link = d.join("alias.png");
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+    let err = submit(link).expect_err("原片软链别名必须在接纳点被拒");
+    assert_eq!(
+        err.stable_code(),
+        "service.fault.target_is_source",
+        "实际 {err}"
+    );
+
+    let hard = d.join("hard.png");
+    std::fs::hard_link(&source, &hard).unwrap();
+    assert_eq!(
+        submit(hard).expect_err("硬链接别名同样要拒").stable_code(),
+        "service.fault.target_is_source",
+        "规范路径不同但同一个 inode，也要拒"
+    );
+
+    assert!(!service.export_busy(), "被拒的接纳不得占用导出槽位");
+    assert_eq!(
+        std::fs::read(&source).unwrap(),
+        png(20, 30, 40),
+        "拒绝路径上原片一个字节都不该动"
+    );
+
+    let ok = d.join("out.png");
+    let task = export(&service, ok.clone());
+    service.run_export(task).expect("正常目标仍应导出成功");
+    assert!(ok.exists());
+    println!("V18b 接纳点拒绝软链/硬链两种别名，槽位未占用");
     std::fs::remove_dir_all(&d).ok();
 }
 

@@ -112,6 +112,11 @@ pub struct ExportReq {
     pub output_name: String,
     /// "png" | "jpeg"
     pub format: String,
+    /// 打开文件对话框之前记下的会话身份（原片 sha256）。迟到对话框不得替另一张照片接纳。
+    pub session: String,
+    /// 原生"另存为"返回的绝对路径；为空时落进默认导出目录（供自动化复跑）。
+    #[serde(default)]
+    pub target_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -433,6 +438,42 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
     Ok(Response::new(encoded))
 }
 
+/// 导出目标的唯一解析入口：原生对话框给了绝对路径就用它，否则落进默认导出目录。
+/// 用户在对话框里改名会改掉扩展名，这里要求扩展名与所选格式一致，避免"选的是 PNG
+/// 却写出一个 `.jpg` 名字"的歧义文件。
+fn resolve_export_target(
+    req: &ExportReq,
+    format: OutputFormat,
+    default_dir: &Path,
+) -> Result<PathBuf, ServiceError> {
+    let chosen = req.target_path.as_deref().unwrap_or_default();
+    let target = if chosen.is_empty() {
+        default_dir.join(format!(
+            "{}.{}",
+            sanitize_name(&req.output_name),
+            format.extension()
+        ))
+    } else {
+        let path = PathBuf::from(chosen);
+        if !path.is_absolute() {
+            return Err(ServiceError::Fault("target_not_absolute"));
+        }
+        let suffix = path
+            .extension()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let accepted: &[&str] = match format {
+            OutputFormat::Png => &["png"],
+            OutputFormat::Jpeg => &["jpg", "jpeg"],
+        };
+        if !accepted.contains(&suffix.as_str()) {
+            return Err(ServiceError::Fault("target_format_mismatch"));
+        }
+        path
+    };
+    Ok(target)
+}
+
 /// 6.1：单张后台导出。成功发布前可由 6.2 的取消入口打断。
 #[tauri::command]
 pub fn prod_export(
@@ -440,6 +481,15 @@ pub fn prod_export(
     state: State<'_, ProdState>,
     req: ExportReq,
 ) -> Result<u64, String> {
+    // 会话令牌先对：迟到的文件对话框不能替另一张照片接纳（设计 §1、W06）。
+    let identity = state
+        .service
+        .open_info()
+        .map(|i| i.identity)
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    if req.session != identity {
+        return Err(state.fail(ServiceError::Stale("export_session")));
+    }
     let snapshot = state
         .service
         .committed()
@@ -449,11 +499,8 @@ pub fn prod_export(
         "jpeg" => OutputFormat::Jpeg,
         _ => return Err(state.fail(ServiceError::Fault("unsupported_format"))),
     };
-    let target = state.export_dir.join(format!(
-        "{}.{}",
-        sanitize_name(&req.output_name),
-        format.extension()
-    ));
+    let target =
+        resolve_export_target(&req, format, &state.export_dir).map_err(|e| state.fail(e))?;
     let task = match state
         .service
         .submit_export(ExportSpec {
@@ -933,6 +980,66 @@ mod tests {
         assert_eq!(
             leave_poll_json(&SaveState::Detached, false, true, Some(4))["status"],
             "free"
+        );
+    }
+
+    fn export_req(name: &str, path: Option<&str>, format: &str) -> ExportReq {
+        ExportReq {
+            output_name: name.to_string(),
+            format: format.to_string(),
+            session: "b".repeat(64),
+            target_path: path.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn export_target_must_be_absolute_and_match_the_chosen_format() {
+        let dir = PathBuf::from("/tmp/lumicraft-export");
+        // 没走原生对话框（自动化复跑路径）：落进默认导出目录
+        assert_eq!(
+            resolve_export_target(&export_req("shot-1", None, "png"), OutputFormat::Png, &dir)
+                .unwrap(),
+            dir.join("shot-1.png")
+        );
+        // 对话框给的绝对路径按原样使用（含中文名）
+        assert_eq!(
+            resolve_export_target(
+                &export_req("ignored", Some("/Users/me/Desktop/成片.png"), "png"),
+                OutputFormat::Png,
+                &dir,
+            )
+            .unwrap(),
+            PathBuf::from("/Users/me/Desktop/成片.png")
+        );
+        // 用户在对话框里改名改掉扩展名 ⇒ 拒；相对路径（无法定位到用户选的目录）⇒ 拒
+        assert_eq!(
+            resolve_export_target(
+                &export_req("x", Some("/tmp/a.jpg"), "png"),
+                OutputFormat::Png,
+                &dir
+            )
+            .unwrap_err()
+            .stable_code(),
+            "service.fault.target_format_mismatch"
+        );
+        assert_eq!(
+            resolve_export_target(
+                &export_req("x", Some("a.png"), "png"),
+                OutputFormat::Png,
+                &dir
+            )
+            .unwrap_err()
+            .stable_code(),
+            "service.fault.target_not_absolute"
+        );
+        // jpg 与 jpeg 都算 JPEG，不能因为浏览器风格的后缀名差异误拒
+        assert!(
+            resolve_export_target(
+                &export_req("x", Some("/tmp/a.jpeg"), "jpeg"),
+                OutputFormat::Jpeg,
+                &dir,
+            )
+            .is_ok()
         );
     }
 }
