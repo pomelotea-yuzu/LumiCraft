@@ -180,6 +180,8 @@ pub enum PlanStep {
     },
     /// 五个光调：共用入口 Y 求和后一次乘到 RGB。
     LightAdjustments(LightAdjustments),
+    /// 中灰反差：在光调之后按本步骤入口 `Y` 与 `.18` 的距离乘一次增益。
+    ContrastAdjustment(ContrastAdjustment),
     /// **显影后**的局部渐变曝光：按源坐标权重在线性工作 RGB 上乘 `2^(w×EV)`，alpha 不变。
     ///
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
@@ -199,6 +201,7 @@ impl PlanStep {
             Self::WorkingLinearGain { .. } => "working.linear_gain",
             Self::OrdinaryWhiteBalance { .. } => "working.white_balance",
             Self::LightAdjustments(_) => "working.light",
+            Self::ContrastAdjustment(_) => "working.contrast",
             Self::LocalGradientExposure { .. } => "working.local_gradient",
             Self::Crop => "compose.crop",
         }
@@ -395,6 +398,10 @@ impl ImagingSnapshot {
         if let Some(light) = light {
             steps.push(PlanStep::LightAdjustments(light));
         }
+        let contrast = self.contrast_adjustment();
+        if let Some(contrast) = contrast {
+            steps.push(PlanStep::ContrastAdjustment(contrast));
+        }
         if let Some(gradient) = &self.gradient
             && gradient.exposure_ev != 0.0
         {
@@ -441,6 +448,15 @@ impl ImagingSnapshot {
         };
         (!light.is_identity()).then_some(light)
     }
+
+    /// 中灰反差；零时返回 `None`。
+    #[must_use]
+    pub fn contrast_adjustment(&self) -> Option<ContrastAdjustment> {
+        let contrast = ContrastAdjustment {
+            contrast: self.param_tone("contrast"),
+        };
+        (!contrast.is_identity()).then_some(contrast)
+    }
 }
 
 /// 五个共用入口 `Y` 的光调。五项在同一遍里求和，因此编辑顺序不影响结果。
@@ -482,6 +498,28 @@ impl LightAdjustments {
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// 中灰反差（设计 §3）：`RGB × 2^(0.30p·clamp(log2(max(Y,1e−6)/.18),−2,+2)/2)`。
+///
+/// 正值使 `.18` 灰点下更暗、上更亮；灰点本身不动。步骤入口 `Y` 取自光调之后。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ContrastAdjustment {
+    pub contrast: f32,
+}
+
+impl ContrastAdjustment {
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.contrast == 0.0
+    }
+
+    /// 设计 §3 的指数；`y` 是本步骤**入口**的线性亮度。
+    #[must_use]
+    pub fn exponent_at(self, y: f32) -> f32 {
+        let anchor = (y.max(1e-6) / 0.18).log2().clamp(-2.0, 2.0);
+        0.30 * self.contrast * anchor / 2.0
+    }
 }
 
 /// 普通图白平衡的三通道增益（设计 §3）：`R×2^(0.24t+0.10m)`、`G×2^(−0.18m)`、
@@ -556,6 +594,12 @@ impl RenderPlan {
     #[must_use]
     pub fn light_adjustments(&self) -> Option<LightAdjustments> {
         self.snapshot.light_adjustments()
+    }
+
+    /// 计划里的中灰反差；零时为 `None`。
+    #[must_use]
+    pub fn contrast_adjustment(&self) -> Option<ContrastAdjustment> {
+        self.snapshot.contrast_adjustment()
     }
 
     /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。

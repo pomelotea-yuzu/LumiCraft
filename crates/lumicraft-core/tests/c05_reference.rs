@@ -108,6 +108,19 @@ fn is_light_only(params: &Value) -> bool {
         .all(|k| KEYS.contains(&k.as_str()))
 }
 
+fn is_contrast_case(params: &Value) -> bool {
+    const KEYS: [&str; 6] = [
+        "tone.brightness",
+        "tone.highlights",
+        "tone.shadows",
+        "tone.whites",
+        "tone.blacks",
+        "tone.contrast",
+    ];
+    let map = params.as_object().expect("params");
+    map.contains_key("tone.contrast") && map.keys().all(|k| KEYS.contains(&k.as_str()))
+}
+
 #[test]
 fn light_adjustments_match_the_frozen_reference_table() {
     let table = table();
@@ -164,6 +177,95 @@ fn light_adjustments_match_the_frozen_reference_table() {
         checked += 1;
     }
     assert!(checked >= 12, "光调用例太少: {checked}");
+}
+
+#[test]
+fn contrast_matches_the_frozen_reference_table() {
+    let table = table();
+    let cases = table["point_cases"].as_array().expect("cases");
+    let mut checked = 0;
+    for case in cases {
+        let params = &case["params"];
+        if !is_contrast_case(params) {
+            continue;
+        }
+        let id = case["id"].as_str().unwrap();
+        let window = case["window"].as_str().unwrap();
+        let input = window_rgb(&table, window);
+        let out = render(params, input);
+        let measurements = case["measurements"].as_object().expect("measurements");
+        if let Some(expected) = measurements.get("mean_rgb") {
+            let expected: Vec<f64> = expected
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
+            for c in 0..3 {
+                let got = f64::from(out[c]);
+                assert!(
+                    (got - expected[c]).abs() <= tol(expected[c]),
+                    "{id}[c{c}] {got} vs {} (tol {})",
+                    expected[c],
+                    tol(expected[c])
+                );
+            }
+        }
+        if let Some(expected) = measurements.get("delta_y") {
+            let expected = expected.as_f64().unwrap();
+            let got = y_of([out[0], out[1], out[2]])
+                - y_of([input[0] as f32, input[1] as f32, input[2] as f32]);
+            assert!(
+                (got - expected).abs() <= tol(expected),
+                "{id} ΔY {got} vs {expected}"
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked >= 8, "对比度用例太少: {checked}");
+}
+
+#[test]
+fn contrast_pivots_midgray_and_runs_after_light_with_independent_resets() {
+    let table = table();
+    let contrast = |p: f64| params(&[("tone.contrast", p)]);
+    let dy_at = |window: &str, params: &Value| {
+        let input = window_rgb(&table, window);
+        let out = render(params, input);
+        y_of([out[0], out[1], out[2]]) - y_of([input[0] as f32, input[1] as f32, input[2] as f32])
+    };
+
+    // 灰点两侧反向响应，±.5 均达 B06 的 .002 门槛
+    assert!(dy_at("gray_0090", &contrast(0.5)) <= -0.002);
+    assert!(dy_at("gray_0090", &contrast(-0.5)) >= 0.002);
+    assert!(dy_at("gray_0360", &contrast(0.5)) >= 0.002);
+    assert!(dy_at("gray_0360", &contrast(-0.5)) <= -0.002);
+    // `.18` 灰点不动
+    assert!(dy_at("gray_0180", &contrast(0.5)).abs() <= 3e-6);
+    assert!(dy_at("gray_0180", &contrast(-0.5)).abs() <= 3e-6);
+
+    // 计划次序：光调在前、反差在后；单项只产出一个步骤
+    let combo = params(&[("tone.brightness", 0.5), ("tone.contrast", 0.4)]);
+    let plan = RenderPlan::compile(&snapshot(&combo), RenderTarget::Full).unwrap();
+    assert_eq!(
+        plan.stages(),
+        vec!["io.normalize", "working.light", "working.contrast"]
+    );
+    let contrast_only = contrast(0.4);
+    let plan = RenderPlan::compile(&snapshot(&contrast_only), RenderTarget::Full).unwrap();
+    assert_eq!(plan.stages(), vec!["io.normalize", "working.contrast"]);
+
+    // 组合里归零一项＝只保留另一项的参考输出
+    let input = window_rgb(&table, "gray_0090");
+    let out_combo = render(&combo, input);
+    let out_contrast = render(&contrast_only, input);
+    let out_brightness = render(&params(&[("tone.brightness", 0.5)]), input);
+    let brightness_zero = params(&[("tone.brightness", 0.0), ("tone.contrast", 0.4)]);
+    let contrast_zero = params(&[("tone.brightness", 0.5), ("tone.contrast", 0.0)]);
+    assert_eq!(render(&brightness_zero, input), out_contrast);
+    assert_eq!(render(&contrast_zero, input), out_brightness);
+    assert_ne!(out_combo, out_contrast);
+    assert_ne!(out_combo, out_brightness);
 }
 
 fn params(pairs: &[(&str, f64)]) -> Value {
