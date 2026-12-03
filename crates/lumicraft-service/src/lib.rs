@@ -19,6 +19,7 @@ pub mod save;
 pub mod trace;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -167,6 +168,9 @@ pub struct EditorService {
     /// 保存队列＋后台写入线程（任务 1.3）。
     queue: Arc<SaveQueue>,
     writer: Mutex<Option<SaveWorker>>,
+    /// 用户已明确放弃待保存编辑：此后的离页请求一律放行，否则"放弃并继续"会被
+    /// 自己刚清空的队列重新拦下（设计 §1）。
+    leave_granted: AtomicBool,
 }
 
 impl EditorService {
@@ -191,6 +195,7 @@ impl EditorService {
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),
             writer: Mutex::new(None),
+            leave_granted: AtomicBool::new(false),
         }
     }
 
@@ -273,6 +278,8 @@ impl EditorService {
         let persisted = state_persisted(&note);
         state.archive_note = Some(note);
         drop(state);
+        // 新会话＝新的离页判定：上一张图的"明确放弃"不带过来。
+        self.leave_granted.store(false, Ordering::SeqCst);
         lock(&self.preview)?.reset();
         lock(&self.cache)?.clear();
         // 没接入存档的会话（诊断入口）不参与保存队列：既不排队也不显示待保存。
@@ -1103,6 +1110,18 @@ impl EditorService {
         self.queue.is_dirty(confirmed)
     }
 
+    /// 会话是否处于离页冻结中：新提交被拒，直到取消离页或明确放弃（W03）。
+    #[must_use]
+    pub fn leave_frozen(&self) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        state
+            .ledger
+            .as_ref()
+            .is_some_and(gesture::EditLedger::is_frozen)
+    }
+
     /// 重试最近一次失败的保存（"失败可重试"）。
     ///
     /// # Errors
@@ -1145,7 +1164,13 @@ impl EditorService {
             (had_edit, revision)
         };
         let (had_edit, revision) = frozen;
-        if !had_edit || self.queue.saved_revision().is_some_and(|s| s >= revision) {
+        // 已明确放弃过：待办已清空，再拦一次会把"放弃并继续"变成死循环。
+        // 未接入存档时没有"待保存"可等：拦住退出只会把用户困在一个无法落库的会话里。
+        if self.leave_granted.load(Ordering::SeqCst)
+            || !had_edit
+            || !self.queue.attached()
+            || self.queue.saved_revision().is_some_and(|s| s >= revision)
+        {
             return LeaveStatus::Free;
         }
         if self.queue.settle(LEAVE_WAIT_TIMEOUT) {
@@ -1209,6 +1234,7 @@ impl EditorService {
     ///
     /// 没有会话时返回 `service.session.none`。
     pub fn cancel_leave(&self) -> Result<(), ServiceError> {
+        self.leave_granted.store(false, Ordering::SeqCst);
         let mut state = lock(&self.state)?;
         state
             .ledger
@@ -1223,6 +1249,7 @@ impl EditorService {
     pub fn give_up_and_leave(&self) -> AbandonOutcome {
         let outcome = self.queue.abandon();
         let _ = self.queue.settle(LEAVE_WAIT_TIMEOUT);
+        self.leave_granted.store(true, Ordering::SeqCst);
         outcome
     }
 

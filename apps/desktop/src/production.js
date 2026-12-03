@@ -52,6 +52,10 @@ const state = {
   tool: "view",
   taskId: null,
   pendingPointer: null,
+  // 离页意图：none / switch / close。Rust 侧 CloseRequested 是关闭的权威判据，
+  // 这里只负责把"被拦下"呈现出来并驱动重试／放弃后的下一步。
+  exitIntent: "none",
+  leavePoll: null,
 };
 
 function fail(message) {
@@ -635,57 +639,142 @@ viewEl.addEventListener("change", async () => {
 });
 
 // ---- 换图／退出的离页确认 ----
+// 关闭的权威判定在 Rust（`CloseRequested`）：拦下时它会 emit `prod-leave` 并保持会话冻结，
+// 这里只呈现「等待／失败」并提供留下、重试、明确放弃三条出路。
+const LEAVE_POLL_MS = 250;
+const LEAVE_POLL_TICKS = 40;
+
 function openLeaveDialog(text) {
   leaveText.textContent = text;
+  document.getElementById("leave-giveup").textContent =
+    state.exitIntent === "close" ? "放弃并退出" : "放弃并继续";
   leaveEl.dataset.open = "1";
+}
+
+function stopLeavePoll() {
+  if (state.leavePoll) {
+    clearInterval(state.leavePoll);
+    state.leavePoll = null;
+  }
 }
 
 function closeLeaveDialog() {
   leaveEl.dataset.open = "0";
+  stopLeavePoll();
+  state.exitIntent = "none";
 }
 
-async function mayLeave() {
+function leaveCopy(verdict, action) {
+  return verdict.status === "blocked"
+    ? `第 ${verdict.revision} 版保存失败（${verdict.code}），可重试或放弃${action}`
+    : `第 ${verdict.revision} 版正在保存，需等它落定才能${action}`;
+}
+
+/** 拦下原因决定文案：写失败可以重试；待办已放弃清空后没有东西在写，只能重试或明确离开。 */
+function pollCopy(poll) {
+  const action = state.exitIntent === "close" ? "退出" : "换图";
+  return poll.save.state === "failed"
+    ? `第 ${poll.revision} 版保存失败（${poll.save.code}），可重试或放弃${action}`
+    : `第 ${poll.revision} 版尚未保存，可重试或放弃${action}`;
+}
+
+/** 被拦下后等它自己落定：退出就直接关窗，换图只提示"现在可以重选"。 */
+function startLeavePoll() {
+  if (state.leavePoll) return;
+  let ticks = 0;
+  state.leavePoll = setInterval(async () => {
+    let poll = null;
+    try {
+      poll = await invoke("prod_leave_poll");
+    } catch (error) {
+      stopLeavePoll();
+      fail(error?.message || String(error));
+      return;
+    }
+    setSave(poll.save);
+    if (poll.status === "free") {
+      const intent = state.exitIntent;
+      if (intent === "close") {
+        stopLeavePoll();
+        await invoke("prod_close_window").catch(() => {});
+      } else {
+        // 换图没继续走下去也要解冻，否则页面停在"不能编辑"的状态
+        await keepCurrentSession("已保存，可重新选择照片");
+      }
+      return;
+    }
+    // 写失败，或待办已被放弃清空（没有任何东西在写）：等不出结果，交回用户决定
+    if (poll.status === "blocked" || poll.save.state === "unsaved") {
+      stopLeavePoll();
+      openLeaveDialog(pollCopy(poll));
+      return;
+    }
+    if (++ticks >= LEAVE_POLL_TICKS) {
+      stopLeavePoll();
+      status("保存仍未落定：可留下继续等待，或明确放弃后离开");
+    }
+  }, LEAVE_POLL_MS);
+}
+
+async function mayLeave(intent) {
+  state.exitIntent = intent;
   const verdict = await invoke("prod_leave_request");
-  if (verdict.status === "free" || verdict.status === "no-session") return true;
-  openLeaveDialog(
-    verdict.status === "blocked"
-      ? `第 ${verdict.revision} 版保存失败（${verdict.code}），可重试或放弃`
-      : `第 ${verdict.revision} 版正在保存…`,
-  );
-  if (verdict.status === "waiting") {
-    // 给在途写入一个短暂的落定窗口，再问一次
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    const again = await invoke("prod_edit_status");
-    setSave(again.save);
-    if (!again.dirty) return true;
+  if (verdict.status === "free" || verdict.status === "no-session") {
+    closeLeaveDialog();
+    return true;
   }
+  openLeaveDialog(leaveCopy(verdict, intent === "close" ? "退出" : "换图"));
+  startLeavePoll();
   return false;
+}
+
+/** 拦下的事解决了，按原意图继续：退出就真关窗，换图就重新选文件。 */
+async function resumeLeaveIntent(intent) {
+  closeLeaveDialog();
+  if (intent === "close") {
+    await invoke("prod_close_window").catch((error) => fail(error?.message || String(error)));
+    return;
+  }
+  await pickAndOpen();
 }
 
 document.getElementById("leave-stay").addEventListener("click", async () => {
   closeLeaveDialog();
-  await invoke("prod_leave_cancel");
-  syncControlsFrom(state.doc);
+  await invoke("prod_leave_cancel").catch(() => {});
+  syncControlsFrom(current());
   await requestPreview();
 });
 
 document.getElementById("leave-retry").addEventListener("click", async () => {
+  const intent = state.exitIntent;
   try {
     setSave(await invoke("prod_save_retry"));
-    if (state.save === "saved") closeLeaveDialog();
+    if (state.save === "saved") await resumeLeaveIntent(intent);
   } catch (error) {
     fail(error?.message || String(error));
   }
 });
 
 document.getElementById("leave-giveup").addEventListener("click", async () => {
-  await invoke("prod_leave_give_up");
-  closeLeaveDialog();
+  const intent = state.exitIntent;
+  const outcome = await invoke("prod_leave_give_up");
+  status(
+    `已放弃 ${outcome.removed} 条未开始的保存${outcome.inFlight ? "（在途事务不回滚）" : ""}`,
+  );
+  await resumeLeaveIntent(intent);
 });
 
-document.getElementById("open").addEventListener("click", async () => {
+listen("prod-leave", (event) => {
+  const verdict = event.payload;
+  if (verdict.status === "free" || verdict.status === "no-session") return;
+  state.exitIntent = "close";
+  openLeaveDialog(leaveCopy(verdict, "退出"));
+  startLeavePoll();
+});
+
+async function pickAndOpen() {
   try {
-    if (!(await mayLeave())) {
+    if (!(await mayLeave("switch"))) {
       status("已留在当前照片：请先处理未保存的编辑");
       return;
     }
@@ -695,7 +784,10 @@ document.getElementById("open").addEventListener("click", async () => {
         filters: [{ name: "照片", extensions: ["png", "jpg", "jpeg", "nef", "tif", "tiff"] }],
       },
     });
-    if (!path) return;
+    if (!path) {
+      await keepCurrentSession("已取消选择，仍在使用原来的照片");
+      return;
+    }
     const info = await invoke("prod_open", { path });
     state.sourceId = info.sourceId;
     state.size = { width: info.width, height: info.height };
@@ -728,9 +820,26 @@ document.getElementById("open").addEventListener("click", async () => {
     clearError();
     await requestPreview();
   } catch (error) {
-    fail(error?.message || String(error));
+    fail(`${error?.message || error}：开图失败，仍在使用原来的照片`);
+    await keepCurrentSession();
   }
-});
+}
+
+/**
+ * 换图没走成（取消选择／开图失败）：解除离页冻结，原会话继续可编辑。
+ * 设计 §1 要求"换图目标不能打开时保留当前会话"，而离页请求已经把提交冻结了，
+ * 不解除的话界面会停在"既没换图也不能编辑"。
+ */
+async function keepCurrentSession(note) {
+  closeLeaveDialog();
+  await invoke("prod_leave_cancel").catch(() => {});
+  if (note) status(note);
+  if (!state.sourceId) return;
+  syncControlsFrom(current());
+  await requestPreview().catch(() => {});
+}
+
+document.getElementById("open").addEventListener("click", pickAndOpen);
 
 document.getElementById("export").addEventListener("click", async () => {
   try {
@@ -772,12 +881,8 @@ listen("prod-export", (event) => {
   else fail(`导出 #${d.taskId} 失败：${d.detail}`);
 });
 
-// 窗口关闭的权威处理在 2.3（Rust 侧窗口事件）；这里先把"有未保存编辑"这件事说出去。
-window.addEventListener("beforeunload", () => {
-  if (state.save === "unsaved" || state.save === "failed") {
-    invoke("prod_leave_request").catch(() => {});
-  }
-});
+// 窗口关闭的权威处理在 Rust 的 `CloseRequested`（apps/desktop/src-tauri/src/production.rs）。
+// 这里不再挂 `beforeunload`：它拦不住 Tauri 销毁窗口，反而会把会话留在冻结态。
 
 resizeSurfaces();
 window.addEventListener("resize", () => requestPreview());

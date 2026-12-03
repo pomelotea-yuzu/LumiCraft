@@ -20,7 +20,7 @@ use lumicraft_service::{
 use serde::Deserialize;
 use serde_json::json;
 use tauri::ipc::Response;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{append_line, sanitize_name};
 
@@ -644,10 +644,8 @@ pub fn prod_save_retry(state: State<'_, ProdState>) -> Result<serde_json::Value,
     ))
 }
 
-/// 换图／退出前询问能否离开（同时取消草稿并冻结提交）。
-#[tauri::command]
-pub fn prod_leave_request(state: State<'_, ProdState>) -> serde_json::Value {
-    match state.service.request_leave() {
+fn leave_json(status: &LeaveStatus) -> serde_json::Value {
+    match status {
         LeaveStatus::Free => json!({"status": "free"}),
         LeaveStatus::Waiting { revision } => json!({"status": "waiting", "revision": revision}),
         LeaveStatus::Blocked { revision, code } => {
@@ -655,6 +653,57 @@ pub fn prod_leave_request(state: State<'_, ProdState>) -> serde_json::Value {
         }
         LeaveStatus::NoSession => json!({"status": "no-session"}),
     }
+}
+
+/// 换图／退出前询问能否离开（同时取消草稿并冻结提交）。
+#[tauri::command]
+pub fn prod_leave_request(state: State<'_, ProdState>) -> serde_json::Value {
+    leave_json(&state.service.request_leave())
+}
+
+/// 离页轮询的返回形状：状态词表与 `leave_json` 一致，前端只按 `status` 分支。
+fn leave_poll_json(
+    save: &SaveState,
+    dirty: bool,
+    frozen: bool,
+    revision: Option<u64>,
+) -> serde_json::Value {
+    let status = if !dirty {
+        "free"
+    } else if matches!(save, SaveState::Failed { .. }) {
+        "blocked"
+    } else {
+        "waiting"
+    };
+    json!({
+        "status": status,
+        "save": save_state_json(save),
+        "dirty": dirty,
+        "frozen": frozen,
+        "revision": revision,
+    })
+}
+
+/// 离页被拦下之后的轮询：不再重复请求离页，只回当前落定情况与会话是否仍冻结。
+#[tauri::command]
+pub fn prod_leave_poll(state: State<'_, ProdState>) -> serde_json::Value {
+    leave_poll_json(
+        &state.service.save_state(),
+        state.service.has_unsaved_edits(),
+        state.service.leave_frozen(),
+        state.service.revision(),
+    )
+}
+
+/// 明确放弃／落定后由前端请求真正关窗。这条路径仍会过 `CloseRequested`，
+/// 但那时的离页判定已经是可放行，不会自锁。
+#[tauri::command]
+pub fn prod_close_window(app: AppHandle) -> Result<serde_json::Value, String> {
+    app.get_webview_window("main")
+        .ok_or_else(|| "service.fault.no_window".to_string())?
+        .close()
+        .map_err(|_| "service.fault.close_failed".to_string())?;
+    Ok(json!({"status": "closing"}))
 }
 
 /// 取消离页，恢复编辑。
@@ -669,6 +718,58 @@ pub fn prod_leave_cancel(state: State<'_, ProdState>) -> Result<serde_json::Valu
 pub fn prod_leave_give_up(state: State<'_, ProdState>) -> serde_json::Value {
     let outcome = state.service.give_up_and_leave();
     json!({"removed": outcome.removed, "inFlight": outcome.in_flight})
+}
+
+/// 离页结论 → 是否放行关窗。只有"可以直接走"才放行，其它一律留在当前页。
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAction {
+    Allow,
+    Prevent,
+}
+
+fn close_action(verdict: &LeaveStatus) -> CloseAction {
+    match verdict {
+        LeaveStatus::Free | LeaveStatus::NoSession => CloseAction::Allow,
+        LeaveStatus::Waiting { .. } | LeaveStatus::Blocked { .. } => CloseAction::Prevent,
+    }
+}
+
+/// 2.3：窗口关闭的**权威**拦截点。JS 的 `beforeunload` 只能提示、拦不住窗口销毁，
+/// 因此放行与否只在这里判：拦下时保持会话冻结并把三态推给前端（`prod-leave`），
+/// 放行时才收尾存档并释放工作区锁。判定与结论都落一行日志，供真 GUI 复核。
+pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let Some(state) = window.try_state::<ProdState>() else {
+        return;
+    };
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            let verdict = state.service.request_leave();
+            let payload = leave_json(&verdict);
+            let _ = append_line(
+                &state.log_dir,
+                "production.jsonl",
+                &json!({
+                    "event": "close-request",
+                    "status": payload["status"].as_str().unwrap_or_default(),
+                    "revision": payload["revision"].as_u64(),
+                    "code": payload["code"].as_str(),
+                })
+                .to_string(),
+            );
+            let _ = window.emit("prod-leave", payload);
+            if close_action(&verdict) == CloseAction::Allow {
+                // 放行前先把写入线程与存档收尾，锁不跟着窗口一起悬着。
+                let _ = state.service.close_archive();
+            } else {
+                api.prevent_close();
+            }
+        }
+        tauri::WindowEvent::Destroyed => {
+            // 未经 CloseRequested 的销毁路径（如退出进程）同样释放工作区锁；幂等。
+            let _ = state.service.close_archive();
+        }
+        _ => {}
+    }
 }
 
 /// 「前」对比：进入时取消草稿并禁编辑，退出不写修订。
@@ -777,5 +878,61 @@ mod tests {
         let decoded = lumicraft_service::frame::decode(&bytes).unwrap();
         assert!(decoded.meta.accepted);
         assert_eq!(decoded.meta.color_space, "srgb");
+    }
+
+    #[test]
+    fn only_a_settled_leave_verdict_allows_the_window_to_close() {
+        // 关闭拦截的判定表：等待与失败都必须把窗口留在当前页（W03）。
+        assert_eq!(close_action(&LeaveStatus::Free), CloseAction::Allow);
+        assert_eq!(close_action(&LeaveStatus::NoSession), CloseAction::Allow);
+        assert_eq!(
+            close_action(&LeaveStatus::Waiting { revision: 2 }),
+            CloseAction::Prevent
+        );
+        assert_eq!(
+            close_action(&LeaveStatus::Blocked {
+                revision: 2,
+                code: "service.archive.write",
+            }),
+            CloseAction::Prevent
+        );
+        // 前端按 status 字符串分支，这里改名等于改协议。
+        assert_eq!(
+            leave_json(&LeaveStatus::Waiting { revision: 3 })["status"],
+            "waiting"
+        );
+        assert_eq!(
+            leave_json(&LeaveStatus::Blocked {
+                revision: 3,
+                code: "service.archive.write",
+            })["code"],
+            "service.archive.write"
+        );
+    }
+
+    #[test]
+    fn leave_poll_never_reports_free_while_dirty() {
+        // 未落定 ⇒ 绝不能回 free，否则前端会在写入在途时关窗（旧回执放行）。
+        let failed = SaveState::Failed {
+            revision: 4,
+            code: "service.archive.write",
+        };
+        assert_eq!(
+            leave_poll_json(&failed, true, true, Some(4))["status"],
+            "blocked"
+        );
+        assert_eq!(
+            leave_poll_json(&SaveState::Saving { revision: 4 }, true, true, Some(4))["status"],
+            "waiting"
+        );
+        assert_eq!(
+            leave_poll_json(&SaveState::Saved { revision: 4 }, false, true, Some(4))["status"],
+            "free"
+        );
+        // 未接入存档：没有东西可等，直接可走
+        assert_eq!(
+            leave_poll_json(&SaveState::Detached, false, true, Some(4))["status"],
+            "free"
+        );
     }
 }

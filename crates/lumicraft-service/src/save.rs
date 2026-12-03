@@ -283,6 +283,12 @@ impl SaveQueue {
         }
     }
 
+    /// 是否已接入存档。未接入时没有任何东西可等，离页不该被自己的队列卡住。
+    #[must_use]
+    pub fn attached(&self) -> bool {
+        self.lock().binding.is_some()
+    }
+
     /// 是否还有未落定的编辑（离页判据）。
     #[must_use]
     pub fn is_dirty(&self, confirmed: Option<u64>) -> bool {

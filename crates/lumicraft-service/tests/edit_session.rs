@@ -491,6 +491,96 @@ fn write_failure_leaves_page_dirty_and_retry_recovers() {
 }
 
 #[test]
+fn abandoned_leave_stays_granted_until_the_user_stays() {
+    // 设计 §1：明确放弃＝移除未开写的待办后必须走得掉。若放弃后仍回 Blocked，
+    // 前端"放弃并退出"就会被自己的判定第二次拦下，用户关不掉窗口。
+    let dir = workdir("giveup-leave");
+    let db = data(&dir);
+    let shot = source(&dir, "a.png", [21, 22, 23, 255]);
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.5))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    assert_eq!(service.save_state(), SaveState::Saved { revision: 1 });
+    // 注入的触发器只挡 UPDATE：第 1 版先落库，第 2 版才谈得上"写失败"
+    service
+        .archive()
+        .unwrap()
+        .inject_write_failure(true)
+        .unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(2.5))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    let first = service.request_leave();
+    assert!(
+        matches!(first, LeaveStatus::Blocked { .. }),
+        "写失败时必须拦住退出: {first:?} / {:?}",
+        service.save_state()
+    );
+    let _ = service.give_up_and_leave();
+    assert_eq!(
+        service.request_leave(),
+        LeaveStatus::Free,
+        "放弃后不得再次拦住"
+    );
+    assert!(
+        service.leave_frozen(),
+        "放弃并不解除冻结：会话仍是只读离场态"
+    );
+    // 留下继续编辑 ⇒ 豁免收回，第 2 版仍未落库，不得放行离页
+    // （放弃把待办清空了，此时判定是"等待"而不是"失败"：两者都留在当前页）
+    service.cancel_leave().unwrap();
+    assert!(!service.leave_frozen());
+    service
+        .set_param("exposure.ev", ParamValue::F32(2.5))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    let again = service.request_leave();
+    assert!(
+        !matches!(again, LeaveStatus::Free | LeaveStatus::NoSession),
+        "取消离页后未落定的编辑仍须拦住退出: {again:?}"
+    );
+    service.close_archive().unwrap();
+    drop(service);
+    // 放弃只丢没写成的那一版：库里仍是完整的第 1 版，没被改成半截内容
+    let archive = Archive::open(&db).unwrap();
+    assert_eq!(
+        archive.stored_revision(&binding_for(&shot)).unwrap(),
+        Some(1),
+        "放弃不得改写已保存版本"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn detached_session_never_traps_the_user_on_leave() {
+    // 拿不到工作区锁（第二个进程）时只影响持久化：有未保存编辑也必须能直接退出。
+    let dir = workdir("detached-leave");
+    let shot = source(&dir, "a.png", [31, 32, 33, 255]);
+    let service = EditorService::new();
+    service.open(&shot).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.0))
+        .unwrap();
+    service.commit().unwrap();
+    assert_eq!(service.save_state(), SaveState::Detached);
+    assert_eq!(
+        service.request_leave(),
+        LeaveStatus::Free,
+        "没有存档可等，不该把用户困住"
+    );
+    assert!(service.leave_frozen(), "离页仍然冻结新提交");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn unattached_service_still_edits_and_exports_without_persisting() {
     // 没接存档（诊断入口）：编辑可用、状态是 Detached、不产生任何数据库文件
     let dir = workdir("detached");
