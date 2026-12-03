@@ -11,6 +11,7 @@ import {
   gradientUsable,
   gradientWeight,
   pointerToComposed,
+  previewTarget,
 } from "./region.js";
 
 const canvas = document.getElementById("view-canvas");
@@ -18,6 +19,7 @@ const ctx = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
 const overlay = document.getElementById("overlay");
 const octx = overlay.getContext("2d");
 const statusEl = document.getElementById("status");
+const archiveNoteEl = document.getElementById("archive-note");
 const errorEl = document.getElementById("error");
 const diagEl = document.getElementById("diag");
 const evEl = document.getElementById("ev");
@@ -146,7 +148,11 @@ function decodeFrame(buf) {
   if (meta.colorSpace !== "srgb") throw new Error("frame_color_space");
   if (!meta.width || !meta.height) throw new Error("frame_dimension");
   const need = meta.width * meta.height * 4;
-  if (meta.width > canvas.width || meta.height > canvas.height) throw new Error("frame_exceeds_canvas");
+  if (meta.width > canvas.width || meta.height > canvas.height) {
+    throw new Error(
+      `frame_exceeds_canvas 帧=${meta.width}×${meta.height} 画布=${canvas.width}×${canvas.height}`,
+    );
+  }
   if (buf.byteLength !== 4 + metaLen + need) throw new Error("frame_pixel_length");
   const rgba = new Uint8ClampedArray(buf, 4 + metaLen, need);
   return { meta, imageData: new ImageData(rgba, meta.width, meta.height) };
@@ -204,8 +210,9 @@ async function requestPreview() {
       mode: plan.mode,
       x: plan.origin.x,
       y: plan.origin.y,
-      width: plan.grid.width,
-      height: plan.grid.height,
+      // Fit／观察配方的目标尺寸是画布设备像素，不是源尺寸：把 grid 当目标送过去，
+      // 大图会按原始分辨率出帧，回来又被"帧比画布大"拒掉，画面永远空白（2026-12-03 真 GUI 复跑发现）。
+      ...previewTarget(plan.mode, plan.grid, vp),
     };
     const tSent = performance.now();
     try {
@@ -830,7 +837,10 @@ async function pickAndOpen() {
       incompatible: `存档不可用：${info.archive.reason}`,
       detached: "未接入存档",
     }[note];
-    status(`${state.sourceLabel} | ${noteText}`);
+    status(state.sourceLabel);
+    // 查档结论单独占一格：它原先写在 #status 上，下一帧状态行一来就被冲掉，
+    // 用户根本来不及看到"接回第几版"。
+    archiveNoteEl.textContent = noteText;
     setSave((await invoke("prod_edit_status")).save);
     clearError();
     await requestPreview();

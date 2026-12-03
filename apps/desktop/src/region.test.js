@@ -44,6 +44,7 @@ import {
   gradientUsable,
   gradientWeight,
   pointerToComposed,
+  previewTarget,
 } from "./region.js";
 
 const near = (value, expected, eps = 1e-9) => {
@@ -193,4 +194,18 @@ test("映射拒绝退化输入，不会悄悄给出 0 缩放", () => {
       backing: 0,
     }),
   );
+});
+
+// 预览目标尺寸：Fit 走画布设备像素，100% 才按源坐标取裁片。
+test("fit targets the canvas, not the source size", () => {
+  const vp = { width: 2560, height: 1194 };
+  const grid = { width: 5568, height: 3712 };
+  assert.deepEqual(previewTarget("fit", grid, vp), { width: 2560, height: 1194 });
+  assert.deepEqual(previewTarget("before", grid, vp), { width: 2560, height: 1194 });
+  assert.deepEqual(previewTarget("cropview", grid, vp), { width: 2560, height: 1194 });
+  // 100% 取的是那块 1:1 裁片，尺寸等于裁片而不是画布
+  const region = { width: 2560, height: 1194 };
+  assert.deepEqual(previewTarget("full100", region, vp), { width: 2560, height: 1194 });
+  const small = { width: 320, height: 192 };
+  assert.deepEqual(previewTarget("full100", small, vp), { width: 320, height: 192 });
 });

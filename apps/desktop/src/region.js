@@ -140,3 +140,15 @@ export function gradientWeight(start, end, point) {
   const t = ((point.x - start.x) * dx + (point.y - start.y) * dy) / denom;
   return Math.max(0, Math.min(1, t));
 }
+
+/**
+ * 预览请求的目标尺寸：Fit／「前」／整图工具视图渲染到**画布设备像素**，
+ * 只有 100% 按源坐标取那块裁片。把 grid（源尺寸）当目标送过去，大图会按原始
+ * 分辨率出帧、回来被"帧比画布大"拒掉，画面永远空白（2026-12-03 真 GUI 复跑发现）。
+ */
+export function previewTarget(mode, grid, viewport) {
+  if (mode === "full100") {
+    return { width: grid.width, height: grid.height };
+  }
+  return { width: viewport.width, height: viewport.height };
+}
