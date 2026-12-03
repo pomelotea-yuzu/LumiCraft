@@ -757,6 +757,16 @@ def _mdls(path: Path, keys):
     return info
 
 
+def _exif_orientation(path: Path):
+    try:
+        from PIL import Image  # noqa: PLC0415
+
+        with Image.open(path) as im:
+            return im.getexif().get(274)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def write_sample_register() -> None:
     root = ROOT
     dest = root / "artifacts/c05-verification/00-sample-register.txt"
@@ -764,16 +774,18 @@ def write_sample_register() -> None:
     today = datetime.date.today().isoformat()
     rows = [
         "# C05 真实样片本机登记（不入库）",
-        f"# 登记日期 {today}；许可依据沿用 C03 登记（用户本人拍摄）；DSC_0055 的许可与题材待用户确认",
+        f"# 登记日期 {today}；许可依据：用户本人拍摄并于 2026-12-03 提供到 datasets/（原图未修）",
         "# 用途：普通图＝室内人像（性能 12MP+）；RAW＝三轴/裁剪/局部与逆光专项",
     ]
     entries = [
-        ("raw_operational", "datasets/raw-samples/_DSC6640.NEF",
-         "RAW：白色 AIRWAYS 墙 + 深色赛车（高反差亮背景，非严格逆光）；本轮 RAW 操作样片"),
-        ("raw_alt", "datasets/raw-samples/_DSC3505.NEF", "RAW：猫与草地"),
-        ("raw_candidate_iCloud", "Library/Mobile Documents/com~apple~CloudDocs/祖木子上桂樱花车站.NEF", "RAW：樱花车站"),
-        ("portrait_candidate", "Pictures/精选/DSC_0055.JPG",
-         "普通图：人物肖像（0.5s f/5 ISO200）；室内与许可待用户确认"),
+        ("raw_operational", "datasets/raw-samples/_DSC3073.NEF",
+         "RAW：尼康 F2 在笔记本亮屏前的逆光静物（1/400s f/2 ISO2000，方向 1）；用户 2026-12-03 提供的原图"),
+        ("portrait_operational", "datasets/proto-photos/DSC_0055.JPG",
+         "普通图：室内人像（0.5s f/5 ISO200，EXIF 方向 6，显示 3712×5568）；用户 2026-12-03 提供的原图"),
+        ("portrait_raw_twin", "datasets/raw-samples/DSC_0055.NEF", "室内人像的 RAW 孪生（方向 6）"),
+        ("raw_jpeg_twin", "datasets/proto-photos/_DSC3073.JPG", "逆光静物的 JPEG 孪生（方向 1）"),
+        ("archive_ordinary_source", "artifacts/c05-fixtures/c05_alpha_canonical_o6.png",
+         "T02/T31 旧档普通图源：方向 6 + 半透明锚点（合成夹具）"),
     ]
     for tag, rel, note in entries:
         path = root / rel if not rel.startswith("Library/") and not rel.startswith("Pictures/") else Path.home() / rel
@@ -785,9 +797,10 @@ def write_sample_register() -> None:
         model = _mdls(path, ["kMDItemAcquisitionModel"]).get("kMDItemAcquisitionModel", "unknown")
         rows.append(
             f"{tag}\t{digest}\t{path}\t{sips.get('pixelWidth')}x{sips.get('pixelHeight')}"
-            f"\torientation={sips.get('orientation')}\tmodel={model}\t{note}"
+            f"\texif_orientation={_exif_orientation(path)}"
+            f"\tmodel={model}\t{note}"
         )
-    rows.append("backlit_raw\tBLOCKED\t待用户提供真实逆光 RAW（≥12MP，可容 1600×1000 的 100% 裁片）")
+    rows.append("legacy_raw\tAVAILABLE\tdatasets/raw-samples/_DSC3505.NEF、_DSC6640.NEF（C03 登记，可作历史复跑）")
     dest.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
