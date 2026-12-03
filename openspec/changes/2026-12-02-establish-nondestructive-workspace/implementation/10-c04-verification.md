@@ -122,7 +122,7 @@ C03 记录的本机夹具工具链是 **Pillow 13.0.0（自带 Little CMS 2.19�
 | W01 | **pass（AX 自动化真 GUI + 截图）** | 见下方「W01 执行记录」。日志 `gui-automation/w01-run15.log`、步骤 jsonl `gui/w01-gui-autotest.jsonl`、截图 `gui/W01-*.png`、成片 `gui/{tag}-pass1/pass2/global-only/crop-only.png`。 |
 | W02 | **pass（AX 自动化真 GUI，10/10 步）** | 见「W02 执行记录」。`gui-automation/w02-run4.log`、`gui/w02-gui-autotest.jsonl`、`gui/W02-during-compare.png`。 |
 | W03 | **pass（AX 自动化真 GUI，13/13 步）** | 见「W03 执行记录」。`gui-automation/w03-run4.log`、`gui/w03-gui-autotest.jsonl`。故障由 `LUMICRAFT_VERIFY_FAULT=archive-write` 注入。 |
-| W04 | untested | — |
+| W04 | **pass（AX 自动化真 GUI，9/9 步）** | 见「W04 执行记录」。`gui-automation/w04-run2.log`、`gui/w04-gui-autotest.jsonl`。 |
 | W05 | untested | — |
 | W06 | untested | — |
 | W07 | untested | — |
@@ -196,3 +196,18 @@ Apple M5 Pro；辅助功能与屏幕录制均已授权。样片：`artifacts/c03
 | 明确放弃后真退出 | 进程 `exit=0` | pass |
 | 放弃不改写已保存版本 | 重开显示 `已接回第 1 版编辑`、`已保存 r1`——没落库的第 2 版没有把存档改成半截 | pass |
 
+
+### W04 执行记录（Release 真 GUI，9/9 步通过）
+
+| 判据 | 实测 | 结论 |
+| --- | --- | --- |
+| 切图 A→B→A 状态隔离 | A 存 `ev=1.25 r1`；打开 B 是全新基线 `ev=0.0 r0`；回到 A 仍是 `ev=1.25 r1` | pass |
+| 同路径换内容（**同字节数 + 同 mtime**） | 用纯色重编码再插 `tEXt` 补齐到与原片完全相同的字节数，`os.utime` 抹回原时间戳 → 提示 `原片已变化：未按旧记录加载`，且不套用旧编辑（`ev=0.0`） | pass |
+| 原字节放回可读回原编辑 | `已接回第 1 版编辑`，`ev=1.25` | pass |
+| 源被删除时明确报告 | 会话进行中删掉原片 → 导出前重验拦住：`导出 #1 失败：io.open.not_found`，且**没有**留下成片文件 | pass |
+| 未知 schema 可区分 | 用 `sqlite3` 直接把 `document_schema` 改成 99（不经应用）→ 提示 `存档不可用：archive.document_schema`，不静默降级成默认文档 | pass |
+| 坏记录不被覆盖 | 上一条之后继续编辑并保存 → 库里 `COUNT(*)` 仍是 `1 → 1`，没有被半截新记录替换 | pass |
+
+口径说明：`源删除` 不能用"重开一个不存在的路径"来测——原生文件面板根本选不出不存在的文件，
+请求到不了应用。这里改走"会话进行中删源 ⇒ 导出前重验"这条真会读盘的路径，
+而"打开不存在路径"本身由服务层 `unreadable_path_is_an_open_failure_not_a_missing_archive` 取证。
