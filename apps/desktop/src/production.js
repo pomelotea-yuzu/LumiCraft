@@ -147,7 +147,9 @@ function setSave(save) {
     saved: `已保存 r${save.revision ?? "-"}`,
     unsaved: `未保存 r${save.revision ?? "-"}`,
     saving: `保存中 r${save.revision ?? "-"}`,
-    failed: `保存失败${save.code ? ` · ${save.code}` : ""}`,
+    // 失败也要带版本号：用户需要知道"哪一版没写进去"，
+    // 否则与「未保存 rN」对不上，重试按钮的目标也不明确。
+    failed: `保存失败 r${save.revision ?? "-"}${save.code ? ` · ${save.code}` : ""}`,
   }[save.state];
   saveChip.textContent = label ?? save.state;
   if (savePending(save.state)) watchSave();
