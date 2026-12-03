@@ -178,6 +178,8 @@ pub enum PlanStep {
         temperature_offset: f32,
         tint_offset: f32,
     },
+    /// 五个光调：共用入口 Y 求和后一次乘到 RGB。
+    LightAdjustments(LightAdjustments),
     /// **显影后**的局部渐变曝光：按源坐标权重在线性工作 RGB 上乘 `2^(w×EV)`，alpha 不变。
     ///
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
@@ -196,6 +198,7 @@ impl PlanStep {
             Self::DevelopRaw { .. } => "raw.develop",
             Self::WorkingLinearGain { .. } => "working.linear_gain",
             Self::OrdinaryWhiteBalance { .. } => "working.white_balance",
+            Self::LightAdjustments(_) => "working.light",
             Self::LocalGradientExposure { .. } => "working.local_gradient",
             Self::Crop => "compose.crop",
         }
@@ -388,6 +391,10 @@ impl ImagingSnapshot {
                 tint_offset: upstream.tint,
             }),
         }
+        let light = self.light_adjustments();
+        if let Some(light) = light {
+            steps.push(PlanStep::LightAdjustments(light));
+        }
         if let Some(gradient) = &self.gradient
             && gradient.exposure_ev != 0.0
         {
@@ -416,6 +423,65 @@ impl ImagingSnapshot {
         self.params
             .f32(&crate::ParamKey::new(crate::Domain::Color, name))
     }
+
+    fn param_tone(&self, name: &str) -> f32 {
+        self.params
+            .f32(&crate::ParamKey::new(crate::Domain::Tone, name))
+    }
+
+    /// 五项光调；全零时返回 `None`。
+    #[must_use]
+    pub fn light_adjustments(&self) -> Option<LightAdjustments> {
+        let light = LightAdjustments {
+            brightness: self.param_tone("brightness"),
+            highlights: self.param_tone("highlights"),
+            shadows: self.param_tone("shadows"),
+            whites: self.param_tone("whites"),
+            blacks: self.param_tone("blacks"),
+        };
+        (!light.is_identity()).then_some(light)
+    }
+}
+
+/// 五个共用入口 `Y` 的光调。五项在同一遍里求和，因此编辑顺序不影响结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LightAdjustments {
+    pub brightness: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+}
+
+impl LightAdjustments {
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.brightness == 0.0
+            && self.highlights == 0.0
+            && self.shadows == 0.0
+            && self.whites == 0.0
+            && self.blacks == 0.0
+    }
+
+    /// 设计 §3 的权重之和乘满幅增益档位；`y` 是本步骤**入口**的线性亮度。
+    #[must_use]
+    pub fn exponent_at(self, y: f32) -> f32 {
+        let brightness = smoothstep(0.015, 0.10, y) * (1.0 - smoothstep(0.40, 0.90, y));
+        let highlights = smoothstep(0.45, 0.80, y);
+        let shadows = 1.0 - smoothstep(0.08, 0.35, y);
+        let whites = smoothstep(0.78, 0.97, y);
+        let blacks = 1.0 - smoothstep(0.015, 0.09, y);
+        0.40 * self.brightness * brightness
+            + 0.50 * self.highlights * highlights
+            + 0.55 * self.shadows * shadows
+            + 0.42 * self.whites * whites
+            + 0.45 * self.blacks * blacks
+    }
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// 普通图白平衡的三通道增益（设计 §3）：`R×2^(0.24t+0.10m)`、`G×2^(−0.18m)`、
@@ -484,6 +550,12 @@ impl RenderPlan {
     #[must_use]
     pub fn develop_inputs(&self) -> DevelopInputs {
         self.snapshot.develop_inputs()
+    }
+
+    /// 计划里的五光调；全零时为 `None`。
+    #[must_use]
+    pub fn light_adjustments(&self) -> Option<LightAdjustments> {
+        self.snapshot.light_adjustments()
     }
 
     /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。

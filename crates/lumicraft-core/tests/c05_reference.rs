@@ -1,0 +1,273 @@
+//! T08：五个光调按 T01 冻结参考表逐项核对（线性工作值，双精度期望）。
+//!
+//! 只跑参数集合为五光调的用例；反差/浓淡/质感由后续任务扩到同一入口。
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::float_arithmetic,
+    clippy::similar_names
+)]
+
+use std::path::PathBuf;
+
+use lumicraft_core::{
+    Domain, ImageVersions, ImagingSnapshot, ParamKey, ParamSet, ParamValue, RenderPlan,
+    RenderTarget, SourceIdentity, SourceKind, WorkingImage, execute_plan,
+};
+use serde_json::Value;
+
+fn table() -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/expected/c05_reference_table.json");
+    serde_json::from_str(&std::fs::read_to_string(path).expect("read table")).expect("parse table")
+}
+
+fn key_of(key: &str) -> ParamKey {
+    let (domain, name) = key.split_once('.').expect("domain.name");
+    let domain = match domain {
+        "exposure" => Domain::Exposure,
+        "color" => Domain::Color,
+        "tone" => Domain::Tone,
+        "detail" => Domain::Detail,
+        other => panic!("unknown domain {other}"),
+    };
+    ParamKey::new(domain, name)
+}
+
+fn snapshot(params: &Value) -> ImagingSnapshot {
+    let mut set = ParamSet::new();
+    for (key, value) in params.as_object().expect("params object") {
+        set.insert(
+            &key_of(key),
+            ParamValue::F32(value.as_f64().expect("f32") as f32),
+            SourceKind::Ordinary,
+        )
+        .expect("param admitted");
+    }
+    ImagingSnapshot {
+        source: SourceIdentity::new("a".repeat(64)),
+        source_kind: SourceKind::Ordinary,
+        params: set,
+        crop: None,
+        gradient: None,
+        versions: ImageVersions {
+            engine: "0.2.0".into(),
+            source_interpretation: "1".into(),
+            raw_mapping: None,
+            codec_policy: "2".into(),
+        },
+        revision: 1,
+    }
+}
+
+fn render(params: &Value, rgb: [f64; 3]) -> [f32; 4] {
+    let image = WorkingImage::from_samples(
+        1,
+        1,
+        4,
+        vec![rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, 1.0],
+    )
+    .expect("1x1");
+    let plan = RenderPlan::compile(&snapshot(params), RenderTarget::Full).expect("compile");
+    let out = execute_plan(&plan, &image, u64::MAX).expect("execute");
+    out.pixel(0, 0).expect("pixel")
+}
+
+fn y_of(rgb: [f32; 3]) -> f64 {
+    0.2126 * f64::from(rgb[0]) + 0.7152 * f64::from(rgb[1]) + 0.0722 * f64::from(rgb[2])
+}
+
+fn window_rgb(table: &Value, window: &str) -> [f64; 3] {
+    let arr = table["windows"][window]["input_rgb"]
+        .as_array()
+        .expect("window input");
+    [
+        arr[0].as_f64().unwrap(),
+        arr[1].as_f64().unwrap(),
+        arr[2].as_f64().unwrap(),
+    ]
+}
+
+fn tol(expected: f64) -> f64 {
+    3e-6 * expected.abs().max(1.0)
+}
+
+fn is_light_only(params: &Value) -> bool {
+    const KEYS: [&str; 5] = [
+        "tone.brightness",
+        "tone.highlights",
+        "tone.shadows",
+        "tone.whites",
+        "tone.blacks",
+    ];
+    params
+        .as_object()
+        .expect("params")
+        .keys()
+        .all(|k| KEYS.contains(&k.as_str()))
+}
+
+#[test]
+fn light_adjustments_match_the_frozen_reference_table() {
+    let table = table();
+    let cases = table["point_cases"].as_array().expect("cases");
+    let mut checked = 0;
+    for case in cases {
+        let params = &case["params"];
+        if !is_light_only(params) {
+            continue;
+        }
+        let id = case["id"].as_str().unwrap();
+        let window = case["window"].as_str().unwrap();
+        let input = window_rgb(&table, window);
+        let out = render(params, input);
+        let measurements = case["measurements"].as_object().expect("measurements");
+        if let Some(expected) = measurements.get("mean_rgb") {
+            let expected: Vec<f64> = expected
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
+            for c in 0..3 {
+                let got = f64::from(out[c]);
+                assert!(
+                    (got - expected[c]).abs() <= tol(expected[c]),
+                    "{id}[c{c}] {got} vs {} (tol {})",
+                    expected[c],
+                    tol(expected[c])
+                );
+            }
+        }
+        if let Some(expected) = measurements.get("delta_y") {
+            let expected = expected.as_f64().unwrap();
+            let got = y_of([out[0], out[1], out[2]])
+                - y_of([input[0] as f32, input[1] as f32, input[2] as f32]);
+            assert!(
+                (got - expected).abs() <= tol(expected),
+                "{id} ΔY {got} vs {expected}"
+            );
+        }
+        for guard in case["guards"].as_array().into_iter().flatten() {
+            let gw = guard["window"].as_str().unwrap();
+            let expected = guard["expected"].as_f64().unwrap();
+            let g_in = window_rgb(&table, gw);
+            let g_out = render(params, g_in);
+            let got = y_of([g_out[0], g_out[1], g_out[2]])
+                - y_of([g_in[0] as f32, g_in[1] as f32, g_in[2] as f32]);
+            assert!(
+                (got - expected).abs() <= tol(expected),
+                "{id}/guard {gw} ΔY {got} vs {expected}"
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked >= 12, "光调用例太少: {checked}");
+}
+
+fn params(pairs: &[(&str, f64)]) -> Value {
+    let mut map = serde_json::Map::new();
+    for (key, value) in pairs {
+        map.insert((*key).to_string(), Value::from(*value));
+    }
+    Value::Object(map)
+}
+
+#[test]
+fn light_ops_at_full_extent_keep_guard_patches_and_neutral_resets() {
+    let table = table();
+    let cases = [
+        ("tone.brightness", "gray_0180", "gray_0950"),
+        ("tone.highlights", "gray_0650", "gray_0120"),
+        ("tone.shadows", "gray_0120", "gray_0650"),
+        ("tone.whites", "gray_0950", "gray_0650"),
+        ("tone.blacks", "gray_0035", "gray_0120"),
+    ];
+    for (key, target, guard) in cases {
+        let input = window_rgb(&table, target);
+        let plus_half = render(&params(&[(key, 0.5)]), input);
+        let minus_half = render(&params(&[(key, -0.5)]), input);
+        let plus_full = render(&params(&[(key, 1.0)]), input);
+        let minus_full = render(&params(&[(key, -1.0)]), input);
+        let dy = |out: [f32; 4]| {
+            y_of([out[0], out[1], out[2]])
+                - y_of([input[0] as f32, input[1] as f32, input[2] as f32])
+        };
+        assert!(dy(plus_full) > 0.0, "{key} +1 必须提亮目标");
+        assert!(dy(minus_full) < 0.0, "{key} -1 必须压暗目标");
+        assert!(
+            dy(plus_full).abs() > dy(plus_half).abs(),
+            "{key} 满幅响应必须大于 ±.5"
+        );
+        assert!(
+            dy(minus_full).abs() > dy(minus_half).abs(),
+            "{key} 负满幅响应必须大于 ∓.5"
+        );
+        let guard_in = window_rgb(&table, guard);
+        let guard_out = render(&params(&[(key, 1.0)]), guard_in);
+        let guard_dy = y_of([guard_out[0], guard_out[1], guard_out[2]])
+            - y_of([guard_in[0] as f32, guard_in[1] as f32, guard_in[2] as f32]);
+        assert!(guard_dy.abs() <= 3e-6, "{key} 守卫 {guard} 动了 {guard_dy}");
+    }
+
+    // 五个全零＝基线：逐字节等于输入，不插任何点算子
+    let neutral = [
+        ("tone.brightness", 0.0),
+        ("tone.highlights", 0.0),
+        ("tone.shadows", 0.0),
+        ("tone.whites", 0.0),
+        ("tone.blacks", 0.0),
+    ];
+    let input = window_rgb(&table, "gray_0180");
+    let out = render(&params(&neutral), input);
+    assert_eq!(
+        [out[0], out[1], out[2]],
+        [input[0] as f32, input[1] as f32, input[2] as f32]
+    );
+}
+
+#[test]
+fn light_combo_reset_equals_rest_only_and_brightness_differs_from_ev() {
+    let table = table();
+    let input = window_rgb(&table, "gray_0180");
+    let all = params(&[
+        ("tone.brightness", 0.5),
+        ("tone.highlights", 0.3),
+        ("tone.shadows", -0.2),
+        ("tone.whites", 0.4),
+        ("tone.blacks", 0.1),
+    ]);
+    let without_brightness = params(&[
+        ("tone.highlights", 0.3),
+        ("tone.shadows", -0.2),
+        ("tone.whites", 0.4),
+        ("tone.blacks", 0.1),
+    ]);
+    let brightness_zero = params(&[
+        ("tone.brightness", 0.0),
+        ("tone.highlights", 0.3),
+        ("tone.shadows", -0.2),
+        ("tone.whites", 0.4),
+        ("tone.blacks", 0.1),
+    ]);
+    let out_all = render(&all, input);
+    let out_rest = render(&without_brightness, input);
+    let out_reset = render(&brightness_zero, input);
+    assert_eq!(out_reset, out_rest, "归零只撤该轴，其它轴保持");
+    assert_ne!(out_all, out_rest);
+
+    // 亮度不是 EV：亮度不改最亮端的权重带，EV 对全通道等比缩放
+    let input_hi = window_rgb(&table, "gray_0950");
+    let bright = render(&params(&[("tone.brightness", 1.0)]), input_hi);
+    assert_eq!(
+        [bright[0], bright[1], bright[2]],
+        [input_hi[0] as f32, input_hi[1] as f32, input_hi[2] as f32],
+        "亮度在 .95 的权重为零"
+    );
+    // EV 在上游工作图入口生效：同一输入乘 2^1 后必然比亮度的零响应更亮
+    assert!(
+        input_hi[0] as f32 * 2.0 > bright[0],
+        "EV +1 必须在最亮端等比放大"
+    );
+}

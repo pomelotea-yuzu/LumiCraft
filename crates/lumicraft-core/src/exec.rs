@@ -11,8 +11,42 @@
 
 use crate::document::{CropRect, LinearGradient};
 use crate::grid::PixelRegion;
+use crate::plan::LightAdjustments;
 use crate::plan::{RenderPlan, RenderTarget};
 use crate::work::{SAMPLES_PER_PIXEL, WorkingImage};
+
+/// 逐源像素的全局点算子：白平衡 → 五光调 → （后续 T09/T10 再扩）。
+#[derive(Debug, Clone, Copy, Default)]
+struct PointOps {
+    white_balance: Option<[f32; 3]>,
+    light: Option<LightAdjustments>,
+}
+
+impl PointOps {
+    fn from_plan(plan: &crate::plan::RenderPlan) -> Option<Self> {
+        let white_balance = plan.ordinary_white_balance_gains();
+        let light = plan.light_adjustments();
+        (white_balance.is_some() || light.is_some()).then_some(Self {
+            white_balance,
+            light,
+        })
+    }
+
+    fn apply(&self, rgb: &mut [f32; 3]) {
+        if let Some(wb) = self.white_balance {
+            rgb[0] *= wb[0];
+            rgb[1] *= wb[1];
+            rgb[2] *= wb[2];
+        }
+        if let Some(light) = self.light {
+            let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            let gain = 2.0f32.powf(light.exponent_at(y));
+            rgb[0] *= gain;
+            rgb[1] *= gain;
+            rgb[2] *= gain;
+        }
+    }
+}
 
 /// 构图配方：裁剪成片网格 + 显影后的局部渐变。
 ///
@@ -146,7 +180,7 @@ pub fn execute_plan(
         &Composition::of(plan),
         &plan.target,
         max_pixels,
-        plan.ordinary_white_balance_gains(),
+        PointOps::from_plan(plan),
     )
 }
 
@@ -170,13 +204,13 @@ fn execute_composed_with_gain(
     composition: &Composition,
     target: &RenderTarget,
     max_pixels: u64,
-    white_balance: Option<[f32; 3]>,
+    point: Option<PointOps>,
 ) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
     // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
     let frame = composed_frame(composition.crop, bounds)?;
     // 无裁剪、无渐变且无校色时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
-    if composition.is_identity() && white_balance.is_none() {
+    if composition.is_identity() && point.is_none() {
         match target {
             RenderTarget::Full => {
                 require_budget(bounds, max_pixels)?;
@@ -201,7 +235,7 @@ fn execute_composed_with_gain(
     match target {
         RenderTarget::Full => {
             require_budget((frame.width, frame.height), max_pixels)?;
-            take_window(input, frame, composition.gradient, white_balance)
+            take_window(input, frame, composition.gradient, point)
         }
         RenderTarget::Region(region) => {
             // 区域按**裁后**网格校验，再平移回源网格
@@ -213,17 +247,17 @@ fn execute_composed_with_gain(
                 height: region.height,
             };
             require_budget((region.width, region.height), max_pixels)?;
-            take_window(input, in_source, composition.gradient, white_balance)
+            take_window(input, in_source, composition.gradient, point)
         }
         RenderTarget::Fit { width, height } => {
             let base = (frame.width, frame.height);
             let out = fit_extent(base, *width, *height);
             if out == base {
                 require_budget(base, max_pixels)?;
-                return take_window(input, frame, composition.gradient, white_balance);
+                return take_window(input, frame, composition.gradient, point);
             }
             require_budget(out, max_pixels)?;
-            scale_window(input, frame, out, composition.gradient, white_balance)
+            scale_window(input, frame, out, composition.gradient, point)
         }
     }
 }
@@ -286,7 +320,7 @@ fn take_window(
     input: &WorkingImage,
     region: PixelRegion,
     gradient: Option<LinearGradient>,
-    white_balance: Option<[f32; 3]>,
+    point: Option<PointOps>,
 ) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
@@ -310,7 +344,6 @@ fn take_window(
         if let Some(gradient) = gradient {
             // 局部增益按**源像素中心**计算：裁剪只是换起点，不得移动权重场
             let sy = region.y as usize + row;
-            let wb = white_balance.unwrap_or([1.0; 3]);
             for (col, dst) in out[dst_from..dst_from + stride]
                 .chunks_mut(SAMPLES_PER_PIXEL)
                 .enumerate()
@@ -321,20 +354,26 @@ fn take_window(
                     u32::try_from(sy).unwrap_or(u32::MAX),
                 );
                 let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
-                dst[0] = s[0] * wb[0] * gain;
-                dst[1] = s[1] * wb[1] * gain;
-                dst[2] = s[2] * wb[2] * gain;
+                let mut rgb = [s[0], s[1], s[2]];
+                if let Some(point) = point {
+                    point.apply(&mut rgb);
+                }
+                dst[0] = rgb[0] * gain;
+                dst[1] = rgb[1] * gain;
+                dst[2] = rgb[2] * gain;
                 dst[3] = s[3];
             }
-        } else if let Some(wb) = white_balance {
+        } else if let Some(point) = point {
             for (col, dst) in out[dst_from..dst_from + stride]
                 .chunks_mut(SAMPLES_PER_PIXEL)
                 .enumerate()
             {
                 let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
-                dst[0] = s[0] * wb[0];
-                dst[1] = s[1] * wb[1];
-                dst[2] = s[2] * wb[2];
+                let mut rgb = [s[0], s[1], s[2]];
+                point.apply(&mut rgb);
+                dst[0] = rgb[0];
+                dst[1] = rgb[1];
+                dst[2] = rgb[2];
                 dst[3] = s[3];
             }
         } else {
@@ -357,10 +396,9 @@ fn scale_window(
     window: PixelRegion,
     out: (u32, u32),
     gradient: Option<LinearGradient>,
-    white_balance: Option<[f32; 3]>,
+    point: Option<PointOps>,
 ) -> Result<WorkingImage, ExecError> {
     let (iw, ih) = (window.width, window.height);
-    let wb = white_balance.unwrap_or([1.0; 3]);
     let (ow, oh) = out;
     let stride = usize::try_from(u64::from(ow) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
@@ -385,10 +423,14 @@ fn scale_window(
                     let gain = gradient.map_or(1.0, |g| {
                         f64::from(g.gain_at_pixel(abs_x as u32, abs_y as u32))
                     });
-                    // 非预乘 → 先校色再预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
-                    pr += f64::from(s[0]) * f64::from(wb[0]) * gain * f64::from(s[3]) * w;
-                    pg += f64::from(s[1]) * f64::from(wb[1]) * gain * f64::from(s[3]) * w;
-                    pb += f64::from(s[2]) * f64::from(wb[2]) * gain * f64::from(s[3]) * w;
+                    // 非预乘 → 先点算子再预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
+                    let mut rgb = [s[0], s[1], s[2]];
+                    if let Some(point) = point {
+                        point.apply(&mut rgb);
+                    }
+                    pr += f64::from(rgb[0]) * gain * f64::from(s[3]) * w;
+                    pg += f64::from(rgb[1]) * gain * f64::from(s[3]) * w;
+                    pb += f64::from(rgb[2]) * gain * f64::from(s[3]) * w;
                     pa += f64::from(s[3]) * w;
                 }
             }
