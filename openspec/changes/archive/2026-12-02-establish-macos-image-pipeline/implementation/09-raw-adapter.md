@@ -8,9 +8,9 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| [raw.rs](../../../../crates/lumicraft-io/src/raw.rs) | 可移植契约：`RawDeveloper` trait、`RawRequest`／`RawDevelopOutput`／`RawAdapterInfo`／`RawNeutral`／`RawSettings`、`require_uti`、`RAW_MAPPING_VERSION`，以及 `UnsupportedRawDeveloper` |
-| [raw/apple.rs](../../../../crates/lumicraft-io/src/raw/apple.rs) | **全仓库唯一**出现 Apple 对象与裸指针的文件 |
-| [decode.rs](../../../../crates/lumicraft-io/src/decode.rs) | `inspect` 的 RAW 分支（`inspect_raw`）与 `normalize` 的显影分支（`develop_raw`） |
+| [raw.rs](../../../../../crates/lumicraft-io/src/raw.rs) | 可移植契约：`RawDeveloper` trait、`RawRequest`／`RawDevelopOutput`／`RawAdapterInfo`／`RawNeutral`／`RawSettings`、`require_uti`、`RAW_MAPPING_VERSION`，以及 `UnsupportedRawDeveloper` |
+| [raw/apple.rs](../../../../../crates/lumicraft-io/src/raw/apple.rs) | **全仓库唯一**出现 Apple 对象与裸指针的文件 |
+| [decode.rs](../../../../../crates/lumicraft-io/src/decode.rs) | `inspect` 的 RAW 分支（`inspect_raw`）与 `normalize` 的显影分支（`develop_raw`） |
 
 trait 分两个入口，因为 `inspect` 不能为了拿元数据先渲染 300 MiB：
 

@@ -1,8 +1,8 @@
 # 3.4 · RAW 两轴映射定案（`RAW_MAPPING_VERSION = "1"`）
 
 日期：2026-12-02。状态：**映射已定案并在真样片上量过**；V09 的正式结论仍由 7.2 填。
-落点：[`neutral_targets`](../../../../crates/lumicraft-io/src/raw.rs)、
-扫参工具 [`raw_param_sweep.swift`](../../../../scripts/probes/raw_param_sweep.swift)（只作测量）。
+落点：[`neutral_targets`](../../../../../crates/lumicraft-io/src/raw.rs)、
+扫参工具 [`raw_param_sweep.swift`](../../../../../scripts/probes/raw_param_sweep.swift)（只作测量）。
 回填口径见 [06 §4](./06-selection.md)。
 
 ## 1. 映射

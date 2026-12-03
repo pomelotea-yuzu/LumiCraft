@@ -1,8 +1,8 @@
 # 3.5 · 曝光按源分流：一次生效、可审计
 
 日期：2026-12-02。状态：**已实施**；V08／V09 的正式结论仍由 7.1／7.2 填。
-落点：[`exposure.rs`](../../../../crates/lumicraft-core/src/exposure.rs)（编译）+
-[`decode.rs`](../../../../crates/lumicraft-io/src/decode.rs) 的 `exposure_plan`／`working_with_exposure`（执行）。
+落点：[`exposure.rs`](../../../../../crates/lumicraft-core/src/exposure.rs)（编译）+
+[`decode.rs`](../../../../../crates/lumicraft-io/src/decode.rs) 的 `exposure_plan`／`working_with_exposure`（执行）。
 
 ## 1. 规则
 

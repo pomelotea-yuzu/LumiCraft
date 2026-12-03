@@ -12,7 +12,7 @@
 | 架构 | arm64 | `uname -m` |
 | macOS | 27.2.1，Build `26B131` | `sw_vers` |
 | 主显示器 | 内置 Liquid Retina XDR，3024×1964 物理像素，`Main Display: Yes` | `system_profiler SPDisplaysDataType` |
-| DPR | 2（3024 物理 / 1512 逻辑） | 与 C02 实测一致（[feasibility](../../../../docs/knowledge/desktop-editing-feasibility.md) T01） |
+| DPR | 2（3024 物理 / 1512 逻辑） | 与 C02 实测一致（[feasibility](../../../../../docs/knowledge/desktop-editing-feasibility.md) T01） |
 | C02 参照 | 1920×1080 与 2560×1080 物理视口，Release 二进制帧 p95 13 ms | 仅作选型输入，**不作为 C03 过线标准** |
 | Release 基线提交 | `ff19b8b`（C03 变更文档建立，工作树洁净） | `git log`；正式实现落地后须重新登记当时的 Release 提交 |
 

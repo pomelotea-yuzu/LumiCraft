@@ -385,7 +385,7 @@ C05/C06 需要盯的预算风险，不在本 change 里当作已通过的性能�
 W07 的租约实采暴露 `CacheStats.bytes` 恒 0（§4 第 7 条）与诊断无落盘出口，两处修改后重跑：
 
 ```bash
-./scripts/check.sh        # 日志 artifacts/c04-verification/gate-final2.log
+./scripts/check.sh        # 日志 artifacts/c04-verification/gate-final2.log（归档收口后再跑一次：gate-final3.log，同样全绿）
 ```
 
 | 步骤 | 实测 | 结论 |

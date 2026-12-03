@@ -30,7 +30,7 @@ C03 首选 **B：`objc2-core-image 0.3.2` 调 `CIRAWFilter`，加一个 `lumicra
 | 16-bit 无声明灰阶 PNG 走 `RGBAf` + `extendedLinearSRGB` 读回，顶行 R 恰为 `code/65535`（`0.000000 0.000015 0.000031 0.000046 0.996109 …`）。 | 两点：① 平台的**整数**缓冲会塌成 8-bit，但 **float 缓冲保住 16-bit**，1.4 §1.3 的结论据此收窄；② 平台把该图**当作已是线性**处理（未套 sRGB EOTF），所以"float = 已线性化"不成立，传递函数由谁应用必须显式决定并登记。 |
 | `objc2-core-image 0.3.2` 已绑定 `CIRAWFilter` 与 `CIRenderDestination`（含 `initWithBitmapData_width_height_bytesPerRow_format`、`alphaMode`），但 **`CIContext` 未绑定 `task(from:to:)`**；`decoderVersion` 声明为不可空 `Retained<CIRAWDecoderVersion>`（该类型即 `NSString`）。 | 走 B 时：渲染用绑定好的 `render(toBitmap:…format:colorSpace:)` 即可，不必手写 `CIRenderTask`；判"解码器是否真的工作"改用 **`nativeSize`**（返回 `CGSize`，无 nil 风险，回退态实测恰为 160×120），把 `decoderVersion` 降为辅助信息，避免为非空契约的 getter 先写封装再踩坑。 |
 
-复核用的浮点读数脚本已入库：[`scripts/probes/ci_float_path.swift`](../../../../scripts/probes/ci_float_path.swift)
+复核用的浮点读数脚本已入库：[`scripts/probes/ci_float_path.swift`](../../../../../scripts/probes/ci_float_path.swift)
 （`swiftc -O scripts/probes/ci_float_path.swift -o /tmp/fp && /tmp/fp <nef|png>`）。
 上表后三行为 2026-12-02 追加，与本仓库 `unsafe_code = "deny"` 门禁下的可落地性直接相关。
 

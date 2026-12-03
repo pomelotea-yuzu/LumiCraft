@@ -2,8 +2,8 @@
 
 日期：2026-12-02。状态：**类型与身份规则已定并单测覆盖**；V11／V12／V14 的正式结论仍由 7.1／7.3 填
 （那三项要拿真图、真裁片与真导出对撞，不是类型自检）。落点：
-[`plan.rs`](../../../../crates/lumicraft-core/src/plan.rs)、
-[`snapshot_for`](../../../../crates/lumicraft-io/src/decode.rs)。
+[`plan.rs`](../../../../../crates/lumicraft-core/src/plan.rs)、
+[`snapshot_for`](../../../../../crates/lumicraft-io/src/decode.rs)。
 
 ## 1. 两层身份
 

@@ -4,8 +4,8 @@
 
 测量工具（不入库产物，代码入库，Release 运行不依赖它们）：
 
-- [`scripts/probes/colorpath.swift`](../../../../scripts/probes/colorpath.swift) — 同一份不可变字节走 ImageIO / CIRAWFilter
-- [`scripts/probes/rust_linear_path.rs`](../../../../scripts/probes/rust_linear_path.rs) — Rust 侧扩展线性缓冲成本
+- [`scripts/probes/colorpath.swift`](../../../../../scripts/probes/colorpath.swift) — 同一份不可变字节走 ImageIO / CIRAWFilter
+- [`scripts/probes/rust_linear_path.rs`](../../../../../scripts/probes/rust_linear_path.rs) — Rust 侧扩展线性缓冲成本
 - 复用 1.3 的夹具与 1.2 登记的 `R-A`／`R-C`／`P-A`
 
 环境：macOS 27.2.1（26B131）、Apple M5 Pro、SDK `MacOSX.sdk`。

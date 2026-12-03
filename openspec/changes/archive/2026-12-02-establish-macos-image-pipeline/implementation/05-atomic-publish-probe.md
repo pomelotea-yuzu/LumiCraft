@@ -2,8 +2,8 @@
 
 探针代码（不入库产物，代码入库）：
 
-- [`scripts/probes/atomic_publish.rs`](../../../../scripts/probes/atomic_publish.rs) — 纯 std、无 unsafe、无第三方依赖
-- [`scripts/probes/renamex_noreplace.swift`](../../../../scripts/probes/renamex_noreplace.swift) — 备选原生 API 的行为实测
+- [`scripts/probes/atomic_publish.rs`](../../../../../scripts/probes/atomic_publish.rs) — 纯 std、无 unsafe、无第三方依赖
+- [`scripts/probes/renamex_noreplace.swift`](../../../../../scripts/probes/renamex_noreplace.swift) — 备选原生 API 的行为实测
 
 ```bash
 rustc -O scripts/probes/atomic_publish.rs -o /tmp/atomic_publish && /tmp/atomic_publish

@@ -17,7 +17,7 @@ LumiCraft 当前只开发和验收 macOS。是否扩展到 Windows、Linux 或�
 
 本 Change 替代未实施的 `2026-11-29-establish-m0-skeleton`（以旧版 Git 记录为准）。旧提案的 CLI、固定 `Op::Grade` API 和泛用 PNG/JPEG CPU 骨架不再作为 M0 前置；没有把它归档为已交付。预览和导出共用调整逻辑、明确失败、不改写原片仍是本试验约束。
 
-本 Change 承接[首发 Change 清单](../../../docs/engineering/2026-11-30-macos-launch-change-plan.md)中的 **C02** 及[架构讨论](../../../docs/architecture/2026-12-01-editing-architecture-discussion.md#3-待验证的架构假设)中的画布／任务边界验证；**不替代 C01 的圆盘可用性实验**。结果供 C03/C04 使用，不提前决定正式渲染表示、解码器或画布。
+本 Change 承接[首发 Change 清单](../../../../docs/engineering/2026-11-30-macos-launch-change-plan.md)中的 **C02** 及[架构讨论](../../../../docs/architecture/2026-12-01-editing-architecture-discussion.md#3-待验证的架构假设)中的画布／任务边界验证；**不替代 C01 的圆盘可用性实验**。结果供 C03/C04 使用，不提前决定正式渲染表示、解码器或画布。
 
 ## 不做
 

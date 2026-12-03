@@ -6,22 +6,22 @@
 
 | 模块 | 行数 | 承担的任务 |
 | --- | --- | --- |
-| [core/work.rs](../../../../crates/lumicraft-core/src/work.rs) | 416 | 2.6 工作图、溢出与扩展值 |
-| [core/grid.rs](../../../../crates/lumicraft-core/src/grid.rs) | 514 | 2.4 方向映射与区域坐标 |
-| [io/input.rs](../../../../crates/lumicraft-io/src/input.rs) | 246 | 2.1 限长只读输入与内容身份 |
-| [io/probe.rs](../../../../crates/lumicraft-io/src/probe.rs) | 240 | 2.1 按内容识别格式与厂商 RAW |
-| [io/tiff.rs](../../../../crates/lumicraft-io/src/tiff.rs) | 231 | 2.1/2.4 TIFF·EXIF 方向与 Make |
-| [io/source.rs](../../../../crates/lumicraft-io/src/source.rs) | 199 | 2.2 `SourceRef` 与分类状态 |
-| [io/error.rs](../../../../crates/lumicraft-io/src/error.rs) | 185 | 2.2 `stage + code` 稳定码 |
-| [io/verify.rs](../../../../crates/lumicraft-io/src/verify.rs) | 184 | 2.3 重取与身份核对 |
-| [io/declarations.rs](../../../../crates/lumicraft-io/src/declarations.rs) | 510 | 2.5 声明分流与 ICC 校验 |
-| [io/icc.rs](../../../../crates/lumicraft-io/src/icc.rs) | 596 | 2.5 ICC → 线性 sRGB 数值 |
-| [io/decode.rs](../../../../crates/lumicraft-io/src/decode.rs) | 695 | 2.1–2.6 端到端接缝 |
-| [io/tests/fixtures_e2e.rs](../../../../crates/lumicraft-io/tests/fixtures_e2e.rs) | 275 | 用真实夹具复验 V01/04/05/06 |
+| [core/work.rs](../../../../../crates/lumicraft-core/src/work.rs) | 416 | 2.6 工作图、溢出与扩展值 |
+| [core/grid.rs](../../../../../crates/lumicraft-core/src/grid.rs) | 514 | 2.4 方向映射与区域坐标 |
+| [io/input.rs](../../../../../crates/lumicraft-io/src/input.rs) | 246 | 2.1 限长只读输入与内容身份 |
+| [io/probe.rs](../../../../../crates/lumicraft-io/src/probe.rs) | 240 | 2.1 按内容识别格式与厂商 RAW |
+| [io/tiff.rs](../../../../../crates/lumicraft-io/src/tiff.rs) | 231 | 2.1/2.4 TIFF·EXIF 方向与 Make |
+| [io/source.rs](../../../../../crates/lumicraft-io/src/source.rs) | 199 | 2.2 `SourceRef` 与分类状态 |
+| [io/error.rs](../../../../../crates/lumicraft-io/src/error.rs) | 185 | 2.2 `stage + code` 稳定码 |
+| [io/verify.rs](../../../../../crates/lumicraft-io/src/verify.rs) | 184 | 2.3 重取与身份核对 |
+| [io/declarations.rs](../../../../../crates/lumicraft-io/src/declarations.rs) | 510 | 2.5 声明分流与 ICC 校验 |
+| [io/icc.rs](../../../../../crates/lumicraft-io/src/icc.rs) | 596 | 2.5 ICC → 线性 sRGB 数值 |
+| [io/decode.rs](../../../../../crates/lumicraft-io/src/decode.rs) | 695 | 2.1–2.6 端到端接缝 |
+| [io/tests/fixtures_e2e.rs](../../../../../crates/lumicraft-io/tests/fixtures_e2e.rs) | 275 | 用真实夹具复验 V01/04/05/06 |
 
 ## 1. 用类型把契约钉死的地方
 
-- **解码入口只接受 [`VerifiedBytes`](../../../../crates/lumicraft-io/src/verify.rs#L18)**，
+- **解码入口只接受 [`VerifiedBytes`](../../../../../crates/lumicraft-io/src/verify.rs#L18)**，
   而它只能由"已比对过内容身份"的路径构造。于是"先校验路径、再按路径重开给适配器"
   在类型上就写不出来（2.3、V03）。
 - **`inspect(VerifiedBytes)` 完全不接收路径**：后缀不可能影响路由（2.1、V01）。
@@ -36,10 +36,10 @@
 ### 2.1 只读输入与内容探测（V01、V02）
 
 - 打不开分类：`not_found` / `permission` / `read_failed` 三者互不相同
-  （[input.rs `missing_and_oversize_are_distinct_from_corrupt`](../../../../crates/lumicraft-io/src/input.rs#L158)）。
+  （[input.rs `missing_and_oversize_are_distinct_from_corrupt`](../../../../../crates/lumicraft-io/src/input.rs#L158)）。
 - 空文件报 `corrupt`，超预算报 `memory_budget`，与 `unsupported_format` 分开。
 - 非图像内容报 `unsupported_format`，**不是** `corrupt` 也不是 `not_found`
-  （[decode.rs `non_image_is_unsupported_not_corrupt`](../../../../crates/lumicraft-io/src/decode.rs#L672)）。
+  （[decode.rs `non_image_is_unsupported_not_corrupt`](../../../../../crates/lumicraft-io/src/decode.rs#L672)）。
 - RAW 伪装成 `.jpg`：仍按内容判成 RAW，并被普通图路径**拒绝**，错误文案点名
   "RAW 必须经显影适配器"（1.4 的静默预览教训直接写成了断言）。
 
@@ -53,7 +53,7 @@
 ### 2.3 字节重取与身份核对（V03）
 
 - 同尺寸、同 PNG 魔数开头的原地替换 → `identity / source_changed`
-  （[verify.rs](../../../../crates/lumicraft-io/src/verify.rs#L128)），断言替换前后字节数确实相同。
+  （[verify.rs](../../../../../crates/lumicraft-io/src/verify.rs#L128)），断言替换前后字节数确实相同。
 - 文件被删 → `not_found`，与源变化不同类。
 - 已核对缓冲持有的是当初那份字节：核对之后再改文件，缓冲内容不变，
   而任何"再读一次"都必须重新过身份门。
@@ -68,7 +68,7 @@
   这条测试抓到我写反了 6／8 的正逆映射（第二次犯在同一对上，已把推导依据写进注释）。
 - 区域是半开区间：`x+width == bounds` 合法、`x == bounds` 越界；
   `x + width` 溢出 `u32` 时报错而不是回绕成合法区域。
-- 端到端：[fixtures_e2e `directions_match_expected_table`](../../../../crates/lumicraft-io/tests/fixtures_e2e.rs)
+- 端到端：[fixtures_e2e `directions_match_expected_table`](../../../../../crates/lumicraft-io/tests/fixtures_e2e.rs)
   对 11 组 × 2 容器共 **164 项断言**通过，含缺失方向与非法 0／9。
 
 ### 2.5 声明分流与色彩转换（V05）

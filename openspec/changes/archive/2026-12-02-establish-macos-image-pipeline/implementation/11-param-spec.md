@@ -1,8 +1,8 @@
 # 3.3 · 最小 `ParamSpec`：三个冻结 key 与"越界即失败"
 
 日期：2026-12-02。状态：**已实施，单测覆盖五类拒绝**；不是 V08／V09 的验收结论（填表在 7.1／7.2）。
-口径来自 [06 §3](./06-selection.md)，落点在 [param.rs](../../../../crates/lumicraft-core/src/param.rs)
-与 [error.rs](../../../../crates/lumicraft-io/src/error.rs)。
+口径来自 [06 §3](./06-selection.md)，落点在 [param.rs](../../../../../crates/lumicraft-core/src/param.rs)
+与 [error.rs](../../../../../crates/lumicraft-io/src/error.rs)。
 
 ## 1. 冻结的规格表
 

@@ -1,9 +1,9 @@
 # 4.2–4.4 · 共享成像执行、输出变换与固定编码
 
 日期：2026-12-02。状态：**已实施并单测/端到端覆盖**；V11–V13 的正式结论仍由 7.1 填。
-落点：[`exec.rs`](../../../../crates/lumicraft-core/src/exec.rs)（4.2）、
-[`output.rs`](../../../../crates/lumicraft-io/src/output.rs)（4.3、4.4）、
-[`icc.rs`](../../../../crates/lumicraft-io/src/icc.rs) 的 `srgb_profile()`。
+落点：[`exec.rs`](../../../../../crates/lumicraft-core/src/exec.rs)（4.2）、
+[`output.rs`](../../../../../crates/lumicraft-io/src/output.rs)（4.3、4.4）、
+[`icc.rs`](../../../../../crates/lumicraft-io/src/icc.rs) 的 `srgb_profile()`。
 
 ## 1. 4.2 · CPU 参考执行
 

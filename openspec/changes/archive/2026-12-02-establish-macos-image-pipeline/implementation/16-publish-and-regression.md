@@ -1,8 +1,8 @@
 # 4.5–4.6 · 原子发布与端到端回归入口
 
 日期：2026-12-02。状态：**已实施并在本机跑通**；V18–V20 的正式结论由 7.3 填。
-落点：[`publish.rs`](../../../../crates/lumicraft-io/src/publish.rs)、
-[`regress.rs`](../../../../crates/lumicraft-io/src/regress.rs)、
+落点：[`publish.rs`](../../../../../crates/lumicraft-io/src/publish.rs)、
+[`regress.rs`](../../../../../crates/lumicraft-io/src/regress.rs)、
 CLI 子命令 `lumicraft regress`。
 
 ## 1. 4.5 · 发布原语与不变量

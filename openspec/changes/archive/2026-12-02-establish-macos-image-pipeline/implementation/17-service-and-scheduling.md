@@ -1,8 +1,8 @@
 # 17 · 第 5 节：普通 Rust 服务、调度与资源（5.1–5.6）
 
 日期：2026-12-02。状态：**6 项任务已实施并有可跑单测**；V14–V17、V21–V22 的正式结论仍由 7.x 填。
-落点：新 crate [`lumicraft-service`](../../../../crates/lumicraft-service/src/lib.rs) 与
-[`io::working_with_axes`](../../../../crates/lumicraft-io/src/decode.rs)。
+落点：新 crate [`lumicraft-service`](../../../../../crates/lumicraft-service/src/lib.rs) 与
+[`io::working_with_axes`](../../../../../crates/lumicraft-io/src/decode.rs)。
 
 ## 1. 一个偏离及理由
 

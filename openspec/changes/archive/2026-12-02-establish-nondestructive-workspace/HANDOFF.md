@@ -61,6 +61,7 @@ cd ~/Developer/tools/uiauto && python3 c04_w02.py    # 真 GUI 逐条（w01…w0
 2. 内存归属只到"主进程 + WebContent"两列；平台解码器与 IOSurface 不可归属，发布性能基线留给 C12。
 3. 局部工具只有一个 `Option<LinearGradient>`：C07 扩多实例要升 schema 并保证 v1 档仍可读回。
 4. 圆盘与滑块的联动换算必须回到同一份 `ParamSpec`，"同一手势"的边界由 C05 定义。
-5. 归档目录里 C03 的相对链接有 52 处失效（历史归档遗留，非本 change 引入）——需要一次独立清理。
-6. 本机环境待办：`~/Library/Application Support/app.lumicraft.prototype-*` 备份目录与
-   `datasets/raw-samples/lumicraft-r*.png` 等测试残留需清理（均不入库）。
+5. ~~归档目录里 C03 的相对链接有 52 处失效~~ —— 已修（2026-12-03）：归档时链接深度整体少一级，
+   C03 52 处 + C02 2 处已按目录层级校正，`openspec/` 与 `docs/` 全量校验 0 处失效。
+6. 本机环境：`app.lumicraft.prototype-*` 测试备份目录与 C02 原型可再生导出（约 260MB）已清理；
+   `artifacts/` 下 C03／C04 的证据日志与截图**保留**，验收结论靠它们复核。

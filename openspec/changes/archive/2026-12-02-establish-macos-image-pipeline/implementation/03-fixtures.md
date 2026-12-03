@@ -1,9 +1,9 @@
 # 1.3 · O／C 合成夹具与独立期望值
 
-生成工具：[`fixtures/tools/gen_c03_fixtures.py`](../../../../fixtures/tools/gen_c03_fixtures.py)
-独立复验：[`fixtures/tools/verify_c03_fixtures.py`](../../../../fixtures/tools/verify_c03_fixtures.py)
-色彩数学：[`fixtures/tools/c03_color.py`](../../../../fixtures/tools/c03_color.py)、[`fixtures/tools/c03_profile.py`](../../../../fixtures/tools/c03_profile.py)
-PNG 容器：[`fixtures/tools/c03_png.py`](../../../../fixtures/tools/c03_png.py)
+生成工具：[`fixtures/tools/gen_c03_fixtures.py`](../../../../../fixtures/tools/gen_c03_fixtures.py)
+独立复验：[`fixtures/tools/verify_c03_fixtures.py`](../../../../../fixtures/tools/verify_c03_fixtures.py)
+色彩数学：[`fixtures/tools/c03_color.py`](../../../../../fixtures/tools/c03_color.py)、[`fixtures/tools/c03_profile.py`](../../../../../fixtures/tools/c03_profile.py)
+PNG 容器：[`fixtures/tools/c03_png.py`](../../../../../fixtures/tools/c03_png.py)
 
 ```bash
 python3 fixtures/tools/gen_c03_fixtures.py --out artifacts/c03-fixtures   # 生成

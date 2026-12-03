@@ -5,7 +5,7 @@
 
 ## 1. 对照工具
 
-[`scripts/probes/raw_reference.swift`](../../../../scripts/probes/raw_reference.swift)——**只作测量**，
+[`scripts/probes/raw_reference.swift`](../../../../../scripts/probes/raw_reference.swift)——**只作测量**，
 不进运行依赖、不被产品路径调用、与 `raw/apple.rs` 不共用一行代码：
 
 ```bash
