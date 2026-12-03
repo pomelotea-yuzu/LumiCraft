@@ -17,6 +17,8 @@ import {
 } from "./region.js";
 import { createPanel, formatValue, panelModel } from "./panel.js";
 import { discGesture } from "./disc.js";
+import { createPatchQueue } from "./patch_queue.js";
+import { frameRejection } from "./frame_gate.js";
 
 const canvas = document.getElementById("view-canvas");
 const ctx = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
@@ -51,9 +53,6 @@ const state = {
   gesturePending: null,
   intent: 0,
   patchSeq: 0,
-  patchInFlight: null,
-  pendingPatches: null,
-  pendingCommit: false,
   panel: null,
   panelModel: null,
   revision: 0,
@@ -311,11 +310,20 @@ async function requestPreview() {
       const buf = await invoke("prod_preview", { req });
       const tBytes = performance.now();
       const { meta, imageData } = decodeFrame(buf);
-      if (!meta.accepted) throw new Error("帧被服务状态机丢弃");
-      if (meta.sourceId !== state.sourceId) throw new Error("帧属于另一张照片");
-      if (meta.viewGeneration !== state.viewGeneration) throw new Error("帧来自过期视图");
-      if (meta.editGeneration !== state.editGeneration) throw new Error("帧来自过期快照");
-      if (meta.seq <= state.lastFrameSeq) throw new Error("帧序号倒退");
+      const rejection = frameRejection(
+        meta,
+        {
+          sourceId: state.sourceId,
+          viewGeneration: state.viewGeneration,
+          editGeneration: state.editGeneration,
+        },
+        state.lastFrameSeq,
+      );
+      if (rejection === "not_accepted") throw new Error("帧被服务状态机丢弃");
+      if (rejection === "wrong_source") throw new Error("帧属于另一张照片");
+      if (rejection === "stale_view") throw new Error("帧来自过期视图");
+      if (rejection === "stale_edit") throw new Error("帧来自过期快照");
+      if (rejection === "stale_seq") throw new Error("帧序号倒退");
 
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -384,48 +392,28 @@ async function sendBatch(patches) {
     // 首批非法由 Rust 作废该意图：不留草稿，下一次输入重新登记
     if (seq === 1) {
       state.gesture = null;
-      state.pendingPatches = null;
-      state.pendingCommit = false;
+      discardPendingPatches();
     }
     throw error;
   }
 }
 
+const patchQueue = createPatchQueue({
+  sendPatch: (patches) => sendBatch(patches),
+  commit: () => commitGesture(),
+  requestPreview: () => requestPreview(),
+});
+
 /** 最多一个在途补丁、一个可替换的待办目标；松手优先冲刷最新目标再确认。 */
-function applyPatches(patches, { commit = false } = {}) {
-  if (!patches.length) return Promise.resolve();
-  if (state.patchInFlight) {
-    state.pendingPatches = patches;
-    state.pendingCommit = state.pendingCommit || commit;
-    return state.patchInFlight;
-  }
-  state.patchInFlight = (async () => {
-    let next = patches;
-    let doCommit = commit;
-    while (next) {
-      await sendBatch(next);
-      next = state.pendingPatches;
-      state.pendingPatches = null;
-      doCommit = doCommit || state.pendingCommit;
-      state.pendingCommit = false;
-    }
-    if (doCommit) {
-      await commitGesture();
-    } else {
-      await requestPreview();
-    }
-  })().finally(() => {
-    state.patchInFlight = null;
-  });
-  return state.patchInFlight;
+function applyPatches(patches, options = {}) {
+  return patchQueue.apply(patches, options);
 }
 
 async function commitGesture() {
   if (!state.gesture) return;
   const gesture = state.gesture;
   state.gesture = null;
-  state.pendingPatches = null;
-  state.pendingCommit = false;
+  patchQueue.discard();
   const out = await invoke("prod_gesture_commit_intent", {
     req: { token: { session: gesture.session, gesture: gesture.gesture }, intent: gesture.intent },
   });
@@ -440,22 +428,20 @@ async function commitGesture() {
   await requestPreview();
 }
 
+function discardPendingPatches() {
+  patchQueue.discard();
+}
+
 /** 松手先冲刷最新目标，再确认一次；在途补丁期间只登记"待确认"。 */
 async function finishGesture() {
-  if (state.patchInFlight) {
-    state.pendingCommit = true;
-    await state.patchInFlight;
-    return;
-  }
-  await commitGesture();
+  await patchQueue.finish();
 }
 
 async function cancelGesture() {
   const gesture = state.gesture;
   const pendingIntent = state.gesturePending ? state.intent : null;
   state.gesture = null;
-  state.pendingPatches = null;
-  state.pendingCommit = false;
+  patchQueue.discard();
   if (gesture) {
     await invoke("prod_gesture_cancel_intent", { req: { intent: gesture.intent } }).catch(() => {});
   } else if (pendingIntent !== null) {
@@ -1095,9 +1081,7 @@ async function pickAndOpen() {
     state.gesture = null;
     state.intent = 0;
     state.patchSeq = 0;
-    state.patchInFlight = null;
-    state.pendingPatches = null;
-    state.pendingCommit = false;
+    patchQueue.discard();
     state.draft = null;
     state.taskId = null;
     state.compare = false;

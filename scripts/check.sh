@@ -81,7 +81,7 @@ case "$MODE" in
     cargo clippy --workspace $desktop_exclude --all-targets -- -D warnings || fail "cargo clippy"
     cargo test --workspace $desktop_exclude || fail "cargo test"
     if command -v node >/dev/null 2>&1; then
-      node --test apps/desktop/src/region.test.js apps/desktop/src/panel.test.js apps/desktop/src/disc.test.js || fail "node region/panel/disc test"
+      node --test apps/desktop/src/region.test.js apps/desktop/src/panel.test.js apps/desktop/src/disc.test.js apps/desktop/src/patch_queue.test.js apps/desktop/src/frame_gate.test.js || fail "node region/panel/disc/interleave/frame test"
       echo "node tests: ok"
     else
       echo "skip: node 未安装，跳过前端 region 回归"
