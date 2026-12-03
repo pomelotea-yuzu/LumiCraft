@@ -1039,10 +1039,28 @@ impl EditorService {
         self.trace.emit("cache", ctx, 0, "miss");
         let needed =
             ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
-        // 缓存条目自身持有 Work 租约：必须先按所需字节驱逐腾位，否则预检会被
-        // 自己的缓存挡住（真 RAW 约 315 MiB × 3 张即占满默认上限）。
-        let _ = lock(&self.cache)?.reserve(needed);
+        // 普通图解码会同时持有存储方向的 RGBA16 样本（8 B／像素）与唯一浮点图：
+        // 先按两者之和腾退空闲缓存并逐项预留，转换结束释放样本后再交给缓存持有。
+        let samples = match source.source_kind() {
+            lumicraft_core::SourceKind::Ordinary => {
+                let bytes = u64::from(source.effective_size.0)
+                    .checked_mul(u64::from(source.effective_size.1))
+                    .and_then(|pixels| pixels.checked_mul(8))
+                    .ok_or(ServiceError::Budget("work_overflow"))?;
+                Some(bytes)
+            }
+            // RAW 解码器的内部占用不冒充已知工作缓冲
+            lumicraft_core::SourceKind::Raw => None,
+        };
+        let peak = needed
+            .checked_add(samples.unwrap_or(0))
+            .ok_or(ServiceError::Budget("work_overflow"))?;
+        let _ = lock(&self.cache)?.reserve(peak);
         // 先做一次短期租约：预算不够时在分配之前就失败；缓存条目会另行长期持有。
+        let decode_samples = match samples {
+            Some(bytes) => Some(self.budget.try_acquire(BudgetKind::Work, bytes)?),
+            None => None,
+        };
         drop(self.budget.try_acquire(BudgetKind::Work, needed)?);
         // 上游 EV 与 RAW 两轴都从计划一次性取出：缓存键与显影参数同源。
         let upstream = plan.develop_inputs();
@@ -1064,6 +1082,8 @@ impl EditorService {
             &exposure,
             axes,
         )?;
+        // 原生样本已随解码释放，租约交回；浮点图由缓存条目接管
+        drop(decode_samples);
         lock(&self.cache)?.insert(&key, image)
     }
 

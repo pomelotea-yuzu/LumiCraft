@@ -19,6 +19,9 @@ use crate::error::{IoError, IoErrorCode, Stage};
 use crate::icc::RgbProfile;
 use crate::input::DEFAULT_MAX_SOURCE_BYTES;
 use crate::probe::{Container, Probe, probe};
+
+/// RGBA 每像素样本数。
+const SAMPLES: usize = 4;
 use crate::raw::{RawDeveloper, RawRequest, RawSettings};
 use crate::source::{AppliedBy, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags};
 use crate::tiff::parse_tiff;
@@ -373,40 +376,52 @@ pub fn normalize_with(
         _ => None,
     };
 
+    // 方向只应用一次：适配器已转过的输入直接按存储方向使用，禁止双转
+    let rotation = match (source.orientation, source.orientation_applied_by) {
+        (OrientationState::Declared(o), AppliedBy::Pending) if o != Orientation::Normal => Some(o),
+        _ => None,
+    };
+    let (cw, ch) = rotation.map_or((w, h), |orientation| orientation.oriented_size(w, h));
+    // 唯一一幅方向后浮点图：直接从存储方向样本按显示次序取值，不先建原方向再旋转
     let mut buf = Vec::with_capacity(
-        usize::try_from(u64::from(w) * u64::from(h) * 4)
+        usize::try_from(u64::from(cw) * u64::from(ch) * 4)
             .map_err(|_| IoError::new(Stage::Geometry, IoErrorCode::DimensionOverflow))?,
     );
-    // 样本数固定是 4 的倍数（RGBA），用 chunks 即可
-    for px in samples.chunks(4) {
-        let codes = [px[0], px[1], px[2]];
+    let convert = |codes: &[u16]| -> [f32; 4] {
+        let rgb = [codes[0], codes[1], codes[2]];
         let lin = match &profile {
-            Some(p) => p.code16_to_linear_srgb(codes),
+            Some(p) => p.code16_to_linear_srgb(rgb),
             None => [
-                crate::icc::srgb_eotf(f32::from(codes[0]) / 65535.0),
-                crate::icc::srgb_eotf(f32::from(codes[1]) / 65535.0),
-                crate::icc::srgb_eotf(f32::from(codes[2]) / 65535.0),
+                crate::icc::srgb_eotf(f32::from(rgb[0]) / 65535.0),
+                crate::icc::srgb_eotf(f32::from(rgb[1]) / 65535.0),
+                crate::icc::srgb_eotf(f32::from(rgb[2]) / 65535.0),
             ],
         };
-        buf.extend_from_slice(&lin);
-        buf.push(f32::from(px[3]) / 65535.0);
+        [lin[0], lin[1], lin[2], f32::from(codes[3]) / 65535.0]
+    };
+    match rotation {
+        Some(orientation) => {
+            for canonical_y in 0..ch {
+                for canonical_x in 0..cw {
+                    let (source_x, source_y) =
+                        orientation.canonical_to_stored(canonical_x, canonical_y, cw, ch);
+                    let index = (source_y as usize * w as usize + source_x as usize) * SAMPLES;
+                    buf.extend_from_slice(&convert(&samples[index..index + SAMPLES]));
+                }
+            }
+        }
+        None => {
+            // 样本数固定是 4 的倍数（RGBA），用 chunks 即可
+            for px in samples.chunks(SAMPLES) {
+                buf.extend_from_slice(&convert(px));
+            }
+        }
     }
-    let mut work = WorkingImage::from_samples(w, h, (w * 4) as usize, buf)
+    // 原生 RGBA16 样本到此结束：先释放，再把唯一浮点图交给调用方
+    drop(samples);
+    let mut work = WorkingImage::from_samples(cw, ch, (cw * 4) as usize, buf)
         .map_err(|_| IoError::new(Stage::Budget, IoErrorCode::MemoryBudget))?;
     work.normalize_fully_transparent();
-
-    // 方向至多应用一次：适配器已经转过的输入这里必须原样通过（禁止双转）
-    match (source.orientation, source.orientation_applied_by) {
-        (OrientationState::Declared(o), AppliedBy::Pending) if o != Orientation::Normal => {
-            work = rotate(&work, o)
-                .map_err(|_| IoError::new(Stage::Geometry, IoErrorCode::InvalidRegion))?;
-        }
-        (OrientationState::Declared(o), AppliedBy::Adapter) => {
-            debug_assert!(o.exif_value() >= 1);
-            // 不动像素：再转一次就是 V07 要抓的双转
-        }
-        _ => {}
-    }
     Ok(work)
 }
 
@@ -691,7 +706,8 @@ fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// 像素级方向校正。
+/// 像素级方向校正：仅作为方向映射的单测参照，生产解码直接填方向后唯一浮点图。
+#[cfg(test)]
 fn rotate(img: &WorkingImage, o: Orientation) -> Result<WorkingImage, IoError> {
     let (sw, sh) = (img.width(), img.height());
     let (cw, ch) = o.oriented_size(sw, sh);
@@ -1015,6 +1031,48 @@ mod tests {
         out
     }
 
+    fn png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&crc32(tag, body).to_be_bytes());
+    }
+
+    /// 带方向标签的 RGBA8 PNG；`pixel` 给出每像素的编码值。
+    fn png_rgba8_with_orientation(
+        width: u32,
+        height: u32,
+        orientation: u16,
+        pixel: impl Fn(u32, u32) -> [u8; 4],
+    ) -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut raw = Vec::new();
+        for y in 0..height {
+            raw.push(0u8);
+            for x in 0..width {
+                raw.extend_from_slice(&pixel(x, y));
+            }
+        }
+        // 小端 TIFF IFD0：一个 Orientation(0x0112) SHORT 条目
+        let mut exif = b"II*\0\x08\0\0\0".to_vec();
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        exif.extend_from_slice(&0x0112u16.to_le_bytes());
+        exif.extend_from_slice(&3u16.to_le_bytes());
+        exif.extend_from_slice(&1u32.to_le_bytes());
+        exif.extend_from_slice(&orientation.to_le_bytes());
+        exif.extend_from_slice(&[0, 0]);
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        let mut out: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut out, b"IHDR", &ihdr);
+        png_chunk(&mut out, b"eXIf", &exif);
+        png_chunk(&mut out, b"IDAT", &compress(&raw));
+        png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
     pub(super) fn compress(raw: &[u8]) -> Vec<u8> {
         use flate2::Compression;
         use flate2::write::ZlibEncoder;
@@ -1116,6 +1174,38 @@ mod tests {
         let e = normalize(&src, &verified(png_2x2(&[1, 2, 3, 255]))).unwrap_err();
         assert_eq!(e.stage(), Stage::Geometry);
         assert_eq!(e.code(), IoErrorCode::InvalidOrientation);
+    }
+
+    #[test]
+    fn normalize_applies_orientation_in_the_single_float_pass() {
+        let input = verified(png_rgba8_with_orientation(3, 2, 6, |x, y| {
+            [40 + x as u8 * 60, 20 + y as u8 * 90, 7, 255]
+        }));
+        let src = inspect(&input, &Limits::default()).unwrap();
+        assert!(matches!(
+            src.orientation,
+            OrientationState::Declared(Orientation::Rotate90Clockwise)
+        ));
+        assert_eq!(src.stored_size, (3, 2));
+        assert_eq!(src.effective_size, (2, 3));
+        let work = normalize(&src, &input).unwrap();
+        assert_eq!((work.width(), work.height()), (2, 3), "方向 6 必须交换宽高");
+        for v in 0..3u32 {
+            for u in 0..2u32 {
+                let (x, y) = Orientation::Rotate90Clockwise.canonical_to_stored(u, v, 2, 3);
+                let codes = [40 + x as u8 * 60, 20 + y as u8 * 90];
+                let got = work.pixel(u, v).unwrap();
+                for channel in 0..2 {
+                    let expected = crate::icc::srgb_eotf(f32::from(codes[channel]) / 255.0);
+                    assert!(
+                        (got[channel] - expected).abs() <= 1e-6,
+                        "({u},{v})[c{channel}] {} vs {expected}",
+                        got[channel]
+                    );
+                }
+                assert!((got[3] - 1.0).abs() <= 1e-6);
+            }
+        }
     }
 
     #[test]
