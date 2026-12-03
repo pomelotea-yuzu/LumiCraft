@@ -27,12 +27,27 @@ pub struct CacheStats {
     pub bytes: u64,
 }
 
-#[derive(Debug)]
-struct CachedWork {
-    image: Arc<WorkingImage>,
-    /// 缓存持有的实际占用；驱逐或清空时随租约一起归还。
+/// 被共享持有的工作图：租约随 `Arc` 的**最后**持有者归还。
+///
+/// 缓存条目被驱逐时只移除自己那份引用；正在执行预览／导出的持有者仍让租约生效，
+/// 不会出现"缓存说已归还、像素其实还在跑"的假释放。
+pub struct CachedImage {
+    pub image: WorkingImage,
     _lease: BudgetLease,
+}
+
+struct CachedWork {
+    shared: Arc<CachedImage>,
     bytes: u64,
+}
+
+impl core::fmt::Debug for CachedWork {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CachedWork")
+            .field("bytes", &self.bytes)
+            .field("shared", &Arc::as_ptr(&self.shared))
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -58,8 +73,8 @@ impl WorkCache {
     }
 
     /// 命中返回共享工作图。**只读**使用：`execute` 不修改输入，无需复制像素。
-    pub fn get(&mut self, key: &str) -> Option<Arc<WorkingImage>> {
-        let hit = self.entries.get(key).map(|e| Arc::clone(&e.image));
+    pub fn get(&mut self, key: &str) -> Option<Arc<CachedImage>> {
+        let hit = self.entries.get(key).map(|e| Arc::clone(&e.shared));
         if hit.is_some() {
             self.lru.retain(|k| k != key);
             self.lru.push_back(key.to_string());
@@ -80,13 +95,18 @@ impl WorkCache {
         &mut self,
         key: &str,
         image: WorkingImage,
-    ) -> Result<Arc<WorkingImage>, ServiceError> {
+    ) -> Result<Arc<CachedImage>, ServiceError> {
         let bytes = u64::try_from(image.as_slice().len())
             .map_err(|_| ServiceError::Budget("cache_overflow"))?
             .saturating_mul(u64::try_from(size_of::<f32>()).unwrap_or(4));
         if bytes > self.max_bytes {
             self.stats.skipped += 1;
-            return Ok(Arc::new(image));
+            // 跳过缓存也要让租约跟着持有者走
+            let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
+            return Ok(Arc::new(CachedImage {
+                image,
+                _lease: lease,
+            }));
         }
         while self.stats.bytes > self.max_bytes.saturating_sub(bytes) && !self.lru.is_empty() {
             let victim = self
@@ -97,12 +117,14 @@ impl WorkCache {
             self.stats.evictions += 1;
         }
         let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
-        let shared = Arc::new(image);
+        let shared = Arc::new(CachedImage {
+            image,
+            _lease: lease,
+        });
         self.entries.insert(
             key.to_string(),
             CachedWork {
-                image: Arc::clone(&shared),
-                _lease: lease,
+                shared: Arc::clone(&shared),
                 bytes,
             },
         );
@@ -259,10 +281,27 @@ mod tests {
         cache.insert("c", image(0.3)).unwrap();
         assert_eq!(cache.stats().evictions, 1);
         assert!(cache.get("a").is_none());
-        assert_eq!(cache.get("c").unwrap().pixel(0, 0).unwrap()[0], 0.3);
+        assert_eq!(cache.get("c").unwrap().image.pixel(0, 0).unwrap()[0], 0.3);
         assert!(cache.evict("c"));
         assert!(!cache.evict("c"));
         assert_eq!(budget.snapshot().work, per, "驱逐后只留一条工作图");
+    }
+
+    #[test]
+    fn lease_follows_the_last_holder_after_eviction() {
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig::default()));
+        let per = 2 * 2 * 4 * 4;
+        let mut cache = WorkCache::new(&budget, per * 2);
+        let held = cache.insert("a", image(0.4)).unwrap();
+        assert!(cache.evict("a"));
+        assert_eq!(cache.stats().bytes, 0);
+        assert_eq!(
+            budget.snapshot().work,
+            per,
+            "条目被驱逐但活跃持有者还在，租约不得假释放"
+        );
+        drop(held);
+        assert_eq!(budget.snapshot().work, 0, "最后持有者释放后才归还");
     }
 
     #[test]
@@ -271,7 +310,11 @@ mod tests {
         let budget = Arc::new(ResourceBudget::new(BudgetConfig::default()));
         let mut cache = WorkCache::new(&budget, per - 1);
         let returned = cache.insert("huge", image(0.5)).unwrap();
-        assert_eq!(returned.pixel(0, 0).unwrap()[0], 0.5, "像素不能被降精度");
+        assert_eq!(
+            returned.image.pixel(0, 0).unwrap()[0],
+            0.5,
+            "像素不能被降精度"
+        );
         assert_eq!(cache.stats().skipped, 1);
         assert!(cache.get("huge").is_none());
     }

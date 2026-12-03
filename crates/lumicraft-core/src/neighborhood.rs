@@ -699,6 +699,32 @@ mod tests {
     }
 
     #[test]
+    fn three_texture_scratch_total_stays_within_8_mib() {
+        let radii = [DEHAZE_RADIUS, CLARITY_RADIUS, TEXTURE_RADIUS];
+        let block = block_scratch_bytes(&radii);
+        // 单阶段标量面：去雾在核心+14 上求 V；清晰度两块在核心+2 上并行
+        let dehaze_w = u64::from(BLOCK_WIDTH + 2 * (CLARITY_RADIUS + TEXTURE_RADIUS));
+        let dehaze_h = u64::from(BLOCK_HEIGHT + 2 * (CLARITY_RADIUS + TEXTURE_RADIUS));
+        let fine_w = u64::from(BLOCK_WIDTH + 2 * TEXTURE_RADIUS);
+        let fine_h = u64::from(BLOCK_HEIGHT + 2 * TEXTURE_RADIUS);
+        let scalar_peak = (dehaze_w * dehaze_h * 4).max(fine_w * fine_h * 4 * 2);
+        let block_peak = block + scalar_peak;
+        // Full 生产行带上限 4 MiB（服务按宽高 checked 分带），带内 sRGB8 与编码行缓冲另计
+        let band_cap = 4 * 1024 * 1024u64;
+        let srgb_band = 29 * 9000 * 4;
+        let row_scratch = IDAT_SCRATCH;
+        let total = block_peak + band_cap + srgb_band + row_scratch;
+        assert!(block_peak <= 4 * 1024 * 1024, "源块峰值 {block_peak}");
+        assert!(total <= 8 * 1024 * 1024, "调色 scratch 总量 {total}");
+        println!(
+            "texture scratch: block={block_peak} B, band={band_cap} B, srgb={srgb_band} B, total={total} B"
+        );
+    }
+
+    /// IDAT 块与 PNG 行滤波的暂存上界。
+    const IDAT_SCRATCH: u64 = 64 * 1024 + 9000 * 4;
+
+    #[test]
     fn block_scratch_is_absent_without_stages_and_bounded_when_all_on() {
         assert_eq!(
             block_scratch_bytes(&[]),

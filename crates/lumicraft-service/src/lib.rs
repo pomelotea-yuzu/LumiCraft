@@ -38,6 +38,7 @@ const SAMPLES: usize = 4;
 
 use archive::{Archive, ArchiveError, Lookup, SourceBinding, TxBarrier};
 use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudget};
+use cache::CachedImage;
 use cache::{CacheStats, WorkCache};
 use export::{ExportGate, ExportTask};
 use faults::{FaultInjector, FaultPoint};
@@ -284,7 +285,8 @@ impl EditorService {
         // 新会话＝新的离页判定：上一张图的"明确放弃"不带过来。
         self.leave_granted.store(false, Ordering::SeqCst);
         lock(&self.preview)?.reset();
-        lock(&self.cache)?.clear();
+        // 工作图缓存按键（含源身份）跨会话复用；回收由 LRU 与 Work 预算负责，
+        // 不在这里整批清空，避免切图后把仍可用的暖图白丢。
         // 没接入存档的会话（诊断入口）不参与保存队列：既不排队也不显示待保存。
         if self.archive_attached() {
             self.queue.attach(binding, persisted);
@@ -934,7 +936,7 @@ impl EditorService {
             return Err(ServiceError::Stale("plan"));
         }
         let working = self.working_for(&task.source, &verified, &plan)?;
-        let (width, height) = Self::frame_size(&plan, &working);
+        let (width, height) = Self::frame_size(&plan, &working.image);
         let _output = self.trace.timed(
             "output",
             TraceContext::source(task.source.log_label()).with_task(task.id),
@@ -949,10 +951,10 @@ impl EditorService {
         let mut staged = Staged::stage(&task.spec.target, &format!("export{}", task.id))?;
         let written = match task.spec.format {
             OutputFormat::Png => {
-                self.write_png_export(&plan, &working, (width, height), &mut staged, faults)
+                self.write_png_export(&plan, &working.image, (width, height), &mut staged, faults)
             }
             OutputFormat::Jpeg => {
-                self.write_jpeg_export(&plan, &working, (width, height), &mut staged, faults)
+                self.write_jpeg_export(&plan, &working.image, (width, height), &mut staged, faults)
             }
         };
         let _written = match written {
@@ -1170,7 +1172,7 @@ impl EditorService {
         // 计划里带着裁剪与局部渐变：预览与导出都从同一份 RenderPlan 取值执行
         Ok(execute_plan(
             &plan,
-            &working,
+            &working.image,
             self.budget.config().max_pixels,
         )?)
     }
@@ -1180,7 +1182,7 @@ impl EditorService {
         source: &SourceRef,
         bytes: &VerifiedBytes,
         plan: &RenderPlan,
-    ) -> Result<Arc<lumicraft_core::WorkingImage>, ServiceError> {
+    ) -> Result<Arc<CachedImage>, ServiceError> {
         let snapshot = &plan.snapshot;
         // 缓存的是**显影工作图**，按键只含实际影响它的上游项：改裁剪或改局部渐变
         // 都不该重跑 RAW 显影，而带局部效果的像素也绝不能被这个缓存复用出去。
