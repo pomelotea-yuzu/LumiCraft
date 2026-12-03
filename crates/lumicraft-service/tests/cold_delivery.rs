@@ -1,3 +1,5 @@
+#![allow(clippy::cast_possible_truncation)]
+
 //! T14：9000×5000 RGBA16 冷解码的方向、地标与解码样本租约。
 //!
 //! 普通图解码在转换期同时持有存储方向 RGBA16（8 B／像素）与唯一方向后浮点图
@@ -9,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use lumicraft_core::{PixelRegion, RenderTarget};
 use lumicraft_service::{
-    EditorService, PreviewDecision, PreviewEvent, ServiceError, ViewportSignature,
+    EditorService, ExportSpec, ExportStart, OutputFormat, PreviewDecision, PreviewEvent,
+    ServiceError, ViewportSignature,
 };
 
 fn repo_root() -> PathBuf {
@@ -157,6 +160,102 @@ fn cold_9000x5000_decodes_once_with_sample_lease_overlap() {
         assert_eq!(budget.rejects, 0, "{key} 正常冷解码不得被预算拒绝");
         let cache = service.cache_stats();
         assert_eq!(cache.bytes, 720_000_000, "{key} 缓存驻留必须等于浮点图");
+
+        check_cold_exports(&service, fixture, key, &path);
+    }
+}
+
+fn check_cold_exports(
+    service: &EditorService,
+    fixture: &serde_json::Value,
+    key: &str,
+    path: &Path,
+) {
+    for format in [OutputFormat::Png, OutputFormat::Jpeg] {
+        let ext = match format {
+            OutputFormat::Png => "png",
+            OutputFormat::Jpeg => "jpg",
+        };
+        let target = repo_root()
+            .join("artifacts/c05-verification")
+            .join(format!("t14-cold-{key}.{ext}"));
+        let _ = std::fs::remove_file(&target);
+        let start = service
+            .submit_export(ExportSpec {
+                snapshot: service.committed().unwrap(),
+                format,
+                target: target.clone(),
+            })
+            .unwrap();
+        let ExportStart::Accepted(task) = start else {
+            panic!("首个导出必须接纳");
+        };
+        let started = std::time::Instant::now();
+        let result = service.run_export(task.id).unwrap();
+        println!(
+            "{key} {ext} 成片 {} B, {:?}",
+            result.bytes,
+            started.elapsed()
+        );
+        let decoded = image::open(&target).unwrap().to_rgba8();
+        assert_eq!((decoded.width(), decoded.height()), (9000, 5000));
+        for landmark in fixture["landmarks"].as_array().unwrap() {
+            let rect = landmark["rect"].as_array().unwrap();
+            let (x, y) = (
+                u32::try_from(rect[0].as_u64().unwrap()).unwrap() + 8,
+                u32::try_from(rect[1].as_u64().unwrap()).unwrap() + 8,
+            );
+            let expected: Vec<u8> = landmark["rgba8"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| u8::try_from(v.as_u64().unwrap()).unwrap())
+                .collect();
+            let got = decoded.get_pixel(x, y).0;
+            match format {
+                // PNG 无损：逐字节等于清单地标
+                OutputFormat::Png => assert_eq!(
+                    got,
+                    [expected[0], expected[1], expected[2], expected[3]],
+                    "{key} PNG 地标 {} 不符",
+                    landmark["id"].as_str().unwrap_or("?")
+                ),
+                // JPEG 固定质量：按线性白展平后的颜色核对（容差 ±12）
+                OutputFormat::Jpeg => {
+                    let working: Vec<f64> = landmark["working_rgba"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_f64().unwrap())
+                        .collect();
+                    let alpha = working[3].clamp(0.0, 1.0);
+                    for channel in 0..3 {
+                        let linear = working[channel] * alpha + (1.0 - alpha);
+                        let encoded = if linear <= 0.003_130_8 {
+                            12.92 * linear
+                        } else {
+                            1.055 * linear.powf(1.0 / 2.4) - 0.055
+                        };
+                        let want = (encoded.clamp(0.0, 1.0) * 255.0).round() as i32;
+                        let delta = i32::from(got[channel]) - want;
+                        assert!(
+                            delta.abs() <= 12,
+                            "{key} JPEG 地标 {} ch{channel} 偏 {delta}（期望 {want}）",
+                            landmark["id"].as_str().unwrap_or("?")
+                        );
+                    }
+                }
+            }
+        }
+        if matches!(format, OutputFormat::Jpeg) {
+            let bytes = std::fs::read(&target).unwrap();
+            assert!(
+                bytes.windows(11).any(|w| w == b"ICC_PROFILE"),
+                "APP2 ICC 缺失"
+            );
+        }
+        // 原片摘要不变
+        assert_eq!(sha256_of(path), fixture["sha256"].as_str().unwrap());
     }
 }
 

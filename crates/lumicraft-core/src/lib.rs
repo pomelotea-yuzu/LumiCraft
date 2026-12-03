@@ -23,7 +23,10 @@ pub use document::{
     CropRect, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, GLOBAL_PARAM_KEYS, GradientEnd,
     LOCAL_PARAM_KEYS, LinearGradient, ParamScope, local_exposure_spec,
 };
-pub use exec::{Composition, ExecError, execute, execute_composed, execute_plan, target_extent};
+pub use exec::{
+    Composition, ExecError, execute, execute_composed, execute_full_band, execute_plan,
+    target_extent,
+};
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
 pub use op::{BlendMode, EdgeMode, HslRange, Op};

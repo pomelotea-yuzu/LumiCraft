@@ -25,13 +25,16 @@ use std::time::Duration;
 
 pub use lumicraft_core::{
     Domain, EditDocument, ImagingSnapshot, ParamKey, ParamSet, ParamValue, RenderPlan,
-    RenderTarget, SourceKind, execute, execute_plan,
+    RenderTarget, SourceKind, execute, execute_full_band, execute_plan,
 };
 use lumicraft_io::{
     Limits, OutcomeJournal, RawAxes, ReadOnlyInput, SourceRef, Staged, TerminalState,
     VerifiedBytes, exposure_plan, inspect, reopen_and_verify, reuse_session, to_srgb8,
     working_with_axes,
 };
+
+/// RGBA 每像素样本数。
+const SAMPLES: usize = 4;
 
 use archive::{Archive, ArchiveError, Lookup, SourceBinding, TxBarrier};
 use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudget};
@@ -926,38 +929,39 @@ impl EditorService {
         )?;
         self.faults.pause(FaultPoint::BeforeExecute);
         self.require_not_cancelled(task)?;
-        let delivered = self.render(
-            &task.source,
-            &verified,
-            &task.spec.snapshot,
-            RenderTarget::Full,
-            &task.plan_id,
-        )?;
+        let plan = RenderPlan::compile(&task.spec.snapshot, RenderTarget::Full)?;
+        if plan.plan_id != task.plan_id {
+            return Err(ServiceError::Stale("plan"));
+        }
+        let working = self.working_for(&task.source, &verified, &plan)?;
+        let (width, height) = Self::frame_size(&plan, &working);
         let _output = self.trace.timed(
             "output",
             TraceContext::source(task.source.log_label()).with_task(task.id),
         );
-        let pixels = to_srgb8(&delivered, task.spec.format.alpha());
         let _encode = self.trace.timed(
             "encode",
             TraceContext::source(task.source.log_label()).with_task(task.id),
         );
-        let encoded = match task.spec.format {
-            OutputFormat::Png => lumicraft_io::encode_png(&pixels)?,
-            OutputFormat::Jpeg => lumicraft_io::encode_jpeg(&pixels)?,
-        };
-        let _encode = self.budget.try_acquire(
-            BudgetKind::Encode,
-            u64::try_from(encoded.len()).unwrap_or(u64::MAX),
-        )?;
         let _slot = self.budget.try_acquire(BudgetKind::ExportSlot, 1)?;
         let faults = self.faults.file_fault();
         let mut journal = OutcomeJournal::new();
         let mut staged = Staged::stage(&task.spec.target, &format!("export{}", task.id))?;
-        if let Err(e) = staged.write(&encoded, &faults) {
-            let _ = journal.record(TerminalState::Failed("write"));
-            return Err(e.into());
-        }
+        let written = match task.spec.format {
+            OutputFormat::Png => {
+                self.write_png_export(&plan, &working, (width, height), &mut staged, faults)
+            }
+            OutputFormat::Jpeg => {
+                self.write_jpeg_export(&plan, &working, (width, height), &mut staged, faults)
+            }
+        };
+        let _written = match written {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = journal.record(TerminalState::Failed("write"));
+                return Err(e);
+            }
+        };
         self.faults.pause(FaultPoint::BeforePublish);
         if self.cancelled(task) {
             staged.cancel(&mut journal)?;
@@ -978,6 +982,156 @@ impl EditorService {
             bytes: written,
             terminal: TerminalState::Published,
         })
+    }
+
+    /// 成片网格尺寸：有裁剪时等于裁后尺寸。
+    fn frame_size(plan: &RenderPlan, working: &lumicraft_core::WorkingImage) -> (u32, u32) {
+        match plan.snapshot.crop {
+            Some(crop) => (crop.width, crop.height),
+            None => (working.width(), working.height()),
+        }
+    }
+
+    /// 生产 Full 的行带高度：每带不超过 4 MiB 的 `RGBAf32` 行。
+    fn band_rows(width: u32) -> u32 {
+        let row_bytes = u64::from(width).saturating_mul(16).max(1);
+        let rows = (4 * 1024 * 1024 / row_bytes).clamp(1, 1024);
+        u32::try_from(rows).unwrap_or(1)
+    }
+
+    /// 成片网格是否全不透明：PNG 用它预判 RGB／RGBA 颜色类型。
+    fn frame_is_opaque(plan: &RenderPlan, working: &lumicraft_core::WorkingImage) -> bool {
+        let (x0, y0, width, height) = match plan.snapshot.crop {
+            Some(crop) => (crop.x, crop.y, crop.width, crop.height),
+            None => (0, 0, working.width(), working.height()),
+        };
+        for y in y0..y0 + height {
+            for x in x0..x0 + width {
+                if working.pixel(x, y).map(|px| px[3]) != Some(1.0) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// 分带把成片填进紧凑 RGB8（JPEG 用，不先建整幅 RGBA8）。
+    fn frame_rgb8(
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        size: (u32, u32),
+    ) -> Result<Vec<u8>, ServiceError> {
+        let (width, height) = size;
+        let bytes = usize::try_from(u64::from(width) * u64::from(height) * 3)
+            .map_err(|_| ServiceError::Budget("encode_overflow"))?;
+        let mut rgb = Vec::with_capacity(bytes);
+        let band = Self::band_rows(width);
+        let mut y = 0u32;
+        while y < height {
+            let rows = band.min(height - y);
+            let band_image = execute_full_band(plan, working, y, rows)?;
+            let srgb = to_srgb8(
+                &band_image,
+                lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
+            );
+            for px in srgb.rgba.chunks(SAMPLES) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            y += rows;
+        }
+        Ok(rgb)
+    }
+
+    /// 分带把 Full 直接写成 PNG 流：不物化整幅 RGBA8、filtered 向量或整段 IDAT。
+    fn stream_png(
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        size: (u32, u32),
+        opaque: bool,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<(), ServiceError> {
+        let (width, height) = size;
+        let mut png = lumicraft_io::PngRowWriter::new(writer, width, height, opaque)?;
+        let channels = png.channels();
+        let band = Self::band_rows(width);
+        let mut row = Vec::new();
+        let mut y = 0u32;
+        while y < height {
+            let rows = band.min(height - y);
+            let band_image = execute_full_band(plan, working, y, rows)?;
+            let srgb = to_srgb8(&band_image, lumicraft_io::AlphaHandling::Keep);
+            let row_rgba = usize::try_from(u64::from(width) * 4)
+                .map_err(|_| ServiceError::Budget("encode_overflow"))?;
+            for band_row in 0..rows {
+                let start = band_row as usize * row_rgba;
+                row.clear();
+                for px in srgb.rgba[start..start + row_rgba].chunks(SAMPLES) {
+                    if channels == 3 {
+                        row.extend_from_slice(&px[..3]);
+                    } else {
+                        row.extend_from_slice(px);
+                    }
+                }
+                png.write_row(&row)?;
+            }
+            y += rows;
+        }
+        png.finish()?;
+        Ok(())
+    }
+
+    fn write_png_export(
+        &self,
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        size: (u32, u32),
+        staged: &mut Staged,
+        faults: lumicraft_io::Faults,
+    ) -> Result<u64, ServiceError> {
+        let opaque = Self::frame_is_opaque(plan, working);
+        let _encode_lease = self
+            .budget
+            .try_acquire(BudgetKind::Encode, lumicraft_io::PNG_STREAM_BYTES)?;
+        let mut failure: Option<ServiceError> = None;
+        let result = staged.write_with(&faults, |writer| {
+            match Self::stream_png(plan, working, size, opaque, writer) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(lumicraft_io::IoError::new(
+                        lumicraft_io::Stage::Encode,
+                        lumicraft_io::IoErrorCode::EncodeFailed,
+                    ))
+                }
+            }
+        });
+        match result {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => Err(failure.unwrap_or_else(|| error.into())),
+        }
+    }
+
+    fn write_jpeg_export(
+        &self,
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        size: (u32, u32),
+        staged: &mut Staged,
+        faults: lumicraft_io::Faults,
+    ) -> Result<u64, ServiceError> {
+        let (width, height) = size;
+        let rgb_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(3))
+            .ok_or(ServiceError::Budget("encode_overflow"))?;
+        let _rgb_lease = self.budget.try_acquire(BudgetKind::Encode, rgb_bytes)?;
+        let rgb = Self::frame_rgb8(plan, working, size)?;
+        let encoded = lumicraft_io::encode_jpeg_rgb(width, height, &rgb)?;
+        drop(rgb);
+        let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+        let _encoded_lease = self.budget.try_acquire(BudgetKind::Encode, encoded_len)?;
+        staged.write(&encoded, &faults)?;
+        Ok(encoded_len)
     }
 
     fn require_not_cancelled(&self, task: &ExportTask) -> Result<(), ServiceError> {

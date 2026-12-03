@@ -175,23 +175,7 @@ pub fn encode_png(pixels: &Srgb8) -> Result<Vec<u8>, IoError> {
     let mut prev = vec![0u8; row];
     for y in 0..pixels.height as usize {
         let line = &src[y * row..(y + 1) * row];
-        let mut best_cost = u64::MAX;
-        let mut best_filter = 0u8;
-        let mut best_line: Vec<u8> = Vec::new();
-        for filter in 0u8..=4 {
-            let candidate = apply_filter(filter, line, &prev, bpp);
-            let cost = candidate.iter().fold(0u64, |acc, b| {
-                // 距 0 与距 256 取较小者：这就是"逐行最小字节和"的判据
-                let v = u64::from(*b);
-                acc + v.min(256 - v)
-            });
-            if cost < best_cost {
-                best_cost = cost;
-                best_filter = filter;
-                best_line = candidate;
-            }
-        }
-        let (filter, candidate) = (best_filter, best_line);
+        let (filter, candidate) = filter_row(line, &prev, bpp);
         filtered.push(filter);
         filtered.extend_from_slice(&candidate);
         prev = line.to_vec();
@@ -222,6 +206,166 @@ pub fn encode_png(pixels: &Srgb8) -> Result<Vec<u8>, IoError> {
     write_chunk(&mut out, *b"IDAT", &idat);
     write_chunk(&mut out, *b"IEND", &[]);
     Ok(out)
+}
+
+/// IDAT 分块大小：压缩流每积满一块就写成独立的 IDAT，不全量驻留。
+const IDAT_CHUNK_BYTES: usize = 64 * 1024;
+/// 流式 PNG 在 Encode 名下预留的缓冲量：IDAT 块 + zlib 内部窗口的保守估计。
+pub const PNG_STREAM_BYTES: u64 = 256 * 1024;
+
+/// PNG 的逐行写入器：IHDR/sRGB/gAMA/cHRM 后，行滤波与 zlib 流式 IDAT、IEND。
+///
+/// 生产 `Full` 导出用它把分带取出的行走同一量化器直接写进 `Staged` 暂存，
+/// 不物化整幅 RGBA8、filtered 向量或整段 IDAT。
+pub struct PngRowWriter<W: Write> {
+    encoder: Option<ZlibEncoder<IdatSink<W>>>,
+    width: u32,
+    height: u32,
+    channels: usize,
+    prev: Vec<u8>,
+    written_rows: u32,
+}
+
+/// 压缩字节的落点：积满 `IDAT_CHUNK_BYTES` 就写一个 IDAT 块。
+struct IdatSink<W: Write> {
+    inner: W,
+    buffer: Vec<u8>,
+}
+
+impl<W: Write> IdatSink<W> {
+    fn finish(mut self) -> std::io::Result<W> {
+        if !self.buffer.is_empty() {
+            let chunk = std::mem::take(&mut self.buffer);
+            write_chunk_to(&mut self.inner, *b"IDAT", &chunk)?;
+        }
+        write_chunk_to(&mut self.inner, *b"IEND", &[])?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for IdatSink<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(data);
+        while self.buffer.len() >= IDAT_CHUNK_BYTES {
+            let chunk: Vec<u8> = self.buffer.drain(..IDAT_CHUNK_BYTES).collect();
+            write_chunk_to(&mut self.inner, *b"IDAT", &chunk)?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_chunk_to<W: Write>(out: &mut W, kind: [u8; 4], data: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    out.write_all(&len.to_be_bytes())?;
+    let mut body = Vec::with_capacity(4 + data.len());
+    body.extend_from_slice(&kind);
+    body.extend_from_slice(data);
+    out.write_all(&body)?;
+    out.write_all(&crc32(&body).to_be_bytes())
+}
+
+impl<W: Write> PngRowWriter<W> {
+    /// 写文件头并准备压缩流；`opaque` 决定 3（RGB）或 4（RGBA）通道。
+    ///
+    /// # Errors
+    ///
+    /// 尺寸为 0 或写头失败。
+    pub fn new(mut writer: W, width: u32, height: u32, opaque: bool) -> Result<Self, IoError> {
+        if width == 0 || height == 0 {
+            return Err(encode_failed("输出尺寸为 0"));
+        }
+        let channels = if opaque { 3 } else { 4 };
+        writer
+            .write_all(b"\x89PNG\r\n\x1a\n")
+            .map_err(|_| encode_failed("PNG 签名写入失败"))?;
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8);
+        ihdr.push(if opaque { 2 } else { 6 });
+        ihdr.extend_from_slice(&[0, 0, 0]);
+        for (kind, data) in [
+            (*b"IHDR", &ihdr[..]),
+            (*b"sRGB", &[1u8][..]),
+            (*b"gAMA", &45_454u32.to_be_bytes()[..]),
+            (*b"cHRM", &srgb_chrm()[..]),
+        ] {
+            write_chunk_to(&mut writer, kind, data)
+                .map_err(|_| encode_failed("PNG 头块写入失败"))?;
+        }
+        let sink = IdatSink {
+            inner: writer,
+            buffer: Vec::with_capacity(IDAT_CHUNK_BYTES),
+        };
+        let encoder = ZlibEncoder::new(sink, Compression::new(u32::from(PNG_ZLIB_LEVEL)));
+        let row = usize::try_from(u64::from(width) * channels as u64)
+            .map_err(|_| encode_failed("行长度溢出"))?;
+        Ok(Self {
+            encoder: Some(encoder),
+            width,
+            height,
+            channels,
+            prev: vec![0u8; row],
+            written_rows: 0,
+        })
+    }
+
+    #[must_use]
+    pub const fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// 写入一行紧凑像素（RGB 或 RGBA，按 `new` 的 `opaque`）。
+    ///
+    /// # Errors
+    ///
+    /// 行长度不符、行数超出或压缩流写失败。
+    pub fn write_row(&mut self, row: &[u8]) -> Result<(), IoError> {
+        let expected = usize::try_from(u64::from(self.width) * self.channels as u64)
+            .map_err(|_| encode_failed("行长度溢出"))?;
+        if row.len() != expected {
+            return Err(encode_failed("行长度与尺寸不符"));
+        }
+        if self.written_rows >= self.height {
+            return Err(encode_failed("写入行数超出高度"));
+        }
+        let (filter, filtered) = filter_row(row, &self.prev, self.channels);
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or_else(|| encode_failed("编码器已收尾"))?;
+        encoder
+            .write_all(&[filter])
+            .and_then(|()| encoder.write_all(&filtered))
+            .map_err(|_| encode_failed("zlib 写入失败"))?;
+        self.prev.copy_from_slice(row);
+        self.written_rows += 1;
+        Ok(())
+    }
+
+    /// 收尾：flush 压缩流、写剩余 IDAT 与 IEND，返回底层写入器。
+    ///
+    /// # Errors
+    ///
+    /// 行数不足或压缩／写块失败。
+    pub fn finish(mut self) -> Result<W, IoError> {
+        if self.written_rows != self.height {
+            return Err(encode_failed("PNG 行数不足"));
+        }
+        let encoder = self
+            .encoder
+            .take()
+            .ok_or_else(|| encode_failed("编码器已收尾"))?;
+        let sink = encoder
+            .finish()
+            .map_err(|_| encode_failed("zlib 收尾失败"))?;
+        sink.finish().map_err(|_| encode_failed("PNG 收尾写入失败"))
+    }
 }
 
 fn srgb_chrm() -> [u8; 32] {
@@ -280,6 +424,27 @@ fn apply_filter(filter: u8, line: &[u8], prev: &[u8], bpp: usize) -> Vec<u8> {
     out
 }
 
+/// 挑"过滤后字节绝对值和"最小的一行滤波（None/Sub/Up/Avg/Paeth），与编码器设置一致。
+fn filter_row(line: &[u8], prev: &[u8], bpp: usize) -> (u8, Vec<u8>) {
+    let mut best_cost = u64::MAX;
+    let mut best_filter = 0u8;
+    let mut best_line = Vec::new();
+    for filter in 0u8..=4 {
+        let candidate = apply_filter(filter, line, prev, bpp);
+        let cost = candidate.iter().fold(0u64, |acc, byte| {
+            // 距 0 与距 256 取较小者：这就是"逐行最小字节和"的判据
+            let value = u64::from(*byte);
+            acc + value.min(256 - value)
+        });
+        if cost < best_cost {
+            best_cost = cost;
+            best_filter = filter;
+            best_line = candidate;
+        }
+    }
+    (best_filter, best_line)
+}
+
 /// Paeth 预测子。三个入参都是字节量，用 i32 计算不会溢出也不会回绕。
 fn paeth(left: i32, up: i32, up_left: i32) -> i32 {
     let p = left + up - up_left;
@@ -312,18 +477,31 @@ fn crc32(data: &[u8]) -> u32 {
 ///
 /// 尺寸非法或编码失败。
 pub fn encode_jpeg(pixels: &Srgb8) -> Result<Vec<u8>, IoError> {
-    if pixels.width == 0 || pixels.height == 0 {
+    encode_jpeg_rgb(pixels.width, pixels.height, &pixels.rgb())
+}
+
+/// 用已展平的紧凑 RGB8 直接编码 JPEG（生产导出按分带填这块缓冲，不再先建 RGBA8）。
+///
+/// # Errors
+///
+/// 尺寸非法、缓冲长度不符或编码失败。
+pub fn encode_jpeg_rgb(width: u32, height: u32, buffer: &[u8]) -> Result<Vec<u8>, IoError> {
+    if width == 0 || height == 0 {
         return Err(IoError::with_note(
             Stage::Encode,
             IoErrorCode::EncodeFailed,
             "输出尺寸为 0",
         ));
     }
+    let expected = usize::try_from(u64::from(width) * u64::from(height) * 3)
+        .map_err(|_| encode_failed("RGB 缓冲长度溢出"))?;
+    if buffer.len() != expected {
+        return Err(encode_failed("RGB 缓冲与尺寸不符"));
+    }
     let mut out = Vec::new();
     {
         // JPEG 没有 alpha：进来的必须已经是展平后的缓冲
-        let buffer = pixels.rgb();
-        let rgb = image::RgbImage::from_raw(pixels.width, pixels.height, buffer)
+        let rgb = image::RgbImage::from_raw(width, height, buffer.to_vec())
             .ok_or_else(|| encode_failed("RGB 缓冲与尺寸不符"))?;
         let mut encoder =
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
@@ -368,7 +546,11 @@ fn encode_failed(note: &'static str) -> IoError {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss
+    )]
 
     use super::*;
     use crate::declarations::{jpeg_declarations, png_declarations};
@@ -450,6 +632,55 @@ mod tests {
             matches!(verdict, crate::declarations::ColorDeclaration::Srgb),
             "自家分流器没把 sRGB 块认出来：{verdict:?}"
         );
+    }
+
+    #[test]
+    fn streaming_png_writer_matches_in_memory_pixels_and_tags() {
+        for alpha in [255u8, 137] {
+            let mut img = WorkingImage::zeros(9, 5).unwrap();
+            for y in 0..5 {
+                for x in 0..9 {
+                    let r = (x as f32) / 8.0;
+                    let g = (y as f32) / 4.0;
+                    img.set_pixel(x, y, [r, g, 0.5, f32::from(alpha) / 255.0]);
+                }
+            }
+            let pixels = to_srgb8(&img, AlphaHandling::Keep);
+            let mut out = Vec::new();
+            {
+                let mut writer = PngRowWriter::new(&mut out, 9, 5, pixels.opaque).unwrap();
+                let row_len = 9 * writer.channels();
+                let mut offset = 0usize;
+                while offset < pixels.rgba.len() {
+                    let (filtered, len) = if pixels.opaque {
+                        let mut rgb = Vec::with_capacity(row_len);
+                        for px in pixels.rgba[offset..offset + 36].chunks(4) {
+                            rgb.extend_from_slice(&px[..3]);
+                        }
+                        (rgb, 27)
+                    } else {
+                        (pixels.rgba[offset..offset + 36].to_vec(), 36)
+                    };
+                    let _ = len;
+                    writer.write_row(&filtered).unwrap();
+                    offset += 36;
+                }
+                writer.finish().unwrap();
+            }
+            let decoded = image::load_from_memory(&out).unwrap().to_rgba8();
+            for y in 0..5 {
+                for x in 0..9 {
+                    let got = decoded.get_pixel(x, y).0;
+                    let want = &pixels.rgba[((y * 9 + x) * 4) as usize..][..4];
+                    assert_eq!(got, [want[0], want[1], want[2], want[3]]);
+                }
+            }
+            let tags: Vec<Vec<u8>> = chunks(&out).into_iter().map(|(tag, _)| tag).collect();
+            assert!(tags.iter().any(|t| t == b"sRGB"));
+            assert!(tags.iter().any(|t| t == b"gAMA"));
+            assert!(tags.iter().any(|t| t == b"cHRM"));
+            assert_eq!(tags.last().map(Vec::as_slice), Some(&b"IEND"[..]));
+        }
     }
 
     #[test]

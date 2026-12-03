@@ -15,7 +15,7 @@
 //! 保证范围按设计写死：**进程强杀安全，不承诺断电恢复**。std 没有目录同步 API，
 //! `link` 落盘的强度不以掉电为前提。
 
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{IoError, IoErrorCode, Stage};
@@ -90,6 +90,33 @@ impl OutcomeJournal {
 }
 
 /// 已暂存但未发布的成片。未走到 [`Self::publish`] 就丢弃时，临时文件被清掉。
+/// 流式写入的计数与故障注入点：只写首块的一半就失败，模拟写满。
+struct StreamSink<W: Write> {
+    inner: W,
+    written: u64,
+    inject_failure: bool,
+    failed_once: bool,
+}
+
+impl<W: Write> Write for StreamSink<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.inject_failure && !self.failed_once {
+            self.failed_once = true;
+            let half = data.len() / 2;
+            self.inner.write_all(&data[..half])?;
+            self.written += half as u64;
+            return Err(std::io::Error::other("注入：写入中断"));
+        }
+        self.inner.write_all(data)?;
+        self.written += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[derive(Debug)]
 pub struct Staged {
     tmp: PathBuf,
@@ -182,6 +209,60 @@ impl Staged {
     #[must_use]
     pub fn target_path(&self) -> &Path {
         &self.target
+    }
+
+    /// 流式写入：`produce` 直接写临时文件，适合逐带编码的大图。
+    ///
+    /// 注入语义与 [`Self::write`] 相同：`BeforeWrite` 在产生任何字节前失败，
+    /// `DuringWrite` 写入首个数据块的一半后失败，`OnSync` 在完整写入后失败；
+    /// 失败一律只留下临时文件，由取消／清理路径回收。
+    ///
+    /// # Errors
+    ///
+    /// 注入的写失败／同步失败或实际 IO 错误。
+    pub fn write_with<F>(&mut self, faults: &Faults, produce: F) -> Result<u64, IoError>
+    where
+        F: FnOnce(&mut dyn Write) -> Result<(), IoError>,
+    {
+        if matches!(faults, Faults::BeforeWrite) {
+            return Err(publish_error(
+                IoErrorCode::DiskWriteFailed,
+                "注入：编码未完成",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.tmp)
+            .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?;
+        let mut sink = StreamSink {
+            inner: BufWriter::new(file),
+            written: 0,
+            inject_failure: matches!(faults, Faults::DuringWrite),
+            failed_once: false,
+        };
+        if let Err(error) = produce(&mut sink) {
+            if sink.failed_once {
+                return Err(publish_error(
+                    IoErrorCode::DiskWriteFailed,
+                    "注入：写入中断",
+                ));
+            }
+            return Err(error);
+        }
+        sink.flush()
+            .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?;
+        if matches!(faults, Faults::OnSync) {
+            return Err(publish_error(
+                IoErrorCode::DiskWriteFailed,
+                "注入：同步失败",
+            ));
+        }
+        sink.inner
+            .get_ref()
+            .sync_all()
+            .map_err(|e| classify(&e, IoErrorCode::DiskWriteFailed))?;
+        self.bytes = sink.written;
+        Ok(self.bytes)
     }
 
     /// 原子发布：`hard_link(临时 → 目标)` 然后删临时。目标已存在即失败且**不覆盖**。
@@ -356,6 +437,44 @@ mod tests {
             std::fs::read_dir(&d).unwrap().count() == 1,
             "不应留下临时文件"
         );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn streaming_write_publishes_and_injects_failures_before_the_target_name() {
+        let d = dir("stream");
+        let target = d.join("out.png");
+        let mut journal = OutcomeJournal::new();
+        let mut staged = Staged::stage(&target, "s1").unwrap();
+        let written = staged
+            .write_with(&Faults::None, |writer| {
+                writer.write_all(b"abc").map_err(|_| {
+                    crate::error::IoError::new(Stage::Encode, IoErrorCode::EncodeFailed)
+                })?;
+                writer.write_all(b"def").map_err(|_| {
+                    crate::error::IoError::new(Stage::Encode, IoErrorCode::EncodeFailed)
+                })
+            })
+            .unwrap();
+        assert_eq!(written, 6);
+        staged.publish(&Faults::None, &mut journal).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"abcdef");
+
+        for faults in [Faults::BeforeWrite, Faults::DuringWrite, Faults::OnSync] {
+            let target = d.join(format!("fail-{faults:?}.png"));
+            let mut staged = Staged::stage(&target, "s2").unwrap();
+            let e = staged
+                .write_with(&faults, |writer| {
+                    writer.write_all(&[7u8; 64]).map_err(|_| {
+                        crate::error::IoError::new(Stage::Encode, IoErrorCode::EncodeFailed)
+                    })
+                })
+                .unwrap_err();
+            assert_eq!(e.stage(), Stage::Publish, "{faults:?} 应报写盘失败: {e}");
+            let mut journal = OutcomeJournal::new();
+            staged.cancel(&mut journal).unwrap();
+            assert!(!target.exists(), "{faults:?} 不得留下目标名");
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 

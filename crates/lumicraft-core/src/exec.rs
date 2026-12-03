@@ -223,6 +223,53 @@ pub fn execute_plan(
     )
 }
 
+/// 分带交付 Full：返回裁后网格中从 `first_row` 起的 `rows` 行（含点算子与质感）。
+///
+/// 导出用它逐带取片：不物化全幅浮点输出副本，每带只是源块处理后的行，
+/// 局部渐变仍按源坐标计算。
+///
+/// # Errors
+///
+/// 行范围越出成片网格或执行失败。
+pub fn execute_full_band(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    first_row: u32,
+    rows: u32,
+) -> Result<WorkingImage, ExecError> {
+    let bounds = (input.width(), input.height());
+    let frame = composed_frame(plan.snapshot.crop, bounds)?;
+    let outside = rows == 0
+        || first_row >= frame.height
+        || first_row
+            .checked_add(rows)
+            .is_none_or(|end| end > frame.height);
+    if outside {
+        return Err(ExecError::RegionOutside {
+            region: PixelRegion {
+                x: 0,
+                y: first_row,
+                width: frame.width,
+                height: rows,
+            },
+            bounds: (frame.width, frame.height),
+        });
+    }
+    execute_with(
+        input,
+        &Composition::of(plan),
+        &RenderTarget::Region(PixelRegion {
+            x: 0,
+            y: first_row,
+            width: frame.width,
+            height: rows,
+        }),
+        u64::MAX,
+        PointOps::from_plan(plan),
+        plan.neighborhood_ops(),
+    )
+}
+
 /// 带构图配方的执行。
 ///
 /// # Errors
@@ -1708,6 +1755,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn full_bands_stitch_into_the_single_full_result() {
+        // 裁剪 + 纹理：逐带结果必须与一次性 Full 同坐标逐字节相同
+        let src = gray_cosine(300, 40, 4.0);
+        let mut snapshot = detail_snapshot(&[("detail.texture", 0.5)]);
+        snapshot.crop = Some(CropRect {
+            x: 17,
+            y: 3,
+            width: 260,
+            height: 35,
+        });
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let full = execute_plan(&plan, &src, ALL).unwrap();
+        assert_eq!((full.width(), full.height()), (260, 35));
+        for (first, rows) in [(0u32, 7u32), (7, 11), (18, 17)] {
+            let band = execute_full_band(&plan, &src, first, rows).unwrap();
+            assert_eq!((band.width(), band.height()), (260, rows));
+            for y in 0..rows {
+                for x in 0..260 {
+                    assert_eq!(
+                        band.pixel(x, y).unwrap(),
+                        full.pixel(x, first + y).unwrap(),
+                        "带 {first}+{rows} 在 ({x},{y}) 不一致"
+                    );
+                }
+            }
+        }
+        assert!(
+            execute_full_band(&plan, &src, 30, 10).is_err(),
+            "越界行带必须拒绝"
+        );
     }
 
     #[test]
