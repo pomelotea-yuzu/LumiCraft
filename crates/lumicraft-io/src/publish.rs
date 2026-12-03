@@ -547,13 +547,34 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// 同一个目录里两个只差大小写的名字是否指向同一个文件（APFS 默认折叠，ext4 不折叠）。
+    #[cfg(unix)]
+    fn folds_case(lower: &Path, other: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(lower), std::fs::metadata(other)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+
+    /// 以 root 运行时权限位挡不住写入（CI 容器就是 root），据此放宽为"能否真的写进去"。
+    fn effective_uid_is_root() -> bool {
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| o.stdout == b"0\n")
+    }
+
     #[test]
-    fn case_insensitive_alias_is_refused() {
-        // APFS 大小写不敏感：out.png 已存在时发布 Out.PNG 必须被拒且不改写内容
+    fn case_alias_never_overwrites_existing_bytes() {
+        // APFS 等折叠大小写的文件系统上，out.png 已存在时发布 Out.PNG 必须被拒；
+        // 区分大小写的文件系统（Linux ext4）上它们本就是两个文件，此时要保证的不变量是
+        // "这次发布不许改动既有文件的字节"。两种情形都做真断言，不靠跳过蒙过去。
         let d = dir("case");
         let existing = d.join("out.png");
         std::fs::write(&existing, b"LOWER-CASE-ORIGINAL").unwrap();
         let alias = d.join("Out.PNG");
+        let folded = folds_case(&existing, &alias);
         let mut journal = OutcomeJournal::new();
         // 有些文件系统会直接拒绝同名创建，同样是正确结果
         let Ok(mut staged) = Staged::stage(&alias, "t9") else {
@@ -562,8 +583,36 @@ mod tests {
         };
         staged.write(DATA, &Faults::None).unwrap();
         let published = staged.publish(&Faults::None, &mut journal);
-        assert!(published.is_err(), "大小写别名被当成新文件覆盖了");
+        if folded {
+            assert!(published.is_err(), "大小写别名被当成新文件覆盖了");
+        } else {
+            assert!(
+                published.is_ok(),
+                "不折叠大小写的文件系统上 Out.PNG 是新目标，不该报错: {published:?}"
+            );
+        }
         assert_eq!(std::fs::read(&existing).unwrap(), b"LOWER-CASE-ORIGINAL");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// 入场失败的另一种"写不出临时文件"：目标的父路径不是目录。
+    /// 与权限位无关，因此 root 也一样成立——`unwritable_directory_fails_at_staging`
+    /// 在容器里退化成这一种判据，先由本用例在任意权限下钉住错误阶段与错误码。
+    #[test]
+    fn non_directory_parent_fails_at_staging() {
+        let d = dir("notdir");
+        let blocker = d.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let e =
+            Staged::stage(&blocker.join("out.png"), "t10b").expect_err("父路径不是目录必须报错");
+        assert_eq!(e.stage(), Stage::Publish);
+        assert!(
+            matches!(
+                e.code(),
+                IoErrorCode::DiskWriteFailed | IoErrorCode::Permission | IoErrorCode::NotFound
+            ),
+            "实际错误 {e:?}"
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -573,6 +622,26 @@ mod tests {
         let ro = d.join("locked");
         std::fs::create_dir(&ro).unwrap();
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if effective_uid_is_root() {
+            // root 绕过权限位：换成对 root 同样成立的"这一处写不出临时文件"——
+            // 目标的父路径不是目录。不变量不变：必须在入场（stage）阶段就失败，
+            // 不得留下临时文件，更不得进入发布。
+            let blocker = ro.join("not-a-dir");
+            std::fs::write(&blocker, b"x").unwrap();
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let e = Staged::stage(&blocker.join("out.png"), "t10")
+                .expect_err("父路径不是目录时必须在入场就失败");
+            assert_eq!(e.stage(), Stage::Publish);
+            assert!(
+                matches!(
+                    e.code(),
+                    IoErrorCode::DiskWriteFailed | IoErrorCode::Permission | IoErrorCode::NotFound
+                ),
+                "实际错误 {e:?}"
+            );
+            std::fs::remove_dir_all(&d).ok();
+            return;
+        }
         let e = Staged::stage(&ro.join("out.png"), "t10").expect_err("不可写目录必须报错");
         assert_eq!(e.stage(), Stage::Publish);
         assert!(matches!(
