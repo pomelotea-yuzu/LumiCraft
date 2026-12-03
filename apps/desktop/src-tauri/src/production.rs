@@ -847,7 +847,8 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
     let cache = state.service.cache_stats();
     let budget = state.service.budget_snapshot();
     let summary = state.service.trace_summary();
-    json!({
+    let out = json!({
+        "event": "diag",
         "source": state.service.open_info().map(|i| i.source_id),
         "revision": state.service.committed().map(|s| s.revision),
         "imagingId": state.service.committed().map(|s| s.imaging_id()),
@@ -867,7 +868,11 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
         "memoryScope": lumicraft_service::MEMORY_BOUNDARY,
         "ipcClockScope": lumicraft_service::IPC_BOUNDARY,
         "lastError": state.last_error.lock().map_or(None, |e| e.clone()),
-    })
+    });
+    // 光把诊断回给前端，自动化与事后复核就只能靠截屏读字；同一份快照落一行，
+    // W07 的预算租约与缓存驻留才有可复跑的出处。
+    let _ = append_line(&state.log_dir, "production.jsonl", &out.to_string());
+    out
 }
 
 /// 6.3：前端只回传 ipc/draw 两个时间点和脱敏细节，不回传像素或路径。

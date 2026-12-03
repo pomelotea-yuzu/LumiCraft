@@ -40,7 +40,7 @@ pub struct WorkCache {
     entries: HashMap<String, CachedWork>,
     lru: VecDeque<String>,
     max_bytes: u64,
-    bytes: u64,
+    /// 驻留字节直接记在 `stats.bytes` 上，避免"内部有数、诊断读出来永远是 0"。
     stats: CacheStats,
     budget: Arc<ResourceBudget>,
 }
@@ -52,7 +52,6 @@ impl WorkCache {
             entries: HashMap::new(),
             lru: VecDeque::new(),
             max_bytes,
-            bytes: 0,
             stats: CacheStats::default(),
             budget: Arc::clone(budget),
         }
@@ -89,7 +88,7 @@ impl WorkCache {
             self.stats.skipped += 1;
             return Ok(Arc::new(image));
         }
-        while self.bytes > self.max_bytes.saturating_sub(bytes) && !self.lru.is_empty() {
+        while self.stats.bytes > self.max_bytes.saturating_sub(bytes) && !self.lru.is_empty() {
             let victim = self
                 .lru
                 .pop_front()
@@ -109,7 +108,7 @@ impl WorkCache {
         );
         self.lru.retain(|k| k != key);
         self.lru.push_back(key.to_string());
-        self.bytes += bytes;
+        self.stats.bytes += bytes;
         self.stats.inserts += 1;
         Ok(shared)
     }
@@ -123,7 +122,7 @@ impl WorkCache {
     /// 那是明确的预算拒绝，不是质量退路。
     pub fn reserve(&mut self, needed: u64) -> bool {
         let mut evicted = false;
-        while self.bytes > self.max_bytes.saturating_sub(needed) {
+        while self.stats.bytes > self.max_bytes.saturating_sub(needed) {
             let Some(victim) = self.lru.pop_front() else {
                 break;
             };
@@ -159,7 +158,7 @@ impl WorkCache {
 
     fn drop_entry(&mut self, key: &str) {
         if let Some(entry) = self.entries.remove(key) {
-            self.bytes = self.bytes.saturating_sub(entry.bytes);
+            self.stats.bytes = self.stats.bytes.saturating_sub(entry.bytes);
         }
     }
 }
@@ -222,6 +221,30 @@ mod tests {
         assert_eq!(cache.stats().hits, 1);
         assert!(cache.get("a").is_some());
         assert_eq!(budget.snapshot().work, 2 * 2 * 4 * 4);
+    }
+
+    #[test]
+    fn stats_report_resident_bytes_not_always_zero() {
+        // W07 的真 GUI 采样发现诊断里的 `cache.bytes` 永远是 0：驻留记在结构体的
+        // 私有字段上，`stats()` 返回的却是另一份计数。两边必须是同一个数。
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig::default()));
+        let per = 2 * 2 * 4 * 4;
+        let mut cache = WorkCache::new(&budget, per * 4);
+        assert_eq!(cache.stats().bytes, 0);
+        cache.insert("a", image(0.1)).unwrap();
+        assert_eq!(cache.stats().bytes, per);
+        assert_eq!(
+            budget.snapshot().work,
+            cache.stats().bytes,
+            "报告值必须等于真实持有的 Work 租约"
+        );
+        cache.insert("b", image(0.2)).unwrap();
+        assert_eq!(cache.stats().bytes, per * 2);
+        assert!(cache.evict("b"));
+        assert_eq!(cache.stats().bytes, per);
+        cache.clear();
+        assert_eq!(cache.stats().bytes, 0);
+        assert_eq!(budget.snapshot().work, 0);
     }
 
     #[test]
