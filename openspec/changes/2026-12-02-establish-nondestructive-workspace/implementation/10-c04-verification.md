@@ -55,7 +55,39 @@ bash artifacts/c04-verification/run-3.2.sh          # 逐步记日志，任何 F
 的 2 条都在上表里以 `--ignored` **实跑**；`cargo test --workspace` 默认口径里剩余的
 ignored（本机样片相关）已逐项用对应专项命令补跑并记录，不作为通过依据。
 
-## 2. 任务 3.1：验收矩阵（真 GUI）
+## 2. 环境漂移登记（工具链）
+
+C03 记录的本机夹具工具链是 **Pillow 13.0.0（自带 Little CMS 2.19）**；本次复跑时
+`/usr/bin/python3`（3.9）里已是 **Pillow 11.3.0（Little CMS 2.17）**。
+
+第一次跑 `gen_c03_fixtures.py` 时，它把**入库的**三个 `fixtures/expected/*.json` 就地
+改成了 2.17 版（`reference_tool.engine` 字符串与随之变化的夹具 PNG sha256）。
+这等于悄悄把基准重钉到另一个版本，**已 `git checkout` 还原，不随本节点提交**。
+
+还原后用"已提交的 2.19 期望表 + 当前 2.17 工具链"复验：
+
+| 步骤 | 命令 | 实测 | 结论 |
+| --- | --- | --- | --- |
+| 夹具独立复验 | `python3 fixtures/tools/verify_c03_fixtures.py` | 方向 182 项全过；色彩 15 色块一致；重贴分离证据 20–60 码值（要求 ≥8） | **pass** |
+| 夹具端到端 | `cargo test -p lumicraft-io --test fixtures_e2e -- --ignored` | 2 passed / 0 failed | **pass** |
+| 管线端到端 | `cargo test -p lumicraft-io --test pipeline_e2e -- --ignored --test-threads=1` | 1 passed / 0 failed，104.94s | **pass** |
+
+**结论口径**：漂移不改变任何判据数值（strict 通道差仍为 0 码值），因此上表按 pass 记录；
+但**不声称已对齐 C03 的工具版本**——严格对齐需要装回 Pillow 13.0.0，留作后续环境准备事项。
+
+## 3. 画面可见性的取证边界
+
+宿主进程当时**没有「屏幕录制」授权**：`screencapture -x` 直接返回
+`could not create image from display`。因此本节的 GUI 证据只有两类：
+
+1. 应用自己写在状态栏的帧信息（`帧=240×140 r3 快照=930adc0338d6`）——证明 Rust 出了帧、
+   前端收下并绘制；
+2. 原生另存为产出的成片文件（`sips` 读尺寸）。
+
+**"画面上真的看得见这张照片"不在我能自证的范围内**，需要截图授权后补一轮目视核对
+（已请用户开启）。这条限制在 W01／W05／W06 的结论里都适用，不写成已验证。
+
+## 4. 任务 3.1：验收矩阵（真 GUI，进行中）
 
 待办：W01–W07 需在 Release 构建 + 辅助功能授权的 AX 自动化下逐行取证。
 为让 W03 的「保存失败 → 离页被拦 → 重试／放弃」在真 GUI 上可确定性触发，桌面壳新增了
@@ -79,6 +111,11 @@ ignored（本机样片相关）已逐项用对应专项命令补跑并记录，�
   一次撤销"必须用真实鼠标拖动（一路 pointermove，松手一次 change）。
 - NSSavePanel 的名称栏用 `AXValue` 写绝对路径不生效（既不落目标也不报错）；⌘⇧G 的
   "前往"栏带着历史内容，选中态下的 `type_text` 不替换。脚本因此只"确认面板给的默认名"。
+- **按住不放拖动必须发 `kCGEventLeftMouseDragged`**：发 `MouseMoved` 时 WebKit 只收到
+  down+up，整段 `pointermove` 消失 ⇒ 画布裁剪／渐变静默不生效（现象是 seq 每次拖动只 +1）。
+  改对事件类型后，同一次拖动产出 16 次预览请求并真的生成修订。这条坑差点被误记成产品缺陷。
+- 应用数据目录是 `~/Library/Application Support/app.lumicraft.prototype`（不是 bundle id 猜测的
+  那个名字），闭环前把它整目录改名挪走才能从 r0 基线开始。
 
 | ID | 状态 | 证据与关键数值 |
 | --- | --- | --- |
