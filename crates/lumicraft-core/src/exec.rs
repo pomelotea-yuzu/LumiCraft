@@ -11,6 +11,7 @@
 
 use crate::document::{CropRect, LinearGradient};
 use crate::grid::PixelRegion;
+use crate::neighborhood::{self, NeighborhoodOps};
 use crate::plan::LightAdjustments;
 use crate::plan::{ContrastAdjustment, RenderPlan, RenderTarget};
 use crate::plan::{SaturationAdjustment, VibranceAdjustment};
@@ -212,12 +213,13 @@ pub fn execute_plan(
     input: &WorkingImage,
     max_pixels: u64,
 ) -> Result<WorkingImage, ExecError> {
-    execute_composed_with_gain(
+    execute_with(
         input,
         &Composition::of(plan),
         &plan.target,
         max_pixels,
         PointOps::from_plan(plan),
+        plan.neighborhood_ops(),
     )
 }
 
@@ -243,11 +245,23 @@ fn execute_composed_with_gain(
     max_pixels: u64,
     point: Option<PointOps>,
 ) -> Result<WorkingImage, ExecError> {
+    execute_with(input, composition, target, max_pixels, point, None)
+}
+
+/// 带点算子与三质感的执行；质感不为空时走源块路径，上下游都只认这份计划。
+fn execute_with(
+    input: &WorkingImage,
+    composition: &Composition,
+    target: &RenderTarget,
+    max_pixels: u64,
+    point: Option<PointOps>,
+    detail: Option<NeighborhoodOps>,
+) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
     // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
     let frame = composed_frame(composition.crop, bounds)?;
-    // 无裁剪、无渐变且无校色时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
-    if composition.is_identity() && point.is_none() {
+    // 无裁剪、无渐变、无校色且无质感时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
+    if composition.is_identity() && point.is_none() && detail.is_none() {
         match target {
             RenderTarget::Full => {
                 require_budget(bounds, max_pixels)?;
@@ -272,7 +286,12 @@ fn execute_composed_with_gain(
     match target {
         RenderTarget::Full => {
             require_budget((frame.width, frame.height), max_pixels)?;
-            take_window(input, frame, composition.gradient, point)
+            match detail {
+                Some(detail) => {
+                    take_window_detail(input, frame, composition.gradient, point, detail)
+                }
+                None => take_window(input, frame, composition.gradient, point),
+            }
         }
         RenderTarget::Region(region) => {
             // 区域按**裁后**网格校验，再平移回源网格
@@ -284,17 +303,32 @@ fn execute_composed_with_gain(
                 height: region.height,
             };
             require_budget((region.width, region.height), max_pixels)?;
-            take_window(input, in_source, composition.gradient, point)
+            match detail {
+                Some(detail) => {
+                    take_window_detail(input, in_source, composition.gradient, point, detail)
+                }
+                None => take_window(input, in_source, composition.gradient, point),
+            }
         }
         RenderTarget::Fit { width, height } => {
             let base = (frame.width, frame.height);
             let out = fit_extent(base, *width, *height);
             if out == base {
                 require_budget(base, max_pixels)?;
-                return take_window(input, frame, composition.gradient, point);
+                return match detail {
+                    Some(detail) => {
+                        take_window_detail(input, frame, composition.gradient, point, detail)
+                    }
+                    None => take_window(input, frame, composition.gradient, point),
+                };
             }
             require_budget(out, max_pixels)?;
-            scale_window(input, frame, out, composition.gradient, point)
+            match detail {
+                Some(detail) => {
+                    scale_window_detail(input, frame, out, composition.gradient, point, detail)
+                }
+                None => scale_window(input, frame, out, composition.gradient, point),
+            }
         }
     }
 }
@@ -459,6 +493,52 @@ pub(crate) fn fit_band_peak_bytes(width: u32, height: u32) -> Result<u64, ExecEr
         .ok_or(ExecError::Overflow)
 }
 
+/// 1:1 带质感：逐源块执行点算子与三质感，再按源坐标施加局部增益后写出。
+fn take_window_detail(
+    input: &WorkingImage,
+    region: PixelRegion,
+    gradient: Option<LinearGradient>,
+    point: Option<PointOps>,
+    detail: NeighborhoodOps,
+) -> Result<WorkingImage, ExecError> {
+    let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
+        .map_err(|_| ExecError::Overflow)?;
+    let mut out = vec![0f32; stride * region.height as usize];
+    let bounds = (input.width(), input.height());
+    let apply_point = |rgb: &mut [f32; 3]| {
+        if let Some(point) = point {
+            point.apply(rgb);
+        }
+    };
+    for core in neighborhood::block_cores(bounds) {
+        let x0 = core.x.max(region.x);
+        let y0 = core.y.max(region.y);
+        let x1 = (core.x + core.width).min(region.x + region.width);
+        let y1 = (core.y + core.height).min(region.y + region.height);
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        let processed = neighborhood::process_core(input, core, detail, apply_point)?;
+        for sy in y0..y1 {
+            let src_base = ((sy - core.y) as usize) * (core.width as usize);
+            let dst_base = ((sy - region.y) as usize) * stride;
+            for sx in x0..x1 {
+                let mut px = processed[src_base + (sx - core.x) as usize];
+                if let Some(gradient) = gradient {
+                    let gain = gradient.gain_at_pixel(sx, sy);
+                    px[0] *= gain;
+                    px[1] *= gain;
+                    px[2] *= gain;
+                }
+                let dst = dst_base + (sx - region.x) as usize * SAMPLES_PER_PIXEL;
+                out[dst..dst + SAMPLES_PER_PIXEL].copy_from_slice(&px);
+            }
+        }
+    }
+    WorkingImage::from_samples(region.width, region.height, stride, out)
+        .map_err(|_| ExecError::Overflow)
+}
+
 /// 盒式面积平均，**预乘**空间求值；目标按行带累加，累加面不超过 4 MiB。
 #[allow(
     clippy::cast_possible_truncation,
@@ -552,26 +632,135 @@ fn accumulate_band(
             }
         }
     }
+    write_band_output(
+        &acc,
+        band_start,
+        band_end,
+        sink.col_spans.len(),
+        sink.data,
+        sink.stride,
+    );
+    Ok(())
+}
+
+/// Fit 带质感：逐目标行带累加**源块处理后**的预乘样本，源块按固定源顺序遍历。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::float_arithmetic,
+    reason = "像素累加：中间量用 f64，落回 f32 时值域已由工作图约定限制"
+)]
+fn scale_window_detail(
+    input: &WorkingImage,
+    window: PixelRegion,
+    out: (u32, u32),
+    gradient: Option<LinearGradient>,
+    point: Option<PointOps>,
+    detail: NeighborhoodOps,
+) -> Result<WorkingImage, ExecError> {
+    let (ow, oh) = out;
+    let stride = usize::try_from(u64::from(ow) * SAMPLES_PER_PIXEL as u64)
+        .map_err(|_| ExecError::Overflow)?;
+    let mut data = vec![0f32; stride * oh as usize];
+    let col_spans = spans(window.width, ow);
+    let mut col_of: Vec<(u32, f64)> = vec![(0, 0.0); window.width as usize];
+    for (ox, span) in col_spans.iter().enumerate() {
+        for (sx, weight) in weights(span) {
+            col_of[sx] = (ox as u32, weight);
+        }
+    }
+    let bounds = (input.width(), input.height());
+    let apply_point = |rgb: &mut [f32; 3]| {
+        if let Some(point) = point {
+            point.apply(rgb);
+        }
+    };
+    let band = fit_band_rows(ow, oh)?;
+    let mut start = 0u32;
+    while start < oh {
+        let end = (start + band).min(oh);
+        let band_len = (end - start) as usize;
+        let mut row_spans = Vec::with_capacity(band_len);
+        for oy in start..end {
+            row_spans.push(span_at(window.height, oh, oy));
+        }
+        let src_lo = row_spans.first().map_or(0, |span| span.lo);
+        let src_hi = row_spans.last().map_or(0, |span| span.hi);
+        let mut row_of = vec![(0usize, 0f64); src_hi - src_lo];
+        for (band_row, span) in row_spans.iter().enumerate() {
+            for (sy, weight) in weights(span) {
+                row_of[sy - src_lo] = (band_row, weight);
+            }
+        }
+        let mut acc = vec![[0f64; 4]; band_len * ow as usize];
+        let first_y = window.y + u32::try_from(src_lo).unwrap_or(u32::MAX);
+        let last_y = window.y + u32::try_from(src_hi).unwrap_or(u32::MAX);
+        for core in neighborhood::block_cores(bounds) {
+            let ix0 = core.x.max(window.x);
+            let ix1 = (core.x + core.width).min(window.x + window.width);
+            let iy0 = core.y.max(first_y);
+            let iy1 = (core.y + core.height).min(last_y);
+            if ix0 >= ix1 || iy0 >= iy1 {
+                continue;
+            }
+            let processed = neighborhood::process_core(input, core, detail, apply_point)?;
+            for y in iy0..iy1 {
+                let rel_y = (y - window.y) as usize;
+                let (band_row, wy) = row_of[rel_y - src_lo];
+                let src_base = ((y - core.y) as usize) * (core.width as usize);
+                for x in ix0..ix1 {
+                    let rel_x = (x - window.x) as usize;
+                    let (ox, wx) = col_of[rel_x];
+                    let px = processed[src_base + (x - core.x) as usize];
+                    let gain = gradient.map_or(1.0, |g| f64::from(g.gain_at_pixel(x, y)));
+                    let w = wy * wx;
+                    let alpha = f64::from(px[3]);
+                    let cell = &mut acc[band_row * ow as usize + ox as usize];
+                    cell[0] += f64::from(px[0]) * gain * alpha * w;
+                    cell[1] += f64::from(px[1]) * gain * alpha * w;
+                    cell[2] += f64::from(px[2]) * gain * alpha * w;
+                    cell[3] += alpha * w;
+                }
+            }
+        }
+        write_band_output(&acc, start, end, ow as usize, &mut data, stride);
+        start = end;
+    }
+    WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
+}
+
+/// 把一条行带的累加面反预乘写回输出；全透明像素归零。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::float_arithmetic,
+    reason = "像素落回 f32 的值域由工作图约定限制"
+)]
+fn write_band_output(
+    acc: &[[f64; 4]],
+    band_start: u32,
+    band_end: u32,
+    width: usize,
+    data: &mut [f32],
+    stride: usize,
+) {
     for (band_row, oy) in (band_start..band_end).enumerate() {
-        for (ox, cell) in acc
-            [band_row * sink.col_spans.len()..(band_row + 1) * sink.col_spans.len()]
+        for (ox, cell) in acc[band_row * width..(band_row + 1) * width]
             .iter()
             .enumerate()
         {
-            let o = oy as usize * sink.stride + ox * SAMPLES_PER_PIXEL;
+            let o = oy as usize * stride + ox * SAMPLES_PER_PIXEL;
             let pa = cell[3];
             if pa == 0.0 {
                 // 全透明：按约定 RGBA 归零，不留"透明下藏色"
-                sink.data[o..o + SAMPLES_PER_PIXEL].copy_from_slice(&[0.0; SAMPLES_PER_PIXEL]);
+                data[o..o + SAMPLES_PER_PIXEL].copy_from_slice(&[0.0; SAMPLES_PER_PIXEL]);
             } else {
-                sink.data[o] = (cell[0] / pa) as f32;
-                sink.data[o + 1] = (cell[1] / pa) as f32;
-                sink.data[o + 2] = (cell[2] / pa) as f32;
-                sink.data[o + 3] = pa as f32;
+                data[o] = (cell[0] / pa) as f32;
+                data[o + 1] = (cell[1] / pa) as f32;
+                data[o + 2] = (cell[2] / pa) as f32;
+                data[o + 3] = pa as f32;
             }
         }
     }
-    Ok(())
 }
 
 /// 一个输出像素在源坐标上覆盖的半开区间。
@@ -622,7 +811,8 @@ mod tests {
     #![allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::cast_precision_loss
+        clippy::cast_precision_loss,
+        clippy::float_cmp
     )]
 
     use super::*;
@@ -1535,5 +1725,174 @@ mod tests {
         let whole = 1600u64 * ACC_BYTES_PER_PIXEL * 1000;
         assert!(fit_band_peak_bytes(1600, 1000).unwrap() < whole);
         println!("fit band peaks (w, h, bytes): {peaks:?}");
+    }
+
+    fn detail_snapshot(pairs: &[(&str, f32)]) -> crate::ImagingSnapshot {
+        use crate::{Domain, ImageVersions, ParamKey, ParamSet, ParamValue, SourceKind};
+        let mut params = ParamSet::new();
+        for (key, value) in pairs {
+            let (domain_name, name) = key.split_once('.').expect("domain.name");
+            let domain = match domain_name {
+                "exposure" => Domain::Exposure,
+                "color" => Domain::Color,
+                "tone" => Domain::Tone,
+                "detail" => Domain::Detail,
+                other => panic!("unknown domain {other}"),
+            };
+            params
+                .insert(
+                    &ParamKey::new(domain, name),
+                    ParamValue::F32(*value),
+                    SourceKind::Ordinary,
+                )
+                .unwrap();
+        }
+        crate::ImagingSnapshot {
+            source: crate::SourceIdentity::new("a".repeat(64)),
+            source_kind: SourceKind::Ordinary,
+            params,
+            crop: None,
+            gradient: None,
+            versions: ImageVersions {
+                engine: crate::ENGINE_VERSION.into(),
+                source_interpretation: "1".into(),
+                raw_mapping: None,
+                codec_policy: "2".into(),
+            },
+            revision: 1,
+        }
+    }
+
+    fn gray_cosine(width: u32, height: u32, period: f64) -> WorkingImage {
+        let mut image = WorkingImage::zeros(width, height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                let value = 0.35 + 0.08 * (std::f64::consts::TAU * f64::from(x) / period).cos();
+                image.set_pixel(x, y, [value as f32, value as f32, value as f32, 1.0]);
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn detail_plan_reaches_pixels_and_region_matches_full_across_blocks() {
+        let src = gray_cosine(300, 40, 4.0);
+        let snapshot = detail_snapshot(&[("detail.texture", 0.5)]);
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        assert_eq!(
+            plan.stages(),
+            vec!["io.normalize", "working.texture"],
+            "质感必须进计划步骤"
+        );
+        let full = execute_plan(&plan, &src, ALL).unwrap();
+        let changed = (0..40)
+            .flat_map(|y| (0..300).map(move |x| (x, y)))
+            .filter(|(x, y)| full.pixel(*x, *y).unwrap() != src.pixel(*x, *y).unwrap())
+            .count();
+        assert!(changed > 1000, "质感没有落到像素上: {changed}");
+
+        // 跨越 256 块界的取片必须与全尺寸同坐标逐位相同
+        let region = PixelRegion {
+            x: 240,
+            y: 8,
+            width: 60,
+            height: 24,
+        };
+        let tile_plan = RenderPlan::compile(&snapshot, RenderTarget::Region(region)).unwrap();
+        let tile = execute_plan(&tile_plan, &src, ALL).unwrap();
+        for y in 0..region.height {
+            for x in 0..region.width {
+                assert_eq!(
+                    tile.pixel(x, y).unwrap(),
+                    full.pixel(region.x + x, region.y + y).unwrap(),
+                    "块界两侧 ({x},{y}) 不一致"
+                );
+            }
+        }
+    }
+
+    /// 独立的纹理单项参考：直接截窗求 Y 的半径 2 均值后平均到 2×2 目标。
+    fn textured_half_reference(src: &WorkingImage, amount: f32) -> Vec<[f64; 4]> {
+        let (w, h) = (src.width(), src.height());
+        let mut processed = vec![[0f64; 4]; (w * h) as usize];
+        for y in 0..i64::from(h) {
+            for x in 0..i64::from(w) {
+                let center = src.pixel(x as u32, y as u32).unwrap();
+                let (mut value, mut weight) = (0f64, 0f64);
+                for sy in (y - 2).max(0)..=(y + 2).min(i64::from(h) - 1) {
+                    for sx in (x - 2).max(0)..=(x + 2).min(i64::from(w) - 1) {
+                        let px = src.pixel(sx as u32, sy as u32).unwrap();
+                        let alpha = f64::from(px[3]);
+                        value +=
+                            f64::from(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]) * alpha;
+                        weight += alpha;
+                    }
+                }
+                let fine = if weight > 0.0 { value / weight } else { 0.0 };
+                let center_y =
+                    f64::from(0.2126 * center[0] + 0.7152 * center[1] + 0.0722 * center[2]);
+                let delta = 0.45 * f64::from(amount) * (center_y - fine);
+                processed[(y as usize) * (w as usize) + x as usize] = [
+                    f64::from(center[0]) + delta,
+                    f64::from(center[1]) + delta,
+                    f64::from(center[2]) + delta,
+                    f64::from(center[3]),
+                ];
+            }
+        }
+        let (ow, oh) = (w / 2, h / 2);
+        let mut out = Vec::with_capacity((ow * oh) as usize);
+        for oy in 0..oh {
+            for ox in 0..ow {
+                let mut sum = [0f64; 4];
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let index = ((2 * oy + dy) * w + 2 * ox + dx) as usize;
+                        for channel in 0..4 {
+                            sum[channel] += processed[index][channel] * 0.25;
+                        }
+                    }
+                }
+                out.push(sum);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fit_applies_neighborhood_plan_against_independent_reference() {
+        let src = gray_cosine(64, 48, 8.0);
+        let snapshot = detail_snapshot(&[("detail.texture", 0.5)]);
+        let target = RenderTarget::Fit {
+            width: 32,
+            height: 24,
+        };
+        let plan = RenderPlan::compile(&snapshot, target).unwrap();
+        let out = execute_plan(&plan, &src, ALL).unwrap();
+        assert_eq!((out.width(), out.height()), (32, 24));
+        let reference = textured_half_reference(&src, 0.5);
+        for y in 0..24 {
+            for x in 0..32 {
+                let got = out.pixel(x, y).unwrap();
+                let want = reference[(y * 32 + x) as usize];
+                for channel in 0..4 {
+                    let tolerance = 3e-6 * want[channel].abs().max(1.0);
+                    assert!(
+                        (f64::from(got[channel]) - want[channel]).abs() <= tolerance,
+                        "({x},{y})[c{channel}] {} vs {}",
+                        got[channel],
+                        want[channel]
+                    );
+                }
+            }
+        }
+        // 默认质感 Fit 不得与带值结果相同
+        let neutral = RenderPlan::compile(&detail_snapshot(&[]), target).unwrap();
+        let neutral_out = execute_plan(&neutral, &src, ALL).unwrap();
+        assert_ne!(
+            neutral_out.as_slice(),
+            out.as_slice(),
+            "Fit 必须消费带值质感计划"
+        );
     }
 }

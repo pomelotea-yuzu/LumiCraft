@@ -186,6 +186,12 @@ pub enum PlanStep {
     VibranceAdjustment(VibranceAdjustment),
     /// 统一饱和度：保留 `Y` 的等比色度增益。
     SaturationAdjustment(SaturationAdjustment),
+    /// 去雾：源块邻域，按局部暗通道均值压回雾幕。
+    Dehaze { amount: f32 },
+    /// 清晰度：中频带 `B_2(Y)−B_12(Y)`。
+    Clarity { amount: f32 },
+    /// 纹理：细尺度 `Y−B_2(Y)`。
+    Texture { amount: f32 },
     /// **显影后**的局部渐变曝光：按源坐标权重在线性工作 RGB 上乘 `2^(w×EV)`，alpha 不变。
     ///
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
@@ -208,6 +214,9 @@ impl PlanStep {
             Self::ContrastAdjustment(_) => "working.contrast",
             Self::VibranceAdjustment(_) => "working.vibrance",
             Self::SaturationAdjustment(_) => "working.saturation",
+            Self::Dehaze { .. } => "working.dehaze",
+            Self::Clarity { .. } => "working.clarity",
+            Self::Texture { .. } => "working.texture",
             Self::LocalGradientExposure { .. } => "working.local_gradient",
             Self::Crop => "compose.crop",
         }
@@ -416,6 +425,23 @@ impl ImagingSnapshot {
         if let Some(saturation) = saturation {
             steps.push(PlanStep::SaturationAdjustment(saturation));
         }
+        if let Some(detail) = self.neighborhood_ops() {
+            if detail.dehaze != 0.0 {
+                steps.push(PlanStep::Dehaze {
+                    amount: detail.dehaze,
+                });
+            }
+            if detail.clarity != 0.0 {
+                steps.push(PlanStep::Clarity {
+                    amount: detail.clarity,
+                });
+            }
+            if detail.texture != 0.0 {
+                steps.push(PlanStep::Texture {
+                    amount: detail.texture,
+                });
+            }
+        }
         if let Some(gradient) = &self.gradient
             && gradient.exposure_ev != 0.0
         {
@@ -493,6 +519,17 @@ impl ImagingSnapshot {
             saturation: self.param_color("saturation"),
         };
         (!saturation.is_identity()).then_some(saturation)
+    }
+
+    /// 三项质感的带值配置；全默认时为 `None`。
+    #[must_use]
+    pub fn neighborhood_ops(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
+        let ops = crate::neighborhood::NeighborhoodOps {
+            dehaze: self.param_detail("dehaze"),
+            clarity: self.param_detail("clarity"),
+            texture: self.param_detail("texture"),
+        };
+        (!ops.is_identity()).then_some(ops)
     }
 }
 
@@ -694,17 +731,14 @@ impl RenderPlan {
     /// 活跃邻域阶段的半径表（去雾 → 清晰度 → 纹理）；全默认时为空，不建邻域 scratch。
     #[must_use]
     pub fn neighborhood_radii(&self) -> Vec<u32> {
-        let mut radii = Vec::new();
-        if self.snapshot.param_detail("dehaze") != 0.0 {
-            radii.push(crate::neighborhood::DEHAZE_RADIUS);
-        }
-        if self.snapshot.param_detail("clarity") != 0.0 {
-            radii.push(crate::neighborhood::CLARITY_RADIUS);
-        }
-        if self.snapshot.param_detail("texture") != 0.0 {
-            radii.push(crate::neighborhood::TEXTURE_RADIUS);
-        }
-        radii
+        self.neighborhood_ops()
+            .map_or_else(Vec::new, crate::neighborhood::NeighborhoodOps::radii)
+    }
+
+    /// 三项质感的带值配置；全默认时为 `None`。
+    #[must_use]
+    pub fn neighborhood_ops(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
+        self.snapshot.neighborhood_ops()
     }
 
     /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。
@@ -1599,6 +1633,44 @@ mod tests {
         assert_eq!(
             plan(&[("detail.texture", 0.0)]).neighborhood_radii(),
             Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn neighborhood_steps_follow_designed_order_and_skip_zero() {
+        let neutral = snapshot(SourceKind::Ordinary, &[]);
+        assert_eq!(
+            neutral.steps(),
+            vec![PlanStep::NormalizeInput],
+            "全默认不插质感步骤"
+        );
+        let all = snapshot(
+            SourceKind::Ordinary,
+            &[
+                ("detail.texture", 0.4),
+                ("detail.dehaze", 0.2),
+                ("detail.clarity", -0.3),
+            ],
+        );
+        assert_eq!(
+            all.steps(),
+            vec![
+                PlanStep::NormalizeInput,
+                PlanStep::Dehaze { amount: 0.2 },
+                PlanStep::Clarity { amount: -0.3 },
+                PlanStep::Texture { amount: 0.4 },
+            ],
+            "质感步骤按去雾 → 清晰度 → 纹理"
+        );
+        let plan = RenderPlan::compile(&all, RenderTarget::Full).unwrap();
+        assert_eq!(
+            plan.stages(),
+            vec![
+                "io.normalize",
+                "working.dehaze",
+                "working.clarity",
+                "working.texture"
+            ]
         );
     }
 
