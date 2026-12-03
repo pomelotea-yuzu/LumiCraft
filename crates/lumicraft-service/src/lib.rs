@@ -1138,10 +1138,31 @@ impl EditorService {
     ///
     /// 没有失败记录可重试时返回 `service.stale.nothing_to_retry`。
     pub fn retry_save(&self) -> Result<(), ServiceError> {
-        self.queue
-            .retry()
-            .map(|_| ())
-            .ok_or(ServiceError::Stale("nothing_to_retry"))
+        if self.queue.retry().is_some() {
+            return Ok(());
+        }
+        // 失败记录被"明确放弃"清空后，界面上仍是「未保存」：按当前确认值重新入队一次，
+        // 否则重试按钮永远无处可试（设计 §2「失败可重试」）。
+        let confirmed = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.ledger.as_ref().map(EditLedger::revision));
+        let Some(revision) = confirmed else {
+            return Err(ServiceError::Stale("nothing_to_retry"));
+        };
+        if self
+            .queue
+            .saved_revision()
+            .is_some_and(|saved| saved >= revision)
+        {
+            return Err(ServiceError::Stale("nothing_to_retry"));
+        }
+        self.enqueue_save();
+        if self.queue.pending_count() == 0 && self.queue.in_flight_revision().is_none() {
+            return Err(ServiceError::Stale("nothing_to_retry"));
+        }
+        Ok(())
     }
 
     /// 等待保存落定并返回最终状态。

@@ -560,6 +560,67 @@ fn abandoned_leave_stays_granted_until_the_user_stays() {
 }
 
 #[test]
+fn retry_after_give_up_requeues_the_unsaved_revision() {
+    // 「待保存／失败提示」的闭环：放弃把待办与失败记录都清空了，此时角标仍是「未保存」，
+    // 若重试只会得到 nothing_to_retry，用户就再也没有把这一版写进去的入口（设计 §2）。
+    let dir = workdir("retry-after-giveup");
+    let db = data(&dir);
+    let shot = source(&dir, "a.png", [41, 42, 43, 255]);
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.0))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    service
+        .archive()
+        .unwrap()
+        .inject_write_failure(true)
+        .unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(2.0))
+        .unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+    assert!(matches!(
+        service.save_state(),
+        SaveState::Failed { revision: 2, .. }
+    ));
+    // 用户选择放弃并留下：待办与失败记录都被清空，但第 2 版仍未落库
+    let _ = service.give_up_and_leave();
+    service.cancel_leave().unwrap();
+    assert_eq!(service.save_state(), SaveState::Unsaved { revision: 2 });
+    // 没解除故障就重试：必须真的再排一次并再次显式失败，而不是"无处可重试"
+    service.retry_save().unwrap();
+    let state = service.flush_saves(Duration::from_secs(5));
+    assert!(
+        matches!(state, SaveState::Failed { revision: 2, .. }),
+        "重试必须重新入队同一版: {state:?}"
+    );
+    service
+        .archive()
+        .unwrap()
+        .inject_write_failure(false)
+        .unwrap();
+    service.retry_save().unwrap();
+    assert_eq!(
+        service.flush_saves(Duration::from_secs(5)),
+        SaveState::Saved { revision: 2 },
+        "解除故障后重试应落同一版"
+    );
+    service.close_archive().unwrap();
+    drop(service);
+    let archive = Archive::open(&db).unwrap();
+    assert_eq!(
+        archive.stored_revision(&binding_for(&shot)).unwrap(),
+        Some(2)
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn detached_session_never_traps_the_user_on_leave() {
     // 拿不到工作区锁（第二个进程）时只影响持久化：有未保存编辑也必须能直接退出。
     let dir = workdir("detached-leave");

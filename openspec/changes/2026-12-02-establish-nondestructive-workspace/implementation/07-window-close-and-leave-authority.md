@@ -1,11 +1,11 @@
-# 07 · 窗口退出与换图的权威拦截（任务 2.3 · 第 1 小项）
+# 07 · 窗口退出与换图的权威拦截（任务 2.3 之一／三）
 
 日期：2026-12-03。范围：设计 §1「换图／退出进入离页状态…旧回执不能解锁离页…取消离页恢复编辑，
 放弃先移除未开写待办，等待在途事务落定后离开」，以及验收矩阵 W03 的「验证换图与退出确认」。
 
 ## 1. 关闭判定挪到 Rust
 
-06 号文档明确留了口子：`beforeunload` 只是"问一次"，拦不住 Tauri 销毁窗口。本小项把权威判定
+06 号文档明确留了口子：`beforeunload` 只是"问一次"，拦不住 Tauri 销毁窗口。本节把权威判定
 真正落到壳层：
 
 - `apps/desktop/src-tauri/src/lib.rs:573` 注册 `.on_window_event(production::on_window_event)`。
@@ -61,7 +61,7 @@ edit_session 10(+2) | observation 6 | composition_pixels 5 | archive_crash 3 | m
 desktop-proto 8(+2) | pipeline_e2e 3(1 ignored)
 ```
 
-`edit_session` 从 8→10、`desktop-proto` 从 6→8 就是本小项新增的四条用例。
+`edit_session` 从 8→10、`desktop-proto` 从 6→8 就是本节新增的四条用例。
 
 新增自动化用例（4 条，全部在 `./scripts/check.sh` 里跑）：
 
@@ -72,14 +72,15 @@ desktop-proto 8(+2) | pipeline_e2e 3(1 ignored)
 | `apps/desktop/src-tauri/src/production.rs::only_a_settled_leave_verdict_allows_the_window_to_close` | 判定表：`Free`/`NoSession` ⇒ `Allow`，`Waiting`/`Blocked` ⇒ `Prevent`；`status` 词表（`waiting`/`blocked`+`code`）是前端分支依据 |
 | `…::leave_poll_never_reports_free_while_dirty` | `dirty` 时轮询绝不回 `free`（否则写入在途就会被前端当成可关窗＝旧回执放行）；`Detached` 回 `free` |
 
-## 4. 本小项**没有**验的（不得当作通过）
+## 4. 本节**没有**验的（不得当作通过）
 
 - 真 GUI 里点红钮的实际拦截、`prod-leave` 三态在屏幕上的呈现、退出重开接回同一修订——
   需要 Release 构建 + AX 自动化，属 2.3 后续小项与 3.1／3.2 的取证。
-- 快照导出（对话框会话令牌、接纳点一次性冻结、源重验、输出失败归属）与注入旧帧／预算拒绝的
-  可复核证据仍在 2.3 其余小项。
-- 放弃后若用户选择留下并想重试：`retry_save` 只重放"失败记录"，被 `abandon()` 清空的待办要等
-  下一次确认才重新入队。这条口径留给"待保存／失败提示"小项处理，本小项不声称已闭环。
+- 快照导出（对话框会话令牌、接纳点一次性冻结、源重验、输出失败归属）见
+  [08](08-export-target-and-session-binding.md)；注入旧帧／预算拒绝／输出失败的可复核证据见
+  [09](09-pending-save-loop-and-injection-evidence.md)。
+- 「放弃并留下」后重试无门（`retry_save` 只重放失败记录）已在
+  [09](09-pending-save-loop-and-injection-evidence.md) §1 修掉，本节点当时确实未闭环。
 
 ## 5. 口径变更（收口时同步进 spec 的措辞）
 
