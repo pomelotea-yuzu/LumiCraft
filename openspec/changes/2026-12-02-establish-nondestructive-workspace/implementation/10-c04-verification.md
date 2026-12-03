@@ -87,14 +87,23 @@ C03 记录的本机夹具工具链是 **Pillow 13.0.0（自带 Little CMS 2.19�
 **"画面上真的看得见这张照片"不在我能自证的范围内**，需要截图授权后补一轮目视核对
 （已请用户开启）。这条限制在 W01／W05／W06 的结论里都适用，不写成已验证。
 
-## 4. 任务 3.1：验收矩阵（真 GUI，进行中）
+**后续（已解除）**：授权补齐后重跑并改用 `screencapture -x` + PIL 舞台亮度统计做目视等价
+证据，`artifacts/c04-verification/gui/W0*.png` 即这批截图。这一轮立刻抓到 §4 里的
+第 4 条缺陷（覆盖层黑底把整块舞台糊黑）——也就是说本节"自证不到画面可见"的判断是对的，
+此前仅凭状态栏帧信息不能证明用户看得见图。
 
-待办：W01–W07 需在 Release 构建 + 辅助功能授权的 AX 自动化下逐行取证。
-为让 W03 的「保存失败 → 离页被拦 → 重试／放弃」在真 GUI 上可确定性触发，桌面壳新增了
-环境变量开关 `LUMICRAFT_VERIFY_FAULT=archive-write`（与既有 `LUMICRAFT_AUTOTEST` 同套路，
-只在首次接入存档时把写失败触发器装进 SQLite），本节脚本用它取证。
+## 4. 任务 3.1：验收矩阵（真 GUI，W01–W07 全部取证完毕）
 
-### 真 GUI 复跑中发现并修掉的两处产品问题
+W01–W07 在 Release 构建 + 辅助功能／截屏授权的 AX 自动化下逐行取证，证据落在
+`artifacts/c04-verification/gui/`（不入库）。为让 W03 的「保存失败 → 离页被拦 → 重试／放弃」
+在真 GUI 上可确定性触发，桌面壳新增了环境变量开关 `LUMICRAFT_VERIFY_FAULT=archive-write`
+（与既有 `LUMICRAFT_AUTOTEST` 同套路，只在首次接入存档时把写失败触发器装进 SQLite），
+本节脚本用它取证。
+
+### 真 GUI 复跑中发现并修掉的产品问题
+
+服务层测试全部为绿的同时，真 GUI 一跑就暴露出六处只有"看得见屏幕"才能发现的缺陷——
+这正是 3.1 必须真跑一遍的理由（`b8922ca`／`f24cda6`／`427f71c`／`c190377`／`7cd8922`）：
 
 1. **另存为默认落点**：`defaultPath` 原先只给文件名，面板于是停在"上次会话记住的目录"，
    真人看到的就是把成片写进无关目录。现在 `prod_open` 回 `sourceDir`，面板默认打开
@@ -102,6 +111,17 @@ C03 记录的本机夹具工具链是 **Pillow 13.0.0（自带 Little CMS 2.19�
 2. **Esc 丢弃草稿没有实现**：设计 §1 与 W02 都写了「Esc／pointercancel 丢弃草稿」，
    前端只接了 `pointercancel`——键盘用户按 Esc 什么都不会发生。已补 window 级 `keydown`，
    有活跃手势时整笔作废并回显已确认值。
+3. **大图与 RAW 整屏空白**：Fit 预览把**源尺寸**当成出帧目标，帧一律超出画布被
+   `frame_exceeds_canvas` 拒掉，于是 5568×3712 的 NEF 永远不出图（服务层测的是
+   全幅导出，撞不到这条）。改为 `previewTarget()` 按画布与缩放算目标，报错文案
+   带上"帧 vs 画布"两个尺寸。
+4. **画布被覆盖层糊成黑色**：全局 `canvas { background:#000 }` 同时命中 `#overlay`，
+   而它 `inset:0` 压在图像上面 ⇒ 帧其实已经出图，屏幕上仍是一片黑。只有截图能发现。
+5. **角标卡在「保存中」**：落库线程写完但前端不再被回调，界面停在"保存中 r6"而库里
+   已经是 r6。补 `watchSave()`／`savePending()`，角标跟随写线程自己收敛。
+6. **退出对比后控件永久禁用、历史按钮不反映深度**：对比态的禁用状态靠各处零散设置，
+   退出时漏恢复；撤销／重做按钮则完全不感知服务侧历史。统一收进
+   `syncControlsFrom()` 与 `historyEnabled()`＋`syncHistory()`。
 
 ### 自动化侧的坑（不是产品缺陷，但记录以免重复踩）
 
@@ -125,7 +145,7 @@ C03 记录的本机夹具工具链是 **Pillow 13.0.0（自带 Little CMS 2.19�
 | W04 | **pass（AX 自动化真 GUI，9/9 步）** | 见「W04 执行记录」。`gui-automation/w04-run2.log`、`gui/w04-gui-autotest.jsonl`。 |
 | W05 | **pass（AX 自动化真 GUI，10/10 步）** | 见「W05 执行记录」。`gui-automation/w05-run8.log`、`gui/w05-*.png`、`gui/w05-summary.json`。 |
 | W06 | **pass（服务层为主 + 真 GUI 交叉）** | 见「W06 执行记录」。像素级逐通道比对在服务层 `composition_pixels`／`observation` 取证，GUI 侧由 W05 的子矩形检查与 W03／W04 的导出行为交叉印证。 |
-| W07 | untested | — |
+| W07 | **pass（真 GUI 采样 + C03 同口径补测）** | 见「W07 执行记录」。`gui/w07-stats.json`、`gui/w07-supplement.json`、逐事件 `gui/w07-gui-sampling.jsonl`、逐 200ms 内存曲线 `gui/w07-mem.jsonl`。 |
 
 ### W01 执行记录（Release 真 GUI，50/50 步通过）
 
@@ -168,7 +188,7 @@ Apple M5 Pro；辅助功能与屏幕录制均已授权。样片：`artifacts/c03
 | 重开无历史 | `r=0`，点撤销后 `r=0 ev=0.0` 不变 | pass |
 | 连续拖动仅一次撤销 | 一次拖动 `0.0→0.75` 只产生 `r0→r1`，一次撤销回到 `0.0` | pass |
 | 重复同值不生修订 | 再拖回同一落点 `r 3→3` | pass |
-| 取消恢复原显示且不保存 | 拖动中途按 Esc：`改前=0.75 草稿中=0.75 取消后=0.75`，`r 3→3`（不写库） | pass |
+| 取消恢复原显示且不保存 | 拖动中途按 Esc（两个读数都在 Esc 之后取：先按 Esc 立即读、再松手读）：`改前=0.75 Esc后=0.75 松手后=0.75`，`r 3→3`（不写库）——Esc 当场把滑杆回显到已确认值，松手也不再提交 | pass |
 | 撤销／重做产生新修订并可恢复最新保存内容 | `commit=4 → undo=5 → redo=6`，重做后 `ev` 与提交时一致（1.25） | pass |
 | 撤销后新提交清空 redo | 新提交后点重做：`r=8` 与 `ev=-1.25` 都不动 | pass |
 | 前后同构图、仅显示不同、存档不变 | 对比期间尝试改值：`ev -1.25→-1.25`、`r=8` 不变；退出对比后仍可编辑 | pass |
@@ -247,3 +267,111 @@ Apple M5 Pro；辅助功能与屏幕录制均已授权。样片：`artifacts/c03
 
 W06 的"用已接纳的绘制前二进制 RGBA8 比较"这条只能在服务层做（GUI 里拿不到那份缓冲），
 所以这里明确写成**服务层证据 + GUI 交叉印证**，不冒充成 GUI 步骤。
+
+### W07 执行记录（Release 真 GUI 采样，5 轮 × 完整闭环）
+
+样片 `_DSC3505.NEF`（5568×3712）。每轮都是"杀进程 → 冷开 → 导航生产页 → 开片 →
+100%／适窗／改曝光／切裁剪 → 导出与切视图重叠 → 连续拖动 → 退出"，共 5 轮；
+内存由后台线程每 200ms 采一次 `footprint`-等价 RSS（主进程 + WebKit 子进程），
+共 855 个采样点。脚本 `~/Developer/tools/uiauto/c04_w07.py`、补测 `c04_w07b.py`。
+
+| 指标 | 样本 | 实测 | 口径 |
+| --- | --- | --- | --- |
+| 冷启动 → **首页**可交互（与 C03 V22 同定义） | 5 | p50 **3007ms**，p95/max 3023ms | 只等首页按钮出现，不含导航到生产页；C03 V22 基线 3307ms，同量级 |
+| 冷启动 → 生产页可交互 | 5 | p50 5136ms，max 5155ms | 多出的 ~2.1s 是"点进生产页 + 页面模块加载"，不是回归 |
+| 选片 → 首帧上屏（状态行出现 `帧=`） | 5 | p50 4729ms | 含原生文件面板里逐层导航，**不能**与 C03 的直接路径对比 |
+| 服务侧 RAW 首帧渲染 | 5 | 296.6–303.8ms（状态行字段） | 这才是显影本身的耗时，与 C03 量级一致 |
+| 热态操作（100%／适窗／曝光／裁剪，各 5 次） | 20 | 全部 `settled=true`（p50 1315–1339ms） | **不与 C03 的暖请求 p50=921ms 对比**：该数值由脚本自身固定等待（下拉选择 + 状态栏轮询）主导，不是渲染耗时；可比的只有下一行的服务侧字段 |
+| └ 服务侧出帧耗时 | 20 | 100% 视图 41.9–44.8ms；适窗／曝光／裁剪 111.5–129.7ms | 状态行 `帧=… rN <ms> 绘制=<ms>`；绘制（送显调用）0–1.0ms |
+| 导出与切视图重叠 | 5 | 2552–2566ms | **含确认原生另存为面板**，是上界，不可与 C03 的 924ms 对比。同一脚本在 14:22 那轮（未走面板的分支）为 387–399ms，与 C03 的"提交导出后立刻切视图"同定义；两轮口径不同，因此本行只作"重叠期间不卡死、仍能出帧"的判定，严格同口径对照留作后续 |
+| 空闲 RSS | 5 | 主进程 ~922MB，Web ~139MB | 打开 NEF 后停手即采 |
+| 峰值 RSS | 855 采样 | 主进程 **2227.6MB**（p95 2161.8MB），Web 235.9MB | 出现在"5568×3712 RAW 全幅 + 导出"重叠期间 |
+| 预算／IO 拒绝 | — | **空**（`budgetOrIoRejections: []`） | 5 轮没有出现 `ResourceBudget` 拒绝、没有未归因错误条 |
+| 停手落在最终值 | 4 次连拖 | `1.0→1.5→2.0→2.5` 每次显示值=目标值，seq 10/13/16/19 单调、修订 28→31 递增，停手后 seq 22、值仍 2.5、角标 `已保存 r31` | 相对口径（见下） |
+
+与 C03 V22 的逐项对照（C03 数字取自归档证据
+`archive/2026-12-02-establish-macos-image-pipeline/implementation/verification.md` V22 行）：
+
+| 项 | C03 V22 | C04 | 可比性 |
+| --- | --- | --- | --- |
+| 冷开→可交互 | p50 3307 / p95 3325ms | p50 3007 / p95 3023ms | **同定义**（等首页控件出现），C04 略快 ~9% |
+| 选中→首帧 | p50 2210ms | p50 4729ms | **不同锚点**：C04 从"点打开照片"起算，含原生面板逐层导航；不可比 |
+| 暖请求 | p50 921 / p95 995ms | 脚本 1315–1339ms（服务侧 42–130ms） | 不可比（两侧都被脚本等待主导），改用服务侧字段作基线 |
+| 重叠窗口 | ≈924ms | 2552–2566ms（含面板确认）／387–399ms（不含） | 见上表口径行 |
+| 冷开后 app RSS | ≈477MB | ≈922MB | 同为 0.2s 墙钟采样，但 C04 这一格是在**已开 NEF 并停手**后采，C03 是冷开窗口内；不宣称回归 |
+| WebContent RSS | ≈515–555MB | ≈139MB | 归属集合不同（是否含其它辅助进程未知），**只登记不比较** |
+| 重叠峰值 app | ≈1.93GB（p95 1.57GB） | 2.23GB（p95 2.16GB） | 同量级；C04 峰值出现在"RAW 全幅 + 导出编码"，且 C04 每个编辑动作还要落一次 SQLite |
+| 预算拒绝 / 未归因错误 | 未记录到空 | `budgetOrIoRejections: []` | C04 侧 5 轮零命中 |
+
+结论：C04 相对 C03 **没有可判定的启动或渲染回归**（同定义的冷开还略快），峰值内存高约
+15%，且新增的每编辑一次即写一次存档是 C05/C06 需要盯的预算点。以上都不是发布指标。
+
+两条重要的口径修正（第一版判据本身是错的，如实登记）：
+
+- **"停手落在最终值"不能用绝对阈值 + 未标定拖动来判**。`raw_drag_slider` 按轨道比例落点，
+  实测有 ~1.24× 增益，拖到 2.5 落在 3.1 ⇒ 第一版 10 轮全报 `False`。改成①用已两点标定的
+  `drag_slider`，②断言只看相对量（seq 单调不回退、修订号只增、显示值等于最后一次目标值）
+  之后全绿。**这既不是产品缺陷也不该记成缺陷**——它是探针自己的误差。
+- **冷启动必须与 C03 同口径才可比**。原脚本把"导航到生产页"算进 startup，得 5136ms，
+  拿去和 C03 V22 的 3307ms 比会得出"慢 55%"的错误结论。补测 `c04_w07b.py` 只等首页按钮，
+  得 3007ms。
+
+采样边界（不能声称的部分）：以上全部是**脚本侧单调时钟与墙钟采样**，不是屏幕呈现时间
+（缺帧计数，见 §3）；RSS 是整机采样值，不含 GPU/IOSurface 占用。峰值 2.2GB 记为
+C05/C06 需要盯的预算风险，不在本 change 里当作已通过的性能目标。
+
+## 5. 任务 3.2 复跑（GUI 修正之后，HEAD `f4d1b15`）
+
+§1 的门禁是在 `b8922ca…7cd8922` 这六处真 GUI 修正**之前**跑的，所以按最终代码复跑一次全量门禁：
+
+```bash
+./scripts/check.sh        # 日志 artifacts/c04-verification/gate-final.log
+```
+
+| 步骤 | 实测 | 结论 |
+| --- | --- | --- |
+| hygiene（洁净度、无大文件、无本地产物入库） | ok | pass |
+| `cargo fmt --check` | ok | pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ok | pass |
+| `cargo test --workspace` | 21 个测试目标合计 **295 passed / 0 failed**（含新 `exit_export_injection` 4 条、`edit_session` 11 条、`matrix_e2e` 13 条） | pass |
+| `node --test apps/desktop/src/region.test.js` | **17 passed / 0 failed**（较 §1 增加 `previewTarget`／`savePending`／`historyEnabled` 3 条，正是 §4 的 5、6、3 号缺陷的回归用例） | pass |
+
+**22 条 ignored 的处理（3.2 明确要求"不把 ignored 计为通过"）**：默认口径下被跳过的
+22 条按目标分布为 `lumicraft-io` lib 3、`fixtures_e2e` 2、`pipeline_e2e` 1、`raw_e2e` 9、
+`raw_reference_e2e` 6、`matrix_e2e` 1，§1 已用对应的 `--ignored` 专项命令**逐条实跑并记录**，
+因此这里不把它们当作通过证据，只当作"已用专项命令覆盖"的登记。
+
+## 6. 矩阵「必测交错与取证」逐条覆盖核对
+
+tasks.md 的验收矩阵在 W01–W07 之外还有一节**必测交错**条目。逐条对到证据，并写清证据层级
+（`GUI`=真 Release 界面、`服务`=集成测试、`单元`=纯函数）；没有 GUI 证据的**不冒充** GUI 结论。
+
+| 交错条目 | 证据 | 层级 | 结论 |
+| --- | --- | --- | --- |
+| W01/W04 两类样片各登记非默认全局值、裁剪矩形、端点、局部 EV；等「已保存」退出后重开逐项比对 | W01 表 `saved={ev:1.0,local:0.5}→now={ev:1.0,local:0.5}`、`已接回第 6 版编辑` | GUI | pass |
+| 分别修改后三类仍可独立编辑；再导出并独立核对尺寸及内容锚点 | W01「只改全局／只改裁剪／只改渐变」三行 + 重开导出 `pass1=pass2`；内容锚点由 W05「两次导出逐字节相同」承担 | GUI | pass |
+| 同一路径保存 A、确认替换并保存 B，再交替恢复原字节，均命中各自记录 | W04「同路径换内容（同字节数 + 同 mtime）」+「原字节放回可读回原编辑」 | GUI | pass |
+| 坏记录与不兼容记录须验证保存入口无法覆盖 | W04「未知 schema 可区分」+「坏记录不被覆盖」（`COUNT(*) 1→1`） | GUI | pass |
+| 无档打开不保存、不造历史；不编辑即可直接换图或退出 | W02「重开无历史」（点撤销值与修订都不动）；`edit_session::detached_session_never_traps_the_user_on_leave`、`unattached_service_still_edits_and_exports_without_persisting` | GUI + 服务 | pass |
+| 取消草稿后迟到确认无效 | `gesture::cancel_restores_confirmed_state_and_blocks_late_commit`、`observation::draft_frames_are_invalidated_by_the_next_state_change` | 服务 | pass |
+| 确定性阻塞保存 N、确认 N+1 后请求离页；旧回执不得放行 | [09 号文档](09-pending-save-loop-and-injection-evidence.md) + `lib.rs::leave_poll_never_reports_free_while_dirty`、`only_a_settled_leave_verdict_allows_the_window_to_close` | 服务 + 单元 | pass |
+| 失败留页并测重试、取消离页与明确放弃 | W03 全表（9/9 行里含拦下、留下、放弃、重试后仍能导出） | GUI | pass |
+| 移除未开始写入的记录，不回滚已提交事务 | `exit_export_injection::export_failure_is_attributed_to_the_task_not_to_the_photo` 与 `archive_crash::killed_after_commit_recovers_the_committed_revision`（已提交事务保持） | 服务 | pass |
+| 第二个持有同一数据目录的真实进程必须被拒且不改库；强杀首进程后可再开 | `archive_crash::second_process_is_refused_without_touching_the_database`（子进程返回 `busy`、库文件字节不变；随后 `drop(holder)` 再开命中 r3） | 服务（真进程，但"强杀"由释放锁模拟） | pass（边界已注明） |
+| W05「前」取消草稿且禁编辑、前后取片位置一致 | W02 对比行（改值无效、修订不动）+ `observation::before_keeps_composition_and_writes_nothing`、`observation_never_changes_export_content` | GUI + 服务 | pass |
+| 整图工具按约定返回缩放及平移；覆盖非零裁剪原点与小于视口的裁后图 | `region.test.js`（适窗忽略 pan、100% 平移取片、DPR 1/2 同位置同坐标、小图整图不拿画布当裁片）+ `composition_pixels::cropped_and_graduated_frame_matches_full_lossless_output_bit_for_bit`（非零原点） | 单元 + 服务 | pass |
+| 裁剪取整与手势失效规则 | `region.test.js`「起点向下、终点向上」「越界夹回、退化与非有限拒绝」 | 单元 | pass |
+| 导出只使用接纳时确认状态；迟到对话框不得替另一张照片接纳 | `composition_pixels::export_freezes_confirmed_revision_and_ignores_active_draft`、`matrix_e2e::v14_export_survives_draft_and_source_switch_during_run`；GUI 侧 W03「保存失败仍能导出」 | 服务 + GUI | pass |
+| 会话仍用旧字节预览时，导出重验拒绝被替换的原片并把错误归属原任务 | `exit_export_injection::frames_from_a_replaced_session_cannot_paint_the_new_photo`、`export_failure_is_attributed_to_the_task_not_to_the_photo`；GUI 侧 W04「会话中删源」 | 服务 + GUI | pass |
+| 用绘制前二进制 RGBA8 比较，至少一个局部锚点变化、半透明样本 alpha 不变 | `composition_pixels`（逐通道最大误差 0、alpha 逐像素相等）——GUI 拿不到该缓冲，已在 W06 注明 | 服务 | pass |
+| 跨目标 `imaging_id` 相同、`plan_id` 不同；单改裁剪或有效渐变改变成像身份 | `matrix_e2e::v16_cache_keys_cover_source_edit_and_target`、`v16b_crop_and_local_change_identity_not_the_develop_cache` | 服务 | pass |
+| C03 V11 的 RGB ≤1、alpha 精确基线仍保留 | 该基线在 C03 归档 spec 内，本次 `raw_reference_e2e` 6 条与 `pipeline_e2e` 复跑未破坏（§1 末表） | 服务 | pass |
+| W07 阻塞 A、排队 B/C；只执行 A、B 被替换、A 结束后 C 恰执行一次 | `preview::one_in_flight_one_replacable_pending`、`old_token_cannot_displace_the_running_task` | 服务 | pass |
+| C 入队后注入旧会话、旧视口、同上下文较小序号的迟到请求，均在调度前拒绝 | `lib.rs::stale_viewport_and_edit_generation_are_refused`、`matrix_e2e::v15_late_frames_and_errors_are_rejected_then_recovered`、`frontend_view_generation_is_authoritative_after_view_switch_and_source_change` | 服务 | pass |
+| 同内容重开／取消草稿使旧帧和旧错误失效 | `exit_export_injection::a_cancelled_draft_invalidates_its_frame_and_its_late_error`、`matrix_e2e::v20_late_cancel_keeps_published_bytes` | 服务 | pass |
+| 分列各进程 RSS、**预算租约**与**有界缓存驻留** | RSS 已分列（主进程 / WebContent 两列，0.2s×855 点）；**预算租约占用与缓存驻留深度在 GUI 采样里没有可观测出口，本轮未采**——租约行为只有服务层 `v17_budget_and_busy_reject_then_resources_return` 与 `budget::tests` 的归还断言 | GUI 部分未采 | **untested（GUI 侧）** |
+| 无法归属的读数如实记录 | 峰值 2.2GB 出现在"RAW 全幅 + 导出编码 + 存档写"并发窗口，**无法拆到单一缓冲**，已按不可归属登记 | GUI | 已登记 |
+
+**唯一没补齐的项**：GUI 采样没有把 `ResourceBudget` 的实时占用/等待和 LRU 缓存驻留深度打出来
+（服务侧有断言，界面侧无观测点）。这属于 6.3 观测面板的缺位，记为 `untested`，
+并作为接口交接项写进 §7 交给 C05/C06，不把它算作 W07 已通过的一部分。
