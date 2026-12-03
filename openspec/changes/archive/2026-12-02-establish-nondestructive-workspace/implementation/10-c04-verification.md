@@ -151,7 +151,7 @@ W01–W07 在 Release 构建 + 辅助功能／截屏授权的 AX 自动化下逐
 | W04 | **pass（AX 自动化真 GUI，9/9 步）** | 见「W04 执行记录」。`gui-automation/w04-run2.log`、`gui/w04-gui-autotest.jsonl`。 |
 | W05 | **pass（AX 自动化真 GUI，10/10 步）** | 见「W05 执行记录」。`gui-automation/w05-run8.log`、`gui/w05-*.png`、`gui/w05-summary.json`。 |
 | W06 | **pass（服务层为主 + 真 GUI 交叉）** | 见「W06 执行记录」。像素级逐通道比对在服务层 `composition_pixels`／`observation` 取证，GUI 侧由 W05 的子矩形检查与 W03／W04 的导出行为交叉印证。 |
-| W07 | **pass（真 GUI 采样 + C03 同口径补测）** | 见「W07 执行记录」。`gui/w07-stats.json`、`gui/w07-supplement.json`、逐事件 `gui/w07-gui-sampling.jsonl`、逐 200ms 内存曲线 `gui/w07-mem.jsonl`。 |
+| W07 | **pass（真 GUI 采样 + C03 同口径补测 + 租约／驻留实采）** | 见「W07 执行记录」。`gui/w07-stats.json`、`gui/w07-supplement.json`、`gui/w07c-budget-cache.json`、逐事件 `gui/w07-gui-sampling.jsonl`、`gui/w07c-gui-autotest.jsonl`（10/10 步）、逐 200ms 内存曲线 `gui/w07-mem.jsonl`。 |
 
 ### W01 执行记录（Release 真 GUI，50/50 步通过）
 
@@ -279,7 +279,7 @@ W06 的"用已接纳的绘制前二进制 RGBA8 比较"这条只能在服务层�
 样片 `_DSC3505.NEF`（5568×3712）。每轮都是"杀进程 → 冷开 → 导航生产页 → 开片 →
 100%／适窗／改曝光／切裁剪 → 导出与切视图重叠 → 连续拖动 → 退出"，共 5 轮；
 内存由后台线程每 200ms 采一次 `footprint`-等价 RSS（主进程 + WebKit 子进程），
-共 855 个采样点。脚本 `~/Developer/tools/uiauto/c04_w07.py`、补测 `c04_w07b.py`。
+共 855 个采样点。脚本 `~/Developer/tools/uiauto/c04_w07.py`、补测 `c04_w07b.py`、租约与驻留 `c04_w07c.py`。
 
 | 指标 | 样本 | 实测 | 口径 |
 | --- | --- | --- | --- |
