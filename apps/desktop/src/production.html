@@ -7,7 +7,22 @@
   <style>
     body { margin: 0; font-family: system-ui, sans-serif; background: #f4f2ee; color: #2c2a28; }
     header, footer { padding: 10px 14px; background: #e8e3da; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-    main { position: relative; display: flex; justify-content: center; align-items: center; height: calc(100vh - 172px); background: #171717; overflow: hidden; }
+    main { position: relative; display: flex; align-items: stretch; height: calc(100vh - 172px); background: #171717; overflow: hidden; }
+    #stage { position: relative; flex: 1; min-width: 0; display: flex; justify-content: center; align-items: center; }
+    #panel { width: 300px; max-width: 42vw; flex: none; overflow-y: auto; background: #efece5; color: #2c2a28; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+    #panel[hidden] { display: none; }
+    .panel-group { border: 1px solid #d5cfc2; border-radius: 6px; margin: 0; padding: 4px 8px 8px; }
+    .panel-group legend { font-size: 12px; color: #6c655b; padding: 0 4px; }
+    .param-row { display: grid; grid-template-columns: 72px 1fr 34px 22px; gap: 4px; align-items: center; margin: 2px 0; }
+    .param-name { font-size: 12px; }
+    .param-row input[type="range"] { width: 100%; }
+    .param-row output { font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+    .param-reset { border: none; background: transparent; cursor: pointer; color: #6c655b; }
+    .disc { border: 1px solid #d5cfc2; border-radius: 6px; padding: 6px 8px; }
+    .disc-title { margin: 0 0 4px; font-size: 12px; color: #6c655b; }
+    .disc-face { height: 88px; border-radius: 50%; background: radial-gradient(circle, #fbf8f2 0%, #e2dccf 100%); border: 1px solid #cfc8b9; margin: 2px auto 6px; width: 88px; }
+    .disc-axis { font-size: 11px; color: #575047; display: flex; justify-content: space-between; gap: 6px; }
+    .disc output { font-size: 12px; font-variant-numeric: tabular-nums; }
     canvas { image-rendering: auto; }
     /* 覆盖层必须透明：全局 `canvas { background:#000 }` 会命中它，
        而它 inset:0 压在画布上面，等于把整块舞台糊成黑色（真 GUI 复跑发现）。 */
@@ -47,9 +62,6 @@
     <span id="save-chip" data-state="detached">未接入存档</span>
   </header>
   <header>
-    <label>全局曝光 <input id="ev" type="range" min="-5" max="5" step="0.05" value="0" /><output id="ev-out">0.00</output></label>
-    <label>色温 <input id="temp" type="range" min="-1" max="1" step="0.01" value="0" /><output id="temp-out">0.00</output></label>
-    <label>色调 <input id="tint" type="range" min="-1" max="1" step="0.01" value="0" /><output id="tint-out">0.00</output></label>
     <label>局部曝光 <input id="local" type="range" min="-5" max="5" step="0.05" value="0" disabled /><output id="local-out">0.00</output></label>
     <button id="clear-crop">全图</button>
     <button id="clear-gradient">清除渐变</button>
@@ -70,6 +82,7 @@
       <canvas id="view-canvas"></canvas>
       <canvas id="overlay"></canvas>
     </div>
+    <aside id="panel" aria-label="全局调整" hidden></aside>
   </main>
   <footer>
     <span id="status">尚未打开照片</span>

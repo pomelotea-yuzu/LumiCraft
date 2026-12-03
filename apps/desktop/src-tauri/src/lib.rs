@@ -545,6 +545,7 @@ pub fn run() {
             autotest_config,
             compare_crop,
             production::prod_open,
+            production::prod_panel_specs,
             production::prod_set_params,
             production::prod_commit,
             production::prod_preview,

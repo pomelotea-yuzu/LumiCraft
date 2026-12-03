@@ -15,6 +15,7 @@ import {
   savePending,
   historyEnabled,
 } from "./region.js";
+import { createPanel, formatValue, panelModel } from "./panel.js";
 
 const canvas = document.getElementById("view-canvas");
 const ctx = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
@@ -24,10 +25,8 @@ const statusEl = document.getElementById("status");
 const archiveNoteEl = document.getElementById("archive-note");
 const errorEl = document.getElementById("error");
 const diagEl = document.getElementById("diag");
-const evEl = document.getElementById("ev");
-const tempEl = document.getElementById("temp");
-const tintEl = document.getElementById("tint");
 const localEl = document.getElementById("local");
+const panelEl = document.getElementById("panel");
 const viewEl = document.getElementById("view");
 const toolEl = document.getElementById("tool");
 const formatEl = document.getElementById("format");
@@ -48,6 +47,8 @@ const state = {
   doc: { global: {}, crop: null, gradient: null },
   draft: null,
   gesture: null,
+  panel: null,
+  panelModel: null,
   revision: 0,
   imagingId: null,
   viewGeneration: 0,
@@ -93,21 +94,22 @@ function localExposure(doc) {
 }
 
 function syncControlsFrom(doc) {
-  const g = doc?.global ?? {};
-  const set = (el, value) => {
-    el.value = String(value ?? 0);
-    document.getElementById(`${el.id}-out`).textContent = Number(value ?? 0).toFixed(2);
-  };
-  set(evEl, paramNumber(g["exposure.ev"]));
-  set(tempEl, paramNumber(g["color.temperature"]));
-  set(tintEl, paramNumber(g["color.tint"]));
-  set(localEl, localExposure(doc));
+  const global = doc?.global ?? {};
+  localEl.value = String(localExposure(doc) ?? 0);
+  document.getElementById("local-out").textContent = Number(localExposure(doc) ?? 0).toFixed(2);
   const hasLocal = Boolean(doc?.gradient);
-  // 对比态下四个滑杆一律失效；退出对比也必须由这里统一恢复。
-  // 以前只在进入时逐个 disabled，退出分支只重建了局部滑杆，
-  // 结果全局曝光／色温／色调从此点不动（真 GUI W02 复跑发现）。
-  for (const el of [evEl, tempEl, tintEl, localEl]) el.disabled = state.compare;
-  localEl.disabled = localEl.disabled || !hasLocal;
+  if (state.panel) {
+    const values = {};
+    for (const group of state.panelModel.groups) {
+      for (const item of group.items) {
+        values[item.key] = paramNumber(global[item.key]);
+      }
+    }
+    state.panel.setValues(values);
+    // 对比态下全局控件一律失效，退出对比由同一条路径恢复。
+    state.panel.setDisabled(state.compare);
+  }
+  localEl.disabled = state.compare || !hasLocal;
   document.getElementById("clear-crop").disabled = !doc?.crop;
   document.getElementById("clear-gradient").disabled = !hasLocal;
 }
@@ -562,7 +564,7 @@ canvas.addEventListener("wheel", async (event) => {
 }, { passive: false });
 
 // ---- 滑杆：一次拖动 = 一个手势 ----
-function bindSlider(el, patchOf) {
+function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
   let open = false;
   el.addEventListener("pointerdown", () => {
     open = true;
@@ -571,7 +573,7 @@ function bindSlider(el, patchOf) {
     open = true;
   });
   el.addEventListener("input", async () => {
-    document.getElementById(`${el.id}-out`).textContent = Number(el.value).toFixed(2);
+    outEl.textContent = format(Number(el.value));
     try {
       await applyPatches([patchOf(Number(el.value))]);
     } catch (error) {
@@ -592,9 +594,6 @@ function bindSlider(el, patchOf) {
   el.addEventListener("blur", finish);
 }
 
-bindSlider(evEl, (v) => ({ kind: "global", key: "exposure.ev", value: v }));
-bindSlider(tempEl, (v) => ({ kind: "global", key: "color.temperature", value: v }));
-bindSlider(tintEl, (v) => ({ kind: "global", key: "color.tint", value: v }));
 bindSlider(localEl, (v) => {
   const g = current().gradient;
   return {
@@ -603,7 +602,41 @@ bindSlider(localEl, (v) => {
     end: g?.end,
     exposure: v,
   };
-});
+}, document.getElementById("local-out"));
+
+/** 右栏完全由 Rust 规格生成；没有会话就保持隐藏。 */
+async function refreshPanel() {
+  try {
+    const spec = await invoke("prod_panel_specs");
+    const model = panelModel(spec);
+    state.panelModel = model;
+    state.panel = createPanel(document, model, {
+      onBind: (input, item, output) => {
+        bindSlider(
+          input,
+          (v) => ({ kind: "global", key: item.key, value: v }),
+          output,
+          (v) => formatValue(item, v),
+        );
+      },
+      onReset: (key) => {
+        resetParam(key).catch((error) => fail(error?.message || String(error)));
+      },
+    });
+    panelEl.replaceChildren(state.panel.root);
+    panelEl.hidden = false;
+    syncControlsFrom(current());
+  } catch (error) {
+    panelEl.hidden = true;
+    state.panel = null;
+    state.panelModel = null;
+    fail(error?.message || String(error));
+  }
+}
+
+async function resetParam(key) {
+  await applyPatches([{ kind: "global", key, value: 0 }], { commit: true });
+}
 
 // ---- 按钮与切换 ----
 document.getElementById("commit").addEventListener("click", async () => {
@@ -870,12 +903,13 @@ async function pickAndOpen() {
     state.taskId = null;
     state.compare = false;
     document.getElementById("compare").textContent = "看「前」";
-    for (const el of [evEl, tempEl, tintEl, localEl]) el.disabled = false;
+    localEl.disabled = false;
     state.doc = info.document ?? { global: {}, crop: null, gradient: null };
     state.revision = info.revision ?? 0;
     state.imagingId = info.snapshot?.imagingId ?? null;
     state.editGeneration = info.renderGeneration ?? 0;
     state.sourceLabel = `${info.sourceKind} ${info.width}×${info.height}`;
+    await refreshPanel();
     syncControlsFrom(state.doc);
     const note = info.archive?.kind ?? "detached";
     const noteText = {

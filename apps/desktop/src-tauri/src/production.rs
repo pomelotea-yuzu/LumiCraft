@@ -81,6 +81,181 @@ impl ProdState {
     }
 }
 
+/// C05 右栏分组（设计 §1 的 1./2./3./4. 四组，顺序即呈现顺序）。
+const PANEL_GROUPS: [(&str, &str, &[&str]); 4] = [
+    (
+        "1",
+        "基础与光调",
+        &[
+            "exposure.ev",
+            "color.temperature",
+            "color.tint",
+            "tone.brightness",
+        ],
+    ),
+    (
+        "2",
+        "高光与暗部",
+        &[
+            "tone.highlights",
+            "tone.shadows",
+            "tone.whites",
+            "tone.blacks",
+        ],
+    ),
+    (
+        "3",
+        "反差与浓淡",
+        &["tone.contrast", "color.vibrance", "color.saturation"],
+    ),
+    (
+        "4",
+        "质感",
+        &["detail.texture", "detail.clarity", "detail.dehaze"],
+    ),
+];
+
+/// 十四项的中文名；`key` 与 [`lumicraft_core::C05_KEYS`] 一一对应。
+const PANEL_LABELS: [(&str, &str); 14] = [
+    ("exposure.ev", "曝光"),
+    ("color.temperature", "色温"),
+    ("color.tint", "色调"),
+    ("tone.brightness", "亮度"),
+    ("tone.highlights", "高光"),
+    ("tone.shadows", "阴影"),
+    ("tone.whites", "白色色阶"),
+    ("tone.blacks", "黑色色阶"),
+    ("tone.contrast", "对比度"),
+    ("color.vibrance", "自然饱和度"),
+    ("color.saturation", "饱和度"),
+    ("detail.texture", "纹理"),
+    ("detail.clarity", "清晰度"),
+    ("detail.dehaze", "去雾"),
+];
+
+/// 三个圆盘：横轴、纵轴各两项（设计 §2）。
+struct DiscSpec {
+    id: &'static str,
+    title: &'static str,
+    x_key: &'static str,
+    x_negative: &'static str,
+    x_positive: &'static str,
+    y_key: &'static str,
+    y_negative: &'static str,
+    y_positive: &'static str,
+}
+
+const PANEL_DISCS: [DiscSpec; 3] = [
+    DiscSpec {
+        id: "tone",
+        title: "明暗与冷暖",
+        x_key: "color.temperature",
+        x_negative: "冷",
+        x_positive: "暖",
+        y_key: "exposure.ev",
+        y_negative: "暗",
+        y_positive: "亮",
+    },
+    DiscSpec {
+        id: "contrast",
+        title: "高光与阴影",
+        x_key: "tone.shadows",
+        x_negative: "压暗",
+        x_positive: "提亮",
+        y_key: "tone.highlights",
+        y_negative: "压暗",
+        y_positive: "提亮",
+    },
+    DiscSpec {
+        id: "saturation",
+        title: "反差与浓淡",
+        x_key: "color.vibrance",
+        x_negative: "淡",
+        x_positive: "浓",
+        y_key: "tone.contrast",
+        y_negative: "柔",
+        y_positive: "强",
+    },
+];
+
+fn label_of(key: &str) -> &'static str {
+    PANEL_LABELS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or("", |(_, label)| *label)
+}
+
+/// 右栏规格：分组、滑块、圆盘与源适用性全部由 Rust 定义，前端只消费。
+fn panel_specs(source: SourceKind) -> serde_json::Value {
+    use lumicraft_core::{Applicability, ParamUnit};
+    let mut groups = Vec::new();
+    for (id, title, keys) in PANEL_GROUPS {
+        let mut items = Vec::new();
+        for key in keys {
+            let spec = lumicraft_core::spec_for_str(key).expect("C05 key 已注册");
+            let applicable = match spec.applies_to {
+                Applicability::AllSources => true,
+                Applicability::RawOnly => source == SourceKind::Raw,
+            };
+            let unit = match spec.unit {
+                ParamUnit::ExposureValue => "ev",
+                _ => "offset",
+            };
+            items.push(json!({
+                "key": key,
+                "label": label_of(key),
+                "min": spec.min,
+                "max": spec.max,
+                "step": spec.step,
+                "unit": unit,
+                "applicable": applicable,
+            }));
+        }
+        groups.push(json!({"id": id, "title": title, "items": items}));
+    }
+    let discs: Vec<serde_json::Value> = PANEL_DISCS
+        .iter()
+        .map(|disc| {
+            json!({
+                "id": disc.id,
+                "title": disc.title,
+                "x": {
+                    "key": disc.x_key,
+                    "negative": disc.x_negative,
+                    "positive": disc.x_positive,
+                },
+                "y": {
+                    "key": disc.y_key,
+                    "negative": disc.y_negative,
+                    "positive": disc.y_positive,
+                },
+            })
+        })
+        .collect();
+    json!({
+        "sourceKind": match source {
+            SourceKind::Ordinary => "ordinary",
+            SourceKind::Raw => "raw",
+        },
+        "groups": groups,
+        "discs": discs,
+    })
+}
+
+/// C05：返回当前源的右栏规格；没有会话时明确报 `no_session`。
+///
+/// # Errors
+///
+/// 尚未打开照片。
+#[tauri::command]
+pub fn prod_panel_specs(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let info = state
+        .service
+        .open_info()
+        .ok_or_else(|| "no_session".to_string())?;
+    Ok(panel_specs(info.source_kind))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParamReq {
@@ -907,6 +1082,68 @@ pub fn prod_record_frontend(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_specs_generate_four_four_three_three_and_three_discs_for_both_sources() {
+        for source in [SourceKind::Ordinary, SourceKind::Raw] {
+            let spec = panel_specs(source);
+            let groups = spec["groups"].as_array().expect("groups");
+            let counts: Vec<usize> = groups
+                .iter()
+                .map(|g| g["items"].as_array().expect("items").len())
+                .collect();
+            assert_eq!(counts, vec![4, 4, 3, 3], "{source:?} 分组必须是 4/4/3/3");
+            let keys: Vec<String> = groups
+                .iter()
+                .flat_map(|g| g["items"].as_array().unwrap().iter())
+                .map(|item| item["key"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(keys, lumicraft_core::C05_KEYS.to_vec(), "顺序即面板顺序");
+            for item in groups
+                .iter()
+                .flat_map(|g| g["items"].as_array().unwrap().iter())
+            {
+                let key = item["key"].as_str().unwrap();
+                let core = lumicraft_core::spec_for_str(key).expect("已注册");
+                assert_eq!(
+                    item["min"].as_f64().unwrap(),
+                    f64::from(core.min),
+                    "{key} min"
+                );
+                assert_eq!(
+                    item["max"].as_f64().unwrap(),
+                    f64::from(core.max),
+                    "{key} max"
+                );
+                assert_eq!(
+                    item["step"].as_f64().unwrap(),
+                    f64::from(core.step),
+                    "{key} step"
+                );
+                assert!(
+                    !item["label"].as_str().unwrap().is_empty(),
+                    "{key} 必须有名称"
+                );
+                assert_eq!(item["applicable"], true, "{key} 两类源都适用");
+            }
+            let discs = spec["discs"].as_array().expect("discs");
+            assert_eq!(discs.len(), 3, "{source:?} 必须有三个圆盘");
+            assert_eq!(discs[0]["x"]["key"], "color.temperature");
+            assert_eq!(discs[0]["y"]["key"], "exposure.ev");
+            assert_eq!(discs[1]["x"]["key"], "tone.shadows");
+            assert_eq!(discs[1]["y"]["key"], "tone.highlights");
+            assert_eq!(discs[2]["x"]["key"], "color.vibrance");
+            assert_eq!(discs[2]["y"]["key"], "tone.contrast");
+            assert_eq!(
+                spec["sourceKind"],
+                match source {
+                    SourceKind::Ordinary => "ordinary",
+                    SourceKind::Raw => "raw",
+                },
+                "源语义由 Rust 返回，不由 UI 推导"
+            );
+        }
+    }
 
     #[test]
     fn protocol_stage_names_are_fixed() {
