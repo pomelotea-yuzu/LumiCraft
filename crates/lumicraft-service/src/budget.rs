@@ -87,6 +87,7 @@ pub struct BudgetSnapshot {
     pub export_slot: u64,
     pub peak_work: u64,
     pub peak_frame: u64,
+    pub peak_ipc: u64,
     pub rejects: u64,
 }
 
@@ -113,7 +114,10 @@ impl BudgetSnapshot {
                 self.preview_frame += bytes;
                 self.peak_frame = self.peak_frame.max(self.preview_frame);
             }
-            BudgetKind::IpcCopy => self.ipc_copy += bytes,
+            BudgetKind::IpcCopy => {
+                self.ipc_copy += bytes;
+                self.peak_ipc = self.peak_ipc.max(self.ipc_copy);
+            }
             BudgetKind::Encode => self.encode += bytes,
             BudgetKind::ExportSlot => self.export_slot += bytes,
         }

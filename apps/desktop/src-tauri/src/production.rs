@@ -620,21 +620,26 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
     let started = Instant::now();
     let outcome = state.service.execute_preview(&task);
     // 无论成功失败都要把票交还状态机，否则一次失败会让后续请求永远排在待处理槽里。
-    let completion = match &outcome {
-        Ok(frame) => state
-            .service
-            .complete_preview(task.token, Ok(frame.clone())),
-        Err(error) => state
-            .service
-            .complete_preview(task.token, Err(error.clone())),
+    // 帧按值交还，从接纳事件里取回；不再克隆整帧。
+    let completion = match outcome {
+        Ok(frame) => state.service.complete_preview(task.token, Ok(frame)),
+        Err(error) => {
+            let _ = state
+                .service
+                .complete_preview(task.token, Err(error.clone()));
+            return Err(state.fail(error));
+        }
     };
-    let result = outcome.map_err(|e| state.fail(e))?;
-    let pixels = result.pixels;
-    let mut accepted = completion
+    let result = completion
         .events
-        .iter()
-        .any(|e| matches!(e, PreviewEvent::FrameAccepted(_)));
-    accepted &= task.identity.view_generation == req.view_generation;
+        .into_iter()
+        .find_map(|event| match event {
+            PreviewEvent::FrameAccepted(frame) => Some(frame),
+            _ => None,
+        })
+        .ok_or_else(|| state.fail(ServiceError::Fault("frame_not_accepted")))?;
+    let pixels = result.pixels;
+    let accepted = task.identity.view_generation == req.view_generation;
     let source_id = state
         .service
         .open_info()
@@ -654,9 +659,13 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         accepted,
         render_us: started.elapsed().as_micros() as u64,
     };
-    let encoded =
-        lumicraft_service::frame::encode(&meta, &pixels.rgba).map_err(|e| state.fail(e))?;
-    Ok(Response::new(encoded))
+    let mut packet = state
+        .service
+        .encode_frame(&meta, &pixels.rgba)
+        .map_err(|e| state.fail(e))?;
+    let bytes = std::mem::take(&mut packet.bytes);
+    // `packet` 的 IpcCopy 租约活到本函数返回之后；字节移交给 Tauri。
+    Ok(Response::new(bytes))
 }
 
 /// 导出目标的唯一解析入口：原生对话框给了绝对路径就用它，否则落进默认导出目录。
@@ -1181,6 +1190,7 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
             "previewFrame": budget.preview_frame, "ipcCopy": budget.ipc_copy,
             "encode": budget.encode, "exportSlot": budget.export_slot,
             "peakWork": budget.peak_work, "peakFrame": budget.peak_frame,
+            "peakIpcCopy": budget.peak_ipc,
             "rejects": budget.rejects,
         },
         "stages": serde_json::to_value(summary).unwrap_or_default(),

@@ -54,7 +54,7 @@ pub use error::ServiceError;
 pub use error::ServiceError as Error;
 pub use export::{CancelOutcome, ExportSpec, ExportStart, OutputFormat};
 pub use export::{CancelOutcome as ExportCancel, ExportStart as StartResult};
-pub use frame::{FRAME_VERSION, FrameMeta};
+pub use frame::{FRAME_VERSION, FrameMeta, FramePacket};
 pub use gesture::{
     CommitOutcome, EditLedger, EditPatch, GestureToken, LedgerError, MAX_UNDO_HISTORY,
     RevisionRecord,
@@ -841,6 +841,16 @@ impl EditorService {
         })
     }
 
+    /// 把已接纳的帧封成交给 Tauri 的字节：`IpcCopy` 按实际封包长度预留，
+    /// 租约随返回的 [`FramePacket`] 活到调用方交出响应为止。
+    ///
+    /// # Errors
+    ///
+    /// 元数据或长度不符，或 IPC 预算拒绝。
+    pub fn encode_frame(&self, meta: &FrameMeta, rgba: &[u8]) -> Result<FramePacket, ServiceError> {
+        crate::frame::encode_leased(meta, rgba, &self.budget)
+    }
+
     /// 按已发布视图登记一次预览请求：预览本身**不写视图**。
     ///
     /// # Errors
@@ -987,19 +997,27 @@ impl EditorService {
             task.target,
             &task.plan_id,
         )?;
-        let pixels = to_srgb8(&delivered, lumicraft_io::AlphaHandling::Keep);
-        let frame_bytes = u64::try_from(pixels.rgba.len()).unwrap_or(u64::MAX);
-        // 预览帧与 IPC 拷贝分开记账（5.5）：这里各占一次执行期租约。
-        let _frame = self
+        // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
+        // 租约放进帧里，随最后一个持有者释放。
+        let expected = u64::from(delivered.width())
+            .checked_mul(u64::from(delivered.height()))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(ServiceError::Fault("frame_size_overflow"))?;
+        let lease = self
             .budget
-            .try_acquire(BudgetKind::PreviewFrame, frame_bytes)?;
-        let _ipc = self.budget.try_acquire(BudgetKind::IpcCopy, frame_bytes)?;
+            .try_acquire(BudgetKind::PreviewFrame, expected)?;
+        let pixels = to_srgb8(&delivered, lumicraft_io::AlphaHandling::Keep);
+        drop(delivered);
+        if u64::try_from(pixels.rgba.len()).unwrap_or(u64::MAX) != expected {
+            return Err(ServiceError::Fault("frame_length"));
+        }
         Ok(PreviewFrame {
             token: task.token,
             seq: task.seq,
             identity: task.identity.clone(),
             plan_id: task.plan_id.clone(),
             pixels,
+            lease: Some(std::sync::Arc::new(lease)),
         })
     }
 

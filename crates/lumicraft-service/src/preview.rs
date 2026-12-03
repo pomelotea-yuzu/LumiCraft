@@ -4,9 +4,12 @@
 //! 旧帧与旧错误只能被丢在门口，不能覆盖当前画面。停手时最后那个请求要么得到自己的帧，
 //! 要么得到一条明确失败——不允许停在"旧成功还在画布上"的状态。
 
+use std::sync::Arc;
+
 use lumicraft_core::RenderTarget;
 use lumicraft_io::Srgb8;
 
+use crate::budget::BudgetLease;
 use crate::error::ServiceError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -71,13 +74,25 @@ pub struct PreviewTask {
     pub snapshot: lumicraft_core::ImagingSnapshot,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PreviewFrame {
     pub token: u64,
     pub seq: u64,
     pub identity: PreviewIdentity,
     pub plan_id: String,
     pub pixels: Srgb8,
+    /// 像素缓冲的实际占用：随帧的**最后一个持有者**归还。
+    pub lease: Option<Arc<BudgetLease>>,
+}
+
+impl PartialEq for PreviewFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.token == other.token
+            && self.seq == other.seq
+            && self.identity == other.identity
+            && self.plan_id == other.plan_id
+            && self.pixels == other.pixels
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +410,7 @@ mod tests {
                 rgba: vec![0; 16],
                 opaque: true,
             },
+            lease: None,
         }
     }
 

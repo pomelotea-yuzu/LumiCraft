@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::budget::{BudgetKind, BudgetLease, ResourceBudget};
 use crate::error::ServiceError;
 use crate::preview::ViewportSignature;
 
@@ -65,6 +66,62 @@ pub fn encode(meta: &FrameMeta, rgba: &[u8]) -> Result<Vec<u8>, ServiceError> {
     out.extend_from_slice(&meta_bytes);
     out.extend_from_slice(rgba);
     Ok(out)
+}
+
+/// 交给 Tauri 前的可计量封包：字节与本帧的 `IpcCopy` 租约同生共死。
+#[derive(Debug)]
+pub struct FramePacket {
+    pub bytes: Vec<u8>,
+    /// 只随包持有，不对外暴露；最后一个持有者释放时归还 `IpcCopy`。
+    _lease: BudgetLease,
+}
+
+impl FramePacket {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+/// [`encode`] 的记账版：先按实际封包长度申请 `IpcCopy`，再分配字节。
+///
+/// # Errors
+///
+/// 与 [`encode`] 相同，外加 IPC 预算拒绝。
+pub fn encode_leased(
+    meta: &FrameMeta,
+    rgba: &[u8],
+    budget: &ResourceBudget,
+) -> Result<FramePacket, ServiceError> {
+    let expected = usize::try_from(u64::from(meta.width) * u64::from(meta.height) * 4)
+        .map_err(|_| ServiceError::Fault("frame_size_overflow"))?;
+    if meta.width == 0 || meta.height == 0 || rgba.len() != expected {
+        return Err(ServiceError::Fault("frame_length"));
+    }
+    let meta_bytes = serde_json::to_vec(meta).map_err(|_| ServiceError::Fault("frame_meta"))?;
+    if meta_bytes.is_empty() || meta_bytes.len() > MAX_META_BYTES {
+        return Err(ServiceError::Fault("frame_meta_size"));
+    }
+    let meta_len =
+        u32::try_from(meta_bytes.len()).map_err(|_| ServiceError::Fault("frame_meta_size"))?;
+    let total = HEADER_LEN + meta_bytes.len() + rgba.len();
+    let lease = budget.try_acquire(
+        BudgetKind::IpcCopy,
+        u64::try_from(total).unwrap_or(u64::MAX),
+    )?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(rgba);
+    Ok(FramePacket {
+        bytes: out,
+        _lease: lease,
+    })
 }
 
 /// 解码并校验一帧。**只做协议校验**，帧是否上画布还要由视图代次与序号判定。
