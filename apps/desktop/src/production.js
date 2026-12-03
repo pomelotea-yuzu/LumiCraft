@@ -887,14 +887,17 @@ document.getElementById("compare").addEventListener("click", async () => {
   try {
     if (!state.compare) {
       await cancelGesture();
-      await invoke("prod_compare_enter");
+      // 对比切换会推进服务侧渲染代次；不回填的话首帧必被帧闸判成 stale_edit。
+      const out = await invoke("prod_compare_enter");
       state.compare = true;
+      state.editGeneration = out.renderGeneration ?? state.editGeneration;
       document.getElementById("compare").textContent = "看「后」";
       syncControlsFrom(current());
       await requestPreview();
     } else {
-      await invoke("prod_compare_exit");
+      const out = await invoke("prod_compare_exit");
       state.compare = false;
+      state.editGeneration = out.renderGeneration ?? state.editGeneration;
       document.getElementById("compare").textContent = "看「前」";
       syncControlsFrom(state.doc);
       await requestPreview();
