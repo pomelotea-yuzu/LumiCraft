@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use lumicraft_service::archive::{Archive, Lookup, SourceBinding};
 use lumicraft_service::{
-    ArchiveNote, CropRect, Domain, EditDocument, EditorService, LeaveStatus, ParamValue, SaveState,
+    ArchiveNote, CommitOutcome, CropRect, Domain, EditDocument, EditPatch, EditorService,
+    LeaveStatus, ParamValue, SaveState,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -706,4 +707,62 @@ fn binding_for(path: &Path) -> SourceBinding {
         write!(hex, "{byte:02x}").expect("写进 String 不会失败");
     }
     SourceBinding::new(canonical, hex)
+}
+
+/// C05 T04：失败批不改修订、代次、历史、保存状态或确认文档；下一批可继续。
+#[test]
+fn failed_batch_keeps_revision_history_generation_and_save_state() {
+    let dir = workdir("atomic-batch");
+    let shot = dir.join("plain.png");
+    std::fs::write(&shot, png(8, 6, [120, 80, 40, 255])).unwrap();
+    let service = EditorService::new();
+    service.open(&shot).unwrap();
+
+    let token = service.begin_gesture().unwrap();
+    let revision = service.revision();
+    let generation = service.render_generation();
+    let undo = service.undo_depth();
+    let save = service.save_state();
+    let committed = service.document().unwrap();
+
+    let patches = [
+        EditPatch::Global {
+            key: "exposure.ev".into(),
+            value: ParamValue::F32(0.5),
+        },
+        EditPatch::Global {
+            key: "tone.brightness".into(),
+            value: ParamValue::F32(2.0),
+        },
+    ];
+    let err = service.draft_apply(token, &patches).unwrap_err();
+    assert_eq!(err.to_string(), "service.document.invalid");
+    assert_eq!(service.revision(), revision);
+    assert_eq!(service.render_generation(), generation);
+    assert_eq!(service.undo_depth(), undo);
+    assert_eq!(service.save_state(), save);
+    assert_eq!(service.document().unwrap(), committed);
+    assert_eq!(
+        service.draft_document().unwrap(),
+        committed,
+        "失败批不得留下草稿"
+    );
+
+    // 同一令牌的下一批合法补丁继续，确认恰一修订
+    service
+        .draft_apply(
+            token,
+            &[EditPatch::Global {
+                key: "exposure.ev".into(),
+                value: ParamValue::F32(0.5),
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        service.draft_commit(token).unwrap(),
+        CommitOutcome::Committed { .. }
+    ));
+    assert_eq!(service.revision(), Some(revision.unwrap_or(0) + 1));
+    assert_eq!(service.undo_depth(), undo + 1);
+    std::fs::remove_dir_all(&dir).ok();
 }

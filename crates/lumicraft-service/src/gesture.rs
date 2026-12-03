@@ -229,7 +229,9 @@ impl EditLedger {
     /// 当前是否有草稿（供 UI 显示与"导出只读确认状态"判定）。
     #[must_use]
     pub fn has_draft(&self) -> bool {
-        self.gesture.is_some()
+        self.gesture
+            .as_ref()
+            .is_some_and(|g| g.draft.content_key() != self.confirmed.content_key)
     }
 
     #[must_use]
@@ -344,12 +346,19 @@ impl EditLedger {
         }
         let normalized = candidate.normalized(self.extent);
         normalized.validate(self.extent, self.source_kind)?;
-        // 整批校验通过才落地：中途失败时草稿保持原样，不会留下半个字段
-        if let Some(active) = self.gesture.as_mut() {
-            active.draft = normalized.clone();
-            active.generation += 1;
+        // 整批校验通过才落地：中途失败时草稿保持原样，不会留下半个字段。
+        // 与当前草稿同值（含 ±0、重复同值、空批）不推进草稿代次或渲染代次。
+        let same_as_draft = self
+            .gesture
+            .as_ref()
+            .is_some_and(|a| a.draft.content_key() == normalized.content_key());
+        if !same_as_draft {
+            if let Some(active) = self.gesture.as_mut() {
+                active.draft = normalized.clone();
+                active.generation += 1;
+            }
+            self.render_generation += 1;
         }
-        self.render_generation += 1;
         Ok(normalized)
     }
 
@@ -1003,5 +1012,159 @@ mod tests {
     /// 测试辅助：读全局曝光，避免每处都拼一遍 key。
     fn ev_of(doc: &EditDocument) -> f32 {
         doc.global.f32(&ParamKey::new(Domain::Exposure, "ev"))
+    }
+
+    fn patch(key: &str, value: f32) -> EditPatch {
+        EditPatch::Global {
+            key: key.into(),
+            value: ParamValue::F32(value),
+        }
+    }
+
+    fn global_of(doc: &EditDocument, key: &str) -> f32 {
+        let (domain, name) = key.split_once('.').unwrap();
+        let domain = match domain {
+            "exposure" => Domain::Exposure,
+            "color" => Domain::Color,
+            "tone" => Domain::Tone,
+            _ => Domain::Detail,
+        };
+        doc.global.f32(&ParamKey::new(domain, name))
+    }
+
+    #[test]
+    fn failed_batch_is_atomic_and_first_batch_leaves_no_draft() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        assert!(!l.has_draft(), "begin 只注册令牌，不动草稿");
+        let generation = l.render_generation();
+        let err = l
+            .apply(
+                token,
+                &[patch("exposure.ev", 0.5), patch("tone.brightness", 2.0)],
+            )
+            .unwrap_err();
+        assert!(matches!(err, LedgerError::Document(_)));
+        assert_eq!(ev_of(&draft_of(&l)), 0.0, "第一项合法也不得留下");
+        assert_eq!(l.render_generation(), generation, "失败批不推进代次");
+        assert!(!l.has_draft());
+        assert_eq!(l.revision(), 0);
+        assert_eq!(l.undo_depth(), 0);
+        // 下一批合法可以继续
+        l.apply(token, &[patch("exposure.ev", 0.5)]).unwrap();
+        assert!(l.has_draft());
+        assert_eq!(ev_of(&draft_of(&l)), 0.5);
+    }
+
+    #[test]
+    fn middle_invalid_batch_keeps_previous_candidate_and_non_targets() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        l.apply(
+            token,
+            &[patch("exposure.ev", 1.0), crop(10, 10, 50, 40), grad(1.5)],
+        )
+        .unwrap();
+        l.commit(token).unwrap();
+        let confirmed = l.confirmed().clone();
+
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[patch("tone.brightness", 0.3)]).unwrap();
+        let generation = l.render_generation();
+        let err = l
+            .apply(
+                token,
+                &[patch("tone.contrast", 0.2), patch("tone.brightness", 2.0)],
+            )
+            .unwrap_err();
+        assert!(matches!(err, LedgerError::Document(_)));
+        let draft = draft_of(&l);
+        assert_eq!(global_of(&draft, "tone.brightness"), 0.3);
+        assert_eq!(global_of(&draft, "tone.contrast"), 0.0);
+        assert_eq!(ev_of(&draft), 1.0);
+        assert_eq!(draft.crop, confirmed.crop);
+        assert_eq!(draft.gradient, confirmed.gradient);
+        assert_eq!(l.render_generation(), generation);
+        assert_eq!(l.revision(), 1);
+        assert_eq!(l.undo_depth(), 1);
+        // 后续合法批从上一候选继续
+        l.apply(token, &[patch("tone.contrast", 0.2)]).unwrap();
+        let draft = draft_of(&l);
+        assert_eq!(global_of(&draft, "tone.brightness"), 0.3);
+        assert_eq!(global_of(&draft, "tone.contrast"), 0.2);
+    }
+
+    #[test]
+    fn zero_empty_and_repeat_batches_do_not_advance_generation() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        let generation = l.render_generation();
+        for value in [0.0f32, -0.0, 0.0] {
+            l.apply(token, &[patch("tone.brightness", value)]).unwrap();
+        }
+        l.apply(token, &[]).unwrap();
+        assert_eq!(l.render_generation(), generation, "±0/空批不推进代次");
+        assert!(!l.has_draft());
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Unchanged { revision: 0, .. }
+        ));
+
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[patch("tone.brightness", 0.4)]).unwrap();
+        let generation = l.render_generation();
+        l.apply(token, &[patch("tone.brightness", 0.4)]).unwrap();
+        assert_eq!(l.render_generation(), generation, "重复同值不推进");
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Committed { revision: 1, .. }
+        ));
+        assert_eq!(l.undo_depth(), 1);
+    }
+
+    #[test]
+    fn zeroing_one_key_removes_only_that_key_and_order_keeps_identity() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        let committed = l
+            .apply(
+                token,
+                &[
+                    patch("tone.brightness", 0.3),
+                    patch("tone.contrast", 0.4),
+                    patch("exposure.ev", 0.5),
+                ],
+            )
+            .unwrap();
+        let original_key = committed.content_key();
+        l.commit(token).unwrap();
+
+        let token = l.begin_gesture().unwrap();
+        let draft = l.apply(token, &[patch("tone.brightness", 0.0)]).unwrap();
+        assert_eq!(global_of(&draft, "tone.brightness"), 0.0);
+        assert_eq!(draft.global.iter().count(), 2, "归零只删目标项");
+        assert_eq!(global_of(&draft, "tone.contrast"), 0.4);
+        assert_eq!(ev_of(&draft), 0.5);
+        assert_ne!(draft.content_key(), original_key);
+        l.cancel(token).unwrap();
+
+        // 同组值不同写入顺序 ⇒ 同一内容身份
+        let mut a = ledger();
+        let token = a.begin_gesture().unwrap();
+        let first = a
+            .apply(
+                token,
+                &[patch("tone.brightness", 0.3), patch("tone.contrast", 0.4)],
+            )
+            .unwrap();
+        let mut b = ledger();
+        let token = b.begin_gesture().unwrap();
+        let second = b
+            .apply(
+                token,
+                &[patch("tone.contrast", 0.4), patch("tone.brightness", 0.3)],
+            )
+            .unwrap();
+        assert_eq!(first.content_key(), second.content_key());
     }
 }
