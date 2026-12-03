@@ -157,3 +157,11 @@ export function previewTarget(mode, grid, viewport) {
 export function savePending(state) {
   return state === "saving" || state === "unsaved";
 }
+
+/**
+ * 历史按钮的可点性只由服务侧深度决定：
+ * 重开无历史 ⇒ 两个都禁用；撤销后新提交清空 redo ⇒ 重做必须自己变灰。
+ */
+export function historyEnabled(history) {
+  return { undo: Boolean(history?.undo > 0), redo: Boolean(history?.redo > 0) };
+}

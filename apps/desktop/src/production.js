@@ -13,6 +13,7 @@ import {
   pointerToComposed,
   previewTarget,
   savePending,
+  historyEnabled,
 } from "./region.js";
 
 const canvas = document.getElementById("view-canvas");
@@ -31,6 +32,8 @@ const viewEl = document.getElementById("view");
 const toolEl = document.getElementById("tool");
 const formatEl = document.getElementById("format");
 const saveChip = document.getElementById("save-chip");
+const undoBtn = document.getElementById("undo");
+const redoBtn = document.getElementById("redo");
 const leaveEl = document.getElementById("leave");
 const leaveText = document.getElementById("leave-text");
 
@@ -100,7 +103,11 @@ function syncControlsFrom(doc) {
   set(tintEl, paramNumber(g["color.tint"]));
   set(localEl, localExposure(doc));
   const hasLocal = Boolean(doc?.gradient);
-  localEl.disabled = !hasLocal || state.compare;
+  // 对比态下四个滑杆一律失效；退出对比也必须由这里统一恢复。
+  // 以前只在进入时逐个 disabled，退出分支只重建了局部滑杆，
+  // 结果全局曝光／色温／色调从此点不动（真 GUI W02 复跑发现）。
+  for (const el of [evEl, tempEl, tintEl, localEl]) el.disabled = state.compare;
+  localEl.disabled = localEl.disabled || !hasLocal;
   document.getElementById("clear-crop").disabled = !doc?.crop;
   document.getElementById("clear-gradient").disabled = !hasLocal;
 }
@@ -323,6 +330,7 @@ async function commitGesture() {
   state.draft = null;
   state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
   setSave(out.save);
+  await refreshStatus();
   clearError();
   await requestPreview();
 }
@@ -337,10 +345,18 @@ async function cancelGesture() {
   await requestPreview();
 }
 
+/** 撤销／重做的可用性跟着服务侧历史深度走，否则界面永远是一按就报错的假按钮。 */
+function syncHistory(history) {
+  const on = historyEnabled(history);
+  undoBtn.disabled = !on.undo;
+  redoBtn.disabled = !on.redo;
+}
+
 async function refreshStatus() {
   try {
     const st = await invoke("prod_edit_status");
     setSave(st.save);
+    syncHistory(st.history);
     state.revision = st.revision ?? state.revision;
     state.editGeneration = st.renderGeneration ?? state.editGeneration;
   } catch (error) {
@@ -610,6 +626,7 @@ document.getElementById("undo").addEventListener("click", async () => {
     syncControlsFrom(state.doc);
     setSave(out.save);
     state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
+    syncHistory(out.history);
     clearError();
     await requestPreview();
   } catch (error) {
@@ -626,6 +643,7 @@ document.getElementById("redo").addEventListener("click", async () => {
     syncControlsFrom(state.doc);
     setSave(out.save);
     state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
+    syncHistory(out.history);
     clearError();
     await requestPreview();
   } catch (error) {
@@ -656,7 +674,7 @@ document.getElementById("compare").addEventListener("click", async () => {
       await invoke("prod_compare_enter");
       state.compare = true;
       document.getElementById("compare").textContent = "看「后」";
-      for (const el of [evEl, tempEl, tintEl, localEl]) el.disabled = true;
+      syncControlsFrom(current());
       await requestPreview();
     } else {
       await invoke("prod_compare_exit");
@@ -866,6 +884,8 @@ async function pickAndOpen() {
       detached: "未接入存档",
     }[note];
     status(state.sourceLabel);
+    // 重开没有历史：撤销／重做必须先禁用，否则点了才报 service.history.empty
+    syncHistory({ undo: 0, redo: 0 });
     // 查档结论单独占一格：它原先写在 #status 上，下一帧状态行一来就被冲掉，
     // 用户根本来不及看到"接回第几版"。
     archiveNoteEl.textContent = noteText;

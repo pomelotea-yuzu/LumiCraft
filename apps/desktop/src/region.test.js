@@ -46,6 +46,7 @@ import {
   pointerToComposed,
   previewTarget,
   savePending,
+  historyEnabled,
 } from "./region.js";
 
 const near = (value, expected, eps = 1e-9) => {
@@ -217,4 +218,12 @@ test("角标只在未落定时继续盯，终态立刻停表", () => {
   for (const done of ["saved", "failed", "detached"]) {
     assert.equal(savePending(done), false, done);
   }
+});
+
+test("历史按钮只认服务侧深度", () => {
+  assert.deepEqual(historyEnabled({ undo: 0, redo: 0 }), { undo: false, redo: false });
+  assert.deepEqual(historyEnabled({ undo: 3, redo: 0 }), { undo: true, redo: false });
+  assert.deepEqual(historyEnabled({ undo: 2, redo: 1 }), { undo: true, redo: true });
+  // 查不到历史（无会话）也算空，不能留一个能点的假按钮
+  assert.deepEqual(historyEnabled(undefined), { undo: false, redo: false });
 });
