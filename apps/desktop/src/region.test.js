@@ -34,3 +34,163 @@ test("适窗模式忽略 pan 并交付画布尺寸框", () => {
   const r = clampRegion({ width: 2560, height: 1280 }, { width: 320, height: 192 }, 80, 90, "fit");
   assert.deepEqual(r, { x: 0, y: 0, width: 2560, height: 1280 });
 });
+
+// ---- C04 2.2：指针 ⇄ 源坐标（W05 的可独立计算部分）----
+import {
+  composedSize,
+  cropFromPoints,
+  composedToSource,
+  frameMapping,
+  gradientUsable,
+  gradientWeight,
+  pointerToComposed,
+} from "./region.js";
+
+const near = (value, expected, eps = 1e-9) => {
+  assert.ok(Math.abs(value - expected) <= eps, `${value} 应约等于 ${expected}`);
+};
+
+test("适窗 DPR 2：CSS 指针按实际 backing 与居中留白逆映射到成片网格", () => {
+  // 2000×1000 装进 800×600 画布：scale=0.4 → 交付 800×400，上下各留 100 物理像素
+  const canvas = { width: 800, height: 600 };
+  const source = { width: 2000, height: 1000 };
+  const mapping = frameMapping({
+    canvas,
+    frame: { width: 800, height: 400 },
+    grid: composedSize(source, null),
+    origin: { x: 0, y: 0 },
+    backing: 2,
+  });
+  assert.equal(mapping.scale, 0.4);
+  assert.deepEqual({ dx: mapping.dx, dy: mapping.dy }, { dx: 0, dy: 100 });
+  const point = pointerToComposed(mapping, { left: 0, top: 0 }, 100, 150);
+  assert.deepEqual(point, { x: 500, y: 500 });
+  // 画布左上角之外的留白仍会算出画面外的坐标：由调用方判有效性
+  const corner = pointerToComposed(mapping, { left: 0, top: 0 }, 0, 0);
+  assert.equal(corner.y, -250);
+});
+
+test("适窗 DPR 1 与 2 在同一物理位置上得到同一个成片坐标", () => {
+  const canvas = { width: 800, height: 600 };
+  const composed = { width: 2000, height: 1000 };
+  const at = (backing, clientX, clientY) =>
+    pointerToComposed(
+      frameMapping({
+        canvas,
+        frame: { width: 800, height: 400 },
+        grid: composed,
+        origin: { x: 0, y: 0 },
+        backing,
+      }),
+      { left: 0, top: 0 },
+      clientX,
+      clientY,
+    );
+  // 同一物理位置：DPR 2 的一半 CSS 像素 == DPR 1 的整段 CSS 像素
+  assert.deepEqual(at(2, 100, 150), at(1, 200, 300));
+});
+
+test("裁剪后成片网格的原点必须加回源坐标，四角落在裁剪边界", () => {
+  const source = { width: 2000, height: 1000 };
+  const crop = { x: 400, y: 200, width: 1200, height: 600 };
+  assert.deepEqual(composedSize(source, crop), { width: 1200, height: 600 });
+  const canvas = { width: 600, height: 600 };
+  const mapping = frameMapping({
+    canvas,
+    frame: { width: 600, height: 300 }, // 1200×600 ×0.5
+    grid: composedSize(source, crop),
+    origin: { x: 0, y: 0 },
+    backing: 1,
+  });
+  assert.equal(mapping.dy, 150);
+  const topLeft = composedToSource(pointerToComposed(mapping, { left: 0, top: 0 }, 0, 150), crop);
+  assert.deepEqual(topLeft, { x: 400, y: 200 }, "画面左上角 = 裁剪原点");
+  const bottomRight = composedToSource(pointerToComposed(mapping, { left: 0, top: 0 }, 600, 450), crop);
+  assert.deepEqual(bottomRight, { x: 1600, y: 800 }, "右下角 = 裁剪右下边界（半开）");
+});
+
+test("100% 平移取片：origin 参与换算，缩放恒为 1", () => {
+  const source = { width: 2000, height: 1000 };
+  const crop = { x: 400, y: 200, width: 1200, height: 600 };
+  const composed = composedSize(source, crop);
+  const canvas = { width: 800, height: 400 };
+  const region = clampRegion(canvas, composed, 100, 50, "full100");
+  assert.deepEqual(region, { x: 100, y: 50, width: 800, height: 400 });
+  const mapping = frameMapping({
+    canvas,
+    frame: { width: region.width, height: region.height },
+    grid: { width: region.width, height: region.height },
+    origin: { x: region.x, y: region.y },
+    backing: 1,
+  });
+  assert.equal(mapping.scale, 1);
+  const point = composedToSource(pointerToComposed(mapping, { left: 0, top: 0 }, 10, 20), crop);
+  assert.deepEqual(point, { x: 510, y: 270 });
+});
+
+test("裁剪取整：起点向下、终点向上，与拖拽方向无关", () => {
+  const source = { width: 2000, height: 1000 };
+  const a = { x: 100.2, y: 50.9 };
+  const b = { x: 300.7, y: 420.1 };
+  assert.deepEqual(cropFromPoints(a, b, source), { x: 100, y: 50, width: 201, height: 371 });
+  assert.deepEqual(
+    cropFromPoints(b, a, source),
+    cropFromPoints(a, b, source),
+    "反向拖拽必须得到同一矩形",
+  );
+});
+
+test("越界拖拽夹回源边界；退化与非有限输入一律拒绝", () => {
+  const source = { width: 2000, height: 1000 };
+  assert.deepEqual(cropFromPoints({ x: -50, y: -50 }, { x: 3000, y: 3000 }, source), {
+    x: 0,
+    y: 0,
+    width: 2000,
+    height: 1000,
+  });
+  assert.equal(cropFromPoints({ x: 10, y: 10 }, { x: 10.4, y: 10.4 }, source), null, "误点不算裁剪");
+  assert.equal(cropFromPoints({ x: NaN, y: 1 }, { x: 50, y: 50 }, source), null);
+  assert.equal(cropFromPoints({ x: 0, y: 0 }, { x: Infinity, y: 50 }, source), null);
+});
+
+test("渐变端点判据与 Rust 同口径：有限、在界内、距离 ≥ 1 源像素", () => {
+  const source = { width: 100, height: 100 };
+  assert.equal(gradientUsable({ x: 0, y: 0 }, { x: 1, y: 0 }, source), true, "恰好 1 像素合法");
+  assert.equal(gradientUsable({ x: 0, y: 0 }, { x: 0.9, y: 0 }, source), false);
+  assert.equal(gradientUsable({ x: 0, y: 0 }, { x: 100, y: 100 }, source), true, "允许落在图边界");
+  assert.equal(gradientUsable({ x: -0.5, y: 0 }, { x: 10, y: 0 }, source), false);
+  assert.equal(gradientUsable({ x: 0, y: 0 }, { x: NaN, y: 10 }, source), false);
+});
+
+test("渐变权重是投影并截断，与 Rust 的取样定义一致", () => {
+  const start = { x: 0, y: 0 };
+  const end = { x: 10, y: 0 };
+  assert.equal(gradientWeight(start, end, { x: 0, y: 0 }), 0);
+  assert.equal(gradientWeight(start, end, { x: 5, y: 7 }), 0.5, "与 y 无关");
+  assert.equal(gradientWeight(start, end, { x: 10, y: 0 }), 1);
+  assert.equal(gradientWeight(start, end, { x: -20, y: 0 }), 0, "起点之前截断为 0");
+  assert.equal(gradientWeight(start, end, { x: 20, y: 0 }), 1, "终点之外截断为 1");
+  const diag = gradientWeight({ x: 0, y: 0 }, { x: 100, y: 50 }, { x: 50, y: 25 });
+  near(diag, 0.5);
+});
+
+test("映射拒绝退化输入，不会悄悄给出 0 缩放", () => {
+  assert.throws(() =>
+    frameMapping({
+      canvas: { width: 800, height: 600 },
+      frame: { width: 0, height: 400 },
+      grid: { width: 100, height: 100 },
+      origin: { x: 0, y: 0 },
+      backing: 1,
+    }),
+  );
+  assert.throws(() =>
+    frameMapping({
+      canvas: { width: 800, height: 600 },
+      frame: { width: 800, height: 400 },
+      grid: { width: 100, height: 100 },
+      origin: { x: 0, y: 0 },
+      backing: 0,
+    }),
+  );
+});

@@ -521,6 +521,17 @@ pub fn run() {
             log_dir.clone(),
             export_dir.clone(),
         ))
+        // C04：应用数据目录只在 setup 阶段拿得到；存档本身在首次开图时接入，
+        // 这样"第二个进程拒绝打开"能作为开图结果回给前端而不是启动期崩溃。
+        .setup(move |app| {
+            use tauri::Manager;
+            let dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| workspace_root().join("artifacts/lumicraft-data"));
+            app.state::<production::ProdState>().set_data_dir(dir);
+            Ok(())
+        })
         .manage(AppState {
             photos: Mutex::new(photos),
             log_dir,
@@ -540,7 +551,21 @@ pub fn run() {
             production::prod_export,
             production::prod_cancel_export,
             production::prod_diagnostics,
-            production::prod_record_frontend
+            production::prod_record_frontend,
+            production::prod_gesture_begin,
+            production::prod_gesture_apply,
+            production::prod_gesture_commit,
+            production::prod_gesture_cancel,
+            production::prod_undo,
+            production::prod_redo,
+            production::prod_edit_status,
+            production::prod_document,
+            production::prod_save_retry,
+            production::prod_leave_request,
+            production::prod_leave_cancel,
+            production::prod_leave_give_up,
+            production::prod_compare_enter,
+            production::prod_compare_exit
         ])
         .run(tauri::generate_context!())
         .expect("run prototype");

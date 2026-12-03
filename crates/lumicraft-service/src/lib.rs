@@ -56,7 +56,8 @@ pub use gesture::{
 };
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
 pub use preview::{
-    PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame, PreviewTask, ViewportSignature,
+    Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame, PreviewTask,
+    ViewportSignature,
 };
 
 pub use trace::{
@@ -424,14 +425,17 @@ impl EditorService {
         token: GestureToken,
         patches: &[EditPatch],
     ) -> Result<EditDocument, ServiceError> {
-        let mut state = lock(&self.state)?;
-        state.session.as_ref().ok_or(ServiceError::NoSession)?;
-        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
-        let draft = ledger.apply(token, patches)?;
-        if draft.content_key() != ledger.confirmed().content_key() {
-            state.draft = draft.global.clone();
+        {
+            let mut state = lock(&self.state)?;
+            state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let draft = ledger.apply(token, patches)?;
+            if draft.content_key() != ledger.confirmed().content_key() {
+                state.draft = draft.global.clone();
+            }
+            Ok(draft)
         }
-        Ok(draft)
+        .inspect(|_| self.sync_preview_generations())
     }
 
     /// 确认手势：有效变更才递增修订并入队保存。
@@ -455,6 +459,7 @@ impl EditorService {
             state.draft = outcome.2;
             outcome.0
         };
+        self.sync_preview_generations();
         if matches!(outcome, CommitOutcome::Committed { .. }) {
             self.publish_committed()?;
         }
@@ -467,13 +472,17 @@ impl EditorService {
     ///
     /// 令牌过期。
     pub fn draft_cancel(&self, token: GestureToken) -> Result<EditDocument, ServiceError> {
-        let mut state = lock(&self.state)?;
-        let restored = state
-            .ledger
-            .as_mut()
-            .ok_or(ServiceError::NoSession)?
-            .cancel(token)?;
-        state.draft = restored.global.clone();
+        let restored = {
+            let mut state = lock(&self.state)?;
+            let restored = state
+                .ledger
+                .as_mut()
+                .ok_or(ServiceError::NoSession)?
+                .cancel(token)?;
+            state.draft = restored.global.clone();
+            restored
+        };
+        self.sync_preview_generations();
         Ok(restored)
     }
 
@@ -494,6 +503,7 @@ impl EditorService {
             state.draft = record.2;
             record.0
         };
+        self.sync_preview_generations();
         self.publish_committed()?;
         Ok(record)
     }
@@ -515,6 +525,7 @@ impl EditorService {
             state.draft = record.2;
             record.0
         };
+        self.sync_preview_generations();
         self.publish_committed()?;
         Ok(record)
     }
@@ -541,6 +552,15 @@ impl EditorService {
             .ledger
             .as_ref()
             .map(EditLedger::revision)
+    }
+
+    /// 渲染代次：前端拿它做帧栅栏标签（草稿也会推进它，修订不会）。
+    #[must_use]
+    pub fn render_generation(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.ledger.as_ref().map(EditLedger::render_generation))
     }
 
     #[must_use]
@@ -617,6 +637,25 @@ impl EditorService {
         Ok(snapshot)
     }
 
+    /// 账本变化后刷新预览栅栏：在途的旧草稿帧／旧修订帧一律失去上画布的权利。
+    fn sync_preview_generations(&self) {
+        let (view, edit) = {
+            match self.state.lock() {
+                Ok(state) => (
+                    state.view_generation,
+                    state
+                        .ledger
+                        .as_ref()
+                        .map_or(0, EditLedger::render_generation),
+                ),
+                Err(_) => return,
+            }
+        };
+        if let Ok(mut gate) = self.preview.lock() {
+            gate.refresh_generations(view, edit);
+        }
+    }
+
     /// 确认修订变了 ⇒ 入队一次保存。基线（修订 0）与未接入存档都不写。
     fn enqueue_save(&self) {
         let Ok(state) = self.state.lock() else {
@@ -675,16 +714,28 @@ impl EditorService {
         viewport: ViewportSignature,
         target: RenderTarget,
     ) -> Result<PreviewDecision, ServiceError> {
+        self.request_preview_observed(seq, viewport, target, Observation::After)
+    }
+
+    /// 按观察配方登记预览请求。配方只改送显内容，**不改文档、不产生修订、不影响导出**。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`Self::request_preview`]。
+    pub fn request_preview_observed(
+        &self,
+        seq: u64,
+        viewport: ViewportSignature,
+        target: RenderTarget,
+        observation: Observation,
+    ) -> Result<PreviewDecision, ServiceError> {
         let (session, snapshot, view, edit) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            let candidate = ledger.candidate().clone();
-            let snapshot = lumicraft_io::snapshot_with_document(
-                &session.source,
-                &candidate,
-                ledger.revision(),
-            );
+            let observed = observed_document(ledger.candidate(), observation);
+            let snapshot =
+                lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
             (
                 session,
                 snapshot,
@@ -1115,6 +1166,43 @@ impl EditorService {
         }
     }
 
+    /// 进入「前」对比：取消活跃草稿并禁编辑（设计 §3、W02）。
+    ///
+    /// 对比只是观察配方：它**不产生修订、不写库、不影响导出**，退出后修订不变。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话。
+    pub fn enter_compare(&self) -> Result<EditDocument, ServiceError> {
+        let frozen = {
+            let mut state = lock(&self.state)?;
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let frozen = ledger.freeze_for_exit();
+            state.draft = frozen.global.clone();
+            frozen
+        };
+        self.sync_preview_generations();
+        Ok(frozen)
+    }
+
+    /// 退出「前」对比：恢复编辑，修订与存档都没被动过。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话。
+    pub fn exit_compare(&self) -> Result<(), ServiceError> {
+        {
+            let mut state = lock(&self.state)?;
+            state
+                .ledger
+                .as_mut()
+                .ok_or(ServiceError::NoSession)?
+                .unfreeze();
+        }
+        self.sync_preview_generations();
+        Ok(())
+    }
+
     /// 取消离页：解除冻结，确认修订与历史都没被动过。
     ///
     /// # Errors
@@ -1227,6 +1315,22 @@ fn state_persisted(note: &ArchiveNote) -> Option<u64> {
     match note {
         ArchiveNote::Restored { revision } => Some(*revision),
         _ => None,
+    }
+}
+
+/// 观察配方对应的文档投影。只读，不写回账本。
+fn observed_document(candidate: &EditDocument, observation: Observation) -> EditDocument {
+    match observation {
+        Observation::After => candidate.clone(),
+        Observation::Before => EditDocument {
+            // 默认全局 + 无局部，但裁剪与取样保持不变
+            crop: candidate.crop,
+            ..EditDocument::baseline()
+        },
+        Observation::CropTool => EditDocument {
+            crop: None,
+            ..candidate.clone()
+        },
     }
 }
 

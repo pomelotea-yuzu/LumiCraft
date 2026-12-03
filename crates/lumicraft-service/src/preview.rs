@@ -21,6 +21,33 @@ pub struct ViewportSignature {
     pub pan_y: i32,
 }
 
+/// 观察配方：**同一份编辑，三种看法**。
+///
+/// 它们都不写文档、不影响导出，只改变这一次送显的成像输入（设计 §3）：
+/// - [`Observation::After`]：当前候选（有草稿时是草稿），正常编辑视图；
+/// - [`Observation::Before`]：默认全局、无局部，**保留裁剪与取样**——前后对比因此
+///   是同构图比较，切过去不会让画面跳位；
+/// - [`Observation::CropTool`]：显示当前全局与局部效果但**不应用裁剪**，裁剪边界
+///   只作为覆盖层，用户才能在原图范围内把框拖回去。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Observation {
+    #[default]
+    After,
+    Before,
+    CropTool,
+}
+
+impl Observation {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::After => "after",
+            Self::Before => "before",
+            Self::CropTool => "crop-view",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewIdentity {
     pub source_id: String,
@@ -128,6 +155,18 @@ impl PreviewGate {
     pub fn bump_view_generation(&mut self) {
         if let Some(context) = self.context.as_mut() {
             context.view_generation += 1;
+        }
+    }
+
+    /// 只刷新上下文里的**视图／编辑**两个维度。
+    ///
+    /// 提交、取消草稿、撤销、重做之后必须调用它：在途帧的 `edit_generation` 是入场时的
+    /// 渲染代次，状态一变它就再也不等于当前值，于是被 `StaleEdit` 丢在门口。
+    /// 不动 `source_id`／`viewport` 是因为那两个维度仍由下一次请求自己声明。
+    pub fn refresh_generations(&mut self, view_generation: u64, edit_generation: u64) {
+        if let Some(context) = self.context.as_mut() {
+            context.view_generation = view_generation;
+            context.edit_generation = edit_generation;
         }
     }
 

@@ -1,31 +1,57 @@
-// C03 生产服务验证页：只发小参数，收二进制 sRGB RGBA8 帧，不重算像素。
+// C03 生产服务验证页 + C04 单张非破坏编辑工作区。
+// 前端只做选图、输入与画布：不重算像素、不自己判坐标语义，一切换算走 region.js 的纯函数。
 import { invoke } from "./vendor/@tauri-apps/api/core.js";
 import { listen } from "./vendor/@tauri-apps/api/event.js";
-import { clampRegion } from "./region.js";
+import {
+  clampRegion,
+  composedSize,
+  composedToSource,
+  cropFromPoints,
+  frameMapping,
+  gradientUsable,
+  gradientWeight,
+  pointerToComposed,
+} from "./region.js";
 
 const canvas = document.getElementById("view-canvas");
 const ctx = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
+const overlay = document.getElementById("overlay");
+const octx = overlay.getContext("2d");
 const statusEl = document.getElementById("status");
 const errorEl = document.getElementById("error");
 const diagEl = document.getElementById("diag");
 const evEl = document.getElementById("ev");
 const tempEl = document.getElementById("temp");
 const tintEl = document.getElementById("tint");
+const localEl = document.getElementById("local");
 const viewEl = document.getElementById("view");
+const toolEl = document.getElementById("tool");
 const formatEl = document.getElementById("format");
+const saveChip = document.getElementById("save-chip");
+const leaveEl = document.getElementById("leave");
+const leaveText = document.getElementById("leave-text");
 
 const state = {
   sourceId: null,
   sourceLabel: null,
+  size: { width: 0, height: 0 },
+  doc: { global: {}, crop: null, gradient: null },
+  draft: null,
+  gesture: null,
+  revision: 0,
+  imagingId: null,
   viewGeneration: 0,
   editGeneration: 0,
-  imagingId: null,
   seq: 0,
   lastFrameSeq: 0,
   pan: { x: 0, y: 0 },
-  draftDirty: false,
+  frame: { width: 0, height: 0 },
+  region: { x: 0, y: 0 },
+  save: "detached",
+  compare: false,
+  tool: "view",
   taskId: null,
-  size: { width: 0, height: 0 },
+  pendingPointer: null,
 };
 
 function fail(message) {
@@ -40,15 +66,49 @@ function status(text) {
   statusEl.textContent = text;
 }
 
-function params() {
-  return {
-    exposure: Number(evEl.value),
-    temperature: Number(tempEl.value),
-    tint: Number(tintEl.value),
-  };
+const current = () => state.draft ?? state.doc;
+
+/** typed JSON 的参数值形如 {"f32": 1.5}；这里只取数值，不做第二套默认值规则。 */
+function paramNumber(value) {
+  if (typeof value === "number") return value;
+  return value?.f32 ?? 0;
 }
 
-function resizeCanvas() {
+function localExposure(doc) {
+  return doc?.gradient?.exposure_ev ?? doc?.gradient?.exposureEv ?? 0;
+}
+
+function syncControlsFrom(doc) {
+  const g = doc?.global ?? {};
+  const set = (el, value) => {
+    el.value = String(value ?? 0);
+    document.getElementById(`${el.id}-out`).textContent = Number(value ?? 0).toFixed(2);
+  };
+  set(evEl, paramNumber(g["exposure.ev"]));
+  set(tempEl, paramNumber(g["color.temperature"]));
+  set(tintEl, paramNumber(g["color.tint"]));
+  set(localEl, localExposure(doc));
+  const hasLocal = Boolean(doc?.gradient);
+  localEl.disabled = !hasLocal || state.compare;
+  document.getElementById("clear-crop").disabled = !doc?.crop;
+  document.getElementById("clear-gradient").disabled = !hasLocal;
+}
+
+function setSave(save) {
+  if (!save) return;
+  state.save = save.state;
+  saveChip.dataset.state = save.state;
+  const label = {
+    detached: "未接入存档",
+    saved: `已保存 r${save.revision ?? "-"}`,
+    unsaved: `未保存 r${save.revision ?? "-"}`,
+    saving: `保存中 r${save.revision ?? "-"}`,
+    failed: `保存失败${save.code ? ` · ${save.code}` : ""}`,
+  }[save.state];
+  saveChip.textContent = label ?? save.state;
+}
+
+function resizeSurfaces() {
   const dpr = window.devicePixelRatio || 1;
   const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
   const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
@@ -56,6 +116,12 @@ function resizeCanvas() {
     canvas.width = w;
     canvas.height = h;
   }
+  if (overlay.width !== w || overlay.height !== h) {
+    overlay.width = w;
+    overlay.height = h;
+  }
+  overlay.style.width = `${canvas.clientWidth}px`;
+  overlay.style.height = `${canvas.clientHeight}px`;
   return { width: w, height: h, dprMilli: Math.round(dpr * 1000) };
 }
 
@@ -79,92 +145,550 @@ function decodeFrame(buf) {
 }
 
 async function recordFrontend(event, sourceId, seq, micros, detail) {
-  await invoke("prod_record_frontend", {
-    req: { event, sourceId, seq, micros, detail },
-  }).catch(() => {});
+  await invoke("prod_record_frontend", { req: { event, sourceId, seq, micros, detail } }).catch(() => {});
 }
+
+/** 当前视图的目标模式与网格：适窗／100%／看「前」／整图工具视图。 */
+function targetPlan(vp) {
+  const composed = composedSize(state.size, current().crop);
+  if (state.compare) return { mode: "before", grid: composed, origin: { x: 0, y: 0 } };
+  if (state.tool === "crop") {
+    // 整图工具视图：显示当前全局与局部效果，但不应用裁剪
+    return { mode: "cropview", grid: { width: state.size.width, height: state.size.height }, origin: { x: 0, y: 0 } };
+  }
+  if (viewEl.value === "full100") {
+    const region = clampRegion(vp, composed, state.pan.x, state.pan.y, "full100");
+    return { mode: "full100", grid: { width: region.width, height: region.height }, origin: { x: region.x, y: region.y } };
+  }
+  return { mode: "fit", grid: composed, origin: { x: 0, y: 0 } };
+}
+
+let previewInFlight = false;
+let previewQueued = false;
 
 async function requestPreview() {
   if (!state.sourceId) return;
-  const seq = ++state.seq;
-  const requestedSource = state.sourceId;
-  const requestedView = state.viewGeneration;
-  const requestedEdit = state.editGeneration;
-  const vp = resizeCanvas();
-  // 100% 是 1:1 物理像素取片，裁片区域必须落在源图有效尺寸内；小图整图居中，
-  // 不能拿画布尺寸当区域发给服务（否则 geometry.invalid_region）。
-  const region = clampRegion(vp, state.size, state.pan.x, state.pan.y, viewEl.value);
-  const req = {
-    seq,
-    viewGeneration: state.viewGeneration,
-    viewport: { width: vp.width, height: vp.height, dprMilli: vp.dprMilli, panX: 0, panY: 0 },
-    mode: viewEl.value,
-    x: region.x,
-    y: region.y,
-    width: region.width,
-    height: region.height,
-  };
-  const tSent = performance.now();
+  // 一次只让一帧在飞：拖动时后到的请求排队，落手时必定呈现最终值
+  if (previewInFlight) {
+    previewQueued = true;
+    return;
+  }
+  previewInFlight = true;
   try {
-    const buf = await invoke("prod_preview", { req });
-    const tBytes = performance.now();
-    const { meta, imageData } = decodeFrame(buf);
-    if (!meta.accepted) throw new Error("帧被服务状态机丢弃");
-    if (meta.sourceId !== state.sourceId) throw new Error("帧属于另一张照片");
-    if (meta.viewGeneration !== state.viewGeneration) throw new Error("帧来自过期视图");
-    if (meta.editGeneration !== state.editGeneration) throw new Error("帧来自过期快照");
-    if (meta.seq <= state.lastFrameSeq) throw new Error("帧序号倒退");
+    do {
+      previewQueued = false;
+      await once();
+    } while (previewQueued);
+  } finally {
+    previewInFlight = false;
+  }
 
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    const dx = Math.round((canvas.width - meta.width) / 2);
-    const dy = Math.round((canvas.height - meta.height) / 2);
-    ctx.putImageData(imageData, dx, dy);
-    const tDrawn = performance.now();
-    state.lastFrameSeq = meta.seq;
-    clearError();
-    status(
-      `${state.sourceLabel ?? "?"} | seq=${meta.seq} 帧=${meta.width}×${meta.height} ` +
-        `${(meta.renderUs / 1000).toFixed(1)}ms 绘制=${(tDrawn - tBytes).toFixed(1)}ms ` +
-        `快照=${state.imagingId?.slice(0, 12) ?? "-"}`,
-    );
-    await recordFrontend("ipc", state.sourceId, seq, Math.round(tBytes - tSent), "bytes");
-    await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
-  } catch (error) {
-    // 迟到错误不得覆盖当前正常画面：只有仍是最新请求的失败才显示。
-    if (
-      requestedSource === state.sourceId &&
-      requestedView === state.viewGeneration &&
-      requestedEdit === state.editGeneration &&
-      seq > state.lastFrameSeq
-    ) {
-      fail(error?.message || String(error));
+  async function once() {
+    const seq = ++state.seq;
+    const requestedSource = state.sourceId;
+    const requestedView = state.viewGeneration;
+    const vp = resizeSurfaces();
+    const plan = targetPlan(vp);
+    const req = {
+      seq,
+      viewGeneration: state.viewGeneration,
+      viewport: { width: vp.width, height: vp.height, dprMilli: vp.dprMilli, panX: 0, panY: 0 },
+      mode: plan.mode,
+      x: plan.origin.x,
+      y: plan.origin.y,
+      width: plan.grid.width,
+      height: plan.grid.height,
+    };
+    const tSent = performance.now();
+    try {
+      const buf = await invoke("prod_preview", { req });
+      const tBytes = performance.now();
+      const { meta, imageData } = decodeFrame(buf);
+      if (!meta.accepted) throw new Error("帧被服务状态机丢弃");
+      if (meta.sourceId !== state.sourceId) throw new Error("帧属于另一张照片");
+      if (meta.viewGeneration !== state.viewGeneration) throw new Error("帧来自过期视图");
+      if (meta.editGeneration !== state.editGeneration) throw new Error("帧来自过期快照");
+      if (meta.seq <= state.lastFrameSeq) throw new Error("帧序号倒退");
+
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
+      state.frame = { width: meta.width, height: meta.height };
+      state.mapping = frameMapping({
+        canvas: { width: canvas.width, height: canvas.height },
+        frame: state.frame,
+        grid: plan.grid,
+        origin: plan.origin,
+        backing: vp.width / (canvas.clientWidth || 1),
+      });
+      drawOverlay();
+      const tDrawn = performance.now();
+      state.lastFrameSeq = meta.seq;
+      clearError();
+      status(
+        `${state.sourceLabel ?? "?"} | ${plan.mode} seq=${meta.seq} 帧=${meta.width}×${meta.height} ` +
+          `r${state.revision} ${(meta.renderUs / 1000).toFixed(1)}ms 绘制=${(tDrawn - tBytes).toFixed(1)}ms ` +
+          `快照=${state.imagingId?.slice(0, 12) ?? "-"}`,
+      );
+      await recordFrontend("ipc", state.sourceId, seq, Math.round(tBytes - tSent), "bytes");
+      await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
+    } catch (error) {
+      // 迟到错误不得覆盖当前正常画面
+      if (
+        requestedSource === state.sourceId &&
+        requestedView === state.viewGeneration &&
+        seq > state.lastFrameSeq
+      ) {
+        fail(error?.message || String(error));
+      }
     }
   }
 }
 
-function markDirty() {
-  state.draftDirty = true;
-  document.getElementById("commit").textContent = "确认快照 *";
+// ---- 手势：一次拖动 = 一个修订 ----
+async function ensureGesture() {
+  if (state.compare) throw new Error("「前」对比下不可编辑");
+  if (!state.gesture) {
+    state.gesture = await invoke("prod_gesture_begin");
+  }
+  return state.gesture;
 }
 
-// 换图必须把整个编辑会话复位，不只是画布。后端 open() 已清空草稿／快照／
-// 序号，前端若不归零，滑块残留值会在下次 commit 被重新写进新图。
-function resetSessionUi() {
-  for (const el of [evEl, tempEl, tintEl]) {
-    el.value = "0";
-    document.getElementById(`${el.id}-out`).textContent = "0.00";
+async function applyPatches(patches, { commit = false } = {}) {
+  if (!patches.length) return;
+  const token = await ensureGesture();
+  const out = await invoke("prod_gesture_apply", { token, patches });
+  state.draft = out.draft;
+  state.editGeneration = out.renderGeneration ?? state.editGeneration;
+  syncControlsFrom(state.draft);
+  await refreshStatus();
+  if (commit) {
+    await commitGesture();
+  } else {
+    await requestPreview();
   }
-  viewEl.value = "fit";
-  formatEl.value = "png";
-  diagEl.textContent = "";
-  state.taskId = null;
-  state.draftDirty = false;
-  document.getElementById("commit").textContent = "确认快照";
 }
+
+async function commitGesture() {
+  if (!state.gesture) return;
+  const token = state.gesture;
+  state.gesture = null;
+  const out = await invoke("prod_gesture_commit", { token });
+  state.revision = out.revision;
+  state.imagingId = out.imagingId;
+  state.doc = out.document ?? state.doc;
+  state.draft = null;
+  state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
+  setSave(out.save);
+  clearError();
+  await requestPreview();
+}
+
+async function cancelGesture() {
+  if (!state.gesture) return;
+  const token = state.gesture;
+  state.gesture = null;
+  await invoke("prod_gesture_cancel", { token }).catch(() => {});
+  state.draft = null;
+  syncControlsFrom(state.doc);
+  await requestPreview();
+}
+
+async function refreshStatus() {
+  try {
+    const st = await invoke("prod_edit_status");
+    setSave(st.save);
+    state.revision = st.revision ?? state.revision;
+    state.editGeneration = st.renderGeneration ?? state.editGeneration;
+  } catch (error) {
+    // 状态查询失败不改画面
+    void error;
+  }
+}
+
+// ---- 覆盖层：裁剪框与渐变端点 ----
+function composedToDevice(mapping, point) {
+  return {
+    x: (point.x - mapping.originX) * mapping.scale + mapping.dx,
+    y: (point.y - mapping.originY) * mapping.scale + mapping.dy,
+  };
+}
+
+function drawOverlay() {
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  if (!state.mapping || state.compare) return;
+  const m = state.mapping;
+  const inCropView = state.tool === "crop";
+  const doc = current();
+  if (inCropView && doc.crop) {
+    const a = composedToDevice(m, { x: doc.crop.x, y: doc.crop.y });
+    const b = composedToDevice(m, { x: doc.crop.x + doc.crop.width, y: doc.crop.y + doc.crop.height });
+    octx.strokeStyle = "#f2c14e";
+    octx.lineWidth = 2;
+    octx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+    octx.fillStyle = "rgba(0,0,0,0.35)";
+    octx.fillRect(0, 0, overlay.width, a.y);
+    octx.fillRect(0, b.y, overlay.width, overlay.height - b.y);
+    octx.fillRect(0, a.y, a.x, b.y - a.y);
+    octx.fillRect(b.x, a.y, overlay.width - b.x, b.y - a.y);
+  }
+  if (doc.gradient) {
+    const g = doc.gradient;
+    const start = composedToDevice(m, sourceToVisible(g.start, inCropView ? null : doc.crop));
+    const end = composedToDevice(m, sourceToVisible(g.end, inCropView ? null : doc.crop));
+    octx.strokeStyle = "#4ea8f2";
+    octx.lineWidth = 2;
+    octx.beginPath();
+    octx.moveTo(start.x, start.y);
+    octx.lineTo(end.x, end.y);
+    octx.stroke();
+    for (const p of [start, end]) {
+      octx.fillStyle = "#ffffff";
+      octx.beginPath();
+      octx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+      octx.fill();
+      octx.strokeStyle = "#4ea8f2";
+      octx.stroke();
+    }
+    // 中点标出权重 0.5 的位置，便于肉眼核对方向没有反
+    const mid = composedToDevice(m, sourceToVisible(
+      { x: (g.start.x + g.end.x) / 2, y: (g.start.y + g.end.y) / 2 },
+      inCropView ? null : doc.crop,
+    ));
+    octx.fillStyle = "#4ea8f2";
+    octx.beginPath();
+    octx.arc(mid.x, mid.y, 4, 0, Math.PI * 2);
+    octx.fill();
+  }
+}
+
+/** 源坐标 → 当前可见网格坐标（裁剪视图不扣原点）。 */
+function sourceToVisible(point, crop) {
+  if (!crop) return { x: point.x, y: point.y };
+  return { x: point.x - crop.x, y: point.y - crop.y };
+}
+
+// ---- 画布指针：裁剪框与渐变端点 ----
+function pointerPoint(event) {
+  const rect = canvas.getBoundingClientRect();
+  return pointerToComposed(state.mapping, rect, event.clientX, event.clientY);
+}
+
+function pointerSource(event) {
+  const inCropView = state.tool === "crop";
+  const composed = pointerPoint(event);
+  return composedToSource(composed, inCropView ? null : current().crop);
+}
+
+function eventPoint(event) {
+  const rect = canvas.getBoundingClientRect();
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
+
+function nearHandle(event, point) {
+  const m = state.mapping;
+  const inCropView = state.tool === "crop";
+  const device = composedToDevice(m, sourceToVisible(point, inCropView ? null : current().crop));
+  const p = eventPoint(event);
+  const backing = m.backing || 1;
+  const tolerance = 14 * backing;
+  return Math.hypot(device.x - p.x * backing, device.y - p.y * backing) <= tolerance;
+}
+
+canvas.style.touchAction = "none";
+
+canvas.addEventListener("pointerdown", async (event) => {
+  if (!state.sourceId || state.compare) return;
+  const doc = current();
+  try {
+    if (state.tool === "crop") {
+      canvas.setPointerCapture(event.pointerId);
+      const start = pointerSource(event);
+      state.pendingPointer = { kind: "crop", start, end: start };
+      await ensureGesture();
+    } else if (state.tool === "gradient") {
+      const g = doc.gradient;
+      canvas.setPointerCapture(event.pointerId);
+      if (g && nearHandle(event, g.end)) {
+        state.pendingPointer = { kind: "gradient", which: "end", fixed: g.start, moved: g.end };
+      } else if (g && nearHandle(event, g.start)) {
+        state.pendingPointer = { kind: "gradient", which: "start", fixed: g.end, moved: g.start };
+      } else {
+        const start = pointerSource(event);
+        state.pendingPointer = { kind: "gradientNew", start, end: start };
+      }
+      await ensureGesture();
+    }
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+canvas.addEventListener("pointermove", async (event) => {
+  if (!state.pendingPointer) return;
+  const drag = state.pendingPointer;
+  const doc = current();
+  const point = pointerSource(event);
+  try {
+    if (drag.kind === "crop") {
+      drag.end = point;
+      const rect = cropFromPoints(drag.start, drag.end, state.size, 8);
+      if (!rect) return;
+      await applyPatches([{ kind: "crop", ...rect }]);
+    } else if (drag.kind === "gradientNew") {
+      drag.end = point;
+      if (!gradientUsable(drag.start, drag.end, state.size)) return;
+      await applyPatches([
+        {
+          kind: "gradient",
+          start: drag.start,
+          end: drag.end,
+          exposure: doc.gradient?.exposureEv ?? doc.gradient?.exposure_ev ?? 1,
+        },
+      ]);
+    } else {
+      const fixed = drag.fixed;
+      if (!gradientUsable(drag.which === "start" ? point : fixed, drag.which === "start" ? fixed : point, state.size)) {
+        return;
+      }
+      await applyPatches([
+        {
+          kind: "gradient",
+          start: drag.which === "start" ? point : fixed,
+          end: drag.which === "start" ? fixed : point,
+          exposure: doc.gradient?.exposureEv ?? doc.gradient?.exposure_ev ?? 0,
+        },
+      ]);
+    }
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+async function endPointerDrag() {
+  if (!state.pendingPointer) return;
+  state.pendingPointer = null;
+  await commitGesture();
+}
+
+canvas.addEventListener("pointerup", endPointerDrag);
+canvas.addEventListener("pointercancel", async () => {
+  // 未完成的手势整笔作废，不留在另一张图上
+  const had = state.pendingPointer;
+  state.pendingPointer = null;
+  if (had) await cancelGesture();
+});
+
+canvas.addEventListener("wheel", async (event) => {
+  if (viewEl.value !== "full100" || state.compare || state.tool === "crop") return;
+  event.preventDefault();
+  const scale = canvas.width / (canvas.clientWidth || 1);
+  const composed = composedSize(state.size, current().crop);
+  const nx = Math.round(state.pan.x + event.deltaX * scale);
+  const ny = Math.round(state.pan.y + event.deltaY * scale);
+  state.pan.x = Math.max(0, Math.min(Math.max(0, composed.width - canvas.width), nx));
+  state.pan.y = Math.max(0, Math.min(Math.max(0, composed.height - canvas.height), ny));
+  await requestPreview();
+}, { passive: false });
+
+// ---- 滑杆：一次拖动 = 一个手势 ----
+function bindSlider(el, patchOf) {
+  let open = false;
+  el.addEventListener("pointerdown", () => {
+    open = true;
+  });
+  el.addEventListener("keydown", () => {
+    open = true;
+  });
+  el.addEventListener("input", async () => {
+    document.getElementById(`${el.id}-out`).textContent = Number(el.value).toFixed(2);
+    try {
+      await applyPatches([patchOf(Number(el.value))]);
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  });
+  const finish = async () => {
+    if (!open) return;
+    open = false;
+    try {
+      await commitGesture();
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  };
+  el.addEventListener("change", finish);
+  el.addEventListener("pointerup", finish);
+  el.addEventListener("blur", finish);
+}
+
+bindSlider(evEl, (v) => ({ kind: "global", key: "exposure.ev", value: v }));
+bindSlider(tempEl, (v) => ({ kind: "global", key: "color.temperature", value: v }));
+bindSlider(tintEl, (v) => ({ kind: "global", key: "color.tint", value: v }));
+bindSlider(localEl, (v) => {
+  const g = current().gradient;
+  return {
+    kind: "gradient",
+    start: g?.start,
+    end: g?.end,
+    exposure: v,
+  };
+});
+
+// ---- 按钮与切换 ----
+document.getElementById("commit").addEventListener("click", async () => {
+  try {
+    if (state.gesture) {
+      await commitGesture();
+    } else {
+      status("没有待确认的草稿（同值提交本来就不产生修订）");
+    }
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+document.getElementById("undo").addEventListener("click", async () => {
+  try {
+    await cancelGesture();
+    const out = await invoke("prod_undo");
+    state.revision = out.revision;
+    state.imagingId = out.imagingId;
+    state.doc = out.document;
+    syncControlsFrom(state.doc);
+    setSave(out.save);
+    state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
+    clearError();
+    await requestPreview();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+document.getElementById("redo").addEventListener("click", async () => {
+  try {
+    const out = await invoke("prod_redo");
+    state.revision = out.revision;
+    state.imagingId = out.imagingId;
+    state.doc = out.document;
+    syncControlsFrom(state.doc);
+    setSave(out.save);
+    state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
+    clearError();
+    await requestPreview();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+document.getElementById("clear-crop").addEventListener("click", async () => {
+  try {
+    await applyPatches([{ kind: "crop", clear: true }], { commit: true });
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+document.getElementById("clear-gradient").addEventListener("click", async () => {
+  try {
+    await applyPatches([{ kind: "gradient", clear: true }], { commit: true });
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+document.getElementById("compare").addEventListener("click", async () => {
+  try {
+    if (!state.compare) {
+      await cancelGesture();
+      await invoke("prod_compare_enter");
+      state.compare = true;
+      document.getElementById("compare").textContent = "看「后」";
+      for (const el of [evEl, tempEl, tintEl, localEl]) el.disabled = true;
+      await requestPreview();
+    } else {
+      await invoke("prod_compare_exit");
+      state.compare = false;
+      document.getElementById("compare").textContent = "看「前」";
+      syncControlsFrom(state.doc);
+      await requestPreview();
+    }
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+toolEl.addEventListener("change", async () => {
+  state.tool = toolEl.value;
+  state.viewGeneration += 1;
+  state.lastFrameSeq = 0;
+  document.body.dataset.tool = state.tool;
+  syncControlsFrom(current());
+  await requestPreview();
+});
+
+viewEl.addEventListener("change", async () => {
+  state.viewGeneration += 1;
+  state.lastFrameSeq = 0;
+  clearError();
+  await requestPreview();
+});
+
+// ---- 换图／退出的离页确认 ----
+function openLeaveDialog(text) {
+  leaveText.textContent = text;
+  leaveEl.dataset.open = "1";
+}
+
+function closeLeaveDialog() {
+  leaveEl.dataset.open = "0";
+}
+
+async function mayLeave() {
+  const verdict = await invoke("prod_leave_request");
+  if (verdict.status === "free" || verdict.status === "no-session") return true;
+  openLeaveDialog(
+    verdict.status === "blocked"
+      ? `第 ${verdict.revision} 版保存失败（${verdict.code}），可重试或放弃`
+      : `第 ${verdict.revision} 版正在保存…`,
+  );
+  if (verdict.status === "waiting") {
+    // 给在途写入一个短暂的落定窗口，再问一次
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const again = await invoke("prod_edit_status");
+    setSave(again.save);
+    if (!again.dirty) return true;
+  }
+  return false;
+}
+
+document.getElementById("leave-stay").addEventListener("click", async () => {
+  closeLeaveDialog();
+  await invoke("prod_leave_cancel");
+  syncControlsFrom(state.doc);
+  await requestPreview();
+});
+
+document.getElementById("leave-retry").addEventListener("click", async () => {
+  try {
+    setSave(await invoke("prod_save_retry"));
+    if (state.save === "saved") closeLeaveDialog();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+document.getElementById("leave-giveup").addEventListener("click", async () => {
+  await invoke("prod_leave_give_up");
+  closeLeaveDialog();
+});
 
 document.getElementById("open").addEventListener("click", async () => {
   try {
+    if (!(await mayLeave())) {
+      status("已留在当前照片：请先处理未保存的编辑");
+      return;
+    }
     const path = await invoke("plugin:dialog|open", {
       options: {
         multiple: false,
@@ -176,73 +700,50 @@ document.getElementById("open").addEventListener("click", async () => {
     state.sourceId = info.sourceId;
     state.size = { width: info.width, height: info.height };
     state.viewGeneration += 1;
-    state.editGeneration = 0;
     state.seq = 0;
     state.lastFrameSeq = 0;
     state.pan = { x: 0, y: 0 };
-    resetSessionUi();
+    state.gesture = null;
+    state.draft = null;
+    state.taskId = null;
+    state.compare = false;
+    document.getElementById("compare").textContent = "看「前」";
+    for (const el of [evEl, tempEl, tintEl, localEl]) el.disabled = false;
+    state.doc = info.document ?? { global: {}, crop: null, gradient: null };
+    state.revision = info.revision ?? 0;
+    state.imagingId = info.snapshot?.imagingId ?? null;
+    state.editGeneration = info.renderGeneration ?? 0;
     state.sourceLabel = `${info.sourceKind} ${info.width}×${info.height}`;
-    status(`${info.sourceKind} ${info.width}×${info.height} ${info.sourceId}`);
-    clearError();
-    const snap = await invoke("prod_commit");
-    state.editGeneration = snap.revision;
-    state.imagingId = snap.imagingId;
-    await requestPreview();
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-});
-
-for (const el of [evEl, tempEl, tintEl]) {
-  el.addEventListener("input", () => {
-    document.getElementById(`${el.id}-out`).textContent = Number(el.value).toFixed(2);
-    markDirty();
-  });
-}
-
-document.getElementById("commit").addEventListener("click", async () => {
-  try {
-    const p = params();
-    await invoke("prod_set_params", { req: p });
-    const snap = await invoke("prod_commit");
-    state.editGeneration = snap.revision;
-    state.imagingId = snap.imagingId;
-    state.draftDirty = false;
-    document.getElementById("commit").textContent = "确认快照";
+    syncControlsFrom(state.doc);
+    const note = info.archive?.kind ?? "detached";
+    const noteText = {
+      restored: `已接回第 ${info.archive.revision} 版编辑`,
+      fresh: "首次编辑这张照片",
+      "source-changed": "原片已变化：未按旧记录加载",
+      incompatible: `存档不可用：${info.archive.reason}`,
+      detached: "未接入存档",
+    }[note];
+    status(`${state.sourceLabel} | ${noteText}`);
+    setSave((await invoke("prod_edit_status")).save);
     clearError();
     await requestPreview();
   } catch (error) {
     fail(error?.message || String(error));
   }
 });
-
-viewEl.addEventListener("change", async () => {
-  state.viewGeneration += 1;
-  state.lastFrameSeq = 0;
-  clearError();
-  await requestPreview();
-});
-
-canvas.addEventListener("wheel", async (event) => {
-  if (viewEl.value !== "full100") return;
-  event.preventDefault();
-  const scale = canvas.width / (canvas.clientWidth || 1);
-  // Rust 侧 x/y 是 u32：触控板 delta 是小数，必须取整后再累加／上送，
-  // 否则反序列化失败被 catch 吞掉，表现为「拖不动」。
-  const nx = Math.round(state.pan.x + event.deltaX * scale);
-  const ny = Math.round(state.pan.y + event.deltaY * scale);
-  state.pan.x = Math.max(0, Math.min(state.size.width - canvas.width, nx));
-  state.pan.y = Math.max(0, Math.min(state.size.height - canvas.height, ny));
-  await requestPreview();
-}, { passive: false });
 
 document.getElementById("export").addEventListener("click", async () => {
   try {
-    if (state.draftDirty) throw new Error("请先确认快照");
+    const session = state.sourceId;
+    // 导出的是已确认修订：活跃草稿不参与，UI 先提示一次
+    if (state.gesture) {
+      await commitGesture().catch(() => {});
+    }
+    if (session !== state.sourceId) throw new Error("会话已变，取消本次导出");
     state.taskId = await invoke("prod_export", {
-      req: { outputName: `c03-${Date.now()}`, format: formatEl.value },
+      req: { outputName: `c04-${Date.now()}`, format: formatEl.value },
     });
-    status(`导出任务 #${state.taskId} 已提交`);
+    status(`导出任务 #${state.taskId} 已提交（内容＝已确认编辑）`);
     clearError();
   } catch (error) {
     fail(error?.message || String(error));
@@ -271,5 +772,12 @@ listen("prod-export", (event) => {
   else fail(`导出 #${d.taskId} 失败：${d.detail}`);
 });
 
-resizeCanvas();
+// 窗口关闭的权威处理在 2.3（Rust 侧窗口事件）；这里先把"有未保存编辑"这件事说出去。
+window.addEventListener("beforeunload", () => {
+  if (state.save === "unsaved" || state.save === "failed") {
+    invoke("prod_leave_request").catch(() => {});
+  }
+});
+
+resizeSurfaces();
 window.addEventListener("resize", () => requestPreview());

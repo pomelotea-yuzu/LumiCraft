@@ -7,32 +7,68 @@
   <style>
     body { margin: 0; font-family: system-ui, sans-serif; background: #f4f2ee; color: #2c2a28; }
     header, footer { padding: 10px 14px; background: #e8e3da; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-    main { display: flex; justify-content: center; align-items: center; height: calc(100vh - 132px); background: #171717; }
+    main { position: relative; display: flex; justify-content: center; align-items: center; height: calc(100vh - 172px); background: #171717; overflow: hidden; }
     canvas { image-rendering: auto; }
+    #overlay { position: absolute; inset: 0; pointer-events: none; }
+    #stage { position: relative; width: 100%; height: 100%; }
     label { display: inline-flex; gap: 6px; align-items: center; }
     #status { font-variant-numeric: tabular-nums; }
     #error { color: #8a2b24; min-height: 1.2em; }
     #diag { font-family: ui-monospace, monospace; font-size: 11px; white-space: pre-wrap; max-height: 90px; overflow: auto; flex-basis: 100%; }
     a { color: #3c5b78; }
+    #save-chip { padding: 2px 8px; border-radius: 10px; background: #d8d2c6; font-size: 12px; }
+    #save-chip[data-state="saving"] { background: #cfd9e6; }
+    #save-chip[data-state="failed"] { background: #e7c9c4; }
+    #save-chip[data-state="unsaved"] { background: #e6dcc0; }
+    #leave { display: none; gap: 8px; align-items: center; padding: 4px 8px; border: 1px solid #b9ae9c; border-radius: 6px; background: #fbf8f2; }
+    #leave[data-open="1"] { display: inline-flex; }
+    [data-tool="view"] #local-out { color: #9a938a; }
   </style>
 </head>
 <body>
   <header>
     <a href="index.html">← C02 原型</a>
     <button id="open">打开照片…</button>
-    <label>曝光 <input id="ev" type="range" min="-5" max="5" step="0.05" value="0" /><output id="ev-out">0.00</output></label>
-    <label>色温 <input id="temp" type="range" min="-1" max="1" step="0.01" value="0" /><output id="temp-out">0.00</output></label>
-    <label>色调 <input id="tint" type="range" min="-1" max="1" step="0.01" value="0" /><output id="tint-out">0.00</output></label>
-    <button id="commit">确认快照</button>
     <label>视图
       <select id="view"><option value="fit">适窗</option><option value="full100">100%</option></select>
     </label>
+    <label>工具
+      <select id="tool">
+        <option value="view">查看</option>
+        <option value="crop">裁剪</option>
+        <option value="gradient">渐变</option>
+      </select>
+    </label>
+    <button id="compare">看「前」</button>
+    <button id="undo">撤销</button>
+    <button id="redo">重做</button>
+    <span id="save-chip" data-state="detached">未接入存档</span>
+  </header>
+  <header>
+    <label>全局曝光 <input id="ev" type="range" min="-5" max="5" step="0.05" value="0" /><output id="ev-out">0.00</output></label>
+    <label>色温 <input id="temp" type="range" min="-1" max="1" step="0.01" value="0" /><output id="temp-out">0.00</output></label>
+    <label>色调 <input id="tint" type="range" min="-1" max="1" step="0.01" value="0" /><output id="tint-out">0.00</output></label>
+    <label>局部曝光 <input id="local" type="range" min="-5" max="5" step="0.05" value="0" disabled /><output id="local-out">0.00</output></label>
+    <button id="clear-crop">全图</button>
+    <button id="clear-gradient">清除渐变</button>
+    <button id="commit">确认快照</button>
     <label>导出 <select id="format"><option value="png">PNG</option><option value="jpeg">JPEG</option></select></label>
     <button id="export">保存单项</button>
     <button id="cancel">取消导出</button>
     <button id="refresh">诊断</button>
+    <span id="leave" data-open="0">
+      <span id="leave-text">有编辑尚未保存</span>
+      <button id="leave-retry">重试保存</button>
+      <button id="leave-stay">留下</button>
+      <button id="leave-giveup">放弃并继续</button>
+    </span>
   </header>
-  <main><canvas id="view-canvas"></canvas></main>
+  <main>
+    <div id="stage">
+      <canvas id="view-canvas"></canvas>
+      <canvas id="overlay"></canvas>
+    </div>
+  </main>
   <footer>
     <span id="status">尚未打开照片</span>
     <span id="error"></span>

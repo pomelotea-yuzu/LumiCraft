@@ -8,10 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use lumicraft_core::{ParamValue, PixelRegion, RenderTarget, SourceKind};
+use lumicraft_core::{
+    CropRect, EditDocument, GradientEnd, LinearGradient, ParamValue, PixelRegion, RenderTarget,
+    SourceKind,
+};
 use lumicraft_service::{
-    CancelOutcome, EditorService, ExportSpec, ExportStart, FrameMeta, OutputFormat,
-    PreviewDecision, PreviewEvent, ServiceError, TraceContext, ViewportSignature,
+    ArchiveNote, CancelOutcome, CommitOutcome, EditPatch, EditorService, ExportSpec, ExportStart,
+    FrameMeta, GestureToken, LeaveStatus, Observation, OutputFormat, PreviewDecision, PreviewEvent,
+    SaveState, ServiceError, TraceContext, ViewportSignature,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -25,6 +29,8 @@ pub struct ProdState {
     pub service: Arc<EditorService>,
     pub log_dir: PathBuf,
     pub export_dir: PathBuf,
+    /// 应用数据目录：由 `setup` 注入（Tauri 的 `app_data_dir`），首次开图时接存档。
+    data_dir: Mutex<Option<PathBuf>>,
     last_error: Mutex<Option<String>>,
 }
 
@@ -35,8 +41,28 @@ impl ProdState {
             service: Arc::new(EditorService::new()),
             log_dir,
             export_dir,
+            data_dir: Mutex::new(None),
             last_error: Mutex::new(None),
         }
+    }
+
+    /// `setup` 阶段注入应用数据目录。
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        if let Ok(mut slot) = self.data_dir.lock() {
+            *slot = Some(dir);
+        }
+    }
+
+    /// 接入本机存档。已接入时幂等；第二个持有同一数据目录的进程会在锁上被拒，
+    /// 拒了也不影响这一张图的编辑与导出（只是不持久化）。
+    fn ensure_archive(&self) {
+        if self.service.archive_attached() {
+            return;
+        }
+        let Some(dir) = self.data_dir.lock().ok().and_then(|d| d.clone()) else {
+            return;
+        };
+        let _ = self.service.attach_archive(&dir.join("workspace"));
     }
 
     fn fail(&self, error: ServiceError) -> String {
@@ -99,19 +125,175 @@ pub struct FrontendTraceReq {
     pub detail: String,
 }
 
+/// 一次编辑补丁的线上形态。`kind` 决定读哪些字段，缺省即"不动这一项"。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchReq {
+    /// "global" | "crop" | "gradient"
+    pub kind: String,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub value: Option<f32>,
+    #[serde(default)]
+    pub x: Option<u32>,
+    #[serde(default)]
+    pub y: Option<u32>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// true ⇒ 清除该项（裁剪回到全图、渐变删除）
+    #[serde(default)]
+    pub clear: Option<bool>,
+    #[serde(default)]
+    pub start: Option<WirePoint>,
+    #[serde(default)]
+    pub end: Option<WirePoint>,
+    #[serde(default)]
+    pub exposure: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WirePoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GestureTokenReq {
+    pub session: u64,
+    pub gesture: u64,
+}
+
+impl GestureTokenReq {
+    const fn token(self) -> GestureToken {
+        GestureToken {
+            session: self.session,
+            gesture: self.gesture,
+        }
+    }
+}
+
+fn token_json(token: GestureToken) -> serde_json::Value {
+    json!({ "session": token.session, "gesture": token.gesture })
+}
+
+fn save_state_json(state: &SaveState) -> serde_json::Value {
+    #[allow(
+        clippy::match_same_arms,
+        reason = "两种未落定形态的文案不同，但结构一致"
+    )]
+    match state {
+        SaveState::Detached => json!({"state": "detached", "revision": null}),
+        SaveState::Saved { revision } => json!({"state": "saved", "revision": revision}),
+        SaveState::Unsaved { revision } => json!({"state": "unsaved", "revision": revision}),
+        SaveState::Saving { revision } => json!({"state": "saving", "revision": revision}),
+        SaveState::Failed { revision, code } => {
+            json!({"state": "failed", "revision": revision, "code": code})
+        }
+    }
+}
+
+fn note_json(note: &Option<ArchiveNote>) -> serde_json::Value {
+    match note {
+        None => json!(null),
+        Some(ArchiveNote::Restored { revision }) => json!({"kind":"restored","revision":revision}),
+        Some(ArchiveNote::Fresh) => json!({"kind":"fresh"}),
+        Some(ArchiveNote::SourceChanged { records }) => {
+            json!({"kind":"source-changed","records":records})
+        }
+        Some(ArchiveNote::Incompatible(reason)) => {
+            json!({"kind":"incompatible","reason": reason.stable_code()})
+        }
+        Some(ArchiveNote::Detached) => json!({"kind":"detached"}),
+    }
+}
+
+fn document_json(doc: &EditDocument) -> serde_json::Value {
+    serde_json::to_value(doc).ok().unwrap_or_default()
+}
+
+/// 线上补丁 → 服务补丁。非法形状在这里就拒，不进账本。
+fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
+    let clear = req.clear.unwrap_or(false);
+    Ok(match req.kind.as_str() {
+        "global" => {
+            let key = req.key.ok_or("global patch needs key")?;
+            let value = req.value.ok_or("global patch needs value")?;
+            if !value.is_finite() {
+                return Err("non_finite_param");
+            }
+            EditPatch::Global {
+                key,
+                value: ParamValue::F32(value),
+            }
+        }
+        "crop" => {
+            if clear {
+                EditPatch::Crop(None)
+            } else {
+                let (Some(x), Some(y), Some(width), Some(height)) =
+                    (req.x, req.y, req.width, req.height)
+                else {
+                    return Err("crop patch needs rect");
+                };
+                EditPatch::Crop(Some(CropRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }))
+            }
+        }
+        "gradient" => {
+            if clear {
+                EditPatch::Gradient(None)
+            } else {
+                let (Some(start), Some(end), Some(exposure)) = (req.start, req.end, req.exposure)
+                else {
+                    return Err("gradient patch needs two endpoints and exposure");
+                };
+                EditPatch::Gradient(Some(LinearGradient {
+                    start: GradientEnd {
+                        x: start.x,
+                        y: start.y,
+                    },
+                    end: GradientEnd { x: end.x, y: end.y },
+                    exposure_ev: exposure,
+                }))
+            }
+        }
+        _ => return Err("unknown_patch_kind"),
+    })
+}
+
 /// 6.1：打开用户选定的文件。失败只回稳定码，下一次打开仍可成功。
 #[tauri::command]
 pub fn prod_open(state: State<'_, ProdState>, path: String) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     let info = state
         .service
         .open(Path::new(&path))
         .map_err(|e| state.fail(e))?;
+    let snapshot = state.service.committed();
     Ok(json!({
         "sourceId": info.source_id,
         "identity": info.identity,
         "sourceKind": if info.source_kind == SourceKind::Raw { "raw" } else { "ordinary" },
         "width": info.effective_size.0,
         "height": info.effective_size.1,
+        // C04：重开即回显上次的编辑（含裁剪框与渐变端点），并说明查档结论
+        "archive": note_json(&state.service.archive_note()),
+        "document": state.service.document().map(|d| document_json(&d)),
+        "revision": state.service.revision(),
+        "renderGeneration": state.service.render_generation(),
+        "snapshot": snapshot.map(|s| json!({
+            "imagingId": s.imaging_id(),
+            "revision": s.revision,
+        })),
     }))
 }
 
@@ -144,6 +326,7 @@ pub fn prod_commit(state: State<'_, ProdState>) -> Result<serde_json::Value, Str
     Ok(json!({
         "imagingId": snapshot.imaging_id(),
         "revision": snapshot.revision,
+        "renderGeneration": state.service.render_generation(),
         "planId": lumicraft_core::RenderPlan::compile(&snapshot, RenderTarget::Full)
             .map(|p| p.plan_id)
             .unwrap_or_default(),
@@ -166,22 +349,44 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         pan_x: req.viewport.pan_x,
         pan_y: req.viewport.pan_y,
     };
-    let target = match req.mode.as_str() {
-        "fit" => RenderTarget::Fit {
-            width: req.width,
-            height: req.height,
-        },
-        "full100" => RenderTarget::Region(PixelRegion {
-            x: req.x,
-            y: req.y,
-            width: req.width,
-            height: req.height,
-        }),
+    // 三种目标 × 三种观察配方：`cropview` 是整图工具视图（不应用裁剪），
+    // `compare` 是「前」（默认全局、无局部、保留裁剪与取样）。
+    let (target, observation) = match req.mode.as_str() {
+        "fit" => (
+            RenderTarget::Fit {
+                width: req.width,
+                height: req.height,
+            },
+            Observation::After,
+        ),
+        "full100" => (
+            RenderTarget::Region(PixelRegion {
+                x: req.x,
+                y: req.y,
+                width: req.width,
+                height: req.height,
+            }),
+            Observation::After,
+        ),
+        "before" => (
+            RenderTarget::Fit {
+                width: req.width,
+                height: req.height,
+            },
+            Observation::Before,
+        ),
+        "cropview" => (
+            RenderTarget::Fit {
+                width: req.width,
+                height: req.height,
+            },
+            Observation::CropTool,
+        ),
         _ => return Err(state.fail(ServiceError::Fault("unknown_view_mode"))),
     };
     let task = match state
         .service
-        .request_preview(req.seq, viewport, target)
+        .request_preview_observed(req.seq, viewport, target, observation)
         .map_err(|e| state.fail(e))?
     {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
@@ -305,6 +510,178 @@ pub fn prod_cancel_export(state: State<'_, ProdState>, task_id: u64) -> String {
         CancelOutcome::TooLate => "too-late".to_string(),
         CancelOutcome::Unknown => "unknown".to_string(),
     }
+}
+
+/// 7.x（C04 2.2）：开始一次手势。同一次拖动内的所有预览共用这个令牌。
+#[tauri::command]
+pub fn prod_gesture_begin(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let token = state.service.begin_gesture().map_err(|e| state.fail(e))?;
+    Ok(token_json(token))
+}
+
+/// 把一批补丁应用到草稿并回一份候选文档；渲染仍由 `prod_preview` 走同一条路。
+#[tauri::command]
+pub fn prod_gesture_apply(
+    state: State<'_, ProdState>,
+    token: GestureTokenReq,
+    patches: Vec<PatchReq>,
+) -> Result<serde_json::Value, String> {
+    if patches.is_empty() || patches.len() > 8 {
+        return Err(state.fail(ServiceError::Fault("bad_patch_batch")));
+    }
+    let mut built = Vec::with_capacity(patches.len());
+    for req in patches {
+        built.push(to_patch(req).map_err(|code| state.fail(ServiceError::Fault(code)))?);
+    }
+    let draft = state
+        .service
+        .draft_apply(token.token(), &built)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "draft": document_json(&draft),
+        "renderGeneration": state.service.render_generation(),
+    }))
+}
+
+/// 确认手势：有效变更才产生修订并排队自动保存。
+#[tauri::command]
+pub fn prod_gesture_commit(
+    state: State<'_, ProdState>,
+    token: GestureTokenReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .draft_commit(token.token())
+        .map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    Ok(json!({
+        "outcome": if matches!(outcome, CommitOutcome::Committed { .. }) { "committed" } else { "unchanged" },
+        "revision": snapshot.revision,
+        "imagingId": snapshot.imaging_id(),
+        "document": state.service.document().map(|d| document_json(&d)),
+        "renderGeneration": state.service.render_generation(),
+        "save": save_state_json(&state.service.save_state()),
+    }))
+}
+
+/// 取消手势：草稿丢弃、令牌失效，画面回到确认状态。
+#[tauri::command]
+pub fn prod_gesture_cancel(
+    state: State<'_, ProdState>,
+    token: GestureTokenReq,
+) -> Result<serde_json::Value, String> {
+    let restored = state
+        .service
+        .draft_cancel(token.token())
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "document": document_json(&restored) }))
+}
+
+/// 撤销：恢复完整文档内容并作为新修订发布（同时排队保存）。
+#[tauri::command]
+pub fn prod_undo(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let record = state.service.undo().map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    Ok(json!({
+        "revision": record.revision,
+        "imagingId": snapshot.imaging_id(),
+        "document": document_json(&record.document),
+        "history": {"undo": state.service.undo_depth(), "redo": state.service.redo_depth()},
+        "renderGeneration": state.service.render_generation(),
+        "save": save_state_json(&state.service.save_state()),
+    }))
+}
+
+/// 重做。
+#[tauri::command]
+pub fn prod_redo(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let record = state.service.redo().map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    Ok(json!({
+        "revision": record.revision,
+        "imagingId": snapshot.imaging_id(),
+        "document": document_json(&record.document),
+        "history": {"undo": state.service.undo_depth(), "redo": state.service.redo_depth()},
+        "renderGeneration": state.service.render_generation(),
+        "save": save_state_json(&state.service.save_state()),
+    }))
+}
+
+/// 保存状态与历史深度（UI 的「未保存／保存中／已保存／保存失败」角标）。
+#[tauri::command]
+pub fn prod_edit_status(state: State<'_, ProdState>) -> serde_json::Value {
+    json!({
+        "revision": state.service.revision(),
+        "save": save_state_json(&state.service.save_state()),
+        "history": {"undo": state.service.undo_depth(), "redo": state.service.redo_depth()},
+        "archive": note_json(&state.service.archive_note()),
+        "dirty": state.service.has_unsaved_edits(),
+        "renderGeneration": state.service.render_generation(),
+    })
+}
+
+/// 当前文档（重开回显与调试用）。
+#[tauri::command]
+pub fn prod_document(state: State<'_, ProdState>) -> Option<serde_json::Value> {
+    state.service.document().map(|d| document_json(&d))
+}
+
+/// 保存失败后重试同一版。
+#[tauri::command]
+pub fn prod_save_retry(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.service.retry_save().map_err(|e| state.fail(e))?;
+    Ok(save_state_json(
+        &state.service.flush_saves(std::time::Duration::from_secs(5)),
+    ))
+}
+
+/// 换图／退出前询问能否离开（同时取消草稿并冻结提交）。
+#[tauri::command]
+pub fn prod_leave_request(state: State<'_, ProdState>) -> serde_json::Value {
+    match state.service.request_leave() {
+        LeaveStatus::Free => json!({"status": "free"}),
+        LeaveStatus::Waiting { revision } => json!({"status": "waiting", "revision": revision}),
+        LeaveStatus::Blocked { revision, code } => {
+            json!({"status": "blocked", "revision": revision, "code": code})
+        }
+        LeaveStatus::NoSession => json!({"status": "no-session"}),
+    }
+}
+
+/// 取消离页，恢复编辑。
+#[tauri::command]
+pub fn prod_leave_cancel(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.service.cancel_leave().map_err(|e| state.fail(e))?;
+    Ok(json!({"status": "editing"}))
+}
+
+/// 明确放弃：移除未开写的待办，等待在途落定，不回滚已提交事务。
+#[tauri::command]
+pub fn prod_leave_give_up(state: State<'_, ProdState>) -> serde_json::Value {
+    let outcome = state.service.give_up_and_leave();
+    json!({"removed": outcome.removed, "inFlight": outcome.in_flight})
+}
+
+/// 「前」对比：进入时取消草稿并禁编辑，退出不写修订。
+#[tauri::command]
+pub fn prod_compare_enter(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let frozen = state.service.enter_compare().map_err(|e| state.fail(e))?;
+    Ok(json!({ "document": document_json(&frozen) }))
+}
+
+#[tauri::command]
+pub fn prod_compare_exit(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.service.exit_compare().map_err(|e| state.fail(e))?;
+    Ok(json!({"status": "editing"}))
 }
 
 /// 6.3：缓存、预算与阶段汇总。字段都是计数／短标识，不含路径与原片信息。
