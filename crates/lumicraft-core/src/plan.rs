@@ -450,6 +450,11 @@ impl ImagingSnapshot {
             .f32(&crate::ParamKey::new(crate::Domain::Tone, name))
     }
 
+    fn param_detail(&self, name: &str) -> f32 {
+        self.params
+            .f32(&crate::ParamKey::new(crate::Domain::Detail, name))
+    }
+
     /// 五项光调；全零时返回 `None`。
     #[must_use]
     pub fn light_adjustments(&self) -> Option<LightAdjustments> {
@@ -684,6 +689,22 @@ impl RenderPlan {
     #[must_use]
     pub fn saturation_adjustment(&self) -> Option<SaturationAdjustment> {
         self.snapshot.saturation_adjustment()
+    }
+
+    /// 活跃邻域阶段的半径表（去雾 → 清晰度 → 纹理）；全默认时为空，不建邻域 scratch。
+    #[must_use]
+    pub fn neighborhood_radii(&self) -> Vec<u32> {
+        let mut radii = Vec::new();
+        if self.snapshot.param_detail("dehaze") != 0.0 {
+            radii.push(crate::neighborhood::DEHAZE_RADIUS);
+        }
+        if self.snapshot.param_detail("clarity") != 0.0 {
+            radii.push(crate::neighborhood::CLARITY_RADIUS);
+        }
+        if self.snapshot.param_detail("texture") != 0.0 {
+            radii.push(crate::neighborhood::TEXTURE_RADIUS);
+        }
+        radii
     }
 
     /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。
@@ -1540,6 +1561,44 @@ mod tests {
             .unwrap()
             .plan_id,
             golden::RAW_FIT
+        );
+    }
+
+    #[test]
+    fn neighborhood_radii_only_include_active_detail_params() {
+        let plan = |pairs: &[(&str, f32)]| {
+            RenderPlan::compile(&snapshot(SourceKind::Ordinary, pairs), RenderTarget::Full).unwrap()
+        };
+        assert!(
+            plan(&[]).neighborhood_radii().is_empty(),
+            "全默认时不得建邻域 scratch"
+        );
+        assert_eq!(
+            plan(&[("detail.dehaze", 0.2)]).neighborhood_radii(),
+            vec![32]
+        );
+        assert_eq!(
+            plan(&[("detail.clarity", -0.3)]).neighborhood_radii(),
+            vec![12]
+        );
+        assert_eq!(
+            plan(&[("detail.texture", 0.4)]).neighborhood_radii(),
+            vec![2]
+        );
+        assert_eq!(
+            plan(&[
+                ("detail.texture", 0.4),
+                ("detail.dehaze", 0.2),
+                ("detail.clarity", 0.1),
+            ])
+            .neighborhood_radii(),
+            vec![32, 12, 2],
+            "半径表按去雾 → 清晰度 → 纹理的固定次序"
+        );
+        // 显式 ±0 与缺席等价
+        assert_eq!(
+            plan(&[("detail.texture", 0.0)]).neighborhood_radii(),
+            Vec::<u32>::new()
         );
     }
 

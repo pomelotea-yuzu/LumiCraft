@@ -11,6 +11,7 @@ pub mod document;
 pub mod exec;
 pub mod exposure;
 pub mod grid;
+pub mod neighborhood;
 pub mod op;
 pub mod param;
 pub mod pipeline;
