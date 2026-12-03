@@ -63,6 +63,13 @@ impl ProdState {
             return;
         };
         let _ = self.service.attach_archive(&dir.join("workspace"));
+        // 验收专用（与 `LUMICRAFT_AUTOTEST` 同套路）：让存档从第 2 版起写失败，
+        // 真 GUI 才能确定性地走通「保存失败 → 离页被拦 → 重试／放弃」这条路径（W03）。
+        if std::env::var("LUMICRAFT_VERIFY_FAULT").ok().as_deref() == Some("archive-write")
+            && let Some(archive) = self.service.archive()
+        {
+            let _ = archive.inject_write_failure(true);
+        }
     }
 
     fn fail(&self, error: ServiceError) -> String {
@@ -287,6 +294,8 @@ pub fn prod_open(state: State<'_, ProdState>, path: String) -> Result<serde_json
     Ok(json!({
         "sourceId": info.source_id,
         "identity": info.identity,
+        // 另存为的默认落点：用户自己选的这张图所在目录，比"面板上次记住的目录"更符合预期
+        "sourceDir": Path::new(&path).parent().map(|p| p.to_string_lossy().to_string()),
         "sourceKind": if info.source_kind == SourceKind::Raw { "raw" } else { "ordinary" },
         "width": info.effective_size.0,
         "height": info.effective_size.1,

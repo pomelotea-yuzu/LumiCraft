@@ -35,6 +35,8 @@ const state = {
   sourceId: null,
   // 原片 sha256：导出与原生对话框用它当会话令牌，换图即变
   sessionToken: null,
+  // 原片所在目录：另存为面板的默认落点
+  sourceDir: null,
   sourceLabel: null,
   size: { width: 0, height: 0 },
   doc: { global: {}, crop: null, gradient: null },
@@ -485,6 +487,15 @@ canvas.addEventListener("pointercancel", async () => {
   if (had) await cancelGesture();
 });
 
+// 设计 §1 的 Esc 入口：画布与滑杆的未完成手势都整笔丢弃，回到已确认显示。
+// 此前只有 pointercancel 走这条路，键盘用户按 Esc 什么都不会发生。
+window.addEventListener("keydown", async (event) => {
+  if (event.key !== "Escape" || !state.gesture) return;
+  event.preventDefault();
+  state.pendingPointer = null;
+  await cancelGesture();
+});
+
 canvas.addEventListener("wheel", async (event) => {
   if (viewEl.value !== "full100" || state.compare || state.tool === "crop") return;
   event.preventDefault();
@@ -793,6 +804,7 @@ async function pickAndOpen() {
     const info = await invoke("prod_open", { path });
     state.sourceId = info.sourceId;
     state.sessionToken = info.identity;
+    state.sourceDir = info.sourceDir || null;
     state.size = { width: info.width, height: info.height };
     state.viewGeneration += 1;
     state.seq = 0;
@@ -858,7 +870,8 @@ document.getElementById("export").addEventListener("click", async () => {
     const chosen = await invoke("plugin:dialog|save", {
       options: {
         title: "导出为",
-        defaultPath: `lumicraft-r${confirmed}.${jpeg ? "jpg" : "png"}`,
+        // 绝对路径：面板直接开在原片所在目录并带着建议名，用户只需确认或改名
+        defaultPath: `${state.sourceDir || ""}/lumicraft-r${confirmed}.${jpeg ? "jpg" : "png"}`,
         filters: [
           {
             name: jpeg ? "JPEG" : "PNG",
