@@ -27,8 +27,8 @@ pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
 pub use op::{BlendMode, EdgeMode, HslRange, Op};
 pub use param::{
-    Applicability, C03_KEYS, Domain, ParamError, ParamKey, ParamSet, ParamSpec, ParamType,
-    ParamUnit, ParamValue, SourceKind, c03_specs, spec_for, spec_for_str,
+    Applicability, C03_KEYS, C05_KEYS, Domain, ParamError, ParamKey, ParamSet, ParamSpec,
+    ParamType, ParamUnit, ParamValue, SourceKind, c03_specs, spec_for, spec_for_str, specs,
 };
 pub use pipeline::{Effect, Pipeline, RenderCtx};
 pub use plan::{

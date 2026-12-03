@@ -722,18 +722,14 @@ mod tests {
     }
 
     #[test]
-    fn stale_or_mismatched_parameters_are_refused() {
-        // 真实场景：按 RAW 校验通过的参数被塞进一个普通图快照（换源、迁移、缓存串用都可能造成）
-        let mut s = snapshot(SourceKind::Ordinary, &[("exposure.ev", 1.0)]);
-        s.params = params(
+    fn unknown_parameters_are_refused_and_c05_color_offsets_are_admitted() {
+        // C05：普通图的色温/色调是合法编辑；旧版本标签上的同值由迁移层按版本拒绝，
+        // 普通图把非零轴直接送 RAW 显影接口仍由 io 层拒绝（C03-V08），三者互不代签。
+        let s = snapshot(
+            SourceKind::Ordinary,
             &[("exposure.ev", 1.0), ("color.temperature", 0.5)],
-            SourceKind::Raw,
         );
-        let e = RenderPlan::compile(&s, RenderTarget::Full).unwrap_err();
-        assert_eq!(
-            e,
-            PlanError::ParameterNotApplicable("color.temperature".to_string())
-        );
+        assert!(RenderPlan::compile(&s, RenderTarget::Full).is_ok());
         // 校验表之外的 key：今天进不来，但迁移期旧快照可能带着已下线或尚未上线的 key
         let mut stale = snapshot(SourceKind::Raw, &[("exposure.ev", 1.0)]);
         stale.params = params(&[("skin.smooth", 0.5)], SourceKind::Raw);

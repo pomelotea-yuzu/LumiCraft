@@ -5,7 +5,7 @@
 //! 就等于把观察条件写成了成像事实（设计 §1）。
 //!
 //! 三个可编辑切片，对应三种坐标无关的内容：
-//! - 全局：复用 C03 冻结的三个稳定 key（[`crate::C03_KEYS`]）；
+//! - 全局：C05 冻结的十四项稳定 key（[`crate::C05_KEYS`]；C03 的三项仍是其历史子集）；
 //! - 构图：一个轴对齐裁剪矩形，**整数半开区间**，锚在方向校正后的未裁剪源网格；
 //! - 局部：唯一一条线性渐变，携带两个源坐标端点与一个局部曝光 EV。
 //!
@@ -22,8 +22,8 @@ use crate::plan::digest;
 /// 文档 schema 版本。与 `user_version`、成像版本互相独立校验（设计 §2）。
 pub const DOCUMENT_SCHEMA_VERSION: u32 = 1;
 
-/// 全局作用域开放的 key，顺序即对外呈现顺序（与 C03 冻结表一致）。
-pub use crate::param::C03_KEYS as GLOBAL_PARAM_KEYS;
+/// 全局作用域开放的 key，顺序即对外呈现顺序（C05 十四项）。
+pub use crate::param::C05_KEYS as GLOBAL_PARAM_KEYS;
 
 /// 局部作用域唯一开放的 key：C04 只给渐变提供曝光。
 pub const LOCAL_PARAM_KEYS: [&str; 1] = ["exposure.ev"];
@@ -348,7 +348,8 @@ impl EditDocument {
                 crate::ParamError::UnsupportedForSource { .. } => {
                     DocumentError::GlobalNotApplicable(key.to_string())
                 }
-                _ => DocumentError::UnknownGlobalKey(key.to_string()),
+                // 类型错、非有限、越界保留 C03 的细分错误，不再冒充「未知 key」
+                other => DocumentError::Parameter(other),
             })?;
         }
         if let Some(crop) = &self.crop {
@@ -507,6 +508,8 @@ mod tests {
         let domain = match domain {
             "exposure" => Domain::Exposure,
             "color" => Domain::Color,
+            "tone" => Domain::Tone,
+            "detail" => Domain::Detail,
             other => panic!("测试里没有 {other} 域"),
         };
         doc.global
@@ -524,7 +527,22 @@ mod tests {
         // 全局与局部共用同一个稳定 key：作用域是维度，不得出现 local.exposure.ev 这种同义名
         assert_eq!(
             GLOBAL_PARAM_KEYS,
-            ["exposure.ev", "color.temperature", "color.tint"]
+            [
+                "exposure.ev",
+                "color.temperature",
+                "color.tint",
+                "tone.brightness",
+                "tone.highlights",
+                "tone.shadows",
+                "tone.whites",
+                "tone.blacks",
+                "tone.contrast",
+                "color.vibrance",
+                "color.saturation",
+                "detail.texture",
+                "detail.clarity",
+                "detail.dehaze",
+            ]
         );
         assert_eq!(LOCAL_PARAM_KEYS, ["exposure.ev"]);
         assert!(ParamScope::Global.accepts("exposure.ev"));
@@ -840,42 +858,68 @@ mod tests {
     }
 
     #[test]
-    fn unknown_global_keys_are_refused_with_stable_codes() {
+    fn global_validation_uses_c05_admission_and_keeps_old_negatives_elsewhere() {
         let mut doc = EditDocument::baseline();
         doc.global
             .insert_unchecked(&ParamKey::new(Domain::Skin, "smooth"), ParamValue::F32(0.5));
         let e = doc.validate(EXTENT, SourceKind::Raw).unwrap_err();
         assert_eq!(e, DocumentError::UnknownGlobalKey("skin.smooth".into()));
         assert_eq!(e.to_string(), "param.unknown_key (skin.smooth)");
-        // RAW 专用 key 的越界与不适用由服务按实际源再判；这里先钉住表外 key 的拒绝
-        let mut bad_crop = EditDocument::baseline();
-        bad_crop.crop = Some(CropRect {
-            x: 90,
-            y: 0,
-            width: 20,
-            height: 10,
-        });
+        // 越界/非有限按 C03 细分错误返回，不再冒充未知 key
+        let mut out_of_range = EditDocument::baseline();
+        out_of_range.global.insert_unchecked(
+            &ParamKey::new(Domain::Tone, "contrast"),
+            ParamValue::F32(2.0),
+        );
         assert!(matches!(
-            bad_crop.validate(EXTENT, SourceKind::Ordinary),
-            Err(DocumentError::CropOutOfBounds { .. })
+            out_of_range.validate(EXTENT, SourceKind::Ordinary),
+            Err(DocumentError::Parameter(
+                crate::ParamError::OutOfRange { .. }
+            ))
         ));
-        // 普通图上的 RAW 专用非默认值：文档层就拒绝，不等渲染
-        let mut raw_only = EditDocument::baseline();
-        raw_only
+        let mut not_finite = EditDocument::baseline();
+        not_finite.global.insert_unchecked(
+            &ParamKey::new(Domain::Detail, "texture"),
+            ParamValue::F32(f32::NAN),
+        );
+        assert!(matches!(
+            not_finite.validate(EXTENT, SourceKind::Ordinary),
+            Err(DocumentError::Parameter(
+                crate::ParamError::NotFinite { .. }
+            ))
+        ));
+        // C05：普通图的色温/色调是合法编辑；旧版本标签的负例由 T06 按版本组拒绝
+        let mut ordinary_wb = EditDocument::baseline();
+        ordinary_wb
             .global
             .insert(
                 &ParamKey::new(Domain::Color, "temperature"),
                 ParamValue::F32(0.5),
-                SourceKind::Raw,
+                SourceKind::Ordinary,
             )
             .unwrap();
-        assert_eq!(
-            raw_only.validate(EXTENT, SourceKind::Ordinary),
-            Err(DocumentError::GlobalNotApplicable(
-                "color.temperature".into()
-            ))
-        );
-        assert_eq!(raw_only.validate(EXTENT, SourceKind::Raw), Ok(()));
+        assert_eq!(ordinary_wb.validate(EXTENT, SourceKind::Ordinary), Ok(()));
+        assert_eq!(ordinary_wb.validate(EXTENT, SourceKind::Raw), Ok(()));
+        // 十四项的端点/默认在文档层都准入（逐项由 param 规格测试覆盖）
+        let mut full = EditDocument::baseline();
+        for key in GLOBAL_PARAM_KEYS {
+            let (domain, name) = key.split_once('.').unwrap();
+            let domain = match domain {
+                "exposure" => Domain::Exposure,
+                "color" => Domain::Color,
+                "tone" => Domain::Tone,
+                _ => Domain::Detail,
+            };
+            full.global
+                .insert(
+                    &ParamKey::new(domain, name),
+                    ParamValue::F32(0.15),
+                    SourceKind::Ordinary,
+                )
+                .unwrap();
+        }
+        assert_eq!(full.validate(EXTENT, SourceKind::Ordinary), Ok(()));
+        assert_eq!(full.global.iter().count(), 14);
     }
 
     #[test]

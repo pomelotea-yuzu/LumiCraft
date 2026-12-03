@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub enum Domain {
     Exposure,
     Color,
+    Tone,
+    Detail,
     Palette,
     Skin,
     Blemish,
@@ -22,6 +24,8 @@ impl Domain {
         match self {
             Self::Exposure => "exposure",
             Self::Color => "color",
+            Self::Tone => "tone",
+            Self::Detail => "detail",
             Self::Palette => "palette",
             Self::Skin => "skin",
             Self::Blemish => "blemish",
@@ -172,6 +176,8 @@ pub struct ParamSpec {
     pub min: f32,
     pub max: f32,
     pub default: f32,
+    /// 控件步长：只是 UI 输入偏好，**不参与校验或量化**已有存档与合法连续值。
+    pub step: f32,
     pub applies_to: Applicability,
 }
 
@@ -183,6 +189,7 @@ impl ParamSpec {
         min: f32,
         max: f32,
         default: f32,
+        step: f32,
         applies_to: Applicability,
     ) -> Self {
         Self {
@@ -192,6 +199,7 @@ impl ParamSpec {
             min,
             max,
             default,
+            step,
             applies_to,
         }
     }
@@ -235,40 +243,105 @@ impl ParamSpec {
     }
 }
 
-/// C03 冻结的稳定 key，顺序即对外呈现顺序。改名要走 `engine_version` 迁移（D3）。
+/// C03 冻结的稳定 key（历史子集，旧档准入与回归仍按它核对）。
 pub const C03_KEYS: [&str; 3] = ["exposure.ev", "color.temperature", "color.tint"];
 
-/// C03 冻结的三个稳定 key（选型 §3）。
+/// C05 冻结的十四项稳定 key，顺序即面板呈现顺序（设计 §1）。
 ///
-/// 发布后 **key 不改名**；语义变化走 `engine_version` 迁移，而不是新增别名或悄悄改值域。
-/// 表里只有这三项：其余参数属于后续 Change，不能提前出现在校验表里让 UI"顺手"接上。
+/// 发布后 **key 不改名**；语义变化走 `engine_version` 迁移。普通图的颜色偏移
+/// 与 RAW 共用同一 key，但执行阶段不同（普通图在 EV 后校色，RAW 走显影）。
+pub const C05_KEYS: [&str; 14] = [
+    "exposure.ev",
+    "color.temperature",
+    "color.tint",
+    "tone.brightness",
+    "tone.highlights",
+    "tone.shadows",
+    "tone.whites",
+    "tone.blacks",
+    "tone.contrast",
+    "color.vibrance",
+    "color.saturation",
+    "detail.texture",
+    "detail.clarity",
+    "detail.dehaze",
+];
+
+fn f32_spec(
+    domain: Domain,
+    name: &str,
+    unit: ParamUnit,
+    min: f32,
+    max: f32,
+    step: f32,
+) -> ParamSpec {
+    ParamSpec::f32(
+        ParamKey::new(domain, name),
+        unit,
+        min,
+        max,
+        0.0,
+        step,
+        Applicability::AllSources,
+    )
+}
+
+/// 十四项规格。**步长只是控件偏好**：校验不量化，合法连续值原样保留。
+pub fn specs() -> &'static [ParamSpec] {
+    static SPECS: std::sync::OnceLock<Vec<ParamSpec>> = std::sync::OnceLock::new();
+    SPECS.get_or_init(|| {
+        use Domain::{Color, Detail, Exposure, Tone};
+        use ParamUnit::{ExposureValue, NormalizedOffset};
+        [
+            (Exposure, "ev", ExposureValue, -5.0, 5.0, 0.05),
+            (Color, "temperature", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Color, "tint", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Tone, "brightness", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Tone, "highlights", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Tone, "shadows", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Tone, "whites", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Tone, "blacks", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Tone, "contrast", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Color, "vibrance", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Color, "saturation", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Detail, "texture", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Detail, "clarity", NormalizedOffset, -1.0, 1.0, 0.01),
+            (Detail, "dehaze", NormalizedOffset, -1.0, 1.0, 0.01),
+        ]
+        .into_iter()
+        .map(|(domain, name, unit, min, max, step)| f32_spec(domain, name, unit, min, max, step))
+        .collect()
+    })
+}
+
+/// C03 的三项历史规格（旧档准入与历史回归专用，不被新面板引用）。
 pub fn c03_specs() -> &'static [ParamSpec] {
     static SPECS: std::sync::OnceLock<Vec<ParamSpec>> = std::sync::OnceLock::new();
     SPECS.get_or_init(|| {
         vec![
-            ParamSpec::f32(
-                ParamKey::new(Domain::Exposure, "ev"),
+            f32_spec(
+                Domain::Exposure,
+                "ev",
                 ParamUnit::ExposureValue,
                 -5.0,
                 5.0,
-                0.0,
-                Applicability::AllSources,
+                0.05,
             ),
-            ParamSpec::f32(
-                ParamKey::new(Domain::Color, "temperature"),
+            f32_spec(
+                Domain::Color,
+                "temperature",
                 ParamUnit::NormalizedOffset,
                 -1.0,
                 1.0,
-                0.0,
-                Applicability::RawOnly,
+                0.01,
             ),
-            ParamSpec::f32(
-                ParamKey::new(Domain::Color, "tint"),
+            f32_spec(
+                Domain::Color,
+                "tint",
                 ParamUnit::NormalizedOffset,
                 -1.0,
                 1.0,
-                0.0,
-                Applicability::RawOnly,
+                0.01,
             ),
         ]
     })
@@ -277,13 +350,13 @@ pub fn c03_specs() -> &'static [ParamSpec] {
 /// 按 key 取规格。
 #[must_use]
 pub fn spec_for(key: &ParamKey) -> Option<&'static ParamSpec> {
-    c03_specs().iter().find(|s| s.key == *key)
+    specs().iter().find(|s| s.key == *key)
 }
 
 /// 按稳定 key 文本取规格。
 #[must_use]
 pub fn spec_for_str(key: &str) -> Option<&'static ParamSpec> {
-    c03_specs().iter().find(|s| s.key.as_str() == key)
+    specs().iter().find(|s| s.key.as_str() == key)
 }
 
 /// 参数集合。按 key 有序，序列化稳定（`BTreeMap` 的迭代序就是存档序）。
@@ -299,7 +372,7 @@ impl ParamSet {
         Self::default()
     }
 
-    /// **唯一写入入口**：只接受通过 [`c03_specs`] 校验的值。
+    /// **唯一写入入口**：只接受通过 [`specs`] 校验的值。
     ///
     /// 不提供绕过校验的 setter——"桌面／MCP／CLI 共用引擎"要求校验只能在共享层发生一次，
     /// 任何一条调用路径都不该有能力塞进一个非法值（任务 3.3、V08）。
@@ -366,8 +439,8 @@ impl ParamSet {
 #[cfg(test)]
 mod tests {
     use super::{
-        Applicability, C03_KEYS, Domain, ParamError, ParamKey, ParamSet, ParamType, ParamUnit,
-        ParamValue, SourceKind, c03_specs, spec_for, spec_for_str,
+        Applicability, C03_KEYS, C05_KEYS, Domain, ParamError, ParamKey, ParamSet, ParamType,
+        ParamUnit, ParamValue, SourceKind, c03_specs, spec_for, spec_for_str, specs,
     };
 
     fn ev() -> ParamKey {
@@ -384,9 +457,12 @@ mod tests {
 
     #[test]
     fn keys_are_frozen_and_unique() {
-        // 发布后不改名（D3）：这三个字符串一旦进了存档就永久有效
-        let keys: Vec<&str> = c03_specs().iter().map(|s| s.key.as_str()).collect();
-        assert_eq!(keys, C03_KEYS.to_vec(), "稳定 key 集合或顺序发生变化");
+        // 发布后不改名（D3）：这十四个字符串一旦进了存档就永久有效
+        let keys: Vec<&str> = specs().iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, C05_KEYS.to_vec(), "稳定 key 集合或顺序发生变化");
+        // C03 的三项仍是它的前缀与历史子集
+        assert_eq!(c03_specs().len(), C03_KEYS.len());
+        assert_eq!(C03_KEYS.to_vec(), keys[..3].to_vec());
         assert_eq!(ev().as_str(), "exposure.ev");
         assert_eq!(temperature().as_str(), "color.temperature");
         assert_eq!(tint().as_str(), "color.tint");
@@ -397,26 +473,68 @@ mod tests {
     }
 
     #[test]
-    fn unit_range_default_and_applicability_are_recorded() {
+    fn unit_range_default_step_and_applicability_are_recorded() {
         let exposure = spec_for(&ev()).unwrap();
         assert_eq!(exposure.unit, ParamUnit::ExposureValue);
         assert_eq!(exposure.unit.as_str(), "ev");
         assert_eq!(
-            (exposure.min, exposure.max, exposure.default),
-            (-5.0, 5.0, 0.0)
+            (exposure.min, exposure.max, exposure.default, exposure.step),
+            (-5.0, 5.0, 0.0, 0.05)
         );
         assert_eq!(exposure.applies_to, Applicability::AllSources);
         assert_eq!(exposure.ty, ParamType::F32);
 
+        for spec in specs() {
+            assert_eq!(spec.ty, ParamType::F32, "{}", spec.key);
+            assert_eq!(spec.applies_to, Applicability::AllSources, "{}", spec.key);
+            if spec.key.as_str() != "exposure.ev" {
+                assert_eq!(spec.unit, ParamUnit::NormalizedOffset, "{}", spec.key);
+                assert_eq!((spec.min, spec.max, spec.default), (-1.0, 1.0, 0.0));
+                assert_eq!(spec.step, 0.01, "{}", spec.key);
+            }
+        }
+        // C05 起色温/色调在普通图上也是合法编辑，不再标 RAW-only
         for key in [temperature(), tint()] {
-            let s = spec_for(&key).unwrap();
-            assert_eq!(s.unit, ParamUnit::NormalizedOffset);
-            assert_eq!((s.min, s.max, s.default), (-1.0, 1.0, 0.0));
-            assert_eq!(s.applies_to, Applicability::RawOnly);
+            assert_eq!(
+                spec_for(&key).unwrap().applies_to,
+                Applicability::AllSources
+            );
         }
         assert!(
             spec_for_str("skin.smooth").is_none(),
             "后续切片的参数不得提前进表"
+        );
+    }
+
+    #[test]
+    fn fourteen_keys_are_admitted_for_both_sources() {
+        for spec in specs() {
+            for source in [SourceKind::Ordinary, SourceKind::Raw] {
+                for v in [spec.min, spec.default, spec.max] {
+                    assert_eq!(
+                        spec.validate(&ParamValue::F32(v), source),
+                        Ok(v),
+                        "{} @ {source:?}",
+                        spec.key
+                    );
+                }
+                assert!(
+                    spec.validate(&ParamValue::F32(spec.max + 0.5), source)
+                        .is_err()
+                );
+            }
+        }
+        // C05 关键行为：普通图提交非零颜色偏移是合法编辑（旧版本标签另在迁移层拒绝）
+        let t = spec_for(&temperature()).unwrap();
+        assert_eq!(
+            t.validate(&ParamValue::F32(0.25), SourceKind::Ordinary),
+            Ok(0.25)
+        );
+        assert_eq!(
+            spec_for(&tint())
+                .unwrap()
+                .validate(&ParamValue::F32(-0.5), SourceKind::Ordinary),
+            Ok(-0.5)
         );
     }
 
@@ -484,29 +602,18 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_source_rejects_raw_only_values_but_tolerates_defaults() {
-        // UI 常把整个面板一起提交：未动的 0 值不该报错，动了才报
+    fn ordinary_admits_color_offsets_but_raw_axis_entry_stays_separate() {
+        // C05：普通图的色温/色调是「EV 后校色」的合法编辑，规格层不再按源拒绝。
+        // 普通图把非零轴直接送进 RAW 显影接口仍由 io 层拒绝（C03-V08），
+        // 旧标签上的同值仍由 T06 的版本校验拒绝——两条负例都不在这里代签。
         let t = spec_for(&temperature()).unwrap();
-        assert_eq!(
-            t.validate(&ParamValue::F32(0.0), SourceKind::Ordinary),
-            Ok(0.0)
-        );
         for v in [0.2f32, -0.2, 1.0, -1.0] {
-            let e = t
-                .validate(&ParamValue::F32(v), SourceKind::Ordinary)
-                .unwrap_err();
-            assert!(
-                matches!(e, ParamError::UnsupportedForSource { .. }),
-                "{v} 实际 {e:?}"
+            assert_eq!(
+                t.validate(&ParamValue::F32(v), SourceKind::Ordinary),
+                Ok(v),
+                "普通图颜色偏移应在规格层合法"
             );
         }
-        // 越界判定排在源适用性之后：普通图的 RAW 专用值先报"不适用"
-        assert!(matches!(
-            t.validate(&ParamValue::F32(4.0), SourceKind::Ordinary)
-                .unwrap_err(),
-            ParamError::UnsupportedForSource { .. }
-        ));
-        // 曝光在两类源上都合法
         assert_eq!(
             spec_for(&ev())
                 .unwrap()
@@ -521,6 +628,10 @@ mod tests {
         set.insert(&ev(), ParamValue::F32(1.5), SourceKind::Raw)
             .unwrap();
         assert_eq!(set.f32(&ev()), 1.5);
+        // 普通图的颜色偏移是新版合法值
+        set.insert(&tint(), ParamValue::F32(0.7), SourceKind::Ordinary)
+            .unwrap();
+        assert_eq!(set.f32(&tint()), 0.7);
 
         // 未知 key
         let bogus = ParamKey::new(Domain::Skin, "smooth");
@@ -533,15 +644,9 @@ mod tests {
             set.insert(&ev(), ParamValue::F32(99.0), SourceKind::Raw)
                 .is_err()
         );
-        // 普通图提交 RAW 专用值
-        assert!(
-            set.insert(&tint(), ParamValue::F32(0.7), SourceKind::Ordinary)
-                .is_err()
-        );
-        // 三次失败都没有改动已生效的值，也没有留下半个键
+        // 失败都没有改动已生效的值，也没有留下半个键
         assert_eq!(set.f32(&ev()), 1.5);
-        assert_eq!(set.iter().count(), 1, "失败的写入不得留下任何键");
-        assert!(set.get(&tint()).is_none());
+        assert_eq!(set.iter().count(), 2, "失败的写入不得留下任何键");
     }
 
     #[test]
