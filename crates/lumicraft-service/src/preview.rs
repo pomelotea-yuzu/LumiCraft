@@ -151,6 +151,14 @@ impl PreviewGate {
         self.context = Some(context);
     }
 
+    /// 采纳一次已发布的视口（服务是唯一权威）：旧在途帧随代次失配过期。
+    pub fn publish_view(&mut self, generation: u64, viewport: ViewportSignature) {
+        if let Some(context) = self.context.as_mut() {
+            context.view_generation = generation;
+            context.viewport = viewport;
+        }
+    }
+
     /// 换视图（分屏、布局切换等）时推进代次，使在途帧立刻过期。
     pub fn bump_view_generation(&mut self) {
         if let Some(context) = self.context.as_mut() {

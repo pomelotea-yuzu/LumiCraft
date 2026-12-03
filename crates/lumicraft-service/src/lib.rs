@@ -110,6 +110,14 @@ pub struct OpenInfo {
     pub effective_size: (u32, u32),
 }
 
+/// 已发布的视口：预览请求只认这一份代次与几何。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishedView {
+    pub intent: u64,
+    pub generation: u64,
+    pub viewport: ViewportSignature,
+}
+
 #[derive(Debug)]
 struct ServiceState {
     session: Option<Arc<Session>>,
@@ -118,6 +126,10 @@ struct ServiceState {
     committed: Option<ImagingSnapshot>,
     revision: u64,
     view_generation: u64,
+    /// 会话内已接纳的最大视图意图号（单调）。
+    view_intent_high: u64,
+    /// 已发布的权威视口；预览请求必须与它一致。
+    published_viewport: Option<ViewportSignature>,
     seq: u64,
     /// 编辑账本：修订、草稿、撤销／重做历史（任务 1.2）。
     ledger: Option<EditLedger>,
@@ -135,6 +147,8 @@ impl Default for ServiceState {
             committed: None,
             revision: 0,
             view_generation: 0,
+            view_intent_high: 0,
+            published_viewport: None,
             seq: 0,
             ledger: None,
             binding: None,
@@ -277,6 +291,8 @@ impl EditorService {
         state.revision = ledger.revision();
         state.seq = 0;
         state.view_generation += 1;
+        state.view_intent_high = 0;
+        state.published_viewport = None;
         state.ledger = Some(ledger);
         state.binding = Some(binding.clone());
         let persisted = state_persisted(&note);
@@ -785,6 +801,87 @@ impl EditorService {
         let versions = snapshot.versions.clone();
         drop(state);
         self.queue.enqueue(&binding, revision, &document, &versions);
+    }
+
+    /// 发布新视图：核对会话、几何与单调意图号，**只在这里推进视图代次**。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、几何非法或意图号不递增。
+    pub fn publish_viewport(
+        &self,
+        intent: u64,
+        viewport: ViewportSignature,
+    ) -> Result<PublishedView, ServiceError> {
+        if viewport.width == 0
+            || viewport.height == 0
+            || viewport.width > 16_384
+            || viewport.height > 16_384
+        {
+            return Err(ServiceError::Fault("invalid_viewport"));
+        }
+        let generation = {
+            let mut state = lock(&self.state)?;
+            state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            if intent <= state.view_intent_high {
+                return Err(ServiceError::Stale("view_intent"));
+            }
+            state.view_intent_high = intent;
+            state.view_generation += 1;
+            state.published_viewport = Some(viewport);
+            state.view_generation
+        };
+        if let Ok(mut gate) = self.preview.lock() {
+            gate.publish_view(generation, viewport);
+        }
+        Ok(PublishedView {
+            intent,
+            generation,
+            viewport,
+        })
+    }
+
+    /// 按已发布视图登记一次预览请求：预览本身**不写视图**。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话；所引用的代次／视口已被更新的发布取代（`stale_context`）。
+    pub fn request_preview_published(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let (session, snapshot, view, edit) = {
+            let state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            if state.view_generation != published.generation
+                || state.published_viewport != Some(published.viewport)
+            {
+                return Err(ServiceError::Stale("stale_context"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let observed = observed_document(ledger.candidate(), observation);
+            let snapshot =
+                lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
+            (
+                session,
+                snapshot,
+                published.generation,
+                ledger.render_generation(),
+            )
+        };
+        let plan = RenderPlan::compile(&snapshot, target)?;
+        let identity = PreviewIdentity {
+            source_id: session.source.log_label(),
+            view_generation: view,
+            viewport: published.viewport,
+            edit_generation: edit,
+        };
+        let mut gate = lock(&self.preview)?;
+        gate.observe(identity.clone());
+        gate.request(identity, seq, plan.plan_id, target, snapshot)
     }
 
     pub fn bump_view_generation(&self) -> u64 {

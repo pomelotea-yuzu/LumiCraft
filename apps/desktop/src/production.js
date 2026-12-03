@@ -59,6 +59,8 @@ const state = {
   revision: 0,
   imagingId: null,
   viewGeneration: 0,
+  viewIntent: 0,
+  publishedView: null,
   editGeneration: 0,
   seq: 0,
   lastFrameSeq: 0,
@@ -209,6 +211,49 @@ async function recordFrontend(event, sourceId, seq, micros, detail) {
 }
 
 /** 当前视图的目标模式与网格：适窗／100%／看「前」／整图工具视图。 */
+function currentViewport() {
+  const vp = resizeSurfaces();
+  return {
+    width: vp.width,
+    height: vp.height,
+    dprMilli: vp.dprMilli,
+    panX: Math.round(state.pan.x),
+    panY: Math.round(state.pan.y),
+  };
+}
+
+function viewportKey(viewport) {
+  return [
+    viewport.width,
+    viewport.height,
+    viewport.dprMilli,
+    viewport.panX,
+    viewport.panY,
+    state.view,
+    state.tool,
+  ].join("|");
+}
+
+/** 先发布视口，再允许预览取票；只有最新意图的回执会写进状态。 */
+async function publishViewport() {
+  const intent = ++state.viewIntent;
+  const ack = await invoke("prod_viewport_publish", {
+    req: { intent, viewport: currentViewport() },
+  });
+  if (intent < state.viewIntent) return state.publishedView;
+  state.publishedView = ack;
+  state.viewGeneration = ack.generation;
+  return ack;
+}
+
+async function ensurePublishedView() {
+  const viewport = currentViewport();
+  if (state.publishedView && viewportKey(state.publishedView.viewport) === viewportKey(viewport)) {
+    return state.publishedView;
+  }
+  return publishViewport();
+}
+
 function targetPlan(vp) {
   const composed = composedSize(state.size, current().crop);
   if (state.compare) return { mode: "before", grid: composed, origin: { x: 0, y: 0 } };
@@ -244,15 +289,16 @@ async function requestPreview() {
   }
 
   async function once() {
+    const published = await ensurePublishedView();
     const seq = ++state.seq;
     const requestedSource = state.sourceId;
-    const requestedView = state.viewGeneration;
+    const requestedView = published.generation;
     const vp = resizeSurfaces();
     const plan = targetPlan(vp);
     const req = {
       seq,
-      viewGeneration: state.viewGeneration,
-      viewport: { width: vp.width, height: vp.height, dprMilli: vp.dprMilli, panX: 0, panY: 0 },
+      viewGeneration: published.generation,
+      viewport: published.viewport,
       mode: plan.mode,
       x: plan.origin.x,
       y: plan.origin.y,
@@ -874,7 +920,6 @@ document.getElementById("compare").addEventListener("click", async () => {
 
 toolEl.addEventListener("change", async () => {
   state.tool = toolEl.value;
-  state.viewGeneration += 1;
   state.lastFrameSeq = 0;
   document.body.dataset.tool = state.tool;
   syncControlsFrom(current());
@@ -882,7 +927,6 @@ toolEl.addEventListener("change", async () => {
 });
 
 viewEl.addEventListener("change", async () => {
-  state.viewGeneration += 1;
   state.lastFrameSeq = 0;
   clearError();
   await requestPreview();
@@ -1043,7 +1087,8 @@ async function pickAndOpen() {
     state.sessionToken = info.identity;
     state.sourceDir = info.sourceDir || null;
     state.size = { width: info.width, height: info.height };
-    state.viewGeneration += 1;
+    state.viewIntent = 0;
+    state.publishedView = null;
     state.seq = 0;
     state.lastFrameSeq = 0;
     state.pan = { x: 0, y: 0 };

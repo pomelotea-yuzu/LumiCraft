@@ -549,6 +549,7 @@ pub fn run() {
             production::prod_set_params,
             production::prod_commit,
             production::prod_preview,
+            production::prod_viewport_publish,
             production::prod_export,
             production::prod_cancel_export,
             production::prod_diagnostics,

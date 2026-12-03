@@ -522,21 +522,58 @@ pub fn prod_commit(state: State<'_, ProdState>) -> Result<serde_json::Value, Str
     }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishViewReq {
+    pub intent: u64,
+    pub viewport: WireViewport,
+}
+
+fn viewport_of(wire: &WireViewport) -> ViewportSignature {
+    ViewportSignature {
+        width: wire.width,
+        height: wire.height,
+        dpr_milli: wire.dpr_milli,
+        pan_x: wire.pan_x,
+        pan_y: wire.pan_y,
+    }
+}
+
+/// 先发布视口，再允许预览取票：几何与单调意图号在这里核对，回已发布代次。
+#[tauri::command]
+pub fn prod_viewport_publish(
+    state: State<'_, ProdState>,
+    req: PublishViewReq,
+) -> Result<serde_json::Value, String> {
+    let published = state
+        .service
+        .publish_viewport(req.intent, viewport_of(&req.viewport))
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "intent": published.intent,
+        "generation": published.generation,
+        "viewport": {
+            "width": published.viewport.width,
+            "height": published.viewport.height,
+            "dprMilli": published.viewport.dpr_milli,
+            "panX": published.viewport.pan_x,
+            "panY": published.viewport.pan_y,
+        },
+    }))
+}
+
 /// 6.2：返回 4 字节小端元数长度 + JSON + RGBA8；控制消息永不带像素。
 #[tauri::command]
 pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Response, String> {
     if req.width == 0 || req.height == 0 || req.width > 16_384 || req.height > 16_384 {
         return Err(state.fail(ServiceError::Fault("invalid_viewport")));
     }
-    // 视图代次由前端唯一驱动：每次请求前把前端代次写进服务，避免两份计数失步后
-    // 每一帧都因 accepted=false 被丢弃、画布永远停在旧图（切视图后换图不刷新）。
-    state.service.set_view_generation(req.view_generation);
-    let viewport = ViewportSignature {
-        width: req.viewport.width,
-        height: req.viewport.height,
-        dpr_milli: req.viewport.dpr_milli,
-        pan_x: req.viewport.pan_x,
-        pan_y: req.viewport.pan_y,
+    // 预览不写视图：只认已经发布的那一份代次与几何。
+    let viewport = viewport_of(&req.viewport);
+    let published = lumicraft_service::PublishedView {
+        intent: 0,
+        generation: req.view_generation,
+        viewport,
     };
     // 三种目标 × 三种观察配方：`cropview` 是整图工具视图（不应用裁剪），
     // `compare` 是「前」（默认全局、无局部、保留裁剪与取样）。
@@ -575,7 +612,7 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
     };
     let task = match state
         .service
-        .request_preview_observed(req.seq, viewport, target, observation)
+        .request_preview_published(req.seq, published, target, observation)
         .map_err(|e| state.fail(e))?
     {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
@@ -1108,13 +1145,19 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 #[tauri::command]
 pub fn prod_compare_enter(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
     let frozen = state.service.enter_compare().map_err(|e| state.fail(e))?;
-    Ok(json!({ "document": document_json(&frozen) }))
+    Ok(json!({
+        "document": document_json(&frozen),
+        "renderGeneration": state.service.render_generation(),
+    }))
 }
 
 #[tauri::command]
 pub fn prod_compare_exit(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
     state.service.exit_compare().map_err(|e| state.fail(e))?;
-    Ok(json!({"status": "editing"}))
+    Ok(json!({
+        "status": "editing",
+        "renderGeneration": state.service.render_generation(),
+    }))
 }
 
 /// 6.3：缓存、预算与阶段汇总。字段都是计数／短标识，不含路径与原片信息。
