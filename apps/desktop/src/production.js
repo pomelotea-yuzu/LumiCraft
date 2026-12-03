@@ -16,6 +16,7 @@ import {
   historyEnabled,
 } from "./region.js";
 import { createPanel, formatValue, panelModel } from "./panel.js";
+import { discGesture } from "./disc.js";
 
 const canvas = document.getElementById("view-canvas");
 const ctx = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
@@ -622,6 +623,7 @@ async function refreshPanel() {
       onReset: (key) => {
         resetParam(key).catch((error) => fail(error?.message || String(error)));
       },
+      onDisc: (disc, face) => bindDisc(disc, face),
     });
     panelEl.replaceChildren(state.panel.root);
     panelEl.hidden = false;
@@ -636,6 +638,81 @@ async function refreshPanel() {
 
 async function resetParam(key) {
   await applyPatches([{ kind: "global", key, value: 0 }], { commit: true });
+}
+
+/** 圆盘：一次拖动＝一个手势；两轴总是发完整目标，不动的那轴保持精确起值。 */
+function bindDisc(disc, face) {
+  let drag = null;
+  const specsOf = () => {
+    const items = state.panelModel?.groups.flatMap((group) => group.items) ?? [];
+    return {
+      xItem: items.find((item) => item.key === disc.x.key),
+      yItem: items.find((item) => item.key === disc.y.key),
+    };
+  };
+  const centerOf = () => {
+    const rect = face.getBoundingClientRect();
+    return {
+      radius: Math.max(rect.width, 1) / 2,
+      origin: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
+    };
+  };
+  face.style.touchAction = "none";
+  face.addEventListener("pointerdown", (event) => {
+    if (state.compare || !state.sourceId) return;
+    const { radius, origin } = centerOf();
+    const doc = current();
+    drag = {
+      pointerId: event.pointerId,
+      radius,
+      start: { x: event.clientX - origin.x, y: event.clientY - origin.y },
+      startValues: {
+        x: paramNumber(doc.global?.[disc.x.key]),
+        y: paramNumber(doc.global?.[disc.y.key]),
+      },
+    };
+    face.setPointerCapture?.(event.pointerId);
+    event.preventDefault();
+  });
+  face.addEventListener("pointermove", async (event) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const { radius, origin } = centerOf();
+    const { xItem, yItem } = specsOf();
+    if (!xItem || !yItem) return;
+    const target = discGesture({
+      startValues: drag.startValues,
+      start: drag.start,
+      current: { x: event.clientX - origin.x, y: event.clientY - origin.y },
+      radius,
+      xSpec: xItem,
+      ySpec: yItem,
+    });
+    try {
+      await applyPatches([
+        { kind: "global", key: disc.x.key, value: target.x },
+        { kind: "global", key: disc.y.key, value: target.y },
+      ]);
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  });
+  const finish = async (event) => {
+    if (!drag) return;
+    drag = null;
+    face.releasePointerCapture?.(event.pointerId);
+    try {
+      await commitGesture();
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  };
+  face.addEventListener("pointerup", finish);
+  face.addEventListener("pointercancel", async (event) => {
+    if (!drag) return;
+    drag = null;
+    face.releasePointerCapture?.(event.pointerId);
+    await cancelGesture();
+  });
 }
 
 // ---- 按钮与切换 ----

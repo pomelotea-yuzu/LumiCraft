@@ -1,5 +1,6 @@
 // C05 右栏：只消费 Rust 返回的规格建控件。
 // 范围、步长、单位、源适用性都不在这里另写；本模块只负责分组、显示格式和可访问性。
+import { markerPosition } from "./disc.js";
 
 export function panelModel(spec) {
   if (!spec || !Array.isArray(spec.groups) || !Array.isArray(spec.discs)) {
@@ -130,7 +131,11 @@ export function createPanel(doc, model, handlers = {}) {
     yOut.textContent = yItem ? formatValue(yItem, 0) : "0";
     const face = make(doc, "div", "disc-face");
     face.dataset.testid = `disc-face-${disc.id}`;
-    face.setAttribute("aria-hidden", "true");
+    const marker = make(doc, "div", "disc-marker");
+    face.appendChild(marker);
+    face.setAttribute("role", "slider");
+    face.setAttribute("aria-label", `${disc.title}圆盘`);
+    face.setAttribute("aria-valuetext", `${disc.x.key} 0；${disc.y.key} 0`);
     section.appendChild(title);
     section.appendChild(face);
     section.appendChild(xRow);
@@ -138,7 +143,8 @@ export function createPanel(doc, model, handlers = {}) {
     section.appendChild(yRow);
     section.appendChild(yOut);
     root.appendChild(section);
-    discs.set(disc.id, { face, xOut, yOut, xItem, yItem });
+    discs.set(disc.id, { face, marker, xOut, yOut, xItem, yItem });
+    handlers.onDisc?.(disc, face);
   }
 
   function setValues(values) {
@@ -149,9 +155,16 @@ export function createPanel(doc, model, handlers = {}) {
         outputs.get(item.key).textContent = formatValue(item, value);
       }
     }
-    for (const { xOut, yOut, xItem, yItem } of discs.values()) {
-      xOut.textContent = formatValue(xItem, Number(values?.[xItem.key] ?? 0));
-      yOut.textContent = formatValue(yItem, Number(values?.[yItem.key] ?? 0));
+    for (const disc of model.discs) {
+      const { marker, xOut, yOut, xItem, yItem } = discs.get(disc.id);
+      const xValue = Number(values?.[xItem.key] ?? 0);
+      const yValue = Number(values?.[yItem.key] ?? 0);
+      xOut.textContent = formatValue(xItem, xValue);
+      yOut.textContent = formatValue(yItem, yValue);
+      // 标记只是文档派生状态：从候选／确认值回填，不参与参数反算
+      const position = markerPosition(xValue, xItem, yValue, yItem);
+      marker.style.left = `${50 + position.x * 46}%`;
+      marker.style.top = `${50 - position.y * 46}%`;
     }
   }
 

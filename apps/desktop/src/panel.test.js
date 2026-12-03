@@ -11,6 +11,7 @@ function fakeDocument() {
     children: [],
     attributes: {},
     listeners: {},
+    style: {},
     textContent: "",
     value: "",
     disabled: false,
