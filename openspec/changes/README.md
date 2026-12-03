@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-当前无活动 change。
+- [deliver-basic-adjustments](2026-12-03-deliver-basic-adjustments/proposal.md)（提案已复核，2026-12-03）：M2 · C05 正式基础调色；三只圆盘、十四个滑块、共享成像与单图编辑闭环。待授权实施，C05 验收未执行。
 
 ## 已归档与替代记录
 
