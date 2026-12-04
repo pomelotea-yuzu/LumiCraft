@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [deliver-basic-adjustments](2026-12-03-deliver-basic-adjustments/proposal.md)（提案已复核，2026-12-03）：M2 · C05 正式基础调色；三只圆盘、十四个滑块、共享成像与单图编辑闭环。待授权实施，C05 验收未执行。
+- [deliver-composition-and-color-tools](2026-12-04-deliver-composition-and-color-tools/proposal.md)（提案已复审，2026-12-04）：M2 · C06 构图、曲线与颜色混合。待授权实施，未验收。
 
 ## 已归档与替代记录
+
+- [deliver-basic-adjustments](archive/2026-12-03-deliver-basic-adjustments/HANDOFF.md)（已归档，2026-12-04）：M2 · C05 三只圆盘、十四个滑块与共享成像。B11/B12/L02 仍为 `untested`，不因归档改判。
 
 - [establish-nondestructive-workspace](archive/2026-12-02-establish-nondestructive-workspace/proposal.md)（已归档，2026-12-03）：M1 · C04 单张工作区、非破坏编辑与自动保存；第 1／2／3 节全部完成，W01–W07 真 GUI 全有通过证据（含 W07 的预算租约与缓存驻留实采），最终门禁 296 passed／0 failed、22 ignored 逐条专项实跑。增量规范已并入 [nondestructive-workspace](../specs/nondestructive-workspace/spec.md)（新建）与 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)（`imaging_id`／`plan_id` 分界、别名在接纳点拒绝）；给 C05 及后续的接口与边界见 [11 交接](archive/2026-12-02-establish-nondestructive-workspace/implementation/11-c05-onwards-handoff.md)。
 - [establish-macos-image-pipeline](archive/2026-12-02-establish-macos-image-pipeline/proposal.md)（已归档，2026-12-02）：M1 · C03 正式图像读写、RAW 显影、共享渲染及安全单张输出；V01–V22 全部有通过证据（V21/V22 由辅助功能授权后的 AX 真 GUI 自动化收口），39/39 任务完成，增量规范已并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)。
