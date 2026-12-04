@@ -442,6 +442,9 @@ pub fn snapshot_for(
         params,
         crop: None,
         gradient: None,
+        framing: lumicraft_core::Framing::NEUTRAL,
+        curves: lumicraft_core::Curves::default(),
+        color_mix: lumicraft_core::ColorMix::default(),
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
@@ -465,6 +468,10 @@ pub fn snapshot_with_document(
     let mut snapshot = snapshot_for(source, document.global.clone(), revision);
     snapshot.crop = document.crop;
     snapshot.gradient = document.gradient;
+    // C06：构图角与两组颜色是同一份确认文档的一部分，预览与导出共用
+    snapshot.framing = document.framing;
+    snapshot.curves = document.curves.clone();
+    snapshot.color_mix = document.color_mix;
     snapshot
 }
 

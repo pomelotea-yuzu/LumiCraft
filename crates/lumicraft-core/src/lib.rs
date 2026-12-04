@@ -33,8 +33,8 @@ pub use document::{
     local_exposure_spec,
 };
 pub use exec::{
-    ColorSteps, Composition, ExecError, execute, execute_composed, execute_full_band,
-    execute_full_band_with_steps, execute_plan, execute_plan_with_steps, target_extent,
+    Composition, ExecError, execute, execute_composed, execute_full_band, execute_plan,
+    target_extent,
 };
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
 pub use geometry::{

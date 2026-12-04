@@ -13,6 +13,7 @@
 //! "输入变了就一定能看出来、输入没变就一定相同"，不承诺抗碰撞。
 
 use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand, LinearGradient};
+use crate::geometry::{Extent, FrameGeometry};
 use crate::grid::PixelRegion;
 use crate::param::{ParamSet, ParamValue, SourceKind};
 
@@ -110,10 +111,19 @@ pub struct ImagingSnapshot {
     pub source_kind: SourceKind,
     /// 已提交的有效调整值。顺序无关（内部按 key 有序）。
     pub params: ParamSet,
-    /// 轴对齐裁剪；`None` 表示全图（C03 的既有语义保持不变）。
+    /// 成片裁框：构图网格 **G** 上的整数半开区间（C06 起是 G，不再是源网格）。
+    ///
+    /// `None` 只在零细转时表示整个 G（C05 的语义原样保留）；非零细转缺框是非法文档，
+    /// 只有构图工具的查看视图会临时用 `None` 表示"看完整 G"。
     pub crop: Option<CropRect>,
-    /// 唯一的线性渐变；`None` 表示无局部调整。
+    /// 唯一的线性渐变；`None` 表示无局部调整。端点始终在源网格 S。
     pub gradient: Option<LinearGradient>,
+    /// 构图角：四分之一转与细转（C06）。
+    pub framing: Framing,
+    /// 四条点曲线；全中性表示不调（C06）。
+    pub curves: Curves,
+    /// 八色域颜色混合；全中性表示不调（C06）。
+    pub color_mix: ColorMix,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -218,6 +228,12 @@ pub enum PlanStep {
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
     /// 与这条局部增益是两件事，混在一起会让 RAW 分流规则失去意义。
     LocalGradientExposure { ev: f32 },
+    /// 四条点曲线（C06）。在质感之后、颜色混合与局部增益之前。
+    Curves,
+    /// 八色域颜色混合（C06）。与曲线同一处，曲线在前。
+    ColorMix,
+    /// 构图取样：四分之一转与细转（C06）。出现在局部之前的所有步骤之后、裁剪之前。
+    Framing,
     /// 裁剪成片网格。出现在局部调整之后、取样／输出之前（顺序语义见设计 §3）。
     Crop,
 }
@@ -239,6 +255,9 @@ impl PlanStep {
             Self::Clarity { .. } => "working.clarity",
             Self::Texture { .. } => "working.texture",
             Self::LocalGradientExposure { .. } => "working.local_gradient",
+            Self::Curves => "working.curves",
+            Self::ColorMix => "working.color_mix",
+            Self::Framing => "compose.framing",
             Self::Crop => "compose.crop",
         }
     }
@@ -361,6 +380,15 @@ impl ImagingSnapshot {
         parts.push(canonical_crop(self.crop));
         parts.push("gradient".to_string());
         parts.push(canonical_gradient(self.gradient));
+        // C06：构图角、曲线与颜色混合都改观感，必须进身份；中性表示不写进串
+        if !self.framing.is_neutral() {
+            parts.push("framing".to_string());
+            parts.push(canonical_framing(self.framing));
+        }
+        parts.push("curves".to_string());
+        parts.push(canonical_curves(&self.curves));
+        parts.push("color_mix".to_string());
+        parts.push(canonical_color_mix(&self.color_mix));
         parts
     }
 
@@ -463,12 +491,21 @@ impl ImagingSnapshot {
                 });
             }
         }
+        if !self.curves.is_neutral() {
+            steps.push(PlanStep::Curves);
+        }
+        if !self.color_mix.is_neutral() {
+            steps.push(PlanStep::ColorMix);
+        }
         if let Some(gradient) = &self.gradient
             && gradient.exposure_ev != 0.0
         {
             steps.push(PlanStep::LocalGradientExposure {
                 ev: gradient.exposure_ev,
             });
+        }
+        if !self.framing.is_neutral() {
+            steps.push(PlanStep::Framing);
         }
         if self.crop.is_some() {
             steps.push(PlanStep::Crop);
@@ -480,6 +517,22 @@ impl ImagingSnapshot {
     #[must_use]
     pub const fn crop_rect(&self) -> Option<CropRect> {
         self.crop
+    }
+
+    /// 构图几何：由源尺寸与快照里的构图角／裁框派生（设计 §D1）。
+    ///
+    /// 裁框存在时按完整构图校验；缺裁框且零细转时表示整个 G；缺裁框又有细转时按
+    /// "查看完整 G"处理——存档不允许这种组合，只有构图工具的查看视图会造出来。
+    ///
+    /// # Errors
+    ///
+    /// 构图角越界，或裁框越出 G／有效源四边形。
+    pub fn geometry(&self, source: Extent) -> Result<FrameGeometry, crate::DocumentError> {
+        if self.crop.is_some() {
+            FrameGeometry::new(source, self.framing, self.crop)
+        } else {
+            FrameGeometry::grid_of(source, self.framing)
+        }
     }
 
     fn param_ev(&self) -> f32 {
@@ -679,6 +732,10 @@ pub struct RenderPlan {
     pub imaging_id: String,
     /// 目标相关。
     pub plan_id: String,
+    /// 曲线算子（由快照派生，全中性为 `None`）。编译一次，预览与导出共用。
+    curves_ops: Option<crate::CurveOps>,
+    /// 颜色混合算子（同上）。
+    mix_ops: Option<crate::ColorMixOps>,
 }
 
 impl RenderPlan {
@@ -710,7 +767,39 @@ impl RenderPlan {
             steps,
             imaging_id,
             plan_id,
+            curves_ops: crate::CurveOps::from_curves(&snapshot.curves),
+            mix_ops: crate::ColorMixOps::from_mix(&snapshot.color_mix),
         })
+    }
+
+    /// 计划携带的曲线算子。全中性时为 `None`，执行侧走旁路。
+    #[must_use]
+    pub const fn curves_ops(&self) -> Option<&crate::CurveOps> {
+        self.curves_ops.as_ref()
+    }
+
+    /// 计划携带的颜色混合算子。全中性时为 `None`。
+    #[must_use]
+    pub const fn mix_ops(&self) -> Option<&crate::ColorMixOps> {
+        self.mix_ops.as_ref()
+    }
+
+    /// 按源尺寸派生构图几何（预览、导出、PNG 颜色类型判断都走这一份）。
+    ///
+    /// # Errors
+    ///
+    /// 构图角越界，或裁框越出 G／有效源四边形。
+    pub fn geometry(&self, source: Extent) -> Result<FrameGeometry, crate::DocumentError> {
+        self.snapshot.geometry(source)
+    }
+
+    /// 成片网格 O 的尺寸。构图角把宽高换掉时，这个值与源尺寸不同。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::geometry`]。
+    pub fn output_extent(&self, source: Extent) -> Result<Extent, crate::DocumentError> {
+        Ok(self.geometry(source)?.output())
     }
 
     /// 阶段名序列，供诊断与"只调一次"审计使用。
@@ -960,6 +1049,7 @@ mod tests {
         DevelopInputs, ImageVersions, ImagingSnapshot, PlanError, PlanStep, RenderPlan,
         RenderTarget, SourceIdentity, TargetError, digest,
     };
+    use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand};
     use crate::grid::PixelRegion;
     use crate::param::{C03_KEYS, Domain, ParamKey, ParamSet, ParamValue, SourceKind, c03_specs};
 
@@ -1007,6 +1097,9 @@ mod tests {
             params: params(pairs, kind),
             crop: None,
             gradient: None,
+            framing: Framing::NEUTRAL,
+            curves: Curves::default(),
+            color_mix: ColorMix::default(),
             versions: v,
             revision: 7,
         }
@@ -1559,6 +1652,76 @@ mod tests {
     }
 
     #[test]
+    fn curves_and_mix_sit_between_detail_and_local_gradient() {
+        // C06 顺序：曲线 → 颜色混合 → 源坐标局部 → 构图取样 → 裁剪（设计 §D2）
+        let mut s = snapshot(SourceKind::Ordinary, &[]);
+        let mut curves = Curves::default();
+        curves.set(
+            CurveChannel::Rgb,
+            Some(crate::ToneCurve {
+                points: vec![
+                    crate::CurvePoint { x: 0, y: 0 },
+                    crate::CurvePoint { x: 2048, y: 2400 },
+                    crate::CurvePoint {
+                        x: crate::CURVE_TICKS,
+                        y: crate::CURVE_TICKS,
+                    },
+                ],
+            }),
+        );
+        s.curves = curves;
+        s.color_mix.set(
+            HueBand::Blue,
+            crate::BandAdjust {
+                hue_shift: 10,
+                saturation: 20,
+                lightness: -5,
+            },
+        );
+        s.gradient = Some(gradient(1.0));
+        s.framing = Framing {
+            quarter_turns: 1,
+            angle_tenths: 0,
+        };
+        s.crop = Some(CropRect::full(2, 2));
+        let plan = RenderPlan::compile(&s, RenderTarget::Full).unwrap();
+        assert_eq!(
+            plan.stages(),
+            vec![
+                "io.normalize",
+                "working.curves",
+                "working.color_mix",
+                "working.local_gradient",
+                "compose.framing",
+                "compose.crop"
+            ]
+        );
+        // 三组新输入都进身份：改任一组都必须换 imaging_id
+        let base = s.imaging_id();
+        let mut turned = s.clone();
+        turned.framing = Framing {
+            quarter_turns: 2,
+            angle_tenths: 0,
+        };
+        assert_ne!(turned.imaging_id(), base, "构图角必须进身份");
+        let mut mixed = s.clone();
+        mixed.color_mix.set(
+            HueBand::Red,
+            crate::BandAdjust {
+                hue_shift: 0,
+                saturation: 5,
+                lightness: 0,
+            },
+        );
+        assert_ne!(mixed.imaging_id(), base, "颜色混合必须进身份");
+        let mut without_curves = s.clone();
+        without_curves.curves = Curves::default();
+        assert_ne!(without_curves.imaging_id(), base, "曲线必须进身份");
+        // 只改下游（曲线 / 裁框 / 目标）不改显影缓存键
+        assert_eq!(without_curves.develop_key(), s.develop_key());
+    }
+
+    #[test]
     fn steps_follow_develop_local_crop_order() {
         // 顺序语义（设计 §3）：显影 → 局部 → 裁剪；不得出现第二次全局曝光步骤
         let mut s = snapshot(SourceKind::Raw, &[("exposure.ev", 1.0)]);
@@ -1619,9 +1782,19 @@ mod tests {
             ]
         );
         let canonical = s.canonical();
+        // C06 起尾部固定是 crop／gradient／curves／color_mix 四组（构图角中性时不出现）
         assert_eq!(
-            canonical[canonical.len() - 4..],
-            ["crop", "none", "gradient", "none"]
+            canonical[canonical.len() - 8..],
+            [
+                "crop",
+                "none",
+                "gradient",
+                "none",
+                "curves",
+                "rgb=none;red=none;green=none;blue=none",
+                "color_mix",
+                ""
+            ]
         );
     }
 
@@ -1743,13 +1916,13 @@ mod tests {
 
     mod golden {
         // 由本机实测填入：改动规范文本或字段顺序都会让这三条同时红。
-        // C04 起规范文本尾部多出 crop／gradient 两项（无裁剪无渐变时写作 "none"）：
-        // 身份串因此换值。存档依赖的是 image_versions 与文档本身而非这个摘要，
-        // 缓存是进程内的，所以这次换值不改变任何持久化语义——但它必须是有意识的改动，
-        // 于是三条金值一起更新。
-        pub const RAW_ID: &str = "761a00829f851403";
-        pub const RAW_FULL: &str = "7e4ee8932a45101b";
-        pub const RAW_FIT: &str = "11ba17596af36067";
+        // C04 起规范文本尾部多出 crop／gradient 两项（无裁剪无渐变时写作 "none"）；
+        // C06 再加 curves／color_mix（中性写作固定串）与非中性的 framing：身份串因此换值。
+        // 存档依赖的是 image_versions 与文档本身而非这个摘要，缓存是进程内的，
+        // 所以这次换值不改变任何持久化语义——但它必须是有意识的改动，于是三条金值一起更新。
+        pub const RAW_ID: &str = "673b5efb4887796b";
+        pub const RAW_FULL: &str = "3b8b5519a9687e83";
+        pub const RAW_FIT: &str = "655808e5e2c1ffbf";
     }
 
     #[test]

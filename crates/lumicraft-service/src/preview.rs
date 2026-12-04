@@ -115,6 +115,9 @@ pub enum PreviewDecision {
     Queue(PreviewTask),
 }
 
+// 事件只在一次完成回调里短暂存活，Box 化收益抵不上调用点解引用噪声；
+// C06 起票据随快照变大（曲线与颜色混合），变体尺寸差属预期。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum PreviewEvent {
     FrameAccepted(PreviewFrame),
@@ -369,6 +372,9 @@ mod tests {
             params: lumicraft_core::ParamSet::new(),
             crop: None,
             gradient: None,
+            framing: lumicraft_core::Framing::NEUTRAL,
+            curves: lumicraft_core::Curves::default(),
+            color_mix: lumicraft_core::ColorMix::default(),
             versions: lumicraft_core::ImageVersions {
                 engine: "0.1.0".into(),
                 source_interpretation: "1".into(),

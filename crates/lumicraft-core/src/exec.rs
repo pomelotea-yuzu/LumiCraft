@@ -10,7 +10,8 @@
 //! 直接平均非预乘 RGB 会让透明像素把颜色"白送"进边缘。
 
 use crate::curve::CurveOps;
-use crate::document::{CropRect, LinearGradient};
+use crate::document::{CropRect, Framing, LinearGradient};
+use crate::geometry::{Extent, FrameGeometry, Point};
 use crate::grid::PixelRegion;
 use crate::mix::ColorMixOps;
 use crate::neighborhood::{self, NeighborhoodOps};
@@ -89,18 +90,18 @@ struct SampleStage<'a> {
     mix: Option<&'a ColorMixOps>,
 }
 
-impl SampleStage<'_> {
+impl<'a> SampleStage<'a> {
     const NONE: Self = Self {
         point: None,
         curves: None,
         mix: None,
     };
 
-    fn from_plan(plan: &RenderPlan) -> Self {
+    fn from_plan(plan: &'a RenderPlan) -> Self {
         Self {
             point: PointOps::from_plan(plan),
-            curves: None,
-            mix: None,
+            curves: plan.curves_ops(),
+            mix: plan.mix_ops(),
         }
     }
 
@@ -155,13 +156,17 @@ fn scale_around(y: f32, rgb: &mut [f32; 3], gain: f32) {
 /// 配方，不可能一条路应用裁剪、另一条路忘了应用。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Composition {
+    /// 构图角：四分之一转与细转（C06）。中性时与 C05 的执行完全一致。
+    pub framing: Framing,
+    /// 成片裁框：**构图网格 G** 上的整数半开区间。
     pub crop: Option<CropRect>,
     pub gradient: Option<LinearGradient>,
 }
 
 impl Composition {
-    /// 无裁剪、无局部调整——C03 的既有语义。
+    /// 无构图角、无裁剪、无局部调整——C03 的既有语义。
     pub const NONE: Self = Self {
+        framing: Framing::NEUTRAL,
         crop: None,
         gradient: None,
     };
@@ -170,15 +175,27 @@ impl Composition {
     #[must_use]
     pub fn of(plan: &RenderPlan) -> Self {
         Self {
+            framing: plan.snapshot.framing,
             crop: plan.snapshot.crop,
             gradient: plan.snapshot.gradient,
         }
     }
 
-    /// 没有裁剪也没有渐变时不需要重新读像素。
+    /// 没有构图角、没有裁剪也没有渐变时不需要重新读像素。
     #[must_use]
     pub const fn is_identity(&self) -> bool {
-        self.crop.is_none() && self.gradient.is_none()
+        self.framing.is_neutral() && self.crop.is_none() && self.gradient.is_none()
+    }
+
+    /// 按源尺寸派生构图几何；缺裁框时按"看完整 G"处理（构图工具视图）。
+    fn geometry(&self, bounds: (u32, u32)) -> Result<FrameGeometry, ExecError> {
+        let source = Extent::new(bounds.0, bounds.1);
+        let geometry = if self.crop.is_some() {
+            FrameGeometry::new(source, self.framing, self.crop)
+        } else {
+            FrameGeometry::grid_of(source, self.framing)
+        };
+        geometry.map_err(|_| ExecError::Geometry)
     }
 }
 
@@ -192,6 +209,8 @@ pub enum ExecError {
     },
     /// 目标尺寸或像素数换算溢出。
     Overflow,
+    /// 快照里的构图角／裁框不能组成合法几何（执行期才发现的那一类）。
+    Geometry,
     /// 超出调用方给的像素预算。
     OverBudget { needed_pixels: u64, limit: u64 },
 }
@@ -208,6 +227,7 @@ impl core::fmt::Display for ExecError {
                 region.y + region.height
             ),
             Self::Overflow => write!(f, "geometry.dimension_overflow"),
+            Self::Geometry => write!(f, "geometry.invalid_composition"),
             Self::OverBudget {
                 needed_pixels,
                 limit,
@@ -286,93 +306,6 @@ pub fn execute_plan(
     )
 }
 
-/// 计划之外的逐像素步骤：曲线与颜色混合。
-///
-/// 两者都来自同一份确认文档，T06 起由计划携带；在计划承载之前用它在**一条**入口上传进来，
-/// 预览、100% 与分带导出因此不会各拼一条采样链。顺序固定（曲线在前、颜色混合在后），
-/// 由 [`SampleStage::apply_color`] 保证，构造方无从调换。
-#[derive(Clone, Copy, Default)]
-pub struct ColorSteps<'a> {
-    curves: Option<&'a CurveOps>,
-    mix: Option<&'a ColorMixOps>,
-}
-
-impl<'a> ColorSteps<'a> {
-    /// 只带曲线。
-    #[must_use]
-    pub const fn curves(curves: &'a CurveOps) -> Self {
-        Self {
-            curves: Some(curves),
-            mix: None,
-        }
-    }
-
-    /// 只带颜色混合。
-    #[must_use]
-    pub const fn mix(mix: &'a ColorMixOps) -> Self {
-        Self {
-            curves: None,
-            mix: Some(mix),
-        }
-    }
-
-    /// 追加曲线（已有时覆盖）。
-    #[must_use]
-    pub const fn with_curves(self, curves: &'a CurveOps) -> Self {
-        Self {
-            curves: Some(curves),
-            mix: self.mix,
-        }
-    }
-
-    /// 追加颜色混合（已有时覆盖）。
-    #[must_use]
-    pub const fn with_mix(self, mix: &'a ColorMixOps) -> Self {
-        Self {
-            curves: self.curves,
-            mix: Some(mix),
-        }
-    }
-}
-
-/// 带曲线与颜色混合步骤的执行：预览、100% 与导出共用这一条。
-///
-/// # Errors
-///
-/// 见 [`execute`]。
-pub fn execute_plan_with_steps(
-    plan: &RenderPlan,
-    steps: ColorSteps<'_>,
-    input: &WorkingImage,
-    max_pixels: u64,
-) -> Result<WorkingImage, ExecError> {
-    let mut stage = SampleStage::from_plan(plan);
-    stage.curves = steps.curves;
-    stage.mix = steps.mix;
-    execute_with(
-        input,
-        &Composition::of(plan),
-        &plan.target,
-        max_pixels,
-        stage,
-        plan.neighborhood_ops(),
-    )
-}
-
-/// 只带曲线步骤的执行：等价于 [`execute_plan_with_steps`] 传 [`ColorSteps::curves`]。
-///
-/// # Errors
-///
-/// 见 [`execute`]。
-pub fn execute_plan_with_curves(
-    plan: &RenderPlan,
-    curves: &CurveOps,
-    input: &WorkingImage,
-    max_pixels: u64,
-) -> Result<WorkingImage, ExecError> {
-    execute_plan_with_steps(plan, ColorSteps::curves(curves), input, max_pixels)
-}
-
 /// 分带交付 Full：返回裁后网格中从 `first_row` 起的 `rows` 行（含点算子与质感）。
 ///
 /// 导出用它逐带取片：不物化全幅浮点输出副本，每带只是源块处理后的行，
@@ -390,40 +323,6 @@ pub fn execute_full_band(
     execute_full_band_with(plan, SampleStage::from_plan(plan), input, first_row, rows)
 }
 
-/// 带曲线与颜色混合步骤的分带交付：与 [`execute_plan_with_steps`] 走同一条采样链。
-///
-/// # Errors
-///
-/// 行范围越出成片网格或执行失败。
-pub fn execute_full_band_with_steps(
-    plan: &RenderPlan,
-    steps: ColorSteps<'_>,
-    input: &WorkingImage,
-    first_row: u32,
-    rows: u32,
-) -> Result<WorkingImage, ExecError> {
-    let mut stage = SampleStage::from_plan(plan);
-    stage.curves = steps.curves;
-    stage.mix = steps.mix;
-    execute_full_band_with(plan, stage, input, first_row, rows)
-}
-
-/// 只带曲线步骤的分带交付：等价于 [`execute_full_band_with_steps`] 传
-/// [`ColorSteps::curves`]。
-///
-/// # Errors
-///
-/// 行范围越出成片网格或执行失败。
-pub fn execute_full_band_with_curves(
-    plan: &RenderPlan,
-    curves: &CurveOps,
-    input: &WorkingImage,
-    first_row: u32,
-    rows: u32,
-) -> Result<WorkingImage, ExecError> {
-    execute_full_band_with_steps(plan, ColorSteps::curves(curves), input, first_row, rows)
-}
-
 fn execute_full_band_with(
     plan: &RenderPlan,
     stage: SampleStage<'_>,
@@ -432,7 +331,8 @@ fn execute_full_band_with(
     rows: u32,
 ) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
-    let frame = composed_frame(plan.snapshot.crop, bounds)?;
+    // 成片网格随构图角变化：转 90° 后宽高互换，细转后按 G 的尺寸
+    let frame = Composition::of(plan).geometry(bounds)?.output();
     let outside = rows == 0
         || first_row >= frame.height
         || first_row
@@ -510,6 +410,10 @@ fn execute_with(
     detail: Option<NeighborhoodOps>,
 ) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
+    // 有构图角时走反投取样路径：S 上的算子先做完，再按 O 像素中心反查源点。
+    if !composition.framing.is_neutral() {
+        return execute_rotated(input, composition, target, max_pixels, stage, detail);
+    }
     // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
     let frame = composed_frame(composition.crop, bounds)?;
     // 无裁剪、无渐变、无校色且无质感时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
@@ -693,6 +597,372 @@ fn take_window(
     }
     WorkingImage::from_samples(region.width, region.height, stride, out)
         .map_err(|_| ExecError::Overflow)
+}
+
+/// 有构图角时的执行（设计 §D4）。
+///
+/// 三种目标走同一条反投取样器：先把 S 上的算子（点算子、质感、曲线、颜色混合、局部增益）
+/// 在一份**源足迹**上做完，再按 O 像素中心反查到 S 取样。
+/// - `Full`：内部按 4 MiB 行带切段，逐带取样后拼进成片缓冲，不物化整张旋转中间图；
+/// - `Region`：一片；
+/// - `Fit`：在 O 上做面积平均，每个 G 像素中心反投一次（先取样、后缩放）。
+fn execute_rotated(
+    input: &WorkingImage,
+    composition: &Composition,
+    target: &RenderTarget,
+    max_pixels: u64,
+    stage: SampleStage<'_>,
+    detail: Option<NeighborhoodOps>,
+) -> Result<WorkingImage, ExecError> {
+    let geometry = composition.geometry((input.width(), input.height()))?;
+    let output = geometry.output();
+    match target {
+        RenderTarget::Full => {
+            require_budget((output.width, output.height), max_pixels)?;
+            let stride = usize::try_from(u64::from(output.width) * SAMPLES_PER_PIXEL as u64)
+                .map_err(|_| ExecError::Overflow)?;
+            let mut data = vec![
+                0f32;
+                stride
+                    .checked_mul(usize::try_from(output.height).map_err(|_| ExecError::Overflow)?)
+                    .ok_or(ExecError::Overflow)?
+            ];
+            let band = rotated_band_rows(output.width);
+            let mut y = 0u32;
+            while y < output.height {
+                let rows = band.min(output.height - y);
+                let region = PixelRegion {
+                    x: 0,
+                    y,
+                    width: output.width,
+                    height: rows,
+                };
+                let banded = sample_rotated(
+                    input,
+                    &geometry,
+                    region,
+                    composition.gradient,
+                    stage,
+                    detail,
+                    max_pixels,
+                )?;
+                for row in 0..rows as usize {
+                    let from = row * banded.stride();
+                    let to = (y as usize + row) * stride;
+                    data[to..to + stride].copy_from_slice(&banded.as_slice()[from..from + stride]);
+                }
+                y += rows;
+            }
+            WorkingImage::from_samples(output.width, output.height, stride, data)
+                .map_err(|_| ExecError::Overflow)
+        }
+        RenderTarget::Region(region) => {
+            validate_region(*region, (output.width, output.height))?;
+            require_budget((region.width, region.height), max_pixels)?;
+            sample_rotated(
+                input,
+                &geometry,
+                *region,
+                composition.gradient,
+                stage,
+                detail,
+                max_pixels,
+            )
+        }
+        RenderTarget::Fit { width, height } => {
+            let out = fit_extent((output.width, output.height), *width, *height);
+            require_budget(out, max_pixels)?;
+            if out == (output.width, output.height) {
+                return sample_rotated(
+                    input,
+                    &geometry,
+                    PixelRegion {
+                        x: 0,
+                        y: 0,
+                        width: output.width,
+                        height: output.height,
+                    },
+                    composition.gradient,
+                    stage,
+                    detail,
+                    max_pixels,
+                );
+            }
+            fit_rotated(
+                input,
+                &geometry,
+                out,
+                composition.gradient,
+                stage,
+                detail,
+                max_pixels,
+            )
+        }
+    }
+}
+
+/// 旋转路径的行带高度：每带成片样本不超过 4 MiB。
+fn rotated_band_rows(width: u32) -> u32 {
+    let row_bytes = u64::from(width)
+        .saturating_mul(SAMPLES_PER_PIXEL as u64 * 4)
+        .max(1);
+    let rows = (FIT_BAND_BUDGET_BYTES / row_bytes).clamp(1, 1024);
+    u32::try_from(rows).unwrap_or(1)
+}
+
+/// 把 S 上的一块区域跑完整条逐像素链，得到一块与 `region` 同尺寸的工作值。
+///
+/// 曲线与颜色混合由调用方放进 [`SampleStage`]；质感走源块路径（内部带 halo），
+/// 没有质感时走逐行路径——两条路都只处理这一块，不会波及足迹之外。
+fn processed_region(
+    input: &WorkingImage,
+    region: PixelRegion,
+    gradient: Option<LinearGradient>,
+    stage: SampleStage<'_>,
+    detail: Option<NeighborhoodOps>,
+) -> Result<WorkingImage, ExecError> {
+    match detail {
+        Some(detail) => take_window_detail(input, region, gradient, stage, detail),
+        None => take_window(input, region, gradient, stage),
+    }
+}
+
+/// 反投取样的主函数：`region` 在 O 上，取样点落在 S 的源足迹里。
+fn sample_rotated(
+    input: &WorkingImage,
+    geometry: &FrameGeometry,
+    region: PixelRegion,
+    gradient: Option<LinearGradient>,
+    stage: SampleStage<'_>,
+    detail: Option<NeighborhoodOps>,
+    max_pixels: u64,
+) -> Result<WorkingImage, ExecError> {
+    let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
+        .map_err(|_| ExecError::Overflow)?;
+    let len = stride
+        .checked_mul(usize::try_from(region.height).map_err(|_| ExecError::Overflow)?)
+        .ok_or(ExecError::Overflow)?;
+    let mut out = vec![0f32; len];
+    let grid_region = geometry.output_region_to_grid(region);
+    let source = (input.width(), input.height());
+    if let Some(footprint) = geometry.source_footprint(grid_region) {
+        require_budget((footprint.width, footprint.height), max_pixels)?;
+        let processed = processed_region(input, footprint, gradient, stage, detail)?;
+        // 纯 90° 转用整数重排：一次 tap，不做插值
+        let quarter_only = geometry.framing().angle_tenths == 0;
+        for row in 0..region.height as usize {
+            for col in 0..region.width as usize {
+                let oy = region.y + u32::try_from(row).map_err(|_| ExecError::Overflow)?;
+                let ox = region.x + u32::try_from(col).map_err(|_| ExecError::Overflow)?;
+                let point = geometry.output_pixel_center_to_source(ox, oy);
+                let px = if quarter_only {
+                    quarter_turn_sample(&processed, footprint, source, point)
+                } else {
+                    bilinear_sample(&processed, footprint, source, point)
+                };
+                let dst = row * stride + col * SAMPLES_PER_PIXEL;
+                out[dst..dst + SAMPLES_PER_PIXEL].copy_from_slice(&px);
+            }
+        }
+    }
+    WorkingImage::from_samples(region.width, region.height, stride, out)
+        .map_err(|_| ExecError::Overflow)
+}
+
+/// 点是否落在源网格内（连续坐标，含边界）。域外点不得混入颜色。
+fn inside_source(point: Point, source: (u32, u32)) -> bool {
+    const EPS: f64 = 1e-9;
+    point.x >= -EPS
+        && point.y >= -EPS
+        && point.x <= f64::from(source.0) + EPS
+        && point.y <= f64::from(source.1) + EPS
+}
+
+/// 纯四分之一转：反投点正好落在源像素中心，直接取那一个像素。
+fn quarter_turn_sample(
+    processed: &WorkingImage,
+    footprint: PixelRegion,
+    source: (u32, u32),
+    point: Point,
+) -> [f32; SAMPLES_PER_PIXEL] {
+    if !inside_source(point, source) {
+        return [0.0; SAMPLES_PER_PIXEL];
+    }
+    let x = point.x.floor().max(0.0);
+    let y = point.y.floor().max(0.0);
+    let local_x = x - f64::from(footprint.x);
+    let local_y = y - f64::from(footprint.y);
+    let lx = local_x.clamp(0.0, f64::from(footprint.width) - 1.0);
+    let ly = local_y.clamp(0.0, f64::from(footprint.height) - 1.0);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "两个分量都已夹进足迹的整数范围"
+    )]
+    let (lx, ly) = (lx as u32, ly as u32);
+    processed.pixel(lx, ly).unwrap_or([0.0; SAMPLES_PER_PIXEL])
+}
+
+/// 工作域预乘 alpha 的双线性取样。
+///
+/// 先判反投点是否在源域内：域外返回全透明，不把域外颜色混进来；域内点把 tap 钳到足迹边缘，
+/// 因此贴边像素做的是边缘延伸，不做越界读取。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_arithmetic,
+    reason = "取样：中间量用 f64，落回 f32 时值域由工作图约定限制"
+)]
+fn bilinear_sample(
+    processed: &WorkingImage,
+    footprint: PixelRegion,
+    source: (u32, u32),
+    point: Point,
+) -> [f32; SAMPLES_PER_PIXEL] {
+    if !inside_source(point, source) {
+        return [0.0; SAMPLES_PER_PIXEL];
+    }
+    let max_x = f64::from(footprint.width.saturating_sub(1));
+    let max_y = f64::from(footprint.height.saturating_sub(1));
+    let local_x = (point.x - f64::from(footprint.x) - 0.5).clamp(0.0, max_x);
+    let local_y = (point.y - f64::from(footprint.y) - 0.5).clamp(0.0, max_y);
+    let x0 = local_x.floor();
+    let y0 = local_y.floor();
+    let tx = local_x - x0;
+    let ty = local_y - y0;
+    let x0 = x0 as u32;
+    let y0 = y0 as u32;
+    let x1 = (x0 + 1).min(footprint.width.saturating_sub(1));
+    let y1 = (y0 + 1).min(footprint.height.saturating_sub(1));
+    let mut acc = [0f64; SAMPLES_PER_PIXEL];
+    for (y, wy) in [(y0, 1.0 - ty), (y1, ty)] {
+        for (x, wx) in [(x0, 1.0 - tx), (x1, tx)] {
+            let weight = wx * wy;
+            if weight == 0.0 {
+                continue;
+            }
+            let px = processed.pixel(x, y).unwrap_or([0.0; SAMPLES_PER_PIXEL]);
+            let alpha = f64::from(px[3]);
+            for channel in 0..SAMPLES_PER_PIXEL {
+                acc[channel] += f64::from(px[channel]) * alpha * weight;
+            }
+        }
+    }
+    if acc[3] <= 0.0 {
+        return [0.0; SAMPLES_PER_PIXEL];
+    }
+    let alpha = acc[3];
+    [
+        (acc[0] / alpha) as f32,
+        (acc[1] / alpha) as f32,
+        (acc[2] / alpha) as f32,
+        alpha as f32,
+    ]
+}
+
+/// Fit + 构图角：在 O 上做面积平均，每个 G 像素中心反投一次源点。
+///
+/// 与 C05 的 `scale_window` 同一套行带与权重口径，只是取像素这一步换成了旋转取样；
+/// 渐变已在源像素上生效，这里不再乘增益。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_arithmetic,
+    reason = "像素累加：中间量用 f64，落回 f32 时值域已由工作图约定限制"
+)]
+fn fit_rotated(
+    input: &WorkingImage,
+    geometry: &FrameGeometry,
+    out: (u32, u32),
+    gradient: Option<LinearGradient>,
+    stage: SampleStage<'_>,
+    detail: Option<NeighborhoodOps>,
+    max_pixels: u64,
+) -> Result<WorkingImage, ExecError> {
+    let (ow, oh) = out;
+    let output = geometry.output();
+    let stride = usize::try_from(u64::from(ow) * SAMPLES_PER_PIXEL as u64)
+        .map_err(|_| ExecError::Overflow)?;
+    let mut data = vec![
+        0f32;
+        stride
+            .checked_mul(usize::try_from(oh).map_err(|_| ExecError::Overflow)?)
+            .ok_or(ExecError::Overflow)?
+    ];
+    let col_spans = spans(output.width, ow);
+    let mut col_of: Vec<(u32, f64)> = vec![(0, 0.0); output.width as usize];
+    for (ox, span) in col_spans.iter().enumerate() {
+        for (sx, weight) in weights(span) {
+            col_of[sx] = (ox as u32, weight);
+        }
+    }
+    let origin = geometry.output_to_grid(Point::new(0.0, 0.0));
+    let origin_x = origin.x as u32;
+    let origin_y = origin.y as u32;
+    let source = (input.width(), input.height());
+    let quarter_only = geometry.framing().angle_tenths == 0;
+    let band = fit_band_rows(ow, oh)?;
+    let mut start = 0u32;
+    while start < oh {
+        let end = (start + band).min(oh);
+        let band_len = (end - start) as usize;
+        let mut row_spans = Vec::with_capacity(band_len);
+        for oy in start..end {
+            row_spans.push(span_at(output.height, oh, oy));
+        }
+        let src_lo = row_spans.first().map_or(0, |span| span.lo);
+        let src_hi = row_spans.last().map_or(0, |span| span.hi);
+        let mut row_of = vec![(0usize, 0f64); src_hi - src_lo];
+        for (band_row, span) in row_spans.iter().enumerate() {
+            for (sy, weight) in weights(span) {
+                row_of[sy - src_lo] = (band_row, weight);
+            }
+        }
+        let grid_region = PixelRegion {
+            x: origin_x,
+            y: origin_y + u32::try_from(src_lo).map_err(|_| ExecError::Overflow)?,
+            width: output.width,
+            height: u32::try_from(src_hi - src_lo).map_err(|_| ExecError::Overflow)?,
+        };
+        let footprint = geometry.source_footprint(grid_region);
+        let processed = match footprint {
+            Some(footprint) => {
+                require_budget((footprint.width, footprint.height), max_pixels)?;
+                Some(processed_region(input, footprint, gradient, stage, detail)?)
+            }
+            None => None,
+        };
+        let mut acc = vec![[0f64; 4]; band_len * ow as usize];
+        for gx in 0..output.width {
+            let (ox, wx) = col_of[gx as usize];
+            for gy in src_lo..src_hi {
+                let (band_row, wy) = row_of[gy - src_lo];
+                let point =
+                    geometry.grid_pixel_center_to_source(gx + origin_x, gy as u32 + origin_y);
+                let px = match (&processed, footprint) {
+                    (Some(processed), Some(footprint)) if quarter_only => {
+                        quarter_turn_sample(processed, footprint, source, point)
+                    }
+                    (Some(processed), Some(footprint)) => {
+                        bilinear_sample(processed, footprint, source, point)
+                    }
+                    _ => [0.0; SAMPLES_PER_PIXEL],
+                };
+                let weight = wx * wy;
+                let alpha = f64::from(px[3]);
+                let cell = &mut acc[band_row * ow as usize + ox as usize];
+                for channel in 0..3 {
+                    cell[channel] += f64::from(px[channel]) * alpha * weight;
+                }
+                cell[3] += alpha * weight;
+            }
+        }
+        write_band_output(&acc, start, end, ow as usize, &mut data, stride);
+        start = end;
+    }
+    WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
 }
 
 /// Fit 行带预算：累加面与权重暂存合计 ≤4 MiB（设计 §4）。
@@ -1499,6 +1769,7 @@ mod tests {
             height: 4,
         };
         let composition = Composition {
+            framing: Framing::NEUTRAL,
             crop: Some(crop),
             gradient: None,
         };
@@ -1547,6 +1818,7 @@ mod tests {
     fn crop_outside_the_working_image_is_refused() {
         let src = asymmetric(8, 6);
         let composition = Composition {
+            framing: Framing::NEUTRAL,
             crop: Some(CropRect {
                 x: 6,
                 y: 0,
@@ -1572,6 +1844,7 @@ mod tests {
         }
         let g = grad(2.0, 0.0, 6.0, 0.0, 1.5);
         let composition = Composition {
+            framing: Framing::NEUTRAL,
             crop: None,
             gradient: Some(g),
         };
@@ -1596,6 +1869,7 @@ mod tests {
         let src = asymmetric(12, 3);
         let g = grad(0.0, 0.0, 12.0, 0.0, 1.0);
         let small = Composition {
+            framing: Framing::NEUTRAL,
             crop: Some(CropRect {
                 x: 4,
                 y: 0,
@@ -1605,6 +1879,7 @@ mod tests {
             gradient: Some(g),
         };
         let big = Composition {
+            framing: Framing::NEUTRAL,
             crop: Some(CropRect {
                 x: 2,
                 y: 0,
@@ -1630,6 +1905,7 @@ mod tests {
         // 60×40 裁到 30×20，再适窗 10×10：只缩不放，且缩放的是裁后网格
         let src = asymmetric(60, 40);
         let composition = Composition {
+            framing: Framing::NEUTRAL,
             crop: Some(CropRect {
                 x: 10,
                 y: 5,
@@ -1656,6 +1932,7 @@ mod tests {
         let small_frame = execute_composed(
             &src,
             &Composition {
+                framing: Framing::NEUTRAL,
                 crop: Some(CropRect {
                     x: 10,
                     y: 5,
@@ -1691,6 +1968,7 @@ mod tests {
         let out = execute_composed(
             &src,
             &Composition {
+                framing: Framing::NEUTRAL,
                 crop: None,
                 gradient: Some(g),
             },
@@ -1741,6 +2019,7 @@ mod tests {
     fn budget_is_checked_against_the_cropped_extent() {
         let src = asymmetric(40, 40);
         let composition = Composition {
+            framing: Framing::NEUTRAL,
             crop: Some(CropRect {
                 x: 0,
                 y: 0,
@@ -1783,6 +2062,9 @@ mod tests {
             params,
             crop: None,
             gradient: None,
+            framing: Framing::NEUTRAL,
+            curves: Curves::default(),
+            color_mix: ColorMix::default(),
             versions: ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),
@@ -1908,6 +2190,7 @@ mod tests {
         let out = execute_composed(
             &src,
             &Composition {
+                framing: Framing::NEUTRAL,
                 crop: None,
                 gradient: Some(gradient),
             },
@@ -2019,6 +2302,9 @@ mod tests {
             params,
             crop: None,
             gradient: None,
+            framing: Framing::NEUTRAL,
+            curves: Curves::default(),
+            color_mix: ColorMix::default(),
             versions: ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),
@@ -2173,10 +2459,10 @@ mod tests {
         }
     }
 
-    fn rgb_curves(points: &[(u16, u16)]) -> CurveOps {
+    fn rgb_curves(points: &[(u16, u16)]) -> Curves {
         let mut curves = Curves::default();
         curves.set(CurveChannel::Rgb, Some(tone_curve(points)));
-        crate::CurveOps::from_curves(&curves).expect("非单位线必然建出算子")
+        curves
     }
 
     /// 与夹具同一条三点曲线的独立参考：段内线性 + 端点偏移延伸。
@@ -2207,9 +2493,9 @@ mod tests {
         let mut snapshot = wb_snapshot(0.0, 0.4, -0.2);
         let gradient = grad(0.0, 0.0, 3.0, 0.0, 1.0);
         snapshot.gradient = Some(gradient);
+        snapshot.curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
         let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
-        let curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
-        let out = execute_plan_with_curves(&plan, &curves, &src, ALL).unwrap();
+        let out = execute_plan(&plan, &src, ALL).unwrap();
         let wb = crate::ordinary_white_balance_gains(0.4, -0.2);
         for y in 0..src.height() {
             for x in 0..src.width() {
@@ -2233,13 +2519,12 @@ mod tests {
     #[test]
     fn full_bands_apply_the_same_curves_as_the_full_target() {
         let src = asymmetric(5, 4);
-        let snapshot = wb_snapshot(0.0, 0.15, 0.1);
+        let mut snapshot = wb_snapshot(0.0, 0.15, 0.1);
+        snapshot.curves = rgb_curves(&[(0, 0), (1024, 700), (CURVE_TICKS, CURVE_TICKS)]);
         let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
-        let curves = rgb_curves(&[(0, 0), (1024, 700), (CURVE_TICKS, CURVE_TICKS)]);
-        let full = execute_plan_with_curves(&plan, &curves, &src, ALL).unwrap();
+        let full = execute_plan(&plan, &src, ALL).unwrap();
         for (first_row, rows) in [(0u32, 2u32), (2, 2)] {
-            let band =
-                execute_full_band_with_curves(&plan, &curves, &src, first_row, rows).unwrap();
+            let band = execute_full_band(&plan, &src, first_row, rows).unwrap();
             assert_eq!((band.width(), band.height()), (5, rows));
             for y in 0..rows {
                 for x in 0..5 {
@@ -2257,7 +2542,8 @@ mod tests {
     fn fit_averages_after_the_curve_not_before_it() {
         // 均匀场缩放：曲线是逐源像素的，缩放只在曲线之后做面积平均
         let src = solid(4, 4, [0.25, 0.25, 0.25, 0.6]);
-        let snapshot = wb_snapshot(0.0, 0.0, 0.0);
+        let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+        snapshot.curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
         let plan = RenderPlan::compile(
             &snapshot,
             RenderTarget::Fit {
@@ -2266,8 +2552,7 @@ mod tests {
             },
         )
         .unwrap();
-        let curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
-        let out = execute_plan_with_curves(&plan, &curves, &src, ALL).unwrap();
+        let out = execute_plan(&plan, &src, ALL).unwrap();
         assert_eq!((out.width(), out.height()), (2, 2));
         let expected = srgb_decode(expected_midtone_code(srgb_encode(0.25)));
         for y in 0..2 {
@@ -2291,7 +2576,7 @@ mod tests {
 
     use crate::document::{BandAdjust, ColorMix, HueBand};
 
-    fn blue_mix(hue_shift: i16, saturation: i16, lightness: i16) -> crate::ColorMixOps {
+    fn blue_mix(hue_shift: i16, saturation: i16, lightness: i16) -> ColorMix {
         let mut mix = ColorMix::default();
         mix.set(
             HueBand::Blue,
@@ -2301,7 +2586,12 @@ mod tests {
                 lightness,
             },
         );
-        crate::ColorMixOps::from_mix(&mix).expect("非中性必然建出算子")
+        mix
+    }
+
+    /// 测试里要拿算子做逐像素参考时，从同一份文档切片建出来。
+    fn ops_of(mix: &ColorMix) -> crate::ColorMixOps {
+        crate::ColorMixOps::from_mix(mix).expect("非中性必然建出算子")
     }
 
     #[test]
@@ -2312,11 +2602,13 @@ mod tests {
         let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
         let gradient = grad(0.0, 0.0, 2.0, 0.0, 1.0);
         snapshot.gradient = Some(gradient);
-        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
-        let curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
+        snapshot.curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
         let mix = blue_mix(20, 40, -10);
-        let steps = ColorSteps::curves(&curves).with_mix(&mix);
-        let out = execute_plan_with_steps(&plan, steps, &src, ALL).unwrap();
+        snapshot.color_mix = mix;
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let curves = crate::CurveOps::from_curves(&snapshot.curves).expect("非中性");
+        let mix = ops_of(&mix);
+        let out = execute_plan(&plan, &src, ALL).unwrap();
 
         for y in 0..2 {
             for x in 0..2 {
@@ -2355,14 +2647,13 @@ mod tests {
     #[test]
     fn full_bands_apply_the_same_mix_as_the_full_target() {
         let src = asymmetric(5, 4);
-        let snapshot = wb_snapshot(0.0, 0.15, 0.1);
+        let mut snapshot = wb_snapshot(0.0, 0.15, 0.1);
+        snapshot.curves = rgb_curves(&[(0, 0), (1024, 700), (CURVE_TICKS, CURVE_TICKS)]);
+        snapshot.color_mix = blue_mix(-15, 25, 10);
         let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
-        let curves = rgb_curves(&[(0, 0), (1024, 700), (CURVE_TICKS, CURVE_TICKS)]);
-        let mix = blue_mix(-15, 25, 10);
-        let steps = ColorSteps::curves(&curves).with_mix(&mix);
-        let full = execute_plan_with_steps(&plan, steps, &src, ALL).unwrap();
+        let full = execute_plan(&plan, &src, ALL).unwrap();
         for (first_row, rows) in [(0u32, 2u32), (2, 2)] {
-            let band = execute_full_band_with_steps(&plan, steps, &src, first_row, rows).unwrap();
+            let band = execute_full_band(&plan, &src, first_row, rows).unwrap();
             assert_eq!((band.width(), band.height()), (5, rows));
             for y in 0..rows {
                 for x in 0..5 {
@@ -2382,9 +2673,15 @@ mod tests {
         let src = asymmetric(4, 3);
         let snapshot = wb_snapshot(0.0, 0.2, -0.1);
         let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
-        let baseline = execute_plan(&plan, &src, ALL).unwrap();
-        let out = execute_plan_with_steps(&plan, ColorSteps::default(), &src, ALL).unwrap();
-        assert_eq!(baseline.as_slice(), out.as_slice(), "全零不得改动任何像素");
+        // 曲线／混合全中性时计划不携带算子，执行侧走旁路
+        assert!(plan.curves_ops().is_none() && plan.mix_ops().is_none());
+        // 与"同一快照、不新增任何步骤"的基线逐位相同
+        let baseline = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        assert_eq!(
+            execute_plan(&plan, &src, ALL).unwrap().as_slice(),
+            execute_plan(&baseline, &src, ALL).unwrap().as_slice(),
+            "全零不得改动任何像素"
+        );
         // 只把蓝色域置零、其它色域保持中性时，算子是 None，同样原样返回
         assert!(crate::ColorMixOps::from_mix(&ColorMix::default()).is_none());
     }
@@ -2397,7 +2694,8 @@ mod tests {
         src.set_pixel(1, 0, [0.90, 0.30, 0.10, 0.6]);
         src.set_pixel(0, 1, [0.10, 0.25, 0.80, 0.6]);
         src.set_pixel(1, 1, [0.90, 0.30, 0.10, 0.6]);
-        let snapshot = wb_snapshot(0.0, 0.0, 0.0);
+        let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+        snapshot.color_mix = blue_mix(0, 80, 0);
         let plan = RenderPlan::compile(
             &snapshot,
             RenderTarget::Fit {
@@ -2406,8 +2704,8 @@ mod tests {
             },
         )
         .unwrap();
-        let mix = blue_mix(0, 80, 0);
-        let out = execute_plan_with_steps(&plan, ColorSteps::mix(&mix), &src, ALL).unwrap();
+        let mix = ops_of(&snapshot.color_mix);
+        let out = execute_plan(&plan, &src, ALL).unwrap();
         assert_eq!((out.width(), out.height()), (1, 1));
 
         let mixed_pixel = |c: [f32; 3]| {
@@ -2433,5 +2731,264 @@ mod tests {
         let wrong = mixed_pixel(average);
         let gap: f32 = (0..3).map(|i| (wrong[i] - got[i]).abs()).sum();
         assert!(gap > 1e-3, "两种次序必须可分：{gap}");
+    }
+
+    // ---- C06 T06：构图取样 ----
+
+    use crate::geometry::fit_crop;
+
+    /// 整个 G 的整数框，作为裁框求解的候选。
+    fn full_grid(geometry: &crate::FrameGeometry) -> CropRect {
+        let grid = geometry.grid();
+        CropRect::full(grid.width, grid.height)
+    }
+
+    fn framed(framing: Framing, crop: Option<CropRect>) -> crate::ImagingSnapshot {
+        let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+        snapshot.framing = framing;
+        snapshot.crop = crop;
+        snapshot
+    }
+
+    /// 每像素三通道都唯一的合成图：任何错位／插值都会在数值上暴露。
+    fn ramp(w: u32, h: u32) -> WorkingImage {
+        let mut img = WorkingImage::zeros(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let v = f32::from(u16::try_from(y * w + x).unwrap());
+                img.set_pixel(
+                    x,
+                    y,
+                    [v / 100.0, (v + 30.0) / 100.0, (v + 60.0) / 100.0, 1.0],
+                );
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn quarter_turn_reorders_pixels_without_resampling() {
+        let src = ramp(3, 2);
+        let plan = RenderPlan::compile(
+            &framed(
+                Framing {
+                    quarter_turns: 1,
+                    angle_tenths: 0,
+                },
+                None,
+            ),
+            RenderTarget::Full,
+        )
+        .unwrap();
+        let out = execute_plan(&plan, &src, ALL).unwrap();
+        assert_eq!((out.width(), out.height()), (2, 3), "转 90° 后宽高互换");
+        let geometry = plan.geometry(Extent::new(3, 2)).unwrap();
+        for oy in 0..3 {
+            for ox in 0..2 {
+                let p = geometry.output_pixel_center_to_source(ox, oy);
+                let (sx, sy) = (p.x.floor() as u32, p.y.floor() as u32);
+                assert_eq!(
+                    px(&out, ox, oy),
+                    px(&src, sx, sy),
+                    "({ox},{oy}) 必须逐位取原像素"
+                );
+            }
+        }
+        // 确认不是恒等：左上角换到了源图的左下角
+        assert_ne!(px(&out, 0, 0), px(&src, 0, 0));
+        assert_eq!(px(&out, 0, 0), px(&src, 0, 1));
+    }
+
+    #[test]
+    fn rotated_region_and_full_agree_band_by_band() {
+        let src = ramp(6, 5);
+        let framing = Framing {
+            quarter_turns: 1,
+            angle_tenths: 125,
+        };
+        let viewer = crate::FrameGeometry::grid_of(Extent::new(6, 5), framing).unwrap();
+        let crop = fit_crop(&viewer, full_grid(&viewer), None);
+        let plan = RenderPlan::compile(&framed(framing, crop), RenderTarget::Full).unwrap();
+        let full = execute_plan(&plan, &src, ALL).unwrap();
+        let output = plan.output_extent(Extent::new(6, 5)).unwrap();
+        assert_eq!((full.width(), full.height()), output.as_tuple());
+        for (first_row, rows) in [(0u32, 2u32), (2, output.height - 2)] {
+            let band = execute_full_band(&plan, &src, first_row, rows).unwrap();
+            for y in 0..rows {
+                for x in 0..output.width {
+                    assert_eq!(
+                        px(&band, x, y),
+                        px(&full, x, first_row + y),
+                        "分带 ({x},{y}) 必须与全幅逐位相同"
+                    );
+                }
+            }
+        }
+        // Region 也走同一条取样器
+        let region = execute_plan(
+            &RenderPlan::compile(
+                &framed(framing, crop),
+                RenderTarget::Region(crate::PixelRegion {
+                    x: 0,
+                    y: 1,
+                    width: output.width,
+                    height: 2,
+                }),
+            )
+            .unwrap(),
+            &src,
+            ALL,
+        )
+        .unwrap();
+        for y in 0..2 {
+            for x in 0..output.width {
+                assert_eq!(px(&region, x, y), px(&full, x, y + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn fine_rotation_keeps_the_centre_and_leaves_the_corners_transparent() {
+        // 均匀场：转动不该改颜色；源四边形之外的角落必须是透明，不能有黑边或底噪
+        let src = solid(8, 8, [0.4, 0.5, 0.6, 1.0]);
+        let framing = Framing {
+            quarter_turns: 0,
+            angle_tenths: 300,
+        };
+        // 查看完整 G（裁框缺省）：G 的四个角落必然落在有效源四边形之外
+        let plan = RenderPlan::compile(&framed(framing, None), RenderTarget::Full).unwrap();
+        let out = execute_plan(&plan, &src, ALL).unwrap();
+        let centre = px(&out, out.width() / 2, out.height() / 2);
+        for channel in 0..3 {
+            assert!((centre[channel] - [0.4, 0.5, 0.6][channel]).abs() <= 1e-5);
+        }
+        assert!((centre[3] - 1.0).abs() <= 1e-6);
+        // 裁框四角贴着源四边形：不算透明；但 G 的角落（未裁时）一定在域外
+        let corner = px(&out, 0, 0);
+        assert!(corner[3] <= 1e-6, "细转后在域外取样必须得到透明");
+        assert_eq!(corner, [0.0, 0.0, 0.0, 0.0], "域外不得带出底色");
+    }
+
+    #[test]
+    fn gradient_still_follows_source_coordinates_after_rotation() {
+        let src = ramp(4, 4);
+        let mut snapshot = framed(
+            Framing {
+                quarter_turns: 3,
+                angle_tenths: 0,
+            },
+            None,
+        );
+        let gradient = grad(0.0, 0.0, 4.0, 0.0, 1.0);
+        snapshot.gradient = Some(gradient);
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let out = execute_plan(&plan, &src, ALL).unwrap();
+        let geometry = plan.geometry(Extent::new(4, 4)).unwrap();
+        for oy in 0..4 {
+            for ox in 0..4 {
+                let p = geometry.output_pixel_center_to_source(ox, oy);
+                let (sx, sy) = (p.x.floor() as u32, p.y.floor() as u32);
+                let before = px(&src, sx, sy);
+                let gain = expected_gain(&gradient, sx, sy);
+                let after = px(&out, ox, oy);
+                for channel in 0..3 {
+                    assert!(
+                        (after[channel] - before[channel] * gain).abs() <= 1e-6,
+                        "({ox},{oy})[c{channel}] 渐变的权重必须仍按源坐标算"
+                    );
+                }
+                assert_eq!(after[3], before[3], "旋转与渐变都不改 alpha");
+            }
+        }
+    }
+
+    #[test]
+    fn fit_of_a_rotated_frame_does_not_darken_the_edges() {
+        // 均匀场的面积平均必须还是同一个颜色：取样窗若把域外算进来，边缘会变暗／发黑
+        let src = solid(8, 8, [0.30, 0.45, 0.70, 1.0]);
+        let framing = Framing {
+            quarter_turns: 1,
+            angle_tenths: 80,
+        };
+        let viewer = crate::FrameGeometry::grid_of(Extent::new(8, 8), framing).unwrap();
+        let crop = Some(fit_crop(&viewer, full_grid(&viewer), None).expect("内接框可解"));
+        let plan = RenderPlan::compile(
+            &framed(framing, crop),
+            RenderTarget::Fit {
+                width: 4,
+                height: 3,
+            },
+        )
+        .unwrap();
+        let out = execute_plan(&plan, &src, ALL).unwrap();
+        // 只缩不放且保比例：方形裁框放进 4×3 的框里只能得到 3×3
+        assert_eq!((out.width(), out.height()), (3, 3));
+        for y in 0..3 {
+            for x in 0..3 {
+                let got = px(&out, x, y);
+                for channel in 0..3 {
+                    assert!(
+                        (got[channel] - [0.30, 0.45, 0.70][channel]).abs() <= 1e-4,
+                        "({x},{y})[c{channel}] {} 被边缘拉低了",
+                        got[channel]
+                    );
+                }
+                assert!((got[3] - 1.0).abs() <= 1e-4, "裁框内应全不透明");
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_carries_transparency_instead_of_inventing_colour() {
+        // 源里一半透明：旋转后那块区域仍是 alpha 0，且不带出颜色
+        let mut src = WorkingImage::zeros(6, 6).unwrap();
+        for y in 0..6 {
+            for x in 0..6 {
+                let alpha = if x < 3 { 0.0 } else { 1.0 };
+                src.set_pixel(x, y, [0.8, 0.2, 0.1, alpha]);
+            }
+        }
+        let framing = Framing {
+            quarter_turns: 0,
+            angle_tenths: -200,
+        };
+        let viewer = crate::FrameGeometry::grid_of(Extent::new(6, 6), framing).unwrap();
+        let crop = Some(fit_crop(&viewer, full_grid(&viewer), None).unwrap());
+        let plan = RenderPlan::compile(&framed(framing, crop), RenderTarget::Full).unwrap();
+        let out = execute_plan(&plan, &src, ALL).unwrap();
+        let geometry = plan.geometry(Extent::new(6, 6)).unwrap();
+        let mut saw_transparent = false;
+        for oy in 0..out.height() {
+            for ox in 0..out.width() {
+                let p = geometry.output_pixel_center_to_source(ox, oy);
+                if p.x < 2.0 || p.x > 4.0 {
+                    continue;
+                }
+                let got = px(&out, ox, oy);
+                if p.x < 2.5 {
+                    assert!(got[3] <= 1e-6, "透明区不得被其它像素填出 alpha");
+                    saw_transparent = true;
+                } else if p.x > 3.5 {
+                    assert!((got[3] - 1.0).abs() <= 1e-6, "不透明区 alpha 必须保持 1");
+                    assert!((got[0] - 0.8).abs() <= 1e-5, "不透明区仍是原来的红");
+                    assert!((got[1] - 0.2).abs() <= 1e-5);
+                }
+            }
+        }
+        assert!(saw_transparent, "透明区必须真的出现在结果里");
+    }
+
+    #[test]
+    fn rotated_output_still_respects_the_pixel_budget() {
+        let src = ramp(4, 4);
+        let framing = Framing {
+            quarter_turns: 1,
+            angle_tenths: 0,
+        };
+        let plan = RenderPlan::compile(&framed(framing, None), RenderTarget::Full).unwrap();
+        assert!(matches!(
+            execute_plan(&plan, &src, 4),
+            Err(ExecError::OverBudget { .. })
+        ));
     }
 }

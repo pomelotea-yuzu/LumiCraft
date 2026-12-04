@@ -1143,7 +1143,7 @@ impl EditorService {
             return Err(ServiceError::Stale("plan"));
         }
         let working = self.working_for(&task.source, &verified, &plan)?;
-        let (width, height) = Self::frame_size(&plan, &working.image);
+        let (width, height) = Self::frame_size(&plan, &working.image)?;
         let _output = self.trace.timed(
             "output",
             TraceContext::source(task.source.log_label()).with_task(task.id),
@@ -1193,12 +1193,16 @@ impl EditorService {
         })
     }
 
-    /// 成片网格尺寸：有裁剪时等于裁后尺寸。
-    fn frame_size(plan: &RenderPlan, working: &lumicraft_core::WorkingImage) -> (u32, u32) {
-        match plan.snapshot.crop {
-            Some(crop) => (crop.width, crop.height),
-            None => (working.width(), working.height()),
-        }
+    /// 成片网格尺寸：随构图角变化（转 90° 后宽高互换，细转后按 G 的裁框）。
+    ///
+    /// 几何不合法时**报错而不是退回源尺寸**：退回会把错误构图静默写成一张猜出来的图。
+    fn frame_size(
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+    ) -> Result<(u32, u32), ServiceError> {
+        let source = lumicraft_core::Extent::new(working.width(), working.height());
+        let extent = plan.output_extent(source)?;
+        Ok((extent.width, extent.height))
     }
 
     /// 生产 Full 的行带高度：每带不超过 4 MiB 的 `RGBAf32` 行。
@@ -1209,7 +1213,13 @@ impl EditorService {
     }
 
     /// 成片网格是否全不透明：PNG 用它预判 RGB／RGBA 颜色类型。
+    ///
+    /// 有构图角时一律按 RGBA 写出：旧的源网格轴对齐扫描不能证明 G 的区域完全不透明
+    /// （细转的角落可能落在源四边形之外），零旋转才保留扫描与 RGB 快路（设计 §D4）。
     fn frame_is_opaque(plan: &RenderPlan, working: &lumicraft_core::WorkingImage) -> bool {
+        if !plan.snapshot.framing.is_neutral() {
+            return false;
+        }
         let (x0, y0, width, height) = match plan.snapshot.crop {
             Some(crop) => (crop.x, crop.y, crop.width, crop.height),
             None => (0, 0, working.width(), working.height()),
@@ -1979,6 +1989,108 @@ mod tests {
         let frame = service.execute_preview(&task).unwrap();
         let _ = service.complete_preview(task.token, Ok(frame.clone()));
         frame
+    }
+
+    /// 任意尺寸、每像素不同的 PNG：细转取样要靠它看插值，而不是均匀场。
+    fn png_rgba(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.write_all(&width.to_be_bytes()).unwrap();
+        ihdr.write_all(&height.to_be_bytes()).unwrap();
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut raw = Vec::new();
+        for y in 0..height as usize {
+            raw.push(0u8);
+            for x in 0..width as usize {
+                raw.extend_from_slice(&pixels[y * width as usize + x]);
+            }
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (tag, body) in [
+            (&b"IHDR"[..], &ihdr[..]),
+            (&b"IDAT"[..], &compress(&raw)[..]),
+            (&b"IEND"[..], &[][..]),
+        ] {
+            let mut chunk = Vec::new();
+            chunk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            chunk.extend_from_slice(tag);
+            chunk.extend_from_slice(body);
+            let crc = crc32(tag, body);
+            chunk.extend_from_slice(&crc.to_be_bytes());
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn fine_rotation_export_matches_preview_and_uses_rgba() {
+        // 3×3 每像素不同色；细转 20° 后裁到内接框，预览与导出必须逐像素一致
+        let d = dir("rotated");
+        let path = d.join("source.png");
+        let pixels: Vec<[u8; 4]> = (0..9u8).map(|i| [i * 25, 90, 200 - i * 10, 255]).collect();
+        std::fs::write(&path, png_rgba(3, 3, &pixels)).unwrap();
+        let service = EditorService::new();
+        service.open(&path).unwrap();
+
+        let framing = lumicraft_core::Framing {
+            quarter_turns: 0,
+            angle_tenths: 200,
+        };
+        let viewer =
+            lumicraft_core::FrameGeometry::grid_of(lumicraft_core::Extent::new(3, 3), framing)
+                .unwrap();
+        let grid = viewer.grid();
+        let crop = lumicraft_core::fit_crop(
+            &viewer,
+            lumicraft_core::CropRect::full(grid.width, grid.height),
+            None,
+        )
+        .unwrap();
+        let token = service.begin_gesture().unwrap();
+        service
+            .draft_apply(
+                token,
+                &[EditPatch::Framing(framing), EditPatch::Crop(Some(crop))],
+            )
+            .unwrap();
+        service.draft_commit(token).unwrap();
+        let snapshot = service.commit().unwrap();
+        assert_eq!(snapshot.framing, framing);
+        assert_eq!(snapshot.crop, Some(crop));
+
+        // 预览按同一个快照交付：尺寸就是裁框尺寸
+        let frame = first_frame(&service, 1);
+        assert_eq!(
+            (frame.pixels.width, frame.pixels.height),
+            (crop.width, crop.height)
+        );
+
+        let target = d.join("rotated.png");
+        let task = match service
+            .submit_export(ExportSpec {
+                snapshot,
+                format: OutputFormat::Png,
+                target: target.clone(),
+            })
+            .unwrap()
+        {
+            ExportStart::Accepted(t) => t,
+            _ => panic!("首个导出必须接纳"),
+        };
+        service.run_export(task.id).unwrap();
+        let bytes = std::fs::read(&target).unwrap();
+        // IHDR：8 字节签名 + 4 长度 + 4 类型 + 4 宽 + 4 高 + 1 位深，下一字节是颜色类型
+        assert_eq!(bytes[25], 6, "有构图角时 PNG 必须用 RGBA，不能走 RGB 快路");
+        let reopened = image::open(&target).unwrap().to_rgba8();
+        assert_eq!(
+            (reopened.width(), reopened.height()),
+            (crop.width, crop.height)
+        );
+        assert_eq!(
+            reopened.as_raw(),
+            &frame.pixels.rgba,
+            "同一确认快照的预览与导出必须逐像素一致"
+        );
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

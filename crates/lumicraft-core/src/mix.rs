@@ -27,7 +27,7 @@ const CHROMA_EPSILON: f32 = 1e-6;
 const HUE_CENTERS: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0];
 
 /// 八色域混合的运行时算子。全中性时不存在实例（[`Self::from_mix`] 返回 `None`）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColorMixOps {
     bands: [BandAdjust; 8],
 }

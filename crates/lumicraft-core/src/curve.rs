@@ -18,7 +18,7 @@ use crate::color::{srgb_decode, srgb_encode};
 use crate::document::{CURVE_TICKS, Curves, ToneCurve};
 
 /// 一条曲线在整数刻度上的精确采样。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CurveLut {
     values: Vec<f32>,
     first: f32,
@@ -84,7 +84,7 @@ impl CurveLut {
 }
 
 /// 四条曲线的运行时实现。全中性时不存在实例（[`Self::from_curves`] 返回 `None`）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CurveOps {
     rgb: Option<CurveLut>,
     red: Option<CurveLut>,

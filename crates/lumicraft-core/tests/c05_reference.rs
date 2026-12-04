@@ -51,6 +51,9 @@ fn snapshot(params: &Value) -> ImagingSnapshot {
         params: set,
         crop: None,
         gradient: None,
+        framing: lumicraft_core::Framing::NEUTRAL,
+        curves: lumicraft_core::Curves::default(),
+        color_mix: lumicraft_core::ColorMix::default(),
         versions: ImageVersions {
             engine: "0.2.0".into(),
             source_interpretation: "1".into(),
