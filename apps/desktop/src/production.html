@@ -45,6 +45,22 @@
     #leave[data-open="1"] { display: inline-flex; }
     [data-tool="view"] #local-out { color: #9a938a; }
     body[data-levelling="1"] #view-canvas { cursor: crosshair; }
+    /* 点曲线控件：与右栏同一套低饱和配色，图形只画不接管指针以外的东西 */
+    .curve-editor { border: 1px solid #d5cfc2; border-radius: 6px; padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
+    .curve-title { margin: 0; font-size: 12px; color: #6c655b; }
+    .curve-tabs { display: flex; gap: 4px; }
+    .curve-tabs button { flex: 1; font-size: 12px; padding: 2px 0; border: 1px solid #cfc8b9; border-radius: 4px; background: #fbf8f2; cursor: pointer; }
+    .curve-tabs button[data-active="1"] { background: #2c2a28; color: #fbf8f2; border-color: #2c2a28; }
+    .curve-graph { width: 100%; aspect-ratio: 1; background: #fbf8f2; border: 1px solid #e2dccf; border-radius: 4px; touch-action: none; cursor: crosshair; }
+    .curve-grid { stroke: #e6e0d4; stroke-width: 6; }
+    .curve-diagonal { stroke: #cfc8b9; stroke-width: 6; stroke-dasharray: 40 40; }
+    .curve-line { stroke: #3c5b78; stroke-width: 18; stroke-linejoin: round; }
+    .curve-point { fill: #fbf8f2; stroke: #3c5b78; stroke-width: 14; cursor: grab; }
+    .curve-point[data-selected="1"] { fill: #3c5b78; }
+    .curve-readout { display: flex; gap: 8px; font-size: 12px; align-items: center; }
+    .curve-readout input { width: 64px; font-size: 12px; }
+    .curve-actions { display: flex; gap: 6px; }
+    .curve-actions button { flex: 1; font-size: 12px; padding: 3px 0; }
   </style>
 </head>
 <body>

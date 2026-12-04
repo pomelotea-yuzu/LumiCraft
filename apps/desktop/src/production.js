@@ -15,6 +15,7 @@ import {
   historyEnabled,
 } from "./region.js";
 import { createPanel, formatValue, panelModel } from "./panel.js";
+import { CHANNELS, createCurveEditor, isIdentity } from "./curve_editor.js";
 import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
@@ -68,6 +69,7 @@ const state = {
   patchSeq: 0,
   panel: null,
   panelModel: null,
+  curveEditor: null,
   revision: 0,
   imagingId: null,
   viewGeneration: 0,
@@ -137,6 +139,7 @@ function syncControlsFrom(doc) {
     }
     state.panel.setValues(values);
   }
+  state.curveEditor?.setDocument(doc);
   applyEditLock(doc);
   syncCropBar(doc);
 }
@@ -228,6 +231,7 @@ function applyEditLock(doc) {
   const on = state.historyOn ?? { undo: false, redo: false };
   undoBtn.disabled = locked || !on.undo;
   redoBtn.disabled = locked || !on.redo;
+  state.curveEditor?.setDisabled(locked);
   syncCropBar(target);
 }
 
@@ -584,6 +588,8 @@ async function commitGesture() {
   state.draft = null;
   state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
   setSave(out.save);
+  // 确认值回读：面板、曲线与构图条都按确认文档重画，不依赖拖动时的乐观状态
+  syncControlsFrom(state.doc);
   await refreshStatus();
   clearError();
   await requestPreview();
@@ -944,6 +950,21 @@ bindSlider(localEl, (v) => {
 }, document.getElementById("local-out"));
 
 /** 右栏完全由 Rust 规格生成；没有会话就保持隐藏。 */
+/**
+ * 一条曲线的补丁：单位线发 `null`（与"不设置"同义），否则发完整控制点。
+ * 图形与点值都从候选文档回读，前端不另存一份曲线状态。
+ */
+function curvePatch(channel, points) {
+  return isIdentity(points)
+    ? { kind: "curve", channel, curve: null }
+    : { kind: "curve", channel, curve: { points } };
+}
+
+async function applyCurves(patches, { commit }) {
+  clearError();
+  await applyPatches(patches, { commit });
+}
+
 async function refreshPanel() {
   try {
     const spec = await invoke("prod_panel_specs");
@@ -963,13 +984,40 @@ async function refreshPanel() {
       },
       onDisc: (disc, face) => bindDisc(disc, face),
     });
-    panelEl.replaceChildren(state.panel.root);
+    state.curveEditor = createCurveEditor(document, {
+      onChange: (points, { commit }) => {
+        const channel = state.curveEditor?.channel() ?? "rgb";
+        applyCurves([curvePatch(channel, points)], { commit }).catch((error) =>
+          fail(error?.message || String(error)),
+        );
+      },
+      onCommit: () => {
+        finishGesture().catch((error) => fail(error?.message || String(error)));
+      },
+      onReset: (channel) => {
+        applyCurves([{ kind: "curve", channel, curve: null }], { commit: true }).catch((error) =>
+          fail(error?.message || String(error)),
+        );
+      },
+      onResetAll: () => {
+        const patches = CHANNELS.map((channel) => ({
+          kind: "curve",
+          channel: channel.id,
+          curve: null,
+        }));
+        applyCurves(patches, { commit: true }).catch((error) =>
+          fail(error?.message || String(error)),
+        );
+      },
+    });
+    panelEl.replaceChildren(state.panel.root, state.curveEditor.root);
     panelEl.hidden = false;
     syncControlsFrom(current());
   } catch (error) {
     panelEl.hidden = true;
     state.panel = null;
     state.panelModel = null;
+    state.curveEditor = null;
     fail(error?.message || String(error));
   }
 }

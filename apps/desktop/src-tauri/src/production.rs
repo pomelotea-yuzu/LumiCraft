@@ -351,6 +351,19 @@ pub struct PatchReq {
     pub quarter_turns: Option<u8>,
     #[serde(default)]
     pub angle_tenths: Option<i16>,
+    /// `kind = "curve"`：通道名 `rgb`／`red`／`green`／`blue`（C06 T09）。
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// `kind = "curve"`：控制点；缺省或 `null` 表示重置该通道。
+    #[serde(default)]
+    pub curve: Option<CurveWire>,
+}
+
+/// 一条点曲线的线上形态：控制点按 x 递增，刻度 0…4096。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurveWire {
+    pub points: Vec<lumicraft_core::CurvePoint>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -445,6 +458,21 @@ fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                     width,
                     height,
                 }))
+            }
+        }
+        "curve" => {
+            let channel = match req.channel.as_deref() {
+                Some("rgb") => lumicraft_core::CurveChannel::Rgb,
+                Some("red") => lumicraft_core::CurveChannel::Red,
+                Some("green") => lumicraft_core::CurveChannel::Green,
+                Some("blue") => lumicraft_core::CurveChannel::Blue,
+                _ => return Err("curve patch needs a known channel"),
+            };
+            EditPatch::Curve {
+                channel,
+                curve: req.curve.map(|curve| lumicraft_core::ToneCurve {
+                    points: curve.points,
+                }),
             }
         }
         "framing" => {
@@ -1933,5 +1961,52 @@ mod tests {
             compose_next(source, compose_req("magnify")),
             Err("compose.unknown_op")
         );
+    }
+
+    // ---- C06 T09：曲线的线上补丁 ----
+
+    #[test]
+    fn curve_patches_map_the_channel_and_reset_to_null() {
+        let req: PatchReq = serde_json::from_value(json!({
+            "kind": "curve",
+            "channel": "blue",
+            "curve": { "points": [
+                { "x": 0, "y": 0 },
+                { "x": 2048, "y": 2600 },
+                { "x": 4096, "y": 4096 }
+            ] }
+        }))
+        .unwrap();
+        match to_patch(req).unwrap() {
+            EditPatch::Curve { channel, curve } => {
+                assert_eq!(channel, lumicraft_core::CurveChannel::Blue);
+                let points = curve.expect("带上点才是修改").points;
+                assert_eq!(points.len(), 3);
+                assert_eq!((points[1].x, points[1].y), (2048, 2600));
+            }
+            other => panic!("必须是曲线补丁：{other:?}"),
+        }
+        // null 点集 = 重置该通道（与"不设置"同义）
+        let reset: PatchReq = serde_json::from_value(json!({
+            "kind": "curve",
+            "channel": "rgb",
+            "curve": null
+        }))
+        .unwrap();
+        assert!(matches!(
+            to_patch(reset).unwrap(),
+            EditPatch::Curve {
+                channel: lumicraft_core::CurveChannel::Rgb,
+                curve: None
+            }
+        ));
+        // 未知通道明确拒绝，不猜成 rgb
+        let bad: PatchReq = serde_json::from_value(json!({
+            "kind": "curve",
+            "channel": "magenta",
+            "curve": null
+        }))
+        .unwrap();
+        assert_eq!(to_patch(bad), Err("curve patch needs a known channel"));
     }
 }
