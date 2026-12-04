@@ -20,6 +20,7 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 - `docs/development/workflow.md` —— Change 双审、归档与门禁。
 - `openspec/changes/archive/2026-12-02-establish-macos-image-pipeline/HANDOFF.md` —— C03 已归档交接：已核实事实、踩过的坑、RAW 后端定案（D18＝CIRAWFilter）；增量规范并入 `openspec/specs/macos-image-pipeline/spec.md`。
 - `openspec/changes/archive/2026-12-02-establish-nondestructive-workspace/HANDOFF.md` —— C04 已归档交接：W01–W07 真 GUI 验收、七处只有真跑才能发现的缺陷、自动化侧的坑；接口与边界（参数、修订、坐标、记录、任务快照）见该目录 `implementation/11-c05-onwards-handoff.md`，规范并入 `openspec/specs/nondestructive-workspace/spec.md`。C05 起从这两处接手。
+- `openspec/changes/archive/2026-12-03-deliver-basic-adjustments/HANDOFF.md` —— C05 已归档交接：十四项基础调整、共享成像计划与三层身份、质感源块、租约记账、导出接纳、重开迁移；证据状态与 untested 清单（B11/B12/L02）见该文件；规范并入 `openspec/specs/basic-adjustments/spec.md`。**注意：跨二进制存在 1-LSB 浮点编译差，像素判据须同上下文自比。**
 
 ## 红线
 

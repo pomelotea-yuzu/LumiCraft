@@ -4,8 +4,9 @@
 
 - [desktop-editing-feasibility](desktop-editing-feasibility/spec.md)：Tauri 画布、预览调度、后台导出与 Nikon RAW 显影的验证口径与实测结论（来自已归档的 `2026-12-01-validate-tauri-editing-pipeline`，仅 macOS 已测组合）。
 - [adjustment-dial-validation](adjustment-dial-validation/spec.md)：三只圆盘与六滑块的机械、像素、键盘与本人 A/B 实图验证口径及结论（来自已归档的 `2026-12-01-validate-adjustment-dials`，Safari 27.2 单人实测）。
-- [macos-image-pipeline](macos-image-pipeline/spec.md)：只读输入、方向与色彩规范化、RAW 显影、预览／导出共享计划（含 C04 并入的 `imaging_id`／`plan_id` 分界与别名接纳点拒绝）、过期帧与资源约束、安全发布及可验证入口契约（来自已归档的 `2026-12-02-establish-macos-image-pipeline`，V01–V22 全通过；主动检测源变化由 C04、正式调色由 C05 定义）。
-- [nondestructive-workspace](nondestructive-workspace/spec.md)：单张工作区能力、编辑提交与修订、自动保存与同位置接续、统一源坐标与成像描述、单图导出与视口任务隔离（来自已归档的 `2026-12-02-establish-nondestructive-workspace`，W01–W07 全通过；GUI 侧预算租约与缓存驻留已实采，`ipcCopy` 记账缺位等未覆盖项在该文件末节登记）。
+- [macos-image-pipeline](macos-image-pipeline/spec.md)：只读输入、方向与色彩规范化、RAW 显影、预览／导出共享计划（含 C04 并入的 `imaging_id`／`plan_id` 分界与别名接纳点拒绝）、过期帧与资源约束、安全发布及可验证入口契约（来自已归档的 `2026-12-02-establish-macos-image-pipeline`，V01–V22 全通过；主动检测源变化由 C04、正式调色由 C05 定义并已并入）。
+- [basic-adjustments](basic-adjustments/spec.md)：十四项全局基础调整、三盘联动、单次提交历史、成像属性区分与操作成本证据口径（来自已归档的 `2026-12-03-deliver-basic-adjustments`；服务层全过，B11/B12/L02 按 2026-12-04 决定 untested）。
+- [nondestructive-workspace](nondestructive-workspace/spec.md)：单张工作区能力、编辑提交与修订、自动保存与同位置接续、统一源坐标与成像描述、单图导出与视口任务隔离（来自已归档的 `2026-12-02-establish-nondestructive-workspace`，W01–W07 全通过；GUI 侧预算租约与缓存驻留已实采，`ipcCopy` 记账缺位已由 C05 补齐；C05 并入单张工作区与自动保存接续的 B04/B09 契约）。
 
 约定：
 
