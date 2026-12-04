@@ -5,9 +5,12 @@
   <title>LumiCraft · 生产服务验证</title>
   <link rel="stylesheet" href="styles.css" />
   <style>
-    body { margin: 0; font-family: system-ui, sans-serif; background: #f4f2ee; color: #2c2a28; }
-    header, footer { padding: 10px 14px; background: #e8e3da; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-    main { position: relative; display: flex; align-items: stretch; height: calc(100vh - 172px); background: #171717; overflow: hidden; }
+    /* 整页是一列：画布吃满剩余高度。原先 main 用 calc(100vh - 172px) 猜页脚高度，
+       诊断块一展开整页就溢出，画布被推出可视区——DOM 坐标与屏幕坐标不再对应，
+       裁剪／渐变手势会落到画布外（真 GUI 复跑发现）。 */
+    body { margin: 0; font-family: system-ui, sans-serif; background: #f4f2ee; color: #2c2a28; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+    header, footer { padding: 10px 14px; background: #e8e3da; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; flex: none; }
+    main { position: relative; display: flex; align-items: stretch; flex: 1 1 auto; min-height: 0; background: #171717; overflow: hidden; }
     #stage { position: relative; flex: 1; min-width: 0; display: flex; justify-content: center; align-items: center; }
     #panel { width: 300px; max-width: 42vw; flex: none; overflow-y: auto; background: #efece5; color: #2c2a28; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
     #panel[hidden] { display: none; }

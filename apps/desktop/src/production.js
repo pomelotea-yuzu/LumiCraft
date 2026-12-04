@@ -656,7 +656,15 @@ canvas.addEventListener("pointermove", async (event) => {
       await applyPatches([{ kind: "crop", ...rect }]);
     } else if (drag.kind === "gradientNew") {
       drag.end = point;
-      if (!gradientUsable(drag.start, drag.end, state.size)) return;
+      // 端点被丢弃是用户"拖了没反应"的唯一静默路径：分清映射没就绪与真的拖出画面。
+      if (![drag.start.x, drag.start.y, drag.end.x, drag.end.y].every(Number.isFinite)) {
+        fail("渐变换算失败：画面映射未就绪");
+        return;
+      }
+      if (!gradientUsable(drag.start, drag.end, state.size)) {
+        status("渐变端点超出画面：两端都要落在可见画面内");
+        return;
+      }
       await applyPatches([
         {
           kind: "gradient",
