@@ -6,20 +6,24 @@
 //! 一次失败导出而跳版、倒退或清空。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[path = "support/ramp.rs"]
 mod ramp;
 
-use lumicraft_core::{CropRect, GradientEnd, LinearGradient, ParamValue, RenderTarget};
+use lumicraft_core::{
+    BandAdjust, CropRect, CurveChannel, CurvePoint, Extent, FrameGeometry, Framing, GradientEnd,
+    HueBand, LinearGradient, ParamValue, RenderTarget, ToneCurve, fit_crop,
+};
 use lumicraft_io::Faults;
 use lumicraft_service::archive::{Archive, SourceBinding};
 use lumicraft_service::budget::BudgetConfig;
-use lumicraft_service::faults::FaultInjector;
+use lumicraft_service::faults::{FaultInjector, FaultPoint};
 use lumicraft_service::preview::PreviewTask;
 use lumicraft_service::{
-    CommitOutcome, EditPatch, EditorService, ExportSpec, ExportStart, OutputFormat,
+    CancelOutcome, CommitOutcome, EditPatch, EditorService, ExportSpec, ExportStart, OutputFormat,
     PreviewDecision, PreviewEvent, SaveState, ServiceError, ViewportSignature,
 };
 use sha2::{Digest as _, Sha256};
@@ -361,5 +365,127 @@ fn export_failure_is_attributed_to_the_task_not_to_the_photo() {
     service.close_archive().unwrap();
     let archive = Archive::open(&db).unwrap();
     assert_eq!(archive.stored_revision(&binding_for(&a)).unwrap(), Some(2));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// C06-04 的负例负载：构图 + 曲线 + 颜色混合同批，供预算拒绝与取消两条分支共用。
+fn compose_and_color(service: &EditorService) {
+    let framing = Framing {
+        quarter_turns: 1,
+        angle_tenths: 50,
+    };
+    let viewer = FrameGeometry::grid_of(Extent::new(40, 20), framing).unwrap();
+    let grid = viewer.grid();
+    let crop = fit_crop(&viewer, CropRect::full(grid.width, grid.height), None)
+        .expect("细转必须有合法内接框");
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[
+                EditPatch::Framing(framing),
+                EditPatch::Crop(Some(crop)),
+                EditPatch::Curve {
+                    channel: CurveChannel::Rgb,
+                    curve: Some(ToneCurve {
+                        points: vec![
+                            CurvePoint { x: 0, y: 0 },
+                            CurvePoint { x: 2048, y: 2600 },
+                            CurvePoint { x: 4096, y: 4096 },
+                        ],
+                    }),
+                },
+                EditPatch::ColorBand {
+                    band: HueBand::Blue,
+                    adjust: BandAdjust {
+                        hue_shift: 10,
+                        saturation: 20,
+                        lightness: -5,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
+}
+
+#[test]
+fn composition_and_both_colors_reject_and_cancel_without_leasing() {
+    let dir = workdir("compose-inject");
+    let source = shot(&dir, "a.png", 40);
+
+    // 预算：旋转足迹与成片租约在拒绝后全部归还，文档与修订不被一次坏帧碰到。
+    let service = EditorService::with_config(
+        BudgetConfig {
+            max_frame_bytes: 1,
+            ..BudgetConfig::default()
+        },
+        FaultInjector::none(),
+    );
+    service.open(&source).unwrap();
+    compose_and_color(&service);
+    service.commit().unwrap();
+    let before = service.budget_snapshot();
+    let document = service.document().expect("有文档");
+    let revision = service.revision();
+    let task = ask(&service, RenderTarget::Full);
+    let error = service.execute_preview(&task).expect_err("预算不足必须拒");
+    assert_eq!(
+        error.stable_code(),
+        ServiceError::Budget("preview_frame").stable_code()
+    );
+    let after = service.budget_snapshot();
+    assert!(after.rejects > before.rejects, "拒绝要留下计数");
+    // work 里留下的是工作图缓存（按设计留住字节），不是临时租约；帧租约必须归还。
+    assert_eq!(after.preview_frame, 0, "帧租约必须归还");
+    assert_eq!(service.document().expect("有文档"), document);
+    assert_eq!(service.revision(), revision);
+
+    // 取消：发布前截止点取消带构图与两组颜色的导出，不留成片、临时文件或租约。
+    let delayed = Arc::new(EditorService::with_config(
+        BudgetConfig::default(),
+        FaultInjector::none().with_delay(FaultPoint::BeforePublish, Duration::from_millis(200)),
+    ));
+    delayed.open(&source).unwrap();
+    compose_and_color(&delayed);
+    let snapshot = delayed.commit().unwrap();
+    let target = dir.join("cancelled.png");
+    let task = match delayed
+        .submit_export(ExportSpec {
+            snapshot,
+            format: OutputFormat::Png,
+            target: target.clone(),
+        })
+        .expect("导出入场")
+    {
+        ExportStart::Accepted(task) => task,
+        ExportStart::Busy => panic!("不该忙"),
+    };
+    let worker = {
+        let service = Arc::clone(&delayed);
+        let id = task.id;
+        std::thread::spawn(move || service.run_export(id))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(delayed.cancel_export(task.id), CancelOutcome::Pending);
+    assert_eq!(
+        worker.join().unwrap(),
+        Err(ServiceError::Cancelled("export"))
+    );
+    assert!(!target.exists(), "取消不得留下成片");
+    assert!(!delayed.export_busy(), "取消后忙状态必须释放");
+    let leased = delayed.budget_snapshot();
+    assert_eq!(leased.preview_frame, 0, "帧租约必须归还");
+    assert_eq!(leased.encode, 0, "编码租约必须归还");
+    assert_eq!(leased.export_slot, 0, "导出槽位必须归还");
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        assert!(
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".lumicraft-"),
+            "取消不得留下临时文件"
+        );
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

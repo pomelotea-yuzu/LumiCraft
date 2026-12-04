@@ -13,7 +13,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lumicraft_core::{PixelRegion, RenderPlan, RenderTarget};
+use lumicraft_core::{
+    BandAdjust, CropRect, CurveChannel, CurvePoint, Extent, FrameGeometry, Framing, GradientEnd,
+    HueBand, LinearGradient, PixelRegion, RenderPlan, RenderTarget, ToneCurve, fit_crop,
+};
 use lumicraft_service::{
     EditPatch, EditorService, ExportSpec, ExportStart, OutputFormat, ParamValue, PreviewDecision,
     PreviewEvent, ViewportSignature,
@@ -406,6 +409,146 @@ fn raw_ev_and_temperature_match_region_full_and_export() {
         committed.revision,
         plan.plan_id,
         plan.stages(),
+        &full.rgba[..4]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// C06-04：真 RAW 上把构图、曲线与颜色混合放在**同一确认快照、同一执行轮次**里对照。
+/// 复用 C05 的 RAW 输入、路径与 capture/export 入口，不为两组颜色另采一轮样片。
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "C06-04 单场景要在同一确认快照里完成真 RAW 的构图、两组颜色与三种目标对照"
+)]
+#[ignore = "真实 RAW：需 C05_RAW 或 datasets/raw-samples/_DSC3073.NEF"]
+fn raw_composition_with_both_color_groups_shares_one_target() {
+    let source = std::env::var("C05_RAW").map_or_else(
+        |_| repo_root().join("datasets/raw-samples/_DSC3073.NEF"),
+        PathBuf::from,
+    );
+    assert!(source.exists(), "缺少 RAW 样片: {}", source.display());
+    let dir = workdir("raw-compose");
+    let service = EditorService::new();
+    let info = service.open(&source).unwrap();
+    set_params(
+        &service,
+        &[
+            ("exposure.ev", 0.5),
+            ("color.temperature", 0.3),
+            ("color.tint", -0.1),
+        ],
+    );
+
+    let framing = Framing {
+        quarter_turns: 1,
+        angle_tenths: 150,
+    };
+    let viewer = FrameGeometry::grid_of(
+        Extent::new(info.effective_size.0, info.effective_size.1),
+        framing,
+    )
+    .unwrap();
+    let grid = viewer.grid();
+    let crop = fit_crop(&viewer, CropRect::full(grid.width, grid.height), None)
+        .expect("细转必须有合法内接框");
+
+    // 曲线与混色同批落地：一次采样同时消费两组颜色，不分成两轮导出。
+    let gesture = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            gesture,
+            &[
+                EditPatch::Framing(framing),
+                EditPatch::Crop(Some(crop)),
+                EditPatch::Gradient(Some(LinearGradient {
+                    start: GradientEnd {
+                        x: 2000.0,
+                        y: 1400.0,
+                    },
+                    end: GradientEnd {
+                        x: 2400.0,
+                        y: 1800.0,
+                    },
+                    exposure_ev: -0.6,
+                })),
+                EditPatch::Curve {
+                    channel: CurveChannel::Rgb,
+                    curve: Some(ToneCurve {
+                        points: vec![
+                            CurvePoint { x: 0, y: 0 },
+                            CurvePoint { x: 2048, y: 2600 },
+                            CurvePoint { x: 4096, y: 4096 },
+                        ],
+                    }),
+                },
+                EditPatch::ColorBand {
+                    band: HueBand::Blue,
+                    adjust: BandAdjust {
+                        hue_shift: -10,
+                        saturation: 30,
+                        lightness: -5,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+    service.draft_commit(gesture).unwrap();
+    let committed = service.commit().unwrap();
+    assert_eq!(committed.framing, framing);
+    assert_eq!(committed.crop, Some(crop));
+    assert_ne!(committed.color_mix.blue.saturation, 0);
+
+    let plan = RenderPlan::compile(&committed, RenderTarget::Full).unwrap();
+    let staged = plan.stages();
+    for step in ["working.curves", "working.color_mix", "compose.framing"] {
+        assert!(staged.contains(&step), "计划缺少 {step}: {staged:?}");
+    }
+
+    let full = capture(&service, 1, viewport(2000), RenderTarget::Full);
+    assert_eq!((full.width, full.height), (crop.width, crop.height));
+    let png = dir.join("raw-compose.png");
+    let decoded = export_png(&service, &png);
+    assert_full_matches_export(&full, &decoded);
+    let bytes = std::fs::read(&png).unwrap();
+    assert_eq!(bytes[25], 6, "有构图角时 PNG 必须是 RGBA");
+
+    let region = PixelRegion {
+        x: 64,
+        y: 64,
+        width: 320,
+        height: 240,
+    };
+    let tile = capture(&service, 2, viewport(2000), RenderTarget::Region(region));
+    assert_region_matches(&full, &decoded, region, &tile);
+
+    let fit = capture(
+        &service,
+        3,
+        viewport(2000),
+        RenderTarget::Fit {
+            width: 320,
+            height: 480,
+        },
+    );
+    assert!(fit.width <= 320 && fit.height <= 480, "Fit 不得越出请求框");
+    let fit_height =
+        (f64::from(fit.width) * f64::from(crop.height) / f64::from(crop.width)).round();
+    assert!(
+        (i64::from(fit.height) - fit_height as i64).abs() <= 1,
+        "Fit 须保持裁框比例: {}x{} vs crop {:?}",
+        fit.width,
+        fit.height,
+        crop
+    );
+
+    println!(
+        "C06-04 checkpoint raw sha256={} revision={} plan={} stages={:?} crop={:?} pixel0={:?}",
+        sha256_of(&source),
+        committed.revision,
+        plan.plan_id,
+        staged,
+        crop,
         &full.rgba[..4]
     );
     std::fs::remove_dir_all(&dir).ok();
