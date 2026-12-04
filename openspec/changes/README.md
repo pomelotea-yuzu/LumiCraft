@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（暂无）
+- [deliver-local-adjustments](2026-12-04-deliver-local-adjustments/proposal.md)（提案，未实施）：M2 · C07 画笔、线性和径向渐变，按选区调整及构图后续编。
 
 ## 已归档与替代记录
 
