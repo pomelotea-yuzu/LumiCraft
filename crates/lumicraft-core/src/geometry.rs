@@ -241,6 +241,32 @@ impl FrameGeometry {
         Ok(geometry)
     }
 
+    /// 构图身份：只由源尺寸、构图角与裁框决定（不含颜色、目标与代次）。
+    ///
+    /// 前端拿它把"这一帧属于哪份几何"钉在协议上：帧、覆盖层映射和 100% 取片请求
+    /// 必须携带同一个值，任何一项变了就必须重新取尺寸（设计 §D4）。
+    #[must_use]
+    pub fn composition_id(&self) -> String {
+        let crop = self.crop.map_or_else(
+            || "none".to_string(),
+            |crop| format!("{},{},{},{}", crop.x, crop.y, crop.width, crop.height),
+        );
+        crate::plan::digest(&[
+            "source".to_string(),
+            format!("{}x{}", self.source.width, self.source.height),
+            "framing".to_string(),
+            format!(
+                "{}:{}",
+                self.framing.quarter_turns % 4,
+                self.framing.angle_tenths
+            ),
+            "grid".to_string(),
+            format!("{}x{}", self.grid.width, self.grid.height),
+            "crop".to_string(),
+            crop,
+        ])
+    }
+
     #[must_use]
     pub const fn source(&self) -> Extent {
         self.source

@@ -289,6 +289,10 @@ pub struct PreviewReq {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    /// 规划这次取片所依据的构图身份与编辑代次（C06 T07）：对不上就拒绝，
+    /// 不允许拿旧尺寸去钳新视口、也不允许用旧映射解释新帧。
+    pub composition_id: String,
+    pub edit_generation: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -542,6 +546,31 @@ fn viewport_of(wire: &WireViewport) -> ViewportSignature {
     }
 }
 
+/// C06 T07：返回三种观察配方各自的构图回执（G／O 尺寸、四角、构图身份）。
+///
+/// 前端必须先拿它再做 100% 取片与覆盖层映射：旋转后 G 与源网格不同，前端不重算旋转。
+#[tauri::command]
+pub fn prod_geometry(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let after = state
+        .service
+        .composition(Observation::After)
+        .map_err(|e| state.fail(e))?;
+    let before = state
+        .service
+        .composition(Observation::Before)
+        .map_err(|e| state.fail(e))?;
+    let crop_view = state
+        .service
+        .composition(Observation::CropTool)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "editGeneration": after.edit_generation,
+        "after": after,
+        "before": before,
+        "cropView": crop_view,
+    }))
+}
+
 /// 先发布视口，再允许预览取票：几何与单调意图号在这里核对，回已发布代次。
 #[tauri::command]
 pub fn prod_viewport_publish(
@@ -599,9 +628,18 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         _ if req.observe == "before" => Observation::Before,
         _ => Observation::After,
     };
+    // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，
+    // 服务侧再核一次（旧 G／O 一律拒绝，不拿旧尺寸钳新视口）。
     let task = match state
         .service
-        .request_preview_published(req.seq, published, target, observation)
+        .request_preview_composed(
+            req.seq,
+            published,
+            target,
+            observation,
+            &req.composition_id,
+            req.edit_generation,
+        )
         .map_err(|e| state.fail(e))?
     {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
@@ -634,6 +672,32 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         .open_info()
         .map(|i| i.source_id)
         .unwrap_or_default();
+    // 帧携带**它自己那份**构图：从这次渲染的快照派生，而不是再读一次账本，
+    // 否则并发提交时帧会声称属于一个它并没有画过的几何。
+    let extent = state
+        .service
+        .open_info()
+        .map(|i| i.effective_size)
+        .unwrap_or((0, 0));
+    let composition = lumicraft_core::FrameGeometry::new(
+        lumicraft_core::Extent::new(extent.0, extent.1),
+        task.snapshot.framing,
+        task.snapshot.crop,
+    )
+    .or_else(|_| {
+        lumicraft_core::FrameGeometry::grid_of(
+            lumicraft_core::Extent::new(extent.0, extent.1),
+            task.snapshot.framing,
+        )
+    })
+    .map(|geometry| {
+        lumicraft_service::CompositionWire::of(
+            &geometry,
+            task.identity.edit_generation,
+            observation,
+        )
+    })
+    .map_err(|e| state.fail(ServiceError::Document(e)))?;
     let meta = FrameMeta {
         version: lumicraft_service::FRAME_VERSION,
         source_id,
@@ -647,6 +711,7 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         color_space: "srgb".to_string(),
         accepted,
         render_us: started.elapsed().as_micros() as u64,
+        composition,
     };
     let mut packet = state
         .service
@@ -1382,6 +1447,7 @@ mod tests {
             color_space: "srgb".to_string(),
             accepted: true,
             render_us: 1,
+            composition: lumicraft_service::CompositionWire::neutral((2, 2), 1),
         };
         let bytes = lumicraft_service::frame::encode(&meta, &[0; 16]).unwrap();
         let decoded = lumicraft_service::frame::decode(&bytes).unwrap();

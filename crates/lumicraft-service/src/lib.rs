@@ -9,6 +9,7 @@
 pub mod archive;
 pub mod budget;
 pub mod cache;
+pub mod composition;
 pub mod error;
 pub mod export;
 pub mod faults;
@@ -24,8 +25,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 pub use lumicraft_core::{
-    Domain, EditDocument, ImagingSnapshot, ParamKey, ParamSet, ParamValue, RenderPlan,
-    RenderTarget, SourceKind, execute, execute_full_band, execute_plan,
+    Domain, EditDocument, Extent, FrameGeometry, ImagingSnapshot, ParamKey, ParamSet, ParamValue,
+    RenderPlan, RenderTarget, SourceKind, execute, execute_full_band, execute_plan,
 };
 use lumicraft_io::{
     Limits, OutcomeJournal, RawAxes, ReadOnlyInput, SourceRef, Staged, TerminalState,
@@ -50,6 +51,7 @@ use save::{SaveQueue, SaveWorker};
 pub use archive::{IncompatibleReason, StoredRecord, WorkspaceLock};
 pub use budget::BudgetSnapshot as ResourceSnapshot;
 pub use cache::CacheStats as WorkCacheStats;
+pub use composition::{CompositionWire, CropWire, FramingWire, SizeWire};
 pub use error::ServiceError;
 pub use error::ServiceError as Error;
 pub use export::{CancelOutcome, ExportSpec, ExportStart, OutputFormat};
@@ -918,6 +920,35 @@ impl EditorService {
         }
     }
 
+    /// 当前文档（按观察配方投影）的构图回执：G／O 尺寸、映射参数与构图身份。
+    ///
+    /// 前端必须先拿到它再发 100% 取片：裁片坐标落在 O 上，G 与源网格在旋转后完全不同；
+    /// 回执里的 `composition_id` 同时是帧与映射的对齐锚点（设计 §D4）。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话，或文档里的构图角／裁框不能组成合法几何。
+    pub fn composition(&self, observation: Observation) -> Result<CompositionWire, ServiceError> {
+        let (source, document, generation) = {
+            let state = lock(&self.state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            (
+                session.source.effective_size,
+                observed_document(ledger.candidate(), observation),
+                ledger.render_generation(),
+            )
+        };
+        let extent = Extent::new(source.0, source.1);
+        let geometry = if document.crop.is_some() {
+            FrameGeometry::new(extent, document.framing, document.crop)
+        } else {
+            FrameGeometry::grid_of(extent, document.framing)
+        }
+        .map_err(ServiceError::Document)?;
+        Ok(CompositionWire::of(&geometry, generation, observation))
+    }
+
     /// 5.2：登记一次预览请求。视口尺寸是物理像素，DPR 只作诊断，不进编辑快照。
     ///
     /// C04 起预览渲染的是**候选文档**（有活跃草稿时是草稿，否则是确认修订），
@@ -972,6 +1003,30 @@ impl EditorService {
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
         gate.request(identity, seq, plan.plan_id, target, snapshot)
+    }
+
+    /// 带构图回执的预览请求：**先核对同代几何，再取票**（C06 T07）。
+    ///
+    /// 前端拿到 [`Self::composition`] 之后才能算 100% 裁片；这里再核一次，旧尺寸、
+    /// 旧代次的请求一律拒绝——不允许拿旧 G／O 去钳新视口，也不允许回一帧旧映射。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、几何或计划非法，或 `compositionId`／`editGeneration` 与当前文档不符。
+    pub fn request_preview_composed(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+        composition_id: &str,
+        edit_generation: u64,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let current = self.composition(observation)?;
+        if current.composition_id != composition_id || current.edit_generation != edit_generation {
+            return Err(ServiceError::Stale("composition"));
+        }
+        self.request_preview_published(seq, published, target, observation)
     }
 
     /// 执行一张预览票。可由调用方放到后台线程；不持状态锁。
@@ -2089,6 +2144,169 @@ mod tests {
             reopened.as_raw(),
             &frame.pixels.rgba,
             "同一确认快照的预览与导出必须逐像素一致"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn composition_reports_rotated_grid_and_the_crop_per_observation() {
+        let (d, service) = open_service(&[64, 96, 128, 255]);
+        // 先转 90°：G 与源网格宽高互换，零细转允许缺裁框（O 就等于 G）
+        let token = service.begin_gesture().unwrap();
+        service
+            .draft_apply(
+                token,
+                &[EditPatch::Framing(lumicraft_core::Framing {
+                    quarter_turns: 1,
+                    angle_tenths: 0,
+                })],
+            )
+            .unwrap();
+        service.draft_commit(token).unwrap();
+        let after = service.composition(Observation::After).unwrap();
+        assert_eq!((after.source.width, after.source.height), (2, 2));
+        assert_eq!((after.grid.width, after.grid.height), (2, 2));
+        assert_eq!((after.output.width, after.output.height), (2, 2));
+        assert_eq!(after.framing.quarter_turns, 1);
+
+        // 再加细转与裁框：O 是裁框、G 是 ceil 边界框，工具视图看整个 G
+        let framing = lumicraft_core::Framing {
+            quarter_turns: 1,
+            angle_tenths: 200,
+        };
+        let viewer =
+            lumicraft_core::FrameGeometry::grid_of(lumicraft_core::Extent::new(2, 2), framing)
+                .unwrap();
+        let grid = viewer.grid();
+        let crop = lumicraft_core::fit_crop(
+            &viewer,
+            lumicraft_core::CropRect::full(grid.width, grid.height),
+            None,
+        )
+        .unwrap();
+        let token = service.begin_gesture().unwrap();
+        service
+            .draft_apply(
+                token,
+                &[EditPatch::Framing(framing), EditPatch::Crop(Some(crop))],
+            )
+            .unwrap();
+        service.draft_commit(token).unwrap();
+
+        let after = service.composition(Observation::After).unwrap();
+        let crop_view = service.composition(Observation::CropTool).unwrap();
+        assert_eq!(
+            (after.output.width, after.output.height),
+            (crop.width, crop.height),
+            "成片尺寸就是裁框"
+        );
+        assert_eq!(
+            (crop_view.output.width, crop_view.output.height),
+            (after.grid.width, after.grid.height),
+            "工具视图看的是整个 G"
+        );
+        assert_eq!(crop_view.crop, None);
+        assert_ne!(
+            crop_view.composition_id, after.composition_id,
+            "不同几何必须有不同的构图身份"
+        );
+        // 「前」保留构图：几何与「后」一致，只有颜色与局部不同
+        let before = service.composition(Observation::Before).unwrap();
+        assert_eq!(before.composition_id, after.composition_id);
+        assert_eq!(before.edit_generation, after.edit_generation);
+        // 四角是源四边形在 G 里的位置，顺时针且有限
+        for corner in after.quad {
+            assert!(corner[0].is_finite() && corner[1].is_finite());
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn preview_with_a_stale_composition_is_refused_before_it_renders() {
+        let (d, service) = open_service(&[64, 96, 128, 255]);
+        let published = service.publish_viewport(1, viewport()).unwrap();
+        let geometry = service.composition(Observation::After).unwrap();
+        let target = RenderTarget::Fit {
+            width: 4,
+            height: 4,
+        };
+        // 同代几何：接纳
+        assert!(matches!(
+            service.request_preview_composed(
+                1,
+                published,
+                target,
+                Observation::After,
+                &geometry.composition_id,
+                geometry.edit_generation,
+            ),
+            Ok(PreviewDecision::Start(_))
+        ));
+        // 改构图（但还没重新取几何）：旧身份必须被拒，而不是拿旧尺寸钳新视口
+        let token = service.begin_gesture().unwrap();
+        service
+            .draft_apply(
+                token,
+                &[EditPatch::Framing(lumicraft_core::Framing {
+                    quarter_turns: 1,
+                    angle_tenths: 0,
+                })],
+            )
+            .unwrap();
+        service.draft_commit(token).unwrap();
+        assert_eq!(
+            service.request_preview_composed(
+                2,
+                published,
+                target,
+                Observation::After,
+                &geometry.composition_id,
+                geometry.edit_generation,
+            ),
+            Err(ServiceError::Stale("composition"))
+        );
+        // 取到新几何后可以开跑
+        let fresh = service.composition(Observation::After).unwrap();
+        // 上一张票仍在飞，新请求进待处理槽也算接纳
+        assert!(matches!(
+            service.request_preview_composed(
+                3,
+                published,
+                target,
+                Observation::After,
+                &fresh.composition_id,
+                fresh.edit_generation,
+            ),
+            Ok(PreviewDecision::Start(_) | PreviewDecision::Queue(_))
+        ));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn switching_source_invalidates_the_previous_geometry() {
+        let (d, service) = open_service(&[64, 96, 128, 255]);
+        let published = service.publish_viewport(1, viewport()).unwrap();
+        let old = service.composition(Observation::After).unwrap();
+        // 另开一张不同尺寸的图：构图身份与编辑代次都不再属于旧文档
+        let other = d.join("other.png");
+        let pixels: Vec<[u8; 4]> = (0..12).map(|i| [i * 10, 20, 30, 255]).collect();
+        std::fs::write(&other, png_rgba(4, 3, &pixels)).unwrap();
+        service.open(&other).unwrap();
+        let fresh = service.composition(Observation::After).unwrap();
+        assert_ne!(fresh.composition_id, old.composition_id);
+        assert_eq!(
+            service.request_preview_composed(
+                1,
+                published,
+                RenderTarget::Fit {
+                    width: 4,
+                    height: 4
+                },
+                Observation::After,
+                &old.composition_id,
+                old.edit_generation,
+            ),
+            Err(ServiceError::Stale("composition"))
         );
         std::fs::remove_dir_all(&d).ok();
     }

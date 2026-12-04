@@ -6,7 +6,6 @@ import {
   clampRegion,
   compareTarget,
   composedSize,
-  composedToSource,
   cropFromPoints,
   frameMapping,
   gradientUsable,
@@ -21,6 +20,13 @@ import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
+import {
+  clampOutputRegion,
+  outputSize,
+  sourceToVisible as geometrySourceToVisible,
+  visibleGrid,
+  visibleToSource,
+} from "./geometry.js";
 
 const canvas = document.getElementById("view-canvas");
 const ctx = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
@@ -68,6 +74,10 @@ const state = {
   pan: { x: 0, y: 0 },
   frame: { width: 0, height: 0 },
   region: { x: 0, y: 0 },
+  // 服务给的构图回执（三种观察配方各一份）与"当前画面属于哪份几何"
+  geometryReport: null,
+  composition: null,
+  compositionMode: "fit",
   save: "detached",
   compare: false,
   // 服务侧离页冻结的权威回显：取消离页只解这一成因，不顺手解开「前」。
@@ -209,7 +219,7 @@ function decodeFrame(buf) {
     throw new Error("frame_meta_size");
   }
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
-  if (meta.version !== 1) throw new Error("frame_version");
+  if (meta.version !== 2) throw new Error("frame_version");
   if (meta.colorSpace !== "srgb") throw new Error("frame_color_space");
   if (!meta.width || !meta.height) throw new Error("frame_dimension");
   const need = meta.width * meta.height * 4;
@@ -271,31 +281,44 @@ async function ensurePublishedView() {
   return publishViewport();
 }
 
-function targetPlan(vp) {
-  const composed = composedSize(state.size, current().crop);
+function targetPlan(vp, report) {
+  // 三种观察配方各自的几何由服务算好：构图工具看 G，其余看成片 O。
+  const composition = state.tool === "crop" && !state.compare
+    ? report.cropView
+    : state.compare
+      ? report.before
+      : report.after;
+  const output = outputSize(composition);
   if (state.compare) {
     // 「前」只是观察配方，取景仍按已确认视图（compareTarget）：100% 继续用同一块
     // 裁片与平移；整图工具视图是未确认构图，切「前」退回成片 Fit。
     if (compareTarget({ tool: state.tool, view: viewEl.value }) === "fit") {
-      return { mode: "fit", observe: "before", grid: composed, origin: { x: 0, y: 0 } };
+      return { mode: "fit", observe: "before", composition, grid: output, origin: { x: 0, y: 0 } };
     }
-    const region = clampRegion(vp, composed, state.pan.x, state.pan.y, "full100");
+    const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
     return {
       mode: "full100",
       observe: "before",
+      composition,
       grid: { width: region.width, height: region.height },
       origin: { x: region.x, y: region.y },
     };
   }
   if (state.tool === "crop") {
-    // 整图工具视图：显示当前全局与局部效果，但不应用裁剪
-    return { mode: "cropview", observe: "after", grid: { width: state.size.width, height: state.size.height }, origin: { x: 0, y: 0 } };
+    // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G
+    return { mode: "cropview", observe: "after", composition, grid: visibleGrid(composition, "cropview"), origin: { x: 0, y: 0 } };
   }
   if (viewEl.value === "full100") {
-    const region = clampRegion(vp, composed, state.pan.x, state.pan.y, "full100");
-    return { mode: "full100", observe: "after", grid: { width: region.width, height: region.height }, origin: { x: region.x, y: region.y } };
+    const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
+    return {
+      mode: "full100",
+      observe: "after",
+      composition,
+      grid: { width: region.width, height: region.height },
+      origin: { x: region.x, y: region.y },
+    };
   }
-  return { mode: "fit", observe: "after", grid: composed, origin: { x: 0, y: 0 } };
+  return { mode: "fit", observe: "after", composition, grid: output, origin: { x: 0, y: 0 } };
 }
 
 let previewInFlight = false;
@@ -324,11 +347,19 @@ async function requestPreview() {
     const requestedSource = state.sourceId;
     const requestedView = published.generation;
     const vp = resizeSurfaces();
-    const plan = targetPlan(vp);
+    // 先有同代尺寸再取片：这份回执既是 100% 钳制与覆盖层映射的依据，
+    // 也是帧是否属于"这次规划"的判据（旧回执直接被服务拒绝）。
+    const report = await invoke("prod_geometry");
+    if (!report.after) throw new Error("构图回执缺失");
+    state.geometryReport = report;
+    state.editGeneration = report.editGeneration ?? state.editGeneration;
+    const plan = targetPlan(vp, report);
     const req = {
       seq,
       viewGeneration: published.generation,
       viewport: published.viewport,
+      compositionId: plan.composition.compositionId,
+      editGeneration: report.editGeneration,
       mode: plan.mode,
       observe: plan.observe,
       x: plan.origin.x,
@@ -348,6 +379,7 @@ async function requestPreview() {
           sourceId: state.sourceId,
           viewGeneration: state.viewGeneration,
           editGeneration: state.editGeneration,
+          compositionId: plan.composition.compositionId,
         },
         state.lastFrameSeq,
       );
@@ -356,11 +388,16 @@ async function requestPreview() {
       if (rejection === "stale_view") throw new Error("帧来自过期视图");
       if (rejection === "stale_edit") throw new Error("帧来自过期快照");
       if (rejection === "stale_seq") throw new Error("帧序号倒退");
+      if (rejection === "stale_composition") throw new Error("帧来自旧构图（尺寸与映射已作废）");
+      if (rejection === "unsupported_version") throw new Error("帧协议版本不受支持");
+      if (rejection === "missing_composition") throw new Error("帧缺少构图回执");
 
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
       state.frame = { width: meta.width, height: meta.height };
+      state.composition = plan.composition;
+      state.compositionMode = plan.mode;
       state.mapping = frameMapping({
         canvas: { width: canvas.width, height: canvas.height },
         frame: state.frame,
@@ -539,7 +576,7 @@ function drawOverlay() {
   const m = state.mapping;
   const inCropView = state.tool === "crop";
   const doc = current();
-  if (inCropView && doc.crop) {
+  if (inCropView && doc.crop && state.composition) {
     const a = composedToDevice(m, { x: doc.crop.x, y: doc.crop.y });
     const b = composedToDevice(m, { x: doc.crop.x + doc.crop.width, y: doc.crop.y + doc.crop.height });
     octx.strokeStyle = "#f2c14e";
@@ -553,8 +590,8 @@ function drawOverlay() {
   }
   if (doc.gradient) {
     const g = doc.gradient;
-    const start = composedToDevice(m, sourceToVisible(g.start, inCropView ? null : doc.crop));
-    const end = composedToDevice(m, sourceToVisible(g.end, inCropView ? null : doc.crop));
+    const start = composedToDevice(m, overlayPoint(g.start));
+    const end = composedToDevice(m, overlayPoint(g.end));
     octx.strokeStyle = "#4ea8f2";
     octx.lineWidth = 2;
     octx.beginPath();
@@ -570,10 +607,10 @@ function drawOverlay() {
       octx.stroke();
     }
     // 中点标出权重 0.5 的位置，便于肉眼核对方向没有反
-    const mid = composedToDevice(m, sourceToVisible(
-      { x: (g.start.x + g.end.x) / 2, y: (g.start.y + g.end.y) / 2 },
-      inCropView ? null : doc.crop,
-    ));
+    const mid = composedToDevice(m, overlayPoint({
+      x: (g.start.x + g.end.x) / 2,
+      y: (g.start.y + g.end.y) / 2,
+    }));
     octx.fillStyle = "#4ea8f2";
     octx.beginPath();
     octx.arc(mid.x, mid.y, 4, 0, Math.PI * 2);
@@ -581,10 +618,10 @@ function drawOverlay() {
   }
 }
 
-/** 源坐标 → 当前可见网格坐标（裁剪视图不扣原点）。 */
-function sourceToVisible(point, crop) {
-  if (!crop) return { x: point.x, y: point.y };
-  return { x: point.x - crop.x, y: point.y - crop.y };
+/** 源坐标 → 当前画面网格坐标：旋转、裁框原点一次性由构图回执扣掉。 */
+function overlayPoint(point) {
+  if (!state.composition) return point;
+  return geometrySourceToVisible(state.composition, point, state.compositionMode);
 }
 
 // ---- 画布指针：裁剪框与渐变端点 ----
@@ -594,9 +631,8 @@ function pointerPoint(event) {
 }
 
 function pointerSource(event) {
-  const inCropView = state.tool === "crop";
-  const composed = pointerPoint(event);
-  return composedToSource(composed, inCropView ? null : current().crop);
+  if (!state.composition) return { x: Number.NaN, y: Number.NaN };
+  return visibleToSource(state.composition, pointerPoint(event), state.compositionMode);
 }
 
 function eventPoint(event) {
@@ -606,8 +642,7 @@ function eventPoint(event) {
 
 function nearHandle(event, point) {
   const m = state.mapping;
-  const inCropView = state.tool === "crop";
-  const device = composedToDevice(m, sourceToVisible(point, inCropView ? null : current().crop));
+  const device = composedToDevice(m, overlayPoint(point));
   const p = eventPoint(event);
   const backing = m.backing || 1;
   const tolerance = 14 * backing;
@@ -622,7 +657,8 @@ canvas.addEventListener("pointerdown", async (event) => {
   try {
     if (state.tool === "crop") {
       canvas.setPointerCapture(event.pointerId);
-      const start = pointerSource(event);
+      // 裁框存在 G 上：工具视图里指针落点就是 G 坐标，不反投到源
+      const start = pointerPoint(event);
       state.pendingPointer = { kind: "crop", start, end: start };
       await ensureGesture();
     } else if (state.tool === "gradient") {
@@ -647,11 +683,16 @@ canvas.addEventListener("pointermove", async (event) => {
   if (!state.pendingPointer) return;
   const drag = state.pendingPointer;
   const doc = current();
-  const point = pointerSource(event);
+  // 裁框拖拽用 G 坐标；渐变用源坐标（端点永远存 S）
+  const point = drag.kind === "crop" ? pointerPoint(event) : pointerSource(event);
   try {
     if (drag.kind === "crop") {
       drag.end = point;
-      const rect = cropFromPoints(drag.start, drag.end, state.size, 8);
+      // 裁框存在 G 上：候选框按 G 的尺寸钳，不能按源尺寸
+      const grid = state.geometryReport?.cropView
+        ? { width: state.geometryReport.cropView.grid.width, height: state.geometryReport.cropView.grid.height }
+        : state.size;
+      const rect = cropFromPoints(drag.start, drag.end, grid, 8);
       if (!rect) return;
       await applyPatches([{ kind: "crop", ...rect }]);
     } else if (drag.kind === "gradientNew") {
@@ -719,7 +760,9 @@ canvas.addEventListener("wheel", async (event) => {
   if (viewEl.value !== "full100" || state.compare || state.tool === "crop") return;
   event.preventDefault();
   const scale = canvas.width / (canvas.clientWidth || 1);
-  const composed = composedSize(state.size, current().crop);
+  const composed = state.geometryReport?.after
+    ? outputSize(state.geometryReport.after)
+    : composedSize(state.size, current().crop);
   const nx = Math.round(state.pan.x + event.deltaX * scale);
   const ny = Math.round(state.pan.y + event.deltaY * scale);
   state.pan.x = Math.max(0, Math.min(Math.max(0, composed.width - canvas.width), nx));
@@ -1162,6 +1205,11 @@ async function openPath(path) {
     state.publishedView = null;
     state.seq = 0;
     state.lastFrameSeq = 0;
+    // 切图即作废旧几何与旧映射：新图的第一帧必须先拿到自己的尺寸
+    state.geometryReport = null;
+    state.composition = null;
+    state.compositionMode = "fit";
+    state.mapping = null;
     state.pan = { x: 0, y: 0 };
     state.gesture = null;
     state.intent = 0;

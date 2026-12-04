@@ -11,12 +11,15 @@ use crate::error::ServiceError;
 use crate::preview::ViewportSignature;
 
 /// 协议版本。任何字段语义变化都要 bump，旧前端必须拒绝而不是"尽力显示"。
-pub const FRAME_VERSION: u8 = 1;
+///
+/// v2（C06 T07）：元数据带 `composition`（G／O 尺寸、构图身份与映射参数），
+/// 帧因此可以自证"属于哪份几何"；v1 前端读不到这个字段，必须拒绝。
+pub const FRAME_VERSION: u8 = 2;
 /// 元数据上限，防止一个坏长度把对端拖进大分配。
 pub const MAX_META_BYTES: usize = 64 * 1024;
 const HEADER_LEN: usize = 4;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrameMeta {
     pub version: u8,
@@ -36,6 +39,8 @@ pub struct FrameMeta {
     pub accepted: bool,
     /// 服务侧执行耗时（微秒），供 6.3 分段观测。
     pub render_us: u64,
+    /// 本帧所依据的构图：前端据它建立/核验映射，不再自己从角度重算（C06 T07）。
+    pub composition: crate::composition::CompositionWire,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +201,7 @@ mod tests {
             color_space: "srgb".to_string(),
             accepted: true,
             render_us: 1234,
+            composition: crate::composition::CompositionWire::neutral((2, 2), 3),
         }
     }
 

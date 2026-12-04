@@ -77,6 +77,7 @@ fn meta_of(frame: &lumicraft_service::PreviewFrame) -> FrameMeta {
         color_space: "srgb".to_string(),
         accepted: true,
         render_us: 0,
+        composition: lumicraft_service::CompositionWire::neutral((2, 2), 0),
     }
 }
 
