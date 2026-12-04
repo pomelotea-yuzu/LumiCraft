@@ -1893,6 +1893,24 @@ mod tests {
     }
 
     #[test]
+    fn crop_outside_the_source_quad_is_refused_as_a_whole() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        // 30° 细转 + 伸进 G 左上角的框：角落没有像素，批内顺序再合法也不行
+        assert_eq!(
+            l.apply(token, &[framing(0, 300), crop(0, 0, 20, 20)]),
+            Err(LedgerError::Document(DocumentError::CropOutsideSource))
+        );
+        assert!(!l.has_draft(), "被拒的批不得留下草稿");
+        // 同一角度、居中的内接框同批通过
+        let ok = l
+            .apply(token, &[framing(0, 300), crop(90, 40, 20, 20)])
+            .unwrap();
+        assert_eq!(ok.crop.map(|c| c.width), Some(20));
+        assert_eq!(ok.framing.angle_tenths, 300);
+    }
+
+    #[test]
     fn equivalent_composition_forms_do_not_create_revisions() {
         let mut l = ledger();
         let token = l.begin_gesture().unwrap();

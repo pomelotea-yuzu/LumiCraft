@@ -712,6 +712,10 @@ fn stored_document_error(error: &DocumentError) -> IncompatibleReason {
         DocumentError::CropEmpty
         | DocumentError::CropOverflow
         | DocumentError::CropOutOfBounds { .. }
+        | DocumentError::CropOutsideSource
+        | DocumentError::CropRequiredForAngle
+        | DocumentError::QuarterTurnsOutOfRange
+        | DocumentError::FineAngleOutOfRange
         | DocumentError::GradientNotFinite
         | DocumentError::GradientOutOfBounds
         | DocumentError::GradientTooClose => IncompatibleReason::Geometry,
@@ -1075,10 +1079,10 @@ mod tests {
                 set
             },
             crop: Some(CropRect {
-                x: 7,
-                y: 11,
-                width: 13,
-                height: 17,
+                x: 546,
+                y: 556,
+                width: 100,
+                height: 80,
             }),
             gradient: Some(LinearGradient {
                 start: GradientEnd { x: 0.0, y: 0.0 },

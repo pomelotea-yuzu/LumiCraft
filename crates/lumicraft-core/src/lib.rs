@@ -10,6 +10,7 @@ pub mod backend;
 pub mod document;
 pub mod exec;
 pub mod exposure;
+pub mod geometry;
 pub mod grid;
 pub mod neighborhood;
 pub mod op;
@@ -30,6 +31,10 @@ pub use exec::{
     target_extent,
 };
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
+pub use geometry::{
+    AspectRatio, Extent, FrameGeometry, Point, fit_crop, level_angle, reframe_crop,
+    rotate_composition, rotate_crop_clockwise, rotate_crop_counterclockwise,
+};
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
 pub use op::{BlendMode, EdgeMode, HslRange, Op};
 pub use param::{

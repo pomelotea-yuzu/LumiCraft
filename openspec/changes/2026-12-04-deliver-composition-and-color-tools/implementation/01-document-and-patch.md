@@ -36,7 +36,8 @@
 
 - **几何只到"零细转"**：`Framing::grid_extent` 只给四分之一转后的整数网格，裁框边界按它判；
   非零细转的 G 尺寸、内接裁框求解、正逆映射与源范围复核全部留给 T02。当前对非零细转只查
-  裁框形状，不查它是否落在旋转后的有效四边形内。
+  裁框形状，不查它是否落在旋转后的有效四边形内。**（T02 已补齐：见
+  [02-composition-geometry.md](02-composition-geometry.md)，此缺口关闭。）**
 - **v1 档读回尚未接入**：`DOCUMENT_SCHEMA_VERSION = 2` 已生效，schema 1 记录会被
   `DocumentError::UnsupportedSchema(1)` 拒绝并在查档处封档。这正是 T03 的范围
   （v1/v2 版本组合、先校验后迁移、封档持续、旧档测试扩展），本任务按要求不做读库迁移。

@@ -104,6 +104,8 @@ pub enum DocumentError {
         width: u32,
         height: u32,
     },
+    /// 裁框越出有效源四边形：有细转时 G 的角落没有像素，框不能伸进去。
+    CropOutsideSource,
     /// 渐变端点非有限。
     GradientNotFinite,
     /// 渐变端点越出源边界（含负值）。
@@ -146,6 +148,7 @@ impl fmt::Display for DocumentError {
             Self::CropEmpty => write!(f, "geometry.crop_empty"),
             Self::CropOverflow => write!(f, "geometry.crop_overflow"),
             Self::CropOutOfBounds { .. } => write!(f, "geometry.crop_out_of_bounds"),
+            Self::CropOutsideSource => write!(f, "geometry.crop_outside_source"),
             Self::GradientNotFinite => write!(f, "geometry.gradient_not_finite"),
             Self::GradientOutOfBounds => write!(f, "geometry.gradient_out_of_bounds"),
             Self::GradientTooClose => write!(f, "geometry.gradient_too_close"),
@@ -808,8 +811,8 @@ impl EditDocument {
     ///
     /// 全局参数逐条走 C03 校验表：表外 key 与源不适用都拒绝，不做静默忽略。
     ///
-    /// 几何只查能查的部分：零细转时 G 就是四分之一转后的整数网格，裁框边界按它判；
-    /// 非零细转的 G 要包住旋转后的边界矩形，内接范围由几何层给出并在那里复核。
+    /// 几何交给 [`crate::geometry::FrameGeometry`]：零细转时按四分之一转后的整数网格判边界，
+    /// 有细转时按有效源四边形判四角（含边界）。非零细转缺裁框由同一处拒绝。
     ///
     /// # Errors
     ///
@@ -830,16 +833,9 @@ impl EditDocument {
             })?;
         }
         self.framing.validate()?;
-        // 细转后的网格没有"整幅"可直接交付：必须持有内接裁框（设计 §D1）。
-        if self.framing.angle_tenths != 0 && self.crop.is_none() {
-            return Err(DocumentError::CropRequiredForAngle);
-        }
-        if let Some(crop) = &self.crop {
-            match self.framing.grid_extent(extent) {
-                Some(grid) => crop.validate(grid)?,
-                None => crop.validate_shape()?,
-            }
-        }
+        // 构图几何一次判完：非零细转缺框、裁框越出 G、或越出有效源四边形。
+        // 零细转时 G 就是四分之一转后的整数网格，边界比较保持整数。
+        crate::geometry::FrameGeometry::new(extent.into(), self.framing, self.crop)?;
         if let Some(gradient) = &self.gradient {
             gradient.validate(extent)?;
         }
@@ -1566,11 +1562,24 @@ mod tests {
             angled.validate(EXTENT, SourceKind::Ordinary),
             Err(DocumentError::CropRequiredForAngle)
         );
-        // 有裁框但细转后的 G 尺寸未知：此刻只查形状，不拿源尺寸冒充 G
-        let angled_with_crop = EditDocument {
+        // 细转后 G 的角落没有像素：裁框必须落在有效源四边形内
+        let outside_quad = EditDocument {
             crop: Some(CropRect {
                 x: 0,
                 y: 0,
+                width: 10,
+                height: 10,
+            }),
+            ..angled.clone()
+        };
+        assert_eq!(
+            outside_quad.validate(EXTENT, SourceKind::Ordinary),
+            Err(DocumentError::CropOutsideSource)
+        );
+        let angled_with_crop = EditDocument {
+            crop: Some(CropRect {
+                x: 45,
+                y: 20,
                 width: 10,
                 height: 10,
             }),
