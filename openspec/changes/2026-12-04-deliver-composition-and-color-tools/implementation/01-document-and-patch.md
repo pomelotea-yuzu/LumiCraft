@@ -41,10 +41,12 @@
 - **v1 档读回尚未接入**：`DOCUMENT_SCHEMA_VERSION = 2` 已生效，schema 1 记录会被
   `DocumentError::UnsupportedSchema(1)` 拒绝并在查档处封档。这正是 T03 的范围
   （v1/v2 版本组合、先校验后迁移、封档持续、旧档测试扩展），本任务按要求不做读库迁移。
+  **（T03 已补齐：见 [03-archive-versions.md](03-archive-versions.md)，此缺口关闭。）**
 - **engine 仍是 0.2.0**：v2 文档目前带 0.2.0 标签。0.3.0 与"schema ↔ engine"组合表随 T03
   的版本校验一起落，避免在组合表出现之前先写一组没有规则约束的标签。
   因此 `cargo test -- --ignored` 里 `c05_legacy_real`、`c05_restart_roundtrip` 的
-  "迁移后 0.2.0" 断言需要在 T03 一并更新。
+  "迁移后 0.2.0" 断言需要在 T03 一并更新。**（T03 已落：engine 0.3.0、组合表与断言更新，
+  见 [03-archive-versions.md](03-archive-versions.md)。）**
 - **C05 的 `legacy_archive_opens_without_write_and_migrates_on_next_commit` 现在写的是
   schema 2 记录**（用的是当前常量），它证明的是"打开不写库、下一次确认落新标签"这条路径，
   不再证明真实 v1 档的读回；真实旧档用例由 T03 重建。

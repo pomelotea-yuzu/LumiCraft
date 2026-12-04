@@ -29,6 +29,9 @@ use crate::plan::digest;
 /// v1（C04/C05）只有全局、裁剪与渐变；v2 增加构图角、曲线与颜色混合。
 pub const DOCUMENT_SCHEMA_VERSION: u32 = 2;
 
+/// C04／C05 的文档 schema：只有全局、裁剪与渐变，读档时按当时的规则校验。
+pub const LEGACY_DOCUMENT_SCHEMA_VERSION: u32 = 1;
+
 /// 四分之一转次数上限：0…3，第四次回到原构图。
 pub const MAX_QUARTER_TURNS: u8 = 3;
 
@@ -821,17 +824,7 @@ impl EditDocument {
         if self.schema != DOCUMENT_SCHEMA_VERSION {
             return Err(DocumentError::UnsupportedSchema(self.schema));
         }
-        for (key, value) in self.global.iter() {
-            let spec = spec_for_str(key)
-                .ok_or_else(|| DocumentError::UnknownGlobalKey(key.to_string()))?;
-            spec.validate(value, source).map_err(|e| match e {
-                crate::ParamError::UnsupportedForSource { .. } => {
-                    DocumentError::GlobalNotApplicable(key.to_string())
-                }
-                // 类型错、非有限、越界保留 C03 的细分错误，不再冒充「未知 key」
-                other => DocumentError::Parameter(other),
-            })?;
-        }
+        validate_global_params(&self.global, source)?;
         self.framing.validate()?;
         // 构图几何一次判完：非零细转缺框、裁框越出 G、或越出有效源四边形。
         // 零细转时 G 就是四分之一转后的整数网格，边界比较保持整数。
@@ -952,6 +945,76 @@ impl EditDocument {
     }
 }
 
+/// C04／C05 的文档形态（schema 1）：只有全局、裁剪与渐变。
+///
+/// 读旧档时**先按当时的白名单与几何规则校验这一份原文**，通过后才 `into_current`
+/// 等价映入零构图与中性颜色（设计 §D3）。先归一化再校验会把非法字段悄悄抹掉，
+/// 因此这里刻意保留原始四字段，不提供 `normalized`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyDocument {
+    /// 必须是 [`LEGACY_DOCUMENT_SCHEMA_VERSION`]。
+    pub schema: u32,
+    pub global: ParamSet,
+    /// 轴对齐裁剪，锚在方向校正后的源网格 S（当时没有构图角）。
+    pub crop: Option<CropRect>,
+    pub gradient: Option<LinearGradient>,
+}
+
+impl LegacyDocument {
+    /// 严格解析：未知字段、缺字段、类型错都算坏记录。
+    ///
+    /// # Errors
+    ///
+    /// [`DocumentError::Malformed`] 或 [`DocumentError::UnsupportedSchema`]。
+    pub fn from_json(text: &str) -> Result<Self, DocumentError> {
+        let document: Self = serde_json::from_str(text).map_err(|_| DocumentError::Malformed)?;
+        if document.schema != LEGACY_DOCUMENT_SCHEMA_VERSION {
+            return Err(DocumentError::UnsupportedSchema(document.schema));
+        }
+        Ok(document)
+    }
+
+    /// 序列化为旧版 typed JSON（读档测试与服务端取证共用）。
+    ///
+    /// # Errors
+    ///
+    /// 序列化器失败时返回 [`DocumentError::Malformed`]。
+    pub fn to_json(&self) -> Result<String, DocumentError> {
+        serde_json::to_string(self).map_err(|_| DocumentError::Malformed)
+    }
+
+    /// 按 v1 的规则校验：全局参数白名单、裁框与渐变都在源网格 S 上。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`DocumentError`]。
+    pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), DocumentError> {
+        validate_global_params(&self.global, source)?;
+        if let Some(crop) = &self.crop {
+            crop.validate(extent)?;
+        }
+        if let Some(gradient) = &self.gradient {
+            gradient.validate(extent)?;
+        }
+        Ok(())
+    }
+
+    /// 等价映入当前文档：零构图角、中性曲线与颜色混合，裁框与渐变**原样保留**。
+    ///
+    /// 零构图时 G 与 S 逐像素对齐，旧框因此不需要重算。
+    #[must_use]
+    pub fn into_current(self) -> EditDocument {
+        EditDocument {
+            schema: DOCUMENT_SCHEMA_VERSION,
+            global: self.global,
+            crop: self.crop,
+            gradient: self.gradient,
+            ..EditDocument::baseline()
+        }
+    }
+}
+
 impl From<crate::ParamError> for DocumentError {
     fn from(value: crate::ParamError) -> Self {
         match value {
@@ -960,6 +1023,24 @@ impl From<crate::ParamError> for DocumentError {
             other => Self::Parameter(other),
         }
     }
+}
+
+/// 全局参数逐条走 C03 校验表：表外 key 与源不适用都拒绝，不做静默忽略。
+///
+/// v1 与 v2 共用这一份：旧档也必须在**当时的白名单**下先过一遍，才轮得到迁移。
+fn validate_global_params(global: &ParamSet, source: SourceKind) -> Result<(), DocumentError> {
+    for (key, value) in global.iter() {
+        let spec =
+            spec_for_str(key).ok_or_else(|| DocumentError::UnknownGlobalKey(key.to_string()))?;
+        spec.validate(value, source).map_err(|e| match e {
+            crate::ParamError::UnsupportedForSource { .. } => {
+                DocumentError::GlobalNotApplicable(key.to_string())
+            }
+            // 类型错、非有限、越界保留 C03 的细分错误，不再冒充「未知 key」
+            other => DocumentError::Parameter(other),
+        })?;
+    }
+    Ok(())
 }
 
 /// 该键值是否就是规格默认值（命中即等于"用户没动过"）。
@@ -990,8 +1071,8 @@ mod tests {
     use super::{
         BandAdjust, CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves,
         DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, Framing, GLOBAL_PARAM_KEYS,
-        GradientEnd, HueBand, LOCAL_PARAM_KEYS, LinearGradient, MAX_QUARTER_TURNS, ParamScope,
-        ToneCurve, local_exposure_spec,
+        GradientEnd, HueBand, LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LegacyDocument,
+        LinearGradient, MAX_QUARTER_TURNS, ParamScope, ToneCurve, local_exposure_spec,
     };
     use crate::param::{Domain, ParamKey, ParamValue, SourceKind};
 
@@ -1929,5 +2010,62 @@ mod tests {
         }
         assert_eq!(full.validate(EXTENT, SourceKind::Ordinary), Ok(()));
         assert_eq!(full.global.iter().count(), 14);
+    }
+
+    #[test]
+    fn legacy_documents_parse_validate_on_the_source_grid_and_map_to_neutral_slices() {
+        let legacy = LegacyDocument {
+            schema: LEGACY_DOCUMENT_SCHEMA_VERSION,
+            global: doc_with_global("exposure.ev", 1.0).global,
+            crop: Some(CropRect {
+                x: 1,
+                y: 2,
+                width: 30,
+                height: 20,
+            }),
+            gradient: Some(gradient((0.0, 0.0), (50.0, 25.0), 0.5)),
+        };
+        let text = legacy.to_json().unwrap();
+        assert!(text.contains("\"schema\":1"), "{text}");
+        assert!(!text.contains("framing"), "v1 没有构图角字段: {text}");
+        let back = LegacyDocument::from_json(&text).unwrap();
+        assert_eq!(back, legacy);
+        // 按 v1 的规则在 S 上校验：越界框与非法局部曝光都拒
+        assert_eq!(legacy.validate(EXTENT, SourceKind::Ordinary), Ok(()));
+        let out_of_bounds = LegacyDocument {
+            crop: Some(CropRect {
+                x: 90,
+                y: 0,
+                width: 20,
+                height: 10,
+            }),
+            ..legacy.clone()
+        };
+        assert!(matches!(
+            out_of_bounds.validate(EXTENT, SourceKind::Ordinary),
+            Err(DocumentError::CropOutOfBounds { .. })
+        ));
+        // 迁读：零构图、中性曲线与颜色，裁框与渐变原样
+        let current = back.into_current();
+        assert_eq!(current.schema, DOCUMENT_SCHEMA_VERSION);
+        assert_eq!(current.framing, Framing::NEUTRAL);
+        assert!(current.curves.is_neutral());
+        assert!(current.color_mix.is_neutral());
+        assert_eq!(current.crop, legacy.crop);
+        assert_eq!(current.gradient, legacy.gradient);
+        assert_eq!(
+            current.global.f32(&ParamKey::new(Domain::Exposure, "ev")),
+            1.0
+        );
+        // v1 也只认自己的 schema 与四字段
+        assert_eq!(
+            LegacyDocument::from_json(&text.replace("\"schema\":1", "\"schema\":2")),
+            Err(DocumentError::UnsupportedSchema(2))
+        );
+        let extra = text.replace("\"schema\":1", "\"schema\":1,\"framing\":{}");
+        assert_eq!(
+            LegacyDocument::from_json(&extra),
+            Err(DocumentError::Malformed)
+        );
     }
 }

@@ -772,36 +772,84 @@ struct StoredRow {
     revision: i64,
     document: String,
     image_versions: String,
+    document_schema: i64,
 }
 
 fn read_row(dir: &Path, sha: &str) -> StoredRow {
     let conn = rusqlite::Connection::open(dir.join("lumicraft.edits.sqlite3")).unwrap();
     conn.query_row(
-        "SELECT revision, document, image_versions FROM photo_edit WHERE source_sha256 = ?1",
+        "SELECT revision, document, image_versions, document_schema
+           FROM photo_edit WHERE source_sha256 = ?1",
         [sha],
         |row| {
             Ok(StoredRow {
                 revision: row.get(0)?,
                 document: row.get(1)?,
                 image_versions: row.get(2)?,
+                document_schema: row.get(3)?,
             })
         },
     )
     .unwrap()
 }
 
-/// T06：旧档打开不写库、保留修订与内容身份；下一次有效确认按原事务落新标签。
-///
-/// C06/T01 起文档 schema 升到 2，本用例写入的"旧档"用的是当前 schema 常量 + 0.1.0 标签，
-/// 证明的是"打开不写库、下一次确认落新标签"这条路径；真实 v1 记录的读回与迁移由 C06/T03
-/// 重建（组合校验 + 先校验后迁移）。
+/// C05 写出的文档形态：schema 1、只有全局／裁剪／渐变。
+fn legacy_document() -> lumicraft_core::LegacyDocument {
+    lumicraft_core::LegacyDocument {
+        schema: lumicraft_core::LEGACY_DOCUMENT_SCHEMA_VERSION,
+        global: lumicraft_core::ParamSet::new(),
+        crop: None,
+        gradient: None,
+    }
+}
+
+/// 直接写一行"旧构建当年写的"记录：服务层 `save` 只接受当前版本组合。
+fn insert_legacy_row(
+    db: &Path,
+    binding: &SourceBinding,
+    revision: i64,
+    versions: &lumicraft_core::ImageVersions,
+    document: &lumicraft_core::LegacyDocument,
+) {
+    use std::os::unix::ffi::OsStrExt as _;
+    // 先让应用建库建表（真实旧档也是先有库再写记录），再按旧格式补一行。
+    let archive = Archive::open(db).unwrap();
+    let path = archive.db_path().to_path_buf();
+    drop(archive);
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO photo_edit (source_path, source_sha256, revision, document_schema,
+                                 image_versions, document, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+        rusqlite::params![
+            binding.canonical_path.as_os_str().as_bytes(),
+            binding.sha256,
+            revision,
+            i64::from(document.schema),
+            serde_json::to_string(versions).unwrap(),
+            document.to_json().unwrap()
+        ],
+    )
+    .unwrap();
+}
+
+fn previous_image_versions(ordinary: bool) -> lumicraft_core::ImageVersions {
+    lumicraft_core::ImageVersions {
+        engine: lumicraft_core::PREVIOUS_ENGINE_VERSION.into(),
+        source_interpretation: lumicraft_io::SOURCE_INTERPRETATION_VERSION.into(),
+        raw_mapping: if ordinary { None } else { Some("1".into()) },
+        codec_policy: lumicraft_io::CODEC_POLICY_VERSION.into(),
+    }
+}
+
+/// C06/T03：合法 v1（C05）记录先按旧规则校验再迁读；打开不写库，下一次确认落新版。
 #[test]
 fn legacy_archive_opens_without_write_and_migrates_on_next_commit() {
     let dir = workdir("legacy-migrate");
     let shot = source(&dir, "photo.png", [90, 120, 150, 255]);
     let db = data(&dir);
     let binding = binding_for(&shot);
-    let mut legacy = EditDocument::baseline();
+    let mut legacy = legacy_document();
     legacy
         .global
         .insert(
@@ -816,14 +864,9 @@ fn legacy_archive_opens_without_write_and_migrates_on_next_commit() {
         width: 4,
         height: 3,
     });
-    {
-        let archive = Archive::open(&db).unwrap();
-        archive
-            .save(&binding, 4, &legacy, &legacy_image_versions(true))
-            .unwrap();
-    }
+    insert_legacy_row(&db, &binding, 4, &previous_image_versions(true), &legacy);
     let before = read_row(&db, &binding.sha256);
-    let normalized_key = legacy.clone().normalized((8, 6)).content_key();
+    assert_eq!(before.document_schema, 1, "盘上仍是 C05 记录");
 
     let service = EditorService::new();
     service.attach_archive(&db).unwrap();
@@ -833,11 +876,22 @@ fn legacy_archive_opens_without_write_and_migrates_on_next_commit() {
         Some(ArchiveNote::Restored { revision: 4 })
     );
     assert_eq!(service.undo_depth(), 0, "重开不带历史");
-    assert_eq!(service.document().unwrap().content_key(), normalized_key);
+    // 迁读后就是当前文档：零构图、中性曲线与颜色，旧框与旧值原样
+    let restored = service.document().unwrap().clone();
+    assert_eq!(restored.schema, lumicraft_core::DOCUMENT_SCHEMA_VERSION);
+    assert_eq!(restored.framing, lumicraft_core::Framing::NEUTRAL);
+    assert!(restored.curves.is_neutral());
+    assert!(restored.color_mix.is_neutral());
+    assert_eq!(restored.crop, legacy.crop, "旧框原样保留");
+    assert_eq!(
+        restored.global.f32(&ParamKey::new(Domain::Exposure, "ev")),
+        1.0
+    );
     let after_open = read_row(&db, &binding.sha256);
     assert_eq!(after_open.revision, before.revision, "打开不得写库");
     assert_eq!(after_open.document, before.document);
     assert_eq!(after_open.image_versions, before.image_versions);
+    assert_eq!(after_open.document_schema, 1);
 
     let token = service.begin_gesture().unwrap();
     service
@@ -856,12 +910,33 @@ fn legacy_archive_opens_without_write_and_migrates_on_next_commit() {
 
     let migrated = read_row(&db, &binding.sha256);
     assert_eq!(migrated.revision, 5, "确认恰好推进一版");
+    assert_eq!(migrated.document_schema, 2, "下一次有效确认落新版");
     assert!(
-        migrated.image_versions.contains("\"engine\":\"0.2.0\""),
-        "下一次有效确认落新标签: {}",
+        migrated.image_versions.contains("\"engine\":\"0.3.0\""),
+        "迁移后必须写当前标签: {}",
         migrated.image_versions
     );
+    assert!(migrated.document.contains("\"schema\":2"));
     assert!(migrated.document.contains("\"f32\":1.3"));
+
+    // 接续：再开一次直接读回刚落的 v2 记录
+    let again = EditorService::new();
+    again.attach_archive(&db).unwrap();
+    again.open(&shot).unwrap();
+    assert_eq!(
+        again.archive_note(),
+        Some(ArchiveNote::Restored { revision: 5 })
+    );
+    assert_eq!(
+        again
+            .document()
+            .unwrap()
+            .global
+            .f32(&ParamKey::new(Domain::Exposure, "ev")),
+        1.3
+    );
+    assert_eq!(again.document().unwrap().crop, legacy.crop);
+    again.close_archive().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -872,7 +947,7 @@ fn incompatible_legacy_record_seals_session_and_never_overwrites() {
     let shot = source(&dir, "photo.png", [30, 60, 90, 255]);
     let db = data(&dir);
     let binding = binding_for(&shot);
-    let mut legacy = EditDocument::baseline();
+    let mut legacy = legacy_document();
     legacy
         .global
         .insert(
@@ -881,12 +956,7 @@ fn incompatible_legacy_record_seals_session_and_never_overwrites() {
             SourceKind::Ordinary,
         )
         .unwrap();
-    {
-        let archive = Archive::open(&db).unwrap();
-        archive
-            .save(&binding, 4, &legacy, &legacy_image_versions(true))
-            .unwrap();
-    }
+    insert_legacy_row(&db, &binding, 4, &legacy_image_versions(true), &legacy);
     let before = read_row(&db, &binding.sha256);
 
     let service = EditorService::new();

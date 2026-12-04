@@ -6,7 +6,7 @@
 
 - [x] **T01｜定义编辑数据与补丁。** 在 core 增加有类型的构图、曲线和颜色混合字段，统一结构校验、稳定标识和中性归一化；在 service 接入 `EditPatch`／`EditLedger`。**交出：** 默认文档、有效补丁、同批拒绝与规范化测试；不在此任务实现源边界计算或读库迁移。D3 · C06-05。（2026-12-04 完成：schema 2、`Framing`／`Curves`／`ColorMix`、四个新补丁与同批校验见 [implementation/01-document-and-patch.md](implementation/01-document-and-patch.md)；非零细转的 G 与 v1 读回分别留 T02／T03，门禁全绿）
 - [x] **T02｜实现构图几何。** 在 core 定义 S/G/O 变换、四分之一转、两点角度、裁框约束和取样范围；提供给存档、执行与桌面共用的尺寸及映射描述。**交出：** 不依赖 GUI 的正逆映射、裁框求解和源范围校验。依赖 T01。D1 · C06-01。（2026-12-04 完成：`geometry.rs` 四层坐标、拉水平、整数转框、`fit_crop`／`reframe_crop` 与文档校验接线见 [implementation/02-composition-geometry.md](implementation/02-composition-geometry.md)；像素级空角与取样判据留 T06，门禁全绿）
-- [ ] **T03｜接入存档版本与续编。** 在 archive/save 接入 v1/v2 的完整版本组合、先校验后迁移和封档，统一调用 T02 的几何校验；扩展现有旧档和 ledger 测试。**交出：** 合法旧档可编辑，坏档即使重试也不覆盖的回归入口。依赖 T01/T02。D3 · C06-05。
+- [x] **T03｜接入存档版本与续编。** 在 archive/save 接入 v1/v2 的完整版本组合、先校验后迁移和封档，统一调用 T02 的几何校验；扩展现有旧档和 ledger 测试。**交出：** 合法旧档可编辑，坏档即使重试也不覆盖的回归入口。依赖 T01/T02。D3 · C06-05。（2026-12-04 完成：版本组合表、v1 `LegacyDocument` 迁读、`SchemaMismatch`／`VersionCombination` 封档与写侧不变量见 [implementation/03-archive-versions.md](implementation/03-archive-versions.md)；ignored 真样片只改断言未跑，门禁全绿）
 
 ## B · 成像执行
 

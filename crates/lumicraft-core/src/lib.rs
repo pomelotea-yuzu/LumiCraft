@@ -23,8 +23,9 @@ pub use backend::{Backend, EngineError, Frame};
 pub use document::{
     BandAdjust, CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves,
     DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, FINE_ANGLE_LIMIT_TENTHS, Framing,
-    GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand, LOCAL_PARAM_KEYS, LinearGradient,
-    MAX_QUARTER_TURNS, ParamScope, ToneCurve, local_exposure_spec,
+    GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand, LEGACY_DOCUMENT_SCHEMA_VERSION,
+    LOCAL_PARAM_KEYS, LegacyDocument, LinearGradient, MAX_QUARTER_TURNS, ParamScope, ToneCurve,
+    local_exposure_spec,
 };
 pub use exec::{
     Composition, ExecError, execute, execute_composed, execute_full_band, execute_plan,
@@ -49,7 +50,12 @@ pub use plan::{
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 
 /// 引擎语义版本：参数迁移与工程兼容都以它为准。独立于包版本（设计 §1）。
-pub const ENGINE_VERSION: &str = "0.2.0";
+///
+/// C06 起为 0.3.0：文档 schema 2、曲线与颜色混合、构图取样。
+pub const ENGINE_VERSION: &str = "0.3.0";
 
-/// C04 写出的旧引擎版本：只允许三个旧 key，读档时按旧规则校验。
+/// C05 写出的引擎版本（文档 schema 1，十四项基础调整）。
+pub const PREVIOUS_ENGINE_VERSION: &str = "0.2.0";
+
+/// C04 写出的旧引擎版本（文档 schema 1，三个 key）：只允许三个旧 key，读档时按旧规则校验。
 pub const LEGACY_ENGINE_VERSION: &str = "0.1.0";

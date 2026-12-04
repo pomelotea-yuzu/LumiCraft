@@ -27,8 +27,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use lumicraft_core::{
-    C03_KEYS, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, ImageVersions, ParamValue,
-    SourceKind,
+    C03_KEYS, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, ImageVersions,
+    LEGACY_DOCUMENT_SCHEMA_VERSION, LegacyDocument, ParamValue, SourceKind,
 };
 
 /// 存档文件名。缓存目录与数据库分开（设计 §2）。
@@ -105,6 +105,10 @@ pub enum IncompatibleReason {
     ImageVersions,
     /// 记录里的修订号不合法（`CHECK` 之外的脏数据）。
     Revision,
+    /// 行 `document_schema` 与 JSON 里的 `schema` 不一致：两边被单独改过。
+    SchemaMismatch,
+    /// 文档 schema 与成像版本混搭（旧文档配新引擎，或反之）。
+    VersionCombination,
     /// C04 旧标签夹带了三个旧 key 之外的参数（含零值的新 key）。
     LegacyKey,
     /// C04 旧标签的普通图带了非零白平衡。
@@ -121,6 +125,8 @@ impl IncompatibleReason {
             Self::CorruptDocument => "archive.document_corrupt",
             Self::ImageVersions => "archive.image_versions",
             Self::Revision => "archive.revision_invalid",
+            Self::SchemaMismatch => "archive.schema_mismatch",
+            Self::VersionCombination => "archive.version_combination",
             Self::LegacyKey => "archive.legacy_key",
             Self::LegacyWhiteBalance => "archive.legacy_white_balance",
             Self::Geometry => "archive.geometry",
@@ -416,13 +422,9 @@ impl Archive {
                 Lookup::Clean
             });
         };
-        let Ok(schema) = u32::try_from(schema) else {
+        let Ok(row_schema) = u32::try_from(schema) else {
             return Ok(self.seal(IncompatibleReason::DocumentSchema));
         };
-        if schema != DOCUMENT_SCHEMA_VERSION {
-            // 未来版本：报告并保留，绝不用默认文档覆盖（tasks 1.3）。
-            return Ok(self.seal(IncompatibleReason::DocumentSchema));
-        }
         if revision <= 0 {
             return Ok(self.seal(IncompatibleReason::Revision));
         }
@@ -434,20 +436,49 @@ impl Archive {
         {
             return Ok(self.seal(IncompatibleReason::ImageVersions));
         }
-        let document = match EditDocument::from_json(&document_text) {
-            Ok(document) => document,
-            Err(lumicraft_core::DocumentError::UnsupportedSchema(_)) => {
-                return Ok(self.seal(IncompatibleReason::DocumentSchema));
-            }
-            Err(_) => return Ok(self.seal(IncompatibleReason::CorruptDocument)),
+        // 顺序固定：先核对行 `document_schema` 与 JSON `schema` 一致，再按组合校验
+        // （设计 §D3）。任一方被单独改过都当坏记录，不替用户猜哪边是对的。
+        let Some(json_schema) = declared_schema(&document_text) else {
+            return Ok(self.seal(IncompatibleReason::CorruptDocument));
         };
-        if let Err(reason) = validate_stored_document(&document, &stored_versions, kind, extent) {
-            return Ok(self.seal(reason));
+        if json_schema != row_schema {
+            return Ok(self.seal(IncompatibleReason::SchemaMismatch));
         }
+        if !matches!(
+            row_schema,
+            LEGACY_DOCUMENT_SCHEMA_VERSION | DOCUMENT_SCHEMA_VERSION
+        ) {
+            // 未来版本：报告并保留，绝不用默认文档覆盖（tasks 1.3）。
+            return Ok(self.seal(IncompatibleReason::DocumentSchema));
+        }
+        if !stored_versions.accepts_document_schema(row_schema) {
+            return Ok(self.seal(IncompatibleReason::VersionCombination));
+        }
+        // 各自按**当时的规则**校验原文，通过后才把 v1 等价映入当前文档。
+        let document = if row_schema == LEGACY_DOCUMENT_SCHEMA_VERSION {
+            let legacy = match LegacyDocument::from_json(&document_text) {
+                Ok(legacy) => legacy,
+                Err(error) => return Ok(self.seal(parse_failure(&error))),
+            };
+            if let Err(reason) = validate_legacy_document(&legacy, &stored_versions, kind, extent) {
+                return Ok(self.seal(reason));
+            }
+            legacy.into_current()
+        } else {
+            let document = match EditDocument::from_json(&document_text) {
+                Ok(document) => document,
+                Err(error) => return Ok(self.seal(parse_failure(&error))),
+            };
+            if let Err(reason) = validate_current_document(&document, kind, extent) {
+                return Ok(self.seal(reason));
+            }
+            document
+        };
         Ok(Lookup::Matched(StoredRecord {
             photo_id,
             revision: u64::try_from(revision).unwrap_or(u64::MAX),
-            document_schema: schema,
+            // 记的是**盘上**的 schema：旧档迁读后内存里已是当前文档，两者不是一回事。
+            document_schema: row_schema,
             image_versions: stored_versions,
             document,
         }))
@@ -474,6 +505,10 @@ impl Archive {
         if revision == 0 {
             // 修订 0 是会话基线：无档打开不写库（设计 §1）。
             return Err(ArchiveError::Rejected);
+        }
+        if !versions.accepts_document_schema(document.schema) {
+            // 读到什么就写什么：文档版本与成像版本混搭是编程错误，不落盘。
+            return Err(ArchiveError::Write("document_version"));
         }
         let json = document
             .to_json()
@@ -678,9 +713,24 @@ impl Archive {
     }
 }
 
-/// 按存档版本校验未归一化文档：旧标签只认三个旧 key，普通图白平衡只能为零。
-fn validate_stored_document(
-    document: &EditDocument,
+/// 行里的 `document_schema` 与 JSON 自述的 `schema`：两边都必须是可解释的整数。
+fn declared_schema(text: &str) -> Option<u32> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    u32::try_from(value.get("schema")?.as_u64()?).ok()
+}
+
+/// 解析失败分类：不认识的 schema 与坏 JSON 是两件事，前者要提示版本、后者提示损坏。
+fn parse_failure(error: &DocumentError) -> IncompatibleReason {
+    match error {
+        DocumentError::UnsupportedSchema(_) => IncompatibleReason::DocumentSchema,
+        _ => IncompatibleReason::CorruptDocument,
+    }
+}
+
+/// 按 v1 的规则校验原文：C04 标签只认三个旧 key，普通图白平衡只能为零；
+/// 之后才按当时的几何规则（S 网格）复核裁框与渐变，最后交给 `into_current`。
+fn validate_legacy_document(
+    document: &LegacyDocument,
     versions: &ImageVersions,
     kind: SourceKind,
     extent: (u32, u32),
@@ -702,6 +752,17 @@ fn validate_stored_document(
             }
         }
     }
+    document
+        .validate(extent, kind)
+        .map_err(|e| stored_document_error(&e))
+}
+
+/// 当前文档：白名单、源类型与构图几何都在 `EditDocument::validate` 里一次判完。
+fn validate_current_document(
+    document: &EditDocument,
+    kind: SourceKind,
+    extent: (u32, u32),
+) -> Result<(), IncompatibleReason> {
     document
         .validate(extent, kind)
         .map_err(|e| stored_document_error(&e))
@@ -749,11 +810,12 @@ mod tests {
 
     use super::{
         ARCHIVE_USER_VERSION, Archive, ArchiveError, DB_FILE_NAME, IncompatibleReason,
-        LOCK_FILE_NAME, Lookup, SourceBinding, TxBarrier,
+        LOCK_FILE_NAME, LegacyDocument, Lookup, SourceBinding, TxBarrier,
     };
     use lumicraft_core::{
-        CropRect, DOCUMENT_SCHEMA_VERSION, Domain, EditDocument, GradientEnd, ImageVersions,
-        LinearGradient, ParamKey, ParamValue, SourceKind,
+        CropRect, DOCUMENT_SCHEMA_VERSION, Domain, EditDocument, Framing, GradientEnd,
+        ImageVersions, LEGACY_DOCUMENT_SCHEMA_VERSION, LinearGradient, ParamKey, ParamValue,
+        SourceKind,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -772,11 +834,73 @@ mod tests {
 
     fn versions() -> ImageVersions {
         ImageVersions {
-            engine: "0.1.0".into(),
+            engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),
             raw_mapping: Some("1".into()),
             codec_policy: "2".into(),
         }
+    }
+
+    fn legacy_document() -> LegacyDocument {
+        LegacyDocument {
+            schema: LEGACY_DOCUMENT_SCHEMA_VERSION,
+            global: lumicraft_core::ParamSet::new(),
+            crop: None,
+            gradient: None,
+        }
+    }
+
+    /// 直接写一行"旧构建当年的写法"：`save` 只接受当前组合，旧档只能按原始行构造。
+    fn insert_row(
+        archive: &Archive,
+        bind: &SourceBinding,
+        revision: i64,
+        schema: u32,
+        versions: &ImageVersions,
+        document: &str,
+    ) {
+        let conn = rusqlite::Connection::open(archive.db_path()).unwrap();
+        conn.execute(
+            "INSERT INTO photo_edit (source_path, source_sha256, revision, document_schema,
+                                     image_versions, document, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            rusqlite::params![
+                bind.path_bytes(),
+                bind.sha256,
+                revision,
+                i64::from(schema),
+                serde_json::to_string(versions).unwrap(),
+                document
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_legacy(
+        archive: &Archive,
+        bind: &SourceBinding,
+        revision: i64,
+        document: &LegacyDocument,
+        versions: &ImageVersions,
+    ) {
+        insert_row(
+            archive,
+            bind,
+            revision,
+            LEGACY_DOCUMENT_SCHEMA_VERSION,
+            versions,
+            &document.to_json().unwrap(),
+        );
+    }
+
+    fn row_document(data_dir: &std::path::Path, sha: &str) -> String {
+        let conn = rusqlite::Connection::open(data_dir.join(DB_FILE_NAME)).unwrap();
+        conn.query_row(
+            "SELECT document FROM photo_edit WHERE source_sha256 = ?1",
+            [sha],
+            |row| row.get(0),
+        )
+        .unwrap()
     }
 
     fn binding(path: &str, sha: &str) -> SourceBinding {
@@ -927,7 +1051,14 @@ mod tests {
             a.save(&bind, 2, &document(1.0, None), &versions()).unwrap();
             a.save(&other, 1, &document(1.0, None), &versions())
                 .unwrap();
-            a.save(&third, 1, &document(1.0, None), &moved).unwrap();
+            insert_row(
+                &a,
+                &third,
+                1,
+                DOCUMENT_SCHEMA_VERSION,
+                &moved,
+                &document(1.0, None).to_json().unwrap(),
+            );
             let conn = rusqlite::Connection::open(a.db_path()).unwrap();
             conn.execute(
                 "UPDATE photo_edit SET document = '{\"schema\":1,' WHERE source_sha256 = ?1",
@@ -935,7 +1066,8 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "UPDATE photo_edit SET document_schema = 99 WHERE source_sha256 = ?1",
+                "UPDATE photo_edit SET document_schema = 99, document = '{\"schema\":99}' \
+                  WHERE source_sha256 = ?1",
                 [&other.sha256],
             )
             .unwrap();
@@ -1154,7 +1286,16 @@ mod tests {
         let ordinary_wb = binding("/tmp/legacy-wb.NEF", &"a3".repeat(32));
         let new_key = binding("/tmp/legacy-newkey.NEF", &"a4".repeat(32));
 
-        let mut zero = EditDocument::baseline();
+        let mut raw_doc = legacy_document();
+        raw_doc
+            .global
+            .insert(
+                &ParamKey::new(Domain::Exposure, "ev"),
+                ParamValue::F32(0.5),
+                SourceKind::Raw,
+            )
+            .unwrap();
+        let mut zero = legacy_document();
         zero.global
             .insert(
                 &ParamKey::new(Domain::Color, "temperature"),
@@ -1162,7 +1303,7 @@ mod tests {
                 SourceKind::Ordinary,
             )
             .unwrap();
-        let mut wb = EditDocument::baseline();
+        let mut wb = legacy_document();
         wb.global
             .insert(
                 &ParamKey::new(Domain::Color, "temperature"),
@@ -1170,7 +1311,7 @@ mod tests {
                 SourceKind::Ordinary,
             )
             .unwrap();
-        let mut new_key_doc = EditDocument::baseline();
+        let mut new_key_doc = legacy_document();
         new_key_doc
             .global
             .insert(
@@ -1181,19 +1322,22 @@ mod tests {
             .unwrap();
         {
             let a = Archive::open(&d).unwrap();
-            a.save(&raw_ok, 1, &document(0.5, None), &legacy).unwrap();
-            a.save(&ordinary_zero, 1, &zero, &legacy_ordinary).unwrap();
-            a.save(&ordinary_wb, 1, &wb, &legacy_ordinary).unwrap();
-            a.save(&new_key, 1, &new_key_doc, &legacy).unwrap();
+            insert_legacy(&a, &raw_ok, 1, &raw_doc, &legacy);
+            insert_legacy(&a, &ordinary_zero, 1, &zero, &legacy_ordinary);
+            insert_legacy(&a, &ordinary_wb, 1, &wb, &legacy_ordinary);
+            insert_legacy(&a, &new_key, 1, &new_key_doc, &legacy);
         }
         let check = |bind: &SourceBinding, kind| {
             let a = Archive::open(&d).unwrap();
             a.lookup(bind, kind, (100, 50)).unwrap()
         };
-        assert!(matches!(
-            check(&raw_ok, SourceKind::Raw),
-            Lookup::Matched(_)
-        ));
+        // 合法 v1：读回的是当前文档，盘上那条仍是 schema 1
+        let Lookup::Matched(restored) = check(&raw_ok, SourceKind::Raw) else {
+            panic!("合法 C04 旧档必须可读")
+        };
+        assert_eq!(restored.document_schema, LEGACY_DOCUMENT_SCHEMA_VERSION);
+        assert_eq!(restored.document.schema, DOCUMENT_SCHEMA_VERSION);
+        assert_eq!(restored.document.framing, Framing::NEUTRAL);
         assert!(matches!(
             check(&ordinary_zero, SourceKind::Ordinary),
             Lookup::Matched(_)
@@ -1214,26 +1358,20 @@ mod tests {
     fn legacy_geometry_codec_and_new_group_are_classified() {
         let d = dir("legacy-classify");
         let legacy = legacy_policy_versions(false);
-        let new_group = ImageVersions {
-            engine: lumicraft_core::ENGINE_VERSION.into(),
-            ..legacy.clone()
-        };
         let bad_codec = ImageVersions {
             codec_policy: "1".into(),
             ..legacy.clone()
         };
         let bad_geometry = binding("/tmp/legacy-geo.NEF", &"a5".repeat(32));
         let codec_one = binding("/tmp/legacy-codec.NEF", &"a6".repeat(32));
-        let new_doc = binding("/tmp/new-group.NEF", &"a7".repeat(32));
-        let bad_geo = EditDocument {
-            crop: Some(CropRect {
-                x: 90,
-                y: 0,
-                width: 20,
-                height: 10,
-            }),
-            ..EditDocument::baseline()
-        };
+        let current_doc = binding("/tmp/new-group.NEF", &"a7".repeat(32));
+        let mut bad_geo = legacy_document();
+        bad_geo.crop = Some(CropRect {
+            x: 90,
+            y: 0,
+            width: 20,
+            height: 10,
+        });
         let mut modern = EditDocument::baseline();
         modern
             .global
@@ -1245,10 +1383,9 @@ mod tests {
             .unwrap();
         {
             let a = Archive::open(&d).unwrap();
-            a.save(&bad_geometry, 1, &bad_geo, &legacy).unwrap();
-            a.save(&codec_one, 1, &document(0.5, None), &bad_codec)
-                .unwrap();
-            a.save(&new_doc, 1, &modern, &new_group).unwrap();
+            insert_legacy(&a, &bad_geometry, 1, &bad_geo, &legacy);
+            insert_legacy(&a, &codec_one, 1, &legacy_document(), &bad_codec);
+            a.save(&current_doc, 1, &modern, &versions()).unwrap();
         }
         let check = |bind: &SourceBinding| {
             let a = Archive::open(&d).unwrap();
@@ -1262,7 +1399,174 @@ mod tests {
             check(&codec_one),
             Lookup::Incompatible(IncompatibleReason::ImageVersions)
         );
-        assert!(matches!(check(&new_doc), Lookup::Matched(_)));
+        assert!(matches!(check(&current_doc), Lookup::Matched(_)));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "一次取证覆盖迁移与三类拒绝；拆开要重复造四条坏档"
+    )]
+    fn previous_schema_migrates_on_read_and_version_mixes_are_refused() {
+        let d = dir("schema-mix");
+        let previous = ImageVersions {
+            engine: lumicraft_core::PREVIOUS_ENGINE_VERSION.into(),
+            ..legacy_policy_versions(false)
+        };
+        let current = versions();
+        let old = binding("/tmp/c05.NEF", &"b1".repeat(32));
+        let old_with_new_engine = binding("/tmp/mix-old.NEF", &"b2".repeat(32));
+        let new_with_old_engine = binding("/tmp/mix-new.NEF", &"b3".repeat(32));
+        let shifted = binding("/tmp/schema-shift.NEF", &"b4".repeat(32));
+
+        let mut v1 = legacy_document();
+        v1.global
+            .insert(
+                &ParamKey::new(Domain::Exposure, "ev"),
+                ParamValue::F32(1.25),
+                SourceKind::Raw,
+            )
+            .unwrap();
+        v1.crop = Some(CropRect {
+            x: 10,
+            y: 5,
+            width: 40,
+            height: 20,
+        });
+        let current_doc = document(0.5, None);
+        {
+            let a = Archive::open(&d).unwrap();
+            insert_legacy(&a, &old, 4, &v1, &previous);
+            insert_legacy(&a, &old_with_new_engine, 1, &v1, &current);
+            insert_row(
+                &a,
+                &new_with_old_engine,
+                1,
+                DOCUMENT_SCHEMA_VERSION,
+                &previous,
+                &current_doc.to_json().unwrap(),
+            );
+            insert_legacy(&a, &shifted, 1, &v1, &previous);
+            let conn = rusqlite::Connection::open(a.db_path()).unwrap();
+            // 只改行、不改 JSON：两边 schema 不一致
+            conn.execute(
+                "UPDATE photo_edit SET document_schema = 2 WHERE source_sha256 = ?1",
+                [&shifted.sha256],
+            )
+            .unwrap();
+        }
+        let before = row_document(&d, &old.sha256);
+        let mixed_before = row_document(&d, &old_with_new_engine.sha256);
+
+        // 合法 C05 旧档：读回当前文档，构图与中性切片就位，旧框原样
+        {
+            let a = Archive::open(&d).unwrap();
+            let Lookup::Matched(record) = a.lookup(&old, SourceKind::Raw, (100, 50)).unwrap()
+            else {
+                panic!("合法 C05 旧档必须可读")
+            };
+            assert_eq!(record.revision, 4);
+            assert_eq!(record.document_schema, LEGACY_DOCUMENT_SCHEMA_VERSION);
+            assert_eq!(record.document.schema, DOCUMENT_SCHEMA_VERSION);
+            assert_eq!(record.document.framing, Framing::NEUTRAL);
+            assert!(record.document.curves.is_neutral());
+            assert!(record.document.color_mix.is_neutral());
+            assert_eq!(record.document.crop, v1.crop, "旧框原样保留");
+            assert_eq!(
+                record
+                    .document
+                    .global
+                    .f32(&ParamKey::new(Domain::Exposure, "ev")),
+                1.25
+            );
+        }
+        assert_eq!(row_document(&d, &old.sha256), before, "读档不得改写原行");
+
+        // 旧文档配新引擎、新文档配旧引擎：都拒绝，不做"照着新语义猜"
+        for bind in [&old_with_new_engine, &new_with_old_engine] {
+            let a = Archive::open(&d).unwrap();
+            assert_eq!(
+                a.lookup(bind, SourceKind::Raw, (100, 50)).unwrap(),
+                Lookup::Incompatible(IncompatibleReason::VersionCombination)
+            );
+        }
+        // 行 schema 与 JSON schema 被单独改过
+        {
+            let a = Archive::open(&d).unwrap();
+            assert_eq!(
+                a.lookup(&shifted, SourceKind::Raw, (100, 50)).unwrap(),
+                Lookup::Incompatible(IncompatibleReason::SchemaMismatch)
+            );
+        }
+        // 封档后连重试也不能覆盖：保存被拒，行内容保持
+        {
+            let a = Archive::open(&d).unwrap();
+            assert!(
+                a.is_sealed() || {
+                    let _ = a
+                        .lookup(&old_with_new_engine, SourceKind::Raw, (100, 50))
+                        .unwrap();
+                    true
+                }
+            );
+            assert_eq!(
+                a.save(&old_with_new_engine, 5, &document(1.0, None), &current),
+                Err(ArchiveError::Sealed)
+            );
+        }
+        assert_eq!(
+            row_document(&d, &old_with_new_engine.sha256),
+            mixed_before,
+            "坏档即使在重试后也不得改写"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn current_documents_are_geometry_checked_on_read() {
+        let d = dir("current-geometry");
+        let no_crop = binding("/tmp/angle-nocrop.NEF", &"c1".repeat(32));
+        let outside = binding("/tmp/angle-outside.NEF", &"c2".repeat(32));
+        let mut angled = EditDocument::baseline();
+        angled.framing = Framing {
+            quarter_turns: 0,
+            angle_tenths: 300,
+        };
+        let mut cropped = angled.clone();
+        cropped.crop = Some(CropRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
+        {
+            let a = Archive::open(&d).unwrap();
+            insert_row(
+                &a,
+                &no_crop,
+                1,
+                DOCUMENT_SCHEMA_VERSION,
+                &versions(),
+                &angled.to_json().unwrap(),
+            );
+            insert_row(
+                &a,
+                &outside,
+                1,
+                DOCUMENT_SCHEMA_VERSION,
+                &versions(),
+                &cropped.to_json().unwrap(),
+            );
+        }
+        // 非零细转缺框、框伸进 G 没有像素的角落：读档即拒，不"重画成默认值"
+        for bind in [&no_crop, &outside] {
+            let a = Archive::open(&d).unwrap();
+            assert_eq!(
+                a.lookup(bind, SourceKind::Raw, (100, 50)).unwrap(),
+                Lookup::Incompatible(IncompatibleReason::Geometry)
+            );
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 }

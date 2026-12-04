@@ -481,10 +481,10 @@ mod tests {
 
     fn versions() -> ImageVersions {
         ImageVersions {
-            engine: "0.1.0".into(),
+            engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),
             raw_mapping: Some("1".into()),
-            codec_policy: "1".into(),
+            codec_policy: "2".into(),
         }
     }
 

@@ -137,11 +137,11 @@ fn real_c04_archive_opens_without_write_then_migrates() {
     for (row, old) in after.iter().zip(before_open.iter()) {
         assert_eq!(row.revision, old.revision + 1, "恰好推进一版");
         assert!(
-            row.image_versions.contains("\"engine\":\"0.2.0\""),
-            "迁移后必须写新标签: {}",
+            row.image_versions.contains("\"engine\":\"0.3.0\""),
+            "迁移后必须写当前标签: {}",
             row.image_versions
         );
-        assert_eq!(row.document_schema, old.document_schema);
+        assert_eq!(row.document_schema, 2, "迁移后落当前文档版本");
         assert_eq!(row.source_sha256, old.source_sha256);
     }
 

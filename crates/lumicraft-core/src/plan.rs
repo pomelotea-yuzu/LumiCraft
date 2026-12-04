@@ -59,16 +59,37 @@ pub struct ImageVersions {
 }
 
 impl ImageVersions {
-    /// 本构建接受的完整版本组：engine 0.1.0（旧）或 0.2.0，
+    /// 本构建接受的完整版本组：engine 0.1.0（C04）、0.2.0（C05）或 0.3.0（C06），
     /// 解释与编码策略固定，RAW 映射只允许空或 "1"。
+    ///
+    /// 只回答"这组版本标记本身能不能读"，schema 与 engine 的配对由
+    /// [`Self::accepts_document_schema`] 判。
     #[must_use]
     pub fn is_supported_group(&self) -> bool {
         matches!(
             self.engine.as_str(),
-            crate::LEGACY_ENGINE_VERSION | crate::ENGINE_VERSION
+            crate::LEGACY_ENGINE_VERSION | crate::PREVIOUS_ENGINE_VERSION | crate::ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
+    }
+
+    /// 文档 schema 与成像版本的合法组合（设计 §D3）。
+    ///
+    /// - schema 1（C04／C05）：engine 0.1.0 或 0.2.0；
+    /// - schema 2（C06）：engine 0.3.0。
+    ///
+    /// 混搭（旧文档配新引擎、或新文档配旧引擎）一律拒绝，不做"照着新语义猜"。
+    #[must_use]
+    pub fn accepts_document_schema(&self, schema: u32) -> bool {
+        match schema {
+            crate::document::LEGACY_DOCUMENT_SCHEMA_VERSION => matches!(
+                self.engine.as_str(),
+                crate::LEGACY_ENGINE_VERSION | crate::PREVIOUS_ENGINE_VERSION
+            ),
+            crate::DOCUMENT_SCHEMA_VERSION => self.engine == crate::ENGINE_VERSION,
+            _ => false,
+        }
     }
 
     /// C04 旧标签：文档只允许三个旧 key，普通图白平衡只能为零或缺席。
@@ -1729,5 +1750,35 @@ mod tests {
         pub const RAW_ID: &str = "761a00829f851403";
         pub const RAW_FULL: &str = "7e4ee8932a45101b";
         pub const RAW_FIT: &str = "11ba17596af36067";
+    }
+
+    #[test]
+    fn document_schema_and_engine_must_be_a_known_pair() {
+        let group = |engine: &str| ImageVersions {
+            engine: engine.into(),
+            source_interpretation: "1".into(),
+            raw_mapping: None,
+            codec_policy: "2".into(),
+        };
+        for engine in [crate::LEGACY_ENGINE_VERSION, crate::PREVIOUS_ENGINE_VERSION] {
+            let versions = group(engine);
+            assert!(versions.is_supported_group(), "{engine} 仍可读");
+            assert!(
+                versions.accepts_document_schema(crate::document::LEGACY_DOCUMENT_SCHEMA_VERSION)
+            );
+            assert!(!versions.accepts_document_schema(crate::DOCUMENT_SCHEMA_VERSION));
+        }
+        let current = group(crate::ENGINE_VERSION);
+        assert!(current.is_supported_group());
+        assert!(current.accepts_document_schema(crate::DOCUMENT_SCHEMA_VERSION));
+        assert!(!current.accepts_document_schema(crate::document::LEGACY_DOCUMENT_SCHEMA_VERSION));
+        assert!(!current.accepts_document_schema(3), "未来 schema 不认识");
+        assert!(!group("0.9.0").is_supported_group(), "未来引擎不认识");
+        // 编码策略变化仍整组拒绝
+        let wrong_codec = ImageVersions {
+            codec_policy: "1".into(),
+            ..current
+        };
+        assert!(!wrong_codec.is_supported_group());
     }
 }
