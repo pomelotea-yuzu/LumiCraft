@@ -837,7 +837,6 @@ pub fn reframe_crop(
         f64::from(start.y) + f64::from(start.height) / 2.0,
     ));
     let center = next.source_to_grid(center);
-    let ratio = aspect.unwrap_or_else(|| AspectRatio::new(start.width, start.height));
     // 用一个"以映射中心为中点、与原框同尺寸"的候选，交给同一套收回逻辑。
     let half_w = f64::from(start.width) / 2.0;
     let half_h = f64::from(start.height) / 2.0;
@@ -847,27 +846,36 @@ pub fn reframe_crop(
         width: start.width,
         height: start.height,
     };
-    let fitted = if next.framing().angle_tenths == 0 {
-        fit_crop(&next, desired, Some(ratio))
-    } else {
-        fit_about(
-            &next,
-            center,
-            f64::from(start.width),
-            f64::from(start.height),
-            Some(ratio),
-        )
-        .or_else(|| {
-            // 原中心无解：向图心移动后重试（设计 §D1）。
-            fit_about(
-                &next,
-                next.grid_center(),
-                f64::from(start.width),
-                f64::from(start.height),
-                Some(ratio),
-            )
-        })
-    };
+    // 比例锁：调用方给了锁就**只认这条锁**（锁不上就拒绝，不悄悄放宽）；
+    // 没给锁时先试着按起始框的比例落整数框，退一步才是"等比缩小 + 向内取整"。
+    // 后者是必要的：未裁全幅细转时起始框比例可能是 447:365 这种粗比，
+    // 整数倍收缩一档就归零，只有精确锁会必然无解（T08 拉水平踩到）。
+    let mut locks: Vec<Option<AspectRatio>> =
+        vec![aspect.or(Some(AspectRatio::new(start.width, start.height)))];
+    if aspect.is_none() {
+        locks.push(None);
+    }
+    let mut fitted = None;
+    'search: for lock in locks {
+        for center in [center, next.grid_center()] {
+            // 原中心无解时向图心移动后重试（设计 §D1）。
+            let candidate = if next.framing().angle_tenths == 0 {
+                fit_crop(&next, desired, lock)
+            } else {
+                fit_about(
+                    &next,
+                    center,
+                    f64::from(start.width),
+                    f64::from(start.height),
+                    lock,
+                )
+            };
+            if candidate.is_some() {
+                fitted = candidate;
+                break 'search;
+            }
+        }
+    }
     fitted.filter(|crop| next.contains_crop(*crop))
 }
 
@@ -1336,6 +1344,28 @@ mod tests {
             "无解中心向图心移动：{center:?}"
         );
         assert!(geometry.contains_crop(moved));
+    }
+
+    #[test]
+    fn reframe_from_the_uncropped_frame_survives_a_coarse_ratio() {
+        // 未裁全幅做细转：起始框的宽高就是 G 的尺寸（可能是 447:365 这种粗比）。
+        // 精确整数锁收缩一档就归零，必须退回"等比缩小 + 向内取整"，不能判无解。
+        let source = Extent::new(400, 300);
+        let from = Framing {
+            quarter_turns: 0,
+            angle_tenths: 100,
+        };
+        let to = Framing {
+            quarter_turns: 0,
+            angle_tenths: 50,
+        };
+        let crop = reframe_crop(source, from, None, to, None).expect("未裁全幅细转必须有解");
+        let geometry = FrameGeometry::new(source, to, Some(crop)).unwrap();
+        assert!(geometry.contains_crop(crop));
+        assert!(crop.width > source.width / 2, "框不该被粗比压成一条");
+        // 明确的比例锁仍然只认锁：锁不上就拒绝，不悄悄放宽
+        let locked = reframe_crop(source, from, None, to, Some(AspectRatio::new(97, 61)));
+        assert!(locked.is_none_or(|crop| crop.width % 97 == 0));
     }
 
     #[test]

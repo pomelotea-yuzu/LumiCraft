@@ -323,7 +323,7 @@ pub struct FrontendTraceReq {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchReq {
-    /// "global" | "crop" | "gradient"
+    /// "global" | "crop" | "gradient" | "framing"
     pub kind: String,
     #[serde(default)]
     pub key: Option<String>,
@@ -346,6 +346,11 @@ pub struct PatchReq {
     pub end: Option<WirePoint>,
     #[serde(default)]
     pub exposure: Option<f32>,
+    /// `kind = "framing"`：四分之一转与细转（C06 T08）。
+    #[serde(default)]
+    pub quarter_turns: Option<u8>,
+    #[serde(default)]
+    pub angle_tenths: Option<i16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -441,6 +446,16 @@ fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                     height,
                 }))
             }
+        }
+        "framing" => {
+            let (Some(quarter_turns), Some(angle_tenths)) = (req.quarter_turns, req.angle_tenths)
+            else {
+                return Err("framing patch needs quarterTurns and angleTenths");
+            };
+            EditPatch::Framing(lumicraft_core::Framing {
+                quarter_turns,
+                angle_tenths,
+            })
         }
         "gradient" => {
             if clear {
@@ -543,6 +558,153 @@ fn viewport_of(wire: &WireViewport) -> ViewportSignature {
         dpr_milli: wire.dpr_milli,
         pan_x: wire.pan_x,
         pan_y: wire.pan_y,
+    }
+}
+
+/// C06 T08：构图工具的一次操作 → 新的构图角与裁框（**纯计算**，不动账本）。
+///
+/// 输入是前端手里那份当前候选（framing + crop）：旋转、角度、拉水平、比例、重置都在 core
+/// 的几何层求解，前端只负责把结果当作同一批补丁提交。这样"角度与为它收回的裁框同批"
+/// 仍然是账本的一条规则，而不是两处各算一半。
+///
+/// # Errors
+///
+/// 没有会话，或该操作在当前几何下无解（`compose.no_solution` 等）。
+#[tauri::command]
+pub fn prod_compose(
+    state: State<'_, ProdState>,
+    req: ComposeReq,
+) -> Result<serde_json::Value, String> {
+    let extent = state
+        .service
+        .open_info()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?
+        .effective_size;
+    let source = lumicraft_core::Extent::new(extent.0, extent.1);
+    let (framing, crop) =
+        compose_next(source, req).map_err(|code| state.fail(ServiceError::Fault(code)))?;
+    Ok(json!({
+        "framing": {
+            "quarterTurns": framing.quarter_turns,
+            "angleTenths": framing.angle_tenths,
+        },
+        "crop": crop.map(|c| json!({
+            "x": c.x, "y": c.y, "width": c.width, "height": c.height,
+        })),
+    }))
+}
+
+/// 构图工具请求：当前候选 + 一次操作。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeReq {
+    /// "rotate" | "angle" | "level" | "aspect" | "reset"
+    pub op: String,
+    /// 当前候选的构图角（工具视图里就是草稿的值）。
+    pub framing: WireFraming,
+    /// 当前候选的裁框（G 上）；`None` 表示零细转的整幅。
+    #[serde(default)]
+    pub crop: Option<WireCrop>,
+    #[serde(default)]
+    pub clockwise: bool,
+    /// `op = "angle"`：目标细转（0.1°）。
+    #[serde(default)]
+    pub tenths: Option<i16>,
+    /// `op = "level"`：两点在**当前 G** 里。
+    #[serde(default)]
+    pub from: Option<WirePoint>,
+    #[serde(default)]
+    pub to: Option<WirePoint>,
+    /// `op = "aspect"`：`"16:9"` 之类的比例锁；空串／缺省是自由。
+    #[serde(default)]
+    pub aspect: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireFraming {
+    pub quarter_turns: u8,
+    pub angle_tenths: i16,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn parse_aspect(text: Option<&str>) -> Option<lumicraft_core::AspectRatio> {
+    let text = text?.trim();
+    let (width, height) = text.split_once(':')?;
+    let width: u32 = width.parse().ok()?;
+    let height: u32 = height.parse().ok()?;
+    (width > 0 && height > 0).then(|| lumicraft_core::AspectRatio::new(width, height))
+}
+
+/// 纯几何：把一次构图操作解成新的（构图角，裁框）。
+fn compose_next(
+    source: lumicraft_core::Extent,
+    req: ComposeReq,
+) -> Result<(lumicraft_core::Framing, Option<CropRect>), &'static str> {
+    use lumicraft_core::{AspectRatio, FrameGeometry, Framing, Point, fit_crop, level_angle};
+
+    let framing = Framing {
+        quarter_turns: req.framing.quarter_turns,
+        angle_tenths: req.framing.angle_tenths,
+    };
+    let crop = req.crop.map(|c| CropRect {
+        x: c.x,
+        y: c.y,
+        width: c.width,
+        height: c.height,
+    });
+    let aspect: Option<AspectRatio> = parse_aspect(req.aspect.as_deref());
+    match req.op.as_str() {
+        "rotate" => lumicraft_core::rotate_composition(source, framing, crop, req.clockwise)
+            .map_err(|_| "compose.no_solution"),
+        "angle" | "level" => {
+            let tenths = if req.op == "level" {
+                let (Some(from), Some(to)) = (req.from.as_ref(), req.to.as_ref()) else {
+                    return Err("compose.invalid_line");
+                };
+                level_angle(
+                    framing.angle_tenths,
+                    Point::new(f64::from(from.x), f64::from(from.y)),
+                    Point::new(f64::from(to.x), f64::from(to.y)),
+                )
+                .ok_or("compose.invalid_line")?
+            } else {
+                req.tenths.ok_or("compose.invalid_tenths")?
+            };
+            let next = Framing {
+                quarter_turns: framing.quarter_turns,
+                angle_tenths: tenths,
+            };
+            next.validate().map_err(|_| "compose.invalid_tenths")?;
+            if next == framing {
+                return Ok((framing, crop));
+            }
+            if next.angle_tenths == 0 && crop.is_none() {
+                // 纯四分之一转允许省略裁框：整幅就是合法成片
+                return Ok((next, None));
+            }
+            let fitted = lumicraft_core::reframe_crop(source, framing, crop, next, aspect)
+                .ok_or("compose.no_solution")?;
+            Ok((next, Some(fitted)))
+        }
+        "aspect" => {
+            let geometry =
+                FrameGeometry::grid_of(source, framing).map_err(|_| "compose.invalid_framing")?;
+            let grid = geometry.grid();
+            let desired = crop.unwrap_or_else(|| CropRect::full(grid.width, grid.height));
+            let fitted = fit_crop(&geometry, desired, aspect).ok_or("compose.no_solution")?;
+            Ok((framing, Some(fitted)))
+        }
+        "reset" => Ok((Framing::NEUTRAL, None)),
+        _ => Err("compose.unknown_op"),
     }
 }
 
@@ -1589,6 +1751,187 @@ mod tests {
                 &dir,
             )
             .is_ok()
+        );
+    }
+
+    // ---- C06 T08：构图工具的一次操作 ----
+
+    fn compose_req(op: &str) -> ComposeReq {
+        ComposeReq {
+            op: op.to_string(),
+            framing: WireFraming {
+                quarter_turns: 0,
+                angle_tenths: 0,
+            },
+            crop: None,
+            clockwise: true,
+            tenths: None,
+            from: None,
+            to: None,
+            aspect: None,
+        }
+    }
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> WireCrop {
+        WireCrop {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn rotate_turns_the_frame_and_carries_the_crop_as_integers() {
+        let source = lumicraft_core::Extent::new(400, 300);
+        let mut req = compose_req("rotate");
+        req.crop = Some(rect(10, 20, 100, 60));
+        let (framing, crop) = compose_next(source, req).unwrap();
+        assert_eq!(framing.quarter_turns, 1);
+        let crop = crop.expect("有裁框时旋转后仍是裁框");
+        // 顺时针：x' = 旧 G 高 − y − h，y' = x，宽高互换
+        assert_eq!((crop.x, crop.y), (300 - 20 - 60, 10));
+        assert_eq!((crop.width, crop.height), (60, 100));
+
+        // 连续四次回到同一构图与同一裁框
+        let mut framing_now = lumicraft_core::Framing::NEUTRAL;
+        let mut crop_now = Some(CropRect {
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 60,
+        });
+        for _ in 0..4 {
+            let mut req = compose_req("rotate");
+            req.framing = WireFraming {
+                quarter_turns: framing_now.quarter_turns,
+                angle_tenths: framing_now.angle_tenths,
+            };
+            req.crop = crop_now.map(|c| rect(c.x, c.y, c.width, c.height));
+            let (next, next_crop) = compose_next(source, req).unwrap();
+            framing_now = next;
+            crop_now = next_crop;
+        }
+        assert_eq!(framing_now, lumicraft_core::Framing::NEUTRAL);
+        assert_eq!(
+            crop_now.map(|c| (c.x, c.y, c.width, c.height)),
+            Some((10, 20, 100, 60))
+        );
+    }
+
+    #[test]
+    fn angle_changes_reframe_the_crop_and_return_to_zero() {
+        let source = lumicraft_core::Extent::new(400, 300);
+        let mut req = compose_req("angle");
+        req.tenths = Some(200);
+        req.crop = Some(rect(10, 10, 380, 280));
+        let (framing, crop) = compose_next(source, req).unwrap();
+        assert_eq!(framing.angle_tenths, 200);
+        let crop = crop.expect("细转必须有内接裁框");
+        // 新裁框必须落在新 G 的源四边形内
+        let geometry = lumicraft_core::FrameGeometry::new(source, framing, Some(crop)).unwrap();
+        assert!(geometry.contains_crop(crop));
+        assert!(crop.width >= 1 && crop.height >= 1);
+
+        // 角度回 0：裁框保留且合法，不强制清空
+        let mut back = compose_req("angle");
+        back.framing = WireFraming {
+            quarter_turns: 0,
+            angle_tenths: 200,
+        };
+        back.tenths = Some(0);
+        back.crop = Some(rect(crop.x, crop.y, crop.width, crop.height));
+        let (framing, crop) = compose_next(source, back).unwrap();
+        assert_eq!(framing, lumicraft_core::Framing::NEUTRAL);
+        assert!(crop.is_some(), "回零不该把用户框丢掉");
+    }
+
+    #[test]
+    fn level_cancels_the_drawn_slope_and_ignores_direction() {
+        let source = lumicraft_core::Extent::new(400, 300);
+        let mut req = compose_req("level");
+        req.framing = WireFraming {
+            quarter_turns: 0,
+            angle_tenths: 100,
+        };
+        // 画一条向右下 5° 的线：当前 +10° 应被抵消到 +5°
+        let dx = 100.0f32;
+        let dy = dx * 5.0f32.to_radians().tan();
+        req.from = Some(WirePoint { x: 50.0, y: 50.0 });
+        req.to = Some(WirePoint {
+            x: 50.0 + dx,
+            y: 50.0 + dy,
+        });
+        let (framing, _) = compose_next(source, req).unwrap();
+        assert_eq!(framing.angle_tenths, 50);
+
+        // 反向画同一条线结果相同
+        let mut reverse = compose_req("level");
+        reverse.framing = WireFraming {
+            quarter_turns: 0,
+            angle_tenths: 100,
+        };
+        reverse.from = Some(WirePoint {
+            x: 150.0,
+            y: 50.0 + dy,
+        });
+        reverse.to = Some(WirePoint { x: 50.0, y: 50.0 });
+        let (framing_rev, _) = compose_next(source, reverse).unwrap();
+        assert_eq!(framing_rev.angle_tenths, 50);
+
+        // 退化线段：明确拒绝而不是猜一个角度
+        let mut degenerate = compose_req("level");
+        degenerate.from = Some(WirePoint { x: 10.0, y: 10.0 });
+        degenerate.to = Some(WirePoint { x: 10.0, y: 10.0 });
+        assert_eq!(
+            compose_next(source, degenerate),
+            Err("compose.invalid_line")
+        );
+    }
+
+    #[test]
+    fn aspect_refits_the_current_box_without_growing_it() {
+        let source = lumicraft_core::Extent::new(400, 300);
+        let mut req = compose_req("aspect");
+        req.crop = Some(rect(0, 0, 400, 300));
+        req.aspect = Some("16:9".to_string());
+        let (framing, crop) = compose_next(source, req).unwrap();
+        assert_eq!(framing, lumicraft_core::Framing::NEUTRAL);
+        let crop = crop.unwrap();
+        assert_eq!(
+            (crop.width, crop.height),
+            (400, 225),
+            "只缩不放，落最简整数比"
+        );
+        assert!(crop.x == 0 && crop.y == (300 - 225) / 2, "在框内居中");
+
+        // 当前候选仍是比例锁内的框时原样保留
+        let mut again = compose_req("aspect");
+        again.crop = Some(rect(crop.x, crop.y, crop.width, crop.height));
+        again.aspect = Some("16:9".to_string());
+        let (_, same) = compose_next(source, again).unwrap();
+        assert_eq!(
+            same.map(|c| (c.x, c.y, c.width, c.height)),
+            Some((crop.x, crop.y, 400, 225))
+        );
+    }
+
+    #[test]
+    fn reset_returns_to_the_neutral_full_frame() {
+        let source = lumicraft_core::Extent::new(400, 300);
+        let mut req = compose_req("reset");
+        req.framing = WireFraming {
+            quarter_turns: 2,
+            angle_tenths: -150,
+        };
+        req.crop = Some(rect(10, 10, 50, 40));
+        let (framing, crop) = compose_next(source, req).unwrap();
+        assert_eq!(framing, lumicraft_core::Framing::NEUTRAL);
+        assert_eq!(crop, None);
+        // 未知操作明确报错，不静默返回原值
+        assert_eq!(
+            compose_next(source, compose_req("magnify")),
+            Err("compose.unknown_op")
         );
     }
 }

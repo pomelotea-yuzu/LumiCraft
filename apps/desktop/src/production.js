@@ -6,7 +6,6 @@ import {
   clampRegion,
   compareTarget,
   composedSize,
-  cropFromPoints,
   frameMapping,
   gradientUsable,
   gradientWeight,
@@ -22,6 +21,8 @@ import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
 import {
   clampOutputRegion,
+  composePatches,
+  cropWithAspect,
   outputSize,
   sourceToVisible as geometrySourceToVisible,
   visibleGrid,
@@ -44,6 +45,10 @@ const formatEl = document.getElementById("format");
 const saveChip = document.getElementById("save-chip");
 const undoBtn = document.getElementById("undo");
 const redoBtn = document.getElementById("redo");
+const cropBarEl = document.getElementById("crop-bar");
+const aspectEl = document.getElementById("aspect");
+const angleEl = document.getElementById("angle");
+const levelBtn = document.getElementById("level");
 const leaveEl = document.getElementById("leave");
 const leaveText = document.getElementById("leave-text");
 
@@ -78,6 +83,10 @@ const state = {
   geometryReport: null,
   composition: null,
   compositionMode: "fit",
+  // 构图工具：比例锁只在本次操作生效，不入档；拉水平是一次两点手势
+  cropAspect: "",
+  levelling: false,
+  levelLine: null,
   save: "detached",
   compare: false,
   // 服务侧离页冻结的权威回显：取消离页只解这一成因，不顺手解开「前」。
@@ -129,6 +138,78 @@ function syncControlsFrom(doc) {
     state.panel.setValues(values);
   }
   applyEditLock(doc);
+  syncCropBar(doc);
+}
+
+/** 文档里的构图角是 snake_case（存档形态），线上补丁是 camelCase：只在边界换算一次。 */
+function framingOf(doc) {
+  const framing = doc?.framing ?? {};
+  return {
+    quarterTurns: framing.quarterTurns ?? framing.quarter_turns ?? 0,
+    angleTenths: framing.angleTenths ?? framing.angle_tenths ?? 0,
+  };
+}
+
+/** 构图工具条：只在该工具下出现；角度值始终从候选文档回读（不另存一份）。 */
+function syncCropBar(doc) {
+  const target = doc ?? current();
+  const tenths = framingOf(target).angleTenths;
+  cropBarEl.hidden = state.tool !== "crop";
+  if (document.activeElement !== angleEl) angleEl.value = (tenths / 10).toFixed(1);
+  const locked = state.compare || state.serviceFrozen;
+  for (const id of ["rotate-left", "rotate-right", "level", "crop-reset", "crop-cancel"]) {
+    document.getElementById(id).disabled = locked;
+  }
+  angleEl.disabled = locked;
+  aspectEl.disabled = locked;
+  levelBtn.textContent = state.levelling ? "拉水平中…（在画面上画一条水平线）" : "拉水平";
+  document.body.dataset.levelling = state.levelling ? "1" : "0";
+}
+
+/**
+ * 构图工具的一次操作：由 Rust 的几何层解出新的构图角与裁框，再作为**同一批**补丁提交。
+ * 前端不自己算旋转后的裁框：角度与为它收回的裁框必须同批落地。
+ */
+async function composeAndApply(op) {
+  if (state.compare || state.serviceFrozen) throw new Error("当前不可编辑");
+  const doc = current();
+  const out = await invoke("prod_compose", {
+    req: {
+      op: op.kind,
+      framing: framingOf(doc),
+      crop: doc.crop ? { ...doc.crop } : null,
+      clockwise: Boolean(op.clockwise),
+      tenths: op.tenths ?? null,
+      from: op.from ?? null,
+      to: op.to ?? null,
+      aspect: state.cropAspect || null,
+    },
+  });
+  clearError();
+  await applyPatches(composePatches(out), { commit: true });
+}
+
+/** `"16:9"` → 16/9；空串／非法 → null（自由框）。 */
+function ratioOf(text) {
+  if (!text) return null;
+  const [width, height] = String(text).split(":").map(Number);
+  return width > 0 && height > 0 ? width / height : null;
+}
+
+function exitLevelMode() {
+  if (!state.levelling && !state.levelLine) return;
+  state.levelling = false;
+  state.levelLine = null;
+  syncCropBar(current());
+  drawOverlay();
+}
+
+async function runCompose(op) {
+  try {
+    await composeAndApply(op);
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
 }
 
 /**
@@ -147,6 +228,7 @@ function applyEditLock(doc) {
   const on = state.historyOn ?? { undo: false, redo: false };
   undoBtn.disabled = locked || !on.undo;
   redoBtn.disabled = locked || !on.redo;
+  syncCropBar(target);
 }
 
 // 保存落库是后台线程的事，回执不会自己推给页面：不盯一下，角标会一直停在「保存中」，
@@ -588,6 +670,18 @@ function drawOverlay() {
     octx.fillRect(0, a.y, a.x, b.y - a.y);
     octx.fillRect(b.x, a.y, overlay.width - b.x, b.y - a.y);
   }
+  if (state.levelLine) {
+    const a = composedToDevice(m, state.levelLine.start);
+    const b = composedToDevice(m, state.levelLine.end);
+    octx.strokeStyle = "#f2c14e";
+    octx.lineWidth = 2;
+    octx.setLineDash([6, 4]);
+    octx.beginPath();
+    octx.moveTo(a.x, a.y);
+    octx.lineTo(b.x, b.y);
+    octx.stroke();
+    octx.setLineDash([]);
+  }
   if (doc.gradient) {
     const g = doc.gradient;
     const start = composedToDevice(m, overlayPoint(g.start));
@@ -655,6 +749,14 @@ canvas.addEventListener("pointerdown", async (event) => {
   if (!state.sourceId || state.compare) return;
   const doc = current();
   try {
+    if (state.levelling && state.tool === "crop") {
+      // 拉水平：一条两点线，松手时交给 Rust 求角度，预览中只画线
+      canvas.setPointerCapture(event.pointerId);
+      const start = pointerPoint(event);
+      state.levelLine = { start, end: start };
+      drawOverlay();
+      return;
+    }
     if (state.tool === "crop") {
       canvas.setPointerCapture(event.pointerId);
       // 裁框存在 G 上：工具视图里指针落点就是 G 坐标，不反投到源
@@ -680,6 +782,11 @@ canvas.addEventListener("pointerdown", async (event) => {
 });
 
 canvas.addEventListener("pointermove", async (event) => {
+  if (state.levelLine) {
+    state.levelLine.end = pointerPoint(event);
+    drawOverlay();
+    return;
+  }
   if (!state.pendingPointer) return;
   const drag = state.pendingPointer;
   const doc = current();
@@ -692,7 +799,8 @@ canvas.addEventListener("pointermove", async (event) => {
       const grid = state.geometryReport?.cropView
         ? { width: state.geometryReport.cropView.grid.width, height: state.geometryReport.cropView.grid.height }
         : state.size;
-      const rect = cropFromPoints(drag.start, drag.end, grid, 8);
+      const ratio = ratioOf(state.cropAspect);
+      const rect = cropWithAspect(drag.start, drag.end, grid, ratio, 8);
       if (!rect) return;
       await applyPatches([{ kind: "crop", ...rect }]);
     } else if (drag.kind === "gradientNew") {
@@ -739,11 +847,35 @@ async function endPointerDrag() {
   await commitGesture();
 }
 
-canvas.addEventListener("pointerup", endPointerDrag);
+canvas.addEventListener("pointerup", async () => {
+  if (state.levelLine) {
+    const line = state.levelLine;
+    state.levelLine = null;
+    drawOverlay();
+    const span = Math.hypot(line.end.x - line.start.x, line.end.y - line.start.y);
+    if (span < 8) {
+      status("拉水平：线太短，请沿画面里的水平方向画长一点");
+      return;
+    }
+    try {
+      await composeAndApply({ kind: "level", from: line.start, to: line.end });
+      exitLevelMode();
+      status(`拉水平：已校正到 ${(Number(angleEl.value) || 0).toFixed(1)}°`);
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+    return;
+  }
+  await endPointerDrag();
+});
 canvas.addEventListener("pointercancel", async () => {
-  // 未完成的手势整笔作废，不留在另一张图上
+  // 未完成的手势整笔作废，不留在另一张图上；画了一半的拉水平线也一并丢掉
   const had = state.pendingPointer;
   state.pendingPointer = null;
+  if (state.levelLine) {
+    state.levelLine = null;
+    drawOverlay();
+  }
   if (had) await cancelGesture();
 });
 
@@ -994,6 +1126,7 @@ document.getElementById("compare").addEventListener("click", async () => {
     if (!state.compare) {
       await cancelGesture();
       patchQueue.discard();
+      exitLevelMode();
       // 对比切换会推进服务侧渲染代次；不回填的话首帧必被帧闸判成 stale_edit。
       const out = await invoke("prod_compare_enter");
       state.compare = true;
@@ -1022,10 +1155,61 @@ document.getElementById("compare").addEventListener("click", async () => {
 
 toolEl.addEventListener("change", async () => {
   state.tool = toolEl.value;
+  exitLevelMode();
   state.lastFrameSeq = 0;
   document.body.dataset.tool = state.tool;
   syncControlsFrom(current());
   await requestPreview();
+});
+
+/** 转 90° 时比例锁在同一工具内交换横竖（设计 §D1），不留一个横着的 16:9 去套竖图。 */
+function swapAspect() {
+  if (!state.cropAspect) return;
+  const [width, height] = state.cropAspect.split(":");
+  const swapped = `${height}:${width}`;
+  state.cropAspect = [...aspectEl.options].some((option) => option.value === swapped) ? swapped : "";
+  aspectEl.value = state.cropAspect;
+  if (!state.cropAspect) status("转 90° 后没有对应比例的竖版：已回到自由裁框");
+}
+
+async function rotate(clockwise) {
+  swapAspect();
+  await runCompose({ kind: "rotate", clockwise });
+}
+
+document.getElementById("rotate-left").addEventListener("click", () => rotate(false));
+document.getElementById("rotate-right").addEventListener("click", () => rotate(true));
+levelBtn.addEventListener("click", () => {
+  state.levelling = !state.levelling;
+  state.levelLine = null;
+  syncCropBar(current());
+  status(state.levelling ? "拉水平：在画面上沿应当水平的方向拖一条线" : "已退出拉水平");
+});
+aspectEl.addEventListener("change", async () => {
+  state.cropAspect = aspectEl.value;
+  // 已有裁框时立即按新比例收一次；没有框就只约束下一次拖动
+  if (current().crop) await runCompose({ kind: "aspect" });
+  else status(state.cropAspect ? `比例锁 ${state.cropAspect}：下次拖动按它收框` : "自由裁框");
+});
+angleEl.addEventListener("change", async () => {
+  const degrees = Number(angleEl.value);
+  if (!Number.isFinite(degrees) || Math.abs(degrees) > 45) {
+    fail("角度需在 -45.0°…+45.0° 内");
+    syncCropBar(current());
+    return;
+  }
+  await runCompose({ kind: "angle", tenths: Math.round(degrees * 10) });
+});
+document.getElementById("crop-reset").addEventListener("click", () => runCompose({ kind: "reset" }));
+document.getElementById("crop-cancel").addEventListener("click", async () => {
+  exitLevelMode();
+  try {
+    await cancelGesture();
+    state.lastFrameSeq = 0;
+    await requestPreview();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
 });
 
 viewEl.addEventListener("change", async () => {

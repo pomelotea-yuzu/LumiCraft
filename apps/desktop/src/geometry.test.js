@@ -4,6 +4,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   baseToGrid,
+  composePatches,
+  cropWithAspect,
   clampOutputRegion,
   gridToBase,
   gridToSource,
@@ -109,4 +111,45 @@ test("覆盖层与指针：可见网格坐标与源坐标一一对应，且两�
   const drawnCrop = sourceToVisible(fine, inCropView, "cropview");
   near(drawnCrop.x, 2);
   near(drawnCrop.y, 2);
+});
+
+test("比例锁只缩不放、保中心、落回网格内", () => {
+  const grid = { width: 400, height: 300 };
+  // 16:9 的自由拖框：高度压到宽度的 9/16
+  const wide = cropWithAspect({ x: 0, y: 0 }, { x: 400, y: 300 }, grid, 16 / 9, 8);
+  assert.equal(wide.width, 400, "宽先顶满，高度按比例压");
+  assert.equal(wide.height, Math.round(400 / (16 / 9)));
+  near(wide.width / wide.height, 16 / 9, 0.01);
+  assert.ok(wide.x >= 0 && wide.y >= 0);
+  assert.ok(wide.x + wide.width <= grid.width && wide.y + wide.height <= grid.height);
+  // 1:1：取短边
+  const square = cropWithAspect({ x: 10, y: 10 }, { x: 210, y: 110 }, grid, 1, 8);
+  assert.equal(square.width, square.height);
+  assert.equal(square.width, 100);
+  // 自由框原样
+  const free = cropWithAspect({ x: 10, y: 10 }, { x: 210, y: 110 }, grid, null, 8);
+  assert.deepEqual(free, { x: 10, y: 10, width: 200, height: 100 });
+  // 误点（太小）被拒
+  assert.equal(cropWithAspect({ x: 10, y: 10 }, { x: 11, y: 11 }, grid, 1, 8), null);
+  // 越界拖框被夹回网格
+  const clamped = cropWithAspect({ x: 350, y: 250 }, { x: 999, y: 999 }, grid, 1, 8);
+  assert.ok(clamped.x + clamped.width <= grid.width);
+  assert.ok(clamped.y + clamped.height <= grid.height);
+});
+
+test("构图结果落成同一批补丁：角度在前、裁框在后，清框写作 clear", () => {
+  const rotated = composePatches({
+    framing: { quarterTurns: 1, angleTenths: 0 },
+    crop: { x: 1, y: 2, width: 30, height: 40 },
+  });
+  assert.equal(rotated.length, 2, "一次操作只提交一批，不分两次");
+  assert.deepEqual(rotated[0], { kind: "framing", quarterTurns: 1, angleTenths: 0 });
+  assert.deepEqual(rotated[1], { kind: "crop", x: 1, y: 2, width: 30, height: 40 });
+
+  const reset = composePatches({
+    framing: { quarterTurns: 0, angleTenths: 0 },
+    crop: null,
+  });
+  assert.deepEqual(reset[0], { kind: "framing", quarterTurns: 0, angleTenths: 0 });
+  assert.deepEqual(reset[1], { kind: "crop", clear: true });
 });

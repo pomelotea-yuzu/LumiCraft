@@ -551,6 +551,7 @@ pub fn run() {
             production::prod_preview,
             production::prod_viewport_publish,
             production::prod_geometry,
+            production::prod_compose,
             production::prod_export,
             production::prod_cancel_export,
             production::prod_diagnostics,
