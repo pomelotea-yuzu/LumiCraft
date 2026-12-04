@@ -1,6 +1,6 @@
 # C05 交接（归档，2026-12-04）
 
-`2026-12-03-deliver-basic-adjustments` 归档。恢复后续工作（C06+）先读本文件与
+`2026-12-03-deliver-basic-adjustments` 归档。恢复后续工作（C07+）先读本文件与
 `openspec/specs/basic-adjustments/spec.md` 的证据状态注记。
 
 ## 1. 交付了什么

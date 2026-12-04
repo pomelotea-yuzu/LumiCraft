@@ -19,8 +19,9 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 - `docs/engineering/2026-11-30-macos-launch-roadmap.md` —— 首发 M0–M3；配套 Change 清单定义 C01–C12。
 - `docs/development/workflow.md` —— Change 双审、归档与门禁。
 - `openspec/changes/archive/2026-12-02-establish-macos-image-pipeline/HANDOFF.md` —— C03 已归档交接：已核实事实、踩过的坑、RAW 后端定案（D18＝CIRAWFilter）；增量规范并入 `openspec/specs/macos-image-pipeline/spec.md`。
-- `openspec/changes/archive/2026-12-02-establish-nondestructive-workspace/HANDOFF.md` —— C04 已归档交接：W01–W07 真 GUI 验收、七处只有真跑才能发现的缺陷、自动化侧的坑；接口与边界（参数、修订、坐标、记录、任务快照）见该目录 `implementation/11-c05-onwards-handoff.md`，规范并入 `openspec/specs/nondestructive-workspace/spec.md`。C05 起从这两处接手。
+- `openspec/changes/archive/2026-12-02-establish-nondestructive-workspace/HANDOFF.md` —— C04 已归档交接：W01–W07 真 GUI 验收、七处只有真跑才能发现的缺陷、自动化侧的坑；接口与边界（参数、修订、坐标、记录、任务快照）见该目录 `implementation/11-c05-onwards-handoff.md`，规范并入 `openspec/specs/nondestructive-workspace/spec.md`。C05／C06 另见下面两条交接。
 - `openspec/changes/archive/2026-12-03-deliver-basic-adjustments/HANDOFF.md` —— C05 已归档交接：十四项基础调整、共享成像计划与三层身份、质感源块、租约记账、导出接纳、重开迁移；证据状态与 untested 清单（B11/B12/L02）见该文件；规范并入 `openspec/specs/basic-adjustments/spec.md`。**注意：跨二进制存在 1-LSB 浮点编译差，像素判据须同上下文自比。**
+- `openspec/changes/archive/2026-12-04-deliver-composition-and-color-tools/HANDOFF.md` —— C06 已归档交接：S/B/G/O 四层坐标、点曲线与八色域混合、共用的成像计划与反投取样、桌面工具与回执门禁、schema 2 旧档迁读；证据与未测项见 `implementation/verification.md`，规范并入 `openspec/specs/composition-and-color-tools/spec.md` 与 `openspec/specs/nondestructive-workspace/spec.md`。从 C07 起接手坐标与快照契约先看这里。
 
 ## 红线
 
