@@ -20,8 +20,10 @@ pub mod work;
 
 pub use backend::{Backend, EngineError, Frame};
 pub use document::{
-    CropRect, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, GLOBAL_PARAM_KEYS, GradientEnd,
-    LOCAL_PARAM_KEYS, LinearGradient, ParamScope, local_exposure_spec,
+    BandAdjust, CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves,
+    DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, FINE_ANGLE_LIMIT_TENTHS, Framing,
+    GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand, LOCAL_PARAM_KEYS, LinearGradient,
+    MAX_QUARTER_TURNS, ParamScope, ToneCurve, local_exposure_spec,
 };
 pub use exec::{
     Composition, ExecError, execute, execute_composed, execute_full_band, execute_plan,

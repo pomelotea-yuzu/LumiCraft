@@ -76,6 +76,10 @@ pub struct StoredRecord {
 }
 
 /// 打开照片时的查档结果。四种情况必须**可区分**（W04）。
+#[allow(
+    clippy::large_enum_variant,
+    reason = "查档结果每次打开只构造一次，命中的文档本来就是最大负载；装箱只换来一次堆分配"
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lookup {
     /// 精确命中：路径与内容身份都对上，直接继续编辑该修订。
@@ -1081,6 +1085,36 @@ mod tests {
                 end: GradientEnd { x: 199.5, y: 99.25 },
                 exposure_ev: -2.75,
             }),
+            // v2 的三个新切片也必须逐字节往返：曲线是控制点、颜色混合是整数刻度
+            framing: lumicraft_core::Framing {
+                quarter_turns: 3,
+                angle_tenths: -125,
+            },
+            curves: lumicraft_core::Curves {
+                rgb: Some(lumicraft_core::ToneCurve {
+                    points: vec![
+                        lumicraft_core::CurvePoint { x: 0, y: 64 },
+                        lumicraft_core::CurvePoint { x: 2048, y: 2600 },
+                        lumicraft_core::CurvePoint {
+                            x: lumicraft_core::CURVE_TICKS,
+                            y: 4096,
+                        },
+                    ],
+                }),
+                ..lumicraft_core::Curves::default()
+            },
+            color_mix: {
+                let mut mix = lumicraft_core::ColorMix::default();
+                mix.set(
+                    lumicraft_core::HueBand::Blue,
+                    lumicraft_core::BandAdjust {
+                        hue_shift: -7,
+                        saturation: 33,
+                        lightness: -11,
+                    },
+                );
+                mix
+            },
         };
         let key = doc.content_key();
         a.save(&bind, 1, &doc, &versions()).unwrap();
@@ -1091,6 +1125,9 @@ mod tests {
         assert_eq!(loaded.document.content_key(), key, "末位精度不得丢失");
         assert_eq!(loaded.document.gradient, doc.gradient);
         assert_eq!(loaded.document.crop, doc.crop);
+        assert_eq!(loaded.document.framing, doc.framing);
+        assert_eq!(loaded.document.curves, doc.curves);
+        assert_eq!(loaded.document.color_mix, doc.color_mix);
         std::fs::remove_dir_all(&d).ok();
     }
 

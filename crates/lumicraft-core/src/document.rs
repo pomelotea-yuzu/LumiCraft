@@ -4,13 +4,18 @@
 //! 状态、当前工具、撤销历史、派生像素与渲染计划都不进来——它们会因为拖窗口而变，一旦入档
 //! 就等于把观察条件写成了成像事实（设计 §1）。
 //!
-//! 三个可编辑切片，对应三种坐标无关的内容：
+//! 可编辑切片，对应几种坐标无关的内容：
 //! - 全局：C05 冻结的十四项稳定 key（[`crate::C05_KEYS`]；C03 的三项仍是其历史子集）；
-//! - 构图：一个轴对齐裁剪矩形，**整数半开区间**，锚在方向校正后的未裁剪源网格；
-//! - 局部：唯一一条线性渐变，携带两个源坐标端点与一个局部曝光 EV。
+//! - 构图：构图角（[`Framing`]）＋一个轴对齐裁剪矩形，**整数半开区间**，锚在构图网格 G；
+//! - 构图之外的局部几何：唯一一条线性渐变，携带两个**源网格 S** 端点与一个局部曝光 EV；
+//! - 深入调色：四条点曲线（[`Curves`]）与八色域颜色混合（[`ColorMix`]），与全局参数互不覆盖。
 //!
 //! "全局／局部"是**目标维度**，不是两套同义 key：局部曝光直接复用 `exposure.ev` 的
 //! f32／EV／值域／默认值定义，但它的算子语义是显影后的局部增益，永不写回 RAW 显影参数。
+//!
+//! 坐标只有一次转换（设计 §D1）：渐变与质感邻域始终在 S；四分之一转之后的基准网格、
+//! 细转之后的 G、裁框与成片网格 O 都由构图角派生。裁框存 G 上的整数框，**不再**存 S 上的
+//! 绝对位置——否则转 90° 就要重写一遍用户已经确认的裁剪。
 
 use core::fmt;
 
@@ -19,8 +24,30 @@ use serde::{Deserialize, Serialize};
 use crate::param::{ParamSet, ParamValue, SourceKind, spec_for_str};
 use crate::plan::digest;
 
-/// 文档 schema 版本。与 `user_version`、成像版本互相独立校验（设计 §2）。
-pub const DOCUMENT_SCHEMA_VERSION: u32 = 1;
+/// 文档 schema 版本。与 `user_version`、成像版本互相独立校验（设计 §D3）。
+///
+/// v1（C04/C05）只有全局、裁剪与渐变；v2 增加构图角、曲线与颜色混合。
+pub const DOCUMENT_SCHEMA_VERSION: u32 = 2;
+
+/// 四分之一转次数上限：0…3，第四次回到原构图。
+pub const MAX_QUARTER_TURNS: u8 = 3;
+
+/// 细转角度上限，单位 0.1°（即 ±45.0°）。
+pub const FINE_ANGLE_LIMIT_TENTHS: i16 = 450;
+
+/// 曲线刻度上限：输入轴与输出轴都是 0…4096 的整数刻度。
+pub const CURVE_TICKS: u16 = 4096;
+
+/// 单条曲线的点数范围。
+pub const CURVE_MIN_POINTS: usize = 2;
+/// 单条曲线的点数范围。
+pub const CURVE_MAX_POINTS: usize = 16;
+
+/// 色相偏移上限（±30°，步长 1°）。
+pub const HUE_SHIFT_LIMIT: i16 = 30;
+
+/// 饱和度／明度上限（±100，步长 1）。
+pub const BAND_AXIS_LIMIT: i16 = 100;
 
 /// 全局作用域开放的 key，顺序即对外呈现顺序（C05 十四项）。
 pub use crate::param::C05_KEYS as GLOBAL_PARAM_KEYS;
@@ -85,6 +112,22 @@ pub enum DocumentError {
     GradientTooClose,
     /// 局部曝光不满足 `exposure.ev` 的规格（非有限或越界）。
     LocalExposure(Option<String>),
+    /// 四分之一转次数越出 0…3。
+    QuarterTurnsOutOfRange,
+    /// 细转角度越出 ±45.0°。
+    FineAngleOutOfRange,
+    /// 非零细转缺少内接裁框：细转后的构图网格没有可直接交付的成片范围。
+    CropRequiredForAngle,
+    /// 曲线点数不在 2…16。
+    CurveLength,
+    /// 曲线端点 `x` 未固定在 0 与 4096。
+    CurveEndpoint,
+    /// 曲线内部点 `x` 未严格递增。
+    CurveOrder,
+    /// 曲线刻度越出 0…4096。
+    CurveTicks,
+    /// 颜色混合的色相／饱和度／明度越界。
+    ColorMixRange,
     /// 全局参数表之外的 key。
     UnknownGlobalKey(String),
     /// 全局参数与源类型不自洽（例如普通图带 RAW 专用非默认值）。
@@ -107,6 +150,14 @@ impl fmt::Display for DocumentError {
             Self::GradientOutOfBounds => write!(f, "geometry.gradient_out_of_bounds"),
             Self::GradientTooClose => write!(f, "geometry.gradient_too_close"),
             Self::LocalExposure(_) => write!(f, "param.invalid_local_exposure"),
+            Self::QuarterTurnsOutOfRange => write!(f, "geometry.quarter_turns"),
+            Self::FineAngleOutOfRange => write!(f, "geometry.fine_angle"),
+            Self::CropRequiredForAngle => write!(f, "geometry.crop_required"),
+            Self::CurveLength => write!(f, "curve.length"),
+            Self::CurveEndpoint => write!(f, "curve.endpoint"),
+            Self::CurveOrder => write!(f, "curve.order"),
+            Self::CurveTicks => write!(f, "curve.ticks"),
+            Self::ColorMixRange => write!(f, "color_mix.range"),
             Self::UnknownGlobalKey(k) => write!(f, "param.unknown_key ({k})"),
             Self::GlobalNotApplicable(k) => write!(f, "param.unsupported_for_source ({k})"),
             Self::UnsupportedSchema(v) => write!(f, "document.unsupported_schema ({v})"),
@@ -159,15 +210,34 @@ impl CropRect {
         self.x == 0 && self.y == 0 && self.width == extent.0 && self.height == extent.1
     }
 
-    /// 校验矩形自身与源边界。`extent` 是方向校正后的未裁剪尺寸。
+    /// 校验矩形自身（不判边界）。`extent` 是方向校正后的未裁剪尺寸。
+    ///
+    /// 细转之后的构图网格尺寸要由几何层给出，因此边界判定拆成两步：
+    /// 这里只查"至少 1×1、右下角不溢出"，[`Self::validate`] 再叠上网格边界。
     ///
     /// # Errors
     ///
-    /// 空矩形、加法溢出、越出源边界。
-    pub fn validate(&self, extent: (u32, u32)) -> Result<(), DocumentError> {
+    /// 空矩形、加法溢出。
+    pub fn validate_shape(&self) -> Result<(), DocumentError> {
         if self.width == 0 || self.height == 0 {
             return Err(DocumentError::CropEmpty);
         }
+        self.x
+            .checked_add(self.width)
+            .ok_or(DocumentError::CropOverflow)?;
+        self.y
+            .checked_add(self.height)
+            .ok_or(DocumentError::CropOverflow)?;
+        Ok(())
+    }
+
+    /// 校验矩形自身与网格边界。`extent` 是该裁框所属网格的尺寸。
+    ///
+    /// # Errors
+    ///
+    /// 空矩形、加法溢出、越出网格边界。
+    pub fn validate(&self, extent: (u32, u32)) -> Result<(), DocumentError> {
+        self.validate_shape()?;
         let right = self
             .x
             .checked_add(self.width)
@@ -183,6 +253,393 @@ impl CropRect {
                 width: extent.0,
                 height: extent.1,
             });
+        }
+        Ok(())
+    }
+}
+
+/// 构图角：先顺时针四分之一转，再在当前网格中心细转（设计 §D1）。
+///
+/// 两个值都是整数——四分之一转是离散次数，细转以 0.1° 为步长存放。整份构图因此不依赖
+/// 浮点打印：重开与身份比对不会因末位舍入产生"看不出改了哪里"的新修订。
+///
+/// 裁框不在本类型里，见 [`EditDocument::crop`]：它属于四分之一转＋细转之后的构图网格 G，
+/// 而本类型是"怎么转到 G"。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Framing {
+    /// 顺时针四分之一转次数，0…3。
+    pub quarter_turns: u8,
+    /// 细转，单位 0.1°；正值为屏幕顺时针，范围 ±450（±45.0°）。
+    pub angle_tenths: i16,
+}
+
+impl Framing {
+    /// 零旋转、零细转。G 与 S 逐像素对齐。
+    pub const NEUTRAL: Self = Self {
+        quarter_turns: 0,
+        angle_tenths: 0,
+    };
+
+    /// 是否等价于"没有构图角"：四分之一转取模 4 后为零且无细转。
+    #[must_use]
+    pub const fn is_neutral(&self) -> bool {
+        self.quarter_turns.is_multiple_of(4) && self.angle_tenths == 0
+    }
+
+    /// 等价四分之一转归一：4 次与 0 次是同一构图，存档只留一个表示。
+    #[must_use]
+    pub const fn normalized(&self) -> Self {
+        Self {
+            quarter_turns: self.quarter_turns % 4,
+            angle_tenths: self.angle_tenths,
+        }
+    }
+
+    /// 细转的度数表示，仅供展示与几何层使用；存档与身份都用整数刻度。
+    #[must_use]
+    pub fn angle_degrees(&self) -> f32 {
+        f32::from(self.angle_tenths) / 10.0
+    }
+
+    /// 构图角自身的合法性。
+    ///
+    /// # Errors
+    ///
+    /// 四分之一转越出 0…3，或细转越出 ±45.0°。
+    pub fn validate(&self) -> Result<(), DocumentError> {
+        if self.quarter_turns > MAX_QUARTER_TURNS {
+            return Err(DocumentError::QuarterTurnsOutOfRange);
+        }
+        if !(-FINE_ANGLE_LIMIT_TENTHS..=FINE_ANGLE_LIMIT_TENTHS).contains(&self.angle_tenths) {
+            return Err(DocumentError::FineAngleOutOfRange);
+        }
+        Ok(())
+    }
+
+    /// 零细转时的构图网格 G 尺寸：四分之一转只交换宽高，不插值、不留空角。
+    ///
+    /// 细转后的 G 要"向上取整包住旋转后的边界矩形"（设计 §D1），尺寸与源四边形都由几何层
+    /// 计算；本函数对非零细转返回 `None`，让调用方知道此刻不能拿它判边界。
+    #[must_use]
+    pub const fn grid_extent(&self, source: (u32, u32)) -> Option<(u32, u32)> {
+        if self.angle_tenths != 0 {
+            return None;
+        }
+        if self.quarter_turns.is_multiple_of(2) {
+            Some(source)
+        } else {
+            Some((source.1, source.0))
+        }
+    }
+}
+
+/// 曲线通道。总曲线先逐分量应用，再应用所属通道曲线（设计 §D2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveChannel {
+    Rgb,
+    Red,
+    Green,
+    Blue,
+}
+
+impl CurveChannel {
+    /// 固定顺序：身份编码与界面呈现共用。
+    pub const ALL: [Self; 4] = [Self::Rgb, Self::Red, Self::Green, Self::Blue];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rgb => "rgb",
+            Self::Red => "red",
+            Self::Green => "green",
+            Self::Blue => "blue",
+        }
+    }
+}
+
+/// 曲线控制点：`0…4096` 的整数刻度对（输入码值、输出码值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurvePoint {
+    pub x: u16,
+    pub y: u16,
+}
+
+/// 一条点曲线：2–16 点，首尾 `x` 固定在 0 与 4096，内部 `x` 严格递增。
+///
+/// 存控制点而不是查表：查表既是派生数据，又会把采样精度伪装成用户决定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToneCurve {
+    pub points: Vec<CurvePoint>,
+}
+
+impl ToneCurve {
+    /// 两点单位线——等价于"这条曲线没动"。归一化时会被删掉。
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.points.len() == CURVE_MIN_POINTS
+            && self.points[0] == CurvePoint { x: 0, y: 0 }
+            && self.points[1].x == CURVE_TICKS
+            && self.points[1].y == CURVE_TICKS
+    }
+
+    /// 结构校验：点数、刻度、端点固定与内部单调。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`DocumentError`] 的曲线分支。
+    pub fn validate(&self) -> Result<(), DocumentError> {
+        let count = self.points.len();
+        if !(CURVE_MIN_POINTS..=CURVE_MAX_POINTS).contains(&count) {
+            return Err(DocumentError::CurveLength);
+        }
+        if self
+            .points
+            .iter()
+            .any(|p| p.x > CURVE_TICKS || p.y > CURVE_TICKS)
+        {
+            return Err(DocumentError::CurveTicks);
+        }
+        if self.points[0].x != 0 || self.points[count - 1].x != CURVE_TICKS {
+            return Err(DocumentError::CurveEndpoint);
+        }
+        if self.points.windows(2).any(|pair| pair[0].x >= pair[1].x) {
+            return Err(DocumentError::CurveOrder);
+        }
+        Ok(())
+    }
+}
+
+/// 四条独立的 1D 曲线：RGB 总曲线加 R/G/B 各一条。
+///
+/// `None` 表示该通道不动，也吸收"显式单位线"——两种写法归一到同一身份。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Curves {
+    pub rgb: Option<ToneCurve>,
+    pub red: Option<ToneCurve>,
+    pub green: Option<ToneCurve>,
+    pub blue: Option<ToneCurve>,
+}
+
+impl Curves {
+    /// 按固定通道顺序取曲线，供身份编码与界面回读。
+    pub fn iter(&self) -> impl Iterator<Item = (CurveChannel, Option<&ToneCurve>)> {
+        CurveChannel::ALL
+            .into_iter()
+            .map(move |channel| (channel, self.get(channel)))
+    }
+
+    #[must_use]
+    pub fn get(&self, channel: CurveChannel) -> Option<&ToneCurve> {
+        match channel {
+            CurveChannel::Rgb => self.rgb.as_ref(),
+            CurveChannel::Red => self.red.as_ref(),
+            CurveChannel::Green => self.green.as_ref(),
+            CurveChannel::Blue => self.blue.as_ref(),
+        }
+    }
+
+    pub fn set(&mut self, channel: CurveChannel, curve: Option<ToneCurve>) {
+        match channel {
+            CurveChannel::Rgb => self.rgb = curve,
+            CurveChannel::Red => self.red = curve,
+            CurveChannel::Green => self.green = curve,
+            CurveChannel::Blue => self.blue = curve,
+        }
+    }
+
+    /// 单位线归一成"不存在"：显式单位线与未设置必须是同一个身份。
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        for channel in CurveChannel::ALL {
+            if self.get(channel).is_some_and(ToneCurve::is_identity) {
+                self.set(channel, None);
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn is_neutral(&self) -> bool {
+        self.iter().all(|(_, curve)| curve.is_none())
+    }
+
+    /// 四条曲线逐条校验。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`DocumentError`] 的曲线分支。
+    pub fn validate(&self) -> Result<(), DocumentError> {
+        for (_, curve) in self.iter() {
+            if let Some(curve) = curve {
+                curve.validate()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 八个固定色域。色相中心在环上等距分布（设计 §D2），命名与界面一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HueBand {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Cyan,
+    Blue,
+    Purple,
+    Magenta,
+}
+
+impl HueBand {
+    /// 环上的固定顺序，也是身份编码顺序。
+    pub const ALL: [Self; 8] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Cyan,
+        Self::Blue,
+        Self::Purple,
+        Self::Magenta,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Magenta => "magenta",
+        }
+    }
+
+    /// 色相中心（度）。环上只混合夹住输入色相的两个相邻中心。
+    #[must_use]
+    pub const fn center_degrees(self) -> u16 {
+        match self {
+            Self::Red => 0,
+            Self::Orange => 30,
+            Self::Yellow => 60,
+            Self::Green => 120,
+            Self::Cyan => 180,
+            Self::Blue => 240,
+            Self::Purple => 280,
+            Self::Magenta => 320,
+        }
+    }
+}
+
+/// 一个色域上的三轴调整：色相偏移（±30°）、饱和度与明度（各 ±100）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BandAdjust {
+    pub hue_shift: i16,
+    pub saturation: i16,
+    pub lightness: i16,
+}
+
+impl BandAdjust {
+    /// 三轴全零：该色域不参与。
+    pub const NEUTRAL: Self = Self {
+        hue_shift: 0,
+        saturation: 0,
+        lightness: 0,
+    };
+
+    #[must_use]
+    pub const fn is_neutral(&self) -> bool {
+        self.hue_shift == 0 && self.saturation == 0 && self.lightness == 0
+    }
+
+    /// 三轴范围校验。
+    ///
+    /// # Errors
+    ///
+    /// 任一轴越出上限。
+    pub fn validate(&self) -> Result<(), DocumentError> {
+        if !(-HUE_SHIFT_LIMIT..=HUE_SHIFT_LIMIT).contains(&self.hue_shift)
+            || !(-BAND_AXIS_LIMIT..=BAND_AXIS_LIMIT).contains(&self.saturation)
+            || !(-BAND_AXIS_LIMIT..=BAND_AXIS_LIMIT).contains(&self.lightness)
+        {
+            return Err(DocumentError::ColorMixRange);
+        }
+        Ok(())
+    }
+}
+
+/// 八色域颜色混合。固定八项、固定顺序：色域不是用户可增删的集合。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColorMix {
+    pub red: BandAdjust,
+    pub orange: BandAdjust,
+    pub yellow: BandAdjust,
+    pub green: BandAdjust,
+    pub cyan: BandAdjust,
+    pub blue: BandAdjust,
+    pub purple: BandAdjust,
+    pub magenta: BandAdjust,
+}
+
+impl ColorMix {
+    /// 按环上顺序取八色域，供身份编码与界面回读。
+    pub fn iter(&self) -> impl Iterator<Item = (HueBand, BandAdjust)> {
+        HueBand::ALL
+            .into_iter()
+            .map(move |band| (band, self.get(band)))
+    }
+
+    #[must_use]
+    pub const fn get(&self, band: HueBand) -> BandAdjust {
+        match band {
+            HueBand::Red => self.red,
+            HueBand::Orange => self.orange,
+            HueBand::Yellow => self.yellow,
+            HueBand::Green => self.green,
+            HueBand::Cyan => self.cyan,
+            HueBand::Blue => self.blue,
+            HueBand::Purple => self.purple,
+            HueBand::Magenta => self.magenta,
+        }
+    }
+
+    pub fn set(&mut self, band: HueBand, adjust: BandAdjust) {
+        match band {
+            HueBand::Red => self.red = adjust,
+            HueBand::Orange => self.orange = adjust,
+            HueBand::Yellow => self.yellow = adjust,
+            HueBand::Green => self.green = adjust,
+            HueBand::Cyan => self.cyan = adjust,
+            HueBand::Blue => self.blue = adjust,
+            HueBand::Purple => self.purple = adjust,
+            HueBand::Magenta => self.magenta = adjust,
+        }
+    }
+
+    #[must_use]
+    pub fn is_neutral(&self) -> bool {
+        self.iter().all(|(_, adjust)| adjust.is_neutral())
+    }
+
+    /// 八个色域逐个校验。
+    ///
+    /// # Errors
+    ///
+    /// 任一轴越界。
+    pub fn validate(&self) -> Result<(), DocumentError> {
+        for (_, adjust) in self.iter() {
+            adjust.validate()?;
         }
         Ok(())
     }
@@ -293,7 +750,9 @@ impl LinearGradient {
     }
 }
 
-/// 一份编辑文档。字段即 Schema v1 的对外形态，`schema` 让 JSON 自描述。
+/// 一份编辑文档。字段即 Schema v2 的对外形态，`schema` 让 JSON 自描述。
+///
+/// 七个字段都是"这张照片被修成什么样"，没有视口、工具状态或派生数据。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditDocument {
@@ -301,10 +760,16 @@ pub struct EditDocument {
     pub schema: u32,
     /// 全局参数。未出现的 key 取规格默认值，因此**空集合就是"没动过"**。
     pub global: ParamSet,
-    /// 裁剪；`None` 表示全图。
+    /// 成片裁框：构图网格 G 上的整数半开区间；`None` 在零细转时表示整个 G。
     pub crop: Option<CropRect>,
-    /// 唯一的线性渐变；`None` 表示无局部调整。
+    /// 唯一的线性渐变；`None` 表示无局部调整。端点始终在源网格 S。
     pub gradient: Option<LinearGradient>,
+    /// 构图角：四分之一转与细转。
+    pub framing: Framing,
+    /// 四条点曲线；全 `None` 表示不调曲线。
+    pub curves: Curves,
+    /// 八色域颜色混合；全零表示不调颜色混合。
+    pub color_mix: ColorMix,
 }
 
 impl Default for EditDocument {
@@ -314,12 +779,16 @@ impl Default for EditDocument {
             global: ParamSet::new(),
             crop: None,
             gradient: None,
+            framing: Framing::NEUTRAL,
+            curves: Curves::default(),
+            color_mix: ColorMix::default(),
         }
     }
 }
 
 impl EditDocument {
-    /// 默认基线：全局默认值、无裁剪、无渐变。无档打开时用它，但**不写库**（设计 §1）。
+    /// 默认基线：全局默认值、无裁剪、无渐变、零构图、中性曲线与颜色混合。
+    /// 无档打开时用它，但**不写库**（设计 §1）。
     #[must_use]
     pub fn baseline() -> Self {
         Self::default()
@@ -327,12 +796,20 @@ impl EditDocument {
 
     #[must_use]
     pub fn is_baseline(&self) -> bool {
-        self.crop.is_none() && self.gradient.is_none() && self.global.is_empty()
+        self.crop.is_none()
+            && self.gradient.is_none()
+            && self.global.is_empty()
+            && self.framing.is_neutral()
+            && self.curves.is_neutral()
+            && self.color_mix.is_neutral()
     }
 
     /// 校验整份文档。`extent` 为方向校正后的未裁剪源尺寸，`source` 为实际源类型。
     ///
     /// 全局参数逐条走 C03 校验表：表外 key 与源不适用都拒绝，不做静默忽略。
+    ///
+    /// 几何只查能查的部分：零细转时 G 就是四分之一转后的整数网格，裁框边界按它判；
+    /// 非零细转的 G 要包住旋转后的边界矩形，内接范围由几何层给出并在那里复核。
     ///
     /// # Errors
     ///
@@ -352,24 +829,42 @@ impl EditDocument {
                 other => DocumentError::Parameter(other),
             })?;
         }
+        self.framing.validate()?;
+        // 细转后的网格没有"整幅"可直接交付：必须持有内接裁框（设计 §D1）。
+        if self.framing.angle_tenths != 0 && self.crop.is_none() {
+            return Err(DocumentError::CropRequiredForAngle);
+        }
         if let Some(crop) = &self.crop {
-            crop.validate(extent)?;
+            match self.framing.grid_extent(extent) {
+                Some(grid) => crop.validate(grid)?,
+                None => crop.validate_shape()?,
+            }
         }
         if let Some(gradient) = &self.gradient {
             gradient.validate(extent)?;
         }
+        self.curves.validate()?;
+        self.color_mix.validate()?;
         Ok(())
     }
 
-    /// 把"覆盖全图的裁剪矩形"归一成 `None`，让无裁剪只有一种表示。
+    /// 把等价写法归一成唯一表示：
     ///
-    /// 不做这件事的话，同一份成像会因为 `Some(full)` 与 `None` 两种写法产生两个身份，
-    /// 缓存与存档都会出现无意义的分叉。
+    /// - 4 次四分之一转 → 0 次；
+    /// - 覆盖整个构图网格的裁框 → `None`（零细转时才有确定的网格尺寸）；
+    /// - 单位曲线 → 不设置；
+    /// - 写回规格默认值的全局参数 → 缺席。
+    ///
+    /// 不做这件事的话，同一份成像会因写法不同产生两个身份，缓存与存档都会出现无意义的分叉。
     #[must_use]
     pub fn normalized(mut self, extent: (u32, u32)) -> Self {
-        if self.crop.is_some_and(|c| c.covers_all(extent)) {
+        self.framing = self.framing.normalized();
+        if let Some(grid) = self.framing.grid_extent(extent)
+            && self.crop.is_some_and(|c| c.covers_all(grid))
+        {
             self.crop = None;
         }
+        self.curves = self.curves.normalized();
         if self
             .global
             .iter()
@@ -389,9 +884,13 @@ impl EditDocument {
     /// 是否等价于"用户什么都没改"。无档打开的基线用它决定是否跳过保存（设计 §1）。
     #[must_use]
     pub fn is_unmodified(&self, extent: (u32, u32)) -> bool {
-        self.global_defaults_are_untouched()
-            && self.crop.is_none_or(|c| c.covers_all(extent))
-            && self.gradient.is_none()
+        let normalized = self.clone().normalized(extent);
+        normalized.global_defaults_are_untouched()
+            && normalized.crop.is_none()
+            && normalized.gradient.is_none()
+            && normalized.framing.is_neutral()
+            && normalized.curves.is_neutral()
+            && normalized.color_mix.is_neutral()
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -401,6 +900,9 @@ impl EditDocument {
     }
 
     /// 身份用规范文本：字段顺序稳定、参数顺序无关、负零与正零合并。
+    ///
+    /// 新字段一律走同一份编码；缺省、显式中性与等价四分之一转必须落到同一串，
+    /// 否则"重开看不出改了哪里"会变成一次假修订。
     #[must_use]
     pub fn canonical_parts(&self) -> Vec<String> {
         let mut parts = vec![
@@ -410,6 +912,12 @@ impl EditDocument {
             crate::plan::canonical_crop(self.crop),
             "gradient".to_string(),
             crate::plan::canonical_gradient(self.gradient),
+            "framing".to_string(),
+            crate::plan::canonical_framing(self.framing),
+            "curves".to_string(),
+            crate::plan::canonical_curves(&self.curves),
+            "color_mix".to_string(),
+            crate::plan::canonical_color_mix(&self.color_mix),
         ];
         for (key, value) in self.global.iter() {
             parts.push("param".to_string());
@@ -484,12 +992,20 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::float_cmp)]
 
     use super::{
-        CropRect, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, GLOBAL_PARAM_KEYS,
-        GradientEnd, LOCAL_PARAM_KEYS, LinearGradient, ParamScope, local_exposure_spec,
+        BandAdjust, CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves,
+        DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, Framing, GLOBAL_PARAM_KEYS,
+        GradientEnd, HueBand, LOCAL_PARAM_KEYS, LinearGradient, MAX_QUARTER_TURNS, ParamScope,
+        ToneCurve, local_exposure_spec,
     };
     use crate::param::{Domain, ParamKey, ParamValue, SourceKind};
 
     const EXTENT: (u32, u32) = (100, 50);
+
+    fn curve(points: &[(u16, u16)]) -> ToneCurve {
+        ToneCurve {
+            points: points.iter().map(|&(x, y)| CurvePoint { x, y }).collect(),
+        }
+    }
 
     fn gradient(start: (f32, f32), end: (f32, f32), ev: f32) -> LinearGradient {
         LinearGradient {
@@ -814,6 +1330,15 @@ mod tests {
 
     #[test]
     fn json_roundtrips_typed_and_rejects_unknown_shapes() {
+        let mut color_mix = ColorMix::default();
+        color_mix.set(
+            HueBand::Blue,
+            BandAdjust {
+                hue_shift: -12,
+                saturation: 20,
+                lightness: -5,
+            },
+        );
         let doc = EditDocument {
             global: doc_with_global("exposure.ev", 1.5).global,
             crop: Some(CropRect {
@@ -823,38 +1348,513 @@ mod tests {
                 height: 7,
             }),
             gradient: Some(gradient((1.0, 2.0), (30.0, 40.0), -0.75)),
+            framing: Framing {
+                quarter_turns: 1,
+                angle_tenths: -25,
+            },
+            curves: Curves {
+                rgb: Some(curve(&[(0, 0), (2048, 2200), (CURVE_TICKS, CURVE_TICKS)])),
+                ..Curves::default()
+            },
+            color_mix,
             schema: DOCUMENT_SCHEMA_VERSION,
         };
         let text = doc.to_json().unwrap();
         // typed JSON：值带类型标签，schema 号自描述，字段名稳定
         assert!(text.contains("\"f32\":1.5"), "{text}");
-        assert!(text.contains("\"schema\":1"), "{text}");
+        assert!(text.contains("\"schema\":2"), "{text}");
+        assert!(text.contains("\"quarter_turns\":1"), "{text}");
+        assert!(text.contains("\"hue_shift\":-12"), "{text}");
         let back = EditDocument::from_json(&text).unwrap();
         assert_eq!(back.content_key(), doc.content_key());
         assert_eq!(back.gradient, doc.gradient);
         assert_eq!(back.crop, doc.crop);
+        assert_eq!(back.framing, doc.framing);
+        assert_eq!(back.curves, doc.curves);
+        assert_eq!(back.color_mix, doc.color_mix);
 
-        let unknown_field = text.replace("\"schema\":1", "\"schema\":1,\"tool\":\"crop\"");
+        let unknown_field = text.replace("\"schema\":2", "\"schema\":2,\"tool\":\"crop\"");
         assert_eq!(
             EditDocument::from_json(&unknown_field),
             Err(DocumentError::Malformed),
             "未知字段必须当坏记录，不能被忽略"
         );
-        let missing = "{\"schema\":1}";
+        let missing = "{\"schema\":2}";
         assert_eq!(
             EditDocument::from_json(missing),
+            Err(DocumentError::Malformed),
+            "新字段缺失也是坏记录，不补默认值"
+        );
+        let renamed = text.replace("\"curves\"", "\"curves_v1\"");
+        assert_eq!(
+            EditDocument::from_json(&renamed),
             Err(DocumentError::Malformed)
         );
-        let future = text.replace("\"schema\":1", "\"schema\":2");
+        let legacy = text.replace("\"schema\":2", "\"schema\":1");
+        assert_eq!(
+            EditDocument::from_json(&legacy),
+            Err(DocumentError::UnsupportedSchema(1)),
+            "v1 由存档层按旧版白名单迁移，core 只认 v2"
+        );
+        let future = text.replace("\"schema\":2", "\"schema\":3");
         assert_eq!(
             EditDocument::from_json(&future),
-            Err(DocumentError::UnsupportedSchema(2))
+            Err(DocumentError::UnsupportedSchema(3))
         );
         assert_eq!(
             EditDocument::from_json("not json"),
             Err(DocumentError::Malformed)
         );
         assert_eq!(EditDocument::from_json(""), Err(DocumentError::Malformed));
+    }
+
+    #[test]
+    fn default_document_is_neutral_in_every_slice() {
+        let base = EditDocument::baseline();
+        assert_eq!(base.schema, DOCUMENT_SCHEMA_VERSION);
+        assert_eq!(base.framing, Framing::NEUTRAL);
+        assert!(base.curves.is_neutral());
+        assert!(base.color_mix.is_neutral());
+        assert!(base.is_baseline());
+        assert!(base.is_unmodified(EXTENT));
+        // 默认值不因序列化/反序列化而变成"编辑过"
+        let back = EditDocument::from_json(&base.to_json().unwrap()).unwrap();
+        assert_eq!(back, base);
+        assert_eq!(back.content_key(), base.content_key());
+    }
+
+    #[test]
+    fn framing_bounds_quarter_turns_and_fine_angle() {
+        assert_eq!(Framing::NEUTRAL.validate(), Ok(()));
+        assert_eq!(
+            Framing {
+                quarter_turns: MAX_QUARTER_TURNS,
+                angle_tenths: 0
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            Framing {
+                quarter_turns: MAX_QUARTER_TURNS + 1,
+                angle_tenths: 0
+            }
+            .validate(),
+            Err(DocumentError::QuarterTurnsOutOfRange)
+        );
+        for angle in [-450, -1, 0, 1, 450] {
+            assert_eq!(
+                Framing {
+                    quarter_turns: 0,
+                    angle_tenths: angle
+                }
+                .validate(),
+                Ok(()),
+                "{angle} 在 ±45.0° 内"
+            );
+        }
+        for angle in [-451, 451] {
+            assert_eq!(
+                Framing {
+                    quarter_turns: 0,
+                    angle_tenths: angle
+                }
+                .validate(),
+                Err(DocumentError::FineAngleOutOfRange)
+            );
+        }
+        assert_eq!(
+            Framing {
+                quarter_turns: 0,
+                angle_tenths: 15
+            }
+            .angle_degrees(),
+            1.5
+        );
+        // 等价四分之一转：4 次与 0 次、5 次与 1 次是同一构图
+        assert_eq!(
+            Framing {
+                quarter_turns: 4,
+                angle_tenths: 0
+            }
+            .normalized(),
+            Framing::NEUTRAL
+        );
+        assert_eq!(
+            Framing {
+                quarter_turns: 5,
+                angle_tenths: -30
+            }
+            .normalized(),
+            Framing {
+                quarter_turns: 1,
+                angle_tenths: -30
+            }
+        );
+        assert!(Framing::NEUTRAL.is_neutral());
+        assert!(
+            !Framing {
+                quarter_turns: 0,
+                angle_tenths: 1
+            }
+            .is_neutral()
+        );
+        // 只有零细转能给出确定的 G 尺寸；奇数转交换宽高
+        assert_eq!(Framing::NEUTRAL.grid_extent(EXTENT), Some(EXTENT));
+        assert_eq!(
+            Framing {
+                quarter_turns: 1,
+                angle_tenths: 0
+            }
+            .grid_extent(EXTENT),
+            Some((EXTENT.1, EXTENT.0))
+        );
+        assert_eq!(
+            Framing {
+                quarter_turns: 0,
+                angle_tenths: 3
+            }
+            .grid_extent(EXTENT),
+            None
+        );
+    }
+
+    #[test]
+    fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled() {
+        // 转 90° 后 G 是 50×100：按源尺寸 100×50 判会误拒
+        let turned = EditDocument {
+            framing: Framing {
+                quarter_turns: 1,
+                angle_tenths: 0,
+            },
+            crop: Some(CropRect {
+                x: 0,
+                y: 0,
+                width: 50,
+                height: 100,
+            }),
+            ..EditDocument::baseline()
+        };
+        assert_eq!(turned.validate(EXTENT, SourceKind::Ordinary), Ok(()));
+        let too_wide = EditDocument {
+            crop: Some(CropRect {
+                x: 0,
+                y: 0,
+                width: 60,
+                height: 100,
+            }),
+            ..turned.clone()
+        };
+        assert_eq!(
+            too_wide.validate(EXTENT, SourceKind::Ordinary),
+            Err(DocumentError::CropOutOfBounds {
+                right: 60,
+                bottom: 100,
+                width: 50,
+                height: 100,
+            })
+        );
+        // 非零细转不持有裁框：没有可交付的成片范围
+        let angled = EditDocument {
+            framing: Framing {
+                quarter_turns: 0,
+                angle_tenths: 5,
+            },
+            ..EditDocument::baseline()
+        };
+        assert_eq!(
+            angled.validate(EXTENT, SourceKind::Ordinary),
+            Err(DocumentError::CropRequiredForAngle)
+        );
+        // 有裁框但细转后的 G 尺寸未知：此刻只查形状，不拿源尺寸冒充 G
+        let angled_with_crop = EditDocument {
+            crop: Some(CropRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            }),
+            ..angled
+        };
+        assert_eq!(
+            angled_with_crop.validate(EXTENT, SourceKind::Ordinary),
+            Ok(())
+        );
+        let angled_empty = EditDocument {
+            crop: Some(CropRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 10,
+            }),
+            ..angled_with_crop
+        };
+        assert_eq!(
+            angled_empty.validate(EXTENT, SourceKind::Ordinary),
+            Err(DocumentError::CropEmpty)
+        );
+    }
+
+    #[test]
+    fn normalization_collapses_equivalent_compositions() {
+        let base = EditDocument::baseline();
+        // 4 次四分之一转 = 不转
+        let four = EditDocument {
+            framing: Framing {
+                quarter_turns: 4,
+                angle_tenths: 0,
+            },
+            ..base.clone()
+        };
+        assert_eq!(four.clone().normalized(EXTENT).framing, Framing::NEUTRAL);
+        assert_eq!(
+            four.normalized(EXTENT).content_key(),
+            base.content_key(),
+            "等价转数不得产生第二个身份"
+        );
+        // 整幅裁框（含转 90° 后交换的宽高）= 没有裁框
+        let full_frame = EditDocument {
+            framing: Framing {
+                quarter_turns: 1,
+                angle_tenths: 0,
+            },
+            crop: Some(CropRect::full(EXTENT.1, EXTENT.0)),
+            ..base.clone()
+        };
+        let normalized = full_frame.clone().normalized(EXTENT);
+        assert_eq!(normalized.crop, None);
+        assert!(
+            !normalized.is_unmodified(EXTENT),
+            "转 90° 本身就是编辑，只是不该再叠一个整幅裁框"
+        );
+        assert_eq!(
+            full_frame.clone().normalized(EXTENT).content_key(),
+            EditDocument {
+                framing: full_frame.framing,
+                ..base.clone()
+            }
+            .normalized(EXTENT)
+            .content_key()
+        );
+        // 单位曲线 = 没有曲线
+        let identity = EditDocument {
+            curves: Curves {
+                rgb: Some(curve(&[(0, 0), (CURVE_TICKS, CURVE_TICKS)])),
+                ..Curves::default()
+            },
+            ..base.clone()
+        };
+        assert!(identity.clone().normalized(EXTENT).curves.is_neutral());
+        assert_eq!(
+            identity.clone().normalized(EXTENT).content_key(),
+            base.content_key()
+        );
+        assert!(identity.is_unmodified(EXTENT));
+    }
+
+    #[test]
+    fn curve_points_are_ticks_with_fixed_endpoints_and_strict_order() {
+        assert_eq!(
+            curve(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]).validate(),
+            Ok(())
+        );
+        assert!(curve(&[(0, 0), (CURVE_TICKS, CURVE_TICKS)]).is_identity());
+        assert!(!curve(&[(0, 0), (CURVE_TICKS, 4000)]).is_identity());
+        // 点数 2…16
+        assert_eq!(curve(&[(0, 0)]).validate(), Err(DocumentError::CurveLength));
+        let mut sixteen = vec![(0u16, 0u16)];
+        for step in 1..15u16 {
+            sixteen.push((step * 256, 0));
+        }
+        sixteen.push((CURVE_TICKS, 0));
+        assert_eq!(sixteen.len(), 16);
+        assert_eq!(curve(&sixteen).validate(), Ok(()));
+        let mut seventeen = sixteen.clone();
+        seventeen.insert(1, (1, 0));
+        assert_eq!(
+            curve(&seventeen).validate(),
+            Err(DocumentError::CurveLength)
+        );
+        // 端点 x 固定
+        assert_eq!(
+            curve(&[(1, 0), (CURVE_TICKS, CURVE_TICKS)]).validate(),
+            Err(DocumentError::CurveEndpoint)
+        );
+        assert_eq!(
+            curve(&[(0, 0), (CURVE_TICKS - 1, CURVE_TICKS)]).validate(),
+            Err(DocumentError::CurveEndpoint)
+        );
+        // 内部 x 严格递增
+        assert_eq!(
+            curve(&[(0, 0), (100, 0), (100, 4096), (CURVE_TICKS, CURVE_TICKS)]).validate(),
+            Err(DocumentError::CurveOrder)
+        );
+        assert_eq!(
+            curve(&[(0, 0), (200, 0), (100, 4096), (CURVE_TICKS, CURVE_TICKS)]).validate(),
+            Err(DocumentError::CurveOrder)
+        );
+        // 刻度上限
+        assert_eq!(
+            curve(&[(0, 0), (2048, 4097), (CURVE_TICKS, CURVE_TICKS)]).validate(),
+            Err(DocumentError::CurveTicks)
+        );
+        // 通道取值只属于固定四个
+        assert_eq!(
+            CurveChannel::ALL.map(CurveChannel::as_str),
+            ["rgb", "red", "green", "blue"]
+        );
+        let mut curves = Curves::default();
+        curves.set(
+            CurveChannel::Green,
+            Some(curve(&[(0, 0), (2048, 1024), (CURVE_TICKS, CURVE_TICKS)])),
+        );
+        assert_eq!(
+            curves.get(CurveChannel::Green).map(|c| c.points.len()),
+            Some(3)
+        );
+        assert!(curves.get(CurveChannel::Red).is_none());
+        assert_eq!(curves.iter().count(), 4);
+    }
+
+    #[test]
+    fn color_mix_axes_are_bounded_and_neutral_only_at_zero() {
+        assert!(ColorMix::default().is_neutral());
+        assert_eq!(ColorMix::default().validate(), Ok(()));
+        assert_eq!(
+            BandAdjust {
+                hue_shift: 30,
+                saturation: -100,
+                lightness: 100,
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            BandAdjust {
+                hue_shift: 31,
+                ..BandAdjust::NEUTRAL
+            }
+            .validate(),
+            Err(DocumentError::ColorMixRange)
+        );
+        assert_eq!(
+            BandAdjust {
+                saturation: 101,
+                ..BandAdjust::NEUTRAL
+            }
+            .validate(),
+            Err(DocumentError::ColorMixRange)
+        );
+        assert_eq!(
+            BandAdjust {
+                lightness: -101,
+                ..BandAdjust::NEUTRAL
+            }
+            .validate(),
+            Err(DocumentError::ColorMixRange)
+        );
+        // 色相中心固定，顺序即环上顺序
+        assert_eq!(
+            HueBand::ALL.map(HueBand::center_degrees),
+            [0, 30, 60, 120, 180, 240, 280, 320]
+        );
+        assert_eq!(
+            HueBand::ALL.map(HueBand::as_str),
+            [
+                "red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta"
+            ]
+        );
+        let mut mix = ColorMix::default();
+        mix.set(
+            HueBand::Blue,
+            BandAdjust {
+                hue_shift: -10,
+                ..BandAdjust::NEUTRAL
+            },
+        );
+        assert!(!mix.is_neutral());
+        assert_eq!(mix.get(HueBand::Blue).hue_shift, -10);
+        assert!(mix.get(HueBand::Red).is_neutral(), "不得连带改到其它色域");
+        assert_eq!(mix.iter().count(), 8);
+        // 覆盖该色域不得影响其它七项
+        mix.set(HueBand::Blue, BandAdjust::NEUTRAL);
+        assert!(mix.is_neutral());
+    }
+
+    #[test]
+    fn new_slices_enter_identity_without_touching_other_slices() {
+        let base = EditDocument::baseline();
+        let curve_doc = EditDocument {
+            curves: Curves {
+                rgb: Some(curve(&[(0, 0), (2048, 2200), (CURVE_TICKS, CURVE_TICKS)])),
+                ..Curves::default()
+            },
+            ..base.clone()
+        };
+        let mut mix = ColorMix::default();
+        mix.set(
+            HueBand::Blue,
+            BandAdjust {
+                saturation: 40,
+                ..BandAdjust::NEUTRAL
+            },
+        );
+        let mix_doc = EditDocument {
+            color_mix: mix,
+            ..base.clone()
+        };
+        assert!(!curve_doc.is_unmodified(EXTENT));
+        assert!(!mix_doc.is_unmodified(EXTENT));
+        assert_ne!(curve_doc.content_key(), base.content_key());
+        assert_ne!(mix_doc.content_key(), base.content_key());
+        assert_ne!(curve_doc.content_key(), mix_doc.content_key());
+        // 只改下游数据：全局参数、构图与裁框都不动
+        for doc in [&curve_doc, &mix_doc] {
+            assert!(doc.global.is_empty());
+            assert_eq!(doc.framing, Framing::NEUTRAL);
+            assert!(doc.crop.is_none());
+        }
+        // 曲线文档不因颜色混合中性而改变身份，反之亦然
+        assert_eq!(
+            curve_doc.content_key(),
+            EditDocument {
+                curves: curve_doc.curves.clone(),
+                ..base.clone()
+            }
+            .content_key()
+        );
+    }
+
+    #[test]
+    fn display_never_carries_user_values() {
+        for e in [
+            DocumentError::CropOutOfBounds {
+                right: 101,
+                bottom: 51,
+                width: 100,
+                height: 50,
+            },
+            DocumentError::LocalExposure(Some("999.5".into())),
+            DocumentError::UnknownGlobalKey("skin.smooth".into()),
+            DocumentError::QuarterTurnsOutOfRange,
+            DocumentError::FineAngleOutOfRange,
+            DocumentError::CropRequiredForAngle,
+            DocumentError::CurveLength,
+            DocumentError::CurveEndpoint,
+            DocumentError::CurveOrder,
+            DocumentError::CurveTicks,
+            DocumentError::ColorMixRange,
+        ] {
+            let text = e.to_string();
+            assert!(
+                text.starts_with("geometry.")
+                    || text.starts_with("param.")
+                    || text.starts_with("curve.")
+                    || text.starts_with("color_mix."),
+                "{text}"
+            );
+            assert!(!text.contains("999.5"), "数值不得进日志: {text}");
+        }
     }
 
     #[test]
@@ -920,26 +1920,5 @@ mod tests {
         }
         assert_eq!(full.validate(EXTENT, SourceKind::Ordinary), Ok(()));
         assert_eq!(full.global.iter().count(), 14);
-    }
-
-    #[test]
-    fn display_never_carries_user_values() {
-        for e in [
-            DocumentError::CropOutOfBounds {
-                right: 101,
-                bottom: 51,
-                width: 100,
-                height: 50,
-            },
-            DocumentError::LocalExposure(Some("999.5".into())),
-            DocumentError::UnknownGlobalKey("skin.smooth".into()),
-        ] {
-            let text = e.to_string();
-            assert!(
-                text.starts_with("geometry.") || text.starts_with("param."),
-                "{text}"
-            );
-            assert!(!text.contains("999.5"), "数值不得进日志: {text}");
-        }
     }
 }

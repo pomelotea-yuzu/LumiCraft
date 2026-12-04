@@ -12,7 +12,7 @@
 //! 摘要用带长度前缀的 FNV-1a，是**可对照身份**而不是防篡改指纹：它只需要做到
 //! "输入变了就一定能看出来、输入没变就一定相同"，不承诺抗碰撞。
 
-use crate::document::{CropRect, LinearGradient};
+use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand, LinearGradient};
 use crate::grid::PixelRegion;
 use crate::param::{ParamSet, ParamValue, SourceKind};
 
@@ -859,6 +859,52 @@ pub(crate) fn canonical_gradient(gradient: Option<LinearGradient>) -> String {
         ),
         None => "none".to_string(),
     }
+}
+
+/// 构图角的规范文本。四分之一转先取模：4 次与 0 次是同一构图，
+/// 身份不该取决于归一化有没有先跑过。
+pub(crate) fn canonical_framing(framing: Framing) -> String {
+    format!("{}:{}", framing.quarter_turns % 4, framing.angle_tenths)
+}
+
+/// 曲线的规范文本：固定通道顺序，单位线与"不设置"同写 `none`。
+pub(crate) fn canonical_curves(curves: &Curves) -> String {
+    CurveChannel::ALL
+        .iter()
+        .map(|channel| {
+            let body = match curves.get(*channel) {
+                Some(curve) if !curve.is_identity() => curve
+                    .points
+                    .iter()
+                    .map(|point| format!("{}:{}", point.x, point.y))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => "none".to_string(),
+            };
+            format!("{}={body}", channel.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// 颜色混合的规范文本：固定色域顺序，中性色域不参与身份。
+pub(crate) fn canonical_color_mix(mix: &ColorMix) -> String {
+    HueBand::ALL
+        .iter()
+        .filter_map(|band| {
+            let adjust = mix.get(*band);
+            (!adjust.is_neutral()).then(|| {
+                format!(
+                    "{}={},{},{}",
+                    band.as_str(),
+                    adjust.hue_shift,
+                    adjust.saturation,
+                    adjust.lightness
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 fn canonical_target(target: &RenderTarget) -> String {

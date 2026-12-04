@@ -14,8 +14,8 @@
 //!    内容，因此不产生修订也不触发保存。
 
 use lumicraft_core::{
-    CropRect, DocumentError, EditDocument, LinearGradient, ParamScope, ParamValue, SourceKind,
-    spec_for_str,
+    BandAdjust, ColorMix, CropRect, CurveChannel, DocumentError, EditDocument, Framing, HueBand,
+    LinearGradient, ParamScope, ParamValue, SourceKind, ToneCurve, spec_for_str,
 };
 
 /// 撤销历史上限：超过就丢最旧的一条（设计 §1）。
@@ -34,15 +34,29 @@ pub struct GestureToken {
     pub gesture: u64,
 }
 
-/// 草稿补丁：全局参数、裁剪、渐变三类。
+/// 草稿补丁：全局参数、裁剪、渐变、构图角、曲线与颜色混合。
+///
+/// 补丁是**会话概念**，不是存档格式：一次拖动只提交最终有效候选，多个补丁在同一批里
+/// 一起校验、一起落地（角度和为它收回的裁框必须同批）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditPatch {
     /// 全局参数：`scope` 必须是 [`ParamScope::Global`]，局部值只能随渐变走。
     Global { key: String, value: ParamValue },
-    /// 裁剪矩形；`None` 表示回到全图。
+    /// 成片裁框（构图网格 G 上的整数半开框）；`None` 表示回到零细转时的整幅网格。
     Crop(Option<CropRect>),
     /// 唯一的线性渐变；`None` 表示删除局部调整。
     Gradient(Option<LinearGradient>),
+    /// 构图角：四分之一转与细转。裁框仍走 [`EditPatch::Crop`]，两者可同批。
+    Framing(Framing),
+    /// 单条点曲线；`None` 重置该通道（单位线归一后与 `None` 同义）。
+    Curve {
+        channel: CurveChannel,
+        curve: Option<ToneCurve>,
+    },
+    /// 单个色域的三轴值；三轴归零即重置该色域。
+    ColorBand { band: HueBand, adjust: BandAdjust },
+    /// 整组颜色混合一次替换；[`ColorMix::default()`] 即"重置整组"。
+    ColorMix(ColorMix),
 }
 
 /// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
@@ -799,8 +813,10 @@ fn apply_patch(
                 .map_err(|e| LedgerError::Document(e.into()))?;
         }
         EditPatch::Crop(crop) => {
+            // 只查形状：裁框属于构图网格 G，非零细转时 G 的尺寸由几何层给出，
+            // 整批结束后的 `EditDocument::validate` 会按同一份构图复核边界。
             if let Some(crop) = crop {
-                crop.validate(extent).map_err(LedgerError::Document)?;
+                crop.validate_shape().map_err(LedgerError::Document)?;
             }
             next.crop = *crop;
         }
@@ -809,6 +825,26 @@ fn apply_patch(
                 gradient.validate(extent).map_err(LedgerError::Document)?;
             }
             next.gradient = *gradient;
+        }
+        EditPatch::Framing(framing) => {
+            // 补丁是请求不是存档：等价四分之一转（例如 4 次）先归一成 0…3 再校验。
+            let framing = framing.normalized();
+            framing.validate().map_err(LedgerError::Document)?;
+            next.framing = framing;
+        }
+        EditPatch::Curve { channel, curve } => {
+            if let Some(curve) = curve {
+                curve.validate().map_err(LedgerError::Document)?;
+            }
+            next.curves.set(*channel, curve.clone());
+        }
+        EditPatch::ColorBand { band, adjust } => {
+            adjust.validate().map_err(LedgerError::Document)?;
+            next.color_mix.set(*band, *adjust);
+        }
+        EditPatch::ColorMix(mix) => {
+            mix.validate().map_err(LedgerError::Document)?;
+            next.color_mix = *mix;
         }
     }
     Ok(next)
@@ -829,8 +865,8 @@ mod tests {
         MAX_UNDO_HISTORY,
     };
     use lumicraft_core::{
-        CropRect, Domain, EditDocument, GradientEnd, LinearGradient, ParamKey, ParamValue,
-        SourceKind,
+        BandAdjust, ColorMix, CropRect, CurveChannel, DocumentError, Domain, EditDocument, Framing,
+        GradientEnd, HueBand, LinearGradient, ParamKey, ParamValue, SourceKind,
     };
 
     const EXTENT: (u32, u32) = (200, 100);
@@ -1662,5 +1698,222 @@ mod tests {
             l.commit(legacy).unwrap(),
             CommitOutcome::Committed { revision: 1, .. }
         ));
+    }
+
+    fn framing(quarter_turns: u8, angle_tenths: i16) -> EditPatch {
+        EditPatch::Framing(Framing {
+            quarter_turns,
+            angle_tenths,
+        })
+    }
+
+    fn curve_patch(points: &[(u16, u16)]) -> EditPatch {
+        EditPatch::Curve {
+            channel: CurveChannel::Rgb,
+            curve: Some(lumicraft_core::ToneCurve {
+                points: points
+                    .iter()
+                    .map(|&(x, y)| lumicraft_core::CurvePoint { x, y })
+                    .collect(),
+            }),
+        }
+    }
+
+    fn band(band: HueBand, hue: i16, saturation: i16, lightness: i16) -> EditPatch {
+        EditPatch::ColorBand {
+            band,
+            adjust: BandAdjust {
+                hue_shift: hue,
+                saturation,
+                lightness,
+            },
+        }
+    }
+
+    #[test]
+    fn framing_and_crop_land_in_the_same_batch_and_atomically() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        // 细转 + 收回的裁框同批：整批合法才落地
+        let draft = l
+            .apply(token, &[framing(0, 15), crop(5, 5, 40, 30), framing(0, 20)])
+            .unwrap();
+        assert_eq!(draft.framing.angle_tenths, 20);
+        assert_eq!(draft.crop.map(|c| c.width), Some(40));
+
+        // 同批里只给角度不给裁框：整批拒绝，草稿保持上一候选
+        let rejected = l.apply(token, &[EditPatch::Crop(None), framing(0, 20)]);
+        assert_eq!(
+            rejected,
+            Err(LedgerError::Document(DocumentError::CropRequiredForAngle))
+        );
+        assert_eq!(
+            draft_of(&l).crop.map(|c| c.width),
+            Some(40),
+            "失败批不留半个字段"
+        );
+        assert_eq!(draft_of(&l).framing.angle_tenths, 20);
+
+        // 90° 转与整幅（交换宽高后的）裁框也按同批校验
+        let turned = l
+            .apply(token, &[framing(1, 0), EditPatch::Crop(None)])
+            .unwrap();
+        assert_eq!(turned.crop, None, "零细转允许省略裁框");
+        assert_eq!(turned.framing.quarter_turns, 1);
+        // 按转前的源尺寸写一个过宽的框：越出 G，必须拒
+        assert!(matches!(
+            l.apply(token, &[crop(0, 0, EXTENT.0, EXTENT.1)]),
+            Err(LedgerError::Document(DocumentError::CropOutOfBounds { .. }))
+        ));
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Committed { revision: 1, .. }
+        ));
+        assert_eq!(l.confirmed().framing.quarter_turns, 1);
+    }
+
+    #[test]
+    fn curves_and_color_bands_only_touch_their_own_slice() {
+        let mut l = ledger();
+        drag(&mut l, &[1.0]);
+        let token = l.begin_gesture().unwrap();
+        let doc = l
+            .apply(
+                token,
+                &[
+                    curve_patch(&[(0, 0), (2048, 2600), (4096, 4096)]),
+                    band(HueBand::Blue, -10, 15, -5),
+                ],
+            )
+            .unwrap();
+        assert!(doc.curves.get(CurveChannel::Rgb).is_some());
+        assert_eq!(doc.color_mix.get(HueBand::Blue).hue_shift, -10);
+        assert_eq!(doc.color_mix.get(HueBand::Red), BandAdjust::NEUTRAL);
+        // 全局参数与构图不被这两类补丁改写
+        assert_eq!(doc.framing, Framing::NEUTRAL);
+        assert!(doc.crop.is_none());
+        assert_eq!(
+            doc.global
+                .iter()
+                .find(|(k, _)| *k == "exposure.ev")
+                .and_then(|(_, v)| v.as_f32()),
+            Some(1.0)
+        );
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Committed { revision: 2, .. }
+        ));
+
+        // 单色域重置：只回零这一个色域
+        let token = l.begin_gesture().unwrap();
+        let reset_one = l.apply(token, &[band(HueBand::Blue, 0, 0, 0)]).unwrap();
+        assert!(reset_one.color_mix.get(HueBand::Blue).is_neutral());
+        assert!(
+            reset_one.curves.get(CurveChannel::Rgb).is_some(),
+            "重置色域不动曲线"
+        );
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Committed { revision: 3, .. }
+        ));
+
+        // 整组重置：曲线与全局仍然保留
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[band(HueBand::Orange, 5, 10, 0)]).unwrap();
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Committed { revision: 4, .. }
+        ));
+        let token = l.begin_gesture().unwrap();
+        let reset_all = l
+            .apply(token, &[EditPatch::ColorMix(ColorMix::default())])
+            .unwrap();
+        assert!(reset_all.color_mix.is_neutral());
+        assert!(reset_all.curves.get(CurveChannel::Rgb).is_some());
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Committed { revision: 5, .. }
+        ));
+
+        // 曲线重置成单位线 = 归一成"没有曲线"：撤销回上一确认仍可用
+        let token = l.begin_gesture().unwrap();
+        let unit = l
+            .apply(
+                token,
+                &[curve_patch(&[
+                    (0, 0),
+                    (lumicraft_core::CURVE_TICKS, lumicraft_core::CURVE_TICKS),
+                ])],
+            )
+            .unwrap();
+        assert!(unit.curves.is_neutral(), "显式单位线归一成不设置");
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Committed { revision: 6, .. }
+        ));
+        l.undo().unwrap();
+        assert!(l.confirmed().curves.get(CurveChannel::Rgb).is_some());
+    }
+
+    #[test]
+    fn invalid_new_patches_are_refused_without_leaving_a_draft() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        // 越界角度、越界色域、非法曲线：各自单独拒，且整批不留痕。
+        // 四分之一转不在此列：补丁按等价转数归一到 0…3，没有"越界"可报。
+        assert!(matches!(
+            l.apply(token, &[framing(0, 451)]),
+            Err(LedgerError::Document(DocumentError::FineAngleOutOfRange))
+        ));
+        assert!(matches!(
+            l.apply(token, &[band(HueBand::Cyan, 0, 0, 101)]),
+            Err(LedgerError::Document(DocumentError::ColorMixRange))
+        ));
+        assert!(matches!(
+            l.apply(token, &[curve_patch(&[(0, 0)])]),
+            Err(LedgerError::Document(DocumentError::CurveLength))
+        ));
+        assert!(!l.has_draft());
+        // 合法批里夹一个非法：整批不落地
+        assert!(
+            l.apply(
+                token,
+                &[
+                    curve_patch(&[(0, 0), (2048, 2600), (4096, 4096)]),
+                    band(HueBand::Cyan, 31, 0, 0),
+                ],
+            )
+            .is_err()
+        );
+        assert!(!l.has_draft(), "同批拒绝不得留下前半批");
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Unchanged { revision: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn equivalent_composition_forms_do_not_create_revisions() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        // 4 次四分之一转与 0 次同义：归一后草稿等于确认内容
+        let same = l
+            .apply(token, &[framing(4, 0), EditPatch::Crop(None)])
+            .unwrap();
+        assert_eq!(same.framing, Framing::NEUTRAL);
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Unchanged { revision: 0, .. }
+        ));
+        // 90° + 整幅裁框：裁框被归一掉，但旋转本身是编辑
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[framing(1, 0), crop(0, 0, EXTENT.1, EXTENT.0)])
+            .unwrap();
+        assert_eq!(draft_of(&l).crop, None, "整幅裁框归一成不裁");
+        assert!(matches!(
+            l.commit(token).unwrap(),
+            CommitOutcome::Committed { revision: 1, .. }
+        ));
+        assert_eq!(l.confirmed().framing.quarter_turns, 1);
     }
 }

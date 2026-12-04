@@ -1810,8 +1810,9 @@ fn observed_document(candidate: &EditDocument, observation: Observation) -> Edit
     match observation {
         Observation::After => candidate.clone(),
         Observation::Before => EditDocument {
-            // 默认全局 + 无局部，但裁剪与取样保持不变
+            // 默认全局、无局部、无曲线与颜色混合，但构图与裁框保持不变
             crop: candidate.crop,
+            framing: candidate.framing,
             ..EditDocument::baseline()
         },
         Observation::CropTool => EditDocument {

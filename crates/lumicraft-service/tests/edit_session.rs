@@ -791,6 +791,10 @@ fn read_row(dir: &Path, sha: &str) -> StoredRow {
 }
 
 /// T06：旧档打开不写库、保留修订与内容身份；下一次有效确认按原事务落新标签。
+///
+/// C06/T01 起文档 schema 升到 2，本用例写入的"旧档"用的是当前 schema 常量 + 0.1.0 标签，
+/// 证明的是"打开不写库、下一次确认落新标签"这条路径；真实 v1 记录的读回与迁移由 C06/T03
+/// 重建（组合校验 + 先校验后迁移）。
 #[test]
 fn legacy_archive_opens_without_write_and_migrates_on_next_commit() {
     let dir = workdir("legacy-migrate");
