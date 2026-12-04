@@ -4,6 +4,7 @@
 
 ## 活动提案
 
+- [deliver-desktop-editor-shell](2026-12-04-deliver-desktop-editor-shell/proposal.md)（提案，未实施）：桌面 UI 副线 · UI01 正式启动、大画布与单右栏，迁入既有编辑、保存与单张出片。
 - [deliver-local-adjustments](2026-12-04-deliver-local-adjustments/proposal.md)（提案，未实施）：M2 · C07 画笔、线性和径向渐变，按选区调整及构图后续编。
 
 ## 已归档与替代记录

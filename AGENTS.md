@@ -16,7 +16,7 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 - `docs/knowledge/desktop-editing-feasibility.md` —— C02 实测、适用边界和待补验证。
 - `docs/architecture/2026-12-01-macos-editor-architecture-v1.md` —— 首版软件架构设计稿，对应产品能力与交付切片。
 - `docs/product/2026-11-30-launch-scope-and-acceptance.md` —— 首发范围与 L01–L11 验收。
-- `docs/engineering/2026-11-30-macos-launch-roadmap.md` —— 首发 M0–M3；配套 Change 清单定义 C01–C12。
+- `docs/engineering/2026-11-30-macos-launch-roadmap.md` —— 首发 M0–M3；配套 Change 清单定义 C01–C12 能力主线和 UI01 起的桌面界面迭代副线。
 - `docs/development/workflow.md` —— Change 双审、归档与门禁。
 - `openspec/changes/archive/2026-12-02-establish-macos-image-pipeline/HANDOFF.md` —— C03 已归档交接：已核实事实、踩过的坑、RAW 后端定案（D18＝CIRAWFilter）；增量规范并入 `openspec/specs/macos-image-pipeline/spec.md`。
 - `openspec/changes/archive/2026-12-02-establish-nondestructive-workspace/HANDOFF.md` —— C04 已归档交接：W01–W07 真 GUI 验收、七处只有真跑才能发现的缺陷、自动化侧的坑；接口与边界（参数、修订、坐标、记录、任务快照）见该目录 `implementation/11-c05-onwards-handoff.md`，规范并入 `openspec/specs/nondestructive-workspace/spec.md`。C05／C06 另见下面两条交接。
