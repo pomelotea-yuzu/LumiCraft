@@ -64,7 +64,7 @@ swiftc -O artifacts/c05-verification/tools/t22.swift -o /tmp/t22
 
 - **T23 已完成**：CGEvent 拖动在 WKWebView 盘面真实生效，三盘 19 项＋滑块＋键盘全过；工具 `t23.swift`／`t23-run.py`／`t23-run2.py` 与证据 `t23-disc-linkage.jsonl` 见 `artifacts/c05-verification/`。两个可复用结论：`leftMouseUp` 前留 900 ms 空闲可稳定落定；**裸 CGEvent 键盘不达，须先 AX 设 `kAXFocusedAttribute` 焦点再发方向键**（`focuskey`）。
 - **T24 已完成**：全判据真机取证；修了 `bindSlider`（连发/合成 change/失焦）与 `bindDisc`（lostpointercapture/window blur）两处缺陷，见 `implementation/24-input-undo.md`。
-- **T25 剩三件事**（`implementation/25-compare-unload.md` §4）：① 注入写失败跑「失败留页不误解冻对比＋重试」；② 成功换图与退出进程丢草稿；③ 整图工具草稿取消后回确认视口（键盘 Escape 需先 AX 设焦点，`focuskey`）。
+- **T25 剩两件事**（`implementation/25-compare-unload.md` §4）：① 成功换图与退出进程丢草稿（需在 NSOpenPanel 里真的选中另一张图）；② 整图工具草稿取消后回确认视口（键盘 Escape 要先用 `focuskey` 给 DOM 焦点）。写失败一支已用 `LUMICRAFT_VERIFY_FAULT=archive-write` 跑通。
 - **画布拖拽必须先算画面矩形**：读 `geometry` 行的 `canvas/frame` 求出画面带，再在带内拖——`main` 的页脚挤压会把画面推到别处，之前渐变「拖不出来」就是这么来的（已把整页改成列弹性布局）。T26 缓存/单次效果；**T27 实图差分**（夹具级已完成）；T28 质感；T29 像素对照；T30 导出接纳；T31 重开与旧版；T32–T35。
 - T35 归档前：最终构建上由 T23–T31 全量复验，再合并增量规范、移动 change、更新活动与索引。
 
