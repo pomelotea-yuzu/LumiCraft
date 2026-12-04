@@ -1,6 +1,6 @@
-# 25 · T25 前后对比与真实离页（实施中：服务／前端完成，真 GUI 待取证）
+# 25 · T25 前后对比与真实离页（实施中：缺陷已修，真 GUI 过 9 项，局部与失败留页未过）
 
-日期：2026-12-04。状态：**B04 服务侧与前端判据已闭环，真 GUI 逐项取证未跑**——因此 `tasks.md` 的 T25 仍不勾。
+日期：2026-12-04。状态：**B04 服务侧＋前端＋真 GUI 主判据已闭环（§2、§3），但局部参与对比、保存失败留页与换图成功路径未过（§4）——T25 仍不勾。**
 
 ## 1. 按 B04／design §2 核对代码时发现的缺陷
 
@@ -31,11 +31,33 @@
 - 门禁：`./scripts/check.sh` 全绿（`all gates: ok`、`node tests: ok`），日志 `artifacts/c05-verification/t25-freeze-gate.log`。
 - Release 重建（真 GUI 所用入口）：`artifacts/c05-verification/t25-release-build.log`（`tauri build --no-bundle` 成功）。
 
-## 3. 剩余判据（下一轮真 GUI 逐项取证）
+## 3. 真 GUI 取证（Release，普通图 `DSC_0055.JPG`，2026-12-04）
 
-沿用 T23／T24 的 CGEvent＋AX 链（`artifacts/c05-verification/tools/`，禁用 Computer Use 坐标动作）：
+指针走 CGEvent、状态走 AX、请求形状与成因走落盘日志；构建提交 `7f2c722`＋`4c067c6`，
+驱动 `artifacts/c05-verification/tools/t25-run.py`，逐行结果 `t25-gui.jsonl`（15 行）。
 
-1. 同一确认裁剪＋局部：Fit 切「前」首张有效帧、视口与文档逐项核对；再在含非零裁剪原点与平移的 100% 下切「前」，核对帧尺寸等于裁片且与「后」同坐标。
-2. 「前」下画布拖动、面板、局部、清除裁剪／局部、撤销／重做全部不可改；`axdump` 读 `disabled`，`readstate` 读「已保存 rN」不变。
-3. 保存失败／未落定 + 换图 → 离页对话框 → 点「留下」：`diag` 行应显示 `freeze{leave:false,compare:true,edit:true}`，控件仍锁；退出对比后恢复可编辑。
-4. 对比来回全程修订与存档不变；只保存最后确认状态（切图／退出丢草稿、失败留页不误解冻）。
+| 判据 | 实测 | 证据 |
+| --- | --- | --- |
+| B1 「前」锁住全部编辑入口（含撤销／重做） | 进入前可点 `['撤销']` → 进入后 `[]`，`全图／清除渐变` 同样为 false | `t25-gui.jsonl` B1、`t25-b0/b1-*.png` |
+| B2 Fit 取景不变、只换观察配方 | `bytes fit+after 1928x1084@0,0 frame 723x1084` → `bytes fit+before 1928x1084@0,0 frame 723x1084` | `production.jsonl` ipc 行 |
+| B3 对比来回不写修订 | 前后均「已保存 r168」 | `t25-gui.jsonl` B3 |
+| B4 服务侧成因回显 | `diag` 行 `freeze{leave:false,compare:true,edit:true}` | `production.jsonl` diag 行 |
+| B5 「前」下撤销／画布拖动／确认快照都不改文档 | 曝光保持 3.35、r168 不变、编辑键仍全灰 | `t25-gui.jsonl` B5、`t25-b2-attempts.png` |
+| C1 100% 切「前」仍取同一块裁片（非零原点） | `full100+after …@0,3120` → `full100+before …@0,3120`（尺寸与原点逐字相同） | `t25-gui.jsonl` C1、`t25-c0/c1-*.png` |
+| C2 100% 「前」同样锁住编辑入口 | 进入前可点 `['撤销']` → 进入后 `[]` | `t25-gui.jsonl` C2 |
+| D1 取消选图（取消离页）不解开对比 | 面板确实打开并取消；`freeze{leave:false,compare:true,edit:true}`，编辑键仍全灰，r168 不变 | `t25-gui.jsonl` D1、`t25-d-cancel-leave.png` |
+| E1 退出对比恢复编辑、回到「后」取景 | `撤销=true`，`full100+after …@0,3120` | `t25-gui.jsonl` E1、`t25-e-exited.png` |
+| 前后画面确有不同而构图相同 | Fit 对：21.3% 像素变化、平均差 14.96；100% 对：54.0%、平均差 41.8；差异框落在画布＋被置灰的面板 | `t25-b0/b1`、`t25-c0/c1` 逐像素比对 |
+
+## 4. 仍未满足的判据（T25 因此不勾）
+
+1. **局部（渐变）参与对比**：`tasks.md` 要求「用同一确认裁剪和局部」比对，且 B04 要「局部 EV 不改全局 EV」。
+   本轮真 GUI 里渐变始终建不起来——`工具=渐变` 已确认生效、同样的画布拖拽在 `裁剪` 下能出 r167，
+   但渐变手势既不产生草稿也不报错（`gradientUsable` 与补丁形状都核对过）。
+   先按 `untested` 登记，下一轮先定位是坐标、时序还是前端缺陷，再补判据。
+2. **保存失败留页／重试**：需要注入写失败（C04 用只读目录），本轮未跑；「失败留页不误解冻对比」目前只有
+   服务级用例 `cancelled_leave_does_not_thaw_the_compare_lock` 与 D1 的取消选图路径覆盖。
+3. **退出进程丢草稿**与**切图丢草稿**：D1 只覆盖取消选择；换图成功路径未跑。
+4. 裁剪确认态参与对比（`全图` 由 true→false 的那一组）本轮因最后一次拖拽未落修订而未取到，
+   仅由 B1／C2 的撤销锁与 E1 的恢复证明同一机制。
+

@@ -377,7 +377,15 @@ async function requestPreview() {
           `r${state.revision} ${(meta.renderUs / 1000).toFixed(1)}ms 绘制=${(tDrawn - tBytes).toFixed(1)}ms ` +
           `快照=${state.imagingId?.slice(0, 12) ?? "-"}`,
       );
-      await recordFrontend("ipc", state.sourceId, seq, Math.round(tBytes - tSent), "bytes");
+      // 请求形状与帧尺寸写进同一条 ipc 行：100% 切「前」是否仍取同一块裁片，
+      // 只有落盘的取景＋观察＋尺寸＋原点说得住，事后截图说不清（B04）。
+      await recordFrontend(
+        "ipc",
+        state.sourceId,
+        seq,
+        Math.round(tBytes - tSent),
+        `bytes ${req.mode}+${req.observe} ${req.width}x${req.height}@${req.x},${req.y} frame ${meta.width}x${meta.height}`,
+      );
       await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
     } catch (error) {
       // 迟到错误不得覆盖当前正常画面
@@ -1271,12 +1279,33 @@ function geometrySnapshot() {
       radius: rect.width / 2,
     });
   }
+  const cv = canvas.getBoundingClientRect();
   return {
     screenX: window.screenX,
     screenY: window.screenY,
     dpr: window.devicePixelRatio,
     innerWidth: window.innerWidth,
     innerHeight: window.innerHeight,
+    // 画布矩形与当前映射：外部换算 100% 裁片／裁剪拖拽落点只能靠这组数，
+    // 靠截图量边界会把裁剪手势丢到画面外（T25 实测）。
+    canvas: {
+      left: cv.left,
+      top: cv.top,
+      width: cv.width,
+      height: cv.height,
+      backing: cv.width ? canvas.width / cv.width : 1,
+    },
+    mapping: state.mapping
+      ? {
+          scale: state.mapping.scale,
+          dx: state.mapping.dx,
+          dy: state.mapping.dy,
+          originX: state.mapping.originX,
+          originY: state.mapping.originY,
+        }
+      : null,
+    frame: state.frame,
+    region: state.region,
     discs,
   };
 }

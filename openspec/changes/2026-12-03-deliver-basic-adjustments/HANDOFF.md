@@ -18,6 +18,13 @@
   - 状态：AX API，`axdump.swift`（整树含 frame）、`readstate.swift`（滑块值 + 「已保存 rN」）。
   - 截图：`screencapture -x`（屏幕录制权限已就绪，全屏 3024×1964）。
   - 窗口几何：`wingeom.swift`；前台：`front.swift`。
+- **开图不要再碰系统文件面板**：`open --env LUMICRAFT_AUTOOPEN=<原片绝对路径> artifacts/c05-verification/LumiCraft.app`
+  让生产页启动即调同一个 `prod_open`（提交 `4c067c6`）。NSOpenPanel 的 Go-to 工作表收不到 CGEvent 键盘，
+  `AXValue` 写 `<select>` 也不生效——工具／视图必须「点开菜单再点 AXMenuItem」。
+- **启动落在 `index.html`**：进生产页要点「生产服务验证 →」（屏幕坐标约 174,122），或读 AX 树里的 AXLink。
+- **外部可复核的落盘**：`ipc` 行现在带 `mode+observe 尺寸@原点 frame 尺寸`；`geometry` 行带 `canvas/mapping/frame`；
+  `diag` 行带 `freeze{leave,compare,edit}`。前后对比与 100% 同坐标判据都靠这三行，不靠截图读字。
+- **画布拖拽**：`裁剪` 下 (300,250)→(1000,800) 能出修订；`渐变` 下同样的拖拽本轮产生不了草稿（见 `implementation/25-compare-unload.md` §4）。
 - **若仍要用 CUA**：坐标必须按窗口截图换算——窗口内容区原点 (116,103)（`inner_position` (116,71) 是含 32pt 标题栏的框架原点），截图 1228×768 = 整窗 1280×800 等比缩放；且必须先 `open` 激活应用、每次批量点击前按实时 AX frame 重算落点。
 - **面板会滚**：批量操作必须逐行动态取 AX frame 再点（`t22.swift` 是范例）。
 - **WebKit 滑轨端点差一步**：右端可达 4.95 / 0.99，左端可达 −5.0 / −1.0（精确）。精确 ±max 由服务层校验测试负责。
@@ -57,7 +64,7 @@ swiftc -O artifacts/c05-verification/tools/t22.swift -o /tmp/t22
 
 - **T23 已完成**：CGEvent 拖动在 WKWebView 盘面真实生效，三盘 19 项＋滑块＋键盘全过；工具 `t23.swift`／`t23-run.py`／`t23-run2.py` 与证据 `t23-disc-linkage.jsonl` 见 `artifacts/c05-verification/`。两个可复用结论：`leftMouseUp` 前留 900 ms 空闲可稳定落定；**裸 CGEvent 键盘不达，须先 AX 设 `kAXFocusedAttribute` 焦点再发方向键**（`focuskey`）。
 - **T24 已完成**：全判据真机取证；修了 `bindSlider`（连发/合成 change/失焦）与 `bindDisc`（lostpointercapture/window blur）两处缺陷，见 `implementation/24-input-undo.md`。
-- **T25 剩真 GUI**：服务／前端已完成（见 `implementation/25-compare-unload.md`）。按该文件 §3 的四组判据在 Release 上取证：Fit 与 100% 同坐标比对、「前」下五类编辑入口全不可改、留页不解冻对比、来回零修订。「前」现在按 `mode`＋`observe` 两轴发请求，`diag` 行带 `freeze{leave,compare,edit}`。T26 缓存/单次效果；**T27 实图差分**（夹具级已完成）；T28 质感；T29 像素对照；T30 导出接纳；T31 重开与旧版；T32–T35。
+- **T25 剩三件事**（`implementation/25-compare-unload.md` §4）：① 渐变草稿在真 GUI 里建不起来，先定位坐标／时序还是前端缺陷，再补「同一确认裁剪和局部」与「局部 EV 不改全局 EV」；② 注入写失败跑「失败留页不误解冻对比＋重试」；③ 换图成功与退出进程丢草稿。已过的 9 项判据与证据见该文件 §3。T26 缓存/单次效果；**T27 实图差分**（夹具级已完成）；T28 质感；T29 像素对照；T30 导出接纳；T31 重开与旧版；T32–T35。
 - T35 归档前：最终构建上由 T23–T31 全量复验，再合并增量规范、移动 change、更新活动与索引。
 
 ## 7. 纪律
