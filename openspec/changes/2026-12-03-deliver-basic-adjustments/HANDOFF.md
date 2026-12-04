@@ -4,8 +4,8 @@
 
 ## 1. 现状
 
-- **T01–T24 完成**（T24 含两处缺陷修复）；**T25 进行中**——B04 的服务侧与前端判据已闭环并修掉五处缺陷（单一冻结位、撤销／重做未查冻结、清除键与历史键未锁、`mode:"before"` 挤占取景、进「前」不清草稿），真 GUI 逐项取证未跑，故未勾；**T26–T35、B01–B12 未执行**。
-- T25 已做与剩余判据见 `implementation/25-compare-unload.md`（恢复时先读它的 §3）。
+- **T01–T25 完成**：T25 修掉五处缺陷（单一冻结位、撤销／重做未查冻结、清除键与历史键未锁、`mode:"before"` 挤占取景、进「前」不清草稿）+ 页脚布局把画布推出可视区，服务／node／真 GUI 三段判据全过；**T26–T35、B01–B12 未执行**。
+- T25 的判据、证据与结论见 `implementation/25-compare-unload.md`（恢复时先读 §4、§5）。
 - 最近一次全量门禁 `./scripts/check.sh` 全绿（Node 全过、cargo 全过），日志 `artifacts/c05-verification/t25-freeze-gate.log`；对应 Release 已重建（`t25-release-build.log`）。
 - 应用当前可继续：普通图 `DSC_0055.JPG` 开着、参数全零、r96（T23 撤销链末端）。RAW 存档为 r72（全零）。
 - 本 change 的逐项记录在 `implementation/`（01–24），本轮新增 `24-input-undo.md`。
@@ -64,7 +64,7 @@ swiftc -O artifacts/c05-verification/tools/t22.swift -o /tmp/t22
 
 - **T23 已完成**：CGEvent 拖动在 WKWebView 盘面真实生效，三盘 19 项＋滑块＋键盘全过；工具 `t23.swift`／`t23-run.py`／`t23-run2.py` 与证据 `t23-disc-linkage.jsonl` 见 `artifacts/c05-verification/`。两个可复用结论：`leftMouseUp` 前留 900 ms 空闲可稳定落定；**裸 CGEvent 键盘不达，须先 AX 设 `kAXFocusedAttribute` 焦点再发方向键**（`focuskey`）。
 - **T24 已完成**：全判据真机取证；修了 `bindSlider`（连发/合成 change/失焦）与 `bindDisc`（lostpointercapture/window blur）两处缺陷，见 `implementation/24-input-undo.md`。
-- **T25 剩两件事**（`implementation/25-compare-unload.md` §4）：① 成功换图与退出进程丢草稿（需在 NSOpenPanel 里真的选中另一张图）；② 整图工具草稿取消后回确认视口（键盘 Escape 要先用 `focuskey` 给 DOM 焦点）。写失败一支已用 `LUMICRAFT_VERIFY_FAULT=archive-write` 跑通。
+- **T25 已完成**：含成功换图丢草稿（面板里敲文件名走 type-select 再按 Open）、退出进程丢草稿、整图工具草稿 Escape 取消回确认视口（`focuspress` 先给 DOM 焦点）、写失败留页不解冻对比（`LUMICRAFT_VERIFY_FAULT=archive-write`）。
 - **画布拖拽必须先算画面矩形**：读 `geometry` 行的 `canvas/frame` 求出画面带，再在带内拖——`main` 的页脚挤压会把画面推到别处，之前渐变「拖不出来」就是这么来的（已把整页改成列弹性布局）。T26 缓存/单次效果；**T27 实图差分**（夹具级已完成）；T28 质感；T29 像素对照；T30 导出接纳；T31 重开与旧版；T32–T35。
 - T35 归档前：最终构建上由 T23–T31 全量复验，再合并增量规范、移动 change、更新活动与索引。
 
