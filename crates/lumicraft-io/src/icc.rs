@@ -758,6 +758,17 @@ mod tests {
         );
     }
 
+    /// C06 T04：曲线算子用 core 的传递函数；它必须与这里的分段公式逐位一致，
+    /// 否则"曲线后的线性值"会和 C03 的解码口径慢慢漂开。
+    #[test]
+    fn core_srgb_transfer_matches_this_crates_convention() {
+        for step in 0..=2000u16 {
+            let value = f32::from(step) / 2000.0;
+            assert_eq!(srgb_inverse(value), lumicraft_core::srgb_encode(value));
+            assert_eq!(srgb_eotf(value), lumicraft_core::srgb_decode(value));
+        }
+    }
+
     #[test]
     fn cmyk_and_missing_tags_are_rejected() {
         let mut p = p3_like_profile();

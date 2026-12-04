@@ -7,6 +7,8 @@
 //! 4. 后端可替换，CPU 是基准与降级路径。
 
 pub mod backend;
+pub mod color;
+pub mod curve;
 pub mod document;
 pub mod exec;
 pub mod exposure;
@@ -20,6 +22,8 @@ pub mod plan;
 pub mod work;
 
 pub use backend::{Backend, EngineError, Frame};
+pub use color::{srgb_decode, srgb_encode};
+pub use curve::{CurveLut, CurveOps};
 pub use document::{
     BandAdjust, CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves,
     DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, FINE_ANGLE_LIMIT_TENTHS, Framing,

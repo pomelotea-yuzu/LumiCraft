@@ -9,6 +9,7 @@
 //! 缩放是工作空间里的盒式面积平均，且对**预乘样本**求值后再还原（选型 §1）——
 //! 直接平均非预乘 RGB 会让透明像素把颜色"白送"进边缘。
 
+use crate::curve::CurveOps;
 use crate::document::{CropRect, LinearGradient};
 use crate::grid::PixelRegion;
 use crate::neighborhood::{self, NeighborhoodOps};
@@ -71,6 +72,66 @@ impl PointOps {
         }
         if let Some(saturation) = self.saturation {
             scale_around(luma(rgb), rgb, saturation.gain());
+        }
+    }
+}
+
+/// 取样阶段要施加的逐像素算子。
+///
+/// 顺序由设计 §D2 定死：C05 点算子 → 质感 → **曲线** → 局部增益。点算子跟着源块进
+/// `process_core`（在质感之前），曲线不进——它必须在质感之后，否则质感算的是另一组值。
+#[derive(Clone, Copy)]
+struct SampleStage<'a> {
+    point: Option<PointOps>,
+    curves: Option<&'a CurveOps>,
+}
+
+impl SampleStage<'_> {
+    const NONE: Self = Self {
+        point: None,
+        curves: None,
+    };
+
+    fn from_plan(plan: &RenderPlan) -> Self {
+        Self {
+            point: PointOps::from_plan(plan),
+            curves: None,
+        }
+    }
+
+    fn with_curves(self, curves: &CurveOps) -> SampleStage<'_> {
+        SampleStage {
+            point: self.point,
+            curves: Some(curves),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.point.is_none() && self.curves.is_none()
+    }
+
+    /// 质感之前：点和白平衡/光调/浓淡。
+    fn apply_point(&self, rgb: &mut [f32; 3]) {
+        if let Some(point) = self.point {
+            point.apply(rgb);
+        }
+    }
+
+    /// 质感之后、局部增益之前：曲线。
+    fn apply_curves(&self, rgb: &mut [f32; 3]) {
+        if let Some(curves) = self.curves {
+            curves.apply(rgb);
+        }
+    }
+
+    /// 同一件事的 RGBA 版本：alpha 原样带回，曲线只碰前三个分量。
+    fn apply_curves_rgba(&self, px: &mut [f32; SAMPLES_PER_PIXEL]) {
+        if let Some(curves) = self.curves {
+            let mut rgb = [px[0], px[1], px[2]];
+            curves.apply(&mut rgb);
+            px[0] = rgb[0];
+            px[1] = rgb[1];
+            px[2] = rgb[2];
         }
     }
 }
@@ -218,7 +279,31 @@ pub fn execute_plan(
         &Composition::of(plan),
         &plan.target,
         max_pixels,
-        PointOps::from_plan(plan),
+        SampleStage::from_plan(plan),
+        plan.neighborhood_ops(),
+    )
+}
+
+/// 带曲线步骤的执行：预览、100% 与导出共用这一条。
+///
+/// 曲线来自同一份确认文档，T06 起由计划携带；在计划承载之前，调用方把
+/// [`CurveOps`] 一并传进来，避免预览与导出各拼一条采样链。
+///
+/// # Errors
+///
+/// 见 [`execute`]。
+pub fn execute_plan_with_curves(
+    plan: &RenderPlan,
+    curves: &CurveOps,
+    input: &WorkingImage,
+    max_pixels: u64,
+) -> Result<WorkingImage, ExecError> {
+    execute_with(
+        input,
+        &Composition::of(plan),
+        &plan.target,
+        max_pixels,
+        SampleStage::from_plan(plan).with_curves(curves),
         plan.neighborhood_ops(),
     )
 }
@@ -233,6 +318,37 @@ pub fn execute_plan(
 /// 行范围越出成片网格或执行失败。
 pub fn execute_full_band(
     plan: &RenderPlan,
+    input: &WorkingImage,
+    first_row: u32,
+    rows: u32,
+) -> Result<WorkingImage, ExecError> {
+    execute_full_band_with(plan, SampleStage::from_plan(plan), input, first_row, rows)
+}
+
+/// 带曲线步骤的分带交付：与 [`execute_plan_with_curves`] 走同一条采样链。
+///
+/// # Errors
+///
+/// 行范围越出成片网格或执行失败。
+pub fn execute_full_band_with_curves(
+    plan: &RenderPlan,
+    curves: &CurveOps,
+    input: &WorkingImage,
+    first_row: u32,
+    rows: u32,
+) -> Result<WorkingImage, ExecError> {
+    execute_full_band_with(
+        plan,
+        SampleStage::from_plan(plan).with_curves(curves),
+        input,
+        first_row,
+        rows,
+    )
+}
+
+fn execute_full_band_with(
+    plan: &RenderPlan,
+    stage: SampleStage<'_>,
     input: &WorkingImage,
     first_row: u32,
     rows: u32,
@@ -265,7 +381,7 @@ pub fn execute_full_band(
             height: rows,
         }),
         u64::MAX,
-        PointOps::from_plan(plan),
+        stage,
         plan.neighborhood_ops(),
     )
 }
@@ -292,7 +408,17 @@ fn execute_composed_with_gain(
     max_pixels: u64,
     point: Option<PointOps>,
 ) -> Result<WorkingImage, ExecError> {
-    execute_with(input, composition, target, max_pixels, point, None)
+    execute_with(
+        input,
+        composition,
+        target,
+        max_pixels,
+        SampleStage {
+            point,
+            curves: None,
+        },
+        None,
+    )
 }
 
 /// 带点算子与三质感的执行；质感不为空时走源块路径，上下游都只认这份计划。
@@ -301,14 +427,14 @@ fn execute_with(
     composition: &Composition,
     target: &RenderTarget,
     max_pixels: u64,
-    point: Option<PointOps>,
+    stage: SampleStage<'_>,
     detail: Option<NeighborhoodOps>,
 ) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
     // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
     let frame = composed_frame(composition.crop, bounds)?;
     // 无裁剪、无渐变、无校色且无质感时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
-    if composition.is_identity() && point.is_none() && detail.is_none() {
+    if composition.is_identity() && stage.is_empty() && detail.is_none() {
         match target {
             RenderTarget::Full => {
                 require_budget(bounds, max_pixels)?;
@@ -317,7 +443,7 @@ fn execute_with(
             RenderTarget::Region(region) => {
                 validate_region(*region, bounds)?;
                 require_budget((region.width, region.height), max_pixels)?;
-                return take_window(input, *region, None, None);
+                return take_window(input, *region, None, SampleStage::NONE);
             }
             RenderTarget::Fit { width, height } => {
                 let out = fit_extent(bounds, *width, *height);
@@ -326,7 +452,7 @@ fn execute_with(
                     return Ok(input.clone());
                 }
                 require_budget(out, max_pixels)?;
-                return scale_window(input, frame, out, None, None);
+                return scale_window(input, frame, out, None, SampleStage::NONE);
             }
         }
     }
@@ -335,9 +461,9 @@ fn execute_with(
             require_budget((frame.width, frame.height), max_pixels)?;
             match detail {
                 Some(detail) => {
-                    take_window_detail(input, frame, composition.gradient, point, detail)
+                    take_window_detail(input, frame, composition.gradient, stage, detail)
                 }
-                None => take_window(input, frame, composition.gradient, point),
+                None => take_window(input, frame, composition.gradient, stage),
             }
         }
         RenderTarget::Region(region) => {
@@ -352,9 +478,9 @@ fn execute_with(
             require_budget((region.width, region.height), max_pixels)?;
             match detail {
                 Some(detail) => {
-                    take_window_detail(input, in_source, composition.gradient, point, detail)
+                    take_window_detail(input, in_source, composition.gradient, stage, detail)
                 }
-                None => take_window(input, in_source, composition.gradient, point),
+                None => take_window(input, in_source, composition.gradient, stage),
             }
         }
         RenderTarget::Fit { width, height } => {
@@ -364,17 +490,17 @@ fn execute_with(
                 require_budget(base, max_pixels)?;
                 return match detail {
                     Some(detail) => {
-                        take_window_detail(input, frame, composition.gradient, point, detail)
+                        take_window_detail(input, frame, composition.gradient, stage, detail)
                     }
-                    None => take_window(input, frame, composition.gradient, point),
+                    None => take_window(input, frame, composition.gradient, stage),
                 };
             }
             require_budget(out, max_pixels)?;
             match detail {
                 Some(detail) => {
-                    scale_window_detail(input, frame, out, composition.gradient, point, detail)
+                    scale_window_detail(input, frame, out, composition.gradient, stage, detail)
                 }
-                None => scale_window(input, frame, out, composition.gradient, point),
+                None => scale_window(input, frame, out, composition.gradient, stage),
             }
         }
     }
@@ -433,12 +559,12 @@ fn require_budget(size: (u32, u32), max_pixels: u64) -> Result<(), ExecError> {
     Ok(())
 }
 
-/// 1:1 取片：逐样本照搬（可选按源坐标施加局部增益），行跨距尾部的填充不参与。
+/// 1:1 取片：逐样本照搬（可选点算子、曲线与按源坐标的局部增益），行跨距尾部的填充不参与。
 fn take_window(
     input: &WorkingImage,
     region: PixelRegion,
     gradient: Option<LinearGradient>,
-    point: Option<PointOps>,
+    stage: SampleStage<'_>,
 ) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
@@ -459,43 +585,31 @@ fn take_window(
         }
         let dst_from = row * stride;
         let src = &input.as_slice()[src_start..src_end];
-        if let Some(gradient) = gradient {
-            // 局部增益按**源像素中心**计算：裁剪只是换起点，不得移动权重场
-            let sy = region.y as usize + row;
-            for (col, dst) in out[dst_from..dst_from + stride]
-                .chunks_mut(SAMPLES_PER_PIXEL)
-                .enumerate()
-            {
-                let sx = region.x as usize + col;
-                let gain = gradient.gain_at_pixel(
+        if gradient.is_none() && stage.is_empty() {
+            out[dst_from..dst_from + stride].copy_from_slice(src);
+            continue;
+        }
+        // 局部增益按**源像素中心**计算：裁剪只是换起点，不得移动权重场
+        let sy = region.y as usize + row;
+        for (col, dst) in out[dst_from..dst_from + stride]
+            .chunks_mut(SAMPLES_PER_PIXEL)
+            .enumerate()
+        {
+            let sx = region.x as usize + col;
+            let gain = gradient.map_or(1.0, |gradient| {
+                gradient.gain_at_pixel(
                     u32::try_from(sx).unwrap_or(u32::MAX),
                     u32::try_from(sy).unwrap_or(u32::MAX),
-                );
-                let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
-                let mut rgb = [s[0], s[1], s[2]];
-                if let Some(point) = point {
-                    point.apply(&mut rgb);
-                }
-                dst[0] = rgb[0] * gain;
-                dst[1] = rgb[1] * gain;
-                dst[2] = rgb[2] * gain;
-                dst[3] = s[3];
-            }
-        } else if let Some(point) = point {
-            for (col, dst) in out[dst_from..dst_from + stride]
-                .chunks_mut(SAMPLES_PER_PIXEL)
-                .enumerate()
-            {
-                let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
-                let mut rgb = [s[0], s[1], s[2]];
-                point.apply(&mut rgb);
-                dst[0] = rgb[0];
-                dst[1] = rgb[1];
-                dst[2] = rgb[2];
-                dst[3] = s[3];
-            }
-        } else {
-            out[dst_from..dst_from + stride].copy_from_slice(src);
+                )
+            });
+            let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
+            let mut rgb = [s[0], s[1], s[2]];
+            stage.apply_point(&mut rgb);
+            stage.apply_curves(&mut rgb);
+            dst[0] = rgb[0] * gain;
+            dst[1] = rgb[1] * gain;
+            dst[2] = rgb[2] * gain;
+            dst[3] = s[3];
         }
     }
     WorkingImage::from_samples(region.width, region.height, stride, out)
@@ -545,18 +659,14 @@ fn take_window_detail(
     input: &WorkingImage,
     region: PixelRegion,
     gradient: Option<LinearGradient>,
-    point: Option<PointOps>,
+    stage: SampleStage<'_>,
     detail: NeighborhoodOps,
 ) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
     let mut out = vec![0f32; stride * region.height as usize];
     let bounds = (input.width(), input.height());
-    let apply_point = |rgb: &mut [f32; 3]| {
-        if let Some(point) = point {
-            point.apply(rgb);
-        }
-    };
+    let apply_point = |rgb: &mut [f32; 3]| stage.apply_point(rgb);
     for core in neighborhood::block_cores(bounds) {
         let x0 = core.x.max(region.x);
         let y0 = core.y.max(region.y);
@@ -571,6 +681,7 @@ fn take_window_detail(
             let dst_base = ((sy - region.y) as usize) * stride;
             for sx in x0..x1 {
                 let mut px = processed[src_base + (sx - core.x) as usize];
+                stage.apply_curves_rgba(&mut px);
                 if let Some(gradient) = gradient {
                     let gain = gradient.gain_at_pixel(sx, sy);
                     px[0] *= gain;
@@ -598,7 +709,7 @@ fn scale_window(
     window: PixelRegion,
     out: (u32, u32),
     gradient: Option<LinearGradient>,
-    point: Option<PointOps>,
+    stage: SampleStage<'_>,
 ) -> Result<WorkingImage, ExecError> {
     let (ow, oh) = out;
     let stride = usize::try_from(u64::from(ow) * SAMPLES_PER_PIXEL as u64)
@@ -617,7 +728,7 @@ fn scale_window(
     let mut start = 0u32;
     while start < oh {
         let end = (start + band).min(oh);
-        accumulate_band(input, &mut sink, start..end, gradient, point)?;
+        accumulate_band(input, &mut sink, start..end, gradient, stage)?;
         start = end;
     }
     WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
@@ -645,7 +756,7 @@ fn accumulate_band(
     sink: &mut BandSink<'_>,
     rows: core::ops::Range<u32>,
     gradient: Option<LinearGradient>,
-    point: Option<PointOps>,
+    stage: SampleStage<'_>,
 ) -> Result<(), ExecError> {
     let (band_start, band_end) = (rows.start, rows.end);
     let band_len = usize::try_from(band_end - band_start).map_err(|_| ExecError::Overflow)?;
@@ -665,11 +776,10 @@ fn accumulate_band(
                     let gain = gradient.map_or(1.0, |g| {
                         f64::from(g.gain_at_pixel(abs_x as u32, abs_y as u32))
                     });
-                    // 非预乘 → 先点算子再预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
+                    // 非预乘 → 点算子 → 曲线 → 预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
                     let mut rgb = [s[0], s[1], s[2]];
-                    if let Some(point) = point {
-                        point.apply(&mut rgb);
-                    }
+                    stage.apply_point(&mut rgb);
+                    stage.apply_curves(&mut rgb);
                     let alpha = f64::from(s[3]);
                     cell[0] += f64::from(rgb[0]) * gain * alpha * w;
                     cell[1] += f64::from(rgb[1]) * gain * alpha * w;
@@ -702,7 +812,7 @@ fn scale_window_detail(
     window: PixelRegion,
     out: (u32, u32),
     gradient: Option<LinearGradient>,
-    point: Option<PointOps>,
+    stage: SampleStage<'_>,
     detail: NeighborhoodOps,
 ) -> Result<WorkingImage, ExecError> {
     let (ow, oh) = out;
@@ -717,11 +827,7 @@ fn scale_window_detail(
         }
     }
     let bounds = (input.width(), input.height());
-    let apply_point = |rgb: &mut [f32; 3]| {
-        if let Some(point) = point {
-            point.apply(rgb);
-        }
-    };
+    let apply_point = |rgb: &mut [f32; 3]| stage.apply_point(rgb);
     let band = fit_band_rows(ow, oh)?;
     let mut start = 0u32;
     while start < oh {
@@ -758,7 +864,8 @@ fn scale_window_detail(
                 for x in ix0..ix1 {
                     let rel_x = (x - window.x) as usize;
                     let (ox, wx) = col_of[rel_x];
-                    let px = processed[src_base + (x - core.x) as usize];
+                    let mut px = processed[src_base + (x - core.x) as usize];
+                    stage.apply_curves_rgba(&mut px);
                     let gain = gradient.map_or(1.0, |g| f64::from(g.gain_at_pixel(x, y)));
                     let w = wy * wx;
                     let alpha = f64::from(px[3]);
@@ -1974,5 +2081,130 @@ mod tests {
             out.as_slice(),
             "Fit 必须消费带值质感计划"
         );
+    }
+
+    // ---- C06 T04：曲线步骤 ----
+
+    use crate::color::{srgb_decode, srgb_encode};
+    use crate::document::{CURVE_TICKS, CurveChannel, CurvePoint, Curves, ToneCurve};
+
+    fn tone_curve(points: &[(u16, u16)]) -> ToneCurve {
+        ToneCurve {
+            points: points.iter().map(|&(x, y)| CurvePoint { x, y }).collect(),
+        }
+    }
+
+    fn rgb_curves(points: &[(u16, u16)]) -> CurveOps {
+        let mut curves = Curves::default();
+        curves.set(CurveChannel::Rgb, Some(tone_curve(points)));
+        crate::CurveOps::from_curves(&curves).expect("非单位线必然建出算子")
+    }
+
+    /// 与夹具同一条三点曲线的独立参考：段内线性 + 端点偏移延伸。
+    fn expected_midtone_code(code: f32) -> f32 {
+        if code <= 0.0 {
+            return code;
+        }
+        if code >= 1.0 {
+            return code;
+        }
+        let x = f64::from(code) * f64::from(CURVE_TICKS);
+        let mid = f64::from(CURVE_TICKS) / 2.0;
+        let y = if x <= mid {
+            x / mid * 2600.0
+        } else {
+            2600.0 + (x - mid) / mid * (f64::from(CURVE_TICKS) - 2600.0)
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            (y / f64::from(CURVE_TICKS)) as f32
+        }
+    }
+
+    #[test]
+    fn curves_run_after_point_ops_and_before_local_gain() {
+        // 点算子（白平衡）→ 曲线 → 局部增益：三步的顺序由结果本身钉住
+        let src = asymmetric(3, 2);
+        let mut snapshot = wb_snapshot(0.0, 0.4, -0.2);
+        let gradient = grad(0.0, 0.0, 3.0, 0.0, 1.0);
+        snapshot.gradient = Some(gradient);
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
+        let out = execute_plan_with_curves(&plan, &curves, &src, ALL).unwrap();
+        let wb = crate::ordinary_white_balance_gains(0.4, -0.2);
+        for y in 0..src.height() {
+            for x in 0..src.width() {
+                let before = px(&src, x, y);
+                let after = px(&out, x, y);
+                let gain = f64::from(expected_gain(&gradient, x, y));
+                for channel in 0..3 {
+                    let coded = srgb_encode(before[channel] * wb[channel]);
+                    let expected = f64::from(srgb_decode(expected_midtone_code(coded))) * gain;
+                    assert!(
+                        (f64::from(after[channel]) - expected).abs() <= 3e-6,
+                        "({x},{y})[c{channel}] {} vs {expected}",
+                        after[channel]
+                    );
+                }
+                assert_eq!(after[3], before[3], "曲线不得改写 alpha");
+            }
+        }
+    }
+
+    #[test]
+    fn full_bands_apply_the_same_curves_as_the_full_target() {
+        let src = asymmetric(5, 4);
+        let snapshot = wb_snapshot(0.0, 0.15, 0.1);
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let curves = rgb_curves(&[(0, 0), (1024, 700), (CURVE_TICKS, CURVE_TICKS)]);
+        let full = execute_plan_with_curves(&plan, &curves, &src, ALL).unwrap();
+        for (first_row, rows) in [(0u32, 2u32), (2, 2)] {
+            let band =
+                execute_full_band_with_curves(&plan, &curves, &src, first_row, rows).unwrap();
+            assert_eq!((band.width(), band.height()), (5, rows));
+            for y in 0..rows {
+                for x in 0..5 {
+                    assert_eq!(
+                        px(&band, x, y),
+                        px(&full, x, first_row + y),
+                        "分带 ({x},{y}) 必须与全幅逐位相同"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_averages_after_the_curve_not_before_it() {
+        // 均匀场缩放：曲线是逐源像素的，缩放只在曲线之后做面积平均
+        let src = solid(4, 4, [0.25, 0.25, 0.25, 0.6]);
+        let snapshot = wb_snapshot(0.0, 0.0, 0.0);
+        let plan = RenderPlan::compile(
+            &snapshot,
+            RenderTarget::Fit {
+                width: 2,
+                height: 2,
+            },
+        )
+        .unwrap();
+        let curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
+        let out = execute_plan_with_curves(&plan, &curves, &src, ALL).unwrap();
+        assert_eq!((out.width(), out.height()), (2, 2));
+        let expected = srgb_decode(expected_midtone_code(srgb_encode(0.25)));
+        for y in 0..2 {
+            for x in 0..2 {
+                let got = px(&out, x, y);
+                for (channel, value) in got.iter().take(3).enumerate() {
+                    assert!(
+                        (value - expected).abs() <= 3e-6,
+                        "({x},{y})[c{channel}] {value} vs {expected}"
+                    );
+                }
+                assert!(
+                    (got[3] - 0.6).abs() <= 1e-6,
+                    "alpha 由平均给出，不被曲线碰过"
+                );
+            }
+        }
     }
 }
