@@ -693,6 +693,18 @@ fn resolve_export_target(
     Ok(target)
 }
 
+/// 会话令牌先对：迟到的文件对话框不能替另一张照片接纳（设计 §1、W06）。
+/// T30 把判定提成纯函数：壳层拒绝与服务层接纳点复核共用同一语义。
+fn export_session_guard(current: Option<&str>, req_session: &str) -> Result<(), ServiceError> {
+    let Some(identity) = current else {
+        return Err(ServiceError::NoSession);
+    };
+    if req_session != identity {
+        return Err(ServiceError::Stale("export_session"));
+    }
+    Ok(())
+}
+
 /// 6.1：单张后台导出。成功发布前可由 6.2 的取消入口打断。
 #[tauri::command]
 pub fn prod_export(
@@ -700,15 +712,8 @@ pub fn prod_export(
     state: State<'_, ProdState>,
     req: ExportReq,
 ) -> Result<u64, String> {
-    // 会话令牌先对：迟到的文件对话框不能替另一张照片接纳（设计 §1、W06）。
-    let identity = state
-        .service
-        .open_info()
-        .map(|i| i.identity)
-        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
-    if req.session != identity {
-        return Err(state.fail(ServiceError::Stale("export_session")));
-    }
+    let identity = state.service.open_info().map(|i| i.identity);
+    export_session_guard(identity.as_deref(), &req.session).map_err(|e| state.fail(e))?;
     let snapshot = state
         .service
         .committed()
@@ -1447,6 +1452,27 @@ mod tests {
             session: "b".repeat(64),
             target_path: path.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn stale_export_dialog_is_rejected_by_its_own_session() {
+        // T30「旧对话框按会话拒绝」的壳层面：令牌在打开对话框前记下，
+        // 对话框回来时会话已换图 ⇒ 拒；没有会话 ⇒ 拒；令牌相符 ⇒ 放行。
+        let current = "a".repeat(64);
+        assert!(export_session_guard(Some(&current), &current).is_ok());
+        assert_eq!(
+            export_session_guard(Some(&"b".repeat(64)), &current)
+                .unwrap_err()
+                .stable_code(),
+            "service.stale.export_session",
+            "迟到对话框不得替另一张照片接纳"
+        );
+        assert_eq!(
+            export_session_guard(None, &current)
+                .unwrap_err()
+                .stable_code(),
+            "service.session.none"
+        );
     }
 
     #[test]
