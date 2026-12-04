@@ -56,8 +56,8 @@ pub use export::{CancelOutcome, ExportSpec, ExportStart, OutputFormat};
 pub use export::{CancelOutcome as ExportCancel, ExportStart as StartResult};
 pub use frame::{FRAME_VERSION, FrameMeta, FramePacket};
 pub use gesture::{
-    CommitOutcome, EditLedger, EditPatch, GestureToken, LedgerError, MAX_UNDO_HISTORY,
-    RevisionRecord,
+    CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,
+    MAX_UNDO_HISTORY, RevisionRecord,
 };
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
 pub use preview::{
@@ -618,7 +618,7 @@ impl EditorService {
     ///
     /// # Errors
     ///
-    /// 历史为空。
+    /// 「前」对比或离页冻结中返回 `service.stale.frozen`；否则历史为空。
     pub fn undo(&self) -> Result<RevisionRecord, ServiceError> {
         let record = {
             let mut state = lock(&self.state)?;
@@ -640,7 +640,7 @@ impl EditorService {
     ///
     /// # Errors
     ///
-    /// 无内容可重做。
+    /// 冻结中返回 `service.stale.frozen`；否则无内容可重做。
     pub fn redo(&self) -> Result<RevisionRecord, ServiceError> {
         let record = {
             let mut state = lock(&self.state)?;
@@ -1523,8 +1523,32 @@ impl EditorService {
     }
 
     /// 会话是否处于离页冻结中：新提交被拒，直到取消离页或明确放弃（W03）。
+    ///
+    /// 只看离页成因：「前」对比同样禁止编辑，但不算离页冻结。
     #[must_use]
     pub fn leave_frozen(&self) -> bool {
+        self.frozen_by(gesture::FreezeReason::Leave)
+    }
+
+    /// 会话是否因「前」对比而禁编辑（设计 §2：与离页互不解除）。
+    #[must_use]
+    pub fn compare_frozen(&self) -> bool {
+        self.frozen_by(gesture::FreezeReason::Compare)
+    }
+
+    fn frozen_by(&self, reason: gesture::FreezeReason) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        state
+            .ledger
+            .as_ref()
+            .is_some_and(|ledger| ledger.is_frozen_by(reason))
+    }
+
+    /// 任一成因导致的禁编辑：画布、确认、撤销、重做在此之后一律被拒。
+    #[must_use]
+    pub fn edit_frozen(&self) -> bool {
         let Ok(state) = self.state.lock() else {
             return false;
         };
@@ -1593,7 +1617,7 @@ impl EditorService {
             };
             let had_edit = ledger.has_user_edit();
             let revision = ledger.revision();
-            ledger.freeze_for_exit();
+            ledger.freeze(gesture::FreezeReason::Leave);
             (had_edit, revision)
         };
         let (had_edit, revision) = frozen;
@@ -1635,7 +1659,7 @@ impl EditorService {
         let frozen = {
             let mut state = lock(&self.state)?;
             let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
-            let frozen = ledger.freeze_for_exit();
+            let frozen = ledger.freeze(gesture::FreezeReason::Compare);
             state.draft = frozen.global.clone();
             frozen
         };
@@ -1655,13 +1679,16 @@ impl EditorService {
                 .ledger
                 .as_mut()
                 .ok_or(ServiceError::NoSession)?
-                .unfreeze();
+                .unfreeze(gesture::FreezeReason::Compare);
         }
         self.sync_preview_generations();
         Ok(())
     }
 
-    /// 取消离页：解除冻结，确认修订与历史都没被动过。
+    /// 取消离页：只解除离页这一成因。
+    ///
+    /// 若此刻还停在「前」对比里，会话依旧不可编辑（设计 §2：解除任一原因
+    /// 不解除另一原因），退出对比才恢复。确认修订与历史都没被动过。
     ///
     /// # Errors
     ///
@@ -1673,7 +1700,7 @@ impl EditorService {
             .ledger
             .as_mut()
             .ok_or(ServiceError::NoSession)?
-            .unfreeze();
+            .unfreeze(gesture::FreezeReason::Leave);
         Ok(())
     }
 

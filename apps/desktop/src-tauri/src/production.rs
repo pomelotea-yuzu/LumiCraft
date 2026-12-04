@@ -280,8 +280,11 @@ pub struct PreviewReq {
     pub seq: u64,
     pub view_generation: u64,
     pub viewport: WireViewport,
-    /// "fit" | "full100"
+    /// 取景目标："fit" | "full100" | "cropview"
     pub mode: String,
+    /// 观察配方："after" | "before"；`cropview` 自带配方，此项忽略
+    #[serde(default)]
+    pub observe: String,
     pub x: u32,
     pub y: u32,
     pub width: u32,
@@ -575,40 +578,26 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         generation: req.view_generation,
         viewport,
     };
-    // 三种目标 × 三种观察配方：`cropview` 是整图工具视图（不应用裁剪），
-    // `compare` 是「前」（默认全局、无局部、保留裁剪与取样）。
-    let (target, observation) = match req.mode.as_str() {
-        "fit" => (
-            RenderTarget::Fit {
-                width: req.width,
-                height: req.height,
-            },
-            Observation::After,
-        ),
-        "full100" => (
-            RenderTarget::Region(PixelRegion {
-                x: req.x,
-                y: req.y,
-                width: req.width,
-                height: req.height,
-            }),
-            Observation::After,
-        ),
-        "before" => (
-            RenderTarget::Fit {
-                width: req.width,
-                height: req.height,
-            },
-            Observation::Before,
-        ),
-        "cropview" => (
-            RenderTarget::Fit {
-                width: req.width,
-                height: req.height,
-            },
-            Observation::CropTool,
-        ),
+    // 取景目标与观察配方是两个独立的轴（B04）：`cropview` 是整图工具视图（不应用裁剪），
+    // `observe=before` 是「前」（默认全局、无局部、保留裁剪与取样）。
+    // 「前」必须能配 100% 的同一裁片坐标，不能只退成 Fit。
+    let target = match req.mode.as_str() {
+        "fit" | "cropview" => RenderTarget::Fit {
+            width: req.width,
+            height: req.height,
+        },
+        "full100" => RenderTarget::Region(PixelRegion {
+            x: req.x,
+            y: req.y,
+            width: req.width,
+            height: req.height,
+        }),
         _ => return Err(state.fail(ServiceError::Fault("unknown_view_mode"))),
+    };
+    let observation = match req.mode.as_str() {
+        "cropview" => Observation::CropTool,
+        _ if req.observe == "before" => Observation::Before,
+        _ => Observation::After,
     };
     let task = match state
         .service
@@ -1004,6 +993,16 @@ pub fn prod_edit_status(state: State<'_, ProdState>) -> serde_json::Value {
         "archive": note_json(&state.service.archive_note()),
         "dirty": state.service.has_unsaved_edits(),
         "renderGeneration": state.service.render_generation(),
+        "freeze": freeze_json(&state.service),
+    })
+}
+
+/// 两种禁编辑成因分开报：UI 要按「比较和离页互不解除」锁控件（B04）。
+fn freeze_json(service: &lumicraft_service::EditorService) -> serde_json::Value {
+    json!({
+        "leave": service.leave_frozen(),
+        "compare": service.compare_frozen(),
+        "edit": service.edit_frozen(),
     })
 }
 
@@ -1065,12 +1064,15 @@ fn leave_poll_json(
 /// 离页被拦下之后的轮询：不再重复请求离页，只回当前落定情况与会话是否仍冻结。
 #[tauri::command]
 pub fn prod_leave_poll(state: State<'_, ProdState>) -> serde_json::Value {
-    leave_poll_json(
+    let mut out = leave_poll_json(
         &state.service.save_state(),
         state.service.has_unsaved_edits(),
         state.service.leave_frozen(),
         state.service.revision(),
-    )
+    );
+    // `frozen` 只表示离页成因；对比成因是否仍在要单独看（B04）。
+    out["freeze"] = freeze_json(&state.service);
+    out
 }
 
 /// 明确放弃／落定后由前端请求真正关窗。这条路径仍会过 `CloseRequested`，
@@ -1088,7 +1090,11 @@ pub fn prod_close_window(app: AppHandle) -> Result<serde_json::Value, String> {
 #[tauri::command]
 pub fn prod_leave_cancel(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
     state.service.cancel_leave().map_err(|e| state.fail(e))?;
-    Ok(json!({"status": "editing"}))
+    // 停在「前」时取消离页并不恢复编辑：把权威成因回给前端，别用它自己的布尔位猜。
+    Ok(json!({
+        "status": if state.service.edit_frozen() { "frozen" } else { "editing" },
+        "freeze": freeze_json(&state.service),
+    }))
 }
 
 /// 明确放弃：移除未开写的待办，等待在途落定，不回滚已提交事务。
@@ -1157,6 +1163,7 @@ pub fn prod_compare_enter(state: State<'_, ProdState>) -> Result<serde_json::Val
     Ok(json!({
         "document": document_json(&frozen),
         "renderGeneration": state.service.render_generation(),
+        "freeze": freeze_json(&state.service),
     }))
 }
 
@@ -1166,6 +1173,9 @@ pub fn prod_compare_exit(state: State<'_, ProdState>) -> Result<serde_json::Valu
     Ok(json!({
         "status": "editing",
         "renderGeneration": state.service.render_generation(),
+        // 退出同样回传权威文档：进入「前」时草稿被取消，页面不能继续拿旧候选值回填控件。
+        "document": state.service.document().map(|d| document_json(&d)),
+        "freeze": freeze_json(&state.service),
     }))
 }
 
@@ -1180,6 +1190,7 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
         "source": state.service.open_info().map(|i| i.source_id),
         "revision": state.service.committed().map(|s| s.revision),
         "imagingId": state.service.committed().map(|s| s.imaging_id()),
+        "freeze": freeze_json(&state.service),
         "cache": {
             "hits": cache.hits, "misses": cache.misses,
             "evictions": cache.evictions, "inserts": cache.inserts,

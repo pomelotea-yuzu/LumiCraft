@@ -173,7 +173,29 @@ pub struct EditLedger {
     render_generation: u64,
     undo: Vec<RevisionRecord>,
     redo: Vec<RevisionRecord>,
-    frozen: bool,
+    /// 禁编辑成因位图：见 [`FreezeReason`]。非零即不可编辑。
+    frozen_by: u8,
+}
+
+/// 禁编辑的成因（设计 §2「观察与编辑门禁」）。
+///
+/// 比较和离页是**两种独立的原因**：解除其中一个不得顺带解除另一个——否则在「前」
+/// 对比里被保存失败拦下、点「留下」，画面还在看原片而编辑却已解冻。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreezeReason {
+    /// 离页（换图／关闭）：取消草稿并钉在最新确认修订上。
+    Leave,
+    /// 「前」对比：只观察，不允许任何编辑入口。
+    Compare,
+}
+
+impl FreezeReason {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Leave => 0b01,
+            Self::Compare => 0b10,
+        }
+    }
 }
 
 impl EditLedger {
@@ -209,7 +231,7 @@ impl EditLedger {
             render_generation: 0,
             undo: Vec::new(),
             redo: Vec::new(),
-            frozen: false,
+            frozen_by: 0,
         }
     }
 
@@ -242,7 +264,13 @@ impl EditLedger {
 
     #[must_use]
     pub const fn is_frozen(&self) -> bool {
-        self.frozen
+        self.frozen_by != 0
+    }
+
+    /// 是否因某个具体原因被冻结：解除另一原因不影响它。
+    #[must_use]
+    pub const fn is_frozen_by(&self, reason: FreezeReason) -> bool {
+        self.frozen_by & reason.bit() != 0
     }
 
     /// 当前是否有草稿（供 UI 显示与"导出只读确认状态"判定）。
@@ -333,7 +361,7 @@ impl EditLedger {
     ///
     /// 冻结中返回 [`LedgerError::Frozen`]。
     pub fn begin_gesture(&mut self) -> Result<GestureToken, LedgerError> {
-        if self.frozen {
+        if self.frozen_by != 0 {
             return Err(LedgerError::Frozen);
         }
         if self.pending.is_some() || self.gesture.as_ref().is_some_and(|g| g.intent.is_some()) {
@@ -361,7 +389,7 @@ impl EditLedger {
     ///
     /// 冻结、意图已结算、或已有其它手势／意图持有编辑权。
     pub fn begin_intent(&mut self, intent: u64) -> Result<GestureToken, LedgerError> {
-        if self.frozen {
+        if self.frozen_by != 0 {
             return Err(LedgerError::Frozen);
         }
         if intent <= self.settled_high {
@@ -398,7 +426,7 @@ impl EditLedger {
         seq: u64,
         patches: &[EditPatch],
     ) -> Result<EditDocument, LedgerError> {
-        if self.frozen {
+        if self.frozen_by != 0 {
             return Err(LedgerError::Frozen);
         }
         if token.session != self.session_generation {
@@ -468,7 +496,7 @@ impl EditLedger {
         token: GestureToken,
         intent: u64,
     ) -> Result<CommitOutcome, LedgerError> {
-        if self.frozen {
+        if self.frozen_by != 0 {
             return Err(LedgerError::Frozen);
         }
         if token.session != self.session_generation {
@@ -573,7 +601,7 @@ impl EditLedger {
     ///
     /// 令牌过期或冻结。
     pub fn commit(&mut self, token: GestureToken) -> Result<CommitOutcome, LedgerError> {
-        if self.frozen {
+        if self.frozen_by != 0 {
             return Err(LedgerError::Frozen);
         }
         self.check_token(token)?;
@@ -634,8 +662,12 @@ impl EditLedger {
     ///
     /// # Errors
     ///
-    /// 历史为空。
+    /// 冻结中（「前」对比或离页）返回 [`LedgerError::Frozen`] 且**不动历史**；
+    /// 否则历史为空时报 [`LedgerError::HistoryEmpty`]。
     pub fn undo(&mut self) -> Result<RevisionRecord, LedgerError> {
+        if self.frozen_by != 0 {
+            return Err(LedgerError::Frozen);
+        }
         let Some(target) = self.undo.pop() else {
             return Err(LedgerError::HistoryEmpty);
         };
@@ -651,8 +683,11 @@ impl EditLedger {
     ///
     /// # Errors
     ///
-    /// 无内容可重做。
+    /// 冻结中返回 [`LedgerError::Frozen`] 且**不动历史**；否则无内容可重做。
     pub fn redo(&mut self) -> Result<RevisionRecord, LedgerError> {
+        if self.frozen_by != 0 {
+            return Err(LedgerError::Frozen);
+        }
         let Some(target) = self.redo.pop() else {
             return Err(LedgerError::HistoryEmpty);
         };
@@ -680,17 +715,17 @@ impl EditLedger {
         restored
     }
 
-    /// 离页：取消活跃草稿并冻结新提交，把会话钉在最新确认修订上。
-    pub fn freeze_for_exit(&mut self) -> EditDocument {
+    /// 冻结一个成因：取消活跃草稿并拒绝新提交，把会话钉在最新确认修订上。
+    pub fn freeze(&mut self, reason: FreezeReason) -> EditDocument {
         self.gesture = None;
-        self.frozen = true;
+        self.frozen_by |= reason.bit();
         self.render_generation += 1;
         self.confirmed.document.clone()
     }
 
-    /// 取消离页：恢复编辑能力，确认状态与修订号都没变。
-    pub fn unfreeze(&mut self) {
-        self.frozen = false;
+    /// 解除一个成因。另一成因仍在时会话依旧不可编辑（设计 §2）。
+    pub fn unfreeze(&mut self, reason: FreezeReason) {
+        self.frozen_by &= !reason.bit();
     }
 
     /// 换图／退出之后账本就作废：调用方用新会话的代次重建。
@@ -790,7 +825,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::float_cmp)]
 
     use super::{
-        CommitOutcome, EditLedger, EditPatch, GestureToken, LedgerError, MAX_UNDO_HISTORY,
+        CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,
+        MAX_UNDO_HISTORY,
     };
     use lumicraft_core::{
         CropRect, Domain, EditDocument, GradientEnd, LinearGradient, ParamKey, ParamValue,
@@ -1110,7 +1146,7 @@ mod tests {
         drag(&mut l, &[1.0]);
         let token = l.begin_gesture().unwrap();
         l.apply(token, &[ev(3.0)]).unwrap();
-        let pinned = l.freeze_for_exit();
+        let pinned = l.freeze(FreezeReason::Leave);
         assert_eq!(ev_of(&pinned), 1.0, "离页只认最新确认修订");
         assert!(!l.has_draft());
         // 冻结优先于令牌核对：离页窗口里任何提交命令都被拒
@@ -1119,9 +1155,57 @@ mod tests {
         assert_eq!(l.apply(token, &[ev(2.0)]), Err(LedgerError::NoGesture));
         assert_eq!(l.begin_gesture(), Err(LedgerError::Frozen));
         let rev = l.revision();
-        l.unfreeze();
+        l.unfreeze(FreezeReason::Leave);
         drag(&mut l, &[2.5]);
         assert_eq!(l.revision(), rev + 1, "取消离页后恢复编辑");
+    }
+
+    /// B04：「前」对比期间撤销／重做也是编辑入口，必须被 Rust 拒绝且不动历史。
+    #[test]
+    fn compare_freeze_refuses_undo_and_redo_without_touching_history() {
+        let mut l = ledger();
+        drag(&mut l, &[1.0]);
+        drag(&mut l, &[2.0]);
+        let depth = l.undo_depth();
+        l.undo().unwrap();
+        assert_eq!(l.undo_depth(), depth - 1, "「后」的撤销照常走历史");
+        let after_undo = l.revision();
+        l.freeze(FreezeReason::Compare);
+        assert_eq!(l.undo(), Err(LedgerError::Frozen));
+        assert_eq!(l.redo(), Err(LedgerError::Frozen));
+        assert_eq!(l.revision(), after_undo, "被拒的撤销不得偷偷推进修订");
+        assert_eq!(l.undo_depth(), depth - 1, "被拒的撤销不得消耗历史");
+        assert_eq!(l.redo_depth(), 1, "被拒的重做不得改写重做栈");
+        l.unfreeze(FreezeReason::Compare);
+        assert_eq!(
+            l.redo().unwrap().revision,
+            after_undo + 1,
+            "退出对比后历史原样可用"
+        );
+        assert_eq!(l.revision(), after_undo + 1, "重做同样作为新修订发布");
+    }
+
+    /// 设计 §2：比较和离页是不同的禁编辑原因，解除任一原因不解除另一原因。
+    #[test]
+    fn leaving_page_cancel_does_not_thaw_the_compare_freeze() {
+        let mut l = ledger();
+        drag(&mut l, &[1.0]);
+        l.freeze(FreezeReason::Compare);
+        // 在「前」里尝试换图／关闭 ⇒ 第二个成因叠加
+        let pinned = l.freeze(FreezeReason::Leave);
+        assert_eq!(ev_of(&pinned), 1.0);
+        assert!(l.is_frozen_by(FreezeReason::Compare));
+        // 点「留下」只解除离页成因
+        l.unfreeze(FreezeReason::Leave);
+        assert!(!l.is_frozen_by(FreezeReason::Leave));
+        assert!(l.is_frozen(), "画面还在「前」，编辑必须仍然被禁");
+        assert_eq!(l.begin_gesture(), Err(LedgerError::Frozen));
+        assert_eq!(l.undo(), Err(LedgerError::Frozen));
+        // 退出对比才真正恢复
+        l.unfreeze(FreezeReason::Compare);
+        assert!(!l.is_frozen());
+        drag(&mut l, &[2.0]);
+        assert_eq!(l.revision(), 2);
     }
 
     #[test]

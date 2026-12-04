@@ -153,6 +153,19 @@ export function previewTarget(mode, grid, viewport) {
   return { width: viewport.width, height: viewport.height };
 }
 
+/**
+ * 「前」对比下的取景模式（B04）：比较只是观察配方，不得改写已确认视图。
+ * 100% 切「前」仍取同一块裁片与平移，只有整图工具视图是未确认构图，
+ * 切「前」时退回成片 Fit——不以整图工具帧当「前」。
+ *
+ * @param {{tool:string, view:string}} state 当前工具与视图选择
+ * @returns {"fit"|"full100"}
+ */
+export function compareTarget({ tool, view }) {
+  if (tool === "crop") return "fit";
+  return view === "full100" ? "full100" : "fit";
+}
+
 /** 保存角标是否还没落定：只有这两种状态值得继续盯，其余都是终态。 */
 export function savePending(state) {
   return state === "saving" || state === "unsaved";

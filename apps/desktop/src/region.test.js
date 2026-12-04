@@ -37,6 +37,7 @@ test("适窗模式忽略 pan 并交付画布尺寸框", () => {
 
 // ---- C04 2.2：指针 ⇄ 源坐标（W05 的可独立计算部分）----
 import {
+  compareTarget,
   composedSize,
   cropFromPoints,
   composedToSource,
@@ -203,13 +204,23 @@ test("fit targets the canvas, not the source size", () => {
   const vp = { width: 2560, height: 1194 };
   const grid = { width: 5568, height: 3712 };
   assert.deepEqual(previewTarget("fit", grid, vp), { width: 2560, height: 1194 });
-  assert.deepEqual(previewTarget("before", grid, vp), { width: 2560, height: 1194 });
   assert.deepEqual(previewTarget("cropview", grid, vp), { width: 2560, height: 1194 });
   // 100% 取的是那块 1:1 裁片，尺寸等于裁片而不是画布
   const region = { width: 2560, height: 1194 };
   assert.deepEqual(previewTarget("full100", region, vp), { width: 2560, height: 1194 });
   const small = { width: 320, height: 192 };
   assert.deepEqual(previewTarget("full100", small, vp), { width: 320, height: 192 });
+});
+
+// B04：「前」只是观察配方，不改取景。100% 切「前」仍比同一块裁片，
+// 只有未确认的整图工具视图退回成片 Fit。
+test("compare keeps the confirmed framing", () => {
+  assert.equal(compareTarget({ tool: "view", view: "fit" }), "fit");
+  assert.equal(compareTarget({ tool: "gradient", view: "fit" }), "fit");
+  assert.equal(compareTarget({ tool: "view", view: "full100" }), "full100");
+  assert.equal(compareTarget({ tool: "gradient", view: "full100" }), "full100");
+  assert.equal(compareTarget({ tool: "crop", view: "full100" }), "fit");
+  assert.equal(compareTarget({ tool: "crop", view: "fit" }), "fit");
 });
 
 test("角标只在未落定时继续盯，终态立刻停表", () => {

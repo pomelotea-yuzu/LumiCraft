@@ -10,11 +10,13 @@ use std::time::Duration;
 #[path = "support/ramp.rs"]
 mod ramp;
 
-use lumicraft_core::{CropRect, GradientEnd, LinearGradient, ParamValue, RenderTarget};
+use lumicraft_core::{
+    CropRect, GradientEnd, LinearGradient, ParamValue, PixelRegion, RenderTarget,
+};
 use lumicraft_service::archive::Archive;
 use lumicraft_service::{
-    CommitOutcome, EditorService, ExportSpec, ExportStart, Observation, OutputFormat,
-    PreviewDecision, PreviewEvent, SaveState, ViewportSignature,
+    CommitOutcome, EditorService, ExportSpec, ExportStart, LedgerError, Observation, OutputFormat,
+    PreviewDecision, PreviewEvent, SaveState, ServiceError, ViewportSignature,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -341,5 +343,90 @@ fn cancelled_draft_leaves_no_archive_record() {
     service.close_archive().unwrap();
     drop(service);
     assert_eq!(Archive::open(&db).unwrap().record_count().unwrap(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// B04：Fit 与 100% 都按同一已确认坐标比对——「前」不得把 100% 退成适窗。
+#[test]
+fn before_compares_at_the_same_confirmed_coordinates() {
+    let dir = workdir("region-before");
+    let (service, _shot) = open_edited(&dir);
+    let committed = service.committed().unwrap();
+    let crop = committed.crop.unwrap();
+    // 非零原点的裁片：与 100% 视图真正送出的那块区域同形
+    let region = PixelRegion {
+        x: 2,
+        y: 1,
+        width: 8.min(crop.width - 2),
+        height: 6.min(crop.height - 1),
+    };
+    let after = render(&service, Observation::After, RenderTarget::Region(region));
+    let before = render(&service, Observation::Before, RenderTarget::Region(region));
+    let want = usize::try_from(region.width * region.height * 4).unwrap();
+    assert_eq!(after.len(), want, "100% 交付请求的那块裁片");
+    assert_eq!(before.len(), want, "「前」在同坐标取同尺寸裁片");
+    assert_ne!(after, before, "同坐标下前后画面应不同");
+    // 适窗同理：两种观察只换配方，不换取景尺寸
+    let fit = RenderTarget::Fit {
+        width: 64,
+        height: 48,
+    };
+    assert_eq!(
+        render(&service, Observation::After, fit).len(),
+        render(&service, Observation::Before, fit).len(),
+        "适窗的前后帧尺寸一致才可叠图比对"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 设计 §2／B04：比较与离页是两种独立成因。取消离页不得解开「前」，
+/// 且「前」期间撤销／重做同样被 Rust 拒绝、不动历史。
+#[test]
+fn cancelled_leave_does_not_thaw_the_compare_lock() {
+    let dir = workdir("freeze-both");
+    let (service, _shot) = open_edited(&dir);
+    // 再造一次提交，攒出可撤销的历史
+    service
+        .set_param("exposure.ev", ParamValue::F32(0.8))
+        .unwrap();
+    service.commit().unwrap();
+    let revision = service.revision().unwrap();
+    let undo_depth = service.undo_depth();
+
+    service.enter_compare().unwrap();
+    assert!(service.compare_frozen() && !service.leave_frozen());
+    assert_eq!(
+        service.undo(),
+        Err(ServiceError::Ledger(LedgerError::Frozen)),
+        "「前」连撤销也不可改"
+    );
+    assert_eq!(
+        service.redo(),
+        Err(ServiceError::Ledger(LedgerError::Frozen)),
+        "「前」连重做也不可改"
+    );
+
+    // 停在「前」时尝试换图／关闭 ⇒ 叠加离页成因，随后取消离页
+    let verdict = service.request_leave();
+    assert!(
+        service.leave_frozen(),
+        "无论放行结论如何，离页请求都应叠加第二个成因: {verdict:?}"
+    );
+    service.cancel_leave().unwrap();
+    assert!(!service.leave_frozen(), "取消离页解开的只是离页这一成因");
+    assert!(service.compare_frozen(), "画面还在「前」");
+    assert!(service.edit_frozen(), "任一成因成立都不可编辑");
+    assert!(
+        service.begin_gesture().is_err(),
+        "留页后「前」仍然拒绝新手势"
+    );
+    assert_eq!(service.revision().unwrap(), revision, "整个来回不产生修订");
+    assert_eq!(service.undo_depth(), undo_depth, "被拒的撤销不消耗历史");
+
+    // 退出对比才真正恢复
+    service.exit_compare().unwrap();
+    assert!(!service.edit_frozen());
+    let back = service.undo().unwrap();
+    assert_eq!(back.revision, revision + 1, "退出对比后历史原样可用");
     std::fs::remove_dir_all(&dir).ok();
 }

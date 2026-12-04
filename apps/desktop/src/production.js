@@ -4,6 +4,7 @@ import { invoke } from "./vendor/@tauri-apps/api/core.js";
 import { listen } from "./vendor/@tauri-apps/api/event.js";
 import {
   clampRegion,
+  compareTarget,
   composedSize,
   composedToSource,
   cropFromPoints,
@@ -69,6 +70,8 @@ const state = {
   region: { x: 0, y: 0 },
   save: "detached",
   compare: false,
+  // 服务侧离页冻结的权威回显：取消离页只解这一成因，不顺手解开「前」。
+  serviceFrozen: false,
   tool: "view",
   taskId: null,
   pendingPointer: null,
@@ -106,7 +109,6 @@ function syncControlsFrom(doc) {
   const global = doc?.global ?? {};
   localEl.value = String(localExposure(doc) ?? 0);
   document.getElementById("local-out").textContent = Number(localExposure(doc) ?? 0).toFixed(2);
-  const hasLocal = Boolean(doc?.gradient);
   if (state.panel) {
     const values = {};
     for (const group of state.panelModel.groups) {
@@ -115,12 +117,26 @@ function syncControlsFrom(doc) {
       }
     }
     state.panel.setValues(values);
-    // 对比态下全局控件一律失效，退出对比由同一条路径恢复。
-    state.panel.setDisabled(state.compare);
   }
-  localEl.disabled = state.compare || !hasLocal;
-  document.getElementById("clear-crop").disabled = !doc?.crop;
-  document.getElementById("clear-gradient").disabled = !hasLocal;
+  applyEditLock(doc);
+}
+
+/**
+ * 所有编辑入口共用一把锁（B04）：「前」对比与离页冻结是两种独立成因，任一成立都锁住
+ * 面板、局部曝光、清除裁剪／局部，以及撤销／重做。历史按钮同样产生新修订，
+ * 不能因为"只是走历史"就留在可点状态。
+ */
+function applyEditLock(doc) {
+  const locked = state.compare || state.serviceFrozen;
+  const target = doc ?? current();
+  const hasLocal = Boolean(target?.gradient);
+  if (state.panel) state.panel.setDisabled(locked);
+  localEl.disabled = locked || !hasLocal;
+  document.getElementById("clear-crop").disabled = locked || !target?.crop;
+  document.getElementById("clear-gradient").disabled = locked || !hasLocal;
+  const on = state.historyOn ?? { undo: false, redo: false };
+  undoBtn.disabled = locked || !on.undo;
+  redoBtn.disabled = locked || !on.redo;
 }
 
 // 保存落库是后台线程的事，回执不会自己推给页面：不盯一下，角标会一直停在「保存中」，
@@ -134,6 +150,7 @@ function watchSave() {
     try {
       const st = await invoke("prod_edit_status");
       setSave(st.save);
+      setServiceFrozen(st.freeze);
     } catch (error) {
       clearInterval(saveWatch);
       saveWatch = null;
@@ -256,16 +273,29 @@ async function ensurePublishedView() {
 
 function targetPlan(vp) {
   const composed = composedSize(state.size, current().crop);
-  if (state.compare) return { mode: "before", grid: composed, origin: { x: 0, y: 0 } };
+  if (state.compare) {
+    // 「前」只是观察配方，取景仍按已确认视图（compareTarget）：100% 继续用同一块
+    // 裁片与平移；整图工具视图是未确认构图，切「前」退回成片 Fit。
+    if (compareTarget({ tool: state.tool, view: viewEl.value }) === "fit") {
+      return { mode: "fit", observe: "before", grid: composed, origin: { x: 0, y: 0 } };
+    }
+    const region = clampRegion(vp, composed, state.pan.x, state.pan.y, "full100");
+    return {
+      mode: "full100",
+      observe: "before",
+      grid: { width: region.width, height: region.height },
+      origin: { x: region.x, y: region.y },
+    };
+  }
   if (state.tool === "crop") {
     // 整图工具视图：显示当前全局与局部效果，但不应用裁剪
-    return { mode: "cropview", grid: { width: state.size.width, height: state.size.height }, origin: { x: 0, y: 0 } };
+    return { mode: "cropview", observe: "after", grid: { width: state.size.width, height: state.size.height }, origin: { x: 0, y: 0 } };
   }
   if (viewEl.value === "full100") {
     const region = clampRegion(vp, composed, state.pan.x, state.pan.y, "full100");
-    return { mode: "full100", grid: { width: region.width, height: region.height }, origin: { x: region.x, y: region.y } };
+    return { mode: "full100", observe: "after", grid: { width: region.width, height: region.height }, origin: { x: region.x, y: region.y } };
   }
-  return { mode: "fit", grid: composed, origin: { x: 0, y: 0 } };
+  return { mode: "fit", observe: "after", grid: composed, origin: { x: 0, y: 0 } };
 }
 
 let previewInFlight = false;
@@ -300,6 +330,7 @@ async function requestPreview() {
       viewGeneration: published.generation,
       viewport: published.viewport,
       mode: plan.mode,
+      observe: plan.observe,
       x: plan.origin.x,
       y: plan.origin.y,
       // Fit／观察配方的目标尺寸是画布设备像素，不是源尺寸：把 grid 当目标送过去，
@@ -363,7 +394,9 @@ async function requestPreview() {
 
 // ---- 手势：显式意图 + 补丁序号；一次拖动 = 一个修订 ----
 async function ensureGesture() {
-  if (state.compare) throw new Error("「前」对比下不可编辑");
+  if (state.compare || state.serviceFrozen) {
+    throw new Error(state.compare ? "「前」对比下不可编辑" : "离页处理中不可编辑");
+  }
   if (state.gesture) return state.gesture;
   if (state.gesturePending) return state.gesturePending;
   state.gesturePending = (async () => {
@@ -455,11 +488,10 @@ async function cancelGesture() {
   await requestPreview();
 }
 
-/** 撤销／重做的可用性跟着服务侧历史深度走，否则界面永远是一按就报错的假按钮。 */
+/** 撤销／重做的可用性由服务侧历史深度与禁编辑成因共同决定。 */
 function syncHistory(history) {
-  const on = historyEnabled(history);
-  undoBtn.disabled = !on.undo;
-  redoBtn.disabled = !on.redo;
+  state.historyOn = historyEnabled(history);
+  applyEditLock(current());
 }
 
 async function refreshStatus() {
@@ -467,12 +499,22 @@ async function refreshStatus() {
     const st = await invoke("prod_edit_status");
     setSave(st.save);
     syncHistory(st.history);
+    setServiceFrozen(st.freeze);
     state.revision = st.revision ?? state.revision;
     state.editGeneration = st.renderGeneration ?? state.editGeneration;
   } catch (error) {
     // 状态查询失败不改画面
     void error;
   }
+}
+
+/** 服务侧的禁编辑成因是权威值：UI 自己那份只是乐观镜像（取消离页不回解开「前」）。 */
+function setServiceFrozen(freeze) {
+  if (!freeze) return;
+  const next = Boolean(freeze.leave);
+  if (next === state.serviceFrozen) return;
+  state.serviceFrozen = next;
+  applyEditLock(current());
 }
 
 // ---- 覆盖层：裁剪框与渐变端点 ----
@@ -892,17 +934,24 @@ document.getElementById("compare").addEventListener("click", async () => {
   try {
     if (!state.compare) {
       await cancelGesture();
+      patchQueue.discard();
       // 对比切换会推进服务侧渲染代次；不回填的话首帧必被帧闸判成 stale_edit。
       const out = await invoke("prod_compare_enter");
       state.compare = true;
+      // 进「前」时 Rust 已取消草稿：草稿与待办都不留在页面里，控件按权威文档回填。
+      state.draft = null;
+      state.doc = out.document ?? state.doc;
       state.editGeneration = out.renderGeneration ?? state.editGeneration;
+      setServiceFrozen(out.freeze);
       document.getElementById("compare").textContent = "看「后」";
       syncControlsFrom(current());
       await requestPreview();
     } else {
       const out = await invoke("prod_compare_exit");
       state.compare = false;
+      state.doc = out.document ?? state.doc;
       state.editGeneration = out.renderGeneration ?? state.editGeneration;
+      setServiceFrozen(out.freeze);
       document.getElementById("compare").textContent = "看「前」";
       syncControlsFrom(state.doc);
       await requestPreview();
@@ -980,6 +1029,7 @@ function startLeavePoll() {
       return;
     }
     setSave(poll.save);
+    setServiceFrozen(poll.freeze);
     if (poll.status === "free") {
       const intent = state.exitIntent;
       if (intent === "close") {
@@ -1028,7 +1078,7 @@ async function resumeLeaveIntent(intent) {
 
 document.getElementById("leave-stay").addEventListener("click", async () => {
   closeLeaveDialog();
-  await invoke("prod_leave_cancel").catch(() => {});
+  setServiceFrozen((await invoke("prod_leave_cancel").catch(() => null))?.freeze);
   syncControlsFrom(current());
   await requestPreview();
 });
@@ -1093,6 +1143,8 @@ async function pickAndOpen() {
     state.draft = null;
     state.taskId = null;
     state.compare = false;
+    state.serviceFrozen = false;
+    state.historyOn = { undo: false, redo: false };
     document.getElementById("compare").textContent = "看「前」";
     localEl.disabled = false;
     state.doc = info.document ?? { global: {}, crop: null, gradient: null };
@@ -1132,7 +1184,8 @@ async function pickAndOpen() {
  */
 async function keepCurrentSession(note) {
   closeLeaveDialog();
-  await invoke("prod_leave_cancel").catch(() => {});
+  const cancel = await invoke("prod_leave_cancel").catch(() => null);
+  setServiceFrozen(cancel?.freeze);
   if (note) status(note);
   if (!state.sourceId) return;
   syncControlsFrom(current());

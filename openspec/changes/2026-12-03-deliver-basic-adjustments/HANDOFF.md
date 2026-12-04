@@ -4,8 +4,9 @@
 
 ## 1. 现状
 
-- **T01–T24 完成**（T24 本轮闭环，含两处缺陷修复）；**T25–T35、B01–B12 未执行**。
-- 最近一次全量门禁 `./scripts/check.sh` 全绿（Node 36/36、cargo 全过），日志 `artifacts/c05-verification/t24-fix2-gate.log`。
+- **T01–T24 完成**（T24 含两处缺陷修复）；**T25 进行中**——B04 的服务侧与前端判据已闭环并修掉五处缺陷（单一冻结位、撤销／重做未查冻结、清除键与历史键未锁、`mode:"before"` 挤占取景、进「前」不清草稿），真 GUI 逐项取证未跑，故未勾；**T26–T35、B01–B12 未执行**。
+- T25 已做与剩余判据见 `implementation/25-compare-unload.md`（恢复时先读它的 §3）。
+- 最近一次全量门禁 `./scripts/check.sh` 全绿（Node 全过、cargo 全过），日志 `artifacts/c05-verification/t25-freeze-gate.log`；对应 Release 已重建（`t25-release-build.log`）。
 - 应用当前可继续：普通图 `DSC_0055.JPG` 开着、参数全零、r96（T23 撤销链末端）。RAW 存档为 r72（全零）。
 - 本 change 的逐项记录在 `implementation/`（01–24），本轮新增 `24-input-undo.md`。
 
@@ -56,7 +57,7 @@ swiftc -O artifacts/c05-verification/tools/t22.swift -o /tmp/t22
 
 - **T23 已完成**：CGEvent 拖动在 WKWebView 盘面真实生效，三盘 19 项＋滑块＋键盘全过；工具 `t23.swift`／`t23-run.py`／`t23-run2.py` 与证据 `t23-disc-linkage.jsonl` 见 `artifacts/c05-verification/`。两个可复用结论：`leftMouseUp` 前留 900 ms 空闲可稳定落定；**裸 CGEvent 键盘不达，须先 AX 设 `kAXFocusedAttribute` 焦点再发方向键**（`focuskey`）。
 - **T24 已完成**：全判据真机取证；修了 `bindSlider`（连发/合成 change/失焦）与 `bindDisc`（lostpointercapture/window blur）两处缺陷，见 `implementation/24-input-undo.md`。
-- **T25 对比与离页**（对比修复已入 T20，但按 T25 判据全量）；T26 缓存/单次效果；**T27 实图差分**（夹具级已完成）；T28 质感；T29 像素对照；T30 导出接纳；T31 重开与旧版；T32–T35。
+- **T25 剩真 GUI**：服务／前端已完成（见 `implementation/25-compare-unload.md`）。按该文件 §3 的四组判据在 Release 上取证：Fit 与 100% 同坐标比对、「前」下五类编辑入口全不可改、留页不解冻对比、来回零修订。「前」现在按 `mode`＋`observe` 两轴发请求，`diag` 行带 `freeze{leave,compare,edit}`。T26 缓存/单次效果；**T27 实图差分**（夹具级已完成）；T28 质感；T29 像素对照；T30 导出接纳；T31 重开与旧版；T32–T35。
 - T35 归档前：最终构建上由 T23–T31 全量复验，再合并增量规范、移动 change、更新活动与索引。
 
 ## 7. 纪律
