@@ -12,6 +12,7 @@
 use crate::curve::CurveOps;
 use crate::document::{CropRect, LinearGradient};
 use crate::grid::PixelRegion;
+use crate::mix::ColorMixOps;
 use crate::neighborhood::{self, NeighborhoodOps};
 use crate::plan::LightAdjustments;
 use crate::plan::{ContrastAdjustment, RenderPlan, RenderTarget};
@@ -78,36 +79,33 @@ impl PointOps {
 
 /// 取样阶段要施加的逐像素算子。
 ///
-/// 顺序由设计 §D2 定死：C05 点算子 → 质感 → **曲线** → 局部增益。点算子跟着源块进
-/// `process_core`（在质感之前），曲线不进——它必须在质感之后，否则质感算的是另一组值。
+/// 顺序由设计 §D2 定死：C05 点算子 → 质感 → **曲线 → 颜色混合** → 局部增益。点算子跟着源块
+/// 进 `process_core`（在质感之前），曲线与颜色混合不进——它们必须在质感之后，否则质感算的是
+/// 另一组值。
 #[derive(Clone, Copy)]
 struct SampleStage<'a> {
     point: Option<PointOps>,
     curves: Option<&'a CurveOps>,
+    mix: Option<&'a ColorMixOps>,
 }
 
 impl SampleStage<'_> {
     const NONE: Self = Self {
         point: None,
         curves: None,
+        mix: None,
     };
 
     fn from_plan(plan: &RenderPlan) -> Self {
         Self {
             point: PointOps::from_plan(plan),
             curves: None,
-        }
-    }
-
-    fn with_curves(self, curves: &CurveOps) -> SampleStage<'_> {
-        SampleStage {
-            point: self.point,
-            curves: Some(curves),
+            mix: None,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.point.is_none() && self.curves.is_none()
+        self.point.is_none() && self.curves.is_none() && self.mix.is_none()
     }
 
     /// 质感之前：点和白平衡/光调/浓淡。
@@ -117,22 +115,26 @@ impl SampleStage<'_> {
         }
     }
 
-    /// 质感之后、局部增益之前：曲线。
-    fn apply_curves(&self, rgb: &mut [f32; 3]) {
+    /// 质感之后、局部增益之前：曲线，然后颜色混合（任一可缺省）。
+    fn apply_color(&self, rgb: &mut [f32; 3]) {
         if let Some(curves) = self.curves {
             curves.apply(rgb);
         }
+        if let Some(mix) = self.mix {
+            mix.apply(rgb);
+        }
     }
 
-    /// 同一件事的 RGBA 版本：alpha 原样带回，曲线只碰前三个分量。
-    fn apply_curves_rgba(&self, px: &mut [f32; SAMPLES_PER_PIXEL]) {
-        if let Some(curves) = self.curves {
-            let mut rgb = [px[0], px[1], px[2]];
-            curves.apply(&mut rgb);
-            px[0] = rgb[0];
-            px[1] = rgb[1];
-            px[2] = rgb[2];
+    /// 同一件事的 RGBA 版本：alpha 原样带回，两个算子都只碰前三个分量。
+    fn apply_color_rgba(&self, px: &mut [f32; SAMPLES_PER_PIXEL]) {
+        if self.curves.is_none() && self.mix.is_none() {
+            return;
         }
+        let mut rgb = [px[0], px[1], px[2]];
+        self.apply_color(&mut rgb);
+        px[0] = rgb[0];
+        px[1] = rgb[1];
+        px[2] = rgb[2];
     }
 }
 
@@ -284,10 +286,80 @@ pub fn execute_plan(
     )
 }
 
-/// 带曲线步骤的执行：预览、100% 与导出共用这一条。
+/// 计划之外的逐像素步骤：曲线与颜色混合。
 ///
-/// 曲线来自同一份确认文档，T06 起由计划携带；在计划承载之前，调用方把
-/// [`CurveOps`] 一并传进来，避免预览与导出各拼一条采样链。
+/// 两者都来自同一份确认文档，T06 起由计划携带；在计划承载之前用它在**一条**入口上传进来，
+/// 预览、100% 与分带导出因此不会各拼一条采样链。顺序固定（曲线在前、颜色混合在后），
+/// 由 [`SampleStage::apply_color`] 保证，构造方无从调换。
+#[derive(Clone, Copy, Default)]
+pub struct ColorSteps<'a> {
+    curves: Option<&'a CurveOps>,
+    mix: Option<&'a ColorMixOps>,
+}
+
+impl<'a> ColorSteps<'a> {
+    /// 只带曲线。
+    #[must_use]
+    pub const fn curves(curves: &'a CurveOps) -> Self {
+        Self {
+            curves: Some(curves),
+            mix: None,
+        }
+    }
+
+    /// 只带颜色混合。
+    #[must_use]
+    pub const fn mix(mix: &'a ColorMixOps) -> Self {
+        Self {
+            curves: None,
+            mix: Some(mix),
+        }
+    }
+
+    /// 追加曲线（已有时覆盖）。
+    #[must_use]
+    pub const fn with_curves(self, curves: &'a CurveOps) -> Self {
+        Self {
+            curves: Some(curves),
+            mix: self.mix,
+        }
+    }
+
+    /// 追加颜色混合（已有时覆盖）。
+    #[must_use]
+    pub const fn with_mix(self, mix: &'a ColorMixOps) -> Self {
+        Self {
+            curves: self.curves,
+            mix: Some(mix),
+        }
+    }
+}
+
+/// 带曲线与颜色混合步骤的执行：预览、100% 与导出共用这一条。
+///
+/// # Errors
+///
+/// 见 [`execute`]。
+pub fn execute_plan_with_steps(
+    plan: &RenderPlan,
+    steps: ColorSteps<'_>,
+    input: &WorkingImage,
+    max_pixels: u64,
+) -> Result<WorkingImage, ExecError> {
+    let mut stage = SampleStage::from_plan(plan);
+    stage.curves = steps.curves;
+    stage.mix = steps.mix;
+    execute_with(
+        input,
+        &Composition::of(plan),
+        &plan.target,
+        max_pixels,
+        stage,
+        plan.neighborhood_ops(),
+    )
+}
+
+/// 只带曲线步骤的执行：等价于 [`execute_plan_with_steps`] 传 [`ColorSteps::curves`]。
 ///
 /// # Errors
 ///
@@ -298,14 +370,7 @@ pub fn execute_plan_with_curves(
     input: &WorkingImage,
     max_pixels: u64,
 ) -> Result<WorkingImage, ExecError> {
-    execute_with(
-        input,
-        &Composition::of(plan),
-        &plan.target,
-        max_pixels,
-        SampleStage::from_plan(plan).with_curves(curves),
-        plan.neighborhood_ops(),
-    )
+    execute_plan_with_steps(plan, ColorSteps::curves(curves), input, max_pixels)
 }
 
 /// 分带交付 Full：返回裁后网格中从 `first_row` 起的 `rows` 行（含点算子与质感）。
@@ -325,7 +390,26 @@ pub fn execute_full_band(
     execute_full_band_with(plan, SampleStage::from_plan(plan), input, first_row, rows)
 }
 
-/// 带曲线步骤的分带交付：与 [`execute_plan_with_curves`] 走同一条采样链。
+/// 带曲线与颜色混合步骤的分带交付：与 [`execute_plan_with_steps`] 走同一条采样链。
+///
+/// # Errors
+///
+/// 行范围越出成片网格或执行失败。
+pub fn execute_full_band_with_steps(
+    plan: &RenderPlan,
+    steps: ColorSteps<'_>,
+    input: &WorkingImage,
+    first_row: u32,
+    rows: u32,
+) -> Result<WorkingImage, ExecError> {
+    let mut stage = SampleStage::from_plan(plan);
+    stage.curves = steps.curves;
+    stage.mix = steps.mix;
+    execute_full_band_with(plan, stage, input, first_row, rows)
+}
+
+/// 只带曲线步骤的分带交付：等价于 [`execute_full_band_with_steps`] 传
+/// [`ColorSteps::curves`]。
 ///
 /// # Errors
 ///
@@ -337,13 +421,7 @@ pub fn execute_full_band_with_curves(
     first_row: u32,
     rows: u32,
 ) -> Result<WorkingImage, ExecError> {
-    execute_full_band_with(
-        plan,
-        SampleStage::from_plan(plan).with_curves(curves),
-        input,
-        first_row,
-        rows,
-    )
+    execute_full_band_with_steps(plan, ColorSteps::curves(curves), input, first_row, rows)
 }
 
 fn execute_full_band_with(
@@ -416,6 +494,7 @@ fn execute_composed_with_gain(
         SampleStage {
             point,
             curves: None,
+            mix: None,
         },
         None,
     )
@@ -559,7 +638,7 @@ fn require_budget(size: (u32, u32), max_pixels: u64) -> Result<(), ExecError> {
     Ok(())
 }
 
-/// 1:1 取片：逐样本照搬（可选点算子、曲线与按源坐标的局部增益），行跨距尾部的填充不参与。
+/// 1:1 取片：逐样本照搬（可选点算子、曲线、颜色混合与按源坐标的局部增益），行跨距尾部的填充不参与。
 fn take_window(
     input: &WorkingImage,
     region: PixelRegion,
@@ -605,7 +684,7 @@ fn take_window(
             let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
             let mut rgb = [s[0], s[1], s[2]];
             stage.apply_point(&mut rgb);
-            stage.apply_curves(&mut rgb);
+            stage.apply_color(&mut rgb);
             dst[0] = rgb[0] * gain;
             dst[1] = rgb[1] * gain;
             dst[2] = rgb[2] * gain;
@@ -681,7 +760,7 @@ fn take_window_detail(
             let dst_base = ((sy - region.y) as usize) * stride;
             for sx in x0..x1 {
                 let mut px = processed[src_base + (sx - core.x) as usize];
-                stage.apply_curves_rgba(&mut px);
+                stage.apply_color_rgba(&mut px);
                 if let Some(gradient) = gradient {
                     let gain = gradient.gain_at_pixel(sx, sy);
                     px[0] *= gain;
@@ -776,10 +855,10 @@ fn accumulate_band(
                     let gain = gradient.map_or(1.0, |g| {
                         f64::from(g.gain_at_pixel(abs_x as u32, abs_y as u32))
                     });
-                    // 非预乘 → 点算子 → 曲线 → 预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
+                    // 非预乘 → 点算子 → 曲线 → 颜色混合 → 预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
                     let mut rgb = [s[0], s[1], s[2]];
                     stage.apply_point(&mut rgb);
-                    stage.apply_curves(&mut rgb);
+                    stage.apply_color(&mut rgb);
                     let alpha = f64::from(s[3]);
                     cell[0] += f64::from(rgb[0]) * gain * alpha * w;
                     cell[1] += f64::from(rgb[1]) * gain * alpha * w;
@@ -865,7 +944,7 @@ fn scale_window_detail(
                     let rel_x = (x - window.x) as usize;
                     let (ox, wx) = col_of[rel_x];
                     let mut px = processed[src_base + (x - core.x) as usize];
-                    stage.apply_curves_rgba(&mut px);
+                    stage.apply_color_rgba(&mut px);
                     let gain = gradient.map_or(1.0, |g| f64::from(g.gain_at_pixel(x, y)));
                     let w = wy * wx;
                     let alpha = f64::from(px[3]);
@@ -2206,5 +2285,153 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- C06 T05：颜色混合步骤 ----
+
+    use crate::document::{BandAdjust, ColorMix, HueBand};
+
+    fn blue_mix(hue_shift: i16, saturation: i16, lightness: i16) -> crate::ColorMixOps {
+        let mut mix = ColorMix::default();
+        mix.set(
+            HueBand::Blue,
+            BandAdjust {
+                hue_shift,
+                saturation,
+                lightness,
+            },
+        );
+        crate::ColorMixOps::from_mix(&mix).expect("非中性必然建出算子")
+    }
+
+    #[test]
+    fn color_mix_runs_after_curves_and_before_local_gain() {
+        // 蓝天：投影落到蓝—青段；曲线抬中间调、混合加饱和并压暗、渐变按源坐标给增益
+        let sky = [0.10f32, 0.25, 0.80, 0.65];
+        let src = solid(2, 2, sky);
+        let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+        let gradient = grad(0.0, 0.0, 2.0, 0.0, 1.0);
+        snapshot.gradient = Some(gradient);
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
+        let mix = blue_mix(20, 40, -10);
+        let steps = ColorSteps::curves(&curves).with_mix(&mix);
+        let out = execute_plan_with_steps(&plan, steps, &src, ALL).unwrap();
+
+        for y in 0..2 {
+            for x in 0..2 {
+                let gain = f64::from(expected_gain(&gradient, x, y));
+                let mut expected = [sky[0], sky[1], sky[2]];
+                curves.apply(&mut expected);
+                mix.apply(&mut expected);
+                let after = px(&out, x, y);
+                for channel in 0..3 {
+                    let want = f64::from(expected[channel]) * gain;
+                    assert!(
+                        (f64::from(after[channel]) - want).abs() <= 3e-6,
+                        "({x},{y})[c{channel}] {} vs {want}",
+                        after[channel]
+                    );
+                }
+                assert_eq!(after[3], sky[3], "颜色混合不得改写 alpha");
+            }
+        }
+
+        // 两种顺序不可交换：先把混合放在曲线之前，结果会明显不同
+        let mut swapped = [sky[0], sky[1], sky[2]];
+        mix.apply(&mut swapped);
+        curves.apply(&mut swapped);
+        let mut ordered = [sky[0], sky[1], sky[2]];
+        curves.apply(&mut ordered);
+        mix.apply(&mut ordered);
+        assert!(
+            (swapped[2] - ordered[2]).abs() > 1e-3,
+            "顺序在蓝天空上必须可分：{} vs {}",
+            swapped[2],
+            ordered[2]
+        );
+    }
+
+    #[test]
+    fn full_bands_apply_the_same_mix_as_the_full_target() {
+        let src = asymmetric(5, 4);
+        let snapshot = wb_snapshot(0.0, 0.15, 0.1);
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let curves = rgb_curves(&[(0, 0), (1024, 700), (CURVE_TICKS, CURVE_TICKS)]);
+        let mix = blue_mix(-15, 25, 10);
+        let steps = ColorSteps::curves(&curves).with_mix(&mix);
+        let full = execute_plan_with_steps(&plan, steps, &src, ALL).unwrap();
+        for (first_row, rows) in [(0u32, 2u32), (2, 2)] {
+            let band = execute_full_band_with_steps(&plan, steps, &src, first_row, rows).unwrap();
+            assert_eq!((band.width(), band.height()), (5, rows));
+            for y in 0..rows {
+                for x in 0..5 {
+                    assert_eq!(
+                        px(&band, x, y),
+                        px(&full, x, first_row + y),
+                        "分带 ({x},{y}) 必须与全幅逐位相同"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn neutral_steps_match_the_baseline_execution() {
+        // 全零（含显式单位曲线）时执行侧必须走旁路，输出与裸计划逐位相同
+        let src = asymmetric(4, 3);
+        let snapshot = wb_snapshot(0.0, 0.2, -0.1);
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let baseline = execute_plan(&plan, &src, ALL).unwrap();
+        let out = execute_plan_with_steps(&plan, ColorSteps::default(), &src, ALL).unwrap();
+        assert_eq!(baseline.as_slice(), out.as_slice(), "全零不得改动任何像素");
+        // 只把蓝色域置零、其它色域保持中性时，算子是 None，同样原样返回
+        assert!(crate::ColorMixOps::from_mix(&ColorMix::default()).is_none());
+    }
+
+    #[test]
+    fn fit_averages_after_the_mix_not_before_it() {
+        // 两个色相差很远的像素缩到 1×1：先混合后平均 ≠ 先平均后混合（后者会把色相拉成灰紫）
+        let mut src = WorkingImage::zeros(2, 2).unwrap();
+        src.set_pixel(0, 0, [0.10, 0.25, 0.80, 0.6]);
+        src.set_pixel(1, 0, [0.90, 0.30, 0.10, 0.6]);
+        src.set_pixel(0, 1, [0.10, 0.25, 0.80, 0.6]);
+        src.set_pixel(1, 1, [0.90, 0.30, 0.10, 0.6]);
+        let snapshot = wb_snapshot(0.0, 0.0, 0.0);
+        let plan = RenderPlan::compile(
+            &snapshot,
+            RenderTarget::Fit {
+                width: 1,
+                height: 1,
+            },
+        )
+        .unwrap();
+        let mix = blue_mix(0, 80, 0);
+        let out = execute_plan_with_steps(&plan, ColorSteps::mix(&mix), &src, ALL).unwrap();
+        assert_eq!((out.width(), out.height()), (1, 1));
+
+        let mixed_pixel = |c: [f32; 3]| {
+            let mut rgb = c;
+            mix.apply(&mut rgb);
+            rgb
+        };
+        let mixed_blue = mixed_pixel([0.10, 0.25, 0.80]);
+        let mixed_red = mixed_pixel([0.90, 0.30, 0.10]);
+        let got = px(&out, 0, 0);
+        for channel in 0..3 {
+            let want = f64::from(f32::midpoint(mixed_blue[channel], mixed_red[channel]));
+            assert!(
+                (f64::from(got[channel]) - want).abs() <= 3e-6,
+                "[c{channel}] {} vs {want}",
+                got[channel]
+            );
+        }
+        assert!((got[3] - 0.6).abs() <= 1e-6, "alpha 由平均给出");
+
+        // 反证：先平均再混合会得到另一个值
+        let average = [0.5f32, 0.275, 0.45];
+        let wrong = mixed_pixel(average);
+        let gap: f32 = (0..3).map(|i| (wrong[i] - got[i]).abs()).sum();
+        assert!(gap > 1e-3, "两种次序必须可分：{gap}");
     }
 }

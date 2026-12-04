@@ -14,6 +14,7 @@ pub mod exec;
 pub mod exposure;
 pub mod geometry;
 pub mod grid;
+pub mod mix;
 pub mod neighborhood;
 pub mod op;
 pub mod param;
@@ -32,8 +33,8 @@ pub use document::{
     local_exposure_spec,
 };
 pub use exec::{
-    Composition, ExecError, execute, execute_composed, execute_full_band, execute_plan,
-    target_extent,
+    ColorSteps, Composition, ExecError, execute, execute_composed, execute_full_band,
+    execute_full_band_with_steps, execute_plan, execute_plan_with_steps, target_extent,
 };
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
 pub use geometry::{
@@ -41,6 +42,7 @@ pub use geometry::{
     rotate_composition, rotate_crop_clockwise, rotate_crop_counterclockwise,
 };
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
+pub use mix::ColorMixOps;
 pub use op::{BlendMode, EdgeMode, HslRange, Op};
 pub use param::{
     Applicability, C03_KEYS, C05_KEYS, Domain, ParamError, ParamKey, ParamSet, ParamSpec,
