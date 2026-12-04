@@ -431,6 +431,13 @@ impl SaveWorker {
                                 &task.document,
                                 &task.versions,
                             );
+                            if let Err(error) = &result {
+                                // 写失败不能静默：step 详情只进 stderr，不进状态码。
+                                eprintln!(
+                                    "lumicraft-archive: save r{} 失败: {error:?}",
+                                    task.revision
+                                );
+                            }
                             worker_queue.complete(task.id, task.revision, result);
                         }
                         None => worker_queue.wait_for_work(Duration::from_millis(100)),

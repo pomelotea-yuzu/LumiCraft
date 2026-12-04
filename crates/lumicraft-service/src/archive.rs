@@ -516,7 +516,10 @@ impl Archive {
                         stored
                     ],
                 )
-                .map_err(|_| ArchiveError::Write("update"))?;
+                .map_err(|e| {
+                    eprintln!("lumicraft-archive: update 失败: {e}");
+                    ArchiveError::Write("update")
+                })?;
             if changed != 1 {
                 drop(tx);
                 return Err(ArchiveError::Rejected);
@@ -538,7 +541,10 @@ impl Archive {
                     updated_at
                 ],
             )
-            .map_err(|_| ArchiveError::Write("insert"))?;
+            .map_err(|e| {
+                eprintln!("lumicraft-archive: insert 失败: {e}");
+                ArchiveError::Write("insert")
+            })?;
             tx.last_insert_rowid()
         };
         if let Some(barrier) = &self.barrier {
@@ -548,10 +554,11 @@ impl Archive {
                 return Err(e);
             }
         }
-        let committed = tx.commit().is_ok();
-        if !committed {
-            return Err(ArchiveError::Write("commit"));
-        }
+        let committed = tx.commit().map_err(|e| {
+            eprintln!("lumicraft-archive: commit 失败: {e}");
+            ArchiveError::Write("commit")
+        });
+        committed?;
         if let Some(barrier) = &self.barrier {
             barrier.signal_committed()?;
         }
