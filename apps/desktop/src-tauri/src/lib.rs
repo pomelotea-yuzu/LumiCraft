@@ -574,7 +574,8 @@ pub fn run() {
             production::prod_leave_poll,
             production::prod_close_window,
             production::prod_compare_enter,
-            production::prod_compare_exit
+            production::prod_compare_exit,
+            production::prod_boot_hint
         ])
         // C04 2.3：退出确认由 Rust 拦截，未落定的编辑把窗口留在当前页。
         .on_window_event(production::on_window_event)

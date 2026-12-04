@@ -1006,6 +1006,13 @@ fn freeze_json(service: &lumicraft_service::EditorService) -> serde_json::Value 
     })
 }
 
+/// 只作测试的启动提示：`LUMICRAFT_AUTOOPEN` 指一张原片，让真 GUI 取证不必穿越
+/// 系统文件面板（CGEvent 键盘在 Go-to 工作表里不可达）。前端仍走同一个 `prod_open`。
+#[tauri::command]
+pub fn prod_boot_hint() -> serde_json::Value {
+    json!({ "autoOpen": std::env::var("LUMICRAFT_AUTOOPEN").unwrap_or_default() })
+}
+
 /// 当前文档（重开回显与调试用）。
 #[tauri::command]
 pub fn prod_document(state: State<'_, ProdState>) -> Option<serde_json::Value> {

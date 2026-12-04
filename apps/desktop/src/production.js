@@ -1126,6 +1126,17 @@ async function pickAndOpen() {
       await keepCurrentSession("已取消选择，仍在使用原来的照片");
       return;
     }
+    await openPath(path);
+  } catch (error) {
+    // 对话框本身出错也要解冻，否则页面停在"既没换图也不能编辑"
+    fail(`${error?.message || error}：选图未完成，仍在使用原来的照片`);
+    await keepCurrentSession();
+  }
+}
+
+/** 真正的开图流程。面板与自动化入口共用同一条路径，不另设绕过校验的后门。 */
+async function openPath(path) {
+  try {
     const info = await invoke("prod_open", { path });
     state.sourceId = info.sourceId;
     state.sessionToken = info.identity;
@@ -1294,3 +1305,8 @@ listen("prod-export", (event) => {
 
 resizeSurfaces();
 window.addEventListener("resize", () => requestPreview());
+
+// 只作测试：真 GUI 取证用 `LUMICRAFT_AUTOOPEN` 指定原片，走与面板完全相同的 `prod_open`
+// 流程（不绕过任何校验）。系统文件面板对 CGEvent 键盘不可达，自动化不能靠它选图。
+const boot = await invoke("prod_boot_hint").catch(() => ({}));
+if (boot?.autoOpen) await openPath(boot.autoOpen);
