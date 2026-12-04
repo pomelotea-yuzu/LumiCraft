@@ -134,7 +134,9 @@ function fire(node, type) {
 test("色域切换与三轴控件值都从候选文档回读，不沿用上一个色域", () => {
   const doc = fakeDocument();
   const events = [];
+  const bound = [];
   const panel = createColorMixPanel(doc, {
+    onBind: (input, axis, readout) => bound.push({ input, axis, readout }),
     onAxisChange: (band, axis, value) => events.push(["axis", band, axis, value]),
     onResetBand: (band) => events.push(["resetBand", band]),
     onResetAll: () => events.push(["resetAll"]),
@@ -146,6 +148,12 @@ test("色域切换与三轴控件值都从候选文档回读，不沿用上一�
 
   assert.equal(range("hueShift").value, "0", "缺省回中性");
   assert.equal(redTab.dataset.active, "1");
+  assert.equal(bound.length, 3, "每轴只绑一个滑块");
+  assert.ok(
+    bound.every((b) => b.readout.type === "number" && b.readout === number(b.axis)),
+    "读数和精调只用一个数字框，不另设 output"
+  );
+  assert.equal(descendants(panel.root).filter((n) => n.tagName === "output").length, 0);
 
   panel.setDocument({
     color_mix: {

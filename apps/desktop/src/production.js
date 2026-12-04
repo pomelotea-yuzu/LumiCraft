@@ -918,6 +918,13 @@ canvas.addEventListener("wheel", async (event) => {
 }, { passive: false });
 
 // ---- 滑杆：一段连续输入 = 一个手势（指针 pointerup / 键盘 keyup / 辅助功能 change）----
+/** 读数兼容两种控件：普通 <output> 与混色面板的精调输入框（显示＋填写同一个）。 */
+function setReadout(outEl, text) {
+  if (!outEl) return;
+  if (outEl.tagName === "INPUT") outEl.value = text;
+  else outEl.textContent = text;
+}
+
 function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
   const gesture = createSliderGesture();
   async function settle(action) {
@@ -933,7 +940,7 @@ function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
   el.addEventListener("keydown", () => { gesture.keyPressed(); });
   el.addEventListener("keyup", () => { settle(gesture.keyReleased()); });
   el.addEventListener("input", async () => {
-    outEl.textContent = format(Number(el.value));
+    setReadout(outEl, format(Number(el.value)));
     try {
       await applyPatches([patchOf(Number(el.value))]);
     } catch (error) {

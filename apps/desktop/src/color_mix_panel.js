@@ -68,7 +68,8 @@ export function neutralAdjust() {
 }
 
 /**
- * 建颜色混合面板。`handlers.onBind(input, axis, output)` 由生产页接现有滑块手势；
+ * 建颜色混合面板。`handlers.onBind(input, axis, readout)` 由生产页接现有滑块手势；
+ * 第三参数就是精调输入框——显示与手工填写只用这一个控件，不另设读数。
  * 数值精调走 `onAxisChange(band, axis, value)`（一次确认），复位同批提交交给生产页。
  */
 export function createColorMixPanel(doc, handlers = {}) {
@@ -118,11 +119,6 @@ export function createColorMixPanel(doc, handlers = {}) {
     input.dataset.axis = axis.id;
     input.setAttribute("aria-label", `${axis.label}滑块`);
 
-    const output = doc.createElement("output");
-    output.dataset.mixOut = axis.id;
-    output.textContent = "0";
-    output.title = axis.unit || undefined;
-
     const number = doc.createElement("input");
     number.type = "number";
     number.min = String(axis.min);
@@ -163,10 +159,10 @@ export function createColorMixPanel(doc, handlers = {}) {
     window.addEventListener("pointerup", () => { dragging = false; });
     window.addEventListener("pointercancel", () => { dragging = false; });
 
-    row.append(name, input, output, number, reset);
+    row.append(name, input, number, reset);
     rows.appendChild(row);
-    controls.set(axis.id, { input, output, number, reset });
-    handlers.onBind?.(input, axis.id, output);
+    controls.set(axis.id, { input, number, reset });
+    handlers.onBind?.(input, axis.id, number);
   }
   root.appendChild(rows);
 
@@ -208,9 +204,8 @@ export function createColorMixPanel(doc, handlers = {}) {
     }
     const adjust = adjustOf(document_, band);
     for (const axis of AXES) {
-      const { input, output, number, reset } = controls.get(axis.id);
+      const { input, number, reset } = controls.get(axis.id);
       const value = adjust[axis.id];
-      output.textContent = String(value);
       if (!dragging && doc.activeElement !== input) input.value = String(value);
       if (!editingNumber) number.value = String(value);
       input.disabled = disabled;
