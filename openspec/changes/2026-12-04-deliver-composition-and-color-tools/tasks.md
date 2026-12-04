@@ -24,5 +24,5 @@
 ## D · 验证与交付
 
 - [x] **T11｜合并自动化证据。** 复用 `composition_pixels`、`shared_targets`、存档、预算与帧门禁回归；在同一 C06-04 对照中复用 C05 的真 RAW 输入与测试入口，不为两组颜色另采一轮。用已有注入点覆盖预算和取消分支；只补跑受影响的 ignored，将新增前端用例纳入 Node 门禁。依赖 T03/T06/T07–T10。C06-01…05。（2026-12-04 完成：新增真 RAW C06-04 对照与构图＋两组颜色的预算/取消注入用例；15 条受影响 ignored 专项实跑全过，默认门禁 453 passed／Node 56 条。证据汇总见 [implementation/11-automated-evidence.md](implementation/11-automated-evidence.md)；io 层未受影响的 ignored 与 GUI 支路如实不代签）
-- [ ] **T12｜走一次生产构建主路径。** 交付方在同一 macOS Release 用真实风景走构图与两组调色 → 前后对比／撤销 → 重启同位置续编 → 单图 PNG，只补自动化未覆盖的交互。**交出：** `implementation/verification.md` 每个主题一行「编号 → 结果 → 命令或证据路径」，合并 T11 证据，原始产物留在 `artifacts/`，不另写矩阵或任务报告。依赖 T08–T11。C06-01…05。
+- [x] **T12｜走一次生产构建主路径。** 交付方在同一 macOS Release 用真实风景走构图与两组调色 → 前后对比／撤销 → 重启同位置续编 → 单图 PNG，只补自动化未覆盖的交互。**交出：** `implementation/verification.md` 每个主题一行「编号 → 结果 → 命令或证据路径」，合并 T11 证据，原始产物留在 `artifacts/`，不另写矩阵或任务报告。依赖 T08–T11。C06-01…05。（2026-12-04 完成：真 RAW 在生产页右转 90°、曲线端点 2900、蓝域饱和度 49；对比禁用、撤销 r4→重做 r5、真进程重启回到 r5；导出 3712×5568 RGBA alpha 全 255。T12 反馈后合并混色读数与精调为同一输入框并重建 Release。逐项证据见 [implementation/verification.md](implementation/verification.md)；系统级拖拽类手势仍未测，如实标注）
 - [ ] **T13｜门禁、交付与归档。** 全部必验项有证据且 `./scripts/check.sh` 通过后，记录构建位置、启动方式和已知限制；并入增量规范、更新索引和路线图链接并归档。缺环境或证据记 `blocked`／`untested`，不提前勾选，不请用户代测。依赖 T11/T12。
