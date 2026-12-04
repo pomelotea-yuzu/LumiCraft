@@ -323,7 +323,7 @@ pub struct FrontendTraceReq {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchReq {
-    /// "global" | "crop" | "gradient" | "framing"
+    /// "global" | "crop" | "gradient" | "framing" | "curve" | "mix"
     pub kind: String,
     #[serde(default)]
     pub key: Option<String>,
@@ -357,6 +357,12 @@ pub struct PatchReq {
     /// `kind = "curve"`：控制点；缺省或 `null` 表示重置该通道。
     #[serde(default)]
     pub curve: Option<CurveWire>,
+    /// `kind = "mix"`：色域名 `red`…`magenta`（C06 T10）。
+    #[serde(default)]
+    pub band: Option<String>,
+    /// `kind = "mix"`：该色域三轴；缺省或 `null` 表示重置该色域。
+    #[serde(default)]
+    pub adjust: Option<BandAdjustWire>,
 }
 
 /// 一条点曲线的线上形态：控制点按 x 递增，刻度 0…4096。
@@ -364,6 +370,25 @@ pub struct PatchReq {
 #[serde(rename_all = "camelCase")]
 pub struct CurveWire {
     pub points: Vec<lumicraft_core::CurvePoint>,
+}
+
+/// 一个色域三轴的线上形态；范围沿用 core 的校验，不在协议层另立一套。
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BandAdjustWire {
+    pub hue_shift: i16,
+    pub saturation: i16,
+    pub lightness: i16,
+}
+
+impl BandAdjustWire {
+    fn into_core(self) -> lumicraft_core::BandAdjust {
+        lumicraft_core::BandAdjust {
+            hue_shift: self.hue_shift,
+            saturation: self.saturation,
+            lightness: self.lightness,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -474,6 +499,27 @@ fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                     points: curve.points,
                 }),
             }
+        }
+        "mix" => {
+            let band = match req.band.as_deref() {
+                Some("red") => lumicraft_core::HueBand::Red,
+                Some("orange") => lumicraft_core::HueBand::Orange,
+                Some("yellow") => lumicraft_core::HueBand::Yellow,
+                Some("green") => lumicraft_core::HueBand::Green,
+                Some("cyan") => lumicraft_core::HueBand::Cyan,
+                Some("blue") => lumicraft_core::HueBand::Blue,
+                Some("purple") => lumicraft_core::HueBand::Purple,
+                Some("magenta") => lumicraft_core::HueBand::Magenta,
+                _ => return Err("mix patch needs a known band"),
+            };
+            let adjust = req
+                .adjust
+                .map(BandAdjustWire::into_core)
+                .unwrap_or(lumicraft_core::BandAdjust::NEUTRAL);
+            if adjust.validate().is_err() {
+                return Err("mix patch axes out of range");
+            }
+            EditPatch::ColorBand { band, adjust }
         }
         "framing" => {
             let (Some(quarter_turns), Some(angle_tenths)) = (req.quarter_turns, req.angle_tenths)
@@ -2008,5 +2054,66 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(to_patch(bad), Err("curve patch needs a known channel"));
+    }
+
+    // ---- C06 T10：颜色混合的线上补丁 ----
+
+    #[test]
+    fn mix_patches_map_the_band_and_reset_to_neutral() {
+        let req: PatchReq = serde_json::from_value(json!({
+            "kind": "mix",
+            "band": "blue",
+            "adjust": { "hueShift": -12, "saturation": 20, "lightness": -5 }
+        }))
+        .unwrap();
+        match to_patch(req).unwrap() {
+            EditPatch::ColorBand { band, adjust } => {
+                assert_eq!(band, lumicraft_core::HueBand::Blue);
+                assert_eq!(adjust.hue_shift, -12);
+                assert_eq!(adjust.saturation, 20);
+                assert_eq!(adjust.lightness, -5);
+            }
+            other => panic!("必须是单色域补丁：{other:?}"),
+        }
+        // null = 重置该色域；与三轴全零同义，且只改这一域
+        let reset: PatchReq = serde_json::from_value(json!({
+            "kind": "mix",
+            "band": "magenta",
+            "adjust": null
+        }))
+        .unwrap();
+        assert_eq!(
+            to_patch(reset).unwrap(),
+            EditPatch::ColorBand {
+                band: lumicraft_core::HueBand::Magenta,
+                adjust: lumicraft_core::BandAdjust::NEUTRAL,
+            }
+        );
+    }
+
+    #[test]
+    fn mix_patches_reject_unknown_bands_and_out_of_range_axes() {
+        let bad: PatchReq = serde_json::from_value(json!({
+            "kind": "mix",
+            "band": "teal",
+            "adjust": null
+        }))
+        .unwrap();
+        assert_eq!(to_patch(bad), Err("mix patch needs a known band"));
+        // 协议层早拒越界，不让坏值进账本再等文档校验
+        let wide: PatchReq = serde_json::from_value(json!({
+            "kind": "mix",
+            "band": "red",
+            "adjust": { "hueShift": 31, "saturation": 0, "lightness": 0 }
+        }))
+        .unwrap();
+        assert_eq!(to_patch(wide), Err("mix patch axes out of range"));
+        let wide: PatchReq = serde_json::from_value(json!({
+            "kind": "mix",
+            "band": "red",
+            "adjust": { "hueShift": 0, "saturation": 101, "lightness": 0 }
+        }))
+        .unwrap();
+        assert_eq!(to_patch(wide), Err("mix patch axes out of range"));
     }
 }

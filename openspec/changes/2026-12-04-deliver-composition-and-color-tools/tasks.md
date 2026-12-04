@@ -19,7 +19,7 @@
 - [x] **T07｜打通几何回执与视口。** 在生产 IPC 和前端帧门禁同步已确认／候选几何，先有同代尺寸再请求 100% 取片；接好 `CropView`、前后对比和切图失效。**交出：** 新会话首帧、视图切换、旧帧及旧映射拒绝的协议回归。依赖 T02/T03/T06。D1/D3/D4 · C06-04/05。（2026-12-04 完成：`CompositionWire` 回执（G/O/四角/构图身份）＋`request_preview_composed` 同代核对，`FrameMeta` v2 携带构图；前端 `geometry.js` 管映射、`frame_gate` 拒旧构图、切图作废旧尺寸。见 [implementation/07-geometry-receipt.md](implementation/07-geometry-receipt.md)；真 GUI 复核留 T12，门禁全绿）
 - [x] **T08｜上线画布构图工具。** 接裁框与比例、左右旋转、两点拉水平、角度数值、重置及取消；适配原有渐变把手。**交出：** 构图草稿、确认和撤销可在现有画布闭环。依赖 T07。D1/D3 · C06-01/05。（2026-12-04 完成：`prod_compose` 把旋转／角度／拉水平／比例／重置解成「构图角+裁框」一对，前端按同批补丁提交；工具条与拉水平手势上线，比例锁在转 90° 时交换横竖。顺手修掉 `reframe_crop` 粗比无解。见 [implementation/08-crop-tool.md](implementation/08-crop-tool.md)；真 GUI 复核留 T12，门禁全绿）
 - [x] **T09｜上线曲线编辑。** 在右栏接通道切换、点的增删和精调、重置；图形及点值由同一候选文档驱动。**交出：** 曲线控件与确认值回读，不另设编辑历史。依赖 T04/T07。D2/D3 · C06-02/05。（2026-12-04 完成：`curve_editor.js` 四通道页签、折线图、点增删拖动与数值精调、单通道／全部重置；点值一律从候选文档回读，补丁走 `kind="curve"`。见 [implementation/09-curve-editor.md](implementation/09-curve-editor.md)；真 GUI 复核留 T12，门禁全绿）
-- [ ] **T10｜上线颜色混合面板。** 在右栏接具名色域、三轴滑块和数值精调、单色域及整组重置，复用现有控件与手势队列。**交出：** 色域切换和控件值从文档回读。依赖 T05/T07。D2/D3 · C06-03/05。
+- [x] **T10｜上线颜色混合面板。** 在右栏接具名色域、三轴滑块和数值精调、单色域及整组重置，复用现有控件与手势队列。**交出：** 色域切换和控件值从文档回读。依赖 T05/T07。D2/D3 · C06-03/05。（2026-12-04 完成：`color_mix_panel.js` 八域页签与三轴滑块／精调／单轴复位，页签与控件值一律从候选文档回读；线上 `kind="mix"` 单域补丁转 `EditPatch::ColorBand`，整组重置八条同批一个修订。见 [implementation/10-color-mix-panel.md](implementation/10-color-mix-panel.md)；真 GUI 复核留 T12，门禁全绿）
 
 ## D · 验证与交付
 

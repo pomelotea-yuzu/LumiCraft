@@ -16,6 +16,12 @@ import {
 } from "./region.js";
 import { createPanel, formatValue, panelModel } from "./panel.js";
 import { CHANNELS, createCurveEditor, isIdentity } from "./curve_editor.js";
+import {
+  BANDS,
+  adjustWithAxis,
+  createColorMixPanel,
+  isNeutral,
+} from "./color_mix_panel.js";
 import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
@@ -70,6 +76,7 @@ const state = {
   panel: null,
   panelModel: null,
   curveEditor: null,
+  colorMixPanel: null,
   revision: 0,
   imagingId: null,
   viewGeneration: 0,
@@ -140,6 +147,7 @@ function syncControlsFrom(doc) {
     state.panel.setValues(values);
   }
   state.curveEditor?.setDocument(doc);
+  state.colorMixPanel?.setDocument(doc);
   applyEditLock(doc);
   syncCropBar(doc);
 }
@@ -232,6 +240,7 @@ function applyEditLock(doc) {
   undoBtn.disabled = locked || !on.undo;
   redoBtn.disabled = locked || !on.redo;
   state.curveEditor?.setDisabled(locked);
+  state.colorMixPanel?.setDisabled(locked);
   syncCropBar(target);
 }
 
@@ -965,6 +974,26 @@ async function applyCurves(patches, { commit }) {
   await applyPatches(patches, { commit });
 }
 
+/**
+ * 一条颜色混合补丁：从候选文档回读该色域三轴，只替换目标轴。
+ * 三轴全零发 null（与 Rust 的 NEUTRAL 同义）；只把某一轴归零而别轴非零时仍发完整三轴。
+ */
+function mixPatch(band, axis, value) {
+  const adjust = adjustWithAxis(current(), band, axis, value);
+  return isNeutral(adjust)
+    ? { kind: "mix", band, adjust: null }
+    : { kind: "mix", band, adjust };
+}
+
+function mixResetPatch(band) {
+  return { kind: "mix", band, adjust: null };
+}
+
+async function applyMix(patches, { commit }) {
+  clearError();
+  await applyPatches(patches, { commit });
+}
+
 async function refreshPanel() {
   try {
     const spec = await invoke("prod_panel_specs");
@@ -1010,7 +1039,33 @@ async function refreshPanel() {
         );
       },
     });
-    panelEl.replaceChildren(state.panel.root, state.curveEditor.root);
+    state.colorMixPanel = createColorMixPanel(document, {
+      onBind: (input, axis, output) => {
+        bindSlider(
+          input,
+          (v) => mixPatch(state.colorMixPanel?.band() ?? BANDS[0].id, axis, v),
+          output,
+          (v) => String(Math.round(v)),
+        );
+      },
+      onAxisChange: (band, axis, value) => {
+        applyMix([mixPatch(band, axis, value)], { commit: true }).catch((error) =>
+          fail(error?.message || String(error)),
+        );
+      },
+      onResetBand: (band) => {
+        applyMix([mixResetPatch(band)], { commit: true }).catch((error) =>
+          fail(error?.message || String(error)),
+        );
+      },
+      onResetAll: () => {
+        const patches = BANDS.map((band) => mixResetPatch(band.id));
+        applyMix(patches, { commit: true }).catch((error) =>
+          fail(error?.message || String(error)),
+        );
+      },
+    });
+    panelEl.replaceChildren(state.panel.root, state.curveEditor.root, state.colorMixPanel.root);
     panelEl.hidden = false;
     syncControlsFrom(current());
   } catch (error) {
@@ -1018,6 +1073,7 @@ async function refreshPanel() {
     state.panel = null;
     state.panelModel = null;
     state.curveEditor = null;
+    state.colorMixPanel = null;
     fail(error?.message || String(error));
   }
 }

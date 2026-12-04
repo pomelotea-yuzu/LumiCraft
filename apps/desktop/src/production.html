@@ -61,6 +61,21 @@
     .curve-readout input { width: 64px; font-size: 12px; }
     .curve-actions { display: flex; gap: 6px; }
     .curve-actions button { flex: 1; font-size: 12px; padding: 3px 0; }
+    /* 颜色混合面板：八个具名色域 + 三轴滑块／精调，沿用右栏同一套低饱和配色 */
+    .mix-panel { border: 1px solid #d5cfc2; border-radius: 6px; padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
+    .mix-title { margin: 0; font-size: 12px; color: #6c655b; }
+    .mix-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+    .mix-tabs button { font-size: 12px; padding: 2px 0; border: 1px solid #cfc8b9; border-radius: 4px; background: #fbf8f2; cursor: pointer; }
+    .mix-tabs button[data-active="1"] { background: #2c2a28; color: #fbf8f2; border-color: #2c2a28; }
+    .mix-rows { display: flex; flex-direction: column; gap: 2px; }
+    .mix-row { display: grid; grid-template-columns: 48px 1fr 26px 52px 22px; gap: 4px; align-items: center; }
+    .mix-name { font-size: 12px; }
+    .mix-row input[type="range"] { width: 100%; }
+    .mix-row output { font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+    .mix-number { width: 52px; font-size: 12px; }
+    .mix-axis-reset { border: none; background: transparent; cursor: pointer; color: #6c655b; padding: 0; }
+    .mix-actions { display: flex; gap: 6px; }
+    .mix-actions button { flex: 1; font-size: 12px; padding: 3px 0; }
   </style>
 </head>
 <body>
