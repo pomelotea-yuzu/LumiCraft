@@ -1147,6 +1147,42 @@ mod tests {
         }
     }
 
+    /// C08：修补点与两条画质轴进入成像身份，但**不触发重新显影**（设计 D3）。
+    #[test]
+    fn c08_effects_change_the_imaging_id_but_not_the_develop_key() {
+        let base = snapshot(SourceKind::Raw, &[("exposure.ev", 1.0)]);
+        let key = base.develop_key();
+
+        let mut with_spot = base.clone();
+        with_spot.repair_spots = vec![crate::repair::RepairSpot {
+            id: 1,
+            center: crate::document::GradientEnd { x: 10.5, y: 20.5 },
+            radius: 12,
+        }];
+        assert_eq!(with_spot.develop_key(), key, "修补点不得触发重新显影");
+        assert_ne!(
+            with_spot.imaging_id(),
+            base.imaging_id(),
+            "修补点必须进入成像身份"
+        );
+
+        let mut with_quality = base.clone();
+        with_quality
+            .params
+            .insert(
+                &ParamKey::new(Domain::Detail, "sharpen"),
+                ParamValue::F32(0.5),
+                SourceKind::Raw,
+            )
+            .expect("锐化轴可写");
+        assert_eq!(with_quality.develop_key(), key, "画质轴不得触发重新显影");
+        assert_ne!(
+            with_quality.imaging_id(),
+            base.imaging_id(),
+            "画质轴必须进入成像身份"
+        );
+    }
+
     #[test]
     fn identity_survives_across_targets_but_plans_differ() {
         // V11 的核心断言：100% 裁片与全尺寸成片必须来自同一成像身份，而不是"复用了同一个参数对象"

@@ -452,6 +452,7 @@ function applyEditLock(doc) {
   state.colorMixPanel?.setDisabled(locked);
   syncCropBar(target);
   syncLocalPanel(target);
+  syncRepairPanel(target);
 }
 
 // ---- C07 局部选区：右栏列表、作用域控件与画布手势 ----
