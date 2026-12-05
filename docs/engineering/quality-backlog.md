@@ -13,7 +13,7 @@
 
 | 编号 | 问题或挂账 | 当前状态／去向 | 来源 |
 |---|---|---|---|
-| Q-001 | 大图上局部画笔与拖动预览掉帧 | 处理中。FIX02 已实施并实测：覆盖反馈 p95 228/286 ms → 1/1 ms，确认 p95 → 220/249 ms，性能三项判据达标；画笔固定区像素变化与后台导出重叠取证未补齐，未归档。见 [FIX02 验证](../../openspec/changes/2026-12-05-fix-local-preview-lag/implementation/verification.md) | [C07 交接](../../openspec/changes/archive/2026-12-04-deliver-local-adjustments/HANDOFF.md#2-证据状态如实) |
+| Q-001 | 大图上局部画笔与拖动预览掉帧 | **已关闭**（2026-12-05）。[FIX02](../../openspec/changes/archive/2026-12-05-fix-local-preview-lag/HANDOFF.md) 已归档：覆盖反馈 p95 228/286 ms → 1/1 ms，确认 p95 → 220/266 ms；两工具固定区 RGBA 均变化；导出重叠快照逐像素一致、新确认可分辨。证据见 [FIX02 验证](../../openspec/changes/archive/2026-12-05-fix-local-preview-lag/implementation/verification.md) | [C07 交接](../../openspec/changes/archive/2026-12-04-deliver-local-adjustments/HANDOFF.md#2-证据状态如实) |
 | Q-002 | B11 GUI 性能、B12 首盘 A/B 与 L02 初次使用证据不足 | `untested`；C12 首发前必补。Q-001 后续性能证据符合 B11 原判据时可复用，不代替 B12／L02 | [C05 交接](../../openspec/changes/archive/2026-12-03-deliver-basic-adjustments/HANDOFF.md#2-证据状态如实) |
 | Q-003 | 构图、曲线与颜色混合的部分真实拖动未取证 | `untested`；待相关工作区实机轮次逐项复用有效证据，按钮和输入框结果不代替真实拖动 | [C06 交接](../../openspec/changes/archive/2026-12-04-deliver-composition-and-color-tools/HANDOFF.md#2-证据状态如实) |
 | Q-004 | UI01 颜色混合数值提交与保存／导出失败分支未取实机证据 | `untested`；分别随相关面板、保存或交付变更确认是否仍需补测，保留已有效的故障自动化 | [UI01 交接](../../openspec/changes/archive/2026-12-04-deliver-desktop-editor-shell/HANDOFF.md#2-证据状态如实) |

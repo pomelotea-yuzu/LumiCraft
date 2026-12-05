@@ -57,7 +57,7 @@ C03 依赖 C02 的 RAW 验证结论；C04 的界面和状态可提前做，完�
 | Change | 处理范围与当前状态 |
 |---|---|
 | [FIX01 · 补录编辑器外观与适窗网格修复](../../openspec/changes/archive/2026-12-05-backfill-editor-polish-and-fit-grid/HANDOFF.md) | 已归档（2026-12-05）。补录 UI01 收尾时直接落地的外观调整及适窗网格修复，复用当时证据；不重新开发，事后独立复审后并入主规范。 |
-| [FIX02 · 修复大图局部编辑预览卡顿](../../openspec/changes/2026-12-05-fix-local-preview-lag/proposal.md) | 承接 C07 的 `Q-001`，已实施：性能三项判据达标，画笔固定区像素变化与真机导出重叠未补齐，暂不归档。见 `implementation/verification.md`。 |
+| [FIX02 · 修复大图局部编辑预览卡顿](../../openspec/changes/archive/2026-12-05-fix-local-preview-lag/HANDOFF.md) | 已归档（2026-12-05）。承接 C07 的 `Q-001`：覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具固定区 RGBA 均变化，真机导出重叠快照逐像素一致。Q-001 关闭。 |
 
 C12 不重复已有有效证据，仍负责发布候选的集成验收及首发必验缺口。
 

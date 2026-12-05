@@ -27,6 +27,7 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 - `openspec/changes/archive/2026-12-05-deliver-repair-and-detail/HANDOFF.md` —— C08 已归档交接：原画布小点修补（稳定 ID、源网格 S 像素中心口径、3…64 半径、每图 32 点、确定性供体选样与羽化合成）、独立锐化／降噪两轴、schema 4／engine 0.5.0 与版本化参数白名单、共享源阶段顺序与执行缓冲预算租约；证据与未测项见该目录 `implementation/verification.md`，规范并入 `openspec/specs/repair-and-detail/spec.md`。
 - `openspec/changes/archive/2026-12-04-deliver-composition-and-color-tools/HANDOFF.md` —— C06 已归档交接：S/B/G/O 四层坐标、点曲线与八色域混合、共用的成像计划与反投取样、桌面工具与回执门禁、schema 2 旧档迁读；证据与未测项见 `implementation/verification.md`，规范并入 `openspec/specs/composition-and-color-tools/spec.md` 与 `openspec/specs/nondestructive-workspace/spec.md`。从 C07 起接手坐标与快照契约先看这里。
 - `openspec/changes/archive/2026-12-05-backfill-editor-polish-and-fit-grid/HANDOFF.md` —— FIX01 已归档交接（问题与质量副线，**事后补录**）：UI01 收尾时直接落地的亮／暗两套外观与控件呈现收口，以及适窗重采样单值散射导致的透明网格修复。独立审阅在实现之后才做，历史门禁、实机与像素专项本次未重跑；证据边界见该目录 `implementation/verification.md`。规范并入 `openspec/specs/desktop-editor-shell/spec.md` 与 `openspec/specs/basic-adjustments/spec.md`。
+- `openspec/changes/archive/2026-12-05-fix-local-preview-lag/HANDOFF.md` —— FIX02 已归档交接：指针反馈与照片预览解耦，覆盖反馈 p95 228/286 ms → 1/1 ms、确认 ≤266 ms。两个易踩坑：WKWebView 的 rAF 跟着慢合成帧走（改用微任务）、CGEvent 时标不是 WebView 收到输入的时刻。规范并入 `openspec/specs/local-adjustments/spec.md`；Q-001 关闭。
 
 ## 红线
 
