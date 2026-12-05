@@ -4,6 +4,8 @@
 
 ## 活动提案
 
+- [C10 · 按项同步与自定义预设](2026-12-05-deliver-selective-sync-and-presets/proposal.md)：承接 L08 按项同步与 L10；独立复审通过，待实施授权。
+
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 
