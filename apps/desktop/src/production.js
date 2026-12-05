@@ -22,6 +22,18 @@ import {
   createColorMixPanel,
   isNeutral,
 } from "./color_mix_panel.js";
+import {
+  allocateRegionId,
+  clampSourcePoint,
+  insideSource,
+  radialFromDrag,
+  MAX_STROKE_POINTS,
+  radialHandles,
+  regionLabel,
+  regionParam,
+  withRegionParam,
+  regionPointCount,
+} from "./local_tools.js";
 import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
@@ -53,7 +65,21 @@ const statusEl = document.getElementById("status");
 const archiveNoteEl = document.getElementById("archive-note");
 const errorEl = document.getElementById("error");
 const diagEl = document.getElementById("diag");
-const localEl = document.getElementById("local");
+const regionListEl = document.getElementById("region-list");
+const localParamsEl = document.getElementById("local-params");
+const localHintEl = document.getElementById("local-hint");
+const radialControlsEl = document.getElementById("radial-controls");
+const radialFeatherEl = document.getElementById("radial-feather");
+const radialFeatherOut = document.getElementById("radial-feather-out");
+const brushControlsEl = document.getElementById("brush-controls");
+const brushSizeEl = document.getElementById("brush-size");
+const brushSizeOut = document.getElementById("brush-size-out");
+const brushFeatherEl = document.getElementById("brush-feather");
+const brushFeatherOut = document.getElementById("brush-feather-out");
+const brushEraseEl = document.getElementById("brush-erase");
+const regionToggleBtn = document.getElementById("region-toggle");
+const regionDeleteBtn = document.getElementById("region-delete");
+const regionResetBtn = document.getElementById("region-reset");
 const panelEl = document.getElementById("panel");
 const stageWrap = document.getElementById("stage-wrap");
 const saveChip = document.getElementById("save-chip");
@@ -143,7 +169,7 @@ const state = {
   sourceDir: null,
   sourceLabel: null,
   size: { width: 0, height: 0 },
-  doc: { global: {}, crop: null, gradient: null },
+  doc: { global: {}, crop: null, local_regions: [] },
   draft: null,
   gesture: null,
   gesturePending: null,
@@ -179,6 +205,13 @@ const state = {
   // 服务侧离页冻结的权威回显：取消离页只解这一成因，不顺手解开「前」。
   serviceFrozen: false,
   tool: "view",
+  // 局部：工具、选中选区、画笔设置、拖拽中的候选与编辑上下文
+  localTool: "linear",
+  selectedRegionId: null,
+  nextRegionId: 1,
+  brush: { radius: 40, feather: 0.5, erase: false },
+  localDrag: null,
+  editContext: 0,
   taskId: null,
   pendingPointer: null,
   // 离页意图：none / switch / close。Rust 侧 CloseRequested 是关闭的权威判据，
@@ -207,8 +240,12 @@ function paramNumber(value) {
   return value?.f32 ?? 0;
 }
 
-function localExposure(doc) {
-  return doc?.gradient?.exposure_ev ?? doc?.gradient?.exposureEv ?? 0;
+function localRegions(doc) {
+  return doc?.local_regions ?? [];
+}
+
+function selectedRegion(doc) {
+  return localRegions(doc).find((region) => region.id === state.selectedRegionId) ?? null;
 }
 
 /** 滑杆填充与「已修改」标记只是显示派生：按控件当前值算，不参与参数反算。 */
@@ -237,8 +274,6 @@ function syncCompareButton() {
 
 function syncControlsFrom(doc) {
   const global = doc?.global ?? {};
-  localEl.value = String(localExposure(doc) ?? 0);
-  document.getElementById("local-out").textContent = Number(localExposure(doc) ?? 0).toFixed(2);
   if (state.panel) {
     const values = {};
     for (const group of state.panelModel.groups) {
@@ -253,6 +288,7 @@ function syncControlsFrom(doc) {
   syncSliderVisuals();
   applyEditLock(doc);
   syncCropBar(doc);
+  syncLocalPanel(doc);
 }
 
 /** 文档里的构图角是 snake_case（存档形态），线上补丁是 camelCase：只在边界换算一次。 */
@@ -264,9 +300,11 @@ function framingOf(doc) {
   };
 }
 
-/** 工具切换：同一右栏容器在「调整 / 裁剪 / 局部」间切换（D2），画布覆盖与取景随 state.tool 走。 */
-function setTool(tool) {
+/** 工具切换：同一右栏容器在「调整 / 裁剪 / 局部」间切换（D2），画布覆盖与取景随 state.tool 走。
+    切换是新的编辑上下文：先作废在途手势与迟到回执，再让服务推进上下文（C07 D4）。 */
+async function setTool(tool) {
   if (state.tool === tool) return;
+  await invalidateContext();
   state.tool = tool;
   exitLevelMode();
   state.lastFrameSeq = 0;
@@ -286,18 +324,20 @@ function setTool(tool) {
     btn.disabled = tool === "crop";
   }
   syncControlsFrom(current());
-  requestPreview().catch((error) => fail(error?.message || String(error)));
+  await requestPreview();
 }
 
 /** 视图切换：画布边缘适窗/100%。同值点击也刷新——工具视图（如裁剪的棋盘格示意）
-    占着画面时，用户点「适窗」的期待是回到成片视图，不能因为状态相同而静默无动作。 */
-function setView(view) {
+    占着画面时，用户点「适窗」的期待是回到成片视图，不能因为状态相同而静默无动作。
+    取景变化同样是新的编辑上下文（C07 D4）。 */
+async function setView(view) {
   if (state.tool === "crop") return; // 裁剪工具下视图切换已禁用
+  await invalidateContext();
   state.view = view;
   syncViewTabs();
   state.lastFrameSeq = 0;
   clearError();
-  requestPreview().catch((error) => fail(error?.message || String(error)));
+  await requestPreview();
 }
 
 function syncViewTabs() {
@@ -342,6 +382,9 @@ async function composeAndApply(op) {
   });
   clearError();
   await applyPatches(composePatches(out), { commit: true });
+  // 构图变化推进编辑上下文：旧几何上的把手与在途手势全部作废
+  await invalidateContext();
+  await requestPreview();
 }
 
 /** `"16:9"` → 16/9；空串／非法 → null（自由框）。 */
@@ -369,24 +412,261 @@ async function runCompose(op) {
 
 /**
  * 所有编辑入口共用一把锁（B04）：「前」对比与离页冻结是两种独立成因，任一成立都锁住
- * 面板、局部曝光、清除裁剪／局部，以及撤销／重做。历史按钮同样产生新修订，
+ * 面板、局部选区、清除裁剪，以及撤销／重做。历史按钮同样产生新修订，
  * 不能因为"只是走历史"就留在可点状态。
  */
 function applyEditLock(doc) {
   const locked = state.compare || state.serviceFrozen;
   const target = doc ?? current();
-  const hasLocal = Boolean(target?.gradient);
   if (state.panel) state.panel.setDisabled(locked);
-  localEl.disabled = locked || !hasLocal;
   document.getElementById("clear-crop").disabled = locked || !target?.crop;
-  document.getElementById("clear-gradient").disabled = locked || !hasLocal;
   const on = state.historyOn ?? { undo: false, redo: false };
   undoBtn.disabled = locked || !on.undo;
   redoBtn.disabled = locked || !on.redo;
   state.curveEditor?.setDisabled(locked);
   state.colorMixPanel?.setDisabled(locked);
   syncCropBar(target);
+  syncLocalPanel(target);
 }
+
+// ---- C07 局部选区：右栏列表、作用域控件与画布手势 ----
+
+/** typed JSON 的局部参数 → 线上补丁的普通数值表。 */
+function plainParams(params) {
+  const out = {};
+  for (const [key, value] of Object.entries(params ?? {})) {
+    out[key] = typeof value === "number" ? value : (value?.f32 ?? 0);
+  }
+  return out;
+}
+
+/** 一个完整选区补丁：按 ID 新建或整区替换，几何与参数一次带上。 */
+function regionPatch(region) {
+  return {
+    kind: "localRegion",
+    id: region.id,
+    enabled: region.enabled !== false,
+    geometry: region.geometry,
+    params: plainParams(region.params),
+  };
+}
+
+/** 选区变化＝新编辑上下文：作废在途手势与迟到回执，再让服务推进上下文。 */
+async function invalidateContext() {
+  if (!state.sourceId) return;
+  state.localDrag = null;
+  state.pendingPointer = null;
+  await cancelGesture().catch(() => {});
+  try {
+    const out = await invoke("prod_edit_context_bump");
+    state.editContext = out.context ?? state.editContext;
+    state.editGeneration = out.renderGeneration ?? state.editGeneration;
+  } catch {
+    // 没有会话或服务不可用时只影响失效判据的严格度，不阻断界面
+  }
+  state.draft = null;
+  syncControlsFrom(state.doc);
+}
+
+function selectRegion(id) {
+  if (state.selectedRegionId === id) return;
+  invalidateContext()
+    .then(() => {
+      state.selectedRegionId = id;
+      syncLocalPanel(current());
+      drawOverlay();
+      return requestPreview();
+    })
+    .catch((error) => fail(error?.message || String(error)));
+}
+
+/** 右栏：选区列表、当前区数值与三个局部参数；全部从候选文档回读。 */
+function syncLocalPanel(doc) {
+  const target = doc ?? current();
+  const regions = localRegions(target);
+  if (!regions.some((region) => region.id === state.selectedRegionId)) {
+    state.selectedRegionId = regions.length ? regions[0].id : null;
+  }
+  regionListEl.replaceChildren(
+    ...regions.map((region) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = regionLabel(region, regions.indexOf(region));
+      button.dataset.active = region.id === state.selectedRegionId ? "1" : "0";
+      button.dataset.enabled = region.enabled === false ? "0" : "1";
+      button.addEventListener("click", () => selectRegion(region.id));
+      return button;
+    }),
+  );
+  const region = selectedRegion(target);
+  const locked = state.compare || state.serviceFrozen;
+  const kind = region?.geometry?.kind;
+  const has = Boolean(region);
+  radialControlsEl.hidden = kind !== "radial";
+  brushControlsEl.hidden = state.localTool !== "brush" && kind !== "brush";
+  for (const btn of document.querySelectorAll("[data-local-tool]")) {
+    btn.dataset.active = btn.dataset.localTool === state.localTool ? "1" : "0";
+  }
+  if (kind === "radial") {
+    if (document.activeElement !== radialFeatherEl) {
+      radialFeatherEl.value = String(region.geometry.feather ?? 0.5);
+    }
+    radialFeatherOut.textContent = Number(region.geometry.feather ?? 0.5).toFixed(2);
+    radialFeatherEl.disabled = locked || !has;
+  }
+  regionToggleBtn.disabled = locked || !has;
+  regionDeleteBtn.disabled = locked || !has;
+  regionResetBtn.disabled = locked || !has;
+  regionToggleBtn.textContent = region?.enabled === false ? "启用" : "停用";
+  const hints = {
+    linear: "在画面上拖出一条渐变；已有线性选区时可拖动两端。",
+    radial: "从中心拖出椭圆；拖动轴端点改形状，羽化在下方。",
+    brush: "在画面上涂抹；勾选擦除可修边，一次松手是一笔。",
+  };
+  localHintEl.textContent = hints[state.localTool];
+  if (localParamControls) {
+    for (const control of localParamControls) {
+      const value = regionParam(region, control.spec.key);
+      if (document.activeElement !== control.input) control.input.value = String(value);
+      control.out.textContent = Number(value).toFixed(2);
+      control.input.disabled = locked || !has;
+    }
+  }
+  syncSliderVisuals();
+}
+
+let localParamControls = null;
+
+/** 三个局部参数控件由 Rust 规格生成一次，切换选区只回填数值。 */
+function buildLocalParams() {
+  if (!state.panelModel?.local || localParamControls) return;
+  localParamControls = state.panelModel.local.map((spec) => {
+    const row = document.createElement("div");
+    row.className = "param-row";
+    const name = document.createElement("span");
+    name.className = "param-name";
+    name.textContent = spec.label;
+    const input = document.createElement("input");
+    input.type = "range";
+    input.min = String(spec.min);
+    input.max = String(spec.max);
+    input.step = String(spec.step);
+    input.value = "0";
+    input.disabled = true;
+    const out = document.createElement("output");
+    out.textContent = "0.00";
+    row.append(name, input, out);
+    localParamsEl.append(row);
+    bindSlider(
+      input,
+      (value) => {
+        const region = selectedRegion();
+        if (!region) throw new Error("先选一个局部选区");
+        return { kind: "localParam", id: region.id, key: spec.key, value: Number(value) };
+      },
+      out,
+      (value) => Number(value).toFixed(2),
+    );
+    return { spec, input, out };
+  });
+}
+
+for (const btn of document.querySelectorAll("[data-local-tool]")) {
+  btn.addEventListener("click", () => {
+    if (state.localTool === btn.dataset.localTool) return;
+    state.localTool = btn.dataset.localTool;
+    invalidateContext()
+      .then(() => {
+        syncLocalPanel(current());
+        drawOverlay();
+        return requestPreview();
+      })
+      .catch((error) => fail(error?.message || String(error)));
+  });
+}
+
+regionToggleBtn.addEventListener("click", async () => {
+  const region = selectedRegion();
+  if (!region) return;
+  try {
+    await applyPatches(
+      [{ kind: "localEnabled", id: region.id, enabled: region.enabled === false }],
+      { commit: true },
+    );
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+regionDeleteBtn.addEventListener("click", async () => {
+  const region = selectedRegion();
+  if (!region) return;
+  try {
+    await applyPatches([{ kind: "localRemove", id: region.id }], { commit: true });
+    state.selectedRegionId = null;
+    syncLocalPanel(current());
+    drawOverlay();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+regionResetBtn.addEventListener("click", async () => {
+  const region = selectedRegion();
+  if (!region) return;
+  try {
+    await applyPatches(
+      ["exposure.ev", "tone.highlights", "tone.shadows"].map((key) => ({
+        kind: "localParam",
+        id: region.id,
+        key,
+        value: 0,
+      })),
+      { commit: true },
+    );
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+radialFeatherEl.addEventListener("input", () => {
+  radialFeatherOut.textContent = Number(radialFeatherEl.value).toFixed(2);
+});
+radialFeatherEl.addEventListener("change", async () => {
+  const region = selectedRegion();
+  if (!region || region.geometry?.kind !== "radial") return;
+  try {
+    await applyPatches(
+      [
+        regionPatch({
+          ...region,
+          geometry: { ...region.geometry, feather: Number(radialFeatherEl.value) },
+        }),
+      ],
+      { commit: true },
+    );
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+for (const [el, out] of [
+  [brushSizeEl, brushSizeOut],
+  [brushFeatherEl, brushFeatherOut],
+]) {
+  el.addEventListener("input", () => {
+    out.textContent = el === brushSizeEl ? el.value : Number(el.value).toFixed(2);
+  });
+}
+brushSizeEl.addEventListener("change", () => {
+  state.brush.radius = Math.max(1, Number(brushSizeEl.value));
+});
+brushFeatherEl.addEventListener("change", () => {
+  state.brush.feather = Math.max(0, Math.min(1, Number(brushFeatherEl.value)));
+});
+brushEraseEl.addEventListener("change", () => {
+  state.brush.erase = brushEraseEl.checked;
+});
 
 // 保存落库是后台线程的事，回执不会自己推给页面：不盯一下，角标会一直停在「保存中」，
 // 用户看到的状态与库里真实版本脱节（真 GUI 复跑发现，W02／W03 判据依赖这个角标）。
@@ -704,13 +984,18 @@ async function ensureGesture() {
 async function sendBatch(patches) {
   const gesture = await ensureGesture();
   const seq = ++state.patchSeq;
+  const contextAtSend = state.editContext;
   try {
     const out = await invoke("prod_gesture_apply_intent", {
       req: { token: { session: gesture.session, gesture: gesture.gesture }, intent: gesture.intent, seq, patches },
     });
     // 迟到回执守卫（review P2）：手势已被取消或提交作废后，这份回执不得回填草稿，
     // 也不得用旧草稿回显控件；下一个有效手势重新开始。
-    if (state.gesture !== gesture || gesture.cancelled) return out;
+    // 迟到回执守卫（review P1）：手势被取消、提交作废，或发送后编辑上下文已推进
+    // （切图／切工具／切选区／取景变化），这份回执不得回填草稿或回显控件。
+    if (state.gesture !== gesture || gesture.cancelled || contextAtSend !== state.editContext) {
+      return out;
+    }
     state.draft = out.draft;
     state.editGeneration = out.renderGeneration ?? state.editGeneration;
     syncControlsFrom(state.draft);
@@ -798,6 +1083,7 @@ async function refreshStatus() {
     setServiceFrozen(st.freeze);
     state.revision = st.revision ?? state.revision;
     state.editGeneration = st.renderGeneration ?? state.editGeneration;
+    state.editContext = st.editContext ?? state.editContext;
   } catch (error) {
     // 状态查询失败不改画面
     void error;
@@ -851,24 +1137,27 @@ function drawOverlay() {
     octx.stroke();
     octx.setLineDash([]);
   }
-  if (doc.gradient) {
-    const g = doc.gradient;
+  if (state.tool === "gradient") drawRegionOverlay(doc);
+}
+
+/** 只画**当前选中**的局部选区：定位靠它，成片与导出都不含这些标记。 */
+function drawRegionOverlay(doc) {
+  const m = state.mapping;
+  const region = selectedRegion(doc);
+  if (!m || !region || state.compare) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  const kind = region.geometry?.kind;
+  octx.lineWidth = 2;
+  if (kind === "linear") {
+    const g = region.geometry;
     const start = composedToDevice(m, overlayPoint(g.start));
     const end = composedToDevice(m, overlayPoint(g.end));
     octx.strokeStyle = "#4ea8f2";
-    octx.lineWidth = 2;
     octx.beginPath();
     octx.moveTo(start.x, start.y);
     octx.lineTo(end.x, end.y);
     octx.stroke();
-    for (const p of [start, end]) {
-      octx.fillStyle = "#ffffff";
-      octx.beginPath();
-      octx.arc(p.x, p.y, 7, 0, Math.PI * 2);
-      octx.fill();
-      octx.strokeStyle = "#4ea8f2";
-      octx.stroke();
-    }
+    for (const p of [start, end]) drawHandle(p);
     // 中点标出权重 0.5 的位置，便于肉眼核对方向没有反
     const mid = composedToDevice(m, overlayPoint({
       x: (g.start.x + g.end.x) / 2,
@@ -878,7 +1167,69 @@ function drawOverlay() {
     octx.beginPath();
     octx.arc(mid.x, mid.y, 4, 0, Math.PI * 2);
     octx.fill();
+  } else if (kind === "radial") {
+    const g = region.geometry;
+    octx.strokeStyle = "#4ea8f2";
+    drawEllipse(g.center, g.radius_x, g.radius_y, false);
+    if (g.feather > 0) {
+      // 内圈是权重 1 的实心范围：虚线示意羽化从哪里开始衰减
+      octx.setLineDash([4, 4]);
+      drawEllipse(g.center, g.radius_x * (1 - g.feather), g.radius_y * (1 - g.feather), false);
+      octx.setLineDash([]);
+    }
+    for (const handle of radialHandles(region)) drawHandle(composedToDevice(m, overlayPoint(handle)));
+  } else if (kind === "brush") {
+    octx.lineCap = "round";
+    octx.lineJoin = "round";
+    for (const stroke of region.geometry.strokes ?? []) {
+      octx.strokeStyle = stroke.erase ? "rgba(179,38,30,0.7)" : "rgba(78,168,242,0.7)";
+      octx.lineWidth = Math.max(1.5, stroke.radius * 2 * scale);
+      for (const path of stroke.paths) {
+        if (!path.length) continue;
+        octx.beginPath();
+        path.forEach((point, index) => {
+          const p = composedToDevice(m, overlayPoint(point));
+          if (index === 0) octx.moveTo(p.x, p.y);
+          else octx.lineTo(p.x, p.y);
+        });
+        // 单点子路径是圆：给线段一个可渲染的最小长度
+        if (path.length === 1) {
+          const p = composedToDevice(m, overlayPoint(path[0]));
+          octx.lineTo(p.x + 0.01, p.y);
+        }
+        octx.stroke();
+      }
+    }
   }
+}
+
+function drawEllipse(center, radiusX, radiusY) {
+  let first = true;
+  octx.beginPath();
+  for (let i = 0; i <= 72; i++) {
+    const t = (i / 72) * Math.PI * 2;
+    const p = composedToDevice(state.mapping, overlayPoint({
+      x: center.x + Math.cos(t) * radiusX,
+      y: center.y + Math.sin(t) * radiusY,
+    }));
+    if (first) {
+      octx.moveTo(p.x, p.y);
+      first = false;
+    } else {
+      octx.lineTo(p.x, p.y);
+    }
+  }
+  octx.stroke();
+}
+
+function drawHandle(devicePoint) {
+  octx.fillStyle = "#ffffff";
+  octx.beginPath();
+  octx.arc(devicePoint.x, devicePoint.y, 7, 0, Math.PI * 2);
+  octx.fill();
+  octx.strokeStyle = "#4ea8f2";
+  octx.lineWidth = 2;
+  octx.stroke();
 }
 
 /** 源坐标 → 当前画面网格坐标：旋转、裁框原点一次性由构图回执扣掉。 */
@@ -914,6 +1265,185 @@ function nearHandle(event, point) {
 
 canvas.style.touchAction = "none";
 
+// ---- 局部画布手势：线性／径向／画笔；候选节流替换，松手整笔确认 ----
+
+function newLocalRegionId() {
+  const id = allocateRegionId(localRegions(current()), state.nextRegionId);
+  state.nextRegionId = id;
+  return id;
+}
+
+function linearDown(event, point, region) {
+  if (region?.geometry?.kind === "linear") {
+    const g = region.geometry;
+    if (nearHandle(event, g.end)) return { mode: "linearEnd", regionId: region.id, which: "end" };
+    if (nearHandle(event, g.start)) return { mode: "linearEnd", regionId: region.id, which: "start" };
+  }
+  if (!insideSource(point, state.size)) {
+    status("开始局部手势要先落在图像内");
+    return null;
+  }
+  return { mode: "linearNew", start: point, end: point };
+}
+
+function radialDown(event, point, region) {
+  if (region?.geometry?.kind === "radial") {
+    for (const handle of radialHandles(region)) {
+      if (!nearHandle(event, handle)) continue;
+      if (handle.which === "center") {
+        return { mode: "radialMove", regionId: region.id, grab: point, center: { ...region.geometry.center } };
+      }
+      return { mode: "radialAxis", regionId: region.id, which: handle.which };
+    }
+  }
+  if (!insideSource(point, state.size)) {
+    status("开始局部手势要先落在图像内");
+    return null;
+  }
+  return {
+    mode: "radialNew",
+    center: clampSourcePoint(point, state.size),
+    feather: region?.geometry?.feather ?? 0.5,
+  };
+}
+
+function brushDown(event, point, region) {
+  if (!insideSource(point, state.size)) {
+    status("开始局部手势要先落在图像内");
+    return null;
+  }
+  const drag = {
+    mode: "brush",
+    base: [],
+    params: {},
+    enabled: true,
+    stroke: {
+      erase: false,
+      radius: state.brush.radius,
+      feather: state.brush.feather,
+      paths: [[clampSourcePoint(point, state.size)]],
+    },
+    outside: false,
+    sent: false,
+  };
+  if (region?.geometry?.kind === "brush") {
+    drag.regionId = region.id;
+    drag.base = region.geometry.strokes ?? [];
+    drag.params = region.params ?? {};
+    drag.enabled = region.enabled !== false;
+    // 首笔必须是加画：没有加画笔画时勾了擦除也先画一笔
+    drag.stroke.erase = state.brush.erase && drag.base.some((stroke) => !stroke.erase);
+  } else {
+    drag.regionId = newLocalRegionId();
+    state.selectedRegionId = drag.regionId;
+    drag.stroke.erase = false;
+  }
+  return drag;
+}
+
+function brushPatch(drag) {
+  return regionPatch({
+    id: drag.regionId,
+    enabled: drag.enabled,
+    geometry: { kind: "brush", strokes: [...drag.base, drag.stroke] },
+    params: drag.params,
+  });
+}
+
+function lastPathPoint(paths) {
+  const path = paths.at(-1);
+  return path?.at(-1) ?? null;
+}
+
+async function localMove(event, drag) {
+  const raw = pointerSource(event);
+  if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y)) {
+    fail("局部换算失败：画面映射未就绪");
+    return;
+  }
+  const point = clampSourcePoint(raw, state.size);
+  if (drag.mode === "linearNew") {
+    drag.end = point;
+    if (!gradientUsable(drag.start, drag.end, state.size)) return;
+    drag.regionId = newLocalRegionId();
+    state.selectedRegionId = drag.regionId;
+    drag.mode = "linearEnd";
+    drag.which = "end";
+    drag.sent = true;
+    await applyPatches([
+      regionPatch({ id: drag.regionId, enabled: true, geometry: { kind: "linear", start: drag.start, end: drag.end }, params: {} }),
+    ]);
+    return;
+  }
+  if (drag.mode === "linearEnd") {
+    const region = localRegions(current()).find((r) => r.id === drag.regionId);
+    if (!region || region.geometry?.kind !== "linear") return;
+    const g = region.geometry;
+    const start = drag.which === "start" ? point : g.start;
+    const end = drag.which === "end" ? point : g.end;
+    if (!gradientUsable(start, end, state.size)) return;
+    drag.sent = true;
+    await applyPatches([regionPatch({ ...region, geometry: { kind: "linear", start, end } })]);
+    return;
+  }
+  if (drag.mode === "radialNew") {
+    const geometry = radialFromDrag(drag.center, point, state.size, drag.feather);
+    if (geometry.radius_x <= 1 && geometry.radius_y <= 1) return;
+    if (!drag.regionId) {
+      drag.regionId = newLocalRegionId();
+      state.selectedRegionId = drag.regionId;
+    }
+    drag.sent = true;
+    await applyPatches([regionPatch({ id: drag.regionId, enabled: true, geometry, params: {} })]);
+    return;
+  }
+  if (drag.mode === "radialAxis") {
+    const region = localRegions(current()).find((r) => r.id === drag.regionId);
+    if (!region || region.geometry?.kind !== "radial") return;
+    const g = region.geometry;
+    const geometry =
+      drag.which.startsWith("x")
+        ? { ...g, radius_x: Math.max(1, Math.min(state.size.width, Math.abs(point.x - g.center.x))) }
+        : { ...g, radius_y: Math.max(1, Math.min(state.size.height, Math.abs(point.y - g.center.y))) };
+    drag.sent = true;
+    await applyPatches([regionPatch({ ...region, geometry })]);
+    return;
+  }
+  if (drag.mode === "radialMove") {
+    const region = localRegions(current()).find((r) => r.id === drag.regionId);
+    if (!region || region.geometry?.kind !== "radial") return;
+    const g = region.geometry;
+    const center = clampSourcePoint(
+      { x: drag.center.x + (raw.x - drag.grab.x), y: drag.center.y + (raw.y - drag.grab.y) },
+      state.size,
+    );
+    drag.sent = true;
+    await applyPatches([regionPatch({ ...region, geometry: { ...g, center } })]);
+    return;
+  }
+  if (drag.mode === "brush") {
+    if (!insideSource(raw, state.size)) {
+      // 出图的笔迹不入档：进入时另起子路径，避免沿边连线
+      drag.outside = true;
+      return;
+    }
+    if (drag.outside) {
+      drag.stroke.paths.push([point]);
+      drag.outside = false;
+    } else {
+      const last = lastPathPoint(drag.stroke.paths);
+      if (last && Math.hypot(point.x - last.x, point.y - last.y) < 0.5) return;
+      if (strokePointCount(drag.stroke) >= MAX_STROKE_POINTS) {
+        status("笔画已达 512 点上限：松手确认后再画下一笔");
+        return;
+      }
+      drag.stroke.paths.at(-1).push(point);
+    }
+    drag.sent = true;
+    await applyPatches([brushPatch(drag)]);
+  }
+}
+
 canvas.addEventListener("pointerdown", async (event) => {
   if (!state.sourceId || state.compare) return;
   const doc = current();
@@ -933,17 +1463,23 @@ canvas.addEventListener("pointerdown", async (event) => {
       state.pendingPointer = { kind: "crop", start, end: start };
       await ensureGesture();
     } else if (state.tool === "gradient") {
-      const g = doc.gradient;
       canvas.setPointerCapture(event.pointerId);
-      if (g && nearHandle(event, g.end)) {
-        state.pendingPointer = { kind: "gradient", which: "end", fixed: g.start, moved: g.end };
-      } else if (g && nearHandle(event, g.start)) {
-        state.pendingPointer = { kind: "gradient", which: "start", fixed: g.end, moved: g.start };
-      } else {
-        const start = pointerSource(event);
-        state.pendingPointer = { kind: "gradientNew", start, end: start };
-      }
+      const point = pointerSource(event);
+      const region = selectedRegion(doc);
+      const drag =
+        state.localTool === "brush"
+          ? brushDown(event, point, region)
+          : state.localTool === "radial"
+            ? radialDown(event, point, region)
+            : linearDown(event, point, region);
+      if (!drag) return;
+      state.pendingPointer = drag;
       await ensureGesture();
+      // 点按即成一笔：画笔先发首个点的候选，松手时整笔确认
+      if (drag.mode === "brush") {
+        drag.sent = true;
+        await applyPatches([brushPatch(drag)]);
+      }
     }
   } catch (error) {
     fail(error?.message || String(error));
@@ -959,7 +1495,7 @@ canvas.addEventListener("pointermove", async (event) => {
   if (!state.pendingPointer) return;
   const drag = state.pendingPointer;
   const doc = current();
-  // 裁框拖拽用 G 坐标；渐变用源坐标（端点永远存 S）
+  // 裁框拖拽用 G 坐标；局部手势用源坐标（几何永远存 S）
   const point = drag.kind === "crop" ? pointerPoint(event) : pointerSource(event);
   try {
     if (drag.kind === "crop") {
@@ -972,38 +1508,8 @@ canvas.addEventListener("pointermove", async (event) => {
       const rect = cropWithAspect(drag.start, drag.end, grid, ratio, 8);
       if (!rect) return;
       await applyPatches([{ kind: "crop", ...rect }]);
-    } else if (drag.kind === "gradientNew") {
-      drag.end = point;
-      // 端点被丢弃是用户"拖了没反应"的唯一静默路径：分清映射没就绪与真的拖出画面。
-      if (![drag.start.x, drag.start.y, drag.end.x, drag.end.y].every(Number.isFinite)) {
-        fail("渐变换算失败：画面映射未就绪");
-        return;
-      }
-      if (!gradientUsable(drag.start, drag.end, state.size)) {
-        status("渐变端点超出画面：两端都要落在可见画面内");
-        return;
-      }
-      await applyPatches([
-        {
-          kind: "gradient",
-          start: drag.start,
-          end: drag.end,
-          exposure: doc.gradient?.exposureEv ?? doc.gradient?.exposure_ev ?? 1,
-        },
-      ]);
-    } else {
-      const fixed = drag.fixed;
-      if (!gradientUsable(drag.which === "start" ? point : fixed, drag.which === "start" ? fixed : point, state.size)) {
-        return;
-      }
-      await applyPatches([
-        {
-          kind: "gradient",
-          start: drag.which === "start" ? point : fixed,
-          end: drag.which === "start" ? fixed : point,
-          exposure: doc.gradient?.exposureEv ?? doc.gradient?.exposure_ev ?? 0,
-        },
-      ]);
+    } else if (drag.mode) {
+      await localMove(event, drag);
     }
   } catch (error) {
     fail(error?.message || String(error));
@@ -1011,8 +1517,13 @@ canvas.addEventListener("pointermove", async (event) => {
 });
 
 async function endPointerDrag() {
-  if (!state.pendingPointer) return;
+  const drag = state.pendingPointer;
   state.pendingPointer = null;
+  if (drag?.mode && !drag.sent) {
+    // 拖成退化形状（太短的线／零半径椭圆）或一笔没画成：整笔作废，不留草稿
+    await cancelGesture();
+    return;
+  }
   // 松手＝冲刷最新完整候选后至多确认一次（review P1）：不直接 commit，
   // 补丁或预览在途时 finish() 会把确认意图排到冲刷之后（见 patch_queue.js）。
   await finishGesture();
@@ -1040,14 +1551,14 @@ canvas.addEventListener("pointerup", async () => {
   await endPointerDrag();
 });
 canvas.addEventListener("pointercancel", async () => {
-  // 未完成的手势整笔作废，不留在另一张图上；画了一半的拉水平线也一并丢掉
+  // 捕获丢失＝未完成的手势整笔作废并推进上下文，迟到回执不再呈现
   const had = state.pendingPointer;
   state.pendingPointer = null;
   if (state.levelLine) {
     state.levelLine = null;
     drawOverlay();
   }
-  if (had) await cancelGesture();
+  if (had) await invalidateContext();
 });
 
 // 设计 §1 的 Esc 入口：画布与滑杆的未完成手势都整笔丢弃，回到已确认显示。
@@ -1056,7 +1567,7 @@ window.addEventListener("keydown", async (event) => {
   if (event.key !== "Escape" || (!state.gesture && !state.gesturePending)) return;
   event.preventDefault();
   state.pendingPointer = null;
-  await cancelGesture();
+  await invalidateContext();
 });
 
 canvas.addEventListener("wheel", async (event) => {
@@ -1111,16 +1622,6 @@ function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
   el.addEventListener("blur", () => { settle(gesture.elementBlur()); });
   window.addEventListener("blur", () => { settle(gesture.windowBlur()); });
 }
-
-bindSlider(localEl, (v) => {
-  const g = current().gradient;
-  return {
-    kind: "gradient",
-    start: g?.start,
-    end: g?.end,
-    exposure: v,
-  };
-}, document.getElementById("local-out"));
 
 /** 右栏完全由 Rust 规格生成；没有会话就保持隐藏。 */
 /**
@@ -1234,6 +1735,7 @@ async function refreshPanel() {
     });
     // 挂载点固定：全图滑块与圆盘进 adjust-slot，曲线与颜色混合在各自的折叠组里
     // （D2：初次默认收起；折起的控件不接收焦点）。重新开图只替换内容，不重建折叠结构。
+    buildLocalParams();
     adjustSlot.replaceChildren(state.panel.root);
     curveSlot.replaceChildren(state.curveEditor.root);
     mixSlot.replaceChildren(state.colorMixPanel.root);
@@ -1399,18 +1901,10 @@ document.getElementById("clear-crop").addEventListener("click", async () => {
   }
 });
 
-document.getElementById("clear-gradient").addEventListener("click", async () => {
-  try {
-    await applyPatches([{ kind: "gradient", clear: true }], { commit: true });
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-});
-
 document.getElementById("compare").addEventListener("click", async () => {
   try {
     if (!state.compare) {
-      await cancelGesture();
+      await invalidateContext();
       patchQueue.discard();
       exitLevelMode();
       // 对比切换会推进服务侧渲染代次；不回填的话首帧必被帧闸判成 stale_edit。
@@ -1441,11 +1935,11 @@ document.getElementById("compare").addEventListener("click", async () => {
 
 // 工具页签：调整 / 裁剪 / 局部。切到工具态换右栏容器内容，不改编辑语义（D3）。
 for (const btn of document.querySelectorAll("[data-tool-tab]")) {
-  btn.addEventListener("click", () => setTool(btn.dataset.toolTab));
+  btn.addEventListener("click", () => setTool(btn.dataset.toolTab).catch((error) => fail(error?.message || String(error))));
 }
-toolBackBtn.addEventListener("click", () => setTool("view"));
+toolBackBtn.addEventListener("click", () => setTool("view").catch((error) => fail(error?.message || String(error))));
 for (const btn of document.querySelectorAll("[data-view-tab]")) {
-  btn.addEventListener("click", () => setView(btn.dataset.viewTab));
+  btn.addEventListener("click", () => setView(btn.dataset.viewTab).catch((error) => fail(error?.message || String(error))));
 }
 
 /** 转 90° 时比例锁在同一工具内交换横竖（设计 §D1），不留一个横着的 16:9 去套竖图。 */
@@ -1689,7 +2183,6 @@ async function openPath(path) {
     state.serviceFrozen = false;
     state.historyOn = { undo: false, redo: false };
     syncCompareButton();
-    localEl.disabled = false;
     // 换图是新的编辑上下文：回到调整态。否则上一张图的裁剪工具视图
     // （源图外棋盘格示意）会残留到新图上，看起来像「画面没换」。
     if (state.tool !== "view") {
@@ -1704,12 +2197,17 @@ async function openPath(path) {
       localControlsEl.hidden = true;
       exitLevelMode();
     }
-    state.doc = info.document ?? { global: {}, crop: null, gradient: null };
+    state.doc = info.document ?? { global: {}, crop: null, local_regions: [] };
+    state.selectedRegionId = null;
+    state.nextRegionId = allocateRegionId(localRegions(state.doc), 0);
+    state.localDrag = null;
+    state.editContext = 0;
     state.revision = info.revision ?? 0;
     state.imagingId = info.snapshot?.imagingId ?? null;
     state.editGeneration = info.renderGeneration ?? 0;
     state.sourceLabel = `${info.sourceKind} ${info.width}×${info.height}`;
     await refreshPanel();
+    buildLocalParams();
     syncControlsFrom(state.doc);
     setBlank(false);
     showFileName(path);

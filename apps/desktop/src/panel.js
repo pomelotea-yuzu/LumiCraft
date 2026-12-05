@@ -33,7 +33,16 @@ export function panelModel(spec) {
       positive: String(disc.y.positive ?? ""),
     },
   }));
-  return { sourceKind: String(spec.sourceKind ?? "unknown"), groups, discs };
+  // 局部作用域（C07）：三项白名单按同一份规格透传，前端不另抄值域。
+  const local = (spec.local ?? []).map((item) => ({
+    key: String(item.key),
+    label: String(item.label ?? ""),
+    min: Number(item.min),
+    max: Number(item.max),
+    step: Number(item.step),
+    unit: item.unit === "ev" ? "ev" : "offset",
+  }));
+  return { sourceKind: String(spec.sourceKind ?? "unknown"), groups, discs, local };
 }
 
 export function itemOf(model, key) {

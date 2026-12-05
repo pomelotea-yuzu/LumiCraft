@@ -10,9 +10,7 @@ use std::time::Duration;
 #[path = "support/ramp.rs"]
 mod ramp;
 
-use lumicraft_core::{
-    CropRect, GradientEnd, LinearGradient, ParamValue, PixelRegion, RenderTarget,
-};
+use lumicraft_core::{CropRect, GradientEnd, ParamValue, PixelRegion, RenderTarget};
 use lumicraft_service::archive::Archive;
 use lumicraft_service::{
     CommitOutcome, EditorService, ExportSpec, ExportStart, LedgerError, Observation, OutputFormat,
@@ -51,14 +49,6 @@ fn crop() -> CropRect {
     }
 }
 
-fn gradient() -> LinearGradient {
-    LinearGradient {
-        start: GradientEnd { x: 0.0, y: 0.0 },
-        end: GradientEnd { x: 40.0, y: 0.0 },
-        exposure_ev: 1.0,
-    }
-}
-
 fn open_edited(dir: &Path) -> (EditorService, PathBuf) {
     let shot = dir.join("ramp.png");
     std::fs::write(&shot, ramp::ramp_png(40, 24, 255)).unwrap();
@@ -74,7 +64,12 @@ fn open_edited(dir: &Path) -> (EditorService, PathBuf) {
             gesture,
             &[
                 lumicraft_service::EditPatch::Crop(Some(crop())),
-                lumicraft_service::EditPatch::Gradient(Some(gradient())),
+                lumicraft_service::EditPatch::LocalRegion(lumicraft_core::LocalRegion::linear(
+                    1,
+                    GradientEnd { x: 0.0, y: 0.0 },
+                    GradientEnd { x: 40.0, y: 0.0 },
+                    1.0,
+                )),
             ],
         )
         .unwrap();

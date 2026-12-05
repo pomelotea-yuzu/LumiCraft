@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lumicraft_core::{ParamValue, PixelRegion, RenderPlan, RenderTarget};
+use lumicraft_core::{LocalRegion, ParamValue, PixelRegion, RenderPlan, RenderTarget};
 use lumicraft_service::{
     CropRect, EditPatch, EditorService, ExportSpec, ExportStart, GradientEnd, LinearGradient,
     OutputFormat, PreviewDecision, PreviewEvent, ViewportSignature,
@@ -132,7 +132,14 @@ fn apply_state(
         })
         .collect();
     patches.push(EditPatch::Crop(crop));
-    patches.push(EditPatch::Gradient(gradient));
+    if let Some(gradient) = gradient {
+        patches.push(EditPatch::LocalRegion(LocalRegion::linear(
+            1,
+            gradient.start,
+            gradient.end,
+            gradient.exposure_ev,
+        )));
+    }
     let gesture = service.begin_gesture().expect("登记手势");
     service
         .draft_apply(gesture, &patches)
@@ -383,17 +390,18 @@ fn run_alpha_parity(record: &mut serde_json::Map<String, serde_json::Value>) {
     service
         .draft_apply(
             gesture,
-            &[EditPatch::Gradient(Some(LinearGradient {
-                start: GradientEnd {
+            &[EditPatch::LocalRegion(LocalRegion::linear(
+                1,
+                GradientEnd {
                     x: ew as f32 * 0.1,
                     y: eh as f32 * 0.1,
                 },
-                end: GradientEnd {
+                GradientEnd {
                     x: ew as f32 * 0.9,
                     y: eh as f32 * 0.9,
                 },
-                exposure_ev: -0.5,
-            }))],
+                -0.5,
+            ))],
         )
         .expect("局部应被接纳");
     service.draft_commit(gesture).expect("确认局部");

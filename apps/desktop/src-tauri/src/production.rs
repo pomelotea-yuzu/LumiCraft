@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lumicraft_core::{
-    CropRect, EditDocument, GradientEnd, LinearGradient, ParamValue, PixelRegion, RenderTarget,
-    SourceKind,
+    BrushStroke, CropRect, EditDocument, GradientEnd, LocalRegion, ParamSet, ParamValue,
+    PixelRegion, RegionGeometry, RenderTarget, SourceKind, spec_for_str,
 };
 use lumicraft_service::{
     ArchiveNote, CancelOutcome, CommitOutcome, EditPatch, EditorService, ExportSpec, ExportStart,
@@ -232,6 +232,21 @@ fn panel_specs(source: SourceKind) -> serde_json::Value {
             })
         })
         .collect();
+    // 局部作用域只开放三项；前端按实际作用域取控件规格，不另抄一份值域。
+    let local: Vec<serde_json::Value> = lumicraft_core::LOCAL_PARAM_KEYS
+        .iter()
+        .map(|key| {
+            let spec = lumicraft_core::spec_for_str(key).expect("局部 key 已注册");
+            json!({
+                "key": key,
+                "label": label_of(key),
+                "min": spec.min,
+                "max": spec.max,
+                "step": spec.step,
+                "unit": "offset",
+            })
+        })
+        .collect();
     json!({
         "sourceKind": match source {
             SourceKind::Ordinary => "ordinary",
@@ -239,6 +254,7 @@ fn panel_specs(source: SourceKind) -> serde_json::Value {
         },
         "groups": groups,
         "discs": discs,
+        "local": local,
     })
 }
 
@@ -340,12 +356,6 @@ pub struct PatchReq {
     /// true ⇒ 清除该项（裁剪回到全图、渐变删除）
     #[serde(default)]
     pub clear: Option<bool>,
-    #[serde(default)]
-    pub start: Option<WirePoint>,
-    #[serde(default)]
-    pub end: Option<WirePoint>,
-    #[serde(default)]
-    pub exposure: Option<f32>,
     /// `kind = "framing"`：四分之一转与细转（C06 T08）。
     #[serde(default)]
     pub quarter_turns: Option<u8>,
@@ -363,6 +373,122 @@ pub struct PatchReq {
     /// `kind = "mix"`：该色域三轴；缺省或 `null` 表示重置该色域。
     #[serde(default)]
     pub adjust: Option<BandAdjustWire>,
+    /// `kind = "local*"`：选区 ID。
+    #[serde(default)]
+    pub id: Option<u32>,
+    /// `kind = "localEnabled"`：目标开关状态。
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// `kind = "localRegion"`：完整几何。
+    #[serde(default)]
+    pub geometry: Option<RegionGeometryWire>,
+    /// `kind = "localRegion"`：局部参数（key → f32），只允许白名单内的 key。
+    #[serde(default)]
+    pub params: Option<std::collections::BTreeMap<String, f32>>,
+}
+
+/// 选区几何的线上形态：`kind` 决定读哪些字段。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RegionGeometryWire {
+    Linear {
+        start: WirePoint,
+        end: WirePoint,
+    },
+    Radial {
+        center: WirePoint,
+        radius_x: f32,
+        radius_y: f32,
+        feather: f32,
+    },
+    Brush {
+        strokes: Vec<BrushStrokeWire>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrushStrokeWire {
+    pub erase: bool,
+    pub radius: f32,
+    pub feather: f32,
+    pub paths: Vec<Vec<WirePoint>>,
+}
+
+impl RegionGeometryWire {
+    fn into_core(self) -> RegionGeometry {
+        match self {
+            Self::Linear { start, end } => RegionGeometry::Linear {
+                start: GradientEnd {
+                    x: start.x,
+                    y: start.y,
+                },
+                end: GradientEnd { x: end.x, y: end.y },
+            },
+            Self::Radial {
+                center,
+                radius_x,
+                radius_y,
+                feather,
+            } => RegionGeometry::Radial {
+                center: GradientEnd {
+                    x: center.x,
+                    y: center.y,
+                },
+                radius_x,
+                radius_y,
+                feather,
+            },
+            Self::Brush { strokes } => RegionGeometry::Brush {
+                strokes: strokes
+                    .into_iter()
+                    .map(|stroke| BrushStroke {
+                        erase: stroke.erase,
+                        radius: stroke.radius,
+                        feather: stroke.feather,
+                        paths: stroke
+                            .paths
+                            .into_iter()
+                            .map(|path| {
+                                path.into_iter()
+                                    .map(|point| GradientEnd {
+                                        x: point.x,
+                                        y: point.y,
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            },
+        }
+    }
+}
+
+fn local_region_wire(
+    id: u32,
+    enabled: bool,
+    geometry: RegionGeometryWire,
+    params: Option<std::collections::BTreeMap<String, f32>>,
+) -> Result<LocalRegion, &'static str> {
+    let mut set = ParamSet::new();
+    for (key, value) in params.unwrap_or_default() {
+        if !value.is_finite() {
+            return Err("non_finite_param");
+        }
+        let spec = spec_for_str(&key).ok_or("unknown_local_key")?;
+        if !lumicraft_core::LOCAL_PARAM_KEYS.contains(&key.as_str()) {
+            return Err("local_param_not_allowed");
+        }
+        set.insert(&spec.key, ParamValue::F32(value), SourceKind::Ordinary)
+            .map_err(|_| "invalid_local_param")?;
+    }
+    Ok(LocalRegion {
+        id,
+        enabled,
+        geometry: geometry.into_core(),
+        params: set,
+    })
 }
 
 /// 一条点曲线的线上形态：控制点按 x 递增，刻度 0…4096。
@@ -391,7 +517,7 @@ impl BandAdjustWire {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WirePoint {
     pub x: f32,
@@ -531,23 +657,37 @@ fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                 angle_tenths,
             })
         }
-        "gradient" => {
-            if clear {
-                EditPatch::Gradient(None)
-            } else {
-                let (Some(start), Some(end), Some(exposure)) = (req.start, req.end, req.exposure)
-                else {
-                    return Err("gradient patch needs two endpoints and exposure");
-                };
-                EditPatch::Gradient(Some(LinearGradient {
-                    start: GradientEnd {
-                        x: start.x,
-                        y: start.y,
-                    },
-                    end: GradientEnd { x: end.x, y: end.y },
-                    exposure_ev: exposure,
-                }))
+        "localRegion" => {
+            let id = req.id.ok_or("localRegion patch needs id")?;
+            let geometry = req.geometry.ok_or("localRegion patch needs geometry")?;
+            EditPatch::LocalRegion(local_region_wire(
+                id,
+                req.enabled.unwrap_or(true),
+                geometry,
+                req.params,
+            )?)
+        }
+        "localParam" => {
+            let id = req.id.ok_or("localParam patch needs id")?;
+            let key = req.key.ok_or("localParam patch needs key")?;
+            let value = req.value.ok_or("localParam patch needs value")?;
+            if !value.is_finite() {
+                return Err("non_finite_param");
             }
+            EditPatch::LocalParam {
+                id,
+                key,
+                value: ParamValue::F32(value),
+            }
+        }
+        "localEnabled" => {
+            let id = req.id.ok_or("localEnabled patch needs id")?;
+            let enabled = req.enabled.ok_or("localEnabled patch needs enabled")?;
+            EditPatch::LocalEnabled { id, enabled }
+        }
+        "localRemove" => {
+            let id = req.id.ok_or("localRemove patch needs id")?;
+            EditPatch::LocalRemove { id }
         }
         _ => return Err("unknown_patch_kind"),
     })
@@ -1290,6 +1430,21 @@ pub fn prod_redo(state: State<'_, ProdState>) -> Result<serde_json::Value, Strin
 }
 
 /// 保存状态与历史深度（UI 的「未保存／保存中／已保存／保存失败」角标）。
+/// 推进编辑上下文：切图、切工具／选区、取景或构图变化、Esc、捕获丢失与切「前」时调用。
+///
+/// 服务在同一状态锁内取消未确认草稿；此前已确认的修订不回滚，之后到达的旧确认被拒。
+#[tauri::command]
+pub fn prod_edit_context_bump(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let context = state
+        .service
+        .invalidate_edit_context()
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "context": context,
+        "renderGeneration": state.service.render_generation(),
+    }))
+}
+
 #[tauri::command]
 pub fn prod_edit_status(state: State<'_, ProdState>) -> serde_json::Value {
     json!({
@@ -1299,6 +1454,7 @@ pub fn prod_edit_status(state: State<'_, ProdState>) -> serde_json::Value {
         "archive": note_json(&state.service.archive_note()),
         "dirty": state.service.has_unsaved_edits(),
         "renderGeneration": state.service.render_generation(),
+        "editContext": state.service.edit_context(),
         "freeze": freeze_json(&state.service),
     })
 }
@@ -1480,6 +1636,7 @@ pub fn prod_compare_enter(state: State<'_, ProdState>) -> Result<serde_json::Val
     Ok(json!({
         "document": document_json(&frozen),
         "renderGeneration": state.service.render_generation(),
+        "editContext": state.service.edit_context(),
         "freeze": freeze_json(&state.service),
     }))
 }

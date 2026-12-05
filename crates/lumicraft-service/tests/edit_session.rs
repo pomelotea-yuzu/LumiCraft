@@ -90,7 +90,7 @@ fn data(dir: &Path) -> PathBuf {
 
 /// 补丁别名：让测试读起来像用户动作。
 mod patches {
-    use lumicraft_core::{CropRect, GradientEnd, LinearGradient};
+    use lumicraft_core::{CropRect, GradientEnd, LocalRegion};
     use lumicraft_service::EditPatch;
 
     pub fn crop(x: u32, y: u32, width: u32, height: u32) -> EditPatch {
@@ -103,11 +103,12 @@ mod patches {
     }
 
     pub fn gradient() -> EditPatch {
-        EditPatch::Gradient(Some(LinearGradient {
-            start: GradientEnd { x: 0.0, y: 0.0 },
-            end: GradientEnd { x: 8.0, y: 0.0 },
-            exposure_ev: -1.0,
-        }))
+        EditPatch::LocalRegion(LocalRegion::linear(
+            1,
+            GradientEnd { x: 0.0, y: 0.0 },
+            GradientEnd { x: 8.0, y: 0.0 },
+            -1.0,
+        ))
     }
 }
 
@@ -263,7 +264,7 @@ fn open_edit_save_reopen_restores_the_saved_revision() {
             height: 4
         })
     );
-    assert!(doc.gradient.is_some());
+    assert_ne!(doc.local_regions, Vec::new());
     let _ = service.flush_saves(Duration::from_secs(5));
     service.close_archive().unwrap();
     drop(service);
@@ -835,7 +836,7 @@ fn insert_legacy_row(
 
 fn previous_image_versions(ordinary: bool) -> lumicraft_core::ImageVersions {
     lumicraft_core::ImageVersions {
-        engine: lumicraft_core::PREVIOUS_ENGINE_VERSION.into(),
+        engine: lumicraft_core::C05_ENGINE_VERSION.into(),
         source_interpretation: lumicraft_io::SOURCE_INTERPRETATION_VERSION.into(),
         raw_mapping: if ordinary { None } else { Some("1".into()) },
         codec_policy: lumicraft_io::CODEC_POLICY_VERSION.into(),
@@ -910,13 +911,13 @@ fn legacy_archive_opens_without_write_and_migrates_on_next_commit() {
 
     let migrated = read_row(&db, &binding.sha256);
     assert_eq!(migrated.revision, 5, "确认恰好推进一版");
-    assert_eq!(migrated.document_schema, 2, "下一次有效确认落新版");
+    assert_eq!(migrated.document_schema, 3, "下一次有效确认落新版");
     assert!(
-        migrated.image_versions.contains("\"engine\":\"0.3.0\""),
+        migrated.image_versions.contains("\"engine\":\"0.4.0\""),
         "迁移后必须写当前标签: {}",
         migrated.image_versions
     );
-    assert!(migrated.document.contains("\"schema\":2"));
+    assert!(migrated.document.contains("\"schema\":3"));
     assert!(migrated.document.contains("\"f32\":1.3"));
 
     // 接续：再开一次直接读回刚落的 v2 记录

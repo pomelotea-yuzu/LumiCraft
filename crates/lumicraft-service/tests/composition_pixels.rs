@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lumicraft_core::{PixelRegion, RenderTarget};
+use lumicraft_core::{LocalRegion, PixelRegion, RenderTarget};
 use lumicraft_service::{
     EditPatch, EditorService, ExportSpec, ExportStart, OutputFormat, ParamValue, PreviewDecision,
     SaveState, ViewportSignature,
@@ -142,11 +142,12 @@ fn cropped_and_graduated_frame_matches_full_lossless_output_bit_for_bit() {
                     width: 21,
                     height: 13,
                 })),
-                EditPatch::Gradient(Some(lumicraft_core::LinearGradient {
-                    start: lumicraft_core::GradientEnd { x: 2.0, y: 1.0 },
-                    end: lumicraft_core::GradientEnd { x: 34.0, y: 20.0 },
-                    exposure_ev: -1.0,
-                })),
+                EditPatch::LocalRegion(LocalRegion::linear(
+                    1,
+                    lumicraft_core::GradientEnd { x: 2.0, y: 1.0 },
+                    lumicraft_core::GradientEnd { x: 34.0, y: 20.0 },
+                    -1.0,
+                )),
             ],
         )
         .unwrap();
@@ -157,7 +158,7 @@ fn cropped_and_graduated_frame_matches_full_lossless_output_bit_for_bit() {
     );
     let committed = service.committed().expect("确认快照就位");
     assert_eq!(committed.crop.map(|c| (c.width, c.height)), Some((21, 13)));
-    assert!(committed.gradient.is_some());
+    assert_ne!(committed.local_regions, Vec::new());
 
     // 全尺寸无损成片
     let out = dir.join("full.png");
@@ -243,11 +244,12 @@ fn translucent_fixture_keeps_alpha_through_crop_and_local_gain() {
                     width: 12,
                     height: 9,
                 })),
-                EditPatch::Gradient(Some(lumicraft_core::LinearGradient {
-                    start: lumicraft_core::GradientEnd { x: 0.0, y: 0.0 },
-                    end: lumicraft_core::GradientEnd { x: 24.0, y: 0.0 },
-                    exposure_ev: 2.0,
-                })),
+                EditPatch::LocalRegion(LocalRegion::linear(
+                    1,
+                    lumicraft_core::GradientEnd { x: 0.0, y: 0.0 },
+                    lumicraft_core::GradientEnd { x: 24.0, y: 0.0 },
+                    2.0,
+                )),
             ],
         )
         .unwrap();
@@ -310,7 +312,7 @@ fn crop_and_gradient_survive_save_reopen_without_endpoint_drift() {
         .draft_apply(
             gesture,
             &[
-                EditPatch::Gradient(Some(g)),
+                EditPatch::LocalRegion(LocalRegion::linear(1, g.start, g.end, g.exposure_ev)),
                 EditPatch::Crop(Some(lumicraft_core::CropRect {
                     x: 10,
                     y: 5,
@@ -331,7 +333,16 @@ fn crop_and_gradient_survive_save_reopen_without_endpoint_drift() {
     service.attach_archive(&db).unwrap();
     service.open(&shot).unwrap();
     let restored = service.committed().expect("重开即可预览");
-    assert_eq!(restored.gradient, Some(g), "端点必须按原源坐标回读");
+    let restored_region = &restored.local_regions[0];
+    assert_eq!(
+        restored_region.geometry,
+        lumicraft_core::RegionGeometry::Linear {
+            start: g.start,
+            end: g.end
+        },
+        "端点必须按原源坐标回读"
+    );
+    assert_eq!(restored_region.param("exposure.ev"), 1.25);
     assert_eq!(restored.crop.unwrap().width, 10);
     // 扩大裁剪：渐变场不随之平移
     let widen = service.begin_gesture().unwrap();
@@ -348,7 +359,10 @@ fn crop_and_gradient_survive_save_reopen_without_endpoint_drift() {
         .unwrap();
     service.draft_commit(widen).unwrap();
     let after = service.committed().unwrap();
-    assert_eq!(after.gradient, Some(g), "改裁剪不得改写渐变端点");
+    assert_eq!(
+        after.local_regions[0].geometry, restored_region.geometry,
+        "改裁剪不得改写渐变端点"
+    );
     assert_eq!(after.imaging_id(), after.imaging_id());
     assert_ne!(
         before.imaging_id(),

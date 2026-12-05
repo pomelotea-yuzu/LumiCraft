@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumicraft_core::{
     BandAdjust, CropRect, CurveChannel, CurvePoint, Extent, FrameGeometry, Framing, GradientEnd,
-    HueBand, LinearGradient, PixelRegion, RenderPlan, RenderTarget, ToneCurve, fit_crop,
+    HueBand, LocalRegion, PixelRegion, RenderPlan, RenderTarget, ToneCurve, fit_crop,
 };
 use lumicraft_service::{
     EditPatch, EditorService, ExportSpec, ExportStart, OutputFormat, ParamValue, PreviewDecision,
@@ -256,11 +256,12 @@ fn crop_and_local_carry_point_group_through_targets() {
                     width: 40,
                     height: 28,
                 })),
-                EditPatch::Gradient(Some(lumicraft_core::LinearGradient {
-                    start: lumicraft_core::GradientEnd { x: 2.0, y: 1.0 },
-                    end: lumicraft_core::GradientEnd { x: 34.0, y: 20.0 },
-                    exposure_ev: -0.8,
-                })),
+                EditPatch::LocalRegion(LocalRegion::linear(
+                    1,
+                    lumicraft_core::GradientEnd { x: 2.0, y: 1.0 },
+                    lumicraft_core::GradientEnd { x: 34.0, y: 20.0 },
+                    -0.8,
+                )),
             ],
         )
         .unwrap();
@@ -461,17 +462,18 @@ fn raw_composition_with_both_color_groups_shares_one_target() {
             &[
                 EditPatch::Framing(framing),
                 EditPatch::Crop(Some(crop)),
-                EditPatch::Gradient(Some(LinearGradient {
-                    start: GradientEnd {
+                EditPatch::LocalRegion(LocalRegion::linear(
+                    1,
+                    GradientEnd {
                         x: 2000.0,
                         y: 1400.0,
                     },
-                    end: GradientEnd {
+                    GradientEnd {
                         x: 2400.0,
                         y: 1800.0,
                     },
-                    exposure_ev: -0.6,
-                })),
+                    -0.6,
+                )),
                 EditPatch::Curve {
                     channel: CurveChannel::Rgb,
                     curve: Some(ToneCurve {

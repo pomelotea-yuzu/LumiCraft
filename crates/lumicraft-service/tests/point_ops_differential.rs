@@ -229,7 +229,7 @@ fn snapshot(params: &[(&str, f64)]) -> ImagingSnapshot {
         source_kind: SourceKind::Ordinary,
         params: set,
         crop: None,
-        gradient: None,
+        local_regions: Vec::new(),
         framing: lumicraft_core::Framing::NEUTRAL,
         curves: lumicraft_core::Curves::default(),
         color_mix: lumicraft_core::ColorMix::default(),

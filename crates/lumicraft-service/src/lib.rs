@@ -693,7 +693,29 @@ impl EditorService {
             .and_then(|s| s.ledger.as_ref().map(EditLedger::render_generation))
     }
 
+    /// 当前编辑上下文号（只读回显；失效判定在账本内同锁完成）。
     #[must_use]
+    pub fn edit_context(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.ledger.as_ref().map(EditLedger::edit_context))
+    }
+
+    /// 推进编辑上下文：取消未确认草稿与登记中的意图，返回新上下文号。
+    ///
+    /// 与 `draft_apply`／`draft_commit` 共用同一把状态锁：先失效后到达的旧确认
+    /// 不可能再写进账本或排队存档。
+    ///
+    /// # Errors
+    ///
+    /// 没有打开会话。
+    pub fn invalidate_edit_context(&self) -> Result<u64, ServiceError> {
+        let mut state = lock(&self.state)?;
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        Ok(ledger.invalidate_context())
+    }
+
     pub fn undo_depth(&self) -> usize {
         self.state
             .lock()

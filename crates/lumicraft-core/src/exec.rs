@@ -10,9 +10,10 @@
 //! 直接平均非预乘 RGB 会让透明像素把颜色"白送"进边缘。
 
 use crate::curve::CurveOps;
-use crate::document::{CropRect, Framing, LinearGradient};
+use crate::document::{CropRect, Framing};
 use crate::geometry::{Extent, FrameGeometry, Point};
 use crate::grid::PixelRegion;
+use crate::local::{LocalOps, LocalRegion};
 use crate::mix::ColorMixOps;
 use crate::neighborhood::{self, NeighborhoodOps};
 use crate::plan::LightAdjustments;
@@ -150,26 +151,26 @@ fn scale_around(y: f32, rgb: &mut [f32; 3], gain: f32) {
     }
 }
 
-/// 构图配方：裁剪成片网格 + 显影后的局部渐变。
+/// 构图配方：裁剪成片网格 + 显影后的局部选区。
 ///
 /// 单独成类型是为了让"执行"只认这一份描述：预览与导出拿同一个 `RenderPlan` 派生出的
 /// 配方，不可能一条路应用裁剪、另一条路忘了应用。
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Composition {
     /// 构图角：四分之一转与细转（C06）。中性时与 C05 的执行完全一致。
     pub framing: Framing,
     /// 成片裁框：**构图网格 G** 上的整数半开区间。
     pub crop: Option<CropRect>,
-    pub gradient: Option<LinearGradient>,
+    /// 局部选区；空表示无局部调整。
+    pub local_regions: Vec<LocalRegion>,
 }
 
 impl Composition {
     /// 无构图角、无裁剪、无局部调整——C03 的既有语义。
-    pub const NONE: Self = Self {
-        framing: Framing::NEUTRAL,
-        crop: None,
-        gradient: None,
-    };
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
 
     /// 从已编译计划取配方（身份的同一份来源）。
     #[must_use]
@@ -177,14 +178,16 @@ impl Composition {
         Self {
             framing: plan.snapshot.framing,
             crop: plan.snapshot.crop,
-            gradient: plan.snapshot.gradient,
+            local_regions: plan.snapshot.local_regions.clone(),
         }
     }
 
-    /// 没有构图角、没有裁剪也没有渐变时不需要重新读像素。
+    /// 没有构图角、没有裁剪也没有**生效**的局部调整时不需要重新读像素。
     #[must_use]
-    pub const fn is_identity(&self) -> bool {
-        self.framing.is_neutral() && self.crop.is_none() && self.gradient.is_none()
+    pub fn is_identity(&self) -> bool {
+        self.framing.is_neutral()
+            && self.crop.is_none()
+            && !self.local_regions.iter().any(LocalRegion::is_effective)
     }
 
     /// 按源尺寸派生构图几何；缺裁框时按"看完整 G"处理（构图工具视图）。
@@ -282,7 +285,7 @@ pub fn execute(
     target: &RenderTarget,
     max_pixels: u64,
 ) -> Result<WorkingImage, ExecError> {
-    execute_composed(input, &Composition::NONE, target, max_pixels)
+    execute_composed(input, &Composition::none(), target, max_pixels)
 }
 
 /// 按计划执行：成片网格 = 裁剪后的网格，`Region` 的坐标是**裁后坐标**，
@@ -410,14 +413,24 @@ fn execute_with(
     detail: Option<NeighborhoodOps>,
 ) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
+    // 局部算子编译一次：索引按源足迹建，预览与导出、各目标共用同一份权重。
+    let local = LocalOps::compile(&composition.local_regions, bounds);
     // 有构图角时走反投取样路径：S 上的算子先做完，再按 O 像素中心反查源点。
     if !composition.framing.is_neutral() {
-        return execute_rotated(input, composition, target, max_pixels, stage, detail);
+        return execute_rotated(
+            input,
+            composition,
+            &local,
+            target,
+            max_pixels,
+            stage,
+            detail,
+        );
     }
     // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
     let frame = composed_frame(composition.crop, bounds)?;
     // 无裁剪、无渐变、无校色且无质感时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
-    if composition.is_identity() && stage.is_empty() && detail.is_none() {
+    if composition.is_identity() && local.is_empty() && stage.is_empty() && detail.is_none() {
         match target {
             RenderTarget::Full => {
                 require_budget(bounds, max_pixels)?;
@@ -426,7 +439,7 @@ fn execute_with(
             RenderTarget::Region(region) => {
                 validate_region(*region, bounds)?;
                 require_budget((region.width, region.height), max_pixels)?;
-                return take_window(input, *region, None, SampleStage::NONE);
+                return take_window(input, *region, &local, SampleStage::NONE);
             }
             RenderTarget::Fit { width, height } => {
                 let out = fit_extent(bounds, *width, *height);
@@ -435,7 +448,7 @@ fn execute_with(
                     return Ok(input.clone());
                 }
                 require_budget(out, max_pixels)?;
-                return scale_window(input, frame, out, None, SampleStage::NONE);
+                return scale_window(input, frame, out, &local, SampleStage::NONE);
             }
         }
     }
@@ -443,10 +456,8 @@ fn execute_with(
         RenderTarget::Full => {
             require_budget((frame.width, frame.height), max_pixels)?;
             match detail {
-                Some(detail) => {
-                    take_window_detail(input, frame, composition.gradient, stage, detail)
-                }
-                None => take_window(input, frame, composition.gradient, stage),
+                Some(detail) => take_window_detail(input, frame, &local, stage, detail),
+                None => take_window(input, frame, &local, stage),
             }
         }
         RenderTarget::Region(region) => {
@@ -460,10 +471,8 @@ fn execute_with(
             };
             require_budget((region.width, region.height), max_pixels)?;
             match detail {
-                Some(detail) => {
-                    take_window_detail(input, in_source, composition.gradient, stage, detail)
-                }
-                None => take_window(input, in_source, composition.gradient, stage),
+                Some(detail) => take_window_detail(input, in_source, &local, stage, detail),
+                None => take_window(input, in_source, &local, stage),
             }
         }
         RenderTarget::Fit { width, height } => {
@@ -472,18 +481,14 @@ fn execute_with(
             if out == base {
                 require_budget(base, max_pixels)?;
                 return match detail {
-                    Some(detail) => {
-                        take_window_detail(input, frame, composition.gradient, stage, detail)
-                    }
-                    None => take_window(input, frame, composition.gradient, stage),
+                    Some(detail) => take_window_detail(input, frame, &local, stage, detail),
+                    None => take_window(input, frame, &local, stage),
                 };
             }
             require_budget(out, max_pixels)?;
             match detail {
-                Some(detail) => {
-                    scale_window_detail(input, frame, out, composition.gradient, stage, detail)
-                }
-                None => scale_window(input, frame, out, composition.gradient, stage),
+                Some(detail) => scale_window_detail(input, frame, out, &local, stage, detail),
+                None => scale_window(input, frame, out, &local, stage),
             }
         }
     }
@@ -546,7 +551,7 @@ fn require_budget(size: (u32, u32), max_pixels: u64) -> Result<(), ExecError> {
 fn take_window(
     input: &WorkingImage,
     region: PixelRegion,
-    gradient: Option<LinearGradient>,
+    local: &LocalOps,
     stage: SampleStage<'_>,
 ) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
@@ -568,7 +573,7 @@ fn take_window(
         }
         let dst_from = row * stride;
         let src = &input.as_slice()[src_start..src_end];
-        if gradient.is_none() && stage.is_empty() {
+        if local.is_empty() && stage.is_empty() {
             out[dst_from..dst_from + stride].copy_from_slice(src);
             continue;
         }
@@ -579,16 +584,20 @@ fn take_window(
             .enumerate()
         {
             let sx = region.x as usize + col;
-            let gain = gradient.map_or(1.0, |gradient| {
-                gradient.gain_at_pixel(
-                    u32::try_from(sx).unwrap_or(u32::MAX),
-                    u32::try_from(sy).unwrap_or(u32::MAX),
-                )
-            });
             let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
             let mut rgb = [s[0], s[1], s[2]];
             stage.apply_point(&mut rgb);
             stage.apply_color(&mut rgb);
+            // 局部指数取**本步骤入口** RGB 的亮度；权重按源像素中心，裁剪不移动权重场。
+            let gain = if local.is_empty() {
+                1.0
+            } else {
+                local.gain_at_pixel(
+                    u32::try_from(sx).unwrap_or(u32::MAX),
+                    u32::try_from(sy).unwrap_or(u32::MAX),
+                    rgb,
+                )
+            };
             dst[0] = rgb[0] * gain;
             dst[1] = rgb[1] * gain;
             dst[2] = rgb[2] * gain;
@@ -609,6 +618,7 @@ fn take_window(
 fn execute_rotated(
     input: &WorkingImage,
     composition: &Composition,
+    local: &LocalOps,
     target: &RenderTarget,
     max_pixels: u64,
     stage: SampleStage<'_>,
@@ -637,15 +647,8 @@ fn execute_rotated(
                     width: output.width,
                     height: rows,
                 };
-                let banded = sample_rotated(
-                    input,
-                    &geometry,
-                    region,
-                    composition.gradient,
-                    stage,
-                    detail,
-                    max_pixels,
-                )?;
+                let banded =
+                    sample_rotated(input, &geometry, region, local, stage, detail, max_pixels)?;
                 for row in 0..rows as usize {
                     let from = row * banded.stride();
                     let to = (y as usize + row) * stride;
@@ -659,15 +662,7 @@ fn execute_rotated(
         RenderTarget::Region(region) => {
             validate_region(*region, (output.width, output.height))?;
             require_budget((region.width, region.height), max_pixels)?;
-            sample_rotated(
-                input,
-                &geometry,
-                *region,
-                composition.gradient,
-                stage,
-                detail,
-                max_pixels,
-            )
+            sample_rotated(input, &geometry, *region, local, stage, detail, max_pixels)
         }
         RenderTarget::Fit { width, height } => {
             let out = fit_extent((output.width, output.height), *width, *height);
@@ -682,21 +677,13 @@ fn execute_rotated(
                         width: output.width,
                         height: output.height,
                     },
-                    composition.gradient,
+                    local,
                     stage,
                     detail,
                     max_pixels,
                 );
             }
-            fit_rotated(
-                input,
-                &geometry,
-                out,
-                composition.gradient,
-                stage,
-                detail,
-                max_pixels,
-            )
+            fit_rotated(input, &geometry, out, local, stage, detail, max_pixels)
         }
     }
 }
@@ -717,13 +704,13 @@ fn rotated_band_rows(width: u32) -> u32 {
 fn processed_region(
     input: &WorkingImage,
     region: PixelRegion,
-    gradient: Option<LinearGradient>,
+    local: &LocalOps,
     stage: SampleStage<'_>,
     detail: Option<NeighborhoodOps>,
 ) -> Result<WorkingImage, ExecError> {
     match detail {
-        Some(detail) => take_window_detail(input, region, gradient, stage, detail),
-        None => take_window(input, region, gradient, stage),
+        Some(detail) => take_window_detail(input, region, local, stage, detail),
+        None => take_window(input, region, local, stage),
     }
 }
 
@@ -732,7 +719,7 @@ fn sample_rotated(
     input: &WorkingImage,
     geometry: &FrameGeometry,
     region: PixelRegion,
-    gradient: Option<LinearGradient>,
+    local: &LocalOps,
     stage: SampleStage<'_>,
     detail: Option<NeighborhoodOps>,
     max_pixels: u64,
@@ -747,7 +734,7 @@ fn sample_rotated(
     let source = (input.width(), input.height());
     if let Some(footprint) = geometry.source_footprint(grid_region) {
         require_budget((footprint.width, footprint.height), max_pixels)?;
-        let processed = processed_region(input, footprint, gradient, stage, detail)?;
+        let processed = processed_region(input, footprint, local, stage, detail)?;
         // 纯 90° 转用整数重排：一次 tap，不做插值
         let quarter_only = geometry.framing().angle_tenths == 0;
         for row in 0..region.height as usize {
@@ -876,7 +863,7 @@ fn fit_rotated(
     input: &WorkingImage,
     geometry: &FrameGeometry,
     out: (u32, u32),
-    gradient: Option<LinearGradient>,
+    local: &LocalOps,
     stage: SampleStage<'_>,
     detail: Option<NeighborhoodOps>,
     max_pixels: u64,
@@ -920,7 +907,7 @@ fn fit_rotated(
         let processed = match footprint {
             Some(footprint) => {
                 require_budget((footprint.width, footprint.height), max_pixels)?;
-                Some(processed_region(input, footprint, gradient, stage, detail)?)
+                Some(processed_region(input, footprint, local, stage, detail)?)
             }
             None => None,
         };
@@ -999,7 +986,7 @@ pub(crate) fn fit_band_peak_bytes(width: u32, height: u32) -> Result<u64, ExecEr
 fn take_window_detail(
     input: &WorkingImage,
     region: PixelRegion,
-    gradient: Option<LinearGradient>,
+    local: &LocalOps,
     stage: SampleStage<'_>,
     detail: NeighborhoodOps,
 ) -> Result<WorkingImage, ExecError> {
@@ -1023,8 +1010,8 @@ fn take_window_detail(
             for sx in x0..x1 {
                 let mut px = processed[src_base + (sx - core.x) as usize];
                 stage.apply_color_rgba(&mut px);
-                if let Some(gradient) = gradient {
-                    let gain = gradient.gain_at_pixel(sx, sy);
+                if !local.is_empty() {
+                    let gain = local.gain_at_pixel(sx, sy, [px[0], px[1], px[2]]);
                     px[0] *= gain;
                     px[1] *= gain;
                     px[2] *= gain;
@@ -1049,7 +1036,7 @@ fn scale_window(
     input: &WorkingImage,
     window: PixelRegion,
     out: (u32, u32),
-    gradient: Option<LinearGradient>,
+    local: &LocalOps,
     stage: SampleStage<'_>,
 ) -> Result<WorkingImage, ExecError> {
     let (ow, oh) = out;
@@ -1069,7 +1056,7 @@ fn scale_window(
     let mut start = 0u32;
     while start < oh {
         let end = (start + band).min(oh);
-        accumulate_band(input, &mut sink, start..end, gradient, stage)?;
+        accumulate_band(input, &mut sink, start..end, local, stage)?;
         start = end;
     }
     WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
@@ -1096,7 +1083,7 @@ fn accumulate_band(
     input: &WorkingImage,
     sink: &mut BandSink<'_>,
     rows: core::ops::Range<u32>,
-    gradient: Option<LinearGradient>,
+    local: &LocalOps,
     stage: SampleStage<'_>,
 ) -> Result<(), ExecError> {
     let (band_start, band_end) = (rows.start, rows.end);
@@ -1114,13 +1101,16 @@ fn accumulate_band(
                     let i = src_row + abs_x * SAMPLES_PER_PIXEL;
                     let s = &input.as_slice()[i..i + SAMPLES_PER_PIXEL];
                     let w = ay * ax;
-                    let gain = gradient.map_or(1.0, |g| {
-                        f64::from(g.gain_at_pixel(abs_x as u32, abs_y as u32))
-                    });
                     // 非预乘 → 点算子 → 曲线 → 颜色混合 → 预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
                     let mut rgb = [s[0], s[1], s[2]];
                     stage.apply_point(&mut rgb);
                     stage.apply_color(&mut rgb);
+                    // 增益仍按 f32 算完再转 f64，与旧适窗逐位一致。
+                    let gain = if local.is_empty() {
+                        1.0
+                    } else {
+                        f64::from(local.gain_at_pixel(abs_x as u32, abs_y as u32, rgb))
+                    };
                     let alpha = f64::from(s[3]);
                     cell[0] += f64::from(rgb[0]) * gain * alpha * w;
                     cell[1] += f64::from(rgb[1]) * gain * alpha * w;
@@ -1152,7 +1142,7 @@ fn scale_window_detail(
     input: &WorkingImage,
     window: PixelRegion,
     out: (u32, u32),
-    gradient: Option<LinearGradient>,
+    local: &LocalOps,
     stage: SampleStage<'_>,
     detail: NeighborhoodOps,
 ) -> Result<WorkingImage, ExecError> {
@@ -1195,7 +1185,11 @@ fn scale_window_detail(
                     let rel_x = (x - window.x) as usize;
                     let mut px = processed[src_base + (x - core.x) as usize];
                     stage.apply_color_rgba(&mut px);
-                    let gain = gradient.map_or(1.0, |g| f64::from(g.gain_at_pixel(x, y)));
+                    let gain = if local.is_empty() {
+                        1.0
+                    } else {
+                        f64::from(local.gain_at_pixel(x, y, [px[0], px[1], px[2]]))
+                    };
                     let alpha = f64::from(px[3]);
                     for (band_row, wy) in row_of.targets(rel_y) {
                         for (ox, wx) in col_of.targets(rel_x) {
@@ -1758,11 +1752,16 @@ mod tests {
 
     // ---- C04 任务 2.1：裁剪与局部渐变的像素规则 ----
 
-    use crate::document::GradientEnd;
+    use crate::document::{GradientEnd, LinearGradient};
+    use crate::local::{LocalOps, LocalRegion};
 
     /// `WorkingImage::pixel` 返回 Option：越界就该炸测试，不想每处都 unwrap
     fn px(img: &WorkingImage, x: u32, y: u32) -> [f32; 4] {
         img.pixel(x, y).expect("夹具内坐标必然在界内")
+    }
+
+    fn region(g: LinearGradient) -> LocalRegion {
+        LocalRegion::linear(1, g.start, g.end, g.exposure_ev)
     }
 
     fn grad(x0: f32, y0: f32, x1: f32, y1: f32, ev: f32) -> LinearGradient {
@@ -1797,7 +1796,7 @@ mod tests {
         let composition = Composition {
             framing: Framing::NEUTRAL,
             crop: Some(crop),
-            gradient: None,
+            local_regions: Vec::new(),
         };
         let full = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
         assert_eq!((full.width(), full.height()), (5, 4), "成片尺寸 = 裁剪宽高");
@@ -1851,7 +1850,7 @@ mod tests {
                 width: 4,
                 height: 4,
             }),
-            gradient: None,
+            local_regions: Vec::new(),
         };
         assert!(matches!(
             execute_composed(&src, &composition, &RenderTarget::Full, ALL),
@@ -1872,7 +1871,7 @@ mod tests {
         let composition = Composition {
             framing: Framing::NEUTRAL,
             crop: None,
-            gradient: Some(g),
+            local_regions: vec![region(g)],
         };
         let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
         for x in 0..10 {
@@ -1886,6 +1885,34 @@ mod tests {
         // 起点侧恰为 1、终点侧恰为 2^EV、两侧之外截断
         assert_eq!(px(&out, 0, 0)[0], 0.5);
         assert_eq!(px(&out, 9, 0)[0], 0.5 * (2f32).powf(1.5));
+    }
+
+    /// C07-05 的像素等价腿：旧单渐变迁成的选区必须与**独立旧公式**逐位一致。
+    /// 同一二进制内自比，不用新管线对拍新管线。
+    #[test]
+    fn migrated_single_gradient_matches_the_independent_legacy_reference() {
+        let src = asymmetric(40, 24);
+        let old = grad(3.5, 2.0, 30.0, 18.0, -1.25);
+        let composition = Composition {
+            framing: Framing::NEUTRAL,
+            crop: None,
+            local_regions: vec![crate::migrate_gradient(Some(old)).remove(0)],
+        };
+        let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
+        for y in 0..src.height() {
+            for x in 0..src.width() {
+                let px = px(&out, x, y);
+                let expected = expected_gain(&old, x, y);
+                for (channel, value) in px.iter().enumerate().take(3) {
+                    assert_eq!(
+                        value,
+                        &(src.pixel(x, y).unwrap()[channel] * expected),
+                        "迁移后的选区增益必须与旧公式逐位一致 ({x},{y})"
+                    );
+                }
+                assert_eq!(px[3], src.pixel(x, y).unwrap()[3], "alpha 不变");
+            }
+        }
     }
 
     #[test]
@@ -1902,7 +1929,7 @@ mod tests {
                 width: 4,
                 height: 3,
             }),
-            gradient: Some(g),
+            local_regions: vec![region(g)],
         };
         let big = Composition {
             framing: Framing::NEUTRAL,
@@ -1912,7 +1939,7 @@ mod tests {
                 width: 8,
                 height: 3,
             }),
-            gradient: Some(g),
+            local_regions: vec![region(g)],
         };
         let a = execute_composed(&src, &small, &RenderTarget::Full, ALL).unwrap();
         let b = execute_composed(&src, &big, &RenderTarget::Full, ALL).unwrap();
@@ -1938,7 +1965,7 @@ mod tests {
                 width: 30,
                 height: 20,
             }),
-            gradient: None,
+            local_regions: Vec::new(),
         };
         let fit = execute_composed(
             &src,
@@ -1965,7 +1992,7 @@ mod tests {
                     width: 30,
                     height: 20,
                 }),
-                gradient: None,
+                local_regions: Vec::new(),
             },
             &RenderTarget::Fit {
                 width: 64,
@@ -1996,7 +2023,7 @@ mod tests {
             &Composition {
                 framing: Framing::NEUTRAL,
                 crop: None,
-                gradient: Some(g),
+                local_regions: vec![region(g)],
             },
             &RenderTarget::Fit {
                 width: 4,
@@ -2036,7 +2063,7 @@ mod tests {
             },
         ] {
             let legacy = execute(&src, &target, ALL).unwrap();
-            let composed = execute_composed(&src, &Composition::NONE, &target, ALL).unwrap();
+            let composed = execute_composed(&src, &Composition::none(), &target, ALL).unwrap();
             assert_eq!(composed.as_slice(), legacy.as_slice(), "{target:?}");
         }
     }
@@ -2052,7 +2079,7 @@ mod tests {
                 width: 4,
                 height: 4,
             }),
-            gradient: None,
+            local_regions: Vec::new(),
         };
         // 裁后只有 16 像素：按成片网格判预算，而不是按源 1600 像素
         assert!(execute_composed(&src, &composition, &RenderTarget::Full, 16).is_ok());
@@ -2087,7 +2114,7 @@ mod tests {
             source_kind: SourceKind::Ordinary,
             params,
             crop: None,
-            gradient: None,
+            local_regions: Vec::new(),
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
@@ -2218,7 +2245,7 @@ mod tests {
             &Composition {
                 framing: Framing::NEUTRAL,
                 crop: None,
-                gradient: Some(gradient),
+                local_regions: vec![region(gradient)],
             },
             &RenderTarget::Fit {
                 width: 16,
@@ -2327,7 +2354,7 @@ mod tests {
             source_kind: SourceKind::Ordinary,
             params,
             crop: None,
-            gradient: None,
+            local_regions: Vec::new(),
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
@@ -2518,7 +2545,7 @@ mod tests {
         let src = asymmetric(3, 2);
         let mut snapshot = wb_snapshot(0.0, 0.4, -0.2);
         let gradient = grad(0.0, 0.0, 3.0, 0.0, 1.0);
-        snapshot.gradient = Some(gradient);
+        snapshot.local_regions = vec![region(gradient)];
         snapshot.curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
         let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
         let out = execute_plan(&plan, &src, ALL).unwrap();
@@ -2627,7 +2654,7 @@ mod tests {
         let src = solid(2, 2, sky);
         let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
         let gradient = grad(0.0, 0.0, 2.0, 0.0, 1.0);
-        snapshot.gradient = Some(gradient);
+        snapshot.local_regions = vec![region(gradient)];
         snapshot.curves = rgb_curves(&[(0, 0), (2048, 2600), (CURVE_TICKS, CURVE_TICKS)]);
         let mix = blue_mix(20, 40, -10);
         snapshot.color_mix = mix;
@@ -2872,7 +2899,7 @@ mod tests {
             &src,
             frame,
             (1910, 1273),
-            None,
+            &LocalOps::default(),
             SampleStage::NONE,
             NeighborhoodOps {
                 clarity: 0.22,
@@ -2900,12 +2927,19 @@ mod tests {
             width: 520,
             height: 333,
         };
-        let plain = scale_window(&src, window, (191, 127), None, SampleStage::NONE).unwrap();
+        let plain = scale_window(
+            &src,
+            window,
+            (191, 127),
+            &LocalOps::default(),
+            SampleStage::NONE,
+        )
+        .unwrap();
         let detailed = scale_window_detail(
             &src,
             window,
             (191, 127),
-            None,
+            &LocalOps::default(),
             SampleStage::NONE,
             NeighborhoodOps::default(),
         )
@@ -2954,7 +2988,7 @@ mod tests {
             &src,
             &geometry,
             (191, 127),
-            None,
+            &LocalOps::default(),
             SampleStage::NONE,
             Some(NeighborhoodOps {
                 clarity: 0.4,
@@ -3085,7 +3119,7 @@ mod tests {
             None,
         );
         let gradient = grad(0.0, 0.0, 4.0, 0.0, 1.0);
-        snapshot.gradient = Some(gradient);
+        snapshot.local_regions = vec![region(gradient)];
         let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
         let out = execute_plan(&plan, &src, ALL).unwrap();
         let geometry = plan.geometry(Extent::new(4, 4)).unwrap();

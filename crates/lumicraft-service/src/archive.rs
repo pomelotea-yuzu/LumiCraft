@@ -28,7 +28,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use lumicraft_core::{
     C03_KEYS, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, ImageVersions,
-    LEGACY_DOCUMENT_SCHEMA_VERSION, LegacyDocument, ParamValue, SourceKind,
+    LEGACY_DOCUMENT_SCHEMA_VERSION, LegacyDocument, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamValue,
+    PreviousDocument, SourceKind,
 };
 
 /// 存档文件名。缓存目录与数据库分开（设计 §2）。
@@ -379,6 +380,7 @@ impl Archive {
     /// # Errors
     ///
     /// SQL 失败。
+    #[allow(clippy::too_many_lines, reason = "三种 schema 各自的准入分支按序排列")]
     pub fn lookup(
         &self,
         binding: &SourceBinding,
@@ -446,7 +448,9 @@ impl Archive {
         }
         if !matches!(
             row_schema,
-            LEGACY_DOCUMENT_SCHEMA_VERSION | DOCUMENT_SCHEMA_VERSION
+            LEGACY_DOCUMENT_SCHEMA_VERSION
+                | PREVIOUS_DOCUMENT_SCHEMA_VERSION
+                | DOCUMENT_SCHEMA_VERSION
         ) {
             // 未来版本：报告并保留，绝不用默认文档覆盖（tasks 1.3）。
             return Ok(self.seal(IncompatibleReason::DocumentSchema));
@@ -454,25 +458,43 @@ impl Archive {
         if !stored_versions.accepts_document_schema(row_schema) {
             return Ok(self.seal(IncompatibleReason::VersionCombination));
         }
-        // 各自按**当时的规则**校验原文，通过后才把 v1 等价映入当前文档。
-        let document = if row_schema == LEGACY_DOCUMENT_SCHEMA_VERSION {
-            let legacy = match LegacyDocument::from_json(&document_text) {
-                Ok(legacy) => legacy,
-                Err(error) => return Ok(self.seal(parse_failure(&error))),
-            };
-            if let Err(reason) = validate_legacy_document(&legacy, &stored_versions, kind, extent) {
-                return Ok(self.seal(reason));
+        // 各自按**当时的规则**校验原文，通过后才等价映入当前文档。
+        let document = match row_schema {
+            LEGACY_DOCUMENT_SCHEMA_VERSION => {
+                let legacy = match LegacyDocument::from_json(&document_text) {
+                    Ok(legacy) => legacy,
+                    Err(error) => return Ok(self.seal(parse_failure(&error))),
+                };
+                if let Err(reason) =
+                    validate_legacy_document(&legacy, &stored_versions, kind, extent)
+                {
+                    return Ok(self.seal(reason));
+                }
+                legacy.into_current()
             }
-            legacy.into_current()
-        } else {
-            let document = match EditDocument::from_json(&document_text) {
-                Ok(document) => document,
-                Err(error) => return Ok(self.seal(parse_failure(&error))),
-            };
-            if let Err(reason) = validate_current_document(&document, kind, extent) {
-                return Ok(self.seal(reason));
+            PREVIOUS_DOCUMENT_SCHEMA_VERSION => {
+                let previous = match PreviousDocument::from_json(&document_text) {
+                    Ok(previous) => previous,
+                    Err(error) => return Ok(self.seal(parse_failure(&error))),
+                };
+                if let Err(reason) = previous
+                    .validate(extent, kind)
+                    .map_err(|e| stored_document_error(&e))
+                {
+                    return Ok(self.seal(reason));
+                }
+                previous.into_current()
             }
-            document
+            _ => {
+                let document = match EditDocument::from_json(&document_text) {
+                    Ok(document) => document,
+                    Err(error) => return Ok(self.seal(parse_failure(&error))),
+                };
+                if let Err(reason) = validate_current_document(&document, kind, extent) {
+                    return Ok(self.seal(reason));
+                }
+                document
+            }
         };
         Ok(Lookup::Matched(StoredRecord {
             photo_id,
@@ -779,7 +801,14 @@ fn stored_document_error(error: &DocumentError) -> IncompatibleReason {
         | DocumentError::FineAngleOutOfRange
         | DocumentError::GradientNotFinite
         | DocumentError::GradientOutOfBounds
-        | DocumentError::GradientTooClose => IncompatibleReason::Geometry,
+        | DocumentError::GradientTooClose
+        | DocumentError::LocalRegionCount
+        | DocumentError::LocalRegionId
+        | DocumentError::LocalRegionMissing
+        | DocumentError::LocalGeometry
+        | DocumentError::LocalNotFinite
+        | DocumentError::LocalOutOfBounds
+        | DocumentError::LocalBrushLimits => IncompatibleReason::Geometry,
         _ => IncompatibleReason::CorruptDocument,
     }
 }
@@ -814,8 +843,7 @@ mod tests {
     };
     use lumicraft_core::{
         CropRect, DOCUMENT_SCHEMA_VERSION, Domain, EditDocument, Framing, GradientEnd,
-        ImageVersions, LEGACY_DOCUMENT_SCHEMA_VERSION, LinearGradient, ParamKey, ParamValue,
-        SourceKind,
+        ImageVersions, LEGACY_DOCUMENT_SCHEMA_VERSION, ParamKey, ParamValue, SourceKind,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1193,6 +1221,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "三类选区的逐字节往返断言")]
     fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
         let d = dir("typed");
         let a = Archive::open(&d).unwrap();
@@ -1216,11 +1245,64 @@ mod tests {
                 width: 100,
                 height: 80,
             }),
-            gradient: Some(LinearGradient {
-                start: GradientEnd { x: 0.0, y: 0.0 },
-                end: GradientEnd { x: 199.5, y: 99.25 },
-                exposure_ev: -2.75,
-            }),
+            local_regions: vec![
+                lumicraft_core::LocalRegion::linear(
+                    1,
+                    GradientEnd { x: 0.0, y: 0.0 },
+                    GradientEnd { x: 199.5, y: 99.25 },
+                    -2.75,
+                ),
+                lumicraft_core::LocalRegion {
+                    id: 7,
+                    enabled: false,
+                    geometry: lumicraft_core::RegionGeometry::Radial {
+                        center: GradientEnd { x: 50.0, y: 40.0 },
+                        radius_x: 30.0,
+                        radius_y: 20.0,
+                        feather: 0.35,
+                    },
+                    params: {
+                        let mut params = lumicraft_core::ParamSet::new();
+                        params
+                            .insert(
+                                &ParamKey::new(Domain::Tone, "highlights"),
+                                ParamValue::F32(-0.6),
+                                SourceKind::Raw,
+                            )
+                            .unwrap();
+                        params
+                    },
+                },
+                lumicraft_core::LocalRegion {
+                    id: 9,
+                    enabled: true,
+                    geometry: lumicraft_core::RegionGeometry::Brush {
+                        strokes: vec![lumicraft_core::BrushStroke {
+                            erase: false,
+                            radius: 12.5,
+                            feather: 0.5,
+                            paths: vec![
+                                vec![
+                                    GradientEnd { x: 1.0, y: 2.0 },
+                                    GradientEnd { x: 40.0, y: 60.0 },
+                                ],
+                                vec![GradientEnd { x: 90.0, y: 10.0 }],
+                            ],
+                        }],
+                    },
+                    params: {
+                        let mut params = lumicraft_core::ParamSet::new();
+                        params
+                            .insert(
+                                &ParamKey::new(Domain::Tone, "shadows"),
+                                ParamValue::F32(0.9),
+                                SourceKind::Raw,
+                            )
+                            .unwrap();
+                        params
+                    },
+                },
+            ],
             // v2 的三个新切片也必须逐字节往返：曲线是控制点、颜色混合是整数刻度
             framing: lumicraft_core::Framing {
                 quarter_turns: 3,
@@ -1259,7 +1341,7 @@ mod tests {
             panic!()
         };
         assert_eq!(loaded.document.content_key(), key, "末位精度不得丢失");
-        assert_eq!(loaded.document.gradient, doc.gradient);
+        assert_eq!(loaded.document.local_regions, doc.local_regions);
         assert_eq!(loaded.document.crop, doc.crop);
         assert_eq!(loaded.document.framing, doc.framing);
         assert_eq!(loaded.document.curves, doc.curves);
@@ -1414,6 +1496,10 @@ mod tests {
             engine: lumicraft_core::PREVIOUS_ENGINE_VERSION.into(),
             ..legacy_policy_versions(false)
         };
+        let c05 = ImageVersions {
+            engine: lumicraft_core::C05_ENGINE_VERSION.into(),
+            ..legacy_policy_versions(false)
+        };
         let current = versions();
         let old = binding("/tmp/c05.NEF", &"b1".repeat(32));
         let old_with_new_engine = binding("/tmp/mix-old.NEF", &"b2".repeat(32));
@@ -1437,7 +1523,7 @@ mod tests {
         let current_doc = document(0.5, None);
         {
             let a = Archive::open(&d).unwrap();
-            insert_legacy(&a, &old, 4, &v1, &previous);
+            insert_legacy(&a, &old, 4, &v1, &c05);
             insert_legacy(&a, &old_with_new_engine, 1, &v1, &current);
             insert_row(
                 &a,
@@ -1447,7 +1533,7 @@ mod tests {
                 &previous,
                 &current_doc.to_json().unwrap(),
             );
-            insert_legacy(&a, &shifted, 1, &v1, &previous);
+            insert_legacy(&a, &shifted, 1, &v1, &c05);
             let conn = rusqlite::Connection::open(a.db_path()).unwrap();
             // 只改行、不改 JSON：两边 schema 不一致
             conn.execute(

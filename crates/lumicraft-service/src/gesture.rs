@@ -15,7 +15,8 @@
 
 use lumicraft_core::{
     BandAdjust, ColorMix, CropRect, CurveChannel, DocumentError, EditDocument, Framing, HueBand,
-    LinearGradient, ParamScope, ParamValue, SourceKind, ToneCurve, spec_for_str,
+    LOCAL_PARAM_KEYS, LocalRegion, MAX_LOCAL_REGIONS, ParamScope, ParamValue, RegionId, SourceKind,
+    ToneCurve, spec_for_str,
 };
 
 /// 撤销历史上限：超过就丢最旧的一条（设计 §1）。
@@ -44,8 +45,18 @@ pub enum EditPatch {
     Global { key: String, value: ParamValue },
     /// 成片裁框（构图网格 G 上的整数半开框）；`None` 表示回到零细转时的整幅网格。
     Crop(Option<CropRect>),
-    /// 唯一的线性渐变；`None` 表示删除局部调整。
-    Gradient(Option<LinearGradient>),
+    /// 新建或整区替换一个局部选区；按 `id` 定位，不按数组位置。
+    LocalRegion(LocalRegion),
+    /// 只写一个选区的单个局部参数；零值归一为缺席。
+    LocalParam {
+        id: RegionId,
+        key: String,
+        value: ParamValue,
+    },
+    /// 停用／启用一个选区；几何与参数不动。
+    LocalEnabled { id: RegionId, enabled: bool },
+    /// 删除一个选区。
+    LocalRemove { id: RegionId },
     /// 构图角：四分之一转与细转。裁框仍走 [`EditPatch::Crop`]，两者可同批。
     Framing(Framing),
     /// 单条点曲线；`None` 重置该通道（单位线归一后与 `None` 同义）。
@@ -153,6 +164,8 @@ struct ActiveGesture {
     token: GestureToken,
     /// 显式意图编号；旧隐式手势为 `None`，显式手势的补丁序号从 1 起严格递增。
     intent: Option<u64>,
+    /// 手势开始时绑定的编辑上下文；上下文一变，在途手势与迟到确认一律作废。
+    context: u64,
     draft: EditDocument,
     /// 草稿代次：每次 `apply` 递增，供渲染侧区分同一手势内的连续预览。
     generation: u64,
@@ -164,6 +177,7 @@ struct ActiveGesture {
 struct PendingGesture {
     intent: u64,
     token: GestureToken,
+    context: u64,
     last_seq: u64,
 }
 
@@ -189,6 +203,9 @@ pub struct EditLedger {
     redo: Vec<RevisionRecord>,
     /// 禁编辑成因位图：见 [`FreezeReason`]。非零即不可编辑。
     frozen_by: u8,
+    /// 编辑上下文：切图、切工具／选区、取景或构图变化时推进。
+    /// 它**不是**渲染代次：手势自身推进的 `render_generation` 不参与失效判定。
+    edit_context: u64,
 }
 
 /// 禁编辑的成因（设计 §2「观察与编辑门禁」）。
@@ -246,6 +263,7 @@ impl EditLedger {
             undo: Vec::new(),
             redo: Vec::new(),
             frozen_by: 0,
+            edit_context: 0,
         }
     }
 
@@ -389,6 +407,7 @@ impl EditLedger {
         self.gesture = Some(ActiveGesture {
             token,
             intent: None,
+            context: self.edit_context,
             draft: self.confirmed.document.clone(),
             generation: 0,
             last_seq: 0,
@@ -420,6 +439,7 @@ impl EditLedger {
         self.pending = Some(PendingGesture {
             intent,
             token,
+            context: self.edit_context,
             last_seq: 0,
         });
         Ok(token)
@@ -447,7 +467,10 @@ impl EditLedger {
             return Err(LedgerError::StaleSession);
         }
         if let Some(active) = self.gesture.as_ref() {
-            if active.intent != Some(intent) || active.token != token {
+            if active.intent != Some(intent)
+                || active.token != token
+                || active.context != self.edit_context
+            {
                 return Err(LedgerError::StaleGesture);
             }
             if seq != active.last_seq + 1 {
@@ -467,7 +490,10 @@ impl EditLedger {
         let Some(pending) = self.pending.as_ref() else {
             return Err(LedgerError::NoGesture);
         };
-        if pending.intent != intent || pending.token != token {
+        if pending.intent != intent
+            || pending.token != token
+            || pending.context != self.edit_context
+        {
             return Err(LedgerError::StaleGesture);
         }
         if seq != pending.last_seq + 1 {
@@ -492,6 +518,7 @@ impl EditLedger {
         self.gesture = Some(ActiveGesture {
             token,
             intent: Some(intent),
+            context: self.edit_context,
             draft: normalized.clone(),
             generation: 1,
             last_seq: seq,
@@ -517,7 +544,10 @@ impl EditLedger {
             return Err(LedgerError::StaleSession);
         }
         if let Some(active) = self.gesture.as_ref() {
-            if active.intent == Some(intent) && active.token == token {
+            if active.intent == Some(intent)
+                && active.token == token
+                && active.context == self.edit_context
+            {
                 let active = self.gesture.take().ok_or(LedgerError::NoGesture)?;
                 self.settled_high = self.settled_high.max(intent);
                 return Ok(self.commit_active(active));
@@ -528,6 +558,16 @@ impl EditLedger {
             && pending.intent == intent
             && pending.token == token
         {
+            if pending.context != self.edit_context {
+                // 上下文已失效（切图／切工具／切选区等）：登记已结算并给受控回执，
+                // 迟到的确认不得复活草稿，也不能让下一手势的登记被堵住。
+                self.pending = None;
+                self.settled_high = self.settled_high.max(intent);
+                return Ok(CommitOutcome::Unchanged {
+                    revision: self.revision,
+                    document: self.confirmed.document.clone(),
+                });
+            }
             self.pending = None;
             self.settled_high = self.settled_high.max(intent);
             return Ok(CommitOutcome::Unchanged {
@@ -760,10 +800,35 @@ impl EditLedger {
             return Err(LedgerError::StaleSession);
         }
         match &self.gesture {
-            Some(active) if active.token == token => Ok(()),
+            Some(active) if active.token == token && active.context == self.edit_context => Ok(()),
             Some(_) => Err(LedgerError::StaleGesture),
             None => Err(LedgerError::NoGesture),
         }
+    }
+
+    /// 当前编辑上下文。前端只用于展示；失效判定在服务侧同锁完成。
+    #[must_use]
+    pub const fn edit_context(&self) -> u64 {
+        self.edit_context
+    }
+
+    /// 推进编辑上下文：取消未确认草稿与登记中的意图，返回新上下文号。
+    ///
+    /// 切图、切工具／选区、取景或构图变化、Esc、捕获丢失与切「前」都走这里。
+    /// 已在失效前确认的修订不回滚；失效之后到达的 apply／commit 一律拒绝。
+    pub fn invalidate_context(&mut self) -> u64 {
+        self.edit_context += 1;
+        // 被作废的意图登记为已结算：迟到的确认得到受控回执，迟到的 begin 一律拒绝
+        if let Some(pending) = self.pending.take() {
+            self.settled_high = self.settled_high.max(pending.intent);
+        }
+        if let Some(active) = self.gesture.take()
+            && let Some(intent) = active.intent
+        {
+            self.settled_high = self.settled_high.max(intent);
+        }
+        self.render_generation += 1;
+        self.edit_context
     }
 }
 
@@ -820,11 +885,53 @@ fn apply_patch(
             }
             next.crop = *crop;
         }
-        EditPatch::Gradient(gradient) => {
-            if let Some(gradient) = gradient {
-                gradient.validate(extent).map_err(LedgerError::Document)?;
+        EditPatch::LocalRegion(region) => {
+            region
+                .validate(extent, source)
+                .map_err(LedgerError::Document)?;
+            if let Some(index) = next.local_regions.iter().position(|r| r.id == region.id) {
+                next.local_regions[index] = region.clone();
+            } else {
+                if next.local_regions.len() >= MAX_LOCAL_REGIONS {
+                    return Err(LedgerError::Document(DocumentError::LocalRegionCount));
+                }
+                next.local_regions.push(region.clone());
             }
-            next.gradient = *gradient;
+        }
+        EditPatch::LocalParam { id, key, value } => {
+            if !LOCAL_PARAM_KEYS.contains(&key.as_str()) {
+                return Err(LedgerError::Document(DocumentError::LocalParamKey(
+                    key.clone(),
+                )));
+            }
+            let spec = spec_for_str(key)
+                .ok_or_else(|| LedgerError::Document(DocumentError::LocalParamKey(key.clone())))?;
+            spec.validate(value, source)
+                .map_err(|_| LedgerError::Document(DocumentError::LocalParam))?;
+            let region = next
+                .local_regions
+                .iter_mut()
+                .find(|region| region.id == *id)
+                .ok_or(LedgerError::Document(DocumentError::LocalRegionMissing))?;
+            region
+                .params
+                .insert(&spec.key, value.clone(), source)
+                .map_err(|e| LedgerError::Document(e.into()))?;
+        }
+        EditPatch::LocalEnabled { id, enabled } => {
+            let region = next
+                .local_regions
+                .iter_mut()
+                .find(|region| region.id == *id)
+                .ok_or(LedgerError::Document(DocumentError::LocalRegionMissing))?;
+            region.enabled = *enabled;
+        }
+        EditPatch::LocalRemove { id } => {
+            let before = next.local_regions.len();
+            next.local_regions.retain(|region| region.id != *id);
+            if next.local_regions.len() == before {
+                return Err(LedgerError::Document(DocumentError::LocalRegionMissing));
+            }
         }
         EditPatch::Framing(framing) => {
             // 补丁是请求不是存档：等价四分之一转（例如 4 次）先归一成 0…3 再校验。
@@ -866,7 +973,7 @@ mod tests {
     };
     use lumicraft_core::{
         BandAdjust, ColorMix, CropRect, CurveChannel, DocumentError, Domain, EditDocument, Framing,
-        GradientEnd, HueBand, LinearGradient, ParamKey, ParamValue, SourceKind,
+        GradientEnd, HueBand, LocalRegion, ParamKey, ParamValue, SourceKind,
     };
 
     const EXTENT: (u32, u32) = (200, 100);
@@ -891,12 +998,36 @@ mod tests {
         }))
     }
 
+    fn local(ev_local: f32) -> LocalRegion {
+        LocalRegion::linear(
+            1,
+            GradientEnd { x: 0.0, y: 0.0 },
+            GradientEnd { x: 100.0, y: 0.0 },
+            ev_local,
+        )
+    }
+
     fn grad(ev_local: f32) -> EditPatch {
-        EditPatch::Gradient(Some(LinearGradient {
-            start: GradientEnd { x: 0.0, y: 0.0 },
-            end: GradientEnd { x: 100.0, y: 0.0 },
-            exposure_ev: ev_local,
-        }))
+        EditPatch::LocalRegion(local(ev_local))
+    }
+
+    fn local_ev(doc: &EditDocument) -> f32 {
+        doc.local_regions
+            .first()
+            .map_or(0.0, |region| region.param("exposure.ev"))
+    }
+
+    fn linear_region(id: u32, ev: f32) -> LocalRegion {
+        LocalRegion::linear(
+            id,
+            GradientEnd { x: 0.0, y: 0.0 },
+            GradientEnd { x: 100.0, y: 0.0 },
+            ev,
+        )
+    }
+
+    fn region_count(doc: &EditDocument) -> usize {
+        doc.local_regions.len()
     }
 
     fn drag(ledger: &mut EditLedger, values: &[f32]) -> CommitOutcome {
@@ -1045,6 +1176,125 @@ mod tests {
     }
 
     #[test]
+    fn local_patches_are_located_by_id_and_whitelist_their_params() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        // 新建：按 ID 插入；局部白名单外的 key 整批拒绝
+        l.apply(token, &[EditPatch::LocalRegion(linear_region(3, 1.0))])
+            .unwrap();
+        assert_eq!(region_count(l.candidate()), 1);
+        l.apply(
+            token,
+            &[EditPatch::LocalParam {
+                id: 3,
+                key: "tone.highlights".into(),
+                value: ParamValue::F32(-0.5),
+            }],
+        )
+        .unwrap();
+        let region = l
+            .candidate()
+            .local_regions
+            .iter()
+            .find(|region| region.id == 3)
+            .expect("选区仍在");
+        assert_eq!(region.param("tone.highlights"), -0.5);
+        assert!(matches!(
+            l.apply(
+                token,
+                &[EditPatch::LocalParam {
+                    id: 3,
+                    key: "color.saturation".into(),
+                    value: ParamValue::F32(1.0),
+                }]
+            ),
+            Err(LedgerError::Document(DocumentError::LocalParamKey(_)))
+        ));
+        // 编辑一个区不写别区；停用与删除都按 ID 定位
+        l.apply(token, &[EditPatch::LocalRegion(linear_region(4, 0.25))])
+            .unwrap();
+        l.apply(
+            token,
+            &[EditPatch::LocalParam {
+                id: 3,
+                key: "exposure.ev".into(),
+                value: ParamValue::F32(2.0),
+            }],
+        )
+        .unwrap();
+        let candidate = l.candidate();
+        assert_eq!(region_count(candidate), 2);
+        assert_eq!(
+            candidate
+                .local_regions
+                .iter()
+                .find(|region| region.id == 4)
+                .unwrap()
+                .param("exposure.ev"),
+            0.25,
+            "编辑 3 号不得串到 4 号"
+        );
+        l.apply(
+            token,
+            &[EditPatch::LocalEnabled {
+                id: 4,
+                enabled: false,
+            }],
+        )
+        .unwrap();
+        assert!(
+            !l.candidate()
+                .local_regions
+                .iter()
+                .find(|region| region.id == 4)
+                .unwrap()
+                .enabled
+        );
+        l.apply(token, &[EditPatch::LocalRemove { id: 3 }]).unwrap();
+        assert_eq!(region_count(l.candidate()), 1);
+        assert!(matches!(
+            l.apply(token, &[EditPatch::LocalRemove { id: 3 }]),
+            Err(LedgerError::Document(DocumentError::LocalRegionMissing))
+        ));
+        l.commit(token).unwrap();
+    }
+
+    #[test]
+    fn ninth_local_region_is_refused_as_a_whole() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        let patches: Vec<EditPatch> = (1..=9)
+            .map(|index| EditPatch::LocalRegion(linear_region(index, 0.5)))
+            .collect();
+        assert!(matches!(
+            l.apply(token, &patches),
+            Err(LedgerError::Document(DocumentError::LocalRegionCount))
+        ));
+        // 整批拒绝：一个选区都不落地
+        assert_eq!(region_count(l.candidate()), 0);
+    }
+
+    #[test]
+    fn context_invalidation_rejects_late_apply_and_gives_controlled_commit() {
+        let mut l = ledger();
+        let intent = 7u64;
+        let token = l.begin_intent(intent).unwrap();
+        l.invalidate_context();
+        // 失效后草稿与登记意图都已取消：补丁与确认都被拒
+        assert!(l.apply_intent(token, intent, 1, &[grad(1.0)]).is_err());
+        // 迟到确认：受控回执，不建修订、不复活草稿，也不再堵住新意图
+        let outcome = l.commit_intent(token, intent).unwrap();
+        assert!(matches!(outcome, CommitOutcome::Unchanged { .. }));
+        let fresh = l.begin_intent(intent + 1).unwrap();
+        l.apply_intent(fresh, intent + 1, 1, &[grad(2.0)]).unwrap();
+        l.commit_intent(fresh, intent + 1).unwrap();
+        assert!(matches!(
+            l.confirmed().local_regions.first(),
+            Some(region) if region.param("exposure.ev") == 2.0
+        ));
+    }
+
+    #[test]
     fn undo_and_redo_issue_new_revisions_and_restore_full_document() {
         let mut l = ledger();
         drag(&mut l, &[1.0]); // rev1: 全局 +1
@@ -1064,7 +1314,7 @@ mod tests {
         assert!(back.revision > 2, "修订必须单调递增");
         assert_eq!(ev_of(&back.document), 1.0);
         assert!(back.document.crop.is_none());
-        assert!(back.document.gradient.is_none());
+        assert_eq!(back.document.local_regions.len(), 0, "撤销后选区整条消失");
         assert_eq!(l.confirmed(), &back.document);
         // 撤销两次才回到第一次手势之前的完整基线
         let to_base = l.undo().unwrap();
@@ -1079,7 +1329,7 @@ mod tests {
         assert_eq!(again.revision, 6);
         assert_eq!(ev_of(&again.document), 1.0);
         assert!(again.document.crop.is_some());
-        assert!(again.document.gradient.is_some());
+        assert_ne!(again.document.local_regions, Vec::new());
         // 重做回到的是"撤销前那份内容"，内容身份必须逐字节相同
         assert_eq!(again.document.content_key(), committed_key);
         assert_eq!(l.undo_depth(), 2);
@@ -1095,24 +1345,24 @@ mod tests {
         l.commit(token).unwrap();
         let with_local = l.confirmed().clone();
         assert_eq!(ev_of(&with_local), 1.5);
-        assert_eq!(with_local.gradient.unwrap().exposure_ev, -2.0);
+        assert_eq!(local_ev(&with_local), -2.0);
         l.undo().unwrap();
         let only_global = l.confirmed();
         assert_eq!(ev_of(only_global), 1.5, "撤销局部不影响全局");
-        assert!(only_global.gradient.is_none());
+        assert_eq!(only_global.local_regions.len(), 0);
         // 先 redo 把局部带回来，再改全局：改全局不得动局部
         l.redo().unwrap();
-        assert_eq!(l.confirmed().gradient.unwrap().exposure_ev, -2.0);
+        assert_eq!(local_ev(l.confirmed()), -2.0);
         let token = l.begin_gesture().unwrap();
         l.apply(token, &[ev(-1.0)]).unwrap();
         l.commit(token).unwrap();
         let both = l.confirmed();
         assert_eq!(ev_of(both), -1.0);
-        assert_eq!(both.gradient.as_ref().unwrap().exposure_ev, -2.0);
+        assert_eq!(local_ev(both), -2.0);
         // 撤销回到"只改全局之前"：局部仍在，全局回到 +1.5
         l.undo().unwrap();
         assert_eq!(ev_of(l.confirmed()), 1.5);
-        assert_eq!(l.confirmed().gradient.as_ref().unwrap().exposure_ev, -2.0);
+        assert_eq!(local_ev(l.confirmed()), -2.0);
     }
 
     #[test]
@@ -1258,11 +1508,12 @@ mod tests {
         assert!(matches!(
             l.apply(
                 token,
-                &[EditPatch::Gradient(Some(LinearGradient {
-                    start: GradientEnd { x: 0.0, y: 0.0 },
-                    end: GradientEnd { x: 0.5, y: 0.0 },
-                    exposure_ev: 1.0,
-                }))]
+                &[EditPatch::LocalRegion(LocalRegion::linear(
+                    2,
+                    GradientEnd { x: 0.0, y: 0.0 },
+                    GradientEnd { x: 0.5, y: 0.0 },
+                    1.0,
+                ))]
             ),
             Err(LedgerError::Document(_))
         ));
@@ -1270,14 +1521,15 @@ mod tests {
         assert!(matches!(
             l.apply(
                 token,
-                &[EditPatch::Gradient(Some(LinearGradient {
-                    start: GradientEnd {
+                &[EditPatch::LocalRegion(LocalRegion::linear(
+                    2,
+                    GradientEnd {
                         x: f32::NAN,
                         y: 0.0,
                     },
-                    end: GradientEnd { x: 10.0, y: 0.0 },
-                    exposure_ev: 1.0,
-                }))]
+                    GradientEnd { x: 10.0, y: 0.0 },
+                    1.0,
+                ))]
             ),
             Err(LedgerError::Document(_))
         ));
@@ -1435,7 +1687,7 @@ mod tests {
         assert_eq!(global_of(&draft, "tone.contrast"), 0.0);
         assert_eq!(ev_of(&draft), 1.0);
         assert_eq!(draft.crop, confirmed.crop);
-        assert_eq!(draft.gradient, confirmed.gradient);
+        assert_eq!(draft.local_regions, confirmed.local_regions);
         assert_eq!(l.render_generation(), generation);
         assert_eq!(l.revision(), 1);
         assert_eq!(l.undo_depth(), 1);

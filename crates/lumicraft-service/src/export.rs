@@ -200,7 +200,7 @@ mod tests {
             source_kind: lumicraft_core::SourceKind::Ordinary,
             params: ParamSet::new(),
             crop: None,
-            gradient: None,
+            local_regions: Vec::new(),
             framing: lumicraft_core::Framing::NEUTRAL,
             curves: lumicraft_core::Curves::default(),
             color_mix: lumicraft_core::ColorMix::default(),

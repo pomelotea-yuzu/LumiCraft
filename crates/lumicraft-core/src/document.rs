@@ -1,4 +1,4 @@
-//! 编辑文档（C04 任务 1.1 冻结的 Schema v1）。
+//! 编辑文档（C04 起冻结；C07 起 Schema v3）。
 //!
 //! 一句话分工：**文档只描述"这张照片被修成什么样"**。视口尺寸、缩放、平移、前后对比
 //! 状态、当前工具、撤销历史、派生像素与渲染计划都不进来——它们会因为拖窗口而变，一旦入档
@@ -7,13 +7,13 @@
 //! 可编辑切片，对应几种坐标无关的内容：
 //! - 全局：C05 冻结的十四项稳定 key（[`crate::C05_KEYS`]；C03 的三项仍是其历史子集）；
 //! - 构图：构图角（[`Framing`]）＋一个轴对齐裁剪矩形，**整数半开区间**，锚在构图网格 G；
-//! - 构图之外的局部几何：唯一一条线性渐变，携带两个**源网格 S** 端点与一个局部曝光 EV；
+//! - 局部：一组可独立选择、修改、停用与删除的选区（[`crate::LocalRegion`]），几何在**源网格 S**；
 //! - 深入调色：四条点曲线（[`Curves`]）与八色域颜色混合（[`ColorMix`]），与全局参数互不覆盖。
 //!
-//! "全局／局部"是**目标维度**，不是两套同义 key：局部曝光直接复用 `exposure.ev` 的
-//! f32／EV／值域／默认值定义，但它的算子语义是显影后的局部增益，永不写回 RAW 显影参数。
+//! "全局／局部"是**目标维度**，不是两套同义 key：局部曝光、高光、阴影直接复用同名全局参数
+//! 的 f32／EV／值域／默认值定义，但它们的算子语义是显影后的局部增益，永不写回 RAW 显影参数。
 //!
-//! 坐标只有一次转换（设计 §D1）：渐变与质感邻域始终在 S；四分之一转之后的基准网格、
+//! 坐标只有一次转换（设计 §D1）：选区与质感邻域始终在 S；四分之一转之后的基准网格、
 //! 细转之后的 G、裁框与成片网格 O 都由构图角派生。裁框存 G 上的整数框，**不再**存 S 上的
 //! 绝对位置——否则转 90° 就要重写一遍用户已经确认的裁剪。
 
@@ -21,13 +21,18 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::local::{LOCAL_ADJUSTMENT_KEYS, LocalRegion, validate_regions};
 use crate::param::{ParamSet, ParamValue, SourceKind, spec_for_str};
 use crate::plan::digest;
 
 /// 文档 schema 版本。与 `user_version`、成像版本互相独立校验（设计 §D3）。
 ///
-/// v1（C04/C05）只有全局、裁剪与渐变；v2 增加构图角、曲线与颜色混合。
-pub const DOCUMENT_SCHEMA_VERSION: u32 = 2;
+/// v1（C04/C05）只有全局、裁剪与渐变；v2（C06）增加构图角、曲线与颜色混合；
+/// v3（C07）把单条渐变换成多选区 `local_regions`。
+pub const DOCUMENT_SCHEMA_VERSION: u32 = 3;
+
+/// C06 的文档 schema：单条线性渐变，无多选区。读档时按当时的规则校验。
+pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 2;
 
 /// C04／C05 的文档 schema：只有全局、裁剪与渐变，读档时按当时的规则校验。
 pub const LEGACY_DOCUMENT_SCHEMA_VERSION: u32 = 1;
@@ -55,8 +60,8 @@ pub const BAND_AXIS_LIMIT: i16 = 100;
 /// 全局作用域开放的 key，顺序即对外呈现顺序（C05 十四项）。
 pub use crate::param::C05_KEYS as GLOBAL_PARAM_KEYS;
 
-/// 局部作用域唯一开放的 key：C04 只给渐变提供曝光。
-pub const LOCAL_PARAM_KEYS: [&str; 1] = ["exposure.ev"];
+/// 局部作用域开放的 key：C07 起为曝光、高光、阴影（复用全局同名规格）。
+pub const LOCAL_PARAM_KEYS: [&str; 3] = LOCAL_ADJUSTMENT_KEYS;
 
 /// 参数作用域。同一 key 在两个作用域里含义不同，因此**必须**随请求显式携带。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,6 +122,24 @@ pub enum DocumentError {
     GradientTooClose,
     /// 局部曝光不满足 `exposure.ev` 的规格（非有限或越界）。
     LocalExposure(Option<String>),
+    /// 选区数量超过单图上限。
+    LocalRegionCount,
+    /// 选区 ID 为零或在同一文档里重复。
+    LocalRegionId,
+    /// 补丁指向的选区不存在。
+    LocalRegionMissing,
+    /// 选区几何退化（半径／羽化越界、端点太近、空笔画等）。
+    LocalGeometry,
+    /// 选区几何含非有限坐标。
+    LocalNotFinite,
+    /// 选区中心或线性端点越出源边界。
+    LocalOutOfBounds,
+    /// 笔画数或点数超过上限。
+    LocalBrushLimits,
+    /// 局部参数不在白名单内。
+    LocalParamKey(String),
+    /// 局部参数不满足规格。
+    LocalParam,
     /// 四分之一转次数越出 0…3。
     QuarterTurnsOutOfRange,
     /// 细转角度越出 ±45.0°。
@@ -156,6 +179,15 @@ impl fmt::Display for DocumentError {
             Self::GradientOutOfBounds => write!(f, "geometry.gradient_out_of_bounds"),
             Self::GradientTooClose => write!(f, "geometry.gradient_too_close"),
             Self::LocalExposure(_) => write!(f, "param.invalid_local_exposure"),
+            Self::LocalRegionCount => write!(f, "local.region_count"),
+            Self::LocalRegionId => write!(f, "local.region_id"),
+            Self::LocalRegionMissing => write!(f, "local.region_missing"),
+            Self::LocalGeometry => write!(f, "local.geometry"),
+            Self::LocalNotFinite => write!(f, "local.not_finite"),
+            Self::LocalOutOfBounds => write!(f, "local.out_of_bounds"),
+            Self::LocalBrushLimits => write!(f, "local.brush_limits"),
+            Self::LocalParamKey(k) => write!(f, "local.param_key ({k})"),
+            Self::LocalParam => write!(f, "local.param_invalid"),
             Self::QuarterTurnsOutOfRange => write!(f, "geometry.quarter_turns"),
             Self::FineAngleOutOfRange => write!(f, "geometry.fine_angle"),
             Self::CropRequiredForAngle => write!(f, "geometry.crop_required"),
@@ -768,8 +800,8 @@ pub struct EditDocument {
     pub global: ParamSet,
     /// 成片裁框：构图网格 G 上的整数半开区间；`None` 在零细转时表示整个 G。
     pub crop: Option<CropRect>,
-    /// 唯一的线性渐变；`None` 表示无局部调整。端点始终在源网格 S。
-    pub gradient: Option<LinearGradient>,
+    /// 局部选区表：有序、ID 唯一、几何在源网格 S。空表示无局部调整。
+    pub local_regions: Vec<LocalRegion>,
     /// 构图角：四分之一转与细转。
     pub framing: Framing,
     /// 四条点曲线；全 `None` 表示不调曲线。
@@ -784,7 +816,7 @@ impl Default for EditDocument {
             schema: DOCUMENT_SCHEMA_VERSION,
             global: ParamSet::new(),
             crop: None,
-            gradient: None,
+            local_regions: Vec::new(),
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
@@ -793,7 +825,7 @@ impl Default for EditDocument {
 }
 
 impl EditDocument {
-    /// 默认基线：全局默认值、无裁剪、无渐变、零构图、中性曲线与颜色混合。
+    /// 默认基线：全局默认值、无裁剪、无选区、零构图、中性曲线与颜色混合。
     /// 无档打开时用它，但**不写库**（设计 §1）。
     #[must_use]
     pub fn baseline() -> Self {
@@ -803,7 +835,7 @@ impl EditDocument {
     #[must_use]
     pub fn is_baseline(&self) -> bool {
         self.crop.is_none()
-            && self.gradient.is_none()
+            && self.local_regions.is_empty()
             && self.global.is_empty()
             && self.framing.is_neutral()
             && self.curves.is_neutral()
@@ -829,9 +861,7 @@ impl EditDocument {
         // 构图几何一次判完：非零细转缺框、裁框越出 G、或越出有效源四边形。
         // 零细转时 G 就是四分之一转后的整数网格，边界比较保持整数。
         crate::geometry::FrameGeometry::new(extent.into(), self.framing, self.crop)?;
-        if let Some(gradient) = &self.gradient {
-            gradient.validate(extent)?;
-        }
+        validate_regions(&self.local_regions, extent, source)?;
         self.curves.validate()?;
         self.color_mix.validate()?;
         Ok(())
@@ -854,6 +884,15 @@ impl EditDocument {
             self.crop = None;
         }
         self.curves = self.curves.normalized();
+        for region in &mut self.local_regions {
+            let keys: Vec<String> = region
+                .params
+                .iter()
+                .filter(|(key, value)| is_default_value(key, value))
+                .map(|(key, _)| key.to_string())
+                .collect();
+            region.params.remove_many(&keys);
+        }
         if self
             .global
             .iter()
@@ -876,7 +915,7 @@ impl EditDocument {
         let normalized = self.clone().normalized(extent);
         normalized.global_defaults_are_untouched()
             && normalized.crop.is_none()
-            && normalized.gradient.is_none()
+            && normalized.local_regions.is_empty()
             && normalized.framing.is_neutral()
             && normalized.curves.is_neutral()
             && normalized.color_mix.is_neutral()
@@ -899,8 +938,8 @@ impl EditDocument {
             self.schema.to_string(),
             "crop".to_string(),
             crate::plan::canonical_crop(self.crop),
-            "gradient".to_string(),
-            crate::plan::canonical_gradient(self.gradient),
+            "local_regions".to_string(),
+            crate::local::canonical_regions(&self.local_regions, true, false),
             "framing".to_string(),
             crate::plan::canonical_framing(self.framing),
             "curves".to_string(),
@@ -1000,7 +1039,8 @@ impl LegacyDocument {
         Ok(())
     }
 
-    /// 等价映入当前文档：零构图角、中性曲线与颜色混合，裁框与渐变**原样保留**。
+    /// 等价映入当前文档：零构图角、中性曲线与颜色混合，裁框**原样保留**，
+    /// 旧渐变按稳定 ID 映为一个启用的线性选区（零 EV 也保留几何）。
     ///
     /// 零构图时 G 与 S 逐像素对齐，旧框因此不需要重算。
     #[must_use]
@@ -1009,10 +1049,93 @@ impl LegacyDocument {
             schema: DOCUMENT_SCHEMA_VERSION,
             global: self.global,
             crop: self.crop,
-            gradient: self.gradient,
+            local_regions: migrate_gradient(self.gradient),
             ..EditDocument::baseline()
         }
     }
+}
+
+/// C06 的文档形态（schema 2）：构图角、曲线、颜色混合与**唯一一条**线性渐变。
+///
+/// 读档时先按当时的规则校验原文，通过后才 `into_current`；与 v1 同一套"先校验后迁移"，
+/// 不把新字段的默认值补进去再校验。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviousDocument {
+    /// 必须是 [`PREVIOUS_DOCUMENT_SCHEMA_VERSION`]。
+    pub schema: u32,
+    pub global: ParamSet,
+    pub crop: Option<CropRect>,
+    pub gradient: Option<LinearGradient>,
+    pub framing: Framing,
+    pub curves: Curves,
+    pub color_mix: ColorMix,
+}
+
+impl PreviousDocument {
+    /// 严格解析：未知字段、缺字段、类型错都算坏记录。
+    ///
+    /// # Errors
+    ///
+    /// [`DocumentError::Malformed`] 或 [`DocumentError::UnsupportedSchema`]。
+    pub fn from_json(text: &str) -> Result<Self, DocumentError> {
+        let document: Self = serde_json::from_str(text).map_err(|_| DocumentError::Malformed)?;
+        if document.schema != PREVIOUS_DOCUMENT_SCHEMA_VERSION {
+            return Err(DocumentError::UnsupportedSchema(document.schema));
+        }
+        Ok(document)
+    }
+
+    /// 序列化为 C06 版 typed JSON（读档测试与服务端取证共用）。
+    ///
+    /// # Errors
+    ///
+    /// 序列化器失败时返回 [`DocumentError::Malformed`]。
+    pub fn to_json(&self) -> Result<String, DocumentError> {
+        serde_json::to_string(self).map_err(|_| DocumentError::Malformed)
+    }
+
+    /// 按 C06 的规则校验：全局白名单、构图几何、渐变与曲线／颜色混合。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`DocumentError`]。
+    pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), DocumentError> {
+        validate_global_params(&self.global, source)?;
+        self.framing.validate()?;
+        crate::geometry::FrameGeometry::new(extent.into(), self.framing, self.crop)?;
+        if let Some(gradient) = &self.gradient {
+            gradient.validate(extent)?;
+        }
+        self.curves.validate()?;
+        self.color_mix.validate()?;
+        Ok(())
+    }
+
+    /// 等价映入当前文档：渐变迁为一个启用线性选区，其余字段原样保留。
+    #[must_use]
+    pub fn into_current(self) -> EditDocument {
+        EditDocument {
+            schema: DOCUMENT_SCHEMA_VERSION,
+            global: self.global,
+            crop: self.crop,
+            local_regions: migrate_gradient(self.gradient),
+            framing: self.framing,
+            curves: self.curves,
+            color_mix: self.color_mix,
+        }
+    }
+}
+
+/// 旧单渐变 → 多选区：稳定 ID 为 1，启用，端点和 EV 原值保留（零 EV 也保留几何）。
+///
+/// 迁移只发生一次；新档不再写 `gradient`，因此不存在"旧字段混入新档"的歧义。
+#[must_use]
+pub fn migrate_gradient(gradient: Option<LinearGradient>) -> Vec<LocalRegion> {
+    gradient
+        .map(|gradient| LocalRegion::linear(1, gradient.start, gradient.end, gradient.exposure_ev))
+        .into_iter()
+        .collect()
 }
 
 impl From<crate::ParamError> for DocumentError {
@@ -1072,8 +1195,10 @@ mod tests {
         BandAdjust, CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves,
         DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, Framing, GLOBAL_PARAM_KEYS,
         GradientEnd, HueBand, LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LegacyDocument,
-        LinearGradient, MAX_QUARTER_TURNS, ParamScope, ToneCurve, local_exposure_spec,
+        LinearGradient, MAX_QUARTER_TURNS, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope,
+        PreviousDocument, ToneCurve, local_exposure_spec, migrate_gradient,
     };
+    use crate::local::{LocalRegion, RegionGeometry};
     use crate::param::{Domain, ParamKey, ParamValue, SourceKind};
 
     const EXTENT: (u32, u32) = (100, 50);
@@ -1137,7 +1262,10 @@ mod tests {
                 "detail.dehaze",
             ]
         );
-        assert_eq!(LOCAL_PARAM_KEYS, ["exposure.ev"]);
+        assert_eq!(
+            LOCAL_PARAM_KEYS,
+            ["exposure.ev", "tone.highlights", "tone.shadows"]
+        );
         assert!(ParamScope::Global.accepts("exposure.ev"));
         assert!(ParamScope::Local.accepts("exposure.ev"));
         assert!(!ParamScope::Local.accepts("color.temperature"));
@@ -1376,11 +1504,24 @@ mod tests {
         );
         // 端点末位变化必须可分辨，否则重开后会"看不出改了哪里"
         let g1 = EditDocument {
-            gradient: Some(gradient((0.0, 0.0), (50.0, 25.0), 1.0)),
+            local_regions: vec![LocalRegion::linear(
+                1,
+                GradientEnd { x: 0.0, y: 0.0 },
+                GradientEnd { x: 50.0, y: 25.0 },
+                1.0,
+            )],
             ..EditDocument::baseline()
         };
         let g2 = EditDocument {
-            gradient: Some(gradient((0.0, 0.0), (50.0, 25.000_004), 1.0)),
+            local_regions: vec![LocalRegion::linear(
+                1,
+                GradientEnd { x: 0.0, y: 0.0 },
+                GradientEnd {
+                    x: 50.0,
+                    y: 25.000_004,
+                },
+                1.0,
+            )],
             ..EditDocument::baseline()
         };
         assert_ne!(g1.content_key(), g2.content_key());
@@ -1424,7 +1565,12 @@ mod tests {
                 width: 6,
                 height: 7,
             }),
-            gradient: Some(gradient((1.0, 2.0), (30.0, 40.0), -0.75)),
+            local_regions: vec![LocalRegion::linear(
+                1,
+                GradientEnd { x: 1.0, y: 2.0 },
+                GradientEnd { x: 30.0, y: 40.0 },
+                -0.75,
+            )],
             framing: Framing {
                 quarter_turns: 1,
                 angle_tenths: -25,
@@ -1439,24 +1585,24 @@ mod tests {
         let text = doc.to_json().unwrap();
         // typed JSON：值带类型标签，schema 号自描述，字段名稳定
         assert!(text.contains("\"f32\":1.5"), "{text}");
-        assert!(text.contains("\"schema\":2"), "{text}");
+        assert!(text.contains("\"schema\":3"), "{text}");
         assert!(text.contains("\"quarter_turns\":1"), "{text}");
         assert!(text.contains("\"hue_shift\":-12"), "{text}");
         let back = EditDocument::from_json(&text).unwrap();
         assert_eq!(back.content_key(), doc.content_key());
-        assert_eq!(back.gradient, doc.gradient);
+        assert_eq!(back.local_regions, doc.local_regions);
         assert_eq!(back.crop, doc.crop);
         assert_eq!(back.framing, doc.framing);
         assert_eq!(back.curves, doc.curves);
         assert_eq!(back.color_mix, doc.color_mix);
 
-        let unknown_field = text.replace("\"schema\":2", "\"schema\":2,\"tool\":\"crop\"");
+        let unknown_field = text.replace("\"schema\":3", "\"schema\":3,\"tool\":\"crop\"");
         assert_eq!(
             EditDocument::from_json(&unknown_field),
             Err(DocumentError::Malformed),
             "未知字段必须当坏记录，不能被忽略"
         );
-        let missing = "{\"schema\":2}";
+        let missing = "{\"schema\":3}";
         assert_eq!(
             EditDocument::from_json(missing),
             Err(DocumentError::Malformed),
@@ -1467,16 +1613,22 @@ mod tests {
             EditDocument::from_json(&renamed),
             Err(DocumentError::Malformed)
         );
-        let legacy = text.replace("\"schema\":2", "\"schema\":1");
+        let legacy = text.replace("\"schema\":3", "\"schema\":1");
         assert_eq!(
             EditDocument::from_json(&legacy),
             Err(DocumentError::UnsupportedSchema(1)),
-            "v1 由存档层按旧版白名单迁移，core 只认 v2"
+            "v1 由存档层按旧版白名单迁移，core 只认 v3"
         );
-        let future = text.replace("\"schema\":2", "\"schema\":3");
+        let previous = text.replace("\"schema\":3", "\"schema\":2");
+        assert_eq!(
+            EditDocument::from_json(&previous),
+            Err(DocumentError::UnsupportedSchema(2)),
+            "v2 同样由存档层迁移"
+        );
+        let future = text.replace("\"schema\":3", "\"schema\":4");
         assert_eq!(
             EditDocument::from_json(&future),
-            Err(DocumentError::UnsupportedSchema(3))
+            Err(DocumentError::UnsupportedSchema(4))
         );
         assert_eq!(
             EditDocument::from_json("not json"),
@@ -2052,7 +2204,7 @@ mod tests {
         assert!(current.curves.is_neutral());
         assert!(current.color_mix.is_neutral());
         assert_eq!(current.crop, legacy.crop);
-        assert_eq!(current.gradient, legacy.gradient);
+        assert_eq!(current.local_regions, migrate_gradient(legacy.gradient));
         assert_eq!(
             current.global.f32(&ParamKey::new(Domain::Exposure, "ev")),
             1.0
@@ -2066,6 +2218,68 @@ mod tests {
         assert_eq!(
             LegacyDocument::from_json(&extra),
             Err(DocumentError::Malformed)
+        );
+    }
+
+    #[test]
+    fn previous_documents_migrate_the_single_gradient_into_one_enabled_region() {
+        let previous = PreviousDocument {
+            schema: PREVIOUS_DOCUMENT_SCHEMA_VERSION,
+            global: doc_with_global("exposure.ev", 0.5).global,
+            crop: Some(CropRect {
+                x: 2,
+                y: 3,
+                width: 40,
+                height: 30,
+            }),
+            gradient: Some(gradient((1.0, 2.0), (60.0, 40.0), -0.75)),
+            framing: Framing {
+                quarter_turns: 1,
+                angle_tenths: 0,
+            },
+            curves: Curves::default(),
+            color_mix: ColorMix::default(),
+        };
+        let text = previous.to_json().unwrap();
+        assert!(text.contains("\"schema\":2"), "{text}");
+        let back = PreviousDocument::from_json(&text).unwrap();
+        assert_eq!(back, previous);
+        back.clone().validate(EXTENT, SourceKind::Ordinary).unwrap();
+        let current = back.into_current();
+        assert_eq!(current.schema, DOCUMENT_SCHEMA_VERSION);
+        assert_eq!(current.crop, previous.crop);
+        assert_eq!(current.framing, previous.framing);
+        assert_eq!(current.local_regions.len(), 1);
+        let region = &current.local_regions[0];
+        assert_eq!(region.id, 1);
+        assert!(region.enabled);
+        assert_eq!(
+            region.geometry,
+            RegionGeometry::Linear {
+                start: GradientEnd { x: 1.0, y: 2.0 },
+                end: GradientEnd { x: 60.0, y: 40.0 },
+            }
+        );
+        assert_eq!(region.param("exposure.ev"), -0.75);
+        // 零 EV 的旧渐变也保留几何：它仍是一个可选中的选区
+        let zero = PreviousDocument {
+            gradient: Some(gradient((0.0, 0.0), (10.0, 0.0), 0.0)),
+            ..previous
+        };
+        let current = zero.into_current();
+        assert_eq!(current.local_regions.len(), 1);
+        assert!(current.local_regions[0].params.is_empty());
+        assert!(current.local_regions[0].geometry.is_effective());
+        // v2 只认自己的 schema 与七个字段
+        assert_eq!(
+            PreviousDocument::from_json(&text.replace("\"schema\":2", "\"schema\":3")),
+            Err(DocumentError::UnsupportedSchema(3))
+        );
+        let extra = text.replace("\"schema\":2", "\"schema\":2,\"local_regions\":[]");
+        assert_eq!(
+            PreviousDocument::from_json(&extra),
+            Err(DocumentError::Malformed),
+            "旧档不得混入新字段"
         );
     }
 }

@@ -441,7 +441,7 @@ pub fn snapshot_for(
         source_kind: source.source_kind(),
         params,
         crop: None,
-        gradient: None,
+        local_regions: Vec::new(),
         framing: lumicraft_core::Framing::NEUTRAL,
         curves: lumicraft_core::Curves::default(),
         color_mix: lumicraft_core::ColorMix::default(),
@@ -457,7 +457,7 @@ pub fn snapshot_for(
 
 /// 按编辑文档构造快照（C04 任务 2.1）。
 ///
-/// 全局参数、裁剪与局部渐变一次带入：**成像描述只有一个来源**，导出与预览不可能
+/// 全局参数、裁剪与局部选区一次带入：**成像描述只有一个来源**，导出与预览不可能
 /// 各拿一份"半个文档"。版本标记仍由 io 统一持有。
 #[must_use]
 pub fn snapshot_with_document(
@@ -467,7 +467,7 @@ pub fn snapshot_with_document(
 ) -> lumicraft_core::ImagingSnapshot {
     let mut snapshot = snapshot_for(source, document.global.clone(), revision);
     snapshot.crop = document.crop;
-    snapshot.gradient = document.gradient;
+    snapshot.local_regions.clone_from(&document.local_regions);
     // C06：构图角与两组颜色是同一份确认文档的一部分，预览与导出共用
     snapshot.framing = document.framing;
     snapshot.curves = document.curves.clone();

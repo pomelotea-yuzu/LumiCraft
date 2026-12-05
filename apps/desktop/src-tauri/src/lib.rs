@@ -568,6 +568,7 @@ pub fn run() {
             production::prod_undo,
             production::prod_redo,
             production::prod_edit_status,
+            production::prod_edit_context_bump,
             production::prod_document,
             production::prod_save_retry,
             production::prod_leave_request,

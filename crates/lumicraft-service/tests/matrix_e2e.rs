@@ -7,14 +7,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lumicraft_core::{ParamValue, PixelRegion, RenderTarget};
+use lumicraft_core::{LocalRegion, ParamValue, PixelRegion, RenderTarget};
 use lumicraft_io::{Faults, IoError};
 use lumicraft_service::budget::{BudgetConfig, BudgetKind};
 use lumicraft_service::faults::{FaultInjector, FaultPoint};
 use lumicraft_service::preview::PreviewTask;
 use lumicraft_service::{
     CancelOutcome, CropRect, EditPatch, EditorService, ExportSpec, ExportStart, GradientEnd,
-    LinearGradient, OutputFormat, PreviewDecision, PreviewEvent, ServiceError, ViewportSignature,
+    OutputFormat, PreviewDecision, PreviewEvent, ServiceError, ViewportSignature,
 };
 
 static DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -748,11 +748,12 @@ fn v16b_crop_and_local_change_identity_not_the_develop_cache() {
     service
         .draft_apply(
             local,
-            &[EditPatch::Gradient(Some(LinearGradient {
-                start: GradientEnd { x: 0.0, y: 0.0 },
-                end: GradientEnd { x: 2.0, y: 2.0 },
-                exposure_ev: 1.0,
-            }))],
+            &[EditPatch::LocalRegion(LocalRegion::linear(
+                1,
+                GradientEnd { x: 0.0, y: 0.0 },
+                GradientEnd { x: 2.0, y: 2.0 },
+                1.0,
+            ))],
         )
         .unwrap();
     service.draft_commit(local).unwrap();

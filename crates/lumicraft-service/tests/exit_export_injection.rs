@@ -15,7 +15,7 @@ mod ramp;
 
 use lumicraft_core::{
     BandAdjust, CropRect, CurveChannel, CurvePoint, Extent, FrameGeometry, Framing, GradientEnd,
-    HueBand, LinearGradient, ParamValue, RenderTarget, ToneCurve, fit_crop,
+    HueBand, LocalRegion, ParamValue, RenderTarget, ToneCurve, fit_crop,
 };
 use lumicraft_io::Faults;
 use lumicraft_service::archive::{Archive, SourceBinding};
@@ -305,11 +305,12 @@ fn export_failure_is_attributed_to_the_task_not_to_the_photo() {
                     width: 18,
                     height: 12,
                 })),
-                EditPatch::Gradient(Some(LinearGradient {
-                    start: GradientEnd { x: 0.0, y: 0.0 },
-                    end: GradientEnd { x: 40.0, y: 0.0 },
-                    exposure_ev: 1.0,
-                })),
+                EditPatch::LocalRegion(LocalRegion::linear(
+                    1,
+                    GradientEnd { x: 0.0, y: 0.0 },
+                    GradientEnd { x: 40.0, y: 0.0 },
+                    1.0,
+                )),
             ],
         )
         .unwrap();

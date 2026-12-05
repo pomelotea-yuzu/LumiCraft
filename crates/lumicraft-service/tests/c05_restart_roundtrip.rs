@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lumicraft_core::{ImagingSnapshot, ParamValue, PixelRegion, RenderTarget};
+use lumicraft_core::{ImagingSnapshot, LocalRegion, ParamValue, PixelRegion, RenderTarget};
 use lumicraft_service::{
     ArchiveNote, CropRect, EditDocument, EditPatch, EditorService, ExportSpec, ExportStart,
     GradientEnd, LinearGradient, OutputFormat, PreviewDecision, PreviewEvent, SaveState,
@@ -161,7 +161,15 @@ fn apply_state(
         })
         .collect();
     patches.push(EditPatch::Crop(crop));
-    patches.push(EditPatch::Gradient(gradient));
+    match gradient {
+        Some(gradient) => patches.push(EditPatch::LocalRegion(LocalRegion::linear(
+            1,
+            gradient.start,
+            gradient.end,
+            gradient.exposure_ev,
+        ))),
+        None => patches.push(EditPatch::LocalRemove { id: 1 }),
+    }
     let gesture = service.begin_gesture().expect("登记手势");
     service
         .draft_apply(gesture, &patches)
@@ -355,12 +363,17 @@ fn real_samples_fourteen_item_roundtrip_and_restart() {
             "{tag}: 裁剪必须恢复",
             tag = plan.tag
         );
+        let region = &doc.local_regions[0];
         assert_eq!(
-            doc.gradient,
-            Some(plan.gradient),
+            region.geometry,
+            lumicraft_core::RegionGeometry::Linear {
+                start: plan.gradient.start,
+                end: plan.gradient.end,
+            },
             "{tag}: 局部渐变必须恢复",
             tag = plan.tag
         );
+        assert_eq!(region.param("exposure.ev"), plan.gradient.exposure_ev);
         let snap = svc.committed().expect("恢复快照");
         assert_eq!(
             snap.imaging_id(),
@@ -439,7 +452,17 @@ fn real_samples_fourteen_item_roundtrip_and_restart() {
         );
     }
     assert_eq!(doc3.crop, Some(plans[0].crop));
-    assert_eq!(doc3.gradient, Some(plans[0].gradient));
+    assert_eq!(
+        doc3.local_regions[0].geometry,
+        lumicraft_core::RegionGeometry::Linear {
+            start: plans[0].gradient.start,
+            end: plans[0].gradient.end,
+        }
+    );
+    assert_eq!(
+        doc3.local_regions[0].param("exposure.ev"),
+        plans[0].gradient.exposure_ev
+    );
     let bytes_edited = export_png(&svc3, &work.join("edited.png"));
 
     // 独立参考：无存档服务按期望状态重建同内容并导出，必须与重开导出逐字节一致。

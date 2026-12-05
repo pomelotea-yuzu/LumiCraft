@@ -15,11 +15,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lumicraft_core::{PixelRegion, RenderPlan, RenderTarget};
+use lumicraft_core::{LocalRegion, PixelRegion, RenderPlan, RenderTarget};
 use lumicraft_io::Srgb8;
 use lumicraft_service::{
-    CropRect, EditPatch, EditorService, GradientEnd, LinearGradient, ParamValue, PreviewDecision,
-    PreviewEvent, ViewportSignature,
+    CropRect, EditPatch, EditorService, GradientEnd, ParamValue, PreviewDecision, PreviewEvent,
+    ViewportSignature,
 };
 
 #[path = "support/ramp.rs"]
@@ -310,11 +310,12 @@ fn ordinary_matrix(service: &EditorService, geo: &Geometry, tag: &str) {
     service
         .draft_apply(
             gesture,
-            &[EditPatch::Gradient(Some(LinearGradient {
-                start: geo.gradient.0,
-                end: geo.gradient.1,
-                exposure_ev: geo.gradient.2,
-            }))],
+            &[EditPatch::LocalRegion(LocalRegion::linear(
+                1,
+                geo.gradient.0,
+                geo.gradient.1,
+                geo.gradient.2,
+            ))],
         )
         .expect("局部渐变应被接纳");
     service.draft_commit(gesture).expect("确认局部渐变");
@@ -339,7 +340,7 @@ fn ordinary_matrix(service: &EditorService, geo: &Geometry, tag: &str) {
     );
     let gesture = service.begin_gesture().expect("登记手势");
     service
-        .draft_apply(gesture, &[EditPatch::Gradient(None)])
+        .draft_apply(gesture, &[EditPatch::LocalRemove { id: 1 }])
         .expect("移除局部应被接纳");
     service.draft_commit(gesture).expect("确认移除局部");
     let fit4b = capture(service, seq, fit);

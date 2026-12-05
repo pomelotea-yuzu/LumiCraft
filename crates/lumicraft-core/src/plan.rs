@@ -12,9 +12,10 @@
 //! 摘要用带长度前缀的 FNV-1a，是**可对照身份**而不是防篡改指纹：它只需要做到
 //! "输入变了就一定能看出来、输入没变就一定相同"，不承诺抗碰撞。
 
-use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand, LinearGradient};
+use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand};
 use crate::geometry::{Extent, FrameGeometry};
 use crate::grid::PixelRegion;
+use crate::local::LocalRegion;
 use crate::param::{ParamSet, ParamValue, SourceKind};
 
 /// 已核对源内容的摘要身份。由 `lumicraft-io` 在字节进、SHA-256 算完之后交进来，
@@ -60,8 +61,8 @@ pub struct ImageVersions {
 }
 
 impl ImageVersions {
-    /// 本构建接受的完整版本组：engine 0.1.0（C04）、0.2.0（C05）或 0.3.0（C06），
-    /// 解释与编码策略固定，RAW 映射只允许空或 "1"。
+    /// 本构建接受的完整版本组：engine 0.1.0（C04）、0.2.0（C05）、0.3.0（C06）或
+    /// 0.4.0（C07），解释与编码策略固定，RAW 映射只允许空或 "1"。
     ///
     /// 只回答"这组版本标记本身能不能读"，schema 与 engine 的配对由
     /// [`Self::accepts_document_schema`] 判。
@@ -69,7 +70,10 @@ impl ImageVersions {
     pub fn is_supported_group(&self) -> bool {
         matches!(
             self.engine.as_str(),
-            crate::LEGACY_ENGINE_VERSION | crate::PREVIOUS_ENGINE_VERSION | crate::ENGINE_VERSION
+            crate::LEGACY_ENGINE_VERSION
+                | crate::C05_ENGINE_VERSION
+                | crate::PREVIOUS_ENGINE_VERSION
+                | crate::ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -78,7 +82,8 @@ impl ImageVersions {
     /// 文档 schema 与成像版本的合法组合（设计 §D3）。
     ///
     /// - schema 1（C04／C05）：engine 0.1.0 或 0.2.0；
-    /// - schema 2（C06）：engine 0.3.0。
+    /// - schema 2（C06）：engine 0.3.0；
+    /// - schema 3（C07）：engine 0.4.0。
     ///
     /// 混搭（旧文档配新引擎、或新文档配旧引擎）一律拒绝，不做"照着新语义猜"。
     #[must_use]
@@ -86,8 +91,11 @@ impl ImageVersions {
         match schema {
             crate::document::LEGACY_DOCUMENT_SCHEMA_VERSION => matches!(
                 self.engine.as_str(),
-                crate::LEGACY_ENGINE_VERSION | crate::PREVIOUS_ENGINE_VERSION
+                crate::LEGACY_ENGINE_VERSION | crate::C05_ENGINE_VERSION
             ),
+            crate::document::PREVIOUS_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::PREVIOUS_ENGINE_VERSION
+            }
             crate::DOCUMENT_SCHEMA_VERSION => self.engine == crate::ENGINE_VERSION,
             _ => false,
         }
@@ -116,8 +124,8 @@ pub struct ImagingSnapshot {
     /// `None` 只在零细转时表示整个 G（C05 的语义原样保留）；非零细转缺框是非法文档，
     /// 只有构图工具的查看视图会临时用 `None` 表示"看完整 G"。
     pub crop: Option<CropRect>,
-    /// 唯一的线性渐变；`None` 表示无局部调整。端点始终在源网格 S。
-    pub gradient: Option<LinearGradient>,
+    /// 局部选区表；空表示无局部调整。几何始终在源网格 S。
+    pub local_regions: Vec<LocalRegion>,
     /// 构图角：四分之一转与细转（C06）。
     pub framing: Framing,
     /// 四条点曲线；全中性表示不调（C06）。
@@ -223,11 +231,11 @@ pub enum PlanStep {
     Clarity { amount: f32 },
     /// 纹理：细尺度 `Y−B_2(Y)`。
     Texture { amount: f32 },
-    /// **显影后**的局部渐变曝光：按源坐标权重在线性工作 RGB 上乘 `2^(w×EV)`，alpha 不变。
+    /// **显影后**的局部调整：按源坐标权重在线性工作 RGB 上乘 `2^(Σ w×指数)`，alpha 不变。
     ///
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
-    /// 与这条局部增益是两件事，混在一起会让 RAW 分流规则失去意义。
-    LocalGradientExposure { ev: f32 },
+    /// 与局部增益是两件事，混在一起会让 RAW 分流规则失去意义。
+    LocalAdjustments,
     /// 四条点曲线（C06）。在质感之后、颜色混合与局部增益之前。
     Curves,
     /// 八色域颜色混合（C06）。与曲线同一处，曲线在前。
@@ -254,7 +262,7 @@ impl PlanStep {
             Self::Dehaze { .. } => "working.dehaze",
             Self::Clarity { .. } => "working.clarity",
             Self::Texture { .. } => "working.texture",
-            Self::LocalGradientExposure { .. } => "working.local_gradient",
+            Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
             Self::ColorMix => "working.color_mix",
             Self::Framing => "compose.framing",
@@ -378,8 +386,13 @@ impl ImagingSnapshot {
         }
         parts.push("crop".to_string());
         parts.push(canonical_crop(self.crop));
-        parts.push("gradient".to_string());
-        parts.push(canonical_gradient(self.gradient));
+        // 只有启用且有效的选区进成像身份；ID 与停用状态是编辑事实，不改变观感。
+        parts.push("local".to_string());
+        parts.push(crate::local::canonical_regions(
+            &self.local_regions,
+            false,
+            true,
+        ));
         // C06：构图角、曲线与颜色混合都改观感，必须进身份；中性表示不写进串
         if !self.framing.is_neutral() {
             parts.push("framing".to_string());
@@ -497,12 +510,8 @@ impl ImagingSnapshot {
         if !self.color_mix.is_neutral() {
             steps.push(PlanStep::ColorMix);
         }
-        if let Some(gradient) = &self.gradient
-            && gradient.exposure_ev != 0.0
-        {
-            steps.push(PlanStep::LocalGradientExposure {
-                ev: gradient.exposure_ev,
-            });
+        if self.local_regions.iter().any(LocalRegion::is_effective) {
+            steps.push(PlanStep::LocalAdjustments);
         }
         if !self.framing.is_neutral() {
             steps.push(PlanStep::Framing);
@@ -877,10 +886,10 @@ impl PlanStep {
         )
     }
 
-    /// 本步骤是否是局部渐变增益。
+    /// 本步骤是否是局部调整增益。
     #[must_use]
-    pub const fn is_local_gradient(self) -> bool {
-        matches!(self, Self::LocalGradientExposure { .. })
+    pub const fn is_local_adjustment(self) -> bool {
+        matches!(self, Self::LocalAdjustments)
     }
 
     /// 本步骤是否改变成片网格（裁剪）。
@@ -952,21 +961,6 @@ pub(crate) fn canonical_f32(v: f32) -> u32 {
 pub(crate) fn canonical_crop(crop: Option<CropRect>) -> String {
     match crop {
         Some(c) => format!("{},{},{},{}", c.x, c.y, c.width, c.height),
-        None => "none".to_string(),
-    }
-}
-
-/// 渐变的规范文本：端点与 EV 全部按位模式入身份。
-pub(crate) fn canonical_gradient(gradient: Option<LinearGradient>) -> String {
-    match gradient {
-        Some(g) => format!(
-            "{},{},{},{},{}",
-            canonical_f32(g.start.x),
-            canonical_f32(g.start.y),
-            canonical_f32(g.end.x),
-            canonical_f32(g.end.y),
-            canonical_f32(g.exposure_ev)
-        ),
         None => "none".to_string(),
     }
 }
@@ -1096,7 +1090,7 @@ mod tests {
             source_kind: kind,
             params: params(pairs, kind),
             crop: None,
-            gradient: None,
+            local_regions: Vec::new(),
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
@@ -1334,12 +1328,13 @@ mod tests {
         }
     }
 
-    fn gradient(ev: f32) -> crate::LinearGradient {
-        crate::LinearGradient {
-            start: crate::GradientEnd { x: 0.0, y: 0.0 },
-            end: crate::GradientEnd { x: 100.0, y: 50.0 },
-            exposure_ev: ev,
-        }
+    fn region(ev: f32) -> crate::LocalRegion {
+        crate::LocalRegion::linear(
+            1,
+            crate::GradientEnd { x: 0.0, y: 0.0 },
+            crate::GradientEnd { x: 100.0, y: 50.0 },
+            ev,
+        )
     }
 
     #[test]
@@ -1351,26 +1346,27 @@ mod tests {
         cropped.crop = Some(crop());
         assert_ne!(cropped.imaging_id(), base_id, "改裁剪必须换成像身份");
         let mut local = base.clone();
-        local.gradient = Some(gradient(1.0));
+        local.local_regions = vec![region(1.0)];
         assert_ne!(local.imaging_id(), base_id, "加局部渐变必须换成像身份");
         // 只改局部 EV 也算新成像
         let mut a = base.clone();
-        a.gradient = Some(gradient(1.0));
+        a.local_regions = vec![region(1.0)];
         let mut b = base.clone();
-        b.gradient = Some(gradient(-1.0));
+        b.local_regions = vec![region(-1.0)];
         assert_ne!(a.imaging_id(), b.imaging_id());
         // 端点末位变化同样可分辨
         let mut c = base.clone();
-        c.gradient = Some(gradient(1.0));
+        c.local_regions = vec![region(1.0)];
         let mut d = base.clone();
-        d.gradient = Some(crate::LinearGradient {
-            start: crate::GradientEnd { x: 0.0, y: 0.0 },
-            end: crate::GradientEnd {
+        d.local_regions = vec![crate::LocalRegion::linear(
+            1,
+            crate::GradientEnd { x: 0.0, y: 0.0 },
+            crate::GradientEnd {
                 x: 100.0,
                 y: 50.000_004,
             },
-            exposure_ev: 1.0,
-        });
+            1.0,
+        )];
         assert_ne!(c.imaging_id(), d.imaging_id());
         // 身份跨目标仍恒定
         let p1 = RenderPlan::compile(&cropped, RenderTarget::Full).unwrap();
@@ -1398,7 +1394,7 @@ mod tests {
         assert_eq!(cropped.develop_key(), key, "裁剪不得触发重新显影");
         assert_ne!(cropped.imaging_id(), base.imaging_id());
         let mut local = base.clone();
-        local.gradient = Some(gradient(2.0));
+        local.local_regions = vec![region(2.0)];
         assert_eq!(local.develop_key(), key, "局部效果不得进显影缓存键");
         let mut moved = base.clone();
         moved.params = params(&[("exposure.ev", 1.5)], SourceKind::Raw);
@@ -1459,7 +1455,7 @@ mod tests {
         // 裁剪与局部只换成像/计划
         let mut composed = ordinary.clone();
         composed.crop = Some(crop());
-        composed.gradient = Some(gradient(1.0));
+        composed.local_regions = vec![region(1.0)];
         assert_eq!(composed.develop_key(), dev);
         assert_ne!(composed.imaging_id(), img);
         // RAW 三轴都进显影键
@@ -1678,7 +1674,7 @@ mod tests {
                 lightness: -5,
             },
         );
-        s.gradient = Some(gradient(1.0));
+        s.local_regions = vec![region(1.0)];
         s.framing = Framing {
             quarter_turns: 1,
             angle_tenths: 0,
@@ -1691,7 +1687,7 @@ mod tests {
                 "io.normalize",
                 "working.curves",
                 "working.color_mix",
-                "working.local_gradient",
+                "working.local_adjustments",
                 "compose.framing",
                 "compose.crop"
             ]
@@ -1725,7 +1721,7 @@ mod tests {
     fn steps_follow_develop_local_crop_order() {
         // 顺序语义（设计 §3）：显影 → 局部 → 裁剪；不得出现第二次全局曝光步骤
         let mut s = snapshot(SourceKind::Raw, &[("exposure.ev", 1.0)]);
-        s.gradient = Some(gradient(2.0));
+        s.local_regions = vec![region(2.0)];
         s.crop = Some(crop());
         assert_eq!(
             s.steps(),
@@ -1735,14 +1731,14 @@ mod tests {
                     temperature_offset: 0.0,
                     tint_offset: 0.0,
                 },
-                PlanStep::LocalGradientExposure { ev: 2.0 },
+                PlanStep::LocalAdjustments,
                 PlanStep::Crop,
             ]
         );
         let plan = RenderPlan::compile(&s, RenderTarget::Full).unwrap();
         assert_eq!(
             plan.stages(),
-            vec!["raw.develop", "working.local_gradient", "compose.crop"]
+            vec!["raw.develop", "working.local_adjustments", "compose.crop"]
         );
         assert_eq!(
             plan.steps.iter().filter(|st| st.touches_exposure()).count(),
@@ -1751,20 +1747,20 @@ mod tests {
         );
         // 普通图：规范化 → 全局增益 → 局部 → 裁剪
         let mut o = snapshot(SourceKind::Ordinary, &[("exposure.ev", 0.5)]);
-        o.gradient = Some(gradient(-1.0));
+        o.local_regions = vec![region(-1.0)];
         o.crop = Some(crop());
         assert_eq!(
             o.steps(),
             vec![
                 PlanStep::NormalizeInput,
                 PlanStep::WorkingLinearGain { ev: 0.5 },
-                PlanStep::LocalGradientExposure { ev: -1.0 },
+                PlanStep::LocalAdjustments,
                 PlanStep::Crop,
             ]
         );
         // EV 为 0 的渐变不产生步骤（像素确实没变），但身份仍随端点变化
         let mut zero = snapshot(SourceKind::Ordinary, &[]);
-        zero.gradient = Some(gradient(0.0));
+        zero.local_regions = vec![region(0.0)];
         assert_eq!(zero.steps(), vec![PlanStep::NormalizeInput]);
         assert_eq!(zero.imaging_id().len(), 16, "身份是定宽摘要");
     }
@@ -1788,8 +1784,8 @@ mod tests {
             [
                 "crop",
                 "none",
-                "gradient",
-                "none",
+                "local",
+                "",
                 "curves",
                 "rgb=none;red=none;green=none;blue=none",
                 "color_mix",
@@ -1916,13 +1912,41 @@ mod tests {
 
     mod golden {
         // 由本机实测填入：改动规范文本或字段顺序都会让这三条同时红。
-        // C04 起规范文本尾部多出 crop／gradient 两项（无裁剪无渐变时写作 "none"）；
-        // C06 再加 curves／color_mix（中性写作固定串）与非中性的 framing：身份串因此换值。
+        // C04 起规范文本尾部多出 crop／local 两项（无裁剪无选区时写作 "none"／空串）；
+        // C06 再加 curves／color_mix（中性写作固定串）与非中性的 framing；
+        // C07 把 gradient 换成 local_regions：身份串因此再次换值。
         // 存档依赖的是 image_versions 与文档本身而非这个摘要，缓存是进程内的，
         // 所以这次换值不改变任何持久化语义——但它必须是有意识的改动，于是三条金值一起更新。
-        pub const RAW_ID: &str = "673b5efb4887796b";
-        pub const RAW_FULL: &str = "3b8b5519a9687e83";
-        pub const RAW_FIT: &str = "655808e5e2c1ffbf";
+        pub const RAW_ID: &str = "fd68f96b6b2b0efa";
+        pub const RAW_FULL: &str = "a7c81751128f190a";
+        pub const RAW_FIT: &str = "915711f44c025f60";
+    }
+
+    #[test]
+    fn local_regions_enter_imaging_identity_but_not_develop_key() {
+        // C07：有效局部进 imaging_id；ID、禁用与中性区只是编辑事实，不改观感也不进键
+        let base = snapshot(SourceKind::Ordinary, &[("exposure.ev", 1.0)]);
+        let imaging = base.imaging_id();
+        let develop = base.develop_key();
+        let mut effective = base.clone();
+        effective.local_regions = vec![region(1.0)];
+        assert_ne!(effective.imaging_id(), imaging, "有效局部必须换成像身份");
+        assert_eq!(effective.develop_key(), develop, "局部不得重跑显影");
+        // 只换 ID（同几何同参数）：观感相同，身份不变
+        let mut renamed = effective.clone();
+        renamed.local_regions[0].id = 9;
+        assert_eq!(renamed.imaging_id(), effective.imaging_id());
+        // 禁用与零值：不参与成像，也不进身份
+        let mut disabled = effective.clone();
+        disabled.local_regions[0].enabled = false;
+        assert_eq!(disabled.imaging_id(), imaging);
+        let mut neutral = base.clone();
+        neutral.local_regions = vec![region(0.0)];
+        assert_eq!(neutral.imaging_id(), imaging);
+        // 参数变了就是另一张成片
+        let mut brighter = base.clone();
+        brighter.local_regions = vec![region(1.5)];
+        assert_ne!(brighter.imaging_id(), effective.imaging_id());
     }
 
     #[test]
@@ -1933,19 +1957,32 @@ mod tests {
             raw_mapping: None,
             codec_policy: "2".into(),
         };
-        for engine in [crate::LEGACY_ENGINE_VERSION, crate::PREVIOUS_ENGINE_VERSION] {
+        for engine in [crate::LEGACY_ENGINE_VERSION, crate::C05_ENGINE_VERSION] {
             let versions = group(engine);
             assert!(versions.is_supported_group(), "{engine} 仍可读");
             assert!(
                 versions.accepts_document_schema(crate::document::LEGACY_DOCUMENT_SCHEMA_VERSION)
             );
+            assert!(
+                !versions
+                    .accepts_document_schema(crate::document::PREVIOUS_DOCUMENT_SCHEMA_VERSION)
+            );
             assert!(!versions.accepts_document_schema(crate::DOCUMENT_SCHEMA_VERSION));
         }
+        let previous = group(crate::PREVIOUS_ENGINE_VERSION);
+        assert!(previous.is_supported_group());
+        assert!(
+            previous.accepts_document_schema(crate::document::PREVIOUS_DOCUMENT_SCHEMA_VERSION)
+        );
+        assert!(!previous.accepts_document_schema(crate::DOCUMENT_SCHEMA_VERSION));
         let current = group(crate::ENGINE_VERSION);
         assert!(current.is_supported_group());
         assert!(current.accepts_document_schema(crate::DOCUMENT_SCHEMA_VERSION));
         assert!(!current.accepts_document_schema(crate::document::LEGACY_DOCUMENT_SCHEMA_VERSION));
-        assert!(!current.accepts_document_schema(3), "未来 schema 不认识");
+        assert!(
+            !current.accepts_document_schema(crate::document::PREVIOUS_DOCUMENT_SCHEMA_VERSION)
+        );
+        assert!(!current.accepts_document_schema(4), "未来 schema 不认识");
         assert!(!group("0.9.0").is_supported_group(), "未来引擎不认识");
         // 编码策略变化仍整组拒绝
         let wrong_codec = ImageVersions {

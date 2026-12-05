@@ -323,6 +323,21 @@
     .tool-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
     .tool-row button { flex: none; }
     #angle { width: 68px; text-align: right; }
+    #region-list {
+      display: flex; flex-direction: column; gap: 2px;
+      max-height: 168px; overflow-y: auto; margin: 6px 0;
+    }
+    #region-list button {
+      text-align: left; padding: 4px 8px; border-radius: 5px;
+      border: 1px solid var(--line); background: var(--surface);
+      color: var(--text); font-size: 12px;
+    }
+    #region-list button[data-active="1"] {
+      border-color: var(--accent); background: var(--accent-soft, rgba(78,168,242,0.14));
+    }
+    #region-list button[data-enabled="0"] { color: var(--muted); text-decoration: line-through; }
+    .tool-hint { margin: 2px 0 6px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+    .check { display: flex; align-items: center; gap: 6px; }
     #local-row {
       display: grid; grid-template-columns: 62px 1fr 38px; gap: 6px; align-items: center; height: 24px;
       margin-bottom: 6px;
@@ -497,14 +512,42 @@
           </div>
         </fieldset>
         <fieldset id="local-controls" class="tool-group" hidden>
-          <legend>局部 · 线性渐变</legend>
-          <div id="local-row">
-            <span class="param-name">曝光</span>
-            <input id="local" type="range" min="-5" max="5" step="0.05" value="0" disabled />
-            <output id="local-out">0.00</output>
+          <legend>局部 · 选区</legend>
+          <div class="tool-row" id="local-tools">
+            <button data-local-tool="linear">线性</button>
+            <button data-local-tool="radial">径向</button>
+            <button data-local-tool="brush">画笔</button>
           </div>
-          <div class="tool-row">
-            <button id="clear-gradient">清除渐变</button>
+          <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
+          <div id="region-list" role="listbox" aria-label="局部选区"></div>
+          <div class="tool-row" id="region-actions">
+            <button id="region-toggle" disabled>停用</button>
+            <button id="region-delete" disabled>删除</button>
+            <button id="region-reset" disabled>复位数值</button>
+          </div>
+          <div id="local-params"></div>
+          <div id="radial-controls" class="tool-row" hidden>
+            <label>羽化
+              <input id="radial-feather" type="range" min="0" max="1" step="0.05" value="0.5" />
+              <output id="radial-feather-out">0.50</output>
+            </label>
+          </div>
+          <div id="brush-controls" hidden>
+            <div class="tool-row">
+              <label>大小
+                <input id="brush-size" type="range" min="1" max="200" step="1" value="40" />
+                <output id="brush-size-out">40</output>
+              </label>
+            </div>
+            <div class="tool-row">
+              <label>羽化
+                <input id="brush-feather" type="range" min="0" max="1" step="0.05" value="0.5" />
+                <output id="brush-feather-out">0.50</output>
+              </label>
+            </div>
+            <div class="tool-row">
+              <label class="check"><input id="brush-erase" type="checkbox" /> 擦除</label>
+            </div>
           </div>
         </fieldset>
       </div>
