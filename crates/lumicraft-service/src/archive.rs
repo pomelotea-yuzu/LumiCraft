@@ -32,12 +32,16 @@ use lumicraft_core::{
     PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamValue, PreviousDocument, SourceKind,
 };
 
+use crate::patch::{self, AdjustmentPatch};
+
 /// 存档文件名。缓存目录与数据库分开（设计 §2）。
 pub const DB_FILE_NAME: &str = "lumicraft.edits.sqlite3";
 /// 锁文件名：不删除，进程退出由内核释放。
 pub const LOCK_FILE_NAME: &str = "workspace.lock";
-/// `user_version`：C04 只写并验 v1，没有虚构的历史迁移。
-pub const ARCHIVE_USER_VERSION: i32 = 1;
+/// `user_version`：C04 的 1 → C10 加预设表升到 2；未知版本仍拒绝（D2）。
+pub const ARCHIVE_USER_VERSION: i32 = 2;
+/// C04 的库版本，只用于事务性升级判断。
+const PRESET_MIGRATION_FROM: i32 = 1;
 
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///
@@ -74,6 +78,42 @@ pub struct StoredRecord {
     pub document_schema: u32,
     pub image_versions: ImageVersions,
     pub document: EditDocument,
+}
+
+/// 一条本机预设：稳定 ID、已规范化的名称与冻结的参数补丁。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresetRecord {
+    pub id: String,
+    pub name: String,
+    pub patch: AdjustmentPatch,
+}
+
+/// 预设目录的一行。坏记录只标不可用，不吞错、不清库、不封照片存档。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetListEntry {
+    pub id: String,
+    pub name: String,
+    pub usable: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// 预设条目的不可用原因（稳定码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetIssue {
+    CorruptPatch,
+    UnsupportedVersion,
+    InvalidPatch,
+}
+
+impl PresetIssue {
+    #[must_use]
+    pub const fn stable_code(self) -> &'static str {
+        match self {
+            Self::CorruptPatch => "service.preset.corrupt",
+            Self::UnsupportedVersion => "service.preset.version",
+            Self::InvalidPatch => "service.preset.invalid",
+        }
+    }
 }
 
 /// 打开照片时的查档结果。四种情况必须**可区分**（W04）。
@@ -152,6 +192,12 @@ pub enum ArchiveError {
     Rejected,
     /// 该目录的存档已被判定不可解释，禁止再写。
     Sealed,
+    /// 预设名称为空、过长或含控制字符。
+    PresetName,
+    /// 精确同名已存在：不覆盖旧项。
+    PresetDuplicate,
+    /// 预设行内容损坏或信封版本不认识：按条标不可用。
+    PresetCorrupt,
 }
 
 impl ArchiveError {
@@ -165,6 +211,9 @@ impl ArchiveError {
             Self::Write(_) => "service.archive.write_failed",
             Self::Rejected => "service.archive.stale_write",
             Self::Sealed => "service.archive.sealed",
+            Self::PresetName => "service.archive.preset_name",
+            Self::PresetDuplicate => "service.archive.preset_duplicate",
+            Self::PresetCorrupt => "service.archive.preset_corrupt",
         }
     }
 }
@@ -342,7 +391,7 @@ impl Archive {
     pub fn with_barrier(data_dir: &Path, barrier: Option<TxBarrier>) -> Result<Self, ArchiveError> {
         let lock = WorkspaceLock::acquire(data_dir)?;
         let db_path = data_dir.join(DB_FILE_NAME);
-        let conn =
+        let mut conn =
             Connection::open(&db_path).map_err(|_| ArchiveError::Unavailable("open_database"))?;
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -354,6 +403,7 @@ impl Archive {
             .map_err(|_| ArchiveError::Init("read_user_version"))?;
         match version {
             0 => init_schema(&conn)?,
+            PRESET_MIGRATION_FROM => migrate_preset_schema(&mut conn)?,
             ARCHIVE_USER_VERSION => {}
             other => return Err(ArchiveError::UnknownSchemaVersion(other)),
         }
@@ -371,22 +421,57 @@ impl Archive {
         &self.db_path
     }
 
-    /// 查档：先精确匹配路径＋摘要，再判该路径是否有其它摘要的记录。
-    ///
-    /// 顺序固定：行/schema/修订与完整版本组 → typed JSON → 按**存档版本**校验
-    /// 未归一化文档（全局 key/类型/范围、实际源与几何）→ 返回记录。任何拒绝都封档，
-    /// 不做写入（T06）。
+    /// 激活查档：坏记录会封住本会话的后续写入（C04 既有语义）。
     ///
     /// # Errors
     ///
     /// SQL 失败。
-    #[allow(clippy::too_many_lines, reason = "三种 schema 各自的准入分支按序排列")]
     pub fn lookup(
         &self,
         binding: &SourceBinding,
         kind: SourceKind,
         extent: (u32, u32),
     ) -> Result<Lookup, ArchiveError> {
+        self.lookup_policy(binding, kind, extent, true)
+    }
+
+    /// C10 批量同步的只读查档：坏记录只报本项，**不触发全库封档**。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn lookup_isolated(
+        &self,
+        binding: &SourceBinding,
+        kind: SourceKind,
+        extent: (u32, u32),
+    ) -> Result<Lookup, ArchiveError> {
+        self.lookup_policy(binding, kind, extent, false)
+    }
+
+    /// 查档：先精确匹配路径＋摘要，再判该路径是否有其它摘要的记录。
+    ///
+    /// 顺序固定：行/schema/修订与完整版本组 → typed JSON → 按**存档版本**校验
+    /// 未归一化文档（全局 key/类型/范围、实际源与几何）→ 返回记录。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    #[allow(clippy::too_many_lines, reason = "三种 schema 各自的准入分支按序排列")]
+    fn lookup_policy(
+        &self,
+        binding: &SourceBinding,
+        kind: SourceKind,
+        extent: (u32, u32),
+        seal_on_failure: bool,
+    ) -> Result<Lookup, ArchiveError> {
+        let reject = |reason| {
+            if seal_on_failure {
+                self.seal(reason)
+            } else {
+                Lookup::Incompatible(reason)
+            }
+        };
         let conn = self.connection()?;
         let mut statement = conn
             .prepare(
@@ -425,26 +510,26 @@ impl Archive {
             });
         };
         let Ok(row_schema) = u32::try_from(schema) else {
-            return Ok(self.seal(IncompatibleReason::DocumentSchema));
+            return Ok(reject(IncompatibleReason::DocumentSchema));
         };
         if revision <= 0 {
-            return Ok(self.seal(IncompatibleReason::Revision));
+            return Ok(reject(IncompatibleReason::Revision));
         }
         let Ok(stored_versions) = serde_json::from_str::<ImageVersions>(&versions_text) else {
-            return Ok(self.seal(IncompatibleReason::CorruptDocument));
+            return Ok(reject(IncompatibleReason::CorruptDocument));
         };
         if !stored_versions.is_supported_group()
             || stored_versions.raw_mapping.is_some() != matches!(kind, SourceKind::Raw)
         {
-            return Ok(self.seal(IncompatibleReason::ImageVersions));
+            return Ok(reject(IncompatibleReason::ImageVersions));
         }
         // 顺序固定：先核对行 `document_schema` 与 JSON `schema` 一致，再按组合校验
         // （设计 §D3）。任一方被单独改过都当坏记录，不替用户猜哪边是对的。
         let Some(json_schema) = declared_schema(&document_text) else {
-            return Ok(self.seal(IncompatibleReason::CorruptDocument));
+            return Ok(reject(IncompatibleReason::CorruptDocument));
         };
         if json_schema != row_schema {
-            return Ok(self.seal(IncompatibleReason::SchemaMismatch));
+            return Ok(reject(IncompatibleReason::SchemaMismatch));
         }
         if !matches!(
             row_schema,
@@ -454,58 +539,58 @@ impl Archive {
                 | DOCUMENT_SCHEMA_VERSION
         ) {
             // 未来版本：报告并保留，绝不用默认文档覆盖（tasks 1.3）。
-            return Ok(self.seal(IncompatibleReason::DocumentSchema));
+            return Ok(reject(IncompatibleReason::DocumentSchema));
         }
         if !stored_versions.accepts_document_schema(row_schema) {
-            return Ok(self.seal(IncompatibleReason::VersionCombination));
+            return Ok(reject(IncompatibleReason::VersionCombination));
         }
         // 各自按**当时的规则**校验原文，通过后才等价映入当前文档。
         let document = match row_schema {
             LEGACY_DOCUMENT_SCHEMA_VERSION => {
                 let legacy = match LegacyDocument::from_json(&document_text) {
                     Ok(legacy) => legacy,
-                    Err(error) => return Ok(self.seal(parse_failure(&error))),
+                    Err(error) => return Ok(reject(parse_failure(&error))),
                 };
                 if let Err(reason) =
                     validate_legacy_document(&legacy, &stored_versions, kind, extent)
                 {
-                    return Ok(self.seal(reason));
+                    return Ok(reject(reason));
                 }
                 legacy.into_current()
             }
             PREVIOUS_DOCUMENT_SCHEMA_VERSION => {
                 let previous = match PreviousDocument::from_json(&document_text) {
                     Ok(previous) => previous,
-                    Err(error) => return Ok(self.seal(parse_failure(&error))),
+                    Err(error) => return Ok(reject(parse_failure(&error))),
                 };
                 if let Err(reason) = previous
                     .validate(extent, kind)
                     .map_err(|e| stored_document_error(&e))
                 {
-                    return Ok(self.seal(reason));
+                    return Ok(reject(reason));
                 }
                 previous.into_current()
             }
             C06_DOCUMENT_SCHEMA_VERSION => {
                 let c06 = match C06Document::from_json(&document_text) {
                     Ok(c06) => c06,
-                    Err(error) => return Ok(self.seal(parse_failure(&error))),
+                    Err(error) => return Ok(reject(parse_failure(&error))),
                 };
                 if let Err(reason) = c06
                     .validate(extent, kind)
                     .map_err(|e| stored_document_error(&e))
                 {
-                    return Ok(self.seal(reason));
+                    return Ok(reject(reason));
                 }
                 c06.into_current()
             }
             _ => {
                 let document = match EditDocument::from_json(&document_text) {
                     Ok(document) => document,
-                    Err(error) => return Ok(self.seal(parse_failure(&error))),
+                    Err(error) => return Ok(reject(parse_failure(&error))),
                 };
                 if let Err(reason) = validate_current_document(&document, kind, extent) {
-                    return Ok(self.seal(reason));
+                    return Ok(reject(reason));
                 }
                 document
             }
@@ -641,6 +726,120 @@ impl Archive {
         Ok(photo_id)
     }
 
+    /// C10 非活动目标落档：事务内核对读合并时的**精确旧修订**，
+    /// 或为 Clean 确认该路径仍无任何记录，然后提交一版新修订。
+    ///
+    /// 冲突只报 [`ArchiveError::Rejected`]，绝不重读后静默覆盖。
+    ///
+    /// # Errors
+    ///
+    /// 封档、SQL 失败、版本混搭或条件命中零行。
+    pub fn save_exact(
+        &self,
+        binding: &SourceBinding,
+        expected: Option<u64>,
+        revision: u64,
+        document: &EditDocument,
+        versions: &ImageVersions,
+    ) -> Result<i64, ArchiveError> {
+        if self.is_sealed() {
+            return Err(ArchiveError::Sealed);
+        }
+        if revision == 0 || !versions.accepts_document_schema(document.schema) {
+            return Err(ArchiveError::Write("sync_document_version"));
+        }
+        let json = document
+            .to_json()
+            .map_err(|_| ArchiveError::Write("sync_encode_document"))?;
+        let versions_text = serde_json::to_string(versions)
+            .map_err(|_| ArchiveError::Write("sync_encode_versions"))?;
+        let revision_i64 =
+            i64::try_from(revision).map_err(|_| ArchiveError::Write("sync_revision"))?;
+        let now = now_seconds();
+        let mut guard = self.connection()?;
+        let conn: &mut Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("sync_begin"))?;
+        let photo_id = if let Some(old) = expected {
+            let old_i64 =
+                i64::try_from(old).map_err(|_| ArchiveError::Write("sync_old_revision"))?;
+            let changed = tx
+                .execute(
+                    "UPDATE photo_edit
+                            SET revision = ?2, document = ?3, document_schema = ?4,
+                                image_versions = ?5, updated_at = ?6
+                          WHERE source_path = ?1 AND source_sha256 = ?7 AND revision = ?8",
+                    params![
+                        binding.path_bytes(),
+                        revision_i64,
+                        json,
+                        DOCUMENT_SCHEMA_VERSION,
+                        versions_text,
+                        now,
+                        binding.sha256,
+                        old_i64,
+                    ],
+                )
+                .map_err(|_| ArchiveError::Write("sync_update"))?;
+            if changed != 1 {
+                drop(tx);
+                return Err(ArchiveError::Rejected);
+            }
+            let id: Option<i64> = tx
+                .query_row(
+                    "SELECT photo_id FROM photo_edit
+                          WHERE source_path = ?1 AND source_sha256 = ?2 AND revision = ?3",
+                    params![binding.path_bytes(), binding.sha256, revision_i64],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ArchiveError::Write("sync_updated_id"))?;
+            id.ok_or(ArchiveError::Rejected)?
+        } else {
+            let others: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM photo_edit WHERE source_path = ?1",
+                    params![binding.path_bytes()],
+                    |row| row.get(0),
+                )
+                .map_err(|_| ArchiveError::Write("sync_clean_probe"))?;
+            if others != 0 {
+                drop(tx);
+                return Err(ArchiveError::Rejected);
+            }
+            tx.execute(
+                "INSERT INTO photo_edit (
+                            source_path, source_sha256, revision, document_schema,
+                            image_versions, document, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    binding.path_bytes(),
+                    binding.sha256,
+                    revision_i64,
+                    DOCUMENT_SCHEMA_VERSION,
+                    versions_text,
+                    json,
+                    now,
+                ],
+            )
+            .map_err(|_| ArchiveError::Write("sync_insert"))?;
+            tx.last_insert_rowid()
+        };
+        if let Some(barrier) = &self.barrier {
+            barrier
+                .wait_inside_transaction()
+                .map_err(|_| ArchiveError::Write("sync_barrier"))?;
+        }
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("sync_commit"))?;
+        if let Some(barrier) = &self.barrier {
+            barrier.signal_committed()?;
+        }
+        drop(guard);
+        Ok(photo_id)
+    }
+
     /// 已保存修订号；无记录时 `None`。
     ///
     /// # Errors
@@ -686,6 +885,144 @@ impl Archive {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM photo_edit", [], |row| row.get(0))
             .map_err(|_| ArchiveError::Write("count"))?;
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+    }
+
+    /// 新增一条本机预设。名称去首尾空白后 1–64 字符、无控制字符，精确同名拒绝。
+    ///
+    /// 成功以 `BEGIN IMMEDIATE` 事务提交为准；不写照片表、不产生照片修订。
+    ///
+    /// # Errors
+    ///
+    /// 名称非法、重名、补丁非法或 SQL 失败。
+    pub fn create_preset(
+        &self,
+        name: &str,
+        patch: &AdjustmentPatch,
+    ) -> Result<PresetRecord, ArchiveError> {
+        let name = normalize_preset_name(name).ok_or(ArchiveError::PresetName)?;
+        patch::validate(patch).map_err(|_| ArchiveError::PresetCorrupt)?;
+        let text = patch::to_json(patch).map_err(|_| ArchiveError::PresetCorrupt)?;
+        let now = now_seconds();
+        let mut guard = self.connection()?;
+        let conn: &mut Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("preset_begin"))?;
+        let duplicate: Option<i64> = tx
+            .query_row(
+                "SELECT preset_id FROM preset WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("preset_name_probe"))?;
+        if duplicate.is_some() {
+            return Err(ArchiveError::PresetDuplicate);
+        }
+        tx.execute(
+            "INSERT INTO preset (name, patch_format, patch, created_at)
+                  VALUES (?1, ?2, ?3, ?4)",
+            params![name, patch.format_version, text, now],
+        )
+        .map_err(|_| ArchiveError::Write("preset_insert"))?;
+        let id = tx.last_insert_rowid();
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("preset_commit"))?;
+        Ok(PresetRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            patch: patch.clone(),
+        })
+    }
+
+    /// 按创建顺序读预设目录。坏行按条标不可用，不影响照片存档或其它预设。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败（坏行本身不算错误，只进入 `reason`）。
+    pub fn list_presets(&self) -> Result<Vec<PresetListEntry>, ArchiveError> {
+        let conn = self.connection()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT preset_id, name, patch_format, patch FROM preset ORDER BY preset_id ASC",
+            )
+            .map_err(|_| ArchiveError::Write("preset_list"))?;
+        let rows: Vec<(i64, String, i64, String)> = statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|_| ArchiveError::Write("preset_list_rows"))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(statement);
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, format, text)| {
+                let issue = if i64::from(patch::PATCH_FORMAT_VERSION) == format {
+                    match serde_json::from_str::<AdjustmentPatch>(&text) {
+                        Ok(_) => match patch::from_json(&text) {
+                            Ok(_) => None,
+                            Err(patch::PatchError::UnsupportedVersion(_)) => {
+                                Some(PresetIssue::UnsupportedVersion)
+                            }
+                            Err(_) => Some(PresetIssue::InvalidPatch),
+                        },
+                        Err(_) => Some(PresetIssue::CorruptPatch),
+                    }
+                } else {
+                    Some(PresetIssue::UnsupportedVersion)
+                };
+                PresetListEntry {
+                    id: id.to_string(),
+                    name,
+                    usable: issue.is_none(),
+                    reason: issue.map(PresetIssue::stable_code),
+                }
+            })
+            .collect())
+    }
+
+    /// 读取一条可用预设。坏行按条拒绝，不封档。
+    ///
+    /// # Errors
+    ///
+    /// 预设不存在、坏行或 SQL 失败。
+    pub fn load_preset(&self, id: &str) -> Result<PresetRecord, ArchiveError> {
+        let preset_id: i64 = id.parse().map_err(|_| ArchiveError::PresetCorrupt)?;
+        let conn = self.connection()?;
+        let row: Option<(String, i64, String)> = conn
+            .query_row(
+                "SELECT name, patch_format, patch FROM preset WHERE preset_id = ?1",
+                [preset_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("preset_load"))?;
+        let Some((name, format, text)) = row else {
+            return Err(ArchiveError::PresetCorrupt);
+        };
+        if i64::from(patch::PATCH_FORMAT_VERSION) != format {
+            return Err(ArchiveError::PresetCorrupt);
+        }
+        let patch = patch::from_json(&text).map_err(|_| ArchiveError::PresetCorrupt)?;
+        Ok(PresetRecord {
+            id: id.to_string(),
+            name,
+            patch,
+        })
+    }
+
+    /// 预设条数：验证"坏行不清库""重名不覆盖"。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn preset_count(&self) -> Result<u64, ArchiveError> {
+        let conn = self.connection()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM preset", [], |row| row.get(0))
+            .map_err(|_| ArchiveError::Write("preset_count"))?;
         Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
@@ -827,6 +1164,14 @@ fn stored_document_error(error: &DocumentError) -> IncompatibleReason {
     }
 }
 
+const PRESET_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS preset (
+         preset_id INTEGER PRIMARY KEY AUTOINCREMENT,
+         name TEXT NOT NULL UNIQUE,
+         patch_format INTEGER NOT NULL,
+         patch TEXT NOT NULL,
+         created_at INTEGER NOT NULL
+     );";
+
 fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS photo_edit (
@@ -843,8 +1188,39 @@ fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
              ON photo_edit (source_path, source_sha256);",
     )
     .map_err(|_| ArchiveError::Init("create_table"))?;
+    conn.execute_batch(PRESET_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_preset_table"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
+}
+
+/// C04 的 v1 库升到 v2：只加预设表并推进版本号，`photo_edit` 行原样保留。
+/// 加表与改版本在同一 `BEGIN IMMEDIATE` 内，中途失败不留下半迁移库。
+fn migrate_preset_schema(conn: &mut Connection) -> Result<(), ArchiveError> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("preset_migrate_begin"))?;
+    tx.execute_batch(PRESET_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("preset_migrate_table"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("preset_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("preset_migrate_commit"))
+}
+
+/// 名称去首尾空白；1–64 个字符，且不含控制字符。
+fn normalize_preset_name(name: &str) -> Option<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]
@@ -1038,6 +1414,112 @@ mod tests {
             Lookup::Matched(_)
         ));
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn test_patch() -> crate::patch::AdjustmentPatch {
+        crate::patch::AdjustmentPatch {
+            format_version: crate::patch::PATCH_FORMAT_VERSION,
+            entries: [(
+                "tone.contrast".to_string(),
+                crate::patch::PatchValue::Set(ParamValue::F32(0.4)),
+            )]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn preset_migration_keeps_photo_rows_and_is_idempotent() {
+        let d = dir("preset-migrate");
+        let bind = binding("/tmp/lumicraft-preset-migrate.raw", "aabbccdd");
+        {
+            let a = Archive::open(&d).unwrap();
+            a.save(&bind, 3, &document(0.7, None), &versions()).unwrap();
+            assert_eq!(a.record_count().unwrap(), 1);
+        }
+        // 退回 C04 的 v1 形态：删预设表、把版本号调回去。
+        {
+            let conn = rusqlite::Connection::open(d.join(DB_FILE_NAME)).unwrap();
+            conn.execute_batch("DROP TABLE preset;").unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        {
+            let a = Archive::open(&d).unwrap();
+            assert_eq!(a.record_count().unwrap(), 1);
+            assert!(matches!(
+                a.lookup(&bind, SourceKind::Raw, (100, 100)),
+                Ok(Lookup::Matched(_))
+            ));
+            let created = a.create_preset("  晴天  ", &test_patch()).unwrap();
+            assert_eq!(created.name, "晴天");
+            assert_eq!(a.preset_count().unwrap(), 1);
+        }
+        // 二次打开不重复迁移，记录与预设都在。
+        let a = Archive::open(&d).unwrap();
+        assert_eq!(a.record_count().unwrap(), 1);
+        assert_eq!(a.preset_count().unwrap(), 1);
+        let entries = a.list_presets().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].usable);
+    }
+
+    #[test]
+    fn preset_directory_isolates_bad_rows_and_refuses_duplicate_names() {
+        let d = dir("preset-bad");
+        let a = Archive::open(&d).unwrap();
+        let patch = test_patch();
+        let good = a.create_preset("晴天", &patch).unwrap();
+        assert_eq!(
+            a.create_preset(" 晴天 ", &patch).unwrap_err(),
+            ArchiveError::PresetDuplicate
+        );
+        assert!(matches!(
+            a.create_preset("   ", &patch),
+            Err(ArchiveError::PresetName)
+        ));
+        assert!(matches!(
+            a.create_preset("bad\nname", &patch),
+            Err(ArchiveError::PresetName)
+        ));
+        // 坏行与未知版本直接落在表里，模拟外部改库／旧构建残留。
+        {
+            let conn = a.connection().unwrap();
+            for (name, format, text) in [
+                (
+                    "坏JSON",
+                    i64::from(crate::patch::PATCH_FORMAT_VERSION),
+                    "{not-json",
+                ),
+                ("未来版本", 99, r#"{"format_version":99,"entries":{}}"#),
+            ] {
+                conn.execute(
+                    "INSERT INTO preset (name, patch_format, patch, created_at)
+                     VALUES (?1, ?2, ?3, 0)",
+                    rusqlite::params![name, format, text],
+                )
+                .unwrap();
+            }
+        }
+        let entries = a.list_presets().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].id, good.id);
+        assert!(entries[0].usable);
+        assert!(!entries[1].usable);
+        assert_eq!(entries[1].reason, Some("service.preset.corrupt"));
+        assert!(!entries[2].usable);
+        assert_eq!(entries[2].reason, Some("service.preset.version"));
+        assert_eq!(a.load_preset(&good.id).unwrap().patch, patch);
+        assert_eq!(
+            a.load_preset(&entries[1].id).unwrap_err(),
+            ArchiveError::PresetCorrupt
+        );
+        assert_eq!(
+            a.load_preset("not-a-number").unwrap_err(),
+            ArchiveError::PresetCorrupt
+        );
+        // 坏预设不封照片存档，也不影响正常项。
+        assert!(!a.is_sealed());
+        assert_eq!(a.record_count().unwrap(), 0);
+        assert_eq!(a.preset_count().unwrap(), 3);
     }
 
     #[test]

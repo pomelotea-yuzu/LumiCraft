@@ -62,6 +62,13 @@ import {
   clearSelection,
 } from "./workspace_ui.js";
 import {
+  createItemSelection,
+  nextIntent,
+  orderedTargets,
+  outcomeSummary,
+  usablePresets,
+} from "./c10_ui.js";
+import {
   clampOutputRegion,
   composePatches,
   cropWithAspect,
@@ -140,6 +147,16 @@ const gridEl = document.getElementById("grid-view");
 const gridSlotEl = document.getElementById("grid-slot");
 const selectedCountEl = document.getElementById("selected-count");
 const gridCountEl = document.getElementById("grid-count");
+const syncOpenBtn = document.getElementById("sync-open");
+const syncStopBtn = document.getElementById("sync-stop");
+const presetListEl = document.getElementById("preset-list");
+const presetNameEl = document.getElementById("c10-name");
+const presetTrialBar = document.getElementById("preset-trial-bar");
+const presetTrialName = document.getElementById("preset-trial-name");
+const c10DialogEl = document.getElementById("c10-dialog");
+const c10TitleEl = document.getElementById("c10-title");
+const c10NoteEl = document.getElementById("c10-note");
+const c10ItemsEl = document.getElementById("c10-items");
 
 // ---- 外观：亮／暗两套配色只换一组 CSS 变量；选择记在本机，不进编辑存档 ----
 const THEME_KEY = "lumicraft.theme";
@@ -181,7 +198,7 @@ function setBlank(on) {
   blankEl.hidden = !on;
   document.body.dataset.blank = on ? "1" : "0";
   for (const el of photoControls) el.disabled = on;
-  for (const id of ["open-group", "open-folder", "grid-open", "selected-clear"]) {
+  for (const id of ["open-group", "open-folder", "grid-open", "selected-clear", "sync-open", "preset-save", "preset-apply"]) {
     const el = document.getElementById(id);
     if (el) el.disabled = on;
   }
@@ -267,6 +284,16 @@ const state = {
   exitIntent: "none",
   leaveResume: null,
   leavePoll: null,
+  // C10：按项选择、同步批次与试用控制。意图号前端分配，服务按水位拒绝迟到命令。
+  c10Candidates: null,
+  c10Selection: null,
+  c10Confirm: null,
+  trialIntent: 0,
+  trialToken: 0,
+  trialPresetId: null,
+  trialKeys: [],
+  syncJobId: null,
+  syncPoll: null,
 };
 
 function fail(message) {
@@ -2536,6 +2563,7 @@ async function openPath(path) {
 
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
+    clearTrialUi();
     state.sourceId = info.sourceId;
     state.sessionToken = String(info.activationId ?? 0);
     state.activationId = info.activationId ?? 0;
@@ -3015,6 +3043,263 @@ listen("prod-export", (event) => {
 
 // 窗口关闭的权威处理在 Rust 的 `CloseRequested`（apps/desktop/src-tauri/src/production.rs）。
 // 这里不再挂 `beforeunload`：它拦不住 Tauri 销毁窗口，反而会把会话留在冻结态。
+
+// ---- C10：按项同步与「我的预设」----
+// 两个入口共用同一套 C05 项选择器；组件只发选择结果，语义与校验都在服务里。
+function clearTrialUi(keepIntent = false) {
+  state.trialToken = 0;
+  state.trialPresetId = null;
+  state.trialKeys = [];
+  state.trialPresetName = "";
+  if (!keepIntent) state.trialIntent = 0;
+  presetTrialBar.hidden = true;
+}
+
+function notifyTrialInvalidated() {
+  if (state.trialToken) invoke("prod_preset_trial_invalidate").catch(() => {});
+  clearTrialUi();
+}
+
+async function c10Candidates() {
+  if (!state.c10Candidates) state.c10Candidates = await invoke("prod_preset_candidates");
+  return state.c10Candidates;
+}
+
+function openItemDialog({ title, note, items, keys, onConfirm }) {
+  state.c10Confirm = onConfirm;
+  const picked = createItemSelection(items);
+  if (keys?.length) picked.set(keys);
+  state.c10Selection = picked;
+  c10TitleEl.textContent = title;
+  c10NoteEl.textContent = note;
+  const current = picked.keys();
+  c10ItemsEl.replaceChildren(...items.map((item) => {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.dataset.key = item.key;
+    box.checked = current.includes(item.key);
+    box.addEventListener("change", () => picked.toggle(item.key));
+    label.append(box, document.createTextNode(item.label));
+    return label;
+  }));
+  c10DialogEl.hidden = false;
+  clearError();
+}
+
+document.getElementById("c10-cancel").addEventListener("click", () => {
+  c10DialogEl.hidden = true;
+  state.c10Confirm = null;
+});
+document.getElementById("c10-confirm").addEventListener("click", () => {
+  const confirm = state.c10Confirm;
+  const keys = state.c10Selection?.keys() ?? [];
+  c10DialogEl.hidden = true;
+  state.c10Confirm = null;
+  confirm?.(keys);
+});
+
+async function runSync(targetIds, keys) {
+  if (!keys.length) {
+    status("未勾选调整项，未启动同步");
+    return;
+  }
+  const out = await invoke("prod_sync_begin", {
+    req: {
+      workspaceId: state.workspaceState.workspaceId,
+      sourcePhotoId: state.workspaceState.currentId,
+      activationId: state.activationId,
+      editContext: state.editContext,
+      baseRevision: state.revision,
+      targetIds,
+      keys,
+    },
+  });
+  state.syncJobId = out.id;
+  syncStopBtn.hidden = false;
+  status(`同步已接纳 ${targetIds.length} 张 / ${keys.length} 项，正在运行…`);
+  clearError();
+  pollSync(out.id);
+}
+
+function pollSync(id) {
+  clearTimeout(state.syncPoll);
+  const tick = async () => {
+    try {
+      const batch = await invoke("prod_sync_status", { id });
+      if (!batch) return;
+      if (!batch.done) {
+        state.syncPoll = setTimeout(tick, 250);
+        return;
+      }
+      syncStopBtn.hidden = true;
+      state.syncJobId = null;
+      const tally = outcomeSummary(batch);
+      status(`同步完成：已保存 ${tally.saved}、无变化 ${tally.unchanged}、跳过 ${tally.skipped}、失败 ${tally.failed}、未执行 ${tally.notRun}`);
+      const failures = batch.items
+        .filter((item) => item.outcome.kind === "failed")
+        .map((item) => `${item.photoId}: ${item.outcome.reason}`);
+      if (failures.length) fail(failures.join("；"));
+    } catch (error) {
+      syncStopBtn.hidden = true;
+      fail(error?.message || String(error));
+    }
+  };
+  state.syncPoll = setTimeout(tick, 250);
+}
+
+syncOpenBtn.addEventListener("click", () => {
+  try {
+    const group = state.workspaceState;
+    const targets = orderedTargets(group, group.currentId, selectedPhotoIds(group));
+    if (!targets.length) throw new Error("请先勾选其它照片（同步不含当前照片）");
+    c10Candidates().then(({ items }) => {
+      openItemDialog({
+        title: "按项同步到所选",
+        note: `来源：当前照片；目标：${targets.length} 张已勾选照片。未勾选的项目保持各自原值。`,
+        items,
+        keys: [],
+        onConfirm: (keys) => runSync(targets, keys).catch((error) => fail(error?.message || String(error))),
+      });
+    }).catch((error) => fail(error?.message || String(error)));
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+syncStopBtn.addEventListener("click", () => {
+  if (state.syncJobId == null) return;
+  invoke("prod_sync_stop", { id: state.syncJobId })
+    .then(() => status("已请求停止剩余目标；已保存项保留"))
+    .catch((error) => fail(error?.message || String(error)));
+});
+
+async function refreshPresets() {
+  const out = await invoke("prod_preset_list");
+  presetListEl.replaceChildren(...(out.items || []).map((entry) => {
+    const row = document.createElement("div");
+    row.className = "preset-row";
+    row.dataset.usable = entry.usable ? "1" : "0";
+    const name = document.createElement("span");
+    name.textContent = entry.reason ? `${entry.name} · ${entry.reason}` : entry.name;
+    const button = document.createElement("button");
+    button.textContent = "试用";
+    button.disabled = !entry.usable;
+    if (entry.usable) {
+      button.addEventListener("click", () => {
+        state.trialPresetName = entry.name;
+        startTrial(entry.id, []).catch((error) => fail(error?.message || String(error)));
+      });
+    }
+    row.append(name, button);
+    return row;
+  }));
+}
+
+document.getElementById("preset-save").addEventListener("click", () => {
+  const name = presetNameEl.value.trim();
+  if (!name) {
+    fail("请填写预设名称（1–64 字）");
+    return;
+  }
+  c10Candidates().then(({ items }) => {
+    openItemDialog({
+      title: "按项命名保存",
+      note: `预设「${name}」只保存当前照片已确认的所选项目，不写照片修订。`,
+      items,
+      keys: [],
+      onConfirm: (keys) => {
+        invoke("prod_preset_save", {
+          req: { name, keys, activation: state.activationId, editContext: state.editContext },
+        }).then((out) => {
+          presetNameEl.value = "";
+          status(`已保存预设「${out.name}」`);
+          return refreshPresets();
+        }).catch((error) => fail(error?.message || String(error)));
+      },
+    });
+  }).catch((error) => fail(error?.message || String(error)));
+});
+
+async function startTrial(presetId, keys) {
+  const intent = nextIntent(state.trialIntent);
+  const ack = await invoke("prod_preset_trial", {
+    req: {
+      presetId,
+      intent,
+      keys,
+      activation: state.activationId,
+      editContext: state.editContext,
+      baseRevision: state.revision,
+    },
+  });
+  state.trialIntent = intent;
+  state.trialToken = ack.token;
+  state.trialPresetId = presetId;
+  state.trialKeys = ack.keys;
+  presetTrialName.textContent = `试用：${state.trialPresetName || presetId}`;
+  presetTrialBar.hidden = false;
+  status("试用中：只改变预览，未确认也未保存");
+  clearError();
+  await requestPreview();
+}
+
+document.getElementById("preset-trial-switch").addEventListener("click", () => {
+  c10Candidates().then(({ items }) => {
+    const allowed = items.filter((item) => state.trialKeys.includes(item.key));
+    openItemDialog({
+      title: "换项试用",
+      note: "从同一确认基线重算，只试当前照片；其它勾选照片不跟随。",
+      items: allowed,
+      keys: state.trialKeys,
+      onConfirm: (keys) => startTrial(state.trialPresetId, keys)
+        .catch((error) => fail(error?.message || String(error))),
+    });
+  }).catch((error) => fail(error?.message || String(error)));
+});
+
+document.getElementById("preset-trial-cancel").addEventListener("click", () => {
+  const intent = nextIntent(state.trialIntent);
+  invoke("prod_preset_trial_cancel", {
+    req: { intent, activation: state.activationId, editContext: state.editContext },
+  }).then(async () => {
+    state.trialIntent = intent;
+    clearTrialUi(true);
+    status("已取消试用：回到确认态");
+    await requestPreview();
+  }).catch((error) => fail(error?.message || String(error)));
+});
+
+document.getElementById("preset-apply").addEventListener("click", () => {
+  invoke("prod_preset_apply", {
+    req: {
+      intent: state.trialIntent,
+      token: state.trialToken,
+      activation: state.activationId,
+      editContext: state.editContext,
+      baseRevision: state.revision,
+    },
+  }).then(async (out) => {
+    clearTrialUi(true);
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    status(out.changed ? "已应用预设并保存第 " + out.revision + " 版" : "预设与当前编辑相同，未新增修订");
+    await refreshStatus();
+    await refreshPanel();
+    await requestPreview();
+  }).catch((error) => fail(error?.message || String(error)));
+});
+
+// 切工具、看「前」、离页与离开面板都要作废试用；服务侧同门槛拒绝迟到应用。
+for (const btn of document.querySelectorAll("[data-tool-tab]")) {
+  btn.addEventListener("click", notifyTrialInvalidated);
+}
+document.getElementById("tool-back").addEventListener("click", notifyTrialInvalidated);
+document.getElementById("compare").addEventListener("click", notifyTrialInvalidated);
+document.getElementById("preset-fold").addEventListener("toggle", (event) => {
+  if (!event.target.open) notifyTrialInvalidated();
+});
+document.getElementById("leave").addEventListener("click", notifyTrialInvalidated);
 
 resizeSurfaces();
 window.addEventListener("resize", () => requestPreview());

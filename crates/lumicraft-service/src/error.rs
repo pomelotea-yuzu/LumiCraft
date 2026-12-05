@@ -9,6 +9,7 @@ use lumicraft_core::{DocumentError, ExecError, PlanError};
 
 use crate::archive::ArchiveError;
 use crate::gesture::LedgerError;
+use crate::patch::PatchError;
 use lumicraft_io::IoError;
 
 /// 服务层错误。`Document` 与 `Ledger` 带 f32 相关的校验细节，因此本枚举只到
@@ -39,6 +40,8 @@ pub enum ServiceError {
     Ledger(LedgerError),
     /// 存档层失败（锁、事务、封档）。
     Archive(ArchiveError),
+    /// C10 按项补丁层拒绝。
+    Patch(PatchError),
     /// 诊断注入点触发。
     Fault(&'static str),
 }
@@ -60,6 +63,7 @@ impl ServiceError {
             Self::Document(e) => format!("service.document.{e}"),
             Self::Ledger(e) => e.stable_code().to_string(),
             Self::Archive(e) => e.stable_code().to_string(),
+            Self::Patch(e) => e.stable_code().to_string(),
             Self::Fault(what) => format!("service.fault.{what}"),
         }
     }
@@ -94,6 +98,12 @@ impl From<LedgerError> for ServiceError {
 impl From<ArchiveError> for ServiceError {
     fn from(value: ArchiveError) -> Self {
         Self::Archive(value)
+    }
+}
+
+impl From<PatchError> for ServiceError {
+    fn from(value: PatchError) -> Self {
+        Self::Patch(value)
     }
 }
 

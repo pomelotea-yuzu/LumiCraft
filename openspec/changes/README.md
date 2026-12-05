@@ -4,12 +4,12 @@
 
 ## 活动提案
 
-- [C10 · 按项同步与自定义预设](2026-12-05-deliver-selective-sync-and-presets/proposal.md)：承接 L08 按项同步与 L10；独立复审通过，待实施授权。
-
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 
 ## 已归档与替代记录
+
+- [deliver-selective-sync-and-presets](archive/2026-12-05-deliver-selective-sync-and-presets/HANDOFF.md)（已归档，2026-12-05）：M2 · C10 按项同步与自定义预设。共享 C05 补丁契约、预设表 v1→v2 事务迁移、组图接纳门与逐图精确修订落档、试用意图号与令牌消费；真 GUI 同步范围与对话框通过，预设 GUI 完整链路为 `untested`。增量规范并入 [sync-and-presets](../specs/sync-and-presets/spec.md)。
 
 - [deliver-folder-workspace](archive/2026-12-05-deliver-folder-workspace/HANDOFF.md)（已归档，2026-12-05）：M2 · C09 文件夹工作区。临时组清单、正式解码接纳、激活代次隔离、照片栏/网格/勾选与有界缩略图；C09-01～05 自动化与真 GUI 13/14 有证据，门禁全绿。`restart-single` 与原生面板多文件选择为 `untested`，不因归档改判。增量规范并入 [folder-workspace](../specs/folder-workspace/spec.md)。
 

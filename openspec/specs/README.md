@@ -10,6 +10,7 @@
 - [composition-and-color-tools](composition-and-color-tools/spec.md)：画布构图、点曲线、八色域颜色混合、共享成像计划与单张编辑闭环（来自已归档的 `2026-12-04-deliver-composition-and-color-tools`；C06-01～05 自动化 + 生产构建主路径有证据，系统级拖拽手势与 B11/B12/L02 为 `untested`）。
 - [repair-and-detail](repair-and-detail/spec.md)：原画布小点修补（按 ID 存方向校正后的未裁剪源网格，像素中心口径，半径 3…64，每图至多 32 点）与独立全图锐化／降噪两轴；预览与导出按同一份共享源阶段执行（来自已归档的 `2026-12-05-deliver-repair-and-detail`；C08-01～05 自动化 + 真 RAW 专项 + 真 GUI 20/20 有证据，真照片主观观感与旋转叠加反投未签收）。
 - [folder-workspace](folder-workspace/spec.md)：临时文件夹工作区，单张／多张／文件夹入口、当前图与勾选分离、激活代次隔离与有界缩略图（来自已归档的 `2026-12-05-deliver-folder-workspace`；C09-01～05 自动化与真 GUI 13/14 有证据，进程重开单图续编与原生面板多选为 `untested`）。
+- [sync-and-presets](sync-and-presets/spec.md)：C05 基础调整按项补丁、组图同步到所选、本机命名预设、试用与应用分离（来自已归档的 `2026-12-05-deliver-selective-sync-and-presets`；C10-01～05 自动化与门禁有证据，预设 GUI 完整链路与写屏障并发窗口为 `untested`）。
 - [desktop-editor-shell](desktop-editor-shell/spec.md)：正式启动与空白态、单行顶栏＋大画布＋单右栏的固定区域、同一右栏切换工具、保存与导出分别反馈，以及外观与照片编辑隔离（来自已归档的 `2026-12-04-deliver-desktop-editor-shell` 与 `2026-12-05-backfill-editor-polish-and-fit-grid`；UI01-01～04 真 GUI 与门禁有证据，颜色混合数值提交为 `untested`，FIX01 为事后补录未重跑门禁）。
 
 约定：

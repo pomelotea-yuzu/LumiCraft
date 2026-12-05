@@ -448,6 +448,26 @@
     .fmt em { font-style: normal; font-size: 11px; color: var(--muted); }
     .dlg-note { margin: 0; font-size: 11px; color: var(--muted); }
     .dlg-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+    /* C10 项选择器与预设面板 */
+    #c10-dialog {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: rgba(0, 0, 0, 0.45); z-index: 7;
+    }
+    #c10-dialog[hidden] { display: none; }
+    #c10-dialog .dlg-card { width: 360px; max-height: 80vh; overflow: auto; }
+    #c10-items { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; }
+    #c10-items label { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+    #c10-items input { accent-color: var(--accent); margin: 0; }
+    #c10-name { width: 100%; box-sizing: border-box; height: 26px; }
+    #preset-slot { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
+    #preset-list { display: flex; flex-direction: column; gap: 4px; }
+    .preset-row { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+    .preset-row span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .preset-row button { height: 22px; padding: 0 7px; }
+    .preset-row[data-usable="0"] { color: var(--muted); }
+    #preset-trial-bar { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+    #preset-trial-bar span { flex: 1; }
     #export-start {
       background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 500;
     }
@@ -513,6 +533,8 @@
         <div id="strip-slot" role="list" aria-label="照片栏"></div>
         <button id="photo-next" title="下一张">›</button>
         <span id="selected-count">已选 0 张</span>
+        <button id="sync-open" title="把当前照片的所选调整同步到勾选照片">同步…</button>
+        <button id="sync-stop" hidden>停止剩余</button>
         <button id="selected-clear">清空</button>
         <button id="grid-open" aria-label="打开网格">网格</button>
       </div>
@@ -534,6 +556,22 @@
         <details class="fold" id="mix-fold">
           <summary>颜色混合</summary>
           <div id="mix-slot"></div>
+        </details>
+        <details class="fold" id="preset-fold">
+          <summary>风格 · 我的预设</summary>
+          <div id="preset-slot">
+            <input id="c10-name" placeholder="预设名称（1–64 字）" aria-label="预设名称" />
+            <div class="dlg-actions">
+              <button id="preset-save">按项命名保存…</button>
+            </div>
+            <div id="preset-list"></div>
+            <div id="preset-trial-bar" hidden>
+              <span id="preset-trial-name">试用中</span>
+              <button id="preset-trial-switch">换项</button>
+              <button id="preset-trial-cancel">取消</button>
+              <button id="preset-apply">应用</button>
+            </div>
+          </div>
         </details>
       </div>
       <div id="panel-tool" hidden>
@@ -659,6 +697,18 @@
       <div class="dlg-actions">
         <button id="export-cancel">取消</button>
         <button id="export-start">开始导出</button>
+      </div>
+    </div>
+  </div>
+  <!-- C10 共用项选择器：同步、命名保存与试用换项都走这一处 -->
+  <div id="c10-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title" id="c10-title">选择调整项</p>
+      <p class="dlg-note" id="c10-note"></p>
+      <div id="c10-items"></div>
+      <div class="dlg-actions">
+        <button id="c10-cancel">取消</button>
+        <button id="c10-confirm">确认</button>
       </div>
     </div>
   </div>

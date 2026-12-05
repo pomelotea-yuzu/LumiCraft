@@ -121,6 +121,9 @@ impl SaveQueue {
         q.pending.clear();
         q.in_flight = None;
         q.saved_revision = persisted;
+        // 会话的当前确认修订必须随绑定一起换：否则上一张图留下的 confirmed
+        // 会让新图被误判成"有未落定写入"，切图被自己的队列挡住（C10 接纳门暴露）。
+        q.confirmed = persisted;
         q.last_failure = None;
         q.failed_task = None;
         q.sealed = false;
@@ -507,6 +510,18 @@ mod tests {
         assert!(!q.enqueue(&binding("base"), 0, &EditDocument::baseline(), &versions()));
         assert_eq!(q.pending_count(), 0);
         assert_eq!(q.state(Some(0)), SaveState::Saved { revision: 0 });
+    }
+
+    #[test]
+    fn attach_resets_previous_photos_confirmed_revision() {
+        let q = SaveQueue::new();
+        q.attach(binding("old"), None);
+        assert!(q.enqueue(&binding("old"), 4, &doc(0.4), &versions()));
+        assert_eq!(q.state(None), SaveState::Unsaved { revision: 4 });
+        // 换图时新会话的确认修订就是新档的修订；上一张图的编号不得带过来。
+        q.attach(binding("new"), None);
+        assert_eq!(q.state(Some(0)), SaveState::Saved { revision: 0 });
+        assert!(!q.is_dirty(None));
     }
 
     #[test]

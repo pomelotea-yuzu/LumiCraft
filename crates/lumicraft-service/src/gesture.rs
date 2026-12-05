@@ -298,6 +298,13 @@ impl EditLedger {
         self.render_generation
     }
 
+    /// 只推进渲染代次，不改草稿、修订或历史（C10 试用候选切换用）。
+    /// 预览栅栏、构图回执与帧票都认这一代次，所以旧试用帧不会覆盖新候选。
+    pub fn bump_render_generation(&mut self) -> u64 {
+        self.render_generation += 1;
+        self.render_generation
+    }
+
     #[must_use]
     pub const fn is_frozen(&self) -> bool {
         self.frozen_by != 0

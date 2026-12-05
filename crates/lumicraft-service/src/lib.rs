@@ -15,9 +15,12 @@ pub mod export;
 pub mod faults;
 pub mod frame;
 pub mod gesture;
+pub mod patch;
 pub mod preview;
 pub mod save;
+pub mod sync;
 pub mod trace;
+pub mod trial;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -50,8 +53,11 @@ use faults::{FaultInjector, FaultPoint};
 use preview::{PreviewGate, PreviewIdentity};
 pub use save::{AbandonOutcome, AckOutcome, SaveState};
 use save::{SaveQueue, SaveWorker};
+use sync::ActiveSync;
 
-pub use archive::{IncompatibleReason, StoredRecord, WorkspaceLock};
+pub use archive::{
+    IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, StoredRecord, WorkspaceLock,
+};
 pub use budget::BudgetSnapshot as ResourceSnapshot;
 pub use cache::CacheStats as WorkCacheStats;
 pub use composition::{CompositionWire, CropWire, FramingWire, SizeWire};
@@ -65,10 +71,15 @@ pub use gesture::{
     MAX_UNDO_HISTORY, RevisionRecord,
 };
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
+pub use patch::{AdjustmentPatch, ApplyOutcome, PATCH_FORMAT_VERSION, PatchError, PatchValue};
 pub use preview::{
     Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame, PreviewTask,
     ViewportSignature,
 };
+pub use sync::{
+    SyncBatch, SyncItem, SyncJob, SyncOutcome, SyncPrepareOutcome, SyncRequest, SyncTarget,
+};
+pub use trial::{TrialAck, TrialState};
 
 pub use trace::{
     IPC_BOUNDARY, MEMORY_BOUNDARY, TraceContext, TraceEvent, TraceLog, TraceLog as ServiceTrace,
@@ -114,6 +125,13 @@ pub struct OpenInfo {
     pub identity: String,
     pub source_kind: SourceKind,
     pub effective_size: (u32, u32),
+}
+
+/// 源读取与验证结果：不查档、不分配代次、不碰会话（C10 D4 的共享准备段）。
+pub(crate) struct PreparedSource {
+    pub(crate) session: Arc<Session>,
+    pub(crate) binding: SourceBinding,
+    pub(crate) info: OpenInfo,
 }
 
 /// 已验证、尚未接纳的一张候选。只存在于一次激活事务内。
@@ -165,6 +183,10 @@ struct ServiceState {
     activation_id: u64,
     /// 当前临时组（只持有定位与失败状态，不持有文档或像素）。
     workspace: Option<Workspace>,
+    /// C10 试用候选：只进预览，不进账本与导出快照。
+    trial: Option<TrialState>,
+    /// 同一激活内已接纳的最大试用意图号；取消也推进。
+    trial_intent_high: u64,
 }
 
 impl Default for ServiceState {
@@ -183,6 +205,8 @@ impl Default for ServiceState {
             archive_note: None,
             activation_id: 0,
             workspace: None,
+            trial: None,
+            trial_intent_high: 0,
         }
     }
 }
@@ -224,6 +248,13 @@ pub struct EditorService {
     workspace_seq: AtomicU64,
     /// 一次只运行一个激活事务：排队中的重复切图在入口被拒。
     switching: AtomicBool,
+    /// C10 同步批次：与激活门共用接纳边界，占用目标直到事务终态。
+    sync: Mutex<Option<ActiveSync>>,
+    /// 最近一批终态：让前端在占用释放后仍能读到真实结果。
+    last_sync: Mutex<Option<crate::sync::SyncBatch>>,
+    sync_seq: AtomicU64,
+    /// 试用令牌只增不复用。
+    trial_seq: AtomicU64,
 }
 
 impl EditorService {
@@ -252,6 +283,10 @@ impl EditorService {
             activation_seq: AtomicU64::new(1),
             workspace_seq: AtomicU64::new(1),
             switching: AtomicBool::new(false),
+            sync: Mutex::new(None),
+            last_sync: Mutex::new(None),
+            sync_seq: AtomicU64::new(1),
+            trial_seq: AtomicU64::new(1),
         }
     }
 
@@ -289,10 +324,13 @@ impl EditorService {
         self.accept(prepared, None)
     }
 
-    /// 准备一张候选：只读、不改会话、不排队、不碰当前画布。
-    /// `verify_decode` 为真时走正式解码并复用工作缓存，用于组图接纳前验证；
-    /// 预算不足返回可重试错误，绝不在这里把候选标为坏文件。
-    fn prepare(&self, path: &Path, verify_decode: bool) -> Result<PreparedOpen, ServiceError> {
+    /// 只读准备一段源：规范路径、身份、预算与会话对象。
+    /// 不查档、不分配激活代次、不改会话，供 C10 同步的非活动目标复用。
+    ///
+    /// # Errors
+    ///
+    /// 打开、身份、格式、方向或预算错误沿用 io 的分类。
+    pub(crate) fn prepare_source(&self, path: &Path) -> Result<PreparedSource, ServiceError> {
         let mut span = self.trace.timed("open", TraceContext::source("session"));
         let canonical = path.canonicalize().map_err(|_| {
             ServiceError::Io(lumicraft_io::IoError::new(
@@ -300,7 +338,6 @@ impl EditorService {
                 lumicraft_io::IoErrorCode::NotFound,
             ))
         })?;
-        let activation_id = self.activation_seq.fetch_add(1, Ordering::SeqCst);
         let input = ReadOnlyInput::open(&canonical, self.budget.config().max_source_bytes)?;
         let bytes = VerifiedBytes::establish(input.clone());
         let limits = limits_from(self.budget.config());
@@ -324,6 +361,23 @@ impl EditorService {
             effective_size: session.source.effective_size,
         };
         let binding = SourceBinding::new(canonical, session.source.identity.as_hex());
+        Ok(PreparedSource {
+            session,
+            binding,
+            info,
+        })
+    }
+
+    /// 准备一张候选：只读、不改会话、不排队、不碰当前画布。
+    /// `verify_decode` 为真时走正式解码并复用工作缓存，用于组图接纳前验证；
+    /// 预算不足返回可重试错误，绝不在这里把候选标为坏文件。
+    fn prepare(&self, path: &Path, verify_decode: bool) -> Result<PreparedOpen, ServiceError> {
+        let PreparedSource {
+            session,
+            binding,
+            info,
+        } = self.prepare_source(path)?;
+        let activation_id = self.activation_seq.fetch_add(1, Ordering::SeqCst);
         let (ledger, note, seal_queue) = self.restore_ledger(&session, &binding, activation_id);
         if verify_decode {
             let snapshot = lumicraft_io::snapshot_with_document(
@@ -333,7 +387,7 @@ impl EditorService {
             );
             let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
             // 冷解码结果留在工作缓存里，首帧直接复用；租约由 working_for 自行归还。
-            self.working_for(&session.source, &bytes, &plan)?;
+            self.working_for(&session.source, &session.verified()?, &plan)?;
         }
         Ok(PreparedOpen {
             session,
@@ -381,6 +435,7 @@ impl EditorService {
         state.workspace = workspace;
         let persisted = state_persisted(&note);
         drop(state);
+        self.reset_trial_on_activation();
         self.leave_granted.store(false, Ordering::SeqCst);
         lock(&self.preview)?.reset();
         if self.archive_attached() {
@@ -424,6 +479,7 @@ impl EditorService {
             entries: entries.clone(),
             current: None,
         };
+        self.drain_ordinary_writes()?;
         for entry in &mut entries {
             let prepared = match self.prepare(&entry.path, true) {
                 Ok(p) => p,
@@ -449,6 +505,10 @@ impl EditorService {
     ///
     /// 没有组、条目不存在、激活事务正忙或候选打不开时返回稳定错误码。
     pub fn activate_photo(&self, photo_id: &str) -> Result<serde_json::Value, ServiceError> {
+        // 占用目标先报可重试的「正在同步」，不标坏、不改当前 ID。
+        if self.sync_occupies(photo_id) {
+            return Err(ServiceError::Busy("sync.target"));
+        }
         self.begin_switch()?;
         let result = self.activate_photo_inner(photo_id);
         self.switching.store(false, Ordering::SeqCst);
@@ -464,6 +524,11 @@ impl EditorService {
             .find(photo_id)
             .cloned()
             .ok_or(ServiceError::Fault("workspace.photo"))?;
+        if self.sync_occupies(photo_id) {
+            // 占用只报可重试的忙：不标坏、不改当前 ID。
+            return Err(ServiceError::Busy("sync.target"));
+        }
+        self.drain_ordinary_writes()?;
         let prepared = match self.prepare(&entry.path, true) {
             Ok(p) => p,
             Err(error) => {
@@ -482,10 +547,25 @@ impl EditorService {
     }
 
     fn begin_switch(&self) -> Result<(), ServiceError> {
+        // 批未落定时禁止换组／重开；与关闭判定共用这一边界。
+        if self.sync_busy() {
+            return Err(ServiceError::Busy("sync.batch"));
+        }
         self.switching
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map(|_| ())
             .map_err(|_| ServiceError::Busy("workspace.switch"))
+    }
+
+    /// 查档／换绑定之前真实排空在途普通写；不能用 `attach` 清掉在途元数据当作完成。
+    pub(crate) fn drain_ordinary_writes(&self) -> Result<(), ServiceError> {
+        if self.queue.is_dirty(None) && !self.queue.settle(REOPEN_DRAIN_TIMEOUT) {
+            return Err(ServiceError::Busy("workspace.save_pending"));
+        }
+        if self.queue.is_dirty(None) {
+            return Err(ServiceError::Busy("workspace.save_pending"));
+        }
+        Ok(())
     }
 
     /// 组状态 + 当前照片的完整前端回执，与 `prod_open` 共用同一组装。
@@ -647,6 +727,7 @@ impl EditorService {
     ///
     /// 没有会话、未知 key、值不合法或不适用。
     pub fn set_param(&self, key: &str, value: ParamValue) -> Result<(), ServiceError> {
+        self.invalidate_trial();
         let mut state = lock(&self.state)?;
         let kind = state
             .session
@@ -700,6 +781,7 @@ impl EditorService {
         token: GestureToken,
         patches: &[EditPatch],
     ) -> Result<EditDocument, ServiceError> {
+        self.invalidate_trial();
         {
             let mut state = lock(&self.state)?;
             state.session.as_ref().ok_or(ServiceError::NoSession)?;
@@ -719,6 +801,7 @@ impl EditorService {
     ///
     /// 令牌过期或已冻结。
     pub fn draft_commit(&self, token: GestureToken) -> Result<CommitOutcome, ServiceError> {
+        self.invalidate_trial();
         let outcome = {
             let mut state = lock(&self.state)?;
             let outcome = {
@@ -747,6 +830,7 @@ impl EditorService {
     ///
     /// 令牌过期。
     pub fn draft_cancel(&self, token: GestureToken) -> Result<EditDocument, ServiceError> {
+        self.invalidate_trial();
         let restored = {
             let mut state = lock(&self.state)?;
             let restored = state
@@ -788,6 +872,7 @@ impl EditorService {
         seq: u64,
         patches: &[EditPatch],
     ) -> Result<EditDocument, ServiceError> {
+        self.invalidate_trial();
         {
             let mut state = lock(&self.state)?;
             state.session.as_ref().ok_or(ServiceError::NoSession)?;
@@ -811,6 +896,7 @@ impl EditorService {
         token: GestureToken,
         intent: u64,
     ) -> Result<CommitOutcome, ServiceError> {
+        self.invalidate_trial();
         let outcome = {
             let mut state = lock(&self.state)?;
             let outcome = {
@@ -839,6 +925,7 @@ impl EditorService {
     ///
     /// 没有会话。
     pub fn draft_cancel_intent(&self, intent: u64) -> Result<EditDocument, ServiceError> {
+        self.invalidate_trial();
         let restored = {
             let mut state = lock(&self.state)?;
             let restored = state
@@ -859,6 +946,7 @@ impl EditorService {
     ///
     /// 「前」对比或离页冻结中返回 `service.stale.frozen`；否则历史为空。
     pub fn undo(&self) -> Result<RevisionRecord, ServiceError> {
+        self.invalidate_trial();
         let record = {
             let mut state = lock(&self.state)?;
             let record = {
@@ -881,6 +969,7 @@ impl EditorService {
     ///
     /// 冻结中返回 `service.stale.frozen`；否则无内容可重做。
     pub fn redo(&self) -> Result<RevisionRecord, ServiceError> {
+        self.invalidate_trial();
         let record = {
             let mut state = lock(&self.state)?;
             let record = {
@@ -948,6 +1037,7 @@ impl EditorService {
     ///
     /// 没有打开会话。
     pub fn invalidate_edit_context(&self) -> Result<u64, ServiceError> {
+        self.invalidate_trial();
         let mut state = lock(&self.state)?;
         let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
         Ok(ledger.invalidate_context())
@@ -973,6 +1063,74 @@ impl EditorService {
     #[must_use]
     pub fn archive_note(&self) -> Option<ArchiveNote> {
         self.state.lock().ok()?.archive_note.clone()
+    }
+
+    /// 从**一次**服务端确认态快照捕获按项补丁。同步与预设只走这一个入口。
+    ///
+    /// 激活／上下文令牌可选；传入时先在同一状态锁内核对，过期请求不得读到新图的编辑。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、令牌过期、空项／表外 key，或确认文档不合法。
+    pub fn capture_confirmed_patch(
+        &self,
+        keys: &[String],
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<AdjustmentPatch, ServiceError> {
+        let state = lock(&self.state)?;
+        if activation.is_some_and(|value| value != state.activation_id) {
+            return Err(ServiceError::Stale("activation"));
+        }
+        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        if edit_context.is_some_and(|value| value != ledger.edit_context()) {
+            return Err(ServiceError::Stale("edit_context"));
+        }
+        let selected = patch::select_keys(keys)?;
+        Ok(patch::capture(ledger.confirmed(), &selected))
+    }
+
+    /// 命名保存当前确认编辑的所选参数。不写照片修订，也不进当前保存队列。
+    ///
+    /// # Errors
+    ///
+    /// 捕获失败、未接入存档、名称非法或重名。
+    pub fn save_preset(
+        &self,
+        name: &str,
+        keys: &[String],
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<PresetRecord, ServiceError> {
+        let patch = self.capture_confirmed_patch(keys, activation, edit_context)?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive.create_preset(name, &patch)?)
+    }
+
+    /// 预设目录；坏项按条标不可用，不清库也不封照片存档。
+    ///
+    /// # Errors
+    ///
+    /// 未接入存档或 SQL 失败。
+    pub fn list_presets(&self) -> Result<Vec<PresetListEntry>, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive.list_presets()?)
+    }
+
+    /// 读取一条可用预设。
+    ///
+    /// # Errors
+    ///
+    /// 未接入存档、条目不存在或条目损坏。
+    pub fn load_preset(&self, id: &str) -> Result<PresetRecord, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive.load_preset(id)?)
     }
 
     /// 5.1：把草稿固定成快照。导出只接受这里交出去的值。
@@ -1133,7 +1291,11 @@ impl EditorService {
                 return Err(ServiceError::Stale("stale_context"));
             }
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            let observed = observed_document(ledger.candidate(), observation);
+            let candidate = state.trial.as_ref().map_or_else(
+                || ledger.candidate().clone(),
+                |trial| trial.document.clone(),
+            );
+            let observed = observed_document(&candidate, observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
             (
@@ -1192,9 +1354,13 @@ impl EditorService {
             let state = lock(&self.state)?;
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let candidate = state.trial.as_ref().map_or_else(
+                || ledger.candidate().clone(),
+                |trial| trial.document.clone(),
+            );
             (
                 session.source.effective_size,
-                observed_document(ledger.candidate(), observation),
+                observed_document(&candidate, observation),
                 ledger.render_generation(),
             )
         };
@@ -1242,7 +1408,11 @@ impl EditorService {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            let observed = observed_document(ledger.candidate(), observation);
+            let candidate = state.trial.as_ref().map_or_else(
+                || ledger.candidate().clone(),
+                |trial| trial.document.clone(),
+            );
+            let observed = observed_document(&candidate, observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
             (
@@ -2003,6 +2173,13 @@ impl EditorService {
     /// 旧回执不能放行——只有与当前确认修订相符的成功提交才算已保存（W03）。
     #[must_use]
     pub fn request_leave(&self) -> LeaveStatus {
+        self.invalidate_trial();
+        // 「当前图已保存／明确放弃」也不能放行未落定的批次。
+        if self.sync_busy() {
+            return LeaveStatus::Waiting {
+                revision: self.revision().unwrap_or(0),
+            };
+        }
         let frozen = {
             let Ok(mut state) = self.state.lock() else {
                 return LeaveStatus::NoSession;
@@ -2051,6 +2228,7 @@ impl EditorService {
     ///
     /// 没有会话。
     pub fn enter_compare(&self) -> Result<EditDocument, ServiceError> {
+        self.invalidate_trial();
         let frozen = {
             let mut state = lock(&self.state)?;
             let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
@@ -2114,6 +2292,9 @@ impl EditorService {
     ///
     /// 连接锁中毒或 checkpoint 失败时返回对应的 `service.archive.*` 码。
     pub fn close_archive(&self) -> Result<(), ServiceError> {
+        if !self.sync_quiesce(Duration::from_secs(5)) {
+            return Err(ServiceError::Busy("sync.batch"));
+        }
         self.queue.request_stop();
         let worker = lock(&self.writer)?.take();
         if let Some(worker) = worker {
