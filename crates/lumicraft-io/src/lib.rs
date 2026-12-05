@@ -17,6 +17,7 @@ pub mod publish;
 pub mod raw;
 pub mod regress;
 pub mod source;
+pub mod thumbnail;
 pub mod tiff;
 pub mod verify;
 
@@ -46,6 +47,7 @@ pub use raw::{
 pub use regress::Report as RegressionReport;
 pub use regress::Report;
 pub use source::{AppliedBy, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags};
+pub use thumbnail::{THUMBNAIL_MAX_EDGE, thumbnail_png};
 pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
 
 /// 支持的输出格式。C03 的候选只有 JPEG／PNG，其余保留给后续切片。

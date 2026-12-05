@@ -18,9 +18,10 @@ pub mod gesture;
 pub mod preview;
 pub mod save;
 pub mod trace;
+pub mod workspace;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -39,7 +40,7 @@ use lumicraft_io::{
 /// RGBA 每像素样本数。
 const SAMPLES: usize = 4;
 
-use archive::{Archive, ArchiveError, Lookup, SourceBinding, TxBarrier};
+use archive::{Archive, Lookup, SourceBinding, TxBarrier};
 use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudget};
 use cache::CachedImage;
 use cache::{CacheStats, WorkCache};
@@ -73,6 +74,7 @@ pub use trace::{
     IPC_BOUNDARY, MEMORY_BOUNDARY, TraceContext, TraceEvent, TraceLog, TraceLog as ServiceTrace,
     TraceSummary,
 };
+pub use workspace::{Discovery, EntryWire, Workspace, WorkspaceEntry, discover};
 
 /// 一个已打开、已核对不可变字节的会话。路径只用于导出前的重新核对。
 #[derive(Debug)]
@@ -114,6 +116,24 @@ pub struct OpenInfo {
     pub effective_size: (u32, u32),
 }
 
+/// 已验证、尚未接纳的一张候选。只存在于一次激活事务内。
+struct PreparedOpen {
+    session: Arc<Session>,
+    binding: SourceBinding,
+    ledger: EditLedger,
+    note: ArchiveNote,
+    seal_queue: bool,
+    activation_id: u64,
+    info: OpenInfo,
+}
+
+fn is_retryable(error: &ServiceError) -> bool {
+    matches!(
+        error,
+        ServiceError::Budget(_) | ServiceError::Busy(_) | ServiceError::Cancelled(_)
+    )
+}
+
 /// 已发布的视口：预览请求只认这一份代次与几何。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishedView {
@@ -141,6 +161,10 @@ struct ServiceState {
     binding: Option<SourceBinding>,
     /// 查档结论，供 UI 提示"原片已变化／存档不可解释"。
     archive_note: Option<ArchiveNote>,
+    /// 每次成功接纳递增；A→B→A 也不复用。手势、导出与前端队列都认它。
+    activation_id: u64,
+    /// 当前临时组（只持有定位与失败状态，不持有文档或像素）。
+    workspace: Option<Workspace>,
 }
 
 impl Default for ServiceState {
@@ -157,6 +181,8 @@ impl Default for ServiceState {
             ledger: None,
             binding: None,
             archive_note: None,
+            activation_id: 0,
+            workspace: None,
         }
     }
 }
@@ -193,6 +219,11 @@ pub struct EditorService {
     /// 用户已明确放弃待保存编辑：此后的离页请求一律放行，否则"放弃并继续"会被
     /// 自己刚清空的队列重新拦下（设计 §1）。
     leave_granted: AtomicBool,
+    /// 接纳代次与临时组编号；只增不复用。
+    activation_seq: AtomicU64,
+    workspace_seq: AtomicU64,
+    /// 一次只运行一个激活事务：排队中的重复切图在入口被拒。
+    switching: AtomicBool,
 }
 
 impl EditorService {
@@ -218,6 +249,9 @@ impl EditorService {
             queue: Arc::new(SaveQueue::new()),
             writer: Mutex::new(None),
             leave_granted: AtomicBool::new(false),
+            activation_seq: AtomicU64::new(1),
+            workspace_seq: AtomicU64::new(1),
+            switching: AtomicBool::new(false),
         }
     }
 
@@ -251,19 +285,22 @@ impl EditorService {
     ///
     /// 打开、身份、格式、方向或预算错误沿用 io 的分类。
     pub fn open(&self, path: &Path) -> Result<OpenInfo, ServiceError> {
+        let prepared = self.prepare(path, false)?;
+        self.accept(prepared, None)
+    }
+
+    /// 准备一张候选：只读、不改会话、不排队、不碰当前画布。
+    /// `verify_decode` 为真时走正式解码并复用工作缓存，用于组图接纳前验证；
+    /// 预算不足返回可重试错误，绝不在这里把候选标为坏文件。
+    fn prepare(&self, path: &Path, verify_decode: bool) -> Result<PreparedOpen, ServiceError> {
         let mut span = self.trace.timed("open", TraceContext::source("session"));
-        // 先解析（含链接）得到规范定位路径，再用它同次只读打开并建立身份（设计 §2）。
-        // 路径解析失败按"打开失败"报告并保持原会话不变，不能降级成"没有存档"。
         let canonical = path.canonicalize().map_err(|_| {
             ServiceError::Io(lumicraft_io::IoError::new(
                 lumicraft_io::Stage::Open,
                 lumicraft_io::IoErrorCode::NotFound,
             ))
         })?;
-        // 同图重开前排空该图尚未落定的写入（设计 §2）。
-        if self.queue.is_dirty(None) {
-            let _settled = self.queue.settle(REOPEN_DRAIN_TIMEOUT);
-        }
+        let activation_id = self.activation_seq.fetch_add(1, Ordering::SeqCst);
         let input = ReadOnlyInput::open(&canonical, self.budget.config().max_source_bytes)?;
         let bytes = VerifiedBytes::establish(input.clone());
         let limits = limits_from(self.budget.config());
@@ -287,7 +324,47 @@ impl EditorService {
             effective_size: session.source.effective_size,
         };
         let binding = SourceBinding::new(canonical, session.source.identity.as_hex());
-        let (ledger, note, seal_queue) = self.restore_ledger(&session, &binding);
+        let (ledger, note, seal_queue) = self.restore_ledger(&session, &binding, activation_id);
+        if verify_decode {
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &session.source,
+                ledger.confirmed(),
+                ledger.revision(),
+            );
+            let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+            // 冷解码结果留在工作缓存里，首帧直接复用；租约由 working_for 自行归还。
+            self.working_for(&session.source, &bytes, &plan)?;
+        }
+        Ok(PreparedOpen {
+            session,
+            binding,
+            ledger,
+            note,
+            seal_queue,
+            activation_id,
+            info,
+        })
+    }
+
+    /// 接纳已准备的候选：只有这里改会话、存档绑定与激活代次。
+    fn accept(
+        &self,
+        prepared: PreparedOpen,
+        workspace: Option<Workspace>,
+    ) -> Result<OpenInfo, ServiceError> {
+        let PreparedOpen {
+            session,
+            binding,
+            ledger,
+            note,
+            seal_queue,
+            activation_id,
+            info,
+        } = prepared;
+        // 同图重开前排空尚未落定的写入；这是接纳动作，不发生在准备阶段。
+        if self.queue.is_dirty(None) {
+            let _settled = self.queue.settle(REOPEN_DRAIN_TIMEOUT);
+        }
         let mut state = lock(&self.state)?;
         state.session = Some(session);
         state.draft = ledger.candidate().global.clone();
@@ -299,19 +376,15 @@ impl EditorService {
         state.published_viewport = None;
         state.ledger = Some(ledger);
         state.binding = Some(binding.clone());
+        state.archive_note = Some(note.clone());
+        state.activation_id = activation_id;
+        state.workspace = workspace;
         let persisted = state_persisted(&note);
-        state.archive_note = Some(note);
         drop(state);
-        // 新会话＝新的离页判定：上一张图的"明确放弃"不带过来。
         self.leave_granted.store(false, Ordering::SeqCst);
         lock(&self.preview)?.reset();
-        // 工作图缓存按键（含源身份）跨会话复用；回收由 LRU 与 Work 预算负责，
-        // 不在这里整批清空，避免切图后把仍可用的暖图白丢。
-        // 没接入存档的会话（诊断入口）不参与保存队列：既不排队也不显示待保存。
         if self.archive_attached() {
             self.queue.attach(binding, persisted);
-            // attach 会清 sealed；不兼容／不可用必须在本会话内持续封档，
-            // 只靠 Archive::save 的封档会让重试队列一直转圈（T06）。
             if seal_queue {
                 self.queue.seal();
             }
@@ -321,10 +394,179 @@ impl EditorService {
             drop(state);
             self.queue.detach();
         }
-        // 打开本身即建立可预览／可导出的确认基线（修订 0 或存档修订）。
         let snapshot = self.snapshot_of_confirmed()?;
         lock(&self.state)?.committed = Some(snapshot);
         Ok(info)
+    }
+
+    /// 打开一个临时组：按稳定顺序试到第一张能正式解码的照片。
+    /// 全组不可用或超限时返回错误，旧组与当前照片保持不变。
+    ///
+    /// # Errors
+    ///
+    /// 清单不可建、全组无法激活或激活事务正忙。
+    pub fn open_group(&self, paths: &[PathBuf]) -> Result<serde_json::Value, ServiceError> {
+        self.begin_switch()?;
+        let result = self.open_group_inner(paths);
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn open_group_inner(&self, paths: &[PathBuf]) -> Result<serde_json::Value, ServiceError> {
+        let group_no = self.workspace_seq.fetch_add(1, Ordering::SeqCst);
+        let prefix = format!("w{group_no}-");
+        let Discovery {
+            mut entries,
+            rejected,
+        } = workspace::discover(paths, &prefix)?;
+        let mut group = Workspace {
+            id: format!("w{group_no}"),
+            entries: entries.clone(),
+            current: None,
+        };
+        for entry in &mut entries {
+            let prepared = match self.prepare(&entry.path, true) {
+                Ok(p) => p,
+                Err(error) => {
+                    if is_retryable(&error) {
+                        group.mark_failed(&entry.photo_id, "workspace.busy");
+                    } else {
+                        group.mark_failed(&entry.photo_id, &error.stable_code());
+                    }
+                    continue;
+                }
+            };
+            let _info = self.accept(prepared, Some(group.clone_with_current(&entry.photo_id)))?;
+            return self.group_wire();
+        }
+        let _ = rejected;
+        Err(ServiceError::Fault("workspace.unusable"))
+    }
+
+    /// 切到同组另一张：失败不改变当前照片，可重试错误不标成坏文件。
+    ///
+    /// # Errors
+    ///
+    /// 没有组、条目不存在、激活事务正忙或候选打不开时返回稳定错误码。
+    pub fn activate_photo(&self, photo_id: &str) -> Result<serde_json::Value, ServiceError> {
+        self.begin_switch()?;
+        let result = self.activate_photo_inner(photo_id);
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn activate_photo_inner(&self, photo_id: &str) -> Result<serde_json::Value, ServiceError> {
+        let mut group = lock(&self.state)?
+            .workspace
+            .clone()
+            .ok_or(ServiceError::Fault("workspace.none"))?;
+        let entry = group
+            .find(photo_id)
+            .cloned()
+            .ok_or(ServiceError::Fault("workspace.photo"))?;
+        let prepared = match self.prepare(&entry.path, true) {
+            Ok(p) => p,
+            Err(error) => {
+                if !is_retryable(&error)
+                    && let Ok(mut state) = self.state.lock()
+                    && let Some(ws) = state.workspace.as_mut()
+                {
+                    ws.mark_failed(photo_id, &error.stable_code());
+                }
+                return Err(error);
+            }
+        };
+        group.clear_failure(photo_id);
+        let _info = self.accept(prepared, Some(group.clone_with_current(photo_id)))?;
+        self.group_wire()
+    }
+
+    fn begin_switch(&self) -> Result<(), ServiceError> {
+        self.switching
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| ())
+            .map_err(|_| ServiceError::Busy("workspace.switch"))
+    }
+
+    /// 组状态 + 当前照片的完整前端回执，与 `prod_open` 共用同一组装。
+    fn group_wire(&self) -> Result<serde_json::Value, ServiceError> {
+        let state = lock(&self.state)?;
+        let workspace = state.workspace.as_ref().map(Workspace::wire);
+        let activation = state.activation_id;
+        let edit_context = state.ledger.as_ref().map(EditLedger::edit_context);
+        drop(state);
+        Ok(serde_json::json!({
+            "activationId": activation,
+            "editContext": edit_context,
+            "workspace": workspace,
+        }))
+    }
+
+    /// 当前激活代次。桌面壳把它当会话令牌，不用内容摘要。
+    #[must_use]
+    pub fn activation_id(&self) -> u64 {
+        lock(&self.state).map_or(0, |s| s.activation_id)
+    }
+
+    /// 写入/发布前的激活代次守卫：与变更共用调用点，过期请求一律拒绝。
+    /// # Errors
+    ///
+    /// 请求的代次与当前激活不符时返回 `service.stale.activation`。
+    pub fn require_activation(&self, activation: u64) -> Result<(), ServiceError> {
+        if self.activation_id() == activation {
+            Ok(())
+        } else {
+            Err(ServiceError::Stale("activation"))
+        }
+    }
+
+    #[must_use]
+    pub fn workspace_snapshot(&self) -> Option<Workspace> {
+        lock(&self.state).ok().and_then(|s| s.workspace.clone())
+    }
+
+    /// 缩略图只能按当前组内的 `photo_id` 取路径；路径不出现在前端协议里。
+    ///
+    /// # Errors
+    ///
+    /// 没有组、组编号不符或条目不存在时返回稳定错误码。
+    pub fn workspace_path(
+        &self,
+        workspace_id: &str,
+        photo_id: &str,
+    ) -> Result<PathBuf, ServiceError> {
+        let state = lock(&self.state)?;
+        let group = state
+            .workspace
+            .as_ref()
+            .ok_or(ServiceError::Fault("workspace.none"))?;
+        if group.id != workspace_id {
+            return Err(ServiceError::Stale("workspace"));
+        }
+        group
+            .find(photo_id)
+            .map(|e| e.path.clone())
+            .ok_or(ServiceError::Fault("workspace.photo"))
+    }
+
+    /// 浏览小图：普通图有界解码，RAW 返回不支持（前端用文件名占位）。
+    /// 像素与 IPC 字节共用 `IpcCopy` 租约，随响应归还。
+    ///
+    /// # Errors
+    ///
+    /// 组/条目不存在、RAW 不可生成小图或预算不足时返回稳定错误码。
+    pub fn workspace_thumbnail(
+        &self,
+        workspace_id: &str,
+        photo_id: &str,
+    ) -> Result<(Vec<u8>, BudgetLease), ServiceError> {
+        let path = self.workspace_path(workspace_id, photo_id)?;
+        let bytes = lumicraft_io::thumbnail_png(&path)?;
+        let lease = self.budget.try_acquire(
+            BudgetKind::IpcCopy,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        )?;
+        Ok((bytes, lease))
     }
 
     /// 查档并建立账本：四种结果都必须可区分，且任何一种都不写库（W04）。
@@ -333,12 +575,13 @@ impl EditorService {
         &self,
         session: &Arc<Session>,
         binding: &SourceBinding,
+        activation: u64,
     ) -> (EditLedger, ArchiveNote, bool) {
         let extent = session.source.effective_size;
         let kind = session.source.source_kind();
         let baseline = || {
             (
-                EditLedger::new(EditDocument::baseline(), 0, kind, extent, 1),
+                EditLedger::new(EditDocument::baseline(), 0, kind, extent, activation),
                 ArchiveNote::Detached,
                 false,
             )
@@ -351,7 +594,7 @@ impl EditorService {
             Ok(Lookup::Matched(record)) => {
                 let doc = record.document.clone();
                 (
-                    EditLedger::new(doc, record.revision, kind, extent, 1),
+                    EditLedger::new(doc, record.revision, kind, extent, activation),
                     ArchiveNote::Restored {
                         revision: record.revision,
                     },
@@ -374,19 +617,11 @@ impl EditorService {
             }
             Ok(Lookup::Incompatible(reason)) => {
                 let (ledger, _, _) = baseline();
-                self.queue.seal();
+                // 只返回封档决定：准备阶段不得改队列，接纳时再落实。
                 (ledger, ArchiveNote::Incompatible(reason), true)
-            }
-            Err(ArchiveError::Busy) => {
-                // 拿不到写权的工作区不允许编辑保存：这里已经在打开流程里持锁，
-                // 因此只剩"存档不可用"一种可能，报告并保持会话可读。
-                let (ledger, _, _) = baseline();
-                self.queue.seal();
-                (ledger, ArchiveNote::Detached, true)
             }
             Err(_) => {
                 let (ledger, _, _) = baseline();
-                self.queue.seal();
                 (ledger, ArchiveNote::Detached, true)
             }
         }
@@ -2762,5 +2997,13 @@ mod tests {
         assert!(!service.export_busy());
         assert_eq!(service.open_info(), None);
         assert_eq!(service.committed(), None);
+    }
+
+    #[test]
+    fn c09_budget_and_busy_errors_are_retryable_not_bad_files() {
+        assert!(is_retryable(&ServiceError::Budget("work")));
+        assert!(is_retryable(&ServiceError::Busy("workspace.switch")));
+        assert!(is_retryable(&ServiceError::Cancelled("workspace.open")));
+        assert!(!is_retryable(&ServiceError::Fault("io.decode.corrupt")));
     }
 }

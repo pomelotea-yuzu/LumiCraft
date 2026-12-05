@@ -79,6 +79,14 @@ impl ProdState {
         }
         code
     }
+
+    /// C09 D3：请求自带激活代次时，写入／发布前先核对；省略只兼容旧调用。
+    fn guard_activation(&self, requested: Option<u64>) -> Result<(), ServiceError> {
+        match requested {
+            Some(activation) => self.service.require_activation(activation),
+            None => Ok(()),
+        }
+    }
 }
 
 /// C05 右栏分组（设计 §1 的 1./2./3./4. 四组，顺序即呈现顺序）。
@@ -283,6 +291,8 @@ pub struct ParamReq {
     pub exposure: f32,
     pub temperature: f32,
     pub tint: f32,
+    #[serde(default)]
+    pub activation: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -314,6 +324,9 @@ pub struct PreviewReq {
     /// 不允许拿旧尺寸去钳新视口、也不允许用旧映射解释新帧。
     pub composition_id: String,
     pub edit_generation: u64,
+    /// 请求发出时的激活代次；切图后的迟到请求必须被拒。
+    #[serde(default)]
+    pub activation: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -721,24 +734,22 @@ fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
     })
 }
 
-/// 6.1：打开用户选定的文件。失败只回稳定码，下一次打开仍可成功。
-#[tauri::command]
-pub fn prod_open(state: State<'_, ProdState>, path: String) -> Result<serde_json::Value, String> {
-    state.ensure_archive();
-    let info = state
-        .service
-        .open(Path::new(&path))
-        .map_err(|e| state.fail(e))?;
+/// 开图回执的公共组装：单图与组图必须完全一致，只有 `workspace` 不同。
+fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
     let snapshot = state.service.committed();
-    Ok(json!({
-        "sourceId": info.source_id,
-        "identity": info.identity,
-        // 另存为的默认落点：用户自己选的这张图所在目录，比"面板上次记住的目录"更符合预期
-        "sourceDir": Path::new(&path).parent().map(|p| p.to_string_lossy().to_string()),
-        "sourceKind": if info.source_kind == SourceKind::Raw { "raw" } else { "ordinary" },
-        "width": info.effective_size.0,
-        "height": info.effective_size.1,
-        // C04：重开即回显上次的编辑（含裁剪框与渐变端点），并说明查档结论
+    json!({
+        "sourceId": state.service.open_info().map(|i| i.source_id).unwrap_or_default(),
+        "identity": state.service.open_info().map(|i| i.identity).unwrap_or_default(),
+        // 激活代次替代内容摘要，成为会话、导出和手势的唯一令牌（C09 D3）。
+        "activationId": state.service.activation_id(),
+        "editContext": state.service.edit_context(),
+        "sourceDir": path.parent().map(|p| p.to_string_lossy().to_string()),
+        "fileName": state.service.workspace_snapshot().and_then(|g| {
+            g.current.as_ref().and_then(|id| g.find(id).map(|e| e.name.clone()))
+        }),
+        "sourceKind": state.service.open_info().map_or("ordinary", |i| if i.source_kind == SourceKind::Raw { "raw" } else { "ordinary" }),
+        "width": state.service.open_info().map_or(0, |i| i.effective_size.0),
+        "height": state.service.open_info().map_or(0, |i| i.effective_size.1),
         "archive": note_json(&state.service.archive_note()),
         "document": state.service.document().map(|d| document_json(&d)),
         "revision": state.service.revision(),
@@ -747,7 +758,71 @@ pub fn prod_open(state: State<'_, ProdState>, path: String) -> Result<serde_json
             "imagingId": s.imaging_id(),
             "revision": s.revision,
         })),
-    }))
+    })
+}
+
+/// 6.1：打开用户选定的文件。失败只回稳定码，下一次打开仍可成功。
+#[tauri::command]
+pub fn prod_open(state: State<'_, ProdState>, path: String) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    state
+        .service
+        .open(Path::new(&path))
+        .map_err(|e| state.fail(e))?;
+    Ok(open_json(&state, Path::new(&path)))
+}
+
+/// C09：从显式多文件或文件夹进入组图。失败不改旧组，错误为稳定码。
+#[tauri::command]
+pub fn prod_workspace_open(
+    state: State<'_, ProdState>,
+    paths: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let group = state
+        .service
+        .open_group(&paths)
+        .map_err(|e| state.fail(e))?;
+    let mut out = open_json(&state, Path::new(&paths[0]));
+    out["workspace"] = group["workspace"].clone();
+    Ok(out)
+}
+
+/// C09：激活同组另一张；打不开时当前图保持不变。
+#[tauri::command]
+pub fn prod_workspace_activate(
+    state: State<'_, ProdState>,
+    photo_id: String,
+) -> Result<serde_json::Value, String> {
+    let group = state
+        .service
+        .activate_photo(&photo_id)
+        .map_err(|e| state.fail(e))?;
+    let path = state
+        .service
+        .workspace_path(
+            group["workspace"]["workspaceId"].as_str().unwrap_or(""),
+            &photo_id,
+        )
+        .map_err(|e| state.fail(e))?;
+    let mut out = open_json(&state, &path);
+    out["workspace"] = group["workspace"].clone();
+    Ok(out)
+}
+
+/// C09：浏览小图。二进制 PNG；RAW 或缺图返回稳定码，前端改用文件名占位。
+#[tauri::command]
+pub fn prod_workspace_thumbnail(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+    photo_id: String,
+) -> Result<Response, String> {
+    let (bytes, _lease) = state
+        .service
+        .workspace_thumbnail(&workspace_id, &photo_id)
+        .map_err(|e| state.fail(e))?;
+    Ok(Response::new(bytes))
 }
 
 /// 6.1：写草稿参数。三个 key 都是 C03 冻结的稳定标识。
@@ -756,6 +831,9 @@ pub fn prod_set_params(
     state: State<'_, ProdState>,
     req: ParamReq,
 ) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
     for (key, value) in [
         ("exposure.ev", req.exposure),
         ("color.temperature", req.temperature),
@@ -774,7 +852,13 @@ pub fn prod_set_params(
 
 /// 6.1：确认快照。导出只接受这里交出去的已提交值。
 #[tauri::command]
-pub fn prod_commit(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+pub fn prod_commit(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
     let snapshot = state.service.commit().map_err(|e| state.fail(e))?;
     Ok(json!({
         "imagingId": snapshot.imaging_id(),
@@ -791,6 +875,8 @@ pub fn prod_commit(state: State<'_, ProdState>) -> Result<serde_json::Value, Str
 pub struct PublishViewReq {
     pub intent: u64,
     pub viewport: WireViewport,
+    #[serde(default)]
+    pub activation: Option<u64>,
 }
 
 fn viewport_of(wire: &WireViewport) -> ViewportSignature {
@@ -954,7 +1040,13 @@ fn compose_next(
 ///
 /// 前端必须先拿它再做 100% 取片与覆盖层映射：旋转后 G 与源网格不同，前端不重算旋转。
 #[tauri::command]
-pub fn prod_geometry(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+pub fn prod_geometry(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
     let after = state
         .service
         .composition(Observation::After)
@@ -981,6 +1073,9 @@ pub fn prod_viewport_publish(
     state: State<'_, ProdState>,
     req: PublishViewReq,
 ) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
     let published = state
         .service
         .publish_viewport(req.intent, viewport_of(&req.viewport))
@@ -1001,6 +1096,9 @@ pub fn prod_viewport_publish(
 /// 6.2：返回 4 字节小端元数长度 + JSON + RGBA8；控制消息永不带像素。
 #[tauri::command]
 pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Response, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
     if req.width == 0 || req.height == 0 || req.width > 16_384 || req.height > 16_384 {
         return Err(state.fail(ServiceError::Fault("invalid_viewport")));
     }
@@ -1164,11 +1262,12 @@ fn resolve_export_target(
 
 /// 会话令牌先对：迟到的文件对话框不能替另一张照片接纳（设计 §1、W06）。
 /// T30 把判定提成纯函数：壳层拒绝与服务层接纳点复核共用同一语义。
+/// C09 D3：导出令牌只认 activation_id。内容身份 A→B→A 会复用，不能当会话令牌。
 fn export_session_guard(current: Option<&str>, req_session: &str) -> Result<(), ServiceError> {
-    let Some(identity) = current else {
+    let Some(activation) = current else {
         return Err(ServiceError::NoSession);
     };
-    if req_session != identity {
+    if req_session != activation {
         return Err(ServiceError::Stale("export_session"));
     }
     Ok(())
@@ -1181,8 +1280,8 @@ pub fn prod_export(
     state: State<'_, ProdState>,
     req: ExportReq,
 ) -> Result<u64, String> {
-    let identity = state.service.open_info().map(|i| i.identity);
-    export_session_guard(identity.as_deref(), &req.session).map_err(|e| state.fail(e))?;
+    let activation = state.service.activation_id().to_string();
+    export_session_guard(Some(&activation), &req.session).map_err(|e| state.fail(e))?;
     let snapshot = state
         .service
         .committed()
@@ -1324,6 +1423,8 @@ pub fn prod_gesture_cancel(
 #[serde(rename_all = "camelCase")]
 pub struct IntentBeginReq {
     pub intent: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1333,12 +1434,16 @@ pub struct IntentApplyReq {
     pub intent: u64,
     pub seq: u64,
     pub patches: Vec<PatchReq>,
+    #[serde(default)]
+    pub activation: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IntentRefReq {
     pub intent: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1346,6 +1451,8 @@ pub struct IntentRefReq {
 pub struct IntentCommitReq {
     pub token: GestureTokenReq,
     pub intent: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
 }
 
 /// 登记一次显式意图（会话内单调编号）；不建草稿。
@@ -1354,6 +1461,9 @@ pub fn prod_gesture_begin_intent(
     state: State<'_, ProdState>,
     req: IntentBeginReq,
 ) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
     let token = state
         .service
         .begin_gesture_intent(req.intent)
@@ -1367,6 +1477,9 @@ pub fn prod_gesture_apply_intent(
     state: State<'_, ProdState>,
     req: IntentApplyReq,
 ) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
     if req.patches.is_empty() || req.patches.len() > 8 {
         return Err(state.fail(ServiceError::Fault("bad_patch_batch")));
     }
@@ -1390,6 +1503,9 @@ pub fn prod_gesture_commit_intent(
     state: State<'_, ProdState>,
     req: IntentCommitReq,
 ) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
     let outcome = state
         .service
         .draft_commit_intent(req.token.token(), req.intent)
@@ -1414,6 +1530,9 @@ pub fn prod_gesture_cancel_intent(
     state: State<'_, ProdState>,
     req: IntentRefReq,
 ) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
     let restored = state
         .service
         .draft_cancel_intent(req.intent)
@@ -1423,7 +1542,13 @@ pub fn prod_gesture_cancel_intent(
 
 /// 撤销：恢复完整文档内容并作为新修订发布（同时排队保存）。
 #[tauri::command]
-pub fn prod_undo(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+pub fn prod_undo(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
     let record = state.service.undo().map_err(|e| state.fail(e))?;
     let snapshot = state
         .service
@@ -1441,7 +1566,13 @@ pub fn prod_undo(state: State<'_, ProdState>) -> Result<serde_json::Value, Strin
 
 /// 重做。
 #[tauri::command]
-pub fn prod_redo(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+pub fn prod_redo(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
     let record = state.service.redo().map_err(|e| state.fail(e))?;
     let snapshot = state
         .service
@@ -1503,6 +1634,8 @@ fn freeze_json(service: &lumicraft_service::EditorService) -> serde_json::Value 
 pub fn prod_boot_hint() -> serde_json::Value {
     json!({
         "autoOpen": std::env::var("LUMICRAFT_AUTOOPEN").unwrap_or_default(),
+        // 自动化只注入路径；选图、清单、接纳与校验仍走与面板相同的 prod_workspace_open。
+        "autoWorkspace": std::env::var("LUMICRAFT_AUTOWORKSPACE").unwrap_or_default(),
         "dev": std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1"),
     })
 }
@@ -2008,17 +2141,17 @@ mod tests {
     fn stale_export_dialog_is_rejected_by_its_own_session() {
         // T30「旧对话框按会话拒绝」的壳层面：令牌在打开对话框前记下，
         // 对话框回来时会话已换图 ⇒ 拒；没有会话 ⇒ 拒；令牌相符 ⇒ 放行。
-        let current = "a".repeat(64);
-        assert!(export_session_guard(Some(&current), &current).is_ok());
+        let current = "17";
+        assert!(export_session_guard(Some(current), current).is_ok());
         assert_eq!(
-            export_session_guard(Some(&"b".repeat(64)), &current)
+            export_session_guard(Some("18"), current)
                 .unwrap_err()
                 .stable_code(),
             "service.stale.export_session",
             "迟到对话框不得替另一张照片接纳"
         );
         assert_eq!(
-            export_session_guard(None, &current)
+            export_session_guard(None, current)
                 .unwrap_err()
                 .stable_code(),
             "service.session.none"

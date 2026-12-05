@@ -4,11 +4,12 @@
 
 ## 活动提案
 
-- [C09 · 文件夹工作区](2026-12-05-deliver-folder-workspace/proposal.md)（待独立审阅，未实施）：M2 · 单张／多张／文件夹打开、照片栏与网格、当前图与勾选分离。
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 
 ## 已归档与替代记录
+
+- [deliver-folder-workspace](archive/2026-12-05-deliver-folder-workspace/HANDOFF.md)（已归档，2026-12-05）：M2 · C09 文件夹工作区。临时组清单、正式解码接纳、激活代次隔离、照片栏/网格/勾选与有界缩略图；C09-01～05 自动化与真 GUI 13/14 有证据，门禁全绿。`restart-single` 与原生面板多文件选择为 `untested`，不因归档改判。增量规范并入 [folder-workspace](../specs/folder-workspace/spec.md)。
 
 - [backfill-editor-polish-and-fit-grid](archive/2026-12-05-backfill-editor-polish-and-fit-grid/HANDOFF.md)（已归档，2026-12-05）：问题与质量副线 · FIX01 事后补录 UI01 收尾时直接落地的亮／暗两套外观与控件呈现收口（`c6d98b5`），以及适窗重采样单值散射导致的透明网格修复（`8294b39`）。这是事后补录而非实施前放行，独立审阅在实现之后才做；历史门禁、实机与像素专项本次未重跑，`artifacts/ui01-verification/` 缺失。增量规范并入 [desktop-editor-shell](../specs/desktop-editor-shell/spec.md)（新增「编辑器外观不改变照片编辑」）与 [basic-adjustments](../specs/basic-adjustments/spec.md)（新增 FIX01-03 适窗不出现透明网格）；历史未测项不改判。
 

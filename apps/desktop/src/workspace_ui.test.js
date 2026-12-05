@@ -1,0 +1,52 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  clearSelection,
+  createWorkspaceState,
+  isGroup,
+  markCurrent,
+  selectedPhotoIds,
+  stepPhotoId,
+  toggleSelection,
+} from "./workspace_ui.js";
+
+const fixture = () => ({
+  workspaceId: "w1",
+  currentPhotoId: "p1",
+  entries: [
+    { photoId: "p1", name: "A.png", failed: false },
+    { photoId: "p2", name: "B.png", failed: false },
+    { photoId: "p3", name: "C.png", failed: true },
+    { photoId: "p4", name: "D.png", failed: false },
+  ],
+});
+
+test("C09-01 单张不成组，组状态可区分当前图与勾选", () => {
+  assert.equal(isGroup(createWorkspaceState({ entries: [], currentPhotoId: "p1" })), false);
+  const state = createWorkspaceState(fixture());
+  assert.deepEqual(selectedPhotoIds(state), []);
+  const picked = toggleSelection(state, "p2");
+  assert.equal(picked.currentId, "p1", "勾选不得换图");
+  assert.deepEqual(selectedPhotoIds(picked), ["p2"]);
+  assert.equal(state.selected.length, 0, "旧状态不可变");
+});
+
+test("C09-02 有序选中接口按显示顺序，切图保留、换组重置", () => {
+  const first = createWorkspaceState(fixture());
+  const selected = toggleSelection(toggleSelection(first, "p4"), "p2");
+  assert.deepEqual(selectedPhotoIds(selected), ["p2", "p4"]);
+  assert.deepEqual(selectedPhotoIds(markCurrent(selected, "p4")), ["p2", "p4"]);
+  assert.deepEqual(selectedPhotoIds(clearSelection(markCurrent(selected, "p4"))), []);
+  const swapped = createWorkspaceState({ ...fixture(), workspaceId: "w2" });
+  assert.deepEqual(selectedPhotoIds(swapped), []);
+});
+
+test("C09-04 上一张/下一张跳过坏项且首尾不循环", () => {
+  const state = createWorkspaceState(fixture());
+  assert.equal(stepPhotoId(state, 1), "p2");
+  assert.equal(stepPhotoId(markCurrent(state, "p2"), 1), "p4", "坏项 p3 被跳过");
+  assert.equal(stepPhotoId(markCurrent(state, "p4"), 1), null, "末尾不循环");
+  assert.equal(stepPhotoId(markCurrent(state, "p1"), -1), null, "开头不循环");
+  const retried = markCurrent(state, "p3", false);
+  assert.equal(stepPhotoId(markCurrent(retried, "p2"), 1), "p3");
+});

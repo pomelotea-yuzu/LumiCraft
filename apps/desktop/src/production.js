@@ -52,6 +52,16 @@ import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
 import {
+  createWorkspaceState,
+  isGroup,
+  markCurrent,
+  selectedPhotoIds,
+  setView as setWorkspaceView,
+  stepPhotoId,
+  toggleSelection,
+  clearSelection,
+} from "./workspace_ui.js";
+import {
   clampOutputRegion,
   composePatches,
   cropWithAspect,
@@ -124,6 +134,12 @@ const exportNoteEl = document.getElementById("export-note");
 const exportTaskEl = document.getElementById("export-task");
 const exportTaskText = document.getElementById("export-task-text");
 const themeBtn = document.getElementById("theme");
+const workspaceBarEl = document.getElementById("workspace-bar");
+const stripEl = document.getElementById("strip-slot");
+const gridEl = document.getElementById("grid-view");
+const gridSlotEl = document.getElementById("grid-slot");
+const selectedCountEl = document.getElementById("selected-count");
+const gridCountEl = document.getElementById("grid-count");
 
 // ---- 外观：亮／暗两套配色只换一组 CSS 变量；选择记在本机，不进编辑存档 ----
 const THEME_KEY = "lumicraft.theme";
@@ -165,10 +181,16 @@ function setBlank(on) {
   blankEl.hidden = !on;
   document.body.dataset.blank = on ? "1" : "0";
   for (const el of photoControls) el.disabled = on;
+  for (const id of ["open-group", "open-folder", "grid-open", "selected-clear"]) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = on;
+  }
   fileNameEl.hidden = on;
   if (on) {
     fileNameEl.textContent = "";
     document.title = "LumiCraft";
+    workspaceBarEl.hidden = true;
+    gridEl.hidden = true;
   }
 }
 
@@ -182,8 +204,13 @@ function showFileName(path) {
 
 const state = {
   sourceId: null,
-  // 原片 sha256：导出与原生对话框用它当会话令牌，换图即变
+  // C09 D3：会话/导出/手势的唯一令牌是激活代次，原片摘要只用于存档命中与导出前重验
   sessionToken: null,
+  activationId: 0,
+  workspaceState: createWorkspaceState(null),
+  thumbCache: new Map(),
+  thumbGeneration: 0,
+  gridOpen: false,
   // 原片所在目录：另存为面板的默认落点
   sourceDir: null,
   sourceLabel: null,
@@ -238,6 +265,7 @@ const state = {
   // 离页意图：none / switch / close。Rust 侧 CloseRequested 是关闭的权威判据，
   // 这里只负责把"被拦下"呈现出来并驱动重试／放弃后的下一步。
   exitIntent: "none",
+  leaveResume: null,
   leavePoll: null,
 };
 
@@ -947,7 +975,7 @@ function viewportKey(viewport) {
 async function publishViewport() {
   const intent = ++state.viewIntent;
   const ack = await invoke("prod_viewport_publish", {
-    req: { intent, viewport: currentViewport() },
+    req: { intent, viewport: currentViewport(), activation: state.activationId },
   });
   if (intent < state.viewIntent) return state.publishedView;
   state.publishedView = ack;
@@ -1040,11 +1068,12 @@ async function requestPreview() {
     const published = await ensurePublishedView();
     const seq = ++state.seq;
     const requestedSource = state.sourceId;
+    const requestedActivation = state.activationId;
     const requestedView = published.generation;
     const vp = resizeSurfaces();
     // 先有同代尺寸再取片：这份回执既是 100% 钳制与覆盖层映射的依据，
     // 也是帧是否属于"这次规划"的判据（旧回执直接被服务拒绝）。
-    const report = await invoke("prod_geometry");
+    const report = await invoke("prod_geometry", { activation: state.activationId });
     if (!report.after) throw new Error("构图回执缺失");
     state.geometryReport = report;
     state.editGeneration = report.editGeneration ?? state.editGeneration;
@@ -1055,6 +1084,7 @@ async function requestPreview() {
       viewport: published.viewport,
       compositionId: plan.composition.compositionId,
       editGeneration: report.editGeneration,
+      activation: state.activationId,
       mode: plan.mode,
       observe: plan.observe,
       x: plan.origin.x,
@@ -1070,6 +1100,7 @@ async function requestPreview() {
     });
     try {
       const buf = await invoke("prod_preview", { req });
+      if (requestedActivation !== state.activationId) throw new Error("帧属于旧激活");
       const tBytes = performance.now();
       const { meta, imageData } = decodeFrame(buf);
       const rejection = frameRejection(
@@ -1161,7 +1192,9 @@ async function ensureGesture() {
   if (state.gesturePending) return state.gesturePending;
   state.gesturePending = (async () => {
     const intent = ++state.intent;
-    const token = await invoke("prod_gesture_begin_intent", { req: { intent } });
+    const token = await invoke("prod_gesture_begin_intent", {
+      req: { intent, activation: state.activationId },
+    });
     state.gesture = { ...token, intent };
     state.patchSeq = 0;
     fix02("gesture", { intent, phase: "begin", source: state.sourceId });
@@ -1178,7 +1211,10 @@ async function sendBatch(patches) {
   const contextAtSend = state.editContext;
   try {
     const out = await invoke("prod_gesture_apply_intent", {
-      req: { token: { session: gesture.session, gesture: gesture.gesture }, intent: gesture.intent, seq, patches },
+      req: {
+        token: { session: gesture.session, gesture: gesture.gesture },
+        intent: gesture.intent, seq, patches, activation: state.activationId,
+      },
     });
     // 迟到回执守卫（review P2）：手势已被取消或提交作废后，这份回执不得回填草稿，
     // 也不得用旧草稿回显控件；下一个有效手势重新开始。
@@ -1226,7 +1262,10 @@ async function commitGesture() {
   state.gesture = null;
   patchQueue.discard();
   const out = await invoke("prod_gesture_commit_intent", {
-    req: { token: { session: gesture.session, gesture: gesture.gesture }, intent: gesture.intent },
+    req: {
+      token: { session: gesture.session, gesture: gesture.gesture },
+      intent: gesture.intent, activation: state.activationId,
+    },
   });
   state.revision = out.revision;
   state.imagingId = out.imagingId;
@@ -1263,10 +1302,14 @@ async function cancelGesture() {
   state.gesture = null;
   patchQueue.discard();
   if (gesture) {
-    await invoke("prod_gesture_cancel_intent", { req: { intent: gesture.intent } }).catch(() => {});
+    await invoke("prod_gesture_cancel_intent", {
+      req: { intent: gesture.intent, activation: state.activationId },
+    }).catch(() => {});
   } else if (pendingIntent !== null) {
     // 取消先于 begin/apply 抵达：Rust 登记墓碑，迟到的 begin 不得复活
-    await invoke("prod_gesture_cancel_intent", { req: { intent: pendingIntent } }).catch(() => {});
+    await invoke("prod_gesture_cancel_intent", {
+      req: { intent: pendingIntent, activation: state.activationId },
+    }).catch(() => {});
   }
   if (!gesture && pendingIntent === null) return;
   state.draft = null;
@@ -2165,7 +2208,7 @@ function bindDisc(disc, face) {
 async function doUndo() {
   try {
     await cancelGesture();
-    const out = await invoke("prod_undo");
+    const out = await invoke("prod_undo", { activation: state.activationId });
     state.revision = out.revision;
     state.imagingId = out.imagingId;
     state.doc = out.document;
@@ -2182,7 +2225,7 @@ async function doUndo() {
 
 async function doRedo() {
   try {
-    const out = await invoke("prod_redo");
+    const out = await invoke("prod_redo", { activation: state.activationId });
     state.revision = out.revision;
     state.imagingId = out.imagingId;
     state.doc = out.document;
@@ -2395,8 +2438,9 @@ function startLeavePoll() {
   }, LEAVE_POLL_MS);
 }
 
-async function mayLeave(intent) {
+async function mayLeave(intent, resume) {
   state.exitIntent = intent;
+  state.leaveResume = resume ?? pickAndOpen;
   const verdict = await invoke("prod_leave_request");
   if (verdict.status === "free" || verdict.status === "no-session") {
     closeLeaveDialog();
@@ -2414,7 +2458,9 @@ async function resumeLeaveIntent(intent) {
     await invoke("prod_close_window").catch((error) => fail(error?.message || String(error)));
     return;
   }
-  await pickAndOpen();
+  const resume = state.leaveResume ?? pickAndOpen;
+  state.leaveResume = null;
+  await resume();
 }
 
 document.getElementById("leave-stay").addEventListener("click", async () => {
@@ -2480,8 +2526,20 @@ async function openPath(path) {
   const hadSession = Boolean(state.sourceId);
   try {
     const info = await invoke("prod_open", { path });
+    await adoptOpenInfo(info, path);
+  } catch (error) {
+    // 空白态失败仍是空白态；已开图失败才说"仍在使用原来的照片"
+    fail(`${error?.message || error}：开图失败${hadSession ? "，仍在使用原来的照片" : ""}`);
+    await keepCurrentSession();
+  }
+}
+
+/** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
+async function adoptOpenInfo(info, path) {
     state.sourceId = info.sourceId;
-    state.sessionToken = info.identity;
+    state.sessionToken = String(info.activationId ?? 0);
+    state.activationId = info.activationId ?? 0;
+    state.editContext = info.editContext ?? 0;
     state.sourceDir = info.sourceDir || null;
     state.size = { width: info.width, height: info.height };
     state.viewIntent = 0;
@@ -2524,7 +2582,6 @@ async function openPath(path) {
     state.selectedRegionId = null;
     state.nextRegionId = allocateRegionId(localRegions(state.doc), 0);
     state.localDrag = null;
-    state.editContext = 0;
     state.revision = info.revision ?? 0;
     state.imagingId = info.snapshot?.imagingId ?? null;
     state.editGeneration = info.renderGeneration ?? 0;
@@ -2533,7 +2590,7 @@ async function openPath(path) {
     buildLocalParams();
     syncControlsFrom(state.doc);
     setBlank(false);
-    showFileName(path);
+    showFileName(info.fileName ?? path);
     const note = info.archive?.kind ?? "detached";
     const noteText = {
       restored: `已接回第 ${info.archive.revision} 版编辑`,
@@ -2550,13 +2607,239 @@ async function openPath(path) {
     archiveNoteEl.textContent = noteText;
     setSave((await invoke("prod_edit_status")).save);
     clearError();
+    // C09：切图即换组视图态；单图没有清单就不占照片栏空间。
+    state.workspaceState = createWorkspaceState(info.workspace ?? null);
+    state.gridOpen = false;
+    state.thumbGeneration += 1;
+    clearThumbnails();
+    renderWorkspace();
     await requestPreview();
+    requestThumbnails();
+}
+
+// ---- C09 组图：照片栏 / 网格 / 有界缩略图 ----
+
+function clearThumbnails() {
+  for (const url of state.thumbCache.values()) URL.revokeObjectURL(url);
+  state.thumbCache.clear();
+}
+
+/** 照片栏只请求可见窗口；网格最多 64 张前端驻留，与 D5 上限一致。 */
+function visiblePhotoIds() {
+  const entries = state.workspaceState.entries;
+  if (state.gridOpen) return entries.slice(0, 64).map((e) => e.photoId);
+  const current = entries.findIndex((e) => e.photoId === state.workspaceState.currentId);
+  const from = Math.max(0, Math.min(current < 0 ? 0 : current - 4, entries.length - 1));
+  return entries.slice(from, from + 12).map((e) => e.photoId);
+}
+
+/** 串行 1 个工作位；换组/切视图时递增代次淘汰排队与迟到回包。 */
+async function requestThumbnails() {
+  const group = state.workspaceState;
+  if (!isGroup(group) || !group.workspaceId) return;
+  const generation = ++state.thumbGeneration;
+  const ids = visiblePhotoIds().slice(0, 32);
+  for (const photoId of ids) {
+    if (generation !== state.thumbGeneration) return;
+    if (state.thumbCache.has(photoId)) continue;
+    try {
+      const bytes = await invoke("prod_workspace_thumbnail", {
+        workspaceId: group.workspaceId,
+        photoId,
+      });
+      if (generation !== state.thumbGeneration) return;
+      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" }));
+      state.thumbCache.set(photoId, url);
+      updateThumb(photoId, url);
+    } catch {
+      // 缩略图失败只留占位，不影响开图与编辑。
+    }
+  }
+}
+
+function updateThumb(photoId, url) {
+  for (const card of document.querySelectorAll(`[data-photo-card="${photoId}"]`)) {
+    const box = card.querySelector(".thumb-box");
+    if (!box) continue;
+    box.textContent = "";
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = "";
+    box.append(img);
+  }
+}
+
+function makePhotoCard(entry) {
+  const group = state.workspaceState;
+  const card = document.createElement("div");
+  card.className = "photo-card";
+  card.dataset.photoCard = entry.photoId;
+  card.dataset.current = entry.photoId === group.currentId ? "1" : "0";
+  card.dataset.selected = group.selected.includes(entry.photoId) ? "1" : "0";
+  card.dataset.failed = entry.failed ? "1" : "0";
+  card.setAttribute("role", "listitem");
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "photo-open";
+  open.dataset.openPhoto = entry.photoId;
+  open.title = entry.name;
+  open.setAttribute("aria-label", `打开 ${entry.name}`);
+  const box = document.createElement("div");
+  box.className = "thumb-box";
+  const url = state.thumbCache.get(entry.photoId);
+  if (url) {
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = "";
+    box.append(img);
+  } else {
+    const placeholder = document.createElement("span");
+    placeholder.className = "thumb-placeholder";
+    placeholder.textContent = entry.failed ? "打不开" : entry.name;
+    box.append(placeholder);
+  }
+  const label = document.createElement("span");
+  label.className = "photo-name";
+  label.textContent = entry.name;
+  open.append(box, label);
+  const check = document.createElement("input");
+  check.type = "checkbox";
+  check.className = "photo-select";
+  check.checked = group.selected.includes(entry.photoId);
+  check.dataset.selectPhoto = entry.photoId;
+  check.setAttribute("aria-label", `选择 ${entry.name}`);
+  card.append(open, check);
+  return card;
+}
+
+function renderWorkspace() {
+  const group = state.workspaceState;
+  const active = isGroup(group) && Boolean(state.sourceId);
+  workspaceBarEl.hidden = !active;
+  gridEl.hidden = !active || !state.gridOpen;
+  document.body.dataset.grid = active && state.gridOpen ? "1" : "0";
+  if (!active) {
+    stripEl.replaceChildren();
+    gridSlotEl.replaceChildren();
+    return;
+  }
+  const count = `已选 ${selectedPhotoIds(group).length} 张`;
+  selectedCountEl.textContent = count;
+  gridCountEl.textContent = count;
+  stripEl.replaceChildren(...group.entries.map(makePhotoCard));
+  gridSlotEl.replaceChildren(...group.entries.map(makePhotoCard));
+  document.getElementById("photo-prev").disabled = !stepPhotoId(group, -1);
+  document.getElementById("photo-next").disabled = !stepPhotoId(group, 1);
+}
+
+function setGridOpen(on) {
+  if (!isGroup(state.workspaceState)) return;
+  state.gridOpen = on;
+  state.workspaceState = setWorkspaceView(state.workspaceState, on ? "grid" : "strip");
+  for (const el of photoControls) el.disabled = on || document.body.dataset.blank === "1";
+  document.getElementById("export-open").disabled = on;
+  state.thumbGeneration += 1;
+  renderWorkspace();
+  requestThumbnails();
+}
+
+/** 原生两种组图入口：只把路径交给服务，清单、排序与验证全在 Rust 侧。 */
+async function pickGroup(directory) {
+  try {
+    if (!(await mayLeave("switch", () => pickGroup(directory)))) {
+      status("已留在当前照片：请先处理未保存的编辑");
+      return;
+    }
+    const chosen = await invoke("plugin:dialog|open", {
+      options: {
+        multiple: !directory,
+        directory,
+        filters: directory ? undefined : [
+          { name: "照片", extensions: ["png", "jpg", "jpeg", "tif", "tiff", "nef", "cr2", "cr3", "arw", "raf", "orf", "rw2", "dng", "nrw"] },
+        ],
+      },
+    });
+    const paths = Array.isArray(chosen) ? chosen : chosen ? [chosen] : [];
+    if (!paths.length) {
+      await keepCurrentSession(state.sourceId ? "已取消选择，仍在使用原来的照片" : "已取消选择");
+      return;
+    }
+    await openWorkspacePaths(paths);
   } catch (error) {
-    // 空白态失败仍是空白态；已开图失败才说"仍在使用原来的照片"
-    fail(`${error?.message || error}：开图失败${hadSession ? "，仍在使用原来的照片" : ""}`);
+    fail(`${error?.message || error}：组图未打开${state.sourceId ? "，仍在使用原来的照片" : ""}`);
     await keepCurrentSession();
   }
 }
+
+async function openWorkspacePaths(paths) {
+  const info = await invoke("prod_workspace_open", { paths });
+  await adoptOpenInfo(info, paths[0]);
+  status(`已打开组图 ${info.workspace.entries.length} 张`);
+}
+
+/** 组内切图：失败保持当前图与勾选，坏项反馈落在对应卡片。 */
+async function activateGroupPhoto(photoId) {
+  if (photoId === state.workspaceState.currentId) {
+    setGridOpen(false);
+    return;
+  }
+  try {
+    if (!(await mayLeave("switch"))) {
+      status("已留在当前照片：请先处理未保存的编辑");
+      return;
+    }
+    const info = await invoke("prod_workspace_activate", { photoId });
+    await adoptOpenInfo(info, info.sourceDir ? `${info.sourceDir}/${photoId}` : photoId);
+    if (state.gridOpen) setGridOpen(false);
+    status("已切换照片");
+  } catch (error) {
+    const code = error?.message || String(error);
+    // 只有打不开的目标才标坏；离页、代次或取消失败不算坏文件。
+    if (code.startsWith("io.") || code.startsWith("service.fault.workspace")) {
+      state.workspaceState = markCurrent(state.workspaceState, photoId, true);
+    }
+    renderWorkspace();
+    const message = `${code}：打不开所选照片，仍在使用原来的照片`;
+    fail(message);
+    status(message);
+    await keepCurrentSession();
+  }
+}
+
+for (const container of [stripEl, gridSlotEl]) {
+  container.addEventListener("click", (event) => {
+    // 勾选框的点击只走 change，不能冒泡成「打开这张」。
+    if (event.target.closest("[data-select-photo]")) return;
+    const open = event.target.closest("[data-open-photo]");
+    if (open) {
+      activateGroupPhoto(open.dataset.openPhoto);
+      return;
+    }
+    const id = event.target.closest("[data-photo-card]")?.dataset.photoCard;
+    if (id) activateGroupPhoto(id);
+  });
+  container.addEventListener("change", (event) => {
+    const check = event.target.closest("[data-select-photo]");
+    if (!check) return;
+    state.workspaceState = toggleSelection(state.workspaceState, check.dataset.selectPhoto);
+    renderWorkspace();
+  });
+}
+
+document.getElementById("photo-prev").addEventListener("click", () => {
+  const next = stepPhotoId(state.workspaceState, -1);
+  if (next) activateGroupPhoto(next);
+});
+document.getElementById("photo-next").addEventListener("click", () => {
+  const next = stepPhotoId(state.workspaceState, 1);
+  if (next) activateGroupPhoto(next);
+});
+document.getElementById("selected-clear").addEventListener("click", () => {
+  state.workspaceState = clearSelection(state.workspaceState);
+  renderWorkspace();
+});
+document.getElementById("grid-open").addEventListener("click", () => setGridOpen(true));
+document.getElementById("grid-back").addEventListener("click", () => setGridOpen(false));
 
 /**
  * 换图没走成（取消选择／开图失败）：解除离页冻结，原会话继续可编辑。
@@ -2575,6 +2858,10 @@ async function keepCurrentSession(note) {
 
 document.getElementById("open").addEventListener("click", pickAndOpen);
 document.getElementById("blank-open").addEventListener("click", pickAndOpen);
+document.getElementById("open-group").addEventListener("click", () => pickGroup(false));
+document.getElementById("open-folder").addEventListener("click", () => pickGroup(true));
+document.getElementById("blank-open-group").addEventListener("click", () => pickGroup(false));
+document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
 
 // ---- 导出：一个入口 + 对话框；后台任务反馈在状态区，可取消（D4） ----
 // 打开对话框时就固定会话与格式：迟到的目标不得用于另一张照片（服务在接纳点还会复核令牌）。
@@ -2590,7 +2877,7 @@ function openExportDialog() {
     if (!state.sessionToken) throw new Error("service.session.none");
     const format = document.querySelector('input[name="export-format"]:checked')?.value ?? "png";
     const confirmed = state.revision;
-    pendingExport = { session: state.sessionToken, format, confirmed };
+    pendingExport = { session: String(state.activationId), format, confirmed };
     // W06：导出不含活跃草稿。草稿留在原处，成片是点击这一刻前最后一次确认的修订——说明白。
     exportNoteEl.textContent = state.gesture
       ? `存在未确认草稿：本次导出第 ${confirmed} 版的已确认编辑`
@@ -2613,7 +2900,7 @@ document.getElementById("export-start").addEventListener("click", async () => {
   try {
     if (!pendingExport) throw new Error("service.session.none");
     const { session, format, confirmed } = pendingExport;
-    if (session !== state.sessionToken) {
+    if (session !== String(state.activationId)) {
       fail("会话已变：本次导出不为另一张照片接纳");
       exportDialogEl.hidden = true;
       pendingExport = null;
@@ -2740,3 +3027,6 @@ setBlank(true);
 const boot = await invoke("prod_boot_hint").catch(() => ({}));
 if (boot?.dev) document.body.dataset.dev = "1";
 if (boot?.autoOpen) await openPath(boot.autoOpen);
+if (boot?.autoWorkspace) {
+  await openWorkspacePaths(String(boot.autoWorkspace).split(":").filter(Boolean));
+}

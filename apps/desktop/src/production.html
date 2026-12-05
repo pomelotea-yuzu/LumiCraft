@@ -179,6 +179,8 @@
     #blank[hidden] { display: none; }
     .blank-title { margin: 0; font-size: 15px; font-weight: 500; }
     .blank-hint { margin: 0; font-size: 11px; color: #9a9a9a; }
+    .blank-group { display: flex; gap: 8px; }
+    .blank-group button { height: 28px; padding: 0 12px; font-size: 12px; }
     #blank-open {
       height: 30px; padding: 0 22px; font-size: 13px; border-color: var(--accent);
       background: var(--accent); color: var(--accent-text);
@@ -346,6 +348,42 @@
     #local-row output { font-size: 11px; text-align: right; color: var(--muted); }
     #local-row[data-modified="1"] output { color: var(--text); font-weight: 500; }
 
+    /* ---- C09 组图：照片条 + 网格，共用同一组卡片状态 ---- */
+    #workspace-bar {
+      flex: none; display: flex; align-items: center; gap: 6px; height: 66px;
+      padding: 6px 10px; border-top: 1px solid var(--line); background: var(--bg);
+    }
+    #workspace-bar[hidden], #grid-view[hidden] { display: none; }
+    #strip-slot { flex: 1; min-width: 0; display: flex; gap: 6px; overflow-x: auto; height: 100%; }
+    #workspace-bar button, .grid-head button { height: 24px; padding: 0 8px; }
+    #selected-count, #grid-count { color: var(--muted); font-size: 11px; white-space: nowrap; }
+    .photo-card {
+      position: relative; flex: none; width: 56px; height: 54px; padding: 2px;
+      border: 1px solid var(--line); border-radius: 5px; background: var(--surface);
+      color: var(--text); display: flex; flex-direction: column; font-size: 10px;
+    }
+    .photo-card[data-current="1"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+    .photo-card[data-selected="1"] { background: var(--accent-soft); }
+    .photo-card[data-failed="1"] { color: var(--danger); border-style: dashed; }
+    .photo-open {
+      flex: 1; min-height: 0; border: 0; background: transparent; color: inherit;
+      display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 0; cursor: pointer;
+    }
+    .photo-select { position: absolute; right: 3px; top: 2px; width: 13px; height: 13px; margin: 0; }
+    .thumb-box { width: 100%; height: 34px; display: grid; place-items: center; background: var(--raised); overflow: hidden; }
+    .photo-card img { width: 100%; height: 100%; object-fit: contain; }
+    .thumb-placeholder { max-width: 100%; padding: 0 2px; color: var(--muted); text-align: center; overflow: hidden; }
+    .photo-name { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #grid-view {
+      position: absolute; inset: 40px 0 26px var(--panel-w, 0px); z-index: 4;
+      background: var(--bg); display: flex; flex-direction: column; padding: 10px 14px;
+    }
+    .grid-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 12px; }
+    #grid-slot { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; overflow: auto; }
+    #grid-slot .photo-card { width: auto; height: 92px; }
+    #grid-slot .photo-card .thumb-box { height: 58px; }
+    body[data-grid="1"] #view-toggle { display: none; }
+
     /* ---- 状态区：低干扰一行，保存/导出分开反馈 ---- */
     #statusbar {
       flex: none; display: flex; align-items: center; gap: 12px; height: 26px;
@@ -430,6 +468,8 @@
   <header id="topbar">
     <div class="tb-group tb-left">
       <button id="open">打开…</button>
+      <button id="open-group">多张…</button>
+      <button id="open-folder">文件夹…</button>
       <span id="file-name" hidden></span>
     </div>
     <div id="tool-tabs" role="tablist" aria-label="工具">
@@ -456,6 +496,10 @@
         <div id="blank" hidden>
           <p class="blank-title">打开一张照片开始编辑</p>
           <button id="blank-open">打开照片…</button>
+          <div class="blank-group">
+            <button id="blank-open-group">打开多张…</button>
+            <button id="blank-open-folder">打开文件夹…</button>
+          </div>
           <p class="blank-hint">支持 JPEG、PNG、TIFF 与实测通过的 RAW</p>
         </div>
         <div id="view-toggle">
@@ -463,8 +507,22 @@
           <button id="view-100" data-view-tab="full100">100%</button>
         </div>
       </div>
-      <!-- C09 底部照片条挂载点：能力接上前不占空间、不显示空条 -->
-      <div id="strip-slot" hidden></div>
+      <!-- C09 组图工作区：照片条与网格共用同一组卡片状态 -->
+      <div id="workspace-bar" hidden>
+        <button id="photo-prev" title="上一张">‹</button>
+        <div id="strip-slot" role="list" aria-label="照片栏"></div>
+        <button id="photo-next" title="下一张">›</button>
+        <span id="selected-count">已选 0 张</span>
+        <button id="selected-clear">清空</button>
+        <button id="grid-open" aria-label="打开网格">网格</button>
+      </div>
+      <div id="grid-view" hidden>
+        <div class="grid-head">
+          <span>组图 · <span id="grid-count">已选 0 张</span></span>
+          <button id="grid-back">返回大图</button>
+        </div>
+        <div id="grid-slot" role="list" aria-label="组图网格"></div>
+      </div>
     </section>
     <aside id="panel" aria-label="调整" hidden>
       <div id="panel-home">
