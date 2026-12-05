@@ -6,6 +6,13 @@
 > 部分取证后收口——已证：首盘手势、对比离页、重启/切图恢复与像素一致；**未测**：
 > B02/B03 的全量真 GUI 复验、B11 性能协议、B12 首盘 A/B 与 L02 初次使用项。
 > `untested` 状态不因并入主 specs 改判。
+> 补充（2026-12-05，UI01 实机验收暴露并修复）：「调色 SHALL 保持 alpha」在**适窗重采样 +
+> 邻域算子**路径上曾被破坏——`scale_window_detail`／`fit_rotated` 的源→输出权重表是单值散射，
+> 边界源像素只记给后一个输出区间，权重和不再是 1，预乘 alpha 随 `frac(u0)` 起伏并被原样写成
+> 输出 alpha，clarity ≠ 0 的适窗视图出现整幅规则网格。已改为向全部覆盖区间散射（`ScatterMap`），
+> 真 GUI 在 clarity +0.39／−0.40 下无网格；证据与未测项见
+> `archive/2026-12-04-deliver-desktop-editor-shell/implementation/08-handoff-grid-artifact.md` §8。
+> B11／B12／L02 仍为 `untested`。
 
 ### Requirement: 十四项全局基础调整必须具有稳定且可独立修改的定义
 

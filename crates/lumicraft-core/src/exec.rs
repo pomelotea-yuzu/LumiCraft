@@ -892,12 +892,7 @@ fn fit_rotated(
             .ok_or(ExecError::Overflow)?
     ];
     let col_spans = spans(output.width, ow);
-    let mut col_of: Vec<(u32, f64)> = vec![(0, 0.0); output.width as usize];
-    for (ox, span) in col_spans.iter().enumerate() {
-        for (sx, weight) in weights(span) {
-            col_of[sx] = (ox as u32, weight);
-        }
-    }
+    let col_of = ScatterMap::build(&col_spans, 0);
     let origin = geometry.output_to_grid(Point::new(0.0, 0.0));
     let origin_x = origin.x as u32;
     let origin_y = origin.y as u32;
@@ -914,12 +909,7 @@ fn fit_rotated(
         }
         let src_lo = row_spans.first().map_or(0, |span| span.lo);
         let src_hi = row_spans.last().map_or(0, |span| span.hi);
-        let mut row_of = vec![(0usize, 0f64); src_hi - src_lo];
-        for (band_row, span) in row_spans.iter().enumerate() {
-            for (sy, weight) in weights(span) {
-                row_of[sy - src_lo] = (band_row, weight);
-            }
-        }
+        let row_of = ScatterMap::build(&row_spans, src_lo);
         let grid_region = PixelRegion {
             x: origin_x,
             y: origin_y + u32::try_from(src_lo).map_err(|_| ExecError::Overflow)?,
@@ -936,9 +926,7 @@ fn fit_rotated(
         };
         let mut acc = vec![[0f64; 4]; band_len * ow as usize];
         for gx in 0..output.width {
-            let (ox, wx) = col_of[gx as usize];
             for gy in src_lo..src_hi {
-                let (band_row, wy) = row_of[gy - src_lo];
                 let point =
                     geometry.grid_pixel_center_to_source(gx + origin_x, gy as u32 + origin_y);
                 let px = match (&processed, footprint) {
@@ -950,13 +938,17 @@ fn fit_rotated(
                     }
                     _ => [0.0; SAMPLES_PER_PIXEL],
                 };
-                let weight = wx * wy;
                 let alpha = f64::from(px[3]);
-                let cell = &mut acc[band_row * ow as usize + ox as usize];
-                for channel in 0..3 {
-                    cell[channel] += f64::from(px[channel]) * alpha * weight;
+                for (band_row, wy) in row_of.targets(gy - src_lo) {
+                    for (ox, wx) in col_of.targets(gx as usize) {
+                        let weight = wx * wy;
+                        let cell = &mut acc[*band_row * ow as usize + *ox];
+                        for channel in 0..3 {
+                            cell[channel] += f64::from(px[channel]) * alpha * weight;
+                        }
+                        cell[3] += alpha * weight;
+                    }
                 }
-                cell[3] += alpha * weight;
             }
         }
         write_band_output(&acc, start, end, ow as usize, &mut data, stride);
@@ -1169,12 +1161,7 @@ fn scale_window_detail(
         .map_err(|_| ExecError::Overflow)?;
     let mut data = vec![0f32; stride * oh as usize];
     let col_spans = spans(window.width, ow);
-    let mut col_of: Vec<(u32, f64)> = vec![(0, 0.0); window.width as usize];
-    for (ox, span) in col_spans.iter().enumerate() {
-        for (sx, weight) in weights(span) {
-            col_of[sx] = (ox as u32, weight);
-        }
-    }
+    let col_of = ScatterMap::build(&col_spans, 0);
     let bounds = (input.width(), input.height());
     let apply_point = |rgb: &mut [f32; 3]| stage.apply_point(rgb);
     let band = fit_band_rows(ow, oh)?;
@@ -1188,12 +1175,7 @@ fn scale_window_detail(
         }
         let src_lo = row_spans.first().map_or(0, |span| span.lo);
         let src_hi = row_spans.last().map_or(0, |span| span.hi);
-        let mut row_of = vec![(0usize, 0f64); src_hi - src_lo];
-        for (band_row, span) in row_spans.iter().enumerate() {
-            for (sy, weight) in weights(span) {
-                row_of[sy - src_lo] = (band_row, weight);
-            }
-        }
+        let row_of = ScatterMap::build(&row_spans, src_lo);
         let mut acc = vec![[0f64; 4]; band_len * ow as usize];
         let first_y = window.y + u32::try_from(src_lo).unwrap_or(u32::MAX);
         let last_y = window.y + u32::try_from(src_hi).unwrap_or(u32::MAX);
@@ -1207,22 +1189,24 @@ fn scale_window_detail(
             }
             let processed = neighborhood::process_core(input, core, detail, apply_point)?;
             for y in iy0..iy1 {
-                let rel_y = (y - window.y) as usize;
-                let (band_row, wy) = row_of[rel_y - src_lo];
+                let rel_y = (y - window.y) as usize - src_lo;
                 let src_base = ((y - core.y) as usize) * (core.width as usize);
                 for x in ix0..ix1 {
                     let rel_x = (x - window.x) as usize;
-                    let (ox, wx) = col_of[rel_x];
                     let mut px = processed[src_base + (x - core.x) as usize];
                     stage.apply_color_rgba(&mut px);
                     let gain = gradient.map_or(1.0, |g| f64::from(g.gain_at_pixel(x, y)));
-                    let w = wy * wx;
                     let alpha = f64::from(px[3]);
-                    let cell = &mut acc[band_row * ow as usize + ox as usize];
-                    cell[0] += f64::from(px[0]) * gain * alpha * w;
-                    cell[1] += f64::from(px[1]) * gain * alpha * w;
-                    cell[2] += f64::from(px[2]) * gain * alpha * w;
-                    cell[3] += alpha * w;
+                    for (band_row, wy) in row_of.targets(rel_y) {
+                        for (ox, wx) in col_of.targets(rel_x) {
+                            let w = wy * wx;
+                            let cell = &mut acc[*band_row * ow as usize + *ox];
+                            cell[0] += f64::from(px[0]) * gain * alpha * w;
+                            cell[1] += f64::from(px[1]) * gain * alpha * w;
+                            cell[2] += f64::from(px[2]) * gain * alpha * w;
+                            cell[3] += alpha * w;
+                        }
+                    }
                 }
             }
         }
@@ -1307,6 +1291,48 @@ fn weights(span: &Span) -> impl Iterator<Item = (usize, f64)> {
         let b = span.u1.min(edge + 1.0);
         (i, ((b - a) / len).max(0.0))
     })
+}
+
+/// 源像素 → **所有**覆盖它的输出单元及其精确面积权重。
+///
+/// 邻接的输出区间在边界共享一个源像素：非整数缩放比下，`floor(u1)` 那个像素同时
+/// 属于本区间和下一个区间。逐像素只记「最后一个」区间会破坏单位分解——每个输出
+/// 单元的权重和不再是 1，累加出来的预乘 alpha 于是随 `frac(u0)` 起伏，`write_band_output`
+/// 又把它原样写成输出 alpha，适窗视图就出现一张规则网格（UI01 T08 实机现象）。
+///
+/// Fit 只缩不放（`src ≥ dst`），一个源像素至多被两个**相邻**输出区间覆盖
+/// （区间 `(sx/len − 1, (sx+1)/len)` 长度 ≤ 2），所以两个槽位足够。
+struct ScatterMap {
+    entries: Vec<[(usize, f64); 2]>,
+    counts: Vec<u8>,
+}
+
+impl ScatterMap {
+    /// `spans` 的源下标从 `offset` 起算；输出单元序号就是 `spans` 里的下标。
+    fn build(spans: &[Span], offset: usize) -> Self {
+        let size = spans
+            .last()
+            .map_or(0, |span| span.hi.saturating_sub(offset));
+        let mut entries = vec![[(0usize, 0.0f64); 2]; size];
+        let mut counts = vec![0u8; size];
+        for (dest, span) in spans.iter().enumerate() {
+            for (sx, weight) in weights(span) {
+                let slot = sx - offset;
+                let used = usize::from(counts[slot]);
+                debug_assert!(used < 2, "源像素 {sx} 被三个以上输出区间覆盖");
+                if let Some(entry) = entries[slot].get_mut(used) {
+                    *entry = (dest, weight);
+                    counts[slot] = counts[slot].saturating_add(1);
+                }
+            }
+        }
+        Self { entries, counts }
+    }
+
+    /// 该源像素的（输出单元, 面积权重）列表，长度 1 或 2。
+    fn targets(&self, sx: usize) -> &[(usize, f64)] {
+        &self.entries[sx][..usize::from(self.counts[sx])]
+    }
 }
 
 #[cfg(test)]
@@ -2766,12 +2792,59 @@ mod tests {
         img
     }
 
+    /// 源像素 → 输出单元的映射必须是**单位分解**：每个输出单元的面积权重和恰为 1，
+    /// 每个源像素的总权重也恰为 1。少记一个共享像素就会让累加出的 alpha 掉到 1 以下。
     #[test]
-    #[ignore = "UI01 网格伪影诊断：根因未定位前保留，见 change 2026-12-04-deliver-desktop-editor-shell implementation/08-handoff"]
-    fn diag_fit_periodicity_with_quarter_turn_and_crop() {
-        // 复现 UI01 真机网格：90° 旋转 + 裁框 + fit 缩放（同源尺寸与比率）。
-        // 源图 = 平滑渐变 + 确定性伪随机细噪声；若 fit 聚合有采样缺陷，
-        // 输出列/行均值残差会呈强周期。
+    fn scatter_map_is_a_partition_of_unity() {
+        for (src, dst) in [
+            (3000u32, 1910u32),
+            (2000, 1273),
+            (2592, 1697),
+            (64, 64),
+            (65, 64),
+            (100, 3),
+            (7, 5),
+            (5568, 3712),
+        ] {
+            let map = ScatterMap::build(&spans(src, dst), 0);
+            let len = f64::from(src) / f64::from(dst);
+            let mut per_dest = vec![0f64; dst as usize];
+            let mut per_source = vec![0f64; src as usize];
+            for (sx, source_sum) in per_source.iter_mut().enumerate() {
+                let targets = map.targets(sx);
+                assert!(
+                    (1..=2).contains(&targets.len()),
+                    "{src}->{dst} 源像素 {sx} 被 {} 个区间覆盖",
+                    targets.len()
+                );
+                for (dest, weight) in targets {
+                    assert!(*weight > 0.0, "{src}->{dst} 源像素 {sx} 权重必须为正");
+                    per_dest[*dest] += weight;
+                    // 权重按输出区间宽度归一；乘回去就是这个源像素被分掉的面积
+                    *source_sum += weight * len;
+                }
+            }
+            for (dest, sum) in per_dest.iter().enumerate() {
+                assert!(
+                    (sum - 1.0).abs() <= 1e-9,
+                    "{src}->{dst} 输出单元 {dest} 权重和 {sum} ≠ 1"
+                );
+            }
+            for (sx, sum) in per_source.iter().enumerate() {
+                assert!(
+                    (sum - 1.0).abs() <= 1e-9,
+                    "{src}->{dst} 源像素 {sx} 被分掉的面积 {sum} ≠ 1"
+                );
+            }
+        }
+    }
+
+    /// UI01 T08 回归：r85 的真实构图（中性构图角 + 裁框 3000×2000 + 清晰度）走
+    /// `scale_window_detail`。适窗帧必须**保持不透明**——旧实现逐像素只记最后一个
+    /// 输出区间，累加 alpha 随 `frac(u0)` 在 0.36–1.0 之间起伏，前端把半透明帧盖在
+    /// 深色画布上就成了整幅规则网格（周期 7 物理像素）。
+    #[test]
+    fn fit_with_detail_keeps_opaque_alpha_on_the_r85_geometry() {
         let (w, h) = (5568u32, 3712u32);
         let mut src = WorkingImage::zeros(w, h).unwrap();
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -2783,10 +2856,83 @@ mod tests {
         };
         for y in 0..h {
             for x in 0..w {
-                let base = 0.4
-                    + 0.1 * (f64::from(x) / f64::from(w))
-                    + 0.05 * (f64::from(y) / f64::from(h));
+                let base =
+                    0.4 + 0.1 * f64::from(x) / f64::from(w) + 0.05 * f64::from(y) / f64::from(h);
                 let v = base + 0.004 * next();
+                src.set_pixel(x, y, [v as f32, v as f32, v as f32, 1.0]);
+            }
+        }
+        let frame = PixelRegion {
+            x: 600,
+            y: 400,
+            width: 3000,
+            height: 2000,
+        };
+        let out = scale_window_detail(
+            &src,
+            frame,
+            (1910, 1273),
+            None,
+            SampleStage::NONE,
+            NeighborhoodOps {
+                clarity: 0.22,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((out.width(), out.height()), (1910, 1273));
+        let worst = out
+            .as_slice()
+            .chunks(SAMPLES_PER_PIXEL)
+            .map(|px| (f64::from(px[3]) - 1.0).abs())
+            .fold(0f64, f64::max);
+        assert!(worst <= 1e-9, "适窗帧 alpha 偏离 1 达 {worst}");
+    }
+
+    /// 同一份输入、同一目标：带质感路径与不带质感路径的取样必须**逐像素一致**
+    /// （质感本身是恒等时）。两条路过去用两套权重口径，适窗画面会随清晰度开关跳变。
+    #[test]
+    fn fit_with_identity_detail_equals_plain_fit() {
+        let src = asymmetric(600, 400);
+        let window = PixelRegion {
+            x: 37,
+            y: 19,
+            width: 520,
+            height: 333,
+        };
+        let plain = scale_window(&src, window, (191, 127), None, SampleStage::NONE).unwrap();
+        let detailed = scale_window_detail(
+            &src,
+            window,
+            (191, 127),
+            None,
+            SampleStage::NONE,
+            NeighborhoodOps::default(),
+        )
+        .unwrap();
+        assert_eq!((plain.width(), plain.height()), (191, 127));
+        for y in 0..127u32 {
+            for x in 0..191u32 {
+                let a = plain.pixel(x, y).unwrap();
+                let b = detailed.pixel(x, y).unwrap();
+                for channel in 0..SAMPLES_PER_PIXEL {
+                    assert!(
+                        (f64::from(a[channel]) - f64::from(b[channel])).abs() <= 1e-6,
+                        "({x},{y}) ch{channel}: 无质感 {a:?} vs 恒等质感 {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 旋转路径（`fit_rotated`）的同一缺陷：适窗 + 构图角 + 质感时 alpha 必须保持不透明。
+    #[test]
+    fn rotated_fit_with_detail_keeps_opaque_alpha() {
+        let (w, h) = (900u32, 600u32);
+        let mut src = WorkingImage::zeros(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let v = 0.3 + 0.4 * f64::from(x) / f64::from(w);
                 src.set_pixel(x, y, [v as f32, v as f32, v as f32, 1.0]);
             }
         }
@@ -2797,17 +2943,17 @@ mod tests {
                 angle_tenths: 0,
             },
             Some(CropRect {
-                x: 643,
-                y: 1998,
-                width: 2592,
-                height: 1944,
+                x: 97,
+                y: 53,
+                width: 431,
+                height: 289,
             }),
         )
         .unwrap();
         let out = fit_rotated(
             &src,
             &geometry,
-            (1697, 1273),
+            (191, 127),
             None,
             SampleStage::NONE,
             Some(NeighborhoodOps {
@@ -2817,40 +2963,12 @@ mod tests {
             ALL,
         )
         .unwrap();
-        println!("fit out: {}x{}", out.width(), out.height());
-        // 列均值残差的自相关（同截图频谱分析方法）
-        let column_energy = |period: u32| -> f64 {
-            let mut vals = Vec::new();
-            for x in (100..out.width() - 100).step_by(2) {
-                let mut s = 0f64;
-                let mut n = 0u32;
-                for y in (100..out.height() - 100).step_by(2) {
-                    s += f64::from(out.pixel(x, y).unwrap()[0]);
-                    n += 1;
-                }
-                vals.push(s / f64::from(n));
-            }
-            // 去趋势：滑窗均值，残差才是周期成分
-            let smooth: Vec<f64> = (0..vals.len())
-                .map(|i| {
-                    let lo = i.saturating_sub(7);
-                    let hi = (i + 8).min(vals.len());
-                    vals[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
-                })
-                .collect();
-            let resid: Vec<f64> = vals.iter().zip(smooth.iter()).map(|(v, s)| v - s).collect();
-            let var = resid.iter().map(|r| r * r).sum::<f64>() / resid.len() as f64;
-            let cov: f64 = resid
-                .iter()
-                .zip(resid.iter().skip(period as usize))
-                .map(|(a, b)| a * b)
-                .sum::<f64>()
-                / (resid.len() - period as usize) as f64;
-            if var > 1e-12 { cov / var } else { 0.0 }
-        };
-        for period in [3, 5, 7, 11, 14] {
-            println!("列均值 lag {period}: corr = {:.3}", column_energy(period));
-        }
+        let worst = out
+            .as_slice()
+            .chunks(SAMPLES_PER_PIXEL)
+            .map(|px| (f64::from(px[3]) - 1.0).abs())
+            .fold(0f64, f64::max);
+        assert!(worst <= 1e-9, "旋转适窗帧 alpha 偏离 1 达 {worst}");
     }
 
     #[test]
