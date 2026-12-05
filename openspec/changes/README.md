@@ -7,7 +7,6 @@
 - [FIX01 · 补录编辑器外观与适窗网格修复](2026-12-05-backfill-editor-polish-and-fit-grid/proposal.md)（历史实现已落地，事后复审通过，待归档）。
 - [FIX02 · 修复大图局部编辑预览卡顿](2026-12-05-fix-local-preview-lag/proposal.md)（提案复审通过，未实施）：承接 Q-001，待 C08 共用预览链稳定后冻结基线。
 
-- [deliver-repair-and-detail](2026-12-05-deliver-repair-and-detail/proposal.md)（提案复审通过，未实施）：M2 · C08 小点修补、独立锐化与降噪、100% 细节检查。任务和 C08-01～05 待执行。
 
 ## 已归档与替代记录
 

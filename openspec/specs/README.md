@@ -8,6 +8,7 @@
 - [basic-adjustments](basic-adjustments/spec.md)：十四项全局基础调整、三盘联动、单次提交历史、成像属性区分与操作成本证据口径（来自已归档的 `2026-12-03-deliver-basic-adjustments`；服务层全过，B11/B12/L02 按 2026-12-04 决定 untested）。
 - [nondestructive-workspace](nondestructive-workspace/spec.md)：单张工作区能力、编辑提交与修订、自动保存与同位置接续、统一源坐标与成像描述、单图导出与视口任务隔离（来自已归档的 `2026-12-02-establish-nondestructive-workspace`，W01–W07 全通过；GUI 侧预算租约与缓存驻留已实采，`ipcCopy` 记账缺位已由 C05 补齐；C05 并入单张工作区与自动保存接续的 B04/B09 契约；C06 并入构图网格与同构图前后对比、旋转后无损成片口径）。
 - [composition-and-color-tools](composition-and-color-tools/spec.md)：画布构图、点曲线、八色域颜色混合、共享成像计划与单张编辑闭环（来自已归档的 `2026-12-04-deliver-composition-and-color-tools`；C06-01～05 自动化 + 生产构建主路径有证据，系统级拖拽手势与 B11/B12/L02 为 `untested`）。
+- [repair-and-detail](repair-and-detail/spec.md)：原画布小点修补（按 ID 存方向校正后的未裁剪源网格，像素中心口径，半径 3…64，每图至多 32 点）与独立全图锐化／降噪两轴；预览与导出按同一份共享源阶段执行（来自已归档的 `2026-12-05-deliver-repair-and-detail`；C08-01～05 自动化 + 真 RAW 专项 + 真 GUI 20/20 有证据，真照片主观观感与旋转叠加反投未签收）。
 - [desktop-editor-shell](desktop-editor-shell/spec.md)：正式启动与空白态、单行顶栏＋大画布＋单右栏的固定区域、同一右栏切换工具、保存与导出分别反馈（来自已归档的 `2026-12-04-deliver-desktop-editor-shell`；UI01-01～04 真 GUI 与门禁有证据，颜色混合数值提交为 `untested`）。
 
 约定：
