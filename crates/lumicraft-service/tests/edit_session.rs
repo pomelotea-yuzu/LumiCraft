@@ -995,3 +995,161 @@ fn incompatible_legacy_record_seals_session_and_never_overwrites() {
     assert_eq!(after.image_versions, before.image_versions);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// C07-05：三类选区随原片恢复、断笔不误连、草稿不落档、重开可继续编辑。
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "三类选区的恢复、续编与草稿不落档各占一段"
+)]
+fn local_regions_survive_reopen_with_breaks_and_continue_editing() {
+    use lumicraft_core::{BrushStroke, Domain, GradientEnd, RegionGeometry};
+    let dir = workdir("local-reopen");
+    let shot = source(&dir, "photo.png", [90, 120, 150, 255]);
+    let db = data(&dir);
+
+    let stroke = BrushStroke {
+        erase: false,
+        radius: 3.0,
+        feather: 0.5,
+        paths: vec![
+            // 一条笔迹出界再进入：存档必须保留断点，重开不误连
+            vec![
+                GradientEnd { x: -2.0, y: 3.0 },
+                GradientEnd { x: 4.0, y: 3.0 },
+            ],
+            vec![
+                GradientEnd { x: 6.0, y: 4.0 },
+                GradientEnd { x: 9.5, y: 5.5 },
+            ],
+        ],
+    };
+    let regions = [
+        lumicraft_core::LocalRegion::linear(
+            1,
+            GradientEnd { x: 0.0, y: 0.0 },
+            GradientEnd { x: 8.0, y: 6.0 },
+            1.25,
+        ),
+        lumicraft_core::LocalRegion {
+            id: 2,
+            enabled: false,
+            geometry: RegionGeometry::Radial {
+                center: GradientEnd { x: 4.0, y: 3.0 },
+                radius_x: 3.0,
+                radius_y: 2.0,
+                feather: 0.5,
+            },
+            params: {
+                let mut params = lumicraft_core::ParamSet::new();
+                params
+                    .insert(
+                        &ParamKey::new(Domain::Tone, "highlights"),
+                        ParamValue::F32(-0.6),
+                        SourceKind::Ordinary,
+                    )
+                    .unwrap();
+                params
+            },
+        },
+        lumicraft_core::LocalRegion {
+            id: 3,
+            enabled: true,
+            geometry: RegionGeometry::Brush {
+                strokes: vec![stroke.clone()],
+            },
+            params: {
+                let mut params = lumicraft_core::ParamSet::new();
+                params
+                    .insert(
+                        &ParamKey::new(Domain::Tone, "shadows"),
+                        ParamValue::F32(0.9),
+                        SourceKind::Ordinary,
+                    )
+                    .unwrap();
+                params
+            },
+        },
+    ];
+
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    let token = service.begin_gesture().unwrap();
+    let patches: Vec<EditPatch> = regions
+        .iter()
+        .map(|region| EditPatch::LocalRegion(region.clone()))
+        .collect();
+    service.draft_apply(token, &patches).unwrap();
+    service.draft_commit(token).unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(5));
+    service.close_archive().unwrap();
+    drop(service);
+
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    assert_eq!(
+        service.archive_note(),
+        Some(ArchiveNote::Restored { revision: 1 })
+    );
+    let restored = service.document().unwrap().clone();
+    assert_eq!(restored.local_regions.len(), 3);
+    for (index, region) in restored.local_regions.iter().enumerate() {
+        assert_eq!(region.id, regions[index].id);
+        assert_eq!(region.enabled, regions[index].enabled);
+        assert_eq!(region.geometry, regions[index].geometry, "几何逐字节恢复");
+        assert_eq!(
+            region.params.iter().count(),
+            regions[index].params.iter().count()
+        );
+    }
+    // 断笔：两条子路径仍是两条，没有被并成一条
+    let brush = &restored.local_regions[2];
+    let lumicraft_core::RegionGeometry::Brush { strokes } = &brush.geometry else {
+        panic!("第三区必须是画笔");
+    };
+    assert_eq!(strokes[0].paths.len(), 2, "断点必须保留");
+
+    // 重开可继续编辑：改 1 号的曝光再确认，修订恰好推进一版
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[EditPatch::LocalParam {
+                id: 1,
+                key: "exposure.ev".into(),
+                value: ParamValue::F32(0.5),
+            }],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(5));
+    service.close_archive().unwrap();
+    drop(service);
+
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    let doc = service.document().unwrap().clone();
+    assert_eq!(
+        doc.local_regions[0].param("exposure.ev"),
+        0.5,
+        "续编结果随原片恢复"
+    );
+    // 未确认手势不落档：登记意图后直接重开，草稿消失
+    let _ = service.begin_gesture_intent(100).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(5));
+    service.close_archive().unwrap();
+    drop(service);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let service = EditorService::new();
+    service.attach_archive(&db).unwrap();
+    service.open(&shot).unwrap();
+    let after = service.document().unwrap().clone();
+    assert_eq!(after.local_regions, doc.local_regions, "草稿不得持久化");
+    assert_eq!(after.local_regions[0].param("exposure.ev"), 0.5);
+    std::fs::remove_dir_all(&dir).ok();
+}

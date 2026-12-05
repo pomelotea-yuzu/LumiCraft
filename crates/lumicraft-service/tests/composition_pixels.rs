@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lumicraft_core::{LocalRegion, PixelRegion, RenderTarget};
+use lumicraft_core::{
+    BrushStroke, GradientEnd, LocalRegion, ParamKey, ParamSet, PixelRegion, RegionGeometry,
+    RenderTarget,
+};
 use lumicraft_service::{
     EditPatch, EditorService, ExportSpec, ExportStart, OutputFormat, ParamValue, PreviewDecision,
     SaveState, ViewportSignature,
@@ -584,4 +587,186 @@ fn ordinary_white_balance_directions_and_resets_are_independent() {
         "色调正向必须同时提红蓝"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// C07-04 的合成腿：径向＋画笔（含出界足迹与断笔）与全局参数同批，同一确认快照下
+/// 全尺寸 PNG 与 100% 裁片逐通道一致；禁用区＝零效果旁路，覆盖不进导出。
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "同快照对照与零效果旁路两条腿各占一段"
+)]
+fn radial_and_brush_regions_match_full_output_and_bypass_when_disabled() {
+    let dir = workdir("local-match");
+    let shot = dir.join("ramp.png");
+    std::fs::write(&shot, ramp_png(48, 32, 255)).unwrap();
+    let service = EditorService::new();
+    service.open(&shot).unwrap();
+
+    let brush_region = LocalRegion {
+        id: 3,
+        enabled: true,
+        geometry: RegionGeometry::Brush {
+            strokes: vec![
+                BrushStroke {
+                    erase: false,
+                    radius: 4.0,
+                    feather: 0.5,
+                    paths: vec![
+                        vec![
+                            GradientEnd { x: -3.0, y: 4.0 },
+                            GradientEnd { x: 20.0, y: 8.0 },
+                        ],
+                        vec![GradientEnd { x: 36.0, y: 24.0 }],
+                    ],
+                },
+                BrushStroke {
+                    erase: true,
+                    radius: 2.0,
+                    feather: 0.0,
+                    paths: vec![vec![
+                        GradientEnd { x: 8.0, y: 0.0 },
+                        GradientEnd { x: 8.0, y: 16.0 },
+                    ]],
+                },
+            ],
+        },
+        params: params_of("tone.shadows", 0.9),
+    };
+    let radial_region = LocalRegion {
+        id: 2,
+        enabled: true,
+        geometry: RegionGeometry::Radial {
+            center: GradientEnd { x: 30.0, y: 10.0 },
+            radius_x: 14.0,
+            radius_y: 8.0,
+            feather: 0.5,
+        },
+        params: params_of("tone.highlights", -0.7),
+    };
+    let disabled = LocalRegion {
+        id: 4,
+        enabled: false,
+        geometry: RegionGeometry::Linear {
+            start: GradientEnd { x: 0.0, y: 0.0 },
+            end: GradientEnd { x: 40.0, y: 24.0 },
+        },
+        params: params_of("exposure.ev", 2.0),
+    };
+
+    let gesture = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            gesture,
+            &[
+                EditPatch::LocalRegion(brush_region.clone()),
+                EditPatch::LocalRegion(radial_region.clone()),
+                EditPatch::LocalRegion(disabled.clone()),
+            ],
+        )
+        .unwrap();
+    service.draft_commit(gesture).unwrap();
+    service.commit().unwrap();
+    let committed = service.committed().expect("确认快照就位");
+    assert_eq!(committed.local_regions.len(), 3);
+
+    // 全尺寸成片与两块 100% 裁片逐通道一致（跨接缝）
+    let out = dir.join("full.png");
+    let task = match service
+        .submit_export(ExportSpec {
+            snapshot: committed.clone(),
+            format: OutputFormat::Png,
+            target: out.clone(),
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(task) => task,
+        ExportStart::Busy => panic!("导出必须接纳"),
+    };
+    service.run_export(task.id).unwrap();
+    let decoded = image::open(&out).unwrap().to_rgba8();
+    assert_eq!((decoded.width(), decoded.height()), (48, 32));
+    for region in [
+        PixelRegion {
+            x: 10,
+            y: 6,
+            width: 20,
+            height: 10,
+        },
+        PixelRegion {
+            x: 30,
+            y: 16,
+            width: 18,
+            height: 16,
+        },
+    ] {
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let tile_rgba = tile(&service, seq, region);
+        for y in 0..region.height {
+            for x in 0..region.width {
+                let png = decoded.get_pixel(region.x + x, region.y + y).0;
+                let frame = &tile_rgba[((y as usize) * (region.width as usize) + x as usize) * 4
+                    ..((y as usize) * (region.width as usize) + x as usize) * 4 + 4];
+                assert_eq!(
+                    png,
+                    frame,
+                    "同一快照的 100% 裁片必须与 PNG 逐通道一致 @({},{})",
+                    region.x + x,
+                    region.y + y
+                );
+            }
+        }
+    }
+
+    // 禁用区不进成像：三个区但禁用那条 EV 线性后，快照与"只有径向＋画笔"完全一致
+    // 禁用区不进成像身份：去掉它身份不变（C07 D3）
+    let mut only_effective = committed.clone();
+    only_effective.local_regions.retain(|region| region.enabled);
+    assert_eq!(only_effective.imaging_id(), committed.imaging_id());
+    // 零效果旁路：把两个有效区停用后，全图与无局部快照逐位一致
+    let gesture = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            gesture,
+            &[
+                EditPatch::LocalEnabled {
+                    id: 2,
+                    enabled: false,
+                },
+                EditPatch::LocalEnabled {
+                    id: 3,
+                    enabled: false,
+                },
+            ],
+        )
+        .unwrap();
+    service.draft_commit(gesture).unwrap();
+    let muted = service.committed().unwrap();
+    assert_eq!(
+        muted.imaging_id(),
+        {
+            let mut none = muted.clone();
+            none.local_regions.clear();
+            none.imaging_id()
+        },
+        "全部停用后与无局部快照同身份"
+    );
+}
+
+fn params_of(key: &str, value: f32) -> ParamSet {
+    let (domain, name) = key.split_once('.').expect("domain.name");
+    let domain = match domain {
+        "exposure" => lumicraft_core::Domain::Exposure,
+        "tone" => lumicraft_core::Domain::Tone,
+        other => panic!("unknown domain {other}"),
+    };
+    let mut params = ParamSet::new();
+    params
+        .insert(
+            &ParamKey::new(domain, name),
+            ParamValue::F32(value),
+            lumicraft_core::SourceKind::Ordinary,
+        )
+        .expect("局部 key 已注册");
+    params
 }

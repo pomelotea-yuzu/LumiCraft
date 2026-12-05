@@ -299,6 +299,39 @@ fn real_samples_fourteen_item_roundtrip_and_restart() {
         },
     ];
 
+    // 计划里的端点是按 RAW 竖幅写的；先按每张源的有效尺寸等比钳进图内，
+    // 方向与过渡比例不变，之后所有腿（写入、断言、独立参考）都用这份钳过的几何。
+    let plans: Vec<SourcePlan> = plans
+        .into_iter()
+        .map(|mut plan| {
+            let probe = EditorService::new();
+            probe.open(&plan.path).expect("探测源尺寸");
+            let (width, height) = probe.open_info().expect("有效尺寸").effective_size;
+            let k = ((f64::from(width) - 1.0) / f64::from(plan.gradient.end.x))
+                .min((f64::from(height) - 1.0) / f64::from(plan.gradient.end.y))
+                .min(1.0);
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "端点坐标远小于 2^24，缩放后落回 u32/f32 精确"
+            )]
+            let scale = k.max(0.0) as f32;
+            plan.gradient = LinearGradient {
+                start: GradientEnd {
+                    x: plan.gradient.start.x * scale,
+                    y: plan.gradient.start.y * scale,
+                },
+                end: GradientEnd {
+                    x: plan.gradient.end.x * scale,
+                    y: plan.gradient.end.y * scale,
+                },
+                exposure_ev: plan.gradient.exposure_ev,
+            };
+            plan
+        })
+        .collect();
+
     let work = workdir("roundtrip");
     let ws = work.join("workspace");
     let db = ws.join("lumicraft.edits.sqlite3");
@@ -581,12 +614,12 @@ fn real_c04_legacy_pixel_equivalence_then_migrate() {
     for (row, old) in rows_after.iter().zip(rows(&legacy).iter()) {
         assert_eq!(row.revision, old.revision + 1, "恰推进一版");
         assert!(
-            row.image_versions.contains("\"engine\":\"0.3.0\""),
+            row.image_versions.contains("\"engine\":\"0.4.0\""),
             "迁移后必须写当前标签: {}",
             row.image_versions
         );
         assert_eq!(old.document_schema, 1, "旧记录是 schema 1");
-        assert_eq!(row.document_schema, 2, "迁移后落当前文档版本");
+        assert_eq!(row.document_schema, 3, "迁移后落当前文档版本");
         assert_eq!(row.source_sha256, old.source_sha256);
     }
     std::fs::copy(&db, &out).expect("写出迁移副本");

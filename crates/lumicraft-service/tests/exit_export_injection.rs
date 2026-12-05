@@ -14,8 +14,9 @@ use std::time::Duration;
 mod ramp;
 
 use lumicraft_core::{
-    BandAdjust, CropRect, CurveChannel, CurvePoint, Extent, FrameGeometry, Framing, GradientEnd,
-    HueBand, LocalRegion, ParamValue, RenderTarget, ToneCurve, fit_crop,
+    BandAdjust, BrushStroke, CropRect, CurveChannel, CurvePoint, Extent, FrameGeometry, Framing,
+    GradientEnd, HueBand, LocalRegion, ParamValue, RegionGeometry, RenderTarget, ToneCurve,
+    fit_crop,
 };
 use lumicraft_io::Faults;
 use lumicraft_service::archive::{Archive, SourceBinding};
@@ -489,4 +490,135 @@ fn composition_and_both_colors_reject_and_cancel_without_leasing() {
         );
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// C07-04 的负例腿：局部（径向＋出界画笔）与构图同批时，预算拒绝与取消同样不留租约。
+#[test]
+#[allow(clippy::too_many_lines, reason = "拒绝与取消两条负例腿各占一段")]
+fn local_regions_reject_and_cancel_without_leasing() {
+    use std::time::Duration as StdDuration;
+    let dir = workdir("local-inject");
+    let source = shot(&dir, "b.png", 40);
+
+    let service = EditorService::with_config(
+        BudgetConfig {
+            max_frame_bytes: 1,
+            ..BudgetConfig::default()
+        },
+        FaultInjector::none(),
+    );
+    service.open(&source).unwrap();
+    compose_and_color(&service);
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[EditPatch::LocalRegion(LocalRegion {
+                id: 1,
+                enabled: true,
+                geometry: RegionGeometry::Brush {
+                    strokes: vec![BrushStroke {
+                        erase: false,
+                        radius: 6.0,
+                        feather: 0.4,
+                        paths: vec![
+                            vec![
+                                GradientEnd { x: -5.0, y: 3.0 },
+                                GradientEnd { x: 45.0, y: 6.0 },
+                            ],
+                            vec![GradientEnd { x: 30.0, y: 15.0 }],
+                        ],
+                    }],
+                },
+                params: {
+                    let mut params = lumicraft_core::ParamSet::new();
+                    params
+                        .insert(
+                            &lumicraft_core::ParamKey::new(lumicraft_core::Domain::Tone, "shadows"),
+                            ParamValue::F32(0.6),
+                            lumicraft_core::SourceKind::Ordinary,
+                        )
+                        .unwrap();
+                    params
+                },
+            })],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
+    service.commit().unwrap();
+    let document = service.document().expect("有文档");
+    let revision = service.revision();
+    let task = ask(&service, RenderTarget::Full);
+    let error = service.execute_preview(&task).expect_err("预算不足必须拒");
+    assert_eq!(
+        error.stable_code(),
+        ServiceError::Budget("preview_frame").stable_code()
+    );
+    assert_eq!(service.budget_snapshot().preview_frame, 0, "帧租约必须归还");
+    assert_eq!(service.document().expect("有文档"), document);
+    assert_eq!(service.revision(), revision);
+
+    let delayed = Arc::new(EditorService::with_config(
+        BudgetConfig::default(),
+        FaultInjector::none().with_delay(FaultPoint::BeforePublish, StdDuration::from_millis(200)),
+    ));
+    delayed.open(&source).unwrap();
+    compose_and_color(&delayed);
+    let brush_token = delayed.begin_gesture().unwrap();
+    delayed
+        .draft_apply(
+            brush_token,
+            &[EditPatch::LocalRegion(LocalRegion {
+                id: 2,
+                enabled: true,
+                geometry: RegionGeometry::Radial {
+                    center: GradientEnd { x: 20.0, y: 10.0 },
+                    radius_x: 18.0,
+                    radius_y: 9.0,
+                    feather: 0.5,
+                },
+                params: {
+                    let mut params = lumicraft_core::ParamSet::new();
+                    params
+                        .insert(
+                            &lumicraft_core::ParamKey::new(
+                                lumicraft_core::Domain::Tone,
+                                "highlights",
+                            ),
+                            ParamValue::F32(-0.8),
+                            lumicraft_core::SourceKind::Ordinary,
+                        )
+                        .unwrap();
+                    params
+                },
+            })],
+        )
+        .unwrap();
+    delayed.draft_commit(brush_token).unwrap();
+    let snapshot = delayed.commit().unwrap();
+    let target = dir.join("cancelled-local.png");
+    let task = match delayed
+        .submit_export(ExportSpec {
+            snapshot,
+            format: OutputFormat::Png,
+            target: target.clone(),
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(task) => task,
+        ExportStart::Busy => panic!("导出必须接纳"),
+    };
+    let handle = {
+        let delayed = Arc::clone(&delayed);
+        let id = task.id;
+        std::thread::spawn(move || delayed.cancel_export(id))
+    };
+    std::thread::sleep(StdDuration::from_millis(60));
+    let outcome = delayed.run_export(task.id);
+    let cancel = handle.join().unwrap();
+    assert_eq!(cancel, CancelOutcome::Pending, "截止点之前取消命中");
+    assert!(outcome.is_err(), "取消后导出必须失败");
+    assert!(!target.exists(), "取消不留成片");
+    assert_eq!(delayed.budget_snapshot().export_slot, 0, "导出槽位归还");
+    assert_eq!(delayed.budget_snapshot().ipc_copy, 0, "IPC 租约归还");
 }

@@ -972,8 +972,9 @@ mod tests {
         MAX_UNDO_HISTORY,
     };
     use lumicraft_core::{
-        BandAdjust, ColorMix, CropRect, CurveChannel, DocumentError, Domain, EditDocument, Framing,
-        GradientEnd, HueBand, LocalRegion, ParamKey, ParamValue, SourceKind,
+        BandAdjust, BrushStroke, ColorMix, CropRect, CurveChannel, DocumentError, Domain,
+        EditDocument, Framing, GradientEnd, HueBand, LocalRegion, MAX_STROKE_POINTS, ParamKey,
+        ParamSet, ParamValue, RegionGeometry, SourceKind,
     };
 
     const EXTENT: (u32, u32) = (200, 100);
@@ -1292,6 +1293,102 @@ mod tests {
             l.confirmed().local_regions.first(),
             Some(region) if region.param("exposure.ev") == 2.0
         ));
+    }
+
+    #[test]
+    fn brush_limits_are_enforced_by_the_ledger_not_truncated() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        // 超点数：整批拒绝，一个点都不落地
+        let over = LocalRegion {
+            id: 1,
+            enabled: true,
+            geometry: RegionGeometry::Brush {
+                strokes: vec![BrushStroke {
+                    erase: false,
+                    radius: 4.0,
+                    feather: 0.0,
+                    paths: vec![vec![GradientEnd { x: 0.0, y: 0.0 }; MAX_STROKE_POINTS + 1]],
+                }],
+            },
+            params: ParamSet::new(),
+        };
+        assert!(matches!(
+            l.apply(token, &[EditPatch::LocalRegion(over)]),
+            Err(LedgerError::Document(DocumentError::LocalBrushLimits))
+        ));
+        assert_eq!(region_count(l.candidate()), 0, "超限整次拒绝");
+        // 合法边界：恰好 512 点可接纳
+        let edge = LocalRegion {
+            id: 2,
+            enabled: true,
+            geometry: RegionGeometry::Brush {
+                strokes: vec![BrushStroke {
+                    erase: false,
+                    radius: 4.0,
+                    feather: 0.0,
+                    paths: vec![vec![GradientEnd { x: 0.0, y: 0.0 }; MAX_STROKE_POINTS]],
+                }],
+            },
+            params: ParamSet::new(),
+        };
+        l.apply(token, &[EditPatch::LocalRegion(edge)]).unwrap();
+        assert_eq!(region_count(l.candidate()), 1, "合法边界可接纳");
+    }
+
+    #[test]
+    fn toggling_and_overwriting_the_same_values_produce_no_revision() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[EditPatch::LocalRegion(linear_region(1, 1.0))])
+            .unwrap();
+        l.commit(token).unwrap();
+        let revision = l.revision();
+        // 停用产生一个修订；再启用（回到同内容）不产生新修订
+        let token = l.begin_gesture().unwrap();
+        l.apply(
+            token,
+            &[EditPatch::LocalEnabled {
+                id: 1,
+                enabled: false,
+            }],
+        )
+        .unwrap();
+        l.commit(token).unwrap();
+        assert_eq!(l.revision(), revision + 1);
+        let token = l.begin_gesture().unwrap();
+        l.apply(
+            token,
+            &[EditPatch::LocalEnabled {
+                id: 1,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        l.commit(token).unwrap();
+        assert_eq!(l.revision(), revision + 2);
+        // 同值重复提交：修订与渲染代次都不动
+        let token = l.begin_gesture().unwrap();
+        l.apply(
+            token,
+            &[EditPatch::LocalEnabled {
+                id: 1,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let outcome = l.commit(token).unwrap();
+        assert!(matches!(outcome, CommitOutcome::Unchanged { .. }));
+        assert_eq!(l.revision(), revision + 2, "同值提交不产生修订");
+        // 删除再撤销：整区恢复，含参数
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[EditPatch::LocalRemove { id: 1 }]).unwrap();
+        l.commit(token).unwrap();
+        assert_eq!(region_count(l.confirmed()), 0);
+        l.undo().unwrap();
+        let back = l.confirmed();
+        assert_eq!(region_count(back), 1);
+        assert_eq!(back.local_regions[0].param("exposure.ev"), 1.0);
     }
 
     #[test]

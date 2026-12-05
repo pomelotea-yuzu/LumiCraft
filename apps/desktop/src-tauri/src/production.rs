@@ -2277,4 +2277,130 @@ mod tests {
         .unwrap();
         assert_eq!(to_patch(wide), Err("mix patch axes out of range"));
     }
+    #[test]
+    fn local_patches_map_ids_geometry_and_params() {
+        let region: PatchReq = serde_json::from_value(json!({
+            "kind": "localRegion",
+            "id": 5,
+            "enabled": false,
+            "geometry": { "kind": "radial", "center": { "x": 20.0, "y": 10.0 },
+                          "radius_x": 8.0, "radius_y": 4.0, "feather": 0.5 },
+            "params": { "exposure.ev": 0.75, "tone.highlights": -0.5 }
+        }))
+        .unwrap();
+        match to_patch(region).unwrap() {
+            EditPatch::LocalRegion(region) => {
+                assert_eq!(region.id, 5);
+                assert!(!region.enabled);
+                match region.geometry {
+                    lumicraft_core::RegionGeometry::Radial {
+                        center,
+                        radius_x,
+                        radius_y,
+                        feather,
+                    } => {
+                        assert_eq!((center.x, center.y), (20.0, 10.0));
+                        assert_eq!((radius_x, radius_y, feather), (8.0, 4.0, 0.5));
+                    }
+                    other => panic!("必须是径向几何：{other:?}"),
+                }
+                assert_eq!(region.param("exposure.ev"), 0.75);
+                assert_eq!(region.param("tone.highlights"), -0.5);
+            }
+            other => panic!("必须是选区补丁：{other:?}"),
+        }
+        let stroke: PatchReq = serde_json::from_value(json!({
+            "kind": "localRegion",
+            "id": 6,
+            "geometry": { "kind": "brush", "strokes": [
+                { "erase": false, "radius": 12.0, "feather": 0.5,
+                  "paths": [ [ { "x": -2.0, "y": 3.0 }, { "x": 9.0, "y": 4.0 } ],
+                             [ { "x": 8.0, "y": 1.0 } ] ] }
+            ] }
+        }))
+        .unwrap();
+        match to_patch(stroke).unwrap() {
+            EditPatch::LocalRegion(region) => {
+                assert!(region.enabled, "缺省即启用");
+                let lumicraft_core::RegionGeometry::Brush { strokes } = &region.geometry else {
+                    panic!("必须是画笔几何");
+                };
+                assert_eq!(strokes[0].paths.len(), 2, "断笔必须保留为两条子路径");
+                assert_eq!(
+                    strokes[0].paths[0][0].x, -2.0,
+                    "出界点原样上交，由 core 校验"
+                );
+            }
+            other => panic!("必须是选区补丁：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_scalar_patches_map_to_param_enable_and_remove() {
+        let param: PatchReq = serde_json::from_value(json!({
+            "kind": "localParam", "id": 3, "key": "tone.shadows", "value": 0.5
+        }))
+        .unwrap();
+        assert_eq!(
+            to_patch(param).unwrap(),
+            EditPatch::LocalParam {
+                id: 3,
+                key: "tone.shadows".into(),
+                value: ParamValue::F32(0.5),
+            }
+        );
+        let enable: PatchReq = serde_json::from_value(json!({
+            "kind": "localEnabled", "id": 3, "enabled": true
+        }))
+        .unwrap();
+        assert_eq!(
+            to_patch(enable).unwrap(),
+            EditPatch::LocalEnabled {
+                id: 3,
+                enabled: true
+            }
+        );
+        let remove: PatchReq = serde_json::from_value(json!({
+            "kind": "localRemove", "id": 3
+        }))
+        .unwrap();
+        assert_eq!(to_patch(remove).unwrap(), EditPatch::LocalRemove { id: 3 });
+    }
+
+    #[test]
+    fn local_patches_reject_bad_keys_and_missing_fields() {
+        let bad_key: PatchReq = serde_json::from_value(json!({
+            "kind": "localParam", "id": 3, "key": "color.saturation", "value": 1.0
+        }))
+        .unwrap();
+        // 协议层只查形状；白名单在账本层拒绝（value 仍按 f32 带上）
+        match to_patch(bad_key).unwrap() {
+            EditPatch::LocalParam { key, .. } => assert_eq!(key, "color.saturation"),
+            other => panic!("必须是局部参数补丁：{other:?}"),
+        }
+        let no_id: PatchReq = serde_json::from_value(json!({ "kind": "localRemove" })).unwrap();
+        assert_eq!(to_patch(no_id), Err("localRemove patch needs id"));
+        let no_geometry: PatchReq =
+            serde_json::from_value(json!({ "kind": "localRegion", "id": 1 })).unwrap();
+        assert_eq!(
+            to_patch(no_geometry),
+            Err("localRegion patch needs geometry")
+        );
+        let non_finite = serde_json::from_value::<PatchReq>(json!({
+            "kind": "localParam", "id": 3, "key": "exposure.ev", "value": "NaN"
+        }))
+        .expect_err("非数值 value 必须在解析层被拒");
+        assert!(
+            non_finite.to_string().contains("invalid type"),
+            "非数值 value 必须在解析层被拒: {non_finite}"
+        );
+        let unknown_geometry = serde_json::from_value::<PatchReq>(json!({
+            "kind": "localRegion", "id": 1, "geometry": { "kind": "magic" }
+        }))
+        .expect_err("未知几何必须被拒");
+        assert!(
+            unknown_geometry.to_string().contains("unknown variant"),
+            "未知几何必须被拒: {unknown_geometry}"
+        );
+    }
 }
