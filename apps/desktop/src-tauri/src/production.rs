@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use lumicraft_core::{
     BrushStroke, CropRect, EditDocument, GradientEnd, LocalRegion, ParamSet, ParamValue,
-    PixelRegion, RegionGeometry, RenderTarget, SourceKind, spec_for_str,
+    PixelRegion, RegionGeometry, RenderTarget, RepairSpot, SourceKind, spec_for_str,
 };
 use lumicraft_service::{
     ArchiveNote, CancelOutcome, CommitOutcome, EditPatch, EditorService, ExportSpec, ExportStart,
@@ -82,7 +82,7 @@ impl ProdState {
 }
 
 /// C05 右栏分组（设计 §1 的 1./2./3./4. 四组，顺序即呈现顺序）。
-const PANEL_GROUPS: [(&str, &str, &[&str]); 4] = [
+const PANEL_GROUPS: [(&str, &str, &[&str]); 5] = [
     (
         "1",
         "基础与光调",
@@ -113,6 +113,7 @@ const PANEL_GROUPS: [(&str, &str, &[&str]); 4] = [
         "质感",
         &["detail.texture", "detail.clarity", "detail.dehaze"],
     ),
+    ("5", "画质", &["detail.sharpen", "detail.denoise"]),
 ];
 
 /// 十四项的中文名；`key` 与 [`lumicraft_core::C05_KEYS`] 一一对应。
@@ -132,6 +133,9 @@ const PANEL_LABELS: [(&str, &str); 14] = [
     ("detail.clarity", "清晰度"),
     ("detail.dehaze", "去雾"),
 ];
+
+/// 画质两项的中文名（C08）：独立于基础十四项，不进 `C05_KEYS`。
+const QUALITY_LABELS: [(&str, &str); 2] = [("detail.sharpen", "锐化"), ("detail.denoise", "降噪")];
 
 /// 三个圆盘：横轴、纵轴各两项（设计 §2）。
 struct DiscSpec {
@@ -181,6 +185,7 @@ const PANEL_DISCS: [DiscSpec; 3] = [
 fn label_of(key: &str) -> &'static str {
     PANEL_LABELS
         .iter()
+        .chain(QUALITY_LABELS.iter())
         .find(|(k, _)| *k == key)
         .map_or("", |(_, label)| *label)
 }
@@ -385,6 +390,12 @@ pub struct PatchReq {
     /// `kind = "localRegion"`：局部参数（key → f32），只允许白名单内的 key。
     #[serde(default)]
     pub params: Option<std::collections::BTreeMap<String, f32>>,
+    /// `kind = "repairSpot"`：修补点中心（源网格 S，像素中心口径）。
+    #[serde(default)]
+    pub center: Option<WirePoint>,
+    /// `kind = "repairSpot"`：源像素半径（3…64）。
+    #[serde(default)]
+    pub radius: Option<u32>,
 }
 
 /// 选区几何的线上形态：`kind` 决定读哪些字段。
@@ -688,6 +699,23 @@ fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
         "localRemove" => {
             let id = req.id.ok_or("localRemove patch needs id")?;
             EditPatch::LocalRemove { id }
+        }
+        "repairSpot" => {
+            let id = req.id.ok_or("repairSpot patch needs id")?;
+            let center = req.center.ok_or("repairSpot patch needs center")?;
+            let radius = req.radius.ok_or("repairSpot patch needs radius")?;
+            EditPatch::RepairSpot(RepairSpot {
+                id,
+                center: GradientEnd {
+                    x: center.x,
+                    y: center.y,
+                },
+                radius,
+            })
+        }
+        "repairRemove" => {
+            let id = req.id.ok_or("repairRemove patch needs id")?;
+            EditPatch::RepairRemove { id }
         }
         _ => return Err("unknown_patch_kind"),
     })
@@ -1765,13 +1793,27 @@ mod tests {
                 .iter()
                 .map(|g| g["items"].as_array().expect("items").len())
                 .collect();
-            assert_eq!(counts, vec![4, 4, 3, 3], "{source:?} 分组必须是 4/4/3/3");
+            assert_eq!(
+                counts,
+                vec![4, 4, 3, 3, 2],
+                "{source:?} 分组必须是 4/4/3/3/2"
+            );
             let keys: Vec<String> = groups
                 .iter()
                 .flat_map(|g| g["items"].as_array().unwrap().iter())
                 .map(|item| item["key"].as_str().unwrap().to_string())
                 .collect();
-            assert_eq!(keys, lumicraft_core::C05_KEYS.to_vec(), "顺序即面板顺序");
+            // 基础十四项顺序不变，画质两项独立成组（C08 D1）。
+            assert_eq!(
+                &keys[..lumicraft_core::C05_KEYS.len()],
+                lumicraft_core::C05_KEYS.to_vec(),
+                "基础十四项顺序即面板顺序"
+            );
+            assert_eq!(
+                &keys[lumicraft_core::C05_KEYS.len()..],
+                vec!["detail.sharpen".to_string(), "detail.denoise".to_string()],
+                "画质两项独立成组"
+            );
             for item in groups
                 .iter()
                 .flat_map(|g| g["items"].as_array().unwrap().iter())

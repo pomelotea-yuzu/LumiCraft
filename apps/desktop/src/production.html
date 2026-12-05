@@ -167,6 +167,7 @@
     body[data-levelling="1"] #view-canvas { cursor: crosshair; }
     #stage-wrap[data-tool="crop"] #view-canvas { cursor: crosshair; }
     #stage-wrap[data-tool="gradient"] #view-canvas { cursor: crosshair; }
+    #stage-wrap[data-tool="repair"] #view-canvas { cursor: crosshair; }
 
     /* 空白态：只有打开入口；画布与视图切换不出现，露出画布的中性底色 */
     body[data-blank="1"] #view-canvas,
@@ -435,6 +436,7 @@
       <button id="tool-view" data-tool-tab="view" data-active="1">调整</button>
       <button id="tool-crop" data-tool-tab="crop">裁剪</button>
       <button id="tool-local" data-tool-tab="gradient">局部</button>
+      <button id="tool-repair" data-tool-tab="repair">修补</button>
     </div>
     <div class="tb-group tb-right">
       <button id="compare" data-active="0">看「前」</button>
@@ -550,6 +552,21 @@
             </div>
           </div>
         </fieldset>
+          <div id="repair-controls" class="tool-group" hidden>
+            <legend>修补 · 点</legend>
+            <div class="tool-row">
+              <label>半径
+                <input id="repair-radius" type="range" min="3" max="64" step="1" value="12"
+                       aria-label="半径" />
+                <output id="repair-radius-out">12</output>
+              </label>
+            </div>
+            <p class="tool-hint" id="repair-hint">在画面上点击瑕疵落点；点已有标记可选中并拖动。</p>
+            <div id="repair-list" role="listbox" aria-label="修补点"></div>
+            <div class="tool-row">
+              <button id="repair-delete" disabled>删除选中点</button>
+            </div>
+          </div>
       </div>
     </aside>
   </main>

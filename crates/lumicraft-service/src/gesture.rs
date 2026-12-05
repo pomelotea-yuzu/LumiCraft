@@ -1002,7 +1002,7 @@ mod tests {
     use lumicraft_core::{
         BandAdjust, BrushStroke, ColorMix, CropRect, CurveChannel, DocumentError, Domain,
         EditDocument, Framing, GradientEnd, HueBand, LocalRegion, MAX_STROKE_POINTS, ParamKey,
-        ParamSet, ParamValue, RegionGeometry, SourceKind,
+        ParamSet, ParamValue, RegionGeometry, RepairSpot, SourceKind,
     };
 
     const EXTENT: (u32, u32) = (200, 100);
@@ -1067,11 +1067,101 @@ mod tests {
         ledger.commit(token).unwrap()
     }
 
+    /// 一个合法的修补点（源坐标、像素中心口径）。
+    fn spot(id: u32, x: f32, y: f32, radius: u32) -> RepairSpot {
+        RepairSpot {
+            id,
+            center: GradientEnd { x, y },
+            radius,
+        }
+    }
+
     fn draft_of(ledger: &EditLedger) -> EditDocument {
         ledger
             .draft()
             .cloned()
             .unwrap_or_else(EditDocument::baseline)
+    }
+
+    /// C08 T01/T08：修补点按 ID 新增、替换（不改顺序）与删除；整批原子失败。
+    #[test]
+    fn repair_spots_are_added_replaced_and_removed_by_id() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[EditPatch::RepairSpot(spot(1, 10.5, 20.5, 12))])
+            .unwrap();
+        l.apply(token, &[EditPatch::RepairSpot(spot(2, 40.5, 30.5, 8))])
+            .unwrap();
+        let draft = draft_of(&l);
+        assert_eq!(draft.repair_spots.len(), 2);
+        assert_eq!(draft.repair_spots[0].id, 1);
+        assert_eq!(draft.repair_spots[1].id, 2);
+        assert_eq!(draft.repair_spots[1].radius, 8);
+
+        // 替换按 ID 定位，顺序不变
+        l.apply(token, &[EditPatch::RepairSpot(spot(1, 11.5, 21.5, 20))])
+            .unwrap();
+        let draft = draft_of(&l);
+        assert_eq!(draft.repair_spots.len(), 2);
+        assert_eq!(draft.repair_spots[0].id, 1);
+        assert_eq!(draft.repair_spots[0].radius, 20);
+        assert_eq!(draft.repair_spots[0].center.x, 11.5);
+        assert_eq!(draft.repair_spots[1].id, 2, "替换不得改顺序");
+
+        // 删除后整表为空
+        l.apply(token, &[EditPatch::RepairRemove { id: 1 }])
+            .unwrap();
+        l.apply(token, &[EditPatch::RepairRemove { id: 2 }])
+            .unwrap();
+        assert_eq!(draft_of(&l).repair_spots.len(), 0);
+    }
+
+    /// C08 T01：越界、非法半径与超限补丁整批失败，不留下部分写入。
+    #[test]
+    fn invalid_repair_spots_leave_no_partial_write() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[EditPatch::RepairSpot(spot(1, 10.5, 20.5, 12))])
+            .unwrap();
+
+        // 中心落在源图外
+        assert_eq!(
+            l.apply(token, &[EditPatch::RepairSpot(spot(2, 0.0, 20.5, 12))]),
+            Err(LedgerError::Document(DocumentError::RepairOutOfBounds))
+        );
+        // 半径超范围
+        assert_eq!(
+            l.apply(token, &[EditPatch::RepairSpot(spot(2, 10.5, 20.5, 2))]),
+            Err(LedgerError::Document(DocumentError::RepairRadius))
+        );
+        // 同批里一个非法点：整批不落
+        assert!(
+            l.apply(
+                token,
+                &[
+                    EditPatch::RepairSpot(spot(3, 30.5, 30.5, 12)),
+                    EditPatch::RepairSpot(spot(4, 999.0, 30.5, 12)),
+                ],
+            )
+            .is_err()
+        );
+        let draft = draft_of(&l);
+        assert_eq!(draft.repair_spots.len(), 1, "非法批次不得留下部分写入");
+        assert_eq!(draft.repair_spots[0].id, 1);
+    }
+
+    /// C08 T01：删除不存在的点被拒，不动已有修补。
+    #[test]
+    fn removing_an_unknown_spot_is_refused() {
+        let mut l = ledger();
+        let token = l.begin_gesture().unwrap();
+        l.apply(token, &[EditPatch::RepairSpot(spot(1, 10.5, 20.5, 12))])
+            .unwrap();
+        assert_eq!(
+            l.apply(token, &[EditPatch::RepairRemove { id: 7 }]),
+            Err(LedgerError::Document(DocumentError::RepairSpotMissing))
+        );
+        assert_eq!(draft_of(&l).repair_spots.len(), 1);
     }
 
     #[test]

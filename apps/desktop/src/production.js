@@ -35,6 +35,18 @@ import {
   withRegionParam,
   regionPointCount,
 } from "./local_tools.js";
+import {
+  DEFAULT_REPAIR_RADIUS,
+  allocateSpotId,
+  clampRadius,
+  hitSpot,
+  insideSourcePixel,
+  repairSpots,
+  spotCenter,
+  spotLabel,
+  spotPatch,
+  spotRemovePatch,
+} from "./repair_tool.js";
 import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
@@ -78,6 +90,12 @@ const brushSizeOut = document.getElementById("brush-size-out");
 const brushFeatherEl = document.getElementById("brush-feather");
 const brushFeatherOut = document.getElementById("brush-feather-out");
 const brushEraseEl = document.getElementById("brush-erase");
+const repairControlsEl = document.getElementById("repair-controls");
+const repairRadiusEl = document.getElementById("repair-radius");
+const repairRadiusOut = document.getElementById("repair-radius-out");
+const repairDeleteBtn = document.getElementById("repair-delete");
+const repairListEl = document.getElementById("repair-list");
+const repairHintEl = document.getElementById("repair-hint");
 const regionToggleBtn = document.getElementById("region-toggle");
 const regionDeleteBtn = document.getElementById("region-delete");
 const regionResetBtn = document.getElementById("region-reset");
@@ -139,7 +157,7 @@ applyTheme(storedTheme() ?? "light");
 /** 没接会话前不可用的控件：空白态整批禁用，只留「打开照片…」（UI01-01）。 */
 const photoControls = [
   "compare", "undo", "redo", "export-open",
-  "tool-view", "tool-crop", "tool-local", "view-fit", "view-100",
+  "tool-view", "tool-crop", "tool-local", "tool-repair", "view-fit", "view-100",
 ].map((id) => document.getElementById(id));
 
 /** 空白态与照片态的唯一开关；打开成功与否不改变当前照片身份。 */
@@ -170,7 +188,7 @@ const state = {
   sourceDir: null,
   sourceLabel: null,
   size: { width: 0, height: 0 },
-  doc: { global: {}, crop: null, local_regions: [] },
+  doc: { global: {}, crop: null, local_regions: [], repair_spots: [] },
   draft: null,
   gesture: null,
   gesturePending: null,
@@ -211,6 +229,8 @@ const state = {
   selectedRegionId: null,
   nextRegionId: 1,
   brush: { radius: 40, feather: 0.5, erase: false },
+  repair: { radius: DEFAULT_REPAIR_RADIUS, selectedId: null },
+  nextSpotId: 1,
   localDrag: null,
   editContext: 0,
   taskId: null,
@@ -292,6 +312,7 @@ function syncControlsFrom(doc) {
   applyEditLock(doc);
   syncCropBar(doc);
   syncLocalPanel(doc);
+  syncRepairPanel(doc);
 }
 
 /** 文档里的构图角是 snake_case（存档形态），线上补丁是 camelCase：只在边界换算一次。 */
@@ -322,6 +343,7 @@ async function setTool(tool) {
   toolPane.hidden = !inTool;
   cropControlsEl.hidden = tool !== "crop";
   localControlsEl.hidden = tool !== "gradient";
+  repairControlsEl.hidden = tool !== "repair";
   // 裁剪工具契约是整图 G 视图：适窗/100% 与它冲突，禁用而不是点了没反应
   for (const btn of document.querySelectorAll("[data-view-tab]")) {
     btn.disabled = tool === "crop";
@@ -537,6 +559,94 @@ function syncLocalPanel(doc) {
   }
   syncSliderVisuals();
 }
+
+// ---- C08 修补工具：标记、选中、半径与删除；几何一律存 S 坐标 ----
+
+/** 当前选中的修补点（没有则 `null`）。 */
+function selectedSpot(doc) {
+  const spots = repairSpots(doc ?? current());
+  return spots.find((spot) => spot.id === state.repair.selectedId) ?? null;
+}
+
+/** 选中一个修补点；只改界面状态，不产生修订。 */
+function selectSpot(id) {
+  state.repair.selectedId = id;
+  syncRepairPanel(current());
+  drawOverlay();
+}
+
+/**
+ * 修补工具的面板同步：列表、选中、半径与删除。
+ *
+ * 半径一处两用：选中点时改该点，未选中时只改**下一个**点的默认值。
+ */
+function syncRepairPanel(doc) {
+  const target = doc ?? current();
+  const spots = repairSpots(target);
+  if (!spots.some((spot) => spot.id === state.repair.selectedId)) {
+    state.repair.selectedId = spots.length ? spots[0].id : null;
+  }
+  repairListEl.replaceChildren(
+    ...spots.map((spot, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = spotLabel(spot, index);
+      button.dataset.active = spot.id === state.repair.selectedId ? "1" : "0";
+      button.addEventListener("click", () => selectSpot(spot.id));
+      return button;
+    }),
+  );
+  const spot = selectedSpot(target);
+  const locked = state.compare || state.serviceFrozen;
+  const radius = spot ? clampRadius(spot.radius) : state.repair.radius;
+  if (document.activeElement !== repairRadiusEl) {
+    repairRadiusEl.value = String(radius);
+  }
+  repairRadiusOut.textContent = String(radius);
+  repairRadiusEl.disabled = locked;
+  repairDeleteBtn.disabled = locked || !spot;
+  repairHintEl.textContent = spot
+    ? `已选 #${spot.id}：拖动标记可移点，右侧改半径，删除按钮移除该点。`
+    : "在画面上点击瑕疵落点；点已有标记可选中并拖动。";
+}
+
+/** 半径改动：选中点改该点，否则改下一个点的默认值。 */
+async function applyRepairRadius(value) {
+  const radius = clampRadius(value);
+  state.repair.radius = radius;
+  const spot = selectedSpot();
+  if (!spot) {
+    syncRepairPanel(current());
+    return;
+  }
+  await applyPatches([spotPatch({ ...spot, radius })], { commit: true });
+}
+
+/** 删除选中的修补点。 */
+async function deleteSelectedSpot() {
+  const spot = selectedSpot();
+  if (!spot) return;
+  await applyPatches([spotRemovePatch(spot.id)], { commit: true });
+  state.repair.selectedId = null;
+}
+
+repairRadiusEl.addEventListener("input", () => {
+  repairRadiusOut.textContent = String(clampRadius(Number(repairRadiusEl.value)));
+});
+repairRadiusEl.addEventListener("change", async () => {
+  try {
+    await applyRepairRadius(Number(repairRadiusEl.value));
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+repairDeleteBtn.addEventListener("click", async () => {
+  try {
+    await deleteSelectedSpot();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
 
 let localParamControls = null;
 
@@ -1141,6 +1251,32 @@ function drawOverlay() {
     octx.setLineDash([]);
   }
   if (state.tool === "gradient") drawRegionOverlay(doc);
+  if (state.tool === "repair") drawRepairOverlay(doc);
+}
+
+/** 只在修补工具下画修补标记：足迹圈与选中点高亮。标记不进成片，也不进导出。 */
+function drawRepairOverlay(doc) {
+  const m = state.mapping;
+  if (!m || state.compare) return;
+  const spots = repairSpots(doc);
+  if (!spots.length) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  for (const spot of spots) {
+    const center = composedToDevice(m, overlayPoint(spot.center));
+    const selected = spot.id === state.repair.selectedId;
+    const radius = Math.max(3, (spot.radius ?? 0) * scale);
+    octx.lineWidth = selected ? 2.5 : 1.5;
+    octx.strokeStyle = selected ? "#f2c14e" : "rgba(78,168,242,0.85)";
+    octx.beginPath();
+    octx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+    octx.stroke();
+    if (selected) {
+      octx.fillStyle = "#f2c14e";
+      octx.beginPath();
+      octx.arc(center.x, center.y, 3, 0, Math.PI * 2);
+      octx.fill();
+    }
+  }
 }
 
 /** 只画**当前选中**的局部选区：定位靠它，成片与导出都不含这些标记。 */
@@ -1358,6 +1494,52 @@ function lastPathPoint(paths) {
   return path?.at(-1) ?? null;
 }
 
+/** 屏幕点击余量折算成源像素：14 设备像素，与局部手柄同一容差。 */
+function repairHitTolerance() {
+  const m = state.mapping;
+  const scale = (m?.scale || 1) * (m?.backing || 1);
+  return scale > 0 ? 14 / scale : 0;
+}
+
+/** 修补工具的按下：命中标记则选中（拖动才产生修订），否则在有效像素上新增。 */
+function repairDown(event) {
+  const point = pointerSource(event);
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    status("修补换算失败：画面映射未就绪");
+    return null;
+  }
+  const spots = repairSpots(current());
+  const hit = hitSpot(spots, point, repairHitTolerance());
+  if (hit) {
+    state.repair.selectedId = hit.id;
+    syncRepairPanel(current());
+    drawOverlay();
+    return { mode: "repairMove", id: hit.id, sent: false };
+  }
+  if (!insideSourcePixel(point, state.size)) {
+    status("修补落点要落在图像内的像素上");
+    return null;
+  }
+  const id = allocateSpotId(spots, state.nextSpotId);
+  state.nextSpotId = id;
+  const spot = { id, center: spotCenter(point), radius: clampRadius(state.repair.radius) };
+  state.repair.selectedId = id;
+  return { mode: "repairNew", spot, sent: false };
+}
+
+/** 拖动已有标记：只改中心，半径不动。 */
+async function repairMove(event, drag) {
+  const raw = pointerSource(event);
+  if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y)) return;
+  const point = clampSourcePoint(raw, state.size);
+  const spot = repairSpots(current()).find((item) => item.id === drag.id);
+  if (!spot) return;
+  const center = spotCenter(point);
+  if (center.x === spot.center.x && center.y === spot.center.y) return;
+  drag.sent = true;
+  await applyPatches([spotPatch({ ...spot, center })]);
+}
+
 async function localMove(event, drag) {
   const raw = pointerSource(event);
   if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y)) {
@@ -1483,6 +1665,17 @@ canvas.addEventListener("pointerdown", async (event) => {
         drag.sent = true;
         await applyPatches([brushPatch(drag)]);
       }
+    } else if (state.tool === "repair") {
+      canvas.setPointerCapture(event.pointerId);
+      const drag = repairDown(event);
+      if (!drag) return;
+      state.pendingPointer = drag;
+      if (drag.mode === "repairNew") {
+        // 点按即成点：先发候选，松手时确认一次修订
+        await ensureGesture();
+        drag.sent = true;
+        await applyPatches([spotPatch(drag.spot)]);
+      }
     }
   } catch (error) {
     fail(error?.message || String(error));
@@ -1511,6 +1704,8 @@ canvas.addEventListener("pointermove", async (event) => {
       const rect = cropWithAspect(drag.start, drag.end, grid, ratio, 8);
       if (!rect) return;
       await applyPatches([{ kind: "crop", ...rect }]);
+    } else if (drag.mode === "repairMove") {
+      await repairMove(event, drag);
     } else if (drag.mode) {
       await localMove(event, drag);
     }
@@ -2198,9 +2393,10 @@ async function openPath(path) {
       document.getElementById("panel-tool").hidden = true;
       cropControlsEl.hidden = true;
       localControlsEl.hidden = true;
+      repairControlsEl.hidden = true;
       exitLevelMode();
     }
-    state.doc = info.document ?? { global: {}, crop: null, local_regions: [] };
+    state.doc = info.document ?? { global: {}, crop: null, local_regions: [], repair_spots: [] };
     state.selectedRegionId = null;
     state.nextRegionId = allocateRegionId(localRegions(state.doc), 0);
     state.localDrag = null;
