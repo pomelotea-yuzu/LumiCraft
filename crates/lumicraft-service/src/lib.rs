@@ -16,6 +16,7 @@ pub mod faults;
 pub mod frame;
 pub mod gesture;
 pub mod patch;
+pub mod preset;
 pub mod preview;
 pub mod save;
 pub mod sync;
@@ -72,6 +73,7 @@ pub use gesture::{
 };
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
 pub use patch::{AdjustmentPatch, ApplyOutcome, PATCH_FORMAT_VERSION, PatchError, PatchValue};
+pub use preset::PresetThumb;
 pub use preview::{
     Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame, PreviewTask,
     ViewportSignature,
@@ -255,6 +257,18 @@ pub struct EditorService {
     sync_seq: AtomicU64,
     /// 试用令牌只增不复用。
     trial_seq: AtomicU64,
+    /// UI02 参考小图的在途 IPC 租约：前端明确归还才释放。
+    preset_thumbs: Mutex<std::collections::HashMap<u64, BudgetLease>>,
+    preset_thumb_seq: AtomicU64,
+    /// 仅调试构建开放：让屏障测试停在「开始已校验、尚未安装候选」之间。
+    #[cfg(debug_assertions)]
+    trial_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    #[cfg(debug_assertions)]
+    trial_resume_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    #[cfg(debug_assertions)]
+    trial_apply_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    #[cfg(debug_assertions)]
+    trial_apply_resume_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
 }
 
 impl EditorService {
@@ -287,6 +301,16 @@ impl EditorService {
             last_sync: Mutex::new(None),
             sync_seq: AtomicU64::new(1),
             trial_seq: AtomicU64::new(1),
+            preset_thumbs: Mutex::new(std::collections::HashMap::new()),
+            preset_thumb_seq: AtomicU64::new(1),
+            #[cfg(debug_assertions)]
+            trial_barrier: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            trial_resume_barrier: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            trial_apply_barrier: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            trial_apply_resume_barrier: Mutex::new(None),
         }
     }
 
@@ -1133,6 +1157,77 @@ impl EditorService {
         Ok(archive.load_preset(id)?)
     }
 
+    /// 参考小图：只按预设补丁与内容指纹出图，不读当前照片。
+    /// 返回的载荷受 `IpcCopy` 租约保护，直到前端显式归还。
+    ///
+    /// # Errors
+    ///
+    /// 条目不存在、指纹不符、补丁不能作用于普通参考图或预算不足。
+    pub fn preset_thumbnail(&self, id: &str, patch_id: &str) -> Result<PresetThumb, ServiceError> {
+        let record = self.load_preset(id)?;
+        let fingerprint = preset::patch_fingerprint(&record.patch);
+        if fingerprint != patch_id {
+            return Err(ServiceError::Stale("preset.patch"));
+        }
+        let (png, lease) = preset::render_reference_thumbnail(&record.patch, &self.budget)?;
+        let token = self.preset_thumb_seq.fetch_add(1, Ordering::SeqCst);
+        lock(&self.preset_thumbs)?.insert(token, lease);
+        Ok(PresetThumb {
+            token,
+            patch_id: fingerprint,
+            png_base64: preset::base64(&png),
+            bytes: png.len(),
+        })
+    }
+
+    /// 前端已收取／丢弃载荷后归还 IPC 租约；重复归还返回 `false`。
+    pub fn release_preset_thumbnail(&self, token: u64) -> bool {
+        match self.preset_thumbs.lock() {
+            Ok(mut map) => map.remove(&token).is_some(),
+            Err(_) => false,
+        }
+    }
+
+    /// 在途小图载荷数；压力测试用它确认关闭／重开不增加工作位。
+    #[must_use]
+    pub fn preset_thumbnail_outstanding(&self) -> usize {
+        self.preset_thumbs.lock().map_or(0, |map| map.len())
+    }
+
+    /// 仅调试构建开放屏障，供 UI02 竞态测试停在「已校验、未安装」之间。
+    #[cfg(debug_assertions)]
+    pub fn set_trial_barrier(&self, barrier: Option<std::sync::Arc<std::sync::Barrier>>) {
+        if let Ok(mut slot) = self.trial_barrier.lock() {
+            *slot = barrier;
+        }
+    }
+
+    /// 仅调试构建开放：让应用停在令牌消费之前，与取消／换图交错。
+    #[cfg(debug_assertions)]
+    pub fn set_trial_apply_barrier(&self, barrier: Option<std::sync::Arc<std::sync::Barrier>>) {
+        if let Ok(mut slot) = self.trial_apply_barrier.lock() {
+            *slot = barrier;
+        }
+    }
+
+    /// 在「已校验、未安装」处再停一次，等测试完成取消后再放行。
+    #[cfg(debug_assertions)]
+    pub fn set_trial_resume_barrier(&self, barrier: Option<std::sync::Arc<std::sync::Barrier>>) {
+        if let Ok(mut slot) = self.trial_resume_barrier.lock() {
+            *slot = barrier;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_trial_apply_resume_barrier(
+        &self,
+        barrier: Option<std::sync::Arc<std::sync::Barrier>>,
+    ) {
+        if let Ok(mut slot) = self.trial_apply_resume_barrier.lock() {
+            *slot = barrier;
+        }
+    }
+
     /// 5.1：把草稿固定成快照。导出只接受这里交出去的值。
     ///
     /// # Errors
@@ -1219,7 +1314,18 @@ impl EditorService {
         let document = ledger.confirmed().clone();
         let versions = snapshot.versions.clone();
         drop(state);
-        self.queue.enqueue(&binding, revision, &document, &versions);
+        self.enqueue_save_ticket(&binding, revision, &document, &versions);
+    }
+
+    /// 用已冻结的票据入队：应用预设后不再从当前会话重取绑定／文档／修订。
+    fn enqueue_save_ticket(
+        &self,
+        binding: &SourceBinding,
+        revision: u64,
+        document: &EditDocument,
+        versions: &ImageVersions,
+    ) {
+        self.queue.enqueue(binding, revision, document, versions);
     }
 
     /// 发布新视图：核对会话、几何与单调意图号，**只在这里推进视图代次**。

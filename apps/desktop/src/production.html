@@ -468,6 +468,57 @@
     .preset-row[data-usable="0"] { color: var(--muted); }
     #preset-trial-bar { display: flex; align-items: center; gap: 6px; font-size: 12px; }
     #preset-trial-bar span { flex: 1; }
+    /* ---- UI02：同一右栏切「调整／风格」，全览只借用当前工作区 ---- */
+    #panel-mode-tabs { display: flex; gap: 4px; padding: 2px 0 6px; }
+    #panel-mode-tabs button { flex: 1; height: 26px; font-size: 12px; }
+    #panel-mode-tabs button[data-active="1"] {
+      background: var(--accent-soft); color: var(--accent); font-weight: 500;
+    }
+    #panel-style { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
+    #style-browse-open { width: 100%; }
+    #style-empty { color: var(--muted); font-size: 12px; line-height: 1.5; }
+    #stage-main { flex: 1; min-height: 0; display: flex; flex-direction: row; }
+    #style-browser {
+      width: 344px; flex: none; display: flex; flex-direction: column; min-height: 0;
+      background: var(--surface); border-left: 1px solid var(--line);
+    }
+    #style-browser[hidden] { display: none; }
+    .style-head { padding: 10px 12px 6px; display: flex; flex-direction: column; gap: 6px; }
+    .style-head strong { font-size: 13px; font-weight: 500; }
+    .style-head label { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+    .style-head input { flex: 1; min-width: 0; height: 26px; box-sizing: border-box; }
+    #style-categories { display: flex; flex-wrap: wrap; gap: 4px; }
+    #style-categories button { height: 22px; padding: 0 8px; font-size: 11px; }
+    #style-categories button[data-active="1"] {
+      background: var(--accent-soft); color: var(--accent);
+    }
+    #style-grid {
+      flex: 1; min-height: 0; overflow-y: auto; padding: 0 12px 8px;
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+      align-content: start;
+    }
+    .style-card {
+      display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 6px;
+      border: 1px solid var(--line); border-radius: 6px; background: var(--raised);
+      color: var(--text); text-align: left; font-size: 12px;
+    }
+    .style-card[data-active="1"] { border-color: var(--accent); }
+    .style-card[data-usable="0"] { color: var(--muted); cursor: default; }
+    .style-card img {
+      width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 4px;
+      background: var(--inset);
+    }
+    .style-card .style-fallback {
+      display: flex; align-items: center; justify-content: center; aspect-ratio: 1;
+      border-radius: 4px; background: var(--inset); color: var(--muted); font-size: 11px;
+    }
+    .style-card span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #style-actions {
+      flex: none; padding: 8px 12px; border-top: 1px solid var(--line);
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    }
+    #style-actions #style-hint { flex: 1 1 100%; font-size: 11px; color: var(--muted); }
+    #style-actions button { height: 26px; }
     #export-start {
       background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 500;
     }
@@ -481,6 +532,10 @@
       .tb-sep { display: none; }
       #panel { width: 280px; padding: 4px 10px 14px; }
       #statusbar { gap: 8px; padding: 0 8px; }
+      body[data-style-browse="1"] #stage-main { flex-direction: column; }
+      body[data-style-browse="1"] #style-browser {
+        width: auto; height: 44%; border-left: 0; border-top: 1px solid var(--line);
+      }
     }
   </style>
 </head>
@@ -510,6 +565,7 @@
   </header>
   <main>
     <section id="stage-wrap" data-tool="view">
+      <div id="stage-main">
       <div id="stage">
         <canvas id="view-canvas"></canvas>
         <canvas id="overlay"></canvas>
@@ -526,6 +582,24 @@
           <button id="view-fit" data-view-tab="fit" data-active="1">适窗</button>
           <button id="view-100" data-view-tab="full100">100%</button>
         </div>
+      </div>
+      <!-- UI02：全览只临时借用当前画布旁的宽度，不新增常驻栏 -->
+      <section id="style-browser" aria-label="风格浏览" hidden>
+        <div class="style-head">
+          <strong>风格 · 浏览全部</strong>
+          <label>搜索 <input id="style-search" type="search" placeholder="按名称查找" aria-label="按名称搜索预设" /></label>
+          <div id="style-categories" role="group" aria-label="按调整类别筛选"></div>
+        </div>
+        <div id="style-grid" role="list" aria-label="风格列表"></div>
+        <div id="style-actions">
+          <span id="style-hint">小图是按预设补丁生成的示意；实际效果请在当前照片上试用。</span>
+          <button id="style-trial-all">试全部</button>
+          <button id="style-trial-switch">换项</button>
+          <button id="style-trial-cancel">取消</button>
+          <button id="style-apply">应用</button>
+          <button id="style-back">返回调整</button>
+        </div>
+      </section>
       </div>
       <!-- C09 组图工作区：照片条与网格共用同一组卡片状态 -->
       <div id="workspace-bar" hidden>
@@ -548,31 +622,36 @@
     </section>
     <aside id="panel" aria-label="调整" hidden>
       <div id="panel-home">
-        <div id="adjust-slot"></div>
-        <details class="fold" id="curve-fold">
-          <summary>曲线</summary>
-          <div id="curve-slot"></div>
-        </details>
-        <details class="fold" id="mix-fold">
-          <summary>颜色混合</summary>
-          <div id="mix-slot"></div>
-        </details>
-        <details class="fold" id="preset-fold">
-          <summary>风格 · 我的预设</summary>
-          <div id="preset-slot">
-            <input id="c10-name" placeholder="预设名称（1–64 字）" aria-label="预设名称" />
-            <div class="dlg-actions">
-              <button id="preset-save">按项命名保存…</button>
-            </div>
-            <div id="preset-list"></div>
-            <div id="preset-trial-bar" hidden>
-              <span id="preset-trial-name">试用中</span>
-              <button id="preset-trial-switch">换项</button>
-              <button id="preset-trial-cancel">取消</button>
-              <button id="preset-apply">应用</button>
-            </div>
+        <div id="panel-mode-tabs" role="tablist" aria-label="右栏模式">
+          <button id="panel-mode-adjust" data-active="1">调整</button>
+          <button id="panel-mode-style">风格</button>
+        </div>
+        <div id="panel-adjust">
+          <div id="adjust-slot"></div>
+          <details class="fold" id="curve-fold">
+            <summary>曲线</summary>
+            <div id="curve-slot"></div>
+          </details>
+          <details class="fold" id="mix-fold">
+            <summary>颜色混合</summary>
+            <div id="mix-slot"></div>
+          </details>
+        </div>
+        <div id="panel-style" hidden>
+          <input id="c10-name" placeholder="预设名称（1–64 字）" aria-label="预设名称" />
+          <div class="dlg-actions">
+            <button id="preset-save">按项命名保存…</button>
           </div>
-        </details>
+          <p id="style-empty" hidden>还没有本机预设。保存一条后即可在这里试用。</p>
+          <div id="preset-list"></div>
+          <button id="style-browse-open" hidden>浏览全部</button>
+          <div id="preset-trial-bar" hidden>
+            <span id="preset-trial-name">试用中</span>
+            <button id="preset-trial-switch">换项</button>
+            <button id="preset-trial-cancel">取消</button>
+            <button id="preset-apply">应用</button>
+          </div>
+        </div>
       </div>
       <div id="panel-tool" hidden>
         <button id="tool-back">← 返回调整</button>

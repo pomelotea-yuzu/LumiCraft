@@ -4,10 +4,13 @@
 
 ## 活动提案
 
+- [C11 · 单张与批量导出](2026-12-05-deliver-export-workflow/proposal.md)：统一当前／所选／整组的导出面板、冻结快照、安全串行发布与失败项重试。独立复审通过，待实施授权。
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 
 ## 已归档与替代记录
+
+- [deliver-style-browser](archive/2026-12-05-deliver-style-browser/HANDOFF.md)（已归档，2026-12-05）：桌面 UI 副线 · UI02 风格面板与扩展浏览。右栏模式切换、真实预设快捷与超 6 项全览、按名称／C05 分组找选、共享成像的参考小图有界队列；快捷与全览共用 C10 试用，意图前置与无 token 取消、服务候选二次复核、应用票据冻结由服务屏障测试覆盖。门禁全绿，Release 真 GUI 20/20；960×640 窄窗视觉与键盘焦点为 `untested`，不因归档改判。增量规范并入 [style-browser](../specs/style-browser/spec.md)。
 
 - [deliver-selective-sync-and-presets](archive/2026-12-05-deliver-selective-sync-and-presets/HANDOFF.md)（已归档，2026-12-05）：M2 · C10 按项同步与自定义预设。共享 C05 补丁契约、预设表 v1→v2 事务迁移、组图接纳门与逐图精确修订落档、试用意图号与令牌消费；真 GUI 同步范围与对话框通过，预设 GUI 链路经交付方人工实机走通；写屏障并发窗口仍为 `untested`。增量规范并入 [sync-and-presets](../specs/sync-and-presets/spec.md)。
 

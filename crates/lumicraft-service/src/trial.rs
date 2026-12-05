@@ -110,6 +110,7 @@ impl EditorService {
     ) -> Result<TrialAck, ServiceError> {
         let preset = self.load_preset(preset_id)?;
         let projected = project(&preset, keys)?;
+        // 第一临界区：只读校验并在确认基线上算出候选，不写任何试用状态。
         let (document, activation_id, edit_context_value, revision) = {
             let state = lock(&self.state)?;
             if activation.is_some_and(|value| value != state.activation_id) {
@@ -136,10 +137,38 @@ impl EditorService {
             let activation_id = state.activation_id;
             (outcome.document, activation_id, context, ledger.revision())
         };
+        // 调试构建可在此停住，让「旧开始已校验、尚未安装」与取消／换图交错。
+        #[cfg(debug_assertions)]
+        if let Some(barrier) = self.trial_barrier.lock().ok().and_then(|slot| slot.clone()) {
+            barrier.wait();
+        }
+        #[cfg(debug_assertions)]
+        if let Some(resume) = self
+            .trial_resume_barrier
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            resume.wait();
+        }
+        // 第二临界区：安装前复核同一组身份与水位，不用先前通过的校验接纳。
         let token = self.trial_seq.fetch_add(1, Ordering::SeqCst);
         let generation = {
             let mut state = lock(&self.state)?;
+            if activation.is_some_and(|value| value != state.activation_id)
+                || state.activation_id != activation_id
+            {
+                return Err(ServiceError::Stale("activation"));
+            }
+            let high = state.trial_intent_high;
             let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let context = ledger.edit_context();
+            if ledger.is_frozen() || context != edit_context_value {
+                return Err(ServiceError::Stale("edit_context"));
+            }
+            if ledger.revision() != revision || intent <= high {
+                return Err(ServiceError::Stale("trial.intent"));
+            }
             let generation = ledger.bump_render_generation();
             state.trial_intent_high = intent;
             state.trial = Some(TrialState {
@@ -227,7 +256,25 @@ impl EditorService {
         edit_context: Option<u64>,
         base_revision: Option<u64>,
     ) -> Result<CommitOutcome, ServiceError> {
-        let outcome = {
+        #[cfg(debug_assertions)]
+        if let Some(barrier) = self
+            .trial_apply_barrier
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            barrier.wait();
+        }
+        #[cfg(debug_assertions)]
+        if let Some(resume) = self
+            .trial_apply_resume_barrier
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            resume.wait();
+        }
+        let (outcome, ticket) = {
             let mut state = lock(&self.state)?;
             if activation.is_some_and(|value| value != state.activation_id) {
                 return Err(ServiceError::Stale("activation"));
@@ -242,6 +289,14 @@ impl EditorService {
                 }
                 trial.patch.clone()
             };
+            // 票据在消费令牌的同一临界区冻结：后续发布与保存只用这份绑定与文档。
+            let source = state
+                .session
+                .as_ref()
+                .ok_or(ServiceError::NoSession)?
+                .source
+                .clone();
+            let binding = state.binding.clone().ok_or(ServiceError::NoSession)?;
             let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
             let context = ledger.edit_context();
             if ledger.is_frozen() || edit_context.is_some_and(|value| value != context) {
@@ -257,16 +312,23 @@ impl EditorService {
             let _ = ledger.apply_implicit(&patches)?;
             let outcome = ledger.commit_current()?;
             let revision = ledger.revision();
-            let confirmed = ledger.confirmed().global.clone();
-            state.draft = confirmed;
+            let document = ledger.confirmed().clone();
+            let snapshot = lumicraft_io::snapshot_with_document(&source, &document, revision);
+            snapshot.validate_params()?;
+            state.committed = Some(snapshot.clone());
+            state.draft = document.global.clone();
             state.revision = revision;
             // 令牌一次性消费：重复应用与迟到应用都拿不到候选。
             state.trial = None;
-            outcome
+            (
+                outcome,
+                (binding, revision, document, snapshot.versions.clone()),
+            )
         };
         self.sync_preview_generations();
         if matches!(outcome, CommitOutcome::Committed { .. }) {
-            self.publish_committed()?;
+            let (binding, revision, document, versions) = ticket;
+            self.enqueue_save_ticket(&binding, revision, &document, &versions);
         }
         Ok(outcome)
     }

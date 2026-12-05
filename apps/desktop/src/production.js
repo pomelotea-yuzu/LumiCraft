@@ -69,6 +69,20 @@ import {
   usablePresets,
 } from "./c10_ui.js";
 import {
+  ALL_CATEGORY,
+  applyMessage,
+  ackMatches,
+  createThumbScheduler,
+  filterPresets,
+  needsBrowse,
+  presetCategories,
+  quickPresets,
+  selectionForTrial,
+  THUMB_MAX_EDGE,
+  THUMB_MAX_PAYLOAD,
+  usableCount,
+} from "./style_browser.js";
+import {
   clampOutputRegion,
   composePatches,
   cropWithAspect,
@@ -157,6 +171,17 @@ const c10DialogEl = document.getElementById("c10-dialog");
 const c10TitleEl = document.getElementById("c10-title");
 const c10NoteEl = document.getElementById("c10-note");
 const c10ItemsEl = document.getElementById("c10-items");
+const styleAdjustBtn = document.getElementById("panel-mode-adjust");
+const styleModeBtn = document.getElementById("panel-mode-style");
+const stylePaneEl = document.getElementById("panel-style");
+const adjustPaneEl = document.getElementById("panel-adjust");
+const styleEmptyEl = document.getElementById("style-empty");
+const styleBrowseBtn = document.getElementById("style-browse-open");
+const styleBrowserEl = document.getElementById("style-browser");
+const styleSearchEl = document.getElementById("style-search");
+const styleCategoriesEl = document.getElementById("style-categories");
+const styleGridEl = document.getElementById("style-grid");
+const styleTrialNameEl = document.getElementById("style-hint");
 
 // ---- 外观：亮／暗两套配色只换一组 CSS 变量；选择记在本机，不进编辑存档 ----
 const THEME_KEY = "lumicraft.theme";
@@ -198,7 +223,7 @@ function setBlank(on) {
   blankEl.hidden = !on;
   document.body.dataset.blank = on ? "1" : "0";
   for (const el of photoControls) el.disabled = on;
-  for (const id of ["open-group", "open-folder", "grid-open", "selected-clear", "sync-open", "preset-save", "preset-apply"]) {
+  for (const id of ["open-group", "open-folder", "grid-open", "selected-clear", "sync-open", "preset-save", "preset-apply", "style-browse-open", "style-trial-all", "style-apply"]) {
     const el = document.getElementById(id);
     if (el) el.disabled = on;
   }
@@ -292,6 +317,15 @@ const state = {
   trialToken: 0,
   trialPresetId: null,
   trialKeys: [],
+  trialAllKeys: [],
+  trialPresetName: "",
+  trialReqId: 0,
+  trialPending: false,
+  // UI02：右栏模式、全览代次与选中身份；全览只借用当前工作区。
+  panelMode: "adjust",
+  presetEntries: [],
+  styleBrowse: { open: false, generation: 0, query: "", category: ALL_CATEGORY, selectedId: null, restore: null },
+  styleObserver: null,
   syncJobId: null,
   syncPoll: null,
 };
@@ -383,6 +417,7 @@ function framingOf(doc) {
     切换是新的编辑上下文：先作废在途手势与迟到回执，再让服务推进上下文（C07 D4）。 */
 async function setTool(tool) {
   if (state.tool === tool) return;
+  if (state.styleBrowse.open) await closeStyleBrowser();
   await invalidateContext();
   state.tool = tool;
   exitLevelMode();
@@ -535,6 +570,8 @@ function regionPatch(region) {
 /** 选区变化＝新编辑上下文：作废在途手势与迟到回执，再让服务推进上下文。 */
 async function invalidateContext() {
   if (!state.sourceId) return;
+  // UI02：上下文推进前先按原身份取消试用；无 token 也发更高意图的取消。
+  await notifyTrialInvalidated();
   state.localDrag = null;
   state.pendingPointer = null;
   await cancelGesture().catch(() => {});
@@ -2563,6 +2600,8 @@ async function openPath(path) {
 
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
+    // 切图前按旧激活取消试用并退出全览，不把旧图视口／代次带到新图。
+    if (state.styleBrowse.open) await closeStyleBrowser({ silent: true });
     clearTrialUi();
     state.sourceId = info.sourceId;
     state.sessionToken = String(info.activationId ?? 0);
@@ -3046,19 +3085,82 @@ listen("prod-export", (event) => {
 
 // ---- C10：按项同步与「我的预设」----
 // 两个入口共用同一套 C05 项选择器；组件只发选择结果，语义与校验都在服务里。
+function trialTicket() {
+  return {
+    intent: nextIntent(state.trialIntent),
+    requestId: ++state.trialReqId,
+    activationId: state.activationId,
+    editContext: state.editContext,
+    baseRevision: state.revision,
+  };
+}
+
+function trialContext() {
+  return {
+    activationId: state.activationId,
+    editContext: state.editContext,
+    baseRevision: state.revision,
+  };
+}
+
+function syncTrialControls() {
+  for (const id of ["preset-trial-switch", "preset-trial-cancel", "preset-apply", "style-trial-switch", "style-trial-cancel", "style-apply"]) {
+    document.getElementById(id).disabled = !state.trialToken;
+  }
+  document.getElementById("style-trial-all").disabled = !state.sourceId;
+  const selected = state.styleBrowse.selectedId;
+  const entry = state.presetEntries.find((item) => item.id === selected);
+  document.getElementById("style-trial-all").disabled =
+    !state.sourceId || !entry?.usable || !entry.keys?.length;
+}
+
 function clearTrialUi(keepIntent = false) {
   state.trialToken = 0;
   state.trialPresetId = null;
   state.trialKeys = [];
+  state.trialAllKeys = [];
   state.trialPresetName = "";
+  state.trialReqId += 1;
+  state.trialPending = false;
   if (!keepIntent) state.trialIntent = 0;
   presetTrialBar.hidden = true;
+  syncTrialControls();
 }
 
-function notifyTrialInvalidated() {
-  if (state.trialToken) invoke("prod_preset_trial_invalidate").catch(() => {});
-  clearTrialUi();
+/** 离开试用：即使尚无 token，也按原激活／上下文登记更高的取消意图。 */
+async function notifyTrialInvalidated(force = false) {
+  if (!force && !state.trialToken && !state.trialPending) return;
+  const ticket = trialTicket();
+  // 本地水位与发给服务的取消意图同步推进，下一次试用的意图必须更高。
+  state.trialIntent = ticket.intent;
+  clearTrialUi(true);
+  try {
+    await invoke("prod_preset_trial_cancel", {
+      req: {
+        intent: ticket.intent,
+        activation: ticket.activationId,
+        editContext: ticket.editContext,
+      },
+    });
+  } catch {
+    // 无会话或迟到取消被拒：本地令牌已失效，服务水位不会接纳旧开始。
+  }
 }
+
+const styleThumbs = createThumbScheduler({
+  invoke,
+  release: (token) => invoke("prod_preset_thumb_release", { req: { token } }).catch(() => {}),
+  onImage: ({ id, src }) => {
+    const card = styleGridEl.querySelector(`.style-card[data-id="${CSS.escape(id)}"]`);
+    const slot = card?.querySelector(".style-thumb");
+    if (!slot) return;
+    const image = document.createElement("img");
+    image.src = src;
+    image.alt = "预设补丁的参考示意，非当前照片";
+    slot.replaceChildren(image);
+  },
+  isCurrent: (requestGeneration, currentGeneration) => requestGeneration === currentGeneration,
+});
 
 async function c10Candidates() {
   if (!state.c10Candidates) state.c10Candidates = await invoke("prod_preset_candidates");
@@ -3174,26 +3276,48 @@ syncStopBtn.addEventListener("click", () => {
     .catch((error) => fail(error?.message || String(error)));
 });
 
+/** 快捷列表与全览共用同一份真实目录投影；保存成功后也只刷新这份目录。 */
 async function refreshPresets() {
   const out = await invoke("prod_preset_list");
-  presetListEl.replaceChildren(...(out.items || []).map((entry) => {
+  state.presetEntries = out.items || [];
+  renderQuickPresets();
+  if (state.styleBrowse.open) renderStyleBrowser();
+  syncTrialControls();
+}
+
+function renderQuickPresets() {
+  const entries = state.presetEntries.slice(0, 6);
+  styleEmptyEl.hidden = state.presetEntries.length > 0;
+  styleBrowseBtn.hidden = !needsBrowse(state.presetEntries);
+  presetListEl.replaceChildren(...entries.map((entry) => {
     const row = document.createElement("div");
     row.className = "preset-row";
     row.dataset.usable = entry.usable ? "1" : "0";
     const name = document.createElement("span");
     name.textContent = entry.reason ? `${entry.name} · ${entry.reason}` : entry.name;
     const button = document.createElement("button");
-    button.textContent = "试用";
-    button.disabled = !entry.usable;
-    if (entry.usable) {
-      button.addEventListener("click", () => {
-        state.trialPresetName = entry.name;
-        startTrial(entry.id, []).catch((error) => fail(error?.message || String(error)));
-      });
-    }
+    button.textContent = "试全部";
+    button.disabled = !entry.usable || !state.sourceId || !entry.keys?.length;
+    button.addEventListener("click", () => {
+      startTrial(entry.id, entry.keys || [], {
+        name: entry.name,
+        mode: "all",
+      }).catch((error) => fail(error?.message || String(error)));
+    });
     row.append(name, button);
     return row;
   }));
+}
+
+function setPanelMode(mode) {
+  if (state.panelMode === mode) return;
+  if (mode === "adjust") void notifyTrialInvalidated();
+  state.panelMode = mode;
+  styleAdjustBtn.dataset.active = mode === "adjust" ? "1" : "0";
+  styleModeBtn.dataset.active = mode === "style" ? "1" : "0";
+  adjustPaneEl.hidden = mode !== "adjust";
+  stylePaneEl.hidden = mode !== "style";
+  if (mode === "style") refreshPresets().catch((error) => fail(error?.message || String(error)));
 }
 
 document.getElementById("preset-save").addEventListener("click", () => {
@@ -3221,85 +3345,274 @@ document.getElementById("preset-save").addEventListener("click", () => {
   }).catch((error) => fail(error?.message || String(error)));
 });
 
-async function startTrial(presetId, keys) {
-  const intent = nextIntent(state.trialIntent);
-  const ack = await invoke("prod_preset_trial", {
-    req: {
-      presetId,
-      intent,
-      keys,
-      activation: state.activationId,
-      editContext: state.editContext,
-      baseRevision: state.revision,
-    },
-  });
-  state.trialIntent = intent;
+/** 开始／换项：发请求前预留单调意图，迟到回执按身份丢弃，不覆盖新试用。 */
+async function startTrial(presetId, keys, { name, mode = "selected" } = {}) {
+  const selected = selectionForTrial(keys, keys, mode);
+  if (!selected.length) {
+    status("未勾选调整项；空选不会隐式试全部");
+    return;
+  }
+  const ticket = trialTicket();
+  const requestContext = trialContext();
+  // 发请求前就推进本地水位并记在途：关闭时尚未收到回执也能发出更高取消。
+  state.trialIntent = ticket.intent;
+  state.trialToken = 0;
+  state.trialPending = true;
+  syncTrialControls();
+  let ack;
+  try {
+    ack = await invoke("prod_preset_trial", {
+      req: {
+        presetId,
+        intent: ticket.intent,
+        keys: selected,
+        activation: ticket.activationId,
+        editContext: ticket.editContext,
+        baseRevision: ticket.baseRevision,
+      },
+    });
+  } finally {
+    state.trialPending = false;
+  }
+  if (!ackMatches(ack, ticket, requestContext) || !ack.token) return;
+
   state.trialToken = ack.token;
   state.trialPresetId = presetId;
   state.trialKeys = ack.keys;
-  presetTrialName.textContent = `试用：${state.trialPresetName || presetId}`;
+  state.trialAllKeys = keys.slice();
+  state.trialPresetName = name || presetId;
+  const label = `试用：${state.trialPresetName}`;
+  presetTrialName.textContent = label;
   presetTrialBar.hidden = false;
-  status("试用中：只改变预览，未确认也未保存");
+  styleTrialNameEl.textContent = `${label} · 小图仅示意；实际效果是当前照片的预览，未确认也未保存。`;
+  syncTrialControls();
+  status("试用中：只改变当前照片的预览，未确认也未保存");
   clearError();
   await requestPreview();
 }
 
-document.getElementById("preset-trial-switch").addEventListener("click", () => {
-  c10Candidates().then(({ items }) => {
-    const allowed = items.filter((item) => state.trialKeys.includes(item.key));
-    openItemDialog({
-      title: "换项试用",
-      note: "从同一确认基线重算，只试当前照片；其它勾选照片不跟随。",
-      items: allowed,
-      keys: state.trialKeys,
-      onConfirm: (keys) => startTrial(state.trialPresetId, keys)
-        .catch((error) => fail(error?.message || String(error))),
-    });
-  }).catch((error) => fail(error?.message || String(error)));
-});
-
-document.getElementById("preset-trial-cancel").addEventListener("click", () => {
-  const intent = nextIntent(state.trialIntent);
-  invoke("prod_preset_trial_cancel", {
-    req: { intent, activation: state.activationId, editContext: state.editContext },
-  }).then(async () => {
-    state.trialIntent = intent;
-    clearTrialUi(true);
-    status("已取消试用：回到确认态");
-    await requestPreview();
-  }).catch((error) => fail(error?.message || String(error)));
-});
-
-document.getElementById("preset-apply").addEventListener("click", () => {
-  invoke("prod_preset_apply", {
-    req: {
-      intent: state.trialIntent,
-      token: state.trialToken,
-      activation: state.activationId,
-      editContext: state.editContext,
-      baseRevision: state.revision,
+/** 换项在同一预设已保存的键集合里选，去掉的项可以重新勾回。 */
+async function showTrialSwitch() {
+  if (!state.trialPresetId) return;
+  const { items } = await c10Candidates();
+  const allowed = items.filter((item) => state.trialAllKeys.includes(item.key));
+  openItemDialog({
+    title: "换项试用",
+    note: "按预设实际保存的项目勾选；空选不会试全部，只影响当前照片。",
+    items: allowed,
+    keys: state.trialKeys,
+    onConfirm: (picked) => {
+      const keys = selectionForTrial(state.trialAllKeys, picked);
+      if (!keys.length) {
+        status("未勾选任何项目，保持当前试用");
+        return;
+      }
+      startTrial(state.trialPresetId, keys, {
+        name: state.trialPresetName,
+        mode: "selected",
+      }).catch((error) => fail(error?.message || String(error)));
     },
-  }).then(async (out) => {
-    clearTrialUi(true);
-    state.revision = out.revision;
-    state.editGeneration = out.renderGeneration;
-    status(out.changed ? "已应用预设并保存第 " + out.revision + " 版" : "预设与当前编辑相同，未新增修订");
-    await refreshStatus();
-    await refreshPanel();
-    await requestPreview();
-  }).catch((error) => fail(error?.message || String(error)));
+  });
+}
+
+async function cancelTrialFromUi() {
+  await notifyTrialInvalidated(true);
+  status("已取消试用：回到确认态");
+  await requestPreview();
+}
+
+async function applyTrialFromUi() {
+  if (!state.trialToken) {
+    status("当前没有可应用的试用");
+    return;
+  }
+  const req = {
+    intent: state.trialIntent,
+    token: state.trialToken,
+    activation: state.activationId,
+    editContext: state.editContext,
+    baseRevision: state.revision,
+  };
+  const out = await invoke("prod_preset_apply", { req });
+  clearTrialUi(true);
+  state.revision = out.revision;
+  state.editGeneration = out.renderGeneration;
+  status(applyMessage(out));
+  await refreshStatus();
+  await refreshPanel();
+  await requestPreview();
+}
+
+for (const id of ["preset-trial-switch", "style-trial-switch"]) {
+  document.getElementById(id).addEventListener("click", () => {
+    showTrialSwitch().catch((error) => fail(error?.message || String(error)));
+  });
+}
+for (const id of ["preset-trial-cancel", "style-trial-cancel"]) {
+  document.getElementById(id).addEventListener("click", () => {
+    cancelTrialFromUi().catch((error) => fail(error?.message || String(error)));
+  });
+}
+for (const id of ["preset-apply", "style-apply"]) {
+  document.getElementById(id).addEventListener("click", () => {
+    applyTrialFromUi().catch((error) => fail(error?.message || String(error)));
+  });
+}
+
+// ---- UI02：同一右栏切模式；全览临时借用当前工作区的画布旁区域 ----
+styleAdjustBtn.addEventListener("click", () => setPanelMode("adjust"));
+styleModeBtn.addEventListener("click", () => setPanelMode("style"));
+styleBrowseBtn.addEventListener("click", () => {
+  openStyleBrowser().catch((error) => fail(error?.message || String(error)));
+});
+document.getElementById("style-back").addEventListener("click", () => {
+  closeStyleBrowser().catch((error) => fail(error?.message || String(error)));
+});
+document.getElementById("style-trial-all").addEventListener("click", () => {
+  const entry = state.presetEntries.find((item) => item.id === state.styleBrowse.selectedId);
+  if (!entry?.usable || !entry.keys?.length) return;
+  startTrial(entry.id, entry.keys, { name: entry.name, mode: "all" })
+    .catch((error) => fail(error?.message || String(error)));
+});
+styleSearchEl.addEventListener("input", () => {
+  state.styleBrowse.query = styleSearchEl.value;
+  renderStyleBrowser();
+});
+styleCategoriesEl.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-category]");
+  if (!button) return;
+  state.styleBrowse.category = button.dataset.category;
+  renderStyleBrowser();
 });
 
-// 切工具、看「前」、离页与离开面板都要作废试用；服务侧同门槛拒绝迟到应用。
-for (const btn of document.querySelectorAll("[data-tool-tab]")) {
-  btn.addEventListener("click", notifyTrialInvalidated);
+function nextStyleGeneration() {
+  state.styleBrowse.generation += 1;
+  styleThumbs.open(state.styleBrowse.generation);
 }
-document.getElementById("tool-back").addEventListener("click", notifyTrialInvalidated);
-document.getElementById("compare").addEventListener("click", notifyTrialInvalidated);
-document.getElementById("preset-fold").addEventListener("toggle", (event) => {
-  if (!event.target.open) notifyTrialInvalidated();
-});
-document.getElementById("leave").addEventListener("click", notifyTrialInvalidated);
+
+function renderStyleBrowser() {
+  if (!state.styleBrowse.open) return;
+  nextStyleGeneration();
+  const categories = presetCategories(state.presetEntries.filter((entry) => entry.usable));
+  styleCategoriesEl.replaceChildren(...categories.map((category) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.category = category;
+    button.textContent = category;
+    button.dataset.active = category === state.styleBrowse.category ? "1" : "0";
+    return button;
+  }));
+  const visible = filterPresets(state.presetEntries, state.styleBrowse.query, state.styleBrowse.category);
+  const visibleIds = new Set(visible.map((entry) => entry.id));
+  for (const id of styleThumbs.stats().ids) {
+    if (!visibleIds.has(id)) styleThumbs.discard(id);
+  }
+  state.styleObserver?.disconnect();
+  const cards = visible.map((entry) => {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "style-card";
+    card.dataset.id = entry.id;
+    card.dataset.usable = entry.usable ? "1" : "0";
+    if (entry.id === state.styleBrowse.selectedId) card.dataset.active = "1";
+    card.disabled = !entry.usable;
+    const thumb = document.createElement("div");
+    thumb.className = "style-thumb";
+    const fallback = document.createElement("div");
+    fallback.className = "style-fallback";
+    fallback.textContent = entry.usable ? "示意加载中" : entry.reason || "不可用";
+    thumb.append(fallback);
+    const name = document.createElement("span");
+    name.textContent = entry.reason ? `${entry.name} · ${entry.reason}` : entry.name;
+    name.title = entry.name;
+    card.append(thumb, name);
+    card.addEventListener("click", () => {
+      state.styleBrowse.selectedId = entry.id;
+      for (const other of styleGridEl.querySelectorAll(".style-card")) other.dataset.active = "0";
+      card.dataset.active = "1";
+      status(`已选中「${entry.name}」；试全部才会改变预览`);
+      syncTrialControls();
+    });
+    return { card, entry };
+  });
+  styleGridEl.replaceChildren(...cards.map((item) => item.card));
+  if (!cards.length) {
+    const empty = document.createElement("p");
+    empty.className = "style-empty";
+    empty.textContent = "没有匹配的预设；这不是目录损坏。";
+    styleGridEl.append(empty);
+  }
+  if (!("IntersectionObserver" in window)) {
+    for (const { entry } of cards) styleThumbs.enqueue(entry);
+    return;
+  }
+  state.styleObserver = new IntersectionObserver((records) => {
+    for (const record of records) {
+      if (!record.isIntersecting) continue;
+      const hit = cards.find((item) => item.card === record.target);
+      if (hit) styleThumbs.enqueue(hit.entry);
+      state.styleObserver.unobserve(record.target);
+    }
+  }, { root: styleGridEl, rootMargin: "80px" });
+  for (const { card } of cards) state.styleObserver.observe(card);
+}
+
+async function openStyleBrowser() {
+  if (state.styleBrowse.open) return;
+  if (!state.sourceId) {
+    status("请先打开一张照片再浏览风格");
+    return;
+  }
+  state.styleBrowse.open = true;
+  state.styleBrowse.restore = {
+    activation: state.activationId,
+    panelMode: state.panelMode,
+    panelScroll: panelEl.scrollTop,
+    focus: document.activeElement,
+  };
+  nextStyleGeneration();
+  document.body.dataset.styleBrowse = "1";
+  styleBrowserEl.hidden = false;
+  await refreshPresets();
+  await publishViewport();
+  await requestPreview();
+  styleSearchEl.focus();
+}
+
+async function closeStyleBrowser({ silent = false } = {}) {
+  if (!state.styleBrowse.open) return;
+  await notifyTrialInvalidated(true);
+  state.styleBrowse.open = false;
+  state.styleObserver?.disconnect();
+  state.styleObserver = null;
+  nextStyleGeneration();
+  styleBrowserEl.hidden = true;
+  document.body.dataset.styleBrowse = "0";
+  const restore = state.styleBrowse.restore;
+  state.styleBrowse.restore = null;
+  if (restore && restore.activation === state.activationId) {
+    setPanelMode(restore.panelMode);
+    panelEl.scrollTop = restore.panelScroll;
+    const trigger = document.getElementById("style-browse-open");
+    const fallback = document.getElementById("panel-mode-style");
+    const target = !trigger.hidden ? trigger : fallback;
+    target.focus();
+  } else {
+    clearTrialUi(true);
+  }
+  if (!silent) {
+    await publishViewport();
+    await requestPreview();
+  }
+}
+
+// 切工具、看「前」、离页都要作废试用；服务侧按原激活／上下文拒绝迟到应用。
+for (const btn of document.querySelectorAll("[data-tool-tab]")) {
+  btn.addEventListener("click", () => notifyTrialInvalidated().catch(() => {}));
+}
+document.getElementById("tool-back").addEventListener("click", () => notifyTrialInvalidated().catch(() => {}));
+document.getElementById("compare").addEventListener("click", () => notifyTrialInvalidated().catch(() => {}));
+document.getElementById("leave").addEventListener("click", () => notifyTrialInvalidated().catch(() => {}));
 
 resizeSurfaces();
 window.addEventListener("resize", () => requestPreview());

@@ -346,6 +346,20 @@ pub struct PresetApplyReq {
     pub base_revision: Option<u64>,
 }
 
+/// UI02：参考小图请求；指纹不符的迟到回包在服务侧拒绝。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetThumbReq {
+    pub preset_id: String,
+    pub patch_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetThumbReleaseReq {
+    pub token: u64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireViewport {
@@ -935,8 +949,38 @@ pub fn prod_preset_list(state: State<'_, ProdState>) -> Result<serde_json::Value
             "name": entry.name,
             "usable": entry.usable,
             "reason": entry.reason,
+            "patchId": entry.patch_id,
+            "keys": entry.keys,
+            "categories": entry.categories,
         })).collect::<Vec<_>>(),
     }))
+}
+
+/// UI02：按预设补丁生成参考小图，载荷租约保留到前端明确归还。
+#[tauri::command]
+pub fn prod_preset_thumbnail(
+    state: State<'_, ProdState>,
+    req: PresetThumbReq,
+) -> Result<serde_json::Value, String> {
+    let thumb = state
+        .service
+        .preset_thumbnail(&req.preset_id, &req.patch_id)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "token": thumb.token,
+        "patchId": thumb.patch_id,
+        "pngBase64": thumb.png_base64,
+        "bytes": thumb.bytes,
+    }))
+}
+
+/// UI02：前端已收取或丢弃载荷时归还实际的 IPC 租约。
+#[tauri::command]
+pub fn prod_preset_thumb_release(
+    state: State<'_, ProdState>,
+    req: PresetThumbReleaseReq,
+) -> serde_json::Value {
+    json!({ "released": state.service.release_preset_thumbnail(req.token) })
 }
 
 fn trial_ack_json(ack: &lumicraft_service::TrialAck) -> serde_json::Value {

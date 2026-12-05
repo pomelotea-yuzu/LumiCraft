@@ -552,6 +552,8 @@ pub fn run() {
             production::prod_preset_candidates,
             production::prod_preset_save,
             production::prod_preset_list,
+            production::prod_preset_thumbnail,
+            production::prod_preset_thumb_release,
             production::prod_sync_begin,
             production::prod_sync_status,
             production::prod_sync_stop,

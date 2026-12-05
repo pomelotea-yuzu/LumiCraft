@@ -95,6 +95,12 @@ pub struct PresetListEntry {
     pub name: String,
     pub usable: bool,
     pub reason: Option<&'static str>,
+    /// 已规范化补丁的内容指纹：缩略图复用与迟到回包过滤都认它，不认列表下标。
+    pub patch_id: String,
+    /// 这条预设实际保存的键（有序），用于换项时允许把去掉的键重新选回。
+    pub keys: Vec<String>,
+    /// 由实际保存的键投影出的 C05 分组标题，坏项为空。
+    pub categories: Vec<String>,
 }
 
 /// 预设条目的不可用原因（稳定码）。
@@ -959,25 +965,42 @@ impl Archive {
         Ok(rows
             .into_iter()
             .map(|(id, name, format, text)| {
-                let issue = if i64::from(patch::PATCH_FORMAT_VERSION) == format {
-                    match serde_json::from_str::<AdjustmentPatch>(&text) {
-                        Ok(_) => match patch::from_json(&text) {
-                            Ok(_) => None,
-                            Err(patch::PatchError::UnsupportedVersion(_)) => {
-                                Some(PresetIssue::UnsupportedVersion)
-                            }
-                            Err(_) => Some(PresetIssue::InvalidPatch),
-                        },
-                        Err(_) => Some(PresetIssue::CorruptPatch),
-                    }
+                let structural = serde_json::from_str::<AdjustmentPatch>(&text);
+                let parsed =
+                    if structural.is_err() || i64::from(patch::PATCH_FORMAT_VERSION) != format {
+                        Err(patch::PatchError::UnsupportedVersion(
+                            u32::try_from(format).unwrap_or(u32::MAX),
+                        ))
+                    } else {
+                        patch::from_json(&text)
+                    };
+                let issue = if structural.is_err() {
+                    Some(PresetIssue::CorruptPatch)
                 } else {
-                    Some(PresetIssue::UnsupportedVersion)
+                    match &parsed {
+                        Ok(_) => None,
+                        Err(patch::PatchError::UnsupportedVersion(_)) => {
+                            Some(PresetIssue::UnsupportedVersion)
+                        }
+                        Err(_) => Some(PresetIssue::InvalidPatch),
+                    }
+                };
+                let (patch_id, keys, categories) = match parsed {
+                    Ok(patch) => (
+                        crate::preset::patch_fingerprint(&patch),
+                        patch.entries.keys().cloned().collect(),
+                        crate::preset::groups_for_patch(&patch),
+                    ),
+                    Err(_) => (String::new(), Vec::new(), Vec::new()),
                 };
                 PresetListEntry {
                     id: id.to_string(),
                     name,
                     usable: issue.is_none(),
                     reason: issue.map(PresetIssue::stable_code),
+                    patch_id,
+                    keys,
+                    categories,
                 }
             })
             .collect())

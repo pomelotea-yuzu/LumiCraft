@@ -2,7 +2,7 @@
 
 ## 问题与交付
 
-C09 已能打开一组照片并分别勾选目标，但修好一张后仍要在其它照片上逐项重调；自己的调整组合也不能跨批次复用。本次交付[首发 L08 的同步部分与 L10](../../../docs/product/2026-11-30-launch-scope-and-acceptance.md#2-首发能力与验收)：
+C09 已能打开一组照片并分别勾选目标，但修好一张后仍要在其它照片上逐项重调；自己的调整组合也不能跨批次复用。本次交付[首发 L08 的同步部分与 L10](../../../../docs/product/2026-11-30-launch-scope-and-acceptance.md#2-首发能力与验收)：
 
 - **按项同步到所选。** 以当前照片为来源，在照片栏的多选动作里按组勾选具体调整项，确认目标数后应用；之后各图独立续编。圆盘两轴可分别选，不把圆盘位置当成一项。
 - **保存、试用、应用我的预设。** 把当前照片的已确认基础调整按项命名保存；从同一右栏的「风格 → 我的预设」短列表取用，重启或换文件夹仍可用。可在当前图试用、取消，或明确应用；勾选的其它照片不自动跟随。
@@ -14,6 +14,6 @@ C09 已能打开一组照片并分别勾选目标，但修好一张后仍要在�
 
 ## 依赖与预算
 
-沿用 [C04 按图独立存档](../archive/2026-12-02-establish-nondestructive-workspace/HANDOFF.md)、[C05 正式参数](../archive/2026-12-03-deliver-basic-adjustments/HANDOFF.md)、[C07 编辑上下文](../archive/2026-12-04-deliver-local-adjustments/HANDOFF.md)、[C09 当前图与有序勾选](../archive/2026-12-05-deliver-folder-workspace/HANDOFF.md)及 UI01 单右栏，不等 C11／UI02。
+沿用 [C04 按图独立存档](../2026-12-02-establish-nondestructive-workspace/HANDOFF.md)、[C05 正式参数](../2026-12-03-deliver-basic-adjustments/HANDOFF.md)、[C07 编辑上下文](../2026-12-04-deliver-local-adjustments/HANDOFF.md)、[C09 当前图与有序勾选](../2026-12-05-deliver-folder-workspace/HANDOFF.md)及 UI01 单右栏，不等 C11／UI02。
 
-沿用 C08／C09 量级：单人 **4–6 个工作日，约 10–18 万模型 token**，含实施、验证和归档，不是实施授权。约 1–1.5 天做补丁与预设存储，1–1.5 天做同步接纳与逐图写入，1–2 天做试用与桌面入口，1 天合并验证与交付。先用服务屏障验证关键读写顺序，再进桌面整合。只按 [C10-01～05](specs/sync-and-presets/spec.md) 验收，复用有效证据，加一轮 Release GUI 主路径；不重跑 C09 的打开矩阵或已有成像矩阵。预计超支按[开发流程](../../../docs/development/workflow.md#change-编写原则)先停，不自行减验。开工见[任务](tasks.md)。
+沿用 C08／C09 量级：单人 **4–6 个工作日，约 10–18 万模型 token**，含实施、验证和归档，不是实施授权。约 1–1.5 天做补丁与预设存储，1–1.5 天做同步接纳与逐图写入，1–2 天做试用与桌面入口，1 天合并验证与交付。先用服务屏障验证关键读写顺序，再进桌面整合。只按 [C10-01～05](specs/sync-and-presets/spec.md) 验收，复用有效证据，加一轮 Release GUI 主路径；不重跑 C09 的打开矩阵或已有成像矩阵。预计超支按[开发流程](../../../../docs/development/workflow.md#change-编写原则)先停，不自行减验。开工见[任务](tasks.md)。
