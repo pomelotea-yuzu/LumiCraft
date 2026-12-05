@@ -37,6 +37,15 @@ import {
 } from "./geometry.js";
 
 const canvas = document.getElementById("view-canvas");
+// 启动期错误直写状态区：Release 无 devtools，真 GUI 冒烟时 AX 能读到失败原因
+window.addEventListener("error", (event) => {
+  const el = document.getElementById("error");
+  if (el) el.textContent = `启动错误：${event.message} @${event.filename}:${event.lineno}`;
+});
+window.addEventListener("unhandledrejection", (event) => {
+  const el = document.getElementById("error");
+  if (el) el.textContent = `启动拒绝：${String(event.reason?.message ?? event.reason)}`;
+});
 const ctx = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
 const overlay = document.getElementById("overlay");
 const octx = overlay.getContext("2d");
@@ -46,18 +55,55 @@ const errorEl = document.getElementById("error");
 const diagEl = document.getElementById("diag");
 const localEl = document.getElementById("local");
 const panelEl = document.getElementById("panel");
-const viewEl = document.getElementById("view");
-const toolEl = document.getElementById("tool");
-const formatEl = document.getElementById("format");
+const stageWrap = document.getElementById("stage-wrap");
 const saveChip = document.getElementById("save-chip");
 const undoBtn = document.getElementById("undo");
 const redoBtn = document.getElementById("redo");
-const cropBarEl = document.getElementById("crop-bar");
 const aspectEl = document.getElementById("aspect");
 const angleEl = document.getElementById("angle");
 const levelBtn = document.getElementById("level");
 const leaveEl = document.getElementById("leave");
 const leaveText = document.getElementById("leave-text");
+const blankEl = document.getElementById("blank");
+const fileNameEl = document.getElementById("file-name");
+const toolBackBtn = document.getElementById("tool-back");
+const cropControlsEl = document.getElementById("crop-controls");
+const localControlsEl = document.getElementById("local-controls");
+const adjustSlot = document.getElementById("adjust-slot");
+const curveSlot = document.getElementById("curve-slot");
+const mixSlot = document.getElementById("mix-slot");
+const curveFold = document.getElementById("curve-fold");
+const mixFold = document.getElementById("mix-fold");
+const exportDialogEl = document.getElementById("export-dialog");
+const exportNoteEl = document.getElementById("export-note");
+const exportTaskEl = document.getElementById("export-task");
+const exportTaskText = document.getElementById("export-task-text");
+
+/** 没接会话前不可用的控件：空白态整批禁用，只留「打开照片…」（UI01-01）。 */
+const photoControls = [
+  "compare", "undo", "redo", "export-open",
+  "tool-view", "tool-crop", "tool-local", "view-fit", "view-100",
+].map((id) => document.getElementById(id));
+
+/** 空白态与照片态的唯一开关；打开成功与否不改变当前照片身份。 */
+function setBlank(on) {
+  blankEl.hidden = !on;
+  document.body.dataset.blank = on ? "1" : "0";
+  for (const el of photoControls) el.disabled = on;
+  fileNameEl.hidden = on;
+  if (on) {
+    fileNameEl.textContent = "";
+    document.title = "LumiCraft";
+  }
+}
+
+/** 开图成功才更新照片身份：文件名徽标与窗口标题都用原片 basename。 */
+function showFileName(path) {
+  const name = String(path).split("/").pop() || String(path);
+  fileNameEl.textContent = name;
+  fileNameEl.hidden = false;
+  document.title = `${name} – LumiCraft`;
+}
 
 const state = {
   sourceId: null,
@@ -92,6 +138,8 @@ const state = {
   geometryReport: null,
   composition: null,
   compositionMode: "fit",
+  // 视图模式：适窗 / 100%。切换入口在画布边缘（D2），不再是顶栏下拉。
+  view: "fit",
   // 构图工具：比例锁只在本次操作生效，不入档；拉水平是一次两点手势
   cropAspect: "",
   levelling: false,
@@ -161,14 +209,50 @@ function framingOf(doc) {
   };
 }
 
-/** 构图工具条：只在该工具下出现；角度值始终从候选文档回读（不另存一份）。 */
+/** 工具切换：同一右栏容器在「调整 / 裁剪 / 局部」间切换（D2），画布覆盖与取景随 state.tool 走。 */
+function setTool(tool) {
+  if (state.tool === tool) return;
+  state.tool = tool;
+  exitLevelMode();
+  state.lastFrameSeq = 0;
+  stageWrap.dataset.tool = tool;
+  for (const btn of document.querySelectorAll("[data-tool-tab]")) {
+    btn.dataset.active = btn.dataset.toolTab === tool ? "1" : "0";
+  }
+  const home = document.getElementById("panel-home");
+  const toolPane = document.getElementById("panel-tool");
+  const inTool = tool !== "view";
+  home.hidden = inTool;
+  toolPane.hidden = !inTool;
+  cropControlsEl.hidden = tool !== "crop";
+  localControlsEl.hidden = tool !== "gradient";
+  syncControlsFrom(current());
+  requestPreview().catch((error) => fail(error?.message || String(error)));
+}
+
+/** 视图切换：画布边缘适窗/100%，与 viewportKey 用的 state.view 同源。 */
+function setView(view) {
+  if (state.view === view) return;
+  state.view = view;
+  syncViewTabs();
+  state.lastFrameSeq = 0;
+  clearError();
+  requestPreview().catch((error) => fail(error?.message || String(error)));
+}
+
+function syncViewTabs() {
+  for (const btn of document.querySelectorAll("[data-view-tab]")) {
+    btn.dataset.active = btn.dataset.viewTab === state.view ? "1" : "0";
+  }
+}
+
+/** 构图工具条：角度值始终从候选文档回读（不另存一份）；可用性由锁与工具态共同决定。 */
 function syncCropBar(doc) {
   const target = doc ?? current();
   const tenths = framingOf(target).angleTenths;
-  cropBarEl.hidden = state.tool !== "crop";
   if (document.activeElement !== angleEl) angleEl.value = (tenths / 10).toFixed(1);
   const locked = state.compare || state.serviceFrozen;
-  for (const id of ["rotate-left", "rotate-right", "level", "crop-reset", "crop-cancel"]) {
+  for (const id of ["rotate-left", "rotate-right", "level", "crop-reset", "crop-cancel", "clear-crop"]) {
     document.getElementById(id).disabled = locked;
   }
   angleEl.disabled = locked;
@@ -387,7 +471,7 @@ function targetPlan(vp, report) {
   if (state.compare) {
     // 「前」只是观察配方，取景仍按已确认视图（compareTarget）：100% 继续用同一块
     // 裁片与平移；整图工具视图是未确认构图，切「前」退回成片 Fit。
-    if (compareTarget({ tool: state.tool, view: viewEl.value }) === "fit") {
+    if (compareTarget({ tool: state.tool, view: state.view }) === "fit") {
       return { mode: "fit", observe: "before", composition, grid: output, origin: { x: 0, y: 0 } };
     }
     const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
@@ -403,7 +487,7 @@ function targetPlan(vp, report) {
     // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G
     return { mode: "cropview", observe: "after", composition, grid: visibleGrid(composition, "cropview"), origin: { x: 0, y: 0 } };
   }
-  if (viewEl.value === "full100") {
+  if (state.view === "full100") {
     const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
     return {
       mode: "full100",
@@ -558,6 +642,9 @@ async function sendBatch(patches) {
     const out = await invoke("prod_gesture_apply_intent", {
       req: { token: { session: gesture.session, gesture: gesture.gesture }, intent: gesture.intent, seq, patches },
     });
+    // 迟到回执守卫（review P2）：手势已被取消或提交作废后，这份回执不得回填草稿，
+    // 也不得用旧草稿回显控件；下一个有效手势重新开始。
+    if (state.gesture !== gesture || gesture.cancelled) return out;
     state.draft = out.draft;
     state.editGeneration = out.renderGeneration ?? state.editGeneration;
     syncControlsFrom(state.draft);
@@ -616,6 +703,7 @@ async function finishGesture() {
 async function cancelGesture() {
   const gesture = state.gesture;
   const pendingIntent = state.gesturePending ? state.intent : null;
+  if (gesture) gesture.cancelled = true;
   state.gesture = null;
   patchQueue.discard();
   if (gesture) {
@@ -859,7 +947,9 @@ canvas.addEventListener("pointermove", async (event) => {
 async function endPointerDrag() {
   if (!state.pendingPointer) return;
   state.pendingPointer = null;
-  await commitGesture();
+  // 松手＝冲刷最新完整候选后至多确认一次（review P1）：不直接 commit，
+  // 补丁或预览在途时 finish() 会把确认意图排到冲刷之后（见 patch_queue.js）。
+  await finishGesture();
 }
 
 canvas.addEventListener("pointerup", async () => {
@@ -904,7 +994,7 @@ window.addEventListener("keydown", async (event) => {
 });
 
 canvas.addEventListener("wheel", async (event) => {
-  if (viewEl.value !== "full100" || state.compare || state.tool === "crop") return;
+  if (state.view !== "full100" || state.compare || state.tool === "crop") return;
   event.preventDefault();
   const scale = canvas.width / (canvas.clientWidth || 1);
   const composed = state.geometryReport?.after
@@ -1030,6 +1120,9 @@ async function refreshPanel() {
       onCommit: () => {
         finishGesture().catch((error) => fail(error?.message || String(error)));
       },
+      onCancel: () => {
+        cancelGesture().catch((error) => fail(error?.message || String(error)));
+      },
       onReset: (channel) => {
         applyCurves([{ kind: "curve", channel, curve: null }], { commit: true }).catch((error) =>
           fail(error?.message || String(error)),
@@ -1072,7 +1165,13 @@ async function refreshPanel() {
         );
       },
     });
-    panelEl.replaceChildren(state.panel.root, state.curveEditor.root, state.colorMixPanel.root);
+    // 挂载点固定：全图滑块与圆盘进 adjust-slot，曲线与颜色混合在各自的折叠组里
+    // （D2：初次默认收起；折起的控件不接收焦点）。重新开图只替换内容，不重建折叠结构。
+    adjustSlot.replaceChildren(state.panel.root);
+    curveSlot.replaceChildren(state.curveEditor.root);
+    mixSlot.replaceChildren(state.colorMixPanel.root);
+    curveFold.open = false;
+    mixFold.open = false;
     panelEl.hidden = false;
     syncControlsFrom(current());
   } catch (error) {
@@ -1169,19 +1268,10 @@ function bindDisc(disc, face) {
 }
 
 // ---- 按钮与切换 ----
-document.getElementById("commit").addEventListener("click", async () => {
-  try {
-    if (state.gesture || state.gesturePending) {
-      await finishGesture();
-    } else {
-      status("没有待确认的草稿（同值提交本来就不产生修订）");
-    }
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-});
+// UI01 D3：默认界面没有「确认快照」按钮。滑块、圆盘与画布松手统一走 patchQueue.finish()
+// 的收尾（冲刷最新候选后至多确认一次）；数字输入与按钮仍走各自原有的提交路径。
 
-document.getElementById("undo").addEventListener("click", async () => {
+async function doUndo() {
   try {
     await cancelGesture();
     const out = await invoke("prod_undo");
@@ -1197,9 +1287,9 @@ document.getElementById("undo").addEventListener("click", async () => {
   } catch (error) {
     fail(error?.message || String(error));
   }
-});
+}
 
-document.getElementById("redo").addEventListener("click", async () => {
+async function doRedo() {
   try {
     const out = await invoke("prod_redo");
     state.revision = out.revision;
@@ -1213,6 +1303,24 @@ document.getElementById("redo").addEventListener("click", async () => {
     await requestPreview();
   } catch (error) {
     fail(error?.message || String(error));
+  }
+}
+
+document.getElementById("undo").addEventListener("click", doUndo);
+document.getElementById("redo").addEventListener("click", doRedo);
+
+// 窄窗下撤销／重做仍可键盘操作：⌘Z / ⇧⌘Z（D2）。折起的控件不接收焦点，这里在窗口层接。
+window.addEventListener("keydown", (event) => {
+  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "z") return;
+  const enabled = state.historyOn ?? { undo: false, redo: false };
+  if (event.shiftKey) {
+    if (enabled.redo && !redoBtn.disabled) {
+      event.preventDefault();
+      doRedo();
+    }
+  } else if (enabled.undo && !undoBtn.disabled) {
+    event.preventDefault();
+    doUndo();
   }
 });
 
@@ -1264,14 +1372,14 @@ document.getElementById("compare").addEventListener("click", async () => {
   }
 });
 
-toolEl.addEventListener("change", async () => {
-  state.tool = toolEl.value;
-  exitLevelMode();
-  state.lastFrameSeq = 0;
-  document.body.dataset.tool = state.tool;
-  syncControlsFrom(current());
-  await requestPreview();
-});
+// 工具页签：调整 / 裁剪 / 局部。切到工具态换右栏容器内容，不改编辑语义（D3）。
+for (const btn of document.querySelectorAll("[data-tool-tab]")) {
+  btn.addEventListener("click", () => setTool(btn.dataset.toolTab));
+}
+toolBackBtn.addEventListener("click", () => setTool("view"));
+for (const btn of document.querySelectorAll("[data-view-tab]")) {
+  btn.addEventListener("click", () => setView(btn.dataset.viewTab));
+}
 
 /** 转 90° 时比例锁在同一工具内交换横竖（设计 §D1），不留一个横着的 16:9 去套竖图。 */
 function swapAspect() {
@@ -1323,11 +1431,7 @@ document.getElementById("crop-cancel").addEventListener("click", async () => {
   }
 });
 
-viewEl.addEventListener("change", async () => {
-  state.lastFrameSeq = 0;
-  clearError();
-  await requestPreview();
-});
+// 视图切换改由画布边缘页签驱动（setView），不再有下拉的 change 事件。
 
 // ---- 换图／退出的离页确认 ----
 // 关闭的权威判定在 Rust（`CloseRequested`）：拦下时它会 emit `prod-leave` 并保持会话冻结，
@@ -1477,19 +1581,20 @@ async function pickAndOpen() {
       },
     });
     if (!path) {
-      await keepCurrentSession("已取消选择，仍在使用原来的照片");
+      await keepCurrentSession(state.sourceId ? "已取消选择，仍在使用原来的照片" : "已取消选择");
       return;
     }
     await openPath(path);
   } catch (error) {
     // 对话框本身出错也要解冻，否则页面停在"既没换图也不能编辑"
-    fail(`${error?.message || error}：选图未完成，仍在使用原来的照片`);
+    fail(`${error?.message || error}：选图未完成${state.sourceId ? "，仍在使用原来的照片" : ""}`);
     await keepCurrentSession();
   }
 }
 
 /** 真正的开图流程。面板与自动化入口共用同一条路径，不另设绕过校验的后门。 */
 async function openPath(path) {
+  const hadSession = Boolean(state.sourceId);
   try {
     const info = await invoke("prod_open", { path });
     state.sourceId = info.sourceId;
@@ -1512,6 +1617,7 @@ async function openPath(path) {
     patchQueue.discard();
     state.draft = null;
     state.taskId = null;
+    exportTaskState("");
     state.compare = false;
     state.serviceFrozen = false;
     state.historyOn = { undo: false, redo: false };
@@ -1524,6 +1630,8 @@ async function openPath(path) {
     state.sourceLabel = `${info.sourceKind} ${info.width}×${info.height}`;
     await refreshPanel();
     syncControlsFrom(state.doc);
+    setBlank(false);
+    showFileName(path);
     const note = info.archive?.kind ?? "detached";
     const noteText = {
       restored: `已接回第 ${info.archive.revision} 版编辑`,
@@ -1542,7 +1650,8 @@ async function openPath(path) {
     clearError();
     await requestPreview();
   } catch (error) {
-    fail(`${error?.message || error}：开图失败，仍在使用原来的照片`);
+    // 空白态失败仍是空白态；已开图失败才说"仍在使用原来的照片"
+    fail(`${error?.message || error}：开图失败${hadSession ? "，仍在使用原来的照片" : ""}`);
     await keepCurrentSession();
   }
 }
@@ -1563,58 +1672,88 @@ async function keepCurrentSession(note) {
 }
 
 document.getElementById("open").addEventListener("click", pickAndOpen);
+document.getElementById("blank-open").addEventListener("click", pickAndOpen);
 
-document.getElementById("export").addEventListener("click", async () => {
+// ---- 导出：一个入口 + 对话框；后台任务反馈在状态区，可取消（D4） ----
+// 打开对话框时就固定会话与格式：迟到的目标不得用于另一张照片（服务在接纳点还会复核令牌）。
+let pendingExport = null;
+
+function exportTaskState(text) {
+  exportTaskText.textContent = text;
+  exportTaskEl.dataset.open = text ? "1" : "0";
+}
+
+function openExportDialog() {
   try {
     if (!state.sessionToken) throw new Error("service.session.none");
-    const session = state.sessionToken;
+    const format = document.querySelector('input[name="export-format"]:checked')?.value ?? "png";
     const confirmed = state.revision;
-    const jpeg = formatEl.value === "jpeg";
-    // 设计 §1／W06：导出不含活跃草稿。草稿留在原处，用户松手后仍能继续编辑，
-    // 成片内容是点击这一刻之前最后一次确认的修订——UI 必须把这点说明白。
-    const note = state.gesture
+    pendingExport = { session: state.sessionToken, format, confirmed };
+    // W06：导出不含活跃草稿。草稿留在原处，成片是点击这一刻前最后一次确认的修订——说明白。
+    exportNoteEl.textContent = state.gesture
       ? `存在未确认草稿：本次导出第 ${confirmed} 版的已确认编辑`
-      : `导出第 ${confirmed} 版的已确认编辑`;
+      : `本次导出第 ${confirmed} 版的已确认编辑`;
+    exportDialogEl.hidden = false;
+    clearError();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+document.getElementById("export-open").addEventListener("click", openExportDialog);
+document.getElementById("export-cancel").addEventListener("click", () => {
+  exportDialogEl.hidden = true;
+  pendingExport = null;
+  status("已取消导出：未写任何文件");
+});
+
+document.getElementById("export-start").addEventListener("click", async () => {
+  try {
+    if (!pendingExport) throw new Error("service.session.none");
+    const { session, format, confirmed } = pendingExport;
+    if (session !== state.sessionToken) {
+      fail("会话已变：本次导出不为另一张照片接纳");
+      exportDialogEl.hidden = true;
+      pendingExport = null;
+      return;
+    }
+    const jpeg = format === "jpeg";
     const chosen = await invoke("plugin:dialog|save", {
       options: {
         title: "导出为",
         // 绝对路径：面板直接开在原片所在目录并带着建议名，用户只需确认或改名
         defaultPath: `${state.sourceDir || ""}/lumicraft-r${confirmed}.${jpeg ? "jpg" : "png"}`,
         filters: [
-          {
-            name: jpeg ? "JPEG" : "PNG",
-            extensions: jpeg ? ["jpg", "jpeg"] : ["png"],
-          },
+          { name: jpeg ? "JPEG" : "PNG", extensions: jpeg ? ["jpg", "jpeg"] : ["png"] },
         ],
       },
     });
+    exportDialogEl.hidden = true;
+    pendingExport = null;
     if (!chosen) {
       status("已取消导出：未写任何文件");
-      return;
-    }
-    // 迟到对话框不得替另一张照片接纳；Rust 侧在接纳点还会用同一令牌复核一次
-    if (session !== state.sessionToken) {
-      fail("会话已变：本次导出不为另一张照片接纳");
       return;
     }
     state.taskId = await invoke("prod_export", {
       req: {
         outputName: `c04-${Date.now()}`,
-        format: formatEl.value,
+        format,
         session,
         targetPath: chosen,
       },
     });
-    status(`${note} → ${chosen}（任务 #${state.taskId}）`);
+    exportTaskState(`正在导出 #${state.taskId}…`);
+    status(`导出第 ${confirmed} 版 → ${chosen}`);
     clearError();
   } catch (error) {
     fail(error?.message || String(error));
   }
 });
 
-document.getElementById("cancel").addEventListener("click", async () => {
+document.getElementById("export-task-cancel").addEventListener("click", async () => {
   if (state.taskId == null) return;
   const result = await invoke("prod_cancel_export", { taskId: state.taskId });
+  exportTaskState(`已请求取消 #${state.taskId}`);
   status(`取消 #${state.taskId}: ${result}`);
 });
 
@@ -1676,8 +1815,13 @@ document.getElementById("refresh").addEventListener("click", async () => {
 
 listen("prod-export", (event) => {
   const d = event.payload;
-  if (d.status === "done") status(`导出 #${d.taskId} 完成：${d.detail} (${d.ms}ms)`);
-  else fail(`导出 #${d.taskId} 失败：${d.detail}`);
+  if (d.status === "done") {
+    exportTaskState("");
+    status(`导出 #${d.taskId} 完成：${d.detail} (${d.ms}ms)`);
+  } else {
+    exportTaskState(`导出 #${d.taskId} 失败`);
+    fail(`导出 #${d.taskId} 失败：${d.detail}`);
+  }
 });
 
 // 窗口关闭的权威处理在 Rust 的 `CloseRequested`（apps/desktop/src-tauri/src/production.rs）。
@@ -1686,7 +1830,11 @@ listen("prod-export", (event) => {
 resizeSurfaces();
 window.addEventListener("resize", () => requestPreview());
 
+// 空白态启动；dev 证据（原型跳转、诊断）只在 LUMICRAFT_DEV=1 时出现（UI01 D1）。
+setBlank(true);
+
 // 只作测试：真 GUI 取证用 `LUMICRAFT_AUTOOPEN` 指定原片，走与面板完全相同的 `prod_open`
 // 流程（不绕过任何校验）。系统文件面板对 CGEvent 键盘不可达，自动化不能靠它选图。
 const boot = await invoke("prod_boot_hint").catch(() => ({}));
+if (boot?.dev) document.body.dataset.dev = "1";
 if (boot?.autoOpen) await openPath(boot.autoOpen);

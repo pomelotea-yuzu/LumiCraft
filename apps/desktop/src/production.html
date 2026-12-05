@@ -2,152 +2,328 @@
 <html lang="zh">
 <head>
   <meta charset="utf-8" />
-  <title>LumiCraft · 生产服务验证</title>
+  <title>LumiCraft</title>
   <link rel="stylesheet" href="styles.css" />
   <style>
-    /* 整页是一列：画布吃满剩余高度。原先 main 用 calc(100vh - 172px) 猜页脚高度，
-       诊断块一展开整页就溢出，画布被推出可视区——DOM 坐标与屏幕坐标不再对应，
-       裁剪／渐变手势会落到画布外（真 GUI 复跑发现）。 */
-    body { margin: 0; font-family: system-ui, sans-serif; background: #f4f2ee; color: #2c2a28; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-    header, footer { padding: 10px 14px; background: #e8e3da; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; flex: none; }
-    main { position: relative; display: flex; align-items: stretch; flex: 1 1 auto; min-height: 0; background: #171717; overflow: hidden; }
-    #stage { position: relative; flex: 1; min-width: 0; display: flex; justify-content: center; align-items: center; }
-    #panel { width: 300px; max-width: 42vw; flex: none; overflow-y: auto; background: #efece5; color: #2c2a28; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+    /* UI01 工作区骨架：一行顶栏 / 大画布 / 固定右栏 / 低干扰状态区。
+       视觉规则（D2）：低饱和中灰、画布背景中性、强调色只给当前工具/焦点/主操作。 */
+    :root {
+      --bg: #eceae7;
+      --surface: #f7f6f4;
+      --surface-dim: #dedcd8;
+      --line: #d4d2cd;
+      --text: #33312e;
+      --muted: #74716b;
+      --accent: #3d5a76;
+      --accent-soft: #e3e9ee;
+      --danger: #8a2b24;
+      --canvas-bg: #1d1d1c;
+      --radius: 6px;
+    }
+    body {
+      margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+      font-family: system-ui, sans-serif; font-size: 13px; background: var(--bg); color: var(--text);
+    }
+    button, select, input { font: inherit; color: inherit; }
+    button {
+      border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
+      padding: 4px 10px; cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: #efeeec; }
+    button:disabled { opacity: 0.45; cursor: default; }
+    button[data-active="1"] { background: var(--accent); color: #f7f6f4; border-color: var(--accent); }
+    button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 1px;
+    }
+    input[type="range"] { accent-color: var(--accent); }
+    label { display: inline-flex; gap: 6px; align-items: center; }
+
+    /* ---- 顶栏：单行，长文件名省略，不折行 ---- */
+    #topbar {
+      flex: none; display: flex; align-items: center; gap: 8px;
+      padding: 6px 10px; background: var(--surface); border-bottom: 1px solid var(--line);
+    }
+    #topbar .spacer { flex: 1; }
+    #file-name {
+      font-weight: 500; max-width: 26ch; overflow: hidden; text-overflow: ellipsis;
+      white-space: nowrap; color: var(--text);
+    }
+    #tool-tabs { display: flex; gap: 4px; }
+    #tool-tabs button { min-width: 64px; }
+    /* 诊断与原型入口只在显式开发模式下出现 */
+    [data-dev][hidden] { display: none !important; }
+    body[data-dev="1"] [data-dev][hidden] { display: revert; }
+
+    /* ---- 主区：画布吃满，右栏固定宽独立滚动 ---- */
+    main { flex: 1 1 auto; display: flex; min-height: 0; }
+    #stage-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    #stage { position: relative; flex: 1; min-height: 0; background: var(--canvas-bg); }
+    canvas { display: block; }
+    #view-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+    #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; background: transparent; }
+    /* 视图切换在画布边缘，不另铺工具栏 */
+    #view-toggle { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 4px; }
+    #view-toggle button { background: rgba(247, 246, 244, 0.92); font-size: 12px; padding: 3px 10px; }
+    body[data-levelling="1"] #view-canvas { cursor: crosshair; }
+    #stage-wrap[data-tool="crop"] #view-canvas { cursor: crosshair; }
+    #stage-wrap[data-tool="gradient"] #view-canvas { cursor: crosshair; }
+
+    /* 空白态：只有打开入口 */
+    #blank {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 10px; color: #b8b2a8;
+    }
+    #blank[hidden] { display: none; }
+    .blank-title { margin: 0; font-size: 15px; }
+    .blank-hint { margin: 0; font-size: 12px; color: #7d776d; }
+    #blank-open { padding: 8px 22px; font-size: 14px; }
+
+    /* ---- 右栏：固定容器，不按工具堆可见面板 ---- */
+    #panel {
+      width: 304px; flex: none; overflow-y: auto; background: var(--surface);
+      border-left: 1px solid var(--line); padding: 10px; display: flex; flex-direction: column; gap: 8px;
+    }
     #panel[hidden] { display: none; }
-    .panel-group { border: 1px solid #d5cfc2; border-radius: 6px; margin: 0; padding: 4px 8px 8px; }
-    .panel-group legend { font-size: 12px; color: #6c655b; padding: 0 4px; }
-    .param-row { display: grid; grid-template-columns: 72px 1fr 34px 22px; gap: 4px; align-items: center; margin: 2px 0; }
+    #panel > [hidden] { display: none; }
+    .panel-group { border: 1px solid var(--line); border-radius: var(--radius); margin: 0; padding: 4px 8px 8px; }
+    .panel-group legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
+    .param-row { display: grid; grid-template-columns: 72px 1fr 40px 22px; gap: 4px; align-items: center; margin: 2px 0; }
     .param-name { font-size: 12px; }
     .param-row input[type="range"] { width: 100%; }
     .param-row output { font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
-    .param-reset { border: none; background: transparent; cursor: pointer; color: #6c655b; }
-    .disc { border: 1px solid #d5cfc2; border-radius: 6px; padding: 6px 8px; }
-    .disc-title { margin: 0 0 4px; font-size: 12px; color: #6c655b; }
-    .disc-face { position: relative; height: 88px; border-radius: 50%; background: radial-gradient(circle, #fbf8f2 0%, #e2dccf 100%); border: 1px solid #cfc8b9; margin: 2px auto 6px; width: 88px; touch-action: none; cursor: pointer; }
-    .disc-marker { position: absolute; width: 9px; height: 9px; border-radius: 50%; background: #2c2a28; border: 1px solid #fbf8f2; transform: translate(-50%, -50%); left: 50%; top: 50%; pointer-events: none; }
+    .param-reset { border: none; background: transparent; cursor: pointer; color: var(--muted); padding: 0; }
+    .disc { border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 8px; margin: 0 0 6px; }
+    .disc-title { margin: 0 0 4px; font-size: 12px; color: var(--muted); }
+    .disc-face {
+      position: relative; height: 88px; width: 88px; border-radius: 50%; margin: 2px auto 6px;
+      background: radial-gradient(circle, #fbf8f2 0%, #e2dccf 100%); border: 1px solid #cfc8b9;
+      touch-action: none; cursor: pointer;
+    }
+    .disc-marker {
+      position: absolute; width: 9px; height: 9px; border-radius: 50%; background: var(--text);
+      border: 1px solid #fbf8f2; transform: translate(-50%, -50%); left: 50%; top: 50%; pointer-events: none;
+    }
     .disc-axis { font-size: 11px; color: #575047; display: flex; justify-content: space-between; gap: 6px; }
     .disc output { font-size: 12px; font-variant-numeric: tabular-nums; }
-    canvas { image-rendering: auto; }
-    /* 覆盖层必须透明：全局 `canvas { background:#000 }` 会命中它，
-       而它 inset:0 压在画布上面，等于把整块舞台糊成黑色（真 GUI 复跑发现）。 */
-    #overlay { position: absolute; inset: 0; pointer-events: none; background: transparent; }
-    #stage { position: relative; width: 100%; height: 100%; }
-    label { display: inline-flex; gap: 6px; align-items: center; }
-    #status { font-variant-numeric: tabular-nums; }
-    #error { color: #8a2b24; min-height: 1.2em; }
-    #diag { font-family: ui-monospace, monospace; font-size: 11px; white-space: pre-wrap; max-height: 90px; overflow: auto; flex-basis: 100%; }
-    a { color: #3c5b78; }
-    #save-chip { padding: 2px 8px; border-radius: 10px; background: #d8d2c6; font-size: 12px; }
-    #save-chip[data-state="saving"] { background: #cfd9e6; }
-    #save-chip[data-state="failed"] { background: #e7c9c4; }
-    #save-chip[data-state="unsaved"] { background: #e6dcc0; }
-    #leave { display: none; gap: 8px; align-items: center; padding: 4px 8px; border: 1px solid #b9ae9c; border-radius: 6px; background: #fbf8f2; }
-    #leave[data-open="1"] { display: inline-flex; }
-    [data-tool="view"] #local-out { color: #9a938a; }
-    body[data-levelling="1"] #view-canvas { cursor: crosshair; }
-    /* 点曲线控件：与右栏同一套低饱和配色，图形只画不接管指针以外的东西 */
-    .curve-editor { border: 1px solid #d5cfc2; border-radius: 6px; padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
-    .curve-title { margin: 0; font-size: 12px; color: #6c655b; }
+    /* 曲线与颜色混合折叠组：收起时不占空间，控件不接收焦点 */
+    details.fold > summary { cursor: pointer; font-size: 13px; padding: 4px 2px; color: var(--text); user-select: none; }
+    details.fold > summary::before { content: "▸ "; color: var(--muted); }
+    details.fold[open] > summary::before { content: "▾ "; }
+
+    /* 曲线编辑器（沿用既有控件类名） */
+    .curve-editor { border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
+    .curve-title { margin: 0; font-size: 12px; color: var(--muted); }
     .curve-tabs { display: flex; gap: 4px; }
-    .curve-tabs button { flex: 1; font-size: 12px; padding: 2px 0; border: 1px solid #cfc8b9; border-radius: 4px; background: #fbf8f2; cursor: pointer; }
-    .curve-tabs button[data-active="1"] { background: #2c2a28; color: #fbf8f2; border-color: #2c2a28; }
+    .curve-tabs button { flex: 1; font-size: 12px; padding: 2px 0; }
     .curve-graph { width: 100%; aspect-ratio: 1; background: #fbf8f2; border: 1px solid #e2dccf; border-radius: 4px; touch-action: none; cursor: crosshair; }
     .curve-grid { stroke: #e6e0d4; stroke-width: 6; }
     .curve-diagonal { stroke: #cfc8b9; stroke-width: 6; stroke-dasharray: 40 40; }
-    .curve-line { stroke: #3c5b78; stroke-width: 18; stroke-linejoin: round; }
-    .curve-point { fill: #fbf8f2; stroke: #3c5b78; stroke-width: 14; cursor: grab; }
-    .curve-point[data-selected="1"] { fill: #3c5b78; }
+    .curve-line { stroke: var(--accent); stroke-width: 18; stroke-linejoin: round; }
+    .curve-point { fill: #fbf8f2; stroke: var(--accent); stroke-width: 14; cursor: grab; }
+    .curve-point[data-selected="1"] { fill: var(--accent); }
     .curve-readout { display: flex; gap: 8px; font-size: 12px; align-items: center; }
     .curve-readout input { width: 64px; font-size: 12px; }
     .curve-actions { display: flex; gap: 6px; }
     .curve-actions button { flex: 1; font-size: 12px; padding: 3px 0; }
-    /* 颜色混合面板：八个具名色域 + 三轴滑块／精调，沿用右栏同一套低饱和配色 */
-    .mix-panel { border: 1px solid #d5cfc2; border-radius: 6px; padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
-    .mix-title { margin: 0; font-size: 12px; color: #6c655b; }
+    /* 颜色混合面板 */
+    .mix-panel { border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
+    .mix-title { margin: 0; font-size: 12px; color: var(--muted); }
     .mix-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
-    .mix-tabs button { font-size: 12px; padding: 2px 0; border: 1px solid #cfc8b9; border-radius: 4px; background: #fbf8f2; cursor: pointer; }
-    .mix-tabs button[data-active="1"] { background: #2c2a28; color: #fbf8f2; border-color: #2c2a28; }
+    .mix-tabs button { font-size: 12px; padding: 2px 0; }
     .mix-rows { display: flex; flex-direction: column; gap: 2px; }
     .mix-row { display: grid; grid-template-columns: 48px 1fr 60px 22px; gap: 4px; align-items: center; }
     .mix-name { font-size: 12px; }
     .mix-row input[type="range"] { width: 100%; }
     .mix-number { width: 60px; font-size: 12px; font-variant-numeric: tabular-nums; }
-    .mix-axis-reset { border: none; background: transparent; cursor: pointer; color: #6c655b; padding: 0; }
+    .mix-axis-reset { border: none; background: transparent; cursor: pointer; color: var(--muted); padding: 0; }
     .mix-actions { display: flex; gap: 6px; }
     .mix-actions button { flex: 1; font-size: 12px; padding: 3px 0; }
+
+    /* 工具态：同一容器切换，标题 + 返回调整 */
+    #tool-back { align-self: flex-start; border: none; background: transparent; color: var(--accent); padding: 2px 0; }
+    .tool-group { border: 1px solid var(--line); border-radius: var(--radius); margin: 0; padding: 6px 10px 10px; display: flex; flex-direction: column; gap: 6px; }
+    /* 作者规则会盖过 UA 的 [hidden]：显式压回来，否则隐藏的工具组照常渲染 */
+    .tool-group[hidden] { display: none; }
+    .tool-group legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
+    .tool-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .tool-row button { flex: none; }
+    #angle { width: 68px; }
+    #local-row { display: grid; grid-template-columns: 72px 1fr 40px; gap: 4px; align-items: center; }
+    #local-row output { font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+
+    /* ---- 状态区：低干扰一行，保存/导出分开反馈 ---- */
+    #statusbar {
+      flex: none; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      padding: 5px 10px; background: var(--surface); border-top: 1px solid var(--line); min-height: 28px;
+    }
+    #save-chip { padding: 2px 8px; border-radius: 10px; background: var(--surface-dim); font-size: 12px; }
+    #save-chip[data-state="saving"] { background: #cfd9e6; }
+    #save-chip[data-state="failed"] { background: #e7c9c4; }
+    #save-chip[data-state="unsaved"] { background: #e6dcc0; }
+    #archive-note, #status { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #error { color: var(--danger); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 1.2em; flex: 1; }
+    #diag { font-family: ui-monospace, monospace; font-size: 11px; white-space: pre-wrap; max-height: 90px; overflow: auto; flex-basis: 100%; }
+    #diag[hidden] { display: none; }
+    body[data-dev="1"] #diag[hidden] { display: revert; }
+    /* 导出任务反馈：进行中可取消；完成/失败只换文案 */
+    #export-task { display: none; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); }
+    #export-task[data-open="1"] { display: inline-flex; }
+    /* 离页确认：固定在状态区上方，不遮挡画布操作 */
+    #leave {
+      position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%);
+      display: none; gap: 8px; align-items: center; padding: 8px 12px;
+      border: 1px solid #b9ae9c; border-radius: var(--radius); background: #fbf8f2;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.14); z-index: 5;
+    }
+    #leave[data-open="1"] { display: inline-flex; }
+    /* 导出对话框 */
+    #export-dialog {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: rgba(29, 29, 28, 0.35); z-index: 6;
+    }
+    #export-dialog[hidden] { display: none; }
+    .dlg-card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 300px; }
+    .dlg-title { margin: 0; font-size: 14px; font-weight: 500; }
+    .dlg-note { margin: 0; font-size: 12px; color: var(--muted); max-width: 40ch; }
+    .dlg-actions { display: flex; gap: 8px; justify-content: flex-end; }
+    #export-start { background: var(--accent); color: #f7f6f4; border-color: var(--accent); }
+
+    /* ---- 窄窗（基准 960×640）：压间距与次频操作，画布与右栏仍并排 ---- */
+    @media (max-width: 1060px) {
+      #topbar { gap: 6px; padding: 4px 8px; }
+      #topbar button { padding: 3px 8px; }
+      #file-name { max-width: 16ch; }
+      #panel { width: 280px; padding: 8px; }
+      #statusbar { gap: 6px; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <a href="index.html">← C02 原型</a>
-    <button id="open">打开照片…</button>
-    <label>视图
-      <select id="view"><option value="fit">适窗</option><option value="full100">100%</option></select>
-    </label>
-    <label>工具
-      <select id="tool">
-        <option value="view">查看</option>
-        <option value="crop">裁剪</option>
-        <option value="gradient">渐变</option>
-      </select>
-    </label>
+  <header id="topbar">
+    <button id="open">打开…</button>
+    <span id="file-name" hidden></span>
+    <div class="spacer"></div>
+    <div id="tool-tabs" role="tablist" aria-label="工具">
+      <button id="tool-view" data-tool-tab="view" data-active="1">调整</button>
+      <button id="tool-crop" data-tool-tab="crop">裁剪</button>
+      <button id="tool-local" data-tool-tab="gradient">局部</button>
+    </div>
+    <div class="spacer"></div>
     <button id="compare">看「前」</button>
-    <button id="undo">撤销</button>
-    <button id="redo">重做</button>
+    <button id="undo" title="⌘Z">撤销</button>
+    <button id="redo" title="⇧⌘Z">重做</button>
+    <button id="export-open">导出…</button>
+  </header>
+  <main>
+    <section id="stage-wrap" data-tool="view">
+      <div id="stage">
+        <canvas id="view-canvas"></canvas>
+        <canvas id="overlay"></canvas>
+        <div id="blank" hidden>
+          <p class="blank-title">打开一张照片开始编辑</p>
+          <button id="blank-open">打开照片…</button>
+          <p class="blank-hint">支持 JPEG、PNG、TIFF 与实测通过的 RAW</p>
+        </div>
+        <div id="view-toggle">
+          <button id="view-fit" data-view-tab="fit" data-active="1">适窗</button>
+          <button id="view-100" data-view-tab="full100">100%</button>
+        </div>
+      </div>
+      <!-- C09 底部照片条挂载点：能力接上前不占空间、不显示空条 -->
+      <div id="strip-slot" hidden></div>
+    </section>
+    <aside id="panel" aria-label="调整" hidden>
+      <div id="panel-home">
+        <div id="adjust-slot"></div>
+        <details class="fold" id="curve-fold">
+          <summary>曲线</summary>
+          <div id="curve-slot"></div>
+        </details>
+        <details class="fold" id="mix-fold">
+          <summary>颜色混合</summary>
+          <div id="mix-slot"></div>
+        </details>
+      </div>
+      <div id="panel-tool" hidden>
+        <button id="tool-back">← 返回调整</button>
+        <fieldset id="crop-controls" class="tool-group" hidden>
+          <legend>裁剪构图</legend>
+          <div class="tool-row">
+            <label>比例
+              <select id="aspect">
+                <option value="">自由</option>
+                <option value="1:1">1:1</option>
+                <option value="4:3">4:3</option>
+                <option value="3:2">3:2</option>
+                <option value="16:9">16:9</option>
+                <option value="3:4">3:4</option>
+                <option value="2:3">2:3</option>
+                <option value="9:16">9:16</option>
+              </select>
+            </label>
+            <button id="crop-reset">重置构图</button>
+          </div>
+          <div class="tool-row">
+            <button id="rotate-left" title="逆时针转 90°">↺ 左转</button>
+            <button id="rotate-right" title="顺时针转 90°">↻ 右转</button>
+            <button id="level" title="在画面上拉一条应当水平的线">拉水平</button>
+          </div>
+          <div class="tool-row">
+            <label>角度
+              <input id="angle" type="number" step="0.1" min="-45" max="45" value="0" />
+              <span>°</span>
+            </label>
+          </div>
+          <div class="tool-row">
+            <button id="clear-crop">清除构图</button>
+            <button id="crop-cancel">取消</button>
+          </div>
+        </fieldset>
+        <fieldset id="local-controls" class="tool-group" hidden>
+          <legend>局部 · 线性渐变</legend>
+          <div id="local-row">
+            <span class="param-name">曝光</span>
+            <input id="local" type="range" min="-5" max="5" step="0.05" value="0" disabled />
+            <output id="local-out">0.00</output>
+          </div>
+          <div class="tool-row">
+            <button id="clear-gradient">清除渐变</button>
+          </div>
+        </fieldset>
+      </div>
+    </aside>
+  </main>
+  <footer id="statusbar">
     <span id="save-chip" data-state="detached">未接入存档</span>
-  </header>
-  <header id="crop-bar" hidden>
-    <label>比例
-      <select id="aspect">
-        <option value="">自由</option>
-        <option value="1:1">1:1</option>
-        <option value="4:3">4:3</option>
-        <option value="3:2">3:2</option>
-        <option value="16:9">16:9</option>
-        <option value="3:4">3:4</option>
-        <option value="2:3">2:3</option>
-        <option value="9:16">9:16</option>
-      </select>
-    </label>
-    <button id="rotate-left" title="逆时针转 90°">↺ 左转</button>
-    <button id="rotate-right" title="顺时针转 90°">↻ 右转</button>
-    <button id="level" title="在画面上拉一条应当水平的线">拉水平</button>
-    <label>角度
-      <input id="angle" type="number" step="0.1" min="-45" max="45" value="0" style="width: 68px" />
-      <span>°</span>
-    </label>
-    <button id="crop-reset">重置构图</button>
-    <button id="crop-cancel">取消</button>
-  </header>
-  <header>
-    <label>局部曝光 <input id="local" type="range" min="-5" max="5" step="0.05" value="0" disabled /><output id="local-out">0.00</output></label>
-    <button id="clear-crop">全图</button>
-    <button id="clear-gradient">清除渐变</button>
-    <button id="commit">确认快照</button>
-    <label>导出 <select id="format"><option value="png">PNG</option><option value="jpeg">JPEG</option></select></label>
-    <button id="export">保存单项</button>
-    <button id="cancel">取消导出</button>
-    <button id="refresh">诊断</button>
+    <span id="archive-note"></span>
+    <span id="status">尚未打开照片</span>
+    <span id="error"></span>
+    <span id="export-task" data-open="0">
+      <span id="export-task-text"></span>
+      <button id="export-task-cancel">取消导出</button>
+    </span>
+    <button id="refresh" data-dev hidden>诊断</button>
     <span id="leave" data-open="0">
       <span id="leave-text">有编辑尚未保存</span>
       <button id="leave-retry">重试保存</button>
       <button id="leave-stay">留下</button>
       <button id="leave-giveup">放弃并继续</button>
     </span>
-  </header>
-  <main>
-    <div id="stage">
-      <canvas id="view-canvas"></canvas>
-      <canvas id="overlay"></canvas>
-    </div>
-    <aside id="panel" aria-label="全局调整" hidden></aside>
-  </main>
-  <footer>
-    <span id="status">尚未打开照片</span>
-    <span id="archive-note"></span>
-    <span id="error"></span>
-    <div id="diag"></div>
+    <div id="diag" data-dev hidden></div>
   </footer>
+  <!-- 导出对话框：范围＝当前照片，格式与位置在此确认 -->
+  <div id="export-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">导出当前照片</p>
+      <label><input type="radio" name="export-format" value="png" checked /> PNG</label>
+      <label><input type="radio" name="export-format" value="jpeg" /> JPEG</label>
+      <p class="dlg-note" id="export-note"></p>
+      <div class="dlg-actions">
+        <button id="export-cancel">取消</button>
+        <button id="export-start">开始导出</button>
+      </div>
+    </div>
+  </div>
   <script type="module" src="production.js"></script>
 </body>
 </html>

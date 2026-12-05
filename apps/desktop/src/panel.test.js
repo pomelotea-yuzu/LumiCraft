@@ -123,9 +123,18 @@ test("规格建出 14 个具名滑块、三个圆盘，值/复位/禁用都生�
   assert.equal(disc.yOut.textContent, "0.50");
   assert.match(disc.face.attributes["aria-valuetext"], /color\.temperature 0；exposure\.ev 0\.50/);
 
-  const reset = panel.root.children[0].children[1].children[3];
+  const reset = panel.root.children[0].children[2].children[3];
   reset.listeners.click();
   assert.deepEqual(resets, ["exposure.ev"]);
+
+  // UI01：圆盘放进对应分组、位于滑块上方（图例之后、首行滑块之前）
+  const toneGroup = panel.root.children[0];
+  assert.equal(toneGroup.tagName, "fieldset");
+  assert.equal(toneGroup.children[1].dataset.testid, "disc-tone");
+  assert.equal(toneGroup.children[2].dataset.param, "exposure.ev");
+  // 质感组没有圆盘
+  const detailGroup = panel.root.children[3];
+  assert.equal(detailGroup.children[1].dataset.param, "detail.texture");
 
   panel.setDisabled(true);
   for (const input of panel.inputs.values()) {

@@ -65,6 +65,48 @@ export function createPanel(doc, model, handlers = {}) {
   const inputs = new Map();
   const outputs = new Map();
   const discs = new Map();
+  const discSections = new Map();
+
+  const groupOf = (key) =>
+    model.groups.find((group) => group.items.some((item) => item.key === key))?.id ?? null;
+
+  // 圆盘先建好，再插进 x 轴参数所属分组的图例之后（滑块上方）——C05 规范：圆盘与
+  // 对应滑块同组，圆盘在上。质感组没有圆盘。
+  for (const disc of model.discs) {
+    const section = make(doc, "section", "disc");
+    section.dataset.disc = disc.id;
+    section.dataset.testid = `disc-${disc.id}`;
+    const title = make(doc, "h4", "disc-title");
+    title.textContent = disc.title;
+    const xItem = itemOf(model, disc.x.key);
+    const yItem = itemOf(model, disc.y.key);
+    const xRow = make(doc, "div", "disc-axis");
+    xRow.textContent = `${disc.x.negative} ← ${xItem?.label ?? disc.x.key} → ${disc.x.positive}`;
+    const xOut = doc.createElement("output");
+    xOut.dataset.discAxis = `${disc.id}-x`;
+    xOut.textContent = xItem ? formatValue(xItem, 0) : "0";
+    const yRow = make(doc, "div", "disc-axis");
+    yRow.textContent = `${disc.y.negative} ← ${yItem?.label ?? disc.y.key} → ${disc.y.positive}`;
+    const yOut = doc.createElement("output");
+    yOut.dataset.discAxis = `${disc.id}-y`;
+    yOut.textContent = yItem ? formatValue(yItem, 0) : "0";
+    const face = make(doc, "div", "disc-face");
+    face.dataset.testid = `disc-face-${disc.id}`;
+    const marker = make(doc, "div", "disc-marker");
+    face.appendChild(marker);
+    face.setAttribute("role", "slider");
+    face.setAttribute("aria-label", `${disc.title}圆盘`);
+    face.setAttribute("aria-valuetext", `${disc.x.key} 0；${disc.y.key} 0`);
+    section.appendChild(title);
+    section.appendChild(face);
+    section.appendChild(xRow);
+    section.appendChild(xOut);
+    section.appendChild(yRow);
+    section.appendChild(yOut);
+    discSections.set(disc.id, { section, groupId: groupOf(disc.x.key) });
+    discs.set(disc.id, { face, marker, xOut, yOut, xItem, yItem });
+    handlers.onDisc?.(disc, face);
+  }
 
   for (const group of model.groups) {
     const fieldset = make(doc, "fieldset", "panel-group");
@@ -73,6 +115,10 @@ export function createPanel(doc, model, handlers = {}) {
     const legend = make(doc, "legend");
     legend.textContent = group.title;
     fieldset.appendChild(legend);
+    for (const disc of model.discs) {
+      const placed = discSections.get(disc.id);
+      if (placed.groupId === group.id) fieldset.appendChild(placed.section);
+    }
     for (const item of group.items) {
       const row = make(doc, "label", "param-row");
       row.dataset.param = item.key;
@@ -109,42 +155,6 @@ export function createPanel(doc, model, handlers = {}) {
       handlers.onBind?.(input, item, output);
     }
     root.appendChild(fieldset);
-  }
-
-  for (const disc of model.discs) {
-    const section = make(doc, "section", "disc");
-    section.dataset.disc = disc.id;
-    section.dataset.testid = `disc-${disc.id}`;
-    const title = make(doc, "h4", "disc-title");
-    title.textContent = disc.title;
-    const xItem = itemOf(model, disc.x.key);
-    const yItem = itemOf(model, disc.y.key);
-    const xRow = make(doc, "div", "disc-axis");
-    xRow.textContent = `${disc.x.negative} ← ${xItem?.label ?? disc.x.key} → ${disc.x.positive}`;
-    const xOut = doc.createElement("output");
-    xOut.dataset.discAxis = `${disc.id}-x`;
-    xOut.textContent = xItem ? formatValue(xItem, 0) : "0";
-    const yRow = make(doc, "div", "disc-axis");
-    yRow.textContent = `${disc.y.negative} ← ${yItem?.label ?? disc.y.key} → ${disc.y.positive}`;
-    const yOut = doc.createElement("output");
-    yOut.dataset.discAxis = `${disc.id}-y`;
-    yOut.textContent = yItem ? formatValue(yItem, 0) : "0";
-    const face = make(doc, "div", "disc-face");
-    face.dataset.testid = `disc-face-${disc.id}`;
-    const marker = make(doc, "div", "disc-marker");
-    face.appendChild(marker);
-    face.setAttribute("role", "slider");
-    face.setAttribute("aria-label", `${disc.title}圆盘`);
-    face.setAttribute("aria-valuetext", `${disc.x.key} 0；${disc.y.key} 0`);
-    section.appendChild(title);
-    section.appendChild(face);
-    section.appendChild(xRow);
-    section.appendChild(xOut);
-    section.appendChild(yRow);
-    section.appendChild(yOut);
-    root.appendChild(section);
-    discs.set(disc.id, { face, marker, xOut, yOut, xItem, yItem });
-    handlers.onDisc?.(disc, face);
   }
 
   function setValues(values) {

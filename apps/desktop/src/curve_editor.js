@@ -321,7 +321,12 @@ export function createCurveEditor(doc, handlers = {}) {
     handlers.onCommit?.();
   };
   svg.addEventListener("pointerup", endDrag);
-  svg.addEventListener("pointercancel", endDrag);
+  // 取消与松手分开（UI01 D3 / review P2）：pointercancel 不确认草稿，整笔作废回确认文档
+  svg.addEventListener("pointercancel", () => {
+    if (!dragging) return;
+    dragging = false;
+    handlers.onCancel?.();
+  });
 
   svg.addEventListener("dblclick", (event) => {
     if (disabled) return;

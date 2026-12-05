@@ -9,9 +9,10 @@
   "app": {
     "windows": [
       {
-        "title": "LumiCraft Tauri Editing Prototype",
+        "title": "LumiCraft",
         "width": 1280,
-        "height": 800
+        "height": 800,
+        "url": "production.html"
       }
     ],
     "security": {
