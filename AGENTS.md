@@ -28,7 +28,7 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 - `openspec/changes/archive/2026-12-04-deliver-composition-and-color-tools/HANDOFF.md` —— C06 已归档交接：S/B/G/O 四层坐标、点曲线与八色域混合、共用的成像计划与反投取样、桌面工具与回执门禁、schema 2 旧档迁读；证据与未测项见 `implementation/verification.md`，规范并入 `openspec/specs/composition-and-color-tools/spec.md` 与 `openspec/specs/nondestructive-workspace/spec.md`。从 C07 起接手坐标与快照契约先看这里。
 - `openspec/changes/archive/2026-12-05-backfill-editor-polish-and-fit-grid/HANDOFF.md` —— FIX01 已归档交接（问题与质量副线，**事后补录**）：UI01 收尾时直接落地的亮／暗两套外观与控件呈现收口，以及适窗重采样单值散射导致的透明网格修复。独立审阅在实现之后才做，历史门禁、实机与像素专项本次未重跑；证据边界见该目录 `implementation/verification.md`。规范并入 `openspec/specs/desktop-editor-shell/spec.md` 与 `openspec/specs/basic-adjustments/spec.md`。
 - `openspec/changes/archive/2026-12-05-deliver-folder-workspace/HANDOFF.md` —— C09 已归档交接：临时组清单与正式解码接纳、activation_id 贯穿手势/导出/预览、`selectedPhotoIds()` 与单张导出边界、有界缩略图与 RAW 占位；真 GUI 13/14，未测项见 verification.md。
-- `openspec/changes/archive/2026-12-05-deliver-selective-sync-and-presets/HANDOFF.md` —— C10 已归档交接：按项补丁契约、本机预设 v2、组图同步接纳门与占用、非活动图精确修订落档、试用意图号与令牌消费；桌面共用项选择器与「我的预设」入口。证据与未测项（预设 GUI 链路、写屏障并发）见该目录 `implementation/verification.md`，规范并入 `openspec/specs/sync-and-presets/spec.md`。
+- `openspec/changes/archive/2026-12-05-deliver-selective-sync-and-presets/HANDOFF.md` —— C10 已归档交接：按项补丁契约、本机预设 v2、组图同步接纳门与占用、非活动图精确修订落档、试用意图号与令牌消费；桌面共用项选择器与「我的预设」入口。证据与未测项（预设 GUI 已人工实机走通、写屏障并发仍待测）见该目录 `implementation/verification.md`，规范并入 `openspec/specs/sync-and-presets/spec.md`。
 - `openspec/changes/archive/2026-12-05-fix-local-preview-lag/HANDOFF.md` —— FIX02 已归档交接：指针反馈与照片预览解耦，覆盖反馈 p95 228/286 ms → 1/1 ms、确认 ≤266 ms。两个易踩坑：WKWebView 的 rAF 跟着慢合成帧走（改用微任务）、CGEvent 时标不是 WebView 收到输入的时刻。规范并入 `openspec/specs/local-adjustments/spec.md`；Q-001 关闭。
 
 ## 红线

@@ -34,8 +34,10 @@
 
 - `pass`：C10-01～05 的 Rust 集成测试与单测、Node 5 条新用例；`./scripts/check.sh` 全绿；
   Release 构建成功；真 GUI 的组图勾选、同步对话框与结果回执通过。
-- `untested`：预设 GUI 完整链路（AX 文本框输入未打通）、真机有改动的同步写入复核、
-  写屏障并发崩溃窗口、批量坏档隔离、原生选图面板、1000 目标极值。详见 verification.md。
+- `pass`（人工实机）：预设的命名保存、短列表取用、试用、取消与应用，交付方在 Release 二进制上走通并确认无问题（2026-12-05）。
+- `untested`：预设 GUI 的自动化脚本取证（AX 文本框输入未打通，原始记录保持 12/24）、
+  真机有改动的同步写入复核、写屏障并发崩溃窗口、批量坏档隔离、原生选图面板、
+  1000 目标极值。详见 verification.md。
 - 构建位置：`target/release/lumicraft-desktop-proto`；启动仍支持
   `LUMICRAFT_AUTOOPEN`／`LUMICRAFT_AUTOWORKSPACE` 注入，走正式入口。
 
