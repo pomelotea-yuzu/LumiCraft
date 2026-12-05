@@ -2774,7 +2774,7 @@ mod tests {
         // 输出列/行均值残差会呈强周期。
         let (w, h) = (5568u32, 3712u32);
         let mut src = WorkingImage::zeros(w, h).unwrap();
-        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -2783,7 +2783,9 @@ mod tests {
         };
         for y in 0..h {
             for x in 0..w {
-                let base = 0.4 + 0.1 * (x as f64 / w as f64) + 0.05 * (y as f64 / h as f64);
+                let base = 0.4
+                    + 0.1 * (f64::from(x) / f64::from(w))
+                    + 0.05 * (f64::from(y) / f64::from(h));
                 let v = base + 0.004 * next();
                 src.set_pixel(x, y, [v as f32, v as f32, v as f32, 1.0]);
             }

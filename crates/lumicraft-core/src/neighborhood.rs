@@ -1131,7 +1131,7 @@ mod tests {
         for (index, px) in pixels.iter().enumerate() {
             let x = index % w as usize;
             let y = index / w as usize;
-            if (x + y) % 2 == 0 {
+            if (x + y).is_multiple_of(2) {
                 even += f64::from(px[0]);
                 ne += 1;
             } else {
@@ -1146,13 +1146,13 @@ mod tests {
     fn clarity_checker_pattern_response() {
         // 平滑背景 + 2px 棋盘小图案（模拟传感器残留）：清晰度是中尺度对比，
         // 不应放大这类最细尺度的 pattern（UI01 真机发现的网格伪影）。
-        let (w, h) = (256u32, 128u32);
+        let (width, height) = (256u32, 128u32);
         for amplitude in [0.005f32, 0.01, 0.02] {
-            let mut image = WorkingImage::zeros(w, h).unwrap();
-            for y in 0..h {
-                for x in 0..w {
+            let mut image = WorkingImage::zeros(width, height).unwrap();
+            for y in 0..height {
+                for x in 0..width {
                     let base = 0.5;
-                    let pattern = if (x + y) % 2 == 0 {
+                    let pattern = if (x + y).is_multiple_of(2) {
                         amplitude
                     } else {
                         -amplitude
@@ -1161,7 +1161,7 @@ mod tests {
                     image.set_pixel(x, y, [v, v, v, 1.0]);
                 }
             }
-            let input_amp = checker_amplitude(&input_pixels(&image), w);
+            let input_amp = checker_amplitude(&input_pixels(&image), width);
             let out = process_whole(
                 &image,
                 NeighborhoodOps {
@@ -1169,7 +1169,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let out_amp = checker_amplitude(&out, w);
+            let out_amp = checker_amplitude(&out, width);
             println!(
                 "checker {amplitude}: in={input_amp:.5} out={out_amp:.5} ratio={:.2}",
                 out_amp / input_amp
@@ -1180,17 +1180,17 @@ mod tests {
     #[test]
     fn clarity_noise_band_response() {
         // 平滑背景 + 确定性伪随机细噪声：测 clarity 输出的细尺度能量变化
-        let (w, h) = (256u32, 128u32);
-        let mut seed = 0x9E3779B9u64;
+        let (width, height) = (256u32, 128u32);
+        let mut seed = 0x9E37_79B9u64;
         let mut next = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             (seed % 1000) as f64 / 1000.0 - 0.5
         };
-        let mut image = WorkingImage::zeros(w, h).unwrap();
-        for y in 0..h {
-            for x in 0..w {
+        let mut image = WorkingImage::zeros(width, height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
                 let v = 0.5 + 0.008 * next();
                 image.set_pixel(x, y, [v as f32, v as f32, v as f32, 1.0]);
             }
@@ -1207,8 +1207,8 @@ mod tests {
             let mut acc = 0f64;
             let mut n = 0usize;
             for index in 0..pixels.len() {
-                let x = index % w as usize;
-                if x + 1 >= w as usize {
+                let x = index % width as usize;
+                if x + 1 >= width as usize {
                     continue;
                 }
                 let d = f64::from(pixels[index][0] - pixels[index + 1][0]);
