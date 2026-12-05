@@ -31,6 +31,7 @@ import {
   radialHandles,
   regionLabel,
   regionParam,
+  strokePointCount,
   withRegionParam,
   regionPointCount,
 } from "./local_tools.js";
