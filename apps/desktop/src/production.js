@@ -245,7 +245,9 @@ function localRegions(doc) {
 }
 
 function selectedRegion(doc) {
-  return localRegions(doc).find((region) => region.id === state.selectedRegionId) ?? null;
+  // 参数滑杆与停用/删除按钮都不带文档调用：缺省读当前候选
+  const target = doc ?? current();
+  return localRegions(target).find((region) => region.id === state.selectedRegionId) ?? null;
 }
 
 /** 滑杆填充与「已修改」标记只是显示派生：按控件当前值算，不参与参数反算。 */
