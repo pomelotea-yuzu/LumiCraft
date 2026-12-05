@@ -10,7 +10,7 @@
 
 ## 已归档与替代记录
 
-- [deliver-style-browser](archive/2026-12-05-deliver-style-browser/HANDOFF.md)（已归档，2026-12-05）：桌面 UI 副线 · UI02 风格面板与扩展浏览。右栏模式切换、真实预设快捷与超 6 项全览、按名称／C05 分组找选、共享成像的参考小图有界队列；快捷与全览共用 C10 试用，意图前置与无 token 取消、服务候选二次复核、应用票据冻结由服务屏障测试覆盖。门禁全绿，Release 真 GUI 20/20；960×640 窄窗视觉与键盘焦点为 `untested`，不因归档改判。增量规范并入 [style-browser](../specs/style-browser/spec.md)。
+- [deliver-style-browser](archive/2026-12-05-deliver-style-browser/HANDOFF.md)（已归档，2026-12-05）：桌面 UI 副线 · UI02 风格面板与扩展浏览。右栏模式切换、真实预设快捷与超 6 项全览、按名称／C05 分组找选、共享成像的参考小图有界队列；快捷与全览共用 C10 试用，意图前置与无 token 取消、服务候选二次复核、应用票据冻结由服务屏障测试覆盖。门禁全绿，Release 真 GUI 20/20；交付方 21:43 肉眼签收主路径与布局，窄窗视觉／焦点挂账关闭。增量规范并入 [style-browser](../specs/style-browser/spec.md)。
 
 - [deliver-selective-sync-and-presets](archive/2026-12-05-deliver-selective-sync-and-presets/HANDOFF.md)（已归档，2026-12-05）：M2 · C10 按项同步与自定义预设。共享 C05 补丁契约、预设表 v1→v2 事务迁移、组图接纳门与逐图精确修订落档、试用意图号与令牌消费；真 GUI 同步范围与对话框通过，预设 GUI 链路经交付方人工实机走通；写屏障并发窗口仍为 `untested`。增量规范并入 [sync-and-presets](../specs/sync-and-presets/spec.md)。
 

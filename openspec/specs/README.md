@@ -11,7 +11,7 @@
 - [repair-and-detail](repair-and-detail/spec.md)：原画布小点修补（按 ID 存方向校正后的未裁剪源网格，像素中心口径，半径 3…64，每图至多 32 点）与独立全图锐化／降噪两轴；预览与导出按同一份共享源阶段执行（来自已归档的 `2026-12-05-deliver-repair-and-detail`；C08-01～05 自动化 + 真 RAW 专项 + 真 GUI 20/20 有证据，真照片主观观感与旋转叠加反投未签收）。
 - [folder-workspace](folder-workspace/spec.md)：临时文件夹工作区，单张／多张／文件夹入口、当前图与勾选分离、激活代次隔离与有界缩略图（来自已归档的 `2026-12-05-deliver-folder-workspace`；C09-01～05 自动化与真 GUI 13/14 有证据，进程重开单图续编与原生面板多选为 `untested`）。
 - [sync-and-presets](sync-and-presets/spec.md)：C05 基础调整按项补丁、组图同步到所选、本机命名预设、试用与应用分离（来自已归档的 `2026-12-05-deliver-selective-sync-and-presets`；C10-01～05 自动化与门禁有证据，预设 GUI 链路经交付方人工实机走通，写屏障并发窗口为 `untested`）。
-- [style-browser](style-browser/spec.md)：右栏「调整／风格」切换、真实「我的预设」快捷与按需全览、按名称与 C05 分组找选、参考小图有界队列，以及快捷与全览共用的试用／取消／应用契约（来自已归档的 `2026-12-05-deliver-style-browser`；UI02-01／03／04 自动化与 Release 真 GUI 20/20 有证据，UI02-02 的窄窗视觉与键盘焦点为 `untested`）。
+- [style-browser](style-browser/spec.md)：右栏「调整／风格」切换、真实「我的预设」快捷与按需全览、按名称与 C05 分组找选、参考小图有界队列，以及快捷与全览共用的试用／取消／应用契约（来自已归档的 `2026-12-05-deliver-style-browser`；UI02-01／03／04 自动化与 Release 真 GUI 20/20 有证据，UI02-02 经交付方肉眼签收）。
 - [desktop-editor-shell](desktop-editor-shell/spec.md)：正式启动与空白态、单行顶栏＋大画布＋单右栏的固定区域、同一右栏切换工具、保存与导出分别反馈，以及外观与照片编辑隔离（来自已归档的 `2026-12-04-deliver-desktop-editor-shell` 与 `2026-12-05-backfill-editor-polish-and-fit-grid`；UI01-01～04 真 GUI 与门禁有证据，颜色混合数值提交为 `untested`，FIX01 为事后补录未重跑门禁）。
 
 约定：
