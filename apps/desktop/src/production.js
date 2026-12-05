@@ -78,6 +78,36 @@ const exportDialogEl = document.getElementById("export-dialog");
 const exportNoteEl = document.getElementById("export-note");
 const exportTaskEl = document.getElementById("export-task");
 const exportTaskText = document.getElementById("export-task-text");
+const themeBtn = document.getElementById("theme");
+
+// ---- 外观：亮／暗两套配色只换一组 CSS 变量；选择记在本机，不进编辑存档 ----
+const THEME_KEY = "lumicraft.theme";
+
+function applyTheme(theme) {
+  const next = theme === "dark" ? "dark" : "light";
+  document.body.dataset.theme = next;
+  themeBtn.textContent = next === "dark" ? "暗色" : "亮色";
+}
+
+function storedTheme() {
+  try {
+    return localStorage.getItem(THEME_KEY);
+  } catch {
+    return null;
+  }
+}
+
+themeBtn.addEventListener("click", () => {
+  const next = document.body.dataset.theme === "dark" ? "light" : "dark";
+  applyTheme(next);
+  try {
+    localStorage.setItem(THEME_KEY, next);
+  } catch {
+    // 存储不可用时只影响下一次启动的默认值
+  }
+});
+
+applyTheme(storedTheme() ?? "light");
 
 /** 没接会话前不可用的控件：空白态整批禁用，只留「打开照片…」（UI01-01）。 */
 const photoControls = [
@@ -181,6 +211,30 @@ function localExposure(doc) {
   return doc?.gradient?.exposure_ev ?? doc?.gradient?.exposureEv ?? 0;
 }
 
+/** 滑杆填充与「已修改」标记只是显示派生：按控件当前值算，不参与参数反算。 */
+function syncSliderVisuals() {
+  for (const input of document.querySelectorAll("#panel input[type='range']")) {
+    const min = Number(input.min);
+    const max = Number(input.max);
+    const value = Number(input.value);
+    const span = max - min;
+    const position = span > 0 ? ((value - min) / span) * 100 : 0;
+    // 双向参数从中点（0）起填，单向参数从起点起填
+    const zero = min < 0 && max > 0 ? ((0 - min) / span) * 100 : 0;
+    input.style.setProperty("--fill-from", `${Math.min(zero, position)}%`);
+    input.style.setProperty("--fill-to", `${Math.max(zero, position)}%`);
+    const row = input.closest(".param-row, .mix-row, #local-row");
+    if (row) row.dataset.modified = value === 0 ? "0" : "1";
+  }
+}
+
+/** 「前／后」是开关态：文案与按下态一起回显。 */
+function syncCompareButton() {
+  const button = document.getElementById("compare");
+  button.textContent = state.compare ? "看「后」" : "看「前」";
+  button.dataset.active = state.compare ? "1" : "0";
+}
+
 function syncControlsFrom(doc) {
   const global = doc?.global ?? {};
   localEl.value = String(localExposure(doc) ?? 0);
@@ -196,6 +250,7 @@ function syncControlsFrom(doc) {
   }
   state.curveEditor?.setDocument(doc);
   state.colorMixPanel?.setDocument(doc);
+  syncSliderVisuals();
   applyEditLock(doc);
   syncCropBar(doc);
 }
@@ -603,11 +658,7 @@ async function requestPreview() {
       const tDrawn = performance.now();
       state.lastFrameSeq = meta.seq;
       clearError();
-      status(
-        `${state.sourceLabel ?? "?"} | ${plan.mode} seq=${meta.seq} 帧=${meta.width}×${meta.height} ` +
-          `r${state.revision} ${(meta.renderUs / 1000).toFixed(1)}ms 绘制=${(tDrawn - tBytes).toFixed(1)}ms ` +
-          `快照=${state.imagingId?.slice(0, 12) ?? "-"}`,
-      );
+      // 帧尺寸、序号与耗时只写 production.jsonl（ipc/draw 行），不占用户状态区
       // 请求形状与帧尺寸写进同一条 ipc 行：100% 切「前」是否仍取同一块裁片，
       // 只有落盘的取景＋观察＋尺寸＋原点说得住，事后截图说不清（B04）。
       await recordFrontend(
@@ -1046,6 +1097,7 @@ function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
   el.addEventListener("keyup", () => { settle(gesture.keyReleased()); });
   el.addEventListener("input", async () => {
     setReadout(outEl, format(Number(el.value)));
+    syncSliderVisuals();
     try {
       await applyPatches([patchOf(Number(el.value))]);
     } catch (error) {
@@ -1369,7 +1421,7 @@ document.getElementById("compare").addEventListener("click", async () => {
       state.doc = out.document ?? state.doc;
       state.editGeneration = out.renderGeneration ?? state.editGeneration;
       setServiceFrozen(out.freeze);
-      document.getElementById("compare").textContent = "看「后」";
+      syncCompareButton();
       syncControlsFrom(current());
       await requestPreview();
     } else {
@@ -1378,7 +1430,7 @@ document.getElementById("compare").addEventListener("click", async () => {
       state.doc = out.document ?? state.doc;
       state.editGeneration = out.renderGeneration ?? state.editGeneration;
       setServiceFrozen(out.freeze);
-      document.getElementById("compare").textContent = "看「前」";
+      syncCompareButton();
       syncControlsFrom(state.doc);
       await requestPreview();
     }
@@ -1636,7 +1688,7 @@ async function openPath(path) {
     state.compare = false;
     state.serviceFrozen = false;
     state.historyOn = { undo: false, redo: false };
-    document.getElementById("compare").textContent = "看「前」";
+    syncCompareButton();
     localEl.disabled = false;
     // 换图是新的编辑上下文：回到调整态。否则上一张图的裁剪工具视图
     // （源图外棋盘格示意）会残留到新图上，看起来像「画面没换」。

@@ -37,3 +37,26 @@
 修复后 AX 复验：裁剪→调整→100%→适窗每步都有新帧（seq 2→5）；Node 60 条全过。
 
 **待用户复验**：换图到另一张照片画面应立即切到新图调整态；裁剪视图棋盘格为契约示意，返回调整后恢复成片。
+
+## T08 · 网格伪影定位与修复（2026-12-05，收口）
+
+- **根因**（`crates/lumicraft-core/src/exec.rs`）：`scale_window_detail` 与 `fit_rotated` 把「源像素 → 输出单元」权重表建成**单值散射**（后写覆盖前写）。非整数缩放比下相邻两个输出区间共享边界源像素，单值表只记给后一个，输出单元权重和不再是 1，累加出的预乘 alpha 随 `frac(u0)` 起伏；`write_band_output` 又把它原样写成输出 alpha，`to_srgb8` 线性透传，前端把半透明帧盖在深色画布上 → 整幅乘性网格。clarity = 0 时 `neighborhood_ops()` 为 `None` 走正确的 `scale_window`，100% 走 `take_window_detail` 原样透传 alpha，所以只有「fit + 邻域算子」出问题。
+- **修复**：新增 `ScatterMap`（两槽位；fit 只缩不放，源像素至多被两个相邻区间覆盖），两个调用点改为向**全部**目标散射，权重和恢复为 1。未改参数 `key`、未改 op 列表，预览与导出仍共用同一成像计划。
+- **测试**：删掉两个 `#[ignore]` diag，新增 4 条（单位分解、r85 几何下 fit 带 detail 的不透明 alpha、identity detail 等于普通 fit、旋转 fit 带 detail 的不透明 alpha）。
+- **真 GUI 复验**（本次会话）：`_DSC3073.NEF`（photo_id 3，r85 起，clarity 0.22 → 拖到 +0.39 与 −0.40）fit 视图截图无规则网格；证据 `artifacts/ui01-verification/51-clarity-plus40-fit.png`、`53-clarity-minus40-fit.png`，对照修复前 `ui01-cl40-fit.png`。
+- **说明**：交接文档原写「r85 = photo_id 10」有误，实际是 photo_id 3（framing 中性，走 `scale_window_detail` 而非 `fit_rotated`）；「周期 7」是分析脚本每 2 px 采样的混叠谐波，真基频周期 2.3293 px。详见 [08-handoff-grid-artifact.md](08-handoff-grid-artifact.md) §8。
+
+## T08 · 导出真 PNG、关进程重开与指针复验（2026-12-05，收口）
+
+- **导出**：修复后的构建上按「导出…」→ PNG → 原生另存为默认路径，产出 `datasets/raw-samples/lumicraft-r117.png`（3000×2000，等于该文档裁框 600,400,3000×2000 的成片尺寸）；`production.jsonl` 记 `export … status done taskId 1 1280ms`。
+- **关进程重开**：杀进程后用 `LUMICRAFT_AUTOOPEN` 重开同一原片，状态区「已保存 r117 · 已接回第 117 版编辑」，清晰度读数 −0.4、色温 −20、曝光 0.50、亮度 74 原样恢复。
+- **真指针复验**：裁剪工具拖框 → r118；局部工具拖一条线性渐变 → r119；返回调整后画布与右栏正常。窄窗 960×640（AX 改窗口尺寸）顶栏不折行、画布与右栏仍并排。
+- **门禁**：`./scripts/check.sh` 全绿（Rust 459 passed / 0 failed / 38 ignored，Node 60/60，fmt、clippy、洁净度通过），日志 `artifacts/ui01-verification/t09-gate.log`。
+
+## 界面视觉刷新（2026-12-05，design.md D6）
+
+- `production.html` 视觉层重做：零饱和中性灰、亮／暗两套 CSS 变量、画布恒为中性深灰；顶栏三段式（文件／分段工具页签／操作），「亮色／暗色」按钮切换外观并记 `localStorage`；右栏扁平分节、细轨滑杆（双向参数从中点起填）、中性二维圆盘（四边方向标 + 右侧两轴读数）、非零参数读数加粗且复位按钮按需显隐；状态区去掉帧尺寸／序号／耗时调试串。
+- `production.js`：新增 `applyTheme`／主题切换、`syncSliderVisuals`（填充与「已修改」标记，按控件当前值派生）、`syncCompareButton`（前／后开关态回显）；去掉预览成功后的调试 `status(...)`。
+- `panel.js`：圆盘 DOM 改为「四边方向标 + 右侧读数行」，fieldset／legend／圆盘／滑块次序与全部 `data-testid`、ARIA 名称不变；`panel.test.js` 等 60 条 Node 测试未改即通过。
+- 未改：手势绑定、补丁与确认路径、坐标与帧门禁、任何成像选项。
+

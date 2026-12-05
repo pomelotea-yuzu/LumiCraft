@@ -4,11 +4,11 @@
 
 ## 活动提案
 
-- [deliver-desktop-editor-shell](2026-12-04-deliver-desktop-editor-shell/proposal.md)（提案，未实施）：桌面 UI 副线 · UI01 正式启动、大画布与单右栏，迁入既有编辑、保存与单张出片。
 - [deliver-local-adjustments](2026-12-04-deliver-local-adjustments/proposal.md)（提案，未实施）：M2 · C07 画笔、线性和径向渐变，按选区调整及构图后续编。
 
 ## 已归档与替代记录
 
+- [deliver-desktop-editor-shell](archive/2026-12-04-deliver-desktop-editor-shell/HANDOFF.md)（已归档，2026-12-05）：桌面 UI 副线 · UI01 正式启动、大画布与单右栏，迁入既有编辑、保存与单张出片，并补上亮／暗两套外观。UI01-01～04 真 GUI 与门禁有证据；颜色混合数值提交与失败注入分支的实机重跑为 `untested`，不因归档改判。增量规范并入 [desktop-editor-shell](../specs/desktop-editor-shell/spec.md)（新建）；顺带修复的适窗网格缺陷记在 [basic-adjustments](../specs/basic-adjustments/spec.md) 的证据状态里。
 - [deliver-composition-and-color-tools](archive/2026-12-04-deliver-composition-and-color-tools/HANDOFF.md)（已归档，2026-12-04）：M2 · C06 构图、曲线与颜色混合、共享成像计划与生产构建主路径。T01–T11 自动化与 T12 按钮/数字输入路径有证据；系统级拖拽手势与 B11/B12/L02 为 `untested`，不因归档改判。增量规范并入 [composition-and-color-tools](../specs/composition-and-color-tools/spec.md)（新建）与 [nondestructive-workspace](../specs/nondestructive-workspace/spec.md)（构图网格、同构图前后对比与旋转后无损成片口径）。
 - [deliver-basic-adjustments](archive/2026-12-03-deliver-basic-adjustments/HANDOFF.md)（已归档，2026-12-04）：M2 · C05 三只圆盘、十四个滑块与共享成像。B11/B12/L02 仍为 `untested`，不因归档改判。
 

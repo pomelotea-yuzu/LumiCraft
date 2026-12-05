@@ -80,29 +80,45 @@ export function createPanel(doc, model, handlers = {}) {
     title.textContent = disc.title;
     const xItem = itemOf(model, disc.x.key);
     const yItem = itemOf(model, disc.y.key);
-    const xRow = make(doc, "div", "disc-axis");
-    xRow.textContent = `${disc.x.negative} ← ${xItem?.label ?? disc.x.key} → ${disc.x.positive}`;
-    const xOut = doc.createElement("output");
-    xOut.dataset.discAxis = `${disc.id}-x`;
-    xOut.textContent = xItem ? formatValue(xItem, 0) : "0";
-    const yRow = make(doc, "div", "disc-axis");
-    yRow.textContent = `${disc.y.negative} ← ${yItem?.label ?? disc.y.key} → ${disc.y.positive}`;
-    const yOut = doc.createElement("output");
-    yOut.dataset.discAxis = `${disc.id}-y`;
-    yOut.textContent = yItem ? formatValue(yItem, 0) : "0";
+    const body = make(doc, "div", "disc-body");
     const face = make(doc, "div", "disc-face");
     face.dataset.testid = `disc-face-${disc.id}`;
-    const marker = make(doc, "div", "disc-marker");
-    face.appendChild(marker);
     face.setAttribute("role", "slider");
     face.setAttribute("aria-label", `${disc.title}圆盘`);
     face.setAttribute("aria-valuetext", `${disc.x.key} 0；${disc.y.key} 0`);
+    // 四边方向标：上=正向 y、下=负向 y，与标记投影（y 向上为正）一致
+    for (const [edge, text] of [
+      ["left", disc.x.negative],
+      ["right", disc.x.positive],
+      ["top", disc.y.positive],
+      ["bottom", disc.y.negative],
+    ]) {
+      const label = make(doc, "span", "disc-edge");
+      label.dataset.edge = edge;
+      label.textContent = text;
+      face.appendChild(label);
+    }
+    const marker = make(doc, "div", "disc-marker");
+    face.appendChild(marker);
+    const readout = make(doc, "div", "disc-readout");
+    const rowOf = (axis, item, suffix) => {
+      const row = make(doc, "div", "disc-readout-row");
+      const name = make(doc, "span", "disc-readout-name");
+      name.textContent = item?.label ?? axis.key;
+      const out = doc.createElement("output");
+      out.dataset.discAxis = `${disc.id}-${suffix}`;
+      out.textContent = item ? formatValue(item, 0) : "0";
+      row.appendChild(name);
+      row.appendChild(out);
+      readout.appendChild(row);
+      return out;
+    };
+    const xOut = rowOf(disc.x, xItem, "x");
+    const yOut = rowOf(disc.y, yItem, "y");
+    body.appendChild(face);
+    body.appendChild(readout);
     section.appendChild(title);
-    section.appendChild(face);
-    section.appendChild(xRow);
-    section.appendChild(xOut);
-    section.appendChild(yRow);
-    section.appendChild(yOut);
+    section.appendChild(body);
     discSections.set(disc.id, { section, groupId: groupOf(disc.x.key) });
     discs.set(disc.id, { face, marker, xOut, yOut, xItem, yItem });
     handlers.onDisc?.(disc, face);
