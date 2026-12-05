@@ -226,13 +226,18 @@ function setTool(tool) {
   toolPane.hidden = !inTool;
   cropControlsEl.hidden = tool !== "crop";
   localControlsEl.hidden = tool !== "gradient";
+  // 裁剪工具契约是整图 G 视图：适窗/100% 与它冲突，禁用而不是点了没反应
+  for (const btn of document.querySelectorAll("[data-view-tab]")) {
+    btn.disabled = tool === "crop";
+  }
   syncControlsFrom(current());
   requestPreview().catch((error) => fail(error?.message || String(error)));
 }
 
-/** 视图切换：画布边缘适窗/100%，与 viewportKey 用的 state.view 同源。 */
+/** 视图切换：画布边缘适窗/100%。同值点击也刷新——工具视图（如裁剪的棋盘格示意）
+    占着画面时，用户点「适窗」的期待是回到成片视图，不能因为状态相同而静默无动作。 */
 function setView(view) {
-  if (state.view === view) return;
+  if (state.tool === "crop") return; // 裁剪工具下视图切换已禁用
   state.view = view;
   syncViewTabs();
   state.lastFrameSeq = 0;
@@ -503,6 +508,16 @@ function targetPlan(vp, report) {
 let previewInFlight = false;
 let previewQueued = false;
 
+/** 预览链路超时自救：IPC 若挂起，释放在途标记让下一次输入能重新取帧（UI01-02）。 */
+function withPreviewTimeout(promise) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("预览请求超时：可重试或换一张视图")), 15000),
+    ),
+  ]);
+}
+
 async function requestPreview() {
   if (!state.sourceId) return;
   // 一次只让一帧在飞：拖动时后到的请求排队，落手时必定呈现最终值
@@ -514,7 +529,7 @@ async function requestPreview() {
   try {
     do {
       previewQueued = false;
-      await once();
+      await withPreviewTimeout(once());
     } while (previewQueued);
   } finally {
     previewInFlight = false;
@@ -1623,6 +1638,20 @@ async function openPath(path) {
     state.historyOn = { undo: false, redo: false };
     document.getElementById("compare").textContent = "看「前」";
     localEl.disabled = false;
+    // 换图是新的编辑上下文：回到调整态。否则上一张图的裁剪工具视图
+    // （源图外棋盘格示意）会残留到新图上，看起来像「画面没换」。
+    if (state.tool !== "view") {
+      state.tool = "view";
+      stageWrap.dataset.tool = "view";
+      for (const btn of document.querySelectorAll("[data-tool-tab]")) {
+        btn.dataset.active = btn.dataset.toolTab === "view" ? "1" : "0";
+      }
+      document.getElementById("panel-home").hidden = false;
+      document.getElementById("panel-tool").hidden = true;
+      cropControlsEl.hidden = true;
+      localControlsEl.hidden = true;
+      exitLevelMode();
+    }
     state.doc = info.document ?? { global: {}, crop: null, gradient: null };
     state.revision = info.revision ?? 0;
     state.imagingId = info.snapshot?.imagingId ?? null;
