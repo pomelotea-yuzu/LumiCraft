@@ -4,11 +4,12 @@
 
 ## 活动提案
 
-- [FIX01 · 补录编辑器外观与适窗网格修复](2026-12-05-backfill-editor-polish-and-fit-grid/proposal.md)（历史实现已落地，事后复审通过，待归档）。
 - [FIX02 · 修复大图局部编辑预览卡顿](2026-12-05-fix-local-preview-lag/proposal.md)（提案复审通过，未实施）：承接 Q-001，待 C08 共用预览链稳定后冻结基线。
 
 
 ## 已归档与替代记录
+
+- [backfill-editor-polish-and-fit-grid](archive/2026-12-05-backfill-editor-polish-and-fit-grid/HANDOFF.md)（已归档，2026-12-05）：问题与质量副线 · FIX01 事后补录 UI01 收尾时直接落地的亮／暗两套外观与控件呈现收口（`c6d98b5`），以及适窗重采样单值散射导致的透明网格修复（`8294b39`）。这是事后补录而非实施前放行，独立审阅在实现之后才做；历史门禁、实机与像素专项本次未重跑，`artifacts/ui01-verification/` 缺失。增量规范并入 [desktop-editor-shell](../specs/desktop-editor-shell/spec.md)（新增「编辑器外观不改变照片编辑」）与 [basic-adjustments](../specs/basic-adjustments/spec.md)（新增 FIX01-03 适窗不出现透明网格）；历史未测项不改判。
 
 - [deliver-local-adjustments](archive/2026-12-04-deliver-local-adjustments/HANDOFF.md)（已归档，2026-12-05）：M2 · C07 多选区局部调整（画笔／线性／径向）、schema 3 与编辑上下文失效。C07-01～05 全部有证据：T01–T11 自动化（含 15 条 ignored 专项实跑）＋ T12 真 GUI 主路径（交付方实机验收）；真 RAW 上画笔的专项对照与画笔手势手感未另采，性能卡顿挂账为已知限制，不因归档改判。增量规范并入 [local-adjustments](../specs/local-adjustments/spec.md)（新建）与 [nondestructive-workspace](../specs/nondestructive-workspace/spec.md)（多选区口径）。
 

@@ -12,6 +12,9 @@
 > 输出 alpha，clarity ≠ 0 的适窗视图出现整幅规则网格。已改为向全部覆盖区间散射（`ScatterMap`），
 > 真 GUI 在 clarity +0.39／−0.40 下无网格；证据与未测项见
 > `archive/2026-12-04-deliver-desktop-editor-shell/implementation/08-handoff-grid-artifact.md` §8。
+> 增量（2026-12-05，FIX01 事后补录）：上述网格修复的适窗可观察契约固化为 FIX01-03；补录只对照
+> 历史提交与归档报告，未重跑门禁、实机或像素专项，证据边界见
+> `archive/2026-12-05-backfill-editor-polish-and-fit-grid/implementation/verification.md`。
 > B11／B12／L02 仍为 `untested`。
 
 ## Purpose
@@ -65,6 +68,11 @@
 
 - **WHEN** 对含细、中尺度纹理、雾幕、平坦块、半透明边缘或非零裁剪的同一源分别调整纹理、清晰度及去雾
 - **THEN** 三项 SHALL 具有可区分的空间或雾感响应，符号和中性符合定义；同一源位置 SHALL NOT 因裁切及取片而换用不同邻域，alpha 保持
+
+#### Scenario: FIX01-03 带质感时缩小适窗不出现透明网格
+
+- **WHEN** 将含非零邻域质感的照片缩小适窗，分别走直接裁框及旋转后裁框的路径
+- **THEN** 取样权重 SHALL 完整分配，源域内部完全由不透明像素覆盖的输出区域保持不透明，不出现规则网格；真实透明源边界不得被强行补成不透明
 
 ### Requirement: 生产交互与操作成本必须有可复核证据
 

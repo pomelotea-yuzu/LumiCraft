@@ -56,7 +56,7 @@ C03 依赖 C02 的 RAW 验证结论；C04 的界面和状态可提前做，完�
 
 | Change | 处理范围与当前状态 |
 |---|---|
-| [FIX01 · 补录编辑器外观与适窗网格修复](../../openspec/changes/2026-12-05-backfill-editor-polish-and-fit-grid/proposal.md) | 补录 UI01 收尾时直接落地的外观调整及适窗网格修复，复用当时证据；不重新开发。 |
+| [FIX01 · 补录编辑器外观与适窗网格修复](../../openspec/changes/archive/2026-12-05-backfill-editor-polish-and-fit-grid/HANDOFF.md) | 已归档（2026-12-05）。补录 UI01 收尾时直接落地的外观调整及适窗网格修复，复用当时证据；不重新开发，事后独立复审后并入主规范。 |
 | [FIX02 · 修复大图局部编辑预览卡顿](../../openspec/changes/2026-12-05-fix-local-preview-lag/proposal.md) | 承接 C07 的 `Q-001`，提案已建；C08 共用预览链稳定后再冻结基线，未实施。 |
 
 C12 不重复已有有效证据，仍负责发布候选的集成验收及首发必验缺口。
