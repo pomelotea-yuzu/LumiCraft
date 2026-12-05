@@ -211,6 +211,7 @@ mod tests {
                 codec_policy: "1".into(),
             },
             revision: 1,
+            repair_spots: Vec::new(),
         }
     }
 

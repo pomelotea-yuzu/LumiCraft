@@ -27,9 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use lumicraft_core::{
-    C03_KEYS, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, ImageVersions,
-    LEGACY_DOCUMENT_SCHEMA_VERSION, LegacyDocument, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamValue,
-    PreviousDocument, SourceKind,
+    C03_KEYS, C06_DOCUMENT_SCHEMA_VERSION, C06Document, DOCUMENT_SCHEMA_VERSION, DocumentError,
+    EditDocument, ImageVersions, LEGACY_DOCUMENT_SCHEMA_VERSION, LegacyDocument,
+    PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamValue, PreviousDocument, SourceKind,
 };
 
 /// 存档文件名。缓存目录与数据库分开（设计 §2）。
@@ -449,6 +449,7 @@ impl Archive {
         if !matches!(
             row_schema,
             LEGACY_DOCUMENT_SCHEMA_VERSION
+                | C06_DOCUMENT_SCHEMA_VERSION
                 | PREVIOUS_DOCUMENT_SCHEMA_VERSION
                 | DOCUMENT_SCHEMA_VERSION
         ) {
@@ -484,6 +485,19 @@ impl Archive {
                     return Ok(self.seal(reason));
                 }
                 previous.into_current()
+            }
+            C06_DOCUMENT_SCHEMA_VERSION => {
+                let c06 = match C06Document::from_json(&document_text) {
+                    Ok(c06) => c06,
+                    Err(error) => return Ok(self.seal(parse_failure(&error))),
+                };
+                if let Err(reason) = c06
+                    .validate(extent, kind)
+                    .map_err(|e| stored_document_error(&e))
+                {
+                    return Ok(self.seal(reason));
+                }
+                c06.into_current()
             }
             _ => {
                 let document = match EditDocument::from_json(&document_text) {
@@ -1333,6 +1347,8 @@ mod tests {
                 );
                 mix
             },
+
+            repair_spots: Vec::new(),
         };
         let key = doc.content_key();
         a.save(&bind, 1, &doc, &versions()).unwrap();

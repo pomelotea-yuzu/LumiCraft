@@ -61,8 +61,8 @@ pub struct ImageVersions {
 }
 
 impl ImageVersions {
-    /// 本构建接受的完整版本组：engine 0.1.0（C04）、0.2.0（C05）、0.3.0（C06）或
-    /// 0.4.0（C07），解释与编码策略固定，RAW 映射只允许空或 "1"。
+    /// 本构建接受的完整版本组：engine 0.1.0（C04）、0.2.0（C05）、0.3.0（C06）、
+    /// 0.4.0（C07）或 0.5.0（C08），解释与编码策略固定，RAW 映射只允许空或 "1"。
     ///
     /// 只回答"这组版本标记本身能不能读"，schema 与 engine 的配对由
     /// [`Self::accepts_document_schema`] 判。
@@ -72,6 +72,7 @@ impl ImageVersions {
             self.engine.as_str(),
             crate::LEGACY_ENGINE_VERSION
                 | crate::C05_ENGINE_VERSION
+                | crate::C06_ENGINE_VERSION
                 | crate::PREVIOUS_ENGINE_VERSION
                 | crate::ENGINE_VERSION
         ) && self.source_interpretation == "1"
@@ -83,7 +84,8 @@ impl ImageVersions {
     ///
     /// - schema 1（C04／C05）：engine 0.1.0 或 0.2.0；
     /// - schema 2（C06）：engine 0.3.0；
-    /// - schema 3（C07）：engine 0.4.0。
+    /// - schema 3（C07）：engine 0.4.0；
+    /// - schema 4（C08）：engine 0.5.0。
     ///
     /// 混搭（旧文档配新引擎、或新文档配旧引擎）一律拒绝，不做"照着新语义猜"。
     #[must_use]
@@ -93,6 +95,9 @@ impl ImageVersions {
                 self.engine.as_str(),
                 crate::LEGACY_ENGINE_VERSION | crate::C05_ENGINE_VERSION
             ),
+            crate::document::C06_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::C06_ENGINE_VERSION
+            }
             crate::document::PREVIOUS_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::PREVIOUS_ENGINE_VERSION
             }
@@ -126,6 +131,8 @@ pub struct ImagingSnapshot {
     pub crop: Option<CropRect>,
     /// 局部选区表；空表示无局部调整。几何始终在源网格 S。
     pub local_regions: Vec<LocalRegion>,
+    /// 修补点表；空表示无修补。几何始终在源网格 S（C08）。
+    pub repair_spots: Vec<crate::repair::RepairSpot>,
     /// 构图角：四分之一转与细转（C06）。
     pub framing: Framing,
     /// 四条点曲线；全中性表示不调（C06）。
@@ -225,12 +232,18 @@ pub enum PlanStep {
     VibranceAdjustment(VibranceAdjustment),
     /// 统一饱和度：保留 `Y` 的等比色度增益。
     SaturationAdjustment(SaturationAdjustment),
+    /// 修补点：按源坐标足迹取样并柔和融合（C08）。在既有全图点算子之后、降噪之前。
+    RepairSpots,
+    /// 降噪：固定小窗的保边平滑（C08）。在修补之后、去雾之前。
+    Denoise { amount: f32 },
     /// 去雾：源块邻域，按局部暗通道均值压回雾幕。
     Dehaze { amount: f32 },
     /// 清晰度：中频带 `B_2(Y)−B_12(Y)`。
     Clarity { amount: f32 },
     /// 纹理：细尺度 `Y−B_2(Y)`。
     Texture { amount: f32 },
+    /// 锐化：小半径亮度残差（C08）。在质感之后、曲线之前。
+    Sharpen { amount: f32 },
     /// **显影后**的局部调整：按源坐标权重在线性工作 RGB 上乘 `2^(Σ w×指数)`，alpha 不变。
     ///
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
@@ -259,9 +272,12 @@ impl PlanStep {
             Self::ContrastAdjustment(_) => "working.contrast",
             Self::VibranceAdjustment(_) => "working.vibrance",
             Self::SaturationAdjustment(_) => "working.saturation",
+            Self::RepairSpots => "working.repair",
+            Self::Denoise { .. } => "working.denoise",
             Self::Dehaze { .. } => "working.dehaze",
             Self::Clarity { .. } => "working.clarity",
             Self::Texture { .. } => "working.texture",
+            Self::Sharpen { .. } => "working.sharpen",
             Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
             Self::ColorMix => "working.color_mix",
@@ -393,6 +409,9 @@ impl ImagingSnapshot {
             false,
             true,
         ));
+        // C08：修补点按存储顺序进身份（点不同就是不同的编辑事实）。
+        parts.push("repair".to_string());
+        parts.push(crate::repair::canonical_spots(&self.repair_spots, true));
         // C06：构图角、曲线与颜色混合都改观感，必须进身份；中性表示不写进串
         if !self.framing.is_neutral() {
             parts.push("framing".to_string());
@@ -487,7 +506,15 @@ impl ImagingSnapshot {
         if let Some(saturation) = saturation {
             steps.push(PlanStep::SaturationAdjustment(saturation));
         }
+        if !self.repair_spots.is_empty() {
+            steps.push(PlanStep::RepairSpots);
+        }
         if let Some(detail) = self.neighborhood_ops() {
+            if detail.denoise != 0.0 {
+                steps.push(PlanStep::Denoise {
+                    amount: detail.denoise,
+                });
+            }
             if detail.dehaze != 0.0 {
                 steps.push(PlanStep::Dehaze {
                     amount: detail.dehaze,
@@ -501,6 +528,11 @@ impl ImagingSnapshot {
             if detail.texture != 0.0 {
                 steps.push(PlanStep::Texture {
                     amount: detail.texture,
+                });
+            }
+            if detail.sharpen != 0.0 {
+                steps.push(PlanStep::Sharpen {
+                    amount: detail.sharpen,
                 });
             }
         }
@@ -604,13 +636,15 @@ impl ImagingSnapshot {
         (!saturation.is_identity()).then_some(saturation)
     }
 
-    /// 三项质感的带值配置；全默认时为 `None`。
+    /// 邻域步骤的带值配置：三项质感 + 两条画质轴。全默认时为 `None`。
     #[must_use]
     pub fn neighborhood_ops(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
         let ops = crate::neighborhood::NeighborhoodOps {
             dehaze: self.param_detail("dehaze"),
             clarity: self.param_detail("clarity"),
             texture: self.param_detail("texture"),
+            denoise: self.param_detail("denoise"),
+            sharpen: self.param_detail("sharpen"),
         };
         (!ops.is_identity()).then_some(ops)
     }
@@ -860,6 +894,19 @@ impl RenderPlan {
         self.snapshot.neighborhood_ops()
     }
 
+    /// 是否有活跃的 C08 算子：修补点、降噪或锐化。
+    ///
+    /// 为假时源阶段走原有路径，不额外预留执行缓冲；为真时调用方要在分配前申请
+    /// `Work` 租约（设计 D3）。
+    #[must_use]
+    pub fn c08_active(&self) -> bool {
+        if !self.snapshot.repair_spots.is_empty() {
+            return true;
+        }
+        self.neighborhood_ops()
+            .is_some_and(|ops| ops.denoise != 0.0 || ops.sharpen != 0.0)
+    }
+
     /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。
     #[must_use]
     pub fn ordinary_white_balance_gains(&self) -> Option<[f32; 3]> {
@@ -1091,6 +1138,7 @@ mod tests {
             params: params(pairs, kind),
             crop: None,
             local_regions: Vec::new(),
+            repair_spots: Vec::new(),
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
@@ -1778,13 +1826,15 @@ mod tests {
             ]
         );
         let canonical = s.canonical();
-        // C06 起尾部固定是 crop／gradient／curves／color_mix 四组（构图角中性时不出现）
+        // C08 起尾部固定是 crop／local／repair／curves／color_mix 五组（构图角中性时不出现）
         assert_eq!(
-            canonical[canonical.len() - 8..],
+            canonical[canonical.len() - 10..],
             [
                 "crop",
                 "none",
                 "local",
+                "",
+                "repair",
                 "",
                 "curves",
                 "rgb=none;red=none;green=none;blue=none",
@@ -1914,12 +1964,13 @@ mod tests {
         // 由本机实测填入：改动规范文本或字段顺序都会让这三条同时红。
         // C04 起规范文本尾部多出 crop／local 两项（无裁剪无选区时写作 "none"／空串）；
         // C06 再加 curves／color_mix（中性写作固定串）与非中性的 framing；
-        // C07 把 gradient 换成 local_regions：身份串因此再次换值。
+        // C07 把 gradient 换成 local_regions：身份串因此再次换值；
+        // C08 再加 repair_spots 段：身份串又一次换值。
         // 存档依赖的是 image_versions 与文档本身而非这个摘要，缓存是进程内的，
         // 所以这次换值不改变任何持久化语义——但它必须是有意识的改动，于是三条金值一起更新。
-        pub const RAW_ID: &str = "fd68f96b6b2b0efa";
-        pub const RAW_FULL: &str = "a7c81751128f190a";
-        pub const RAW_FIT: &str = "915711f44c025f60";
+        pub const RAW_ID: &str = "b355657a64ebfea7";
+        pub const RAW_FULL: &str = "ae72217b5495cb4f";
+        pub const RAW_FIT: &str = "57ac92c0940ad99b";
     }
 
     #[test]
@@ -1982,7 +2033,7 @@ mod tests {
         assert!(
             !current.accepts_document_schema(crate::document::PREVIOUS_DOCUMENT_SCHEMA_VERSION)
         );
-        assert!(!current.accepts_document_schema(4), "未来 schema 不认识");
+        assert!(!current.accepts_document_schema(5), "未来 schema 不认识");
         assert!(!group("0.9.0").is_supported_group(), "未来引擎不认识");
         // 编码策略变化仍整组拒绝
         let wrong_codec = ImageVersions {

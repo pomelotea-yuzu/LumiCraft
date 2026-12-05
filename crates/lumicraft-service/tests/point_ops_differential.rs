@@ -240,6 +240,7 @@ fn snapshot(params: &[(&str, f64)]) -> ImagingSnapshot {
             codec_policy: "2".into(),
         },
         revision: 1,
+        repair_spots: Vec::new(),
     }
 }
 

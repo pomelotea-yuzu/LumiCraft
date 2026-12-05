@@ -437,6 +437,7 @@ pub fn snapshot_for(
     revision: u64,
 ) -> lumicraft_core::ImagingSnapshot {
     lumicraft_core::ImagingSnapshot {
+        repair_spots: Vec::new(),
         source: lumicraft_core::SourceIdentity::new(source.identity.as_hex()),
         source_kind: source.source_kind(),
         params,
@@ -468,6 +469,8 @@ pub fn snapshot_with_document(
     let mut snapshot = snapshot_for(source, document.global.clone(), revision);
     snapshot.crop = document.crop;
     snapshot.local_regions.clone_from(&document.local_regions);
+    // C08：修补点几何与源网格同源，预览与导出共用同一份
+    snapshot.repair_spots.clone_from(&document.repair_spots);
     // C06：构图角与两组颜色是同一份确认文档的一部分，预览与导出共用
     snapshot.framing = document.framing;
     snapshot.curves = document.curves.clone();

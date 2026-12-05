@@ -24,9 +24,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use lumicraft_core::neighborhood::{SourceStages, source_stage_scratch_bytes};
 pub use lumicraft_core::{
     Domain, EditDocument, Extent, FrameGeometry, ImagingSnapshot, ParamKey, ParamSet, ParamValue,
-    RenderPlan, RenderTarget, SourceKind, execute, execute_full_band, execute_plan,
+    RenderPlan, RenderTarget, SourceKind, execute, execute_full_band,
+    execute_full_band_with_stages, execute_plan, execute_plan_with_stages,
 };
 use lumicraft_io::{
     Limits, OutcomeJournal, RawAxes, ReadOnlyInput, SourceRef, Staged, TerminalState,
@@ -1067,12 +1069,15 @@ impl EditorService {
         };
         self.faults.pause(FaultPoint::BeforeExecute);
         let bytes = session.verified()?;
+        // 被新请求取代时不再白算：块之间与修补候选之间都可中止。
+        let superseded = || lock(&self.preview).is_ok_and(|gate| gate.is_superseded(task));
         let delivered = self.render(
             &session.source,
             &bytes,
             &task.snapshot,
             task.target,
             &task.plan_id,
+            Some(&superseded),
         )?;
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。
@@ -1221,6 +1226,15 @@ impl EditorService {
         }
         let working = self.working_for(&task.source, &verified, &plan)?;
         let (width, height) = Self::frame_size(&plan, &working.image)?;
+        // 导出侧的中止判据：取消标志由导出门禁持有，取一次即可，不在带循环里加锁。
+        let cancel_flag = lock(&self.export)?.cancel_flag().clone();
+        let cancel = || cancel_flag.load(Ordering::SeqCst);
+        // 一次整张导出只有一份点决策表：各带的供体与评分结果必须相同。
+        let stages =
+            SourceStages::of(&plan, &working.image).map(|stages| stages.with_cancel(&cancel));
+        // 有活跃 C08 算子时，租约覆盖整个导出带循环（设计 D3）。
+        let band_temp = Self::band_temp_bytes(width)?;
+        let _scratch = self.lease_source_scratch(&plan, stages.as_ref(), band_temp)?;
         let _output = self.trace.timed(
             "output",
             TraceContext::source(task.source.log_label()).with_task(task.id),
@@ -1232,14 +1246,24 @@ impl EditorService {
         let _slot = self.budget.try_acquire(BudgetKind::ExportSlot, 1)?;
         let faults = self.faults.file_fault();
         let mut journal = OutcomeJournal::new();
-        let mut staged = Staged::stage(&task.spec.target, &format!("export{}", task.id))?;
+        let mut target_file = Staged::stage(&task.spec.target, &format!("export{}", task.id))?;
         let written = match task.spec.format {
-            OutputFormat::Png => {
-                self.write_png_export(&plan, &working.image, (width, height), &mut staged, faults)
-            }
-            OutputFormat::Jpeg => {
-                self.write_jpeg_export(&plan, &working.image, (width, height), &mut staged, faults)
-            }
+            OutputFormat::Png => self.write_png_export(
+                &plan,
+                &working.image,
+                (width, height),
+                &mut target_file,
+                faults,
+                stages.as_ref(),
+            ),
+            OutputFormat::Jpeg => self.write_jpeg_export(
+                &plan,
+                &working.image,
+                (width, height),
+                &mut target_file,
+                faults,
+                stages.as_ref(),
+            ),
         };
         let _written = match written {
             Ok(bytes) => bytes,
@@ -1250,14 +1274,14 @@ impl EditorService {
         };
         self.faults.pause(FaultPoint::BeforePublish);
         if self.cancelled(task) {
-            staged.cancel(&mut journal)?;
+            target_file.cancel(&mut journal)?;
             return Err(ServiceError::Cancelled("export"));
         }
         let _publish = self.trace.timed(
             "publish",
             TraceContext::source(task.source.log_label()).with_task(task.id),
         );
-        let written = staged.publish(&faults, &mut journal)?;
+        let written = target_file.publish(&faults, &mut journal)?;
         lock(&self.export)?.mark_published(task.id);
         self.faults.pause(FaultPoint::AfterPublish);
         Ok(ExportResult {
@@ -1289,6 +1313,17 @@ impl EditorService {
         u32::try_from(rows).unwrap_or(1)
     }
 
+    /// 单带输出的临时量上界（字节）：带内浮点图 ＋ sRGB8 缓冲。
+    fn band_temp_bytes(width: u32) -> Result<u64, ServiceError> {
+        let rows = u64::from(Self::band_rows(width));
+        let pixels = u64::from(width)
+            .checked_mul(rows)
+            .ok_or(ServiceError::Budget("work_overflow"))?;
+        pixels
+            .checked_mul(16 + 4)
+            .ok_or(ServiceError::Budget("work_overflow"))
+    }
+
     /// 成片网格是否全不透明：PNG 用它预判 RGB／RGBA 颜色类型。
     ///
     /// 有构图角时一律按 RGBA 写出：旧的源网格轴对齐扫描不能证明 G 的区域完全不透明
@@ -1316,6 +1351,7 @@ impl EditorService {
         plan: &RenderPlan,
         working: &lumicraft_core::WorkingImage,
         size: (u32, u32),
+        stages: Option<&SourceStages<'_>>,
     ) -> Result<Vec<u8>, ServiceError> {
         let (width, height) = size;
         let bytes = usize::try_from(u64::from(width) * u64::from(height) * 3)
@@ -1325,7 +1361,7 @@ impl EditorService {
         let mut y = 0u32;
         while y < height {
             let rows = band.min(height - y);
-            let band_image = execute_full_band(plan, working, y, rows)?;
+            let band_image = execute_full_band_with_stages(plan, working, y, rows, stages)?;
             let srgb = to_srgb8(
                 &band_image,
                 lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
@@ -1345,6 +1381,7 @@ impl EditorService {
         size: (u32, u32),
         opaque: bool,
         writer: &mut dyn std::io::Write,
+        stages: Option<&SourceStages<'_>>,
     ) -> Result<(), ServiceError> {
         let (width, height) = size;
         let mut png = lumicraft_io::PngRowWriter::new(writer, width, height, opaque)?;
@@ -1354,7 +1391,7 @@ impl EditorService {
         let mut y = 0u32;
         while y < height {
             let rows = band.min(height - y);
-            let band_image = execute_full_band(plan, working, y, rows)?;
+            let band_image = execute_full_band_with_stages(plan, working, y, rows, stages)?;
             let srgb = to_srgb8(&band_image, lumicraft_io::AlphaHandling::Keep);
             let row_rgba = usize::try_from(u64::from(width) * 4)
                 .map_err(|_| ServiceError::Budget("encode_overflow"))?;
@@ -1381,16 +1418,17 @@ impl EditorService {
         plan: &RenderPlan,
         working: &lumicraft_core::WorkingImage,
         size: (u32, u32),
-        staged: &mut Staged,
+        target_file: &mut Staged,
         faults: lumicraft_io::Faults,
+        stages: Option<&SourceStages<'_>>,
     ) -> Result<u64, ServiceError> {
         let opaque = Self::frame_is_opaque(plan, working);
         let _encode_lease = self
             .budget
             .try_acquire(BudgetKind::Encode, lumicraft_io::PNG_STREAM_BYTES)?;
         let mut failure: Option<ServiceError> = None;
-        let result = staged.write_with(&faults, |writer| {
-            match Self::stream_png(plan, working, size, opaque, writer) {
+        let result = target_file.write_with(&faults, |writer| {
+            match Self::stream_png(plan, working, size, opaque, writer, stages) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     failure = Some(error);
@@ -1412,8 +1450,9 @@ impl EditorService {
         plan: &RenderPlan,
         working: &lumicraft_core::WorkingImage,
         size: (u32, u32),
-        staged: &mut Staged,
+        target_file: &mut Staged,
         faults: lumicraft_io::Faults,
+        stages: Option<&SourceStages<'_>>,
     ) -> Result<u64, ServiceError> {
         let (width, height) = size;
         let rgb_bytes = u64::from(width)
@@ -1421,12 +1460,12 @@ impl EditorService {
             .and_then(|pixels| pixels.checked_mul(3))
             .ok_or(ServiceError::Budget("encode_overflow"))?;
         let _rgb_lease = self.budget.try_acquire(BudgetKind::Encode, rgb_bytes)?;
-        let rgb = Self::frame_rgb8(plan, working, size)?;
+        let rgb = Self::frame_rgb8(plan, working, size, stages)?;
         let encoded = lumicraft_io::encode_jpeg_rgb(width, height, &rgb)?;
         drop(rgb);
         let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
         let _encoded_lease = self.budget.try_acquire(BudgetKind::Encode, encoded_len)?;
-        staged.write(&encoded, &faults)?;
+        target_file.write(&encoded, &faults)?;
         Ok(encoded_len)
     }
 
@@ -1455,6 +1494,7 @@ impl EditorService {
         snapshot: &ImagingSnapshot,
         target: RenderTarget,
         expected_plan: &str,
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
         let plan = RenderPlan::compile(snapshot, target)?;
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
@@ -1463,12 +1503,45 @@ impl EditorService {
         let working = self.working_for(source, bytes, &plan)?;
         let ctx = TraceContext::source(session_label(source));
         let _span = self.trace.timed("execute", ctx);
+        // 有活跃 C08 算子时，执行缓冲在分配前申请 Work 租约（设计 D3）。
+        let stages = SourceStages::of(&plan, &working.image);
+        let source = Extent::new(working.image.width(), working.image.height());
+        let full = plan.output_extent(source)?;
+        let temp = lumicraft_core::target_temp_bytes(&plan.target, (full.width, full.height))?;
+        let _scratch = self.lease_source_scratch(&plan, stages.as_ref(), temp)?;
+        let stages = stages.map(|stages| match cancel {
+            Some(check) => stages.with_cancel(check),
+            None => stages,
+        });
         // 计划里带着裁剪与局部渐变：预览与导出都从同一份 RenderPlan 取值执行
-        Ok(execute_plan(
+        Ok(execute_plan_with_stages(
             &plan,
             &working.image,
             self.budget.config().max_pixels,
+            stages.as_ref(),
         )?)
+    }
+
+    /// 有活跃 C08 算子时，按 D3 的口径在**分配前**申请 `Work` 租约。
+    ///
+    /// `target_temp` 是目标侧的临时量（预览给输出图与适窗累加面，导出给单带输出
+    /// 缓冲）；已由帧／编码租约记过的额度不重复计入。预算不够时在分配之前失败，
+    /// 不留下任何已占额度。
+    fn lease_source_scratch(
+        &self,
+        plan: &RenderPlan,
+        stages: Option<&SourceStages<'_>>,
+        target_temp: u64,
+    ) -> Result<Option<BudgetLease>, ServiceError> {
+        let Some(stages) = stages else {
+            return Ok(None);
+        };
+        if !plan.c08_active() {
+            return Ok(None);
+        }
+        let bytes =
+            source_stage_scratch_bytes(stages.ops, plan.snapshot.repair_spots.len(), target_temp)?;
+        Ok(Some(self.budget.try_acquire(BudgetKind::Work, bytes)?))
     }
 
     fn working_for(

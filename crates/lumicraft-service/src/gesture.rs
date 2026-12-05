@@ -15,8 +15,8 @@
 
 use lumicraft_core::{
     BandAdjust, ColorMix, CropRect, CurveChannel, DocumentError, EditDocument, Framing, HueBand,
-    LOCAL_PARAM_KEYS, LocalRegion, MAX_LOCAL_REGIONS, ParamScope, ParamValue, RegionId, SourceKind,
-    ToneCurve, spec_for_str,
+    LOCAL_PARAM_KEYS, LocalRegion, MAX_LOCAL_REGIONS, MAX_REPAIR_SPOTS, ParamScope, ParamValue,
+    RegionId, RepairSpot, RepairSpotId, SourceKind, ToneCurve, spec_for_str,
 };
 
 /// 撤销历史上限：超过就丢最旧的一条（设计 §1）。
@@ -57,6 +57,10 @@ pub enum EditPatch {
     LocalEnabled { id: RegionId, enabled: bool },
     /// 删除一个选区。
     LocalRemove { id: RegionId },
+    /// 新建或整点替换一个修补点（C08）；按 `id` 定位，不按数组位置。
+    RepairSpot(RepairSpot),
+    /// 删除一个修补点（C08）。
+    RepairRemove { id: RepairSpotId },
     /// 构图角：四分之一转与细转。裁框仍走 [`EditPatch::Crop`]，两者可同批。
     Framing(Framing),
     /// 单条点曲线；`None` 重置该通道（单位线归一后与 `None` 同义）。
@@ -857,6 +861,10 @@ impl EditLedger {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "补丁分支各自独立，拆成多个函数反而要来回传同一份文档"
+)]
 fn apply_patch(
     doc: &EditDocument,
     patch: &EditPatch,
@@ -931,6 +939,26 @@ fn apply_patch(
             next.local_regions.retain(|region| region.id != *id);
             if next.local_regions.len() == before {
                 return Err(LedgerError::Document(DocumentError::LocalRegionMissing));
+            }
+        }
+        EditPatch::RepairSpot(spot) => {
+            // 几何先校验：越界、非有限、半径非法都不落半个字段。
+            spot.validate(extent).map_err(LedgerError::Document)?;
+            if let Some(index) = next.repair_spots.iter().position(|s| s.id == spot.id) {
+                // 替换不改变顺序：修补点的次序就是它的编辑历史。
+                next.repair_spots[index] = *spot;
+            } else {
+                if next.repair_spots.len() >= MAX_REPAIR_SPOTS {
+                    return Err(LedgerError::Document(DocumentError::RepairSpotCount));
+                }
+                next.repair_spots.push(*spot);
+            }
+        }
+        EditPatch::RepairRemove { id } => {
+            let before = next.repair_spots.len();
+            next.repair_spots.retain(|spot| spot.id != *id);
+            if next.repair_spots.len() == before {
+                return Err(LedgerError::Document(DocumentError::RepairSpotMissing));
             }
         }
         EditPatch::Framing(framing) => {

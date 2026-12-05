@@ -216,6 +216,17 @@ impl PreviewGate {
         self.last_error.as_ref()
     }
 
+    /// 这张票是否已被新上下文取代：当前上下文与入场身份不符时，它的帧注定被丢弃。
+    ///
+    /// 预览据此在源块之间停手，不白算一整帧（设计 D3 的中止检查）。
+    #[must_use]
+    pub fn is_superseded(&self, task: &PreviewTask) -> bool {
+        match self.context.as_ref() {
+            None => true,
+            Some(current) => current != &task.identity,
+        }
+    }
+
     /// 接受一个请求。结果与当前上下文不符时报错，不进入队列。
     ///
     /// # Errors
@@ -382,6 +393,7 @@ mod tests {
                 codec_policy: "1".into(),
             },
             revision: 0,
+            repair_spots: Vec::new(),
         }
     }
 

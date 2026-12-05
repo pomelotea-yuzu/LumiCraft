@@ -15,10 +15,11 @@ use crate::geometry::{Extent, FrameGeometry, Point};
 use crate::grid::PixelRegion;
 use crate::local::{LocalOps, LocalRegion};
 use crate::mix::ColorMixOps;
-use crate::neighborhood::{self, NeighborhoodOps};
+use crate::neighborhood::{self, SourceStages};
 use crate::plan::LightAdjustments;
 use crate::plan::{ContrastAdjustment, RenderPlan, RenderTarget};
 use crate::plan::{SaturationAdjustment, VibranceAdjustment};
+use crate::repair::RepairSpot;
 use crate::work::{SAMPLES_PER_PIXEL, WorkingImage};
 
 /// 逐源像素的全局点算子：白平衡 → 五光调 → 中灰反差 → 浓淡。
@@ -163,6 +164,8 @@ pub struct Composition {
     pub crop: Option<CropRect>,
     /// 局部选区；空表示无局部调整。
     pub local_regions: Vec<LocalRegion>,
+    /// 修补点（C08）；空表示无修补。
+    pub repair_spots: Vec<RepairSpot>,
 }
 
 impl Composition {
@@ -179,6 +182,7 @@ impl Composition {
             framing: plan.snapshot.framing,
             crop: plan.snapshot.crop,
             local_regions: plan.snapshot.local_regions.clone(),
+            repair_spots: plan.snapshot.repair_spots.clone(),
         }
     }
 
@@ -212,6 +216,8 @@ pub enum ExecError {
     },
     /// 目标尺寸或像素数换算溢出。
     Overflow,
+    /// 执行被要求中止（源块之间或修补候选之间）。
+    Cancelled,
     /// 快照里的构图角／裁框不能组成合法几何（执行期才发现的那一类）。
     Geometry,
     /// 超出调用方给的像素预算。
@@ -230,6 +236,7 @@ impl core::fmt::Display for ExecError {
                 region.y + region.height
             ),
             Self::Overflow => write!(f, "geometry.dimension_overflow"),
+            Self::Cancelled => write!(f, "exec.cancelled"),
             Self::Geometry => write!(f, "geometry.invalid_composition"),
             Self::OverBudget {
                 needed_pixels,
@@ -264,7 +271,8 @@ pub fn target_extent(source: (u32, u32), target: &RenderTarget) -> (u32, u32) {
     clippy::cast_sign_loss,
     reason = "两个结果都先 clamp 进 u32 可表达范围，再做转换"
 )]
-fn fit_extent(source: (u32, u32), max_w: u32, max_h: u32) -> (u32, u32) {
+#[must_use]
+pub fn fit_extent(source: (u32, u32), max_w: u32, max_h: u32) -> (u32, u32) {
     let (iw, ih) = source;
     if iw <= max_w && ih <= max_h {
         return (iw, ih);
@@ -288,6 +296,32 @@ pub fn execute(
     execute_composed(input, &Composition::none(), target, max_pixels)
 }
 
+/// 一次目标执行的临时量上界（字节）：输出图 ＋ 适窗累加面。
+///
+/// `Full` 用成片网格大小；`Region` 用区域大小；`Fit` 用目标框（实际输出不超过它）
+/// 并另计一条 ≤4 MiB 的行带累加面。导出按单带形状另算，不走这里。
+///
+/// # Errors
+///
+/// 字节数换算溢出。
+pub fn target_temp_bytes(target: &RenderTarget, full_extent: (u32, u32)) -> Result<u64, ExecError> {
+    let (out_w, out_h) = match target {
+        RenderTarget::Full => full_extent,
+        RenderTarget::Region(region) => (region.width, region.height),
+        RenderTarget::Fit { width, height } => (*width, *height),
+    };
+    let pixels = u64::from(out_w)
+        .checked_mul(u64::from(out_h))
+        .ok_or(ExecError::Overflow)?;
+    let mut total = pixels.checked_mul(16).ok_or(ExecError::Overflow)?;
+    if matches!(target, RenderTarget::Fit { .. }) {
+        total = total
+            .checked_add(fit_band_peak_bytes(out_w, out_h)?)
+            .ok_or(ExecError::Overflow)?;
+    }
+    Ok(total)
+}
+
 /// 按计划执行：成片网格 = 裁剪后的网格，`Region` 的坐标是**裁后坐标**，
 /// 在这里一次性映射回源网格（设计 §3：不让同一个公共区域参数在两种网格间混用）。
 ///
@@ -299,13 +333,31 @@ pub fn execute_plan(
     input: &WorkingImage,
     max_pixels: u64,
 ) -> Result<WorkingImage, ExecError> {
+    let stages = SourceStages::of(plan, input);
+    execute_plan_with_stages(plan, input, max_pixels, stages.as_ref())
+}
+
+/// 按计划执行，但**共用调用方给的一份源阶段配置**。
+///
+/// 预览用它接上中止检查（被更新的请求取代时停手），导出用它保证"一次导出只有
+/// 一份点决策表"。
+///
+/// # Errors
+///
+/// 见 [`execute_plan`]。
+pub fn execute_plan_with_stages(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    max_pixels: u64,
+    stages: Option<&SourceStages<'_>>,
+) -> Result<WorkingImage, ExecError> {
     execute_with(
         input,
         &Composition::of(plan),
         &plan.target,
         max_pixels,
         SampleStage::from_plan(plan),
-        plan.neighborhood_ops(),
+        stages,
     )
 }
 
@@ -323,7 +375,33 @@ pub fn execute_full_band(
     first_row: u32,
     rows: u32,
 ) -> Result<WorkingImage, ExecError> {
-    execute_full_band_with(plan, SampleStage::from_plan(plan), input, first_row, rows)
+    let stages = SourceStages::of(plan, input);
+    execute_full_band_with_stages(plan, input, first_row, rows, stages.as_ref())
+}
+
+/// 分带交付 Full，但**共用调用方给的一份源阶段配置**。
+///
+/// PNG 逐带导出用它保证"一次导出只有一份点决策表"：各带的供体与评分结果相同，
+/// 不会因为分带边界而让同一点找到不同的供体。
+///
+/// # Errors
+///
+/// 行范围越出成片网格或执行失败。
+pub fn execute_full_band_with_stages(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    first_row: u32,
+    rows: u32,
+    stages: Option<&SourceStages<'_>>,
+) -> Result<WorkingImage, ExecError> {
+    execute_full_band_with(
+        plan,
+        SampleStage::from_plan(plan),
+        input,
+        first_row,
+        rows,
+        stages,
+    )
 }
 
 fn execute_full_band_with(
@@ -332,6 +410,7 @@ fn execute_full_band_with(
     input: &WorkingImage,
     first_row: u32,
     rows: u32,
+    stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
     // 成片网格随构图角变化：转 90° 后宽高互换，细转后按 G 的尺寸
@@ -363,7 +442,7 @@ fn execute_full_band_with(
         }),
         u64::MAX,
         stage,
-        plan.neighborhood_ops(),
+        stages,
     )
 }
 
@@ -403,14 +482,14 @@ fn execute_composed_with_gain(
     )
 }
 
-/// 带点算子与三质感的执行；质感不为空时走源块路径，上下游都只认这份计划。
+/// 带点算子与源阶段的执行；源阶段不为空时走源块路径，上下游都只认这份计划。
 fn execute_with(
     input: &WorkingImage,
     composition: &Composition,
     target: &RenderTarget,
     max_pixels: u64,
     stage: SampleStage<'_>,
-    detail: Option<NeighborhoodOps>,
+    stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
     // 局部算子编译一次：索引按源足迹建，预览与导出、各目标共用同一份权重。
@@ -424,13 +503,13 @@ fn execute_with(
             target,
             max_pixels,
             stage,
-            detail,
+            stages,
         );
     }
     // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
     let frame = composed_frame(composition.crop, bounds)?;
     // 无裁剪、无渐变、无校色且无质感时保持 C03 的零拷贝快路（V11/V12 的既有断言不受影响）
-    if composition.is_identity() && local.is_empty() && stage.is_empty() && detail.is_none() {
+    if composition.is_identity() && local.is_empty() && stage.is_empty() && stages.is_none() {
         match target {
             RenderTarget::Full => {
                 require_budget(bounds, max_pixels)?;
@@ -455,8 +534,8 @@ fn execute_with(
     match target {
         RenderTarget::Full => {
             require_budget((frame.width, frame.height), max_pixels)?;
-            match detail {
-                Some(detail) => take_window_detail(input, frame, &local, stage, detail),
+            match stages {
+                Some(stages) => take_window_detail(input, frame, &local, stage, stages),
                 None => take_window(input, frame, &local, stage),
             }
         }
@@ -470,8 +549,8 @@ fn execute_with(
                 height: region.height,
             };
             require_budget((region.width, region.height), max_pixels)?;
-            match detail {
-                Some(detail) => take_window_detail(input, in_source, &local, stage, detail),
+            match stages {
+                Some(stages) => take_window_detail(input, in_source, &local, stage, stages),
                 None => take_window(input, in_source, &local, stage),
             }
         }
@@ -480,14 +559,14 @@ fn execute_with(
             let out = fit_extent(base, *width, *height);
             if out == base {
                 require_budget(base, max_pixels)?;
-                return match detail {
-                    Some(detail) => take_window_detail(input, frame, &local, stage, detail),
+                return match stages {
+                    Some(stages) => take_window_detail(input, frame, &local, stage, stages),
                     None => take_window(input, frame, &local, stage),
                 };
             }
             require_budget(out, max_pixels)?;
-            match detail {
-                Some(detail) => scale_window_detail(input, frame, out, &local, stage, detail),
+            match stages {
+                Some(stages) => scale_window_detail(input, frame, out, &local, stage, stages),
                 None => scale_window(input, frame, out, &local, stage),
             }
         }
@@ -622,7 +701,7 @@ fn execute_rotated(
     target: &RenderTarget,
     max_pixels: u64,
     stage: SampleStage<'_>,
-    detail: Option<NeighborhoodOps>,
+    stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
     let geometry = composition.geometry((input.width(), input.height()))?;
     let output = geometry.output();
@@ -648,7 +727,7 @@ fn execute_rotated(
                     height: rows,
                 };
                 let banded =
-                    sample_rotated(input, &geometry, region, local, stage, detail, max_pixels)?;
+                    sample_rotated(input, &geometry, region, local, stage, stages, max_pixels)?;
                 for row in 0..rows as usize {
                     let from = row * banded.stride();
                     let to = (y as usize + row) * stride;
@@ -662,7 +741,7 @@ fn execute_rotated(
         RenderTarget::Region(region) => {
             validate_region(*region, (output.width, output.height))?;
             require_budget((region.width, region.height), max_pixels)?;
-            sample_rotated(input, &geometry, *region, local, stage, detail, max_pixels)
+            sample_rotated(input, &geometry, *region, local, stage, stages, max_pixels)
         }
         RenderTarget::Fit { width, height } => {
             let out = fit_extent((output.width, output.height), *width, *height);
@@ -679,11 +758,11 @@ fn execute_rotated(
                     },
                     local,
                     stage,
-                    detail,
+                    stages,
                     max_pixels,
                 );
             }
-            fit_rotated(input, &geometry, out, local, stage, detail, max_pixels)
+            fit_rotated(input, &geometry, out, local, stage, stages, max_pixels)
         }
     }
 }
@@ -706,10 +785,10 @@ fn processed_region(
     region: PixelRegion,
     local: &LocalOps,
     stage: SampleStage<'_>,
-    detail: Option<NeighborhoodOps>,
+    stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
-    match detail {
-        Some(detail) => take_window_detail(input, region, local, stage, detail),
+    match stages {
+        Some(stages) => take_window_detail(input, region, local, stage, stages),
         None => take_window(input, region, local, stage),
     }
 }
@@ -721,7 +800,7 @@ fn sample_rotated(
     region: PixelRegion,
     local: &LocalOps,
     stage: SampleStage<'_>,
-    detail: Option<NeighborhoodOps>,
+    stages: Option<&SourceStages<'_>>,
     max_pixels: u64,
 ) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
@@ -734,7 +813,7 @@ fn sample_rotated(
     let source = (input.width(), input.height());
     if let Some(footprint) = geometry.source_footprint(grid_region) {
         require_budget((footprint.width, footprint.height), max_pixels)?;
-        let processed = processed_region(input, footprint, local, stage, detail)?;
+        let processed = processed_region(input, footprint, local, stage, stages)?;
         // 纯 90° 转用整数重排：一次 tap，不做插值
         let quarter_only = geometry.framing().angle_tenths == 0;
         for row in 0..region.height as usize {
@@ -865,7 +944,7 @@ fn fit_rotated(
     out: (u32, u32),
     local: &LocalOps,
     stage: SampleStage<'_>,
-    detail: Option<NeighborhoodOps>,
+    stages: Option<&SourceStages<'_>>,
     max_pixels: u64,
 ) -> Result<WorkingImage, ExecError> {
     let (ow, oh) = out;
@@ -907,7 +986,7 @@ fn fit_rotated(
         let processed = match footprint {
             Some(footprint) => {
                 require_budget((footprint.width, footprint.height), max_pixels)?;
-                Some(processed_region(input, footprint, local, stage, detail)?)
+                Some(processed_region(input, footprint, local, stage, stages)?)
             }
             None => None,
         };
@@ -970,8 +1049,11 @@ fn fit_band_rows(width: u32, height: u32) -> Result<u32, ExecError> {
 }
 
 /// 该目标宽高下 Fit 行带的实际峰值（列描述 + 带内累加面与行描述）。
-#[cfg(test)]
-pub(crate) fn fit_band_peak_bytes(width: u32, height: u32) -> Result<u64, ExecError> {
+///
+/// # Errors
+///
+/// 字节数换算溢出。
+pub fn fit_band_peak_bytes(width: u32, height: u32) -> Result<u64, ExecError> {
     let rows = u64::from(fit_band_rows(width, height)?);
     let col_bytes = u64::from(width)
         .checked_mul(core::mem::size_of::<Span>() as u64)
@@ -988,7 +1070,7 @@ fn take_window_detail(
     region: PixelRegion,
     local: &LocalOps,
     stage: SampleStage<'_>,
-    detail: NeighborhoodOps,
+    stages: &SourceStages<'_>,
 ) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
@@ -1003,7 +1085,7 @@ fn take_window_detail(
         if x0 >= x1 || y0 >= y1 {
             continue;
         }
-        let processed = neighborhood::process_core(input, core, detail, apply_point)?;
+        let processed = neighborhood::process_core(input, core, stages, apply_point)?;
         for sy in y0..y1 {
             let src_base = ((sy - core.y) as usize) * (core.width as usize);
             let dst_base = ((sy - region.y) as usize) * stride;
@@ -1144,7 +1226,7 @@ fn scale_window_detail(
     out: (u32, u32),
     local: &LocalOps,
     stage: SampleStage<'_>,
-    detail: NeighborhoodOps,
+    stages: &SourceStages<'_>,
 ) -> Result<WorkingImage, ExecError> {
     let (ow, oh) = out;
     let stride = usize::try_from(u64::from(ow) * SAMPLES_PER_PIXEL as u64)
@@ -1177,7 +1259,7 @@ fn scale_window_detail(
             if ix0 >= ix1 || iy0 >= iy1 {
                 continue;
             }
-            let processed = neighborhood::process_core(input, core, detail, apply_point)?;
+            let processed = neighborhood::process_core(input, core, stages, apply_point)?;
             for y in iy0..iy1 {
                 let rel_y = (y - window.y) as usize - src_lo;
                 let src_base = ((y - core.y) as usize) * (core.width as usize);
@@ -1797,6 +1879,8 @@ mod tests {
             framing: Framing::NEUTRAL,
             crop: Some(crop),
             local_regions: Vec::new(),
+
+            repair_spots: Vec::new(),
         };
         let full = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
         assert_eq!((full.width(), full.height()), (5, 4), "成片尺寸 = 裁剪宽高");
@@ -1851,6 +1935,8 @@ mod tests {
                 height: 4,
             }),
             local_regions: Vec::new(),
+
+            repair_spots: Vec::new(),
         };
         assert!(matches!(
             execute_composed(&src, &composition, &RenderTarget::Full, ALL),
@@ -1872,6 +1958,8 @@ mod tests {
             framing: Framing::NEUTRAL,
             crop: None,
             local_regions: vec![region(g)],
+
+            repair_spots: Vec::new(),
         };
         let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
         for x in 0..10 {
@@ -1897,6 +1985,8 @@ mod tests {
             framing: Framing::NEUTRAL,
             crop: None,
             local_regions: vec![crate::migrate_gradient(Some(old)).remove(0)],
+
+            repair_spots: Vec::new(),
         };
         let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
         for y in 0..src.height() {
@@ -1930,6 +2020,8 @@ mod tests {
                 height: 3,
             }),
             local_regions: vec![region(g)],
+
+            repair_spots: Vec::new(),
         };
         let big = Composition {
             framing: Framing::NEUTRAL,
@@ -1940,6 +2032,8 @@ mod tests {
                 height: 3,
             }),
             local_regions: vec![region(g)],
+
+            repair_spots: Vec::new(),
         };
         let a = execute_composed(&src, &small, &RenderTarget::Full, ALL).unwrap();
         let b = execute_composed(&src, &big, &RenderTarget::Full, ALL).unwrap();
@@ -1966,6 +2060,8 @@ mod tests {
                 height: 20,
             }),
             local_regions: Vec::new(),
+
+            repair_spots: Vec::new(),
         };
         let fit = execute_composed(
             &src,
@@ -1993,6 +2089,8 @@ mod tests {
                     height: 20,
                 }),
                 local_regions: Vec::new(),
+
+                repair_spots: Vec::new(),
             },
             &RenderTarget::Fit {
                 width: 64,
@@ -2024,6 +2122,8 @@ mod tests {
                 framing: Framing::NEUTRAL,
                 crop: None,
                 local_regions: vec![region(g)],
+
+                repair_spots: Vec::new(),
             },
             &RenderTarget::Fit {
                 width: 4,
@@ -2080,6 +2180,8 @@ mod tests {
                 height: 4,
             }),
             local_regions: Vec::new(),
+
+            repair_spots: Vec::new(),
         };
         // 裁后只有 16 像素：按成片网格判预算，而不是按源 1600 像素
         assert!(execute_composed(&src, &composition, &RenderTarget::Full, 16).is_ok());
@@ -2115,6 +2217,7 @@ mod tests {
             params,
             crop: None,
             local_regions: Vec::new(),
+            repair_spots: Vec::new(),
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
@@ -2246,6 +2349,8 @@ mod tests {
                 framing: Framing::NEUTRAL,
                 crop: None,
                 local_regions: vec![region(gradient)],
+
+                repair_spots: Vec::new(),
             },
             &RenderTarget::Fit {
                 width: 16,
@@ -2355,6 +2460,7 @@ mod tests {
             params,
             crop: None,
             local_regions: Vec::new(),
+            repair_spots: Vec::new(),
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
@@ -2901,9 +3007,13 @@ mod tests {
             (1910, 1273),
             &LocalOps::default(),
             SampleStage::NONE,
-            NeighborhoodOps {
-                clarity: 0.22,
-                ..Default::default()
+            &SourceStages {
+                ops: crate::neighborhood::NeighborhoodOps {
+                    clarity: 0.22,
+                    ..Default::default()
+                },
+                repair: None,
+                cancel: None,
             },
         )
         .unwrap();
@@ -2941,7 +3051,11 @@ mod tests {
             (191, 127),
             &LocalOps::default(),
             SampleStage::NONE,
-            NeighborhoodOps::default(),
+            &SourceStages {
+                ops: crate::neighborhood::NeighborhoodOps::default(),
+                repair: None,
+                cancel: None,
+            },
         )
         .unwrap();
         assert_eq!((plain.width(), plain.height()), (191, 127));
@@ -2990,9 +3104,13 @@ mod tests {
             (191, 127),
             &LocalOps::default(),
             SampleStage::NONE,
-            Some(NeighborhoodOps {
-                clarity: 0.4,
-                ..Default::default()
+            Some(&SourceStages {
+                ops: crate::neighborhood::NeighborhoodOps {
+                    clarity: 0.4,
+                    ..Default::default()
+                },
+                repair: None,
+                cancel: None,
             }),
             ALL,
         )

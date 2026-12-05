@@ -46,6 +46,7 @@ fn snapshot(params: &Value) -> ImagingSnapshot {
         .expect("param admitted");
     }
     ImagingSnapshot {
+        repair_spots: Vec::new(),
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params: set,

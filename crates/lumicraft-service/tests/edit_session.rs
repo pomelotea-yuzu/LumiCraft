@@ -911,13 +911,13 @@ fn legacy_archive_opens_without_write_and_migrates_on_next_commit() {
 
     let migrated = read_row(&db, &binding.sha256);
     assert_eq!(migrated.revision, 5, "确认恰好推进一版");
-    assert_eq!(migrated.document_schema, 3, "下一次有效确认落新版");
+    assert_eq!(migrated.document_schema, 4, "下一次有效确认落新版");
     assert!(
-        migrated.image_versions.contains("\"engine\":\"0.4.0\""),
+        migrated.image_versions.contains("\"engine\":\"0.5.0\""),
         "迁移后必须写当前标签: {}",
         migrated.image_versions
     );
-    assert!(migrated.document.contains("\"schema\":3"));
+    assert!(migrated.document.contains("\"schema\":4"));
     assert!(migrated.document.contains("\"f32\":1.3"));
 
     // 接续：再开一次直接读回刚落的 v2 记录

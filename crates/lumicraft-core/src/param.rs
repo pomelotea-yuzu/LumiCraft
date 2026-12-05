@@ -267,6 +267,42 @@ pub const C05_KEYS: [&str; 14] = [
     "detail.dehaze",
 ];
 
+/// C08 新增的两条画质轴：全图锐化与降噪。
+///
+/// 它们**不是**基础十四项的一部分，也不进局部白名单；但走全图参数同一条
+/// 草稿／提交／复位／撤销路径，因此与 C05 十四项一样进 `specs()` 与全局作用域。
+pub const DETAIL_KEYS: [&str; 2] = ["detail.sharpen", "detail.denoise"];
+
+/// C08 的两条画质轴：有限 `0..=1` 浮点，默认与复位都是 `0`。
+///
+/// UI 以 0–100 呈现（步长 1），但**校验不量化**：合法存档里的连续值原样保留，
+/// 不按 UI 步长重取整。
+pub fn detail_specs() -> &'static [ParamSpec] {
+    static SPECS: std::sync::OnceLock<Vec<ParamSpec>> = std::sync::OnceLock::new();
+    SPECS.get_or_init(|| {
+        [
+            f32_spec(
+                Domain::Detail,
+                "sharpen",
+                ParamUnit::NormalizedOffset,
+                0.0,
+                1.0,
+                0.01,
+            ),
+            f32_spec(
+                Domain::Detail,
+                "denoise",
+                ParamUnit::NormalizedOffset,
+                0.0,
+                1.0,
+                0.01,
+            ),
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
 fn f32_spec(
     domain: Domain,
     name: &str,
@@ -310,6 +346,7 @@ pub fn specs() -> &'static [ParamSpec] {
         ]
         .into_iter()
         .map(|(domain, name, unit, min, max, step)| f32_spec(domain, name, unit, min, max, step))
+        .chain(detail_specs().iter().cloned())
         .collect()
     })
 }
@@ -439,8 +476,8 @@ impl ParamSet {
 #[cfg(test)]
 mod tests {
     use super::{
-        Applicability, C03_KEYS, C05_KEYS, Domain, ParamError, ParamKey, ParamSet, ParamType,
-        ParamUnit, ParamValue, SourceKind, c03_specs, spec_for, spec_for_str, specs,
+        Applicability, C03_KEYS, C05_KEYS, DETAIL_KEYS, Domain, ParamError, ParamKey, ParamSet,
+        ParamType, ParamUnit, ParamValue, SourceKind, c03_specs, spec_for, spec_for_str, specs,
     };
 
     fn ev() -> ParamKey {
@@ -457,9 +494,19 @@ mod tests {
 
     #[test]
     fn keys_are_frozen_and_unique() {
-        // 发布后不改名（D3）：这十四个字符串一旦进了存档就永久有效
+        // 发布后不改名（D3）：这些字符串一旦进了存档就永久有效
         let keys: Vec<&str> = specs().iter().map(|s| s.key.as_str()).collect();
-        assert_eq!(keys, C05_KEYS.to_vec(), "稳定 key 集合或顺序发生变化");
+        assert_eq!(
+            keys[..C05_KEYS.len()].to_vec(),
+            C05_KEYS.to_vec(),
+            "基础十四项的集合或顺序发生变化"
+        );
+        // C08 的两条画质轴接在十四项之后，不动前面任何一项
+        assert_eq!(
+            keys[C05_KEYS.len()..].to_vec(),
+            DETAIL_KEYS.to_vec(),
+            "画质两轴的 key 或顺序发生变化"
+        );
         // C03 的三项仍是它的前缀与历史子集
         assert_eq!(c03_specs().len(), C03_KEYS.len());
         assert_eq!(C03_KEYS.to_vec(), keys[..3].to_vec());
@@ -489,8 +536,13 @@ mod tests {
             assert_eq!(spec.applies_to, Applicability::AllSources, "{}", spec.key);
             if spec.key.as_str() != "exposure.ev" {
                 assert_eq!(spec.unit, ParamUnit::NormalizedOffset, "{}", spec.key);
-                assert_eq!((spec.min, spec.max, spec.default), (-1.0, 1.0, 0.0));
                 assert_eq!(spec.step, 0.01, "{}", spec.key);
+                if DETAIL_KEYS.contains(&spec.key.as_str()) {
+                    // 画质两轴是 0…1 的强度，不是 ±1 的偏移
+                    assert_eq!((spec.min, spec.max, spec.default), (0.0, 1.0, 0.0));
+                } else {
+                    assert_eq!((spec.min, spec.max, spec.default), (-1.0, 1.0, 0.0));
+                }
             }
         }
         // C05 起色温/色调在普通图上也是合法编辑，不再标 RAW-only

@@ -22,17 +22,22 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::local::{LOCAL_ADJUSTMENT_KEYS, LocalRegion, validate_regions};
-use crate::param::{ParamSet, ParamValue, SourceKind, spec_for_str};
+use crate::param::{C03_KEYS, C05_KEYS, ParamSet, ParamValue, SourceKind, spec_for_str};
 use crate::plan::digest;
+use crate::repair::{RepairSpot, validate_spots};
 
 /// 文档 schema 版本。与 `user_version`、成像版本互相独立校验（设计 §D3）。
 ///
 /// v1（C04/C05）只有全局、裁剪与渐变；v2（C06）增加构图角、曲线与颜色混合；
-/// v3（C07）把单条渐变换成多选区 `local_regions`。
-pub const DOCUMENT_SCHEMA_VERSION: u32 = 3;
+/// v3（C07）把单条渐变换成多选区 `local_regions`；
+/// v4（C08）增加修补点 `repair_spots`，并开放两条全图画质轴。
+pub const DOCUMENT_SCHEMA_VERSION: u32 = 4;
 
-/// C06 的文档 schema：单条线性渐变，无多选区。读档时按当时的规则校验。
-pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 2;
+/// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
+pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
+
+/// C06 的文档 schema：构图角、曲线、颜色混合与**唯一一条**线性渐变。读档时按当时的规则校验。
+pub const C06_DOCUMENT_SCHEMA_VERSION: u32 = 2;
 
 /// C04／C05 的文档 schema：只有全局、裁剪与渐变，读档时按当时的规则校验。
 pub const LEGACY_DOCUMENT_SCHEMA_VERSION: u32 = 1;
@@ -57,8 +62,28 @@ pub const HUE_SHIFT_LIMIT: i16 = 30;
 /// 饱和度／明度上限（±100，步长 1）。
 pub const BAND_AXIS_LIMIT: i16 = 100;
 
-/// 全局作用域开放的 key，顺序即对外呈现顺序（C05 十四项）。
-pub use crate::param::C05_KEYS as GLOBAL_PARAM_KEYS;
+/// 全局作用域开放的 key，顺序即对外呈现顺序：C05 十四项 + C08 两条画质轴。
+///
+/// 画质两轴走的是**全图**参数的草稿／提交／复位／撤销路径，因此与基础十四项同属
+/// 全局作用域；但它们不进入 `C05_KEYS`（十四项本身已冻结），也不进入局部白名单。
+pub const GLOBAL_PARAM_KEYS: [&str; 16] = [
+    "exposure.ev",
+    "color.temperature",
+    "color.tint",
+    "tone.brightness",
+    "tone.highlights",
+    "tone.shadows",
+    "tone.whites",
+    "tone.blacks",
+    "tone.contrast",
+    "color.vibrance",
+    "color.saturation",
+    "detail.texture",
+    "detail.clarity",
+    "detail.dehaze",
+    "detail.sharpen",
+    "detail.denoise",
+];
 
 /// 局部作用域开放的 key：C07 起为曝光、高光、阴影（复用全局同名规格）。
 pub const LOCAL_PARAM_KEYS: [&str; 3] = LOCAL_ADJUSTMENT_KEYS;
@@ -140,6 +165,18 @@ pub enum DocumentError {
     LocalParamKey(String),
     /// 局部参数不满足规格。
     LocalParam,
+    /// 修补点数量超过单图上限。
+    RepairSpotCount,
+    /// 修补点 ID 为零或在同一文档里重复。
+    RepairSpotId,
+    /// 补丁指向的修补点不存在。
+    RepairSpotMissing,
+    /// 修补半径不在 3…64 之间。
+    RepairRadius,
+    /// 修补点几何含非有限坐标。
+    RepairNotFinite,
+    /// 修补点中心越出源边界。
+    RepairOutOfBounds,
     /// 四分之一转次数越出 0…3。
     QuarterTurnsOutOfRange,
     /// 细转角度越出 ±45.0°。
@@ -188,6 +225,12 @@ impl fmt::Display for DocumentError {
             Self::LocalBrushLimits => write!(f, "local.brush_limits"),
             Self::LocalParamKey(k) => write!(f, "local.param_key ({k})"),
             Self::LocalParam => write!(f, "local.param_invalid"),
+            Self::RepairSpotCount => write!(f, "repair.spot_count"),
+            Self::RepairSpotId => write!(f, "repair.spot_id"),
+            Self::RepairSpotMissing => write!(f, "repair.spot_missing"),
+            Self::RepairRadius => write!(f, "repair.radius"),
+            Self::RepairNotFinite => write!(f, "repair.not_finite"),
+            Self::RepairOutOfBounds => write!(f, "repair.out_of_bounds"),
             Self::QuarterTurnsOutOfRange => write!(f, "geometry.quarter_turns"),
             Self::FineAngleOutOfRange => write!(f, "geometry.fine_angle"),
             Self::CropRequiredForAngle => write!(f, "geometry.crop_required"),
@@ -788,9 +831,9 @@ impl LinearGradient {
     }
 }
 
-/// 一份编辑文档。字段即 Schema v2 的对外形态，`schema` 让 JSON 自描述。
+/// 一份编辑文档。字段即 Schema v4 的对外形态，`schema` 让 JSON 自描述。
 ///
-/// 七个字段都是"这张照片被修成什么样"，没有视口、工具状态或派生数据。
+/// 八个字段都是"这张照片被修成什么样"，没有视口、工具状态或派生数据。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditDocument {
@@ -802,6 +845,8 @@ pub struct EditDocument {
     pub crop: Option<CropRect>,
     /// 局部选区表：有序、ID 唯一、几何在源网格 S。空表示无局部调整。
     pub local_regions: Vec<LocalRegion>,
+    /// 修补点表：按创建顺序排列、ID 唯一、几何在源网格 S。空表示无修补。
+    pub repair_spots: Vec<RepairSpot>,
     /// 构图角：四分之一转与细转。
     pub framing: Framing,
     /// 四条点曲线；全 `None` 表示不调曲线。
@@ -817,6 +862,7 @@ impl Default for EditDocument {
             global: ParamSet::new(),
             crop: None,
             local_regions: Vec::new(),
+            repair_spots: Vec::new(),
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
@@ -836,6 +882,7 @@ impl EditDocument {
     pub fn is_baseline(&self) -> bool {
         self.crop.is_none()
             && self.local_regions.is_empty()
+            && self.repair_spots.is_empty()
             && self.global.is_empty()
             && self.framing.is_neutral()
             && self.curves.is_neutral()
@@ -856,12 +903,13 @@ impl EditDocument {
         if self.schema != DOCUMENT_SCHEMA_VERSION {
             return Err(DocumentError::UnsupportedSchema(self.schema));
         }
-        validate_global_params(&self.global, source)?;
+        validate_global_params(&self.global, source, &GLOBAL_PARAM_KEYS)?;
         self.framing.validate()?;
         // 构图几何一次判完：非零细转缺框、裁框越出 G、或越出有效源四边形。
         // 零细转时 G 就是四分之一转后的整数网格，边界比较保持整数。
         crate::geometry::FrameGeometry::new(extent.into(), self.framing, self.crop)?;
         validate_regions(&self.local_regions, extent, source)?;
+        validate_spots(&self.repair_spots, extent)?;
         self.curves.validate()?;
         self.color_mix.validate()?;
         Ok(())
@@ -916,6 +964,7 @@ impl EditDocument {
         normalized.global_defaults_are_untouched()
             && normalized.crop.is_none()
             && normalized.local_regions.is_empty()
+            && normalized.repair_spots.is_empty()
             && normalized.framing.is_neutral()
             && normalized.curves.is_neutral()
             && normalized.color_mix.is_neutral()
@@ -940,6 +989,8 @@ impl EditDocument {
             crate::plan::canonical_crop(self.crop),
             "local_regions".to_string(),
             crate::local::canonical_regions(&self.local_regions, true, false),
+            "repair_spots".to_string(),
+            crate::repair::canonical_spots(&self.repair_spots, true),
             "framing".to_string(),
             crate::plan::canonical_framing(self.framing),
             "curves".to_string(),
@@ -1029,7 +1080,8 @@ impl LegacyDocument {
     ///
     /// 见 [`DocumentError`]。
     pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), DocumentError> {
-        validate_global_params(&self.global, source)?;
+        // C04 的白名单只有三个 key：画质两轴与后加的局部项都不得偷带。
+        validate_global_params(&self.global, source, &C03_KEYS)?;
         if let Some(crop) = &self.crop {
             crop.validate(extent)?;
         }
@@ -1061,8 +1113,8 @@ impl LegacyDocument {
 /// 不把新字段的默认值补进去再校验。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PreviousDocument {
-    /// 必须是 [`PREVIOUS_DOCUMENT_SCHEMA_VERSION`]。
+pub struct C06Document {
+    /// 必须是 [`C06_DOCUMENT_SCHEMA_VERSION`]。
     pub schema: u32,
     pub global: ParamSet,
     pub crop: Option<CropRect>,
@@ -1072,7 +1124,7 @@ pub struct PreviousDocument {
     pub color_mix: ColorMix,
 }
 
-impl PreviousDocument {
+impl C06Document {
     /// 严格解析：未知字段、缺字段、类型错都算坏记录。
     ///
     /// # Errors
@@ -1080,7 +1132,7 @@ impl PreviousDocument {
     /// [`DocumentError::Malformed`] 或 [`DocumentError::UnsupportedSchema`]。
     pub fn from_json(text: &str) -> Result<Self, DocumentError> {
         let document: Self = serde_json::from_str(text).map_err(|_| DocumentError::Malformed)?;
-        if document.schema != PREVIOUS_DOCUMENT_SCHEMA_VERSION {
+        if document.schema != C06_DOCUMENT_SCHEMA_VERSION {
             return Err(DocumentError::UnsupportedSchema(document.schema));
         }
         Ok(document)
@@ -1101,7 +1153,8 @@ impl PreviousDocument {
     ///
     /// 见 [`DocumentError`]。
     pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), DocumentError> {
-        validate_global_params(&self.global, source)?;
+        // C06 的白名单是基础十四项：画质两轴是 C08 才有的，不得偷带。
+        validate_global_params(&self.global, source, &C05_KEYS)?;
         self.framing.validate()?;
         crate::geometry::FrameGeometry::new(extent.into(), self.framing, self.crop)?;
         if let Some(gradient) = &self.gradient {
@@ -1120,6 +1173,79 @@ impl PreviousDocument {
             global: self.global,
             crop: self.crop,
             local_regions: migrate_gradient(self.gradient),
+            repair_spots: Vec::new(),
+            framing: self.framing,
+            curves: self.curves,
+            color_mix: self.color_mix,
+        }
+    }
+}
+
+/// C07 的文档形态（schema 3）：多选区局部调整，无修补点、无画质轴。
+///
+/// 读档时先按当时的规则校验原文，通过后才 `into_current`；迁读只补**空点列与中性画质**，
+/// 不重新生成既有局部 ID，也不把旧参数量化。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviousDocument {
+    /// 必须是 [`PREVIOUS_DOCUMENT_SCHEMA_VERSION`]。
+    pub schema: u32,
+    pub global: ParamSet,
+    pub crop: Option<CropRect>,
+    pub local_regions: Vec<LocalRegion>,
+    pub framing: Framing,
+    pub curves: Curves,
+    pub color_mix: ColorMix,
+}
+
+impl PreviousDocument {
+    /// 严格解析：未知字段、缺字段、类型错都算坏记录。
+    ///
+    /// # Errors
+    ///
+    /// [`DocumentError::Malformed`] 或 [`DocumentError::UnsupportedSchema`]。
+    pub fn from_json(text: &str) -> Result<Self, DocumentError> {
+        let document: Self = serde_json::from_str(text).map_err(|_| DocumentError::Malformed)?;
+        if document.schema != PREVIOUS_DOCUMENT_SCHEMA_VERSION {
+            return Err(DocumentError::UnsupportedSchema(document.schema));
+        }
+        Ok(document)
+    }
+
+    /// 序列化为 C07 版 typed JSON（读档测试与服务端取证共用）。
+    ///
+    /// # Errors
+    ///
+    /// 序列化器失败时返回 [`DocumentError::Malformed`]。
+    pub fn to_json(&self) -> Result<String, DocumentError> {
+        serde_json::to_string(self).map_err(|_| DocumentError::Malformed)
+    }
+
+    /// 按 C07 的规则校验：全局白名单、构图几何、选区与曲线／颜色混合。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`DocumentError`]。
+    pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), DocumentError> {
+        // C07 的白名单仍是基础十四项：画质两轴与修补点都是 C08 才有的。
+        validate_global_params(&self.global, source, &C05_KEYS)?;
+        self.framing.validate()?;
+        crate::geometry::FrameGeometry::new(extent.into(), self.framing, self.crop)?;
+        validate_regions(&self.local_regions, extent, source)?;
+        self.curves.validate()?;
+        self.color_mix.validate()?;
+        Ok(())
+    }
+
+    /// 等价映入当前文档：既有字段原样保留，补**空点列**与**中性画质**。
+    #[must_use]
+    pub fn into_current(self) -> EditDocument {
+        EditDocument {
+            schema: DOCUMENT_SCHEMA_VERSION,
+            global: self.global,
+            crop: self.crop,
+            local_regions: self.local_regions,
+            repair_spots: Vec::new(),
             framing: self.framing,
             curves: self.curves,
             color_mix: self.color_mix,
@@ -1150,9 +1276,17 @@ impl From<crate::ParamError> for DocumentError {
 
 /// 全局参数逐条走 C03 校验表：表外 key 与源不适用都拒绝，不做静默忽略。
 ///
-/// v1 与 v2 共用这一份：旧档也必须在**当时的白名单**下先过一遍，才轮得到迁移。
-fn validate_global_params(global: &ParamSet, source: SourceKind) -> Result<(), DocumentError> {
+/// `allowed` 是**该版本的白名单**：旧档必须先在当时的允许集合下过一遍，才轮得到迁移。
+/// 画质两轴是 C08 才有的，v1／v2／v3 带上它们一律拒绝。
+fn validate_global_params(
+    global: &ParamSet,
+    source: SourceKind,
+    allowed: &[&str],
+) -> Result<(), DocumentError> {
     for (key, value) in global.iter() {
+        if !allowed.contains(&key) {
+            return Err(DocumentError::UnknownGlobalKey(key.to_string()));
+        }
         let spec =
             spec_for_str(key).ok_or_else(|| DocumentError::UnknownGlobalKey(key.to_string()))?;
         spec.validate(value, source).map_err(|e| match e {
@@ -1192,11 +1326,12 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::float_cmp)]
 
     use super::{
-        BandAdjust, CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves,
-        DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, Framing, GLOBAL_PARAM_KEYS,
-        GradientEnd, HueBand, LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LegacyDocument,
-        LinearGradient, MAX_QUARTER_TURNS, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope,
-        PreviousDocument, ToneCurve, local_exposure_spec, migrate_gradient,
+        BandAdjust, C06_DOCUMENT_SCHEMA_VERSION, C06Document, CURVE_TICKS, ColorMix, CropRect,
+        CurveChannel, CurvePoint, Curves, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument,
+        Framing, GLOBAL_PARAM_KEYS, GradientEnd, HueBand, LEGACY_DOCUMENT_SCHEMA_VERSION,
+        LOCAL_PARAM_KEYS, LegacyDocument, LinearGradient, MAX_QUARTER_TURNS,
+        PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, ToneCurve,
+        local_exposure_spec, migrate_gradient,
     };
     use crate::local::{LocalRegion, RegionGeometry};
     use crate::param::{Domain, ParamKey, ParamValue, SourceKind};
@@ -1260,6 +1395,8 @@ mod tests {
                 "detail.texture",
                 "detail.clarity",
                 "detail.dehaze",
+                "detail.sharpen",
+                "detail.denoise",
             ]
         );
         assert_eq!(
@@ -1581,11 +1718,13 @@ mod tests {
             },
             color_mix,
             schema: DOCUMENT_SCHEMA_VERSION,
+
+            repair_spots: Vec::new(),
         };
         let text = doc.to_json().unwrap();
         // typed JSON：值带类型标签，schema 号自描述，字段名稳定
         assert!(text.contains("\"f32\":1.5"), "{text}");
-        assert!(text.contains("\"schema\":3"), "{text}");
+        assert!(text.contains("\"schema\":4"), "{text}");
         assert!(text.contains("\"quarter_turns\":1"), "{text}");
         assert!(text.contains("\"hue_shift\":-12"), "{text}");
         let back = EditDocument::from_json(&text).unwrap();
@@ -1596,13 +1735,13 @@ mod tests {
         assert_eq!(back.curves, doc.curves);
         assert_eq!(back.color_mix, doc.color_mix);
 
-        let unknown_field = text.replace("\"schema\":3", "\"schema\":3,\"tool\":\"crop\"");
+        let unknown_field = text.replace("\"schema\":4", "\"schema\":4,\"tool\":\"crop\"");
         assert_eq!(
             EditDocument::from_json(&unknown_field),
             Err(DocumentError::Malformed),
             "未知字段必须当坏记录，不能被忽略"
         );
-        let missing = "{\"schema\":3}";
+        let missing = "{\"schema\":4}";
         assert_eq!(
             EditDocument::from_json(missing),
             Err(DocumentError::Malformed),
@@ -1613,22 +1752,22 @@ mod tests {
             EditDocument::from_json(&renamed),
             Err(DocumentError::Malformed)
         );
-        let legacy = text.replace("\"schema\":3", "\"schema\":1");
+        let legacy = text.replace("\"schema\":4", "\"schema\":1");
         assert_eq!(
             EditDocument::from_json(&legacy),
             Err(DocumentError::UnsupportedSchema(1)),
-            "v1 由存档层按旧版白名单迁移，core 只认 v3"
+            "v1 由存档层按旧版白名单迁移，core 只认 v4"
         );
-        let previous = text.replace("\"schema\":3", "\"schema\":2");
+        let previous = text.replace("\"schema\":4", "\"schema\":3");
         assert_eq!(
             EditDocument::from_json(&previous),
-            Err(DocumentError::UnsupportedSchema(2)),
-            "v2 同样由存档层迁移"
+            Err(DocumentError::UnsupportedSchema(3)),
+            "v3 同样由存档层迁移"
         );
-        let future = text.replace("\"schema\":3", "\"schema\":4");
+        let future = text.replace("\"schema\":4", "\"schema\":5");
         assert_eq!(
             EditDocument::from_json(&future),
-            Err(DocumentError::UnsupportedSchema(4))
+            Err(DocumentError::UnsupportedSchema(5))
         );
         assert_eq!(
             EditDocument::from_json("not json"),
@@ -2161,7 +2300,11 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(full.validate(EXTENT, SourceKind::Ordinary), Ok(()));
-        assert_eq!(full.global.iter().count(), 14);
+        assert_eq!(
+            full.global.iter().count(),
+            GLOBAL_PARAM_KEYS.len(),
+            "全局准入覆盖十四项基础调整与两条画质轴"
+        );
     }
 
     #[test]
@@ -2222,9 +2365,9 @@ mod tests {
     }
 
     #[test]
-    fn previous_documents_migrate_the_single_gradient_into_one_enabled_region() {
-        let previous = PreviousDocument {
-            schema: PREVIOUS_DOCUMENT_SCHEMA_VERSION,
+    fn c06_documents_migrate_the_single_gradient_into_one_enabled_region() {
+        let previous = C06Document {
+            schema: C06_DOCUMENT_SCHEMA_VERSION,
             global: doc_with_global("exposure.ev", 0.5).global,
             crop: Some(CropRect {
                 x: 2,
@@ -2242,7 +2385,7 @@ mod tests {
         };
         let text = previous.to_json().unwrap();
         assert!(text.contains("\"schema\":2"), "{text}");
-        let back = PreviousDocument::from_json(&text).unwrap();
+        let back = C06Document::from_json(&text).unwrap();
         assert_eq!(back, previous);
         back.clone().validate(EXTENT, SourceKind::Ordinary).unwrap();
         let current = back.into_current();
@@ -2261,8 +2404,10 @@ mod tests {
             }
         );
         assert_eq!(region.param("exposure.ev"), -0.75);
+        // 迁读只补空点列：旧档本来没有修补点
+        assert_eq!(current.repair_spots.len(), 0);
         // 零 EV 的旧渐变也保留几何：它仍是一个可选中的选区
-        let zero = PreviousDocument {
+        let zero = C06Document {
             gradient: Some(gradient((0.0, 0.0), (10.0, 0.0), 0.0)),
             ..previous
         };
@@ -2272,14 +2417,83 @@ mod tests {
         assert!(current.local_regions[0].geometry.is_effective());
         // v2 只认自己的 schema 与七个字段
         assert_eq!(
-            PreviousDocument::from_json(&text.replace("\"schema\":2", "\"schema\":3")),
+            C06Document::from_json(&text.replace("\"schema\":2", "\"schema\":3")),
             Err(DocumentError::UnsupportedSchema(3))
         );
         let extra = text.replace("\"schema\":2", "\"schema\":2,\"local_regions\":[]");
         assert_eq!(
-            PreviousDocument::from_json(&extra),
+            C06Document::from_json(&extra),
             Err(DocumentError::Malformed),
             "旧档不得混入新字段"
+        );
+    }
+
+    #[test]
+    fn c07_documents_migrate_by_adding_empty_spots_and_neutral_detail() {
+        let previous = PreviousDocument {
+            schema: PREVIOUS_DOCUMENT_SCHEMA_VERSION,
+            global: doc_with_global("exposure.ev", 0.5).global,
+            crop: Some(CropRect {
+                x: 2,
+                y: 3,
+                width: 40,
+                height: 30,
+            }),
+            local_regions: vec![LocalRegion::linear(
+                7,
+                GradientEnd { x: 1.0, y: 2.0 },
+                GradientEnd { x: 60.0, y: 40.0 },
+                -0.75,
+            )],
+            framing: Framing::NEUTRAL,
+            curves: Curves::default(),
+            color_mix: ColorMix::default(),
+        };
+        let text = previous.to_json().unwrap();
+        assert!(text.contains("\"schema\":3"), "{text}");
+        let back = PreviousDocument::from_json(&text).unwrap();
+        assert_eq!(back, previous);
+        back.clone().validate(EXTENT, SourceKind::Ordinary).unwrap();
+        let current = back.into_current();
+        assert_eq!(current.schema, DOCUMENT_SCHEMA_VERSION);
+        // 既有选区的 ID 与几何原样保留：不重新生成、不量化
+        assert_eq!(current.local_regions.len(), 1);
+        assert_eq!(current.local_regions[0].id, 7);
+        assert_eq!(current.local_regions[0].param("exposure.ev"), -0.75);
+        // 只补空点列与中性画质
+        assert_eq!(current.repair_spots.len(), 0);
+        assert_eq!(
+            current
+                .global
+                .f32(&ParamKey::new(Domain::Detail, "sharpen")),
+            0.0
+        );
+        assert_eq!(
+            current
+                .global
+                .f32(&ParamKey::new(Domain::Detail, "denoise")),
+            0.0
+        );
+        // v3 只认自己的 schema
+        assert_eq!(
+            PreviousDocument::from_json(&text.replace("\"schema\":3", "\"schema\":4")),
+            Err(DocumentError::UnsupportedSchema(4))
+        );
+        // 旧档不得偷带新 key 或空点列
+        let mut with_detail = previous.clone();
+        with_detail.global = doc_with_global("detail.sharpen", 0.0).global;
+        assert_eq!(
+            with_detail.validate(EXTENT, SourceKind::Ordinary),
+            Err(DocumentError::UnknownGlobalKey(
+                "detail.sharpen".to_string()
+            )),
+            "v3 不得带上 C08 的画质轴"
+        );
+        let extra = text.replace("\"schema\":3", "\"schema\":3,\"repair_spots\":[]");
+        assert_eq!(
+            PreviousDocument::from_json(&extra),
+            Err(DocumentError::Malformed),
+            "旧档不得混入修补点"
         );
     }
 }

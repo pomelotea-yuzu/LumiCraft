@@ -21,22 +21,24 @@ pub mod op;
 pub mod param;
 pub mod pipeline;
 pub mod plan;
+pub mod repair;
 pub mod work;
 
 pub use backend::{Backend, EngineError, Frame};
 pub use color::{srgb_decode, srgb_encode};
 pub use curve::{CurveLut, CurveOps};
 pub use document::{
-    BandAdjust, CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves,
-    DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument, FINE_ANGLE_LIMIT_TENTHS, Framing,
-    GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand, LEGACY_DOCUMENT_SCHEMA_VERSION,
-    LOCAL_PARAM_KEYS, LegacyDocument, LinearGradient, MAX_QUARTER_TURNS,
-    PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, ToneCurve, local_exposure_spec,
-    migrate_gradient,
+    BandAdjust, C06_DOCUMENT_SCHEMA_VERSION, C06Document, CURVE_TICKS, ColorMix, CropRect,
+    CurveChannel, CurvePoint, Curves, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument,
+    FINE_ANGLE_LIMIT_TENTHS, Framing, GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand,
+    LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LegacyDocument, LinearGradient,
+    MAX_QUARTER_TURNS, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, ToneCurve,
+    local_exposure_spec, migrate_gradient,
 };
 pub use exec::{
-    Composition, ExecError, execute, execute_composed, execute_full_band, execute_plan,
-    target_extent,
+    Composition, ExecError, execute, execute_composed, execute_full_band,
+    execute_full_band_with_stages, execute_plan, execute_plan_with_stages, target_extent,
+    target_temp_bytes,
 };
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
 pub use geometry::{
@@ -50,25 +52,34 @@ pub use local::{
     RegionId, compose_strokes, linear_weight, radial_weight, validate_regions,
 };
 pub use mix::ColorMixOps;
+pub use neighborhood::{NeighborhoodOps, SourceStages, source_stage_scratch_bytes};
 pub use op::{BlendMode, EdgeMode, HslRange, Op};
 pub use param::{
-    Applicability, C03_KEYS, C05_KEYS, Domain, ParamError, ParamKey, ParamSet, ParamSpec,
-    ParamType, ParamUnit, ParamValue, SourceKind, c03_specs, spec_for, spec_for_str, specs,
+    Applicability, C03_KEYS, C05_KEYS, DETAIL_KEYS, Domain, ParamError, ParamKey, ParamSet,
+    ParamSpec, ParamType, ParamUnit, ParamValue, SourceKind, c03_specs, detail_specs, spec_for,
+    spec_for_str, specs,
 };
 pub use pipeline::{Effect, Pipeline, RenderCtx};
 pub use plan::{
     DevelopInputs, ImageVersions, ImagingSnapshot, PlanError, PlanStep, RenderPlan, RenderTarget,
     SourceIdentity, TargetError, digest, ordinary_white_balance_gains,
 };
+pub use repair::{
+    DEFAULT_REPAIR_RADIUS, MAX_REPAIR_RADIUS, MAX_REPAIR_SPOTS, MIN_REPAIR_RADIUS, RepairSpot,
+    RepairSpotId, canonical_spots, validate_spots,
+};
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 
 /// 引擎语义版本：参数迁移与工程兼容都以它为准。独立于包版本（设计 §1）。
 ///
-/// C07 起为 0.4.0：文档 schema 3、多选区局部调整。
-pub const ENGINE_VERSION: &str = "0.4.0";
+/// C08 起为 0.5.0：文档 schema 4、修补点与两条全图画质轴。
+pub const ENGINE_VERSION: &str = "0.5.0";
+
+/// C07 写出的引擎版本（文档 schema 3，多选区局部调整）。
+pub const PREVIOUS_ENGINE_VERSION: &str = "0.4.0";
 
 /// C06 写出的引擎版本（文档 schema 2，曲线、颜色混合与构图取样）。
-pub const PREVIOUS_ENGINE_VERSION: &str = "0.3.0";
+pub const C06_ENGINE_VERSION: &str = "0.3.0";
 
 /// C05 写出的引擎版本（文档 schema 1，十四项基础调整）。
 pub const C05_ENGINE_VERSION: &str = "0.2.0";
