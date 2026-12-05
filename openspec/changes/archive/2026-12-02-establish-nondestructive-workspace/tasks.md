@@ -3,23 +3,23 @@
 仅在提案复核通过且用户授权后实施。实施证据写入 `implementation/`。
 
 第 1 节（编辑与存档）已实施并取证：
-[01 Schema v1 与修订/手势 API 冻结](01-schema-v1-and-frozen-api.md)、
-[02 SQLite 绑定核验与选型](02-archive-sqlite-selection.md)、
-[03 编辑账本实现](03-edit-ledger-implementation.md)、
-[04 存档与保存队列实现](04-archive-and-save-queue-implementation.md)、
-[05 裁剪与渐变进入共享计划与像素执行](05-crop-gradient-pipeline.md)（含 alpha 编码修正）、
-[06 桌面生产入口接线](06-desktop-workspace-wiring.md)。
+[01 Schema v1 与修订/手势 API 冻结](implementation/01-schema-v1-and-frozen-api.md)、
+[02 SQLite 绑定核验与选型](implementation/02-archive-sqlite-selection.md)、
+[03 编辑账本实现](implementation/03-edit-ledger-implementation.md)、
+[04 存档与保存队列实现](implementation/04-archive-and-save-queue-implementation.md)、
+[05 裁剪与渐变进入共享计划与像素执行](implementation/05-crop-gradient-pipeline.md)（含 alpha 编码修正）、
+[06 桌面生产入口接线](implementation/06-desktop-workspace-wiring.md)。
 W05／W06 的合成夹具像素对照已随 2.1 取证；W01–W07 的真 GUI 闭环随后在 3.1 完成，
-见 [10 C04 验证记录](10-c04-verification.md)。
+见 [10 C04 验证记录](implementation/10-c04-verification.md)。
 
 2.3 已实施并取证（三份文档按贯通顺序拆开记录，2.3 本身是一项）：
-[07 窗口退出与换图的权威拦截](07-window-close-and-leave-authority.md)、
-[08 快照导出贯通到目标文件选择](08-export-target-and-session-binding.md)、
-[09 待保存／失败提示闭环与注入证据](09-pending-save-loop-and-injection-evidence.md)。
+[07 窗口退出与换图的权威拦截](implementation/07-window-close-and-leave-authority.md)、
+[08 快照导出贯通到目标文件选择](implementation/08-export-target-and-session-binding.md)、
+[09 待保存／失败提示闭环与注入证据](implementation/09-pending-save-loop-and-injection-evidence.md)。
 其中改动了 C03 归档口径的一处：指向原片的别名导出目标从"发布阶段 `TargetExists`"
 提前为"接纳阶段 `target_is_source`"（V18 用例已随之更新）。
 真 GUI 的拦截与错误呈现已在 3.1 复跑取证（W02／W03／W04），并从中发现并修掉六处
-只有真跑才能暴露的产品缺陷，清单见 [10 §4](10-c04-verification.md)。
+只有真跑才能暴露的产品缺陷，清单见 [10 §4](implementation/10-c04-verification.md)。
 
 ## 1. 编辑与存档
 
@@ -31,13 +31,13 @@ W05／W06 的合成夹具像素对照已随 2.1 取证；W01–W07 的真 GUI �
 
 - [x] 2.1 实现方向后源网格、裁剪／渐变的坐标和像素规则，扩展共享计划及身份，核对像素执行确实消费新增语义；保留 C03 RAW、色彩、编码和预算回归。
 - [x] 2.2 在桌面生产入口接入选择、适窗／100%、前后对比、画布裁剪和单一渐变、全局／局部调整、撤销／重做、保存状态和 PNG 输出；增量仍走二进制帧和 Rust 后台导出。
-- [x] 2.3 贯通窗口退出、换图、待保存／失败提示及快照导出；对注入的旧帧、预算拒绝及输出失败提供可复核证据。取证见 [07](07-window-close-and-leave-authority.md)、[08](08-export-target-and-session-binding.md)、[09](09-pending-save-loop-and-injection-evidence.md)；结论均为服务层与纯函数层证据，真 GUI 的拦截与错误呈现仍待 3.1／3.2 复跑。
+- [x] 2.3 贯通窗口退出、换图、待保存／失败提示及快照导出；对注入的旧帧、预算拒绝及输出失败提供可复核证据。取证见 [07](implementation/07-window-close-and-leave-authority.md)、[08](implementation/08-export-target-and-session-binding.md)、[09](implementation/09-pending-save-loop-and-injection-evidence.md)；结论均为服务层与纯函数层证据，真 GUI 的拦截与错误呈现仍待 3.1／3.2 复跑。
 
 ## 3. 验收与移交
 
-- [x] 3.1 按下表逐项记录命令、样片与环境、期望与实测、结论和证据位置；单开发者可完成，不假定外部参与人员。取证见 [10](10-c04-verification.md) §4：W01 50/50、W02 10/10、W03 13/13、W04 9/9、W05 10/10、W06 服务层 + GUI 交叉、W07 采样与 C03 同口径补测；原始日志、截图与成片在 `artifacts/c04-verification/`（不入库）。
-- [x] 3.2 执行 `./scripts/check.sh` 与依赖本机样片的专项测试；复跑 C03 受影响的读图、无损输出、调度和安全发布用例，不把 ignored 计为通过。见 [10](10-c04-verification.md) §1／§2／§5：最终代码全量门禁 295 passed／0 failed、node 17/17，22 条 ignored 全部以专项 `--ignored` 命令实跑并登记。
-- [x] 3.3 记录给 C05/C06/C07/C09/C10/C11 的接口与边界（参数、修订、坐标、记录与任务快照）；证据全齐后，按流程合并规范、更新索引并归档。见 [11 交接与边界](11-c05-onwards-handoff.md)；增量规范已并入 `openspec/specs/nondestructive-workspace/spec.md`（新建）与 `openspec/specs/macos-image-pipeline/spec.md`（`imaging_id`／`plan_id` 分界与别名接纳点）。
+- [x] 3.1 按下表逐项记录命令、样片与环境、期望与实测、结论和证据位置；单开发者可完成，不假定外部参与人员。取证见 [10](implementation/10-c04-verification.md) §4：W01 50/50、W02 10/10、W03 13/13、W04 9/9、W05 10/10、W06 服务层 + GUI 交叉、W07 采样与 C03 同口径补测；原始日志、截图与成片在 `artifacts/c04-verification/`（不入库）。
+- [x] 3.2 执行 `./scripts/check.sh` 与依赖本机样片的专项测试；复跑 C03 受影响的读图、无损输出、调度和安全发布用例，不把 ignored 计为通过。见 [10](implementation/10-c04-verification.md) §1／§2／§5：最终代码全量门禁 295 passed／0 failed、node 17/17，22 条 ignored 全部以专项 `--ignored` 命令实跑并登记。
+- [x] 3.3 记录给 C05/C06/C07/C09/C10/C11 的接口与边界（参数、修订、坐标、记录与任务快照）；证据全齐后，按流程合并规范、更新索引并归档。见 [11 交接与边界](implementation/11-c05-onwards-handoff.md)；增量规范已并入 `openspec/specs/nondestructive-workspace/spec.md`（新建）与 `openspec/specs/macos-image-pipeline/spec.md`（`imaging_id`／`plan_id` 分界与别名接纳点）。
 
 ## 验收矩阵
 

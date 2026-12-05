@@ -1,6 +1,6 @@
 # UI01 · 实施任务
 
-独立审阅、回应且获得实施授权后开工。先读 [C06 交接](../archive/2026-12-04-deliver-composition-and-color-tools/HANDOFF.md) 的坐标、快照与实机限制；边界见[设计](design.md)，统一判据见 [UI01-01～04](specs/desktop-editor-shell/spec.md)。本次只改 UI 新增的风险，不重复签收 C05／C06 的未测项。
+独立审阅、回应且获得实施授权后开工。先读 [C06 交接](../2026-12-04-deliver-composition-and-color-tools/HANDOFF.md) 的坐标、快照与实机限制；边界见[设计](design.md)，统一判据见 [UI01-01～04](specs/desktop-editor-shell/spec.md)。本次只改 UI 新增的风险，不重复签收 C05／C06 的未测项。
 
 **开工前置：** 交付方确认可控的 macOS 前台会话，在已有构建用一次最小真实指针操作探通画布输入（不重验 C06）。若重现前台焦点阻塞，先说明所缺授权或环境并解决；不请用户代测，不用 AX 按钮或直接 IPC 代替画布拖动。
 

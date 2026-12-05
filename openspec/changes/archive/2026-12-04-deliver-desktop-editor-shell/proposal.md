@@ -17,4 +17,4 @@
 
 ## 执行与预算
 
-依赖已归档的 C04–C06；建议先完成 UI01 再接 C07 的桌面部分，C07 的 core/service 可独立推进，不改原 C07 提案。单人预估 **3–5 个工作日、约 7–12 万模型 token**，含界面实现、受影响的自动化、一次真实 macOS Release 主流程、最终门禁及归档，不是授权额度。按[开发流程](../../../docs/development/workflow.md)控制范围，预计超支先说明剩余与成本，不自行减验。入口：[任务](tasks.md) · [四个验收主题](specs/desktop-editor-shell/spec.md)。
+依赖已归档的 C04–C06；建议先完成 UI01 再接 C07 的桌面部分，C07 的 core/service 可独立推进，不改原 C07 提案。单人预估 **3–5 个工作日、约 7–12 万模型 token**，含界面实现、受影响的自动化、一次真实 macOS Release 主流程、最终门禁及归档，不是授权额度。按[开发流程](../../../../docs/development/workflow.md)控制范围，预计超支先说明剩余与成本，不自行减验。入口：[任务](tasks.md) · [四个验收主题](specs/desktop-editor-shell/spec.md)。

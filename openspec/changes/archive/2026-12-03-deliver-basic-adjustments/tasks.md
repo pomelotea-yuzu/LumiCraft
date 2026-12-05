@@ -19,7 +19,7 @@
 | T01／T35 | C03 样片登记表 `artifacts/c03-probe/sample-register.txt` 的 R-A、R-B、R-C（R-C 真实方向 6），复算原始 SHA-256；按归档脚本参数运行 `scripts/probes/raw_reference.swift`、`raw_param_sweep.swift`，以三份原片生成 `artifacts/c03-raw-ref/` | `lumicraft-io --lib` 的 Apple RAW 探针（3 条），`raw_e2e`（9 条），`raw_reference_e2e`（6 条，含 `developed_pixels_are_not_the_embedded_preview`）；`lumicraft-service` 的 `matrix_e2e::v16_raw_axis_changes_cache_key`（1 条） |
 | T01／T35 | R-A、R-C 和 C03 的原普通 JPEG；以专项中列出的路径、授权和源摘要复核，不能换成本轮单张合成图 | `lumicraft-io` 的 `pipeline_e2e::real_samples_complete_the_same_closed_loop`（1 条） |
 
-历史名单、命令和生成工具版本见 [C04 专项记录](../archive/2026-12-02-establish-nondestructive-workspace/implementation/10-c04-verification.md#1-任务-32门禁与专项测试)。历史证据用于复跑，不是最终构建的替代品。
+历史名单、命令和生成工具版本见 [C04 专项记录](../2026-12-02-establish-nondestructive-workspace/implementation/10-c04-verification.md#1-任务-32门禁与专项测试)。历史证据用于复跑，不是最终构建的替代品。
 
 ## 1. 参数、接纳与存档
 

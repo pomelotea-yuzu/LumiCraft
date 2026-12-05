@@ -32,4 +32,4 @@ C01 验证了三只圆盘的轴向、双向联动和操作成本，但色彩反�
 
 C05 归档前必须证明十四项有真实且可区分的效果，三盘按轴联动、连续拖动一次撤销，普通图与 RAW 在切图、重启、100% 对照及全尺寸 PNG 导出中保持正确效果；复跑 C01 首盘的 A/B 精调问题。开发者可独立完成 C05 的镜像 A/B 及功能验收。L02 另有初次使用者的方向理解与返工判据：若未安排参与者，只能登记 `untested` 或 `blocked`，不得把开发者或自动化写成初次使用者。此项未测不阻止 C05 自身的工程验收，也不构成 L02 通过。
 
-依据：[首发范围 L02](../../../docs/product/2026-11-30-launch-scope-and-acceptance.md)、[首发 Change 清单](../../../docs/engineering/2026-11-30-macos-launch-change-plan.md)、[C01 验证记录](../archive/2026-12-01-validate-adjustment-dials/implementation/verification.md)、[C03 交接](../archive/2026-12-02-establish-macos-image-pipeline/HANDOFF.md)、[C04 接口交接](../archive/2026-12-02-establish-nondestructive-workspace/implementation/11-c05-onwards-handoff.md)。
+依据：[首发范围 L02](../../../../docs/product/2026-11-30-launch-scope-and-acceptance.md)、[首发 Change 清单](../../../../docs/engineering/2026-11-30-macos-launch-change-plan.md)、[C01 验证记录](../2026-12-01-validate-adjustment-dials/implementation/verification.md)、[C03 交接](../2026-12-02-establish-macos-image-pipeline/HANDOFF.md)、[C04 接口交接](../2026-12-02-establish-nondestructive-workspace/implementation/11-c05-onwards-handoff.md)。

@@ -8,7 +8,7 @@
 RAW 后端已定案（**D18**＝方案 B）；**3.1–3.4 已在真样片上跑通并落地**，见
 [09](implementation/09-raw-adapter.md)、[10](implementation/10-raw-reference.md)、
 [11](implementation/11-param-spec.md)、[12](implementation/12-raw-mapping.md)、
-[13](implementation/13-exposure-split.md)。**第 3、4 节全部完成**（14–16 是第 4 节的证据）；**第 5 节**（17）与**第 6 节**（18）也已完成；7.1–7.7 全部执行并写证据（[验证矩阵](verification.md)、[C04 交接](implementation/19-c04-handoff.md)）。V21/V22 由辅助功能授权后的 AX 真 GUI 自动化收口（10/10 + 5 真冷开/20 暖/5 重叠），**C03 满足归档判据**。
+[13](implementation/13-exposure-split.md)。**第 3、4 节全部完成**（14–16 是第 4 节的证据）；**第 5 节**（17）与**第 6 节**（18）也已完成；7.1–7.7 全部执行并写证据（[验证矩阵](implementation/verification.md)、[C04 交接](implementation/19-c04-handoff.md)）。V21/V22 由辅助功能授权后的 AX 真 GUI 自动化收口（10/10 + 5 真冷开/20 暖/5 重叠），**C03 满足归档判据**。
 
 ## 2. 提交与门禁状态
 
