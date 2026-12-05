@@ -2767,6 +2767,91 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "UI01 网格伪影诊断：根因未定位前保留，见 change 2026-12-04-deliver-desktop-editor-shell implementation/08-handoff"]
+    fn diag_fit_periodicity_with_quarter_turn_and_crop() {
+        // 复现 UI01 真机网格：90° 旋转 + 裁框 + fit 缩放（同源尺寸与比率）。
+        // 源图 = 平滑渐变 + 确定性伪随机细噪声；若 fit 聚合有采样缺陷，
+        // 输出列/行均值残差会呈强周期。
+        let (w, h) = (5568u32, 3712u32);
+        let mut src = WorkingImage::zeros(w, h).unwrap();
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) % 2000) as f64 / 1000.0 - 0.5
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let base = 0.4 + 0.1 * (x as f64 / w as f64) + 0.05 * (y as f64 / h as f64);
+                let v = base + 0.004 * next();
+                src.set_pixel(x, y, [v as f32, v as f32, v as f32, 1.0]);
+            }
+        }
+        let geometry = FrameGeometry::new(
+            Extent::new(w, h),
+            Framing {
+                quarter_turns: 1,
+                angle_tenths: 0,
+            },
+            Some(CropRect {
+                x: 643,
+                y: 1998,
+                width: 2592,
+                height: 1944,
+            }),
+        )
+        .unwrap();
+        let out = fit_rotated(
+            &src,
+            &geometry,
+            (1697, 1273),
+            None,
+            SampleStage::NONE,
+            Some(NeighborhoodOps {
+                clarity: 0.4,
+                ..Default::default()
+            }),
+            ALL,
+        )
+        .unwrap();
+        println!("fit out: {}x{}", out.width(), out.height());
+        // 列均值残差的自相关（同截图频谱分析方法）
+        let column_energy = |period: u32| -> f64 {
+            let mut vals = Vec::new();
+            for x in (100..out.width() - 100).step_by(2) {
+                let mut s = 0f64;
+                let mut n = 0u32;
+                for y in (100..out.height() - 100).step_by(2) {
+                    s += f64::from(out.pixel(x, y).unwrap()[0]);
+                    n += 1;
+                }
+                vals.push(s / f64::from(n));
+            }
+            // 去趋势：滑窗均值，残差才是周期成分
+            let smooth: Vec<f64> = (0..vals.len())
+                .map(|i| {
+                    let lo = i.saturating_sub(7);
+                    let hi = (i + 8).min(vals.len());
+                    vals[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
+                })
+                .collect();
+            let resid: Vec<f64> = vals.iter().zip(smooth.iter()).map(|(v, s)| v - s).collect();
+            let var = resid.iter().map(|r| r * r).sum::<f64>() / resid.len() as f64;
+            let cov: f64 = resid
+                .iter()
+                .zip(resid.iter().skip(period as usize))
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                / (resid.len() - period as usize) as f64;
+            if var > 1e-12 { cov / var } else { 0.0 }
+        };
+        for period in [3, 5, 7, 11, 14] {
+            println!("列均值 lag {period}: corr = {:.3}", column_energy(period));
+        }
+    }
+
+    #[test]
     fn quarter_turn_reorders_pixels_without_resampling() {
         let src = ramp(3, 2);
         let plan = RenderPlan::compile(
