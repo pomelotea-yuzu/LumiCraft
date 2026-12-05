@@ -1780,6 +1780,51 @@ pub fn prod_record_frontend(
     )
 }
 
+/// FIX02 只观测探针：把前端同一单调时钟上的输入／覆盖／候选／出帧串进独立日志。
+/// 不参与调度，不改变成像；测量行不串行阻塞调用方（前端 fire-and-forget）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fix02TraceReq {
+    /// 固定事件名白名单，避免调试开关之外的内容落盘。
+    pub event: String,
+    pub intent: u64,
+    pub seq: u64,
+    pub generation: u64,
+    /// performance.now() × 1000，微秒整数。
+    pub t: u64,
+    /// 该事件的脱敏细节（JSON 字符串），不含路径与像素。
+    pub detail: String,
+}
+
+#[tauri::command]
+pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Result<(), String> {
+    const EVENTS: [&str; 8] = [
+        "gesture",
+        "input",
+        "overlay",
+        "candidate",
+        "preview",
+        "draw",
+        "finish",
+        "cancel",
+    ];
+    if !EVENTS.contains(&req.event.as_str()) {
+        return Err("event not allowed".to_string());
+    }
+    if req.detail.len() > 768 || req.detail.contains('\n') || req.detail.contains('\r') {
+        return Err("invalid fix02 trace detail".to_string());
+    }
+    append_line(
+        &state.log_dir,
+        "fix02-trace.jsonl",
+        &json!({
+            "event": req.event, "intent": req.intent, "seq": req.seq,
+            "generation": req.generation, "t": req.t, "detail": req.detail,
+        })
+        .to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -557,6 +557,7 @@ pub fn run() {
             production::prod_diagnostics,
             production::prod_gui_geometry,
             production::prod_record_frontend,
+            production::prod_fix02_trace,
             production::prod_gesture_begin,
             production::prod_gesture_begin_intent,
             production::prod_gesture_apply_intent,

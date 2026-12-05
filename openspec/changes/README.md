@@ -4,7 +4,8 @@
 
 ## 活动提案
 
-- [FIX02 · 修复大图局部编辑预览卡顿](2026-12-05-fix-local-preview-lag/proposal.md)（提案复审通过，未实施）：承接 Q-001，待 C08 共用预览链稳定后冻结基线。
+- [C09 · 文件夹工作区](2026-12-05-deliver-folder-workspace/proposal.md)（待独立审阅，未实施）：M2 · 单张／多张／文件夹打开、照片栏与网格、当前图与勾选分离。
+- [FIX02 · 修复大图局部编辑预览卡顿](2026-12-05-fix-local-preview-lag/proposal.md)（已实施，性能判据达标、部分取证未补齐）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤249 ms。画笔像素变化与真机导出重叠未通过，暂不归档，见 `implementation/verification.md`。
 
 
 ## 已归档与替代记录

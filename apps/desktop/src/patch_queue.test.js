@@ -127,6 +127,51 @@ test("review P1：补丁在途时松手，最终有效值只确认一次", async
   assert.equal(commits, 1, "最后有效值只产生一次确认");
 });
 
+test("FIX02：慢预览在途时松手立即冲刷并确认，不等旧帧画完", async () => {
+  const events = [];
+  let releasePreview;
+  const previewGate = new Promise((resolve) => { releasePreview = resolve; });
+  const queue = createPatchQueue({
+    sendPatch: async (batch) => { events.push(`send:${batch.join("")}`); },
+    commit: async () => { events.push("commit"); },
+    requestPreview: async () => {
+      events.push("preview");
+      await previewGate;
+    },
+  });
+  const run = queue.apply(["A"]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const finished = queue.finish();
+  const timeout = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error("确认被旧预览拖住")), 300));
+  await Promise.race([finished, timeout]);
+  assert.equal(events.filter((e) => e === "commit").length, 1, "松手只确认一次");
+  releasePreview();
+  await run;
+});
+
+test("FIX02：取消立刻打断旧预览等待，且不产生确认", async () => {
+  const events = [];
+  let releasePreview;
+  const previewGate = new Promise((resolve) => { releasePreview = resolve; });
+  const queue = createPatchQueue({
+    sendPatch: async () => { events.push("send"); },
+    commit: async () => { events.push("commit"); },
+    requestPreview: async () => {
+      events.push("preview");
+      await previewGate;
+    },
+  });
+  const run = queue.apply(["A"]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  queue.discard();
+  const timeout = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error("取消被旧预览拖住")), 300));
+  await Promise.race([run, timeout]);
+  assert.ok(!events.includes("commit"), "取消不确认");
+  releasePreview();
+});
+
 test("review P2：取消后不确认，迟到 finish 不再触发确认", async () => {
   const events = [];
   let releaseSend;

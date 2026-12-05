@@ -870,6 +870,55 @@ async function recordFrontend(event, sourceId, seq, micros, detail) {
   await invoke("prod_record_frontend", { req: { event, sourceId, seq, micros, detail } }).catch(() => {});
 }
 
+// ---- FIX02 只观测探针：与成像共用一个单调时钟，fire-and-forget，不串行阻塞调度 ----
+// detail 只写身份、序号与计数，不写像素、路径；像素是否变化由下面的固定区摘要表达。
+let fix02LastInputT = 0;
+let fix02OverlayPending = 0;
+
+function fix02(event, fields = {}) {
+  const detail = {
+    source: state.sourceId,
+    tool: state.tool,
+    localTool: state.localTool,
+    view: state.view,
+    ...fields,
+  };
+  invoke("prod_fix02_trace", {
+    req: {
+      event,
+      intent: fields.intent ?? state.intent ?? 0,
+      seq: fields.seq ?? state.seq ?? 0,
+      generation: fields.generation ?? state.editGeneration ?? 0,
+      t: Math.round(performance.now() * 1000),
+      detail: JSON.stringify(detail),
+    },
+  }).catch(() => {});
+}
+
+/** 画布中央固定照片区（64×64 设备像素）的 RGBA 摘要：重绘同值不算新帧，覆盖层不参与。 */
+function frameDigest() {
+  const side = 64;
+  const x = Math.max(0, Math.floor((canvas.width - side) / 2));
+  const y = Math.max(0, Math.floor((canvas.height - side) / 2));
+  let hash = 2166136261;
+  try {
+    const data = ctx.getImageData(x, y, side, side).data;
+    for (let i = 0; i < data.length; i += 4) {
+      hash ^= data[i];
+      hash = Math.imul(hash, 16777619);
+      hash ^= data[i + 1];
+      hash = Math.imul(hash, 16777619);
+      hash ^= data[i + 2];
+      hash = Math.imul(hash, 16777619);
+      hash ^= data[i + 3];
+      hash = Math.imul(hash, 16777619);
+    }
+  } catch {
+    return "unreadable";
+  }
+  return (hash >>> 0).toString(16);
+}
+
 /** 当前视图的目标模式与网格：适窗／100%／看「前」／整图工具视图。 */
 function currentViewport() {
   const vp = resizeSurfaces();
@@ -954,7 +1003,8 @@ function targetPlan(vp, report) {
   return { mode: "fit", observe: "after", composition, grid: output, origin: { x: 0, y: 0 } };
 }
 
-let previewInFlight = false;
+// FIX02：一在途一待办的槽由前端持有。在途记成 Promise，确认帧才能等它收尾后再取新票。
+let previewInFlight = null;
 let previewQueued = false;
 
 /** 预览链路超时自救：IPC 若挂起，释放在途标记让下一次输入能重新取帧（UI01-02）。 */
@@ -969,20 +1019,22 @@ function withPreviewTimeout(promise) {
 
 async function requestPreview() {
   if (!state.sourceId) return;
-  // 一次只让一帧在飞：拖动时后到的请求排队，落手时必定呈现最终值
+  // 一次只让一帧在飞：拖动时后到的请求只替换待办，不在指针事件里等待
   if (previewInFlight) {
     previewQueued = true;
     return;
   }
-  previewInFlight = true;
-  try {
-    do {
-      previewQueued = false;
-      await withPreviewTimeout(once());
-    } while (previewQueued);
-  } finally {
-    previewInFlight = false;
-  }
+  previewInFlight = (async () => {
+    try {
+      do {
+        previewQueued = false;
+        await withPreviewTimeout(once());
+      } while (previewQueued);
+    } finally {
+      previewInFlight = null;
+    }
+  })();
+  return previewInFlight;
 
   async function once() {
     const published = await ensurePublishedView();
@@ -1012,6 +1064,10 @@ async function requestPreview() {
       ...previewTarget(plan.mode, plan.grid, vp),
     };
     const tSent = performance.now();
+    fix02("preview", {
+      intent: state.gesture?.intent ?? 0, seq, phase: "sent",
+      generation: report.editGeneration, mode: plan.mode,
+    });
     try {
       const buf = await invoke("prod_preview", { req });
       const tBytes = performance.now();
@@ -1051,6 +1107,12 @@ async function requestPreview() {
       drawOverlay();
       const tDrawn = performance.now();
       state.lastFrameSeq = meta.seq;
+      fix02("draw", {
+        intent: state.gesture?.intent ?? 0, seq: meta.seq,
+        phase: state.gesture ? "candidate" : "confirmed",
+        generation: meta.editGeneration ?? report.editGeneration,
+        digest: frameDigest(), bytesMs: Math.round(tBytes - tSent), paintMs: Math.round(tDrawn - tBytes),
+      });
       clearError();
       // 帧尺寸、序号与耗时只写 production.jsonl（ipc/draw 行），不占用户状态区
       // 请求形状与帧尺寸写进同一条 ipc 行：100% 切「前」是否仍取同一块裁片，
@@ -1064,6 +1126,10 @@ async function requestPreview() {
       );
       await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
     } catch (error) {
+      fix02("preview", {
+        intent: state.gesture?.intent ?? 0, seq, phase: "error",
+        generation: state.editGeneration, reason: String(error?.message || error).slice(0, 80),
+      });
       // 迟到错误不得覆盖当前正常画面
       if (
         requestedSource === state.sourceId &&
@@ -1074,6 +1140,16 @@ async function requestPreview() {
       }
     }
   }
+}
+
+/**
+ * 确认／取消后的终帧：先等旧在途收尾，再发一张新票。
+ * 否则终帧请求会被 previewQueued 合并进旧帧，旧帧回来时身份已过期，画面停在候选上。
+ */
+async function requestPreviewFinal() {
+  if (!state.sourceId) return;
+  while (previewInFlight) await previewInFlight.catch(() => {});
+  await requestPreview();
 }
 
 // ---- 手势：显式意图 + 补丁序号；一次拖动 = 一个修订 ----
@@ -1088,6 +1164,7 @@ async function ensureGesture() {
     const token = await invoke("prod_gesture_begin_intent", { req: { intent } });
     state.gesture = { ...token, intent };
     state.patchSeq = 0;
+    fix02("gesture", { intent, phase: "begin", source: state.sourceId });
     return state.gesture;
   })().finally(() => {
     state.gesturePending = null;
@@ -1113,6 +1190,10 @@ async function sendBatch(patches) {
     state.draft = out.draft;
     state.editGeneration = out.renderGeneration ?? state.editGeneration;
     syncControlsFrom(state.draft);
+    fix02("candidate", {
+      intent: gesture.intent, seq, phase: "accepted",
+      generation: state.editGeneration, kinds: patches.map((p) => p.kind).join(","),
+    });
     await refreshStatus();
   } catch (error) {
     // 首批非法由 Rust 作废该意图：不留草稿，下一次输入重新登记
@@ -1132,6 +1213,10 @@ const patchQueue = createPatchQueue({
 
 /** 最多一个在途补丁、一个可替换的待办目标；松手优先冲刷最新目标再确认。 */
 function applyPatches(patches, options = {}) {
+  fix02("candidate", {
+    intent: state.gesture?.intent ?? state.intent, seq: state.patchSeq + 1,
+    phase: "enqueued", kinds: patches.map((p) => p.kind).join(","),
+  });
   return patchQueue.apply(patches, options);
 }
 
@@ -1148,12 +1233,16 @@ async function commitGesture() {
   state.doc = out.document ?? state.doc;
   state.draft = null;
   state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
+  fix02("finish", {
+    intent: gesture.intent, phase: "commit", generation: state.editGeneration,
+    revision: state.revision ?? 0,
+  });
   setSave(out.save);
   // 确认值回读：面板、曲线与构图条都按确认文档重画，不依赖拖动时的乐观状态
   syncControlsFrom(state.doc);
   await refreshStatus();
   clearError();
-  await requestPreview();
+  await requestPreviewFinal();
 }
 
 function discardPendingPatches() {
@@ -1162,12 +1251,14 @@ function discardPendingPatches() {
 
 /** 松手先冲刷最新目标，再确认一次；在途补丁期间只登记"待确认"。 */
 async function finishGesture() {
+  fix02("finish", { intent: state.gesture?.intent ?? 0, phase: "release" });
   await patchQueue.finish();
 }
 
 async function cancelGesture() {
   const gesture = state.gesture;
   const pendingIntent = state.gesturePending ? state.intent : null;
+  fix02("cancel", { intent: gesture?.intent ?? pendingIntent ?? 0, phase: "begin" });
   if (gesture) gesture.cancelled = true;
   state.gesture = null;
   patchQueue.discard();
@@ -1180,7 +1271,7 @@ async function cancelGesture() {
   if (!gesture && pendingIntent === null) return;
   state.draft = null;
   syncControlsFrom(state.doc);
-  await requestPreview();
+  await requestPreviewFinal();
 }
 
 /** 撤销／重做的可用性由服务侧历史深度与禁编辑成因共同决定。 */
@@ -1223,6 +1314,13 @@ function composedToDevice(mapping, point) {
 
 function drawOverlay() {
   octx.clearRect(0, 0, overlay.width, overlay.height);
+  if (state.gesture && fix02OverlayPending > 0) {
+    fix02("overlay", {
+      intent: state.gesture.intent, coveredT: fix02LastInputT,
+      pending: fix02OverlayPending, phase: "painted",
+    });
+    fix02OverlayPending = 0;
+  }
   if (!state.mapping || state.compare) return;
   const m = state.mapping;
   const inCropView = state.tool === "crop";
@@ -1683,10 +1781,23 @@ canvas.addEventListener("pointerdown", async (event) => {
   }
 });
 
-canvas.addEventListener("pointermove", async (event) => {
+// FIX02：覆盖层不等补丁／预览的 await 链，也不等 WKWebView 的合成帧——
+// 真机实测 rAF 会跟着慢渲染帧走（约 200 ms），失去定位反馈意义。
+// 用微任务合并同一轮事件的重画：既不逐事件同步重画，也不被成像拖住。
+let overlayScheduled = false;
+function scheduleOverlay() {
+  if (overlayScheduled) return;
+  overlayScheduled = true;
+  queueMicrotask(() => {
+    overlayScheduled = false;
+    drawOverlay();
+  });
+}
+
+canvas.addEventListener("pointermove", (event) => {
   if (state.levelLine) {
     state.levelLine.end = pointerPoint(event);
-    drawOverlay();
+    scheduleOverlay();
     return;
   }
   if (!state.pendingPointer) return;
@@ -1694,24 +1805,36 @@ canvas.addEventListener("pointermove", async (event) => {
   const doc = current();
   // 裁框拖拽用 G 坐标；局部手势用源坐标（几何永远存 S）
   const point = drag.kind === "crop" ? pointerPoint(event) : pointerSource(event);
-  try {
-    if (drag.kind === "crop") {
-      drag.end = point;
-      // 裁框存在 G 上：候选框按 G 的尺寸钳，不能按源尺寸
-      const grid = state.geometryReport?.cropView
-        ? { width: state.geometryReport.cropView.grid.width, height: state.geometryReport.cropView.grid.height }
-        : state.size;
-      const ratio = ratioOf(state.cropAspect);
-      const rect = cropWithAspect(drag.start, drag.end, grid, ratio, 8);
-      if (!rect) return;
-      await applyPatches([{ kind: "crop", ...rect }]);
-    } else if (drag.mode === "repairMove") {
-      await repairMove(event, drag);
-    } else if (drag.mode) {
-      await localMove(event, drag);
-    }
-  } catch (error) {
-    fail(error?.message || String(error));
+  if (drag.mode && !drag.kind && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+    // 判据用 WebView 实际收到输入的时刻；CGEvent 投递时标只作诊断，不代替窗口事件。
+    const receivedT = Math.round(performance.now() * 1000);
+    fix02LastInputT = receivedT;
+    fix02OverlayPending += 1;
+    fix02("input", {
+      intent: state.gesture?.intent ?? 0,
+      kind: drag.mode,
+      x: Math.round(point.x * 10) / 10,
+      y: Math.round(point.y * 10) / 10,
+      t: receivedT,
+      deliveredT: Math.round(event.timeStamp * 1000),
+    });
+    scheduleOverlay();
+  }
+  const onError = (error) => fail(error?.message || String(error));
+  if (drag.kind === "crop") {
+    drag.end = point;
+    // 裁框存在 G 上：候选框按 G 的尺寸钳，不能按源尺寸
+    const grid = state.geometryReport?.cropView
+      ? { width: state.geometryReport.cropView.grid.width, height: state.geometryReport.cropView.grid.height }
+      : state.size;
+    const ratio = ratioOf(state.cropAspect);
+    const rect = cropWithAspect(drag.start, drag.end, grid, ratio, 8);
+    if (rect) void applyPatches([{ kind: "crop", ...rect }]).catch(onError);
+  } else if (drag.mode === "repairMove") {
+    void repairMove(event, drag).catch(onError);
+  } else if (drag.mode) {
+    // 本地笔迹继续收；补丁与预览各自有界排队，不阻塞下一个指针事件
+    void localMove(event, drag).catch(onError);
   }
 });
 

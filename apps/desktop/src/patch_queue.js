@@ -9,6 +9,24 @@ export function createPatchQueue({ sendPatch, commit, requestPreview }) {
   let committing = false;
   // 本轮确认意图是否已被取消作废（review P2：先取消则不确认）
   let commitVoid = false;
+  // FIX02：等中间帧的 drain 必须能被松手／取消唤醒，不能被一帧旧预览拖住收尾。
+  let wakeWaiters = [];
+
+  function wake() {
+    const waiters = wakeWaiters;
+    wakeWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  function waitForSettle() {
+    return new Promise((resolve) => {
+      if (pendingCommit || commitVoid) {
+        resolve();
+        return;
+      }
+      wakeWaiters.push(resolve);
+    });
+  }
 
   async function drain(first, wantCommit) {
     let next = first;
@@ -40,7 +58,8 @@ export function createPatchQueue({ sendPatch, commit, requestPreview }) {
         if (!pending && !pendingCommit) return;
         continue;
       }
-      await requestPreview();
+      // 中间候选有一次真实出帧机会；松手／取消立刻打断等待，不等旧帧画完
+      await Promise.race([requestPreview(), waitForSettle()]);
       // 预览等待期间的新输入或 finish()：回圈继续消费，直到完全静止
       if (!pending && !pendingCommit) return;
     }
@@ -66,6 +85,7 @@ export function createPatchQueue({ sendPatch, commit, requestPreview }) {
   function finish() {
     if (inFlight) {
       if (!commitVoid) pendingCommit = true;
+      wake();
       return inFlight;
     }
     return commit();
@@ -75,6 +95,7 @@ export function createPatchQueue({ sendPatch, commit, requestPreview }) {
     pending = null;
     pendingCommit = false;
     commitVoid = true;
+    wake();
   }
 
   return { apply, finish, discard };
