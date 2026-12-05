@@ -61,3 +61,29 @@
   留 T12 的真实画布路径覆盖。
 - **C07-01 的真实画布交互、覆盖层观感、前后对比**：归 T12；本记录只覆盖自动化可达判据。
 - C05 的 B11／B12／L02 仍为 untested，不改判。
+
+## 5. T12 · macOS Release 主路径（交付方实机验收，2026-12-05）
+
+- **C07-01**：线性渐变压天空高光（区 1，高光 −0.5）＋另一选区提亮主体（区 2，阴影 +0.6）；
+  列表独立选择、数值按作用域回显、停用/删除/复位、撤销整区恢复——交付方确认通过。
+  期间发现并修复两处缺陷（见下），修复后复验通过。
+- **C07-02**：构图旋转后选区随图、端点拖动只改意图——交付方确认通过。
+- **C07-03**：画笔连续笔迹、出界再画断开、擦除与大小/羽化——修复后交付方确认通过。
+- **C07-05**：关闭重开接回全部选区（含断笔不误连）——交付方确认通过。
+- 本轮真 GUI 发现并修复的两个缺陷（均补 commit）：
+  1. `selectedRegion(doc)` 缺省参数缺失 → 参数滑杆/停用/删除/复位读不到候选，`localParam` 从未发出
+     （存档 geometry 在、params 空）；修复后存档确认 params 落盘（`f4535d5`）。
+  2. `production.js` 漏导入 `strokePointCount` → 画笔每次 pointermove 抛 ReferenceError，一笔只落
+     pointerdown 的单点；AX+CGEvent 实机复现→定位→修复→复验（一笔多点连通）（`e0d0933`）。
+- **已知限制（挂账，不在本 change 处理）**：
+  - **局部编辑交互卡顿**：画笔/拖动过程预览明显掉帧（5568×3712 JPEG 上每候选触发全帧重渲染）。
+    功能正确性已验收，性能优化留后续 change；复现环境与初步判断（每补丁→全帧预览、RAW 重）见 HANDOFF。
+  - CGEvent 自动化拖动被宿主限流（每笔约 4 点）：稀疏采样按线段连通，符合 C07-03；真人不受限。
+  - 真实画布上的手感细节（把手吸附、羽化观感）未做像素级验收，按 UI 副线后续迭代。
+
+## 6. T13 · 归档结论
+
+- 最终门禁 `./scripts/check.sh` 全绿（fmt / clippy -D warnings / workspace 测试 / Node 66 条 / 洁净度）。
+- 增量规范并入 `openspec/specs/local-adjustments/spec.md`（新建）与
+  `openspec/specs/nondestructive-workspace/spec.md`（多选区口径）。
+- 本 change 移入 `openspec/changes/archive/`，接手入口更新至 AGENTS.md。

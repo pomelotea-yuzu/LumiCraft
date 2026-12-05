@@ -22,6 +22,7 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 - `openspec/changes/archive/2026-12-02-establish-nondestructive-workspace/HANDOFF.md` —— C04 已归档交接：W01–W07 真 GUI 验收、七处只有真跑才能发现的缺陷、自动化侧的坑；接口与边界（参数、修订、坐标、记录、任务快照）见该目录 `implementation/11-c05-onwards-handoff.md`，规范并入 `openspec/specs/nondestructive-workspace/spec.md`。C05／C06 另见下面两条交接。
 - `openspec/changes/archive/2026-12-03-deliver-basic-adjustments/HANDOFF.md` —— C05 已归档交接：十四项基础调整、共享成像计划与三层身份、质感源块、租约记账、导出接纳、重开迁移；证据状态与 untested 清单（B11/B12/L02）见该文件；规范并入 `openspec/specs/basic-adjustments/spec.md`。**注意：跨二进制存在 1-LSB 浮点编译差，像素判据须同上下文自比。**
 - `openspec/changes/archive/2026-12-04-deliver-desktop-editor-shell/HANDOFF.md` —— UI01 已归档交接：正式启动与空白态、单行顶栏／大画布／单右栏、同一右栏切工具、保存与导出分别反馈；亮／暗两套外观与零饱和中性灰的呈现规则见该 change 的 `design.md` D2／D6；顺带修复的**适窗 + 邻域算子网格伪影**（clarity ≠ 0）根因与判据见同目录 `implementation/08-handoff-grid-artifact.md` §8。UI 副线后续（UI02／UI03）与 C07／C09 的桌面接入位置从这里接手。
+- `openspec/changes/archive/2026-12-04-deliver-local-adjustments/HANDOFF.md` —— C07 已归档交接：多选区局部调整（画笔／线性／径向）、schema 3／engine 0.4.0 与旧档迁读、`edit_context` 失效语义、局部白名单与上限。性能卡顿挂账为已知限制；改前端必须 touch 后强制重编译的坑也在这里。
 - `openspec/changes/archive/2026-12-04-deliver-composition-and-color-tools/HANDOFF.md` —— C06 已归档交接：S/B/G/O 四层坐标、点曲线与八色域混合、共用的成像计划与反投取样、桌面工具与回执门禁、schema 2 旧档迁读；证据与未测项见 `implementation/verification.md`，规范并入 `openspec/specs/composition-and-color-tools/spec.md` 与 `openspec/specs/nondestructive-workspace/spec.md`。从 C07 起接手坐标与快照契约先看这里。
 
 ## 红线
