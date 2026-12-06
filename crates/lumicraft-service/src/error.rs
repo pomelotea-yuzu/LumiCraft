@@ -28,6 +28,8 @@ pub enum ServiceError {
     Cancelled(&'static str),
     /// 预算不足或算术溢出。
     Budget(&'static str),
+    /// 外部输入定位／读取／核对失败；只带稳定码，不带路径。
+    External(String),
     /// 还没有打开会话。
     NoSession,
     /// 草稿尚未提交成快照。
@@ -57,6 +59,7 @@ impl ServiceError {
             Self::Busy(what) => format!("service.busy.{what}"),
             Self::Cancelled(what) => format!("service.cancelled.{what}"),
             Self::Budget(what) => format!("service.budget.{what}"),
+            Self::External(code) => format!("service.external.{code}"),
             Self::NoSession => "service.session.none".to_string(),
             Self::NotCommitted => "service.session.not_committed".to_string(),
             Self::Stale(what) => format!("service.stale.{what}"),

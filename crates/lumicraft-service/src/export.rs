@@ -215,6 +215,7 @@ mod tests {
             framing: lumicraft_core::Framing::NEUTRAL,
             curves: lumicraft_core::Curves::default(),
             color_mix: lumicraft_core::ColorMix::default(),
+            external_refs: Vec::new(),
             versions: ImageVersions {
                 engine: ENGINE_VERSION.to_string(),
                 source_interpretation: "1".into(),

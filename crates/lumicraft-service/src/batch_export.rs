@@ -6,12 +6,12 @@
 //!
 //! 唯一的占用是批次工作位；全部终态（含失败／停止）都在同一处归还。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lumicraft_core::{EditDocument, RenderPlan, RenderTarget};
+use lumicraft_core::{BoundInput, EditDocument, RenderPlan, RenderTarget};
 use serde::Deserialize;
 
 use crate::archive::{FrozenArchive, Lookup, SourceBinding};
@@ -83,6 +83,8 @@ pub struct ExportTicket {
     pub source: SourceRef,
     pub binding: SourceBinding,
     pub snapshot: ImagingSnapshot,
+    /// 已绑定输入：接纳后不再回读候选位置，随票共享租约。
+    pub inputs: Vec<Arc<BoundInput>>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -193,13 +195,30 @@ pub struct ActiveBatch {
     pub current_cancel: Arc<AtomicBool>,
     /// 每项尝试代次，只增不复用；迟到回包按它拒绝。
     pub attempts: std::collections::HashMap<String, u64>,
+    /// 在办重试：由唯一驱动在本轮队列里重新领取，不另起驱动。
+    pub retry: Option<String>,
 }
 
-/// 已终态但仍保留冻结票的批次：只允许针对性重试，不再派发其它项。
+/// 终态只留重试所需的原票约束与轻量元数据，不持有资源字节或租约。
+#[derive(Debug, Clone)]
+pub struct RetiredTicket {
+    pub photo_id: String,
+    pub path: PathBuf,
+    pub source: crate::SourceRef,
+    pub binding: SourceBinding,
+    pub snapshot: ImagingSnapshot,
+    pub format: OutputFormat,
+    pub size: OutputSize,
+    pub plan_id: String,
+    pub file_name: String,
+    pub target: PathBuf,
+    pub attempt: u64,
+}
+
 #[derive(Debug)]
 pub struct RetiredBatch {
     pub batch: ExportBatch,
-    pub tickets: Vec<ExportTicket>,
+    pub tickets: Vec<RetiredTicket>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -332,23 +351,41 @@ impl EditorService {
                     current_source.clone(),
                     current_binding.clone(),
                 )
-            } else if let Some(reason) = entry.failure.as_deref() {
-                let _ = reason;
-                tickets.push(failed_ticket(entry, req, file_name, "source.unavailable"));
+            } else if entry.failure.is_some() {
+                tickets.push(failed_ticket(
+                    entry,
+                    req,
+                    file_name,
+                    "source.unavailable".to_string(),
+                ));
                 continue;
             } else {
                 match self.prepare_noncurrent(entry, &frozen) {
                     Ok(item) => {
                         let Ok(snapshot) = Self::snapshot_for(&item) else {
-                            tickets.push(failed_ticket(entry, req, file_name, "document.invalid"));
+                            tickets.push(failed_ticket(
+                                entry,
+                                req,
+                                file_name,
+                                "document.invalid".to_string(),
+                            ));
                             continue;
                         };
                         (snapshot, item.source, item.binding)
                     }
                     Err(reason) => {
-                        tickets.push(failed_ticket(entry, req, file_name, reason));
+                        tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
                         continue;
                     }
+                }
+            };
+            // 引用从这份已确认快照取；绑定在接纳边界逐项完成，失败只留回执。
+            let snapshot = self.capture_external(&snapshot);
+            let inputs = match self.prepare_external(&snapshot.external_refs) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
                 }
             };
             metadata = metadata.saturating_add(snapshot_json_len(&snapshot));
@@ -356,7 +393,13 @@ impl EditorService {
                 return Err(ServiceError::Budget("batch_metadata"));
             }
             let target = req.size.render_target();
-            let plan = RenderPlan::compile(&snapshot, target)?;
+            let plan = match RenderPlan::compile_with_inputs(&snapshot, target, &inputs) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.to_string()));
+                    continue;
+                }
+            };
             let target_path = match req.target_file.as_deref() {
                 Some(file) if entries.len() == 1 => file.to_path_buf(),
                 Some(_) => return Err(ServiceError::Fault("target_file_scope")),
@@ -368,6 +411,7 @@ impl EditorService {
                 source,
                 binding,
                 snapshot,
+                inputs,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -409,6 +453,7 @@ impl EditorService {
             stop: Arc::new(AtomicBool::new(false)),
             current_cancel: Arc::new(AtomicBool::new(false)),
             attempts: std::collections::HashMap::new(),
+            retry: None,
         });
         if let Ok(mut last) = self.last_batch.lock() {
             *last = None;
@@ -479,77 +524,102 @@ impl EditorService {
     ///
     /// 批次号不存在或与当前不符。
     pub fn export_drive(&self, id: u64) -> Result<ExportBatch, ServiceError> {
-        let tickets = {
+        let mut queue: VecDeque<String> = {
             let slot = lock(&self.batch)?;
             let active = slot
                 .as_ref()
                 .filter(|a| a.id == id)
                 .ok_or(ServiceError::Stale("batch"))?;
-            active.tickets.clone()
+            active
+                .batch
+                .items
+                .iter()
+                .filter(|item| matches!(item.state, BatchItemState::Pending))
+                .map(|item| item.photo_id.clone())
+                .collect()
         };
-        for ticket in tickets {
-            // 停止与派工在同一锁边界仲裁：停止先落就不再派工。
-            let (allowed, cancel) = {
-                let slot = lock(&self.batch)?;
-                let active = slot
-                    .as_ref()
-                    .filter(|a| a.id == id)
-                    .ok_or(ServiceError::Stale("batch"))?;
-                (
-                    !active.stop.load(Ordering::SeqCst),
-                    Arc::clone(&active.current_cancel),
-                )
-            };
-            if !allowed {
-                self.export_mark(id, &ticket.photo_id, BatchItemState::NotRun)?;
-                if let Ok(mut slot) = lock(&self.batch)
-                    && let Some(active) = slot.as_mut().filter(|a| a.id == id)
-                {
-                    active.batch.stopped = true;
-                }
-                continue;
-            }
-            let attempt = {
-                let slot = lock(&self.batch)?;
-                let active = slot
-                    .as_ref()
-                    .filter(|a| a.id == id)
-                    .ok_or(ServiceError::Stale("batch"))?;
-                let next = active.attempts.get(&ticket.photo_id).copied().unwrap_or(0) + 1;
-                drop(slot);
+        while let Some(photo_id) = queue.pop_front() {
+            // 停止、领取与尝试号在同一锁边界仲裁：停止先落就不再派工。
+            let claim = {
                 let mut slot = lock(&self.batch)?;
-                if let Some(active) = slot.as_mut().filter(|a| a.id == id) {
-                    active.attempts.insert(ticket.photo_id.clone(), next);
+                let active = slot
+                    .as_mut()
+                    .filter(|a| a.id == id)
+                    .ok_or(ServiceError::Stale("batch"))?;
+                let Some(item) = active
+                    .batch
+                    .items
+                    .iter_mut()
+                    .find(|item| item.photo_id == photo_id)
+                else {
+                    continue;
+                };
+                if !matches!(item.state, BatchItemState::Pending) {
+                    continue;
                 }
-                next
+                let Some(ticket) = active
+                    .tickets
+                    .iter()
+                    .find(|ticket| ticket.photo_id == photo_id && ticket.prepare_failure.is_none())
+                    .cloned()
+                else {
+                    item.state = BatchItemState::Failed {
+                        reason: "batch.no_ticket".to_string(),
+                        retryable: false,
+                        attempt: 0,
+                    };
+                    continue;
+                };
+                if active.stop.load(Ordering::SeqCst) {
+                    item.state = BatchItemState::NotRun;
+                    active.batch.stopped = true;
+                    continue;
+                }
+                let attempt = active.attempts.entry(photo_id.clone()).or_insert(0);
+                *attempt += 1;
+                let attempt = *attempt;
+                item.state = BatchItemState::Running;
+                (ticket, Arc::clone(&active.current_cancel), attempt)
             };
+            let (ticket, cancel, attempt) = claim;
             cancel.store(false, Ordering::SeqCst);
-            self.export_mark(id, &ticket.photo_id, BatchItemState::Running)?;
             let result = self.execute_ticket(&ticket, &cancel);
-            match result {
-                Ok(report) => {
-                    // 发布已经由 hard_link 裁决，停止请求不能回滚已发布项。
-                    self.export_mark(
-                        id,
-                        &ticket.photo_id,
-                        BatchItemState::Published {
-                            file_name: ticket.file_name.clone(),
-                            bytes: report.bytes,
-                        },
-                    )?;
-                }
+            let (state, release) = match result {
+                Ok(report) => (
+                    BatchItemState::Published {
+                        file_name: ticket.file_name.clone(),
+                        bytes: report.bytes,
+                    },
+                    true,
+                ),
+                Err(ServiceError::Cancelled(_)) => (BatchItemState::Cancelled { attempt }, true),
                 Err(error) => {
-                    let state = if matches!(error, ServiceError::Cancelled(_)) {
-                        BatchItemState::Cancelled { attempt }
-                    } else {
+                    let retry = retryable(&error);
+                    (
                         BatchItemState::Failed {
                             reason: error.stable_code(),
-                            retryable: retryable(&error),
+                            retryable: retry,
                             attempt,
-                        }
-                    };
-                    self.export_mark(id, &ticket.photo_id, state)?;
+                        },
+                        !retry,
+                    )
                 }
+            };
+            // 迟到回包按尝试号拒绝，不覆盖更新的重试结果。
+            self.export_mark_attempt(id, &photo_id, attempt, state);
+            if release {
+                self.release_ticket_inputs(id, &photo_id);
+            }
+            // 在办重试必须由同一驱动重新领取；只在这一轮队列里插队。
+            let next = {
+                let mut slot = lock(&self.batch)?;
+                let active = slot.as_mut().filter(|a| a.id == id);
+                active
+                    .filter(|a| !a.stop.load(Ordering::SeqCst))
+                    .and_then(|a| a.retry.take())
+            };
+            if let Some(next) = next {
+                queue.push_front(next);
             }
         }
         self.export_finish(id)
@@ -603,14 +673,55 @@ impl EditorService {
         photo_id: &str,
         target_dir: Option<&PathBuf>,
     ) -> Result<(), ServiceError> {
-        // 原批可能已终态：票保留在 retired 槽里，仍只允许指定失败项重试。
-        let mut slot = lock(&self.batch)?;
-        if slot.as_ref().is_some_and(|a| a.id == id) {
-            // 在办批次：沿用下面的路径。
-        } else {
-            drop(slot);
-            return self.retry_retired(id, photo_id, target_dir);
+        // 原批可能已终态：终态只留轻量原票，按另一条两段核验路径恢复。
+        {
+            let slot = lock(&self.batch)?;
+            if slot.as_ref().is_none_or(|a| a.id != id) {
+                drop(slot);
+                return self.retry_retired(id, photo_id, target_dir);
+            }
         }
+        let (path, source, attempt) = {
+            let slot = lock(&self.batch)?;
+            let active = slot
+                .as_ref()
+                .filter(|a| a.id == id)
+                .ok_or(ServiceError::Stale("batch"))?;
+            let item = active
+                .batch
+                .items
+                .iter()
+                .find(|i| i.photo_id == photo_id)
+                .ok_or(ServiceError::Fault("batch.photo"))?;
+            let BatchItemState::Failed {
+                retryable, attempt, ..
+            } = &item.state
+            else {
+                return Err(ServiceError::Fault("batch.not_retryable"));
+            };
+            if !retryable {
+                return Err(ServiceError::Fault("batch.not_retryable"));
+            }
+            let ticket = active
+                .tickets
+                .iter()
+                .find(|t| t.photo_id == photo_id && t.prepare_failure.is_none())
+                .filter(|t| !t.inputs.is_empty())
+                .ok_or(ServiceError::Fault("batch.no_inputs"))?;
+            (ticket.path.clone(), ticket.source.clone(), *attempt)
+        };
+        // 锁外验原片：失败不改回执、不清冻结值，也不碰停止标记。
+        let _verified = crate::reopen_and_verify(
+            &path,
+            source.identity,
+            self.budget.config().max_source_bytes,
+        )?;
+        if let Some(dir) = target_dir
+            && !dir.is_dir()
+        {
+            return Err(ServiceError::Fault("target_directory"));
+        }
+        let mut slot = lock(&self.batch)?;
         let active = slot
             .as_mut()
             .filter(|a| a.id == id)
@@ -622,87 +733,119 @@ impl EditorService {
             .find(|i| i.photo_id == photo_id)
             .ok_or(ServiceError::Fault("batch.photo"))?;
         let BatchItemState::Failed {
-            retryable, attempt, ..
+            retryable,
+            attempt: current,
+            ..
         } = &item.state
         else {
             return Err(ServiceError::Fault("batch.not_retryable"));
         };
-        if !retryable {
+        if !retryable || *current != attempt {
             return Err(ServiceError::Fault("batch.not_retryable"));
         }
-        let attempt = *attempt;
-        let ticket = active
-            .tickets
-            .iter_mut()
-            .find(|t| t.photo_id == photo_id)
-            .ok_or(ServiceError::Fault("batch.no_ticket"))?;
-        // 重试必须先验原片；内容变了就提示新建导出，不重绑新源。
-        let _verified = crate::reopen_and_verify(
-            &ticket.path,
-            ticket.source.identity,
-            self.budget.config().max_source_bytes,
-        )?;
-        if let Some(dir) = target_dir {
-            if !dir.is_dir() {
-                return Err(ServiceError::Fault("target_directory"));
-            }
+        if let Some(ticket) = active.tickets.iter_mut().find(|t| t.photo_id == photo_id)
+            && let Some(dir) = target_dir
+        {
             ticket.target = dir.join(&ticket.file_name);
         }
-        active.stop.store(false, Ordering::SeqCst);
-        let _ = attempt;
         item.state = BatchItemState::Pending;
+        active.retry = Some(photo_id.to_string());
         active.batch.done = false;
-        active.batch.stopped = false;
-        let _ = attempt;
+        // 停止先提交就不被在办重试撤销：stop 与 stopped 都原样保留。
         Ok(())
     }
 
     /// 从已终态批次中重试指定失败项：恢复票与状态到唯一工作位。
+    #[allow(clippy::too_many_lines)]
     fn retry_retired(
         &self,
         id: u64,
         photo_id: &str,
         target_dir: Option<&PathBuf>,
     ) -> Result<(), ServiceError> {
+        let original = {
+            let retired = lock(&self.retired_batch)?;
+            let retained = retired
+                .as_ref()
+                .filter(|r| r.batch.id == id)
+                .ok_or(ServiceError::Stale("batch"))?;
+            let item = retained
+                .batch
+                .items
+                .iter()
+                .find(|i| i.photo_id == photo_id)
+                .ok_or(ServiceError::Fault("batch.photo"))?;
+            let BatchItemState::Failed {
+                retryable, attempt, ..
+            } = &item.state
+            else {
+                return Err(ServiceError::Fault("batch.not_retryable"));
+            };
+            if !retryable {
+                return Err(ServiceError::Fault("batch.not_retryable"));
+            }
+            let ticket = retained
+                .tickets
+                .iter()
+                .find(|t| t.photo_id == photo_id)
+                .ok_or(ServiceError::Fault("batch.no_ticket"))?
+                .clone();
+            (ticket, *attempt)
+        };
+        // 锁外重验原片，再按原引用核对候选并重新租额度；任一步失败都不改回执。
+        let _verified = crate::reopen_and_verify(
+            &original.0.path,
+            original.0.source.identity,
+            self.budget.config().max_source_bytes,
+        )?;
+        let inputs = self.prepare_external(&original.0.snapshot.external_refs)?;
+        if let Some(dir) = target_dir
+            && !dir.is_dir()
+        {
+            return Err(ServiceError::Fault("target_directory"));
+        }
         let mut retired = lock(&self.retired_batch)?;
         let retained = retired
-            .as_mut()
+            .as_ref()
             .filter(|r| r.batch.id == id)
             .ok_or(ServiceError::Stale("batch"))?;
         let item = retained
             .batch
             .items
-            .iter_mut()
+            .iter()
             .find(|i| i.photo_id == photo_id)
             .ok_or(ServiceError::Fault("batch.photo"))?;
-        let BatchItemState::Failed { retryable, .. } = &item.state else {
+        let BatchItemState::Failed {
+            retryable,
+            attempt: current,
+            ..
+        } = &item.state
+        else {
             return Err(ServiceError::Fault("batch.not_retryable"));
         };
-        if !retryable {
+        if !retryable || *current != original.1 {
             return Err(ServiceError::Fault("batch.not_retryable"));
         }
-        let ticket = retained
-            .tickets
-            .iter_mut()
-            .find(|t| t.photo_id == photo_id)
-            .ok_or(ServiceError::Fault("batch.no_ticket"))?;
-        let _verified = crate::reopen_and_verify(
-            &ticket.path,
-            ticket.source.identity,
-            self.budget.config().max_source_bytes,
-        )?;
-        if let Some(dir) = target_dir {
-            if !dir.is_dir() {
-                return Err(ServiceError::Fault("target_directory"));
-            }
-            ticket.target = dir.join(&ticket.file_name);
-        }
         let mut batch = retained.batch.clone();
-        let tickets = retained.tickets.clone();
-        let ticket = tickets
-            .into_iter()
-            .find(|t| t.photo_id == photo_id)
-            .expect("刚找到的票");
+        let (constraint, attempt) = original;
+        let target = match target_dir {
+            Some(dir) => dir.join(&constraint.file_name),
+            None => constraint.target,
+        };
+        let ticket = ExportTicket {
+            photo_id: constraint.photo_id,
+            path: constraint.path,
+            source: constraint.source,
+            binding: constraint.binding,
+            snapshot: constraint.snapshot,
+            inputs,
+            format: constraint.format,
+            size: constraint.size,
+            plan_id: constraint.plan_id,
+            file_name: constraint.file_name,
+            target,
+            prepare_failure: None,
+        };
         batch.items.retain(|i| i.photo_id == photo_id);
         if let Some(item) = batch.items.first_mut() {
             item.state = BatchItemState::Pending;
@@ -713,38 +856,44 @@ impl EditorService {
         if slot.is_some() {
             return Err(ServiceError::Busy("batch"));
         }
+        let mut attempts = std::collections::HashMap::new();
+        attempts.insert(photo_id.to_string(), attempt);
         *slot = Some(ActiveBatch {
             id,
             batch,
             tickets: vec![ticket],
             stop: Arc::new(AtomicBool::new(false)),
             current_cancel: Arc::new(AtomicBool::new(false)),
-            attempts: std::collections::HashMap::new(),
+            attempts,
+            retry: None,
         });
         *retired = None;
         Ok(())
     }
 
-    fn export_mark(
-        &self,
-        id: u64,
-        photo_id: &str,
-        state: BatchItemState,
-    ) -> Result<(), ServiceError> {
-        let mut slot = lock(&self.batch)?;
-        let active = slot
-            .as_mut()
-            .filter(|a| a.id == id)
-            .ok_or(ServiceError::Stale("batch"))?;
-        if let Some(item) = active
-            .batch
-            .items
-            .iter_mut()
-            .find(|i| i.photo_id == photo_id)
+    /// 只给当前尝试号的结果落状态；旧尝试迟到时不覆盖新结果。
+    fn export_mark_attempt(&self, id: u64, photo_id: &str, attempt: u64, state: BatchItemState) {
+        if let Ok(mut slot) = lock(&self.batch)
+            && let Some(active) = slot.as_mut().filter(|a| a.id == id)
+            && active.attempts.get(photo_id).copied() == Some(attempt)
+            && let Some(item) = active
+                .batch
+                .items
+                .iter_mut()
+                .find(|i| i.photo_id == photo_id)
         {
             item.state = state;
         }
-        Ok(())
+    }
+
+    /// 单项用完即归还独占的外部输入对象，不等整批终态。
+    fn release_ticket_inputs(&self, id: u64, photo_id: &str) {
+        if let Ok(mut slot) = lock(&self.batch)
+            && let Some(active) = slot.as_mut().filter(|a| a.id == id)
+            && let Some(ticket) = active.tickets.iter_mut().find(|t| t.photo_id == photo_id)
+        {
+            ticket.inputs.clear();
+        }
     }
 
     fn export_finish(&self, id: u64) -> Result<ExportBatch, ServiceError> {
@@ -754,10 +903,30 @@ impl EditorService {
         }
         let mut active = slot.take().ok_or(ServiceError::Stale("batch"))?;
         active.batch.done = true;
+        let tickets = active
+            .tickets
+            .iter()
+            .filter(|ticket| ticket.prepare_failure.is_none())
+            .map(|ticket| RetiredTicket {
+                photo_id: ticket.photo_id.clone(),
+                path: ticket.path.clone(),
+                source: ticket.source.clone(),
+                binding: ticket.binding.clone(),
+                snapshot: ticket.snapshot.clone(),
+                format: ticket.format,
+                size: ticket.size,
+                plan_id: ticket.plan_id.clone(),
+                file_name: ticket.file_name.clone(),
+                target: ticket.target.clone(),
+                attempt: active.attempts.get(&ticket.photo_id).copied().unwrap_or(0),
+            })
+            .collect();
+        // 票内资源随 ActiveBatch 一起释放；终态只留轻量原票约束。
+        active.tickets.clear();
         if let Ok(mut retired) = lock(&self.retired_batch) {
-            *retired = Some(crate::batch_export::RetiredBatch {
+            *retired = Some(RetiredBatch {
                 batch: active.batch.clone(),
-                tickets: active.tickets.clone(),
+                tickets,
             });
         }
         if let Ok(mut last) = self.last_batch.lock() {
@@ -775,6 +944,7 @@ impl EditorService {
         self.execute_frozen(
             &crate::FrozenExport {
                 snapshot: ticket.snapshot.clone(),
+                inputs: ticket.inputs.clone(),
                 source: ticket.source.clone(),
                 path: ticket.path.clone(),
                 plan_id: ticket.plan_id.clone(),
@@ -823,11 +993,12 @@ fn allocate_names(entries: &[WorkspaceEntry], extension: &str) -> Vec<String> {
         .collect()
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn failed_ticket(
     entry: &WorkspaceEntry,
     req: &BatchExportRequest,
     file_name: String,
-    reason: &'static str,
+    reason: String,
 ) -> ExportTicket {
     let _ = req;
     ExportTicket {
@@ -836,12 +1007,13 @@ fn failed_ticket(
         source: crate::placeholder_export_source(),
         binding: SourceBinding::new(entry.path.clone(), "0".repeat(64)),
         snapshot: crate::placeholder_export_snapshot(),
+        inputs: Vec::new(),
         format: req.format,
         size: req.size,
         plan_id: String::new(),
         file_name,
         target: PathBuf::new(),
-        prepare_failure: Some(reason.to_string()),
+        prepare_failure: Some(reason),
     }
 }
 

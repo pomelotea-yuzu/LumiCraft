@@ -154,6 +154,7 @@ pub fn render_reference_thumbnail(
         framing: Framing::NEUTRAL,
         curves: outcome.document.curves,
         color_mix: outcome.document.color_mix,
+        external_refs: Vec::new(),
         versions: ImageVersions {
             engine: ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),

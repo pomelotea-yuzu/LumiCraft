@@ -15,6 +15,8 @@ use crate::error::ServiceError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetKind {
     Source,
+    /// BR02 外部输入：原字节、解码临时量与规范表共用同一分项额度。
+    External,
     Work,
     PreviewFrame,
     IpcCopy,
@@ -27,6 +29,7 @@ impl BudgetKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Source => "source",
+            Self::External => "external",
             Self::Work => "work",
             Self::PreviewFrame => "preview_frame",
             Self::IpcCopy => "ipc_copy",
@@ -41,6 +44,8 @@ impl BudgetKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetConfig {
     pub max_source_bytes: u64,
+    /// 默认 64 MiB：一类合成样点表，峰值只允许原字节与解码临时量重叠。
+    pub max_external_bytes: u64,
     pub max_pixels: u64,
     pub max_work_bytes: u64,
     pub max_frame_bytes: u64,
@@ -53,6 +58,7 @@ impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
             max_source_bytes: 512 * 1024 * 1024,
+            max_external_bytes: 64 * 1024 * 1024,
             max_pixels: 200_000_000,
             // 5568×3712 单张 f32 RGBA 约 315 MiB：留下工作图 + 一次执行副本的余量
             max_work_bytes: 1_100_000_000,
@@ -68,6 +74,7 @@ impl BudgetConfig {
     const fn limit(self, kind: BudgetKind) -> u64 {
         match kind {
             BudgetKind::Source => self.max_source_bytes,
+            BudgetKind::External => self.max_external_bytes,
             BudgetKind::Work => self.max_work_bytes,
             BudgetKind::PreviewFrame => self.max_frame_bytes,
             BudgetKind::IpcCopy => self.max_ipc_bytes,
@@ -80,11 +87,13 @@ impl BudgetConfig {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSnapshot {
     pub source: u64,
+    pub external: u64,
     pub work: u64,
     pub preview_frame: u64,
     pub ipc_copy: u64,
     pub encode: u64,
     pub export_slot: u64,
+    pub peak_external: u64,
     pub peak_work: u64,
     pub peak_frame: u64,
     pub peak_ipc: u64,
@@ -95,6 +104,7 @@ impl BudgetSnapshot {
     fn used(self, kind: BudgetKind) -> u64 {
         match kind {
             BudgetKind::Source => self.source,
+            BudgetKind::External => self.external,
             BudgetKind::Work => self.work,
             BudgetKind::PreviewFrame => self.preview_frame,
             BudgetKind::IpcCopy => self.ipc_copy,
@@ -106,6 +116,10 @@ impl BudgetSnapshot {
     fn add(&mut self, kind: BudgetKind, bytes: u64) {
         match kind {
             BudgetKind::Source => self.source += bytes,
+            BudgetKind::External => {
+                self.external += bytes;
+                self.peak_external = self.peak_external.max(self.external);
+            }
             BudgetKind::Work => {
                 self.work += bytes;
                 self.peak_work = self.peak_work.max(self.work);
@@ -128,6 +142,7 @@ impl BudgetSnapshot {
         debug_assert!(used >= bytes, "预算归还超过已占用额度");
         match kind {
             BudgetKind::Source => self.source = used - bytes,
+            BudgetKind::External => self.external = used - bytes,
             BudgetKind::Work => self.work = used - bytes,
             BudgetKind::PreviewFrame => self.preview_frame = used - bytes,
             BudgetKind::IpcCopy => self.ipc_copy = used - bytes,
@@ -262,6 +277,29 @@ mod tests {
             ResourceBudget::estimate_work_bytes(2, 3).unwrap(),
             2 * 3 * 4 * 4
         );
+    }
+
+    #[test]
+    fn external_input_leases_track_overlap_and_peak() {
+        let budget = ResourceBudget::new(BudgetConfig {
+            max_external_bytes: 100,
+            ..BudgetConfig::default()
+        });
+        {
+            let raw = budget.try_acquire(BudgetKind::External, 60).unwrap();
+            let decoded = budget.try_acquire(BudgetKind::External, 40).unwrap();
+            assert_eq!(budget.snapshot().external, 100);
+            assert_eq!(budget.snapshot().peak_external, 100);
+            assert!(matches!(
+                budget.try_acquire(BudgetKind::External, 1),
+                Err(ServiceError::Budget("external"))
+            ));
+            drop(decoded);
+            assert_eq!(budget.snapshot().external, 60);
+            drop(raw);
+        }
+        assert_eq!(budget.snapshot().external, 0);
+        assert_eq!(budget.snapshot().peak_external, 100);
     }
 
     #[test]

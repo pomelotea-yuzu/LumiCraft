@@ -12,6 +12,7 @@ pub mod curve;
 pub mod document;
 pub mod exec;
 pub mod exposure;
+pub mod external;
 pub mod geometry;
 pub mod grid;
 pub mod local;
@@ -41,6 +42,11 @@ pub use exec::{
     target_temp_bytes,
 };
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
+pub use external::{
+    AxisOrder, BoundInput, ByteOrder, ExternalError, ExternalRef, InputLease, InputSlot,
+    SUPPORTED_INTERPRETATIONS, SampleTable, StorageLayout, TABLE_KIND, TABLE_LAYOUT_VERSION,
+    digest_bytes,
+};
 pub use geometry::{
     AspectRatio, Extent, FrameGeometry, Point, fit_crop, level_angle, reframe_crop,
     rotate_composition, rotate_crop_clockwise, rotate_crop_counterclockwise,

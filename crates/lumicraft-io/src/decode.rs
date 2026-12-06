@@ -446,6 +446,7 @@ pub fn snapshot_for(
         framing: lumicraft_core::Framing::NEUTRAL,
         curves: lumicraft_core::Curves::default(),
         color_mix: lumicraft_core::ColorMix::default(),
+        external_refs: Vec::new(),
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),

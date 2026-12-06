@@ -72,6 +72,8 @@ pub struct PreviewTask {
     pub target: RenderTarget,
     /// 请求时被固定的成像输入（已确认修订或候选草稿）。
     pub snapshot: lumicraft_core::ImagingSnapshot,
+    /// 与快照引用一一对应的已绑定输入；执行侧只消费这里的值。
+    pub inputs: Vec<Arc<lumicraft_core::BoundInput>>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +145,8 @@ pub struct PreviewGate {
     in_flight: Option<PreviewTask>,
     pending: Option<PreviewTask>,
     context: Option<PreviewIdentity>,
+    /// 慢绑定开始前登记的请求；入队前必须原子复核它仍是最新。
+    prepared: Option<(u64, PreviewIdentity)>,
     latest_seq: u64,
     accepted_seq: u64,
     next_token: u64,
@@ -201,6 +205,35 @@ impl PreviewGate {
         self.latest_seq = self.latest_seq.max(seq);
     }
 
+    /// 慢准备之前登记请求；不推进最新序号，给并发的更新请求留出窗口。
+    ///
+    /// # Errors
+    ///
+    /// 当前上下文已变或序号不再前进。
+    pub fn begin_prepare(
+        &mut self,
+        identity: &PreviewIdentity,
+        seq: u64,
+    ) -> Result<(), ServiceError> {
+        if seq <= self.latest_seq {
+            return Err(ServiceError::Stale("seq"));
+        }
+        // 登记即推进上下文：后来的请求取代旧准备，旧结果不能再倒写这份上下文。
+        self.observe(identity.clone());
+        self.prepared = Some((seq, identity.clone()));
+        Ok(())
+    }
+
+    /// 入队边界复核：登记、上下文与序号三者仍一致才允许这张票入场。
+    #[must_use]
+    pub fn finish_prepare(&mut self, identity: &PreviewIdentity, seq: u64) -> bool {
+        let matches = self.prepared.as_ref().is_some_and(|prepared| {
+            prepared.0 == seq && &prepared.1 == identity && seq > self.latest_seq
+        }) && self.context.as_ref() == Some(identity);
+        self.prepared = None;
+        matches
+    }
+
     #[must_use]
     pub const fn in_flight(&self) -> Option<&PreviewTask> {
         self.in_flight.as_ref()
@@ -239,6 +272,7 @@ impl PreviewGate {
         plan_id: String,
         target: RenderTarget,
         snapshot: lumicraft_core::ImagingSnapshot,
+        inputs: Vec<Arc<lumicraft_core::BoundInput>>,
     ) -> Result<PreviewDecision, ServiceError> {
         match self.context.as_ref() {
             None => return Err(ServiceError::Stale("source")),
@@ -268,6 +302,7 @@ impl PreviewGate {
             plan_id,
             target,
             snapshot,
+            inputs,
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
@@ -386,6 +421,7 @@ mod tests {
             framing: lumicraft_core::Framing::NEUTRAL,
             curves: lumicraft_core::Curves::default(),
             color_mix: lumicraft_core::ColorMix::default(),
+            external_refs: Vec::new(),
             versions: lumicraft_core::ImageVersions {
                 engine: "0.1.0".into(),
                 source_interpretation: "1".into(),
@@ -443,6 +479,7 @@ mod tests {
             "pa".into(),
             RenderTarget::Full,
             snap(),
+            Vec::new(),
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!("首个请求必须开跑"),
@@ -453,6 +490,7 @@ mod tests {
             "pb".into(),
             RenderTarget::Full,
             snap(),
+            Vec::new(),
         ) {
             Ok(PreviewDecision::Queue(t)) => t,
             _ => panic!("第二个请求进待处理槽"),
@@ -463,6 +501,7 @@ mod tests {
             "pc".into(),
             RenderTarget::Full,
             snap(),
+            Vec::new(),
         ) {
             Ok(PreviewDecision::Queue(t)) => t,
             _ => panic!("第三个请求替换待处理槽"),
@@ -491,6 +530,7 @@ mod tests {
             "p".into(),
             RenderTarget::Full,
             snap(),
+            Vec::new(),
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
@@ -514,6 +554,7 @@ mod tests {
             "p2".into(),
             RenderTarget::Full,
             snap(),
+            Vec::new(),
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
@@ -534,7 +575,8 @@ mod tests {
                 3,
                 "p3".into(),
                 RenderTarget::Full,
-                snap()
+                snap(),
+                Vec::new()
             ),
             Ok(PreviewDecision::Start(_))
         ));
@@ -551,6 +593,7 @@ mod tests {
             "p".into(),
             RenderTarget::Full,
             snap(),
+            Vec::new(),
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
@@ -577,6 +620,7 @@ mod tests {
             "p".into(),
             RenderTarget::Full,
             snap(),
+            Vec::new(),
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),

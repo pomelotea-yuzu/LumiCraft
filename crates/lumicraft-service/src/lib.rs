@@ -13,6 +13,7 @@ pub mod cache;
 pub mod composition;
 pub mod error;
 pub mod export;
+pub mod external;
 pub mod faults;
 pub mod frame;
 pub mod gesture;
@@ -31,6 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use lumicraft_core::neighborhood::{SourceStages, source_stage_scratch_bytes};
+use lumicraft_core::{BoundInput, ExternalRef};
 pub use lumicraft_core::{
     Domain, EditDocument, Extent, FrameGeometry, ImagingSnapshot, ParamKey, ParamSet, ParamValue,
     RenderPlan, RenderTarget, SourceKind, execute, execute_full_band,
@@ -51,6 +53,7 @@ use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudg
 use cache::CachedImage;
 use cache::{CacheStats, WorkCache};
 use export::{ExportGate, ExportTask};
+use external::ExternalBinder;
 use faults::{FaultInjector, FaultPoint};
 
 use preview::{PreviewGate, PreviewIdentity};
@@ -268,6 +271,10 @@ pub struct EditorService {
     /// UI02 参考小图的在途 IPC 租约：前端明确归还才释放。
     preset_thumbs: Mutex<std::collections::HashMap<u64, BudgetLease>>,
     preset_thumb_seq: AtomicU64,
+    /// BR02 测试／C13 接线：外部输入提供者。产品构建没有安装者。
+    external: Mutex<Option<ExternalBinder>>,
+    /// 分配探针：只在真正要分配样点缓冲时递增。
+    external_allocations: Arc<AtomicU64>,
     /// 仅调试构建开放：让屏障测试停在「开始已校验、尚未安装候选」之间。
     #[cfg(debug_assertions)]
     trial_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
@@ -315,6 +322,8 @@ impl EditorService {
             trial_seq: AtomicU64::new(1),
             preset_thumbs: Mutex::new(std::collections::HashMap::new()),
             preset_thumb_seq: AtomicU64::new(1),
+            external: Mutex::new(None),
+            external_allocations: Arc::new(AtomicU64::new(0)),
             #[cfg(debug_assertions)]
             trial_barrier: Mutex::new(None),
             #[cfg(debug_assertions)]
@@ -329,6 +338,45 @@ impl EditorService {
     #[must_use]
     pub const fn budget(&self) -> &Arc<ResourceBudget> {
         &self.budget
+    }
+
+    /// 安装外部输入提供者。当前只有隔离测试接线会调用；产品没有入口。
+    pub fn set_external_provider_for_test(&self, provider: Arc<dyn external::ExternalProvider>) {
+        if let Ok(mut slot) = self.external.lock() {
+            *slot = Some(ExternalBinder::new(
+                Arc::clone(&self.budget),
+                provider,
+                Arc::clone(&self.external_allocations),
+            ));
+        }
+    }
+
+    /// 实际分配探针的累计次数；额度拒绝前不应递增。
+    #[must_use]
+    pub fn external_allocations(&self) -> u64 {
+        self.external_allocations.load(Ordering::SeqCst)
+    }
+
+    fn external_binder(&self) -> Option<ExternalBinder> {
+        lock(&self.external).ok()?.clone()
+    }
+
+    #[must_use]
+    pub(crate) fn capture_external(&self, snapshot: &ImagingSnapshot) -> ImagingSnapshot {
+        self.external_binder()
+            .map_or_else(|| snapshot.clone(), |binder| binder.capture(snapshot))
+    }
+
+    /// 按原票引用重新准备绑定值；终态重试的锁外核验段调用。
+    pub(crate) fn prepare_external(
+        &self,
+        refs: &[ExternalRef],
+    ) -> Result<Vec<Arc<BoundInput>>, ServiceError> {
+        match self.external_binder() {
+            Some(binder) => binder.prepare(refs),
+            None if refs.is_empty() => Ok(Vec::new()),
+            None => Err(ServiceError::External("provider_missing".to_string())),
+        }
     }
 
     #[must_use]
@@ -1400,7 +1448,7 @@ impl EditorService {
         target: RenderTarget,
         observation: Observation,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, snapshot, view, edit) = {
+        let (session, mut snapshot, view, edit) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             if state.view_generation != published.generation
@@ -1423,16 +1471,17 @@ impl EditorService {
                 ledger.render_generation(),
             )
         };
-        let plan = RenderPlan::compile(&snapshot, target)?;
         let identity = PreviewIdentity {
             source_id: session.source.log_label(),
             view_generation: view,
             viewport: published.viewport,
             edit_generation: edit,
         };
+        let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
+        let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
-        gate.request(identity, seq, plan.plan_id, target, snapshot)
+        gate.request(identity, seq, plan.plan_id, target, snapshot, inputs)
     }
 
     pub fn bump_view_generation(&self) -> u64 {
@@ -1492,6 +1541,29 @@ impl EditorService {
         Ok(CompositionWire::of(&geometry, generation, observation))
     }
 
+    /// 慢绑定接线：先登记上下文与序号，锁外准备，入队边界再原子复核。
+    fn prepare_preview_inputs(
+        &self,
+        identity: &PreviewIdentity,
+        seq: u64,
+        snapshot: &mut ImagingSnapshot,
+    ) -> Result<Vec<Arc<BoundInput>>, ServiceError> {
+        let Some(binder) = self.external_binder() else {
+            return Ok(Vec::new());
+        };
+        *snapshot = binder.capture(snapshot);
+        {
+            let mut gate = lock(&self.preview)?;
+            gate.begin_prepare(identity, seq)?;
+        }
+        let prepared = binder.prepare(&snapshot.external_refs);
+        let mut gate = lock(&self.preview)?;
+        if !gate.finish_prepare(identity, seq) {
+            return Err(ServiceError::Stale("binding_context"));
+        }
+        prepared
+    }
+
     /// 5.2：登记一次预览请求。视口尺寸是物理像素，DPR 只作诊断，不进编辑快照。
     ///
     /// C04 起预览渲染的是**候选文档**（有活跃草稿时是草稿，否则是确认修订），
@@ -1522,7 +1594,7 @@ impl EditorService {
         target: RenderTarget,
         observation: Observation,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, snapshot, view, edit) = {
+        let (session, mut snapshot, view, edit) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
@@ -1540,16 +1612,17 @@ impl EditorService {
                 ledger.render_generation(),
             )
         };
-        let plan = RenderPlan::compile(&snapshot, target)?;
         let identity = PreviewIdentity {
             source_id: session.source.log_label(),
             view_generation: view,
             viewport,
             edit_generation: edit,
         };
+        let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
+        let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
-        gate.request(identity, seq, plan.plan_id, target, snapshot)
+        gate.request(identity, seq, plan.plan_id, target, snapshot, inputs)
     }
 
     /// 带构图回执的预览请求：**先核对同代几何，再取票**（C06 T07）。
@@ -1600,6 +1673,7 @@ impl EditorService {
             &task.snapshot,
             task.target,
             &task.plan_id,
+            &task.inputs,
             Some(&superseded),
         )?;
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
@@ -1845,7 +1919,7 @@ impl EditorService {
             self.budget.config().max_source_bytes,
         )?;
         let target = frozen.size.render_target();
-        let plan = RenderPlan::compile(&frozen.snapshot, target)?;
+        let plan = RenderPlan::compile_with_inputs(&frozen.snapshot, target, &frozen.inputs)?;
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
@@ -2115,6 +2189,7 @@ impl EditorService {
     }
 
     /// 渲染入口：先编译计划，再从缓存取（或构建）工作图，最后按目标执行。
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &self,
         source: &SourceRef,
@@ -2122,9 +2197,10 @@ impl EditorService {
         snapshot: &ImagingSnapshot,
         target: RenderTarget,
         expected_plan: &str,
+        inputs: &[Arc<BoundInput>],
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
-        let plan = RenderPlan::compile(snapshot, target)?;
+        let plan = RenderPlan::compile_with_inputs(snapshot, target, inputs)?;
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
         }
@@ -2582,6 +2658,8 @@ pub enum LeaveStatus {
 #[derive(Debug, Clone)]
 pub struct FrozenExport {
     pub snapshot: ImagingSnapshot,
+    /// 票内已绑定的外部输入；执行时只读这里，不回读候选位置。
+    pub inputs: Vec<Arc<BoundInput>>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

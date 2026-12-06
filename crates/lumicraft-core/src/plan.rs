@@ -12,7 +12,12 @@
 //! 摘要用带长度前缀的 FNV-1a，是**可对照身份**而不是防篡改指纹：它只需要做到
 //! "输入变了就一定能看出来、输入没变就一定相同"，不承诺抗碰撞。
 
+use std::sync::Arc;
+
 use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand};
+use crate::external::{
+    BoundInput, ExternalError, ExternalRef, InputSlot, SUPPORTED_INTERPRETATIONS, SampleTable,
+};
 use crate::geometry::{Extent, FrameGeometry};
 use crate::grid::PixelRegion;
 use crate::local::LocalRegion;
@@ -139,6 +144,9 @@ pub struct ImagingSnapshot {
     pub curves: Curves,
     /// 八色域颜色混合；全中性表示不调（C06）。
     pub color_mix: ColorMix,
+    /// 本编辑引用的外部输入。生产快照恒为空；由服务在捕获点从已验证引用附加。
+    /// 进成像／计划身份，不进显影缓存键。
+    pub external_refs: Vec<ExternalRef>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -257,6 +265,8 @@ pub enum PlanStep {
     Curves,
     /// 八色域颜色混合（C06）。与曲线同一处，曲线在前。
     ColorMix,
+    /// 外部样点表：曲线之后、颜色混合之前，只消费票内已绑定的规范内容。
+    ExternalSample { slot: InputSlot },
     /// 构图取样：四分之一转与细转（C06）。出现在局部之前的所有步骤之后、裁剪之前。
     Framing,
     /// 裁剪成片网格。出现在局部调整之后、取样／输出之前（顺序语义见设计 §3）。
@@ -288,6 +298,7 @@ impl PlanStep {
             Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
             Self::ColorMix => "working.color_mix",
+            Self::ExternalSample { .. } => "working.external_sample",
             Self::Framing => "compose.framing",
             Self::Crop => "compose.crop",
             #[cfg(test)]
@@ -300,6 +311,8 @@ impl PlanStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
     Target(TargetError),
+    /// 外部输入引用或绑定不合法。
+    External(ExternalError),
     /// RAW 专用参数被提交给普通图源。
     ParameterNotApplicable(String),
     /// 快照里出现校验表之外的 key。
@@ -313,6 +326,7 @@ impl core::fmt::Display for PlanError {
         match self {
             Self::Target(TargetError::Empty) => write!(f, "geometry.invalid_region"),
             Self::Target(TargetError::Overflow) => write!(f, "geometry.dimension_overflow"),
+            Self::External(error) => write!(f, "external.{error}"),
             // key 是稳定标识，可以进日志；用户数值不进
             Self::ParameterNotApplicable(k) => write!(f, "param.unsupported_for_source ({k})"),
             Self::UnknownParameter(k) => write!(f, "param.unknown_key ({k})"),
@@ -430,6 +444,9 @@ impl ImagingSnapshot {
         parts.push(canonical_curves(&self.curves));
         parts.push("color_mix".to_string());
         parts.push(canonical_color_mix(&self.color_mix));
+        for reference in &self.external_refs {
+            parts.extend(reference.canonical());
+        }
         parts
     }
 
@@ -551,6 +568,11 @@ impl ImagingSnapshot {
         #[cfg(test)]
         if let Some(gain) = self.synthetic_probe {
             steps.push(PlanStep::SyntheticProbe { gain });
+        }
+        for reference in &self.external_refs {
+            steps.push(PlanStep::ExternalSample {
+                slot: reference.slot,
+            });
         }
         if !self.color_mix.is_neutral() {
             steps.push(PlanStep::ColorMix);
@@ -795,6 +817,8 @@ pub(crate) struct ImagingConfig {
     neighborhood: Option<crate::neighborhood::NeighborhoodOps>,
     curves: Option<crate::CurveOps>,
     mix: Option<crate::ColorMixOps>,
+    /// 已核对的外部样点表：目标无关，执行侧只从这里取，不按引用再解析。
+    external: Vec<(InputSlot, Arc<SampleTable>, u32)>,
     framing: Framing,
     crop: Option<CropRect>,
     local_regions: Vec<LocalRegion>,
@@ -805,7 +829,43 @@ pub(crate) struct ImagingConfig {
 
 impl ImagingConfig {
     /// 一次解释快照：既有 getter 的口径逐项收拢到这里，数值核不变。
-    fn of(snapshot: &ImagingSnapshot) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// 有引用却无绑定、引用与绑定不一致、槽位重复或解释不受支持。
+    fn of(snapshot: &ImagingSnapshot, inputs: &[Arc<BoundInput>]) -> Result<Self, PlanError> {
+        let references = &snapshot.external_refs;
+        if references.len() > 1 {
+            return Err(PlanError::External(ExternalError::SlotLimit));
+        }
+        if inputs.len() != references.len() {
+            return Err(PlanError::External(ExternalError::MissingBinding));
+        }
+        let mut external = Vec::with_capacity(references.len());
+        for reference in references {
+            if !SUPPORTED_INTERPRETATIONS.contains(&reference.interpretation) {
+                return Err(PlanError::External(
+                    ExternalError::UnsupportedInterpretation,
+                ));
+            }
+            let bound = inputs
+                .iter()
+                .find(|input| input.reference.slot == reference.slot)
+                .ok_or(PlanError::External(ExternalError::MissingBinding))?;
+            if &bound.reference != reference {
+                return Err(PlanError::External(ExternalError::ReferenceMismatch));
+            }
+            if bound.content_id != reference.content_id
+                || bound.table.content_id() != reference.content_id
+            {
+                return Err(PlanError::External(ExternalError::ContentMismatch));
+            }
+            external.push((
+                reference.slot,
+                Arc::clone(&bound.table),
+                reference.interpretation,
+            ));
+        }
         let steps = snapshot.steps();
         // 白平衡增益与步骤里的带值偏移同源：从编译出的步骤取，不再执行期回读快照。
         let white_balance = steps.iter().find_map(|step| match step {
@@ -818,7 +878,7 @@ impl ImagingConfig {
             )),
             _ => None,
         });
-        Self {
+        Ok(Self {
             steps,
             develop: snapshot.develop_inputs(),
             develop_key: snapshot.develop_key(),
@@ -830,13 +890,14 @@ impl ImagingConfig {
             neighborhood: snapshot.neighborhood_ops(),
             curves: crate::CurveOps::from_curves(&snapshot.curves),
             mix: crate::ColorMixOps::from_mix(&snapshot.color_mix),
+            external,
             framing: snapshot.framing,
             crop: snapshot.crop,
             local_regions: snapshot.local_regions.clone(),
             repair_spots: snapshot.repair_spots.clone(),
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
-        }
+        })
     }
 
     pub(crate) const fn white_balance(&self) -> Option<[f32; 3]> {
@@ -887,6 +948,10 @@ impl ImagingConfig {
         self.mix.as_ref()
     }
 
+    pub(crate) fn external(&self) -> &[(InputSlot, Arc<SampleTable>, u32)] {
+        &self.external
+    }
+
     #[cfg(test)]
     pub(crate) const fn probe(&self) -> Option<f32> {
         self.probe
@@ -918,9 +983,22 @@ impl RenderPlan {
     ///
     /// 目标几何不合法，或参数与源类型不匹配。
     pub fn compile(snapshot: &ImagingSnapshot, target: RenderTarget) -> Result<Self, PlanError> {
+        Self::compile_with_inputs(snapshot, target, &[])
+    }
+
+    /// 带已核对绑定的编译入口。带引用而没绑定、或绑定与引用不一致时明确失败。
+    ///
+    /// # Errors
+    ///
+    /// 目标几何、参数或外部引用不合法。
+    pub fn compile_with_inputs(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+    ) -> Result<Self, PlanError> {
         target.validate().map_err(PlanError::Target)?;
         snapshot.validate_params()?;
-        let config = ImagingConfig::of(snapshot);
+        let config = ImagingConfig::of(snapshot, inputs)?;
         // 与 3.5 共用规则：非零 EV 必须恰好有一个步骤负责它
         let ev = snapshot.param_ev();
         if ev != 0.0 && !config.steps.iter().any(|s| s.touches_exposure()) {
@@ -1081,6 +1159,15 @@ impl RenderPlan {
         self.config
             .neighborhood
             .is_some_and(|ops| ops.denoise != 0.0 || ops.sharpen != 0.0)
+    }
+
+    /// 本计划消费的已绑定样点表及解释版本；无外部步骤时为 `None`。
+    #[must_use]
+    pub fn external_sample(&self) -> Option<(&SampleTable, u32)> {
+        self.config
+            .external()
+            .first()
+            .map(|(_, table, interpretation)| (table.as_ref(), *interpretation))
     }
 
     /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。
@@ -1309,6 +1396,7 @@ mod tests {
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
+            external_refs: Vec::new(),
             versions: v,
             revision: 7,
             synthetic_probe: None,

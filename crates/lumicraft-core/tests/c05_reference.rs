@@ -55,6 +55,7 @@ fn snapshot(params: &Value) -> ImagingSnapshot {
         framing: lumicraft_core::Framing::NEUTRAL,
         curves: lumicraft_core::Curves::default(),
         color_mix: lumicraft_core::ColorMix::default(),
+        external_refs: Vec::new(),
         versions: ImageVersions {
             engine: "0.4.0".into(),
             source_interpretation: "1".into(),

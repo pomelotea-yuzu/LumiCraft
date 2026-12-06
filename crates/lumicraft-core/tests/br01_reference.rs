@@ -91,6 +91,7 @@ fn fixture() -> ImagingSnapshot {
         framing: Framing::NEUTRAL,
         curves,
         color_mix,
+        external_refs: Vec::new(),
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),

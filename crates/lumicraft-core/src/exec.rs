@@ -11,6 +11,7 @@
 
 use crate::curve::CurveOps;
 use crate::document::{CropRect, Framing};
+use crate::external::SampleTable;
 use crate::geometry::{Extent, FrameGeometry, Point};
 use crate::grid::PixelRegion;
 use crate::local::{LocalOps, LocalRegion};
@@ -91,6 +92,8 @@ struct SampleStage<'a> {
     point: Option<PointOps>,
     curves: Option<&'a CurveOps>,
     mix: Option<&'a ColorMixOps>,
+    /// 已绑定的规范样点表与解释版本；没有外部步骤时为 `None`。
+    external: Option<(&'a SampleTable, u32)>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -100,6 +103,7 @@ impl<'a> SampleStage<'a> {
         point: None,
         curves: None,
         mix: None,
+        external: None,
         #[cfg(test)]
         probe: None,
     };
@@ -109,22 +113,30 @@ impl<'a> SampleStage<'a> {
             point: PointOps::of(config),
             curves: config.curves_ref(),
             mix: config.mix_ref(),
+            external: config
+                .external()
+                .first()
+                .map(|(_, table, interpretation)| (table.as_ref(), *interpretation)),
             #[cfg(test)]
             probe: config.probe(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.point.is_none() && self.curves.is_none() && self.mix.is_none() && {
-            #[cfg(test)]
-            {
-                self.probe.is_none()
+        self.point.is_none()
+            && self.curves.is_none()
+            && self.mix.is_none()
+            && self.external.is_none()
+            && {
+                #[cfg(test)]
+                {
+                    self.probe.is_none()
+                }
+                #[cfg(not(test))]
+                {
+                    true
+                }
             }
-            #[cfg(not(test))]
-            {
-                true
-            }
-        }
     }
 
     /// 质感之前：点和白平衡/光调/浓淡。
@@ -145,6 +157,13 @@ impl<'a> SampleStage<'a> {
             rgb[0] *= 1.0 + gain;
             rgb[2] *= 1.0 - 0.5 * gain;
         }
+        if let Some((table, interpretation)) = self.external {
+            // 解释版本决定读哪一行；同一张表换解释必须改观感与成像身份。
+            let row = interpretation.saturating_sub(1).min(table.height - 1);
+            let column = table.column_for_luma(luma(rgb));
+            rgb[0] *= 1.0 + table.sample(column, row, 0);
+            rgb[2] *= 1.0 + table.sample(column, row, 1);
+        }
         if let Some(mix) = self.mix {
             mix.apply(rgb);
         }
@@ -152,7 +171,7 @@ impl<'a> SampleStage<'a> {
 
     /// 同一件事的 RGBA 版本：alpha 原样带回，色彩算子都只碰前三个分量。
     fn apply_color_rgba(&self, px: &mut [f32; SAMPLES_PER_PIXEL]) {
-        if self.curves.is_none() && self.mix.is_none() {
+        if self.curves.is_none() && self.mix.is_none() && self.external.is_none() {
             #[cfg(test)]
             if self.probe.is_none() {
                 return;
@@ -508,6 +527,7 @@ fn execute_composed_with_gain(
             point,
             curves: None,
             mix: None,
+            external: None,
             #[cfg(test)]
             probe: None,
         },
@@ -2254,6 +2274,7 @@ mod tests {
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
+            external_refs: Vec::new(),
             versions: ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),
@@ -2498,6 +2519,7 @@ mod tests {
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
+            external_refs: Vec::new(),
             versions: ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),

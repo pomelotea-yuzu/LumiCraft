@@ -4,11 +4,11 @@
 
 ## 活动提案
 
-- [BR02 · 精确绑定外部资源并冻结出片输入](2026-12-06-bind-and-freeze-external-inputs/proposal.md)（独立复审通过，2026-12-06）：承接 BR01 与 C11，用自研合成输入验证共享绑定、导出冻结、同票重试和 V1 兼容；为 C13 留接缝，产品实施待授权。
-
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 ## 已归档与替代记录
+
+- [bind-and-freeze-external-inputs](archive/2026-12-06-bind-and-freeze-external-inputs/HANDOFF.md)（已归档，2026-12-06）：BR02 精确绑定外部资源并冻结出片输入。以自研合成样点表验证规范内容／解释／表示分离、限量读取与租约、预览失效交错、C11 接纳冻结、同票在办／终态重试和无引用 V1 兼容；BR02-01～05 全部 `pass`，门禁全绿。真实格式、导入与 GUI 留给 C13。增量规范并入 [external-imaging-inputs](../specs/external-imaging-inputs/spec.md)。
 
 - [preserve-v1-imaging-plan](archive/2026-12-06-preserve-v1-imaging-plan/HANDOFF.md)（已归档，2026-12-06）：BR01 保护 V1 编辑与共享成像计划。目标无关的 `ImagingConfig` 成为执行侧唯一来源，三层身份与 V1 语义不变；组合夹具旧编排参考逐样本零差，普通图与真 RAW 跨构建 PNG 独立读回 RGB 最大差 0。C12 原 DMG 因 Q-006 不能直接出片，已单独修复并用 BR01 前等配置 Release 重建作对照，不冒认原包。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)。
 
