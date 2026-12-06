@@ -24,6 +24,16 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{append_line, sanitize_name};
 
+/// C12 观测默认关闭；只有显式设置这个开关才写逐帧／逐批时间行。
+/// 开关不改变成像、写档或调度，只补自动化需要的同钟标记。
+fn c12_trace_enabled() -> bool {
+    std::env::var("LUMICRAFT_C12_TRACE").as_deref() == Ok("1")
+}
+
+fn elapsed_us(origin: &Instant) -> u64 {
+    origin.elapsed().as_micros() as u64
+}
+
 #[derive(Debug)]
 pub struct ProdState {
     pub service: Arc<EditorService>,
@@ -31,7 +41,12 @@ pub struct ProdState {
     pub export_dir: PathBuf,
     /// 应用数据目录：由 `setup` 注入（Tauri 的 `app_data_dir`），首次开图时接存档。
     data_dir: Mutex<Option<PathBuf>>,
+    /// 接库失败的稳定码。未接库时编辑仍可做，但必须显式呈现"未持久化"，
+    /// 不静默另起一份库冒充接回。
+    archive_error: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
+    /// C12 同钟探针的零点：Rust 侧所有时间都从这里起算，不跨钟相减。
+    clock_origin: Arc<Instant>,
 }
 
 impl ProdState {
@@ -42,8 +57,19 @@ impl ProdState {
             log_dir,
             export_dir,
             data_dir: Mutex::new(None),
+            archive_error: Mutex::new(None),
             last_error: Mutex::new(None),
+            clock_origin: Arc::new(Instant::now()),
         }
+    }
+
+    fn process_us(&self) -> u64 {
+        elapsed_us(&self.clock_origin)
+    }
+
+    /// 接库结果：未接库时给 UI 一个可显示的稳定码，不用"detached"掩盖失败。
+    pub fn archive_attach_error(&self) -> Option<String> {
+        self.archive_error.lock().ok().and_then(|e| e.clone())
     }
 
     /// `setup` 阶段注入应用数据目录。
@@ -60,9 +86,16 @@ impl ProdState {
             return;
         }
         let Some(dir) = self.data_dir.lock().ok().and_then(|d| d.clone()) else {
+            if let Ok(mut slot) = self.archive_error.lock() {
+                *slot = Some("archive.data_dir_unavailable".to_string());
+            }
             return;
         };
-        let _ = self.service.attach_archive(&dir.join("workspace"));
+        if let Err(error) = self.service.attach_archive(&dir.join("workspace"))
+            && let Ok(mut slot) = self.archive_error.lock()
+        {
+            *slot = Some(error.stable_code());
+        }
         // 验收专用（与 `LUMICRAFT_AUTOTEST` 同套路）：让存档从第 2 版起写失败，
         // 真 GUI 才能确定性地走通「保存失败 → 离页被拦 → 重试／放弃」这条路径（W03）。
         if std::env::var("LUMICRAFT_VERIFY_FAULT").ok().as_deref() == Some("archive-write")
@@ -802,6 +835,20 @@ fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
 /// 开图回执的公共组装：单图与组图必须完全一致，只有 `workspace` 不同。
 fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
     let snapshot = state.service.committed();
+    let mut archive = note_json(&state.service.archive_note());
+    if !archive.is_object() {
+        archive = json!({"kind":"detached"});
+    }
+    if let Some(obj) = archive.as_object_mut() {
+        obj.insert(
+            "attached".to_string(),
+            json!(state.service.archive_attached()),
+        );
+        obj.insert(
+            "attachError".to_string(),
+            json!(state.archive_attach_error()),
+        );
+    }
     json!({
         "sourceId": state.service.open_info().map(|i| i.source_id).unwrap_or_default(),
         "identity": state.service.open_info().map(|i| i.identity).unwrap_or_default(),
@@ -815,7 +862,7 @@ fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
         "sourceKind": state.service.open_info().map_or("ordinary", |i| if i.source_kind == SourceKind::Raw { "raw" } else { "ordinary" }),
         "width": state.service.open_info().map_or(0, |i| i.effective_size.0),
         "height": state.service.open_info().map_or(0, |i| i.effective_size.1),
-        "archive": note_json(&state.service.archive_note()),
+        "archive": archive,
         "document": state.service.document().map(|d| document_json(&d)),
         "revision": state.service.revision(),
         "renderGeneration": state.service.render_generation(),
@@ -1397,6 +1444,7 @@ pub fn prod_viewport_publish(
 /// 6.2：返回 4 字节小端元数长度 + JSON + RGBA8；控制消息永不带像素。
 #[tauri::command]
 pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Response, String> {
+    let request_us = c12_trace_enabled().then(|| state.process_us());
     state
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
@@ -1516,11 +1564,37 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         render_us: started.elapsed().as_micros() as u64,
         composition,
     };
+    let encode_started = Instant::now();
     let mut packet = state
         .service
         .encode_frame(&meta, &pixels.rgba)
         .map_err(|e| state.fail(e))?;
+    let encode_us = encode_started.elapsed().as_micros() as u64;
     let bytes = std::mem::take(&mut packet.bytes);
+    if let Some(request_us) = request_us {
+        let _ = append_line(
+            &state.log_dir,
+            "c12-preview.jsonl",
+            &json!({
+                "event": "frame",
+                "clock": "rust_instant_since_state_init_us",
+                "requestUs": request_us,
+                "responseUs": state.process_us(),
+                "source": meta.source_id,
+                "seq": meta.seq,
+                "viewGeneration": meta.view_generation,
+                "editGeneration": meta.edit_generation,
+                "compositionId": meta.composition.composition_id,
+                "mode": req.mode,
+                "width": meta.width,
+                "height": meta.height,
+                "renderUs": meta.render_us,
+                "encodeUs": encode_us,
+                "frameBytes": bytes.len(),
+            })
+            .to_string(),
+        );
+    }
     // `packet` 的 IpcCopy 租约活到本函数返回之后；字节移交给 Tauri。
     Ok(Response::new(bytes))
 }
@@ -1672,6 +1746,9 @@ pub fn prod_export_begin(
     let wire = batch.wire();
     let service = Arc::clone(&state.service);
     let log_dir = state.log_dir.clone();
+    let clock_origin = Arc::clone(&state.clock_origin);
+    let trace = c12_trace_enabled();
+    let accepted_us = state.process_us();
     let _ = app.emit(
         "prod-export-batch",
         json!({ "batchId": id, "status": "accepted", "batch": wire }),
@@ -1699,6 +1776,39 @@ pub fn prod_export_begin(
                 })
                 .to_string(),
             );
+            if trace {
+                use lumicraft_service::batch_export::BatchItemState;
+                let (published, failed, not_run) = result.as_ref().map_or((0, 0, 0), |batch| {
+                    let mut counts = (0, 0, 0);
+                    for item in &batch.items {
+                        match item.state {
+                            BatchItemState::Published { .. } => counts.0 += 1,
+                            BatchItemState::Failed { .. } => counts.1 += 1,
+                            BatchItemState::NotRun
+                            | BatchItemState::Cancelled { .. }
+                            | BatchItemState::Skipped { .. } => counts.2 += 1,
+                            BatchItemState::Pending | BatchItemState::Running => {}
+                        }
+                    }
+                    counts
+                });
+                let _ = append_line(
+                    &log_dir,
+                    "c12-export.jsonl",
+                    &json!({
+                        "event": "batch",
+                        "clock": "rust_instant_since_state_init_us",
+                        "batchId": id,
+                        "acceptedUs": accepted_us,
+                        "terminalUs": elapsed_us(&clock_origin),
+                        "status": status,
+                        "published": published,
+                        "failed": failed,
+                        "notRun": not_run,
+                    })
+                    .to_string(),
+                );
+            }
             let _ = app.emit(
                 "prod-export-batch",
                 json!({ "batchId": id, "status": status, "detail": detail, "ms": ms }),
@@ -2003,6 +2113,8 @@ pub fn prod_edit_status(state: State<'_, ProdState>) -> serde_json::Value {
         "save": save_state_json(&state.service.save_state()),
         "history": {"undo": state.service.undo_depth(), "redo": state.service.redo_depth()},
         "archive": note_json(&state.service.archive_note()),
+        "archiveAttached": state.service.archive_attached(),
+        "archiveAttachError": state.archive_attach_error(),
         "dirty": state.service.has_unsaved_edits(),
         "renderGeneration": state.service.render_generation(),
         "editContext": state.service.edit_context(),
@@ -2029,6 +2141,7 @@ pub fn prod_boot_hint() -> serde_json::Value {
         // 自动化只注入路径；选图、清单、接纳与校验仍走与面板相同的 prod_workspace_open。
         "autoWorkspace": std::env::var("LUMICRAFT_AUTOWORKSPACE").unwrap_or_default(),
         "dev": std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1"),
+        "c12Trace": c12_trace_enabled(),
     })
 }
 
@@ -2234,6 +2347,9 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
         "stages": serde_json::to_value(summary).unwrap_or_default(),
         "memoryScope": lumicraft_service::MEMORY_BOUNDARY,
         "ipcClockScope": lumicraft_service::IPC_BOUNDARY,
+        "archiveAttached": state.service.archive_attached(),
+        "archiveAttachError": state.archive_attach_error(),
+        "c12Trace": c12_trace_enabled(),
         "lastError": state.last_error.lock().map_or(None, |e| e.clone()),
     });
     // 光把诊断回给前端，自动化与事后复核就只能靠截屏读字；同一份快照落一行，

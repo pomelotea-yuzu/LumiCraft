@@ -11,6 +11,8 @@
 //!   不写 APP1/EXIF、不写缩略图。
 
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -224,22 +226,38 @@ pub struct PngRowWriter<W: Write> {
     channels: usize,
     prev: Vec<u8>,
     written_rows: u32,
+    /// 底层写盘失败的独立标记：zlib 的 `write` 错误既可能来自压缩器，也可能来自
+    /// 我们自己的 sink。只在 sink 真的报错时把错误归到 `io.publish.*`，
+    /// 否则真实 ENOSPC 会被当成 `io.encode.*`，批导因而拿不到原票重试。
+    io_failed: Arc<AtomicBool>,
 }
 
 /// 压缩字节的落点：积满 `IDAT_CHUNK_BYTES` 就写一个 IDAT 块。
 struct IdatSink<W: Write> {
     inner: W,
     buffer: Vec<u8>,
+    io_failed: Arc<AtomicBool>,
 }
 
 impl<W: Write> IdatSink<W> {
+    fn write_chunk(&mut self, kind: [u8; 4], data: &[u8]) -> std::io::Result<()> {
+        let result = write_chunk_to(&mut self.inner, kind, data);
+        if result.is_err() {
+            self.io_failed.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
     fn finish(mut self) -> std::io::Result<W> {
         if !self.buffer.is_empty() {
             let chunk = std::mem::take(&mut self.buffer);
-            write_chunk_to(&mut self.inner, *b"IDAT", &chunk)?;
+            self.write_chunk(*b"IDAT", &chunk)?;
         }
-        write_chunk_to(&mut self.inner, *b"IEND", &[])?;
-        self.inner.flush()?;
+        self.write_chunk(*b"IEND", &[])?;
+        if let Err(error) = self.inner.flush() {
+            self.io_failed.store(true, Ordering::Relaxed);
+            return Err(error);
+        }
         Ok(self.inner)
     }
 }
@@ -249,7 +267,7 @@ impl<W: Write> Write for IdatSink<W> {
         self.buffer.extend_from_slice(data);
         while self.buffer.len() >= IDAT_CHUNK_BYTES {
             let chunk: Vec<u8> = self.buffer.drain(..IDAT_CHUNK_BYTES).collect();
-            write_chunk_to(&mut self.inner, *b"IDAT", &chunk)?;
+            self.write_chunk(*b"IDAT", &chunk)?;
         }
         Ok(data.len())
     }
@@ -280,9 +298,10 @@ impl<W: Write> PngRowWriter<W> {
             return Err(encode_failed("输出尺寸为 0"));
         }
         let channels = if opaque { 3 } else { 4 };
+        let io_failed = Arc::new(AtomicBool::new(false));
         writer
             .write_all(b"\x89PNG\r\n\x1a\n")
-            .map_err(|_| encode_failed("PNG 签名写入失败"))?;
+            .map_err(|e| sink_io_error(&e))?;
         let mut ihdr = Vec::with_capacity(13);
         ihdr.extend_from_slice(&width.to_be_bytes());
         ihdr.extend_from_slice(&height.to_be_bytes());
@@ -295,12 +314,12 @@ impl<W: Write> PngRowWriter<W> {
             (*b"gAMA", &45_454u32.to_be_bytes()[..]),
             (*b"cHRM", &srgb_chrm()[..]),
         ] {
-            write_chunk_to(&mut writer, kind, data)
-                .map_err(|_| encode_failed("PNG 头块写入失败"))?;
+            write_chunk_to(&mut writer, kind, data).map_err(|e| sink_io_error(&e))?;
         }
         let sink = IdatSink {
             inner: writer,
             buffer: Vec::with_capacity(IDAT_CHUNK_BYTES),
+            io_failed: Arc::clone(&io_failed),
         };
         let encoder = ZlibEncoder::new(sink, Compression::new(u32::from(PNG_ZLIB_LEVEL)));
         let row = usize::try_from(u64::from(width) * channels as u64)
@@ -312,6 +331,7 @@ impl<W: Write> PngRowWriter<W> {
             channels,
             prev: vec![0u8; row],
             written_rows: 0,
+            io_failed,
         })
     }
 
@@ -342,7 +362,13 @@ impl<W: Write> PngRowWriter<W> {
         encoder
             .write_all(&[filter])
             .and_then(|()| encoder.write_all(&filtered))
-            .map_err(|_| encode_failed("zlib 写入失败"))?;
+            .map_err(|e| {
+                if self.io_failed.load(Ordering::Relaxed) {
+                    sink_io_error(&e)
+                } else {
+                    encode_failed("zlib 写入失败")
+                }
+            })?;
         self.prev.copy_from_slice(row);
         self.written_rows += 1;
         Ok(())
@@ -361,11 +387,20 @@ impl<W: Write> PngRowWriter<W> {
             .encoder
             .take()
             .ok_or_else(|| encode_failed("编码器已收尾"))?;
-        let sink = encoder
-            .finish()
-            .map_err(|_| encode_failed("zlib 收尾失败"))?;
-        sink.finish().map_err(|_| encode_failed("PNG 收尾写入失败"))
+        let sink = encoder.finish().map_err(|e| {
+            if self.io_failed.load(Ordering::Relaxed) {
+                sink_io_error(&e)
+            } else {
+                encode_failed("zlib 收尾失败")
+            }
+        })?;
+        sink.finish().map_err(|e| sink_io_error(&e))
     }
+}
+
+/// 写手返回的错误来自 `Staged` 的 sink：按写盘失败分类，保留稳定码供批导原票重试。
+fn sink_io_error(error: &std::io::Error) -> IoError {
+    crate::publish::classify(error, IoErrorCode::DiskWriteFailed)
 }
 
 fn srgb_chrm() -> [u8; 32] {
@@ -681,6 +716,70 @@ mod tests {
             assert!(tags.iter().any(|t| t == b"cHRM"));
             assert_eq!(tags.last().map(Vec::as_slice), Some(&b"IEND"[..]));
         }
+    }
+
+    /// 直接把真实 `ENOSPC` 交给底层 writer：不预先归类成 `publish`，
+    /// 验证 `PngRowWriter` 自己能把写行／收尾失败翻译成可重试的稳定码。
+    #[derive(Debug)]
+    struct EnospcWriter {
+        writes: usize,
+        fail_on_write: Option<usize>,
+        fail_on_iend: bool,
+    }
+
+    impl Write for EnospcWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if self.fail_on_iend && buf.starts_with(b"IEND") {
+                return Err(std::io::Error::from_raw_os_error(28));
+            }
+            if self.fail_on_write == Some(self.writes) {
+                return Err(std::io::Error::from_raw_os_error(28));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn png_row_write_enospc_is_publish_not_encode() {
+        // 头块共 13 次 write（签名 1 + 四个块各 3）；第 14 次是首个 IDAT。
+        let mut sink = EnospcWriter {
+            writes: 0,
+            fail_on_write: Some(14),
+            fail_on_iend: false,
+        };
+        let mut png = PngRowWriter::new(&mut sink, 1024, 32, false).unwrap();
+        let mut row = vec![0u8; 1024 * 4];
+        let mut seed = 0x1234_5678u32;
+        let error = loop {
+            for byte in &mut row {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = (seed >> 24) as u8;
+            }
+            if let Err(error) = png.write_row(&row) {
+                break error;
+            }
+        };
+        assert_eq!(error.stable_code(), "io.publish.disk_write_failed");
+    }
+
+    #[test]
+    fn png_finish_enospc_is_publish_not_encode() {
+        let mut sink = EnospcWriter {
+            writes: 0,
+            fail_on_write: None,
+            fail_on_iend: true,
+        };
+        let mut png = PngRowWriter::new(&mut sink, 9, 5, false).unwrap();
+        for _ in 0..5 {
+            png.write_row(&[0u8; 36]).unwrap();
+        }
+        let error = png.finish().unwrap_err();
+        assert_eq!(error.stable_code(), "io.publish.disk_write_failed");
     }
 
     #[test]

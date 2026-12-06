@@ -917,6 +917,18 @@ mod tests {
     }
 
     #[test]
+    fn real_writer_enospc_classification_is_retryable() {
+        use lumicraft_io::{IoError, IoErrorCode, Stage};
+
+        // C12-R04：Full PNG 写行／收尾的底层 ENOSPC 必须落到这里，
+        // 不能因为流式编码器把它误标成 `io.encode.*` 而丢掉原票重试。
+        let disk = ServiceError::Io(IoError::new(Stage::Publish, IoErrorCode::DiskWriteFailed));
+        assert!(retryable(&disk));
+        let encode = ServiceError::Io(IoError::new(Stage::Encode, IoErrorCode::EncodeFailed));
+        assert!(!retryable(&encode));
+    }
+
+    #[test]
     fn names_avoid_other_natural_names_without_disk_probe() {
         let entries = vec![
             entry("1", "a.png"),

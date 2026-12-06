@@ -481,7 +481,7 @@ fn load_photos(fixture_dir: &Path, user_dir: &Path) -> HashMap<String, Arc<Photo
 }
 
 fn workspace_root() -> PathBuf {
-    // apps/desktop/src-tauri -> 仓库根
+    // apps/desktop/src-tauri -> 仓库根；只在显式开发入口使用。
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -489,53 +489,69 @@ fn workspace_root() -> PathBuf {
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
-pub fn run() {
+/// 原型夹具与取证入口只在显式开发开关下加载；正式包默认没有这个开关。
+pub fn dev_mode() -> bool {
+    std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1")
+}
+
+fn dev_photos() -> HashMap<String, Arc<Photo>> {
     let root = workspace_root();
     let fixture_dir = root.join("artifacts/tauri-editing-pipeline/fixtures");
     let log_dir = root.join("artifacts/tauri-editing-pipeline/logs");
-    let export_dir = root.join("artifacts/tauri-editing-pipeline/exports");
-    for dir in [&fixture_dir, &log_dir, &export_dir] {
+    for dir in [&fixture_dir, &log_dir] {
         let _ = std::fs::create_dir_all(dir);
     }
     let mut photos = load_photos(&fixture_dir, &root.join("datasets/proto-photos"));
     register_raw_samples(&root, &log_dir, &fixture_dir, &mut photos);
-    if photos.is_empty() {
-        eprintln!("no photos loaded; check artifacts fixtures dir");
-    }
-    let _ = append_line(
-        &log_dir,
-        "session.jsonl",
-        &serde_json::json!({
-            "event": "session-start",
-            "ts": now_stamp(),
-            "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
-            "photos": photos.keys().collect::<Vec<_>>(),
-            "exportConcurrency": EXPORT_CONCURRENCY,
-        })
-        .to_string(),
-    );
+    photos
+}
+
+pub fn run() {
+    let dev = dev_mode();
+    let photos = if dev { dev_photos() } else { HashMap::new() };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(production::ProdState::new(
-            log_dir.clone(),
-            export_dir.clone(),
-        ))
-        // C04：应用数据目录只在 setup 阶段拿得到；存档本身在首次开图时接入，
-        // 这样"第二个进程拒绝打开"能作为开图结果回给前端而不是启动期崩溃。
+        // C12：数据、日志与导出都在系统应用数据域。拿不到目录就启动失败，
+        // 不回退到编译期工作树，也不把原型夹具塞进正式会话。
         .setup(move |app| {
             use tauri::Manager;
-            let dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| workspace_root().join("artifacts/lumicraft-data"));
-            app.state::<production::ProdState>().set_data_dir(dir);
+            let data_dir = app.path().app_data_dir().map_err(|e| {
+                std::io::Error::other(format!("app data directory unavailable: {e}"))
+            })?;
+            let log_dir = data_dir.join("logs");
+            let export_dir = data_dir.join("exports");
+            for dir in [&log_dir, &export_dir] {
+                std::fs::create_dir_all(dir)?;
+            }
+            app.manage(production::ProdState::new(
+                log_dir.clone(),
+                export_dir.clone(),
+            ));
+            // C04：存档在首次开图时接入；第二个进程会在锁上被拒并显式呈现。
+            app.state::<production::ProdState>()
+                .set_data_dir(data_dir.clone());
+            let photo_ids: Vec<String> = photos.keys().cloned().collect();
+            app.manage(AppState {
+                photos: Mutex::new(photos),
+                log_dir: log_dir.clone(),
+                export_dir,
+            });
+            let _ = append_line(
+                &log_dir,
+                "session.jsonl",
+                &serde_json::json!({
+                    "event": "session-start",
+                    "ts": now_stamp(),
+                    "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+                    "devEntry": dev,
+                    "dataDirKind": "app_data_dir",
+                    "photos": photo_ids,
+                    "exportConcurrency": EXPORT_CONCURRENCY,
+                })
+                .to_string(),
+            );
             Ok(())
-        })
-        .manage(AppState {
-            photos: Mutex::new(photos),
-            log_dir,
-            export_dir,
         })
         .invoke_handler(tauri::generate_handler![
             list_photos,

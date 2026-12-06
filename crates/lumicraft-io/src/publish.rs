@@ -386,7 +386,7 @@ fn publish_error(code: IoErrorCode, note: &'static str) -> IoError {
     IoError::with_note(Stage::Publish, code, note)
 }
 
-fn classify(err: &std::io::Error, fallback: IoErrorCode) -> IoError {
+pub(crate) fn classify(err: &std::io::Error, fallback: IoErrorCode) -> IoError {
     match err.kind() {
         std::io::ErrorKind::NotFound => publish_error(IoErrorCode::NotFound, "目标目录不存在"),
         std::io::ErrorKind::PermissionDenied => {

@@ -2667,13 +2667,16 @@ async function adoptOpenInfo(info, path) {
     setBlank(false);
     showFileName(info.fileName ?? path);
     const note = info.archive?.kind ?? "detached";
-    const noteText = {
-      restored: `已接回第 ${info.archive.revision} 版编辑`,
-      fresh: "首次编辑这张照片",
-      "source-changed": "原片已变化：未按旧记录加载",
-      incompatible: `存档不可用：${info.archive.reason}`,
-      detached: "未接入存档",
-    }[note];
+    const attachError = info.archive?.attachError;
+    const noteText = attachError && note === "detached"
+      ? `存档不可用（${attachError}）：本次编辑不会写入`
+      : {
+          restored: `已接回第 ${info.archive.revision} 版编辑`,
+          fresh: "首次编辑这张照片",
+          "source-changed": "原片已变化：未按旧记录加载",
+          incompatible: `存档不可用：${info.archive.reason}`,
+          detached: "未接入存档",
+        }[note];
     status(state.sourceLabel);
     // 重开没有历史：撤销／重做必须先禁用，否则点了才报 service.history.empty
     syncHistory({ undo: 0, redo: 0 });

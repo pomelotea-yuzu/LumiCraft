@@ -8,7 +8,8 @@
     "rawdev": "mkdir -p bin && swiftc scripts/rawdev.swift -o bin/rawdev",
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build:release": "tauri build --no-bundle"
+    "build:release": "tauri build --no-bundle",
+    "build:candidate": "bash scripts/build-candidate.sh"
   },
   "devDependencies": {
     "@tauri-apps/api": "^2",
