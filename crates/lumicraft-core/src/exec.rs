@@ -16,6 +16,7 @@ use crate::grid::PixelRegion;
 use crate::local::{LocalOps, LocalRegion};
 use crate::mix::ColorMixOps;
 use crate::neighborhood::{self, SourceStages};
+use crate::plan::ImagingConfig;
 use crate::plan::LightAdjustments;
 use crate::plan::{ContrastAdjustment, RenderPlan, RenderTarget};
 use crate::plan::{SaturationAdjustment, VibranceAdjustment};
@@ -33,12 +34,12 @@ struct PointOps {
 }
 
 impl PointOps {
-    fn from_plan(plan: &crate::plan::RenderPlan) -> Option<Self> {
-        let white_balance = plan.ordinary_white_balance_gains();
-        let light = plan.light_adjustments();
-        let contrast = plan.contrast_adjustment();
-        let vibrance = plan.vibrance_adjustment();
-        let saturation = plan.saturation_adjustment();
+    fn of(config: &ImagingConfig) -> Option<Self> {
+        let white_balance = config.white_balance();
+        let light = config.light();
+        let contrast = config.contrast();
+        let vibrance = config.vibrance();
+        let saturation = config.saturation();
         (white_balance.is_some()
             || light.is_some()
             || contrast.is_some()
@@ -90,6 +91,8 @@ struct SampleStage<'a> {
     point: Option<PointOps>,
     curves: Option<&'a CurveOps>,
     mix: Option<&'a ColorMixOps>,
+    #[cfg(test)]
+    probe: Option<f32>,
 }
 
 impl<'a> SampleStage<'a> {
@@ -97,18 +100,31 @@ impl<'a> SampleStage<'a> {
         point: None,
         curves: None,
         mix: None,
+        #[cfg(test)]
+        probe: None,
     };
 
-    fn from_plan(plan: &'a RenderPlan) -> Self {
+    fn of(config: &'a ImagingConfig) -> Self {
         Self {
-            point: PointOps::from_plan(plan),
-            curves: plan.curves_ops(),
-            mix: plan.mix_ops(),
+            point: PointOps::of(config),
+            curves: config.curves_ref(),
+            mix: config.mix_ref(),
+            #[cfg(test)]
+            probe: config.probe(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.point.is_none() && self.curves.is_none() && self.mix.is_none()
+        self.point.is_none() && self.curves.is_none() && self.mix.is_none() && {
+            #[cfg(test)]
+            {
+                self.probe.is_none()
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        }
     }
 
     /// 质感之前：点和白平衡/光调/浓淡。
@@ -118,19 +134,30 @@ impl<'a> SampleStage<'a> {
         }
     }
 
-    /// 质感之后、局部增益之前：曲线，然后颜色混合（任一可缺省）。
+    /// 质感之后、局部增益之前：曲线 → 测试专用色彩步骤 → 颜色混合（任一可缺省）。
     fn apply_color(&self, rgb: &mut [f32; 3]) {
         if let Some(curves) = self.curves {
             curves.apply(rgb);
+        }
+        #[cfg(test)]
+        if let Some(gain) = self.probe {
+            // 非中性且与曲线／混合不可交换：只碰 R/B，alpha 不动。
+            rgb[0] *= 1.0 + gain;
+            rgb[2] *= 1.0 - 0.5 * gain;
         }
         if let Some(mix) = self.mix {
             mix.apply(rgb);
         }
     }
 
-    /// 同一件事的 RGBA 版本：alpha 原样带回，两个算子都只碰前三个分量。
+    /// 同一件事的 RGBA 版本：alpha 原样带回，色彩算子都只碰前三个分量。
     fn apply_color_rgba(&self, px: &mut [f32; SAMPLES_PER_PIXEL]) {
         if self.curves.is_none() && self.mix.is_none() {
+            #[cfg(test)]
+            if self.probe.is_none() {
+                return;
+            }
+            #[cfg(not(test))]
             return;
         }
         let mut rgb = [px[0], px[1], px[2]];
@@ -175,14 +202,18 @@ impl Composition {
         Self::default()
     }
 
-    /// 从已编译计划取配方（身份的同一份来源）。
+    /// 从已编译配置取配方（身份的同一份来源）。
     #[must_use]
     pub fn of(plan: &RenderPlan) -> Self {
+        Self::of_config(plan.config())
+    }
+
+    pub(crate) fn of_config(config: &ImagingConfig) -> Self {
         Self {
-            framing: plan.snapshot.framing,
-            crop: plan.snapshot.crop,
-            local_regions: plan.snapshot.local_regions.clone(),
-            repair_spots: plan.snapshot.repair_spots.clone(),
+            framing: config.framing(),
+            crop: config.crop(),
+            local_regions: config.local_regions().to_vec(),
+            repair_spots: config.repair_spots().to_vec(),
         }
     }
 
@@ -356,7 +387,7 @@ pub fn execute_plan_with_stages(
         &Composition::of(plan),
         &plan.target,
         max_pixels,
-        SampleStage::from_plan(plan),
+        SampleStage::of(plan.config()),
         stages,
     )
 }
@@ -396,7 +427,7 @@ pub fn execute_full_band_with_stages(
 ) -> Result<WorkingImage, ExecError> {
     execute_full_band_with(
         plan,
-        SampleStage::from_plan(plan),
+        SampleStage::of(plan.config()),
         input,
         first_row,
         rows,
@@ -477,6 +508,8 @@ fn execute_composed_with_gain(
             point,
             curves: None,
             mix: None,
+            #[cfg(test)]
+            probe: None,
         },
         None,
     )
@@ -2228,6 +2261,7 @@ mod tests {
                 codec_policy: "2".into(),
             },
             revision: 1,
+            synthetic_probe: None,
         }
     }
 
@@ -2471,6 +2505,7 @@ mod tests {
                 codec_policy: "2".into(),
             },
             revision: 1,
+            synthetic_probe: None,
         }
     }
 
@@ -3347,5 +3382,141 @@ mod tests {
             execute_plan(&plan, &src, 4),
             Err(ExecError::OverBudget { .. })
         ));
+    }
+
+    const PROBE_GAIN: f32 = 0.25;
+
+    fn apply_probe(image: &WorkingImage) -> WorkingImage {
+        let mut out = image.clone();
+        for y in 0..out.height() {
+            for x in 0..out.width() {
+                let mut px = out.pixel(x, y).unwrap();
+                px[0] *= 1.0 + PROBE_GAIN;
+                px[2] *= 1.0 - 0.5 * PROBE_GAIN;
+                out.set_pixel(x, y, px);
+            }
+        }
+        out
+    }
+
+    fn all_pixels(image: &WorkingImage) -> Vec<[f32; 4]> {
+        (0..image.height())
+            .flat_map(|y| (0..image.width()).map(move |x| px(image, x, y)))
+            .collect()
+    }
+
+    #[test]
+    fn synthetic_probe_travels_the_shared_seam_into_every_target() {
+        let mut snapshot = detail_snapshot(&[("detail.clarity", 0.2)]);
+        snapshot.curves = rgb_curves(&[(0, 0), (2048, 2600), (4096, 4096)]);
+        snapshot.color_mix = blue_mix(-10, 20, 10);
+        let mut without_mix = snapshot.clone();
+        without_mix.color_mix = ColorMix::default();
+        let input = asymmetric(8, 6);
+
+        let plain = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let probed =
+            RenderPlan::compile_with_probe(&snapshot, RenderTarget::Full, PROBE_GAIN).unwrap();
+        assert_eq!(plain.imaging_id, probed.imaging_id);
+        assert_eq!(plain.plan_id, probed.plan_id, "测试步骤不改身份");
+        let stages = probed.stages();
+        let curves_at = stages.iter().position(|s| *s == "working.curves").unwrap();
+        let probe_at = stages
+            .iter()
+            .position(|s| *s == "test.synthetic_probe")
+            .unwrap();
+        let mix_at = stages
+            .iter()
+            .position(|s| *s == "working.color_mix")
+            .unwrap();
+        assert!(
+            curves_at < probe_at && probe_at < mix_at,
+            "生成步骤必须夹在曲线与混色之间"
+        );
+
+        // 独立期望：只跑到曲线 → 探针 → 混色；不调用 BR01 的阶段分派。
+        let mix = crate::ColorMixOps::from_mix(&snapshot.color_mix).unwrap();
+        let expected_for = |target: RenderTarget, input: &WorkingImage| {
+            let base = RenderPlan::compile(&without_mix, target).unwrap();
+            let rendered = execute_plan(&base, input, u64::MAX).unwrap();
+            let probed = apply_probe(&rendered);
+            let mut out = probed;
+            for y in 0..out.height() {
+                for x in 0..out.width() {
+                    let mut px = out.pixel(x, y).unwrap();
+                    let mut rgb = [px[0], px[1], px[2]];
+                    mix.apply(&mut rgb);
+                    px[..3].copy_from_slice(&rgb);
+                    out.set_pixel(x, y, px);
+                }
+            }
+            out
+        };
+
+        // Full 源块路径。
+        let expected_full = expected_for(RenderTarget::Full, &input);
+        let got_full = execute_plan(&probed, &input, u64::MAX).unwrap();
+        assert_eq!(
+            all_pixels(&got_full),
+            all_pixels(&expected_full),
+            "Full 源块路径"
+        );
+
+        // 缩小 Fit、非零偏移 Region 与多行 Full 拼接都走同一份编译配置。
+        // 均匀图让「逐源样本施加色彩步骤」与「平均后再施加」同值，便于独立算期望。
+        let flat = solid(8, 6, [0.4, 0.5, 0.6, 1.0]);
+        let fit_target = RenderTarget::Fit {
+            width: 4,
+            height: 3,
+        };
+        let fit = RenderPlan::compile_with_probe(&snapshot, fit_target, PROBE_GAIN).unwrap();
+        assert_eq!(
+            all_pixels(&execute_plan(&fit, &flat, u64::MAX).unwrap()),
+            all_pixels(&expected_for(fit_target, &flat)),
+            "缩小 Fit"
+        );
+
+        let region = RenderTarget::Region(PixelRegion {
+            x: 2,
+            y: 1,
+            width: 3,
+            height: 2,
+        });
+        let probed_region = RenderPlan::compile_with_probe(&snapshot, region, PROBE_GAIN).unwrap();
+        assert_eq!(
+            all_pixels(&execute_plan(&probed_region, &input, u64::MAX).unwrap()),
+            all_pixels(&expected_for(region, &input)),
+            "非零偏移 Region"
+        );
+
+        let mut bands = Vec::new();
+        for (first, rows) in [(0, 2), (2, 4)] {
+            bands.extend_from_slice(&all_pixels(
+                &execute_full_band(&probed, &input, first, rows).unwrap(),
+            ));
+        }
+        assert_eq!(bands, all_pixels(&got_full), "两带 Full 与整幅一致");
+
+        // 错序（先探针再曲线／混色）必须可见，说明步骤不是可交换的装饰。
+        let curves = crate::CurveOps::from_curves(&snapshot.curves).unwrap();
+        let mut wrong = px(&input, 0, 0);
+        let mut rgb = [wrong[0], wrong[1], wrong[2]];
+        rgb[0] *= 1.0 + PROBE_GAIN;
+        rgb[2] *= 1.0 - 0.5 * PROBE_GAIN;
+        curves.apply(&mut rgb);
+        mix.apply(&mut rgb);
+        wrong[..3].copy_from_slice(&rgb);
+        assert_ne!(px(&got_full, 0, 0), wrong, "错序不能通过");
+    }
+
+    #[test]
+    fn synthetic_probe_survives_the_neutral_fast_path() {
+        let snapshot = detail_snapshot(&[]);
+        let input = solid(4, 3, [0.4, 0.5, 0.6, 1.0]);
+        let probed =
+            RenderPlan::compile_with_probe(&snapshot, RenderTarget::Full, PROBE_GAIN).unwrap();
+        let out = execute_plan(&probed, &input, u64::MAX).unwrap();
+        let want = apply_probe(&input);
+        assert_eq!(px(&out, 1, 1), px(&want, 1, 1));
     }
 }

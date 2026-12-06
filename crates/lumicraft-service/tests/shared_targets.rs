@@ -298,9 +298,30 @@ fn dpr_is_diagnostic_and_does_not_change_target_pixels() {
         height: 12,
     };
     let high = capture(&service, 1, viewport(2000), RenderTarget::Region(region));
+    let snapshot = service.committed().unwrap();
+    let plan_before = RenderPlan::compile(&snapshot, RenderTarget::Region(region)).unwrap();
+    let revision_before = service.revision().unwrap();
     service.bump_view_generation();
     let low = capture(&service, 2, viewport(1000), RenderTarget::Region(region));
     assert_eq!(high, low, "DPR 只是诊断，物理目标相同则像素相同");
+    let plan_after =
+        RenderPlan::compile(&service.committed().unwrap(), RenderTarget::Region(region)).unwrap();
+    assert_eq!(
+        plan_before.plan_id, plan_after.plan_id,
+        "同目标诊断变化不改计划身份"
+    );
+    assert_ne!(
+        plan_before.plan_id,
+        RenderPlan::compile(&snapshot, RenderTarget::Full)
+            .unwrap()
+            .plan_id,
+        "换目标只换 plan_id"
+    );
+    assert_eq!(
+        revision_before,
+        service.revision().unwrap(),
+        "视口不推进修订"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -4,11 +4,11 @@
 
 ## 活动提案
 
-- [BR01 · 保护 V1 编辑与共享成像计划](2026-12-06-preserve-v1-imaging-plan/proposal.md)（提案复审放行，待实施授权）：固定旧档与成片对照，依照现有入口分开成像编译与目标执行，为后续扩展保留共享接缝。
-
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 ## 已归档与替代记录
+
+- [preserve-v1-imaging-plan](archive/2026-12-06-preserve-v1-imaging-plan/HANDOFF.md)（已归档，2026-12-06）：BR01 保护 V1 编辑与共享成像计划。目标无关的 `ImagingConfig` 成为执行侧唯一来源，三层身份与 V1 语义不变；组合夹具旧编排参考逐样本零差，普通图与真 RAW 跨构建 PNG 独立读回 RGB 最大差 0。C12 原 DMG 因 Q-006 不能直接出片，已单独修复并用 BR01 前等配置 Release 重建作对照，不冒认原包。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)。
 
 - [qualify-macos-launch](archive/2026-12-06-qualify-macos-launch/HANDOFF.md)（已归档，2026-12-06，用户决定未通过即归档）：M3 · C12 内部 macOS 发布候选。正式页改系统数据域、候选 `.dmg` 与构建身份、同钟观测接缝、PNG 写盘分类修复已交付；候选包与 Release 二进制 AX 冒烟各 8/8。干净离线首装、RAW 闭环、C12-02～05 真机量测与 L02 为 `blocked/untested`，**不冻结支持边界、不发布、不因归档改判**。增量规范并入 [macos-launch-candidate](../specs/macos-launch-candidate/spec.md)。
 

@@ -34,6 +34,7 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 - `openspec/changes/archive/2026-12-05-deliver-folder-workspace/HANDOFF.md` —— C09 已归档交接：临时组清单与正式解码接纳、activation_id 贯穿手势/导出/预览、`selectedPhotoIds()` 与单张导出边界、有界缩略图与 RAW 占位；真 GUI 13/14，未测项见 verification.md。
 - `openspec/changes/archive/2026-12-05-deliver-selective-sync-and-presets/HANDOFF.md` —— C10 已归档交接：按项补丁契约、本机预设 v2、组图同步接纳门与占用、非活动图精确修订落档、试用意图号与令牌消费；桌面共用项选择器与「我的预设」入口。证据与未测项（预设 GUI 已人工实机走通、写屏障并发仍待测）见该目录 `implementation/verification.md`，规范并入 `openspec/specs/sync-and-presets/spec.md`。
 - `openspec/changes/archive/2026-12-05-fix-local-preview-lag/HANDOFF.md` —— FIX02 已归档交接：指针反馈与照片预览解耦，覆盖反馈 p95 228/286 ms → 1/1 ms、确认 ≤266 ms。两个易踩坑：WKWebView 的 rAF 跟着慢合成帧走（改用微任务）、CGEvent 时标不是 WebView 收到输入的时刻。规范并入 `openspec/specs/local-adjustments/spec.md`；Q-001 关闭。
+- `openspec/changes/archive/2026-12-06-preserve-v1-imaging-plan/HANDOFF.md` —— BR01 已归档交接：`ImagingConfig` 成为目标无关编译与执行分派的唯一来源，三层身份／V1 顺序不变；组合夹具旧编排参考逐样本零差，普通图与真 RAW 跨构建 PNG 读回 RGB 最大差 0。C12 原 DMG 因 Q-006 不能直接出片，用户授权另案修复后用 BR01 前等配置 Release 重建作对照，不冒认原包；规范并入 `openspec/specs/macos-image-pipeline/spec.md`。
 - `openspec/changes/archive/2026-12-06-qualify-macos-launch/HANDOFF.md` —— C12 已归档交接（**用户决定未通过即归档**）：正式页改系统数据域、arm64 `.dmg` 候选与构建身份、默认关闭的同钟观测接缝、Full PNG 写盘 ENOSPC 分类修复；候选包与 Release 二进制 AX 冒烟各 8/8。干净离线首装、RAW 闭环、C12-02～05 真机量测与 L02 为 `blocked/untested`，不冻结支持边界、未发布；规范并入 `openspec/specs/macos-launch-candidate/spec.md`。
 
 ## 红线

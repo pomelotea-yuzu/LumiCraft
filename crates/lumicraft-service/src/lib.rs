@@ -1957,10 +1957,10 @@ impl EditorService {
     /// 有构图角时一律按 RGBA 写出：旧的源网格轴对齐扫描不能证明 G 的区域完全不透明
     /// （细转的角落可能落在源四边形之外），零旋转才保留扫描与 RGB 快路（设计 §D4）。
     fn frame_is_opaque(plan: &RenderPlan, working: &lumicraft_core::WorkingImage) -> bool {
-        if !plan.snapshot.framing.is_neutral() {
+        if !plan.framing().is_neutral() {
             return false;
         }
-        let (x0, y0, width, height) = match plan.snapshot.crop {
+        let (x0, y0, width, height) = match plan.crop() {
             Some(crop) => (crop.x, crop.y, crop.width, crop.height),
             None => (0, 0, working.width(), working.height()),
         };
@@ -2167,8 +2167,7 @@ impl EditorService {
         if !plan.c08_active() {
             return Ok(None);
         }
-        let bytes =
-            source_stage_scratch_bytes(stages.ops, plan.snapshot.repair_spots.len(), target_temp)?;
+        let bytes = source_stage_scratch_bytes(stages.ops, plan.repair_spots().len(), target_temp)?;
         Ok(Some(self.budget.try_acquire(BudgetKind::Work, bytes)?))
     }
 
@@ -2178,10 +2177,10 @@ impl EditorService {
         bytes: &VerifiedBytes,
         plan: &RenderPlan,
     ) -> Result<Arc<CachedImage>, ServiceError> {
-        let snapshot = &plan.snapshot;
         // 缓存的是**显影工作图**，按键只含实际影响它的上游项：改裁剪或改局部渐变
         // 都不该重跑 RAW 显影，而带局部效果的像素也绝不能被这个缓存复用出去。
-        let key = snapshot.develop_key();
+        // 键与实际显影参数都从同一份编译配置取，避免诊断再解释一次快照。
+        let key = plan.develop_key();
         let ctx = TraceContext::source(session_label(source));
         if let Some(hit) = lock(&self.cache)?.get(&key) {
             self.trace.emit("cache", ctx, 0, "hit");

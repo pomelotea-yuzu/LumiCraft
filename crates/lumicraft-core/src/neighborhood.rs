@@ -295,8 +295,16 @@ impl<'a> SourceStages<'a> {
     /// 按计划与工作图建一份源阶段配置（预览、整幅导出用这一份）。
     #[must_use]
     pub fn of(plan: &crate::plan::RenderPlan, input: &'a WorkingImage) -> Option<SourceStages<'a>> {
-        let ops = plan.neighborhood_ops().unwrap_or_default();
-        let spots = plan.snapshot.repair_spots.as_slice();
+        Self::of_config(plan.config(), input)
+    }
+
+    /// 从编译配置取源阶段：预览与导出只认同一份带值算子与修补点。
+    pub(crate) fn of_config(
+        config: &crate::plan::ImagingConfig,
+        input: &'a WorkingImage,
+    ) -> Option<SourceStages<'a>> {
+        let ops = config.neighborhood().unwrap_or_default();
+        let spots = config.repair_spots();
         if ops.is_identity() && spots.is_empty() {
             return None;
         }

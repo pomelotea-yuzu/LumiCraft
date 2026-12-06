@@ -143,6 +143,10 @@ pub struct ImagingSnapshot {
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
     pub revision: u64,
+    /// 仅测试可构造的合成色彩步骤：用于证明扩展阶段真的经过共享编译与目标分派。
+    /// 不进任何身份、不进存档，也不向产品暴露入口。
+    #[cfg(test)]
+    pub(crate) synthetic_probe: Option<f32>,
 }
 
 /// 交付目标。尺寸都是**物理像素**，DPR 在调用方折算完就丢掉，不留进计划。
@@ -257,6 +261,9 @@ pub enum PlanStep {
     Framing,
     /// 裁剪成片网格。出现在局部调整之后、取样／输出之前（顺序语义见设计 §3）。
     Crop,
+    /// 测试专用：曲线之后、颜色混合之前的非中性色彩步骤。生产构建没有这个变体。
+    #[cfg(test)]
+    SyntheticProbe { gain: f32 },
 }
 
 impl PlanStep {
@@ -283,6 +290,8 @@ impl PlanStep {
             Self::ColorMix => "working.color_mix",
             Self::Framing => "compose.framing",
             Self::Crop => "compose.crop",
+            #[cfg(test)]
+            Self::SyntheticProbe { .. } => "test.synthetic_probe",
         }
     }
 }
@@ -539,6 +548,10 @@ impl ImagingSnapshot {
         if !self.curves.is_neutral() {
             steps.push(PlanStep::Curves);
         }
+        #[cfg(test)]
+        if let Some(gain) = self.synthetic_probe {
+            steps.push(PlanStep::SyntheticProbe { gain });
+        }
         if !self.color_mix.is_neutral() {
             steps.push(PlanStep::ColorMix);
         }
@@ -764,6 +777,122 @@ pub fn ordinary_white_balance_gains(temperature: f32, tint: f32) -> [f32; 3] {
     ]
 }
 
+/// 编译期成像配置：阶段顺序、激活与带值输入的唯一来源。
+///
+/// 这里的每个字段都只从快照解释一次。执行侧（点算子、源块、色彩、局部、构图）以及
+/// 步骤诊断、成片几何、PNG 色型判断和 scratch 记账都读这一份，不回头重读快照。
+/// 目标只决定取样、区域、块／带和临时量，不重建阶段表。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImagingConfig {
+    pub(crate) steps: Vec<PlanStep>,
+    pub(crate) develop: DevelopInputs,
+    pub(crate) develop_key: String,
+    white_balance: Option<[f32; 3]>,
+    light: Option<LightAdjustments>,
+    contrast: Option<ContrastAdjustment>,
+    vibrance: Option<VibranceAdjustment>,
+    saturation: Option<SaturationAdjustment>,
+    neighborhood: Option<crate::neighborhood::NeighborhoodOps>,
+    curves: Option<crate::CurveOps>,
+    mix: Option<crate::ColorMixOps>,
+    framing: Framing,
+    crop: Option<CropRect>,
+    local_regions: Vec<LocalRegion>,
+    repair_spots: Vec<crate::repair::RepairSpot>,
+    #[cfg(test)]
+    probe: Option<f32>,
+}
+
+impl ImagingConfig {
+    /// 一次解释快照：既有 getter 的口径逐项收拢到这里，数值核不变。
+    fn of(snapshot: &ImagingSnapshot) -> Self {
+        let steps = snapshot.steps();
+        // 白平衡增益与步骤里的带值偏移同源：从编译出的步骤取，不再执行期回读快照。
+        let white_balance = steps.iter().find_map(|step| match step {
+            PlanStep::OrdinaryWhiteBalance {
+                temperature_offset,
+                tint_offset,
+            } => Some(ordinary_white_balance_gains(
+                *temperature_offset,
+                *tint_offset,
+            )),
+            _ => None,
+        });
+        Self {
+            steps,
+            develop: snapshot.develop_inputs(),
+            develop_key: snapshot.develop_key(),
+            white_balance,
+            light: snapshot.light_adjustments(),
+            contrast: snapshot.contrast_adjustment(),
+            vibrance: snapshot.vibrance_adjustment(),
+            saturation: snapshot.saturation_adjustment(),
+            neighborhood: snapshot.neighborhood_ops(),
+            curves: crate::CurveOps::from_curves(&snapshot.curves),
+            mix: crate::ColorMixOps::from_mix(&snapshot.color_mix),
+            framing: snapshot.framing,
+            crop: snapshot.crop,
+            local_regions: snapshot.local_regions.clone(),
+            repair_spots: snapshot.repair_spots.clone(),
+            #[cfg(test)]
+            probe: snapshot.synthetic_probe,
+        }
+    }
+
+    pub(crate) const fn white_balance(&self) -> Option<[f32; 3]> {
+        self.white_balance
+    }
+
+    pub(crate) const fn light(&self) -> Option<LightAdjustments> {
+        self.light
+    }
+
+    pub(crate) const fn contrast(&self) -> Option<ContrastAdjustment> {
+        self.contrast
+    }
+
+    pub(crate) const fn vibrance(&self) -> Option<VibranceAdjustment> {
+        self.vibrance
+    }
+
+    pub(crate) const fn saturation(&self) -> Option<SaturationAdjustment> {
+        self.saturation
+    }
+
+    pub(crate) const fn neighborhood(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
+        self.neighborhood
+    }
+
+    pub(crate) const fn framing(&self) -> Framing {
+        self.framing
+    }
+
+    pub(crate) const fn crop(&self) -> Option<CropRect> {
+        self.crop
+    }
+
+    pub(crate) fn local_regions(&self) -> &[LocalRegion] {
+        &self.local_regions
+    }
+
+    pub(crate) fn repair_spots(&self) -> &[crate::repair::RepairSpot] {
+        &self.repair_spots
+    }
+
+    pub(crate) const fn curves_ref(&self) -> Option<&crate::CurveOps> {
+        self.curves.as_ref()
+    }
+
+    pub(crate) const fn mix_ref(&self) -> Option<&crate::ColorMixOps> {
+        self.mix.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn probe(&self) -> Option<f32> {
+        self.probe
+    }
+}
+
 /// 一份可执行的计划：成像侧身份 + 目标。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderPlan {
@@ -775,10 +904,8 @@ pub struct RenderPlan {
     pub imaging_id: String,
     /// 目标相关。
     pub plan_id: String,
-    /// 曲线算子（由快照派生，全中性为 `None`）。编译一次，预览与导出共用。
-    curves_ops: Option<crate::CurveOps>,
-    /// 颜色混合算子（同上）。
-    mix_ops: Option<crate::ColorMixOps>,
+    /// 目标无关的一次解释结果；执行与诊断的唯一来源。
+    config: ImagingConfig,
 }
 
 impl RenderPlan {
@@ -793,10 +920,10 @@ impl RenderPlan {
     pub fn compile(snapshot: &ImagingSnapshot, target: RenderTarget) -> Result<Self, PlanError> {
         target.validate().map_err(PlanError::Target)?;
         snapshot.validate_params()?;
-        let steps = snapshot.steps();
+        let config = ImagingConfig::of(snapshot);
         // 与 3.5 共用规则：非零 EV 必须恰好有一个步骤负责它
         let ev = snapshot.param_ev();
-        if ev != 0.0 && !steps.iter().any(|s| s.touches_exposure()) {
+        if ev != 0.0 && !config.steps.iter().any(|s| s.touches_exposure()) {
             return Err(PlanError::ParameterNotApplicable("exposure.ev".to_string()));
         }
         let imaging_id = snapshot.imaging_id();
@@ -807,24 +934,41 @@ impl RenderPlan {
         Ok(Self {
             snapshot: snapshot.clone(),
             target,
-            steps,
+            steps: config.steps.clone(),
             imaging_id,
             plan_id,
-            curves_ops: crate::CurveOps::from_curves(&snapshot.curves),
-            mix_ops: crate::ColorMixOps::from_mix(&snapshot.color_mix),
+            config,
         })
+    }
+
+    /// 目标无关的编译配置；执行侧只允许从这里取值。
+    #[must_use]
+    pub(crate) const fn config(&self) -> &ImagingConfig {
+        &self.config
+    }
+
+    /// 仅测试：经正常编译入口注入合成色彩步骤，验证扩展接缝。
+    #[cfg(test)]
+    pub(crate) fn compile_with_probe(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        gain: f32,
+    ) -> Result<Self, PlanError> {
+        let mut snapshot = snapshot.clone();
+        snapshot.synthetic_probe = Some(gain);
+        Self::compile(&snapshot, target)
     }
 
     /// 计划携带的曲线算子。全中性时为 `None`，执行侧走旁路。
     #[must_use]
     pub const fn curves_ops(&self) -> Option<&crate::CurveOps> {
-        self.curves_ops.as_ref()
+        self.config.curves.as_ref()
     }
 
     /// 计划携带的颜色混合算子。全中性时为 `None`。
     #[must_use]
     pub const fn mix_ops(&self) -> Option<&crate::ColorMixOps> {
-        self.mix_ops.as_ref()
+        self.config.mix.as_ref()
     }
 
     /// 按源尺寸派生构图几何（预览、导出、PNG 颜色类型判断都走这一份）。
@@ -833,7 +977,11 @@ impl RenderPlan {
     ///
     /// 构图角越界，或裁框越出 G／有效源四边形。
     pub fn geometry(&self, source: Extent) -> Result<FrameGeometry, crate::DocumentError> {
-        self.snapshot.geometry(source)
+        if self.config.crop.is_some() {
+            FrameGeometry::new(source, self.config.framing, self.config.crop)
+        } else {
+            FrameGeometry::grid_of(source, self.config.framing)
+        }
     }
 
     /// 成片网格 O 的尺寸。构图角把宽高换掉时，这个值与源尺寸不同。
@@ -853,32 +1001,59 @@ impl RenderPlan {
 
     /// 显影阶段的上游带值输入：缓存、I/O 与步骤都从这里取值。
     #[must_use]
-    pub fn develop_inputs(&self) -> DevelopInputs {
-        self.snapshot.develop_inputs()
+    pub const fn develop_inputs(&self) -> DevelopInputs {
+        self.config.develop
+    }
+
+    /// 与 [`Self::develop_inputs`] 同源的显影缓存键。
+    #[must_use]
+    pub fn develop_key(&self) -> String {
+        self.config.develop_key.clone()
     }
 
     /// 计划里的五光调；全零时为 `None`。
     #[must_use]
-    pub fn light_adjustments(&self) -> Option<LightAdjustments> {
-        self.snapshot.light_adjustments()
+    pub const fn light_adjustments(&self) -> Option<LightAdjustments> {
+        self.config.light
     }
 
     /// 计划里的中灰反差；零时为 `None`。
     #[must_use]
-    pub fn contrast_adjustment(&self) -> Option<ContrastAdjustment> {
-        self.snapshot.contrast_adjustment()
+    pub const fn contrast_adjustment(&self) -> Option<ContrastAdjustment> {
+        self.config.contrast
     }
 
     /// 计划里的自然饱和度；零时为 `None`。
     #[must_use]
-    pub fn vibrance_adjustment(&self) -> Option<VibranceAdjustment> {
-        self.snapshot.vibrance_adjustment()
+    pub const fn vibrance_adjustment(&self) -> Option<VibranceAdjustment> {
+        self.config.vibrance
     }
 
     /// 计划里的统一饱和度；零时为 `None`。
     #[must_use]
-    pub fn saturation_adjustment(&self) -> Option<SaturationAdjustment> {
-        self.snapshot.saturation_adjustment()
+    pub const fn saturation_adjustment(&self) -> Option<SaturationAdjustment> {
+        self.config.saturation
+    }
+
+    /// 编译后的构图角、裁框、局部选区和修补点；执行侧只认这一份。
+    #[must_use]
+    pub const fn framing(&self) -> Framing {
+        self.config.framing
+    }
+
+    #[must_use]
+    pub const fn crop(&self) -> Option<CropRect> {
+        self.config.crop
+    }
+
+    #[must_use]
+    pub fn local_regions(&self) -> &[LocalRegion] {
+        &self.config.local_regions
+    }
+
+    #[must_use]
+    pub fn repair_spots(&self) -> &[crate::repair::RepairSpot] {
+        &self.config.repair_spots
     }
 
     /// 活跃邻域阶段的半径表（去雾 → 清晰度 → 纹理）；全默认时为空，不建邻域 scratch。
@@ -890,8 +1065,8 @@ impl RenderPlan {
 
     /// 三项质感的带值配置；全默认时为 `None`。
     #[must_use]
-    pub fn neighborhood_ops(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
-        self.snapshot.neighborhood_ops()
+    pub const fn neighborhood_ops(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
+        self.config.neighborhood
     }
 
     /// 是否有活跃的 C08 算子：修补点、降噪或锐化。
@@ -900,26 +1075,18 @@ impl RenderPlan {
     /// `Work` 租约（设计 D3）。
     #[must_use]
     pub fn c08_active(&self) -> bool {
-        if !self.snapshot.repair_spots.is_empty() {
+        if !self.config.repair_spots.is_empty() {
             return true;
         }
-        self.neighborhood_ops()
+        self.config
+            .neighborhood
             .is_some_and(|ops| ops.denoise != 0.0 || ops.sharpen != 0.0)
     }
 
     /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。
     #[must_use]
-    pub fn ordinary_white_balance_gains(&self) -> Option<[f32; 3]> {
-        self.steps.iter().find_map(|step| match step {
-            PlanStep::OrdinaryWhiteBalance {
-                temperature_offset,
-                tint_offset,
-            } => Some(ordinary_white_balance_gains(
-                *temperature_offset,
-                *tint_offset,
-            )),
-            _ => None,
-        })
+    pub const fn ordinary_white_balance_gains(&self) -> Option<[f32; 3]> {
+        self.config.white_balance
     }
 }
 
@@ -1144,6 +1311,7 @@ mod tests {
             color_mix: ColorMix::default(),
             versions: v,
             revision: 7,
+            synthetic_probe: None,
         }
     }
 
