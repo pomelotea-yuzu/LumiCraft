@@ -62,34 +62,12 @@ import {
   clearSelection,
 } from "./workspace_ui.js";
 import {
-  buildExportRequest,
-  canSubmitExport,
-  exportContextStale,
-  openExportContext,
-  scopeIds,
-  summarizeBatch,
-} from "./export_ui.js";
-import {
   createItemSelection,
-  nextIntent,
   orderedTargets,
   outcomeSummary,
-  usablePresets,
 } from "./c10_ui.js";
-import {
-  ALL_CATEGORY,
-  applyMessage,
-  ackMatches,
-  createThumbScheduler,
-  filterPresets,
-  needsBrowse,
-  presetCategories,
-  quickPresets,
-  selectionForTrial,
-  THUMB_MAX_EDGE,
-  THUMB_MAX_PAYLOAD,
-  usableCount,
-} from "./style_browser.js";
+import { createExportController } from "./export_controller.js";
+import { createStyleController } from "./style_controller.js";
 import {
   clampOutputRegion,
   composePatches,
@@ -158,9 +136,6 @@ const curveSlot = document.getElementById("curve-slot");
 const mixSlot = document.getElementById("mix-slot");
 const curveFold = document.getElementById("curve-fold");
 const mixFold = document.getElementById("mix-fold");
-const exportDialogEl = document.getElementById("export-dialog");
-const exportNoteEl = document.getElementById("export-note");
-const exportTaskEl = document.getElementById("export-task");
 const exportTaskText = document.getElementById("export-task-text");
 const themeBtn = document.getElementById("theme");
 const workspaceBarEl = document.getElementById("workspace-bar");
@@ -171,25 +146,12 @@ const selectedCountEl = document.getElementById("selected-count");
 const gridCountEl = document.getElementById("grid-count");
 const syncOpenBtn = document.getElementById("sync-open");
 const syncStopBtn = document.getElementById("sync-stop");
-const presetListEl = document.getElementById("preset-list");
 const presetNameEl = document.getElementById("c10-name");
-const presetTrialBar = document.getElementById("preset-trial-bar");
 const presetTrialName = document.getElementById("preset-trial-name");
 const c10DialogEl = document.getElementById("c10-dialog");
 const c10TitleEl = document.getElementById("c10-title");
 const c10NoteEl = document.getElementById("c10-note");
 const c10ItemsEl = document.getElementById("c10-items");
-const styleAdjustBtn = document.getElementById("panel-mode-adjust");
-const styleModeBtn = document.getElementById("panel-mode-style");
-const stylePaneEl = document.getElementById("panel-style");
-const adjustPaneEl = document.getElementById("panel-adjust");
-const styleEmptyEl = document.getElementById("style-empty");
-const styleBrowseBtn = document.getElementById("style-browse-open");
-const styleBrowserEl = document.getElementById("style-browser");
-const styleSearchEl = document.getElementById("style-search");
-const styleCategoriesEl = document.getElementById("style-categories");
-const styleGridEl = document.getElementById("style-grid");
-const styleTrialNameEl = document.getElementById("style-hint");
 
 // ---- 外观：亮／暗两套配色只换一组 CSS 变量；选择记在本机，不进编辑存档 ----
 const THEME_KEY = "lumicraft.theme";
@@ -317,26 +279,53 @@ const state = {
   exitIntent: "none",
   leaveResume: null,
   leavePoll: null,
-  // C10：按项选择、同步批次与试用控制。意图号前端分配，服务按水位拒绝迟到命令。
+  // C10：按项选择、同步批次留在页面；试用与风格的专属状态归 style_controller。
   c10Candidates: null,
   c10Selection: null,
   c10Confirm: null,
-  trialIntent: 0,
-  trialToken: 0,
-  trialPresetId: null,
-  trialKeys: [],
-  trialAllKeys: [],
-  trialPresetName: "",
-  trialReqId: 0,
-  trialPending: false,
-  // UI02：右栏模式、全览代次与选中身份；全览只借用当前工作区。
-  panelMode: "adjust",
-  presetEntries: [],
-  styleBrowse: { open: false, generation: 0, query: "", category: ALL_CATEGORY, selectedId: null, restore: null },
-  styleObserver: null,
   syncJobId: null,
   syncPoll: null,
 };
+
+// FIX04 D1：这两个只读投影是控制器访问页面上下文的唯一入口，不传可写 state。
+const readEditorContext = () => ({
+  sourceId: state.sourceId,
+  sourceDir: state.sourceDir,
+  activationId: state.activationId,
+  editContext: state.editContext,
+  revision: state.revision,
+  workspaceState: state.workspaceState,
+  sessionToken: state.sessionToken,
+});
+
+const exportController = createExportController({
+  document,
+  invoke,
+  listen,
+  readExportContext: readEditorContext,
+  status: (text) => status(text),
+  clearError: () => clearError(),
+  fail: (message) => fail(message),
+});
+
+const styleController = createStyleController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  openItemDialog: (options) => openItemDialog(options),
+  c10Candidates: () => c10Candidates(),
+  publishViewport: () => publishViewport(),
+  requestPreview: () => requestPreview(),
+  status: (text) => status(text),
+  clearError: () => clearError(),
+  fail: (message) => fail(message),
+  applyRevision: (out) => {
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+  },
+  refreshStatus: () => refreshStatus(),
+  refreshPanel: () => refreshPanel(),
+});
 
 function fail(message) {
   errorEl.textContent = String(message);
@@ -425,7 +414,7 @@ function framingOf(doc) {
     切换是新的编辑上下文：先作废在途手势与迟到回执，再让服务推进上下文（C07 D4）。 */
 async function setTool(tool) {
   if (state.tool === tool) return;
-  if (state.styleBrowse.open) await closeStyleBrowser();
+  if (styleController.isOpen) await styleController.closeStyleBrowser();
   await invalidateContext();
   state.tool = tool;
   exitLevelMode();
@@ -579,7 +568,7 @@ function regionPatch(region) {
 async function invalidateContext() {
   if (!state.sourceId) return;
   // UI02：上下文推进前先按原身份取消试用；无 token 也发更高意图的取消。
-  await notifyTrialInvalidated();
+  await styleController.notifyTrialInvalidated();
   state.localDrag = null;
   state.pendingPointer = null;
   await cancelGesture().catch(() => {});
@@ -2609,8 +2598,8 @@ async function openPath(path) {
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
     // 切图前按旧激活取消试用并退出全览，不把旧图视口／代次带到新图。
-    if (state.styleBrowse.open) await closeStyleBrowser({ silent: true });
-    clearTrialUi();
+    if (styleController.isOpen) await styleController.closeStyleBrowser({ silent: true });
+    styleController.clearTrialUi();
     state.sourceId = info.sourceId;
     state.sessionToken = String(info.activationId ?? 0);
     state.activationId = info.activationId ?? 0;
@@ -2633,7 +2622,7 @@ async function adoptOpenInfo(info, path) {
     patchQueue.discard();
     state.draft = null;
     state.taskId = null;
-    exportTaskState("");
+    exportController.clearTaskState();
     state.compare = false;
     state.serviceFrozen = false;
     state.historyOn = { undo: false, redo: false };
@@ -2941,159 +2930,8 @@ document.getElementById("open-folder").addEventListener("click", () => pickGroup
 document.getElementById("blank-open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
 
-// ---- C11 导出：一个入口、三种范围、同一面板；结果区可找回与重试 ----
-let pendingExport = null;
-let currentBatch = null;
+exportController.bindButtons();
 
-function exportTaskState(text) {
-  exportTaskText.textContent = text;
-  exportTaskEl.dataset.open = text ? "1" : "0";
-}
-
-function exportScope() {
-  return document.querySelector('input[name="export-scope"]:checked')?.value ?? "current";
-}
-
-function exportSize() {
-  return document.querySelector('input[name="export-size"]:checked')?.value ?? "original";
-}
-
-function formatScope(scope) {
-  return { current: "当前", selected: "所选", all: "整组" }[scope] ?? scope;
-}
-
-function openExportDialog() {
-  try {
-    if (!state.sessionToken) throw new Error("service.session.none");
-    const format = document.querySelector('input[name="export-format"]:checked')?.value ?? "png";
-    const captured = openExportContext(state);
-    const ids = scopeIds(captured, exportScope());
-    pendingExport = { ...captured, format };
-    const group = Boolean(captured.workspaceId);
-    for (const scope of ["current", "selected", "all"]) {
-      const el = document.getElementById(`export-scope-${scope}`);
-      if (el) el.disabled = !group && scope !== "current";
-    }
-    const count = scopeIds(captured, "selected").length;
-    const selectedEl = document.getElementById("export-scope-selected");
-    const selectedCountEl = document.getElementById("export-scope-selected-count");
-    if (selectedEl) selectedEl.disabled = count === 0;
-    if (selectedCountEl) selectedCountEl.textContent = `所选 ${count} 张`;
-    const allCountEl = document.getElementById("export-scope-all-count");
-    if (allCountEl) allCountEl.textContent = `整组 ${captured.entries.length} 张`;
-    exportNoteEl.textContent = `将导出${formatScope(exportScope())} ${ids.length} 张的第 ${state.revision} 版已确认编辑（不含未确认草稿）`;
-    exportDialogEl.hidden = false;
-    clearError();
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-}
-
-document.getElementById("export-open").addEventListener("click", openExportDialog);
-document.getElementById("export-cancel").addEventListener("click", () => {
-  exportDialogEl.hidden = true;
-  pendingExport = null;
-  status("已取消导出：未写任何文件");
-});
-for (const id of ["export-scope-current", "export-scope-selected", "export-scope-all", "export-format-png", "export-format-jpeg", "export-size-original", "export-size-fit2048"]) {
-  document.getElementById(id)?.addEventListener("change", () => {
-    if (pendingExport) openExportDialog();
-  });
-}
-
-async function refreshBatch(batchId) {
-  const batch = await invoke("prod_export_status", batchId == null ? {} : { batchId });
-  currentBatch = batch || null;
-  renderBatchResult(currentBatch);
-  return currentBatch;
-}
-
-function renderBatchResult(batch) {
-  const resultEl = document.getElementById("export-result");
-  if (!resultEl) return;
-  const summary = summarizeBatch(batch);
-  if (!batch || !summary.total) {
-    resultEl.hidden = true;
-    resultEl.textContent = "";
-    return;
-  }
-  resultEl.hidden = false;
-  const lines = [];
-  for (const item of batch.items ?? []) {
-    const label = item.photoId;
-    const reason = item.reason ? `（${item.reason}）` : "";
-    lines.push(`${label}：${item.status}${reason}`);
-  }
-  const textEl = document.getElementById("export-result-text") ?? resultEl;
-  textEl.textContent = `批次 #${batch.batchId}：成功 ${summary.published}/${summary.total}${summary.failed ? `，失败 ${summary.failed}` : ""}${batch.done ? "（已终态）" : ""}\n${lines.join("\n")}`;
-  const stopBtn = document.getElementById("export-batch-stop");
-  if (stopBtn) stopBtn.hidden = Boolean(batch.done);
-  const retryBtn = document.getElementById("export-batch-retry");
-  if (retryBtn) retryBtn.hidden = summary.failed === 0;
-}
-
-document.getElementById("export-start").addEventListener("click", async () => {
-  try {
-    const captured = pendingExport;
-    const scope = exportScope();
-    const chosen = await invoke("plugin:dialog|open", {
-      options: {
-        title: "选择导出文件夹",
-        directory: true,
-        multiple: false,
-        defaultPath: state.sourceDir || undefined,
-      },
-    });
-    exportDialogEl.hidden = true;
-    pendingExport = null;
-    if (!canSubmitExport(captured, state, chosen)) {
-      status("已取消导出或会话已变：未启动任务");
-      return;
-    }
-    const req = buildExportRequest(captured, scope, captured.format, exportSize(), chosen);
-    if (!req) {
-      fail("service.fault.export.empty");
-      return;
-    }
-    const batch = await invoke("prod_export_begin", { req });
-    currentBatch = batch;
-    renderBatchResult(batch);
-    exportTaskState(`正在导出批次 #${batch.batchId}…`);
-    status(`导出${formatScope(scope)} ${batch.items.length} 张 → ${chosen}`);
-    clearError();
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-});
-
-document.getElementById("export-task-cancel").addEventListener("click", async () => {
-  if (!currentBatch) return;
-  const result = await invoke("prod_export_stop", { batchId: currentBatch.batchId });
-  exportTaskState(`已请求停止批次 #${currentBatch.batchId}`);
-  status(`停止请求 #${currentBatch.batchId}: ${result}`);
-});
-
-document.getElementById("export-batch-stop")?.addEventListener("click", async () => {
-  if (!currentBatch) return;
-  await invoke("prod_export_stop", { batchId: currentBatch.batchId });
-  await refreshBatch(currentBatch.batchId);
-});
-
-document.getElementById("export-batch-retry")?.addEventListener("click", async () => {
-  if (!currentBatch) return;
-  const failed = (currentBatch.items ?? []).find((item) => item.status === "failed" && item.reason?.startsWith("io.publish"));
-  if (!failed) return;
-  const chosen = await invoke("plugin:dialog|open", {
-    options: { title: "为失败项选择替代文件夹", directory: true, multiple: false },
-  });
-  if (!chosen) return;
-  await invoke("prod_export_retry", {
-    batchId: currentBatch.batchId,
-    photoId: failed.photoId,
-    targetDir: chosen,
-  });
-  await refreshBatch(currentBatch.batchId);
-});
 // 外部自动化按「窗口内容区原点 + 视口内中心」换算屏幕点；只报矩形，不报像素。
 function geometrySnapshot() {
   const discs = [];
@@ -3150,115 +2988,13 @@ document.getElementById("refresh").addEventListener("click", async () => {
   }
 });
 
-listen("prod-export-batch", (event) => {
-  const d = event.payload;
-  if (d.status === "done") {
-    exportTaskState("");
-    status(`导出批次 #${d.batchId} 完成`);
-  } else if (d.status === "failed") {
-    exportTaskState(`导出批次 #${d.batchId} 失败`);
-    fail(`导出批次 #${d.batchId} 失败：${d.detail}`);
-  } else {
-    exportTaskState(`导出批次 #${d.batchId} 已接纳`);
-  }
-  if (d.batchId != null) {
-    void refreshBatch(d.batchId);
-  }
-});
-
-listen("prod-export", (event) => {
-  const d = event.payload;
-  if (d.status === "done") {
-    exportTaskState("");
-    status(`导出 #${d.taskId} 完成：${d.detail} (${d.ms}ms)`);
-  } else {
-    exportTaskState(`导出 #${d.taskId} 失败`);
-    fail(`导出 #${d.taskId} 失败：${d.detail}`);
-  }
-});
+exportController.bindEvents();
 
 // 窗口关闭的权威处理在 Rust 的 `CloseRequested`（apps/desktop/src-tauri/src/production.rs）。
 // 这里不再挂 `beforeunload`：它拦不住 Tauri 销毁窗口，反而会把会话留在冻结态。
 
 // ---- C10：按项同步与「我的预设」----
 // 两个入口共用同一套 C05 项选择器；组件只发选择结果，语义与校验都在服务里。
-function trialTicket() {
-  return {
-    intent: nextIntent(state.trialIntent),
-    requestId: ++state.trialReqId,
-    activationId: state.activationId,
-    editContext: state.editContext,
-    baseRevision: state.revision,
-  };
-}
-
-function trialContext() {
-  return {
-    activationId: state.activationId,
-    editContext: state.editContext,
-    baseRevision: state.revision,
-  };
-}
-
-function syncTrialControls() {
-  for (const id of ["preset-trial-switch", "preset-trial-cancel", "preset-apply", "style-trial-switch", "style-trial-cancel", "style-apply"]) {
-    document.getElementById(id).disabled = !state.trialToken;
-  }
-  document.getElementById("style-trial-all").disabled = !state.sourceId;
-  const selected = state.styleBrowse.selectedId;
-  const entry = state.presetEntries.find((item) => item.id === selected);
-  document.getElementById("style-trial-all").disabled =
-    !state.sourceId || !entry?.usable || !entry.keys?.length;
-}
-
-function clearTrialUi(keepIntent = false) {
-  state.trialToken = 0;
-  state.trialPresetId = null;
-  state.trialKeys = [];
-  state.trialAllKeys = [];
-  state.trialPresetName = "";
-  state.trialReqId += 1;
-  state.trialPending = false;
-  if (!keepIntent) state.trialIntent = 0;
-  presetTrialBar.hidden = true;
-  syncTrialControls();
-}
-
-/** 离开试用：即使尚无 token，也按原激活／上下文登记更高的取消意图。 */
-async function notifyTrialInvalidated(force = false) {
-  if (!force && !state.trialToken && !state.trialPending) return;
-  const ticket = trialTicket();
-  // 本地水位与发给服务的取消意图同步推进，下一次试用的意图必须更高。
-  state.trialIntent = ticket.intent;
-  clearTrialUi(true);
-  try {
-    await invoke("prod_preset_trial_cancel", {
-      req: {
-        intent: ticket.intent,
-        activation: ticket.activationId,
-        editContext: ticket.editContext,
-      },
-    });
-  } catch {
-    // 无会话或迟到取消被拒：本地令牌已失效，服务水位不会接纳旧开始。
-  }
-}
-
-const styleThumbs = createThumbScheduler({
-  invoke,
-  release: (token) => invoke("prod_preset_thumb_release", { req: { token } }).catch(() => {}),
-  onImage: ({ id, src }) => {
-    const card = styleGridEl.querySelector(`.style-card[data-id="${CSS.escape(id)}"]`);
-    const slot = card?.querySelector(".style-thumb");
-    if (!slot) return;
-    const image = document.createElement("img");
-    image.src = src;
-    image.alt = "预设补丁的参考示意，非当前照片";
-    slot.replaceChildren(image);
-  },
-  isCurrent: (requestGeneration, currentGeneration) => requestGeneration === currentGeneration,
-});
-
 async function c10Candidates() {
   if (!state.c10Candidates) state.c10Candidates = await invoke("prod_preset_candidates");
   return state.c10Candidates;
@@ -3373,50 +3109,6 @@ syncStopBtn.addEventListener("click", () => {
     .catch((error) => fail(error?.message || String(error)));
 });
 
-/** 快捷列表与全览共用同一份真实目录投影；保存成功后也只刷新这份目录。 */
-async function refreshPresets() {
-  const out = await invoke("prod_preset_list");
-  state.presetEntries = out.items || [];
-  renderQuickPresets();
-  if (state.styleBrowse.open) renderStyleBrowser();
-  syncTrialControls();
-}
-
-function renderQuickPresets() {
-  const entries = state.presetEntries.slice(0, 6);
-  styleEmptyEl.hidden = state.presetEntries.length > 0;
-  styleBrowseBtn.hidden = !needsBrowse(state.presetEntries);
-  presetListEl.replaceChildren(...entries.map((entry) => {
-    const row = document.createElement("div");
-    row.className = "preset-row";
-    row.dataset.usable = entry.usable ? "1" : "0";
-    const name = document.createElement("span");
-    name.textContent = entry.reason ? `${entry.name} · ${entry.reason}` : entry.name;
-    const button = document.createElement("button");
-    button.textContent = "试全部";
-    button.disabled = !entry.usable || !state.sourceId || !entry.keys?.length;
-    button.addEventListener("click", () => {
-      startTrial(entry.id, entry.keys || [], {
-        name: entry.name,
-        mode: "all",
-      }).catch((error) => fail(error?.message || String(error)));
-    });
-    row.append(name, button);
-    return row;
-  }));
-}
-
-function setPanelMode(mode) {
-  if (state.panelMode === mode) return;
-  if (mode === "adjust") void notifyTrialInvalidated();
-  state.panelMode = mode;
-  styleAdjustBtn.dataset.active = mode === "adjust" ? "1" : "0";
-  styleModeBtn.dataset.active = mode === "style" ? "1" : "0";
-  adjustPaneEl.hidden = mode !== "adjust";
-  stylePaneEl.hidden = mode !== "style";
-  if (mode === "style") refreshPresets().catch((error) => fail(error?.message || String(error)));
-}
-
 document.getElementById("preset-save").addEventListener("click", () => {
   const name = presetNameEl.value.trim();
   if (!name) {
@@ -3435,281 +3127,19 @@ document.getElementById("preset-save").addEventListener("click", () => {
         }).then((out) => {
           presetNameEl.value = "";
           status(`已保存预设「${out.name}」`);
-          return refreshPresets();
+          return styleController.refreshPresets();
         }).catch((error) => fail(error?.message || String(error)));
       },
     });
   }).catch((error) => fail(error?.message || String(error)));
 });
 
-/** 开始／换项：发请求前预留单调意图，迟到回执按身份丢弃，不覆盖新试用。 */
-async function startTrial(presetId, keys, { name, mode = "selected" } = {}) {
-  const selected = selectionForTrial(keys, keys, mode);
-  if (!selected.length) {
-    status("未勾选调整项；空选不会隐式试全部");
-    return;
-  }
-  const ticket = trialTicket();
-  const requestContext = trialContext();
-  // 发请求前就推进本地水位并记在途：关闭时尚未收到回执也能发出更高取消。
-  state.trialIntent = ticket.intent;
-  state.trialToken = 0;
-  state.trialPending = true;
-  syncTrialControls();
-  let ack;
-  try {
-    ack = await invoke("prod_preset_trial", {
-      req: {
-        presetId,
-        intent: ticket.intent,
-        keys: selected,
-        activation: ticket.activationId,
-        editContext: ticket.editContext,
-        baseRevision: ticket.baseRevision,
-      },
-    });
-  } finally {
-    state.trialPending = false;
-  }
-  if (!ackMatches(ack, ticket, requestContext) || !ack.token) return;
+styleController.bindTrialButtons();
 
-  state.trialToken = ack.token;
-  state.trialPresetId = presetId;
-  state.trialKeys = ack.keys;
-  state.trialAllKeys = keys.slice();
-  state.trialPresetName = name || presetId;
-  const label = `试用：${state.trialPresetName}`;
-  presetTrialName.textContent = label;
-  presetTrialBar.hidden = false;
-  styleTrialNameEl.textContent = `${label} · 小图仅示意；实际效果是当前照片的预览，未确认也未保存。`;
-  syncTrialControls();
-  status("试用中：只改变当前照片的预览，未确认也未保存");
-  clearError();
-  await requestPreview();
-}
-
-/** 换项在同一预设已保存的键集合里选，去掉的项可以重新勾回。 */
-async function showTrialSwitch() {
-  if (!state.trialPresetId) return;
-  const { items } = await c10Candidates();
-  const allowed = items.filter((item) => state.trialAllKeys.includes(item.key));
-  openItemDialog({
-    title: "换项试用",
-    note: "按预设实际保存的项目勾选；空选不会试全部，只影响当前照片。",
-    items: allowed,
-    keys: state.trialKeys,
-    onConfirm: (picked) => {
-      const keys = selectionForTrial(state.trialAllKeys, picked);
-      if (!keys.length) {
-        status("未勾选任何项目，保持当前试用");
-        return;
-      }
-      startTrial(state.trialPresetId, keys, {
-        name: state.trialPresetName,
-        mode: "selected",
-      }).catch((error) => fail(error?.message || String(error)));
-    },
-  });
-}
-
-async function cancelTrialFromUi() {
-  await notifyTrialInvalidated(true);
-  status("已取消试用：回到确认态");
-  await requestPreview();
-}
-
-async function applyTrialFromUi() {
-  if (!state.trialToken) {
-    status("当前没有可应用的试用");
-    return;
-  }
-  const req = {
-    intent: state.trialIntent,
-    token: state.trialToken,
-    activation: state.activationId,
-    editContext: state.editContext,
-    baseRevision: state.revision,
-  };
-  const out = await invoke("prod_preset_apply", { req });
-  clearTrialUi(true);
-  state.revision = out.revision;
-  state.editGeneration = out.renderGeneration;
-  status(applyMessage(out));
-  await refreshStatus();
-  await refreshPanel();
-  await requestPreview();
-}
-
-for (const id of ["preset-trial-switch", "style-trial-switch"]) {
-  document.getElementById(id).addEventListener("click", () => {
-    showTrialSwitch().catch((error) => fail(error?.message || String(error)));
-  });
-}
-for (const id of ["preset-trial-cancel", "style-trial-cancel"]) {
-  document.getElementById(id).addEventListener("click", () => {
-    cancelTrialFromUi().catch((error) => fail(error?.message || String(error)));
-  });
-}
-for (const id of ["preset-apply", "style-apply"]) {
-  document.getElementById(id).addEventListener("click", () => {
-    applyTrialFromUi().catch((error) => fail(error?.message || String(error)));
-  });
-}
-
-// ---- UI02：同一右栏切模式；全览临时借用当前工作区的画布旁区域 ----
-styleAdjustBtn.addEventListener("click", () => setPanelMode("adjust"));
-styleModeBtn.addEventListener("click", () => setPanelMode("style"));
-styleBrowseBtn.addEventListener("click", () => {
-  openStyleBrowser().catch((error) => fail(error?.message || String(error)));
-});
-document.getElementById("style-back").addEventListener("click", () => {
-  closeStyleBrowser().catch((error) => fail(error?.message || String(error)));
-});
-document.getElementById("style-trial-all").addEventListener("click", () => {
-  const entry = state.presetEntries.find((item) => item.id === state.styleBrowse.selectedId);
-  if (!entry?.usable || !entry.keys?.length) return;
-  startTrial(entry.id, entry.keys, { name: entry.name, mode: "all" })
-    .catch((error) => fail(error?.message || String(error)));
-});
-styleSearchEl.addEventListener("input", () => {
-  state.styleBrowse.query = styleSearchEl.value;
-  renderStyleBrowser();
-});
-styleCategoriesEl.addEventListener("click", (event) => {
-  const button = event.target.closest("button[data-category]");
-  if (!button) return;
-  state.styleBrowse.category = button.dataset.category;
-  renderStyleBrowser();
-});
-
-function nextStyleGeneration() {
-  state.styleBrowse.generation += 1;
-  styleThumbs.open(state.styleBrowse.generation);
-}
-
-function renderStyleBrowser() {
-  if (!state.styleBrowse.open) return;
-  nextStyleGeneration();
-  const categories = presetCategories(state.presetEntries.filter((entry) => entry.usable));
-  styleCategoriesEl.replaceChildren(...categories.map((category) => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.dataset.category = category;
-    button.textContent = category;
-    button.dataset.active = category === state.styleBrowse.category ? "1" : "0";
-    return button;
-  }));
-  const visible = filterPresets(state.presetEntries, state.styleBrowse.query, state.styleBrowse.category);
-  const visibleIds = new Set(visible.map((entry) => entry.id));
-  for (const id of styleThumbs.stats().ids) {
-    if (!visibleIds.has(id)) styleThumbs.discard(id);
-  }
-  state.styleObserver?.disconnect();
-  const cards = visible.map((entry) => {
-    const card = document.createElement("button");
-    card.type = "button";
-    card.className = "style-card";
-    card.dataset.id = entry.id;
-    card.dataset.usable = entry.usable ? "1" : "0";
-    if (entry.id === state.styleBrowse.selectedId) card.dataset.active = "1";
-    card.disabled = !entry.usable;
-    const thumb = document.createElement("div");
-    thumb.className = "style-thumb";
-    const fallback = document.createElement("div");
-    fallback.className = "style-fallback";
-    fallback.textContent = entry.usable ? "示意加载中" : entry.reason || "不可用";
-    thumb.append(fallback);
-    const name = document.createElement("span");
-    name.textContent = entry.reason ? `${entry.name} · ${entry.reason}` : entry.name;
-    name.title = entry.name;
-    card.append(thumb, name);
-    card.addEventListener("click", () => {
-      state.styleBrowse.selectedId = entry.id;
-      for (const other of styleGridEl.querySelectorAll(".style-card")) other.dataset.active = "0";
-      card.dataset.active = "1";
-      status(`已选中「${entry.name}」；试全部才会改变预览`);
-      syncTrialControls();
-    });
-    return { card, entry };
-  });
-  styleGridEl.replaceChildren(...cards.map((item) => item.card));
-  if (!cards.length) {
-    const empty = document.createElement("p");
-    empty.className = "style-empty";
-    empty.textContent = "没有匹配的预设；这不是目录损坏。";
-    styleGridEl.append(empty);
-  }
-  if (!("IntersectionObserver" in window)) {
-    for (const { entry } of cards) styleThumbs.enqueue(entry);
-    return;
-  }
-  state.styleObserver = new IntersectionObserver((records) => {
-    for (const record of records) {
-      if (!record.isIntersecting) continue;
-      const hit = cards.find((item) => item.card === record.target);
-      if (hit) styleThumbs.enqueue(hit.entry);
-      state.styleObserver.unobserve(record.target);
-    }
-  }, { root: styleGridEl, rootMargin: "80px" });
-  for (const { card } of cards) state.styleObserver.observe(card);
-}
-
-async function openStyleBrowser() {
-  if (state.styleBrowse.open) return;
-  if (!state.sourceId) {
-    status("请先打开一张照片再浏览风格");
-    return;
-  }
-  state.styleBrowse.open = true;
-  state.styleBrowse.restore = {
-    activation: state.activationId,
-    panelMode: state.panelMode,
-    panelScroll: panelEl.scrollTop,
-    focus: document.activeElement,
-  };
-  nextStyleGeneration();
-  document.body.dataset.styleBrowse = "1";
-  styleBrowserEl.hidden = false;
-  await refreshPresets();
-  await publishViewport();
-  await requestPreview();
-  styleSearchEl.focus();
-}
-
-async function closeStyleBrowser({ silent = false } = {}) {
-  if (!state.styleBrowse.open) return;
-  await notifyTrialInvalidated(true);
-  state.styleBrowse.open = false;
-  state.styleObserver?.disconnect();
-  state.styleObserver = null;
-  nextStyleGeneration();
-  styleBrowserEl.hidden = true;
-  document.body.dataset.styleBrowse = "0";
-  const restore = state.styleBrowse.restore;
-  state.styleBrowse.restore = null;
-  if (restore && restore.activation === state.activationId) {
-    setPanelMode(restore.panelMode);
-    panelEl.scrollTop = restore.panelScroll;
-    const trigger = document.getElementById("style-browse-open");
-    const fallback = document.getElementById("panel-mode-style");
-    const target = !trigger.hidden ? trigger : fallback;
-    target.focus();
-  } else {
-    clearTrialUi(true);
-  }
-  if (!silent) {
-    await publishViewport();
-    await requestPreview();
-  }
-}
+styleController.bindPanelButtons();
 
 // 切工具、看「前」、离页都要作废试用；服务侧按原激活／上下文拒绝迟到应用。
-for (const btn of document.querySelectorAll("[data-tool-tab]")) {
-  btn.addEventListener("click", () => notifyTrialInvalidated().catch(() => {}));
-}
-document.getElementById("tool-back").addEventListener("click", () => notifyTrialInvalidated().catch(() => {}));
-document.getElementById("compare").addEventListener("click", () => notifyTrialInvalidated().catch(() => {}));
-document.getElementById("leave").addEventListener("click", () => notifyTrialInvalidated().catch(() => {}));
+styleController.bindInvalidation();
 
 resizeSurfaces();
 window.addEventListener("resize", () => requestPreview());

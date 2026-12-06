@@ -1,0 +1,359 @@
+// FIX04 D4 · 视口发布与预览编排。PreviewGate / PublishedView 与账本联动仍在根模块。
+use super::{
+    Arc, BoundInput, BudgetKind, CompositionWire, EditorService, Extent, FaultPoint, FrameGeometry,
+    FrameMeta, FramePacket, ImagingSnapshot, Observation, PreviewCompletion, PreviewDecision,
+    PreviewFrame, PreviewIdentity, PreviewTask, PublishedView, RenderPlan, RenderTarget,
+    ServiceError, ViewportSignature, lock, observed_document, preview, to_srgb8,
+};
+
+impl EditorService {
+    /// 发布新视图：核对会话、几何与单调意图号，**只在这里推进视图代次**。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、几何非法或意图号不递增。
+    pub fn publish_viewport(
+        &self,
+        intent: u64,
+        viewport: ViewportSignature,
+    ) -> Result<PublishedView, ServiceError> {
+        if viewport.width == 0
+            || viewport.height == 0
+            || viewport.width > 16_384
+            || viewport.height > 16_384
+        {
+            return Err(ServiceError::Fault("invalid_viewport"));
+        }
+        let generation = {
+            let mut state = lock(&self.state)?;
+            state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            if intent <= state.view_intent_high {
+                return Err(ServiceError::Stale("view_intent"));
+            }
+            state.view_intent_high = intent;
+            state.view_generation += 1;
+            state.published_viewport = Some(viewport);
+            state.view_generation
+        };
+        if let Ok(mut gate) = self.preview.lock() {
+            gate.publish_view(generation, viewport);
+        }
+        Ok(PublishedView {
+            intent,
+            generation,
+            viewport,
+        })
+    }
+
+    /// 把已接纳的帧封成交给 Tauri 的字节：`IpcCopy` 按实际封包长度预留，
+    /// 租约随返回的 [`FramePacket`] 活到调用方交出响应为止。
+    ///
+    /// # Errors
+    ///
+    /// 元数据或长度不符，或 IPC 预算拒绝。
+    pub fn encode_frame(&self, meta: &FrameMeta, rgba: &[u8]) -> Result<FramePacket, ServiceError> {
+        crate::frame::encode_leased(meta, rgba, &self.budget)
+    }
+
+    /// 按已发布视图登记一次预览请求：预览本身**不写视图**。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话；所引用的代次／视口已被更新的发布取代（`stale_context`）。
+    pub fn request_preview_published(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let (session, mut snapshot, view, edit) = {
+            let state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            if state.view_generation != published.generation
+                || state.published_viewport != Some(published.viewport)
+            {
+                return Err(ServiceError::Stale("stale_context"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let candidate = state.trial.as_ref().map_or_else(
+                || ledger.candidate().clone(),
+                |trial| trial.document.clone(),
+            );
+            let observed = observed_document(&candidate, observation);
+            let snapshot =
+                lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
+            (
+                session,
+                snapshot,
+                published.generation,
+                ledger.render_generation(),
+            )
+        };
+        let identity = PreviewIdentity {
+            source_id: session.source.log_label(),
+            view_generation: view,
+            viewport: published.viewport,
+            edit_generation: edit,
+        };
+        let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
+        let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
+        let mut gate = lock(&self.preview)?;
+        gate.observe(identity.clone());
+        gate.request(
+            identity,
+            seq,
+            plan.plan_id,
+            target,
+            snapshot,
+            inputs,
+            None,
+            None,
+        )
+    }
+
+    pub fn bump_view_generation(&self) -> u64 {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        state.view_generation += 1;
+        let next = state.view_generation;
+        drop(state);
+        if let Ok(mut gate) = self.preview.lock() {
+            gate.bump_view_generation();
+        }
+        next
+    }
+
+    /// 采纳外部（GUI）的视图代次，作为唯一权威写入服务状态。
+    ///
+    /// 生产壳每次预览请求前调用：视图切换完全由前端驱动，后端不再自己推进计数，
+    /// 否则两份计数失步会让每一帧都被 `accepted=false` 丢弃、画布永远停在旧图。
+    /// 直接赋值而非取 max：前端是唯一权威，迟到请求的顺序由序号栅栏单独防御。
+    pub fn set_view_generation(&self, generation: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.view_generation = generation;
+        }
+    }
+
+    /// 当前文档（按观察配方投影）的构图回执：G／O 尺寸、映射参数与构图身份。
+    ///
+    /// 前端必须先拿到它再发 100% 取片：裁片坐标落在 O 上，G 与源网格在旋转后完全不同；
+    /// 回执里的 `composition_id` 同时是帧与映射的对齐锚点（设计 §D4）。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话，或文档里的构图角／裁框不能组成合法几何。
+    pub fn composition(&self, observation: Observation) -> Result<CompositionWire, ServiceError> {
+        let (source, document, generation) = {
+            let state = lock(&self.state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let candidate = state.trial.as_ref().map_or_else(
+                || ledger.candidate().clone(),
+                |trial| trial.document.clone(),
+            );
+            (
+                session.source.effective_size,
+                observed_document(&candidate, observation),
+                ledger.render_generation(),
+            )
+        };
+        let extent = Extent::new(source.0, source.1);
+        let geometry = if document.crop.is_some() {
+            FrameGeometry::new(extent, document.framing, document.crop)
+        } else {
+            FrameGeometry::grid_of(extent, document.framing)
+        }
+        .map_err(ServiceError::Document)?;
+        Ok(CompositionWire::of(&geometry, generation, observation))
+    }
+
+    /// 慢绑定接线：先登记上下文与序号，锁外准备，入队边界再原子复核。
+    fn prepare_preview_inputs(
+        &self,
+        identity: &PreviewIdentity,
+        seq: u64,
+        snapshot: &mut ImagingSnapshot,
+    ) -> Result<Vec<Arc<BoundInput>>, ServiceError> {
+        let Some(binder) = self.external_binder() else {
+            return Ok(Vec::new());
+        };
+        *snapshot = binder.capture(snapshot);
+        {
+            let mut gate = lock(&self.preview)?;
+            gate.begin_prepare(identity, seq)?;
+        }
+        let prepared = binder.prepare(&snapshot.external_refs);
+        let mut gate = lock(&self.preview)?;
+        if !gate.finish_prepare(identity, seq) {
+            return Err(ServiceError::Stale("binding_context"));
+        }
+        prepared
+    }
+
+    /// 5.2：登记一次预览请求。视口尺寸是物理像素，DPR 只作诊断，不进编辑快照。
+    ///
+    /// C04 起预览渲染的是**候选文档**（有活跃草稿时是草稿，否则是确认修订），
+    /// 并把该输入冻结进票据；`edit_generation` 用账本的渲染代次而非修订号，
+    /// 因此"改了但没提交"的帧也能被后续状态作废。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话／快照、目标几何非法或与当前上下文不符。
+    pub fn request_preview(
+        &self,
+        seq: u64,
+        viewport: ViewportSignature,
+        target: RenderTarget,
+    ) -> Result<PreviewDecision, ServiceError> {
+        self.request_preview_observed(seq, viewport, target, Observation::After)
+    }
+
+    /// 按观察配方登记预览请求。配方只改送显内容，**不改文档、不产生修订、不影响导出**。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`Self::request_preview`]。
+    pub fn request_preview_observed(
+        &self,
+        seq: u64,
+        viewport: ViewportSignature,
+        target: RenderTarget,
+        observation: Observation,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let (session, mut snapshot, view, edit) = {
+            let state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let candidate = state.trial.as_ref().map_or_else(
+                || ledger.candidate().clone(),
+                |trial| trial.document.clone(),
+            );
+            let observed = observed_document(&candidate, observation);
+            let snapshot =
+                lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
+            (
+                session,
+                snapshot,
+                state.view_generation,
+                ledger.render_generation(),
+            )
+        };
+        let identity = PreviewIdentity {
+            source_id: session.source.log_label(),
+            view_generation: view,
+            viewport,
+            edit_generation: edit,
+        };
+        let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
+        let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
+        let mut gate = lock(&self.preview)?;
+        gate.observe(identity.clone());
+        gate.request(
+            identity,
+            seq,
+            plan.plan_id,
+            target,
+            snapshot,
+            inputs,
+            None,
+            None,
+        )
+    }
+
+    /// 带构图回执的预览请求：**先核对同代几何，再取票**（C06 T07）。
+    ///
+    /// 前端拿到 [`Self::composition`] 之后才能算 100% 裁片；这里再核一次，旧尺寸、
+    /// 旧代次的请求一律拒绝——不允许拿旧 G／O 去钳新视口，也不允许回一帧旧映射。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、几何或计划非法，或 `compositionId`／`editGeneration` 与当前文档不符。
+    pub fn request_preview_composed(
+        &self,
+        seq: u64,
+        published: PublishedView,
+        target: RenderTarget,
+        observation: Observation,
+        composition_id: &str,
+        edit_generation: u64,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let current = self.composition(observation)?;
+        if current.composition_id != composition_id || current.edit_generation != edit_generation {
+            return Err(ServiceError::Stale("composition"));
+        }
+        self.request_preview_published(seq, published, target, observation)
+    }
+
+    /// 执行一张预览票。可由调用方放到后台线程；不持状态锁。
+    ///
+    /// # Errors
+    ///
+    /// 上下文已变、计划身份不符、解码／执行／预算失败。
+    pub fn execute_preview(&self, task: &PreviewTask) -> Result<PreviewFrame, ServiceError> {
+        let session = {
+            let state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            if session.source.log_label() != task.identity.source_id {
+                return Err(ServiceError::Stale("preview_context"));
+            }
+            session
+        };
+        self.faults.pause(FaultPoint::BeforeExecute);
+        let bytes = session.verified()?;
+        // 被新请求取代时不再白算：块之间与修补候选之间都可中止。
+        let superseded = || lock(&self.preview).is_ok_and(|gate| gate.is_superseded(task));
+        let delivered = self.render(
+            &session.source,
+            &bytes,
+            &task.snapshot,
+            task.target,
+            &task.plan_id,
+            &task.inputs,
+            Some(&superseded),
+            task.analysis_binding.as_ref(),
+        )?;
+        // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
+        // 租约放进帧里，随最后一个持有者释放。
+        let expected = u64::from(delivered.width())
+            .checked_mul(u64::from(delivered.height()))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(ServiceError::Fault("frame_size_overflow"))?;
+        let lease = self
+            .budget
+            .try_acquire(BudgetKind::PreviewFrame, expected)?;
+        let pixels = to_srgb8(&delivered, lumicraft_io::AlphaHandling::Keep);
+        drop(delivered);
+        if u64::try_from(pixels.rgba.len()).unwrap_or(u64::MAX) != expected {
+            return Err(ServiceError::Fault("frame_length"));
+        }
+        Ok(PreviewFrame {
+            token: task.token,
+            seq: task.seq,
+            identity: task.identity.clone(),
+            plan_id: task.plan_id.clone(),
+            pixels,
+            lease: Some(std::sync::Arc::new(lease)),
+        })
+    }
+
+    /// 把执行结果交回状态机。**只有当前在途票**能改变画布。
+    #[must_use]
+    pub fn complete_preview(
+        &self,
+        token: u64,
+        outcome: Result<PreviewFrame, ServiceError>,
+    ) -> PreviewCompletion {
+        let generation = lock(&self.state).map_or(0, |state| state.analysis.generation);
+        match lock(&self.preview) {
+            Ok(mut gate) => gate.complete(token, outcome, generation),
+            Err(_) => PreviewCompletion {
+                events: vec![preview::PreviewEvent::Discarded {
+                    token,
+                    reason: preview::RejectReason::UnknownToken,
+                }],
+            },
+        }
+    }
+}

@@ -1,0 +1,418 @@
+// FIX04 D3 · 构图、视口与预览命令：wire 与求解辅助随组。
+use super::edit::WirePoint;
+use super::*;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireViewport {
+    pub width: u32,
+    pub height: u32,
+    pub dpr_milli: u32,
+    pub pan_x: i32,
+    pub pan_y: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewReq {
+    pub seq: u64,
+    pub view_generation: u64,
+    pub viewport: WireViewport,
+    /// 取景目标："fit" | "full100" | "cropview"
+    pub mode: String,
+    /// 观察配方："after" | "before"；`cropview` 自带配方，此项忽略
+    #[serde(default)]
+    pub observe: String,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// 规划这次取片所依据的构图身份与编辑代次（C06 T07）：对不上就拒绝，
+    /// 不允许拿旧尺寸去钳新视口、也不允许用旧映射解释新帧。
+    pub composition_id: String,
+    pub edit_generation: u64,
+    /// 请求发出时的激活代次；切图后的迟到请求必须被拒。
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishViewReq {
+    pub intent: u64,
+    pub viewport: WireViewport,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+fn viewport_of(wire: &WireViewport) -> ViewportSignature {
+    ViewportSignature {
+        width: wire.width,
+        height: wire.height,
+        dpr_milli: wire.dpr_milli,
+        pan_x: wire.pan_x,
+        pan_y: wire.pan_y,
+    }
+}
+
+/// C06 T08：构图工具的一次操作 → 新的构图角与裁框（**纯计算**，不动账本）。
+///
+/// 输入是前端手里那份当前候选（framing + crop）：旋转、角度、拉水平、比例、重置都在 core
+/// 的几何层求解，前端只负责把结果当作同一批补丁提交。这样"角度与为它收回的裁框同批"
+/// 仍然是账本的一条规则，而不是两处各算一半。
+///
+/// # Errors
+///
+/// 没有会话，或该操作在当前几何下无解（`compose.no_solution` 等）。
+#[tauri::command]
+pub fn prod_compose(
+    state: State<'_, ProdState>,
+    req: ComposeReq,
+) -> Result<serde_json::Value, String> {
+    let extent = state
+        .service
+        .open_info()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?
+        .effective_size;
+    let source = lumicraft_core::Extent::new(extent.0, extent.1);
+    let (framing, crop) =
+        compose_next(source, req).map_err(|code| state.fail(ServiceError::Fault(code)))?;
+    Ok(json!({
+        "framing": {
+            "quarterTurns": framing.quarter_turns,
+            "angleTenths": framing.angle_tenths,
+        },
+        "crop": crop.map(|c| json!({
+            "x": c.x, "y": c.y, "width": c.width, "height": c.height,
+        })),
+    }))
+}
+
+/// 构图工具请求：当前候选 + 一次操作。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeReq {
+    /// "rotate" | "angle" | "level" | "aspect" | "reset"
+    pub op: String,
+    /// 当前候选的构图角（工具视图里就是草稿的值）。
+    pub framing: WireFraming,
+    /// 当前候选的裁框（G 上）；`None` 表示零细转的整幅。
+    #[serde(default)]
+    pub crop: Option<WireCrop>,
+    #[serde(default)]
+    pub clockwise: bool,
+    /// `op = "angle"`：目标细转（0.1°）。
+    #[serde(default)]
+    pub tenths: Option<i16>,
+    /// `op = "level"`：两点在**当前 G** 里。
+    #[serde(default)]
+    pub from: Option<WirePoint>,
+    #[serde(default)]
+    pub to: Option<WirePoint>,
+    /// `op = "aspect"`：`"16:9"` 之类的比例锁；空串／缺省是自由。
+    #[serde(default)]
+    pub aspect: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireFraming {
+    pub quarter_turns: u8,
+    pub angle_tenths: i16,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn parse_aspect(text: Option<&str>) -> Option<lumicraft_core::AspectRatio> {
+    let text = text?.trim();
+    let (width, height) = text.split_once(':')?;
+    let width: u32 = width.parse().ok()?;
+    let height: u32 = height.parse().ok()?;
+    (width > 0 && height > 0).then(|| lumicraft_core::AspectRatio::new(width, height))
+}
+
+/// 纯几何：把一次构图操作解成新的（构图角，裁框）。
+pub(super) fn compose_next(
+    source: lumicraft_core::Extent,
+    req: ComposeReq,
+) -> Result<(lumicraft_core::Framing, Option<CropRect>), &'static str> {
+    use lumicraft_core::{AspectRatio, FrameGeometry, Framing, Point, fit_crop, level_angle};
+
+    let framing = Framing {
+        quarter_turns: req.framing.quarter_turns,
+        angle_tenths: req.framing.angle_tenths,
+    };
+    let crop = req.crop.map(|c| CropRect {
+        x: c.x,
+        y: c.y,
+        width: c.width,
+        height: c.height,
+    });
+    let aspect: Option<AspectRatio> = parse_aspect(req.aspect.as_deref());
+    match req.op.as_str() {
+        "rotate" => lumicraft_core::rotate_composition(source, framing, crop, req.clockwise)
+            .map_err(|_| "compose.no_solution"),
+        "angle" | "level" => {
+            let tenths = if req.op == "level" {
+                let (Some(from), Some(to)) = (req.from.as_ref(), req.to.as_ref()) else {
+                    return Err("compose.invalid_line");
+                };
+                level_angle(
+                    framing.angle_tenths,
+                    Point::new(f64::from(from.x), f64::from(from.y)),
+                    Point::new(f64::from(to.x), f64::from(to.y)),
+                )
+                .ok_or("compose.invalid_line")?
+            } else {
+                req.tenths.ok_or("compose.invalid_tenths")?
+            };
+            let next = Framing {
+                quarter_turns: framing.quarter_turns,
+                angle_tenths: tenths,
+            };
+            next.validate().map_err(|_| "compose.invalid_tenths")?;
+            if next == framing {
+                return Ok((framing, crop));
+            }
+            if next.angle_tenths == 0 && crop.is_none() {
+                // 纯四分之一转允许省略裁框：整幅就是合法成片
+                return Ok((next, None));
+            }
+            let fitted = lumicraft_core::reframe_crop(source, framing, crop, next, aspect)
+                .ok_or("compose.no_solution")?;
+            Ok((next, Some(fitted)))
+        }
+        "aspect" => {
+            let geometry =
+                FrameGeometry::grid_of(source, framing).map_err(|_| "compose.invalid_framing")?;
+            let grid = geometry.grid();
+            let desired = crop.unwrap_or_else(|| CropRect::full(grid.width, grid.height));
+            let fitted = fit_crop(&geometry, desired, aspect).ok_or("compose.no_solution")?;
+            Ok((framing, Some(fitted)))
+        }
+        "reset" => Ok((Framing::NEUTRAL, None)),
+        _ => Err("compose.unknown_op"),
+    }
+}
+
+/// C06 T07：返回三种观察配方各自的构图回执（G／O 尺寸、四角、构图身份）。
+///
+/// 前端必须先拿它再做 100% 取片与覆盖层映射：旋转后 G 与源网格不同，前端不重算旋转。
+#[tauri::command]
+pub fn prod_geometry(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
+    let after = state
+        .service
+        .composition(Observation::After)
+        .map_err(|e| state.fail(e))?;
+    let before = state
+        .service
+        .composition(Observation::Before)
+        .map_err(|e| state.fail(e))?;
+    let crop_view = state
+        .service
+        .composition(Observation::CropTool)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "editGeneration": after.edit_generation,
+        "after": after,
+        "before": before,
+        "cropView": crop_view,
+    }))
+}
+
+/// 先发布视口，再允许预览取票：几何与单调意图号在这里核对，回已发布代次。
+#[tauri::command]
+pub fn prod_viewport_publish(
+    state: State<'_, ProdState>,
+    req: PublishViewReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let published = state
+        .service
+        .publish_viewport(req.intent, viewport_of(&req.viewport))
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "intent": published.intent,
+        "generation": published.generation,
+        "viewport": {
+            "width": published.viewport.width,
+            "height": published.viewport.height,
+            "dprMilli": published.viewport.dpr_milli,
+            "panX": published.viewport.pan_x,
+            "panY": published.viewport.pan_y,
+        },
+    }))
+}
+
+/// 6.2：返回 4 字节小端元数长度 + JSON + RGBA8；控制消息永不带像素。
+#[tauri::command]
+pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Response, String> {
+    let request_us = c12_trace_enabled().then(|| state.process_us());
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    if req.width == 0 || req.height == 0 || req.width > 16_384 || req.height > 16_384 {
+        return Err(state.fail(ServiceError::Fault("invalid_viewport")));
+    }
+    // 预览不写视图：只认已经发布的那一份代次与几何。
+    let viewport = viewport_of(&req.viewport);
+    let published = lumicraft_service::PublishedView {
+        intent: 0,
+        generation: req.view_generation,
+        viewport,
+    };
+    // 取景目标与观察配方是两个独立的轴（B04）：`cropview` 是整图工具视图（不应用裁剪），
+    // `observe=before` 是「前」（默认全局、无局部、保留裁剪与取样）。
+    // 「前」必须能配 100% 的同一裁片坐标，不能只退成 Fit。
+    let target = match req.mode.as_str() {
+        "fit" | "cropview" => RenderTarget::Fit {
+            width: req.width,
+            height: req.height,
+        },
+        "full100" => RenderTarget::Region(PixelRegion {
+            x: req.x,
+            y: req.y,
+            width: req.width,
+            height: req.height,
+        }),
+        _ => return Err(state.fail(ServiceError::Fault("unknown_view_mode"))),
+    };
+    let observation = match req.mode.as_str() {
+        "cropview" => Observation::CropTool,
+        _ if req.observe == "before" => Observation::Before,
+        _ => Observation::After,
+    };
+    // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，
+    // 服务侧再核一次（旧 G／O 一律拒绝，不拿旧尺寸钳新视口）。
+    let task = match state
+        .service
+        .request_preview_composed(
+            req.seq,
+            published,
+            target,
+            observation,
+            &req.composition_id,
+            req.edit_generation,
+        )
+        .map_err(|e| state.fail(e))?
+    {
+        PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
+    };
+    let started = Instant::now();
+    let outcome = state.service.execute_preview(&task);
+    // 无论成功失败都要把票交还状态机，否则一次失败会让后续请求永远排在待处理槽里。
+    // 帧按值交还，从接纳事件里取回；不再克隆整帧。
+    let completion = match outcome {
+        Ok(frame) => state.service.complete_preview(task.token, Ok(frame)),
+        Err(error) => {
+            let _ = state
+                .service
+                .complete_preview(task.token, Err(error.clone()));
+            return Err(state.fail(error));
+        }
+    };
+    let result = completion
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            PreviewEvent::FrameAccepted(frame) => Some(frame),
+            _ => None,
+        })
+        .ok_or_else(|| state.fail(ServiceError::Fault("frame_not_accepted")))?;
+    let pixels = result.pixels;
+    let accepted = task.identity.view_generation == req.view_generation;
+    let source_id = state
+        .service
+        .open_info()
+        .map(|i| i.source_id)
+        .unwrap_or_default();
+    // 帧携带**它自己那份**构图：从这次渲染的快照派生，而不是再读一次账本，
+    // 否则并发提交时帧会声称属于一个它并没有画过的几何。
+    let extent = state
+        .service
+        .open_info()
+        .map(|i| i.effective_size)
+        .unwrap_or((0, 0));
+    let composition = lumicraft_core::FrameGeometry::new(
+        lumicraft_core::Extent::new(extent.0, extent.1),
+        task.snapshot.framing,
+        task.snapshot.crop,
+    )
+    .or_else(|_| {
+        lumicraft_core::FrameGeometry::grid_of(
+            lumicraft_core::Extent::new(extent.0, extent.1),
+            task.snapshot.framing,
+        )
+    })
+    .map(|geometry| {
+        lumicraft_service::CompositionWire::of(
+            &geometry,
+            task.identity.edit_generation,
+            observation,
+        )
+    })
+    .map_err(|e| state.fail(ServiceError::Document(e)))?;
+    let meta = FrameMeta {
+        version: lumicraft_service::FRAME_VERSION,
+        source_id,
+        view_generation: task.identity.view_generation,
+        viewport,
+        edit_generation: task.identity.edit_generation,
+        seq: req.seq,
+        plan_id: task.plan_id,
+        width: pixels.width,
+        height: pixels.height,
+        color_space: "srgb".to_string(),
+        accepted,
+        render_us: started.elapsed().as_micros() as u64,
+        composition,
+    };
+    let encode_started = Instant::now();
+    let mut packet = state
+        .service
+        .encode_frame(&meta, &pixels.rgba)
+        .map_err(|e| state.fail(e))?;
+    let encode_us = encode_started.elapsed().as_micros() as u64;
+    let bytes = std::mem::take(&mut packet.bytes);
+    if let Some(request_us) = request_us {
+        let _ = append_line(
+            &state.log_dir,
+            "c12-preview.jsonl",
+            &json!({
+                "event": "frame",
+                "clock": "rust_instant_since_state_init_us",
+                "requestUs": request_us,
+                "responseUs": state.process_us(),
+                "source": meta.source_id,
+                "seq": meta.seq,
+                "viewGeneration": meta.view_generation,
+                "editGeneration": meta.edit_generation,
+                "compositionId": meta.composition.composition_id,
+                "mode": req.mode,
+                "width": meta.width,
+                "height": meta.height,
+                "renderUs": meta.render_us,
+                "encodeUs": encode_us,
+                "frameBytes": bytes.len(),
+            })
+            .to_string(),
+        );
+    }
+    // `packet` 的 IpcCopy 租约活到本函数返回之后；字节移交给 Tauri。
+    Ok(Response::new(bytes))
+}

@@ -141,6 +141,54 @@ fn frames_from_a_replaced_session_cannot_paint_the_new_photo() {
 }
 
 #[test]
+fn an_executed_frame_from_a_replaced_session_cannot_paint_the_new_photo() {
+    // FIX04 T05：旧用例交回的是旧票的 Err，不是已经算出来的成功帧。
+    // 这里先真实执行并持有 A 的 Ok(frame)，再换会话交回，才是同一条边界的正向证据。
+    let dir = workdir("stale-switch-executed-frame");
+    let a = shot(&dir, "a.png", 40);
+    let b = shot(&dir, "b.png", 24);
+    let service = EditorService::new();
+    service.open(&a).unwrap();
+    service
+        .set_param("exposure.ev", ParamValue::F32(0.5))
+        .unwrap();
+    service.commit().unwrap();
+    let task = ask(
+        &service,
+        RenderTarget::Fit {
+            width: 8,
+            height: 6,
+        },
+    );
+    let frame = service.execute_preview(&task).expect("A 的帧应先算出来");
+
+    service.open(&b).unwrap();
+    let done = service.complete_preview(task.token, Ok(frame));
+    assert!(
+        !painted(&done.events),
+        "换会话后交回旧的成功帧也不得被接纳: {:?}",
+        done.events
+    );
+
+    let fresh = ask(
+        &service,
+        RenderTarget::Fit {
+            width: 8,
+            height: 6,
+        },
+    );
+    let fresh_frame = service.execute_preview(&fresh).expect("新会话应能出帧");
+    let painted_events = service.complete_preview(fresh.token, Ok(fresh_frame));
+    assert!(
+        painted(&painted_events.events),
+        "{:?}",
+        painted_events.events
+    );
+    assert_eq!(service.revision(), Some(0), "B 是新的确认基线");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn a_cancelled_draft_invalidates_its_frame_and_its_late_error() {
     let dir = workdir("stale-draft");
     let a = shot(&dir, "a.png", 40);

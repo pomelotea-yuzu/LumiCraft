@@ -58,6 +58,20 @@ export function ackMatches(ack, ticket, context) {
     && ack.baseRevision === context.baseRevision;
 }
 
+/**
+ * 出站票只有仍归当前请求时才有权处理回执和收尾。
+ * 请求号在发新请求与清理时都会前进，激活／上下文／修订任一变化也使旧票失效；
+ * `trialPending` 只能由仍持有票的请求清理，不能被旧 finally 清掉。
+ */
+export function trialRequestOwned(current, ticket) {
+  if (!current || !ticket) return false;
+  return current.trialReqId === ticket.requestId
+    && current.trialIntent === ticket.intent
+    && current.activationId === ticket.activationId
+    && current.editContext === ticket.editContext
+    && current.revision === ticket.baseRevision;
+}
+
 /** 应用回执与保存态分开呈现：确认成功不等于已保存。 */
 export function applyMessage(outcome) {
   if (!outcome?.changed) return "与当前编辑相同，未新增修订";

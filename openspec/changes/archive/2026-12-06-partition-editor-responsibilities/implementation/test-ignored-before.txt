@@ -1,0 +1,115 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running unittests src/lib.rs (target/debug/deps/lumicraft_core-94b1563c1f612957)
+0 tests, 0 benchmarks
+     Running tests/br01_reference.rs (target/debug/deps/br01_reference-7aa352b9a229b72b)
+0 tests, 0 benchmarks
+     Running tests/c05_reference.rs (target/debug/deps/c05_reference-ebbf6656331ac6b3)
+0 tests, 0 benchmarks
+     Running unittests src/lib.rs (target/debug/deps/lumicraft_desktop_proto_lib-af938c7e3b38b396)
+0 tests, 0 benchmarks
+     Running unittests src/main.rs (target/debug/deps/lumicraft_desktop_proto-888ec905dd696500)
+0 tests, 0 benchmarks
+     Running unittests src/lib.rs (target/debug/deps/lumicraft_service-3ecaf20c1e0d9199)
+0 tests, 0 benchmarks
+     Running unittests src/bin/archive_child.rs (target/debug/deps/archive_child-490b378679288c4c)
+0 tests, 0 benchmarks
+     Running tests/archive_crash.rs (target/debug/deps/archive_crash-55e998aefb79fce0)
+0 tests, 0 benchmarks
+     Running tests/br01_legacy.rs (target/debug/deps/br01_legacy-338d9eb0c07ef0a1)
+legacy_edit_reopens_continues_and_reads_back: test
+
+1 test, 0 benchmarks
+     Running tests/br01_service.rs (target/debug/deps/br01_service-c16f66c4108d22c3)
+0 tests, 0 benchmarks
+     Running tests/br02_external_inputs.rs (target/debug/deps/br02_external_inputs-09f3c7c7ca091b71)
+0 tests, 0 benchmarks
+     Running tests/c05_legacy_real.rs (target/debug/deps/c05_legacy_real-29bc12ecff2cdaeb)
+real_c04_archive_opens_without_write_then_migrates: test
+
+1 test, 0 benchmarks
+     Running tests/c05_restart_roundtrip.rs (target/debug/deps/c05_restart_roundtrip-a8646068e5f2bb16)
+real_c04_legacy_pixel_equivalence_then_migrate: test
+real_samples_fourteen_item_roundtrip_and_restart: test
+write_gui_archive_fourteen_item_states_and_references: test
+
+3 tests, 0 benchmarks
+     Running tests/c08_budget.rs (target/debug/deps/c08_budget-5e35d5614876c4e2)
+0 tests, 0 benchmarks
+     Running tests/c08_quality_axes.rs (target/debug/deps/c08_quality_axes-abf858f11e52da2c)
+0 tests, 0 benchmarks
+     Running tests/c08_raw_quality.rs (target/debug/deps/c08_raw_quality-55cf44815959b51a)
+raw_export_matches_the_hundred_percent_tile_channel_for_channel: test
+raw_quality_axes_move_in_opposite_directions: test
+
+2 tests, 0 benchmarks
+     Running tests/c08_repair_flow.rs (target/debug/deps/c08_repair_flow-7c9948db91e8df4b)
+0 tests, 0 benchmarks
+     Running tests/c09_workspace.rs (target/debug/deps/c09_workspace-63d010cf90384c3d)
+0 tests, 0 benchmarks
+     Running tests/c10_sync_presets.rs (target/debug/deps/c10_sync_presets-040f84ae3a0ad424)
+0 tests, 0 benchmarks
+     Running tests/c11_export_workflow.rs (target/debug/deps/c11_export_workflow-53e45a1273eb9cdf)
+0 tests, 0 benchmarks
+     Running tests/cold_delivery.rs (target/debug/deps/cold_delivery-66b35717218d3d67)
+cold_9000x5000_decodes_once_with_sample_lease_overlap: test
+small_work_budget_rejects_before_decode_allocation: test
+
+2 tests, 0 benchmarks
+     Running tests/composition_pixels.rs (target/debug/deps/composition_pixels-846feaec0301763a)
+0 tests, 0 benchmarks
+     Running tests/edit_session.rs (target/debug/deps/edit_session-7b8e260d4ef76235)
+0 tests, 0 benchmarks
+     Running tests/exit_export_injection.rs (target/debug/deps/exit_export_injection-ff71416f67381339)
+0 tests, 0 benchmarks
+     Running tests/export_acceptance.rs (target/debug/deps/export_acceptance-2e123f5232635733)
+0 tests, 0 benchmarks
+     Running tests/fix03_export_exec.rs (target/debug/deps/fix03_export_exec-b8e6f42bb31bb254)
+0 tests, 0 benchmarks
+     Running tests/frame_accounting.rs (target/debug/deps/frame_accounting-8d1b3cebb2e8d3c3)
+0 tests, 0 benchmarks
+     Running tests/matrix_e2e.rs (target/debug/deps/matrix_e2e-52e695ca020d99f1)
+v16_raw_axis_changes_cache_key: test
+
+1 test, 0 benchmarks
+     Running tests/observation.rs (target/debug/deps/observation-6f6c1a8cde741d7c)
+0 tests, 0 benchmarks
+     Running tests/pixel_parity.rs (target/debug/deps/pixel_parity-1040dfb62a4a51ed)
+pixel_parity_tickets_exports_and_gui_archive: test
+
+1 test, 0 benchmarks
+     Running tests/point_ops_differential.rs (target/debug/deps/point_ops_differential-b3ac06274223e36e)
+real_ordinary_color_grade_differential: test
+real_raw_axes_positive_negative_reset: test
+
+2 tests, 0 benchmarks
+     Running tests/pressure_interleave.rs (target/debug/deps/pressure_interleave-d62907d4fbb926d2)
+0 tests, 0 benchmarks
+     Running tests/shared_targets.rs (target/debug/deps/shared_targets-b1cc30371c93ad6e)
+raw_composition_with_both_color_groups_shares_one_target: test
+raw_ev_and_temperature_match_region_full_and_export: test
+
+2 tests, 0 benchmarks
+     Running tests/texture_quantitative.rs (target/debug/deps/texture_quantitative-e188d68d87c8688e)
+frozen_fixtures_survive_the_service_pipeline: test
+real_photos_texture_screenshots: test
+
+2 tests, 0 benchmarks
+     Running tests/ui02_style_browser.rs (target/debug/deps/ui02_style_browser-8ee678621cf07bbc)
+0 tests, 0 benchmarks
+     Running tests/viewport.rs (target/debug/deps/viewport-31660ea11a3675e8)
+0 tests, 0 benchmarks
+     Running tests/warm_capacity.rs (target/debug/deps/warm_capacity-439704b50800459f)
+warm_three_images_full_and_fit_reclaim_without_false_release: test
+
+1 test, 0 benchmarks
+     Running tests/work_cache_single_effect.rs (target/debug/deps/work_cache_single_effect-7a9c2f6e9a9653fd)
+real_ordinary_photo_cache_matrix: test
+real_raw_cache_matrix: test
+
+2 tests, 0 benchmarks
+   Doc-tests lumicraft_core
+0 tests, 0 benchmarks
+   Doc-tests lumicraft_desktop_proto_lib
+0 tests, 0 benchmarks
+   Doc-tests lumicraft_service
+0 tests, 0 benchmarks

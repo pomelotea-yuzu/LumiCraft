@@ -1,0 +1,626 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/lib.rs (target/debug/deps/lumicraft_core-94b1563c1f612957)
+analysis::tests::binding_identity_tracks_content_not_acceptance: test
+analysis::tests::rect_edge_bilinear_and_single_row: test
+analysis::tests::rejects_bad_geometry_length_and_values: test
+backend::cpu::tests::grade_is_passthrough_for_now: test
+backend::cpu::tests::unsupported_op_is_reported: test
+color::tests::anchors_and_the_piecewise_knee_are_standard_srgb: test
+color::tests::negatives_are_a_sign_preserving_extension_that_keeps_zero: test
+color::tests::round_trip_holds_for_normal_and_extended_values: test
+color::tests::transfer_is_monotone_across_the_extended_range: test
+curve::tests::channel_curve_touches_only_its_own_channel: test
+curve::tests::extended_values_keep_the_endpoint_offset_instead_of_clamping: test
+curve::tests::lut_equals_the_piecewise_linear_reference_on_the_whole_axis: test
+curve::tests::monotone_control_points_give_a_monotone_no_overshoot_curve: test
+curve::tests::neutral_and_identity_curves_are_bypassed: test
+curve::tests::rgb_curve_applies_before_the_channel_curve: test
+curve::tests::rgb_curve_lifts_midtones_and_keeps_both_endpoints: test
+document::tests::baseline_is_unmodified_and_full_crop_normalizes_away: test
+document::tests::c06_documents_migrate_the_single_gradient_into_one_enabled_region: test
+document::tests::c07_documents_migrate_by_adding_empty_spots_and_neutral_detail: test
+document::tests::color_mix_axes_are_bounded_and_neutral_only_at_zero: test
+document::tests::content_key_ignores_order_and_sign_of_zero_but_not_any_real_change: test
+document::tests::crop_is_a_half_open_integer_rect_inside_the_source_grid: test
+document::tests::crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled: test
+document::tests::curve_points_are_ticks_with_fixed_endpoints_and_strict_order: test
+document::tests::default_document_is_neutral_in_every_slice: test
+document::tests::display_never_carries_user_values: test
+document::tests::framing_bounds_quarter_turns_and_fine_angle: test
+document::tests::global_validation_uses_c05_admission_and_keeps_old_negatives_elsewhere: test
+document::tests::gradient_geometry_rules_reject_degenerate_and_out_of_bounds: test
+document::tests::json_roundtrips_typed_and_rejects_unknown_shapes: test
+document::tests::legacy_documents_parse_validate_on_the_source_grid_and_map_to_neutral_slices: test
+document::tests::new_slices_enter_identity_without_touching_other_slices: test
+document::tests::normalization_collapses_equivalent_compositions: test
+document::tests::scopes_are_a_dimension_not_a_second_key_table: test
+document::tests::weight_is_projection_from_zero_to_one_clamped_at_the_ends: test
+exec::tests::budget_is_checked_against_the_cropped_extent: test
+exec::tests::budget_is_checked_before_allocating: test
+exec::tests::checkerboard_downscale_averages_exactly: test
+exec::tests::color_mix_runs_after_curves_and_before_local_gain: test
+exec::tests::crop_defines_the_composed_grid_and_region_maps_back_to_source: test
+exec::tests::crop_does_not_move_the_gradient_field: test
+exec::tests::crop_outside_the_working_image_is_refused: test
+exec::tests::curves_run_after_point_ops_and_before_local_gain: test
+exec::tests::detail_plan_reaches_pixels_and_region_matches_full_across_blocks: test
+exec::tests::fine_rotation_keeps_the_centre_and_leaves_the_corners_transparent: test
+exec::tests::fit_applies_neighborhood_plan_against_independent_reference: test
+exec::tests::fit_averages_after_the_curve_not_before_it: test
+exec::tests::fit_averages_after_the_mix_not_before_it: test
+exec::tests::fit_keeps_aspect_and_fits_inside_the_box: test
+exec::tests::fit_matches_independent_linear_area_reference_with_alpha_and_gradient: test
+exec::tests::fit_never_upscales: test
+exec::tests::fit_of_a_rotated_frame_does_not_darken_the_edges: test
+exec::tests::fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule: test
+exec::tests::fit_row_band_peak_is_bounded_and_smaller_than_full_accumulation: test
+exec::tests::fit_with_detail_keeps_opaque_alpha_on_the_r85_geometry: test
+exec::tests::fit_with_identity_detail_equals_plain_fit: test
+exec::tests::full_bands_apply_the_same_curves_as_the_full_target: test
+exec::tests::full_bands_apply_the_same_mix_as_the_full_target: test
+exec::tests::full_bands_stitch_into_the_single_full_result: test
+exec::tests::full_target_delivers_the_untouched_working_image: test
+exec::tests::gradient_still_follows_source_coordinates_after_rotation: test
+exec::tests::half_open_bounds_are_enforced: test
+exec::tests::identity_composition_is_bitwise_identical_to_c03_path: test
+exec::tests::local_gain_follows_source_coordinates_and_leaves_alpha_alone: test
+exec::tests::migrated_single_gradient_matches_the_independent_legacy_reference: test
+exec::tests::neutral_steps_match_the_baseline_execution: test
+exec::tests::ordinary_white_balance_applies_after_ev_and_keeps_alpha: test
+exec::tests::partial_alpha_is_weighted_not_dropped: test
+exec::tests::quarter_turn_reorders_pixels_without_resampling: test
+exec::tests::region_is_one_to_one_and_bit_exact: test
+exec::tests::rotated_fit_with_detail_keeps_opaque_alpha: test
+exec::tests::rotated_output_still_respects_the_pixel_budget: test
+exec::tests::rotated_region_and_full_agree_band_by_band: test
+exec::tests::rotation_carries_transparency_instead_of_inventing_colour: test
+exec::tests::scatter_map_is_a_partition_of_unity: test
+exec::tests::spans_partition_each_axis_without_gaps: test
+exec::tests::strided_input_is_read_through_its_real_row_length: test
+exec::tests::synthetic_probe_survives_the_neutral_fast_path: test
+exec::tests::synthetic_probe_travels_the_shared_seam_into_every_target: test
+exec::tests::target_extent_matches_execute_for_every_target: test
+exec::tests::transparent_pixels_do_not_bleed_colour_into_edges: test
+exec::tests::uniform_field_stays_uniform_under_scaling: test
+exec::tests::uniform_field_with_gain_stays_exact_after_scaling: test
+exposure::tests::chain_audit_catches_double_application: test
+exposure::tests::gain_stays_extended_and_can_exceed_one: test
+exposure::tests::gray_block_scales_by_exactly_two_to_the_ev: test
+exposure::tests::ordinary_source_gets_exactly_one_working_gain: test
+exposure::tests::raw_source_never_adds_a_working_gain_step: test
+exposure::tests::zero_and_non_finite_ev_do_nothing_but_are_still_auditable: test
+geometry::tests::crop_must_lie_inside_the_source_quad: test
+geometry::tests::fine_rotation_grid_is_the_ceiled_bounding_box: test
+geometry::tests::fit_crop_keeps_the_centre_when_angled: test
+geometry::tests::fit_crop_shrinks_inside_the_frame_and_honours_locks: test
+geometry::tests::level_angle_cancels_tilt_and_ignores_direction: test
+geometry::tests::mappings_round_trip_across_quarter_turns_and_angles: test
+geometry::tests::quarter_turns_are_exact_integer_permutations: test
+geometry::tests::reframe_from_the_uncropped_frame_survives_a_coarse_ratio: test
+geometry::tests::reframe_keeps_the_centre_and_the_existing_ratio: test
+geometry::tests::rotating_four_times_returns_to_the_same_composition: test
+geometry::tests::source_footprint_expands_one_tap_and_clips_to_the_source: test
+geometry::tests::zero_fine_angle_is_an_exact_identity_on_the_base_grid: test
+grid::tests::canonical_and_stored_are_inverses_over_whole_grid: test
+grid::tests::corners_are_permuted_distinctly: test
+grid::tests::exif_roundtrip_and_axes: test
+grid::tests::mappings_are_bijections_over_whole_grid: test
+grid::tests::matches_fixture_table_golden_vectors: test
+grid::tests::mirror_only_directions_differ_from_rotation_only: test
+grid::tests::region_is_half_open: test
+grid::tests::region_overflow_does_not_wrap: test
+grid::tests::region_rejects_empty_and_outside_without_clamping: test
+local::tests::brush_accumulates_within_a_stroke_and_erases_in_order: test
+local::tests::brush_may_cross_source_but_limits_reject_whole_region: test
+local::tests::brush_regions_query_only_their_footprint: test
+local::tests::brush_single_point_is_a_disc_and_feathers_out: test
+local::tests::linear_weight_projects_and_clamps: test
+local::tests::local_ops_skip_disabled_and_neutral_regions: test
+local::tests::local_params_are_whitelisted: test
+local::tests::overlapping_regions_accumulate_weights_in_document_order: test
+local::tests::radial_feather_hits_center_edge_and_outside: test
+local::tests::region_ids_are_unique_and_non_zero: test
+local::tests::single_linear_exposure_matches_legacy_gain_bits: test
+local::tests::stroke_paths_are_not_connected_across_breaks: test
+local::tests::tone_exponent_reuses_the_c05_light_response: test
+mix::tests::adjacent_bands_share_one_weighted_adjustment: test
+mix::tests::band_weights_are_continuous_across_every_boundary_and_the_red_wrap: test
+mix::tests::chroma_gate_is_zero_at_gray_and_full_at_the_knee: test
+mix::tests::each_band_leaves_the_far_side_of_the_ring_alone: test
+mix::tests::gray_and_near_extremes_are_inert: test
+mix::tests::hue_centers_match_the_document_ring: test
+mix::tests::hue_shift_moves_blue_toward_purple_and_back: test
+mix::tests::lightness_axes_move_toward_white_and_black: test
+mix::tests::neutral_mix_is_bypassed_and_one_band_activates: test
+mix::tests::single_band_effect_ramps_down_toward_the_neighbour_boundary: test
+mix::tests::sky_blue_saturates_on_the_blue_band_only: test
+mix::tests::three_axes_are_applied_once_from_the_original_hue_and_extended_values_survive: test
+neighborhood::tests::a_cancelled_source_stage_stops_before_producing_pixels: test
+neighborhood::tests::block_cores_tile_the_source_and_halo_clips_at_edges: test
+neighborhood::tests::block_scratch_is_absent_without_stages_and_bounded_when_all_on: test
+neighborhood::tests::box_mean_matches_direct_summation_across_block_boundaries_and_source_edges: test
+neighborhood::tests::clarity_checker_pattern_response: test
+neighborhood::tests::clarity_noise_band_response: test
+neighborhood::tests::clarity_separates_coarse_scale_and_flat_windows: test
+neighborhood::tests::dehaze_moves_haze_and_protects_black: test
+neighborhood::tests::denoise_and_sharpen_are_independent: test
+neighborhood::tests::denoise_reduces_flat_area_noise_but_keeps_edges: test
+neighborhood::tests::identity_ops_reproduce_the_source_without_stages: test
+neighborhood::tests::neighborhood_axes_are_distinct_and_individually_removable: test
+neighborhood::tests::neighborhood_edges_match_independent_truncated_sums_with_alpha: test
+neighborhood::tests::sharpen_raises_detail_without_bright_dark_halos: test
+neighborhood::tests::stage_input_regions_shrink_by_each_active_radius: test
+neighborhood::tests::texture_separates_fine_scale_and_flat_windows: test
+neighborhood::tests::the_decision_table_is_shared_across_blocks_and_bands: test
+neighborhood::tests::the_source_scratch_bound_is_checked_and_bounded: test
+neighborhood::tests::the_worst_case_source_working_set_stays_bounded: test
+neighborhood::tests::three_texture_scratch_total_stays_within_8_mib: test
+neighborhood::tests::zero_quality_axes_leave_the_pixels_untouched: test
+param::tests::display_carries_no_user_data: test
+param::tests::fourteen_keys_are_admitted_for_both_sources: test
+param::tests::insert_is_the_only_writer_and_leaves_set_untouched_on_failure: test
+param::tests::keys_are_frozen_and_unique: test
+param::tests::non_finite_values_are_rejected: test
+param::tests::ordinary_admits_color_offsets_but_raw_axis_entry_stays_separate: test
+param::tests::out_of_range_errors_instead_of_clamping: test
+param::tests::unit_range_default_step_and_applicability_are_recorded: test
+param::tests::unset_reads_the_spec_default: test
+param::tests::wrong_type_is_rejected_not_coerced: test
+pipeline::tests::builds_ops_from_params: test
+pipeline::tests::empty_pipeline_builds_nothing: test
+plan::tests::c08_effects_change_the_imaging_id_but_not_the_develop_key: test
+plan::tests::compiled_plan_owns_its_snapshot: test
+plan::tests::crop_and_gradient_change_the_imaging_identity: test
+plan::tests::curves_and_mix_sit_between_detail_and_local_gradient: test
+plan::tests::develop_inputs_share_the_upstream_field_table: test
+plan::tests::develop_key_ignores_crop_and_gradient_but_not_global_params: test
+plan::tests::digest_is_not_confusable_by_field_boundaries: test
+plan::tests::document_schema_and_engine_must_be_a_known_pair: test
+plan::tests::empty_document_keeps_c03_identity_shape: test
+plan::tests::every_version_tag_and_source_change_is_distinguishable: test
+plan::tests::golden_identity_pins_the_canonical_format: test
+plan::tests::identity_covers_every_frozen_key: test
+plan::tests::identity_survives_across_targets_but_plans_differ: test
+plan::tests::local_regions_enter_imaging_identity_but_not_develop_key: test
+plan::tests::neighborhood_radii_only_include_active_detail_params: test
+plan::tests::neighborhood_steps_follow_designed_order_and_skip_zero: test
+plan::tests::ordinary_white_balance_follows_ev_and_raw_keeps_axes_in_develop: test
+plan::tests::parameter_insertion_order_does_not_change_the_identity: test
+plan::tests::same_values_on_different_source_kinds_are_not_the_same_imaging: test
+plan::tests::steps_follow_develop_local_crop_order: test
+plan::tests::targets_are_validated_before_any_work: test
+plan::tests::three_identity_layers_follow_the_field_table: test
+plan::tests::unknown_parameters_are_refused_and_c05_color_offsets_are_admitted: test
+repair::tests::a_dot_is_replaced_by_its_neighbourhood: test
+repair::tests::a_point_without_a_valid_donor_is_bypassed: test
+repair::tests::canonical_text_separates_points_and_keeps_order: test
+repair::tests::decisions_are_reused_across_queries: test
+repair::tests::duplicate_ids_and_out_of_domain_centers_are_refused: test
+repair::tests::footprint_weight_falls_from_core_to_zero: test
+repair::tests::overlapping_points_compose_in_storage_order: test
+repair::tests::radius_and_count_limits_are_enforced: test
+repair::tests::target_alpha_is_untouched_and_transparent_pixels_are_not_filled: test
+work::tests::absurd_size_overflows_instead_of_allocating: test
+work::tests::budget_limit_rejects_before_allocating: test
+work::tests::debug_output_does_not_leak_pixels: test
+work::tests::estimate_matches_design_arithmetic: test
+work::tests::fully_transparent_pixels_lose_hidden_color: test
+work::tests::gain_can_produce_negative_from_negative: test
+work::tests::gain_keeps_values_above_one: test
+work::tests::padded_stride_rows_roundtrip: test
+work::tests::short_buffer_is_rejected: test
+work::tests::stride_smaller_than_row_is_rejected: test
+work::tests::zero_dimension_is_rejected_before_alloc: test
+
+211 tests, 0 benchmarks
+     Running tests/br01_reference.rs (target/debug/deps/br01_reference-7aa352b9a229b72b)
+composite_fixture_matches_the_frozen_old_orchestration: test
+target_identity_uses_enum_and_parameters_not_final_size: test
+
+2 tests, 0 benchmarks
+     Running tests/c05_reference.rs (target/debug/deps/c05_reference-ebbf6656331ac6b3)
+chroma_adjustments_match_the_frozen_reference_table: test
+contrast_matches_the_frozen_reference_table: test
+contrast_pivots_midgray_and_runs_after_light_with_independent_resets: test
+light_adjustments_match_the_frozen_reference_table: test
+light_combo_reset_equals_rest_only_and_brightness_differs_from_ev: test
+light_ops_at_full_extent_keep_guard_patches_and_neutral_resets: test
+vibrance_weights_low_chroma_and_saturation_is_uniform_with_independent_resets: test
+
+7 tests, 0 benchmarks
+     Running unittests src/lib.rs (target/debug/deps/lumicraft_desktop_proto_lib-af938c7e3b38b396)
+imaging::tests::crop_offset_uses_x0: test
+imaging::tests::fit_preserves_aspect_ratio: test
+imaging::tests::positive_gain_brightens_negative_darkens: test
+imaging::tests::preview_and_export_share_pixel_math: test
+imaging::tests::zero_exposure_roundtrip_is_exact: test
+production::tests::angle_changes_reframe_the_crop_and_return_to_zero: test
+production::tests::archive_attach_failure_is_visible_not_silent: test
+production::tests::aspect_refits_the_current_box_without_growing_it: test
+production::tests::curve_patches_map_the_channel_and_reset_to_null: test
+production::tests::export_target_must_be_absolute_and_match_the_chosen_format: test
+production::tests::leave_poll_never_reports_free_while_dirty: test
+production::tests::level_cancels_the_drawn_slope_and_ignores_direction: test
+production::tests::local_patches_map_ids_geometry_and_params: test
+production::tests::local_patches_reject_bad_keys_and_missing_fields: test
+production::tests::local_scalar_patches_map_to_param_enable_and_remove: test
+production::tests::mix_patches_map_the_band_and_reset_to_neutral: test
+production::tests::mix_patches_reject_unknown_bands_and_out_of_range_axes: test
+production::tests::only_a_settled_leave_verdict_allows_the_window_to_close: test
+production::tests::panel_specs_generate_four_four_three_three_and_three_discs_for_both_sources: test
+production::tests::protocol_stage_names_are_fixed: test
+production::tests::reset_returns_to_the_neutral_full_frame: test
+production::tests::rotate_turns_the_frame_and_carries_the_crop_as_integers: test
+production::tests::stale_export_dialog_is_rejected_by_its_own_session: test
+
+23 tests, 0 benchmarks
+     Running unittests src/main.rs (target/debug/deps/lumicraft_desktop_proto-888ec905dd696500)
+0 tests, 0 benchmarks
+     Running unittests src/lib.rs (target/debug/deps/lumicraft_service-3ecaf20c1e0d9199)
+analysis::tests::same_key_reuses_and_busy_does_not_queue: test
+analysis::tests::true_input_change_advances_generation_but_view_does_not: test
+archive::tests::barrier_writes_inside_transaction_and_survives_killed_commit: test
+archive::tests::corrupt_unknown_schema_and_versions_are_preserved_not_overwritten: test
+archive::tests::current_documents_are_geometry_checked_on_read: test
+archive::tests::gradient_and_crop_survive_the_round_trip_bit_for_bit: test
+archive::tests::identity_matching_distinguishes_clean_replaced_and_matched: test
+archive::tests::legacy_geometry_codec_and_new_group_are_classified: test
+archive::tests::legacy_group_accepts_old_keys_and_refuses_new_key_or_ordinary_wb: test
+archive::tests::open_creates_schema_v1_and_is_idempotent: test
+archive::tests::preset_directory_isolates_bad_rows_and_refuses_duplicate_names: test
+archive::tests::preset_migration_keeps_photo_rows_and_is_idempotent: test
+archive::tests::previous_schema_migrates_on_read_and_version_mixes_are_refused: test
+archive::tests::second_holder_of_same_directory_is_refused_without_touching_db: test
+archive::tests::stale_and_zero_revisions_are_never_reported_as_saved: test
+archive::tests::write_failure_is_reported_and_retry_after_clearing_succeeds: test
+batch_export::tests::names_avoid_other_natural_names_without_disk_probe: test
+batch_export::tests::real_writer_enospc_classification_is_retryable: test
+batch_export::tests::scope_expands_in_workspace_order_and_deduplicates: test
+br03_tests::br03_01_asymmetric_coverage_lands_on_source_pixels_and_ids_track_content: test
+br03_tests::br03_01_rotated_fit_matches_independent_weighting_then_original_sampling: test
+br03_tests::br03_02_aba_taken_binding_draft_mismatch_and_wrong_type_are_rejected: test
+br03_tests::br03_02_late_receipts_and_taken_bindings_cannot_enter_current_context: test
+br03_tests::br03_03_budget_refuses_mask_before_provider_allocation: test
+br03_tests::br03_03_downstream_changes_do_not_reanalyze_and_budget_is_bounded: test
+br03_tests::br03_04_legacy_local_path_stays_analysis_free: test
+budget::tests::export_slot_is_a_separate_limit: test
+budget::tests::external_input_leases_track_overlap_and_peak: test
+budget::tests::leases_return_on_success_and_failure_paths: test
+budget::tests::work_estimate_rejects_overflow_before_allocation: test
+cache::tests::eviction_reclaims_bytes_and_keeps_pixels_available: test
+cache::tests::keys_are_opaque_and_hits_do_not_reallocate: test
+cache::tests::lease_follows_the_last_holder_after_eviction: test
+cache::tests::oversized_entry_is_skipped_not_degraded: test
+cache::tests::reserve_frees_lease_before_budget_precheck: test
+cache::tests::stats_report_resident_bytes_not_always_zero: test
+error::tests::stable_codes_keep_io_identity_and_never_carry_paths: test
+export::tests::cancel_after_publish_cannot_roll_back: test
+export::tests::second_submission_is_busy_without_a_queue: test
+faults::tests::default_injector_is_inert: test
+faults::tests::delay_only_fires_at_the_named_point: test
+fix03_tests::fix03_02_single_cancel_before_publish_leaves_no_file: test
+fix03_tests::fix03_02_stop_after_frozen_success_still_records_published: test
+fix03_tests::fix03_02_stop_observed_during_frozen_execution_is_cancelled: test
+frame::tests::encoder_refuses_pixel_length_mismatch: test
+frame::tests::rejects_truncation_wrong_length_and_wrong_colorspace: test
+frame::tests::roundtrip_preserves_header_pixels_and_metadata: test
+gesture::tests::brush_limits_are_enforced_by_the_ledger_not_truncated: test
+gesture::tests::cancel_before_begin_blocks_the_late_intent_and_duplicate_cancel_is_calm: test
+gesture::tests::cancel_restores_confirmed_state_and_blocks_late_commit: test
+gesture::tests::commit_after_undo_forks_and_clears_redo: test
+gesture::tests::compare_freeze_refuses_undo_and_redo_without_touching_history: test
+gesture::tests::context_invalidation_rejects_late_apply_and_gives_controlled_commit: test
+gesture::tests::crop_outside_the_source_quad_is_refused_as_a_whole: test
+gesture::tests::curves_and_color_bands_only_touch_their_own_slice: test
+gesture::tests::equivalent_composition_forms_do_not_create_revisions: test
+gesture::tests::failed_batch_is_atomic_and_first_batch_leaves_no_draft: test
+gesture::tests::final_target_returning_to_start_commits_zero_revisions: test
+gesture::tests::first_batch_invalid_leaves_no_draft_and_settles_the_intent: test
+gesture::tests::framing_and_crop_land_in_the_same_batch_and_atomically: test
+gesture::tests::freeze_cancels_draft_and_refuses_new_work_until_unfrozen: test
+gesture::tests::full_frame_crop_and_untouched_defaults_stay_unmodified: test
+gesture::tests::history_is_bounded_and_oldest_entries_fall_off: test
+gesture::tests::intent_gesture_commits_latest_complete_target_as_one_revision: test
+gesture::tests::invalid_final_batch_cancels_without_committing_the_old_candidate: test
+gesture::tests::invalid_middle_batch_keeps_candidate_and_does_not_advance_seq: test
+gesture::tests::invalid_new_patches_are_refused_without_leaving_a_draft: test
+gesture::tests::invalid_patches_leave_document_untouched: test
+gesture::tests::invalid_repair_spots_leave_no_partial_write: test
+gesture::tests::leaving_page_cancel_does_not_thaw_the_compare_freeze: test
+gesture::tests::loaded_revision_continues_without_fake_commit: test
+gesture::tests::local_patches_are_located_by_id_and_whitelist_their_params: test
+gesture::tests::middle_invalid_batch_keeps_previous_candidate_and_non_targets: test
+gesture::tests::ninth_local_region_is_refused_as_a_whole: test
+gesture::tests::one_gesture_many_previews_yields_exactly_one_revision: test
+gesture::tests::removing_an_unknown_spot_is_refused: test
+gesture::tests::repair_spots_are_added_replaced_and_removed_by_id: test
+gesture::tests::same_value_and_empty_commit_produce_no_revision: test
+gesture::tests::slow_begin_commits_without_a_draft_and_old_entries_cannot_take_the_token: test
+gesture::tests::stale_tokens_from_other_session_or_older_gesture_are_refused: test
+gesture::tests::toggling_and_overwriting_the_same_values_produce_no_revision: test
+gesture::tests::undo_and_redo_issue_new_revisions_and_restore_full_document: test
+gesture::tests::undo_restores_each_field_independently_without_cross_scope_leak: test
+gesture::tests::zero_empty_and_repeat_batches_do_not_advance_generation: test
+gesture::tests::zeroing_one_key_removes_only_that_key_and_order_keeps_identity: test
+patch::tests::equivalent_values_do_not_count_as_change: test
+patch::tests::invalid_envelopes_are_rejected_before_any_application: test
+patch::tests::patch_json_roundtrip_keeps_explicit_default_intent: test
+patch::tests::selected_default_resets_but_unselected_target_stays: test
+preset::tests::base64_roundtrip_for_short_and_unaligned: test
+preset::tests::fingerprint_tracks_content_and_groups_come_from_keys: test
+preview::tests::newer_intermediate_frame_is_accepted_within_latest_request: test
+preview::tests::old_token_cannot_displace_the_running_task: test
+preview::tests::one_in_flight_one_replacable_pending: test
+preview::tests::stale_frames_and_errors_never_overwrite_the_canvas: test
+save::tests::abandon_removes_unstarted_tasks_but_keeps_in_flight: test
+save::tests::attach_resets_previous_photos_confirmed_revision: test
+save::tests::baseline_revision_is_never_enqueued: test
+save::tests::different_photos_do_not_merge: test
+save::tests::failure_keeps_dirty_state_and_retry_requeues_the_same_revision: test
+save::tests::late_ack_cannot_mark_a_newer_revision_saved: test
+save::tests::path_binding_is_by_content_not_by_display_string: test
+save::tests::same_photo_pending_tasks_are_coalesced_to_the_newest: test
+save::tests::saved_revision_never_regresses: test
+save::tests::sealed_archive_refuses_enqueue_and_settles_waiting: test
+save::tests::unattached_queue_reports_detached: test
+save::tests::waiting_for_a_revision_times_out_instead_of_hanging: test
+tests::c09_budget_and_busy_errors_are_retryable_not_bad_files: test
+tests::cache_hit_eviction_and_version_override: test
+tests::cancel_before_publish_removes_temp_and_late_cancel_is_too_late: test
+tests::composition_reports_rotated_grid_and_the_crop_per_observation: test
+tests::export_freezes_committed_snapshot_and_rejects_second: test
+tests::export_reverifies_source_before_execution: test
+tests::file_faults_leave_no_output_and_next_task_succeeds: test
+tests::fine_rotation_export_matches_preview_and_uses_rgba: test
+tests::open_preview_commit_export_closed_loop: test
+tests::preview_with_a_stale_composition_is_refused_before_it_renders: test
+tests::service_entry_does_not_depend_on_tauri_types: test
+tests::stale_viewport_and_edit_generation_are_refused: test
+tests::switching_source_invalidates_the_previous_geometry: test
+tests::tight_budget_fails_before_allocation_then_recovers: test
+trace::tests::guard_records_stage_without_paths: test
+trace::tests::log_is_bounded: test
+workspace::tests::empty_and_over_limit_groups_are_rejected_whole: test
+workspace::tests::explicit_files_ignore_suffix_and_deduplicate_by_canonical_path: test
+workspace::tests::natural_order_ignores_case_and_orders_numeric_runs: test
+workspace::tests::shallow_directory_keeps_stable_order_and_skips_non_candidates: test
+
+127 tests, 0 benchmarks
+     Running unittests src/bin/archive_child.rs (target/debug/deps/archive_child-490b378679288c4c)
+0 tests, 0 benchmarks
+     Running tests/archive_crash.rs (target/debug/deps/archive_crash-55e998aefb79fce0)
+killed_after_commit_recovers_the_committed_revision: test
+killed_inside_transaction_restores_the_previous_revision: test
+second_process_is_refused_without_touching_the_database: test
+
+3 tests, 0 benchmarks
+     Running tests/br01_legacy.rs (target/debug/deps/br01_legacy-338d9eb0c07ef0a1)
+legacy_edit_reopens_continues_and_reads_back: test
+
+1 test, 0 benchmarks
+     Running tests/br01_service.rs (target/debug/deps/br01_service-c16f66c4108d22c3)
+frozen_fit2048_png_is_the_accepted_snapshot_not_a_later_draft: test
+trial_frame_equals_candidate_pixels_without_touching_confirmed: test
+
+2 tests, 0 benchmarks
+     Running tests/br02_external_inputs.rs (target/debug/deps/br02_external_inputs-09f3c7c7ca091b71)
+accepted_export_uses_frozen_inputs_and_isolates_prepare_failure: test
+no_reference_workflow_survives_a_failed_resource_request: test
+preview_binds_canonical_content_and_rejects_stale_or_wrong_inputs: test
+retries_keep_the_original_frozen_inputs: test
+small_budget_rejects_before_allocation_and_releases_per_item: test
+
+5 tests, 0 benchmarks
+     Running tests/c05_legacy_real.rs (target/debug/deps/c05_legacy_real-29bc12ecff2cdaeb)
+real_c04_archive_opens_without_write_then_migrates: test
+
+1 test, 0 benchmarks
+     Running tests/c05_restart_roundtrip.rs (target/debug/deps/c05_restart_roundtrip-a8646068e5f2bb16)
+real_c04_legacy_pixel_equivalence_then_migrate: test
+real_samples_fourteen_item_roundtrip_and_restart: test
+write_gui_archive_fourteen_item_states_and_references: test
+
+3 tests, 0 benchmarks
+     Running tests/c08_budget.rs (target/debug/deps/c08_budget-5e35d5614876c4e2)
+a_cancelled_export_returns_the_scratch_lease_and_leaves_no_temp_file: test
+a_work_budget_that_only_fits_the_old_path_rejects_the_new_scratch: test
+the_c08_scratch_is_leased_before_allocation_and_returned_afterwards: test
+the_denoise_axis_alone_also_leases_the_source_scratch: test
+the_worst_case_working_set_is_leased_and_bounded: test
+
+5 tests, 0 benchmarks
+     Running tests/c08_quality_axes.rs (target/debug/deps/c08_quality_axes-abf858f11e52da2c)
+denoise_lowers_noise_and_sharpen_raises_detail_independently: test
+the_before_view_carries_no_quality_effect: test
+the_quality_axes_do_not_touch_other_scopes: test
+
+3 tests, 0 benchmarks
+     Running tests/c08_raw_quality.rs (target/debug/deps/c08_raw_quality-55cf44815959b51a)
+raw_export_matches_the_hundred_percent_tile_channel_for_channel: test
+raw_quality_axes_move_in_opposite_directions: test
+
+2 tests, 0 benchmarks
+     Running tests/c08_repair_flow.rs (target/debug/deps/c08_repair_flow-7c9948db91e8df4b)
+a_confirmed_spot_removes_the_defect_and_the_before_view_keeps_it: test
+a_spot_is_persisted_in_the_document_and_undoable: test
+an_out_of_domain_spot_is_refused_without_partial_write: test
+the_exported_png_carries_the_same_repair_as_the_preview: test
+
+4 tests, 0 benchmarks
+     Running tests/c09_workspace.rs (target/debug/deps/c09_workspace-63d010cf90384c3d)
+empty_group_and_unusable_group_do_not_replace_an_open_photo: test
+explicit_paths_deduplicate_and_keep_natural_order: test
+failed_activation_keeps_current_photo_and_can_be_retried: test
+group_open_finds_first_usable_photo_and_marks_bad_entries: test
+old_gesture_cannot_commit_into_a_reactivated_photo: test
+single_open_clears_group_state_but_keeps_per_photo_archive: test
+
+6 tests, 0 benchmarks
+     Running tests/c10_sync_presets.rs (target/debug/deps/c10_sync_presets-040f84ae3a0ad424)
+c10_01_selected_default_resets_and_unselected_stays: test
+c10_02_sync_to_selected_then_independent_continuation: test
+c10_03_invalid_envelopes_are_rejected_before_activation_or_write: test
+c10_03_stop_source_change_and_occupied_target_are_not_reported_as_saved: test
+c10_04_preset_survives_restart_and_other_folder: test
+c10_05_trial_is_cancelable_and_late_commands_cannot_revive_or_clear: test
+
+6 tests, 0 benchmarks
+     Running tests/c11_export_workflow.rs (target/debug/deps/c11_export_workflow-53e45a1273eb9cdf)
+existing_target_is_never_overwritten: test
+fit2048_shrinks_large_images_without_upscaling_small: test
+frozen_snapshots_survive_later_edits_and_selection_changes: test
+frozen_source_refuses_replaced_bytes: test
+retry_after_target_conflict_uses_new_directory: test
+selected_scope_exports_only_confirmed_items: test
+source_change_cannot_be_retried: test
+stale_and_empty_requests_are_rejected_and_second_batch_is_busy: test
+stop_leaves_unrun_items_and_releases_slot: test
+wire_scope_is_an_internally_tagged_object: test
+
+10 tests, 0 benchmarks
+     Running tests/cold_delivery.rs (target/debug/deps/cold_delivery-66b35717218d3d67)
+cold_9000x5000_decodes_once_with_sample_lease_overlap: test
+small_work_budget_rejects_before_decode_allocation: test
+
+2 tests, 0 benchmarks
+     Running tests/composition_pixels.rs (target/debug/deps/composition_pixels-846feaec0301763a)
+crop_and_gradient_survive_save_reopen_without_endpoint_drift: test
+cropped_and_graduated_frame_matches_full_lossless_output_bit_for_bit: test
+draft_is_previewable_but_never_reaches_the_archive: test
+export_freezes_confirmed_revision_and_ignores_active_draft: test
+ordinary_white_balance_directions_and_resets_are_independent: test
+radial_and_brush_regions_match_full_output_and_bypass_when_disabled: test
+translucent_fixture_keeps_alpha_through_crop_and_local_gain: test
+
+7 tests, 0 benchmarks
+     Running tests/edit_session.rs (target/debug/deps/edit_session-7b8e260d4ef76235)
+abandoned_leave_stays_granted_until_the_user_stays: test
+continuous_drag_yields_one_revision_and_cancel_writes_nothing: test
+detached_session_never_traps_the_user_on_leave: test
+failed_batch_keeps_revision_history_generation_and_save_state: test
+incompatible_legacy_record_seals_session_and_never_overwrites: test
+legacy_archive_opens_without_write_and_migrates_on_next_commit: test
+local_regions_survive_reopen_with_breaks_and_continue_editing: test
+open_edit_save_reopen_restores_the_saved_revision: test
+replaced_source_is_reported_and_old_record_survives: test
+retry_after_give_up_requeues_the_unsaved_revision: test
+switching_photos_keeps_states_isolated: test
+unattached_service_still_edits_and_exports_without_persisting: test
+undo_redo_are_new_revisions_and_persist: test
+unreadable_path_is_an_open_failure_not_a_missing_archive: test
+write_failure_leaves_page_dirty_and_retry_recovers: test
+
+15 tests, 0 benchmarks
+     Running tests/exit_export_injection.rs (target/debug/deps/exit_export_injection-ff71416f67381339)
+a_cancelled_draft_invalidates_its_frame_and_its_late_error: test
+budget_rejection_explains_itself_without_touching_the_edit: test
+composition_and_both_colors_reject_and_cancel_without_leasing: test
+export_failure_is_attributed_to_the_task_not_to_the_photo: test
+frames_from_a_replaced_session_cannot_paint_the_new_photo: test
+local_regions_reject_and_cancel_without_leasing: test
+
+6 tests, 0 benchmarks
+     Running tests/export_acceptance.rs (target/debug/deps/export_acceptance-2e123f5232635733)
+accepted_a_survives_confirm_undo_switch_and_same_content_reopen: test
+cancel_interleaving_never_touches_target_or_source: test
+source_and_target_errors_report_on_their_own_tickets: test
+stale_dialogs_and_source_aliases_are_rejected_at_acceptance: test
+
+4 tests, 0 benchmarks
+     Running tests/fix03_export_exec.rs (target/debug/deps/fix03_export_exec-b8e6f42bb31bb254)
+fix03_01_frozen_original_and_fit2048_match_independent_reference: test
+fix03_01_single_full_matches_independent_reference_in_both_formats: test
+
+2 tests, 0 benchmarks
+     Running tests/frame_accounting.rs (target/debug/deps/frame_accounting-8d1b3cebb2e8d3c3)
+ipc_copy_is_leased_at_the_packet_boundary_and_released_with_it: test
+preview_frame_lease_lives_with_the_frame: test
+
+2 tests, 0 benchmarks
+     Running tests/matrix_e2e.rs (target/debug/deps/matrix_e2e-52e695ca020d99f1)
+frontend_view_generation_is_authoritative_after_view_switch_and_source_change: test
+v02_failed_open_does_not_block_next_open: test
+v14_cancel_before_deadline_removes_temporary: test
+v14_export_survives_draft_and_source_switch_during_run: test
+v15_late_frames_and_errors_are_rejected_then_recovered: test
+v16_cache_keys_cover_source_edit_and_target: test
+v16_raw_axis_changes_cache_key: test
+v16b_crop_and_local_change_identity_not_the_develop_cache: test
+v17_budget_and_busy_reject_then_resources_return: test
+v18_existing_target_and_alias_are_never_overwritten: test
+v18_publish_race_has_exactly_one_winner: test
+v18b_source_alias_is_refused_at_acceptance: test
+v19_injected_failures_leave_no_output_and_next_task_succeeds: test
+v20_late_cancel_keeps_published_bytes: test
+
+14 tests, 0 benchmarks
+     Running tests/observation.rs (target/debug/deps/observation-6f6c1a8cde741d7c)
+before_compares_at_the_same_confirmed_coordinates: test
+before_keeps_composition_and_writes_nothing: test
+cancelled_draft_leaves_no_archive_record: test
+cancelled_leave_does_not_thaw_the_compare_lock: test
+compare_freezes_edits_and_resume_restores_them: test
+crop_tool_view_shows_uncropped_frame_with_effects_applied: test
+draft_frames_are_invalidated_by_the_next_state_change: test
+observation_never_changes_export_content: test
+
+8 tests, 0 benchmarks
+     Running tests/pixel_parity.rs (target/debug/deps/pixel_parity-1040dfb62a4a51ed)
+pixel_parity_tickets_exports_and_gui_archive: test
+
+1 test, 0 benchmarks
+     Running tests/point_ops_differential.rs (target/debug/deps/point_ops_differential-b3ac06274223e36e)
+point_ops_match_independent_linear_reference: test
+real_ordinary_color_grade_differential: test
+real_raw_axes_positive_negative_reset: test
+
+3 tests, 0 benchmarks
+     Running tests/pressure_interleave.rs (target/debug/deps/pressure_interleave-d62907d4fbb926d2)
+barrier_one_b_is_superseded_and_c_runs_once: test
+barrier_two_view_change_makes_b_stale_and_c_runs_once: test
+
+2 tests, 0 benchmarks
+     Running tests/shared_targets.rs (target/debug/deps/shared_targets-b1cc30371c93ad6e)
+crop_and_local_carry_point_group_through_targets: test
+dpr_is_diagnostic_and_does_not_change_target_pixels: test
+fit_and_neutral_stay_compatible_with_the_valued_plan: test
+ordinary_ev_and_temperature_match_region_full_and_export: test
+point_group_matches_region_full_and_export_in_design_order: test
+raw_composition_with_both_color_groups_shares_one_target: test
+raw_ev_and_temperature_match_region_full_and_export: test
+
+7 tests, 0 benchmarks
+     Running tests/texture_quantitative.rs (target/debug/deps/texture_quantitative-e188d68d87c8688e)
+b07_quantities_recompute_from_frozen_windows: test
+frozen_fixtures_survive_the_service_pipeline: test
+real_photos_texture_screenshots: test
+
+3 tests, 0 benchmarks
+     Running tests/ui02_style_browser.rs (target/debug/deps/ui02_style_browser-8ee678621cf07bbc)
+ui02_01_large_directory_projects_categories_fingerprint_and_bad_rows: test
+ui02_03_reference_thumbnail_is_bounded_and_lease_is_explicit: test
+ui02_04_barriers_stop_old_begin_and_old_apply_after_cancel: test
+ui02_04_empty_selection_is_rejected_not_treated_as_all: test
+
+4 tests, 0 benchmarks
+     Running tests/viewport.rs (target/debug/deps/viewport-31660ea11a3675e8)
+publish_is_monotonic_and_preview_never_writes_the_view: test
+stale_viewport_or_old_session_cannot_take_a_preview_ticket: test
+
+2 tests, 0 benchmarks
+     Running tests/warm_capacity.rs (target/debug/deps/warm_capacity-439704b50800459f)
+warm_three_images_full_and_fit_reclaim_without_false_release: test
+
+1 test, 0 benchmarks
+     Running tests/work_cache_single_effect.rs (target/debug/deps/work_cache_single_effect-7a9c2f6e9a9653fd)
+real_ordinary_photo_cache_matrix: test
+real_raw_cache_matrix: test
+single_effect_field_table_drives_cache_and_pixels: test
+
+3 tests, 0 benchmarks
+   Doc-tests lumicraft_core
+0 tests, 0 benchmarks
+   Doc-tests lumicraft_desktop_proto_lib
+0 tests, 0 benchmarks
+   Doc-tests lumicraft_service
+0 tests, 0 benchmarks

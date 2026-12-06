@@ -1,0 +1,672 @@
+// FIX04 D3 · 参数、手势与撤销命令：补丁 wire 与翻译器随组。
+use super::*;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParamReq {
+    pub exposure: f32,
+    pub temperature: f32,
+    pub tint: f32,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// 一次编辑补丁的线上形态。`kind` 决定读哪些字段，缺省即"不动这一项"。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchReq {
+    /// "global" | "crop" | "gradient" | "framing" | "curve" | "mix"
+    pub kind: String,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub value: Option<f32>,
+    #[serde(default)]
+    pub x: Option<u32>,
+    #[serde(default)]
+    pub y: Option<u32>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// true ⇒ 清除该项（裁剪回到全图、渐变删除）
+    #[serde(default)]
+    pub clear: Option<bool>,
+    /// `kind = "framing"`：四分之一转与细转（C06 T08）。
+    #[serde(default)]
+    pub quarter_turns: Option<u8>,
+    #[serde(default)]
+    pub angle_tenths: Option<i16>,
+    /// `kind = "curve"`：通道名 `rgb`／`red`／`green`／`blue`（C06 T09）。
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// `kind = "curve"`：控制点；缺省或 `null` 表示重置该通道。
+    #[serde(default)]
+    pub curve: Option<CurveWire>,
+    /// `kind = "mix"`：色域名 `red`…`magenta`（C06 T10）。
+    #[serde(default)]
+    pub band: Option<String>,
+    /// `kind = "mix"`：该色域三轴；缺省或 `null` 表示重置该色域。
+    #[serde(default)]
+    pub adjust: Option<BandAdjustWire>,
+    /// `kind = "local*"`：选区 ID。
+    #[serde(default)]
+    pub id: Option<u32>,
+    /// `kind = "localEnabled"`：目标开关状态。
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// `kind = "localRegion"`：完整几何。
+    #[serde(default)]
+    pub geometry: Option<RegionGeometryWire>,
+    /// `kind = "localRegion"`：局部参数（key → f32），只允许白名单内的 key。
+    #[serde(default)]
+    pub params: Option<std::collections::BTreeMap<String, f32>>,
+    /// `kind = "repairSpot"`：修补点中心（源网格 S，像素中心口径）。
+    #[serde(default)]
+    pub center: Option<WirePoint>,
+    /// `kind = "repairSpot"`：源像素半径（3…64）。
+    #[serde(default)]
+    pub radius: Option<u32>,
+}
+
+/// 选区几何的线上形态：`kind` 决定读哪些字段。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RegionGeometryWire {
+    Linear {
+        start: WirePoint,
+        end: WirePoint,
+    },
+    Radial {
+        center: WirePoint,
+        radius_x: f32,
+        radius_y: f32,
+        feather: f32,
+    },
+    Brush {
+        strokes: Vec<BrushStrokeWire>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrushStrokeWire {
+    pub erase: bool,
+    pub radius: f32,
+    pub feather: f32,
+    pub paths: Vec<Vec<WirePoint>>,
+}
+
+impl RegionGeometryWire {
+    fn into_core(self) -> RegionGeometry {
+        match self {
+            Self::Linear { start, end } => RegionGeometry::Linear {
+                start: GradientEnd {
+                    x: start.x,
+                    y: start.y,
+                },
+                end: GradientEnd { x: end.x, y: end.y },
+            },
+            Self::Radial {
+                center,
+                radius_x,
+                radius_y,
+                feather,
+            } => RegionGeometry::Radial {
+                center: GradientEnd {
+                    x: center.x,
+                    y: center.y,
+                },
+                radius_x,
+                radius_y,
+                feather,
+            },
+            Self::Brush { strokes } => RegionGeometry::Brush {
+                strokes: strokes
+                    .into_iter()
+                    .map(|stroke| BrushStroke {
+                        erase: stroke.erase,
+                        radius: stroke.radius,
+                        feather: stroke.feather,
+                        paths: stroke
+                            .paths
+                            .into_iter()
+                            .map(|path| {
+                                path.into_iter()
+                                    .map(|point| GradientEnd {
+                                        x: point.x,
+                                        y: point.y,
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            },
+        }
+    }
+}
+
+fn local_region_wire(
+    id: u32,
+    enabled: bool,
+    geometry: RegionGeometryWire,
+    params: Option<std::collections::BTreeMap<String, f32>>,
+) -> Result<LocalRegion, &'static str> {
+    let mut set = ParamSet::new();
+    for (key, value) in params.unwrap_or_default() {
+        if !value.is_finite() {
+            return Err("non_finite_param");
+        }
+        let spec = spec_for_str(&key).ok_or("unknown_local_key")?;
+        if !lumicraft_core::LOCAL_PARAM_KEYS.contains(&key.as_str()) {
+            return Err("local_param_not_allowed");
+        }
+        set.insert(&spec.key, ParamValue::F32(value), SourceKind::Ordinary)
+            .map_err(|_| "invalid_local_param")?;
+    }
+    Ok(LocalRegion {
+        id,
+        enabled,
+        geometry: geometry.into_core(),
+        params: set,
+    })
+}
+
+/// 一条点曲线的线上形态：控制点按 x 递增，刻度 0…4096。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurveWire {
+    pub points: Vec<lumicraft_core::CurvePoint>,
+}
+
+/// 一个色域三轴的线上形态；范围沿用 core 的校验，不在协议层另立一套。
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BandAdjustWire {
+    pub hue_shift: i16,
+    pub saturation: i16,
+    pub lightness: i16,
+}
+
+impl BandAdjustWire {
+    fn into_core(self) -> lumicraft_core::BandAdjust {
+        lumicraft_core::BandAdjust {
+            hue_shift: self.hue_shift,
+            saturation: self.saturation,
+            lightness: self.lightness,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WirePoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GestureTokenReq {
+    pub session: u64,
+    pub gesture: u64,
+}
+
+impl GestureTokenReq {
+    const fn token(self) -> GestureToken {
+        GestureToken {
+            session: self.session,
+            gesture: self.gesture,
+        }
+    }
+}
+
+fn token_json(token: GestureToken) -> serde_json::Value {
+    json!({ "session": token.session, "gesture": token.gesture })
+}
+
+/// 线上补丁 → 服务补丁。非法形状在这里就拒，不进账本。
+pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
+    let clear = req.clear.unwrap_or(false);
+    Ok(match req.kind.as_str() {
+        "global" => {
+            let key = req.key.ok_or("global patch needs key")?;
+            let value = req.value.ok_or("global patch needs value")?;
+            if !value.is_finite() {
+                return Err("non_finite_param");
+            }
+            EditPatch::Global {
+                key,
+                value: ParamValue::F32(value),
+            }
+        }
+        "crop" => {
+            if clear {
+                EditPatch::Crop(None)
+            } else {
+                let (Some(x), Some(y), Some(width), Some(height)) =
+                    (req.x, req.y, req.width, req.height)
+                else {
+                    return Err("crop patch needs rect");
+                };
+                EditPatch::Crop(Some(CropRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }))
+            }
+        }
+        "curve" => {
+            let channel = match req.channel.as_deref() {
+                Some("rgb") => lumicraft_core::CurveChannel::Rgb,
+                Some("red") => lumicraft_core::CurveChannel::Red,
+                Some("green") => lumicraft_core::CurveChannel::Green,
+                Some("blue") => lumicraft_core::CurveChannel::Blue,
+                _ => return Err("curve patch needs a known channel"),
+            };
+            EditPatch::Curve {
+                channel,
+                curve: req.curve.map(|curve| lumicraft_core::ToneCurve {
+                    points: curve.points,
+                }),
+            }
+        }
+        "mix" => {
+            let band = match req.band.as_deref() {
+                Some("red") => lumicraft_core::HueBand::Red,
+                Some("orange") => lumicraft_core::HueBand::Orange,
+                Some("yellow") => lumicraft_core::HueBand::Yellow,
+                Some("green") => lumicraft_core::HueBand::Green,
+                Some("cyan") => lumicraft_core::HueBand::Cyan,
+                Some("blue") => lumicraft_core::HueBand::Blue,
+                Some("purple") => lumicraft_core::HueBand::Purple,
+                Some("magenta") => lumicraft_core::HueBand::Magenta,
+                _ => return Err("mix patch needs a known band"),
+            };
+            let adjust = req
+                .adjust
+                .map(BandAdjustWire::into_core)
+                .unwrap_or(lumicraft_core::BandAdjust::NEUTRAL);
+            if adjust.validate().is_err() {
+                return Err("mix patch axes out of range");
+            }
+            EditPatch::ColorBand { band, adjust }
+        }
+        "framing" => {
+            let (Some(quarter_turns), Some(angle_tenths)) = (req.quarter_turns, req.angle_tenths)
+            else {
+                return Err("framing patch needs quarterTurns and angleTenths");
+            };
+            EditPatch::Framing(lumicraft_core::Framing {
+                quarter_turns,
+                angle_tenths,
+            })
+        }
+        "localRegion" => {
+            let id = req.id.ok_or("localRegion patch needs id")?;
+            let geometry = req.geometry.ok_or("localRegion patch needs geometry")?;
+            EditPatch::LocalRegion(local_region_wire(
+                id,
+                req.enabled.unwrap_or(true),
+                geometry,
+                req.params,
+            )?)
+        }
+        "localParam" => {
+            let id = req.id.ok_or("localParam patch needs id")?;
+            let key = req.key.ok_or("localParam patch needs key")?;
+            let value = req.value.ok_or("localParam patch needs value")?;
+            if !value.is_finite() {
+                return Err("non_finite_param");
+            }
+            EditPatch::LocalParam {
+                id,
+                key,
+                value: ParamValue::F32(value),
+            }
+        }
+        "localEnabled" => {
+            let id = req.id.ok_or("localEnabled patch needs id")?;
+            let enabled = req.enabled.ok_or("localEnabled patch needs enabled")?;
+            EditPatch::LocalEnabled { id, enabled }
+        }
+        "localRemove" => {
+            let id = req.id.ok_or("localRemove patch needs id")?;
+            EditPatch::LocalRemove { id }
+        }
+        "repairSpot" => {
+            let id = req.id.ok_or("repairSpot patch needs id")?;
+            let center = req.center.ok_or("repairSpot patch needs center")?;
+            let radius = req.radius.ok_or("repairSpot patch needs radius")?;
+            EditPatch::RepairSpot(RepairSpot {
+                id,
+                center: GradientEnd {
+                    x: center.x,
+                    y: center.y,
+                },
+                radius,
+            })
+        }
+        "repairRemove" => {
+            let id = req.id.ok_or("repairRemove patch needs id")?;
+            EditPatch::RepairRemove { id }
+        }
+        _ => return Err("unknown_patch_kind"),
+    })
+}
+
+/// 6.1：写草稿参数。三个 key 都是 C03 冻结的稳定标识。
+#[tauri::command]
+pub fn prod_set_params(
+    state: State<'_, ProdState>,
+    req: ParamReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    for (key, value) in [
+        ("exposure.ev", req.exposure),
+        ("color.temperature", req.temperature),
+        ("color.tint", req.tint),
+    ] {
+        if !value.is_finite() {
+            return Err(state.fail(ServiceError::Fault("non_finite_param")));
+        }
+        state
+            .service
+            .set_param(key, ParamValue::F32(value))
+            .map_err(|e| state.fail(e))?;
+    }
+    Ok(json!({ "draft": "set" }))
+}
+
+/// 6.1：确认快照。导出只接受这里交出去的已提交值。
+#[tauri::command]
+pub fn prod_commit(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
+    let snapshot = state.service.commit().map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "imagingId": snapshot.imaging_id(),
+        "revision": snapshot.revision,
+        "renderGeneration": state.service.render_generation(),
+        "planId": lumicraft_core::RenderPlan::compile(&snapshot, RenderTarget::Full)
+            .map(|p| p.plan_id)
+            .unwrap_or_default(),
+    }))
+}
+
+/// 7.x（C04 2.2）：开始一次手势。同一次拖动内的所有预览共用这个令牌。
+#[tauri::command]
+pub fn prod_gesture_begin(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let token = state.service.begin_gesture().map_err(|e| state.fail(e))?;
+    Ok(token_json(token))
+}
+
+/// 把一批补丁应用到草稿并回一份候选文档；渲染仍由 `prod_preview` 走同一条路。
+#[tauri::command]
+pub fn prod_gesture_apply(
+    state: State<'_, ProdState>,
+    token: GestureTokenReq,
+    patches: Vec<PatchReq>,
+) -> Result<serde_json::Value, String> {
+    if patches.is_empty() || patches.len() > 8 {
+        return Err(state.fail(ServiceError::Fault("bad_patch_batch")));
+    }
+    let mut built = Vec::with_capacity(patches.len());
+    for req in patches {
+        built.push(to_patch(req).map_err(|code| state.fail(ServiceError::Fault(code)))?);
+    }
+    let draft = state
+        .service
+        .draft_apply(token.token(), &built)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "draft": document_json(&draft),
+        "renderGeneration": state.service.render_generation(),
+    }))
+}
+
+/// 确认手势：有效变更才产生修订并排队自动保存。
+#[tauri::command]
+pub fn prod_gesture_commit(
+    state: State<'_, ProdState>,
+    token: GestureTokenReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .draft_commit(token.token())
+        .map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    Ok(json!({
+        "outcome": if matches!(outcome, CommitOutcome::Committed { .. }) { "committed" } else { "unchanged" },
+        "revision": snapshot.revision,
+        "imagingId": snapshot.imaging_id(),
+        "document": state.service.document().map(|d| document_json(&d)),
+        "renderGeneration": state.service.render_generation(),
+        "save": save_state_json(&state.service.save_state()),
+    }))
+}
+
+/// 取消手势：草稿丢弃、令牌失效，画面回到确认状态。
+#[tauri::command]
+pub fn prod_gesture_cancel(
+    state: State<'_, ProdState>,
+    token: GestureTokenReq,
+) -> Result<serde_json::Value, String> {
+    let restored = state
+        .service
+        .draft_cancel(token.token())
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "document": document_json(&restored) }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentBeginReq {
+    pub intent: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentApplyReq {
+    pub token: GestureTokenReq,
+    pub intent: u64,
+    pub seq: u64,
+    pub patches: Vec<PatchReq>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentRefReq {
+    pub intent: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentCommitReq {
+    pub token: GestureTokenReq,
+    pub intent: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// 登记一次显式意图（会话内单调编号）；不建草稿。
+#[tauri::command]
+pub fn prod_gesture_begin_intent(
+    state: State<'_, ProdState>,
+    req: IntentBeginReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let token = state
+        .service
+        .begin_gesture_intent(req.intent)
+        .map_err(|e| state.fail(e))?;
+    Ok(token_json(token))
+}
+
+/// 应用一批补丁：整批校验、序号严格递增；首批非法不建草稿。
+#[tauri::command]
+pub fn prod_gesture_apply_intent(
+    state: State<'_, ProdState>,
+    req: IntentApplyReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    if req.patches.is_empty() || req.patches.len() > 8 {
+        return Err(state.fail(ServiceError::Fault("bad_patch_batch")));
+    }
+    let mut built = Vec::with_capacity(req.patches.len());
+    for patch in req.patches {
+        built.push(to_patch(patch).map_err(|code| state.fail(ServiceError::Fault(code)))?);
+    }
+    let draft = state
+        .service
+        .draft_apply_intent(req.token.token(), req.intent, req.seq, &built)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "draft": document_json(&draft),
+        "renderGeneration": state.service.render_generation(),
+    }))
+}
+
+/// 确认显式意图；重复结束返回 `unchanged` 回执。
+#[tauri::command]
+pub fn prod_gesture_commit_intent(
+    state: State<'_, ProdState>,
+    req: IntentCommitReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let outcome = state
+        .service
+        .draft_commit_intent(req.token.token(), req.intent)
+        .map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    Ok(json!({
+        "outcome": if matches!(outcome, CommitOutcome::Committed { .. }) { "committed" } else { "unchanged" },
+        "revision": snapshot.revision,
+        "imagingId": snapshot.imaging_id(),
+        "document": state.service.document().map(|d| document_json(&d)),
+        "renderGeneration": state.service.render_generation(),
+        "save": save_state_json(&state.service.save_state()),
+    }))
+}
+
+/// 取消显式意图（可早于 begin 抵达）。
+#[tauri::command]
+pub fn prod_gesture_cancel_intent(
+    state: State<'_, ProdState>,
+    req: IntentRefReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let restored = state
+        .service
+        .draft_cancel_intent(req.intent)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "document": document_json(&restored) }))
+}
+
+/// 撤销：恢复完整文档内容并作为新修订发布（同时排队保存）。
+#[tauri::command]
+pub fn prod_undo(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
+    let record = state.service.undo().map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    Ok(json!({
+        "revision": record.revision,
+        "imagingId": snapshot.imaging_id(),
+        "document": document_json(&record.document),
+        "history": {"undo": state.service.undo_depth(), "redo": state.service.redo_depth()},
+        "renderGeneration": state.service.render_generation(),
+        "save": save_state_json(&state.service.save_state()),
+    }))
+}
+
+/// 重做。
+#[tauri::command]
+pub fn prod_redo(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
+    let record = state.service.redo().map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    Ok(json!({
+        "revision": record.revision,
+        "imagingId": snapshot.imaging_id(),
+        "document": document_json(&record.document),
+        "history": {"undo": state.service.undo_depth(), "redo": state.service.redo_depth()},
+        "renderGeneration": state.service.render_generation(),
+        "save": save_state_json(&state.service.save_state()),
+    }))
+}
+
+/// 保存状态与历史深度（UI 的「未保存／保存中／已保存／保存失败」角标）。
+/// 推进编辑上下文：切图、切工具／选区、取景或构图变化、Esc、捕获丢失与切「前」时调用。
+///
+/// 服务在同一状态锁内取消未确认草稿；此前已确认的修订不回滚，之后到达的旧确认被拒。
+#[tauri::command]
+pub fn prod_edit_context_bump(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let context = state
+        .service
+        .invalidate_edit_context()
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "context": context,
+        "renderGeneration": state.service.render_generation(),
+    }))
+}
+
+#[tauri::command]
+pub fn prod_edit_status(state: State<'_, ProdState>) -> serde_json::Value {
+    json!({
+        "revision": state.service.revision(),
+        "save": save_state_json(&state.service.save_state()),
+        "history": {"undo": state.service.undo_depth(), "redo": state.service.redo_depth()},
+        "archive": note_json(&state.service.archive_note()),
+        "archiveAttached": state.service.archive_attached(),
+        "archiveAttachError": state.archive_attach_error(),
+        "dirty": state.service.has_unsaved_edits(),
+        "renderGeneration": state.service.render_generation(),
+        "editContext": state.service.edit_context(),
+        "freeze": freeze_json(&state.service),
+    })
+}

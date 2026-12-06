@@ -1,0 +1,739 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::cast_possible_truncation,
+    clippy::manual_let_else,
+    clippy::match_wildcard_for_single_variants,
+    clippy::trivially_copy_pass_by_ref
+)]
+
+use super::*;
+use lumicraft_io::Faults;
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+fn png_2x2(rgba: &[u8; 4]) -> Vec<u8> {
+    let mut ihdr = Vec::new();
+    ihdr.write_all(&2u32.to_be_bytes()).unwrap();
+    ihdr.write_all(&2u32.to_be_bytes()).unwrap();
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut raw = Vec::new();
+    for _ in 0..2 {
+        raw.push(0u8);
+        raw.extend_from_slice(rgba);
+        raw.extend_from_slice(rgba);
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (tag, body) in [
+        (&b"IHDR"[..], &ihdr[..]),
+        (&b"IDAT"[..], &compress(&raw)[..]),
+        (&b"IEND"[..], &[][..]),
+    ] {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(tag);
+        chunk.extend_from_slice(body);
+        let crc = crc32(tag, body);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&chunk);
+    }
+    out
+}
+
+fn compress(raw: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    let mut e = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(raw).unwrap();
+    e.finish().unwrap()
+}
+
+fn crc32(tag: &[u8], body: &[u8]) -> u32 {
+    let mut h = 0xFFFF_FFFFu32;
+    for b in tag.iter().chain(body.iter()) {
+        h ^= u32::from(*b);
+        for _ in 0..8 {
+            h = (h >> 1) ^ (0xEDB8_8320 & (h & 1).wrapping_neg());
+        }
+    }
+    !h
+}
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn dir(tag: &str) -> PathBuf {
+    let n = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+    let p = std::env::temp_dir().join(format!(
+        "lumicraft-service-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn open_service(rgba: &[u8; 4]) -> (PathBuf, EditorService) {
+    let d = dir("open");
+    let path = d.join("source.png");
+    std::fs::write(&path, png_2x2(rgba)).unwrap();
+    let service = EditorService::new();
+    service.open(&path).unwrap();
+    (d, service)
+}
+
+fn viewport() -> ViewportSignature {
+    ViewportSignature {
+        width: 4,
+        height: 4,
+        dpr_milli: 2000,
+        pan_x: 0,
+        pan_y: 0,
+    }
+}
+
+fn first_frame(service: &EditorService, seq: u64) -> PreviewFrame {
+    let decision = service
+        .request_preview(
+            seq,
+            viewport(),
+            RenderTarget::Fit {
+                width: 4,
+                height: 4,
+            },
+        )
+        .unwrap();
+    let task = match decision {
+        PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
+    };
+    let frame = service.execute_preview(&task).unwrap();
+    let _ = service.complete_preview(task.token, Ok(frame.clone()));
+    frame
+}
+
+/// 任意尺寸、每像素不同的 PNG：细转取样要靠它看插值，而不是均匀场。
+fn png_rgba(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
+    let mut ihdr = Vec::new();
+    ihdr.write_all(&width.to_be_bytes()).unwrap();
+    ihdr.write_all(&height.to_be_bytes()).unwrap();
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut raw = Vec::new();
+    for y in 0..height as usize {
+        raw.push(0u8);
+        for x in 0..width as usize {
+            raw.extend_from_slice(&pixels[y * width as usize + x]);
+        }
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (tag, body) in [
+        (&b"IHDR"[..], &ihdr[..]),
+        (&b"IDAT"[..], &compress(&raw)[..]),
+        (&b"IEND"[..], &[][..]),
+    ] {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(tag);
+        chunk.extend_from_slice(body);
+        let crc = crc32(tag, body);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&chunk);
+    }
+    out
+}
+
+#[test]
+fn fine_rotation_export_matches_preview_and_uses_rgba() {
+    // 3×3 每像素不同色；细转 20° 后裁到内接框，预览与导出必须逐像素一致
+    let d = dir("rotated");
+    let path = d.join("source.png");
+    let pixels: Vec<[u8; 4]> = (0..9u8).map(|i| [i * 25, 90, 200 - i * 10, 255]).collect();
+    std::fs::write(&path, png_rgba(3, 3, &pixels)).unwrap();
+    let service = EditorService::new();
+    service.open(&path).unwrap();
+
+    let framing = lumicraft_core::Framing {
+        quarter_turns: 0,
+        angle_tenths: 200,
+    };
+    let viewer =
+        lumicraft_core::FrameGeometry::grid_of(lumicraft_core::Extent::new(3, 3), framing).unwrap();
+    let grid = viewer.grid();
+    let crop = lumicraft_core::fit_crop(
+        &viewer,
+        lumicraft_core::CropRect::full(grid.width, grid.height),
+        None,
+    )
+    .unwrap();
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[EditPatch::Framing(framing), EditPatch::Crop(Some(crop))],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
+    let snapshot = service.commit().unwrap();
+    assert_eq!(snapshot.framing, framing);
+    assert_eq!(snapshot.crop, Some(crop));
+
+    // 预览按同一个快照交付：尺寸就是裁框尺寸
+    let frame = first_frame(&service, 1);
+    assert_eq!(
+        (frame.pixels.width, frame.pixels.height),
+        (crop.width, crop.height)
+    );
+
+    let target = d.join("rotated.png");
+    let task = match service
+        .submit_export(ExportSpec {
+            snapshot,
+            format: OutputFormat::Png,
+            target: target.clone(),
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(t) => t,
+        _ => panic!("首个导出必须接纳"),
+    };
+    service.run_export(task.id).unwrap();
+    let bytes = std::fs::read(&target).unwrap();
+    // IHDR：8 字节签名 + 4 长度 + 4 类型 + 4 宽 + 4 高 + 1 位深，下一字节是颜色类型
+    assert_eq!(bytes[25], 6, "有构图角时 PNG 必须用 RGBA，不能走 RGB 快路");
+    let reopened = image::open(&target).unwrap().to_rgba8();
+    assert_eq!(
+        (reopened.width(), reopened.height()),
+        (crop.width, crop.height)
+    );
+    assert_eq!(
+        reopened.as_raw(),
+        &frame.pixels.rgba,
+        "同一确认快照的预览与导出必须逐像素一致"
+    );
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn composition_reports_rotated_grid_and_the_crop_per_observation() {
+    let (d, service) = open_service(&[64, 96, 128, 255]);
+    // 先转 90°：G 与源网格宽高互换，零细转允许缺裁框（O 就等于 G）
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[EditPatch::Framing(lumicraft_core::Framing {
+                quarter_turns: 1,
+                angle_tenths: 0,
+            })],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
+    let after = service.composition(Observation::After).unwrap();
+    assert_eq!((after.source.width, after.source.height), (2, 2));
+    assert_eq!((after.grid.width, after.grid.height), (2, 2));
+    assert_eq!((after.output.width, after.output.height), (2, 2));
+    assert_eq!(after.framing.quarter_turns, 1);
+
+    // 再加细转与裁框：O 是裁框、G 是 ceil 边界框，工具视图看整个 G
+    let framing = lumicraft_core::Framing {
+        quarter_turns: 1,
+        angle_tenths: 200,
+    };
+    let viewer =
+        lumicraft_core::FrameGeometry::grid_of(lumicraft_core::Extent::new(2, 2), framing).unwrap();
+    let grid = viewer.grid();
+    let crop = lumicraft_core::fit_crop(
+        &viewer,
+        lumicraft_core::CropRect::full(grid.width, grid.height),
+        None,
+    )
+    .unwrap();
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[EditPatch::Framing(framing), EditPatch::Crop(Some(crop))],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
+
+    let after = service.composition(Observation::After).unwrap();
+    let crop_view = service.composition(Observation::CropTool).unwrap();
+    assert_eq!(
+        (after.output.width, after.output.height),
+        (crop.width, crop.height),
+        "成片尺寸就是裁框"
+    );
+    assert_eq!(
+        (crop_view.output.width, crop_view.output.height),
+        (after.grid.width, after.grid.height),
+        "工具视图看的是整个 G"
+    );
+    assert_eq!(crop_view.crop, None);
+    assert_ne!(
+        crop_view.composition_id, after.composition_id,
+        "不同几何必须有不同的构图身份"
+    );
+    // 「前」保留构图：几何与「后」一致，只有颜色与局部不同
+    let before = service.composition(Observation::Before).unwrap();
+    assert_eq!(before.composition_id, after.composition_id);
+    assert_eq!(before.edit_generation, after.edit_generation);
+    // 四角是源四边形在 G 里的位置，顺时针且有限
+    for corner in after.quad {
+        assert!(corner[0].is_finite() && corner[1].is_finite());
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn preview_with_a_stale_composition_is_refused_before_it_renders() {
+    let (d, service) = open_service(&[64, 96, 128, 255]);
+    let published = service.publish_viewport(1, viewport()).unwrap();
+    let geometry = service.composition(Observation::After).unwrap();
+    let target = RenderTarget::Fit {
+        width: 4,
+        height: 4,
+    };
+    // 同代几何：接纳
+    assert!(matches!(
+        service.request_preview_composed(
+            1,
+            published,
+            target,
+            Observation::After,
+            &geometry.composition_id,
+            geometry.edit_generation,
+        ),
+        Ok(PreviewDecision::Start(_))
+    ));
+    // 改构图（但还没重新取几何）：旧身份必须被拒，而不是拿旧尺寸钳新视口
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[EditPatch::Framing(lumicraft_core::Framing {
+                quarter_turns: 1,
+                angle_tenths: 0,
+            })],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
+    assert_eq!(
+        service.request_preview_composed(
+            2,
+            published,
+            target,
+            Observation::After,
+            &geometry.composition_id,
+            geometry.edit_generation,
+        ),
+        Err(ServiceError::Stale("composition"))
+    );
+    // 取到新几何后可以开跑
+    let fresh = service.composition(Observation::After).unwrap();
+    // 上一张票仍在飞，新请求进待处理槽也算接纳
+    assert!(matches!(
+        service.request_preview_composed(
+            3,
+            published,
+            target,
+            Observation::After,
+            &fresh.composition_id,
+            fresh.edit_generation,
+        ),
+        Ok(PreviewDecision::Start(_) | PreviewDecision::Queue(_))
+    ));
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn switching_source_invalidates_the_previous_geometry() {
+    let (d, service) = open_service(&[64, 96, 128, 255]);
+    let published = service.publish_viewport(1, viewport()).unwrap();
+    let old = service.composition(Observation::After).unwrap();
+    // 另开一张不同尺寸的图：构图身份与编辑代次都不再属于旧文档
+    let other = d.join("other.png");
+    let pixels: Vec<[u8; 4]> = (0..12).map(|i| [i * 10, 20, 30, 255]).collect();
+    std::fs::write(&other, png_rgba(4, 3, &pixels)).unwrap();
+    service.open(&other).unwrap();
+    let fresh = service.composition(Observation::After).unwrap();
+    assert_ne!(fresh.composition_id, old.composition_id);
+    assert_eq!(
+        service.request_preview_composed(
+            1,
+            published,
+            RenderTarget::Fit {
+                width: 4,
+                height: 4
+            },
+            Observation::After,
+            &old.composition_id,
+            old.edit_generation,
+        ),
+        Err(ServiceError::Stale("composition"))
+    );
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn open_preview_commit_export_closed_loop() {
+    let (d, service) = open_service(&[64, 96, 128, 255]);
+    service
+        .set_param("exposure.ev", ParamValue::F32(1.0))
+        .unwrap();
+    let snapshot = service.commit().unwrap();
+    let decision = service
+        .request_preview(
+            1,
+            viewport(),
+            RenderTarget::Fit {
+                width: 4,
+                height: 4,
+            },
+        )
+        .unwrap();
+    let PreviewDecision::Start(task) = decision else {
+        panic!("首个预览请求必须开跑")
+    };
+    let frame = service.execute_preview(&task).unwrap();
+    assert_eq!(
+        (frame.pixels.width, frame.pixels.height),
+        (2, 2),
+        "只缩不放"
+    );
+    let accepted = service.complete_preview(task.token, Ok(frame));
+    assert!(
+        accepted
+            .events
+            .iter()
+            .any(|e| matches!(e, PreviewEvent::FrameAccepted(_)))
+    );
+
+    let target = d.join("out.png");
+    let spec = ExportSpec {
+        snapshot,
+        format: OutputFormat::Png,
+        target: target.clone(),
+    };
+    let task = match service.submit_export(spec).unwrap() {
+        ExportStart::Accepted(t) => t,
+        _ => panic!("首个导出必须接纳"),
+    };
+    let result = service.run_export(task.id).unwrap();
+    assert_eq!(result.published, target);
+    assert_eq!(result.terminal, TerminalState::Published);
+    let reopened = image::open(&target).unwrap().to_rgba8();
+    assert_eq!((reopened.width(), reopened.height()), (2, 2));
+    let got = reopened.get_pixel(1, 1).0;
+    assert_eq!(got[3], 255, "PNG 保留 alpha");
+    assert!(got[0] > 64, "+1EV 必须真的变亮");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn export_freezes_committed_snapshot_and_rejects_second() {
+    let (d, service) = open_service(&[40, 60, 80, 255]);
+    let a = service.commit().unwrap();
+    let first = d.join("a.png");
+    let task = match service
+        .submit_export(ExportSpec {
+            snapshot: a.clone(),
+            format: OutputFormat::Png,
+            target: first.clone(),
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(t) => t,
+        _ => panic!(),
+    };
+    assert_eq!(
+        service.submit_export(ExportSpec {
+            snapshot: a.clone(),
+            format: OutputFormat::Png,
+            target: d.join("b.png"),
+        }),
+        Ok(ExportStart::Busy)
+    );
+    // 执行前改草稿并提交 B；在途任务仍只能用 A
+    service
+        .set_param("exposure.ev", ParamValue::F32(2.0))
+        .unwrap();
+    let b = service.commit().unwrap();
+    assert_ne!(a.imaging_id(), b.imaging_id());
+    service.run_export(task.id).unwrap();
+    let second = d.join("c.png");
+    let task_b = match service
+        .submit_export(ExportSpec {
+            snapshot: b,
+            format: OutputFormat::Png,
+            target: second.clone(),
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(t) => t,
+        _ => panic!(),
+    };
+    service.run_export(task_b.id).unwrap();
+    let a_bytes = std::fs::read(&first).unwrap();
+    let b_bytes = std::fs::read(&second).unwrap();
+    assert_ne!(a_bytes, b_bytes, "+2EV 的 B 必须与 A 不同");
+    let reopened = image::open(&first).unwrap().to_rgba8();
+    assert!(
+        reopened.get_pixel(0, 0).0[0] < 200,
+        "第一次导出的是 A 而非 B"
+    );
+    assert!(!d.join("b.png").exists(), "忙任务不该产出第二个成片");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn export_reverifies_source_before_execution() {
+    let (d, service) = open_service(&[30, 50, 70, 255]);
+    let snapshot = service.commit().unwrap();
+    let target = d.join("out.png");
+    let task = match service
+        .submit_export(ExportSpec {
+            snapshot,
+            format: OutputFormat::Png,
+            target: target.clone(),
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(t) => t,
+        _ => panic!(),
+    };
+    let source = d.join("source.png");
+    std::fs::write(&source, png_2x2(&[90, 90, 90, 255])).unwrap();
+    let err = service.run_export(task.id).unwrap_err();
+    assert_eq!(err.stable_code(), "io.identity.source_changed");
+    assert!(!target.exists(), "源变了不得发布成片");
+    assert!(!service.export_busy(), "失败后忙状态必须释放");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn cache_hit_eviction_and_version_override() {
+    let (_d, service) = open_service(&[11, 22, 33, 255]);
+    let snapshot = service.commit().unwrap();
+    let a = first_frame(&service, 1).pixels;
+    let b = first_frame(&service, 2);
+    assert_eq!(a, b.pixels, "驱逐与命中都不能改变像素");
+    assert!(service.cache_stats().hits >= 1);
+    assert!(
+        service.evict_work_cache(&snapshot.develop_key()),
+        "显影缓存按键只含上游项"
+    );
+    let c = first_frame(&service, 3).pixels;
+    assert_eq!(a, c, "驱逐后重算必须像素等价");
+
+    let tight = EditorService::with_config(
+        BudgetConfig::default(),
+        FaultInjector::none().with_version_override("probe-2"),
+    );
+    let d2 = dir("version");
+    let source = d2.join("s.png");
+    std::fs::write(&source, png_2x2(&[10, 20, 30, 255])).unwrap();
+    tight.open(&source).unwrap();
+    let before = tight.commit().unwrap().imaging_id();
+    let after = tight.apply_version_override().unwrap();
+    assert_ne!(before, after, "源解释版本切换必须换快照身份");
+    std::fs::remove_dir_all(&d2).ok();
+}
+
+#[test]
+fn stale_viewport_and_edit_generation_are_refused() {
+    let (_d, service) = open_service(&[70, 80, 90, 255]);
+    service.commit().unwrap();
+    let task = match service
+        .request_preview(
+            1,
+            viewport(),
+            RenderTarget::Fit {
+                width: 4,
+                height: 4,
+            },
+        )
+        .unwrap()
+    {
+        PreviewDecision::Start(t) => t,
+        _ => panic!(),
+    };
+    service.bump_view_generation();
+    let done = service.complete_preview(task.token, service.execute_preview(&task));
+    assert!(
+        done.events.iter().any(|e| matches!(
+            e,
+            PreviewEvent::Discarded {
+                reason: preview::RejectReason::StaleView,
+                ..
+            }
+        )),
+        "视图代次变化后旧帧不能上画布"
+    );
+    assert!(
+        matches!(
+            service.request_preview(
+                2,
+                viewport(),
+                RenderTarget::Fit {
+                    width: 4,
+                    height: 4
+                }
+            ),
+            Ok(PreviewDecision::Start(_))
+        ),
+        "新视图的下一帧仍可正常开跑"
+    );
+}
+
+#[test]
+fn tight_budget_fails_before_allocation_then_recovers() {
+    let d = dir("budget");
+    let source = d.join("s.png");
+    std::fs::write(&source, png_2x2(&[5, 5, 5, 255])).unwrap();
+    let tight = BudgetConfig {
+        max_frame_bytes: 1,
+        ..BudgetConfig::default()
+    };
+    let service = EditorService::with_config(tight, FaultInjector::none());
+    service.open(&source).unwrap();
+    service.commit().unwrap();
+    let task = match service
+        .request_preview(
+            1,
+            viewport(),
+            RenderTarget::Fit {
+                width: 4,
+                height: 4,
+            },
+        )
+        .unwrap()
+    {
+        PreviewDecision::Start(t) => t,
+        _ => panic!(),
+    };
+    assert_eq!(
+        service.execute_preview(&task).unwrap_err(),
+        ServiceError::Budget("preview_frame")
+    );
+    assert_eq!(
+        service.budget_snapshot().preview_frame,
+        0,
+        "归还后不得留占用"
+    );
+    assert!(service.budget_snapshot().rejects > 0);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn file_faults_leave_no_output_and_next_task_succeeds() {
+    for fault in [
+        Faults::BeforeWrite,
+        Faults::DuringWrite,
+        Faults::OnSync,
+        Faults::BeforeLink,
+    ] {
+        let d = dir("fault");
+        let source = d.join("s.png");
+        std::fs::write(&source, png_2x2(&[20, 40, 60, 255])).unwrap();
+        let service = EditorService::with_config(
+            BudgetConfig::default(),
+            FaultInjector::none().with_file_fault(fault),
+        );
+        service.open(&source).unwrap();
+        let snapshot = service.commit().unwrap();
+        let target = d.join("out.png");
+        let task = match service
+            .submit_export(ExportSpec {
+                snapshot,
+                format: OutputFormat::Png,
+                target: target.clone(),
+            })
+            .unwrap()
+        {
+            ExportStart::Accepted(t) => t,
+            _ => panic!(),
+        };
+        assert!(service.run_export(task.id).is_err(), "{fault:?} 必须失败");
+        assert!(!target.exists(), "{fault:?} 留下了成片名");
+        assert!(!service.export_busy());
+        let leftovers: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".lumicraft-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{fault:?} 留下了临时文件");
+        std::fs::remove_dir_all(&d).ok();
+    }
+}
+
+#[test]
+fn cancel_before_publish_removes_temp_and_late_cancel_is_too_late() {
+    let (d, _ignored) = open_service(&[60, 70, 80, 255]);
+    let source = d.join("source.png");
+    let delayed = Arc::new(EditorService::with_config(
+        BudgetConfig::default(),
+        FaultInjector::none().with_delay(FaultPoint::BeforePublish, Duration::from_millis(200)),
+    ));
+    delayed.open(&source).unwrap();
+    let snapshot = delayed.commit().unwrap();
+    let target = d.join("cancelled.png");
+    let task = match delayed
+        .submit_export(ExportSpec {
+            snapshot,
+            format: OutputFormat::Png,
+            target: target.clone(),
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(t) => t,
+        _ => panic!(),
+    };
+    let worker = {
+        let service = Arc::clone(&delayed);
+        let id = task.id;
+        std::thread::spawn(move || service.run_export(id))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!worker.is_finished(), "注入的发布前延迟应仍在等待");
+    assert_eq!(delayed.cancel_export(task.id), CancelOutcome::Pending);
+    let result = worker.join().unwrap();
+    assert_eq!(result, Err(ServiceError::Cancelled("export")));
+    assert!(!target.exists(), "截止点之前取消不得留下成片");
+    assert!(!delayed.export_busy(), "失败／取消后忙状态必须释放");
+
+    // 发布成功后迟到取消
+    let normal = EditorService::new();
+    normal.open(&source).unwrap();
+    let snapshot = normal.commit().unwrap();
+    let target2 = d.join("published.png");
+    let t2 = match normal
+        .submit_export(ExportSpec {
+            snapshot,
+            format: OutputFormat::Png,
+            target: target2.clone(),
+        })
+        .unwrap()
+    {
+        ExportStart::Accepted(t) => t,
+        _ => panic!(),
+    };
+    normal.run_export(t2.id).unwrap();
+    assert_eq!(normal.cancel_export(t2.id), CancelOutcome::TooLate);
+    assert!(target2.exists(), "迟到取消不得回滚成片");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn service_entry_does_not_depend_on_tauri_types() {
+    // 编译期事实：本 crate 的依赖只有 core 与 io（见 Cargo.toml）。
+    let service = EditorService::new();
+    assert!(!service.export_busy());
+    assert_eq!(service.open_info(), None);
+    assert_eq!(service.committed(), None);
+}
+
+#[test]
+fn c09_budget_and_busy_errors_are_retryable_not_bad_files() {
+    assert!(is_retryable(&ServiceError::Budget("work")));
+    assert!(is_retryable(&ServiceError::Busy("workspace.switch")));
+    assert!(is_retryable(&ServiceError::Cancelled("workspace.open")));
+    assert!(!is_retryable(&ServiceError::Fault("io.decode.corrupt")));
+}

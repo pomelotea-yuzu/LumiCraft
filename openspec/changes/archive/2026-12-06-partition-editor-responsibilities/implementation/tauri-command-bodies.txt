@@ -1,0 +1,5 @@
+# FIX04 T04 · 命令体对照
+
+- 迁移前 55 个生产命令，迁移后 55 个；缺失 []，新增 []。
+- 规范化空白后函数体差异：0 项 []。
+- 仅有的可见性调整：open_json / resolve_export_target / export_session_guard / compose_next / to_patch 改为 pub(super)，供 production::tests 受限导入。

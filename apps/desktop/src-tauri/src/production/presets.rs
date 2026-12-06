@@ -1,0 +1,303 @@
+// FIX04 D3 · 预设、同步与试用命令：专属 wire 与回执组装随组。
+use super::*;
+
+/// C10：命名保存所选项的服务端快照请求。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetSaveReq {
+    pub name: String,
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+    #[serde(default)]
+    pub edit_context: Option<u64>,
+}
+
+/// C10：试用控制命令；`intent` 由前端在发请求前分配，服务按水位拒绝迟到请求。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetTrialReq {
+    pub preset_id: String,
+    pub intent: u64,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+    #[serde(default)]
+    pub edit_context: Option<u64>,
+    #[serde(default)]
+    pub base_revision: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetTrialCancelReq {
+    pub intent: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
+    #[serde(default)]
+    pub edit_context: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetApplyReq {
+    pub intent: u64,
+    pub token: u64,
+    #[serde(default)]
+    pub activation: Option<u64>,
+    #[serde(default)]
+    pub edit_context: Option<u64>,
+    #[serde(default)]
+    pub base_revision: Option<u64>,
+}
+
+/// UI02：参考小图请求；指纹不符的迟到回包在服务侧拒绝。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetThumbReq {
+    pub preset_id: String,
+    pub patch_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetThumbReleaseReq {
+    pub token: u64,
+}
+
+/// C10：项选择器的稳定 key、标签与当前已确认值（不读草稿、不读圆盘位置）。
+#[tauri::command]
+pub fn prod_preset_candidates(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let document = state
+        .service
+        .document()
+        .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    let items: Vec<serde_json::Value> = lumicraft_core::C05_KEYS
+        .iter()
+        .map(|key| {
+            let spec = lumicraft_core::spec_for_str(key).expect("C05 key 已注册");
+            let value = document
+                .global
+                .get(&spec.key)
+                .and_then(ParamValue::as_f32)
+                .unwrap_or(spec.default);
+            json!({
+                "key": key,
+                "label": label_of(key),
+                "value": value,
+                "default": spec.default,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "formatVersion": lumicraft_service::PATCH_FORMAT_VERSION,
+        "items": items,
+    }))
+}
+
+/// C10：把当前确认编辑的所选参数命名保存为本机预设。
+#[tauri::command]
+pub fn prod_preset_save(
+    state: State<'_, ProdState>,
+    req: PresetSaveReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let record = state
+        .service
+        .save_preset(&req.name, &req.keys, req.activation, req.edit_context)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "id": record.id,
+        "name": record.name,
+        "formatVersion": record.patch.format_version,
+    }))
+}
+
+/// C10：预设短列表。坏项按条给出原因，不能试用或应用。
+#[tauri::command]
+pub fn prod_preset_list(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let entries = state.service.list_presets().map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "items": entries.iter().map(|entry| json!({
+            "id": entry.id,
+            "name": entry.name,
+            "usable": entry.usable,
+            "reason": entry.reason,
+            "patchId": entry.patch_id,
+            "keys": entry.keys,
+            "categories": entry.categories,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// UI02：按预设补丁生成参考小图，载荷租约保留到前端明确归还。
+#[tauri::command]
+pub fn prod_preset_thumbnail(
+    state: State<'_, ProdState>,
+    req: PresetThumbReq,
+) -> Result<serde_json::Value, String> {
+    let thumb = state
+        .service
+        .preset_thumbnail(&req.preset_id, &req.patch_id)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "token": thumb.token,
+        "patchId": thumb.patch_id,
+        "pngBase64": thumb.png_base64,
+        "bytes": thumb.bytes,
+    }))
+}
+
+/// UI02：前端已收取或丢弃载荷时归还实际的 IPC 租约。
+#[tauri::command]
+pub fn prod_preset_thumb_release(
+    state: State<'_, ProdState>,
+    req: PresetThumbReleaseReq,
+) -> serde_json::Value {
+    json!({ "released": state.service.release_preset_thumbnail(req.token) })
+}
+
+fn trial_ack_json(ack: &lumicraft_service::TrialAck) -> serde_json::Value {
+    json!({
+        "token": ack.token,
+        "intent": ack.intent,
+        "activationId": ack.activation_id,
+        "editContext": ack.edit_context,
+        "baseRevision": ack.base_revision,
+        "renderGeneration": ack.render_generation,
+        "keys": ack.keys,
+    })
+}
+
+/// C10：开始／换项试用。候选只供预览，不确认、不保存、不影响导出。
+#[tauri::command]
+pub fn prod_preset_trial(
+    state: State<'_, ProdState>,
+    req: PresetTrialReq,
+) -> Result<serde_json::Value, String> {
+    let ack = state
+        .service
+        .trial_begin(
+            req.intent,
+            &req.preset_id,
+            &req.keys,
+            req.activation,
+            req.edit_context,
+            req.base_revision,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(trial_ack_json(&ack))
+}
+
+/// C10：取消试用，回到确认态；先到的取消会挡住迟到的旧开始。
+#[tauri::command]
+pub fn prod_preset_trial_cancel(
+    state: State<'_, ProdState>,
+    req: PresetTrialCancelReq,
+) -> Result<serde_json::Value, String> {
+    let ack = state
+        .service
+        .trial_cancel(req.intent, req.activation, req.edit_context)
+        .map_err(|e| state.fail(e))?;
+    Ok(trial_ack_json(&ack))
+}
+
+/// C10：切工具、离页或离开面板时作废试用，回到确认态。
+#[tauri::command]
+pub fn prod_preset_trial_invalidate(state: State<'_, ProdState>) -> serde_json::Value {
+    state.service.invalidate_trial();
+    json!({ "invalidated": true })
+}
+
+/// C10：明确应用有效试用，走单图确认与自动保存。
+#[tauri::command]
+pub fn prod_preset_apply(
+    state: State<'_, ProdState>,
+    req: PresetApplyReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .trial_apply(
+            req.intent,
+            req.token,
+            req.activation,
+            req.edit_context,
+            req.base_revision,
+        )
+        .map_err(|e| state.fail(e))?;
+    let (revision, changed) = match outcome {
+        CommitOutcome::Committed {
+            revision, changed, ..
+        } => (revision, changed),
+        CommitOutcome::Unchanged { revision, .. } => (revision, false),
+    };
+    Ok(json!({
+        "revision": revision,
+        "changed": changed,
+        "renderGeneration": state.service.render_generation(),
+        "saveState": save_state_json(&state.service.save_state()),
+    }))
+}
+
+/// C10：同步批次结果的可读回执。
+fn sync_batch_json(batch: &lumicraft_service::SyncBatch) -> serde_json::Value {
+    let outcome = |item: &lumicraft_service::SyncItem| match &item.outcome {
+        SyncOutcome::Saved { revision } => json!({ "kind": "saved", "revision": revision }),
+        SyncOutcome::Unchanged => json!({ "kind": "unchanged" }),
+        SyncOutcome::Skipped { reason } => json!({ "kind": "skipped", "reason": reason }),
+        SyncOutcome::Failed { reason } => json!({ "kind": "failed", "reason": reason }),
+        SyncOutcome::NotRun => json!({ "kind": "not_run" }),
+    };
+    json!({
+        "id": batch.id,
+        "done": batch.done,
+        "stopped": batch.stopped,
+        "items": batch.items.iter().map(|item| json!({
+            "photoId": item.photo_id,
+            "outcome": outcome(item),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// C10：确认后接纳一次按项同步，并在后台工作位串行运行。
+#[tauri::command]
+pub fn prod_sync_begin(
+    state: State<'_, ProdState>,
+    req: SyncRequest,
+) -> Result<serde_json::Value, String> {
+    let job = state.service.sync_begin(req).map_err(|e| state.fail(e))?;
+    let targets: Vec<serde_json::Value> = job
+        .targets
+        .iter()
+        .map(|target| json!({ "photoId": target.photo_id }))
+        .collect();
+    let id = job.id;
+    state.service.sync_start(id).map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "id": id,
+        "targets": targets,
+        "activationId": job.activation_id,
+        "editContext": job.edit_context,
+        "keys": job.patch.entries.keys().collect::<Vec<_>>(),
+    }))
+}
+
+/// C10：读批次回执；已结算或编号不符返回 `null`。
+#[tauri::command]
+pub fn prod_sync_status(state: State<'_, ProdState>, id: u64) -> Result<serde_json::Value, String> {
+    Ok(state
+        .service
+        .sync_status(id)
+        .as_ref()
+        .map(sync_batch_json)
+        .unwrap_or_default())
+}
+
+/// C10：停止剩余目标；已提交项保留。
+#[tauri::command]
+pub fn prod_sync_stop(state: State<'_, ProdState>, id: u64) -> Result<serde_json::Value, String> {
+    state.service.sync_stop(id).map_err(|e| state.fail(e))?;
+    Ok(json!({ "stopped": true }))
+}

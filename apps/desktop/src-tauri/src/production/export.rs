@@ -1,0 +1,272 @@
+// FIX04 D3 · 导出命令与目标/会话核对：不触碰 FIX03 的执行链。
+use super::*;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportReq {
+    pub output_name: String,
+    /// "png" | "jpeg"
+    pub format: String,
+    /// 打开文件对话框之前记下的会话身份（原片 sha256）。迟到对话框不得替另一张照片接纳。
+    pub session: String,
+    /// 原生"另存为"返回的绝对路径；为空时落进默认导出目录（供自动化复跑）。
+    #[serde(default)]
+    pub target_path: Option<String>,
+}
+
+/// 导出目标的唯一解析入口：原生对话框给了绝对路径就用它，否则落进默认导出目录。
+/// 用户在对话框里改名会改掉扩展名，这里要求扩展名与所选格式一致，避免"选的是 PNG
+/// 却写出一个 `.jpg` 名字"的歧义文件。
+pub(super) fn resolve_export_target(
+    req: &ExportReq,
+    format: OutputFormat,
+    default_dir: &Path,
+) -> Result<PathBuf, ServiceError> {
+    let chosen = req.target_path.as_deref().unwrap_or_default();
+    let target = if chosen.is_empty() {
+        default_dir.join(format!(
+            "{}.{}",
+            sanitize_name(&req.output_name),
+            format.extension()
+        ))
+    } else {
+        let path = PathBuf::from(chosen);
+        if !path.is_absolute() {
+            return Err(ServiceError::Fault("target_not_absolute"));
+        }
+        let suffix = path
+            .extension()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let accepted: &[&str] = match format {
+            OutputFormat::Png => &["png"],
+            OutputFormat::Jpeg => &["jpg", "jpeg"],
+        };
+        if !accepted.contains(&suffix.as_str()) {
+            return Err(ServiceError::Fault("target_format_mismatch"));
+        }
+        path
+    };
+    Ok(target)
+}
+
+/// 会话令牌先对：迟到的文件对话框不能替另一张照片接纳（设计 §1、W06）。
+/// T30 把判定提成纯函数：壳层拒绝与服务层接纳点复核共用同一语义。
+/// C09 D3：导出令牌只认 activation_id。内容身份 A→B→A 会复用，不能当会话令牌。
+pub(super) fn export_session_guard(
+    current: Option<&str>,
+    req_session: &str,
+) -> Result<(), ServiceError> {
+    let Some(activation) = current else {
+        return Err(ServiceError::NoSession);
+    };
+    if req_session != activation {
+        return Err(ServiceError::Stale("export_session"));
+    }
+    Ok(())
+}
+
+/// 6.1：单张后台导出。成功发布前可由 6.2 的取消入口打断。
+#[tauri::command]
+pub fn prod_export(
+    app: AppHandle,
+    state: State<'_, ProdState>,
+    req: ExportReq,
+) -> Result<u64, String> {
+    let activation = state.service.activation_id().to_string();
+    export_session_guard(Some(&activation), &req.session).map_err(|e| state.fail(e))?;
+    let snapshot = state
+        .service
+        .committed()
+        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    let format = match req.format.as_str() {
+        "png" => OutputFormat::Png,
+        "jpeg" => OutputFormat::Jpeg,
+        _ => return Err(state.fail(ServiceError::Fault("unsupported_format"))),
+    };
+    let target =
+        resolve_export_target(&req, format, &state.export_dir).map_err(|e| state.fail(e))?;
+    let task = match state
+        .service
+        .submit_export(ExportSpec {
+            snapshot,
+            format,
+            target,
+        })
+        .map_err(|e| state.fail(e))?
+    {
+        ExportStart::Accepted(task) => task,
+        ExportStart::Busy => return Err(state.fail(ServiceError::Busy("export"))),
+    };
+    let service = Arc::clone(&state.service);
+    let log_dir = state.log_dir.clone();
+    let task_id = task.id;
+    tauri::async_runtime::spawn(async move {
+        let started = Instant::now();
+        let result = service.run_export(task_id);
+        let ms = started.elapsed().as_millis() as u64;
+        let (status, detail) = match &result {
+            Ok(report) => (
+                "done",
+                report
+                    .published
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            ),
+            Err(error) => ("failed", error.stable_code()),
+        };
+        let _ = append_line(
+            &log_dir,
+            "production.jsonl",
+            &json!({
+                "event": "export", "taskId": task_id, "status": status,
+                "source": result.as_ref().map(|r| r.source_label.clone()).unwrap_or_default(),
+                "detail": detail, "ms": ms,
+                "memoryScope": lumicraft_service::MEMORY_BOUNDARY,
+            })
+            .to_string(),
+        );
+        let _ = app.emit(
+            "prod-export",
+            json!({ "taskId": task_id, "status": status, "detail": detail, "ms": ms }),
+        );
+    });
+    Ok(task_id)
+}
+
+#[tauri::command]
+pub fn prod_cancel_export(state: State<'_, ProdState>, task_id: u64) -> String {
+    match state.service.cancel_export(task_id) {
+        CancelOutcome::Pending => "pending".to_string(),
+        CancelOutcome::TooLate => "too-late".to_string(),
+        CancelOutcome::Unknown => "unknown".to_string(),
+    }
+}
+
+/// C11：确认范围后接纳一批导出。前端只给 ID、格式、尺寸与目标目录，不接受源路径。
+#[tauri::command]
+pub fn prod_export_begin(
+    app: AppHandle,
+    state: State<'_, ProdState>,
+    req: lumicraft_service::batch_export::BatchExportRequest,
+) -> Result<serde_json::Value, String> {
+    use lumicraft_service::batch_export::BatchStart;
+    let batch = match state
+        .service
+        .export_begin(&req)
+        .map_err(|e| state.fail(e))?
+    {
+        BatchStart::Accepted(batch) => batch,
+        BatchStart::Busy => return Err(state.fail(ServiceError::Busy("batch"))),
+    };
+    let id = batch.id;
+    let wire = batch.wire();
+    let service = Arc::clone(&state.service);
+    let log_dir = state.log_dir.clone();
+    let clock_origin = Arc::clone(&state.clock_origin);
+    let trace = c12_trace_enabled();
+    let accepted_us = state.process_us();
+    let _ = app.emit(
+        "prod-export-batch",
+        json!({ "batchId": id, "status": "accepted", "batch": wire }),
+    );
+    std::thread::Builder::new()
+        .name(format!("prod-export-{id}"))
+        .spawn(move || {
+            let started = Instant::now();
+            let result = service.export_drive(id);
+            let ms = started.elapsed().as_millis() as u64;
+            let (status, detail) = match &result {
+                Ok(batch) => (
+                    "done",
+                    serde_json::to_string(&batch.wire()).unwrap_or_default(),
+                ),
+                Err(error) => ("failed", error.stable_code()),
+            };
+            let _ = append_line(
+                &log_dir,
+                "production.jsonl",
+                &json!({
+                    "event": "export_batch", "batchId": id, "status": status,
+                    "detail": detail, "ms": ms,
+                    "memoryScope": lumicraft_service::MEMORY_BOUNDARY,
+                })
+                .to_string(),
+            );
+            if trace {
+                use lumicraft_service::batch_export::BatchItemState;
+                let (published, failed, not_run) = result.as_ref().map_or((0, 0, 0), |batch| {
+                    let mut counts = (0, 0, 0);
+                    for item in &batch.items {
+                        match item.state {
+                            BatchItemState::Published { .. } => counts.0 += 1,
+                            BatchItemState::Failed { .. } => counts.1 += 1,
+                            BatchItemState::NotRun
+                            | BatchItemState::Cancelled { .. }
+                            | BatchItemState::Skipped { .. } => counts.2 += 1,
+                            BatchItemState::Pending | BatchItemState::Running => {}
+                        }
+                    }
+                    counts
+                });
+                let _ = append_line(
+                    &log_dir,
+                    "c12-export.jsonl",
+                    &json!({
+                        "event": "batch",
+                        "clock": "rust_instant_since_state_init_us",
+                        "batchId": id,
+                        "acceptedUs": accepted_us,
+                        "terminalUs": elapsed_us(&clock_origin),
+                        "status": status,
+                        "published": published,
+                        "failed": failed,
+                        "notRun": not_run,
+                    })
+                    .to_string(),
+                );
+            }
+            let _ = app.emit(
+                "prod-export-batch",
+                json!({ "batchId": id, "status": status, "detail": detail, "ms": ms }),
+            );
+        })
+        .map_err(|_| state.fail(ServiceError::Busy("batch.thread")))?;
+    Ok(wire)
+}
+
+/// C11：查询当前或最近一批；切图／换组不影响。
+#[tauri::command]
+pub fn prod_export_status(
+    state: State<'_, ProdState>,
+    batch_id: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    let batch = match batch_id {
+        Some(id) => state.service.export_status(id),
+        None => state.service.export_last(),
+    };
+    Ok(batch.map_or(serde_json::Value::Null, |b| b.wire()))
+}
+
+#[tauri::command]
+pub fn prod_export_stop(state: State<'_, ProdState>, batch_id: u64) -> bool {
+    state.service.export_stop(batch_id)
+}
+
+#[tauri::command]
+pub fn prod_export_retry(
+    state: State<'_, ProdState>,
+    batch_id: u64,
+    photo_id: String,
+    target_dir: Option<PathBuf>,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .export_retry(batch_id, &photo_id, target_dir.as_ref())
+        .map_err(|e| state.fail(e))?;
+    Ok(state
+        .service
+        .export_status(batch_id)
+        .map_or(serde_json::Value::Null, |b| b.wire()))
+}

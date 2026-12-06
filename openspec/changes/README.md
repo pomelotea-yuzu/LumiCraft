@@ -8,6 +8,8 @@
 
 ## 已归档与替代记录
 
+- [partition-editor-responsibilities](archive/2026-12-06-partition-editor-responsibilities/HANDOFF.md)（已归档，2026-12-06）：问题与质量副线 · FIX04 整理页面控制器、Tauri 命令、服务编排与七块内联测试，并窄修迟到的试用开始回执归属。55 个命令函数体零差异、25 个编排方法体原样迁移、测试身份 507→508 且 ignored 20/20 不变；正式特性构建下隔离数据根真 GUI 6/6，门禁全绿。FIX04-01～05 全 `pass`；真实 WebView 回包顺序、原生选址与混合组出片仍不代签。增量规范并入 [desktop-editor-shell](../specs/desktop-editor-shell/spec.md)。
+
 - [isolate-export-execution](archive/2026-12-06-isolate-export-execution/HANDOFF.md)（已归档，2026-12-06）：FIX03 拆分服务层出片执行，Q-007 关闭。旧单张与 C11 冻结票两条执行链及专用辅助搬到 `export_exec.rs`，公开 API、接纳调度、输出行为与历史未测状态不变；六格独立读回与有界相位握手均有证据，FIX03-01～04 全 `pass`，门禁全绿。增量规范并入 [export-workflow](../specs/export-workflow/spec.md)。
 
 - [align-analysis-results](archive/2026-12-06-align-analysis-results/HANDOFF.md)（已归档，2026-12-06）：BR03 对齐分析结果坐标与失效。类型化软蒙版绑定实际输入，在 S 像素中心取权重并接入共享局部阶段；服务按确认账本同锁失效、代次复核与有界租约仲裁。BR03-01～04 全部 `pass`，门禁全绿；真实供应者、持久化与带蒙版出片留给 C14／C18。增量规范并入 [analysis-results](../specs/analysis-results/spec.md)。
