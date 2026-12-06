@@ -6,7 +6,7 @@
 | 判据 | 结果 | 命令／证据路径 |
 | --- | --- | --- |
 | C11-01 同一面板确认当前／所选／整组 | pass（自动化） | `cargo test -p lumicraft-service --test c11_export_workflow selected_scope_exports_only_confirmed_items`；`node --test apps/desktop/src/export_ui.test.js`；面板标记 `apps/desktop/src/production.html` 的 `export-scope-*` 与 `export_ui.js::scopeIds` |
-| C11-01 真实 Release 入口、原生选址、取消／迟到 | blocked | 沙箱内 `System Events` 权限违例（`-10004`），无法自动化原生目录面板； 需交付方用同一 Release 二进制实机勾选与原生目录面板；自动化已覆盖迟到令牌与空选拒绝（`export_ui.test.js::late_selection_and_changed_session_cannot_submit`），但真实面板与肉眼计数未取证 |
+| C11-01 真实 Release 入口、原生选址、取消／迟到 | blocked（原生选址）／pass（AX 面板） | AX 自动化（`~/Developer/tools/uiauto/c11_export_gui.py`）确认：混合组勾选 3 项含当前图与 RAW → 面板显示「所选 3 张」与第 1 版确认说明；**并抓到真实 bug**：`export_ui.js` 读 `state.workspace` 而实际字段是 `workspaceState`，导致范围恒为空、无法提交，已修 `5b341d0`。原生目录面板的 AXOpen 直接关面板但 Tauri dialog 返回空值（按取消处理，未启动任务），真实目录选择仍需人工；沙箱 `osascript` 另走 Automation 权限被 `-10004` 拒绝，但 AXIsProcessTrusted=true、AX 工具链可用（此前误判已纠正）； 需交付方用同一 Release 二进制实机勾选与原生目录面板；自动化已覆盖迟到令牌与空选拒绝（`export_ui.test.js::late_selection_and_changed_session_cannot_submit`），但真实面板与肉眼计数未取证 |
 | C11-02 活跃与非活跃快照不串图 | pass | `cargo test -p lumicraft-service --test c11_export_workflow frozen_snapshots_survive_later_edits_and_selection_changes`（当前草稿、非当前已确认修订、冻结后换料／换勾选／新确认）与 `frozen_source_refuses_replaced_bytes` |
 | C11-02 换料／坏档／确证无档分支 | pass | 同上；`archive.rs::frozen_rows` 同只读事务冻结，`lookup_frozen` 区分 `SourceChanged`／`Incompatible`／`Clean`；坏档隔离由 `archive.rs` 既有单测覆盖 |
 | C11-03 批量与单张同义、Full/Fit 实际尺寸 | pass | `fit2048_shrinks_large_images_without_upscaling_small`（大图缩小、8×8 不放大）；共用执行器 `EditorService::execute_frozen`（Full 行带 / Fit `execute_plan_with_stages` 后按实际尺寸编码）；成像与编码合同未改，引用 C03/C05 既有像素证据 |
@@ -18,7 +18,7 @@
 
 ## 未测与交接
 
-- T10 的 Release 走查被沙箱权限阻断：Release 二进制 `target/release/lumicraft-desktop-proto` 已构建成功并启动，但沙箱内 macOS `System Events` 返回权限违例（`-10004`），原生目录面板与指针操作无法自动化。需要老大在真终端用如下步骤肉眼验收，本轮不代签：
+- T10 复核（2026-12-06 下午）：此前「沙箱不能自动化」的判断有误——历史自动化走 AX 原生 API（`AXIsProcessTrusted()=True`），`osascript` 才走 Automation 权限被拒。改用 AX 工具链后 Release GUI 可见可控，并借真 GUI 抓到范围字段 bug（已修）。原生目录面板选择仍无法由 AX 稳定提交（面板关闭但 dialog 返回空值），这一子项保持 blocked。需要老大在真终端用如下步骤肉眼验收，本轮不代签：
   1. 在真终端运行 `./target/release/lumicraft-desktop-proto`，打开一组 20 张混合图（可用 `artifacts/c09-verification/group/`）。
   2. 勾选其中若干张（含当前图），点「导出」→ 选「所选」→ 选原生文件夹；核对成片数等于勾选项数、未选的不出片、保存状态与导出反馈分离。
   3. 导出期间切图并完成一次新编辑确认，核对导出不中断、结果区按批次可找回。
