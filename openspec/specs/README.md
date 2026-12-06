@@ -13,6 +13,7 @@
 - [sync-and-presets](sync-and-presets/spec.md)：C05 基础调整按项补丁、组图同步到所选、本机命名预设、试用与应用分离（来自已归档的 `2026-12-05-deliver-selective-sync-and-presets`；C10-01～05 自动化与门禁有证据，预设 GUI 链路经交付方人工实机走通，写屏障并发窗口为 `untested`）。
 - [style-browser](style-browser/spec.md)：右栏「调整／风格」切换、真实「我的预设」快捷与按需全览、按名称与 C05 分组找选、参考小图有界队列，以及快捷与全览共用的试用／取消／应用契约（来自已归档的 `2026-12-05-deliver-style-browser`；UI02-01／03／04 自动化与 Release 真 GUI 20/20 有证据，UI02-02 经交付方肉眼签收）。
 - [desktop-editor-shell](desktop-editor-shell/spec.md)：正式启动与空白态、单行顶栏＋大画布＋单右栏的固定区域、同一右栏切换工具、保存与导出分别反馈，以及外观与照片编辑隔离（来自已归档的 `2026-12-04-deliver-desktop-editor-shell` 与 `2026-12-05-backfill-editor-polish-and-fit-grid`；UI01-01～04 真 GUI 与门禁有证据，颜色混合数值提交为 `untested`，FIX01 为事后补录未重跑门禁）。
+- [macos-launch-candidate](macos-launch-candidate/spec.md)：macOS V1 发布候选的自包含启动、真实修片、交互与资源基线、写入失败恢复及首盘操作证据口径（来自已归档的 `2026-12-06-qualify-macos-launch`；候选包与 AX 局部冒烟有证据，干净离线首装、RAW 闭环、C12-02～05 真机量测与 L02 为 `blocked/untested`，未冻结支持边界、未发布）。
 
 约定：
 

@@ -4,12 +4,11 @@
 
 ## 活动提案
 
-- [C12 · macOS V1 发布候选](2026-12-06-qualify-macos-launch/proposal.md)：M3 · 内部 Release 安装包、实测支持边界、真实修片与 V1 基线；实施待授权。
-
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
-
 ## 已归档与替代记录
+
+- [qualify-macos-launch](archive/2026-12-06-qualify-macos-launch/HANDOFF.md)（已归档，2026-12-06，用户决定未通过即归档）：M3 · C12 内部 macOS 发布候选。正式页改系统数据域、候选 `.dmg` 与构建身份、同钟观测接缝、PNG 写盘分类修复已交付；候选包与 Release 二进制 AX 冒烟各 8/8。干净离线首装、RAW 闭环、C12-02～05 真机量测与 L02 为 `blocked/untested`，**不冻结支持边界、不发布、不因归档改判**。增量规范并入 [macos-launch-candidate](../specs/macos-launch-candidate/spec.md)。
 
 - [deliver-export-workflow](archive/2026-12-05-deliver-export-workflow/HANDOFF.md)（已归档，2026-12-06）：M2 · C11 单张与批量导出。同一面板确认当前／所选／整组，冻结每图确认快照与源票，Full/Fit 共用成像执行，安全串行发布与针对性重试；9 条服务集成测试与 4 条 UI 单测通过，门禁全绿。Release 真 GUI 20 张混合组与 RAW 读回等为 `untested`，不因归档改判。增量规范并入 [export-workflow](../specs/export-workflow/spec.md)。
 
