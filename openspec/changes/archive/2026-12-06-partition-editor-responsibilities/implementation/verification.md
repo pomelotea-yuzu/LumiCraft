@@ -31,7 +31,7 @@ CARGO_NET_OFFLINE=true cargo build --release -p lumicraft-desktop-proto \
   --features tauri/custom-protocol
 ```
 
-- 产物：`/tmp/fix04-gui-target/release/lumicraft-desktop-proto`（17 MiB），SHA-256 `f36443ede6ae9e09e5300ebc8b6002c4b6577963d33360a16f89f47b174819ba`；源码基线 `3bc4344` + 本 Change 实施工作区。裸 Release profile 不作为正式 Tauri 模式证据。
+- 产物：`/tmp/fix04-gui-target/release/lumicraft-desktop-proto`，SHA-256 `ad15a167d54c729766c76fdfcb0eb4067b63c17ae1cc8bb7f560c2a69aed2176`；由归档提交 `78d7d0f` 的干净工作区构建（实施过程中的中间产物摘要 `f36443ed…` 不冒认为最终身份）。裸 Release profile 不作为正式 Tauri 模式证据。
 - 二进制内嵌资源可查到 `/style_controller.js` 与 `/export_controller.js`；`strings` 只作嵌入证据，功能点通由下面的真 GUI 确认。
 - 隔离测试根：`/tmp/fix04-gui-home/Library/Application Support/app.lumicraft.fix04probe`；启动诊断实读 `dataDirKind=app_data_dir`、`devEntry=false`、`profile=release`，确认指向该根后才布置夹具。
 - 冒烟脚本：`~/Developer/tools/uiauto/fix04_smoke.py`（不入库），证据 `implementation/gui-smoke.json`。**6/6 PASS**：空白正式页与导出入口；隔离数据根与 release/profile；`LUMICRAFT_AUTOOPEN` 走 `prod_open` 后风格/导出入口出现；点「风格」呈现预设目录/空态（新 style 控制器已装配）；点「导出…」呈现按捕获上下文生成的说明（新 export 控制器已装配）；空白态退场且文件名可见。

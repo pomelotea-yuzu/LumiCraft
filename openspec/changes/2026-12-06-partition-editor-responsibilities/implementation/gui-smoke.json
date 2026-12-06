@@ -1,0 +1,36 @@
+{
+  "binary": "/tmp/fix04-gui-target/release/lumicraft-desktop-proto",
+  "home": "/tmp/fix04-gui-home",
+  "records": [
+    {
+      "step": "FIX04-01 空白正式页与导出入口",
+      "ok": true,
+      "detail": "(['打开…', '多张…', '文件夹…', '调整', '裁剪', '局部', '修补', '看「前」', '撤销', '重做', '亮色', '导出…', '打开照片…', '打开多张…', '打开文件夹…'], ['打开一张照片开始编辑', '支持 JPEG、PNG、TIFF 与实测通过的 RAW', '未接入存档', '尚未打开照片', 'LumiCraft'])"
+    },
+    {
+      "step": "FIX04-01 隔离数据根与 release/profile",
+      "ok": true,
+      "detail": "[{'dataDirKind': 'app_data_dir', 'devEntry': False, 'event': 'session-start', 'exportConcurrency': 1, 'photos': [], 'profile': 'release', 'ts': 1796556365170}]"
+    },
+    {
+      "step": "FIX04-01 自动开图后风格/导出入口",
+      "ok": true,
+      "detail": "['调整', '导出…', '调整', '风格']"
+    },
+    {
+      "step": "FIX04-01 风格控制器已装配",
+      "ok": true,
+      "detail": "['还没有本机预设。保存一条后即可在这里试用。']"
+    },
+    {
+      "step": "FIX04-01 导出控制器已装配",
+      "ok": true,
+      "detail": "['将导出当前 0 张的第 0 版已确认编辑（不含未确认草稿）']"
+    },
+    {
+      "step": "FIX04-01 自动开图走 prod_open",
+      "ok": true,
+      "detail": "['sample.png']"
+    }
+  ]
+}
