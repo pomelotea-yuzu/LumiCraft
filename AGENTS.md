@@ -15,6 +15,8 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 - `docs/knowledge/decisions.md` —— 已定决策与仍有效边界。
 - `docs/knowledge/desktop-editing-feasibility.md` —— C02 实测、适用边界和待补验证。
 - `docs/architecture/2026-12-01-macos-editor-architecture-v1.md` —— 首版软件架构设计稿，对应产品能力与交付切片。
+- `docs/architecture/2026-12-06-macos-editor-architecture-v2.md` —— V2 架构、产品范围及 V1 兼容边界（待审；不改变在途 Change 的范围）。
+- `docs/engineering/2026-12-06-macos-v2-change-plan.md` —— V1 收口后、V2 的过渡及候选 Change，包含依赖、验收和编号衔接（未立项）。
 - `docs/product/2026-11-30-launch-scope-and-acceptance.md` —— 首发范围与 L01–L11 验收。
 - `docs/engineering/2026-11-30-macos-launch-roadmap.md` —— 首发 M0–M3；配套 Change 清单定义 C01–C12 能力主线、UI01 起的桌面 UI 副线及 FIX01 起的问题与质量副线。
 - `docs/engineering/quality-backlog.md` —— 用户反馈、缺陷及挂账入口；在原 Change 内处理还是单独立项，以这里的分流规则为准。

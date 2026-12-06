@@ -6,7 +6,8 @@
 
 - [已定决策](knowledge/decisions.md)：当前方向、有效边界与被替代内容。
 - [桌面编辑实验结论](knowledge/desktop-editing-feasibility.md)：C02 实测、适用边界与各阶段要补的验证。
-- [首版软件架构](architecture/2026-12-01-macos-editor-architecture-v1.md)：从编辑、渲染到保存与交付，包含 L01–L11 × C01–C12 对照。
+- [V1 软件架构](architecture/2026-12-01-macos-editor-architecture-v1.md)：从编辑、渲染到保存与交付，包含 L01–L11 × C01–C12 对照。
+- [V2 修图架构](architecture/2026-12-06-macos-editor-architecture-v2.md)与 [V2 Change 清单](engineering/2026-12-06-macos-v2-change-plan.md)：产品和技术边界、过渡顺序、候选范围与验收（待审）。
 - [首发功能与验收](product/2026-11-30-launch-scope-and-acceptance.md)：macOS 首发范围、工作区与真实修片任务。
 - [首发路线图](engineering/2026-11-30-macos-launch-roadmap.md)与 [Change 清单](engineering/2026-11-30-macos-launch-change-plan.md)：M0–M3 的交付顺序与依赖。
 - [开发流程](development/workflow.md)：change 双审、归档、门禁与提交规范。

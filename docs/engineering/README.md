@@ -2,5 +2,6 @@
 
 - [macOS 首发路线图](2026-11-30-macos-launch-roadmap.md)：M0–M3 用户动线、依赖和验收。
 - [macOS 首发 Change 清单](2026-11-30-macos-launch-change-plan.md)：C01–C12 能力主线、UI01 起的桌面 UI 副线，以及 FIX01 起的问题与质量副线。
+- [V2 Change 清单](2026-12-06-macos-v2-change-plan.md)：V1 收口、过渡修正与 C13 起的候选拆分；包含产品编号衔接、依赖和单项验收。未立项。
 - [问题台账](quality-backlog.md)：用户反馈、缺陷、历史挂账及各自去向。
 - [2026-11-29-roadmap.md](2026-11-29-roadmap.md)：早期 M0–M6 历史路线图，不作为首发实施顺序。
