@@ -2471,6 +2471,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archive_attach_failure_is_visible_not_silent() {
+        let base =
+            std::env::temp_dir().join(format!("lumicraft-c12-archive-{}", std::process::id()));
+        let logs = base.join("logs");
+        let exports = base.join("exports");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&exports).unwrap();
+        let state = ProdState::new(logs, exports);
+        state.ensure_archive();
+        assert_eq!(
+            state.archive_attach_error().as_deref(),
+            Some("archive.data_dir_unavailable")
+        );
+        let out = open_json(&state, Path::new("/not-a-real-source"));
+        assert_eq!(out["archive"]["attached"], json!(false));
+        assert_eq!(
+            out["archive"]["attachError"],
+            json!("archive.data_dir_unavailable")
+        );
+        std::fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
     fn panel_specs_generate_four_four_three_three_and_three_discs_for_both_sources() {
         for source in [SourceKind::Ordinary, SourceKind::Raw] {
             let spec = panel_specs(source);

@@ -14,7 +14,12 @@ done
 [ "$(uname -m)" = "arm64" ] || { echo "current candidate is Apple Silicon-only" >&2; exit 1; }
 
 npm ci --ignore-scripts --no-audit --no-fund
-npm run vendor
+# 与 scripts/vendor.mjs 同一份依赖；macOS 构建脚本直接用 shell 复制，
+# 避免受限环境里 Node 文件代理对 node_modules 的读限制。
+VENDOR="src/vendor/@tauri-apps/api"
+rm -rf "$VENDOR"
+mkdir -p "$VENDOR"
+cp -R node_modules/@tauri-apps/api/. "$VENDOR/"
 node scripts/make-icon.mjs
 
 ICON_DIR="$HERE/src-tauri/icons"
