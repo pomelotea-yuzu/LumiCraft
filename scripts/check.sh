@@ -5,6 +5,12 @@
 #   ./scripts/check.sh            全量
 #   ./scripts/check.sh --staged   仅暂存内容（pre-commit）
 #   ./scripts/check.sh --hygiene  仅洁净度
+#
+# 洁净度检查包含四项：
+#   1. 禁止 .DS_Store 等系统垃圾入库；
+#   2. 单文件超过 10MB 必须登记豁免；
+#   3. 色彩查找表 / 外观 / 模型权重等素材不得入库；
+#   4. 本机禁词表扫描（.git/info/deny-words，不入库，缺省时跳过）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -24,6 +30,34 @@ file_size() {
   fi
 }
 
+allowlisted() {
+  grep -q "^$1[[:space:]]" .git-hygiene-allowlist 2>/dev/null
+}
+
+deny_words() {
+  # 禁词表放在 .git/info/deny-words（只在本机，永不入库）：
+  # 每行一个词，空行与 # 开头为注释。
+  local words=.git/info/deny-words
+  [ -f "$words" ] || return 0
+  local tmp
+  tmp=$(mktemp)
+  # shellcheck disable=SC2064
+  trap "rm -f '$tmp'" RETURN
+  grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$words" >"$tmp" || true
+  [ -s "$tmp" ] || return 0
+  local hits
+  if [ "$MODE" = "--staged" ]; then
+    hits=$(git grep --cached -I -i -n -F -f "$tmp" -- . 2>/dev/null | cut -d: -f1,2 || true)
+  else
+    hits=$(git grep -I -i -n -F -f "$tmp" -- . 2>/dev/null | cut -d: -f1,2 || true)
+  fi
+  if [ -n "$hits" ]; then
+    printf '%s\n' "$hits" | sed 's/^/  命中禁词（详见本机禁词表）: /' >&2
+    return 1
+  fi
+  return 0
+}
+
 hygiene() {
   local list
   if [ "$MODE" = "--staged" ]; then
@@ -32,7 +66,7 @@ hygiene() {
     list=$(git ls-files 2>/dev/null || find . -type f -not -path './.git/*' -not -path './target/*')
   fi
 
-  [ -n "$list" ] || return 0
+  [ -n "$list" ] || list=""
 
   local bad=0
   while IFS= read -r f; do
@@ -44,11 +78,18 @@ hygiene() {
         bad=1
         continue
         ;;
+      *.cube|*.3dl|*.look|*.repx|*.icc|*.icm|*.pt|*.pth|*.safetensors|*.tflite|*.weights|*.mlpackage)
+        if ! allowlisted "$f"; then
+          printf '  色彩查找表/外观/模型权重不得入库: %s\n' "$f" >&2
+          bad=1
+        fi
+        continue
+        ;;
     esac
     local size
     size=$(file_size "$f")
     if [ "$size" -gt 10485760 ]; then
-      if ! grep -q "^$f[[:space:]]" .git-hygiene-allowlist 2>/dev/null; then
+      if ! allowlisted "$f"; then
         printf '  超过 10MB 且未登记豁免: %s (%s bytes)\n' "$f" "$size" >&2
         bad=1
       fi
@@ -56,6 +97,7 @@ hygiene() {
   done <<EOF
 $list
 EOF
+  deny_words || bad=1
   [ "$bad" -eq 0 ] || fail "仓库洁净度检查未通过"
   echo "hygiene: ok"
 }

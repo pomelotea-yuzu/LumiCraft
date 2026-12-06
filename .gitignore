@@ -32,6 +32,25 @@ models/
 *.mnn
 *.mlmodelc/
 assets/models/
+*.pt
+*.pth
+*.safetensors
+*.tflite
+*.mlpackage
+*.weights
+
+# ── 色彩查找表、外观与配置素材（不入库）──────────────────────
+# 口径：第三方或来源不明的 LUT/外观/相机配置一律不入库；
+# 自研素材确需入库时，在 .git-hygiene-allowlist 登记 glob + 理由。
+*.cube
+*.3dl
+*.look
+*.repx
+*.icc
+*.icm
+assets/luts/
+assets/looks/
+assets/profiles/
 
 # ── 系统与编辑器 ─────────────────────────────────────────────
 .DS_Store
