@@ -6,6 +6,7 @@
 //! 3. mask 与像素处理解耦；
 //! 4. 后端可替换，CPU 是基准与降级路径。
 
+pub mod analysis;
 pub mod backend;
 pub mod color;
 pub mod curve;
@@ -25,6 +26,10 @@ pub mod plan;
 pub mod repair;
 pub mod work;
 
+pub use analysis::{
+    ANALYSIS_SPEC_VERSION, AnalysisBinding, AnalysisError, AnalysisRequestKey,
+    COVERAGE_RESULT_TYPE, COVERAGE_RESULT_VERSION, CoverageMap, CoverageRect, extend_canonical,
+};
 pub use backend::{Backend, EngineError, Frame};
 pub use color::{srgb_decode, srgb_encode};
 pub use curve::{CurveLut, CurveOps};

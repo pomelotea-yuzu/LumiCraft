@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use crate::analysis::{AnalysisBinding, AnalysisError, AnalysisRequestKey, extend_canonical};
 use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand};
 use crate::external::{
     BoundInput, ExternalError, ExternalRef, InputSlot, SUPPORTED_INTERPRETATIONS, SampleTable,
@@ -319,6 +320,8 @@ pub enum PlanError {
     UnknownParameter(String),
     /// 版本组与源类型不自洽（普通图持 `raw_mapping`、或 RAW 缺映射版本）。
     InvalidVersionCombination,
+    /// BR03：分析结果与其声明的输入／规格不匹配。
+    Analysis(AnalysisError),
 }
 
 impl core::fmt::Display for PlanError {
@@ -331,6 +334,7 @@ impl core::fmt::Display for PlanError {
             Self::ParameterNotApplicable(k) => write!(f, "param.unsupported_for_source ({k})"),
             Self::UnknownParameter(k) => write!(f, "param.unknown_key ({k})"),
             Self::InvalidVersionCombination => write!(f, "plan.invalid_version_combination"),
+            Self::Analysis(error) => write!(f, "analysis.{error}"),
         }
     }
 }
@@ -823,6 +827,8 @@ pub(crate) struct ImagingConfig {
     crop: Option<CropRect>,
     local_regions: Vec<LocalRegion>,
     repair_spots: Vec<crate::repair::RepairSpot>,
+    /// BR03：仅在显式窄编译入口装配；正式入口恒为 `None`。
+    analysis: Option<AnalysisBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -895,6 +901,7 @@ impl ImagingConfig {
             crop: snapshot.crop,
             local_regions: snapshot.local_regions.clone(),
             repair_spots: snapshot.repair_spots.clone(),
+            analysis: None,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -950,6 +957,11 @@ impl ImagingConfig {
 
     pub(crate) fn external(&self) -> &[(InputSlot, Arc<SampleTable>, u32)] {
         &self.external
+    }
+
+    /// BR03 测试消费者：正式入口未装配时恒为 `None`。
+    pub(crate) const fn analysis(&self) -> Option<&AnalysisBinding> {
+        self.analysis.as_ref()
     }
 
     #[cfg(test)]
@@ -1009,6 +1021,52 @@ impl RenderPlan {
         parts.push("target".to_string());
         parts.push(canonical_target(&target));
         let plan_id = digest(&parts);
+        Ok(Self {
+            snapshot: snapshot.clone(),
+            target,
+            steps: config.steps.clone(),
+            imaging_id,
+            plan_id,
+            config,
+        })
+    }
+
+    /// 带已核对分析结果的窄编译入口。core 只认规范蒙版，不认识供应者、服务代次或
+    /// 激活号；期望键由调用方按实际消费快照导出，交来的结果必须与它逐字段相等。
+    ///
+    /// 内容与映射同时进入 `imaging_id` 与 `plan_id`，显影键不变；无绑定的正式入口
+    /// 沿用旧身份。
+    ///
+    /// # Errors
+    /// 目标几何、参数、外部绑定或分析结果与期望键不符。
+    pub fn compile_with_analysis(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+    ) -> Result<Self, PlanError> {
+        target.validate().map_err(PlanError::Target)?;
+        snapshot.validate_params()?;
+        let config = ImagingConfig::of(snapshot, inputs)?;
+        if expected.source_hex != snapshot.source.as_hex()
+            || expected.develop_key != config.develop_key
+            || binding.coverage.request() != expected
+        {
+            return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
+        }
+        let ev = snapshot.param_ev();
+        if ev != 0.0 && !config.steps.iter().any(|s| s.touches_exposure()) {
+            return Err(PlanError::ParameterNotApplicable("exposure.ev".to_string()));
+        }
+        let mut parts = snapshot.canonical();
+        extend_canonical(&mut parts, binding);
+        let imaging_id = digest(&parts);
+        parts.push("target".to_string());
+        parts.push(canonical_target(&target));
+        let plan_id = digest(&parts);
+        let mut config = config;
+        config.analysis = Some(binding.clone());
         Ok(Self {
             snapshot: snapshot.clone(),
             target,

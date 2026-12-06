@@ -37,6 +37,7 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 - `openspec/changes/archive/2026-12-06-preserve-v1-imaging-plan/HANDOFF.md` —— BR01 已归档交接：`ImagingConfig` 成为目标无关编译与执行分派的唯一来源，三层身份／V1 顺序不变；组合夹具旧编排参考逐样本零差，普通图与真 RAW 跨构建 PNG 读回 RGB 最大差 0。C12 原 DMG 因 Q-006 不能直接出片，用户授权另案修复后用 BR01 前等配置 Release 重建作对照，不冒认原包；规范并入 `openspec/specs/macos-image-pipeline/spec.md`。
 - `openspec/changes/archive/2026-12-06-qualify-macos-launch/HANDOFF.md` —— C12 已归档交接（**用户决定未通过即归档**）：正式页改系统数据域、arm64 `.dmg` 候选与构建身份、默认关闭的同钟观测接缝、Full PNG 写盘 ENOSPC 分类修复；候选包与 Release 二进制 AX 冒烟各 8/8。干净离线首装、RAW 闭环、C12-02～05 真机量测与 L02 为 `blocked/untested`，不冻结支持边界、未发布；规范并入 `openspec/specs/macos-launch-candidate/spec.md`。
 - `openspec/changes/archive/2026-12-06-bind-and-freeze-external-inputs/HANDOFF.md` —— BR02 已归档交接：外部输入按规范内容／解释／表示分离绑定，限量读取与租约、预览失效交错、C11 接纳冻结、同票在办／终态重试与无引用 V1 兼容；BR02-01～05 全 `pass`，合规门禁全绿。真实格式、导入与 GUI 留给 C13；规范并入 `openspec/specs/external-imaging-inputs/spec.md`。
+- `openspec/changes/archive/2026-12-06-align-analysis-results/HANDOFF.md` —— BR03 已归档交接：类型化软蒙版绑定实际输入，在 S 像素中心取权重并接入共享局部阶段；服务按确认账本同锁失效、代次复核、有界租约与迟到回执拦截。BR03-01～04 全 `pass`，门禁全绿。合成供应者只在 `#[cfg(test)]` 接线；真实供应者、持久化与带蒙版出片留给 C14／C18；规范并入 `openspec/specs/analysis-results/spec.md`。
 
 ## 红线
 

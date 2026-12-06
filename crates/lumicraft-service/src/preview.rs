@@ -63,7 +63,7 @@ pub struct PreviewIdentity {
 /// 不从服务当下的可变状态里再取一次（设计 §3）。
 ///
 /// 因此它只能比 `PartialEq`：快照带 f32 参数，不存在 `Eq` 的语义。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PreviewTask {
     pub token: u64,
     pub seq: u64,
@@ -74,6 +74,23 @@ pub struct PreviewTask {
     pub snapshot: lumicraft_core::ImagingSnapshot,
     /// 与快照引用一一对应的已绑定输入；执行侧只消费这里的值。
     pub inputs: Vec<Arc<lumicraft_core::BoundInput>>,
+    /// BR03：分析代次与随票持有的结果租约；正式预览恒为 `None`。
+    pub analysis: Option<(u64, Arc<BudgetLease>)>,
+    /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
+    pub analysis_binding: Option<lumicraft_core::AnalysisBinding>,
+}
+
+impl PartialEq for PreviewTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.token == other.token
+            && self.seq == other.seq
+            && self.identity == other.identity
+            && self.plan_id == other.plan_id
+            && self.target == other.target
+            && self.snapshot == other.snapshot
+            && self.inputs == other.inputs
+            && self.analysis.as_ref().map(|(g, _)| *g) == other.analysis.as_ref().map(|(g, _)| *g)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +124,8 @@ pub enum RejectReason {
     UnknownToken,
     Superseded,
     MismatchedFrame,
+    /// BR03：分析代次已在执行期间变化，旧绑定的帧不得进入画布。
+    StaleAnalysis,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -265,6 +284,7 @@ impl PreviewGate {
     /// # Errors
     ///
     /// 源／视图／视口／编辑代次或序号落后于当前上下文。
+    #[allow(clippy::too_many_arguments, reason = "BR03 在既有票契约上追加两项绑定")]
     pub fn request(
         &mut self,
         identity: PreviewIdentity,
@@ -273,6 +293,8 @@ impl PreviewGate {
         target: RenderTarget,
         snapshot: lumicraft_core::ImagingSnapshot,
         inputs: Vec<Arc<lumicraft_core::BoundInput>>,
+        analysis: Option<(u64, Arc<BudgetLease>)>,
+        analysis_binding: Option<lumicraft_core::AnalysisBinding>,
     ) -> Result<PreviewDecision, ServiceError> {
         match self.context.as_ref() {
             None => return Err(ServiceError::Stale("source")),
@@ -303,6 +325,8 @@ impl PreviewGate {
             target,
             snapshot,
             inputs,
+            analysis,
+            analysis_binding,
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
@@ -319,6 +343,7 @@ impl PreviewGate {
         &mut self,
         token: u64,
         outcome: Result<PreviewFrame, ServiceError>,
+        current_analysis_generation: u64,
     ) -> PreviewCompletion {
         let Some(running) = self.in_flight.take() else {
             return PreviewCompletion {
@@ -339,7 +364,15 @@ impl PreviewGate {
             };
         }
         let mut events = Vec::new();
-        let stale_reason = self.stale_reason(&running);
+        let stale_reason = if running
+            .analysis
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation != current_analysis_generation)
+        {
+            Some(RejectReason::StaleAnalysis)
+        } else {
+            self.stale_reason(&running)
+        };
         match (stale_reason, outcome) {
             (Some(reason), _) => events.push(PreviewEvent::Discarded { token, reason }),
             (None, Err(error)) => {
@@ -480,6 +513,8 @@ mod tests {
             RenderTarget::Full,
             snap(),
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!("首个请求必须开跑"),
@@ -491,6 +526,8 @@ mod tests {
             RenderTarget::Full,
             snap(),
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(PreviewDecision::Queue(t)) => t,
             _ => panic!("第二个请求进待处理槽"),
@@ -502,13 +539,15 @@ mod tests {
             RenderTarget::Full,
             snap(),
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(PreviewDecision::Queue(t)) => t,
             _ => panic!("第三个请求替换待处理槽"),
         };
         assert_eq!(gate.pending().map(|t| t.seq), Some(3));
         assert_ne!(b.token, c.token);
-        let done = gate.complete(a.token, Ok(frame(&a)));
+        let done = gate.complete(a.token, Ok(frame(&a)), 0);
         assert_eq!(
             done.events,
             vec![
@@ -531,13 +570,15 @@ mod tests {
             RenderTarget::Full,
             snap(),
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
         };
         // 视口变了：同一个 token 的旧帧必须被丢掉，而且不能提升待处理槽
         gate.observe(context(1, 200, 1));
-        let done = gate.complete(old.token, Ok(frame(&old)));
+        let done = gate.complete(old.token, Ok(frame(&old)), 0);
         assert_eq!(
             done.events,
             vec![PreviewEvent::Discarded {
@@ -555,11 +596,13 @@ mod tests {
             RenderTarget::Full,
             snap(),
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
         };
-        let done = gate.complete(last.token, Err(ServiceError::Budget("preview_frame")));
+        let done = gate.complete(last.token, Err(ServiceError::Budget("preview_frame")), 0);
         assert_eq!(
             done.events,
             vec![PreviewEvent::Failed {
@@ -576,7 +619,9 @@ mod tests {
                 "p3".into(),
                 RenderTarget::Full,
                 snap(),
-                Vec::new()
+                Vec::new(),
+                None,
+                None
             ),
             Ok(PreviewDecision::Start(_))
         ));
@@ -594,11 +639,13 @@ mod tests {
             RenderTarget::Full,
             snap(),
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
         };
-        let done = gate.complete(t.token.wrapping_sub(1), Ok(frame(&t)));
+        let done = gate.complete(t.token.wrapping_sub(1), Ok(frame(&t)), 0);
         assert_eq!(
             done.events,
             vec![PreviewEvent::Discarded {
@@ -621,12 +668,14 @@ mod tests {
             RenderTarget::Full,
             snap(),
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(PreviewDecision::Start(t)) => t,
             _ => panic!(),
         };
         gate.observe_seq(3); // 期间又来了 seq=2、3
-        let done = gate.complete(t.token, Ok(frame(&t)));
+        let done = gate.complete(t.token, Ok(frame(&t)), 0);
         assert!(matches!(
             done.events.as_slice(),
             [PreviewEvent::FrameAccepted(_)]

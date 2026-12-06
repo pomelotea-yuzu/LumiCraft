@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::{AnalysisBinding, AnalysisError};
 use crate::document::{DocumentError, GradientEnd};
 use crate::param::{ParamSet, ParamValue, SourceKind, spec_for_str};
 
@@ -687,6 +688,8 @@ impl CompiledRegion {
 #[derive(Debug, Clone, Default)]
 pub struct LocalOps {
     regions: Vec<CompiledRegion>,
+    /// BR03 测试消费者：一份已核对的规范蒙版作为额外局部曝光权重来源。
+    analysis: Option<AnalysisBinding>,
 }
 
 impl LocalOps {
@@ -727,19 +730,46 @@ impl LocalOps {
                 shadows: region.param("tone.shadows"),
             });
         }
-        Self { regions: compiled }
+        Self {
+            regions: compiled,
+            analysis: None,
+        }
     }
 
-    /// 是否没有任何有效选区。
+    /// 从文档选区编译，并可绑定一份已核对的分析蒙版。
+    ///
+    /// # Errors
+    ///
+    /// 绑定的请求 S 尺寸与实际执行工作图尺寸不一致时拒绝，不挂到新键上。
+    pub fn compile_with_analysis(
+        regions: &[LocalRegion],
+        extent: (u32, u32),
+        analysis: Option<&AnalysisBinding>,
+    ) -> Result<Self, AnalysisError> {
+        let mut ops = Self::compile(regions, extent);
+        if let Some(binding) = analysis {
+            binding.check_source_size(extent)?;
+            ops.analysis = Some(binding.clone());
+        }
+        Ok(ops)
+    }
+
+    /// 是否没有任何有效选区，也没有分析消费者。
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.regions.is_empty()
+        self.regions.is_empty() && self.analysis.is_none()
+    }
+
+    /// 是否装配了分析消费者。
+    #[must_use]
+    pub const fn has_analysis(&self) -> bool {
+        self.analysis.is_some()
     }
 
     /// 源坐标点上的总指数；`rgb` 是**本步骤入口**的线性 RGB。
     #[must_use]
     pub fn exponent_at(&self, x: f32, y: f32, rgb: [f32; 3]) -> f32 {
-        if self.regions.is_empty() {
+        if self.is_empty() {
             return 0.0;
         }
         let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
@@ -750,6 +780,12 @@ impl LocalOps {
                 continue;
             }
             total += weight * region.exponent(luma);
+        }
+        if let Some(binding) = &self.analysis {
+            let weight = binding.coverage.weight_at(x, y);
+            if weight > 0.0 {
+                total += weight * binding.consumer_ev;
+            }
         }
         total
     }

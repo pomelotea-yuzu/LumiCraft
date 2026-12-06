@@ -318,6 +318,7 @@ impl EditorService {
             state.committed = Some(snapshot.clone());
             state.draft = document.global.clone();
             state.revision = revision;
+            self.analysis_invalidate_locked(&mut state);
             // 令牌一次性消费：重复应用与迟到应用都拿不到候选。
             state.trial = None;
             (

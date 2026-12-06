@@ -6,8 +6,11 @@
 //!
 //! 边界：core 不含路径与平台对象；io 不依赖 Tauri；Apple FFI 只存在于 io 的 `raw/apple.rs`。
 
+pub mod analysis;
 pub mod archive;
 pub mod batch_export;
+#[cfg(test)]
+mod br03_tests;
 pub mod budget;
 pub mod cache;
 pub mod composition;
@@ -47,6 +50,9 @@ use lumicraft_io::{
 /// RGBA 每像素样本数。
 const SAMPLES: usize = 4;
 
+use analysis::AnalysisState;
+#[cfg(test)]
+use analysis::{AnalysisDecision, AnalysisProvider, AnalysisTicket};
 use archive::{Archive, Lookup, SourceBinding, TxBarrier};
 use batch_export::{ActiveBatch, OutputSize};
 use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudget};
@@ -194,6 +200,8 @@ struct ServiceState {
     trial: Option<TrialState>,
     /// 同一激活内已接纳的最大试用意图号；取消也推进。
     trial_intent_high: u64,
+    /// BR03：分析输入键、在途与就绪结果；与账本同锁失效。
+    analysis: AnalysisState,
 }
 
 impl Default for ServiceState {
@@ -214,6 +222,7 @@ impl Default for ServiceState {
             workspace: None,
             trial: None,
             trial_intent_high: 0,
+            analysis: AnalysisState::default(),
         }
     }
 }
@@ -275,6 +284,9 @@ pub struct EditorService {
     external: Mutex<Option<ExternalBinder>>,
     /// 分配探针：只在真正要分配样点缓冲时递增。
     external_allocations: Arc<AtomicU64>,
+    /// BR03 隔离测试接线：合成分析供应者。产品构建没有安装者。
+    #[cfg(test)]
+    analysis_provider: Mutex<Option<Arc<dyn AnalysisProvider>>>,
     /// 仅调试构建开放：让屏障测试停在「开始已校验、尚未安装候选」之间。
     #[cfg(debug_assertions)]
     trial_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
@@ -324,6 +336,8 @@ impl EditorService {
             preset_thumb_seq: AtomicU64::new(1),
             external: Mutex::new(None),
             external_allocations: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            analysis_provider: Mutex::new(None),
             #[cfg(debug_assertions)]
             trial_barrier: Mutex::new(None),
             #[cfg(debug_assertions)]
@@ -355,6 +369,229 @@ impl EditorService {
     #[must_use]
     pub fn external_allocations(&self) -> u64 {
         self.external_allocations.load(Ordering::SeqCst)
+    }
+
+    /// 从**同一把 state 锁里的**会话与确认账本导出分析输入键。
+    /// 不读异步发布的 `committed` 镜像，也不看草稿、视口或修订号。
+    #[cfg(test)]
+    fn analysis_key_locked(
+        service: &EditorService,
+        state: &ServiceState,
+    ) -> Option<lumicraft_core::AnalysisRequestKey> {
+        let provider = {
+            let slot = lock(&service.analysis_provider).ok()?;
+            Arc::clone(slot.as_ref()?)
+        };
+        let session = state.session.as_ref()?;
+        let ledger = state.ledger.as_ref()?;
+        let snapshot = lumicraft_io::snapshot_with_document(
+            &session.source,
+            ledger.confirmed(),
+            ledger.revision(),
+        );
+        if snapshot.validate_params().is_err() {
+            return None;
+        }
+        Some(analysis::canonical_request(
+            snapshot.source.as_hex(),
+            &snapshot.develop_key(),
+            session.source.effective_size,
+            &provider.version(),
+        ))
+    }
+
+    #[cfg(not(test))]
+    fn analysis_key_locked(
+        _service: &EditorService,
+        _state: &ServiceState,
+    ) -> Option<lumicraft_core::AnalysisRequestKey> {
+        None
+    }
+
+    /// 每个真实账本写点在同一把锁内调用。键或激活真变了才推进分析代次并清可见结果，
+    /// 不等 `publish_committed`，因此镜像尚未发布的那段窗口也不会安装旧回执。
+    pub(crate) fn analysis_invalidate_locked(&self, state: &mut ServiceState) {
+        let activation = state.activation_id;
+        match Self::analysis_key_locked(self, state) {
+            Some(key) => state.analysis.invalidate(Some(&key), activation),
+            None => state.analysis.reset(),
+        }
+    }
+
+    /// BR03 隔离测试：装入合成供应者，并在同一权威边界让旧结果失效。
+    #[cfg(test)]
+    pub(crate) fn install_analysis_provider_for_test(
+        &self,
+        provider: Arc<dyn AnalysisProvider>,
+    ) -> Result<(), ServiceError> {
+        let mut state = lock(&self.state)?;
+        *lock(&self.analysis_provider)? = Some(provider);
+        self.analysis_invalidate_locked(&mut state);
+        Ok(())
+    }
+
+    /// 登记一次分析请求；同键就绪直接复用，同键在途只回报同一张票。
+    #[cfg(test)]
+    pub(crate) fn request_analysis_for_test(&self) -> Result<AnalysisDecision, ServiceError> {
+        let mut state = lock(&self.state)?;
+        let key = Self::analysis_key_locked(self, &state)
+            .ok_or(ServiceError::Fault("analysis.provider"))?;
+        let activation = state.activation_id;
+        Ok(state.analysis.request(key, activation))
+    }
+
+    /// 锁外跑合成分析：先按声明核算并租好缓冲，供应者只填服务给的有限空间；
+    /// 回到同一接纳边界安装，迟到回执不会越过当前代次。
+    #[cfg(test)]
+    pub(crate) fn run_analysis_for_test(
+        &self,
+        ticket: &AnalysisTicket,
+    ) -> Result<(), ServiceError> {
+        let provider = {
+            let slot = lock(&self.analysis_provider)?;
+            slot.as_ref()
+                .map(Arc::clone)
+                .ok_or(ServiceError::Fault("analysis.provider"))?
+        };
+        let (session, snapshot) = {
+            let state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &session.source,
+                ledger.confirmed(),
+                ledger.revision(),
+            );
+            (session, snapshot)
+        };
+        let bytes = session.verified()?;
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+        let working = self.working_for(&session.source, &bytes, &plan)?;
+        if (working.image.width(), working.image.height()) != ticket.key.source_size {
+            return self.analysis_fail_for_test(ticket, "analysis.source_size");
+        }
+        let declared = match provider.declare(&ticket.key) {
+            Ok(declared) => declared,
+            Err(error) => return self.analysis_fail_for_test(ticket, &error.stable_code()),
+        };
+        let needed = match declared.validate(ticket.key.source_size) {
+            Ok(needed) => needed,
+            Err(error) => return self.analysis_fail_for_test(ticket, &error.stable_code()),
+        };
+        let lease = match self.budget.try_acquire(BudgetKind::Work, needed) {
+            Ok(lease) => Arc::new(lease),
+            Err(error) => return self.analysis_fail_for_test(ticket, &error.stable_code()),
+        };
+        let count =
+            usize::try_from(needed / u64::try_from(std::mem::size_of::<f32>()).unwrap_or(4))
+                .map_err(|_| ServiceError::Budget("analysis_overflow"))?;
+        let mut samples = vec![0.0f32; count];
+        if let Err(error) = provider.fill(&ticket.key, &mut samples) {
+            return self.analysis_fail_for_test(ticket, &error.stable_code());
+        }
+        let coverage = match lumicraft_core::CoverageMap::new(
+            ticket.key.clone(),
+            declared.width,
+            declared.height,
+            declared.rect,
+            samples.into(),
+        ) {
+            Ok(coverage) => coverage,
+            Err(error) => {
+                return self.analysis_fail_for_test(ticket, &error.to_string());
+            }
+        };
+        let mut state = lock(&self.state)?;
+        let _ = state.analysis.install(ticket, Ok((coverage, lease)));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn analysis_fail_for_test(
+        &self,
+        ticket: &AnalysisTicket,
+        code: &str,
+    ) -> Result<(), ServiceError> {
+        let mut state = lock(&self.state)?;
+        let _ = state.analysis.install(ticket, Err(code.to_string()));
+        Ok(())
+    }
+
+    /// 在同一状态边界核对待消费的票、冻结实际消费快照与期望键；不符只拒绝这一次，
+    /// 不清掉仍对应确认态的分析。编译和执行在锁外，按既有帧门复核接纳代次。
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn consume_analysis_for_test(
+        &self,
+        ticket: &AnalysisTicket,
+        seq: u64,
+        viewport: ViewportSignature,
+        target: RenderTarget,
+        observation: Observation,
+    ) -> Result<PreviewDecision, ServiceError> {
+        let (session, ready, view, edit, snapshot) = {
+            let state = lock(&self.state)?;
+            let ready = state
+                .analysis
+                .ready
+                .as_ref()
+                .ok_or(ServiceError::Stale("analysis.ready"))?
+                .clone();
+            if ready.activation != ticket.activation || ready.generation != ticket.generation {
+                return Err(ServiceError::Stale("analysis.generation"));
+            }
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let candidate = state.trial.as_ref().map_or_else(
+                || ledger.candidate().clone(),
+                |trial| trial.document.clone(),
+            );
+            let observed = observed_document(&candidate, observation);
+            let snapshot =
+                lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
+            (
+                session,
+                ready,
+                state.view_generation,
+                ledger.render_generation(),
+                snapshot,
+            )
+        };
+        let provider_version = {
+            let slot = lock(&self.analysis_provider)?;
+            slot.as_ref()
+                .ok_or(ServiceError::Fault("analysis.provider"))?
+                .version()
+        };
+        let expected = analysis::canonical_request(
+            snapshot.source.as_hex(),
+            &snapshot.develop_key(),
+            session.source.effective_size,
+            &provider_version,
+        );
+        if expected != ticket.key {
+            return Err(ServiceError::Stale("analysis.input"));
+        }
+        let plan =
+            RenderPlan::compile_with_analysis(&snapshot, target, &[], &expected, &ready.binding)?;
+        let identity = PreviewIdentity {
+            source_id: session.source.log_label(),
+            view_generation: view,
+            viewport,
+            edit_generation: edit,
+        };
+        let mut gate = lock(&self.preview)?;
+        gate.observe(identity.clone());
+        gate.request(
+            identity,
+            seq,
+            plan.plan_id,
+            target,
+            snapshot,
+            Vec::new(),
+            Some((ticket.generation, Arc::clone(&ready.lease))),
+            Some(ready.binding),
+        )
     }
 
     fn external_binder(&self) -> Option<ExternalBinder> {
@@ -517,6 +754,7 @@ impl EditorService {
         state.archive_note = Some(note.clone());
         state.activation_id = activation_id;
         state.workspace = workspace;
+        self.analysis_invalidate_locked(&mut state);
         let persisted = state_persisted(&note);
         drop(state);
         self.reset_trial_on_activation();
@@ -899,6 +1137,7 @@ impl EditorService {
             };
             state.revision = outcome.1;
             state.draft = outcome.2;
+            self.analysis_invalidate_locked(&mut state);
             outcome.0
         };
         self.sync_preview_generations();
@@ -994,6 +1233,7 @@ impl EditorService {
             };
             state.revision = outcome.1;
             state.draft = outcome.2;
+            self.analysis_invalidate_locked(&mut state);
             outcome.0
         };
         self.sync_preview_generations();
@@ -1040,6 +1280,7 @@ impl EditorService {
             };
             state.revision = record.1;
             state.draft = record.2;
+            self.analysis_invalidate_locked(&mut state);
             record.0
         };
         self.sync_preview_generations();
@@ -1063,6 +1304,7 @@ impl EditorService {
             };
             state.revision = record.1;
             state.draft = record.2;
+            self.analysis_invalidate_locked(&mut state);
             record.0
         };
         self.sync_preview_generations();
@@ -1307,6 +1549,7 @@ impl EditorService {
             };
             state.revision = outcome.1;
             state.draft = outcome.2;
+            self.analysis_invalidate_locked(&mut state);
             matches!(outcome.0, CommitOutcome::Committed { .. })
         };
         if changed {
@@ -1481,7 +1724,16 @@ impl EditorService {
         let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
-        gate.request(identity, seq, plan.plan_id, target, snapshot, inputs)
+        gate.request(
+            identity,
+            seq,
+            plan.plan_id,
+            target,
+            snapshot,
+            inputs,
+            None,
+            None,
+        )
     }
 
     pub fn bump_view_generation(&self) -> u64 {
@@ -1622,7 +1874,16 @@ impl EditorService {
         let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
-        gate.request(identity, seq, plan.plan_id, target, snapshot, inputs)
+        gate.request(
+            identity,
+            seq,
+            plan.plan_id,
+            target,
+            snapshot,
+            inputs,
+            None,
+            None,
+        )
     }
 
     /// 带构图回执的预览请求：**先核对同代几何，再取票**（C06 T07）。
@@ -1675,6 +1936,7 @@ impl EditorService {
             &task.plan_id,
             &task.inputs,
             Some(&superseded),
+            task.analysis_binding.as_ref(),
         )?;
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。
@@ -1707,8 +1969,9 @@ impl EditorService {
         token: u64,
         outcome: Result<PreviewFrame, ServiceError>,
     ) -> PreviewCompletion {
+        let generation = lock(&self.state).map_or(0, |state| state.analysis.generation);
         match lock(&self.preview) {
-            Ok(mut gate) => gate.complete(token, outcome),
+            Ok(mut gate) => gate.complete(token, outcome, generation),
             Err(_) => PreviewCompletion {
                 events: vec![preview::PreviewEvent::Discarded {
                     token,
@@ -2199,8 +2462,18 @@ impl EditorService {
         expected_plan: &str,
         inputs: &[Arc<BoundInput>],
         cancel: Option<&dyn Fn() -> bool>,
+        analysis: Option<&lumicraft_core::AnalysisBinding>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
-        let plan = RenderPlan::compile_with_inputs(snapshot, target, inputs)?;
+        let plan = match analysis {
+            Some(binding) => RenderPlan::compile_with_analysis(
+                snapshot,
+                target,
+                inputs,
+                binding.coverage.request(),
+                binding,
+            )?,
+            None => RenderPlan::compile_with_inputs(snapshot, target, inputs)?,
+        };
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
         }
