@@ -10,7 +10,7 @@
     {
       "step": "FIX04-01 隔离数据根与 release/profile",
       "ok": true,
-      "detail": "[{'dataDirKind': 'app_data_dir', 'devEntry': False, 'event': 'session-start', 'exportConcurrency': 1, 'photos': [], 'profile': 'release', 'ts': 1796556176435}]"
+      "detail": "[{'dataDirKind': 'app_data_dir', 'devEntry': False, 'event': 'session-start', 'exportConcurrency': 1, 'photos': [], 'profile': 'release', 'ts': 1796556365170}]"
     },
     {
       "step": "FIX04-01 自动开图后风格/导出入口",
