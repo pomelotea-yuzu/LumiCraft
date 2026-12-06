@@ -17,6 +17,8 @@ use serde::Deserialize;
 use crate::archive::{FrozenArchive, Lookup, SourceBinding};
 use crate::error::ServiceError;
 use crate::export::OutputFormat;
+#[cfg(test)]
+use crate::export_probe::ExportProbePoint;
 use crate::workspace::{MAX_GROUP_ITEMS, Workspace, WorkspaceEntry};
 use crate::{EditorService, ImagingSnapshot, SourceRef};
 
@@ -611,6 +613,8 @@ impl EditorService {
                 self.release_ticket_inputs(id, &photo_id);
             }
             // 在办重试必须由同一驱动重新领取；只在这一轮队列里插队。
+            #[cfg(test)]
+            self.probe_wait(ExportProbePoint::RetryBeforeTake);
             let next = {
                 let mut slot = lock(&self.batch)?;
                 let active = slot.as_mut().filter(|a| a.id == id);

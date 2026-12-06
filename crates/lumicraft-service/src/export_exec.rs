@@ -1,0 +1,435 @@
+//! 出片执行：旧单张与 C11 冻结票两条既有链，以及出片专用辅助（FIX03）。
+//!
+//! 只搬实现，不合并两条编排：入口、锁范围、取消点、故障／trace 与租约作用域都不变。
+//! 逆重新验到 `Staged` 发布的相关代码集中在这里，便于定位出片维护点。
+
+#[cfg(test)]
+use super::export_probe::ExportProbePoint;
+use super::{
+    Arc, AtomicBool, BudgetKind, EditorService, ExportResult, ExportTask, FaultPoint, FrozenExport,
+    Ordering, OutcomeJournal, OutputFormat, OutputSize, RenderPlan, RenderTarget, SAMPLES,
+    ServiceError, SourceStages, Staged, TerminalState, TraceContext, execute_full_band_with_stages,
+    lock, reopen_and_verify, same_file, to_srgb8,
+};
+
+impl EditorService {
+    /// 在一次导出任务里执行：重验源 → 渲染 → 编码 → 原子发布。
+    ///
+    /// 草稿／视图／新快照在此之后怎么变都不影响这个任务：它消费的是入场时冻结的
+    /// [`ExportSpec`]，不是服务的当前状态。
+    ///
+    /// # Errors
+    ///
+    /// 来源变化、取消、预算、编码或发布失败。
+    pub fn run_export(&self, id: u64) -> Result<ExportResult, ServiceError> {
+        let task = {
+            let gate = lock(&self.export)?;
+            gate.in_flight()
+                .filter(|t| t.id == id)
+                .cloned()
+                .ok_or(ServiceError::Stale("export_task"))?
+        };
+        let result = self.export_inner(&task);
+        lock(&self.export)?.finish(id);
+        result
+    }
+
+    fn export_inner(&self, task: &ExportTask) -> Result<ExportResult, ServiceError> {
+        if task.spec.snapshot.source.as_hex() != task.source.identity.as_hex() {
+            return Err(ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Identity,
+                lumicraft_io::IoErrorCode::SourceChanged,
+            )));
+        }
+        self.faults.pause(FaultPoint::BeforeVerify);
+        self.require_not_cancelled(task)?;
+        // 执行前重开并核对：缓存命中也不能绕过这一步（V03）。
+        let _identity = self.trace.timed(
+            "identity",
+            TraceContext::source(task.source.log_label()).with_task(task.id),
+        );
+        let verified = reopen_and_verify(
+            &task.path,
+            task.source.identity,
+            self.budget.config().max_source_bytes,
+        )?;
+        self.faults.pause(FaultPoint::BeforeExecute);
+        self.require_not_cancelled(task)?;
+        let plan = RenderPlan::compile(&task.spec.snapshot, RenderTarget::Full)?;
+        if plan.plan_id != task.plan_id {
+            return Err(ServiceError::Stale("plan"));
+        }
+        let working = self.working_for(&task.source, &verified, &plan)?;
+        let (width, height) = Self::frame_size(&plan, &working.image)?;
+        // 导出侧的中止判据：取消标志由导出门禁持有，取一次即可，不在带循环里加锁。
+        let cancel_flag = lock(&self.export)?.cancel_flag().clone();
+        let cancel = || cancel_flag.load(Ordering::SeqCst);
+        // 一次整张导出只有一份点决策表：各带的供体与评分结果必须相同。
+        let stages =
+            SourceStages::of(&plan, &working.image).map(|stages| stages.with_cancel(&cancel));
+        // 有活跃 C08 算子时，租约覆盖整个导出带循环（设计 D3）。
+        let band_temp = Self::band_temp_bytes(width)?;
+        let _scratch = self.lease_source_scratch(&plan, stages.as_ref(), band_temp)?;
+        let _output = self.trace.timed(
+            "output",
+            TraceContext::source(task.source.log_label()).with_task(task.id),
+        );
+        let _encode = self.trace.timed(
+            "encode",
+            TraceContext::source(task.source.log_label()).with_task(task.id),
+        );
+        let _slot = self.budget.try_acquire(BudgetKind::ExportSlot, 1)?;
+        let faults = self.faults.file_fault();
+        let mut journal = OutcomeJournal::new();
+        let mut target_file = Staged::stage(&task.spec.target, &format!("export{}", task.id))?;
+        let written = match task.spec.format {
+            OutputFormat::Png => self.write_png_export(
+                &plan,
+                &working.image,
+                (width, height),
+                &mut target_file,
+                faults,
+                stages.as_ref(),
+            ),
+            OutputFormat::Jpeg => self.write_jpeg_export(
+                &plan,
+                &working.image,
+                (width, height),
+                &mut target_file,
+                faults,
+                stages.as_ref(),
+            ),
+        };
+        let _written = match written {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = journal.record(TerminalState::Failed("write"));
+                return Err(e);
+            }
+        };
+        self.faults.pause(FaultPoint::BeforePublish);
+        #[cfg(test)]
+        self.probe_wait(ExportProbePoint::SingleBeforePublish);
+        if self.cancelled(task) {
+            target_file.cancel(&mut journal)?;
+            return Err(ServiceError::Cancelled("export"));
+        }
+        let _publish = self.trace.timed(
+            "publish",
+            TraceContext::source(task.source.log_label()).with_task(task.id),
+        );
+        let written = target_file.publish(&faults, &mut journal)?;
+        lock(&self.export)?.mark_published(task.id);
+        self.faults.pause(FaultPoint::AfterPublish);
+        Ok(ExportResult {
+            task_id: task.id,
+            plan_id: task.plan_id.clone(),
+            source_label: task.source.log_label(),
+            published: task.spec.target.clone(),
+            bytes: written,
+            terminal: TerminalState::Published,
+        })
+    }
+
+    /// 从 C11 冻结票执行一件成片（C11 的 Current 单项也走这条链）。
+    ///
+    /// 这不是旧单张的 `run_export`：那条入口只编译 `Full`，由 `ExportGate` 自己收票。
+    /// 这里先重验原片（缓存命中也不绕过），按票的规格编译并核对计划，再按 Full 行带或
+    /// 有租约的 Fit 输出编码，最后由 `Staged` 原子发布。票之外的当前会话状态一概不读。
+    ///
+    /// # Errors
+    ///
+    /// 源变化、取消、预算、计划不符、编码或发布失败。
+    pub fn execute_frozen(
+        &self,
+        frozen: &FrozenExport,
+        cancel: &AtomicBool,
+    ) -> Result<ExportResult, ServiceError> {
+        if frozen.snapshot.source.as_hex() != frozen.source.identity.as_hex() {
+            return Err(ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Identity,
+                lumicraft_io::IoErrorCode::SourceChanged,
+            )));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ServiceError::Cancelled("export"));
+        }
+        let verified = reopen_and_verify(
+            &frozen.path,
+            frozen.source.identity,
+            self.budget.config().max_source_bytes,
+        )?;
+        let target = frozen.size.render_target();
+        let plan = RenderPlan::compile_with_inputs(&frozen.snapshot, target, &frozen.inputs)?;
+        if plan.plan_id != frozen.plan_id {
+            return Err(ServiceError::Stale("plan"));
+        }
+        let working = self.working_for(&frozen.source, &verified, &plan)?;
+        let full = Self::frame_size(&plan, &working.image)?;
+        if same_file(&frozen.target, &frozen.path) {
+            return Err(ServiceError::Fault("target_is_source"));
+        }
+        let _slot = self.budget.try_acquire(BudgetKind::ExportSlot, 1)?;
+        let faults = self.faults.file_fault();
+        let mut staged = Staged::stage(&frozen.target, "frozen")?;
+        let stop_now = || cancel.load(Ordering::SeqCst);
+        match frozen.size {
+            OutputSize::Original => {
+                let source_stages = SourceStages::of(&plan, &working.image)
+                    .map(|stages| stages.with_cancel(&stop_now));
+                let temp = Self::band_temp_bytes(full.0)?;
+                let _scratch = self.lease_source_scratch(&plan, source_stages.as_ref(), temp)?;
+                match frozen.format {
+                    OutputFormat::Png => self.write_png_export(
+                        &plan,
+                        &working.image,
+                        full,
+                        &mut staged,
+                        faults,
+                        source_stages.as_ref(),
+                    )?,
+                    OutputFormat::Jpeg => self.write_jpeg_export(
+                        &plan,
+                        &working.image,
+                        full,
+                        &mut staged,
+                        faults,
+                        source_stages.as_ref(),
+                    )?,
+                };
+            }
+            OutputSize::Fit2048 => {
+                let temp = lumicraft_core::target_temp_bytes(&plan.target, full)
+                    .map_err(ServiceError::Exec)?;
+                let source_stages = SourceStages::of(&plan, &working.image)
+                    .map(|stages| stages.with_cancel(&stop_now));
+                let _scratch = self.lease_source_scratch(&plan, source_stages.as_ref(), temp)?;
+                let image = lumicraft_core::execute_plan_with_stages(
+                    &plan,
+                    &working.image,
+                    self.budget.config().max_pixels,
+                    source_stages.as_ref(),
+                )?;
+                let srgb = lumicraft_io::to_srgb8(&image, frozen.format.alpha());
+                let encoded = match frozen.format {
+                    OutputFormat::Png => lumicraft_io::encode_png(&srgb)?,
+                    OutputFormat::Jpeg => lumicraft_io::encode_jpeg(&srgb)?,
+                };
+                let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+                let _encode = self.budget.try_acquire(BudgetKind::Encode, len)?;
+                staged.write(&encoded, &faults)?;
+            }
+        }
+        #[cfg(test)]
+        self.probe_wait(ExportProbePoint::FrozenBeforeFinalCancel);
+        if cancel.load(Ordering::SeqCst) {
+            let mut journal = OutcomeJournal::new();
+            staged.cancel(&mut journal)?;
+            return Err(ServiceError::Cancelled("export"));
+        }
+        let mut journal = OutcomeJournal::new();
+        let bytes = staged.publish(&faults, &mut journal)?;
+        #[cfg(test)]
+        self.probe_wait(ExportProbePoint::FrozenAfterSuccess);
+        Ok(ExportResult {
+            task_id: 0,
+            plan_id: plan.plan_id,
+            source_label: frozen.source.log_label(),
+            published: frozen.target.clone(),
+            bytes,
+            terminal: TerminalState::Published,
+        })
+    }
+
+    /// 成片网格尺寸：随构图角变化（转 90° 后宽高互换，细转后按 G 的裁框）。
+    ///
+    /// 几何不合法时**报错而不是退回源尺寸**：退回会把错误构图静默写成一张猜出来的图。
+    fn frame_size(
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+    ) -> Result<(u32, u32), ServiceError> {
+        let source = lumicraft_core::Extent::new(working.width(), working.height());
+        let extent = plan.output_extent(source)?;
+        Ok((extent.width, extent.height))
+    }
+
+    /// 生产 Full 的行带高度：每带不超过 4 MiB 的 `RGBAf32` 行。
+    fn band_rows(width: u32) -> u32 {
+        let row_bytes = u64::from(width).saturating_mul(16).max(1);
+        let rows = (4 * 1024 * 1024 / row_bytes).clamp(1, 1024);
+        u32::try_from(rows).unwrap_or(1)
+    }
+
+    /// 单带输出的临时量上界（字节）：带内浮点图 ＋ sRGB8 缓冲。
+    fn band_temp_bytes(width: u32) -> Result<u64, ServiceError> {
+        let rows = u64::from(Self::band_rows(width));
+        let pixels = u64::from(width)
+            .checked_mul(rows)
+            .ok_or(ServiceError::Budget("work_overflow"))?;
+        pixels
+            .checked_mul(16 + 4)
+            .ok_or(ServiceError::Budget("work_overflow"))
+    }
+
+    /// 成片网格是否全不透明：PNG 用它预判 RGB／RGBA 颜色类型。
+    ///
+    /// 有构图角时一律按 RGBA 写出：旧的源网格轴对齐扫描不能证明 G 的区域完全不透明
+    /// （细转的角落可能落在源四边形之外），零旋转才保留扫描与 RGB 快路（设计 §D4）。
+    fn frame_is_opaque(plan: &RenderPlan, working: &lumicraft_core::WorkingImage) -> bool {
+        if !plan.framing().is_neutral() {
+            return false;
+        }
+        let (x0, y0, width, height) = match plan.crop() {
+            Some(crop) => (crop.x, crop.y, crop.width, crop.height),
+            None => (0, 0, working.width(), working.height()),
+        };
+        for y in y0..y0 + height {
+            for x in x0..x0 + width {
+                if working.pixel(x, y).map(|px| px[3]) != Some(1.0) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// 分带把成片填进紧凑 RGB8（JPEG 用，不先建整幅 RGBA8）。
+    fn frame_rgb8(
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        size: (u32, u32),
+        stages: Option<&SourceStages<'_>>,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let (width, height) = size;
+        let bytes = usize::try_from(u64::from(width) * u64::from(height) * 3)
+            .map_err(|_| ServiceError::Budget("encode_overflow"))?;
+        let mut rgb = Vec::with_capacity(bytes);
+        let band = Self::band_rows(width);
+        let mut y = 0u32;
+        while y < height {
+            let rows = band.min(height - y);
+            let band_image = execute_full_band_with_stages(plan, working, y, rows, stages)?;
+            let srgb = to_srgb8(
+                &band_image,
+                lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
+            );
+            for px in srgb.rgba.chunks(SAMPLES) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            y += rows;
+        }
+        Ok(rgb)
+    }
+
+    /// 分带把 Full 直接写成 PNG 流：不物化整幅 RGBA8、filtered 向量或整段 IDAT。
+    fn stream_png(
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        size: (u32, u32),
+        opaque: bool,
+        writer: &mut dyn std::io::Write,
+        stages: Option<&SourceStages<'_>>,
+    ) -> Result<(), ServiceError> {
+        let (width, height) = size;
+        let mut png = lumicraft_io::PngRowWriter::new(writer, width, height, opaque)?;
+        let channels = png.channels();
+        let band = Self::band_rows(width);
+        let mut row = Vec::new();
+        let mut y = 0u32;
+        while y < height {
+            let rows = band.min(height - y);
+            let band_image = execute_full_band_with_stages(plan, working, y, rows, stages)?;
+            let srgb = to_srgb8(&band_image, lumicraft_io::AlphaHandling::Keep);
+            let row_rgba = usize::try_from(u64::from(width) * 4)
+                .map_err(|_| ServiceError::Budget("encode_overflow"))?;
+            for band_row in 0..rows {
+                let start = band_row as usize * row_rgba;
+                row.clear();
+                for px in srgb.rgba[start..start + row_rgba].chunks(SAMPLES) {
+                    if channels == 3 {
+                        row.extend_from_slice(&px[..3]);
+                    } else {
+                        row.extend_from_slice(px);
+                    }
+                }
+                png.write_row(&row)?;
+            }
+            y += rows;
+        }
+        png.finish()?;
+        Ok(())
+    }
+
+    fn write_png_export(
+        &self,
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        size: (u32, u32),
+        target_file: &mut Staged,
+        faults: lumicraft_io::Faults,
+        stages: Option<&SourceStages<'_>>,
+    ) -> Result<u64, ServiceError> {
+        let opaque = Self::frame_is_opaque(plan, working);
+        let _encode_lease = self
+            .budget
+            .try_acquire(BudgetKind::Encode, lumicraft_io::PNG_STREAM_BYTES)?;
+        let mut failure: Option<ServiceError> = None;
+        let result = target_file.write_with(&faults, |writer| {
+            match Self::stream_png(plan, working, size, opaque, writer, stages) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(lumicraft_io::IoError::new(
+                        lumicraft_io::Stage::Encode,
+                        lumicraft_io::IoErrorCode::EncodeFailed,
+                    ))
+                }
+            }
+        });
+        match result {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => Err(failure.unwrap_or_else(|| error.into())),
+        }
+    }
+
+    fn write_jpeg_export(
+        &self,
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        size: (u32, u32),
+        target_file: &mut Staged,
+        faults: lumicraft_io::Faults,
+        stages: Option<&SourceStages<'_>>,
+    ) -> Result<u64, ServiceError> {
+        let (width, height) = size;
+        let rgb_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(3))
+            .ok_or(ServiceError::Budget("encode_overflow"))?;
+        let _rgb_lease = self.budget.try_acquire(BudgetKind::Encode, rgb_bytes)?;
+        let rgb = Self::frame_rgb8(plan, working, size, stages)?;
+        let encoded = lumicraft_io::encode_jpeg_rgb(width, height, &rgb)?;
+        drop(rgb);
+        let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+        let _encoded_lease = self.budget.try_acquire(BudgetKind::Encode, encoded_len)?;
+        target_file.write(&encoded, &faults)?;
+        Ok(encoded_len)
+    }
+
+    fn require_not_cancelled(&self, task: &ExportTask) -> Result<(), ServiceError> {
+        if self.cancelled(task) {
+            Err(ServiceError::Cancelled("export"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn cancelled(&self, task: &ExportTask) -> bool {
+        let flag = match lock(&self.export) {
+            Ok(gate) => Arc::clone(gate.cancel_flag()),
+            Err(_) => return false,
+        };
+        let _ = task;
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
