@@ -11,13 +11,24 @@ use lumicraft_core::ImagingSnapshot;
 use lumicraft_io::AlphaHandling;
 use lumicraft_io::SourceRef;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OutputFormat {
     Png,
+    /// 前端用 `jpeg`（与既有面板一致），也接受 `jpg`。
+    #[serde(alias = "jpg")]
     Jpeg,
 }
 
 impl OutputFormat {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+        }
+    }
+
     #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {

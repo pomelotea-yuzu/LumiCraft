@@ -1652,6 +1652,97 @@ pub fn prod_cancel_export(state: State<'_, ProdState>, task_id: u64) -> String {
     }
 }
 
+/// C11：确认范围后接纳一批导出。前端只给 ID、格式、尺寸与目标目录，不接受源路径。
+#[tauri::command]
+pub fn prod_export_begin(
+    app: AppHandle,
+    state: State<'_, ProdState>,
+    req: lumicraft_service::batch_export::BatchExportRequest,
+) -> Result<serde_json::Value, String> {
+    use lumicraft_service::batch_export::BatchStart;
+    let batch = match state
+        .service
+        .export_begin(&req)
+        .map_err(|e| state.fail(e))?
+    {
+        BatchStart::Accepted(batch) => batch,
+        BatchStart::Busy => return Err(state.fail(ServiceError::Busy("batch"))),
+    };
+    let id = batch.id;
+    let wire = batch.wire();
+    let service = Arc::clone(&state.service);
+    let log_dir = state.log_dir.clone();
+    let _ = app.emit(
+        "prod-export-batch",
+        json!({ "batchId": id, "status": "accepted", "batch": wire }),
+    );
+    std::thread::Builder::new()
+        .name(format!("prod-export-{id}"))
+        .spawn(move || {
+            let started = Instant::now();
+            let result = service.export_drive(id);
+            let ms = started.elapsed().as_millis() as u64;
+            let (status, detail) = match &result {
+                Ok(batch) => (
+                    "done",
+                    serde_json::to_string(&batch.wire()).unwrap_or_default(),
+                ),
+                Err(error) => ("failed", error.stable_code()),
+            };
+            let _ = append_line(
+                &log_dir,
+                "production.jsonl",
+                &json!({
+                    "event": "export_batch", "batchId": id, "status": status,
+                    "detail": detail, "ms": ms,
+                    "memoryScope": lumicraft_service::MEMORY_BOUNDARY,
+                })
+                .to_string(),
+            );
+            let _ = app.emit(
+                "prod-export-batch",
+                json!({ "batchId": id, "status": status, "detail": detail, "ms": ms }),
+            );
+        })
+        .map_err(|_| state.fail(ServiceError::Busy("batch.thread")))?;
+    Ok(wire)
+}
+
+/// C11：查询当前或最近一批；切图／换组不影响。
+#[tauri::command]
+pub fn prod_export_status(
+    state: State<'_, ProdState>,
+    batch_id: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    let batch = match batch_id {
+        Some(id) => state.service.export_status(id),
+        None => state.service.export_last(),
+    };
+    Ok(batch.map_or(serde_json::Value::Null, |b| b.wire()))
+}
+
+#[tauri::command]
+pub fn prod_export_stop(state: State<'_, ProdState>, batch_id: u64) -> bool {
+    state.service.export_stop(batch_id)
+}
+
+#[tauri::command]
+pub fn prod_export_retry(
+    state: State<'_, ProdState>,
+    batch_id: u64,
+    photo_id: String,
+    target_dir: Option<PathBuf>,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .export_retry(batch_id, &photo_id, target_dir.as_ref())
+        .map_err(|e| state.fail(e))?;
+    Ok(state
+        .service
+        .export_status(batch_id)
+        .map_or(serde_json::Value::Null, |b| b.wire()))
+}
+
 /// 7.x（C04 2.2）：开始一次手势。同一次拖动内的所有预览共用这个令牌。
 #[tauri::command]
 pub fn prod_gesture_begin(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {

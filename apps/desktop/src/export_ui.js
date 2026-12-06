@@ -1,0 +1,92 @@
+// C11 导出面板的纯逻辑：范围、数量、迟到选址与结果汇总。
+// 不碰 DOM、不缓存像素，可被 node:test 直接复跑。
+
+/** 面板打开时固定一份上下文；换组、切图或令牌变化后旧面板不得提交。 */
+export function openExportContext(state) {
+  return {
+    session: String(state.activationId ?? ""),
+    workspaceId: state.workspace?.workspaceId ?? null,
+    currentId: state.workspace?.currentId ?? null,
+    selected: [...(state.workspace?.selected ?? [])],
+    baseRevision: state.revision ?? 0,
+    entries: (state.workspace?.entries ?? []).map((e) => ({
+      photoId: e.photoId,
+      name: e.name,
+      failed: Boolean(e.failed),
+    })),
+  };
+}
+
+/** 范围对应的 ID 列表：与显示同序、去重、空选不可提交。 */
+export function scopeIds(context, scope) {
+  const order = context.entries.map((e) => e.photoId);
+  let ids;
+  if (scope === "current") {
+    ids = context.currentId ? [context.currentId] : [];
+  } else if (scope === "selected") {
+    ids = [...context.selected];
+  } else if (scope === "all") {
+    ids = [...order];
+  } else {
+    return [];
+  }
+  const set = new Set(ids.filter((id) => order.includes(id)));
+  return order.filter((id) => set.has(id));
+}
+
+/** 捕获后若会话／组／当前图或勾选变了，旧面板就必须重开。 */
+export function exportContextStale(captured, state) {
+  if (!captured) return true;
+  const now = openExportContext(state);
+  return (
+    now.session !== captured.session ||
+    now.workspaceId !== captured.workspaceId ||
+    now.currentId !== captured.currentId ||
+    now.selected.join("\u0000") !== captured.selected.join("\u0000")
+  );
+}
+
+/** 迟到／取消的原生选址不得入队。 */
+export function canSubmitExport(captured, state, chosen) {
+  if (exportContextStale(captured, state)) return false;
+  if (!chosen) return false;
+  return typeof chosen === "string" && chosen.length > 0;
+}
+
+/** 构造服务请求：只传 ID 与目录，不传源路径。scope 用 serde 的内部标签形状。 */
+export function buildExportRequest(captured, scope, format, size, directory) {
+  const ids = scopeIds(captured, scope);
+  if (!ids.length) return null;
+  const req = {
+    workspaceId: captured.workspaceId,
+    currentPhotoId: captured.currentId,
+    activationId: Number(captured.session),
+    baseRevision: captured.baseRevision ?? 0,
+    format,
+    size,
+    targetDir: directory,
+  };
+  if (scope === "selected") {
+    req.scope = "selected";
+    req.selectedIds = ids;
+  } else {
+    req.scope = scope;
+  }
+  return req;
+}
+
+/** 结果区的稳定摘要：状态计数、失败原因与重试按钮的可见性。 */
+export function summarizeBatch(batch) {
+  if (!batch) return { total: 0, published: 0, failed: 0, running: 0, done: false, reasons: [] };
+  const counts = { total: 0, published: 0, failed: 0, running: 0, done: Boolean(batch.done), reasons: [] };
+  for (const item of batch.items ?? []) {
+    counts.total += 1;
+    if (item.status === "published") counts.published += 1;
+    if (item.status === "failed") {
+      counts.failed += 1;
+      if (item.reason) counts.reasons.push(item.reason);
+    }
+    if (item.status === "running") counts.running += 1;
+  }
+  return counts;
+}

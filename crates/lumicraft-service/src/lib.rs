@@ -7,6 +7,7 @@
 //! 边界：core 不含路径与平台对象；io 不依赖 Tauri；Apple FFI 只存在于 io 的 `raw/apple.rs`。
 
 pub mod archive;
+pub mod batch_export;
 pub mod budget;
 pub mod cache;
 pub mod composition;
@@ -45,6 +46,7 @@ use lumicraft_io::{
 const SAMPLES: usize = 4;
 
 use archive::{Archive, Lookup, SourceBinding, TxBarrier};
+use batch_export::{ActiveBatch, OutputSize};
 use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudget};
 use cache::CachedImage;
 use cache::{CacheStats, WorkCache};
@@ -236,6 +238,12 @@ pub struct EditorService {
     state: Mutex<ServiceState>,
     preview: Mutex<PreviewGate>,
     export: Mutex<ExportGate>,
+    /// C11 唯一批次工作位：准备即占用，所有终态在此归还。
+    batch: Mutex<Option<ActiveBatch>>,
+    /// 已终态但保留冻结票的批次：只服务针对性重试。
+    retired_batch: Mutex<Option<batch_export::RetiredBatch>>,
+    last_batch: Mutex<Option<batch_export::ExportBatch>>,
+    batch_seq: AtomicU64,
     trace: Arc<TraceLog>,
     /// 已接入的本机存档（`None` = 只读诊断路径）。
     archive: Mutex<Option<Arc<Archive>>>,
@@ -289,6 +297,10 @@ impl EditorService {
             state: Mutex::new(ServiceState::default()),
             preview: Mutex::new(PreviewGate::new()),
             export: Mutex::new(ExportGate::new()),
+            batch: Mutex::new(None),
+            retired_batch: Mutex::new(None),
+            last_batch: Mutex::new(None),
+            batch_seq: AtomicU64::new(1),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),
@@ -1805,6 +1817,111 @@ impl EditorService {
         })
     }
 
+    /// 从冻结票执行一件成片：单张旧入口与 C11 批次共用这一条路。
+    ///
+    /// 先重验原片（缓存命中也不绕过），按票的规格编译并核对计划，再按 Full 行带或
+    /// 有租约的 Fit 输出编码，最后由 `Staged` 原子发布。票之外的当前会话状态一概不读。
+    ///
+    /// # Errors
+    ///
+    /// 源变化、取消、预算、计划不符、编码或发布失败。
+    pub fn execute_frozen(
+        &self,
+        frozen: &FrozenExport,
+        cancel: &AtomicBool,
+    ) -> Result<ExportResult, ServiceError> {
+        if frozen.snapshot.source.as_hex() != frozen.source.identity.as_hex() {
+            return Err(ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Identity,
+                lumicraft_io::IoErrorCode::SourceChanged,
+            )));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ServiceError::Cancelled("export"));
+        }
+        let verified = reopen_and_verify(
+            &frozen.path,
+            frozen.source.identity,
+            self.budget.config().max_source_bytes,
+        )?;
+        let target = frozen.size.render_target();
+        let plan = RenderPlan::compile(&frozen.snapshot, target)?;
+        if plan.plan_id != frozen.plan_id {
+            return Err(ServiceError::Stale("plan"));
+        }
+        let working = self.working_for(&frozen.source, &verified, &plan)?;
+        let full = Self::frame_size(&plan, &working.image)?;
+        if same_file(&frozen.target, &frozen.path) {
+            return Err(ServiceError::Fault("target_is_source"));
+        }
+        let _slot = self.budget.try_acquire(BudgetKind::ExportSlot, 1)?;
+        let faults = self.faults.file_fault();
+        let mut staged = Staged::stage(&frozen.target, "frozen")?;
+        let stop_now = || cancel.load(Ordering::SeqCst);
+        match frozen.size {
+            OutputSize::Original => {
+                let source_stages = SourceStages::of(&plan, &working.image)
+                    .map(|stages| stages.with_cancel(&stop_now));
+                let temp = Self::band_temp_bytes(full.0)?;
+                let _scratch = self.lease_source_scratch(&plan, source_stages.as_ref(), temp)?;
+                match frozen.format {
+                    OutputFormat::Png => self.write_png_export(
+                        &plan,
+                        &working.image,
+                        full,
+                        &mut staged,
+                        faults,
+                        source_stages.as_ref(),
+                    )?,
+                    OutputFormat::Jpeg => self.write_jpeg_export(
+                        &plan,
+                        &working.image,
+                        full,
+                        &mut staged,
+                        faults,
+                        source_stages.as_ref(),
+                    )?,
+                };
+            }
+            OutputSize::Fit2048 => {
+                let temp = lumicraft_core::target_temp_bytes(&plan.target, full)
+                    .map_err(ServiceError::Exec)?;
+                let source_stages = SourceStages::of(&plan, &working.image)
+                    .map(|stages| stages.with_cancel(&stop_now));
+                let _scratch = self.lease_source_scratch(&plan, source_stages.as_ref(), temp)?;
+                let image = lumicraft_core::execute_plan_with_stages(
+                    &plan,
+                    &working.image,
+                    self.budget.config().max_pixels,
+                    source_stages.as_ref(),
+                )?;
+                let srgb = lumicraft_io::to_srgb8(&image, frozen.format.alpha());
+                let encoded = match frozen.format {
+                    OutputFormat::Png => lumicraft_io::encode_png(&srgb)?,
+                    OutputFormat::Jpeg => lumicraft_io::encode_jpeg(&srgb)?,
+                };
+                let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+                let _encode = self.budget.try_acquire(BudgetKind::Encode, len)?;
+                staged.write(&encoded, &faults)?;
+            }
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let mut journal = OutcomeJournal::new();
+            staged.cancel(&mut journal)?;
+            return Err(ServiceError::Cancelled("export"));
+        }
+        let mut journal = OutcomeJournal::new();
+        let bytes = staged.publish(&faults, &mut journal)?;
+        Ok(ExportResult {
+            task_id: 0,
+            plan_id: plan.plan_id,
+            source_label: frozen.source.log_label(),
+            published: frozen.target.clone(),
+            bytes,
+            terminal: TerminalState::Published,
+        })
+    }
+
     /// 成片网格尺寸：随构图角变化（转 90° 后宽高互换，细转后按 G 的裁框）。
     ///
     /// 几何不合法时**报错而不是退回源尺寸**：退回会把错误构图静默写成一张猜出来的图。
@@ -2460,6 +2577,47 @@ pub enum LeaveStatus {
     Blocked { revision: u64, code: &'static str },
     /// 没有会话。
     NoSession,
+}
+
+/// 冻结的一件成片输入。单张与批次共用同一个执行器，不许两套算法。
+#[derive(Debug, Clone)]
+pub struct FrozenExport {
+    pub snapshot: ImagingSnapshot,
+    pub source: SourceRef,
+    pub path: PathBuf,
+    pub plan_id: String,
+    pub format: OutputFormat,
+    pub size: OutputSize,
+    pub target: PathBuf,
+}
+
+/// 准备失败项的票占位源与快照：只满足类型约束，永不被派工。
+#[doc(hidden)]
+#[must_use]
+pub fn placeholder_export_source() -> SourceRef {
+    SourceRef {
+        identity: lumicraft_io::ReadOnlyInput::from_bytes(vec![0u8; 32]).identity(),
+        container: lumicraft_io::Container::Png,
+        byte_len: 0,
+        stored_size: (1, 1),
+        effective_size: (1, 1),
+        orientation: lumicraft_io::OrientationState::Missing,
+        orientation_applied_by: lumicraft_io::AppliedBy::IoNormalize,
+        color: lumicraft_io::ColorLabel::AssumedSrgb,
+        raw: None,
+        versions: lumicraft_core::ImageVersions {
+            engine: lumicraft_core::ENGINE_VERSION.to_string(),
+            source_interpretation: "1".into(),
+            raw_mapping: None,
+            codec_policy: "1".into(),
+        },
+    }
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn placeholder_export_snapshot() -> ImagingSnapshot {
+    lumicraft_io::snapshot_with_document(&placeholder_export_source(), &EditDocument::baseline(), 0)
 }
 
 /// 导出结果。只带稳定标识与路径，不带像素缓冲——全尺寸成片不走 IPC。

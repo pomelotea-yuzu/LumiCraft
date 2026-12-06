@@ -141,6 +141,26 @@ pub enum Lookup {
     Incompatible(IncompatibleReason),
 }
 
+/// 一次只读事务截取的原始行。只含解释所需的列，不借连接、不持有事务。
+///
+/// C11 的非当前项在接纳时冻结这些行，释放锁后再探源并按（规范路径，摘要）精确匹配；
+/// 后续写入的新值不会进入这张票。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrozenRow {
+    pub photo_id: i64,
+    pub revision: i64,
+    pub document_schema: i64,
+    pub image_versions: String,
+    pub document: String,
+}
+
+/// 一组路径的同一次只读事务快照。
+#[derive(Debug, Clone, Default)]
+pub struct FrozenArchive {
+    /// `(规范路径原生字节, 摘要, 原始行)`；顺序按查询顺序稳定。
+    rows: Vec<(Vec<u8>, String, FrozenRow)>,
+}
+
 /// 不可解释的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncompatibleReason {
@@ -463,7 +483,6 @@ impl Archive {
     /// # Errors
     ///
     /// SQL 失败。
-    #[allow(clippy::too_many_lines, reason = "三种 schema 各自的准入分支按序排列")]
     fn lookup_policy(
         &self,
         binding: &SourceBinding,
@@ -471,13 +490,6 @@ impl Archive {
         extent: (u32, u32),
         seal_on_failure: bool,
     ) -> Result<Lookup, ArchiveError> {
-        let reject = |reason| {
-            if seal_on_failure {
-                self.seal(reason)
-            } else {
-                Lookup::Incompatible(reason)
-            }
-        };
         let conn = self.connection()?;
         let mut statement = conn
             .prepare(
@@ -515,100 +527,120 @@ impl Archive {
                 Lookup::Clean
             });
         };
-        let Ok(row_schema) = u32::try_from(schema) else {
-            return Ok(reject(IncompatibleReason::DocumentSchema));
-        };
-        if revision <= 0 {
-            return Ok(reject(IncompatibleReason::Revision));
-        }
-        let Ok(stored_versions) = serde_json::from_str::<ImageVersions>(&versions_text) else {
-            return Ok(reject(IncompatibleReason::CorruptDocument));
-        };
-        if !stored_versions.is_supported_group()
-            || stored_versions.raw_mapping.is_some() != matches!(kind, SourceKind::Raw)
-        {
-            return Ok(reject(IncompatibleReason::ImageVersions));
-        }
-        // 顺序固定：先核对行 `document_schema` 与 JSON `schema` 一致，再按组合校验
-        // （设计 §D3）。任一方被单独改过都当坏记录，不替用户猜哪边是对的。
-        let Some(json_schema) = declared_schema(&document_text) else {
-            return Ok(reject(IncompatibleReason::CorruptDocument));
-        };
-        if json_schema != row_schema {
-            return Ok(reject(IncompatibleReason::SchemaMismatch));
-        }
-        if !matches!(
-            row_schema,
-            LEGACY_DOCUMENT_SCHEMA_VERSION
-                | C06_DOCUMENT_SCHEMA_VERSION
-                | PREVIOUS_DOCUMENT_SCHEMA_VERSION
-                | DOCUMENT_SCHEMA_VERSION
-        ) {
-            // 未来版本：报告并保留，绝不用默认文档覆盖（tasks 1.3）。
-            return Ok(reject(IncompatibleReason::DocumentSchema));
-        }
-        if !stored_versions.accepts_document_schema(row_schema) {
-            return Ok(reject(IncompatibleReason::VersionCombination));
-        }
-        // 各自按**当时的规则**校验原文，通过后才等价映入当前文档。
-        let document = match row_schema {
-            LEGACY_DOCUMENT_SCHEMA_VERSION => {
-                let legacy = match LegacyDocument::from_json(&document_text) {
-                    Ok(legacy) => legacy,
-                    Err(error) => return Ok(reject(parse_failure(&error))),
-                };
-                if let Err(reason) =
-                    validate_legacy_document(&legacy, &stored_versions, kind, extent)
-                {
-                    return Ok(reject(reason));
-                }
-                legacy.into_current()
-            }
-            PREVIOUS_DOCUMENT_SCHEMA_VERSION => {
-                let previous = match PreviousDocument::from_json(&document_text) {
-                    Ok(previous) => previous,
-                    Err(error) => return Ok(reject(parse_failure(&error))),
-                };
-                if let Err(reason) = previous
-                    .validate(extent, kind)
-                    .map_err(|e| stored_document_error(&e))
-                {
-                    return Ok(reject(reason));
-                }
-                previous.into_current()
-            }
-            C06_DOCUMENT_SCHEMA_VERSION => {
-                let c06 = match C06Document::from_json(&document_text) {
-                    Ok(c06) => c06,
-                    Err(error) => return Ok(reject(parse_failure(&error))),
-                };
-                if let Err(reason) = c06
-                    .validate(extent, kind)
-                    .map_err(|e| stored_document_error(&e))
-                {
-                    return Ok(reject(reason));
-                }
-                c06.into_current()
-            }
-            _ => {
-                let document = match EditDocument::from_json(&document_text) {
-                    Ok(document) => document,
-                    Err(error) => return Ok(reject(parse_failure(&error))),
-                };
-                if let Err(reason) = validate_current_document(&document, kind, extent) {
-                    return Ok(reject(reason));
-                }
-                document
+        let reject = |reason| {
+            if seal_on_failure {
+                self.seal(reason)
+            } else {
+                Lookup::Incompatible(reason)
             }
         };
-        Ok(Lookup::Matched(StoredRecord {
+        Ok(interpret_record(
             photo_id,
-            revision: u64::try_from(revision).unwrap_or(u64::MAX),
-            // 记的是**盘上**的 schema：旧档迁读后内存里已是当前文档，两者不是一回事。
-            document_schema: row_schema,
-            image_versions: stored_versions,
-            document,
-        }))
+            revision,
+            schema,
+            &versions_text,
+            &document_text,
+            kind,
+            extent,
+            &reject,
+        ))
+    }
+
+    /// C11 的隔离读视图：在**一次只读事务**里截取若干规范路径的原始行，复制后立即释放
+    /// 连接锁；调用方探源后再按（规范路径，摘要）精确匹配，后续写入不会进入这批票。
+    ///
+    /// 返回的行只用于生成导出快照，不会激活照片、不写存档、也不封档。
+    ///
+    /// # Errors
+    ///
+    /// SQL 执行失败（连接锁不可用／表不可读）。
+    pub fn frozen_rows(&self, paths: &[PathBuf]) -> Result<FrozenArchive, ArchiveError> {
+        let conn = self.connection()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|_| ArchiveError::Write("frozen_begin"))?;
+        let mut rows = Vec::new();
+        for path in paths {
+            let bytes = path.as_os_str().as_bytes().to_vec();
+            let mut statement = tx
+                .prepare(
+                    "SELECT photo_id, revision, document_schema, image_versions, document, source_sha256
+                       FROM photo_edit WHERE source_path = ?1 ORDER BY revision DESC",
+                )
+                .map_err(|_| ArchiveError::Write("frozen_prepare"))?;
+            let found = statement
+                .query_map(params![bytes.as_slice()], |row| {
+                    Ok((
+                        FrozenRow {
+                            photo_id: row.get(0)?,
+                            revision: row.get(1)?,
+                            document_schema: row.get(2)?,
+                            image_versions: row.get(3)?,
+                            document: row.get(4)?,
+                        },
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|_| ArchiveError::Write("frozen_query"))?;
+            for entry in found {
+                let (row, sha) = entry.map_err(|_| ArchiveError::Write("frozen_row"))?;
+                rows.push((bytes.clone(), sha, row));
+            }
+        }
+        // 只读事务：commit 与 rollback 都不写数据，这里显式结束读视图。
+        tx.commit().map_err(|_| ArchiveError::Write("frozen_end"))?;
+        Ok(FrozenArchive { rows })
+    }
+
+    /// 从冻结视图查一条精确绑定。语义与 [`Self::lookup_isolated`] 一致，只是输入是
+    /// 事务开始时截下的原始行；坏档只报本项，不封库也不回退到基线。
+    ///
+    /// # Panics
+    ///
+    /// 精确匹配非空后取最大修订行不会失败。
+    #[must_use]
+    pub fn lookup_frozen(
+        view: &FrozenArchive,
+        binding: &SourceBinding,
+        kind: SourceKind,
+        extent: (u32, u32),
+    ) -> Lookup {
+        let path = binding.path_bytes();
+        let matches: Vec<_> = view
+            .rows
+            .iter()
+            .filter(|(stored, sha, _)| stored.as_slice() == path && sha == &binding.sha256)
+            .collect();
+        if matches.is_empty() {
+            let others = view
+                .rows
+                .iter()
+                .filter(|(stored, _, _)| stored.as_slice() == path)
+                .count();
+            return if others > 0 {
+                Lookup::SourceChanged {
+                    other_revisions: u64::try_from(others).unwrap_or(u64::MAX),
+                }
+            } else {
+                Lookup::Clean
+            };
+        }
+        // 同一（路径，摘要）在表上有唯一索引；取 revision 最大的一条。
+        let (_, _, frozen) = matches
+            .into_iter()
+            .max_by_key(|(_, _, row)| row.revision)
+            .expect("非空");
+        let reject = |reason| Lookup::Incompatible(reason);
+        interpret_record(
+            frozen.photo_id,
+            frozen.revision,
+            frozen.document_schema,
+            &frozen.image_versions,
+            &frozen.document,
+            kind,
+            extent,
+            &reject,
+        )
     }
 
     /// 保存一个修订：**修订严格较新才更新**，命中零行不算成功。
@@ -1107,6 +1139,109 @@ impl Archive {
             .lock()
             .map_err(|_| ArchiveError::Unavailable("connection_lock"))
     }
+}
+
+/// 把一条存档原始行解释成查档结论。激活查档与 C11 冻结视图共用这一条迁读路径，
+/// 不允许"两条路各自校验"造成语义分叉。`reject` 决定坏档是封库还是只报本项。
+#[allow(clippy::too_many_arguments, reason = "解释一条存档行所需的全部输入")]
+fn interpret_record(
+    photo_id: i64,
+    revision: i64,
+    schema: i64,
+    versions_text: &str,
+    document_text: &str,
+    kind: SourceKind,
+    extent: (u32, u32),
+    reject: &dyn Fn(IncompatibleReason) -> Lookup,
+) -> Lookup {
+    let Ok(row_schema) = u32::try_from(schema) else {
+        return reject(IncompatibleReason::DocumentSchema);
+    };
+    if revision <= 0 {
+        return reject(IncompatibleReason::Revision);
+    }
+    let Ok(stored_versions) = serde_json::from_str::<ImageVersions>(versions_text) else {
+        return reject(IncompatibleReason::CorruptDocument);
+    };
+    if !stored_versions.is_supported_group()
+        || stored_versions.raw_mapping.is_some() != matches!(kind, SourceKind::Raw)
+    {
+        return reject(IncompatibleReason::ImageVersions);
+    }
+    // 顺序固定：先核对行 `document_schema` 与 JSON `schema` 一致，再按组合校验。
+    let Some(json_schema) = declared_schema(document_text) else {
+        return reject(IncompatibleReason::CorruptDocument);
+    };
+    if json_schema != row_schema {
+        return reject(IncompatibleReason::SchemaMismatch);
+    }
+    if !matches!(
+        row_schema,
+        LEGACY_DOCUMENT_SCHEMA_VERSION
+            | C06_DOCUMENT_SCHEMA_VERSION
+            | PREVIOUS_DOCUMENT_SCHEMA_VERSION
+            | DOCUMENT_SCHEMA_VERSION
+    ) {
+        return reject(IncompatibleReason::DocumentSchema);
+    }
+    if !stored_versions.accepts_document_schema(row_schema) {
+        return reject(IncompatibleReason::VersionCombination);
+    }
+    let document = match row_schema {
+        LEGACY_DOCUMENT_SCHEMA_VERSION => {
+            let legacy = match LegacyDocument::from_json(document_text) {
+                Ok(legacy) => legacy,
+                Err(error) => return reject(parse_failure(&error)),
+            };
+            if let Err(reason) = validate_legacy_document(&legacy, &stored_versions, kind, extent) {
+                return reject(reason);
+            }
+            legacy.into_current()
+        }
+        PREVIOUS_DOCUMENT_SCHEMA_VERSION => {
+            let previous = match PreviousDocument::from_json(document_text) {
+                Ok(previous) => previous,
+                Err(error) => return reject(parse_failure(&error)),
+            };
+            if let Err(reason) = previous
+                .validate(extent, kind)
+                .map_err(|e| stored_document_error(&e))
+            {
+                return reject(reason);
+            }
+            previous.into_current()
+        }
+        C06_DOCUMENT_SCHEMA_VERSION => {
+            let c06 = match C06Document::from_json(document_text) {
+                Ok(c06) => c06,
+                Err(error) => return reject(parse_failure(&error)),
+            };
+            if let Err(reason) = c06
+                .validate(extent, kind)
+                .map_err(|e| stored_document_error(&e))
+            {
+                return reject(reason);
+            }
+            c06.into_current()
+        }
+        _ => {
+            let document = match EditDocument::from_json(document_text) {
+                Ok(document) => document,
+                Err(error) => return reject(parse_failure(&error)),
+            };
+            if let Err(reason) = validate_current_document(&document, kind, extent) {
+                return reject(reason);
+            }
+            document
+        }
+    };
+    Lookup::Matched(StoredRecord {
+        photo_id,
+        revision: u64::try_from(revision).unwrap_or(u64::MAX),
+        document_schema: row_schema,
+        image_versions: stored_versions,
+        document,
+    })
 }
 
 /// 行里的 `document_schema` 与 JSON 自述的 `schema`：两边都必须是可解释的整数。

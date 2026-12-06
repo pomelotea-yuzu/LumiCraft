@@ -417,6 +417,14 @@
     #export-task { display: none; gap: 8px; align-items: center; color: var(--muted); white-space: nowrap; }
     #export-task[data-open="1"] { display: inline-flex; }
     #export-task-cancel { height: 20px; padding: 0 8px; font-size: 11px; }
+    #export-result {
+      position: absolute; left: 12px; bottom: 40px; max-width: 420px; max-height: 160px;
+      overflow: auto; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px;
+      background: var(--surface); box-shadow: var(--shadow-lg); z-index: 4;
+      font: 11px/1.5 ui-monospace, monospace; white-space: pre-wrap;
+    }
+    #export-result[hidden] { display: none; }
+    #export-result button { margin-left: 6px; height: 20px; padding: 0 8px; font-size: 11px; }
     /* 离页确认：固定在状态区上方，不遮挡画布操作 */
     #leave {
       position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%);
@@ -764,20 +772,34 @@
     </span>
     <div id="diag" data-dev hidden></div>
   </footer>
-  <!-- 导出对话框：范围＝当前照片，格式与位置在此确认 -->
+  <!-- C11 导出对话框：同一面板确认范围、格式、尺寸与目的地 -->
   <div id="export-dialog" hidden>
     <div class="dlg-card">
-      <p class="dlg-title">导出当前照片</p>
+      <p class="dlg-title">导出照片</p>
+      <div class="dlg-formats" role="radiogroup" aria-label="导出范围">
+        <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-current" value="current" checked /> 当前</span><em>1 张</em></label>
+        <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-selected" value="selected" /> 所选</span><em>0 张</em></label>
+        <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-all" value="all" /> 整组</span><em>0 张</em></label>
+      </div>
       <div class="dlg-formats" role="radiogroup" aria-label="导出格式">
         <label class="fmt"><span><input type="radio" name="export-format" value="png" checked /> PNG</span><em>无损</em></label>
         <label class="fmt"><span><input type="radio" name="export-format" value="jpeg" /> JPEG</span><em>有损</em></label>
       </div>
+      <div class="dlg-formats" role="radiogroup" aria-label="导出尺寸">
+        <label class="fmt"><span><input type="radio" name="export-size" value="original" checked /> 原尺寸</span><em>不缩</em></label>
+        <label class="fmt"><span><input type="radio" name="export-size" value="fit2048" /> 长边 2048</span><em>等比</em></label>
+      </div>
       <p class="dlg-note" id="export-note"></p>
       <div class="dlg-actions">
         <button id="export-cancel">取消</button>
-        <button id="export-start">开始导出</button>
+        <button id="export-start">选择文件夹并导出</button>
       </div>
     </div>
+  </div>
+  <div id="export-result" hidden>
+    <span id="export-result-text"></span>
+    <button id="export-batch-stop" hidden>停止余项</button>
+    <button id="export-batch-retry" hidden>替代目录重试</button>
   </div>
   <!-- C10 共用项选择器：同步、命名保存与试用换项都走这一处 -->
   <div id="c10-dialog" hidden>
