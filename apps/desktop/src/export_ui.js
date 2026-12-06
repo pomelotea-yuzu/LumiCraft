@@ -5,11 +5,11 @@
 export function openExportContext(state) {
   return {
     session: String(state.activationId ?? ""),
-    workspaceId: state.workspace?.workspaceId ?? null,
-    currentId: state.workspace?.currentId ?? null,
-    selected: [...(state.workspace?.selected ?? [])],
+    workspaceId: state.workspaceState?.workspaceId ?? null,
+    currentId: state.workspaceState?.currentId ?? null,
+    selected: [...(state.workspaceState?.selected ?? [])],
     baseRevision: state.revision ?? 0,
-    entries: (state.workspace?.entries ?? []).map((e) => ({
+    entries: (state.workspaceState?.entries ?? []).map((e) => ({
       photoId: e.photoId,
       name: e.name,
       failed: Boolean(e.failed),

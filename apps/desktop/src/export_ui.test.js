@@ -13,7 +13,7 @@ function state() {
   return {
     activationId: 17,
     revision: 4,
-    workspace: {
+    workspaceState: {
       workspaceId: "w2",
       currentId: "p1",
       entries: [
@@ -41,10 +41,10 @@ test("late selection and changed session cannot submit", () => {
   changed.activationId = 18;
   assert.equal(canSubmitExport(captured, changed, "/tmp/out"), false);
   const switched = state();
-  switched.workspace.currentId = "p2";
+  switched.workspaceState.currentId = "p2";
   assert.equal(exportContextStale(captured, switched), true);
   const reselected = state();
-  reselected.workspace.selected = ["p2"];
+  reselected.workspaceState.selected = ["p2"];
   assert.equal(exportContextStale(captured, reselected), true);
 });
 

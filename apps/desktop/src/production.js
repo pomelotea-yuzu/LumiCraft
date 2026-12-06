@@ -2971,14 +2971,13 @@ function openExportDialog() {
       const el = document.getElementById(`export-scope-${scope}`);
       if (el) el.disabled = !group && scope !== "current";
     }
+    const count = scopeIds(captured, "selected").length;
     const selectedEl = document.getElementById("export-scope-selected");
-    if (selectedEl) {
-      const count = scopeIds(captured, "selected").length;
-      selectedEl.textContent = `所选 ${count} 张`;
-      selectedEl.disabled = count === 0;
-    }
-    const allEl = document.getElementById("export-scope-all");
-    if (allEl) allEl.textContent = `整组 ${captured.entries.length} 张`;
+    const selectedCountEl = document.getElementById("export-scope-selected-count");
+    if (selectedEl) selectedEl.disabled = count === 0;
+    if (selectedCountEl) selectedCountEl.textContent = `所选 ${count} 张`;
+    const allCountEl = document.getElementById("export-scope-all-count");
+    if (allCountEl) allCountEl.textContent = `整组 ${captured.entries.length} 张`;
     exportNoteEl.textContent = `将导出${formatScope(exportScope())} ${ids.length} 张的第 ${state.revision} 版已确认编辑（不含未确认草稿）`;
     exportDialogEl.hidden = false;
     clearError();
