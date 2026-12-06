@@ -59,12 +59,13 @@ test("request carries ids and directory only", () => {
     format: "png",
     size: "fit2048",
     targetDir: "/tmp/out",
-    scope: "selected",
-    selectedIds: ["p1", "p3"],
+    scope: { scope: "selected", selected_ids: ["p1", "p3"] },
   });
   assert.equal(JSON.stringify(req).includes("sourcePath"), false);
   const single = buildExportRequest(captured, "current", "png", "original", "/tmp");
-  assert.equal(single.scope, "current");
+  assert.deepEqual(single.scope, { scope: "current" });
+  const all = buildExportRequest(captured, "all", "png", "original", "/tmp");
+  assert.deepEqual(all.scope, { scope: "all" });
   assert.deepEqual(scopeIds(captured, "current"), ["p1"]);
 });
 

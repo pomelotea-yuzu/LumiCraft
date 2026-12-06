@@ -18,3 +18,4 @@
 | Q-003 | 构图、曲线与颜色混合的部分真实拖动未取证 | `untested`；待相关工作区实机轮次逐项复用有效证据，按钮和输入框结果不代替真实拖动 | [C06 交接](../../openspec/changes/archive/2026-12-04-deliver-composition-and-color-tools/HANDOFF.md#2-证据状态如实) |
 | Q-004 | UI01 颜色混合数值提交与保存／导出失败分支未取实机证据 | `untested`；分别随相关面板、保存或交付变更确认是否仍需补测，保留已有效的故障自动化 | [UI01 交接](../../openspec/changes/archive/2026-12-04-deliver-desktop-editor-shell/HANDOFF.md#2-证据状态如实) |
 | Q-005 | 真 RAW 上画笔的专项同快照像素对照未单独取证 | `untested`；有相关成像变更或发布验证时合并一次，真 RAW 线性和合成图的既有证据不代替画笔专项 | [C07 交接](../../openspec/changes/archive/2026-12-04-deliver-local-adjustments/HANDOFF.md#2-证据状态如实) |
+| Q-006 | 正式导出面板把 `ExportScope` 发成裸字符串，服务按内部标签枚举拒绝，GUI 出片失败 | **已关闭**（2026-12-06）。`export_ui.js` 改发 `{"scope":"current"|"all"}` / `{"scope":"selected","selected_ids":[…]}`；Node 形状断言与 Rust serde 往返测试同步。BR01 取证时顺手修复，单独提交，不属 BR01 成像范围 | 本轮 BR01 候选成片取证（`invalid args req … expected internally tagged enum`） |

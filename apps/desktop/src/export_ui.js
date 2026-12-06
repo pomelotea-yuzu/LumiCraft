@@ -66,11 +66,12 @@ export function buildExportRequest(captured, scope, format, size, directory) {
     size,
     targetDir: directory,
   };
+  // 服务端 ExportScope 是 #[serde(tag = "scope")] 内部标签枚举：字段本身必须是对象。
   if (scope === "selected") {
-    req.scope = "selected";
-    req.selectedIds = ids;
+    // Selected 变体的字段是 selected_ids（serde 只改了变体名，未改字段名）。
+    req.scope = { scope: "selected", selected_ids: ids };
   } else {
-    req.scope = scope;
+    req.scope = { scope };
   }
   return req;
 }

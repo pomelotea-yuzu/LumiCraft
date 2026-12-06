@@ -381,3 +381,26 @@ fn frozen_snapshots_survive_later_edits_and_selection_changes() {
             .all(|i| !matches!(i.state, BatchItemState::Running))
     );
 }
+
+#[test]
+fn wire_scope_is_an_internally_tagged_object() {
+    // 桌面面板发出的 JSON 形状：scope 字段本身是带 tag 的对象，不能是裸字符串。
+    let json = r#"{
+        "workspaceId":"w","currentPhotoId":"p","activationId":1,"baseRevision":2,
+        "scope":{"scope":"selected","selected_ids":["p","q"]},
+        "format":"png","size":"fit2048","targetDir":"/tmp/out","targetFile":null
+    }"#;
+    let req: BatchExportRequest = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        req.scope,
+        ExportScope::Selected {
+            selected_ids: vec!["p".to_string(), "q".to_string()],
+        }
+    );
+    let all = json.replace(
+        r#"{"scope":"selected","selected_ids":["p","q"]}"#,
+        r#"{"scope":"all"}"#,
+    );
+    let req: BatchExportRequest = serde_json::from_str(&all).unwrap();
+    assert_eq!(req.scope, ExportScope::All);
+}
