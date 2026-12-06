@@ -4,6 +4,8 @@
 
 ## 活动提案
 
+- [C12 · macOS V1 发布候选](2026-12-06-qualify-macos-launch/proposal.md)：M3 · 内部 Release 安装包、实测支持边界、真实修片与 V1 基线；实施待授权。
+
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 
