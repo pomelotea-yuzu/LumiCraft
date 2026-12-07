@@ -15,8 +15,11 @@ apps/desktop/node_modules/
 pnpm-store/
 
 # ── 本机运行数据与产物 ───────────────────────────────────────
+# 只跟踪仓库根 artifacts/ 的说明；运行数据和嵌套 artifacts/ 仍忽略。
 artifacts/
-!artifacts/.gitkeep
+!/artifacts/
+/artifacts/*
+!/artifacts/README.md
 /.workbuddy/memory/
 *.log
 *.trace

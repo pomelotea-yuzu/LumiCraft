@@ -61,17 +61,10 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 
 新能力先在 `openspec/changes/<yyyy-mm-dd>-<english-name>/` 写 `proposal.md`、`design.md`、`tasks.md` 与 `specs/<capability>/spec.md`；写完不立即提交，由非作者 Agent 在 change 内写 `review.md`，作者修订并在 `review-response.md` 记录依据，双审确认后再提交。完成后把增量 spec 并入 `openspec/specs/`，change 移入 `openspec/changes/archive/`。
 
-## 目录
+## 文件落点与清理
 
-```
-crates/            引擎与工具（core / io / gpu / ai / mcp / cli）
-apps/desktop/      Tauri 桌面原型（正式工作区从 M1 起）
-assets/            wgsl、luts、presets
-fixtures/          合成测试图
-datasets/          对照实验样本（不入库）
-artifacts/         本机产物（不入库）
-docs/              产品、架构、工程、流程、调研索引
-openspec/          能力规范与变更提案
-i18n/              文案
-scripts/           门禁脚本
-```
+运行构建、探针、导出或验收前，先确认输出路径；目录分工见 [开发目录说明](docs/development/README.md)。
+
+- **`target/` 和其他 Cargo target 目录只放可重建的构建产物。** 不把原片、私有 LUT、验收报告或唯一一份安装包留在那里；要长期复核的包或二进制先另存到 `artifacts/release-evidence/`，登记构建身份并校验摘要。清理前先确认没有构建在跑、需要的证据已保留，优先用限定目录的 `cargo clean`，不手工重排 Cargo 子目录。
+- **生成结果写 `artifacts/`，真实输入走 `datasets/`。** 截图、导出的成片、原始日志和生成图放既有验收目录或 `artifacts/<任务>-verification/`、`artifacts/<任务>-fixtures/`；一次性中间件用系统临时目录。不在仓库根建 `out-*`、`tmp-*`，不往 `docs/`、`fixtures/` 或 Change 目录散放运行结果。Change 内只记录结果摘要、判据与证据路径。
+- **提交只带源码、文档、配置和用于验证的可复现夹具。** 原片、私有 LUT／辅助素材、模型权重与实机产物不入库，不用 `git add -f` 绕过忽略规则。清理只动已确认可重建或无用的内容；不要批量清空 `artifacts/`、`datasets/` 或用户应用数据，也不要擅移已被验收记录引用的路径。

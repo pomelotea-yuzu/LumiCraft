@@ -25,6 +25,7 @@ The Tauri + Rust desktop prototype has validated viewport preview, background ex
 - [First-release software architecture](docs/architecture/2026-12-01-macos-editor-architecture-v1.md)
 - [Decisions](docs/knowledge/decisions.md)
 - [Development workflow](docs/development/workflow.md)
+- [Repository layout and generated artifacts](docs/development/README.md#目录与文件落点)
 
 ## License
 

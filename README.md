@@ -25,6 +25,7 @@ Tauri + Rust 桌面原型已验证视口预览、后台导出和已测样片的�
 - [首版软件架构](docs/architecture/2026-12-01-macos-editor-architecture-v1.md)
 - [已定决策](docs/knowledge/decisions.md)
 - [开发流程](docs/development/workflow.md)
+- [开发目录、生成产物与清理约定](docs/development/README.md#目录与文件落点)
 
 ## 许可
 
