@@ -1,5 +1,6 @@
 # product/ · 产品与范围
 
+- [V2 模块设计与讨论结论](2026-12-07-v2-module-decisions.md)：十个模块的首版设计、验收要点和待确认问题。
 - [macOS 首发能力与验收](2026-11-30-launch-scope-and-acceptance.md)：当前 L01–L11 范围、工作区和真实修片任务。
 - [2026-11-29-product-discussion-summary.md](2026-11-29-product-discussion-summary.md)：当前讨论小结（已确认、待研究、后续顺序）。
 - [2026-11-29-product-scope.md](2026-11-29-product-scope.md)：场景矩阵与优先级（草案）。
