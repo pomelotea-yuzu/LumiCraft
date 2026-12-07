@@ -18,6 +18,8 @@ fn archive_attach_failure_is_visible_not_silent() {
         Some("archive.data_dir_unavailable")
     );
     let out = open_json(&state, Path::new("/not-a-real-source"));
+    assert_eq!(out["workspaceId"], json!(""));
+    assert_eq!(out["currentPhotoId"], json!(""));
     assert_eq!(out["archive"]["attached"], json!(false));
     assert_eq!(
         out["archive"]["attachError"],

@@ -15,9 +15,10 @@ use crate::error::ServiceError;
 pub const MAX_GROUP_ITEMS: usize = 1000;
 
 /// 目录浅扫时纳入候选的后缀。显式选择的路径不看后缀，按内容识别。
+/// C25 起新增 heic（静态 HEIC）；tif/tiff 已在列（堆栈 TIFF）。
 const CANDIDATE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "tif", "tiff", "nef", "cr2", "cr3", "arw", "raf", "orf", "rw2", "dng",
-    "nrw",
+    "png", "jpg", "jpeg", "tif", "tiff", "heic", "heif", "nef", "cr2", "cr3", "arw", "raf", "orf",
+    "rw2", "dng", "nrw",
 ];
 
 /// 清单里的一条。路径只留在服务侧，前端只拿到 `photo_id` 与显示名。

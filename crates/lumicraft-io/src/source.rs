@@ -116,6 +116,7 @@ impl SourceRef {
             match self.container {
                 Container::Png => "png",
                 Container::Jpeg => "jpeg",
+                Container::Heic => "heic",
                 Container::Raw(_) => "raw",
                 Container::Tiff => "tiff",
                 Container::Unknown => "unknown",

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createWorkspaceState } from "./workspace_ui.js";
 import {
   buildExportRequest,
   canSubmitExport,
@@ -67,6 +68,28 @@ test("request carries ids and directory only", () => {
   const all = buildExportRequest(captured, "all", "png", "original", "/tmp");
   assert.deepEqual(all.scope, { scope: "all" });
   assert.deepEqual(scopeIds(captured, "current"), ["p1"]);
+});
+
+test("single photo export uses the open receipt workspace identity", () => {
+  const single = {
+    activationId: 6,
+    revision: 2,
+    workspaceState: createWorkspaceState(null),
+    workspaceExportId: "w-single",
+    currentPhotoId: "p-single",
+  };
+  const captured = openExportContext(single);
+  assert.deepEqual(scopeIds(captured, "current"), ["p-single"]);
+  assert.deepEqual(buildExportRequest(captured, "current", "png", "original", "/tmp/out"), {
+    workspaceId: "w-single",
+    currentPhotoId: "p-single",
+    activationId: 6,
+    baseRevision: 2,
+    format: "png",
+    size: "original",
+    targetDir: "/tmp/out",
+    scope: { scope: "current" },
+  });
 });
 
 test("batch summary counts stable statuses", () => {

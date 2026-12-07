@@ -155,6 +155,8 @@ pub(crate) struct PreparedSource {
 }
 
 fn is_retryable(error: &ServiceError) -> bool {
+    // C25 D4：单项超过硬上限（BudgetOverLimit）释放别的占用也装不下，不可重试；
+    // 只有共享额度被暂时占用的 Budget 才可重试。
     matches!(
         error,
         ServiceError::Budget(_) | ServiceError::Busy(_) | ServiceError::Cancelled(_)

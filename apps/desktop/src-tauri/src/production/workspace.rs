@@ -21,6 +21,9 @@ pub(super) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
     json!({
         "sourceId": state.service.open_info().map(|i| i.source_id).unwrap_or_default(),
         "identity": state.service.open_info().map(|i| i.identity).unwrap_or_default(),
+        // 单图不显示照片栏，但导出面板仍需要组编号与当前图编号来冻结确认快照。
+        "workspaceId": state.service.workspace_snapshot().map(|g| g.id).unwrap_or_default(),
+        "currentPhotoId": state.service.workspace_snapshot().and_then(|g| g.current).unwrap_or_default(),
         // 激活代次替代内容摘要，成为会话、导出和手势的唯一令牌（C09 D3）。
         "activationId": state.service.activation_id(),
         "editContext": state.service.edit_context(),

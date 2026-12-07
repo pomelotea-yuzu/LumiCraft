@@ -138,7 +138,12 @@ fn single_open_clears_group_state_but_keeps_per_photo_archive() {
     let service = EditorService::new();
     service.open_group(std::slice::from_ref(&dir)).unwrap();
     service.open(&dir.join("b.png")).unwrap();
-    assert!(service.workspace_snapshot().is_none(), "单张不展示组图控件");
+    // 单图只保留一项导出用清单；是否展示照片栏由前端按入口决定。
+    let group = service
+        .workspace_snapshot()
+        .expect("single export workspace");
+    assert_eq!(group.entries.len(), 1);
+    assert_eq!(group.entries[0].name, "b.png");
     assert!(service.activation_id() > 0);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -3,13 +3,16 @@
 //! 后缀**不参与判定**。1.4 的实测：ImageIO 把 NEF 报成 `public.tiff`，所以厂商 RAW
 //! 必须自己从 TIFF 容器的 `Make` 里认出来，否则会被路由到普通解码并静默拿到内嵌预览。
 
-use crate::tiff::{TiffMeta, parse_tiff};
+use crate::heif::{HeicVerdict, verify_heic};
+use crate::tiff::{TiffImageInfo, TiffMeta, parse_tiff, parse_tiff_image, tiff_raw_evidence};
 
 /// 已识别的容器类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
     Png,
     Jpeg,
+    /// ISO BMFF 容器，且静态主项判据已核对（C25）。
+    Heic,
     /// TIFF 容器，且 `Make` 指向已知相机厂商 → 按 RAW 处理。
     Raw(RawFlavor),
     /// TIFF 容器但不是已知厂商 RAW。
@@ -57,6 +60,10 @@ impl RawFlavor {
 pub struct Probe {
     pub container: Container,
     pub meta: Option<TiffMeta>,
+    /// 仅 `Container::Heic` 有值：静态主项验证结论。
+    pub heic: Option<HeicVerdict>,
+    /// 仅 `Container::Tiff`／`Raw` 有值：IFD0 主图结构（C25 探测共用）。
+    pub tiff_image: Option<TiffImageInfo>,
 }
 
 /// 只读前若干字节即可定类的"魔数"表。
@@ -66,29 +73,91 @@ pub fn probe(bytes: &[u8]) -> Probe {
         return Probe {
             container: Container::Png,
             meta: None,
+            heic: None,
+            tiff_image: None,
         };
     }
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Probe {
             container: Container::Jpeg,
             meta: crate::tiff::jpeg_exif_meta(bytes),
+            heic: None,
+            tiff_image: None,
         };
+    }
+    // ISO BMFF：4 字节盒长 + 'ftyp'。HEIC 判定走有界结构验证，
+    // 通用 ftyp 或子串匹配都不算数（D1）。
+    if bytes.len() >= 8 && u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) >= 8 {
+        let kind = [bytes[4], bytes[5], bytes[6], bytes[7]];
+        if kind == *b"ftyp" {
+            let verdict = verify_heic(bytes);
+            return Probe {
+                container: Container::Heic,
+                meta: None,
+                heic: Some(verdict),
+                tiff_image: None,
+            };
+        }
     }
     if (bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a")) && bytes.len() >= 8 {
         let meta = parse_tiff(bytes);
+        let image = parse_tiff_image(bytes);
+        // D1：相机 Make／EXIF 不是 RAW 证据。TIFF 容器路由 RAW 的判据分三层：
+        // 1) 有结构性原始证据（CFA／LinearRaw／DNGVersion）→ RAW；
+        // 2) 没有原始证据、但 IFD0 就是普通 RGB 主图（已测普通 TIFF 形态）→ 普通 TIFF；
+        // 3) 其余形态维持旧 Make 分流，不改变既有 RAW 行为。
         let container = match meta.as_ref().and_then(|m| m.make.as_deref()) {
-            Some(make) => match raw_flavor_for_make(make, bytes) {
-                Some(f) => Container::Raw(f),
-                None => Container::Tiff,
-            },
+            Some(make) => {
+                if tiff_raw_evidence(bytes) {
+                    match raw_flavor_for_make(make, bytes) {
+                        Some(f) => Container::Raw(f),
+                        None => Container::Tiff,
+                    }
+                } else if is_ordinary_tiff_structure(image.as_ref()) {
+                    Container::Tiff
+                } else {
+                    match raw_flavor_for_make(make, bytes) {
+                        Some(f) => Container::Raw(f),
+                        None => Container::Tiff,
+                    }
+                }
+            }
             None => Container::Tiff,
         };
-        return Probe { container, meta };
+        return Probe {
+            container,
+            meta,
+            heic: None,
+            tiff_image: image,
+        };
     }
     Probe {
         container: Container::Unknown,
         meta: None,
+        heic: None,
+        tiff_image: None,
     }
+}
+
+/// IFD0 是否长成"普通 RGB 主图"：全尺寸 RGB、每样本 8/16 位、无压缩、chunky。
+/// 结构存疑（标签缺失、类型不符）按非普通处理，维持保守的旧分流。
+fn is_ordinary_tiff_structure(image: Option<&TiffImageInfo>) -> bool {
+    let Some(info) = image else {
+        return false;
+    };
+    info.width > 0
+        && info.height > 0
+        && info.photometric == 2
+        && info.compression == 1
+        && info.samples_per_pixel == 3
+        && info.planar_config == 1
+        && info.bits_per_sample.len() == 3
+        && info.bits_per_sample.iter().all(|b| *b == 8 || *b == 16)
+        && info
+            .sample_format
+            .as_ref()
+            .is_none_or(|f| f.iter().all(|v| *v == 1))
+        && info.sub_ifds.is_empty()
 }
 
 fn raw_flavor_for_make(make: &str, bytes: &[u8]) -> Option<RawFlavor> {
@@ -142,6 +211,7 @@ pub fn extension_matches(path_ext: &str, container: Container) -> bool {
     match container {
         Container::Png => e == "png",
         Container::Jpeg => e == "jpg" || e == "jpeg",
+        Container::Heic => e == "heic" || e == "heif",
         Container::Raw(_) => matches!(
             e.as_str(),
             "nef" | "cr2" | "cr3" | "arw" | "raf" | "orf" | "rw2" | "dng" | "nrw"
@@ -218,6 +288,129 @@ mod tests {
         assert_eq!(p.container.ciraw_uti(), None);
     }
 
+    /// C25 D1：带相机 EXIF 的普通 RGB TIFF（如外部堆栈输出）是普通图，不是 RAW。
+    #[test]
+    fn camera_exif_on_ordinary_rgb_tiff_is_not_raw() {
+        // 布局：头(8) | IFD0 表 | 堆（make+model+bits）
+        let entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+            (0x0100, 4, 1, 5600u32.to_le_bytes().to_vec()),
+            (0x0101, 4, 1, 3728u32.to_le_bytes().to_vec()),
+            (0x0102, 3, 3, Vec::new()), // 堆外，稍后填
+            (0x0103, 3, 1, 1u16.to_le_bytes().to_vec()),
+            (0x0106, 3, 1, 2u16.to_le_bytes().to_vec()),
+            (0x010F, 2, 6, b"Nikon\0".to_vec()),
+            (0x0110, 2, 5, b"Z fc\0".to_vec()),
+            (0x0112, 3, 1, 1u16.to_le_bytes().to_vec()),
+            (0x0115, 3, 1, 3u16.to_le_bytes().to_vec()),
+            (0x011C, 3, 1, 1u16.to_le_bytes().to_vec()),
+        ];
+        let ifd_size = 2 + entries.len() * 12 + 4;
+        let heap_base = 8 + ifd_size;
+        // 堆顺序 = 表项顺序：make(6) + model(5) + bits(6)
+        let bits_at = heap_base + 6 + 5;
+        let mut v = Vec::new();
+        v.extend_from_slice(b"II\x2a\x00");
+        v.extend_from_slice(&8u32.to_le_bytes());
+        let mut filled = entries;
+        for e in &mut filled {
+            if e.0 == 0x0102 {
+                e.3 = (bits_at as u32).to_le_bytes().to_vec();
+            }
+        }
+        write_ifd_at(&mut v, 8, &filled, heap_base, 0);
+        for b in [16u16, 16, 16] {
+            v.extend_from_slice(&b.to_le_bytes());
+        }
+        let p = probe(&v);
+        assert_eq!(
+            p.container,
+            Container::Tiff,
+            "相机 Make + 普通 RGB 主图必须按普通 TIFF 分流（D1）"
+        );
+        assert_eq!(p.container.ciraw_uti(), None);
+    }
+
+    /// C25 D1：CFA 证据存在时，即使 IFD0 是缩略图也维持 RAW 分流。
+    #[test]
+    fn cfa_evidence_routes_to_raw_despite_camera_make() {
+        // IFD0（缩略图形态）+ SubIFD 带 CFA
+        // 布局：头(8) | IFD0 表 | 堆（make+model+bits）| IFD1 表（CFA）
+        let mut ifd0_entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+            (0x00FE, 4, 1, 1u32.to_le_bytes().to_vec()),
+            (0x0100, 3, 1, 160u16.to_le_bytes().to_vec()),
+            (0x0101, 3, 1, 120u16.to_le_bytes().to_vec()),
+            (0x0102, 3, 3, Vec::new()), // 堆外，稍后填
+            (0x010F, 2, 6, b"Nikon\0".to_vec()),
+            (0x0110, 2, 5, b"Z fc\0".to_vec()),
+            (0x0115, 3, 1, 3u16.to_le_bytes().to_vec()),
+            (0x014A, 4, 1, Vec::new()), // SubIFD 偏移稍后填
+        ];
+        let ifd0_size = 2 + ifd0_entries.len() * 12 + 4;
+        let heap_base = 8 + ifd0_size;
+        let heap_len = 6 + 5 + 6; // make + model + bits
+        let ifd1_at = heap_base + heap_len;
+        for e in &mut ifd0_entries {
+            if e.0 == 0x0102 {
+                // bits 在堆里排 make(6)+model(5) 之后
+                e.3 = ((heap_base + 11) as u32).to_le_bytes().to_vec();
+            }
+            if e.0 == 0x014A {
+                e.3 = (ifd1_at as u32).to_le_bytes().to_vec();
+            }
+        }
+        let mut v = Vec::new();
+        v.extend_from_slice(b"II\x2a\x00");
+        v.extend_from_slice(&8u32.to_le_bytes());
+        write_ifd_at(&mut v, 8, &ifd0_entries, heap_base, 0);
+        assert_eq!(v.len(), heap_base + 11, "堆里应有 make+model 共 11 字节");
+        for b in [8u16, 8, 8] {
+            v.extend_from_slice(&b.to_le_bytes());
+        }
+        assert_eq!(v.len(), ifd1_at);
+        // IFD1：CFA
+        let ifd1_entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+            (0x0100, 3, 1, 5568u16.to_le_bytes().to_vec()),
+            (0x0102, 3, 1, 14u16.to_le_bytes().to_vec()),
+            (0x0106, 3, 1, 32_803u16.to_le_bytes().to_vec()),
+        ];
+        write_ifd_at(&mut v, ifd1_at, &ifd1_entries, ifd1_at + 2 + 3 * 12 + 4, 0);
+        let p = probe(&v);
+        assert_eq!(
+            p.container,
+            Container::Raw(RawFlavor::Nikon),
+            "CFA 证据必须维持 RAW 分流"
+        );
+    }
+
+    fn write_ifd_at(
+        v: &mut Vec<u8>,
+        at: usize,
+        entries: &[(u16, u16, u32, Vec<u8>)],
+        heap_base: usize,
+        next: u32,
+    ) {
+        if v.len() < at {
+            v.resize(at, 0);
+        }
+        v.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        let mut heap: Vec<u8> = Vec::new();
+        for (tag, typ, count, val) in entries {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&typ.to_le_bytes());
+            v.extend_from_slice(&count.to_le_bytes());
+            if val.len() <= 4 {
+                let mut pad = val.clone();
+                pad.resize(4, 0);
+                v.extend_from_slice(&pad);
+            } else {
+                v.extend_from_slice(&((heap_base + heap.len()) as u32).to_le_bytes());
+                heap.extend_from_slice(val);
+            }
+        }
+        v.extend_from_slice(&next.to_le_bytes());
+        v.extend_from_slice(&heap);
+    }
+
     #[test]
     fn unrecognised_content_is_unknown() {
         assert_eq!(
@@ -225,10 +418,17 @@ mod tests {
             Container::Unknown
         );
         assert_eq!(probe(&[0x00; 8]).container, Container::Unknown);
-        // HEIF/AVIF 的 ftyp 不在 C03 候选集里
+        // C25：ftyp 盒会被认出 ISO BMFF 容器，但 avif 品牌不满足静态 HEIC 判据，
+        // 结论是"不接纳"而不是"未知"——上层据此明确拒绝而不是瞎猜
         let mut f = b"\x00\x00\x00\x18ftypavif".to_vec();
         f.resize(32, 0);
-        assert_eq!(probe(&f).container, Container::Unknown);
+        let p = probe(&f);
+        assert_eq!(p.container, Container::Heic);
+        assert!(
+            matches!(p.heic, Some(HeicVerdict::Unsupported(_))),
+            "avif 必须报不支持而不是静态主项: {:?}",
+            p.heic
+        );
     }
 
     #[test]

@@ -156,7 +156,8 @@ fn sha_text(bytes: &[u8]) -> String {
     s
 }
 
-fn classify_profile(profile: &[u8]) -> ColorDeclaration {
+/// 把已解出的 ICC 字节归类（HEIC／TIFF 与 JPEG／PNG 共用同一套判定）。
+pub(crate) fn classify_profile(profile: &[u8]) -> ColorDeclaration {
     match validate_icc(profile) {
         Ok(()) if is_srgb_profile(profile) => ColorDeclaration::Srgb,
         Ok(()) => ColorDeclaration::ValidIcc {

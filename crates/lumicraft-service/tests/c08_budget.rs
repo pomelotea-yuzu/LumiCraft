@@ -150,7 +150,12 @@ fn a_work_budget_that_only_fits_the_old_path_rejects_the_new_scratch() {
 
     let task = ask(&service, 1);
     let error = service.execute_preview(&task).unwrap_err();
-    assert_eq!(error, ServiceError::Budget("work"), "预算不足必须报 work");
+    // C25 D4：单项峰值超过 Work 硬上限 → 不可重试的明确超限（释放别的占用也装不下）
+    assert_eq!(
+        error,
+        ServiceError::BudgetOverLimit("work"),
+        "单项超硬上限必须报 over_limit"
+    );
     let after = service.budget_snapshot();
     assert_eq!(after.work, before.work, "被拒时不得留下已占额度");
     assert!(after.rejects > before.rejects, "拒绝要留下计数");

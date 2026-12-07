@@ -4,12 +4,13 @@
 
 ## 活动提案
 
-- [C25 · 扩展读片兼容](2026-12-07-expand-macos-input-compatibility/proposal.md)：V2 前置；正式读入 iPhone 静态 HEIC、实际堆栈 TIFF 与代表相机 RAW。非作者复审放行，待授权实施。
+暂无活动提案。C25 已完成并归档；后续实施按 [V2 Change 清单](../../docs/engineering/2026-12-06-macos-v2-change-plan.md)另行授权。
 
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 ## 已归档与替代记录
 
+- [expand-macos-input-compatibility](archive/2026-12-07-expand-macos-input-compatibility/HANDOFF.md)（已归档，2026-12-07）：C25 扩展读片兼容。静态 HEIC 与星空堆栈 TIFF 从内容分流到正式工作图、三个原生入口和全尺寸成片闭环；一张既有 NEF 只做回归。T01–T10 全部完成，真 GUI 38/38，门禁全绿；单图导出 0 张缺陷在本次修复。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)，并顺带修正 BR01 标题层级。
 - [partition-editor-responsibilities](archive/2026-12-06-partition-editor-responsibilities/HANDOFF.md)（已归档，2026-12-06）：问题与质量副线 · FIX04 整理页面控制器、Tauri 命令、服务编排与七块内联测试，并窄修迟到的试用开始回执归属。55 个命令函数体零差异、25 个编排方法体原样迁移、测试身份 507→508 且 ignored 20/20 不变；正式特性构建下隔离数据根真 GUI 6/6，门禁全绿。FIX04-01～05 全 `pass`；真实 WebView 回包顺序、原生选址与混合组出片仍不代签。增量规范并入 [desktop-editor-shell](../specs/desktop-editor-shell/spec.md)。
 
 - [isolate-export-execution](archive/2026-12-06-isolate-export-execution/HANDOFF.md)（已归档，2026-12-06）：FIX03 拆分服务层出片执行，Q-007 关闭。旧单张与 C11 冻结票两条执行链及专用辅助搬到 `export_exec.rs`，公开 API、接纳调度、输出行为与历史未测状态不变；六格独立读回与有界相位握手均有证据，FIX03-01～04 全 `pass`，门禁全绿。增量规范并入 [export-workflow](../specs/export-workflow/spec.md)。

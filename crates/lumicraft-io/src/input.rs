@@ -68,6 +68,8 @@ impl ReadOnlyInput {
     /// 从路径读入受限的只读字节并计算身份。
     ///
     /// `size` 与 `mtime` 只在**读之前**用于预筛；真正的分类来自实际读到的字节数。
+    /// C25 D4：读取本身也是限长的——按块读入并在超出 `max_bytes` 时立即拒绝，
+    /// 不用无界的 `read_to_end`；读入期间文件增长同样被上限拦住。
     ///
     /// # Errors
     ///
@@ -88,18 +90,37 @@ impl ReadOnlyInput {
                 "文件长度超过只读输入上限",
             ));
         }
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
-            .map_err(|e| classify_open_error(e.kind()))?;
-        if buf.is_empty() {
-            return Err(IoError::new(Stage::Open, IoErrorCode::Corrupt));
-        }
-        if buf.len() as u64 > max_bytes {
+        // 分配前按声明长度收账；读入期间的增长由上限检查拦截
+        let Ok(capacity) = usize::try_from(declared) else {
             return Err(IoError::with_note(
                 Stage::Open,
                 IoErrorCode::MemoryBudget,
-                "实际读入字节数超过上限",
+                "文件长度超过只读输入上限",
             ));
+        };
+        let mut buf = Vec::with_capacity(capacity);
+        let mut chunk = vec![0u8; 256 * 1024];
+        loop {
+            let read = file
+                .read(&mut chunk)
+                .map_err(|e| classify_open_error(e.kind()))?;
+            if read == 0 {
+                break;
+            }
+            let total = u64::try_from(buf.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+            if total > max_bytes {
+                return Err(IoError::with_note(
+                    Stage::Open,
+                    IoErrorCode::MemoryBudget,
+                    "实际读入字节数超过上限",
+                ));
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
+        if buf.is_empty() {
+            return Err(IoError::new(Stage::Open, IoErrorCode::Corrupt));
         }
         let identity = ContentIdentity(Sha256::digest(&buf).into());
         Ok(Self {

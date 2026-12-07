@@ -19,7 +19,7 @@ LumiCraft 是 macOS 首发的 Rust + Tauri 修图应用：保存每张照片的�
 
 - **首版范围与架构**：[V2 首版架构与功能定稿](docs/architecture/macos-v2-architecture-and-features.md)。十个模块、必做架构和同包放行以此为准；带日期的 V1／V2 设计和讨论稿是背景，不另定首版范围。
 - **实施顺序与验收归属**：[V2 Change 清单](docs/engineering/2026-12-06-macos-v2-change-plan.md)。C13–C32 是候选编排，不按编号开工；C30–C32 承接必做架构，C23 收口真实负载，C24 最后放行。
-- **当前活动与实际状态**：[OpenSpec 变更索引](openspec/changes/README.md)。眼下的 [C25 提案](openspec/changes/2026-12-07-expand-macos-input-compatibility/proposal.md)只新增静态 HEIC 和实际星空堆栈 TIFF，以既有一张 NEF 回归，不扩 RAW 支持。做 C25 时从[任务](openspec/changes/2026-12-07-expand-macos-input-compatibility/tasks.md)和所引增量规范接手；评审、授权和实施状态以 Change 内记录为准。
+- **当前活动与实际状态**：[OpenSpec 变更索引](openspec/changes/README.md)。C25 已完成并归档：静态 HEIC 和实际星空堆栈 TIFF 新增能力与一张 NEF 回归均通过真 GUI 闭环，真 GUI 38/38、门禁全绿；下一步按 V2 Change 清单另行授权，不以归档记录替代正式安装包放行。
 - **规则与分流**：[已定决策](docs/knowledge/decisions.md)、[开发流程](docs/development/workflow.md)、[问题与质量台账](docs/engineering/quality-backlog.md)。其他文档从[文档地图](docs/README.md)进入。
 
 ## 当前实现与历史证据

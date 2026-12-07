@@ -20,6 +20,248 @@ const TAG_MODEL: u16 = 0x0110;
 const TAG_ORIENTATION: u16 = 0x0112;
 const TAG_EXIF_IFD: u16 = 0x8769;
 
+/// C25：IFD0 主图的像素结构结论（探测与解码共用同一份字节）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TiffImageInfo {
+    pub width: u32,
+    pub height: u32,
+    /// 每通道位深（按 `SamplesPerPixel` 展开；内联或堆外都已解出）。
+    pub bits_per_sample: Vec<u16>,
+    pub compression: u16,
+    pub photometric: u16,
+    pub samples_per_pixel: u16,
+    /// `None` ＝ 标签不存在（TIFF 默认 unsigned integer）。
+    pub sample_format: Option<Vec<u16>>,
+    pub orientation: Option<u16>,
+    /// `PlanarConfig`；1＝chunky（跨行连续），2＝planar。
+    pub planar_config: u16,
+    /// IFD0 里 `SubIFDs`（tag 330）指向的子 IFD 偏移。
+    pub sub_ifds: Vec<u32>,
+    /// 下一 IFD 的偏移；非 0 表示还有图像页。
+    pub next_ifd: u32,
+    /// 嵌入的 ICC profile（tag 34675），原样字节。
+    pub icc: Option<Vec<u8>>,
+}
+
+/// 结构性 RAW 证据（D1：相机 `Make`／EXIF 不是 RAW 证据）。
+///
+/// 扫描 IFD0、IFD 链与 `SubIFDs`（有界）：
+/// - 任一 IFD 的 `Photometric` 为 CFA（32803）或 LinearRaw（34892）；
+/// - 任一 IFD 带 `DNGVersion`（50706）。
+#[must_use]
+pub fn tiff_raw_evidence(bytes: &[u8]) -> bool {
+    let Some(endian) = endian_of(bytes) else {
+        return false;
+    };
+    let mut visited = 0usize;
+    let Some(mut off) = usize::try_from(endian.u32(&bytes[4..8]).unwrap_or(u32::MAX)).ok() else {
+        return false;
+    };
+    // 有界：IFD 链最多 8 个，SubIFD 总数最多 64 个，防止构造环把扫描变成无限循环
+    let mut sub_queue: Vec<usize> = Vec::new();
+    while off != 0 && visited < 8 {
+        visited += 1;
+        if ifd_has_raw_evidence(bytes, endian, off, Some(&mut sub_queue)) {
+            return true;
+        }
+        match ifd_next_offset(bytes, endian, off) {
+            Some(next) => off = next,
+            None => break,
+        }
+    }
+    while let Some(sub) = sub_queue.pop() {
+        if ifd_has_raw_evidence(bytes, endian, sub, None) {
+            return true;
+        }
+    }
+    false
+}
+
+fn endian_of(bytes: &[u8]) -> Option<Endian> {
+    let endian = match (bytes.first()?, bytes.get(1)?) {
+        (b'I', b'I') => Endian { little: true },
+        (b'M', b'M') => Endian { little: false },
+        _ => return None,
+    };
+    if endian.u16(&bytes[2..4])? != 42 {
+        return None;
+    }
+    Some(endian)
+}
+
+/// 单个 IFD 内是否有 RAW 证据；可选收集 `SubIFDs` 偏移。
+/// 解析失败（越界等）按"没有证据"处理，由调用方决定上层分类。
+fn ifd_has_raw_evidence(
+    bytes: &[u8],
+    endian: Endian,
+    ifd_off: usize,
+    mut subs: Option<&mut Vec<usize>>,
+) -> bool {
+    let Some(raw_n) = bytes.get(ifd_off..ifd_off + 2).and_then(|b| endian.u16(b)) else {
+        return false;
+    };
+    let n = usize::from(raw_n);
+    for i in 0..n {
+        let Some(entry) = ifd_off
+            .checked_add(2)
+            .and_then(|v| v.checked_add(i.checked_mul(12)?))
+        else {
+            return false;
+        };
+        let Some(e) = entry.checked_add(12).and_then(|end| bytes.get(entry..end)) else {
+            return false;
+        };
+        let Some(tag) = endian.u16(&e[0..2]) else {
+            return false;
+        };
+        match tag {
+            // Photometric：SHORT，值内联
+            0x0106 => {
+                if let Some(v) = endian.u16(&e[8..10])
+                    && (v == 32_803 || v == 34_892)
+                {
+                    return true;
+                }
+            }
+            // DNGVersion：BYTE×4，通常内联
+            0xC612 => return true,
+            // SubIFDs：LONG 数组
+            0x014A => {
+                if let Some(queue) = subs.as_deref_mut()
+                    && let Some(offsets) = read_long_array(endian, bytes, e)
+                {
+                    queue.extend(offsets.iter().filter_map(|v| usize::try_from(*v).ok()));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn read_long_array(endian: Endian, bytes: &[u8], entry: &[u8]) -> Option<Vec<u32>> {
+    let typ = endian.u16(&entry[2..4])?;
+    let count = endian.u32(&entry[4..8])?;
+    if typ != 4 || count == 0 || count > 64 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    if count as usize <= 2 {
+        for i in 0..count as usize {
+            out.push(endian.u32(&entry[8 + i * 4..12 + i * 4])?);
+        }
+        return Some(out);
+    }
+    let off = usize::try_from(endian.u32(&entry[8..12])?).ok()?;
+    for i in 0..count as usize {
+        let at = off.checked_add(i * 4)?;
+        out.push(endian.u32(bytes.get(at..at + 4)?)?);
+    }
+    Some(out)
+}
+
+fn ifd_next_offset(bytes: &[u8], endian: Endian, ifd_off: usize) -> Option<usize> {
+    let n = usize::from(endian.u16(bytes.get(ifd_off..ifd_off + 2)?)?);
+    let at = ifd_off.checked_add(2)?.checked_add(n.checked_mul(12)?)?;
+    let v = endian.u32(bytes.get(at..at + 4)?)?;
+    usize::try_from(v).ok()
+}
+
+/// 解析 IFD0 的主图结构（探测与解码共用）。
+///
+/// 只读标签与值，**不解压像素**。需要的标签读不到时对应字段为
+/// `None`／空，由上层报损坏或不支持，不在这一层猜。
+#[must_use]
+pub fn parse_tiff_image(bytes: &[u8]) -> Option<TiffImageInfo> {
+    let endian = endian_of(bytes)?;
+    let ifd0 = usize::try_from(endian.u32(&bytes[4..8])?).ok()?;
+    let n = usize::from(endian.u16(bytes.get(ifd0..ifd0 + 2)?)?);
+    let mut info = TiffImageInfo {
+        width: 0,
+        height: 0,
+        bits_per_sample: Vec::new(),
+        compression: 0,
+        photometric: 0,
+        samples_per_pixel: 1,
+        sample_format: None,
+        orientation: None,
+        planar_config: 1,
+        sub_ifds: Vec::new(),
+        next_ifd: 0,
+        icc: None,
+    };
+    let mut saw_width = false;
+    let mut saw_height = false;
+    for i in 0..n {
+        let entry = ifd0.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        let e = bytes.get(entry..entry.checked_add(12)?)?;
+        let tag = endian.u16(&e[0..2])?;
+        let typ = endian.u16(&e[2..4])?;
+        let count = endian.u32(&e[4..8])?;
+        match tag {
+            0x0100 => {
+                info.width = read_u32(endian, bytes, typ, count, e)?;
+                saw_width = true;
+            }
+            0x0101 => {
+                info.height = read_u32(endian, bytes, typ, count, e)?;
+                saw_height = true;
+            }
+            0x0102 => info.bits_per_sample = read_short_array(endian, bytes, e)?,
+            0x0103 => info.compression = endian.u16(&e[8..10])?,
+            0x0106 => info.photometric = endian.u16(&e[8..10])?,
+            0x0112 => info.orientation = endian.u16(&e[8..10]),
+            0x0115 => info.samples_per_pixel = endian.u16(&e[8..10])?,
+            0x011C => info.planar_config = endian.u16(&e[8..10])?,
+            0x014A => info.sub_ifds = read_long_array(endian, bytes, e).unwrap_or_default(),
+            0x0153 => info.sample_format = Some(read_short_array(endian, bytes, e)?),
+            0x8773 => {
+                // ICC：UNDEFINED，堆外
+                let raw = read_entry_value(endian, bytes, typ, count, &e[8..12])?;
+                if !raw.is_empty() {
+                    info.icc = Some(raw);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_width || !saw_height {
+        return None;
+    }
+    info.next_ifd =
+        ifd_next_offset(bytes, endian, ifd0).map_or(0, |v| u32::try_from(v).unwrap_or(0));
+    Some(info)
+}
+
+fn read_u32(endian: Endian, _bytes: &[u8], typ: u16, _count: u32, entry: &[u8]) -> Option<u32> {
+    match typ {
+        3 => Some(u32::from(endian.u16(&entry[8..10])?)),
+        4 => endian.u32(&entry[8..12]),
+        _ => None,
+    }
+}
+
+fn read_short_array(endian: Endian, bytes: &[u8], entry: &[u8]) -> Option<Vec<u16>> {
+    let typ = endian.u16(&entry[2..4])?;
+    let count = endian.u32(&entry[4..8])?;
+    if typ != 3 || count == 0 || count > 8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    if count as usize <= 2 {
+        for i in 0..count as usize {
+            out.push(endian.u16(&entry[8 + i * 2..10 + i * 2])?);
+        }
+        return Some(out);
+    }
+    let off = usize::try_from(endian.u32(&entry[8..12])?).ok()?;
+    for i in 0..count as usize {
+        let at = off.checked_add(i * 2)?;
+        out.push(endian.u16(bytes.get(at..at + 2)?)?);
+    }
+    Some(out)
+}
+
 #[derive(Clone, Copy)]
 struct Endian {
     little: bool,

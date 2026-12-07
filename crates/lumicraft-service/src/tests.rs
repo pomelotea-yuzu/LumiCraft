@@ -80,6 +80,20 @@ fn open_service(rgba: &[u8; 4]) -> (PathBuf, EditorService) {
     (d, service)
 }
 
+#[test]
+fn single_open_keeps_a_one_item_workspace_for_export() {
+    let (_d, service) = open_service(&[180, 90, 40, 255]);
+    let group = service.workspace_snapshot().expect("single workspace");
+    assert_eq!(group.entries.len(), 1);
+    assert_eq!(
+        group.current.as_deref(),
+        Some(group.entries[0].photo_id.as_str())
+    );
+    let wire = group.wire();
+    assert_ne!(wire["workspaceId"].as_str().unwrap_or_default(), "");
+    assert_ne!(wire["currentPhotoId"].as_str().unwrap_or_default(), "");
+}
+
 fn viewport() -> ViewportSignature {
     ViewportSignature {
         width: 4,
@@ -611,7 +625,8 @@ fn tight_budget_fails_before_allocation_then_recovers() {
     };
     assert_eq!(
         service.execute_preview(&task).unwrap_err(),
-        ServiceError::Budget("preview_frame")
+        // 帧峰值 256 B > 上限 1 B：C25 D4 的硬超限分类，不是暂时挤占
+        ServiceError::BudgetOverLimit("preview_frame")
     );
     assert_eq!(
         service.budget_snapshot().preview_frame,

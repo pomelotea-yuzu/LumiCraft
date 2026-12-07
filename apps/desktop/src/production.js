@@ -216,6 +216,9 @@ function showFileName(path) {
 
 const state = {
   sourceId: null,
+  // 单图不建照片栏，但导出面板仍要冻结这一组/这一张的确认快照。
+  workspaceExportId: "",
+  currentPhotoId: "",
   // C09 D3：会话/导出/手势的唯一令牌是激活代次，原片摘要只用于存档命中与导出前重验
   sessionToken: null,
   activationId: 0,
@@ -290,6 +293,8 @@ const state = {
 // FIX04 D1：这两个只读投影是控制器访问页面上下文的唯一入口，不传可写 state。
 const readEditorContext = () => ({
   sourceId: state.sourceId,
+  workspaceExportId: state.workspaceExportId,
+  currentPhotoId: state.currentPhotoId,
   sourceDir: state.sourceDir,
   activationId: state.activationId,
   editContext: state.editContext,
@@ -2567,7 +2572,7 @@ async function pickAndOpen() {
     const path = await invoke("plugin:dialog|open", {
       options: {
         multiple: false,
-        filters: [{ name: "照片", extensions: ["png", "jpg", "jpeg", "nef", "tif", "tiff"] }],
+        filters: [{ name: "照片", extensions: ["png", "jpg", "jpeg", "heic", "nef", "tif", "tiff"] }],
       },
     });
     if (!path) {
@@ -2601,6 +2606,8 @@ async function adoptOpenInfo(info, path) {
     if (styleController.isOpen) await styleController.closeStyleBrowser({ silent: true });
     styleController.clearTrialUi();
     state.sourceId = info.sourceId;
+    state.workspaceExportId = info.workspaceId || info.workspace?.workspaceId || "";
+    state.currentPhotoId = info.currentPhotoId || info.workspace?.currentPhotoId || "";
     state.sessionToken = String(info.activationId ?? 0);
     state.activationId = info.activationId ?? 0;
     state.editContext = info.editContext ?? 0;
@@ -2822,7 +2829,7 @@ async function pickGroup(directory) {
         multiple: !directory,
         directory,
         filters: directory ? undefined : [
-          { name: "照片", extensions: ["png", "jpg", "jpeg", "tif", "tiff", "nef", "cr2", "cr3", "arw", "raf", "orf", "rw2", "dng", "nrw"] },
+          { name: "照片", extensions: ["png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "nef", "cr2", "cr3", "arw", "raf", "orf", "rw2", "dng", "nrw"] },
         ],
       },
     });

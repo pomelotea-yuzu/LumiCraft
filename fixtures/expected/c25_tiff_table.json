@@ -1,0 +1,317 @@
+{
+ "note": "独立期望：sRGB 分段 EOTF（IEC 61966-2-1 公开常数）；暗部容差判据 = 最小参考级差的 1/4",
+ "min_reference_step": 1.181038846493531e-06,
+ "tolerance": 2.9525971162338276e-07,
+ "cases": [
+  {
+   "code16": 0,
+   "code8_same": 0,
+   "expected_linear": 0.0
+  },
+  {
+   "code16": 1,
+   "code8_same": 0,
+   "expected_linear": 1.181038846493531e-06
+  },
+  {
+   "code16": 2,
+   "code8_same": 0,
+   "expected_linear": 2.362077692987062e-06
+  },
+  {
+   "code16": 3,
+   "code8_same": 0,
+   "expected_linear": 3.5431165394805933e-06
+  },
+  {
+   "code16": 4,
+   "code8_same": 0,
+   "expected_linear": 4.724155385974124e-06
+  },
+  {
+   "code16": 5,
+   "code8_same": 0,
+   "expected_linear": 5.905194232467655e-06
+  },
+  {
+   "code16": 6,
+   "code8_same": 0,
+   "expected_linear": 7.086233078961187e-06
+  },
+  {
+   "code16": 7,
+   "code8_same": 0,
+   "expected_linear": 8.267271925454717e-06
+  },
+  {
+   "code16": 8,
+   "code8_same": 0,
+   "expected_linear": 9.448310771948248e-06
+  },
+  {
+   "code16": 9,
+   "code8_same": 0,
+   "expected_linear": 1.062934961844178e-05
+  },
+  {
+   "code16": 10,
+   "code8_same": 0,
+   "expected_linear": 1.181038846493531e-05
+  },
+  {
+   "code16": 11,
+   "code8_same": 0,
+   "expected_linear": 1.2991427311428842e-05
+  },
+  {
+   "code16": 12,
+   "code8_same": 0,
+   "expected_linear": 1.4172466157922373e-05
+  },
+  {
+   "code16": 13,
+   "code8_same": 0,
+   "expected_linear": 1.5353505004415903e-05
+  },
+  {
+   "code16": 14,
+   "code8_same": 0,
+   "expected_linear": 1.6534543850909434e-05
+  },
+  {
+   "code16": 15,
+   "code8_same": 0,
+   "expected_linear": 1.7715582697402965e-05
+  },
+  {
+   "code16": 16,
+   "code8_same": 0,
+   "expected_linear": 1.8896621543896497e-05
+  },
+  {
+   "code16": 17,
+   "code8_same": 0,
+   "expected_linear": 2.0077660390390028e-05
+  },
+  {
+   "code16": 18,
+   "code8_same": 0,
+   "expected_linear": 2.125869923688356e-05
+  },
+  {
+   "code16": 19,
+   "code8_same": 0,
+   "expected_linear": 2.243973808337709e-05
+  },
+  {
+   "code16": 20,
+   "code8_same": 0,
+   "expected_linear": 2.362077692987062e-05
+  },
+  {
+   "code16": 21,
+   "code8_same": 0,
+   "expected_linear": 2.4801815776364153e-05
+  },
+  {
+   "code16": 22,
+   "code8_same": 0,
+   "expected_linear": 2.5982854622857684e-05
+  },
+  {
+   "code16": 23,
+   "code8_same": 0,
+   "expected_linear": 2.7163893469351215e-05
+  },
+  {
+   "code16": 24,
+   "code8_same": 0,
+   "expected_linear": 2.8344932315844747e-05
+  },
+  {
+   "code16": 25,
+   "code8_same": 0,
+   "expected_linear": 2.9525971162338278e-05
+  },
+  {
+   "code16": 26,
+   "code8_same": 0,
+   "expected_linear": 3.0707010008831806e-05
+  },
+  {
+   "code16": 27,
+   "code8_same": 0,
+   "expected_linear": 3.188804885532534e-05
+  },
+  {
+   "code16": 28,
+   "code8_same": 0,
+   "expected_linear": 3.306908770181887e-05
+  },
+  {
+   "code16": 29,
+   "code8_same": 0,
+   "expected_linear": 3.42501265483124e-05
+  },
+  {
+   "code16": 30,
+   "code8_same": 0,
+   "expected_linear": 3.543116539480593e-05
+  },
+  {
+   "code16": 31,
+   "code8_same": 0,
+   "expected_linear": 3.6612204241299465e-05
+  },
+  {
+   "code16": 257,
+   "code8_same": 1,
+   "expected_linear": 0.0003035269835488375
+  },
+  {
+   "code16": 273,
+   "code8_same": 1,
+   "expected_linear": 0.00032242360509273396
+  },
+  {
+   "code16": 514,
+   "code8_same": 2,
+   "expected_linear": 0.000607053967097675
+  },
+  {
+   "code16": 530,
+   "code8_same": 2,
+   "expected_linear": 0.0006259505886415716
+  },
+  {
+   "code16": 771,
+   "code8_same": 3,
+   "expected_linear": 0.0009105809506465125
+  },
+  {
+   "code16": 787,
+   "code8_same": 3,
+   "expected_linear": 0.000929477572190409
+  },
+  {
+   "code16": 1028,
+   "code8_same": 4,
+   "expected_linear": 0.00121410793419535
+  },
+  {
+   "code16": 1044,
+   "code8_same": 4,
+   "expected_linear": 0.0012330045557392463
+  },
+  {
+   "code16": 1285,
+   "code8_same": 5,
+   "expected_linear": 0.0015176349177441874
+  },
+  {
+   "code16": 1301,
+   "code8_same": 5,
+   "expected_linear": 0.0015365315392880839
+  },
+  {
+   "code16": 1542,
+   "code8_same": 6,
+   "expected_linear": 0.001821161901293025
+  },
+  {
+   "code16": 1558,
+   "code8_same": 6,
+   "expected_linear": 0.0018400585228369214
+  },
+  {
+   "code16": 1799,
+   "code8_same": 7,
+   "expected_linear": 0.0021246888848418626
+  },
+  {
+   "code16": 1815,
+   "code8_same": 7,
+   "expected_linear": 0.0021435855063857588
+  },
+  {
+   "code16": 2056,
+   "code8_same": 8,
+   "expected_linear": 0.0024282158683907
+  },
+  {
+   "code16": 2072,
+   "code8_same": 8,
+   "expected_linear": 0.0024471124899345964
+  },
+  {
+   "code16": 2313,
+   "code8_same": 9,
+   "expected_linear": 0.0027317428519395373
+  },
+  {
+   "code16": 2329,
+   "code8_same": 9,
+   "expected_linear": 0.002750639473483434
+  },
+  {
+   "code16": 2570,
+   "code8_same": 10,
+   "expected_linear": 0.003035269835488375
+  },
+  {
+   "code16": 2586,
+   "code8_same": 10,
+   "expected_linear": 0.0030541664570322715
+  },
+  {
+   "code16": 2827,
+   "code8_same": 11,
+   "expected_linear": 0.003346535763899161
+  },
+  {
+   "code16": 2843,
+   "code8_same": 11,
+   "expected_linear": 0.003366551675754645
+  },
+  {
+   "code16": 3084,
+   "code8_same": 12,
+   "expected_linear": 0.003676507324047436
+  },
+  {
+   "code16": 3100,
+   "code8_same": 12,
+   "expected_linear": 0.003697650472679121
+  },
+  {
+   "code16": 3341,
+   "code8_same": 13,
+   "expected_linear": 0.004024717018496307
+  },
+  {
+   "code16": 3357,
+   "code8_same": 13,
+   "expected_linear": 0.00404700484561795
+  },
+  {
+   "code16": 3598,
+   "code8_same": 14,
+   "expected_linear": 0.004391442037410293
+  },
+  {
+   "code16": 3614,
+   "code8_same": 14,
+   "expected_linear": 0.004414891594890301
+  },
+  {
+   "code16": 3855,
+   "code8_same": 15,
+   "expected_linear": 0.004776953480693729
+  },
+  {
+   "code16": 3871,
+   "code8_same": 15,
+   "expected_linear": 0.0048015814529625955
+  }
+ ]
+}

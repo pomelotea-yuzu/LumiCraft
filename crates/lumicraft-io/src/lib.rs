@@ -9,6 +9,7 @@
 pub mod declarations;
 pub mod decode;
 pub mod error;
+pub mod heif;
 pub mod icc;
 pub mod input;
 pub mod output;
@@ -21,6 +22,9 @@ pub mod thumbnail;
 pub mod tiff;
 pub mod verify;
 
+#[cfg(target_os = "macos")]
+pub mod heic_apple;
+
 pub use declarations::{
     ColorDeclaration, JpegDeclarations, PngDeclarations, jpeg_declarations, png_declarations,
     validate_icc,
@@ -31,6 +35,9 @@ pub use decode::{
     working_with_exposure,
 };
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
+#[cfg(target_os = "macos")]
+pub use heic_apple::{AppleHeicReader, HeicDecodeOutput, HeicProbeInfo};
+pub use heif::{HeicInfo, HeicVerdict};
 pub use icc::RgbProfile;
 pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
 pub use output::{

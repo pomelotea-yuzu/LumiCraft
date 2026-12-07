@@ -315,7 +315,8 @@ fn v17_budget_and_busy_reject_then_resources_return() {
     );
     assert_eq!(
         tight.execute_preview(&task).unwrap_err(),
-        ServiceError::Budget("preview_frame")
+        // 帧峰值 256 B > 上限 1 B：C25 D4 的硬超限分类
+        ServiceError::BudgetOverLimit("preview_frame")
     );
     assert_eq!(tight.budget_snapshot().preview_frame, 0);
     assert!(tight.budget_snapshot().rejects > 0);

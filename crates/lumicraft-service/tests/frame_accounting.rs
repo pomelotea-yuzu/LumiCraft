@@ -128,7 +128,7 @@ fn preview_frame_lease_lives_with_the_frame() {
     };
     assert_eq!(
         tight.execute_preview(&task).unwrap_err(),
-        ServiceError::Budget("preview_frame")
+        ServiceError::BudgetOverLimit("preview_frame")
     );
     assert_eq!(tight.budget_snapshot().preview_frame, 0);
     std::fs::remove_dir_all(&dir).ok();
@@ -163,7 +163,7 @@ fn ipc_copy_is_leased_at_the_packet_boundary_and_released_with_it() {
     let meta = meta_of(&frame);
     assert_eq!(
         tight.encode_frame(&meta, &frame.pixels.rgba).unwrap_err(),
-        ServiceError::Budget("ipc_copy")
+        ServiceError::BudgetOverLimit("ipc_copy")
     );
     assert_eq!(tight.budget_snapshot().ipc_copy, 0);
     std::fs::remove_dir_all(&dir).ok();

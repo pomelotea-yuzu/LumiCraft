@@ -4,7 +4,7 @@ use super::{
     Arc, ArchiveNote, BudgetKind, BudgetLease, Discovery, EditDocument, EditLedger, EditorService,
     Lookup, OpenInfo, Ordering, Path, PathBuf, PreparedSource, REOPEN_DRAIN_TIMEOUT, ReadOnlyInput,
     RenderPlan, RenderTarget, ServiceError, Session, SourceBinding, TraceContext, VerifiedBytes,
-    Workspace, inspect, is_retryable, limits_from, lock, workspace,
+    Workspace, WorkspaceEntry, inspect, is_retryable, limits_from, lock, workspace,
 };
 
 /// 已验证、尚未接纳的一张候选。只存在于一次激活事务内。
@@ -47,14 +47,30 @@ impl EditorService {
                 lumicraft_io::IoErrorCode::NotFound,
             ))
         })?;
+        // C25 D4：读入前先按文件长度上界取得 Source 额度——单文件超过硬上限
+        // 在读字节之前就得到明确的不可重试拒绝；读入被 io 层限长拦截。
+        let declared = std::fs::metadata(&canonical)
+            .map_err(|_| {
+                ServiceError::Io(lumicraft_io::IoError::new(
+                    lumicraft_io::Stage::Open,
+                    lumicraft_io::IoErrorCode::NotFound,
+                ))
+            })?
+            .len();
+        let mut source_lease = self.budget.try_acquire(
+            BudgetKind::Source,
+            declared.min(self.budget.config().max_source_bytes),
+        )?;
         let input = ReadOnlyInput::open(&canonical, self.budget.config().max_source_bytes)?;
+        // 实际长度可能小于预占值（读前文件被截断）：按实际字节数重新收账
+        let actual = u64::try_from(input.len()).unwrap_or(u64::MAX);
+        if actual != declared {
+            drop(source_lease);
+            source_lease = self.budget.try_acquire(BudgetKind::Source, actual)?;
+        }
         let bytes = VerifiedBytes::establish(input.clone());
         let limits = limits_from(self.budget.config());
         let source = inspect(&bytes, &limits)?;
-        let source_lease = self.budget.try_acquire(
-            BudgetKind::Source,
-            u64::try_from(input.len()).unwrap_or(u64::MAX),
-        )?;
         let session = Arc::new(Session {
             path: canonical.clone(),
             source,
@@ -124,6 +140,26 @@ impl EditorService {
             activation_id,
             info,
         } = prepared;
+        // 单图不显示照片栏，但仍需一份一项组供导出冻结确认快照；组图沿用传入的清单。
+        let workspace = workspace.unwrap_or_else(|| {
+            let group_no = self.workspace_seq.fetch_add(1, Ordering::SeqCst);
+            let photo_id = info.source_id.clone();
+            Workspace {
+                id: format!("w{group_no}"),
+                entries: vec![WorkspaceEntry {
+                    photo_id: photo_id.clone(),
+                    path: session.path.clone(),
+                    name: session
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    failure: None,
+                }],
+                current: Some(photo_id),
+            }
+        });
         // 同图重开前排空尚未落定的写入；这是接纳动作，不发生在准备阶段。
         if self.queue.is_dirty(None) {
             let _settled = self.queue.settle(REOPEN_DRAIN_TIMEOUT);
@@ -141,7 +177,7 @@ impl EditorService {
         state.binding = Some(binding.clone());
         state.archive_note = Some(note.clone());
         state.activation_id = activation_id;
-        state.workspace = workspace;
+        state.workspace = Some(workspace);
         self.analysis_invalidate_locked(&mut state);
         let persisted = state_persisted(&note);
         drop(state);

@@ -1,0 +1,166 @@
+//! C25 真实样片端到端（本机登记输入，不入库）。
+//!
+//! 覆盖 C25-01／C25-02 的实片部分：真实 iPhone HEIC 与外部堆栈生成的星空 TIFF
+//! 从探测、源结论到规范化工作图的完整链路。独立读回与十六位级差判据见各测试。
+//!
+//! ```text
+//! cargo test -p lumicraft-io --test c25_inputs_e2e -- --ignored
+//! ```
+
+#![allow(clippy::many_single_char_names)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "尺寸来自已核对的源结论，取值远小于上限"
+)]
+
+use lumicraft_io::{ColorLabel, Container, OrientationState};
+use lumicraft_io::{
+    Limits, ReadOnlyInput, SourceRef, VerifiedBytes, inspect, normalize_with, probe,
+};
+
+fn repo_root() -> std::path::PathBuf {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("repo root");
+    p.to_path_buf()
+}
+
+fn verified_at(rel: &str) -> VerifiedBytes {
+    let path = repo_root().join(rel);
+    let input = ReadOnlyInput::open(&path, lumicraft_io::DEFAULT_MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("{rel} 读不出去（{e}）——本机样片缺失，判据未执行"));
+    VerifiedBytes::establish(input)
+}
+
+fn stats(image: &lumicraft_core::WorkingImage) -> (f32, f32, usize) {
+    let mut min = f32::MAX;
+    let mut max = f32::MIN;
+    let mut distinct = std::collections::BTreeSet::new();
+    for y in 0..image.height() {
+        for x in 0..image.width() {
+            let [r, g, b, _a] = image.pixel(x, y).expect("工作图像素");
+            for v in [r, g, b] {
+                min = min.min(v);
+                max = max.max(v);
+                distinct.insert(v.to_bits());
+            }
+        }
+    }
+    (min, max, distinct.len())
+}
+
+#[test]
+#[ignore = "需要本机许可 HEIC 样片（不入库）"]
+fn real_heic_routes_to_heic_and_normalizes() {
+    let bytes = verified_at("datasets/heic-samples/IMG_1054.HEIC");
+    let p = probe(bytes.bytes());
+    assert_eq!(p.container, Container::Heic, "静态 HEIC 按内容分流");
+    let source = inspect(&bytes, &Limits::default()).expect("HEIC 源结论");
+    assert_eq!(source.stored_size, (4032, 3024), "T01 登记尺寸");
+    assert_eq!(source.effective_size, (4032, 3024), "方向 1 不改变尺寸");
+    assert_eq!(
+        source.orientation,
+        OrientationState::Declared(lumicraft_core::grid::Orientation::Normal)
+    );
+    assert!(
+        matches!(source.color, ColorLabel::Icc { .. }),
+        "Display P3 必须按实际 ICC 解释，实际 {:?}",
+        source.color
+    );
+    let work = normalize_with(&source, &bytes, &Limits::default()).expect("规范化");
+    assert_eq!((work.width(), work.height()), (4032, 3024));
+    let (min, max, distinct) = stats(&work);
+    // P3 → sRGB 转换允许少量越域扩展值（D2：扩展值由工作图承载，输出阶段才裁剪）
+    assert!(
+        min >= -0.05 && (0.5..=1.2).contains(&max),
+        "线性值应落在 SDR 邻域（可含小越域值）: [{min}, {max}]"
+    );
+    assert!(
+        distinct > 10_000,
+        "真实照片应保留大量可分辨线性值: {distinct}"
+    );
+}
+
+#[test]
+#[ignore = "需要本机星空堆栈 TIFF（不入库）"]
+fn real_stack_tiff_is_ordinary_not_raw_and_keeps_precision() {
+    let bytes = verified_at("datasets/tiff-samples/星轨2.tif");
+    let p = probe(bytes.bytes());
+    // D1 关键判据：带相机 EXIF（Nikon/Z fc）的普通 RGB TIFF 不得路由成 RAW
+    assert_eq!(p.container, Container::Tiff, "堆栈 TIFF 按普通图分流");
+    assert_eq!(p.container.ciraw_uti(), None);
+    let source = inspect(&bytes, &Limits::default()).expect("TIFF 源结论");
+    assert_eq!(source.stored_size, (5600, 3728), "T01 登记尺寸");
+    assert!(
+        matches!(source.color, ColorLabel::AssumedSrgb),
+        "无 ICC 按 sRGB 假设，实际 {:?}",
+        source.color
+    );
+    let work = normalize_with(&source, &bytes, &Limits::default()).expect("规范化");
+    assert_eq!((work.width(), work.height()), (5600, 3728));
+    // 暗部级差仍在：星空堆栈有大量低值样本，16 位码值映射到线性域后必须可分辨
+    let (min, max, distinct) = stats(&work);
+    assert!(min >= 0.0, "无负值: {min}");
+    assert!(max > 0.3, "星点应亮: {max}");
+    assert!(distinct > 50_000, "16 位源不得塌到 8 级: {distinct}");
+}
+
+#[test]
+#[ignore = "需要本机星空堆栈 TIFF（不入库）"]
+fn tiff_dark_levels_survive_into_working_image() {
+    // C25-02 数值判据的实片对应：暗部样本的相邻 16 位码值必须产生不同的工作值。
+    // 直接用 16 位码值经 sRGB EOTF 独立计算期望值，与工作图逐位对齐。
+    let bytes = verified_at("datasets/tiff-samples/星轨2.tif");
+    let source = inspect(&bytes, &Limits::default()).expect("源结论");
+    let work = normalize_with(&source, &bytes, &Limits::default()).expect("规范化");
+    // 用 image crate 独立解一次码值（同一实现但独立调用点），逐像素核对
+    let img = image::ImageReader::new(std::io::Cursor::new(bytes.bytes()))
+        .with_guessed_format()
+        .expect("TIFF 可识别")
+        .decode()
+        .expect("独立解码");
+    let rgba = match img {
+        image::DynamicImage::ImageRgba16(i) => i,
+        other => other.into_rgba16(),
+    };
+    assert_eq!((rgba.width(), rgba.height()), source.stored_size);
+    let (w, h) = (rgba.width(), rgba.height());
+    // 抽样核对：每 4096 像素取一个
+    let mut checked = 0usize;
+    for y in (0..h).step_by(64) {
+        for x in (0..w).step_by(64) {
+            let px = rgba.get_pixel(x, y);
+            let [r, g, b, _a] = px.0;
+            let [wr, wg, wb, _] = work.pixel(x, y).expect("工作像素");
+            let want = [
+                lumicraft_io::icc::srgb_eotf(f32::from(r) / 65535.0),
+                lumicraft_io::icc::srgb_eotf(f32::from(g) / 65535.0),
+                lumicraft_io::icc::srgb_eotf(f32::from(b) / 65535.0),
+            ];
+            for (got, want) in [(wr, want[0]), (wg, want[1]), (wb, want[2])] {
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "工作值与独立换算不符: {got} vs {want}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 1000, "抽样数不足: {checked}");
+}
+
+#[test]
+#[ignore = "需要本机许可 NEF 样片（不入库）"]
+fn real_nef_still_routes_to_raw() {
+    // C25-03 前置：判据收紧后既有 NEF 分流不得改变
+    let bytes = verified_at("datasets/raw-samples/_DSC3505.NEF");
+    let p = probe(bytes.bytes());
+    assert_eq!(p.container, Container::Raw(lumicraft_io::RawFlavor::Nikon));
+    assert_eq!(
+        p.container.ciraw_uti(),
+        Some("com.nikon.raw-image"),
+        "CFA 证据存在时保持原 RAW 路由"
+    );
+    let _source: SourceRef = inspect(&bytes, &Limits::default()).expect("RAW 源结论");
+}

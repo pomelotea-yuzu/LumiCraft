@@ -190,6 +190,10 @@ impl ResourceBudget {
 
     /// 占用一类资源；失败时只增加拒绝计数，不改动任何已占额度。
     ///
+    /// C25 D4：单项字节超过该类硬上限时报 [`ServiceError::BudgetOverLimit`]
+    /// （不可重试的明确超限）；能装入上限但被现有占用挡住时报
+    /// [`ServiceError::Budget`]（可重试的暂时挤占）。
+    ///
     /// # Errors
     ///
     /// 超过分项上限、字节数溢出或内部锁损坏。
@@ -200,6 +204,10 @@ impl ResourceBudget {
             .map_err(|_| ServiceError::Fault("budget_lock"))?;
         let limit = self.config.limit(kind);
         let used = guard.snapshot.used(kind);
+        if bytes > limit {
+            guard.snapshot.rejects += 1;
+            return Err(ServiceError::BudgetOverLimit(kind.as_str()));
+        }
         if bytes > limit.saturating_sub(used) {
             guard.snapshot.rejects += 1;
             return Err(ServiceError::Budget(kind.as_str()));
@@ -267,6 +275,31 @@ mod tests {
         assert_eq!(budget.snapshot().work, 0, "租约离开作用域必须归还");
         assert!(budget.try_acquire(BudgetKind::Work, 100).is_ok());
         assert_eq!(budget.snapshot().peak_work, 100);
+    }
+
+    /// C25 D4：单项超硬上限与暂时挤占必须是两类错误。
+    #[test]
+    fn single_item_over_hard_limit_is_distinct_from_temporary_squeeze() {
+        let budget = ResourceBudget::new(BudgetConfig {
+            max_work_bytes: 100,
+            ..BudgetConfig::default()
+        });
+        // 单项 150 > 上限 100：硬超限，不可重试
+        assert_eq!(
+            budget.try_acquire(BudgetKind::Work, 150).unwrap_err(),
+            ServiceError::BudgetOverLimit("work")
+        );
+        // 能装入上限但被暂时占用：可重试的预算错
+        let hold = budget.try_acquire(BudgetKind::Work, 80).unwrap();
+        assert_eq!(
+            budget.try_acquire(BudgetKind::Work, 30).unwrap_err(),
+            ServiceError::Budget("work")
+        );
+        drop(hold);
+        assert!(
+            budget.try_acquire(BudgetKind::Work, 30).is_ok(),
+            "释放后重试成功"
+        );
     }
 
     #[test]

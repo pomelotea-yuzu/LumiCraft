@@ -284,7 +284,7 @@ fn budget_rejection_explains_itself_without_touching_the_edit() {
             .execute_preview(&task)
             .expect_err("预算不足必须拒")
             .stable_code(),
-        ServiceError::Budget("preview_frame").stable_code(),
+        ServiceError::BudgetOverLimit("preview_frame").stable_code(),
         "界面要能区分「画不出来」和「图坏了」"
     );
     assert!(service.budget_snapshot().rejects > 0, "拒绝要留下计数");
@@ -482,7 +482,7 @@ fn composition_and_both_colors_reject_and_cancel_without_leasing() {
     let error = service.execute_preview(&task).expect_err("预算不足必须拒");
     assert_eq!(
         error.stable_code(),
-        ServiceError::Budget("preview_frame").stable_code()
+        ServiceError::BudgetOverLimit("preview_frame").stable_code()
     );
     let after = service.budget_snapshot();
     assert!(after.rejects > before.rejects, "拒绝要留下计数");
@@ -600,7 +600,7 @@ fn local_regions_reject_and_cancel_without_leasing() {
     let error = service.execute_preview(&task).expect_err("预算不足必须拒");
     assert_eq!(
         error.stable_code(),
-        ServiceError::Budget("preview_frame").stable_code()
+        ServiceError::BudgetOverLimit("preview_frame").stable_code()
     );
     assert_eq!(service.budget_snapshot().preview_frame, 0, "帧租约必须归还");
     assert_eq!(service.document().expect("有文档"), document);

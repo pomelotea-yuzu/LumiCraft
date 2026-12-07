@@ -3,17 +3,26 @@
 
 /** 面板打开时固定一份上下文；换组、切图或令牌变化后旧面板不得提交。 */
 export function openExportContext(state) {
+  const entries = (state.workspaceState?.entries ?? []).map((e) => ({
+    photoId: e.photoId,
+    name: e.name,
+    failed: Boolean(e.failed),
+  }));
+  // 单图不进照片栏，回执只带组编号与当前图编号；导出面板仍按一项冻结。
+  if (!entries.length && state.currentPhotoId) {
+    entries.push({
+      photoId: state.currentPhotoId,
+      name: state.currentPhotoId,
+      failed: false,
+    });
+  }
   return {
     session: String(state.activationId ?? ""),
-    workspaceId: state.workspaceState?.workspaceId ?? null,
-    currentId: state.workspaceState?.currentId ?? null,
+    workspaceId: state.workspaceState?.workspaceId ?? state.workspaceExportId ?? null,
+    currentId: state.workspaceState?.currentId ?? state.currentPhotoId ?? null,
     selected: [...(state.workspaceState?.selected ?? [])],
     baseRevision: state.revision ?? 0,
-    entries: (state.workspaceState?.entries ?? []).map((e) => ({
-      photoId: e.photoId,
-      name: e.name,
-      failed: Boolean(e.failed),
-    })),
+    entries,
   };
 }
 

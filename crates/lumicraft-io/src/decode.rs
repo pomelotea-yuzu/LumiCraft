@@ -24,7 +24,7 @@ use crate::probe::{Container, Probe, probe};
 const SAMPLES: usize = 4;
 use crate::raw::{RawDeveloper, RawRequest, RawSettings};
 use crate::source::{AppliedBy, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags};
-use crate::tiff::parse_tiff;
+use crate::tiff::{TiffImageInfo, TiffMeta, parse_tiff};
 use crate::verify::VerifiedBytes;
 
 /// 资源上限。默认值来自 1.2 的暂定预算，5.5 会用实测覆盖。
@@ -134,6 +134,10 @@ pub const CODEC_POLICY_VERSION: &str = "2";
 ///
 /// 认不出内容报 `unsupported_format`；结构截断报 `corrupt`；
 /// 声明冲突／损坏／未覆盖分别落到 [`ColorLabel`] 的对应分支。
+///
+/// # Panics
+///
+/// HEIC 容器的探测结论缺失时 panic——那是 `probe` 的不变量被破坏，属于内部错误。
 pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoError> {
     let p = probe(bytes.bytes());
     let (stored_size, color, orientation) = match p.container {
@@ -159,12 +163,33 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
             ((w, h), verdict, p.meta.as_ref().and_then(|m| m.orientation))
         }
         Container::Raw(_) => return inspect_raw(&p, bytes, limits),
+        Container::Heic => {
+            // 探测结论在路由前先落地：结构损坏与不支持主项在此分流（C25-04）
+            let verdict = p.heic.as_ref().expect("HEIC 探测必带结论");
+            match verdict {
+                crate::heif::HeicVerdict::Corrupt(reason) => {
+                    return Err(IoError::with_note(
+                        Stage::Decode,
+                        IoErrorCode::Corrupt,
+                        reason,
+                    ));
+                }
+                crate::heif::HeicVerdict::Unsupported(reason) => {
+                    return Err(IoError::with_note(
+                        Stage::Decode,
+                        IoErrorCode::UnsupportedFormat,
+                        reason,
+                    ));
+                }
+                crate::heif::HeicVerdict::StaticMaster(_) => {}
+            }
+            return inspect_heic(bytes, limits);
+        }
         Container::Tiff => {
-            return Err(IoError::with_note(
-                Stage::Decode,
-                IoErrorCode::UnsupportedFormat,
-                "TIFF 不在 C03 的输入候选集",
-            ));
+            let info = p.tiff_image.as_ref().ok_or_else(|| {
+                IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, "TIFF IFD0 结构不完整")
+            })?;
+            return inspect_tiff(info, p.meta.as_ref(), bytes, limits);
         }
         Container::Unknown => {
             return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat));
@@ -194,6 +219,121 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
         orientation: state,
         orientation_applied_by: AppliedBy::Pending,
         color: color_label(&color),
+        raw: None,
+        versions: versions(),
+    })
+}
+
+/// HEIC 的源结论来自平台主项属性（C25 T03、D2）。
+///
+/// 尺寸、方向与色彩解释都取自**同一主项索引**；ICC 字节由平台色彩空间给出，
+/// 转换仍在规范化层用本仓库的 ICC 机制完成。
+fn inspect_heic(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoError> {
+    let info = crate::heic_apple::AppleHeicReader.probe(bytes.bytes(), limits)?;
+    let color = match &info.icc {
+        Some(icc) => crate::declarations::classify_profile(icc).to_label(),
+        // D2：不能独立按 SDR 解释的输入明确拒绝，不当作无配置 JPEG
+        None => ColorLabel::Unsupported {
+            reason: "主项没有可核实的 ICC 色彩声明",
+        },
+    };
+    let state = match info.orientation {
+        None => OrientationState::Missing,
+        Some(v) => match Orientation::from_exif(v) {
+            Ok(o) => OrientationState::Declared(o),
+            Err(_) => OrientationState::Illegal(v),
+        },
+    };
+    let (sw, sh) = info.native_size;
+    check_dims(sw, sh, limits)?;
+    let effective = match state {
+        OrientationState::Declared(o) => o.oriented_size(sw, sh),
+        _ => (sw, sh),
+    };
+    Ok(SourceRef {
+        identity: bytes.identity(),
+        container: Container::Heic,
+        byte_len: bytes.len() as u64,
+        stored_size: (sw, sh),
+        effective_size: effective,
+        orientation: state,
+        orientation_applied_by: AppliedBy::Pending,
+        color,
+        raw: None,
+        versions: versions(),
+    })
+}
+
+/// TIFF 的源结论来自 IFD0 结构（C25 T04、D2）。
+///
+/// 只接受 T01 锁定的变体：单主图、无压缩、RGB、3 通道、16 位无符号整数、chunky。
+/// 偏离即明确拒绝，不静默放宽；无 ICC 时按 sRGB 假设（与无声明 JPEG 同语义）。
+fn inspect_tiff(
+    info: &TiffImageInfo,
+    meta: Option<&TiffMeta>,
+    bytes: &VerifiedBytes,
+    limits: &Limits,
+) -> Result<SourceRef, IoError> {
+    let unsupported =
+        |why: &'static str| IoError::with_note(Stage::Decode, IoErrorCode::UnsupportedFormat, why);
+    if info.next_ifd != 0 {
+        return Err(unsupported("多页 TIFF 不在已测变体"));
+    }
+    if !info.sub_ifds.is_empty() {
+        return Err(unsupported("子 IFD 结构不在已测变体"));
+    }
+    if info.photometric != 2 {
+        return Err(unsupported("仅支持 RGB 主图（Photometric=2）"));
+    }
+    if info.compression != 1 {
+        return Err(unsupported("仅支持无压缩 TIFF"));
+    }
+    if info.samples_per_pixel != 3 {
+        return Err(unsupported("仅支持 3 通道 RGB，不猜通道语义"));
+    }
+    if info.planar_config != 1 {
+        return Err(unsupported("仅支持 chunky 排布"));
+    }
+    if info.bits_per_sample.len() != 3 {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::Corrupt,
+            "BitsPerSample 数量与通道数不符",
+        ));
+    }
+    if info.bits_per_sample.iter().any(|b| *b != 16) {
+        return Err(unsupported("仅支持 16 位无符号样本；不降精度接入其他位深"));
+    }
+    if let Some(fmt) = &info.sample_format
+        && fmt.iter().any(|v| *v != 1)
+    {
+        return Err(unsupported("样本格式不在已测变体（仅无符号整数）"));
+    }
+    let color = match &info.icc {
+        Some(icc) => crate::declarations::classify_profile(icc).to_label(),
+        None => ColorLabel::AssumedSrgb,
+    };
+    let state = match meta.and_then(|m| m.orientation) {
+        None => OrientationState::Missing,
+        Some(v) => match Orientation::from_exif(v) {
+            Ok(o) => OrientationState::Declared(o),
+            Err(_) => OrientationState::Illegal(v),
+        },
+    };
+    check_dims(info.width, info.height, limits)?;
+    let effective = match state {
+        OrientationState::Declared(o) => o.oriented_size(info.width, info.height),
+        _ => (info.width, info.height),
+    };
+    Ok(SourceRef {
+        identity: bytes.identity(),
+        container: Container::Tiff,
+        byte_len: bytes.len() as u64,
+        stored_size: (info.width, info.height),
+        effective_size: effective,
+        orientation: state,
+        orientation_applied_by: AppliedBy::Pending,
+        color,
         raw: None,
         versions: versions(),
     })
@@ -293,6 +433,8 @@ fn decode_to_rgba16(bytes: &[u8], container: Container) -> Result<(u32, u32, Vec
     let expect = match container {
         Container::Png => Some(ImageCrateFormat::Png),
         Container::Jpeg => Some(ImageCrateFormat::Jpeg),
+        // C25：已测 16-bit 无压缩 RGB 变体走 Rust 侧解码，16 位样本原样保留
+        Container::Tiff => Some(ImageCrateFormat::Tiff),
         // 关键守卫：ImageIO 一类通用解码器能"成功"解出 NEF 的内嵌预览（1.4 实测
         // type = public.tiff、160×120、无错误）。所以 RAW 必须在进解码器之前就被拒，
         // 而不是指望它报错。
@@ -303,7 +445,15 @@ fn decode_to_rgba16(bytes: &[u8], container: Container) -> Result<(u32, u32, Vec
                 "RAW 必须经显影适配器，不能按普通图解码",
             ));
         }
-        Container::Tiff | Container::Unknown => {
+        // HEIC 必须经平台适配层（主项索引 + 源色彩空间码值），不走通用猜测解码
+        Container::Heic => {
+            return Err(IoError::with_note(
+                Stage::Decode,
+                IoErrorCode::UnsupportedFormat,
+                "HEIC 必须经读片适配层，不能按普通图解码",
+            ));
+        }
+        Container::Unknown => {
             return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat));
         }
     };
@@ -363,17 +513,45 @@ pub fn normalize_with(
     if source.container.is_raw() {
         return develop_raw_with(source, bytes, limits, RawSettings::default());
     }
-    let (w, h, samples) = decode_to_rgba16(bytes.bytes(), source.container)?;
-    if (w, h) != source.stored_size {
-        return Err(IoError::with_note(
-            Stage::Decode,
-            IoErrorCode::Corrupt,
-            "解码尺寸与探测尺寸不符",
-        ));
-    }
-    let profile = match &source.color {
-        ColorLabel::Icc { .. } => Some(profile_from_bytes(bytes.bytes(), source.container)?),
-        _ => None,
+    // HEIC 主项经平台适配层解码：样本是**源色彩空间码值**，ICC 由同一主项给出
+    // （D2：平台已应用的变换由适配层记录；这里的变换全部来自源声明）
+    let (w, h, samples, profile) = if source.container == Container::Heic {
+        let out = crate::heic_apple::AppleHeicReader.decode(bytes.bytes(), limits)?;
+        if (out.width, out.height) != source.stored_size {
+            return Err(IoError::with_note(
+                Stage::Decode,
+                IoErrorCode::Corrupt,
+                "解码尺寸与探测尺寸不符",
+            ));
+        }
+        let profile = match &source.color {
+            ColorLabel::Icc { .. } => {
+                let Some(icc) = &out.icc else {
+                    return Err(IoError::with_note(
+                        Stage::Decode,
+                        IoErrorCode::UnsupportedColor,
+                        "声明为 ICC 但主项没有可转换的 profile",
+                    ));
+                };
+                Some(RgbProfile::parse(icc)?)
+            }
+            _ => None,
+        };
+        (out.width, out.height, out.samples, profile)
+    } else {
+        let (w, h, samples) = decode_to_rgba16(bytes.bytes(), source.container)?;
+        if (w, h) != source.stored_size {
+            return Err(IoError::with_note(
+                Stage::Decode,
+                IoErrorCode::Corrupt,
+                "解码尺寸与探测尺寸不符",
+            ));
+        }
+        let profile = match &source.color {
+            ColorLabel::Icc { .. } => Some(profile_from_bytes(bytes.bytes(), source.container)?),
+            _ => None,
+        };
+        (w, h, samples, profile)
     };
 
     // 方向只应用一次：适配器已转过的输入直接按存储方向使用，禁止双转
@@ -412,6 +590,7 @@ pub fn normalize_with(
         }
         None => {
             // 样本数固定是 4 的倍数（RGBA），用 chunks 即可
+            // 样本数恒为 4 的倍数（RGBA），chunks 的语义与既有实现一致
             for px in samples.chunks(SAMPLES) {
                 buf.extend_from_slice(&convert(px));
             }
@@ -983,10 +1162,8 @@ mod tests {
         v.extend_from_slice(&0u32.to_le_bytes());
         v.extend_from_slice(make);
         let e = inspect(&verified(v), &Limits::default()).unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "io.decode.unsupported_format (TIFF 不在 C03 的输入候选集)"
-        );
+        // C25 起结构不完整的 TIFF 报损坏（IFD0 结论缺失）；拒绝本身保持不变
+        assert_eq!(e.to_string(), "io.decode.corrupt (TIFF IFD0 结构不完整)");
     }
 
     fn fake_nikon_tiff() -> Vec<u8> {
