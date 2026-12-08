@@ -23,6 +23,7 @@ use crate::external::{
 use crate::geometry::{Extent, FrameGeometry};
 use crate::grid::PixelRegion;
 use crate::local::LocalRegion;
+use crate::lut::{LocalLutBinding, LocalLutRef, LutError, VerifiedLut};
 use crate::param::{ParamSet, ParamValue, SourceKind};
 
 /// 已核对源内容的摘要身份。由 `lumicraft-io` 在字节进、SHA-256 算完之后交进来，
@@ -82,6 +83,7 @@ impl ImageVersions {
                 | crate::C06_ENGINE_VERSION
                 | crate::PREVIOUS_ENGINE_VERSION
                 | crate::ENGINE_VERSION
+                | crate::LUT_ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -92,7 +94,8 @@ impl ImageVersions {
     /// - schema 1（C04／C05）：engine 0.1.0 或 0.2.0；
     /// - schema 2（C06）：engine 0.3.0；
     /// - schema 3（C07）：engine 0.4.0；
-    /// - schema 4（C08）：engine 0.5.0。
+    /// - schema 4（C08）：engine 0.5.0；
+    /// - schema 5（C13，带本地 LUT 槽）：engine 0.6.0。
     ///
     /// 混搭（旧文档配新引擎、或新文档配旧引擎）一律拒绝，不做"照着新语义猜"。
     #[must_use]
@@ -109,8 +112,25 @@ impl ImageVersions {
                 self.engine == crate::PREVIOUS_ENGINE_VERSION
             }
             crate::DOCUMENT_SCHEMA_VERSION => self.engine == crate::ENGINE_VERSION,
+            crate::document::LUT_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::LUT_ENGINE_VERSION
+            }
             _ => false,
         }
+    }
+
+    /// 按**实际待写文档**派生存档版本组：只有 engine 标签随槽变化，其余沿用基础组。
+    ///
+    /// 存档标签与成像身份分开：成像与显影仍按基础语义计算，LUT 步骤另行追加身份。
+    #[must_use]
+    pub fn for_document(&self, document: &crate::EditDocument) -> Self {
+        let mut versions = self.clone();
+        versions.engine = if document.local_lut.is_some() {
+            crate::LUT_ENGINE_VERSION.to_string()
+        } else {
+            crate::ENGINE_VERSION.to_string()
+        };
+        versions
     }
 
     /// C04 旧标签：文档只允许三个旧 key，普通图白平衡只能为零或缺席。
@@ -149,6 +169,11 @@ pub struct ImagingSnapshot {
     /// 本编辑引用的外部输入。生产快照恒为空；由服务在捕获点从已验证引用附加。
     /// 进成像／计划身份，不进显影缓存键。
     pub external_refs: Vec<ExternalRef>,
+    /// C13：文档里的本地 LUT 槽（引用 + 解释 + 强度）。
+    ///
+    /// 不进 [`ImagingSnapshot::canonical`] 与 [`ImagingSnapshot::canonical_develop`]：
+    /// 只有已核验附件编成步骤后，才由配方在下游身份里追加算子版本、解释、规范内容与强度。
+    pub local_lut: Option<LocalLutRef>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -268,6 +293,9 @@ pub enum PlanStep {
     /// 类型化复合步骤（C30）：曲线后、混色前消费立方表／辅助图／覆盖度。
     /// 只在显式复合绑定编译时出现；无绑定时旧路径完全不变。
     Composite,
+    /// 单段 3D LUT 步骤（C13）：曲线后、混色前，编码 → 查表 → 解码 → 线性混合。
+    /// 只在文档槽为非零强度且交来已核验附件时出现。
+    LocalLut,
     /// 八色域颜色混合（C06）。与曲线同一处，曲线在前。
     ColorMix,
     /// 外部样点表：曲线之后、颜色混合之前，只消费票内已绑定的规范内容。
@@ -303,6 +331,7 @@ impl PlanStep {
             Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
             Self::Composite => "working.composite",
+            Self::LocalLut => "working.local_lut",
             Self::ColorMix => "working.color_mix",
             Self::ExternalSample { .. } => "working.external_sample",
             Self::Framing => "compose.framing",
@@ -379,6 +408,7 @@ impl PlanStep {
                 false,
                 "block",
             ),
+            Self::LocalLut => ("local_lut.cube", FootprintKind::PerPixel, false, "block"),
             Self::ColorMix => ("none", FootprintKind::PerPixel, false, "block"),
             Self::ExternalSample { .. } => (
                 "external.sample_table",
@@ -430,6 +460,8 @@ pub enum PlanError {
     Analysis(AnalysisError),
     /// C30：复合资源／分析绑定的形状、内容或请求键不匹配。
     Composite(CompositeError),
+    /// C13：本地 LUT 引用与附件不一致、缺附件或步骤数值非法。
+    Lut(LutError),
 }
 
 impl core::fmt::Display for PlanError {
@@ -444,6 +476,7 @@ impl core::fmt::Display for PlanError {
             Self::InvalidVersionCombination => write!(f, "plan.invalid_version_combination"),
             Self::Analysis(error) => write!(f, "analysis.{error}"),
             Self::Composite(error) => write!(f, "composite.{error}"),
+            Self::Lut(error) => write!(f, "{error}"),
         }
     }
 }
@@ -499,6 +532,19 @@ impl ImagingSnapshot {
         }
     }
 
+    /// 成像身份用的引擎语义。
+    ///
+    /// C13 的存档标签（0.6.0）只标记"文档带本地 LUT 槽"，不代表新的成像语义：
+    /// 带槽文档仍按基础语义计算上游身份，LUT 步骤由配方在下游另行追加。
+    #[must_use]
+    fn imaging_engine(&self) -> &str {
+        if self.versions.engine == crate::LUT_ENGINE_VERSION {
+            crate::ENGINE_VERSION
+        } else {
+            &self.versions.engine
+        }
+    }
+
     /// 成像身份：同一快照不管要交付多大一片，这个值都一样（V11）。
     ///
     /// 参数自洽性由 [`RenderPlan::compile`] 与 [`Self::validate_params`] 负责，
@@ -517,7 +563,7 @@ impl ImagingSnapshot {
             "kind".to_string(),
             kind_str(self.source_kind).to_string(),
             "engine".to_string(),
-            self.versions.engine.clone(),
+            self.imaging_engine().to_string(),
             "interpretation".to_string(),
             self.versions.source_interpretation.clone(),
         ];
@@ -581,7 +627,7 @@ impl ImagingSnapshot {
             "kind".to_string(),
             kind_str(self.source_kind).to_string(),
             "engine".to_string(),
-            self.versions.engine.clone(),
+            self.imaging_engine().to_string(),
             "interpretation".to_string(),
             self.versions.source_interpretation.clone(),
         ];
@@ -947,6 +993,8 @@ pub struct ImageRecipe {
     analysis: Option<AnalysisBinding>,
     /// C30：显式复合绑定，仅在窄编译入口装配；无绑定时旧路径不变。
     composite: Option<CompositeBinding>,
+    /// C13：已核验的单 LUT 步骤；零强度与无槽都不装配。
+    local_lut: Option<LocalLutBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -962,6 +1010,7 @@ impl ImageRecipe {
         inputs: &[Arc<BoundInput>],
         analysis: Option<&AnalysisBinding>,
         composite: Option<(&CompositeBinding, &AnalysisRequestKey)>,
+        local_lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         let references = &snapshot.external_refs;
         if references.len() > 1 {
@@ -1008,17 +1057,10 @@ impl ImageRecipe {
         };
         let mut steps = snapshot.steps();
         if composite_binding.is_some() {
-            if let Some(curves_at) = steps.iter().position(|s| matches!(s, PlanStep::Curves)) {
-                steps.insert(curves_at + 1, PlanStep::Composite);
-            } else {
-                // 曲线中性时仍要有确定的复合位置：混色之前。
-                let at = steps
-                    .iter()
-                    .position(|s| matches!(s, PlanStep::ColorMix))
-                    .unwrap_or(steps.len());
-                steps.insert(at, PlanStep::Composite);
-            }
+            Self::insert_composite_step(&mut steps);
         }
+        // 单 LUT 与复合同位：都落在曲线后、混色前；两者并存时复合在前。
+        let local_lut_binding = Self::local_lut_step(snapshot, local_lut, &mut steps)?;
         // 白平衡增益与步骤里的带值偏移同源：从编译出的步骤取，不再执行期回读快照。
         let white_balance = steps.iter().find_map(|step| match step {
             PlanStep::OrdinaryWhiteBalance {
@@ -1037,6 +1079,9 @@ impl ImageRecipe {
         }
         if let Some(binding) = composite_binding.as_ref() {
             extend_composite_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = local_lut_binding.as_ref() {
+            canonical.extend(binding.canonical());
         }
         let imaging_id = digest(&canonical);
         Ok(Self {
@@ -1060,15 +1105,74 @@ impl ImageRecipe {
             repair_spots: snapshot.repair_spots.clone(),
             analysis: analysis.cloned(),
             composite: composite_binding,
+            local_lut: local_lut_binding,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
     }
 
+    /// 在曲线之后、颜色混合之前插入复合步骤；曲线中性时仍要有确定位置。
+    fn insert_composite_step(steps: &mut Vec<PlanStep>) {
+        let at = match steps.iter().position(|s| matches!(s, PlanStep::Curves)) {
+            Some(curves_at) => curves_at + 1,
+            None => steps
+                .iter()
+                .position(|s| matches!(s, PlanStep::ColorMix))
+                .unwrap_or(steps.len()),
+        };
+        steps.insert(at, PlanStep::Composite);
+    }
+
+    /// 核对文档槽与附件，并在曲线（与复合）之后、颜色混合之前插入单 LUT 步骤。
+    ///
+    /// 零强度与无槽都不编步骤、不追加身份；引用非零强度却缺附件时明确失败。
+    fn local_lut_step(
+        snapshot: &ImagingSnapshot,
+        lut: Option<&VerifiedLut>,
+        steps: &mut Vec<PlanStep>,
+    ) -> Result<Option<LocalLutBinding>, PlanError> {
+        let Some(reference) = snapshot.local_lut.as_ref().filter(|r| r.is_effective()) else {
+            return Ok(None);
+        };
+        let lut = lut.ok_or(PlanError::Lut(LutError::MissingBinding))?;
+        lut.matches(reference).map_err(PlanError::Lut)?;
+        let binding = LocalLutBinding::new(lut.clone(), reference.strength_percent)
+            .map_err(PlanError::Lut)?;
+        let after = steps.iter().rposition(|step| {
+            matches!(step, PlanStep::Curves | PlanStep::Composite) || {
+                #[cfg(test)]
+                {
+                    matches!(step, PlanStep::SyntheticProbe { .. })
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            }
+        });
+        let at = match after {
+            Some(index) => index + 1,
+            None => steps
+                .iter()
+                .position(|step| {
+                    matches!(
+                        step,
+                        PlanStep::ExternalSample { .. }
+                            | PlanStep::ColorMix
+                            | PlanStep::LocalAdjustments
+                            | PlanStep::Framing
+                            | PlanStep::Crop
+                    )
+                })
+                .unwrap_or(steps.len()),
+        };
+        steps.insert(at, PlanStep::LocalLut);
+        Ok(Some(binding))
+    }
+
     pub(crate) const fn white_balance(&self) -> Option<[f32; 3]> {
         self.white_balance
     }
-
     pub(crate) const fn light(&self) -> Option<LightAdjustments> {
         self.light
     }
@@ -1127,6 +1231,11 @@ impl ImageRecipe {
         self.composite.as_ref()
     }
 
+    /// C13：已核验的单 LUT 步骤；零强度与无槽时恒为 `None`。
+    pub(crate) const fn local_lut(&self) -> Option<&LocalLutBinding> {
+        self.local_lut.as_ref()
+    }
+
     #[cfg(test)]
     pub(crate) const fn probe(&self) -> Option<f32> {
         self.probe
@@ -1156,7 +1265,23 @@ impl ImageRecipe {
         inputs: &[Arc<BoundInput>],
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None)
+        Self::of(snapshot, inputs, None, None, None)
+    }
+
+    /// 带已核验单 LUT 附件的配方编译：文档引用与附件的规范内容、解释必须吻合。
+    ///
+    /// 零强度与无槽都不需要附件，也不会编出步骤；引用非零强度却没有附件时明确失败。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_local_lut(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, None, lut)
     }
 
     /// 带已确认分析绑定的配方编译。期望键由服务侧从确切修订独立推导，附件不能自证。
@@ -1177,7 +1302,7 @@ impl ImageRecipe {
         {
             return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
         }
-        Self::of(snapshot, inputs, Some(binding), None)
+        Self::of(snapshot, inputs, Some(binding), None, None)
     }
 
     /// 带显式复合绑定的配方编译：覆盖度请求键由服务侧独立推导，附件不能自证。
@@ -1192,7 +1317,45 @@ impl ImageRecipe {
         expected: &AnalysisRequestKey,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, Some((binding, expected)))
+        Self::of(snapshot, inputs, None, Some((binding, expected)), None)
+    }
+
+    /// 带复合绑定与单 LUT 附件的窄编译入口：两者都在曲线后共享配方接缝。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_composite`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_composite_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        binding: &CompositeBinding,
+        expected: &AnalysisRequestKey,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, Some((binding, expected)), lut)
+    }
+
+    /// 同时带分析绑定与单 LUT 附件的窄编译入口。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_analysis`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_analysis_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        if expected.source_hex != snapshot.source.as_hex()
+            || expected.develop_key != snapshot.develop_key()
+            || binding.coverage.request() != expected
+        {
+            return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
+        }
+        Self::of(snapshot, inputs, Some(binding), None, lut)
     }
 
     /// 同时带分析与复合绑定的窄编译入口（复合夹具可叠加确认蒙版）。
@@ -1220,6 +1383,7 @@ impl ImageRecipe {
             inputs,
             Some(binding),
             Some((composite, composite_expected)),
+            None,
         )
     }
 }
@@ -1319,6 +1483,21 @@ impl RenderPlan {
         Self::from_recipe(recipe, snapshot, target)
     }
 
+    /// 带已核验单 LUT 附件的计划编译：正式预览、比较与出片共用这一条入口。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_local_lut`] 与目标几何错误。
+    pub fn compile_with_local_lut(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_local_lut(snapshot, inputs, lut)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
     /// 带已核对分析结果的窄编译入口。core 只认规范蒙版，不认识供应者、服务代次或
     /// 激活号；期望键由调用方按实际消费快照导出，交来的结果必须与它逐字段相等。
     ///
@@ -1335,6 +1514,44 @@ impl RenderPlan {
         binding: &AnalysisBinding,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_analysis(snapshot, inputs, expected, binding)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 带复合绑定与单 LUT 的计划编译：复合见证的正式入口。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`RenderPlan::compile_with_composite`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_composite_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        binding: &CompositeBinding,
+        expected: &AnalysisRequestKey,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_composite_and_local_lut(
+            snapshot, inputs, binding, expected, lut,
+        )?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 同时带分析与单 LUT 的计划编译：正式消费的统一入口之一。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`RenderPlan::compile_with_analysis`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_analysis_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_analysis_and_local_lut(
+            snapshot, inputs, expected, binding, lut,
+        )?;
         Self::from_recipe(recipe, snapshot, target)
     }
 

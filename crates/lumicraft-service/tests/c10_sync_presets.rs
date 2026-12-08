@@ -80,6 +80,7 @@ fn sync_request(service: &EditorService, targets: Vec<String>, keys: &[&str]) ->
         keys: keys.iter().map(|key| (*key).to_string()).collect(),
         source_variant_id: service.variant_info().map(|v| v.variant_id),
         target_variants: Vec::new(),
+        lut: lumicraft_service::LutPatchSelection::default(),
     }
 }
 

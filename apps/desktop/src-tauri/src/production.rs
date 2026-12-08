@@ -21,6 +21,7 @@ use crate::{append_line, sanitize_name};
 pub(crate) mod compare;
 pub(crate) mod edit;
 pub(crate) mod export;
+pub(crate) mod lut;
 pub(crate) mod presets;
 pub(crate) mod preview;
 pub(crate) mod variant;

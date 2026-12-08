@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{
     ARCHIVE_USER_VERSION, Archive, ArchiveError, IncompatibleReason, Lookup, PRESET_MIGRATION_FROM,
     PRESET_SCHEMA_SQL, SourceBinding, StoredRecord, interpret_record, interpret_record_variant,
-    normalize_preset_name, now_seconds,
+    lut_index::LUT_SCHEMA_SQL, normalize_preset_name, now_seconds,
 };
 use lumicraft_core::{EditDocument, ImageVersions, SourceKind};
 
@@ -85,6 +85,7 @@ pub(crate) fn inspect_version(db_path: &Path) -> Result<(i32, bool), ArchiveErro
     if version != 0
         && version != PRESET_MIGRATION_FROM
         && version != 2
+        && version != 3
         && version != ARCHIVE_USER_VERSION
     {
         return Err(ArchiveError::UnknownSchemaVersion(version));
@@ -126,8 +127,41 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
     .map_err(|_| ArchiveError::Init("create_variant_schema"))?;
     conn.execute_batch(PRESET_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_preset_table"))?;
+    conn.execute_batch(LUT_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_lut_index"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
+}
+
+/// 旧库迁移总入口：更早的库先走已有迁移链到 v3，再用**独立事务**加 LUT 索引到 v4。
+/// 从 v1／v2 上来时备份在 v3 迁移里做一次；从 v3 上来时备份一次；不迁写方案行或指针。
+pub(crate) fn migrate_to_current(
+    conn: &mut Connection,
+    data_dir: &Path,
+    version: i32,
+) -> Result<(), ArchiveError> {
+    if version < 3 {
+        migrate_v3(conn, data_dir, version)?;
+    }
+    migrate_v4(conn, data_dir, version)
+}
+
+/// v3 → v4：持锁备份后只加 LUT 索引表，`photo_edit`／`photo_source` 一行不碰。
+fn migrate_v4(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    // v1／v2 已经在 migrate_v3 里备份过同一份原库；只备份一次。
+    if version >= 3 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("lut_migrate_begin"))?;
+    tx.execute_batch(LUT_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("lut_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("lut_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("lut_migrate_commit"))
 }
 
 /// 旧库 → v3：先 `VACUUM INTO` 一致性备份（包含已提交的 WAL），校验可读回后才在
@@ -597,7 +631,7 @@ impl Archive {
                     DEFAULT_VARIANT_NAME,
                     revision_i64,
                     token,
-                    lumicraft_core::DOCUMENT_SCHEMA_VERSION,
+                    document.schema,
                     versions_text,
                     json,
                     now_seconds(),
@@ -623,7 +657,7 @@ impl Archive {
                     revision_i64,
                     token,
                     json,
-                    lumicraft_core::DOCUMENT_SCHEMA_VERSION,
+                    document.schema,
                     versions_text,
                     now_seconds(),
                 ],
@@ -690,7 +724,7 @@ impl Archive {
                 revision_i64.into(),
                 token.clone().into(),
                 json.clone().into(),
-                lumicraft_core::DOCUMENT_SCHEMA_VERSION.into(),
+                document.schema.into(),
                 versions_text.clone().into(),
                 now_seconds().into(),
                 binding.sha256.clone().into(),
@@ -757,7 +791,7 @@ impl Archive {
                     DEFAULT_VARIANT_NAME,
                     revision_i64,
                     token,
-                    lumicraft_core::DOCUMENT_SCHEMA_VERSION,
+                    document.schema,
                     versions_text,
                     json,
                     now_seconds(),

@@ -1,0 +1,299 @@
+// C13 · 本机 LUT 面板控制器。
+// 只持有导入索引与试用归属；当前照片、确认修订与预览调度仍由页面/风格控制器持有。
+import { nextIntent } from "./c10_ui.js";
+
+const PAGE_SIZE = 64;
+const INTERPRETATION = "style.lut.srgb.v1";
+
+export function createLutPanel({
+  document: doc,
+  invoke,
+  readContext,
+  status,
+  clearError,
+  fail,
+  applyRevision,
+  requestPreview,
+  refreshStatus,
+}) {
+  const el = {
+    import: doc.getElementById("lut-import"),
+    refresh: doc.getElementById("lut-refresh"),
+    search: doc.getElementById("lut-search"),
+    list: doc.getElementById("lut-list"),
+    empty: doc.getElementById("lut-empty"),
+    strength: doc.getElementById("lut-strength"),
+    strengthValue: doc.getElementById("lut-strength-value"),
+    cancel: doc.getElementById("lut-cancel"),
+    apply: doc.getElementById("lut-apply"),
+    remove: doc.getElementById("lut-remove"),
+    rebind: doc.getElementById("lut-rebind"),
+    hint: doc.getElementById("lut-hint"),
+  };
+
+  let entries = [];
+  let selected = null;
+  let strength = 100;
+  let token = 0;
+  let intent = 0;
+  let candidate = 0;
+  let trialActive = false;
+  let generation = 0;
+  let searchTimer = 0;
+  let bound = false;
+
+  function ticket() {
+    const context = readContext();
+    return {
+      intent: nextIntent(intent),
+      activation: context.activationId,
+      editContext: context.editContext,
+      baseRevision: context.revision,
+    };
+  }
+
+  function owns(t) {
+    const context = readContext();
+    return (
+      t &&
+      t.activation === context.activationId &&
+      t.editContext === context.editContext &&
+      t.baseRevision === context.revision
+    );
+  }
+
+  function render() {
+    el.list.replaceChildren();
+    for (const entry of entries) {
+      const button = doc.createElement("button");
+      button.type = "button";
+      button.setAttribute("role", "option");
+      button.dataset.assetId = entry.assetId;
+      button.textContent = entry.available
+        ? `${entry.name} · ${entry.shortDigest}`
+        : `${entry.name} · ${entry.shortDigest}（失联）`;
+      button.setAttribute("aria-selected", String(selected?.assetId === entry.assetId));
+      button.addEventListener("click", () => select(entry));
+      el.list.append(button);
+    }
+    el.empty.hidden = entries.length > 0;
+    el.rebind.hidden = !(selected && !selected.available);
+    el.hint.hidden = !selected || selected.available;
+    if (selected && !selected.available) {
+      el.hint.textContent = `「${selected.name}」的原对象不可用；可重绑等价内容，或停用／移除。`;
+    }
+  }
+
+  async function refresh() {
+    const current = ++generation;
+    const out = await invoke("prod_lut_list", {
+      req: { query: el.search.value.trim(), offset: 0 },
+    });
+    if (current !== generation) return;
+    entries = Array.isArray(out?.entries) ? out.entries.slice(0, PAGE_SIZE) : [];
+    if (selected) selected = entries.find((e) => e.assetId === selected.assetId) || null;
+    render();
+  }
+
+  function resetTrial() {
+    token = 0;
+    trialActive = false;
+  }
+
+  async function select(entry) {
+    selected = entry;
+    render();
+    strength = Number(el.strength.value) || 100;
+    const t = ticket();
+    const req = {
+      intent: t.intent,
+      candidate: ++candidate,
+      token,
+      digest: entry.digest,
+      interpretation: INTERPRETATION,
+      strength,
+      activation: t.activation,
+      editContext: t.editContext,
+      baseRevision: t.baseRevision,
+      // 同一试用内换选沿用令牌，只递增候选号；取消后重新选择才申请新令牌。
+      continueTrial: trialActive,
+    };
+    try {
+      const ack = await invoke("prod_lut_trial", { req });
+      if (!owns(t)) return;
+      intent = t.intent;
+      token = ack.token;
+      trialActive = true;
+      el.cancel.hidden = false;
+      requestPreview();
+      status(`正在试用「${entry.name}」${strength}%`);
+    } catch (error) {
+      resetTrial();
+      fail(error);
+    }
+  }
+
+  async function onStrength() {
+    strength = Number(el.strength.value) || 100;
+    el.strengthValue.textContent = `${strength}%`;
+    if (!selected || !trialActive) return;
+    const t = ticket();
+    try {
+      const ack = await invoke("prod_lut_trial", {
+        req: {
+          intent: t.intent,
+          candidate: ++candidate,
+          token,
+          digest: selected.digest,
+          interpretation: INTERPRETATION,
+          strength,
+          activation: t.activation,
+          editContext: t.editContext,
+          baseRevision: t.baseRevision,
+          continueTrial: true,
+        },
+      });
+      if (!owns(t)) return;
+      intent = t.intent;
+      requestPreview();
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  async function onCancel() {
+    if (!trialActive) return;
+    const t = ticket();
+    try {
+      await invoke("prod_lut_trial_cancel", {
+        req: {
+          intent: t.intent,
+          activation: t.activation,
+          editContext: t.editContext,
+          baseRevision: t.baseRevision,
+        },
+      });
+      if (!owns(t)) return;
+      intent = t.intent;
+      resetTrial();
+      requestPreview();
+      status("已取消 LUT 试用，回到确认效果");
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  async function onApply() {
+    if (!trialActive) return;
+    const t = ticket();
+    try {
+      const out = await invoke("prod_lut_apply", {
+        req: {
+          intent: t.intent,
+          token,
+          candidate,
+          activation: t.activation,
+          editContext: t.editContext,
+          baseRevision: t.baseRevision,
+        },
+      });
+      if (!owns(t)) return;
+      intent = t.intent;
+      resetTrial();
+      applyRevision(out);
+      await refreshStatus();
+      requestPreview();
+      clearError();
+      status(`已应用本地 LUT，修订 ${out.revision}`);
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  async function onRemove() {
+    const t = ticket();
+    try {
+      const out = await invoke("prod_lut_remove", {
+        req: {
+          intent: t.intent,
+          activation: t.activation,
+          editContext: t.editContext,
+          baseRevision: t.baseRevision,
+        },
+      });
+      if (!owns(t)) return;
+      intent = t.intent;
+      resetTrial();
+      applyRevision(out);
+      await refreshStatus();
+      requestPreview();
+      clearError();
+      status(out.changed ? `已移除本地 LUT，修订 ${out.revision}` : "本方案没有本地 LUT");
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  async function onImport() {
+    const path = await invoke("plugin:dialog|open", {
+      options: {
+        multiple: false,
+        filters: [{ name: "3D LUT", extensions: ["cube"] }],
+      },
+    });
+    if (!path) return;
+    const name = String(path).split(/[\\/]/).pop().replace(/\.cube$/i, "");
+    try {
+      await invoke("prod_lut_import", { req: { path, name } });
+      await refresh();
+      clearError();
+      status(`已导入「${name}」`);
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  async function onRebind() {
+    if (!selected) return;
+    const path = await invoke("plugin:dialog|open", {
+      options: {
+        multiple: false,
+        filters: [{ name: "3D LUT", extensions: ["cube"] }],
+      },
+    });
+    if (!path) return;
+    try {
+      await invoke("prod_lut_rebind", { req: { assetId: selected.assetId, path } });
+      await refresh();
+      clearError();
+      status(`已重绑「${selected.name}」`);
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  function bind() {
+    if (bound) return;
+    bound = true;
+    el.import.addEventListener("click", onImport);
+    el.refresh.addEventListener("click", refresh);
+    el.search.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(refresh, 150);
+    });
+    el.strength.addEventListener("input", onStrength);
+    el.cancel.addEventListener("click", onCancel);
+    el.apply.addEventListener("click", onApply);
+    el.remove.addEventListener("click", onRemove);
+    el.rebind.addEventListener("click", onRebind);
+  }
+
+  return {
+    bind,
+    refresh,
+    resetTrial,
+    get selected() {
+      return selected;
+    },
+  };
+}

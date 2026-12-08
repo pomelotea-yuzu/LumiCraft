@@ -73,6 +73,7 @@ fn project(preset: &PresetRecord, keys: &[String]) -> Result<AdjustmentPatch, Se
     Ok(AdjustmentPatch {
         format_version: PATCH_FORMAT_VERSION,
         entries,
+        local_lut: None,
     })
 }
 
@@ -364,6 +365,11 @@ impl EditorService {
         if changed.0 && changed.1.is_some() {
             self.sync_preview_generations();
         }
+        if changed.0
+            && let Some(library) = self.lut_library()
+        {
+            library.release_prepared();
+        }
     }
 
     /// 新激活：意图水位归零，绑定新会话。
@@ -371,6 +377,9 @@ impl EditorService {
         if let Ok(mut state) = self.state.lock() {
             state.trial = None;
             state.trial_intent_high = 0;
+        }
+        if let Some(library) = self.lut_library() {
+            library.release_prepared();
         }
     }
 }

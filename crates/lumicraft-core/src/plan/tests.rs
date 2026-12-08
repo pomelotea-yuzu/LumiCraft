@@ -55,6 +55,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
         curves: Curves::default(),
         color_mix: ColorMix::default(),
         external_refs: Vec::new(),
+        local_lut: None,
         versions: v,
         revision: 7,
         synthetic_probe: None,

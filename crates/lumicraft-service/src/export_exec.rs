@@ -55,7 +55,12 @@ impl EditorService {
         )?;
         self.faults.pause(FaultPoint::BeforeExecute);
         self.require_not_cancelled(task)?;
-        let plan = RenderPlan::compile(&task.spec.snapshot, RenderTarget::Full)?;
+        let plan = RenderPlan::compile_with_local_lut(
+            &task.spec.snapshot,
+            RenderTarget::Full,
+            &[],
+            task.local_lut.as_ref(),
+        )?;
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
@@ -160,7 +165,12 @@ impl EditorService {
             self.budget.config().max_source_bytes,
         )?;
         let target = frozen.size.render_target();
-        let plan = RenderPlan::compile_with_inputs(&frozen.snapshot, target, &frozen.inputs)?;
+        let plan = RenderPlan::compile_with_local_lut(
+            &frozen.snapshot,
+            target,
+            &frozen.inputs,
+            frozen.local_lut.as_ref(),
+        )?;
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
         }

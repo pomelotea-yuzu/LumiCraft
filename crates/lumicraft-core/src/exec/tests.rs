@@ -817,6 +817,7 @@ fn wb_snapshot(ev: f32, temperature: f32, tint: f32) -> crate::ImagingSnapshot {
         curves: Curves::default(),
         color_mix: ColorMix::default(),
         external_refs: Vec::new(),
+        local_lut: None,
         versions: ImageVersions {
             engine: crate::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),
@@ -1063,6 +1064,7 @@ fn detail_snapshot(pairs: &[(&str, f32)]) -> crate::ImagingSnapshot {
         curves: Curves::default(),
         color_mix: ColorMix::default(),
         external_refs: Vec::new(),
+        local_lut: None,
         versions: ImageVersions {
             engine: crate::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),

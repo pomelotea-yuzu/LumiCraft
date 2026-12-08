@@ -74,6 +74,8 @@ pub struct PreviewTask {
     pub snapshot: lumicraft_core::ImagingSnapshot,
     /// 与快照引用一一对应的已绑定输入；执行侧只消费这里的值。
     pub inputs: Vec<Arc<lumicraft_core::BoundInput>>,
+    /// C13：随票持有的已核验 LUT（表、摘要与租约的共享持有者）；执行侧不查本机索引。
+    pub local_lut: Option<lumicraft_core::VerifiedLut>,
     /// BR03：分析代次与随票持有的结果租约；正式预览恒为 `None`。
     pub analysis: Option<(u64, Arc<BudgetLease>)>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
@@ -296,6 +298,37 @@ impl PreviewGate {
         analysis: Option<(u64, Arc<BudgetLease>)>,
         analysis_binding: Option<lumicraft_core::AnalysisBinding>,
     ) -> Result<PreviewDecision, ServiceError> {
+        self.request_with_lut(
+            identity,
+            seq,
+            plan_id,
+            target,
+            snapshot,
+            inputs,
+            None,
+            analysis,
+            analysis_binding,
+        )
+    }
+
+    /// 同 [`Self::request`]，另把已核验 LUT 绑定冻结进票；执行侧只认票内持有者。
+    ///
+    /// # Errors
+    ///
+    /// 源／视图／视口／编辑代次或序号落后于当前上下文。
+    #[allow(clippy::too_many_arguments, reason = "票在接纳边界冻结全部绑定")]
+    pub fn request_with_lut(
+        &mut self,
+        identity: PreviewIdentity,
+        seq: u64,
+        plan_id: String,
+        target: RenderTarget,
+        snapshot: lumicraft_core::ImagingSnapshot,
+        inputs: Vec<Arc<lumicraft_core::BoundInput>>,
+        local_lut: Option<lumicraft_core::VerifiedLut>,
+        analysis: Option<(u64, Arc<BudgetLease>)>,
+        analysis_binding: Option<lumicraft_core::AnalysisBinding>,
+    ) -> Result<PreviewDecision, ServiceError> {
         match self.context.as_ref() {
             None => return Err(ServiceError::Stale("source")),
             Some(current) if current != &identity => {
@@ -325,6 +358,7 @@ impl PreviewGate {
             target,
             snapshot,
             inputs,
+            local_lut,
             analysis,
             analysis_binding,
         };
@@ -455,6 +489,7 @@ mod tests {
             curves: lumicraft_core::Curves::default(),
             color_mix: lumicraft_core::ColorMix::default(),
             external_refs: Vec::new(),
+            local_lut: None,
             versions: lumicraft_core::ImageVersions {
                 engine: "0.1.0".into(),
                 source_interpretation: "1".into(),

@@ -17,6 +17,7 @@ use crate::external::SampleTable;
 use crate::geometry::{Extent, FrameGeometry, Point};
 use crate::grid::PixelRegion;
 use crate::local::{LocalOps, LocalRegion};
+use crate::lut::{LocalLutBinding, LutError};
 use crate::mix::ColorMixOps;
 use crate::neighborhood::{self, SourceStages};
 use crate::plan::ImagingConfig;
@@ -98,6 +99,8 @@ struct SampleStage<'a> {
     external: Option<(&'a SampleTable, u32)>,
     /// C30：显式复合绑定；无绑定时旧路径不变。
     composite: Option<&'a CompositeBinding>,
+    /// C13：已核验的单 LUT 步骤；零强度与无槽时为 `None`。
+    local_lut: Option<&'a LocalLutBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -109,6 +112,7 @@ impl<'a> SampleStage<'a> {
         mix: None,
         external: None,
         composite: None,
+        local_lut: None,
         #[cfg(test)]
         probe: None,
     };
@@ -123,6 +127,7 @@ impl<'a> SampleStage<'a> {
                 .first()
                 .map(|(_, table, interpretation)| (table.as_ref(), *interpretation)),
             composite: config.composite(),
+            local_lut: config.local_lut(),
             #[cfg(test)]
             probe: config.probe(),
         }
@@ -134,6 +139,7 @@ impl<'a> SampleStage<'a> {
             && self.mix.is_none()
             && self.external.is_none()
             && self.composite.is_none()
+            && self.local_lut.is_none()
             && {
                 #[cfg(test)]
                 {
@@ -153,10 +159,11 @@ impl<'a> SampleStage<'a> {
         }
     }
 
-    /// 质感之后、局部增益之前：曲线 → 复合 → 测试专用色彩步骤 → 外部表 → 颜色混合。
+    /// 质感之后、局部增益之前：曲线 → 复合 → 单 LUT → 测试专用色彩步骤 → 外部表 → 颜色混合。
     ///
     /// `sx/sy` 是该像素在源工作网格 S 上的坐标；复合的辅助图与覆盖度都按 S 像素中心取样。
-    fn apply_color(&self, rgb: &mut [f32; 3], sx: u32, sy: u32) {
+    /// 数值失败（单 LUT 的非有限输入／溢出）经共享分派向上返回，不产出"看起来正常"的帧。
+    fn apply_color(&self, rgb: &mut [f32; 3], sx: u32, sy: u32) -> Result<(), ExecError> {
         if let Some(curves) = self.curves {
             curves.apply(rgb);
         }
@@ -167,6 +174,9 @@ impl<'a> SampleStage<'a> {
             rgb[0] = rgba[0];
             rgb[1] = rgba[1];
             rgb[2] = rgba[2];
+        }
+        if let Some(binding) = self.local_lut {
+            binding.apply(rgb).map_err(ExecError::Lut)?;
         }
         #[cfg(test)]
         if let Some(gain) = self.probe {
@@ -184,27 +194,35 @@ impl<'a> SampleStage<'a> {
         if let Some(mix) = self.mix {
             mix.apply(rgb);
         }
+        Ok(())
     }
 
     /// 同一件事的 RGBA 版本：alpha 原样带回，色彩算子都只碰前三个分量。
-    fn apply_color_rgba(&self, px: &mut [f32; SAMPLES_PER_PIXEL], sx: u32, sy: u32) {
+    fn apply_color_rgba(
+        &self,
+        px: &mut [f32; SAMPLES_PER_PIXEL],
+        sx: u32,
+        sy: u32,
+    ) -> Result<(), ExecError> {
         if self.curves.is_none()
             && self.mix.is_none()
             && self.external.is_none()
             && self.composite.is_none()
+            && self.local_lut.is_none()
         {
             #[cfg(test)]
             if self.probe.is_none() {
-                return;
+                return Ok(());
             }
             #[cfg(not(test))]
-            return;
+            return Ok(());
         }
         let mut rgb = [px[0], px[1], px[2]];
-        self.apply_color(&mut rgb, sx, sy);
+        self.apply_color(&mut rgb, sx, sy)?;
         px[0] = rgb[0];
         px[1] = rgb[1];
         px[2] = rgb[2];
+        Ok(())
     }
 }
 
@@ -299,6 +317,8 @@ pub enum ExecError {
     OverBudget { needed_pixels: u64, limit: u64 },
     /// BR03：分析绑定与实际工作图的尺寸／内容不一致。
     Analysis(AnalysisError),
+    /// C13：单 LUT 步骤的数值失败（非有限输入或溢出）。
+    Lut(LutError),
 }
 
 impl core::fmt::Display for ExecError {
@@ -323,6 +343,7 @@ impl core::fmt::Display for ExecError {
                 "budget.memory_budget (需要 {needed_pixels} 像素，上限 {limit})"
             ),
             Self::Analysis(error) => write!(f, "analysis.{error}"),
+            Self::Lut(error) => write!(f, "{error}"),
         }
     }
 }
@@ -557,6 +578,7 @@ fn execute_composed_with_gain(
             mix: None,
             external: None,
             composite: None,
+            local_lut: None,
             #[cfg(test)]
             probe: None,
         },
@@ -758,7 +780,7 @@ fn take_window(
                 &mut rgb,
                 u32::try_from(sx).unwrap_or(u32::MAX),
                 u32::try_from(sy).unwrap_or(u32::MAX),
-            );
+            )?;
             // 局部指数取**本步骤入口** RGB 的亮度；权重按源像素中心，裁剪不移动权重场。
             let gain = if local.is_empty() {
                 1.0
@@ -1183,7 +1205,7 @@ fn take_window_detail(
             let dst_base = ((sy - region.y) as usize) * stride;
             for sx in x0..x1 {
                 let mut px = processed[src_base + (sx - core.x) as usize];
-                stage.apply_color_rgba(&mut px, sx, sy);
+                stage.apply_color_rgba(&mut px, sx, sy)?;
                 if !local.is_empty() {
                     let gain = local.gain_at_pixel(sx, sy, [px[0], px[1], px[2]]);
                     px[0] *= gain;
@@ -1282,7 +1304,7 @@ fn accumulate_band(
                         &mut rgb,
                         u32::try_from(abs_x).unwrap_or(u32::MAX),
                         u32::try_from(abs_y).unwrap_or(u32::MAX),
-                    );
+                    )?;
                     // 增益仍按 f32 算完再转 f64，与旧适窗逐位一致。
                     let gain = if local.is_empty() {
                         1.0
@@ -1362,7 +1384,7 @@ fn scale_window_detail(
                 for x in ix0..ix1 {
                     let rel_x = (x - window.x) as usize;
                     let mut px = processed[src_base + (x - core.x) as usize];
-                    stage.apply_color_rgba(&mut px, x, y);
+                    stage.apply_color_rgba(&mut px, x, y)?;
                     let gain = if local.is_empty() {
                         1.0
                     } else {

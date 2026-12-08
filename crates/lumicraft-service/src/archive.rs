@@ -38,13 +38,19 @@ use crate::patch::{self, AdjustmentPatch};
 pub const DB_FILE_NAME: &str = "lumicraft.edits.sqlite3";
 /// 锁文件名：不删除，进程退出由内核释放。
 pub const LOCK_FILE_NAME: &str = "workspace.lock";
-/// `user_version`：C04 的 1 → C10 加预设表升到 2 → C26 加方案与修订身份升到 3。
-pub const ARCHIVE_USER_VERSION: i32 = 3;
+/// `user_version`：C04 的 1 → C10 加预设表升到 2 → C26 加方案与修订身份升到 3
+/// → C13 加本机 LUT 索引升到 4。档库版本与文档版本彼此独立。
+pub const ARCHIVE_USER_VERSION: i32 = 4;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
 mod variants;
 pub use variants::{DEFAULT_VARIANT_NAME, VariantEntry, VariantSave};
+
+mod lut_index;
+pub use lut_index::{
+    LUT_ASSET_DIR, LUT_INDEX_PAGE_SIZE, LutAsset, LutIssue, LutListEntry, LutQuery,
+};
 
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///
@@ -276,6 +282,8 @@ pub enum ArchiveError {
     PresetDuplicate,
     /// 预设行内容损坏或信封版本不认识：按条标不可用。
     PresetCorrupt,
+    /// C13 本机 LUT 索引的身份／对象诊断。
+    Lut(LutIssue),
 }
 
 impl ArchiveError {
@@ -292,6 +300,7 @@ impl ArchiveError {
             Self::PresetName => "service.archive.preset_name",
             Self::PresetDuplicate => "service.archive.preset_duplicate",
             Self::PresetCorrupt => "service.archive.preset_corrupt",
+            Self::Lut(issue) => issue.stable_code(),
         }
     }
 }
@@ -480,7 +489,7 @@ impl Archive {
             // 已是本版本：常规工作区配置可以在这里完成。
         } else {
             // 备份成功后才进入写事务；备份前不改日志模式。
-            variants::migrate_v3(&mut conn, data_dir, version)?;
+            variants::migrate_to_current(&mut conn, data_dir, version)?;
         }
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -1089,14 +1098,16 @@ impl Archive {
             .into_iter()
             .map(|(id, name, format, text)| {
                 let structural = serde_json::from_str::<AdjustmentPatch>(&text);
-                let parsed =
-                    if structural.is_err() || i64::from(patch::PATCH_FORMAT_VERSION) != format {
-                        Err(patch::PatchError::UnsupportedVersion(
-                            u32::try_from(format).unwrap_or(u32::MAX),
-                        ))
-                    } else {
-                        patch::from_json(&text)
-                    };
+                let parsed = if structural.is_err()
+                    || (format != i64::from(patch::PATCH_FORMAT_VERSION)
+                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V2))
+                {
+                    Err(patch::PatchError::UnsupportedVersion(
+                        u32::try_from(format).unwrap_or(u32::MAX),
+                    ))
+                } else {
+                    patch::from_json(&text)
+                };
                 let issue = if structural.is_err() {
                     Some(PresetIssue::CorruptPatch)
                 } else {
@@ -1148,10 +1159,15 @@ impl Archive {
         let Some((name, format, text)) = row else {
             return Err(ArchiveError::PresetCorrupt);
         };
-        if i64::from(patch::PATCH_FORMAT_VERSION) != format {
+        if format != i64::from(patch::PATCH_FORMAT_VERSION)
+            && format != i64::from(patch::PATCH_FORMAT_VERSION_V2)
+        {
             return Err(ArchiveError::PresetCorrupt);
         }
         let patch = patch::from_json(&text).map_err(|_| ArchiveError::PresetCorrupt)?;
+        if i64::from(patch.format_version) != format {
+            return Err(ArchiveError::PresetCorrupt);
+        }
         Ok(PresetRecord {
             id: id.to_string(),
             name,
@@ -1301,6 +1317,7 @@ pub(crate) fn interpret_record_variant(
             | C06_DOCUMENT_SCHEMA_VERSION
             | PREVIOUS_DOCUMENT_SCHEMA_VERSION
             | DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::LUT_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

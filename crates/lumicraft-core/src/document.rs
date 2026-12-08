@@ -22,6 +22,7 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::local::{LOCAL_ADJUSTMENT_KEYS, LocalRegion, validate_regions};
+use crate::lut::LocalLutRef;
 use crate::param::{C03_KEYS, C05_KEYS, ParamSet, ParamValue, SourceKind, spec_for_str};
 use crate::plan::digest;
 use crate::repair::{RepairSpot, validate_spots};
@@ -32,6 +33,9 @@ use crate::repair::{RepairSpot, validate_spots};
 /// v3（C07）把单条渐变换成多选区 `local_regions`；
 /// v4（C08）增加修补点 `repair_spots`，并开放两条全图画质轴。
 pub const DOCUMENT_SCHEMA_VERSION: u32 = 4;
+
+/// C13 的文档 schema：可选的本地 LUT 槽。有槽（含零强度）才用 v5；无槽仍写 v4。
+pub const LUT_DOCUMENT_SCHEMA_VERSION: u32 = 5;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -199,6 +203,8 @@ pub enum DocumentError {
     GlobalNotApplicable(String),
     /// 存档里的 schema 不是本版本能解释的值。
     UnsupportedSchema(u32),
+    /// 本地 LUT 槽与文档 schema 不配对，或槽本身不合法。
+    LocalLut(crate::lut::LutError),
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -242,6 +248,7 @@ impl fmt::Display for DocumentError {
             Self::UnknownGlobalKey(k) => write!(f, "param.unknown_key ({k})"),
             Self::GlobalNotApplicable(k) => write!(f, "param.unsupported_for_source ({k})"),
             Self::UnsupportedSchema(v) => write!(f, "document.unsupported_schema ({v})"),
+            Self::LocalLut(error) => write!(f, "{error}"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -837,7 +844,7 @@ impl LinearGradient {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditDocument {
-    /// 文档 schema 版本，写入时必须是 [`DOCUMENT_SCHEMA_VERSION`]。
+    /// 文档 schema 版本：无槽写 [`DOCUMENT_SCHEMA_VERSION`]，有槽写 [`LUT_DOCUMENT_SCHEMA_VERSION`]。
     pub schema: u32,
     /// 全局参数。未出现的 key 取规格默认值，因此**空集合就是"没动过"**。
     pub global: ParamSet,
@@ -853,6 +860,9 @@ pub struct EditDocument {
     pub curves: Curves,
     /// 八色域颜色混合；全零表示不调颜色混合。
     pub color_mix: ColorMix,
+    /// C13：本地 LUT 槽。只有引用、解释与强度；`None` 表示没有选过本地 LUT。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_lut: Option<LocalLutRef>,
 }
 
 impl Default for EditDocument {
@@ -866,6 +876,7 @@ impl Default for EditDocument {
             framing: Framing::NEUTRAL,
             curves: Curves::default(),
             color_mix: ColorMix::default(),
+            local_lut: None,
         }
     }
 }
@@ -887,6 +898,27 @@ impl EditDocument {
             && self.framing.is_neutral()
             && self.curves.is_neutral()
             && self.color_mix.is_neutral()
+            && self.local_lut.is_none()
+    }
+
+    /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
+    ///
+    /// 有槽（含零强度）写 v5，无槽写 v4：存档版本组与成像身份都从这一份实际文档派生。
+    #[must_use]
+    pub fn with_local_lut(mut self, slot: Option<LocalLutRef>) -> Self {
+        self.local_lut = slot;
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：有槽 v5，无槽 v4。
+    #[must_use]
+    pub const fn effective_schema(&self) -> u32 {
+        if self.local_lut.is_some() {
+            LUT_DOCUMENT_SCHEMA_VERSION
+        } else {
+            DOCUMENT_SCHEMA_VERSION
+        }
     }
 
     /// 校验整份文档。`extent` 为方向校正后的未裁剪源尺寸，`source` 为实际源类型。
@@ -900,8 +932,11 @@ impl EditDocument {
     ///
     /// 见 [`DocumentError`]。
     pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), DocumentError> {
-        if self.schema != DOCUMENT_SCHEMA_VERSION {
+        if self.schema != self.effective_schema() {
             return Err(DocumentError::UnsupportedSchema(self.schema));
+        }
+        if let Some(slot) = self.local_lut.as_ref() {
+            slot.validate().map_err(DocumentError::LocalLut)?;
         }
         validate_global_params(&self.global, source, &GLOBAL_PARAM_KEYS)?;
         self.framing.validate()?;
@@ -968,6 +1003,7 @@ impl EditDocument {
             && normalized.framing.is_neutral()
             && normalized.curves.is_neutral()
             && normalized.color_mix.is_neutral()
+            && normalized.local_lut.is_none()
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -1003,6 +1039,9 @@ impl EditDocument {
             parts.push(key.to_string());
             parts.push(crate::plan::canonical_value(value));
         }
+        if let Some(slot) = self.local_lut.as_ref() {
+            parts.extend(slot.canonical());
+        }
         parts
     }
 
@@ -1023,12 +1062,14 @@ impl EditDocument {
 
     /// 严格解析：未知字段、缺字段、类型错都算坏记录，不做"尽力而为"的补默认值。
     ///
+    /// v4 与 v5 都接受，但 schema 必须与槽配对：无槽 v4、有槽 v5。
+    ///
     /// # Errors
     ///
     /// [`DocumentError::Malformed`] 或 [`DocumentError::UnsupportedSchema`]。
     pub fn from_json(text: &str) -> Result<Self, DocumentError> {
         let doc: Self = serde_json::from_str(text).map_err(|_| DocumentError::Malformed)?;
-        if doc.schema != DOCUMENT_SCHEMA_VERSION {
+        if doc.schema != doc.effective_schema() {
             return Err(DocumentError::UnsupportedSchema(doc.schema));
         }
         Ok(doc)
@@ -1177,6 +1218,7 @@ impl C06Document {
             framing: self.framing,
             curves: self.curves,
             color_mix: self.color_mix,
+            local_lut: None,
         }
     }
 }
@@ -1249,6 +1291,7 @@ impl PreviousDocument {
             framing: self.framing,
             curves: self.curves,
             color_mix: self.color_mix,
+            local_lut: None,
         }
     }
 }

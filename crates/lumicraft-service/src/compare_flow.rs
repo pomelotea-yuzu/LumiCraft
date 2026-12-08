@@ -16,7 +16,7 @@ use super::{
     VariantEntry, lock,
 };
 use crate::frame::{COMPARE_FRAME_VERSION, CompareFrameMeta, encode_compare};
-use lumicraft_core::ImagingSnapshot;
+use lumicraft_core::{ImagingSnapshot, VerifiedLut};
 use lumicraft_io::{AlphaHandling, to_srgb8};
 
 /// 比较会话中的一侧：身份与不可变快照在开场时冻结。
@@ -25,6 +25,8 @@ pub struct CompareView {
     pub info: VariantEntry,
     pub snapshot: ImagingSnapshot,
     pub inputs: Vec<Arc<lumicraft_core::BoundInput>>,
+    /// 本侧确认快照冻结的 LUT 持有者；不读当前试用或对侧资源。
+    pub local_lut: Option<VerifiedLut>,
     /// 本侧已接纳的最大意图；对侧推进不影响这里。
     pub intent_high: u64,
 }
@@ -103,15 +105,19 @@ impl EditorService {
                 info,
                 snapshot: self.capture_external(&snapshot),
                 inputs: Vec::new(),
+                local_lut: None,
                 intent_high: 0,
             });
         }
         let mut prepared = Vec::new();
         for view in &views {
-            prepared.push(self.prepare_external(&view.snapshot.external_refs)?);
+            let inputs = self.prepare_external(&view.snapshot.external_refs)?;
+            let local_lut = self.prepare_local_lut(&view.snapshot)?;
+            prepared.push((inputs, local_lut));
         }
-        for (view, inputs) in views.iter_mut().zip(prepared) {
+        for (view, (inputs, local_lut)) in views.iter_mut().zip(prepared) {
             view.inputs = inputs;
+            view.local_lut = local_lut;
         }
         let id = self
             .activation_seq
@@ -190,7 +196,12 @@ impl EditorService {
             )
         };
         let bytes = session.verified()?;
-        let plan = RenderPlan::compile_with_inputs(&view.snapshot, target, &view.inputs)?;
+        let plan = RenderPlan::compile_with_local_lut(
+            &view.snapshot,
+            target,
+            &view.inputs,
+            view.local_lut.as_ref(),
+        )?;
         let delivered = self.render(
             &session.source,
             &bytes,
@@ -200,6 +211,7 @@ impl EditorService {
             &view.inputs,
             None,
             None,
+            view.local_lut.as_ref(),
         )?;
         let pixels = to_srgb8(&delivered, AlphaHandling::Keep);
         let expected = u64::from(pixels.width)
@@ -240,6 +252,9 @@ impl EditorService {
         {
             *slot = None;
         }
+        if let Some(library) = self.lut_library() {
+            library.release_prepared();
+        }
     }
 
     /// 会话是否仍在；切图、换方案或退出后旧请求一律拒绝。
@@ -256,5 +271,43 @@ impl EditorService {
             .views
             .get(side)
             .map(|view| view.info.variant_id.clone())
+    }
+}
+
+impl EditorService {
+    /// 仅测试取证：读回两侧已冻结的快照与 LUT 绑定，确认开场后不被当前试用改写。
+    #[doc(hidden)]
+    pub fn compare_bindings_for_test(
+        &self,
+        session_id: u64,
+    ) -> Option<[Option<lumicraft_core::VerifiedLut>; 2]> {
+        lock(&self.compare)
+            .ok()?
+            .as_ref()
+            .filter(|state| state.id == session_id)
+            .map(|state| {
+                [
+                    state.views[0].local_lut.clone(),
+                    state.views[1].local_lut.clone(),
+                ]
+            })
+    }
+
+    /// 仅测试取证：两侧快照的 LUT 引用。
+    #[doc(hidden)]
+    pub fn compare_slots_for_test(
+        &self,
+        session_id: u64,
+    ) -> Option<[Option<lumicraft_core::LocalLutRef>; 2]> {
+        lock(&self.compare)
+            .ok()?
+            .as_ref()
+            .filter(|state| state.id == session_id)
+            .map(|state| {
+                [
+                    state.views[0].snapshot.local_lut.clone(),
+                    state.views[1].snapshot.local_lut.clone(),
+                ]
+            })
     }
 }

@@ -330,9 +330,20 @@ impl EditorService {
         if same_file(&spec.target, &session.path) {
             return Err(ServiceError::Fault("target_is_source"));
         }
-        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+        let local_lut = self.prepare_local_lut(&snapshot)?;
+        let plan = RenderPlan::compile_with_local_lut(
+            &snapshot,
+            RenderTarget::Full,
+            &[],
+            local_lut.as_ref(),
+        )?;
         let mut gate = lock(&self.export)?;
-        match gate.submit(spec, session.source.clone(), session.path.clone()) {
+        match gate.submit_with_lut(
+            spec,
+            session.source.clone(),
+            session.path.clone(),
+            local_lut,
+        ) {
             ExportStart::Accepted(mut task) => {
                 task.plan_id.clone_from(&plan.plan_id);
                 gate.bind_plan(task.id, plan.plan_id);

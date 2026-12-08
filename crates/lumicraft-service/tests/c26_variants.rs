@@ -261,6 +261,7 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         keys: vec!["tone.contrast".into()],
         source_variant_id: Some(source_variant.variant_id.clone()),
         target_variants: Vec::new(),
+        lut: lumicraft_service::LutPatchSelection::default(),
     };
     // 展示后目标修订推进：仍按原预期条件写入，冲突不覆盖。
     request.target_variants.push(SyncTargetChoice {

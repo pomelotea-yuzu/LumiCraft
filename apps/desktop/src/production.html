@@ -691,6 +691,27 @@
           <p id="style-empty" hidden>还没有本机预设。保存一条后即可在这里试用。</p>
           <div id="preset-list"></div>
           <button id="style-browse-open" hidden>浏览全部</button>
+          <fieldset id="local-lut-box" class="tool-group">
+            <legend>本地 LUT</legend>
+            <div class="tool-row">
+              <button id="lut-import">导入 .cube…</button>
+              <button id="lut-refresh">刷新</button>
+            </div>
+            <label>按名称找选 <input id="lut-search" type="search" placeholder="本机 LUT 名称" aria-label="按名称查找本机 LUT" /></label>
+            <div id="lut-list" role="listbox" aria-label="本机 LUT 列表"></div>
+            <p id="lut-empty" hidden>还没有导入本机 LUT。</p>
+            <div class="tool-row">
+              <label>强度 <input id="lut-strength" type="range" min="0" max="100" step="1" value="100" /></label>
+              <span id="lut-strength-value">100%</span>
+            </div>
+            <div class="tool-row">
+              <button id="lut-cancel">取消</button>
+              <button id="lut-apply">应用</button>
+              <button id="lut-remove">移除</button>
+              <button id="lut-rebind" hidden>重绑…</button>
+            </div>
+            <p id="lut-hint" class="tool-hint" hidden></p>
+          </fieldset>
           <div id="preset-trial-bar" hidden>
             <span id="preset-trial-name">试用中</span>
             <button id="preset-trial-switch">换项</button>

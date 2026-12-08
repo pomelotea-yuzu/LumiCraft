@@ -97,18 +97,21 @@ impl EditorService {
             edit_generation: edit,
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
+        let local_lut = self.prepare_local_lut(&snapshot)?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
-        let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
+        let plan =
+            RenderPlan::compile_with_local_lut(&snapshot, target, &inputs, local_lut.as_ref())?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
-        gate.request(
+        gate.request_with_lut(
             identity,
             seq,
             plan.plan_id,
             target,
             snapshot,
             inputs,
+            local_lut,
             None,
             None,
         )
@@ -267,18 +270,21 @@ impl EditorService {
             edit_generation: edit,
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
+        let local_lut = self.prepare_local_lut(&snapshot)?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
-        let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
+        let plan =
+            RenderPlan::compile_with_local_lut(&snapshot, target, &inputs, local_lut.as_ref())?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
-        gate.request(
+        gate.request_with_lut(
             identity,
             seq,
             plan.plan_id,
             target,
             snapshot,
             inputs,
+            local_lut,
             None,
             None,
         )
@@ -335,6 +341,7 @@ impl EditorService {
             &task.inputs,
             Some(&superseded),
             task.analysis_binding.as_ref(),
+            task.local_lut.as_ref(),
         )?;
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。

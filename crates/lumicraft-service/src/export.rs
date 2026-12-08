@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lumicraft_core::ImagingSnapshot;
+use lumicraft_core::{ImagingSnapshot, VerifiedLut};
 use lumicraft_io::AlphaHandling;
 use lumicraft_io::SourceRef;
 
@@ -63,6 +63,8 @@ pub struct ExportTask {
     pub path: PathBuf,
     /// 入场时编译的 `Full` 计划身份，执行时再核对一次。
     pub plan_id: String,
+    /// C13：入场时冻结的已核验 LUT；执行与重试只认票内持有者。
+    pub local_lut: Option<VerifiedLut>,
 }
 
 // 任务票只在接纳时构造一次；Box 化只会给 C04 的调用点增加解引用噪声。
@@ -123,6 +125,18 @@ impl ExportGate {
     /// 入场即冻结源结论与定位：任务票随后不再读当前会话。
     #[must_use]
     pub fn submit(&mut self, spec: ExportSpec, source: SourceRef, path: PathBuf) -> ExportStart {
+        self.submit_with_lut(spec, source, path, None)
+    }
+
+    /// 同 [`Self::submit`]，另把已核验 LUT 冻结进票。
+    #[must_use]
+    pub fn submit_with_lut(
+        &mut self,
+        spec: ExportSpec,
+        source: SourceRef,
+        path: PathBuf,
+        local_lut: Option<VerifiedLut>,
+    ) -> ExportStart {
         if self.in_flight.is_some() {
             return ExportStart::Busy;
         }
@@ -136,6 +150,7 @@ impl ExportGate {
             source,
             path,
             plan_id: String::new(),
+            local_lut,
         };
         self.in_flight = Some(task.clone());
         ExportStart::Accepted(task)
@@ -216,6 +231,7 @@ mod tests {
             curves: lumicraft_core::Curves::default(),
             color_mix: lumicraft_core::ColorMix::default(),
             external_refs: Vec::new(),
+            local_lut: None,
             versions: ImageVersions {
                 engine: ENGINE_VERSION.to_string(),
                 source_interpretation: "1".into(),

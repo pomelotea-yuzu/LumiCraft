@@ -47,6 +47,10 @@ pub enum ServiceError {
     Archive(ArchiveError),
     /// C10 按项补丁层拒绝。
     Patch(PatchError),
+    /// C13 单 LUT 算子与引用校验失败。
+    Lut(lumicraft_core::LutError),
+    /// C13 `.cube` 导入的格式／限额失败。
+    Cube(lumicraft_io::CubeError),
     /// 诊断注入点触发。
     Fault(&'static str),
 }
@@ -71,6 +75,8 @@ impl ServiceError {
             Self::Ledger(e) => e.stable_code().to_string(),
             Self::Archive(e) => e.stable_code().to_string(),
             Self::Patch(e) => e.stable_code().to_string(),
+            Self::Lut(e) => format!("service.lut.{e}"),
+            Self::Cube(e) => format!("service.cube.{e}"),
             Self::Fault(what) => format!("service.fault.{what}"),
         }
     }
@@ -123,6 +129,18 @@ impl From<PlanError> for ServiceError {
 impl From<ExecError> for ServiceError {
     fn from(value: ExecError) -> Self {
         Self::Exec(value)
+    }
+}
+
+impl From<lumicraft_core::LutError> for ServiceError {
+    fn from(value: lumicraft_core::LutError) -> Self {
+        Self::Lut(value)
+    }
+}
+
+impl From<lumicraft_io::CubeError> for ServiceError {
+    fn from(value: lumicraft_io::CubeError) -> Self {
+        Self::Cube(value)
     }
 }
 

@@ -14,6 +14,8 @@ mod br03_tests;
 pub mod budget;
 pub mod cache;
 mod compare_flow;
+#[doc(hidden)]
+pub mod composite_test;
 pub mod composition;
 pub mod error;
 pub mod export;
@@ -29,6 +31,8 @@ mod fix03_tests;
 mod fix05_tests;
 pub mod frame;
 pub mod gesture;
+pub mod lut;
+mod lut_trial;
 pub mod patch;
 pub mod preset;
 pub mod preview;
@@ -79,6 +83,7 @@ pub use save::{AbandonOutcome, AckOutcome, SaveState};
 use save::{SaveQueue, SaveWorker};
 use sync::ActiveSync;
 
+pub use archive::LutQuery;
 pub use archive::{
     IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, StoredRecord, VariantEntry,
     WorkspaceLock,
@@ -99,7 +104,12 @@ pub use gesture::{
     MAX_UNDO_HISTORY, RevisionRecord,
 };
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
-pub use patch::{AdjustmentPatch, ApplyOutcome, PATCH_FORMAT_VERSION, PatchError, PatchValue};
+pub use lut::LutImport;
+pub use lut_trial::LutTrialAck;
+pub use patch::{
+    AdjustmentPatch, ApplyOutcome, LutPatch, LutPatchSelection, PATCH_FORMAT_VERSION,
+    PATCH_FORMAT_VERSION_V2, PatchError, PatchValue,
+};
 pub use preset::PresetThumb;
 pub use preview::{
     Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame, PreviewTask,
@@ -301,6 +311,8 @@ pub struct EditorService {
     /// UI02 参考小图的在途 IPC 租约：前端明确归还才释放。
     preset_thumbs: Mutex<std::collections::HashMap<u64, BudgetLease>>,
     preset_thumb_seq: AtomicU64,
+    /// C13 本机 LUT 库：接入存档后建立，孤立诊断路径下为空。
+    lut: Mutex<Option<Arc<lut::LutLibrary>>>,
     /// BR02 测试／C13 接线：外部输入提供者。产品构建没有安装者。
     external: Mutex<Option<ExternalBinder>>,
     /// 分配探针：只在真正要分配样点缓冲时递增。
@@ -361,6 +373,7 @@ impl EditorService {
             trial_seq: AtomicU64::new(1),
             preset_thumbs: Mutex::new(std::collections::HashMap::new()),
             preset_thumb_seq: AtomicU64::new(1),
+            lut: Mutex::new(None),
             external: Mutex::new(None),
             external_allocations: Arc::new(AtomicU64::new(0)),
             compare: Mutex::new(None),
@@ -1054,6 +1067,58 @@ impl EditorService {
         Ok(patch::capture(ledger.confirmed(), &selected))
     }
 
+    /// 按显式 LUT 选择投影并冻结一个补丁；未选不写分支，选中非零引用时验资源。
+    ///
+    /// # Errors
+    ///
+    /// 归属不符、key 非法或所选资源不可用。
+    pub fn capture_patch_with_lut(
+        &self,
+        keys: &[String],
+        lut: crate::patch::LutPatchSelection,
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<AdjustmentPatch, ServiceError> {
+        let state = lock(&self.state)?;
+        if activation.is_some_and(|value| value != state.activation_id) {
+            return Err(ServiceError::Stale("activation"));
+        }
+        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        if edit_context.is_some_and(|value| value != ledger.edit_context()) {
+            return Err(ServiceError::Stale("edit_context"));
+        }
+        let selected = patch::select_keys(keys).unwrap_or_default();
+        let mut outcome = patch::capture(ledger.confirmed(), &selected);
+        let local_lut = patch::capture_lut(ledger.confirmed(), lut);
+        if local_lut.is_some() {
+            outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
+            outcome.local_lut = local_lut;
+        }
+        drop(state);
+        self.verify_patch_resources(&outcome)?;
+        Ok(outcome)
+    }
+
+    /// 命名保存确认编辑，显式带 LUT 选择；只存引用不复制表。
+    ///
+    /// # Errors
+    ///
+    /// 投影或资源校验失败、未接入存档、名称非法或重名。
+    pub fn save_preset_with_lut(
+        &self,
+        name: &str,
+        keys: &[String],
+        lut: crate::patch::LutPatchSelection,
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<PresetRecord, ServiceError> {
+        let patch = self.capture_patch_with_lut(keys, lut, activation, edit_context)?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive.create_preset(name, &patch)?)
+    }
+
     /// 命名保存当前确认编辑的所选参数。不写照片修订，也不进当前保存队列。
     ///
     /// # Errors
@@ -1299,9 +1364,20 @@ impl EditorService {
             // 挡不住用户把另存为指回原片（W06）。
             return Err(ServiceError::Fault("target_is_source"));
         }
-        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+        let local_lut = self.prepare_local_lut(&snapshot)?;
+        let plan = RenderPlan::compile_with_local_lut(
+            &snapshot,
+            RenderTarget::Full,
+            &[],
+            local_lut.as_ref(),
+        )?;
         let mut gate = lock(&self.export)?;
-        match gate.submit(spec, session.source.clone(), session.path.clone()) {
+        match gate.submit_with_lut(
+            spec,
+            session.source.clone(),
+            session.path.clone(),
+            local_lut,
+        ) {
             ExportStart::Accepted(mut task) => {
                 task.plan_id.clone_from(&plan.plan_id);
                 gate.bind_plan(task.id, plan.plan_id);
@@ -1344,16 +1420,18 @@ impl EditorService {
         inputs: &[Arc<BoundInput>],
         cancel: Option<&dyn Fn() -> bool>,
         analysis: Option<&lumicraft_core::AnalysisBinding>,
+        local_lut: Option<&lumicraft_core::VerifiedLut>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
         let plan = match analysis {
-            Some(binding) => RenderPlan::compile_with_analysis(
+            Some(binding) => RenderPlan::compile_with_analysis_and_local_lut(
                 snapshot,
                 target,
                 inputs,
                 binding.coverage.request(),
                 binding,
+                local_lut,
             )?,
-            None => RenderPlan::compile_with_inputs(snapshot, target, inputs)?,
+            None => RenderPlan::compile_with_local_lut(snapshot, target, inputs, local_lut)?,
         };
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
@@ -1496,7 +1574,14 @@ impl EditorService {
                 Arc::clone(&self.queue),
             ));
         }
-        *slot = Some(archive);
+        *slot = Some(Arc::clone(&archive));
+        drop(slot);
+        drop(writer);
+        *lock(&self.lut)? = Some(Arc::new(lut::LutLibrary::new(
+            data_dir,
+            archive,
+            Arc::clone(&self.budget),
+        )));
         Ok(())
     }
 
@@ -1752,6 +1837,8 @@ impl EditorService {
         if let Some(worker) = worker {
             worker.join();
         }
+        // LUT 库持有同一份 Archive 的 Arc；先释放它，工作区锁才能随最后一个持有者归还。
+        *lock(&self.lut)? = None;
         let archive = lock(&self.archive)?.take();
         if let Some(archive) = archive {
             // 仍有其它 Arc 引用（例如在途任务）时不强制关闭。
@@ -1821,6 +1908,8 @@ pub struct FrozenExport {
     pub snapshot: ImagingSnapshot,
     /// 票内已绑定的外部输入；执行时只读这里，不回读候选位置。
     pub inputs: Vec<Arc<BoundInput>>,
+    /// 票内已核验的 LUT 持有者；执行与重试不查本机索引。
+    pub local_lut: Option<lumicraft_core::VerifiedLut>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

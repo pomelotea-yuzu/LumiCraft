@@ -121,7 +121,15 @@ impl EditorService {
                 ledger.confirmed(),
                 ledger.revision(),
             );
-            let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+            // C13：带 LUT 槽的方案在接纳前也要核验并绑定资源，不能拿裸计划编译；
+            // 失联对象必须在打开／切换／另存的准备阶段就拒绝。
+            let local_lut = self.prepare_local_lut(&snapshot)?;
+            let plan = RenderPlan::compile_with_local_lut(
+                &snapshot,
+                RenderTarget::Full,
+                &[],
+                local_lut.as_ref(),
+            )?;
             // 冷解码结果留在工作缓存里，首帧直接复用；租约由 working_for 自行归还。
             self.working_for(&session.source, &session.verified()?, &plan)?;
         }

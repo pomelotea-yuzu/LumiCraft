@@ -11,6 +11,9 @@ pub struct PresetSaveReq {
     pub activation: Option<u64>,
     #[serde(default)]
     pub edit_context: Option<u64>,
+    /// C13：显式 LUT 选择；缺省为未选，保持旧 C10 行为。
+    #[serde(default)]
+    pub lut: lumicraft_service::LutPatchSelection,
 }
 
 /// C10：试用控制命令；`intent` 由前端在发请求前分配，服务按水位拒绝迟到请求。
@@ -105,7 +108,13 @@ pub fn prod_preset_save(
     state.ensure_archive();
     let record = state
         .service
-        .save_preset(&req.name, &req.keys, req.activation, req.edit_context)
+        .save_preset_with_lut(
+            &req.name,
+            &req.keys,
+            req.lut,
+            req.activation,
+            req.edit_context,
+        )
         .map_err(|e| state.fail(e))?;
     Ok(json!({
         "id": record.id,

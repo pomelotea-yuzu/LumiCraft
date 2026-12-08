@@ -626,6 +626,7 @@ pub fn snapshot_for(
         curves: lumicraft_core::Curves::default(),
         color_mix: lumicraft_core::ColorMix::default(),
         external_refs: Vec::new(),
+        local_lut: None,
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
@@ -655,6 +656,11 @@ pub fn snapshot_with_document(
     snapshot.framing = document.framing;
     snapshot.curves = document.curves.clone();
     snapshot.color_mix = document.color_mix;
+    // C13：本地 LUT 槽随确认文档一起进快照；资源本体由服务按引用另行绑定。
+    snapshot.local_lut.clone_from(&document.local_lut);
+    // 存档引擎标签只随实际待写文档派生，零强度有槽也算新版本；成像／显影身份
+    // 不消费这个标签，LUT 步骤另行追加算子身份。
+    snapshot.versions = snapshot.versions.for_document(document);
     snapshot
 }
 

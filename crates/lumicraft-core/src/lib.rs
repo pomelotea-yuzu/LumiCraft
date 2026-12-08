@@ -18,6 +18,7 @@ pub mod external;
 pub mod geometry;
 pub mod grid;
 pub mod local;
+pub mod lut;
 pub mod mix;
 pub mod neighborhood;
 pub mod op;
@@ -42,9 +43,9 @@ pub use document::{
     BandAdjust, C06_DOCUMENT_SCHEMA_VERSION, C06Document, CURVE_TICKS, ColorMix, CropRect,
     CurveChannel, CurvePoint, Curves, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument,
     FINE_ANGLE_LIMIT_TENTHS, Framing, GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand,
-    LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LegacyDocument, LinearGradient,
-    MAX_QUARTER_TURNS, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, ToneCurve,
-    local_exposure_spec, migrate_gradient,
+    LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument,
+    LinearGradient, MAX_QUARTER_TURNS, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope,
+    PreviousDocument, ToneCurve, local_exposure_spec, migrate_gradient,
 };
 pub use exec::{
     Composition, ExecError, execute, execute_composed, execute_full_band,
@@ -66,6 +67,11 @@ pub use local::{
     BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS, MAX_LOCAL_POINTS,
     MAX_LOCAL_REGIONS, MAX_LOCAL_STROKES, MAX_STROKE_POINTS, MIN_BRUSH_RADIUS, RegionGeometry,
     RegionId, compose_strokes, linear_weight, radial_weight, validate_regions,
+};
+pub use lut::{
+    LOCAL_LUT_CANONICAL_TAG, LOCAL_LUT_CANONICAL_VERSION, LOCAL_LUT_INTERPRETATION,
+    LOCAL_LUT_MAX_STRENGTH, LOCAL_LUT_OPERATOR_VERSION, LOCAL_LUT_SHA256_LEN, LocalLutBinding,
+    LocalLutRef, LutError, VerifiedLut,
 };
 pub use mix::ColorMixOps;
 pub use neighborhood::{NeighborhoodOps, SourceStages, source_stage_scratch_bytes};
@@ -92,6 +98,12 @@ pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 ///
 /// C08 起为 0.5.0：文档 schema 4、修补点与两条全图画质轴。
 pub const ENGINE_VERSION: &str = "0.5.0";
+
+/// C13 写出的存档引擎版本（文档 schema 5，带本地 LUT 槽）。
+///
+/// 只作**存档标签**：成像与显影身份仍按 [`ENGINE_VERSION`] 的基础语义计算，
+/// LUT 步骤另行追加自己的算子版本、解释、规范内容与强度。
+pub const LUT_ENGINE_VERSION: &str = "0.6.0";
 
 /// C07 写出的引擎版本（文档 schema 3，多选区局部调整）。
 pub const PREVIOUS_ENGINE_VERSION: &str = "0.4.0";

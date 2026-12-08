@@ -67,6 +67,7 @@ import {
   outcomeSummary,
 } from "./c10_ui.js";
 import { createExportController } from "./export_controller.js";
+import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
 import {
   clampOutputRegion,
@@ -338,6 +339,21 @@ const styleController = createStyleController({
   refreshPanel: () => refreshPanel(),
 });
 
+const lutPanel = createLutPanel({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  status: (text) => status(text),
+  clearError: () => clearError(),
+  fail: (message) => fail(message),
+  applyRevision: (out) => {
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+  },
+  requestPreview: () => requestPreview(),
+  refreshStatus: () => refreshStatus(),
+});
+
 function fail(message) {
   errorEl.textContent = String(message);
 }
@@ -580,6 +596,7 @@ async function invalidateContext() {
   if (!state.sourceId) return;
   // UI02：上下文推进前先按原身份取消试用；无 token 也发更高意图的取消。
   await styleController.notifyTrialInvalidated();
+  lutPanel.resetTrial();
   state.localDrag = null;
   state.pendingPointer = null;
   await cancelGesture().catch(() => {});
@@ -2614,6 +2631,7 @@ async function adoptOpenInfo(info, path) {
     // 切图前按旧激活取消试用并退出全览，不把旧图视口／代次带到新图。
     if (styleController.isOpen) await styleController.closeStyleBrowser({ silent: true });
     styleController.clearTrialUi();
+    lutPanel.resetTrial();
     state.sourceId = info.sourceId;
     state.workspaceExportId = info.workspaceId || info.workspace?.workspaceId || "";
     state.currentPhotoId = info.currentPhotoId || info.workspace?.currentPhotoId || "";
@@ -3402,6 +3420,8 @@ document.getElementById("variant-choose-right").addEventListener("click", () => 
 });
 window.addEventListener("resize", () => { refreshCompareFrames().catch(() => {}); });
 
+lutPanel.bind();
+lutPanel.refresh().catch(() => {});
 styleController.bindTrialButtons();
 
 styleController.bindPanelButtons();

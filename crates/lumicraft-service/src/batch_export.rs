@@ -112,6 +112,8 @@ pub struct ExportTicket {
     pub snapshot: ImagingSnapshot,
     /// 已绑定输入：接纳后不再回读候选位置，随票共享租约。
     pub inputs: Vec<Arc<BoundInput>>,
+    /// 接纳时冻结的 LUT 持有者；派工与重试只认票内绑定。
+    pub local_lut: Option<lumicraft_core::VerifiedLut>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -481,8 +483,20 @@ impl EditorService {
             if metadata > MAX_TICKET_METADATA_BYTES {
                 return Err(ServiceError::Budget("batch_metadata"));
             }
+            let local_lut = match self.prepare_local_lut(&snapshot) {
+                Ok(lut) => lut,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let target = req.size.render_target();
-            let plan = match RenderPlan::compile_with_inputs(&snapshot, target, &inputs) {
+            let plan = match RenderPlan::compile_with_local_lut(
+                &snapshot,
+                target,
+                &inputs,
+                local_lut.as_ref(),
+            ) {
                 Ok(plan) => plan,
                 Err(error) => {
                     tickets.push(failed_ticket(entry, req, file_name, error.to_string()));
@@ -503,6 +517,7 @@ impl EditorService {
                 revision_token,
                 snapshot,
                 inputs,
+                local_lut,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -816,8 +831,20 @@ impl EditorService {
             if metadata > MAX_TICKET_METADATA_BYTES {
                 return Err(ServiceError::Budget("batch_metadata"));
             }
+            let local_lut = match self.prepare_local_lut(&snapshot) {
+                Ok(lut) => lut,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let target = req.size.render_target();
-            let plan = match RenderPlan::compile_with_inputs(&snapshot, target, &inputs) {
+            let plan = match RenderPlan::compile_with_local_lut(
+                &snapshot,
+                target,
+                &inputs,
+                local_lut.as_ref(),
+            ) {
                 Ok(plan) => plan,
                 Err(error) => {
                     tickets.push(failed_ticket(entry, req, file_name, error.to_string()));
@@ -834,6 +861,7 @@ impl EditorService {
                 revision_token: prepared.revision_token,
                 snapshot,
                 inputs,
+                local_lut,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -1328,8 +1356,14 @@ impl EditorService {
         // C30 D5：改变原回执或派工前，用重取的等价绑定重建同身份计划并核对。
         // 内容不等价 ⇒ 计划身份改变 ⇒ 保留原回执与可重试资格，不发布替代成片。
         let retry_target = original.0.size.render_target();
-        let retry_plan =
-            RenderPlan::compile_with_inputs(&original.0.snapshot, retry_target, &inputs)?;
+        // 终态票不持有租约：按原快照引用重新准备，再用原计划身份核验等价输入。
+        let retry_lut = self.prepare_local_lut(&original.0.snapshot)?;
+        let retry_plan = RenderPlan::compile_with_local_lut(
+            &original.0.snapshot,
+            retry_target,
+            &inputs,
+            retry_lut.as_ref(),
+        )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
@@ -1375,6 +1409,7 @@ impl EditorService {
             revision_token: constraint.revision_token,
             snapshot: constraint.snapshot,
             inputs,
+            local_lut: retry_lut,
             format: constraint.format,
             size: constraint.size,
             plan_id: constraint.plan_id,
@@ -1483,6 +1518,7 @@ impl EditorService {
             &crate::FrozenExport {
                 snapshot: ticket.snapshot.clone(),
                 inputs: ticket.inputs.clone(),
+                local_lut: ticket.local_lut.clone(),
                 source: ticket.source.clone(),
                 path: ticket.path.clone(),
                 plan_id: ticket.plan_id.clone(),
@@ -1548,6 +1584,7 @@ fn failed_ticket(
         revision_token: None,
         snapshot: crate::placeholder_export_snapshot(),
         inputs: Vec::new(),
+        local_lut: None,
         format: req.format,
         size: req.size,
         plan_id: String::new(),
@@ -1591,6 +1628,38 @@ fn resolve_scope(
     let order: Vec<&str> = group.entries.iter().map(|e| e.photo_id.as_str()).collect();
     ids.sort_by_key(|id| order.iter().position(|x| *x == id).unwrap_or(usize::MAX));
     Ok(ids)
+}
+
+impl EditorService {
+    /// 仅测试取证：读回在办批次的冻结票 LUT 引用与计划身份。
+    #[doc(hidden)]
+    pub fn export_ticket_frozen_for_test(
+        &self,
+        photo_id: &str,
+    ) -> Option<(Option<lumicraft_core::LocalLutRef>, String)> {
+        lock(&self.batch)
+            .ok()?
+            .as_ref()?
+            .tickets
+            .iter()
+            .find(|ticket| ticket.photo_id == photo_id)
+            .map(|ticket| (ticket.snapshot.local_lut.clone(), ticket.plan_id.clone()))
+    }
+
+    /// 仅测试取证：读回终态票的冻结 LUT 引用与计划身份。
+    #[doc(hidden)]
+    pub fn retired_ticket_frozen_for_test(
+        &self,
+        photo_id: &str,
+    ) -> Option<(Option<lumicraft_core::LocalLutRef>, String)> {
+        lock(&self.retired_batch)
+            .ok()?
+            .as_ref()?
+            .tickets
+            .iter()
+            .find(|ticket| ticket.photo_id == photo_id)
+            .map(|ticket| (ticket.snapshot.local_lut.clone(), ticket.plan_id.clone()))
+    }
 }
 
 #[cfg(test)]

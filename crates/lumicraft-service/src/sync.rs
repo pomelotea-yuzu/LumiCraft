@@ -34,6 +34,9 @@ pub struct SyncRequest {
     /// 展示过的逐项目标方案与原预期修订；准备阶段不得刷新这里的值。
     #[serde(default)]
     pub target_variants: Vec<SyncTargetChoice>,
+    /// C13：显式 LUT 选择。未选不写分支，只有选中非零引用才验资源。
+    #[serde(default)]
+    pub lut: crate::patch::LutPatchSelection,
 }
 
 /// 确认清单中的一项。没有存档时用 `expected_revision: None` 表示"未建档"。
@@ -171,7 +174,9 @@ impl EditorService {
         if self.sync_busy() {
             return Err(ServiceError::Busy("sync.batch"));
         }
-        if req.target_ids.is_empty() || req.keys.is_empty() {
+        if req.target_ids.is_empty()
+            || (req.keys.is_empty() && req.lut == crate::patch::LutPatchSelection::Unselected)
+        {
             return Err(ServiceError::Fault("sync.empty"));
         }
         let state = lock(&self.state)?;
@@ -207,8 +212,16 @@ impl EditorService {
             .binding
             .clone()
             .ok_or(ServiceError::Fault("archive.detached"))?;
-        let patch = patch::capture(ledger.confirmed(), &patch::select_keys(&req.keys)?);
+        let selected = patch::select_keys(&req.keys).unwrap_or_default();
+        let mut patch = patch::capture(ledger.confirmed(), &selected);
+        let local_lut = patch::capture_lut(ledger.confirmed(), req.lut);
+        if local_lut.is_some() {
+            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
+            patch.local_lut = local_lut;
+        }
         drop(state);
+        // 选中非零引用时先验资源；失败不占用任何目标，也不部分应用。
+        self.verify_patch_resources(&patch)?;
 
         if !self.archive_attached() {
             return Err(ServiceError::Fault("archive.detached"));
@@ -444,6 +457,13 @@ impl EditorService {
                 }
             }
         };
+        // C13 D3：先结构校验，再按每个目标核对显式选中的非零 LUT；失联只跳过本目标，
+        // 不部分覆盖同一目标的其它字段，也不影响其它目标。
+        if self.verify_patch_resources(&job.patch).is_err() {
+            return Ok(SyncPrepareOutcome::Skipped {
+                reason: "sync.lut_unavailable",
+            });
+        }
         let outcome = patch::apply(&document, &job.patch, kind, extent)?;
         if !outcome.changed {
             return Ok(SyncPrepareOutcome::Unchanged);

@@ -70,6 +70,17 @@ pub fn patch_fingerprint(patch: &AdjustmentPatch) -> String {
         }
     };
     feed(&patch.format_version.to_le_bytes());
+    // LUT 分支参与指纹：区分操作、内容、解释与强度；不读取表本体。
+    match &patch.local_lut {
+        None => feed(b"lut:none"),
+        Some(crate::patch::LutPatch::Reset) => feed(b"lut:reset"),
+        Some(crate::patch::LutPatch::Set(reference)) => {
+            feed(b"lut:set:");
+            feed(reference.content_sha256.as_bytes());
+            feed(reference.interpretation.as_bytes());
+            feed(&reference.strength_percent.to_le_bytes());
+        }
+    }
     for (key, value) in &patch.entries {
         feed(key.as_bytes());
         match value {
@@ -155,6 +166,7 @@ pub fn render_reference_thumbnail(
         curves: outcome.document.curves,
         color_mix: outcome.document.color_mix,
         external_refs: Vec::new(),
+        local_lut: None,
         versions: ImageVersions {
             engine: ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
@@ -255,6 +267,7 @@ mod tests {
         let mut patch = AdjustmentPatch {
             format_version: patch::PATCH_FORMAT_VERSION,
             entries: std::collections::BTreeMap::new(),
+            local_lut: None,
         };
         let first = patch_fingerprint(&patch);
         patch.entries.insert(

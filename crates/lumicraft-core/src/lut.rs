@@ -1,0 +1,582 @@
+//! C13 · 单段 3D LUT 步骤：规范立方表、已验证绑定与像素算子。
+//!
+//! 算子只做一件事：在曲线之后、颜色混合之前，把工作线性 RGB 编码成归一化 sRGB 码值，
+//! 在码值域做三线性查表，解码回线性域后按强度混合。表本身由 I/O 层从候选文件解码成
+//! 规范 `f32`，core 不打开文件、不认路径、不认扩展名。
+//!
+//! 数值边界：输入 RGB 先验有限；有限但越出 `[0,1]³` 的整组 RGB 旁路，保留工作高光；
+//! 查表、解码与混合各自校验有限性，失败向上返回，绝不产出"看起来正常"的帧。
+
+use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::color::{srgb_decode, srgb_encode};
+use crate::composite::LutCube;
+use crate::external::InputLease;
+
+/// 规范二进制的格式标签；与原文本、标题、路径和原字节摘要无关。
+pub const LOCAL_LUT_CANONICAL_TAG: &str = "lumicraft.lut.cube.v1";
+/// 规范二进制的布局版本；布局变化即换标签内容摘要。
+pub const LOCAL_LUT_CANONICAL_VERSION: u32 = 1;
+/// 唯一的成像解释：归一化 SDR sRGB 的单段 3D 表。
+pub const LOCAL_LUT_INTERPRETATION: &str = "style.lut.srgb.v1";
+/// 算子语义版本；采样、编解码或混合语义变化时递增。
+pub const LOCAL_LUT_OPERATOR_VERSION: u32 = 1;
+/// 强度上限（百分比整数）。
+pub const LOCAL_LUT_MAX_STRENGTH: u8 = 100;
+/// 规范内容摘要的十六进制长度（SHA-256）。
+pub const LOCAL_LUT_SHA256_LEN: usize = 64;
+
+/// 单 LUT 步骤的失败分类。稳定码不含用户数值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LutError {
+    /// 强度越出 `1..=100`（零强度不编步骤）。
+    InvalidStrength,
+    /// 解释标识不是本构建支持的那一个。
+    UnsupportedInterpretation,
+    /// 内容摘要格式非法（不是 64 位小写十六进制）。
+    InvalidDigest,
+    /// 文档引用与附件的规范内容或解释不一致。
+    ReferenceMismatch,
+    /// 文档引用了非零强度却没有交来附件。
+    MissingBinding,
+    /// 输入 RGB 含非有限值。
+    NonFiniteInput,
+    /// 查表结果非有限。
+    NonFiniteLookup,
+    /// 解码结果非有限（有限码值也可能在幂运算里溢出）。
+    NonFiniteDecode,
+    /// 混合结果非有限。
+    NonFiniteBlend,
+    /// 规范二进制头不合法。
+    InvalidCanonicalHeader,
+    /// 规范二进制的维长越界。
+    InvalidCanonicalSize,
+    /// 规范二进制的样点长度与维长不符。
+    InvalidCanonicalLength,
+    /// 规范二进制含非有限样点。
+    NonFiniteSample,
+}
+
+impl fmt::Display for LutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let code = match self {
+            Self::InvalidStrength => "lut.invalid_strength",
+            Self::UnsupportedInterpretation => "lut.unsupported_interpretation",
+            Self::InvalidDigest => "lut.invalid_digest",
+            Self::ReferenceMismatch => "lut.reference_mismatch",
+            Self::MissingBinding => "lut.missing_binding",
+            Self::NonFiniteInput => "lut.non_finite_input",
+            Self::NonFiniteLookup => "lut.non_finite_lookup",
+            Self::NonFiniteDecode => "lut.non_finite_decode",
+            Self::NonFiniteBlend => "lut.non_finite_blend",
+            Self::InvalidCanonicalHeader => "lut.invalid_canonical_header",
+            Self::InvalidCanonicalSize => "lut.invalid_canonical_size",
+            Self::InvalidCanonicalLength => "lut.invalid_canonical_length",
+            Self::NonFiniteSample => "lut.non_finite_sample",
+        };
+        write!(f, "{code}")
+    }
+}
+
+impl std::error::Error for LutError {}
+
+/// 编辑文档里的本地 LUT 槽：只有引用、解释与强度，没有名称、路径、像素或租约。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalLutRef {
+    /// 规范二进制内容的 SHA-256（小写十六进制）。
+    pub content_sha256: String,
+    /// 成像解释标识。
+    pub interpretation: String,
+    /// 混合强度，百分比整数 `0..=100`。
+    pub strength_percent: u8,
+}
+
+impl LocalLutRef {
+    /// 构造并校验一个槽。
+    ///
+    /// # Errors
+    ///
+    /// 摘要格式非法、解释不受支持或强度越界。
+    pub fn new(
+        content_sha256: impl Into<String>,
+        interpretation: impl Into<String>,
+        strength_percent: u8,
+    ) -> Result<Self, LutError> {
+        let reference = Self {
+            content_sha256: content_sha256.into(),
+            interpretation: interpretation.into(),
+            strength_percent,
+        };
+        reference.validate()?;
+        Ok(reference)
+    }
+
+    /// 校验摘要格式、解释与强度范围。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`LutError`]。
+    pub fn validate(&self) -> Result<(), LutError> {
+        if !is_sha256_hex(&self.content_sha256) {
+            return Err(LutError::InvalidDigest);
+        }
+        if self.interpretation != LOCAL_LUT_INTERPRETATION {
+            return Err(LutError::UnsupportedInterpretation);
+        }
+        if self.strength_percent > LOCAL_LUT_MAX_STRENGTH {
+            return Err(LutError::InvalidStrength);
+        }
+        Ok(())
+    }
+
+    /// 是否需要绑定资源并编成算子步骤（零强度保留选择但不编步骤）。
+    #[must_use]
+    pub const fn is_effective(&self) -> bool {
+        self.strength_percent > 0
+    }
+
+    /// 文档内容身份的规范文本。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        vec![
+            "local_lut".to_string(),
+            "content".to_string(),
+            self.content_sha256.clone(),
+            "interpretation".to_string(),
+            self.interpretation.clone(),
+            "strength".to_string(),
+            self.strength_percent.to_string(),
+        ]
+    }
+}
+
+fn is_sha256_hex(text: &str) -> bool {
+    text.len() == LOCAL_LUT_SHA256_LEN
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(Debug)]
+struct VerifiedLutInner {
+    cube: Arc<LutCube>,
+    content_sha256: String,
+    interpretation: String,
+    lease: Option<Arc<InputLease>>,
+}
+
+/// 一份已核验的表：规范立方表、预计算摘要与租约由同一个持有者共享。
+///
+/// 准备、计划与票据只克隆这个持有者；准备者离场不会让执行独占的表提前退租，
+/// 最后一个持有者退出才归还额度。
+#[derive(Debug, Clone)]
+pub struct VerifiedLut {
+    inner: Arc<VerifiedLutInner>,
+}
+
+impl VerifiedLut {
+    /// 封装一份已核验的表。摘要与解释由 I/O／服务按规范字节流算出后交进来。
+    ///
+    /// # Errors
+    ///
+    /// 摘要格式非法或解释不受支持。
+    pub fn new(
+        cube: Arc<LutCube>,
+        content_sha256: impl Into<String>,
+        interpretation: impl Into<String>,
+        lease: Option<Arc<InputLease>>,
+    ) -> Result<Self, LutError> {
+        let content_sha256 = content_sha256.into();
+        let interpretation = interpretation.into();
+        if !is_sha256_hex(&content_sha256) {
+            return Err(LutError::InvalidDigest);
+        }
+        if interpretation != LOCAL_LUT_INTERPRETATION {
+            return Err(LutError::UnsupportedInterpretation);
+        }
+        Ok(Self {
+            inner: Arc::new(VerifiedLutInner {
+                cube,
+                content_sha256,
+                interpretation,
+                lease,
+            }),
+        })
+    }
+
+    /// 规范立方表。
+    #[must_use]
+    pub fn cube(&self) -> &Arc<LutCube> {
+        &self.inner.cube
+    }
+
+    /// 规范内容摘要。
+    #[must_use]
+    pub fn content_sha256(&self) -> &str {
+        &self.inner.content_sha256
+    }
+
+    /// 成像解释标识。
+    #[must_use]
+    pub fn interpretation(&self) -> &str {
+        &self.inner.interpretation
+    }
+
+    /// 当前持有者是否仍带着租约（准备者离场后票内持有者仍应持有）。
+    #[must_use]
+    pub fn holds_lease(&self) -> bool {
+        self.inner.lease.is_some()
+    }
+
+    /// 与文档引用比对：规范内容与解释必须逐字段相等。
+    ///
+    /// # Errors
+    ///
+    /// [`LutError::ReferenceMismatch`]。
+    pub fn matches(&self, reference: &LocalLutRef) -> Result<(), LutError> {
+        if self.content_sha256() != reference.content_sha256
+            || self.interpretation() != reference.interpretation
+        {
+            return Err(LutError::ReferenceMismatch);
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for VerifiedLut {
+    fn eq(&self, other: &Self) -> bool {
+        // 摘要覆盖规范内容，解释覆盖成像语义：两者相等即同一份绑定。
+        self.content_sha256() == other.content_sha256()
+            && self.interpretation() == other.interpretation()
+    }
+}
+
+/// 一次已核对的单 LUT 步骤：表 + 强度。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalLutBinding {
+    lut: VerifiedLut,
+    strength_percent: u8,
+}
+
+impl LocalLutBinding {
+    /// 构造步骤绑定。零强度不编步骤，因此这里直接拒绝。
+    ///
+    /// # Errors
+    ///
+    /// [`LutError::InvalidStrength`]。
+    pub fn new(lut: VerifiedLut, strength_percent: u8) -> Result<Self, LutError> {
+        if strength_percent == 0 || strength_percent > LOCAL_LUT_MAX_STRENGTH {
+            return Err(LutError::InvalidStrength);
+        }
+        Ok(Self {
+            lut,
+            strength_percent,
+        })
+    }
+
+    /// 已核验的表持有者。
+    #[must_use]
+    pub const fn lut(&self) -> &VerifiedLut {
+        &self.lut
+    }
+
+    /// 混合强度（百分比整数）。
+    #[must_use]
+    pub const fn strength_percent(&self) -> u8 {
+        self.strength_percent
+    }
+
+    /// 进入成像／计划身份的规范文本：算子版本、解释、规范内容与强度。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        vec![
+            "local_lut".to_string(),
+            "operator".to_string(),
+            LOCAL_LUT_OPERATOR_VERSION.to_string(),
+            "interpretation".to_string(),
+            self.lut.interpretation().to_string(),
+            "content".to_string(),
+            self.lut.content_sha256().to_string(),
+            "strength".to_string(),
+            self.strength_percent.to_string(),
+        ]
+    }
+
+    /// 在共享接缝上施加单 LUT：编码 → 三线性查表 → 解码 → 线性域混合。
+    ///
+    /// alpha 不变；输出不做钳位，可表示的扩展表输出原样保留。
+    ///
+    /// # Errors
+    ///
+    /// 输入、查表、解码或混合出现非有限值时返回对应分类。
+    pub fn apply(&self, rgb: &mut [f32; 3]) -> Result<(), LutError> {
+        if rgb.iter().any(|value| !value.is_finite()) {
+            return Err(LutError::NonFiniteInput);
+        }
+        // 只有有限 RGB 越出 [0,1]³ 才整组旁路：工作高光不能被这一步剪掉。
+        if rgb.iter().any(|value| !(0.0..=1.0).contains(value)) {
+            return Ok(());
+        }
+        let mix = f32::from(self.strength_percent) / 100.0;
+        let mut encoded = [0.0f32; 3];
+        for (slot, value) in encoded.iter_mut().zip(rgb.iter()) {
+            // 编码值钳在 [0,1]：域内输入经幂运算可能溢出 1e-7，采样器会把越界当旁路。
+            *slot = encode_pinned(*value).clamp(0.0, 1.0);
+        }
+        let looked = self.lut.cube().sample(encoded);
+        if looked.iter().any(|value| !value.is_finite()) {
+            return Err(LutError::NonFiniteLookup);
+        }
+        let mut out = [0.0f32; 3];
+        for (slot, (source, code)) in out.iter_mut().zip(rgb.iter().zip(looked.iter())) {
+            let decoded = decode_pinned(*code);
+            if !decoded.is_finite() {
+                return Err(LutError::NonFiniteDecode);
+            }
+            let mixed = *source * (1.0 - mix) + decoded * mix;
+            if !mixed.is_finite() {
+                return Err(LutError::NonFiniteBlend);
+            }
+            *slot = mixed;
+        }
+        *rgb = out;
+        Ok(())
+    }
+}
+
+/// 线性 → sRGB 码值，端点 0／1 固定到精确值。
+#[allow(
+    clippy::float_cmp,
+    reason = "端点必须逐位固定：1.055−0.055 在 f32 里不是精确的 1"
+)]
+fn encode_pinned(linear: f32) -> f32 {
+    if linear == 0.0 {
+        0.0
+    } else if linear == 1.0 {
+        1.0
+    } else {
+        srgb_encode(linear)
+    }
+}
+
+/// sRGB 码值 → 线性，端点 0／1 固定到精确值；扩展码值照常解码（可能溢出，由调用方判有限）。
+#[allow(
+    clippy::float_cmp,
+    reason = "端点必须逐位固定：1.055−0.055 在 f32 里不是精确的 1"
+)]
+fn decode_pinned(code: f32) -> f32 {
+    if code == 0.0 {
+        0.0
+    } else if code == 1.0 {
+        1.0
+    } else {
+        srgb_decode(code)
+    }
+}
+
+impl LutCube {
+    /// 规范二进制头：格式标签 + 布局版本 + 单轴维长（全部小端）。
+    #[must_use]
+    pub fn canonical_header(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(LOCAL_LUT_CANONICAL_TAG.len() + 8);
+        out.extend_from_slice(LOCAL_LUT_CANONICAL_TAG.as_bytes());
+        out.extend_from_slice(&LOCAL_LUT_CANONICAL_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.size.to_le_bytes());
+        out
+    }
+
+    /// 规范样点字节流：固定 R/G/B 轴序的 `f32 LE`，全表按位。
+    pub fn canonical_sample_chunks(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
+        self.samples
+            .iter()
+            .map(|value| value.to_bits().to_le_bytes())
+    }
+
+    /// 把规范二进制流式写给 `sink`（摘要与落盘共用同一趟，不物化整块副本）。
+    pub fn write_canonical(&self, sink: &mut dyn FnMut(&[u8])) {
+        sink(&self.canonical_header());
+        for chunk in self.canonical_sample_chunks() {
+            sink(&chunk);
+        }
+    }
+
+    /// 规范二进制总长度（字节）。
+    #[must_use]
+    pub fn canonical_len(&self) -> usize {
+        LOCAL_LUT_CANONICAL_TAG.len() + 8 + self.samples.len() * 4
+    }
+
+    /// 从规范二进制还原立方表；标签、版本、维长、长度与有限性逐项校验。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`LutError`]。
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, LutError> {
+        let header_len = LOCAL_LUT_CANONICAL_TAG.len() + 8;
+        if bytes.len() < header_len
+            || &bytes[..LOCAL_LUT_CANONICAL_TAG.len()] != LOCAL_LUT_CANONICAL_TAG.as_bytes()
+        {
+            return Err(LutError::InvalidCanonicalHeader);
+        }
+        let version_at = LOCAL_LUT_CANONICAL_TAG.len();
+        let version = u32::from_le_bytes([
+            bytes[version_at],
+            bytes[version_at + 1],
+            bytes[version_at + 2],
+            bytes[version_at + 3],
+        ]);
+        let size_at = version_at + 4;
+        let size = u32::from_le_bytes([
+            bytes[size_at],
+            bytes[size_at + 1],
+            bytes[size_at + 2],
+            bytes[size_at + 3],
+        ]);
+        if version != LOCAL_LUT_CANONICAL_VERSION {
+            return Err(LutError::InvalidCanonicalHeader);
+        }
+        let body = &bytes[header_len..];
+        if !body.len().is_multiple_of(4) {
+            return Err(LutError::InvalidCanonicalLength);
+        }
+        let mut samples = Vec::with_capacity(body.len() / 4);
+        for chunk in body.as_chunks::<4>().0 {
+            let value = f32::from_bits(u32::from_le_bytes(*chunk));
+            if !value.is_finite() {
+                return Err(LutError::NonFiniteSample);
+            }
+            samples.push(value);
+        }
+        let cube = Self::new(size, Arc::from(samples)).map_err(|error| match error {
+            crate::composite::CompositeError::InvalidLutSize => LutError::InvalidCanonicalSize,
+            crate::composite::CompositeError::LutLengthMismatch => LutError::InvalidCanonicalLength,
+            _ => LutError::NonFiniteSample,
+        })?;
+        Ok(cube)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{
+        LOCAL_LUT_INTERPRETATION, LOCAL_LUT_SHA256_LEN, LocalLutBinding, LocalLutRef, LutError,
+        VerifiedLut,
+    };
+    use crate::composite::LutCube;
+    use std::sync::Arc;
+
+    fn identity_cube(size: u32) -> Arc<LutCube> {
+        let mut samples = Vec::new();
+        let last = f32::from(u16::try_from(size - 1).unwrap());
+        for b in 0..size {
+            for g in 0..size {
+                for r in 0..size {
+                    samples.push(f32::from(u16::try_from(r).unwrap()) / last);
+                    samples.push(f32::from(u16::try_from(g).unwrap()) / last);
+                    samples.push(f32::from(u16::try_from(b).unwrap()) / last);
+                }
+            }
+        }
+        Arc::new(LutCube::new(size, Arc::from(samples)).unwrap())
+    }
+
+    fn digest() -> String {
+        "a".repeat(LOCAL_LUT_SHA256_LEN)
+    }
+
+    fn binding(strength: u8) -> LocalLutBinding {
+        let lut =
+            VerifiedLut::new(identity_cube(3), digest(), LOCAL_LUT_INTERPRETATION, None).unwrap();
+        LocalLutBinding::new(lut, strength).unwrap()
+    }
+
+    #[test]
+    fn reference_validation_rejects_bad_digest_interpretation_and_strength() {
+        assert!(LocalLutRef::new(digest(), LOCAL_LUT_INTERPRETATION, 0).is_ok());
+        assert_eq!(
+            LocalLutRef::new("A".repeat(64), LOCAL_LUT_INTERPRETATION, 10),
+            Err(LutError::InvalidDigest)
+        );
+        assert_eq!(
+            LocalLutRef::new(digest(), "style.lut.log.v1", 10),
+            Err(LutError::UnsupportedInterpretation)
+        );
+        assert_eq!(
+            LocalLutRef::new(digest(), LOCAL_LUT_INTERPRETATION, 101),
+            Err(LutError::InvalidStrength)
+        );
+    }
+
+    #[test]
+    fn zero_strength_keeps_selection_but_never_becomes_a_step() {
+        let reference = LocalLutRef::new(digest(), LOCAL_LUT_INTERPRETATION, 0).unwrap();
+        assert!(!reference.is_effective());
+        let lut =
+            VerifiedLut::new(identity_cube(2), digest(), LOCAL_LUT_INTERPRETATION, None).unwrap();
+        assert_eq!(LocalLutBinding::new(lut, 0), Err(LutError::InvalidStrength));
+    }
+
+    #[test]
+    fn identity_table_at_full_strength_keeps_in_domain_pixels() {
+        let step = binding(100);
+        let mut rgb = [0.18f32, 0.5, 0.9];
+        step.apply(&mut rgb).unwrap();
+        for (got, want) in rgb.iter().zip([0.18f32, 0.5, 0.9].iter()) {
+            assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn out_of_domain_rgb_is_bypassed_as_a_whole() {
+        let step = binding(100);
+        let mut rgb = [1.4f32, 0.5, 0.9];
+        step.apply(&mut rgb).unwrap();
+        assert_eq!(rgb, [1.4, 0.5, 0.9]);
+    }
+
+    #[test]
+    fn non_finite_input_is_an_error_not_a_bypass() {
+        let step = binding(100);
+        let mut rgb = [f32::NAN, 0.5, 0.9];
+        assert_eq!(step.apply(&mut rgb), Err(LutError::NonFiniteInput));
+    }
+
+    #[test]
+    fn finite_code_that_overflows_on_decode_fails() {
+        let mut samples = Vec::new();
+        for _ in 0..8 {
+            samples.extend_from_slice(&[1.0e20f32, 0.0, 0.0]);
+        }
+        let cube = Arc::new(LutCube::new(2, Arc::from(samples)).unwrap());
+        let lut = VerifiedLut::new(cube, digest(), LOCAL_LUT_INTERPRETATION, None).unwrap();
+        let step = LocalLutBinding::new(lut, 100).unwrap();
+        let mut rgb = [1.0f32, 1.0, 1.0];
+        assert_eq!(step.apply(&mut rgb), Err(LutError::NonFiniteDecode));
+    }
+
+    #[test]
+    fn canonical_bytes_round_trip_and_reject_bad_headers() {
+        let cube = identity_cube(3);
+        let mut bytes = Vec::new();
+        cube.write_canonical(&mut |chunk| bytes.extend_from_slice(chunk));
+        assert_eq!(bytes.len(), cube.canonical_len());
+        let back = LutCube::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(back, *cube);
+        assert_eq!(
+            LutCube::from_canonical_bytes(&bytes[..bytes.len() - 4]),
+            Err(LutError::InvalidCanonicalLength)
+        );
+        let mut broken = bytes.clone();
+        broken[0] = b'x';
+        assert_eq!(
+            LutCube::from_canonical_bytes(&broken),
+            Err(LutError::InvalidCanonicalHeader)
+        );
+    }
+}

@@ -72,6 +72,8 @@ pub enum EditPatch {
     ColorBand { band: HueBand, adjust: BandAdjust },
     /// 整组颜色混合一次替换；[`ColorMix::default()`] 即"重置整组"。
     ColorMix(ColorMix),
+    /// C13：一个方案的本地 LUT 槽整体替换；`None` 表示移除。
+    LocalLut(Option<lumicraft_core::LocalLutRef>),
 }
 
 /// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
@@ -110,6 +112,22 @@ pub enum CommitOutcome {
         revision: u64,
         document: EditDocument,
     },
+}
+
+impl CommitOutcome {
+    /// 本次确认后的修订号。
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        match self {
+            Self::Committed { revision, .. } | Self::Unchanged { revision, .. } => *revision,
+        }
+    }
+
+    /// 是否真的产生了内容变化。
+    #[must_use]
+    pub const fn changed(&self) -> bool {
+        matches!(self, Self::Committed { changed: true, .. })
+    }
 }
 
 /// 账本层的拒绝原因。
@@ -987,6 +1005,13 @@ fn apply_patch(
         EditPatch::ColorMix(mix) => {
             mix.validate().map_err(LedgerError::Document)?;
             next.color_mix = *mix;
+        }
+        EditPatch::LocalLut(slot) => {
+            if let Some(slot) = slot {
+                slot.validate()
+                    .map_err(|error| LedgerError::Document(DocumentError::LocalLut(error)))?;
+            }
+            next = next.with_local_lut(slot.clone());
         }
     }
     Ok(next)

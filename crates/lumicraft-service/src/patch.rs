@@ -13,8 +13,12 @@ use std::collections::BTreeMap;
 use lumicraft_core::{C05_KEYS, DocumentError, EditDocument, ParamValue, SourceKind, spec_for_str};
 use serde::{Deserialize, Serialize};
 
-/// 补丁信封版本。冻结 C05 十四项 key 与值语义；语义变化必须换号。
+/// 补丁信封版本。v1 冻结 C05 十四项；v2 加入有类型的本地 LUT 项。
 pub const PATCH_FORMAT_VERSION: u32 = 1;
+/// C13 按项补丁版本：与 JSON `format_version` 标签一致。
+pub const PATCH_FORMAT_VERSION_V2: u32 = 2;
+/// 本地 LUT 原子补丁项的保留键；不走 C05 标量白名单。
+pub const LUT_PATCH_KEY: &str = "style.local_lut";
 
 /// 单项的两种意图。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,12 +30,60 @@ pub enum PatchValue {
     UseDefault,
 }
 
+/// 同步／预设的 LUT 选择：与「未选保留」严格区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LutPatchSelection {
+    /// 未选：不写分支，保留目标原槽（包括失联的合法槽）。
+    #[default]
+    Unselected,
+    /// 显式选择源的确认 LUT；源无 LUT 时编码为 [`LutPatch::Reset`]。
+    FromSource,
+    /// 显式移除目标槽。
+    Reset,
+}
+
+/// 一个原子 LUT 补丁项：只存引用与强度，不复制表、路径或名称。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LutPatch {
+    /// 设置确切引用与强度；零强度保留引用但不生效。
+    Set(lumicraft_core::LocalLutRef),
+    /// 明确移除目标槽。
+    Reset,
+}
+
 /// 已冻结的参数补丁。条目按 key 排序，不含路径、身份、目标或修订。
+/// v2 增加独立的 `local_lut` 分支；未选时该分支为 `None`，旧 v1 信封照读。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdjustmentPatch {
     pub format_version: u32,
     pub entries: BTreeMap<String, PatchValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_lut: Option<LutPatch>,
+}
+
+impl AdjustmentPatch {
+    /// v1 信封构造器：没有 LUT 分支。
+    #[must_use]
+    pub fn v1(entries: BTreeMap<String, PatchValue>) -> Self {
+        Self {
+            format_version: PATCH_FORMAT_VERSION,
+            entries,
+            local_lut: None,
+        }
+    }
+
+    /// v2 信封构造器：至少有一个显式分支。
+    #[must_use]
+    pub fn v2(entries: BTreeMap<String, PatchValue>, local_lut: Option<LutPatch>) -> Self {
+        Self {
+            format_version: PATCH_FORMAT_VERSION_V2,
+            entries,
+            local_lut,
+        }
+    }
 }
 
 /// 应用结果。`changed` 用归一化后的内容身份判定，不用 UI 步长或修订号。
@@ -121,9 +173,22 @@ pub fn capture(confirmed: &EditDocument, keys: &[&str]) -> AdjustmentPatch {
             .map_or(PatchValue::UseDefault, PatchValue::Set);
         entries.insert((*key).to_string(), value);
     }
-    AdjustmentPatch {
-        format_version: PATCH_FORMAT_VERSION,
-        entries,
+    AdjustmentPatch::v1(entries)
+}
+
+/// 按显式选择投影 LUT 分支：`Unselected` 不写；`FromSource` 取确认槽，源没有则
+/// 编码为 `Reset`；`Reset` 明确移除。零强度也保留引用，不在这里改强度。
+#[must_use]
+pub fn capture_lut(confirmed: &EditDocument, selection: LutPatchSelection) -> Option<LutPatch> {
+    match selection {
+        LutPatchSelection::Unselected => None,
+        LutPatchSelection::FromSource => Some(
+            confirmed
+                .local_lut
+                .clone()
+                .map_or(LutPatch::Reset, LutPatch::Set),
+        ),
+        LutPatchSelection::Reset => Some(LutPatch::Reset),
     }
 }
 
@@ -135,10 +200,17 @@ pub fn capture(confirmed: &EditDocument, keys: &[&str]) -> AdjustmentPatch {
 ///
 /// 版本不支持、空集合、表外 key、非法值。
 pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
-    if patch.format_version != PATCH_FORMAT_VERSION {
+    if patch.format_version != PATCH_FORMAT_VERSION
+        && patch.format_version != PATCH_FORMAT_VERSION_V2
+    {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
     }
-    if patch.entries.is_empty() {
+    if (patch.format_version == PATCH_FORMAT_VERSION && patch.local_lut.is_some())
+        || (patch.format_version == PATCH_FORMAT_VERSION_V2 && patch.local_lut.is_none())
+    {
+        return Err(PatchError::UnsupportedVersion(patch.format_version));
+    }
+    if patch.entries.is_empty() && patch.local_lut.is_none() {
         return Err(PatchError::EmptySelection);
     }
     for (key, value) in &patch.entries {
@@ -174,6 +246,17 @@ pub fn apply(
     validate(patch)?;
     let before = target.clone().normalized(extent);
     let mut after = target.clone();
+    if let Some(lut) = &patch.local_lut {
+        match lut {
+            LutPatch::Set(reference) => {
+                reference.validate().map_err(|_| PatchError::InvalidValue {
+                    key: LUT_PATCH_KEY.to_string(),
+                })?;
+                after = after.with_local_lut(Some(reference.clone()));
+            }
+            LutPatch::Reset => after = after.with_local_lut(None),
+        }
+    }
     for (key, value) in &patch.entries {
         let spec = spec_for_str(key).ok_or(PatchError::UnknownKey)?;
         let raw = match value {
@@ -295,6 +378,7 @@ mod tests {
         let patch = AdjustmentPatch {
             format_version: PATCH_FORMAT_VERSION,
             entries: [key_value("tone.contrast", 0.0)].into(),
+            local_lut: None,
         };
         let target = doc(&[("tone.contrast", 0.0)]);
         let outcome = apply(&target, &patch, SourceKind::Ordinary, (100, 100)).unwrap();
@@ -309,18 +393,22 @@ mod tests {
             AdjustmentPatch {
                 format_version: 2,
                 entries: [key_value("tone.contrast", 0.5)].into(),
+                local_lut: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
                 entries: BTreeMap::new(),
+                local_lut: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
                 entries: [key_value("detail.sharpen", 0.5)].into(),
+                local_lut: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
                 entries: [key_value("tone.contrast", 9.0)].into(),
+                local_lut: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -329,6 +417,7 @@ mod tests {
                     PatchValue::Set(ParamValue::I32(1)),
                 )]
                 .into(),
+                local_lut: None,
             },
         ];
         for case in cases {
@@ -351,6 +440,7 @@ mod tests {
                 ("color.vibrance".to_string(), PatchValue::UseDefault),
             ]
             .into(),
+            local_lut: None,
         };
         let text = to_json(&patch).unwrap();
         let back = from_json(&text).unwrap();

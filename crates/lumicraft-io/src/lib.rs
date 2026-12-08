@@ -12,6 +12,7 @@ pub mod error;
 pub mod heif;
 pub mod icc;
 pub mod input;
+pub mod lut;
 pub mod output;
 pub mod probe;
 pub mod publish;
@@ -40,6 +41,10 @@ pub use heic_apple::{AppleHeicReader, HeicDecodeOutput, HeicProbeInfo};
 pub use heif::{HeicInfo, HeicVerdict};
 pub use icc::RgbProfile;
 pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
+pub use lut::{
+    CUBE_MAX_FILE_BYTES, CUBE_MAX_LINE_BYTES, CubeError, CubeHeader, CubeLimits, CubeReader,
+    cube_sample_bytes, cube_sample_count,
+};
 pub use output::{
     AlphaHandling, JPEG_QUALITY, PNG_STREAM_BYTES, PNG_ZLIB_LEVEL, PngRowWriter, Srgb8,
     encode_alpha, encode_jpeg, encode_jpeg_rgb, encode_png, jpeg_settings, png_settings, to_srgb8,

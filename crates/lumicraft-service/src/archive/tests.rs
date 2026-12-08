@@ -196,6 +196,7 @@ fn test_patch() -> crate::patch::AdjustmentPatch {
             crate::patch::PatchValue::Set(ParamValue::F32(0.4)),
         )]
         .into(),
+        local_lut: None,
     }
 }
 
@@ -602,6 +603,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
         },
 
         repair_spots: Vec::new(),
+        local_lut: None,
     };
     let key = doc.content_key();
     a.save(&bind, 1, &doc, &versions()).unwrap();

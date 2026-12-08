@@ -234,6 +234,7 @@ fn snapshot(params: &[(&str, f64)]) -> ImagingSnapshot {
         curves: lumicraft_core::Curves::default(),
         color_mix: lumicraft_core::ColorMix::default(),
         external_refs: Vec::new(),
+        local_lut: None,
         versions: ImageVersions {
             engine: "0.2.0".into(),
             source_interpretation: "1".into(),

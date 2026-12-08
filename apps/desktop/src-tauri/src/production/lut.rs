@@ -1,0 +1,231 @@
+//! C13 · 本地 LUT 的桌面命令：只做参数传递与错误呈现，成像与归属全在服务层。
+
+use std::path::PathBuf;
+
+use lumicraft_core::LocalLutRef;
+use lumicraft_service::LutQuery;
+use serde::Deserialize;
+use serde_json::json;
+use tauri::State;
+
+use super::ProdState;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutImportReq {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutListReq {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutRebindReq {
+    pub asset_id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutTrialReq {
+    pub intent: u64,
+    pub candidate: u64,
+    pub token: u64,
+    pub digest: String,
+    pub interpretation: String,
+    pub strength: u8,
+    pub activation: Option<u64>,
+    pub edit_context: Option<u64>,
+    pub base_revision: Option<u64>,
+    /// 末次强度更新在途时沿同一 token 继续；新试用为 false。
+    #[serde(default)]
+    pub continue_trial: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutApplyReq {
+    pub intent: u64,
+    pub token: u64,
+    pub candidate: u64,
+    pub activation: Option<u64>,
+    pub edit_context: Option<u64>,
+    pub base_revision: Option<u64>,
+}
+
+fn error(state: &ProdState, e: lumicraft_service::ServiceError) -> String {
+    state.fail(e)
+}
+
+/// 从用户选择的单个文件导入到应用私有对象根；来源路径不入库。
+#[tauri::command]
+pub fn prod_lut_import(
+    state: State<'_, ProdState>,
+    req: LutImportReq,
+) -> Result<serde_json::Value, String> {
+    let library = state
+        .service
+        .lut_library()
+        .ok_or_else(|| state.fail(lumicraft_service::ServiceError::Fault("lut.unavailable")))?;
+    let imported = library
+        .import(&PathBuf::from(&req.path), &req.name)
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({
+        "assetId": imported.asset.asset_id,
+        "name": imported.asset.name,
+        "digest": imported.asset.content_sha256,
+        "shortDigest": imported.short_digest,
+        "interpretation": imported.asset.interpretation,
+        "sizeBytes": imported.asset.size_bytes,
+    }))
+}
+
+/// 按名称分页浏览索引；只查元数据，不解析表。
+#[tauri::command]
+pub fn prod_lut_list(
+    state: State<'_, ProdState>,
+    req: LutListReq,
+) -> Result<serde_json::Value, String> {
+    let library = state
+        .service
+        .lut_library()
+        .ok_or_else(|| state.fail(lumicraft_service::ServiceError::Fault("lut.unavailable")))?;
+    let entries = library
+        .list(&LutQuery {
+            name_contains: req.query,
+            offset: req.offset,
+        })
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({ "entries": entries.iter().map(|entry| json!({
+        "assetId": entry.asset_id,
+        "name": entry.name,
+        "shortDigest": entry.short_digest,
+        "sizeBytes": entry.size_bytes,
+        "available": entry.available,
+    })).collect::<Vec<_>>() }))
+}
+
+/// 失联条目的显式等价重绑；不推进修订，也不改成像身份。
+#[tauri::command]
+pub fn prod_lut_rebind(
+    state: State<'_, ProdState>,
+    req: LutRebindReq,
+) -> Result<serde_json::Value, String> {
+    let library = state
+        .service
+        .lut_library()
+        .ok_or_else(|| state.fail(lumicraft_service::ServiceError::Fault("lut.unavailable")))?;
+    let rebound = library
+        .rebind(&req.asset_id, &PathBuf::from(&req.path))
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({
+        "assetId": rebound.asset.asset_id,
+        "digest": rebound.asset.content_sha256,
+        "shortDigest": rebound.short_digest,
+        "available": true,
+    }))
+}
+
+fn lut_ack_json(ack: &lumicraft_service::LutTrialAck) -> serde_json::Value {
+    json!({
+        "token": ack.token,
+        "intent": ack.intent,
+        "candidate": ack.candidate,
+        "activationId": ack.activation_id,
+        "editContext": ack.edit_context,
+        "baseRevision": ack.base_revision,
+        "renderGeneration": ack.render_generation,
+    })
+}
+
+/// 开始／更新／取消 LUT 试用。取消或移除用零强度槽显式表达，不读坏表。
+#[tauri::command]
+pub fn prod_lut_trial(
+    state: State<'_, ProdState>,
+    req: LutTrialReq,
+) -> Result<serde_json::Value, String> {
+    let reference = LocalLutRef::new(req.digest, req.interpretation, req.strength)
+        .map_err(|e| state.fail(lumicraft_service::ServiceError::Lut(e)))?;
+    let ack = state
+        .service
+        .lut_trial_begin(
+            req.intent,
+            req.candidate,
+            req.token,
+            &reference,
+            req.activation,
+            req.edit_context,
+            req.base_revision,
+            req.continue_trial,
+        )
+        .map_err(|e| error(&state, e))?;
+    Ok(lut_ack_json(&ack))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LutRemoveReq {
+    pub intent: u64,
+    pub activation: Option<u64>,
+    pub edit_context: Option<u64>,
+    pub base_revision: Option<u64>,
+}
+
+/// 取消试用：候选作废，确认值不变。
+#[tauri::command]
+pub fn prod_lut_trial_cancel(
+    state: State<'_, ProdState>,
+    req: LutRemoveReq,
+) -> Result<serde_json::Value, String> {
+    let ack = state
+        .service
+        .lut_trial_cancel(req.intent, req.activation, req.edit_context)
+        .map_err(|e| error(&state, e))?;
+    Ok(lut_ack_json(&ack))
+}
+
+/// 明确移除：用空补丁走账本确认，撤销可恢复；不需要资源存在。
+#[tauri::command]
+pub fn prod_lut_remove(
+    state: State<'_, ProdState>,
+    req: LutRemoveReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .remove_local_lut(
+            req.intent,
+            req.activation,
+            req.edit_context,
+            req.base_revision,
+        )
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({ "revision": outcome.revision(), "changed": outcome.changed() }))
+}
+
+/// 明确应用 LUT 试用；旧候选与迟到回执不能确认。
+#[tauri::command]
+pub fn prod_lut_apply(
+    state: State<'_, ProdState>,
+    req: LutApplyReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .lut_trial_apply(
+            req.intent,
+            req.token,
+            req.candidate,
+            req.activation,
+            req.edit_context,
+            req.base_revision,
+        )
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({ "revision": outcome.revision(), "changed": outcome.changed() }))
+}
