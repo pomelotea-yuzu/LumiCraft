@@ -305,18 +305,27 @@ impl EditorService {
             if identity.revision_token != revision_token {
                 return Err(ServiceError::Stale("revision_token"));
             }
+            let source = state.session.as_ref().ok_or(ServiceError::NoSession)?;
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            // C30 D5：确认值是唯一事实来源。在同一把锁内从刚核对的账本确认文档派生快照，
+            // 不用另行发布的 `committed` 镜像，也不回读实时值补齐。镜像与账本不一致时
+            // 明确拒绝，避免 R+1 凭据配上仍为 R 的镜像过门。
             if ledger.revision() != revision {
                 return Err(ServiceError::Stale("revision"));
             }
-            let snapshot = state.committed.clone().ok_or(ServiceError::NotCommitted)?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &source.source,
+                ledger.confirmed(),
+                ledger.revision(),
+            );
+            let mirror = state.committed.as_ref().ok_or(ServiceError::NotCommitted)?;
+            if mirror != &snapshot {
+                return Err(ServiceError::Stale("export_mirror"));
+            }
             if spec.snapshot != snapshot {
                 return Err(ServiceError::Stale("export_snapshot"));
             }
-            (
-                super::Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?),
-                snapshot,
-            )
+            (super::Arc::clone(source), snapshot)
         };
         if same_file(&spec.target, &session.path) {
             return Err(ServiceError::Fault("target_is_source"));

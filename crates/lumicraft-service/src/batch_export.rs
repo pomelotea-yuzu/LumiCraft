@@ -1325,6 +1325,14 @@ impl EditorService {
             self.budget.config().max_source_bytes,
         )?;
         let inputs = self.prepare_external(&original.0.snapshot.external_refs)?;
+        // C30 D5：改变原回执或派工前，用重取的等价绑定重建同身份计划并核对。
+        // 内容不等价 ⇒ 计划身份改变 ⇒ 保留原回执与可重试资格，不发布替代成片。
+        let retry_target = original.0.size.render_target();
+        let retry_plan =
+            RenderPlan::compile_with_inputs(&original.0.snapshot, retry_target, &inputs)?;
+        if retry_plan.plan_id != original.0.plan_id {
+            return Err(ServiceError::Stale("plan"));
+        }
         if let Some(dir) = target_dir
             && !dir.is_dir()
         {

@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use crate::analysis::{AnalysisBinding, AnalysisError, AnalysisRequestKey, extend_canonical};
+use crate::composite::{CompositeBinding, CompositeError, extend_composite_canonical};
 use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand};
 use crate::external::{
     BoundInput, ExternalError, ExternalRef, InputSlot, SUPPORTED_INTERPRETATIONS, SampleTable,
@@ -264,6 +265,9 @@ pub enum PlanStep {
     LocalAdjustments,
     /// 四条点曲线（C06）。在质感之后、颜色混合与局部增益之前。
     Curves,
+    /// 类型化复合步骤（C30）：曲线后、混色前消费立方表／辅助图／覆盖度。
+    /// 只在显式复合绑定编译时出现；无绑定时旧路径完全不变。
+    Composite,
     /// 八色域颜色混合（C06）。与曲线同一处，曲线在前。
     ColorMix,
     /// 外部样点表：曲线之后、颜色混合之前，只消费票内已绑定的规范内容。
@@ -298,6 +302,7 @@ impl PlanStep {
             Self::Sharpen { .. } => "working.sharpen",
             Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
+            Self::Composite => "working.composite",
             Self::ColorMix => "working.color_mix",
             Self::ExternalSample { .. } => "working.external_sample",
             Self::Framing => "compose.framing",
@@ -307,6 +312,107 @@ impl PlanStep {
         }
     }
 }
+
+/// 算子的输入足迹类别（C30 D4）。未知足迹不得当作逐点处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FootprintKind {
+    /// 逐像素，无邻域依赖。
+    PerPixel,
+    /// 有限邻域：按源块足迹取样。
+    FiniteNeighborhood,
+    /// 坐标回投：按目标像素中心反查源点。
+    Reprojection,
+    /// 全局依赖，不能安全裁小。
+    Global,
+    /// 外部绑定结果，仅消费票内已核对内容。
+    External,
+    /// 源解释／显影阶段，在 I/O 侧完成。
+    Source,
+}
+
+/// 一个注册算子的类型化契约：编译器与执行点都按它取值，不另建诊断表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepContract {
+    /// 阶段名（与既有诊断一致）。
+    pub stage: &'static str,
+    /// 算子语义版本，随实现变化递增。
+    pub version: u32,
+    /// 输入／输出域（工作线性 sRGB 非预乘 f32 RGBA）。
+    pub domain: &'static str,
+    /// 源分支：普通图、RAW 或两者皆可。
+    pub source_branch: &'static str,
+    /// 依赖角色；无依赖为 `none`。
+    pub dependency: &'static str,
+    /// 输入足迹类别。
+    pub footprint: FootprintKind,
+    /// 是否使用执行侧临时量／scratch。
+    pub uses_temp: bool,
+    /// 取消边界：源块之间可中止则 `block`，否则 `atomic`。
+    pub cancel_boundary: &'static str,
+}
+
+impl PlanStep {
+    /// 本步骤的注册契约。阶段名沿用 `stage()`，保证诊断与执行同源。
+    #[must_use]
+    pub const fn contract(self) -> StepContract {
+        let domain = "working.linear.rgba.f32";
+        let (dependency, footprint, uses_temp, cancel) = match self {
+            Self::NormalizeInput => ("none", FootprintKind::Source, false, "atomic"),
+            Self::DevelopRaw { .. } => ("none", FootprintKind::Source, true, "atomic"),
+            Self::WorkingLinearGain { .. }
+            | Self::OrdinaryWhiteBalance { .. }
+            | Self::LightAdjustments(_)
+            | Self::ContrastAdjustment(_)
+            | Self::VibranceAdjustment(_)
+            | Self::SaturationAdjustment(_) => ("none", FootprintKind::PerPixel, false, "block"),
+            Self::RepairSpots => ("none", FootprintKind::FiniteNeighborhood, true, "block"),
+            Self::Denoise { .. }
+            | Self::Dehaze { .. }
+            | Self::Clarity { .. }
+            | Self::Texture { .. }
+            | Self::Sharpen { .. } => ("none", FootprintKind::FiniteNeighborhood, true, "block"),
+            Self::LocalAdjustments => ("none", FootprintKind::PerPixel, false, "block"),
+            Self::Curves => ("none", FootprintKind::PerPixel, false, "block"),
+            Self::Composite => (
+                "composite.lut+aux+coverage",
+                FootprintKind::PerPixel,
+                false,
+                "block",
+            ),
+            Self::ColorMix => ("none", FootprintKind::PerPixel, false, "block"),
+            Self::ExternalSample { .. } => (
+                "external.sample_table",
+                FootprintKind::External,
+                false,
+                "block",
+            ),
+            Self::Framing => ("none", FootprintKind::Reprojection, true, "block"),
+            Self::Crop => ("none", FootprintKind::PerPixel, false, "atomic"),
+            #[cfg(test)]
+            Self::SyntheticProbe { .. } => ("none", FootprintKind::PerPixel, false, "block"),
+        };
+        let source_branch = match self {
+            Self::NormalizeInput
+            | Self::WorkingLinearGain { .. }
+            | Self::OrdinaryWhiteBalance { .. } => "ordinary",
+            Self::DevelopRaw { .. } => "raw",
+            _ => "both",
+        };
+        StepContract {
+            stage: self.stage(),
+            version: 1,
+            domain,
+            source_branch,
+            dependency,
+            footprint,
+            uses_temp,
+            cancel_boundary: cancel,
+        }
+    }
+}
+
+/// 注册算子语义版本；任一算子实现语义变化都要递增。
+pub const OP_CONTRACT_VERSION: u32 = 1;
 
 /// 编译失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +428,8 @@ pub enum PlanError {
     InvalidVersionCombination,
     /// BR03：分析结果与其声明的输入／规格不匹配。
     Analysis(AnalysisError),
+    /// C30：复合资源／分析绑定的形状、内容或请求键不匹配。
+    Composite(CompositeError),
 }
 
 impl core::fmt::Display for PlanError {
@@ -335,6 +443,7 @@ impl core::fmt::Display for PlanError {
             Self::UnknownParameter(k) => write!(f, "param.unknown_key ({k})"),
             Self::InvalidVersionCombination => write!(f, "plan.invalid_version_combination"),
             Self::Analysis(error) => write!(f, "analysis.{error}"),
+            Self::Composite(error) => write!(f, "composite.{error}"),
         }
     }
 }
@@ -803,16 +912,23 @@ pub fn ordinary_white_balance_gains(temperature: f32, tint: f32) -> [f32; 3] {
     ]
 }
 
-/// 编译期成像配置：阶段顺序、激活与带值输入的唯一来源。
+/// 目标无关的成像配方（C30 D1）。
+///
+/// 一次解释经核验的快照与绑定，得到不可变的有序带值步骤、源解释、语义版本、构图、
+/// 已校验的资源／分析依赖和成像身份。它不含任何目标几何：同一配方可以被编译成
+/// 适窗、100% 裁片、Full 成片等多个执行计划，而 `imaging_id` 始终相同。
 ///
 /// 这里的每个字段都只从快照解释一次。执行侧（点算子、源块、色彩、局部、构图）以及
 /// 步骤诊断、成片几何、PNG 色型判断和 scratch 记账都读这一份，不回头重读快照。
-/// 目标只决定取样、区域、块／带和临时量，不重建阶段表。
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ImagingConfig {
+pub struct ImageRecipe {
     pub(crate) steps: Vec<PlanStep>,
     pub(crate) develop: DevelopInputs,
     pub(crate) develop_key: String,
+    /// 成像身份的规范输入，目标无关。执行计划据此派生 `plan_id`，无需重读快照。
+    canonical: Vec<String>,
+    /// 由 `canonical` 得到的成像身份；跨目标恒定。
+    imaging_id: String,
     white_balance: Option<[f32; 3]>,
     light: Option<LightAdjustments>,
     contrast: Option<ContrastAdjustment>,
@@ -829,17 +945,24 @@ pub(crate) struct ImagingConfig {
     repair_spots: Vec<crate::repair::RepairSpot>,
     /// BR03：仅在显式窄编译入口装配；正式入口恒为 `None`。
     analysis: Option<AnalysisBinding>,
+    /// C30：显式复合绑定，仅在窄编译入口装配；无绑定时旧路径不变。
+    composite: Option<CompositeBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }
 
-impl ImagingConfig {
+impl ImageRecipe {
     /// 一次解释快照：既有 getter 的口径逐项收拢到这里，数值核不变。
     ///
     /// # Errors
     ///
     /// 有引用却无绑定、引用与绑定不一致、槽位重复或解释不受支持。
-    fn of(snapshot: &ImagingSnapshot, inputs: &[Arc<BoundInput>]) -> Result<Self, PlanError> {
+    fn of(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        analysis: Option<&AnalysisBinding>,
+        composite: Option<(&CompositeBinding, &AnalysisRequestKey)>,
+    ) -> Result<Self, PlanError> {
         let references = &snapshot.external_refs;
         if references.len() > 1 {
             return Err(PlanError::External(ExternalError::SlotLimit));
@@ -872,7 +995,30 @@ impl ImagingConfig {
                 reference.interpretation,
             ));
         }
-        let steps = snapshot.steps();
+        // 复合绑定在曲线后、混色前插入唯一一个类型化步骤；校验请求键与内容自洽。
+        let composite_binding = match composite {
+            Some((binding, expected)) => {
+                let develop_key = snapshot.develop_key();
+                binding
+                    .validate(expected, snapshot.source.as_hex(), &develop_key)
+                    .map_err(PlanError::Composite)?;
+                Some(binding.clone())
+            }
+            None => None,
+        };
+        let mut steps = snapshot.steps();
+        if composite_binding.is_some() {
+            if let Some(curves_at) = steps.iter().position(|s| matches!(s, PlanStep::Curves)) {
+                steps.insert(curves_at + 1, PlanStep::Composite);
+            } else {
+                // 曲线中性时仍要有确定的复合位置：混色之前。
+                let at = steps
+                    .iter()
+                    .position(|s| matches!(s, PlanStep::ColorMix))
+                    .unwrap_or(steps.len());
+                steps.insert(at, PlanStep::Composite);
+            }
+        }
         // 白平衡增益与步骤里的带值偏移同源：从编译出的步骤取，不再执行期回读快照。
         let white_balance = steps.iter().find_map(|step| match step {
             PlanStep::OrdinaryWhiteBalance {
@@ -884,10 +1030,21 @@ impl ImagingConfig {
             )),
             _ => None,
         });
+        // 成像身份的规范输入在这里一次性固定；分析与复合绑定同时纳入内容与映射。
+        let mut canonical = snapshot.canonical();
+        if let Some(binding) = analysis {
+            extend_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = composite_binding.as_ref() {
+            extend_composite_canonical(&mut canonical, binding);
+        }
+        let imaging_id = digest(&canonical);
         Ok(Self {
             steps,
             develop: snapshot.develop_inputs(),
             develop_key: snapshot.develop_key(),
+            canonical,
+            imaging_id,
             white_balance,
             light: snapshot.light_adjustments(),
             contrast: snapshot.contrast_adjustment(),
@@ -901,7 +1058,8 @@ impl ImagingConfig {
             crop: snapshot.crop,
             local_regions: snapshot.local_regions.clone(),
             repair_spots: snapshot.repair_spots.clone(),
-            analysis: None,
+            analysis: analysis.cloned(),
+            composite: composite_binding,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -964,29 +1122,178 @@ impl ImagingConfig {
         self.analysis.as_ref()
     }
 
+    /// C30：显式复合绑定；无绑定时恒为 `None`。
+    pub(crate) const fn composite(&self) -> Option<&CompositeBinding> {
+        self.composite.as_ref()
+    }
+
     #[cfg(test)]
     pub(crate) const fn probe(&self) -> Option<f32> {
         self.probe
     }
+
+    /// 成像身份：跨目标恒定，等于编译它的快照（含已绑定依赖）的身份。
+    #[must_use]
+    pub fn imaging_id(&self) -> &str {
+        &self.imaging_id
+    }
+
+    /// 有序的带值步骤表，目标无关。
+    #[must_use]
+    pub fn steps(&self) -> &[PlanStep] {
+        &self.steps
+    }
+
+    /// 显式编译一份目标无关配方：校验快照参数与外部／分析绑定。
+    ///
+    /// 正式入口先编配方，再用同一配方编各目标的执行计划；不再由各入口重复解释快照。
+    ///
+    /// # Errors
+    ///
+    /// 参数与源不自洽、外部引用缺绑定／不一致，或分析结果与期望键不符。
+    pub fn compile(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, None)
+    }
+
+    /// 带已确认分析绑定的配方编译。期望键由服务侧从确切修订独立推导，附件不能自证。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile`]，外加分析请求键或内容不匹配。
+    pub fn compile_with_analysis(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        if expected.source_hex != snapshot.source.as_hex()
+            || expected.develop_key != snapshot.develop_key()
+            || binding.coverage.request() != expected
+        {
+            return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
+        }
+        Self::of(snapshot, inputs, Some(binding), None)
+    }
+
+    /// 带显式复合绑定的配方编译：覆盖度请求键由服务侧独立推导，附件不能自证。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile`]，外加复合资源／分析绑定的形状、内容与请求键不符。
+    pub fn compile_with_composite(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        binding: &CompositeBinding,
+        expected: &AnalysisRequestKey,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, Some((binding, expected)))
+    }
+
+    /// 同时带分析与复合绑定的窄编译入口（复合夹具可叠加确认蒙版）。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_analysis`]，外加复合绑定校验。
+    pub fn compile_with_analysis_and_composite(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        analysis_expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+        composite: &CompositeBinding,
+        composite_expected: &AnalysisRequestKey,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        if analysis_expected.source_hex != snapshot.source.as_hex()
+            || analysis_expected.develop_key != snapshot.develop_key()
+            || binding.coverage.request() != analysis_expected
+        {
+            return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
+        }
+        Self::of(
+            snapshot,
+            inputs,
+            Some(binding),
+            Some((composite, composite_expected)),
+        )
+    }
 }
 
-/// 一份可执行的计划：成像侧身份 + 目标。
+/// 核心内部沿用旧名：执行侧与邻域计算按目标无关配方取值。
+pub(crate) type ImagingConfig = ImageRecipe;
+
+/// 冻结的目标描述（C30 D2）：接纳时固定原始目标、核验过的源尺寸与策略；
+/// 执行时按同一描述落实几何／取样／行带／临时量，不按最终尺寸重命名身份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetDescription {
+    /// 原始目标标签与参数（不放大的两个 Fit、Fit 与 Full 各自独立）。
+    pub target: RenderTarget,
+    /// 接纳时核验过的有效源尺寸。
+    pub verified_source: Extent,
+    /// 执行策略：默认 CPU 路径；精度与后端不属于成像配方。
+    pub strategy: ExecutionStrategy,
+}
+
+/// 目标执行策略。C30 只固定默认路径；条件后端与缓冲复用由 C31/C23 决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionStrategy {
+    /// 默认 CPU：共享成像配方，按目标落实采样、足迹与行带。
+    CpuDefault,
+}
+
+/// 目标尺寸与冻结值不符，或工作图还没落实。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveError {
+    /// 计划目标与冻结的目标描述不一致。
+    TargetMismatch,
+    /// 解码后的工作图尺寸与冻结的核验尺寸不一致。
+    SourceExtentMismatch { expected: Extent, actual: Extent },
+}
+
+impl core::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TargetMismatch => write!(f, "plan.target_mismatch"),
+            Self::SourceExtentMismatch { expected, actual } => write!(
+                f,
+                "plan.source_extent_mismatch (expected {}x{}, got {}x{})",
+                expected.width, expected.height, actual.width, actual.height
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// 一份可执行的计划：目标无关配方 + 冻结的目标描述。
+///
+/// 只描述"这一次算哪一片、怎样交付"：原始目标标签／参数、核验后的源尺寸与落实后的
+/// 采样／足迹／行带／临时量。成像解释不在这里重做，只从 `recipe` 读取。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderPlan {
-    pub snapshot: ImagingSnapshot,
+    /// 与目标无关的一次解释结果；执行与诊断的唯一来源。
+    recipe: ImageRecipe,
+    /// 冻结的目标描述（原始标签／参数）。
     pub target: RenderTarget,
-    /// 成像侧步骤（同序、可对照）。
-    pub steps: Vec<PlanStep>,
-    /// 跨目标恒定。
-    pub imaging_id: String,
-    /// 目标相关。
+    /// 目标相关身份：规范成像输入 + 原始目标。
     pub plan_id: String,
-    /// 目标无关的一次解释结果；执行与诊断的唯一来源。
-    config: ImagingConfig,
+    // 以下三项是配方派生值的只读镜像，保留公开字段以兼容既有调用与诊断。
+    // 它们与 `recipe` 同源，任何写入都只发生在 `from_recipe`。
+    /// 跨目标恒定的成像身份（= `recipe.imaging_id()`）。
+    pub imaging_id: String,
+    /// 成像侧步骤镜像（同序、可对照）。
+    pub steps: Vec<PlanStep>,
+    /// 编译输入快照镜像。
+    pub snapshot: ImagingSnapshot,
 }
 
 impl RenderPlan {
-    /// 编译计划。
+    /// 编译计划：先编目标无关配方，再由同一配方编出这张目标的执行计划。
     ///
     /// 走一遍 [`crate::ExposurePlan`]：曝光该落在哪一层由 3.5 那**唯一**的分流点决定，
     /// 本模块不再自己判源类型，免得出现两套规则。
@@ -1008,27 +1315,8 @@ impl RenderPlan {
         target: RenderTarget,
         inputs: &[Arc<BoundInput>],
     ) -> Result<Self, PlanError> {
-        target.validate().map_err(PlanError::Target)?;
-        snapshot.validate_params()?;
-        let config = ImagingConfig::of(snapshot, inputs)?;
-        // 与 3.5 共用规则：非零 EV 必须恰好有一个步骤负责它
-        let ev = snapshot.param_ev();
-        if ev != 0.0 && !config.steps.iter().any(|s| s.touches_exposure()) {
-            return Err(PlanError::ParameterNotApplicable("exposure.ev".to_string()));
-        }
-        let imaging_id = snapshot.imaging_id();
-        let mut parts = snapshot.canonical();
-        parts.push("target".to_string());
-        parts.push(canonical_target(&target));
-        let plan_id = digest(&parts);
-        Ok(Self {
-            snapshot: snapshot.clone(),
-            target,
-            steps: config.steps.clone(),
-            imaging_id,
-            plan_id,
-            config,
-        })
+        let recipe = ImageRecipe::compile(snapshot, inputs)?;
+        Self::from_recipe(recipe, snapshot, target)
     }
 
     /// 带已核对分析结果的窄编译入口。core 只认规范蒙版，不认识供应者、服务代次或
@@ -1046,41 +1334,110 @@ impl RenderPlan {
         expected: &AnalysisRequestKey,
         binding: &AnalysisBinding,
     ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_analysis(snapshot, inputs, expected, binding)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 带显式复合绑定的计划编译：正式入口先编配方再编目标。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_composite`] 与目标几何错误。
+    pub fn compile_with_composite(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        binding: &CompositeBinding,
+        expected: &AnalysisRequestKey,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_composite(snapshot, inputs, binding, expected)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 由一份已编好的配方编译某个目标的执行计划。
+    ///
+    /// 这是两层之间的唯一桥：配方只解释一次，各目标从同一份配方派生，`imaging_id`
+    /// 不变，只有 `plan_id` 随原始目标标签／参数变化。名义身份在接纳时冻结，源尺寸
+    /// 在解码后由 `resolve` 核对落实，不在这里按最终尺寸合并。
+    ///
+    /// # Errors
+    ///
+    /// 目标几何不合法，或参数与源不自洽。
+    fn from_recipe(
+        recipe: ImageRecipe,
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+    ) -> Result<Self, PlanError> {
         target.validate().map_err(PlanError::Target)?;
-        snapshot.validate_params()?;
-        let config = ImagingConfig::of(snapshot, inputs)?;
-        if expected.source_hex != snapshot.source.as_hex()
-            || expected.develop_key != config.develop_key
-            || binding.coverage.request() != expected
-        {
-            return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
-        }
+        // 与 3.5 共用规则：非零 EV 必须恰好有一个步骤负责它
         let ev = snapshot.param_ev();
-        if ev != 0.0 && !config.steps.iter().any(|s| s.touches_exposure()) {
+        if ev != 0.0 && !recipe.steps.iter().any(|s| s.touches_exposure()) {
             return Err(PlanError::ParameterNotApplicable("exposure.ev".to_string()));
         }
-        let mut parts = snapshot.canonical();
-        extend_canonical(&mut parts, binding);
-        let imaging_id = digest(&parts);
+        let mut parts = recipe.canonical.clone();
         parts.push("target".to_string());
         parts.push(canonical_target(&target));
         let plan_id = digest(&parts);
-        let mut config = config;
-        config.analysis = Some(binding.clone());
         Ok(Self {
+            imaging_id: recipe.imaging_id().to_string(),
+            steps: recipe.steps().to_vec(),
             snapshot: snapshot.clone(),
+            recipe,
             target,
-            steps: config.steps.clone(),
-            imaging_id,
             plan_id,
-            config,
         })
+    }
+
+    /// 从一份配方直接编目标计划：正式入口先编一次配方、再对多个目标调用它。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_inputs`]。
+    pub fn for_target(
+        recipe: ImageRecipe,
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+    ) -> Result<Self, PlanError> {
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 本计划的成像配方；执行侧的资源、依赖与带值配置只从这里读取。
+    #[must_use]
+    pub const fn recipe(&self) -> &ImageRecipe {
+        &self.recipe
+    }
+
+    /// 用冻结的目标描述核对解码后的实际工作图尺寸，并落实执行几何。
+    ///
+    /// 接纳时冻结核验源尺寸与原始目标；这里核对计划目标与描述目标一致、实际工作图
+    /// 尺寸与冻结值一致，尺寸不符明确拒绝，绝不给旧票重绑到另一张网格上。落实后的
+    /// 成片尺寸仍来自同一份配方与目标。
+    ///
+    /// # Errors
+    ///
+    /// 计划目标与描述目标不一致，或工作图尺寸与冻结的核验源尺寸不一致。
+    pub fn resolve(
+        &self,
+        description: &TargetDescription,
+        actual: Extent,
+    ) -> Result<Extent, ResolveError> {
+        if self.target != description.target {
+            return Err(ResolveError::TargetMismatch);
+        }
+        if actual != description.verified_source {
+            return Err(ResolveError::SourceExtentMismatch {
+                expected: description.verified_source,
+                actual,
+            });
+        }
+        // 落实成片网格尺寸（构图换宽高时随之变化）；几何错误由调用方按文档错误上报。
+        Ok(self.output_extent(actual).unwrap_or(actual))
     }
 
     /// 目标无关的编译配置；执行侧只允许从这里取值。
     #[must_use]
-    pub(crate) const fn config(&self) -> &ImagingConfig {
-        &self.config
+    pub(crate) const fn config(&self) -> &ImageRecipe {
+        &self.recipe
     }
 
     /// 仅测试：经正常编译入口注入合成色彩步骤，验证扩展接缝。
@@ -1098,13 +1455,13 @@ impl RenderPlan {
     /// 计划携带的曲线算子。全中性时为 `None`，执行侧走旁路。
     #[must_use]
     pub const fn curves_ops(&self) -> Option<&crate::CurveOps> {
-        self.config.curves.as_ref()
+        self.recipe.curves.as_ref()
     }
 
     /// 计划携带的颜色混合算子。全中性时为 `None`。
     #[must_use]
     pub const fn mix_ops(&self) -> Option<&crate::ColorMixOps> {
-        self.config.mix.as_ref()
+        self.recipe.mix.as_ref()
     }
 
     /// 按源尺寸派生构图几何（预览、导出、PNG 颜色类型判断都走这一份）。
@@ -1113,10 +1470,10 @@ impl RenderPlan {
     ///
     /// 构图角越界，或裁框越出 G／有效源四边形。
     pub fn geometry(&self, source: Extent) -> Result<FrameGeometry, crate::DocumentError> {
-        if self.config.crop.is_some() {
-            FrameGeometry::new(source, self.config.framing, self.config.crop)
+        if self.recipe.crop.is_some() {
+            FrameGeometry::new(source, self.recipe.framing, self.recipe.crop)
         } else {
-            FrameGeometry::grid_of(source, self.config.framing)
+            FrameGeometry::grid_of(source, self.recipe.framing)
         }
     }
 
@@ -1129,67 +1486,79 @@ impl RenderPlan {
         Ok(self.geometry(source)?.output())
     }
 
-    /// 阶段名序列，供诊断与"只调一次"审计使用。
+    /// 阶段名序列，供诊断与"只调一次"审计使用；直接取注册契约的阶段名。
     #[must_use]
     pub fn stages(&self) -> Vec<&'static str> {
-        self.steps.iter().map(|s| s.stage()).collect()
+        self.steps.iter().map(|s| s.contract().stage).collect()
+    }
+
+    /// 本计划实际采用的算子契约序列；编译与执行共用同一份声明。
+    #[must_use]
+    pub fn contracts(&self) -> Vec<StepContract> {
+        self.steps.iter().map(|s| s.contract()).collect()
+    }
+
+    /// 本计划是否声明了需要源块临时量的算子。
+    #[must_use]
+    pub fn declares_temp(&self) -> bool {
+        self.steps.iter().any(|s| s.contract().uses_temp)
     }
 
     /// 显影阶段的上游带值输入：缓存、I/O 与步骤都从这里取值。
     #[must_use]
     pub const fn develop_inputs(&self) -> DevelopInputs {
-        self.config.develop
+        self.recipe.develop
     }
 
     /// 与 [`Self::develop_inputs`] 同源的显影缓存键。
     #[must_use]
     pub fn develop_key(&self) -> String {
-        self.config.develop_key.clone()
+        self.recipe.develop_key.clone()
     }
 
     /// 计划里的五光调；全零时为 `None`。
     #[must_use]
     pub const fn light_adjustments(&self) -> Option<LightAdjustments> {
-        self.config.light
+        self.recipe.light
     }
 
     /// 计划里的中灰反差；零时为 `None`。
     #[must_use]
     pub const fn contrast_adjustment(&self) -> Option<ContrastAdjustment> {
-        self.config.contrast
+        self.recipe.contrast
     }
 
     /// 计划里的自然饱和度；零时为 `None`。
     #[must_use]
     pub const fn vibrance_adjustment(&self) -> Option<VibranceAdjustment> {
-        self.config.vibrance
+        self.recipe.vibrance
     }
 
     /// 计划里的统一饱和度；零时为 `None`。
     #[must_use]
     pub const fn saturation_adjustment(&self) -> Option<SaturationAdjustment> {
-        self.config.saturation
+        self.recipe.saturation
     }
 
     /// 编译后的构图角、裁框、局部选区和修补点；执行侧只认这一份。
     #[must_use]
     pub const fn framing(&self) -> Framing {
-        self.config.framing
+        self.recipe.framing
     }
 
     #[must_use]
     pub const fn crop(&self) -> Option<CropRect> {
-        self.config.crop
+        self.recipe.crop
     }
 
     #[must_use]
     pub fn local_regions(&self) -> &[LocalRegion] {
-        &self.config.local_regions
+        &self.recipe.local_regions
     }
 
     #[must_use]
     pub fn repair_spots(&self) -> &[crate::repair::RepairSpot] {
-        &self.config.repair_spots
+        &self.recipe.repair_spots
     }
 
     /// 活跃邻域阶段的半径表（去雾 → 清晰度 → 纹理）；全默认时为空，不建邻域 scratch。
@@ -1202,7 +1571,7 @@ impl RenderPlan {
     /// 三项质感的带值配置；全默认时为 `None`。
     #[must_use]
     pub const fn neighborhood_ops(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
-        self.config.neighborhood
+        self.recipe.neighborhood
     }
 
     /// 是否有活跃的 C08 算子：修补点、降噪或锐化。
@@ -1211,10 +1580,10 @@ impl RenderPlan {
     /// `Work` 租约（设计 D3）。
     #[must_use]
     pub fn c08_active(&self) -> bool {
-        if !self.config.repair_spots.is_empty() {
+        if !self.recipe.repair_spots.is_empty() {
             return true;
         }
-        self.config
+        self.recipe
             .neighborhood
             .is_some_and(|ops| ops.denoise != 0.0 || ops.sharpen != 0.0)
     }
@@ -1222,7 +1591,7 @@ impl RenderPlan {
     /// 本计划消费的已绑定样点表及解释版本；无外部步骤时为 `None`。
     #[must_use]
     pub fn external_sample(&self) -> Option<(&SampleTable, u32)> {
-        self.config
+        self.recipe
             .external()
             .first()
             .map(|(_, table, interpretation)| (table.as_ref(), *interpretation))
@@ -1231,7 +1600,7 @@ impl RenderPlan {
     /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。
     #[must_use]
     pub const fn ordinary_white_balance_gains(&self) -> Option<[f32; 3]> {
-        self.config.white_balance
+        self.recipe.white_balance
     }
 }
 

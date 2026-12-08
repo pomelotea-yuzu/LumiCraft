@@ -4,11 +4,11 @@
 
 ## 活动提案
 
-- [C30 · 共享成像配方与两层计划](2026-12-08-share-image-recipe-and-execution-plans/proposal.md)（[首轮审阅](2026-12-08-share-image-recipe-and-execution-plans/review.md)完成，[修订及定向复核](2026-12-08-share-image-recipe-and-execution-plans/review-response.md)完成）：承接 C26 方案快照，分开正式成像配方与目标执行计划，批项接入等待 FIX05 验收；13 项任务、4 项验收均待执行。
-
-- [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
+- 当前无活动提案。
 
 ## 已归档与替代记录
+
+- [share-image-recipe-and-execution-plans](archive/2026-12-08-share-image-recipe-and-execution-plans/HANDOFF.md)（已归档，2026-12-08）：C30 共享成像配方与两层计划。目标无关 `ImageRecipe` 与两层 `RenderPlan`、算子契约、类型化复合接缝、单张／批项／预览／并排比较的正式入口与二进制比较帧已交付；全量门禁全绿，T12 正式 Release 真 GUI 24/27（旧效果跨构建 RGB 最大差 0、并排 22,258 差异像素、B 独立出片哈希不同）。试用「取消」的视觉恢复语义待人工复核，不写成 pass。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md) 与 [export-workflow](../specs/export-workflow/spec.md)。
 
 - [fix-batch-export-confirmation](archive/2026-12-08-fix-batch-export-confirmation/HANDOFF.md)（已归档，2026-12-08）：FIX05 修复所选／整组出片的逐图确认。旧端 `eddab65` 定向复现确认 A 后切 B 会按 B 出片；修后独立清单、严格冻结与原子接纳生效，提交前错配逐项拒绝、冻结后修改不改原票。5 条服务定向测试、JS 15/15、真 GUI 16/16、门禁全绿。增量规范并入 [export-workflow](../specs/export-workflow/spec.md)。
 

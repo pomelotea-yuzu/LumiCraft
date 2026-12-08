@@ -97,6 +97,8 @@ impl EditorService {
             edit_generation: edit,
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
+        // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
+        self.verify_preview_context(&identity)?;
         let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
@@ -167,6 +169,24 @@ impl EditorService {
         }
         .map_err(ServiceError::Document)?;
         Ok(CompositionWire::of(&geometry, generation, observation))
+    }
+
+    /// 入队前的最终复核（C30 D5）：慢准备与编译期间，视图／编辑代次或激活可能已推进。
+    /// 只用状态里的当前值比对入境时捕获的身份，过期即拒绝，不重设门禁上下文。
+    ///
+    /// # Errors
+    ///
+    /// 会话、激活或视图／编辑代次已变化。
+    fn verify_preview_context(&self, identity: &PreviewIdentity) -> Result<(), ServiceError> {
+        let state = lock(&self.state)?;
+        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        if state.view_generation != identity.view_generation {
+            return Err(ServiceError::Stale("view"));
+        }
+        if ledger.render_generation() != identity.edit_generation {
+            return Err(ServiceError::Stale("edit"));
+        }
+        Ok(())
     }
 
     /// 慢绑定接线：先登记上下文与序号，锁外准备，入队边界再原子复核。
@@ -247,6 +267,8 @@ impl EditorService {
             edit_generation: edit,
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
+        // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
+        self.verify_preview_context(&identity)?;
         let plan = RenderPlan::compile_with_inputs(&snapshot, target, &inputs)?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());

@@ -91,7 +91,9 @@ pub use error::ServiceError;
 pub use error::ServiceError as Error;
 pub use export::{CancelOutcome, ExportSpec, ExportStart, OutputFormat};
 pub use export::{CancelOutcome as ExportCancel, ExportStart as StartResult};
-pub use frame::{FRAME_VERSION, FrameMeta, FramePacket};
+pub use frame::{
+    COMPARE_FRAME_VERSION, CompareFrameMeta, FRAME_VERSION, FrameMeta, FramePacket, decode_compare,
+};
 pub use gesture::{
     CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,
     MAX_UNDO_HISTORY, RevisionRecord,

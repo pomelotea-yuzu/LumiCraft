@@ -9,6 +9,7 @@
 pub mod analysis;
 pub mod backend;
 pub mod color;
+pub mod composite;
 pub mod curve;
 pub mod document;
 pub mod exec;
@@ -32,6 +33,10 @@ pub use analysis::{
 };
 pub use backend::{Backend, EngineError, Frame};
 pub use color::{srgb_decode, srgb_encode};
+pub use composite::{
+    AuxImage, COMPOSITE_COVERAGE_RESULT_TYPE, COMPOSITE_MAX_BYTES, CompositeBinding,
+    CompositeError, LUT_MAX_SIZE, LUT_MIN_SIZE, LutCube, extend_composite_canonical,
+};
 pub use curve::{CurveLut, CurveOps};
 pub use document::{
     BandAdjust, C06_DOCUMENT_SCHEMA_VERSION, C06Document, CURVE_TICKS, ColorMix, CropRect,
@@ -72,8 +77,10 @@ pub use param::{
 };
 pub use pipeline::{Effect, Pipeline, RenderCtx};
 pub use plan::{
-    DevelopInputs, ImageVersions, ImagingSnapshot, PlanError, PlanStep, RenderPlan, RenderTarget,
-    SourceIdentity, TargetError, digest, ordinary_white_balance_gains,
+    DevelopInputs, ExecutionStrategy, FootprintKind, ImageRecipe, ImageVersions, ImagingSnapshot,
+    OP_CONTRACT_VERSION, PlanError, PlanStep, RenderPlan, RenderTarget, ResolveError,
+    SourceIdentity, StepContract, TargetDescription, TargetError, digest,
+    ordinary_white_balance_gains,
 };
 pub use repair::{
     DEFAULT_REPAIR_RADIUS, MAX_REPAIR_RADIUS, MAX_REPAIR_SPOTS, MIN_REPAIR_RADIUS, RepairSpot,

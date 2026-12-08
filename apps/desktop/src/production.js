@@ -3245,46 +3245,80 @@ async function saveVariantAs() {
   }
 }
 
-async function drawCompareSide(side, canvas, bytes) {
-  const blob = new Blob([bytes], { type: "image/png" });
-  const url = URL.createObjectURL(blob);
-  const image = new Image();
-  await new Promise((resolve, reject) => {
-    image.onload = resolve;
-    image.onerror = reject;
-    image.src = url;
-  });
-  URL.revokeObjectURL(url);
+// 并排比较帧：4B LE 元数据长度 + JSON + 紧凑 RGBA8，元数据自带会话／侧别／意图。
+// 与画布帧同布局，但归属字段不同，版本独立；绘制前必须逐项复核本次开场归属。
+function decodeCompareFrame(buf, expected) {
+  const view = new DataView(buf);
+  if (buf.byteLength < 4) throw new Error("frame_truncated_header");
+  const metaLen = view.getUint32(0, true);
+  if (metaLen === 0 || metaLen > 64 * 1024 || 4 + metaLen >= buf.byteLength) {
+    throw new Error("frame_meta_size");
+  }
+  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
+  if (meta.version !== 1) throw new Error("frame_version");
+  if (meta.colorSpace !== "srgb") throw new Error("frame_color_space");
+  if (!meta.width || !meta.height) throw new Error("frame_dimension");
+  // 归属门禁：会话、侧别、意图都必须是发起时捕获的同一份，拒绝旧帧与串侧帧。
+  if (meta.sessionId !== expected.sessionId) throw new Error("compare_stale_session");
+  if (meta.side !== expected.side) throw new Error("compare_wrong_side");
+  if (meta.intent !== expected.intent) throw new Error("compare_stale_intent");
+  const need = meta.width * meta.height * 4;
+  if (meta.width > expected.maxWidth || meta.height > expected.maxHeight) {
+    throw new Error("frame_exceeds_canvas");
+  }
+  if (buf.byteLength !== 4 + metaLen + need) throw new Error("frame_pixel_length");
+  const rgba = new Uint8ClampedArray(buf, 4 + metaLen, need);
+  return { meta, imageData: new ImageData(rgba, meta.width, meta.height) };
+}
+
+function drawCompareSide(side, canvas, bytes, expected) {
+  const { meta, imageData } = decodeCompareFrame(bytes, expected);
   const ratio = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
   canvas.width = Math.max(1, Math.round(rect.width * ratio));
   canvas.height = Math.max(1, Math.round(rect.height * ratio));
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  // 1:1 对设备像素：帧物理尺寸即画布物理尺寸，居中放置仅处理边框取整。
+  ctx.putImageData(
+    imageData,
+    Math.round((canvas.width - meta.width) / 2),
+    Math.round((canvas.height - meta.height) / 2),
+  );
 }
 
 async function refreshCompareFrames() {
-  if (!state.compareSession) return;
+  const sessionId = state.compareSession;
+  if (!sessionId) return;
   const mode = state.view === "full100" ? "full100" : "fit";
   for (const side of [0, 1]) {
     const canvas = document.getElementById(side === 0 ? "variant-left-canvas" : "variant-right-canvas");
     const rect = canvas.getBoundingClientRect();
     const intent = ++state.compareIntent[side];
+    const width = Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1)));
+    const height = Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1)));
     try {
       const bytes = await invoke("prod_variant_compare_frame", {
         req: {
-          sessionId: state.compareSession,
+          sessionId,
           side,
           intent,
           mode,
-          width: Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1))),
-          height: Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1))),
+          width,
+          height,
           x: state.region?.x ?? 0,
           y: state.region?.y ?? 0,
         },
       });
-      await drawCompareSide(side, canvas, bytes);
+      // IPC 成功后再复核：比较会话未被退出／替换，仍可交付本侧帧。
+      if (state.compareSession !== sessionId) continue;
+      drawCompareSide(side, canvas, bytes, {
+        sessionId,
+        side,
+        intent,
+        maxWidth: width,
+        maxHeight: height,
+      });
     } catch (error) {
       status(error?.message || String(error));
     }

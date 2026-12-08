@@ -10,6 +10,7 @@
 //! 直接平均非预乘 RGB 会让透明像素把颜色"白送"进边缘。
 
 use crate::analysis::{AnalysisBinding, AnalysisError};
+use crate::composite::CompositeBinding;
 use crate::curve::CurveOps;
 use crate::document::{CropRect, Framing};
 use crate::external::SampleTable;
@@ -95,6 +96,8 @@ struct SampleStage<'a> {
     mix: Option<&'a ColorMixOps>,
     /// 已绑定的规范样点表与解释版本；没有外部步骤时为 `None`。
     external: Option<(&'a SampleTable, u32)>,
+    /// C30：显式复合绑定；无绑定时旧路径不变。
+    composite: Option<&'a CompositeBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -105,6 +108,7 @@ impl<'a> SampleStage<'a> {
         curves: None,
         mix: None,
         external: None,
+        composite: None,
         #[cfg(test)]
         probe: None,
     };
@@ -118,6 +122,7 @@ impl<'a> SampleStage<'a> {
                 .external()
                 .first()
                 .map(|(_, table, interpretation)| (table.as_ref(), *interpretation)),
+            composite: config.composite(),
             #[cfg(test)]
             probe: config.probe(),
         }
@@ -128,6 +133,7 @@ impl<'a> SampleStage<'a> {
             && self.curves.is_none()
             && self.mix.is_none()
             && self.external.is_none()
+            && self.composite.is_none()
             && {
                 #[cfg(test)]
                 {
@@ -147,10 +153,20 @@ impl<'a> SampleStage<'a> {
         }
     }
 
-    /// 质感之后、局部增益之前：曲线 → 测试专用色彩步骤 → 颜色混合（任一可缺省）。
-    fn apply_color(&self, rgb: &mut [f32; 3]) {
+    /// 质感之后、局部增益之前：曲线 → 复合 → 测试专用色彩步骤 → 外部表 → 颜色混合。
+    ///
+    /// `sx/sy` 是该像素在源工作网格 S 上的坐标；复合的辅助图与覆盖度都按 S 像素中心取样。
+    fn apply_color(&self, rgb: &mut [f32; 3], sx: u32, sy: u32) {
         if let Some(curves) = self.curves {
             curves.apply(rgb);
+        }
+        if let Some(binding) = self.composite {
+            // 复合保持主图 alpha；这里只处理 RGB，把 alpha 视为 1 传入。
+            let mut rgba = [rgb[0], rgb[1], rgb[2], 1.0];
+            binding.apply(&mut rgba, sx, sy);
+            rgb[0] = rgba[0];
+            rgb[1] = rgba[1];
+            rgb[2] = rgba[2];
         }
         #[cfg(test)]
         if let Some(gain) = self.probe {
@@ -171,8 +187,12 @@ impl<'a> SampleStage<'a> {
     }
 
     /// 同一件事的 RGBA 版本：alpha 原样带回，色彩算子都只碰前三个分量。
-    fn apply_color_rgba(&self, px: &mut [f32; SAMPLES_PER_PIXEL]) {
-        if self.curves.is_none() && self.mix.is_none() && self.external.is_none() {
+    fn apply_color_rgba(&self, px: &mut [f32; SAMPLES_PER_PIXEL], sx: u32, sy: u32) {
+        if self.curves.is_none()
+            && self.mix.is_none()
+            && self.external.is_none()
+            && self.composite.is_none()
+        {
             #[cfg(test)]
             if self.probe.is_none() {
                 return;
@@ -181,7 +201,7 @@ impl<'a> SampleStage<'a> {
             return;
         }
         let mut rgb = [px[0], px[1], px[2]];
-        self.apply_color(&mut rgb);
+        self.apply_color(&mut rgb, sx, sy);
         px[0] = rgb[0];
         px[1] = rgb[1];
         px[2] = rgb[2];
@@ -536,6 +556,7 @@ fn execute_composed_with_gain(
             curves: None,
             mix: None,
             external: None,
+            composite: None,
             #[cfg(test)]
             probe: None,
         },
@@ -733,7 +754,11 @@ fn take_window(
             let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
             let mut rgb = [s[0], s[1], s[2]];
             stage.apply_point(&mut rgb);
-            stage.apply_color(&mut rgb);
+            stage.apply_color(
+                &mut rgb,
+                u32::try_from(sx).unwrap_or(u32::MAX),
+                u32::try_from(sy).unwrap_or(u32::MAX),
+            );
             // 局部指数取**本步骤入口** RGB 的亮度；权重按源像素中心，裁剪不移动权重场。
             let gain = if local.is_empty() {
                 1.0
@@ -1158,7 +1183,7 @@ fn take_window_detail(
             let dst_base = ((sy - region.y) as usize) * stride;
             for sx in x0..x1 {
                 let mut px = processed[src_base + (sx - core.x) as usize];
-                stage.apply_color_rgba(&mut px);
+                stage.apply_color_rgba(&mut px, sx, sy);
                 if !local.is_empty() {
                     let gain = local.gain_at_pixel(sx, sy, [px[0], px[1], px[2]]);
                     px[0] *= gain;
@@ -1253,7 +1278,11 @@ fn accumulate_band(
                     // 非预乘 → 点算子 → 曲线 → 颜色混合 → 预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
                     let mut rgb = [s[0], s[1], s[2]];
                     stage.apply_point(&mut rgb);
-                    stage.apply_color(&mut rgb);
+                    stage.apply_color(
+                        &mut rgb,
+                        u32::try_from(abs_x).unwrap_or(u32::MAX),
+                        u32::try_from(abs_y).unwrap_or(u32::MAX),
+                    );
                     // 增益仍按 f32 算完再转 f64，与旧适窗逐位一致。
                     let gain = if local.is_empty() {
                         1.0
@@ -1333,7 +1362,7 @@ fn scale_window_detail(
                 for x in ix0..ix1 {
                     let rel_x = (x - window.x) as usize;
                     let mut px = processed[src_base + (x - core.x) as usize];
-                    stage.apply_color_rgba(&mut px);
+                    stage.apply_color_rgba(&mut px, x, y);
                     let gain = if local.is_empty() {
                         1.0
                     } else {

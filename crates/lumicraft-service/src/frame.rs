@@ -49,6 +49,90 @@ pub struct DecodedFrame {
     pub rgba: Vec<u8>,
 }
 
+/// 并排比较的单侧帧元数据（C30 D5）：自带比较会话、侧别与已接纳意图，
+/// 让前端在 IPC 成功／拒绝／实际绘制前都能复核归属，不依赖即时状态重签。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareFrameMeta {
+    pub version: u8,
+    pub session_id: u64,
+    pub side: usize,
+    pub intent: u64,
+    pub plan_id: String,
+    /// 有效输出区域（物理像素），1:1 对应该侧设备网格。
+    pub width: u32,
+    pub height: u32,
+    pub color_space: String,
+}
+
+/// 比较帧协议版本。与画布帧分开，旧前端遇到新版本必须拒绝。
+pub const COMPARE_FRAME_VERSION: u8 = 1;
+
+/// 编码一帧并排比较帧：与画布帧同布局（4B LE 长度 + JSON + RGBA8），但元数据带
+/// 会话／侧别／意图；不逐帧编码或解码 PNG（V2 §3.1）。
+///
+/// # Errors
+///
+/// 尺寸为 0、字节数不符或元数据过大。
+pub fn encode_compare(meta: &CompareFrameMeta, rgba: &[u8]) -> Result<Vec<u8>, ServiceError> {
+    let expected = usize::try_from(u64::from(meta.width) * u64::from(meta.height) * 4)
+        .map_err(|_| ServiceError::Fault("frame_size_overflow"))?;
+    if meta.width == 0 || meta.height == 0 || rgba.len() != expected {
+        return Err(ServiceError::Fault("frame_length"));
+    }
+    let meta_bytes = serde_json::to_vec(meta).map_err(|_| ServiceError::Fault("frame_meta"))?;
+    if meta_bytes.is_empty() || meta_bytes.len() > MAX_META_BYTES {
+        return Err(ServiceError::Fault("frame_meta_size"));
+    }
+    let meta_len =
+        u32::try_from(meta_bytes.len()).map_err(|_| ServiceError::Fault("frame_meta_size"))?;
+    let mut out = Vec::with_capacity(HEADER_LEN + meta_bytes.len() + rgba.len());
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(rgba);
+    Ok(out)
+}
+
+/// 解码并校验并排比较帧的协议层；归属是否可上画布由前端按会话／侧别／意图判定。
+///
+/// # Errors
+///
+/// 头部截断、元数据越界、JSON 损坏或版本／尺寸／长度不符。
+pub fn decode_compare(bytes: &[u8]) -> Result<(CompareFrameMeta, &[u8]), ServiceError> {
+    if bytes.len() < HEADER_LEN {
+        return Err(ServiceError::Fault("frame_truncated_header"));
+    }
+    let meta_len = u32::from_le_bytes(
+        bytes[..HEADER_LEN]
+            .try_into()
+            .map_err(|_| ServiceError::Fault("frame_truncated_header"))?,
+    ) as usize;
+    if meta_len == 0 || meta_len > MAX_META_BYTES {
+        return Err(ServiceError::Fault("frame_meta_size"));
+    }
+    let meta_end = HEADER_LEN
+        .checked_add(meta_len)
+        .ok_or(ServiceError::Fault("frame_meta_size"))?;
+    let meta_bytes = bytes
+        .get(HEADER_LEN..meta_end)
+        .ok_or(ServiceError::Fault("frame_truncated_meta"))?;
+    let meta: CompareFrameMeta =
+        serde_json::from_slice(meta_bytes).map_err(|_| ServiceError::Fault("frame_meta_json"))?;
+    if meta.version != COMPARE_FRAME_VERSION {
+        return Err(ServiceError::Fault("frame_version"));
+    }
+    if meta.color_space != "srgb" || meta.width == 0 || meta.height == 0 {
+        return Err(ServiceError::Fault("frame_invalid"));
+    }
+    let expected = usize::try_from(u64::from(meta.width) * u64::from(meta.height) * 4)
+        .map_err(|_| ServiceError::Fault("frame_size_overflow"))?;
+    let rgba = bytes
+        .get(meta_end..)
+        .filter(|p| p.len() == expected)
+        .ok_or(ServiceError::Fault("frame_pixel_length"))?;
+    Ok((meta, rgba))
+}
+
 /// 编码一帧。像素必须是服务给出的紧凑 RGBA8；长度不符即失败，不补零、不截断。
 ///
 /// # Errors
@@ -243,6 +327,52 @@ mod tests {
     fn encoder_refuses_pixel_length_mismatch() {
         assert_eq!(
             encode(&meta(), &[0; 15]).unwrap_err(),
+            ServiceError::Fault("frame_length")
+        );
+    }
+
+    fn compare_meta() -> CompareFrameMeta {
+        CompareFrameMeta {
+            version: COMPARE_FRAME_VERSION,
+            session_id: 42,
+            side: 1,
+            intent: 7,
+            plan_id: "plan-compare".to_string(),
+            width: 2,
+            height: 2,
+            color_space: "srgb".to_string(),
+        }
+    }
+
+    #[test]
+    fn compare_frame_roundtrip_carries_session_side_and_intent() {
+        let frame = encode_compare(&compare_meta(), &[9; 16]).unwrap();
+        let (meta, rgba) = decode_compare(&frame).unwrap();
+        assert_eq!(meta, compare_meta());
+        assert_eq!(rgba, &[9; 16]);
+        // 归属字段可用于前端逐项复核：任意一项不同即视为旧帧／串侧帧。
+        let mut other = compare_meta();
+        other.intent = 8;
+        assert_ne!(other, meta);
+        other = compare_meta();
+        other.side = 0;
+        assert_ne!(other, meta);
+    }
+
+    #[test]
+    fn compare_frame_rejects_truncation_version_and_wrong_length() {
+        let frame = encode_compare(&compare_meta(), &[0; 16]).unwrap();
+        assert!(decode_compare(&frame[..2]).is_err());
+        assert!(decode_compare(&frame[..frame.len() - 1]).is_err());
+        let mut wrong = compare_meta();
+        wrong.version += 1;
+        let encoded = encode_compare(&wrong, &[0; 16]).unwrap();
+        assert_eq!(
+            decode_compare(&encoded).unwrap_err(),
+            ServiceError::Fault("frame_version")
+        );
+        assert_eq!(
+            encode_compare(&compare_meta(), &[0; 15]).unwrap_err(),
             ServiceError::Fault("frame_length")
         );
     }

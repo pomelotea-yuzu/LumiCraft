@@ -15,8 +15,9 @@ use super::{
     BudgetKind, EditorService, Lookup, RenderPlan, RenderTarget, ServiceError, Session, SourceKind,
     VariantEntry, lock,
 };
+use crate::frame::{COMPARE_FRAME_VERSION, CompareFrameMeta, encode_compare};
 use lumicraft_core::ImagingSnapshot;
-use lumicraft_io::{AlphaHandling, encode_png, to_srgb8};
+use lumicraft_io::{AlphaHandling, to_srgb8};
 
 /// 比较会话中的一侧：身份与不可变快照在开场时冻结。
 #[derive(Debug, Clone)]
@@ -31,6 +32,10 @@ pub struct CompareView {
 #[derive(Debug)]
 pub struct CompareState {
     pub id: u64,
+    /// 开场代次：全局单调，退出重进必不同，即使侧别意图值复用也不会让旧帧回盖。
+    pub open_generation: u64,
+    /// 开场时冻结的原激活；安装会话后原激活失效时旧开场的准备必须作废。
+    pub activation_id: u64,
     pub session: Arc<Session>,
     pub views: [CompareView; 2],
 }
@@ -129,8 +134,18 @@ impl EditorService {
             },
             activation_id: activation,
         };
+        // 慢准备（读档／解码）期间原激活可能已变；安装前复核开场仍有效。
+        let now_activation = {
+            let state = lock(&self.state)?;
+            state.activation_id
+        };
+        if now_activation != activation {
+            return Err(ServiceError::Stale("compare_activation"));
+        }
         *lock(&self.compare)? = Some(CompareState {
             id,
+            open_generation: id,
+            activation_id: activation,
             session,
             views: [left, right],
         });
@@ -138,6 +153,10 @@ impl EditorService {
     }
 
     /// 单侧取片：只有本侧更新的意图能替换本侧上一帧；另一侧不受影响。
+    ///
+    /// 入场／交付都按「当前会话 + 侧别 + 该侧已接纳意图」判定，完成不回写水位：
+    /// 旧意图的迟到帧、作废开场与侧别串位一律拒绝。交付紧凑二进制 RGBA8 帧，
+    /// 元数据自带会话／侧别／意图与有效输出区域，逐帧不编码或解码 PNG。
     pub fn compare_frame(
         &self,
         session_id: u64,
@@ -148,16 +167,27 @@ impl EditorService {
         if side > 1 {
             return Err(ServiceError::Fault("compare.side"));
         }
-        let (session, view) = {
+        let (session, view, open_generation) = {
             let slot = lock(&self.compare)?;
             let state = slot
                 .as_ref()
                 .filter(|state| state.id == session_id)
                 .ok_or(ServiceError::Stale("compare_session"))?;
+            // 开场冻结的原激活必须仍有效；切图／换方案后旧会话的准备一律作废。
+            {
+                let service_state = lock(&self.state)?;
+                if service_state.activation_id != state.activation_id {
+                    return Err(ServiceError::Stale("compare_activation"));
+                }
+            }
             if intent <= state.views[side].intent_high {
                 return Err(ServiceError::Stale("compare_intent"));
             }
-            (Arc::clone(&state.session), state.views[side].clone())
+            (
+                Arc::clone(&state.session),
+                state.views[side].clone(),
+                state.open_generation,
+            )
         };
         let bytes = session.verified()?;
         let plan = RenderPlan::compile_with_inputs(&view.snapshot, target, &view.inputs)?;
@@ -177,14 +207,30 @@ impl EditorService {
             .and_then(|value| value.checked_mul(4))
             .ok_or(ServiceError::Fault("frame_size_overflow"))?;
         let _lease = self.budget.try_acquire(BudgetKind::IpcCopy, expected)?;
-        let png = encode_png(&pixels).map_err(|_| ServiceError::Fault("frame_encode"))?;
-        let mut slot = lock(&self.compare)?;
-        let state = slot
-            .as_mut()
-            .filter(|state| state.id == session_id)
-            .ok_or(ServiceError::Stale("compare_session"))?;
-        state.views[side].intent_high = intent;
-        Ok(png)
+        let meta = CompareFrameMeta {
+            version: COMPARE_FRAME_VERSION,
+            session_id,
+            side,
+            intent,
+            plan_id: plan.plan_id.clone(),
+            width: pixels.width,
+            height: pixels.height,
+            color_space: "srgb".to_string(),
+        };
+        let encoded = encode_compare(&meta, &pixels.rgba)?;
+        // 交付前再核一次：仍是同一开场、同一侧、且该侧意图未被更新的接纳覆盖。
+        {
+            let mut slot = lock(&self.compare)?;
+            let state = slot
+                .as_mut()
+                .filter(|state| state.id == session_id && state.open_generation == open_generation)
+                .ok_or(ServiceError::Stale("compare_session"))?;
+            if state.views[side].intent_high >= intent {
+                return Err(ServiceError::Stale("compare_intent"));
+            }
+            state.views[side].intent_high = intent;
+        }
+        Ok(encoded)
     }
 
     /// 退出：丢弃临时快照与输入租约；暖缓存不动。
