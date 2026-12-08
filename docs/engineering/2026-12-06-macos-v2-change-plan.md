@@ -134,13 +134,13 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 **依赖**：BR02、C26 方案契约及 C30 的配方、算子和目标执行接口。**交付**：真实 `.cube` 导入与风格控制器接入，锁定色彩域、插值、采样位置及强度；为可引用资源建立本机索引、编解码、持久绑定及重绑，并把选择后的依赖交给 C30，不在执行层按路径找料。用自研复合夹具验证查表、辅助输入、蒙版与混合走同一计划，给 C31 留真实 LUT 与强度拖动轨迹。**不做**：自建配方编译器或调度器、捆绑私有素材、可执行插件、自定义 shader、通用素材管理器。PNG 图集须保真且实测有收益才选；夹具不替代 C20 的真实复合风格。
 
-**OpenSpec（工作树已归档，详见[交接](../../openspec/changes/archive/2026-12-08-deliver-local-lut-style/HANDOFF.md)）**：[C13 提案](../../openspec/changes/archive/2026-12-08-deliver-local-lut-style/proposal.md)。本切片的 L12 候选判据移至 [C13-01～04](../../openspec/changes/archive/2026-12-08-deliver-local-lut-style/specs/local-lut-style/spec.md)，现有预设／同步的 LUT 接入见 [C13-05](../../openspec/changes/archive/2026-12-08-deliver-local-lut-style/specs/sync-and-presets/spec.md)；不另保留一份验收表。
+**OpenSpec（已归档，详见[交接](../../openspec/changes/archive/2026-12-08-deliver-local-lut-style/HANDOFF.md)）**：[C13 提案](../../openspec/changes/archive/2026-12-08-deliver-local-lut-style/proposal.md)。本切片的 L12 候选判据移至 [C13-01～04](../../openspec/changes/archive/2026-12-08-deliver-local-lut-style/specs/local-lut-style/spec.md)，现有预设／同步的 LUT 接入见 [C13-05](../../openspec/changes/archive/2026-12-08-deliver-local-lut-style/specs/sync-and-presets/spec.md)；不另保留一份验收表。
 
 ### C14 · 本地人物选择与确认分析闭环
 
 **依赖**：BR03、C26 和 C30；可提前验证离线供应者。**交付**：在画布明确选定多人中的一个，使用已有局部调整。负责首个确认分析结果的存档、恢复、正式出片冻结和类型化输入；绑定实际前缀、模型版本、坐标和尺度，不以检测序号作长期身份。不可稳定重现的确认蒙版按存档保留，给 C31 的失效验证和 C32 的并发验收提供真实供给。**不做**：美妆、人体变形、皮肤细分、天空、深度、平行调度器或通用推理平台。
 
-**OpenSpec（草案，未审）**：[C14 提案](../../openspec/changes/2026-12-08-deliver-local-person-selection/proposal.md)。L13 与支持 L14／L17 的判据移至 [C14-01 人物选择](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/local-adjustments/spec.md)、[C14-02～03 确认分析](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/analysis-results/spec.md)及 [C14-04 双依赖出片](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/export-workflow/spec.md)；同一内测包解决 Q-010，见 [C14-05 图标](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/desktop-editor-shell/spec.md)。
+**OpenSpec（提案双审放行，待实施授权）**：[C14 提案](../../openspec/changes/2026-12-08-deliver-local-person-selection/proposal.md)。L13 与支持 L14／L17 的判据移至 [C14-01 人物选择](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/local-adjustments/spec.md)、[C14-02～03 确认分析](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/analysis-results/spec.md)及 [C14-04 双依赖出片](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/export-workflow/spec.md)；同一内测包解决 Q-010，见 [C14-05 图标](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/desktop-editor-shell/spec.md)。
 
 ### C15 · 肤质与祛瑕
 
@@ -237,7 +237,7 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 ### C28 · 离线辅助选片
 
-**依赖**：C22 的手动工作区、C32 的后台分析准入；闭眼建议复用 C14 实测可用的人脸分析。**交付**：按需查看模糊、过曝、相似、闭眼等已定建议与原因，用户可忽略；结果按实际输入绑定。可早验样片；手动开修、比较与交付不等分析。**不做**：自动打星、删除、决定导出、必经 AI 步骤或联网处理。
+**依赖**：C22 的手动工作区、C32 的后台分析准入；C14 只提供源输入绑定、坐标与平台分析接缝，不提供人脸／眼部结果。**交付**：按需查看模糊、过曝、相似、闭眼等已定建议与原因，用户可忽略；C28 负责闭眼所需的离线人脸／眼部供应者准入和 C28-01 实测，结果按实际输入绑定。可早验样片；手动开修、比较与交付不等分析。**不做**：自动打星、删除、决定导出、必经 AI 步骤或联网处理。
 
 **候选验收（L18；接原 C22 的辅助选片主题）**：
 

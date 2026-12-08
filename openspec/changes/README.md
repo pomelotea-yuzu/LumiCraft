@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C13 · 本地效果配方与 LUT](2026-12-08-deliver-local-lut-style/proposal.md)（提案双审放行，待实施授权）：真实 `.cube`、方案试用与保存、等价重绑、冻结出片及按项预设／同步。
+- [C14 · 本地人物选择与确认分析闭环](2026-12-08-deliver-local-person-selection/proposal.md)（提案双审放行，待实施授权）：真实离线选人、方案内蒙版续修、与 LUT 同票冻结；一并纳入 Q-010 应用图标。
 
 ## 已归档与替代记录
+
+- [C13 · 本地效果配方与 LUT](archive/2026-12-08-deliver-local-lut-style/HANDOFF.md)（已归档，2026-12-08）：真实 `.cube`、方案试用与保存、等价重绑、冻结出片及按项预设／同步；C13-01～05 的结果和支持边界见交接，不代签 C24。
 
 - [share-image-recipe-and-execution-plans](archive/2026-12-08-share-image-recipe-and-execution-plans/HANDOFF.md)（已归档，2026-12-08）：C30 共享成像配方与两层计划。目标无关 `ImageRecipe` 与两层 `RenderPlan`、算子契约、类型化复合接缝、单张／批项／预览／并排比较的正式入口与二进制比较帧已交付；全量门禁全绿，T12 正式 Release 真 GUI 主路径通过（旧效果跨构建 RGB 最大差 0、并排 22,258 差异像素、B 独立出片哈希不同）。试用归因由 T11 有界屏障自动化覆盖。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md) 与 [export-workflow](../specs/export-workflow/spec.md)。
 
