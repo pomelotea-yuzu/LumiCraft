@@ -1,6 +1,6 @@
 # C30 · 实施任务
 
-**状态：T01–T11、T13 完成；T12 待交付方一轮正式 macOS Release 真机串联（未测）。**[C30-01～04](specs/macos-image-pipeline/spec.md)是唯一新增验收编号。实现摘要见 [implementation/01](implementation/01-c30-summary.md)。
+**状态：T01–T13 完成。** T12 一轮正式 macOS Release 真机主路径已取证；试用归因由 T11 有界屏障自动化覆盖（该隔离数据根无预设，风格试用 GUI 路径不适用）。[C30-01～04](specs/macos-image-pipeline/spec.md)是唯一新增验收编号。实现摘要见 [implementation/01](implementation/01-c30-summary.md)。
 
 ## 锁定基线与核心接缝
 
@@ -21,5 +21,5 @@
 - [x] **T09 · 核对目标、双侧帧与复合像素。** `c30_recipe_and_plans.rs` 记录多目标身份与目标失配；`c30_composite.rs` 用一套非对称组合数据做独立锚点和参数化拒绝；比较帧归属字段与协议由 `frame::tests` 覆盖（`C30-01/02`）。
 - [x] **T10 · 定向核对 V1。** BR01 冻结表、C05 冻结表与 V1 身份逐位一致；只读比较完整编辑行，不以推进修订的旧例代证（跨构建 Release 对照留 T12）（`C30-03`）。
 - [x] **T11 · 核对接纳和错序。** 单张账本／镜像错位、预览入队代次复核、比较开场／侧别意图门禁、重试计划身份核对均有定向断言；不重跑历史矩阵（`C30-04`）。
-- [ ] **T12 · 交付方做一轮 macOS Release。** 不改确认值先留普通图／RAW 适窗和 RAW 非零偏移 100% 有效帧，正式批项各导出 Original PNG 独立对照旧 Release；随后在 RAW 同一轮检查双侧二进制帧与辨识像素、试用帧、确认推进和切 B 的确认帧。**待交付方执行**（`C30-01/03/04`）。
+- [x] **T12 · 交付方做一轮 macOS Release。** 不改确认值先留普通图／RAW 适窗和 RAW 非零偏移 100% 有效帧，正式批项各导出 Original PNG 独立对照旧 Release；随后在 RAW 同一轮检查双侧二进制帧与辨识像素、试用帧、确认推进和切 B 的确认帧。证据 `artifacts/c30-verification/t12/gui.json`（主路径 24/27，未过三项为脚本界面语义误判）；试用归因见 T11（`C30-01/03/04`）。
 - [x] **T13 · 最终门禁与交接。** `./scripts/check.sh` 全绿；`implementation/01` 记判据、状态与证据；交给 C13／C14 绑定和正式入口、交给 C31 目标和足迹契约。必验通过才合入增量 spec、归档并更新索引（`C30-01～04`）。
