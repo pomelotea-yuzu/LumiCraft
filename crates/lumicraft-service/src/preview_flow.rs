@@ -98,13 +98,24 @@ impl EditorService {
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
         let local_lut = self.prepare_local_lut(&snapshot)?;
+        let person = crate::person::resolve_person_attachment(self, &snapshot)?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
-        let plan =
-            RenderPlan::compile_with_local_lut(&snapshot, target, &inputs, local_lut.as_ref())?;
+        let plan = match person.as_ref() {
+            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
+                &snapshot,
+                target,
+                &inputs,
+                Some(&attachment.binding),
+                local_lut.as_ref(),
+            )?,
+            None => {
+                RenderPlan::compile_with_local_lut(&snapshot, target, &inputs, local_lut.as_ref())?
+            }
+        };
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
-        gate.request_with_lut(
+        let decision = gate.request_with_lut(
             identity,
             seq,
             plan.plan_id,
@@ -114,7 +125,9 @@ impl EditorService {
             local_lut,
             None,
             None,
-        )
+        )?;
+        gate.bind_person(seq, person.as_ref());
+        Ok(decision)
     }
 
     pub fn bump_view_generation(&self) -> u64 {
@@ -271,13 +284,24 @@ impl EditorService {
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
         let local_lut = self.prepare_local_lut(&snapshot)?;
+        let person = crate::person::resolve_person_attachment(self, &snapshot)?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
-        let plan =
-            RenderPlan::compile_with_local_lut(&snapshot, target, &inputs, local_lut.as_ref())?;
+        let plan = match person.as_ref() {
+            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
+                &snapshot,
+                target,
+                &inputs,
+                Some(&attachment.binding),
+                local_lut.as_ref(),
+            )?,
+            None => {
+                RenderPlan::compile_with_local_lut(&snapshot, target, &inputs, local_lut.as_ref())?
+            }
+        };
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
-        gate.request_with_lut(
+        let decision = gate.request_with_lut(
             identity,
             seq,
             plan.plan_id,
@@ -287,7 +311,9 @@ impl EditorService {
             local_lut,
             None,
             None,
-        )
+        )?;
+        gate.bind_person(seq, person.as_ref());
+        Ok(decision)
     }
 
     /// 带构图回执的预览请求：**先核对同代几何，再取票**（C06 T07）。
@@ -342,6 +368,7 @@ impl EditorService {
             Some(&superseded),
             task.analysis_binding.as_ref(),
             task.local_lut.as_ref(),
+            task.person.as_ref().map(|attachment| &attachment.binding),
         )?;
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。

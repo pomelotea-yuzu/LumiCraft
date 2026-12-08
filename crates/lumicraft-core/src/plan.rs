@@ -14,7 +14,10 @@
 
 use std::sync::Arc;
 
-use crate::analysis::{AnalysisBinding, AnalysisError, AnalysisRequestKey, extend_canonical};
+use crate::analysis::{
+    AnalysisBinding, AnalysisError, AnalysisRequestKey, PersonMaskBinding, extend_canonical,
+    extend_person_canonical,
+};
 use crate::composite::{CompositeBinding, CompositeError, extend_composite_canonical};
 use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand};
 use crate::external::{
@@ -84,6 +87,7 @@ impl ImageVersions {
                 | crate::PREVIOUS_ENGINE_VERSION
                 | crate::ENGINE_VERSION
                 | crate::LUT_ENGINE_VERSION
+                | crate::PERSON_ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -115,6 +119,9 @@ impl ImageVersions {
             crate::document::LUT_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::LUT_ENGINE_VERSION
             }
+            crate::document::PERSON_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::PERSON_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -125,11 +132,16 @@ impl ImageVersions {
     #[must_use]
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
-        versions.engine = if document.local_lut.is_some() {
-            crate::LUT_ENGINE_VERSION.to_string()
-        } else {
-            crate::ENGINE_VERSION.to_string()
-        };
+        versions.engine =
+            if document.local_regions.iter().any(|region| {
+                matches!(region.geometry, crate::local::RegionGeometry::Person { .. })
+            }) {
+                crate::PERSON_ENGINE_VERSION.to_string()
+            } else if document.local_lut.is_some() {
+                crate::LUT_ENGINE_VERSION.to_string()
+            } else {
+                crate::ENGINE_VERSION.to_string()
+            };
         versions
     }
 
@@ -538,7 +550,10 @@ impl ImagingSnapshot {
     /// 带槽文档仍按基础语义计算上游身份，LUT 步骤由配方在下游另行追加。
     #[must_use]
     fn imaging_engine(&self) -> &str {
-        if self.versions.engine == crate::LUT_ENGINE_VERSION {
+        if matches!(
+            self.versions.engine.as_str(),
+            crate::LUT_ENGINE_VERSION | crate::PERSON_ENGINE_VERSION
+        ) {
             crate::ENGINE_VERSION
         } else {
             &self.versions.engine
@@ -991,6 +1006,8 @@ pub struct ImageRecipe {
     repair_spots: Vec<crate::repair::RepairSpot>,
     /// BR03：仅在显式窄编译入口装配；正式入口恒为 `None`。
     analysis: Option<AnalysisBinding>,
+    /// C14：已解析并核对的确认人物覆盖，仅随确切方案附件装配。
+    person: Option<PersonMaskBinding>,
     /// C30：显式复合绑定，仅在窄编译入口装配；无绑定时旧路径不变。
     composite: Option<CompositeBinding>,
     /// C13：已核验的单 LUT 步骤；零强度与无槽都不装配。
@@ -1005,10 +1022,15 @@ impl ImageRecipe {
     /// # Errors
     ///
     /// 有引用却无绑定、引用与绑定不一致、槽位重复或解释不受支持。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "一次按既有顺序逐项解释并校验绑定，拆开反而会丢掉错误优先级"
+    )]
     fn of(
         snapshot: &ImagingSnapshot,
         inputs: &[Arc<BoundInput>],
         analysis: Option<&AnalysisBinding>,
+        person: Option<&PersonMaskBinding>,
         composite: Option<(&CompositeBinding, &AnalysisRequestKey)>,
         local_lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
@@ -1044,6 +1066,25 @@ impl ImageRecipe {
                 reference.interpretation,
             ));
         }
+        // C14：方案里有启用的人物区时必须有按确切前缀解析出的附件；附件不能自证。
+        let person_binding = match person {
+            Some(binding) => {
+                if binding.reference().source_hex != snapshot.source.as_hex()
+                    || binding.reference().develop_key != snapshot.develop_key()
+                {
+                    return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
+                }
+                Some(binding.clone())
+            }
+            None => None,
+        };
+        let needs_person = snapshot.local_regions.iter().any(|region| {
+            region.is_effective()
+                && matches!(region.geometry, crate::local::RegionGeometry::Person { .. })
+        });
+        if needs_person && person_binding.is_none() {
+            return Err(PlanError::Analysis(AnalysisError::MissingPersonObject));
+        }
         // 复合绑定在曲线后、混色前插入唯一一个类型化步骤；校验请求键与内容自洽。
         let composite_binding = match composite {
             Some((binding, expected)) => {
@@ -1077,6 +1118,9 @@ impl ImageRecipe {
         if let Some(binding) = analysis {
             extend_canonical(&mut canonical, binding);
         }
+        if let Some(binding) = person_binding.as_ref() {
+            extend_person_canonical(&mut canonical, binding);
+        }
         if let Some(binding) = composite_binding.as_ref() {
             extend_composite_canonical(&mut canonical, binding);
         }
@@ -1104,6 +1148,7 @@ impl ImageRecipe {
             local_regions: snapshot.local_regions.clone(),
             repair_spots: snapshot.repair_spots.clone(),
             analysis: analysis.cloned(),
+            person: person_binding,
             composite: composite_binding,
             local_lut: local_lut_binding,
             #[cfg(test)]
@@ -1226,6 +1271,11 @@ impl ImageRecipe {
         self.analysis.as_ref()
     }
 
+    /// C14：已解析的确认人物覆盖；正式入口按方案附件装配。
+    pub(crate) const fn person(&self) -> Option<&PersonMaskBinding> {
+        self.person.as_ref()
+    }
+
     /// C30：显式复合绑定；无绑定时恒为 `None`。
     pub(crate) const fn composite(&self) -> Option<&CompositeBinding> {
         self.composite.as_ref()
@@ -1265,7 +1315,7 @@ impl ImageRecipe {
         inputs: &[Arc<BoundInput>],
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, None)
+        Self::of(snapshot, inputs, None, None, None, None)
     }
 
     /// 带已核验单 LUT 附件的配方编译：文档引用与附件的规范内容、解释必须吻合。
@@ -1281,7 +1331,7 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, lut)
+        Self::of(snapshot, inputs, None, None, None, lut)
     }
 
     /// 带已确认分析绑定的配方编译。期望键由服务侧从确切修订独立推导，附件不能自证。
@@ -1302,7 +1352,7 @@ impl ImageRecipe {
         {
             return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
         }
-        Self::of(snapshot, inputs, Some(binding), None, None)
+        Self::of(snapshot, inputs, Some(binding), None, None, None)
     }
 
     /// 带显式复合绑定的配方编译：覆盖度请求键由服务侧独立推导，附件不能自证。
@@ -1317,7 +1367,14 @@ impl ImageRecipe {
         expected: &AnalysisRequestKey,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, Some((binding, expected)), None)
+        Self::of(
+            snapshot,
+            inputs,
+            None,
+            None,
+            Some((binding, expected)),
+            None,
+        )
     }
 
     /// 带复合绑定与单 LUT 附件的窄编译入口：两者都在曲线后共享配方接缝。
@@ -1333,7 +1390,7 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, Some((binding, expected)), lut)
+        Self::of(snapshot, inputs, None, None, Some((binding, expected)), lut)
     }
 
     /// 同时带分析绑定与单 LUT 附件的窄编译入口。
@@ -1355,7 +1412,7 @@ impl ImageRecipe {
         {
             return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
         }
-        Self::of(snapshot, inputs, Some(binding), None, lut)
+        Self::of(snapshot, inputs, Some(binding), None, None, lut)
     }
 
     /// 同时带分析与复合绑定的窄编译入口（复合夹具可叠加确认蒙版）。
@@ -1382,9 +1439,26 @@ impl ImageRecipe {
             snapshot,
             inputs,
             Some(binding),
+            None,
             Some((composite, composite_expected)),
             None,
         )
+    }
+
+    /// C14 正式配方入口：按确切方案解析的人物覆盖与单 LUT 一起进入同一配方。
+    /// 人物附件绑定实际显影前缀；LUT 仍在曲线后、混色前的既有顺序。
+    ///
+    /// # Errors
+    ///
+    /// 有启用人物区却没有附件、附件与实际源／显影不符，或 LUT 引用无附件。
+    pub fn compile_with_person_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, person, None, lut)
     }
 }
 
@@ -1495,6 +1569,22 @@ impl RenderPlan {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_local_lut(snapshot, inputs, lut)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// C14 正式目标计划入口：从同一份带人物与 LUT 的配方编出本目标的执行计划。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_person_and_local_lut`] 与目标几何错误。
+    pub fn compile_with_person_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_person_and_local_lut(snapshot, inputs, person, lut)?;
         Self::from_recipe(recipe, snapshot, target)
     }
 

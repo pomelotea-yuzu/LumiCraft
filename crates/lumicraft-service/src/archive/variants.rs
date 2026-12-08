@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::person_mask::PERSON_SCHEMA_SQL;
 use super::{
     ARCHIVE_USER_VERSION, Archive, ArchiveError, IncompatibleReason, Lookup, PRESET_MIGRATION_FROM,
     PRESET_SCHEMA_SQL, SourceBinding, StoredRecord, interpret_record, interpret_record_variant,
@@ -129,6 +130,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_preset_table"))?;
     conn.execute_batch(LUT_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_lut_index"))?;
+    conn.execute_batch(PERSON_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_person_mask"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -143,7 +146,30 @@ pub(crate) fn migrate_to_current(
     if version < 3 {
         migrate_v3(conn, data_dir, version)?;
     }
-    migrate_v4(conn, data_dir, version)
+    if version < 4 {
+        migrate_v4(conn, data_dir, version)?;
+    }
+    if version < 5 {
+        migrate_v5(conn, data_dir, version)?;
+    }
+    Ok(())
+}
+
+/// v4 → v5：持锁备份后只加确认人物覆盖表，不迁写方案行或当前方案指针。
+fn migrate_v5(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    if version >= 4 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("person_migrate_begin"))?;
+    tx.execute_batch(PERSON_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("person_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("person_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("person_migrate_commit"))
 }
 
 /// v3 → v4：持锁备份后只加 LUT 索引表，`photo_edit`／`photo_source` 一行不碰。
@@ -158,7 +184,7 @@ fn migrate_v4(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<()
         .map_err(|_| ArchiveError::Init("lut_migrate_begin"))?;
     tx.execute_batch(LUT_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("lut_migrate_schema"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 4)
         .map_err(|_| ArchiveError::Init("lut_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("lut_migrate_commit"))
@@ -260,7 +286,7 @@ pub(crate) fn migrate_v3(
              ON photo_edit (source_path, source_sha256);",
     )
     .map_err(|_| ArchiveError::Init("variant_migrate_index"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 3)
         .map_err(|_| ArchiveError::Init("variant_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("variant_migrate_commit"))
@@ -689,123 +715,20 @@ impl Archive {
         if revision == 0 || !versions.accepts_document_schema(document.schema) {
             return Err(ArchiveError::Write("sync_document_version"));
         }
-        let json = document
-            .to_json()
-            .map_err(|_| ArchiveError::Write("sync_encode_document"))?;
-        let versions_text = serde_json::to_string(versions)
-            .map_err(|_| ArchiveError::Write("sync_encode_versions"))?;
-        let revision_i64 =
-            i64::try_from(revision).map_err(|_| ArchiveError::Write("sync_revision"))?;
         let mut guard = self.connection()?;
         let conn: &mut Connection = &mut guard;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| ArchiveError::Write("sync_begin"))?;
-        ensure_source(&tx, binding)?;
-        let id = variant_id.unwrap_or(LEGACY_VARIANT_ID);
-        let token = new_id("r");
-        let photo_id = if let Some(old) = expected {
-            let old_i64 =
-                i64::try_from(old).map_err(|_| ArchiveError::Write("sync_old_revision"))?;
-            let update_sql = if id.is_empty() {
-                "UPDATE photo_edit
-                    SET revision = ?2, revision_token = ?3, document = ?4,
-                        document_schema = ?5, image_versions = ?6, updated_at = ?7
-                  WHERE source_path = ?1 AND source_sha256 = ?8 AND revision = ?9"
-            } else {
-                "UPDATE photo_edit
-                    SET revision = ?2, revision_token = ?3, document = ?4,
-                        document_schema = ?5, image_versions = ?6, updated_at = ?7
-                  WHERE source_path = ?1 AND source_sha256 = ?8
-                    AND variant_id = ?9 AND revision = ?10"
-            };
-            let params: Vec<rusqlite::types::Value> = vec![
-                rusqlite::types::Value::Blob(binding.path_bytes().to_vec()),
-                revision_i64.into(),
-                token.clone().into(),
-                json.clone().into(),
-                document.schema.into(),
-                versions_text.clone().into(),
-                now_seconds().into(),
-                binding.sha256.clone().into(),
-                old_i64.into(),
-            ];
-            let params = if id.is_empty() {
-                params
-            } else {
-                let mut params = params;
-                params.push(rusqlite::types::Value::Text(id.to_string()));
-                params
-            };
-            let changed = tx
-                .execute(update_sql, rusqlite::params_from_iter(params))
-                .map_err(|_| ArchiveError::Write("sync_update"))?;
-            if changed != 1 {
-                drop(tx);
-                return Err(ArchiveError::Rejected);
+        match save_exact_variant_in(
+            &tx, binding, variant_id, expected, revision, document, versions,
+        ) {
+            Ok(saved) => {
+                commit_barrier(tx, self)?;
+                Ok(saved)
             }
-            tx.query_row(
-                "SELECT photo_id FROM photo_edit
-                  WHERE source_path = ?1 AND source_sha256 = ?2 AND revision = ?3",
-                params![binding.path_bytes(), binding.sha256, revision_i64],
-                |row| row.get(0),
-            )
-            .map_err(|_| ArchiveError::Write("sync_updated_id"))?
-        } else {
-            let clean_sql = if id.is_empty() {
-                "SELECT COUNT(*) FROM photo_edit
-                  WHERE source_path = ?1 AND source_sha256 = ?2"
-            } else {
-                "SELECT COUNT(*) FROM photo_edit
-                  WHERE source_path = ?1 AND source_sha256 = ?2 AND variant_id = ?3"
-            };
-            let clean_params = if id.is_empty() {
-                params![binding.path_bytes(), binding.sha256]
-            } else {
-                params![binding.path_bytes(), binding.sha256, id]
-            };
-            let others: i64 = tx
-                .query_row(clean_sql, clean_params, |row| row.get(0))
-                .map_err(|_| ArchiveError::Write("sync_clean_probe"))?;
-            if others != 0 {
-                drop(tx);
-                return Err(ArchiveError::Rejected);
-            }
-            let id = if id.is_empty() {
-                new_id("v")
-            } else {
-                id.to_string()
-            };
-            tx.execute(
-                "INSERT INTO photo_edit (
-                     source_id, source_path, source_sha256, variant_id, variant_name,
-                     revision, revision_token, document_schema, image_versions, document, updated_at
-                 ) SELECT source_id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-                     FROM photo_source
-                  WHERE source_path = ?2 AND source_sha256 = ?3",
-                params![
-                    0_i64,
-                    binding.path_bytes(),
-                    binding.sha256,
-                    id,
-                    DEFAULT_VARIANT_NAME,
-                    revision_i64,
-                    token,
-                    document.schema,
-                    versions_text,
-                    json,
-                    now_seconds(),
-                ],
-            )
-            .map_err(|_| ArchiveError::Write("sync_insert"))?;
-            tx.last_insert_rowid()
-        };
-        commit_barrier(tx, self)?;
-        Ok(VariantSave {
-            photo_id,
-            revision,
-            revision_token: token,
-        })
+            Err(error) => Err(error),
+        }
     }
 
     /// 指定方案的当前修订标识；无档返回 `None`。
@@ -818,7 +741,128 @@ impl Archive {
         let row = read_row(&conn, binding, variant_id)?;
         Ok(row.map(|row| row.revision_token))
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_exact_variant_in(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &SourceBinding,
+    variant_id: Option<&str>,
+    expected: Option<u64>,
+    revision: u64,
+    document: &EditDocument,
+    versions: &ImageVersions,
+) -> Result<VariantSave, ArchiveError> {
+    let json = document
+        .to_json()
+        .map_err(|_| ArchiveError::Write("sync_encode_document"))?;
+    let versions_text =
+        serde_json::to_string(versions).map_err(|_| ArchiveError::Write("sync_encode_versions"))?;
+    let revision_i64 = i64::try_from(revision).map_err(|_| ArchiveError::Write("sync_revision"))?;
+    ensure_source(tx, binding)?;
+    let id = variant_id.unwrap_or(LEGACY_VARIANT_ID);
+    let token = new_id("r");
+    let photo_id = if let Some(old) = expected {
+        let old_i64 = i64::try_from(old).map_err(|_| ArchiveError::Write("sync_old_revision"))?;
+        let update_sql = if id.is_empty() {
+            "UPDATE photo_edit
+                    SET revision = ?2, revision_token = ?3, document = ?4,
+                        document_schema = ?5, image_versions = ?6, updated_at = ?7
+                  WHERE source_path = ?1 AND source_sha256 = ?8 AND revision = ?9"
+        } else {
+            "UPDATE photo_edit
+                    SET revision = ?2, revision_token = ?3, document = ?4,
+                        document_schema = ?5, image_versions = ?6, updated_at = ?7
+                  WHERE source_path = ?1 AND source_sha256 = ?8
+                    AND variant_id = ?9 AND revision = ?10"
+        };
+        let params: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Blob(binding.path_bytes().to_vec()),
+            revision_i64.into(),
+            token.clone().into(),
+            json.clone().into(),
+            document.schema.into(),
+            versions_text.clone().into(),
+            now_seconds().into(),
+            binding.sha256.clone().into(),
+            old_i64.into(),
+        ];
+        let params = if id.is_empty() {
+            params
+        } else {
+            let mut params = params;
+            params.push(rusqlite::types::Value::Text(id.to_string()));
+            params
+        };
+        let changed = tx
+            .execute(update_sql, rusqlite::params_from_iter(params))
+            .map_err(|_| ArchiveError::Write("sync_update"))?;
+        if changed != 1 {
+            return Err(ArchiveError::Rejected);
+        }
+        tx.query_row(
+            "SELECT photo_id FROM photo_edit
+                  WHERE source_path = ?1 AND source_sha256 = ?2 AND revision = ?3",
+            params![binding.path_bytes(), binding.sha256, revision_i64],
+            |row| row.get(0),
+        )
+        .map_err(|_| ArchiveError::Write("sync_updated_id"))?
+    } else {
+        let clean_sql = if id.is_empty() {
+            "SELECT COUNT(*) FROM photo_edit
+                  WHERE source_path = ?1 AND source_sha256 = ?2"
+        } else {
+            "SELECT COUNT(*) FROM photo_edit
+                  WHERE source_path = ?1 AND source_sha256 = ?2 AND variant_id = ?3"
+        };
+        let clean_params = if id.is_empty() {
+            params![binding.path_bytes(), binding.sha256]
+        } else {
+            params![binding.path_bytes(), binding.sha256, id]
+        };
+        let others: i64 = tx
+            .query_row(clean_sql, clean_params, |row| row.get(0))
+            .map_err(|_| ArchiveError::Write("sync_clean_probe"))?;
+        if others != 0 {
+            return Err(ArchiveError::Rejected);
+        }
+        let id = if id.is_empty() {
+            new_id("v")
+        } else {
+            id.to_string()
+        };
+        tx.execute(
+            "INSERT INTO photo_edit (
+                     source_id, source_path, source_sha256, variant_id, variant_name,
+                     revision, revision_token, document_schema, image_versions, document, updated_at
+                 ) SELECT source_id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                     FROM photo_source
+                  WHERE source_path = ?2 AND source_sha256 = ?3",
+            params![
+                0_i64,
+                binding.path_bytes(),
+                binding.sha256,
+                id,
+                DEFAULT_VARIANT_NAME,
+                revision_i64,
+                token,
+                document.schema,
+                versions_text,
+                json,
+                now_seconds(),
+            ],
+        )
+        .map_err(|_| ArchiveError::Write("sync_insert"))?;
+        tx.last_insert_rowid()
+    };
+    Ok(VariantSave {
+        photo_id,
+        revision,
+        revision_token: token,
+    })
+}
+
+impl Archive {
     fn source_changed_or_clean(&self, binding: &SourceBinding) -> Result<Lookup, ArchiveError> {
         let conn = self.connection()?;
         let others: i64 = conn
@@ -864,7 +908,10 @@ fn ensure_source(
     Ok(())
 }
 
-fn commit_barrier(tx: rusqlite::Transaction<'_>, archive: &Archive) -> Result<(), ArchiveError> {
+pub(crate) fn commit_barrier(
+    tx: rusqlite::Transaction<'_>,
+    archive: &Archive,
+) -> Result<(), ArchiveError> {
     if let Some(barrier) = &archive.barrier {
         barrier
             .wait_inside_transaction()

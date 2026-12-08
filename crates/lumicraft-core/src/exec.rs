@@ -9,7 +9,7 @@
 //! 缩放是工作空间里的盒式面积平均，且对**预乘样本**求值后再还原（选型 §1）——
 //! 直接平均非预乘 RGB 会让透明像素把颜色"白送"进边缘。
 
-use crate::analysis::{AnalysisBinding, AnalysisError};
+use crate::analysis::{AnalysisBinding, AnalysisError, PersonMaskBinding};
 use crate::composite::CompositeBinding;
 use crate::curve::CurveOps;
 use crate::document::{CropRect, Framing};
@@ -253,6 +253,8 @@ pub struct Composition {
     pub repair_spots: Vec<RepairSpot>,
     /// BR03：显式带分析绑定编译时才有值；正式入口恒为 `None`。
     pub analysis: Option<AnalysisBinding>,
+    /// C14：随确切方案解析的确认人物覆盖；无人物区时为 `None`。
+    pub person: Option<PersonMaskBinding>,
 }
 
 impl Composition {
@@ -275,6 +277,7 @@ impl Composition {
             local_regions: config.local_regions().to_vec(),
             repair_spots: config.repair_spots().to_vec(),
             analysis: config.analysis().cloned(),
+            person: config.person().cloned(),
         }
     }
 
@@ -284,6 +287,7 @@ impl Composition {
         self.framing.is_neutral()
             && self.crop.is_none()
             && self.analysis.is_none()
+            && self.person.is_none()
             && !self.local_regions.iter().any(LocalRegion::is_effective)
     }
 
@@ -598,12 +602,21 @@ fn execute_with(
     let bounds = (input.width(), input.height());
     // 局部算子编译一次：索引按源足迹建，预览与导出、各目标共用同一份权重。
     // 带分析绑定时先核对实际工作图尺寸，不符就拒绝，不把结果改挂到新键上。
-    let local = LocalOps::compile_with_analysis(
-        &composition.local_regions,
-        bounds,
-        composition.analysis.as_ref(),
-    )
-    .map_err(ExecError::Analysis)?;
+    let local = if let Some(person) = composition.person.as_ref() {
+        LocalOps::compile_with_person(
+            &composition.local_regions,
+            bounds,
+            std::slice::from_ref(person),
+        )
+        .map_err(ExecError::Analysis)?
+    } else {
+        LocalOps::compile_with_analysis(
+            &composition.local_regions,
+            bounds,
+            composition.analysis.as_ref(),
+        )
+        .map_err(ExecError::Analysis)?
+    };
     // 有构图角时走反投取样路径：S 上的算子先做完，再按 O 像素中心反查源点。
     if !composition.framing.is_neutral() {
         return execute_rotated(

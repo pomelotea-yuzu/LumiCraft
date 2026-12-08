@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::{AnalysisBinding, AnalysisError};
+use crate::analysis::{AnalysisBinding, AnalysisError, CoverageMap, PersonMaskBinding};
 use crate::document::{DocumentError, GradientEnd};
 use crate::param::{ParamSet, ParamValue, SourceKind, spec_for_str};
 
@@ -55,6 +55,12 @@ pub enum RegionGeometry {
     },
     /// 画笔：按时间排序的加画／擦除笔画。
     Brush { strokes: Vec<BrushStroke> },
+    /// 确认人物覆盖：对象本体在有版本档库中，文档只存稳定引用与按序手修。
+    /// 允许首笔擦除基础覆盖，因为基础蒙版本身已经是加画区。
+    Person {
+        object_id: String,
+        strokes: Vec<BrushStroke>,
+    },
 }
 
 impl RegionGeometry {
@@ -65,6 +71,7 @@ impl RegionGeometry {
             Self::Linear { .. } => "linear",
             Self::Radial { .. } => "radial",
             Self::Brush { .. } => "brush",
+            Self::Person { .. } => "person",
         }
     }
 
@@ -74,6 +81,7 @@ impl RegionGeometry {
         match self {
             Self::Linear { .. } | Self::Radial { .. } => true,
             Self::Brush { strokes } => !strokes.is_empty(),
+            Self::Person { object_id, .. } => !object_id.is_empty(),
         }
     }
 }
@@ -235,20 +243,13 @@ impl LocalRegion {
                 }
             }
             RegionGeometry::Brush { strokes } => {
-                if strokes.len() > MAX_LOCAL_STROKES {
-                    return Err(DocumentError::LocalBrushLimits);
-                }
-                if strokes.first().is_some_and(|stroke| stroke.erase) {
+                validate_strokes(strokes, false)?;
+            }
+            RegionGeometry::Person { object_id, strokes } => {
+                if object_id.is_empty() {
                     return Err(DocumentError::LocalGeometry);
                 }
-                let mut total = 0usize;
-                for stroke in strokes {
-                    stroke.validate()?;
-                    total += stroke.point_count();
-                }
-                if total > MAX_LOCAL_POINTS {
-                    return Err(DocumentError::LocalBrushLimits);
-                }
+                validate_strokes(strokes, true)?;
             }
         }
         for (key, value) in self.params.iter() {
@@ -262,6 +263,24 @@ impl LocalRegion {
         }
         Ok(())
     }
+}
+
+fn validate_strokes(strokes: &[BrushStroke], allow_first_erase: bool) -> Result<(), DocumentError> {
+    if strokes.len() > MAX_LOCAL_STROKES {
+        return Err(DocumentError::LocalBrushLimits);
+    }
+    if !allow_first_erase && strokes.first().is_some_and(|stroke| stroke.erase) {
+        return Err(DocumentError::LocalGeometry);
+    }
+    let mut total = 0usize;
+    for stroke in strokes {
+        stroke.validate()?;
+        total += stroke.point_count();
+    }
+    if total > MAX_LOCAL_POINTS {
+        return Err(DocumentError::LocalBrushLimits);
+    }
+    Ok(())
 }
 
 #[allow(
@@ -580,13 +599,24 @@ impl BrushIndex {
         reason = "查询点来自源像素中心，行列都落在网格内"
     )]
     fn coverage(&self, x: f32, y: f32) -> f32 {
+        self.coverage_from(0.0, x, y)
+    }
+
+    /// 从一份已确认的基础覆盖开始按笔画顺序合成；人物区允许首笔擦除。
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "查询点来自源像素中心，行列都落在网格内"
+    )]
+    fn coverage_from(&self, base: f32, x: f32, y: f32) -> f32 {
         let col = (x / self.cell).floor().max(0.0) as usize;
         let row = (y / self.cell).floor().max(0.0) as usize;
         if col >= self.cols as usize || row >= self.rows as usize {
-            return 0.0;
+            return base;
         }
         let cell = &self.cells[row * self.cols as usize + col];
-        let mut coverage = 0.0f32;
+        let mut coverage = base;
         let mut current: Option<u32> = None;
         let mut stroke_max = 0.0f32;
         let mut visit = |index: u32| {
@@ -644,6 +674,10 @@ enum CompiledGeometry {
         feather: f32,
     },
     Brush(BrushIndex),
+    Person {
+        coverage: CoverageMap,
+        strokes: BrushIndex,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -665,6 +699,9 @@ impl CompiledRegion {
                 feather,
             } => radial_weight(*center, *radius_x, *radius_y, *feather, x, y),
             CompiledGeometry::Brush(index) => index.coverage(x, y),
+            CompiledGeometry::Person { coverage, strokes } => {
+                strokes.coverage_from(coverage.weight_at(x, y), x, y)
+            }
         }
     }
 
@@ -692,6 +729,53 @@ pub struct LocalOps {
     analysis: Option<AnalysisBinding>,
 }
 
+fn compile_region(
+    region: &LocalRegion,
+    extent: (u32, u32),
+    persons: &[PersonMaskBinding],
+) -> Result<Option<CompiledRegion>, AnalysisError> {
+    if !region.is_effective() {
+        return Ok(None);
+    }
+    let geometry = match &region.geometry {
+        RegionGeometry::Linear { start, end } => CompiledGeometry::Linear {
+            start: *start,
+            end: *end,
+        },
+        RegionGeometry::Radial {
+            center,
+            radius_x,
+            radius_y,
+            feather,
+        } => CompiledGeometry::Radial {
+            center: *center,
+            radius_x: *radius_x,
+            radius_y: *radius_y,
+            feather: *feather,
+        },
+        RegionGeometry::Brush { strokes } => {
+            CompiledGeometry::Brush(BrushIndex::build(strokes, extent))
+        }
+        RegionGeometry::Person { object_id, strokes } => {
+            let binding = persons
+                .iter()
+                .find(|binding| binding.reference().object_id == *object_id)
+                .ok_or(AnalysisError::MissingPersonObject)?;
+            binding.check_source_size(extent)?;
+            CompiledGeometry::Person {
+                coverage: binding.coverage().clone(),
+                strokes: BrushIndex::build(strokes, extent),
+            }
+        }
+    };
+    Ok(Some(CompiledRegion {
+        geometry,
+        ev: region.param("exposure.ev"),
+        highlights: region.param("tone.highlights"),
+        shadows: region.param("tone.shadows"),
+    }))
+}
+
 impl LocalOps {
     /// 从文档选区表编译；禁用、无形状或参数全中性的区不参与成像。
     ///
@@ -700,40 +784,37 @@ impl LocalOps {
     pub fn compile(regions: &[LocalRegion], extent: (u32, u32)) -> Self {
         let mut compiled = Vec::new();
         for region in regions {
-            if !region.is_effective() {
-                continue;
+            if let Ok(Some(region)) = compile_region(region, extent, &[]) {
+                compiled.push(region);
             }
-            let geometry = match &region.geometry {
-                RegionGeometry::Linear { start, end } => CompiledGeometry::Linear {
-                    start: *start,
-                    end: *end,
-                },
-                RegionGeometry::Radial {
-                    center,
-                    radius_x,
-                    radius_y,
-                    feather,
-                } => CompiledGeometry::Radial {
-                    center: *center,
-                    radius_x: *radius_x,
-                    radius_y: *radius_y,
-                    feather: *feather,
-                },
-                RegionGeometry::Brush { strokes } => {
-                    CompiledGeometry::Brush(BrushIndex::build(strokes, extent))
-                }
-            };
-            compiled.push(CompiledRegion {
-                geometry,
-                ev: region.param("exposure.ev"),
-                highlights: region.param("tone.highlights"),
-                shadows: region.param("tone.shadows"),
-            });
         }
         Self {
             regions: compiled,
             analysis: None,
         }
+    }
+
+    /// 带已确认人物覆盖的正式编译入口：人物引用没有解析到附件、或附件的 S 网格
+    /// 与实际工作图不一致时整次失败，不静默退化成无人物或全图蒙版。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`compile_region`]；人物覆盖对象缺失、版本或尺寸不符。
+    pub fn compile_with_person(
+        regions: &[LocalRegion],
+        extent: (u32, u32),
+        persons: &[PersonMaskBinding],
+    ) -> Result<Self, AnalysisError> {
+        let mut compiled = Vec::new();
+        for region in regions {
+            if let Some(region) = compile_region(region, extent, persons)? {
+                compiled.push(region);
+            }
+        }
+        Ok(Self {
+            regions: compiled,
+            analysis: None,
+        })
     }
 
     /// 从文档选区编译，并可绑定一份已核对的分析蒙版。
@@ -857,32 +938,11 @@ pub fn canonical_regions(
             }
             RegionGeometry::Brush { strokes } => {
                 body.push_str("brush:");
-                for stroke in strokes {
-                    let _ = write!(
-                        body,
-                        "{}:{}:{}:",
-                        u8::from(stroke.erase),
-                        canonical_f32(stroke.radius),
-                        canonical_f32(stroke.feather)
-                    );
-                    for (index, path) in stroke.paths.iter().enumerate() {
-                        if index > 0 {
-                            body.push('|');
-                        }
-                        for (point_index, point) in path.iter().enumerate() {
-                            if point_index > 0 {
-                                body.push(';');
-                            }
-                            let _ = write!(
-                                body,
-                                "{},{}",
-                                canonical_f32(point.x),
-                                canonical_f32(point.y)
-                            );
-                        }
-                    }
-                    body.push('/');
-                }
+                canonical_strokes(&mut body, strokes);
+            }
+            RegionGeometry::Person { object_id, strokes } => {
+                let _ = write!(body, "person:{object_id}:");
+                canonical_strokes(&mut body, strokes);
             }
         }
         body.push_str(":params=");
@@ -895,6 +955,35 @@ pub fn canonical_regions(
         parts.push(body);
     }
     parts.join("||")
+}
+
+fn canonical_strokes(body: &mut String, strokes: &[BrushStroke]) {
+    for stroke in strokes {
+        let _ = write!(
+            body,
+            "{}:{}:{}:",
+            u8::from(stroke.erase),
+            canonical_f32(stroke.radius),
+            canonical_f32(stroke.feather)
+        );
+        for (index, path) in stroke.paths.iter().enumerate() {
+            if index > 0 {
+                body.push('|');
+            }
+            for (point_index, point) in path.iter().enumerate() {
+                if point_index > 0 {
+                    body.push(';');
+                }
+                let _ = write!(
+                    body,
+                    "{},{}",
+                    canonical_f32(point.x),
+                    canonical_f32(point.y)
+                );
+            }
+        }
+        body.push('/');
+    }
 }
 
 fn canonical_f32(v: f32) -> u32 {

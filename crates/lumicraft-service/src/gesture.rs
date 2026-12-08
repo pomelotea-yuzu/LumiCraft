@@ -725,6 +725,40 @@ impl EditLedger {
         }
     }
 
+    /// C14：把已经由档库事务落定的确切文档作为新确认头发布。
+    /// 只由人物确认的提交仲裁调用；调用方必须先完成条件写，失败不得走这里。
+    ///
+    /// # Errors
+    ///
+    /// 冻结中或当前修订与预期不一致时不改账本。
+    pub fn publish_exact(
+        &mut self,
+        document: EditDocument,
+        revision: u64,
+        expected_revision: u64,
+    ) -> Result<(), LedgerError> {
+        if self.frozen_by != 0
+            || self.revision != expected_revision
+            || revision != expected_revision + 1
+        {
+            return Err(LedgerError::Frozen);
+        }
+        let key = document.content_key();
+        if key == self.confirmed.content_key {
+            return Err(LedgerError::NoGesture);
+        }
+        self.push_undo(self.confirmed.clone());
+        self.redo.clear();
+        self.revision = revision;
+        self.render_generation += 1;
+        self.confirmed = RevisionRecord {
+            revision,
+            content_key: key,
+            document,
+        };
+        Ok(())
+    }
+
     /// 取消草稿：令牌立刻失效，之后的迟到确认必须被拒（Esc／pointercancel）。
     ///
     /// # Errors

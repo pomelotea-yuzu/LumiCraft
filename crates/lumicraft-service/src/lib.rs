@@ -34,6 +34,7 @@ pub mod gesture;
 pub mod lut;
 mod lut_trial;
 pub mod patch;
+pub mod person;
 pub mod preset;
 pub mod preview;
 mod preview_flow;
@@ -110,6 +111,7 @@ pub use patch::{
     AdjustmentPatch, ApplyOutcome, LutPatch, LutPatchSelection, PATCH_FORMAT_VERSION,
     PATCH_FORMAT_VERSION_V2, PatchError, PatchValue,
 };
+pub use person::{PersonCandidateWire, PersonConfirmWire, PersonDetectionWire};
 pub use preset::PresetThumb;
 pub use preview::{
     Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame, PreviewTask,
@@ -320,6 +322,10 @@ pub struct EditorService {
     /// BR03 隔离测试接线：合成分析供应者。产品构建没有安装者。
     #[cfg(test)]
     analysis_provider: Mutex<Option<Arc<dyn AnalysisProvider>>>,
+    /// C14 当前代次的人物候选集；确认提交成功后才转成存档对象。
+    person_slot: Mutex<person::PersonSlot>,
+    /// C14 隔离测试接线：合成人物供应者；产品构建没有安装入口。
+    person_provider: Mutex<Option<Arc<dyn person::PersonProvider>>>,
     /// C26 同图比较会话：只持有不可变快照与独立侧别意图。
     compare: Mutex<Option<compare_flow::CompareState>>,
     /// FIX03 隔离测试接线：出片相位握手。产品构建没有安装者。
@@ -379,6 +385,8 @@ impl EditorService {
             compare: Mutex::new(None),
             #[cfg(test)]
             analysis_provider: Mutex::new(None),
+            person_slot: Mutex::new(person::PersonSlot::default()),
+            person_provider: Mutex::new(None),
             #[cfg(test)]
             export_probe: Mutex::new(export_probe::ExportProbeSlot::default()),
             #[cfg(debug_assertions)]
@@ -1365,12 +1373,22 @@ impl EditorService {
             return Err(ServiceError::Fault("target_is_source"));
         }
         let local_lut = self.prepare_local_lut(&snapshot)?;
-        let plan = RenderPlan::compile_with_local_lut(
-            &snapshot,
-            RenderTarget::Full,
-            &[],
-            local_lut.as_ref(),
-        )?;
+        let person = person::resolve_person_attachment(self, &snapshot)?;
+        let plan = match person.as_ref() {
+            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
+                &snapshot,
+                RenderTarget::Full,
+                &[],
+                Some(&attachment.binding),
+                local_lut.as_ref(),
+            )?,
+            None => RenderPlan::compile_with_local_lut(
+                &snapshot,
+                RenderTarget::Full,
+                &[],
+                local_lut.as_ref(),
+            )?,
+        };
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
             spec,
@@ -1381,6 +1399,8 @@ impl EditorService {
             ExportStart::Accepted(mut task) => {
                 task.plan_id.clone_from(&plan.plan_id);
                 gate.bind_plan(task.id, plan.plan_id);
+                gate.bind_person(task.id, person.clone());
+                task.person = person;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),
@@ -1421,9 +1441,10 @@ impl EditorService {
         cancel: Option<&dyn Fn() -> bool>,
         analysis: Option<&lumicraft_core::AnalysisBinding>,
         local_lut: Option<&lumicraft_core::VerifiedLut>,
+        person: Option<&lumicraft_core::PersonMaskBinding>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
-        let plan = match analysis {
-            Some(binding) => RenderPlan::compile_with_analysis_and_local_lut(
+        let plan = match (analysis, person) {
+            (Some(binding), _) => RenderPlan::compile_with_analysis_and_local_lut(
                 snapshot,
                 target,
                 inputs,
@@ -1431,7 +1452,16 @@ impl EditorService {
                 binding,
                 local_lut,
             )?,
-            None => RenderPlan::compile_with_local_lut(snapshot, target, inputs, local_lut)?,
+            (None, Some(attachment)) => RenderPlan::compile_with_person_and_local_lut(
+                snapshot,
+                target,
+                inputs,
+                Some(attachment),
+                local_lut,
+            )?,
+            (None, None) => {
+                RenderPlan::compile_with_local_lut(snapshot, target, inputs, local_lut)?
+            }
         };
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
@@ -1910,6 +1940,8 @@ pub struct FrozenExport {
     pub inputs: Vec<Arc<BoundInput>>,
     /// 票内已核验的 LUT 持有者；执行与重试不查本机索引。
     pub local_lut: Option<lumicraft_core::VerifiedLut>,
+    /// C14：票内已核验的确认人物覆盖与驻留租约。
+    pub person: Option<person::PersonAttachment>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

@@ -11,6 +11,8 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::plan::digest;
 
 /// 本轮唯一的规范结果类型：单通道覆盖度。
@@ -19,6 +21,13 @@ pub const COVERAGE_RESULT_TYPE: &str = "coverage.v1";
 pub const ANALYSIS_SPEC_VERSION: u32 = 1;
 /// 结果解释版本；改变取值语义时递增，不让旧蒙版冒充新解释。
 pub const COVERAGE_RESULT_VERSION: u32 = 1;
+/// C14 确认人物覆盖的规范结果类型。与 BR03 的测试消费者分开，避免同一份结果
+/// 被两种解释消费；两者共用 S 网格取样与双线性解释。
+pub const PERSON_COVERAGE_RESULT_TYPE: &str = "person.coverage.v1";
+/// 确认覆盖对象的存档／解释规范版本。
+pub const PERSON_MASK_SCHEMA_VERSION: u32 = 1;
+/// Vision 栅格到 S 的像素中心回投规范版本；改变取整或原点规则必须递增。
+pub const PERSON_MAPPING_VERSION: u32 = 1;
 
 /// 分析输入键。只描述输入，不描述结果内容，也不含服务接纳代次。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -58,7 +67,8 @@ impl AnalysisRequestKey {
 }
 
 /// 覆盖度栅格在方向校正后的 S 中覆盖的整数半开矩形（格边坐标）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CoverageRect {
     pub x0: u32,
     pub y0: u32,
@@ -95,6 +105,10 @@ pub enum AnalysisError {
     WeightOutOfRange,
     KeyMismatch,
     SourceSizeMismatch,
+    /// 文档引用了确认覆盖对象，但本次执行没有解析到对应附件。
+    MissingPersonObject,
+    /// 确认覆盖对象的绑定、尺寸或内容与文档引用不符。
+    PersonMaskMismatch,
 }
 
 impl core::fmt::Display for AnalysisError {
@@ -109,6 +123,8 @@ impl core::fmt::Display for AnalysisError {
             Self::WeightOutOfRange => "weight out of range",
             Self::KeyMismatch => "request key mismatch",
             Self::SourceSizeMismatch => "source size mismatch",
+            Self::MissingPersonObject => "missing confirmed person object",
+            Self::PersonMaskMismatch => "confirmed person object mismatch",
         };
         f.write_str(text)
     }
@@ -281,6 +297,132 @@ fn axis(f: f32, n: u32) -> (u32, u32, f32) {
     }
     let i = f.floor() as u32;
     (i, i + 1, f - i as f32)
+}
+
+/// 方案文档里保存的人物覆盖引用。
+///
+/// `object_id` 是确认时生成的稳定标识，不是检测序号；换人、重分析或更换样片都会
+/// 生成新对象。源／显影前缀与规范样点摘要用于独立核对实际输入，历史供应者版本
+/// 只作为来源记录，不要求等于当前运行环境。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonMaskRef {
+    pub object_id: String,
+    pub schema: u32,
+    pub source_hex: String,
+    pub develop_key: String,
+    pub source_size: (u32, u32),
+    pub rect: CoverageRect,
+    pub width: u32,
+    pub height: u32,
+    pub content_id: String,
+    pub mapping_version: u32,
+    pub provider_version: String,
+    /// 记录来源系统版本；不进成像身份，历史对象不因系统升级失效。
+    pub os_version: String,
+}
+
+impl PersonMaskRef {
+    /// 核对这条引用描述的是同一份确认覆盖；不检查当前供应者或系统版本。
+    ///
+    /// # Errors
+    ///
+    /// 版本、身份、尺寸或摘要不匹配。
+    pub fn validate(&self, coverage: &CoverageMap) -> Result<(), AnalysisError> {
+        if self.schema != PERSON_MASK_SCHEMA_VERSION
+            || self.object_id.is_empty()
+            || self.content_id.is_empty()
+        {
+            return Err(AnalysisError::PersonMaskMismatch);
+        }
+        let request = coverage.request();
+        if self.source_hex != request.source_hex
+            || self.develop_key != request.develop_key
+            || self.source_size != request.source_size
+            || request.result_type != PERSON_COVERAGE_RESULT_TYPE
+            || request.provider_version != self.provider_version
+            || request.spec_version != ANALYSIS_SPEC_VERSION
+        {
+            return Err(AnalysisError::PersonMaskMismatch);
+        }
+        if self.rect != coverage.rect()
+            || self.width != coverage.width()
+            || self.height != coverage.height()
+            || self.content_id != coverage.content_id()
+        {
+            return Err(AnalysisError::PersonMaskMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// 已解析、已核对的人物覆盖附件。只在正式编译入口装配；对象本体留在档库。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersonMaskBinding {
+    reference: PersonMaskRef,
+    coverage: CoverageMap,
+}
+
+impl PersonMaskBinding {
+    /// 引用与规范样点一起封装；不合法时不产生可用附件。
+    ///
+    /// # Errors
+    ///
+    /// 引用版本、请求键、栅格几何或内容摘要不一致。
+    pub fn new(reference: PersonMaskRef, coverage: CoverageMap) -> Result<Self, AnalysisError> {
+        reference.validate(&coverage)?;
+        Ok(Self {
+            reference,
+            coverage,
+        })
+    }
+
+    #[must_use]
+    pub const fn reference(&self) -> &PersonMaskRef {
+        &self.reference
+    }
+
+    #[must_use]
+    pub const fn coverage(&self) -> &CoverageMap {
+        &self.coverage
+    }
+
+    /// 内容与映射的规范文本；与显影键、接纳代次以及旧方案头分开。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        let mut parts = vec![
+            "person".to_string(),
+            PERSON_MASK_SCHEMA_VERSION.to_string(),
+            self.reference.object_id.clone(),
+            self.reference.mapping_version.to_string(),
+            self.reference.provider_version.clone(),
+        ];
+        parts.extend(self.coverage.canonical());
+        parts
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> String {
+        digest(&self.canonical())
+    }
+
+    /// 执行时核对工作图仍是该对象绑定的方向校正 S 网格。
+    ///
+    /// # Errors
+    ///
+    /// 实际工作图尺寸与存档引用不符。
+    pub fn check_source_size(&self, size: (u32, u32)) -> Result<(), AnalysisError> {
+        if self.reference.source_size != size {
+            return Err(AnalysisError::SourceSizeMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// 把人物覆盖附件追加到规范输入，供 `imaging_id` 与 `plan_id` 共用。
+pub fn extend_person_canonical(parts: &mut Vec<String>, binding: &PersonMaskBinding) {
+    parts.push("person".to_string());
+    parts.extend(binding.canonical());
 }
 
 /// 测试消费者：把一份已核对的覆盖度作为既有局部曝光步骤的额外权重来源。

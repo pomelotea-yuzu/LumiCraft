@@ -1,0 +1,907 @@
+//! C14 · 本地人物候选的真实离线供给与规范候选集。
+//!
+//! 平台适配只吃方向已校正的显影工作图导出的 SDR 代理，只交付低分辨率单实例
+//! 覆盖。Vision 对象不进文档、不进 IPC；候选集与 BR03 的代次仲裁共用一个
+//! 在途位，真正的确认覆盖由 [`crate::archive`] 有版本保存。
+
+use std::ffi::{c_char, c_uint, c_void};
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use lumicraft_core::{
+    ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageMap, CoverageRect, ImagingSnapshot,
+    LocalRegion, PERSON_COVERAGE_RESULT_TYPE, PERSON_MAPPING_VERSION, PERSON_MASK_SCHEMA_VERSION,
+    PersonMaskBinding, PersonMaskRef, RegionGeometry, RenderPlan, RenderTarget,
+};
+use lumicraft_io::AlphaHandling;
+use serde::{Deserialize, Serialize};
+
+use crate::analysis::{self, AnalysisDecision, AnalysisTicket as SlotTicket};
+use crate::archive::StoredPersonMask;
+use crate::budget::{BudgetKind, BudgetLease};
+use crate::{EditorService, ServiceError, lock};
+
+/// 首版只支持单人照片；供应者不得返回第二个可确认候选。
+const MAX_CANDIDATES: u32 = 1;
+const MAX_PROXY_EDGE: u32 = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+struct VisionCandidate {
+    instance: c_uint,
+    width: c_uint,
+    height: c_uint,
+    x0: c_uint,
+    y0: c_uint,
+    x1: c_uint,
+    y1: c_uint,
+    coverage: f32,
+}
+
+#[allow(unsafe_code)]
+type MaskCallback = unsafe extern "C" fn(c_uint, c_uint, c_uint, *const f32, *mut c_void);
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[link(name = "lc_vision_bridge", kind = "static")]
+unsafe extern "C" {
+    fn lc_vision_capabilities(version_out: *mut c_char, cap: usize, revision: *mut c_uint) -> i32;
+    fn lc_vision_segment(
+        rgba: *const u8,
+        width: c_uint,
+        height: c_uint,
+        max_candidates: c_uint,
+        callback: MaskCallback,
+        ctx: *mut c_void,
+        out: *mut VisionCandidate,
+        out_count: *mut c_uint,
+    ) -> i32;
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PersonCandidate {
+    instance: u32,
+    coverage: CoverageMap,
+    rect: CoverageRect,
+    fraction: f32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CandidateSet {
+    pub(crate) ticket: SlotTicket,
+    pub(crate) key: AnalysisRequestKey,
+    pub(crate) candidates: Vec<PersonCandidate>,
+    /// 候选样点与代理的租约随最后一位持有者归还。
+    pub(crate) _leases: Vec<Arc<BudgetLease>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PersonSlot {
+    pub(crate) candidates: Option<CandidateSet>,
+}
+
+/// 一个供 UI 点选的候选；`handle` 只在本代候选集内有效，不进存档。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonCandidateWire {
+    pub handle: String,
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    pub coverage: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonDetectionWire {
+    pub candidates: Vec<PersonCandidateWire>,
+    pub provider: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonConfirmWire {
+    pub object_id: String,
+    pub region_id: u32,
+    pub revision: u64,
+}
+
+/// 供应者只接收有界代理；平台状态用可区分的稳定码表达，不把失败变成空蒙版。
+pub trait PersonProvider: Send + Sync + Debug {
+    #[allow(dead_code)]
+    fn version(&self) -> String;
+    /// 从代理提取人物覆盖；首版只接受零个或一个实例。
+    ///
+    /// # Errors
+    ///
+    /// 平台不可用、失败、未检出、多实例或蒙版不可用。
+    fn segment(
+        &self,
+        proxy: &ProxyImage,
+        max_candidates: u32,
+    ) -> Result<Vec<RawCandidate>, ServiceError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct ProxyImage {
+    pub width: u32,
+    pub height: u32,
+    /// 紧凑 RGBA8，左上原点。
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawCandidate {
+    pub instance: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rect: CoverageRect,
+    pub samples: Vec<f32>,
+    pub fraction: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VisionProvider;
+
+/// 给桌面壳显示功能状态的只读探针；不打开图像、不分配候选。
+#[must_use]
+pub fn capabilities() -> (bool, String, u32) {
+    let provider = VisionProvider::version();
+    (VisionProvider::available(), provider, 1)
+}
+
+impl VisionProvider {
+    #[must_use]
+    pub(crate) fn version() -> String {
+        let mut buffer = [0u8; 256];
+        let mut revision = 0u32;
+        #[cfg(target_os = "macos")]
+        {
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = lc_vision_capabilities(
+                    buffer.as_mut_ptr().cast::<c_char>(),
+                    buffer.len(),
+                    std::ptr::from_mut(&mut revision),
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let text = b"vision.unsupported-platform\0";
+            buffer[..text.len()].copy_from_slice(text);
+        }
+        let end = buffer
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(buffer.len());
+        let base = String::from_utf8_lossy(&buffer[..end]).into_owned();
+        if base.is_empty() {
+            "vision.unknown".to_string()
+        } else {
+            format!("{base}.revision{revision}")
+        }
+    }
+
+    /// 可用性只做最小探针，不在导入时强加载旧系统缺失的类。
+    #[must_use]
+    pub(crate) fn available() -> bool {
+        let mut revision = 0u32;
+        #[cfg(target_os = "macos")]
+        {
+            #[allow(unsafe_code)]
+            unsafe {
+                lc_vision_capabilities(std::ptr::null_mut(), 0, std::ptr::from_mut(&mut revision))
+                    == 0
+                    && revision == 1
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = revision;
+            false
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn collect_mask(
+    instance: c_uint,
+    width: c_uint,
+    height: c_uint,
+    samples: *const f32,
+    ctx: *mut c_void,
+) {
+    if samples.is_null() || ctx.is_null() {
+        return;
+    }
+    let ctx = unsafe { &mut *(ctx.cast::<Vec<RawCandidate>>()) };
+    let count = (width as usize).saturating_mul(height as usize);
+    let borrowed = unsafe { std::slice::from_raw_parts(samples, count) };
+    ctx.push(RawCandidate {
+        instance,
+        width,
+        height,
+        rect: CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: width,
+            y1: height,
+        },
+        samples: borrowed.to_vec(),
+        fraction: 0.0,
+    });
+}
+
+impl PersonProvider for VisionProvider {
+    fn version(&self) -> String {
+        Self::version()
+    }
+
+    fn segment(
+        &self,
+        proxy: &ProxyImage,
+        max_candidates: u32,
+    ) -> Result<Vec<RawCandidate>, ServiceError> {
+        if !Self::available() {
+            return Err(ServiceError::Fault("person.provider_unavailable"));
+        }
+        let mut declared = vec![
+            VisionCandidate {
+                instance: 0,
+                width: 0,
+                height: 0,
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+                coverage: 0.0,
+            };
+            max_candidates as usize
+        ];
+        let mut masks: Vec<RawCandidate> = Vec::with_capacity(max_candidates as usize);
+        let mut count = 0u32;
+        #[cfg(target_os = "macos")]
+        {
+            #[allow(unsafe_code)]
+            let code = unsafe {
+                lc_vision_segment(
+                    proxy.rgba.as_ptr(),
+                    proxy.width,
+                    proxy.height,
+                    max_candidates,
+                    collect_mask,
+                    std::ptr::from_mut(&mut masks).cast::<c_void>(),
+                    declared.as_mut_ptr(),
+                    std::ptr::from_mut(&mut count),
+                )
+            };
+            match code {
+                0 => {}
+                1 => return Err(ServiceError::Fault("person.provider_unavailable")),
+                2 => return Err(ServiceError::Fault("person.no_person")),
+                4 => return Err(ServiceError::Fault("person.multiple_people")),
+                5 => return Err(ServiceError::Fault("person.invalid_mask")),
+                _ => return Err(ServiceError::Fault("person.provider_failed")),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &mut declared;
+            let _ = count;
+            return Err(ServiceError::Fault("person.provider_unavailable"));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut result = Vec::with_capacity(count as usize);
+        for meta in declared.iter().take(count as usize) {
+            let Some(mask) = masks
+                .iter()
+                .find(|candidate| candidate.instance == meta.instance)
+                .cloned()
+            else {
+                return Err(ServiceError::Fault("person.mask_missing"));
+            };
+            if mask.width != meta.width || mask.height != meta.height {
+                return Err(ServiceError::Fault("person.mask_shape"));
+            }
+            result.push(RawCandidate {
+                instance: meta.instance,
+                width: meta.width,
+                height: meta.height,
+                rect: CoverageRect {
+                    x0: meta.x0,
+                    y0: meta.y0,
+                    x1: meta.x1,
+                    y1: meta.y1,
+                },
+                samples: mask.samples,
+                fraction: meta.coverage,
+            });
+        }
+        Ok(result)
+    }
+}
+
+fn synthetic_provider(service: &EditorService) -> Option<Arc<dyn PersonProvider>> {
+    service
+        .person_provider
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(Arc::clone))
+}
+
+fn provider_version(service: &EditorService) -> String {
+    synthetic_provider(service).map_or_else(VisionProvider::version, |provider| provider.version())
+}
+
+fn segment(service: &EditorService, proxy: &ProxyImage) -> Result<Vec<RawCandidate>, ServiceError> {
+    match synthetic_provider(service) {
+        Some(provider) => provider.segment(proxy, MAX_CANDIDATES),
+        None => VisionProvider.segment(proxy, MAX_CANDIDATES),
+    }
+}
+
+/// 与 BR03 同一前缀身份，只把结果类型换成人物覆盖；下游参数不进键。
+pub(crate) fn person_request_key(
+    service: &EditorService,
+) -> Result<(AnalysisRequestKey, AnalysisDecision, Arc<crate::Session>), ServiceError> {
+    let version = provider_version(service);
+    let mut state = lock(&service.state)?;
+    let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+    let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+    let snapshot = lumicraft_io::snapshot_with_document(
+        &session.source,
+        ledger.confirmed(),
+        ledger.revision(),
+    );
+    snapshot.validate_params()?;
+    let mut key = analysis::canonical_request(
+        snapshot.source.as_hex(),
+        &snapshot.develop_key(),
+        session.source.effective_size,
+        &version,
+    );
+    key.result_type = PERSON_COVERAGE_RESULT_TYPE.to_string();
+    let activation = state.activation_id;
+    let decision = state.analysis.request(key.clone(), activation);
+    Ok((key, decision, session))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "代理尺寸与源窗口都已按边界钳制，整数换算在范围内"
+)]
+fn downscale(source: &lumicraft_io::Srgb8) -> ProxyImage {
+    let (sw, sh) = (source.width, source.height);
+    let long = sw.max(sh).max(1);
+    let scale = if long <= MAX_PROXY_EDGE {
+        1.0f64
+    } else {
+        f64::from(MAX_PROXY_EDGE) / f64::from(long)
+    };
+    let width = ((f64::from(sw) * scale).round() as u32).clamp(1, MAX_PROXY_EDGE);
+    let height = ((f64::from(sh) * scale).round() as u32).clamp(1, MAX_PROXY_EDGE);
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    for y in 0..height {
+        let y0 = ((u64::from(y) * u64::from(sh)) / u64::from(height)) as u32;
+        let y1 = (((u64::from(y) + 1) * u64::from(sh)) / u64::from(height)).max(u64::from(y0) + 1)
+            as u32;
+        for x in 0..width {
+            let x0 = ((u64::from(x) * u64::from(sw)) / u64::from(width)) as u32;
+            let x1 = (((u64::from(x) + 1) * u64::from(sw)) / u64::from(width))
+                .max(u64::from(x0) + 1) as u32;
+            let mut sums = [0u64; 4];
+            for row in y0..y1 {
+                let base = (row as usize) * (sw as usize) * 4;
+                for col in x0..x1 {
+                    let at = base + (col as usize) * 4;
+                    for (channel, sum) in sums.iter_mut().enumerate() {
+                        *sum += u64::from(source.rgba[at + channel]);
+                    }
+                }
+            }
+            let pixels = u64::from(x1 - x0) * u64::from(y1 - y0);
+            let out = (y as usize) * (width as usize) * 4 + (x as usize) * 4;
+            for (channel, sum) in sums.iter().enumerate() {
+                rgba[out + channel] = u8::try_from(sum / pixels).unwrap_or(u8::MAX);
+            }
+        }
+    }
+    ProxyImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "代理矩形先按源尺寸钳制，投射后仍在 u32 范围内"
+)]
+fn map_rect(rect: CoverageRect, proxy: (u32, u32), source: (u32, u32)) -> CoverageRect {
+    let (pw, ph) = proxy;
+    let (sw, sh) = source;
+    CoverageRect {
+        x0: (u64::from(rect.x0) * u64::from(sw) / u64::from(pw)) as u32,
+        y0: (u64::from(rect.y0) * u64::from(sh) / u64::from(ph)) as u32,
+        x1: (((u64::from(rect.x1) * u64::from(sw) + u64::from(pw) - 1) / u64::from(pw)) as u32)
+            .min(sw),
+        y1: (((u64::from(rect.y1) * u64::from(sh) + u64::from(ph) - 1) / u64::from(ph)) as u32)
+            .min(sh),
+    }
+}
+
+/// 一次确切修订上的确认附件与其驻留租约；随预览票或出片票一起持有。
+#[derive(Debug, Clone)]
+pub struct PersonAttachment {
+    pub(crate) binding: PersonMaskBinding,
+    /// 只用于持有租约直到最后一张票退出，不参与比较。
+    #[allow(dead_code)]
+    pub(crate) lease: Arc<BudgetLease>,
+}
+
+impl PartialEq for PersonAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        self.binding == other.binding
+    }
+}
+
+/// 从确切快照解析人物覆盖。期望绑定由快照独立推导，附件不能自证；
+/// 没有人物区时返回 `None`，有引用却无法核验时 fail closed。
+///
+/// # Errors
+///
+/// 档库不可用、对象缺失／损坏、版本或前缀不匹配、预算不足。
+pub(crate) fn resolve_person_attachment(
+    service: &EditorService,
+    snapshot: &ImagingSnapshot,
+) -> Result<Option<PersonAttachment>, ServiceError> {
+    let mut object_ids =
+        snapshot
+            .local_regions
+            .iter()
+            .filter_map(|region| match &region.geometry {
+                RegionGeometry::Person { object_id, .. } if region.enabled => {
+                    Some(object_id.clone())
+                }
+                _ => None,
+            });
+    let Some(object_id) = object_ids.next() else {
+        return Ok(None);
+    };
+    if object_ids.next().is_some() {
+        return Err(ServiceError::Fault("person.multiple_regions"));
+    }
+    let archive = service
+        .archive_handle()
+        .ok_or(ServiceError::Fault("archive.detached"))?;
+    let stored = archive
+        .load_person_mask(&object_id)?
+        .ok_or(ServiceError::Fault("person.mask_missing"))?;
+    if stored.reference.schema != PERSON_MASK_SCHEMA_VERSION
+        || stored.reference.mapping_version != PERSON_MAPPING_VERSION
+        || stored.reference.source_hex != snapshot.source.as_hex()
+        || stored.reference.develop_key != snapshot.develop_key()
+    {
+        return Err(ServiceError::Fault("person.mask_binding"));
+    }
+    let expected = AnalysisRequestKey {
+        source_hex: snapshot.source.as_hex().to_string(),
+        develop_key: snapshot.develop_key(),
+        source_size: stored.reference.source_size,
+        result_type: PERSON_COVERAGE_RESULT_TYPE.to_string(),
+        provider_version: stored.reference.provider_version.clone(),
+        spec_version: ANALYSIS_SPEC_VERSION,
+    };
+    let binding = stored
+        .binding(&expected)
+        .map_err(|_| ServiceError::Fault("person.mask_mismatch"))?;
+    let lease = Arc::new(archive.person_binding_lease(&stored, &service.budget)?);
+    Ok(Some(PersonAttachment { binding, lease }))
+}
+
+/// 所有正式目标共用的一条配方编译窄入口：只在确切附件存在时装配人物。
+///
+/// # Errors
+///
+/// 目标几何、外部绑定、LUT 或人物附件与快照不符。
+pub(crate) fn compile_plan_with_deps(
+    snapshot: &ImagingSnapshot,
+    target: RenderTarget,
+    inputs: &[Arc<lumicraft_core::BoundInput>],
+    lut: Option<&lumicraft_core::VerifiedLut>,
+    person: Option<&PersonAttachment>,
+) -> Result<RenderPlan, ServiceError> {
+    match person {
+        Some(attachment) => Ok(RenderPlan::compile_with_person_and_local_lut(
+            snapshot,
+            target,
+            inputs,
+            Some(&attachment.binding),
+            lut,
+        )?),
+        None => Ok(RenderPlan::compile_with_local_lut(
+            snapshot, target, inputs, lut,
+        )?),
+    }
+}
+
+fn candidate_wire(set: &CandidateSet) -> Vec<PersonCandidateWire> {
+    set.candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| PersonCandidateWire {
+            handle: format!("person-{}", index + 1),
+            x0: candidate.rect.x0,
+            y0: candidate.rect.y0,
+            x1: candidate.rect.x1,
+            y1: candidate.rect.y1,
+            coverage: candidate.fraction,
+        })
+        .collect()
+}
+
+impl EditorService {
+    /// C14：按需检测当前照片的独立人物候选。浏览候选不提交编辑、不进存档；
+    /// 同键就绪复用，同键在途只回报同一张票，异键直接忙。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、供应者不可用、预算不足、系统不支持或代次失效。
+    pub fn request_person_candidates(&self) -> Result<PersonDetectionWire, ServiceError> {
+        let (key, decision, session) = person_request_key(self)?;
+        let ticket = match decision {
+            AnalysisDecision::Ready(ticket) => {
+                let slot = lock(&self.person_slot)?;
+                let set = slot
+                    .candidates
+                    .as_ref()
+                    .filter(|set| set.ticket == ticket)
+                    .ok_or(ServiceError::Stale("person.candidates"))?;
+                return Ok(PersonDetectionWire {
+                    candidates: candidate_wire(set),
+                    provider: key.provider_version.clone(),
+                    key: key.identity(),
+                });
+            }
+            AnalysisDecision::BusyTicket(_) | AnalysisDecision::Busy(_) => {
+                return Err(ServiceError::Busy("person.analysis"));
+            }
+            AnalysisDecision::Start(ticket) => ticket,
+        };
+        let prepared = self.prepare_person_work(&session, &ticket);
+        let outcome = match prepared {
+            Ok((set, leases)) => {
+                let accepted = {
+                    let mut state = lock(&self.state)?;
+                    let accepted = state.analysis.finish(&ticket, Ok(()));
+                    if accepted {
+                        let mut slot = lock(&self.person_slot)?;
+                        slot.candidates = Some(CandidateSet {
+                            ticket: ticket.clone(),
+                            key: key.clone(),
+                            candidates: set,
+                            _leases: leases,
+                        });
+                    }
+                    accepted
+                };
+                if accepted {
+                    Ok(())
+                } else {
+                    Err(ServiceError::Stale("person.generation"))
+                }
+            }
+            Err(error) => {
+                let mut state = lock(&self.state)?;
+                let _ = state.analysis.finish(&ticket, Err(error.stable_code()));
+                Err(error)
+            }
+        };
+        outcome?;
+        Ok(PersonDetectionWire {
+            candidates: candidate_wire(
+                &lock(&self.person_slot)?
+                    .candidates
+                    .as_ref()
+                    .ok_or(ServiceError::Stale("person.candidates"))?
+                    .clone(),
+            ),
+            provider: key.provider_version.clone(),
+            key: key.identity(),
+        })
+    }
+
+    fn prepare_person_work(
+        &self,
+        session: &Arc<crate::Session>,
+        ticket: &SlotTicket,
+    ) -> Result<(Vec<PersonCandidate>, Vec<Arc<BudgetLease>>), ServiceError> {
+        let snapshot = {
+            let state = lock(&self.state)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            lumicraft_io::snapshot_with_document(
+                &session.source,
+                ledger.confirmed(),
+                ledger.revision(),
+            )
+        };
+        // 上游身份只含源解释与实际显影语义；不编下游蒙版或 LUT，避免「先有有效
+        // 人物区才能重新选人」的循环。
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+        if plan.develop_key() != ticket.key.develop_key {
+            return Err(ServiceError::Stale("person.develop"));
+        }
+        let bytes = session.verified()?;
+        let working = self.working_for(&session.source, &bytes, &plan)?;
+        let size = (working.image.width(), working.image.height());
+        if size != ticket.key.source_size {
+            return Err(ServiceError::Stale("person.source_size"));
+        }
+        let srgb = lumicraft_io::to_srgb8(&working.image, AlphaHandling::FlattenOnLinearWhite);
+        let proxy = downscale(&srgb);
+        let proxy_bytes = u64::from(proxy.width)
+            .checked_mul(u64::from(proxy.height))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(ServiceError::Budget("person_proxy_overflow"))?;
+        let proxy_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, proxy_bytes)?);
+        let raw = segment(self, &proxy)?;
+        if raw.is_empty() {
+            drop(proxy_lease);
+            return Err(ServiceError::Fault("person.no_person"));
+        }
+        if raw.len() > 1 {
+            drop(proxy_lease);
+            return Err(ServiceError::Fault("person.multiple_people"));
+        }
+        let mut leases = vec![proxy_lease];
+        let mut candidates = Vec::with_capacity(raw.len());
+        for candidate in raw {
+            let rect = map_rect(candidate.rect, (proxy.width, proxy.height), size);
+            if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+                continue;
+            }
+            let bytes = u64::from(candidate.width)
+                .checked_mul(u64::from(candidate.height))
+                .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64))
+                .ok_or(ServiceError::Budget("person_mask_overflow"))?;
+            let lease = Arc::new(self.budget.try_acquire(BudgetKind::External, bytes)?);
+            let coverage = CoverageMap::new(
+                ticket.key.clone(),
+                candidate.width,
+                candidate.height,
+                rect,
+                candidate.samples.into(),
+            )
+            .map_err(|_| ServiceError::Fault("person.invalid_mask"))?;
+            candidates.push(PersonCandidate {
+                instance: candidate.instance,
+                coverage,
+                rect,
+                fraction: candidate.fraction,
+            });
+            leases.push(lease);
+        }
+        if candidates.is_empty() {
+            drop(leases);
+            return Err(ServiceError::Fault("person.invalid_mask"));
+        }
+        Ok((candidates, leases))
+    }
+
+    /// 用户明确选人后，把规范覆盖与方案引用在同一事务提交；提交失败不改内存头。
+    ///
+    /// # Errors
+    ///
+    /// 候选代次失效、方案并发更新、档库条件写失败或参数不合法。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "确认临界区按读取、事务提交、发布三段展开，不拆散原子顺序"
+    )]
+    pub fn confirm_person(
+        &self,
+        handle: &str,
+        exposure_ev: f32,
+    ) -> Result<PersonConfirmWire, ServiceError> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let index = handle
+            .strip_prefix("person-")
+            .and_then(|text| text.parse::<usize>().ok())
+            .ok_or(ServiceError::Fault("person.handle"))?
+            .checked_sub(1)
+            .ok_or(ServiceError::Fault("person.handle"))?;
+
+        let (
+            candidate,
+            key,
+            ticket,
+            binding,
+            variant_id,
+            revision,
+            document,
+            versions,
+            archive,
+            expected,
+        ) = {
+            let state = lock(&self.state)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.is_frozen() {
+                return Err(ServiceError::Stale("frozen"));
+            }
+            let set = lock(&self.person_slot)?;
+            let set = set
+                .candidates
+                .as_ref()
+                .filter(|set| set.ticket.generation == state.analysis.generation)
+                .ok_or(ServiceError::Stale("person.candidates"))?;
+            if set.ticket.activation != state.activation_id
+                || set.key.identity()
+                    != state
+                        .analysis
+                        .key
+                        .as_ref()
+                        .map_or_else(String::new, lumicraft_core::AnalysisRequestKey::identity)
+            {
+                return Err(ServiceError::Stale("person.generation"));
+            }
+            let candidate = set
+                .candidates
+                .get(index)
+                .ok_or(ServiceError::Stale("person.candidate"))?
+                .clone();
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let key = set.key.clone();
+            let ticket = set.ticket.clone();
+            let binding = state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let variant_id = state
+                .variant
+                .as_ref()
+                .map(|variant| variant.variant_id.clone())
+                .unwrap_or_default();
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &state
+                    .session
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .source,
+                ledger.confirmed(),
+                ledger.revision(),
+            );
+            let archived = archive
+                .variant_revision_token(
+                    &binding,
+                    (!variant_id.is_empty()).then_some(variant_id.as_str()),
+                )
+                .map_err(ServiceError::from)?;
+            let expected = archived.map(|_| ledger.revision());
+            (
+                candidate,
+                key,
+                ticket,
+                binding,
+                variant_id,
+                ledger.revision(),
+                ledger.confirmed().clone(),
+                snapshot.versions.clone(),
+                archive,
+                expected,
+            )
+        };
+        let _ = ticket;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let serial = OBJECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let object_id = format!("pm-{nanos:016x}-{serial:x}-{}", candidate.instance);
+        let mut document = document;
+        let previous = document
+            .local_regions
+            .iter()
+            .find(|region| matches!(region.geometry, RegionGeometry::Person { .. }))
+            .cloned();
+        let region_id = document
+            .local_regions
+            .iter()
+            .map(|region| region.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(ServiceError::Document(
+                lumicraft_core::DocumentError::LocalRegionId,
+            ))?;
+        document
+            .local_regions
+            .retain(|region| !matches!(region.geometry, RegionGeometry::Person { .. }));
+        let mut params = previous.map(|region| region.params).unwrap_or_default();
+        if exposure_ev != 0.0 {
+            let template = LocalRegion::linear(
+                0,
+                lumicraft_core::GradientEnd { x: 0.0, y: 0.0 },
+                lumicraft_core::GradientEnd { x: 1.0, y: 0.0 },
+                exposure_ev,
+            );
+            params = template.params;
+        }
+        document.local_regions.push(LocalRegion {
+            id: region_id,
+            enabled: true,
+            geometry: RegionGeometry::Person {
+                object_id: object_id.clone(),
+                strokes: Vec::new(),
+            },
+            params,
+        });
+        document.schema = document.effective_schema();
+        let versions = versions.for_document(&document);
+        let reference = PersonMaskRef {
+            object_id: object_id.clone(),
+            schema: PERSON_MASK_SCHEMA_VERSION,
+            source_hex: key.source_hex.clone(),
+            develop_key: key.develop_key.clone(),
+            source_size: key.source_size,
+            rect: candidate.rect,
+            width: candidate.coverage.width(),
+            height: candidate.coverage.height(),
+            content_id: candidate.coverage.content_id().to_string(),
+            mapping_version: PERSON_MAPPING_VERSION,
+            provider_version: key.provider_version.clone(),
+            os_version: VisionProvider::version(),
+        };
+        let stored = StoredPersonMask::new(reference, &candidate.coverage);
+        let saved = archive
+            .save_person_confirmation(
+                &binding,
+                (!variant_id.is_empty()).then_some(variant_id.as_str()),
+                expected,
+                revision + 1,
+                &document,
+                &versions,
+                &stored,
+            )
+            .map_err(ServiceError::from)?;
+        {
+            let mut state = lock(&self.state)?;
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            ledger.publish_exact(document, saved.revision, revision)?;
+            state.revision = saved.revision;
+            if let Some(variant) = state.variant.as_mut() {
+                variant.revision_token.clone_from(&saved.revision_token);
+            }
+            self.analysis_invalidate_locked(&mut state);
+        }
+        let snapshot = self.snapshot_of_confirmed()?;
+        lock(&self.state)?.committed = Some(snapshot);
+        lock(&self.person_slot)?.candidates = None;
+        self.sync_preview_generations();
+        Ok(PersonConfirmWire {
+            object_id,
+            region_id,
+            revision: saved.revision,
+        })
+    }
+
+    /// 供定向测试注入合成供应者；产品构建没有安装者。
+    #[doc(hidden)]
+    pub fn install_person_provider_for_test(
+        &self,
+        provider: Arc<dyn PersonProvider>,
+    ) -> Result<(), ServiceError> {
+        *lock(&self.person_provider)? = Some(provider);
+        Ok(())
+    }
+}

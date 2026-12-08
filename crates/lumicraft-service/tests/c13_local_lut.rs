@@ -132,13 +132,13 @@ fn import_index_identity_and_rebind_keep_one_object() {
     assert_eq!(rebound.asset.content_sha256, a.asset.content_sha256);
     assert_eq!(rebound.asset.asset_id, a.asset.asset_id);
 
-    // v4 档库：旧方案行与文档没被迁移改动。
+    // 当前档库（C14 起 v5）：旧方案行与文档没被迁移改动。
     let v = service.archive().unwrap();
     let conn = rusqlite::Connection::open(v.db_path()).unwrap();
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM local_lut", [], |r| r.get(0))
         .unwrap();
@@ -170,7 +170,7 @@ fn archive_v3_upgrade_adds_index_only_and_keeps_records() {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM local_lut", [], |r| r.get(0))
         .unwrap();
@@ -668,7 +668,7 @@ fn two_variant_v3_upgrade_keeps_pointer_revisions_and_needs_no_lut_dependency() 
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     drop(conn);
 
     // 当前指针仍指 B，B 无 LUT，修订与确认文档不变。

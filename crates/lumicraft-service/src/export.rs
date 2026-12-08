@@ -65,6 +65,8 @@ pub struct ExportTask {
     pub plan_id: String,
     /// C13：入场时冻结的已核验 LUT；执行与重试只认票内持有者。
     pub local_lut: Option<VerifiedLut>,
+    /// C14：入场时冻结的确认人物覆盖与驻留租约。
+    pub person: Option<crate::person::PersonAttachment>,
 }
 
 // 任务票只在接纳时构造一次；Box 化只会给 C04 的调用点增加解引用噪声。
@@ -151,9 +153,19 @@ impl ExportGate {
             path,
             plan_id: String::new(),
             local_lut,
+            person: None,
         };
         self.in_flight = Some(task.clone());
         ExportStart::Accepted(task)
+    }
+
+    /// 由服务在计划编译后挂上确认人物附件；只按任务 ID 匹配。
+    pub fn bind_person(&mut self, id: u64, person: Option<crate::person::PersonAttachment>) {
+        if let Some(task) = self.in_flight.as_mut()
+            && task.id == id
+        {
+            task.person = person;
+        }
     }
 
     /// 由服务在计划编译后填入 `plan_id`，仍保持同一任务槽。

@@ -86,6 +86,10 @@ pub enum RegionGeometryWire {
     Brush {
         strokes: Vec<BrushStrokeWire>,
     },
+    Person {
+        object_id: String,
+        strokes: Vec<BrushStrokeWire>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -122,6 +126,29 @@ impl RegionGeometryWire {
                 feather,
             },
             Self::Brush { strokes } => RegionGeometry::Brush {
+                strokes: strokes
+                    .into_iter()
+                    .map(|stroke| BrushStroke {
+                        erase: stroke.erase,
+                        radius: stroke.radius,
+                        feather: stroke.feather,
+                        paths: stroke
+                            .paths
+                            .into_iter()
+                            .map(|path| {
+                                path.into_iter()
+                                    .map(|point| GradientEnd {
+                                        x: point.x,
+                                        y: point.y,
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            },
+            Self::Person { object_id, strokes } => RegionGeometry::Person {
+                object_id,
                 strokes: strokes
                     .into_iter()
                     .map(|stroke| BrushStroke {

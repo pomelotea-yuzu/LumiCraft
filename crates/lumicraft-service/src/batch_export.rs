@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lumicraft_core::{BoundInput, EditDocument, RenderPlan, RenderTarget};
+use lumicraft_core::{BoundInput, EditDocument, RenderTarget};
 use serde::Deserialize;
 
 use crate::archive::{
@@ -114,6 +114,8 @@ pub struct ExportTicket {
     pub inputs: Vec<Arc<BoundInput>>,
     /// 接纳时冻结的 LUT 持有者；派工与重试只认票内绑定。
     pub local_lut: Option<lumicraft_core::VerifiedLut>,
+    /// C14：接纳时冻结的确认人物覆盖；派工与重试只认票内绑定。
+    pub person: Option<crate::person::PersonAttachment>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -491,11 +493,19 @@ impl EditorService {
                 }
             };
             let target = req.size.render_target();
-            let plan = match RenderPlan::compile_with_local_lut(
+            let person = match crate::person::resolve_person_attachment(self, &snapshot) {
+                Ok(person) => person,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
                 &inputs,
                 local_lut.as_ref(),
+                person.as_ref(),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -518,6 +528,7 @@ impl EditorService {
                 snapshot,
                 inputs,
                 local_lut,
+                person,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -839,11 +850,19 @@ impl EditorService {
                 }
             };
             let target = req.size.render_target();
-            let plan = match RenderPlan::compile_with_local_lut(
+            let person = match crate::person::resolve_person_attachment(self, &snapshot) {
+                Ok(person) => person,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
                 &inputs,
                 local_lut.as_ref(),
+                person.as_ref(),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -862,6 +881,7 @@ impl EditorService {
                 snapshot,
                 inputs,
                 local_lut,
+                person,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -1358,11 +1378,13 @@ impl EditorService {
         let retry_target = original.0.size.render_target();
         // 终态票不持有租约：按原快照引用重新准备，再用原计划身份核验等价输入。
         let retry_lut = self.prepare_local_lut(&original.0.snapshot)?;
-        let retry_plan = RenderPlan::compile_with_local_lut(
+        let retry_person = crate::person::resolve_person_attachment(self, &original.0.snapshot)?;
+        let retry_plan = crate::person::compile_plan_with_deps(
             &original.0.snapshot,
             retry_target,
             &inputs,
             retry_lut.as_ref(),
+            retry_person.as_ref(),
         )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -1410,6 +1432,7 @@ impl EditorService {
             snapshot: constraint.snapshot,
             inputs,
             local_lut: retry_lut,
+            person: retry_person,
             format: constraint.format,
             size: constraint.size,
             plan_id: constraint.plan_id,
@@ -1519,6 +1542,7 @@ impl EditorService {
                 snapshot: ticket.snapshot.clone(),
                 inputs: ticket.inputs.clone(),
                 local_lut: ticket.local_lut.clone(),
+                person: ticket.person.clone(),
                 source: ticket.source.clone(),
                 path: ticket.path.clone(),
                 plan_id: ticket.plan_id.clone(),
@@ -1585,6 +1609,7 @@ fn failed_ticket(
         snapshot: crate::placeholder_export_snapshot(),
         inputs: Vec::new(),
         local_lut: None,
+        person: None,
         format: req.format,
         size: req.size,
         plan_id: String::new(),

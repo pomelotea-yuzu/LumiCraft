@@ -26,7 +26,7 @@ src/                无打包器前端：main.js（调度/A-B 帧路径/计时/�
   vendor/           @tauri-apps/api 拷贝产物（生成物，不入库）
 src-tauri/          Rust：imaging.rs（共享成像入口）、fixtures.rs（固定夹具）、
                     lib.rs（preview/export_batch/report_samples 命令）
-scripts/            vendor.mjs、make-icon.mjs（占位图标）、rawdev.swift（显影桥）
+scripts/            vendor.mjs、make-icon.mjs（仅原型占位，不写正式图标）、build-candidate.sh（从 src-tauri/icons/icon.png 派生）、rawdev.swift（显影桥）
 ```
 
 ## 数据与产物（均不入库）

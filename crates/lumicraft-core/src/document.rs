@@ -37,6 +37,10 @@ pub const DOCUMENT_SCHEMA_VERSION: u32 = 4;
 /// C13 的文档 schema：可选的本地 LUT 槽。有槽（含零强度）才用 v5；无槽仍写 v4。
 pub const LUT_DOCUMENT_SCHEMA_VERSION: u32 = 5;
 
+/// C14 的文档 schema：方案含人物区（含停用）才用 v6；无人物的旧方案仍写 v4／v5。
+/// 有版本的确认覆盖本体单独存档，不内联进文档。
+pub const PERSON_DOCUMENT_SCHEMA_VERSION: u32 = 6;
+
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
 
@@ -911,14 +915,24 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：有槽 v5，无槽 v4。
+    /// 这份文档实际应写的 schema：含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
-    pub const fn effective_schema(&self) -> u32 {
-        if self.local_lut.is_some() {
+    pub fn effective_schema(&self) -> u32 {
+        if self.has_person_region() {
+            PERSON_DOCUMENT_SCHEMA_VERSION
+        } else if self.local_lut.is_some() {
             LUT_DOCUMENT_SCHEMA_VERSION
         } else {
             DOCUMENT_SCHEMA_VERSION
         }
+    }
+
+    /// 是否含人物区（含停用状态）；对象本体不内联在文档里。
+    #[must_use]
+    pub fn has_person_region(&self) -> bool {
+        self.local_regions
+            .iter()
+            .any(|region| matches!(region.geometry, crate::local::RegionGeometry::Person { .. }))
     }
 
     /// 校验整份文档。`extent` 为方向校正后的未裁剪源尺寸，`source` 为实际源类型。

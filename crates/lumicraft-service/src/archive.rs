@@ -39,8 +39,8 @@ pub const DB_FILE_NAME: &str = "lumicraft.edits.sqlite3";
 /// 锁文件名：不删除，进程退出由内核释放。
 pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// `user_version`：C04 的 1 → C10 加预设表升到 2 → C26 加方案与修订身份升到 3
-/// → C13 加本机 LUT 索引升到 4。档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 4;
+/// → C13 加本机 LUT 索引升到 4 → C14 加确认人物覆盖对象升到 5。档库版本与文档版本彼此独立。
+pub const ARCHIVE_USER_VERSION: i32 = 5;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
@@ -51,6 +51,9 @@ mod lut_index;
 pub use lut_index::{
     LUT_ASSET_DIR, LUT_INDEX_PAGE_SIZE, LutAsset, LutIssue, LutListEntry, LutQuery,
 };
+
+mod person_mask;
+pub use person_mask::StoredPersonMask;
 
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///
@@ -1318,6 +1321,7 @@ pub(crate) fn interpret_record_variant(
             | PREVIOUS_DOCUMENT_SCHEMA_VERSION
             | DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::LUT_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::PERSON_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

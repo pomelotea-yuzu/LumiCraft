@@ -1,8 +1,9 @@
-// 生成占位应用图标（512×512 RGBA PNG），仅供原型构建使用。
-import { mkdirSync, writeFileSync } from "node:fs";
+// 生成占位图标（512×512 RGBA PNG）到系统临时目录，仅供原型对照。
+// C14 起正式打包不再调用它，也不允许写入 src-tauri/icons/。
+import { writeFileSync } from "node:fs";
 import { deflateSync, crc32 } from "node:zlib";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const size = 512;
 const raw = Buffer.alloc((size * 4 + 1) * size);
@@ -39,8 +40,6 @@ const png = Buffer.concat([
   chunk("IEND", Buffer.alloc(0)),
 ]);
 
-const here = dirname(fileURLToPath(import.meta.url));
-const dir = join(here, "..", "src-tauri", "icons");
-mkdirSync(dir, { recursive: true });
-writeFileSync(join(dir, "icon.png"), png);
-console.log("icon written:", join(dir, "icon.png"));
+const out = join(tmpdir(), "lumicraft-placeholder-icon.png");
+writeFileSync(out, png);
+console.log("prototype icon written:", out);

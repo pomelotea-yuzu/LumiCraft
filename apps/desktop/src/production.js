@@ -97,6 +97,11 @@ const archiveNoteEl = document.getElementById("archive-note");
 const errorEl = document.getElementById("error");
 const diagEl = document.getElementById("diag");
 const regionListEl = document.getElementById("region-list");
+const personControlsEl = document.getElementById("person-controls");
+const personDetectEl = document.getElementById("person-detect");
+const personApplyEl = document.getElementById("person-apply");
+const personCandidatesEl = document.getElementById("person-candidates");
+const personStatusEl = document.getElementById("person-status");
 const localParamsEl = document.getElementById("local-params");
 const localHintEl = document.getElementById("local-hint");
 const radialControlsEl = document.getElementById("radial-controls");
@@ -277,6 +282,8 @@ const state = {
   selectedRegionId: null,
   nextRegionId: 1,
   brush: { radius: 40, feather: 0.5, erase: false },
+  // C14：候选只在本代次有效；确认前不写文档，所有点选都经服务复核。
+  person: { candidates: [], handle: null, status: "" },
   repair: { radius: DEFAULT_REPAIR_RADIUS, selectedId: null },
   nextSpotId: 1,
   localDrag: null,
@@ -647,6 +654,7 @@ function syncLocalPanel(doc) {
   const has = Boolean(region);
   radialControlsEl.hidden = kind !== "radial";
   brushControlsEl.hidden = state.localTool !== "brush" && kind !== "brush";
+  personControlsEl.hidden = state.localTool !== "person";
   for (const btn of document.querySelectorAll("[data-local-tool]")) {
     btn.dataset.active = btn.dataset.localTool === state.localTool ? "1" : "0";
   }
@@ -665,8 +673,10 @@ function syncLocalPanel(doc) {
     linear: "在画面上拖出一条渐变；已有线性选区时可拖动两端。",
     radial: "从中心拖出椭圆；拖动轴端点改形状，羽化在下方。",
     brush: "在画面上涂抹；勾选擦除可修边，一次松手是一笔。",
+    person: "单人照离线检测；查看覆盖后点「应用」，只改当前方案的人物区。",
   };
   localHintEl.textContent = hints[state.localTool];
+  syncPersonPanel();
   if (localParamControls) {
     for (const control of localParamControls) {
       const value = regionParam(region, control.spec.key);
@@ -677,6 +687,101 @@ function syncLocalPanel(doc) {
   }
   syncSliderVisuals();
 }
+
+// ---- C14 人物候选：检测、点选与确认只走服务，不上传蒙版样点 ----
+
+function syncPersonPanel() {
+  const locked = state.compare || state.serviceFrozen;
+  const candidate = state.person.candidates[0] ?? null;
+  personDetectEl.disabled = locked;
+  personApplyEl.disabled = locked || !candidate;
+  if (!candidate) {
+    personCandidatesEl.replaceChildren();
+  } else {
+    const row = document.createElement("div");
+    row.className = "person-candidate";
+    row.textContent = `已找到单人覆盖 · ${Math.round(candidate.coverage * 100)}%`;
+    personCandidatesEl.replaceChildren(row);
+  }
+  personStatusEl.textContent =
+    state.person.status || "检测在设备上离线进行；查看覆盖后点「应用」才会改动照片。";
+}
+
+function drawPersonCandidates() {
+  if (!state.mapping || !state.composition) return;
+  const m = state.mapping;
+  for (const candidate of state.person.candidates) {
+    const a = composedToDevice(
+      m,
+      overlayPoint({ x: candidate.x0, y: candidate.y0 }),
+    );
+    const b = composedToDevice(
+      m,
+      overlayPoint({ x: candidate.x1, y: candidate.y1 }),
+    );
+    octx.strokeStyle = candidate.handle === state.person.handle ? "#f2c14e" : "#7ad7ff";
+    octx.lineWidth = candidate.handle === state.person.handle ? 3 : 1;
+    octx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+  }
+}
+
+async function detectPerson() {
+  personDetectEl.disabled = true;
+  personStatusEl.textContent = "正在本机检测人物候选…";
+  try {
+    const detected = await invoke("prod_person_detect");
+    const candidates = detected?.candidates ?? [];
+    state.person = {
+      candidates,
+      handle: candidates.length === 1 ? candidates[0].handle : null,
+      status: candidates.length === 1
+        ? "已找到唯一人物覆盖；查看后点「应用」。"
+        : "没有可确认的单人覆盖；手工局部工具仍可使用。",
+    };
+    syncPersonPanel();
+    drawOverlay();
+  } catch (error) {
+    const code = String(error?.message ?? error ?? "");
+    const messages = {
+      "person.no_person": "没有检出人物；可用手工局部工具。",
+      "person.multiple_people": "这张照片检出多个人；首版只支持单人照，不自动挑人。",
+      "person.invalid_mask": "人物覆盖不可用；请换一张更清晰的单人照或重试。",
+      "person.provider_unavailable": "当前系统不支持离线人物检测；手工局部工具仍可用。",
+    };
+    state.person = { candidates: [], handle: null, status: messages[code] ?? code };
+    syncPersonPanel();
+  } finally {
+    personDetectEl.disabled = state.compare || state.serviceFrozen;
+  }
+}
+
+async function applyPerson() {
+  if (!state.person.handle) return;
+  personApplyEl.disabled = true;
+  try {
+    const confirmed = await invoke("prod_person_confirm", {
+      req: {
+        handle: state.person.handle,
+        exposureEv: 1,
+        activation: state.activationId,
+      },
+    });
+    const doc = await invoke("prod_document");
+    state.doc = doc;
+    state.draft = null;
+    state.selectedRegionId = confirmed?.region_id ?? null;
+    syncControlsFrom(doc);
+    status(`已确认人物区（修订 ${confirmed?.revision ?? "?"}）`);
+    requestPreview();
+    drawOverlay();
+  } catch (error) {
+    state.person.status = error?.message || String(error);
+    syncPersonPanel();
+  }
+}
+
+personDetectEl.addEventListener("click", detectPerson);
+personApplyEl.addEventListener("click", applyPerson);
 
 // ---- C08 修补工具：标记、选中、半径与删除；几何一律存 S 坐标 ----
 
@@ -1481,7 +1586,8 @@ function drawOverlay() {
     octx.stroke();
     octx.setLineDash([]);
   }
-  if (state.tool === "gradient") drawRegionOverlay(doc);
+  if (state.tool === "gradient" && state.localTool === "person") drawPersonCandidates();
+  else if (state.tool === "gradient") drawRegionOverlay(doc);
   if (state.tool === "repair") drawRepairOverlay(doc);
 }
 

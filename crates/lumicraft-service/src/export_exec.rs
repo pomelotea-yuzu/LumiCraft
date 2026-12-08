@@ -34,6 +34,10 @@ impl EditorService {
         result
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "单张出片按既有阶段顺序展开，不合并取消点"
+    )]
     fn export_inner(&self, task: &ExportTask) -> Result<ExportResult, ServiceError> {
         if task.spec.snapshot.source.as_hex() != task.source.identity.as_hex() {
             return Err(ServiceError::Io(lumicraft_io::IoError::new(
@@ -55,12 +59,21 @@ impl EditorService {
         )?;
         self.faults.pause(FaultPoint::BeforeExecute);
         self.require_not_cancelled(task)?;
-        let plan = RenderPlan::compile_with_local_lut(
-            &task.spec.snapshot,
-            RenderTarget::Full,
-            &[],
-            task.local_lut.as_ref(),
-        )?;
+        let plan = match task.person.as_ref() {
+            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
+                &task.spec.snapshot,
+                RenderTarget::Full,
+                &[],
+                Some(&attachment.binding),
+                task.local_lut.as_ref(),
+            )?,
+            None => RenderPlan::compile_with_local_lut(
+                &task.spec.snapshot,
+                RenderTarget::Full,
+                &[],
+                task.local_lut.as_ref(),
+            )?,
+        };
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
@@ -145,6 +158,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 源变化、取消、预算、计划不符、编码或发布失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "冻结票按既有阶段顺序展开，不合并取消点"
+    )]
     pub fn execute_frozen(
         &self,
         frozen: &FrozenExport,
@@ -165,12 +182,21 @@ impl EditorService {
             self.budget.config().max_source_bytes,
         )?;
         let target = frozen.size.render_target();
-        let plan = RenderPlan::compile_with_local_lut(
-            &frozen.snapshot,
-            target,
-            &frozen.inputs,
-            frozen.local_lut.as_ref(),
-        )?;
+        let plan = match frozen.person.as_ref() {
+            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
+                &frozen.snapshot,
+                target,
+                &frozen.inputs,
+                Some(&attachment.binding),
+                frozen.local_lut.as_ref(),
+            )?,
+            None => RenderPlan::compile_with_local_lut(
+                &frozen.snapshot,
+                target,
+                &frozen.inputs,
+                frozen.local_lut.as_ref(),
+            )?,
+        };
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
         }

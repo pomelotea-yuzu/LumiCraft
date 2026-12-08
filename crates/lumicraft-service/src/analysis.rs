@@ -172,6 +172,33 @@ impl AnalysisState {
         AnalysisDecision::Start(ticket)
     }
 
+    /// 结束一票但不安装 BR03 的测试消费者结果。C14 的真实候选集有自己的
+    /// 有界存储，仍沿用这里的代次仲裁与唯一在途位。
+    #[must_use]
+    pub fn finish(&mut self, ticket: &AnalysisTicket, outcome: Result<(), String>) -> bool {
+        let Some(active) = self.in_flight.as_ref() else {
+            return false;
+        };
+        if active != ticket {
+            return false;
+        }
+        let current = active.clone();
+        self.in_flight = None;
+        if self.generation != current.generation || self.key.as_ref() != Some(&current.key) {
+            return false;
+        }
+        match outcome {
+            Ok(()) => {
+                self.error = None;
+                true
+            }
+            Err(message) => {
+                self.error = Some((current.generation, message));
+                false
+            }
+        }
+    }
+
     /// 回执回到同一接纳边界。只有当前在途票能安装；失败保留明确错误，
     /// 失效票退出时只释放占位，不改当前就绪或错误。
     #[must_use]

@@ -20,14 +20,20 @@ VENDOR="src/vendor/@tauri-apps/api"
 rm -rf "$VENDOR"
 mkdir -p "$VENDOR"
 cp -R node_modules/@tauri-apps/api/. "$VENDOR/"
-node scripts/make-icon.mjs
 
 ICON_DIR="$HERE/src-tauri/icons"
+MASTER="$ICON_DIR/icon.png"
+[ -f "$MASTER" ] || { echo "正式图标母版缺失：$MASTER" >&2; exit 1; }
+[ "$(sips -g pixelWidth "$MASTER" | awk '/pixelWidth/{print $2}')" = "1024" ] || { echo "母版必须 1024×1024" >&2; exit 1; }
+[ "$(sips -g pixelHeight "$MASTER" | awk '/pixelHeight/{print $2}')" = "1024" ] || { echo "母版必须 1024×1024" >&2; exit 1; }
+[ "$(sips -g hasAlpha "$MASTER" | awk '/hasAlpha/{print $2}')" = "yes" ] || { echo "母版必须带 alpha" >&2; exit 1; }
+MASTER_SHA="$(shasum -a 256 "$MASTER" | awk '{print $1}')"
+
 ICONSET="$ICON_DIR/icon.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
 while read -r size out; do
-  sips -z "$size" "$size" "$ICON_DIR/icon.png" --out "$ICONSET/$out" >/dev/null
+  sips -z "$size" "$size" "$MASTER" --out "$ICONSET/$out" >/dev/null
 done <<'SIZES'
 16 icon_16x16.png
 32 icon_16x16@2x.png
@@ -42,15 +48,19 @@ done <<'SIZES'
 SIZES
 iconutil -c icns "$ICONSET" -o "$ICON_DIR/icon.icns"
 
-git -C "$ROOT" diff --quiet || { echo "工作树不洁净：候选必须从已提交状态构建" >&2; exit 1; }
+[ -z "$(git -C "$ROOT" status --porcelain)" ] || { echo "工作树不洁净：候选必须从已提交状态构建" >&2; exit 1; }
 
+OUT="$ROOT/artifacts/c14-verification"
+mkdir -p "$OUT"
+BUILD_TARGET="$OUT/build-target"
+export CARGO_TARGET_DIR="$BUILD_TARGET"
 npm run tauri -- build --bundles dmg --target aarch64-apple-darwin --ci -- --locked
 
-# Workspace 的 CARGO_TARGET_DIR 在仓库根；兼容旧的 crate 内 target 布局。
-BUNDLE="$ROOT/target/aarch64-apple-darwin/release/bundle"
-[ -d "$BUNDLE/dmg" ] || BUNDLE="$HERE/src-tauri/target/aarch64-apple-darwin/release/bundle"
+BUNDLE="$BUILD_TARGET/aarch64-apple-darwin/release/bundle"
+[ -d "$BUNDLE/dmg" ] || { echo "bundle output missing" >&2; exit 1; }
+DMG_COUNT="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' | wc -l | tr -d ' ')"
+[ "$DMG_COUNT" = "1" ] || { echo "候选 DMG 不唯一：$DMG_COUNT" >&2; exit 1; }
 DMG="$(find "$BUNDLE/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
-[ -n "$DMG" ] || { echo "bundle output missing" >&2; exit 1; }
 
 # 前端按 Tauri 方式嵌入二进制，不落到 Resources；从干净提交构建并记录源码摘要，
 # 真界面标记由 implementation/verification.md 里的 AX 冒烟核对。
@@ -66,9 +76,21 @@ APP="$(find "$MOUNT" -maxdepth 1 -name '*.app' -print -quit)"
 SIGNATURE="$(codesign -dv --verbose=4 "$APP" 2>&1 | grep -E '^(Signature|Identifier|TeamIdentifier)=' | paste -sd'; ' - || true)"
 [ -n "$SIGNATURE" ] || SIGNATURE="codesign assessment unavailable"
 
-OUT="$ROOT/artifacts/c12-verification"
-mkdir -p "$OUT"
-python3 - "$DMG" "$SIGNATURE" "$OUT/build-identity.json" <<'PY'
+ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$APP/Contents/Info.plist")"
+ICNS="$APP/Contents/Resources/${ICON_FILE%.icns}.icns"
+[ -f "$ICNS" ] || { echo "包内图标资源缺失" >&2; exit 1; }
+ICONSET_CHECK="$OUT/app-icon.iconset"
+rm -rf "$ICONSET_CHECK"
+iconutil -c iconset "$ICNS" -o "$ICONSET_CHECK"
+for size in 512 1024; do
+  actual="$(sips -g pixelWidth "$ICONSET_CHECK/icon_${size}x${size}.png" | awk '/pixelWidth/{print $2}')"
+  [ "$actual" = "$size" ] || { echo "包内图标 $size 档无效" >&2; exit 1; }
+done
+APP_COPY="$OUT/app"
+rm -rf "$APP_COPY"
+cp -R "$APP" "$APP_COPY"
+
+python3 - "$DMG" "$SIGNATURE" "$MASTER_SHA" "$OUT/build-identity.json" <<'PY'
 import hashlib
 import json
 import platform
@@ -77,13 +99,14 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-dmg, signature, out = sys.argv[1:]
+dmg, signature, master_sha, out = sys.argv[1:]
 root = Path(out).parents[2]
 commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
 digest = hashlib.sha256(Path(dmg).read_bytes()).hexdigest()
 front = root / "apps" / "desktop" / "src"
 identity = {
     "kind": "internal_release_candidate_not_public",
+    "iconMasterSha256": master_sha,
     "gitCommit": commit,
     "productVersion": "0.1.0",
     "arch": "arm64",

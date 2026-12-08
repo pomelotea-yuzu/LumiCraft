@@ -1,0 +1,42 @@
+//! C14 · 仅在 macOS 目标编译进程内 Vision 桥接。
+//!
+//! 编译产物只进 Cargo OUT_DIR；Objective-C 源文件本身入库，任何图片、模型或
+//! 预览素材都不进构建。部署目标保持 13.0，Vision 只在 @available 门后动态解析。
+
+fn main() {
+    println!("cargo:rerun-if-changed=person_vision_bridge.m");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let object = std::path::Path::new(&out_dir).join("person_vision_bridge.o");
+    let library = std::path::Path::new(&out_dir).join("liblc_vision_bridge.a");
+    let status = std::process::Command::new("clang")
+        .args([
+            "-fobjc-arc",
+            "-fmodules",
+            "-mmacosx-version-min=13.0",
+            "-O2",
+            "-c",
+            "person_vision_bridge.m",
+            "-o",
+        ])
+        .arg(&object)
+        .status()
+        .expect("clang 可用");
+    assert!(status.success(), "Vision 桥接编译失败");
+    let status = std::process::Command::new("ar")
+        .arg("rcs")
+        .arg(&library)
+        .arg(&object)
+        .status()
+        .expect("ar 可用");
+    assert!(status.success(), "Vision 静态库归档失败");
+    println!("cargo:rustc-link-search=native={out_dir}");
+    println!("cargo:rustc-link-lib=static=lc_vision_bridge");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    println!("cargo:rustc-link-lib=framework=CoreVideo");
+    // 弱链接：macOS 13 仍能启动二进制，只是检测明确报不可用。
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,Vision");
+}

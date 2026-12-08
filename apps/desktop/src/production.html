@@ -343,13 +343,23 @@
       display: flex; flex-direction: column; gap: 2px;
       max-height: 168px; overflow-y: auto; margin: 6px 0;
     }
-    #region-list button {
+    #region-list, #person-candidates {
+      display: flex; flex-direction: column; gap: 2px;
+      max-height: 168px; overflow-y: auto; margin: 6px 0;
+    }
+    #region-list button, #person-candidates button {
       text-align: left; padding: 4px 8px; border-radius: 5px;
       border: 1px solid var(--line); background: var(--surface);
       color: var(--text); font-size: 12px;
     }
-    #region-list button[data-active="1"] {
+    #region-list button[data-active="1"],
+    #person-candidates button[data-active="1"] {
       border-color: var(--accent); background: var(--accent-soft, rgba(78,168,242,0.14));
+    }
+    #person-candidates .person-candidate {
+      padding: 5px 8px; border: 1px solid var(--accent);
+      border-radius: 5px; background: var(--accent-soft, rgba(78,168,242,0.14));
+      color: var(--text); font-size: 12px;
     }
     #region-list button[data-enabled="0"] { color: var(--muted); text-decoration: line-through; }
     .tool-hint { margin: 2px 0 6px; color: var(--muted); font-size: 11px; line-height: 1.4; }
@@ -761,6 +771,7 @@
             <button data-local-tool="linear">线性</button>
             <button data-local-tool="radial">径向</button>
             <button data-local-tool="brush">画笔</button>
+            <button data-local-tool="person">人物</button>
           </div>
           <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
           <div id="region-list" role="listbox" aria-label="局部选区"></div>
@@ -770,6 +781,14 @@
             <button id="region-reset" disabled>复位数值</button>
           </div>
           <div id="local-params"></div>
+          <div id="person-controls" hidden>
+            <div class="tool-row">
+              <button id="person-detect" type="button">检测人物</button>
+              <button id="person-apply" type="button" disabled>应用选择</button>
+            </div>
+            <div id="person-candidates" role="listbox" aria-label="人物候选"></div>
+            <p class="tool-hint" id="person-status">检测在设备上离线进行，浏览候选不会改动照片。</p>
+          </div>
           <div id="radial-controls" class="tool-row" hidden>
             <label>羽化
               <input id="radial-feather" type="range" min="0" max="1" step="0.05" value="0.5" />

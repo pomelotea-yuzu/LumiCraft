@@ -880,6 +880,7 @@ fn br03_01_rotated_fit_matches_independent_weighting_then_original_sampling() {
         local_regions: Vec::new(),
         repair_spots: Vec::new(),
         analysis: None,
+        person: None,
     };
     let target = RenderTarget::Fit {
         width: viewport().width,

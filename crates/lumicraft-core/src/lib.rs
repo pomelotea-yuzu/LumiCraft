@@ -30,7 +30,9 @@ pub mod work;
 
 pub use analysis::{
     ANALYSIS_SPEC_VERSION, AnalysisBinding, AnalysisError, AnalysisRequestKey,
-    COVERAGE_RESULT_TYPE, COVERAGE_RESULT_VERSION, CoverageMap, CoverageRect, extend_canonical,
+    COVERAGE_RESULT_TYPE, COVERAGE_RESULT_VERSION, CoverageMap, CoverageRect,
+    PERSON_COVERAGE_RESULT_TYPE, PERSON_MAPPING_VERSION, PERSON_MASK_SCHEMA_VERSION,
+    PersonMaskBinding, PersonMaskRef, extend_canonical, extend_person_canonical,
 };
 pub use backend::{Backend, EngineError, Frame};
 pub use color::{srgb_decode, srgb_encode};
@@ -44,8 +46,9 @@ pub use document::{
     CurveChannel, CurvePoint, Curves, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument,
     FINE_ANGLE_LIMIT_TENTHS, Framing, GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand,
     LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument,
-    LinearGradient, MAX_QUARTER_TURNS, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope,
-    PreviousDocument, ToneCurve, local_exposure_spec, migrate_gradient,
+    LinearGradient, MAX_QUARTER_TURNS, PERSON_DOCUMENT_SCHEMA_VERSION,
+    PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, ToneCurve, local_exposure_spec,
+    migrate_gradient,
 };
 pub use exec::{
     Composition, ExecError, execute, execute_composed, execute_full_band,
@@ -104,6 +107,10 @@ pub const ENGINE_VERSION: &str = "0.5.0";
 /// 只作**存档标签**：成像与显影身份仍按 [`ENGINE_VERSION`] 的基础语义计算，
 /// LUT 步骤另行追加自己的算子版本、解释、规范内容与强度。
 pub const LUT_ENGINE_VERSION: &str = "0.6.0";
+
+/// C14 的存档标签：只标记文档含人物区。成像与显影身份仍按基础语义计算，
+/// 确认覆盖的内容与映射由配方另追加身份。
+pub const PERSON_ENGINE_VERSION: &str = "0.7.0";
 
 /// C07 写出的引擎版本（文档 schema 3，多选区局部调整）。
 pub const PREVIOUS_ENGINE_VERSION: &str = "0.4.0";

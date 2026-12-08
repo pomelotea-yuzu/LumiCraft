@@ -6,8 +6,8 @@
 #![allow(clippy::missing_errors_doc, clippy::needless_pass_by_value)]
 
 use super::{
-    ArchiveNote, EditLedger, EditorService, ExportSpec, ExportStart, Ordering, RenderPlan,
-    RenderTarget, RevisionRecord, ServiceError, VariantEntry, VariantIdentity, lock, same_file,
+    ArchiveNote, EditLedger, EditorService, ExportSpec, ExportStart, Ordering, RenderTarget,
+    RevisionRecord, ServiceError, VariantEntry, VariantIdentity, lock, same_file,
 };
 
 /// 方案操作请求。身份由调用方在首次 `await` 前固定，服务在变更临界区再次核对。
@@ -331,11 +331,13 @@ impl EditorService {
             return Err(ServiceError::Fault("target_is_source"));
         }
         let local_lut = self.prepare_local_lut(&snapshot)?;
-        let plan = RenderPlan::compile_with_local_lut(
+        let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let plan = crate::person::compile_plan_with_deps(
             &snapshot,
             RenderTarget::Full,
             &[],
             local_lut.as_ref(),
+            person.as_ref(),
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -347,6 +349,8 @@ impl EditorService {
             ExportStart::Accepted(mut task) => {
                 task.plan_id.clone_from(&plan.plan_id);
                 gate.bind_plan(task.id, plan.plan_id);
+                gate.bind_person(task.id, person.clone());
+                task.person = person;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),

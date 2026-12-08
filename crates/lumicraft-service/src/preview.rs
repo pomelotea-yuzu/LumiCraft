@@ -78,6 +78,8 @@ pub struct PreviewTask {
     pub local_lut: Option<lumicraft_core::VerifiedLut>,
     /// BR03：分析代次与随票持有的结果租约；正式预览恒为 `None`。
     pub analysis: Option<(u64, Arc<BudgetLease>)>,
+    /// C14：随票持有的确认人物覆盖与驻留租约；执行侧只认这里的附件。
+    pub person: Option<crate::person::PersonAttachment>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
     pub analysis_binding: Option<lumicraft_core::AnalysisBinding>,
 }
@@ -361,6 +363,7 @@ impl PreviewGate {
             local_lut,
             analysis,
             analysis_binding,
+            person: None,
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
@@ -368,6 +371,18 @@ impl PreviewGate {
         } else {
             self.pending = Some(task.clone());
             Ok(PreviewDecision::Queue(task))
+        }
+    }
+
+    /// 给刚入队的预览票挂上确认人物附件。只按序号匹配，不改票据的其他冻结字段。
+    pub fn bind_person(&mut self, seq: u64, person: Option<&crate::person::PersonAttachment>) {
+        for task in [self.in_flight.as_mut(), self.pending.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if task.seq == seq {
+                task.person.clone_from(&person.cloned());
+            }
         }
     }
 
