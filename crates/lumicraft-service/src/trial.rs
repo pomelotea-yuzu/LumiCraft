@@ -323,13 +323,22 @@ impl EditorService {
             state.trial = None;
             (
                 outcome,
-                (binding, revision, document, snapshot.versions.clone()),
+                (
+                    binding,
+                    state
+                        .variant
+                        .as_ref()
+                        .map_or_else(String::new, |v| v.variant_id.clone()),
+                    revision,
+                    document,
+                    snapshot.versions.clone(),
+                ),
             )
         };
         self.sync_preview_generations();
         if matches!(outcome, CommitOutcome::Committed { .. }) {
-            let (binding, revision, document, versions) = ticket;
-            self.enqueue_save_ticket(&binding, revision, &document, &versions);
+            let (binding, variant_id, revision, document, versions) = ticket;
+            self.enqueue_save_ticket(&binding, &variant_id, revision, &document, &versions);
         }
         Ok(outcome)
     }

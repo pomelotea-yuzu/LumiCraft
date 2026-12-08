@@ -14,6 +14,7 @@ function state() {
   return {
     activationId: 17,
     revision: 4,
+    variant: { variantId: "v1", revisionToken: "r1" },
     workspaceState: {
       workspaceId: "w2",
       currentId: "p1",
@@ -57,6 +58,12 @@ test("request carries ids and directory only", () => {
     currentPhotoId: "p1",
     activationId: 17,
     baseRevision: 4,
+    variantId: "v1",
+    baseRevisionToken: "r1",
+    targetVariants: [
+      { photoId: "p1" },
+      { photoId: "p3" },
+    ],
     format: "png",
     size: "fit2048",
     targetDir: "/tmp/out",
@@ -74,6 +81,7 @@ test("single photo export uses the open receipt workspace identity", () => {
   const single = {
     activationId: 6,
     revision: 2,
+    variant: null,
     workspaceState: createWorkspaceState(null),
     workspaceExportId: "w-single",
     currentPhotoId: "p-single",
@@ -85,6 +93,9 @@ test("single photo export uses the open receipt workspace identity", () => {
     currentPhotoId: "p-single",
     activationId: 6,
     baseRevision: 2,
+    variantId: null,
+    baseRevisionToken: null,
+    targetVariants: [{ photoId: "p-single" }],
     format: "png",
     size: "original",
     targetDir: "/tmp/out",

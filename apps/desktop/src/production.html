@@ -146,6 +146,19 @@
     [data-dev][hidden] { display: none !important; }
     body[data-dev="1"] [data-dev][hidden] { display: revert; }
 
+    /* ---- C26：方案条与同图并排 ---- */
+    #variant-bar {
+      display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+      border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12px;
+    }
+    #variant-bar[hidden] { display: none; }
+    #variant-bar select { max-width: 220px; }
+    #variant-pair { flex: 1; min-height: 0; display: none; flex-direction: row; gap: 8px; padding: 8px; }
+    #variant-pair[data-open="1"] { display: flex; }
+    #variant-pair section { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+    #variant-pair canvas { flex: 1; min-height: 0; width: 100%; background: var(--canvas-bg); }
+    #variant-pair header { display: flex; gap: 8px; align-items: center; }
+
     /* ---- 主区：画布吃满，右栏固定宽独立滚动 ---- */
     main { flex: 1 1 auto; display: flex; min-height: 0; }
     #stage-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -457,6 +470,14 @@
     .dlg-note { margin: 0; font-size: 11px; color: var(--muted); }
     .dlg-actions { display: flex; gap: 8px; justify-content: flex-end; }
 
+    /* C26 方案另存：不用 WebView 的 window.prompt，正式面板内完成命名。 */
+    #variant-name-dialog {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: rgba(0, 0, 0, 0.45); z-index: 8;
+    }
+    #variant-name-dialog[hidden] { display: none; }
+    #variant-name-dialog input { width: 100%; box-sizing: border-box; height: 26px; }
+
     /* C10 项选择器与预设面板 */
     #c10-dialog {
       position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -571,7 +592,17 @@
       <button id="export-open">导出…</button>
     </div>
   </header>
+  <div id="variant-bar" hidden>
+    <label for="variant-select">方案</label>
+    <select id="variant-select" aria-label="当前原片的方案"></select>
+    <button id="variant-save-as">另存方案…</button>
+    <button id="variant-compare" aria-pressed="false">并排比较</button>
+  </div>
   <main>
+    <section id="variant-pair" data-open="0" aria-label="同图方案并排比较">
+      <section><header><strong id="variant-left-name">—</strong><button id="variant-choose-left">用这侧续修</button></header><canvas id="variant-left-canvas"></canvas></section>
+      <section><header><strong id="variant-right-name">—</strong><button id="variant-choose-right">用这侧续修</button></header><canvas id="variant-right-canvas"></canvas></section>
+    </section>
     <section id="stage-wrap" data-tool="view">
       <div id="stage-main">
       <div id="stage">
@@ -800,6 +831,19 @@
     <span id="export-result-text"></span>
     <button id="export-batch-stop" hidden>停止余项</button>
     <button id="export-batch-retry" hidden>替代目录重试</button>
+  </div>
+  <!-- C26 方案另存：命名后走 prod_variant_save_as -->
+  <div id="variant-name-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">另存方案</p>
+      <label>名称
+        <input id="variant-name-input" maxlength="64" aria-label="新方案名称" />
+      </label>
+      <div class="dlg-actions">
+        <button id="variant-name-cancel">取消</button>
+        <button id="variant-name-confirm">另存</button>
+      </div>
+    </div>
   </div>
   <!-- C10 共用项选择器：同步、命名保存与试用换项都走这一处 -->
   <div id="c10-dialog" hidden>

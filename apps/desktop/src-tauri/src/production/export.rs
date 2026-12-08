@@ -9,6 +9,12 @@ pub struct ExportReq {
     pub format: String,
     /// 打开文件对话框之前记下的会话身份（原片 sha256）。迟到对话框不得替另一张照片接纳。
     pub session: String,
+    /// C26：对话框之前已确认的原片绑定、方案与不可复用修订。缺一不可，不回读实时值补齐。
+    pub expected_binding: String,
+    pub activation: u64,
+    pub variant_id: String,
+    pub revision: u64,
+    pub revision_token: String,
     /// 原生"另存为"返回的绝对路径；为空时落进默认导出目录（供自动化复跑）。
     #[serde(default)]
     pub target_path: Option<String>,
@@ -75,10 +81,14 @@ pub fn prod_export(
 ) -> Result<u64, String> {
     let activation = state.service.activation_id().to_string();
     export_session_guard(Some(&activation), &req.session).map_err(|e| state.fail(e))?;
-    let snapshot = state
+    let actual = state
         .service
-        .committed()
-        .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+        .current_binding()
+        .ok_or_else(|| state.fail(ServiceError::Fault("archive.detached")))?;
+    let expected = lumicraft_service::archive::SourceBinding::new(
+        actual.canonical_path.clone(),
+        req.expected_binding.clone(),
+    );
     let format = match req.format.as_str() {
         "png" => OutputFormat::Png,
         "jpeg" => OutputFormat::Jpeg,
@@ -88,11 +98,21 @@ pub fn prod_export(
         resolve_export_target(&req, format, &state.export_dir).map_err(|e| state.fail(e))?;
     let task = match state
         .service
-        .submit_export(ExportSpec {
-            snapshot,
-            format,
-            target,
-        })
+        .submit_export_checked(
+            ExportSpec {
+                snapshot: state
+                    .service
+                    .committed()
+                    .ok_or_else(|| state.fail(ServiceError::NotCommitted))?,
+                format,
+                target,
+            },
+            &expected,
+            req.activation,
+            &req.variant_id,
+            req.revision,
+            &req.revision_token,
+        )
         .map_err(|e| state.fail(e))?
     {
         ExportStart::Accepted(task) => task,
@@ -263,7 +283,7 @@ pub fn prod_export_retry(
 ) -> Result<serde_json::Value, String> {
     state
         .service
-        .export_retry(batch_id, &photo_id, target_dir.as_ref())
+        .export_retry_with_worker(batch_id, &photo_id, target_dir.as_ref())
         .map_err(|e| state.fail(e))?;
     Ok(state
         .service

@@ -4,12 +4,11 @@
 
 ## 活动提案
 
-- [C26 · 每图多方案与同图比较](2026-12-08-deliver-photo-edit-variants/proposal.md)（[双审放行](2026-12-08-deliver-photo-edit-variants/review.md)）：3 项 P1、9 项 P2 在提案层全部关闭；16 项任务及 4 个验收场景均未开始，待实施授权。
-
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 ## 已归档与替代记录
 
+- [deliver-photo-edit-variants](archive/2026-12-08-deliver-photo-edit-variants/HANDOFF.md)（已归档，2026-12-08）：C26 每图多方案与同图比较。v3 存档备份迁移、方案独立编辑／重开、确认清单同步与出片、并排 100% 与续修全部交付；T01 旧构建 16/16、T15 正式 Release 真 GUI 33/33，跨构建旧效果同目标 RGB 最大差 0，门禁全绿。增量规范并入 [photo-edit-variants](../specs/photo-edit-variants/spec.md) 与 [export-workflow](../specs/export-workflow/spec.md)。
 - [expand-macos-input-compatibility](archive/2026-12-07-expand-macos-input-compatibility/HANDOFF.md)（已归档，2026-12-07）：C25 扩展读片兼容。静态 HEIC 与星空堆栈 TIFF 从内容分流到正式工作图、三个原生入口和全尺寸成片闭环；一张既有 NEF 只做回归。T01–T10 全部完成，真 GUI 38/38，门禁全绿；单图导出 0 张缺陷在本次修复。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)，并顺带修正 BR01 标题层级。
 - [partition-editor-responsibilities](archive/2026-12-06-partition-editor-responsibilities/HANDOFF.md)（已归档，2026-12-06）：问题与质量副线 · FIX04 整理页面控制器、Tauri 命令、服务编排与七块内联测试，并窄修迟到的试用开始回执归属。55 个命令函数体零差异、25 个编排方法体原样迁移、测试身份 507→508 且 ignored 20/20 不变；正式特性构建下隔离数据根真 GUI 6/6，门禁全绿。FIX04-01～05 全 `pass`；真实 WebView 回包顺序、原生选址与混合组出片仍不代签。增量规范并入 [desktop-editor-shell](../specs/desktop-editor-shell/spec.md)。
 

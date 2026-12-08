@@ -15,7 +15,8 @@
 - [desktop-editor-shell](desktop-editor-shell/spec.md)：正式启动与空白态、单行顶栏＋大画布＋单右栏的固定区域、同一右栏切换工具、保存与导出分别反馈，以及外观与照片编辑隔离（来自已归档的 `2026-12-04-deliver-desktop-editor-shell` 与 `2026-12-05-backfill-editor-polish-and-fit-grid`；UI01-01～04 真 GUI 与门禁有证据，颜色混合数值提交为 `untested`，FIX01 为事后补录未重跑门禁）。
 - [macos-launch-candidate](macos-launch-candidate/spec.md)：macOS V1 发布候选的自包含启动、真实修片、交互与资源基线、写入失败恢复及首盘操作证据口径（来自已归档的 `2026-12-06-qualify-macos-launch`；候选包与 AX 局部冒烟有证据，干净离线首装、RAW 闭环、C12-02～05 真机量测与 L02 为 `blocked/untested`，未冻结支持边界、未发布）。
 - [analysis-results](analysis-results/spec.md)：类型化软蒙版结果、S 像素中心采样与共享局部执行的窄编译入口，以及服务侧输入失效／接纳代次仲裁与有界租约（来自已归档的 `2026-12-06-align-analysis-results`；BR03-01～04 全通过，真实供应者、持久化与带蒙版出片留给首个消费 Change）。
-- [export-workflow](export-workflow/spec.md)：单张与批量导出的范围确认、冻结快照、共享成像、安全发布、失败定位与批次调度；FIX03 追加出片执行实现迁移后的行为保持约束（来自已归档的 `2026-12-05-deliver-export-workflow` 与 `2026-12-06-isolate-export-execution`；C11 五条与 FIX03-01～04 全保留，Release 真 GUI 与 RAW 混合组未测项不改判）。
+- [export-workflow](export-workflow/spec.md)：单张与批量导出的范围确认、冻结快照、共享成像、安全发布、失败定位与批次调度；FIX03 追加出片执行实现迁移后的行为保持约束，C26 收紧正式出片接纳清单与兼容单张凭据（来自已归档的 `2026-12-05-deliver-export-workflow`、`2026-12-06-isolate-export-execution` 与 `2026-12-08-deliver-photo-edit-variants`；C11 五条与 FIX03-01～04 全保留，Release 真 GUI 与 RAW 混合组未测项不改判）。
+- [photo-edit-variants](photo-edit-variants/spec.md)：每图多方案的 v3 存档升级、方案独立编辑与重开、同步和出片确认清单、同图并排比较与续修（来自已归档的 `2026-12-08-deliver-photo-edit-variants`；C26-01～04 定向自动化与正式 macOS Release 真 GUI 均有证据）。
 
 约定：
 

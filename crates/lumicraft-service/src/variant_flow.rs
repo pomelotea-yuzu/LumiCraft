@@ -1,0 +1,428 @@
+//! C26 · 方案选取与确认快照接缝（D1/D3）。
+//!
+//! 这里只改**归属**：原片会话、工作区条目与成像语义都不变。目标方案的候选读档与账本在
+//! 变更指针之前备好；指针提交后才安装新代次，迟到回执无法借相同方案 ID 复活。
+
+#![allow(clippy::missing_errors_doc, clippy::needless_pass_by_value)]
+
+use super::{
+    ArchiveNote, EditLedger, EditorService, ExportSpec, ExportStart, Ordering, RenderPlan,
+    RenderTarget, RevisionRecord, ServiceError, VariantEntry, VariantIdentity, lock, same_file,
+};
+
+/// 方案操作请求。身份由调用方在首次 `await` 前固定，服务在变更临界区再次核对。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VariantRequest {
+    pub workspace_id: String,
+    pub photo_id: String,
+    pub activation_id: u64,
+    /// 发起方看到的当前方案；空表示尚未建档的默认基线。
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    /// 另存名称；切换时忽略。
+    #[serde(default)]
+    pub name: Option<String>,
+    /// 仅供本次离开未落库确认；不能跳过在途写入，也不授权另存。
+    #[serde(default)]
+    pub abandon: bool,
+    /// 要切换到的方案；另存时忽略。
+    #[serde(default)]
+    pub target_variant_id: Option<String>,
+}
+
+/// 方案操作后的回执：只有指针提交成功才换代次。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantSwitch {
+    pub variant: VariantEntry,
+    pub activation_id: u64,
+    pub edit_context: u64,
+    pub revision: u64,
+}
+
+impl EditorService {
+    /// 当前方案身份；未建档时返回 `None`。
+    #[must_use]
+    pub fn variant_info(&self) -> Option<VariantEntry> {
+        let (identity, binding, revision) = {
+            let state = lock(&self.state).ok()?;
+            (
+                state.variant.as_ref()?.clone(),
+                state.binding.clone(),
+                state.ledger.as_ref().map_or(0, EditLedger::revision),
+            )
+        };
+        // 首次写入由后台线程生成方案 ID；会话身份尚未回填时按存档当前指针补齐。
+        if identity.variant_id.is_empty()
+            && let (Some(binding), Some(archive)) = (binding, self.archive_handle())
+            && let Ok(entries) = archive.list_variants(&binding)
+            && let Some(entry) = entries.into_iter().find(|entry| entry.current)
+        {
+            return Some(VariantEntry { revision, ..entry });
+        }
+        Some(VariantEntry {
+            variant_id: identity.variant_id,
+            name: identity.name,
+            revision,
+            revision_token: identity.revision_token,
+            current: true,
+        })
+    }
+
+    /// 一张原片下的方案目录；无档返回空，不写库。
+    pub fn variant_list(&self) -> Result<Vec<VariantEntry>, ServiceError> {
+        let (archive, binding) = {
+            let state = lock(&self.state)?;
+            (
+                self.archive_handle()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+                state
+                    .binding
+                    .clone()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+            )
+        };
+        archive.list_variants(&binding).map_err(Into::into)
+    }
+
+    /// 以当前确认文档为起点另存命名方案并切过去。
+    pub fn variant_save_as(&self, req: VariantRequest) -> Result<VariantSwitch, ServiceError> {
+        self.begin_switch()?;
+        let result = self.variant_save_as_inner(&req);
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn variant_save_as_inner(&self, req: &VariantRequest) -> Result<VariantSwitch, ServiceError> {
+        let name = req
+            .name
+            .clone()
+            .ok_or(ServiceError::Fault("variant.name"))?;
+        let (binding, activation, variant_id) = {
+            let state = lock(&self.state)?;
+            let group = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if group.id != req.workspace_id
+                || group.current.as_deref() != Some(req.photo_id.as_str())
+            {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            if state.activation_id != req.activation_id {
+                return Err(ServiceError::Stale("activation"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.is_frozen() {
+                return Err(ServiceError::Stale("frozen"));
+            }
+            let variant = state
+                .variant
+                .as_ref()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            if !self.expected_variant_matches(
+                &variant.variant_id,
+                state
+                    .binding
+                    .as_ref()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+                req.variant_id.as_deref(),
+            ) {
+                return Err(ServiceError::Stale("variant"));
+            }
+            (
+                state
+                    .binding
+                    .clone()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+                state.activation_id,
+                variant.variant_id.clone(),
+            )
+        };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        self.gate_variant_write(&binding, &variant_id, req.abandon)?;
+        // 原片可读、文档可解释、快照可编译都在指针变更前完成。
+        let mut prepared = self.prepare_variant(&binding.canonical_path, true, None)?;
+        let document = prepared.ledger.confirmed().clone();
+        let extent = prepared.info.effective_size;
+        let kind = prepared.info.source_kind;
+        let entry = archive
+            .create_variant(&binding, &name, kind, extent)
+            .map_err(ServiceError::from)?;
+        prepared.ledger = EditLedger::new(document, 1, kind, extent, activation);
+        prepared.note = ArchiveNote::Restored { revision: 1 };
+        prepared.identity = VariantIdentity {
+            variant_id: entry.variant_id.clone(),
+            name: entry.name.clone(),
+            revision_token: entry.revision_token.clone(),
+        };
+        let edit_context = prepared.ledger.edit_context();
+        self.accept(prepared, None)?;
+        Ok(VariantSwitch {
+            variant: entry,
+            activation_id: self.activation_id(),
+            edit_context,
+            revision: 1,
+        })
+    }
+
+    /// 切换到该原片下已有方案；所有可失败读档都发生在指针提交之前。
+    pub fn variant_switch(&self, req: VariantRequest) -> Result<VariantSwitch, ServiceError> {
+        self.begin_switch()?;
+        let result = self.variant_switch_inner(&req);
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn variant_switch_inner(&self, req: &VariantRequest) -> Result<VariantSwitch, ServiceError> {
+        let target = req
+            .target_variant_id
+            .clone()
+            .ok_or(ServiceError::Fault("variant.target"))?;
+        let (group, binding, current_variant) = {
+            let state = lock(&self.state)?;
+            let group = state
+                .workspace
+                .clone()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if group.id != req.workspace_id
+                || group.current.as_deref() != Some(req.photo_id.as_str())
+            {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            if state.activation_id != req.activation_id {
+                return Err(ServiceError::Stale("activation"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.is_frozen() {
+                return Err(ServiceError::Stale("frozen"));
+            }
+            let variant = state
+                .variant
+                .as_ref()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            if !self.expected_variant_matches(
+                &variant.variant_id,
+                state
+                    .binding
+                    .as_ref()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+                req.variant_id.as_deref(),
+            ) {
+                return Err(ServiceError::Stale("variant"));
+            }
+            (
+                group,
+                state
+                    .binding
+                    .clone()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+                variant.variant_id.clone(),
+            )
+        };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        self.gate_variant_write(&binding, &current_variant, req.abandon)?;
+        // 先按目标方案准备账本、原片解码与快照；失败时指针与当前会话都不变。
+        let mut prepared = self.prepare_variant(&binding.canonical_path, true, Some(&target))?;
+        let record = archive
+            .switch_variant(
+                &binding,
+                &target,
+                prepared.info.source_kind,
+                prepared.info.effective_size,
+            )
+            .map_err(ServiceError::from)?;
+        prepared.identity = VariantIdentity {
+            variant_id: record.variant_id.clone(),
+            name: record.variant_name.clone(),
+            revision_token: record.revision_token.clone(),
+        };
+        let info = VariantEntry {
+            variant_id: record.variant_id.clone(),
+            name: record.variant_name.clone(),
+            revision: record.revision,
+            revision_token: record.revision_token.clone(),
+            current: true,
+        };
+        self.accept(prepared, Some(group.clone_with_current(&req.photo_id)))?;
+        Ok(VariantSwitch {
+            variant: info,
+            activation_id: self.activation_id(),
+            edit_context: self.edit_context().unwrap_or(0),
+            revision: record.revision,
+        })
+    }
+
+    /// 离页排空：普通切换必须等落定；仅本次放弃可移除尚未开写的待办。
+    fn gate_variant_write(
+        &self,
+        binding: &super::SourceBinding,
+        variant_id: &str,
+        abandon: bool,
+    ) -> Result<(), ServiceError> {
+        if !self.queue.dirty_for(binding, variant_id) {
+            return Ok(());
+        }
+        if abandon {
+            let _ = self.queue.abandon();
+        }
+        if !self.queue.settle(super::REOPEN_DRAIN_TIMEOUT)
+            || self.queue.dirty_for(binding, variant_id)
+        {
+            return Err(ServiceError::Busy("variant.save_pending"));
+        }
+        Ok(())
+    }
+
+    /// 兼容单张出票：只用调用方此前确认的归属，缺凭据或过期请求不回读实时值补齐。
+    pub fn submit_export_checked(
+        &self,
+        spec: ExportSpec,
+        binding: &super::SourceBinding,
+        activation: u64,
+        variant_id: &str,
+        revision: u64,
+        revision_token: &str,
+    ) -> Result<ExportStart, ServiceError> {
+        let (session, snapshot) = {
+            let state = lock(&self.state)?;
+            let current = state
+                .binding
+                .as_ref()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            if current != binding {
+                return Err(ServiceError::Stale("binding"));
+            }
+            Self::require_variant_locked(&state, activation, variant_id)?;
+            let identity = state
+                .variant
+                .as_ref()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            if identity.revision_token != revision_token {
+                return Err(ServiceError::Stale("revision_token"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.revision() != revision {
+                return Err(ServiceError::Stale("revision"));
+            }
+            let snapshot = state.committed.clone().ok_or(ServiceError::NotCommitted)?;
+            if spec.snapshot != snapshot {
+                return Err(ServiceError::Stale("export_snapshot"));
+            }
+            (
+                super::Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?),
+                snapshot,
+            )
+        };
+        if same_file(&spec.target, &session.path) {
+            return Err(ServiceError::Fault("target_is_source"));
+        }
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+        let mut gate = lock(&self.export)?;
+        match gate.submit(spec, session.source.clone(), session.path.clone()) {
+            ExportStart::Accepted(mut task) => {
+                task.plan_id.clone_from(&plan.plan_id);
+                gate.bind_plan(task.id, plan.plan_id);
+                Ok(ExportStart::Accepted(task))
+            }
+            ExportStart::Busy => Ok(ExportStart::Busy),
+        }
+    }
+
+    /// 撤销：与归属核对共用同一状态锁，迟到的旧方案撤销不能改动 B。
+    pub fn undo_variant(
+        &self,
+        activation: u64,
+        variant_id: &str,
+    ) -> Result<RevisionRecord, ServiceError> {
+        self.invalidate_trial();
+        let record = {
+            let mut state = lock(&self.state)?;
+            Self::require_variant_locked(&state, activation, variant_id)?;
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let record = ledger.undo()?;
+            let revision = ledger.revision();
+            let draft = ledger.confirmed().global.clone();
+            state.revision = revision;
+            state.draft = draft;
+            self.analysis_invalidate_locked(&mut state);
+            record
+        };
+        self.sync_preview_generations();
+        self.publish_committed()?;
+        Ok(record)
+    }
+
+    /// 重做：与撤销走同一道归属门。
+    pub fn redo_variant(
+        &self,
+        activation: u64,
+        variant_id: &str,
+    ) -> Result<RevisionRecord, ServiceError> {
+        self.invalidate_trial();
+        let record = {
+            let mut state = lock(&self.state)?;
+            Self::require_variant_locked(&state, activation, variant_id)?;
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let record = ledger.redo()?;
+            let revision = ledger.revision();
+            let draft = ledger.confirmed().global.clone();
+            state.revision = revision;
+            state.draft = draft;
+            self.analysis_invalidate_locked(&mut state);
+            record
+        };
+        self.sync_preview_generations();
+        self.publish_committed()?;
+        Ok(record)
+    }
+
+    /// 后台首次保存生成方案 ID 后，会话身份可能尚未回填；用存档当前指针补齐核对。
+    pub(crate) fn expected_variant_matches(
+        &self,
+        state_variant: &str,
+        binding: &super::SourceBinding,
+        expected: Option<&str>,
+    ) -> bool {
+        let Some(expected) = expected else {
+            return true;
+        };
+        if state_variant == expected {
+            return true;
+        }
+        if !state_variant.is_empty() {
+            return false;
+        }
+        let (Some(archive), Some(binding)) = (self.archive_handle(), Some(binding)) else {
+            return false;
+        };
+        archive.list_variants(binding).is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.current && entry.variant_id == expected)
+        })
+    }
+
+    /// 在状态锁内核对发令代次与方案。相同方案 ID 的 A→B→A 也不能让旧回执复活。
+    pub(crate) fn require_variant_locked(
+        state: &super::ServiceState,
+        activation: u64,
+        variant_id: &str,
+    ) -> Result<(), ServiceError> {
+        if state.activation_id != activation {
+            return Err(ServiceError::Stale("activation"));
+        }
+        if state
+            .variant
+            .as_ref()
+            .is_none_or(|v| v.variant_id != variant_id)
+        {
+            return Err(ServiceError::Stale("variant"));
+        }
+        Ok(())
+    }
+}

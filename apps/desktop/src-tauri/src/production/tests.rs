@@ -199,6 +199,11 @@ fn export_req(name: &str, path: Option<&str>, format: &str) -> ExportReq {
         output_name: name.to_string(),
         format: format.to_string(),
         session: "b".repeat(64),
+        expected_binding: "b".repeat(64),
+        activation: 17,
+        variant_id: "v-test".to_string(),
+        revision: 1,
+        revision_token: "r-test".to_string(),
         target_path: path.map(str::to_string),
     }
 }

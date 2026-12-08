@@ -228,7 +228,12 @@ const state = {
   gridOpen: false,
   // 原片所在目录：另存为面板的默认落点
   sourceDir: null,
+  sourcePath: null,
   sourceLabel: null,
+  // C26：当前方案与不可复用修订身份。发令前固定，迟到回执不匹配即丢弃。
+  variant: null,
+  compareSession: null,
+  compareIntent: [0, 0],
   size: { width: 0, height: 0 },
   doc: { global: {}, crop: null, local_regions: [], repair_spots: [] },
   draft: null,
@@ -296,6 +301,7 @@ const readEditorContext = () => ({
   workspaceExportId: state.workspaceExportId,
   currentPhotoId: state.currentPhotoId,
   sourceDir: state.sourceDir,
+  variant: state.variant,
   activationId: state.activationId,
   editContext: state.editContext,
   revision: state.revision,
@@ -2274,7 +2280,8 @@ function bindDisc(disc, face) {
 async function doUndo() {
   try {
     await cancelGesture();
-    const out = await invoke("prod_undo", { activation: state.activationId });
+    const requestedVariant = state.variant?.variantId ?? null;
+    const out = await invoke("prod_undo", { activation: state.activationId, variantId: requestedVariant });
     state.revision = out.revision;
     state.imagingId = out.imagingId;
     state.doc = out.document;
@@ -2291,7 +2298,8 @@ async function doUndo() {
 
 async function doRedo() {
   try {
-    const out = await invoke("prod_redo", { activation: state.activationId });
+    const requestedVariant = state.variant?.variantId ?? null;
+    const out = await invoke("prod_redo", { activation: state.activationId, variantId: requestedVariant });
     state.revision = out.revision;
     state.imagingId = out.imagingId;
     state.doc = out.document;
@@ -2590,6 +2598,7 @@ async function pickAndOpen() {
 /** 真正的开图流程。面板与自动化入口共用同一条路径，不另设绕过校验的后门。 */
 async function openPath(path) {
   const hadSession = Boolean(state.sourceId);
+  state.sourcePath = path;
   try {
     const info = await invoke("prod_open", { path });
     await adoptOpenInfo(info, path);
@@ -2612,6 +2621,7 @@ async function adoptOpenInfo(info, path) {
     state.activationId = info.activationId ?? 0;
     state.editContext = info.editContext ?? 0;
     state.sourceDir = info.sourceDir || null;
+    state.variant = info.variant ?? null;
     state.size = { width: info.width, height: info.height };
     state.viewIntent = 0;
     state.publishedView = null;
@@ -2658,6 +2668,7 @@ async function adoptOpenInfo(info, path) {
     state.editGeneration = info.renderGeneration ?? 0;
     state.sourceLabel = `${info.sourceKind} ${info.width}×${info.height}`;
     await refreshPanel();
+    await refreshVariantBar();
     buildLocalParams();
     syncControlsFrom(state.doc);
     setBlank(false);
@@ -2847,7 +2858,11 @@ async function pickGroup(directory) {
 
 async function openWorkspacePaths(paths) {
   const info = await invoke("prod_workspace_open", { paths });
-  await adoptOpenInfo(info, paths[0]);
+  // C26：组图也要记住当前原片的规范路径，方案条与方案回执都按它归属。
+  state.sourcePath = info.sourceDir && info.fileName
+    ? `${info.sourceDir}/${info.fileName}`
+    : paths[0];
+  await adoptOpenInfo(info, state.sourcePath);
   status(`已打开组图 ${info.workspace.entries.length} 张`);
 }
 
@@ -2863,7 +2878,11 @@ async function activateGroupPhoto(photoId) {
       return;
     }
     const info = await invoke("prod_workspace_activate", { photoId });
-    await adoptOpenInfo(info, info.sourceDir ? `${info.sourceDir}/${photoId}` : photoId);
+    const sourcePath = info.sourceDir && info.fileName
+      ? `${info.sourceDir}/${info.fileName}`
+      : (info.sourceDir ? `${info.sourceDir}/${photoId}` : photoId);
+    state.sourcePath = sourcePath;
+    await adoptOpenInfo(info, sourcePath);
     if (state.gridOpen) setGridOpen(false);
     status("已切换照片");
   } catch (error) {
@@ -3053,6 +3072,8 @@ async function runSync(targetIds, keys) {
       activationId: state.activationId,
       editContext: state.editContext,
       baseRevision: state.revision,
+      sourceVariantId: state.variant?.variantId ?? null,
+      targetVariants: targetIds.map((photoId) => ({ photoId })),
       targetIds,
       keys,
     },
@@ -3140,6 +3161,212 @@ document.getElementById("preset-save").addEventListener("click", () => {
     });
   }).catch((error) => fail(error?.message || String(error)));
 });
+
+// ---- C26：方案条、另存、切换与并排比较 ----
+const variantBar = document.getElementById("variant-bar");
+const variantSelect = document.getElementById("variant-select");
+const variantPair = document.getElementById("variant-pair");
+
+async function refreshVariantBar() {
+  if (!state.sourcePath || !state.variant) {
+    variantBar.hidden = true;
+    return;
+  }
+  variantBar.hidden = false;
+  const out = await invoke("prod_variant_list").catch(() => null);
+  const options = out?.variants ?? [];
+  variantSelect.replaceChildren(...options.map((entry) => {
+    const option = document.createElement("option");
+    option.value = entry.variantId;
+    option.textContent = entry.name || "默认方案";
+    return option;
+  }));
+  if (state.variant?.variantId) variantSelect.value = state.variant.variantId;
+}
+
+async function adoptVariantReceipt() {
+  if (!state.sourcePath) return;
+  // 不能走 prod_open：那会把组图激活换成单图，丢失照片栏与导出清单。
+  const info = await invoke("prod_variant_receipt", { path: state.sourcePath });
+  await adoptOpenInfo(info, state.sourcePath);
+}
+
+async function switchVariant() {
+  const target = variantSelect.value;
+  if (!target || target === state.variant?.variantId) return;
+  const req = {
+    workspaceId: state.workspaceState.workspaceId || state.workspaceExportId,
+    photoId: state.currentPhotoId,
+    activationId: state.activationId,
+    variantId: state.variant?.variantId ?? null,
+    targetVariantId: target,
+    abandon: false,
+  };
+  try {
+    await invoke("prod_variant_switch", { req });
+    await adoptVariantReceipt();
+    status(`已切到方案「${variantSelect.selectedOptions[0]?.textContent ?? target}」`);
+  } catch (error) {
+    fail(error?.message || String(error));
+    await refreshVariantBar();
+  }
+}
+
+const variantNameDialog = document.getElementById("variant-name-dialog");
+const variantNameInput = document.getElementById("variant-name-input");
+
+function openVariantSaveAsDialog() {
+  if (!state.variant) return;
+  variantNameInput.value = `${state.variant.name || "默认方案"} 副本`;
+  variantNameDialog.hidden = false;
+  variantNameInput.focus();
+  variantNameInput.select();
+  clearError();
+}
+
+async function saveVariantAs() {
+  const name = variantNameInput.value.trim();
+  variantNameDialog.hidden = true;
+  if (!name || !state.variant) return;
+  const req = {
+    workspaceId: state.workspaceState.workspaceId || state.workspaceExportId,
+    photoId: state.currentPhotoId,
+    activationId: state.activationId,
+    variantId: state.variant.variantId,
+    name,
+    abandon: false,
+  };
+  try {
+    await invoke("prod_variant_save_as", { req });
+    await adoptVariantReceipt();
+    status(`已另存方案「${name}」`);
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+async function drawCompareSide(side, canvas, bytes) {
+  const blob = new Blob([bytes], { type: "image/png" });
+  const url = URL.createObjectURL(blob);
+  const image = new Image();
+  await new Promise((resolve, reject) => {
+    image.onload = resolve;
+    image.onerror = reject;
+    image.src = url;
+  });
+  URL.revokeObjectURL(url);
+  const ratio = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = Math.max(1, Math.round(rect.width * ratio));
+  canvas.height = Math.max(1, Math.round(rect.height * ratio));
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+}
+
+async function refreshCompareFrames() {
+  if (!state.compareSession) return;
+  const mode = state.view === "full100" ? "full100" : "fit";
+  for (const side of [0, 1]) {
+    const canvas = document.getElementById(side === 0 ? "variant-left-canvas" : "variant-right-canvas");
+    const rect = canvas.getBoundingClientRect();
+    const intent = ++state.compareIntent[side];
+    try {
+      const bytes = await invoke("prod_variant_compare_frame", {
+        req: {
+          sessionId: state.compareSession,
+          side,
+          intent,
+          mode,
+          width: Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1))),
+          height: Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1))),
+          x: state.region?.x ?? 0,
+          y: state.region?.y ?? 0,
+        },
+      });
+      await drawCompareSide(side, canvas, bytes);
+    } catch (error) {
+      status(error?.message || String(error));
+    }
+  }
+}
+
+async function openVariantCompare() {
+  if (!state.variant) return;
+  if (state.compareSession) {
+    await invoke("prod_variant_compare_close", { sessionId: state.compareSession }).catch(() => false);
+    state.compareSession = null;
+  }
+  const out = await invoke("prod_variant_list").catch(() => null);
+  const options = (out?.variants ?? []).filter((v) => v.variantId !== state.variant.variantId);
+  if (!options.length) {
+    status("还没有第二套方案：先「另存方案」再比较");
+    return;
+  }
+  try {
+    const open = await invoke("prod_variant_compare_open", {
+      leftVariantId: state.variant.variantId,
+      rightVariantId: options[0].variantId,
+    });
+    state.compareSession = open.sessionId;
+    state.compareIntent = [0, 0];
+    document.getElementById("variant-left-name").textContent = open.left.name || "方案";
+    document.getElementById("variant-right-name").textContent = open.right.name || "方案";
+    variantPair.dataset.open = "1";
+    document.getElementById("variant-compare").setAttribute("aria-pressed", "true");
+    await refreshCompareFrames();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+async function closeVariantCompare() {
+  if (!state.compareSession) return;
+  await invoke("prod_variant_compare_close", { sessionId: state.compareSession }).catch(() => false);
+  state.compareSession = null;
+  variantPair.dataset.open = "0";
+  document.getElementById("variant-compare").setAttribute("aria-pressed", "false");
+}
+
+async function continueVariantCompare(side) {
+  if (!state.compareSession) return;
+  try {
+    await invoke("prod_variant_compare_continue", { sessionId: state.compareSession, side });
+    await closeVariantCompare();
+    await adoptVariantReceipt();
+    status(`已切到第 ${side + 1} 侧方案续修`);
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+variantSelect.addEventListener("change", () => { switchVariant().catch((e) => fail(e?.message || String(e))); });
+document.getElementById("variant-save-as").addEventListener("click", openVariantSaveAsDialog);
+document.getElementById("variant-name-cancel").addEventListener("click", () => {
+  variantNameDialog.hidden = true;
+});
+document.getElementById("variant-name-confirm").addEventListener("click", () => {
+  saveVariantAs().catch((e) => fail(e?.message || String(e)));
+});
+variantNameInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  saveVariantAs().catch((e) => fail(e?.message || String(e)));
+});
+document.getElementById("variant-compare").addEventListener("click", () => {
+  if (state.compareSession) {
+    closeVariantCompare().catch((e) => fail(e?.message || String(e)));
+  } else {
+    openVariantCompare().catch((e) => fail(e?.message || String(e)));
+  }
+});
+document.getElementById("variant-choose-left").addEventListener("click", () => {
+  continueVariantCompare(0).catch((e) => fail(e?.message || String(e)));
+});
+document.getElementById("variant-choose-right").addEventListener("click", () => {
+  continueVariantCompare(1).catch((e) => fail(e?.message || String(e)));
+});
+window.addEventListener("resize", () => { refreshCompareFrames().catch(() => {}); });
 
 styleController.bindTrialButtons();
 

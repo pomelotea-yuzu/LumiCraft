@@ -38,10 +38,13 @@ use crate::patch::{self, AdjustmentPatch};
 pub const DB_FILE_NAME: &str = "lumicraft.edits.sqlite3";
 /// 锁文件名：不删除，进程退出由内核释放。
 pub const LOCK_FILE_NAME: &str = "workspace.lock";
-/// `user_version`：C04 的 1 → C10 加预设表升到 2；未知版本仍拒绝（D2）。
-pub const ARCHIVE_USER_VERSION: i32 = 2;
+/// `user_version`：C04 的 1 → C10 加预设表升到 2 → C26 加方案与修订身份升到 3。
+pub const ARCHIVE_USER_VERSION: i32 = 3;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
+
+mod variants;
+pub use variants::{DEFAULT_VARIANT_NAME, VariantEntry, VariantSave};
 
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///
@@ -75,6 +78,11 @@ impl SourceBinding {
 pub struct StoredRecord {
     pub photo_id: i64,
     pub revision: u64,
+    /// 当前成功提交修订的不可复用标识。相同数字修订不得冒充同一份确认。
+    pub revision_token: String,
+    /// 该修订所属方案；空串只表示测试夹具里的旧默认行。
+    pub variant_id: String,
+    pub variant_name: String,
     pub document_schema: u32,
     pub image_versions: ImageVersions,
     pub document: EditDocument,
@@ -152,6 +160,10 @@ pub struct FrozenRow {
     pub document_schema: i64,
     pub image_versions: String,
     pub document: String,
+    /// 方案与确认修订标识随原始行一起冻结；出票后不追随当前指针。
+    pub variant_id: String,
+    pub variant_name: String,
+    pub revision_token: String,
 }
 
 /// 一组路径的同一次只读事务快照。
@@ -159,6 +171,8 @@ pub struct FrozenRow {
 pub struct FrozenArchive {
     /// `(规范路径原生字节, 摘要, 原始行)`；顺序按查询顺序稳定。
     rows: Vec<(Vec<u8>, String, FrozenRow)>,
+    /// `(规范路径原生字节, 摘要, 当前方案 ID)`；同一只读视图截取。
+    pointers: Vec<(Vec<u8>, String, String)>,
 }
 
 /// 不可解释的原因。
@@ -417,22 +431,24 @@ impl Archive {
     pub fn with_barrier(data_dir: &Path, barrier: Option<TxBarrier>) -> Result<Self, ArchiveError> {
         let lock = WorkspaceLock::acquire(data_dir)?;
         let db_path = data_dir.join(DB_FILE_NAME);
+        // 先只读识别原版本：不能先设 WAL、先跑旧升级或先写任何持久状态，
+        // 否则"备份的是原始旧库"就不成立（D2 / C26-01）。
+        let (version, fresh) = variants::inspect_version(&db_path)?;
         let mut conn =
             Connection::open(&db_path).map_err(|_| ArchiveError::Unavailable("open_database"))?;
+        if fresh {
+            variants::init_schema(&conn)?;
+        } else if version == ARCHIVE_USER_VERSION {
+            // 已是本版本：常规工作区配置可以在这里完成。
+        } else {
+            // 备份成功后才进入写事务；备份前不改日志模式。
+            variants::migrate_v3(&mut conn, data_dir, version)?;
+        }
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|_| ArchiveError::Init("journal_mode"))?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(|_| ArchiveError::Init("synchronous"))?;
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|_| ArchiveError::Init("read_user_version"))?;
-        match version {
-            0 => init_schema(&conn)?,
-            PRESET_MIGRATION_FROM => migrate_preset_schema(&mut conn)?,
-            ARCHIVE_USER_VERSION => {}
-            other => return Err(ArchiveError::UnknownSchemaVersion(other)),
-        }
         Ok(Self {
             _lock: lock,
             conn: Mutex::new(conn),
@@ -490,60 +506,7 @@ impl Archive {
         extent: (u32, u32),
         seal_on_failure: bool,
     ) -> Result<Lookup, ArchiveError> {
-        let conn = self.connection()?;
-        let mut statement = conn
-            .prepare(
-                "SELECT photo_id, revision, document_schema, image_versions, document
-                   FROM photo_edit
-                  WHERE source_path = ?1 AND source_sha256 = ?2",
-            )
-            .map_err(|_| ArchiveError::Write("prepare_lookup"))?;
-        let row = statement
-            .query_row(params![binding.path_bytes(), binding.sha256], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })
-            .optional()
-            .map_err(|_| ArchiveError::Write("lookup_row"))?;
-        drop(statement);
-        let Some((photo_id, revision, schema, versions_text, document_text)) = row else {
-            let others: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM photo_edit WHERE source_path = ?1",
-                    params![binding.path_bytes()],
-                    |row| row.get(0),
-                )
-                .map_err(|_| ArchiveError::Write("lookup_other"))?;
-            return Ok(if others > 0 {
-                Lookup::SourceChanged {
-                    other_revisions: u64::try_from(others).unwrap_or(u64::MAX),
-                }
-            } else {
-                Lookup::Clean
-            });
-        };
-        let reject = |reason| {
-            if seal_on_failure {
-                self.seal(reason)
-            } else {
-                Lookup::Incompatible(reason)
-            }
-        };
-        Ok(interpret_record(
-            photo_id,
-            revision,
-            schema,
-            &versions_text,
-            &document_text,
-            kind,
-            extent,
-            &reject,
-        ))
+        self.lookup_variant(binding, None, kind, extent, !seal_on_failure)
     }
 
     /// C11 的隔离读视图：在**一次只读事务**里截取若干规范路径的原始行，复制后立即释放
@@ -560,11 +523,13 @@ impl Archive {
             .unchecked_transaction()
             .map_err(|_| ArchiveError::Write("frozen_begin"))?;
         let mut rows = Vec::new();
+        let mut pointers = Vec::new();
         for path in paths {
             let bytes = path.as_os_str().as_bytes().to_vec();
             let mut statement = tx
                 .prepare(
-                    "SELECT photo_id, revision, document_schema, image_versions, document, source_sha256
+                    "SELECT photo_id, revision, document_schema, image_versions, document,
+                            source_sha256, variant_id, variant_name, revision_token
                        FROM photo_edit WHERE source_path = ?1 ORDER BY revision DESC",
                 )
                 .map_err(|_| ArchiveError::Write("frozen_prepare"))?;
@@ -577,6 +542,9 @@ impl Archive {
                             document_schema: row.get(2)?,
                             image_versions: row.get(3)?,
                             document: row.get(4)?,
+                            variant_id: row.get(6)?,
+                            variant_name: row.get(7)?,
+                            revision_token: row.get(8)?,
                         },
                         row.get::<_, String>(5)?,
                     ))
@@ -586,10 +554,23 @@ impl Archive {
                 let (row, sha) = entry.map_err(|_| ArchiveError::Write("frozen_row"))?;
                 rows.push((bytes.clone(), sha, row));
             }
+            drop(statement);
+            let pointer: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT source_sha256, current_variant_id FROM photo_source
+                      WHERE source_path = ?1",
+                    params![bytes.as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| ArchiveError::Write("frozen_pointer"))?;
+            if let Some((sha, variant_id)) = pointer {
+                pointers.push((bytes.clone(), sha, variant_id));
+            }
         }
         // 只读事务：commit 与 rollback 都不写数据，这里显式结束读视图。
         tx.commit().map_err(|_| ArchiveError::Write("frozen_end"))?;
-        Ok(FrozenArchive { rows })
+        Ok(FrozenArchive { rows, pointers })
     }
 
     /// 从冻结视图查一条精确绑定。语义与 [`Self::lookup_isolated`] 一致，只是输入是
@@ -605,11 +586,40 @@ impl Archive {
         kind: SourceKind,
         extent: (u32, u32),
     ) -> Lookup {
+        Self::lookup_frozen_variant(view, binding, None, kind, extent)
+    }
+
+    /// 冻结快照里按**指定方案**取一条；`None` 时按快照中的当前方案指针。
+    ///
+    /// # Panics
+    ///
+    /// 非空匹配列表取最大修订不会失败。
+    #[must_use]
+    pub fn lookup_frozen_variant(
+        view: &FrozenArchive,
+        binding: &SourceBinding,
+        variant_id: Option<&str>,
+        kind: SourceKind,
+        extent: (u32, u32),
+    ) -> Lookup {
         let path = binding.path_bytes();
+        let wanted = variant_id.map_or_else(
+            || {
+                view.pointers
+                    .iter()
+                    .find(|(stored, sha, _)| stored.as_slice() == path && sha == &binding.sha256)
+                    .map(|(_, _, id)| id.as_str())
+            },
+            Some,
+        );
         let matches: Vec<_> = view
             .rows
             .iter()
-            .filter(|(stored, sha, _)| stored.as_slice() == path && sha == &binding.sha256)
+            .filter(|(stored, sha, row)| {
+                stored.as_slice() == path
+                    && sha == &binding.sha256
+                    && wanted.is_none_or(|id| row.variant_id == id)
+            })
             .collect();
         if matches.is_empty() {
             let others = view
@@ -625,18 +635,20 @@ impl Archive {
                 Lookup::Clean
             };
         }
-        // 同一（路径，摘要）在表上有唯一索引；取 revision 最大的一条。
         let (_, _, frozen) = matches
             .into_iter()
             .max_by_key(|(_, _, row)| row.revision)
             .expect("非空");
         let reject = |reason| Lookup::Incompatible(reason);
-        interpret_record(
+        interpret_record_variant(
             frozen.photo_id,
             frozen.revision,
             frozen.document_schema,
             &frozen.image_versions,
             &frozen.document,
+            &frozen.variant_id,
+            &frozen.variant_name,
+            &frozen.revision_token,
             kind,
             extent,
             &reject,
@@ -658,110 +670,8 @@ impl Archive {
         document: &EditDocument,
         versions: &ImageVersions,
     ) -> Result<i64, ArchiveError> {
-        if self.is_sealed() {
-            return Err(ArchiveError::Sealed);
-        }
-        if revision == 0 {
-            // 修订 0 是会话基线：无档打开不写库（设计 §1）。
-            return Err(ArchiveError::Rejected);
-        }
-        if !versions.accepts_document_schema(document.schema) {
-            // 读到什么就写什么：文档版本与成像版本混搭是编程错误，不落盘。
-            return Err(ArchiveError::Write("document_version"));
-        }
-        let json = document
-            .to_json()
-            .map_err(|_| ArchiveError::Write("encode_document"))?;
-        let versions_text =
-            serde_json::to_string(versions).map_err(|_| ArchiveError::Write("encode_versions"))?;
-        let revision_i64 = i64::try_from(revision).map_err(|_| ArchiveError::Write("revision"))?;
-        let updated_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        let mut guard = self.connection()?;
-        let conn: &mut Connection = &mut guard;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| ArchiveError::Write("begin"))?;
-        let existing: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT photo_id, revision FROM photo_edit
-                  WHERE source_path = ?1 AND source_sha256 = ?2",
-                params![binding.path_bytes(), binding.sha256],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|_| ArchiveError::Write("select_revision"))?;
-        let photo_id = if let Some((photo_id, stored)) = existing {
-            if stored >= revision_i64 {
-                // 过期写：事务就地回滚，调用方必须知道"这次没有生效"。
-                drop(tx);
-                return Err(ArchiveError::Rejected);
-            }
-            let changed = tx
-                .execute(
-                    "UPDATE photo_edit
-                            SET revision = ?2, document = ?3, document_schema = ?4,
-                                image_versions = ?5, updated_at = ?6
-                          WHERE photo_id = ?1 AND revision = ?7",
-                    params![
-                        photo_id,
-                        revision_i64,
-                        json,
-                        DOCUMENT_SCHEMA_VERSION,
-                        versions_text,
-                        updated_at,
-                        stored
-                    ],
-                )
-                .map_err(|e| {
-                    eprintln!("lumicraft-archive: update 失败: {e}");
-                    ArchiveError::Write("update")
-                })?;
-            if changed != 1 {
-                drop(tx);
-                return Err(ArchiveError::Rejected);
-            }
-            photo_id
-        } else {
-            tx.execute(
-                "INSERT INTO photo_edit (
-                        source_path, source_sha256, revision, document_schema,
-                        image_versions, document, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    binding.path_bytes(),
-                    binding.sha256,
-                    revision_i64,
-                    DOCUMENT_SCHEMA_VERSION,
-                    versions_text,
-                    json,
-                    updated_at
-                ],
-            )
-            .map_err(|e| {
-                eprintln!("lumicraft-archive: insert 失败: {e}");
-                ArchiveError::Write("insert")
-            })?;
-            tx.last_insert_rowid()
-        };
-        if let Some(barrier) = &self.barrier {
-            // 数据已在事务里写完、尚未提交：这正是"崩溃点"要卡的位置。
-            if let Err(e) = barrier.wait_inside_transaction() {
-                drop(tx);
-                return Err(e);
-            }
-        }
-        let committed = tx.commit().map_err(|e| {
-            eprintln!("lumicraft-archive: commit 失败: {e}");
-            ArchiveError::Write("commit")
-        });
-        committed?;
-        if let Some(barrier) = &self.barrier {
-            barrier.signal_committed()?;
-        }
-        drop(guard);
-        Ok(photo_id)
+        self.save_variant(binding, None, revision, document, versions)
+            .map(|saved| saved.photo_id)
     }
 
     /// C10 非活动目标落档：事务内核对读合并时的**精确旧修订**，
@@ -780,102 +690,8 @@ impl Archive {
         document: &EditDocument,
         versions: &ImageVersions,
     ) -> Result<i64, ArchiveError> {
-        if self.is_sealed() {
-            return Err(ArchiveError::Sealed);
-        }
-        if revision == 0 || !versions.accepts_document_schema(document.schema) {
-            return Err(ArchiveError::Write("sync_document_version"));
-        }
-        let json = document
-            .to_json()
-            .map_err(|_| ArchiveError::Write("sync_encode_document"))?;
-        let versions_text = serde_json::to_string(versions)
-            .map_err(|_| ArchiveError::Write("sync_encode_versions"))?;
-        let revision_i64 =
-            i64::try_from(revision).map_err(|_| ArchiveError::Write("sync_revision"))?;
-        let now = now_seconds();
-        let mut guard = self.connection()?;
-        let conn: &mut Connection = &mut guard;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| ArchiveError::Write("sync_begin"))?;
-        let photo_id = if let Some(old) = expected {
-            let old_i64 =
-                i64::try_from(old).map_err(|_| ArchiveError::Write("sync_old_revision"))?;
-            let changed = tx
-                .execute(
-                    "UPDATE photo_edit
-                            SET revision = ?2, document = ?3, document_schema = ?4,
-                                image_versions = ?5, updated_at = ?6
-                          WHERE source_path = ?1 AND source_sha256 = ?7 AND revision = ?8",
-                    params![
-                        binding.path_bytes(),
-                        revision_i64,
-                        json,
-                        DOCUMENT_SCHEMA_VERSION,
-                        versions_text,
-                        now,
-                        binding.sha256,
-                        old_i64,
-                    ],
-                )
-                .map_err(|_| ArchiveError::Write("sync_update"))?;
-            if changed != 1 {
-                drop(tx);
-                return Err(ArchiveError::Rejected);
-            }
-            let id: Option<i64> = tx
-                .query_row(
-                    "SELECT photo_id FROM photo_edit
-                          WHERE source_path = ?1 AND source_sha256 = ?2 AND revision = ?3",
-                    params![binding.path_bytes(), binding.sha256, revision_i64],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ArchiveError::Write("sync_updated_id"))?;
-            id.ok_or(ArchiveError::Rejected)?
-        } else {
-            let others: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM photo_edit WHERE source_path = ?1",
-                    params![binding.path_bytes()],
-                    |row| row.get(0),
-                )
-                .map_err(|_| ArchiveError::Write("sync_clean_probe"))?;
-            if others != 0 {
-                drop(tx);
-                return Err(ArchiveError::Rejected);
-            }
-            tx.execute(
-                "INSERT INTO photo_edit (
-                            source_path, source_sha256, revision, document_schema,
-                            image_versions, document, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    binding.path_bytes(),
-                    binding.sha256,
-                    revision_i64,
-                    DOCUMENT_SCHEMA_VERSION,
-                    versions_text,
-                    json,
-                    now,
-                ],
-            )
-            .map_err(|_| ArchiveError::Write("sync_insert"))?;
-            tx.last_insert_rowid()
-        };
-        if let Some(barrier) = &self.barrier {
-            barrier
-                .wait_inside_transaction()
-                .map_err(|_| ArchiveError::Write("sync_barrier"))?;
-        }
-        tx.commit()
-            .map_err(|_| ArchiveError::Write("sync_commit"))?;
-        if let Some(barrier) = &self.barrier {
-            barrier.signal_committed()?;
-        }
-        drop(guard);
-        Ok(photo_id)
+        self.save_exact_variant(binding, None, expected, revision, document, versions)
+            .map(|saved| saved.photo_id)
     }
 
     /// 已保存修订号；无记录时 `None`。
@@ -1144,12 +960,41 @@ impl Archive {
 /// 把一条存档原始行解释成查档结论。激活查档与 C11 冻结视图共用这一条迁读路径，
 /// 不允许"两条路各自校验"造成语义分叉。`reject` 决定坏档是封库还是只报本项。
 #[allow(clippy::too_many_arguments, reason = "解释一条存档行所需的全部输入")]
-fn interpret_record(
+pub(crate) fn interpret_record(
     photo_id: i64,
     revision: i64,
     schema: i64,
     versions_text: &str,
     document_text: &str,
+    kind: SourceKind,
+    extent: (u32, u32),
+    reject: &dyn Fn(IncompatibleReason) -> Lookup,
+) -> Lookup {
+    interpret_record_variant(
+        photo_id,
+        revision,
+        schema,
+        versions_text,
+        document_text,
+        "",
+        "",
+        "",
+        kind,
+        extent,
+        reject,
+    )
+}
+
+#[allow(clippy::too_many_arguments, reason = "解释一条存档行所需的全部输入")]
+pub(crate) fn interpret_record_variant(
+    photo_id: i64,
+    revision: i64,
+    schema: i64,
+    versions_text: &str,
+    document_text: &str,
+    variant_id: &str,
+    variant_name: &str,
+    revision_token: &str,
     kind: SourceKind,
     extent: (u32, u32),
     reject: &dyn Fn(IncompatibleReason) -> Lookup,
@@ -1238,6 +1083,9 @@ fn interpret_record(
     Lookup::Matched(StoredRecord {
         photo_id,
         revision: u64::try_from(revision).unwrap_or(u64::MAX),
+        revision_token: revision_token.to_string(),
+        variant_id: variant_id.to_string(),
+        variant_name: variant_name.to_string(),
         document_schema: row_schema,
         image_versions: stored_versions,
         document,
@@ -1329,42 +1177,6 @@ const PRESET_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS preset (
          patch TEXT NOT NULL,
          created_at INTEGER NOT NULL
      );";
-
-fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS photo_edit (
-             photo_id INTEGER PRIMARY KEY,
-             source_path BLOB NOT NULL,
-             source_sha256 TEXT NOT NULL COLLATE NOCASE,
-             revision INTEGER NOT NULL CHECK (revision > 0),
-             document_schema INTEGER NOT NULL,
-             image_versions TEXT NOT NULL,
-             document TEXT NOT NULL,
-             updated_at INTEGER NOT NULL
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS photo_edit_source
-             ON photo_edit (source_path, source_sha256);",
-    )
-    .map_err(|_| ArchiveError::Init("create_table"))?;
-    conn.execute_batch(PRESET_SCHEMA_SQL)
-        .map_err(|_| ArchiveError::Init("create_preset_table"))?;
-    conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
-        .map_err(|_| ArchiveError::Init("user_version"))
-}
-
-/// C04 的 v1 库升到 v2：只加预设表并推进版本号，`photo_edit` 行原样保留。
-/// 加表与改版本在同一 `BEGIN IMMEDIATE` 内，中途失败不留下半迁移库。
-fn migrate_preset_schema(conn: &mut Connection) -> Result<(), ArchiveError> {
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|_| ArchiveError::Init("preset_migrate_begin"))?;
-    tx.execute_batch(PRESET_SCHEMA_SQL)
-        .map_err(|_| ArchiveError::Init("preset_migrate_table"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
-        .map_err(|_| ArchiveError::Init("preset_migrate_version"))?;
-    tx.commit()
-        .map_err(|_| ArchiveError::Init("preset_migrate_commit"))
-}
 
 /// 名称去首尾空白；1–64 个字符，且不含控制字符。
 fn normalize_preset_name(name: &str) -> Option<&str> {

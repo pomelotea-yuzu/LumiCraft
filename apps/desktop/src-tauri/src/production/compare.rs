@@ -1,0 +1,105 @@
+// C26 D5 · 同图方案并排的比较会话命令。
+use super::*;
+use lumicraft_service::{RenderTarget, VariantRequest};
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareFrameReq {
+    pub session_id: u64,
+    pub side: usize,
+    pub intent: u64,
+    pub mode: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub x: u32,
+    #[serde(default)]
+    pub y: u32,
+}
+
+#[tauri::command]
+pub fn prod_variant_compare_open(
+    state: State<'_, ProdState>,
+    left_variant_id: String,
+    right_variant_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .compare_open(&left_variant_id, &right_variant_id)
+        .map_err(|e| state.fail(e))
+        .map(|open| serde_json::to_value(open).unwrap_or(serde_json::Value::Null))
+}
+
+#[tauri::command]
+pub fn prod_variant_compare_frame(
+    state: State<'_, ProdState>,
+    req: CompareFrameReq,
+) -> Result<Response, String> {
+    if req.width == 0 || req.height == 0 || req.width > 16_384 || req.height > 16_384 {
+        return Err(state.fail(ServiceError::Fault("invalid_viewport")));
+    }
+    let target = match req.mode.as_str() {
+        "fit" => RenderTarget::Fit {
+            width: req.width,
+            height: req.height,
+        },
+        "full100" => RenderTarget::Region(lumicraft_core::PixelRegion {
+            x: req.x,
+            y: req.y,
+            width: req.width,
+            height: req.height,
+        }),
+        _ => return Err(state.fail(ServiceError::Fault("unknown_view_mode"))),
+    };
+    let bytes = state
+        .service
+        .compare_frame(req.session_id, req.side, req.intent, target)
+        .map_err(|e| state.fail(e))?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn prod_variant_compare_close(state: State<'_, ProdState>, session_id: u64) -> bool {
+    let was_open = state.service.compare_active(session_id);
+    state.service.compare_close(session_id);
+    was_open
+}
+
+/// 选一侧续修：必须先关会话，再走普通方案切换入口。
+#[tauri::command]
+pub fn prod_variant_compare_continue(
+    state: State<'_, ProdState>,
+    session_id: u64,
+    side: usize,
+) -> Result<serde_json::Value, String> {
+    let target = state
+        .service
+        .compare_variant_id(session_id, side)
+        .ok_or_else(|| state.fail(ServiceError::Stale("compare_session")))?;
+    let group = state
+        .service
+        .workspace_snapshot()
+        .ok_or_else(|| state.fail(ServiceError::Fault("workspace.none")))?;
+    let req = VariantRequest {
+        workspace_id: group.id,
+        photo_id: group
+            .current
+            .ok_or_else(|| state.fail(ServiceError::Fault("workspace.photo")))?,
+        activation_id: state.service.activation_id(),
+        variant_id: state.service.variant_info().map(|v| v.variant_id),
+        name: None,
+        abandon: false,
+        target_variant_id: Some(target),
+    };
+    state.service.compare_close(session_id);
+    let result = state
+        .service
+        .variant_switch(req)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "variant": result.variant,
+        "activationId": result.activation_id,
+        "editContext": result.edit_context,
+        "revision": result.revision,
+    }))
+}

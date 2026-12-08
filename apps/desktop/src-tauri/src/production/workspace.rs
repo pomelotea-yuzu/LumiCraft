@@ -35,6 +35,7 @@ pub(super) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
         "width": state.service.open_info().map_or(0, |i| i.effective_size.0),
         "height": state.service.open_info().map_or(0, |i| i.effective_size.1),
         "archive": archive,
+        "variant": state.service.variant_info(),
         "document": state.service.document().map(|d| document_json(&d)),
         "revision": state.service.revision(),
         "renderGeneration": state.service.render_generation(),

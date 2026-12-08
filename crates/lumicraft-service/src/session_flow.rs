@@ -3,19 +3,20 @@
 use super::{
     Arc, ArchiveNote, BudgetKind, BudgetLease, Discovery, EditDocument, EditLedger, EditorService,
     Lookup, OpenInfo, Ordering, Path, PathBuf, PreparedSource, REOPEN_DRAIN_TIMEOUT, ReadOnlyInput,
-    RenderPlan, RenderTarget, ServiceError, Session, SourceBinding, TraceContext, VerifiedBytes,
-    Workspace, WorkspaceEntry, inspect, is_retryable, limits_from, lock, workspace,
+    RenderPlan, RenderTarget, ServiceError, Session, SourceBinding, TraceContext, VariantIdentity,
+    VerifiedBytes, Workspace, WorkspaceEntry, inspect, is_retryable, limits_from, lock, workspace,
 };
 
 /// 已验证、尚未接纳的一张候选。只存在于一次激活事务内。
-struct PreparedOpen {
-    session: Arc<Session>,
-    binding: SourceBinding,
-    ledger: EditLedger,
-    note: ArchiveNote,
-    seal_queue: bool,
-    activation_id: u64,
-    info: OpenInfo,
+pub(crate) struct PreparedOpen {
+    pub(crate) session: Arc<Session>,
+    pub(crate) binding: SourceBinding,
+    pub(crate) ledger: EditLedger,
+    pub(crate) note: ArchiveNote,
+    pub(crate) seal_queue: bool,
+    pub(crate) activation_id: u64,
+    pub(crate) info: OpenInfo,
+    pub(crate) identity: VariantIdentity,
 }
 
 impl EditorService {
@@ -97,13 +98,23 @@ impl EditorService {
     /// `verify_decode` 为真时走正式解码并复用工作缓存，用于组图接纳前验证；
     /// 预算不足返回可重试错误，绝不在这里把候选标为坏文件。
     fn prepare(&self, path: &Path, verify_decode: bool) -> Result<PreparedOpen, ServiceError> {
+        self.prepare_variant(path, verify_decode, None)
+    }
+
+    pub(crate) fn prepare_variant(
+        &self,
+        path: &Path,
+        verify_decode: bool,
+        variant_id: Option<&str>,
+    ) -> Result<PreparedOpen, ServiceError> {
         let PreparedSource {
             session,
             binding,
             info,
         } = self.prepare_source(path)?;
         let activation_id = self.activation_seq.fetch_add(1, Ordering::SeqCst);
-        let (ledger, note, seal_queue) = self.restore_ledger(&session, &binding, activation_id);
+        let (ledger, note, seal_queue, identity) =
+            self.restore_ledger(&session, &binding, activation_id, variant_id);
         if verify_decode {
             let snapshot = lumicraft_io::snapshot_with_document(
                 &session.source,
@@ -122,11 +133,12 @@ impl EditorService {
             seal_queue,
             activation_id,
             info,
+            identity,
         })
     }
 
     /// 接纳已准备的候选：只有这里改会话、存档绑定与激活代次。
-    fn accept(
+    pub(crate) fn accept(
         &self,
         prepared: PreparedOpen,
         workspace: Option<Workspace>,
@@ -139,6 +151,7 @@ impl EditorService {
             seal_queue,
             activation_id,
             info,
+            identity,
         } = prepared;
         // 单图不显示照片栏，但仍需一份一项组供导出冻结确认快照；组图沿用传入的清单。
         let workspace = workspace.unwrap_or_else(|| {
@@ -175,6 +188,7 @@ impl EditorService {
         state.published_viewport = None;
         state.ledger = Some(ledger);
         state.binding = Some(binding.clone());
+        state.variant = Some(identity.clone());
         state.archive_note = Some(note.clone());
         state.activation_id = activation_id;
         state.workspace = Some(workspace);
@@ -185,13 +199,15 @@ impl EditorService {
         self.leave_granted.store(false, Ordering::SeqCst);
         lock(&self.preview)?.reset();
         if self.archive_attached() {
-            self.queue.attach(binding, persisted);
+            self.queue
+                .attach(binding, persisted, identity.variant_id.clone());
             if seal_queue {
                 self.queue.seal();
             }
         } else {
             state = lock(&self.state)?;
             state.binding = None;
+            state.variant = None;
             drop(state);
             self.queue.detach();
         }
@@ -402,7 +418,8 @@ impl EditorService {
         session: &Arc<Session>,
         binding: &SourceBinding,
         activation: u64,
-    ) -> (EditLedger, ArchiveNote, bool) {
+        variant_id: Option<&str>,
+    ) -> (EditLedger, ArchiveNote, bool, VariantIdentity) {
         let extent = session.source.effective_size;
         let kind = session.source.source_kind();
         let baseline = || {
@@ -410,45 +427,57 @@ impl EditorService {
                 EditLedger::new(EditDocument::baseline(), 0, kind, extent, activation),
                 ArchiveNote::Detached,
                 false,
+                VariantIdentity {
+                    variant_id: String::new(),
+                    name: String::new(),
+                    revision_token: String::new(),
+                },
             )
         };
         let Some(archive) = self.archive_handle() else {
-            let (ledger, _, _) = baseline();
-            return (ledger, ArchiveNote::Detached, false);
+            let (ledger, _, _, identity) = baseline();
+            return (ledger, ArchiveNote::Detached, false, identity);
         };
-        match archive.lookup(binding, kind, extent) {
+        match archive.lookup_variant(binding, variant_id, kind, extent, false) {
             Ok(Lookup::Matched(record)) => {
                 let doc = record.document.clone();
+                let identity = VariantIdentity {
+                    variant_id: record.variant_id.clone(),
+                    name: record.variant_name.clone(),
+                    revision_token: record.revision_token.clone(),
+                };
                 (
                     EditLedger::new(doc, record.revision, kind, extent, activation),
                     ArchiveNote::Restored {
                         revision: record.revision,
                     },
                     false,
+                    identity,
                 )
             }
             Ok(Lookup::Clean) => {
-                let (ledger, _, _) = baseline();
-                (ledger, ArchiveNote::Fresh, false)
+                let (ledger, _, _, identity) = baseline();
+                (ledger, ArchiveNote::Fresh, false, identity)
             }
             Ok(Lookup::SourceChanged { other_revisions }) => {
-                let (ledger, _, _) = baseline();
+                let (ledger, _, _, identity) = baseline();
                 (
                     ledger,
                     ArchiveNote::SourceChanged {
                         records: other_revisions,
                     },
                     false,
+                    identity,
                 )
             }
             Ok(Lookup::Incompatible(reason)) => {
-                let (ledger, _, _) = baseline();
+                let (ledger, _, _, identity) = baseline();
                 // 只返回封档决定：准备阶段不得改队列，接纳时再落实。
-                (ledger, ArchiveNote::Incompatible(reason), true)
+                (ledger, ArchiveNote::Incompatible(reason), true, identity)
             }
             Err(_) => {
-                let (ledger, _, _) = baseline();
-                (ledger, ArchiveNote::Detached, true)
+                let (ledger, _, _, identity) = baseline();
+                (ledger, ArchiveNote::Detached, true, identity)
             }
         }
     }

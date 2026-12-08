@@ -18,10 +18,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{append_line, sanitize_name};
 
+pub(crate) mod compare;
 pub(crate) mod edit;
 pub(crate) mod export;
 pub(crate) mod presets;
 pub(crate) mod preview;
+pub(crate) mod variant;
 pub(crate) mod workspace;
 
 /// C12 观测默认关闭；只有显式设置这个开关才写逐帧／逐批时间行。

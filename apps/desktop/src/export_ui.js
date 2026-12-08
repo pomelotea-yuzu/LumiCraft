@@ -22,6 +22,7 @@ export function openExportContext(state) {
     currentId: state.workspaceState?.currentId ?? state.currentPhotoId ?? null,
     selected: [...(state.workspaceState?.selected ?? [])],
     baseRevision: state.revision ?? 0,
+    variant: state.variant ?? null,
     entries,
   };
 }
@@ -51,6 +52,9 @@ export function exportContextStale(captured, state) {
     now.session !== captured.session ||
     now.workspaceId !== captured.workspaceId ||
     now.currentId !== captured.currentId ||
+    now.baseRevision !== captured.baseRevision ||
+    (now.variant?.variantId ?? null) !== (captured.variant?.variantId ?? null) ||
+    (now.variant?.revisionToken ?? null) !== (captured.variant?.revisionToken ?? null) ||
     now.selected.join("\u0000") !== captured.selected.join("\u0000")
   );
 }
@@ -71,6 +75,9 @@ export function buildExportRequest(captured, scope, format, size, directory) {
     currentPhotoId: captured.currentId,
     activationId: Number(captured.session),
     baseRevision: captured.baseRevision ?? 0,
+    variantId: captured.variant?.variantId ?? null,
+    baseRevisionToken: captured.variant?.revisionToken ?? null,
+    targetVariants: ids.map((photoId) => ({ photoId })),
     format,
     size,
     targetDir: directory,

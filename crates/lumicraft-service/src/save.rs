@@ -24,6 +24,8 @@ use crate::archive::{Archive, ArchiveError, SourceBinding};
 pub struct SaveTask {
     pub id: u64,
     pub binding: SourceBinding,
+    /// 该修订所属方案；不同方案的同号修订不得合并或在回执时互相冒充。
+    pub variant_id: String,
     pub revision: u64,
     pub document: EditDocument,
     pub versions: ImageVersions,
@@ -96,6 +98,8 @@ struct QueueInner {
     failed_task: Option<SaveTask>,
     /// 当前会话归属的照片。换图时随之切换。
     binding: Option<SourceBinding>,
+    /// 当前会话归属的方案。同图换方案时随之切换。
+    variant_id: String,
     /// 会话的当前确认修订，仅用于状态展示。
     confirmed: Option<u64>,
     sealed: bool,
@@ -116,10 +120,11 @@ impl SaveQueue {
     }
 
     /// 绑定到一张照片。`persisted` 是存档里已成功的修订号（无档传 `None`）。
-    pub fn attach(&self, binding: SourceBinding, persisted: Option<u64>) {
+    pub fn attach(&self, binding: SourceBinding, persisted: Option<u64>, variant_id: String) {
         let mut q = self.lock();
         q.pending.clear();
         q.in_flight = None;
+        q.variant_id = variant_id;
         q.saved_revision = persisted;
         // 会话的当前确认修订必须随绑定一起换：否则上一张图留下的 confirmed
         // 会让新图被误判成"有未落定写入"，切图被自己的队列挡住（C10 接纳门暴露）。
@@ -152,6 +157,7 @@ impl SaveQueue {
     pub fn enqueue(
         &self,
         binding: &SourceBinding,
+        variant_id: &str,
         revision: u64,
         document: &EditDocument,
         versions: &ImageVersions,
@@ -168,12 +174,14 @@ impl SaveQueue {
             q.confirmed = Some(revision);
             return false;
         }
-        q.pending.retain(|task| &task.binding != binding);
+        q.pending
+            .retain(|task| &task.binding != binding || task.variant_id != variant_id);
         q.next_id += 1;
         let id = q.next_id;
         q.pending.push_back(SaveTask {
             id,
             binding: binding.clone(),
+            variant_id: variant_id.to_string(),
             revision,
             document: document.clone(),
             versions: versions.clone(),
@@ -286,13 +294,23 @@ impl SaveQueue {
         }
     }
 
-    /// 是否已接入存档。未接入时没有任何东西可等，离页不该被自己的队列卡住。
+    /// 当前归属（照片＋方案）是否有待办或在途写入。
+    #[must_use]
+    pub fn dirty_for(&self, binding: &SourceBinding, variant_id: &str) -> bool {
+        let q = self.lock();
+        q.pending
+            .iter()
+            .chain(q.in_flight.iter())
+            .any(|task| &task.binding == binding && task.variant_id == variant_id)
+    }
+
     #[must_use]
     pub fn attached(&self) -> bool {
         self.lock().binding.is_some()
     }
 
     /// 是否还有未落定的编辑（离页判据）。
+    /// 是否已接入存档。未接入时没有任何东西可等，离页不该被自己的队列卡住。
     #[must_use]
     pub fn is_dirty(&self, confirmed: Option<u64>) -> bool {
         let q = self.lock();
@@ -428,8 +446,11 @@ impl SaveWorker {
                 while !worker_queue.should_stop() {
                     match worker_queue.take_next() {
                         Some(task) => {
-                            let result = archive.save(
+                            let variant =
+                                (!task.variant_id.is_empty()).then_some(task.variant_id.as_str());
+                            let result = archive.save_variant(
                                 &task.binding,
+                                variant,
                                 task.revision,
                                 &task.document,
                                 &task.versions,
@@ -441,16 +462,30 @@ impl SaveWorker {
                                     task.revision
                                 );
                             }
-                            worker_queue.complete(task.id, task.revision, result);
+                            worker_queue.complete(
+                                task.id,
+                                task.revision,
+                                result.map(|saved| saved.photo_id),
+                            );
                         }
                         None => worker_queue.wait_for_work(Duration::from_millis(100)),
                     }
                 }
                 // 停机前把已排队且能写的最后一版写完（安全退出，不静默丢编辑）
                 while let Some(task) = worker_queue.take_next() {
-                    let result =
-                        archive.save(&task.binding, task.revision, &task.document, &task.versions);
-                    worker_queue.complete(task.id, task.revision, result);
+                    let variant = (!task.variant_id.is_empty()).then_some(task.variant_id.as_str());
+                    let result = archive.save_variant(
+                        &task.binding,
+                        variant,
+                        task.revision,
+                        &task.document,
+                        &task.versions,
+                    );
+                    worker_queue.complete(
+                        task.id,
+                        task.revision,
+                        result.map(|saved| saved.photo_id),
+                    );
                 }
             });
         Self {
@@ -506,8 +541,14 @@ mod tests {
     #[test]
     fn baseline_revision_is_never_enqueued() {
         let q = SaveQueue::new();
-        q.attach(binding("base"), None);
-        assert!(!q.enqueue(&binding("base"), 0, &EditDocument::baseline(), &versions()));
+        q.attach(binding("base"), None, String::new());
+        assert!(!q.enqueue(
+            &binding("base"),
+            "",
+            0,
+            &EditDocument::baseline(),
+            &versions()
+        ));
         assert_eq!(q.pending_count(), 0);
         assert_eq!(q.state(Some(0)), SaveState::Saved { revision: 0 });
     }
@@ -515,11 +556,11 @@ mod tests {
     #[test]
     fn attach_resets_previous_photos_confirmed_revision() {
         let q = SaveQueue::new();
-        q.attach(binding("old"), None);
-        assert!(q.enqueue(&binding("old"), 4, &doc(0.4), &versions()));
+        q.attach(binding("old"), None, String::new());
+        assert!(q.enqueue(&binding("old"), "", 4, &doc(0.4), &versions()));
         assert_eq!(q.state(None), SaveState::Unsaved { revision: 4 });
         // 换图时新会话的确认修订就是新档的修订；上一张图的编号不得带过来。
-        q.attach(binding("new"), None);
+        q.attach(binding("new"), None, String::new());
         assert_eq!(q.state(Some(0)), SaveState::Saved { revision: 0 });
         assert!(!q.is_dirty(None));
     }
@@ -536,9 +577,9 @@ mod tests {
     fn same_photo_pending_tasks_are_coalesced_to_the_newest() {
         let b = binding("coalesce");
         let q = SaveQueue::new();
-        q.attach(b.clone(), None);
+        q.attach(b.clone(), None, String::new());
         for rev in 1..=4 {
-            assert!(q.enqueue(&b, rev, &doc(rev as f32), &versions()));
+            assert!(q.enqueue(&b, "", rev, &doc(rev as f32), &versions()));
         }
         assert_eq!(q.pending_count(), 1, "未开写的旧待办必须被合并掉");
         let task = q.take_next().unwrap();
@@ -552,9 +593,9 @@ mod tests {
         let a = binding("a");
         let b = binding("b");
         let q = SaveQueue::new();
-        q.attach(a.clone(), None);
-        q.enqueue(&a, 1, &doc(1.0), &versions());
-        q.enqueue(&b, 7, &doc(2.0), &versions());
+        q.attach(a.clone(), None, String::new());
+        q.enqueue(&a, "", 1, &doc(1.0), &versions());
+        q.enqueue(&b, "", 7, &doc(2.0), &versions());
         assert_eq!(q.pending_count(), 2, "切图后的编辑属于另一条记录");
     }
 
@@ -562,11 +603,11 @@ mod tests {
     fn late_ack_cannot_mark_a_newer_revision_saved() {
         let b = binding("late");
         let q = SaveQueue::new();
-        q.attach(b.clone(), None);
-        q.enqueue(&b, 1, &doc(1.0), &versions());
+        q.attach(b.clone(), None, String::new());
+        q.enqueue(&b, "", 1, &doc(1.0), &versions());
         let task = q.take_next().unwrap();
         // 在途期间用户又提交了第 2 版
-        q.enqueue(&b, 2, &doc(2.0), &versions());
+        q.enqueue(&b, "", 2, &doc(2.0), &versions());
         assert_eq!(
             q.state(Some(2)),
             SaveState::Unsaved { revision: 2 },
@@ -603,11 +644,11 @@ mod tests {
     fn saved_revision_never_regresses() {
         let b = binding("regress");
         let q = SaveQueue::new();
-        q.attach(b.clone(), Some(9));
+        q.attach(b.clone(), Some(9), String::new());
         assert_eq!(q.state(Some(9)), SaveState::Saved { revision: 9 });
         // 打开后修订从持久化值继续，第 9 版不需要重写
-        assert!(!q.enqueue(&b, 9, &doc(1.0), &versions()));
-        assert!(q.enqueue(&b, 10, &doc(1.0), &versions()));
+        assert!(!q.enqueue(&b, "", 9, &doc(1.0), &versions()));
+        assert!(q.enqueue(&b, "", 10, &doc(1.0), &versions()));
         let task = q.take_next().unwrap();
         q.complete(task.id, 10, Ok(1));
         assert_eq!(q.saved_revision(), Some(10));
@@ -623,8 +664,8 @@ mod tests {
     fn failure_keeps_dirty_state_and_retry_requeues_the_same_revision() {
         let b = binding("fail");
         let q = SaveQueue::new();
-        q.attach(b.clone(), None);
-        q.enqueue(&b, 3, &doc(3.0), &versions());
+        q.attach(b.clone(), None, String::new());
+        q.enqueue(&b, "", 3, &doc(3.0), &versions());
         let task = q.take_next().unwrap();
         q.complete(task.id, 3, Err(ArchiveErrorLike::write()));
         assert_eq!(
@@ -648,11 +689,11 @@ mod tests {
     fn abandon_removes_unstarted_tasks_but_keeps_in_flight() {
         let b = binding("abandon");
         let q = SaveQueue::new();
-        q.attach(b.clone(), None);
-        q.enqueue(&b, 1, &doc(1.0), &versions());
+        q.attach(b.clone(), None, String::new());
+        q.enqueue(&b, "", 1, &doc(1.0), &versions());
         let running = q.take_next().unwrap();
-        q.enqueue(&b, 2, &doc(2.0), &versions());
-        q.enqueue(&b, 3, &doc(3.0), &versions());
+        q.enqueue(&b, "", 2, &doc(2.0), &versions());
+        q.enqueue(&b, "", 3, &doc(3.0), &versions());
         let outcome = q.abandon();
         assert_eq!(
             outcome,
@@ -671,10 +712,10 @@ mod tests {
     fn sealed_archive_refuses_enqueue_and_settles_waiting() {
         let b = binding("sealed");
         let q = SaveQueue::new();
-        q.attach(b.clone(), None);
-        q.enqueue(&b, 1, &doc(1.0), &versions());
+        q.attach(b.clone(), None, String::new());
+        q.enqueue(&b, "", 1, &doc(1.0), &versions());
         q.seal();
-        assert!(!q.enqueue(&b, 2, &doc(2.0), &versions()));
+        assert!(!q.enqueue(&b, "", 2, &doc(2.0), &versions()));
         assert_eq!(q.take_next(), None, "封档后不再写盘");
         assert!(q.wait_for_revision(2, Duration::from_millis(50)));
     }
@@ -683,8 +724,8 @@ mod tests {
     fn waiting_for_a_revision_times_out_instead_of_hanging() {
         let q = SaveQueue::new();
         let b = binding("timeout");
-        q.attach(b.clone(), None);
-        q.enqueue(&b, 4, &doc(4.0), &versions());
+        q.attach(b.clone(), None, String::new());
+        q.enqueue(&b, "", 4, &doc(4.0), &versions());
         let start = std::time::Instant::now();
         assert!(!q.wait_for_revision(4, Duration::from_millis(60)));
         assert!(start.elapsed() < Duration::from_secs(2));

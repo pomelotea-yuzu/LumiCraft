@@ -596,11 +596,18 @@ pub fn prod_gesture_cancel_intent(
 pub fn prod_undo(
     state: State<'_, ProdState>,
     activation: Option<u64>,
+    variant_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     state
         .guard_activation(activation)
         .map_err(|e| state.fail(e))?;
-    let record = state.service.undo().map_err(|e| state.fail(e))?;
+    let record = match variant_id {
+        Some(id) => state
+            .service
+            .undo_variant(activation.unwrap_or_default(), &id)
+            .map_err(|e| state.fail(e))?,
+        None => state.service.undo().map_err(|e| state.fail(e))?,
+    };
     let snapshot = state
         .service
         .committed()
@@ -620,11 +627,18 @@ pub fn prod_undo(
 pub fn prod_redo(
     state: State<'_, ProdState>,
     activation: Option<u64>,
+    variant_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     state
         .guard_activation(activation)
         .map_err(|e| state.fail(e))?;
-    let record = state.service.redo().map_err(|e| state.fail(e))?;
+    let record = match variant_id {
+        Some(id) => state
+            .service
+            .redo_variant(activation.unwrap_or_default(), &id)
+            .map_err(|e| state.fail(e))?,
+        None => state.service.redo().map_err(|e| state.fail(e))?,
+    };
     let snapshot = state
         .service
         .committed()

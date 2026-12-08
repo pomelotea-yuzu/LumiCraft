@@ -1,0 +1,362 @@
+//! C26 定向自动化：旧库升级、同图方案隔离、确认清单出票与并排会话。
+//! 只覆盖 C26-01～04 的新语义；旧成像、导出和调度矩阵沿用既有证据。
+
+#![allow(clippy::unwrap_used)]
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use image::{DynamicImage, ImageFormat, RgbaImage};
+use lumicraft_core::{EditDocument, ParamValue, SourceKind};
+use lumicraft_service::archive::{Archive, Lookup, SourceBinding};
+use lumicraft_service::batch_export::ExportVariantChoice;
+use lumicraft_service::sync::SyncTargetChoice;
+use lumicraft_service::{EditorService, ParamKey, ServiceError, VariantRequest};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "lumicraft-c26-{tag}-{nanos}-{}",
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn png(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let raw = RgbaImage::from_fn(24, 24, |_, _| image::Rgba([r, g, b, 255]));
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(raw)
+        .write_to(&mut out, ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn group(dir: &Path) -> EditorService {
+    let service = EditorService::new();
+    service.attach_archive(&dir.join("workspace")).unwrap();
+    service.open_group(&[dir.to_path_buf()]).unwrap();
+    service
+}
+
+fn photo_id(service: &EditorService, index: usize) -> String {
+    service.workspace_snapshot().unwrap().wire()["entries"][index]["photoId"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn req(service: &EditorService, variant: Option<String>) -> VariantRequest {
+    let group = service.workspace_snapshot().unwrap();
+    VariantRequest {
+        workspace_id: group.id,
+        photo_id: group.current.unwrap(),
+        activation_id: service.activation_id(),
+        variant_id: variant,
+        name: None,
+        abandon: false,
+        target_variant_id: None,
+    }
+}
+
+fn set(service: &EditorService, key: &str, value: f32) -> u64 {
+    service.set_param(key, ParamValue::F32(value)).unwrap();
+    service.commit().unwrap();
+    service.revision().unwrap()
+}
+
+fn value(service: &EditorService, key: &str) -> f32 {
+    let spec = lumicraft_core::spec_for_str(key).unwrap();
+    service.document().unwrap().global.f32(&spec.key)
+}
+
+#[test]
+fn c26_01_v2_archive_upgrades_with_a_readable_backup_and_keeps_default_variant() {
+    let dir = temp_dir("upgrade");
+    let ws = dir.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db = ws.join("lumicraft.edits.sqlite3");
+    let doc = EditDocument::baseline().to_json().unwrap();
+    let versions = serde_json::to_string(&lumicraft_core::ImageVersions {
+        engine: lumicraft_core::ENGINE_VERSION.into(),
+        source_interpretation: "1".into(),
+        raw_mapping: None,
+        codec_policy: "2".into(),
+    })
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE photo_edit (
+                 photo_id INTEGER PRIMARY KEY,
+                 source_path BLOB NOT NULL,
+                 source_sha256 TEXT NOT NULL,
+                 revision INTEGER NOT NULL,
+                 document_schema INTEGER NOT NULL,
+                 image_versions TEXT NOT NULL,
+                 document TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE UNIQUE INDEX photo_edit_source
+                 ON photo_edit (source_path, source_sha256);
+             CREATE TABLE preset (
+                 preset_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL UNIQUE,
+                 patch_format INTEGER NOT NULL,
+                 patch TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO photo_edit (source_path, source_sha256, revision, document_schema,
+                                     image_versions, document, updated_at)
+             VALUES (?1, ?2, 3, ?3, ?4, ?5, 0)",
+            rusqlite::params![
+                b"/tmp/c26-original.png".as_slice(),
+                "a".repeat(64),
+                lumicraft_core::DOCUMENT_SCHEMA_VERSION,
+                versions,
+                doc,
+            ],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+    let archive = Archive::open(&ws).unwrap();
+    let binding = SourceBinding::new(PathBuf::from("/tmp/c26-original.png"), "a".repeat(64));
+    let variants = archive.list_variants(&binding).unwrap();
+    assert_eq!(variants.len(), 1);
+    assert_eq!(variants[0].revision, 3);
+    assert!(variants[0].current);
+    assert_ne!(variants[0].revision_token, "");
+    let backups = std::fs::read_dir(ws.join("archive-backups"))
+        .unwrap()
+        .count();
+    assert_eq!(backups, 1);
+    drop(archive);
+    // 二次打开不重复迁移也不重复备份。
+    let archive = Archive::open(&ws).unwrap();
+    let variants = archive.list_variants(&binding).unwrap();
+    assert_eq!(variants.len(), 1);
+    assert_eq!(
+        std::fs::read_dir(ws.join("archive-backups"))
+            .unwrap()
+            .count(),
+        1
+    );
+    // 同位置换内容不得继承旧方案。
+    let changed = SourceBinding::new(PathBuf::from("/tmp/c26-original.png"), "b".repeat(64));
+    assert!(matches!(
+        archive
+            .lookup(&changed, SourceKind::Ordinary, (24, 24))
+            .unwrap(),
+        Lookup::SourceChanged { .. }
+    ));
+}
+
+#[test]
+fn c26_02_variants_are_independent_and_late_commands_are_refused() {
+    let dir = temp_dir("variants");
+    std::fs::write(dir.join("a.png"), png(10, 20, 30)).unwrap();
+    let service = group(&dir);
+    let activation = service.activation_id();
+    let base = set(&service, "exposure.ev", 0.4);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let current = service.variant_info().unwrap();
+
+    let mut save_as = req(&service, Some(current.variant_id.clone()));
+    save_as.name = Some("B 方案".into());
+    let created = service.variant_save_as(save_as).unwrap();
+    assert_ne!(created.variant.variant_id, current.variant_id);
+    assert_eq!(
+        service.variant_info().unwrap().variant_id,
+        created.variant.variant_id
+    );
+    assert_ne!(activation, created.activation_id);
+    assert_eq!(service.variant_list().unwrap().len(), 2);
+    set(&service, "exposure.ev", -0.3);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let b_revision = service.revision().unwrap();
+
+    let mut duplicate = req(&service, Some(created.variant.variant_id.clone()));
+    duplicate.name = Some("B 方案".into());
+    assert!(service.variant_save_as(duplicate).is_err());
+    assert_eq!(service.variant_list().unwrap().len(), 2);
+
+    let a_id = current.variant_id;
+    let mut switch = req(&service, Some(created.variant.variant_id.clone()));
+    switch.target_variant_id = Some(a_id.clone());
+    let switched = service.variant_switch(switch).unwrap();
+    assert_eq!(service.variant_info().unwrap().variant_id, a_id);
+    assert_eq!(value(&service, "exposure.ev"), 0.4);
+    assert_eq!(service.revision().unwrap(), base);
+    // 切回 A 后，会话里的方案身份必须仍是这一行，不能只剩存档当前指针可查；
+    // 否则 UI 看似在 A，导出请求却会被内部空身份判成过期。
+    let export_out = dir.join("export-after-switch");
+    std::fs::create_dir_all(&export_out).unwrap();
+    let export = lumicraft_service::batch_export::BatchExportRequest {
+        workspace_id: service.workspace_snapshot().unwrap().id,
+        current_photo_id: service.workspace_snapshot().unwrap().current.unwrap(),
+        activation_id: service.activation_id(),
+        base_revision: service.revision().unwrap(),
+        variant_id: Some(a_id.clone()),
+        base_revision_token: Some(switched.variant.revision_token.clone()),
+        target_variants: Vec::<ExportVariantChoice>::new(),
+        scope: lumicraft_service::batch_export::ExportScope::Current,
+        format: lumicraft_service::OutputFormat::Png,
+        size: lumicraft_service::batch_export::OutputSize::Original,
+        target_dir: export_out,
+        target_file: None,
+    };
+    assert!(matches!(
+        service.export_begin(&export).unwrap(),
+        lumicraft_service::batch_export::BatchStart::Accepted(_)
+    ));
+    // 发令前 A→B→A 之后，A 的旧代次撤销不得落到 B。
+    assert!(matches!(
+        service.undo_variant(activation, &a_id),
+        Err(ServiceError::Stale(_))
+    ));
+    assert_eq!(service.revision().unwrap(), base);
+
+    let mut back = req(&service, Some(a_id));
+    back.target_variant_id = Some(created.variant.variant_id.clone());
+    service.variant_switch(back).unwrap();
+    assert_eq!(service.revision().unwrap(), b_revision);
+    assert_eq!(value(&service, "exposure.ev"), -0.3);
+    assert!(
+        service
+            .undo_variant(switched.activation_id, &created.variant.variant_id)
+            .is_err()
+    );
+}
+
+#[test]
+fn c26_03_sync_and_export_use_displayed_variant_identities() {
+    let dir = temp_dir("manifest");
+    std::fs::write(dir.join("a.png"), png(200, 30, 40)).unwrap();
+    std::fs::write(dir.join("b.png"), png(30, 200, 40)).unwrap();
+    let service = group(&dir);
+    let a = photo_id(&service, 0);
+    let b = photo_id(&service, 1);
+    set(&service, "tone.contrast", 0.4);
+    let source_variant = service.variant_info().unwrap();
+
+    let mut request = lumicraft_service::SyncRequest {
+        workspace_id: service.workspace_snapshot().unwrap().id,
+        source_photo_id: a.clone(),
+        activation_id: service.activation_id(),
+        edit_context: service.edit_context().unwrap(),
+        base_revision: service.revision().unwrap(),
+        target_ids: vec![b.clone()],
+        keys: vec!["tone.contrast".into()],
+        source_variant_id: Some(source_variant.variant_id.clone()),
+        target_variants: Vec::new(),
+    };
+    // 展示后目标修订推进：仍按原预期条件写入，冲突不覆盖。
+    request.target_variants.push(SyncTargetChoice {
+        photo_id: b.clone(),
+        variant_id: None,
+        expected_revision: Some(7),
+    });
+    let job = service.sync_begin(request.clone()).unwrap();
+    let batch = service.sync_drive(job.id).unwrap();
+    assert!(matches!(
+        batch.items[0].outcome,
+        lumicraft_service::SyncOutcome::Skipped { .. }
+    ));
+
+    // 批导只认可展示过的当前方案；过期修订身份直接拒绝。
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut export = lumicraft_service::batch_export::BatchExportRequest {
+        workspace_id: service.workspace_snapshot().unwrap().id,
+        current_photo_id: a.clone(),
+        activation_id: service.activation_id(),
+        base_revision: service.revision().unwrap(),
+        variant_id: Some(source_variant.variant_id.clone()),
+        base_revision_token: Some("stale-token".into()),
+        target_variants: Vec::<ExportVariantChoice>::new(),
+        scope: lumicraft_service::batch_export::ExportScope::Current,
+        format: lumicraft_service::OutputFormat::Png,
+        size: lumicraft_service::batch_export::OutputSize::Original,
+        target_dir: out.clone(),
+        target_file: None,
+    };
+    assert_eq!(
+        service.export_begin(&export).unwrap_err().stable_code(),
+        "service.stale.variant"
+    );
+    export.base_revision_token = Some(source_variant.revision_token.clone());
+    assert!(matches!(
+        service.export_begin(&export).unwrap(),
+        lumicraft_service::batch_export::BatchStart::Accepted(_)
+    ));
+}
+
+#[test]
+fn c26_04_compare_keeps_both_sides_independent_and_never_switches() {
+    let dir = temp_dir("compare");
+    std::fs::write(dir.join("a.png"), png(240, 20, 30)).unwrap();
+    let service = group(&dir);
+    let activation = service.activation_id();
+    set(&service, "exposure.ev", 0.5);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let current = service.variant_info().unwrap();
+    let mut save_as = req(&service, Some(current.variant_id.clone()));
+    save_as.name = Some("另一个方案".into());
+    let created = service.variant_save_as(save_as).unwrap();
+    set(&service, "exposure.ev", -0.5);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+
+    let open = service
+        .compare_open(&current.variant_id, &created.variant.variant_id)
+        .unwrap();
+    assert_eq!(open.activation_id, service.activation_id());
+    assert_eq!(open.left.variant_id, current.variant_id);
+    assert_eq!(open.right.variant_id, created.variant.variant_id);
+    // 「用这侧续修」按界面左右取方案；侧别映射不能倒置。
+    assert_eq!(
+        service.compare_variant_id(open.session_id, 0),
+        Some(current.variant_id.clone())
+    );
+    assert_eq!(
+        service.compare_variant_id(open.session_id, 1),
+        Some(created.variant.variant_id.clone())
+    );
+    assert_eq!(
+        service.variant_info().unwrap().variant_id,
+        created.variant.variant_id
+    );
+    let target = lumicraft_service::RenderTarget::Fit {
+        width: 64,
+        height: 64,
+    };
+    let left = service
+        .compare_frame(open.session_id, 0, 1, target)
+        .unwrap();
+    let right = service
+        .compare_frame(open.session_id, 1, 1, target)
+        .unwrap();
+    assert!(!left.is_empty() && !right.is_empty());
+    // 旧意图不覆盖本侧新帧，也不影响另一侧继续更新。
+    assert!(matches!(
+        service.compare_frame(open.session_id, 0, 1, target),
+        Err(ServiceError::Stale(_))
+    ));
+    assert!(service.compare_frame(open.session_id, 1, 2, target).is_ok());
+    assert!(service.compare_frame(open.session_id, 0, 2, target).is_ok());
+    service.compare_close(open.session_id);
+    assert!(!service.compare_active(open.session_id));
+    assert_eq!(service.activation_id(), activation + 1);
+    assert_eq!(service.revision().unwrap(), 2);
+    let _ = ParamKey::new(lumicraft_core::Domain::Exposure, "ev");
+}

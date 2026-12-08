@@ -1,0 +1,69 @@
+// C26 · 方案目录、另存与切换命令。
+use super::*;
+use lumicraft_service::VariantRequest;
+
+/// 方案操作后只重发当前会话的只读投影；不能借用 `prod_open` 重建会话，
+/// 否则组图激活会被单图入口顶掉。
+#[tauri::command]
+pub fn prod_variant_receipt(
+    state: State<'_, ProdState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let mut out = super::workspace::open_json(&state, std::path::Path::new(&path));
+    // 组图会话不能被方案回执降级成单图投影；前端要用同一份清单重建照片栏。
+    if let Some(group) = state.service.workspace_snapshot() {
+        out["workspace"] = group.wire();
+    }
+    Ok(out)
+}
+
+/// 当前原片的方案目录与当前选中方案。
+#[tauri::command]
+pub fn prod_variant_list(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let service = &state.service;
+    let variants = service.variant_list().map_err(|e| state.fail(e))?;
+    let current = service.variant_info();
+    Ok(json!({
+        "current": current,
+        "variants": variants,
+        "activationId": service.activation_id(),
+        "revision": service.revision(),
+    }))
+}
+
+/// 从当前确认编辑另存命名方案并切过去。请求身份在前端发令前固定。
+#[tauri::command]
+pub fn prod_variant_save_as(
+    state: State<'_, ProdState>,
+    req: VariantRequest,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let result = state
+        .service
+        .variant_save_as(req)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "variant": result.variant,
+        "activationId": result.activation_id,
+        "editContext": result.edit_context,
+        "revision": result.revision,
+    }))
+}
+
+/// 切换到同原片下已存方案；目标读档失败时留原指针与原方案。
+#[tauri::command]
+pub fn prod_variant_switch(
+    state: State<'_, ProdState>,
+    req: VariantRequest,
+) -> Result<serde_json::Value, String> {
+    let result = state
+        .service
+        .variant_switch(req)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "variant": result.variant,
+        "activationId": result.activation_id,
+        "editContext": result.edit_context,
+        "revision": result.revision,
+    }))
+}

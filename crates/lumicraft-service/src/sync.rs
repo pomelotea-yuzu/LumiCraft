@@ -28,6 +28,23 @@ pub struct SyncRequest {
     pub base_revision: u64,
     pub target_ids: Vec<String>,
     pub keys: Vec<String>,
+    /// 展示给用户的来源方案；缺省只兼容旧的内部夹具，正式面板必须给出。
+    #[serde(default)]
+    pub source_variant_id: Option<String>,
+    /// 展示过的逐项目标方案与原预期修订；准备阶段不得刷新这里的值。
+    #[serde(default)]
+    pub target_variants: Vec<SyncTargetChoice>,
+}
+
+/// 确认清单中的一项。没有存档时用 `expected_revision: None` 表示"未建档"。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncTargetChoice {
+    pub photo_id: String,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
 }
 
 /// 接纳后冻结的目标：清单顺序去重、排除源。
@@ -35,6 +52,8 @@ pub struct SyncRequest {
 pub struct SyncTarget {
     pub photo_id: String,
     pub path: PathBuf,
+    pub variant_id: Option<String>,
+    pub expected_revision: Option<u64>,
 }
 
 /// 接纳后冻结的作业。构造完成即不再读实时勾选或会话状态。
@@ -47,6 +66,7 @@ pub struct SyncJob {
     pub activation_id: u64,
     pub edit_context: u64,
     pub base_revision: u64,
+    pub source_variant_id: Option<String>,
     pub patch: AdjustmentPatch,
     pub targets: Vec<SyncTarget>,
 }
@@ -99,6 +119,7 @@ pub struct PreparedSyncTarget {
     pub binding: SourceBinding,
     pub document: EditDocument,
     pub expected: Option<u64>,
+    pub variant_id: Option<String>,
     pub revision: u64,
 }
 
@@ -142,6 +163,10 @@ impl EditorService {
         result
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "同步接纳的归属与清单核对集中在同一临界区"
+    )]
     fn sync_begin_inner(&self, req: SyncRequest) -> Result<SyncJob, ServiceError> {
         if self.sync_busy() {
             return Err(ServiceError::Busy("sync.batch"));
@@ -161,6 +186,16 @@ impl EditorService {
             return Err(ServiceError::Stale("activation"));
         }
         let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        if !self.expected_variant_matches(
+            state.variant.as_ref().map_or("", |v| v.variant_id.as_str()),
+            &state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Fault("archive.detached"))?,
+            req.source_variant_id.as_deref(),
+        ) {
+            return Err(ServiceError::Stale("variant"));
+        }
         if ledger.is_frozen() || ledger.edit_context() != req.edit_context {
             return Err(ServiceError::Stale("edit_context"));
         }
@@ -187,9 +222,15 @@ impl EditorService {
                 if targets.len() >= MAX_GROUP_ITEMS {
                     return Err(ServiceError::Fault("workspace.limit"));
                 }
+                let choice = req
+                    .target_variants
+                    .iter()
+                    .find(|choice| choice.photo_id == entry.photo_id);
                 targets.push(SyncTarget {
                     photo_id: entry.photo_id.clone(),
                     path: entry.path.clone(),
+                    variant_id: choice.and_then(|choice| choice.variant_id.clone()),
+                    expected_revision: choice.and_then(|choice| choice.expected_revision),
                 });
             }
         }
@@ -205,6 +246,7 @@ impl EditorService {
             activation_id: req.activation_id,
             edit_context: req.edit_context,
             base_revision: req.base_revision,
+            source_variant_id: req.source_variant_id,
             patch,
             targets,
         };
@@ -366,14 +408,40 @@ impl EditorService {
         let binding = prepared.binding;
         let kind: SourceKind = session.source.source_kind();
         let extent = session.source.effective_size;
-        let (document, expected) = match archive.lookup_isolated(&binding, kind, extent)? {
-            Lookup::Matched(record) => (record.document, Some(record.revision)),
-            // Clean 才建默认基线；SourceChanged / Incompatible 一律跳过。
-            Lookup::Clean => (EditDocument::baseline(), None),
-            Lookup::SourceChanged { .. } | Lookup::Incompatible(_) => {
-                return Ok(SyncPrepareOutcome::Skipped {
-                    reason: "sync.source_changed",
-                });
+        // 展示过的预期就是写入时的预期：准备阶段不查当前头、不刷新这个值。
+        let (document, expected) = if let Some(expected) = target.expected_revision {
+            match archive.lookup_variant(
+                &binding,
+                target.variant_id.as_deref(),
+                kind,
+                extent,
+                true,
+            )? {
+                Lookup::Matched(record) if record.revision == expected => {
+                    (record.document, Some(record.revision))
+                }
+                _ => {
+                    return Ok(SyncPrepareOutcome::Skipped {
+                        reason: "sync.target_stale",
+                    });
+                }
+            }
+        } else {
+            match archive.lookup_variant(
+                &binding,
+                target.variant_id.as_deref(),
+                kind,
+                extent,
+                true,
+            )? {
+                Lookup::Matched(record) => (record.document, Some(record.revision)),
+                // Clean 才建默认基线；SourceChanged / Incompatible 一律跳过。
+                Lookup::Clean => (EditDocument::baseline(), None),
+                Lookup::SourceChanged { .. } | Lookup::Incompatible(_) => {
+                    return Ok(SyncPrepareOutcome::Skipped {
+                        reason: "sync.source_changed",
+                    });
+                }
             }
         };
         let outcome = patch::apply(&document, &job.patch, kind, extent)?;
@@ -394,6 +462,7 @@ impl EditorService {
             binding,
             document: outcome.document,
             expected,
+            variant_id: target.variant_id.clone(),
             revision,
         })))
     }
@@ -421,8 +490,9 @@ impl EditorService {
             &prepared.document,
             prepared.revision,
         );
-        let _ = archive.save_exact(
+        let _ = archive.save_exact_variant(
             &prepared.binding,
+            prepared.variant_id.as_deref(),
             prepared.expected,
             prepared.revision,
             &prepared.document,

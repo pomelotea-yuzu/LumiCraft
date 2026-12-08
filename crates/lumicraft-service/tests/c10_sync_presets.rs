@@ -78,6 +78,8 @@ fn sync_request(service: &EditorService, targets: Vec<String>, keys: &[&str]) ->
         base_revision: service.revision().unwrap(),
         target_ids: targets,
         keys: keys.iter().map(|key| (*key).to_string()).collect(),
+        source_variant_id: service.variant_info().map(|v| v.variant_id),
+        target_variants: Vec::new(),
     }
 }
 
@@ -161,7 +163,9 @@ fn c10_02_sync_to_selected_then_independent_continuation() {
         batch
             .items
             .iter()
-            .all(|item| matches!(item.outcome, lumicraft_service::SyncOutcome::Saved { .. }))
+            .all(|item| matches!(item.outcome, lumicraft_service::SyncOutcome::Saved { .. })),
+        "{:?}",
+        batch.items
     );
     assert!(!service.sync_busy());
 
@@ -262,10 +266,14 @@ fn c10_03_stop_source_change_and_occupied_target_are_not_reported_as_saved() {
         lumicraft_service::LeaveStatus::Waiting { .. }
     ));
     let batch = service.sync_drive(job.id).unwrap();
-    assert!(matches!(
-        batch.items[0].outcome,
-        lumicraft_service::SyncOutcome::Saved { .. }
-    ));
+    assert!(
+        matches!(
+            batch.items[0].outcome,
+            lumicraft_service::SyncOutcome::Saved { .. }
+        ),
+        "{:?}",
+        batch.items
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

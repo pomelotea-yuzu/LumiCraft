@@ -64,11 +64,28 @@ pub enum ExportScope {
 /// 一次导出的接纳请求。路径只来自服务侧清单，前端只给 ID 与目标目录。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportVariantChoice {
+    pub photo_id: String,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub revision_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BatchExportRequest {
     pub workspace_id: String,
     pub current_photo_id: String,
     pub activation_id: u64,
     pub base_revision: u64,
+    /// 确认面板展示过的当前方案与修订身份；不回读实时状态补齐。
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub base_revision_token: Option<String>,
+    #[serde(default)]
+    pub target_variants: Vec<ExportVariantChoice>,
     pub scope: ExportScope,
     pub format: OutputFormat,
     pub size: OutputSize,
@@ -84,6 +101,8 @@ pub struct ExportTicket {
     pub path: PathBuf,
     pub source: SourceRef,
     pub binding: SourceBinding,
+    pub variant_id: Option<String>,
+    pub revision_token: Option<String>,
     pub snapshot: ImagingSnapshot,
     /// 已绑定输入：接纳后不再回读候选位置，随票共享租约。
     pub inputs: Vec<Arc<BoundInput>>,
@@ -208,6 +227,8 @@ pub struct RetiredTicket {
     pub path: PathBuf,
     pub source: crate::SourceRef,
     pub binding: SourceBinding,
+    pub variant_id: Option<String>,
+    pub revision_token: Option<String>,
     pub snapshot: ImagingSnapshot,
     pub format: OutputFormat,
     pub size: OutputSize,
@@ -267,6 +288,8 @@ fn retryable(error: &ServiceError) -> bool {
 struct PreparedItem {
     source: SourceRef,
     binding: SourceBinding,
+    variant_id: Option<String>,
+    revision_token: Option<String>,
     document: EditDocument,
     revision: u64,
 }
@@ -291,7 +314,14 @@ impl EditorService {
             return Err(ServiceError::Fault("target_directory"));
         }
         // 接纳锁内一次取会话、账本与组：范围与当前确认在同一边界固定。
-        let (group, current_source, current_binding, current_snapshot) = {
+        let (
+            group,
+            current_source,
+            current_binding,
+            current_variant,
+            current_token,
+            current_snapshot,
+        ) = {
             let state = lock(&self.state)?;
             let group = state
                 .workspace
@@ -307,6 +337,18 @@ impl EditorService {
             if ledger.is_frozen() || ledger.revision() != req.base_revision {
                 return Err(ServiceError::Stale("revision"));
             }
+            let identity = state.variant.as_ref();
+            if req
+                .variant_id
+                .as_deref()
+                .is_some_and(|id| identity.is_none_or(|v| v.variant_id != id))
+                || req
+                    .base_revision_token
+                    .as_deref()
+                    .is_some_and(|token| identity.is_none_or(|v| v.revision_token != token))
+            {
+                return Err(ServiceError::Stale("variant"));
+            }
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
             let snapshot = lumicraft_io::snapshot_with_document(
                 &session.source,
@@ -321,6 +363,8 @@ impl EditorService {
                     .binding
                     .clone()
                     .ok_or(ServiceError::Fault("archive.detached"))?,
+                state.variant.as_ref().map(|v| v.variant_id.clone()),
+                state.variant.as_ref().map(|v| v.revision_token.clone()),
                 snapshot,
             )
         };
@@ -347,11 +391,13 @@ impl EditorService {
         for (entry, file_name) in entries.iter().zip(names) {
             let is_current = entry.photo_id == req.current_photo_id;
             // 当前项在同一状态锁内已取到确认快照与源结论，不再读存档视图。
-            let (snapshot, source, binding) = if is_current {
+            let (snapshot, source, binding, variant_id, revision_token) = if is_current {
                 (
                     current_snapshot.clone(),
                     current_source.clone(),
                     current_binding.clone(),
+                    current_variant.clone(),
+                    current_token.clone(),
                 )
             } else if entry.failure.is_some() {
                 tickets.push(failed_ticket(
@@ -362,7 +408,16 @@ impl EditorService {
                 ));
                 continue;
             } else {
-                match self.prepare_noncurrent(entry, &frozen) {
+                let choice = req
+                    .target_variants
+                    .iter()
+                    .find(|choice| choice.photo_id == entry.photo_id);
+                match self.prepare_noncurrent(
+                    entry,
+                    &frozen,
+                    choice.and_then(|choice| choice.variant_id.as_deref()),
+                    choice.and_then(|choice| choice.revision_token.as_deref()),
+                ) {
                     Ok(item) => {
                         let Ok(snapshot) = Self::snapshot_for(&item) else {
                             tickets.push(failed_ticket(
@@ -373,7 +428,13 @@ impl EditorService {
                             ));
                             continue;
                         };
-                        (snapshot, item.source, item.binding)
+                        (
+                            snapshot,
+                            item.source,
+                            item.binding,
+                            item.variant_id,
+                            item.revision_token,
+                        )
                     }
                     Err(reason) => {
                         tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
@@ -412,6 +473,8 @@ impl EditorService {
                 path: entry.path.clone(),
                 source,
                 binding,
+                variant_id,
+                revision_token,
                 snapshot,
                 inputs,
                 format: req.format,
@@ -469,6 +532,8 @@ impl EditorService {
         &self,
         entry: &WorkspaceEntry,
         frozen: &FrozenArchive,
+        variant_id: Option<&str>,
+        revision_token: Option<&str>,
     ) -> Result<PreparedItem, &'static str> {
         let prepared = self
             .prepare_source(&entry.path)
@@ -479,16 +544,22 @@ impl EditorService {
             prepared.binding.canonical_path.clone(),
             prepared.session.source.identity.as_hex(),
         );
-        let (document, revision) =
-            match crate::archive::Archive::lookup_frozen(frozen, &binding, kind, extent) {
-                Lookup::Matched(record) => (record.document, record.revision),
-                Lookup::Clean => (EditDocument::baseline(), 0),
-                Lookup::SourceChanged { .. } => return Err("source.changed"),
-                Lookup::Incompatible(_) => return Err("archive.incompatible"),
-            };
+        let (document, revision, token) = match crate::archive::Archive::lookup_frozen_variant(
+            frozen, &binding, variant_id, kind, extent,
+        ) {
+            Lookup::Matched(record) => (record.document, record.revision, record.revision_token),
+            Lookup::Clean => (EditDocument::baseline(), 0, String::new()),
+            Lookup::SourceChanged { .. } => return Err("source.changed"),
+            Lookup::Incompatible(_) => return Err("archive.incompatible"),
+        };
+        if revision_token.is_some_and(|expected| expected != token) {
+            return Err("variant.stale");
+        }
         Ok(PreparedItem {
             source: prepared.session.source.clone(),
             binding,
+            variant_id: variant_id.map(str::to_string),
+            revision_token: Some(token),
             document,
             revision,
         })
@@ -666,6 +737,73 @@ impl EditorService {
         false
     }
 
+    /// 正式重试入口：终态恢复后由这里启动唯一工作者，失败不遗留 `Pending`。
+    ///
+    /// # Errors
+    ///
+    /// 批次或照片不存在、不可重试、目标目录非法、原片变化或启动工作失败。
+    pub fn export_retry_with_worker(
+        self: &Arc<Self>,
+        id: u64,
+        photo_id: &str,
+        target_dir: Option<&PathBuf>,
+    ) -> Result<(), ServiceError> {
+        let terminal = lock(&self.retired_batch)?
+            .as_ref()
+            .is_some_and(|retired| retired.batch.id == id);
+        self.export_retry(id, photo_id, target_dir)?;
+        if terminal && let Err(error) = self.export_start(id) {
+            // 启动失败：把刚恢复的票退回可诊断的失败终态，批位与临时占用都归还。
+            if let Ok(mut slot) = lock(&self.batch)
+                && let Some(active) = slot.take()
+            {
+                let mut batch = active.batch;
+                batch.done = true;
+                if let Some(item) = batch
+                    .items
+                    .iter_mut()
+                    .find(|item| item.photo_id == photo_id)
+                {
+                    item.state = BatchItemState::Failed {
+                        reason: error.stable_code(),
+                        retryable: true,
+                        attempt: active.attempts.get(photo_id).copied().unwrap_or(0),
+                    };
+                }
+                if let Ok(mut retired) = lock(&self.retired_batch) {
+                    *retired = Some(RetiredBatch {
+                        batch,
+                        tickets: active
+                            .tickets
+                            .iter()
+                            .map(|ticket| RetiredTicket {
+                                photo_id: ticket.photo_id.clone(),
+                                path: ticket.path.clone(),
+                                source: ticket.source.clone(),
+                                binding: ticket.binding.clone(),
+                                variant_id: ticket.variant_id.clone(),
+                                revision_token: ticket.revision_token.clone(),
+                                snapshot: ticket.snapshot.clone(),
+                                format: ticket.format,
+                                size: ticket.size,
+                                plan_id: ticket.plan_id.clone(),
+                                file_name: ticket.file_name.clone(),
+                                target: ticket.target.clone(),
+                                attempt: active
+                                    .attempts
+                                    .get(&ticket.photo_id)
+                                    .copied()
+                                    .unwrap_or(0),
+                            })
+                            .collect(),
+                    });
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// 只重试原批中指定、仍有冻结票且可恢复的失败项；可换目录，规格不变。
     ///
     /// # Errors
@@ -841,6 +979,8 @@ impl EditorService {
             path: constraint.path,
             source: constraint.source,
             binding: constraint.binding,
+            variant_id: constraint.variant_id,
+            revision_token: constraint.revision_token,
             snapshot: constraint.snapshot,
             inputs,
             format: constraint.format,
@@ -861,7 +1001,7 @@ impl EditorService {
             return Err(ServiceError::Busy("batch"));
         }
         let mut attempts = std::collections::HashMap::new();
-        attempts.insert(photo_id.to_string(), attempt);
+        attempts.insert(photo_id.to_owned(), attempt);
         *slot = Some(ActiveBatch {
             id,
             batch,
@@ -916,6 +1056,8 @@ impl EditorService {
                 path: ticket.path.clone(),
                 source: ticket.source.clone(),
                 binding: ticket.binding.clone(),
+                variant_id: ticket.variant_id.clone(),
+                revision_token: ticket.revision_token.clone(),
                 snapshot: ticket.snapshot.clone(),
                 format: ticket.format,
                 size: ticket.size,
@@ -1010,6 +1152,8 @@ fn failed_ticket(
         path: entry.path.clone(),
         source: crate::placeholder_export_source(),
         binding: SourceBinding::new(entry.path.clone(), "0".repeat(64)),
+        variant_id: None,
+        revision_token: None,
         snapshot: crate::placeholder_export_snapshot(),
         inputs: Vec::new(),
         format: req.format,

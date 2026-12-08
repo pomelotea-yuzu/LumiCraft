@@ -13,6 +13,7 @@ pub mod batch_export;
 mod br03_tests;
 pub mod budget;
 pub mod cache;
+mod compare_flow;
 pub mod composition;
 pub mod error;
 pub mod export;
@@ -34,6 +35,7 @@ mod session_flow;
 pub mod sync;
 pub mod trace;
 pub mod trial;
+mod variant_flow;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -75,10 +77,12 @@ use save::{SaveQueue, SaveWorker};
 use sync::ActiveSync;
 
 pub use archive::{
-    IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, StoredRecord, WorkspaceLock,
+    IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, StoredRecord, VariantEntry,
+    WorkspaceLock,
 };
 pub use budget::BudgetSnapshot as ResourceSnapshot;
 pub use cache::CacheStats as WorkCacheStats;
+pub use compare_flow::{CompareOpen, CompareViewInfo};
 pub use composition::{CompositionWire, CropWire, FramingWire, SizeWire};
 pub use error::ServiceError;
 pub use error::ServiceError as Error;
@@ -100,6 +104,7 @@ pub use sync::{
     SyncBatch, SyncItem, SyncJob, SyncOutcome, SyncPrepareOutcome, SyncRequest, SyncTarget,
 };
 pub use trial::{TrialAck, TrialState};
+pub use variant_flow::{VariantRequest, VariantSwitch};
 
 pub use trace::{
     IPC_BOUNDARY, MEMORY_BOUNDARY, TraceContext, TraceEvent, TraceLog, TraceLog as ServiceTrace,
@@ -171,6 +176,14 @@ pub struct PublishedView {
     pub viewport: ViewportSignature,
 }
 
+/// 当前确认修订的归属身份。它隔离任务与回执，但不进任何成像身份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VariantIdentity {
+    pub(crate) variant_id: String,
+    pub(crate) name: String,
+    pub(crate) revision_token: String,
+}
+
 #[derive(Debug)]
 struct ServiceState {
     session: Option<Arc<Session>>,
@@ -188,6 +201,8 @@ struct ServiceState {
     ledger: Option<EditLedger>,
     /// 本次会话绑定的原片身份（规范路径 + 已验证摘要，任务 1.3）。
     binding: Option<SourceBinding>,
+    /// 当前确认修订所属方案与不可复用修订标识（C26）。
+    variant: Option<VariantIdentity>,
     /// 查档结论，供 UI 提示"原片已变化／存档不可解释"。
     archive_note: Option<ArchiveNote>,
     /// 每次成功接纳递增；A→B→A 也不复用。手势、导出与前端队列都认它。
@@ -215,6 +230,7 @@ impl Default for ServiceState {
             seq: 0,
             ledger: None,
             binding: None,
+            variant: None,
             archive_note: None,
             activation_id: 0,
             workspace: None,
@@ -285,6 +301,8 @@ pub struct EditorService {
     /// BR03 隔离测试接线：合成分析供应者。产品构建没有安装者。
     #[cfg(test)]
     analysis_provider: Mutex<Option<Arc<dyn AnalysisProvider>>>,
+    /// C26 同图比较会话：只持有不可变快照与独立侧别意图。
+    compare: Mutex<Option<compare_flow::CompareState>>,
     /// FIX03 隔离测试接线：出片相位握手。产品构建没有安装者。
     #[cfg(test)]
     export_probe: Mutex<export_probe::ExportProbeSlot>,
@@ -337,6 +355,7 @@ impl EditorService {
             preset_thumb_seq: AtomicU64::new(1),
             external: Mutex::new(None),
             external_allocations: Arc::new(AtomicU64::new(0)),
+            compare: Mutex::new(None),
             #[cfg(test)]
             analysis_provider: Mutex::new(None),
             #[cfg(test)]
@@ -1224,22 +1243,28 @@ impl EditorService {
         else {
             return;
         };
+        let variant_id = state
+            .variant
+            .as_ref()
+            .map_or_else(String::new, |v| v.variant_id.clone());
         let revision = ledger.revision();
         let document = ledger.confirmed().clone();
         let versions = snapshot.versions.clone();
         drop(state);
-        self.enqueue_save_ticket(&binding, revision, &document, &versions);
+        self.enqueue_save_ticket(&binding, &variant_id, revision, &document, &versions);
     }
 
     /// 用已冻结的票据入队：应用预设后不再从当前会话重取绑定／文档／修订。
     fn enqueue_save_ticket(
         &self,
         binding: &SourceBinding,
+        variant_id: &str,
         revision: u64,
         document: &EditDocument,
         versions: &ImageVersions,
     ) {
-        self.queue.enqueue(binding, revision, document, versions);
+        self.queue
+            .enqueue(binding, variant_id, revision, document, versions);
     }
 
     /// 5.3：提交一次单张导出。只接受当前已提交快照；第二项明确忙。
@@ -1759,6 +1784,13 @@ impl EditorService {
             cache.clear();
         }
         Some(id)
+    }
+
+    /// 当前会话已核验的规范路径＋摘要，供正式命令对照调用方冻结的凭据。
+    pub fn current_binding(&self) -> Option<SourceBinding> {
+        lock(&self.state)
+            .ok()
+            .and_then(|state| state.binding.clone())
     }
 }
 
