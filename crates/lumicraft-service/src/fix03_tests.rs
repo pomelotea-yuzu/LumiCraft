@@ -141,6 +141,7 @@ fn frozen_request(service: &EditorService, out: &std::path::Path) -> BatchExport
         size: OutputSize::Original,
         target_dir: out.to_path_buf(),
         target_file: None,
+        manifest_id: None,
     }
 }
 

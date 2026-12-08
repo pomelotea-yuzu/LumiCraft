@@ -1,8 +1,31 @@
-// FIX04 T03/FIX04-01 · 导出面板控制器的受控 IPC/DOM 回归。
-// 原生选址不在此桩内；这里只验打开时捕获、迟到重核、事件刷新和切图边界。
+// FIX04 T03 / FIX05 T05 · 导出面板控制器的受控 IPC/DOM 回归。
+// DOM 桩从 production.html 的真实控件 name 构造；选址与准备回包由测试显式驱动。
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createExportController } from "./export_controller.js";
+
+const html = readFileSync(new URL("./production.html", import.meta.url), "utf8");
+const RADIO_NAMES = ["export-scope", "export-format", "export-size"];
+
+function radioGroups() {
+  const groups = new Map(RADIO_NAMES.map((name) => [name, []]));
+  for (const match of html.matchAll(/<input\b[^>]*>/g)) {
+    const tag = match[0];
+    const name = tag.match(/name="([^"]+)"/)?.[1];
+    if (!groups.has(name)) continue;
+    const node = {
+      name,
+      value: tag.match(/value="([^"]+)"/)?.[1] ?? "",
+      checked: /\bchecked\b/.test(tag),
+      handlers: {},
+      addEventListener(type, handler) { this.handlers[type] = handler; },
+      change() { this.handlers.change?.(); },
+    };
+    groups.get(name).push(node);
+  }
+  return groups;
+}
 
 function harness() {
   const context = {
@@ -10,6 +33,7 @@ function harness() {
     activationId: 7,
     revision: 3,
     sourceDir: "/photos",
+    variant: { variantId: "v1", revisionToken: "r1" },
     workspaceState: {
       workspaceId: "w1",
       currentId: "p1",
@@ -22,41 +46,74 @@ function harness() {
   };
   const calls = [];
   const dialogs = [];
+  const manifests = [];
   const listeners = new Map();
   const elements = new Map();
-  const selected = {
-    scope: "current",
-    format: "png",
-    size: "original",
+  const radios = radioGroups();
+  const element = (id) => {
+    if (!elements.has(id)) {
+      elements.set(id, {
+        id,
+        disabled: false,
+        hidden: false,
+        textContent: "",
+        dataset: {},
+        handlers: {},
+        counts: {},
+        addEventListener(type, handler) {
+          this.handlers[type] = handler;
+          this.counts[type] = (this.counts[type] ?? 0) + 1;
+        },
+        replaceChildren() { this.textContent = ""; },
+        fire(type) { this.handlers[type]?.(); },
+      });
+    }
+    return elements.get(id);
   };
-  const element = () => ({
-    disabled: false,
-    hidden: false,
-    textContent: "",
-    dataset: {},
-    counts: {},
-    addEventListener(type, handler) {
-      this.counts[type] = (this.counts[type] || 0) + 1;
-      (this.handlers ??= {})[type] = handler;
-    },
-    replaceChildren() {},
-  });
+  for (const match of html.matchAll(/id="([^"]+)"/g)) element(match[1]);
   const doc = {
-    getElementById(id) {
-      if (!elements.has(id)) elements.set(id, element());
-      return elements.get(id);
-    },
+    getElementById: element,
     querySelector(selector) {
-      if (selector.includes('name="export-scope"')) return { value: selected.scope };
-      if (selector.includes('name="export-format"')) return { value: selected.format };
-      if (selector.includes('name="export-size"')) return { value: selected.size };
-      return null;
+      const name = selector.match(/name="([^"]+)"/)?.[1];
+      const group = radios.get(name);
+      if (!group) return null;
+      return selector.includes(":checked") ? group.find((node) => node.checked) ?? null : group[0] ?? null;
+    },
+    querySelectorAll(selector) {
+      const name = selector.match(/name="([^"]+)"/)?.[1];
+      return radios.get(name) ?? [];
     },
   };
+  const choose = (name, value) => {
+    for (const node of radios.get(name)) node.checked = node.value === value;
+    radios.get(name).find((node) => node.value === value)?.change();
+  };
+  const manifestValue = (intent, rows, scope = "selected") => ({
+    manifestId: 100 + intent,
+    workspaceId: "w1",
+    currentPhotoId: "p1",
+    activationId: 7,
+    baseRevision: 3,
+    variantId: "v1",
+    revisionToken: "r1",
+    scope: scope === "all"
+      ? { scope: "all" }
+      : { scope: "selected", selected_ids: rows.map((row) => row.photoId) },
+    rows,
+    intent,
+  });
+  const rows = () => [
+    { photoId: "p1", name: "一", kind: "currentConfirmed", revision: 3, variantId: "v1", revisionToken: "r1" },
+    { photoId: "p2", name: "二", kind: "archiveConfirmed", revision: 4, variantId: "a", variantName: "方案 A", revisionToken: "t-a" },
+  ];
   const controller = createExportController({
     document: doc,
     invoke: async (command, args) => {
       calls.push({ command, args });
+      if (command === "prod_export_manifest") {
+        return new Promise((resolve, reject) => manifests.push({ resolve, reject }));
+      }
+      if (command === "prod_export_manifest_cancel") return "ok";
       if (command === "plugin:dialog|open") {
         return new Promise((resolve, reject) => dialogs.push({ resolve, reject }));
       }
@@ -78,15 +135,22 @@ function harness() {
     clearError: () => {},
     fail: (message) => { throw new Error(message); },
   });
-  return { context, calls, dialogs, listeners, elements, selected, controller };
+  return { context, calls, dialogs, manifests, listeners, elements, radios, doc, choose, rows, manifestValue, controller };
 }
 
 async function dispatched() {
   await Promise.resolve();
   await Promise.resolve();
+  await Promise.resolve();
 }
 
-test("按钮与事件只注册一次", () => {
+function beginCall(h) {
+  const call = h.calls.find((entry) => entry.command === "prod_export_begin");
+  assert.ok(call, "必须提交 prod_export_begin");
+  return call.args.req;
+}
+
+test("按钮与事件只注册一次，控件按真实 name 绑定", () => {
   const h = harness();
   h.controller.bindButtons();
   h.controller.bindButtons();
@@ -95,86 +159,133 @@ test("按钮与事件只注册一次", () => {
   assert.equal(h.listeners.size, 2);
   assert.equal(h.elements.get("export-open").counts.click, 1);
   assert.equal(h.elements.get("export-start").counts.click, 1);
+  for (const name of RADIO_NAMES) {
+    assert.ok(h.radios.get(name).length > 0, `${name} 必须从 production.html 读到`);
+  }
 });
 
-test("正常提交仍按当前范围发原结构并由批次结果刷新", async () => {
+test("当前范围沿用原请求形状且不准备清单", async () => {
   const h = harness();
+  h.controller.bindButtons();
   h.controller.openExportDialog();
+  assert.equal(h.calls.some((call) => call.command === "prod_export_manifest"), false);
   const submitting = h.controller.submitExport();
   await dispatched();
   h.dialogs[0].resolve("/out");
   await submitting;
-
-  const begin = h.calls.find((call) => call.command === "prod_export_begin");
-  assert.ok(begin, "正常选址必须提交 prod_export_begin");
-  assert.deepEqual(begin.args.req.scope, { scope: "current" });
-  assert.equal(begin.args.req.targetDir, "/out");
-  assert.equal(begin.args.req.baseRevision, 3);
-  assert.equal(begin.args.req.activationId, 7);
+  const req = beginCall(h);
+  assert.deepEqual(req.scope, { scope: "current" });
+  assert.equal(req.targetDir, "/out");
+  assert.equal(req.baseRevision, 3);
+  assert.equal(req.activationId, 7);
+  assert.equal(req.manifestId, undefined);
   assert.equal(h.controller.batch.batchId, 99);
   assert.match(h.elements.get("export-result-text").textContent, /批次 #99/);
 });
 
-test("所选范围仍是内部标签对象与 selected_ids", async () => {
+test("所选范围展示清单并提交同一份逐图身份", async () => {
   const h = harness();
-  h.selected.scope = "selected";
+  h.controller.bindButtons();
   h.controller.openExportDialog();
+  h.choose("export-scope", "selected");
+  await dispatched();
+  const rows = [
+    { photoId: "p2", name: "二", kind: "archiveConfirmed", variantId: "a", variantName: "方案 A", revision: 4, revisionToken: "t-a" },
+  ];
+  h.manifests[0].resolve(h.manifestValue(1, rows));
+  await dispatched();
+  assert.match(h.elements.get("export-manifest").textContent, /方案 A/);
+  assert.equal(h.elements.get("export-manifest").hidden, false);
   const submitting = h.controller.submitExport();
   await dispatched();
   h.dialogs[0].resolve("/out");
   await submitting;
-  const begin = h.calls.find((call) => call.command === "prod_export_begin");
-  assert.deepEqual(begin.args.req.scope, { scope: "selected", selected_ids: ["p2"] });
+  const req = beginCall(h);
+  assert.equal(req.manifestId, 101);
+  assert.deepEqual(req.scope, { scope: "selected", selected_ids: ["p2"] });
+  assert.deepEqual(req.targetVariants, [
+    { photoId: "p2", variantId: "a", revisionToken: "t-a" },
+  ]);
+  assert.equal(req.targetDir, "/out");
 });
 
-test("对话框挂起期间换激活，迟到选址不得提交", async () => {
+test("准备中不得选址，格式／尺寸变更不重扫原片", async () => {
   const h = harness();
+  h.controller.bindButtons();
   h.controller.openExportDialog();
+  h.choose("export-scope", "all");
+  await dispatched();
+  assert.equal(h.elements.get("export-start").disabled, true);
+  await h.controller.submitExport();
+  assert.equal(h.dialogs.length, 0, "准备中不得打开原生选址");
+  h.choose("export-format", "jpeg");
+  h.choose("export-size", "fit2048");
+  assert.equal(h.calls.filter((call) => call.command === "prod_export_manifest").length, 1);
+  h.manifests[0].resolve(h.manifestValue(1, h.rows(), "all"));
+  await dispatched();
   const submitting = h.controller.submitExport();
   await dispatched();
-
-  h.context.activationId = 8;
   h.dialogs[0].resolve("/out");
   await submitting;
+  const req = beginCall(h);
+  assert.equal(req.format, "jpeg");
+  assert.equal(req.size, "fit2048");
+  assert.deepEqual(req.scope, { scope: "all" });
+});
+
+test("过期的准备与选址回执不得覆盖新面板或启动批次", async () => {
+  const h = harness();
+  h.controller.bindButtons();
+  h.controller.openExportDialog();
+  h.choose("export-scope", "selected");
+  await dispatched();
+  h.manifests[0].resolve(h.manifestValue(1, [h.rows()[1]]));
+  await dispatched();
+  const staleSubmit = h.controller.submitExport();
+  await dispatched();
+  const staleDialog = h.dialogs[0];
+  h.choose("export-scope", "all");
+  await dispatched();
+  assert.equal(h.controller.manifest, null, "换范围使旧清单失效");
+  staleDialog.resolve("/old");
+  await staleSubmit;
+  await dispatched();
   assert.equal(h.calls.some((call) => call.command === "prod_export_begin"), false);
+  // 迟到准备也不得把旧清单装进新面板。
+  h.manifests[1].resolve(h.manifestValue(2, h.rows(), "all"));
+  await dispatched();
+  assert.ok(h.controller.manifest, "新意图仍可准备成功");
+  const fresh = h.controller.submitExport();
+  await dispatched();
+  h.dialogs[1].resolve("/new");
+  await fresh;
+  assert.equal(beginCall(h).targetDir, "/new");
 });
 
-test("取消选址不发 prod_export_begin", async () => {
+test("有效取消作废服务清单，迟到错误不改变新面板", async () => {
   const h = harness();
+  h.controller.bindButtons();
   h.controller.openExportDialog();
+  h.choose("export-scope", "selected");
+  await dispatched();
+  h.manifests[0].resolve(h.manifestValue(1, [h.rows()[1]]));
+  await dispatched();
   const submitting = h.controller.submitExport();
   await dispatched();
   h.dialogs[0].resolve(null);
   await submitting;
   assert.equal(h.calls.some((call) => call.command === "prod_export_begin"), false);
+  assert.equal(h.calls.filter((call) => call.command === "prod_export_manifest_cancel").length, 1);
+  assert.equal(h.elements.get("export-dialog").hidden, false);
+  assert.ok(h.controller.manifest, "取消不清理面板清单");
 });
 
-test("批次事件触发状态刷新，停止与重试后查询具体批次", async () => {
+test("批次事件触发状态刷新，停止与重试后查询具体批次", () => {
   const h = harness();
   h.controller.bindEvents();
-  listenersCall(h, "prod-export-batch", { payload: { status: "done", batchId: 42 } });
-  await dispatched();
-  await dispatched();
+  h.listeners.get("prod-export-batch")({ payload: { status: "done", batchId: 42 } });
   const statusCall = h.calls.find((call) => call.command === "prod_export_status");
   assert.ok(statusCall, "批次事件必须刷新对应批次");
   assert.equal(statusCall.args.batchId, 42);
   assert.equal(h.elements.get("export-task").dataset.open, "0");
 });
-
-test("切图清活动提示但不清批次、不取消任务", async () => {
-  const h = harness();
-  h.controller.bindEvents();
-  listenersCall(h, "prod-export-batch", { payload: { status: "running", batchId: 99 } });
-  await dispatched();
-  await dispatched();
-  assert.equal(h.controller.batch.batchId, 99, "事件刷新后批次已落地");
-  h.elements.get("export-task").dataset.open = "1";
-  h.controller.clearTaskState();
-  assert.equal(h.elements.get("export-task").dataset.open, "0");
-  assert.equal(h.controller.batch.batchId, 99);
-  assert.equal(h.calls.some((call) => call.command === "prod_export_stop"), false);
-});
-
-function listenersCall(harness, name, event) {
-  harness.listeners.get(name)(event);
-}

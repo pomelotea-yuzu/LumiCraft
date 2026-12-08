@@ -585,6 +585,8 @@ pub fn run() {
             production::preview::prod_compose,
             production::export::prod_export,
             production::export::prod_cancel_export,
+            production::export::prod_export_manifest,
+            production::export::prod_export_manifest_cancel,
             production::export::prod_export_begin,
             production::export::prod_export_status,
             production::export::prod_export_stop,

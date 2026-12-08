@@ -164,6 +164,25 @@ pub fn prod_cancel_export(state: State<'_, ProdState>, task_id: u64) -> String {
     }
 }
 
+/// FIX05：准备只读逐图确认清单。只给定位与意图，不给源路径或身份。
+#[tauri::command]
+pub fn prod_export_manifest(
+    state: State<'_, ProdState>,
+    req: lumicraft_service::export_manifest::ExportManifestRequest,
+) -> Result<serde_json::Value, String> {
+    let manifest = state
+        .service
+        .prepare_export_manifest(&req)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(manifest).map_err(|_| state.fail(ServiceError::Fault("manifest.wire")))
+}
+
+/// FIX05：作废所指代次及更旧的准备；已接纳批次不受影响。
+#[tauri::command]
+pub fn prod_export_manifest_cancel(state: State<'_, ProdState>, intent: u64) {
+    state.service.cancel_export_manifest(intent);
+}
+
 /// C11：确认范围后接纳一批导出。前端只给 ID、格式、尺寸与目标目录，不接受源路径。
 #[tauri::command]
 pub fn prod_export_begin(

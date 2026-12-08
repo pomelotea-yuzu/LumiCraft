@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import { createWorkspaceState } from "./workspace_ui.js";
 import {
   buildExportRequest,
+  buildManifestExportRequest,
+  buildManifestRequest,
   canSubmitExport,
   exportContextStale,
+  manifestStale,
   openExportContext,
   scopeIds,
   summarizeBatch,
@@ -101,6 +104,64 @@ test("single photo export uses the open receipt workspace identity", () => {
     targetDir: "/tmp/out",
     scope: { scope: "current" },
   });
+});
+
+test("manifest request carries identity only from the captured context", () => {
+  const captured = openExportContext(state());
+  assert.deepEqual(buildManifestRequest(captured, "current", 1), null);
+  assert.deepEqual(buildManifestRequest(captured, "selected", 3), {
+    workspaceId: "w2",
+    currentPhotoId: "p1",
+    activationId: 17,
+    scope: { scope: "selected", selected_ids: ["p1", "p3"] },
+    intent: 3,
+  });
+  assert.deepEqual(buildManifestRequest(captured, "all", 4).scope, { scope: "all" });
+});
+
+test("manifest staleness compares header and displayed order", () => {
+  const captured = openExportContext(state());
+  const manifest = {
+    workspaceId: "w2",
+    currentPhotoId: "p1",
+    activationId: 17,
+    baseRevision: 4,
+    variantId: "v1",
+    revisionToken: "r1",
+    rows: [{ photoId: "p1" }, { photoId: "p3" }],
+  };
+  assert.equal(manifestStale(manifest, captured, "selected"), false);
+  assert.equal(manifestStale(null, captured, "selected"), true);
+  assert.equal(manifestStale(manifest, captured, "all"), true);
+  const changed = state();
+  changed.revision = 5;
+  assert.equal(manifestStale(manifest, openExportContext(changed), "selected"), true);
+});
+
+test("begin request uses displayed rows and only fills the directory", () => {
+  const manifest = {
+    workspaceId: "w2",
+    currentPhotoId: "p1",
+    activationId: 17,
+    baseRevision: 4,
+    variantId: "v1",
+    revisionToken: "r1",
+    manifestId: 42,
+    scope: { scope: "selected", selected_ids: ["p1", "p3"] },
+    rows: [
+      { photoId: "p1", kind: "currentConfirmed", variantId: "v1", revisionToken: "r1" },
+      { photoId: "p3", kind: "archiveConfirmed", variantId: "b", revisionToken: "t-b" },
+    ],
+  };
+  const req = buildManifestExportRequest(manifest, "png", "original", "/tmp/out");
+  assert.equal(req.manifestId, 42);
+  assert.deepEqual(req.scope, { scope: "selected", selected_ids: ["p1", "p3"] });
+  assert.deepEqual(req.targetVariants, [
+    { photoId: "p1", variantId: "v1", revisionToken: "r1" },
+    { photoId: "p3", variantId: "b", revisionToken: "t-b" },
+  ]);
+  assert.equal(req.targetDir, "/tmp/out");
+  assert.equal(JSON.stringify(req).includes("sourcePath"), false);
 });
 
 test("batch summary counts stable statuses", () => {

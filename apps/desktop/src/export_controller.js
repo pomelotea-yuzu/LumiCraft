@@ -1,9 +1,13 @@
-// FIX04 D1 · C11 导出面板控制器。
-// pendingExport / currentBatch 只属于本控制器；页面只提供只读上下文快照，
-// 不把可写的 state 交进来。原生选址期间的迟到回执由 captured 快照校验。
+// FIX04 D1 / FIX05 D2 · C11 导出面板控制器。
+// pendingExport / manifest / 意图号只属于本控制器；页面只提供只读上下文快照。
+// 原生选址期间的迟到回执先核对原意图，才能碰 UI 或发命令。
 import {
   buildExportRequest,
+  buildManifestExportRequest,
+  buildManifestRequest,
   canSubmitExport,
+  exportContextStale,
+  manifestStale,
   openExportContext,
   scopeIds,
   summarizeBatch,
@@ -23,42 +27,130 @@ export function createExportController({
     note: doc.getElementById("export-note"),
     task: doc.getElementById("export-task"),
     taskText: doc.getElementById("export-task-text"),
+    start: doc.getElementById("export-start"),
   };
 
   let pendingExport = null;
+  let manifest = null;
+  let exportIntent = 0;
+  let preparingIntent = 0;
+  let pickIntent = 0;
   let currentBatch = null;
   let buttonsBound = false;
   let eventsBound = false;
+
+  function radioValue(name, fallback) {
+    const node = doc.querySelector(`input[name="${name}"]:checked`);
+    return node?.value ?? fallback;
+  }
+
+  function bindRadio(name, handler) {
+    const nodes = doc.querySelectorAll(`input[name="${name}"]`) ?? [];
+    for (const node of nodes) node.addEventListener("change", handler);
+  }
 
   function exportTaskState(text) {
     el.taskText.textContent = text;
     el.task.dataset.open = text ? "1" : "0";
   }
 
-  function exportScope() {
-    return doc.querySelector('input[name="export-scope"]:checked')?.value ?? "current";
-  }
-
-  function exportSize() {
-    return doc.querySelector('input[name="export-size"]:checked')?.value ?? "original";
-  }
-
   function formatScope(scope) {
     return { current: "当前", selected: "所选", all: "整组" }[scope] ?? scope;
   }
 
+  function renderManifest(value) {
+    const box = doc.getElementById("export-manifest");
+    if (!box) return;
+    if (!value) {
+      box.hidden = true;
+      box.textContent = "";
+      return;
+    }
+    box.hidden = false;
+    const labels = {
+      currentConfirmed: "会话确认",
+      archiveConfirmed: "存档确认",
+      noRecord: "正常无档（基线）",
+      unavailable: "不可用",
+    };
+    box.textContent = value.rows
+      .map((row) => {
+        const label = labels[row.kind] ?? row.kind;
+        const identity = row.variantName ? ` · ${row.variantName}` : "";
+        const revision = row.kind === "noRecord" ? "" : ` · 第 ${row.revision} 版`;
+        const reason = row.reason ? ` · ${row.reason}` : "";
+        return `${row.name}　${label}${identity}${revision}${reason}`;
+      })
+      .join("\n");
+  }
+
+  function updateNote() {
+    if (!pendingExport) return;
+    const ids = manifest
+      ? manifest.rows.map((row) => row.photoId)
+      : scopeIds(pendingExport, pendingExport.scope);
+    el.note.textContent = `将导出${formatScope(pendingExport.scope)} ${ids.length} 张的已确认编辑（不含未确认草稿）`;
+  }
+
+  function retireIntent() {
+    const previous = pendingExport;
+    manifest = null;
+    pendingExport = null;
+    preparingIntent = 0;
+    pickIntent += 1;
+    if (previous && previous.scope !== "current") {
+      void invoke("prod_export_manifest_cancel", { intent: previous.intent }).catch(() => {});
+    }
+  }
+
+  async function prepareManifest(intent, captured, scope) {
+    preparingIntent = intent;
+    el.start.disabled = true;
+    try {
+      const req = buildManifestRequest(captured, scope, intent);
+      const value = await invoke("prod_export_manifest", { req });
+      if (intent !== exportIntent || pendingExport !== captured) return;
+      if (manifestStale(value, captured, scope)) {
+        renderManifest(null);
+        return;
+      }
+      manifest = value;
+      renderManifest(manifest);
+      updateNote();
+    } catch (error) {
+      if (intent === exportIntent) fail(error?.message || String(error));
+    } finally {
+      if (intent === exportIntent) {
+        preparingIntent = 0;
+        el.start.disabled = manifest == null && pendingExport?.scope !== "current";
+      }
+    }
+  }
+
   function openExportDialog() {
     try {
+      if (pendingExport) retireIntent();
       const context = readExportContext();
       if (!context.sessionToken) throw new Error("service.session.none");
-      const format = doc.querySelector('input[name="export-format"]:checked')?.value ?? "png";
       const captured = openExportContext(context);
-      const ids = scopeIds(captured, exportScope());
-      pendingExport = { ...captured, format };
+      const scope = radioValue("export-scope", "current");
+      const intent = exportIntent + 1;
+      exportIntent = intent;
+      pickIntent += 1;
+      pendingExport = {
+        ...captured,
+        sourceDir: context.sourceDir || null,
+        format: radioValue("export-format", "png"),
+        scope,
+        intent,
+      };
+      manifest = null;
+      preparingIntent = 0;
+      renderManifest(null);
       const group = Boolean(captured.workspaceId);
-      for (const scope of ["current", "selected", "all"]) {
-        const scopeEl = doc.getElementById(`export-scope-${scope}`);
-        if (scopeEl) scopeEl.disabled = !group && scope !== "current";
+      for (const item of ["current", "selected", "all"]) {
+        const scopeEl = doc.getElementById(`export-scope-${item}`);
+        if (scopeEl) scopeEl.disabled = !group && item !== "current";
       }
       const count = scopeIds(captured, "selected").length;
       const selectedEl = doc.getElementById("export-scope-selected");
@@ -67,9 +159,11 @@ export function createExportController({
       if (selectedCountEl) selectedCountEl.textContent = `所选 ${count} 张`;
       const allCountEl = doc.getElementById("export-scope-all-count");
       if (allCountEl) allCountEl.textContent = `整组 ${captured.entries.length} 张`;
-      el.note.textContent = `将导出${formatScope(exportScope())} ${ids.length} 张的第 ${context.revision} 版已确认编辑（不含未确认草稿）`;
+      el.start.disabled = scope !== "current";
+      updateNote();
       el.dialog.hidden = false;
       clearError();
+      if (scope !== "current") void prepareManifest(intent, pendingExport, scope);
     } catch (error) {
       fail(error?.message || String(error));
     }
@@ -107,34 +201,64 @@ export function createExportController({
   }
 
   async function submitExport() {
+    const captured = pendingExport;
+    if (!captured) return;
+    const scope = captured.scope;
+    const intent = captured.intent;
+    if (preparingIntent !== 0 || (scope !== "current" && !manifest)) {
+      status("清单尚未就绪：未启动任务");
+      return;
+    }
+    // 首次 await 之前固定全部选项与清单；回包只补目录。
+    const base = scope === "current"
+      ? buildExportRequest(captured, "current", captured.format, radioValue("export-size", "original"), "")
+      : buildManifestExportRequest(manifest, captured.format, radioValue("export-size", "original"), "");
+    if (!base) {
+      fail("service.fault.export.empty");
+      return;
+    }
+    const pick = ++pickIntent;
+    let chosen;
     try {
-      const captured = pendingExport;
-      const scope = exportScope();
-      const chosen = await invoke("plugin:dialog|open", {
+      chosen = await invoke("plugin:dialog|open", {
         options: {
           title: "选择导出文件夹",
           directory: true,
           multiple: false,
-          defaultPath: readExportContext().sourceDir || undefined,
+          defaultPath: captured.sourceDir || undefined,
         },
       });
-      el.dialog.hidden = true;
-      pendingExport = null;
-      if (!canSubmitExport(captured, readExportContext(), chosen)) {
-        status("已取消导出或会话已变：未启动任务");
-        return;
+    } catch (error) {
+      if (pick === pickIntent) fail(error?.message || String(error));
+      return;
+    }
+    // 过期回执不能清掉新面板、取消新意图、报当前错误或启动批次。
+    if (
+      pick !== pickIntent ||
+      intent !== exportIntent ||
+      pendingExport !== captured ||
+      exportContextStale(captured, readExportContext())
+    ) return;
+    if (!chosen || !canSubmitExport(captured, readExportContext(), chosen)) {
+      if (scope !== "current") {
+        void invoke("prod_export_manifest_cancel", { intent }).catch(() => {});
       }
-      const req = buildExportRequest(captured, scope, captured.format, exportSize(), chosen);
-      if (!req) {
-        fail("service.fault.export.empty");
-        return;
-      }
+      status("已取消导出或会话已变：未启动任务");
+      return;
+    }
+    try {
+      const req = { ...base, targetDir: chosen };
       const batch = await invoke("prod_export_begin", { req });
       currentBatch = batch;
       renderBatchResult(batch);
       exportTaskState(`正在导出批次 #${batch.batchId}…`);
       status(`导出${formatScope(scope)} ${batch.items.length} 张 → ${chosen}`);
       clearError();
+      el.dialog.hidden = true;
+      pendingExport = null;
+      manifest = null;
+      renderManifest(null);
+      pickIntent += 1;
     } catch (error) {
       fail(error?.message || String(error));
     }
@@ -179,16 +303,23 @@ export function createExportController({
     buttonsBound = true;
     doc.getElementById("export-open").addEventListener("click", openExportDialog);
     doc.getElementById("export-cancel").addEventListener("click", () => {
+      retireIntent();
       el.dialog.hidden = true;
-      pendingExport = null;
       status("已取消导出：未写任何文件");
     });
-    for (const id of ["export-scope-current", "export-scope-selected", "export-scope-all", "export-format-png", "export-format-jpeg", "export-size-original", "export-size-fit2048"]) {
-      doc.getElementById(id)?.addEventListener("change", () => {
-        if (pendingExport) openExportDialog();
-      });
-    }
-    doc.getElementById("export-start").addEventListener("click", () => {
+    bindRadio("export-scope", () => {
+      if (pendingExport) openExportDialog();
+    });
+    bindRadio("export-format", () => {
+      if (pendingExport) {
+        pendingExport.format = radioValue("export-format", "png");
+        updateNote();
+      }
+    });
+    bindRadio("export-size", () => {
+      if (pendingExport) updateNote();
+    });
+    el.start.addEventListener("click", () => {
       submitExport().catch((error) => fail(error?.message || String(error)));
     });
     doc.getElementById("export-task-cancel").addEventListener("click", () => {
@@ -241,5 +372,7 @@ export function createExportController({
     submitExport,
     refreshBatch,
     get batch() { return currentBatch; },
+    get manifest() { return manifest; },
+    get intent() { return exportIntent; },
   };
 }

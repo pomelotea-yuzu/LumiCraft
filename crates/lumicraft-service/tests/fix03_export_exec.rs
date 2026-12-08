@@ -195,6 +195,7 @@ fn run_frozen(shape: &PathBuf, format: OutputFormat, size: OutputSize) -> PathBu
         size,
         target_dir: out_dir.clone(),
         target_file: None,
+        manifest_id: None,
     };
     let BatchStart::Accepted(batch) = service.export_begin(&req).expect("begin") else {
         panic!("批项应被接纳");

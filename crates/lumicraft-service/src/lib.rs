@@ -18,12 +18,15 @@ pub mod composition;
 pub mod error;
 pub mod export;
 mod export_exec;
+pub mod export_manifest;
 #[cfg(test)]
 mod export_probe;
 pub mod external;
 pub mod faults;
 #[cfg(test)]
 mod fix03_tests;
+#[cfg(test)]
+mod fix05_tests;
 pub mod frame;
 pub mod gesture;
 pub mod patch;
@@ -270,6 +273,8 @@ pub struct EditorService {
     retired_batch: Mutex<Option<batch_export::RetiredBatch>>,
     last_batch: Mutex<Option<batch_export::ExportBatch>>,
     batch_seq: AtomicU64,
+    /// FIX05 · 一次性确认清单、代次门与接纳核验位；不占批次工作位。
+    manifest: Mutex<export_manifest::ManifestState>,
     trace: Arc<TraceLog>,
     /// 已接入的本机存档（`None` = 只读诊断路径）。
     archive: Mutex<Option<Arc<Archive>>>,
@@ -339,6 +344,7 @@ impl EditorService {
             retired_batch: Mutex::new(None),
             last_batch: Mutex::new(None),
             batch_seq: AtomicU64::new(1),
+            manifest: Mutex::new(export_manifest::ManifestState::default()),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),

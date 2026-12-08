@@ -215,6 +215,7 @@ fn c26_02_variants_are_independent_and_late_commands_are_refused() {
         size: lumicraft_service::batch_export::OutputSize::Original,
         target_dir: export_out,
         target_file: None,
+        manifest_id: None,
     };
     assert!(matches!(
         service.export_begin(&export).unwrap(),
@@ -290,6 +291,7 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         size: lumicraft_service::batch_export::OutputSize::Original,
         target_dir: out.clone(),
         target_file: None,
+        manifest_id: None,
     };
     assert_eq!(
         service.export_begin(&export).unwrap_err().stable_code(),

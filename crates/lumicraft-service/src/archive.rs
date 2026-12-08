@@ -175,6 +175,44 @@ pub struct FrozenArchive {
     pointers: Vec<(Vec<u8>, String, String)>,
 }
 
+/// FIX05 严格查档的表头：不含正文，只给面板展示与接纳前核对。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictHeader {
+    /// 当前指针与唯一方案行吻合，且 token 非空。
+    Confirmed {
+        variant_id: String,
+        variant_name: String,
+        revision: u64,
+        revision_token: String,
+    },
+    /// 两张表在该完整绑定下都无记录：正常基线。
+    NoRecord,
+    /// 明确不可用（稳定码）。不回退最大修订、不按路径通配。
+    Unavailable(&'static str),
+}
+
+/// FIX05 严格冻结行：在一次只读事务里按完整绑定与确切 token 唯一命中并解释。
+#[allow(
+    clippy::large_enum_variant,
+    reason = "一次接纳只构造一组行，装箱只换来一次堆分配"
+)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum StrictFrozenRow {
+    Matched(StoredRecord),
+    NoRecord,
+    Unavailable(&'static str),
+}
+
+/// 严格冻结请求：完整源绑定 + 清单展示过的确切方案与 token。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrictRequest {
+    pub binding: SourceBinding,
+    pub variant_id: String,
+    pub revision_token: String,
+    pub kind: SourceKind,
+    pub extent: (u32, u32),
+}
+
 /// 不可解释的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncompatibleReason {
@@ -653,6 +691,243 @@ impl Archive {
             extent,
             &reject,
         )
+    }
+
+    /// FIX05 D1 · 一次只读事务里取一组完整绑定的展示表头。
+    ///
+    /// 只查 `photo_source` 指针与匹配行的身份列，不读正文、不封档、不做缺指针回退。
+    /// 两张表在该路径下都无记录才是 `NoRecord`；其余含糊状态一律 `Unavailable`。
+    ///
+    /// # Errors
+    ///
+    /// SQL 执行失败（连接锁不可用／表不可读）。
+    pub fn strict_headers(
+        &self,
+        bindings: &[SourceBinding],
+    ) -> Result<Vec<StrictHeader>, ArchiveError> {
+        let conn = self.connection()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|_| ArchiveError::Write("strict_header_begin"))?;
+        let mut out = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let path = binding.path_bytes();
+            let pointer: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT source_sha256, current_variant_id FROM photo_source WHERE source_path = ?1",
+                    params![path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| ArchiveError::Write("strict_header_pointer"))?;
+            let Some((sha, variant_id)) = pointer else {
+                let any: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM photo_edit WHERE source_path = ?1",
+                        params![path],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| ArchiveError::Write("strict_header_probe"))?;
+                out.push(if any == 0 {
+                    StrictHeader::NoRecord
+                } else {
+                    StrictHeader::Unavailable("archive.pointer_missing")
+                });
+                continue;
+            };
+            if sha != binding.sha256 {
+                out.push(StrictHeader::Unavailable("source.changed"));
+                continue;
+            }
+            if variant_id.is_empty() {
+                out.push(StrictHeader::Unavailable("archive.variant_missing"));
+                continue;
+            }
+            let mut statement = tx
+                .prepare(
+                    "SELECT revision, variant_id, variant_name, revision_token
+                       FROM photo_edit
+                      WHERE source_path = ?1 AND source_sha256 = ?2 AND variant_id = ?3",
+                )
+                .map_err(|_| ArchiveError::Write("strict_header_prepare"))?;
+            let found = statement
+                .query_map(params![path, &binding.sha256, &variant_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|_| ArchiveError::Write("strict_header_query"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ArchiveError::Write("strict_header_row"))?;
+            drop(statement);
+            let [row] = found.as_slice() else {
+                out.push(StrictHeader::Unavailable(if found.is_empty() {
+                    "archive.row_missing"
+                } else {
+                    "archive.ambiguous"
+                }));
+                continue;
+            };
+            let (Ok(revision), false) = (u64::try_from(row.0), row.3.is_empty()) else {
+                out.push(StrictHeader::Unavailable("archive.token_missing"));
+                continue;
+            };
+            out.push(StrictHeader::Confirmed {
+                variant_id: row.1.clone(),
+                variant_name: row.2.clone(),
+                revision,
+                revision_token: row.3.clone(),
+            });
+        }
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("strict_header_end"))?;
+        Ok(out)
+    }
+
+    /// FIX05 D3 · 提交事务的严格冻结行。
+    ///
+    /// 按「规范路径＋内容摘要＋当前指针方案＋确切 token」唯一命中，先取元数据与正文长度
+    /// 累计上限，再在同一只读视图里复制正文并解释。任一步含糊都不回退到别的摘要、别的
+    /// 方案或最大修订。
+    ///
+    /// # Errors
+    ///
+    /// SQL 执行失败（连接锁不可用／表不可读）。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "同一只读事务内完成严格投影、预算与解释"
+    )]
+    pub fn strict_frozen_rows(
+        &self,
+        requests: &[StrictRequest],
+        max_document_bytes: usize,
+    ) -> Result<Vec<StrictFrozenRow>, ArchiveError> {
+        let conn = self.connection()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|_| ArchiveError::Write("strict_frozen_begin"))?;
+        let mut out = Vec::with_capacity(requests.len());
+        let mut budget = 0usize;
+        for req in requests {
+            let path = req.binding.path_bytes();
+            let pointer: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT source_sha256, current_variant_id FROM photo_source WHERE source_path = ?1",
+                    params![path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| ArchiveError::Write("strict_frozen_pointer"))?;
+            let Some((sha, current_variant)) = pointer else {
+                let any: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM photo_edit WHERE source_path = ?1",
+                        params![path],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| ArchiveError::Write("strict_frozen_probe"))?;
+                out.push(if any == 0 {
+                    StrictFrozenRow::NoRecord
+                } else {
+                    StrictFrozenRow::Unavailable("archive.pointer_missing")
+                });
+                continue;
+            };
+            if sha != req.binding.sha256 {
+                out.push(StrictFrozenRow::Unavailable("source.changed"));
+                continue;
+            }
+            if current_variant != req.variant_id || req.revision_token.is_empty() {
+                out.push(StrictFrozenRow::Unavailable("variant.stale"));
+                continue;
+            }
+            let mut statement = tx
+                .prepare(
+                    "SELECT photo_id, revision, document_schema, image_versions, variant_id,
+                            variant_name, revision_token, length(document)
+                       FROM photo_edit
+                      WHERE source_path = ?1 AND source_sha256 = ?2 AND variant_id = ?3
+                        AND revision_token = ?4",
+                )
+                .map_err(|_| ArchiveError::Write("strict_frozen_prepare"))?;
+            let mut found = statement
+                .query_map(
+                    params![
+                        path,
+                        &req.binding.sha256,
+                        &req.variant_id,
+                        &req.revision_token
+                    ],
+                    |row| {
+                        Ok((
+                            FrozenRow {
+                                photo_id: row.get(0)?,
+                                revision: row.get(1)?,
+                                document_schema: row.get(2)?,
+                                image_versions: row.get(3)?,
+                                document: String::new(),
+                                variant_id: row.get(4)?,
+                                variant_name: row.get(5)?,
+                                revision_token: row.get(6)?,
+                            },
+                            usize::try_from(row.get::<_, i64>(7)?.max(0)).unwrap_or(usize::MAX),
+                        ))
+                    },
+                )
+                .map_err(|_| ArchiveError::Write("strict_frozen_query"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ArchiveError::Write("strict_frozen_row"))?;
+            drop(statement);
+            if found.len() != 1 {
+                out.push(StrictFrozenRow::Unavailable(if found.is_empty() {
+                    "archive.row_missing"
+                } else {
+                    "archive.ambiguous"
+                }));
+                continue;
+            }
+            let (mut row, len) = found.remove(0);
+            let next = budget.saturating_add(len);
+            if next > max_document_bytes {
+                out.push(StrictFrozenRow::Unavailable("archive.budget"));
+                continue;
+            }
+            budget = next;
+            let document: String = tx
+                .query_row(
+                    "SELECT document FROM photo_edit WHERE photo_id = ?1",
+                    params![row.photo_id],
+                    |get| get.get(0),
+                )
+                .map_err(|_| ArchiveError::Write("strict_frozen_document"))?;
+            row.document = document;
+            let reject = |reason: IncompatibleReason| Lookup::Incompatible(reason);
+            let lookup = interpret_record_variant(
+                row.photo_id,
+                row.revision,
+                row.document_schema,
+                &row.image_versions,
+                &row.document,
+                &row.variant_id,
+                &row.variant_name,
+                &row.revision_token,
+                req.kind,
+                req.extent,
+                &reject,
+            );
+            out.push(match lookup {
+                Lookup::Matched(record) => StrictFrozenRow::Matched(record),
+                Lookup::Clean => StrictFrozenRow::NoRecord,
+                Lookup::SourceChanged { .. } => StrictFrozenRow::Unavailable("source.changed"),
+                Lookup::Incompatible(reason) => StrictFrozenRow::Unavailable(reason.stable_code()),
+            });
+        }
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("strict_frozen_end"))?;
+        Ok(out)
     }
 
     /// 保存一个修订：**修订严格较新才更新**，命中零行不算成功。

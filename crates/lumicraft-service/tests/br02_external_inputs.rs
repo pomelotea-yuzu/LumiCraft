@@ -19,6 +19,7 @@ use lumicraft_core::{RenderTarget, SampleTable};
 use lumicraft_service::batch_export::{
     BatchExportRequest, BatchItemState, BatchStart, ExportScope, OutputSize,
 };
+use lumicraft_service::export_manifest::ExportManifestRequest;
 use lumicraft_service::{
     EditorService, OutputFormat, ParamValue, PreviewDecision, PreviewTask, ServiceError,
     ViewportSignature,
@@ -269,21 +270,46 @@ fn preview_binds_canonical_content_and_rejects_stale_or_wrong_inputs() {
     assert_eq!(task8.snapshot.imaging_id(), original_id);
 }
 
+static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn export_request(service: &EditorService, dir: &Path, scope: ExportScope) -> BatchExportRequest {
     let ws = service.workspace_snapshot().unwrap();
+    // FIX05：所选／整组必须展示同一份清单；当前范围沿用原请求。
+    let manifest_id = if matches!(scope, ExportScope::Current) {
+        None
+    } else {
+        let ids: Vec<String> = match &scope {
+            ExportScope::All => ws.entries.iter().map(|e| e.photo_id.clone()).collect(),
+            ExportScope::Selected { selected_ids } => selected_ids.clone(),
+            ExportScope::Current => Vec::new(),
+        };
+        let manifest = service
+            .prepare_export_manifest(&ExportManifestRequest {
+                workspace_id: ws.id.clone(),
+                current_photo_id: ws.current.clone().unwrap(),
+                activation_id: service.activation_id(),
+                scope: scope.clone(),
+                intent: MANIFEST_SEQ.fetch_add(1, Ordering::SeqCst),
+            })
+            .unwrap();
+        assert_eq!(manifest.photo_ids(), ids);
+        Some(manifest.manifest_id)
+    };
+    let variant = service.variant_info();
     BatchExportRequest {
         workspace_id: ws.id,
         current_photo_id: ws.current.clone().unwrap(),
         activation_id: service.activation_id(),
         base_revision: service.revision().unwrap_or(0),
-        variant_id: None,
-        base_revision_token: None,
+        variant_id: variant.as_ref().map(|v| v.variant_id.clone()),
+        base_revision_token: variant.as_ref().map(|v| v.revision_token.clone()),
         target_variants: Vec::new(),
         scope,
         format: OutputFormat::Png,
         size: OutputSize::Original,
         target_dir: dir.to_path_buf(),
         target_file: None,
+        manifest_id,
     }
 }
 

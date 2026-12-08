@@ -17,6 +17,8 @@ pub enum ExportProbePoint {
     FrozenAfterSuccess,
     /// 批项已登记可重试失败、尚未取 `retry` 之前。
     RetryBeforeTake,
+    /// FIX05：严格读快照已建立、尚未原子安装批位之前。
+    ManifestFrozenBeforeInstall,
 }
 
 #[derive(Debug, Default)]

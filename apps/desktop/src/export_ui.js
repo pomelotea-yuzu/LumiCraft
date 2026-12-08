@@ -21,6 +21,7 @@ export function openExportContext(state) {
     workspaceId: state.workspaceState?.workspaceId ?? state.workspaceExportId ?? null,
     currentId: state.workspaceState?.currentId ?? state.currentPhotoId ?? null,
     selected: [...(state.workspaceState?.selected ?? [])],
+    sourceDir: state.sourceDir ?? null,
     baseRevision: state.revision ?? 0,
     variant: state.variant ?? null,
     entries,
@@ -92,7 +93,64 @@ export function buildExportRequest(captured, scope, format, size, directory) {
   return req;
 }
 
-/** 结果区的稳定摘要：状态计数、失败原因与重试按钮的可见性。 */
+/** FIX05：准备请求只带定位与意图；身份由服务从权威状态取。 */
+export function buildManifestRequest(captured, scope, intent) {
+  if (scope === "current") return null;
+  return {
+    workspaceId: captured.workspaceId,
+    currentPhotoId: captured.currentId,
+    activationId: Number(captured.session),
+    scope: scope === "selected"
+      ? { scope: "selected", selected_ids: scopeIds(captured, "selected") }
+      : { scope: "all" },
+    intent,
+  };
+}
+
+/** 清单必须与当前面板的上下文和展示顺序一致，过期不得提交。 */
+export function manifestStale(manifest, captured, scope) {
+  if (!manifest) return true;
+  if (
+    manifest.workspaceId !== captured.workspaceId ||
+    manifest.currentPhotoId !== captured.currentId ||
+    manifest.activationId !== Number(captured.session) ||
+    manifest.baseRevision !== captured.baseRevision ||
+    (manifest.variantId ?? null) !== (captured.variant?.variantId ?? null) ||
+    (manifest.revisionToken ?? null) !== (captured.variant?.revisionToken ?? null)
+  ) return true;
+  const expected = scope === "all" ? scopeIds(captured, "all") : scopeIds(captured, "selected");
+  const actual = (manifest.rows ?? []).map((row) => row.photoId);
+  return expected.length !== actual.length || expected.some((id, i) => id !== actual[i]);
+}
+
+/** 正式接纳只补目录；其余字段全部来自已展示的清单。 */
+export function buildManifestExportRequest(manifest, format, size, directory) {
+  const rows = manifest?.rows ?? [];
+  const selectedIds = rows.map((row) => row.photoId);
+  const scope = manifest.scope.scope === "selected"
+    ? { scope: "selected", selected_ids: selectedIds }
+    : { scope: manifest.scope.scope };
+  return {
+    workspaceId: manifest.workspaceId,
+    currentPhotoId: manifest.currentPhotoId,
+    activationId: manifest.activationId,
+    baseRevision: manifest.baseRevision,
+    variantId: manifest.variantId ?? null,
+    baseRevisionToken: manifest.revisionToken ?? null,
+    manifestId: manifest.manifestId,
+    targetVariants: rows.map((row) => ({
+      photoId: row.photoId,
+      variantId: row.variantId ?? null,
+      revisionToken: row.revisionToken ?? null,
+    })),
+    format,
+    size,
+    targetDir: directory,
+    scope,
+  };
+}
+
+/** 结果的稳定摘要：状态计数、失败原因与重试按钮的可见性。 */
 export function summarizeBatch(batch) {
   if (!batch) return { total: 0, published: 0, failed: 0, running: 0, done: false, reasons: [] };
   const counts = { total: 0, published: 0, failed: 0, running: 0, done: Boolean(batch.done), reasons: [] };

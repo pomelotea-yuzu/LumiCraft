@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{DynamicImage, ImageFormat};
 use lumicraft_service::batch_export::{BatchExportRequest, ExportScope, OutputSize};
+use lumicraft_service::export_manifest::ExportManifestRequest;
 use lumicraft_service::{EditorService, OutputFormat, ServiceError};
 
 #[path = "support/ramp.rs"]
@@ -46,6 +47,8 @@ fn group_service(dir: &PathBuf, names: &[&str]) -> EditorService {
     service
 }
 
+static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn request(
     service: &EditorService,
     scope: ExportScope,
@@ -53,19 +56,36 @@ fn request(
     size: OutputSize,
 ) -> BatchExportRequest {
     let ws = service.workspace_snapshot().unwrap();
+    // FIX05：所选／整组必须先有面板展示过的清单；空范围保留原结构错误。
+    let manifest_id = if matches!(scope, ExportScope::Current) {
+        None
+    } else {
+        service
+            .prepare_export_manifest(&ExportManifestRequest {
+                workspace_id: ws.id.clone(),
+                current_photo_id: ws.current.clone().unwrap(),
+                activation_id: service.activation_id(),
+                scope: scope.clone(),
+                intent: MANIFEST_SEQ.fetch_add(1, Ordering::SeqCst),
+            })
+            .ok()
+            .map(|manifest| manifest.manifest_id)
+    };
+    let variant = service.variant_info();
     BatchExportRequest {
         workspace_id: ws.id,
         current_photo_id: ws.current.clone().unwrap(),
         activation_id: service.activation_id(),
         base_revision: service.revision().unwrap_or(0),
-        variant_id: None,
-        base_revision_token: None,
+        variant_id: variant.as_ref().map(|v| v.variant_id.clone()),
+        base_revision_token: variant.as_ref().map(|v| v.revision_token.clone()),
         target_variants: Vec::new(),
         scope,
         format: OutputFormat::Png,
         size,
         target_dir: target_dir.to_path_buf(),
         target_file: None,
+        manifest_id,
     }
 }
 

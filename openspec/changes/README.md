@@ -4,13 +4,13 @@
 
 ## 活动提案
 
-- [FIX05 · 修复所选／整组出片的逐图确认](2026-12-08-fix-batch-export-confirmation/proposal.md)（[双审与复核](2026-12-08-fix-batch-export-confirmation/review.md)通过提案，[修订已记录](2026-12-08-fix-batch-export-confirmation/review-response.md)）：承接 Q-008，正式批导按同一确认清单及冻结视图逐图核对；C30 正式批项接入前置。8 项任务、3 项验收均待执行。
-
 - [C30 · 共享成像配方与两层计划](2026-12-08-share-image-recipe-and-execution-plans/proposal.md)（[首轮审阅](2026-12-08-share-image-recipe-and-execution-plans/review.md)完成，[修订及定向复核](2026-12-08-share-image-recipe-and-execution-plans/review-response.md)完成）：承接 C26 方案快照，分开正式成像配方与目标执行计划，批项接入等待 FIX05 验收；13 项任务、4 项验收均待执行。
 
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 ## 已归档与替代记录
+
+- [fix-batch-export-confirmation](archive/2026-12-08-fix-batch-export-confirmation/HANDOFF.md)（已归档，2026-12-08）：FIX05 修复所选／整组出片的逐图确认。旧端 `eddab65` 定向复现确认 A 后切 B 会按 B 出片；修后独立清单、严格冻结与原子接纳生效，提交前错配逐项拒绝、冻结后修改不改原票。5 条服务定向测试、JS 15/15、真 GUI 16/16、门禁全绿。增量规范并入 [export-workflow](../specs/export-workflow/spec.md)。
 
 - [deliver-photo-edit-variants](archive/2026-12-08-deliver-photo-edit-variants/HANDOFF.md)（已归档，2026-12-08）：C26 每图多方案与同图比较。v3 存档备份迁移、方案独立编辑／重开、确认清单同步与出片、并排 100% 与续修全部交付；T01 旧构建 16/16、T15 正式 Release 真 GUI 33/33，跨构建旧效果同目标 RGB 最大差 0，门禁全绿。增量规范并入 [photo-edit-variants](../specs/photo-edit-variants/spec.md) 与 [export-workflow](../specs/export-workflow/spec.md)。
 - [expand-macos-input-compatibility](archive/2026-12-07-expand-macos-input-compatibility/HANDOFF.md)（已归档，2026-12-07）：C25 扩展读片兼容。静态 HEIC 与星空堆栈 TIFF 从内容分流到正式工作图、三个原生入口和全尺寸成片闭环；一张既有 NEF 只做回归。T01–T10 全部完成，真 GUI 38/38，门禁全绿；单图导出 0 张缺陷在本次修复。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)，并顺带修正 BR01 标题层级。

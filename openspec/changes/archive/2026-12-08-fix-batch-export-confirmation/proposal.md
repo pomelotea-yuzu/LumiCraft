@@ -1,6 +1,6 @@
 # FIX05 · 修复所选／整组出片的逐图确认
 
-**状态：[首轮双审](review.md)后已[修订](review-response.md)，独立复核已放行提案；待实施授权。** 关联 [Q-008](../../../docs/engineering/quality-backlog.md#当前待办)；源码已核对，尚未做动态复现。
+**状态：已实施并归档，见 [HANDOFF](HANDOFF.md)。** 关联 [Q-008](../../../docs/engineering/quality-backlog.md#当前待办)；源码已核对，尚未做动态复现。
 
 ## 问题
 

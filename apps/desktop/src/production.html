@@ -455,9 +455,16 @@
     }
     #export-dialog[hidden] { display: none; }
     .dlg-card {
-      width: 320px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+      width: 320px; max-height: 82vh; background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
       padding: 18px; display: flex; flex-direction: column; gap: 14px; box-shadow: var(--shadow-lg);
     }
+    /* FIX05：逐图确认清单独立限高，长表首尾可达且不挤掉确认／取消 */
+    #export-manifest {
+      max-height: 168px; overflow-y: auto; padding: 6px 8px; border: 1px solid var(--line);
+      border-radius: 6px; background: var(--raised); font: 11px/1.55 ui-monospace, monospace;
+      white-space: pre-wrap; flex: 0 1 auto; min-height: 0;
+    }
+    #export-manifest[hidden] { display: none; }
     .dlg-title { margin: 0; font-size: 13px; font-weight: 600; }
     .dlg-formats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     .fmt {
@@ -821,6 +828,7 @@
         <label class="fmt"><span><input type="radio" name="export-size" value="fit2048" /> 长边 2048</span><em>等比</em></label>
       </div>
       <p class="dlg-note" id="export-note"></p>
+      <div id="export-manifest" hidden aria-label="逐图确认清单"></div>
       <div class="dlg-actions">
         <button id="export-cancel">取消</button>
         <button id="export-start">选择文件夹并导出</button>
