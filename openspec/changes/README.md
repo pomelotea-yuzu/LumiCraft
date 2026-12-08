@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-暂无活动提案。C25 已完成并归档；后续实施按 [V2 Change 清单](../../docs/engineering/2026-12-06-macos-v2-change-plan.md)另行授权。
+- [C26 · 每图多方案与同图比较](2026-12-08-deliver-photo-edit-variants/proposal.md)（[双审放行](2026-12-08-deliver-photo-edit-variants/review.md)）：3 项 P1、9 项 P2 在提案层全部关闭；16 项任务及 4 个验收场景均未开始，待实施授权。
 
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
