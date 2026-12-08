@@ -4,6 +4,10 @@
 
 ## 活动提案
 
+- [FIX05 · 修复所选／整组出片的逐图确认](2026-12-08-fix-batch-export-confirmation/proposal.md)（[双审与复核](2026-12-08-fix-batch-export-confirmation/review.md)通过提案，[修订已记录](2026-12-08-fix-batch-export-confirmation/review-response.md)）：承接 Q-008，正式批导按同一确认清单及冻结视图逐图核对；C30 正式批项接入前置。8 项任务、3 项验收均待执行。
+
+- [C30 · 共享成像配方与两层计划](2026-12-08-share-image-recipe-and-execution-plans/proposal.md)（[首轮审阅](2026-12-08-share-image-recipe-and-execution-plans/review.md)完成，[修订及定向复核](2026-12-08-share-image-recipe-and-execution-plans/review-response.md)完成）：承接 C26 方案快照，分开正式成像配方与目标执行计划，批项接入等待 FIX05 验收；13 项任务、4 项验收均待执行。
+
 - [FIX02 · 修复大图局部编辑预览卡顿](archive/2026-12-05-fix-local-preview-lag/proposal.md)（已归档）：承接 Q-001；覆盖反馈 228/286 ms → 1/1 ms，确认 ≤266 ms，两工具像素变化与真机导出重叠均通过。
 
 ## 已归档与替代记录
