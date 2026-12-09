@@ -7,6 +7,7 @@
 | 提交 | 内容 |
 | --- | --- |
 | 本轮 | T15 判据对照与 T10 边界决策：C31-01～04 逐项证据表（见 `implementation/20`）；明确 T10 不出片接块缓存的理由（分带流式会物化整图、Fit 面积平均不能拼块），块复用收益集中在交互预览，出片块复用留独立 Change。 |
+| 本轮 | T12 真 RAW LUT 用量轨迹已本机实跑：`c13_lut_usage_trace --ignored` 2/2 通过，真 NEF 上强度手势 develop_key 不变、misses_delta=0、LUT 驻留、重开恢复；证据 `artifacts/c31-verification/t12/raw_lut_trace.json`（本机不入库）。此前"真 RAW 需真机/私有样片"的判断有误——测试用合成 2×2 cube 与本机已有 NEF，无需 GUI。 |
 | 本轮 | T11/T12/T13 覆盖核查（T15 取证）：逐项定位现有证据（LUT/人物/外部 External 计费、分析键/换绑、RAW 显影键、成片读回、驱逐仍持有、帧回执、冻结取消回收、T01 大图对照），区分已覆盖与需真机。见 `implementation/19`。 |
 | 本轮 | T10/C31-R06 冻结票换源反例：新增 `frozen_execution_reverifies_source_even_with_warm_tiles`，证明暖块/暖工作图存在时冻结执行仍从句柄重验、换源被拒、不发布、票身份不变。见 `implementation/18`。 |
 | 本轮 | T01 基线：新增 `core/examples/c31_t01_baseline.rs`，在两条正式路径实际分配点用 footprint×16B 解析计算中间缓冲；证据 `artifacts/c31-verification/t01/baseline.json`。5600×3728/12° 写入 11.06GB→268MB（-97.58%）、峰值 120MB→1.5MB（-98.75%）。见 `implementation/17`。 |
