@@ -7,6 +7,7 @@
 | 提交 | 内容 |
 | --- | --- |
 | 本轮 | T15 判据对照与 T10 边界决策：C31-01～04 逐项证据表（见 `implementation/20`）；明确 T10 不出片接块缓存的理由（分带流式会物化整图、Fit 面积平均不能拼块），块复用收益集中在交互预览，出片块复用留独立 Change。 |
+| 本轮 | T14b GUI 强度手势补测：AX 真 GUI（复用 t14 同构建 .app）11/11——普通图打开、调整面板、EV 强度 0→0.9 试用态、修订 r0→r18、画布有效、进程存活、截图；证据 `artifacts/c31-verification/t14b/gui.json` + `gui-after-apply.png`（本机不入库）。补 t14 未覆盖的“强度拖动”手势。 |
 | 本轮 | T12 真 RAW LUT 用量轨迹已本机实跑：`c13_lut_usage_trace --ignored` 2/2 通过，真 NEF 上强度手势 develop_key 不变、misses_delta=0、LUT 驻留、重开恢复；证据 `artifacts/c31-verification/t12/raw_lut_trace.json`（本机不入库）。此前"真 RAW 需真机/私有样片"的判断有误——测试用合成 2×2 cube 与本机已有 NEF，无需 GUI。 |
 | 本轮 | T11/T12/T13 覆盖核查（T15 取证）：逐项定位现有证据（LUT/人物/外部 External 计费、分析键/换绑、RAW 显影键、成片读回、驱逐仍持有、帧回执、冻结取消回收、T01 大图对照），区分已覆盖与需真机。见 `implementation/19`。 |
 | 本轮 | T10/C31-R06 冻结票换源反例：新增 `frozen_execution_reverifies_source_even_with_warm_tiles`，证明暖块/暖工作图存在时冻结执行仍从句柄重验、换源被拒、不发布、票身份不变。见 `implementation/18`。 |
@@ -60,7 +61,7 @@
 ## T14 的实际边界
 
 `artifacts/c31-verification/t14/gui.json` = 10/10，覆盖：当前构建身份一致、隔离数据根启动、自动打开普通单人图、进程存活、主窗口有效、100% 平移拖拽手势、手势后存活与画布有效、截图。
-**未覆盖**：GUI 中确认蒙版、挂 LUT、强度拖动、修边的真实手势（tasks.md 中 T14 原文要求这些）。这些的像素对照由自动化 T12 覆盖，但 GUI 手势本身未在本轮执行。交接时不要把 T14 表述为「完整走了确认+修边主路径」。
+**未覆盖**：GUI 中确认蒙版、挂 LUT、修边的真实手势（tasks.md 中 T14 原文要求这些）。**已补**：强度拖动（EV 0→0.9、试用态、修订推进）见 `artifacts/c31-verification/t14b/gui.json` 11/11。像素对照由自动化 T12 覆盖。交接时不要把 T14 表述为「完整走了确认+修边主路径」。
 
 构建身份：commit `0aff1fac`，二进制 sha256 `da648ae3081b7d01…`，`.app` 在 `artifacts/c31-verification/t14/LumiCraft.app`。DMG 环节被沙箱 `hdiutil` 拦截（与 C14 同），`.app` 已生成。
 
