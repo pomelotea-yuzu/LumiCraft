@@ -95,7 +95,7 @@ pub use archive::{
 };
 use block_cache::BlockCacheStats;
 pub use block_cache::BlockCacheStats as TileCacheStats;
-pub use budget::BudgetSnapshot as ResourceSnapshot;
+pub use budget::{BudgetSnapshot as ResourceSnapshot, LeaseSource};
 pub use cache::CacheStats as WorkCacheStats;
 pub use compare_flow::{CompareOpen, CompareViewInfo};
 pub use composition::{CompositionWire, CropWire, FramingWire, SizeWire};
@@ -468,6 +468,28 @@ impl EditorService {
         timeout: std::time::Duration,
     ) -> Result<TaskPermit, ServiceError> {
         self.scheduler.admit(class, key, demand, priority, timeout)
+    }
+
+    /// C32 · 一次显影工作图的冷路径峰值：工作图 +（普通图的）原生样本。
+    /// 与 `working_for_with` 的实际分配口径一致，用于准入预留，不高估也不漏项。
+    ///
+    /// # Errors
+    ///
+    /// 尺寸非法或算术溢出。
+    pub fn work_peak_bytes(&self, source: &SourceRef) -> Result<u64, ServiceError> {
+        let needed =
+            ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
+        let samples = if source.source_kind() == lumicraft_core::SourceKind::Ordinary {
+            u64::from(source.effective_size.0)
+                .checked_mul(u64::from(source.effective_size.1))
+                .and_then(|p| p.checked_mul(8))
+                .ok_or(ServiceError::Budget("work_overflow"))?
+        } else {
+            0
+        };
+        needed
+            .checked_add(samples)
+            .ok_or(ServiceError::Budget("work_overflow"))
     }
 
     #[must_use]
@@ -1611,6 +1633,38 @@ impl EditorService {
         local_lut: Option<&lumicraft_core::VerifiedLut>,
         person: Option<&lumicraft_core::PersonMaskBinding>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
+        self.render_with(
+            source,
+            bytes,
+            snapshot,
+            target,
+            expected_plan,
+            inputs,
+            cancel,
+            analysis,
+            local_lut,
+            person,
+            &mut None,
+        )
+    }
+
+    /// C32：与 [`Self::render`] 相同，额外接受已获准任务的租约来源，让工作图分配
+    /// 从准入预留拆借而非重复申请。既有调用点走 [`Self::render`] 传 `None`。
+    #[allow(clippy::too_many_arguments)]
+    fn render_with(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        expected_plan: &str,
+        inputs: &[Arc<BoundInput>],
+        cancel: Option<&dyn Fn() -> bool>,
+        analysis: Option<&lumicraft_core::AnalysisBinding>,
+        local_lut: Option<&lumicraft_core::VerifiedLut>,
+        person: Option<&lumicraft_core::PersonMaskBinding>,
+        lease: &mut Option<&mut LeaseSource<'_>>,
+    ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
         let plan = match (analysis, person) {
             (Some(binding), _) => RenderPlan::compile_with_analysis_and_local_lut(
                 snapshot,
@@ -1634,7 +1688,7 @@ impl EditorService {
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
         }
-        let working = self.working_for(source, bytes, &plan)?;
+        let working = self.working_for_with(source, bytes, &plan, lease)?;
         let ctx = TraceContext::source(session_label(source));
         let _span = self.trace.timed("execute", ctx);
         // 有活跃 C08 算子时，执行缓冲在分配前申请 Work 租约（设计 D3）。
@@ -1854,6 +1908,18 @@ impl EditorService {
         bytes: &VerifiedBytes,
         plan: &RenderPlan,
     ) -> Result<Arc<CachedImage>, ServiceError> {
+        self.working_for_with(source, bytes, plan, &mut None)
+    }
+
+    /// C32：与 [`Self::working_for`] 相同，但工作图租约可从已获准任务的预留拆借，
+    /// 避免正式入口的准入预留与实际分配双重计费。既有调用点传 `None` 时行为不变。
+    fn working_for_with(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &RenderPlan,
+        lease: &mut Option<&mut LeaseSource<'_>>,
+    ) -> Result<Arc<CachedImage>, ServiceError> {
         // 缓存的是**显影工作图**，按键只含实际影响它的上游项：改裁剪或改局部渐变
         // 都不该重跑 RAW 显影，而带局部效果的像素也绝不能被这个缓存复用出去。
         // 键与实际显影参数都从同一份编译配置取，避免诊断再解释一次快照。
@@ -1886,11 +1952,13 @@ impl EditorService {
         // C31/T07：预算不够时在分配之前就失败。工作图的租约从解码前一直持有，
         // 解码成功后把**同一租约**移交缓存条目（消除"预检 drop 后裸分配、到
         // insert 才补账"的窗口）。原生样本租约独立，转换结束即退。
+        // C32：正式入口的预留已覆盖 samples + work 的峰值，这里从同一预留拆借；
+        // 既有路径（lease=None）仍直接从账本申请，行为不变。
         let decode_samples = match samples {
-            Some(bytes) => Some(self.budget.try_acquire(BudgetKind::Work, bytes)?),
+            Some(bytes) => Some(acquire_work(&self.budget, lease.as_deref_mut(), bytes)?),
             None => None,
         };
-        let work_lease = self.budget.try_acquire(BudgetKind::Work, needed)?;
+        let work_lease = acquire_work(&self.budget, lease.as_deref_mut(), needed)?;
         // 上游 EV 与 RAW 两轴都从计划一次性取出：缓存键与显影参数同源。
         let upstream = plan.develop_inputs();
         let exposure = exposure_plan(source, upstream.exposure_ev)?;
@@ -2382,6 +2450,19 @@ fn session_label(source: &SourceRef) -> String {
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ServiceError> {
     mutex.lock().map_err(|_| ServiceError::Fault("state_lock"))
+}
+
+/// C32：从租约来源取一份 Work 租约。有任务预留时从预留拆借（不重复计费），
+/// 否则直接从账本申请。让正式入口与既有路径共用同一段分配逻辑。
+fn acquire_work(
+    budget: &ResourceBudget,
+    lease: Option<&mut LeaseSource<'_>>,
+    bytes: u64,
+) -> Result<BudgetLease, ServiceError> {
+    match lease {
+        Some(source) => source.acquire(BudgetKind::Work, bytes),
+        None => budget.try_acquire(BudgetKind::Work, bytes),
+    }
 }
 
 /// 两个路径是否指向同一个文件。先比规范路径（挡符号链接别名），

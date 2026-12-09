@@ -408,6 +408,18 @@ impl Permit {
             .ok_or(ServiceError::Fault("task.reservation"))?
             .take(kind, bytes)
     }
+
+    /// 供执行内部所有分配点共用的租约来源：从本任务的预留拆借，不重复计费。
+    ///
+    /// # Errors
+    ///
+    /// 任务没有可用预留。
+    pub fn lease_source(&mut self) -> Result<crate::budget::LeaseSource<'_>, ServiceError> {
+        self.reservation
+            .as_mut()
+            .map(crate::budget::LeaseSource::Reservation)
+            .ok_or(ServiceError::Fault("task.reservation"))
+    }
 }
 
 impl Drop for Permit {

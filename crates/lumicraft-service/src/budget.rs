@@ -725,6 +725,32 @@ impl Drop for Reservation {
     }
 }
 
+/// 租约来源：默认从账本直接取（既有路径/测试不变），或从一个阶段预留拆借（C32 正式入口）。
+///
+/// 正式入口先用 [`ResourceBudget::reserve`] 原子预留峰值，把返回的 [`Reservation`] 放进
+/// [`Permit`](crate::scheduler::Permit)，内部分配点经这里 `take`，账本总量不变、不重复计费。
+#[derive(Debug)]
+pub enum LeaseSource<'a> {
+    /// 直接从账本申请（既有行为）。
+    Budget(&'a ResourceBudget),
+    /// 从已获准任务的预留中拆借。
+    Reservation(&'a mut Reservation),
+}
+
+impl LeaseSource<'_> {
+    /// 取一份租约：`Budget` 走原子申请，`Reservation` 走预留拆借（不重复计费）。
+    ///
+    /// # Errors
+    ///
+    /// 预算拒绝/超限，或预留不足/分项不符。
+    pub fn acquire(&mut self, kind: BudgetKind, bytes: u64) -> Result<BudgetLease, ServiceError> {
+        match self {
+            Self::Budget(budget) => budget.try_acquire(kind, bytes),
+            Self::Reservation(reservation) => reservation.take(kind, bytes),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

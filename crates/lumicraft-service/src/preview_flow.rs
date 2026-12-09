@@ -3,8 +3,10 @@ use super::{
     Arc, BoundInput, BudgetKind, CompositionWire, EditorService, Extent, FaultPoint, FrameGeometry,
     FrameMeta, FramePacket, ImagingSnapshot, Observation, PreviewCompletion, PreviewDecision,
     PreviewFrame, PreviewIdentity, PreviewTask, PublishedView, RenderPlan, RenderTarget,
-    ServiceError, ViewportSignature, lock, observed_document, preview, to_srgb8,
+    ServiceError, TaskClass, TaskPriority, ViewportSignature, lock, observed_document, preview,
+    to_srgb8,
 };
+use std::time::Duration;
 
 impl EditorService {
     /// 发布新视图：核对会话、几何与单调意图号，**只在这里推进视图代次**。
@@ -358,6 +360,16 @@ impl EditorService {
         };
         self.faults.pause(FaultPoint::BeforeExecute);
         let bytes = session.verified()?;
+        // C32：交互类工作位准入。demand 不预留字节——工作图的分配前计费与最后持有
+        // 退租由 C31 既有路径负责（C08 峰值判据以此为准），准入只协调工作位与排队，
+        // 避免与既有租约双重计费或抬高峰值。permit 离开作用域即归还工作位。
+        let _permit = self.admit_task(
+            TaskClass::Interactive,
+            format!("canvas:{}", task.identity.source_id),
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(2),
+        )?;
         // 被新请求取代时不再白算：块之间与修补候选之间都可中止。
         let superseded = || lock(&self.preview).is_ok_and(|gate| gate.is_superseded(task));
         let delivered = self.render(
