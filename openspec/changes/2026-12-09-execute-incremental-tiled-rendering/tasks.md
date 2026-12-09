@@ -4,6 +4,7 @@
 
 ## 实施进度（2026-12-09）
 
+- **第二十一段 · T16 前置规范层级整理**：主规范 `macos-image-pipeline/spec.md` 将 C25/BR01/C30 分组标题改为非 Requirement 说明文字，移除 C30 遗留 `## ADDED Requirements` 与重复一级标题；校验后唯一 `## Requirements`、17 Requirement/37 Scenario 全保留、正文不变。未合并 C31 增量、未归档（真机项待完成）。
 - **第二十段 · C31-01～04 判据对照与 T10 边界决策（T15）**：见 `implementation/20`，逐项列出四条判据的证据与状态；明确 T10 不接出片块缓存的理由（分带会物化整图、Fit 面积平均不能拼块），块复用收益集中在交互预览，出片块复用留独立 Change。
 - **第十九段 · T11/T12/T13 覆盖核查**：按 T15 逐项定位现有证据并区分已覆盖/需真机——LUT 导入/prepare/rebind、人物代理、外部输入三笔 External 计费；分析结果身份、换绑失效、RAW 显影键、成片独立读回；驱逐仍持有、帧回执迟到/未应答、冻结取消账本回收、T01 大图对照。多数判据已有等价证据，不重复补测；真 RAW 轨迹与帧进程级隔离标注待真机。见 `implementation/19`。
 - **第十八段 · 冻结票换源反例（T10/C31-R06）**：新增 `frozen_execution_reverifies_source_even_with_warm_tiles`——冻结票后预热工作图与块缓存（`inserts > 0`），同长度换源执行 `execute_frozen`，断言 `io.identity.source_changed`、无成片、票 `plan_id` 不变。证明暖块/暖工作图命中不绕过票内原片重验。全量门禁 `all gates: ok`。见 `implementation/18`。
