@@ -51,6 +51,7 @@ import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
+import { withFrameAck } from "./frame_ack.js";
 import {
   createWorkspaceState,
   isGroup,
@@ -1293,7 +1294,13 @@ async function requestPreview() {
       generation: report.editGeneration, mode: plan.mode,
     });
     try {
-      const buf = await invoke("prod_preview", { req });
+      // C31/T08：在原始 invoke Promise 上挂收包即确认的 IPC 租约回执。外层
+      // withPreviewTimeout 的 race 超时不终止原始 invoke；晚到的成功仍会 ack 释放。
+      const buf = await withFrameAck(
+        invoke("prod_preview", { req }),
+        (key) => invoke("prod_frame_ack", { key }),
+        `preview:${req.seq}`,
+      );
       if (requestedActivation !== state.activationId) throw new Error("帧属于旧激活");
       const tBytes = performance.now();
       const { meta, imageData } = decodeFrame(buf);
@@ -3422,18 +3429,23 @@ async function refreshCompareFrames() {
     const width = Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1)));
     const height = Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1)));
     try {
-      const bytes = await invoke("prod_variant_compare_frame", {
-        req: {
-          sessionId,
-          side,
-          intent,
-          mode,
-          width,
-          height,
-          x: state.region?.x ?? 0,
-          y: state.region?.y ?? 0,
-        },
-      });
+      // C31/T08：并排帧与画布帧共用收包即确认接缝，按会话/侧别/意图归还 IPC 租约。
+      const bytes = await withFrameAck(
+        invoke("prod_variant_compare_frame", {
+          req: {
+            sessionId,
+            side,
+            intent,
+            mode,
+            width,
+            height,
+            x: state.region?.x ?? 0,
+            y: state.region?.y ?? 0,
+          },
+        }),
+        (key) => invoke("prod_frame_ack", { key }),
+        `compare:${sessionId}:${side}:${intent}`,
+      );
       // IPC 成功后再复核：比较会话未被退出／替换，仍可交付本侧帧。
       if (state.compareSession !== sessionId) continue;
       drawCompareSide(side, canvas, bytes, {

@@ -383,12 +383,16 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         composition,
     };
     let encode_started = Instant::now();
-    let mut packet = state
+    let packet = state
         .service
         .encode_frame(&meta, &pixels.rgba)
         .map_err(|e| state.fail(e))?;
     let encode_us = encode_started.elapsed().as_micros() as u64;
-    let bytes = std::mem::take(&mut packet.bytes);
+    // C31/T08：租约按请求身份登记到待确认表，前端原始 invoke Promise 收全包后
+    // 调用 prod_frame_ack 才归还；命令返回不等于已消费（D3/R02）。帧格式不变。
+    let bytes = state
+        .service
+        .hold_frame(packet, format!("preview:{}", req.seq));
     if let Some(request_us) = request_us {
         let _ = append_line(
             &state.log_dir,

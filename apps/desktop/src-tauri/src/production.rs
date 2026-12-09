@@ -712,5 +712,12 @@ pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Resu
     )
 }
 
+/// C31/T08：前端原始 invoke Promise 收全包后按请求身份归还帧 IPC 租约。
+/// 重复归还返回 false（幂等）；错身份不能释放别人的包。
+#[tauri::command]
+pub fn prod_frame_ack(state: State<'_, ProdState>, key: String) -> bool {
+    state.service.release_frame(&key)
+}
+
 #[cfg(test)]
 mod tests;

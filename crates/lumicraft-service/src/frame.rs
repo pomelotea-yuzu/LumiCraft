@@ -162,7 +162,8 @@ pub fn encode(meta: &FrameMeta, rgba: &[u8]) -> Result<Vec<u8>, ServiceError> {
 pub struct FramePacket {
     pub bytes: Vec<u8>,
     /// 只随包持有，不对外暴露；最后一个持有者释放时归还 `IpcCopy`。
-    _lease: BudgetLease,
+    /// `into_parts` 把它转入待确认表，延续到前端收包 ack（C31/T08）。
+    lease: BudgetLease,
 }
 
 impl FramePacket {
@@ -174,6 +175,16 @@ impl FramePacket {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    /// 拆出字节与其 `IpcCopy` 租约（C31/T08）。
+    ///
+    /// 桌面桥在把字节交给前端**之前**把租约登记到待确认表，拿到 token；前端
+    /// 原始 invoke Promise 收全包后按 token 归还。这样租约活到可观察的消费边界，
+    /// 不把 `Response::new` 或命令返回当作已释放（D3/R02）。帧格式不变。
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<u8>, BudgetLease) {
+        (self.bytes, self.lease)
     }
 }
 
@@ -207,10 +218,7 @@ pub fn encode_leased(
     out.extend_from_slice(&meta_len.to_le_bytes());
     out.extend_from_slice(&meta_bytes);
     out.extend_from_slice(rgba);
-    Ok(FramePacket {
-        bytes: out,
-        _lease: lease,
-    })
+    Ok(FramePacket { bytes: out, lease })
 }
 
 /// 解码并校验一帧。**只做协议校验**，帧是否上画布还要由视图代次与序号判定。

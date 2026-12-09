@@ -1,0 +1,31 @@
+// C31/T08 · 帧 IPC 租约的消费回执接缝（D3/R02）。
+//
+// 后端在把帧字节交给 Tauri 之前按请求身份登记了 IpcCopy 租约；命令返回不等于
+// 前端已消费。这里在**原始 invoke Promise 收全包时**立即发 ack，不等外层超时、
+// 不等解码、不等归属判定或绘制。外层 `Promise.race` 超时后原始响应迟到成功时，
+// 原始 Promise 的 then 仍会执行，所以晚包也会被确认并释放对应租约。
+//
+// 约束：
+// - 只按调用方给出的 key 归还，错身份不释放别人的包；
+// - ack 发送失败不阻断画布主流程，但通过可选的 onError 暴露，便于幂等补发；
+// - 完全不应答（原始 Promise 永不 settle）时不发 ack、不提前释放——该实例由
+//   后端治理隔离，租约在旧进程退出时由系统回收。
+
+/**
+ * 在原始帧 Promise 上挂收包即确认的回执，返回原 Promise（帧格式与交付顺序不变）。
+ *
+ * @param {Promise<unknown>} framePromise 原始 invoke Promise（未被外层 race 包裹）
+ * @param {(key: string) => Promise<unknown>} ackInvoke 发 ack 的 invoke 函数
+ * @param {string} key 请求身份（画布帧 `preview:<seq>`，比较帧 `compare:<sid>:<side>:<intent>`）
+ * @param {(error: unknown) => void} [onError] ack 失败回调，供幂等补发/诊断
+ * @returns {Promise<unknown>} 与入参同一个 Promise
+ */
+export function withFrameAck(framePromise, ackInvoke, key, onError) {
+  // then 的第二个参数也确认：请求被拒、根本没有封包时也要归还可能已登记的租约，
+  // 避免拒绝路径泄漏（后端只有登记成功才会留租约，重复 ack 幂等无害）。
+  framePromise.then(
+    () => ackInvoke(key).catch((error) => onError?.(error)),
+    () => ackInvoke(key).catch((error) => onError?.(error)),
+  );
+  return framePromise;
+}

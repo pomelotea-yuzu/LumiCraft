@@ -239,7 +239,11 @@ impl EditorService {
             .checked_add(u64::try_from(crate::frame::MAX_META_BYTES).unwrap_or(u64::MAX))
             .and_then(|v| v.checked_add(4))
             .ok_or(ServiceError::Fault("frame_size_overflow"))?;
-        let _lease = self.budget.try_acquire(BudgetKind::IpcCopy, packet_bound)?;
+        // C31/T08：租约不再随函数返回而释放，而是按请求身份登记到待确认表，
+        // 前端原始 invoke Promise 收全包后 ack 才归还（D3/R02）。帧格式不变。
+        let lease = self.budget.try_acquire(BudgetKind::IpcCopy, packet_bound)?;
+        let ack_key = format!("compare:{session_id}:{side}:{intent}");
+        self.hold_lease(ack_key, lease);
         let meta = CompareFrameMeta {
             version: COMPARE_FRAME_VERSION,
             session_id,

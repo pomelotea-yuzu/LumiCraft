@@ -317,6 +317,10 @@ pub struct EditorService {
     /// UI02 参考小图的在途 IPC 租约：前端明确归还才释放。
     preset_thumbs: Mutex<std::collections::HashMap<u64, BudgetLease>>,
     preset_thumb_seq: AtomicU64,
+    /// C31/T08：画布帧与比较帧的在途 IPC 租约。桌面桥在移交字节前按**请求身份**
+    /// 登记，前端原始 invoke Promise 收全包后按同一身份归还；命令返回不等于已
+    /// 消费（D3/R02）。key 带类型前缀，画布帧与比较帧不能互相释放。
+    frame_leases: Mutex<std::collections::HashMap<String, BudgetLease>>,
     /// C13 本机 LUT 库：接入存档后建立，孤立诊断路径下为空。
     lut: Mutex<Option<Arc<lut::LutLibrary>>>,
     /// BR02 测试／C13 接线：外部输入提供者。产品构建没有安装者。
@@ -385,6 +389,7 @@ impl EditorService {
             trial_seq: AtomicU64::new(1),
             preset_thumbs: Mutex::new(std::collections::HashMap::new()),
             preset_thumb_seq: AtomicU64::new(1),
+            frame_leases: Mutex::new(std::collections::HashMap::new()),
             lut: Mutex::new(None),
             external: Mutex::new(None),
             external_allocations: Arc::new(AtomicU64::new(0)),
@@ -1211,6 +1216,45 @@ impl EditorService {
     #[must_use]
     pub fn preset_thumbnail_outstanding(&self) -> usize {
         self.preset_thumbs.lock().map_or(0, |map| map.len())
+    }
+
+    /// C31/T08：登记一帧的 IPC 租约（D3/R02）。
+    ///
+    /// 桌面桥在把字节移交给 Tauri **之前**调用：租约从 `FramePacket` 转入待确认表，
+    /// 不再随命令返回而释放。`key` 由调用方按请求身份构造并带类型前缀（画布帧
+    /// `preview:<seq>`、比较帧 `compare:<session>:<side>:<intent>`），错归属/重复 ack
+    /// 不能释放别人的包；同一 key 再次登记时旧租约先归还，避免迟到请求泄漏。
+    #[must_use]
+    pub fn hold_frame(&self, packet: FramePacket, key: String) -> Vec<u8> {
+        let (bytes, lease) = packet.into_parts();
+        if let Ok(mut map) = self.frame_leases.lock() {
+            map.insert(key, lease);
+        }
+        bytes
+    }
+
+    /// 登记一份已按请求身份租好的 IPC 租约（C31/T08）。
+    ///
+    /// 供比较帧这类"封包组装与租约都在服务内完成"的路径使用：把已经拿到的租约
+    /// 转入待确认表，前端 ack 前不退租。同一 key 再次登记时旧租约先归还。
+    pub fn hold_lease(&self, key: String, lease: BudgetLease) {
+        if let Ok(mut map) = self.frame_leases.lock() {
+            map.insert(key, lease);
+        }
+    }
+
+    /// 前端已收取／丢弃帧载荷后按请求身份归还 IPC 租约；重复归还返回 `false`（幂等）。
+    pub fn release_frame(&self, key: &str) -> bool {
+        match self.frame_leases.lock() {
+            Ok(mut map) => map.remove(key).is_some(),
+            Err(_) => false,
+        }
+    }
+
+    /// 在途帧载荷数：治理与诊断用，确认命令返回不等于消费完成。
+    #[must_use]
+    pub fn frame_lease_outstanding(&self) -> usize {
+        self.frame_leases.lock().map_or(0, |map| map.len())
     }
 
     /// 仅调试构建开放屏障，供 UI02 竞态测试停在「已校验、未安装」之间。

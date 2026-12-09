@@ -4,6 +4,7 @@
 
 ## 实施进度（2026-12-09）
 
+- **第十三段 · 帧消费回执（T08）**：`FramePacket::into_parts` + service 待确认表（`hold_frame`/`hold_lease`/`release_frame`，按请求身份、同身份再登记先归还旧租）；比较帧与画布帧在移交字节前登记；新增 `prod_frame_ack` 命令；前端 `frame_ack.js` 在原始 invoke Promise 收包即确认（画布帧/并排共用），覆盖超时后迟到成功、未应答不早退、ack 失败上报。service `frame_accounting` 4/4、JS 5/5，全量门禁 `all gates: ok`。未应答的进程级隔离/恢复留真机验证。证据 `implementation/13`。
 - **第十二段 · 工作图解码前持租并移交（T07 切片）**：`cache.rs` 的 `insert` 拆成驱逐→租→登记，新增 `insert_with_lease` 接收外部已租额度、不二次计费；`working_for` 把 work 租约从解码前持有到缓存移交，消除"预检 drop 后裸分配"窗口。缓存 13 项测试全绿，全量门禁 `all gates: ok`。证据 `implementation/12`。
 - **第十一段 · 合法缩块与分配前计费（T09 切片）**：`core/tiles.rs` 加合法块阶梯（256→128→64→32）与下界；`budget.rs` 加 `available`/`limit` 供实际退租复核；`block_cache` 的 `insert` 改为分配前先租、租约随块移交，新增 `insert_with_lease` 避免双重计费；`render_tiled` 用 `choose_tile_size()` 在预算紧时驱逐后逐级缩块，连最小合法块都放不下则回退整图（保住 BR03 低额度用例）。C31 定向组 7→10，全量门禁 `all gates: ok`。证据 `implementation/11`。
 - **第一段 · core 契约基础已落地**：新增 `lumicraft-core/src/tiles.rs`，提供固定锚点 `TileGrid`、目标→源 `input_footprint_for`（直角精确整数足迹／细转 taps 保守足迹／逐级 halo／未知依赖全域）、完整依赖判等的 `WorkKey`（摘要只作索引）、`prefix_dependencies`／`target_dependencies`／`stroke_footprint`／`tile_signature`；`StepContract::canonical()` 作为完整依赖规范串。单元 8/8＋集成 7/7，全量门禁 `all gates: ok`。

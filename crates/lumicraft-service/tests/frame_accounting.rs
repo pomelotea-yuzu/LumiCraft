@@ -168,3 +168,53 @@ fn ipc_copy_is_leased_at_the_packet_boundary_and_released_with_it() {
     assert_eq!(tight.budget_snapshot().ipc_copy, 0);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// C31/T08（D3/R02）：租约在前端 ack 前一直挂着，命令返回不等于消费；按身份
+/// 归还、重复 ack 幂等、错身份不能释放别人的包。
+#[test]
+fn frame_lease_is_held_until_frontend_ack() {
+    let dir = workdir("frame-ack");
+    let service = open(&dir, BudgetConfig::default());
+    let frame = capture(&service);
+    let meta = meta_of(&frame);
+
+    let packet = service.encode_frame(&meta, &frame.pixels.rgba).unwrap();
+    let bytes = u64::try_from(packet.len()).unwrap();
+    // 桌面桥在移交字节前登记：租约转入待确认表，不随命令返回释放。
+    let _out = service.hold_frame(packet, "preview:7".to_string());
+    assert_eq!(service.budget_snapshot().ipc_copy, bytes);
+    assert_eq!(service.frame_lease_outstanding(), 1);
+
+    // 错身份 / 重复之前：不能释放这份租约。
+    assert!(!service.release_frame("preview:8"));
+    assert_eq!(service.budget_snapshot().ipc_copy, bytes);
+    // 正确身份归还一次；再 ack 幂等返回 false。
+    assert!(service.release_frame("preview:7"));
+    assert_eq!(service.budget_snapshot().ipc_copy, 0);
+    assert!(!service.release_frame("preview:7"));
+    assert_eq!(service.frame_lease_outstanding(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 同一身份被迟到请求再次登记时，旧租约先归还，避免重复占用/泄漏（D3）。
+#[test]
+fn frame_lease_rehold_releases_previous_lease() {
+    let dir = workdir("frame-rehold");
+    let service = open(&dir, BudgetConfig::default());
+    let frame = capture(&service);
+    let meta = meta_of(&frame);
+
+    let first = service.encode_frame(&meta, &frame.pixels.rgba).unwrap();
+    let bytes = u64::try_from(first.len()).unwrap();
+    let _ = service.hold_frame(first, "preview:9".to_string());
+    assert_eq!(service.frame_lease_outstanding(), 1);
+    assert_eq!(service.budget_snapshot().ipc_copy, bytes);
+
+    let second = service.encode_frame(&meta, &frame.pixels.rgba).unwrap();
+    let _ = service.hold_frame(second, "preview:9".to_string());
+    assert_eq!(service.frame_lease_outstanding(), 1, "只保留一份在途租约");
+    assert_eq!(service.budget_snapshot().ipc_copy, bytes, "旧租约已先归还");
+    assert!(service.release_frame("preview:9"));
+    assert_eq!(service.budget_snapshot().ipc_copy, 0);
+    std::fs::remove_dir_all(&dir).ok();
+}

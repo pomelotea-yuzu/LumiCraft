@@ -590,6 +590,7 @@ pub fn run() {
             production::edit::prod_set_params,
             production::edit::prod_commit,
             production::preview::prod_preview,
+            production::prod_frame_ack,
             production::preview::prod_viewport_publish,
             production::preview::prod_geometry,
             production::preview::prod_compose,
