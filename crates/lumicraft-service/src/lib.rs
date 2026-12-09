@@ -31,6 +31,8 @@ mod fix03_tests;
 #[cfg(test)]
 mod fix05_tests;
 pub mod frame;
+/// C32 · 帧传输一次性登记与 ACK/到期原子仲裁。
+pub mod frame_ledger;
 pub mod gesture;
 pub mod ledger;
 pub mod lut;
@@ -380,6 +382,9 @@ pub struct EditorService {
     /// 登记，前端原始 invoke Promise 收全包后按同一身份归还；命令返回不等于已
     /// 消费（D3/R02）。key 带类型前缀，画布帧与比较帧不能互相释放。
     frame_leases: Mutex<std::collections::HashMap<String, BudgetLease>>,
+    /// C32 D3/R07：帧传输的一次性 token 与登记时刻。同一 key 不可覆盖；ACK 与到期
+    /// 在同一把锁下原子仲裁。租约仍由 `frame_leases` 持有到 ACK/隔离。
+    frame_ledger: Mutex<frame_ledger::FrameAckLedger>,
     /// C31/T08：整帧从未应答时隔离本实例的新帧接纳。只置位不复位：
     /// 租约不靠超时归还，旧进程退出后由系统回收，新实例从干净状态启动。
     frame_quarantined: AtomicBool,
@@ -457,6 +462,7 @@ impl EditorService {
             preset_thumbs: Mutex::new(std::collections::HashMap::new()),
             preset_thumb_seq: AtomicU64::new(1),
             frame_leases: Mutex::new(std::collections::HashMap::new()),
+            frame_ledger: Mutex::new(frame_ledger::FrameAckLedger::new()),
             frame_quarantined: AtomicBool::new(false),
             lut: Mutex::new(None),
             external: Mutex::new(None),
@@ -1345,11 +1351,28 @@ impl EditorService {
     /// 不再随命令返回而释放。`key` 由调用方按请求身份构造并带类型前缀（画布帧
     /// `preview:<seq>`、比较帧 `compare:<session>:<side>:<intent>`），错归属/重复 ack
     /// 不能释放别人的包；同一 key 再次登记时旧租约先归还，避免迟到请求泄漏。
+    #[allow(
+        clippy::collapsible_if,
+        reason = "租约登记与 token 登记分属两张表，先判定再登记更清晰"
+    )]
     #[must_use]
     pub fn hold_frame(&self, packet: FramePacket, key: String) -> Vec<u8> {
+        use std::collections::hash_map::Entry;
         let (bytes, lease) = packet.into_parts();
+        // C32 D3/R07：同一 key 不可覆盖。只有真正新增才登记一次性 token 与租约；
+        // 迟到的重复登记丢弃新租约，旧 Promise 的 ACK 只能退原包。
+        let mut registered = false;
         if let Ok(mut map) = self.frame_leases.lock() {
-            map.insert(key, lease);
+            if let Entry::Vacant(slot) = map.entry(key.clone()) {
+                slot.insert(lease);
+                registered = true;
+            }
+            // Occupied 时 lease 未移动进 map，随本作用域 drop 归还。
+        }
+        if registered {
+            if let Ok(mut ledger) = self.frame_ledger.lock() {
+                ledger.register(key);
+            }
         }
         bytes
     }
@@ -1357,19 +1380,73 @@ impl EditorService {
     /// 登记一份已按请求身份租好的 IPC 租约（C31/T08）。
     ///
     /// 供比较帧这类"封包组装与租约都在服务内完成"的路径使用：把已经拿到的租约
-    /// 转入待确认表，前端 ack 前不退租。同一 key 再次登记时旧租约先归还。
+    /// 转入待确认表，前端 ack 前不退租。C32/R07：同一 key 再次登记不可覆盖，
+    /// 保留原租约，新租约立即归还。
+    #[allow(
+        clippy::collapsible_if,
+        reason = "租约登记与 token 登记分属两张表，先判定再登记更清晰"
+    )]
     pub fn hold_lease(&self, key: String, lease: BudgetLease) {
+        use std::collections::hash_map::Entry;
+        let mut registered = false;
         if let Ok(mut map) = self.frame_leases.lock() {
-            map.insert(key, lease);
+            if let Entry::Vacant(slot) = map.entry(key.clone()) {
+                slot.insert(lease);
+                registered = true;
+            }
+        }
+        if registered {
+            if let Ok(mut ledger) = self.frame_ledger.lock() {
+                ledger.register(key);
+            }
         }
     }
 
     /// 前端已收取／丢弃帧载荷后按请求身份归还 IPC 租约；重复归还返回 `false`（幂等）。
+    /// C32/R07：先在登记表原子仲裁 ACK，只有确认是 Pending/已 Ack 的同一 key 才退租，
+    /// 过期或错 key 不能借 ACK 退掉别人的包。
     pub fn release_frame(&self, key: &str) -> bool {
+        let acked = match self.frame_ledger.lock() {
+            Ok(mut ledger) => matches!(
+                ledger.ack(key),
+                frame_ledger::AckOutcome::Acked(_) | frame_ledger::AckOutcome::AlreadyAcked
+            ),
+            Err(_) => false,
+        };
+        if !acked {
+            return false;
+        }
         match self.frame_leases.lock() {
             Ok(mut map) => map.remove(key).is_some(),
             Err(_) => false,
         }
+    }
+
+    /// C32/R07：把登记超过 `timeout` 且仍未 ACK 的帧标记到期并隔离本实例。
+    /// 只做隔离与诊断，不退租——真实未应答的租约等旧进程退出由系统回收（C31）。
+    /// 返回被隔离的帧数（一次性，反复调用不会重复计数）。
+    pub fn expire_stale_frames(&self, timeout: std::time::Duration) -> usize {
+        let cutoff = std::time::Instant::now().checked_sub(timeout);
+        let Some(cutoff) = cutoff else {
+            return 0;
+        };
+        let expired = match self.frame_ledger.lock() {
+            Ok(mut ledger) => ledger.expire_before(cutoff),
+            Err(_) => return 0,
+        };
+        if expired.is_empty() {
+            return 0;
+        }
+        let _ = self.quarantine_frames();
+        expired.len()
+    }
+
+    /// 未闭环帧传输数（Pending），供诊断核对在途 ACK。
+    #[must_use]
+    pub fn frame_pending(&self) -> usize {
+        self.frame_ledger
+            .lock()
+            .map_or(0, |ledger| ledger.pending_count())
     }
 
     /// 在途帧载荷数：治理与诊断用，确认命令返回不等于消费完成。
