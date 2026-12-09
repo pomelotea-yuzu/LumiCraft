@@ -114,6 +114,9 @@ impl LutAsset {
 pub struct LutListEntry {
     pub asset_id: String,
     pub name: String,
+    /// 完整内容标识与解释：面板从列表进入试用时要按它们构造正式引用。
+    pub digest: String,
+    pub interpretation: String,
     /// 短内容标识：同名异表用来区分。
     pub short_digest: String,
     pub size_bytes: u64,

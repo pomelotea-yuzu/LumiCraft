@@ -107,6 +107,8 @@ pub fn prod_lut_list(
     Ok(json!({ "entries": entries.iter().map(|entry| json!({
         "assetId": entry.asset_id,
         "name": entry.name,
+        "digest": entry.digest,
+        "interpretation": entry.interpretation,
         "shortDigest": entry.short_digest,
         "sizeBytes": entry.size_bytes,
         "available": entry.available,

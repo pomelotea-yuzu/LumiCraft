@@ -209,10 +209,13 @@ impl LutLibrary {
             .into_iter()
             .map(|asset| {
                 let available = self.diagnose_asset(&asset).is_ok();
+                let short = short_digest(&asset.content_sha256);
                 crate::archive::LutListEntry {
                     asset_id: asset.asset_id,
                     name: asset.name,
-                    short_digest: short_digest(&asset.content_sha256),
+                    digest: asset.content_sha256,
+                    interpretation: asset.interpretation,
+                    short_digest: short,
                     size_bytes: asset.size_bytes,
                     available,
                 }
