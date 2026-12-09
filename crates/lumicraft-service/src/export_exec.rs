@@ -15,6 +15,17 @@ use super::{
 use lumicraft_io::Faults;
 use std::time::Duration;
 
+/// T12 子进程中断钩子。只在显式设置内部环境变量 `LUMICRAFT_C32_CRASH_POINT` 时
+/// abort，用于受控子进程验证发布交界；正常路径（含产品运行）不设该变量即为空操作。
+/// 不能放进 `#[cfg(test)]`：集成测试链接的是非 test 的库，cfg(test) 代码不可见。
+fn maybe_crash(point: &str) {
+    use std::io::Write;
+    if std::env::var("LUMICRAFT_C32_CRASH_POINT").as_deref() == Ok(point) {
+        let _ = std::io::stdout().flush();
+        std::process::abort();
+    }
+}
+
 impl EditorService {
     /// C32 D4：带本机发布记录的暂存提交。发布前持久写意图并登记在途，链接后按实际
     /// 结果写终态；任何一步的记录不可用都不发布（不把未知当成成功）。
@@ -58,9 +69,13 @@ impl EditorService {
             };
             journal.mark_in_flight(&key)?;
             journal.begin(&intent)?;
+            // T12 子进程中断：意图已持久化、链接未发生。
+            maybe_crash("after_intent");
             let result = staged.publish(&faults, outcome);
             match &result {
                 Ok(_) => {
+                    // T12 子进程中断：链接已成功、持久回执未写。
+                    maybe_crash("after_link_ok");
                     let _ = journal.settle(&key, &PublishSettlement::Published);
                 }
                 Err(_) => {

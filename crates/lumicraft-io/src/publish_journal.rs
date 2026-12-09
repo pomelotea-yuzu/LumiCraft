@@ -133,10 +133,44 @@ impl PublishJournal {
             .truncate(true)
             .open(path)
             .map_err(|_| io_error(IoErrorCode::DiskWriteFailed))?;
-        file.write_all(b"1")
+        // 记录发布者 PID：进程异常退出（abort/强杀）后来不及清标记，核对时据 PID
+        // 判定发布者是否仍在，避免把已死发布者的尝试永久停在「正在落定」。
+        let pid = std::process::id();
+        file.write_all(pid.to_string().as_bytes())
             .map_err(|_| io_error(IoErrorCode::DiskWriteFailed))?;
         file.sync_all()
             .map_err(|_| io_error(IoErrorCode::DiskWriteFailed))
+    }
+
+    /// 在途标记对应的发布者是否仍存活。标记不存在视为无在途；PID 无法解析或已退出
+    /// 也视为无在途（可核对）。跨平台：Unix 用 `kill -0`，其它平台保守视为已退出。
+    fn publisher_alive(&self, key: &str) -> bool {
+        let path = self.dir.join(format!("{key}.inflight"));
+        let Ok(text) = fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(pid) = text.trim().parse::<i32>() else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            // `kill -0` 只探测存在性、不发信号；成功即发布者仍在。
+            std::process::Command::new("kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
     }
 
     /// 发布者真实退出：移除在途标记。之后再核对才允许补写终态。
@@ -210,7 +244,9 @@ impl PublishJournal {
             let Ok(intent) = decode_intent(&text) else {
                 continue;
             };
-            let in_flight = self.dir.join(format!("{key}.inflight")).exists();
+            // 只有发布者确实存活才算「正在落定」；进程崩溃后标记残留但 PID 已死，
+            // 视为无在途、开放核对（D4：无在途发布者且未结案才待核对）。
+            let in_flight = self.publisher_alive(key);
             out.push(UnsettledPublish { intent, in_flight });
         }
         out.sort_by(|a, b| a.intent.key.cmp(&b.intent.key));

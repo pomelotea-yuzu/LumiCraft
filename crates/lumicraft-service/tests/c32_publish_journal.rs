@@ -10,7 +10,8 @@ use image::{DynamicImage, ImageFormat};
 use lumicraft_core::RenderTarget;
 use lumicraft_io::{PublishIntent, PublishJournal, PublishSettlement};
 use lumicraft_service::{
-    EditorService, OutputFormat, ParamValue, PreviewDecision, PreviewEvent, ViewportSignature,
+    EditorService, ExportSpec, ExportStart, OutputFormat, ParamValue, PreviewDecision,
+    PreviewEvent, ViewportSignature,
     batch_export::{BatchExportRequest, BatchStart, ExportScope, OutputSize},
 };
 
@@ -216,4 +217,97 @@ fn preview_still_works_after_publish_record_wiring() {
             .iter()
             .any(|e| matches!(e, PreviewEvent::FrameAccepted(_)))
     );
+}
+
+// ---- T12：正式发布路径的子进程中断与重启核对 ----
+
+/// 子进程专用：走正式出片路径，在 `publish_recorded` 的钩子点由环境变量触发 abort。
+/// 父进程用 `kill -9` 之外的 abort 模拟在链接前/链接后崩溃；目录从环境变量传入。
+#[test]
+fn c32_crash_child_export() {
+    if std::env::var("LUMICRAFT_C32_CHILD").as_deref() != Ok("1") {
+        return;
+    }
+    let src = PathBuf::from(std::env::var("LUMICRAFT_C32_CHILD_SRC").unwrap());
+    let workspace = PathBuf::from(std::env::var("LUMICRAFT_C32_CHILD_WS").unwrap());
+    let out = PathBuf::from(std::env::var("LUMICRAFT_C32_CHILD_OUT").unwrap());
+    let service = service_group(&src, &workspace, &ramp_png(300, 200));
+    // 单张同步导出：run_export 在调用线程内走到 publish_recorded 的钩子点，
+    // abort 会让整个进程在链接前/链接后立刻终止，留下持久意图。
+    let snapshot = service.committed().unwrap();
+    let spec = ExportSpec {
+        snapshot,
+        format: OutputFormat::Png,
+        target: out.join("crash.png"),
+    };
+    let ExportStart::Accepted(task) = service.submit_export(spec).unwrap() else {
+        panic!("子进程导出应被接纳");
+    };
+    let _ = service.run_export(task.id);
+    // 若钩子点未命中，正常结束（父测试会断言崩溃模式）。
+}
+
+fn run_crash_child(
+    point: &str,
+    src: &Path,
+    workspace: &Path,
+    out: &Path,
+) -> std::process::ExitStatus {
+    let exe = std::env::current_exe().unwrap();
+    std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("c32_crash_child_export")
+        .env("LUMICRAFT_C32_CHILD", "1")
+        .env("LUMICRAFT_C32_CRASH_POINT", point)
+        .env("LUMICRAFT_C32_CHILD_SRC", src.as_os_str())
+        .env("LUMICRAFT_C32_CHILD_WS", workspace.as_os_str())
+        .env("LUMICRAFT_C32_CHILD_OUT", out.as_os_str())
+        .status()
+        .unwrap()
+}
+
+#[test]
+fn crash_after_intent_reopen_shows_settling_then_reviewable() {
+    let src = temp_dir("crash-src-a");
+    let workspace = temp_dir("crash-ws-a");
+    let out = temp_dir("crash-out-a");
+    let status = run_crash_child("after_intent", &src, &workspace, &out);
+    assert!(!status.success(), "子进程应在意图后崩溃");
+
+    // 重开：意图已落、无终态。崩溃时 PID 已死，发布者不存活，可核对。
+    let reopened = EditorService::new();
+    reopened.attach_archive(&workspace).unwrap();
+    let items = reopened.unsettled_publishes().unwrap();
+    assert_eq!(items.len(), 1, "崩溃后留下一条未闭环意图");
+    assert!(!items[0].in_flight, "发布者已死，不应停在正在落定");
+    // 核对：目标还没链接，不可证 → 保持待核对。
+    let view = reopened.reconcile_publishes().unwrap();
+    assert_eq!(view.len(), 1);
+    assert_eq!(view[0].status, "needs_review");
+    reopened.close_archive().unwrap();
+}
+
+#[test]
+fn crash_after_link_reopen_reconciles_to_published() {
+    let src = temp_dir("crash-src-b");
+    let workspace = temp_dir("crash-ws-b");
+    let out = temp_dir("crash-out-b");
+    let status = run_crash_child("after_link_ok", &src, &workspace, &out);
+    assert!(!status.success(), "子进程应在链接后、回执前崩溃");
+
+    let reopened = EditorService::new();
+    reopened.attach_archive(&workspace).unwrap();
+    // 链接已成功：成片存在，只读核对可证 → 补回执，结案为已发布。
+    let view = reopened.reconcile_publishes().unwrap();
+    assert_eq!(view.len(), 1, "崩溃后有一条未闭环意图");
+    assert_eq!(view[0].status, "published", "可证目标应补回执为已发布");
+    assert_eq!(
+        reopened.unsettled_publishes().unwrap().len(),
+        0,
+        "结案后无待核对"
+    );
+    // 重复核对不降级。
+    let again = reopened.reconcile_publishes().unwrap();
+    assert!(again.is_empty(), "结案后无未闭环项");
+    reopened.close_archive().unwrap();
 }
