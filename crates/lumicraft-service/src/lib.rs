@@ -1721,12 +1721,14 @@ impl EditorService {
             .checked_add(samples.unwrap_or(0))
             .ok_or(ServiceError::Budget("work_overflow"))?;
         let _ = lock(&self.cache)?.reserve(peak);
-        // 先做一次短期租约：预算不够时在分配之前就失败；缓存条目会另行长期持有。
+        // C31/T07：预算不够时在分配之前就失败。工作图的租约从解码前一直持有，
+        // 解码成功后把**同一租约**移交缓存条目（消除"预检 drop 后裸分配、到
+        // insert 才补账"的窗口）。原生样本租约独立，转换结束即退。
         let decode_samples = match samples {
             Some(bytes) => Some(self.budget.try_acquire(BudgetKind::Work, bytes)?),
             None => None,
         };
-        drop(self.budget.try_acquire(BudgetKind::Work, needed)?);
+        let work_lease = self.budget.try_acquire(BudgetKind::Work, needed)?;
         // 上游 EV 与 RAW 两轴都从计划一次性取出：缓存键与显影参数同源。
         let upstream = plan.develop_inputs();
         let exposure = exposure_plan(source, upstream.exposure_ev)?;
@@ -1747,9 +1749,10 @@ impl EditorService {
             &exposure,
             axes,
         )?;
-        // 原生样本已随解码释放，租约交回；浮点图由缓存条目接管
+        // 原生样本已随解码释放，租约交回；浮点图连同其解码前租约一起移交缓存，
+        // 全程没有"先退后租"的账本空窗（D3/T07）。
         drop(decode_samples);
-        lock(&self.cache)?.insert(&key, image)
+        lock(&self.cache)?.insert_with_lease(&key, image, work_lease)
     }
 
     /// 接入本机存档目录（任务 1.3）。取得进程级排他锁后才打开数据库，

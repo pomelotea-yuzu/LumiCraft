@@ -99,15 +99,47 @@ impl WorkCache {
         let bytes = u64::try_from(image.as_slice().len())
             .map_err(|_| ServiceError::Budget("cache_overflow"))?
             .saturating_mul(u64::try_from(size_of::<f32>()).unwrap_or(4));
-        if bytes > self.max_bytes {
-            self.stats.skipped += 1;
-            // 跳过缓存也要让租约跟着持有者走
-            let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
-            return Ok(Arc::new(CachedImage {
-                image,
-                _lease: lease,
-            }));
+        // 先驱逐自己的驻留腾出额度，再租本次额度：驱逐释放的租约供本次使用。
+        self.make_room(bytes)?;
+        let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
+        let shared = Arc::new(CachedImage {
+            image,
+            _lease: lease,
+        });
+        self.register(key, &shared, bytes);
+        Ok(shared)
+    }
+
+    /// 存入一份**已在外层按 `lease.bytes()` 租好额度**的工作图（C31/T07）。
+    ///
+    /// 解码前先租、解码成功后把同一租约移交缓存持有者，消除"预检租约 drop 后
+    /// 浮点图裸分配、到 insert 才补账"的窗口。租约不重复计费。
+    ///
+    /// # Errors
+    ///
+    /// 驱逐 LRU 条目的锁损坏或缓存状态异常。
+    pub fn insert_with_lease(
+        &mut self,
+        key: &str,
+        image: WorkingImage,
+        lease: BudgetLease,
+    ) -> Result<Arc<CachedImage>, ServiceError> {
+        let bytes = lease.bytes();
+        // 租约已在解码前取得：这里只驱逐**其他**驻留条目腾出驻留位置，不为本次
+        // 再租（避免双重计费）。超额条目只跳过驻留，租约仍随持有者走。
+        if bytes <= self.max_bytes {
+            self.make_room(bytes)?;
         }
+        let shared = Arc::new(CachedImage {
+            image,
+            _lease: lease,
+        });
+        self.register(key, &shared, bytes);
+        Ok(shared)
+    }
+
+    /// 驱逐自己的驻留条目，为 `bytes` 腾出缓存位置（租约随条目被逐出而归还）。
+    fn make_room(&mut self, bytes: u64) -> Result<(), ServiceError> {
         while self.stats.bytes > self.max_bytes.saturating_sub(bytes) && !self.lru.is_empty() {
             let victim = self
                 .lru
@@ -116,15 +148,19 @@ impl WorkCache {
             self.drop_entry(&victim);
             self.stats.evictions += 1;
         }
-        let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
-        let shared = Arc::new(CachedImage {
-            image,
-            _lease: lease,
-        });
+        Ok(())
+    }
+
+    /// 登记一个已持有租约的共享工作图；超过上限只计入跳过，不驻留。
+    fn register(&mut self, key: &str, shared: &Arc<CachedImage>, bytes: u64) {
+        if bytes > self.max_bytes {
+            self.stats.skipped += 1;
+            return;
+        }
         self.entries.insert(
             key.to_string(),
             CachedWork {
-                shared: Arc::clone(&shared),
+                shared: Arc::clone(shared),
                 bytes,
             },
         );
@@ -132,7 +168,6 @@ impl WorkCache {
         self.lru.push_back(key.to_string());
         self.stats.bytes += bytes;
         self.stats.inserts += 1;
-        Ok(shared)
     }
 
     /// 按所需字节先驱逐 LRU，给下一次显影的短期预检租约腾出预算额度。
@@ -317,5 +352,24 @@ mod tests {
         );
         assert_eq!(cache.stats().skipped, 1);
         assert!(cache.get("huge").is_none());
+    }
+
+    /// C31/T07：解码前租好的额度移交缓存，不二次计费，退出后归还一次。
+    #[test]
+    fn leased_insert_transfers_without_double_counting() {
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig::default()));
+        let per = 2 * 2 * 4 * 4;
+        let mut cache = WorkCache::new(&budget, per * 2);
+        // 模拟 working_for：解码前先租。
+        let lease = budget.try_acquire(BudgetKind::Work, per).unwrap();
+        assert_eq!(budget.snapshot().work, per);
+        // 解码成功后移交；账本仍是同一份额度，不翻倍。
+        let shared = cache.insert_with_lease("a", image(0.6), lease).unwrap();
+        assert_eq!(budget.snapshot().work, per, "移交不得二次计费");
+        assert_eq!(shared.image.pixel(0, 0).unwrap()[0], 0.6, "像素不变");
+        assert!(cache.evict("a"));
+        assert_eq!(budget.snapshot().work, per, "驱逐但持有者仍在，不退租");
+        drop(shared);
+        assert_eq!(budget.snapshot().work, 0, "末持有者退出后归还一次");
     }
 }
