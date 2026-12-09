@@ -4,6 +4,7 @@
 
 ## 实施进度（2026-12-09）
 
+- **第十八段 · 冻结票换源反例（T10/C31-R06）**：新增 `frozen_execution_reverifies_source_even_with_warm_tiles`——冻结票后预热工作图与块缓存（`inserts > 0`），同长度换源执行 `execute_frozen`，断言 `io.identity.source_changed`、无成片、票 `plan_id` 不变。证明暖块/暖工作图命中不绕过票内原片重验。全量门禁 `all gates: ok`。见 `implementation/18`。
 - **第十七段 · T01 中间足迹基线**：新增 `core/examples/c31_t01_baseline.rs`，在旧整带路径（`FrameGeometry::source_footprint`）与分块路径（`input_footprint_for`）各自的实际分配点按 footprint×16B 解析计算 `processed` 中间缓冲；证据 `artifacts/c31-verification/t01/baseline.json`。5600×3728/12°：写入 11.06GB→268MB（-97.58%）、单带峰值 120MB→1.5MB（-98.75%），探针断言两项严格小于。仅用尺寸几何、不嵌私有像素。见 `implementation/17`。
 - **第十六段 · C32 工作集接口（T09 尾段）**：re-export `TileCacheStats`，补 `block_cache_stats()` 访问器（此前目标块统计无对外出口），新增只读聚合 `ExecutionBudgetView`／`execution_budget()` 把分项账本＋两级缓存＋阶段检查点汇到一处，供 C32 在同一账本上决定准入；不新增状态、不改上限、不调度。定向组 14→15，全量门禁 `all gates: ok`。见 `implementation/16`。
 - **第十五段 · 执行重开/同票重试同句柄限读（T07 尾段）**：新增 `service::reopen_verified`——单打开句柄取上界 → 分配前租 Source → 同句柄 `read_from` → 按身份核验，租约随字节移交；`export_inner`／`execute_frozen`／在办重试／终态重试／同步复核五处改接，消除"预占后另开句柄"窗口并首次给重开源字节计账。定向组 11→14（正常重开租约进出平衡、同长度换源拒绝不泄漏、超限读入前拒绝），全量门禁 `all gates: ok`。见 `implementation/15`。

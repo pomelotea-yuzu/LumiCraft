@@ -1295,4 +1295,64 @@ mod c31_tiled_tests {
         let again = service.execution_budget();
         assert_eq!(view, again);
     }
+
+    // ---- C31/T10 · 冻结票换源反例（C31-R06：缓存命中不得绕过票内重验）----
+
+    /// 源在票冻结后同长度换内容：即使块缓存/工作图已预热且缓存可命中，冻结执行
+    /// 也必须从句柄重验并拒绝，不发布成片、不改票（票仍是原身份）。
+    #[test]
+    fn frozen_execution_reverifies_source_even_with_warm_tiles() {
+        use std::sync::atomic::AtomicBool;
+
+        let d = dir("frozen-swap");
+        let path = d.join("source.png");
+        std::fs::write(&path, png_2x2(&[30, 50, 70, 255])).unwrap();
+        let service = EditorService::new();
+        service.open(&path).unwrap();
+        let snapshot = service.commit().unwrap();
+
+        // 冻结票：从会话取源身份和计划身份，目标独立路径。
+        let (source, plan_id) = {
+            let state = service.state.lock().unwrap();
+            let session = state.session.as_ref().expect("有会话");
+            let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).expect("计划编译");
+            (session.source.clone(), plan.plan_id)
+        };
+        let frozen = FrozenExport {
+            snapshot: snapshot.clone(),
+            inputs: Vec::new(),
+            local_lut: None,
+            person: None,
+            source,
+            path: path.clone(),
+            plan_id: plan_id.clone(),
+            format: OutputFormat::Png,
+            size: OutputSize::Original,
+            target: d.join("frozen-out.png"),
+        };
+
+        // 预热：先在票的源上渲染一次（制造工作图与块缓存暖态）。
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let verified = {
+            let state = service.state.lock().unwrap();
+            state.session.as_ref().expect("有会话").verified().unwrap()
+        };
+        let working = service
+            .working_for(&frozen.source, &verified, &plan)
+            .unwrap();
+        let _ = service
+            .render_tiled(&plan, &working, None)
+            .unwrap()
+            .unwrap();
+        assert!(service.block_cache_stats().inserts > 0, "块缓存应已预热");
+
+        // 同长度换源（仅像素不同），然后执行冻结票。
+        std::fs::write(&path, png_2x2(&[90, 90, 90, 255])).unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = service.execute_frozen(&frozen, &cancel).unwrap_err();
+        assert_eq!(err.stable_code(), "io.identity.source_changed");
+        assert!(!frozen.target.exists(), "换源后冻结票不得发布成片");
+        assert_eq!(frozen.plan_id, plan_id, "票身份不因执行失败而改变");
+        std::fs::remove_dir_all(&d).ok();
+    }
 }
