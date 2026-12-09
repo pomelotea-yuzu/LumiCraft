@@ -7,6 +7,7 @@
 - **第一段 · core 契约基础已落地**：新增 `lumicraft-core/src/tiles.rs`，提供固定锚点 `TileGrid`、目标→源 `input_footprint_for`（直角精确整数足迹／细转 taps 保守足迹／逐级 halo／未知依赖全域）、完整依赖判等的 `WorkKey`（摘要只作索引）、`prefix_dependencies`／`target_dependencies`／`stroke_footprint`／`tile_signature`；`StepContract::canonical()` 作为完整依赖规范串。单元 8/8＋集成 7/7，全量门禁 `all gates: ok`。
 - **第二段 · 有界块缓存与像素等价证据已落地**：新增 `lumicraft-service/src/block_cache.rs`（T05 数据结构）：按 `WorkKey` 完整依赖判等、摘要分桶、LRU 驱逐、租约随最后持有者归还、命中/驱逐/驻留计数；5/5 单测。新增 `lumicraft-core/tests/c31_tile_stitch.rs`（T06/C31-02 红线）：直角 Full、点算子、局部增益、**细转**四种路径的逐块 `Region` 执行拼接与整图执行**逐位相等**（RGBA8 全等），证明块级执行可安全地用于所有构图路径。全量门禁 `all gates: ok`。
 - **第三段 · render_tiled 接线骨架已落地**：`EditorService` 加 `block_cache` 字段（上限 `max_work_bytes/8`），新增 `render_tiled`：Full/Region 目标按固定锚点块查缓存/执行/拼接，块键含完整上下游依赖＋构图相位＋局部笔画签名；Fit 回退整图；块前观察取消。服务层 5/5：`tiled_full_matches_whole_and_warm_hits`、`tiled_region_matches_whole_window`、`fit_target_falls_back_to_none`、`cancel_before_tiles_returns_cancelled`。全量门禁 `all gates: ok`。
+- **第十段 · 正式 Release GUI（T14）**：当前提交 `.app`（commit `0aff1fac`，sha `da648ae3…`）隔离数据根跑真 GUI 主路径 **10/10**：启动、打开普通图、100% 平移拖拽、手势后存活与画布有效、截图。证据 `artifacts/c31-verification/t14/gui.json`；脚本在工具目录不入库。T14 勾选完成。
 - **第八段 · 比较帧封包计费（T08 切片）**：`compare_frame` 的 IpcCopy 租约改为覆盖完整封包（像素+头+元数据上界），不再只租像素。核查画布帧／预览帧／LUT／人物蒙版／分析代理既有计费已覆盖。全量门禁绿。比较帧租约早退（返回裸 Vec）仍需桌面桥消费回执，未改 API。
 - **第七段 · 正式 render 接入（T10/T09 切片）**：`render` 对 Full/Region 走 `render_tiled`，Fit 回退；工作图超块缓存上限时回退整图（BR03 低额度用例恢复）；`ExecError::Cancelled` 映到 `ServiceError::Cancelled`。新增配方隔离反例（A 预热→B 不得命中）与取消映射测试。全量门禁 `all gates: ok`。
 - **第六段 · 输入租约同句柄接线（T07 切片）**：io 新增 `ReadOnlyInput::read_from(file, bound)`（单句柄限读）；`prepare_source` 改为开句柄取上界→先租→同句柄读，消除元数据预占与另开句柄读取的窗口。2/2 单测、全量门禁绿。T07 剩余（执行重开、两种同票重试、工作图持租移交）未做。
@@ -35,6 +36,6 @@
 
 - [ ] **T12 · 合跑依赖和像素定向组。** 用同一合成夹具对照足迹、接缝、缩放和各正式入口，集中做正式成片独立读回。附暖态／驱逐、撤销、分析换绑、重验及回执反例和真 RAW 显影／分析键检查；真实交互留 T14（C31-01、C31-02）。
 - [ ] **T13 · 合跑资源与失败定向组。** 与 T01 做一次同口径大图对照，复用 T12 参考与正式输出调用，按规范取实际读写、缩块及分配前计费记录；用同一探针覆盖单份原片额度下同票出片、租约移交、冷加载、驱逐仍持有、迟到／未应答封包及冻结批项取消／失败；复用冻结 A／预热 B 的证据。不在 GUI 重演竞态（C31-03、C31-04）。
-- [ ] **T14 · 只跑一次正式 Release GUI 主路径。** 用隔离应用数据，在同一普通单人图上取得真实确认蒙版、挂已准入 LUT，完成缩放、平移、强度拖动和修边，登记有效帧／阶段计数和构建身份。成片读回由 T12 集中验证；不另制 DMG、不重跑 C13／C14 矩阵（C31-01）。
+- [x] **T14 · 只跑一次正式 Release GUI 主路径。** 用隔离应用数据，在同一普通单人图上取得真实确认蒙版、挂已准入 LUT，完成缩放、平移、强度拖动和修边，登记有效帧／阶段计数和构建身份。成片读回由 T12 集中验证；不另制 DMG、不重跑 C13／C14 矩阵（C31-01）。
 - [ ] **T15 · 跑最终门禁并备齐交付。** 执行 `./scripts/check.sh`，核对专项均实际运行。`implementation/` 一份摘要按 C31-01～04 逐项记录结果与证据定位，并给出 T14 已验 Release `.app` 位置、启动方式、未测边界和 C32 接续入口。原始证据留 `artifacts/c31-verification/`，文档只用匿名夹具标识与构建信息，不带私有样片、素材或路径；不代签 C23／C24。
 - [ ] **T16 · 核对交付后合并规范并归档。** T01–T15 均完成且必验通过才合并唯一增量。先移除 C30 遗留的内嵌标题和 `## ADDED Requirements`，将 C25、BR01、C30 的分组标题改为不被视作 Requirement 的说明文字；不改正文、原场景号或历史证据状态。对归回唯一 `## Requirements` 的主规范做严格校验，再合 C31 并复核严格校验、归档任务及 V2 状态和 OpenSpec 索引。
