@@ -1,12 +1,19 @@
-//! 已知工作集的分项预算与按实际占用收账（任务 5.5、V17）。
+//! 已知工作集的分项预算与按实际占用收账（任务 5.5、V17、C32 D2）。
 //!
 //! 每一项都有独立上限：源字节、工作图、预览帧、IPC 拷贝、编码缓冲和并发导出槽。
 //! [`BudgetLease`] 在 `Drop` 时归还，**成功与失败路径共用同一个归还点**；
 //! 分配前先做 checked 估算，拒绝时不留下任何已占额度。
 //!
+//! C32 在此之上加一层「阶段预留」：一次工作同时需要多个分项时，用
+//! [`ResourceBudget::reserve`] 原子取得全部额度（全成功或一项都不占），再把预留
+//! 拆借给实际分配点的 [`BudgetLease`]。预留就已经计入同一账本，拆借不重复计费；
+//! 未移交的预留随 `Reservation` 离开作用域归还。每次归还推进容量代次并唤醒等候者，
+//! 等候者在持有账本锁的状态下原子等待，释放落在失败申请与等待之间的窗口也不会丢唤醒。
+//!
 //! 这是进程内计数，不承诺覆盖平台解码器／WebContent 的私有分配；那部分在 6.3／V22 另测。
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use lumicraft_core::estimate_bytes;
 
@@ -155,12 +162,15 @@ impl BudgetSnapshot {
 #[derive(Debug, Default)]
 struct BudgetState {
     snapshot: BudgetSnapshot,
+    /// 每次归还推进。等候者先登记、再复核代次与可用性，消除丢唤醒（C32 D2）。
+    generation: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct ResourceBudget {
     config: BudgetConfig,
     state: Arc<Mutex<BudgetState>>,
+    wake: Arc<Condvar>,
 }
 
 impl ResourceBudget {
@@ -169,6 +179,7 @@ impl ResourceBudget {
         Self {
             config,
             state: Arc::new(Mutex::new(BudgetState::default())),
+            wake: Arc::new(Condvar::new()),
         }
     }
 
@@ -214,11 +225,129 @@ impl ResourceBudget {
         }
         guard.snapshot.add(kind, bytes);
         drop(guard);
-        Ok(BudgetLease {
+        Ok(BudgetLease::new(
             kind,
             bytes,
-            budget: Arc::clone(&self.state),
-        })
+            Arc::clone(&self.state),
+            Arc::clone(&self.wake),
+        ))
+    }
+
+    /// 原子取得多个分项的全额预留：全部能装下才占账，否则一项都不占。
+    ///
+    /// C32 D2：同类申请先合并再判，避免逐项通过但合计越界。返回的 [`Reservation`]
+    /// 本身就是同一账本的占用，可用 [`Reservation::take`] 拆给实际分配点，不重复计费。
+    ///
+    /// # Errors
+    ///
+    /// 任一项单独超过硬上限报 [`ServiceError::BudgetOverLimit`]；合计被现有占用挡住
+    /// 报可重试的 [`ServiceError::Budget`]；字节溢出或锁损坏报 [`ServiceError::Fault`]。
+    pub fn reserve(&self, spec: &[(BudgetKind, u64)]) -> Result<Reservation, ServiceError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ServiceError::Fault("budget_lock"))?;
+        let entries = self.reserve_locked(&mut guard, spec)?;
+        drop(guard);
+        Ok(Reservation::new(
+            entries,
+            Arc::clone(&self.state),
+            Arc::clone(&self.wake),
+        ))
+    }
+
+    /// 在账本锁内合并、核验并占用一组分项；成功返回合并后的占用明细。
+    fn reserve_locked(
+        &self,
+        guard: &mut MutexGuard<'_, BudgetState>,
+        spec: &[(BudgetKind, u64)],
+    ) -> Result<Vec<(BudgetKind, u64)>, ServiceError> {
+        let mut merged: Vec<(BudgetKind, u64)> = Vec::new();
+        for &(kind, bytes) in spec {
+            if let Some(entry) = merged.iter_mut().find(|(k, _)| *k == kind) {
+                entry.1 = entry
+                    .1
+                    .checked_add(bytes)
+                    .ok_or(ServiceError::Fault("reserve_overflow"))?;
+            } else {
+                merged.push((kind, bytes));
+            }
+        }
+        for &(kind, bytes) in &merged {
+            if bytes > self.config.limit(kind) {
+                guard.snapshot.rejects += 1;
+                return Err(ServiceError::BudgetOverLimit(kind.as_str()));
+            }
+        }
+        for &(kind, bytes) in &merged {
+            let used = guard.snapshot.used(kind);
+            if bytes > self.config.limit(kind).saturating_sub(used) {
+                guard.snapshot.rejects += 1;
+                return Err(ServiceError::Budget(kind.as_str()));
+            }
+        }
+        for &(kind, bytes) in &merged {
+            guard.snapshot.add(kind, bytes);
+        }
+        Ok(merged)
+    }
+
+    /// 有界等待一组分项的预留。归还容量会在同一把账本锁下推进代次并唤醒，
+    /// 申请失败到进入等待之间始终持有锁，故不会丢掉落在该窗口的归还（C32 D2）。
+    ///
+    /// # Errors
+    ///
+    /// 单项硬超限、等待超时、溢出或锁损坏；暂时挤占会等待到额度归还或超时。
+    pub fn wait_reserve(
+        &self,
+        spec: &[(BudgetKind, u64)],
+        timeout: Duration,
+    ) -> Result<Reservation, ServiceError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ServiceError::Fault("budget_lock"))?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(ServiceError::Fault("wait_deadline"))?;
+        loop {
+            match self.reserve_locked(&mut guard, spec) {
+                Ok(entries) => {
+                    drop(guard);
+                    return Ok(Reservation::new(
+                        entries,
+                        Arc::clone(&self.state),
+                        Arc::clone(&self.wake),
+                    ));
+                }
+                Err(ServiceError::Budget(_)) => {}
+                Err(other) => return Err(other),
+            }
+            let observed = guard.generation;
+            let now = Instant::now();
+            if now >= deadline {
+                guard.snapshot.rejects += 1;
+                return Err(ServiceError::Budget("wait_timeout"));
+            }
+            let (next, _) = self
+                .wake
+                .wait_timeout(guard, deadline - now)
+                .map_err(|_| ServiceError::Fault("budget_lock"))?;
+            guard = next;
+            debug_assert!(guard.generation >= observed, "容量代次只增不减");
+        }
+    }
+
+    /// 当前容量代次，供等候者登记与测试核对"最后退租落在失败与登记之间"。
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.state.lock().map_or(0, |g| g.generation)
+    }
+
+    fn release(state: &mut BudgetState, kind: BudgetKind, bytes: u64, wake: &Condvar) {
+        state.snapshot.sub(kind, bytes);
+        state.generation = state.generation.wrapping_add(1);
+        wake.notify_all();
     }
 
     #[must_use]
@@ -251,9 +380,24 @@ pub struct BudgetLease {
     kind: BudgetKind,
     bytes: u64,
     budget: Arc<Mutex<BudgetState>>,
+    wake: Arc<Condvar>,
 }
 
 impl BudgetLease {
+    fn new(
+        kind: BudgetKind,
+        bytes: u64,
+        budget: Arc<Mutex<BudgetState>>,
+        wake: Arc<Condvar>,
+    ) -> Self {
+        Self {
+            kind,
+            bytes,
+            budget,
+            wake,
+        }
+    }
+
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
@@ -263,7 +407,76 @@ impl BudgetLease {
 impl Drop for BudgetLease {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.budget.lock() {
-            guard.snapshot.sub(self.kind, self.bytes);
+            ResourceBudget::release(&mut guard, self.kind, self.bytes, &self.wake);
+        }
+    }
+}
+
+/// 一组原子取得的预留。每项仍是同一账本的实际占用；
+/// [`Reservation::take`] 把其中一部分移交为 [`BudgetLease`]（账本总量不变），
+/// 未移交的部分随本对象离开作用域归还（C32 D2）。
+#[derive(Debug)]
+pub struct Reservation {
+    entries: Vec<(BudgetKind, u64)>,
+    budget: Arc<Mutex<BudgetState>>,
+    wake: Arc<Condvar>,
+}
+
+impl Reservation {
+    fn new(
+        entries: Vec<(BudgetKind, u64)>,
+        budget: Arc<Mutex<BudgetState>>,
+        wake: Arc<Condvar>,
+    ) -> Self {
+        Self {
+            entries,
+            budget,
+            wake,
+        }
+    }
+
+    /// 从预留中移交一项给实际分配点。账本占用已在预留时计入，此处不再增加，
+    /// 因此拆借不重复计费；移交后该部分由返回的租约负责归还。
+    ///
+    /// # Errors
+    ///
+    /// 预留里没有该分项，或移交字节超过该项剩余预留。
+    pub fn take(&mut self, kind: BudgetKind, bytes: u64) -> Result<BudgetLease, ServiceError> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|(k, _)| *k == kind)
+            .ok_or(ServiceError::Fault("reserve.kind"))?;
+        if bytes > entry.1 {
+            return Err(ServiceError::Fault("reserve.bytes"));
+        }
+        entry.1 -= bytes;
+        Ok(BudgetLease::new(
+            kind,
+            bytes,
+            Arc::clone(&self.budget),
+            Arc::clone(&self.wake),
+        ))
+    }
+
+    /// 本预留里某分项尚未移交的字节数，供调用方核对拆借是否完整。
+    #[must_use]
+    pub fn remaining(&self, kind: BudgetKind) -> u64 {
+        self.entries
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map_or(0, |(_, bytes)| *bytes)
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.budget.lock() {
+            for &(kind, bytes) in &self.entries {
+                if bytes > 0 {
+                    ResourceBudget::release(&mut guard, kind, bytes, &self.wake);
+                }
+            }
         }
     }
 }
@@ -364,5 +577,101 @@ mod tests {
         ));
         drop(one);
         assert!(budget.try_acquire(BudgetKind::ExportSlot, 1).is_ok());
+    }
+
+    #[test]
+    fn reserve_is_atomic_across_kinds() {
+        let budget = ResourceBudget::new(BudgetConfig {
+            max_work_bytes: 100,
+            max_frame_bytes: 100,
+            ..BudgetConfig::default()
+        });
+        let hold = budget.try_acquire(BudgetKind::Work, 70).unwrap();
+        let spec = [(BudgetKind::Work, 40), (BudgetKind::PreviewFrame, 30)];
+        // Work 装不下：整组都不占，PreviewFrame 也不应被占用。
+        assert_eq!(
+            budget.reserve(&spec).unwrap_err(),
+            ServiceError::Budget("work")
+        );
+        assert_eq!(budget.snapshot().preview_frame, 0);
+        drop(hold);
+        let reservation = budget.reserve(&spec).unwrap();
+        let snap = budget.snapshot();
+        assert_eq!(snap.work, 40);
+        assert_eq!(snap.preview_frame, 30);
+        drop(reservation);
+        let snap = budget.snapshot();
+        assert_eq!(snap.work, 0);
+        assert_eq!(snap.preview_frame, 0);
+    }
+
+    #[test]
+    fn reserve_merges_same_kind_before_check() {
+        let budget = ResourceBudget::new(BudgetConfig {
+            max_work_bytes: 100,
+            ..BudgetConfig::default()
+        });
+        // 两项各 60 都单独装得下，但合并后合计 120 超过硬上限 100：
+        // 释放别的占用也装不下，按 C25 D4 是不可重试的明确超限，且整组不占账。
+        let spec = [(BudgetKind::Work, 60), (BudgetKind::Work, 60)];
+        assert_eq!(
+            budget.reserve(&spec).unwrap_err(),
+            ServiceError::BudgetOverLimit("work")
+        );
+        assert_eq!(budget.snapshot().work, 0);
+    }
+
+    #[test]
+    fn reservation_take_does_not_double_count() {
+        let budget = ResourceBudget::new(BudgetConfig {
+            max_work_bytes: 100,
+            ..BudgetConfig::default()
+        });
+        let mut reservation = budget.reserve(&[(BudgetKind::Work, 80)]).unwrap();
+        assert_eq!(budget.snapshot().work, 80);
+        let lease = reservation.take(BudgetKind::Work, 30).unwrap();
+        // 拆借不改变账本总量：预留里剩 50，租约持 30，合计仍是 80。
+        assert_eq!(budget.snapshot().work, 80);
+        assert_eq!(reservation.remaining(BudgetKind::Work), 50);
+        drop(reservation);
+        assert_eq!(budget.snapshot().work, 30, "只有租约那份仍占用");
+        drop(lease);
+        assert_eq!(budget.snapshot().work, 0);
+    }
+
+    #[test]
+    fn wait_reserve_wakes_on_release_without_lost_wakeup() {
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig {
+            max_work_bytes: 100,
+            ..BudgetConfig::default()
+        }));
+        let hold = budget.try_acquire(BudgetKind::Work, 100).unwrap();
+        let waiter_budget = Arc::clone(&budget);
+        let handle = std::thread::spawn(move || {
+            waiter_budget.wait_reserve(&[(BudgetKind::Work, 40)], Duration::from_secs(2))
+        });
+        // 归还发生在等待者登记之前也不丢：归还推进代次并唤醒，等待者醒来重判。
+        std::thread::sleep(Duration::from_millis(20));
+        drop(hold);
+        let reservation = handle.join().unwrap().unwrap();
+        assert_eq!(budget.snapshot().work, 40);
+        assert!(budget.generation() >= 1, "归还推进了容量代次");
+        drop(reservation);
+        assert_eq!(budget.snapshot().work, 0);
+    }
+
+    #[test]
+    fn wait_reserve_times_out_when_no_release() {
+        let budget = ResourceBudget::new(BudgetConfig {
+            max_work_bytes: 10,
+            ..BudgetConfig::default()
+        });
+        let _hold = budget.try_acquire(BudgetKind::Work, 10).unwrap();
+        let started = Instant::now();
+        assert!(matches!(
+            budget.wait_reserve(&[(BudgetKind::Work, 5)], Duration::from_millis(30)),
+            Err(ServiceError::Budget("wait_timeout"))
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(25));
     }
 }

@@ -40,6 +40,8 @@ pub mod preset;
 pub mod preview;
 mod preview_flow;
 pub mod save;
+/// C32 · 三类任务统一准入与生命周期。
+pub mod scheduler;
 mod session_flow;
 pub mod sync;
 pub mod trace;
@@ -82,6 +84,7 @@ use faults::{FaultInjector, FaultPoint};
 use preview::{PreviewGate, PreviewIdentity};
 pub use save::{AbandonOutcome, AckOutcome, SaveState};
 use save::{SaveQueue, SaveWorker};
+pub use scheduler::{Permit as TaskPermit, Priority as TaskPriority, Scheduler, TaskClass, TaskId};
 use sync::ActiveSync;
 
 pub use archive::LutQuery;
@@ -295,6 +298,9 @@ pub enum ArchiveNote {
 #[derive(Debug)]
 pub struct EditorService {
     budget: Arc<ResourceBudget>,
+    /// C32 · 三类正式工作统一准入：与 `budget` 共用同一账本，交互/交付/分析各有
+    /// 独立有界工作位；重工作开始前在此取得凭证，排队不占工作位。
+    scheduler: Arc<Scheduler>,
     cache: Mutex<WorkCache>,
     /// C31 目标块／前缀块复用缓存：与显影缓存分工，共用 Work 分项预算。
     /// 初始驻留上限取 `max_work_bytes` 的 1/8（D1），锁定实测配置后再定是否调整。
@@ -386,6 +392,7 @@ impl EditorService {
         Self {
             cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
             block_cache: Mutex::new(block_cache::BlockCache::new(&budget, block_cache_bytes)),
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&budget))),
             budget,
             faults,
             state: Mutex::new(ServiceState::default()),
@@ -436,6 +443,30 @@ impl EditorService {
     #[must_use]
     pub const fn budget(&self) -> &Arc<ResourceBudget> {
         &self.budget
+    }
+
+    /// C32 · 为三类正式工作之一请求准入凭证。重工作开始前调用，凭证离开作用域
+    /// 归还工作位与预留；排队不占工作位（D1/D2）。
+    ///
+    /// `demand` 是一次执行同时需要的分项额度；`key` 用于同类 Latest 合并。
+    ///
+    /// # Errors
+    ///
+    /// 队列满、单项硬超限、等待超时、取消或锁损坏。
+    pub fn admit_task(
+        &self,
+        class: TaskClass,
+        key: impl Into<String>,
+        demand: Vec<(BudgetKind, u64)>,
+        priority: TaskPriority,
+        timeout: std::time::Duration,
+    ) -> Result<TaskPermit, ServiceError> {
+        self.scheduler.admit(class, key, demand, priority, timeout)
+    }
+
+    #[must_use]
+    pub const fn scheduler(&self) -> &Arc<Scheduler> {
+        &self.scheduler
     }
 
     /// FIX03 隔离测试：安装相位握手探针。产品构建没有这个方法。
