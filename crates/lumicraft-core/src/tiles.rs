@@ -478,15 +478,20 @@ pub fn target_dependencies(
     grid: &SamplingGrid,
     tile: PixelRegion,
     upstream: &WorkKey,
+    tile_signature: &str,
     local_signature: &str,
 ) -> Vec<String> {
     let mut deps = vec![plan.plan_id.clone()];
     deps.push(grid.canonical());
+    // 构图相位与块边界独立进键：不同采样格即便输出尺寸相同也不误命中（D1）。
+    deps.push(format!("geom:{tile_signature}"));
     deps.push(format!(
         "tile:{}:{}:{}:{}",
         tile.x, tile.y, tile.width, tile.height
     ));
-    deps.push(format!("upstream:{}", upstream.index()));
+    // 上游用完整规范依赖，不用短摘要代替等价校验（D1、C31-R06）。
+    deps.extend(upstream.dependencies.iter().cloned());
+    // 局部笔画（含擦除、人物绑定）的真实贡献独立进键：修边增删／撤销都令相关块失效。
     deps.push(format!("local:{local_signature}"));
     deps
 }
@@ -516,6 +521,43 @@ pub fn stroke_footprint(strokes: &[BrushStroke], source: Extent, person_active: 
     if person_active {
         // 人物覆盖按已核验结果与映射绑定；足迹本身按全域处理，映射变更由上层键区分。
         parts.push("person:full".to_string());
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join("|")
+    }
+}
+
+/// 从计划的全部局部选区派生笔画足迹签名。
+///
+/// 按选区顺序、再按笔画顺序拼接；Brush 与 Person 的确认蒙版手修笔画都参与，
+/// 增删／擦除／撤销／换对象绑定都改变签名，不留旧边（D1、T04）。
+#[must_use]
+pub fn plan_stroke_signature(plan: &RenderPlan, source: Extent) -> String {
+    use crate::local::RegionGeometry;
+    let mut parts: Vec<String> = Vec::new();
+    let mut person_active = false;
+    for region in plan.local_regions() {
+        match &region.geometry {
+            RegionGeometry::Brush { strokes } => {
+                parts.push(stroke_footprint(strokes, source, false));
+            }
+            RegionGeometry::Person { object_id, strokes } => {
+                person_active = true;
+                parts.push(format!(
+                    "person:{object_id}:{}",
+                    stroke_footprint(strokes, source, false)
+                ));
+            }
+            RegionGeometry::Linear { .. } | RegionGeometry::Radial { .. } => {
+                // 渐变几何按选区身份参与；其参数变化由配方身份在上游键区分。
+                parts.push(format!("gradient:{}", region.id));
+            }
+        }
+    }
+    if person_active {
+        parts.push("person:binding".to_string());
     }
     if parts.is_empty() {
         "none".to_string()

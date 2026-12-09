@@ -6,7 +6,8 @@
 
 - **第一段 · core 契约基础已落地**：新增 `lumicraft-core/src/tiles.rs`，提供固定锚点 `TileGrid`、目标→源 `input_footprint_for`（直角精确整数足迹／细转 taps 保守足迹／逐级 halo／未知依赖全域）、完整依赖判等的 `WorkKey`（摘要只作索引）、`prefix_dependencies`／`target_dependencies`／`stroke_footprint`／`tile_signature`；`StepContract::canonical()` 作为完整依赖规范串。单元 8/8＋集成 7/7，全量门禁 `all gates: ok`。
 - **第二段 · 有界块缓存与像素等价证据已落地**：新增 `lumicraft-service/src/block_cache.rs`（T05 数据结构）：按 `WorkKey` 完整依赖判等、摘要分桶、LRU 驱逐、租约随最后持有者归还、命中/驱逐/驻留计数；5/5 单测。新增 `lumicraft-core/tests/c31_tile_stitch.rs`（T06/C31-02 红线）：直角 Full、点算子、局部增益、**细转**四种路径的逐块 `Region` 执行拼接与整图执行**逐位相等**（RGBA8 全等），证明块级执行可安全地用于所有构图路径。全量门禁 `all gates: ok`。
-- **尚未接入正式执行路径**：契约与块缓存目前只有计算与测试消费者，未接到 `render`／`working_for`／`execute` 的实际分派点，故 T02–T06 不勾选完成。接入需连同 T07–T11 的租约移交、预算、取消与正式入口一起做，避免半成品产物；按 T01 锁定旧路径基准后再判定复用／缩块的实际收益。
+- **第三段 · render_tiled 接线骨架已落地**：`EditorService` 加 `block_cache` 字段（上限 `max_work_bytes/8`），新增 `render_tiled`：Full/Region 目标按固定锚点块查缓存/执行/拼接，块键含完整上下游依赖＋构图相位＋局部笔画签名；Fit 回退整图；块前观察取消。服务层 5/5：`tiled_full_matches_whole_and_warm_hits`、`tiled_region_matches_whole_window`、`fit_target_falls_back_to_none`、`cancel_before_tiles_returns_cancelled`。全量门禁 `all gates: ok`。
+- **尚未接入正式执行路径**：`render_tiled` 目前只有测试消费者，**未接到** `render`／`execute_preview`／冻结出片的正式调用点，故 T02–T06 不勾选完成。接入必须连同 T07–T11 的租约移交、分配前预算、取消映射、冻结票反例（C31-R06）与正式入口一起做——半成品接到冻结出片会让缓存绕过原片重验。按 T01 锁定旧路径基准后再判定复用／缩块的实际收益。
 
 ## 1. 锁定对照与做实执行契约
 

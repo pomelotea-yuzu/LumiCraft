@@ -53,7 +53,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use lumicraft_core::neighborhood::{SourceStages, source_stage_scratch_bytes};
-use lumicraft_core::{BoundInput, ExternalRef};
+use lumicraft_core::{BoundInput, ExternalRef, WorkKey};
 pub use lumicraft_core::{
     Domain, EditDocument, Extent, FrameGeometry, ImagingSnapshot, ParamKey, ParamSet, ParamValue,
     RenderPlan, RenderTarget, SourceKind, execute, execute_full_band,
@@ -278,6 +278,9 @@ pub enum ArchiveNote {
 pub struct EditorService {
     budget: Arc<ResourceBudget>,
     cache: Mutex<WorkCache>,
+    /// C31 目标块／前缀块复用缓存：与显影缓存分工，共用 Work 分项预算。
+    /// 初始驻留上限取 `max_work_bytes` 的 1/8（D1），锁定实测配置后再定是否调整。
+    block_cache: Mutex<block_cache::BlockCache>,
     faults: FaultInjector,
     state: Mutex<ServiceState>,
     preview: Mutex<PreviewGate>,
@@ -354,8 +357,10 @@ impl EditorService {
         let config = faults.budget_override.unwrap_or(config);
         let budget = Arc::new(ResourceBudget::new(config));
         let cache_bytes = config.max_work_bytes;
+        let block_cache_bytes = cache_bytes / 8;
         Self {
             cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
+            block_cache: Mutex::new(block_cache::BlockCache::new(&budget, block_cache_bytes)),
             budget,
             faults,
             state: Mutex::new(ServiceState::default()),
@@ -1508,6 +1513,125 @@ impl EditorService {
         }
         let bytes = source_stage_scratch_bytes(stages.ops, plan.repair_spots().len(), target_temp)?;
         Ok(Some(self.budget.try_acquire(BudgetKind::Work, bytes)?))
+    }
+
+    /// C31 · 按固定锚点目标块执行并复用（T05/T06）。
+    ///
+    /// 只处理成片 O 格上的 `Full` 与 `Region` 目标——这两类的逐块 `Region` 执行拼接
+    /// 已由 `c31_tile_stitch` 证明与整图执行逐位相等。`Fit` 是 O→Fit 面积平均缩放，
+    /// 不能简单按块拼接，返回 `None` 让调用方走原整图路径。
+    ///
+    /// 块键用完整规范依赖（`target_dependencies`），摘要只作索引；命中返回共享只读
+    /// 块，租约随持有者；驱逐不提前退租。取消在每个块开始前观察。
+    ///
+    /// # Errors
+    ///
+    /// 块构造、执行或预算失败。
+    pub fn render_tiled(
+        &self,
+        plan: &RenderPlan,
+        working: &Arc<CachedImage>,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<lumicraft_core::WorkingImage>, ServiceError> {
+        use lumicraft_core::tiles::{
+            SamplingGrid, plan_stroke_signature, prefix_dependencies, target_dependencies,
+            tile_grid_for, tile_signature,
+        };
+        let target_window = match plan.target {
+            RenderTarget::Full => None,
+            RenderTarget::Region(region) => Some(region),
+            RenderTarget::Fit { .. } => return Ok(None),
+        };
+        let source = Extent::new(working.image.width(), working.image.height());
+        let grid = tile_grid_for(
+            plan,
+            source,
+            lumicraft_core::tiles::DEFAULT_TILE_WIDTH,
+            lumicraft_core::tiles::DEFAULT_TILE_HEIGHT,
+        )
+        .map_err(ServiceError::Document)?;
+        let grid_desc = SamplingGrid::of(
+            &plan.target,
+            plan.output_extent(source).map_err(ServiceError::Document)?,
+        );
+        let canonical_develop = plan.snapshot.canonical_develop();
+        let upstream = WorkKey::new(
+            "develop",
+            prefix_dependencies(&canonical_develop, &plan.contracts()),
+        );
+        let local_sig = plan_stroke_signature(plan, source);
+        // 要交付的块：Full 全部；Region 只取相交块。
+        let tiles: Vec<lumicraft_core::PixelRegion> = match target_window {
+            Some(region) => grid.covering(region),
+            None => (0..grid.rows())
+                .flat_map(|row| (0..grid.columns()).filter_map(move |col| grid.tile(col, row)))
+                .collect(),
+        };
+        let mut out = lumicraft_core::WorkingImage::zeros(
+            target_window.map_or(grid.domain.width, |r| r.width),
+            target_window.map_or(grid.domain.height, |r| r.height),
+        )
+        .map_err(|_| ServiceError::Budget("tiled_output"))?;
+        let stages = lumicraft_core::SourceStages::of(plan, &working.image).map(|s| match cancel {
+            Some(check) => s.with_cancel(check),
+            None => s,
+        });
+        for tile in tiles {
+            if cancel.is_some_and(|check| check()) {
+                return Err(ServiceError::Cancelled("tiles"));
+            }
+            let sig = tile_signature(&grid_desc, tile, plan.framing());
+            let key = WorkKey::new(
+                "target",
+                target_dependencies(plan, &grid_desc, tile, &upstream, &sig, &local_sig),
+            );
+            let block = {
+                let mut cache = lock(&self.block_cache)?;
+                cache.get(&key)
+            };
+            let piece = if let Some(hit) = block {
+                hit
+            } else {
+                let region_plan = RenderPlan::for_target(
+                    plan.recipe().clone(),
+                    &plan.snapshot,
+                    RenderTarget::Region(tile),
+                )
+                .map_err(ServiceError::Plan)?;
+                let footprint = lumicraft_core::tiles::input_footprint_for(
+                    &region_plan,
+                    source,
+                    tile,
+                    plan.c08_active(),
+                )
+                .map_err(ServiceError::Document)?;
+                let pixels = lumicraft_core::execute_plan_with_stages(
+                    &region_plan,
+                    &working.image,
+                    self.budget.config().max_pixels,
+                    stages.as_ref(),
+                )?;
+                lock(&self.block_cache)?.insert(key, pixels, footprint)?
+            };
+            // 把块拷到交付窗口的对应位置。Region 目标需要扣掉窗口起点：
+            // 块覆盖相交窗口，块左上可能早于窗口左上，用 saturating_sub 丢弃窗口外的行/列。
+            let (ox, oy) = target_window.map_or((0, 0), |r| (r.x, r.y));
+            for y in 0..piece.image.height() {
+                let dy = tile.y.saturating_add(y).saturating_sub(oy);
+                if dy >= out.height() {
+                    continue;
+                }
+                for x in 0..piece.image.width() {
+                    let dx = tile.x.saturating_add(x).saturating_sub(ox);
+                    if dx >= out.width() {
+                        continue;
+                    }
+                    let px = piece.image.pixel(x, y).unwrap_or([0.0; 4]);
+                    out.set_pixel(dx, dy, px);
+                }
+            }
+        }
+        Ok(Some(out))
     }
 
     fn working_for(

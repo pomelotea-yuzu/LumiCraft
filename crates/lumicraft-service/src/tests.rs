@@ -752,3 +752,170 @@ fn c09_budget_and_busy_errors_are_retryable_not_bad_files() {
     assert!(is_retryable(&ServiceError::Cancelled("workspace.open")));
     assert!(!is_retryable(&ServiceError::Fault("io.decode.corrupt")));
 }
+
+// ---- C31 · render_tiled 接线验证 ----
+
+#[cfg(test)]
+mod c31_tiled_tests {
+    #![allow(clippy::cast_precision_loss, clippy::default_trait_access)]
+    use super::*;
+    use lumicraft_core::{FrameGeometry, WorkingImage};
+
+    fn synthetic_work() -> WorkingImage {
+        let (w, h) = (70u32, 54u32);
+        let mut img = WorkingImage::zeros(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                img.set_pixel(
+                    x,
+                    y,
+                    [
+                        ((x * 7 + y * 3) % 256) as f32 / 255.0,
+                        ((x * 2 + y * 11) % 256) as f32 / 255.0,
+                        ((x * 13 + y * 5) % 256) as f32 / 255.0,
+                        1.0,
+                    ],
+                );
+            }
+        }
+        img
+    }
+
+    fn snapshot() -> ImagingSnapshot {
+        ImagingSnapshot {
+            source: lumicraft_core::SourceIdentity::new("c".repeat(64)),
+            source_kind: lumicraft_core::SourceKind::Ordinary,
+            params: Default::default(),
+            crop: None,
+            local_regions: Vec::new(),
+            repair_spots: Vec::new(),
+            framing: Default::default(),
+            curves: Default::default(),
+            color_mix: Default::default(),
+            external_refs: Vec::new(),
+            local_lut: None,
+            versions: lumicraft_core::ImageVersions {
+                engine: lumicraft_core::ENGINE_VERSION.into(),
+                source_interpretation: "1".into(),
+                raw_mapping: None,
+                codec_policy: "2".into(),
+            },
+            revision: 1,
+        }
+    }
+
+    fn assert_pixels_eq(a: &WorkingImage, b: &WorkingImage) {
+        assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+        for y in 0..a.height() {
+            for x in 0..a.width() {
+                assert_eq!(a.pixel(x, y).unwrap(), b.pixel(x, y).unwrap(), "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_full_matches_whole_and_warm_hits() {
+        let service = EditorService::new();
+        let snap = snapshot();
+        let plan = RenderPlan::compile(&snap, RenderTarget::Full).unwrap();
+        let working = service
+            .cache
+            .lock()
+            .unwrap()
+            .insert("test-work", synthetic_work())
+            .unwrap();
+
+        let whole = lumicraft_core::execute_plan(&plan, &working.image, u64::MAX).unwrap();
+        let tiled = service
+            .render_tiled(&plan, &working, None)
+            .unwrap()
+            .unwrap();
+        assert_pixels_eq(&whole, &tiled);
+
+        let stats1 = service.block_cache.lock().unwrap().stats();
+        assert!(stats1.inserts > 0, "首次调用应写入块缓存");
+        // 暖态重复：命中增加，输出仍逐位相等。
+        let tiled2 = service
+            .render_tiled(&plan, &working, None)
+            .unwrap()
+            .unwrap();
+        assert_pixels_eq(&whole, &tiled2);
+        let stats2 = service.block_cache.lock().unwrap().stats();
+        assert!(stats2.hits >= stats1.inserts, "暖态应命中已缓存块");
+    }
+
+    #[test]
+    fn tiled_region_matches_whole_window() {
+        let service = EditorService::new();
+        let snap = snapshot();
+        let region = lumicraft_core::PixelRegion {
+            x: 5,
+            y: 7,
+            width: 33,
+            height: 29,
+        };
+        let plan = RenderPlan::compile(&snap, RenderTarget::Region(region)).unwrap();
+        let working = service
+            .cache
+            .lock()
+            .unwrap()
+            .insert("test-work-region", synthetic_work())
+            .unwrap();
+        let whole = lumicraft_core::execute_plan(&plan, &working.image, u64::MAX).unwrap();
+        let tiled = service
+            .render_tiled(&plan, &working, None)
+            .unwrap()
+            .unwrap();
+        assert_pixels_eq(&whole, &tiled);
+    }
+
+    #[test]
+    fn fit_target_falls_back_to_none() {
+        let service = EditorService::new();
+        let snap = snapshot();
+        let plan = RenderPlan::compile(
+            &snap,
+            RenderTarget::Fit {
+                width: 32,
+                height: 24,
+            },
+        )
+        .unwrap();
+        let working = service
+            .cache
+            .lock()
+            .unwrap()
+            .insert("test-work-fit", synthetic_work())
+            .unwrap();
+        assert!(
+            service
+                .render_tiled(&plan, &working, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cancel_before_tiles_returns_cancelled() {
+        let service = EditorService::new();
+        let snap = snapshot();
+        let plan = RenderPlan::compile(&snap, RenderTarget::Full).unwrap();
+        let working = service
+            .cache
+            .lock()
+            .unwrap()
+            .insert("test-work-cancel", synthetic_work())
+            .unwrap();
+        let cancelled = || true;
+        assert!(matches!(
+            service.render_tiled(&plan, &working, Some(&cancelled)),
+            Err(ServiceError::Cancelled("tiles"))
+        ));
+    }
+
+    // 保持 FrameGeometry 导入被使用（诊断用）。
+    #[test]
+    fn frame_geometry_available() {
+        let _ = FrameGeometry::grid_of(Extent::new(2, 2), Default::default()).is_ok();
+    }
+}

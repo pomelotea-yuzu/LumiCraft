@@ -98,8 +98,8 @@ pub use repair::{
 };
 pub use tiles::{
     DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, InputFootprint, SamplingGrid, TileGrid, WorkKey,
-    input_footprint_for, prefix_dependencies, stroke_footprint, target_dependencies, tile_grid_for,
-    tile_signature,
+    input_footprint_for, plan_stroke_signature, prefix_dependencies, stroke_footprint,
+    target_dependencies, tile_grid_for, tile_signature,
 };
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 
