@@ -870,6 +870,38 @@ mod c31_tiled_tests {
     }
 
     #[test]
+    fn eviction_forces_recompute_with_identical_pixels() {
+        let service = EditorService::new();
+        let snap = snapshot();
+        let plan = RenderPlan::compile(&snap, RenderTarget::Full).unwrap();
+        let working = service
+            .cache
+            .lock()
+            .unwrap()
+            .insert("test-work-evict", synthetic_work())
+            .unwrap();
+        let first = service
+            .render_tiled(&plan, &working, None)
+            .unwrap()
+            .unwrap();
+        let stats_before = service.block_cache.lock().unwrap().stats();
+        assert!(stats_before.inserts > 0);
+        // 强制驱逐全部驻留块后重算，像素必须一致。
+        service.block_cache.lock().unwrap().clear();
+        let second = service
+            .render_tiled(&plan, &working, None)
+            .unwrap()
+            .unwrap();
+        assert_pixels_eq(&first, &second);
+        let stats_after = service.block_cache.lock().unwrap().stats();
+        assert!(
+            stats_after.inserts > stats_before.inserts,
+            "驱逐后应重新写入块"
+        );
+        assert!(stats_after.misses > stats_before.misses, "驱逐后应重新执行");
+    }
+
+    #[test]
     fn changed_recipe_does_not_hit_stale_tiles() {
         use lumicraft_core::{Domain, ParamKey, ParamValue};
         let service = EditorService::new();
