@@ -193,7 +193,8 @@ export function createLutPanel({
     try {
       const out = await invoke("prod_lut_apply", {
         req: {
-          intent: t.intent,
+          // 应用认领的是当前已接纳试用，不是新生成的意图；ticket() 只取激活/上下文/修订。
+          intent,
           token,
           candidate,
           activation: t.activation,
