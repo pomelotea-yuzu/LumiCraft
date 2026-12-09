@@ -1057,6 +1057,91 @@ mod c31_tiled_tests {
         assert_eq!(starved.choose_tile_size().unwrap(), None);
     }
 
+    /// C31-R11：同源同显影下换绑两个有效且可辨的确认分析结果，暖块不得回送
+    /// 旧蒙版像素——换绑后必须未命中并重算，结果等于 B 的整图参考且区别于 A。
+    #[test]
+    fn analysis_rebind_invalidates_warm_tiles_and_consumes_new_mask() {
+        use lumicraft_core::analysis::{AnalysisRequestKey, COVERAGE_RESULT_TYPE};
+        use lumicraft_core::{AnalysisBinding, CoverageMap, CoverageRect};
+        use std::sync::Arc as StdArc;
+
+        let service = EditorService::new();
+        let base = snapshot();
+        let working = service
+            .cache
+            .lock()
+            .unwrap()
+            .insert("test-work-analysis", synthetic_work())
+            .unwrap();
+        let key = AnalysisRequestKey {
+            source_hex: base.source.as_hex().to_string(),
+            develop_key: base.develop_key(),
+            source_size: (70, 54),
+            result_type: COVERAGE_RESULT_TYPE.to_string(),
+            provider_version: "synthetic-c31".to_string(),
+            spec_version: 1,
+        };
+        let rect = CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: 70,
+            y1: 54,
+        };
+        let samples_a: StdArc<[f32]> = (0..70 * 54)
+            .map(|i| if i % 70 < 35 { 0.9 } else { 0.1 })
+            .collect();
+        let samples_b: StdArc<[f32]> = (0..70 * 54)
+            .map(|i| if i % 70 < 35 { 0.1 } else { 0.9 })
+            .collect();
+        let bind_a = AnalysisBinding {
+            coverage: CoverageMap::new(key.clone(), 70, 54, rect, samples_a).unwrap(),
+            consumer_ev: 1.5,
+        };
+        let bind_b = AnalysisBinding {
+            coverage: CoverageMap::new(key.clone(), 70, 54, rect, samples_b).unwrap(),
+            consumer_ev: 1.5,
+        };
+        let plan_a =
+            RenderPlan::compile_with_analysis(&base, RenderTarget::Full, &[], &key, &bind_a)
+                .unwrap();
+        let plan_b =
+            RenderPlan::compile_with_analysis(&base, RenderTarget::Full, &[], &key, &bind_b)
+                .unwrap();
+
+        // A 预热：写入自己的块。
+        let a_tiled = service
+            .render_tiled(&plan_a, &working, None)
+            .unwrap()
+            .unwrap();
+        let stats_a = service.block_cache.lock().unwrap().stats();
+        assert!(stats_a.inserts > 0);
+
+        // B 换绑：不得命中 A 的暖块；结果等于 B 整图参考，且区别于 A。
+        let b_whole =
+            lumicraft_core::execute_plan_with_stages(&plan_b, &working.image, u64::MAX, None)
+                .unwrap();
+        let b_tiled = service
+            .render_tiled(&plan_b, &working, None)
+            .unwrap()
+            .unwrap();
+        assert_pixels_eq(&b_whole, &b_tiled);
+        let stats_b = service.block_cache.lock().unwrap().stats();
+        assert!(
+            stats_b.misses > stats_a.misses,
+            "换分析绑定必须未命中旧块并重算"
+        );
+        let differs = (0..a_tiled.width())
+            .flat_map(|x| (0..a_tiled.height()).map(move |y| (x, y)))
+            .any(|(x, y)| {
+                let a = a_tiled.pixel(x, y).unwrap();
+                let b = b_tiled.pixel(x, y).unwrap();
+                a.iter()
+                    .zip(b.iter())
+                    .any(|(av, bv)| (av - bv).abs() > 1e-4)
+            });
+        assert!(differs, "两个可辨分析结果必须产生不同像素，不得回送旧蒙版");
+    }
+
     /// 缩块后逐块拼接仍与整图逐位相等，且分配前预租与缓存驻留不双重计费。
     #[test]
     fn shrunk_tiles_stitch_equal_and_lease_not_double_counted() {

@@ -1221,4 +1221,73 @@ mod binding_in_key_tests {
             plan_a2.recipe().canonical_no_local()
         );
     }
+
+    /// C31-R11：同源同显影下换绑两个都有效、但作用像素可辨的确认分析结果，
+    /// 块键的全局部分必须改变——暖块不得回送旧蒙版像素。这里在块键契约层
+    /// 钉住消费端失效条件（内容与 `consumer_ev` 都进键）。
+    #[test]
+    fn analysis_rebind_changes_block_key_global_part() {
+        use crate::analysis::{AnalysisBinding, AnalysisRequestKey, COVERAGE_RESULT_TYPE};
+        use crate::{CoverageMap, CoverageRect, RenderTarget};
+
+        let base = snap();
+        let key = AnalysisRequestKey {
+            source_hex: base.source.as_hex().to_string(),
+            develop_key: base.develop_key(),
+            source_size: (70, 54),
+            result_type: COVERAGE_RESULT_TYPE.to_string(),
+            provider_version: "synthetic-1".to_string(),
+            spec_version: 1,
+        };
+        let rect = CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: 70,
+            y1: 54,
+        };
+        // 两块内容明显不同（左半全权重 vs 右半全权重），都是合法 [0,1] 样本。
+        let samples_a: Arc<[f32]> = (0..70 * 54)
+            .map(|i| if i % 70 < 35 { 0.9 } else { 0.1 })
+            .collect();
+        let samples_b: Arc<[f32]> = (0..70 * 54)
+            .map(|i| if i % 70 < 35 { 0.1 } else { 0.9 })
+            .collect();
+        let cov_a = CoverageMap::new(key.clone(), 70, 54, rect, samples_a).unwrap();
+        let cov_b = CoverageMap::new(key.clone(), 70, 54, rect, samples_b).unwrap();
+        assert_ne!(
+            cov_a.content_id(),
+            cov_b.content_id(),
+            "两份结果内容必须可辨"
+        );
+        let bind_a = AnalysisBinding {
+            coverage: cov_a,
+            consumer_ev: 1.0,
+        };
+        let bind_b = AnalysisBinding {
+            coverage: cov_b,
+            consumer_ev: 1.0,
+        };
+
+        let plan_a =
+            RenderPlan::compile_with_analysis(&base, RenderTarget::Full, &[], &key, &bind_a)
+                .unwrap();
+        let plan_b =
+            RenderPlan::compile_with_analysis(&base, RenderTarget::Full, &[], &key, &bind_b)
+                .unwrap();
+        assert_ne!(
+            plan_a.recipe().canonical_no_local(),
+            plan_b.recipe().canonical_no_local(),
+            "换分析绑定必须改变块键全局部分，暖块不得回送旧蒙版像素"
+        );
+        // 同一绑定重编译身份不变。
+        let plan_a2 =
+            RenderPlan::compile_with_analysis(&base, RenderTarget::Full, &[], &key, &bind_a)
+                .unwrap();
+        assert_eq!(
+            plan_a.recipe().canonical_no_local(),
+            plan_a2.recipe().canonical_no_local()
+        );
+        // 显影键不受分析绑定影响：重算应是块级，不是重新显影。
+        assert_eq!(plan_a.develop_key(), plan_b.develop_key());
+    }
 }
