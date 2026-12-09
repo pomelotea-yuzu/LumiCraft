@@ -123,6 +123,7 @@ impl EditorService {
             snapshot,
             inputs,
             local_lut,
+            person.clone(),
             None,
             None,
         )?;
@@ -309,6 +310,7 @@ impl EditorService {
             snapshot,
             inputs,
             local_lut,
+            person.clone(),
             None,
             None,
         )?;

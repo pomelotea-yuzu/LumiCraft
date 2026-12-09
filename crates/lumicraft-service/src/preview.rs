@@ -308,12 +308,13 @@ impl PreviewGate {
             snapshot,
             inputs,
             None,
+            None,
             analysis,
             analysis_binding,
         )
     }
 
-    /// 同 [`Self::request`]，另把已核验 LUT 绑定冻结进票；执行侧只认票内持有者。
+    /// 同 [`Self::request`]，另把已核验 LUT 与人物绑定冻结进票；执行侧只认票内持有者。
     ///
     /// # Errors
     ///
@@ -328,6 +329,7 @@ impl PreviewGate {
         snapshot: lumicraft_core::ImagingSnapshot,
         inputs: Vec<Arc<lumicraft_core::BoundInput>>,
         local_lut: Option<lumicraft_core::VerifiedLut>,
+        person: Option<crate::person::PersonAttachment>,
         analysis: Option<(u64, Arc<BudgetLease>)>,
         analysis_binding: Option<lumicraft_core::AnalysisBinding>,
     ) -> Result<PreviewDecision, ServiceError> {
@@ -363,7 +365,7 @@ impl PreviewGate {
             local_lut,
             analysis,
             analysis_binding,
-            person: None,
+            person,
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
