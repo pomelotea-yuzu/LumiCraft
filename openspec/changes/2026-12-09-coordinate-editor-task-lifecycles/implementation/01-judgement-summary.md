@@ -1,7 +1,7 @@
 # C32 · 实施摘要 · 判据对照与边界（T15，2026-12-09）
 
-工作树：`main`，8 段本地提交均未 push，每段 `./scripts/check.sh` = `all gates: ok`。
-提交序：`3b4bc99` 底座 → `ea9fbde` 诊断 → `fbdc189` 交互准入 → `46263c3` 三类准入 → `78a87ab` 发布记录 → `b3b4025` 出片核对 → `e846de3` 帧仲裁 → `c52c959` 定向测试。
+工作树：`main`，10 段本地提交均未 push，每段 `./scripts/check.sh` = `all gates: ok`。
+提交序：`3b4bc99` 底座 → `ea9fbde` 诊断 → `fbdc189` 交互准入 → `46263c3` 三类准入 → `78a87ab` 发布记录 → `b3b4025` 出片核对 → `e846de3` 帧仲裁 → `c52c959` 定向测试 → `3337d2c` 摘要 → `f6d5d9a` 子进程中断。
 
 ## 重要实现决策（影响判据读法）
 
@@ -39,7 +39,7 @@
 | 在途发布者只显示「正在落定」、退出后才开放核对 | `publish_journal::in_flight_blocks_settlement_until_publisher_exits`；`reconcile_publishes` 的 `in_flight` 分支 | pass |
 | 目标内容不符/缺失不可证 | `publish_journal::verify_target_requires_matching_content_and_regular_file` | pass |
 | 工作区单写所有权：重开需先 close_archive | `c32_publish_journal` 集成测试中 `Archive(Busy)` 反例（先 close 才重开） | pass |
-| 发布者进程中断（链接前/链接后回执前）子进程验证 | 未做子进程中断自动化；只做了同进程重开 | untested（T12 未做） |
+| 发布者进程中断（链接前/链接后回执前）子进程验证 | `c32_publish_journal::crash_after_intent_reopen_shows_settling_then_reviewable`、`crash_after_link_reopen_reconciles_to_published`：正式发布路径子进程 abort 两条临界点，`publish_journal` 按 PID 存活判定使崩溃后转可核对 | pass |
 | 发布交界 GUI 状态显示/显式核对 | `export_controller.test.js::C32 发布核对区按状态显示...` 8/8；`prod_publish_reconcile` 命令 | pass（单测）；真 GUI untested |
 
 ## C32-04 · 账本与诊断可复核、不泄漏私人内容
@@ -55,10 +55,9 @@
 
 ## 未完成任务与边界（如实保留）
 
-- **T12 进程中断子进程验证**：未做。发布记录的同进程重开通过，但「链接前 kill」「链接成功回执未写后 kill」两条子进程轨迹未自动化。
-- **T13 正式 Release 构建 / T14 真机 GUI 联跑**：未做。当前沙箱 GUI 受限；C32-01 真机腿（三类同跑各自进展）与 C32-03 真 GUI 核对均无证据。
+- **T13 正式 Release 构建 / T14 真机 GUI 联跑**：未做（用户指示 T12 后停）。当前沙箱 GUI 受限；C32-01 真机腿（三类同跑各自进展）与 C32-03 真 GUI 核对均无证据。
 - **T11 部分腿**：外层超时→后移交→始终不应答、同 key 重复 ACK 补发的进程级定点未新增（复用 C31/FIX06 既有证据，本轮未改其退租语义）。
 - **字节级争用的正式入口贯穿**：API 已备，因 C08 历史判据未在正式入口启用；若 T14 实机显示默认额度下无真实字节争用，需按提案 T01 登记受控额度或判据不足。
 - **旧探针脱敏**：`trace.rs` 的 `detail` 与 production 日志入口仍可写自由文本；C32 新增账本已脱敏，但「纳入 C32 证据链的原探针也改受控字段」未做。
 
-因此 C32-01～04 **未全部取证完成**，按红线不勾选 T12–T16、不归档、不代签 C23/C24。已完成的 8 段均为可回归的独立提交。
+因此 C32-01～04 **未全部取证完成**（仅真机腿缺证），按红线不勾选 T13/T14/T16、不归档、不代签 C23/C24。已完成的 10 段均为可回归的独立提交。
