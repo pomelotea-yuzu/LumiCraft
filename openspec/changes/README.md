@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C31 · 按依赖重算与分块执行](2026-12-09-execute-incremental-tiled-rendering/proposal.md)（双审通过，待授权实施）：正式 CPU 路径的依赖复用、准确块／带执行与缓冲租约；16 项任务、4 个验收主题均待执行。
+暂无。
 
 ## 已归档与替代记录
+
+- [C31 · 按依赖重算与分块执行](archive/2026-12-09-execute-incremental-tiled-rendering/HANDOFF.md)（已归档，2026-12-09）：正式 CPU 路径按真实依赖复用与失效、准确目标块执行、块内减少中间量、分配前计费与最后持有者退租；T01–T16 全部完成，C31-01～04 有逐项证据。T14 真 GUI 由 t14 10/10 + t14b 11/11 + t14c 19/19 合起来覆盖；T08 未应答帧进程级三腿 23/23；门禁全绿。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)。不代签 C23/C32/C24。
 
 - [C14 · 本地人物选择与确认分析闭环](archive/2026-12-08-deliver-local-person-selection/HANDOFF.md)（已归档，2026-12-09）：真实离线单人选区、确认蒙版续修与恢复、与 LUT 同票冻结；Q-010 应用图标同包解决。C14-01～05 有同包真 GUI 33/33 与门禁全绿证据，不代签 C24。增量规范并入 [analysis-results](../specs/analysis-results/spec.md)、[local-adjustments](../specs/local-adjustments/spec.md)、[export-workflow](../specs/export-workflow/spec.md) 与 [desktop-editor-shell](../specs/desktop-editor-shell/spec.md)。
 
