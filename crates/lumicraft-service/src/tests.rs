@@ -870,6 +870,66 @@ mod c31_tiled_tests {
     }
 
     #[test]
+    fn changed_recipe_does_not_hit_stale_tiles() {
+        use lumicraft_core::{Domain, ParamKey, ParamValue};
+        let service = EditorService::new();
+        let working = service
+            .cache
+            .lock()
+            .unwrap()
+            .insert("test-work-recipe", synthetic_work())
+            .unwrap();
+
+        let mut snap_a = snapshot();
+        snap_a
+            .params
+            .insert(
+                &ParamKey::new(Domain::Tone, "contrast"),
+                ParamValue::F32(0.1),
+                lumicraft_core::SourceKind::Ordinary,
+            )
+            .unwrap();
+        let mut snap_b = snapshot();
+        snap_b
+            .params
+            .insert(
+                &ParamKey::new(Domain::Tone, "contrast"),
+                ParamValue::F32(0.5),
+                lumicraft_core::SourceKind::Ordinary,
+            )
+            .unwrap();
+        let plan_a = RenderPlan::compile(&snap_a, RenderTarget::Full).unwrap();
+        let plan_b = RenderPlan::compile(&snap_b, RenderTarget::Full).unwrap();
+        assert_ne!(plan_a.plan_id, plan_b.plan_id);
+
+        // A 先预热缓存。
+        let a_tiled = service
+            .render_tiled(&plan_a, &working, None)
+            .unwrap()
+            .unwrap();
+        let stats_a = service.block_cache.lock().unwrap().stats();
+        assert!(stats_a.inserts > 0);
+
+        // B 随后渲染：不得命中 A 的块，输出须等于 B 的整图参考。
+        let b_whole = lumicraft_core::execute_plan(&plan_b, &working.image, u64::MAX).unwrap();
+        let b_tiled = service
+            .render_tiled(&plan_b, &working, None)
+            .unwrap()
+            .unwrap();
+        assert_pixels_eq(&b_whole, &b_tiled);
+        assert_ne!(
+            a_tiled.pixel(3, 3).unwrap(),
+            b_tiled.pixel(3, 3).unwrap(),
+            "不同配方必须产生不同像素"
+        );
+        let stats_b = service.block_cache.lock().unwrap().stats();
+        assert!(
+            stats_b.misses > stats_a.misses,
+            "换配方必须未命中旧块并重算"
+        );
+    }
+
+    #[test]
     fn fit_target_falls_back_to_none() {
         let service = EditorService::new();
         let snap = snapshot();

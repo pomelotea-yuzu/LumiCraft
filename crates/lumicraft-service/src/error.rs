@@ -128,7 +128,12 @@ impl From<PlanError> for ServiceError {
 
 impl From<ExecError> for ServiceError {
     fn from(value: ExecError) -> Self {
-        Self::Exec(value)
+        // C31/T09：执行侧中止必须映到正式 Cancelled，冻结批项按 Cancelled 终态
+        // 释放票；若留作 Exec，中途取消会被误判 Failed 并走另一套票持有规则。
+        match value {
+            ExecError::Cancelled => Self::Cancelled("exec"),
+            other => Self::Exec(other),
+        }
     }
 }
 
@@ -148,6 +153,15 @@ impl From<lumicraft_io::CubeError> for ServiceError {
 mod tests {
     use super::*;
     use lumicraft_io::{IoErrorCode, Stage};
+
+    #[test]
+    fn exec_cancelled_maps_to_formal_cancelled() {
+        let e = ServiceError::from(ExecError::Cancelled);
+        assert_eq!(e, ServiceError::Cancelled("exec"));
+        // 真实执行错误仍保留 Exec 分类，不混为取消。
+        let other = ServiceError::from(ExecError::Overflow);
+        assert!(matches!(other, ServiceError::Exec(_)));
+    }
 
     #[test]
     fn stable_codes_keep_io_identity_and_never_carry_paths() {

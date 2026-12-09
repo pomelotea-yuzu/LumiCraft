@@ -171,6 +171,12 @@ impl BlockCache {
         self.stats
     }
 
+    /// 驻留上限字节数，供调用方在预算紧时决定是否走块复用。
+    #[must_use]
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
     fn drop_entry(&mut self, key: &WorkKey) {
         let slot = (key.kind.to_string(), key.index().to_string());
         if let Some(bucket) = self.buckets.get_mut(&slot)

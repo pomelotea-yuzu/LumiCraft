@@ -1485,7 +1485,12 @@ impl EditorService {
             Some(check) => stages.with_cancel(check),
             None => stages,
         });
-        // 计划里带着裁剪与局部渐变：预览与导出都从同一份 RenderPlan 取值执行
+        // 计划里带着裁剪与局部渐变：预览与导出都从同一份 RenderPlan 取值执行。
+        // C31：Full/Region 走按依赖复用的块执行；Fit 回退整图。原片重验与票门
+        // 已在 render 之前完成，块键只从这份票内 plan 派生，不读当前工作区。
+        if let Some(tiled) = self.render_tiled(&plan, &working, cancel)? {
+            return Ok(tiled);
+        }
         Ok(execute_plan_with_stages(
             &plan,
             &working.image,
@@ -1542,6 +1547,15 @@ impl EditorService {
             RenderTarget::Region(region) => Some(region),
             RenderTarget::Fit { .. } => return Ok(None),
         };
+        // 预算紧时不缓存（D1）：工作图本身就超过块缓存驻留上限时，块无法驻留，
+        // 逐块 insert 的临时租约会和执行输出挤占同一 Work 额度，反而把可完成的
+        // 执行拒掉。此时整图路径更省，回退它，不改变精度或效果。
+        let work_bytes = u64::try_from(working.image.as_slice().len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(std::mem::size_of::<f32>()).unwrap_or(4));
+        if work_bytes > self.block_cache.lock().map_or(0, |c| c.max_bytes()) {
+            return Ok(None);
+        }
         let source = Extent::new(working.image.width(), working.image.height());
         let grid = tile_grid_for(
             plan,
