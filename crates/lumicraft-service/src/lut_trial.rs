@@ -291,7 +291,10 @@ impl EditorService {
                 || trial.intent != intent
                 || trial.preset_id != format!("lut-candidate-{candidate}")
             {
-                return Err(ServiceError::Stale("trial.candidate"));
+                return Err(ServiceError::Fault(format!(
+                    "trial.candidate req(intent={intent},candidate={candidate},token={token}) actual({},{},{})",
+                    trial.intent, trial.preset_id, trial.token
+                )));
             }
             let binding = state.binding.clone().ok_or(ServiceError::NoSession)?;
             let variant_id = state
