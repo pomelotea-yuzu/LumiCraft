@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::budget::{BudgetKind, Reservation, ResourceBudget};
 use crate::error::ServiceError;
+use crate::ledger::{LedgerPhase, OwnerKind};
 
 /// 三类正式工作。每类有独立工作位，共享同一账本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -127,6 +128,24 @@ impl Scheduler {
         }
     }
 
+    /// 记录一条任务生命周期事件。诊断 sink 只写入有界缓冲，不回调调度器或业务。
+    /// 代次由调用方从已持有的 guard 传入，避免重入调度锁（C32 D2/R03）。
+    fn log_task(&self, id: TaskId, phase: LedgerPhase, code: &'static str, generation: u64) {
+        if let Some(ledger) = self.budget.ledger() {
+            ledger.emit(
+                phase,
+                id.get(),
+                OwnerKind::Task,
+                "none",
+                0,
+                0,
+                0,
+                generation,
+                code,
+            );
+        }
+    }
+
     /// 请求准入一类工作。重工作开始前调用；排队项不占工作位。
     ///
     /// `key` 相同的待取项会被新请求替换（`Latest` 合并），用于同上下文连续草稿。
@@ -175,11 +194,13 @@ impl Scheduler {
         }
         insert_by_priority(queue, pending);
         guard.generation = guard.generation.wrapping_add(1);
+        self.log_task(id, LedgerPhase::Queue, class.as_str(), guard.generation);
 
         loop {
             if guard.cancelled.remove(&id) {
                 drop_from_queue(&mut guard, idx, id);
                 guard.terminals.insert(id, "cancelled");
+                self.log_task(id, LedgerPhase::Cancel, "task", guard.generation);
                 self.wake.notify_all();
                 return Err(ServiceError::Cancelled("task"));
             }
@@ -189,7 +210,7 @@ impl Scheduler {
                     .front()
                     .map_or_else(Vec::new, |p| p.demand.clone());
                 match self.budget.reserve(&demand) {
-                    Ok(reservation) => {
+                    Ok(mut reservation) => {
                         let key = guard.queues[idx]
                             .pop_front()
                             .map_or_else(String::new, |p| p.key);
@@ -197,6 +218,9 @@ impl Scheduler {
                         guard.generation = guard.generation.wrapping_add(1);
                         guard.admitted.insert(id, class);
                         guard.admission_order.push((class, key));
+                        // 让预留的拆借与归还事件回链到同一任务身份。
+                        reservation.bind_task(id.get());
+                        self.log_task(id, LedgerPhase::Admit, class.as_str(), guard.generation);
                         drop(guard);
                         return Ok(Permit {
                             id,
@@ -209,6 +233,7 @@ impl Scheduler {
                     Err(ServiceError::BudgetOverLimit(kind)) => {
                         drop_from_queue(&mut guard, idx, id);
                         guard.terminals.insert(id, "rejected_over_limit");
+                        self.log_task(id, LedgerPhase::Terminal, "over_limit", guard.generation);
                         return Err(ServiceError::BudgetOverLimit(kind));
                     }
                     Err(ServiceError::Budget(_)) => {
@@ -225,6 +250,7 @@ impl Scheduler {
             if now >= deadline {
                 drop_from_queue(&mut guard, idx, id);
                 guard.terminals.insert(id, "wait_timeout");
+                self.log_task(id, LedgerPhase::Terminal, "wait_timeout", guard.generation);
                 return Err(ServiceError::Busy("task_wait"));
             }
             let (next, _) = self
@@ -328,15 +354,20 @@ impl Scheduler {
 
     fn release(&self, id: TaskId, class: TaskClass, reservation: Option<Reservation>) {
         let idx = class.index();
-        if let Ok(mut guard) = self.inner.lock() {
+        let generation = if let Ok(mut guard) = self.inner.lock() {
             guard.workers[idx] = guard.workers[idx].saturating_sub(1);
             guard.generation = guard.generation.wrapping_add(1);
             guard.admitted.remove(&id);
             guard.terminals.insert(id, "completed");
-        }
+            guard.generation
+        } else {
+            0
+        };
         // 锁外归还额度；Reservation 的 Drop 会推进预算代次并唤醒预算等候者。
         drop(reservation);
-        // 最后唤醒调度等候者：此时工作位与额度都已归还。
+        // 任务逻辑终态：工作位与额度都已归还，尾段释放已发生。
+        self.log_task(id, LedgerPhase::Terminal, "completed", generation);
+        // 最后唤醒调度等候者。
         self.wake.notify_all();
     }
 }

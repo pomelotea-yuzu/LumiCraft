@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use lumicraft_core::estimate_bytes;
 
 use crate::error::ServiceError;
+use crate::ledger::{LedgerLog, LedgerPhase, OwnerKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetKind {
@@ -107,6 +108,17 @@ pub struct BudgetSnapshot {
     pub rejects: u64,
 }
 
+/// 某分项的高水位，供账本事件记录事件后的同账本峰值（D5）。
+fn peak_of(snap: &BudgetSnapshot, kind: BudgetKind) -> u64 {
+    match kind {
+        BudgetKind::External => snap.peak_external,
+        BudgetKind::Work => snap.peak_work,
+        BudgetKind::PreviewFrame => snap.peak_frame,
+        BudgetKind::IpcCopy => snap.peak_ipc,
+        _ => snap.used(kind),
+    }
+}
+
 impl BudgetSnapshot {
     fn used(self, kind: BudgetKind) -> u64 {
         match kind {
@@ -171,6 +183,8 @@ pub struct ResourceBudget {
     config: BudgetConfig,
     state: Arc<Mutex<BudgetState>>,
     wake: Arc<Condvar>,
+    /// C32 D5：可选的结构化账本日志。产品服务构造时注入；独立单测可不带。
+    ledger: Option<Arc<LedgerLog>>,
 }
 
 impl ResourceBudget {
@@ -180,6 +194,49 @@ impl ResourceBudget {
             config,
             state: Arc::new(Mutex::new(BudgetState::default())),
             wake: Arc::new(Condvar::new()),
+            ledger: None,
+        }
+    }
+
+    /// 注入账本日志，返回自身以便链式构造。所有后续预留/租约事件都进同一日志。
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: Arc<LedgerLog>) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    #[must_use]
+    pub const fn ledger(&self) -> Option<&Arc<LedgerLog>> {
+        self.ledger.as_ref()
+    }
+
+    /// 记录一条账本事件；未注入日志时是空操作。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "账本事件一次带全部分项与身份字段"
+    )]
+    fn log(
+        &self,
+        guard: &MutexGuard<'_, BudgetState>,
+        phase: LedgerPhase,
+        task_id: u64,
+        owner: OwnerKind,
+        kind: BudgetKind,
+        bytes: u64,
+        code: &'static str,
+    ) {
+        if let Some(ledger) = &self.ledger {
+            ledger.emit(
+                phase,
+                task_id,
+                owner,
+                kind.as_str(),
+                bytes,
+                guard.snapshot.used(kind),
+                peak_of(&guard.snapshot, kind),
+                guard.generation,
+                code,
+            );
         }
     }
 
@@ -217,19 +274,48 @@ impl ResourceBudget {
         let used = guard.snapshot.used(kind);
         if bytes > limit {
             guard.snapshot.rejects += 1;
+            self.log(
+                &guard,
+                LedgerPhase::ReserveFail,
+                0,
+                OwnerKind::Lease,
+                kind,
+                bytes,
+                "over_limit",
+            );
             return Err(ServiceError::BudgetOverLimit(kind.as_str()));
         }
         if bytes > limit.saturating_sub(used) {
             guard.snapshot.rejects += 1;
+            self.log(
+                &guard,
+                LedgerPhase::ReserveFail,
+                0,
+                OwnerKind::Lease,
+                kind,
+                bytes,
+                "squeeze",
+            );
             return Err(ServiceError::Budget(kind.as_str()));
         }
         guard.snapshot.add(kind, bytes);
+        self.log(
+            &guard,
+            LedgerPhase::Reserve,
+            0,
+            OwnerKind::Lease,
+            kind,
+            bytes,
+            "ok",
+        );
         drop(guard);
         Ok(BudgetLease::new(
             kind,
             bytes,
             Arc::clone(&self.state),
             Arc::clone(&self.wake),
+            self.ledger.clone(),
+            0,
         ))
     }
 
@@ -247,12 +333,47 @@ impl ResourceBudget {
             .state
             .lock()
             .map_err(|_| ServiceError::Fault("budget_lock"))?;
-        let entries = self.reserve_locked(&mut guard, spec)?;
+        let entries = match self.reserve_locked(&mut guard, spec) {
+            Ok(entries) => entries,
+            Err(error) => {
+                // 失败分项记 ReserveFail，稳定码区分硬超限与暂时挤占。
+                if let Some((kind, bytes)) = spec.first() {
+                    let code = if matches!(error, ServiceError::BudgetOverLimit(_)) {
+                        "over_limit"
+                    } else {
+                        "squeeze"
+                    };
+                    self.log(
+                        &guard,
+                        LedgerPhase::ReserveFail,
+                        0,
+                        OwnerKind::Reservation,
+                        *kind,
+                        *bytes,
+                        code,
+                    );
+                }
+                return Err(error);
+            }
+        };
+        for &(kind, bytes) in &entries {
+            self.log(
+                &guard,
+                LedgerPhase::Reserve,
+                0,
+                OwnerKind::Reservation,
+                kind,
+                bytes,
+                "ok",
+            );
+        }
         drop(guard);
         Ok(Reservation::new(
             entries,
             Arc::clone(&self.state),
             Arc::clone(&self.wake),
+            self.ledger.clone(),
+            0,
         ))
     }
 
@@ -310,14 +431,41 @@ impl ResourceBudget {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(ServiceError::Fault("wait_deadline"))?;
+        let mut waited = false;
         loop {
             match self.reserve_locked(&mut guard, spec) {
                 Ok(entries) => {
+                    if waited {
+                        for &(kind, bytes) in &entries {
+                            self.log(
+                                &guard,
+                                LedgerPhase::Wake,
+                                0,
+                                OwnerKind::Reservation,
+                                kind,
+                                bytes,
+                                "ok",
+                            );
+                        }
+                    }
+                    for &(kind, bytes) in &entries {
+                        self.log(
+                            &guard,
+                            LedgerPhase::Reserve,
+                            0,
+                            OwnerKind::Reservation,
+                            kind,
+                            bytes,
+                            "ok",
+                        );
+                    }
                     drop(guard);
                     return Ok(Reservation::new(
                         entries,
                         Arc::clone(&self.state),
                         Arc::clone(&self.wake),
+                        self.ledger.clone(),
+                        0,
                     ));
                 }
                 Err(ServiceError::Budget(_)) => {}
@@ -327,7 +475,28 @@ impl ResourceBudget {
             let now = Instant::now();
             if now >= deadline {
                 guard.snapshot.rejects += 1;
+                self.log(
+                    &guard,
+                    LedgerPhase::ReserveFail,
+                    0,
+                    OwnerKind::Reservation,
+                    spec.first().map_or(BudgetKind::Work, |(k, _)| *k),
+                    0,
+                    "wait_timeout",
+                );
                 return Err(ServiceError::Budget("wait_timeout"));
+            }
+            if !waited {
+                self.log(
+                    &guard,
+                    LedgerPhase::Wait,
+                    0,
+                    OwnerKind::Reservation,
+                    spec.first().map_or(BudgetKind::Work, |(k, _)| *k),
+                    0,
+                    "squeeze",
+                );
+                waited = true;
             }
             let (next, _) = self
                 .wake
@@ -344,9 +513,30 @@ impl ResourceBudget {
         self.state.lock().map_or(0, |g| g.generation)
     }
 
-    fn release(state: &mut BudgetState, kind: BudgetKind, bytes: u64, wake: &Condvar) {
+    fn release(
+        state: &mut BudgetState,
+        kind: BudgetKind,
+        bytes: u64,
+        wake: &Condvar,
+        ledger: Option<&Arc<LedgerLog>>,
+        task_id: u64,
+        owner: OwnerKind,
+    ) {
         state.snapshot.sub(kind, bytes);
         state.generation = state.generation.wrapping_add(1);
+        if let Some(ledger) = ledger {
+            ledger.emit(
+                LedgerPhase::Release,
+                task_id,
+                owner,
+                kind.as_str(),
+                bytes,
+                state.snapshot.used(kind),
+                peak_of(&state.snapshot, kind),
+                state.generation,
+                "ok",
+            );
+        }
         wake.notify_all();
     }
 
@@ -381,6 +571,9 @@ pub struct BudgetLease {
     bytes: u64,
     budget: Arc<Mutex<BudgetState>>,
     wake: Arc<Condvar>,
+    /// C32 D5：账本日志与任务身份，归还时发 Release 事件；单测可为 None。
+    ledger: Option<Arc<LedgerLog>>,
+    task_id: u64,
 }
 
 impl BudgetLease {
@@ -389,12 +582,16 @@ impl BudgetLease {
         bytes: u64,
         budget: Arc<Mutex<BudgetState>>,
         wake: Arc<Condvar>,
+        ledger: Option<Arc<LedgerLog>>,
+        task_id: u64,
     ) -> Self {
         Self {
             kind,
             bytes,
             budget,
             wake,
+            ledger,
+            task_id,
         }
     }
 
@@ -402,12 +599,25 @@ impl BudgetLease {
     pub const fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    /// 关联一个任务身份，供归还事件回链。
+    pub fn bind_task(&mut self, task_id: u64) {
+        self.task_id = task_id;
+    }
 }
 
 impl Drop for BudgetLease {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.budget.lock() {
-            ResourceBudget::release(&mut guard, self.kind, self.bytes, &self.wake);
+            ResourceBudget::release(
+                &mut guard,
+                self.kind,
+                self.bytes,
+                &self.wake,
+                self.ledger.as_ref(),
+                self.task_id,
+                OwnerKind::Lease,
+            );
         }
     }
 }
@@ -420,6 +630,8 @@ pub struct Reservation {
     entries: Vec<(BudgetKind, u64)>,
     budget: Arc<Mutex<BudgetState>>,
     wake: Arc<Condvar>,
+    ledger: Option<Arc<LedgerLog>>,
+    task_id: u64,
 }
 
 impl Reservation {
@@ -427,12 +639,21 @@ impl Reservation {
         entries: Vec<(BudgetKind, u64)>,
         budget: Arc<Mutex<BudgetState>>,
         wake: Arc<Condvar>,
+        ledger: Option<Arc<LedgerLog>>,
+        task_id: u64,
     ) -> Self {
         Self {
             entries,
             budget,
             wake,
+            ledger,
+            task_id,
         }
+    }
+
+    /// 关联任务身份，供拆借与归还事件回链到同一执行任务。
+    pub fn bind_task(&mut self, task_id: u64) {
+        self.task_id = task_id;
     }
 
     /// 从预留中移交一项给实际分配点。账本占用已在预留时计入，此处不再增加，
@@ -451,11 +672,26 @@ impl Reservation {
             return Err(ServiceError::Fault("reserve.bytes"));
         }
         entry.1 -= bytes;
+        if let (Some(ledger), Ok(guard)) = (&self.ledger, self.budget.lock()) {
+            ledger.emit(
+                LedgerPhase::Take,
+                self.task_id,
+                OwnerKind::Lease,
+                kind.as_str(),
+                bytes,
+                guard.snapshot.used(kind),
+                peak_of(&guard.snapshot, kind),
+                guard.generation,
+                "ok",
+            );
+        }
         Ok(BudgetLease::new(
             kind,
             bytes,
             Arc::clone(&self.budget),
             Arc::clone(&self.wake),
+            self.ledger.clone(),
+            self.task_id,
         ))
     }
 
@@ -474,7 +710,15 @@ impl Drop for Reservation {
         if let Ok(mut guard) = self.budget.lock() {
             for &(kind, bytes) in &self.entries {
                 if bytes > 0 {
-                    ResourceBudget::release(&mut guard, kind, bytes, &self.wake);
+                    ResourceBudget::release(
+                        &mut guard,
+                        kind,
+                        bytes,
+                        &self.wake,
+                        self.ledger.as_ref(),
+                        self.task_id,
+                        OwnerKind::Reservation,
+                    );
                 }
             }
         }

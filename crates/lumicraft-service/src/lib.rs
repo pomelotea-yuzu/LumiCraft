@@ -32,6 +32,7 @@ mod fix03_tests;
 mod fix05_tests;
 pub mod frame;
 pub mod gesture;
+pub mod ledger;
 pub mod lut;
 mod lut_trial;
 pub mod patch;
@@ -109,6 +110,7 @@ pub use gesture::{
     CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,
     MAX_UNDO_HISTORY, RevisionRecord,
 };
+pub use ledger::{LedgerEvent, LedgerLog, LedgerPhase, OwnerKind as LedgerOwner};
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
 pub use lut::LutImport;
 pub use lut_trial::LutTrialAck;
@@ -298,6 +300,8 @@ pub enum ArchiveNote {
 #[derive(Debug)]
 pub struct EditorService {
     budget: Arc<ResourceBudget>,
+    /// C32 D5 · 结构化账本事件日志：预算预留/拆借/归还与任务生命周期共用一份。
+    ledger: Arc<LedgerLog>,
     /// C32 · 三类正式工作统一准入：与 `budget` 共用同一账本，交互/交付/分析各有
     /// 独立有界工作位；重工作开始前在此取得凭证，排队不占工作位。
     scheduler: Arc<Scheduler>,
@@ -386,13 +390,15 @@ impl EditorService {
     #[must_use]
     pub fn with_config(config: BudgetConfig, faults: FaultInjector) -> Self {
         let config = faults.budget_override.unwrap_or(config);
-        let budget = Arc::new(ResourceBudget::new(config));
+        let ledger = Arc::new(LedgerLog::new());
+        let budget = Arc::new(ResourceBudget::new(config).with_ledger(Arc::clone(&ledger)));
         let cache_bytes = config.max_work_bytes;
         let block_cache_bytes = cache_bytes / 8;
         Self {
             cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
             block_cache: Mutex::new(block_cache::BlockCache::new(&budget, block_cache_bytes)),
             scheduler: Arc::new(Scheduler::new(Arc::clone(&budget))),
+            ledger,
             budget,
             faults,
             state: Mutex::new(ServiceState::default()),
@@ -467,6 +473,12 @@ impl EditorService {
     #[must_use]
     pub const fn scheduler(&self) -> &Arc<Scheduler> {
         &self.scheduler
+    }
+
+    /// C32-04：账本事件日志的只读引用，供核对阶段、短峰、退租与缺段。
+    #[must_use]
+    pub const fn ledger(&self) -> &Arc<LedgerLog> {
+        &self.ledger
     }
 
     /// FIX03 隔离测试：安装相位握手探针。产品构建没有这个方法。
