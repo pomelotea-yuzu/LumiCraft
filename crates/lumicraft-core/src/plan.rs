@@ -569,6 +569,19 @@ impl ImagingSnapshot {
         digest(&self.canonical())
     }
 
+    /// 块键用的**不含局部笔画**的配方身份（C31、T04）。
+    ///
+    /// 与 [`Self::imaging_id`] 的区别：排除 `local` 选区逐笔内容，只保留源、显影、
+    /// 调色、LUT、曲线、混色、构图等上游依赖。块键再叠加"与该块足迹相交的笔画签名"
+    /// 后才是完整身份，因此改一笔只失效相交块，不击穿所有块（C31-01）。
+    /// 注意：这是**成像语义**身份，不替代方案／修订身份，也不代替冻结票校验。
+    #[must_use]
+    pub fn canonical_without_local(&self) -> Vec<String> {
+        let mut snapshot = self.clone();
+        snapshot.local_regions.clear();
+        snapshot.canonical()
+    }
+
     /// 身份的规范文本。抽出来是为了让测试能直接断言"顺序无关"，而不是只看摘要相等。
     #[must_use]
     pub fn canonical(&self) -> Vec<String> {

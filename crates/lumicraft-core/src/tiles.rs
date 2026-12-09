@@ -481,7 +481,9 @@ pub fn target_dependencies(
     tile_signature: &str,
     local_signature: &str,
 ) -> Vec<String> {
-    let mut deps = vec![plan.plan_id.clone()];
+    // 全局部分用"不含局部笔画"的配方规范身份，而不是整个 plan_id：
+    // plan_id 含全部选区，改一笔会让所有块失效，违反 C31-01"只失效受影响块"。
+    let mut deps = plan.snapshot.canonical_without_local();
     deps.push(grid.canonical());
     // 构图相位与块边界独立进键：不同采样格即便输出尺寸相同也不误命中（D1）。
     deps.push(format!("geom:{tile_signature}"));
@@ -491,7 +493,7 @@ pub fn target_dependencies(
     ));
     // 上游用完整规范依赖，不用短摘要代替等价校验（D1、C31-R06）。
     deps.extend(upstream.dependencies.iter().cloned());
-    // 局部笔画（含擦除、人物绑定）的真实贡献独立进键：修边增删／撤销都令相关块失效。
+    // 与该块相交的局部笔画（含擦除、人物绑定）独立进键：修边增删／撤销只失效相交块。
     deps.push(format!("local:{local_signature}"));
     deps
 }
@@ -563,6 +565,150 @@ pub fn plan_stroke_signature(plan: &RenderPlan, source: Extent) -> String {
         "none".to_string()
     } else {
         parts.join("|")
+    }
+}
+
+/// 只保留与给定源足迹相交的局部贡献签名（C31-01：只失效受影响块）。
+///
+/// 笔画按 bbox 与足迹是否相交筛选；人物覆盖与渐变选区按各自源区判断。
+/// 不相交的笔画不进该块键，因此改一笔不会击穿无关块。
+#[must_use]
+pub fn region_local_signature(
+    plan: &RenderPlan,
+    tile_source: PixelRegion,
+    source: Extent,
+) -> String {
+    use crate::local::RegionGeometry;
+    let mut parts: Vec<String> = Vec::new();
+    for region in plan.local_regions() {
+        if !region.enabled || !region.is_effective() {
+            continue;
+        }
+        match &region.geometry {
+            RegionGeometry::Brush { strokes } => {
+                let intersecting: Vec<BrushStroke> = strokes
+                    .iter()
+                    .filter(|s| {
+                        stroke_effective(s, source)
+                            && intersects(stroke_bbox(s, source), tile_source)
+                    })
+                    .cloned()
+                    .collect();
+                if !intersecting.is_empty() {
+                    parts.push(stroke_footprint(&intersecting, source, false));
+                }
+            }
+            RegionGeometry::Person { object_id, strokes } => {
+                // 人物覆盖足迹按全域处理，视为与任意块相交；手修笔画按相交筛选。
+                let intersecting: Vec<BrushStroke> = strokes
+                    .iter()
+                    .filter(|s| {
+                        stroke_effective(s, source)
+                            && intersects(stroke_bbox(s, source), tile_source)
+                    })
+                    .cloned()
+                    .collect();
+                parts.push(format!(
+                    "person:{object_id}:{}",
+                    stroke_footprint(&intersecting, source, false)
+                ));
+            }
+            RegionGeometry::Linear { start, end } => {
+                let boxed = line_bbox(*start, *end, source);
+                if intersects(boxed, tile_source) {
+                    parts.push(format!("gradient:{}:{}", region.id, region_params(region)));
+                }
+            }
+            RegionGeometry::Radial {
+                center,
+                radius_x,
+                radius_y,
+                ..
+            } => {
+                let boxed = radial_bbox(*center, *radius_x, *radius_y, source);
+                if intersects(boxed, tile_source) {
+                    parts.push(format!("radial:{}:{}", region.id, region_params(region)));
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join("|")
+    }
+}
+
+fn region_params(region: &crate::local::LocalRegion) -> String {
+    crate::local::LOCAL_ADJUSTMENT_KEYS
+        .iter()
+        .map(|key| format!("{}={}", key, region.param(key)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "包围盒先夹到源边界再取整"
+)]
+fn intersects(a: PixelRegion, b: PixelRegion) -> bool {
+    a.x < b.x.saturating_add(b.width)
+        && b.x < a.x.saturating_add(a.width)
+        && a.y < b.y.saturating_add(b.height)
+        && b.y < a.y.saturating_add(a.height)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "包围盒先夹到源边界再取整；源尺寸远小于 2^24，u32→f32 精确"
+)]
+#[allow(clippy::cast_precision_loss)]
+fn line_bbox(a: GradientEnd, b: GradientEnd, source: Extent) -> PixelRegion {
+    let x0 = a.x.min(b.x).max(0.0);
+    let y0 = a.y.min(b.y).max(0.0);
+    let x1 = a.x.max(b.x).min(source.width as f32);
+    let y1 = a.y.max(b.y).min(source.height as f32);
+    if x1 <= x0 || y1 <= y0 {
+        return PixelRegion {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    PixelRegion {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "包围盒先夹到源边界再取整"
+)]
+fn radial_bbox(center: GradientEnd, rx: f32, ry: f32, source: Extent) -> PixelRegion {
+    let x0 = (f64::from(center.x) - f64::from(rx)).max(0.0);
+    let y0 = (f64::from(center.y) - f64::from(ry)).max(0.0);
+    let x1 = (f64::from(center.x) + f64::from(rx)).min(f64::from(source.width));
+    let y1 = (f64::from(center.y) + f64::from(ry)).min(f64::from(source.height));
+    if x1 <= x0 || y1 <= y0 {
+        return PixelRegion {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    PixelRegion {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
     }
 }
 
@@ -857,5 +1003,121 @@ mod tests {
         );
         assert_ne!(full.canonical(), fit8.canonical());
         assert_ne!(fit8.canonical(), fit4.canonical());
+    }
+}
+
+// ---- C31-01 局部失效粒度测试 ----
+
+#[cfg(test)]
+mod region_invalidation_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::cast_precision_loss,
+        clippy::default_trait_access
+    )]
+
+    use super::*;
+    use crate::local::{BrushStroke, LocalRegion};
+
+    fn brush_region(id: u32, x: f32, y: f32) -> LocalRegion {
+        LocalRegion {
+            id,
+            enabled: true,
+            geometry: crate::local::RegionGeometry::Brush {
+                strokes: vec![BrushStroke {
+                    erase: false,
+                    radius: 4.0,
+                    feather: 0.0,
+                    paths: vec![vec![GradientEnd { x, y }]],
+                }],
+            },
+            params: {
+                let mut p = crate::param::ParamSet::new();
+                p.insert(
+                    &crate::param::ParamKey::new(crate::param::Domain::Tone, "highlights"),
+                    crate::param::ParamValue::F32(0.3),
+                    crate::param::SourceKind::Ordinary,
+                )
+                .unwrap();
+                p
+            },
+        }
+    }
+
+    #[test]
+    fn only_intersecting_block_signature_changes_on_brush_edit() {
+        use crate::param::SourceKind;
+        use crate::plan::{
+            ImageRecipe, ImageVersions, ImagingSnapshot, RenderPlan, RenderTarget, SourceIdentity,
+        };
+        let source = Extent::new(64, 64);
+        let mut snap = ImagingSnapshot {
+            source: SourceIdentity::new("c".repeat(64)),
+            source_kind: SourceKind::Ordinary,
+            params: Default::default(),
+            crop: None,
+            local_regions: vec![brush_region(1, 10.0, 10.0)],
+            repair_spots: Vec::new(),
+            framing: Framing::NEUTRAL,
+            curves: Default::default(),
+            color_mix: Default::default(),
+            external_refs: Vec::new(),
+            local_lut: None,
+            versions: ImageVersions {
+                engine: crate::ENGINE_VERSION.into(),
+                source_interpretation: "1".into(),
+                raw_mapping: None,
+                codec_policy: "2".into(),
+            },
+            revision: 1,
+            #[cfg(test)]
+            synthetic_probe: None,
+        };
+        let a = RenderPlan::compile(&snap, RenderTarget::Full).unwrap();
+        // 只把笔画从 (10,10) 移到 (50,50)。
+        snap.local_regions = vec![brush_region(1, 50.0, 50.0)];
+        let b = RenderPlan::compile(&snap, RenderTarget::Full).unwrap();
+
+        let near_a = PixelRegion {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        }; // 含 (10,10)
+        let far = PixelRegion {
+            x: 48,
+            y: 48,
+            width: 16,
+            height: 16,
+        }; // 含 (50,50)
+
+        // 改笔后，近块与远块的签名都各自变化（因为笔画从近移到远）。
+        assert_ne!(
+            region_local_signature(&a, near_a, source),
+            region_local_signature(&b, near_a, source),
+            "笔画移出近块应令近块签名变化"
+        );
+        assert_ne!(
+            region_local_signature(&b, far, source),
+            region_local_signature(&a, far, source),
+            "笔画移入远块应令远块签名变化"
+        );
+        // 第三块（与两者都不相交）签名恒为 none，不受影响。
+        let other = PixelRegion {
+            x: 24,
+            y: 24,
+            width: 8,
+            height: 8,
+        };
+        assert_eq!(region_local_signature(&a, other, source), "none");
+        assert_eq!(region_local_signature(&b, other, source), "none");
+
+        // 关键：全局身份（不含局部）在两案之间相同——只有相交块的键变化。
+        assert_eq!(
+            a.snapshot.canonical_without_local(),
+            b.snapshot.canonical_without_local(),
+            "不含局部的配方身份必须不随笔画变化"
+        );
+        let _ = ImageRecipe::compile(&snap, &[]);
     }
 }

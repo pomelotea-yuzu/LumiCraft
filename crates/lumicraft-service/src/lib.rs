@@ -1534,7 +1534,7 @@ impl EditorService {
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<lumicraft_core::WorkingImage>, ServiceError> {
         use lumicraft_core::tiles::{
-            SamplingGrid, plan_stroke_signature, prefix_dependencies, target_dependencies,
+            SamplingGrid, prefix_dependencies, region_local_signature, target_dependencies,
             tile_grid_for, tile_signature,
         };
         let target_window = match plan.target {
@@ -1559,7 +1559,6 @@ impl EditorService {
             "develop",
             prefix_dependencies(&canonical_develop, &plan.contracts()),
         );
-        let local_sig = plan_stroke_signature(plan, source);
         // 要交付的块：Full 全部；Region 只取相交块。
         let tiles: Vec<lumicraft_core::PixelRegion> = match target_window {
             Some(region) => grid.covering(region),
@@ -1581,6 +1580,11 @@ impl EditorService {
                 return Err(ServiceError::Cancelled("tiles"));
             }
             let sig = tile_signature(&grid_desc, tile, plan.framing());
+            // 该块足迹：既用于键（只叠加相交笔画），也用于未命中时记入缓存。
+            let footprint =
+                lumicraft_core::tiles::input_footprint_for(plan, source, tile, plan.c08_active())
+                    .map_err(ServiceError::Document)?;
+            let local_sig = region_local_signature(plan, footprint.source, source);
             let key = WorkKey::new(
                 "target",
                 target_dependencies(plan, &grid_desc, tile, &upstream, &sig, &local_sig),
@@ -1598,13 +1602,6 @@ impl EditorService {
                     RenderTarget::Region(tile),
                 )
                 .map_err(ServiceError::Plan)?;
-                let footprint = lumicraft_core::tiles::input_footprint_for(
-                    &region_plan,
-                    source,
-                    tile,
-                    plan.c08_active(),
-                )
-                .map_err(ServiceError::Document)?;
                 let pixels = lumicraft_core::execute_plan_with_stages(
                     &region_plan,
                     &working.image,
