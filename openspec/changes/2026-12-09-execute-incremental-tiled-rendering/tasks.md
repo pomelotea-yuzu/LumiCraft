@@ -4,6 +4,7 @@
 
 ## 实施进度（2026-12-09）
 
+- **第十九段 · T11/T12/T13 覆盖核查**：按 T15 逐项定位现有证据并区分已覆盖/需真机——LUT 导入/prepare/rebind、人物代理、外部输入三笔 External 计费；分析结果身份、换绑失效、RAW 显影键、成片独立读回；驱逐仍持有、帧回执迟到/未应答、冻结取消账本回收、T01 大图对照。多数判据已有等价证据，不重复补测；真 RAW 轨迹与帧进程级隔离标注待真机。见 `implementation/19`。
 - **第十八段 · 冻结票换源反例（T10/C31-R06）**：新增 `frozen_execution_reverifies_source_even_with_warm_tiles`——冻结票后预热工作图与块缓存（`inserts > 0`），同长度换源执行 `execute_frozen`，断言 `io.identity.source_changed`、无成片、票 `plan_id` 不变。证明暖块/暖工作图命中不绕过票内原片重验。全量门禁 `all gates: ok`。见 `implementation/18`。
 - **第十七段 · T01 中间足迹基线**：新增 `core/examples/c31_t01_baseline.rs`，在旧整带路径（`FrameGeometry::source_footprint`）与分块路径（`input_footprint_for`）各自的实际分配点按 footprint×16B 解析计算 `processed` 中间缓冲；证据 `artifacts/c31-verification/t01/baseline.json`。5600×3728/12°：写入 11.06GB→268MB（-97.58%）、单带峰值 120MB→1.5MB（-98.75%），探针断言两项严格小于。仅用尺寸几何、不嵌私有像素。见 `implementation/17`。
 - **第十六段 · C32 工作集接口（T09 尾段）**：re-export `TileCacheStats`，补 `block_cache_stats()` 访问器（此前目标块统计无对外出口），新增只读聚合 `ExecutionBudgetView`／`execution_budget()` 把分项账本＋两级缓存＋阶段检查点汇到一处，供 C32 在同一账本上决定准入；不新增状态、不改上限、不调度。定向组 14→15，全量门禁 `all gates: ok`。见 `implementation/16`。

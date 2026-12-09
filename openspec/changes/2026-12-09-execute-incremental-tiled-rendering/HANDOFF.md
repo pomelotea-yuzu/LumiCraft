@@ -6,6 +6,7 @@
 
 | 提交 | 内容 |
 | --- | --- |
+| 本轮 | T11/T12/T13 覆盖核查（T15 取证）：逐项定位现有证据（LUT/人物/外部 External 计费、分析键/换绑、RAW 显影键、成片读回、驱逐仍持有、帧回执、冻结取消回收、T01 大图对照），区分已覆盖与需真机。见 `implementation/19`。 |
 | 本轮 | T10/C31-R06 冻结票换源反例：新增 `frozen_execution_reverifies_source_even_with_warm_tiles`，证明暖块/暖工作图存在时冻结执行仍从句柄重验、换源被拒、不发布、票身份不变。见 `implementation/18`。 |
 | 本轮 | T01 基线：新增 `core/examples/c31_t01_baseline.rs`，在两条正式路径实际分配点用 footprint×16B 解析计算中间缓冲；证据 `artifacts/c31-verification/t01/baseline.json`。5600×3728/12° 写入 11.06GB→268MB（-97.58%）、峰值 120MB→1.5MB（-98.75%）。见 `implementation/17`。 |
 | 本轮 | T09 尾段（C32 工作集接口）：re-export `TileCacheStats`，新增 `block_cache_stats()` 与只读聚合 `ExecutionBudgetView`／`execution_budget()`（分项账本＋两级缓存＋阶段检查点），不新增状态或调度。定向组 14→15，门禁绿。见 `implementation/16`。 |
