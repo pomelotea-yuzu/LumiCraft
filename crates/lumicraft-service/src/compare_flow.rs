@@ -10,10 +10,11 @@
 )]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::{
     BudgetKind, EditorService, Lookup, RenderPlan, RenderTarget, ServiceError, Session, SourceKind,
-    VariantEntry, lock,
+    TaskClass, TaskPriority, VariantEntry, lock,
 };
 use crate::frame::{COMPARE_FRAME_VERSION, CompareFrameMeta, encode_compare};
 use lumicraft_core::{ImagingSnapshot, VerifiedLut};
@@ -201,6 +202,15 @@ impl EditorService {
             )
         };
         let bytes = session.verified()?;
+        // C32：并排帧与主画布共用交互工作位（不另配账本）。每侧最新意图作 key，
+        // 同侧新意图 Latest 覆盖旧待取；准确帧优先，并排用 Normal 不与主画布冲突。
+        let _permit = self.admit_task(
+            TaskClass::Interactive,
+            format!("compare:{session_id}:{side}"),
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(2),
+        )?;
         let plan = match view.person.as_ref() {
             Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
                 &view.snapshot,

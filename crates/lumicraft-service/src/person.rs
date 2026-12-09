@@ -7,6 +7,7 @@
 use std::ffi::{c_char, c_uint, c_void};
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::time::Duration;
 
 use lumicraft_core::{
     ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageMap, CoverageRect, ImagingSnapshot,
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::{self, AnalysisDecision, AnalysisTicket as SlotTicket};
 use crate::archive::StoredPersonMask;
 use crate::budget::{BudgetKind, BudgetLease};
-use crate::{EditorService, ServiceError, lock};
+use crate::{EditorService, ServiceError, TaskClass, TaskPriority, lock};
 
 /// 首版只支持单人照片；供应者不得返回第二个可确认候选。
 const MAX_CANDIDATES: u32 = 1;
@@ -576,6 +577,26 @@ impl EditorService {
                 return Err(ServiceError::Busy("person.analysis"));
             }
             AnalysisDecision::Start(ticket) => ticket,
+        };
+        // C32：分析类工作位准入。同键复用与唯一在途位已由 AnalysisState 仲裁；这里
+        // 额外把它纳入三类共享协调，使分析不阻塞交互浏览/编辑/出片，且分析工作有界。
+        // demand 不预留字节：人物代理与蒙版的分配前计费沿用 C14/C31 既有路径。
+        let admit_key = format!("person:{}", key.identity());
+        let _permit = match self.admit_task(
+            TaskClass::Analysis,
+            admit_key,
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(2),
+        ) {
+            Ok(permit) => permit,
+            Err(error) => {
+                // 准入失败必须回滚已登记的在途票，否则同键后续请求永远 Busy。
+                let _ = lock(&self.state)?
+                    .analysis
+                    .finish(&ticket, Err(error.stable_code()));
+                return Err(error);
+            }
         };
         let prepared = self.prepare_person_work(&session, &ticket);
         let outcome = match prepared {

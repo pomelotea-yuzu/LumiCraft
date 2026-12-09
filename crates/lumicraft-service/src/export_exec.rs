@@ -8,9 +8,10 @@ use super::export_probe::ExportProbePoint;
 use super::{
     Arc, AtomicBool, BudgetKind, EditorService, ExportResult, ExportTask, FaultPoint, FrozenExport,
     Ordering, OutcomeJournal, OutputFormat, OutputSize, RenderPlan, RenderTarget, SAMPLES,
-    ServiceError, SourceStages, Staged, TerminalState, TraceContext, execute_full_band_with_stages,
-    lock, same_file, to_srgb8,
+    ServiceError, SourceStages, Staged, TaskClass, TaskPriority, TerminalState, TraceContext,
+    execute_full_band_with_stages, lock, same_file, to_srgb8,
 };
+use std::time::Duration;
 
 impl EditorService {
     /// 在一次导出任务里执行：重验源 → 渲染 → 编码 → 原子发布。
@@ -47,6 +48,16 @@ impl EditorService {
         }
         self.faults.pause(FaultPoint::BeforeVerify);
         self.require_not_cancelled(task)?;
+        // C32：交付类工作位准入。C11 单活批次已限制并发，这里提供跨类协调，
+        // 使交付/交互/分析共享有界准入；demand 不预留字节，出片的 ExportSlot/编码/
+        // 工作图计费沿用既有分配前路径（历史峰值/发布判据不变）。
+        let _permit = self.admit_task(
+            TaskClass::Delivery,
+            format!("export:{}", task.id),
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(5),
+        )?;
         // 执行前重开并核对：缓存命中也不能绕过这一步（V03）。
         let _identity = self.trace.timed(
             "identity",
@@ -171,6 +182,18 @@ impl EditorService {
                 lumicraft_io::IoErrorCode::SourceChanged,
             )));
         }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ServiceError::Cancelled("export"));
+        }
+        // C32：冻结/退役批项执行也走交付工作位准入，与单张共用同一协调器。
+        // 等待期间若停止生效，在真正的重验前再查一次取消（D1 停止先赢）。
+        let _permit = self.admit_task(
+            TaskClass::Delivery,
+            format!("frozen:{}", frozen.plan_id),
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(5),
+        )?;
         if cancel.load(Ordering::SeqCst) {
             return Err(ServiceError::Cancelled("export"));
         }
