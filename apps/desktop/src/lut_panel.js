@@ -105,9 +105,10 @@ export function createLutPanel({
     render();
     strength = Number(el.strength.value) || 100;
     const t = ticket();
+    const nextCandidate = candidate + 1;
     const req = {
       intent: t.intent,
-      candidate: ++candidate,
+      candidate: nextCandidate,
       token,
       digest: entry.digest,
       interpretation: INTERPRETATION,
@@ -129,6 +130,8 @@ export function createLutPanel({
       requestPreview();
       status(`正在试用「${entry.name}」${strength}%`);
     } catch (error) {
+      // 失败不能让本地候选号跑在服务接纳的候选之前；已有有效试用则保留其号。
+      if (!trialActive) candidate = nextCandidate - 1;
       resetTrial();
       fail(error);
     }
