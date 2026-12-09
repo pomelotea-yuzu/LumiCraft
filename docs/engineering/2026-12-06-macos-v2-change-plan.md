@@ -140,7 +140,7 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 **依赖**：BR03、C26 和 C30；可提前验证离线供应者。**交付**：只在单人照片提供自动选区，由用户检查并确认后接已有局部调整；检测到多实例就明确提示，不默认挑选。负责首个确认分析结果的存档、恢复、正式出片冻结和类型化输入；绑定实际前缀、模型版本、坐标和尺度，不以检测序号作长期身份。不可稳定重现的确认蒙版按存档保留，给 C31 的失效验证和 C32 的并发验收提供真实供给。**不做**：多人选人与难例分离、美妆、人体变形、皮肤细分、天空、深度、平行调度器或通用推理平台。
 
-**OpenSpec（按单人范围修订，待复核）**：[C14 提案](../../openspec/changes/2026-12-08-deliver-local-person-selection/proposal.md)。L13 与支持 L14／L17 的判据移至 [C14-01 人物选择](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/local-adjustments/spec.md)、[C14-02～03 确认分析](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/analysis-results/spec.md)及 [C14-04 双依赖出片](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/export-workflow/spec.md)；同一内测包解决 Q-010，见 [C14-05 图标](../../openspec/changes/2026-12-08-deliver-local-person-selection/specs/desktop-editor-shell/spec.md)。
+**OpenSpec（已归档，详见[交接](../../openspec/changes/archive/2026-12-08-deliver-local-person-selection/HANDOFF.md)）**：[C14 提案](../../openspec/changes/archive/2026-12-08-deliver-local-person-selection/proposal.md)。L13 与支持 L14／L17 的判据已并入 [C14-01 人物选择](../../openspec/specs/local-adjustments/spec.md)、[C14-02～03 确认分析](../../openspec/specs/analysis-results/spec.md)及 [C14-04 双依赖出片](../../openspec/specs/export-workflow/spec.md)；同一内测包解决 Q-010，见 [C14-05 图标](../../openspec/specs/desktop-editor-shell/spec.md)。真 GUI 33/33，门禁全绿；不代签 C24 首版同包放行。
 
 ### C15 · 肤质与祛瑕
 

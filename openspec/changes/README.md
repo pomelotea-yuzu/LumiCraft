@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C14 · 本地人物选择与确认分析闭环](2026-12-08-deliver-local-person-selection/proposal.md)（按单人范围修订，待复核）：真实离线单人选区、方案内蒙版续修、与 LUT 同票冻结；一并纳入 Q-010 应用图标。
+无。
 
 ## 已归档与替代记录
+
+- [C14 · 本地人物选择与确认分析闭环](archive/2026-12-08-deliver-local-person-selection/HANDOFF.md)（已归档，2026-12-09）：真实离线单人选区、确认蒙版续修与恢复、与 LUT 同票冻结；Q-010 应用图标同包解决。C14-01～05 有同包真 GUI 33/33 与门禁全绿证据，不代签 C24。增量规范并入 [analysis-results](../specs/analysis-results/spec.md)、[local-adjustments](../specs/local-adjustments/spec.md)、[export-workflow](../specs/export-workflow/spec.md) 与 [desktop-editor-shell](../specs/desktop-editor-shell/spec.md)。
 
 - [C13 · 本地效果配方与 LUT](archive/2026-12-08-deliver-local-lut-style/HANDOFF.md)（已归档，2026-12-08）：真实 `.cube`、方案试用与保存、等价重绑、冻结出片及按项预设／同步；C13-01～05 的结果和支持边界见交接，不代签 C24。
 
