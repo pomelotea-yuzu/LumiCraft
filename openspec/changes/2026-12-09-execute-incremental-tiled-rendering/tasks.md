@@ -4,6 +4,7 @@
 
 ## 实施进度（2026-12-09）
 
+- **第十一段 · 合法缩块与分配前计费（T09 切片）**：`core/tiles.rs` 加合法块阶梯（256→128→64→32）与下界；`budget.rs` 加 `available`/`limit` 供实际退租复核；`block_cache` 的 `insert` 改为分配前先租、租约随块移交，新增 `insert_with_lease` 避免双重计费；`render_tiled` 用 `choose_tile_size()` 在预算紧时驱逐后逐级缩块，连最小合法块都放不下则回退整图（保住 BR03 低额度用例）。C31 定向组 7→10，全量门禁 `all gates: ok`。证据 `implementation/11`。
 - **第一段 · core 契约基础已落地**：新增 `lumicraft-core/src/tiles.rs`，提供固定锚点 `TileGrid`、目标→源 `input_footprint_for`（直角精确整数足迹／细转 taps 保守足迹／逐级 halo／未知依赖全域）、完整依赖判等的 `WorkKey`（摘要只作索引）、`prefix_dependencies`／`target_dependencies`／`stroke_footprint`／`tile_signature`；`StepContract::canonical()` 作为完整依赖规范串。单元 8/8＋集成 7/7，全量门禁 `all gates: ok`。
 - **第二段 · 有界块缓存与像素等价证据已落地**：新增 `lumicraft-service/src/block_cache.rs`（T05 数据结构）：按 `WorkKey` 完整依赖判等、摘要分桶、LRU 驱逐、租约随最后持有者归还、命中/驱逐/驻留计数；5/5 单测。新增 `lumicraft-core/tests/c31_tile_stitch.rs`（T06/C31-02 红线）：直角 Full、点算子、局部增益、**细转**四种路径的逐块 `Region` 执行拼接与整图执行**逐位相等**（RGBA8 全等），证明块级执行可安全地用于所有构图路径。全量门禁 `all gates: ok`。
 - **第三段 · render_tiled 接线骨架已落地**：`EditorService` 加 `block_cache` 字段（上限 `max_work_bytes/8`），新增 `render_tiled`：Full/Region 目标按固定锚点块查缓存/执行/拼接，块键含完整上下游依赖＋构图相位＋局部笔画签名；Fit 回退整图；块前观察取消。服务层 5/5：`tiled_full_matches_whole_and_warm_hits`、`tiled_region_matches_whole_window`、`fit_target_falls_back_to_none`、`cancel_before_tiles_returns_cancelled`。全量门禁 `all gates: ok`。

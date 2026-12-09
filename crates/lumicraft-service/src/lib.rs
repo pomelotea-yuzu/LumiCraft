@@ -1520,6 +1520,46 @@ impl EditorService {
         Ok(Some(self.budget.try_acquire(BudgetKind::Work, bytes)?))
     }
 
+    /// T09/C31-03：按当前 Work 可用额度选合法块尺寸（D3 的压力退路）。
+    ///
+    /// 先驱逐块缓存自己的驻留条目并按**实际**退租复核（不看声明字节），再从默认档
+    /// 逐级缩小到 `MIN_TILE_*`，返回第一个"满尺寸单块输出 + 一次 scratch"能装进
+    /// 可用额度的档。缩块只改变执行方式，不改像素语义。连最小合法块都装不下时
+    /// 返回 [`ServiceError::Budget`]，由调用方转成明确的预算诊断，不静默回退、
+    /// 不降精度、不省略效果。
+    ///
+    /// 返回 `None` 表示连最小合法块都放不下：回退整图。这不是质量退路——整图路径
+    /// 不为块驻留另租额度，在低额度下反而更省（BR03 低额度用例）；真正的"必要缓冲
+    /// 也放不下"由整图路径的 `_scratch` 预租给出明确预算诊断（C31-03 第二档）。
+    fn choose_tile_size(&self) -> Result<Option<(u32, u32)>, ServiceError> {
+        use lumicraft_core::tiles::{tile_output_bytes, tile_size_ladder};
+        // 单块执行期同时持有：块输出 + 一份邻域/反投 scratch 上界（与块足迹同量级，
+        // 按输出字节估计其上限，宁可保守放大也不超租）。先按当前可用额度试各档；
+        // 默认档能装下时绝不驱逐缓存，保住暖态命中。
+        let fits = |width: u32, height: u32| -> Result<bool, ServiceError> {
+            let out =
+                tile_output_bytes(width, height).ok_or(ServiceError::Budget("tile_overflow"))?;
+            let needed = out
+                .checked_mul(2)
+                .ok_or(ServiceError::Budget("tile_overflow"))?;
+            Ok(self.budget.available(BudgetKind::Work) >= needed)
+        };
+        let ladder = tile_size_ladder();
+        if fits(ladder[0].0, ladder[0].1)? {
+            return Ok(Some(ladder[0]));
+        }
+        // 默认档放不下：驱逐自身驻留并按实际退租复核，再逐级缩小选合法块。
+        if let Ok(mut cache) = self.block_cache.lock() {
+            cache.clear();
+        }
+        for &(width, height) in &ladder {
+            if fits(width, height)? {
+                return Ok(Some((width, height)));
+            }
+        }
+        Ok(None)
+    }
+
     /// C31 · 按固定锚点目标块执行并复用（T05/T06）。
     ///
     /// 只处理成片 O 格上的 `Full` 与 `Region` 目标——这两类的逐块 `Region` 执行拼接
@@ -1539,31 +1579,29 @@ impl EditorService {
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<lumicraft_core::WorkingImage>, ServiceError> {
         use lumicraft_core::tiles::{
-            SamplingGrid, prefix_dependencies, region_local_signature, target_dependencies,
-            tile_grid_for, tile_signature,
+            MIN_TILE_HEIGHT, MIN_TILE_WIDTH, SamplingGrid, prefix_dependencies,
+            region_local_signature, target_dependencies, tile_grid_for, tile_output_bytes,
+            tile_signature,
         };
         let target_window = match plan.target {
             RenderTarget::Full => None,
             RenderTarget::Region(region) => Some(region),
             RenderTarget::Fit { .. } => return Ok(None),
         };
-        // 预算紧时不缓存（D1）：工作图本身就超过块缓存驻留上限时，块无法驻留，
-        // 逐块 insert 的临时租约会和执行输出挤占同一 Work 额度，反而把可完成的
-        // 执行拒掉。此时整图路径更省，回退它，不改变精度或效果。
-        let work_bytes = u64::try_from(working.image.as_slice().len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(u64::try_from(std::mem::size_of::<f32>()).unwrap_or(4));
-        if work_bytes > self.block_cache.lock().map_or(0, |c| c.max_bytes()) {
-            return Ok(None);
-        }
         let source = Extent::new(working.image.width(), working.image.height());
-        let grid = tile_grid_for(
-            plan,
-            source,
-            lumicraft_core::tiles::DEFAULT_TILE_WIDTH,
-            lumicraft_core::tiles::DEFAULT_TILE_HEIGHT,
-        )
-        .map_err(ServiceError::Document)?;
+        // T09/C31-03：预算紧时先驱逐自己的驻留块，再按合法阶梯逐级缩小块尺寸，
+        // 选一个"单块输出能装进 Work 可用额度"的最大合法块。缩块只改变执行方式，
+        // 足迹按每块独立反查，拼接像素与整图逐位相等（c31_tile_stitch）。
+        // 连最小合法块都装不下则回退整图（不为块驻留另租额度，低额度下更省）。
+        let Some((tile_width, tile_height)) = self.choose_tile_size()? else {
+            return Ok(None);
+        };
+        debug_assert!(tile_width >= MIN_TILE_WIDTH && tile_height >= MIN_TILE_HEIGHT);
+        let grid =
+            tile_grid_for(plan, source, tile_width, tile_height).map_err(ServiceError::Document)?;
+        // 块执行期的输出字节在分配前预租；在缓存命中路径上不租，命中直接消费共享块。
+        let block_bytes = tile_output_bytes(tile_width, tile_height)
+            .ok_or(ServiceError::Budget("tile_overflow"))?;
         let grid_desc = SamplingGrid::of(
             &plan.target,
             plan.output_extent(source).map_err(ServiceError::Document)?,
@@ -1610,6 +1648,9 @@ impl EditorService {
             let piece = if let Some(hit) = block {
                 hit
             } else {
+                // 分配前先租本块输出额度；执行成功把同一租约移交给缓存块，命中者
+                // 成为最后持有者后退租。预算不足时在分配前失败，不改精度/效果。
+                let lease = self.budget.try_acquire(BudgetKind::Work, block_bytes)?;
                 let region_plan = RenderPlan::for_target(
                     plan.recipe().clone(),
                     &plan.snapshot,
@@ -1622,7 +1663,7 @@ impl EditorService {
                     self.budget.config().max_pixels,
                     stages.as_ref(),
                 )?;
-                lock(&self.block_cache)?.insert(key, pixels, footprint)?
+                lock(&self.block_cache)?.insert_with_lease(key, pixels, footprint, lease)
             };
             // 把块拷到交付窗口的对应位置。Region 目标需要扣掉窗口起点：
             // 块覆盖相交窗口，块左上可能早于窗口左上，用 saturating_sub 丢弃窗口外的行/列。

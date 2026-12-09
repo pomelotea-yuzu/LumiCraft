@@ -1010,4 +1010,94 @@ mod c31_tiled_tests {
     fn frame_geometry_available() {
         let _ = FrameGeometry::grid_of(Extent::new(2, 2), Default::default()).is_ok();
     }
+
+    // ---- C31/T09 · 合法缩块与无解诊断 ----
+
+    /// 选块在默认档能装下时保持默认，不驱逐缓存（暖态命中不受影响）。
+    #[test]
+    fn tile_size_stays_default_when_budget_allows() {
+        let service = EditorService::new();
+        assert_eq!(
+            service.choose_tile_size().unwrap(),
+            Some((
+                lumicraft_core::tiles::DEFAULT_TILE_WIDTH,
+                lumicraft_core::tiles::DEFAULT_TILE_HEIGHT
+            ))
+        );
+    }
+
+    /// 默认档放不下时逐级缩到合法小块；连最小块都放不下返回 None（回退整图）。
+    #[test]
+    fn tile_size_shrinks_then_falls_back_without_illegal_block() {
+        use lumicraft_core::tiles::{MIN_TILE_HEIGHT, MIN_TILE_WIDTH};
+        // 满尺寸默认块输出 = 256*256*16 = 1 MiB，需 2 MiB（含 scratch）。给
+        // 1.5 MiB：默认档不够，但 128 档（256 KiB×2 = 512 KiB）够——应缩块而非回退。
+        let tight = EditorService::with_config(
+            BudgetConfig {
+                max_work_bytes: 1536 * 1024,
+                ..BudgetConfig::default()
+            },
+            FaultInjector::none(),
+        );
+        let chosen = tight.choose_tile_size().unwrap().expect("应有合法小块");
+        assert!(
+            chosen.0 < lumicraft_core::tiles::DEFAULT_TILE_WIDTH,
+            "默认档放不下必须缩块"
+        );
+        assert!(chosen.0 >= MIN_TILE_WIDTH && chosen.1 >= MIN_TILE_HEIGHT);
+
+        // 额度连最小块输出的两倍都放不下：回退整图，不产生非法块尺寸。
+        let starved = EditorService::with_config(
+            BudgetConfig {
+                max_work_bytes: 1024,
+                ..BudgetConfig::default()
+            },
+            FaultInjector::none(),
+        );
+        assert_eq!(starved.choose_tile_size().unwrap(), None);
+    }
+
+    /// 缩块后逐块拼接仍与整图逐位相等，且分配前预租与缓存驻留不双重计费。
+    #[test]
+    fn shrunk_tiles_stitch_equal_and_lease_not_double_counted() {
+        use lumicraft_core::tiles::{DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH};
+        // 只够 128 档（64 KiB 输出 ×2 = 128 KiB），默认档 128 KiB 输出 ×2 不够。
+        let service = EditorService::with_config(
+            BudgetConfig {
+                max_work_bytes: 3 * 64 * 1024,
+                ..BudgetConfig::default()
+            },
+            FaultInjector::none(),
+        );
+        let snap = snapshot();
+        let plan = RenderPlan::compile(&snap, RenderTarget::Full).unwrap();
+        let working = service
+            .cache
+            .lock()
+            .unwrap()
+            .insert("test-work-shrink", synthetic_work())
+            .unwrap();
+        // 工作图本身（70*54*16≈59 KiB）已占额度；选块须避开默认档。
+        let chosen = service.choose_tile_size().unwrap().expect("应有合法块");
+        assert!(
+            chosen.0 < DEFAULT_TILE_WIDTH && chosen.1 < DEFAULT_TILE_HEIGHT,
+            "应缩到非法定档以下的合法块"
+        );
+        let whole = lumicraft_core::execute_plan(&plan, &working.image, u64::MAX).unwrap();
+        // 记录进入块执行前的 Work 占用（只有工作图），用于核对租约进出平衡。
+        let work_before = service.budget.snapshot().work;
+        let tiled = service
+            .render_tiled(&plan, &working, None)
+            .unwrap()
+            .expect("缩块路径应产出结果");
+        assert_pixels_eq(&whole, &tiled);
+
+        // 每块执行预租一次、移交缓存时同一租约不再二次计费：返回后块持有者已退出，
+        // Work 占用应回到进入前的值（工作图）；若是"执行租 + 缓存租"两笔，这里会翻倍。
+        let work_after = service.budget.snapshot().work;
+        assert_eq!(
+            work_after, work_before,
+            "块租约随最后持有者归还，不能双重计费或泄漏"
+        );
+    }
 }

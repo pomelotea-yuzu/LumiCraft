@@ -23,6 +23,35 @@ use crate::plan::{FootprintKind, RenderPlan, RenderTarget, StepContract, digest}
 pub const DEFAULT_TILE_WIDTH: u32 = 256;
 pub const DEFAULT_TILE_HEIGHT: u32 = 256;
 
+/// 合法块尺寸的下界（D3/T09）。
+///
+/// 预算压力下从默认档逐级缩小，但不小于这一档：过小的块只让邻域 halo 与反投
+/// taps 的足迹占比病态，并不减少必要的中间量。块尺寸变化不改变拼接像素——
+/// 足迹按每块独立反查，`c31_tile_stitch` 已证明逐块拼接与整图逐位相等。
+pub const MIN_TILE_WIDTH: u32 = 32;
+pub const MIN_TILE_HEIGHT: u32 = 32;
+
+/// 从大到小的合法块尺寸阶梯，供预算压力下逐级缩小（T09/C31-03 第一档）。
+#[must_use]
+pub const fn tile_size_ladder() -> [(u32, u32); 4] {
+    [
+        (DEFAULT_TILE_WIDTH, DEFAULT_TILE_HEIGHT),
+        (DEFAULT_TILE_WIDTH / 2, DEFAULT_TILE_HEIGHT / 2),
+        (DEFAULT_TILE_WIDTH / 4, DEFAULT_TILE_HEIGHT / 4),
+        (MIN_TILE_WIDTH, MIN_TILE_HEIGHT),
+    ]
+}
+
+/// 一个块的输出缓冲字节上界（`WorkingImage` 每像素 4 个 `f32`）。
+///
+/// 用于分配前的有界算术与合法块判定；溢出返回 `None`，由调用方转成预算诊断。
+#[must_use]
+pub fn tile_output_bytes(width: u32, height: u32) -> Option<u64> {
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(16))
+}
+
 /// 目标网格上的**固定锚点**块格。
 ///
 /// 块的原点恒为目标网格原点，不随交付窗口起点移动。100% Region 按同一 O 格对齐：

@@ -121,16 +121,44 @@ impl BlockCache {
         footprint: InputFootprint,
     ) -> Result<Arc<CachedBlock>, ServiceError> {
         let bytes = image_bytes(&image)?;
-        let slot = (key.kind.to_string(), key.index().to_string());
+        // C31/T09：分配前先租额度，再把同一租约随块移交，执行期预租与缓存驻留
+        // 不重复计费（D3/R14）。预算不足时在分配/驻留之前就失败。
+        let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
         let shared = Arc::new(CachedBlock {
             image,
             footprint,
-            _lease: self.budget.try_acquire(BudgetKind::Work, bytes)?,
+            _lease: lease,
         });
+        self.resident(key, &shared, bytes);
+        Ok(shared)
+    }
+
+    /// 存入一个**已在外层按 `lease.bytes()` 租好额度**的块：租约直接移交，
+    /// 不在缓存内部二次计费。供块执行前先预租、成功后再移交的路径使用（T09）。
+    pub fn insert_with_lease(
+        &mut self,
+        key: WorkKey,
+        image: WorkingImage,
+        footprint: InputFootprint,
+        lease: BudgetLease,
+    ) -> Arc<CachedBlock> {
+        let bytes = lease.bytes();
+        let shared = Arc::new(CachedBlock {
+            image,
+            footprint,
+            _lease: lease,
+        });
+        self.resident(key, &shared, bytes);
+        shared
+    }
+
+    /// 把已持有租约的共享块登记为驻留项；超过上限则只计入跳过，不驱逐别人的块。
+    fn resident(&mut self, key: WorkKey, shared: &Arc<CachedBlock>, bytes: u64) {
         if bytes > self.max_bytes {
             self.stats.skipped += 1;
-            return Ok(shared);
+            return;
         }
+        let slot = (key.kind.to_string(), key.index().to_string());
         while self.stats.bytes > self.max_bytes.saturating_sub(bytes) && !self.lru.is_empty() {
             let victim = self.lru.remove(0);
             self.drop_entry(&victim);
@@ -138,14 +166,13 @@ impl BlockCache {
         }
         self.buckets.entry(slot).or_default().push(Entry {
             key: key.clone(),
-            shared: Arc::clone(&shared),
+            shared: Arc::clone(shared),
             bytes,
         });
         self.lru.retain(|k| k != &key);
         self.lru.push(key);
         self.stats.bytes += bytes;
         self.stats.inserts += 1;
-        Ok(shared)
     }
 
     /// 驱逐一个键。返回是否确实移除了驻留条目。

@@ -227,6 +227,22 @@ impl ResourceBudget {
             .lock()
             .map_or(BudgetSnapshot::default(), |g| g.snapshot)
     }
+
+    /// 该类资源当前还可租的字节数（上限减实际占用），供驱逐后复核实际退租（D3/T09）。
+    #[must_use]
+    pub fn available(&self, kind: BudgetKind) -> u64 {
+        self.state.lock().map_or(0, |g| {
+            self.config
+                .limit(kind)
+                .saturating_sub(g.snapshot.used(kind))
+        })
+    }
+
+    /// 单类资源硬上限，供分配前判断"装不下"是暂时挤占还是明确超限。
+    #[must_use]
+    pub const fn limit(&self, kind: BudgetKind) -> u64 {
+        self.config.limit(kind)
+    }
 }
 
 /// 一份已占额度。离开作用域即归还，失败路径无需额外的清理分支。
