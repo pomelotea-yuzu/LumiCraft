@@ -1185,4 +1185,81 @@ mod c31_tiled_tests {
             "块租约随最后持有者归还，不能双重计费或泄漏"
         );
     }
+
+    // ---- C31/T07 · 执行重开/同票重试的单一句柄限读接缝 ----
+
+    /// 正常重开：按既定身份核对成功，租约在持有期计入 Source、随字节归还后归零。
+    #[test]
+    fn reopen_verified_leases_source_until_last_holder() {
+        let d = dir("reopen-ok");
+        let path = d.join("source.png");
+        let bytes = png_2x2(&[30, 50, 70, 255]);
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = lumicraft_io::ReadOnlyInput::from_bytes(bytes.clone()).identity();
+        let service = EditorService::new();
+        let before = service.budget.snapshot().source;
+        {
+            let (_verified, lease) = service.reopen_verified(&path, expected).unwrap();
+            assert_eq!(lease.bytes(), bytes.len() as u64);
+            assert_eq!(
+                service.budget.snapshot().source,
+                before + bytes.len() as u64,
+                "核验期源字节必须在账上"
+            );
+        }
+        assert_eq!(
+            service.budget.snapshot().source,
+            before,
+            "最后持有者退出后源字节归还一次"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// 同长度原地换内容：单一句柄读到的是新字节，身份不符被拒，且失败路径不泄漏租约。
+    #[test]
+    fn reopen_verified_rejects_same_size_replacement_without_leaking_lease() {
+        let d = dir("reopen-swap");
+        let path = d.join("source.png");
+        std::fs::write(&path, png_2x2(&[30, 50, 70, 255])).unwrap();
+        let expected =
+            lumicraft_io::ReadOnlyInput::from_bytes(std::fs::read(&path).unwrap()).identity();
+        // 同尺寸、同 PNG 结构，仅像素不同（V03 的同长度换源反例）。
+        std::fs::write(&path, png_2x2(&[90, 90, 90, 255])).unwrap();
+        let service = EditorService::new();
+        let before = service.budget.snapshot().source;
+        let err = service.reopen_verified(&path, expected).unwrap_err();
+        assert_eq!(err.stable_code(), "io.identity.source_changed");
+        assert_eq!(
+            service.budget.snapshot().source,
+            before,
+            "核验失败时已租字节必须随错误路径归还"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// 低额度：上界超过 Source 硬上限时在读入前拒（BudgetOverLimit），不泄漏租约。
+    #[test]
+    fn reopen_verified_refuses_over_limit_before_reading() {
+        let d = dir("reopen-limit");
+        let path = d.join("source.png");
+        let bytes = png_2x2(&[30, 50, 70, 255]);
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = lumicraft_io::ReadOnlyInput::from_bytes(bytes).identity();
+        let service = EditorService::with_config(
+            BudgetConfig {
+                max_source_bytes: 8,
+                ..BudgetConfig::default()
+            },
+            FaultInjector::none(),
+        );
+        let before = service.budget.snapshot().source;
+        let err = service.reopen_verified(&path, expected).unwrap_err();
+        assert!(matches!(
+            err,
+            ServiceError::Io(ref e)
+                if e.code() == lumicraft_io::IoErrorCode::MemoryBudget
+        ));
+        assert_eq!(service.budget.snapshot().source, before, "超限不占账");
+        std::fs::remove_dir_all(&d).ok();
+    }
 }

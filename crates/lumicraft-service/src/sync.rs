@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lumicraft_core::{EditDocument, RenderPlan, RenderTarget, SourceKind};
-use lumicraft_io::{SourceRef, VerifiedBytes, reopen_and_verify};
+use lumicraft_io::{SourceRef, VerifiedBytes};
 
 use crate::archive::{Lookup, SourceBinding};
 use crate::error::ServiceError;
@@ -500,11 +500,8 @@ impl EditorService {
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
         let identity = prepared.session.source.identity;
-        let _verified = reopen_and_verify(
-            &prepared.session.path,
-            identity,
-            self.budget.config().max_source_bytes,
-        )?;
+        // C31/T07：提交前复核原片走单一句柄限读接缝（仅核验，租约随函数结束归还）。
+        let (_verified, _verify_lease) = self.reopen_verified(&prepared.session.path, identity)?;
         let snapshot = lumicraft_io::snapshot_with_document(
             &prepared.session.source,
             &prepared.document,

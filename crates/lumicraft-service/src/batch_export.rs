@@ -1284,12 +1284,9 @@ impl EditorService {
                 .ok_or(ServiceError::Fault("batch.no_inputs"))?;
             (ticket.path.clone(), ticket.source.clone(), *attempt)
         };
-        // 锁外验原片：失败不改回执、不清冻结值，也不碰停止标记。
-        let _verified = crate::reopen_and_verify(
-            &path,
-            source.identity,
-            self.budget.config().max_source_bytes,
-        )?;
+        // C31/T07：在办重试的锁外重验走单一句柄限读接缝（仅核验，租约随函数结束归还）。
+        // 失败不改回执、不清冻结值，也不碰停止标记。
+        let (_verified, _verify_lease) = self.reopen_verified(&path, source.identity)?;
         if let Some(dir) = target_dir
             && !dir.is_dir()
         {
@@ -1366,12 +1363,10 @@ impl EditorService {
                 .clone();
             (ticket, *attempt)
         };
-        // 锁外重验原片，再按原引用核对候选并重新租额度；任一步失败都不改回执。
-        let _verified = crate::reopen_and_verify(
-            &original.0.path,
-            original.0.source.identity,
-            self.budget.config().max_source_bytes,
-        )?;
+        // C31/T07：终态重试的锁外重验走单一句柄限读接缝（仅核验，租约随函数结束归还）。
+        // 再按原引用核对候选并重新租额度；任一步失败都不改回执。
+        let (_verified, _verify_lease) =
+            self.reopen_verified(&original.0.path, original.0.source.identity)?;
         let inputs = self.prepare_external(&original.0.snapshot.external_refs)?;
         // C30 D5：改变原回执或派工前，用重取的等价绑定重建同身份计划并核对。
         // 内容不等价 ⇒ 计划身份改变 ⇒ 保留原回执与可重试资格，不发布替代成片。

@@ -9,7 +9,7 @@ use super::{
     Arc, AtomicBool, BudgetKind, EditorService, ExportResult, ExportTask, FaultPoint, FrozenExport,
     Ordering, OutcomeJournal, OutputFormat, OutputSize, RenderPlan, RenderTarget, SAMPLES,
     ServiceError, SourceStages, Staged, TerminalState, TraceContext, execute_full_band_with_stages,
-    lock, reopen_and_verify, same_file, to_srgb8,
+    lock, same_file, to_srgb8,
 };
 
 impl EditorService {
@@ -52,11 +52,9 @@ impl EditorService {
             "identity",
             TraceContext::source(task.source.log_label()).with_task(task.id),
         );
-        let verified = reopen_and_verify(
-            &task.path,
-            task.source.identity,
-            self.budget.config().max_source_bytes,
-        )?;
+        // C31/T07：单一句柄取上界 → 分配前租 → 同句柄限读核验。租约持有到本函数末，
+        // 覆盖工作图解码对源字节的最后一次读取；失败在读入前即拒，不改票/终态。
+        let (verified, _verify_lease) = self.reopen_verified(&task.path, task.source.identity)?;
         self.faults.pause(FaultPoint::BeforeExecute);
         self.require_not_cancelled(task)?;
         let plan = match task.person.as_ref() {
@@ -176,11 +174,9 @@ impl EditorService {
         if cancel.load(Ordering::SeqCst) {
             return Err(ServiceError::Cancelled("export"));
         }
-        let verified = reopen_and_verify(
-            &frozen.path,
-            frozen.source.identity,
-            self.budget.config().max_source_bytes,
-        )?;
+        // C31/T07：冻结票执行同样走单一句柄限读接缝，租约覆盖工作图解码期。
+        let (verified, _verify_lease) =
+            self.reopen_verified(&frozen.path, frozen.source.identity)?;
         let target = frozen.size.render_target();
         let plan = match frozen.person.as_ref() {
             Some(attachment) => RenderPlan::compile_with_person_and_local_lut(

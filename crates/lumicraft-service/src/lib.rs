@@ -61,8 +61,7 @@ pub use lumicraft_core::{
 };
 use lumicraft_io::{
     Limits, OutcomeJournal, RawAxes, ReadOnlyInput, SourceRef, Staged, TerminalState,
-    VerifiedBytes, exposure_plan, inspect, reopen_and_verify, reuse_session, to_srgb8,
-    working_with_axes,
+    VerifiedBytes, exposure_plan, inspect, reuse_session, to_srgb8, working_with_axes,
 };
 
 /// RGBA 每像素样本数。
@@ -1476,6 +1475,46 @@ impl EditorService {
             Ok(gate) => gate.cancel(id),
             Err(_) => CancelOutcome::Unknown,
         }
+    }
+
+    /// C31/T07：执行重开与同票重试共用的单一句柄核验接缝。
+    ///
+    /// 与 `prepare_source`（会话初开）同一条接缝：打开一个句柄 → 在该句柄上取长度
+    /// 上界 → 分配前按上界租 `Source` → 同句柄限读 → 按既定身份核对。替换旧的
+    /// `reopen_and_verify(path, ...)`：后者内部按路径另开句柄，与租约预占之间有
+    /// 被替换／增长的窗口（D3/T07）。读入由 io 层限长，实际字节不会超过已租上界。
+    /// 返回租约随核验字节移交调用方，持有到最后一次读取（解码）完成。
+    ///
+    /// # Errors
+    ///
+    /// 打开/读取/身份错误沿用 io 分类；上界超分项上限或额度被暂时占用时报预算错。
+    pub(crate) fn reopen_verified(
+        &self,
+        path: &Path,
+        expected: lumicraft_io::ContentIdentity,
+    ) -> Result<(VerifiedBytes, BudgetLease), ServiceError> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| ServiceError::Io(lumicraft_io::classify_open_error(e.kind())))?;
+        let declared = file
+            .metadata()
+            .map_err(|_| {
+                ServiceError::Io(lumicraft_io::IoError::new(
+                    lumicraft_io::Stage::Open,
+                    lumicraft_io::IoErrorCode::ReadFailed,
+                ))
+            })?
+            .len();
+        let limit = self.budget.config().max_source_bytes;
+        if declared > limit {
+            return Err(ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Open,
+                lumicraft_io::IoErrorCode::MemoryBudget,
+            )));
+        }
+        let lease = self.budget.try_acquire(BudgetKind::Source, declared)?;
+        let input = ReadOnlyInput::read_from(file, declared)?;
+        let verified = VerifiedBytes::new(input, expected)?;
+        Ok((verified, lease))
     }
 
     /// 渲染入口：先编译计划，再从缓存取（或构建）工作图，最后按目标执行。
