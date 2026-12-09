@@ -123,6 +123,7 @@ export function createLutPanel({
       if (!owns(t)) return;
       intent = t.intent;
       token = ack.token;
+      candidate = ack.candidate;
       trialActive = true;
       el.cancel.hidden = false;
       requestPreview();
