@@ -124,6 +124,9 @@ function harness() {
         return { batchId: args.batchId ?? 99, done: true, items: [{ photoId: "p1", status: "published" }] };
       }
       if (command === "prod_export_stop" || command === "prod_export_retry") return "ok";
+      if (command === "prod_publish_reconcile") {
+        return { available: true, items: [] };
+      }
       throw new Error(`unexpected invoke ${command}`);
     },
     listen: (name, handler) => {
@@ -278,6 +281,32 @@ test("有效取消作废服务清单，迟到错误不改变新面板", async ()
   assert.equal(h.calls.filter((call) => call.command === "prod_export_manifest_cancel").length, 1);
   assert.equal(h.elements.get("export-dialog").hidden, false);
   assert.ok(h.controller.manifest, "取消不清理面板清单");
+});
+
+test("C32 发布核对区按状态显示，在途只落定、待核对才开放按钮", () => {
+  const h = harness();
+  // 在途发布者：只显示正在落定，不给核对按钮。
+  h.controller.renderReconcile({
+    available: true,
+    items: [{ fileName: "a.png", status: "settling", inFlight: true }],
+  });
+  assert.equal(h.elements.get("export-reconcile").hidden, false);
+  assert.match(h.elements.get("export-reconcile-text").textContent, /正在落定/);
+  assert.equal(h.elements.get("export-reconcile-run").hidden, true);
+
+  // 无可证对象的待核对项：显示待核对并开放按钮。
+  h.controller.renderReconcile({
+    available: true,
+    items: [{ fileName: "b.png", status: "needs_review", inFlight: false }],
+  });
+  assert.match(h.elements.get("export-reconcile-text").textContent, /待核对/);
+  assert.equal(h.elements.get("export-reconcile-run").hidden, false);
+
+  // 记录不可用或无未闭环项：整块隐藏，不伪装成空成功。
+  h.controller.renderReconcile({ available: false, items: [] });
+  assert.equal(h.elements.get("export-reconcile").hidden, true);
+  h.controller.renderReconcile({ available: true, items: [] });
+  assert.equal(h.elements.get("export-reconcile").hidden, true);
 });
 
 test("批次事件触发状态刷新，停止与重试后查询具体批次", () => {

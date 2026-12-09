@@ -309,3 +309,16 @@ pub fn prod_export_retry(
         .export_status(batch_id)
         .map_or(serde_json::Value::Null, |b| b.wire()))
 }
+
+/// C32 D4：列出并只读核对未闭环的发布尝试。首次进入出片结果区即调用，不依赖旧批次；
+/// 记录不可用时明确返回 `available=false`，不伪装成空结果。
+#[tauri::command]
+pub fn prod_publish_reconcile(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    match state.service.reconcile_publishes() {
+        Ok(items) => Ok(serde_json::json!({
+            "available": true,
+            "items": items,
+        })),
+        Err(e) => Err(state.fail(e)),
+    }
+}

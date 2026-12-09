@@ -28,6 +28,9 @@ export function createExportController({
     task: doc.getElementById("export-task"),
     taskText: doc.getElementById("export-task-text"),
     start: doc.getElementById("export-start"),
+    reconcile: doc.getElementById("export-reconcile"),
+    reconcileText: doc.getElementById("export-reconcile-text"),
+    reconcileRun: doc.getElementById("export-reconcile-run"),
   };
 
   let pendingExport = null;
@@ -173,6 +176,8 @@ export function createExportController({
     const batch = await invoke("prod_export_status", batchId == null ? {} : { batchId });
     currentBatch = batch || null;
     renderBatchResult(currentBatch);
+    // C32：与批次结果并列的发布核对，旧批不存在也能显示。失败不遮断批次渲染。
+    void refreshReconcile().catch(() => {});
     return currentBatch;
   }
 
@@ -198,6 +203,33 @@ export function createExportController({
     if (stopBtn) stopBtn.hidden = Boolean(batch.done);
     const retryBtn = doc.getElementById("export-batch-retry");
     if (retryBtn) retryBtn.hidden = summary.failed === 0;
+  }
+
+  // C32 D4：发布核对区。首次/刷新时只读核对未闭环项；有在途发布者只显示"正在落定"，
+  // 不开放核对；无可证对象的待核对项保留状态，服务端不提供普通同票重试。
+  function renderReconcile(result) {
+    if (!el.reconcile) return;
+    if (!result?.available) {
+      el.reconcile.hidden = true;
+      return;
+    }
+    const items = result.items ?? [];
+    if (items.length === 0) {
+      el.reconcile.hidden = true;
+      return;
+    }
+    el.reconcile.hidden = false;
+    const label = { settling: "正在落定", published: "已发布", needs_review: "待核对" };
+    const lines = items.map((item) => `${item.fileName}：${label[item.status] ?? item.status}`);
+    if (el.reconcileText) el.reconcileText.textContent = `发布核对：\n${lines.join("\n")}`;
+    const reviewable = items.some((item) => item.status === "needs_review" && !item.inFlight);
+    if (el.reconcileRun) el.reconcileRun.hidden = !reviewable;
+  }
+
+  async function refreshReconcile() {
+    const result = await invoke("prod_publish_reconcile");
+    renderReconcile(result);
+    return result;
   }
 
   async function submitExport() {
@@ -331,6 +363,9 @@ export function createExportController({
     doc.getElementById("export-batch-retry")?.addEventListener("click", () => {
       retryFailed().catch((error) => fail(error?.message || String(error)));
     });
+    el.reconcileRun?.addEventListener("click", () => {
+      refreshReconcile().catch((error) => fail(error?.message || String(error)));
+    });
   }
 
   function bindEvents() {
@@ -371,6 +406,8 @@ export function createExportController({
     openExportDialog,
     submitExport,
     refreshBatch,
+    refreshReconcile,
+    renderReconcile,
     get batch() { return currentBatch; },
     get manifest() { return manifest; },
     get intent() { return exportIntent; },

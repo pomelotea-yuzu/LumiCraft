@@ -186,6 +186,36 @@ pub struct ExecutionBudgetView {
     pub stages: Vec<TraceSummary>,
 }
 
+/// C32 D4：出片界面可见的发布核对项。只含状态与文件名，不含完整路径或私有内容。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishView {
+    pub key: String,
+    /// 目标文件名（不含目录）。
+    pub file_name: String,
+    /// `settling` / `published` / `needs_review`。
+    pub status: &'static str,
+    pub in_flight: bool,
+}
+
+impl PublishView {
+    #[must_use]
+    pub fn from(item: UnsettledPublish, status: &'static str) -> Self {
+        let file_name = item
+            .intent
+            .target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        Self {
+            key: item.intent.key,
+            file_name,
+            status,
+            in_flight: item.in_flight,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenInfo {
     pub source_id: String,
@@ -2068,6 +2098,35 @@ impl EditorService {
     #[must_use]
     pub fn unsettled_publishes(&self) -> Option<Vec<UnsettledPublish>> {
         self.publish_journal().map(|journal| journal.unsettled())
+    }
+
+    /// C32 D4：对没有在途发布者的待核对项做只读核对。只有能证明目标源于该次尝试
+    /// 且内容完整时才补持久回执（幂等），否则保持待核对。不改目标、不启动旧任务。
+    /// 有在途发布者的项只报告"正在落定"，不开放核对。
+    ///
+    /// # Errors
+    ///
+    /// 发布记录不可用（无存档）。
+    pub fn reconcile_publishes(&self) -> Result<Vec<PublishView>, ServiceError> {
+        let journal = self
+            .publish_journal()
+            .ok_or(ServiceError::Fault("publish_journal_unavailable"))?;
+        let mut out = Vec::new();
+        for item in journal.unsettled() {
+            if item.in_flight {
+                out.push(PublishView::from(item, "settling"));
+                continue;
+            }
+            // 只读核对：不跟随符号链接、不改目标。
+            if journal.verify_target(&item.intent) {
+                // 可证才补持久回执；已有时 settle 返回错误但事实不变，视作幂等成功。
+                let _ = journal.settle(&item.intent.key, &PublishSettlement::Published);
+                out.push(PublishView::from(item, "published"));
+            } else {
+                out.push(PublishView::from(item, "needs_review"));
+            }
+        }
+        Ok(out)
     }
 
     /// 当前保存状态：未保存／保存中／已保存／保存失败（设计 §2）。

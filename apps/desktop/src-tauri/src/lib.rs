@@ -602,6 +602,7 @@ pub fn run() {
             production::export::prod_export_manifest_cancel,
             production::export::prod_export_begin,
             production::export::prod_export_status,
+            production::export::prod_publish_reconcile,
             production::export::prod_export_stop,
             production::export::prod_export_retry,
             production::variant::prod_variant_list,
