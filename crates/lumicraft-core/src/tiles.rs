@@ -483,7 +483,7 @@ pub fn target_dependencies(
 ) -> Vec<String> {
     // 全局部分用"不含局部笔画"的配方规范身份，而不是整个 plan_id：
     // plan_id 含全部选区，改一笔会让所有块失效，违反 C31-01"只失效受影响块"。
-    let mut deps = plan.snapshot.canonical_without_local();
+    let mut deps = plan.recipe().canonical_no_local().to_vec();
     deps.push(grid.canonical());
     // 构图相位与块边界独立进键：不同采样格即便输出尺寸相同也不误命中（D1）。
     deps.push(format!("geom:{tile_signature}"));
@@ -1114,10 +1114,82 @@ mod region_invalidation_tests {
 
         // 关键：全局身份（不含局部）在两案之间相同——只有相交块的键变化。
         assert_eq!(
-            a.snapshot.canonical_without_local(),
-            b.snapshot.canonical_without_local(),
+            a.recipe().canonical_no_local(),
+            b.recipe().canonical_no_local(),
             "不含局部的配方身份必须不随笔画变化"
         );
         let _ = ImageRecipe::compile(&snap, &[]);
+    }
+}
+
+#[cfg(test)]
+mod binding_in_key_tests {
+    #![allow(clippy::unwrap_used, clippy::default_trait_access)]
+
+    use super::*;
+    use crate::{LOCAL_LUT_INTERPRETATION, LocalLutRef, RenderPlan, VerifiedLut};
+    use std::sync::Arc;
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn cube() -> Arc<crate::LutCube> {
+        let mut samples = Vec::new();
+        for _ in 0..8 {
+            samples.extend_from_slice(&[0.1, 0.2, 0.3]);
+        }
+        Arc::new(crate::LutCube::new(2, samples.into()).unwrap())
+    }
+
+    fn snap() -> crate::ImagingSnapshot {
+        crate::ImagingSnapshot {
+            source: crate::SourceIdentity::new("c".repeat(64)),
+            source_kind: crate::param::SourceKind::Ordinary,
+            params: Default::default(),
+            crop: None,
+            local_regions: Vec::new(),
+            repair_spots: Vec::new(),
+            framing: Framing::NEUTRAL,
+            curves: Default::default(),
+            color_mix: Default::default(),
+            external_refs: Vec::new(),
+            local_lut: None,
+            versions: crate::ImageVersions {
+                engine: crate::ENGINE_VERSION.into(),
+                source_interpretation: "1".into(),
+                raw_mapping: None,
+                codec_policy: "2".into(),
+            },
+            revision: 1,
+            #[cfg(test)]
+            synthetic_probe: None,
+        }
+    }
+
+    #[test]
+    fn lut_strength_changes_block_key_global_part() {
+        let lut = VerifiedLut::new(cube(), DIGEST, LOCAL_LUT_INTERPRETATION, None).unwrap();
+        let mut snap_a = snap();
+        let mut snap_b = snap();
+        snap_a.local_lut = Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 40).unwrap());
+        snap_b.local_lut = Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 80).unwrap());
+        let plan_a =
+            RenderPlan::compile_with_local_lut(&snap_a, RenderTarget::Full, &[], Some(&lut))
+                .unwrap();
+        let plan_b =
+            RenderPlan::compile_with_local_lut(&snap_b, RenderTarget::Full, &[], Some(&lut))
+                .unwrap();
+        assert_ne!(
+            plan_a.recipe().canonical_no_local(),
+            plan_b.recipe().canonical_no_local(),
+            "拖 LUT 强度必须改变块键全局部分，不能用旧块"
+        );
+        // 同一强度、同一表则身份相同。
+        let plan_a2 =
+            RenderPlan::compile_with_local_lut(&snap_a, RenderTarget::Full, &[], Some(&lut))
+                .unwrap();
+        assert_eq!(
+            plan_a.recipe().canonical_no_local(),
+            plan_a2.recipe().canonical_no_local()
+        );
     }
 }

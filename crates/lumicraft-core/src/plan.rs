@@ -1023,6 +1023,9 @@ pub struct ImageRecipe {
     pub(crate) develop_key: String,
     /// 成像身份的规范输入，目标无关。执行计划据此派生 `plan_id`，无需重读快照。
     canonical: Vec<String>,
+    /// 与 `canonical` 同源但剔除局部笔画区，保留分析／人物／复合／LUT 绑定。
+    /// C31 块键的全局部分：改一笔只失效相交块，改绑定或 LUT 强度则全局失效。
+    canonical_no_local: Vec<String>,
     /// 由 `canonical` 得到的成像身份；跨目标恒定。
     imaging_id: String,
     white_balance: Option<[f32; 3]>,
@@ -1175,12 +1178,27 @@ impl ImageRecipe {
         if let Some(binding) = local_lut_binding.as_ref() {
             canonical.extend(binding.canonical());
         }
+        // 块键全局部分：同一批绑定，但基础规范串去掉局部笔画区。
+        let mut canonical_no_local = snapshot.canonical_without_local();
+        if let Some(binding) = analysis {
+            extend_canonical(&mut canonical_no_local, binding);
+        }
+        if let Some(binding) = person_binding.as_ref() {
+            extend_person_canonical(&mut canonical_no_local, binding);
+        }
+        if let Some(binding) = composite_binding.as_ref() {
+            extend_composite_canonical(&mut canonical_no_local, binding);
+        }
+        if let Some(binding) = local_lut_binding.as_ref() {
+            canonical_no_local.extend(binding.canonical());
+        }
         let imaging_id = digest(&canonical);
         Ok(Self {
             steps,
             develop: snapshot.develop_inputs(),
             develop_key: snapshot.develop_key(),
             canonical,
+            canonical_no_local,
             imaging_id,
             white_balance,
             light: snapshot.light_adjustments(),
@@ -1343,6 +1361,12 @@ impl ImageRecipe {
     #[must_use]
     pub fn imaging_id(&self) -> &str {
         &self.imaging_id
+    }
+
+    /// 块键用的全局规范身份：含全部绑定但不含局部笔画区（C31）。
+    #[must_use]
+    pub fn canonical_no_local(&self) -> &[String] {
+        &self.canonical_no_local
     }
 
     /// 有序的带值步骤表，目标无关。
