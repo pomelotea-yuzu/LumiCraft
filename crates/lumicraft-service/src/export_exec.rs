@@ -7,13 +7,75 @@
 use super::export_probe::ExportProbePoint;
 use super::{
     Arc, AtomicBool, BudgetKind, EditorService, ExportResult, ExportTask, FaultPoint, FrozenExport,
-    Ordering, OutcomeJournal, OutputFormat, OutputSize, RenderPlan, RenderTarget, SAMPLES,
-    ServiceError, SourceStages, Staged, TaskClass, TaskPriority, TerminalState, TraceContext,
-    execute_full_band_with_stages, lock, same_file, to_srgb8,
+    Ordering, OutcomeJournal, OutputFormat, OutputSize, PublishIntent, PublishJournal,
+    PublishSettlement, RenderPlan, RenderTarget, SAMPLES, ServiceError, SourceStages, Staged,
+    TaskClass, TaskPriority, TerminalState, TraceContext, execute_full_band_with_stages, lock,
+    same_file, to_srgb8,
 };
+use lumicraft_io::Faults;
 use std::time::Duration;
 
 impl EditorService {
+    /// C32 D4：带本机发布记录的暂存提交。发布前持久写意图并登记在途，链接后按实际
+    /// 结果写终态；任何一步的记录不可用都不发布（不把未知当成成功）。
+    /// 记录成功与否不改变 `Staged` 的原子不覆盖语义。
+    ///
+    /// # Errors
+    ///
+    /// 意图写入失败、取消、链接失败或输出错误。
+    fn publish_recorded(
+        &self,
+        staged: Staged,
+        faults: Faults,
+        outcome: &mut OutcomeJournal,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<u64, ServiceError> {
+        let journal = self.publish_journal();
+        let key = self.next_publish_key();
+        let target = staged.target_path().to_path_buf();
+        let staging_name = staged
+            .temp_path()
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        if cancel() {
+            return Err(ServiceError::Cancelled("export"));
+        }
+
+        // 有存档才记录；诊断路径（无存档）沿用原发布，但不冒充已记录。
+        if let Some(journal) = &journal {
+            let digest = PublishJournal::digest_of(staged.temp_path())?;
+            let bytes = std::fs::metadata(staged.temp_path())
+                .map_err(|_| ServiceError::Fault("publish_metadata"))?
+                .len();
+            let intent = PublishIntent {
+                key: key.clone(),
+                target: target.clone(),
+                staging_name,
+                digest_hex: digest,
+                bytes,
+            };
+            journal.mark_in_flight(&key)?;
+            journal.begin(&intent)?;
+            let result = staged.publish(&faults, outcome);
+            match &result {
+                Ok(_) => {
+                    let _ = journal.settle(&key, &PublishSettlement::Published);
+                }
+                Err(_) => {
+                    // 具体失败分类已由 OutcomeJournal 记录；发布记录只需标"未发布"。
+                    let _ =
+                        journal.settle(&key, &PublishSettlement::NotPublished("publish_failed"));
+                }
+            }
+            journal.clear_in_flight(&key);
+            result.map_err(ServiceError::Io)
+        } else {
+            staged.publish(&faults, outcome).map_err(ServiceError::Io)
+        }
+    }
+
     /// 在一次导出任务里执行：重验源 → 渲染 → 编码 → 原子发布。
     ///
     /// 草稿／视图／新快照在此之后怎么变都不影响这个任务：它消费的是入场时冻结的
@@ -145,7 +207,8 @@ impl EditorService {
             "publish",
             TraceContext::source(task.source.log_label()).with_task(task.id),
         );
-        let written = target_file.publish(&faults, &mut journal)?;
+        let written =
+            self.publish_recorded(target_file, faults, &mut journal, &|| self.cancelled(task))?;
         lock(&self.export)?.mark_published(task.id);
         self.faults.pause(FaultPoint::AfterPublish);
         Ok(ExportResult {
@@ -283,7 +346,9 @@ impl EditorService {
             return Err(ServiceError::Cancelled("export"));
         }
         let mut journal = OutcomeJournal::new();
-        let bytes = staged.publish(&faults, &mut journal)?;
+        let bytes = self.publish_recorded(staged, faults, &mut journal, &|| {
+            cancel.load(Ordering::SeqCst)
+        })?;
         #[cfg(test)]
         self.probe_wait(ExportProbePoint::FrozenAfterSuccess);
         Ok(ExportResult {

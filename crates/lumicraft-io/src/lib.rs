@@ -16,6 +16,8 @@ pub mod lut;
 pub mod output;
 pub mod probe;
 pub mod publish;
+/// C32 · 跨重启可核对的本机发布记录。
+pub mod publish_journal;
 pub mod raw;
 pub mod regress;
 pub mod source;
@@ -51,6 +53,7 @@ pub use output::{
 };
 pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
 pub use publish::{Faults, OutcomeJournal, Staged, TerminalState, cleanup_task_temps};
+pub use publish_journal::{PublishIntent, PublishJournal, PublishSettlement, UnsettledPublish};
 pub use raw::{
     RAW_MAPPING_VERSION, RawAdapterInfo, RawDevelopOutput, RawDeveloper, RawNeutral, RawRequest,
     RawSettings, TEMPERATURE_FULL_SWING_MIREDS, TINT_FULL_SWING, UnsupportedRawDeveloper,

@@ -63,8 +63,9 @@ pub use lumicraft_core::{
     execute_full_band_with_stages, execute_plan, execute_plan_with_stages,
 };
 use lumicraft_io::{
-    Limits, OutcomeJournal, RawAxes, ReadOnlyInput, SourceRef, Staged, TerminalState,
-    VerifiedBytes, exposure_plan, inspect, reuse_session, to_srgb8, working_with_axes,
+    Limits, OutcomeJournal, PublishIntent, PublishJournal, PublishSettlement, RawAxes,
+    ReadOnlyInput, SourceRef, Staged, TerminalState, UnsettledPublish, VerifiedBytes,
+    exposure_plan, inspect, reuse_session, to_srgb8, working_with_axes,
 };
 
 /// RGBA 每像素样本数。
@@ -367,6 +368,8 @@ pub struct EditorService {
     person_provider: Mutex<Option<Arc<dyn person::PersonProvider>>>,
     /// C26 同图比较会话：只持有不可变快照与独立侧别意图。
     compare: Mutex<Option<compare_flow::CompareState>>,
+    /// C32 D4：发布尝试键的进程内单调源，与时间组合成跨重启不复用键。
+    publish_seq: AtomicU64,
     /// FIX03 隔离测试接线：出片相位握手。产品构建没有安装者。
     #[cfg(test)]
     export_probe: Mutex<export_probe::ExportProbeSlot>,
@@ -433,6 +436,7 @@ impl EditorService {
             analysis_provider: Mutex::new(None),
             person_slot: Mutex::new(person::PersonSlot::default()),
             person_provider: Mutex::new(None),
+            publish_seq: AtomicU64::new(1),
             #[cfg(test)]
             export_probe: Mutex::new(export_probe::ExportProbeSlot::default()),
             #[cfg(debug_assertions)]
@@ -2038,6 +2042,32 @@ impl EditorService {
 
     fn archive_handle(&self) -> Option<Arc<Archive>> {
         self.archive.lock().ok().and_then(|a| a.clone())
+    }
+
+    /// C32 D4：本机发布记录。跟随已接入存档的数据根；无存档（诊断路径）时不可用。
+    #[must_use]
+    pub fn publish_journal(&self) -> Option<PublishJournal> {
+        let archive = self.archive_handle()?;
+        let data_root = archive.db_path().parent()?;
+        Some(PublishJournal::new(data_root))
+    }
+
+    /// C32 D4：生成跨进程重启不复用的发布尝试键（时间纳秒 + 进程内单调序号）。
+    #[must_use]
+    pub fn next_publish_key(&self) -> String {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = self.publish_seq.fetch_add(1, Ordering::AcqRel);
+        format!("pub-{nanos}-{seq}")
+    }
+
+    /// C32 D4：只读列出未闭环的发布尝试，供出片界面显示"进行中/待核对"。
+    /// 记录不可用时返回空并明确区分——调用方不得把失败当成空结果（R16）。
+    #[must_use]
+    pub fn unsettled_publishes(&self) -> Option<Vec<UnsettledPublish>> {
+        self.publish_journal().map(|journal| journal.unsettled())
     }
 
     /// 当前保存状态：未保存／保存中／已保存／保存失败（设计 §2）。
