@@ -26,6 +26,7 @@ pub mod param;
 pub mod pipeline;
 pub mod plan;
 pub mod repair;
+pub mod tiles;
 pub mod work;
 
 pub use analysis::{
@@ -94,6 +95,11 @@ pub use plan::{
 pub use repair::{
     DEFAULT_REPAIR_RADIUS, MAX_REPAIR_RADIUS, MAX_REPAIR_SPOTS, MIN_REPAIR_RADIUS, RepairSpot,
     RepairSpotId, canonical_spots, validate_spots,
+};
+pub use tiles::{
+    DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, InputFootprint, SamplingGrid, TileGrid, WorkKey,
+    input_footprint_for, prefix_dependencies, stroke_footprint, target_dependencies, tile_grid_for,
+    tile_signature,
 };
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 

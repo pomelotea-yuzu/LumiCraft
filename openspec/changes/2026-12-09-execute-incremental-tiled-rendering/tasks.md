@@ -2,6 +2,11 @@
 
 **16 项，均待执行。** 本提案按[工作流](../../../docs/development/workflow.md)审阅；任务只在实施获授权后执行。验收只按[增量规范](specs/macos-image-pipeline/spec.md) C31-01～04；D1–D4 见 [design.md](design.md)。预计达到 20 项或触及提案的扩项边界，先报告追加成本和选项，不自行增加任务或放宽判据。
 
+## 实施进度（2026-12-09）
+
+- **第一段 · core 契约基础已落地**：新增 `lumicraft-core/src/tiles.rs`，提供固定锚点 `TileGrid`、目标→源 `input_footprint_for`（直角精确整数足迹／细转 taps 保守足迹／逐级 halo／未知依赖全域）、完整依赖判等的 `WorkKey`（摘要只作索引）、`prefix_dependencies`／`target_dependencies`／`stroke_footprint`／`tile_signature`；`StepContract::canonical()` 作为完整依赖规范串。单元 8/8＋集成 7/7，全量门禁 `all gates: ok`。
+- **尚未接入正式执行路径**：这些契约目前只有计算与测试消费者，未接到 `render`／`working_for`／`execute` 的实际缓存与分派点，故 T02／T03／T04 不勾选完成。下一段在保持像素语义的前提下接入，并按 T01 锁定旧路径基准后再判定复用／缩块的实际收益。
+
 ## 1. 锁定对照与做实执行契约
 
 - [ ] **T01 · 锁样片、操作与基准。** 登记一张 C14 已准入普通图、一份已获准 `.cube`、一张既有 RAW 和一个代表大图目标。用当前正式路径锁定真正物化大足迹的构图／目标，采 C31-03 的旧版读／写、阶段求值与实际分配基准；为 C31-02 锁定参考、接缝、工作锚点及非零 Region 的独立源足迹上界。记录包／源码身份和命令，私有样片只留本机。

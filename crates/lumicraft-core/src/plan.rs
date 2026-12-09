@@ -1946,6 +1946,27 @@ impl RenderPlan {
     }
 }
 
+impl StepContract {
+    /// 契约的规范串：供 C31 完整依赖判等使用。
+    ///
+    /// 含阶段名、版本、域、源分支、依赖角色、足迹类别、临时量与取消边界；
+    /// 短摘要只作索引，判等以完整依赖为准（D1、C31-R06）。
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        format!(
+            "{}|v{}|{}|{}|{}|{:?}|{}|{}",
+            self.stage,
+            self.version,
+            self.domain,
+            self.source_branch,
+            self.dependency,
+            self.footprint,
+            self.uses_temp,
+            self.cancel_boundary
+        )
+    }
+}
+
 impl PlanStep {
     /// 本步骤是否会施加**全局**用户曝光（局部渐变不算，见类型注释）。
     #[must_use]
