@@ -48,27 +48,34 @@ impl EditorService {
                 lumicraft_io::IoErrorCode::NotFound,
             ))
         })?;
-        // C25 D4：读入前先按文件长度上界取得 Source 额度——单文件超过硬上限
-        // 在读字节之前就得到明确的不可重试拒绝；读入被 io 层限长拦截。
-        let declared = std::fs::metadata(&canonical)
+        // C31/T07：单一打开句柄内取长度上界 → 先租额度 → 同句柄限读核验。
+        // 不再按 metadata 预占后另开路径读取（那会在两个句柄之间留下替换／增长窗口）。
+        let file = std::fs::File::open(&canonical).map_err(|_| {
+            ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Open,
+                lumicraft_io::IoErrorCode::NotFound,
+            ))
+        })?;
+        let declared = file
+            .metadata()
             .map_err(|_| {
                 ServiceError::Io(lumicraft_io::IoError::new(
                     lumicraft_io::Stage::Open,
-                    lumicraft_io::IoErrorCode::NotFound,
+                    lumicraft_io::IoErrorCode::ReadFailed,
                 ))
             })?
             .len();
-        let mut source_lease = self.budget.try_acquire(
-            BudgetKind::Source,
-            declared.min(self.budget.config().max_source_bytes),
-        )?;
-        let input = ReadOnlyInput::open(&canonical, self.budget.config().max_source_bytes)?;
-        // 实际长度可能小于预占值（读前文件被截断）：按实际字节数重新收账
-        let actual = u64::try_from(input.len()).unwrap_or(u64::MAX);
-        if actual != declared {
-            drop(source_lease);
-            source_lease = self.budget.try_acquire(BudgetKind::Source, actual)?;
+        let limit = self.budget.config().max_source_bytes;
+        if declared > limit {
+            return Err(ServiceError::Io(lumicraft_io::IoError::new(
+                lumicraft_io::Stage::Open,
+                lumicraft_io::IoErrorCode::MemoryBudget,
+            )));
         }
+        let source_lease = self.budget.try_acquire(BudgetKind::Source, declared)?;
+        let input = ReadOnlyInput::read_from(file, declared)?;
+        // 读入被 io 层限长：实际字节不会超过已租额度，租约无需调整。
+        debug_assert!(u64::try_from(input.len()).unwrap_or(u64::MAX) <= declared);
         let bytes = VerifiedBytes::establish(input.clone());
         let limits = limits_from(self.budget.config());
         let source = inspect(&bytes, &limits)?;

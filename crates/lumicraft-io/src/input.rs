@@ -129,6 +129,63 @@ impl ReadOnlyInput {
         })
     }
 
+    /// 从**已打开的句柄**读入受限字节（C31/T07）。
+    ///
+    /// 调用方先在同一个句柄上取得长度上界并**租好额度**，再把句柄交进来；
+    /// 这里只在该句柄内按 `bound` 限读，不再另开路径。这样消除"按路径元数据
+    /// 预占额度、再按路径另开句柄读取"之间文件被替换／增长而超租的窗口。
+    /// `bound` 已是调用方租到的字节数，读入总量绝不超过它。
+    ///
+    /// # Errors
+    ///
+    /// 读失败按 [`IoErrorCode::ReadFailed`] 分类；实际读入超过 `bound` 报
+    /// [`IoErrorCode::MemoryBudget`]；空文件报 [`IoErrorCode::Corrupt`]。
+    pub fn read_from(mut file: File, bound: u64) -> Result<Self, IoError> {
+        if bound == 0 {
+            return Err(IoError::with_note(
+                Stage::Open,
+                IoErrorCode::MemoryBudget,
+                "已租的输入额度为零",
+            ));
+        }
+        let Ok(capacity) = usize::try_from(bound) else {
+            return Err(IoError::with_note(
+                Stage::Open,
+                IoErrorCode::MemoryBudget,
+                "输入额度超过可寻址范围",
+            ));
+        };
+        let mut buf = Vec::with_capacity(capacity.min(256 * 1024));
+        let mut chunk = vec![0u8; 256 * 1024];
+        loop {
+            let read = file
+                .read(&mut chunk)
+                .map_err(|e| classify_open_error(e.kind()))?;
+            if read == 0 {
+                break;
+            }
+            let total = u64::try_from(buf.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+            if total > bound {
+                return Err(IoError::with_note(
+                    Stage::Open,
+                    IoErrorCode::MemoryBudget,
+                    "实际读入字节数超过已租额度",
+                ));
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
+        if buf.is_empty() {
+            return Err(IoError::new(Stage::Open, IoErrorCode::Corrupt));
+        }
+        let identity = ContentIdentity(Sha256::digest(&buf).into());
+        Ok(Self {
+            bytes: buf,
+            identity,
+        })
+    }
+
     /// 直接从已有字节建立输入（测试与"同一份缓冲被多处复用"的场景）。
     #[must_use]
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
@@ -274,5 +331,32 @@ mod tests {
         let text = format!("{input:?}");
         assert!(!text.contains("secret-name"), "Debug 泄露文件名: {text}");
         assert!(!text.contains("lumicraft-io-"), "Debug 泄露目录: {text}");
+    }
+
+    #[test]
+    fn read_from_uses_single_handle_and_respects_reserved_bound() {
+        let dir = tmpdir("read-from-bound");
+        let f = dir.join("data.bin");
+        let payload = b"0123456789abcdef";
+        std::fs::write(&f, payload).unwrap();
+        let file = std::fs::File::open(&f).unwrap();
+        let input = ReadOnlyInput::read_from(file, payload.len() as u64).unwrap();
+        assert_eq!(input.bytes(), payload);
+        // 与 open 同内容必须同身份。
+        let via_open = ReadOnlyInput::open(&f, DEFAULT_MAX_SOURCE_BYTES).unwrap();
+        assert_eq!(input.identity(), via_open.identity());
+    }
+
+    #[test]
+    fn read_from_rejects_zero_bound_and_short_read_overrun() {
+        let dir = tmpdir("read-from-overrun");
+        let f = dir.join("data.bin");
+        std::fs::write(&f, b"12345").unwrap();
+        // 零额度拒绝。
+        let file = std::fs::File::open(&f).unwrap();
+        assert!(ReadOnlyInput::read_from(file, 0).is_err());
+        // 额度小于实际内容：同句柄读入超限即拒绝，不另开路径。
+        let file = std::fs::File::open(&f).unwrap();
+        assert!(ReadOnlyInput::read_from(file, 3).is_err());
     }
 }
