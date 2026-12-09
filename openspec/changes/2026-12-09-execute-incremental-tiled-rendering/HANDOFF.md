@@ -2,18 +2,28 @@
 
 状态：**实施中，用户已解除暂停并要求继续**。提案双审通过并已授权；核心机制、正式 render 接入、定向验证与一次 Release GUI 已落地，全量门禁绿。续作又完成合法缩块、工作图持租移交、帧消费回执与分析换绑反例四段（见下）。C31-01～04 的**完整判据尚未全部勾选**，不代签 C23／C32／C24。
 
+## 最新交接摘要（换对话只需读这一段，2026-12-09 18:33）
+
+- **仓库**：分支 `main`，HEAD `a0b26de`，工作树干净，全量门禁 `all gates: ok`，**所有提交本地未 push**。
+- **本会话新增 9 个提交**（早→晚）：`8a66bd1`（T07 尾段同句柄限读）→ `35a1ce5`（T09 C32 工作集接口）→ `d68ee1f`（T01 大图细转中间足迹基线）→ `12fa7f4`（T10/C31-R06 冻结票换源反例）→ `8706e35`（T11/T12/T13 覆盖核查）→ `807e75b`（C31-01～04 判据对照与 T10 边界决策）→ `ce657fb`（T16 前置规范层级整理）→ `8505594`（真 RAW 轨迹更正）→ `a0b26de`（T14b 真 GUI 手势记录）。
+- **已核实事实**：T01 基线写入 -97.58%、峰值 -98.75%；真 RAW LUT 轨迹 2/2 本机实跑（develop_key 不变、misses_delta=0）；T14b 真 GUI 强度手势 11/11（EV 0→0.9、r0→r18）。AX 授权可用（`AXIsProcessTrusted()=True`，axlib 走 AX/CGEvent）；`osascript` 被 -10004 拒与此无关。
+- **已决策不再重评**：T10 出片块缓存复用**不接**——分带流式写出改 `render_tiled` 会物化整图抬高峰值，Fit 面积平均不能拼块（D2 红线）；块复用收益在交互预览。见 `implementation/20`。
+- **唯一剩余项 T08 帧进程级隔离/恢复**：卡点是需让 WebView 的 `invoke` Promise 永不 settle 来制造"未应答"，必须 JS 注入或拦截 IPC，AX 工具够不到；正常收包腿还需**当前构建** .app（含 `prod_frame_ack`），现有 `t14/LumiCraft.app` 是旧构建 `0aff1fac`。下一步：构建当前 Release .app + 写可干预 invoke 的验证脚本。
+- **归档前置已完成**：主规范 `openspec/specs/macos-image-pipeline/spec.md` 已整理为唯一 `## Requirements`（17 Requirement/37 Scenario，正文未改）。**未合并 C31 增量、未归档**，须等 T08 完成后做终版校验+索引更新。
+- **红线**：私有样片/artifacts 不入库；不 push；不代签 C23/C32/C24；不要把思考过程写进对话。
+
 ## 续作提交（2026-12-09，本地未 push）
 
 | 提交 | 内容 |
 | --- | --- |
-| 本轮 | T15 判据对照与 T10 边界决策：C31-01～04 逐项证据表（见 `implementation/20`）；明确 T10 不出片接块缓存的理由（分带流式会物化整图、Fit 面积平均不能拼块），块复用收益集中在交互预览，出片块复用留独立 Change。 |
-| 本轮 | T14b GUI 强度手势补测：AX 真 GUI（复用 t14 同构建 .app）11/11——普通图打开、调整面板、EV 强度 0→0.9 试用态、修订 r0→r18、画布有效、进程存活、截图；证据 `artifacts/c31-verification/t14b/gui.json` + `gui-after-apply.png`（本机不入库）。补 t14 未覆盖的“强度拖动”手势。 |
-| 本轮 | T12 真 RAW LUT 用量轨迹已本机实跑：`c13_lut_usage_trace --ignored` 2/2 通过，真 NEF 上强度手势 develop_key 不变、misses_delta=0、LUT 驻留、重开恢复；证据 `artifacts/c31-verification/t12/raw_lut_trace.json`（本机不入库）。此前"真 RAW 需真机/私有样片"的判断有误——测试用合成 2×2 cube 与本机已有 NEF，无需 GUI。 |
-| 本轮 | T11/T12/T13 覆盖核查（T15 取证）：逐项定位现有证据（LUT/人物/外部 External 计费、分析键/换绑、RAW 显影键、成片读回、驱逐仍持有、帧回执、冻结取消回收、T01 大图对照），区分已覆盖与需真机。见 `implementation/19`。 |
-| 本轮 | T10/C31-R06 冻结票换源反例：新增 `frozen_execution_reverifies_source_even_with_warm_tiles`，证明暖块/暖工作图存在时冻结执行仍从句柄重验、换源被拒、不发布、票身份不变。见 `implementation/18`。 |
-| 本轮 | T01 基线：新增 `core/examples/c31_t01_baseline.rs`，在两条正式路径实际分配点用 footprint×16B 解析计算中间缓冲；证据 `artifacts/c31-verification/t01/baseline.json`。5600×3728/12° 写入 11.06GB→268MB（-97.58%）、峰值 120MB→1.5MB（-98.75%）。见 `implementation/17`。 |
-| 本轮 | T09 尾段（C32 工作集接口）：re-export `TileCacheStats`，新增 `block_cache_stats()` 与只读聚合 `ExecutionBudgetView`／`execution_budget()`（分项账本＋两级缓存＋阶段检查点），不新增状态或调度。定向组 14→15，门禁绿。见 `implementation/16`。 |
-| 本轮 | T07 尾段（同句柄限读接线）：新增 `service::reopen_verified`（单句柄取上界 → 分配前租 Source → 同句柄限读 → 核验），执行重开 `export_inner`／`execute_frozen`、在办／终态同票重试、同步提交前复核五处改接；重开源字节首次计入 Source 账并随字节移交。定向组 11→14，门禁绿。见 `implementation/15`。 |
+| `807e75b` | T15 判据对照与 T10 边界决策：C31-01～04 逐项证据表（见 `implementation/20`）；明确 T10 不出片接块缓存的理由（分带流式会物化整图、Fit 面积平均不能拼块），块复用收益集中在交互预览，出片块复用留独立 Change。 |
+| `a0b26de` | T14b GUI 强度手势补测：AX 真 GUI（复用 t14 同构建 .app）11/11——普通图打开、调整面板、EV 强度 0→0.9 试用态、修订 r0→r18、画布有效、进程存活、截图；证据 `artifacts/c31-verification/t14b/gui.json` + `gui-after-apply.png`（本机不入库）。补 t14 未覆盖的“强度拖动”手势。 |
+| `8505594` | T12 真 RAW LUT 用量轨迹已本机实跑：`c13_lut_usage_trace --ignored` 2/2 通过，真 NEF 上强度手势 develop_key 不变、misses_delta=0、LUT 驻留、重开恢复；证据 `artifacts/c31-verification/t12/raw_lut_trace.json`（本机不入库）。此前"真 RAW 需真机/私有样片"的判断有误——测试用合成 2×2 cube 与本机已有 NEF，无需 GUI。 |
+| `8706e35` | T11/T12/T13 覆盖核查（T15 取证）：逐项定位现有证据（LUT/人物/外部 External 计费、分析键/换绑、RAW 显影键、成片读回、驱逐仍持有、帧回执、冻结取消回收、T01 大图对照），区分已覆盖与需真机。见 `implementation/19`。 |
+| `12fa7f4` | T10/C31-R06 冻结票换源反例：新增 `frozen_execution_reverifies_source_even_with_warm_tiles`，证明暖块/暖工作图存在时冻结执行仍从句柄重验、换源被拒、不发布、票身份不变。见 `implementation/18`。 |
+| `d68ee1f` | T01 基线：新增 `core/examples/c31_t01_baseline.rs`，在两条正式路径实际分配点用 footprint×16B 解析计算中间缓冲；证据 `artifacts/c31-verification/t01/baseline.json`。5600×3728/12° 写入 11.06GB→268MB（-97.58%）、峰值 120MB→1.5MB（-98.75%）。见 `implementation/17`。 |
+| `35a1ce5` | T09 尾段（C32 工作集接口）：re-export `TileCacheStats`，新增 `block_cache_stats()` 与只读聚合 `ExecutionBudgetView`／`execution_budget()`（分项账本＋两级缓存＋阶段检查点），不新增状态或调度。定向组 14→15，门禁绿。见 `implementation/16`。 |
+| `8a66bd1` | T07 尾段（同句柄限读接线）：新增 `service::reopen_verified`（单句柄取上界 → 分配前租 Source → 同句柄限读 → 核验），执行重开 `export_inner`／`execute_frozen`、在办／终态同票重试、同步提交前复核五处改接；重开源字节首次计入 Source 账并随字节移交。定向组 11→14，门禁绿。见 `implementation/15`。 |
 | `9fb2ff7` | T09 合法缩块与分配前计费：块尺寸阶梯 256→128→64→32，预算紧时驱逐后逐级缩块；块执行前预租、租约随块移交不双重计费。定向组 7→10。 |
 | `871ba69` | T07 切片：工作图租约从解码前持有到移交缓存，消除"预检 drop 后裸分配"窗口；`WorkCache::insert_with_lease`。 |
 | `ae29d84` | T08 帧消费回执：帧租约按请求身份登记、前端原始 invoke 收包 ack 才归还；新增 `prod_frame_ack`，画布帧/并排共用 `withFrameAck`；不改帧格式。 |
