@@ -218,3 +218,38 @@ fn frame_lease_rehold_releases_previous_lease() {
     assert_eq!(service.budget_snapshot().ipc_copy, 0);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// C31/T08：真实封包从未应答时只隔离本实例的新帧接纳，不靠超时退租；
+/// 新实例从干净状态启动，旧实例的 ack key 不能影响新实例的任何租约。
+#[test]
+fn unanswered_frame_quarantines_instance_without_releasing_lease() {
+    let dir = workdir("frame-quarantine");
+    let service = open(&dir, BudgetConfig::default());
+    let frame = capture(&service);
+    let meta = meta_of(&frame);
+    let packet = service.encode_frame(&meta, &frame.pixels.rgba).unwrap();
+    let bytes = u64::try_from(packet.len()).unwrap();
+    let _ = service.hold_frame(packet, "preview:1".to_string());
+    assert!(!service.frames_quarantined());
+
+    // 第一次置位生效，重复置位幂等。
+    assert!(!service.quarantine_frames());
+    assert!(service.quarantine_frames());
+    assert!(service.frames_quarantined());
+    // 未应答不释放：账本与待确认表都保持原样。
+    assert_eq!(service.budget_snapshot().ipc_copy, bytes);
+    assert_eq!(service.frame_lease_outstanding(), 1);
+    assert!(
+        !service.release_frame("preview:999"),
+        "错 key 不能释放被隔离实例的在途帧"
+    );
+    assert_eq!(service.frame_lease_outstanding(), 1);
+
+    // 进程级恢复：新实例干净启动，不接受旧回执。
+    let fresh = EditorService::with_config(BudgetConfig::default(), FaultInjector::none());
+    assert!(!fresh.frames_quarantined());
+    assert_eq!(fresh.frame_lease_outstanding(), 0);
+    assert!(!fresh.release_frame("preview:1"));
+    assert_eq!(fresh.frame_lease_outstanding(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}

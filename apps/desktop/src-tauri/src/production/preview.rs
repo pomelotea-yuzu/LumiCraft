@@ -262,6 +262,10 @@ pub fn prod_viewport_publish(
 /// 6.2：返回 4 字节小端元数长度 + JSON + RGBA8；控制消息永不带像素。
 #[tauri::command]
 pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Response, String> {
+    // C31/T08：真实封包从未应答的实例不再接纳新帧；在途租约不靠超时归还。
+    if state.service.frames_quarantined() {
+        return Err(state.fail(ServiceError::FrameQuarantined));
+    }
     let request_us = c12_trace_enabled().then(|| state.process_us());
     state
         .guard_activation(req.activation)

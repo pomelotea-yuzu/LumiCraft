@@ -35,6 +35,10 @@ pub fn prod_variant_compare_frame(
     state: State<'_, ProdState>,
     req: CompareFrameReq,
 ) -> Result<Response, String> {
+    // C31/T08：与画布帧共用同一实例隔离门，未应答后不再接纳比较帧。
+    if state.service.frames_quarantined() {
+        return Err(state.fail(ServiceError::FrameQuarantined));
+    }
     if req.width == 0 || req.height == 0 || req.width > 16_384 || req.height > 16_384 {
         return Err(state.fail(ServiceError::Fault("invalid_viewport")));
     }

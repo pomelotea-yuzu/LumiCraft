@@ -51,7 +51,7 @@ import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
-import { withFrameAck } from "./frame_ack.js";
+import { hasPendingFrame, withFrameAck } from "./frame_ack.js";
 import {
   createWorkspaceState,
   isGroup,
@@ -1235,7 +1235,19 @@ function withPreviewTimeout(promise) {
   return Promise.race([
     promise,
     new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("预览请求超时：可重试或换一张视图")), 15000),
+      setTimeout(() => {
+        // C31/T08：外层超时不终止原始 invoke，也不退租。若原始 Promise 仍未
+        // settle，就是真实封包从未到达——隔离本实例的新帧接纳，租约留给进程退出回收。
+        const unanswered = hasPendingFrame("preview:");
+        if (unanswered) invoke("prod_frame_quarantine", {}).catch(() => {});
+        reject(
+          new Error(
+            unanswered
+              ? "帧传输未应答，本实例已隔离；请退出并重启应用"
+              : "预览请求超时：可重试或换一张视图",
+          ),
+        );
+      }, 15000),
     ),
   ]);
 }

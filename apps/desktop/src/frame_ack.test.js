@@ -2,7 +2,7 @@
 // 不接真实 Tauri，只控制原始 invoke Promise 何时 settle 与 ack 何时成功。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { withFrameAck } from "./frame_ack.js";
+import { hasPendingFrame, withFrameAck } from "./frame_ack.js";
 
 function deferred() {
   let resolve;
@@ -73,6 +73,20 @@ test("ack 失败不阻断帧交付，但上报以便幂等补发", async () => {
   await Promise.resolve();
   await Promise.resolve();
   assert.deepEqual(errors, ["ack lost"], "ack 失败上报，供按原身份幂等补发");
+});
+
+test("未应答保持 pending 可判隔离，收包后按前缀清除", async () => {
+  const frame = deferred();
+  withFrameAck(frame.promise, async () => {}, "preview:21");
+  assert.equal(hasPendingFrame("preview:"), true, "原始 Promise 未 settle");
+  assert.equal(hasPendingFrame("compare:"), false, "前缀隔离，不误判并排帧");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(hasPendingFrame("preview:"), true, "未应答不靠超时清除");
+
+  frame.resolve(new ArrayBuffer(4));
+  await frame.promise;
+  await Promise.resolve();
+  assert.equal(hasPendingFrame("preview:"), false, "迟到收包仍清除 pending 并 ack");
 });
 
 test("被拒请求也归还，避免拒绝路径泄漏租约", async () => {

@@ -339,6 +339,9 @@ pub struct EditorService {
     /// 登记，前端原始 invoke Promise 收全包后按同一身份归还；命令返回不等于已
     /// 消费（D3/R02）。key 带类型前缀，画布帧与比较帧不能互相释放。
     frame_leases: Mutex<std::collections::HashMap<String, BudgetLease>>,
+    /// C31/T08：整帧从未应答时隔离本实例的新帧接纳。只置位不复位：
+    /// 租约不靠超时归还，旧进程退出后由系统回收，新实例从干净状态启动。
+    frame_quarantined: AtomicBool,
     /// C13 本机 LUT 库：接入存档后建立，孤立诊断路径下为空。
     lut: Mutex<Option<Arc<lut::LutLibrary>>>,
     /// BR02 测试／C13 接线：外部输入提供者。产品构建没有安装者。
@@ -408,6 +411,7 @@ impl EditorService {
             preset_thumbs: Mutex::new(std::collections::HashMap::new()),
             preset_thumb_seq: AtomicU64::new(1),
             frame_leases: Mutex::new(std::collections::HashMap::new()),
+            frame_quarantined: AtomicBool::new(false),
             lut: Mutex::new(None),
             external: Mutex::new(None),
             external_allocations: Arc::new(AtomicU64::new(0)),
@@ -1273,6 +1277,19 @@ impl EditorService {
     #[must_use]
     pub fn frame_lease_outstanding(&self) -> usize {
         self.frame_leases.lock().map_or(0, |map| map.len())
+    }
+
+    /// C31/T08：隔离本实例的帧接纳。真实封包从未被前端收包时调用，
+    /// 不释放任何租约、不靠超时恢复；返回调用前是否已隔离（幂等）。
+    #[must_use]
+    pub fn quarantine_frames(&self) -> bool {
+        self.frame_quarantined.swap(true, Ordering::AcqRel)
+    }
+
+    /// 本实例是否已因未应答帧被隔离；正式帧入口据此拒绝新请求。
+    #[must_use]
+    pub fn frames_quarantined(&self) -> bool {
+        self.frame_quarantined.load(Ordering::Acquire)
     }
 
     /// 仅调试构建开放屏障，供 UI02 竞态测试停在「已校验、未安装」之间。

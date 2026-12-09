@@ -39,6 +39,8 @@ pub enum ServiceError {
     NotCommitted,
     /// 请求与当前会话／代次不符。
     Stale(&'static str),
+    /// C31/T08：本实例的帧传输未应答，已隔离，不再接纳新帧；租约只能等进程退出回收。
+    FrameQuarantined,
     /// 文档内容不合法（裁剪、渐变、参数作用域）。
     Document(DocumentError),
     /// 账本层的命令被拒（过期令牌、冻结、历史为空）。
@@ -71,6 +73,7 @@ impl ServiceError {
             Self::NoSession => "service.session.none".to_string(),
             Self::NotCommitted => "service.session.not_committed".to_string(),
             Self::Stale(what) => format!("service.stale.{what}"),
+            Self::FrameQuarantined => "service.frame.quarantined".to_string(),
             Self::Document(e) => format!("service.document.{e}"),
             Self::Ledger(e) => e.stable_code().to_string(),
             Self::Archive(e) => e.stable_code().to_string(),

@@ -719,5 +719,21 @@ pub fn prod_frame_ack(state: State<'_, ProdState>, key: String) -> bool {
     state.service.release_frame(&key)
 }
 
+/// C31/T08：真实封包从未到达前端时隔离本实例，此后不再接纳新帧。
+/// 不释放任何在途租约；返回调用前是否已经隔离（幂等）。
+#[tauri::command]
+pub fn prod_frame_quarantine(state: State<'_, ProdState>) -> bool {
+    state.service.quarantine_frames()
+}
+
+/// C31/T08：只读诊断——隔离位与在途帧租约数，供恢复腿核对旧进程未早退租。
+#[tauri::command]
+pub fn prod_frame_gate_status(state: State<'_, ProdState>) -> serde_json::Value {
+    json!({
+        "quarantined": state.service.frames_quarantined(),
+        "outstanding": state.service.frame_lease_outstanding(),
+    })
+}
+
 #[cfg(test)]
 mod tests;

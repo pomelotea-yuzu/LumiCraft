@@ -11,6 +11,18 @@
 // - 完全不应答（原始 Promise 永不 settle）时不发 ack、不提前释放——该实例由
 //   后端治理隔离，租约在旧进程退出时由系统回收。
 
+// 尚未收包的帧请求身份。外层超时据此区分「迟到成功」与「真实封包从未到达」：
+// 前者 then 仍会清掉 pending 并 ack；后者保留 pending，交给实例隔离。
+const pendingFrames = new Set();
+
+/** 是否仍有指定前缀的帧原始 Promise 未 settle（诊断/隔离用，不改状态）。 */
+export function hasPendingFrame(prefix) {
+  for (const key of pendingFrames) {
+    if (key.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 /**
  * 在原始帧 Promise 上挂收包即确认的回执，返回原 Promise（帧格式与交付顺序不变）。
  *
@@ -21,11 +33,13 @@
  * @returns {Promise<unknown>} 与入参同一个 Promise
  */
 export function withFrameAck(framePromise, ackInvoke, key, onError) {
+  pendingFrames.add(key);
+  const settle = () => {
+    pendingFrames.delete(key);
+    ackInvoke(key).catch((error) => onError?.(error));
+  };
   // then 的第二个参数也确认：请求被拒、根本没有封包时也要归还可能已登记的租约，
   // 避免拒绝路径泄漏（后端只有登记成功才会留租约，重复 ack 幂等无害）。
-  framePromise.then(
-    () => ackInvoke(key).catch((error) => onError?.(error)),
-    () => ackInvoke(key).catch((error) => onError?.(error)),
-  );
+  framePromise.then(settle, settle);
   return framePromise;
 }
