@@ -233,7 +233,13 @@ impl EditorService {
             .checked_mul(u64::from(pixels.height))
             .and_then(|value| value.checked_mul(4))
             .ok_or(ServiceError::Fault("frame_size_overflow"))?;
-        let _lease = self.budget.try_acquire(BudgetKind::IpcCopy, expected)?;
+        // C31/T08：封包在 RGBA 之外还有 4B 头与 JSON 元数据。按可核对上界
+        // 先租完整封包（而不是只租像素），分配前覆盖头+元数据+像素的实际长度。
+        let packet_bound = expected
+            .checked_add(u64::try_from(crate::frame::MAX_META_BYTES).unwrap_or(u64::MAX))
+            .and_then(|v| v.checked_add(4))
+            .ok_or(ServiceError::Fault("frame_size_overflow"))?;
+        let _lease = self.budget.try_acquire(BudgetKind::IpcCopy, packet_bound)?;
         let meta = CompareFrameMeta {
             version: COMPARE_FRAME_VERSION,
             session_id,
