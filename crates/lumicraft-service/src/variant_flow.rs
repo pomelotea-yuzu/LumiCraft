@@ -56,9 +56,27 @@ impl EditorService {
         if identity.variant_id.is_empty()
             && let (Some(binding), Some(archive)) = (binding, self.archive_handle())
             && let Ok(entries) = archive.list_variants(&binding)
-            && let Some(entry) = entries.into_iter().find(|entry| entry.current)
         {
-            return Some(VariantEntry { revision, ..entry });
+            // 首图/旧档可能没有 photo_source 指针；只有唯一方案时才按存档行补齐，
+            // 多方案无指针不猜，维持空身份让接纳边界明确拒绝。
+            let entry = entries
+                .iter()
+                .find(|entry| entry.current)
+                .or_else(|| (entries.len() == 1).then(|| &entries[0]));
+            if let Some(entry) = entry {
+                // 回填会话身份：随后走 `submit_export_checked` / `confirm_person`
+                // 的调用方应拿到与存档一致的条件写键，而不是只得到一次性投影。
+                if let Ok(mut state) = lock(&self.state)
+                    && let Some(identity) = state.variant.as_mut()
+                {
+                    identity.variant_id.clone_from(&entry.variant_id);
+                    identity.revision_token.clone_from(&entry.revision_token);
+                }
+                return Some(VariantEntry {
+                    revision,
+                    ..entry.clone()
+                });
+            }
         }
         Some(VariantEntry {
             variant_id: identity.variant_id,

@@ -776,7 +776,7 @@ pub(crate) fn save_exact_variant_in(
                   WHERE source_path = ?1 AND source_sha256 = ?8
                     AND variant_id = ?9 AND revision = ?10"
         };
-        let params: Vec<rusqlite::types::Value> = vec![
+        let mut params: Vec<rusqlite::types::Value> = vec![
             rusqlite::types::Value::Blob(binding.path_bytes().to_vec()),
             revision_i64.into(),
             token.clone().into(),
@@ -785,15 +785,13 @@ pub(crate) fn save_exact_variant_in(
             versions_text.clone().into(),
             now_seconds().into(),
             binding.sha256.clone().into(),
-            old_i64.into(),
         ];
-        let params = if id.is_empty() {
-            params
-        } else {
-            let mut params = params;
+        // 有名方案的 WHERE 是 ?9=variant_id、?10=revision；空 id 走旧行，
+        // ?9 直接是 revision。参数顺序必须与两条 SQL 分别对齐。
+        if !id.is_empty() {
             params.push(rusqlite::types::Value::Text(id.to_string()));
-            params
-        };
+        }
+        params.push(old_i64.into());
         let changed = tx
             .execute(update_sql, rusqlite::params_from_iter(params))
             .map_err(|_| ArchiveError::Write("sync_update"))?;
@@ -938,11 +936,43 @@ fn read_row(
         )
         .optional()
         .map_err(|_| ArchiveError::Write("pointer_probe"))?;
-    let wanted = variant_id.map_or(pointer.as_deref(), Some);
+    let explicit_legacy = variant_id == Some("");
+    let wanted = variant_id
+        .map(str::to_string)
+        .or(pointer)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            if explicit_legacy {
+                None
+            } else {
+                sole_variant_id(conn, binding).ok().flatten()
+            }
+        });
     match wanted {
-        Some(id) if !id.is_empty() => query_variant_row(conn, binding, Some(id)),
-        Some(_) | None => query_legacy_row(conn, binding),
+        Some(id) => query_variant_row(conn, binding, Some(&id)),
+        None => query_legacy_row(conn, binding),
     }
+}
+
+/// 首图/旧档可能没有 `photo_source` 指针；只有唯一方案时才可安全回退到它。
+fn sole_variant_id(
+    conn: &rusqlite::Connection,
+    binding: &SourceBinding,
+) -> Result<Option<String>, ArchiveError> {
+    let ids: Vec<String> = conn
+        .prepare(
+            "SELECT variant_id FROM photo_edit
+              WHERE source_path = ?1 AND source_sha256 = ?2",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![binding.path_bytes(), binding.sha256], |row| {
+                    row.get(0)
+                })
+                .map(|rows| rows.filter_map(Result::ok).collect())
+        })
+        .map_err(|_| ArchiveError::Write("variant_sole_probe"))?;
+    Ok((ids.len() == 1).then(|| ids[0].clone()))
 }
 
 fn read_row_in_transaction(
@@ -959,10 +989,21 @@ fn read_row_in_transaction(
         )
         .optional()
         .map_err(|_| ArchiveError::Write("pointer_probe"))?;
-    let wanted = variant_id.map_or(pointer.as_deref(), Some);
+    let explicit_legacy = variant_id == Some("");
+    let wanted = variant_id
+        .map(str::to_string)
+        .or(pointer)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            if explicit_legacy {
+                None
+            } else {
+                sole_variant_id(tx, binding).ok().flatten()
+            }
+        });
     match wanted {
-        Some(id) if !id.is_empty() => query_variant_row_in(tx, binding, Some(id)),
-        Some(_) | None => query_legacy_row_in(tx, binding),
+        Some(id) => query_variant_row_in(tx, binding, Some(&id)),
+        None => query_legacy_row_in(tx, binding),
     }
 }
 

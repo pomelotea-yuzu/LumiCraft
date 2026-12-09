@@ -9,17 +9,27 @@
     clippy::too_many_lines
 )]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use lumicraft_core::{
-    CoverageMap, CoverageRect, EditDocument, LocalOps, LocalRegion, PersonMaskBinding,
-    PersonMaskRef, RegionGeometry,
+    BrushStroke, CoverageMap, CoverageRect, EditDocument, GradientEnd, LOCAL_LUT_INTERPRETATION,
+    LocalLutRef, LocalOps, LocalRegion, PersonMaskBinding, PersonMaskRef, RegionGeometry,
+    RenderPlan, RenderTarget,
 };
+use lumicraft_service::batch_export::{BatchExportRequest, BatchStart, ExportScope, OutputSize};
+use lumicraft_service::budget::{BudgetConfig, BudgetKind};
+use lumicraft_service::export_manifest::ExportManifestRequest;
+use lumicraft_service::faults::FaultInjector;
 use lumicraft_service::person::{PersonProvider, ProxyImage, RawCandidate};
-use lumicraft_service::{EditorService, ServiceError};
+use lumicraft_service::{
+    EditPatch, EditorService, ExportSpec, ExportStart, LutPatchSelection, OutputFormat, ParamValue,
+    PersonConfirmWire, ServiceError, SyncRequest,
+};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -293,4 +303,511 @@ fn person_binding_changes_imaging_identity_but_not_develop_key() {
             || versions.engine == lumicraft_core::ENGINE_VERSION,
         "人物文档 schema 必须被明确处理"
     );
+}
+
+fn service_with_config(root: &Path, mode: DetectionMode, config: BudgetConfig) -> EditorService {
+    let service = EditorService::with_config(config, FaultInjector::none());
+    service.attach_archive(&root.join("workspace")).unwrap();
+    let image = root.join("sample.png");
+    source(&image);
+    service.open_group(&[image]).unwrap();
+    service
+        .install_person_provider_for_test(Arc::new(SyntheticPerson {
+            version: "synthetic-person-1".to_string(),
+            mode,
+        }))
+        .unwrap();
+    service
+}
+
+fn commit_patches(service: &EditorService, patches: &[EditPatch]) {
+    let token = service.begin_gesture().unwrap();
+    service.draft_apply(token, patches).unwrap();
+    let _ = service.draft_commit(token).unwrap();
+}
+
+fn person_region(document: &EditDocument) -> &LocalRegion {
+    document
+        .local_regions
+        .iter()
+        .find(|region| matches!(region.geometry, RegionGeometry::Person { .. }))
+        .expect("应有一个人物区")
+}
+
+#[test]
+fn budget_refusal_frees_in_flight_and_same_key_can_retry() {
+    let root = dir("budget");
+    let config = BudgetConfig {
+        max_external_bytes: 1024,
+        ..BudgetConfig::default()
+    };
+    let service = service_with_config(&root, DetectionMode::One, config);
+    let held = service
+        .budget()
+        .try_acquire(BudgetKind::External, 900)
+        .unwrap();
+    let error = service.request_person_candidates().unwrap_err();
+    assert!(
+        matches!(error, ServiceError::Budget("external")),
+        "拒绝必须发生在代理分配前: {error}"
+    );
+    assert_eq!(service.budget_snapshot().external, 900);
+    assert_eq!(service.budget_snapshot().rejects, 1);
+    drop(held);
+
+    let detected = service.request_person_candidates().unwrap();
+    assert_eq!(detected.candidates.len(), 1);
+    assert_eq!(service.budget_snapshot().external, 12 * 8 * 4 + 6 * 4 * 4);
+    assert!(service.confirm_person("person-1", 1.0).is_ok());
+}
+
+#[test]
+fn confirmation_transaction_failure_keeps_previous_head_and_retry_works() {
+    let root = dir("tx");
+    let service = service(&root);
+    service.request_person_candidates().unwrap();
+    let before = service.document().unwrap();
+    let before_revision = service.revision().unwrap();
+    let archive = service.archive().unwrap();
+    let before_rows = archive.record_count().unwrap();
+    let conn = rusqlite::Connection::open(archive.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fault_block_person BEFORE INSERT ON person_mask
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .unwrap();
+    let error = service.confirm_person("person-1", 1.0).unwrap_err();
+    assert!(
+        error.stable_code().contains("archive"),
+        "失败必须来自存档事务: {error}"
+    );
+    conn.execute_batch("DROP TRIGGER fault_block_person")
+        .unwrap();
+    drop(conn);
+    assert_eq!(service.document(), Some(before));
+    assert_eq!(service.revision(), Some(before_revision));
+    assert_eq!(archive.record_count().unwrap(), before_rows);
+
+    let confirmed = service.confirm_person("person-1", 1.0).unwrap();
+    assert!(confirmed.revision > before_revision);
+    assert_eq!(service.revision(), Some(confirmed.revision));
+}
+
+#[test]
+fn person_edits_replace_resets_strokes_and_undo_redo_follow_revisions() {
+    let root = dir("edits");
+    let service = service(&root);
+    service.request_person_candidates().unwrap();
+    let first = service.confirm_person("person-1", 1.0).unwrap();
+    let stroke = BrushStroke {
+        erase: false,
+        radius: 1.0,
+        feather: 0.0,
+        paths: vec![vec![GradientEnd { x: 1.0, y: 1.0 }]],
+    };
+    let mut region = person_region(&service.document().unwrap()).clone();
+    let RegionGeometry::Person { strokes, .. } = &mut region.geometry else {
+        unreachable!()
+    };
+    strokes.push(stroke);
+    commit_patches(&service, &[EditPatch::LocalRegion(region)]);
+    assert_eq!(person_strokes(&service.document().unwrap()), 1);
+
+    let _ = service.undo().unwrap();
+    let after_undo = service.document().unwrap();
+    assert_eq!(person_strokes(&after_undo), 0);
+    let _ = service.redo().unwrap();
+    assert_eq!(person_strokes(&service.document().unwrap()), 1);
+    let _ = service.flush_saves(Duration::from_secs(5));
+
+    service.request_person_candidates().unwrap();
+    let replacement = service.confirm_person("person-1", 0.0).unwrap();
+    assert_ne!(replacement.object_id, first.object_id);
+    let document = service.document().unwrap();
+    let region = person_region(&document);
+    assert!(matches!(
+        &region.geometry,
+        RegionGeometry::Person { strokes, .. } if strokes.is_empty()
+    ));
+    assert_eq!(region.param("exposure.ev"), 1.0);
+
+    let id = region.id;
+    commit_patches(&service, &[EditPatch::LocalEnabled { id, enabled: false }]);
+    assert!(!person_region(&service.document().unwrap()).enabled);
+    commit_patches(&service, &[EditPatch::LocalRemove { id }]);
+    assert!(!document_has_person(&service.document().unwrap()));
+    let _ = service.undo().unwrap();
+    assert!(document_has_person(&service.document().unwrap()));
+    let _ = service.redo().unwrap();
+    assert!(!document_has_person(&service.document().unwrap()));
+}
+
+fn document_has_person(document: &EditDocument) -> bool {
+    document
+        .local_regions
+        .iter()
+        .any(|region| matches!(region.geometry, RegionGeometry::Person { .. }))
+}
+
+fn person_strokes(document: &EditDocument) -> usize {
+    match &person_region(document).geometry {
+        RegionGeometry::Person { strokes, .. } => strokes.len(),
+        _ => 0,
+    }
+}
+
+fn person_object_id(document: &EditDocument) -> String {
+    match &person_region(document).geometry {
+        RegionGeometry::Person { object_id, .. } => object_id.clone(),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn presets_and_sync_never_carry_person_region() {
+    let root = dir("isolate");
+    fs::write(root.join("a.png"), png_bytes()).unwrap();
+    fs::write(root.join("b.png"), png_bytes()).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service
+        .open_group(&[root.join("a.png"), root.join("b.png")])
+        .unwrap();
+    service
+        .install_person_provider_for_test(Arc::new(SyntheticPerson {
+            version: "synthetic-person-1".to_string(),
+            mode: DetectionMode::One,
+        }))
+        .unwrap();
+    service.request_person_candidates().unwrap();
+    let confirmed = service.confirm_person("person-1", 1.0).unwrap();
+    service
+        .set_param("tone.contrast", ParamValue::F32(0.3))
+        .unwrap();
+    service.commit().unwrap();
+    let keys = vec!["tone.contrast".to_string()];
+
+    let preset = service
+        .save_preset_with_lut("p", &keys, LutPatchSelection::Unselected, None, None)
+        .unwrap();
+    let ack = service
+        .trial_begin(1, &preset.id, &keys, None, None, None)
+        .unwrap();
+    let _ = service.trial_apply(1, ack.token, None, None, None).unwrap();
+    let after_preset = service.document().unwrap();
+    assert_eq!(person_object_id(&after_preset), confirmed.object_id);
+
+    let target = service.workspace_snapshot().unwrap().wire()["entries"][1]["photoId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let job = service
+        .sync_begin(SyncRequest {
+            workspace_id: service.workspace_snapshot().unwrap().id.clone(),
+            source_photo_id: service
+                .workspace_snapshot()
+                .unwrap()
+                .current
+                .clone()
+                .unwrap(),
+            activation_id: service.activation_id(),
+            edit_context: service.edit_context().unwrap(),
+            base_revision: service.revision().unwrap(),
+            target_ids: vec![target.clone()],
+            keys: keys.clone(),
+            source_variant_id: service.variant_info().map(|variant| variant.variant_id),
+            target_variants: Vec::new(),
+            lut: LutPatchSelection::Unselected,
+        })
+        .unwrap();
+    service.sync_drive(job.id).unwrap();
+    service.activate_photo(&target).unwrap();
+    assert!(!document_has_person(&service.document().unwrap()));
+}
+
+fn png_bytes() -> Vec<u8> {
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+    let image = RgbaImage::from_fn(12, 8, |x, y| {
+        image::Rgba([20 + x as u8 * 8, 30 + y as u8 * 12, 40, 255])
+    });
+    let mut bytes = Vec::new();
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png)
+        .unwrap();
+    bytes
+}
+
+#[test]
+fn bad_person_object_opens_variant_but_blocks_accurate_frame() {
+    let root = dir("badmask");
+    let service = service(&root);
+    let confirmed = service.confirm_after_detect();
+    {
+        let archive = service.archive().unwrap();
+        let conn = rusqlite::Connection::open(archive.db_path()).unwrap();
+        conn.execute(
+            "UPDATE person_mask SET samples = ?1 WHERE object_id = ?2",
+            rusqlite::params![&[0u8][..], confirmed.object_id.as_str()],
+        )
+        .unwrap();
+    }
+    service.close_archive().unwrap();
+
+    let image = root.join("sample.png");
+    let reopened = EditorService::new();
+    reopened.attach_archive(&root.join("workspace")).unwrap();
+    reopened.open_group(&[image]).unwrap();
+    let document = reopened.document().unwrap();
+    assert_eq!(person_object_id(&document), confirmed.object_id);
+    let snapshot = reopened.committed().unwrap();
+    assert!(
+        RenderPlan::compile_with_local_lut(&snapshot, RenderTarget::Full, &[], None).is_err(),
+        "坏蒙版不能产出准确帧"
+    );
+
+    let id = person_region(&document).id;
+    commit_patches(&reopened, &[EditPatch::LocalRemove { id }]);
+    let snapshot = reopened.committed().unwrap();
+    assert!(
+        RenderPlan::compile_with_local_lut(&snapshot, RenderTarget::Full, &[], None).is_ok(),
+        "显式移除后应恢复无人物准确路径"
+    );
+}
+
+trait ConfirmAfterDetect {
+    fn confirm_after_detect(&self) -> PersonConfirmWire;
+}
+
+impl ConfirmAfterDetect for EditorService {
+    fn confirm_after_detect(&self) -> PersonConfirmWire {
+        self.request_person_candidates().unwrap();
+        self.confirm_person("person-1", 1.0).unwrap()
+    }
+}
+
+fn cube_text(boost: f32) -> String {
+    let mut text = String::from("LUT_3D_SIZE 2\n");
+    for b in 0..2usize {
+        for g in 0..2usize {
+            for r in 0..2usize {
+                let _ = writeln!(
+                    text,
+                    "{:.9} {:.9} {:.9}",
+                    r as f32 * boost,
+                    g as f32 * (1.0 - boost * 0.1),
+                    b as f32
+                );
+            }
+        }
+    }
+    text
+}
+
+fn import_lut(service: &EditorService, root: &Path) -> LocalLutRef {
+    let path = root.join("look.cube");
+    fs::write(&path, cube_text(0.6)).unwrap();
+    let imported = service
+        .lut_library()
+        .unwrap()
+        .import(&path, "look")
+        .unwrap();
+    LocalLutRef::new(imported.asset.content_sha256, LOCAL_LUT_INTERPRETATION, 80).unwrap()
+}
+
+#[test]
+fn compatible_single_and_batch_freeze_person_and_lut_together() {
+    let root = dir("freeze");
+    let out = root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(root.join("a.png"), png_bytes()).unwrap();
+    fs::write(root.join("b.png"), png_bytes()).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service
+        .open_group(&[root.join("a.png"), root.join("b.png")])
+        .unwrap();
+    service
+        .install_person_provider_for_test(Arc::new(SyntheticPerson {
+            version: "synthetic-person-1".to_string(),
+            mode: DetectionMode::One,
+        }))
+        .unwrap();
+    service.request_person_candidates().unwrap();
+    let _ = service.confirm_person("person-1", 1.0).unwrap();
+    let reference = import_lut(&service, &root.join("workspace"));
+    service.apply_lut_patch(&reference).unwrap();
+    service.commit().unwrap();
+    let _ = service.flush_saves(Duration::from_secs(5));
+
+    // 兼容单张：票内同时冻结人物附件与 LUT。
+    let variant = service.variant_info().unwrap();
+    let spec = ExportSpec {
+        snapshot: service.committed().unwrap(),
+        format: OutputFormat::Png,
+        target: out.join("single.png"),
+    };
+    let start = service
+        .submit_export_checked(
+            spec,
+            &service.current_binding().unwrap(),
+            service.activation_id(),
+            &variant.variant_id,
+            variant.revision,
+            &variant.revision_token,
+        )
+        .unwrap();
+    let task = match start {
+        ExportStart::Accepted(task) => task,
+        ExportStart::Busy => panic!("不该忙"),
+    };
+    assert!(task.person.is_some() && task.local_lut.is_some());
+    let frozen_plan = task.plan_id.clone();
+    let result = service.run_export(task.id).unwrap();
+    assert_eq!(result.published, out.join("single.png"));
+    assert!(out.join("single.png").exists());
+
+    // 正式批导含非当前图；接纳后换人不得改原票。
+    let workspace = service.workspace_snapshot().unwrap();
+    let ids = workspace
+        .entries
+        .iter()
+        .map(|entry| entry.photo_id.clone())
+        .collect::<Vec<_>>();
+    let manifest = service
+        .prepare_export_manifest(&ExportManifestRequest {
+            workspace_id: workspace.id.clone(),
+            current_photo_id: workspace.current.clone().unwrap(),
+            activation_id: service.activation_id(),
+            scope: ExportScope::Selected {
+                selected_ids: ids.clone(),
+            },
+            intent: SEQ.fetch_add(1, Ordering::SeqCst),
+        })
+        .unwrap();
+    let request = BatchExportRequest {
+        workspace_id: manifest.workspace_id.clone(),
+        current_photo_id: manifest.current_photo_id.clone(),
+        activation_id: manifest.activation_id,
+        base_revision: manifest.base_revision,
+        variant_id: manifest.variant_id.clone(),
+        base_revision_token: manifest.revision_token.clone(),
+        target_variants: Vec::new(),
+        scope: ExportScope::Selected {
+            selected_ids: ids.clone(),
+        },
+        format: OutputFormat::Png,
+        size: OutputSize::Original,
+        target_dir: out.clone(),
+        target_file: None,
+        manifest_id: Some(manifest.manifest_id),
+    };
+    let accepted = match service.export_begin(&request).unwrap() {
+        BatchStart::Accepted(batch) => batch,
+        BatchStart::Busy => panic!("不该忙"),
+    };
+    assert_eq!(accepted.items.len(), 2);
+    let frozen_a = service.export_ticket_frozen_for_test(&ids[0]).unwrap();
+    assert!(frozen_a.0.is_some(), "当前图票必须冻结 LUT");
+    assert_eq!(frozen_a.1, frozen_plan);
+
+    service.request_person_candidates().unwrap();
+    let _ = service.confirm_person("person-1", 1.0).unwrap();
+    let done = service.export_drive(accepted.id).unwrap();
+    assert!(
+        done.items.iter().all(|item| matches!(
+            item.state,
+            lumicraft_service::batch_export::BatchItemState::Published { .. }
+        )),
+        "冻结票不受接纳后换人影响: {:?}",
+        done.items
+    );
+    assert_eq!(
+        service.retired_ticket_frozen_for_test(&ids[0]).unwrap(),
+        frozen_a
+    );
+}
+
+#[test]
+fn batch_rejects_item_with_missing_person_object_but_keeps_valid_item() {
+    let root = dir("baditem");
+    let out = root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(root.join("a.png"), png_bytes()).unwrap();
+    fs::write(root.join("b.png"), png_bytes()).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service
+        .open_group(&[root.join("a.png"), root.join("b.png")])
+        .unwrap();
+    service
+        .install_person_provider_for_test(Arc::new(SyntheticPerson {
+            version: "synthetic-person-1".to_string(),
+            mode: DetectionMode::One,
+        }))
+        .unwrap();
+    let workspace = service.workspace_snapshot().unwrap();
+    let ids = workspace
+        .entries
+        .iter()
+        .map(|entry| entry.photo_id.clone())
+        .collect::<Vec<_>>();
+
+    service.request_person_candidates().unwrap();
+    let bad = service.confirm_person("person-1", 1.0).unwrap();
+    {
+        let archive = service.archive().unwrap();
+        let conn = rusqlite::Connection::open(archive.db_path()).unwrap();
+        conn.execute(
+            "DELETE FROM person_mask WHERE object_id = ?1",
+            rusqlite::params![bad.object_id.as_str()],
+        )
+        .unwrap();
+    }
+    let _ = service.flush_saves(Duration::from_secs(5));
+
+    let workspace = service.workspace_snapshot().unwrap();
+    let manifest = service
+        .prepare_export_manifest(&ExportManifestRequest {
+            workspace_id: workspace.id.clone(),
+            current_photo_id: workspace.current.clone().unwrap(),
+            activation_id: service.activation_id(),
+            scope: ExportScope::Selected {
+                selected_ids: ids.clone(),
+            },
+            intent: SEQ.fetch_add(1, Ordering::SeqCst),
+        })
+        .unwrap();
+    let request = BatchExportRequest {
+        workspace_id: manifest.workspace_id.clone(),
+        current_photo_id: manifest.current_photo_id.clone(),
+        activation_id: manifest.activation_id,
+        base_revision: manifest.base_revision,
+        variant_id: manifest.variant_id.clone(),
+        base_revision_token: manifest.revision_token.clone(),
+        target_variants: Vec::new(),
+        scope: ExportScope::Selected {
+            selected_ids: ids.clone(),
+        },
+        format: OutputFormat::Png,
+        size: OutputSize::Original,
+        target_dir: out.clone(),
+        target_file: None,
+        manifest_id: Some(manifest.manifest_id),
+    };
+    let accepted = match service.export_begin(&request).unwrap() {
+        BatchStart::Accepted(batch) => batch,
+        BatchStart::Busy => panic!("不该忙"),
+    };
+    let bad_state = accepted.items[0].state.clone();
+    assert!(
+        matches!(bad_state, lumicraft_service::batch_export::BatchItemState::Failed { ref reason, retryable: false, .. } if reason.contains("person")),
+        "缺依赖必须按具体依赖拒绝: {bad_state:?}"
+    );
+    let done = service.export_drive(accepted.id).unwrap();
+    assert!(matches!(
+        done.items[1].state,
+        lumicraft_service::batch_export::BatchItemState::Published { .. }
+    ));
+    assert!(!out.join("a.png").exists());
+    assert!(out.join("b.png").exists());
 }

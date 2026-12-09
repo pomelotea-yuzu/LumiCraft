@@ -633,6 +633,28 @@ impl ImagingSnapshot {
         digest(&self.canonical_develop())
     }
 
+    /// 只去掉人物区引用，保留其它下游槽。打开／切换方案时用它预热上游解码，
+    /// 坏人物对象不能挡住进入原方案，但 LUT／外部依赖仍在准备边界核验。
+    #[must_use]
+    pub fn without_person_regions(&self) -> Self {
+        let mut snapshot = self.clone();
+        snapshot.local_regions.retain(|region| {
+            !matches!(region.geometry, crate::local::RegionGeometry::Person { .. })
+        });
+        snapshot
+    }
+
+    /// 分析专用上游快照：去掉人物区、LUT 与外部引用，只留实际显影前缀。
+    /// `develop_key` 不受这些下游项影响，因此这里只用于编译上游工作图与请求键，
+    /// 绝不交给正式预览或出片执行。
+    #[must_use]
+    pub fn upstream_only(&self) -> Self {
+        let mut snapshot = self.without_person_regions();
+        snapshot.local_lut = None;
+        snapshot.external_refs.clear();
+        snapshot
+    }
+
     /// [`Self::develop_key`] 的规范文本，供诊断与测试直接比对。
     #[must_use]
     pub fn canonical_develop(&self) -> Vec<String> {
@@ -1078,12 +1100,25 @@ impl ImageRecipe {
             }
             None => None,
         };
-        let needs_person = snapshot.local_regions.iter().any(|region| {
-            region.is_effective()
-                && matches!(region.geometry, crate::local::RegionGeometry::Person { .. })
-        });
-        if needs_person && person_binding.is_none() {
-            return Err(PlanError::Analysis(AnalysisError::MissingPersonObject));
+        let person_regions = snapshot
+            .local_regions
+            .iter()
+            .filter(|region| region.is_effective())
+            .filter_map(|region| match &region.geometry {
+                crate::local::RegionGeometry::Person { object_id, .. } => Some(object_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if person_regions.is_empty() && person_binding.is_some() {
+            return Err(PlanError::Analysis(AnalysisError::PersonMaskMismatch));
+        }
+        for object_id in &person_regions {
+            let matches = person_binding
+                .as_ref()
+                .is_some_and(|binding| binding.reference().object_id == *object_id);
+            if !matches {
+                return Err(PlanError::Analysis(AnalysisError::MissingPersonObject));
+            }
         }
         // 复合绑定在曲线后、混色前插入唯一一个类型化步骤；校验请求键与内容自洽。
         let composite_binding = match composite {

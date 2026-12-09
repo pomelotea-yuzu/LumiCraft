@@ -914,7 +914,10 @@ impl EditLedger {
         for patch in patches {
             candidate = apply_patch(&candidate, patch, self.source_kind, self.extent)?;
         }
-        let normalized = candidate.normalized(self.extent);
+        let mut normalized = candidate.normalized(self.extent);
+        // 人物/LUT 槽随补丁增删时，schema 必须跟实际内容走；否则编辑确认后
+        // 再做普通局部调整会被旧版本标签挡住，无法修边或停用。
+        normalized.schema = normalized.effective_schema();
         normalized.validate(self.extent, self.source_kind)?;
         Ok(normalized)
     }

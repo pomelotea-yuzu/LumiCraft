@@ -120,9 +120,11 @@ impl EditorService {
                 &session.source,
                 ledger.confirmed(),
                 ledger.revision(),
-            );
+            )
+            .without_person_regions();
             // C13：带 LUT 槽的方案在接纳前也要核验并绑定资源，不能拿裸计划编译；
-            // 失联对象必须在打开／切换／另存的准备阶段就拒绝。
+            // 失联对象必须在打开／切换／另存的准备阶段就拒绝。C14：坏人物对象
+            // 只让准确成像 fail closed，不能挡住进入原方案与恢复工具。
             let local_lut = self.prepare_local_lut(&snapshot)?;
             let plan = RenderPlan::compile_with_local_lut(
                 &snapshot,

@@ -358,10 +358,12 @@ pub(crate) fn person_request_key(
         ledger.confirmed(),
         ledger.revision(),
     );
-    snapshot.validate_params()?;
+    // 分析只绑定实际显影前缀：不能要求先有有效人物区、LUT 或外部附件才能重新选人。
+    let upstream = snapshot.upstream_only();
+    upstream.validate_params()?;
     let mut key = analysis::canonical_request(
-        snapshot.source.as_hex(),
-        &snapshot.develop_key(),
+        upstream.source.as_hex(),
+        &upstream.develop_key(),
         session.source.effective_size,
         &version,
     );
@@ -634,7 +636,7 @@ impl EditorService {
         };
         // 上游身份只含源解释与实际显影语义；不编下游蒙版或 LUT，避免「先有有效
         // 人物区才能重新选人」的循环。
-        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+        let plan = RenderPlan::compile(&snapshot.upstream_only(), RenderTarget::Full)?;
         if plan.develop_key() != ticket.key.develop_key {
             return Err(ServiceError::Stale("person.develop"));
         }
@@ -719,18 +721,13 @@ impl EditorService {
             .checked_sub(1)
             .ok_or(ServiceError::Fault("person.handle"))?;
 
-        let (
-            candidate,
-            key,
-            ticket,
-            binding,
-            variant_id,
-            revision,
-            document,
-            versions,
-            archive,
-            expected,
-        ) = {
+        // 首次保存后会话里的方案 ID 可能仍为空；按存档当前指针补齐，不能用空串
+        // 当成 LEGACY 方案去条件写，否则第二次确认会被正确判为陈旧。
+        let variant_id = self
+            .variant_info()
+            .map(|variant| variant.variant_id)
+            .unwrap_or_default();
+        let (candidate, key, ticket, binding, revision, document, versions, archive, expected) = {
             let state = lock(&self.state)?;
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
             if ledger.is_frozen() {
@@ -766,11 +763,6 @@ impl EditorService {
                 .binding
                 .clone()
                 .ok_or(ServiceError::Fault("archive.detached"))?;
-            let variant_id = state
-                .variant
-                .as_ref()
-                .map(|variant| variant.variant_id.clone())
-                .unwrap_or_default();
             let snapshot = lumicraft_io::snapshot_with_document(
                 &state
                     .session
@@ -792,7 +784,6 @@ impl EditorService {
                 key,
                 ticket,
                 binding,
-                variant_id,
                 ledger.revision(),
                 ledger.confirmed().clone(),
                 snapshot.versions.clone(),
@@ -880,6 +871,7 @@ impl EditorService {
             ledger.publish_exact(document, saved.revision, revision)?;
             state.revision = saved.revision;
             if let Some(variant) = state.variant.as_mut() {
+                variant.variant_id.clone_from(&variant_id);
                 variant.revision_token.clone_from(&saved.revision_token);
             }
             self.analysis_invalidate_locked(&mut state);
