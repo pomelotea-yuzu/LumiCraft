@@ -6,6 +6,7 @@
 
 | 提交 | 内容 |
 | --- | --- |
+| 本轮 | T01 基线：新增 `core/examples/c31_t01_baseline.rs`，在两条正式路径实际分配点用 footprint×16B 解析计算中间缓冲；证据 `artifacts/c31-verification/t01/baseline.json`。5600×3728/12° 写入 11.06GB→268MB（-97.58%）、峰值 120MB→1.5MB（-98.75%）。见 `implementation/17`。 |
 | 本轮 | T09 尾段（C32 工作集接口）：re-export `TileCacheStats`，新增 `block_cache_stats()` 与只读聚合 `ExecutionBudgetView`／`execution_budget()`（分项账本＋两级缓存＋阶段检查点），不新增状态或调度。定向组 14→15，门禁绿。见 `implementation/16`。 |
 | 本轮 | T07 尾段（同句柄限读接线）：新增 `service::reopen_verified`（单句柄取上界 → 分配前租 Source → 同句柄限读 → 核验），执行重开 `export_inner`／`execute_frozen`、在办／终态同票重试、同步提交前复核五处改接；重开源字节首次计入 Source 账并随字节移交。定向组 11→14，门禁绿。见 `implementation/15`。 |
 | `9fb2ff7` | T09 合法缩块与分配前计费：块尺寸阶梯 256→128→64→32，预算紧时驱逐后逐级缩块；块执行前预租、租约随块移交不双重计费。定向组 7→10。 |
@@ -42,7 +43,7 @@
 
 按 `tasks.md`，T01–T13、T15–T16 未勾选（T14 已勾选）。**续作进度更新**：T09 缩块与分配前计费、T07 工作图持租移交（切片）、T08 帧消费回执（切片）、C31-R11 分析换绑反例已落地，见 `implementation/11`–`14`；下面各条的"未做"以原始交接为准，已落地部分按新摘要核对。
 
-1. **T01 基准**：未采集旧路径的实际读/写/分配基准。C31-03 的结构收益（可避免中间写入减少、峰值下降、邻域暂存复用）必须在接入后对照锁定基准才能判定。这是 C31-03 放行前提。
+1. **T01 基准**：已落地（见 `implementation/17`：`core/examples/c31_t01_baseline.rs` 与 `artifacts/c31-verification/t01/baseline.json`），锁定分配点几何口径的旧路径对照，写入 -97.58%、峰值 -98.75%。**剩余**：该基线是几何解析而非运行时分配器采样，真实读/写字节与峰值仍需在 T13 用同探针配合正式入口核对。
 2. **T07 尾段**：同句柄限读接线已落地（见 `implementation/15`：`reopen_verified` 接执行重开/两种同票重试/同步复核五处，重开源字节计入 Source 账）。**剩余**：工作图租约移交到量化/编码的最后读取尚未做（`render` 的 `_scratch` 目前覆盖执行期，但 `preview_flow` 的量化在租约之外）——属 T08 链。
 3. **T08 尾段**：比较帧仍返回裸 `Vec<u8>`，`_lease` 在函数返回时归还——早于桌面桥真正消费封包。画布帧用 `FramePacket` 解决了这点；比较帧要同样处理需改对外返回类型或补原始 invoke 响应消费回执（审阅 R02 的「不改帧格式但补回执」）。**若无法接入可观察的消费回执，按提案边界先停下确认，不要假定 `Response::new` 或函数返回等于释放。**
 4. **T09 尾段**：合法缩块（驱逐后默认块放不下但合法小块可用）与无解诊断已落地（见 `implementation/11`）；C32 工作集/计费/回收接口已显式暴露（见 `implementation/16`：`execution_budget()` 聚合视图 + `block_cache_stats()`，纯只读、无新状态）。**剩余**：无——T09 已闭环。
