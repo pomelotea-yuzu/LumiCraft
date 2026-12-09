@@ -5,7 +5,8 @@
 ## 实施进度（2026-12-09）
 
 - **第一段 · core 契约基础已落地**：新增 `lumicraft-core/src/tiles.rs`，提供固定锚点 `TileGrid`、目标→源 `input_footprint_for`（直角精确整数足迹／细转 taps 保守足迹／逐级 halo／未知依赖全域）、完整依赖判等的 `WorkKey`（摘要只作索引）、`prefix_dependencies`／`target_dependencies`／`stroke_footprint`／`tile_signature`；`StepContract::canonical()` 作为完整依赖规范串。单元 8/8＋集成 7/7，全量门禁 `all gates: ok`。
-- **尚未接入正式执行路径**：这些契约目前只有计算与测试消费者，未接到 `render`／`working_for`／`execute` 的实际缓存与分派点，故 T02／T03／T04 不勾选完成。下一段在保持像素语义的前提下接入，并按 T01 锁定旧路径基准后再判定复用／缩块的实际收益。
+- **第二段 · 有界块缓存与像素等价证据已落地**：新增 `lumicraft-service/src/block_cache.rs`（T05 数据结构）：按 `WorkKey` 完整依赖判等、摘要分桶、LRU 驱逐、租约随最后持有者归还、命中/驱逐/驻留计数；5/5 单测。新增 `lumicraft-core/tests/c31_tile_stitch.rs`（T06/C31-02 红线）：直角 Full、点算子、局部增益、**细转**四种路径的逐块 `Region` 执行拼接与整图执行**逐位相等**（RGBA8 全等），证明块级执行可安全地用于所有构图路径。全量门禁 `all gates: ok`。
+- **尚未接入正式执行路径**：契约与块缓存目前只有计算与测试消费者，未接到 `render`／`working_for`／`execute` 的实际分派点，故 T02–T06 不勾选完成。接入需连同 T07–T11 的租约移交、预算、取消与正式入口一起做，避免半成品产物；按 T01 锁定旧路径基准后再判定复用／缩块的实际收益。
 
 ## 1. 锁定对照与做实执行契约
 

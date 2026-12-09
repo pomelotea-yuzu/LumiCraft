@@ -9,6 +9,7 @@
 pub mod analysis;
 pub mod archive;
 pub mod batch_export;
+pub mod block_cache;
 #[cfg(test)]
 mod br03_tests;
 pub mod budget;
