@@ -723,7 +723,18 @@ pub fn prod_frame_ack(state: State<'_, ProdState>, key: String) -> bool {
 /// 不释放任何在途租约；返回调用前是否已经隔离（幂等）。
 #[tauri::command]
 pub fn prod_frame_quarantine(state: State<'_, ProdState>) -> bool {
-    state.service.quarantine_frames()
+    let was_quarantined = state.service.quarantine_frames();
+    let _ = append_line(
+        &state.log_dir,
+        "production.jsonl",
+        &json!({
+            "event": "frame_quarantine",
+            "already": was_quarantined,
+            "outstanding": state.service.frame_lease_outstanding(),
+        })
+        .to_string(),
+    );
+    was_quarantined
 }
 
 /// C31/T08：只读诊断——隔离位与在途帧租约数，供恢复腿核对旧进程未早退租。

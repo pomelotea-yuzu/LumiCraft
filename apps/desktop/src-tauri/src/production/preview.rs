@@ -417,6 +417,8 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
                 "renderUs": meta.render_us,
                 "encodeUs": encode_us,
                 "frameBytes": bytes.len(),
+                "frameLeaseOutstanding": state.service.frame_lease_outstanding(),
+                "quarantined": state.service.frames_quarantined(),
             })
             .to_string(),
         );
