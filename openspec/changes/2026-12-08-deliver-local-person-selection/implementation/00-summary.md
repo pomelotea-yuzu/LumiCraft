@@ -21,8 +21,18 @@ T01–T13 已完成；T14–T15 真包与真 GUI 仍待做，不因自动化全�
 - 首图旧档没有 `photo_source` 指针时，唯一方案行无法被读取，冷重开落入 `SourceChanged`；读取辅助改为仅唯一行时回退。
 - 局部补丁没有随人物／LUT 槽更新文档 schema，确认后再修边会被 `UnsupportedSchema(6)` 拒绝；补丁整批归一化后同步 `effective_schema()`。
 
+## T14–T16 结果（2026-12-09）
+
+| 判据 | 结果 | 证据 |
+| --- | --- | --- |
+| T14 唯一 DMG 与包内图标 | pass | `artifacts/c14-verification/build-identity.json`（commit `73b5405`，DMG SHA-256 `66670ff9…`，母版 `b1385d84…`）；Tauri 自带 `hdiutil create` 被沙箱拒绝，改用 `diskutil image create from` 从同一 `.app` 生成 DMG；512／1024 两档由包内 `.icns` 解出并核对尺寸 |
+| T15 真 GUI 主路径 | 31/33 pass（未达归档门槛） | `artifacts/c14-verification/t15/gui.json`、`finder-dock.png`；同包 `.app` 在隔离 HOME 断网完成检测、唯一候选、应用、停用/恢复、重开、当前图出片独立读回 `(2075,3112)`；Finder 预览显示新版鹿角图标 |
+| T15 未通过项 | blocked | LUT 导入和试用开始均成功，但 GUI 点击「应用 LUT」得到 `service.stale.trial.candidate`，文档未带 LUT；服务层 `compatible_single_and_batch_freeze_person_and_lut_together` 已证明同档双冻结语义。下一步需定位前端候选号或服务接纳候选号的最后一处不一致。 |
+| T16 全量门禁 | pass | 最终同包源码上 `./scripts/check.sh`：`all gates: ok`（workspace 测试、C14 10+2 定向、JS 109/109） |
+
+ Finder/Dock 仅有自动截图与目视确认，截图不是独立的视觉签收；T15 未过两项前不归档。
+
 ## 待办
 
-- T14：从干净提交构建可唯一识别的 Release DMG，核包内 512／1024 图标并登记身份。
-- T15：用同一 DMG 的 `.app` 完成断网单人真 GUI 主路径、Finder／Dock 图标与同包 RAW 计数。
-- T16–T17：门禁复跑、实施摘要更新、合并主规范并归档。
+- 修复 GUI「应用 LUT」候选号错配，重跑 T15 并达到全项通过。
+- T17：合并四份主规范、严格校验、更新索引／台账／路线图并归档；Q-010 在 T15 全过后才关闭。
