@@ -67,7 +67,7 @@ export function createLutPanel({
     for (const entry of entries) {
       const button = doc.createElement("button");
       button.type = "button";
-      button.setAttribute("role", "option");
+      button.setAttribute("role", "button");
       button.dataset.assetId = entry.assetId;
       button.textContent = entry.available
         ? `${entry.name} · ${entry.shortDigest}`

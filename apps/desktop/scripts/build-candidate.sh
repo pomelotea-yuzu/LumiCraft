@@ -83,8 +83,10 @@ ICNS="$APP/Contents/Resources/${ICON_FILE%.icns}.icns"
 ICONSET_CHECK="$OUT/app-icon.iconset"
 rm -rf "$ICONSET_CHECK"
 iconutil -c iconset "$ICNS" -o "$ICONSET_CHECK"
-for size in 512 1024; do
-  actual="$(sips -g pixelWidth "$ICONSET_CHECK/icon_${size}x${size}.png" | awk '/pixelWidth/{print $2}')"
+for spec in "512:icon_512x512.png" "1024:icon_512x512@2x.png"; do
+  size="${spec%%:*}"
+  file="${spec#*:}"
+  actual="$(sips -g pixelWidth "$ICONSET_CHECK/$file" | awk '/pixelWidth/{print $2}')"
   [ "$actual" = "$size" ] || { echo "包内图标 $size 档无效" >&2; exit 1; }
 done
 APP_COPY="$OUT/app"
