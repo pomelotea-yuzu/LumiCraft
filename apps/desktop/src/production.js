@@ -51,7 +51,7 @@ import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
-import { hasPendingFrame, withFrameAck } from "./frame_ack.js";
+import { withFrameAck, withPreviewDeadline } from "./frame_ack.js";
 import {
   createWorkspaceState,
   isGroup,
@@ -1230,28 +1230,6 @@ function targetPlan(vp, report) {
 let previewInFlight = null;
 let previewQueued = false;
 
-/** 预览链路超时自救：IPC 若挂起，释放在途标记让下一次输入能重新取帧（UI01-02）。 */
-function withPreviewTimeout(promise) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) =>
-      setTimeout(() => {
-        // C31/T08：外层超时不终止原始 invoke，也不退租。若原始 Promise 仍未
-        // settle，就是真实封包从未到达——隔离本实例的新帧接纳，租约留给进程退出回收。
-        const unanswered = hasPendingFrame("preview:");
-        if (unanswered) invoke("prod_frame_quarantine", {}).catch(() => {});
-        reject(
-          new Error(
-            unanswered
-              ? "帧传输未应答，本实例已隔离；请退出并重启应用"
-              : "预览请求超时：可重试或换一张视图",
-          ),
-        );
-      }, 15000),
-    ),
-  ]);
-}
-
 async function requestPreview() {
   if (!state.sourceId) return;
   // 一次只让一帧在飞：拖动时后到的请求只替换待办，不在指针事件里等待
@@ -1263,7 +1241,9 @@ async function requestPreview() {
     try {
       do {
         previewQueued = false;
-        await withPreviewTimeout(once());
+        await withPreviewDeadline(once, () => {
+          void invoke("prod_frame_quarantine", {}).catch(() => {});
+        });
       } while (previewQueued);
     } finally {
       previewInFlight = null;
@@ -1271,8 +1251,9 @@ async function requestPreview() {
   })();
   return previewInFlight;
 
-  async function once() {
+  async function once(deadline) {
     const published = await ensurePublishedView();
+    if (deadline.expired) return;
     const seq = ++state.seq;
     const requestedSource = state.sourceId;
     const requestedActivation = state.activationId;
@@ -1281,6 +1262,7 @@ async function requestPreview() {
     // 先有同代尺寸再取片：这份回执既是 100% 钳制与覆盖层映射的依据，
     // 也是帧是否属于"这次规划"的判据（旧回执直接被服务拒绝）。
     const report = await invoke("prod_geometry", { activation: state.activationId });
+    if (deadline.expired) return;
     if (!report.after) throw new Error("构图回执缺失");
     state.geometryReport = report;
     state.editGeneration = report.editGeneration ?? state.editGeneration;
@@ -1306,13 +1288,15 @@ async function requestPreview() {
       generation: report.editGeneration, mode: plan.mode,
     });
     try {
-      // C31/T08：在原始 invoke Promise 上挂收包即确认的 IPC 租约回执。外层
-      // withPreviewTimeout 的 race 超时不终止原始 invoke；晚到的成功仍会 ack 释放。
+      // 外层截止不终止原始 invoke；晚来的响应仍按原 key ACK，但不进入绘制。
+      const key = `preview:${req.seq}`;
+      deadline.trackFrame(key);
       const buf = await withFrameAck(
         invoke("prod_preview", { req }),
-        (key) => invoke("prod_frame_ack", { key }),
-        `preview:${req.seq}`,
+        (ackKey) => invoke("prod_frame_ack", { key: ackKey }),
+        key,
       );
+      if (deadline.expired) return;
       if (requestedActivation !== state.activationId) throw new Error("帧属于旧激活");
       const tBytes = performance.now();
       const { meta, imageData } = decodeFrame(buf);
@@ -1370,6 +1354,7 @@ async function requestPreview() {
       );
       await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
     } catch (error) {
+      if (deadline.expired) return;
       fix02("preview", {
         intent: state.gesture?.intent ?? 0, seq, phase: "error",
         generation: state.editGeneration, reason: String(error?.message || error).slice(0, 80),

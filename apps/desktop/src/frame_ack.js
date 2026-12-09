@@ -12,15 +12,33 @@
 //   后端治理隔离，租约在旧进程退出时由系统回收。
 
 // 尚未收包的帧请求身份。外层超时据此区分「迟到成功」与「真实封包从未到达」：
-// 前者 then 仍会清掉 pending 并 ack；后者保留 pending，交给实例隔离。
+// 迟到 then 仍会清掉 pending 并 ack；超时只检查本轮自己的 key。
 const pendingFrames = new Set();
 
-/** 是否仍有指定前缀的帧原始 Promise 未 settle（诊断/隔离用，不改状态）。 */
-export function hasPendingFrame(prefix) {
-  for (const key of pendingFrames) {
-    if (key.startsWith(prefix)) return true;
+/** 为一轮从准备到绘制的预览设置截止点；不取消原始 IPC Promise，不提前归还租约。 */
+export async function withPreviewDeadline(run, onUnanswered, timeoutMs = 15000) {
+  let expired = false;
+  let frameKey;
+  let timer;
+  const guard = {
+    get expired() { return expired; },
+    trackFrame(key) { frameKey = key; },
+  };
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      const unanswered = frameKey !== undefined && pendingFrames.has(frameKey);
+      if (unanswered) onUnanswered();
+      reject(new Error(unanswered
+        ? "帧传输未应答，本实例已隔离；请退出并重启应用"
+        : "预览请求超时：可重试或换一张视图"));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([run(guard), timeout]);
+  } finally {
+    clearTimeout(timer);
   }
-  return false;
 }
 
 /**

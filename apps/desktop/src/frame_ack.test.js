@@ -2,7 +2,7 @@
 // 不接真实 Tauri，只控制原始 invoke Promise 何时 settle 与 ack 何时成功。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { hasPendingFrame, withFrameAck } from "./frame_ack.js";
+import { withFrameAck, withPreviewDeadline } from "./frame_ack.js";
 
 function deferred() {
   let resolve;
@@ -75,20 +75,6 @@ test("ack 失败不阻断帧交付，但上报以便幂等补发", async () => {
   assert.deepEqual(errors, ["ack lost"], "ack 失败上报，供按原身份幂等补发");
 });
 
-test("未应答保持 pending 可判隔离，收包后按前缀清除", async () => {
-  const frame = deferred();
-  withFrameAck(frame.promise, async () => {}, "preview:21");
-  assert.equal(hasPendingFrame("preview:"), true, "原始 Promise 未 settle");
-  assert.equal(hasPendingFrame("compare:"), false, "前缀隔离，不误判并排帧");
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.equal(hasPendingFrame("preview:"), true, "未应答不靠超时清除");
-
-  frame.resolve(new ArrayBuffer(4));
-  await frame.promise;
-  await Promise.resolve();
-  assert.equal(hasPendingFrame("preview:"), false, "迟到收包仍清除 pending 并 ack");
-});
-
 test("被拒请求也归还，避免拒绝路径泄漏租约", async () => {
   const frame = deferred();
   const acks = [];
@@ -97,4 +83,76 @@ test("被拒请求也归还，避免拒绝路径泄漏租约", async () => {
   await frame.promise.catch(() => {});
   await Promise.resolve();
   assert.deepEqual(acks, ["compare:9:0:2"], "拒绝路径同样归还对应租约");
+});
+
+function preview(frame, key, sendAck, onUnanswered) {
+  return withPreviewDeadline(async (guard) => {
+    guard.trackFrame(key);
+    const data = await withFrameAck(frame.promise, sendAck, key);
+    return guard.expired ? undefined : data;
+  }, onUnanswered, 50);
+}
+
+for (const finish of ["resolve", "reject"]) {
+  test(`A ${finish} 后，旧截止点不能误隔离仍在途的 B`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const a = deferred();
+    const b = deferred();
+    const acks = [];
+    const isolations = [];
+    const aResult = preview(a, "preview:101", async key => acks.push(key), () => isolations.push("A"));
+    a[finish](new Error("A-result"));
+    await aResult.catch(() => {});
+    t.mock.timers.tick(25);
+    const bResult = preview(b, "preview:102", async key => acks.push(key), () => isolations.push("B"));
+    t.mock.timers.tick(25); // 只跨 A 的旧截止点，不到 B 的截止点。
+    assert.deepEqual(isolations, []);
+    const payload = new ArrayBuffer(4);
+    b.resolve(payload);
+    assert.equal(await bResult, payload);
+    assert.deepEqual(isolations, []);
+    assert.deepEqual(acks, ["preview:101", "preview:102"]);
+  });
+}
+
+test("本请求真未应答才隔离，迟到仍按原 key 确认但不绘制", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const frame = deferred();
+  const acks = [];
+  let quarantined = 0;
+  let draws = 0;
+  const display = withPreviewDeadline(async (guard) => {
+    const key = "preview:103";
+    guard.trackFrame(key);
+    await withFrameAck(frame.promise, async id => acks.push(id), key);
+    if (!guard.expired) draws += 1;
+  }, () => { quarantined += 1; }, 50);
+  t.mock.timers.tick(50);
+  await assert.rejects(display, /实例已隔离/);
+  assert.equal(quarantined, 1);
+  assert.deepEqual(acks, []);
+  frame.resolve(new ArrayBuffer(4));
+  await frame.promise;
+  assert.deepEqual(acks, ["preview:103"]);
+  assert.equal(draws, 0);
+});
+
+test("准备超时不隔离其他帧，迟到准备不再发请求", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const prep = deferred();
+  const unrelated = deferred();
+  withFrameAck(unrelated.promise, async () => {}, "preview:104");
+  let sent = 0;
+  let quarantined = 0;
+  const result = withPreviewDeadline(async (guard) => {
+    await prep.promise;
+    if (!guard.expired) sent += 1;
+  }, () => { quarantined += 1; }, 50);
+  t.mock.timers.tick(50);
+  await assert.rejects(result, /预览请求超时/);
+  assert.equal(quarantined, 0);
+  prep.resolve();
+  unrelated.resolve();
+  await prep.promise;
+  assert.equal(sent, 0);
 });
