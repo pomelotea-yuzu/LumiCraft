@@ -1262,4 +1262,37 @@ mod c31_tiled_tests {
         assert_eq!(service.budget.snapshot().source, before, "超限不占账");
         std::fs::remove_dir_all(&d).ok();
     }
+
+    // ---- C31/T09 · C32 接续的工作集/计费/回收诊断接口 ----
+
+    /// `execution_budget` 聚合视图反映真实账本，且是纯只读快照（读取本身不改账本）。
+    #[test]
+    fn execution_budget_aggregates_live_ledger_without_side_effects() {
+        let service = EditorService::new();
+        let snap = snapshot();
+        let plan = RenderPlan::compile(&snap, RenderTarget::Full).unwrap();
+        let working = service
+            .cache
+            .lock()
+            .unwrap()
+            .insert("test-work-c32", synthetic_work())
+            .unwrap();
+        // 触发一次块执行，制造真实的命中/驻留统计。
+        let _ = service
+            .render_tiled(&plan, &working, None)
+            .unwrap()
+            .unwrap();
+
+        let view = service.execution_budget();
+        assert_eq!(view.budget, service.budget_snapshot());
+        assert_eq!(view.work_cache, service.cache_stats());
+        assert_eq!(view.tile_cache, service.block_cache_stats());
+        assert_eq!(view.stages, service.trace_summary());
+        assert!(view.tile_cache.inserts > 0, "块执行应留下驻留统计");
+        assert!(view.budget.work > 0, "工作图与块驻留应体现在 Work 账");
+
+        // 纯只读：连续两次读取完全一致，不推进任何统计、不释放任何租约。
+        let again = service.execution_budget();
+        assert_eq!(view, again);
+    }
 }

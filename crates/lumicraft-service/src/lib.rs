@@ -89,6 +89,8 @@ pub use archive::{
     IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, StoredRecord, VariantEntry,
     WorkspaceLock,
 };
+use block_cache::BlockCacheStats;
+pub use block_cache::BlockCacheStats as TileCacheStats;
 pub use budget::BudgetSnapshot as ResourceSnapshot;
 pub use cache::CacheStats as WorkCacheStats;
 pub use compare_flow::{CompareOpen, CompareViewInfo};
@@ -159,6 +161,23 @@ impl Session {
     pub fn verified(&self) -> Result<VerifiedBytes, ServiceError> {
         Ok(reuse_session(&self.input, self.source.identity)?)
     }
+}
+
+/// C31/T09 · C32 接续入口：单次执行的工作集、计费与回收边界（D4）。
+///
+/// 纯只读快照，把已有分项账本、两级缓存统计和阶段检查点汇到一处，供 C32 在**同一**
+/// 账本上决定跨任务准入；不新增调度状态、不改任何上限。分项字节见 `budget`，工作图
+/// 与准确目标块的持有/回收见 `work_cache`／`tile_cache`，阶段检查点见 `stages`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecutionBudgetView {
+    /// 各分项当前占用、峰值与拒绝数。
+    pub budget: BudgetSnapshot,
+    /// 显影工作图缓存的命中/驱逐/驻留字节。
+    pub work_cache: CacheStats,
+    /// 准确目标块缓存的命中/驱逐/驻留字节。
+    pub tile_cache: BlockCacheStats,
+    /// 阶段计数与耗时（open/decode/execute/output/encode/publish/cache/ipc/draw）。
+    pub stages: Vec<TraceSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2149,9 +2168,30 @@ impl EditorService {
             .map_or(CacheStats::default(), |c| c.stats())
     }
 
+    /// C31/T09：准确目标块缓存的命中/驱逐/驻留统计（C32 工作集诊断）。
+    #[must_use]
+    pub fn block_cache_stats(&self) -> BlockCacheStats {
+        self.block_cache
+            .lock()
+            .map_or(BlockCacheStats::default(), |c| c.stats())
+    }
+
     #[must_use]
     pub fn budget_snapshot(&self) -> BudgetSnapshot {
         self.budget.snapshot()
+    }
+
+    /// C31/T09 · C32 接续入口：把分项账本、两级缓存与阶段检查点汇成一份只读快照。
+    ///
+    /// 不改上限、不新增状态、不调度跨任务配额；C32 在同一账本上据此决定准入。
+    #[must_use]
+    pub fn execution_budget(&self) -> ExecutionBudgetView {
+        ExecutionBudgetView {
+            budget: self.budget.snapshot(),
+            work_cache: self.cache_stats(),
+            tile_cache: self.block_cache_stats(),
+            stages: self.trace_summary(),
+        }
     }
 
     /// 5.6：故意驱逐一个缓存键并重算，像素必须相同（V16）。

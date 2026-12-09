@@ -4,6 +4,7 @@
 
 ## 实施进度（2026-12-09）
 
+- **第十六段 · C32 工作集接口（T09 尾段）**：re-export `TileCacheStats`，补 `block_cache_stats()` 访问器（此前目标块统计无对外出口），新增只读聚合 `ExecutionBudgetView`／`execution_budget()` 把分项账本＋两级缓存＋阶段检查点汇到一处，供 C32 在同一账本上决定准入；不新增状态、不改上限、不调度。定向组 14→15，全量门禁 `all gates: ok`。见 `implementation/16`。
 - **第十五段 · 执行重开/同票重试同句柄限读（T07 尾段）**：新增 `service::reopen_verified`——单打开句柄取上界 → 分配前租 Source → 同句柄 `read_from` → 按身份核验，租约随字节移交；`export_inner`／`execute_frozen`／在办重试／终态重试／同步复核五处改接，消除"预占后另开句柄"窗口并首次给重开源字节计账。定向组 11→14（正常重开租约进出平衡、同长度换源拒绝不泄漏、超限读入前拒绝），全量门禁 `all gates: ok`。见 `implementation/15`。
 - **第十四段 · 分析换绑消费端反例（T12/C31-R11）**：core 加 `analysis_rebind_changes_block_key_global_part`（两个可辨绑定 → 不同块键、同绑定身份不变、显影键不受影响）；service 加 `analysis_rebind_invalidates_warm_tiles_and_consumes_new_mask`（A 预热→B 换绑未命中、等于 B 整图参考、像素可辨）。全量门禁 `all gates: ok`。证据 `implementation/14`。
 - **第十三段 · 帧消费回执（T08）**：`FramePacket::into_parts` + service 待确认表（`hold_frame`/`hold_lease`/`release_frame`，按请求身份、同身份再登记先归还旧租）；比较帧与画布帧在移交字节前登记；新增 `prod_frame_ack` 命令；前端 `frame_ack.js` 在原始 invoke Promise 收包即确认（画布帧/并排共用），覆盖超时后迟到成功、未应答不早退、ack 失败上报。service `frame_accounting` 4/4、JS 5/5，全量门禁 `all gates: ok`。未应答的进程级隔离/恢复留真机验证。证据 `implementation/13`。
