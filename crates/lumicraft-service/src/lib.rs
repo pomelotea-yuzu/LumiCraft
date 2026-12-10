@@ -87,7 +87,7 @@ use external::ExternalBinder;
 use faults::{FaultInjector, FaultPoint};
 
 use preview::{PreviewGate, PreviewIdentity};
-pub use save::{AbandonOutcome, AckOutcome, SaveState};
+pub use save::{AbandonOutcome, AckOutcome, FailedSave, RetryReject, SaveState};
 use save::{SaveQueue, SaveWorker};
 pub use scheduler::{Permit as TaskPermit, Priority as TaskPriority, Scheduler, TaskClass, TaskId};
 use sync::ActiveSync;
@@ -259,6 +259,20 @@ pub(crate) struct VariantIdentity {
     pub(crate) revision_token: String,
 }
 
+/// 当前照片／方案的就地重试投影。只含一次性凭据与归属判定所需的最小信息，
+/// 不含原片路径、存档路径或文档内容。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveRetryProjection {
+    pub available: bool,
+    pub token: u64,
+    pub revision: u64,
+    pub code: String,
+    pub activation_id: u64,
+    pub pending: bool,
+    pub in_flight: bool,
+}
+
 #[derive(Debug)]
 struct ServiceState {
     session: Option<Arc<Session>>,
@@ -278,6 +292,9 @@ struct ServiceState {
     binding: Option<SourceBinding>,
     /// 当前确认修订所属方案与不可复用修订标识（C26）。
     variant: Option<VariantIdentity>,
+    /// 默认方案首次成功写盘后由存档指针解析出的方案身份。只在本次激活内可用，
+    /// 用来证明「首次写失败时的空方案键」与当前已建档方案是同一归属。
+    default_alias: Option<(u64, VariantIdentity)>,
     /// 查档结论，供 UI 提示"原片已变化／存档不可解释"。
     archive_note: Option<ArchiveNote>,
     /// 每次成功接纳递增；A→B→A 也不复用。手势、导出与前端队列都认它。
@@ -306,6 +323,7 @@ impl Default for ServiceState {
             ledger: None,
             binding: None,
             variant: None,
+            default_alias: None,
             archive_note: None,
             activation_id: 0,
             workspace: None,
@@ -2222,6 +2240,88 @@ impl EditorService {
         Ok(out)
     }
 
+    /// 失败任务的方案归属是否与当前激活一致。默认空键只在两种情况下成立：
+    /// 本次激活尚未建档，或本激活内普通保存回执已经从存档解析出唯一方案别名。
+    fn retry_variant_matches(state: &ServiceState, failed: &FailedSave) -> bool {
+        let current = state
+            .variant
+            .as_ref()
+            .map_or("", |identity| identity.variant_id.as_str());
+        if failed.variant_id == current {
+            return true;
+        }
+        if !failed.variant_id.is_empty() {
+            return false;
+        }
+        if current.is_empty() {
+            return true;
+        }
+        state
+            .default_alias
+            .as_ref()
+            .is_some_and(|(activation, alias)| {
+                *activation == state.activation_id && alias.variant_id == current
+            })
+    }
+
+    /// 当前照片／方案的就地重试凭据与派单状态。失败、冻结、陈旧与跨激活都不发凭据。
+    #[must_use]
+    pub fn save_retry_projection(&self) -> Option<SaveRetryProjection> {
+        let (activation, binding, revision, leave_frozen) = {
+            let state = lock(&self.state).ok()?;
+            let binding = state.binding.clone()?;
+            let revision = state.ledger.as_ref().map(EditLedger::revision)?;
+            let leave_frozen = state
+                .ledger
+                .as_ref()
+                .is_some_and(|ledger| ledger.is_frozen_by(gesture::FreezeReason::Leave));
+            (state.activation_id, binding, revision, leave_frozen)
+        };
+        if leave_frozen {
+            return None;
+        }
+        let failed = self.queue.failed_for_binding(&binding, revision)?;
+        let matches = {
+            let state = lock(&self.state).ok()?;
+            Self::retry_variant_matches(&state, &failed)
+        };
+        if !matches {
+            return None;
+        }
+        let pending = self
+            .queue
+            .pending_count_for(&binding, &failed.variant_id, revision)
+            > 0;
+        let in_flight = self
+            .queue
+            .in_flight_for(&binding, &failed.variant_id, revision);
+        Some(SaveRetryProjection {
+            available: !pending && !in_flight,
+            token: failed.token,
+            revision,
+            code: failed.code.to_string(),
+            activation_id: activation,
+            pending,
+            in_flight,
+        })
+    }
+
+    /// 当前目标是否真有待办或在途写入。离页轮询用它区分「有写入可等」和「仅未保存」。
+    #[must_use]
+    pub fn save_work_state(&self) -> (bool, bool) {
+        let Ok(state) = lock(&self.state) else {
+            return (false, false);
+        };
+        let (Some(binding), Some(ledger)) = (state.binding.as_ref(), state.ledger.as_ref()) else {
+            return (false, false);
+        };
+        let revision = ledger.revision();
+        (
+            self.queue.pending_count_any_for(binding, revision) > 0,
+            self.queue.in_flight_any_for(binding, revision),
+        )
+    }
+
     /// 当前保存状态：未保存／保存中／已保存／保存失败（设计 §2）。
     ///
     /// 无会话或无存档时返回 [`SaveState::Detached`]，不是错误。
@@ -2288,19 +2388,29 @@ impl EditorService {
     ///
     /// 没有失败记录可重试时返回 `service.stale.nothing_to_retry`。
     pub fn retry_save(&self) -> Result<(), ServiceError> {
-        if self.queue.retry().is_some() {
+        let (binding, revision) = {
+            let state = lock(&self.state)?;
+            let binding = state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Stale("nothing_to_retry"))?;
+            let revision = state
+                .ledger
+                .as_ref()
+                .map(EditLedger::revision)
+                .ok_or(ServiceError::Stale("nothing_to_retry"))?;
+            (binding, revision)
+        };
+        // 就地入口已派单或写入已取件：离页入口沿原流程等待，不再克隆第二条。
+        if self.queue.has_any_work_for(&binding, revision) {
+            return Ok(());
+        }
+        if let Some(task) = self.queue.retry_last_failed(&binding, revision) {
+            let _ = task;
             return Ok(());
         }
         // 失败记录被"明确放弃"清空后，界面上仍是「未保存」：按当前确认值重新入队一次，
         // 否则重试按钮永远无处可试（设计 §2「失败可重试」）。
-        let confirmed = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|s| s.ledger.as_ref().map(EditLedger::revision));
-        let Some(revision) = confirmed else {
-            return Err(ServiceError::Stale("nothing_to_retry"));
-        };
         if self
             .queue
             .saved_revision()
@@ -2309,10 +2419,54 @@ impl EditorService {
             return Err(ServiceError::Stale("nothing_to_retry"));
         }
         self.enqueue_save();
-        if self.queue.pending_count() == 0 && self.queue.in_flight_revision().is_none() {
+        if !self.queue.has_any_work_for(&binding, revision) {
             return Err(ServiceError::Stale("nothing_to_retry"));
         }
         Ok(())
+    }
+
+    /// 就地重试：只接纳当前激活中已展示的失败凭据，不创建新确认、不等事务。
+    ///
+    /// # Errors
+    ///
+    /// 激活变化、离页冻结、陈旧凭据或同目标已有写入时返回 `service.stale.*`。
+    pub fn retry_save_exact(&self, token: u64, activation: u64) -> Result<u64, ServiceError> {
+        self.begin_switch()?;
+        let result = self.retry_save_exact_inner(token, activation);
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn retry_save_exact_inner(&self, token: u64, activation: u64) -> Result<u64, ServiceError> {
+        // 会话锁持有到队列实际入队：新确认与离页冻结都插不进核对与派单之间。
+        let state = lock(&self.state)?;
+        if state.activation_id != activation {
+            return Err(ServiceError::Stale("activation"));
+        }
+        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        if ledger.is_frozen_by(gesture::FreezeReason::Leave) {
+            return Err(ServiceError::Stale("leave_frozen"));
+        }
+        let revision = ledger.revision();
+        let binding = state
+            .binding
+            .clone()
+            .ok_or(ServiceError::Stale("archive_detached"))?;
+        let failed = self
+            .queue
+            .failed_for_binding(&binding, revision)
+            .ok_or(ServiceError::Stale("retry_target"))?;
+        if failed.token != token || !Self::retry_variant_matches(&state, &failed) {
+            return Err(ServiceError::Stale("retry_target"));
+        }
+        match self
+            .queue
+            .retry_failed(token, &binding, &failed.variant_id, revision)
+        {
+            Ok(_) => Ok(revision),
+            Err(RetryReject::Duplicate) => Err(ServiceError::Busy("save.duplicate")),
+            Err(RetryReject::Stale) => Err(ServiceError::Stale("retry_target")),
+        }
     }
 
     /// 等待保存落定并返回最终状态。

@@ -68,6 +68,22 @@ impl SaveState {
     }
 }
 
+/// 已展示给用户的失败保存：只带一次性凭据与目标归属，不带路径或文档。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSave {
+    pub token: u64,
+    pub revision: u64,
+    pub variant_id: String,
+    pub code: &'static str,
+}
+
+/// 就地重试的拒绝原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryReject {
+    Stale,
+    Duplicate,
+}
+
 /// 明确放弃的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AbandonOutcome {
@@ -96,6 +112,8 @@ struct QueueInner {
     last_failure: Option<(u64, &'static str)>,
     /// 最近一次失败的完整任务：重试不依赖 UI 还留着那份编辑状态。
     failed_task: Option<SaveTask>,
+    /// 本次失败任务的一次性凭据。重排成功后立即消费，迟到凭据不得复用。
+    failure_token: Option<u64>,
     /// 当前会话归属的照片。换图时随之切换。
     binding: Option<SourceBinding>,
     /// 当前会话归属的方案。同图换方案时随之切换。
@@ -131,6 +149,7 @@ impl SaveQueue {
         q.confirmed = persisted;
         q.last_failure = None;
         q.failed_task = None;
+        q.failure_token = None;
         q.sealed = false;
         q.binding = Some(binding);
         self.changed.notify_all();
@@ -142,6 +161,8 @@ impl SaveQueue {
         q.pending.clear();
         q.binding = None;
         q.confirmed = None;
+        q.failed_task = None;
+        q.failure_token = None;
         q.sealed = false;
         self.changed.notify_all();
     }
@@ -225,8 +246,7 @@ impl SaveQueue {
             self.changed.notify_all();
             return AckOutcome::Ignored(reason);
         }
-        let failed = q.in_flight.clone();
-        q.in_flight = None;
+        let failed = q.in_flight.take();
         let outcome = match result {
             Ok(_) => {
                 let advanced = match q.saved_revision {
@@ -234,6 +254,7 @@ impl SaveQueue {
                     _ => {
                         q.saved_revision = Some(revision);
                         q.last_failure = None;
+                        q.failure_token = None;
                         revision
                     }
                 };
@@ -243,7 +264,10 @@ impl SaveQueue {
             }
             Err(e) => {
                 q.last_failure = Some((revision, e.stable_code()));
-                q.failed_task = failed;
+                if let Some(task) = failed {
+                    q.failure_token = Some(task.id);
+                    q.failed_task = Some(task);
+                }
                 // 失败可重试：保留这一版的内容，等用户或调度再排一次。
                 AckOutcome::Applied {
                     saved_revision: None,
@@ -261,9 +285,190 @@ impl SaveQueue {
         q.next_id += 1;
         task.id = q.next_id;
         q.last_failure = None;
+        q.failure_token = None;
         q.pending.push_front(task.clone());
         self.changed.notify_all();
         Some(task)
+    }
+
+    fn same_target(
+        task: &SaveTask,
+        binding: &SourceBinding,
+        variant_id: &str,
+        revision: u64,
+    ) -> bool {
+        &task.binding == binding && task.variant_id == variant_id && task.revision == revision
+    }
+
+    /// 当前可见的失败凭据：只给与指定归属／确认一致、尚未被消费的失败任务。
+    #[must_use]
+    pub fn failed_for(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        revision: u64,
+    ) -> Option<FailedSave> {
+        let q = self.lock();
+        let task = q.failed_task.as_ref()?;
+        if !Self::same_target(task, binding, variant_id, revision) {
+            return None;
+        }
+        let code = q
+            .last_failure
+            .as_ref()
+            .filter(|(failed, _)| *failed == revision)?
+            .1;
+        Some(FailedSave {
+            token: q.failure_token?,
+            revision,
+            variant_id: task.variant_id.clone(),
+            code,
+        })
+    }
+
+    /// 不带方案键的失败读取：方案别名由服务层在同一会话锁内判定。
+    #[must_use]
+    pub fn failed_for_binding(&self, binding: &SourceBinding, revision: u64) -> Option<FailedSave> {
+        let q = self.lock();
+        let task = q.failed_task.as_ref()?;
+        if &task.binding != binding || task.revision != revision {
+            return None;
+        }
+        let (_, code) = q
+            .last_failure
+            .as_ref()
+            .filter(|(rev, _)| *rev == revision)?;
+        Some(FailedSave {
+            token: q.failure_token?,
+            revision,
+            variant_id: task.variant_id.clone(),
+            code,
+        })
+    }
+
+    /// 同一目标是否已有待办或在途写入（两个重试入口共用的派单去重）。
+    #[must_use]
+    pub fn has_work_for(&self, binding: &SourceBinding, variant_id: &str, revision: u64) -> bool {
+        let q = self.lock();
+        q.pending
+            .iter()
+            .chain(q.in_flight.iter())
+            .any(|task| Self::same_target(task, binding, variant_id, revision))
+    }
+
+    /// 同一原片与修订是否已有写入（不区分默认方案空键与已回填方案键）。
+    #[must_use]
+    pub fn has_any_work_for(&self, binding: &SourceBinding, revision: u64) -> bool {
+        let q = self.lock();
+        q.pending
+            .iter()
+            .chain(q.in_flight.iter())
+            .any(|task| &task.binding == binding && task.revision == revision)
+    }
+
+    /// 同一原片与修订未开始的待办数（不区分默认方案键）。
+    #[must_use]
+    pub fn pending_count_any_for(&self, binding: &SourceBinding, revision: u64) -> usize {
+        let q = self.lock();
+        q.pending
+            .iter()
+            .filter(|task| &task.binding == binding && task.revision == revision)
+            .count()
+    }
+
+    /// 同一原片与修订是否正在写（不区分默认方案键）。
+    #[must_use]
+    pub fn in_flight_any_for(&self, binding: &SourceBinding, revision: u64) -> bool {
+        let q = self.lock();
+        q.in_flight
+            .as_ref()
+            .is_some_and(|task| &task.binding == binding && task.revision == revision)
+    }
+
+    /// 同目标的未开始待办数（在途不计）。
+    #[must_use]
+    pub fn pending_count_for(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        revision: u64,
+    ) -> usize {
+        let q = self.lock();
+        q.pending
+            .iter()
+            .filter(|task| Self::same_target(task, binding, variant_id, revision))
+            .count()
+    }
+
+    /// 同目标是否正在写。
+    #[must_use]
+    pub fn in_flight_for(&self, binding: &SourceBinding, variant_id: &str, revision: u64) -> bool {
+        let q = self.lock();
+        q.in_flight
+            .as_ref()
+            .is_some_and(|task| Self::same_target(task, binding, variant_id, revision))
+    }
+
+    /// 凭一次性凭据严格重排原失败任务；不重读当前确认，不走兜底入队。
+    ///
+    /// # Errors
+    ///
+    /// 凭据或目标不匹配返回 `RetryReject::Stale`，同目标已有派单返回 `Duplicate`。
+    pub fn retry_failed(
+        &self,
+        token: u64,
+        binding: &SourceBinding,
+        variant_id: &str,
+        revision: u64,
+    ) -> Result<SaveTask, RetryReject> {
+        let mut q = self.lock();
+        let Some(task) = q.failed_task.as_ref() else {
+            return Err(RetryReject::Stale);
+        };
+        if q.failure_token != Some(token) || !Self::same_target(task, binding, variant_id, revision)
+        {
+            return Err(RetryReject::Stale);
+        }
+        if q.pending
+            .iter()
+            .chain(q.in_flight.iter())
+            .any(|pending| Self::same_target(pending, binding, variant_id, revision))
+        {
+            return Err(RetryReject::Duplicate);
+        }
+        let mut task = task.clone();
+        q.next_id += 1;
+        task.id = q.next_id;
+        q.failed_task = None;
+        q.failure_token = None;
+        q.last_failure = None;
+        q.pending.push_front(task.clone());
+        self.changed.notify_all();
+        Ok(task)
+    }
+
+    /// 旧离页入口：仅在同目标尚无写入时重排最近失败任务。
+    #[must_use]
+    pub fn retry_last_failed(&self, binding: &SourceBinding, revision: u64) -> Option<SaveTask> {
+        let mut q = self.lock();
+        let task = q.failed_task.clone()?;
+        if task.revision != revision || &task.binding != binding {
+            return None;
+        }
+        if q.pending.iter().chain(q.in_flight.iter()).any(|t| {
+            t.revision == revision && t.binding == task.binding && t.variant_id == task.variant_id
+        }) {
+            return None;
+        }
+        q.next_id += 1;
+        let mut retry = task;
+        retry.id = q.next_id;
+        q.failed_task = None;
+        q.failure_token = None;
+        q.last_failure = None;
+        q.pending.push_front(retry.clone());
+        self.changed.notify_all();
+        Some(retry)
     }
 
     /// 当前状态。`confirmed` 是会话的最新确认修订。
@@ -379,9 +584,9 @@ impl SaveQueue {
         let removed = q.pending.len();
         q.pending.clear();
         q.failed_task = None;
+        q.failure_token = None;
         q.last_failure = None;
         let in_flight = q.in_flight.as_ref().map(|t| t.revision);
-        q.last_failure = None;
         self.changed.notify_all();
         AbandonOutcome { removed, in_flight }
     }

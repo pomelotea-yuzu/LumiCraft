@@ -206,6 +206,7 @@ impl EditorService {
         state.ledger = Some(ledger);
         state.binding = Some(binding.clone());
         state.variant = Some(identity.clone());
+        state.default_alias = None;
         state.archive_note = Some(note.clone());
         state.activation_id = activation_id;
         state.workspace = Some(workspace);
@@ -225,6 +226,7 @@ impl EditorService {
             state = lock(&self.state)?;
             state.binding = None;
             state.variant = None;
+            state.default_alias = None;
             drop(state);
             self.queue.detach();
         }

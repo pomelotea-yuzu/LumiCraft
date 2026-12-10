@@ -2,6 +2,7 @@
 // 前端只做选图、输入与画布：不重算像素、不自己判坐标语义，一切换算走 region.js 的纯函数。
 import { invoke } from "./vendor/@tauri-apps/api/core.js";
 import { listen } from "./vendor/@tauri-apps/api/event.js";
+import { createSaveStatus } from "./save_status.js";
 import {
   clampRegion,
   compareTarget,
@@ -129,6 +130,7 @@ const regionResetBtn = document.getElementById("region-reset");
 const panelEl = document.getElementById("panel");
 const stageWrap = document.getElementById("stage-wrap");
 const saveChip = document.getElementById("save-chip");
+const saveRetryBtn = document.getElementById("save-retry");
 const undoBtn = document.getElementById("undo");
 const redoBtn = document.getElementById("redo");
 const aspectEl = document.getElementById("aspect");
@@ -277,6 +279,9 @@ const state = {
   levelling: false,
   levelLine: null,
   save: "detached",
+  saveRetry: null,
+  // UI04：共享滚动容器在进入专用栏前的位置；只记调整子模式，不记忆各专用栏。
+  panelScrollTop: 0,
   compare: false,
   // 服务侧离页冻结的权威回显：取消离页只解这一成因，不顺手解开「前」。
   serviceFrozen: false,
@@ -308,6 +313,13 @@ const state = {
   // FIX07 D4：默认关闭的本机帧取证配置；只有环境门打开时才非 null。
   fix07Probe: null,
 };
+
+// UI04：保存区的只读投影与就地派单只走这一个入口；离页／导出回执不得直接写它。
+const saveStatus = createSaveStatus({
+  invoke,
+  onProjection: ({ save, retry }) => applySaveProjection(save, retry),
+  fail: (message) => fail(message),
+});
 
 // 冻结在预览发令处、按帧 key 关联；成功绘制并取证后立刻删除，不留第二份像素。
 const fix07FrozenFrames = new Map();
@@ -499,6 +511,8 @@ function framingOf(doc) {
     切换是新的编辑上下文：先作废在途手势与迟到回执，再让服务推进上下文（C07 D4）。 */
 async function setTool(tool) {
   if (state.tool === tool) return;
+  const previous = state.tool;
+  const active = document.activeElement;
   if (styleController.isOpen) await styleController.closeStyleBrowser();
   await invalidateContext();
   state.tool = tool;
@@ -511,11 +525,23 @@ async function setTool(tool) {
   const home = document.getElementById("panel-home");
   const toolPane = document.getElementById("panel-tool");
   const inTool = tool !== "view";
+  // 只在离开全图栏时记位置；专用栏始终从顶部进入，返回同一调整子模式再接续。
+  if (previous === "view" && inTool) state.panelScrollTop = panelEl.scrollTop;
   home.hidden = inTool;
   toolPane.hidden = !inTool;
   cropControlsEl.hidden = tool !== "crop";
   localControlsEl.hidden = tool !== "gradient";
   repairControlsEl.hidden = tool !== "repair";
+  panelEl.scrollTop = !inTool ? state.panelScrollTop : 0;
+  // 焦点：已有可见导航焦点不抢；被隐藏的「返回调整」交还给顶栏「调整」。
+  const hiddenActive = active && active !== document.body
+    && (active.hidden || active.closest?.("[hidden]"));
+  if (hiddenActive) {
+    const target = active === toolBackBtn
+      ? document.querySelector('[data-tool-tab="view"]')
+      : document.querySelector(`[data-tool-tab="${tool}"]`);
+    if (target && !target.hidden) target.focus({ preventScroll: true });
+  }
   // 裁剪工具契约是整图 G 视图：适窗/100% 与它冲突，禁用而不是点了没反应
   for (const btn of document.querySelectorAll("[data-view-tab]")) {
     btn.disabled = tool === "crop";
@@ -1066,15 +1092,9 @@ function watchSave() {
   if (saveWatch) return;
   let ticks = 0;
   saveWatch = setInterval(async () => {
-    try {
-      const st = await invoke("prod_edit_status");
-      setSave(st.save);
-      setServiceFrozen(st.freeze);
-    } catch (error) {
-      clearInterval(saveWatch);
-      saveWatch = null;
-      return;
-    }
+    const st = await saveStatus.refresh();
+    if (!st) return;
+    setServiceFrozen(st.freeze);
     if (!savePending(state.save)) {
       clearInterval(saveWatch);
       saveWatch = null;
@@ -1100,6 +1120,14 @@ function setSave(save) {
   }[save.state];
   saveChip.textContent = label ?? save.state;
   if (savePending(save.state)) watchSave();
+}
+
+/** UI04：保存区只认同一快照的投影；没有有效失败凭据就不显示就地动作。 */
+function applySaveProjection(save, retry) {
+  if (save) setSave(save);
+  state.saveRetry = retry && retry.available ? retry : null;
+  saveRetryBtn.hidden = !state.saveRetry;
+  saveRetryBtn.disabled = !state.saveRetry;
 }
 
 function resizeSurfaces() {
@@ -1627,18 +1655,13 @@ function syncHistory(history) {
 }
 
 async function refreshStatus() {
-  try {
-    const st = await invoke("prod_edit_status");
-    setSave(st.save);
-    syncHistory(st.history);
-    setServiceFrozen(st.freeze);
-    state.revision = st.revision ?? state.revision;
-    state.editGeneration = st.renderGeneration ?? state.editGeneration;
-    state.editContext = st.editContext ?? state.editContext;
-  } catch (error) {
-    // 状态查询失败不改画面
-    void error;
-  }
+  const st = await saveStatus.refresh();
+  if (!st) return;
+  syncHistory(st.history);
+  setServiceFrozen(st.freeze);
+  state.revision = st.revision ?? state.revision;
+  state.editGeneration = st.renderGeneration ?? state.editGeneration;
+  state.editContext = st.editContext ?? state.editContext;
 }
 
 /** 服务侧的禁编辑成因是权威值：UI 自己那份只是乐观镜像（取消离页不回解开「前」）。 */
@@ -2677,6 +2700,9 @@ for (const btn of document.querySelectorAll("[data-tool-tab]")) {
   btn.addEventListener("click", () => setTool(btn.dataset.toolTab).catch((error) => fail(error?.message || String(error))));
 }
 toolBackBtn.addEventListener("click", () => setTool("view").catch((error) => fail(error?.message || String(error))));
+saveRetryBtn.addEventListener("click", async () => {
+  if (await saveStatus.retry()) watchSave();
+});
 for (const btn of document.querySelectorAll("[data-view-tab]")) {
   btn.addEventListener("click", () => setView(btn.dataset.viewTab).catch((error) => fail(error?.message || String(error))));
 }
@@ -2786,7 +2812,7 @@ function startLeavePoll() {
       fail(error?.message || String(error));
       return;
     }
-    setSave(poll.save);
+    void saveStatus.refresh(Promise.resolve({ save: poll.save, saveRetry: null }));
     setServiceFrozen(poll.freeze);
     if (poll.status === "free") {
       const intent = state.exitIntent;
@@ -2799,8 +2825,9 @@ function startLeavePoll() {
       }
       return;
     }
-    // 写失败，或待办已被放弃清空（没有任何东西在写）：等不出结果，交回用户决定
-    if (poll.status === "blocked" || poll.save.state === "unsaved") {
+    // 确有写入可等才继续；仅「未保存」而无待办／在途时保留原恢复选项。
+    if (poll.status === "blocked"
+      || (poll.save.state === "unsaved" && !poll.workPending && !poll.workInFlight)) {
       stopLeavePoll();
       openLeaveDialog(pollCopy(poll));
       return;
@@ -2815,6 +2842,7 @@ function startLeavePoll() {
 async function mayLeave(intent, resume) {
   state.exitIntent = intent;
   state.leaveResume = resume ?? pickAndOpen;
+  saveStatus.invalidate("leave");
   const verdict = await invoke("prod_leave_request");
   if (verdict.status === "free" || verdict.status === "no-session") {
     closeLeaveDialog();
@@ -2846,8 +2874,12 @@ document.getElementById("leave-stay").addEventListener("click", async () => {
 
 document.getElementById("leave-retry").addEventListener("click", async () => {
   const intent = state.exitIntent;
+  // 就地命令已发出未回执时，离页区不再发第二条同目标写入。
+  if (saveStatus.isRetryPending()) return;
   try {
-    setSave(await invoke("prod_save_retry"));
+    await invoke("prod_save_retry");
+    // 旧离页命令没有带归属投影：只触发一次权威状态刷新，不直接写保存区。
+    await refreshStatus();
     if (state.save === "saved") await resumeLeaveIntent(intent);
   } catch (error) {
     fail(error?.message || String(error));
@@ -2867,6 +2899,7 @@ listen("prod-leave", (event) => {
   const verdict = event.payload;
   if (verdict.status === "free" || verdict.status === "no-session") return;
   state.exitIntent = "close";
+  saveStatus.invalidate("leave");
   openLeaveDialog(leaveCopy(verdict, "退出"));
   startLeavePoll();
 });
@@ -2911,6 +2944,8 @@ async function openPath(path) {
 
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
+    // 新激活的失败凭据与新激活无关：先作废旧投影与旧查询。
+    saveStatus.invalidate("activation");
     // 切图前按旧激活取消试用并退出全览，不把旧图视口／代次带到新图。
     if (styleController.isOpen) await styleController.closeStyleBrowser({ silent: true });
     styleController.clearTrialUi();
@@ -2992,7 +3027,7 @@ async function adoptOpenInfo(info, path) {
     // 查档结论单独占一格：它原先写在 #status 上，下一帧状态行一来就被冲掉，
     // 用户根本来不及看到"接回第几版"。
     archiveNoteEl.textContent = noteText;
-    setSave((await invoke("prod_edit_status")).save);
+    await saveStatus.refresh();
     clearError();
     // C09：切图即换组视图态；单图没有清单就不占照片栏空间。
     state.workspaceState = createWorkspaceState(info.workspace ?? null);
@@ -3279,6 +3314,9 @@ function geometrySnapshot() {
     dpr: window.devicePixelRatio,
     innerWidth: window.innerWidth,
     innerHeight: window.innerHeight,
+    // UI04：右栏共享滚动容器的当前位置，供既有几何诊断核对进出专用栏的接续。
+    panelScrollTop: panelEl.scrollTop,
+    panelMode: styleController.mode,
     // 画布矩形与当前映射：外部换算 100% 裁片／裁剪拖拽落点只能靠这组数，
     // 靠截图量边界会把裁剪手势丢到画面外（T25 实测）。
     canvas: {

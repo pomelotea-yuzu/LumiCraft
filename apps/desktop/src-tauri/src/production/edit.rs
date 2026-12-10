@@ -701,6 +701,7 @@ pub fn prod_edit_status(state: State<'_, ProdState>) -> serde_json::Value {
     json!({
         "revision": state.service.revision(),
         "save": save_state_json(&state.service.save_state()),
+        "saveRetry": save_retry_json(state.service.save_retry_projection().as_ref()),
         "history": {"undo": state.service.undo_depth(), "redo": state.service.redo_depth()},
         "archive": note_json(&state.service.archive_note()),
         "archiveAttached": state.service.archive_attached(),

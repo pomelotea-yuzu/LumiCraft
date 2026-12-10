@@ -640,6 +640,7 @@ pub fn run() {
             production::edit::prod_edit_context_bump,
             production::prod_document,
             production::prod_save_retry,
+            production::prod_save_retry_local,
             production::prod_leave_request,
             production::prod_leave_cancel,
             production::prod_leave_give_up,

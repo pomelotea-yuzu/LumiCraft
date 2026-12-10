@@ -66,11 +66,22 @@ impl EditorService {
             if let Some(entry) = entry {
                 // 回填会话身份：随后走 `submit_export_checked` / `confirm_person`
                 // 的调用方应拿到与存档一致的条件写键，而不是只得到一次性投影。
-                if let Ok(mut state) = lock(&self.state)
-                    && let Some(identity) = state.variant.as_mut()
-                {
-                    identity.variant_id.clone_from(&entry.variant_id);
-                    identity.revision_token.clone_from(&entry.revision_token);
+                if let Ok(mut state) = lock(&self.state) {
+                    let activation = state.activation_id;
+                    if let Some(identity) = state.variant.as_mut() {
+                        identity.variant_id.clone_from(&entry.variant_id);
+                        identity.revision_token.clone_from(&entry.revision_token);
+                    }
+                    // 只有存档已经解析出方案行才建立默认别名；首次写失败时尚无行，
+                    // 不会凭空把空方案键当作任意方案。
+                    state.default_alias = Some((
+                        activation,
+                        VariantIdentity {
+                            variant_id: entry.variant_id.clone(),
+                            name: entry.name.clone(),
+                            revision_token: entry.revision_token.clone(),
+                        },
+                    ));
                 }
                 return Some(VariantEntry {
                     revision,

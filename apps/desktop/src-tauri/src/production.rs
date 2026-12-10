@@ -9,7 +9,8 @@ use lumicraft_core::{
 use lumicraft_service::{
     ArchiveNote, CancelOutcome, CommitOutcome, EditPatch, EditorService, ExportSpec, ExportStart,
     FrameMeta, GestureToken, LeaveStatus, Observation, OutputFormat, PreviewDecision, PreviewEvent,
-    SaveState, ServiceError, SyncOutcome, SyncRequest, TraceContext, ViewportSignature,
+    SaveRetryProjection, SaveState, ServiceError, SyncOutcome, SyncRequest, TraceContext,
+    ViewportSignature,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -352,6 +353,13 @@ fn save_state_json(state: &SaveState) -> serde_json::Value {
     }
 }
 
+pub(crate) fn save_retry_json(retry: Option<&SaveRetryProjection>) -> serde_json::Value {
+    match retry {
+        Some(value) => serde_json::to_value(value).unwrap_or(serde_json::Value::Null),
+        None => json!(null),
+    }
+}
+
 fn note_json(note: &Option<ArchiveNote>) -> serde_json::Value {
     match note {
         None => json!(null),
@@ -409,6 +417,26 @@ pub fn prod_save_retry(state: State<'_, ProdState>) -> Result<serde_json::Value,
     ))
 }
 
+/// UI04：就地重试只认状态投影里的一次性凭据；不等待事务、不写终态。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRetryRequest {
+    pub token: u64,
+    pub activation: u64,
+}
+
+#[tauri::command]
+pub fn prod_save_retry_local(
+    state: State<'_, ProdState>,
+    req: LocalRetryRequest,
+) -> Result<serde_json::Value, String> {
+    let revision = state
+        .service
+        .retry_save_exact(req.token, req.activation)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({"accepted": true, "revision": revision}))
+}
+
 fn leave_json(status: &LeaveStatus) -> serde_json::Value {
     match status {
         LeaveStatus::Free => json!({"status": "free"}),
@@ -432,13 +460,17 @@ fn leave_poll_json(
     dirty: bool,
     frozen: bool,
     revision: Option<u64>,
+    work_pending: bool,
+    work_in_flight: bool,
 ) -> serde_json::Value {
     let status = if !dirty {
         "free"
     } else if matches!(save, SaveState::Failed { .. }) {
         "blocked"
-    } else {
+    } else if work_pending || work_in_flight {
         "waiting"
+    } else {
+        "blocked"
     };
     json!({
         "status": status,
@@ -446,17 +478,22 @@ fn leave_poll_json(
         "dirty": dirty,
         "frozen": frozen,
         "revision": revision,
+        "workPending": work_pending,
+        "workInFlight": work_in_flight,
     })
 }
 
 /// 离页被拦下之后的轮询：不再重复请求离页，只回当前落定情况与会话是否仍冻结。
 #[tauri::command]
 pub fn prod_leave_poll(state: State<'_, ProdState>) -> serde_json::Value {
+    let (work_pending, work_in_flight) = state.service.save_work_state();
     let mut out = leave_poll_json(
         &state.service.save_state(),
         state.service.has_unsaved_edits(),
         state.service.leave_frozen(),
         state.service.revision(),
+        work_pending,
+        work_in_flight,
     );
     // `frozen` 只表示离页成因；对比成因是否仍在要单独看（B04）。
     out["freeze"] = freeze_json(&state.service);

@@ -176,20 +176,46 @@ fn leave_poll_never_reports_free_while_dirty() {
         code: "service.archive.write",
     };
     assert_eq!(
-        leave_poll_json(&failed, true, true, Some(4))["status"],
+        leave_poll_json(&failed, true, true, Some(4), false, false)["status"],
         "blocked"
     );
     assert_eq!(
-        leave_poll_json(&SaveState::Saving { revision: 4 }, true, true, Some(4))["status"],
+        leave_poll_json(
+            &SaveState::Saving { revision: 4 },
+            true,
+            true,
+            Some(4),
+            false,
+            true
+        )["status"],
         "waiting"
     );
+    // 仅未保存、没有待办或在途：保留原恢复选项，不把它当成"有写入可等"。
     assert_eq!(
-        leave_poll_json(&SaveState::Saved { revision: 4 }, false, true, Some(4))["status"],
+        leave_poll_json(
+            &SaveState::Unsaved { revision: 4 },
+            true,
+            true,
+            Some(4),
+            false,
+            false
+        )["status"],
+        "blocked"
+    );
+    assert_eq!(
+        leave_poll_json(
+            &SaveState::Saved { revision: 4 },
+            false,
+            true,
+            Some(4),
+            false,
+            false
+        )["status"],
         "free"
     );
     // 未接入存档：没有东西可等，直接可走
     assert_eq!(
-        leave_poll_json(&SaveState::Detached, false, true, Some(4))["status"],
+        leave_poll_json(&SaveState::Detached, false, true, Some(4), false, false)["status"],
         "free"
     );
 }
