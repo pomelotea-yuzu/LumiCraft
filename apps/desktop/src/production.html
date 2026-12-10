@@ -144,7 +144,10 @@
     }
     /* 诊断与原型入口只在显式开发模式下出现 */
     [data-dev][hidden] { display: none !important; }
-    body[data-dev="1"] [data-dev][hidden] { display: revert; }
+    /* display: revert 会退回 UA 的 [hidden]{display:none}，开发入口实际上从不出现。
+       用等价的高优先级显示值，只在显式开发模式下露出诊断与原型入口。 */
+    body[data-dev="1"] button[data-dev][hidden] { display: inline-block !important; }
+    body[data-dev="1"] div[data-dev][hidden] { display: block !important; }
 
     /* ---- C26：方案条与同图并排 ---- */
     #variant-bar {
@@ -434,7 +437,7 @@
       overflow: auto; flex-basis: 100%;
     }
     #diag[hidden] { display: none; }
-    body[data-dev="1"] #diag[hidden] { display: revert; }
+    body[data-dev="1"] #diag[hidden] { display: block !important; }
     #refresh { height: 20px; padding: 0 8px; font-size: 11px; }
     /* 导出任务反馈：进行中可取消；完成/失败只换文案 */
     #export-task { display: none; gap: 8px; align-items: center; color: var(--muted); white-space: nowrap; }

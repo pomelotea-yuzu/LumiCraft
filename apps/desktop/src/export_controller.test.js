@@ -27,7 +27,7 @@ function radioGroups() {
   return groups;
 }
 
-function harness() {
+function harness(reconcileItems = []) {
   const context = {
     sessionToken: "7",
     activationId: 7,
@@ -125,7 +125,7 @@ function harness() {
       }
       if (command === "prod_export_stop" || command === "prod_export_retry") return "ok";
       if (command === "prod_publish_reconcile") {
-        return { available: true, items: [] };
+        return { available: true, items: reconcileItems };
       }
       throw new Error(`unexpected invoke ${command}`);
     },
@@ -307,6 +307,19 @@ test("C32 发布核对区按状态显示，在途只落定、待核对才开放�
   assert.equal(h.elements.get("export-reconcile").hidden, true);
   h.controller.renderReconcile({ available: true, items: [] });
   assert.equal(h.elements.get("export-reconcile").hidden, true);
+});
+
+test("C32 打开出片面板即列出无旧批的待核对项", async () => {
+  const h = harness([{ fileName: "crash.png", status: "needs_review", inFlight: false }]);
+  h.controller.openExportDialog();
+  await dispatched();
+  assert.ok(
+    h.calls.some((call) => call.command === "prod_publish_reconcile"),
+    "首次打开面板必须只读核对一次",
+  );
+  assert.equal(h.elements.get("export-reconcile").hidden, false);
+  assert.match(h.elements.get("export-reconcile-text").textContent, /待核对/);
+  assert.equal(h.elements.get("export-reconcile-run").hidden, false, "待核对项开放显式核对");
 });
 
 test("批次事件触发状态刷新，停止与重试后查询具体批次", () => {

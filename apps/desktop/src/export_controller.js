@@ -166,6 +166,8 @@ export function createExportController({
       updateNote();
       el.dialog.hidden = false;
       clearError();
+      // C32-03：没有旧批时也必须能查看和发起核对；打开面板即只读列一次未闭环项。
+      void refreshReconcile().catch(() => {});
       if (scope !== "current") void prepareManifest(intent, pendingExport, scope);
     } catch (error) {
       fail(error?.message || String(error));
