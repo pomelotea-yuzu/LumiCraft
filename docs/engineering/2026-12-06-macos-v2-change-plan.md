@@ -152,7 +152,7 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 **依赖**：C14 与 C31 的回投和保守足迹契约。**交付**：在单人照片按部位做五官、身形调整，另提供手动液化。保存可编辑变形及锚定坐标，不保存屏幕像素；正式局部／分块执行验证变形足迹不漏样。**不做**：与妆容共建平台。若自动几何与手动液化超出一个可审 Change 的体量，另用新号拆分，不删首版范围。
 
-**OpenSpec（双路复核通过，待授权实施）**：[C16 提案](../../openspec/changes/2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)。原候选场景 C16-01～03 保留编号；L13 的完整判据以提案链接的增量规范 C16-01～05 为准，不在路线图另列。
+**OpenSpec**：[C16 提案与当前状态](../../openspec/changes/2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)。五官、腰身、手推分别选图取证；L13 的完整判据以增量规范 C16-01～05 为准，不在路线图另列。
 
 ### C17 · 本地美妆
 
