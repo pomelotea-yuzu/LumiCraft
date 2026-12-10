@@ -1,6 +1,6 @@
 # C15 · 任务
 
-状态：已授权实施。T01、T03–T14 完成（T02 主路径可用、负见证大部分收紧，草帽边缘细窄误检按已知缺口保留；T11／T12 自动化主路径与预算、切换、依赖恢复、A/B 冻结屏障已取证；T13 真 GUI 主路径完成，同修订帧↔PNG 逐像素对照按缺口保留（部分））。未归档，不代签 C23／C24。逐项证据见 `implementation/README.md`。
+状态：已授权实施。T01、T03–T14 完成（T02 主路径可用、负见证大部分收紧，草帽边缘细窄误检按已知缺口保留；T11／T12 自动化主路径与预算、切换、依赖恢复、A/B 冻结屏障已取证；T13 真 GUI 主路径完成，同修订帧↔PNG 逐像素对照按缺口保留（部分））。已归档；保留边界见 `HANDOFF.md`，台账 Q-016／Q-017，不代签 C23／C24。逐项证据见 `implementation/README.md`。
 
 判据索引：[C15-01／02 真实皮肤与效果](specs/portrait-skin-refinement/spec.md) · [C15-03 方案与存档](specs/analysis-results/spec.md) · [C15-04 配方、分块与预算](specs/macos-image-pipeline/spec.md) · [C15-05 冻结出片](specs/export-workflow/spec.md)。判据只见增量 spec。
 

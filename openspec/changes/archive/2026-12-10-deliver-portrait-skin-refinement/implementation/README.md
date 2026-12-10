@@ -8,7 +8,7 @@
 - **C15-04**：`pass`。同一像素测试覆盖保护单变改变 `imaging_id`／`plan_id` 而不变 `develop_key`；全中性槽不追加身份与像素。柔肤半径与 halo 固定在 S 尺度，区域执行只按 `SKIN_HALO` 反查前序块。`cold_tile_read_set_upper_bound_includes_skin_halo` 与 `skin_binding_changes_invalidate_tiled_block_cache_key` 锁定两处修复：`input_footprint_for` 此前漏算 `SKIN_HALO`（读集上界偏小、环带内局部笔画会命中过期块），`canonical_no_local` 此前漏装皮肤绑定（改精修参数不失效分块缓存键）。整机性能仍由 C23 收口。
 - **C15-05**：`pass`（接线 + 服务层逐通道对照）。接纳时按确切修订冻结皮肤附件，在办与终态重取仅消费票内 `SkinAttachment`；预览、比较、兼容单张与批导统一走 `RenderPlan::compile_with_skin`。`batch_freezes_skin_protection_a_after_switching_to_b_with_same_params` 实跑同参数不同保护的在办冻结与终态重取，命中 A 的绑定身份而非活态 B；新增两个仅测试取证助手读回在办／终态票的皮肤绑定身份。单张出片曾漏带皮肤附件（真 bug），已修：`ExportTask` 增 `skin` 字段，`submit_export` 解析并冻结、`export_inner` 消费、`ExportGate::bind_skin` 按票绑定；`single_export_freezes_skin_attachment` 锁定。服务层逐通道对照见 C15-02。
 - **T13 真机冒烟**：`artifacts/c15-verification/gui/gui.json` 9/9 通过，正式 Release 二进制走「局部→人物→检测→应用→肤质→识别皮肤→应用精修」，档库 `skin_mask` 1 行、方案 schema 7。`artifacts/c15-verification/gui/gui-skin.png` 是界面取证。追加的 `artifacts/c15-verification/gui/t13/gui.json` 尝试皮肤确认前后各导出一张原尺寸 PNG 并独立读回逐通道对照；NSOpenPanel 目标目录选择未落到预期目录，两次读回均 `missing`。同修订帧↔出片逐像素对照已由服务层用例（非截图口径）补齐，见 C15-02；真 GUI 截图↔出片对照按缺口保留。
-- **交付门禁**：最终 `./scripts/check.sh` 以 `artifacts/c15-verification/check-final.log` 为准；未通过不归档。
+- **交付门禁**：最终 `./scripts/check.sh` 以 `artifacts/c15-verification/check-single-export.log` 为准，`all gates: ok`。已归档，保留边界见 [HANDOFF.md](../HANDOFF.md) 与台账 Q-016／Q-017。
 
 ## 关键落点
 
