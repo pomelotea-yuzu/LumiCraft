@@ -1,8 +1,6 @@
 // C15 · 人像精修控制器。只持有候选、槽位草稿与画布点位；共享修订与预览仍由页面负责。
 // 导入没有 DOM/IPC 副作用，装配由页面显式调用。
 
-let spotSeq = 1;
-
 function cloneSlot(slot) {
   if (!slot) return null;
   return JSON.parse(JSON.stringify(slot));
@@ -18,7 +16,7 @@ export function createSkinController({
   applyRevision,
   requestPreview,
   refreshStatus,
-  refreshPanel,
+  drawOverlay,
 }) {
   const el = {
     controls: doc.getElementById("skin-controls"),
@@ -114,25 +112,28 @@ export function createSkinController({
     };
   }
 
-  function commitSlot(next, note) {
-    if (!next) return;
-    slot = next;
-    status(note || "精修已更新");
-    return invoke("prod_skin_edit", {
-      req: {
-        slot: next,
-        activation: context().activationId,
-      },
-    })
-      .then((out) => {
-        applyRevision?.({ revision: out.revision, renderGeneration: out.revision });
-        clearError();
-        refreshStatus?.();
-        refreshPanel?.();
-        requestPreview?.();
-        syncControls();
-      })
-      .catch((error) => fail(error?.message || String(error)));
+  async function commitSlot(next, note) {
+    if (!next || busy) return;
+    const activation = context().activationId;
+    busy = true;
+    try {
+      const out = await invoke("prod_skin_edit", { req: { slot: next, activation } });
+      if (applyRevision?.(out, activation) === false) return;
+      slot = cloneSlot(out.document.skin);
+      status(note || "精修已更新");
+      clearError();
+      refreshStatus?.();
+      requestPreview?.();
+      syncControls();
+    } catch (error) {
+      if (activation === context().activationId) {
+        syncFromDocument();
+        fail(error?.message || String(error));
+      }
+    } finally {
+      busy = false;
+      drawOverlay?.();
+    }
   }
 
   async function detect() {
@@ -169,30 +170,22 @@ export function createSkinController({
   async function apply() {
     if (busy) return;
     busy = true;
+    const activation = context().activationId;
     try {
       const out = await invoke("prod_skin_confirm", {
         req: {
           params: params(),
           strokes: [],
           spots: slot?.spots ?? [],
-          activation: context().activationId,
+          activation,
         },
       });
-      slot = {
-        object_id: out.object_id,
-        person_object_id: "",
-        provider_version: "",
-        enabled: true,
-        params: params(),
-        strokes: [],
-        spots: slot?.spots ?? [],
-      };
+      if (applyRevision?.(out, activation) === false) return;
+      slot = cloneSlot(out.document.skin);
       candidate = null;
-      applyRevision?.({ revision: out.revision, renderGeneration: out.revision });
       status("精修已确认，可继续调整滑杆与祛瑕点");
       clearError();
       refreshStatus?.();
-      refreshPanel?.();
       requestPreview?.();
     } catch (error) {
       fail(error?.message || String(error));
@@ -203,81 +196,85 @@ export function createSkinController({
   }
 
   async function disable() {
-    if (!slot) return;
+    if (!slot || busy) return;
+    const activation = context().activationId;
+    busy = true;
     try {
-      const out = await invoke("prod_skin_disable", {
-        req: { activation: context().activationId },
-      });
+      const out = await invoke("prod_skin_disable", { req: { activation } });
+      if (applyRevision?.(out, activation) === false) return;
       slot = null;
       candidate = null;
-      applyRevision?.({ revision: out.revision, renderGeneration: out.revision });
       status("已停用精修；档库对象保留可恢复");
       clearError();
       refreshStatus?.();
-      refreshPanel?.();
       requestPreview?.();
     } catch (error) {
       fail(error?.message || String(error));
+    } finally {
+      busy = false;
+      syncControls();
     }
-    syncControls();
   }
 
   function onPointerDown(point, event) {
-    if (!slot || !point || !el.controls || el.controls.hidden) return false;
+    const { width, height } = context().sourceSize ?? {};
+    if (!slot || busy || !el.controls || el.controls.hidden || !point ||
+      !(point.x >= 0 && point.x < width && point.y >= 0 && point.y < height)) return false;
     const radius = Number(el.radius.value);
     const hit = slot.spots.find(
       (spot) => Math.hypot(point.x - spot.x, point.y - spot.y) <= Math.max(radius, spot.radius),
     );
     if (event?.altKey && hit) {
-      slot.spots = slot.spots.filter((spot) => spot.id !== hit.id);
+      const next = nextSlot();
+      next.spots = next.spots.filter((spot) => spot.id !== hit.id);
       activeSpot = null;
-      commitSlot(nextSlot(), "已删除祛瑕点");
-      return true;
-    }
-    if (hit) {
+      void commitSlot(next, "已删除祛瑕点");
+    } else if (hit) {
       activeSpot = hit.id;
-      pendingSpot = { mode: "move", spot: hit, start: { ...point } };
-      return true;
+      el.radius.value = String(Math.round(hit.radius));
+      syncControls();
+      pendingSpot = { spot: { ...hit }, origin: { ...point } };
+      drawOverlay?.();
+    } else {
+      const next = nextSlot();
+      const id = Math.max(0, ...next.spots.map((spot) => spot.id)) + 1;
+      const donor = [Math.min(width - 1, point.x + width * 0.02), point.y];
+      next.spots.push({ id, x: point.x, y: point.y, radius, donor });
+      activeSpot = id;
+      void commitSlot(next, "已落点；拖动可移动，Alt+点击删除");
     }
-    const id = spotSeq++;
-    const donor = {
-      x: Math.min(0.999, point.x / Math.max(1, context().sourceSize?.width ?? 4096) + 0.02)
-        * (context().sourceSize?.width ?? 4096),
-      y: point.y,
-    };
-    const spot = { id, x: point.x, y: point.y, radius, donor: [donor.x, donor.y] };
-    slot.spots.push(spot);
-    activeSpot = id;
-    pendingSpot = { mode: "add", spot, start: { ...point } };
-    commitSlot(nextSlot(), "已落点；拖动可移动，Alt+点击删除");
     return true;
   }
 
   function onPointerMove(point) {
     if (!pendingSpot || !point) return false;
-    pendingSpot.spot.x = point.x;
-    pendingSpot.spot.y = point.y;
-    scheduleOverlay?.();
+    const { width, height } = context().sourceSize ?? {};
+    if (point.x >= 0 && point.x < width && point.y >= 0 && point.y < height) {
+      pendingSpot.spot.x = point.x;
+      pendingSpot.spot.y = point.y;
+      drawOverlay?.();
+    }
     return true;
   }
 
   function onPointerUp() {
     if (!pendingSpot) return false;
-    const mode = pendingSpot.mode;
+    const { spot, origin } = pendingSpot;
     pendingSpot = null;
-    if (mode === "move" && slot) commitSlot(nextSlot(), "祛瑕点已移动");
-    scheduleOverlay?.();
+    if (slot && (spot.x !== origin.x || spot.y !== origin.y)) {
+      const next = nextSlot();
+      next.spots = next.spots.map((old) => old.id === spot.id ? spot : old);
+      void commitSlot(next, "祛瑕点已移动");
+    }
+    drawOverlay?.();
     return true;
-  }
-
-  function scheduleOverlay() {
-    refreshPanel?.();
   }
 
   function setVisible(visible) {
     if (!el.controls) return;
     el.controls.hidden = !visible;
     if (visible) syncFromDocument();
+    else pendingSpot = null;
   }
 
   el.detect?.addEventListener("click", detect);
@@ -287,25 +284,28 @@ export function createSkinController({
     input?.addEventListener("input", () => {
       const out = input === el.smooth ? el.smoothOut : input === el.warm ? el.warmOut : el.redOut;
       out.textContent = Number(input.value).toFixed(2);
-      if (slot) commitSlot(nextSlot(), "精修参数已更新");
-      else requestPreview?.();
+    });
+    input?.addEventListener("change", () => {
+      if (slot) void commitSlot(nextSlot(), "精修参数已更新");
     });
   }
   el.radius?.addEventListener("input", () => {
-    const radius = Number(el.radius.value);
-    el.radiusOut.textContent = String(radius);
-    const spot = slot?.spots.find((candidateSpot) => candidateSpot.id === activeSpot);
-    if (spot) {
-      spot.radius = radius;
-      commitSlot(nextSlot(), "点半径已更新");
-    }
+    el.radiusOut.textContent = el.radius.value;
+  });
+  el.radius?.addEventListener("change", () => {
+    if (!slot || activeSpot === null) return;
+    const next = nextSlot();
+    const spot = next.spots.find((candidateSpot) => candidateSpot.id === activeSpot);
+    if (!spot) return;
+    spot.radius = Number(el.radius.value);
+    void commitSlot(next, "点半径已更新");
   });
 
   syncControls();
   return {
     setVisible,
     syncFromDocument,
-    spots: () => slot?.spots ?? [],
+    spots: () => (slot?.spots ?? []).map((spot) => pendingSpot?.spot.id === spot.id ? pendingSpot.spot : spot),
     activeSpot: () => activeSpot,
     onPointerDown,
     onPointerMove,

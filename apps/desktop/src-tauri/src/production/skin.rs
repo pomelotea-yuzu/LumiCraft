@@ -52,7 +52,12 @@ pub fn prod_skin_confirm(
         .service
         .confirm_skin(req.params, req.strokes, req.spots)
         .map_err(|e| state.fail(e))?;
-    serde_json::to_value(confirmed).map_err(|e| e.to_string())
+    Ok(json!({
+        "object_id": confirmed.object_id,
+        "revision": confirmed.revision,
+        "document": document_json(&confirmed.document),
+        "renderGeneration": state.service.render_generation(),
+    }))
 }
 
 #[tauri::command]
@@ -67,10 +72,7 @@ pub fn prod_skin_edit(
         .service
         .apply_skin_slot(req.slot)
         .map_err(|e| state.fail(e))?;
-    Ok(json!({
-        "revision": outcome.revision(),
-        "changed": outcome.changed(),
-    }))
+    Ok(skin_edit_json(&state, &outcome))
 }
 
 #[tauri::command]
@@ -82,10 +84,18 @@ pub fn prod_skin_disable(
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
     let outcome = state.service.disable_skin().map_err(|e| state.fail(e))?;
-    Ok(json!({
+    Ok(skin_edit_json(&state, &outcome))
+}
+
+fn skin_edit_json(state: &ProdState, outcome: &CommitOutcome) -> serde_json::Value {
+    let (CommitOutcome::Committed { document, .. } | CommitOutcome::Unchanged { document, .. }) =
+        outcome;
+    json!({
         "revision": outcome.revision(),
         "changed": outcome.changed(),
-    }))
+        "document": document_json(document),
+        "renderGeneration": state.service.render_generation(),
+    })
 }
 
 #[tauri::command]

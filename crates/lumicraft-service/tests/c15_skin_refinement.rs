@@ -120,6 +120,15 @@ impl SkinProvider for CapturingProvider {
             }
         }
         image.save(self.dir.join("skin-coverage.png")).ok();
+        // FIX07 T01：把同一次真实候选的规范样本落为原始字节，供帽沿/正见证的
+        // 预登记与逐点权重对照；只在显式ignored的本机探针里产生，不入产品路径。
+        let mut bytes = Vec::with_capacity(raw.samples.len() * 4);
+        for value in &raw.samples {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        fs::write(self.dir.join("skin-samples.f32"), bytes).ok();
+        fs::write(self.dir.join("skin-exclusion.u8"), &raw.exclusion).ok();
+        fs::write(self.dir.join("proxy.rgba"), &proxy.rgba).ok();
         Ok(raw)
     }
 }
@@ -407,12 +416,25 @@ fn old_spot_outside_new_skin_range_is_reported_and_recoverable() {
     let mut slot = service.document().unwrap().skin.unwrap();
     slot.spots.push(lumicraft_core::SkinSpot {
         id: 11,
-        x: 1.5,
-        y: 1.5,
+        x: 2.5,
+        y: 2.5,
         radius: 1.0,
         donor: Some((4.5, 2.5)),
     });
-    service.apply_skin_slot(slot.clone()).unwrap();
+    let before = service.revision();
+    let err = service.apply_skin_slot(slot.clone()).unwrap_err();
+    assert_eq!(err.stable_code(), "service.fault.skin.spot_outside_skin");
+    assert_eq!(service.revision(), before, "不合法的点不得落为确认修订");
+    assert_eq!(service.document().unwrap().skin.unwrap().spots.len(), 0);
+    // 模拟旧版本已写入的非法点；仍须在消费时 fail closed，且可从正式编辑删点。
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[lumicraft_service::EditPatch::Skin(Some(slot.clone()))],
+        )
+        .unwrap();
+    service.draft_commit(token).unwrap();
     // 合成皮肤在同一点设了硬排除；预览必须明确拒绝，删点后恢复。
     let blocked = service.request_preview(
         11,
@@ -561,7 +583,6 @@ fn batch_freezes_skin_protection_a_after_switching_to_b_with_same_params() {
         radius: 2.0,
         donor: Some((10.5, 6.5)),
     }];
-    slot_b.object_id = format!("{}-B", slot_b.object_id);
     service.apply_skin_slot(slot_b).unwrap();
     let slot_b_canonical = service
         .document()

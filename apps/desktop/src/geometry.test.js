@@ -5,10 +5,17 @@ import assert from "node:assert/strict";
 import {
   baseToGrid,
   composePatches,
+  cropDragCandidate,
+  cropDragShouldCommit,
   cropWithAspect,
   clampOutputRegion,
+  cropHitTest,
+  cropInQuad,
   gridToBase,
   gridToSource,
+  moveCropRect,
+  pointInQuad,
+  resizeCropRect,
   outputSize,
   sourceToBase,
   sourceToGrid,
@@ -152,4 +159,115 @@ test("构图结果落成同一批补丁：角度在前、裁框在后，清框�
   });
   assert.deepEqual(reset[0], { kind: "framing", quarterTurns: 0, angleTenths: 0 });
   assert.deepEqual(reset[1], { kind: "crop", clear: true });
+});
+
+// FIX07-03 · 已确认裁框的直接移动与四角缩放。
+test("命中测试区分框内移动、四角缩放与框外新建", () => {
+  const crop = { x: 50, y: 40, width: 200, height: 120 };
+  assert.deepEqual(cropHitTest(crop, { x: 120, y: 90 }, 6), { mode: "move" });
+  assert.deepEqual(cropHitTest(crop, { x: 50, y: 40 }, 6), { mode: "resize", corner: "nw" });
+  assert.deepEqual(cropHitTest(crop, { x: 250, y: 160 }, 6), { mode: "resize", corner: "se" });
+  assert.deepEqual(cropHitTest(crop, { x: 250, y: 40 }, 6), { mode: "resize", corner: "ne" });
+  assert.deepEqual(cropHitTest(crop, { x: 50, y: 160 }, 6), { mode: "resize", corner: "sw" });
+  assert.equal(cropHitTest(crop, { x: 10, y: 10 }, 6), null);
+  assert.equal(cropHitTest(null, { x: 10, y: 10 }, 6), null);
+});
+
+test("移动只改位置：越界钳制并保持原尺寸，细转时不越出有效源四边形", () => {
+  const grid = { width: 400, height: 300 };
+  const crop = { x: 50, y: 40, width: 160, height: 100 };
+  assert.deepEqual(moveCropRect(crop, { x: 12, y: -7 }, grid, null), {
+    x: 62, y: 33, width: 160, height: 100,
+  });
+  assert.deepEqual(moveCropRect(crop, { x: 9999, y: 9999 }, grid, null), {
+    x: 240, y: 200, width: 160, height: 100,
+  });
+  const rotated = {
+    ...fine,
+    crop: { x: 2, y: 2, width: 2, height: 2 },
+  };
+  const quad = [[0, 0], [4, 0], [4, 4], [0, 4]]
+    .map(([x, y]) => baseToGrid(rotated, { x, y }))
+    .map((p) => [p.x, p.y]);
+  assert.equal(cropInQuad(rotated.crop, quad), true);
+  const moved = moveCropRect(rotated.crop, { x: 99, y: 99 }, rotated.grid, quad);
+  assert.ok(moved, "钳制到外接矩形外后仍应收回到有效框");
+  assert.equal(moved.width, 2);
+  assert.equal(moved.height, 2);
+  assert.equal(cropInQuad(moved, quad), true);
+  assert.ok(moved.x >= rotated.crop.x && moved.y >= rotated.crop.y);
+});
+
+test("四角缩放对角锚定、锁比按最终整数框成立，退化末态返回 null", () => {
+  const grid = { width: 400, height: 300 };
+  const crop = { x: 100, y: 80, width: 160, height: 100 };
+  assert.deepEqual(resizeCropRect(crop, "se", { x: 260, y: 180 }, grid, null, null, 8), {
+    x: 100, y: 80, width: 160, height: 100,
+  });
+  const grown = resizeCropRect(crop, "se", { x: 300, y: 230 }, grid, null, null, 8);
+  assert.deepEqual(grown, { x: 100, y: 80, width: 200, height: 150 });
+  // 非方形锁比：nw 角拖动，对角 se 不动，最终整数框守住 3:2。
+  const locked = resizeCropRect(crop, "nw", { x: 40, y: 40 }, grid, null, 3 / 2, 8);
+  assert.deepEqual(locked, { x: 50, y: 40, width: 210, height: 140 });
+  assert.equal(locked.x + locked.width, crop.x + crop.width);
+  assert.equal(locked.y + locked.height, crop.y + crop.height);
+  assert.ok(Math.abs(locked.width / locked.height - 3 / 2) <= 0.01);
+  assert.equal(resizeCropRect(crop, "nw", { x: 259, y: 179 }, grid, null, null, 8), null);
+  assert.equal(resizeCropRect(crop, "se", { x: 100, y: 200 }, grid, null, null, 8), null);
+});
+
+test("细转下落在 G 外接矩形内但源四边形外的缩放不确认", () => {
+  const rotated = {
+    ...fine,
+    crop: { x: 2, y: 2, width: 2, height: 2 },
+  };
+  const quad = [[0, 0], [4, 0], [4, 4], [0, 4]]
+    .map(([x, y]) => baseToGrid(rotated, { x, y }))
+    .map((p) => [p.x, p.y]);
+  const outside = resizeCropRect(rotated.crop, "nw", { x: 0, y: 0 }, rotated.grid, quad, null, 1);
+  if (outside) assert.equal(cropInQuad(outside, quad), true, "若确认就必须落在有效采样区内");
+  assert.equal(pointInQuad({ x: 0, y: 0 }, quad), false);
+  assert.equal(cropInQuad({ x: 0, y: 0, width: 2, height: 2 }, quad), false);
+});
+
+test("裁框手势接缝：合法中间草稿→退化末态→松手不确认；上下文先失效同样整手作废", () => {
+  const base = {
+    kind: "crop",
+    mode: "new",
+    start: { x: 20, y: 20 },
+    grid: { width: 400, height: 300 },
+    quad: null,
+    ratio: null,
+    context: 7,
+    lastRect: null,
+  };
+  const drag = { ...base };
+  drag.lastRect = cropDragCandidate(drag, { x: 200, y: 160 });
+  assert.ok(drag.lastRect, "中途合法草稿存在");
+  assert.equal(cropDragShouldCommit(drag, 7), true);
+  // 缩回起点：末态退化，候选为 null；松手不得用之前那版合法草稿确认。
+  drag.lastRect = cropDragCandidate(drag, { x: 21, y: 21 });
+  assert.equal(drag.lastRect, null);
+  assert.equal(cropDragShouldCommit(drag, 7), false);
+  // 末态仍合法，但手势中上下文已推进：旧回包不得确认。
+  drag.lastRect = cropDragCandidate(drag, { x: 200, y: 160 });
+  assert.equal(cropDragShouldCommit(drag, 8), false);
+  assert.equal(cropDragShouldCommit(drag, 7), true);
+  // 移动／缩放手势同样按末态裁决。
+  const move = {
+    ...base,
+    mode: "move",
+    startCrop: { x: 50, y: 40, width: 160, height: 100 },
+    start: { x: 120, y: 90 },
+  };
+  assert.ok(cropDragCandidate(move, { x: 200, y: 120 }));
+  const resize = {
+    ...base,
+    mode: "resize",
+    corner: "se",
+    startCrop: { x: 50, y: 40, width: 160, height: 100 },
+    start: { x: 210, y: 140 },
+  };
+  assert.ok(cropDragCandidate(resize, { x: 260, y: 180 }));
+  assert.equal(cropDragCandidate(resize, { x: 50, y: 180 }), null);
 });

@@ -10,6 +10,8 @@
 
 ## 已归档与替代记录
 
+- [FIX07 · 编辑质量挂账集中收口](archive/2026-12-10-close-editor-quality-gaps/HANDOFF.md)（已归档，2026-12-10）：Q-013 既有裁框交互、Q-016 帽沿误检、Q-017 人像 100% 手势与同票成片补验关闭；Q-004 蓝域饱和度 37 与保存失败后冷开通过，发布失败及原票恢复仍归 C24-03。四条具名判据及门禁全绿，[最终候选与证据](archive/2026-12-10-close-editor-quality-gaps/implementation/final-verification.md)。
+
 - [C32 · 三类任务统一准入与生命周期](archive/2026-12-10-coordinate-editor-task-lifecycles/HANDOFF.md)（已归档，2026-12-10）：交互、正式出片和分析共享有界准入与任务账本，补发布交界的本机只读核对；T01–T16 全部完成，门禁全绿。正式 `.app`（`83631f3`）两轮真机 28/28 + 18/18，三类准入、成片读回、发布核对与同身份等待链均有证据；C32-01 等待链按 T01 口径在同一进程／同一账本用真实 `admit_task` 受控取证。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md) 与 [export-workflow](../specs/export-workflow/spec.md)。不代签 C23/C24。
 
 - [FIX06 · C31 后编辑质量复验与定向修复](archive/2026-12-09-fix-editor-quality-after-tiled-rendering/HANDOFF.md)（已归档，2026-12-09）：窄修请求级预览定时器误隔离（Q-012 关闭）；真 RAW 画笔跨块独立读回零差（Q-005 关闭）、构图／曲线／混色真实手势补齐（Q-003 关闭）。RAW 曝光预算拒绝按规范记性能分流交 C23，出货发布失败 GUI 腿与既有裁框交互分别交 C24／Q-013；门禁全绿，增量规范并入四条主 specs。不代签 C23/C32/C24。

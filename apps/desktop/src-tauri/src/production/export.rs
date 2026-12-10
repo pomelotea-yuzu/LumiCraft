@@ -200,6 +200,9 @@ pub fn prod_export_begin(
         BatchStart::Busy => return Err(state.fail(ServiceError::Busy("batch"))),
     };
     let id = batch.id;
+    super::fix07_probe::record_ticket(&format!("accepted-{id}"), || {
+        state.service.export_identity_for_evidence(id)
+    });
     let wire = batch.wire();
     let service = Arc::clone(&state.service);
     let log_dir = state.log_dir.clone();

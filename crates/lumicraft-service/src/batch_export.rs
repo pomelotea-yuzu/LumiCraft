@@ -373,14 +373,15 @@ impl EditorService {
                 return Err(ServiceError::Stale("revision"));
             }
             let identity = state.variant.as_ref();
+            // 单图首次保存前前端只有空方案身份：空串等同"未提供"，由本处权威
+            // 状态补齐；只有显式给出且不匹配的身份才是真正的过期票。
             if req
                 .variant_id
                 .as_deref()
-                .is_some_and(|id| identity.is_none_or(|v| v.variant_id != id))
-                || req
-                    .base_revision_token
-                    .as_deref()
-                    .is_some_and(|token| identity.is_none_or(|v| v.revision_token != token))
+                .is_some_and(|id| !id.is_empty() && identity.is_none_or(|v| v.variant_id != id))
+                || req.base_revision_token.as_deref().is_some_and(|token| {
+                    !token.is_empty() && identity.is_none_or(|v| v.revision_token != token)
+                })
             {
                 return Err(ServiceError::Stale("variant"));
             }
@@ -647,14 +648,15 @@ impl EditorService {
                 return Err(ServiceError::Stale("revision"));
             }
             let identity = state.variant.as_ref();
+            // 单图首次保存前前端只有空方案身份：空串等同"未提供"，由本处权威
+            // 状态补齐；只有显式给出且不匹配的身份才是真正的过期票。
             if req
                 .variant_id
                 .as_deref()
-                .is_some_and(|id| identity.is_none_or(|v| v.variant_id != id))
-                || req
-                    .base_revision_token
-                    .as_deref()
-                    .is_some_and(|token| identity.is_none_or(|v| v.revision_token != token))
+                .is_some_and(|id| !id.is_empty() && identity.is_none_or(|v| v.variant_id != id))
+                || req.base_revision_token.as_deref().is_some_and(|token| {
+                    !token.is_empty() && identity.is_none_or(|v| v.revision_token != token)
+                })
             {
                 return Err(ServiceError::Stale("variant"));
             }
@@ -1166,6 +1168,41 @@ impl EditorService {
             }
         }
         self.export_finish(id)
+    }
+
+    /// 本机取证：在派工前从已经接纳的单张原票读取实际冻结规格与成像身份。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn export_identity_for_evidence(&self, id: u64) -> Option<serde_json::Value> {
+        let guard = self.batch.lock().ok()?;
+        let active = guard.as_ref().filter(|batch| batch.id == id)?;
+        let [ticket] = &active.tickets[..] else {
+            return None;
+        };
+        if ticket.prepare_failure.is_some() {
+            return None;
+        }
+        let plan = crate::person::compile_plan_with_deps(
+            &ticket.snapshot,
+            ticket.size.render_target(),
+            &ticket.inputs,
+            ticket.local_lut.as_ref(),
+            ticket.person.as_ref(),
+            ticket.skin.as_ref().map(|attachment| &attachment.binding),
+        )
+        .ok()?;
+        (plan.plan_id == ticket.plan_id).then(|| {
+            serde_json::json!({
+                "batchId": id,
+                "photoId": ticket.photo_id,
+                "variantId": ticket.variant_id,
+                "revision": ticket.snapshot.revision,
+                "revisionToken": ticket.revision_token,
+                "imagingId": plan.imaging_id,
+                "format": ticket.format.as_str(),
+                "size": ticket.size.as_str(),
+            })
+        })
     }
 
     /// 查询当前或最近一批，切图／换组不影响。

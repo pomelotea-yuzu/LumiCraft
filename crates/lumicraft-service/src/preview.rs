@@ -86,6 +86,24 @@ pub struct PreviewTask {
     pub analysis_binding: Option<lumicraft_core::AnalysisBinding>,
 }
 
+impl PreviewTask {
+    /// 本机取证：仅从票内已解析附件重建计划身份，不执行或重新取帧。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn imaging_identity_for_evidence(&self) -> Option<String> {
+        let plan = lumicraft_core::RenderPlan::compile_with_skin(
+            &self.snapshot,
+            self.target,
+            &self.inputs,
+            self.person.as_ref().map(|attachment| &attachment.binding),
+            self.local_lut.as_ref(),
+            self.skin.as_ref().map(|attachment| &attachment.binding),
+        )
+        .ok()?;
+        (plan.plan_id == self.plan_id).then_some(plan.imaging_id)
+    }
+}
+
 impl PartialEq for PreviewTask {
     fn eq(&self, other: &Self) -> bool {
         self.token == other.token

@@ -317,6 +317,23 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
     {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
     };
+    if observation == Observation::After && req.mode == "full100" {
+        super::fix07_probe::record_ticket(&format!("ticket-{}", req.seq), || {
+            let variant = state.service.variant_info();
+            let confirmed = state.service.revision() == Some(task.snapshot.revision)
+                && state.service.render_generation() == Some(task.identity.edit_generation)
+                && state.service.draft_document().is_none();
+            Some(json!({
+                "requestSeq": task.seq,
+                "sourceId": task.identity.source_id,
+                "revision": task.snapshot.revision,
+                "variantId": variant.as_ref().map(|entry| &entry.variant_id),
+                "revisionToken": variant.as_ref().map(|entry| &entry.revision_token),
+                "nonDraft": confirmed,
+                "imagingId": task.imaging_identity_for_evidence()?,
+            }))
+        });
+    }
     let started = Instant::now();
     let outcome = state.service.execute_preview(&task);
     // 无论成功失败都要把票交还状态机，否则一次失败会让后续请求永远排在待处理槽里。

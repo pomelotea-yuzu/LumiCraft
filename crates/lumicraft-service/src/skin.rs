@@ -24,9 +24,9 @@ use crate::analysis::AnalysisTicket as SlotTicket;
 use crate::budget::BudgetLease;
 
 use lumicraft_core::{
-    ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageMap, CoverageRect, RenderPlan, RenderTarget,
-    SKIN_COVERAGE_RESULT_TYPE, SKIN_RESULT_VERSION, SkinBinding, SkinMask, SkinMaskRef, SkinParams,
-    SkinSlot, SkinSpot, SkinStroke,
+    ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageMap, CoverageRect, EditDocument, RenderPlan,
+    RenderTarget, SKIN_COVERAGE_RESULT_TYPE, SKIN_RESULT_VERSION, SkinBinding, SkinMask,
+    SkinMaskRef, SkinParams, SkinSlot, SkinSpot, SkinStroke,
 };
 
 use crate::budget::BudgetKind;
@@ -172,7 +172,9 @@ impl VisionSkinProvider {
         {
             revision = 0;
         }
-        format!("vision.face.rev{revision}")
+        // FIX07：只给新生成的候选换基础供应者版本段；人物绑定／内容依赖与
+        // 已确认槽的原版本解释均不变，旧 ready 不供新版命中。
+        format!("vision.face.rev{revision}|edgescreen.1")
     }
 
     pub(crate) fn available() -> bool {
@@ -337,6 +339,93 @@ const fn chroma_floor(seed: Color) -> f64 {
 #[allow(clippy::cast_precision_loss, reason = "8-bit 通道换算到 f64 精确")]
 fn has_skin_chroma(color: Color, floor: f64) -> bool {
     color.r - color.b >= floor
+}
+
+/// 暖色非皮肤（帽沿、编织纹理）筛除的局部边缘判据。
+///
+/// 只看既有光照归一代理上的连续边缘强度与方向集中度，再与唯一人脸框的
+/// 相对位置核对；不以色度或连通域大小单独收紧。阈值来自 FIX07 T01 在两张
+/// 授权样片上、看修后结果之前登记的基线统计。
+const EDGE_SCREEN_MAGNITUDE: f64 = 0.13;
+const EDGE_SCREEN_CONCENTRATION: f64 = 0.35;
+
+#[derive(Debug, Default, Clone)]
+struct EdgeComponentStat {
+    count: u32,
+    cx: f64,
+    cy: f64,
+    magnitude: f64,
+    cos_sum: f64,
+    sin_sum: f64,
+    angles: u32,
+}
+
+/// 按连通域汇总局部边缘特征，返回每个域是否应整片退出新候选。
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "代理尺寸有界，统计量仅在候选阶段使用"
+)]
+fn screen_by_local_edges(
+    proxy: &ProxyImage,
+    w: u32,
+    h: u32,
+    samples: &[f32],
+    component: &[u32],
+    face: &FaceRect,
+) -> Vec<bool> {
+    let mut stats = vec![EdgeComponentStat::default(); 1];
+    for (at, value) in samples.iter().enumerate() {
+        if *value <= 0.2 {
+            continue;
+        }
+        let id = component[at] as usize;
+        if id == 0 {
+            continue;
+        }
+        if stats.len() <= id {
+            stats.resize(id + 1, EdgeComponentStat::default());
+        }
+        let x = (at % w as usize) as u32;
+        let y = (at / w as usize) as u32;
+        let stat = &mut stats[id];
+        stat.count += 1;
+        stat.cx += f64::from(x);
+        stat.cy += f64::from(y);
+        if x == 0 || y == 0 || x + 1 >= w || y + 1 >= h {
+            continue;
+        }
+        let lum = |xx: u32, yy: u32| color_at(proxy, xx, yy).y;
+        let gx = lum(x + 1, y) - lum(x - 1, y);
+        let gy = lum(x, y + 1) - lum(x, y - 1);
+        stat.magnitude += gx.hypot(gy);
+        if gx.hypot(gy) > 0.005 {
+            let angle = gy.atan2(gx) * 2.0;
+            stat.cos_sum += angle.cos();
+            stat.sin_sum += angle.sin();
+            stat.angles += 1;
+        }
+    }
+    let left = f64::from(face.x) * f64::from(w);
+    let right = f64::from(face.x + face.width) * f64::from(w);
+    let bottom = (1.0 - f64::from(face.y)) * f64::from(h);
+    stats
+        .iter()
+        .map(|stat| {
+            if stat.count == 0 || stat.angles == 0 {
+                return false;
+            }
+            let cx = stat.cx / f64::from(stat.count);
+            let cy = stat.cy / f64::from(stat.count);
+            let mean_magnitude = stat.magnitude / f64::from(stat.count);
+            let concentration = stat.cos_sum.hypot(stat.sin_sum) / f64::from(stat.angles);
+            // 人脸框内（脸颊/鼻梁）与脸以下的肢体不走这条窄规则。
+            let outside_face = cx < left || cx > right;
+            outside_face
+                && cy < bottom
+                && mean_magnitude >= EDGE_SCREEN_MAGNITUDE
+                && concentration <= EDGE_SCREEN_CONCENTRATION
+        })
+        .collect()
 }
 
 /// 从唯一人脸与确认人物覆盖导出有界皮肤候选。
@@ -620,9 +709,16 @@ fn derive_skin(
         sizes.push(size);
     }
     let largest = sizes.iter().copied().max().unwrap_or(0);
+    // FIX07-01：只筛新生成的候选，且只筛整片暖色非皮肤域；已确认皮肤对象、
+    // 旧出片快照与档库解释都不经过这里。
+    let screened = screen_by_local_edges(proxy, w, h, &samples, &component, &face.rect);
     for (index, value) in samples.iter_mut().enumerate() {
         let id = component[index] as usize;
-        if id == 0 || sizes[id - 1] < largest / 64 || sizes[id - 1] < 64 {
+        if id == 0
+            || sizes[id - 1] < largest / 64
+            || sizes[id - 1] < 64
+            || screened.get(id).copied().unwrap_or(false)
+        {
             *value = 0.0;
         }
     }
@@ -746,6 +842,56 @@ mod tests {
     }
 
     #[test]
+    fn local_edge_screen_drops_only_warm_texture_outside_the_face() {
+        const W: u32 = 24;
+        const H: u32 = 24;
+        let mut rgba = vec![128u8; (W * H * 4) as usize];
+        for y in 2..8 {
+            for x in 2..8 {
+                let at = ((y * W + x) * 4) as usize;
+                let value = if (x + y) % 2 == 0 { 240 } else { 24 };
+                rgba[at] = value;
+                rgba[at + 1] = value;
+                rgba[at + 2] = value;
+            }
+        }
+        let proxy = crate::person::ProxyImage {
+            width: W,
+            height: H,
+            rgba,
+        };
+        let mut samples = vec![0.0f32; (W * H) as usize];
+        let mut component = vec![0u32; (W * H) as usize];
+        for y in 2..8 {
+            for x in 2..8 {
+                let at = (y * W + x) as usize;
+                samples[at] = 0.8;
+                component[at] = 1;
+            }
+        }
+        for y in 8..16 {
+            for x in 12..20 {
+                let at = (y * W + x) as usize;
+                samples[at] = 0.8;
+                component[at] = 2;
+            }
+        }
+        // 人脸框覆盖右下的平滑皮肤区；左上编织纹理在框外且在框底之上。
+        let face = FaceRect {
+            x: 0.45,
+            y: 0.333,
+            width: 0.4,
+            height: 0.333,
+            confidence: 1.0,
+            roll: 0.0,
+        };
+        let screened = screen_by_local_edges(&proxy, W, H, &samples, &component, &face);
+        assert_eq!(screened.len(), 3);
+        assert!(screened[1], "框外高梯度低方向一致性的暖色纹理必须整片退出");
+        assert!(!screened[2], "人脸框内的皮肤不得被这条窄规则命中");
+    }
+
+    #[test]
     fn landmarks_map_to_proxy_top_left_origin() {
         let face = FaceRect {
             x: 0.5,
@@ -805,6 +951,7 @@ pub struct SkinDetectionWire {
 pub struct SkinConfirmWire {
     pub object_id: String,
     pub revision: u64,
+    pub document: EditDocument,
 }
 
 impl EditorService {
@@ -1017,6 +1164,10 @@ impl EditorService {
             .and_then(|n| n.checked_mul(4))
             .ok_or(ServiceError::Budget("skin_proxy_overflow"))?;
         let proxy_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, proxy_bytes)?);
+        // FIX07 D2：局部边缘后处理的连通域统计与筛选表按代理尺寸列上界
+        // （≤ 1 字节/代理像素），在供应者分配前预付，且与候选同寿。
+        let post_bytes = (proxy_bytes / 4).max(64);
+        let post_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, post_bytes)?);
         let raw = match self.skin_provider() {
             Some(provider) => provider.analyze(&proxy, person.binding.coverage())?,
             None => VisionSkinProvider.analyze(&proxy, person.binding.coverage())?,
@@ -1040,7 +1191,7 @@ impl EditorService {
                 exclusion: raw.exclusion,
                 fraction: raw.fraction,
             },
-            vec![proxy_lease, result_lease],
+            vec![proxy_lease, post_lease, result_lease],
         ))
     }
 
@@ -1209,7 +1360,7 @@ impl EditorService {
         {
             let mut state = lock(&self.state)?;
             let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
-            ledger.publish_exact(document, saved.revision, revision)?;
+            ledger.publish_exact(document.clone(), saved.revision, revision)?;
             state.revision = saved.revision;
             if let Some(variant) = state.variant.as_mut() {
                 variant.variant_id.clone_from(&variant_id);
@@ -1224,6 +1375,7 @@ impl EditorService {
         Ok(SkinConfirmWire {
             object_id,
             revision: saved.revision,
+            document,
         })
     }
 }
@@ -1295,18 +1447,6 @@ pub(crate) fn resolve_skin_attachment(
     if mask.reference().person_content_id != person.binding.reference().content_id {
         return Err(ServiceError::Fault("skin.person_content"));
     }
-    for spot in &slot.spots {
-        spot.validate(person.binding.reference().source_size)
-            .map_err(|_| ServiceError::Fault("skin.spot_invalid"))?;
-        let (dx, dy) = spot
-            .donor
-            .ok_or(ServiceError::Fault("skin.donor_missing"))?;
-        if skin_weight_at_pixel_for(&mask, spot.x as u32, spot.y as u32) <= 0.0
-            || skin_weight_at_pixel_for(&mask, dx as u32, dy as u32) <= 0.0
-        {
-            return Err(ServiceError::Fault("skin.spot_outside_skin"));
-        }
-    }
     // 编辑后的笔迹只用于派生执行视图，不改档库中的确认对象本体。
     let baked = lumicraft_core::bake_strokes(mask.coverage(), mask.exclusion(), &slot.strokes);
     let coverage = CoverageMap::new(
@@ -1325,26 +1465,22 @@ pub(crate) fn resolve_skin_attachment(
         slot.strokes.clone(),
         slot.spots.clone(),
     );
+    for spot in &slot.spots {
+        spot.validate(person.binding.reference().source_size)
+            .map_err(|_| ServiceError::Fault("skin.spot_invalid"))?;
+        let (dx, dy) = spot
+            .donor
+            .ok_or(ServiceError::Fault("skin.donor_missing"))?;
+        // 与执行器共用 S 像素中心采样（含确认修边与保护）。不能把 S 坐标
+        // 直接当成代理栅格索引，否则缩放代理上的有效点会采到别处。
+        if lumicraft_core::skin::weight_at_pixel(&binding, spot.x as u32, spot.y as u32) <= 0.0
+            || lumicraft_core::skin::weight_at_pixel(&binding, dx as u32, dy as u32) <= 0.0
+        {
+            return Err(ServiceError::Fault("skin.spot_outside_skin"));
+        }
+    }
     let lease = Arc::new(archive.skin_binding_lease(&stored, &service.budget)?);
     Ok(Some(crate::archive::SkinAttachment { binding, lease }))
-}
-
-fn skin_weight_at_pixel_for(mask: &lumicraft_core::SkinMask, x: u32, y: u32) -> f32 {
-    let rect = mask.coverage().rect();
-    if x < rect.x0 || y < rect.y0 || x >= rect.x1 || y >= rect.y1 {
-        return 0.0;
-    }
-    let w = mask.coverage().width();
-    let h = mask.coverage().height();
-    let gx =
-        ((u64::from(x + 1)) - u64::from(rect.x0) * u64::from(w) / u64::from(rect.width())) as usize;
-    let gy = ((u64::from(y + 1)) - u64::from(rect.y0) * u64::from(h) / u64::from(rect.height()))
-        as usize;
-    let at = gy.min(h as usize - 1) * w as usize + gx.min(w as usize - 1);
-    if mask.exclusion().get(at).copied().unwrap_or(1) != 0 {
-        return 0.0;
-    }
-    mask.coverage().samples().get(at).copied().unwrap_or(0.0)
 }
 
 impl EditorService {
@@ -1353,6 +1489,12 @@ impl EditorService {
     /// # Errors
     /// 令牌过期、槽内容非法或档库冻结。
     pub fn apply_skin_slot(&self, slot: SkinSlot) -> Result<crate::CommitOutcome, ServiceError> {
+        // 禁止让无法成像的点先进入已确认文档和自动保存队列。
+        if !slot.spots.is_empty() {
+            let snapshot = self.committed().ok_or(ServiceError::NotCommitted)?;
+            let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+            resolve_skin_attachment(self, &snapshot, Some(&slot), person.as_ref())?;
+        }
         let token = self.begin_gesture()?;
         self.draft_apply(token, &[crate::EditPatch::Skin(Some(slot))])?;
         self.draft_commit(token)

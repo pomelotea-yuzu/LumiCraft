@@ -22,6 +22,7 @@ pub(crate) mod c32_trace;
 pub(crate) mod compare;
 pub(crate) mod edit;
 pub(crate) mod export;
+pub(crate) mod fix07_probe;
 pub(crate) mod lut;
 pub(crate) mod person;
 pub(crate) mod presets;

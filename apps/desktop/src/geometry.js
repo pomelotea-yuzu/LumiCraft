@@ -179,6 +179,157 @@ export function cropWithAspect(a, b, grid, ratio, minSize = 2) {
   return { x: x0, y: y0, width, height };
 }
 
+/** 与服务 `FrameGeometry::contains` 同一数量级的四边形边界容差。 */
+const QUAD_EPS = 1e-9;
+
+const clampInt = (value, low, high) => Math.max(low, Math.min(Math.round(value), high));
+
+/** G 上的点是否落在有效源四边形内（含边界），与 Rust 的叉积同号判定一致。 */
+export function pointInQuad(point, quad, eps = QUAD_EPS) {
+  if (!Array.isArray(quad) || quad.length !== 4) return false;
+  let positive = false;
+  let negative = false;
+  for (let index = 0; index < 4; index += 1) {
+    const a = quad[index];
+    const b = quad[(index + 1) % 4];
+    const cross = (b[0] - a[0]) * (point.y - a[1]) - (b[1] - a[1]) * (point.x - a[0]);
+    if (cross > eps) positive = true;
+    else if (cross < -eps) negative = true;
+  }
+  return !(positive && negative);
+}
+
+/** 整数半开裁框的四角是否都在有效源四边形内（细转时不能只看 G 外接矩形）。 */
+export function cropInQuad(crop, quad) {
+  if (!crop || !quad) return true;
+  for (const point of [
+    { x: crop.x, y: crop.y },
+    { x: crop.x + crop.width, y: crop.y },
+    { x: crop.x + crop.width, y: crop.y + crop.height },
+    { x: crop.x, y: crop.y + crop.height },
+  ]) {
+    if (!pointInQuad(point, quad)) return false;
+  }
+  return true;
+}
+
+/**
+ * 已有裁框的命中测试：四角优先缩放，框内移动，框外仍走新建。
+ * `tolerance` 是 G 坐标里的半边长（由设备像素除以映射比例得到）。
+ */
+export function cropHitTest(crop, point, tolerance = 0) {
+  if (!crop || !Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return null;
+  const corners = [
+    ["nw", crop.x, crop.y],
+    ["ne", crop.x + crop.width, crop.y],
+    ["sw", crop.x, crop.y + crop.height],
+    ["se", crop.x + crop.width, crop.y + crop.height],
+  ];
+  for (const [corner, x, y] of corners) {
+    if (Math.abs(point.x - x) <= tolerance && Math.abs(point.y - y) <= tolerance) {
+      return { mode: "resize", corner };
+    }
+  }
+  if (
+    point.x >= crop.x && point.x <= crop.x + crop.width &&
+    point.y >= crop.y && point.y <= crop.y + crop.height
+  ) {
+    return { mode: "move" };
+  }
+  return null;
+}
+
+/** 把候选位置沿原框方向逐格收回，直到四角都进有效源四边形；守不住则返回 null。 */
+function pullInsideQuad(build, original, quad, limit = 64) {
+  for (let step = 0; step <= limit; step += 1) {
+    const t = step / limit;
+    const rect = build(t);
+    if (rect && cropInQuad(rect, quad)) return rect;
+  }
+  return null;
+}
+
+/** 移动已有裁框：只改位置、不改尺寸；越界按实际显示的钳制框确认。 */
+export function moveCropRect(crop, delta, grid, quad) {
+  if (!crop || !grid || !Number.isFinite(delta?.x) || !Number.isFinite(delta?.y)) return null;
+  const gx = clampInt(crop.x + delta.x, 0, Math.max(0, grid.width - crop.width));
+  const gy = clampInt(crop.y + delta.y, 0, Math.max(0, grid.height - crop.height));
+  if (cropInQuad({ ...crop, x: gx, y: gy }, quad)) {
+    return { x: gx, y: gy, width: crop.width, height: crop.height };
+  }
+  // 细转时外接矩形内仍可能越出有效源四边形：沿原位置方向收回。
+  return pullInsideQuad(
+    (t) => ({
+      x: clampInt(crop.x + (gx - crop.x) * t, 0, Math.max(0, grid.width - crop.width)),
+      y: clampInt(crop.y + (gy - crop.y) * t, 0, Math.max(0, grid.height - crop.height)),
+      width: crop.width,
+      height: crop.height,
+    }),
+    crop,
+    quad,
+  );
+}
+
+/** 缩放已有裁框：对角锚定，锁比时按最终整数框收紧，末态退化返回 null。 */
+export function resizeCropRect(crop, corner, target, grid, quad, ratio = null, minSize = 8) {
+  if (!crop || !corner || !grid || !Number.isFinite(target?.x) || !Number.isFinite(target?.y)) {
+    return null;
+  }
+  const west = corner.endsWith("w");
+  const north = corner.startsWith("n");
+  const anchorX = west ? crop.x + crop.width : crop.x;
+  const anchorY = north ? crop.y + crop.height : crop.y;
+  const build = (scale = 1) => {
+    let x0 = west ? anchorX - (anchorX - target.x) * scale : anchorX + (target.x - anchorX) * scale;
+    let y0 = north ? anchorY - (anchorY - target.y) * scale : anchorY + (target.y - anchorY) * scale;
+    x0 = clampInt(x0, 0, grid.width);
+    y0 = clampInt(y0, 0, grid.height);
+    let width = west ? anchorX - x0 : x0 - anchorX;
+    let height = north ? anchorY - y0 : y0 - anchorY;
+    if (ratio && Number.isFinite(ratio) && ratio > 0) {
+      if (width / Math.max(height, 1) > ratio) width = Math.round(height * ratio);
+      else height = Math.round(width / ratio);
+      if (west) x0 = anchorX - width;
+      else x0 = anchorX;
+      if (north) y0 = anchorY - height;
+      else y0 = anchorY;
+    }
+    if (width < minSize || height < minSize) return null;
+    const x = Math.min(x0, anchorX);
+    const y = Math.min(y0, anchorY);
+    if (x < 0 || y < 0 || x + width > grid.width || y + height > grid.height) return null;
+    return { x, y, width, height };
+  };
+  const direct = build();
+  if (direct && cropInQuad(direct, quad)) return direct;
+  // 有效源四边形外不确认：保留对角，逐步收回移动角到合法框（锁比同时缩两轴）。
+  for (let step = 1; step <= 32; step += 1) {
+    const rect = build(1 - step / 32);
+    if (rect && cropInQuad(rect, quad)) return rect;
+  }
+  return null;
+}
+
+/**
+ * 一次裁框手势的当前候选：按下时定死的意图 + 本次指针位置 → 完整整数框。
+ * 末态退化返回 `null`，调用方必须整手作废，不能沿用中途合法草稿。
+ */
+export function cropDragCandidate(drag, point) {
+  if (!drag || !Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return null;
+  if (drag.mode === "move") {
+    return moveCropRect(drag.startCrop, { x: point.x - drag.start.x, y: point.y - drag.start.y }, drag.grid, drag.quad);
+  }
+  if (drag.mode === "resize") {
+    return resizeCropRect(drag.startCrop, drag.corner, point, drag.grid, drag.quad, drag.ratio, 8);
+  }
+  return cropWithAspect(drag.start, point, drag.grid, drag.ratio, 8);
+}
+
+/** 松手是否允许确认：只认最后一次有效候选，且手势期间编辑上下文未先失效。 */
+export function cropDragShouldCommit(drag, editContext) {
+  return Boolean(drag?.lastRect) && drag.context === editContext;
+}
+
 /**
  * 构图操作的结果 → 一批补丁：构图画角在前、裁框在后（`null` 写作 clear）。
  *

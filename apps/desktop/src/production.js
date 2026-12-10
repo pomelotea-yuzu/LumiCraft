@@ -74,7 +74,9 @@ import { createSkinController } from "./skin_controller.js";
 import {
   clampOutputRegion,
   composePatches,
-  cropWithAspect,
+  cropDragCandidate,
+  cropDragShouldCommit,
+  cropHitTest,
   outputSize,
   sourceToVisible as geometrySourceToVisible,
   visibleGrid,
@@ -303,7 +305,15 @@ const state = {
   c10Confirm: null,
   syncJobId: null,
   syncPoll: null,
+  // FIX07 D4：默认关闭的本机帧取证配置；只有环境门打开时才非 null。
+  fix07Probe: null,
 };
+
+// 冻结在预览发令处、按帧 key 关联；成功绘制并取证后立刻删除，不留第二份像素。
+const fix07FrozenFrames = new Map();
+invoke("prod_fix07_probe_config")
+  .then((config) => { state.fix07Probe = config?.enabled ? config : null; })
+  .catch(() => {});
 
 // FIX04 D1：这两个只读投影是控制器访问页面上下文的唯一入口，不传可写 state。
 const readEditorContext = () => ({
@@ -318,8 +328,19 @@ const readEditorContext = () => ({
   workspaceState: state.workspaceState,
   sessionToken: state.sessionToken,
   skinSlot: current()?.skin ?? null,
-  sourceSize: state.mapping?.source ?? null,
+  sourceSize: state.size ?? null,
 });
+
+// FIX07：首存后服务侧才按档库回填方案 ID／修订令牌；开图与每次确认后都从
+// 权威状态刷新，避免出片票带着开图时的空身份被判 stale.variant。
+async function refreshVariantIdentity() {
+  try {
+    const identity = await invoke("prod_variant_identity");
+    if (identity?.variantId) state.variant = identity;
+  } catch {
+    // 无会话时保留既有身份，下一次确认会再取。
+  }
+}
 
 const exportController = createExportController({
   document,
@@ -345,6 +366,7 @@ const styleController = createStyleController({
   applyRevision: (out) => {
     state.revision = out.revision;
     state.editGeneration = out.renderGeneration;
+    void refreshVariantIdentity();
   },
   refreshStatus: () => refreshStatus(),
   refreshPanel: () => refreshPanel(),
@@ -360,6 +382,7 @@ const lutPanel = createLutPanel({
   applyRevision: (out) => {
     state.revision = out.revision;
     state.editGeneration = out.renderGeneration;
+    void refreshVariantIdentity();
   },
   requestPreview: () => requestPreview(),
   refreshStatus: () => refreshStatus(),
@@ -372,13 +395,21 @@ const skinController = createSkinController({
   status: (text) => status(text),
   clearError: () => clearError(),
   fail: (message) => fail(message),
-  applyRevision: (out) => {
+  applyRevision: (out, activation) => {
+    if (state.activationId !== activation || out.revision < state.revision) return false;
+    // 精修确认与槽编辑都回传同一修订的权威文档。仅回填修订号会让
+    // 下一次 setVisible/syncFromDocument 用旧文档把已确认的槽清空。
     state.revision = out.revision;
-    state.editGeneration = out.revision;
+    state.editGeneration = out.renderGeneration;
+    state.doc = out.document;
+    state.draft = null;
+    void refreshVariantIdentity();
+    syncControlsFrom(state.doc);
+    return true;
   },
   requestPreview: () => requestPreview(),
   refreshStatus: () => refreshStatus(),
-  refreshPanel: () => refreshPanel(),
+  drawOverlay: () => scheduleOverlay(),
 });
 
 function fail(message) {
@@ -675,7 +706,7 @@ function syncLocalPanel(doc) {
   radialControlsEl.hidden = kind !== "radial";
   brushControlsEl.hidden = state.localTool !== "brush" && kind !== "brush";
   personControlsEl.hidden = state.localTool !== "person";
-  skinController.setVisible(state.localTool === "skin");
+  skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
   for (const btn of document.querySelectorAll("[data-local-tool]")) {
     btn.dataset.active = btn.dataset.localTool === state.localTool ? "1" : "0";
   }
@@ -788,6 +819,7 @@ async function applyPerson() {
         activation: state.activationId,
       },
     });
+    await refreshVariantIdentity();
     const doc = await invoke("prod_document");
     state.doc = doc;
     state.draft = null;
@@ -1087,6 +1119,55 @@ function resizeSurfaces() {
   return { width: w, height: h, dprMilli: Math.round(dpr * 1000) };
 }
 
+// FIX07 D4：在发令处冻结身份，不在收帧后读当前状态补签。
+function fix07Freeze(key, req, plan) {
+  if (!state.fix07Probe) return;
+  const parts = String(state.fix07Probe.roi || "").split(",").map(Number);
+  if (parts.length !== 4 || !parts.every(Number.isFinite)) return;
+  const roi = {
+    x: Math.trunc(parts[0]), y: Math.trunc(parts[1]),
+    width: Math.trunc(parts[2]), height: Math.trunc(parts[3]),
+  };
+  if (roi.x < req.x || roi.y < req.y
+    || roi.x + roi.width > req.x + req.width
+    || roi.y + roi.height > req.y + req.height) return;
+  fix07FrozenFrames.set(key, {
+    frameKey: key,
+    requestSeq: req.seq,
+    sourceId: state.sourceId,
+    photoId: state.currentPhotoId,
+    activationId: state.activationId,
+    variantId: state.variant?.variantId ?? null,
+    revisionToken: state.variant?.revisionToken ?? null,
+    revision: state.revision,
+    imagingId: state.imagingId,
+    nonDraft: !state.draft,
+    compositionId: req.compositionId,
+    planMode: req.mode,
+    observe: req.observe,
+    outputRegion: { x: req.x, y: req.y, width: req.width, height: req.height },
+    roi,
+  });
+}
+
+// 只在 `putImageData` 完成之后取这一帧的受限 RGBA8，取完立即释放冻结记录。
+async function fix07Capture(key, meta, imageData) {
+  const frozen = fix07FrozenFrames.get(key);
+  if (!frozen) return;
+  fix07FrozenFrames.delete(key);
+  const { x, y, width, height } = frozen.roi;
+  const localX = x - frozen.outputRegion.x;
+  const localY = y - frozen.outputRegion.y;
+  const rgba = [];
+  for (let row = 0; row < height; row += 1) {
+    const from = ((localY + row) * imageData.width + localX) * 4;
+    for (let at = from; at < from + width * 4; at += 1) rgba.push(imageData.data[at]);
+  }
+  await invoke("prod_fix07_capture_frame", {
+    req: { ...frozen, frameSeq: meta.seq, colorSpace: meta.colorSpace, roi: frozen.roi, rgba },
+  }).catch(() => {});
+}
+
 // 二进制帧：4B LE 元数据长度 + JSON + 紧凑 RGBA8。逐项验长度与口径。
 function decodeFrame(buf) {
   const view = new DataView(buf);
@@ -1312,6 +1393,7 @@ async function requestPreview() {
       // 外层截止不终止原始 invoke；晚来的响应仍按原 key ACK，但不进入绘制。
       const key = `preview:${req.seq}`;
       deadline.trackFrame(key);
+      fix07Freeze(key, req, plan);
       const buf = await withFrameAck(
         invoke("prod_preview", { req }),
         (ackKey) => invoke("prod_frame_ack", { key: ackKey }),
@@ -1343,6 +1425,7 @@ async function requestPreview() {
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
+      await fix07Capture(key, meta, imageData);
       state.frame = { width: meta.width, height: meta.height };
       state.composition = plan.composition;
       state.compositionMode = plan.mode;
@@ -1488,6 +1571,7 @@ async function commitGesture() {
   });
   state.revision = out.revision;
   state.imagingId = out.imagingId;
+  await refreshVariantIdentity();
   state.doc = out.document ?? state.doc;
   state.draft = null;
   state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
@@ -1593,6 +1677,16 @@ function drawOverlay() {
     octx.strokeStyle = "#f2c14e";
     octx.lineWidth = 2;
     octx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+    // FIX07-03：四角手柄只画在覆盖层，指示可直接缩放；不进照片帧或成片。
+    octx.fillStyle = "#f2c14e";
+    for (const corner of [
+      { x: a.x, y: a.y },
+      { x: b.x, y: a.y },
+      { x: b.x, y: b.y },
+      { x: a.x, y: b.y },
+    ]) {
+      octx.fillRect(corner.x - 4, corner.y - 4, 8, 8);
+    }
     octx.fillStyle = "rgba(0,0,0,0.35)";
     octx.fillRect(0, 0, overlay.width, a.y);
     octx.fillRect(0, b.y, overlay.width, overlay.height - b.y);
@@ -2024,10 +2118,38 @@ canvas.addEventListener("pointerdown", async (event) => {
     }
     if (state.tool === "crop") {
       canvas.setPointerCapture(event.pointerId);
-      // 裁框存在 G 上：工具视图里指针落点就是 G 坐标，不反投到源
+      // 裁框存在 G 上：工具视图里指针落点就是 G 坐标，不反投到源。
+      // FIX07-03：框内＝移动、四角＝缩放、框外＝新建，三种意图在按下时定死。
       const start = pointerPoint(event);
-      state.pendingPointer = { kind: "crop", start, end: start };
+      const grid = state.geometryReport?.cropView
+        ? { width: state.geometryReport.cropView.grid.width, height: state.geometryReport.cropView.grid.height }
+        : state.size;
+      const quad = state.geometryReport?.cropView?.quad ?? null;
+      const tolerance = 10 / Math.max(state.mapping?.scale || 1, 0.001);
+      const hit = doc.crop && state.composition
+        ? cropHitTest(doc.crop, start, tolerance)
+        : null;
+      state.pendingPointer = {
+        kind: "crop",
+        mode: hit?.mode ?? "new",
+        corner: hit?.corner ?? null,
+        startCrop: doc.crop ? { ...doc.crop } : null,
+        grid,
+        quad,
+        ratio: ratioOf(state.cropAspect),
+        context: state.editContext,
+        start,
+        end: start,
+        lastRect: null,
+        sent: false,
+      };
       await ensureGesture();
+    } else if (state.tool === "gradient" && state.localTool === "skin") {
+      // FIX07：肤质点位先于通用局部选区分支；否则这个分支永不可达，
+      // 100% 画布的落点/移点/半径手势都进不了 skinController。
+      if (skinController.onPointerDown(pointerSource(event), event)) {
+        canvas.setPointerCapture(event.pointerId);
+      }
     } else if (state.tool === "gradient") {
       canvas.setPointerCapture(event.pointerId);
       const point = pointerSource(event);
@@ -2045,10 +2167,6 @@ canvas.addEventListener("pointerdown", async (event) => {
       if (drag.mode === "brush") {
         drag.sent = true;
         await applyPatches([brushPatch(drag)]);
-      }
-    } else if (state.tool === "gradient" && state.localTool === "skin") {
-      if (skinController.onPointerDown(pointerSource(event), event)) {
-        canvas.setPointerCapture(event.pointerId);
       }
     } else if (state.tool === "repair") {
       canvas.setPointerCapture(event.pointerId);
@@ -2110,13 +2228,13 @@ canvas.addEventListener("pointermove", (event) => {
   const onError = (error) => fail(error?.message || String(error));
   if (drag.kind === "crop") {
     drag.end = point;
-    // 裁框存在 G 上：候选框按 G 的尺寸钳，不能按源尺寸
-    const grid = state.geometryReport?.cropView
-      ? { width: state.geometryReport.cropView.grid.width, height: state.geometryReport.cropView.grid.height }
-      : state.size;
-    const ratio = ratioOf(state.cropAspect);
-    const rect = cropWithAspect(drag.start, drag.end, grid, ratio, 8);
-    if (rect) void applyPatches([{ kind: "crop", ...rect }]).catch(onError);
+    // 松手时只认最后一次有效候选；中途合法、末态退化必须先记 null。
+    const rect = cropDragCandidate(drag, point);
+    drag.lastRect = rect;
+    if (rect) {
+      drag.sent = true;
+      void applyPatches([{ kind: "crop", ...rect }]).catch(onError);
+    }
   } else if (drag.mode === "repairMove") {
     void repairMove(event, drag).catch(onError);
   } else if (drag.mode) {
@@ -2128,7 +2246,14 @@ canvas.addEventListener("pointermove", (event) => {
 async function endPointerDrag() {
   const drag = state.pendingPointer;
   state.pendingPointer = null;
-  if (drag?.mode && !drag.sent) {
+  if (drag?.kind === "crop") {
+    // FIX07-03：松手末态无效，或手势期间上下文已先失效，整手作废；
+    // 不把中途合法草稿当作本次确认（审阅 E01），也不回显旧意图。
+    if (!cropDragShouldCommit(drag, state.editContext)) {
+      await cancelGesture();
+      return;
+    }
+  } else if (drag?.mode && !drag.sent) {
     // 拖成退化形状（太短的线／零半径椭圆）或一笔没画成：整笔作废，不留草稿
     await cancelGesture();
     return;
@@ -2457,6 +2582,7 @@ async function doUndo() {
     const out = await invoke("prod_undo", { activation: state.activationId, variantId: requestedVariant });
     state.revision = out.revision;
     state.imagingId = out.imagingId;
+    await refreshVariantIdentity();
     state.doc = out.document;
     syncControlsFrom(state.doc);
     setSave(out.save);
@@ -2475,6 +2601,7 @@ async function doRedo() {
     const out = await invoke("prod_redo", { activation: state.activationId, variantId: requestedVariant });
     state.revision = out.revision;
     state.imagingId = out.imagingId;
+    await refreshVariantIdentity();
     state.doc = out.document;
     syncControlsFrom(state.doc);
     setSave(out.save);
@@ -2795,8 +2922,9 @@ async function adoptOpenInfo(info, path) {
     state.activationId = info.activationId ?? 0;
     state.editContext = info.editContext ?? 0;
     state.sourceDir = info.sourceDir || null;
-    state.variant = info.variant ?? null;
-    state.size = { width: info.width, height: info.height };
+  state.variant = info.variant ?? null;
+  await refreshVariantIdentity();
+  state.size = { width: info.width, height: info.height };
     state.viewIntent = 0;
     state.publishedView = null;
     state.seq = 0;

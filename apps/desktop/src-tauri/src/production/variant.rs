@@ -67,3 +67,10 @@ pub fn prod_variant_switch(
         "revision": result.revision,
     }))
 }
+
+/// FIX07：导出等条件写入口需要从服务权威状态取当前方案身份。
+/// 单图首存后 `variant_info()` 会按档库唯一方案回填，前端开图时取到的空身份必须刷新。
+#[tauri::command]
+pub fn prod_variant_identity(state: State<'_, ProdState>) -> serde_json::Value {
+    serde_json::to_value(state.service.variant_info()).unwrap_or(serde_json::Value::Null)
+}
