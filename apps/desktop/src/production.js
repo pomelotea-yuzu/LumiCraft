@@ -3317,6 +3317,15 @@ function geometrySnapshot() {
     // UI04：右栏共享滚动容器的当前位置，供既有几何诊断核对进出专用栏的接续。
     panelScrollTop: panelEl.scrollTop,
     panelMode: styleController.mode,
+    panelTools: {
+      tool: state.tool,
+      home: !document.getElementById("panel-home").hidden,
+      adjust: !document.getElementById("panel-adjust").hidden,
+      style: !document.getElementById("panel-style").hidden,
+      crop: !cropControlsEl.hidden,
+      local: !localControlsEl.hidden,
+      repair: !repairControlsEl.hidden,
+    },
     // 画布矩形与当前映射：外部换算 100% 裁片／裁剪拖拽落点只能靠这组数，
     // 靠截图量边界会把裁剪手势丢到画面外（T25 实测）。
     canvas: {
