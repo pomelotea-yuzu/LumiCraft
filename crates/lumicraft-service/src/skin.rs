@@ -324,6 +324,21 @@ fn color_distance(a: Color, b: Color) -> f64 {
     (cr * cr + cb * cb + cy * cy * 0.6).sqrt()
 }
 
+/// 皮肤的红蓝色度差下限，按种子色度成比例。
+///
+/// 纯色距离会把浅色衣料（近中性、明暗与皮肤接近）当成皮肤；真实皮肤的红分量
+/// 相对蓝分量有稳定优势。用种子色度设下限，只排除「比面部皮肤更中性」的像素，
+/// 不排除阴影里的深肤色。
+#[must_use]
+const fn chroma_floor(seed: Color) -> f64 {
+    ((seed.r - seed.b) * 0.78).max(0.045)
+}
+
+#[allow(clippy::cast_precision_loss, reason = "8-bit 通道换算到 f64 精确")]
+fn has_skin_chroma(color: Color, floor: f64) -> bool {
+    color.r - color.b >= floor
+}
+
 /// 从唯一人脸与确认人物覆盖导出有界皮肤候选。
 #[allow(
     clippy::too_many_lines,
@@ -458,6 +473,7 @@ fn derive_skin(
             y: y / n,
         }
     };
+    let floor = chroma_floor(seed_color);
 
     // 3) 相似色 + 有限边缘扩展：只在人物内、非排除区传播，不跨发丝与衣物。
     let threshold = 0.20f64;
@@ -470,7 +486,8 @@ fn derive_skin(
             if exclusion[at] != 0 || person_weight(x, y) < 0.6 {
                 continue;
             }
-            if color_distance(color_at(proxy, x, y), seed_color) > 0.10 {
+            let color = color_at(proxy, x, y);
+            if color_distance(color, seed_color) > 0.10 || !has_skin_chroma(color, floor) {
                 continue;
             }
             let edge = color_distance(color_at(proxy, x - 1, y), color_at(proxy, x + 1, y)).max(
@@ -490,8 +507,16 @@ fn derive_skin(
     }
     while let Some((x, y)) = queue.pop_front() {
         let at = y as usize * w as usize + x as usize;
-        let distance = color_distance(color_at(proxy, x, y), seed_color);
-        let weight = ((1.0 - distance / threshold).clamp(0.0, 1.0) as f32) * person_weight(x, y);
+        let color = color_at(proxy, x, y);
+        let distance = color_distance(color, seed_color);
+        let chroma = if has_skin_chroma(color, floor) {
+            1.0
+        } else {
+            0.0
+        };
+        let weight = ((1.0 - distance / threshold).clamp(0.0, 1.0) as f32)
+            * person_weight(x, y)
+            * chroma as f32;
         if weight <= 0.04 {
             continue;
         }
@@ -507,6 +532,7 @@ fn derive_skin(
                 &mut queue,
                 &exclusion,
                 seed_color,
+                floor,
                 threshold,
                 &person_weight,
             );
@@ -522,6 +548,7 @@ fn derive_skin(
                 &mut queue,
                 &exclusion,
                 seed_color,
+                floor,
                 threshold,
                 &person_weight,
             );
@@ -537,6 +564,7 @@ fn derive_skin(
                 &mut queue,
                 &exclusion,
                 seed_color,
+                floor,
                 threshold,
                 &person_weight,
             );
@@ -552,6 +580,7 @@ fn derive_skin(
                 &mut queue,
                 &exclusion,
                 seed_color,
+                floor,
                 threshold,
                 &person_weight,
             );
@@ -644,6 +673,7 @@ fn enqueue(
     queue: &mut VecDeque<(u32, u32)>,
     exclusion: &[u8],
     seed: Color,
+    floor: f64,
     threshold: f64,
     person_weight: &impl Fn(u32, u32) -> f32,
 ) {
@@ -651,7 +681,8 @@ fn enqueue(
     if at >= visited.len() || visited[at] != 0 || exclusion[at] != 0 || person_weight(x, y) < 0.4 {
         return;
     }
-    if color_distance(color_at(proxy, x, y), seed) > threshold * 0.9 {
+    let color = color_at(proxy, x, y);
+    if color_distance(color, seed) > threshold * 0.9 || !has_skin_chroma(color, floor) {
         return;
     }
     visited[at] = 1;
@@ -682,6 +713,37 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn chroma_floor_rejects_neutral_fabric_but_keeps_skin() {
+        let seed = Color {
+            r: 0.38,
+            b: 0.28,
+            y: 0.6,
+        };
+        let floor = chroma_floor(seed);
+        let skin = Color {
+            r: 0.37,
+            b: 0.27,
+            y: 0.55,
+        };
+        let fabric = Color {
+            r: 0.35,
+            b: 0.30,
+            y: 0.78,
+        };
+        assert!(has_skin_chroma(skin, floor), "肤色必须过色度下限");
+        assert!(!has_skin_chroma(fabric, floor), "近中性浅色衣料必须被排除");
+        let dark_seed = Color {
+            r: 0.34,
+            b: 0.32,
+            y: 0.2,
+        };
+        assert!(
+            chroma_floor(dark_seed) >= 0.045,
+            "下限有绝对底，避免暗场失效"
+        );
+    }
 
     #[test]
     fn landmarks_map_to_proxy_top_left_origin() {
