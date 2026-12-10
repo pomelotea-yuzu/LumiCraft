@@ -602,7 +602,7 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
             "seen": ledger_seen,
             "dropped": task_ledger.dropped(),
             "gapSinceBoot": task_ledger.has_gap_since(0),
-            "tail": ledger_events.iter().rev().take(240).collect::<Vec<_>>(),
+            "tail": ledger_events.iter().rev().take(1024).collect::<Vec<_>>(),
         },
         "memoryScope": lumicraft_service::MEMORY_BOUNDARY,
         "ipcClockScope": lumicraft_service::IPC_BOUNDARY,
