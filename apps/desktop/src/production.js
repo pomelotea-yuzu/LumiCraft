@@ -2701,7 +2701,10 @@ for (const btn of document.querySelectorAll("[data-tool-tab]")) {
 }
 toolBackBtn.addEventListener("click", () => setTool("view").catch((error) => fail(error?.message || String(error))));
 saveRetryBtn.addEventListener("click", async () => {
-  if (await saveStatus.retry()) watchSave();
+  if (await saveStatus.retry()) {
+    status("已重新提交保存");
+    watchSave();
+  }
 });
 for (const btn of document.querySelectorAll("[data-view-tab]")) {
   btn.addEventListener("click", () => setView(btn.dataset.viewTab).catch((error) => fail(error?.message || String(error))));
