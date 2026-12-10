@@ -4,13 +4,15 @@
 
 ## 活动提案
 
-- [C15 · 肤质与祛瑕](archive/2026-12-10-deliver-portrait-skin-refinement/proposal.md)（**已归档**，增量规范已并入主 specs；保留边界挂账 Q-016／Q-017）：交付离线皮肤覆盖、保纹理柔肤、肤色与点祛瑕；T01–T14 均已完成主路径：T02 负见证大部分收紧（草帽边缘细窄误检保留）、T11／T12 足迹与屏障用例补齐并修复两处真实缓存缺陷、T13 真 GUI 主路径通过但同修订帧↔PNG 逐像素对照按缺口保留。整机性能边界见 `implementation/README.md`，不代签 C23／C24。
+- [C16 · 人像几何与液化](2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)（双路复核通过，待授权实施）：单人部位形变、手动推移、准确分块和同票出片；16 项任务、5 组验收均待执行。
 
 ## 已归档与替代记录
 
 - [UI04 · 编辑工作台交互收口](archive/2026-12-10-refine-editor-workbench-interactions/proposal.md)（已归档，2026-12-10）：单右栏只呈现当前工具，当前照片可就地重试原失败确认。T01～T10 完成，四条判据与门禁全绿；[同包验收](archive/2026-12-10-refine-editor-workbench-interactions/implementation/README.md)核实真实键盘重试、原修订落盘与冷开，不改存档及导出语义、不代签 C23／C24。
 
 - [FIX07 · 编辑质量挂账集中收口](archive/2026-12-10-close-editor-quality-gaps/HANDOFF.md)（已归档，2026-12-10）：Q-013 既有裁框交互、Q-016 帽沿误检、Q-017 人像 100% 手势与同票成片补验关闭；Q-004 蓝域饱和度 37 与保存失败后冷开通过，发布失败及原票恢复仍归 C24-03。四条具名判据及门禁全绿，[最终候选与证据](archive/2026-12-10-close-editor-quality-gaps/implementation/final-verification.md)。
+
+- [C15 · 肤质与祛瑕](archive/2026-12-10-deliver-portrait-skin-refinement/proposal.md)（已归档，2026-12-10）：离线皮肤覆盖、保纹理柔肤、肤色与点祛瑕；归档保留的 Q-016／Q-017 由 FIX07 关闭。整机性能边界见 [C15 实施记录](archive/2026-12-10-deliver-portrait-skin-refinement/implementation/README.md)，不代签 C23／C24。
 
 - [C32 · 三类任务统一准入与生命周期](archive/2026-12-10-coordinate-editor-task-lifecycles/HANDOFF.md)（已归档，2026-12-10）：交互、正式出片和分析共享有界准入与任务账本，补发布交界的本机只读核对；T01–T16 全部完成，门禁全绿。正式 `.app`（`83631f3`）两轮真机 28/28 + 18/18，三类准入、成片读回、发布核对与同身份等待链均有证据；C32-01 等待链按 T01 口径在同一进程／同一账本用真实 `admit_task` 受控取证。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md) 与 [export-workflow](../specs/export-workflow/spec.md)。不代签 C23/C24。
 
