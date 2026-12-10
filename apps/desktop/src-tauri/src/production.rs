@@ -583,6 +583,13 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
     let ledger_seen = ledger_events
         .last()
         .map_or(0, |event| event.seq.saturating_add(1));
+    // C32-01 实机等待链：开关打开时借这次诊断调用，在同一进程／同一账本上跑一次
+    // 受控工作位争用并把链读回；默认关闭，不影响产品路径，也不改成像与写档。
+    let contention_trace = if std::env::var("LUMICRAFT_C32_TRACE").as_deref() == Ok("1") {
+        c32_trace::trace_contention(&state).ok()
+    } else {
+        None
+    };
     let out = json!({
         "event": "diag",
         "source": state.service.open_info().map(|i| i.source_id),
@@ -616,6 +623,7 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
         "archiveAttached": state.service.archive_attached(),
         "archiveAttachError": state.archive_attach_error(),
         "c12Trace": c12_trace_enabled(),
+        "c32ContentionTrace": contention_trace,
         "lastError": state.last_error.lock().map_or(None, |e| e.clone()),
     });
     // 光把诊断回给前端，自动化与事后复核就只能靠截屏读字；同一份快照落一行，
