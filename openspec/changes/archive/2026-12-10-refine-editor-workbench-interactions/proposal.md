@@ -1,6 +1,6 @@
 # UI04 · 编辑工作台交互收口
 
-**状态：实施已完成，UI04-02 真机键盘子项受阻，未归档。** [审阅 A](review.md#第二轮复核2026-12-10)、[审阅 B](review-interaction.md#第二轮复核2026-12-10)已复核[作者回应](review-response.md)。上游 FIX07 基线已独立提交，用户授权后完成生产改动与自动化；真机取证边界见[实施记录](implementation/README.md)。
+**状态：2026-12-10 已完成并归档，T01～T10 完成，UI04-01～04 与最终门禁通过。** [审阅 A](review.md#第二轮复核2026-12-10)、[审阅 B](review-interaction.md#第二轮复核2026-12-10)已复核[作者回应](review-response.md)。基于独立 FIX07 提交 `1c32cde` 实施；本机验收及构建位置见[实施记录](implementation/README.md)。
 
 ## 为什么做
 
@@ -13,7 +13,7 @@
 | 当前工具右栏 | 在现有单右栏隔离调整／裁剪／局部／修补各自的控件和焦点，保留导航入口、面板位置及已确认编辑。 | [UI04-01](specs/desktop-editor-shell/spec.md#scenario-ui04-01-右栏与当前工具一致) |
 | 当前照片就地重试 | 保存失败旁提供「重试保存」：留在原图、原方案，重试原失败确认；真实落盘才报成功。原离页保护保持。 | [UI04-02](specs/desktop-editor-shell/spec.md#scenario-ui04-02-就地重试落盘原确认修订)、[UI04-03](specs/desktop-editor-shell/spec.md#scenario-ui04-03-重试目标重复请求与迟到回执正确隔离)、[UI04-04](specs/desktop-editor-shell/spec.md#scenario-ui04-04-离页仍由原流程接管) |
 
-只增量修改 `desktop-editor-shell`；落实 [V2 画布与交互](../../../docs/architecture/macos-v2-architecture-and-features.md#08--画布与交互)的已有要求，不增减首版功能。**不做**：构图／参数／成像变更，存档格式、默认方案、事务及冲突策略变更，导出入口、范围、流程、任务或重试变更；不把「未保存」或不可写状态变成新的强制保存入口。UI04 不替代、不复用也不依赖旧规划的 [UI03 · 组图与交付界面收口](../../../docs/engineering/2026-11-30-macos-launch-change-plan.md#桌面-ui-副线)。FIX07 已有结果不改判，Q-004 的发布失败及原票换目录恢复仍归 C24-03；本提案不代签 C23／C24。
+只增量修改 `desktop-editor-shell`；落实 [V2 画布与交互](../../../../docs/architecture/macos-v2-architecture-and-features.md#08--画布与交互)的已有要求，不增减首版功能。**不做**：构图／参数／成像变更，存档格式、默认方案、事务及冲突策略变更，导出入口、范围、流程、任务或重试变更；不把「未保存」或不可写状态变成新的强制保存入口。UI04 不替代、不复用也不依赖旧规划的 [UI03 · 组图与交付界面收口](../../../../docs/engineering/2026-11-30-macos-launch-change-plan.md#桌面-ui-副线)。FIX07 已有结果不改判，Q-004 的发布失败及原票换目录恢复仍归 C24-03；本提案不代签 C23／C24。
 
 ## 后续候选（本轮不实施、不验收）
 

@@ -4,11 +4,11 @@
 
 ## 活动提案
 
-- [UI04 · 编辑工作台交互收口](2026-12-10-refine-editor-workbench-interactions/proposal.md)（实施完成，UI04-02 真机键盘子项 `blocked`，未归档）：右栏当前工具隔离与就地重试原失败修订已落代码并通过门禁／定向自动化；同包真机完成 UI04-01 与失败前置，状态栏按钮的稳定 Tab 停点与激活在本机 WebView AX 下未取到，按[实施记录](2026-12-10-refine-editor-workbench-interactions/implementation/README.md)保留，不代签 C23/C24。
-
 - [C15 · 肤质与祛瑕](archive/2026-12-10-deliver-portrait-skin-refinement/proposal.md)（**已归档**，增量规范已并入主 specs；保留边界挂账 Q-016／Q-017）：交付离线皮肤覆盖、保纹理柔肤、肤色与点祛瑕；T01–T14 均已完成主路径：T02 负见证大部分收紧（草帽边缘细窄误检保留）、T11／T12 足迹与屏障用例补齐并修复两处真实缓存缺陷、T13 真 GUI 主路径通过但同修订帧↔PNG 逐像素对照按缺口保留。整机性能边界见 `implementation/README.md`，不代签 C23／C24。
 
 ## 已归档与替代记录
+
+- [UI04 · 编辑工作台交互收口](archive/2026-12-10-refine-editor-workbench-interactions/proposal.md)（已归档，2026-12-10）：单右栏只呈现当前工具，当前照片可就地重试原失败确认。T01～T10 完成，四条判据与门禁全绿；[同包验收](archive/2026-12-10-refine-editor-workbench-interactions/implementation/README.md)核实真实键盘重试、原修订落盘与冷开，不改存档及导出语义、不代签 C23／C24。
 
 - [FIX07 · 编辑质量挂账集中收口](archive/2026-12-10-close-editor-quality-gaps/HANDOFF.md)（已归档，2026-12-10）：Q-013 既有裁框交互、Q-016 帽沿误检、Q-017 人像 100% 手势与同票成片补验关闭；Q-004 蓝域饱和度 37 与保存失败后冷开通过，发布失败及原票恢复仍归 C24-03。四条具名判据及门禁全绿，[最终候选与证据](archive/2026-12-10-close-editor-quality-gaps/implementation/final-verification.md)。
 

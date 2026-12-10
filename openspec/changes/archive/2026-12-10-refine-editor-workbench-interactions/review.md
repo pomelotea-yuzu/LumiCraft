@@ -5,31 +5,31 @@
 ## UI04-R01 · P1 · `begin_switch()` 不能单独保证接纳原子性
 
 - **定位**：`design.md` D2、T04／T05、UI04-03。
-- **依据**：[激活接纳与切换门](../../../crates/lumicraft-service/src/session_flow.rs#L193)先安装会话状态，再挂接队列；`begin_switch()`（L328）只占切换位。[手势确认](../../../crates/lumicraft-service/src/lib.rs#L1021)推进账本后才发布、入队，[离页请求](../../../crates/lumicraft-service/src/lib.rs#L2334)也直接在会话锁内冻结，不经过该切换位。若读完当前修订／冻结就释放会话锁再取队列锁，新确认虽已成立，队列仍可能接受旧失败；离页冻结也可插在同一缝隙。[现有 `prod_edit_status`](../../../apps/desktop/src-tauri/src/production/edit.rs#L700)分次取值，不能简单给旧 `save` 拼上另读的激活与凭据。[`SaveQueue`](../../../crates/lumicraft-service/src/save.rs#L181)保留的 `failed_task` 也不等于当前有效失败：普通入队或成功可清除失败标记而保留槽里的任务。
+- **依据**：[激活接纳与切换门](../../../../crates/lumicraft-service/src/session_flow.rs#L193)先安装会话状态，再挂接队列；`begin_switch()`（L328）只占切换位。[手势确认](../../../../crates/lumicraft-service/src/lib.rs#L1021)推进账本后才发布、入队，[离页请求](../../../../crates/lumicraft-service/src/lib.rs#L2334)也直接在会话锁内冻结，不经过该切换位。若读完当前修订／冻结就释放会话锁再取队列锁，新确认虽已成立，队列仍可能接受旧失败；离页冻结也可插在同一缝隙。[现有 `prod_edit_status`](../../../../apps/desktop/src-tauri/src/production/edit.rs#L700)分次取值，不能简单给旧 `save` 拼上另读的激活与凭据。[`SaveQueue`](../../../../crates/lumicraft-service/src/save.rs#L181)保留的 `failed_task` 也不等于当前有效失败：普通入队或成功可清除失败标记而保留槽里的任务。
 - **最小修订**：D2 明确切换门内以「会话状态 → 保存队列」顺序持锁到实际入队，或写明等价的线性化约束；不持锁等 worker／SQLite，所有返回都释放切换位。面向状态栏的只读投影也须在同一归属快照中给出保存状态和可选凭据；挂接过渡不发凭据。投影和接纳共同判定当前有效失败（含任务 ID、当前失败状态、写入资格），不能只看保留槽。UI04-03 用一个受控窗口让新确认先成立但尚未入队，旧凭据必须拒绝、队列不变；离页先冻结的次序并入 UI04-04，不重做 C26 切换矩阵。
 
 ## UI04-R02 · P1 · 两条重试都须服从同一派单边界
 
 - **定位**：D2 末段、D3 离页交接、T05～T07、UI04-04。
-- **依据**：[旧 `SaveQueue::retry()`](../../../crates/lumicraft-service/src/save.rs#L257)克隆而不消耗失败槽，也不检查同目标在办。即使严格入口改为消耗该槽，[`EditorService::retry_save()`](../../../crates/lumicraft-service/src/lib.rs#L2290)仍会在无失败任务时先调用 `enqueue_save()`，再查待办／在途；旧命令可能替换严格入口已排队的任务，或在严格任务已开写时追加同修订。D3 禁用按钮不能约束已发出的调用；现有「放弃后可重排」回归也没有与新入口交错。
+- **依据**：[旧 `SaveQueue::retry()`](../../../../crates/lumicraft-service/src/save.rs#L257)克隆而不消耗失败槽，也不检查同目标在办。即使严格入口改为消耗该槽，[`EditorService::retry_save()`](../../../../crates/lumicraft-service/src/lib.rs#L2290)仍会在无失败任务时先调用 `enqueue_save()`，再查待办／在途；旧命令可能替换严格入口已排队的任务，或在严格任务已开写时追加同修订。D3 禁用按钮不能约束已发出的调用；现有「放弃后可重排」回归也没有与新入口交错。
 - **最小修订**：保留旧 IPC、离页权限和「明确放弃后确无任务时可重排」语义，明确共享同目标派单判定：旧路的克隆和兜底都不得越过已排队／在途的原修订，遇到它走既有等待／读回，不再次派单；离页先冻结则严格命令拒绝。UI04-04 用同一受控夹具覆盖严格先占用（旧请求已发或紧随其后，分别卡在待办／在途）和离页先冻结两种顺序；计实际入队／取件次数而非只断言按钮状态。保留失败交接与「留下」恢复；不另测旧放弃矩阵。
 
 ## UI04-R03 · P2 · 已排队不等于「无写入可等」
 
 - **定位**：D3 离页交接、UI04-04。
-- **依据**：[队列 `state()`](../../../crates/lumicraft-service/src/save.rs#L269)只在取件后报 `Saving`，有待办尚未取件可报 `Unsaved`；[`prod_leave_poll`](../../../apps/desktop/src-tauri/src/production.rs#L429)可同时返回 `waiting` 和 `save.state=unsaved`，而 [`startLeavePoll()`](../../../apps/desktop/src/production.js#L2777)遇 `unsaved` 会停轮询。若离页等待返回时严格重试仍在待办，原交接可能提前显示可重试／可放弃，之后即使成功，也没有离页轮询接回结果。草案只测「已在途」会漏掉这条。
+- **依据**：[队列 `state()`](../../../../crates/lumicraft-service/src/save.rs#L269)只在取件后报 `Saving`，有待办尚未取件可报 `Unsaved`；[`prod_leave_poll`](../../../../apps/desktop/src-tauri/src/production.rs#L429)可同时返回 `waiting` 和 `save.state=unsaved`，而 [`startLeavePoll()`](../../../../apps/desktop/src/production.js#L2777)遇 `unsaved` 会停轮询。若离页等待返回时严格重试仍在待办，原交接可能提前显示可重试／可放弃，之后即使成功，也没有离页轮询接回结果。草案只测「已在途」会漏掉这条。
 - **最小修订**：给离页消费端明确区分当前目标「确有待办／在途」与「只剩未保存、无写入可等」，前者继续走原等待，后者保留旧恢复动作；不改老的放行、换图续接和明确放弃规则。复用 R02 的待办屏障，在同一 UI04-04 检查待办时不停止等待，放行 worker 后由原离页流程消费终态，不另起真机链。
 
 ## UI04-R04 · P1 · 默认方案需要覆盖同次激活内的 ID 回填
 
 - **定位**：D2 默认方案条款、T04／T05、UI04-03，并影响 UI04-01／02 连跑。
-- **依据**：[首次打开无档](../../../crates/lumicraft-service/src/session_flow.rs#L433)用空方案键；[`SaveWorker`](../../../crates/lumicraft-service/src/save.rs#L443)把空键按现有默认分支交给存档，首次成功才[生成正式 ID](../../../crates/lumicraft-service/src/archive/variants.rs#L645)。[`variant_info()`](../../../crates/lumicraft-service/src/variant_flow.rs#L44)可在同一激活内回填会话 `variant_id`，不重挂队列；队列的 `variant_id` 由 `attach()` 设置，待办的键取当时的会话值。因而既可能是「队列挂接仍空、会话和新任务已是 V」，也可能是「任务以空键登记后会话在失败前／后回填 V」。把三个字符串要求全相等，会误拒合法重试；把空键当通配也会失去归属校验。
+- **依据**：[首次打开无档](../../../../crates/lumicraft-service/src/session_flow.rs#L433)用空方案键；[`SaveWorker`](../../../../crates/lumicraft-service/src/save.rs#L443)把空键按现有默认分支交给存档，首次成功才[生成正式 ID](../../../../crates/lumicraft-service/src/archive/variants.rs#L645)。[`variant_info()`](../../../../crates/lumicraft-service/src/variant_flow.rs#L44)可在同一激活内回填会话 `variant_id`，不重挂队列；队列的 `variant_id` 由 `attach()` 设置，待办的键取当时的会话值。因而既可能是「队列挂接仍空、会话和新任务已是 V」，也可能是「任务以空键登记后会话在失败前／后回填 V」。把三个字符串要求全相等，会误拒合法重试；把空键当通配也会失去归属校验。
 - **最小修订**：D2 分开写「本激活内的逻辑方案归属」与「原任务的写盘键」。定义默认归属到正式 ID 的同激活回填何时等价（用同一绑定和可信的默认方案归属证明；不能用重试时的任意当前指针猜配），不能证明则不发／不接凭据。重排不改任务键、文档、修订及版本。UI04-03 在现有首次失败腿确认重试只建立一个默认方案并保存原快照，再加一个同激活 ID 回填的定向用例，断言完整任务载荷不变；不用重开另一套 GUI 或重做 C26 迁移。
 
 ## UI04-R05 · P2 · 迟到回包规则要覆盖状态栏的全部写入来源
 
 - **定位**：D3 状态归属、T06／T07、UI04-03／04。
-- **依据**：除 `watchSave()`／`refreshStatus()`，[`commitGesture()`](../../../apps/desktop/src/production.js#L1561)和撤销／重做、开图初始化、[离页轮询和旧重试](../../../apps/desktop/src/production.js#L2777)也直接写 `setSave()`；离页轮询还会回写冻结并续接导航。`clearInterval` 不撤销已发查询。仅给两处状态读取加顺序号，拦不住同一激活同一修订的旧失败覆盖重试结果，或「留下」后旧离页回包重挂冻结／误续接；一次迟到的接纳回复也可能压过该次重试已收到的终态。
+- **依据**：除 `watchSave()`／`refreshStatus()`，[`commitGesture()`](../../../../apps/desktop/src/production.js#L1561)和撤销／重做、开图初始化、[离页轮询和旧重试](../../../../apps/desktop/src/production.js#L2777)也直接写 `setSave()`；离页轮询还会回写冻结并续接导航。`clearInterval` 不撤销已发查询。仅给两处状态读取加顺序号，拦不住同一激活同一修订的旧失败覆盖重试结果，或「留下」后旧离页回包重挂冻结／误续接；一次迟到的接纳回复也可能压过该次重试已收到的终态。
 - **最小修订**：D3 列清权威写入者：状态栏统一消费带归属且有效的投影；不带归属的旧回执只触发刷新，不清／补凭据或覆盖新状态。规定重试发出与离页所有权改变即使之前读失效；同一目标用单一串行权威读或等价的版本隔离，接纳回复只确认派单、不写保存终态；已取消／替换的离页轮询不得再回写冻结、状态或导航。现有 UI04-03 的乱序夹具加入「先应用终态、后收旧查询／接纳回执」；UI04-04 的「留下」分支最后兑现一个旧离页轮询，核对入口、冻结与导航均未倒退。
 
 **验收取舍**：四条 UI04 判据和 10 个任务足够，不另立判据或任务。UI04-01／02 仍用同包、同照片、一次真实重试和一次冷开；UI04-03／04 只补上述新接缝的受控时序，D4 引用的旧保存、放弃、确认回执回归随原门禁即可。FIX07／UI01／C26 的像素、导出及完整流程不复演。未改产品或其他文档，未运行产品／测试，未更改 Git。请作者修订后交 A 复核。
