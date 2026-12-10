@@ -92,6 +92,93 @@ fn waiting_task_is_admitted_after_holder_releases_without_lost_wakeup() {
 }
 
 #[test]
+fn waiting_chain_is_recorded_with_one_task_identity() {
+    // C32-01/C32-04：工作位争用产生的 wait→wake→admit→terminal 必须按同一身份回链，
+    // 事件字段受控、无自由文本；这是实机等待链能被诊断取回的前提。
+    let svc = Arc::new(service());
+    let holder = svc
+        .admit_task(
+            TaskClass::Analysis,
+            "hold",
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    let holder_id = holder.id().get();
+    let s2 = Arc::clone(&svc);
+    let waiter = std::thread::spawn(move || {
+        s2.admit_task(
+            TaskClass::Analysis,
+            "wait",
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(2),
+        )
+    });
+    wait(30);
+    drop(holder);
+    let permit = waiter.join().unwrap().unwrap();
+    let waiter_id = permit.id().get();
+    drop(permit);
+
+    let events = svc.ledger().events();
+    let phases_of = |id| -> Vec<_> {
+        events
+            .iter()
+            .filter(|e| e.task_id == id)
+            .map(|e| e.phase)
+            .collect()
+    };
+    let holder_phases = phases_of(holder_id);
+    let waiter_phases = phases_of(waiter_id);
+    assert_eq!(
+        holder_phases
+            .iter()
+            .filter(|p| **p == LedgerPhase::Terminal)
+            .count(),
+        1,
+        "持有者归还后一个终态: {holder_phases:?}"
+    );
+    assert!(
+        waiter_phases.contains(&LedgerPhase::Wait),
+        "等待者须记 wait: {waiter_phases:?}"
+    );
+    assert!(
+        waiter_phases.contains(&LedgerPhase::Wake),
+        "等待者被唤醒须记 wake: {waiter_phases:?}"
+    );
+    assert_eq!(
+        waiter_phases
+            .iter()
+            .filter(|p| **p == LedgerPhase::Admit)
+            .count(),
+        1,
+        "等待者只获准一次: {waiter_phases:?}"
+    );
+    let wait_idx = waiter_phases
+        .iter()
+        .position(|p| *p == LedgerPhase::Wait)
+        .unwrap();
+    let wake_idx = waiter_phases
+        .iter()
+        .position(|p| *p == LedgerPhase::Wake)
+        .unwrap();
+    let admit_idx = waiter_phases
+        .iter()
+        .position(|p| *p == LedgerPhase::Admit)
+        .unwrap();
+    assert!(
+        wait_idx < wake_idx && wake_idx < admit_idx,
+        "wait→wake→admit 有序"
+    );
+    assert!(
+        events.iter().all(|e| !e.code.contains('/')),
+        "账本事件不含路径"
+    );
+}
+
+#[test]
 fn ledger_links_admit_and_terminal_without_paths() {
     // C32-04：账本事件按任务身份回链，获准与终态成对，字段不含路径/私人内容。
     let svc = service();

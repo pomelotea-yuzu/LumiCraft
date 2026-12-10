@@ -131,12 +131,25 @@ impl Scheduler {
     /// 记录一条任务生命周期事件。诊断 sink 只写入有界缓冲，不回调调度器或业务。
     /// 代次由调用方从已持有的 guard 传入，避免重入调度锁（C32 D2/R03）。
     fn log_task(&self, id: TaskId, phase: LedgerPhase, code: &'static str, generation: u64) {
+        self.log_task_kind(id, phase, "none", code, generation);
+    }
+
+    /// 同任务身份记一条带分项名的等待／唤醒事件。工作位等待时分项为 `none`，
+    /// 字节争用等待时为实际 `BudgetKind` 的稳定名；两者都不写自由文本（D5）。
+    fn log_task_kind(
+        &self,
+        id: TaskId,
+        phase: LedgerPhase,
+        kind: &'static str,
+        code: &'static str,
+        generation: u64,
+    ) {
         if let Some(ledger) = self.budget.ledger() {
             ledger.emit(
                 phase,
                 id.get(),
                 OwnerKind::Task,
-                "none",
+                kind,
                 0,
                 0,
                 0,
@@ -195,6 +208,9 @@ impl Scheduler {
         insert_by_priority(queue, pending);
         guard.generation = guard.generation.wrapping_add(1);
         self.log_task(id, LedgerPhase::Queue, class.as_str(), guard.generation);
+        // 等的是一个有界事件序列，不是无界轮询；首次真正进入等待才记 `wait`，
+        // 被归还唤醒后重判再记 `wake`，让实机等待链能按同一任务身份回链（C32-04）。
+        let mut logged_wait = false;
 
         loop {
             if guard.cancelled.remove(&id) {
@@ -205,7 +221,9 @@ impl Scheduler {
                 return Err(ServiceError::Cancelled("task"));
             }
             let head_is_me = guard.queues[idx].front().is_some_and(|p| p.id == id);
-            if head_is_me && guard.workers[idx] < class.worker_limit() {
+            // 工作位被同类持有者占满，是除字节争用外的另一种真实等待原因。
+            let worker_busy = guard.workers[idx] >= class.worker_limit();
+            if head_is_me && !worker_busy {
                 let demand = guard.queues[idx]
                     .front()
                     .map_or_else(Vec::new, |p| p.demand.clone());
@@ -253,11 +271,31 @@ impl Scheduler {
                 self.log_task(id, LedgerPhase::Terminal, "wait_timeout", guard.generation);
                 return Err(ServiceError::Busy("task_wait"));
             }
+            // 真实进入有界等待的那一刻记录一次 `wait`，稳定码区分工作位与字节分项；
+            // 之后每次被归还唤醒、重新判定前记录 `wake`。两者都带同一任务身份与代次。
+            if !logged_wait {
+                let (kind, code) = if worker_busy {
+                    ("none", "worker_busy")
+                } else {
+                    (
+                        guard.queues[idx]
+                            .front()
+                            .and_then(|p| p.demand.first())
+                            .map_or("none", |(k, _)| k.as_str()),
+                        "budget_squeeze",
+                    )
+                };
+                self.log_task_kind(id, LedgerPhase::Wait, kind, code, guard.generation);
+                logged_wait = true;
+            }
             let (next, _) = self
                 .wake
                 .wait_timeout(guard, deadline - now)
                 .map_err(|_| ServiceError::Fault("task.lock"))?;
             guard = next;
+            if logged_wait {
+                self.log_task_kind(id, LedgerPhase::Wake, "none", "recheck", guard.generation);
+            }
         }
     }
 
