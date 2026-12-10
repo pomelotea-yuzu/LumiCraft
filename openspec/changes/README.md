@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C32 · 三类任务统一准入与生命周期](2026-12-09-coordinate-editor-task-lifecycles/HANDOFF.md)（实施中，T01–T15 完成、未归档）：交互、正式出片和分析共享准入与账本，补发布交界的本机核对；正式 Release 构建与两轮真机联跑已完成，门禁全绿。C32-01 实机等待链因默认额度无字节争用仍证据不足，T16 未勾选，不代签 C23/C24。
+（当前无活动 change。）
 
 ## 已归档与替代记录
+
+- [C32 · 三类任务统一准入与生命周期](archive/2026-12-10-coordinate-editor-task-lifecycles/HANDOFF.md)（已归档，2026-12-10）：交互、正式出片和分析共享有界准入与任务账本，补发布交界的本机只读核对；T01–T16 全部完成，门禁全绿。正式 `.app`（`83631f3`）两轮真机 28/28 + 18/18，三类准入、成片读回、发布核对与同身份等待链均有证据；C32-01 等待链按 T01 口径在同一进程／同一账本用真实 `admit_task` 受控取证。增量规范并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md) 与 [export-workflow](../specs/export-workflow/spec.md)。不代签 C23/C24。
 
 - [FIX06 · C31 后编辑质量复验与定向修复](archive/2026-12-09-fix-editor-quality-after-tiled-rendering/HANDOFF.md)（已归档，2026-12-09）：窄修请求级预览定时器误隔离（Q-012 关闭）；真 RAW 画笔跨块独立读回零差（Q-005 关闭）、构图／曲线／混色真实手势补齐（Q-003 关闭）。RAW 曝光预算拒绝按规范记性能分流交 C23，出货发布失败 GUI 腿与既有裁框交互分别交 C24／Q-013；门禁全绿，增量规范并入四条主 specs。不代签 C23/C32/C24。
 
