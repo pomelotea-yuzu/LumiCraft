@@ -26,8 +26,8 @@
 
 - T11 外层超时→后移交→始终不应答、同 key 重复 ACK 补发的进程级定点未新增；复用 C31/FIX06 既有证据，本轮未改传输／隔离契约。
 - 字节级 `reserve`／`wait_reserve` API 已备并有单测，但正式入口不强制预留（守 C08）；实机等待链为工作位争用，非字节争用。
-- C32-04 未逐项核一条短峰→驱逐→尾段完整链；`trace.rs::detail` 与 production 自由文本入口未收紧（新增账本全类型化、等待链 `privateFree=true`）。
-- 不代签 C23（真实负载性能阈值／RAW 曝光预算）与 C24（首版同包放行）；C28 分析准入复用接口另行验收。
+- C32-04 未逐项核一条短峰→驱逐→尾段完整链；`trace.rs::detail` 与 production 自由文本入口未收紧（新增账本全类型化、等待链 `privateFree=true`）。已入台账 [Q-015](../../../../docs/engineering/quality-backlog.md)（纯补验）与 [Q-014](../../../../docs/engineering/quality-backlog.md)（探针接口受控；当前写入 `log_label` 不含路径，无泄露证据），均 `待确认`。
+- 不代签 C23（真实负载性能阈值／RAW 曝光预算）与 C24（首版同包放行）；C28 分析准入复用接口另行验收——这些是各自范围，不另立 Q。
 
 ## 接手点
 
