@@ -571,6 +571,11 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
     let cache = state.service.cache_stats();
     let budget = state.service.budget_snapshot();
     let summary = state.service.trace_summary();
+    let task_ledger = state.service.ledger();
+    let ledger_events = task_ledger.events();
+    let ledger_seen = ledger_events
+        .last()
+        .map_or(0, |event| event.seq.saturating_add(1));
     let out = json!({
         "event": "diag",
         "source": state.service.open_info().map(|i| i.source_id),
@@ -591,6 +596,14 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
             "rejects": budget.rejects,
         },
         "stages": serde_json::to_value(summary).unwrap_or_default(),
+        // C32-04：同一诊断快照带一段有界任务账本，字段全为受控值，供实机核对等待、
+        // 归还、准入与终态。丢弃计数与缺段标记让证据缺段可见，不靠汇总补签。
+        "taskLedger": {
+            "seen": ledger_seen,
+            "dropped": task_ledger.dropped(),
+            "gapSinceBoot": task_ledger.has_gap_since(0),
+            "tail": ledger_events.iter().rev().take(240).collect::<Vec<_>>(),
+        },
         "memoryScope": lumicraft_service::MEMORY_BOUNDARY,
         "ipcClockScope": lumicraft_service::IPC_BOUNDARY,
         "archiveAttached": state.service.archive_attached(),
