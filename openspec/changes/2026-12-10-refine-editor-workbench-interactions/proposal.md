@@ -1,6 +1,6 @@
 # UI04 · 编辑工作台交互收口
 
-**状态：首切片提案双审放行，未授权实施。** [审阅 A](review.md#第二轮复核2026-12-10)、[审阅 B](review-interaction.md#第二轮复核2026-12-10)已复核[作者回应](review-response.md)。按[开发流程](../../../docs/development/workflow.md)，实施仍须满足上游前置并由用户另行授权。
+**状态：实施已完成，UI04-02 真机键盘子项受阻，未归档。** [审阅 A](review.md#第二轮复核2026-12-10)、[审阅 B](review-interaction.md#第二轮复核2026-12-10)已复核[作者回应](review-response.md)。上游 FIX07 基线已独立提交，用户授权后完成生产改动与自动化；真机取证边界见[实施记录](implementation/README.md)。
 
 ## 为什么做
 

@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-- [UI04 · 编辑工作台交互收口](2026-12-10-refine-editor-workbench-interactions/proposal.md)（提案双审放行；待 FIX07 可检出基线及另行实施授权）：首切片仅做右栏当前工具隔离和当前照片就地重试原失败修订；人像动线与常用入口留作后续候选，不替代 UI03。
+- [UI04 · 编辑工作台交互收口](2026-12-10-refine-editor-workbench-interactions/proposal.md)（实施完成，UI04-02 真机键盘子项 `blocked`，未归档）：右栏当前工具隔离与就地重试原失败修订已落代码并通过门禁／定向自动化；同包真机完成 UI04-01 与失败前置，状态栏按钮的稳定 Tab 停点与激活在本机 WebView AX 下未取到，按[实施记录](2026-12-10-refine-editor-workbench-interactions/implementation/README.md)保留，不代签 C23/C24。
 
 - [C15 · 肤质与祛瑕](archive/2026-12-10-deliver-portrait-skin-refinement/proposal.md)（**已归档**，增量规范已并入主 specs；保留边界挂账 Q-016／Q-017）：交付离线皮肤覆盖、保纹理柔肤、肤色与点祛瑕；T01–T14 均已完成主路径：T02 负见证大部分收紧（草帽边缘细窄误检保留）、T11／T12 足迹与屏障用例补齐并修复两处真实缓存缺陷、T13 真 GUI 主路径通过但同修订帧↔PNG 逐像素对照按缺口保留。整机性能边界见 `implementation/README.md`，不代签 C23／C24。
 
