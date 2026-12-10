@@ -80,6 +80,8 @@ pub struct PreviewTask {
     pub analysis: Option<(u64, Arc<BudgetLease>)>,
     /// C14：随票持有的确认人物覆盖与驻留租约；执行侧只认这里的附件。
     pub person: Option<crate::person::PersonAttachment>,
+    /// C15：随票持有的确认皮肤精修；执行侧只认这里的附件。
+    pub skin: Option<crate::archive::SkinAttachment>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
     pub analysis_binding: Option<lumicraft_core::AnalysisBinding>,
 }
@@ -309,6 +311,7 @@ impl PreviewGate {
             inputs,
             None,
             None,
+            None,
             analysis,
             analysis_binding,
         )
@@ -330,6 +333,7 @@ impl PreviewGate {
         inputs: Vec<Arc<lumicraft_core::BoundInput>>,
         local_lut: Option<lumicraft_core::VerifiedLut>,
         person: Option<crate::person::PersonAttachment>,
+        skin: Option<crate::archive::SkinAttachment>,
         analysis: Option<(u64, Arc<BudgetLease>)>,
         analysis_binding: Option<lumicraft_core::AnalysisBinding>,
     ) -> Result<PreviewDecision, ServiceError> {
@@ -363,6 +367,7 @@ impl PreviewGate {
             snapshot,
             inputs,
             local_lut,
+            skin,
             analysis,
             analysis_binding,
             person,

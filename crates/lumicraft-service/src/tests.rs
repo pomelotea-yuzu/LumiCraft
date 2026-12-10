@@ -1319,6 +1319,7 @@ mod c31_tiled_tests {
             (session.source.clone(), plan.plan_id)
         };
         let frozen = FrozenExport {
+            skin: None,
             snapshot: snapshot.clone(),
             inputs: Vec::new(),
             local_lut: None,

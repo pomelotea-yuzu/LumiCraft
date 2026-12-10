@@ -46,6 +46,7 @@ pub mod save;
 /// C32 · 三类任务统一准入与生命周期。
 pub mod scheduler;
 mod session_flow;
+pub mod skin;
 pub mod sync;
 pub mod trace;
 pub mod trial;
@@ -401,6 +402,10 @@ pub struct EditorService {
     person_slot: Mutex<person::PersonSlot>,
     /// C14 隔离测试接线：合成人物供应者；产品构建没有安装入口。
     person_provider: Mutex<Option<Arc<dyn person::PersonProvider>>>,
+    /// C15 当前代次的皮肤候选集；确认提交后才转成档库中的不可变对象。
+    skin_slot: Mutex<skin::SkinSlotState>,
+    /// C15 隔离测试接线：合成皮肤供应者；产品路径只使用 Vision 适配。
+    skin_provider: Mutex<Option<Arc<dyn skin::SkinProvider>>>,
     /// C26 同图比较会话：只持有不可变快照与独立侧别意图。
     compare: Mutex<Option<compare_flow::CompareState>>,
     /// C32 D4：发布尝试键的进程内单调源，与时间组合成跨重启不复用键。
@@ -472,6 +477,8 @@ impl EditorService {
             analysis_provider: Mutex::new(None),
             person_slot: Mutex::new(person::PersonSlot::default()),
             person_provider: Mutex::new(None),
+            skin_slot: Mutex::new(skin::SkinSlotState::default()),
+            skin_provider: Mutex::new(None),
             publish_seq: AtomicU64::new(1),
             #[cfg(test)]
             export_probe: Mutex::new(export_probe::ExportProbeSlot::default()),
@@ -1743,6 +1750,7 @@ impl EditorService {
         analysis: Option<&lumicraft_core::AnalysisBinding>,
         local_lut: Option<&lumicraft_core::VerifiedLut>,
         person: Option<&lumicraft_core::PersonMaskBinding>,
+        skin: Option<&lumicraft_core::SkinBinding>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
         self.render_with(
             source,
@@ -1755,6 +1763,7 @@ impl EditorService {
             analysis,
             local_lut,
             person,
+            skin,
             &mut None,
         )
     }
@@ -1774,26 +1783,31 @@ impl EditorService {
         analysis: Option<&lumicraft_core::AnalysisBinding>,
         local_lut: Option<&lumicraft_core::VerifiedLut>,
         person: Option<&lumicraft_core::PersonMaskBinding>,
+        skin: Option<&lumicraft_core::SkinBinding>,
         lease: &mut Option<&mut LeaseSource<'_>>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
-        let plan = match (analysis, person) {
-            (Some(binding), _) => RenderPlan::compile_with_analysis_and_local_lut(
-                snapshot,
-                target,
-                inputs,
-                binding.coverage.request(),
-                binding,
-                local_lut,
-            )?,
-            (None, Some(attachment)) => RenderPlan::compile_with_person_and_local_lut(
-                snapshot,
-                target,
-                inputs,
-                Some(attachment),
-                local_lut,
-            )?,
-            (None, None) => {
-                RenderPlan::compile_with_local_lut(snapshot, target, inputs, local_lut)?
+        let plan = if let Some(skin) = skin {
+            RenderPlan::compile_with_skin(snapshot, target, inputs, person, local_lut, Some(skin))?
+        } else {
+            match (analysis, person) {
+                (Some(binding), _) => RenderPlan::compile_with_analysis_and_local_lut(
+                    snapshot,
+                    target,
+                    inputs,
+                    binding.coverage.request(),
+                    binding,
+                    local_lut,
+                )?,
+                (None, Some(attachment)) => RenderPlan::compile_with_person_and_local_lut(
+                    snapshot,
+                    target,
+                    inputs,
+                    Some(attachment),
+                    local_lut,
+                )?,
+                (None, None) => {
+                    RenderPlan::compile_with_local_lut(snapshot, target, inputs, local_lut)?
+                }
             }
         };
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
@@ -2539,6 +2553,8 @@ pub struct FrozenExport {
     pub local_lut: Option<lumicraft_core::VerifiedLut>,
     /// C14：票内已核验的确认人物覆盖与驻留租约。
     pub person: Option<person::PersonAttachment>,
+    /// C15：票内已核验的确认皮肤精修与驻留租约。
+    pub skin: Option<crate::archive::SkinAttachment>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

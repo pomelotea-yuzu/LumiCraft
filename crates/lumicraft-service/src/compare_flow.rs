@@ -30,6 +30,9 @@ pub struct CompareView {
     pub local_lut: Option<VerifiedLut>,
     /// 本侧确认快照冻结的人物覆盖；无人物侧恒为 `None`。
     pub person: Option<crate::person::PersonAttachment>,
+    /// 本侧确认快照冻结的皮肤精修。
+    pub skin: Option<crate::archive::SkinAttachment>,
+    pub skin_slot: Option<lumicraft_core::SkinSlot>,
     /// 本侧已接纳的最大意图；对侧推进不影响这里。
     pub intent_high: u64,
 }
@@ -110,6 +113,8 @@ impl EditorService {
                 inputs: Vec::new(),
                 local_lut: None,
                 person: None,
+                skin: None,
+                skin_slot: record.document.skin.clone(),
                 intent_high: 0,
             });
         }
@@ -118,12 +123,19 @@ impl EditorService {
             let inputs = self.prepare_external(&view.snapshot.external_refs)?;
             let local_lut = self.prepare_local_lut(&view.snapshot)?;
             let person = crate::person::resolve_person_attachment(self, &view.snapshot)?;
-            prepared.push((inputs, local_lut, person));
+            let skin = crate::skin::resolve_skin_attachment(
+                self,
+                &view.snapshot,
+                view.skin_slot.as_ref(),
+                person.as_ref(),
+            )?;
+            prepared.push((inputs, local_lut, person, skin));
         }
-        for (view, (inputs, local_lut, person)) in views.iter_mut().zip(prepared) {
+        for (view, (inputs, local_lut, person, skin)) in views.iter_mut().zip(prepared) {
             view.inputs = inputs;
             view.local_lut = local_lut;
             view.person = person;
+            view.skin = skin;
         }
         let id = self
             .activation_seq
@@ -237,6 +249,7 @@ impl EditorService {
             None,
             view.local_lut.as_ref(),
             view.person.as_ref().map(|attachment| &attachment.binding),
+            view.skin.as_ref().map(|attachment| &attachment.binding),
         )?;
         let pixels = to_srgb8(&delivered, AlphaHandling::Keep);
         let expected = u64::from(pixels.width)

@@ -101,20 +101,23 @@ impl EditorService {
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
         let local_lut = self.prepare_local_lut(&snapshot)?;
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let document = self.document();
+        let skin = crate::skin::resolve_skin_attachment(
+            self,
+            &snapshot,
+            document.as_ref().and_then(|doc| doc.skin.as_ref()),
+            person.as_ref(),
+        )?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
-        let plan = match person.as_ref() {
-            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
-                &snapshot,
-                target,
-                &inputs,
-                Some(&attachment.binding),
-                local_lut.as_ref(),
-            )?,
-            None => {
-                RenderPlan::compile_with_local_lut(&snapshot, target, &inputs, local_lut.as_ref())?
-            }
-        };
+        let plan = RenderPlan::compile_with_skin(
+            &snapshot,
+            target,
+            &inputs,
+            person.as_ref().map(|attachment| &attachment.binding),
+            local_lut.as_ref(),
+            skin.as_ref().map(|attachment| &attachment.binding),
+        )?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
         let decision = gate.request_with_lut(
@@ -126,6 +129,7 @@ impl EditorService {
             inputs,
             local_lut,
             person.clone(),
+            skin.clone(),
             None,
             None,
         )?;
@@ -288,20 +292,23 @@ impl EditorService {
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
         let local_lut = self.prepare_local_lut(&snapshot)?;
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let document = self.document();
+        let skin = crate::skin::resolve_skin_attachment(
+            self,
+            &snapshot,
+            document.as_ref().and_then(|doc| doc.skin.as_ref()),
+            person.as_ref(),
+        )?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
-        let plan = match person.as_ref() {
-            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
-                &snapshot,
-                target,
-                &inputs,
-                Some(&attachment.binding),
-                local_lut.as_ref(),
-            )?,
-            None => {
-                RenderPlan::compile_with_local_lut(&snapshot, target, &inputs, local_lut.as_ref())?
-            }
-        };
+        let plan = RenderPlan::compile_with_skin(
+            &snapshot,
+            target,
+            &inputs,
+            person.as_ref().map(|attachment| &attachment.binding),
+            local_lut.as_ref(),
+            skin.as_ref().map(|attachment| &attachment.binding),
+        )?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
         let decision = gate.request_with_lut(
@@ -313,6 +320,7 @@ impl EditorService {
             inputs,
             local_lut,
             person.clone(),
+            skin.clone(),
             None,
             None,
         )?;
@@ -383,6 +391,7 @@ impl EditorService {
             task.analysis_binding.as_ref(),
             task.local_lut.as_ref(),
             task.person.as_ref().map(|attachment| &attachment.binding),
+            task.skin.as_ref().map(|attachment| &attachment.binding),
         )?;
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。

@@ -26,6 +26,7 @@ pub(crate) mod lut;
 pub(crate) mod person;
 pub(crate) mod presets;
 pub(crate) mod preview;
+pub(crate) mod skin;
 pub(crate) mod variant;
 pub(crate) mod workspace;
 

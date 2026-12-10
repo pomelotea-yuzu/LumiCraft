@@ -109,6 +109,14 @@ pub enum AnalysisError {
     MissingPersonObject,
     /// 确认覆盖对象的绑定、尺寸或内容与文档引用不符。
     PersonMaskMismatch,
+    /// 文档引用了确认皮肤对象，但本次执行没有解析到对应附件。
+    MissingSkinObject,
+    /// 确认皮肤对象的绑定、硬排除、尺寸或内容与文档引用不符。
+    SkinMaskMismatch,
+    /// 祛瑕点参数、落点或供体坐标非法。
+    SkinSpotInvalid,
+    /// 祛瑕点的目标足迹越界或落在不可靠区域。
+    SkinFootprint,
 }
 
 impl core::fmt::Display for AnalysisError {
@@ -125,6 +133,10 @@ impl core::fmt::Display for AnalysisError {
             Self::SourceSizeMismatch => "source size mismatch",
             Self::MissingPersonObject => "missing confirmed person object",
             Self::PersonMaskMismatch => "confirmed person object mismatch",
+            Self::MissingSkinObject => "missing confirmed skin object",
+            Self::SkinMaskMismatch => "confirmed skin object mismatch",
+            Self::SkinSpotInvalid => "invalid skin spot",
+            Self::SkinFootprint => "skin spot footprint",
         };
         f.write_str(text)
     }

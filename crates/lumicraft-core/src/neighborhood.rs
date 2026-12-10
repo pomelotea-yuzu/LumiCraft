@@ -271,6 +271,8 @@ pub struct SourceStages<'a> {
     pub ops: NeighborhoodOps,
     /// 修补决策表；`None` 表示无修补。
     pub repair: Option<RepairResolver<'a>>,
+    /// C15：已核对的确认皮肤输入；只在活跃精修存在时装配。
+    pub skin: Option<&'a crate::SkinBinding>,
     /// 执行期的中止检查：在源块之间与修补候选之间被查询。
     pub cancel: Option<&'a dyn Fn() -> bool>,
 }
@@ -280,6 +282,7 @@ impl core::fmt::Debug for SourceStages<'_> {
         f.debug_struct("SourceStages")
             .field("ops", &self.ops)
             .field("repair", &self.repair.is_some())
+            .field("skin", &self.skin.is_some())
             .field("cancel", &self.cancel.is_some())
             .finish()
     }
@@ -294,18 +297,22 @@ impl<'a> SourceStages<'a> {
 
     /// 按计划与工作图建一份源阶段配置（预览、整幅导出用这一份）。
     #[must_use]
-    pub fn of(plan: &crate::plan::RenderPlan, input: &'a WorkingImage) -> Option<SourceStages<'a>> {
+    pub fn of(
+        plan: &'a crate::plan::RenderPlan,
+        input: &'a WorkingImage,
+    ) -> Option<SourceStages<'a>> {
         Self::of_config(plan.config(), input)
     }
 
     /// 从编译配置取源阶段：预览与导出只认同一份带值算子与修补点。
     pub(crate) fn of_config(
-        config: &crate::plan::ImagingConfig,
+        config: &'a crate::plan::ImagingConfig,
         input: &'a WorkingImage,
     ) -> Option<SourceStages<'a>> {
         let ops = config.neighborhood().unwrap_or_default();
         let spots = config.repair_spots();
-        if ops.is_identity() && spots.is_empty() {
+        let skin = config.skin();
+        if ops.is_identity() && spots.is_empty() && skin.is_none() {
             return None;
         }
         Some(Self {
@@ -315,6 +322,7 @@ impl<'a> SourceStages<'a> {
             } else {
                 Some(RepairResolver::new(input, spots))
             },
+            skin,
             cancel: None,
         })
     }
@@ -357,13 +365,28 @@ pub fn process_core(
     stages: &SourceStages<'_>,
     apply_point: impl Fn(&mut [f32; 3]),
 ) -> Result<Vec<[f32; 4]>, ExecError> {
+    process_core_dyn(image, core, stages, &apply_point)
+}
+
+fn process_core_dyn(
+    image: &WorkingImage,
+    core: PixelRegion,
+    stages: &SourceStages<'_>,
+    apply_point: &dyn Fn(&mut [f32; 3]),
+) -> Result<Vec<[f32; 4]>, ExecError> {
     // 块之间可中止：被要求停手时不产出半块像素。
     if stages.is_cancelled() {
         return Err(ExecError::Cancelled);
     }
     let ops = stages.ops;
     let radii = ops.radii();
-    let halo = ops.total_halo();
+    // C15：柔肤的小／大半径还要额外读到前序块；不为区域请求物化整图。
+    let skin_halo = if stages.skin.is_some() {
+        crate::SKIN_HALO
+    } else {
+        0
+    };
+    let halo = ops.total_halo().saturating_add(skin_halo);
     let bounds = (image.width(), image.height());
     let input_rect = padded_region(core, halo, bounds);
     let mut current = BlockBuffer::load(image, input_rect, &apply_point);
@@ -375,10 +398,26 @@ pub fn process_core(
     }
     for (index, stage) in stage_list(ops).into_iter().enumerate() {
         // 本阶段只交付「核心 + 余下半径」，其窗口恰好落在上一步的有效区内
-        let out_rect = stage_input_region(core, &radii, index + 1, bounds);
+        let out_rect = if skin_halo == 0 {
+            stage_input_region(core, &radii, index + 1, bounds)
+        } else {
+            let remaining: u32 = radii[index + 1..].iter().sum();
+            padded_region(core, remaining.saturating_add(skin_halo), bounds)
+        };
         apply_stage(&current, current_rect, out_rect, stage, &mut scratch)?;
         std::mem::swap(&mut current, &mut scratch);
         current_rect = out_rect;
+    }
+    if let Some(skin) = stages.skin {
+        apply_skin_stage(
+            image,
+            &mut current,
+            current_rect,
+            core,
+            skin,
+            stages,
+            apply_point,
+        );
     }
     let mut out = Vec::with_capacity(area(core));
     for y in core.y..core.y + core.height {
@@ -430,6 +469,194 @@ fn apply_repair_stage(
             buffer.set(x, y, finish(rgb, original[3]));
         }
     }
+}
+
+/// C15 的限域精修阶段：先用「C08 后、C15 前」的同一份输入处理祛瑕点，
+/// 再按有效皮肤权重做保纹理柔肤和独立肤色；保护区与该范围外像素不动。
+#[allow(
+    clippy::too_many_lines,
+    clippy::collapsible_if,
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "坐标与半径来自已校验的 S 网格，权重与增益的中间量按设计公式求值"
+)]
+fn apply_skin_stage(
+    image: &WorkingImage,
+    buffer: &mut BlockBuffer,
+    rect: PixelRegion,
+    core: PixelRegion,
+    binding: &crate::SkinBinding,
+    stages: &SourceStages<'_>,
+    apply_point: &dyn Fn(&mut [f32; 3]),
+) {
+    let params = binding.params();
+    // 1) 限域点祛瑕：同一不可变输入上按冻结的供体坐标取色，按稳定 ID 顺序叠加。
+    for spot in binding.spots() {
+        let Some((donor_x, donor_y)) = spot.donor else {
+            continue;
+        };
+        if donor_x < 0.0
+            || donor_y < 0.0
+            || donor_x >= image.width() as f32
+            || donor_y >= image.height() as f32
+        {
+            continue;
+        }
+        let donor = post_c08_pixel(image, donor_x as u32, donor_y as u32, stages, apply_point);
+        let Some(donor) = donor else { continue };
+        let x0 = core.x.max((spot.x - spot.radius).max(0.0) as u32);
+        let x1 = (core.x + core.width).min((spot.x + spot.radius) as u32 + 1);
+        let y0 = core.y.max((spot.y - spot.radius).max(0.0) as u32);
+        let y1 = (core.y + core.height).min((spot.y + spot.radius) as u32 + 1);
+        for y in y0..y1.min(image.height()) {
+            for x in x0..x1.min(image.width()) {
+                let distance = ((x as f32 + 0.5 - spot.x).hypot(y as f32 + 0.5 - spot.y)).abs();
+                if distance >= spot.radius {
+                    continue;
+                }
+                let weight = crate::skin_weight_at_pixel(binding, x, y);
+                let alpha = (1.0 - distance / spot.radius) * weight;
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let px = buffer.get(x, y);
+                if px[3] <= 0.0 {
+                    continue;
+                }
+                buffer.set(
+                    x,
+                    y,
+                    [
+                        px[0] + (donor[0] - px[0]) * alpha,
+                        px[1] + (donor[1] - px[1]) * alpha,
+                        px[2] + (donor[2] - px[2]) * alpha,
+                        px[3],
+                    ],
+                );
+            }
+        }
+    }
+    if params.smooth <= 0.0 && params.cool_warm == 0.0 && params.reduce_red <= 0.0 {
+        return;
+    }
+    // 2) 保纹理柔肤：以有效皮肤权重作分母，分别求小／大半径亮度均值。
+    let width = rect.width as usize;
+    let height = rect.height as usize;
+    let stride = width + 1;
+    let mut sum = vec![0.0f64; stride * (height + 1)];
+    let mut weight_sum = vec![0.0f64; stride * (height + 1)];
+    for row in 0..height {
+        for col in 0..width {
+            let x = rect.x + col as u32;
+            let y = rect.y + row as u32;
+            let weight = crate::skin_weight_at_pixel(binding, x, y);
+            let px = buffer.get(x, y);
+            let value = if px[3] > 0.0 {
+                f64::from(luma(px)) * f64::from(weight)
+            } else {
+                0.0
+            };
+            sum[(row + 1) * stride + col + 1] =
+                value + sum[row * stride + col + 1] + sum[(row + 1) * stride + col]
+                    - sum[row * stride + col];
+            weight_sum[(row + 1) * stride + col + 1] = f64::from(weight)
+                + weight_sum[row * stride + col + 1]
+                + weight_sum[(row + 1) * stride + col]
+                - weight_sum[row * stride + col];
+        }
+    }
+    let mean_with = |x: u32, y: u32, radius: u32| -> Option<f64> {
+        let col = x.checked_sub(rect.x)? as usize;
+        let row = y.checked_sub(rect.y)? as usize;
+        if col >= width || row >= height {
+            return None;
+        }
+        let r = radius as usize;
+        let x0 = col.saturating_sub(r);
+        let y0 = row.saturating_sub(r);
+        let x1 = (col + r + 1).min(width);
+        let y1 = (row + r + 1).min(height);
+        let total = sum[y1 * stride + x1] - sum[y0 * stride + x1] - sum[y1 * stride + x0]
+            + sum[y0 * stride + x0];
+        let weight = weight_sum[y1 * stride + x1]
+            - weight_sum[y0 * stride + x1]
+            - weight_sum[y1 * stride + x0]
+            + weight_sum[y0 * stride + x0];
+        if weight <= 1e-6 {
+            None
+        } else {
+            Some(total / weight)
+        }
+    };
+    for y in core.y..core.y + core.height {
+        for x in core.x..core.x + core.width {
+            let weight = crate::skin_weight_at_pixel(binding, x, y);
+            if weight <= 0.0 {
+                continue;
+            }
+            let px = buffer.get(x, y);
+            if px[3] <= 0.0 {
+                continue;
+            }
+            let mut rgb = [px[0], px[1], px[2]];
+            if params.smooth > 0.0 {
+                if let (Some(small), Some(large)) = (
+                    mean_with(x, y, 2),
+                    mean_with(x, y, crate::SKIN_SMOOTH_RADIUS),
+                ) {
+                    let delta =
+                        ((large - small) * f64::from(params.smooth) * f64::from(weight)) as f32;
+                    let delta = delta.clamp(-0.02, 0.02);
+                    for channel in &mut rgb {
+                        *channel = (*channel + delta).max(0.0);
+                    }
+                }
+            }
+            // 肤色：冷暖与减红按有效权重分别作用，不把肤色拉向固定目标。
+            let warm = params.cool_warm * weight;
+            let red = params.reduce_red * weight;
+            let gain_r = (1.0 + warm * 0.04 - red * 0.10).max(0.5);
+            let gain_b = (1.0 - warm * 0.06).max(0.5);
+            let gain_g = 1.0 + warm * 0.01 - red * 0.02;
+            buffer.set(
+                x,
+                y,
+                [rgb[0] * gain_r, rgb[1] * gain_g, rgb[2] * gain_b, px[3]],
+            );
+        }
+    }
+}
+
+/// 取「C08 后、C15 前」的一枚像素：用小核心重跑同一套点算子与源阶段，
+/// 不物化整张中间图；供祛瑕点按原票读取安全供体。
+fn post_c08_pixel(
+    image: &WorkingImage,
+    x: u32,
+    y: u32,
+    stages: &SourceStages<'_>,
+    apply_point: &dyn Fn(&mut [f32; 3]),
+) -> Option<[f32; 4]> {
+    let upstream = SourceStages {
+        ops: stages.ops,
+        repair: stages
+            .repair
+            .as_ref()
+            .map(|resolver| RepairResolver::new(image, resolver.spots())),
+        cancel: None,
+        skin: None,
+    };
+    let core = PixelRegion {
+        x,
+        y,
+        width: 1,
+        height: 1,
+    };
+    process_core_dyn(image, core, &upstream, apply_point)
+        .ok()?
+        .first()
+        .copied()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1302,6 +1529,8 @@ mod tests {
                 ops,
                 repair: None,
                 cancel: None,
+
+                skin: None,
             },
             |_| {},
         )
@@ -1378,6 +1607,8 @@ mod tests {
             },
             repair: None,
             cancel: Some(&cancel),
+
+            skin: None,
         };
         let error = process_core(&image, core, &stages, |_| {}).unwrap_err();
         assert!(matches!(error, ExecError::Cancelled), "块之间必须可中止");
@@ -1669,6 +1900,8 @@ mod tests {
                     ops,
                     repair: None,
                     cancel: None,
+
+                    skin: None,
                 },
                 |_| {},
             )

@@ -70,6 +70,7 @@ import {
 import { createExportController } from "./export_controller.js";
 import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
+import { createSkinController } from "./skin_controller.js";
 import {
   clampOutputRegion,
   composePatches,
@@ -316,6 +317,8 @@ const readEditorContext = () => ({
   revision: state.revision,
   workspaceState: state.workspaceState,
   sessionToken: state.sessionToken,
+  skinSlot: current()?.skin ?? null,
+  sourceSize: state.mapping?.source ?? null,
 });
 
 const exportController = createExportController({
@@ -360,6 +363,22 @@ const lutPanel = createLutPanel({
   },
   requestPreview: () => requestPreview(),
   refreshStatus: () => refreshStatus(),
+});
+
+const skinController = createSkinController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  status: (text) => status(text),
+  clearError: () => clearError(),
+  fail: (message) => fail(message),
+  applyRevision: (out) => {
+    state.revision = out.revision;
+    state.editGeneration = out.revision;
+  },
+  requestPreview: () => requestPreview(),
+  refreshStatus: () => refreshStatus(),
+  refreshPanel: () => refreshPanel(),
 });
 
 function fail(message) {
@@ -656,6 +675,7 @@ function syncLocalPanel(doc) {
   radialControlsEl.hidden = kind !== "radial";
   brushControlsEl.hidden = state.localTool !== "brush" && kind !== "brush";
   personControlsEl.hidden = state.localTool !== "person";
+  skinController.setVisible(state.localTool === "skin");
   for (const btn of document.querySelectorAll("[data-local-tool]")) {
     btn.dataset.active = btn.dataset.localTool === state.localTool ? "1" : "0";
   }
@@ -675,6 +695,7 @@ function syncLocalPanel(doc) {
     radial: "从中心拖出椭圆；拖动轴端点改形状，羽化在下方。",
     brush: "在画面上涂抹；勾选擦除可修边，一次松手是一笔。",
     person: "单人照离线检测；查看覆盖后点「应用」，只改当前方案的人物区。",
+    skin: "先识别皮肤并显式应用；画布点击落祛瑕点，拖动移动，Alt+点击删除。",
   };
   localHintEl.textContent = hints[state.localTool];
   syncPersonPanel();
@@ -1591,8 +1612,27 @@ function drawOverlay() {
     octx.setLineDash([]);
   }
   if (state.tool === "gradient" && state.localTool === "person") drawPersonCandidates();
+  else if (state.tool === "gradient" && state.localTool === "skin") drawSkinSpots();
   else if (state.tool === "gradient") drawRegionOverlay(doc);
   if (state.tool === "repair") drawRepairOverlay(doc);
+}
+
+/** 只在肤质工具下画祛瑕点标记：标记不进成片，也不进导出。 */
+function drawSkinSpots() {
+  const m = state.mapping;
+  if (!m || state.compare || !state.composition) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  for (const spot of skinController.spots()) {
+    if (!Number.isFinite(spot.x) || !Number.isFinite(spot.y)) continue;
+    const visible = geometrySourceToVisible(state.composition, { x: spot.x, y: spot.y }, state.compositionMode);
+    const center = composedToDevice(m, visible);
+    const selected = spot.id === skinController.activeSpot();
+    octx.lineWidth = selected ? 2.5 : 1.5;
+    octx.strokeStyle = selected ? "#f2c14e" : "rgba(242,193,78,0.65)";
+    octx.beginPath();
+    octx.arc(center.x, center.y, Math.max(3, spot.radius * scale), 0, Math.PI * 2);
+    octx.stroke();
+  }
 }
 
 /** 只在修补工具下画修补标记：足迹圈与选中点高亮。标记不进成片，也不进导出。 */
@@ -2006,6 +2046,10 @@ canvas.addEventListener("pointerdown", async (event) => {
         drag.sent = true;
         await applyPatches([brushPatch(drag)]);
       }
+    } else if (state.tool === "gradient" && state.localTool === "skin") {
+      if (skinController.onPointerDown(pointerSource(event), event)) {
+        canvas.setPointerCapture(event.pointerId);
+      }
     } else if (state.tool === "repair") {
       canvas.setPointerCapture(event.pointerId);
       const drag = repairDown(event);
@@ -2042,6 +2086,7 @@ canvas.addEventListener("pointermove", (event) => {
     scheduleOverlay();
     return;
   }
+  if (state.localTool === "skin" && skinController.onPointerMove(pointerSource(event))) return;
   if (!state.pendingPointer) return;
   const drag = state.pendingPointer;
   const doc = current();
@@ -2094,6 +2139,7 @@ async function endPointerDrag() {
 }
 
 canvas.addEventListener("pointerup", async () => {
+  if (state.localTool === "skin" && skinController.onPointerUp()) return;
   if (state.levelLine) {
     const line = state.levelLine;
     state.levelLine = null;

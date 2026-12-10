@@ -26,6 +26,7 @@ pub mod param;
 pub mod pipeline;
 pub mod plan;
 pub mod repair;
+pub mod skin;
 pub mod tiles;
 pub mod work;
 
@@ -48,8 +49,8 @@ pub use document::{
     FINE_ANGLE_LIMIT_TENTHS, Framing, GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand,
     LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument,
     LinearGradient, MAX_QUARTER_TURNS, PERSON_DOCUMENT_SCHEMA_VERSION,
-    PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, ToneCurve, local_exposure_spec,
-    migrate_gradient,
+    PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, SKIN_DOCUMENT_SCHEMA_VERSION,
+    ToneCurve, local_exposure_spec, migrate_gradient,
 };
 pub use exec::{
     Composition, ExecError, execute, execute_composed, execute_full_band,
@@ -96,6 +97,12 @@ pub use repair::{
     DEFAULT_REPAIR_RADIUS, MAX_REPAIR_RADIUS, MAX_REPAIR_SPOTS, MIN_REPAIR_RADIUS, RepairSpot,
     RepairSpotId, canonical_spots, validate_spots,
 };
+pub use skin::{
+    SKIN_COVERAGE_RESULT_TYPE, SKIN_HALO, SKIN_MAPPING_VERSION, SKIN_MASK_SCHEMA_VERSION,
+    SKIN_MAX_RADIUS, SKIN_MAX_SPOTS, SKIN_MIN_RADIUS, SKIN_OPERATOR_VERSION, SKIN_RESULT_VERSION,
+    SKIN_SMOOTH_RADIUS, SkinBinding, SkinMask, SkinMaskRef, SkinParams, SkinSlot, SkinSpot,
+    SkinStroke, bake_strokes, extend_skin_canonical, weight_at_pixel as skin_weight_at_pixel,
+};
 pub use tiles::{
     DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, InputFootprint, SamplingGrid, TileGrid, WorkKey,
     input_footprint_for, plan_stroke_signature, prefix_dependencies, region_local_signature,
@@ -117,6 +124,9 @@ pub const LUT_ENGINE_VERSION: &str = "0.6.0";
 /// C14 的存档标签：只标记文档含人物区。成像与显影身份仍按基础语义计算，
 /// 确认覆盖的内容与映射由配方另追加身份。
 pub const PERSON_ENGINE_VERSION: &str = "0.7.0";
+
+/// C15 的存档标签：只标记文档含人像精修槽，显影前缀仍按基础语义计算。
+pub const SKIN_ENGINE_VERSION: &str = "0.8.0";
 
 /// C07 写出的引擎版本（文档 schema 3，多选区局部调整）。
 pub const PREVIOUS_ENGINE_VERSION: &str = "0.4.0";

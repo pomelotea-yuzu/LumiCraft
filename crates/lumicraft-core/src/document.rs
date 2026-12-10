@@ -40,6 +40,8 @@ pub const LUT_DOCUMENT_SCHEMA_VERSION: u32 = 5;
 /// C14 的文档 schema：方案含人物区（含停用）才用 v6；无人物的旧方案仍写 v4／v5。
 /// 有版本的确认覆盖本体单独存档，不内联进文档。
 pub const PERSON_DOCUMENT_SCHEMA_VERSION: u32 = 6;
+/// C15：文档含已确认人像精修槽的存档 schema；仍可与人物区、LUT 共存。
+pub const SKIN_DOCUMENT_SCHEMA_VERSION: u32 = 7;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -867,6 +869,10 @@ pub struct EditDocument {
     /// C13：本地 LUT 槽。只有引用、解释与强度；`None` 表示没有选过本地 LUT。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_lut: Option<LocalLutRef>,
+    /// C15：当前方案的确认人像精修槽。只有引用、S 笔迹、点、参数与总开关；
+    /// 皮肤对象本体在档库，不内联在文档里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<crate::SkinSlot>,
 }
 
 impl Default for EditDocument {
@@ -881,6 +887,7 @@ impl Default for EditDocument {
             curves: Curves::default(),
             color_mix: ColorMix::default(),
             local_lut: None,
+            skin: None,
         }
     }
 }
@@ -903,6 +910,7 @@ impl EditDocument {
             && self.curves.is_neutral()
             && self.color_mix.is_neutral()
             && self.local_lut.is_none()
+            && self.skin.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -915,10 +923,20 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含人物区 v6，有 LUT 槽 v5，其余 v4。
+    /// 选中或清除人像精修槽，并同步文档 schema 标签。
+    #[must_use]
+    pub fn with_skin(mut self, slot: Option<crate::SkinSlot>) -> Self {
+        self.skin = slot;
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.has_person_region() {
+        if self.skin.is_some() {
+            crate::SKIN_DOCUMENT_SCHEMA_VERSION
+        } else if self.has_person_region() {
             PERSON_DOCUMENT_SCHEMA_VERSION
         } else if self.local_lut.is_some() {
             LUT_DOCUMENT_SCHEMA_VERSION
@@ -951,6 +969,21 @@ impl EditDocument {
         }
         if let Some(slot) = self.local_lut.as_ref() {
             slot.validate().map_err(DocumentError::LocalLut)?;
+        }
+        if let Some(slot) = self.skin.as_ref() {
+            slot.params
+                .validate()
+                .map_err(|_| DocumentError::Malformed)?;
+            if slot.object_id.is_empty()
+                || slot.person_object_id.is_empty()
+                || slot.spots.len() > crate::SKIN_MAX_SPOTS
+            {
+                return Err(DocumentError::Malformed);
+            }
+            for spot in &slot.spots {
+                spot.validate(extent)
+                    .map_err(|_| DocumentError::Malformed)?;
+            }
         }
         validate_global_params(&self.global, source, &GLOBAL_PARAM_KEYS)?;
         self.framing.validate()?;
@@ -1018,6 +1051,7 @@ impl EditDocument {
             && normalized.curves.is_neutral()
             && normalized.color_mix.is_neutral()
             && normalized.local_lut.is_none()
+            && normalized.skin.is_none()
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -1054,6 +1088,9 @@ impl EditDocument {
             parts.push(crate::plan::canonical_value(value));
         }
         if let Some(slot) = self.local_lut.as_ref() {
+            parts.extend(slot.canonical());
+        }
+        if let Some(slot) = self.skin.as_ref() {
             parts.extend(slot.canonical());
         }
         parts
@@ -1233,6 +1270,7 @@ impl C06Document {
             curves: self.curves,
             color_mix: self.color_mix,
             local_lut: None,
+            skin: None,
         }
     }
 }
@@ -1306,6 +1344,7 @@ impl PreviousDocument {
             curves: self.curves,
             color_mix: self.color_mix,
             local_lut: None,
+            skin: None,
         }
     }
 }

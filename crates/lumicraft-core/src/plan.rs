@@ -28,6 +28,7 @@ use crate::grid::PixelRegion;
 use crate::local::LocalRegion;
 use crate::lut::{LocalLutBinding, LocalLutRef, LutError, VerifiedLut};
 use crate::param::{ParamSet, ParamValue, SourceKind};
+use crate::skin::extend_skin_canonical;
 
 /// 已核对源内容的摘要身份。由 `lumicraft-io` 在字节进、SHA-256 算完之后交进来，
 /// core 自己从不打开文件——这条边界让"按计划重开路径"在类型上不可能出现。
@@ -88,6 +89,7 @@ impl ImageVersions {
                 | crate::ENGINE_VERSION
                 | crate::LUT_ENGINE_VERSION
                 | crate::PERSON_ENGINE_VERSION
+                | crate::SKIN_ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -122,6 +124,9 @@ impl ImageVersions {
             crate::document::PERSON_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::PERSON_ENGINE_VERSION
             }
+            crate::document::SKIN_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::SKIN_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -133,7 +138,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.local_regions.iter().any(|region| {
+            if document.skin.is_some() {
+                crate::SKIN_ENGINE_VERSION.to_string()
+            } else if document.local_regions.iter().any(|region| {
                 matches!(region.geometry, crate::local::RegionGeometry::Person { .. })
             }) {
                 crate::PERSON_ENGINE_VERSION.to_string()
@@ -295,6 +302,8 @@ pub enum PlanStep {
     Texture { amount: f32 },
     /// 锐化：小半径亮度残差（C08）。在质感之后、曲线之前。
     Sharpen { amount: f32 },
+    /// C15：限域点祛瑕 → 保纹理柔肤 → 肤色。固定在 C08 源阶段后、曲线／LUT 前。
+    SkinRefinement,
     /// **显影后**的局部调整：按源坐标权重在线性工作 RGB 上乘 `2^(Σ w×指数)`，alpha 不变。
     ///
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
@@ -340,6 +349,7 @@ impl PlanStep {
             Self::Clarity { .. } => "working.clarity",
             Self::Texture { .. } => "working.texture",
             Self::Sharpen { .. } => "working.sharpen",
+            Self::SkinRefinement => "working.skin_refinement",
             Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
             Self::Composite => "working.composite",
@@ -412,6 +422,12 @@ impl PlanStep {
             | Self::Clarity { .. }
             | Self::Texture { .. }
             | Self::Sharpen { .. } => ("none", FootprintKind::FiniteNeighborhood, true, "block"),
+            Self::SkinRefinement => (
+                "skin.coverage+person",
+                FootprintKind::FiniteNeighborhood,
+                true,
+                "block",
+            ),
             Self::LocalAdjustments => ("none", FootprintKind::PerPixel, false, "block"),
             Self::Curves => ("none", FootprintKind::PerPixel, false, "block"),
             Self::Composite => (
@@ -552,7 +568,7 @@ impl ImagingSnapshot {
     fn imaging_engine(&self) -> &str {
         if matches!(
             self.versions.engine.as_str(),
-            crate::LUT_ENGINE_VERSION | crate::PERSON_ENGINE_VERSION
+            crate::LUT_ENGINE_VERSION | crate::PERSON_ENGINE_VERSION | crate::SKIN_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1050,6 +1066,8 @@ pub struct ImageRecipe {
     composite: Option<CompositeBinding>,
     /// C13：已核验的单 LUT 步骤；零强度与无槽都不装配。
     local_lut: Option<LocalLutBinding>,
+    /// C15：已核对的确认皮肤覆盖与精修参数；未启用或全中性时不装配。
+    skin: Option<crate::SkinBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -1071,6 +1089,7 @@ impl ImageRecipe {
         person: Option<&PersonMaskBinding>,
         composite: Option<(&CompositeBinding, &AnalysisRequestKey)>,
         local_lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
     ) -> Result<Self, PlanError> {
         let references = &snapshot.external_refs;
         if references.len() > 1 {
@@ -1116,10 +1135,11 @@ impl ImageRecipe {
             }
             None => None,
         };
+        // C14 几何即使局部效果参数全零也仍可被 C15 消费；只按启用与几何有效性判定。
         let person_regions = snapshot
             .local_regions
             .iter()
-            .filter(|region| region.is_effective())
+            .filter(|region| region.enabled && region.geometry.is_effective())
             .filter_map(|region| match &region.geometry {
                 crate::local::RegionGeometry::Person { object_id, .. } => Some(object_id.as_str()),
                 _ => None,
@@ -1136,6 +1156,21 @@ impl ImageRecipe {
                 return Err(PlanError::Analysis(AnalysisError::MissingPersonObject));
             }
         }
+        // C15：槽中期望的人物对象必须与方案一致；皮肤附件不能自证绑定。
+        // 总关或全中性且无点时，不查皮肤对象、不追加身份。
+        let skin_binding = skin
+            .filter(|binding| !binding.params().is_neutral() || !binding.spots().is_empty())
+            .map(|binding| {
+                let reference = binding.mask().reference();
+                if reference.source_hex != snapshot.source.as_hex()
+                    || reference.develop_key != snapshot.develop_key()
+                    || !person_regions.contains(&reference.person_object_id.as_str())
+                {
+                    return Err(PlanError::Analysis(AnalysisError::SkinMaskMismatch));
+                }
+                Ok(binding.clone())
+            })
+            .transpose()?;
         // 复合绑定在曲线后、混色前插入唯一一个类型化步骤；校验请求键与内容自洽。
         let composite_binding = match composite {
             Some((binding, expected)) => {
@@ -1148,6 +1183,24 @@ impl ImageRecipe {
             None => None,
         };
         let mut steps = snapshot.steps();
+        if skin_binding.is_some() {
+            // 即使曲线中性也要有确定的锚点：C08 源阶段之后、曲线／LUT 之前。
+            let at = steps
+                .iter()
+                .rposition(|step| {
+                    matches!(
+                        step,
+                        PlanStep::RepairSpots
+                            | PlanStep::Denoise { .. }
+                            | PlanStep::Dehaze { .. }
+                            | PlanStep::Clarity { .. }
+                            | PlanStep::Texture { .. }
+                            | PlanStep::Sharpen { .. }
+                    )
+                })
+                .map_or(0, |index| index + 1);
+            steps.insert(at, PlanStep::SkinRefinement);
+        }
         if composite_binding.is_some() {
             Self::insert_composite_step(&mut steps);
         }
@@ -1171,6 +1224,9 @@ impl ImageRecipe {
         }
         if let Some(binding) = person_binding.as_ref() {
             extend_person_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = skin_binding.as_ref() {
+            extend_skin_canonical(&mut canonical, binding);
         }
         if let Some(binding) = composite_binding.as_ref() {
             extend_composite_canonical(&mut canonical, binding);
@@ -1217,6 +1273,7 @@ impl ImageRecipe {
             person: person_binding,
             composite: composite_binding,
             local_lut: local_lut_binding,
+            skin: skin_binding,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -1352,6 +1409,11 @@ impl ImageRecipe {
         self.local_lut.as_ref()
     }
 
+    /// C15：已核对的确认皮肤输入；未启用或全中性时恒为 `None`。
+    pub(crate) const fn skin(&self) -> Option<&crate::SkinBinding> {
+        self.skin.as_ref()
+    }
+
     #[cfg(test)]
     pub(crate) const fn probe(&self) -> Option<f32> {
         self.probe
@@ -1387,7 +1449,7 @@ impl ImageRecipe {
         inputs: &[Arc<BoundInput>],
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, None, None)
+        Self::of(snapshot, inputs, None, None, None, None, None)
     }
 
     /// 带已核验单 LUT 附件的配方编译：文档引用与附件的规范内容、解释必须吻合。
@@ -1403,7 +1465,7 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, None, lut)
+        Self::of(snapshot, inputs, None, None, None, lut, None)
     }
 
     /// 带已确认分析绑定的配方编译。期望键由服务侧从确切修订独立推导，附件不能自证。
@@ -1424,7 +1486,7 @@ impl ImageRecipe {
         {
             return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
         }
-        Self::of(snapshot, inputs, Some(binding), None, None, None)
+        Self::of(snapshot, inputs, Some(binding), None, None, None, None)
     }
 
     /// 带显式复合绑定的配方编译：覆盖度请求键由服务侧独立推导，附件不能自证。
@@ -1446,6 +1508,7 @@ impl ImageRecipe {
             None,
             Some((binding, expected)),
             None,
+            None,
         )
     }
 
@@ -1462,7 +1525,15 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, Some((binding, expected)), lut)
+        Self::of(
+            snapshot,
+            inputs,
+            None,
+            None,
+            Some((binding, expected)),
+            lut,
+            None,
+        )
     }
 
     /// 同时带分析绑定与单 LUT 附件的窄编译入口。
@@ -1484,7 +1555,7 @@ impl ImageRecipe {
         {
             return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
         }
-        Self::of(snapshot, inputs, Some(binding), None, None, lut)
+        Self::of(snapshot, inputs, Some(binding), None, None, lut, None)
     }
 
     /// 同时带分析与复合绑定的窄编译入口（复合夹具可叠加确认蒙版）。
@@ -1514,6 +1585,7 @@ impl ImageRecipe {
             None,
             Some((composite, composite_expected)),
             None,
+            None,
         )
     }
 
@@ -1530,7 +1602,24 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, person, None, lut)
+        Self::of(snapshot, inputs, None, person, None, lut, None)
+    }
+
+    /// C15 正式配方入口：人物覆盖、单 LUT 与确认皮肤精修共用一份目标无关配方。
+    /// 皮肤对象缺失、人物依赖不符或点与方案不一致都在此明确失败。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_person_and_local_lut`]，外加皮肤引用或参数不合法。
+    pub fn compile_with_skin(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, person, None, lut, skin)
     }
 }
 
@@ -1657,6 +1746,23 @@ impl RenderPlan {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_person_and_local_lut(snapshot, inputs, person, lut)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// C15 正式目标计划入口：确认皮肤精修与人物、LUT 共用同一配方和目标几何。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_skin`] 与目标几何错误。
+    pub fn compile_with_skin(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_skin(snapshot, inputs, person, lut, skin)?;
         Self::from_recipe(recipe, snapshot, target)
     }
 

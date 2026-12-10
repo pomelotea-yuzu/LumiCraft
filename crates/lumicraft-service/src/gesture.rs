@@ -74,6 +74,8 @@ pub enum EditPatch {
     ColorMix(ColorMix),
     /// C13：一个方案的本地 LUT 槽整体替换；`None` 表示移除。
     LocalLut(Option<lumicraft_core::LocalLutRef>),
+    /// C15：一个方案的确认精修槽整体替换；`None` 表示停用并移除。
+    Skin(Option<lumicraft_core::SkinSlot>),
 }
 
 /// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
@@ -1049,6 +1051,24 @@ fn apply_patch(
                     .map_err(|error| LedgerError::Document(DocumentError::LocalLut(error)))?;
             }
             next = next.with_local_lut(slot.clone());
+        }
+        EditPatch::Skin(slot) => {
+            if let Some(slot) = slot {
+                slot.params
+                    .validate()
+                    .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+                if slot.object_id.is_empty()
+                    || slot.person_object_id.is_empty()
+                    || slot.spots.len() > lumicraft_core::SKIN_MAX_SPOTS
+                {
+                    return Err(LedgerError::Document(DocumentError::Malformed));
+                }
+                for spot in &slot.spots {
+                    spot.validate(extent)
+                        .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+                }
+            }
+            next = next.with_skin(slot.clone());
         }
     }
     Ok(next)

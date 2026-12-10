@@ -775,6 +775,7 @@
             <button data-local-tool="radial">径向</button>
             <button data-local-tool="brush">画笔</button>
             <button data-local-tool="person">人物</button>
+            <button data-local-tool="skin">肤质</button>
           </div>
           <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
           <div id="region-list" role="listbox" aria-label="局部选区"></div>
@@ -791,6 +792,34 @@
             </div>
             <div id="person-candidates" role="listbox" aria-label="人物候选"></div>
             <p class="tool-hint" id="person-status">检测在设备上离线进行，浏览候选不会改动照片。</p>
+          </div>
+          <div id="skin-controls" hidden>
+            <div class="tool-row">
+              <button id="skin-detect" type="button">识别皮肤</button>
+              <button id="skin-apply" type="button" disabled>应用精修</button>
+              <button id="skin-disable" type="button" disabled>停用</button>
+            </div>
+            <div id="skin-candidates" role="listbox" aria-label="皮肤候选"></div>
+            <div class="tool-row">
+              <label>柔肤
+                <input id="skin-smooth" type="range" min="0" max="1" step="0.05" value="0" />
+                <output id="skin-smooth-out">0.00</output>
+              </label>
+              <label>冷暖
+                <input id="skin-warm" type="range" min="-1" max="1" step="0.05" value="0" />
+                <output id="skin-warm-out">0.00</output>
+              </label>
+              <label>减红
+                <input id="skin-red" type="range" min="0" max="1" step="0.05" value="0" />
+                <output id="skin-red-out">0.00</output>
+              </label>
+              <label>点半径
+                <input id="skin-radius" type="range" min="1" max="48" step="1" value="8" />
+                <output id="skin-radius-out">8</output>
+              </label>
+            </div>
+            <div id="skin-spots" role="listbox" aria-label="祛瑕点"></div>
+            <p class="tool-hint" id="skin-status">先确认人物范围，再离线识别皮肤；候选不会改动照片。</p>
           </div>
           <div id="radial-controls" class="tool-row" hidden>
             <label>羽化

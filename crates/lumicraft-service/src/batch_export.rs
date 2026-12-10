@@ -116,6 +116,8 @@ pub struct ExportTicket {
     pub local_lut: Option<lumicraft_core::VerifiedLut>,
     /// C14：接纳时冻结的确认人物覆盖；派工与重试只认票内绑定。
     pub person: Option<crate::person::PersonAttachment>,
+    /// C15：接纳时冻结的确认皮肤精修与依赖；执行与重试只认票内绑定。
+    pub skin: Option<crate::archive::SkinAttachment>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -240,6 +242,8 @@ pub struct RetiredTicket {
     pub variant_id: Option<String>,
     pub revision_token: Option<String>,
     pub snapshot: ImagingSnapshot,
+    pub skin: Option<crate::archive::SkinAttachment>,
+    pub skin_slot: Option<lumicraft_core::SkinSlot>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -351,6 +355,7 @@ impl EditorService {
             current_variant,
             current_token,
             current_snapshot,
+            current_skin_slot,
         ) = {
             let state = lock(&self.state)?;
             let group = state
@@ -396,6 +401,7 @@ impl EditorService {
                 state.variant.as_ref().map(|v| v.variant_id.clone()),
                 state.variant.as_ref().map(|v| v.revision_token.clone()),
                 snapshot,
+                ledger.confirmed().skin.clone(),
             )
         };
         let ids = resolve_scope(&group, &req.current_photo_id, &req.scope)?;
@@ -421,13 +427,14 @@ impl EditorService {
         for (entry, file_name) in entries.iter().zip(names) {
             let is_current = entry.photo_id == req.current_photo_id;
             // 当前项在同一状态锁内已取到确认快照与源结论，不再读存档视图。
-            let (snapshot, source, binding, variant_id, revision_token) = if is_current {
+            let (snapshot, source, binding, variant_id, revision_token, skin_slot) = if is_current {
                 (
                     current_snapshot.clone(),
                     current_source.clone(),
                     current_binding.clone(),
                     current_variant.clone(),
                     current_token.clone(),
+                    current_skin_slot.clone(),
                 )
             } else if entry.failure.is_some() {
                 tickets.push(failed_ticket(
@@ -464,6 +471,7 @@ impl EditorService {
                             item.binding,
                             item.variant_id,
                             item.revision_token,
+                            item.document.skin.clone(),
                         )
                     }
                     Err(reason) => {
@@ -500,12 +508,25 @@ impl EditorService {
                     continue;
                 }
             };
+            let skin = match crate::skin::resolve_skin_attachment(
+                self,
+                &snapshot,
+                skin_slot.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(skin) => skin,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
                 &inputs,
                 local_lut.as_ref(),
                 person.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -529,6 +550,7 @@ impl EditorService {
                 inputs,
                 local_lut,
                 person,
+                skin,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -857,12 +879,25 @@ impl EditorService {
                     continue;
                 }
             };
+            let skin = match crate::skin::resolve_skin_attachment(
+                self,
+                &snapshot,
+                prepared.document.skin.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(skin) => skin,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
                 &inputs,
                 local_lut.as_ref(),
                 person.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -882,6 +917,7 @@ impl EditorService {
                 inputs,
                 local_lut,
                 person,
+                skin,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -1216,6 +1252,8 @@ impl EditorService {
                                 variant_id: ticket.variant_id.clone(),
                                 revision_token: ticket.revision_token.clone(),
                                 snapshot: ticket.snapshot.clone(),
+                                skin: ticket.skin.clone(),
+                                skin_slot: None,
                                 format: ticket.format,
                                 size: ticket.size,
                                 plan_id: ticket.plan_id.clone(),
@@ -1374,12 +1412,23 @@ impl EditorService {
         // 终态票不持有租约：按原快照引用重新准备，再用原计划身份核验等价输入。
         let retry_lut = self.prepare_local_lut(&original.0.snapshot)?;
         let retry_person = crate::person::resolve_person_attachment(self, &original.0.snapshot)?;
+        let retry_skin = if original.0.skin.is_some() {
+            crate::skin::resolve_skin_attachment(
+                self,
+                &original.0.snapshot,
+                original.0.skin_slot.as_ref(),
+                retry_person.as_ref(),
+            )?
+        } else {
+            None
+        };
         let retry_plan = crate::person::compile_plan_with_deps(
             &original.0.snapshot,
             retry_target,
             &inputs,
             retry_lut.as_ref(),
             retry_person.as_ref(),
+            retry_skin.as_ref().map(|attachment| &attachment.binding),
         )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -1428,6 +1477,7 @@ impl EditorService {
             inputs,
             local_lut: retry_lut,
             person: retry_person,
+            skin: retry_skin,
             format: constraint.format,
             size: constraint.size,
             plan_id: constraint.plan_id,
@@ -1504,6 +1554,8 @@ impl EditorService {
                 variant_id: ticket.variant_id.clone(),
                 revision_token: ticket.revision_token.clone(),
                 snapshot: ticket.snapshot.clone(),
+                skin: ticket.skin.clone(),
+                skin_slot: None,
                 format: ticket.format,
                 size: ticket.size,
                 plan_id: ticket.plan_id.clone(),
@@ -1538,6 +1590,7 @@ impl EditorService {
                 inputs: ticket.inputs.clone(),
                 local_lut: ticket.local_lut.clone(),
                 person: ticket.person.clone(),
+                skin: ticket.skin.clone(),
                 source: ticket.source.clone(),
                 path: ticket.path.clone(),
                 plan_id: ticket.plan_id.clone(),
@@ -1605,6 +1658,7 @@ fn failed_ticket(
         inputs: Vec::new(),
         local_lut: None,
         person: None,
+        skin: None,
         format: req.format,
         size: req.size,
         plan_id: String::new(),

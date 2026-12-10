@@ -380,7 +380,7 @@ pub(crate) fn person_request_key(
     clippy::cast_precision_loss,
     reason = "代理尺寸与源窗口都已按边界钳制，整数换算在范围内"
 )]
-fn downscale(source: &lumicraft_io::Srgb8) -> ProxyImage {
+pub(crate) fn downscale(source: &lumicraft_io::Srgb8) -> ProxyImage {
     let (sw, sh) = (source.width, source.height);
     let long = sw.max(sh).max(1);
     let scale = if long <= MAX_PROXY_EDGE {
@@ -427,7 +427,7 @@ fn downscale(source: &lumicraft_io::Srgb8) -> ProxyImage {
     clippy::cast_possible_truncation,
     reason = "代理矩形先按源尺寸钳制，投射后仍在 u32 范围内"
 )]
-fn map_rect(rect: CoverageRect, proxy: (u32, u32), source: (u32, u32)) -> CoverageRect {
+pub(crate) fn map_rect(rect: CoverageRect, proxy: (u32, u32), source: (u32, u32)) -> CoverageRect {
     let (pw, ph) = proxy;
     let (sw, sh) = source;
     CoverageRect {
@@ -520,19 +520,16 @@ pub(crate) fn compile_plan_with_deps(
     inputs: &[Arc<lumicraft_core::BoundInput>],
     lut: Option<&lumicraft_core::VerifiedLut>,
     person: Option<&PersonAttachment>,
+    skin: Option<&lumicraft_core::SkinBinding>,
 ) -> Result<RenderPlan, ServiceError> {
-    match person {
-        Some(attachment) => Ok(RenderPlan::compile_with_person_and_local_lut(
-            snapshot,
-            target,
-            inputs,
-            Some(&attachment.binding),
-            lut,
-        )?),
-        None => Ok(RenderPlan::compile_with_local_lut(
-            snapshot, target, inputs, lut,
-        )?),
-    }
+    Ok(RenderPlan::compile_with_skin(
+        snapshot,
+        target,
+        inputs,
+        person.map(|attachment| &attachment.binding),
+        lut,
+        skin,
+    )?)
 }
 
 fn candidate_wire(set: &CandidateSet) -> Vec<PersonCandidateWire> {
@@ -686,7 +683,9 @@ impl EditorService {
         let mut leases = vec![proxy_lease];
         let mut candidates = Vec::with_capacity(raw.len());
         for candidate in raw {
-            let rect = map_rect(candidate.rect, (proxy.width, proxy.height), size);
+            // Vision 的实例蒙版栅格可以比代理小；回投必须用蒙版自身尺寸作源网格，
+            // 否则确认覆盖会被压到左上象限，人脸落在有效区外。
+            let rect = map_rect(candidate.rect, (candidate.width, candidate.height), size);
             if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
                 continue;
             }

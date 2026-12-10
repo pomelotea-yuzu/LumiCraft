@@ -279,21 +279,14 @@ impl EditorService {
         let (verified, _verify_lease) =
             self.reopen_verified(&frozen.path, frozen.source.identity)?;
         let target = frozen.size.render_target();
-        let plan = match frozen.person.as_ref() {
-            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
-                &frozen.snapshot,
-                target,
-                &frozen.inputs,
-                Some(&attachment.binding),
-                frozen.local_lut.as_ref(),
-            )?,
-            None => RenderPlan::compile_with_local_lut(
-                &frozen.snapshot,
-                target,
-                &frozen.inputs,
-                frozen.local_lut.as_ref(),
-            )?,
-        };
+        let plan = RenderPlan::compile_with_skin(
+            &frozen.snapshot,
+            target,
+            &frozen.inputs,
+            frozen.person.as_ref().map(|attachment| &attachment.binding),
+            frozen.local_lut.as_ref(),
+            frozen.skin.as_ref().map(|attachment| &attachment.binding),
+        )?;
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
         }

@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-- [C15 · 肤质与祛瑕](2026-12-10-deliver-portrait-skin-refinement/proposal.md)（已独立复核，待授权实施）：在 C14 单人范围内交付离线皮肤覆盖、保纹理柔肤、肤色与点祛瑕。14 项实施任务全部待执行。
+- [C15 · 肤质与祛瑕](2026-12-10-deliver-portrait-skin-refinement/proposal.md)（已授权实施，增量规范已并入主 specs，未归档）：交付离线皮肤覆盖、保纹理柔肤、肤色与点祛瑕；T01、T03–T10 完成，T11／T12／T13 部分取证，T02 负见证与整机性能边界见 `implementation/README.md`。不代签 C23／C24。
 
 ## 已归档与替代记录
 

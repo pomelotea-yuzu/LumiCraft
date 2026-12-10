@@ -604,6 +604,8 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
 
         repair_spots: Vec::new(),
         local_lut: None,
+
+        skin: None,
     };
     let key = doc.content_key();
     a.save(&bind, 1, &doc, &versions()).unwrap();

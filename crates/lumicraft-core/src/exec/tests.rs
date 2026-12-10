@@ -1624,6 +1624,8 @@ fn fit_with_detail_keeps_opaque_alpha_on_the_r85_geometry() {
             },
             repair: None,
             cancel: None,
+
+            skin: None,
         },
     )
     .unwrap();
@@ -1665,6 +1667,8 @@ fn fit_with_identity_detail_equals_plain_fit() {
             ops: crate::neighborhood::NeighborhoodOps::default(),
             repair: None,
             cancel: None,
+
+            skin: None,
         },
     )
     .unwrap();
@@ -1721,6 +1725,8 @@ fn rotated_fit_with_detail_keeps_opaque_alpha() {
             },
             repair: None,
             cancel: None,
+
+            skin: None,
         }),
         ALL,
     )
