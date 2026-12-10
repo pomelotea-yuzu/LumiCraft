@@ -1,7 +1,7 @@
-# C32 · 实施摘要 · 判据对照与边界（T15，2026-12-09）
+# C32 · 实施摘要 · 判据对照与边界（T15，2026-12-10）
 
-工作树：`main`，10 段本地提交均未 push，每段 `./scripts/check.sh` = `all gates: ok`。
-提交序：`3b4bc99` 底座 → `ea9fbde` 诊断 → `fbdc189` 交互准入 → `46263c3` 三类准入 → `78a87ab` 发布记录 → `b3b4025` 出片核对 → `e846de3` 帧仲裁 → `c52c959` 定向测试 → `3337d2c` 摘要 → `f6d5d9a` 子进程中断。
+工作树：`main`，13 段本地提交均未 push；最近一段 `551cbd0` 为正式 app 对应提交，门禁见 `artifacts/c32-verification/check-final.log`。
+提交序：`3b4bc99` 底座 → `ea9fbde` 诊断 → `fbdc189` 交互准入 → `46263c3` 三类准入 → `78a87ab` 发布记录 → `b3b4025` 出片核对 → `e846de3` 帧仲裁 → `c52c959` 定向测试 → `3337d2c` 摘要 → `f6d5d9a` 子进程中断 → `119eaee` 诊断账本 → `f4a3fd9` 核对区与开发入口修复 → `551cbd0` 账本尾段扩容。
 
 ## 重要实现决策（影响判据读法）
 
@@ -17,8 +17,8 @@
 | 等待者在持有者归还后获准、容量代次推进 | `c32_coordination::waiting_task_is_admitted_after_holder_releases_without_lost_wakeup`；`scheduler::contending_task_waits_then_proceeds_after_holder_releases` | pass |
 | 准确帧优先于草稿、同键 Latest 合并 | `scheduler::accurate_priority_is_served_before_draft`、`latest_key_replaces_pending_draft` | pass |
 | 正式入口（预览/比较/分析/交付）在重工作前准入 | `preview_flow::execute_preview`、`compare_flow::compare_frame`、`person::request_person_candidates`、`export_exec::{export_inner,execute_frozen}` 的 `admit_task` 调用点 | pass（代码接线） |
-| 同批三类真实 GUI 同跑、各自有效进展 | 无——本环境沙箱 GUI 受限（FIX06：`ps` 被拒、System Events 违例）；未采真机轨迹 | untested（T14 未做） |
-| 真实负载额度下因果链（等待→让出→获准→完成） | 自动化层由上述 2 项证明；实机腿未采 | 自动化 pass；实机 untested |
+| 同批三类真实 GUI 同跑、各自有效进展 | `artifacts/c32-verification/t14/gui.json` 27/27（单人检测 + 当前图出片 + 100% 平移/比较 + 账本 admit/terminal 成对）；`gui-batch.json` 17/17（双图整组批导未结束时真实检测 + 三轮连续拖拽，两张成片独立读回），同一轮账本 `admit` 同时出现 `interactive`/`analysis`/`delivery` | pass（T14） |
+| 真实负载额度下因果链（等待→让出→获准→完成） | 自动化层由上述 2 项证明；两轮真机账本 `wait/wake = 0`，默认额度下无字节争用，正式入口按决策不预留字节 | 自动化 pass；实机证据不足（不冒充通过） |
 
 ## C32-02 · 取消、结果提交与退租按原身份仲裁
 
@@ -40,7 +40,7 @@
 | 目标内容不符/缺失不可证 | `publish_journal::verify_target_requires_matching_content_and_regular_file` | pass |
 | 工作区单写所有权：重开需先 close_archive | `c32_publish_journal` 集成测试中 `Archive(Busy)` 反例（先 close 才重开） | pass |
 | 发布者进程中断（链接前/链接后回执前）子进程验证 | `c32_publish_journal::crash_after_intent_reopen_shows_settling_then_reviewable`、`crash_after_link_reopen_reconciles_to_published`：正式发布路径子进程 abort 两条临界点，`publish_journal` 按 PID 存活判定使崩溃后转可核对 | pass |
-| 发布交界 GUI 状态显示/显式核对 | `export_controller.test.js::C32 发布核对区按状态显示...` 8/8；`prod_publish_reconcile` 命令 | pass（单测）；真 GUI untested |
+| 发布交界 GUI 状态显示/显式核对 | `export_controller.test.js` 9/9（含新增无旧批打开即核对）；`gui.json` 真 GUI 显示「待核对」、开放核对按钮、核对后意图不变且无误发布 | pass（单测 + T14 真 GUI） |
 
 ## C32-04 · 账本与诊断可复核、不泄漏私人内容
 
@@ -50,14 +50,14 @@
 | 事件字段受控、无路径/私人内容、无丢段 | 同上 `serde_json` 断言无 `/`；`ledger::events_are_monotonic_and_bounded_with_drop_count`、`gap_is_detectable_only_when_dropped` | pass |
 | 原子预留全成/全不成、同类合并、预留拆借不重复计费 | `budget::reserve_is_atomic_across_kinds`、`reserve_merges_same_kind_before_check`、`reservation_take_does_not_double_count`；`c32_coordination::reservation_taken_by_task_does_not_double_count` | pass |
 | 有界等待无丢唤醒、容量代次 | `budget::wait_reserve_wakes_on_release_without_lost_wakeup`、`wait_reserve_times_out_when_no_release` | pass |
-| 同轨迹短峰/驱逐/尾段逐项核对 | 账本事件提供 seq/占用/峰值/代次，但**未采一条完整同轨迹证据逐项核** | 部分（能力具备，未成链） |
+| 同轨迹短峰/驱逐/尾段逐项核对 | `gui-batch.json` 同轮诊断采集 397 条账本事件（seq/占用/峰值/代次/退租），`batch-ledger.json` 无缺段；仍未逐项核一条短峰→驱逐→尾段的完整链 | 部分（实机账本成链，短峰/驱逐逐项未核） |
 | 旧关联探针自由文本脱敏 | 本轮未改 trace/production 自由 `detail` 入口；新增账本全类型化 | 部分（旧入口未收紧） |
 
 ## 未完成任务与边界（如实保留）
 
-- **T13 正式 Release 构建 / T14 真机 GUI 联跑**：未做（用户指示 T12 后停）。当前沙箱 GUI 受限；C32-01 真机腿（三类同跑各自进展）与 C32-03 真 GUI 核对均无证据。
+- **T13/T14 已完成**：正式 `.app` 身份与两轮真机证据见 `implementation/02-t13-t14-release-gui.md`。C32-01 三类同跑与 C32-03 GUI 核对已有证据；仍缺的只是默认额度下真实的「等待→让出→获准」链（见下）。
 - **T11 部分腿**：外层超时→后移交→始终不应答、同 key 重复 ACK 补发的进程级定点未新增（复用 C31/FIX06 既有证据，本轮未改其退租语义）。
-- **字节级争用的正式入口贯穿**：API 已备，因 C08 历史判据未在正式入口启用；若 T14 实机显示默认额度下无真实字节争用，需按提案 T01 登记受控额度或判据不足。
+- **字节级争用的正式入口贯穿**：API 已备，因 C08 历史判据未在正式入口启用；T14 两轮账本 `wait/wake = 0`，如实判 C32-01 实机等待链证据不足，不把自动化等待链冒充实机。
 - **旧探针脱敏**：`trace.rs` 的 `detail` 与 production 日志入口仍可写自由文本；C32 新增账本已脱敏，但「纳入 C32 证据链的原探针也改受控字段」未做。
 
 因此 C32-01～04 **未全部取证完成**（仅真机腿缺证），按红线不勾选 T13/T14/T16、不归档、不代签 C23/C24。已完成的 10 段均为可回归的独立提交。

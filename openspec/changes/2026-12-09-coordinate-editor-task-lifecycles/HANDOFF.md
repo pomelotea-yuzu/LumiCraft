@@ -1,44 +1,44 @@
-# C32 · 三类任务统一准入与生命周期 · 交接（2026-12-09）
+# C32 · 三类任务统一准入与生命周期 · 交接（2026-12-10）
 
-状态：**实施中，未归档**。10 段本地提交均未 push，每段 `./scripts/check.sh` = `all gates: ok`。
-本 Change 双审通过（A/B 两组放行），16 任务、4 判据 C32-01～04、一次 Release GUI 联跑。
-**判据未全部取证完成，不勾选 T13/T14/T16、不归档、不代签 C23/C24。**
+状态：**T01–T15 完成，未归档**。13 段本地提交均未 push，最新提交 `551cbd0`；全量门禁 `artifacts/c32-verification/check-final.log` = `all gates: ok`。
+本 Change 双审通过（A/B 两组放行），16 任务、4 判据 C32-01～04、一次正式 Release 构建与两轮真机 GUI 联跑。
+**C32-01 实机等待链证据不足，T16 不勾选、不归档、不代签 C23/C24。**
 
 ## 最新交接摘要（换对话只需读这一段）
 
-- 已完成 T01–T12、T15 摘要；**未完成 T13（Release 构建）、T14（真机 GUI 联跑）、T16（归档）**。用户 2026-12-09 晚指示 T12 做完即停、更新本交接，故 T13/T14/T16 留待下次授权。
-- 10 段提交：`3b4bc99` 准入/预算底座 → `ea9fbde` 诊断 → `fbdc189` 交互准入 → `46263c3` 三类准入 → `78a87ab` 发布记录 → `b3b4025` 出片核对 → `e846de3` 帧仲裁 → `c52c959` 定向测试 → `3337d2c` 判据摘要 → `f6d5d9a` 子进程中断验证。
-- 关键决策：**正式入口准入只占工作位、不预留字节**。原因：C08 历史判据 `the_worst_case_working_set_is_leased_and_bounded` 断言 `peak_work` 精确等于 scratch 上界，Work 准入预留会抬高峰值、违反「不改历史判据」红线。字节级原子预留 API 已实现并有单测（`reserve`/`Reservation`/`wait_reserve`/`LeaseSource`/`render_with`/`working_for_with`），未在正式入口强制。
-- 判据逐项证据与状态见 `implementation/01-judgement-summary.md`。自动化层充分（预算 10/10、调度 7/7、账本 3/3、帧仲裁 4/4、协调 5/5、发布 6/6 含两条子进程中断、前端 119/119），**仅真机腿（C32-01 三类同跑、C32-03 GUI 核对）未采**。
-- 环境边界：当前沙箱 GUI 受限（FIX06 记录 `ps` 被拒、System Events 违例）。本机子进程 abort 可用，T12 两条发布临界点中断已用 `current_exe()` 子进程 + 环境变量钩子验证通过。
-- 用户要求：不在对话里写思考过程，只给结论与进度；小段提交便于回归；不 push。
+- T13/T14 已完成：从 `551cbd0` 洁净工作树构建 `.app`（SHA256 `6816b68f0b070d76…`，身份见 `artifacts/c32-verification/t13/build-identity.json`）。同一构建两轮真机：`artifacts/c32-verification/t14/gui.json` 27/27、`gui-batch.json` 17/17；脚本、账本、截图在 `artifacts/c32-verification/t14/`（本机，不入库）。判据逐项见 `implementation/01-judgement-summary.md`，真机细节见 `implementation/02-t13-t14-release-gui.md`。
+- 真机暴露并修复两处真问题：无旧批时出片面板不请求发布核对（已改为打开即只读核对，单测 9/9）；`display: revert` 被 `[hidden]!important` 覆盖导致开发诊断按钮从不显示（已改为开发模式高优先级显示）。另把诊断账本尾段扩到 1024 条以覆盖整轮同跑。
+- 三类准入稳定码 `interactive`/`analysis`/`delivery` 在同一轮账本出现，准入与终态成对、无缺段；发布核对重开显示「待核对」、开放显式核对，核对不写目标也不误结案。
+- **未闭合的判据**：两轮真机账本 `wait/wake = 0`，默认额度下无字节争用，C32-01 的实机「等待→让出→获准」链没有证据。按 T01 与「正式入口只占工作位、不预留字节」的决策，不登记虚构限额、不把自动化等待链冒充实机。T11 的超时→移交→不应答腿、旧探针自由文本脱敏仍未做。
+- 用户纪律：不在对话里写思考过程，只给结论与进度；小段提交便于回归；不 push、不打 tag。
 
 ## 完成状态（按任务）
 
 | 任务 | 状态 | 证据 |
 | --- | --- | --- |
-| T01 夹具/额度/证据 | 完成 | 真实夹具已确认（`datasets/person-samples/1CR59352.jpg`、proto-photos 多图组、各 RAW/TIFF/HEIC） |
+| T01 夹具/额度/证据 | 完成 | 真实夹具已确认；默认额度无争用如实记为实机证据不足 |
 | T02 共享派工与状态 | 完成 | `scheduler.rs` 7 单测 + `c32_coordination` 5 集成 |
 | T03 阶段预留与租用 | 完成 | `budget.rs` 10 单测；字节 API 备而正式入口未强制（见决策） |
-| T04 可串联诊断 | 完成 | `ledger.rs` 3 单测 + `c32_coordination::ledger_links_admit_and_terminal_without_paths` |
-| T05 主画布/比较 | 完成 | `execute_preview`/`compare_frame` 的 `admit_task` 接线 |
-| T06 传帧尾段 | 核心完成 | `frame_ledger.rs` 4 单测；同 key 不可覆盖/一次性 token/原子 ACK/到期隔离。前端按 key ACK 协议未变 |
-| T07 离线分析 | 完成 | `request_person_candidates` 准入 + 失败回滚 in_flight |
-| T08 交付准备/重试 | 完成 | `export_inner`/`execute_frozen` 准入 + 等待后二次查停止 |
-| T09 发布记录 | 完成 | `publish_journal.rs` 5 单测 + 集成 3/3 |
-| T10 只读核对/界面 | 完成 | `reconcile_publishes` + `prod_publish_reconcile` + 前端核对区 8/8 |
-| T11 并发定向 | 完成（可控部分） | `c32_coordination` 5/5；外层超时→后移交腿未新增 |
-| T12 进程中断 | 完成 | `c32_publish_journal::crash_after_intent_reopen_shows_settling_then_reviewable`、`crash_after_link_reopen_reconciles_to_published`：正式发布路径子进程 abort 两条临界点；`publish_journal` 用 PID 存活判定使崩溃后从「正在落定」转可核对 |
-| T13 Release 构建 | **未做** | 待做，需登记构建身份 |
-| T14 真机联跑 | **未做** | 沙箱 GUI 受限，预计 blocked |
-| T15 门禁摘要 | 部分完成 | `implementation/01-judgement-summary.md` 已写；门禁每段绿 |
-| T16 归档 | **未做** | 判据未全绿，不得归档 |
+| T04 可串联诊断 | 完成（有边界） | `ledger.rs` 3 单测 + 诊断快照 1024 条有界账本；旧自由文本探针未脱敏 |
+| T05 主画布/比较 | 完成 | `execute_preview`/`compare_frame` 准入接线 + T14 真 GUI 100%/前后 |
+| T06 传帧尾段 | 核心完成 | `frame_ledger` 4 单测；同 key 不可覆盖/一次性 token/原子 ACK/到期隔离 |
+| T07 离线分析 | 完成 | 真实离线单人检测准入 + 失败回滚；T14 交付唯一候选 |
+| T08 交付准备/重试 | 完成 | 单张与双图整组批导；T14 独立读回两张 PNG |
+| T09 发布记录 | 完成 | `publish_journal` 5 单测 + 集成 3/3 + 两条子进程中断 |
+| T10 只读核对/界面 | 完成 | 打开面板即核对，控制器 9/9 + 真 GUI 待核对/核对不降级 |
+| T11 并发定向 | 完成（可控部分） | `c32_coordination` 5/5；超时→后移交→不应答腿未新增 |
+| T12 进程中断 | 完成 | 正式发布路径子进程 abort 两条临界点；PID 存活判定 |
+| T13 Release 构建 | 完成 | `551cbd0` / `6816b68f…` / `build-identity.json` |
+| T14 真机联跑 | 完成（有边界） | `gui.json` 27/27 + `gui-batch.json` 17/17；等待链未采 |
+| T15 门禁摘要 | 完成 | `check-final.log`；两份 implementation 摘要 |
+| T16 归档 | **未做** | 判据未全部取证，不得归档 |
 
 ## 接手点
 
-1. **T13/T14（下一步）**：按 C31 `artifacts/c31-verification/t14*/` 的 uiauto 脚本模板构建正式 `.app` 并做三类同跑真机联跑；`.app` 可构建（DMG 可能受 sandbox hdiutil 拦截，用 `diskutil image create from`，见 C14 记忆）。真机三类同跑若 GUI 不可用，如实记 blocked，不伪造进展。
-2. **旧探针脱敏**：`trace.rs::detail` 与 production 日志入口仍可写自由文本；C32 新增账本全类型化，但「纳入证据链的原探针也改受控字段」未做。
-3. **字节争用**：若 T14 显示默认额度下无真实争用，按提案 T01 登记受控限额并核对因果链，或在摘要中判 C32-01 实机腿证据不足。
+1. **T16 的前置**：若要把 C32 归档，先补 C32-01 实机等待链证据（在正式入口启用字节争用并同时守住 C08 历史判据），或由用户明确接受该腿证据不足的边界；不得靠放宽边界勾选。
+2. **旧探针脱敏**：`trace.rs::detail` 与 production 自由文本日志入口仍未受控；新增账本全类型化，但「纳入证据链的原探针也改受控字段」未做。
+3. **T11 遗留腿**：外层超时→后移交→始终不应答、同 key 重复 ACK 补发的进程级定点未新增；复用 C31/FIX06 既有证据，本轮未改其退租语义。
+4. 已交付的正式 `.app` 与证据只在 `artifacts/`，不入库；提交只带源码、文档、配置。
 
 ## 红线与纪律
 
