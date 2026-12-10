@@ -596,3 +596,39 @@ fn batch_freezes_skin_protection_a_after_switching_to_b_with_same_params() {
         "终态重取必须保持 A 的皮肤绑定"
     );
 }
+
+/// 单张出片必须在票内冻结确认皮肤附件，不能静默丢效果。
+#[test]
+fn single_export_freezes_skin_attachment() {
+    use lumicraft_service::{ExportSpec, ExportStart, OutputFormat};
+
+    let root = dir("single-export");
+    let (service, source) = fixture_service(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_skin_candidates().unwrap();
+    service
+        .confirm_skin(
+            SkinParams {
+                smooth: 0.6,
+                ..SkinParams::identity()
+            },
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let target = root.join("single.png");
+    let spec = ExportSpec {
+        snapshot: service.committed().unwrap(),
+        format: OutputFormat::Png,
+        target: target.clone(),
+    };
+    let ExportStart::Accepted(task) = service.submit_export(spec).unwrap() else {
+        panic!("不该忙");
+    };
+    assert!(task.skin.is_some(), "单张出片票必须冻结确认皮肤附件");
+    let result = service.run_export(task.id).unwrap();
+    assert!(target.exists() && result.published == target);
+    let _ = source;
+}

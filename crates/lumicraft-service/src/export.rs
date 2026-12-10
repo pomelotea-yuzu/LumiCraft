@@ -67,6 +67,8 @@ pub struct ExportTask {
     pub local_lut: Option<VerifiedLut>,
     /// C14：入场时冻结的确认人物覆盖与驻留租约。
     pub person: Option<crate::person::PersonAttachment>,
+    /// C15：入场时冻结的确认皮肤精修与驻留租约；执行时只认这里的附件。
+    pub skin: Option<crate::archive::SkinAttachment>,
 }
 
 // 任务票只在接纳时构造一次；Box 化只会给 C04 的调用点增加解引用噪声。
@@ -154,6 +156,7 @@ impl ExportGate {
             plan_id: String::new(),
             local_lut,
             person: None,
+            skin: None,
         };
         self.in_flight = Some(task.clone());
         ExportStart::Accepted(task)
@@ -165,6 +168,15 @@ impl ExportGate {
             && task.id == id
         {
             task.person = person;
+        }
+    }
+
+    /// C15：由服务在计划编译后挂上确认皮肤附件；只按任务 ID 匹配。
+    pub fn bind_skin(&mut self, id: u64, skin: Option<crate::archive::SkinAttachment>) {
+        if let Some(task) = self.in_flight.as_mut()
+            && task.id == id
+        {
+            task.skin = skin;
         }
     }
 

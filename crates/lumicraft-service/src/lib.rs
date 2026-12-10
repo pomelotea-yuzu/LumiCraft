@@ -1642,21 +1642,21 @@ impl EditorService {
         }
         let local_lut = self.prepare_local_lut(&snapshot)?;
         let person = person::resolve_person_attachment(self, &snapshot)?;
-        let plan = match person.as_ref() {
-            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
-                &snapshot,
-                RenderTarget::Full,
-                &[],
-                Some(&attachment.binding),
-                local_lut.as_ref(),
-            )?,
-            None => RenderPlan::compile_with_local_lut(
-                &snapshot,
-                RenderTarget::Full,
-                &[],
-                local_lut.as_ref(),
-            )?,
-        };
+        let confirmed = self.document();
+        let skin = skin::resolve_skin_attachment(
+            self,
+            &snapshot,
+            confirmed.as_ref().and_then(|doc| doc.skin.as_ref()),
+            person.as_ref(),
+        )?;
+        let plan = RenderPlan::compile_with_skin(
+            &snapshot,
+            RenderTarget::Full,
+            &[],
+            person.as_ref().map(|attachment| &attachment.binding),
+            local_lut.as_ref(),
+            skin.as_ref().map(|attachment| &attachment.binding),
+        )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
             spec,
@@ -1668,7 +1668,9 @@ impl EditorService {
                 task.plan_id.clone_from(&plan.plan_id);
                 gate.bind_plan(task.id, plan.plan_id);
                 gate.bind_person(task.id, person.clone());
+                gate.bind_skin(task.id, skin.clone());
                 task.person = person;
+                task.skin = skin;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),
