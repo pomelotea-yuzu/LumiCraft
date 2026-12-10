@@ -412,6 +412,22 @@ impl Archive {
         ))
     }
 
+    /// 按成功回执携带的行号及原片绑定核实方案，不采用当前方案指针。
+    pub(crate) fn variant_id_for_saved_row(
+        &self,
+        binding: &SourceBinding,
+        photo_id: i64,
+    ) -> Result<Option<String>, ArchiveError> {
+        self.connection()?
+            .query_row(
+                "SELECT variant_id FROM photo_edit WHERE photo_id = ?1 AND source_path = ?2 AND source_sha256 = ?3",
+                params![photo_id, binding.path_bytes(), binding.sha256],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("saved_variant_lookup"))
+    }
+
     /// 一张原片下的方案目录；无档返回空，不写库。
     pub fn list_variants(
         &self,

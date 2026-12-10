@@ -698,10 +698,13 @@ pub fn prod_edit_context_bump(state: State<'_, ProdState>) -> Result<serde_json:
 
 #[tauri::command]
 pub fn prod_edit_status(state: State<'_, ProdState>) -> serde_json::Value {
+    let save = state.service.save_view();
     json!({
-        "revision": state.service.revision(),
-        "save": save_state_json(&state.service.save_state()),
-        "saveRetry": save_retry_json(state.service.save_retry_projection().as_ref()),
+        "activationId": save.activation,
+        "revision": save.revision,
+        "save": save_state_json(&save.state),
+        "saveRetry": save_retry_json(save.retry.as_ref()),
+        "saveWork": save.pending || save.in_flight,
         "history": {"undo": state.service.undo_depth(), "redo": state.service.redo_depth()},
         "archive": note_json(&state.service.archive_note()),
         "archiveAttached": state.service.archive_attached(),

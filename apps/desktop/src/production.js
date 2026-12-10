@@ -2,7 +2,7 @@
 // 前端只做选图、输入与画布：不重算像素、不自己判坐标语义，一切换算走 region.js 的纯函数。
 import { invoke } from "./vendor/@tauri-apps/api/core.js";
 import { listen } from "./vendor/@tauri-apps/api/event.js";
-import { createSaveStatus } from "./save_status.js";
+import { createLeaveRequests, createSaveStatus } from "./save_status.js";
 import {
   clampRegion,
   compareTarget,
@@ -315,8 +315,12 @@ const state = {
 };
 
 // UI04：保存区的只读投影与就地派单只走这一个入口；离页／导出回执不得直接写它。
+const leaveRequests = createLeaveRequests(invoke);
 const saveStatus = createSaveStatus({
   invoke,
+  matches: (status) => status.activationId === state.activationId
+    && (status.revision == null || status.revision >= state.revision),
+  canRetry: () => state.exitIntent === "none",
   onProjection: ({ save, retry }) => applySaveProjection(save, retry),
   fail: (message) => fail(message),
 });
@@ -1090,18 +1094,10 @@ let saveWatch = null;
 
 function watchSave() {
   if (saveWatch) return;
-  let ticks = 0;
-  saveWatch = setInterval(async () => {
-    const st = await saveStatus.refresh();
-    if (!st) return;
-    setServiceFrozen(st.freeze);
-    if (!savePending(state.save)) {
-      clearInterval(saveWatch);
-      saveWatch = null;
-    } else if (++ticks >= 40) {
-      clearInterval(saveWatch);
-      saveWatch = null;
-    }
+  saveWatch = setTimeout(async () => {
+    const result = await saveStatus.refresh();
+    saveWatch = null;
+    if (savePending(state.save) && state.sourceId && (!result || result.saveWork)) watchSave();
   }, 300);
 }
 
@@ -1607,7 +1603,7 @@ async function commitGesture() {
     intent: gesture.intent, phase: "commit", generation: state.editGeneration,
     revision: state.revision ?? 0,
   });
-  setSave(out.save);
+  saveStatus.invalidate("confirmation");
   // 确认值回读：面板、曲线与构图条都按确认文档重画，不依赖拖动时的乐观状态
   syncControlsFrom(state.doc);
   await refreshStatus();
@@ -2608,7 +2604,8 @@ async function doUndo() {
     await refreshVariantIdentity();
     state.doc = out.document;
     syncControlsFrom(state.doc);
-    setSave(out.save);
+    saveStatus.invalidate("confirmation");
+    void saveStatus.refresh();
     state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
     syncHistory(out.history);
     clearError();
@@ -2627,7 +2624,8 @@ async function doRedo() {
     await refreshVariantIdentity();
     state.doc = out.document;
     syncControlsFrom(state.doc);
-    setSave(out.save);
+    saveStatus.invalidate("confirmation");
+    void saveStatus.refresh();
     state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
     syncHistory(out.history);
     clearError();
@@ -2777,15 +2775,24 @@ function openLeaveDialog(text) {
 
 function stopLeavePoll() {
   if (state.leavePoll) {
-    clearInterval(state.leavePoll);
+    clearTimeout(state.leavePoll);
     state.leavePoll = null;
   }
 }
 
 function closeLeaveDialog() {
+  leaveRequests.invalidate();
+  saveStatus.invalidate("leave-ended");
   leaveEl.dataset.open = "0";
   stopLeavePoll();
   state.exitIntent = "none";
+}
+
+function beginLeaveIntent(intent, resume = null) {
+  closeLeaveDialog();
+  state.exitIntent = intent;
+  state.leaveResume = resume;
+  return leaveRequests.ticket();
 }
 
 function leaveCopy(verdict, action) {
@@ -2805,48 +2812,42 @@ function pollCopy(poll) {
 /** 被拦下后等它自己落定：退出就直接关窗，换图只提示"现在可以重选"。 */
 function startLeavePoll() {
   if (state.leavePoll) return;
+  const ticket = leaveRequests.ticket();
   let ticks = 0;
-  state.leavePoll = setInterval(async () => {
-    let poll = null;
-    try {
-      poll = await invoke("prod_leave_poll");
-    } catch (error) {
+  async function tick() {
+    await leaveRequests.request(ticket, "prod_leave_poll", async (poll) => {
+      void saveStatus.refresh();
+      setServiceFrozen(poll.freeze);
+      if (poll.status === "free") {
+        if (state.exitIntent === "close") {
+          closeLeaveDialog();
+          await invoke("prod_close_window").catch(() => {});
+        } else {
+          // 换图等待成功不自动开面板；旧流程只提示可重新选择。
+          await keepCurrentSession("已保存，可重新选择照片");
+        }
+      } else if (poll.status === "blocked"
+        || (poll.save.state === "unsaved" && !poll.workPending && !poll.workInFlight)) {
+        stopLeavePoll();
+        openLeaveDialog(pollCopy(poll));
+      } else if (++ticks >= LEAVE_POLL_TICKS) {
+        stopLeavePoll();
+        status("保存仍未落定：可留下继续等待，或明确放弃后离开");
+      } else {
+        state.leavePoll = setTimeout(tick, LEAVE_POLL_MS);
+      }
+    }, (error) => {
       stopLeavePoll();
       fail(error?.message || String(error));
-      return;
-    }
-    void saveStatus.refresh(Promise.resolve({ save: poll.save, saveRetry: null }));
-    setServiceFrozen(poll.freeze);
-    if (poll.status === "free") {
-      const intent = state.exitIntent;
-      if (intent === "close") {
-        stopLeavePoll();
-        await invoke("prod_close_window").catch(() => {});
-      } else {
-        // 换图没继续走下去也要解冻，否则页面停在"不能编辑"的状态
-        await keepCurrentSession("已保存，可重新选择照片");
-      }
-      return;
-    }
-    // 确有写入可等才继续；仅「未保存」而无待办／在途时保留原恢复选项。
-    if (poll.status === "blocked"
-      || (poll.save.state === "unsaved" && !poll.workPending && !poll.workInFlight)) {
-      stopLeavePoll();
-      openLeaveDialog(pollCopy(poll));
-      return;
-    }
-    if (++ticks >= LEAVE_POLL_TICKS) {
-      stopLeavePoll();
-      status("保存仍未落定：可留下继续等待，或明确放弃后离开");
-    }
-  }, LEAVE_POLL_MS);
+    });
+  }
+  state.leavePoll = setTimeout(tick, LEAVE_POLL_MS);
 }
 
 async function mayLeave(intent, resume) {
-  state.exitIntent = intent;
-  state.leaveResume = resume ?? pickAndOpen;
-  saveStatus.invalidate("leave");
+  const ticket = beginLeaveIntent(intent, resume ?? pickAndOpen);
   const verdict = await invoke("prod_leave_request");
+  if (!leaveRequests.current(ticket)) return false;
   if (verdict.status === "free" || verdict.status === "no-session") {
     closeLeaveDialog();
     return true;
@@ -2857,52 +2858,44 @@ async function mayLeave(intent, resume) {
 }
 
 /** 拦下的事解决了，按原意图继续：退出就真关窗，换图就重新选文件。 */
-async function resumeLeaveIntent(intent) {
+async function resumeLeaveIntent(ticket) {
+  if (!leaveRequests.current(ticket)) return;
+  const intent = state.exitIntent;
+  const resume = state.leaveResume ?? pickAndOpen;
+  state.leaveResume = null;
   closeLeaveDialog();
   if (intent === "close") {
     await invoke("prod_close_window").catch((error) => fail(error?.message || String(error)));
-    return;
+  } else if (intent !== "none") {
+    await resume();
   }
-  const resume = state.leaveResume ?? pickAndOpen;
-  state.leaveResume = null;
-  await resume();
 }
 
-document.getElementById("leave-stay").addEventListener("click", async () => {
-  closeLeaveDialog();
-  setServiceFrozen((await invoke("prod_leave_cancel").catch(() => null))?.freeze);
-  syncControlsFrom(current());
-  await requestPreview();
-});
+const reportLeaveError = (error) => fail(error?.message || String(error));
+document.getElementById("leave-stay").addEventListener("click", () => keepCurrentSession());
 
 document.getElementById("leave-retry").addEventListener("click", async () => {
-  const intent = state.exitIntent;
-  // 就地命令已发出未回执时，离页区不再发第二条同目标写入。
-  if (saveStatus.isRetryPending()) return;
-  try {
-    await invoke("prod_save_retry");
-    // 旧离页命令没有带归属投影：只触发一次权威状态刷新，不直接写保存区。
-    await refreshStatus();
-    if (state.save === "saved") await resumeLeaveIntent(intent);
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
+  if (state.exitIntent === "none" || saveStatus.isRetryPending()) return;
+  const ticket = leaveRequests.ticket();
+  await leaveRequests.request(ticket, "prod_save_retry", async () => {
+    const status = await saveStatus.refresh();
+    if (status?.save?.state === "saved") await resumeLeaveIntent(ticket);
+  }, reportLeaveError);
 });
 
 document.getElementById("leave-giveup").addEventListener("click", async () => {
-  const intent = state.exitIntent;
-  const outcome = await invoke("prod_leave_give_up");
-  status(
-    `已放弃 ${outcome.removed} 条未开始的保存${outcome.inFlight ? "（在途事务不回滚）" : ""}`,
-  );
-  await resumeLeaveIntent(intent);
+  if (state.exitIntent === "none") return;
+  const ticket = leaveRequests.ticket();
+  await leaveRequests.request(ticket, "prod_leave_give_up", async (outcome) => {
+    status(`已放弃 ${outcome.removed} 条未开始的保存${outcome.inFlight ? "（在途事务不回滚）" : ""}`);
+    await resumeLeaveIntent(ticket);
+  }, reportLeaveError);
 });
 
 listen("prod-leave", (event) => {
   const verdict = event.payload;
   if (verdict.status === "free" || verdict.status === "no-session") return;
-  state.exitIntent = "close";
-  saveStatus.invalidate("leave");
+  beginLeaveIntent("close");
   openLeaveDialog(leaveCopy(verdict, "退出"));
   startLeavePoll();
 });
@@ -2948,6 +2941,7 @@ async function openPath(path) {
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
     // 新激活的失败凭据与新激活无关：先作废旧投影与旧查询。
+    closeLeaveDialog();
     saveStatus.invalidate("activation");
     // 切图前按旧激活取消试用并退出全览，不把旧图视口／代次带到新图。
     if (styleController.isOpen) await styleController.closeStyleBrowser({ silent: true });
@@ -3281,12 +3275,15 @@ document.getElementById("grid-back").addEventListener("click", () => setGridOpen
  */
 async function keepCurrentSession(note) {
   closeLeaveDialog();
-  const cancel = await invoke("prod_leave_cancel").catch(() => null);
-  setServiceFrozen(cancel?.freeze);
-  if (note) status(note);
-  if (!state.sourceId) return;
-  syncControlsFrom(current());
-  await requestPreview().catch(() => {});
+  const ticket = leaveRequests.ticket();
+  await leaveRequests.request(ticket, "prod_leave_cancel", async (cancel) => {
+    setServiceFrozen(cancel.freeze);
+    if (note) status(note);
+    if (!state.sourceId) return;
+    void saveStatus.refresh();
+    syncControlsFrom(current());
+    await requestPreview().catch(() => {});
+  }, reportLeaveError);
 }
 
 document.getElementById("open").addEventListener("click", pickAndOpen);

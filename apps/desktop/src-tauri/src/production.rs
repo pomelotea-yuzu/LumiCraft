@@ -486,14 +486,14 @@ fn leave_poll_json(
 /// 离页被拦下之后的轮询：不再重复请求离页，只回当前落定情况与会话是否仍冻结。
 #[tauri::command]
 pub fn prod_leave_poll(state: State<'_, ProdState>) -> serde_json::Value {
-    let (work_pending, work_in_flight) = state.service.save_work_state();
+    let save = state.service.save_view();
     let mut out = leave_poll_json(
-        &state.service.save_state(),
+        &save.state,
         state.service.has_unsaved_edits(),
         state.service.leave_frozen(),
-        state.service.revision(),
-        work_pending,
-        work_in_flight,
+        save.revision,
+        save.pending,
+        save.in_flight,
     );
     // `frozen` 只表示离页成因；对比成因是否仍在要单独看（B04）。
     out["freeze"] = freeze_json(&state.service);

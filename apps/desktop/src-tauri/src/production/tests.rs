@@ -190,6 +190,18 @@ fn leave_poll_never_reports_free_while_dirty() {
         )["status"],
         "waiting"
     );
+    assert_eq!(
+        leave_poll_json(
+            &SaveState::Unsaved { revision: 4 },
+            true,
+            true,
+            Some(4),
+            true,
+            false
+        )["status"],
+        "waiting",
+        "已排队但 worker 尚未取件仍须等待"
+    );
     // 仅未保存、没有待办或在途：保留原恢复选项，不把它当成"有写入可等"。
     assert_eq!(
         leave_poll_json(

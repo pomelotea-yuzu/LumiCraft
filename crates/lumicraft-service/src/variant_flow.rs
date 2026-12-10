@@ -44,11 +44,12 @@ impl EditorService {
     /// 当前方案身份；未建档时返回 `None`。
     #[must_use]
     pub fn variant_info(&self) -> Option<VariantEntry> {
-        let (identity, binding, revision) = {
+        let (identity, binding, activation, revision) = {
             let state = lock(&self.state).ok()?;
             (
                 state.variant.as_ref()?.clone(),
                 state.binding.clone(),
+                state.activation_id,
                 state.ledger.as_ref().map_or(0, EditLedger::revision),
             )
         };
@@ -64,16 +65,26 @@ impl EditorService {
                 .find(|entry| entry.current)
                 .or_else(|| (entries.len() == 1).then(|| &entries[0]));
             if let Some(entry) = entry {
-                // 回填会话身份：随后走 `submit_export_checked` / `confirm_person`
-                // 的调用方应拿到与存档一致的条件写键，而不是只得到一次性投影。
-                if let Ok(mut state) = lock(&self.state) {
-                    let activation = state.activation_id;
-                    if let Some(identity) = state.variant.as_mut() {
-                        identity.variant_id.clone_from(&entry.variant_id);
-                        identity.revision_token.clone_from(&entry.revision_token);
-                    }
-                    // 只有存档已经解析出方案行才建立默认别名；首次写失败时尚无行，
-                    // 不会凭空把空方案键当作任意方案。
+                let proven = self
+                    .queue
+                    .default_save_id(&binding)
+                    .and_then(|row| {
+                        archive
+                            .variant_id_for_saved_row(&binding, row)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some_and(|id| id == entry.variant_id);
+                let mut state = lock(&self.state).ok()?;
+                if state.activation_id != activation || state.binding.as_ref() != Some(&binding) {
+                    return None;
+                }
+                if let Some(identity) = state.variant.as_mut() {
+                    identity.variant_id.clone_from(&entry.variant_id);
+                    identity.revision_token.clone_from(&entry.revision_token);
+                }
+                // 保留原方案回填契约；就地重试的别名则必须由同次普通写入回执证明。
+                if proven {
                     state.default_alias = Some((
                         activation,
                         VariantIdentity {

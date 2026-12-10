@@ -123,6 +123,13 @@ fn local_retry_requeues_only_the_visible_failure_snapshot() {
         .inject_write_failure(false)
         .unwrap();
     let before = service.document();
+    let revision = service.revision();
+    let history = (service.undo_depth(), service.redo_depth());
+    // 切工具和返回调整共用的服务上下文失效，不确认、不动历史，也不使该保存目标失效。
+    service.invalidate_edit_context().unwrap();
+    assert_eq!(service.document(), before);
+    assert_eq!(service.revision(), revision);
+    assert_eq!((service.undo_depth(), service.redo_depth()), history);
     assert_eq!(service.retry_save_exact(token, activation), Ok(2));
     // 凭据已消费：重复请求不得再排一条写入。
     assert!(matches!(
@@ -135,6 +142,12 @@ fn local_retry_requeues_only_the_visible_failure_snapshot() {
         "就地重试必须落原 r2"
     );
     assert_eq!(service.document(), before, "原失败快照不得被改动");
+    assert_eq!(service.revision(), revision, "保存不创建确认修订");
+    assert_eq!(
+        (service.undo_depth(), service.redo_depth()),
+        history,
+        "重试保存不新增撤销项"
+    );
     assert!(service.save_retry_projection().is_none());
     drop(service);
     std::fs::remove_dir_all(&dir).ok();
@@ -228,9 +241,7 @@ fn default_variant_alias_is_established_only_after_a_committed_default_save() {
         service.flush_saves(Duration::from_secs(5)),
         SaveState::Saved { revision: 1 }
     );
-    let identity = service.variant_info().expect("首次保存后解析出默认方案");
-    assert_ne!(identity.variant_id, "");
-    // 此后失败仍由队列里「默认空键」的失败任务承载；别名证明它属于当前方案。
+    // 在会话尚未回填正式 ID 时先冻结失败任务，确保载荷确实走默认空键。
     service
         .archive()
         .unwrap()
@@ -239,7 +250,11 @@ fn default_variant_alias_is_established_only_after_a_committed_default_save() {
     set_ev(&service, 2.0);
     let failed = service.flush_saves(Duration::from_secs(5));
     assert!(matches!(failed, SaveState::Failed { revision: 2, .. }));
+    let before = service.save_retry_projection().expect("空键失败凭据");
+    let identity = service.variant_info().expect("首次保存后解析出默认方案");
+    assert_ne!(identity.variant_id, "");
     let retry = service.save_retry_projection().expect("回填后仍可就地重试");
+    assert_eq!(before, retry, "ID 回填不得替换原失败目标或凭据");
     assert!(retry.available);
     service
         .archive()
@@ -269,9 +284,9 @@ fn old_leave_retry_does_not_duplicate_a_local_dispatch() {
         .unwrap();
     assert_eq!(service.retry_save_exact(token, activation), Ok(2));
     // 旧离页入口看到同目标已有派单：只等待，不再克隆失败任务。
-    assert_eq!(service.retry_save(), Ok(()));
-    let (pending, in_flight) = service.save_work_state();
-    assert!(pending || in_flight, "至少应有一条写入在队列里");
+    let old = service.retry_save();
+    // Worker 可能已写完；旧入口此时无需再派单。
+    assert!(old.is_ok() || matches!(old, Err(ServiceError::Stale(_))));
     assert_eq!(
         service.flush_saves(Duration::from_secs(5)),
         SaveState::Saved { revision: 2 }

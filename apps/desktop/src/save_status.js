@@ -1,78 +1,79 @@
-// UI04 · 保存状态投影与就地重试的单一入口。
-// 只处理「当前归属的只读投影 + 一次性凭据」，不写保存终态、不触发导航或导出。
-
-/**
- * @param {{
- *   invoke: (name: string, args?: object) => Promise<any>,
- *   onProjection?: (value: {save: any, retry: any, reason: string}) => void,
- *   fail?: (message: string) => void,
- * }} options
- */
-export function createSaveStatus({ invoke, onProjection, fail }) {
+// UI04 · 保存区只消费当前归属的权威状态；派单回执不证明落盘。
+export function createSaveStatus({ invoke, onProjection, fail, matches = () => true, canRetry = () => true }) {
   let generation = 0;
   let sequence = 0;
   let projection = null;
   let retryPending = null;
 
-  function publish(save, retry, reason) {
-    onProjection?.({ save, retry, reason });
-  }
-
-  /** 归属、激活或离页所有权变化：旧查询与旧凭据同时失效。 */
   function invalidate(reason = "context") {
     generation += 1;
     sequence += 1;
     projection = null;
-    retryPending = null;
-    publish(null, null, reason);
+    if (reason === "activation") retryPending = null;
+    onProjection?.({ save: null, retry: null, reason });
   }
 
-  /** 拿一次权威状态。晚到、跨激活或已被更近终态覆盖的回应不落地。 */
-  async function refresh(statusPromise) {
+  async function refresh() {
     const ticket = ++sequence;
     const mine = generation;
     let status;
     try {
-      status = statusPromise ? await statusPromise : await invoke("prod_edit_status");
+      status = await invoke("prod_edit_status");
     } catch (error) {
-      if (ticket === sequence && mine === generation) {
-        fail?.(error?.message || String(error));
-      }
+      if (ticket === sequence && mine === generation) fail?.(error?.message || String(error));
       return null;
     }
-    if (ticket !== sequence || mine !== generation) return null;
-    projection = status?.saveRetry ?? null;
-    publish(status?.save ?? null, projection, "status");
+    if (ticket !== sequence || mine !== generation || !matches(status)) return null;
+    projection = canRetry() ? status?.saveRetry ?? null : null;
+    onProjection?.({ save: status?.save ?? null, retry: retryPending ? null : projection, reason: "status" });
     return status;
   }
 
-  /** 只接纳投影中可用的凭据；发出后本归属不再发第二条命令。 */
   async function retry() {
-    if (retryPending || !projection?.available) return false;
+    if (retryPending || !canRetry() || !projection?.available) return false;
     const request = { token: projection.token, activation: projection.activationId };
+    const revision = projection.revision;
     retryPending = request;
-    const ticket = ++sequence;
+    invalidate("retry-sent");
     const mine = generation;
+    const ticket = sequence;
     try {
       await invoke("prod_save_retry_local", { req: request });
-    } catch (error) {
       if (ticket === sequence && mine === generation) {
-        fail?.(error?.message || String(error));
+        onProjection?.({ save: { state: "saving", revision }, retry: null, reason: "retry-accepted" });
       }
-      invalidate("retry-failed");
+      return mine === generation;
+    } catch (error) {
+      if (ticket === sequence && mine === generation) fail?.(error?.message || String(error));
+      return false;
+    } finally {
+      if (retryPending === request) {
+        retryPending = null;
+        void refresh();
+      }
+    }
+  }
+
+  return { refresh, invalidate, retry, isRetryPending: () => retryPending !== null };
+}
+
+// 离页意图或某轮轮询作废后，已发出的请求仍可能返回；只在其本意图消费。
+export function createLeaveRequests(invoke) {
+  let epoch = 0;
+  const invalidate = () => { epoch += 1; };
+  const current = (ticket) => ticket === epoch;
+  async function request(ticket, command, accept, reject) {
+    if (!current(ticket)) return false;
+    let reply;
+    try {
+      reply = await invoke(command);
+    } catch (error) {
+      if (current(ticket)) reject?.(error);
       return false;
     }
-    if (ticket !== sequence || mine !== generation) return false;
-    // 接纳回包只证明派单，不写保存终态；等待下一次权威状态。
-    retryPending = null;
-    projection = null;
-    publish({ state: "saving", revision: request.revision }, null, "retry-sent");
+    if (!current(ticket)) return false;
+    await accept(reply);
     return true;
   }
-
-  function isRetryPending() {
-    return retryPending !== null;
-  }
-
-  return { refresh, invalidate, retry, isRetryPending };
+  return { invalidate, current, ticket: () => epoch, request };
 }
