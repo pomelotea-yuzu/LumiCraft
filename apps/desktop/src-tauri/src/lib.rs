@@ -614,6 +614,7 @@ pub fn run() {
             production::compare::prod_variant_compare_close,
             production::compare::prod_variant_compare_continue,
             production::prod_diagnostics,
+            production::prod_c32_contention_trace,
             production::prod_gui_geometry,
             production::prod_record_frontend,
             production::prod_fix02_trace,

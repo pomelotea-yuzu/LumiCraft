@@ -159,6 +159,11 @@ impl Scheduler {
         }
     }
 
+    /// 记录一次真实进入等待：工作位被占记 `worker_busy`，字节暂时挤占记分项名。
+    fn log_wait(&self, id: TaskId, kind: &'static str, code: &'static str, generation: u64) {
+        self.log_task_kind(id, LedgerPhase::Wait, kind, code, generation);
+    }
+
     /// 请求准入一类工作。重工作开始前调用；排队项不占工作位。
     ///
     /// `key` 相同的待取项会被新请求替换（`Latest` 合并），用于同上下文连续草稿。
@@ -208,10 +213,20 @@ impl Scheduler {
         insert_by_priority(queue, pending);
         guard.generation = guard.generation.wrapping_add(1);
         self.log_task(id, LedgerPhase::Queue, class.as_str(), guard.generation);
-        // 等的是一个有界事件序列，不是无界轮询；首次真正进入等待才记 `wait`，
-        // 被归还唤醒后重判再记 `wake`，让实机等待链能按同一任务身份回链（C32-04）。
-        let mut logged_wait = false;
+        self.admit_loop(guard, idx, id, class, deadline)
+    }
 
+    /// 已入队后的有界等待循环：工作位／字节争用时睡在容量 condvar 上，
+    /// 归还唤醒后原锁重判；首次等待与每次唤醒都按同一任务身份记入账本（C32-04）。
+    fn admit_loop(
+        self: &Arc<Self>,
+        mut guard: MutexGuard<'_, ScheduleState>,
+        idx: usize,
+        id: TaskId,
+        class: TaskClass,
+        deadline: Instant,
+    ) -> Result<Permit, ServiceError> {
+        let mut logged_wait = false;
         loop {
             if guard.cancelled.remove(&id) {
                 drop_from_queue(&mut guard, idx, id);
@@ -285,7 +300,7 @@ impl Scheduler {
                         "budget_squeeze",
                     )
                 };
-                self.log_task_kind(id, LedgerPhase::Wait, kind, code, guard.generation);
+                self.log_wait(id, kind, code, guard.generation);
                 logged_wait = true;
             }
             let (next, _) = self

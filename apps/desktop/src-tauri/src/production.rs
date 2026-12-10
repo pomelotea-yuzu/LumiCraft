@@ -18,6 +18,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{append_line, sanitize_name};
 
+pub(crate) mod c32_trace;
 pub(crate) mod compare;
 pub(crate) mod edit;
 pub(crate) mod export;
@@ -563,6 +564,12 @@ pub fn prod_compare_exit(state: State<'_, ProdState>) -> Result<serde_json::Valu
         "document": state.service.document().map(|d| document_json(&d)),
         "freeze": freeze_json(&state.service),
     }))
+}
+
+/// C32-01 实机等待链取证：环境开关关闭时直接报稳定码，产品默认路径不可达。
+#[tauri::command]
+pub fn prod_c32_contention_trace(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    c32_trace::trace_contention(&state)
 }
 
 /// 6.3：缓存、预算与阶段汇总。字段都是计数／短标识，不含路径与原片信息。
