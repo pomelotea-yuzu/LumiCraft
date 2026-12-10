@@ -1734,6 +1734,32 @@ impl EditorService {
             .find(|ticket| ticket.photo_id == photo_id)
             .map(|ticket| (ticket.snapshot.local_lut.clone(), ticket.plan_id.clone()))
     }
+
+    /// C15 仅测试取证：在办票冻结的皮肤绑定身份；含保护、参数、笔迹与点。
+    #[doc(hidden)]
+    pub fn export_ticket_skin_identity_for_test(&self, photo_id: &str) -> Option<String> {
+        lock(&self.batch)
+            .ok()?
+            .as_ref()?
+            .tickets
+            .iter()
+            .find(|ticket| ticket.photo_id == photo_id)
+            .and_then(|ticket| ticket.skin.as_ref())
+            .map(|skin| skin.binding.identity())
+    }
+
+    /// C15 仅测试取证：终态票冻结的皮肤绑定身份。
+    #[doc(hidden)]
+    pub fn retired_ticket_skin_identity_for_test(&self, photo_id: &str) -> Option<String> {
+        lock(&self.retired_batch)
+            .ok()?
+            .as_ref()?
+            .tickets
+            .iter()
+            .find(|ticket| ticket.photo_id == photo_id)
+            .and_then(|ticket| ticket.skin.as_ref())
+            .map(|skin| skin.binding.identity())
+    }
 }
 
 #[cfg(test)]

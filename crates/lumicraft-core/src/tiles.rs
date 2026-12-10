@@ -262,7 +262,19 @@ pub fn input_footprint_for(
         return Ok(InputFootprint::global(tile, source));
     }
     let geometry = plan.geometry(source)?;
-    let halo = plan.neighborhood_radii().iter().copied().sum::<u32>();
+    // C15：柔肤在 S 域按 SKIN_HALO 读前序块；它不属于 C08 的逐级邻域半径，
+    // 但执行侧（`process_core`）会实际读这个环带。足迹必须报告真实读集上界，
+    // 否则块键会漏掉落在环带内的局部笔画、并在同一区域读到过期缓存。
+    let halo = plan
+        .neighborhood_radii()
+        .iter()
+        .copied()
+        .sum::<u32>()
+        .saturating_add(if plan.recipe().skin().is_some() {
+            crate::SKIN_HALO
+        } else {
+            0
+        });
     let in_grid = match plan.target {
         RenderTarget::Region(_) | RenderTarget::Full => geometry.output_region_to_grid(tile),
         RenderTarget::Fit { .. } => {

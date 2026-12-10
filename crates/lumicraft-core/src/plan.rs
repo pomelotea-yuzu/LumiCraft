@@ -1242,6 +1242,9 @@ impl ImageRecipe {
         if let Some(binding) = person_binding.as_ref() {
             extend_person_canonical(&mut canonical_no_local, binding);
         }
+        if let Some(binding) = skin_binding.as_ref() {
+            extend_skin_canonical(&mut canonical_no_local, binding);
+        }
         if let Some(binding) = composite_binding.as_ref() {
             extend_composite_canonical(&mut canonical_no_local, binding);
         }

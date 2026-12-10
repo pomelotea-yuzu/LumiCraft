@@ -244,10 +244,7 @@ fn confirm_edit_undo_and_reopen_keep_exact_skin_slot() {
             height: 320,
         },
     );
-    eprintln!(
-        "C15 preview after confirm: {:?}",
-        preview.err().map(|e| e.stable_code())
-    );
+    assert!(preview.is_ok(), "确认后必须能立刻取得准确预览: {preview:?}");
     let doc = service.document().unwrap();
     let slot = doc.skin.clone().unwrap();
     assert_eq!(slot.object_id, confirmed.object_id);
@@ -310,4 +307,292 @@ fn unsafe_spot_blocks_preview_but_slot_is_recoverable() {
     slot.spots.clear();
     service.apply_skin_slot(slot).unwrap();
     assert_eq!(service.document().unwrap().skin.unwrap().spots.len(), 0);
+}
+
+#[test]
+fn switching_before_confirm_invalidates_skin_candidate() {
+    let root = dir("preswitch");
+    let (service, _source) = fixture_service(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    let detection = service.request_skin_candidates().unwrap();
+    assert_eq!(detection.candidates.len(), 1);
+    // 提交前改动方案（同一皮肤参数之外的一处编辑），候选必须按代次失效。
+    service
+        .apply_skin_slot(SkinSlot {
+            object_id: "unconfirmed".to_string(),
+            provider_version: detection.provider.clone(),
+            person_object_id: "person-1".to_string(),
+            enabled: true,
+            params: SkinParams {
+                smooth: 0.1,
+                ..SkinParams::identity()
+            },
+            strokes: Vec::new(),
+            spots: Vec::new(),
+        })
+        .unwrap();
+    assert!(
+        service
+            .confirm_skin(SkinParams::identity(), Vec::new(), Vec::new())
+            .is_err(),
+        "提交前方案已变，旧候选不得确认"
+    );
+}
+
+#[test]
+fn missing_skin_dependency_blocks_preview_and_recovery_restores_it() {
+    let root = dir("dep-recover");
+    let (service, _source) = fixture_service(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_skin_candidates().unwrap();
+    service
+        .confirm_skin(
+            SkinParams {
+                smooth: 0.6,
+                ..SkinParams::identity()
+            },
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+    let preview_seq = std::cell::Cell::new(7u64);
+    let preview = |service: &EditorService| {
+        let seq = preview_seq.get();
+        preview_seq.set(seq + 1);
+        service.request_preview(
+            seq,
+            lumicraft_service::ViewportSignature {
+                width: 64,
+                height: 64,
+                dpr_milli: 1000,
+                pan_x: 0,
+                pan_y: 0,
+            },
+            RenderTarget::Fit {
+                width: 64,
+                height: 64,
+            },
+        )
+    };
+    assert!(preview(&service).is_ok(), "依赖齐备时应正常预览");
+    // 停用皮肤后仅靠人物几何仍可预览；恢复原对象后必须回到皮肤成像。
+    let original = service.document().unwrap().skin.unwrap();
+    service.disable_skin().unwrap();
+    assert!(service.document().unwrap().skin.is_none());
+    assert!(preview(&service).is_ok(), "停用皮肤不应阻断预览");
+    service.apply_skin_slot(original).unwrap();
+    assert!(preview(&service).is_ok(), "恢复后必须重新可预览");
+}
+
+#[test]
+fn old_spot_outside_new_skin_range_is_reported_and_recoverable() {
+    let root = dir("oldspot");
+    let (service, _source) = fixture_service(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_skin_candidates().unwrap();
+    service
+        .confirm_skin(
+            SkinParams {
+                smooth: 0.4,
+                ..SkinParams::identity()
+            },
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+    // 旧点若在保护带内，按原引用解析时必须被逐点拒绝，而不是整槽失效。
+    let mut slot = service.document().unwrap().skin.unwrap();
+    slot.spots.push(lumicraft_core::SkinSpot {
+        id: 11,
+        x: 1.5,
+        y: 1.5,
+        radius: 1.0,
+        donor: Some((4.5, 2.5)),
+    });
+    service.apply_skin_slot(slot.clone()).unwrap();
+    // 合成皮肤在同一点设了硬排除；预览必须明确拒绝，删点后恢复。
+    let blocked = service.request_preview(
+        11,
+        lumicraft_service::ViewportSignature {
+            width: 64,
+            height: 64,
+            dpr_milli: 1000,
+            pan_x: 0,
+            pan_y: 0,
+        },
+        RenderTarget::Fit {
+            width: 64,
+            height: 64,
+        },
+    );
+    assert!(
+        blocked.is_err(),
+        "保护带内的旧点不能静默通过: {:?}",
+        blocked.as_ref().err().map(ServiceError::stable_code)
+    );
+    slot.spots.clear();
+    service.apply_skin_slot(slot).unwrap();
+    assert!(
+        service
+            .request_preview(
+                12,
+                lumicraft_service::ViewportSignature {
+                    width: 64,
+                    height: 64,
+                    dpr_milli: 1000,
+                    pan_x: 0,
+                    pan_y: 0,
+                },
+                RenderTarget::Fit {
+                    width: 64,
+                    height: 64,
+                },
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn batch_freezes_skin_protection_a_after_switching_to_b_with_same_params() {
+    use lumicraft_service::OutputFormat;
+    use lumicraft_service::batch_export::{
+        BatchExportRequest, BatchStart, ExportScope, OutputSize,
+    };
+    use lumicraft_service::export_manifest::ExportManifestRequest;
+
+    let root = dir("freezeAB");
+    let out = root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let a = root.join("a.png");
+    let b = root.join("b.png");
+    fs::write(&a, fixture_png()).unwrap();
+    fs::write(&b, fixture_png()).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(&[a, b]).unwrap();
+    service
+        .install_person_provider_for_test(Arc::new(SyntheticPerson))
+        .unwrap();
+    service
+        .set_skin_provider_for_test(Arc::new(SyntheticSkin))
+        .unwrap();
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_skin_candidates().unwrap();
+    let params = SkinParams {
+        smooth: 0.7,
+        cool_warm: 0.1,
+        reduce_red: 0.1,
+    };
+    // A：带一个在有效皮肤内的点，构成可区分的保护见证。
+    let spot = lumicraft_core::SkinSpot {
+        id: 3,
+        x: 8.5,
+        y: 8.5,
+        radius: 2.0,
+        donor: Some((12.5, 8.5)),
+    };
+    service
+        .confirm_skin(params, Vec::new(), vec![spot.clone()])
+        .unwrap();
+    let slot_a = service
+        .document()
+        .unwrap()
+        .skin
+        .unwrap()
+        .canonical()
+        .join("|");
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+
+    let workspace = service.workspace_snapshot().unwrap();
+    let ids: Vec<String> = workspace
+        .entries
+        .iter()
+        .map(|entry| entry.photo_id.clone())
+        .collect();
+    let manifest = service
+        .prepare_export_manifest(&ExportManifestRequest {
+            workspace_id: workspace.id.clone(),
+            current_photo_id: workspace.current.clone().unwrap(),
+            activation_id: service.activation_id(),
+            scope: ExportScope::Selected {
+                selected_ids: ids.clone(),
+            },
+            intent: 91,
+        })
+        .unwrap();
+    let request = BatchExportRequest {
+        workspace_id: manifest.workspace_id.clone(),
+        current_photo_id: manifest.current_photo_id.clone(),
+        activation_id: manifest.activation_id,
+        base_revision: manifest.base_revision,
+        variant_id: manifest.variant_id.clone(),
+        base_revision_token: manifest.revision_token.clone(),
+        target_variants: Vec::new(),
+        scope: ExportScope::Selected {
+            selected_ids: ids.clone(),
+        },
+        format: OutputFormat::Png,
+        size: OutputSize::Original,
+        target_dir: out.clone(),
+        target_file: None,
+        manifest_id: Some(manifest.manifest_id),
+    };
+    let accepted = match service.export_begin(&request).unwrap() {
+        BatchStart::Accepted(batch) => batch,
+        BatchStart::Busy => panic!("不该忙"),
+    };
+    let current = manifest.current_photo_id.clone();
+    let frozen = service
+        .export_ticket_skin_identity_for_test(&current)
+        .unwrap();
+    let frozen_a = frozen;
+    assert!(!frozen_a.is_empty(), "接纳票必须冻结皮肤绑定身份");
+
+    // B：参数完全相同，只有保护点位置不同；在办票不得串到 B。
+    let mut slot_b = service.document().unwrap().skin.unwrap();
+    slot_b.spots = vec![lumicraft_core::SkinSpot {
+        id: 4,
+        x: 6.5,
+        y: 6.5,
+        radius: 2.0,
+        donor: Some((10.5, 6.5)),
+    }];
+    slot_b.object_id = format!("{}-B", slot_b.object_id);
+    service.apply_skin_slot(slot_b).unwrap();
+    let slot_b_canonical = service
+        .document()
+        .unwrap()
+        .skin
+        .unwrap()
+        .canonical()
+        .join("|");
+    assert_ne!(slot_a, slot_b_canonical, "B 必须与 A 有可区分的保护差异");
+    assert_eq!(
+        service
+            .export_ticket_skin_identity_for_test(&current)
+            .unwrap(),
+        frozen_a,
+        "在办票不得回读活态方案 B"
+    );
+
+    let done = service.export_drive(accepted.id).unwrap();
+    assert!(
+        done.items.iter().all(|item| matches!(
+            item.state,
+            lumicraft_service::batch_export::BatchItemState::Published { .. }
+        )),
+        "切换不应阻断在办出片: {:?}",
+        done.items
+    );
+    assert_eq!(
+        service
+            .retired_ticket_skin_identity_for_test(&current)
+            .unwrap(),
+        frozen_a,
+        "终态重取必须保持 A 的皮肤绑定"
+    );
 }

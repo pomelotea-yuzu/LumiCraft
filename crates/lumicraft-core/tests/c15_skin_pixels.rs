@@ -12,11 +12,11 @@ use lumicraft_core::{
     ANALYSIS_SPEC_VERSION, CoverageMap, CoverageRect, EditDocument, Framing, ImageVersions,
     ImagingSnapshot, LocalRegion, PERSON_COVERAGE_RESULT_TYPE, PERSON_MAPPING_VERSION,
     PERSON_MASK_SCHEMA_VERSION, PersonMaskBinding, PersonMaskRef, RegionGeometry, RenderPlan,
-    RenderTarget, SKIN_ENGINE_VERSION, SKIN_MAPPING_VERSION, SKIN_MASK_SCHEMA_VERSION,
+    RenderTarget, SKIN_ENGINE_VERSION, SKIN_HALO, SKIN_MAPPING_VERSION, SKIN_MASK_SCHEMA_VERSION,
     SKIN_RESULT_VERSION, SkinBinding, SkinMask, SkinMaskRef, SkinParams, SkinSlot, SkinSpot,
-    SourceIdentity, SourceKind, SourceStages, execute_plan_with_stages,
+    SourceIdentity, SourceKind, SourceStages, execute_plan_with_stages, input_footprint_for,
 };
-use lumicraft_core::{ColorMix, Curves, ParamSet};
+use lumicraft_core::{ColorMix, CurveChannel, CurvePoint, Curves, ParamSet, ToneCurve};
 
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
@@ -368,4 +368,242 @@ fn document_v7_roundtrip_preserves_skin_slot() {
     let restored = EditDocument::from_json(&json).unwrap();
     assert_eq!(restored, doc);
     assert_eq!(doc.schema, 7);
+}
+
+#[test]
+fn cold_tile_read_set_upper_bound_includes_skin_halo() {
+    let size = (32u32, 32u32);
+    let base = snapshot();
+    let develop = base.develop_key();
+    let source = base.source.as_hex().to_string();
+    let person = person_binding(&source, &develop, size);
+    let skin = skin_binding(&source, &develop, size, &[0u8; 1024]);
+    let plan = RenderPlan::compile_with_skin(
+        &base,
+        RenderTarget::Full,
+        &[],
+        Some(&person),
+        None,
+        Some(&skin),
+    )
+    .unwrap();
+    let tile = PixelRegion {
+        x: 16,
+        y: 16,
+        width: 16,
+        height: 16,
+    };
+    let fp = input_footprint_for(
+        &plan,
+        lumicraft_core::Extent::new(size.0, size.1),
+        tile,
+        false,
+    )
+    .unwrap();
+    assert!(
+        fp.source.x <= tile.x.saturating_sub(SKIN_HALO),
+        "冷区域读集必须包含柔肤 halo（上界 {fp:?}）"
+    );
+    // 块右缘贴着源边界，右侧 halo 被裁掉；宽度至少要覆盖左侧 halo。
+    assert!(
+        fp.source.width >= tile.width + SKIN_HALO,
+        "读集宽度必须覆盖 halo（上界 {fp:?}）"
+    );
+    assert!(!fp.conservative, "已知依赖不应保守扩到全域");
+}
+
+#[test]
+fn skin_binding_changes_invalidate_tiled_block_cache_key() {
+    let size = (8u32, 8u32);
+    let base = snapshot();
+    let develop = base.develop_key();
+    let source = base.source.as_hex().to_string();
+    let person = person_binding(&source, &develop, size);
+    let a = skin_binding(&source, &develop, size, &[0u8; 64]);
+    let b = SkinBinding::new(
+        a.mask().clone(),
+        SkinParams {
+            smooth: 0.2,
+            ..a.params()
+        },
+        Vec::new(),
+        Vec::new(),
+    );
+    let pa = RenderPlan::compile_with_skin(
+        &base,
+        RenderTarget::Full,
+        &[],
+        Some(&person),
+        None,
+        Some(&a),
+    )
+    .unwrap();
+    let pb = RenderPlan::compile_with_skin(
+        &base,
+        RenderTarget::Full,
+        &[],
+        Some(&person),
+        None,
+        Some(&b),
+    )
+    .unwrap();
+    assert_ne!(
+        pa.recipe().canonical_no_local(),
+        pb.recipe().canonical_no_local(),
+        "改精修参数必须失效分块缓存键"
+    );
+}
+
+#[test]
+fn cool_warm_and_reduce_red_act_independently() {
+    let size = (8u32, 8u32);
+    let base = snapshot();
+    let develop = base.develop_key();
+    let source = base.source.as_hex().to_string();
+    let person = person_binding(&source, &develop, size);
+    let mask = skin_binding(&source, &develop, size, &[0u8; 64])
+        .mask()
+        .clone();
+    let make = |params: SkinParams| SkinBinding::new(mask.clone(), params, Vec::new(), Vec::new());
+    let image = input(size);
+    let plain = render(
+        &base,
+        &person,
+        &make(SkinParams::identity()),
+        RenderTarget::Full,
+        &image,
+    );
+    let warm = render(
+        &base,
+        &person,
+        &make(SkinParams {
+            cool_warm: 0.9,
+            ..SkinParams::identity()
+        }),
+        RenderTarget::Full,
+        &image,
+    );
+    let red = render(
+        &base,
+        &person,
+        &make(SkinParams {
+            reduce_red: 0.9,
+            ..SkinParams::identity()
+        }),
+        RenderTarget::Full,
+        &image,
+    );
+    let delta = |a: &WorkingImage, b: &WorkingImage, ch: usize| -> f32 {
+        (0..8)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .map(|(x, y)| (a.pixel(x, y).unwrap()[ch] - b.pixel(x, y).unwrap()[ch]).abs())
+            .fold(0.0f32, f32::max)
+    };
+    assert!(delta(&warm, &plain, 0) > 1e-5, "冷暖必须改变红通道");
+    assert!(delta(&warm, &plain, 2) > 1e-5, "冷暖必须改变蓝通道");
+    assert!(
+        delta(&warm, &plain, 1) < delta(&warm, &plain, 0),
+        "冷暖对绿通道的幅度应小于红/蓝"
+    );
+    assert!(delta(&red, &plain, 0) > 1e-5, "减红必须改变红通道");
+    assert!(delta(&red, &plain, 2) < 1e-6, "减红不应改变蓝通道");
+    assert!(delta(&warm, &red, 0) > 1e-5, "两项调节不得互相替代");
+}
+
+#[test]
+fn skin_spot_rejects_bad_donor_but_accepts_valid_one() {
+    let spot = SkinSpot {
+        id: 1,
+        x: 8.5,
+        y: 8.5,
+        radius: 3.0,
+        donor: Some((2.5, 2.5)),
+    };
+    assert!(spot.validate((16, 16)).is_ok());
+    for bad in [(16.0, 2.5), (2.5, 16.0), (-0.5, 2.5), (f32::NAN, 2.5)] {
+        let mut invalid = spot.clone();
+        invalid.donor = Some(bad);
+        assert!(
+            invalid.validate((16, 16)).is_err(),
+            "坏供体 {bad:?} 必须拒绝"
+        );
+    }
+    let mut no_donor = spot;
+    no_donor.donor = None;
+    assert!(
+        no_donor.validate((16, 16)).is_ok(),
+        "无供体即无写入，保留原值"
+    );
+}
+
+#[test]
+fn skin_stage_sits_after_c08_and_before_curves() {
+    let size = (8u32, 8u32);
+    let mut base = snapshot();
+    base.curves.set(
+        CurveChannel::Rgb,
+        Some(ToneCurve {
+            points: vec![
+                CurvePoint { x: 0, y: 0 },
+                CurvePoint { x: 2048, y: 2600 },
+                CurvePoint { x: 4096, y: 4096 },
+            ],
+        }),
+    );
+    let develop = base.develop_key();
+    let source = base.source.as_hex().to_string();
+    let person = person_binding(&source, &develop, size);
+    let skin = skin_binding(&source, &develop, size, &[0u8; 64]);
+    let plan = RenderPlan::compile_with_skin(
+        &base,
+        RenderTarget::Full,
+        &[],
+        Some(&person),
+        None,
+        Some(&skin),
+    )
+    .unwrap();
+    let steps = plan.recipe().steps();
+    let skin_at = steps
+        .iter()
+        .position(|s| *s == lumicraft_core::PlanStep::SkinRefinement)
+        .unwrap();
+    assert!(
+        steps[skin_at..].contains(&lumicraft_core::PlanStep::Curves),
+        "精修必须在曲线之前: {steps:?}"
+    );
+    assert!(steps[..skin_at].iter().all(|s| {
+        !matches!(
+            s,
+            lumicraft_core::PlanStep::Curves
+                | lumicraft_core::PlanStep::LocalLut
+                | lumicraft_core::PlanStep::ColorMix
+        )
+    }));
+}
+
+#[test]
+fn budget_rejection_fails_before_any_pixel_is_written() {
+    let size = (16u32, 16u32);
+    let base = snapshot();
+    let develop = base.develop_key();
+    let source = base.source.as_hex().to_string();
+    let person = person_binding(&source, &develop, size);
+    let skin = skin_binding(&source, &develop, size, &[0u8; 256]);
+    let plan = RenderPlan::compile_with_skin(
+        &base,
+        RenderTarget::Full,
+        &[],
+        Some(&person),
+        None,
+        Some(&skin),
+    )
+    .unwrap();
+    let image = input(size);
+    let stages = SourceStages::of(&plan, &image);
+    let err = execute_plan_with_stages(&plan, &image, 64, stages.as_ref()).unwrap_err();
+    assert!(
+        matches!(err, lumicraft_core::ExecError::OverBudget { .. }),
+        "预算不足必须在分配前明确失败，得到 {err:?}"
+    );
 }
