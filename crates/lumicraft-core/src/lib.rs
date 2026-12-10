@@ -28,6 +28,7 @@ pub mod plan;
 pub mod repair;
 pub mod skin;
 pub mod tiles;
+pub mod warp;
 pub mod work;
 
 pub use analysis::{
@@ -107,6 +108,12 @@ pub use tiles::{
     DEFAULT_TILE_HEIGHT, DEFAULT_TILE_WIDTH, InputFootprint, SamplingGrid, TileGrid, WorkKey,
     input_footprint_for, plan_stroke_signature, prefix_dependencies, region_local_signature,
     stroke_footprint, target_dependencies, tile_grid_for, tile_signature,
+};
+pub use warp::{
+    LiquifyStroke, WARP_FEATURE_COUNT, WARP_ITERATION_EPSILON, WARP_LIPSCHITZ_LIMIT,
+    WARP_MAX_ITERATIONS, WARP_MAX_STROKE_POINTS, WARP_MAX_STROKES, WARP_MAX_TOTAL_POINTS,
+    WARP_OPERATOR_VERSION, WarpAnchor, WarpError, WarpFeature, WarpField, WarpObject,
+    resample_path,
 };
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 

@@ -1,0 +1,461 @@
+//! C16 · 人像几何与液化的目标无关形变内核（T02 合成格 + T05/T06 算法）。
+//!
+//! 本模块只定义规范对象与确定性查询，**不读像素、不接存档、不接服务、不接 UI**：
+//! - 规范对象存方向已校正未裁剪源网格 `S` 上的锚点、局部横轴、五个双向控制值与
+//!   构图前形变网格 `W` 上的有界手动笔迹；不存平台对象、候选或整图位移图。
+//! - 逆映射语义固定为「先手动、后自动」：`q = A(M(w))`，仅在 `q` 处取样一次源值。
+//!   正向投影用有界迭代，供既有源坐标工具把指针从 `W` 回投 `S`。
+//! - 构造时给出位移场的全域 Lipschitz 上界与容量校验；不满足则拒绝当前对象，
+//!   不静默改旧值。真正的算子接线、足迹闭合与身份绑定由后续任务完成。
+
+use crate::geometry::Point;
+use serde::{Deserialize, Serialize};
+
+/// 形变算子语义版本；语义变化递增。
+pub const WARP_OPERATOR_VERSION: u32 = 1;
+/// 独立双向控制数量：眼大小、鼻宽、嘴宽、下颌宽、腰身宽。
+pub const WARP_FEATURE_COUNT: usize = 5;
+/// 硬约束：锚点数上限（每部位至多一个可信锚点）。
+pub const WARP_MAX_ANCHORS: usize = WARP_FEATURE_COUNT;
+/// 硬约束：手动笔迹条数上限。
+pub const WARP_MAX_STROKES: usize = 32;
+/// 硬约束：单笔路径最大点数。
+pub const WARP_MAX_STROKE_POINTS: usize = 512;
+/// 硬约束：所有笔迹合计点数上限。
+pub const WARP_MAX_TOTAL_POINTS: usize = 8192;
+/// 逆位移场的全域 Lipschitz 上界须严格小于 1 才保证一一对应。
+pub const WARP_LIPSCHITZ_LIMIT: f64 = 0.98;
+/// 正向投影迭代上限。
+pub const WARP_MAX_ITERATIONS: u32 = 64;
+/// 正向投影收敛半径（源像素）；与 C16-02 的半像素误差预算相称。
+pub const WARP_ITERATION_EPSILON: f64 = 0.125;
+
+/// 五个部位控制的下标与顺序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WarpFeature {
+    EyeSize = 0,
+    NoseWidth = 1,
+    MouthWidth = 2,
+    JawWidth = 3,
+    WaistWidth = 4,
+}
+
+impl WarpFeature {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// 形变对象不合法或超容量。
+#[derive(Debug, Clone, PartialEq)]
+pub enum WarpError {
+    /// 控制值、半径、坐标或轴含非有限值／越界。
+    InvalidValue,
+    /// 锚点／笔迹／点数超过硬约束。
+    Capacity,
+    /// 累积位移场的 Lipschitz 上界不小于 1，一一对应不可证。
+    NotInvertible,
+    /// 正向投影在迭代上限内未收敛。
+    NoConvergence,
+    /// 解释版本不受支持。
+    UnsupportedInterpretation,
+}
+
+impl core::fmt::Display for WarpError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let s = match self {
+            Self::InvalidValue => "warp.invalid_value",
+            Self::Capacity => "warp.capacity",
+            Self::NotInvertible => "warp.not_invertible",
+            Self::NoConvergence => "warp.no_convergence",
+            Self::UnsupportedInterpretation => "warp.unsupported_interpretation",
+        };
+        f.write_str(s)
+    }
+}
+
+impl std::error::Error for WarpError {}
+
+/// 一个可信部位的规范锚点（坐标在 `S`，左上原点、连续像素中心 `i+0.5`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarpAnchor {
+    pub feature: WarpFeature,
+    /// 部位中心（`S` 坐标）。
+    pub center: Point,
+    /// 局部横轴（单位向量）。
+    pub axis: [f64; 2],
+    /// 全强度位移区半径（`S` 像素）。
+    pub inner: f64,
+    /// 影响边界半径（`S` 像素，须大于 `inner`）；之外恒等。
+    pub outer: f64,
+}
+
+impl WarpAnchor {
+    /// 形状校验：有限、半径正且有序、轴为单位向量。
+    ///
+    /// # Errors
+    /// 见 [`WarpError`]。
+    pub fn validate(&self) -> Result<(), WarpError> {
+        let finite = self.center.x.is_finite()
+            && self.center.y.is_finite()
+            && self.axis[0].is_finite()
+            && self.axis[1].is_finite()
+            && self.inner.is_finite()
+            && self.outer.is_finite();
+        if !finite || self.inner <= 0.0 || self.outer <= self.inner {
+            return Err(WarpError::InvalidValue);
+        }
+        let norm = self.axis[0] * self.axis[0] + self.axis[1] * self.axis[1];
+        if (norm - 1.0).abs() > 1e-3 {
+            return Err(WarpError::InvalidValue);
+        }
+        Ok(())
+    }
+}
+
+/// 一条手动推移笔迹。路径点在构图前网格 `W`，按确认次序有序叠加。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiquifyStroke {
+    /// 影响半径（`W` 像素，>0）。
+    pub radius: f64,
+    /// 强度（0…1）；0 为无效笔。
+    pub strength: f64,
+    /// 定距重采样后的路径点（至少一点）。
+    pub points: Vec<Point>,
+}
+
+impl LiquifyStroke {
+    /// 形状校验：有限、半径与强度合法、点数在界内。
+    ///
+    /// # Errors
+    /// 见 [`WarpError`]。
+    pub fn validate(&self) -> Result<(), WarpError> {
+        if !self.radius.is_finite()
+            || self.radius <= 0.0
+            || !self.strength.is_finite()
+            || !(0.0..=1.0).contains(&self.strength)
+            || self.points.is_empty()
+            || self.points.len() > WARP_MAX_STROKE_POINTS
+        {
+            return Err(WarpError::InvalidValue);
+        }
+        if self
+            .points
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite())
+        {
+            return Err(WarpError::InvalidValue);
+        }
+        Ok(())
+    }
+}
+
+/// 规范形变对象：随确切方案保存，重开只读，不重新推理。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarpObject {
+    /// 解释版本，与当前分析／平台供应者版本分离。
+    pub interpretation: u32,
+    /// 已确认可信锚点（部位不可靠时不含该项）。
+    pub anchors: Vec<WarpAnchor>,
+    /// 五个双向控制值，范围 -100…100，0 中性。与 `anchors` 按下标对应，缺锚点处必须为 0。
+    pub controls: [f64; WARP_FEATURE_COUNT],
+    /// 手动笔迹，按确认次序。
+    pub strokes: Vec<LiquifyStroke>,
+}
+
+impl Default for WarpObject {
+    fn default() -> Self {
+        Self::neutral()
+    }
+}
+
+impl WarpObject {
+    /// 全中性对象：无锚点、无笔迹、控制值全 0。
+    #[must_use]
+    pub fn neutral() -> Self {
+        Self {
+            interpretation: WARP_OPERATOR_VERSION,
+            anchors: Vec::new(),
+            controls: [0.0; WARP_FEATURE_COUNT],
+            strokes: Vec::new(),
+        }
+    }
+
+    /// 是否存在任何生效形变。
+    #[must_use]
+    pub fn is_effective(&self) -> bool {
+        self.controls.iter().any(|v| *v != 0.0) || !self.strokes.is_empty()
+    }
+
+    /// 规范串（供成像身份使用；本任务只产出，不接线）。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        let mut parts = vec![
+            "warp".to_string(),
+            format!("interpretation={}", self.interpretation),
+            format!("operator={WARP_OPERATOR_VERSION}"),
+        ];
+        for anchor in &self.anchors {
+            parts.push(format!(
+                "anchor={}:{:.6},{:.6}:{:.6},{:.6}:{:.6}:{:.6}",
+                anchor.feature.index(),
+                anchor.center.x,
+                anchor.center.y,
+                anchor.axis[0],
+                anchor.axis[1],
+                anchor.inner,
+                anchor.outer
+            ));
+        }
+        for (index, value) in self.controls.iter().enumerate() {
+            parts.push(format!("control={index}:{value}"));
+        }
+        for stroke in &self.strokes {
+            parts.push(format!(
+                "stroke={:.6}:{:.6}:{}",
+                stroke.radius,
+                stroke.strength,
+                stroke.points.len()
+            ));
+            for point in &stroke.points {
+                parts.push(format!("p:{:.6},{:.6}", point.x, point.y));
+            }
+        }
+        parts
+    }
+
+    /// 校验对象并编译为可查询场。容量、有限性、一一对应上界一次性检查。
+    ///
+    /// # Errors
+    /// 见 [`WarpError`]。
+    pub fn compile(&self) -> Result<WarpField<'_>, WarpError> {
+        if self.interpretation != WARP_OPERATOR_VERSION {
+            return Err(WarpError::UnsupportedInterpretation);
+        }
+        if self.anchors.len() > WARP_MAX_ANCHORS || self.strokes.len() > WARP_MAX_STROKES {
+            return Err(WarpError::Capacity);
+        }
+        let total_points: usize = self.strokes.iter().map(|s| s.points.len()).sum();
+        if total_points > WARP_MAX_TOTAL_POINTS {
+            return Err(WarpError::Capacity);
+        }
+        let mut seen = [false; WARP_FEATURE_COUNT];
+        for anchor in &self.anchors {
+            anchor.validate()?;
+            let index = anchor.feature.index();
+            if seen[index] {
+                return Err(WarpError::InvalidValue);
+            }
+            seen[index] = true;
+            if self.controls[index].abs() > 100.0 || !self.controls[index].is_finite() {
+                return Err(WarpError::InvalidValue);
+            }
+        }
+        for (index, value) in self.controls.iter().enumerate() {
+            if !value.is_finite() || value.abs() > 100.0 || (!seen[index] && *value != 0.0) {
+                return Err(WarpError::InvalidValue);
+            }
+        }
+        for stroke in &self.strokes {
+            stroke.validate()?;
+        }
+        let bound = self.lipschitz_bound();
+        if bound >= WARP_LIPSCHITZ_LIMIT {
+            return Err(WarpError::NotInvertible);
+        }
+        Ok(WarpField {
+            object: self,
+            bound,
+        })
+    }
+
+    /// 位移场的保守全域 Lipschitz 上界。
+    ///
+    /// 自动段用 `Σ |v|/100 × (inner+outer)/(2·inner)`；手动段用
+    /// `Σ strength × (1 + radius/spacing)`。上界严格小于 1 时映射一一对应。
+    #[must_use]
+    pub fn lipschitz_bound(&self) -> f64 {
+        let mut bound = 0.0;
+        for anchor in &self.anchors {
+            let value = (self.controls[anchor.feature.index()] / 100.0).abs();
+            bound += value * (anchor.inner + anchor.outer) / (2.0 * anchor.inner);
+        }
+        for stroke in &self.strokes {
+            if stroke.points.len() < 2 || stroke.strength == 0.0 {
+                continue;
+            }
+            let spacing = min_spacing(&stroke.points);
+            let factor = if spacing > 0.0 {
+                1.0 + stroke.radius / spacing
+            } else {
+                // 重定点；用半径归一的最坏情况。
+                3.0
+            };
+            bound += stroke.strength * factor;
+        }
+        bound
+    }
+}
+
+/// 定距重采样：把任意路径按 `spacing` 变成定距点列，供手动笔迹入库。
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "路径长度与点距由有限像素坐标导出，远小于 2^52"
+)]
+pub fn resample_path(path: &[Point], spacing: f64) -> Vec<Point> {
+    if path.is_empty() || !spacing.is_finite() || spacing <= 0.0 {
+        return Vec::new();
+    }
+    let mut out = vec![path[0]];
+    for pair in path.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let length = dx.hypot(dy);
+        if !length.is_finite() || length == 0.0 {
+            continue;
+        }
+        let steps = (length / spacing).ceil() as usize;
+        for i in 1..=steps {
+            let t = (i as f64 * spacing).min(length) / length;
+            out.push(Point::new(a.x + dx * t, a.y + dy * t));
+        }
+    }
+    out
+}
+
+fn min_spacing(points: &[Point]) -> f64 {
+    let mut min = f64::INFINITY;
+    for pair in points.windows(2) {
+        let d = (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y);
+        if d > 0.0 && d < min {
+            min = d;
+        }
+    }
+    min
+}
+
+/// 编译后的查询场：持有规范对象引用与已验证的 Lipschitz 上界。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarpField<'a> {
+    object: &'a WarpObject,
+    bound: f64,
+}
+
+impl WarpField<'_> {
+    #[must_use]
+    pub const fn lipschitz_bound(&self) -> f64 {
+        self.bound
+    }
+
+    #[must_use]
+    pub fn is_effective(&self) -> bool {
+        self.object.is_effective()
+    }
+
+    /// 手动逆映射 `M(w)`：按确认次序累加局部推移，紧支撑衰减。
+    #[allow(
+        clippy::many_single_char_names,
+        reason = "x/y 是与网格坐标一一对应的规范轴名"
+    )]
+    fn manual_inverse(&self, w: Point) -> Point {
+        let mut x = w.x;
+        let mut y = w.y;
+        for stroke in &self.object.strokes {
+            if stroke.strength == 0.0 || stroke.points.len() < 2 {
+                continue;
+            }
+            for pair in stroke.points.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let dx = b.x - a.x;
+                let dy = b.y - a.y;
+                let seg_len = dx.hypot(dy);
+                if seg_len == 0.0 {
+                    continue;
+                }
+                // 点到线段的最近点（连续）。
+                let t = ((w.x - a.x) * dx + (w.y - a.y) * dy) / (seg_len * seg_len);
+                let t = t.clamp(0.0, 1.0);
+                let qx = a.x + dx * t;
+                let qy = a.y + dy * t;
+                let dist = (w.x - qx).hypot(w.y - qy);
+                if dist >= stroke.radius {
+                    continue;
+                }
+                let falloff = 1.0 - dist / stroke.radius;
+                let falloff = falloff * falloff * (3.0 - 2.0 * falloff);
+                // 逆映射把 W 点沿路径反向搬回源侧：位移 = -strength·radius·falloff·单位方向。
+                let step = -stroke.strength * stroke.radius * falloff / seg_len;
+                x += dx * step;
+                y += dy * step;
+            }
+        }
+        Point::new(x, y)
+    }
+
+    /// 自动逆映射 `A(p)`：沿每个可信部位的局部横轴做有限支持缩放，轴外恒等。
+    #[allow(
+        clippy::many_single_char_names,
+        reason = "dx/dy 是与网格坐标一一对应的规范轴名"
+    )]
+    fn auto_inverse(&self, p: Point) -> Point {
+        let mut x = p.x;
+        let mut y = p.y;
+        for anchor in &self.object.anchors {
+            let value = self.object.controls[anchor.feature.index()] / 100.0;
+            if value == 0.0 {
+                continue;
+            }
+            let dx = p.x - anchor.center.x;
+            let dy = p.y - anchor.center.y;
+            let along = dx * anchor.axis[0] + dy * anchor.axis[1];
+            let cross = -dx * anchor.axis[1] + dy * anchor.axis[0];
+            let dist = along.hypot(cross);
+            if dist >= anchor.outer {
+                continue;
+            }
+            // 内区全强度、外区线性衰减到 0；位移幅度不超过内区半径的一半。
+            let weight = if dist <= anchor.inner {
+                1.0
+            } else {
+                (anchor.outer - dist) / (anchor.outer - anchor.inner)
+            };
+            let amplitude = value * anchor.inner * 0.5 * weight;
+            x -= anchor.axis[0] * along * amplitude / anchor.inner;
+            y -= anchor.axis[1] * along * amplitude / anchor.inner;
+        }
+        Point::new(x, y)
+    }
+
+    /// 复合逆映射 `q = A(M(w))`：离散 `W` 像素中心先手动、后自动，一次查询得 `S` 坐标。
+    #[must_use]
+    pub fn inverse(&self, w: Point) -> Point {
+        let m = self.manual_inverse(w);
+        self.auto_inverse(m)
+    }
+
+    /// 受限正向投影：求 `w` 使 `inverse(w) ≈ s`，供源坐标工具回投。
+    ///
+    /// # Errors
+    /// 迭代上限内未收敛返回 [`WarpError::NoConvergence`]。
+    pub fn forward(&self, s: Point) -> Result<Point, WarpError> {
+        let mut w = s;
+        for _ in 0..WARP_MAX_ITERATIONS {
+            let q = self.inverse(w);
+            let err = (q.x - s.x).hypot(q.y - s.y);
+            if err <= WARP_ITERATION_EPSILON {
+                return Ok(w);
+            }
+            // 位移场 Lipschitz<1 ⇒ w ← w + (s − inverse(w)) 收敛。
+            w = Point::new(w.x + (s.x - q.x), w.y + (s.y - q.y));
+        }
+        Err(WarpError::NoConvergence)
+    }
+}
