@@ -81,6 +81,17 @@ import {
 import { createExportController } from "./export_controller.js";
 import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
+import { createLeaveController } from "./leave_controller.js";
+import { createTaskController } from "./task_controller.js";
+import { createOverlayRenderer } from "./overlay_renderer.js";
+import { createWorkspaceView } from "./workspace_view.js";
+import {
+  createFrameProbe,
+  decodeFrame as decodeFrameBuffer,
+  frameDigest as digestFrame,
+  recordFrontend as recordFrontendEvent,
+  resizeSurfaces as resizeFrameSurfaces,
+} from "./frame_delivery.js";
 import { createSkinController } from "./skin_controller.js";
 import { createMakeupController } from "./makeup_controller.js";
 import { createWarpController } from "./warp_controller.js";
@@ -217,6 +228,37 @@ const photoControls = [
   "tool-view", "tool-crop", "tool-local", "tool-repair", "view-fit", "view-100",
 ].map((id) => document.getElementById(id));
 
+/** UI03 D3：登记最上层键盘接管层，返回关闭用的焦点回收目标。 */
+function openTopLayer(el, initial) {
+  if (state.topLayer && state.topLayer !== el) return;
+  state.topLayer = el;
+  state.topLayerReturn = document.activeElement;
+  document.body.dataset.modal = "1";
+  if (initial) requestAnimationFrame(() => initial.focus?.());
+}
+
+function closeTopLayer() {
+  const back = state.topLayerReturn;
+  state.topLayer = null;
+  state.topLayerReturn = null;
+  delete document.body.dataset.modal;
+  if (back?.isConnected && !back.disabled) back.focus();
+}
+
+const workspaceView = createWorkspaceView({
+  document,
+  invoke,
+  photoControls,
+  readWorkspace: () => state.workspaceState,
+  readGridOpen: () => state.gridOpen,
+  readSourceId: () => state.sourceId,
+  onWorkspaceChange: (next) => { state.workspaceState = next; },
+  onGridChange: (on) => setGridOpen(on),
+  onActivate: (id) => activateGroupPhoto(id),
+  openTopLayer,
+  closeTopLayer,
+});
+
 /** 空白态与照片态的唯一开关；打开成功与否不改变当前照片身份。 */
 function setBlank(on) {
   blankEl.hidden = !on;
@@ -253,18 +295,10 @@ const state = {
   sessionToken: null,
   activationId: 0,
   workspaceState: createWorkspaceState(null),
-  thumbCache: new Map(),
-  thumbGeneration: 0,
   gridOpen: false,
   // UI03 D3：当前接管键盘的最上层（网格／同步窗／导出窗）；为空时背景照常。
   topLayer: null,
   topLayerReturn: null,
-  // UI03 D4：任务区只保留本次进程当前或最近一批，非模态、不抢焦点。
-  task: null,
-  taskGeneration: 0,
-  taskRetryIntent: 0,
-  taskPoll: null,
-  taskNames: new Map(),
   // 原片所在目录：另存为面板的默认落点
   sourceDir: null,
   sourcePath: null,
@@ -328,9 +362,6 @@ const state = {
   pendingPointer: null,
   // 离页意图：none / switch / close。Rust 侧 CloseRequested 是关闭的权威判据，
   // 这里只负责把"被拦下"呈现出来并驱动重试／放弃后的下一步。
-  exitIntent: "none",
-  leaveResume: null,
-  leavePoll: null,
   // C10：按项选择、同步批次留在页面；试用与风格的专属状态归 style_controller。
   c10Candidates: null,
   c10Selection: null,
@@ -338,7 +369,6 @@ const state = {
   syncJobId: null,
   syncPoll: null,
   // FIX07 D4：默认关闭的本机帧取证配置；只有环境门打开时才非 null。
-  fix07Probe: null,
 };
 
 // UI04：保存区的只读投影与就地派单只走这一个入口；离页／导出回执不得直接写它。
@@ -347,15 +377,27 @@ const saveStatus = createSaveStatus({
   invoke,
   matches: (status) => status.activationId === state.activationId
     && (status.revision == null || status.revision >= state.revision),
-  canRetry: () => state.exitIntent === "none",
+  canRetry: () => leaveController.idle(),
   onProjection: ({ save, retry }) => applySaveProjection(save, retry),
   fail: (message) => fail(message),
 });
+const leaveController = createLeaveController({
+  document,
+  invoke,
+  listen,
+  leaveRequests,
+  saveStatus,
+  setServiceFrozen,
+  keepCurrentSession,
+  defaultResume: () => pickAndOpen,
+  status,
+  fail,
+});
 
 // 冻结在预览发令处、按帧 key 关联；成功绘制并取证后立刻删除，不留第二份像素。
-const fix07FrozenFrames = new Map();
+const frameProbe = createFrameProbe(invoke);
 invoke("prod_fix07_probe_config")
-  .then((config) => { state.fix07Probe = config?.enabled ? config : null; })
+  .then((config) => frameProbe.configure(config))
   .catch(() => {});
 
 // FIX04 D1：这两个只读投影是控制器访问页面上下文的唯一入口，不传可写 state。
@@ -389,6 +431,8 @@ async function refreshVariantIdentity() {
   }
 }
 
+const taskController = createTaskController({ document, invoke, status, fail });
+
 const exportController = createExportController({
   document,
   invoke,
@@ -409,9 +453,9 @@ const exportController = createExportController({
     if (!batch) return;
     // UI03 D4：接纳时固定批次的 ID→可读名称映射，供切图后回看仍按名可辨。
     for (const item of batch.items ?? []) {
-      if (item.fileName) state.taskNames.set(item.photoId, item.fileName.replace(/\.[^.]+$/, ""));
+      if (item.fileName) taskController.rememberName(item.photoId, item.fileName);
     }
-    showTask({ kind: "export", batch, generation: state.taskGeneration });
+    taskController.show({ kind: "export", batch, generation: taskController.generation() });
   },
 });
 
@@ -516,6 +560,42 @@ const warpController = createWarpController({
   },
   requestPreview: () => requestPreview(),
   refreshStatus: () => refreshStatus(),
+});
+
+// ---- FIX02 只观测探针：与成像共用一个单调时钟，fire-and-forget，不串行阻塞调度 ----
+// detail 只写身份、序号与计数，不写像素、路径；像素是否变化由下面的固定区摘要表达。
+let fix02LastInputT = 0;
+let fix02OverlayPending = 0;
+
+function fix02(event, fields = {}) {
+  const detail = {
+    source: state.sourceId,
+    tool: state.tool,
+    localTool: state.localTool,
+    view: state.view,
+    ...fields,
+  };
+  invoke("prod_fix02_trace", {
+    req: {
+      event,
+      intent: fields.intent ?? state.intent ?? 0,
+      seq: fields.seq ?? state.seq ?? 0,
+      generation: fields.generation ?? state.editGeneration ?? 0,
+      t: Math.round(performance.now() * 1000),
+      detail: JSON.stringify(detail),
+    },
+  }).catch(() => {});
+}
+
+const overlayRenderer = createOverlayRenderer({
+  canvas: overlay,
+  ctx: octx,
+  geometrySourceToVisible,
+  selectedRegion,
+  repairSpots,
+  radialHandles,
+  warpMarkPoint,
+  fix02,
 });
 
 function fail(message) {
@@ -1231,145 +1311,19 @@ function applySaveProjection(save, retry) {
 }
 
 function resizeSurfaces() {
-  const dpr = window.devicePixelRatio || 1;
-  const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
-  const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
-    canvas.height = h;
-  }
-  if (overlay.width !== w || overlay.height !== h) {
-    overlay.width = w;
-    overlay.height = h;
-  }
-  overlay.style.width = `${canvas.clientWidth}px`;
-  overlay.style.height = `${canvas.clientHeight}px`;
-  return { width: w, height: h, dprMilli: Math.round(dpr * 1000) };
+  return resizeFrameSurfaces(canvas, overlay, window.devicePixelRatio || 1);
 }
 
-// FIX07 D4：在发令处冻结身份，不在收帧后读当前状态补签。
-function fix07Freeze(key, req, plan) {
-  if (!state.fix07Probe) return;
-  const parts = String(state.fix07Probe.roi || "").split(",").map(Number);
-  if (parts.length !== 4 || !parts.every(Number.isFinite)) return;
-  const roi = {
-    x: Math.trunc(parts[0]), y: Math.trunc(parts[1]),
-    width: Math.trunc(parts[2]), height: Math.trunc(parts[3]),
-  };
-  if (roi.x < req.x || roi.y < req.y
-    || roi.x + roi.width > req.x + req.width
-    || roi.y + roi.height > req.y + req.height) return;
-  fix07FrozenFrames.set(key, {
-    frameKey: key,
-    requestSeq: req.seq,
-    sourceId: state.sourceId,
-    photoId: state.currentPhotoId,
-    activationId: state.activationId,
-    variantId: state.variant?.variantId ?? null,
-    revisionToken: state.variant?.revisionToken ?? null,
-    revision: state.revision,
-    imagingId: state.imagingId,
-    nonDraft: !state.draft,
-    compositionId: req.compositionId,
-    planMode: req.mode,
-    observe: req.observe,
-    outputRegion: { x: req.x, y: req.y, width: req.width, height: req.height },
-    roi,
-  });
-}
-
-// 只在 `putImageData` 完成之后取这一帧的受限 RGBA8，取完立即释放冻结记录。
-async function fix07Capture(key, meta, imageData) {
-  const frozen = fix07FrozenFrames.get(key);
-  if (!frozen) return;
-  fix07FrozenFrames.delete(key);
-  const { x, y, width, height } = frozen.roi;
-  const localX = x - frozen.outputRegion.x;
-  const localY = y - frozen.outputRegion.y;
-  const rgba = [];
-  for (let row = 0; row < height; row += 1) {
-    const from = ((localY + row) * imageData.width + localX) * 4;
-    for (let at = from; at < from + width * 4; at += 1) rgba.push(imageData.data[at]);
-  }
-  await invoke("prod_fix07_capture_frame", {
-    req: { ...frozen, frameSeq: meta.seq, colorSpace: meta.colorSpace, roi: frozen.roi, rgba },
-  }).catch(() => {});
-}
-
-// 二进制帧：4B LE 元数据长度 + JSON + 紧凑 RGBA8。逐项验长度与口径。
 function decodeFrame(buf) {
-  const view = new DataView(buf);
-  if (buf.byteLength < 4) throw new Error("frame_truncated_header");
-  const metaLen = view.getUint32(0, true);
-  if (metaLen === 0 || metaLen > 64 * 1024 || 4 + metaLen >= buf.byteLength) {
-    throw new Error("frame_meta_size");
-  }
-  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
-  if (meta.version !== 2) throw new Error("frame_version");
-  if (meta.colorSpace !== "srgb") throw new Error("frame_color_space");
-  if (!meta.width || !meta.height) throw new Error("frame_dimension");
-  const need = meta.width * meta.height * 4;
-  if (meta.width > canvas.width || meta.height > canvas.height) {
-    throw new Error(
-      `frame_exceeds_canvas 帧=${meta.width}×${meta.height} 画布=${canvas.width}×${canvas.height}`,
-    );
-  }
-  if (buf.byteLength !== 4 + metaLen + need) throw new Error("frame_pixel_length");
-  const rgba = new Uint8ClampedArray(buf, 4 + metaLen, need);
-  return { meta, imageData: new ImageData(rgba, meta.width, meta.height) };
+  return decodeFrameBuffer(buf, canvas);
+}
+
+function frameDigest() {
+  return digestFrame(canvas, ctx);
 }
 
 async function recordFrontend(event, sourceId, seq, micros, detail) {
-  await invoke("prod_record_frontend", { req: { event, sourceId, seq, micros, detail } }).catch(() => {});
-}
-
-// ---- FIX02 只观测探针：与成像共用一个单调时钟，fire-and-forget，不串行阻塞调度 ----
-// detail 只写身份、序号与计数，不写像素、路径；像素是否变化由下面的固定区摘要表达。
-let fix02LastInputT = 0;
-let fix02OverlayPending = 0;
-
-function fix02(event, fields = {}) {
-  const detail = {
-    source: state.sourceId,
-    tool: state.tool,
-    localTool: state.localTool,
-    view: state.view,
-    ...fields,
-  };
-  invoke("prod_fix02_trace", {
-    req: {
-      event,
-      intent: fields.intent ?? state.intent ?? 0,
-      seq: fields.seq ?? state.seq ?? 0,
-      generation: fields.generation ?? state.editGeneration ?? 0,
-      t: Math.round(performance.now() * 1000),
-      detail: JSON.stringify(detail),
-    },
-  }).catch(() => {});
-}
-
-/** 画布中央固定照片区（64×64 设备像素）的 RGBA 摘要：重绘同值不算新帧，覆盖层不参与。 */
-function frameDigest() {
-  const side = 64;
-  const x = Math.max(0, Math.floor((canvas.width - side) / 2));
-  const y = Math.max(0, Math.floor((canvas.height - side) / 2));
-  let hash = 2166136261;
-  try {
-    const data = ctx.getImageData(x, y, side, side).data;
-    for (let i = 0; i < data.length; i += 4) {
-      hash ^= data[i];
-      hash = Math.imul(hash, 16777619);
-      hash ^= data[i + 1];
-      hash = Math.imul(hash, 16777619);
-      hash ^= data[i + 2];
-      hash = Math.imul(hash, 16777619);
-      hash ^= data[i + 3];
-      hash = Math.imul(hash, 16777619);
-    }
-  } catch {
-    return "unreadable";
-  }
-  return (hash >>> 0).toString(16);
+  await recordFrontendEvent(invoke, event, sourceId, seq, micros, detail);
 }
 
 /** 当前视图的目标模式与网格：适窗／100%／看「前」／整图工具视图。 */
@@ -1525,7 +1479,16 @@ async function requestPreview() {
       // 外层截止不终止原始 invoke；晚来的响应仍按原 key ACK，但不进入绘制。
       const key = `preview:${req.seq}`;
       deadline.trackFrame(key);
-      fix07Freeze(key, req, plan);
+      frameProbe.freeze(key, req, plan, {
+        sourceId: state.sourceId,
+        photoId: state.currentPhotoId,
+        activationId: state.activationId,
+        variantId: state.variant?.variantId ?? null,
+        revisionToken: state.variant?.revisionToken ?? null,
+        revision: state.revision,
+        imagingId: state.imagingId,
+        nonDraft: !state.draft,
+      });
       const buf = await withFrameAck(
         invoke("prod_preview", { req }),
         (ackKey) => invoke("prod_frame_ack", { key: ackKey }),
@@ -1577,7 +1540,7 @@ async function requestPreview() {
       drawOverlay();
       const tDrawn = performance.now();
       state.lastFrameSeq = meta.seq;
-      await fix07Capture(key, meta, imageData);
+      await frameProbe.capture(key, meta, imageData);
       fix02("draw", {
         intent: state.gesture?.intent ?? 0, seq: meta.seq,
         phase: state.gesture ? "candidate" : "confirmed",
@@ -1786,248 +1749,29 @@ function setServiceFrozen(freeze) {
 
 // ---- 覆盖层：裁剪框与渐变端点 ----
 function composedToDevice(mapping, point) {
-  return {
-    x: (point.x - mapping.originX) * mapping.scale + mapping.dx,
-    y: (point.y - mapping.originY) * (mapping.scaleY ?? mapping.scale) + mapping.dy,
-  };
+  return overlayRenderer.composedToDevice(mapping, point);
 }
 
 function drawOverlay() {
-  octx.clearRect(0, 0, overlay.width, overlay.height);
-  if (state.gesture && fix02OverlayPending > 0) {
-    fix02("overlay", {
-      intent: state.gesture.intent, coveredT: fix02LastInputT,
-      pending: fix02OverlayPending, phase: "painted",
-    });
-    fix02OverlayPending = 0;
-  }
-  if (!state.mapping || state.compare) return;
-  const m = state.mapping;
-  const inCropView = state.tool === "crop";
-  const doc = current();
-  if (state.tool === "gradient" && state.localTool === "liquify") {
-    const hover = state.liquifyHover;
-    if (hover) {
-      octx.beginPath();
-      octx.strokeStyle = "#fff";
-      octx.lineWidth = 1.5;
-      octx.ellipse(hover.x, hover.y, hover.radius * m.scale,
-        hover.radius * (m.scaleY ?? m.scale), 0, 0, Math.PI * 2);
-      octx.stroke();
-    }
-    return;
-  }
-  if (state.tool === "gradient" && state.localTool === "warp") return;
-  if (inCropView && doc.crop && state.composition) {
-    const a = composedToDevice(m, { x: doc.crop.x, y: doc.crop.y });
-    const b = composedToDevice(m, { x: doc.crop.x + doc.crop.width, y: doc.crop.y + doc.crop.height });
-    octx.strokeStyle = "#f2c14e";
-    octx.lineWidth = 2;
-    octx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
-    // FIX07-03：四角手柄只画在覆盖层，指示可直接缩放；不进照片帧或成片。
-    octx.fillStyle = "#f2c14e";
-    for (const corner of [
-      { x: a.x, y: a.y },
-      { x: b.x, y: a.y },
-      { x: b.x, y: b.y },
-      { x: a.x, y: b.y },
-    ]) {
-      octx.fillRect(corner.x - 4, corner.y - 4, 8, 8);
-    }
-    octx.fillStyle = "rgba(0,0,0,0.35)";
-    octx.fillRect(0, 0, overlay.width, a.y);
-    octx.fillRect(0, b.y, overlay.width, overlay.height - b.y);
-    octx.fillRect(0, a.y, a.x, b.y - a.y);
-    octx.fillRect(b.x, a.y, overlay.width - b.x, b.y - a.y);
-  }
-  if (state.levelLine) {
-    const a = composedToDevice(m, state.levelLine.start);
-    const b = composedToDevice(m, state.levelLine.end);
-    octx.strokeStyle = "#f2c14e";
-    octx.lineWidth = 2;
-    octx.setLineDash([6, 4]);
-    octx.beginPath();
-    octx.moveTo(a.x, a.y);
-    octx.lineTo(b.x, b.y);
-    octx.stroke();
-    octx.setLineDash([]);
-  }
-  if (state.tool === "gradient" && state.localTool === "person") drawPersonCandidates();
-  else if (state.tool === "gradient" && state.localTool === "makeup") drawMakeupOverlay();
-  else if (state.tool === "gradient" && state.localTool === "skin") drawSkinSpots();
-  else if (state.tool === "gradient") drawRegionOverlay(doc);
-  if (state.tool === "repair") drawRepairOverlay(doc);
-}
-
-/** C17：按已画帧把候选作用区投到画布；非准确候选不写入照片。 */
-function drawMakeupOverlay() {
-  const overlay = makeupController.overlay();
-  const m = state.mapping;
-  if (!overlay || !m || state.compare || !state.composition) return;
-  const { x0, y0, x1, y1 } = overlay.rect;
-  const corners = [
-    { x: x0, y: y0 },
-    { x: x1, y: y0 },
-    { x: x1, y: y1 },
-    { x: x0, y: y1 },
-  ].map((source) => {
-    const visible = geometrySourceToVisible(state.composition, source, state.compositionMode);
-    return composedToDevice(m, visible);
+  overlayRenderer.render({
+    mapping: state.mapping,
+    compare: state.compare,
+    composition: state.composition,
+    compositionMode: state.compositionMode,
+    tool: state.tool,
+    localTool: state.localTool,
+    levelLine: state.levelLine,
+    repair: state.repair,
+    person: state.person,
+    liquifyHover: state.liquifyHover,
+    gesture: state.gesture,
+    fix02Pending: fix02OverlayPending,
+    fix02LastInputT,
+    doc: current(),
+    makeupOverlay: makeupController.overlay(),
+    skinSpots: skinController.spots(),
+    skinActive: skinController.activeSpot(),
   });
-  octx.save();
-  octx.beginPath();
-  octx.moveTo(corners[0].x, corners[0].y);
-  for (const point of corners.slice(1)) octx.lineTo(point.x, point.y);
-  octx.closePath();
-  octx.fillStyle = overlay.view === "lip" ? "rgba(255,58,84,0.16)" : "rgba(255,160,48,0.14)";
-  octx.fill();
-  octx.strokeStyle = overlay.view === "lip" ? "#ff6d8a" : "#ffb15c";
-  octx.setLineDash([7, 4]);
-  octx.lineWidth = 2;
-  octx.stroke();
-  octx.restore();
-}
-
-/** 只在肤质工具下画祛瑕点标记：标记不进成片，也不进导出。 */
-function drawSkinSpots() {
-  const m = state.mapping;
-  if (!m || state.compare || !state.composition) return;
-  const scale = (m.scale || 1) * (m.backing || 1);
-  for (const spot of skinController.spots()) {
-    if (!Number.isFinite(spot.x) || !Number.isFinite(spot.y)) continue;
-    const anchored = warpMarkPoint({ x: spot.x, y: spot.y });
-    const visible = geometrySourceToVisible(state.composition, anchored, state.compositionMode);
-    const center = composedToDevice(m, visible);
-    const selected = spot.id === skinController.activeSpot();
-    octx.lineWidth = selected ? 2.5 : 1.5;
-    octx.strokeStyle = selected ? "#f2c14e" : "rgba(242,193,78,0.65)";
-    octx.beginPath();
-    octx.arc(center.x, center.y, Math.max(3, spot.radius * scale), 0, Math.PI * 2);
-    octx.stroke();
-  }
-}
-
-/** 只在修补工具下画修补标记：足迹圈与选中点高亮。标记不进成片，也不进导出。 */
-function drawRepairOverlay(doc) {
-  const m = state.mapping;
-  if (!m || state.compare) return;
-  const spots = repairSpots(doc);
-  if (!spots.length) return;
-  const scale = (m.scale || 1) * (m.backing || 1);
-  for (const spot of spots) {
-    const center = composedToDevice(m, overlayPoint(warpMarkPoint(spot.center)));
-    const selected = spot.id === state.repair.selectedId;
-    const radius = Math.max(3, (spot.radius ?? 0) * scale);
-    octx.lineWidth = selected ? 2.5 : 1.5;
-    octx.strokeStyle = selected ? "#f2c14e" : "rgba(78,168,242,0.85)";
-    octx.beginPath();
-    octx.arc(center.x, center.y, radius, 0, Math.PI * 2);
-    octx.stroke();
-    if (selected) {
-      octx.fillStyle = "#f2c14e";
-      octx.beginPath();
-      octx.arc(center.x, center.y, 3, 0, Math.PI * 2);
-      octx.fill();
-    }
-  }
-}
-
-/** 只画**当前选中**的局部选区：定位靠它，成片与导出都不含这些标记。 */
-function drawRegionOverlay(doc) {
-  const m = state.mapping;
-  const region = selectedRegion(doc);
-  if (!m || !region || state.compare) return;
-  const scale = (m.scale || 1) * (m.backing || 1);
-  const kind = region.geometry?.kind;
-  octx.lineWidth = 2;
-  if (kind === "linear") {
-    const g = region.geometry;
-    const start = composedToDevice(m, overlayPoint(g.start));
-    const end = composedToDevice(m, overlayPoint(g.end));
-    octx.strokeStyle = "#4ea8f2";
-    octx.beginPath();
-    octx.moveTo(start.x, start.y);
-    octx.lineTo(end.x, end.y);
-    octx.stroke();
-    for (const p of [start, end]) drawHandle(p);
-    // 中点标出权重 0.5 的位置，便于肉眼核对方向没有反
-    const mid = composedToDevice(m, overlayPoint({
-      x: (g.start.x + g.end.x) / 2,
-      y: (g.start.y + g.end.y) / 2,
-    }));
-    octx.fillStyle = "#4ea8f2";
-    octx.beginPath();
-    octx.arc(mid.x, mid.y, 4, 0, Math.PI * 2);
-    octx.fill();
-  } else if (kind === "radial") {
-    const g = region.geometry;
-    octx.strokeStyle = "#4ea8f2";
-    drawEllipse(g.center, g.radius_x, g.radius_y, false);
-    if (g.feather > 0) {
-      // 内圈是权重 1 的实心范围：虚线示意羽化从哪里开始衰减
-      octx.setLineDash([4, 4]);
-      drawEllipse(g.center, g.radius_x * (1 - g.feather), g.radius_y * (1 - g.feather), false);
-      octx.setLineDash([]);
-    }
-    for (const handle of radialHandles(region)) drawHandle(composedToDevice(m, overlayPoint(handle)));
-  } else if (kind === "brush") {
-    octx.lineCap = "round";
-    octx.lineJoin = "round";
-    for (const stroke of region.geometry.strokes ?? []) {
-      octx.strokeStyle = stroke.erase ? "rgba(179,38,30,0.7)" : "rgba(78,168,242,0.7)";
-      octx.lineWidth = Math.max(1.5, stroke.radius * 2 * scale);
-      for (const path of stroke.paths) {
-        if (!path.length) continue;
-        octx.beginPath();
-        path.forEach((point, index) => {
-          const p = composedToDevice(m, overlayPoint(point));
-          if (index === 0) octx.moveTo(p.x, p.y);
-          else octx.lineTo(p.x, p.y);
-        });
-        // 单点子路径是圆：给线段一个可渲染的最小长度
-        if (path.length === 1) {
-          const p = composedToDevice(m, overlayPoint(path[0]));
-          octx.lineTo(p.x + 0.01, p.y);
-        }
-        octx.stroke();
-      }
-    }
-  }
-}
-
-function drawEllipse(center, radiusX, radiusY) {
-  let first = true;
-  octx.beginPath();
-  for (let i = 0; i <= 72; i++) {
-    const t = (i / 72) * Math.PI * 2;
-    const p = composedToDevice(state.mapping, overlayPoint({
-      x: center.x + Math.cos(t) * radiusX,
-      y: center.y + Math.sin(t) * radiusY,
-    }));
-    if (first) {
-      octx.moveTo(p.x, p.y);
-      first = false;
-    } else {
-      octx.lineTo(p.x, p.y);
-    }
-  }
-  octx.stroke();
-}
-
-function drawHandle(devicePoint) {
-  octx.fillStyle = "#ffffff";
-  octx.beginPath();
-  octx.arc(devicePoint.x, devicePoint.y, 7, 0, Math.PI * 2);
-  octx.fill();
-  octx.strokeStyle = "#4ea8f2";
-  octx.lineWidth = 2;
-  octx.stroke();
-}
-
-/** 源坐标 → 当前画面网格坐标：旋转、裁框原点一次性由构图回执扣掉。 */
-function overlayPoint(point) {
-  if (!state.composition) return point;
-  return geometrySourceToVisible(state.composition, point, state.compositionMode);
 }
 
 // ---- 画布指针：裁剪框与渐变端点 ----
@@ -3137,146 +2881,9 @@ document.getElementById("crop-cancel").addEventListener("click", async () => {
 // ---- 换图／退出的离页确认 ----
 // 关闭的权威判定在 Rust（`CloseRequested`）：拦下时它会 emit `prod-leave` 并保持会话冻结，
 // 这里只呈现「等待／失败」并提供留下、重试、明确放弃三条出路。
-const LEAVE_POLL_MS = 250;
-const LEAVE_POLL_TICKS = 40;
-
-function openLeaveDialog(text) {
-  leaveText.textContent = text;
-  document.getElementById("leave-giveup").textContent =
-    state.exitIntent === "close" ? "放弃并退出" : "放弃并继续";
-  leaveEl.dataset.open = "1";
-}
-
-function stopLeavePoll() {
-  if (state.leavePoll) {
-    clearTimeout(state.leavePoll);
-    state.leavePoll = null;
-  }
-}
-
-function closeLeaveDialog() {
-  leaveRequests.invalidate();
-  saveStatus.invalidate("leave-ended");
-  leaveEl.dataset.open = "0";
-  stopLeavePoll();
-  state.exitIntent = "none";
-}
-
-function beginLeaveIntent(intent, resume = null) {
-  closeLeaveDialog();
-  state.exitIntent = intent;
-  state.leaveResume = resume;
-  return leaveRequests.ticket();
-}
-
-function leaveCopy(verdict, action) {
-  return verdict.status === "blocked"
-    ? `第 ${verdict.revision} 版保存失败（${verdict.code}），可重试或放弃${action}`
-    : `第 ${verdict.revision} 版正在保存，需等它落定才能${action}`;
-}
-
-/** 拦下原因决定文案：写失败可以重试；待办已放弃清空后没有东西在写，只能重试或明确离开。 */
-function pollCopy(poll) {
-  const action = state.exitIntent === "close" ? "退出" : "换图";
-  return poll.save.state === "failed"
-    ? `第 ${poll.revision} 版保存失败（${poll.save.code}），可重试或放弃${action}`
-    : `第 ${poll.revision} 版尚未保存，可重试或放弃${action}`;
-}
-
-/** 被拦下后等它自己落定：退出就直接关窗，换图只提示"现在可以重选"。 */
-function startLeavePoll() {
-  if (state.leavePoll) return;
-  const ticket = leaveRequests.ticket();
-  let ticks = 0;
-  async function tick() {
-    await leaveRequests.request(ticket, "prod_leave_poll", async (poll) => {
-      void saveStatus.refresh();
-      setServiceFrozen(poll.freeze);
-      if (poll.status === "free") {
-        if (state.exitIntent === "close") {
-          closeLeaveDialog();
-          await invoke("prod_close_window").catch(() => {});
-        } else {
-          // 换图等待成功不自动开面板；旧流程只提示可重新选择。
-          await keepCurrentSession("已保存，可重新选择照片");
-        }
-      } else if (poll.status === "blocked"
-        || (poll.save.state === "unsaved" && !poll.workPending && !poll.workInFlight)) {
-        stopLeavePoll();
-        openLeaveDialog(pollCopy(poll));
-      } else if (++ticks >= LEAVE_POLL_TICKS) {
-        stopLeavePoll();
-        status("保存仍未落定：可留下继续等待，或明确放弃后离开");
-      } else {
-        state.leavePoll = setTimeout(tick, LEAVE_POLL_MS);
-      }
-    }, (error) => {
-      stopLeavePoll();
-      fail(error?.message || String(error));
-    });
-  }
-  state.leavePoll = setTimeout(tick, LEAVE_POLL_MS);
-}
-
-async function mayLeave(intent, resume) {
-  const ticket = beginLeaveIntent(intent, resume ?? pickAndOpen);
-  const verdict = await invoke("prod_leave_request");
-  if (!leaveRequests.current(ticket)) return false;
-  if (verdict.status === "free" || verdict.status === "no-session") {
-    closeLeaveDialog();
-    return true;
-  }
-  openLeaveDialog(leaveCopy(verdict, intent === "close" ? "退出" : "换图"));
-  startLeavePoll();
-  return false;
-}
-
-/** 拦下的事解决了，按原意图继续：退出就真关窗，换图就重新选文件。 */
-async function resumeLeaveIntent(ticket) {
-  if (!leaveRequests.current(ticket)) return;
-  const intent = state.exitIntent;
-  const resume = state.leaveResume ?? pickAndOpen;
-  state.leaveResume = null;
-  closeLeaveDialog();
-  if (intent === "close") {
-    await invoke("prod_close_window").catch((error) => fail(error?.message || String(error)));
-  } else if (intent !== "none") {
-    await resume();
-  }
-}
-
-const reportLeaveError = (error) => fail(error?.message || String(error));
-document.getElementById("leave-stay").addEventListener("click", () => keepCurrentSession());
-
-document.getElementById("leave-retry").addEventListener("click", async () => {
-  if (state.exitIntent === "none" || saveStatus.isRetryPending()) return;
-  const ticket = leaveRequests.ticket();
-  await leaveRequests.request(ticket, "prod_save_retry", async () => {
-    const status = await saveStatus.refresh();
-    if (status?.save?.state === "saved") await resumeLeaveIntent(ticket);
-  }, reportLeaveError);
-});
-
-document.getElementById("leave-giveup").addEventListener("click", async () => {
-  if (state.exitIntent === "none") return;
-  const ticket = leaveRequests.ticket();
-  await leaveRequests.request(ticket, "prod_leave_give_up", async (outcome) => {
-    status(`已放弃 ${outcome.removed} 条未开始的保存${outcome.inFlight ? "（在途事务不回滚）" : ""}`);
-    await resumeLeaveIntent(ticket);
-  }, reportLeaveError);
-});
-
-listen("prod-leave", (event) => {
-  const verdict = event.payload;
-  if (verdict.status === "free" || verdict.status === "no-session") return;
-  beginLeaveIntent("close");
-  openLeaveDialog(leaveCopy(verdict, "退出"));
-  startLeavePoll();
-});
-
 async function pickAndOpen() {
   try {
-    if (!(await mayLeave("switch"))) {
+    if (!(await leaveController.mayLeave("switch"))) {
       status("已留在当前照片：请先处理未保存的编辑");
       return;
     }
@@ -3315,7 +2922,7 @@ async function openPath(path) {
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
     // 新激活的失败凭据与新激活无关：先作废旧投影与旧查询。
-    closeLeaveDialog();
+    leaveController.close();
     saveStatus.invalidate("activation");
     // 切图前按旧激活取消试用并退出全览，不把旧图视口／代次带到新图。
     if (styleController.isOpen) await styleController.closeStyleBrowser({ silent: true });
@@ -3405,230 +3012,24 @@ async function adoptOpenInfo(info, path) {
     // 成功换组或回到单图才整体重置。
     state.workspaceState = adoptActivation(state.workspaceState, info);
     state.gridOpen = false;
-    state.thumbGeneration += 1;
-    clearThumbnails();
-    renderWorkspace();
+    workspaceView.reset();
+    workspaceView.render();
     await requestPreview();
-    requestThumbnails();
-}
-
-// ---- C09 组图：照片栏 / 网格 / 有界缩略图 ----
-
-function clearThumbnails() {
-  for (const url of state.thumbCache.values()) URL.revokeObjectURL(url);
-  state.thumbCache.clear();
-}
-
-/** 照片栏只请求可见窗口；网格最多 64 张前端驻留，与 D5 上限一致。 */
-function visiblePhotoIds() {
-  const entries = state.workspaceState.entries;
-  if (state.gridOpen) return entries.slice(0, 64).map((e) => e.photoId);
-  const current = entries.findIndex((e) => e.photoId === state.workspaceState.currentId);
-  const from = Math.max(0, Math.min(current < 0 ? 0 : current - 4, entries.length - 1));
-  return entries.slice(from, from + 12).map((e) => e.photoId);
-}
-
-/** 串行 1 个工作位；换组/切视图时递增代次淘汰排队与迟到回包。 */
-async function requestThumbnails() {
-  const group = state.workspaceState;
-  if (!isGroup(group) || !group.workspaceId) return;
-  const generation = ++state.thumbGeneration;
-  const ids = visiblePhotoIds().slice(0, 32);
-  for (const photoId of ids) {
-    if (generation !== state.thumbGeneration) return;
-    if (state.thumbCache.has(photoId)) continue;
-    try {
-      const bytes = await invoke("prod_workspace_thumbnail", {
-        workspaceId: group.workspaceId,
-        photoId,
-      });
-      if (generation !== state.thumbGeneration) return;
-      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" }));
-      state.thumbCache.set(photoId, url);
-      updateThumb(photoId, url);
-    } catch {
-      // 缩略图失败只留占位，不影响开图与编辑。
-    }
-  }
-}
-
-function updateThumb(photoId, url) {
-  for (const card of document.querySelectorAll(`[data-photo-card="${photoId}"]`)) {
-    const box = card.querySelector(".thumb-box");
-    if (!box) continue;
-    box.textContent = "";
-    const img = document.createElement("img");
-    img.src = url;
-    img.alt = "";
-    box.append(img);
-  }
-}
-
-function makePhotoCard(entry) {
-  const group = state.workspaceState;
-  const card = document.createElement("div");
-  card.className = "photo-card";
-  card.dataset.photoCard = entry.photoId;
-  card.dataset.current = entry.photoId === group.currentId ? "1" : "0";
-  card.dataset.selected = group.selected.includes(entry.photoId) ? "1" : "0";
-  card.dataset.failed = entry.failed ? "1" : "0";
-  card.setAttribute("role", "listitem");
-  const isCurrent = entry.photoId === group.currentId;
-  const open = document.createElement("button");
-  open.type = "button";
-  open.className = "photo-open";
-  open.dataset.openPhoto = entry.photoId;
-  open.title = entry.name;
-  // UI03 D1：当前正在编辑用文字与原生 aria-current 同时可辨，不只靠边框颜色。
-  open.setAttribute("aria-label", `打开 ${entry.name}${isCurrent ? "（正在编辑）" : ""}`);
-  if (isCurrent) open.setAttribute("aria-current", "true");
-  else open.removeAttribute("aria-current");
-  const box = document.createElement("div");
-  box.className = "thumb-box";
-  const url = state.thumbCache.get(entry.photoId);
-  if (url) {
-    const img = document.createElement("img");
-    img.src = url;
-    img.alt = "";
-    box.append(img);
-  } else {
-    const placeholder = document.createElement("span");
-    placeholder.className = "thumb-placeholder";
-    placeholder.textContent = entry.failed ? "打不开" : entry.name;
-    box.append(placeholder);
-  }
-  const label = document.createElement("span");
-  label.className = "photo-name";
-  label.textContent = entry.name;
-  open.append(box, label);
-  if (isCurrent) {
-    const editing = document.createElement("span");
-    editing.className = "editing-flag";
-    editing.textContent = "正在编辑";
-    open.append(editing);
-  }
-  const check = document.createElement("input");
-  check.type = "checkbox";
-  check.className = "photo-select";
-  check.checked = group.selected.includes(entry.photoId);
-  check.dataset.selectPhoto = entry.photoId;
-  check.setAttribute("aria-label", `选择 ${entry.name}`);
-  card.append(open, check);
-  return card;
-}
-
-function renderWorkspace() {
-  const group = state.workspaceState;
-  const active = isGroup(group) && Boolean(state.sourceId);
-  workspaceBarEl.hidden = !active;
-  gridEl.hidden = !active || !state.gridOpen;
-  document.body.dataset.grid = active && state.gridOpen ? "1" : "0";
-  if (!active) {
-    stripEl.replaceChildren();
-    gridSlotEl.replaceChildren();
-    return;
-  }
-  const count = selectedCountLabel(group);
-  selectedCountEl.textContent = count;
-  gridCountEl.textContent = count;
-  stripEl.replaceChildren(...group.entries.map(makePhotoCard));
-  gridSlotEl.replaceChildren(...group.entries.map(makePhotoCard));
-  document.getElementById("photo-prev").disabled = !stepPhotoId(group, -1);
-  document.getElementById("photo-next").disabled = !stepPhotoId(group, 1);
-}
-
-/** UI03 D3：登记最上层键盘接管层，返回关闭用的焦点回收目标。 */
-function openTopLayer(el, initial) {
-  if (state.topLayer && state.topLayer !== el) return;
-  state.topLayer = el;
-  state.topLayerReturn = document.activeElement;
-  document.body.dataset.modal = "1";
-  if (initial) requestAnimationFrame(() => initial.focus?.());
-}
-
-function closeTopLayer() {
-  const back = state.topLayerReturn;
-  state.topLayer = null;
-  state.topLayerReturn = null;
-  delete document.body.dataset.modal;
-  if (back?.isConnected && !back.disabled) back.focus();
-}
-
-/** UI03 D4：把一批权威回执投影到固定任务区；后台刷新不移动焦点。 */
-function showTask(spec) {
-  const { kind, batch, generation } = spec;
-  const projected = kind === "sync"
-    ? projectSync(batch, { nameOf: (id) => state.taskNames.get(id), generation })
-    : projectBatch(batch, { kind, nameOf: (id) => state.taskNames.get(id), generation });
-  state.task = { kind, batchId: projected.batchId ?? batch?.id ?? batch?.batchId, generation, projected };
-  const panel = document.getElementById("task-panel");
-  const rows = document.getElementById("task-rows");
-  panel.hidden = false;
-  rows.replaceChildren();
-  for (const row of projected.rows) {
-    const line = document.createElement("div");
-    line.className = "task-row";
-    const name = document.createElement("span");
-    name.className = "task-name";
-    name.textContent = `${row.name}：${row.label}`;
-    line.append(name);
-    if (row.retryable) {
-      const retry = document.createElement("button");
-      retry.textContent = "换目录重试";
-      retry.addEventListener("click", () => retryTaskRow(row).catch((e) => fail(e?.message || String(e))));
-      line.append(retry);
-    }
-    rows.append(line);
-  }
-  const stop = document.getElementById("task-stop");
-  stop.hidden = !projected.stoppable;
-}
-
-/** 单个失败行换目录重试：固定原批/原图/原失败尝试，只提交所选行。 */
-async function retryTaskRow(row) {
-  if (!state.task || row.kind !== "export") return;
-  const intent = ++state.taskRetryIntent;
-  const chosen = await invoke("plugin:dialog|open", {
-    options: { title: `为 ${row.name} 选择替代文件夹`, directory: true, multiple: false },
-  });
-  if (intent !== state.taskRetryIntent || !chosen) return;
-  // 复查该行仍有效后才派单。
-  if (!state.task?.projected?.rows.some((r) => r.batchId === row.batchId && r.photoId === row.photoId && r.retryable)) return;
-  const generation = ++state.taskGeneration;
-  await invoke("prod_export_retry", {
-    batchId: row.batchId,
-    photoId: row.photoId,
-    targetDir: chosen,
-    expectedAttempt: row.attempt,
-  });
-  // 接纳只触发权威读取；新尝试进行中恢复有界刷新。
-  refreshTaskAfterRetry(row.batchId, generation);
-}
-
-function refreshTaskAfterRetry(batchId, generation) {
-  clearTimeout(state.taskPoll);
-  const tick = async () => {
-    const batch = await invoke("prod_export_status", { batchId });
-    if (!acceptsResult(batch, { batchId, generation })) return;
-    showTask({ kind: "export", batch, generation });
-    if (!batch.done) state.taskPoll = setTimeout(tick, 300);
-  };
-  state.taskPoll = setTimeout(tick, 200);
+    void workspaceView.refreshThumbs();
 }
 
 function setGridOpen(on) {
   if (!isGroup(state.workspaceState)) return;
   state.gridOpen = on;
   state.workspaceState = setWorkspaceView(state.workspaceState, on ? "grid" : "strip");
-  for (const el of photoControls) el.disabled = on || document.body.dataset.blank === "1";
-  document.getElementById("export-open").disabled = on;
-  state.thumbGeneration += 1;
-  renderWorkspace();
-  requestThumbnails();
+  workspaceView.setGridEnabled(on);
+  workspaceView.reset();
+  workspaceView.render();
+  void workspaceView.refreshThumbs();
   if (on) {
-    const initial = gridInitialFocus(gridEl, state.workspaceState.currentId, document);
-    openTopLayer(gridEl, initial);
-  } else if (state.topLayer === gridEl) {
+    const initial = gridInitialFocus(workspaceView.gridEl, state.workspaceState.currentId, document);
+    openTopLayer(workspaceView.gridEl, initial);
+  } else if (state.topLayer === workspaceView.gridEl) {
     closeTopLayer();
   }
 }
@@ -3636,7 +3037,7 @@ function setGridOpen(on) {
 /** 原生两种组图入口：只把路径交给服务，清单、排序与验证全在 Rust 侧。 */
 async function pickGroup(directory) {
   try {
-    if (!(await mayLeave("switch", () => pickGroup(directory)))) {
+    if (!(await leaveController.mayLeave("switch", () => pickGroup(directory)))) {
       status("已留在当前照片：请先处理未保存的编辑");
       return;
     }
@@ -3694,7 +3095,7 @@ async function activateGroupPhoto(photoId) {
   // 不走单图选择器。离开被拦时保留原卡片与触发控件（留在这里不导航）。
   const resume = () => performGroupActivation(targetId);
   try {
-    if (!(await mayLeave("switch", resume))) {
+    if (!(await leaveController.mayLeave("switch", resume))) {
       status("已留在当前照片：请先处理未保存的编辑");
       return;
     }
@@ -3706,7 +3107,7 @@ async function activateGroupPhoto(photoId) {
       // UI03 D1：失败只标对应卡片，不改当前图、不动勾选；离页取消也不算坏图。
       state.workspaceState = markFailed(state.workspaceState, photoId, true);
     }
-    renderWorkspace();
+    workspaceView.render();
     const message = `${code}：打不开所选照片，仍在使用原来的照片`;
     fail(message);
     status(message);
@@ -3714,48 +3115,13 @@ async function activateGroupPhoto(photoId) {
   }
 }
 
-for (const container of [stripEl, gridSlotEl]) {
-  container.addEventListener("click", (event) => {
-    // 勾选框的点击只走 change，不能冒泡成「打开这张」。
-    if (event.target.closest("[data-select-photo]")) return;
-    const open = event.target.closest("[data-open-photo]");
-    if (open) {
-      activateGroupPhoto(open.dataset.openPhoto);
-      return;
-    }
-    const id = event.target.closest("[data-photo-card]")?.dataset.photoCard;
-    if (id) activateGroupPhoto(id);
-  });
-  container.addEventListener("change", (event) => {
-    const check = event.target.closest("[data-select-photo]");
-    if (!check) return;
-    state.workspaceState = toggleSelection(state.workspaceState, check.dataset.selectPhoto);
-    renderWorkspace();
-  });
-}
-
-document.getElementById("photo-prev").addEventListener("click", () => {
-  const next = stepPhotoId(state.workspaceState, -1);
-  if (next) activateGroupPhoto(next);
-});
-document.getElementById("photo-next").addEventListener("click", () => {
-  const next = stepPhotoId(state.workspaceState, 1);
-  if (next) activateGroupPhoto(next);
-});
-document.getElementById("selected-clear").addEventListener("click", () => {
-  state.workspaceState = clearSelection(state.workspaceState);
-  renderWorkspace();
-});
-document.getElementById("grid-open").addEventListener("click", () => setGridOpen(true));
-document.getElementById("grid-back").addEventListener("click", () => setGridOpen(false));
-
 /**
  * 换图没走成（取消选择／开图失败）：解除离页冻结，原会话继续可编辑。
  * 设计 §1 要求"换图目标不能打开时保留当前会话"，而离页请求已经把提交冻结了，
  * 不解除的话界面会停在"既没换图也不能编辑"。
  */
 async function keepCurrentSession(note) {
-  closeLeaveDialog();
+  leaveController.close();
   const ticket = leaveRequests.ticket();
   await leaveRequests.request(ticket, "prod_leave_cancel", async (cancel) => {
     setServiceFrozen(cancel.freeze);
@@ -3764,7 +3130,7 @@ async function keepCurrentSession(note) {
     void saveStatus.refresh();
     syncControlsFrom(current());
     await requestPreview().catch(() => {});
-  }, reportLeaveError);
+  }, leaveController.reportError);
 }
 
 document.getElementById("open").addEventListener("click", pickAndOpen);
@@ -3776,22 +3142,6 @@ document.getElementById("blank-open-folder").addEventListener("click", () => pic
 
 exportController.bindButtons();
 
-// UI03 D4：固定任务入口非模态打开；后台刷新不抢焦点，关闭不清除批次。
-document.getElementById("task-open").addEventListener("click", () => {
-  document.getElementById("task-panel").hidden = false;
-  document.getElementById("task-open").focus();
-});
-document.getElementById("task-close").addEventListener("click", () => {
-  document.getElementById("task-panel").hidden = true;
-  document.getElementById("task-open").focus();
-});
-document.getElementById("task-stop").addEventListener("click", () => {
-  const task = state.task;
-  if (!task || task.kind === "sync") return;
-  invoke("prod_export_stop", { batchId: task.batchId })
-    .then(() => status(`已请求停止批次 #${task.batchId}`))
-    .catch((error) => fail(error?.message || String(error)));
-});
 
 // 外部自动化按「窗口内容区原点 + 视口内中心」换算屏幕点；只报矩形，不报像素。
 function geometrySnapshot() {
@@ -3934,7 +3284,7 @@ function pollSync(id) {
     try {
       const batch = await invoke("prod_sync_status", { id });
       if (!batch) return;
-      showTask({ kind: "sync", batch, generation: state.taskGeneration });
+      taskController.show({ kind: "sync", batch, generation: taskController.generation() });
       if (!batch.done) {
         state.syncPoll = setTimeout(tick, 250);
         return;

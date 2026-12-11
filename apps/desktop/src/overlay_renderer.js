@@ -1,0 +1,267 @@
+// 源码模块边界整理 · 桌面批：覆盖层绘制。
+// 只接收当前帧的只读投影；照片画布、手势编排与控制器仍由页面拥有。
+export function createOverlayRenderer({
+  canvas,
+  ctx,
+  geometrySourceToVisible,
+  selectedRegion,
+  repairSpots,
+  radialHandles,
+  warpMarkPoint,
+  fix02,
+}) {
+  let view = {};
+
+function composedToDevice(mapping, point) {
+  return {
+    x: (point.x - mapping.originX) * mapping.scale + mapping.dx,
+    y: (point.y - mapping.originY) * (mapping.scaleY ?? mapping.scale) + mapping.dy,
+  };
+}
+
+function drawOverlay() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (view.gesture && view.fix02Pending > 0) {
+    fix02("overlay", {
+      intent: view.gesture.intent, coveredT: view.fix02LastInputT,
+      pending: view.fix02Pending, phase: "painted",
+    });
+    view.fix02Pending = 0;
+  }
+  if (!view.mapping || view.compare) return;
+  const m = view.mapping;
+  const inCropView = view.tool === "crop";
+  const doc = view.doc;
+  if (view.tool === "gradient" && view.localTool === "liquify") {
+    const hover = view.liquifyHover;
+    if (hover) {
+      ctx.beginPath();
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 1.5;
+      ctx.ellipse(hover.x, hover.y, hover.radius * m.scale,
+        hover.radius * (m.scaleY ?? m.scale), 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    return;
+  }
+  if (view.tool === "gradient" && view.localTool === "warp") return;
+  if (inCropView && doc.crop && view.composition) {
+    const a = composedToDevice(m, { x: doc.crop.x, y: doc.crop.y });
+    const b = composedToDevice(m, { x: doc.crop.x + doc.crop.width, y: doc.crop.y + doc.crop.height });
+    ctx.strokeStyle = "#f2c14e";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+    // FIX07-03：四角手柄只画在覆盖层，指示可直接缩放；不进照片帧或成片。
+    ctx.fillStyle = "#f2c14e";
+    for (const corner of [
+      { x: a.x, y: a.y },
+      { x: b.x, y: a.y },
+      { x: b.x, y: b.y },
+      { x: a.x, y: b.y },
+    ]) {
+      ctx.fillRect(corner.x - 4, corner.y - 4, 8, 8);
+    }
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.fillRect(0, 0, canvas.width, a.y);
+    ctx.fillRect(0, b.y, canvas.width, canvas.height - b.y);
+    ctx.fillRect(0, a.y, a.x, b.y - a.y);
+    ctx.fillRect(b.x, a.y, canvas.width - b.x, b.y - a.y);
+  }
+  if (view.levelLine) {
+    const a = composedToDevice(m, view.levelLine.start);
+    const b = composedToDevice(m, view.levelLine.end);
+    ctx.strokeStyle = "#f2c14e";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  if (view.tool === "gradient" && view.localTool === "person") drawPersonCandidates();
+  else if (view.tool === "gradient" && view.localTool === "makeup") drawMakeupOverlay();
+  else if (view.tool === "gradient" && view.localTool === "skin") drawSkinSpots();
+  else if (view.tool === "gradient") drawRegionOverlay(doc);
+  if (view.tool === "repair") drawRepairOverlay(doc);
+}
+
+/** C17：按已画帧把候选作用区投到画布；非准确候选不写入照片。 */
+function drawMakeupOverlay() {
+  const overlay = view.makeupOverlay;
+  const m = view.mapping;
+  if (!overlay || !m || view.compare || !view.composition) return;
+  const { x0, y0, x1, y1 } = overlay.rect;
+  const corners = [
+    { x: x0, y: y0 },
+    { x: x1, y: y0 },
+    { x: x1, y: y1 },
+    { x: x0, y: y1 },
+  ].map((source) => {
+    const visible = geometrySourceToVisible(view.composition, source, view.compositionMode);
+    return composedToDevice(m, visible);
+  });
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(corners[0].x, corners[0].y);
+  for (const point of corners.slice(1)) ctx.lineTo(point.x, point.y);
+  ctx.closePath();
+  ctx.fillStyle = overlay.view === "lip" ? "rgba(255,58,84,0.16)" : "rgba(255,160,48,0.14)";
+  ctx.fill();
+  ctx.strokeStyle = overlay.view === "lip" ? "#ff6d8a" : "#ffb15c";
+  ctx.setLineDash([7, 4]);
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** 只在肤质工具下画祛瑕点标记：标记不进成片，也不进导出。 */
+function drawSkinSpots() {
+  const m = view.mapping;
+  if (!m || view.compare || !view.composition) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  for (const spot of view.skinSpots) {
+    if (!Number.isFinite(spot.x) || !Number.isFinite(spot.y)) continue;
+    const anchored = warpMarkPoint({ x: spot.x, y: spot.y });
+    const visible = geometrySourceToVisible(view.composition, anchored, view.compositionMode);
+    const center = composedToDevice(m, visible);
+    const selected = spot.id === view.skinActive;
+    ctx.lineWidth = selected ? 2.5 : 1.5;
+    ctx.strokeStyle = selected ? "#f2c14e" : "rgba(242,193,78,0.65)";
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, Math.max(3, spot.radius * scale), 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+/** 只在修补工具下画修补标记：足迹圈与选中点高亮。标记不进成片，也不进导出。 */
+function drawRepairOverlay(doc) {
+  const m = view.mapping;
+  if (!m || view.compare) return;
+  const spots = repairSpots(doc);
+  if (!spots.length) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  for (const spot of spots) {
+    const center = composedToDevice(m, overlayPoint(warpMarkPoint(spot.center)));
+    const selected = spot.id === view.repair.selectedId;
+    const radius = Math.max(3, (spot.radius ?? 0) * scale);
+    ctx.lineWidth = selected ? 2.5 : 1.5;
+    ctx.strokeStyle = selected ? "#f2c14e" : "rgba(78,168,242,0.85)";
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    if (selected) {
+      ctx.fillStyle = "#f2c14e";
+      ctx.beginPath();
+      ctx.arc(center.x, center.y, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+/** 只画**当前选中**的局部选区：定位靠它，成片与导出都不含这些标记。 */
+function drawRegionOverlay(doc) {
+  const m = view.mapping;
+  const region = selectedRegion(doc);
+  if (!m || !region || view.compare) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  const kind = region.geometry?.kind;
+  ctx.lineWidth = 2;
+  if (kind === "linear") {
+    const g = region.geometry;
+    const start = composedToDevice(m, overlayPoint(g.start));
+    const end = composedToDevice(m, overlayPoint(g.end));
+    ctx.strokeStyle = "#4ea8f2";
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    ctx.lineTo(end.x, end.y);
+    ctx.stroke();
+    for (const p of [start, end]) drawHandle(p);
+    // 中点标出权重 0.5 的位置，便于肉眼核对方向没有反
+    const mid = composedToDevice(m, overlayPoint({
+      x: (g.start.x + g.end.x) / 2,
+      y: (g.start.y + g.end.y) / 2,
+    }));
+    ctx.fillStyle = "#4ea8f2";
+    ctx.beginPath();
+    ctx.arc(mid.x, mid.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (kind === "radial") {
+    const g = region.geometry;
+    ctx.strokeStyle = "#4ea8f2";
+    drawEllipse(g.center, g.radius_x, g.radius_y, false);
+    if (g.feather > 0) {
+      // 内圈是权重 1 的实心范围：虚线示意羽化从哪里开始衰减
+      ctx.setLineDash([4, 4]);
+      drawEllipse(g.center, g.radius_x * (1 - g.feather), g.radius_y * (1 - g.feather), false);
+      ctx.setLineDash([]);
+    }
+    for (const handle of radialHandles(region)) drawHandle(composedToDevice(m, overlayPoint(handle)));
+  } else if (kind === "brush") {
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (const stroke of region.geometry.strokes ?? []) {
+      ctx.strokeStyle = stroke.erase ? "rgba(179,38,30,0.7)" : "rgba(78,168,242,0.7)";
+      ctx.lineWidth = Math.max(1.5, stroke.radius * 2 * scale);
+      for (const path of stroke.paths) {
+        if (!path.length) continue;
+        ctx.beginPath();
+        path.forEach((point, index) => {
+          const p = composedToDevice(m, overlayPoint(point));
+          if (index === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
+        // 单点子路径是圆：给线段一个可渲染的最小长度
+        if (path.length === 1) {
+          const p = composedToDevice(m, overlayPoint(path[0]));
+          ctx.lineTo(p.x + 0.01, p.y);
+        }
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+function drawEllipse(center, radiusX, radiusY) {
+  let first = true;
+  ctx.beginPath();
+  for (let i = 0; i <= 72; i++) {
+    const t = (i / 72) * Math.PI * 2;
+    const p = composedToDevice(view.mapping, overlayPoint({
+      x: center.x + Math.cos(t) * radiusX,
+      y: center.y + Math.sin(t) * radiusY,
+    }));
+    if (first) {
+      ctx.moveTo(p.x, p.y);
+      first = false;
+    } else {
+      ctx.lineTo(p.x, p.y);
+    }
+  }
+  ctx.stroke();
+}
+
+function drawHandle(devicePoint) {
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.arc(devicePoint.x, devicePoint.y, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#4ea8f2";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+/** 源坐标 → 当前画面网格坐标：旋转、裁框原点一次性由构图回执扣掉。 */
+function overlayPoint(point) {
+  if (!view.composition) return point;
+  return geometrySourceToVisible(view.composition, point, view.compositionMode);
+}
+
+
+  function render(next) {
+    view = next;
+    drawOverlay();
+  }
+
+  return { render, composedToDevice };
+}
