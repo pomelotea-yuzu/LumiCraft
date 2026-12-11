@@ -558,3 +558,201 @@ fn reference_taps(image: &WorkingImage, x: f64, y: f64, legacy: bool) -> [f32; 4
         sum[3] as f32,
     ]
 }
+
+/// C16-05 · 实际读/求值点计数：冷 Region 严格小于整图、确实读到跨缝 taps，
+/// 且探针开关不改成像/计划身份与像素。计数只在开启时累计，默认关闭。
+#[test]
+fn warp_read_metrics_region_is_strictly_below_full_and_identity_unaffected() {
+    use lumicraft_core::{
+        warp_metrics_disable, warp_metrics_enable, warp_metrics_reset, warp_metrics_snapshot,
+    };
+    let binding = waist_binding(40.0);
+    let image = synthetic_image();
+
+    // 身份先取基线（探针关闭）。
+    let full_plan = plan(RenderTarget::Full, Some(&binding));
+    let full_id = (full_plan.imaging_id.clone(), full_plan.plan_id.clone());
+
+    let capture = |p: &RenderPlan| {
+        warp_metrics_reset();
+        warp_metrics_enable();
+        let out = execute_plan(p, &image, u64::MAX).unwrap();
+        let metrics = warp_metrics_snapshot();
+        warp_metrics_disable();
+        (metrics, out)
+    };
+
+    let (full_metrics, full_out) = capture(&full_plan);
+    let region = RenderTarget::Region(PixelRegion {
+        x: 24,
+        y: 16,
+        width: 16,
+        height: 12,
+    });
+    let region_plan = plan(region, Some(&binding));
+    let (region_metrics, region_out) = capture(&region_plan);
+
+    assert_eq!(
+        (full_plan.imaging_id.clone(), full_plan.plan_id.clone()),
+        full_id,
+        "enabling the probe must not change plan identity"
+    );
+    assert_eq!(
+        full_out.width() * full_out.height(),
+        W * H,
+        "Full target covers the whole grid"
+    );
+    assert_eq!(
+        region_out.width() * region_out.height(),
+        16 * 12,
+        "Region target is a strict sub-window"
+    );
+    assert!(
+        full_metrics.inverse_queries > region_metrics.inverse_queries,
+        "cold Region must issue strictly fewer inverse queries than Full: {full_metrics:?} vs {region_metrics:?}"
+    );
+    assert!(
+        region_metrics.inverse_queries > 0 && region_metrics.source_taps > 0,
+        "cold Region must actually traverse warp sampling (cross-seam taps): {region_metrics:?}"
+    );
+    assert!(
+        region_metrics.source_taps < full_metrics.source_taps,
+        "source tap work must scale with the cold window: {region_metrics:?} vs {full_metrics:?}"
+    );
+    // 关探针后再次执行，像素与开探针时逐通道一致。
+    warp_metrics_reset();
+    let plain = execute_plan(&region_plan, &image, u64::MAX).unwrap();
+    assert_eq!(
+        plain.as_slice(),
+        region_out.as_slice(),
+        "probe must not change pixels"
+    );
+    assert_eq!(
+        warp_metrics_snapshot().inverse_queries,
+        0,
+        "disabled probe stays zero"
+    );
+}
+
+/// C16-05 / C16-R04 · 无细转、原裁框内全不透明，但形变回投到框外半透明 tap：
+/// 执行必须真的读到那个半透明值。这是导出侧 `frame_is_opaque` 在有效形变时
+/// 一律写 RGBA 的定向依据——不是在测试里直接断言 PNG 头。
+#[test]
+fn warp_reads_half_transparent_source_outside_an_opaque_crop() {
+    use lumicraft_core::CropRect;
+    let mut snap = snapshot();
+    // 无旋转，裁框落在左半（该半完全不透明）。
+    snap.framing = Framing::NEUTRAL;
+    snap.crop = Some(CropRect {
+        x: 4,
+        y: 8,
+        width: 20,
+        height: 16,
+    });
+    let mut original = WorkingImage::zeros(W, H).unwrap();
+    for y in 0..H {
+        for x in 0..W {
+            original.set_pixel(x, y, [0.9, 0.4, 0.2, if x < 25 { 1.0 } else { 0.33 }]);
+        }
+    }
+    // 手推在框内从右半（半透明）往左拉：W 落点取 x≈28（框内），M(W) 回到 x≈40（框外半透明）。
+    let mut object = WarpObject::neutral();
+    object.anchors.push(WarpAnchor {
+        feature: WarpFeature::NoseWidth,
+        center: Point::new(20.0, 16.0),
+        axis: [1.0, 0.0],
+        inner: 6.0,
+        outer: 14.0,
+        weight: 1.0,
+    });
+    object.controls[WarpFeature::NoseWidth.index()] = -80.0;
+    let binding = WarpBinding::new(object, waist_binding(20.0).reference().clone());
+    let plan = RenderPlan::compile_with_warp(
+        &snap,
+        RenderTarget::Full,
+        &[],
+        Some(&person()),
+        None,
+        None,
+        Some(&binding),
+    )
+    .unwrap();
+    let out = execute_plan(&plan, &original, u64::MAX).unwrap();
+    // 裁框原样全不透明；若形变没有回投到框外，输出 alpha 应全为 1。
+    let mut saw_transparent = false;
+    for y in 0..out.height() {
+        for x in 0..out.width() {
+            if out.pixel(x, y).unwrap()[3] < 0.999 {
+                saw_transparent = true;
+            }
+        }
+    }
+    assert!(
+        saw_transparent,
+        "warp must pull a half-transparent source tap from outside the opaque crop"
+    );
+    // 见证值：W=23.5 回投到 q.x≈24.9，双线性在 x=24(alpha=1) 与 x=25(alpha=0.33)
+    // 之间取到 alpha≈0.73；这正是 RGB／RGBA 预判不能只看原裁框的原因。
+    let witness = out.pixel(19, 7).unwrap()[3];
+    assert!(
+        (witness - 0.73).abs() < 0.05,
+        "expected blended alpha near 0.73, got {witness}"
+    );
+}
+
+/// C16-05 / C16-R05 · 形变与修补共存的前缀综合：无法证明局部时足迹必须保守到
+/// 全域并标 conservative，缓存键同时纳入有序形变贡献；没有修补时形变足迹仍局部。
+#[test]
+fn warp_with_repair_prefix_falls_back_to_conservative_global_footprint() {
+    use lumicraft_core::{GradientEnd, RepairSpot};
+    let snap = snapshot();
+    let binding = waist_binding(40.0);
+    let mut with_repair = snap.clone();
+    with_repair.repair_spots.push(RepairSpot {
+        id: 1,
+        center: GradientEnd { x: 12.5, y: 8.5 },
+        radius: 6,
+    });
+    let build = |s: &lumicraft_core::ImagingSnapshot| {
+        RenderPlan::compile_with_warp(
+            s,
+            RenderTarget::Full,
+            &[],
+            Some(&person()),
+            None,
+            None,
+            Some(&binding),
+        )
+        .unwrap()
+    };
+    let repair_plan = build(&with_repair);
+    let plain_plan = build(&snap);
+    let extent = Extent::new(W, H);
+    let tile = PixelRegion {
+        x: 24,
+        y: 16,
+        width: 8,
+        height: 8,
+    };
+    let repair_fp = input_footprint_for(&repair_plan, extent, tile, false).unwrap();
+    let plain_fp = input_footprint_for(&plain_plan, extent, tile, false).unwrap();
+    assert!(
+        repair_fp.conservative,
+        "warp + repair prefix cannot prove locality; must stay conservative"
+    );
+    assert_eq!(
+        repair_fp.source.width * repair_fp.source.height,
+        W * H,
+        "conservative footprint covers the whole source"
+    );
+    assert!(
+        !plain_fp.conservative && plain_fp.source.width * plain_fp.source.height < W * H,
+        "warp without repair keeps a strict local footprint"
+    );
+    let neutral = plan(RenderTarget::Full, None);
+    assert_ne!(
+        local_key(&plain_plan, tile),
+        local_key(&neutral, tile),
+        "warp contribution must be part of the ordered block key"
+    );
+}

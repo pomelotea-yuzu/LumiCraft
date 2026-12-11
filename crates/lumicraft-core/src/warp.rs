@@ -10,6 +10,7 @@
 
 use crate::geometry::{Extent, Point};
 use crate::grid::PixelRegion;
+use crate::warp_metrics;
 use serde::{Deserialize, Serialize};
 
 /// 形变算子语义版本；语义变化递增。
@@ -611,6 +612,7 @@ impl WarpField<'_> {
                 if dist >= stroke.radius {
                     continue;
                 }
+                warp_metrics::record_stroke();
                 let falloff = 1.0 - dist / stroke.radius;
                 let falloff = falloff * falloff * (3.0 - 2.0 * falloff);
                 // 逆映射把 W 点沿路径反向搬回源侧：位移 = -strength·radius·falloff·单位方向。
@@ -643,6 +645,7 @@ impl WarpField<'_> {
             if dist >= anchor.outer {
                 continue;
             }
+            warp_metrics::record_anchor();
             // 内区全强度、外区线性衰减到 0。
             let weight = if dist <= anchor.inner {
                 1.0
@@ -659,6 +662,7 @@ impl WarpField<'_> {
     /// 复合逆映射 `q = A(M(w))`：离散 `W` 像素中心先手动、后自动，一次查询得 `S` 坐标。
     #[must_use]
     pub fn inverse(&self, w: Point) -> Point {
+        warp_metrics::record_inverse();
         let m = self.manual_inverse(w);
         self.auto_inverse(m)
     }

@@ -1206,6 +1206,7 @@ fn read_source_tap(
     footprint: PixelRegion,
     p: Point,
 ) -> Result<[f32; SAMPLES_PER_PIXEL], ExecError> {
+    crate::warp_metrics::record_source_tap();
     let x = p.x.floor() as u32;
     let y = p.y.floor() as u32;
     let sample = x

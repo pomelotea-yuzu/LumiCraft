@@ -29,6 +29,7 @@ pub mod repair;
 pub mod skin;
 pub mod tiles;
 pub mod warp;
+pub mod warp_metrics;
 pub mod work;
 
 pub use analysis::{
@@ -115,6 +116,10 @@ pub use warp::{
     WARP_MAX_TOTAL_POINTS, WARP_OPERATOR_VERSION, WarpAnchor, WarpBinding, WarpError, WarpFeature,
     WarpField, WarpObject, WarpRef, WarpSlot, displacement_pad, extend_warp_canonical,
     resample_path,
+};
+pub use warp_metrics::{
+    WarpMetrics, disable as warp_metrics_disable, enable as warp_metrics_enable,
+    reset as warp_metrics_reset, snapshot as warp_metrics_snapshot,
 };
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 
