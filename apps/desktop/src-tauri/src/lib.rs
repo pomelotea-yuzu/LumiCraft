@@ -598,6 +598,7 @@ pub fn run() {
             production::warp::prod_warp_disable,
             production::warp::prod_warp_capabilities,
             production::warp::prod_warp_parts,
+            production::warp::prod_warp_project,
             production::edit::prod_set_params,
             production::edit::prod_commit,
             production::preview::prod_preview,

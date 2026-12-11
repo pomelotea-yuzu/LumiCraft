@@ -16,6 +16,17 @@ pub struct WarpAttachment {
     pub(crate) binding: WarpBinding,
 }
 
+/// C16-02 · 既有源坐标工具的点投影方向。
+///
+/// 画面显示的是形变后的 `W` 网格，工具锚点存在形变前的 `S` 网格：
+/// 落点入库要把画面点 `W → S`（`ToSource`，走复合逆映射），
+/// 标记显示要把源锚点 `S → W`（`ToWarp`，走有界正向投影）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarpProjectDirection {
+    ToSource,
+    ToWarp,
+}
+
 impl PartialEq for WarpAttachment {
     fn eq(&self, other: &Self) -> bool {
         self.binding == other.binding
@@ -188,6 +199,92 @@ impl crate::EditorService {
             return Err(error);
         }
         self.draft_commit(token)
+    }
+
+    /// C16-02 · 把一批点按当帧确认形变在 `W`/`S` 间投影，供既有源坐标工具命中与显示。
+    ///
+    /// 画面显示形变后的 `W`，工具锚点存在形变前的 `S`：落点入库走 `ToSource`
+    /// （复合逆映射），标记显示走 `ToWarp`（有界正向投影）。凭据取当前确切确认
+    /// 帧，激活或修订任一不符即不接落点；中性形变逐点恒等且不读档库。正向投影
+    /// 在迭代上限内不收敛时拒绝整批，不返回猜测坐标。
+    ///
+    /// # Errors
+    /// 会话缺失、激活或修订过期、对象失配损坏、点非有限或正向不收敛。
+    pub fn project_warp_points(
+        &self,
+        activation: u64,
+        revision: u64,
+        direction: WarpProjectDirection,
+        points: &[(f64, f64)],
+    ) -> Result<Vec<(f64, f64)>, crate::ServiceError> {
+        use lumicraft_core::Point;
+        if points
+            .iter()
+            .any(|&(x, y)| !x.is_finite() || !y.is_finite())
+        {
+            return Err(crate::ServiceError::Fault("warp.project_point"));
+        }
+        let (snapshot, slot) = {
+            let state = lock(&self.state)?;
+            let session = state
+                .session
+                .as_ref()
+                .ok_or(crate::ServiceError::NoSession)?;
+            let ledger = state
+                .ledger
+                .as_ref()
+                .ok_or(crate::ServiceError::NoSession)?;
+            if state.activation_id != activation || ledger.revision() != revision {
+                return Err(crate::ServiceError::Stale("warp.project"));
+            }
+            (
+                lumicraft_io::snapshot_with_document(&session.source, ledger.confirmed(), revision),
+                ledger.confirmed().warp.clone(),
+            )
+        };
+        let Some(slot) = slot.filter(|slot| !slot.neutral()) else {
+            return Ok(points.to_vec());
+        };
+        let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let Some(attachment) =
+            resolve_warp_attachment(self, &snapshot, Some(&slot), person.as_ref())?
+        else {
+            return Ok(points.to_vec());
+        };
+        let projected = {
+            let field = attachment
+                .binding
+                .object()
+                .compile()
+                .map_err(|_| crate::ServiceError::Fault("warp.object"))?;
+            points
+                .iter()
+                .map(|&(x, y)| {
+                    let point = Point::new(x, y);
+                    let q = match direction {
+                        WarpProjectDirection::ToSource => field.inverse(point),
+                        WarpProjectDirection::ToWarp => field
+                            .forward(point)
+                            .map_err(|_| crate::ServiceError::Fault("warp.forward"))?,
+                    };
+                    Ok((q.x, q.y))
+                })
+                .collect::<Result<Vec<_>, crate::ServiceError>>()?
+        };
+        // 投影期间不得切换、提交或推进代次：旧映射不能接到新落点。
+        {
+            let state = lock(&self.state)?;
+            if state.activation_id != activation
+                || state
+                    .ledger
+                    .as_ref()
+                    .map(crate::gesture::EditLedger::revision)
+                    != Some(revision)
+            {
+                return Err(crate::ServiceError::Stale("warp.project"));
+            }
+        }
+        Ok(projected)
     }
 }
 

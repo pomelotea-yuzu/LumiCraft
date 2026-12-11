@@ -73,6 +73,11 @@ import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
 import { createSkinController } from "./skin_controller.js";
 import { createWarpController } from "./warp_controller.js";
+import { createWarpProjector, warpActive } from "./warp_projection.js";
+
+// C16-02 · 当帧形变投影器：落点经 toSource 锚到 S，标记经 toWarp 投回画面 W。
+// 投影由核心查询，缓存键含 activation/revision，改档或冷开自动 miss。
+const warpProjector = createWarpProjector({ invoke });
 import {
   clampOutputRegion,
   composePatches,
@@ -1797,7 +1802,8 @@ function drawSkinSpots() {
   const scale = (m.scale || 1) * (m.backing || 1);
   for (const spot of skinController.spots()) {
     if (!Number.isFinite(spot.x) || !Number.isFinite(spot.y)) continue;
-    const visible = geometrySourceToVisible(state.composition, { x: spot.x, y: spot.y }, state.compositionMode);
+    const anchored = warpMarkPoint({ x: spot.x, y: spot.y });
+    const visible = geometrySourceToVisible(state.composition, anchored, state.compositionMode);
     const center = composedToDevice(m, visible);
     const selected = spot.id === skinController.activeSpot();
     octx.lineWidth = selected ? 2.5 : 1.5;
@@ -1816,7 +1822,7 @@ function drawRepairOverlay(doc) {
   if (!spots.length) return;
   const scale = (m.scale || 1) * (m.backing || 1);
   for (const spot of spots) {
-    const center = composedToDevice(m, overlayPoint(spot.center));
+    const center = composedToDevice(m, overlayPoint(warpMarkPoint(spot.center)));
     const selected = spot.id === state.repair.selectedId;
     const radius = Math.max(3, (spot.radius ?? 0) * scale);
     octx.lineWidth = selected ? 2.5 : 1.5;
@@ -1942,6 +1948,84 @@ function pointerSource(event) {
   return visibleToSource(state.composition, pointerPoint(event), state.compositionMode);
 }
 
+/**
+ * C16-02 · 当帧形变是否作用于源坐标工具。
+ * 形变只在「后」帧、非比较、非草稿、槽有生效形变时接线；此时画面显示 W，
+ * 工具锚点必须回投到 S。返回当帧身份供核心查询核对，否则 null 走恒等。
+ */
+function toolWarpIdentity() {
+  if (state.compare || state.compareSession || state.draft) return null;
+  if (state.compositionMode === "cropview") return null;
+  if (!warpActive(current()?.warp)) return null;
+  return { activation: state.activationId, revision: state.revision };
+}
+
+/**
+ * C16-02 · 源坐标工具的落点：先在画面几何逆变换到构图前坐标（形变后 W），
+ * 再按当帧形变回投到 S。失配返回 null，调用方不得写入。
+ */
+async function toolSource(event) {
+  const point = pointerSource(event);
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return null;
+  const projected = await warpProjector.project(
+    [point], "toSource", toolWarpIdentity(), warpActive(current()?.warp),
+  );
+  return projected?.[0] ?? null;
+}
+
+/**
+ * C16-02 · 标记显示的投影：把 S 锚点投到形变后 W，供覆盖层定位。
+ * 批量且失配时保留原点（只影响标记，不影响已存数据）。
+ */
+async function marksToWarp(points) {
+  if (!points.length) return points;
+  const projected = await warpProjector.project(
+    points, "toWarp", toolWarpIdentity(), warpActive(current()?.warp),
+  );
+  return projected ?? points;
+}
+
+// 显示侧投影缓存：覆盖层同步绘制，不能 await。异步投影后写缓存再重绘。
+// key 含当帧身份与所有标记坐标，任一变化即整批失效。
+let warpMarkCache = { key: "", map: new Map() };
+let warpMarkPending = false;
+async function refreshWarpMarks() {
+  if (warpMarkPending) return;
+  warpMarkPending = true;
+  try {
+    const identity = toolWarpIdentity();
+    if (!identity) {
+      if (warpMarkCache.key !== "") {
+        warpMarkCache = { key: "", map: new Map() };
+        scheduleOverlay();
+      }
+      return;
+    }
+    const doc = current();
+    const marks = [];
+    if (state.tool === "repair") {
+      for (const spot of repairSpots(doc)) marks.push(spot.center);
+    } else if (state.tool === "gradient" && state.localTool === "skin") {
+      for (const spot of skinController.spots()) marks.push({ x: spot.x, y: spot.y });
+    }
+    const key = `${identity.activation}|${identity.revision}|${marks.map((p) => `${p.x},${p.y}`).join(";")}`;
+    if (key === warpMarkCache.key) return;
+    const projected = await warpProjector.project(marks, "toWarp", identity, true);
+    if (!projected) return;
+    const map = new Map();
+    marks.forEach((p, i) => map.set(`${p.x},${p.y}`, projected[i]));
+    warpMarkCache = { key, map };
+    scheduleOverlay();
+  } finally {
+    warpMarkPending = false;
+  }
+}
+
+/** 同步读取标记的显示坐标：形变生效时取投影缓存，未就绪时退化为原坐标。 */
+function warpMarkPoint(point) {
+  return warpMarkCache.map.get(`${point.x},${point.y}`) ?? point;
+}
+
 function eventPoint(event) {
   const rect = canvas.getBoundingClientRect();
   return { x: event.clientX - rect.left, y: event.clientY - rect.top };
@@ -2056,10 +2140,10 @@ function repairHitTolerance() {
 }
 
 /** 修补工具的按下：命中标记则选中（拖动才产生修订），否则在有效像素上新增。 */
-function repairDown(event) {
-  const point = pointerSource(event);
-  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
-    status("修补换算失败：画面映射未就绪");
+async function repairDown(event) {
+  const point = await toolSource(event);
+  if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    status("修补换算失败：画面映射未就绪或形变映射失配");
     return null;
   }
   const spots = repairSpots(current());
@@ -2083,8 +2167,8 @@ function repairDown(event) {
 
 /** 拖动已有标记：只改中心，半径不动。 */
 async function repairMove(event, drag) {
-  const raw = pointerSource(event);
-  if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y)) return;
+  const raw = await toolSource(event);
+  if (!raw || !Number.isFinite(raw.x) || !Number.isFinite(raw.y)) return;
   const point = clampSourcePoint(raw, state.size);
   const spot = repairSpots(current()).find((item) => item.id === drag.id);
   if (!spot) return;
@@ -2095,9 +2179,9 @@ async function repairMove(event, drag) {
 }
 
 async function localMove(event, drag) {
-  const raw = pointerSource(event);
-  if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y)) {
-    fail("局部换算失败：画面映射未就绪");
+  const raw = await toolSource(event);
+  if (!raw || !Number.isFinite(raw.x) || !Number.isFinite(raw.y)) {
+    fail("局部换算失败：画面映射未就绪或形变映射失配");
     return;
   }
   const point = clampSourcePoint(raw, state.size);
@@ -2262,7 +2346,9 @@ canvas.addEventListener("pointerdown", async (event) => {
     } else if (state.tool === "gradient" && state.localTool === "skin") {
       // FIX07：肤质点位先于通用局部选区分支；否则这个分支永不可达，
       // 100% 画布的落点/移点/半径手势都进不了 skinController。
-      if (skinController.onPointerDown(pointerSource(event), event)) {
+      // C16-02：形变生效时把画面落点回投到 S 再交给皮肤工具。
+      const source = await toolSource(event);
+      if (source && skinController.onPointerDown(source, event)) {
         canvas.setPointerCapture(event.pointerId);
       }
     } else if (state.tool === "gradient" && state.localTool === "liquify") {
@@ -2283,7 +2369,8 @@ canvas.addEventListener("pointerdown", async (event) => {
       return; // 自动工具只在右栏编辑，不落通用局部选区。
     } else if (state.tool === "gradient") {
       canvas.setPointerCapture(event.pointerId);
-      const point = pointerSource(event);
+      const point = await toolSource(event);
+      if (!point) return;
       const region = selectedRegion(doc);
       const drag =
         state.localTool === "brush"
@@ -2301,7 +2388,7 @@ canvas.addEventListener("pointerdown", async (event) => {
       }
     } else if (state.tool === "repair") {
       canvas.setPointerCapture(event.pointerId);
-      const drag = repairDown(event);
+      const drag = await repairDown(event);
       if (!drag) return;
       state.pendingPointer = drag;
       if (drag.mode === "repairNew") {
@@ -2326,6 +2413,8 @@ function scheduleOverlay() {
   queueMicrotask(() => {
     overlayScheduled = false;
     drawOverlay();
+    // C16-02：标记投影异步刷新，写缓存后自行触发一次重绘（key 未变即止）。
+    void refreshWarpMarks();
   });
 }
 
@@ -2335,7 +2424,10 @@ canvas.addEventListener("pointermove", async (event) => {
     scheduleOverlay();
     return;
   }
-  if (state.localTool === "skin" && skinController.onPointerMove(pointerSource(event))) return;
+  if (state.localTool === "skin" && state.tool === "gradient") {
+    const source = await toolSource(event);
+    if (source && skinController.onPointerMove(source)) return;
+  }
   if (state.tool === "gradient" && state.localTool === "liquify") {
     const stroke = state.warpStroke;
     const paint = stroke?.paint ?? state.paintedEdit;

@@ -111,6 +111,49 @@ pub fn prod_warp_capabilities() -> serde_json::Value {
     })
 }
 
+/// C16-02 · 当帧点投影：既有源坐标工具把画面落点回投到 S（toSource），
+/// 或把源标记正向投到 W（toWarp）。映射失配时返回空结果，前端不接落点。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarpProjectReq {
+    pub activation: u64,
+    pub revision: u64,
+    /// `toSource` 或 `toWarp`；其他值拒绝。
+    pub direction: String,
+    /// `[[x, y], ...]` 有界点集。
+    pub points: Vec<[f64; 2]>,
+}
+
+#[tauri::command]
+pub fn prod_warp_project(
+    state: State<'_, ProdState>,
+    req: WarpProjectReq,
+) -> Result<serde_json::Value, String> {
+    use lumicraft_service::warp::WarpProjectDirection;
+    let direction = match req.direction.as_str() {
+        "toSource" => WarpProjectDirection::ToSource,
+        "toWarp" => WarpProjectDirection::ToWarp,
+        _ => return Err("warp.project_direction".to_string()),
+    };
+    if req.points.len() > 4096 {
+        return Err("warp.project_capacity".to_string());
+    }
+    let pairs = req
+        .points
+        .iter()
+        .map(|pair| (pair[0], pair[1]))
+        .collect::<Vec<_>>();
+    match state
+        .service
+        .project_warp_points(req.activation, req.revision, direction, &pairs)
+    {
+        Ok(projected) => Ok(json!({
+            "points": projected.into_iter().map(|(x, y)| [x, y]).collect::<Vec<_>>(),
+        })),
+        Err(error) => Err(state.fail(error)),
+    }
+}
+
 fn normalize_controls(values: Vec<f64>) -> [f64; WARP_FEATURE_COUNT] {
     let mut controls = [0.0; WARP_FEATURE_COUNT];
     for (slot, value) in controls.iter_mut().zip(values) {

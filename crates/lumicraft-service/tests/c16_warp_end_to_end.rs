@@ -751,3 +751,345 @@ fn partial_vision_groups_and_exact_confirmation_leave_no_half_writes() {
         );
     }
 }
+
+/// C16-02 · 当帧点投影接线：用独立几何判据（锚点中心固定、远处恒等）验证投影，
+/// 不用正反同算法自证；并核对当帧凭据、非有限点与中性恒等 fail closed。
+#[test]
+fn warp_point_projection_uses_current_frame_and_anchor_geometry() {
+    use lumicraft_service::warp::WarpProjectDirection;
+    let root = dir("warp-project");
+    let (service, _source) = setup(&root);
+
+    // 未确认：中性 ⇒ 逐点恒等，且不读档库对象。
+    let act = service.activation_id();
+    let rev = service.revision().unwrap();
+    let probe = [(10.0, 12.0), (48.0, 30.0)];
+    assert_eq!(
+        service
+            .project_warp_points(act, rev, WarpProjectDirection::ToSource, &probe)
+            .unwrap(),
+        probe
+    );
+
+    // 人像 → 腰身候选 → 以正向控制确认。
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    let detection = service.request_warp_candidates().unwrap();
+    let waist = detection.candidates[0]
+        .anchors
+        .iter()
+        .find(|a| a.feature == "waistWidth")
+        .cloned()
+        .expect("waist anchor present");
+    let mut controls = [0.0f64; 5];
+    controls[4] = 40.0;
+    service.confirm_warp(true, controls, Vec::new()).unwrap();
+    let act = service.activation_id();
+    let rev = service.revision().unwrap();
+
+    let center = (waist.x, waist.y);
+    let far = (3.0, 3.0);
+    let points = [center, far];
+    let to_source = service
+        .project_warp_points(act, rev, WarpProjectDirection::ToSource, &points)
+        .unwrap();
+    // 独立判据一：锚点中心在逆映射下固定（来自核的定义，不经 forward）。
+    assert!(
+        (to_source[0].0 - center.0).abs() <= 0.5 && (to_source[0].1 - center.1).abs() <= 0.5,
+        "anchor center fixed under ToSource: {:?}",
+        to_source[0]
+    );
+    // 独立判据二：远离所有锚点的背景点恒等。
+    assert!(
+        (to_source[1].0 - far.0).abs() < 1e-9 && (to_source[1].1 - far.1).abs() < 1e-9,
+        "far point stays identity"
+    );
+    // 两个方向互逆作为一致性补充（不是唯一证据）。
+    let sample = (waist.x + 6.0, waist.y);
+    let there = service
+        .project_warp_points(act, rev, WarpProjectDirection::ToWarp, &[sample])
+        .unwrap();
+    let back = service
+        .project_warp_points(act, rev, WarpProjectDirection::ToSource, &[there[0]])
+        .unwrap();
+    assert!(
+        (back[0].0 - sample.0).abs() <= 0.5 && (back[0].1 - sample.1).abs() <= 0.5,
+        "ToWarp then ToSource returns within half a source pixel"
+    );
+
+    // 当帧凭据失配：过期激活或修订都不接落点。
+    assert!(
+        service
+            .project_warp_points(act + 1, rev, WarpProjectDirection::ToSource, &points)
+            .is_err()
+    );
+    assert!(
+        service
+            .project_warp_points(act, rev + 1, WarpProjectDirection::ToSource, &points)
+            .is_err()
+    );
+    // 非有限点拒绝，不返回猜测坐标。
+    assert!(
+        service
+            .project_warp_points(act, rev, WarpProjectDirection::ToSource, &[(f64::NAN, 1.0)])
+            .is_err()
+    );
+
+    // 停用后回到中性：投影重新恒等。
+    service.disable_warp().unwrap();
+    let act = service.activation_id();
+    let rev = service.revision().unwrap();
+    assert_eq!(
+        service
+            .project_warp_points(act, rev, WarpProjectDirection::ToSource, &points)
+            .unwrap(),
+        points
+    );
+}
+
+/// C16-04 · 已确认自动对象不随当前供应者版本失效；坏对象 fail closed 且可显式停用恢复。
+#[test]
+fn confirmed_warp_survives_provider_change_and_bad_object_can_be_disabled() {
+    let root = dir("warp-recovery");
+    let (service, _source) = setup(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_warp_candidates().unwrap();
+    let mut controls = [0.0f64; 5];
+    controls[4] = 40.0;
+    service.confirm_warp(true, controls, Vec::new()).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let activation = service.activation_id();
+    let revision = service.revision().unwrap();
+    let parts = service.confirmed_warp_parts(activation, revision).unwrap();
+    assert!(parts.iter().any(|part| part == "waistWidth"));
+
+    // 只换当前供应者版本、观测相同：已确认对象仍可用，不重推理。
+    service.set_warp_provider_for_test(Arc::new(TestWarpProvider::new(
+        "changed-provider-version-c16",
+        synthetic_front_observations(),
+    )));
+    assert_eq!(
+        service.confirmed_warp_parts(activation, revision).unwrap(),
+        parts,
+        "provider version change must not invalidate a confirmed object"
+    );
+    let (has_warp, _) = preview_carries_warp(&service, 11);
+    assert!(
+        has_warp,
+        "still renders the confirmed warp after provider swap"
+    );
+
+    // 损坏 C16 对象：按原因 fail closed，不回退旧帧、不推进修订。
+    let archive = service.archive().unwrap();
+    let conn = rusqlite::Connection::open(archive.db_path()).unwrap();
+    conn.execute_batch("DELETE FROM warp_object;").unwrap();
+    assert!(
+        service.confirmed_warp_parts(activation, revision).is_err(),
+        "bad warp object must fail closed"
+    );
+    assert_eq!(service.revision(), Some(revision));
+    assert!(
+        service.document().unwrap().warp.is_some(),
+        "bad object keeps the slot and its reason, not a silent clear"
+    );
+
+    // 无需准确帧即可显式停用：保留引用/笔迹，预览回到中性且不读坏对象。
+    let disabled = service.disable_warp().unwrap();
+    assert!(disabled.changed());
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let (has_warp_after, _) = preview_carries_warp(&service, 12);
+    assert!(
+        !has_warp_after,
+        "disabled warp no longer reads the bad object"
+    );
+    let kept = service.document().unwrap().warp.unwrap();
+    assert!(!kept.object_id.is_empty(), "停用保留确切对象引用");
+    drop(conn);
+    drop(archive);
+}
+
+/// C16-04 · C14 上游临时不可达时 C16 fail closed，恢复原对象后不重推理即可用。
+#[test]
+fn broken_upstream_person_fails_warp_closed_then_recovers() {
+    let root = dir("warp-upstream");
+    let (service, _source) = setup(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_warp_candidates().unwrap();
+    let mut controls = [0.0f64; 5];
+    controls[4] = 30.0;
+    service.confirm_warp(true, controls, Vec::new()).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let activation = service.activation_id();
+    let revision = service.revision().unwrap();
+    let parts = service.confirmed_warp_parts(activation, revision).unwrap();
+
+    let archive = service.archive().unwrap();
+    let conn = rusqlite::Connection::open(archive.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE c16_saved_person AS SELECT * FROM person_mask; DELETE FROM person_mask;",
+    )
+    .unwrap();
+    assert!(
+        service.confirmed_warp_parts(activation, revision).is_err(),
+        "broken upstream person must fail warp closed with a reason"
+    );
+    conn.execute_batch("INSERT INTO person_mask SELECT * FROM c16_saved_person;")
+        .unwrap();
+    assert_eq!(
+        service.confirmed_warp_parts(activation, revision).unwrap(),
+        parts,
+        "restoring the same upstream object revives the confirmed warp without reanalysis"
+    );
+    drop(conn);
+    drop(archive);
+}
+
+/// C16-03 · 同源两方案 A/B（五官 vs 腰身各自非零）在隔离库冷开后各自恢复，
+/// compare 两侧用各自确认形变渲染、像素可辨，且不写当前方案。
+#[test]
+fn cold_open_two_variants_restore_face_and_waist_and_compare_each() {
+    use lumicraft_core::RenderTarget;
+    use lumicraft_service::VariantRequest;
+    let root = dir("warp-cold-ab");
+    let (service, file) = setup(&root);
+
+    // 人像 → 形变候选 → 方案 A：五官 eyeSize=40。
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_warp_candidates().unwrap();
+    let mut face = [0.0f64; 5];
+    face[0] = 40.0;
+    let a_confirm = service.confirm_warp(true, face, Vec::new()).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let a = service.variant_info().unwrap();
+
+    // 另存 B，切到 B 后改成腰身 waistWidth=40（同一确认几何，不同编辑值）。
+    let group = service.workspace_snapshot().unwrap();
+    let b = service
+        .variant_save_as(VariantRequest {
+            workspace_id: group.id.clone(),
+            photo_id: group.current.unwrap(),
+            activation_id: service.activation_id(),
+            variant_id: Some(a.variant_id.clone()),
+            name: Some("腰身方案".to_string()),
+            abandon: false,
+            target_variant_id: None,
+        })
+        .unwrap()
+        .variant;
+    let mut waist = [0.0f64; 5];
+    waist[4] = 40.0;
+    let mut slot = service.document().unwrap().warp.unwrap();
+    slot.controls = waist;
+    service.apply_warp_slot(slot).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    assert_eq!(service.document().unwrap().warp.unwrap().controls[4], 40.0);
+
+    // 隔离库冷开：当前方案仍指向 B，A 为非当前方案。
+    service.close_archive().unwrap();
+    drop(service);
+    let cold = EditorService::new();
+    cold.attach_archive(&root.join("workspace")).unwrap();
+    cold.open_group(std::slice::from_ref(&file)).unwrap();
+    let restored = cold.document().unwrap().warp.unwrap();
+    assert_eq!(restored.controls[4], 40.0, "B waist value restored cold");
+    assert_eq!(
+        restored.object_id, a_confirm.object_id,
+        "same confirmed geometry"
+    );
+
+    // compare 两侧各自用其形变渲染、像素可辨，且不改当前方案。
+    let opened = cold.compare_open(&a.variant_id, &b.variant_id).unwrap();
+    let window = RenderTarget::Region(lumicraft_core::PixelRegion {
+        x: 0,
+        y: 0,
+        width: 96,
+        height: 64,
+    });
+    let left = cold.compare_frame(opened.session_id, 0, 1, window).unwrap();
+    let right = cold.compare_frame(opened.session_id, 1, 1, window).unwrap();
+    let (ma, pa) = lumicraft_service::frame::decode_compare(&left).unwrap();
+    let (mb, pb) = lumicraft_service::frame::decode_compare(&right).unwrap();
+    assert_ne!(ma.plan_id, mb.plan_id, "two sides carry distinct plans");
+    assert_ne!(pa, pb, "face-side and waist-side render differently");
+    assert_eq!(
+        cold.document().unwrap().warp.unwrap().controls[4],
+        40.0,
+        "comparison never writes current B"
+    );
+}
+
+/// C16-03 · 新接纳时自动依赖缺失 fail closed（无帧），不回退活态/中性；恢复后可出帧。
+/// 自动停用但手动非零时不读自动对象，仍可出帧（对照）。
+#[test]
+fn missing_auto_object_fails_new_admission_but_manual_only_still_renders() {
+    use lumicraft_core::{LiquifyStroke, Point, RenderTarget, WarpSlot};
+    use lumicraft_service::preview::{PreviewDecision, ViewportSignature};
+    let root = dir("warp-admission-missing");
+    let (service, _source) = setup(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_warp_candidates().unwrap();
+    let mut controls = [0.0f64; 5];
+    controls[4] = 40.0;
+    service.confirm_warp(true, controls, Vec::new()).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+
+    let vp = ViewportSignature {
+        width: 96,
+        height: 64,
+        pan_x: 0,
+        pan_y: 0,
+        dpr_milli: 1000,
+    };
+    let archive = service.archive().unwrap();
+    let conn = rusqlite::Connection::open(archive.db_path()).unwrap();
+    // 缺件：删自动对象后新接纳必须 fail closed。
+    conn.execute_batch(
+        "CREATE TABLE c16_adm_saved AS SELECT * FROM warp_object; DELETE FROM warp_object;",
+    )
+    .unwrap();
+    let admitted = service.request_preview(1, vp, RenderTarget::Full);
+    assert!(
+        admitted.is_err() || matches!(admitted, Ok(PreviewDecision::Queue(_))),
+        "missing auto object must not admit a renderable frame"
+    );
+    if let Ok(PreviewDecision::Start(task)) = admitted {
+        let outcome = service.execute_preview(&task);
+        assert!(outcome.is_err(), "missing auto object cannot execute");
+        let _ = service.complete_preview(task.token, outcome);
+    }
+    // 恢复原对象：新接纳正常出帧。
+    conn.execute_batch("INSERT INTO warp_object SELECT * FROM c16_adm_saved;")
+        .unwrap();
+    let PreviewDecision::Start(task) = service.request_preview(2, vp, RenderTarget::Full).unwrap()
+    else {
+        panic!("restored object should admit start");
+    };
+    let frame = service
+        .execute_preview(&task)
+        .expect("restored object renders");
+    let _ = service.complete_preview(task.token, Ok(frame));
+
+    // 对照：自动停用 + 手动非零时，即使档库无任何自动对象也应正常出帧。
+    let manual = WarpSlot::manual(vec![LiquifyStroke {
+        radius: 12.0,
+        strength: 0.2,
+        points: vec![Point::new(30.0, 28.0), Point::new(42.0, 28.0)],
+    }]);
+    service.apply_warp_slot(manual).unwrap();
+    conn.execute_batch("DELETE FROM warp_object;").unwrap();
+    let PreviewDecision::Start(task) = service.request_preview(3, vp, RenderTarget::Full).unwrap()
+    else {
+        panic!("manual-only must admit start without auto object");
+    };
+    let frame = service
+        .execute_preview(&task)
+        .expect("manual-only renders without auto object");
+    let _ = service.complete_preview(task.token, Ok(frame));
+
+    drop(conn);
+    drop(archive);
+}
