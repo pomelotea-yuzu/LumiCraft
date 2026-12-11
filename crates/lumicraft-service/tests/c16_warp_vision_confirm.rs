@@ -103,7 +103,7 @@ fn real_vision_candidate_confirms_and_travels_with_preview() {
     slot.controls[4] = 60.0; // 腰身宽正向
     slot.strokes.push(lumicraft_core::LiquifyStroke {
         radius: 24.0,
-        strength: 0.5,
+        strength: 0.1,
         points: vec![
             lumicraft_core::Point { x: 300.0, y: 400.0 },
             lumicraft_core::Point { x: 330.0, y: 440.0 },

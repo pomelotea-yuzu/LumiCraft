@@ -1,7 +1,7 @@
 // C16 · 形变命令：候选只在内存指代，确认与后续编辑都走服务事务。
 use super::*;
 
-use lumicraft_core::{LiquifyStroke, WARP_FEATURE_COUNT, WarpSlot};
+use lumicraft_core::{WARP_FEATURE_COUNT, WarpSlot};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -10,10 +10,9 @@ pub struct WarpConfirmReq {
     pub enabled: bool,
     #[serde(default)]
     pub controls: Vec<f64>,
-    #[serde(default)]
-    pub strokes: Vec<LiquifyStroke>,
-    #[serde(default)]
-    pub activation: Option<u64>,
+    pub activation: u64,
+    pub revision: u64,
+    pub handle: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,12 +45,16 @@ pub fn prod_warp_confirm(
     req: WarpConfirmReq,
 ) -> Result<serde_json::Value, String> {
     state
-        .guard_activation(req.activation)
+        .guard_activation(Some(req.activation))
         .map_err(|e| state.fail(e))?;
     let controls = normalize_controls(req.controls);
     let confirmed = state
         .service
-        .confirm_warp(req.enabled, controls, req.strokes)
+        .confirm_warp_checked(
+            req.enabled,
+            controls,
+            Some((req.activation, req.revision, &req.handle)),
+        )
         .map_err(|e| state.fail(e))?;
     Ok(json!({
         "objectId": confirmed.object_id,
@@ -86,6 +89,18 @@ pub fn prod_warp_disable(
         .map_err(|e| state.fail(e))?;
     let outcome = state.service.disable_warp().map_err(|e| state.fail(e))?;
     Ok(warp_edit_json(&state, &outcome))
+}
+
+#[tauri::command]
+pub fn prod_warp_parts(
+    state: State<'_, ProdState>,
+    activation: u64,
+    revision: u64,
+) -> serde_json::Value {
+    match state.service.confirmed_warp_parts(activation, revision) {
+        Ok(parts) => json!({ "parts": parts }),
+        Err(error) => json!({ "parts": [], "reason": error.stable_code() }),
+    }
 }
 
 #[tauri::command]

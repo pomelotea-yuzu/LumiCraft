@@ -671,3 +671,77 @@ fn compared_warped_a_and_neutral_b_render_their_own_bindings() {
         "comparison never writes current B"
     );
 }
+
+#[test]
+fn partial_vision_groups_and_exact_confirmation_leave_no_half_writes() {
+    use lumicraft_service::warp_analysis::P_JAW;
+    for face_only in [true, false] {
+        let root = dir("partial-geometry");
+        let (service, file) = setup(&root);
+        let mut obs = synthetic_front_observations();
+        obs.retain(|o| (o.part <= P_JAW) == face_only);
+        service.set_warp_provider_for_test(Arc::new(TestWarpProvider::new("partial-c16", obs)));
+        service.request_person_candidates().unwrap();
+        service.confirm_person("person-1", 0.0).unwrap();
+        let detection = service.request_warp_candidates().unwrap();
+        let granted = &detection.candidates[0];
+        let want = if face_only {
+            vec!["eyeSize", "noseWidth", "mouthWidth", "jawWidth"]
+        } else {
+            vec!["waistWidth"]
+        };
+        assert_eq!(
+            granted
+                .anchors
+                .iter()
+                .map(|a| a.feature.as_str())
+                .collect::<Vec<_>>(),
+            want
+        );
+        let activation = service.activation_id();
+        let revision = service.revision().unwrap();
+        let seal = Some((activation, revision, granted.handle.as_str()));
+        assert!(
+            service
+                .confirm_warp_checked(true, [0.0; 5], Some((activation, revision, "wrong")))
+                .is_err()
+        );
+        let token = service.begin_gesture_intent(1).unwrap();
+        assert!(service.confirm_warp_checked(true, [0.0; 5], seal).is_err());
+        let _ = service.draft_cancel_intent(1).unwrap();
+        assert!(service.draft_commit_intent(token, 1).is_ok());
+        let archive = service.archive().unwrap();
+        let conn = rusqlite::Connection::open(archive.db_path()).unwrap();
+        conn.execute_batch("CREATE TRIGGER warp_write_fail BEFORE INSERT ON warp_object BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert!(service.confirm_warp_checked(true, [0.0; 5], seal).is_err());
+        let entries: u32 = conn
+            .query_row("SELECT count(*) FROM warp_object", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((service.revision(), entries), (Some(revision), 0));
+        assert!(service.document().unwrap().warp.is_none());
+        conn.execute_batch("DROP TRIGGER warp_write_fail;").unwrap();
+        let confirmed = service.confirm_warp_checked(true, [0.0; 5], seal).unwrap();
+        let mut impossible = confirmed.document.warp.unwrap();
+        impossible.controls[if face_only { 4 } else { 1 }] = 20.0;
+        assert!(service.apply_warp_slot(impossible).is_err());
+        assert_eq!(service.revision(), Some(revision + 1));
+        assert_eq!(
+            service
+                .confirmed_warp_parts(activation, revision + 1)
+                .unwrap(),
+            want
+        );
+        drop(conn);
+        drop(archive);
+        service.close_archive().unwrap();
+        drop(service);
+        let cold = EditorService::new();
+        cold.attach_archive(&root.join("workspace")).unwrap();
+        cold.open_group(&[file]).unwrap();
+        assert_eq!(
+            cold.confirmed_warp_parts(cold.activation_id(), revision + 1)
+                .unwrap(),
+            want
+        );
+    }
+}

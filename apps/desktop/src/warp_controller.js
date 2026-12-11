@@ -44,6 +44,37 @@ export function createWarpController({
   let busy = false;
   const pending = new Map();
   let candidateActivation;
+  let mode = null;
+  let partsKey = null;
+  let available = new Set();
+
+  const partLabels = ["眼睛", "鼻子", "嘴", "下颌", "腰身"];
+
+  function partNote(parts) {
+    const missing = FEATURES.flatMap((name, i) => parts.has(name) ? [] : [partLabels[i]]);
+    return missing.length ? `缺少可信几何：${missing.join("、")}；仅可用部位能调整。` : "五官与腰身均有可用几何。";
+  }
+
+  function reloadParts(ctx) {
+    const { activationId, revision } = ctx;
+    if (mode !== "warp" || !slot?.enabled || !slot.object_id) return;
+    const key = JSON.stringify([activationId, revision, slot.object_id]);
+    if (partsKey === key) return;
+    partsKey = key;
+    available = new Set();
+    void invoke("prod_warp_parts", { activation: activationId, revision }).then((out) => {
+      if (partsKey !== key || context().activationId !== activationId || context().revision !== revision) return;
+      available = new Set(out.parts ?? []);
+      if (!busy && !candidate && el.status) {
+        el.status.textContent = out.reason
+          ? `确认的几何不可用（${out.reason}）。可停用自动形变，或重新识别。`
+          : partNote(available);
+      }
+      syncControls();
+    }).catch(() => {
+      if (partsKey === key && el.status) el.status.textContent = "无法核对已确认几何。可停用自动形变，或重新识别。";
+    });
+  }
 
   function context() {
     return readContext();
@@ -60,7 +91,10 @@ export function createWarpController({
   function syncControls() {
     const values = slot?.controls ?? [0, 0, 0, 0, 0];
     FEATURES.forEach((name, i) => {
-      if (el.sliders[i] && !pending.has(i)) el.sliders[i].value = String(values[i] ?? 0);
+      if (el.sliders[i]) {
+        el.sliders[i].disabled = !slot?.enabled || !available.has(name) || busy;
+        if (!pending.has(i)) el.sliders[i].value = String(values[i] ?? 0);
+      }
       if (el.outs[i]) el.outs[i].textContent = Number(values[i] ?? 0).toFixed(0);
     });
     renderStrokes();
@@ -137,7 +171,7 @@ export function createWarpController({
       }
       if (el.status) {
         el.status.textContent = candidate
-          ? "候选只作参考；点「确认形变」后写入当前方案。"
+          ? `候选未生效。${partNote(new Set(candidate.anchors.map((anchor) => anchor.feature)))}确认后写入当前方案。`
           : detection.reason || "未检出可靠的五官/腰身几何，基础编辑不受影响。";
       }
       clearError?.();
@@ -155,19 +189,23 @@ export function createWarpController({
     if (busy || !candidate || candidateActivation !== context().activationId) return;
     busy = true;
     const activation = context().activationId;
+    const accepted = new Set(candidate.anchors.map((anchor) => anchor.feature));
     try {
       const out = await invoke("prod_warp_confirm", {
         req: {
           enabled: true,
           controls: [0, 0, 0, 0, 0],
-          strokes: slot?.strokes ?? [],
           activation,
+          revision: context().revision,
+          handle: candidate.handle,
         },
       });
       if (applyRevision?.(out, activation) === false) return;
       slot = clone(out.document.warp);
       candidate = null;
       pending.clear();
+      available = accepted;
+      if (el.status) el.status.textContent = partNote(available);
       status?.("形变已确认，可继续调整滑杆或叠加手推");
       clearError?.();
       refreshStatus?.();
@@ -212,10 +250,10 @@ export function createWarpController({
       if (el.outs[i]) el.outs[i].textContent = value.toFixed(0);
     });
     slider.addEventListener("change", () => {
-      if (!slot) return;
+      if (!slot?.enabled || !available.has(name)) return;
       const next = clone(slot);
       next.controls = controls();
-      void commitSlot(next, `${name} 已更新`);
+      void commitSlot(next, `${partLabels[i]}已更新`);
     });
   });
 
@@ -229,7 +267,8 @@ export function createWarpController({
     void commitSlot(next, "手推笔迹已清空");
   });
 
-  function setMode(mode) {
+  function setMode(nextMode) {
+    mode = nextMode;
     if (el.controls) el.controls.hidden = !mode;
     if (el.automatic) el.automatic.hidden = mode !== "warp";
     if (el.manual) el.manual.hidden = mode !== "liquify";
@@ -240,9 +279,12 @@ export function createWarpController({
     const ctx = context();
     if (candidateActivation !== ctx.activationId) {
       candidate = null;
+      candidateActivation = ctx.activationId;
+      pending.clear();
       el.candidates?.replaceChildren();
     }
     slot = clone(ctx.doc?.warp ?? null);
+    reloadParts(ctx);
     syncControls();
   }
 

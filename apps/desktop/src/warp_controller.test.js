@@ -120,3 +120,29 @@ test("停用具名命令按服务回读，保留自动资料", async () => {
   assert.equal(ctrl.slot().enabled, false);
   assert.equal(ctrl.slot().object_id, "warp-obj-1");
 });
+
+test("冷开只启用确切对象支持的控制，迟到部位回执不串激活", async () => {
+  const ui = mockUi();
+  let resolveOld;
+  let ctx = { activationId: 12, revision: 4, doc: { warp: baseSlot() } };
+  const ctrl = createWarpController({
+    document: ui,
+    invoke: (name, req) => {
+      assert.equal(name, "prod_warp_parts");
+      if (req.activation === 12) return new Promise((resolve) => { resolveOld = resolve; });
+      assert.equal(req.revision, 8);
+      return Promise.resolve({ parts: ["noseWidth"] });
+    },
+    readContext: () => ctx,
+  });
+  ctrl.setMode("warp");
+  assert.equal(ui.getElementById("warp-waistWidth").disabled,true);
+  ctx = { activationId: 13, revision: 8, doc: { warp: baseSlot() } };
+  ctrl.setMode("warp");
+  await new Promise((resolve) => setImmediate(resolve));
+  resolveOld({ parts: ["waistWidth"] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ui.getElementById("warp-noseWidth").disabled,false);
+  assert.equal(ui.getElementById("warp-waistWidth").disabled,true);
+  assert.match(ui.getElementById("warp-status").textContent,/腰身/);
+});

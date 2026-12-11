@@ -6,7 +6,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use lumicraft_core::{WARP_FEATURE_COUNT, WarpAnchor, WarpFeature, WarpObject, geometry::Point};
+use lumicraft_core::{WarpAnchor, WarpFeature, WarpObject, geometry::Point};
 
 use crate::error::ServiceError;
 use crate::person::ProxyImage;
@@ -118,6 +118,15 @@ impl WarpProvider for VisionWarpProvider {
         #[cfg(target_os = "macos")]
         {
             const CAP: u32 = 16;
+            let expected = u64::from(proxy.width)
+                .checked_mul(u64::from(proxy.height))
+                .and_then(|n| n.checked_mul(4));
+            if proxy.width == 0
+                || proxy.height == 0
+                || expected != u64::try_from(proxy.rgba.len()).ok()
+            {
+                return Err(ServiceError::Fault("warp.proxy_shape"));
+            }
             let mut points = [NativePoint {
                 x: 0.0,
                 y: 0.0,
@@ -143,12 +152,17 @@ impl WarpProvider for VisionWarpProvider {
             match code {
                 0 => {}
                 1 => return Err(ServiceError::Fault("warp.provider_unavailable")),
-                2 => return Err(ServiceError::Fault("warp.no_face")),
+                2 => return Err(ServiceError::Fault("warp.no_person")),
                 4 => return Err(ServiceError::Fault("warp.insufficient")),
                 5 => return Err(ServiceError::Fault("warp.multiple_people")),
                 _ => return Err(ServiceError::Fault("warp.observe_failed")),
             }
-            let observed = points[..count as usize]
+            if faces > 1 || bodies > 1 {
+                return Err(ServiceError::Fault("warp.multiple_people"));
+            }
+            let observed = points
+                .get(..count as usize)
+                .ok_or(ServiceError::Fault("warp.observation_capacity"))?
                 .iter()
                 .map(|p| WarpObservation {
                     part: p.part,
@@ -157,8 +171,6 @@ impl WarpProvider for VisionWarpProvider {
                     confidence: f64::from(p.confidence),
                 })
                 .collect::<Vec<_>>();
-            derive_anchors(&observed, (proxy.width, proxy.height))
-                .map_err(|c| ServiceError::Fault(c.0))?;
             Ok(observed)
         }
         #[cfg(not(target_os = "macos"))]
@@ -177,145 +189,105 @@ const HIP_CONFIDENCE_GATE: f64 = 0.2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeriveFailure(pub &'static str);
 
-/// 从归一化观测派生五个规范锚点（纯函数，可合成观测测试）。
-///
-/// 坐标翻成 S 的左上原点（`y = (1 - yn) * h`）。面部四锚以眼距为尺度设半径；
-/// 腰身锚以肩髋中点为中心、肩轴为横轴、腰宽为尺度，髋置信不足直接拒绝。
+/// 从归一化观测派生可用部位。脸点和躯干分别验，不用另一组失败来否定当前组。
+/// 输入歧义/截断和坏值整体拒绝，不能按置信度挑一个。
 ///
 /// # Errors
-/// 观测缺项、置信不足或锚点形状不合法。
-#[allow(
-    clippy::too_many_lines,
-    reason = "五锚派生按面部四锚+腰身锚顺序展开，拆开反而丢失尺度共享"
-)]
+/// 没有可信部位、观察损坏或锚点形状不合法。
 pub fn derive_anchors(
     observations: &[WarpObservation],
     source: (u32, u32),
 ) -> Result<WarpObject, DeriveFailure> {
-    let (w, h) = (f64::from(source.0), f64::from(source.1));
-    if w <= 0.0 || h <= 0.0 {
+    if source.0 == 0 || source.1 == 0 {
         return Err(DeriveFailure("warp.bad_source"));
     }
     let mut slots: [Option<WarpObservation>; 9] = Default::default();
+    if observations.len() > slots.len() {
+        return Err(DeriveFailure("warp.observation_capacity"));
+    }
     for obs in observations {
-        if obs.part < 9 && obs.x.is_finite() && obs.y.is_finite() {
-            let slot = &mut slots[obs.part as usize];
-            if slot.is_none_or(|old| obs.confidence > old.confidence) {
-                *slot = Some(*obs);
+        if !(0.0..=1.0).contains(&obs.x)
+            || !(0.0..=1.0).contains(&obs.y)
+            || !(0.0..=1.0).contains(&obs.confidence)
+        {
+            return Err(DeriveFailure("warp.invalid_observation"));
+        }
+        let slot = slots
+            .get_mut(obs.part as usize)
+            .ok_or(DeriveFailure("warp.invalid_observation"))?;
+        if slot.replace(*obs).is_some() {
+            return Err(DeriveFailure("warp.ambiguous_observation"));
+        }
+    }
+    let usable = |part: u32, gate| {
+        slots[part as usize]
+            .filter(|obs| obs.confidence >= gate)
+            .map(|o| Point::new(o.x * f64::from(source.0), (1.0 - o.y) * f64::from(source.1)))
+    };
+    let face = |part| usable(part, FACE_CONFIDENCE_GATE);
+    let mut object = WarpObject::neutral();
+    if let (Some(left), Some(right)) = (face(P_LEFT_EYE), face(P_RIGHT_EYE)) {
+        let axis = unit_axis(left, right);
+        let eye_span = (left.x - right.x).hypot(left.y - right.y);
+        if let Some(axis) = axis {
+            let eye_center = middle(left, right);
+            for (feature, center, scale) in [
+                (WarpFeature::EyeSize, Some(eye_center), 1.0),
+                (WarpFeature::NoseWidth, face(P_NOSE), 1.0),
+                (WarpFeature::MouthWidth, face(P_LIPS), 1.0),
+                (WarpFeature::JawWidth, face(P_JAW), 1.2),
+            ] {
+                if let Some(center) = center {
+                    object.anchors.push(WarpAnchor {
+                        feature,
+                        center,
+                        axis,
+                        inner: eye_span * 0.9 * scale,
+                        outer: eye_span * 1.8 * scale,
+                    });
+                }
             }
         }
     }
-    let face = |index: usize| -> Result<WarpObservation, DeriveFailure> {
-        let obs = slots[index].ok_or(DeriveFailure("warp.insufficient"))?;
-        if obs.confidence < FACE_CONFIDENCE_GATE {
-            return Err(DeriveFailure("warp.face_confidence"));
+    if let (Some(ls), Some(rs), Some(lh), Some(rh)) = (
+        face(P_LEFT_SHOULDER),
+        face(P_RIGHT_SHOULDER),
+        usable(P_LEFT_HIP, HIP_CONFIDENCE_GATE),
+        usable(P_RIGHT_HIP, HIP_CONFIDENCE_GATE),
+    ) && let Some(axis) = unit_axis(ls, rs)
+    {
+        let shoulder_span = (rs.x - ls.x).hypot(rs.y - ls.y);
+        let hip_span = (rh.x - lh.x).hypot(rh.y - lh.y);
+        let shoulders = middle(ls, rs);
+        let hips = middle(lh, rh);
+        if hip_span >= 1.0 && hips.y > shoulders.y {
+            object.anchors.push(WarpAnchor {
+                feature: WarpFeature::WaistWidth,
+                center: middle(shoulders, hips),
+                axis,
+                inner: hip_span * 0.5,
+                outer: hip_span.max(shoulder_span) * 0.9,
+            });
         }
-        Ok(obs)
-    };
-    let left_eye = face(P_LEFT_EYE as usize)?;
-    let right_eye = face(P_RIGHT_EYE as usize)?;
-    let nose = face(P_NOSE as usize)?;
-    let lips = face(P_LIPS as usize)?;
-    let jaw = face(P_JAW as usize)?;
-
-    // 翻到 S 像素坐标（左上原点、连续中心 i+0.5）。
-    let px = |o: &WarpObservation| Point::new(o.x * w, (1.0 - o.y) * h);
-    let eye_l = px(&left_eye);
-    let eye_r = px(&right_eye);
-    let eye_span = (eye_r.x - eye_l.x).abs().max(1.0);
-    let face_axis = if eye_r.x >= eye_l.x {
-        [1.0, 0.0]
-    } else {
-        [-1.0, 0.0]
-    };
-    let face_inner = eye_span * 0.9;
-    let face_outer = eye_span * 1.8;
-    let eye_center = Point::new(
-        f64::midpoint(eye_l.x, eye_r.x),
-        f64::midpoint(eye_l.y, eye_r.y),
-    );
-    let nose_center = px(&nose);
-    let lips_center = px(&lips);
-    let jaw_center = px(&jaw);
-
-    let mut object = WarpObject::neutral();
-    let anchor = |feature, center, inner, outer| WarpAnchor {
-        feature,
-        center,
-        axis: face_axis,
-        inner,
-        outer,
-    };
-    object.anchors.push(anchor(
-        WarpFeature::EyeSize,
-        eye_center,
-        face_inner,
-        face_outer,
-    ));
-    object.anchors.push(anchor(
-        WarpFeature::NoseWidth,
-        nose_center,
-        face_inner,
-        face_outer,
-    ));
-    object.anchors.push(anchor(
-        WarpFeature::MouthWidth,
-        lips_center,
-        face_inner,
-        face_outer,
-    ));
-    object.anchors.push(anchor(
-        WarpFeature::JawWidth,
-        jaw_center,
-        face_inner * 1.2,
-        face_outer * 1.2,
-    ));
-
-    // 腰身：需要两侧肩与髋，髋置信门单独把关。
-    let joint = |index: usize, gate: f64| -> Result<WarpObservation, DeriveFailure> {
-        let obs = slots[index].ok_or(DeriveFailure("warp.no_body"))?;
-        if obs.confidence < gate {
-            return Err(DeriveFailure("warp.hip_confidence"));
-        }
-        Ok(obs)
-    };
-    let ls = joint(P_LEFT_SHOULDER as usize, FACE_CONFIDENCE_GATE)?;
-    let rs = joint(P_RIGHT_SHOULDER as usize, FACE_CONFIDENCE_GATE)?;
-    let lh = joint(P_LEFT_HIP as usize, HIP_CONFIDENCE_GATE)?;
-    let rh = joint(P_RIGHT_HIP as usize, HIP_CONFIDENCE_GATE)?;
-    let shoulder_l = px(&ls);
-    let shoulder_r = px(&rs);
-    let hip_l = px(&lh);
-    let hip_r = px(&rh);
-    let shoulder_span = (shoulder_r.x - shoulder_l.x).abs().max(1.0);
-    let waist_span = (hip_r.x - hip_l.x).abs().max(1.0);
-    let waist_center = Point::new(
-        f64::midpoint(hip_l.x, hip_r.x),
-        f64::midpoint(
-            f64::midpoint(shoulder_l.y, shoulder_r.y),
-            f64::midpoint(hip_l.y, hip_r.y),
-        ),
-    );
-    let waist_axis = if shoulder_r.x >= shoulder_l.x {
-        [1.0, 0.0]
-    } else {
-        [-1.0, 0.0]
-    };
-    object.anchors.push(WarpAnchor {
-        feature: WarpFeature::WaistWidth,
-        center: waist_center,
-        axis: waist_axis,
-        inner: waist_span * 0.5,
-        outer: waist_span.max(shoulder_span) * 0.9,
-    });
-
-    if object.anchors.len() != WARP_FEATURE_COUNT {
-        return Err(DeriveFailure("warp.feature_count"));
+    }
+    if object.anchors.is_empty() {
+        return Err(DeriveFailure("warp.no_credible_parts"));
     }
     object
         .compile()
         .map_err(|_| DeriveFailure("warp.invalid_object"))?;
     Ok(object)
+}
+
+fn middle(a: Point, b: Point) -> Point {
+    Point::new(f64::midpoint(a.x, b.x), f64::midpoint(a.y, b.y))
+}
+
+fn unit_axis(from: Point, to: Point) -> Option<[f64; 2]> {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let length = dx.hypot(dy);
+    (length >= 1.0).then_some([dx / length, dy / length])
 }
 
 /// 测试供应者：直接交出预置观测，供无平台测试跑通候选→确认链路。
@@ -394,7 +366,7 @@ mod tests {
     #[test]
     fn synthetic_observations_derive_five_valid_anchors() {
         let object = derive_anchors(&synthetic_front_observations(), (1000, 1000)).unwrap();
-        assert_eq!(object.anchors.len(), WARP_FEATURE_COUNT);
+        assert_eq!(object.anchors.len(), lumicraft_core::WARP_FEATURE_COUNT);
         assert!(
             !object.is_effective(),
             "derived geometry holds neutral controls"
@@ -411,35 +383,51 @@ mod tests {
     }
 
     #[test]
-    fn low_confidence_hips_are_rejected() {
-        let mut obs = synthetic_front_observations();
-        obs[P_LEFT_HIP as usize].confidence = 0.05;
-        assert!(derive_anchors(&obs, (1000, 1000)).is_err());
-    }
-
-    #[test]
-    fn missing_face_point_is_rejected() {
-        let obs: Vec<_> = synthetic_front_observations()
-            .into_iter()
-            .filter(|o| o.part != P_NOSE)
-            .collect();
-        assert!(derive_anchors(&obs, (1000, 1000)).is_err());
-    }
-
-    #[test]
-    fn multiple_observations_per_part_keep_highest_confidence() {
-        let mut obs = synthetic_front_observations();
-        obs.push(WarpObservation {
-            part: P_NOSE,
-            x: 0.9,
-            y: 0.9,
-            confidence: 0.1,
-        });
-        let object = derive_anchors(&obs, (1000, 1000)).unwrap();
-        let nose = &object.anchors[WarpFeature::NoseWidth.index()];
+    fn partial_groups_do_not_block_each_other() {
+        let mut face = synthetic_front_observations();
+        face[P_LEFT_HIP as usize].confidence = 0.05;
+        let object = derive_anchors(&face, (1000, 1000)).unwrap();
+        assert_eq!(object.anchors.len(), 4);
         assert!(
-            (nose.center.x - 500.0).abs() < 1e-6,
-            "low-confidence duplicate must not win"
+            object
+                .anchors
+                .iter()
+                .all(|a| a.feature != WarpFeature::WaistWidth)
+        );
+        face.retain(|o| o.part > P_JAW);
+        assert_eq!(
+            derive_anchors(&face, (1000, 1000)).unwrap_err(),
+            DeriveFailure("warp.no_credible_parts")
+        );
+        face.iter_mut()
+            .find(|o| o.part == P_LEFT_HIP)
+            .unwrap()
+            .confidence = 0.6;
+        let waist = derive_anchors(&face, (1000, 1000)).unwrap();
+        assert_eq!(waist.anchors.len(), 1);
+        assert_eq!(waist.anchors[0].feature, WarpFeature::WaistWidth);
+    }
+
+    #[test]
+    fn ambiguous_malformed_and_truncated_observation_sets_do_not_make_candidates() {
+        let mut obs = synthetic_front_observations();
+        obs[2].x = 1.000_01;
+        assert_eq!(
+            derive_anchors(&obs, (1000, 1000)).unwrap_err(),
+            DeriveFailure("warp.invalid_observation")
+        );
+        let mut obs = synthetic_front_observations();
+        let duplicate = obs[2];
+        obs.pop();
+        obs.push(duplicate);
+        assert_eq!(
+            derive_anchors(&obs, (1000, 1000)).unwrap_err(),
+            DeriveFailure("warp.ambiguous_observation")
+        );
+        obs.push(duplicate);
+        assert_eq!(
+            derive_anchors(&obs, (1000, 1000)).unwrap_err(),
+            DeriveFailure("warp.observation_capacity")
         );
     }
 }

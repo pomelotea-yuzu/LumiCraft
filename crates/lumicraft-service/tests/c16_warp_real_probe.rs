@@ -90,7 +90,7 @@ fn multiple_people_sample_reason_probe() {
             let code = format!("{error:?}");
             assert!(
                 code.contains("multiple")
-                    || code.contains("no_face")
+                    || code.contains("no_person")
                     || code.contains("insufficient"),
                 "多人/无脸输入必须明确拒绝，不得静默挑唯一人: {code}"
             );

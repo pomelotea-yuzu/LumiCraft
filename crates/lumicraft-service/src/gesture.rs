@@ -344,6 +344,12 @@ impl EditLedger {
         self.frozen_by & reason.bit() != 0
     }
 
+    /// 手势登记也占有编辑权，即使第一批补丁还未抵达。
+    #[must_use]
+    pub(crate) const fn gesture_owned(&self) -> bool {
+        self.pending.is_some() || self.gesture.is_some()
+    }
+
     /// 当前是否有草稿（供 UI 显示与"导出只读确认状态"判定）。
     #[must_use]
     pub fn has_draft(&self) -> bool {

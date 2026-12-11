@@ -380,8 +380,7 @@ pub(crate) fn person_request_key(
     clippy::cast_precision_loss,
     reason = "代理尺寸与源窗口都已按边界钳制，整数换算在范围内"
 )]
-pub(crate) fn downscale(source: &lumicraft_io::Srgb8) -> ProxyImage {
-    let (sw, sh) = (source.width, source.height);
+pub(crate) fn proxy_extent((sw, sh): (u32, u32)) -> (u32, u32) {
     let long = sw.max(sh).max(1);
     let scale = if long <= MAX_PROXY_EDGE {
         1.0f64
@@ -390,6 +389,18 @@ pub(crate) fn downscale(source: &lumicraft_io::Srgb8) -> ProxyImage {
     };
     let width = ((f64::from(sw) * scale).round() as u32).clamp(1, MAX_PROXY_EDGE);
     let height = ((f64::from(sh) * scale).round() as u32).clamp(1, MAX_PROXY_EDGE);
+    (width, height)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "代理尺寸与源窗口都已按边界钳制，整数换算在范围内"
+)]
+pub(crate) fn downscale(source: &lumicraft_io::Srgb8) -> ProxyImage {
+    let (sw, sh) = (source.width, source.height);
+    let (width, height) = proxy_extent((sw, sh));
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
     for y in 0..height {
         let y0 = ((u64::from(y) * u64::from(sh)) / u64::from(height)) as u32;

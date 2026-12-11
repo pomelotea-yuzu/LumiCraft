@@ -869,23 +869,30 @@ async function detectPerson() {
 
 async function applyPerson() {
   if (!state.person.handle) return;
+  const activation = state.activationId;
   personApplyEl.disabled = true;
   try {
     const confirmed = await invoke("prod_person_confirm", {
       req: {
         handle: state.person.handle,
         exposureEv: 1,
-        activation: state.activationId,
+        activation,
       },
     });
+    if (activation !== state.activationId || confirmed.revision < state.revision) return;
+    state.revision = confirmed.revision;
+    state.paintedEdit = null;
+    saveStatus.invalidate("confirmation");
     await refreshVariantIdentity();
     const doc = await invoke("prod_document");
+    if (activation !== state.activationId || confirmed.revision !== state.revision) return;
     state.doc = doc;
     state.draft = null;
     state.selectedRegionId = confirmed?.region_id ?? null;
     syncControlsFrom(doc);
     status(`已确认人物区（修订 ${confirmed?.revision ?? "?"}）`);
-    requestPreview();
+    await refreshStatus();
+    await requestPreviewFinal();
     drawOverlay();
   } catch (error) {
     state.person.status = error?.message || String(error);

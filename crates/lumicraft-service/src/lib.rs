@@ -668,6 +668,7 @@ impl EditorService {
     /// 每个真实账本写点在同一把锁内调用。键或激活真变了才推进分析代次并清可见结果，
     /// 不等 `publish_committed`，因此镜像尚未发布的那段窗口也不会安装旧回执。
     pub(crate) fn analysis_invalidate_locked(&self, state: &mut ServiceState) {
+        self.drop_stale_warp_candidate(state);
         let activation = state.activation_id;
         match Self::analysis_key_locked(self, state) {
             Some(key) => state.analysis.invalidate(Some(&key), activation),

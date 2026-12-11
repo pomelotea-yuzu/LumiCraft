@@ -435,7 +435,12 @@ fn distance_to_segment(point_x: f32, point_y: f32, from: GradientEnd, to: Gradie
 /// 按顺序合成笔画：加画取最大覆盖，擦除按 `old × (1−w)` 削减。
 #[must_use]
 pub fn compose_strokes(strokes: &[BrushStroke], x: f32, y: f32) -> f32 {
-    let mut coverage = 0.0f32;
+    compose_strokes_from(0.0, strokes, x, y)
+}
+
+/// 把现有人物权重按同一笔序修边，不依赖该区局部参数的强度。
+#[must_use]
+pub fn compose_strokes_from(mut coverage: f32, strokes: &[BrushStroke], x: f32, y: f32) -> f32 {
     for stroke in strokes {
         let w = brush_weight(stroke, x, y);
         if w <= 0.0 {

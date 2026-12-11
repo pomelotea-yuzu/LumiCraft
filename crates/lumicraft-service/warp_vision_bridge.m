@@ -40,7 +40,7 @@ static CGPoint lc_warp_mean(const CGPoint *points, NSUInteger count) {
     return CGPointMake(sum.x / (CGFloat)count, sum.y / (CGFloat)count);
 }
 
-// 返回：0 成功；1 不可用；2 无人脸；3 处理失败；4 观测不足；5 多人。
+// 返回：0 成功；1 不可用；2 无人物观测；3 处理失败；4 观测不足；5 多人。
 int32_t lc_vision_warp_observe(const uint8_t *rgba, uint32_t width, uint32_t height,
                                uint32_t capacity, lc_warp_point *out, uint32_t *out_count,
                                uint32_t *face_count, uint32_t *body_count,
@@ -76,57 +76,58 @@ int32_t lc_vision_warp_observe(const uint8_t *rgba, uint32_t width, uint32_t hei
             VNDetectFaceLandmarksRequest *face_req = [[face_class alloc] init];
             face_req.revision = 3;
             VNDetectHumanBodyPoseRequest *body_req = [[body_class alloc] init];
+            body_req.revision = 1;
             if (![handler performRequests:@[ face_req, body_req ] error:&error]) return 3;
 
             NSArray<VNFaceObservation *> *faces = face_req.results;
             NSArray<VNHumanBodyPoseObservation *> *bodies = body_req.results;
             if (face_count != NULL) *face_count = (uint32_t)faces.count;
             if (body_count != NULL) *body_count = (uint32_t)bodies.count;
-            if (faces.count == 0) return 2;
             if (faces.count > 1 || bodies.count > 1) return 5;
+            if (faces.count == 0 && bodies.count == 0) return 2;
 
-            VNFaceObservation *face = faces[0];
+            VNFaceObservation *face = faces.firstObject;
             VNFaceLandmarks2D *lm = face.landmarks;
-            if (lm == NULL) return 4;
-            float face_conf = face.confidence;
+            if (lm != nil) {
+                float face_conf = face.confidence;
 
-            // 归一化到整图：Vision 的 landmark 归一化点在人脸框内。
-            CGRect box = face.boundingBox;
-            CGPoint (^to_image)(CGPoint) = ^CGPoint(CGPoint p) {
-                return CGPointMake(box.origin.x + p.x * box.size.width,
-                                   box.origin.y + p.y * box.size.height);
-            };
+                // 归一化到整图：Vision 的 landmark 归一化点在人脸框内。
+                CGRect box = face.boundingBox;
+                CGPoint (^to_image)(CGPoint) = ^CGPoint(CGPoint p) {
+                    return CGPointMake(box.origin.x + p.x * box.size.width,
+                                       box.origin.y + p.y * box.size.height);
+                };
 
-            if (lm.leftEye.pointCount > 0) {
-                lc_warp_emit(out, capacity, out_count, 0,
-                             to_image(lc_warp_mean(lm.leftEye.normalizedPoints,
-                                                   lm.leftEye.pointCount)), face_conf);
-            }
-            if (lm.rightEye.pointCount > 0) {
-                lc_warp_emit(out, capacity, out_count, 1,
-                             to_image(lc_warp_mean(lm.rightEye.normalizedPoints,
-                                                   lm.rightEye.pointCount)), face_conf);
-            }
-            if (lm.nose.pointCount > 0) {
-                lc_warp_emit(out, capacity, out_count, 2,
-                             to_image(lm.nose.normalizedPoints[lm.nose.pointCount - 1]), face_conf);
-            }
-            if (lm.outerLips.pointCount > 0) {
-                lc_warp_emit(out, capacity, out_count, 3,
-                             to_image(lc_warp_mean(lm.outerLips.normalizedPoints,
-                                                   lm.outerLips.pointCount)), face_conf);
-            }
-            if (lm.faceContour.pointCount > 0) {
-                // 下颌最低点（Vision y 向上，取最小 y）
-                CGPoint jaw = lm.faceContour.normalizedPoints[0];
-                for (NSUInteger i = 1; i < lm.faceContour.pointCount; i++) {
-                    if (lm.faceContour.normalizedPoints[i].y < jaw.y) {
-                        jaw = lm.faceContour.normalizedPoints[i];
-                    }
+                if (lm.leftEye.pointCount > 0) {
+                    lc_warp_emit(out, capacity, out_count, 0,
+                                 to_image(lc_warp_mean(lm.leftEye.normalizedPoints,
+                                                       lm.leftEye.pointCount)), face_conf);
                 }
-                lc_warp_emit(out, capacity, out_count, 4, to_image(jaw), face_conf);
+                if (lm.rightEye.pointCount > 0) {
+                    lc_warp_emit(out, capacity, out_count, 1,
+                                 to_image(lc_warp_mean(lm.rightEye.normalizedPoints,
+                                                       lm.rightEye.pointCount)), face_conf);
+                }
+                if (lm.nose.pointCount > 0) {
+                    lc_warp_emit(out, capacity, out_count, 2,
+                                 to_image(lm.nose.normalizedPoints[lm.nose.pointCount - 1]), face_conf);
+                }
+                if (lm.outerLips.pointCount > 0) {
+                    lc_warp_emit(out, capacity, out_count, 3,
+                                 to_image(lc_warp_mean(lm.outerLips.normalizedPoints,
+                                                       lm.outerLips.pointCount)), face_conf);
+                }
+                if (lm.faceContour.pointCount > 0) {
+                    // 下颌最低点（Vision y 向上，取最小 y）
+                    CGPoint jaw = lm.faceContour.normalizedPoints[0];
+                    for (NSUInteger i = 1; i < lm.faceContour.pointCount; i++) {
+                        if (lm.faceContour.normalizedPoints[i].y < jaw.y) {
+                            jaw = lm.faceContour.normalizedPoints[i];
+                        }
+                    }
+                    lc_warp_emit(out, capacity, out_count, 4, to_image(jaw), face_conf);
+                }
             }
-            if (*out_count < 5) return 4;
 
             if (bodies.count == 1) {
                 VNHumanBodyPoseObservation *body = bodies[0];
@@ -148,7 +149,7 @@ int32_t lc_vision_warp_observe(const uint8_t *rgba, uint32_t width, uint32_t hei
                     lc_warp_emit(out, capacity, out_count, 8, rh.location, rh.confidence);
                 }
             }
-            return 0;
+            return *out_count > 0 ? 0 : 4;
         }
     }
     return 1;

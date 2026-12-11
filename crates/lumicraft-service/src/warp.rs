@@ -53,6 +53,27 @@ pub(crate) fn resolve_warp_attachment(
             ),
         }));
     }
+    let stored = load_auto_geometry(service, snapshot, slot, person)?;
+    let binding = archive::assemble_warp_binding(
+        &stored,
+        slot,
+        snapshot.source.as_hex(),
+        &snapshot.develop_key(),
+    );
+    // 合成后再核一次：编辑值不得把已确认几何带成非法或不可逆场。
+    binding
+        .object()
+        .compile()
+        .map_err(|_| crate::ServiceError::Fault("warp.object"))?;
+    Ok(Some(WarpAttachment { binding }))
+}
+
+fn load_auto_geometry(
+    service: &crate::EditorService,
+    snapshot: &lumicraft_core::ImagingSnapshot,
+    slot: &WarpSlot,
+    person: Option<&crate::person::PersonAttachment>,
+) -> Result<archive::StoredWarpObject, crate::ServiceError> {
     let person = person.ok_or(crate::ServiceError::Fault("warp.person_missing"))?;
     if slot.person_object_id != person.binding.reference().object_id {
         return Err(crate::ServiceError::Fault("warp.person_binding"));
@@ -68,22 +89,63 @@ pub(crate) fn resolve_warp_attachment(
         person_object_id: slot.person_object_id.clone(),
         person_content_id: person.binding.reference().content_id.clone(),
     };
-    let stored = archive.resolve_warp_binding(&slot.object_id, &expected)?;
-    let binding = archive::assemble_warp_binding(
-        &stored,
-        slot,
-        snapshot.source.as_hex(),
-        &snapshot.develop_key(),
-    );
-    // 合成后再核一次：编辑值不得把已确认几何带成非法或不可逆场。
-    binding
-        .object()
-        .compile()
-        .map_err(|_| crate::ServiceError::Fault("warp.object"))?;
-    Ok(Some(WarpAttachment { binding }))
+    archive
+        .resolve_warp_binding(&slot.object_id, &expected)
+        .map_err(Into::into)
 }
 
 impl crate::EditorService {
+    /// 当前确认对象真实可用部位。冷开不调用分析，坏对象单独给原因，不堵文档读取。
+    ///
+    /// # Errors
+    /// 上下文、上游覆盖或形变对象不一致。
+    pub fn confirmed_warp_parts(
+        &self,
+        activation: u64,
+        revision: u64,
+    ) -> Result<Vec<String>, crate::ServiceError> {
+        let (snapshot, slot) = {
+            let state = lock(&self.state)?;
+            let session = state
+                .session
+                .as_ref()
+                .ok_or(crate::ServiceError::NoSession)?;
+            let ledger = state
+                .ledger
+                .as_ref()
+                .ok_or(crate::ServiceError::NoSession)?;
+            if state.activation_id != activation || ledger.revision() != revision {
+                return Err(crate::ServiceError::Stale("warp.parts"));
+            }
+            let doc = ledger.confirmed();
+            (
+                lumicraft_io::snapshot_with_document(&session.source, doc, revision),
+                doc.warp.clone(),
+            )
+        };
+        let Some(slot) = slot.filter(|slot| slot.enabled && !slot.object_id.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let stored = load_auto_geometry(self, &snapshot, &slot, person.as_ref())?;
+        let state = lock(&self.state)?;
+        if state.activation_id != activation
+            || state
+                .ledger
+                .as_ref()
+                .map(crate::gesture::EditLedger::revision)
+                != Some(revision)
+        {
+            return Err(crate::ServiceError::Stale("warp.parts"));
+        }
+        Ok(stored
+            .object
+            .anchors
+            .iter()
+            .map(|a| feature_name(a.feature).to_string())
+            .collect())
+    }
+
     /// 确认后编辑形变槽：走现有手势事务，撤销／重开与其他编辑同源。
     ///
     /// # Errors
@@ -93,7 +155,15 @@ impl crate::EditorService {
         slot: WarpSlot,
     ) -> Result<crate::CommitOutcome, crate::ServiceError> {
         let token = self.begin_gesture()?;
-        if let Err(error) = self.draft_apply(token, &[crate::EditPatch::Warp(Some(slot))]) {
+        let apply = (|| {
+            if slot.uses_automatic() {
+                let snapshot = self.snapshot_of_confirmed()?;
+                let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+                resolve_warp_attachment(self, &snapshot, Some(&slot), person.as_ref())?;
+            }
+            self.draft_apply(token, &[crate::EditPatch::Warp(Some(slot))])
+        })();
+        if let Err(error) = apply {
             let _ = self.draft_cancel(token);
             return Err(error);
         }
@@ -188,8 +258,8 @@ pub(crate) fn prepare_manual_stroke(
 
 // ---- 分析候选与确认事务（D1 归属门 + 分项验收） ----
 
+use crate::analysis;
 use crate::analysis::AnalysisTicket as SlotTicket;
-use crate::analysis::{self, AnalysisDecision};
 use crate::budget::{BudgetKind, BudgetLease};
 use crate::warp_analysis::{SharedWarpProvider, VisionWarpProvider, WarpProvider};
 
@@ -197,11 +267,14 @@ use crate::warp_analysis::{SharedWarpProvider, VisionWarpProvider, WarpProvider}
 #[derive(Debug, Default)]
 pub struct WarpSlotState {
     pub(crate) candidate: Option<WarpCandidateSet>,
+    generation: u64,
+    in_flight: Option<SlotTicket>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct WarpCandidateSet {
     pub(crate) ticket: SlotTicket,
+    provider_version: String,
     pub(crate) key: lumicraft_core::AnalysisRequestKey,
     pub(crate) object: lumicraft_core::WarpObject,
     pub(crate) _leases: Vec<std::sync::Arc<BudgetLease>>,
@@ -255,6 +328,20 @@ impl crate::EditorService {
         self.warp_provider.lock().ok().and_then(|slot| slot.clone())
     }
 
+    pub(crate) fn drop_stale_warp_candidate(&self, state: &crate::ServiceState) {
+        if let Ok(mut slot) = self.warp_slot.lock()
+            && slot.candidate.as_ref().is_some_and(|candidate| {
+                candidate.ticket.activation != state.activation_id
+                    || live_warp_key(state, &candidate.provider_version)
+                        .ok()
+                        .as_ref()
+                        != Some(&candidate.key)
+            })
+        {
+            slot.candidate = None;
+        }
+    }
+
     /// 请求形变几何候选：单人归属门 + 代次门，命中即复用，不重复分析。
     ///
     /// # Errors
@@ -270,111 +357,89 @@ impl crate::EditorService {
             .map_or_else(crate::warp_analysis::vision_version, |provider| {
                 provider.version()
             });
-        let provider_version = format!(
-            "{base_version}|source-coords.2|person={}|content={}",
-            person_id,
-            person.binding.reference().content_id
-        );
-        let (key, decision, session) = {
-            let version = provider_version.clone();
-            let mut state = lock(&self.state)?;
+        let provider_version = format!("{base_version}|source-coords.3|partial-geometry.1");
+        let (key, ticket, session) = {
+            let state = lock(&self.state)?;
             let session = state
                 .session
                 .as_ref()
                 .ok_or(crate::ServiceError::NoSession)?
                 .clone();
-            let ledger = state
-                .ledger
-                .as_ref()
-                .ok_or(crate::ServiceError::NoSession)?;
-            let snapshot = lumicraft_io::snapshot_with_document(
-                &session.source,
-                ledger.confirmed(),
-                ledger.revision(),
-            );
-            let upstream = snapshot.upstream_only();
-            upstream.validate_params()?;
-            let mut key = analysis::canonical_request(
-                upstream.source.as_hex(),
-                &upstream.develop_key(),
-                session.source.effective_size,
-                &version,
-            );
-            key.result_type = "warp.geometry.v1".to_string();
-            let activation = state.activation_id;
-            let decision = state.analysis.request(key.clone(), activation);
-            (key, decision, session)
-        };
-        let ticket = match decision {
-            AnalysisDecision::Ready(ticket) => {
-                let slot = lock(&self.warp_slot)?;
-                let set = slot
-                    .candidate
-                    .as_ref()
-                    .filter(|set| set.ticket == ticket)
-                    .ok_or(crate::ServiceError::Stale("warp.candidates"))?;
-                return Ok(candidate_wire(set, &key));
+            let key = live_warp_key(&state, &provider_version)?;
+            let reference = person.binding.reference();
+            if key.source_hex != reference.source_hex
+                || key.develop_key != reference.develop_key
+                || !key
+                    .provider_version
+                    .contains(&format!("|person={person_id}|"))
+            {
+                return Err(crate::ServiceError::Stale("warp.person"));
             }
-            AnalysisDecision::BusyTicket(_) | AnalysisDecision::Busy(_) => {
+            let mut slot = lock(&self.warp_slot)?;
+            if let Some(candidate) = slot
+                .candidate
+                .as_ref()
+                .filter(|c| c.ticket.activation == state.activation_id && c.key == key)
+            {
+                return Ok(candidate_wire(candidate, &key));
+            }
+            if slot.in_flight.is_some() {
                 return Err(crate::ServiceError::Busy("warp.analysis"));
             }
-            AnalysisDecision::Start(ticket) => ticket,
+            slot.candidate = None;
+            slot.generation += 1;
+            let ticket = SlotTicket {
+                activation: state.activation_id,
+                generation: slot.generation,
+                key: key.clone(),
+            };
+            slot.in_flight = Some(ticket.clone());
+            (key, ticket, session)
         };
         let admit_key = format!("warp:{}", key.identity());
-        let _permit = match self.admit_task(
+        let permit = self.admit_task(
             crate::TaskClass::Analysis,
             admit_key,
             Vec::new(),
             crate::TaskPriority::Normal,
             std::time::Duration::from_secs(2),
-        ) {
-            Ok(permit) => permit,
-            Err(error) => {
-                let _ = lock(&self.state)?
-                    .analysis
-                    .finish(&ticket, Err(error.stable_code()));
-                return Err(error);
-            }
-        };
-        let outcome = self.prepare_warp_work(&session, &ticket);
+        );
+        let outcome = permit.and_then(|permit| {
+            let work = self.prepare_warp_work(&session, &ticket, &person);
+            drop(permit);
+            work
+        });
+        // 各类分析仍共享 C32 工作位；候选有自己的确切输入账本，不被无关肤质请求重置。
+        let state = lock(&self.state)?;
+        let mut slot = lock(&self.warp_slot)?;
+        if slot.in_flight.as_ref() != Some(&ticket) {
+            return Err(crate::ServiceError::Stale("warp.analysis"));
+        }
+        slot.in_flight = None;
+        if state.activation_id != ticket.activation
+            || live_warp_key(&state, &provider_version).ok().as_ref() != Some(&key)
+        {
+            return Err(crate::ServiceError::Stale("warp.analysis"));
+        }
         match outcome {
             Ok((object, leases)) => {
-                let accepted = {
-                    let mut state = lock(&self.state)?;
-                    let accepted = state.analysis.finish(&ticket, Ok(()));
-                    if accepted {
-                        lock(&self.warp_slot)?.candidate = Some(WarpCandidateSet {
-                            ticket: ticket.clone(),
-                            key: key.clone(),
-                            object,
-                            _leases: leases,
-                        });
-                    }
-                    accepted
+                let candidate = WarpCandidateSet {
+                    ticket,
+                    provider_version: provider_version.clone(),
+                    key: key.clone(),
+                    object,
+                    _leases: leases,
                 };
-                if !accepted {
-                    return Err(crate::ServiceError::Stale("warp.generation"));
-                }
-                Ok(candidate_wire(
-                    &lock(&self.warp_slot)?
-                        .candidate
-                        .clone()
-                        .ok_or(crate::ServiceError::Stale("warp.candidates"))?,
-                    &key,
-                ))
+                let wire = candidate_wire(&candidate, &key);
+                slot.candidate = Some(candidate);
+                Ok(wire)
             }
-            Err(error) => {
-                let reason = error.stable_code();
-                let _ = lock(&self.state)?
-                    .analysis
-                    .finish(&ticket, Err(reason.clone()));
-                Ok(WarpDetectionWire {
-                    candidates: Vec::new(),
-                    reason,
-                    provider: provider_version,
-                    key: key.identity(),
-                })
-            }
+            Err(error) => Ok(WarpDetectionWire {
+                candidates: Vec::new(),
+                reason: error.stable_code(),
+                provider: provider_version,
+                key: key.identity(),
+            }),
         }
     }
 
@@ -382,6 +447,7 @@ impl crate::EditorService {
         &self,
         session: &crate::Session,
         ticket: &SlotTicket,
+        person: &crate::person::PersonAttachment,
     ) -> Result<(lumicraft_core::WarpObject, Vec<std::sync::Arc<BudgetLease>>), crate::ServiceError>
     {
         let snapshot = {
@@ -409,55 +475,93 @@ impl crate::EditorService {
         if size != ticket.key.source_size {
             return Err(crate::ServiceError::Stale("warp.source_size"));
         }
+        let proxy_size = crate::person::proxy_extent(size);
+        let image_bytes = |(w, h)| {
+            u64::from(w)
+                .checked_mul(u64::from(h))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(crate::ServiceError::Budget("warp_proxy_overflow"))
+        };
+        let preparation = self.budget.reserve(&[
+            (BudgetKind::Work, image_bytes(size)?),
+            (
+                BudgetKind::External,
+                image_bytes(proxy_size)?
+                    .checked_add(3072)
+                    .ok_or(crate::ServiceError::Budget("warp_proxy_overflow"))?,
+            ),
+        ])?;
+        let mut preparation = preparation;
+        let candidate_lease = std::sync::Arc::new(preparation.take(BudgetKind::External, 2048)?);
         let srgb = lumicraft_io::to_srgb8(
             &working.image,
             lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
         );
         let proxy = crate::person::downscale(&srgb);
-        let proxy_bytes = u64::from(proxy.width)
-            .checked_mul(u64::from(proxy.height))
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(crate::ServiceError::Budget("warp_proxy_overflow"))?;
-        let proxy_lease =
-            std::sync::Arc::new(self.budget.try_acquire(BudgetKind::External, proxy_bytes)?);
+        drop(srgb);
         let observations = match self.warp_provider() {
             Some(provider) => provider.observe(&proxy)?,
             None => VisionWarpProvider.observe(&proxy)?,
         };
         // 桥输出的是全代理归一化观测，不是代理像素。按真实源宽高分别回投，
         // 不能把小代理上的锚点直接当 S；尤其 Fit 取整后两轴比例不一定相同。
-        let object = crate::warp_analysis::derive_anchors(&observations, size)
+        let mut object = crate::warp_analysis::derive_anchors(&observations, size)
             .map_err(|failure| crate::ServiceError::Fault(failure.0))?;
-        Ok((object, vec![proxy_lease]))
+        restrict_to_confirmed_person(
+            &mut object,
+            &observations,
+            size,
+            &snapshot.local_regions,
+            person,
+        )?;
+        Ok((object, vec![candidate_lease]))
     }
 
-    /// 确认形变槽：候选几何 + 编辑值 + 期望引用在同一条件事务落定。
+    /// 本地服务夹具的确认入口；产品使用带确切候选凭据和头修订的入口。
     ///
     /// # Errors
-    /// 候选失效、代次/激活不匹配、槽非法或档库写失败。
-    #[allow(clippy::too_many_lines, reason = "确认临界区按读、事务、发布三段展开")]
+    /// 候选失效或档库拒绝。
     pub fn confirm_warp(
         &self,
         enabled: bool,
         controls: [f64; lumicraft_core::WARP_FEATURE_COUNT],
-        strokes: Vec<lumicraft_core::LiquifyStroke>,
+        _strokes: Vec<lumicraft_core::LiquifyStroke>,
+    ) -> Result<WarpConfirmWire, crate::ServiceError> {
+        self.confirm_warp_checked(enabled, controls, None)
+    }
+
+    /// 确认几何：初验与落档前两次检查候选，松手笔迹从确切确认头取得，不信任 UI 副本。
+    ///
+    /// # Errors
+    /// 候选、激活或修订过期，普通保存尚未结算，控制值非法或条件写失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "初验、规范对象构造与提交边界需要分别核对"
+    )]
+    pub fn confirm_warp_checked(
+        &self,
+        enabled: bool,
+        controls: [f64; lumicraft_core::WARP_FEATURE_COUNT],
+        expected_context: Option<(u64, u64, &str)>,
     ) -> Result<WarpConfirmWire, crate::ServiceError> {
         use std::time::{SystemTime, UNIX_EPOCH};
         static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-        // variant_info / resolve_person_attachment 内部会再取 state 锁，必须在持有 state 之前调用。
-        let variant_id = self
-            .variant_info()
-            .map(|variant| variant.variant_id)
-            .unwrap_or_default();
+        // 首次保存的方案标识可能仍需回填；实际身份在同一次权威读取中取得。
+        let _ = self.variant_info();
 
         // 读候选与全部权威状态，随后释放锁再落事务。
+        let base_version = self
+            .warp_provider()
+            .map_or_else(crate::warp_analysis::vision_version, |p| p.version());
+        let provider_version = format!("{base_version}|source-coords.3|partial-geometry.1");
         let (
             candidate,
             binding,
             revision,
             variant_id,
             document,
+            source_kind,
             versions,
             archive,
             expected,
@@ -476,16 +580,22 @@ impl crate::EditorService {
                 .candidate
                 .as_ref()
                 .filter(|set| {
-                    set.ticket.generation == state.analysis.generation
-                        && set.ticket.activation == state.activation_id
-                        && set.key.identity()
-                            == state.analysis.key.as_ref().map_or_else(
-                                String::new,
-                                lumicraft_core::AnalysisRequestKey::identity,
-                            )
+                    set.ticket.activation == state.activation_id
+                        && live_warp_key(&state, &provider_version).ok().as_ref() == Some(&set.key)
                 })
                 .cloned()
                 .ok_or(crate::ServiceError::Stale("warp.candidates"))?;
+            if expected_context.is_some_and(|(activation, revision, handle)| {
+                activation != state.activation_id
+                    || revision != ledger.revision()
+                    || handle != candidate_handle(&candidate)
+            }) {
+                return Err(crate::ServiceError::Stale("warp.candidate_handle"));
+            }
+            let variant_id = state
+                .variant
+                .as_ref()
+                .map_or_else(String::new, |v| v.variant_id.clone());
             let session_source = state
                 .session
                 .as_ref()
@@ -536,6 +646,7 @@ impl crate::EditorService {
                 ledger.revision(),
                 variant_id,
                 document,
+                session_source.source_kind(),
                 snapshot.versions.clone(),
                 archive,
                 expected,
@@ -560,8 +671,14 @@ impl crate::EditorService {
             &person_id.0,
             &person_id.1,
         );
-        stored
-            .object
+        let strokes = document
+            .warp
+            .as_ref()
+            .map_or_else(Vec::new, |slot| slot.strokes.clone());
+        let mut effective = stored.object.clone();
+        effective.controls = controls;
+        effective.strokes.clone_from(&strokes);
+        effective
             .compile()
             .map_err(|_| crate::ServiceError::Fault("warp.object"))?;
 
@@ -576,41 +693,72 @@ impl crate::EditorService {
         let mut confirmed_doc = document.clone();
         confirmed_doc.warp = Some(slot.clone());
         confirmed_doc.schema = confirmed_doc.effective_schema();
-        confirmed_doc.validate(
-            candidate.key.source_size,
-            lumicraft_core::SourceKind::Ordinary,
-        )?;
-
+        confirmed_doc.validate(candidate.key.source_size, source_kind)?;
         let save_versions = versions.for_document(&confirmed_doc);
-        let saved = archive.save_warp_confirmation(
-            &binding,
-            (!variant_id.is_empty()).then_some(variant_id.as_str()),
-            expected,
-            revision + 1,
-            &confirmed_doc,
-            &save_versions,
-            &stored,
-        )?;
-
-        // 与皮肤确认同源：档库条件写成功后由账本直接发布同一修订，
-        // 不能再用 apply_warp_slot 走一遍手势，否则会双重提交、身份也不更新。
-        {
+        // 共享账本边界：旧保存尚未结算则拒绝本次确认。最后核对后才允许 DB 原子写，
+        // 其间不能越过切换、替换候选或普通手势的权威状态边界。
+        let saved = {
             let mut state = lock(&self.state)?;
+            let mut slot = lock(&self.warp_slot)?;
+            if state.activation_id != candidate.ticket.activation
+                || state.binding.as_ref() != Some(&binding)
+                || state.variant.as_ref().map_or("", |v| v.variant_id.as_str()) != variant_id
+                || live_warp_key(&state, &provider_version).ok().as_ref() != Some(&candidate.key)
+                || slot
+                    .candidate
+                    .as_ref()
+                    .is_none_or(|active| active.ticket != candidate.ticket)
+            {
+                return Err(crate::ServiceError::Stale("warp.confirm_context"));
+            }
             let ledger = state
                 .ledger
-                .as_mut()
+                .as_ref()
                 .ok_or(crate::ServiceError::NoSession)?;
-            ledger.publish_exact(confirmed_doc.clone(), saved.revision, revision)?;
+            if ledger.is_frozen() || ledger.revision() != revision || ledger.gesture_owned() {
+                return Err(crate::ServiceError::Stale("warp.confirm_revision"));
+            }
+            if !self.queue.settle(std::time::Duration::ZERO)
+                || self.queue.failed_for_binding(&binding, revision).is_some()
+            {
+                return Err(crate::ServiceError::Busy("warp.confirm_save"));
+            }
+            let source = state
+                .session
+                .as_ref()
+                .ok_or(crate::ServiceError::NoSession)?
+                .source
+                .clone();
+            let snapshot =
+                lumicraft_io::snapshot_with_document(&source, &confirmed_doc, revision + 1);
+            snapshot.validate_params()?;
+            let saved = archive.save_warp_confirmation(
+                &binding,
+                (!variant_id.is_empty()).then_some(variant_id.as_str()),
+                expected,
+                revision + 1,
+                &confirmed_doc,
+                &save_versions,
+                &stored,
+            )?;
+            state
+                .ledger
+                .as_mut()
+                .ok_or(crate::ServiceError::NoSession)?
+                .publish_exact(confirmed_doc.clone(), saved.revision, revision)?;
             state.revision = saved.revision;
             if let Some(variant) = state.variant.as_mut() {
                 variant.variant_id.clone_from(&variant_id);
                 variant.revision_token.clone_from(&saved.revision_token);
             }
+            slot.candidate = None;
+            drop(slot);
+            state.committed = Some(snapshot);
+            self.queue
+                .attach(binding.clone(), Some(saved.revision), variant_id.clone());
             self.analysis_invalidate_locked(&mut state);
-        }
-        let snapshot = self.snapshot_of_confirmed()?;
-        lock(&self.state)?.committed = Some(snapshot);
-        lock(&self.warp_slot)?.candidate = None;
+            saved
+        };
         self.sync_preview_generations();
         Ok(WarpConfirmWire {
             object_id,
@@ -664,26 +812,135 @@ impl crate::EditorService {
     }
 }
 
+fn live_warp_key(
+    state: &crate::ServiceState,
+    provider: &str,
+) -> Result<lumicraft_core::AnalysisRequestKey, crate::ServiceError> {
+    let session = state
+        .session
+        .as_ref()
+        .ok_or(crate::ServiceError::NoSession)?;
+    let ledger = state
+        .ledger
+        .as_ref()
+        .ok_or(crate::ServiceError::NoSession)?;
+    let document = ledger.confirmed();
+    let changes = document
+        .local_regions
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| {
+            if let lumicraft_core::RegionGeometry::Person { object_id, .. } = &r.geometry {
+                let mut coverage = r.clone();
+                coverage.params = lumicraft_core::ParamSet::default();
+                Some((object_id, coverage))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let [(id, coverage)] = changes.as_slice() else {
+        return Err(crate::ServiceError::Stale("warp.person"));
+    };
+    let geometry =
+        lumicraft_core::local::canonical_regions(std::slice::from_ref(coverage), false, false);
+    let upstream =
+        lumicraft_io::snapshot_with_document(&session.source, document, ledger.revision())
+            .upstream_only();
+    upstream.validate_params()?;
+    // 确认人物对象不可变，ID 锁定有效原始对象；修边实际规范值另入键。
+    let mut key = analysis::canonical_request(
+        upstream.source.as_hex(),
+        &upstream.develop_key(),
+        session.source.effective_size,
+        &format!(
+            "{provider}|person={id}|coverage={}",
+            lumicraft_core::digest(&[geometry])
+        ),
+    );
+    key.result_type = "warp.geometry.v1".to_string();
+    Ok(key)
+}
+
+/// 原始点和控制中心须由同一份实际确认覆盖支撑。局部调色为零不会禁止归属；
+/// 修边按实际笔序生效，但不能用补画在全无原始人物证据处伪造归属。
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "归一化点按有界源大小换算到覆盖图像素"
+)]
+fn restrict_to_confirmed_person(
+    object: &mut lumicraft_core::WarpObject,
+    observations: &[crate::warp_analysis::WarpObservation],
+    size: (u32, u32),
+    regions: &[lumicraft_core::LocalRegion],
+    person: &crate::person::PersonAttachment,
+) -> Result<(), crate::ServiceError> {
+    use crate::warp_analysis::{
+        P_JAW, P_LEFT_EYE, P_LEFT_HIP, P_LEFT_SHOULDER, P_LIPS, P_NOSE, P_RIGHT_EYE, P_RIGHT_HIP,
+        P_RIGHT_SHOULDER,
+    };
+    use lumicraft_core::WarpFeature;
+    let reference = person.binding.reference();
+    let strokes = regions
+        .iter()
+        .find_map(|r| match &r.geometry {
+            lumicraft_core::RegionGeometry::Person { object_id, strokes }
+                if r.enabled && *object_id == reference.object_id =>
+            {
+                Some(strokes)
+            }
+            _ => None,
+        })
+        .ok_or(crate::ServiceError::Stale("warp.person"))?;
+    let coverage = person.binding.coverage();
+    let inside = |x: f64, y: f64| {
+        let (x, y) = (x as f32, y as f32);
+        let raw = coverage.weight_at(x, y);
+        raw >= 0.5 && lumicraft_core::local::compose_strokes_from(raw, strokes, x, y) >= 0.5
+    };
+    let owns = |part| {
+        observations
+            .iter()
+            .find(|o| o.part == part)
+            .is_some_and(|o| inside(o.x * f64::from(size.0), (1.0 - o.y) * f64::from(size.1)))
+    };
+    object.anchors.retain(|anchor| {
+        let parts: &[u32] = match anchor.feature {
+            WarpFeature::EyeSize => &[P_LEFT_EYE, P_RIGHT_EYE],
+            WarpFeature::NoseWidth => &[P_LEFT_EYE, P_RIGHT_EYE, P_NOSE],
+            WarpFeature::MouthWidth => &[P_LEFT_EYE, P_RIGHT_EYE, P_LIPS],
+            WarpFeature::JawWidth => &[P_LEFT_EYE, P_RIGHT_EYE, P_JAW],
+            WarpFeature::WaistWidth => {
+                &[P_LEFT_SHOULDER, P_RIGHT_SHOULDER, P_LEFT_HIP, P_RIGHT_HIP]
+            }
+        };
+        inside(anchor.center.x, anchor.center.y) && parts.iter().copied().all(owns)
+    });
+    if object.anchors.is_empty() {
+        return Err(crate::ServiceError::Fault("warp.person_ownership"));
+    }
+    Ok(())
+}
+
+fn candidate_handle(set: &WarpCandidateSet) -> String {
+    format!(
+        "{}:{}:{}",
+        set.ticket.activation,
+        set.ticket.generation,
+        set.key.identity()
+    )
+}
+
 fn candidate_wire(
     set: &WarpCandidateSet,
     key: &lumicraft_core::AnalysisRequestKey,
 ) -> WarpDetectionWire {
-    use lumicraft_core::WarpFeature;
-    let name = |feature: WarpFeature| -> String {
-        match feature {
-            WarpFeature::EyeSize => "eyeSize".to_string(),
-            WarpFeature::NoseWidth => "noseWidth".to_string(),
-            WarpFeature::MouthWidth => "mouthWidth".to_string(),
-            WarpFeature::JawWidth => "jawWidth".to_string(),
-            WarpFeature::WaistWidth => "waistWidth".to_string(),
-        }
-    };
     let anchors = set
         .object
         .anchors
         .iter()
         .map(|anchor| WarpAnchorWire {
-            feature: name(anchor.feature),
+            feature: feature_name(anchor.feature).to_string(),
             x: anchor.center.x,
             y: anchor.center.y,
             inner: anchor.inner,
@@ -692,11 +949,22 @@ fn candidate_wire(
         .collect();
     WarpDetectionWire {
         candidates: vec![WarpCandidateWire {
-            handle: key.identity(),
+            handle: candidate_handle(set),
             anchors,
         }],
         reason: String::new(),
         provider: key.provider_version.clone(),
         key: key.identity(),
+    }
+}
+
+fn feature_name(feature: lumicraft_core::WarpFeature) -> &'static str {
+    use lumicraft_core::WarpFeature;
+    match feature {
+        WarpFeature::EyeSize => "eyeSize",
+        WarpFeature::NoseWidth => "noseWidth",
+        WarpFeature::MouthWidth => "mouthWidth",
+        WarpFeature::JawWidth => "jawWidth",
+        WarpFeature::WaistWidth => "waistWidth",
     }
 }
