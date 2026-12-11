@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C16 · 人像几何与液化](2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)（取证完成、待归档核对）：Q-018 已修复并 r11 同包真机复验（鼻宽 +60 眼中心 0.0/0.0px、目标点仍有 12.06px 变化）；五官/腰身逐项正负归零、背景线 0.0px、独立手推、冷开续修、同修订原尺寸 PNG maxdiff=0、C16-05 读/求值计数与修补前缀/框外半透明见证齐备，全门禁绿。尚待交付方定夺 C16-02 真机细转交叉手势与工具投影量化误差口径，不自行放宽、不代签 C23/C24，见[实施记录](2026-12-10-deliver-portrait-geometry-and-liquify/implementation/README.md)。
+当前无活动 change。
 
 ## 已归档与替代记录
+
+- [C16 · 人像几何与液化](archive/2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)（已归档，2026-12-11）：Q-018 修复并 r11 同包真机复验（鼻宽 +60 眼中心 0.0/0.0px、鼻侧目标点仍 12.06px 变化）；五官/腰身逐项正负归零、背景线 0.0px、独立手推、冷开续修、同修订原尺寸 PNG maxdiff=0、C16-05 读/求值计数与框外半透明见证齐备。T01–T16 完成、全门禁绿（152 node tests）。C16-02 工具投影 GUI 量化差 0.591px 与真机细转第二笔交叉手势按交付方决定以分层证据判定达标，如实保留边界见[交接](archive/2026-12-10-deliver-portrait-geometry-and-liquify/HANDOFF.md)。增量并入 [portrait-geometry-and-liquify](../../specs/portrait-geometry-and-liquify/spec.md)（新建）与另三份主 spec；不代签 C23／C24。
 
 - [UI04 · 编辑工作台交互收口](archive/2026-12-10-refine-editor-workbench-interactions/proposal.md)（已归档，2026-12-10）：单右栏只呈现当前工具，当前照片可就地重试原失败确认。T01～T10 完成，四条判据与门禁全绿；[同包验收](archive/2026-12-10-refine-editor-workbench-interactions/implementation/README.md)核实真实键盘重试、原修订落盘与冷开，不改存档及导出语义、不代签 C23／C24。
 

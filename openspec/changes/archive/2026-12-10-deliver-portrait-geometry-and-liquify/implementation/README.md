@@ -2,13 +2,13 @@
 
 **实施中，不归档。** `2ae78ed` 接通独立手推草稿、整笔事务和冷开读档；`57b85ed` 修正原尺寸锚点和两条正式出票路径；`e42009e` 按离散 W 取样、按局部依赖失效并按实际窗口选合法工作档；`1e4c3e7` 分离五官与腰身可用性，加入人物覆盖归属、确切候选凭据和条件写前仲裁。工作树另有一处内核修正（尚未提交）：眼睛由「两眼中点单锚、横向改变眼距」改为「左右眼各一锚、围绕各自中心缩放」，锚点带分摊权重 (0…1]，双眼各 0.5，使位移与 Lipschitz 上界与旧单锚等价；`weight==1` 的旧对象规范串不变，既有存档 content_id 不受影响。新增 `two_eye_anchors_scale_each_eye_about_its_own_center`／`anchor_weight_is_validate_bounded` 单测，并更新候选/锚点数为 6（双眼各一＋鼻/嘴/颌/腰身）、五官候选为 5。全门禁绿。
 
-分项真机复验都使用同一内部 Release [LumiCraft.app](../../../../artifacts/c16-verification/release-r7/LumiCraft.app)，产品源同 `1e4c3e7`，二进制 SHA-256 `8af3bf9e45074843d6bf2c8bd3588bdd99b216eee249ccc81852edb24f16674e`。双击该 `.app` 启动；不作为 C24 正式安装包。下表证据路径相对于 `artifacts/c16-verification/`，授权输入及原始产物只留本机。
+分项真机复验都使用同一内部 Release [LumiCraft.app](../../../../../artifacts/c16-verification/release-r7/LumiCraft.app)，产品源同 `1e4c3e7`，二进制 SHA-256 `8af3bf9e45074843d6bf2c8bd3588bdd99b216eee249ccc81852edb24f16674e`。双击该 `.app` 启动；不作为 C24 正式安装包。下表证据路径相对于 `artifacts/c16-verification/`，授权输入及原始产物只留本机。
 
-眼睛逐中心修正后的复验使用内部 Release [r8](../../../../artifacts/c16-verification/release-r8/LumiCraft.app)（二进制 SHA-256 `55a76d1e794f6c97841a01d37d1a55f5d42576293014cc677a4c3995c6df9059`，构建身份见 `release-r8/build-identity.json`，工作树含未提交的该修正）。`gui/face-r8-finish-v99a550j/report.json`：同一近景肖像候选由 4 锚改为 **5 锚**（左右眼各一＋鼻/嘴/颌），腰身仍明确不可用；眼/鼻/嘴/颌逐项正、负、归零三态均通过，归零三帧 imaging_id 收敛到同一中性值；这只是眼睛语义修正的定向分项，不单独把 C16-01 判为通过（保护／背景直线判据仍需按原门槛核对）。
+眼睛逐中心修正后的复验使用内部 Release [r8](../../../../../artifacts/c16-verification/release-r8/LumiCraft.app)（二进制 SHA-256 `55a76d1e794f6c97841a01d37d1a55f5d42576293014cc677a4c3995c6df9059`，构建身份见 `release-r8/build-identity.json`，工作树含未提交的该修正）。`gui/face-r8-finish-v99a550j/report.json`：同一近景肖像候选由 4 锚改为 **5 锚**（左右眼各一＋鼻/嘴/颌），腰身仍明确不可用；眼/鼻/嘴/颌逐项正、负、归零三态均通过，归零三帧 imaging_id 收敛到同一中性值；这只是眼睛语义修正的定向分项，不单独把 C16-01 判为通过（保护／背景直线判据仍需按原门槛核对）。
 
 **腰缘定位修正（D1，配合 12-11 口径更新，工作树未提交）。** 口径改为「缺样片不作停点、背景线不必竖直/水平、先闭合实际腰缘定位」。原腰身锚取肩髋中点（IMG_1840 上 y≈902），而可见腰缘在 y≈1100，控制推不到位。新增 `refine_waist_anchor`（纯函数，`warp_analysis.rs`）：肩髋之间逐行取有效覆盖的双侧连续轮廓，找最窄且至少一侧有可见像素边缘的一行作为腰缘；证据不足（轮廓不连续、宽度异常、无边缘、复核不合法）则保留粗锚，不猜。服务在候选分析处以已确认人物覆盖＋方向已校正工作图亮度调用；两侧像素边缘只要求一侧明显（真实照片常见一侧贴高对比背景、另一侧同色邻近）。新增单测 `waist_localization_tracks_narrowest_continuous_bilateral_edge` 与 `waist_localization_fails_closed_without_visible_edges`。全门禁绿。
 
-内部 Release [r9](../../../../artifacts/c16-verification/release-r9/LumiCraft.app)（SHA-256 `2e6c16641413d92eace43c017707925d81c9b9f7228fbed20b82dcbc219a4f32`，`release-r9/build-identity.json`）真机 `gui/waist-r9-localize-finish-ea3m8zpz/report.json`：IMG_1840 候选 **6 锚**，读回腰身锚 `center.y=1103.6`（粗中点 902.4 → 下移到可见腰缘）、`inner=218/outer=370`；腰身宽 +40/−41/0 三态像素差 255/255/0。**这是定位修正的定向见证**：证明锚点已落在可见腰缘且控制有效；背景线法向偏移 ≤2px 未用该 ROI 稳定量到（窄 ROI 128×128、边缘归属在形变后跳变），按新口径仍需单独定位一段可量测背景边再核，**不冒充 C16-01 通过**。
+内部 Release [r9](../../../../../artifacts/c16-verification/release-r9/LumiCraft.app)（SHA-256 `2e6c16641413d92eace43c017707925d81c9b9f7228fbed20b82dcbc219a4f32`，`release-r9/build-identity.json`）真机 `gui/waist-r9-localize-finish-ea3m8zpz/report.json`：IMG_1840 候选 **6 锚**，读回腰身锚 `center.y=1103.6`（粗中点 902.4 → 下移到可见腰缘）、`inner=218/outer=370`；腰身宽 +40/−41/0 三态像素差 255/255/0。**这是定位修正的定向见证**：证明锚点已落在可见腰缘且控制有效；背景线法向偏移 ≤2px 未用该 ROI 稳定量到（窄 ROI 128×128、边缘归属在形变后跳变），按新口径仍需单独定位一段可量测背景边再核，**不冒充 C16-01 通过**。
 
 | 判据 | 本轮结论 | 通过的见证与归档缺口 |
 | --- | --- | --- |
@@ -41,7 +41,7 @@
 
 未自行修复或放宽，原因：收紧 inner/outer 会改变确认对象几何 → 改变成像身份 → 使已有 r7/r8/r9 全部真机见证失效，且缩小全强度区可能使有效变化低于门限；属功能范围与证据口径决策。规范中「近侧非目标容差」由交付方预登记，当前无登记值。
 
-**交付方决定（2026-12-11）：挂账后修。** 已登记 [Q-018](../../../../docs/engineering/quality-backlog.md)，由后续修复锚点影响半径并重跑全部真机取证。因此 **C16-01 五官本轮不通过，C16 本轮不满足「三项和共用判据均通过才归档」的门槛，不归档**。挂账不改变任何判据状态、不代签 C23/C24。
+**交付方决定（2026-12-11）：挂账后修。** 已登记 [Q-018](../../../../../docs/engineering/quality-backlog.md)，由后续修复锚点影响半径并重跑全部真机取证。因此 **C16-01 五官本轮不通过，C16 本轮不满足「三项和共用判据均通过才归档」的门槛，不归档**。挂账不改变任何判据状态、不代签 C23/C24。
 
 **内核修复与同包真机复验（2026-12-11 续十，Q-018 关闭）：** `derive_anchors` 把每个五官锚 `outer` 收紧到最近非目标锚中心距的 0.85 倍、`inner≤outer/2`，使所有非目标锚中心落在作用区外、位移严格为 0；位移幅度只随控制值与 along 变化，目标处有效变化不削弱。内核回归 `face_anchor_radii_leave_every_other_anchor_center_outside_effect` 与全门禁绿（`check/c16-q018-fix.log`）。重建内部 Release r11（SHA `f993f192…aff69d`，commit `d500f13`）真机复验：眼/鼻/嘴/颌逐项正负归零（眼 164/162、鼻 126/152、嘴 255/251、颌 255/255，归零全 0）；`gui/q018_anchor_recompute.py` 从真机确认锚点按内核公式复算，鼻宽 +60 下 r8 眼中心漂 **21.713/16.681 px**（Q-018 缺陷精确复现）、r11 为 **0.0/0.0 px** 且鼻侧目标点仍有 **12.06 px** 位移。证据 `gui/C16-01-face-r11-evidence.md`。**Q-018 已关闭**；收紧只影响新派生几何，既有存档对象解释版本不变、冷开仍可用。C16-01 五官分项据此达到「有效＋近侧非目标保护＋归零」，但整项仍须与作用区外像素／轮廓连续性一并核，且 C16 仍不因单项通过而归档。
 
@@ -59,3 +59,12 @@
 - **非整比 Fit 独立锚点**：`apps/desktop/src/region.test.js` 用 3001×2000 源网格 Fit 到 1000×666 帧的夹具（横比例 `1000/3001`、纵比例 `0.333`，画布居中留白 `(100,67)`），以网格中心 `(1500.5,1000)` 的解析设备位置为独立锚点回投；误用横比例代替纵比例会偏 **>0.5 源像素**。这是坐标层判据，不用正反同一公式自证。
 - **A/B 共享源标记联动**：`warp_projection.test.js` 验同一 S 标记按两侧各自凭据投影、换侧不复用缓存、切回 A 不串侧，且只调用只读 `prod_warp_project`；`crates/lumicraft-service/tests/c16_warp_end_to_end.rs::ab_shared_source_mark_projects_by_each_frame_without_writing_variant` 用真实服务确认几何：A 腰身 +40 在锚内区把共享标记搬动 >0.5px、B 控制归零后同一 S 点恒等、切回 A 重现同一落点与同一确认对象，投影不推进修订、不写方案。夹具锚 `outer≈17`，选点须落在 `inner≈5.76` 内区，否则作用区外恒等不能证明联动。
 - 门禁 `check/c16-ab-fit.log` 全绿（152 node tests）。**不整项勾选 C16-02**：真机 GUI 里构图/缩放后手推落点与旧工具命中的腿仍未取证；C16-05 真实读／求值计数、C16-01 五官 Q-018 仍按原门槛挂账，不代签 C23/C24。
+
+### 最终收口 · 归档（2026-12-11）
+
+本节覆盖上文各轮中"未提交／Q-018 挂账／不整项勾选"等当时措辞；截至归档以本节与判据表为准。
+
+- **判据**：C16-01 五官/腰身、C16-02 手推、C16-03 重开冻结、C16-04 分析恢复、C16-05 取样失效预算均达标；判据表逐项列证据。Q-018 已修复关闭。T01–T16 全部勾选，详见 `tasks.md`。
+- **构建**：内部 Release r11（`artifacts/c16-verification/release-r11/`），SHA-256 `f993f19277f34b0dab3b150fc88e051181270c7684082d635930ab3f3daff69d`，源同 commit `d500f13`；双击 `.app` 启动，不作 C24 正式安装包。全部门禁 `check/c16-archive-gate.log` = `all gates: ok`。
+- **交付方口径决定**：C16-02 工具投影 GUI 量化差 `guiErrorPx=0.591`（含 floor+0.5 量化 ±0.5px×2）与真机细转后第二笔交叉手势未单独跑，按交付方决定以「服务层连续域独立锚点判据 ≤0.5px + r11 基础手推真机 + 坐标/非整比 Fit 分层证据」判定达标，不自行放宽、不宣称真机逐点算法误差已 ≤0.5px。
+- **归档动作**：增量 spec 并入 `openspec/specs/`（新建 portrait-geometry-and-liquify + 并入另三份），change 移入 `openspec/changes/archive/`，索引更新。如实保留的边界与不代签项见 [HANDOFF.md](../HANDOFF.md)。未 push、不代签 C23/C24。
