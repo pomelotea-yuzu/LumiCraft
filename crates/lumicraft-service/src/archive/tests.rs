@@ -606,6 +606,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
         local_lut: None,
 
         skin: None,
+        warp: None,
     };
     let key = doc.content_key();
     a.save(&bind, 1, &doc, &versions()).unwrap();
@@ -922,6 +923,82 @@ fn current_documents_are_geometry_checked_on_read() {
         assert_eq!(
             a.lookup(bind, SourceKind::Raw, (100, 50)).unwrap(),
             Lookup::Incompatible(IncompatibleReason::Geometry)
+        );
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn warp_confirmation_resolves_geometry_and_rejects_wrong_binding() {
+    use lumicraft_core::{
+        WARP_DOCUMENT_SCHEMA_VERSION, WARP_ENGINE_VERSION, WarpAnchor, WarpFeature, WarpObject,
+    };
+
+    use super::{StoredWarpObject, WarpExpectedRef};
+
+    let d = dir("warp-confirm");
+    let bind = binding("/photos/warp.png", "abcdef0123456789");
+    // 确认对象带一个锚点；控制值故意非零，验证存档会被清成中性本体。
+    let mut geometry = WarpObject::neutral();
+    geometry.anchors.push(WarpAnchor {
+        feature: WarpFeature::WaistWidth,
+        center: lumicraft_core::Point::new(50.0, 40.0),
+        axis: [1.0, 0.0],
+        inner: 10.0,
+        outer: 20.0,
+    });
+    geometry.controls[WarpFeature::WaistWidth.index()] = 55.0;
+    let stored = StoredWarpObject::new(
+        "warp-obj-1",
+        &geometry,
+        "abcdef0123456789",
+        "develop-key-1",
+        (100, 80),
+        "person-1",
+        "person-content-1",
+    );
+    assert!(
+        stored.object.controls.iter().all(|v| *v == 0.0),
+        "confirmation object must hold neutral values"
+    );
+
+    let doc = EditDocument::baseline().with_warp(Some(lumicraft_core::WarpSlot {
+        object_id: "warp-obj-1".into(),
+        interpretation: stored.object.interpretation,
+        person_object_id: "person-1".into(),
+        enabled: true,
+        controls: [0.0; lumicraft_core::WARP_FEATURE_COUNT],
+        strokes: Vec::new(),
+    }));
+    assert_eq!(doc.schema, WARP_DOCUMENT_SCHEMA_VERSION);
+    let mut vers = versions();
+    vers.engine = WARP_ENGINE_VERSION.into();
+
+    {
+        let a = Archive::open(&d).unwrap();
+        a.save_warp_confirmation(&bind, None, None, 1, &doc, &vers, &stored)
+            .unwrap();
+    }
+    let expected = WarpExpectedRef {
+        object_id: "warp-obj-1".into(),
+        interpretation: stored.object.interpretation,
+        source_hex: "abcdef0123456789".into(),
+        develop_key: "develop-key-1".into(),
+        person_object_id: "person-1".into(),
+        person_content_id: "person-content-1".into(),
+    };
+    {
+        let a = Archive::open(&d).unwrap();
+        let loaded = a.resolve_warp_binding("warp-obj-1", &expected).unwrap();
+        assert_eq!(loaded, stored, "cold read must return the exact object");
+        // 期望引用不符（改了显影键）必须拒绝，对象不自证。
+        let mut wrong = expected.clone();
+        wrong.develop_key = "develop-key-2".into();
+        assert!(a.resolve_warp_binding("warp-obj-1", &wrong).is_err());
+        // 重复确认同一对象主键必须失败，不覆盖。
+        assert!(
+            a.save_warp_confirmation(&bind, None, Some(1), 2, &doc, &vers, &stored)
+                .is_err()
         );
     }
     std::fs::remove_dir_all(&d).ok();

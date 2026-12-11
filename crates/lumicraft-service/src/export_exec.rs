@@ -145,13 +145,14 @@ impl EditorService {
         let (verified, _verify_lease) = self.reopen_verified(&task.path, task.source.identity)?;
         self.faults.pause(FaultPoint::BeforeExecute);
         self.require_not_cancelled(task)?;
-        let plan = RenderPlan::compile_with_skin(
+        let plan = RenderPlan::compile_with_warp(
             &task.spec.snapshot,
             RenderTarget::Full,
             &[],
             task.person.as_ref().map(|attachment| &attachment.binding),
             task.local_lut.as_ref(),
             task.skin.as_ref().map(|attachment| &attachment.binding),
+            task.warp.as_ref().map(|attachment| &attachment.binding),
         )?;
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -272,13 +273,14 @@ impl EditorService {
         let (verified, _verify_lease) =
             self.reopen_verified(&frozen.path, frozen.source.identity)?;
         let target = frozen.size.render_target();
-        let plan = RenderPlan::compile_with_skin(
+        let plan = RenderPlan::compile_with_warp(
             &frozen.snapshot,
             target,
             &frozen.inputs,
             frozen.person.as_ref().map(|attachment| &attachment.binding),
             frozen.local_lut.as_ref(),
             frozen.skin.as_ref().map(|attachment| &attachment.binding),
+            frozen.warp.as_ref().map(|attachment| &attachment.binding),
         )?;
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));

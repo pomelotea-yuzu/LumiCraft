@@ -42,6 +42,8 @@ pub const LUT_DOCUMENT_SCHEMA_VERSION: u32 = 5;
 pub const PERSON_DOCUMENT_SCHEMA_VERSION: u32 = 6;
 /// C15：文档含已确认人像精修槽的存档 schema；仍可与人物区、LUT 共存。
 pub const SKIN_DOCUMENT_SCHEMA_VERSION: u32 = 7;
+/// C16：文档含已确认形变槽的存档 schema；仍可与精修、人物区、LUT 共存。
+pub const WARP_DOCUMENT_SCHEMA_VERSION: u32 = 8;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -211,6 +213,8 @@ pub enum DocumentError {
     UnsupportedSchema(u32),
     /// 本地 LUT 槽与文档 schema 不配对，或槽本身不合法。
     LocalLut(crate::lut::LutError),
+    /// C16：形变槽不合法（空引用、控制值越界、笔迹超容量或不可逆）。
+    Warp(crate::WarpError),
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -255,6 +259,7 @@ impl fmt::Display for DocumentError {
             Self::GlobalNotApplicable(k) => write!(f, "param.unsupported_for_source ({k})"),
             Self::UnsupportedSchema(v) => write!(f, "document.unsupported_schema ({v})"),
             Self::LocalLut(error) => write!(f, "{error}"),
+            Self::Warp(error) => write!(f, "warp.{error}"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -873,6 +878,10 @@ pub struct EditDocument {
     /// 皮肤对象本体在档库，不内联在文档里。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<crate::SkinSlot>,
+    /// C16：当前方案的确认形变槽。只有引用、解释、上游人物对象、五个控制值与
+    /// 有界手动笔迹；规范形变对象本体在档库，不内联在文档里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<crate::WarpSlot>,
 }
 
 impl Default for EditDocument {
@@ -888,6 +897,7 @@ impl Default for EditDocument {
             color_mix: ColorMix::default(),
             local_lut: None,
             skin: None,
+            warp: None,
         }
     }
 }
@@ -911,6 +921,7 @@ impl EditDocument {
             && self.color_mix.is_neutral()
             && self.local_lut.is_none()
             && self.skin.is_none()
+            && self.warp.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -931,10 +942,20 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
+    /// 选中或清除形变槽，并同步文档 schema 标签。
+    #[must_use]
+    pub fn with_warp(mut self, slot: Option<crate::WarpSlot>) -> Self {
+        self.warp = slot;
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.skin.is_some() {
+        if self.warp.is_some() {
+            crate::WARP_DOCUMENT_SCHEMA_VERSION
+        } else if self.skin.is_some() {
             crate::SKIN_DOCUMENT_SCHEMA_VERSION
         } else if self.has_person_region() {
             PERSON_DOCUMENT_SCHEMA_VERSION
@@ -984,6 +1005,23 @@ impl EditDocument {
                 spot.validate(extent)
                     .map_err(|_| DocumentError::Malformed)?;
             }
+        }
+        if let Some(slot) = self.warp.as_ref() {
+            if slot.object_id.is_empty() || slot.person_object_id.is_empty() {
+                return Err(DocumentError::Malformed);
+            }
+            if slot
+                .controls
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > 100.0)
+            {
+                return Err(DocumentError::Warp(crate::WarpError::InvalidValue));
+            }
+            // 笔迹的形状、容量与位移上界交给内核唯一的 compile 判定；
+            // 槽里没有锚点，用中性对象只装笔迹检查这一半约束。
+            let mut shell = crate::WarpObject::neutral();
+            shell.strokes.clone_from(&slot.strokes);
+            shell.compile().map_err(DocumentError::Warp)?;
         }
         validate_global_params(&self.global, source, &GLOBAL_PARAM_KEYS)?;
         self.framing.validate()?;
@@ -1271,6 +1309,7 @@ impl C06Document {
             color_mix: self.color_mix,
             local_lut: None,
             skin: None,
+            warp: None,
         }
     }
 }
@@ -1345,6 +1384,7 @@ impl PreviousDocument {
             color_mix: self.color_mix,
             local_lut: None,
             skin: None,
+            warp: None,
         }
     }
 }

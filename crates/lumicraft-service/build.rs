@@ -6,13 +6,18 @@
 fn main() {
     println!("cargo:rerun-if-changed=person_vision_bridge.m");
     println!("cargo:rerun-if-changed=skin_vision_bridge.m");
+    println!("cargo:rerun-if-changed=warp_vision_bridge.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let library = std::path::Path::new(&out_dir).join("liblc_vision_bridge.a");
     let mut objects = Vec::new();
-    for source in ["person_vision_bridge.m", "skin_vision_bridge.m"] {
+    for source in [
+        "person_vision_bridge.m",
+        "skin_vision_bridge.m",
+        "warp_vision_bridge.m",
+    ] {
         let object = std::path::Path::new(&out_dir).join(source.replace(".m", ".o"));
         let status = std::process::Command::new("clang")
             .args([

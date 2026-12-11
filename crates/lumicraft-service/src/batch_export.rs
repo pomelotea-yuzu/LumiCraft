@@ -118,6 +118,8 @@ pub struct ExportTicket {
     pub person: Option<crate::person::PersonAttachment>,
     /// C15：接纳时冻结的确认皮肤精修与依赖；执行与重试只认票内绑定。
     pub skin: Option<crate::archive::SkinAttachment>,
+    /// C16：接纳时冻结的确认形变；执行与重试只认票内绑定。
+    pub warp: Option<crate::warp::WarpAttachment>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -244,6 +246,8 @@ pub struct RetiredTicket {
     pub snapshot: ImagingSnapshot,
     pub skin: Option<crate::archive::SkinAttachment>,
     pub skin_slot: Option<lumicraft_core::SkinSlot>,
+    pub warp: Option<crate::warp::WarpAttachment>,
+    pub warp_slot: Option<lumicraft_core::WarpSlot>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -356,6 +360,7 @@ impl EditorService {
             current_token,
             current_snapshot,
             current_skin_slot,
+            current_warp_slot,
         ) = {
             let state = lock(&self.state)?;
             let group = state
@@ -403,6 +408,7 @@ impl EditorService {
                 state.variant.as_ref().map(|v| v.revision_token.clone()),
                 snapshot,
                 ledger.confirmed().skin.clone(),
+                ledger.confirmed().warp.clone(),
             )
         };
         let ids = resolve_scope(&group, &req.current_photo_id, &req.scope)?;
@@ -428,59 +434,62 @@ impl EditorService {
         for (entry, file_name) in entries.iter().zip(names) {
             let is_current = entry.photo_id == req.current_photo_id;
             // 当前项在同一状态锁内已取到确认快照与源结论，不再读存档视图。
-            let (snapshot, source, binding, variant_id, revision_token, skin_slot) = if is_current {
-                (
-                    current_snapshot.clone(),
-                    current_source.clone(),
-                    current_binding.clone(),
-                    current_variant.clone(),
-                    current_token.clone(),
-                    current_skin_slot.clone(),
-                )
-            } else if entry.failure.is_some() {
-                tickets.push(failed_ticket(
-                    entry,
-                    req,
-                    file_name,
-                    "source.unavailable".to_string(),
-                ));
-                continue;
-            } else {
-                let choice = req
-                    .target_variants
-                    .iter()
-                    .find(|choice| choice.photo_id == entry.photo_id);
-                match self.prepare_noncurrent(
-                    entry,
-                    &frozen,
-                    choice.and_then(|choice| choice.variant_id.as_deref()),
-                    choice.and_then(|choice| choice.revision_token.as_deref()),
-                ) {
-                    Ok(item) => {
-                        let Ok(snapshot) = Self::snapshot_for(&item) else {
-                            tickets.push(failed_ticket(
-                                entry,
-                                req,
-                                file_name,
-                                "document.invalid".to_string(),
-                            ));
+            let (snapshot, source, binding, variant_id, revision_token, skin_slot, warp_slot) =
+                if is_current {
+                    (
+                        current_snapshot.clone(),
+                        current_source.clone(),
+                        current_binding.clone(),
+                        current_variant.clone(),
+                        current_token.clone(),
+                        current_skin_slot.clone(),
+                        current_warp_slot.clone(),
+                    )
+                } else if entry.failure.is_some() {
+                    tickets.push(failed_ticket(
+                        entry,
+                        req,
+                        file_name,
+                        "source.unavailable".to_string(),
+                    ));
+                    continue;
+                } else {
+                    let choice = req
+                        .target_variants
+                        .iter()
+                        .find(|choice| choice.photo_id == entry.photo_id);
+                    match self.prepare_noncurrent(
+                        entry,
+                        &frozen,
+                        choice.and_then(|choice| choice.variant_id.as_deref()),
+                        choice.and_then(|choice| choice.revision_token.as_deref()),
+                    ) {
+                        Ok(item) => {
+                            let Ok(snapshot) = Self::snapshot_for(&item) else {
+                                tickets.push(failed_ticket(
+                                    entry,
+                                    req,
+                                    file_name,
+                                    "document.invalid".to_string(),
+                                ));
+                                continue;
+                            };
+                            (
+                                snapshot,
+                                item.source,
+                                item.binding,
+                                item.variant_id,
+                                item.revision_token,
+                                item.document.skin.clone(),
+                                item.document.warp.clone(),
+                            )
+                        }
+                        Err(reason) => {
+                            tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
                             continue;
-                        };
-                        (
-                            snapshot,
-                            item.source,
-                            item.binding,
-                            item.variant_id,
-                            item.revision_token,
-                            item.document.skin.clone(),
-                        )
+                        }
                     }
-                    Err(reason) => {
-                        tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
-                        continue;
-                    }
-                }
-            };
+                };
             // 引用从这份已确认快照取；绑定在接纳边界逐项完成，失败只留回执。
             let snapshot = self.capture_external(&snapshot);
             let inputs = match self.prepare_external(&snapshot.external_refs) {
@@ -521,6 +530,18 @@ impl EditorService {
                     continue;
                 }
             };
+            let warp = match crate::warp::resolve_warp_attachment(
+                self,
+                &snapshot,
+                warp_slot.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(warp) => warp,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -528,6 +549,7 @@ impl EditorService {
                 local_lut.as_ref(),
                 person.as_ref(),
                 skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -552,6 +574,7 @@ impl EditorService {
                 local_lut,
                 person,
                 skin,
+                warp,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -893,6 +916,18 @@ impl EditorService {
                     continue;
                 }
             };
+            let warp = match crate::warp::resolve_warp_attachment(
+                self,
+                &snapshot,
+                prepared.document.warp.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(warp) => warp,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -900,6 +935,7 @@ impl EditorService {
                 local_lut.as_ref(),
                 person.as_ref(),
                 skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -920,6 +956,7 @@ impl EditorService {
                 local_lut,
                 person,
                 skin,
+                warp,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -1189,6 +1226,7 @@ impl EditorService {
             ticket.local_lut.as_ref(),
             ticket.person.as_ref(),
             ticket.skin.as_ref().map(|attachment| &attachment.binding),
+            ticket.warp.as_ref().map(|attachment| &attachment.binding),
         )
         .ok()?;
         (plan.plan_id == ticket.plan_id).then(|| {
@@ -1291,6 +1329,8 @@ impl EditorService {
                                 snapshot: ticket.snapshot.clone(),
                                 skin: ticket.skin.clone(),
                                 skin_slot: None,
+                                warp: ticket.warp.clone(),
+                                warp_slot: None,
                                 format: ticket.format,
                                 size: ticket.size,
                                 plan_id: ticket.plan_id.clone(),
@@ -1459,6 +1499,16 @@ impl EditorService {
         } else {
             None
         };
+        let retry_warp = if original.0.warp.is_some() {
+            crate::warp::resolve_warp_attachment(
+                self,
+                &original.0.snapshot,
+                original.0.warp_slot.as_ref(),
+                retry_person.as_ref(),
+            )?
+        } else {
+            None
+        };
         let retry_plan = crate::person::compile_plan_with_deps(
             &original.0.snapshot,
             retry_target,
@@ -1466,6 +1516,7 @@ impl EditorService {
             retry_lut.as_ref(),
             retry_person.as_ref(),
             retry_skin.as_ref().map(|attachment| &attachment.binding),
+            retry_warp.as_ref().map(|attachment| &attachment.binding),
         )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -1515,6 +1566,7 @@ impl EditorService {
             local_lut: retry_lut,
             person: retry_person,
             skin: retry_skin,
+            warp: retry_warp,
             format: constraint.format,
             size: constraint.size,
             plan_id: constraint.plan_id,
@@ -1593,6 +1645,8 @@ impl EditorService {
                 snapshot: ticket.snapshot.clone(),
                 skin: ticket.skin.clone(),
                 skin_slot: None,
+                warp: None,
+                warp_slot: None,
                 format: ticket.format,
                 size: ticket.size,
                 plan_id: ticket.plan_id.clone(),
@@ -1628,6 +1682,7 @@ impl EditorService {
                 local_lut: ticket.local_lut.clone(),
                 person: ticket.person.clone(),
                 skin: ticket.skin.clone(),
+                warp: ticket.warp.clone(),
                 source: ticket.source.clone(),
                 path: ticket.path.clone(),
                 plan_id: ticket.plan_id.clone(),
@@ -1696,6 +1751,7 @@ fn failed_ticket(
         local_lut: None,
         person: None,
         skin: None,
+        warp: None,
         format: req.format,
         size: req.size,
         plan_id: String::new(),

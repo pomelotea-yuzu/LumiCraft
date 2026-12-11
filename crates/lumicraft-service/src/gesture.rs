@@ -76,6 +76,9 @@ pub enum EditPatch {
     LocalLut(Option<lumicraft_core::LocalLutRef>),
     /// C15：一个方案的确认精修槽整体替换；`None` 表示停用并移除。
     Skin(Option<lumicraft_core::SkinSlot>),
+    /// C16：一个方案的确认形变槽整体替换；`None` 表示停用并移除。
+    /// 槽的引用、控制值与笔迹合法性由 `EditDocument::validate` 统一把关。
+    Warp(Option<lumicraft_core::WarpSlot>),
 }
 
 /// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
@@ -1069,6 +1072,9 @@ fn apply_patch(
                 }
             }
             next = next.with_skin(slot.clone());
+        }
+        EditPatch::Warp(slot) => {
+            next = next.with_warp(slot.clone());
         }
     }
     Ok(next)

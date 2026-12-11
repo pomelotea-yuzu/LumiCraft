@@ -72,6 +72,7 @@ import { createExportController } from "./export_controller.js";
 import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
 import { createSkinController } from "./skin_controller.js";
+import { createWarpController } from "./warp_controller.js";
 import {
   clampOutputRegion,
   composePatches,
@@ -428,6 +429,27 @@ const skinController = createSkinController({
   drawOverlay: () => scheduleOverlay(),
 });
 
+const warpController = createWarpController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  status: (text) => status(text),
+  clearError: () => clearError(),
+  fail: (message) => fail(message),
+  applyRevision: (out, activation) => {
+    if (state.activationId !== activation || out.revision < state.revision) return false;
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    state.doc = out.document;
+    state.draft = null;
+    void refreshVariantIdentity();
+    syncControlsFrom(state.doc);
+    return true;
+  },
+  requestPreview: () => requestPreview(),
+  refreshStatus: () => refreshStatus(),
+});
+
 function fail(message) {
   errorEl.textContent = String(message);
 }
@@ -737,6 +759,7 @@ function syncLocalPanel(doc) {
   brushControlsEl.hidden = state.localTool !== "brush" && kind !== "brush";
   personControlsEl.hidden = state.localTool !== "person";
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
+  warpController.setVisible(state.tool === "gradient" && state.localTool === "warp");
   for (const btn of document.querySelectorAll("[data-local-tool]")) {
     btn.dataset.active = btn.dataset.localTool === state.localTool ? "1" : "0";
   }
@@ -2169,6 +2192,13 @@ canvas.addEventListener("pointerdown", async (event) => {
       if (skinController.onPointerDown(pointerSource(event), event)) {
         canvas.setPointerCapture(event.pointerId);
       }
+    } else if (state.tool === "gradient" && state.localTool === "warp") {
+      // C16：形变笔迹按 W 网格（画布 100% 时即成片坐标）收集，松手经服务事务落定。
+      const point = pointerPoint(event);
+      if (Number.isFinite(point.x) && Number.isFinite(point.y)) {
+        canvas.setPointerCapture(event.pointerId);
+        state.warpStroke = { points: [{ x: point.x, y: point.y }] };
+      }
     } else if (state.tool === "gradient") {
       canvas.setPointerCapture(event.pointerId);
       const point = pointerSource(event);
@@ -2224,6 +2254,15 @@ canvas.addEventListener("pointermove", (event) => {
     return;
   }
   if (state.localTool === "skin" && skinController.onPointerMove(pointerSource(event))) return;
+  if (state.warpStroke) {
+    const point = pointerPoint(event);
+    const last = state.warpStroke.points[state.warpStroke.points.length - 1];
+    if (Number.isFinite(point.x) && Number.isFinite(point.y)
+      && Math.hypot(point.x - last.x, point.y - last.y) >= 2) {
+      state.warpStroke.points.push({ x: point.x, y: point.y });
+    }
+    return;
+  }
   if (!state.pendingPointer) return;
   const drag = state.pendingPointer;
   const doc = current();
@@ -2283,6 +2322,16 @@ async function endPointerDrag() {
 }
 
 canvas.addEventListener("pointerup", async () => {
+  if (state.warpStroke) {
+    const stroke = state.warpStroke;
+    state.warpStroke = null;
+    if (stroke.points.length >= 2) {
+      const radius = Number(doc.getElementById("warp-radius")?.value) || 32;
+      const strength = Number(doc.getElementById("warp-strength")?.value) || 0.5;
+      warpController.addStroke(stroke.points, radius, strength);
+    }
+    return;
+  }
   if (state.localTool === "skin" && skinController.onPointerUp()) return;
   if (state.levelLine) {
     const line = state.levelLine;
@@ -2306,6 +2355,7 @@ canvas.addEventListener("pointerup", async () => {
 });
 canvas.addEventListener("pointercancel", async () => {
   // 捕获丢失＝未完成的手势整笔作废并推进上下文，迟到回执不再呈现
+  if (state.warpStroke) state.warpStroke = null;
   const had = state.pendingPointer;
   state.pendingPointer = null;
   if (state.levelLine) {

@@ -33,6 +33,9 @@ pub struct CompareView {
     /// 本侧确认快照冻结的皮肤精修。
     pub skin: Option<crate::archive::SkinAttachment>,
     pub skin_slot: Option<lumicraft_core::SkinSlot>,
+    /// 本侧确认快照冻结的形变与槽。
+    pub warp: Option<crate::warp::WarpAttachment>,
+    pub warp_slot: Option<lumicraft_core::WarpSlot>,
     /// 本侧已接纳的最大意图；对侧推进不影响这里。
     pub intent_high: u64,
 }
@@ -115,6 +118,8 @@ impl EditorService {
                 person: None,
                 skin: None,
                 skin_slot: record.document.skin.clone(),
+                warp: None,
+                warp_slot: record.document.warp.clone(),
                 intent_high: 0,
             });
         }
@@ -129,13 +134,20 @@ impl EditorService {
                 view.skin_slot.as_ref(),
                 person.as_ref(),
             )?;
-            prepared.push((inputs, local_lut, person, skin));
+            let warp = crate::warp::resolve_warp_attachment(
+                self,
+                &view.snapshot,
+                view.warp_slot.as_ref(),
+                person.as_ref(),
+            )?;
+            prepared.push((inputs, local_lut, person, skin, warp));
         }
-        for (view, (inputs, local_lut, person, skin)) in views.iter_mut().zip(prepared) {
+        for (view, (inputs, local_lut, person, skin, warp)) in views.iter_mut().zip(prepared) {
             view.inputs = inputs;
             view.local_lut = local_lut;
             view.person = person;
             view.skin = skin;
+            view.warp = warp;
         }
         let id = self
             .activation_seq
@@ -250,6 +262,7 @@ impl EditorService {
             view.local_lut.as_ref(),
             view.person.as_ref().map(|attachment| &attachment.binding),
             view.skin.as_ref().map(|attachment| &attachment.binding),
+            view.warp.as_ref().map(|attachment| &attachment.binding),
         )?;
         let pixels = to_srgb8(&delivered, AlphaHandling::Keep);
         let expected = u64::from(pixels.width)

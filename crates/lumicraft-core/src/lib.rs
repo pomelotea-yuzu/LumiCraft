@@ -51,7 +51,7 @@ pub use document::{
     LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument,
     LinearGradient, MAX_QUARTER_TURNS, PERSON_DOCUMENT_SCHEMA_VERSION,
     PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, SKIN_DOCUMENT_SCHEMA_VERSION,
-    ToneCurve, local_exposure_spec, migrate_gradient,
+    ToneCurve, WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec, migrate_gradient,
 };
 pub use exec::{
     Composition, ExecError, execute, execute_composed, execute_full_band,
@@ -112,8 +112,8 @@ pub use tiles::{
 pub use warp::{
     LiquifyStroke, WARP_FEATURE_COUNT, WARP_ITERATION_EPSILON, WARP_LIPSCHITZ_LIMIT,
     WARP_MAX_ITERATIONS, WARP_MAX_STROKE_POINTS, WARP_MAX_STROKES, WARP_MAX_TOTAL_POINTS,
-    WARP_OPERATOR_VERSION, WarpAnchor, WarpError, WarpFeature, WarpField, WarpObject,
-    resample_path,
+    WARP_OPERATOR_VERSION, WarpAnchor, WarpBinding, WarpError, WarpFeature, WarpField, WarpObject,
+    WarpRef, WarpSlot, displacement_pad, extend_warp_canonical, resample_path,
 };
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 
@@ -134,6 +134,9 @@ pub const PERSON_ENGINE_VERSION: &str = "0.7.0";
 
 /// C15 的存档标签：只标记文档含人像精修槽，显影前缀仍按基础语义计算。
 pub const SKIN_ENGINE_VERSION: &str = "0.8.0";
+
+/// C16 的存档标签：只标记文档含形变槽，显影前缀仍按基础语义计算。
+pub const WARP_ENGINE_VERSION: &str = "0.9.0";
 
 /// C07 写出的引擎版本（文档 schema 3，多选区局部调整）。
 pub const PREVIOUS_ENGINE_VERSION: &str = "0.4.0";

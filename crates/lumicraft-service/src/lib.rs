@@ -51,6 +51,8 @@ pub mod sync;
 pub mod trace;
 pub mod trial;
 mod variant_flow;
+pub mod warp;
+pub mod warp_analysis;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -435,6 +437,10 @@ pub struct EditorService {
     skin_slot: Mutex<skin::SkinSlotState>,
     /// C15 隔离测试接线：合成皮肤供应者；产品路径只使用 Vision 适配。
     skin_provider: Mutex<Option<Arc<dyn skin::SkinProvider>>>,
+    /// C16 当前代次的形变候选集；确认提交后才转成档库中的不可变对象。
+    warp_slot: Mutex<crate::warp::WarpSlotState>,
+    /// C16 隔离测试接线：合成形变供应者；产品路径只使用 Vision 适配。
+    warp_provider: Mutex<Option<crate::warp_analysis::SharedWarpProvider>>,
     /// C26 同图比较会话：只持有不可变快照与独立侧别意图。
     compare: Mutex<Option<compare_flow::CompareState>>,
     /// C32 D4：发布尝试键的进程内单调源，与时间组合成跨重启不复用键。
@@ -508,6 +514,8 @@ impl EditorService {
             person_provider: Mutex::new(None),
             skin_slot: Mutex::new(skin::SkinSlotState::default()),
             skin_provider: Mutex::new(None),
+            warp_slot: Mutex::new(crate::warp::WarpSlotState::default()),
+            warp_provider: Mutex::new(None),
             publish_seq: AtomicU64::new(1),
             #[cfg(test)]
             export_probe: Mutex::new(export_probe::ExportProbeSlot::default()),
@@ -1678,13 +1686,20 @@ impl EditorService {
             confirmed.as_ref().and_then(|doc| doc.skin.as_ref()),
             person.as_ref(),
         )?;
-        let plan = RenderPlan::compile_with_skin(
+        let warp = warp::resolve_warp_attachment(
+            self,
+            &snapshot,
+            confirmed.as_ref().and_then(|doc| doc.warp.as_ref()),
+            person.as_ref(),
+        )?;
+        let plan = RenderPlan::compile_with_warp(
             &snapshot,
             RenderTarget::Full,
             &[],
             person.as_ref().map(|attachment| &attachment.binding),
             local_lut.as_ref(),
             skin.as_ref().map(|attachment| &attachment.binding),
+            warp.as_ref().map(|attachment| &attachment.binding),
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -1698,8 +1713,10 @@ impl EditorService {
                 gate.bind_plan(task.id, plan.plan_id);
                 gate.bind_person(task.id, person.clone());
                 gate.bind_skin(task.id, skin.clone());
+                gate.bind_warp(task.id, warp.clone());
                 task.person = person;
                 task.skin = skin;
+                task.warp = warp;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),
@@ -1782,6 +1799,7 @@ impl EditorService {
         local_lut: Option<&lumicraft_core::VerifiedLut>,
         person: Option<&lumicraft_core::PersonMaskBinding>,
         skin: Option<&lumicraft_core::SkinBinding>,
+        warp: Option<&lumicraft_core::WarpBinding>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
         self.render_with(
             source,
@@ -1795,6 +1813,7 @@ impl EditorService {
             local_lut,
             person,
             skin,
+            warp,
             &mut None,
         )
     }
@@ -1815,31 +1834,34 @@ impl EditorService {
         local_lut: Option<&lumicraft_core::VerifiedLut>,
         person: Option<&lumicraft_core::PersonMaskBinding>,
         skin: Option<&lumicraft_core::SkinBinding>,
+        warp: Option<&lumicraft_core::WarpBinding>,
         lease: &mut Option<&mut LeaseSource<'_>>,
     ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
         let plan = if let Some(skin) = skin {
-            RenderPlan::compile_with_skin(snapshot, target, inputs, person, local_lut, Some(skin))?
+            // C16：带皮肤时形变与皮肤共用同一配方（含 BR03 分析Left，仅正式路径）。
+            RenderPlan::compile_with_warp(
+                snapshot,
+                target,
+                inputs,
+                person,
+                local_lut,
+                Some(skin),
+                warp,
+            )?
+        } else if let Some(binding) = analysis {
+            // BR03 测试路径：带分析绑定时仍走专用入口（含测试合成步骤）。
+            RenderPlan::compile_with_analysis_and_local_lut(
+                snapshot,
+                target,
+                inputs,
+                binding.coverage.request(),
+                binding,
+                local_lut,
+            )?
         } else {
-            match (analysis, person) {
-                (Some(binding), _) => RenderPlan::compile_with_analysis_and_local_lut(
-                    snapshot,
-                    target,
-                    inputs,
-                    binding.coverage.request(),
-                    binding,
-                    local_lut,
-                )?,
-                (None, Some(attachment)) => RenderPlan::compile_with_person_and_local_lut(
-                    snapshot,
-                    target,
-                    inputs,
-                    Some(attachment),
-                    local_lut,
-                )?,
-                (None, None) => {
-                    RenderPlan::compile_with_local_lut(snapshot, target, inputs, local_lut)?
-                }
-            }
+            // C16：统一到 compile_with_warp（warp 可为 None），与预览/出票接纳点
+            // 的编译入口完全同源，避免票内 plan_id 与执行重编译不一致。
+            RenderPlan::compile_with_warp(snapshot, target, inputs, person, local_lut, None, warp)?
         };
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
@@ -2703,6 +2725,8 @@ pub struct FrozenExport {
     pub person: Option<person::PersonAttachment>,
     /// C15：票内已核验的确认皮肤精修与驻留租约。
     pub skin: Option<crate::archive::SkinAttachment>,
+    /// C16：票内已核验的确认形变；重取只消费这里的附件。
+    pub warp: Option<crate::warp::WarpAttachment>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

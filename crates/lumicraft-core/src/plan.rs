@@ -29,6 +29,7 @@ use crate::local::LocalRegion;
 use crate::lut::{LocalLutBinding, LocalLutRef, LutError, VerifiedLut};
 use crate::param::{ParamSet, ParamValue, SourceKind};
 use crate::skin::extend_skin_canonical;
+use crate::warp::extend_warp_canonical;
 
 /// 已核对源内容的摘要身份。由 `lumicraft-io` 在字节进、SHA-256 算完之后交进来，
 /// core 自己从不打开文件——这条边界让"按计划重开路径"在类型上不可能出现。
@@ -127,6 +128,9 @@ impl ImageVersions {
             crate::document::SKIN_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::SKIN_ENGINE_VERSION
             }
+            crate::document::WARP_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::WARP_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -138,7 +142,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.skin.is_some() {
+            if document.warp.is_some() {
+                crate::WARP_ENGINE_VERSION.to_string()
+            } else if document.skin.is_some() {
                 crate::SKIN_ENGINE_VERSION.to_string()
             } else if document.local_regions.iter().any(|region| {
                 matches!(region.geometry, crate::local::RegionGeometry::Person { .. })
@@ -304,6 +310,9 @@ pub enum PlanStep {
     Sharpen { amount: f32 },
     /// C15：限域点祛瑕 → 保纹理柔肤 → 肤色。固定在 C08 源阶段后、曲线／LUT 前。
     SkinRefinement,
+    /// C16：离散 W 网格上的逆形变取样（先手动、后自动），在源网格算子之后、
+    /// 构图取样之前。无生效形变时不出现。
+    GeometricWarp,
     /// **显影后**的局部调整：按源坐标权重在线性工作 RGB 上乘 `2^(Σ w×指数)`，alpha 不变。
     ///
     /// 它不算第二次全局曝光（`touches_exposure` 仍为 false）：全局 EV 的"只调一次"审计
@@ -350,6 +359,7 @@ impl PlanStep {
             Self::Texture { .. } => "working.texture",
             Self::Sharpen { .. } => "working.sharpen",
             Self::SkinRefinement => "working.skin_refinement",
+            Self::GeometricWarp => "working.geometric_warp",
             Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
             Self::Composite => "working.composite",
@@ -428,6 +438,12 @@ impl PlanStep {
                 true,
                 "block",
             ),
+            Self::GeometricWarp => (
+                "warp.object",
+                FootprintKind::FiniteNeighborhood,
+                true,
+                "block",
+            ),
             Self::LocalAdjustments => ("none", FootprintKind::PerPixel, false, "block"),
             Self::Curves => ("none", FootprintKind::PerPixel, false, "block"),
             Self::Composite => (
@@ -490,6 +506,8 @@ pub enum PlanError {
     Composite(CompositeError),
     /// C13：本地 LUT 引用与附件不一致、缺附件或步骤数值非法。
     Lut(LutError),
+    /// C16：形变对象非法、不可逆，或绑定与实际源／显影／人物对象不符。
+    Warp(crate::WarpError),
 }
 
 impl core::fmt::Display for PlanError {
@@ -505,6 +523,7 @@ impl core::fmt::Display for PlanError {
             Self::Analysis(error) => write!(f, "analysis.{error}"),
             Self::Composite(error) => write!(f, "composite.{error}"),
             Self::Lut(error) => write!(f, "{error}"),
+            Self::Warp(error) => write!(f, "warp.{error}"),
         }
     }
 }
@@ -568,7 +587,10 @@ impl ImagingSnapshot {
     fn imaging_engine(&self) -> &str {
         if matches!(
             self.versions.engine.as_str(),
-            crate::LUT_ENGINE_VERSION | crate::PERSON_ENGINE_VERSION | crate::SKIN_ENGINE_VERSION
+            crate::LUT_ENGINE_VERSION
+                | crate::PERSON_ENGINE_VERSION
+                | crate::SKIN_ENGINE_VERSION
+                | crate::WARP_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1068,6 +1090,8 @@ pub struct ImageRecipe {
     local_lut: Option<LocalLutBinding>,
     /// C15：已核对的确认皮肤覆盖与精修参数；未启用或全中性时不装配。
     skin: Option<crate::SkinBinding>,
+    /// C16：已核对的形变对象与期望引用；未启用或全中性时不装配。
+    warp: Option<crate::WarpBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -1080,7 +1104,8 @@ impl ImageRecipe {
     /// 有引用却无绑定、引用与绑定不一致、槽位重复或解释不受支持。
     #[allow(
         clippy::too_many_lines,
-        reason = "一次按既有顺序逐项解释并校验绑定，拆开反而会丢掉错误优先级"
+        clippy::too_many_arguments,
+        reason = "一次按既有顺序逐项解释并校验全部绑定，拆开反而会丢掉错误优先级与配对"
     )]
     fn of(
         snapshot: &ImagingSnapshot,
@@ -1090,6 +1115,7 @@ impl ImageRecipe {
         composite: Option<(&CompositeBinding, &AnalysisRequestKey)>,
         local_lut: Option<&VerifiedLut>,
         skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
     ) -> Result<Self, PlanError> {
         let references = &snapshot.external_refs;
         if references.len() > 1 {
@@ -1171,6 +1197,19 @@ impl ImageRecipe {
                 Ok(binding.clone())
             })
             .transpose()?;
+        // C16：形变槽存在时必须交来已核对对象，且绑定源、显影与上游人物对象一致。
+        // 对象本体再编译一次确认一一对应；全中性对象不装配、不追加身份。
+        let warp_binding = warp
+            .filter(|binding| binding.object().is_effective())
+            .map(|binding| {
+                let develop_key = snapshot.develop_key();
+                binding
+                    .validate(snapshot.source.as_hex(), &develop_key, &person_regions)
+                    .map_err(PlanError::Warp)?;
+                binding.object().compile().map_err(PlanError::Warp)?;
+                Ok(binding.clone())
+            })
+            .transpose()?;
         // 复合绑定在曲线后、混色前插入唯一一个类型化步骤；校验请求键与内容自洽。
         let composite_binding = match composite {
             Some((binding, expected)) => {
@@ -1206,6 +1245,15 @@ impl ImageRecipe {
         }
         // 单 LUT 与复合同位：都落在曲线后、混色前；两者并存时复合在前。
         let local_lut_binding = Self::local_lut_step(snapshot, local_lut, &mut steps)?;
+        // C16：形变在源网格算子（含局部增益）之后、构图取样之前。它在 W 像素中心
+        // 反查 q=A(M(w)) 一次取源值，所以必须排在所有 S 域逐像素算子之后。
+        if warp_binding.is_some() {
+            let at = steps
+                .iter()
+                .position(|step| matches!(step, PlanStep::Framing))
+                .unwrap_or(steps.len());
+            steps.insert(at, PlanStep::GeometricWarp);
+        }
         // 白平衡增益与步骤里的带值偏移同源：从编译出的步骤取，不再执行期回读快照。
         let white_balance = steps.iter().find_map(|step| match step {
             PlanStep::OrdinaryWhiteBalance {
@@ -1228,6 +1276,9 @@ impl ImageRecipe {
         if let Some(binding) = skin_binding.as_ref() {
             extend_skin_canonical(&mut canonical, binding);
         }
+        if let Some(binding) = warp_binding.as_ref() {
+            extend_warp_canonical(&mut canonical, binding);
+        }
         if let Some(binding) = composite_binding.as_ref() {
             extend_composite_canonical(&mut canonical, binding);
         }
@@ -1244,6 +1295,11 @@ impl ImageRecipe {
         }
         if let Some(binding) = skin_binding.as_ref() {
             extend_skin_canonical(&mut canonical_no_local, binding);
+        }
+        // C16：形变绑定进全局块键——形变是位置相关的采样，改一个控制值会移动
+        // 所有块的内容，不能像局部笔画那样只失效相交块。
+        if let Some(binding) = warp_binding.as_ref() {
+            extend_warp_canonical(&mut canonical_no_local, binding);
         }
         if let Some(binding) = composite_binding.as_ref() {
             extend_composite_canonical(&mut canonical_no_local, binding);
@@ -1277,6 +1333,7 @@ impl ImageRecipe {
             composite: composite_binding,
             local_lut: local_lut_binding,
             skin: skin_binding,
+            warp: warp_binding,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -1417,6 +1474,11 @@ impl ImageRecipe {
         self.skin.as_ref()
     }
 
+    /// C16：已核对的形变对象；未启用或全中性时恒为 `None`。
+    pub(crate) const fn warp(&self) -> Option<&crate::WarpBinding> {
+        self.warp.as_ref()
+    }
+
     #[cfg(test)]
     pub(crate) const fn probe(&self) -> Option<f32> {
         self.probe
@@ -1452,7 +1514,7 @@ impl ImageRecipe {
         inputs: &[Arc<BoundInput>],
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, None, None, None)
+        Self::of(snapshot, inputs, None, None, None, None, None, None)
     }
 
     /// 带已核验单 LUT 附件的配方编译：文档引用与附件的规范内容、解释必须吻合。
@@ -1468,7 +1530,7 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, None, lut, None)
+        Self::of(snapshot, inputs, None, None, None, lut, None, None)
     }
 
     /// 带已确认分析绑定的配方编译。期望键由服务侧从确切修订独立推导，附件不能自证。
@@ -1489,7 +1551,16 @@ impl ImageRecipe {
         {
             return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
         }
-        Self::of(snapshot, inputs, Some(binding), None, None, None, None)
+        Self::of(
+            snapshot,
+            inputs,
+            Some(binding),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// 带显式复合绑定的配方编译：覆盖度请求键由服务侧独立推导，附件不能自证。
@@ -1510,6 +1581,7 @@ impl ImageRecipe {
             None,
             None,
             Some((binding, expected)),
+            None,
             None,
             None,
         )
@@ -1536,6 +1608,7 @@ impl ImageRecipe {
             Some((binding, expected)),
             lut,
             None,
+            None,
         )
     }
 
@@ -1558,7 +1631,7 @@ impl ImageRecipe {
         {
             return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
         }
-        Self::of(snapshot, inputs, Some(binding), None, None, lut, None)
+        Self::of(snapshot, inputs, Some(binding), None, None, lut, None, None)
     }
 
     /// 同时带分析与复合绑定的窄编译入口（复合夹具可叠加确认蒙版）。
@@ -1589,6 +1662,7 @@ impl ImageRecipe {
             Some((composite, composite_expected)),
             None,
             None,
+            None,
         )
     }
 
@@ -1605,7 +1679,7 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, person, None, lut, None)
+        Self::of(snapshot, inputs, None, person, None, lut, None, None)
     }
 
     /// C15 正式配方入口：人物覆盖、单 LUT 与确认皮肤精修共用一份目标无关配方。
@@ -1622,7 +1696,25 @@ impl ImageRecipe {
         skin: Option<&crate::SkinBinding>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, person, None, lut, skin)
+        Self::of(snapshot, inputs, None, person, None, lut, skin, None)
+    }
+
+    /// C16 正式配方入口：人物覆盖、LUT、皮肤与形变共用一份目标无关配方。
+    /// 形变对象缺失、不可逆或与源／显影／上游人物对象不符都在此明确失败。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_skin`]，外加形变引用或对象不合法。
+    pub fn compile_with_warp(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, person, None, lut, skin, warp)
     }
 }
 
@@ -1766,6 +1858,24 @@ impl RenderPlan {
         skin: Option<&crate::SkinBinding>,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_skin(snapshot, inputs, person, lut, skin)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// C16 正式目标计划入口：确认形变与人物、LUT、皮肤共用同一配方和目标几何。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_warp`] 与目标几何错误。
+    pub fn compile_with_warp(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_warp(snapshot, inputs, person, lut, skin, warp)?;
         Self::from_recipe(recipe, snapshot, target)
     }
 

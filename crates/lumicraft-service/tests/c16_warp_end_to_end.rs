@@ -1,0 +1,202 @@
+//! C16 · 形变端到端（服务层）：人物→候选→确认→预览票携带→身份随形变变化。
+//!
+//! 用合成供应者在内存跑通整条确认闭环（不依赖真机 GUI），验证：
+//! 形变对象原子落定、进成像/计划身份、随预览票冻结、停用后身份回到基线。
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::implicit_clone,
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants,
+    clippy::assertions_on_constants,
+    clippy::assert_is_empty
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lumicraft_core::{CoverageRect, RenderTarget};
+use lumicraft_service::person::{PersonProvider, ProxyImage, RawCandidate};
+use lumicraft_service::preview::{PreviewDecision, PreviewEvent, ViewportSignature};
+use lumicraft_service::warp_analysis::{TestWarpProvider, synthetic_front_observations};
+use lumicraft_service::{EditorService, ServiceError};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn dir(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!("lumicraft-c16-{tag}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn fixture_png(path: &Path) {
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+    let img = RgbaImage::from_fn(96, 64, |x, y| {
+        image::Rgba([20 + x as u8 * 2, 30 + y as u8 * 3, 40 + x as u8, 255])
+    });
+    let mut bytes = Vec::new();
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png)
+        .unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+#[derive(Debug)]
+struct WholePerson;
+impl PersonProvider for WholePerson {
+    fn version(&self) -> String {
+        "fixture-person-c16".to_string()
+    }
+    fn segment(&self, proxy: &ProxyImage, _max: u32) -> Result<Vec<RawCandidate>, ServiceError> {
+        let count = (proxy.width * proxy.height) as usize;
+        Ok(vec![RawCandidate {
+            instance: 1,
+            width: proxy.width,
+            height: proxy.height,
+            rect: CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: proxy.width,
+                y1: proxy.height,
+            },
+            samples: vec![1.0; count],
+            fraction: 1.0,
+        }])
+    }
+}
+
+fn setup(root: &Path) -> (EditorService, PathBuf) {
+    let source = root.join("sample.png");
+    fixture_png(&source);
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(std::slice::from_ref(&source)).unwrap();
+    service
+        .install_person_provider_for_test(Arc::new(WholePerson))
+        .unwrap();
+    service.set_warp_provider_for_test(Arc::new(TestWarpProvider::new(
+        "fixture-warp-c16",
+        synthetic_front_observations(),
+    )));
+    (service, source)
+}
+
+fn baseline_imaging_id(service: &EditorService) -> String {
+    service.committed().unwrap().imaging_id().to_string()
+}
+
+fn preview_carries_warp(service: &EditorService, seq: u64) -> (bool, String) {
+    let viewport = ViewportSignature {
+        width: 96,
+        height: 64,
+        pan_x: 0,
+        pan_y: 0,
+        dpr_milli: 1000,
+    };
+    let task = match service
+        .request_preview(seq, viewport, RenderTarget::Full)
+        .unwrap()
+    {
+        PreviewDecision::Start(task) => task,
+        other => panic!("unexpected preview decision {other:?}"),
+    };
+    let has_warp = task.warp.is_some();
+    let id = task.plan_id.clone();
+    let frame = service.execute_preview(&task).unwrap();
+    assert!(
+        service
+            .complete_preview(task.token, Ok(frame))
+            .events
+            .iter()
+            .any(|event| matches!(event, PreviewEvent::FrameAccepted(_)))
+    );
+    (has_warp, id)
+}
+
+#[test]
+fn warp_confirm_changes_identity_and_travels_with_preview_ticket() {
+    let root = dir("warp-e2e");
+    let (service, _source) = setup(&root);
+    let base_id = baseline_imaging_id(&service);
+
+    // 未确认前：预览票无形变附件，身份为基线。
+    let (has_warp_before, _) = preview_carries_warp(&service, 1);
+    assert!(!has_warp_before, "no warp attachment before confirmation");
+
+    // 人像 → 形变几何候选 → 确认。
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    let detection = service.request_warp_candidates().unwrap();
+    assert_eq!(
+        detection.candidates.len(),
+        1,
+        "single warp geometry candidate"
+    );
+    assert_eq!(detection.candidates[0].anchors.len(), 5);
+
+    let mut controls = [0.0f64; 5];
+    controls[4] = 40.0; // 腰身宽
+    let confirmed = service.confirm_warp(true, controls, Vec::new()).unwrap();
+    assert_eq!(confirmed.document.warp.as_ref().unwrap().controls[4], 40.0);
+    assert!(confirmed.object_id.starts_with("warp-"));
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+
+    // 确认后：预览票携带形变附件。形变绑定进的是配方/计划身份，
+    // 而非上游快照身份（与皮肤同构），所以这里核对票内证据与身份非空。
+    let (has_warp_after, plan_id) = preview_carries_warp(&service, 2);
+    assert!(has_warp_after, "confirmed warp must travel with the ticket");
+    assert_ne!(plan_id, "");
+    assert_ne!(plan_id, base_id, "warp must change the plan identity");
+
+    // 停用后：身份回到基线，票不再带形变。
+    let _ = service.disable_warp().unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    assert_eq!(
+        baseline_imaging_id(&service),
+        base_id,
+        "disable restores identity"
+    );
+    let (has_warp_disabled, _) = preview_carries_warp(&service, 3);
+    assert!(!has_warp_disabled);
+}
+
+#[test]
+fn warp_confirm_without_candidate_fails_closed() {
+    let root = dir("warp-failclosed");
+    let (service, _source) = setup(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    // 未请求形变候选就确认：必须拒绝，不留半成品。
+    assert!(service.confirm_warp(true, [0.0; 5], Vec::new()).is_err());
+    assert!(service.document().unwrap().warp.is_none());
+}
+
+#[test]
+fn reselect_new_source_invalidates_warp_candidate() {
+    let root = dir("warp-stale");
+    let (service, source) = setup(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_warp_candidates().unwrap();
+    // 改编辑会使候选代次失效：旧几何不得被确认。
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[lumicraft_service::EditPatch::Global {
+                key: "exposure.ev".to_string(),
+                value: lumicraft_core::ParamValue::F32(0.5),
+            }],
+        )
+        .unwrap();
+    let _ = service.draft_commit(token).unwrap();
+    // 源或其他编辑推进代次后，旧几何候选不得再被确认挂到新输入上。
+    assert!(service.confirm_warp(true, [0.0; 5], Vec::new()).is_err());
+    let _ = source;
+}

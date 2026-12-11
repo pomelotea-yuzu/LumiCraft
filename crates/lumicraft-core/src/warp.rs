@@ -48,7 +48,7 @@ impl WarpFeature {
 }
 
 /// 形变对象不合法或超容量。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarpError {
     /// 控制值、半径、坐标或轴含非有限值／越界。
     InvalidValue,
@@ -60,6 +60,8 @@ pub enum WarpError {
     NoConvergence,
     /// 解释版本不受支持。
     UnsupportedInterpretation,
+    /// 绑定与实际源／显影／上游人物对象不符。
+    RefMismatch,
 }
 
 impl core::fmt::Display for WarpError {
@@ -70,6 +72,7 @@ impl core::fmt::Display for WarpError {
             Self::NotInvertible => "warp.not_invertible",
             Self::NoConvergence => "warp.no_convergence",
             Self::UnsupportedInterpretation => "warp.unsupported_interpretation",
+            Self::RefMismatch => "warp.ref_mismatch",
         };
         f.write_str(s)
     }
@@ -299,6 +302,51 @@ impl WarpObject {
         }
         bound
     }
+
+    /// 逆位移场的保守最大位移上界（S 像素），供分块足迹外扩。
+    ///
+    /// 自动段位移幅度不超过 `|value|·inner·0.5`；手动段每段不超过
+    /// `strength·radius`，取所有段的合计上界。由此得到的界覆盖任意 `W` 点，
+    /// 执行侧据此把源足迹外扩，保证 `q=A(M(w))` 的 taps 都落在读集内。
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "单笔点数受 WARP_MAX_TOTAL_POINTS 约束，远小于 2^52，f64 精确"
+    )]
+    #[must_use]
+    pub fn max_displacement(&self) -> f64 {
+        let mut bound = 0.0;
+        for anchor in &self.anchors {
+            let value = (self.controls[anchor.feature.index()] / 100.0).abs();
+            bound += value * anchor.inner * 0.5;
+        }
+        for stroke in &self.strokes {
+            if stroke.strength == 0.0 {
+                continue;
+            }
+            let segments = stroke.points.len().saturating_sub(1) as f64;
+            bound += stroke.strength * stroke.radius * segments;
+        }
+        bound
+    }
+}
+
+/// 把位移（S 像素）安全转成足迹外扩整数：向上取整、非负、夹到 u32 上限。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "位移先确认有限且非负，再夹到 u32 可表达范围"
+)]
+#[must_use]
+pub fn displacement_pad(value: f64) -> u32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let ceil = value.ceil();
+    if ceil > f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        ceil as u32
+    }
 }
 
 /// 定距重采样：把任意路径按 `spacing` 变成定距点列，供手动笔迹入库。
@@ -358,6 +406,12 @@ impl WarpField<'_> {
     #[must_use]
     pub fn is_effective(&self) -> bool {
         self.object.is_effective()
+    }
+
+    /// 逆位移的最大幅度（S 像素），供执行侧外扩足迹。
+    #[must_use]
+    pub fn max_displacement(&self) -> f64 {
+        self.object.max_displacement()
     }
 
     /// 手动逆映射 `M(w)`：按确认次序累加局部推移，紧支撑衰减。
@@ -458,4 +512,147 @@ impl WarpField<'_> {
         }
         Err(WarpError::NoConvergence)
     }
+}
+
+/// 文档里的形变槽：按确切方案保存的引用、开关、五个控制值与有界手动笔迹。
+///
+/// 规范对象本体（锚点／支撑／保护）在档库，不内联在文档里；这里只有可编辑值与期望引用。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarpSlot {
+    /// 确认对象 ID（档库对象）；同时是成像身份的一部分。
+    pub object_id: String,
+    /// 确认时冻结的解释版本；与当前分析供应者版本分离。
+    pub interpretation: u32,
+    /// 期望的上游 C14 人物对象；范围替换或停用都不自动改绑。
+    pub person_object_id: String,
+    pub enabled: bool,
+    /// 五个双向控制值，范围 -100…100，0 中性。
+    pub controls: [f64; WARP_FEATURE_COUNT],
+    /// 按确认次序的手动笔迹。
+    pub strokes: Vec<LiquifyStroke>,
+}
+
+impl WarpSlot {
+    /// 全中性：停用、控制值全零、无笔迹。
+    #[must_use]
+    pub fn neutral(&self) -> bool {
+        !self.enabled || (self.controls.iter().all(|v| *v == 0.0) && self.strokes.is_empty())
+    }
+
+    /// 对象期望引用：从确切方案与上游绑定推导，不能由附件自证。
+    #[must_use]
+    pub fn expected_ref(&self, source_hex: &str, develop_key: &str) -> WarpRef {
+        WarpRef {
+            object_id: self.object_id.clone(),
+            interpretation: self.interpretation,
+            person_object_id: self.person_object_id.clone(),
+            source_hex: source_hex.to_string(),
+            develop_key: develop_key.to_string(),
+        }
+    }
+
+    /// 身份规范串：禁用时仍保留引用，避免停用/启用串到同一身份。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        let mut parts = vec![
+            "warp_slot".to_string(),
+            self.object_id.clone(),
+            self.interpretation.to_string(),
+            self.person_object_id.clone(),
+            self.enabled.to_string(),
+        ];
+        for (index, value) in self.controls.iter().enumerate() {
+            parts.push(format!("control={index}:{value}"));
+        }
+        for stroke in &self.strokes {
+            parts.push(format!(
+                "stroke={:.6}:{:.6}:{}",
+                stroke.radius,
+                stroke.strength,
+                stroke.points.len()
+            ));
+            for point in &stroke.points {
+                parts.push(format!("p:{:.6},{:.6}", point.x, point.y));
+            }
+        }
+        parts
+    }
+}
+
+/// 期望引用：从方案推导，随配方核对附件，不由附件自证。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarpRef {
+    pub object_id: String,
+    pub interpretation: u32,
+    pub person_object_id: String,
+    pub source_hex: String,
+    pub develop_key: String,
+}
+
+/// 随配方装配的已核对形变输入：对象本体 + 期望引用。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarpBinding {
+    object: WarpObject,
+    reference: WarpRef,
+}
+
+impl WarpBinding {
+    #[must_use]
+    pub const fn new(object: WarpObject, reference: WarpRef) -> Self {
+        Self { object, reference }
+    }
+
+    #[must_use]
+    pub const fn object(&self) -> &WarpObject {
+        &self.object
+    }
+
+    #[must_use]
+    pub const fn reference(&self) -> &WarpRef {
+        &self.reference
+    }
+
+    /// 核对期望引用与实际源、显影前缀、上游人物对象一致。
+    ///
+    /// # Errors
+    /// 引用不符返回 [`WarpError::RefMismatch`]。
+    pub fn validate(
+        &self,
+        source_hex: &str,
+        develop_key: &str,
+        person_object_ids: &[&str],
+    ) -> Result<(), WarpError> {
+        if self.reference.source_hex != source_hex
+            || self.reference.develop_key != develop_key
+            || !person_object_ids.contains(&self.reference.person_object_id.as_str())
+        {
+            return Err(WarpError::RefMismatch);
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        let mut parts = vec![
+            WARP_OPERATOR_VERSION.to_string(),
+            self.reference.object_id.clone(),
+            self.reference.interpretation.to_string(),
+            self.reference.person_object_id.clone(),
+        ];
+        parts.extend(self.object.canonical());
+        parts
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> String {
+        crate::plan::digest(&self.canonical())
+    }
+}
+
+/// 把形变绑定内容追加到目标无关身份，供 `imaging_id` 与 `plan_id` 共用。
+pub fn extend_warp_canonical(parts: &mut Vec<String>, binding: &WarpBinding) {
+    parts.push("warp".to_string());
+    parts.extend(binding.canonical());
 }

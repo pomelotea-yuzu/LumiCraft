@@ -379,6 +379,7 @@ impl EditorService {
             local_lut.as_ref(),
             person.as_ref(),
             None,
+            None,
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(

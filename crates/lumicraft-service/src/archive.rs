@@ -40,8 +40,9 @@ pub const DB_FILE_NAME: &str = "lumicraft.edits.sqlite3";
 pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// `user_version`：C04 的 1 → C10 加预设表升到 2 → C26 加方案与修订身份升到 3
 /// → C13 加本机 LUT 索引升到 4 → C14 加确认人物覆盖对象升到 5
-/// → C15 加确认皮肤覆盖对象升到 6。档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 6;
+/// → C15 加确认皮肤覆盖对象升到 6 → C16 加确认形变对象升到 7。
+/// 档库版本与文档版本彼此独立。
+pub const ARCHIVE_USER_VERSION: i32 = 7;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
@@ -58,6 +59,8 @@ pub use person_mask::StoredPersonMask;
 
 mod skin_mask;
 pub use skin_mask::{SkinAttachment, StoredSkinMask};
+mod warp_object;
+pub use warp_object::{StoredWarpObject, WarpExpectedRef, assemble_warp_binding};
 
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///

@@ -101,6 +101,8 @@ struct SampleStage<'a> {
     composite: Option<&'a CompositeBinding>,
     /// C13：已核验的单 LUT 步骤；零强度与无槽时为 `None`。
     local_lut: Option<&'a LocalLutBinding>,
+    /// C16：已核对的形变对象；未启用或全中性时为 `None`。
+    warp: Option<&'a crate::WarpBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -113,6 +115,7 @@ impl<'a> SampleStage<'a> {
         external: None,
         composite: None,
         local_lut: None,
+        warp: None,
         #[cfg(test)]
         probe: None,
     };
@@ -128,6 +131,7 @@ impl<'a> SampleStage<'a> {
                 .map(|(_, table, interpretation)| (table.as_ref(), *interpretation)),
             composite: config.composite(),
             local_lut: config.local_lut(),
+            warp: config.warp(),
             #[cfg(test)]
             probe: config.probe(),
         }
@@ -140,6 +144,7 @@ impl<'a> SampleStage<'a> {
             && self.external.is_none()
             && self.composite.is_none()
             && self.local_lut.is_none()
+            && self.warp.is_none()
             && {
                 #[cfg(test)]
                 {
@@ -228,6 +233,44 @@ impl<'a> SampleStage<'a> {
 
 fn luma(rgb: &[f32; 3]) -> f32 {
     0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
+/// C16 D2：把构图前的 W 网格点 `w` 先手动、后自动逆映射到源采样点 `q=A(M(w))`。
+/// 无形变时恒等；形变已经过 plan 编译校验，这里只做查询。
+fn warp_point(warp: Option<&crate::WarpField<'_>>, w: Point) -> Point {
+    warp.map_or(w, |field| field.inverse(w))
+}
+
+/// C16：把源足迹按逆位移上界外扩并夹进图域，保证 `q=A(M(w))` 的所有 taps 落在读集内。
+fn warp_footprint(region: PixelRegion, pad: u32, source: (u32, u32)) -> PixelRegion {
+    if pad == 0 {
+        return region;
+    }
+    let x = region.x.saturating_sub(pad);
+    let y = region.y.saturating_sub(pad);
+    let right = region
+        .x
+        .saturating_add(region.width)
+        .saturating_add(pad)
+        .min(source.0);
+    let bottom = region
+        .y
+        .saturating_add(region.height)
+        .saturating_add(pad)
+        .min(source.1);
+    PixelRegion {
+        x,
+        y,
+        width: right.saturating_sub(x),
+        height: bottom.saturating_sub(y),
+    }
+}
+
+/// 从形变场取足迹外扩像素（向上取整，至少覆盖 1 像素 taps）。
+fn warp_pad(warp: Option<&crate::WarpField<'_>>) -> u32 {
+    warp.map_or(0, |field| {
+        crate::warp::displacement_pad(field.max_displacement())
+    })
 }
 
 /// 保留入口 `Y` 的色度缩放：`RGB = Y + (RGB−Y)·gain`（设计 §3 的浓淡）。
@@ -323,6 +366,8 @@ pub enum ExecError {
     Analysis(AnalysisError),
     /// C13：单 LUT 步骤的数值失败（非有限输入或溢出）。
     Lut(LutError),
+    /// C16：形变对象在编译后仍不可查询。
+    Warp(crate::WarpError),
 }
 
 impl core::fmt::Display for ExecError {
@@ -348,6 +393,7 @@ impl core::fmt::Display for ExecError {
             ),
             Self::Analysis(error) => write!(f, "analysis.{error}"),
             Self::Lut(error) => write!(f, "{error}"),
+            Self::Warp(error) => write!(f, "warp.{error}"),
         }
     }
 }
@@ -583,6 +629,7 @@ fn execute_composed_with_gain(
             external: None,
             composite: None,
             local_lut: None,
+            warp: None,
             #[cfg(test)]
             probe: None,
         },
@@ -617,8 +664,15 @@ fn execute_with(
         )
         .map_err(ExecError::Analysis)?
     };
-    // 有构图角时走反投取样路径：S 上的算子先做完，再按 O 像素中心反查源点。
-    if !composition.framing.is_neutral() {
+    // C16：形变对象在 plan 编译入口已校验，这里重编译只为拿到查询场；
+    // 失败只可能是内部不一致，明确报错而不是静默丢掉形变。
+    let warp = stage
+        .warp
+        .map(|binding| binding.object().compile().map_err(ExecError::Warp))
+        .transpose()?;
+    // 有构图角或形变时走反投取样路径：S 上的算子先做完，再按 O/W 像素中心反查源点。
+    // 形变必须走双线性重采样，不能复用 1:1 零拷贝快路。
+    if !composition.framing.is_neutral() || warp.is_some() {
         return execute_rotated(
             input,
             composition,
@@ -627,6 +681,7 @@ fn execute_with(
             max_pixels,
             stage,
             stages,
+            warp.as_ref(),
         );
     }
     // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
@@ -821,6 +876,10 @@ fn take_window(
 /// - `Full`：内部按 4 MiB 行带切段，逐带取样后拼进成片缓冲，不物化整张旋转中间图；
 /// - `Region`：一片；
 /// - `Fit`：在 O 上做面积平均，每个 G 像素中心反投一次（先取样、后缩放）。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "三条取样路径共用同一组阶段与形变场参数，拆成结构体会掩盖同源关系"
+)]
 fn execute_rotated(
     input: &WorkingImage,
     composition: &Composition,
@@ -829,6 +888,7 @@ fn execute_rotated(
     max_pixels: u64,
     stage: SampleStage<'_>,
     stages: Option<&SourceStages<'_>>,
+    warp: Option<&crate::WarpField<'_>>,
 ) -> Result<WorkingImage, ExecError> {
     let geometry = composition.geometry((input.width(), input.height()))?;
     let output = geometry.output();
@@ -853,8 +913,9 @@ fn execute_rotated(
                     width: output.width,
                     height: rows,
                 };
-                let banded =
-                    sample_rotated(input, &geometry, region, local, stage, stages, max_pixels)?;
+                let banded = sample_rotated(
+                    input, &geometry, region, local, stage, stages, max_pixels, warp,
+                )?;
                 for row in 0..rows as usize {
                     let from = row * banded.stride();
                     let to = (y as usize + row) * stride;
@@ -868,7 +929,9 @@ fn execute_rotated(
         RenderTarget::Region(region) => {
             validate_region(*region, (output.width, output.height))?;
             require_budget((region.width, region.height), max_pixels)?;
-            sample_rotated(input, &geometry, *region, local, stage, stages, max_pixels)
+            sample_rotated(
+                input, &geometry, *region, local, stage, stages, max_pixels, warp,
+            )
         }
         RenderTarget::Fit { width, height } => {
             let out = fit_extent((output.width, output.height), *width, *height);
@@ -887,9 +950,12 @@ fn execute_rotated(
                     stage,
                     stages,
                     max_pixels,
+                    warp,
                 );
             }
-            fit_rotated(input, &geometry, out, local, stage, stages, max_pixels)
+            fit_rotated(
+                input, &geometry, out, local, stage, stages, max_pixels, warp,
+            )
         }
     }
 }
@@ -921,6 +987,10 @@ fn processed_region(
 }
 
 /// 反投取样的主函数：`region` 在 O 上，取样点落在 S 的源足迹里。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "三条取样路径共用同一组阶段与形变场参数，拆成结构体会掩盖同源关系"
+)]
 fn sample_rotated(
     input: &WorkingImage,
     geometry: &FrameGeometry,
@@ -929,6 +999,7 @@ fn sample_rotated(
     stage: SampleStage<'_>,
     stages: Option<&SourceStages<'_>>,
     max_pixels: u64,
+    warp: Option<&crate::WarpField<'_>>,
 ) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
@@ -939,15 +1010,18 @@ fn sample_rotated(
     let grid_region = geometry.output_region_to_grid(region);
     let source = (input.width(), input.height());
     if let Some(footprint) = geometry.source_footprint(grid_region) {
+        // C16：形变把 W 点搬到更远的 q，源足迹按逆位移上界外扩。
+        let footprint = warp_footprint(footprint, warp_pad(warp), source);
         require_budget((footprint.width, footprint.height), max_pixels)?;
         let processed = processed_region(input, footprint, local, stage, stages)?;
-        // 纯 90° 转用整数重排：一次 tap，不做插值
-        let quarter_only = geometry.framing().angle_tenths == 0;
+        // 纯 90° 转用整数重排：仅在无形变时一次 tap；形变要求双线性插值。
+        let quarter_only = warp.is_none() && geometry.framing().angle_tenths == 0;
         for row in 0..region.height as usize {
             for col in 0..region.width as usize {
                 let oy = region.y + u32::try_from(row).map_err(|_| ExecError::Overflow)?;
                 let ox = region.x + u32::try_from(col).map_err(|_| ExecError::Overflow)?;
-                let point = geometry.output_pixel_center_to_source(ox, oy);
+                let w = geometry.output_pixel_center_to_source(ox, oy);
+                let point = warp_point(warp, w);
                 let px = if quarter_only {
                     quarter_turn_sample(&processed, footprint, source, point)
                 } else {
@@ -1063,7 +1137,8 @@ fn bilinear_sample(
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
     clippy::float_arithmetic,
-    reason = "像素累加：中间量用 f64，落回 f32 时值域已由工作图约定限制"
+    clippy::too_many_arguments,
+    reason = "像素累加用 f64 中间量；三条取样路径共用同一组阶段与形变场参数"
 )]
 fn fit_rotated(
     input: &WorkingImage,
@@ -1073,6 +1148,7 @@ fn fit_rotated(
     stage: SampleStage<'_>,
     stages: Option<&SourceStages<'_>>,
     max_pixels: u64,
+    warp: Option<&crate::WarpField<'_>>,
 ) -> Result<WorkingImage, ExecError> {
     let (ow, oh) = out;
     let output = geometry.output();
@@ -1090,7 +1166,7 @@ fn fit_rotated(
     let origin_x = origin.x as u32;
     let origin_y = origin.y as u32;
     let source = (input.width(), input.height());
-    let quarter_only = geometry.framing().angle_tenths == 0;
+    let quarter_only = warp.is_none() && geometry.framing().angle_tenths == 0;
     let band = fit_band_rows(ow, oh)?;
     let mut start = 0u32;
     while start < oh {
@@ -1109,7 +1185,9 @@ fn fit_rotated(
             width: output.width,
             height: u32::try_from(src_hi - src_lo).map_err(|_| ExecError::Overflow)?,
         };
-        let footprint = geometry.source_footprint(grid_region);
+        let footprint = geometry
+            .source_footprint(grid_region)
+            .map(|region| warp_footprint(region, warp_pad(warp), source));
         let processed = match footprint {
             Some(footprint) => {
                 require_budget((footprint.width, footprint.height), max_pixels)?;
@@ -1120,8 +1198,8 @@ fn fit_rotated(
         let mut acc = vec![[0f64; 4]; band_len * ow as usize];
         for gx in 0..output.width {
             for gy in src_lo..src_hi {
-                let point =
-                    geometry.grid_pixel_center_to_source(gx + origin_x, gy as u32 + origin_y);
+                let w = geometry.grid_pixel_center_to_source(gx + origin_x, gy as u32 + origin_y);
+                let point = warp_point(warp, w);
                 let px = match (&processed, footprint) {
                     (Some(processed), Some(footprint)) if quarter_only => {
                         quarter_turn_sample(processed, footprint, source, point)

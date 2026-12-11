@@ -521,14 +521,16 @@ pub(crate) fn compile_plan_with_deps(
     lut: Option<&lumicraft_core::VerifiedLut>,
     person: Option<&PersonAttachment>,
     skin: Option<&lumicraft_core::SkinBinding>,
+    warp: Option<&lumicraft_core::WarpBinding>,
 ) -> Result<RenderPlan, ServiceError> {
-    Ok(RenderPlan::compile_with_skin(
+    Ok(RenderPlan::compile_with_warp(
         snapshot,
         target,
         inputs,
         person.map(|attachment| &attachment.binding),
         lut,
         skin,
+        warp,
     )?)
 }
 

@@ -780,6 +780,7 @@
             <button data-local-tool="brush">画笔</button>
             <button data-local-tool="person">人物</button>
             <button data-local-tool="skin">肤质</button>
+            <button data-local-tool="warp">形变</button>
           </div>
           <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
           <div id="region-list" role="listbox" aria-label="局部选区"></div>
@@ -824,6 +825,28 @@
             </div>
             <div id="skin-spots" role="listbox" aria-label="祛瑕点"></div>
             <p class="tool-hint" id="skin-status">先确认人物范围，再离线识别皮肤；候选不会改动照片。</p>
+          </div>
+          <div id="warp-controls" hidden>
+            <div class="tool-row">
+              <button id="warp-detect" type="button">识别几何</button>
+              <button id="warp-apply" type="button" disabled>确认形变</button>
+              <button id="warp-disable" type="button" disabled>停用</button>
+            </div>
+            <div id="warp-candidates" role="listbox" aria-label="形变几何候选"></div>
+            <div class="tool-row">
+              <label>眼大小<input id="warp-eyeSize" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-eyeSize-out">0</output></label>
+              <label>鼻宽<input id="warp-noseWidth" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-noseWidth-out">0</output></label>
+              <label>嘴宽<input id="warp-mouthWidth" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-mouthWidth-out">0</output></label>
+              <label>下颌宽<input id="warp-jawWidth" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-jawWidth-out">0</output></label>
+              <label>腰身宽<input id="warp-waistWidth" type="range" min="-100" max="100" step="1" value="0" /><output id="warp-waistWidth-out">0</output></label>
+            </div>
+            <div class="tool-row">
+              <label>手推半径<input id="warp-radius" type="range" min="1" max="256" step="1" value="32" /></label>
+              <label>手推强度<input id="warp-strength" type="range" min="0" max="1" step="0.05" value="0.5" /></label>
+              <button id="warp-clear-strokes" type="button">清空手推</button>
+            </div>
+            <div id="warp-strokes" role="listbox" aria-label="手推笔迹"></div>
+            <p class="tool-hint" id="warp-status">先确认人物范围，再离线识别五官与腰身；候选不会改动照片。</p>
           </div>
           <div id="radial-controls" class="tool-row" hidden>
             <label>羽化

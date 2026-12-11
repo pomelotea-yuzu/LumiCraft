@@ -274,7 +274,12 @@ pub fn input_footprint_for(
             crate::SKIN_HALO
         } else {
             0
-        });
+        })
+        // C16：形变把 W 像素反查到 q=A(M(w))，读集要外扩逆位移的最大幅度，
+        // 否则贴在块边的 taps 会读到过期缓存或块外未完成的前序结果。
+        .saturating_add(plan.recipe().warp().map_or(0, |binding| {
+            crate::warp::displacement_pad(binding.object().max_displacement())
+        }));
     let in_grid = match plan.target {
         RenderTarget::Region(_) | RenderTarget::Full => geometry.output_region_to_grid(tile),
         RenderTarget::Fit { .. } => {

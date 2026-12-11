@@ -138,7 +138,7 @@ fn import_index_identity_and_rebind_keep_one_object() {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6); // C15 档库 v6 只加皮肤对象表
+    assert_eq!(version, 7); // C16 档库 v7 只加形变对象表
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM local_lut", [], |r| r.get(0))
         .unwrap();
@@ -170,7 +170,7 @@ fn archive_v3_upgrade_adds_index_only_and_keeps_records() {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6); // C15 档库 v6 只加皮肤对象表
+    assert_eq!(version, 7); // C16 档库 v7 只加形变对象表
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM local_lut", [], |r| r.get(0))
         .unwrap();
@@ -668,7 +668,7 @@ fn two_variant_v3_upgrade_keeps_pointer_revisions_and_needs_no_lut_dependency() 
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6); // C15 档库 v6 只加皮肤对象表
+    assert_eq!(version, 7); // C16 档库 v7 只加形变对象表
     drop(conn);
 
     // 当前指针仍指 B，B 无 LUT，修订与确认文档不变。
