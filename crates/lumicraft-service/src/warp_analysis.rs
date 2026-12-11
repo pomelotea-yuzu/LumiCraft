@@ -246,6 +246,7 @@ pub fn derive_anchors(
     let usable = |part: u32, gate| usable_point(&slots, part, gate, source);
     let face = |part| usable(part, FACE_CONFIDENCE_GATE);
     let mut object = WarpObject::neutral();
+    let mut face_anchors: Vec<WarpAnchor> = Vec::new();
     if let (Some(left), Some(right)) = (face(P_LEFT_EYE), face(P_RIGHT_EYE)) {
         let axis = unit_axis(left, right);
         let eye_span = (left.x - right.x).hypot(left.y - right.y);
@@ -254,7 +255,7 @@ pub fn derive_anchors(
             // 各分摊一半权重，使合计位移／Lipschitz 上界与旧单锚点一致。
             // 两眼中心各自固定，控制只沿局部横轴改变眼宽，不搬动两眼间距。
             for eye in [left, right] {
-                object.anchors.push(WarpAnchor {
+                face_anchors.push(WarpAnchor {
                     feature: WarpFeature::EyeSize,
                     center: eye,
                     axis,
@@ -269,7 +270,7 @@ pub fn derive_anchors(
                 (WarpFeature::JawWidth, face(P_JAW), 1.2),
             ] {
                 if let Some(center) = center {
-                    object.anchors.push(WarpAnchor {
+                    face_anchors.push(WarpAnchor {
                         feature,
                         center,
                         axis,
@@ -281,6 +282,26 @@ pub fn derive_anchors(
             }
         }
     }
+    // Q-018：全强度内区不得超过到最近非目标锚点中心的距离，否则调鼻/嘴/颌会把
+    // 邻近的眼中心一起搬走。收紧到最近中心距离的 0.85 倍，使所有非目标锚点中心
+    // 落在影响区外（位移严格为 0）；位移幅度只由控制值与 along 决定，与 inner
+    // 无关，故目标部位的有效变化不被削弱。只改新派生对象，不动既有存档对象。
+    if face_anchors.len() > 1 {
+        for i in 0..face_anchors.len() {
+            let center = face_anchors[i].center;
+            let nearest = face_anchors
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, other)| (other.center.x - center.x).hypot(other.center.y - center.y))
+                .fold(f64::INFINITY, f64::min);
+            if nearest.is_finite() && nearest > 0.0 {
+                face_anchors[i].outer = face_anchors[i].outer.min(nearest * 0.85);
+                face_anchors[i].inner = face_anchors[i].inner.min(face_anchors[i].outer * 0.5);
+            }
+        }
+    }
+    object.anchors.extend(face_anchors);
     if let (Some(ls), Some(rs), Some(lh), Some(rh)) = (
         face(P_LEFT_SHOULDER),
         face(P_RIGHT_SHOULDER),
@@ -558,6 +579,66 @@ mod tests {
         assert!((waist.center.x - 500.0).abs() < 1e-6);
         assert!(waist.outer > waist.inner);
         assert_eq!(waist.weight, 1.0);
+    }
+
+    #[test]
+    fn face_anchor_radii_leave_every_other_anchor_center_outside_effect() {
+        // Q-018 回归：鼻/嘴/颌的内区曾覆盖到眼中心，调一项就搬走邻点。
+        let object = derive_anchors(&synthetic_front_observations(), (1000, 1000)).unwrap();
+        let face: Vec<_> = object
+            .anchors
+            .iter()
+            .filter(|a| a.feature != WarpFeature::WaistWidth)
+            .collect();
+        assert_eq!(face.len(), 5, "两眼各一 + 鼻/嘴/颌");
+        for (i, anchor) in face.iter().enumerate() {
+            let nearest = face
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, other)| {
+                    (other.center.x - anchor.center.x).hypot(other.center.y - anchor.center.y)
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                anchor.outer < nearest,
+                "{:?} 的影响区不得覆盖最近非目标锚点中心: outer={}, nearest={nearest}",
+                anchor.feature,
+                anchor.outer
+            );
+            assert!(anchor.inner <= anchor.outer * 0.5 + 1e-9);
+        }
+        // 位移幅度只由控制值与 along 决定，收紧半径不削弱目标处的变形。
+        // auto_inverse 在 along=inner 处位移 = value·weight·inner/2。
+        let nose = face
+            .iter()
+            .find(|a| a.feature == WarpFeature::NoseWidth)
+            .unwrap();
+        assert!(nose.inner > 0.0 && nose.outer > nose.inner);
+
+        let mut warped = object.clone();
+        warped.controls[WarpFeature::NoseWidth.index()] = 60.0;
+        let field = warped.compile().unwrap();
+        // 两眼中心属于「非目标锚点」，必须落在作用区外、位移严格为 0。
+        for eye in face.iter().filter(|a| a.feature == WarpFeature::EyeSize) {
+            let moved = field.inverse(eye.center);
+            assert!(
+                (moved.x - eye.center.x).abs() < 1e-9 && (moved.y - eye.center.y).abs() < 1e-9,
+                "{:?} 眼中心被鼻宽控制搬动: {:?} -> {moved:?}",
+                eye.feature,
+                eye.center
+            );
+        }
+        // 鼻侧目标点（沿横轴 inner 距离）仍有可辨位移，收紧半径没有把效果抹掉。
+        let target = Point::new(
+            nose.center.x + nose.axis[0] * nose.inner,
+            nose.center.y + nose.axis[1] * nose.inner,
+        );
+        let moved = field.inverse(target);
+        assert!(
+            (moved.x - target.x).hypot(moved.y - target.y) > 1.0,
+            "鼻宽目标点仍有位移: {target:?} -> {moved:?}"
+        );
     }
 
     #[test]
