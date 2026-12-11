@@ -190,11 +190,11 @@ pub struct DeriveFailure(pub &'static str);
 )]
 pub fn derive_anchors(
     observations: &[WarpObservation],
-    proxy: (u32, u32),
+    source: (u32, u32),
 ) -> Result<WarpObject, DeriveFailure> {
-    let (w, h) = (f64::from(proxy.0), f64::from(proxy.1));
+    let (w, h) = (f64::from(source.0), f64::from(source.1));
     if w <= 0.0 || h <= 0.0 {
-        return Err(DeriveFailure("warp.bad_proxy"));
+        return Err(DeriveFailure("warp.bad_source"));
     }
     let mut slots: [Option<WarpObservation>; 9] = Default::default();
     for obs in observations {

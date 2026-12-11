@@ -399,6 +399,10 @@ impl EditorService {
     /// 有构图角时一律按 RGBA 写出：旧的源网格轴对齐扫描不能证明 G 的区域完全不透明
     /// （细转的角落可能落在源四边形之外），零旋转才保留扫描与 RGB 快路（设计 §D4）。
     fn frame_is_opaque(plan: &RenderPlan, working: &lumicraft_core::WorkingImage) -> bool {
+        // 形变可反查原裁框之外的 taps，裁框采样不能证明输出不透明。
+        if plan.recipe().has_effective_warp() {
+            return false;
+        }
         if !plan.framing().is_neutral() {
             return false;
         }

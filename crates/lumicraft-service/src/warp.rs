@@ -271,7 +271,7 @@ impl crate::EditorService {
                 provider.version()
             });
         let provider_version = format!(
-            "{base_version}|person={}|content={}",
+            "{base_version}|source-coords.2|person={}|content={}",
             person_id,
             person.binding.reference().content_id
         );
@@ -424,9 +424,10 @@ impl crate::EditorService {
             Some(provider) => provider.observe(&proxy)?,
             None => VisionWarpProvider.observe(&proxy)?,
         };
-        let object =
-            crate::warp_analysis::derive_anchors(&observations, (proxy.width, proxy.height))
-                .map_err(|failure| crate::ServiceError::Fault(failure.0))?;
+        // 桥输出的是全代理归一化观测，不是代理像素。按真实源宽高分别回投，
+        // 不能把小代理上的锚点直接当 S；尤其 Fit 取整后两轴比例不一定相同。
+        let object = crate::warp_analysis::derive_anchors(&observations, size)
+            .map_err(|failure| crate::ServiceError::Fault(failure.0))?;
         Ok((object, vec![proxy_lease]))
     }
 

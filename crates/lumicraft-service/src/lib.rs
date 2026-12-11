@@ -1661,12 +1661,19 @@ impl EditorService {
     pub fn submit_export(&self, spec: ExportSpec) -> Result<ExportStart, ServiceError> {
         // 接纳点一次性取会话与确认快照：分两次从可变状态读，换图正好插在中间就会把 A 的
         // 内容绑到 B 的重验路径上（设计 §1）。
-        let (session, snapshot) = {
+        let (session, snapshot, skin_slot, warp_slot) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let document = state
+                .ledger
+                .as_ref()
+                .ok_or(ServiceError::NoSession)?
+                .confirmed();
             (
                 session,
                 state.committed.clone().ok_or(ServiceError::NotCommitted)?,
+                document.skin.clone(),
+                document.warp.clone(),
             )
         };
         if spec.snapshot != snapshot {
@@ -1679,19 +1686,10 @@ impl EditorService {
         }
         let local_lut = self.prepare_local_lut(&snapshot)?;
         let person = person::resolve_person_attachment(self, &snapshot)?;
-        let confirmed = self.document();
-        let skin = skin::resolve_skin_attachment(
-            self,
-            &snapshot,
-            confirmed.as_ref().and_then(|doc| doc.skin.as_ref()),
-            person.as_ref(),
-        )?;
-        let warp = warp::resolve_warp_attachment(
-            self,
-            &snapshot,
-            confirmed.as_ref().and_then(|doc| doc.warp.as_ref()),
-            person.as_ref(),
-        )?;
+        let skin =
+            skin::resolve_skin_attachment(self, &snapshot, skin_slot.as_ref(), person.as_ref())?;
+        let warp =
+            warp::resolve_warp_attachment(self, &snapshot, warp_slot.as_ref(), person.as_ref())?;
         let plan = RenderPlan::compile_with_warp(
             &snapshot,
             RenderTarget::Full,

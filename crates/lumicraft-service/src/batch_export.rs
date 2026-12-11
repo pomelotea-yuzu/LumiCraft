@@ -120,6 +120,8 @@ pub struct ExportTicket {
     pub skin: Option<crate::archive::SkinAttachment>,
     /// C16：接纳时冻结的确认形变；执行与重试只认票内绑定。
     pub warp: Option<crate::warp::WarpAttachment>,
+    /// 原确认槽：仅有效形变保留，退役重取不读取活态方案。
+    pub warp_slot: Option<lumicraft_core::WarpSlot>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -246,7 +248,6 @@ pub struct RetiredTicket {
     pub snapshot: ImagingSnapshot,
     pub skin: Option<crate::archive::SkinAttachment>,
     pub skin_slot: Option<lumicraft_core::SkinSlot>,
-    pub warp: Option<crate::warp::WarpAttachment>,
     pub warp_slot: Option<lumicraft_core::WarpSlot>,
     pub format: OutputFormat,
     pub size: OutputSize,
@@ -499,7 +500,9 @@ impl EditorService {
                     continue;
                 }
             };
-            metadata = metadata.saturating_add(snapshot_json_len(&snapshot));
+            metadata = metadata
+                .saturating_add(snapshot_json_len(&snapshot))
+                .saturating_add(warp_metadata_len(warp_slot.as_ref()));
             if metadata > MAX_TICKET_METADATA_BYTES {
                 return Err(ServiceError::Budget("batch_metadata"));
             }
@@ -574,6 +577,7 @@ impl EditorService {
                 local_lut,
                 person,
                 skin,
+                warp_slot: warp.as_ref().and(warp_slot),
                 warp,
                 format: req.format,
                 size: req.size,
@@ -885,7 +889,9 @@ impl EditorService {
                     continue;
                 }
             };
-            metadata = metadata.saturating_add(snapshot_json_len(&snapshot));
+            metadata = metadata
+                .saturating_add(snapshot_json_len(&snapshot))
+                .saturating_add(warp_metadata_len(prepared.document.warp.as_ref()));
             if metadata > MAX_TICKET_METADATA_BYTES {
                 return Err(ServiceError::Budget("batch_metadata"));
             }
@@ -956,6 +962,7 @@ impl EditorService {
                 local_lut,
                 person,
                 skin,
+                warp_slot: warp.as_ref().and(prepared.document.warp),
                 warp,
                 format: req.format,
                 size: req.size,
@@ -1329,8 +1336,7 @@ impl EditorService {
                                 snapshot: ticket.snapshot.clone(),
                                 skin: ticket.skin.clone(),
                                 skin_slot: None,
-                                warp: ticket.warp.clone(),
-                                warp_slot: None,
+                                warp_slot: ticket.warp_slot.clone(),
                                 format: ticket.format,
                                 size: ticket.size,
                                 plan_id: ticket.plan_id.clone(),
@@ -1499,16 +1505,12 @@ impl EditorService {
         } else {
             None
         };
-        let retry_warp = if original.0.warp.is_some() {
-            crate::warp::resolve_warp_attachment(
-                self,
-                &original.0.snapshot,
-                original.0.warp_slot.as_ref(),
-                retry_person.as_ref(),
-            )?
-        } else {
-            None
-        };
+        let retry_warp = crate::warp::resolve_warp_attachment(
+            self,
+            &original.0.snapshot,
+            original.0.warp_slot.as_ref(),
+            retry_person.as_ref(),
+        )?;
         let retry_plan = crate::person::compile_plan_with_deps(
             &original.0.snapshot,
             retry_target,
@@ -1567,6 +1569,7 @@ impl EditorService {
             person: retry_person,
             skin: retry_skin,
             warp: retry_warp,
+            warp_slot: constraint.warp_slot,
             format: constraint.format,
             size: constraint.size,
             plan_id: constraint.plan_id,
@@ -1645,8 +1648,7 @@ impl EditorService {
                 snapshot: ticket.snapshot.clone(),
                 skin: ticket.skin.clone(),
                 skin_slot: None,
-                warp: None,
-                warp_slot: None,
+                warp_slot: ticket.warp_slot.clone(),
                 format: ticket.format,
                 size: ticket.size,
                 plan_id: ticket.plan_id.clone(),
@@ -1752,6 +1754,7 @@ fn failed_ticket(
         person: None,
         skin: None,
         warp: None,
+        warp_slot: None,
         format: req.format,
         size: req.size,
         plan_id: String::new(),
@@ -1759,6 +1762,19 @@ fn failed_ticket(
         target: PathBuf::new(),
         prepare_failure: Some(reason),
     }
+}
+
+/// 原槽以及在办绑定各有一份笔迹。按有界规范记录计入票元数据。
+fn warp_metadata_len(slot: Option<&lumicraft_core::WarpSlot>) -> usize {
+    slot.map_or(0, |slot| {
+        2048 + slot.object_id.len()
+            + slot.person_object_id.len()
+            + slot
+                .strokes
+                .iter()
+                .map(|stroke| 128 + stroke.points.len() * 64)
+                .sum::<usize>()
+    })
 }
 
 fn snapshot_json_len(snapshot: &ImagingSnapshot) -> usize {

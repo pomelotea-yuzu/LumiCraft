@@ -328,7 +328,7 @@ impl EditorService {
         revision: u64,
         revision_token: &str,
     ) -> Result<ExportStart, ServiceError> {
-        let (session, snapshot) = {
+        let (session, snapshot, skin_slot, warp_slot) = {
             let state = lock(&self.state)?;
             let current = state
                 .binding
@@ -365,21 +365,38 @@ impl EditorService {
             if spec.snapshot != snapshot {
                 return Err(ServiceError::Stale("export_snapshot"));
             }
-            (super::Arc::clone(source), snapshot)
+            (
+                super::Arc::clone(source),
+                snapshot,
+                ledger.confirmed().skin.clone(),
+                ledger.confirmed().warp.clone(),
+            )
         };
         if same_file(&spec.target, &session.path) {
             return Err(ServiceError::Fault("target_is_source"));
         }
         let local_lut = self.prepare_local_lut(&snapshot)?;
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let skin = crate::skin::resolve_skin_attachment(
+            self,
+            &snapshot,
+            skin_slot.as_ref(),
+            person.as_ref(),
+        )?;
+        let warp = crate::warp::resolve_warp_attachment(
+            self,
+            &snapshot,
+            warp_slot.as_ref(),
+            person.as_ref(),
+        )?;
         let plan = crate::person::compile_plan_with_deps(
             &snapshot,
             RenderTarget::Full,
             &[],
             local_lut.as_ref(),
             person.as_ref(),
-            None,
-            None,
+            skin.as_ref().map(|attachment| &attachment.binding),
+            warp.as_ref().map(|attachment| &attachment.binding),
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -392,7 +409,11 @@ impl EditorService {
                 task.plan_id.clone_from(&plan.plan_id);
                 gate.bind_plan(task.id, plan.plan_id);
                 gate.bind_person(task.id, person.clone());
+                gate.bind_skin(task.id, skin.clone());
+                gate.bind_warp(task.id, warp.clone());
                 task.person = person;
+                task.skin = skin;
+                task.warp = warp;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),

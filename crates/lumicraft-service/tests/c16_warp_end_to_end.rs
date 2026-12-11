@@ -295,3 +295,182 @@ fn manual_only_draft_commit_history_and_cold_open_need_no_analysis() {
     assert_eq!(cold.document().unwrap().warp, Some(slot));
     assert_eq!(preview_carries_warp(&cold, 1), (true, final_draft.1));
 }
+
+#[test]
+fn official_single_and_retired_manifest_keep_original_warp() {
+    use lumicraft_service::OutputFormat;
+    use lumicraft_service::batch_export::{
+        BatchExportRequest, BatchItemState, BatchStart, ExportScope, OutputSize,
+    };
+    use lumicraft_service::export::{ExportSpec, ExportStart};
+    use lumicraft_service::export_manifest::ExportManifestRequest;
+
+    let root = dir("official-warp-export");
+    let (service, _) = setup(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_warp_candidates().unwrap();
+    let mut controls = [0.0; 5];
+    controls[4] = 40.0;
+    let confirmed = service.confirm_warp(true, controls, Vec::new()).unwrap();
+    let snapshot = service.committed().unwrap();
+    let variant = service.variant_info().unwrap();
+    let viewport = ViewportSignature {
+        width: 96,
+        height: 64,
+        pan_x: 0,
+        pan_y: 0,
+        dpr_milli: 1000,
+    };
+    let PreviewDecision::Start(preview) = service
+        .request_preview(1, viewport, RenderTarget::Full)
+        .unwrap()
+    else {
+        panic!("预览未接纳");
+    };
+    let reference = service.execute_preview(&preview).unwrap();
+    let single_path = root.join("single.png");
+    let ExportStart::Accepted(single) = service
+        .submit_export_checked(
+            ExportSpec {
+                snapshot,
+                format: OutputFormat::Png,
+                target: single_path.clone(),
+            },
+            &service.current_binding().unwrap(),
+            service.activation_id(),
+            &variant.variant_id,
+            confirmed.revision,
+            &variant.revision_token,
+        )
+        .unwrap()
+    else {
+        panic!("单张未接纳");
+    };
+    assert!(single.warp.is_some());
+    assert_eq!(single.plan_id, preview.plan_id);
+
+    let blocked = root.join("collision");
+    let alternate = root.join("retry");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::create_dir_all(&alternate).unwrap();
+    fs::write(blocked.join("sample.png"), b"existing-file").unwrap();
+    let group = service.workspace_snapshot().unwrap();
+    let photo = group.current.unwrap();
+    let scope = ExportScope::Selected {
+        selected_ids: vec![photo.clone()],
+    };
+    let manifest = service
+        .prepare_export_manifest(&ExportManifestRequest {
+            workspace_id: group.id.clone(),
+            current_photo_id: photo.clone(),
+            activation_id: service.activation_id(),
+            scope: scope.clone(),
+            intent: 1,
+        })
+        .unwrap();
+    let request = BatchExportRequest {
+        workspace_id: group.id,
+        current_photo_id: photo.clone(),
+        activation_id: service.activation_id(),
+        base_revision: confirmed.revision,
+        variant_id: Some(variant.variant_id),
+        base_revision_token: Some(variant.revision_token),
+        target_variants: Vec::new(),
+        scope,
+        format: OutputFormat::Png,
+        size: OutputSize::Original,
+        target_dir: blocked.clone(),
+        target_file: None,
+        manifest_id: Some(manifest.manifest_id),
+    };
+    let BatchStart::Accepted(batch) = service.export_begin(&request).unwrap() else {
+        panic!("清单批项未接纳");
+    };
+    assert_eq!(
+        service.export_ticket_frozen_for_test(&photo).unwrap().1,
+        preview.plan_id
+    );
+
+    // 票内冻结后，活态改成中性，原对象暂时被移出可读范围。
+    assert!(service.disable_warp().unwrap().changed());
+    let archive = service.archive().unwrap();
+    let conn = rusqlite::Connection::open(archive.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE c16_test_saved AS SELECT * FROM warp_object; DELETE FROM warp_object;",
+    )
+    .unwrap();
+    service.run_export(single.id).unwrap();
+    assert_eq!(fs::read(&single_path).unwrap()[25], 6, "有效形变保留 RGBA");
+    assert_eq!(
+        image::open(single_path).unwrap().to_rgba8().as_raw(),
+        &reference.pixels.rgba
+    );
+    let failed = service.export_drive(batch.id).unwrap();
+    assert!(matches!(
+        failed.items[0].state,
+        BatchItemState::Failed {
+            retryable: true,
+            ..
+        }
+    ));
+    assert!(
+        service
+            .export_retry(batch.id, &photo, Some(&alternate))
+            .is_err()
+    );
+    assert_eq!(service.export_status(batch.id).unwrap(), failed);
+    assert!(!alternate.join("sample.png").exists());
+
+    conn.execute_batch("INSERT INTO warp_object SELECT * FROM c16_test_saved;")
+        .unwrap();
+    service
+        .export_retry(batch.id, &photo, Some(&alternate))
+        .unwrap();
+    assert_eq!(
+        service.export_ticket_frozen_for_test(&photo).unwrap().1,
+        preview.plan_id
+    );
+    let done = service.export_drive(batch.id).unwrap();
+    assert!(matches!(
+        done.items[0].state,
+        BatchItemState::Published { .. }
+    ));
+    assert_eq!(
+        image::open(alternate.join("sample.png"))
+            .unwrap()
+            .to_rgba8()
+            .as_raw(),
+        &reference.pixels.rgba
+    );
+    assert_eq!(
+        fs::read(blocked.join("sample.png")).unwrap(),
+        b"existing-file"
+    );
+}
+
+#[test]
+fn candidate_anchors_use_native_source_extent_after_proxy_downscale() {
+    let root = dir("fit-vision-anchor");
+    let path = root.join("tall.png");
+    image::RgbaImage::from_pixel(513, 1409, image::Rgba([40, 60, 110, 255]))
+        .save(&path)
+        .unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(&[path]).unwrap();
+    service
+        .install_person_provider_for_test(Arc::new(WholePerson))
+        .unwrap();
+    service.set_warp_provider_for_test(Arc::new(TestWarpProvider::new(
+        "asymmetric-proxy-c16",
+        synthetic_front_observations(),
+    )));
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    let detection = service.request_warp_candidates().unwrap();
+    let anchors = &detection.candidates[0].anchors;
+    // Nose (0.50, 0.55) 归一化坐标；期待原尺寸，不拿相同算法计算参考。
+    assert!((anchors[1].x - 256.5).abs() <= 1e-9);
+    assert!((anchors[1].y - 634.05).abs() <= 1e-9);
+}
