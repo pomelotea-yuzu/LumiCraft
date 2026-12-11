@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-- [C16 · 人像几何与液化](2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)（实施中、未归档）：独立手推、腰身双向及同修订原尺寸 PNG 已有真机证据；五官、腰身保护、当帧工具联动及共享预算／失效等必验未闭合，见[实施记录](2026-12-10-deliver-portrait-geometry-and-liquify/implementation/README.md)。
+- [C16 · 人像几何与液化](2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)（实施中、未归档）：五官及腰身双向、独立手推、冷开续改及同修订原尺寸 PNG 已有真机证据；作用区保护、当帧工具投影及共用完整矩阵未闭合，见[实施记录](2026-12-10-deliver-portrait-geometry-and-liquify/implementation/README.md)。
 
 ## 已归档与替代记录
 
