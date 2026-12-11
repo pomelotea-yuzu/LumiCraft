@@ -1,0 +1,448 @@
+//! 目标执行计划的编译与解析；配方只解释一次。
+use super::{
+    AnalysisBinding, AnalysisRequestKey, Arc, BoundInput, CompositeBinding, ContrastAdjustment,
+    CropRect, DevelopInputs, Extent, FrameGeometry, Framing, ImageRecipe, ImagingSnapshot,
+    LightAdjustments, LocalRegion, PersonMaskBinding, PlanError, RenderPlan, RenderTarget,
+    ResolveError, SampleTable, SaturationAdjustment, StepContract, TargetDescription, VerifiedLut,
+    VibranceAdjustment, canonical_target, digest,
+};
+
+impl RenderPlan {
+    /// 编译计划：先编目标无关配方，再由同一配方编出这张目标的执行计划。
+    ///
+    /// 走一遍 [`crate::ExposurePlan`]：曝光该落在哪一层由 3.5 那**唯一**的分流点决定，
+    /// 本模块不再自己判源类型，免得出现两套规则。
+    ///
+    /// # Errors
+    ///
+    /// 目标几何不合法，或参数与源类型不匹配。
+    pub fn compile(snapshot: &ImagingSnapshot, target: RenderTarget) -> Result<Self, PlanError> {
+        Self::compile_with_inputs(snapshot, target, &[])
+    }
+
+    /// 带已核对绑定的编译入口。带引用而没绑定、或绑定与引用不一致时明确失败。
+    ///
+    /// # Errors
+    ///
+    /// 目标几何、参数或外部引用不合法。
+    pub fn compile_with_inputs(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile(snapshot, inputs)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 带已核验单 LUT 附件的计划编译：正式预览、比较与出片共用这一条入口。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_local_lut`] 与目标几何错误。
+    pub fn compile_with_local_lut(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_local_lut(snapshot, inputs, lut)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// C14 正式目标计划入口：从同一份带人物与 LUT 的配方编出本目标的执行计划。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_person_and_local_lut`] 与目标几何错误。
+    pub fn compile_with_person_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_person_and_local_lut(snapshot, inputs, person, lut)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// C15 正式目标计划入口：确认皮肤精修与人物、LUT 共用同一配方和目标几何。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_skin`] 与目标几何错误。
+    pub fn compile_with_skin(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_skin(snapshot, inputs, person, lut, skin)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// C16 正式目标计划入口：确认形变与人物、LUT、皮肤共用同一配方和目标几何。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_warp`] 与目标几何错误。
+    pub fn compile_with_warp(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_warp(snapshot, inputs, person, lut, skin, warp)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// C17 正式目标计划入口：把已核对美妆与其余绑定编入同一目标配方。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_makeup`] 与目标几何错误。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_makeup(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+    ) -> Result<Self, PlanError> {
+        let recipe =
+            ImageRecipe::compile_with_makeup(snapshot, inputs, person, lut, skin, warp, makeup)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 带已核对分析结果的窄编译入口。core 只认规范蒙版，不认识供应者、服务代次或
+    /// 激活号；期望键由调用方按实际消费快照导出，交来的结果必须与它逐字段相等。
+    ///
+    /// 内容与映射同时进入 `imaging_id` 与 `plan_id`，显影键不变；无绑定的正式入口
+    /// 沿用旧身份。
+    ///
+    /// # Errors
+    /// 目标几何、参数、外部绑定或分析结果与期望键不符。
+    pub fn compile_with_analysis(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_analysis(snapshot, inputs, expected, binding)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 带复合绑定与单 LUT 的计划编译：复合见证的正式入口。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`RenderPlan::compile_with_composite`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_composite_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        binding: &CompositeBinding,
+        expected: &AnalysisRequestKey,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_composite_and_local_lut(
+            snapshot, inputs, binding, expected, lut,
+        )?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 同时带分析与单 LUT 的计划编译：正式消费的统一入口之一。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`RenderPlan::compile_with_analysis`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_analysis_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_analysis_and_local_lut(
+            snapshot, inputs, expected, binding, lut,
+        )?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 带显式复合绑定的计划编译：正式入口先编配方再编目标。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_composite`] 与目标几何错误。
+    pub fn compile_with_composite(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        binding: &CompositeBinding,
+        expected: &AnalysisRequestKey,
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_composite(snapshot, inputs, binding, expected)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 由一份已编好的配方编译某个目标的执行计划。
+    ///
+    /// 这是两层之间的唯一桥：配方只解释一次，各目标从同一份配方派生，`imaging_id`
+    /// 不变，只有 `plan_id` 随原始目标标签／参数变化。名义身份在接纳时冻结，源尺寸
+    /// 在解码后由 `resolve` 核对落实，不在这里按最终尺寸合并。
+    ///
+    /// # Errors
+    ///
+    /// 目标几何不合法，或参数与源不自洽。
+    fn from_recipe(
+        recipe: ImageRecipe,
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+    ) -> Result<Self, PlanError> {
+        target.validate().map_err(PlanError::Target)?;
+        // 与 3.5 共用规则：非零 EV 必须恰好有一个步骤负责它
+        let ev = snapshot.param_ev();
+        if ev != 0.0 && !recipe.steps.iter().any(|s| s.touches_exposure()) {
+            return Err(PlanError::ParameterNotApplicable("exposure.ev".to_string()));
+        }
+        let mut parts = recipe.canonical.clone();
+        parts.push("target".to_string());
+        parts.push(canonical_target(&target));
+        let plan_id = digest(&parts);
+        Ok(Self {
+            imaging_id: recipe.imaging_id().to_string(),
+            steps: recipe.steps().to_vec(),
+            snapshot: snapshot.clone(),
+            recipe,
+            target,
+            plan_id,
+        })
+    }
+
+    /// 从一份配方直接编目标计划：正式入口先编一次配方、再对多个目标调用它。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_inputs`]。
+    pub fn for_target(
+        recipe: ImageRecipe,
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+    ) -> Result<Self, PlanError> {
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// 本计划的成像配方；执行侧的资源、依赖与带值配置只从这里读取。
+    #[must_use]
+    pub const fn recipe(&self) -> &ImageRecipe {
+        &self.recipe
+    }
+
+    /// 用冻结的目标描述核对解码后的实际工作图尺寸，并落实执行几何。
+    ///
+    /// 接纳时冻结核验源尺寸与原始目标；这里核对计划目标与描述目标一致、实际工作图
+    /// 尺寸与冻结值一致，尺寸不符明确拒绝，绝不给旧票重绑到另一张网格上。落实后的
+    /// 成片尺寸仍来自同一份配方与目标。
+    ///
+    /// # Errors
+    ///
+    /// 计划目标与描述目标不一致，或工作图尺寸与冻结的核验源尺寸不一致。
+    pub fn resolve(
+        &self,
+        description: &TargetDescription,
+        actual: Extent,
+    ) -> Result<Extent, ResolveError> {
+        if self.target != description.target {
+            return Err(ResolveError::TargetMismatch);
+        }
+        if actual != description.verified_source {
+            return Err(ResolveError::SourceExtentMismatch {
+                expected: description.verified_source,
+                actual,
+            });
+        }
+        // 落实成片网格尺寸（构图换宽高时随之变化）；几何错误由调用方按文档错误上报。
+        Ok(self.output_extent(actual).unwrap_or(actual))
+    }
+
+    /// 目标无关的编译配置；执行侧只允许从这里取值。
+    #[must_use]
+    pub(crate) const fn config(&self) -> &ImageRecipe {
+        &self.recipe
+    }
+
+    /// 仅测试：经正常编译入口注入合成色彩步骤，验证扩展接缝。
+    #[cfg(test)]
+    pub(crate) fn compile_with_probe(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        gain: f32,
+    ) -> Result<Self, PlanError> {
+        let mut snapshot = snapshot.clone();
+        snapshot.synthetic_probe = Some(gain);
+        Self::compile(&snapshot, target)
+    }
+
+    /// 计划携带的曲线算子。全中性时为 `None`，执行侧走旁路。
+    #[must_use]
+    pub const fn curves_ops(&self) -> Option<&crate::CurveOps> {
+        self.recipe.curves.as_ref()
+    }
+
+    /// 计划携带的颜色混合算子。全中性时为 `None`。
+    #[must_use]
+    pub const fn mix_ops(&self) -> Option<&crate::ColorMixOps> {
+        self.recipe.mix.as_ref()
+    }
+
+    /// 按源尺寸派生构图几何（预览、导出、PNG 颜色类型判断都走这一份）。
+    ///
+    /// # Errors
+    ///
+    /// 构图角越界，或裁框越出 G／有效源四边形。
+    pub fn geometry(&self, source: Extent) -> Result<FrameGeometry, crate::DocumentError> {
+        if self.recipe.crop.is_some() {
+            FrameGeometry::new(source, self.recipe.framing, self.recipe.crop)
+        } else {
+            FrameGeometry::grid_of(source, self.recipe.framing)
+        }
+    }
+
+    /// 成片网格 O 的尺寸。构图角把宽高换掉时，这个值与源尺寸不同。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::geometry`]。
+    pub fn output_extent(&self, source: Extent) -> Result<Extent, crate::DocumentError> {
+        Ok(self.geometry(source)?.output())
+    }
+
+    /// 阶段名序列，供诊断与"只调一次"审计使用；直接取注册契约的阶段名。
+    #[must_use]
+    pub fn stages(&self) -> Vec<&'static str> {
+        self.steps.iter().map(|s| s.contract().stage).collect()
+    }
+
+    /// 本计划实际采用的算子契约序列；编译与执行共用同一份声明。
+    #[must_use]
+    pub fn contracts(&self) -> Vec<StepContract> {
+        self.steps.iter().map(|s| s.contract()).collect()
+    }
+
+    /// 本计划是否声明了需要源块临时量的算子。
+    #[must_use]
+    pub fn declares_temp(&self) -> bool {
+        self.steps.iter().any(|s| s.contract().uses_temp)
+    }
+
+    /// 显影阶段的上游带值输入：缓存、I/O 与步骤都从这里取值。
+    #[must_use]
+    pub const fn develop_inputs(&self) -> DevelopInputs {
+        self.recipe.develop
+    }
+
+    /// 与 [`Self::develop_inputs`] 同源的显影缓存键。
+    #[must_use]
+    pub fn develop_key(&self) -> String {
+        self.recipe.develop_key.clone()
+    }
+
+    /// 计划里的五光调；全零时为 `None`。
+    #[must_use]
+    pub const fn light_adjustments(&self) -> Option<LightAdjustments> {
+        self.recipe.light
+    }
+
+    /// 计划里的中灰反差；零时为 `None`。
+    #[must_use]
+    pub const fn contrast_adjustment(&self) -> Option<ContrastAdjustment> {
+        self.recipe.contrast
+    }
+
+    /// 计划里的自然饱和度；零时为 `None`。
+    #[must_use]
+    pub const fn vibrance_adjustment(&self) -> Option<VibranceAdjustment> {
+        self.recipe.vibrance
+    }
+
+    /// 计划里的统一饱和度；零时为 `None`。
+    #[must_use]
+    pub const fn saturation_adjustment(&self) -> Option<SaturationAdjustment> {
+        self.recipe.saturation
+    }
+
+    /// 编译后的构图角、裁框、局部选区和修补点；执行侧只认这一份。
+    #[must_use]
+    pub const fn framing(&self) -> Framing {
+        self.recipe.framing
+    }
+
+    #[must_use]
+    pub const fn crop(&self) -> Option<CropRect> {
+        self.recipe.crop
+    }
+
+    #[must_use]
+    pub fn local_regions(&self) -> &[LocalRegion] {
+        &self.recipe.local_regions
+    }
+
+    #[must_use]
+    pub fn repair_spots(&self) -> &[crate::repair::RepairSpot] {
+        &self.recipe.repair_spots
+    }
+
+    /// 活跃邻域阶段的半径表（去雾 → 清晰度 → 纹理）；全默认时为空，不建邻域 scratch。
+    #[must_use]
+    pub fn neighborhood_radii(&self) -> Vec<u32> {
+        self.neighborhood_ops()
+            .map_or_else(Vec::new, crate::neighborhood::NeighborhoodOps::radii)
+    }
+
+    /// 三项质感的带值配置；全默认时为 `None`。
+    #[must_use]
+    pub const fn neighborhood_ops(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
+        self.recipe.neighborhood
+    }
+
+    /// 是否有活跃的 C08 算子：修补点、降噪或锐化。
+    ///
+    /// 为假时源阶段走原有路径，不额外预留执行缓冲；为真时调用方要在分配前申请
+    /// `Work` 租约（设计 D3）。
+    #[must_use]
+    pub fn c08_active(&self) -> bool {
+        if !self.recipe.repair_spots.is_empty() {
+            return true;
+        }
+        self.recipe
+            .neighborhood
+            .is_some_and(|ops| ops.denoise != 0.0 || ops.sharpen != 0.0)
+    }
+
+    /// 本计划消费的已绑定样点表及解释版本；无外部步骤时为 `None`。
+    #[must_use]
+    pub fn external_sample(&self) -> Option<(&SampleTable, u32)> {
+        self.recipe
+            .external()
+            .first()
+            .map(|(_, table, interpretation)| (table.as_ref(), *interpretation))
+    }
+
+    /// 计划里的普通图白平衡增益；RAW 或零偏移时为 `None`。
+    #[must_use]
+    pub const fn ordinary_white_balance_gains(&self) -> Option<[f32; 3]> {
+        self.recipe.white_balance
+    }
+}

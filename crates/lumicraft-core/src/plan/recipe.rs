@@ -1,0 +1,718 @@
+//! 目标无关配方的编译实现；身份与私有状态仍在 plan 所有者一侧。
+use super::{
+    AnalysisBinding, AnalysisError, AnalysisRequestKey, Arc, BoundInput, CompositeBinding,
+    ContrastAdjustment, CropRect, ExternalError, Framing, ImageRecipe, ImagingSnapshot, InputSlot,
+    LightAdjustments, LocalLutBinding, LocalRegion, LutError, PersonMaskBinding, PlanError,
+    PlanStep, SUPPORTED_INTERPRETATIONS, SampleTable, SaturationAdjustment, VerifiedLut,
+    VibranceAdjustment, digest, extend_canonical, extend_composite_canonical,
+    extend_makeup_canonical, extend_person_canonical, extend_skin_canonical, extend_warp_canonical,
+    ordinary_white_balance_gains,
+};
+
+impl ImageRecipe {
+    /// 一次解释快照：既有 getter 的口径逐项收拢到这里，数值核不变。
+    ///
+    /// # Errors
+    ///
+    /// 有引用却无绑定、引用与绑定不一致、槽位重复或解释不受支持。
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "一次按既有顺序逐项解释并校验全部绑定，拆开反而会丢掉错误优先级与配对"
+    )]
+    fn of(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        analysis: Option<&AnalysisBinding>,
+        person: Option<&PersonMaskBinding>,
+        composite: Option<(&CompositeBinding, &AnalysisRequestKey)>,
+        local_lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+    ) -> Result<Self, PlanError> {
+        let references = &snapshot.external_refs;
+        if references.len() > 1 {
+            return Err(PlanError::External(ExternalError::SlotLimit));
+        }
+        if inputs.len() != references.len() {
+            return Err(PlanError::External(ExternalError::MissingBinding));
+        }
+        let mut external = Vec::with_capacity(references.len());
+        for reference in references {
+            if !SUPPORTED_INTERPRETATIONS.contains(&reference.interpretation) {
+                return Err(PlanError::External(
+                    ExternalError::UnsupportedInterpretation,
+                ));
+            }
+            let bound = inputs
+                .iter()
+                .find(|input| input.reference.slot == reference.slot)
+                .ok_or(PlanError::External(ExternalError::MissingBinding))?;
+            if &bound.reference != reference {
+                return Err(PlanError::External(ExternalError::ReferenceMismatch));
+            }
+            if bound.content_id != reference.content_id
+                || bound.table.content_id() != reference.content_id
+            {
+                return Err(PlanError::External(ExternalError::ContentMismatch));
+            }
+            external.push((
+                reference.slot,
+                Arc::clone(&bound.table),
+                reference.interpretation,
+            ));
+        }
+        // C14：方案里有启用的人物区时必须有按确切前缀解析出的附件；附件不能自证。
+        let person_binding = match person {
+            Some(binding) => {
+                if binding.reference().source_hex != snapshot.source.as_hex()
+                    || binding.reference().develop_key != snapshot.develop_key()
+                {
+                    return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
+                }
+                Some(binding.clone())
+            }
+            None => None,
+        };
+        // C14 几何即使局部效果参数全零也仍可被 C15 消费；只按启用与几何有效性判定。
+        let person_regions = snapshot
+            .local_regions
+            .iter()
+            .filter(|region| region.enabled && region.geometry.is_effective())
+            .filter_map(|region| match &region.geometry {
+                crate::local::RegionGeometry::Person { object_id, .. } => Some(object_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if person_regions.is_empty() && person_binding.is_some() {
+            return Err(PlanError::Analysis(AnalysisError::PersonMaskMismatch));
+        }
+        for object_id in &person_regions {
+            let matches = person_binding
+                .as_ref()
+                .is_some_and(|binding| binding.reference().object_id == *object_id);
+            if !matches {
+                return Err(PlanError::Analysis(AnalysisError::MissingPersonObject));
+            }
+        }
+        // C15：槽中期望的人物对象必须与方案一致；皮肤附件不能自证绑定。
+        // 总关或全中性且无点时，不查皮肤对象、不追加身份。
+        let skin_binding = skin
+            .filter(|binding| !binding.params().is_neutral() || !binding.spots().is_empty())
+            .map(|binding| {
+                let reference = binding.mask().reference();
+                if reference.source_hex != snapshot.source.as_hex()
+                    || reference.develop_key != snapshot.develop_key()
+                    || !person_regions.contains(&reference.person_object_id.as_str())
+                {
+                    return Err(PlanError::Analysis(AnalysisError::SkinMaskMismatch));
+                }
+                Ok(binding.clone())
+            })
+            .transpose()?;
+        // C16：形变槽存在时必须交来已核对对象，且绑定源、显影与上游人物对象一致。
+        // 对象本体再编译一次确认一一对应；全中性对象不装配、不追加身份。
+        let warp_binding = warp
+            .filter(|binding| binding.object().is_effective())
+            .map(|binding| {
+                let develop_key = snapshot.develop_key();
+                binding
+                    .validate(snapshot.source.as_hex(), &develop_key, &person_regions)
+                    .map_err(PlanError::Warp)?;
+                binding.object().compile().map_err(PlanError::Warp)?;
+                Ok(binding.clone())
+            })
+            .transpose()?;
+        // C17：全中性槽不查覆盖对象、不追加身份；活跃槽必须与确切人物范围和显影
+        // 前缀吻合，解释版本也必须与槽一致。覆盖内容自洽由 MakeupMask::new 完成。
+        let makeup_binding = makeup
+            .filter(|binding| !binding.params().is_neutral())
+            .map(|binding| {
+                binding
+                    .params()
+                    .validate()
+                    .map_err(|_| PlanError::Analysis(AnalysisError::WeightOutOfRange))?;
+                let reference = binding.mask().reference();
+                if reference.source_hex != snapshot.source.as_hex()
+                    || reference.develop_key != snapshot.develop_key()
+                    || !person_regions.contains(&reference.person_object_id.as_str())
+                {
+                    return Err(PlanError::Analysis(AnalysisError::MakeupMaskMismatch));
+                }
+                if reference.person_range_id.is_empty() || reference.interpretation == 0 {
+                    return Err(PlanError::Analysis(AnalysisError::MakeupMaskMismatch));
+                }
+                Ok(binding.clone())
+            })
+            .transpose()?;
+        // 复合绑定在曲线后、混色前插入唯一一个类型化步骤；校验请求键与内容自洽。
+        let composite_binding = match composite {
+            Some((binding, expected)) => {
+                let develop_key = snapshot.develop_key();
+                binding
+                    .validate(expected, snapshot.source.as_hex(), &develop_key)
+                    .map_err(PlanError::Composite)?;
+                Some(binding.clone())
+            }
+            None => None,
+        };
+        let mut steps = snapshot.steps();
+        if skin_binding.is_some() {
+            // 即使曲线中性也要有确定的锚点：C08 源阶段之后、曲线／LUT 之前。
+            let at = steps
+                .iter()
+                .rposition(|step| {
+                    matches!(
+                        step,
+                        PlanStep::RepairSpots
+                            | PlanStep::Denoise { .. }
+                            | PlanStep::Dehaze { .. }
+                            | PlanStep::Clarity { .. }
+                            | PlanStep::Texture { .. }
+                            | PlanStep::Sharpen { .. }
+                    )
+                })
+                .map_or(0, |index| index + 1);
+            steps.insert(at, PlanStep::SkinRefinement);
+        }
+        if makeup_binding.is_some() {
+            // 与皮肤相同锚点：C08 源阶段之后、曲线／LUT 之前；唇色→腮红在算子内部定序。
+            let at = steps
+                .iter()
+                .rposition(|step| {
+                    matches!(
+                        step,
+                        PlanStep::RepairSpots
+                            | PlanStep::Denoise { .. }
+                            | PlanStep::Dehaze { .. }
+                            | PlanStep::Clarity { .. }
+                            | PlanStep::Texture { .. }
+                            | PlanStep::Sharpen { .. }
+                            | PlanStep::SkinRefinement
+                    )
+                })
+                .map_or(0, |index| index + 1);
+            steps.insert(at, PlanStep::Makeup);
+        }
+        if composite_binding.is_some() {
+            Self::insert_composite_step(&mut steps);
+        }
+        // 单 LUT 与复合同位：都落在曲线后、混色前；两者并存时复合在前。
+        let local_lut_binding = Self::local_lut_step(snapshot, local_lut, &mut steps)?;
+        // C16：形变在源网格算子（含局部增益）之后、构图取样之前。它在 W 像素中心
+        // 反查 q=A(M(w)) 一次取源值，所以必须排在所有 S 域逐像素算子之后。
+        if warp_binding.is_some() {
+            let at = steps
+                .iter()
+                .position(|step| matches!(step, PlanStep::Framing))
+                .unwrap_or(steps.len());
+            steps.insert(at, PlanStep::GeometricWarp);
+        }
+        // 白平衡增益与步骤里的带值偏移同源：从编译出的步骤取，不再执行期回读快照。
+        let white_balance = steps.iter().find_map(|step| match step {
+            PlanStep::OrdinaryWhiteBalance {
+                temperature_offset,
+                tint_offset,
+            } => Some(ordinary_white_balance_gains(
+                *temperature_offset,
+                *tint_offset,
+            )),
+            _ => None,
+        });
+        // 成像身份的规范输入在这里一次性固定；分析与复合绑定同时纳入内容与映射。
+        let mut canonical = snapshot.canonical();
+        if let Some(binding) = analysis {
+            extend_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = person_binding.as_ref() {
+            extend_person_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = skin_binding.as_ref() {
+            extend_skin_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = makeup_binding.as_ref() {
+            extend_makeup_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = warp_binding.as_ref() {
+            extend_warp_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = composite_binding.as_ref() {
+            extend_composite_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = local_lut_binding.as_ref() {
+            canonical.extend(binding.canonical());
+        }
+        // 块键全局部分：同一批绑定，但基础规范串去掉局部笔画区。
+        let mut canonical_no_local = snapshot.canonical_without_local();
+        if let Some(binding) = analysis {
+            extend_canonical(&mut canonical_no_local, binding);
+        }
+        if let Some(binding) = person_binding.as_ref() {
+            extend_person_canonical(&mut canonical_no_local, binding);
+        }
+        if let Some(binding) = skin_binding.as_ref() {
+            extend_skin_canonical(&mut canonical_no_local, binding);
+        }
+        // 形变全量值留在成像/票身份；准确块键由 W→M(W)→S 的局部有序贡献构成。
+        if let Some(binding) = composite_binding.as_ref() {
+            extend_composite_canonical(&mut canonical_no_local, binding);
+        }
+        if let Some(binding) = local_lut_binding.as_ref() {
+            canonical_no_local.extend(binding.canonical());
+        }
+        let imaging_id = digest(&canonical);
+        Ok(Self {
+            steps,
+            develop: snapshot.develop_inputs(),
+            develop_key: snapshot.develop_key(),
+            canonical,
+            canonical_no_local,
+            imaging_id,
+            white_balance,
+            light: snapshot.light_adjustments(),
+            contrast: snapshot.contrast_adjustment(),
+            vibrance: snapshot.vibrance_adjustment(),
+            saturation: snapshot.saturation_adjustment(),
+            neighborhood: snapshot.neighborhood_ops(),
+            curves: crate::CurveOps::from_curves(&snapshot.curves),
+            mix: crate::ColorMixOps::from_mix(&snapshot.color_mix),
+            external,
+            framing: snapshot.framing,
+            crop: snapshot.crop,
+            local_regions: snapshot.local_regions.clone(),
+            repair_spots: snapshot.repair_spots.clone(),
+            analysis: analysis.cloned(),
+            person: person_binding,
+            composite: composite_binding,
+            local_lut: local_lut_binding,
+            skin: skin_binding,
+            warp: warp_binding,
+            makeup: makeup_binding,
+            #[cfg(test)]
+            probe: snapshot.synthetic_probe,
+        })
+    }
+
+    /// 在曲线之后、颜色混合之前插入复合步骤；曲线中性时仍要有确定位置。
+    fn insert_composite_step(steps: &mut Vec<PlanStep>) {
+        let at = match steps.iter().position(|s| matches!(s, PlanStep::Curves)) {
+            Some(curves_at) => curves_at + 1,
+            None => steps
+                .iter()
+                .position(|s| matches!(s, PlanStep::ColorMix))
+                .unwrap_or(steps.len()),
+        };
+        steps.insert(at, PlanStep::Composite);
+    }
+
+    /// 核对文档槽与附件，并在曲线（与复合）之后、颜色混合之前插入单 LUT 步骤。
+    ///
+    /// 零强度与无槽都不编步骤、不追加身份；引用非零强度却缺附件时明确失败。
+    fn local_lut_step(
+        snapshot: &ImagingSnapshot,
+        lut: Option<&VerifiedLut>,
+        steps: &mut Vec<PlanStep>,
+    ) -> Result<Option<LocalLutBinding>, PlanError> {
+        let Some(reference) = snapshot.local_lut.as_ref().filter(|r| r.is_effective()) else {
+            return Ok(None);
+        };
+        let lut = lut.ok_or(PlanError::Lut(LutError::MissingBinding))?;
+        lut.matches(reference).map_err(PlanError::Lut)?;
+        let binding = LocalLutBinding::new(lut.clone(), reference.strength_percent)
+            .map_err(PlanError::Lut)?;
+        let after = steps.iter().rposition(|step| {
+            matches!(step, PlanStep::Curves | PlanStep::Composite) || {
+                #[cfg(test)]
+                {
+                    matches!(step, PlanStep::SyntheticProbe { .. })
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            }
+        });
+        let at = match after {
+            Some(index) => index + 1,
+            None => steps
+                .iter()
+                .position(|step| {
+                    matches!(
+                        step,
+                        PlanStep::ExternalSample { .. }
+                            | PlanStep::ColorMix
+                            | PlanStep::LocalAdjustments
+                            | PlanStep::Framing
+                            | PlanStep::Crop
+                    )
+                })
+                .unwrap_or(steps.len()),
+        };
+        steps.insert(at, PlanStep::LocalLut);
+        Ok(Some(binding))
+    }
+
+    pub(crate) const fn white_balance(&self) -> Option<[f32; 3]> {
+        self.white_balance
+    }
+    pub(crate) const fn light(&self) -> Option<LightAdjustments> {
+        self.light
+    }
+
+    pub(crate) const fn contrast(&self) -> Option<ContrastAdjustment> {
+        self.contrast
+    }
+
+    pub(crate) const fn vibrance(&self) -> Option<VibranceAdjustment> {
+        self.vibrance
+    }
+
+    pub(crate) const fn saturation(&self) -> Option<SaturationAdjustment> {
+        self.saturation
+    }
+
+    pub(crate) const fn neighborhood(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
+        self.neighborhood
+    }
+
+    pub(crate) const fn framing(&self) -> Framing {
+        self.framing
+    }
+
+    pub(crate) const fn crop(&self) -> Option<CropRect> {
+        self.crop
+    }
+
+    pub(crate) fn local_regions(&self) -> &[LocalRegion] {
+        &self.local_regions
+    }
+
+    pub(crate) fn repair_spots(&self) -> &[crate::repair::RepairSpot] {
+        &self.repair_spots
+    }
+
+    pub(crate) const fn curves_ref(&self) -> Option<&crate::CurveOps> {
+        self.curves.as_ref()
+    }
+
+    pub(crate) const fn mix_ref(&self) -> Option<&crate::ColorMixOps> {
+        self.mix.as_ref()
+    }
+
+    pub(crate) fn external(&self) -> &[(InputSlot, Arc<SampleTable>, u32)] {
+        &self.external
+    }
+
+    /// BR03 测试消费者：正式入口未装配时恒为 `None`。
+    pub(crate) const fn analysis(&self) -> Option<&AnalysisBinding> {
+        self.analysis.as_ref()
+    }
+
+    /// C14：已解析的确认人物覆盖；正式入口按方案附件装配。
+    pub(crate) const fn person(&self) -> Option<&PersonMaskBinding> {
+        self.person.as_ref()
+    }
+
+    /// C30：显式复合绑定；无绑定时恒为 `None`。
+    pub(crate) const fn composite(&self) -> Option<&CompositeBinding> {
+        self.composite.as_ref()
+    }
+
+    /// C13：已核验的单 LUT 步骤；零强度与无槽时恒为 `None`。
+    pub(crate) const fn local_lut(&self) -> Option<&LocalLutBinding> {
+        self.local_lut.as_ref()
+    }
+
+    /// C15：已核对的确认皮肤输入；未启用或全中性时恒为 `None`。
+    pub(crate) const fn skin(&self) -> Option<&crate::SkinBinding> {
+        self.skin.as_ref()
+    }
+
+    /// C16：已核对的形变对象；未启用或全中性时恒为 `None`。
+    pub(crate) const fn warp(&self) -> Option<&crate::WarpBinding> {
+        self.warp.as_ref()
+    }
+
+    /// C17：已核对的美妆输入；全中性时恒为 `None`。
+    pub(crate) const fn makeup(&self) -> Option<&crate::MakeupBinding> {
+        self.makeup.as_ref()
+    }
+
+    /// 准确绑定的生效形变会使输出 taps 不再由原裁框的透明度决定。
+    #[must_use]
+    pub const fn has_effective_warp(&self) -> bool {
+        self.warp.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn probe(&self) -> Option<f32> {
+        self.probe
+    }
+
+    /// 成像身份：跨目标恒定，等于编译它的快照（含已绑定依赖）的身份。
+    #[must_use]
+    pub fn imaging_id(&self) -> &str {
+        &self.imaging_id
+    }
+
+    /// 块键用的全局规范身份：含全部绑定但不含局部笔画区（C31）。
+    #[must_use]
+    pub fn canonical_no_local(&self) -> &[String] {
+        &self.canonical_no_local
+    }
+
+    /// 有序的带值步骤表，目标无关。
+    #[must_use]
+    pub fn steps(&self) -> &[PlanStep] {
+        &self.steps
+    }
+
+    /// 显式编译一份目标无关配方：校验快照参数与外部／分析绑定。
+    ///
+    /// 正式入口先编配方，再用同一配方编各目标的执行计划；不再由各入口重复解释快照。
+    ///
+    /// # Errors
+    ///
+    /// 参数与源不自洽、外部引用缺绑定／不一致，或分析结果与期望键不符。
+    pub fn compile(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, None, None, None, None, None, None)
+    }
+
+    /// 带已核验单 LUT 附件的配方编译：文档引用与附件的规范内容、解释必须吻合。
+    ///
+    /// 零强度与无槽都不需要附件，也不会编出步骤；引用非零强度却没有附件时明确失败。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_local_lut(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, None, None, lut, None, None, None)
+    }
+
+    /// 带已确认分析绑定的配方编译。期望键由服务侧从确切修订独立推导，附件不能自证。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile`]，外加分析请求键或内容不匹配。
+    pub fn compile_with_analysis(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        if expected.source_hex != snapshot.source.as_hex()
+            || expected.develop_key != snapshot.develop_key()
+            || binding.coverage.request() != expected
+        {
+            return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
+        }
+        Self::of(
+            snapshot,
+            inputs,
+            Some(binding),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// 带显式复合绑定的配方编译：覆盖度请求键由服务侧独立推导，附件不能自证。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile`]，外加复合资源／分析绑定的形状、内容与请求键不符。
+    pub fn compile_with_composite(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        binding: &CompositeBinding,
+        expected: &AnalysisRequestKey,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(
+            snapshot,
+            inputs,
+            None,
+            None,
+            Some((binding, expected)),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// 带复合绑定与单 LUT 附件的窄编译入口：两者都在曲线后共享配方接缝。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_composite`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_composite_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        binding: &CompositeBinding,
+        expected: &AnalysisRequestKey,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(
+            snapshot,
+            inputs,
+            None,
+            None,
+            Some((binding, expected)),
+            lut,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// 同时带分析绑定与单 LUT 附件的窄编译入口。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_analysis`]，外加 [`PlanError::Lut`]。
+    pub fn compile_with_analysis_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        if expected.source_hex != snapshot.source.as_hex()
+            || expected.develop_key != snapshot.develop_key()
+            || binding.coverage.request() != expected
+        {
+            return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
+        }
+        Self::of(
+            snapshot,
+            inputs,
+            Some(binding),
+            None,
+            None,
+            lut,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// 同时带分析与复合绑定的窄编译入口（复合夹具可叠加确认蒙版）。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_analysis`]，外加复合绑定校验。
+    pub fn compile_with_analysis_and_composite(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        analysis_expected: &AnalysisRequestKey,
+        binding: &AnalysisBinding,
+        composite: &CompositeBinding,
+        composite_expected: &AnalysisRequestKey,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        if analysis_expected.source_hex != snapshot.source.as_hex()
+            || analysis_expected.develop_key != snapshot.develop_key()
+            || binding.coverage.request() != analysis_expected
+        {
+            return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
+        }
+        Self::of(
+            snapshot,
+            inputs,
+            Some(binding),
+            None,
+            Some((composite, composite_expected)),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// C14 正式配方入口：按确切方案解析的人物覆盖与单 LUT 一起进入同一配方。
+    /// 人物附件绑定实际显影前缀；LUT 仍在曲线后、混色前的既有顺序。
+    ///
+    /// # Errors
+    ///
+    /// 有启用人物区却没有附件、附件与实际源／显影不符，或 LUT 引用无附件。
+    pub fn compile_with_person_and_local_lut(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, person, None, lut, None, None, None)
+    }
+
+    /// C15 正式配方入口：人物覆盖、单 LUT 与确认皮肤精修共用一份目标无关配方。
+    /// 皮肤对象缺失、人物依赖不符或点与方案不一致都在此明确失败。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_person_and_local_lut`]，外加皮肤引用或参数不合法。
+    pub fn compile_with_skin(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(snapshot, inputs, None, person, None, lut, skin, None, None)
+    }
+
+    /// C16 正式配方入口：人物覆盖、LUT、皮肤与形变共用一份目标无关配方。
+    /// 形变对象缺失、不可逆或与源／显影／上游人物对象不符都在此明确失败。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_skin`]，外加形变引用或对象不合法。
+    pub fn compile_with_warp(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+    ) -> Result<Self, PlanError> {
+        Self::compile_with_makeup(snapshot, inputs, person, lut, skin, warp, None)
+    }
+
+    /// C17 正式配方入口：人物、LUT、皮肤、形变与美妆共用一份目标无关配方。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_warp`]，外加美妆引用、解释或参数不合法。
+    pub fn compile_with_makeup(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+    ) -> Result<Self, PlanError> {
+        snapshot.validate_params()?;
+        Self::of(
+            snapshot, inputs, None, person, None, lut, skin, warp, makeup,
+        )
+    }
+}
