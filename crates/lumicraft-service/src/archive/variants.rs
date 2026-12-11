@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::makeup_mask::MAKEUP_SCHEMA_SQL;
 use super::person_mask::PERSON_SCHEMA_SQL;
 use super::skin_mask::SKIN_SCHEMA_SQL;
 use super::warp_object::WARP_SCHEMA_SQL;
@@ -157,6 +158,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_skin_mask"))?;
     conn.execute_batch(WARP_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_warp_object"))?;
+    conn.execute_batch(MAKEUP_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_makeup_mask"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -183,7 +186,27 @@ pub(crate) fn migrate_to_current(
     if version < 7 {
         migrate_v7(conn, data_dir, version)?;
     }
+    if version < 8 {
+        migrate_v8(conn, data_dir, version)?;
+    }
     Ok(())
+}
+
+/// v7 → v8：持锁备份后只加确认美妆覆盖表，不迁写方案行或任何既有对象。
+fn migrate_v8(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    if version >= 7 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("makeup_migrate_begin"))?;
+    tx.execute_batch(MAKEUP_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("makeup_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("makeup_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("makeup_migrate_commit"))
 }
 
 /// v6 → v7：持锁备份后只加确认形变对象表，不迁写方案行、人物／皮肤对象或指针。

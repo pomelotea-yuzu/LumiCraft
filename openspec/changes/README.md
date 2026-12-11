@@ -4,9 +4,9 @@
 
 ## 活动提案
 
-- [C17 · 本地美妆](2026-12-11-deliver-local-portrait-makeup/proposal.md)（提案双审放行，2026-12-11；待授权实施）：单人唇色与腮红，13 项任务、4 条必要判据。
-
 ## 已归档与替代记录
+
+- [C17 · 本地美妆](archive/2026-12-11-deliver-local-portrait-makeup/proposal.md)（已归档，2026-12-11）：单人唇色与腮红、已确认范围内的可见部位定位、内建色限域上色、单项复位与冷开续修、三条出片接纳分支冻结。T01–T13 完成，四判据与全门禁绿；Release 同包真样片确认/出片 maxdiff 70、≥2 码值像素 5414，见[交接](archive/2026-12-11-deliver-local-portrait-makeup/HANDOFF.md)与[证据](../../artifacts/c17-verification/probe/T01-conclusion.md)。增量并入新建 [portrait-makeup](../../specs/portrait-makeup/spec.md) 与另三份主 spec；真 GUI 导出按钮自动化未触发，已由 Release 服务同包出片补齐，不代签 C23／C24。
 
 - [UI03 · V2 组图与交付交互收口](archive/2026-12-11-refine-group-delivery-ui/proposal.md)（已归档，2026-12-11）：同组勾选与键盘、同步方案确认、导出选址及原批结果收口。T01–T12 完成，UI03-01～04 由 960×640 Release 真 GUI 串测 16/16 与定向自动化通过，全门禁绿；[实施摘要](archive/2026-12-11-refine-group-delivery-ui/implementation/01-judgement-summary.md)与[证据](../../artifacts/ui03-verification/README.md)。增量规范并入 [folder-workspace](../../specs/folder-workspace/spec.md)、[sync-and-presets](../../specs/sync-and-presets/spec.md) 与 [export-workflow](../../specs/export-workflow/spec.md)。不接管 C22 新功能或 C23／C24 验收。
 

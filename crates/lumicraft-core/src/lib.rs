@@ -19,6 +19,7 @@ pub mod geometry;
 pub mod grid;
 pub mod local;
 pub mod lut;
+pub mod makeup;
 pub mod mix;
 pub mod neighborhood;
 pub mod op;
@@ -50,9 +51,10 @@ pub use document::{
     CurveChannel, CurvePoint, Curves, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument,
     FINE_ANGLE_LIMIT_TENTHS, Framing, GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand,
     LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument,
-    LinearGradient, MAX_QUARTER_TURNS, PERSON_DOCUMENT_SCHEMA_VERSION,
-    PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, SKIN_DOCUMENT_SCHEMA_VERSION,
-    ToneCurve, WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec, migrate_gradient,
+    LinearGradient, MAKEUP_DOCUMENT_SCHEMA_VERSION, MAX_QUARTER_TURNS,
+    PERSON_DOCUMENT_SCHEMA_VERSION, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument,
+    SKIN_DOCUMENT_SCHEMA_VERSION, ToneCurve, WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec,
+    migrate_gradient,
 };
 pub use exec::{
     Composition, ExecError, execute, execute_composed, execute_full_band,
@@ -79,6 +81,12 @@ pub use lut::{
     LOCAL_LUT_CANONICAL_TAG, LOCAL_LUT_CANONICAL_VERSION, LOCAL_LUT_INTERPRETATION,
     LOCAL_LUT_MAX_STRENGTH, LOCAL_LUT_OPERATOR_VERSION, LOCAL_LUT_SHA256_LEN, LocalLutBinding,
     LocalLutRef, LutError, VerifiedLut,
+};
+pub use makeup::{
+    MAKEUP_COVERAGE_RESULT_TYPE, MAKEUP_MAPPING_VERSION, MAKEUP_MASK_SCHEMA_VERSION,
+    MAKEUP_MAX_STRENGTH, MAKEUP_OPERATOR_VERSION, MAKEUP_RESULT_VERSION, MakeupBinding, MakeupMask,
+    MakeupMaskRef, MakeupParams, MakeupPart, MakeupSlot, extend_makeup_canonical,
+    mix_pixel as makeup_mix_pixel, weight_at_pixel as makeup_weight_at_pixel, working_luma,
 };
 pub use mix::ColorMixOps;
 pub use neighborhood::{NeighborhoodOps, SourceStages, source_stage_scratch_bytes};
@@ -143,6 +151,9 @@ pub const SKIN_ENGINE_VERSION: &str = "0.8.0";
 
 /// C16 的存档标签：只标记文档含形变槽，显影前缀仍按基础语义计算。
 pub const WARP_ENGINE_VERSION: &str = "0.9.0";
+
+/// C17 的存档标签：只标记文档含美妆槽，显影前缀仍按基础语义计算。
+pub const MAKEUP_ENGINE_VERSION: &str = "0.10.0";
 
 /// C07 写出的引擎版本（文档 schema 3，多选区局部调整）。
 pub const PREVIOUS_ENGINE_VERSION: &str = "0.4.0";

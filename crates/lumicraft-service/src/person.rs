@@ -525,6 +525,7 @@ pub(crate) fn resolve_person_attachment(
 /// # Errors
 ///
 /// 目标几何、外部绑定、LUT 或人物附件与快照不符。
+#[allow(clippy::too_many_arguments, reason = "正式计划必须一次冻结全部依赖")]
 pub(crate) fn compile_plan_with_deps(
     snapshot: &ImagingSnapshot,
     target: RenderTarget,
@@ -533,8 +534,9 @@ pub(crate) fn compile_plan_with_deps(
     person: Option<&PersonAttachment>,
     skin: Option<&lumicraft_core::SkinBinding>,
     warp: Option<&lumicraft_core::WarpBinding>,
+    makeup: Option<&lumicraft_core::MakeupBinding>,
 ) -> Result<RenderPlan, ServiceError> {
-    Ok(RenderPlan::compile_with_warp(
+    Ok(RenderPlan::compile_with_makeup(
         snapshot,
         target,
         inputs,
@@ -542,6 +544,7 @@ pub(crate) fn compile_plan_with_deps(
         lut,
         skin,
         warp,
+        makeup,
     )?)
 }
 

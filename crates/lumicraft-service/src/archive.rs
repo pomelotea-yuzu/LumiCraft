@@ -42,7 +42,7 @@ pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// → C13 加本机 LUT 索引升到 4 → C14 加确认人物覆盖对象升到 5
 /// → C15 加确认皮肤覆盖对象升到 6 → C16 加确认形变对象升到 7。
 /// 档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 7;
+pub const ARCHIVE_USER_VERSION: i32 = 8;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
@@ -59,6 +59,8 @@ pub use lut_index::{
 mod person_mask;
 pub use person_mask::StoredPersonMask;
 
+mod makeup_mask;
+pub use makeup_mask::{MakeupAttachment, StoredMakeupMask};
 mod skin_mask;
 pub use skin_mask::{SkinAttachment, StoredSkinMask};
 mod warp_object;

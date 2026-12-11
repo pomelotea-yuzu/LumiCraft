@@ -37,6 +37,7 @@ pub mod gesture;
 pub mod ledger;
 pub mod lut;
 mod lut_trial;
+pub mod makeup;
 pub mod patch;
 pub mod person;
 pub mod preset;
@@ -445,6 +446,10 @@ pub struct EditorService {
     skin_slot: Mutex<skin::SkinSlotState>,
     /// C15 隔离测试接线：合成皮肤供应者；产品路径只使用 Vision 适配。
     skin_provider: Mutex<Option<Arc<dyn skin::SkinProvider>>>,
+    /// C17 当前代次的美妆候选集；确认提交后才转成档库中的不可变对象。
+    makeup_slot: Mutex<makeup::MakeupSlotState>,
+    /// C17 隔离测试接线：合成美妆供应者；产品路径只使用 Vision 适配。
+    makeup_provider: Mutex<Option<Arc<dyn makeup::MakeupProvider>>>,
     /// C16 当前代次的形变候选集；确认提交后才转成档库中的不可变对象。
     warp_slot: Mutex<crate::warp::WarpSlotState>,
     /// C16 隔离测试接线：合成形变供应者；产品路径只使用 Vision 适配。
@@ -522,6 +527,8 @@ impl EditorService {
             person_provider: Mutex::new(None),
             skin_slot: Mutex::new(skin::SkinSlotState::default()),
             skin_provider: Mutex::new(None),
+            makeup_slot: Mutex::new(makeup::MakeupSlotState::default()),
+            makeup_provider: Mutex::new(None),
             warp_slot: Mutex::new(crate::warp::WarpSlotState::default()),
             warp_provider: Mutex::new(None),
             publish_seq: AtomicU64::new(1),
@@ -671,6 +678,7 @@ impl EditorService {
     /// 不等 `publish_committed`，因此镜像尚未发布的那段窗口也不会安装旧回执。
     pub(crate) fn analysis_invalidate_locked(&self, state: &mut ServiceState) {
         self.drop_stale_warp_candidate(state);
+        self.drop_stale_makeup_candidate(state);
         let activation = state.activation_id;
         match Self::analysis_key_locked(self, state) {
             Some(key) => state.analysis.invalidate(Some(&key), activation),
@@ -1670,7 +1678,7 @@ impl EditorService {
     pub fn submit_export(&self, spec: ExportSpec) -> Result<ExportStart, ServiceError> {
         // 接纳点一次性取会话与确认快照：分两次从可变状态读，换图正好插在中间就会把 A 的
         // 内容绑到 B 的重验路径上（设计 §1）。
-        let (session, snapshot, skin_slot, warp_slot) = {
+        let (session, snapshot, skin_slot, warp_slot, makeup_slot) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let document = state
@@ -1683,6 +1691,7 @@ impl EditorService {
                 state.committed.clone().ok_or(ServiceError::NotCommitted)?,
                 document.skin.clone(),
                 document.warp.clone(),
+                document.makeup.clone(),
             )
         };
         if spec.snapshot != snapshot {
@@ -1699,7 +1708,13 @@ impl EditorService {
             skin::resolve_skin_attachment(self, &snapshot, skin_slot.as_ref(), person.as_ref())?;
         let warp =
             warp::resolve_warp_attachment(self, &snapshot, warp_slot.as_ref(), person.as_ref())?;
-        let plan = RenderPlan::compile_with_warp(
+        let makeup = makeup::resolve_makeup_attachment(
+            self,
+            &snapshot,
+            makeup_slot.as_ref(),
+            person.as_ref(),
+        )?;
+        let plan = RenderPlan::compile_with_makeup(
             &snapshot,
             RenderTarget::Full,
             &[],
@@ -1707,6 +1722,7 @@ impl EditorService {
             local_lut.as_ref(),
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),
+            makeup.as_ref().map(|attachment| &attachment.binding),
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -1720,9 +1736,11 @@ impl EditorService {
                 gate.bind_plan(task.id, plan.plan_id);
                 gate.bind_person(task.id, person.clone());
                 gate.bind_skin(task.id, skin.clone());
+                gate.bind_makeup(task.id, makeup.clone());
                 gate.bind_warp(task.id, warp.clone());
                 task.person = person;
                 task.skin = skin;
+                task.makeup = makeup;
                 task.warp = warp;
                 Ok(ExportStart::Accepted(task))
             }
@@ -1807,6 +1825,7 @@ impl EditorService {
         person: Option<&lumicraft_core::PersonMaskBinding>,
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
+        makeup: Option<&lumicraft_core::MakeupBinding>,
     ) -> Result<RenderedWork, ServiceError> {
         self.render_with(
             source,
@@ -1821,6 +1840,7 @@ impl EditorService {
             person,
             skin,
             warp,
+            makeup,
             &mut None,
         )
     }
@@ -1842,18 +1862,13 @@ impl EditorService {
         person: Option<&lumicraft_core::PersonMaskBinding>,
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
+        makeup: Option<&lumicraft_core::MakeupBinding>,
         lease: &mut Option<&mut LeaseSource<'_>>,
     ) -> Result<RenderedWork, ServiceError> {
-        let plan = if let Some(skin) = skin {
-            // C16：带皮肤时形变与皮肤共用同一配方（含 BR03 分析Left，仅正式路径）。
-            RenderPlan::compile_with_warp(
-                snapshot,
-                target,
-                inputs,
-                person,
-                local_lut,
-                Some(skin),
-                warp,
+        let plan = if skin.is_some() || makeup.is_some() {
+            // C17：皮肤与美妆共用同一正式配方；形变与 BR03 绑定沿用同一目标。
+            RenderPlan::compile_with_makeup(
+                snapshot, target, inputs, person, local_lut, skin, warp, makeup,
             )?
         } else if let Some(binding) = analysis {
             // BR03 测试路径：带分析绑定时仍走专用入口（含测试合成步骤）。
@@ -2980,6 +2995,8 @@ pub struct FrozenExport {
     pub skin: Option<crate::archive::SkinAttachment>,
     /// C16：票内已核验的确认形变；重取只消费这里的附件。
     pub warp: Option<crate::warp::WarpAttachment>,
+    /// C17：票内已核验的确认美妆；重取从原槽重新核验。
+    pub makeup: Option<crate::archive::MakeupAttachment>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

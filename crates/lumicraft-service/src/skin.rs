@@ -40,12 +40,13 @@ const MAX_POINTS: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct FaceRect {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    confidence: f32,
-    roll: f32,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) confidence: f32,
+    #[allow(dead_code)]
+    pub(crate) roll: f32,
 }
 
 #[allow(unsafe_code)]
@@ -117,6 +118,22 @@ pub(crate) struct Landmark {
 pub(crate) struct FaceObservation {
     pub(crate) rect: FaceRect,
     pub(crate) points: Vec<Landmark>,
+}
+
+/// 原始桥接观测：保留点序与溢出／截断状态，供 C17 等消费者独立判定。
+#[derive(Debug, Clone)]
+pub(crate) struct LandmarkObservation {
+    pub(crate) face: FaceObservation,
+    /// 关键点收集达到上限后仍有未收点；观测不可用于需要完整轮廓的部位。
+    pub(crate) overflow: bool,
+    /// 人脸列表被容量截断；不能归属为单人。
+    pub(crate) truncated_faces: bool,
+}
+
+#[derive(Debug, Default)]
+struct LandmarkCollector {
+    points: Vec<Landmark>,
+    overflow: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -209,10 +226,93 @@ unsafe extern "C" fn collect_point(
     let Some(part) = LandmarkPart::from_code(part) else {
         return;
     };
-    let points = unsafe { &mut *(ctx.cast::<Vec<Landmark>>()) };
-    if points.len() < MAX_POINTS {
-        points.push(Landmark { face, part, x, y });
+    let collector = unsafe { &mut *(ctx.cast::<LandmarkCollector>()) };
+    if collector.points.len() < MAX_POINTS {
+        collector.points.push(Landmark { face, part, x, y });
+    } else {
+        collector.overflow = true;
     }
+}
+
+/// 原始 Vision 观测；非 macOS 或平台不可用时 fail closed。
+///
+/// # Errors
+/// 平台不可用、无人脸、多脸、列表截断或关键点不足。
+#[allow(
+    unused_assignments,
+    reason = "非 macOS 构建没有桥接返回码，截断标记保持默认值"
+)]
+pub(crate) fn observe_landmarks(proxy: &ProxyImage) -> Result<LandmarkObservation, ServiceError> {
+    if !VisionSkinProvider::available() {
+        return Err(ServiceError::Fault("skin.provider_unavailable"));
+    }
+    let mut faces = vec![
+        FaceRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            confidence: 0.0,
+            roll: 0.0,
+        };
+        MAX_FACES as usize
+    ];
+    let mut collector = LandmarkCollector {
+        points: Vec::with_capacity(MAX_POINTS),
+        overflow: false,
+    };
+    let mut count = 0u32;
+    let mut truncated = false;
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(unsafe_code)]
+        let code = unsafe {
+            lc_vision_face_landmarks(
+                proxy.rgba.as_ptr(),
+                proxy.width,
+                proxy.height,
+                MAX_FACES,
+                faces.as_mut_ptr(),
+                std::ptr::from_mut(&mut count),
+                collect_point,
+                std::ptr::from_mut(&mut collector).cast::<c_void>(),
+            )
+        };
+        if code == 1 {
+            return Err(ServiceError::Fault("skin.provider_unavailable"));
+        }
+        if code == 2 || count == 0 {
+            return Err(ServiceError::Fault("skin.no_face"));
+        }
+        truncated = code == 4;
+        if code != 0 && code != 4 {
+            return Err(ServiceError::Fault("skin.landmark_failed"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (&mut faces, &mut count, &mut collector);
+        return Err(ServiceError::Fault("skin.provider_unavailable"));
+    }
+    if count > 1 {
+        return Err(ServiceError::Fault("skin.multiple_faces"));
+    }
+    let face = FaceObservation {
+        rect: faces[0],
+        points: collector
+            .points
+            .into_iter()
+            .filter(|point| point.face == 0)
+            .collect(),
+    };
+    if face.rect.width <= 0.0 || face.rect.height <= 0.0 || face.points.len() < 24 {
+        return Err(ServiceError::Fault("skin.landmark_insufficient"));
+    }
+    Ok(LandmarkObservation {
+        face,
+        overflow: collector.overflow,
+        truncated_faces: truncated,
+    })
 }
 
 impl SkinProvider for VisionSkinProvider {
@@ -221,63 +321,8 @@ impl SkinProvider for VisionSkinProvider {
     }
 
     fn analyze(&self, proxy: &ProxyImage, person: &CoverageMap) -> Result<RawSkin, ServiceError> {
-        if !Self::available() {
-            return Err(ServiceError::Fault("skin.provider_unavailable"));
-        }
-        let mut faces = vec![
-            FaceRect {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-                confidence: 0.0,
-                roll: 0.0,
-            };
-            MAX_FACES as usize
-        ];
-        let mut points: Vec<Landmark> = Vec::with_capacity(MAX_POINTS);
-        let mut count = 0u32;
-        #[cfg(target_os = "macos")]
-        {
-            #[allow(unsafe_code)]
-            let code = unsafe {
-                lc_vision_face_landmarks(
-                    proxy.rgba.as_ptr(),
-                    proxy.width,
-                    proxy.height,
-                    MAX_FACES,
-                    faces.as_mut_ptr(),
-                    std::ptr::from_mut(&mut count),
-                    collect_point,
-                    std::ptr::from_mut(&mut points).cast::<c_void>(),
-                )
-            };
-            match code {
-                0 | 4 => {}
-                1 => return Err(ServiceError::Fault("skin.provider_unavailable")),
-                2 => return Err(ServiceError::Fault("skin.no_face")),
-                _ => return Err(ServiceError::Fault("skin.landmark_failed")),
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = &mut faces;
-            return Err(ServiceError::Fault("skin.provider_unavailable"));
-        }
-        if count == 0 {
-            return Err(ServiceError::Fault("skin.no_face"));
-        }
-        if count > 1 {
-            return Err(ServiceError::Fault("skin.multiple_faces"));
-        }
-        let face = FaceObservation {
-            rect: faces[0],
-            points: points.into_iter().filter(|point| point.face == 0).collect(),
-        };
-        if face.rect.width <= 0.0 || face.rect.height <= 0.0 || face.points.len() < 24 {
-            return Err(ServiceError::Fault("skin.landmark_insufficient"));
-        }
-        derive_skin(proxy, person, &face)
+        let observed = observe_landmarks(proxy)?;
+        derive_skin(proxy, person, &observed.face)
     }
 }
 

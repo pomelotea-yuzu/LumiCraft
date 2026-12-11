@@ -160,6 +160,8 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 **依赖**：C14；需外部资源时用 C13 的本机绑定。**交付**：在已确认的单人范围内按部位调妆容，看到作用区及强度，可逐项撤回。**不做**：素材商城、云端生成、照搬私有素材或另建加载／渲染路径。
 
+**OpenSpec**：[C17 归档提案与交接](../../openspec/changes/archive/2026-12-11-deliver-local-portrait-makeup/proposal.md)。T01–T13 完成、四判据与门禁全绿；Release 同包真样片出片与中性对照 maxdiff 70、≥2 码值像素 5414，边界见其 HANDOFF。
+
 **候选验收（L13）**：
 
 - `C17-01`：正面、侧面及单人部位遮挡的代表样片中，妆容不误染相邻区域。

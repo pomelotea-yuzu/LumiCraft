@@ -103,6 +103,8 @@ impl EditorService {
         let local_lut = self.prepare_local_lut(&snapshot)?;
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
         let document = self.document();
+        // C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。
+        let makeup_document = self.candidate_document();
         let skin = crate::skin::resolve_skin_attachment(
             self,
             &snapshot,
@@ -115,9 +117,15 @@ impl EditorService {
             observed_warp.as_ref(),
             person.as_ref(),
         )?;
+        let makeup = crate::makeup::resolve_makeup_attachment(
+            self,
+            &snapshot,
+            makeup_document.as_ref().and_then(|doc| doc.makeup.as_ref()),
+            person.as_ref(),
+        )?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
-        let plan = RenderPlan::compile_with_warp(
+        let plan = RenderPlan::compile_with_makeup(
             &snapshot,
             target,
             &inputs,
@@ -125,6 +133,7 @@ impl EditorService {
             local_lut.as_ref(),
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),
+            makeup.as_ref().map(|attachment| &attachment.binding),
         )?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
@@ -138,6 +147,7 @@ impl EditorService {
             local_lut,
             person.clone(),
             skin.clone(),
+            makeup.clone(),
             warp.clone(),
             None,
             None,
@@ -304,6 +314,8 @@ impl EditorService {
         let local_lut = self.prepare_local_lut(&snapshot)?;
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
         let document = self.document();
+        // C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。
+        let makeup_document = self.candidate_document();
         let skin = crate::skin::resolve_skin_attachment(
             self,
             &snapshot,
@@ -316,9 +328,15 @@ impl EditorService {
             observed_warp.as_ref(),
             person.as_ref(),
         )?;
+        let makeup = crate::makeup::resolve_makeup_attachment(
+            self,
+            &snapshot,
+            makeup_document.as_ref().and_then(|doc| doc.makeup.as_ref()),
+            person.as_ref(),
+        )?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
-        let plan = RenderPlan::compile_with_warp(
+        let plan = RenderPlan::compile_with_makeup(
             &snapshot,
             target,
             &inputs,
@@ -326,6 +344,7 @@ impl EditorService {
             local_lut.as_ref(),
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),
+            makeup.as_ref().map(|attachment| &attachment.binding),
         )?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
@@ -339,6 +358,7 @@ impl EditorService {
             local_lut,
             person.clone(),
             skin.clone(),
+            makeup.clone(),
             warp.clone(),
             None,
             None,
@@ -413,6 +433,7 @@ impl EditorService {
             task.person.as_ref().map(|attachment| &attachment.binding),
             task.skin.as_ref().map(|attachment| &attachment.binding),
             task.warp.as_ref().map(|attachment| &attachment.binding),
+            task.makeup.as_ref().map(|attachment| &attachment.binding),
         )?;
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。

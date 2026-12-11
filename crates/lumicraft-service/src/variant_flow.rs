@@ -397,6 +397,7 @@ impl EditorService {
             person.as_ref(),
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),
+            None,
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -414,6 +415,7 @@ impl EditorService {
                 task.person = person;
                 task.skin = skin;
                 task.warp = warp;
+                task.makeup = None;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),

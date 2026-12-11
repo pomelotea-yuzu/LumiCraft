@@ -44,6 +44,8 @@ pub const PERSON_DOCUMENT_SCHEMA_VERSION: u32 = 6;
 pub const SKIN_DOCUMENT_SCHEMA_VERSION: u32 = 7;
 /// C16：文档含已确认形变槽的存档 schema；仍可与精修、人物区、LUT 共存。
 pub const WARP_DOCUMENT_SCHEMA_VERSION: u32 = 8;
+/// C17：文档含美妆槽（即使两项全零）时写 v9，无槽沿用旧版本。
+pub const MAKEUP_DOCUMENT_SCHEMA_VERSION: u32 = 9;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -882,6 +884,10 @@ pub struct EditDocument {
     /// 有界手动笔迹；规范形变对象本体在档库，不内联在文档里。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warp: Option<crate::WarpSlot>,
+    /// C17：当前方案的确认美妆槽。只有引用、部位可用性、解释与两项强度；
+    /// 覆盖对象本体在档库，不内联在文档里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub makeup: Option<crate::MakeupSlot>,
 }
 
 impl Default for EditDocument {
@@ -898,6 +904,7 @@ impl Default for EditDocument {
             local_lut: None,
             skin: None,
             warp: None,
+            makeup: None,
         }
     }
 }
@@ -922,6 +929,7 @@ impl EditDocument {
             && self.local_lut.is_none()
             && self.skin.is_none()
             && self.warp.is_none()
+            && self.makeup.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -950,10 +958,21 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
+    /// 选中或清除美妆槽，并同步文档 schema 标签。
+    #[must_use]
+    pub fn with_makeup(mut self, slot: Option<crate::MakeupSlot>) -> Self {
+        self.makeup = slot;
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含美妆槽 v9，含形变槽 v8，含精修槽 v7，
+    /// 含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.warp.is_some() {
+        if self.makeup.is_some() {
+            crate::MAKEUP_DOCUMENT_SCHEMA_VERSION
+        } else if self.warp.is_some() {
             crate::WARP_DOCUMENT_SCHEMA_VERSION
         } else if self.skin.is_some() {
             crate::SKIN_DOCUMENT_SCHEMA_VERSION
@@ -1004,6 +1023,19 @@ impl EditDocument {
             for spot in &slot.spots {
                 spot.validate(extent)
                     .map_err(|_| DocumentError::Malformed)?;
+            }
+        }
+        if let Some(slot) = self.makeup.as_ref() {
+            slot.params
+                .validate()
+                .map_err(|_| DocumentError::Malformed)?;
+            if slot.object_id.is_empty()
+                || slot.provider_version.is_empty()
+                || slot.person_range_id.is_empty()
+                || slot.interpretation == 0
+                || !(slot.lip_available || slot.blush_available)
+            {
+                return Err(DocumentError::Malformed);
             }
         }
         if let Some(slot) = self.warp.as_ref() {
@@ -1103,6 +1135,7 @@ impl EditDocument {
             && normalized.color_mix.is_neutral()
             && normalized.local_lut.is_none()
             && normalized.skin.is_none()
+            && normalized.makeup.is_none()
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -1145,6 +1178,9 @@ impl EditDocument {
             parts.extend(slot.canonical());
         }
         if let Some(slot) = self.warp.as_ref() {
+            parts.extend(slot.canonical());
+        }
+        if let Some(slot) = self.makeup.as_ref() {
             parts.extend(slot.canonical());
         }
         parts
@@ -1326,6 +1362,7 @@ impl C06Document {
             local_lut: None,
             skin: None,
             warp: None,
+            makeup: None,
         }
     }
 }
@@ -1401,6 +1438,7 @@ impl PreviousDocument {
             local_lut: None,
             skin: None,
             warp: None,
+            makeup: None,
         }
     }
 }

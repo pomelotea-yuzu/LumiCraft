@@ -69,6 +69,8 @@ pub struct ExportTask {
     pub person: Option<crate::person::PersonAttachment>,
     /// C15：入场时冻结的确认皮肤精修与驻留租约；执行时只认这里的附件。
     pub skin: Option<crate::archive::SkinAttachment>,
+    /// C17：入场时冻结的确认美妆；执行与重取只认这里的附件。
+    pub makeup: Option<crate::archive::MakeupAttachment>,
     /// C16：入场时冻结的确认形变；执行时只认这里的附件。
     pub warp: Option<crate::warp::WarpAttachment>,
 }
@@ -160,6 +162,7 @@ impl ExportGate {
             person: None,
             skin: None,
             warp: None,
+            makeup: None,
         };
         self.in_flight = Some(task.clone());
         ExportStart::Accepted(task)
@@ -189,6 +192,14 @@ impl ExportGate {
             && task.id == id
         {
             task.warp = warp;
+        }
+    }
+
+    pub fn bind_makeup(&mut self, id: u64, makeup: Option<crate::archive::MakeupAttachment>) {
+        if let Some(task) = self.in_flight.as_mut()
+            && task.id == id
+        {
+            task.makeup = makeup;
         }
     }
 

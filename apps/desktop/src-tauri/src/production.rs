@@ -25,6 +25,7 @@ pub(crate) mod edit;
 pub(crate) mod export;
 pub(crate) mod fix07_probe;
 pub(crate) mod lut;
+pub(crate) mod makeup;
 pub(crate) mod person;
 pub(crate) mod presets;
 pub(crate) mod preview;

@@ -795,6 +795,7 @@
             <button data-local-tool="brush">画笔</button>
             <button data-local-tool="person">人物</button>
             <button data-local-tool="skin">肤质</button>
+            <button data-local-tool="makeup">美妆</button>
             <button data-local-tool="warp">自动几何</button>
             <button data-local-tool="liquify">手动液化</button>
           </div>
@@ -841,6 +842,27 @@
             </div>
             <div id="skin-spots" role="listbox" aria-label="祛瑕点"></div>
             <p class="tool-hint" id="skin-status">先确认人物范围，再离线识别皮肤；候选不会改动照片。</p>
+          </div>
+          <div id="makeup-controls" hidden>
+            <div class="tool-row">
+              <button id="makeup-detect" type="button">识别妆容部位</button>
+              <button id="makeup-apply" type="button" disabled>应用候选</button>
+              <button id="makeup-disable" type="button" disabled>移除美妆</button>
+            </div>
+            <div id="makeup-candidates" role="listbox" aria-label="妆容部位候选"></div>
+            <div class="tool-row">
+              <label>唇色
+                <input id="makeup-lip" type="range" min="0" max="100" step="1" value="0" />
+                <output id="makeup-lip-out">0</output>
+              </label>
+              <button id="makeup-reset-lip" type="button" disabled>复位唇色</button>
+              <label>腮红
+                <input id="makeup-blush" type="range" min="0" max="100" step="1" value="0" />
+                <output id="makeup-blush-out">0</output>
+              </label>
+              <button id="makeup-reset-blush" type="button" disabled>复位腮红</button>
+            </div>
+            <p class="tool-hint" id="makeup-status">先确认人物范围，再离线识别；候选不改动照片。</p>
           </div>
           <div id="warp-controls" hidden>
             <div id="warp-automatic" hidden>

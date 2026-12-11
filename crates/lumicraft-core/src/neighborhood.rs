@@ -273,6 +273,8 @@ pub struct SourceStages<'a> {
     pub repair: Option<RepairResolver<'a>>,
     /// C15：已核对的确认皮肤输入；只在活跃精修存在时装配。
     pub skin: Option<&'a crate::SkinBinding>,
+    /// C17：已核对的美妆输入；只在两项强度非零时装配。
+    pub makeup: Option<&'a crate::MakeupBinding>,
     /// 执行期的中止检查：在源块之间与修补候选之间被查询。
     pub cancel: Option<&'a dyn Fn() -> bool>,
 }
@@ -283,6 +285,7 @@ impl core::fmt::Debug for SourceStages<'_> {
             .field("ops", &self.ops)
             .field("repair", &self.repair.is_some())
             .field("skin", &self.skin.is_some())
+            .field("makeup", &self.makeup.is_some())
             .field("cancel", &self.cancel.is_some())
             .finish()
     }
@@ -312,7 +315,8 @@ impl<'a> SourceStages<'a> {
         let ops = config.neighborhood().unwrap_or_default();
         let spots = config.repair_spots();
         let skin = config.skin();
-        if ops.is_identity() && spots.is_empty() && skin.is_none() {
+        let makeup = config.makeup();
+        if ops.is_identity() && spots.is_empty() && skin.is_none() && makeup.is_none() {
             return None;
         }
         Some(Self {
@@ -323,6 +327,7 @@ impl<'a> SourceStages<'a> {
                 Some(RepairResolver::new(input, spots))
             },
             skin,
+            makeup,
             cancel: None,
         })
     }
@@ -418,6 +423,15 @@ fn process_core_dyn(
             stages,
             apply_point,
         );
+    }
+    if let Some(makeup) = stages.makeup {
+        for y in core.y..core.y + core.height {
+            for x in core.x..core.x + core.width {
+                let mut px = current.get(x, y);
+                crate::makeup_mix_pixel(makeup, &mut px, x, y);
+                current.set(x, y, px);
+            }
+        }
     }
     let mut out = Vec::with_capacity(area(core));
     for y in core.y..core.y + core.height {
@@ -646,6 +660,7 @@ fn post_c08_pixel(
             .map(|resolver| RepairResolver::new(image, resolver.spots())),
         cancel: None,
         skin: None,
+        makeup: None,
     };
     let core = PixelRegion {
         x,
@@ -1531,6 +1546,7 @@ mod tests {
                 cancel: None,
 
                 skin: None,
+                makeup: None,
             },
             |_| {},
         )
@@ -1609,6 +1625,7 @@ mod tests {
             cancel: Some(&cancel),
 
             skin: None,
+            makeup: None,
         };
         let error = process_core(&image, core, &stages, |_| {}).unwrap_err();
         assert!(matches!(error, ExecError::Cancelled), "块之间必须可中止");
@@ -1902,6 +1919,7 @@ mod tests {
                     cancel: None,
 
                     skin: None,
+                    makeup: None,
                 },
                 |_| {},
             )

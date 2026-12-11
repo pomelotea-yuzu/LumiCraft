@@ -36,6 +36,9 @@ pub struct CompareView {
     /// 本侧确认快照冻结的形变与槽。
     pub warp: Option<crate::warp::WarpAttachment>,
     pub warp_slot: Option<lumicraft_core::WarpSlot>,
+    /// 本侧确认快照冻结的美妆与轻量槽。
+    pub makeup: Option<crate::archive::MakeupAttachment>,
+    pub makeup_slot: Option<lumicraft_core::MakeupSlot>,
     /// 本侧已接纳的最大意图；对侧推进不影响这里。
     pub intent_high: u64,
 }
@@ -120,6 +123,8 @@ impl EditorService {
                 skin_slot: record.document.skin.clone(),
                 warp: None,
                 warp_slot: record.document.warp.clone(),
+                makeup: None,
+                makeup_slot: record.document.makeup.clone(),
                 intent_high: 0,
             });
         }
@@ -140,14 +145,23 @@ impl EditorService {
                 view.warp_slot.as_ref(),
                 person.as_ref(),
             )?;
-            prepared.push((inputs, local_lut, person, skin, warp));
+            let makeup = crate::makeup::resolve_makeup_attachment(
+                self,
+                &view.snapshot,
+                view.makeup_slot.as_ref(),
+                person.as_ref(),
+            )?;
+            prepared.push((inputs, local_lut, person, skin, warp, makeup));
         }
-        for (view, (inputs, local_lut, person, skin, warp)) in views.iter_mut().zip(prepared) {
+        for (view, (inputs, local_lut, person, skin, warp, makeup)) in
+            views.iter_mut().zip(prepared)
+        {
             view.inputs = inputs;
             view.local_lut = local_lut;
             view.person = person;
             view.skin = skin;
             view.warp = warp;
+            view.makeup = makeup;
         }
         let id = self
             .activation_seq
@@ -235,7 +249,7 @@ impl EditorService {
             TaskPriority::Normal,
             Duration::from_secs(2),
         )?;
-        let plan = RenderPlan::compile_with_warp(
+        let plan = RenderPlan::compile_with_makeup(
             &view.snapshot,
             target,
             &view.inputs,
@@ -243,6 +257,7 @@ impl EditorService {
             view.local_lut.as_ref(),
             view.skin.as_ref().map(|attachment| &attachment.binding),
             view.warp.as_ref().map(|attachment| &attachment.binding),
+            view.makeup.as_ref().map(|attachment| &attachment.binding),
         )?;
         let delivered = self.render(
             &session.source,
@@ -257,6 +272,7 @@ impl EditorService {
             view.person.as_ref().map(|attachment| &attachment.binding),
             view.skin.as_ref().map(|attachment| &attachment.binding),
             view.warp.as_ref().map(|attachment| &attachment.binding),
+            view.makeup.as_ref().map(|attachment| &attachment.binding),
         )?;
         let expected = u64::from(delivered.image.width())
             .checked_mul(u64::from(delivered.image.height()))

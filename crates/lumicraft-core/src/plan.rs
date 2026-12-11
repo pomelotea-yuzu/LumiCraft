@@ -27,6 +27,7 @@ use crate::geometry::{Extent, FrameGeometry};
 use crate::grid::PixelRegion;
 use crate::local::LocalRegion;
 use crate::lut::{LocalLutBinding, LocalLutRef, LutError, VerifiedLut};
+use crate::makeup::extend_makeup_canonical;
 use crate::param::{ParamSet, ParamValue, SourceKind};
 use crate::skin::extend_skin_canonical;
 use crate::warp::extend_warp_canonical;
@@ -105,6 +106,7 @@ impl ImageVersions {
     /// - schema 4（C08）：engine 0.5.0；
     /// - schema 5–8（C13/C14/C15/C16）：LUT、人物、皮肤和形变分别匹配各自的版本。
     ///
+    /// schema 9（C17）只标记美妆槽；混搭一律拒绝，不做"照着新语义猜"。
     /// 混搭（旧文档配新引擎、或新文档配旧引擎）一律拒绝，不做"照着新语义猜"。
     #[must_use]
     pub fn accepts_document_schema(&self, schema: u32) -> bool {
@@ -132,6 +134,9 @@ impl ImageVersions {
             crate::document::WARP_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::WARP_ENGINE_VERSION
             }
+            crate::document::MAKEUP_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::MAKEUP_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -143,7 +148,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.warp.is_some() {
+            if document.makeup.is_some() {
+                crate::MAKEUP_ENGINE_VERSION.to_string()
+            } else if document.warp.is_some() {
                 crate::WARP_ENGINE_VERSION.to_string()
             } else if document.skin.is_some() {
                 crate::SKIN_ENGINE_VERSION.to_string()
@@ -311,6 +318,8 @@ pub enum PlanStep {
     Sharpen { amount: f32 },
     /// C15：限域点祛瑕 → 保纹理柔肤 → 肤色。固定在 C08 源阶段后、曲线／LUT 前。
     SkinRefinement,
+    /// C17：源网格上的唇色→腮红限域上色，固定在 C15 肤质之后、曲线／LUT 之前。
+    Makeup,
     /// C16：离散 W 网格上的逆形变取样（先手动、后自动），在源网格算子之后、
     /// 构图取样之前。无生效形变时不出现。
     GeometricWarp,
@@ -360,6 +369,7 @@ impl PlanStep {
             Self::Texture { .. } => "working.texture",
             Self::Sharpen { .. } => "working.sharpen",
             Self::SkinRefinement => "working.skin_refinement",
+            Self::Makeup => "working.makeup",
             Self::GeometricWarp => "working.geometric_warp",
             Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
@@ -439,6 +449,7 @@ impl PlanStep {
                 true,
                 "block",
             ),
+            Self::Makeup => ("makeup.coverage", FootprintKind::PerPixel, false, "block"),
             Self::GeometricWarp => (
                 "warp.object",
                 FootprintKind::FiniteNeighborhood,
@@ -592,6 +603,7 @@ impl ImagingSnapshot {
                 | crate::PERSON_ENGINE_VERSION
                 | crate::SKIN_ENGINE_VERSION
                 | crate::WARP_ENGINE_VERSION
+                | crate::MAKEUP_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1093,6 +1105,8 @@ pub struct ImageRecipe {
     skin: Option<crate::SkinBinding>,
     /// C16：已核对的形变对象与期望引用；未启用或全中性时不装配。
     warp: Option<crate::WarpBinding>,
+    /// C17：已核对的美妆覆盖与两项强度；全中性时不装配、不追加身份。
+    makeup: Option<crate::MakeupBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -1117,6 +1131,7 @@ impl ImageRecipe {
         local_lut: Option<&VerifiedLut>,
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
     ) -> Result<Self, PlanError> {
         let references = &snapshot.external_refs;
         if references.len() > 1 {
@@ -1211,6 +1226,28 @@ impl ImageRecipe {
                 Ok(binding.clone())
             })
             .transpose()?;
+        // C17：全中性槽不查覆盖对象、不追加身份；活跃槽必须与确切人物范围和显影
+        // 前缀吻合，解释版本也必须与槽一致。覆盖内容自洽由 MakeupMask::new 完成。
+        let makeup_binding = makeup
+            .filter(|binding| !binding.params().is_neutral())
+            .map(|binding| {
+                binding
+                    .params()
+                    .validate()
+                    .map_err(|_| PlanError::Analysis(AnalysisError::WeightOutOfRange))?;
+                let reference = binding.mask().reference();
+                if reference.source_hex != snapshot.source.as_hex()
+                    || reference.develop_key != snapshot.develop_key()
+                    || !person_regions.contains(&reference.person_object_id.as_str())
+                {
+                    return Err(PlanError::Analysis(AnalysisError::MakeupMaskMismatch));
+                }
+                if reference.person_range_id.is_empty() || reference.interpretation == 0 {
+                    return Err(PlanError::Analysis(AnalysisError::MakeupMaskMismatch));
+                }
+                Ok(binding.clone())
+            })
+            .transpose()?;
         // 复合绑定在曲线后、混色前插入唯一一个类型化步骤；校验请求键与内容自洽。
         let composite_binding = match composite {
             Some((binding, expected)) => {
@@ -1240,6 +1277,25 @@ impl ImageRecipe {
                 })
                 .map_or(0, |index| index + 1);
             steps.insert(at, PlanStep::SkinRefinement);
+        }
+        if makeup_binding.is_some() {
+            // 与皮肤相同锚点：C08 源阶段之后、曲线／LUT 之前；唇色→腮红在算子内部定序。
+            let at = steps
+                .iter()
+                .rposition(|step| {
+                    matches!(
+                        step,
+                        PlanStep::RepairSpots
+                            | PlanStep::Denoise { .. }
+                            | PlanStep::Dehaze { .. }
+                            | PlanStep::Clarity { .. }
+                            | PlanStep::Texture { .. }
+                            | PlanStep::Sharpen { .. }
+                            | PlanStep::SkinRefinement
+                    )
+                })
+                .map_or(0, |index| index + 1);
+            steps.insert(at, PlanStep::Makeup);
         }
         if composite_binding.is_some() {
             Self::insert_composite_step(&mut steps);
@@ -1276,6 +1332,9 @@ impl ImageRecipe {
         }
         if let Some(binding) = skin_binding.as_ref() {
             extend_skin_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = makeup_binding.as_ref() {
+            extend_makeup_canonical(&mut canonical, binding);
         }
         if let Some(binding) = warp_binding.as_ref() {
             extend_warp_canonical(&mut canonical, binding);
@@ -1331,6 +1390,7 @@ impl ImageRecipe {
             local_lut: local_lut_binding,
             skin: skin_binding,
             warp: warp_binding,
+            makeup: makeup_binding,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -1476,6 +1536,11 @@ impl ImageRecipe {
         self.warp.as_ref()
     }
 
+    /// C17：已核对的美妆输入；全中性时恒为 `None`。
+    pub(crate) const fn makeup(&self) -> Option<&crate::MakeupBinding> {
+        self.makeup.as_ref()
+    }
+
     /// 准确绑定的生效形变会使输出 taps 不再由原裁框的透明度决定。
     #[must_use]
     pub const fn has_effective_warp(&self) -> bool {
@@ -1517,7 +1582,7 @@ impl ImageRecipe {
         inputs: &[Arc<BoundInput>],
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, None, None, None, None)
+        Self::of(snapshot, inputs, None, None, None, None, None, None, None)
     }
 
     /// 带已核验单 LUT 附件的配方编译：文档引用与附件的规范内容、解释必须吻合。
@@ -1533,7 +1598,7 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, None, lut, None, None)
+        Self::of(snapshot, inputs, None, None, None, lut, None, None, None)
     }
 
     /// 带已确认分析绑定的配方编译。期望键由服务侧从确切修订独立推导，附件不能自证。
@@ -1563,6 +1628,7 @@ impl ImageRecipe {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -1584,6 +1650,7 @@ impl ImageRecipe {
             None,
             None,
             Some((binding, expected)),
+            None,
             None,
             None,
             None,
@@ -1612,6 +1679,7 @@ impl ImageRecipe {
             lut,
             None,
             None,
+            None,
         )
     }
 
@@ -1634,7 +1702,17 @@ impl ImageRecipe {
         {
             return Err(PlanError::Analysis(AnalysisError::KeyMismatch));
         }
-        Self::of(snapshot, inputs, Some(binding), None, None, lut, None, None)
+        Self::of(
+            snapshot,
+            inputs,
+            Some(binding),
+            None,
+            None,
+            lut,
+            None,
+            None,
+            None,
+        )
     }
 
     /// 同时带分析与复合绑定的窄编译入口（复合夹具可叠加确认蒙版）。
@@ -1666,6 +1744,7 @@ impl ImageRecipe {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -1682,7 +1761,7 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, person, None, lut, None, None)
+        Self::of(snapshot, inputs, None, person, None, lut, None, None, None)
     }
 
     /// C15 正式配方入口：人物覆盖、单 LUT 与确认皮肤精修共用一份目标无关配方。
@@ -1699,7 +1778,7 @@ impl ImageRecipe {
         skin: Option<&crate::SkinBinding>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, person, None, lut, skin, None)
+        Self::of(snapshot, inputs, None, person, None, lut, skin, None, None)
     }
 
     /// C16 正式配方入口：人物覆盖、LUT、皮肤与形变共用一份目标无关配方。
@@ -1716,8 +1795,27 @@ impl ImageRecipe {
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
     ) -> Result<Self, PlanError> {
+        Self::compile_with_makeup(snapshot, inputs, person, lut, skin, warp, None)
+    }
+
+    /// C17 正式配方入口：人物、LUT、皮肤、形变与美妆共用一份目标无关配方。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_warp`]，外加美妆引用、解释或参数不合法。
+    pub fn compile_with_makeup(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+    ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, person, None, lut, skin, warp)
+        Self::of(
+            snapshot, inputs, None, person, None, lut, skin, warp, makeup,
+        )
     }
 }
 
@@ -1879,6 +1977,30 @@ impl RenderPlan {
         warp: Option<&crate::WarpBinding>,
     ) -> Result<Self, PlanError> {
         let recipe = ImageRecipe::compile_with_warp(snapshot, inputs, person, lut, skin, warp)?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// C17 正式目标计划入口：把已核对美妆与其余绑定编入同一目标配方。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_makeup`] 与目标几何错误。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_makeup(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+    ) -> Result<Self, PlanError> {
+        let recipe =
+            ImageRecipe::compile_with_makeup(snapshot, inputs, person, lut, skin, warp, makeup)?;
         Self::from_recipe(recipe, snapshot, target)
     }
 

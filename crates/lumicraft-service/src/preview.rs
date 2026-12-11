@@ -82,6 +82,8 @@ pub struct PreviewTask {
     pub person: Option<crate::person::PersonAttachment>,
     /// C15：随票持有的确认皮肤精修；执行侧只认这里的附件。
     pub skin: Option<crate::archive::SkinAttachment>,
+    /// C17：随票持有的确认美妆；执行侧只认这里的附件。
+    pub makeup: Option<crate::archive::MakeupAttachment>,
     /// C16：随票持有的确认形变；执行侧只认这里的附件。
     pub warp: Option<crate::warp::WarpAttachment>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
@@ -93,7 +95,7 @@ impl PreviewTask {
     #[doc(hidden)]
     #[must_use]
     pub fn imaging_identity_for_evidence(&self) -> Option<String> {
-        let plan = lumicraft_core::RenderPlan::compile_with_warp(
+        let plan = lumicraft_core::RenderPlan::compile_with_makeup(
             &self.snapshot,
             self.target,
             &self.inputs,
@@ -101,6 +103,7 @@ impl PreviewTask {
             self.local_lut.as_ref(),
             self.skin.as_ref().map(|attachment| &attachment.binding),
             self.warp.as_ref().map(|attachment| &attachment.binding),
+            self.makeup.as_ref().map(|attachment| &attachment.binding),
         )
         .ok()?;
         (plan.plan_id == self.plan_id).then_some(plan.imaging_id)
@@ -334,6 +337,7 @@ impl PreviewGate {
             None,
             None,
             None,
+            None,
             analysis,
             analysis_binding,
         )
@@ -356,6 +360,7 @@ impl PreviewGate {
         local_lut: Option<lumicraft_core::VerifiedLut>,
         person: Option<crate::person::PersonAttachment>,
         skin: Option<crate::archive::SkinAttachment>,
+        makeup: Option<crate::archive::MakeupAttachment>,
         warp: Option<crate::warp::WarpAttachment>,
         analysis: Option<(u64, Arc<BudgetLease>)>,
         analysis_binding: Option<lumicraft_core::AnalysisBinding>,
@@ -391,6 +396,7 @@ impl PreviewGate {
             inputs,
             local_lut,
             skin,
+            makeup,
             warp,
             analysis,
             analysis_binding,

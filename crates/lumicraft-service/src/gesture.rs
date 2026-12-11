@@ -29,7 +29,7 @@ pub const MAX_UNDO_HISTORY: usize = 100;
 /// 一次手势的凭据。`session` 绑会话代次，`gesture` 绑本会话内的手势编号。
 ///
 /// 两个号都会前进，所以"旧会话的手势"与"同会话上一次已取消的手势"都无法通过核对。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct GestureToken {
     pub session: u64,
     pub gesture: u64,
@@ -79,6 +79,8 @@ pub enum EditPatch {
     /// C16：一个方案的确认形变槽整体替换；`None` 表示停用并移除。
     /// 槽的引用、控制值与笔迹合法性由 `EditDocument::validate` 统一把关。
     Warp(Option<lumicraft_core::WarpSlot>),
+    /// C17：一个方案的确认美妆槽整体替换；`None` 表示停用并移除。
+    Makeup(Option<lumicraft_core::MakeupSlot>),
     /// 当前手势的最新一笔目标；索引固定为起笔前笔迹数，更新草稿不累加。
     Liquify {
         index: usize,
@@ -1086,6 +1088,20 @@ fn apply_patch(
         }
         EditPatch::Warp(slot) => {
             next = next.with_warp(slot.clone());
+        }
+        EditPatch::Makeup(slot) => {
+            if let Some(slot) = slot {
+                slot.params
+                    .validate()
+                    .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+                if slot.object_id.is_empty()
+                    || slot.person_range_id.is_empty()
+                    || slot.interpretation == 0
+                {
+                    return Err(LedgerError::Document(DocumentError::Malformed));
+                }
+            }
+            next = next.with_makeup(slot.clone());
         }
         EditPatch::Liquify { index, stroke } => {
             let mut slot = doc

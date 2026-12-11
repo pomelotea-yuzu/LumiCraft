@@ -143,8 +143,11 @@ pub struct ExportTicket {
     pub skin: Option<crate::archive::SkinAttachment>,
     /// C16：接纳时冻结的确认形变；执行与重试只认票内绑定。
     pub warp: Option<crate::warp::WarpAttachment>,
-    /// 原确认槽：仅有效形变保留，退役重取不读取活态方案。
+    /// C17：接纳时冻结的确认美妆；在办持有租约，退役只留轻量原槽。
+    pub makeup: Option<crate::archive::MakeupAttachment>,
+    /// 原确认槽：仅有效形变／美妆保留，退役重取不读取活态方案。
     pub warp_slot: Option<lumicraft_core::WarpSlot>,
+    pub makeup_slot: Option<lumicraft_core::MakeupSlot>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -287,6 +290,7 @@ pub struct RetiredTicket {
     pub skin: Option<crate::archive::SkinAttachment>,
     pub skin_slot: Option<lumicraft_core::SkinSlot>,
     pub warp_slot: Option<lumicraft_core::WarpSlot>,
+    pub makeup_slot: Option<lumicraft_core::MakeupSlot>,
     pub format: OutputFormat,
     pub size: OutputSize,
     pub plan_id: String,
@@ -456,6 +460,7 @@ impl EditorService {
             current_snapshot,
             current_skin_slot,
             current_warp_slot,
+            current_makeup_slot,
         ) = {
             let state = lock(&self.state)?;
             let group = state
@@ -493,6 +498,7 @@ impl EditorService {
                 snapshot,
                 ledger.confirmed().skin.clone(),
                 ledger.confirmed().warp.clone(),
+                ledger.confirmed().makeup.clone(),
             )
         };
         let ids = resolve_scope(&group, &req.current_photo_id, &req.scope)?;
@@ -518,62 +524,72 @@ impl EditorService {
         for (entry, file_name) in entries.iter().zip(names) {
             let is_current = entry.photo_id == req.current_photo_id;
             // 当前项在同一状态锁内已取到确认快照与源结论，不再读存档视图。
-            let (snapshot, source, binding, variant_id, revision_token, skin_slot, warp_slot) =
-                if is_current {
-                    (
-                        current_snapshot.clone(),
-                        current_source.clone(),
-                        current_binding.clone(),
-                        current_variant.clone(),
-                        current_token.clone(),
-                        current_skin_slot.clone(),
-                        current_warp_slot.clone(),
-                    )
-                } else if entry.failure.is_some() {
-                    tickets.push(failed_ticket(
-                        entry,
-                        req,
-                        file_name,
-                        "source.unavailable".to_string(),
-                    ));
-                    continue;
-                } else {
-                    let choice = req
-                        .target_variants
-                        .iter()
-                        .find(|choice| choice.photo_id == entry.photo_id);
-                    match self.prepare_noncurrent(
-                        entry,
-                        &frozen,
-                        choice.and_then(|choice| choice.variant_id.as_deref()),
-                        choice.and_then(|choice| choice.revision_token.as_deref()),
-                    ) {
-                        Ok(item) => {
-                            let Ok(snapshot) = Self::snapshot_for(&item) else {
-                                tickets.push(failed_ticket(
-                                    entry,
-                                    req,
-                                    file_name,
-                                    "document.invalid".to_string(),
-                                ));
-                                continue;
-                            };
-                            (
-                                snapshot,
-                                item.source,
-                                item.binding,
-                                item.variant_id,
-                                item.revision_token,
-                                item.document.skin.clone(),
-                                item.document.warp.clone(),
-                            )
-                        }
-                        Err(reason) => {
-                            tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
+            let (
+                snapshot,
+                source,
+                binding,
+                variant_id,
+                revision_token,
+                skin_slot,
+                warp_slot,
+                makeup_slot,
+            ) = if is_current {
+                (
+                    current_snapshot.clone(),
+                    current_source.clone(),
+                    current_binding.clone(),
+                    current_variant.clone(),
+                    current_token.clone(),
+                    current_skin_slot.clone(),
+                    current_warp_slot.clone(),
+                    current_makeup_slot.clone(),
+                )
+            } else if entry.failure.is_some() {
+                tickets.push(failed_ticket(
+                    entry,
+                    req,
+                    file_name,
+                    "source.unavailable".to_string(),
+                ));
+                continue;
+            } else {
+                let choice = req
+                    .target_variants
+                    .iter()
+                    .find(|choice| choice.photo_id == entry.photo_id);
+                match self.prepare_noncurrent(
+                    entry,
+                    &frozen,
+                    choice.and_then(|choice| choice.variant_id.as_deref()),
+                    choice.and_then(|choice| choice.revision_token.as_deref()),
+                ) {
+                    Ok(item) => {
+                        let Ok(snapshot) = Self::snapshot_for(&item) else {
+                            tickets.push(failed_ticket(
+                                entry,
+                                req,
+                                file_name,
+                                "document.invalid".to_string(),
+                            ));
                             continue;
-                        }
+                        };
+                        (
+                            snapshot,
+                            item.source,
+                            item.binding,
+                            item.variant_id,
+                            item.revision_token,
+                            item.document.skin.clone(),
+                            item.document.warp.clone(),
+                            item.document.makeup.clone(),
+                        )
                     }
-                };
+                    Err(reason) => {
+                        tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
+                        continue;
+                    }
+                }
+            };
             // 引用从这份已确认快照取；绑定在接纳边界逐项完成，失败只留回执。
             let snapshot = self.capture_external(&snapshot);
             let inputs = match self.prepare_external(&snapshot.external_refs) {
@@ -628,6 +644,18 @@ impl EditorService {
                     continue;
                 }
             };
+            let makeup = match crate::makeup::resolve_makeup_attachment(
+                self,
+                &snapshot,
+                makeup_slot.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(makeup) => makeup,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -636,6 +664,7 @@ impl EditorService {
                 person.as_ref(),
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -662,6 +691,8 @@ impl EditorService {
                 skin,
                 warp_slot: warp.as_ref().and(warp_slot),
                 warp,
+                makeup,
+                makeup_slot: makeup_slot.clone(),
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -1014,6 +1045,18 @@ impl EditorService {
                     continue;
                 }
             };
+            let makeup = match crate::makeup::resolve_makeup_attachment(
+                self,
+                &snapshot,
+                prepared.document.makeup.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(makeup) => makeup,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -1022,6 +1065,7 @@ impl EditorService {
                 person.as_ref(),
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -1042,8 +1086,10 @@ impl EditorService {
                 local_lut,
                 person,
                 skin,
-                warp_slot: warp.as_ref().and(prepared.document.warp),
+                warp_slot: warp.as_ref().and(prepared.document.warp.clone()),
                 warp,
+                makeup,
+                makeup_slot: prepared.document.makeup,
                 format: req.format,
                 size: req.size,
                 plan_id: plan.plan_id,
@@ -1315,6 +1361,7 @@ impl EditorService {
             ticket.person.as_ref(),
             ticket.skin.as_ref().map(|attachment| &attachment.binding),
             ticket.warp.as_ref().map(|attachment| &attachment.binding),
+            ticket.makeup.as_ref().map(|attachment| &attachment.binding),
         )
         .ok()?;
         (plan.plan_id == ticket.plan_id).then(|| {
@@ -1417,6 +1464,7 @@ impl EditorService {
                             skin: ticket.skin.clone(),
                             skin_slot: None,
                             warp_slot: ticket.warp_slot.clone(),
+                            makeup_slot: ticket.makeup_slot.clone(),
                             format: ticket.format,
                             size: ticket.size,
                             plan_id: ticket.plan_id.clone(),
@@ -1606,6 +1654,16 @@ impl EditorService {
             original.0.warp_slot.as_ref(),
             retry_person.as_ref(),
         )?;
+        let retry_makeup = if original.0.makeup_slot.is_some() {
+            crate::makeup::resolve_makeup_attachment(
+                self,
+                &original.0.snapshot,
+                original.0.makeup_slot.as_ref(),
+                retry_person.as_ref(),
+            )?
+        } else {
+            None
+        };
         let retry_plan = crate::person::compile_plan_with_deps(
             &original.0.snapshot,
             retry_target,
@@ -1614,6 +1672,7 @@ impl EditorService {
             retry_person.as_ref(),
             retry_skin.as_ref().map(|attachment| &attachment.binding),
             retry_warp.as_ref().map(|attachment| &attachment.binding),
+            retry_makeup.as_ref().map(|attachment| &attachment.binding),
         )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -1674,7 +1733,9 @@ impl EditorService {
             person: retry_person,
             skin: retry_skin,
             warp: retry_warp,
+            makeup: retry_makeup,
             warp_slot: constraint.warp_slot,
+            makeup_slot: constraint.makeup_slot,
             format: constraint.format,
             size: constraint.size,
             plan_id: constraint.plan_id,
@@ -1755,6 +1816,7 @@ impl EditorService {
                 skin: ticket.skin.clone(),
                 skin_slot: None,
                 warp_slot: ticket.warp_slot.clone(),
+                makeup_slot: ticket.makeup_slot.clone(),
                 format: ticket.format,
                 size: ticket.size,
                 plan_id: ticket.plan_id.clone(),
@@ -1798,6 +1860,7 @@ impl EditorService {
                 person: ticket.person.clone(),
                 skin: ticket.skin.clone(),
                 warp: ticket.warp.clone(),
+                makeup: ticket.makeup.clone(),
                 source: ticket.source.clone(),
                 path: ticket.path.clone(),
                 plan_id: ticket.plan_id.clone(),
@@ -1867,7 +1930,9 @@ fn failed_ticket(
         person: None,
         skin: None,
         warp: None,
+        makeup: None,
         warp_slot: None,
+        makeup_slot: None,
         format: req.format,
         size: req.size,
         plan_id: String::new(),

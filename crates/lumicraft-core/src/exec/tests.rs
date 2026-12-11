@@ -1626,6 +1626,7 @@ fn fit_with_detail_keeps_opaque_alpha_on_the_r85_geometry() {
             cancel: None,
 
             skin: None,
+            makeup: None,
         },
     )
     .unwrap();
@@ -1669,6 +1670,7 @@ fn fit_with_identity_detail_equals_plain_fit() {
             cancel: None,
 
             skin: None,
+            makeup: None,
         },
     )
     .unwrap();
@@ -1727,6 +1729,7 @@ fn rotated_fit_with_detail_keeps_opaque_alpha() {
             cancel: None,
 
             skin: None,
+            makeup: None,
         }),
         ALL,
         None,

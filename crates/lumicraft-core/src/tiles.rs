@@ -583,6 +583,15 @@ pub fn target_dependencies(
     deps.extend(upstream.dependencies.iter().cloned());
     // 与该块相交的局部笔画（含擦除、人物绑定）独立进键：修边增删／撤销只失效相交块。
     deps.push(format!("local:{local_signature}"));
+    if let Some(binding) = plan.recipe().makeup() {
+        // 美妆键按本块真实 S 读集追加，不进全局 canonical_no_local：只失效读到
+        // 生效覆盖的块，强度归零或覆盖移除后旧贡献也从键中消失。
+        if let Ok(footprint) = input_footprint_for(plan, source, tile, false) {
+            binding.extend_key_for_region(&mut deps, footprint.source);
+        } else {
+            binding.extend_key_for_region(&mut deps, whole(source));
+        }
+    }
     if let Some(binding) = plan.recipe().warp() {
         if let Ok(geometry) = plan.geometry(source)
             && let Ok(in_grid) = tile_in_grid(plan, source, &geometry, tile)

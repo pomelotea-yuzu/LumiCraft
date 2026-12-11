@@ -117,6 +117,8 @@ pub enum AnalysisError {
     SkinSpotInvalid,
     /// 祛瑕点的目标足迹越界或落在不可靠区域。
     SkinFootprint,
+    /// 确认美妆对象的绑定、硬排除、尺寸或内容与文档引用不符。
+    MakeupMaskMismatch,
 }
 
 impl core::fmt::Display for AnalysisError {
@@ -137,6 +139,7 @@ impl core::fmt::Display for AnalysisError {
             Self::SkinMaskMismatch => "confirmed skin object mismatch",
             Self::SkinSpotInvalid => "invalid skin spot",
             Self::SkinFootprint => "skin spot footprint",
+            Self::MakeupMaskMismatch => "confirmed makeup object mismatch",
         };
         f.write_str(text)
     }

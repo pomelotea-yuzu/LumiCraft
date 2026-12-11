@@ -1321,6 +1321,7 @@ mod c31_tiled_tests {
         let frozen = FrozenExport {
             skin: None,
             warp: None,
+            makeup: None,
             snapshot: snapshot.clone(),
             inputs: Vec::new(),
             local_lut: None,

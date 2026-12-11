@@ -82,6 +82,7 @@ import { createExportController } from "./export_controller.js";
 import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
 import { createSkinController } from "./skin_controller.js";
+import { createMakeupController } from "./makeup_controller.js";
 import { createWarpController } from "./warp_controller.js";
 import { createWarpProjector, warpActive } from "./warp_projection.js";
 
@@ -371,6 +372,8 @@ const readEditorContext = () => ({
   workspaceState: state.workspaceState,
   sessionToken: state.sessionToken,
   skinSlot: current()?.skin ?? null,
+  makeupSlot: current()?.makeup ?? null,
+  makeupRect: state.makeupRect ?? null,
   doc: state.doc,
   sourceSize: state.size ?? null,
 });
@@ -459,6 +462,28 @@ const skinController = createSkinController({
     if (state.activationId !== activation || out.revision < state.revision) return false;
     // 精修确认与槽编辑都回传同一修订的权威文档。仅回填修订号会让
     // 下一次 setVisible/syncFromDocument 用旧文档把已确认的槽清空。
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    state.doc = out.document;
+    state.draft = null;
+    void refreshVariantIdentity();
+    syncControlsFrom(state.doc);
+    return true;
+  },
+  requestPreview: () => requestPreview(),
+  refreshStatus: () => refreshStatus(),
+  drawOverlay: () => scheduleOverlay(),
+});
+
+const makeupController = createMakeupController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  status: (text) => status(text),
+  clearError: () => clearError(),
+  fail: (message) => fail(message),
+  applyRevision: (out, activation) => {
+    if (state.activationId !== activation || out.revision < state.revision) return false;
     state.revision = out.revision;
     state.editGeneration = out.renderGeneration;
     state.doc = out.document;
@@ -805,6 +830,7 @@ function syncLocalPanel(doc) {
   brushControlsEl.hidden = state.localTool !== "brush" && kind !== "brush";
   personControlsEl.hidden = state.localTool !== "person";
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
+  makeupController.setVisible(state.tool === "gradient" && state.localTool === "makeup");
   const warpMode = state.tool === "gradient" && ["warp", "liquify"].includes(state.localTool)
     ? state.localTool : null;
   warpController.setMode(warpMode);
@@ -1827,9 +1853,39 @@ function drawOverlay() {
     octx.setLineDash([]);
   }
   if (state.tool === "gradient" && state.localTool === "person") drawPersonCandidates();
+  else if (state.tool === "gradient" && state.localTool === "makeup") drawMakeupOverlay();
   else if (state.tool === "gradient" && state.localTool === "skin") drawSkinSpots();
   else if (state.tool === "gradient") drawRegionOverlay(doc);
   if (state.tool === "repair") drawRepairOverlay(doc);
+}
+
+/** C17：按已画帧把候选作用区投到画布；非准确候选不写入照片。 */
+function drawMakeupOverlay() {
+  const overlay = makeupController.overlay();
+  const m = state.mapping;
+  if (!overlay || !m || state.compare || !state.composition) return;
+  const { x0, y0, x1, y1 } = overlay.rect;
+  const corners = [
+    { x: x0, y: y0 },
+    { x: x1, y: y0 },
+    { x: x1, y: y1 },
+    { x: x0, y: y1 },
+  ].map((source) => {
+    const visible = geometrySourceToVisible(state.composition, source, state.compositionMode);
+    return composedToDevice(m, visible);
+  });
+  octx.save();
+  octx.beginPath();
+  octx.moveTo(corners[0].x, corners[0].y);
+  for (const point of corners.slice(1)) octx.lineTo(point.x, point.y);
+  octx.closePath();
+  octx.fillStyle = overlay.view === "lip" ? "rgba(255,58,84,0.16)" : "rgba(255,160,48,0.14)";
+  octx.fill();
+  octx.strokeStyle = overlay.view === "lip" ? "#ff6d8a" : "#ffb15c";
+  octx.setLineDash([7, 4]);
+  octx.lineWidth = 2;
+  octx.stroke();
+  octx.restore();
 }
 
 /** 只在肤质工具下画祛瑕点标记：标记不进成片，也不进导出。 */
