@@ -108,6 +108,7 @@ fn waist_binding(control: f64) -> WarpBinding {
         axis: [1.0, 0.0],
         inner: 8.0,
         outer: 16.0,
+        weight: 1.0,
     });
     object.controls[WarpFeature::WaistWidth.index()] = control;
     let reference = WarpRef {
@@ -304,6 +305,7 @@ fn local_key_follows_manual_then_auto_and_reuses_unaffected_warm_blocks() {
         axis: [1.0, 0.0],
         inner: 2.0,
         outer: 4.0,
+        weight: 1.0,
     });
     object.controls[1] = 20.0;
     object.strokes.push(lumicraft_core::LiquifyStroke {
@@ -407,6 +409,7 @@ fn warp_discrete_alpha_and_fine_rotation_match_whole_grid_reference() {
         axis: [1.0, 0.0],
         inner: 4.0,
         outer: 9.0,
+        weight: 1.0,
     });
     object.controls[1] = 27.0;
     let binding = WarpBinding::new(object, waist_binding(20.0).reference().clone());

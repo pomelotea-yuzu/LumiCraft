@@ -507,6 +507,26 @@ impl crate::EditorService {
         // 不能把小代理上的锚点直接当 S；尤其 Fit 取整后两轴比例不一定相同。
         let mut object = crate::warp_analysis::derive_anchors(&observations, size)
             .map_err(|failure| crate::ServiceError::Fault(failure.0))?;
+        // D1：腰缘由有效覆盖与实际像素边缘交叉核对，不直接用肩髋中点。
+        // 以方向已校正的工作图亮度与已确认人物覆盖定位可见腰缘；证据不足时保留粗锚。
+        let coverage = person.binding.coverage();
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "扫描坐标来自有限 S 像素尺寸，f64→f32 不损失定位所需精度"
+        )]
+        let coverage_at = |x: f64, y: f64| coverage.weight_at(x as f32, y as f32);
+        let _ = crate::warp_analysis::refine_waist_anchor(
+            &mut object,
+            &observations,
+            size,
+            coverage_at,
+            |x, y| {
+                working
+                    .image
+                    .pixel(x, y)
+                    .map_or(0.0, |p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2])
+            },
+        );
         restrict_to_confirmed_person(
             &mut object,
             &observations,

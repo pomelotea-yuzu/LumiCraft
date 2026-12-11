@@ -946,6 +946,7 @@ fn warp_confirmation_resolves_geometry_and_rejects_wrong_binding() {
         axis: [1.0, 0.0],
         inner: 10.0,
         outer: 20.0,
+        weight: 1.0,
     });
     geometry.controls[WarpFeature::WaistWidth.index()] = 55.0;
     let stored = StoredWarpObject::new(

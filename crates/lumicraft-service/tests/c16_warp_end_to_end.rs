@@ -138,7 +138,7 @@ fn warp_confirm_changes_identity_and_travels_with_preview_ticket() {
         1,
         "single warp geometry candidate"
     );
-    assert_eq!(detection.candidates[0].anchors.len(), 5);
+    assert_eq!(detection.candidates[0].anchors.len(), 6);
 
     let mut controls = [0.0f64; 5];
     controls[4] = 40.0; // 腰身宽
@@ -471,8 +471,13 @@ fn candidate_anchors_use_native_source_extent_after_proxy_downscale() {
     let detection = service.request_warp_candidates().unwrap();
     let anchors = &detection.candidates[0].anchors;
     // Nose (0.50, 0.55) 归一化坐标；期待原尺寸，不拿相同算法计算参考。
-    assert!((anchors[1].x - 256.5).abs() <= 1e-9);
-    assert!((anchors[1].y - 634.05).abs() <= 1e-9);
+    // 眼睛各以自身中心为锚后鼻锚不再是固定下标，按部位查找。
+    let nose = anchors
+        .iter()
+        .find(|a| a.feature.as_str() == "noseWidth")
+        .expect("nose anchor present");
+    assert!((nose.x - 256.5).abs() <= 1e-9);
+    assert!((nose.y - 634.05).abs() <= 1e-9);
 }
 
 #[test]
@@ -686,7 +691,8 @@ fn partial_vision_groups_and_exact_confirmation_leave_no_half_writes() {
         let detection = service.request_warp_candidates().unwrap();
         let granted = &detection.candidates[0];
         let want = if face_only {
-            vec!["eyeSize", "noseWidth", "mouthWidth", "jawWidth"]
+            // 左右眼各一，共享眼大小控制值；其余各一。
+            vec!["eyeSize", "eyeSize", "noseWidth", "mouthWidth", "jawWidth"]
         } else {
             vec!["waistWidth"]
         };

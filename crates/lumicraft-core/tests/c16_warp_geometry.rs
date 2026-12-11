@@ -13,6 +13,7 @@ fn anchor(feature: WarpFeature, cx: f64, cy: f64, inner: f64, outer: f64) -> War
         axis: [1.0, 0.0],
         inner,
         outer,
+        weight: 1.0,
     }
 }
 
@@ -56,6 +57,68 @@ fn anchor_center_is_fixed_and_axis_moves() {
         (outside.x - 30.0).abs() < 1e-9,
         "outside influence is identity"
     );
+}
+
+#[test]
+fn two_eye_anchors_scale_each_eye_about_its_own_center() {
+    // D2：眼睛各以自身中心缩放。左右眼各一个 0.5 权重的锚，共享眼大小控制值。
+    let mut obj = WarpObject::neutral();
+    let left = Point::new(8.0, 10.0);
+    let right = Point::new(16.0, 10.0);
+    for (center, weight) in [(left, 0.5), (right, 0.5)] {
+        obj.anchors.push(WarpAnchor {
+            feature: WarpFeature::EyeSize,
+            center,
+            axis: [1.0, 0.0],
+            inner: 2.0,
+            outer: 4.0,
+            weight,
+        });
+    }
+    obj.controls[WarpFeature::EyeSize.index()] = 60.0;
+    let field = obj.compile().expect("two weighted eye anchors compile");
+
+    // 两眼中心各自固定；不产生整体平移，也不把两眼中点当缩放中心。
+    let ql = field.inverse(left);
+    let qr = field.inverse(right);
+    assert!((ql.x - left.x).abs() < 1e-9 && (ql.y - left.y).abs() < 1e-9);
+    assert!((qr.x - right.x).abs() < 1e-9 && (qr.y - right.y).abs() < 1e-9);
+    // 中点也保持不动：没有把两眼中距当作眼大小改变。
+    let mid = Point::new(12.0, 10.0);
+    let qmid = field.inverse(mid);
+    assert!((qmid.x - mid.x).abs() < 1e-9, "midpoint is identity");
+
+    // 各自眼缘向自身中心收缩（正向→取样点更靠近该眼中心⇒画面里该眼放大）。
+    let left_rim = Point::new(9.5, 10.0);
+    let right_rim = Point::new(14.5, 10.0);
+    let qlr = field.inverse(left_rim);
+    let qrr = field.inverse(right_rim);
+    assert!(qlr.x < left_rim.x, "left eye rim pulls toward left center");
+    assert!(
+        qrr.x > right_rim.x,
+        "right eye rim pulls toward right center"
+    );
+    // 两侧位移对称、幅度一致。
+    assert!(((left_rim.x - qlr.x) - (qrr.x - right_rim.x)).abs() < 1e-9);
+    // 远离双眼的像素完全恒定（背景保护）。
+    let far = field.inverse(Point::new(24.0, 10.0));
+    assert!((far.x - 24.0).abs() < 1e-9 && (far.y - 10.0).abs() < 1e-9);
+    // 两眼分摊后总位移上界仍与单锚点同量级，保持 <1 的可逆性。
+    assert!(field.lipschitz_bound() < lumicraft_core::WARP_LIPSCHITZ_LIMIT);
+}
+
+#[test]
+fn anchor_weight_is_validate_bounded() {
+    let mut obj = WarpObject::neutral();
+    let mut bad = anchor(WarpFeature::NoseWidth, 8.0, 8.0, 3.0, 6.0);
+    bad.weight = 0.0;
+    obj.anchors.push(bad);
+    assert_eq!(obj.compile().unwrap_err(), WarpError::InvalidValue);
+    let mut bad = anchor(WarpFeature::NoseWidth, 8.0, 8.0, 3.0, 6.0);
+    bad.weight = 1.01;
+    obj.anchors.clear();
+    obj.anchors.push(bad);
+    assert_eq!(obj.compile().unwrap_err(), WarpError::InvalidValue);
 }
 
 #[test]

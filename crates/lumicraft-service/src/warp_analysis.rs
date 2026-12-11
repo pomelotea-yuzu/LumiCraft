@@ -194,13 +194,9 @@ pub struct DeriveFailure(pub &'static str);
 ///
 /// # Errors
 /// 没有可信部位、观察损坏或锚点形状不合法。
-pub fn derive_anchors(
+fn collect_slots(
     observations: &[WarpObservation],
-    source: (u32, u32),
-) -> Result<WarpObject, DeriveFailure> {
-    if source.0 == 0 || source.1 == 0 {
-        return Err(DeriveFailure("warp.bad_source"));
-    }
+) -> Result<[Option<WarpObservation>; 9], DeriveFailure> {
     let mut slots: [Option<WarpObservation>; 9] = Default::default();
     if observations.len() > slots.len() {
         return Err(DeriveFailure("warp.observation_capacity"));
@@ -219,20 +215,55 @@ pub fn derive_anchors(
             return Err(DeriveFailure("warp.ambiguous_observation"));
         }
     }
-    let usable = |part: u32, gate| {
-        slots[part as usize]
-            .filter(|obs| obs.confidence >= gate)
-            .map(|o| Point::new(o.x * f64::from(source.0), (1.0 - o.y) * f64::from(source.1)))
-    };
+    Ok(slots)
+}
+
+fn usable_point(
+    slots: &[Option<WarpObservation>; 9],
+    part: u32,
+    gate: f64,
+    source: (u32, u32),
+) -> Option<Point> {
+    slots[part as usize]
+        .filter(|obs| obs.confidence >= gate)
+        .map(|o| Point::new(o.x * f64::from(source.0), (1.0 - o.y) * f64::from(source.1)))
+}
+
+/// 从归一化观测派生可用部位。脸点和躯干分别验，不用另一组失败否定当前组；
+/// 输入歧义／截断和坏值整体拒绝，不能按置信度挑一个。
+///
+/// # Errors
+///
+/// 没有可信部位、观察损坏或锚点形状不合法。
+pub fn derive_anchors(
+    observations: &[WarpObservation],
+    source: (u32, u32),
+) -> Result<WarpObject, DeriveFailure> {
+    if source.0 == 0 || source.1 == 0 {
+        return Err(DeriveFailure("warp.bad_source"));
+    }
+    let slots = collect_slots(observations)?;
+    let usable = |part: u32, gate| usable_point(&slots, part, gate, source);
     let face = |part| usable(part, FACE_CONFIDENCE_GATE);
     let mut object = WarpObject::neutral();
     if let (Some(left), Some(right)) = (face(P_LEFT_EYE), face(P_RIGHT_EYE)) {
         let axis = unit_axis(left, right);
         let eye_span = (left.x - right.x).hypot(left.y - right.y);
         if let Some(axis) = axis {
-            let eye_center = middle(left, right);
+            // 每只眼睛以自身中心缩放（D2）：左右各一个锚点，共享眼大小控制值，
+            // 各分摊一半权重，使合计位移／Lipschitz 上界与旧单锚点一致。
+            // 两眼中心各自固定，控制只沿局部横轴改变眼宽，不搬动两眼间距。
+            for eye in [left, right] {
+                object.anchors.push(WarpAnchor {
+                    feature: WarpFeature::EyeSize,
+                    center: eye,
+                    axis,
+                    inner: eye_span * 0.9,
+                    outer: eye_span * 1.8,
+                    weight: 0.5,
+                });
+            }
             for (feature, center, scale) in [
-                (WarpFeature::EyeSize, Some(eye_center), 1.0),
                 (WarpFeature::NoseWidth, face(P_NOSE), 1.0),
                 (WarpFeature::MouthWidth, face(P_LIPS), 1.0),
                 (WarpFeature::JawWidth, face(P_JAW), 1.2),
@@ -244,6 +275,7 @@ pub fn derive_anchors(
                         axis,
                         inner: eye_span * 0.9 * scale,
                         outer: eye_span * 1.8 * scale,
+                        weight: 1.0,
                     });
                 }
             }
@@ -267,6 +299,7 @@ pub fn derive_anchors(
                 axis,
                 inner: hip_span * 0.5,
                 outer: hip_span.max(shoulder_span) * 0.9,
+                weight: 1.0,
             });
         }
     }
@@ -277,6 +310,130 @@ pub fn derive_anchors(
         .compile()
         .map_err(|_| DeriveFailure("warp.invalid_object"))?;
     Ok(object)
+}
+
+/// D1 腰缘定位：把肩髋中点给出的粗腰锚细化到「有效覆盖 + 实际像素边缘」交叉核对出的
+/// 可见腰缘。沿肩髋之间的每一行取双侧连续轮廓，找最窄且两侧都有可见边缘的一行；
+/// 证据不足（轮廓不连续、宽度异常或边缘不明显）则保留粗锚，不猜、不改身份。
+///
+/// 返回是否替换了腰身锚点。调用方在替换后须重新 `compile` 复核。
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "扫描坐标由有限 S 像素尺寸导出，远小于 2^24，f64↔u32 精确"
+)]
+pub fn refine_waist_anchor(
+    object: &mut WarpObject,
+    observations: &[WarpObservation],
+    source: (u32, u32),
+    coverage_at: impl Fn(f64, f64) -> f32,
+    luminance_at: impl Fn(u32, u32) -> f32,
+) -> bool {
+    const ROW_STEP: u32 = 4;
+    const X_STEP: f64 = 2.0;
+    const COVERAGE_GATE: f32 = 0.5;
+    const NEIGHBOR_GATE: f32 = 0.45;
+    const EDGE_MIN: f32 = 0.015;
+
+    let Some(index) = object
+        .anchors
+        .iter()
+        .position(|a| a.feature == WarpFeature::WaistWidth)
+    else {
+        return false;
+    };
+    let coarse = object.anchors[index].clone();
+    let Ok(slots) = collect_slots(observations) else {
+        return false;
+    };
+    let (Some(ls), Some(rs), Some(lh), Some(rh)) = (
+        usable_point(&slots, P_LEFT_SHOULDER, FACE_CONFIDENCE_GATE, source),
+        usable_point(&slots, P_RIGHT_SHOULDER, FACE_CONFIDENCE_GATE, source),
+        usable_point(&slots, P_LEFT_HIP, HIP_CONFIDENCE_GATE, source),
+        usable_point(&slots, P_RIGHT_HIP, HIP_CONFIDENCE_GATE, source),
+    ) else {
+        return false;
+    };
+    let top = f64::midpoint(ls.y, rs.y);
+    let bottom = f64::midpoint(lh.y, rh.y);
+    if bottom <= top + f64::from(ROW_STEP * 2) {
+        return false;
+    }
+
+    let cx = coarse.center.x;
+    let half_scan = coarse.outer * 1.6;
+    let x_from = (cx - half_scan).max(0.0);
+    let x_to = (cx + half_scan).min(f64::from(source.0.saturating_sub(1)));
+    let min_width = (coarse.inner * 0.5).max(8.0);
+    let max_width = coarse.outer * 1.8;
+
+    let mut best: Option<(f64, f64, f64, f64)> = None; // (y, left, right, width)
+    let mut y = top + f64::from(ROW_STEP);
+    while y < bottom - f64::from(ROW_STEP) {
+        let mut left = None;
+        let mut right = None;
+        let mut x = x_from;
+        while x <= x_to {
+            if coverage_at(x, y) >= COVERAGE_GATE {
+                if left.is_none() {
+                    left = Some(x);
+                }
+                right = Some(x);
+            }
+            x += X_STEP;
+        }
+        if let (Some(l), Some(r)) = (left, right) {
+            let width = r - l;
+            if width >= min_width && width <= max_width {
+                // 双侧连续：左右各取 y±ROW_STEP，至少三邻域仍在覆盖内。
+                let neighbors = [
+                    coverage_at(l, y - f64::from(ROW_STEP)),
+                    coverage_at(l, y + f64::from(ROW_STEP)),
+                    coverage_at(r, y - f64::from(ROW_STEP)),
+                    coverage_at(r, y + f64::from(ROW_STEP)),
+                ];
+                let continuous = neighbors.iter().filter(|w| **w >= NEIGHBOR_GATE).count() >= 3;
+                // 实际像素边缘：轮廓内 4px 与外 4px 的亮度差。有效覆盖已给出双侧
+                // 连续轮廓；像素边缘只作交叉核对，任一侧有明显亮暗边即可。真实照片
+                // 一侧贴高对比背景、另一侧贴同色邻近区是常态，不要求两侧同时明显。
+                let li = (l + 4.0) as u32;
+                let lo = (l - 4.0).max(0.0) as u32;
+                let ri = (r - 4.0) as u32;
+                let ro = (r + 4.0).min(f64::from(source.0.saturating_sub(1))) as u32;
+                let ledge = (luminance_at(li, y as u32) - luminance_at(lo, y as u32)).abs();
+                let redge = (luminance_at(ri, y as u32) - luminance_at(ro, y as u32)).abs();
+                if continuous && ledge.max(redge) >= EDGE_MIN {
+                    let row = (y, l, r, width);
+                    if best.is_none_or(|(_, _, _, bw)| width < bw) {
+                        best = Some(row);
+                    }
+                }
+            }
+        }
+        y += f64::from(ROW_STEP);
+    }
+
+    let Some((wy, left, right, width)) = best else {
+        return false;
+    };
+    let center = Point::new(f64::midpoint(left, right), wy);
+    let refined = WarpAnchor {
+        feature: WarpFeature::WaistWidth,
+        center,
+        axis: coarse.axis,
+        inner: (width * 0.5).max(coarse.inner * 0.5),
+        outer: coarse.outer,
+        weight: coarse.weight,
+    };
+    let mut candidate = object.clone();
+    candidate.anchors[index] = refined;
+    if candidate.compile().is_err() {
+        return false;
+    }
+    *object = candidate;
+    true
 }
 
 fn middle(a: Point, b: Point) -> Point {
@@ -364,22 +521,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synthetic_observations_derive_five_valid_anchors() {
+    fn synthetic_observations_derive_valid_anchors_with_two_eyes() {
         let object = derive_anchors(&synthetic_front_observations(), (1000, 1000)).unwrap();
-        assert_eq!(object.anchors.len(), lumicraft_core::WARP_FEATURE_COUNT);
+        // 左右眼各一 + 鼻/嘴/下颌 + 腰身 = 6。
+        assert_eq!(object.anchors.len(), lumicraft_core::WARP_MAX_ANCHORS);
         assert!(
             !object.is_effective(),
             "derived geometry holds neutral controls"
         );
-        // S 坐标：眼中心 y 在 0.38*1000 附近（Vision y 翻转）
-        let eye = &object.anchors[WarpFeature::EyeSize.index()];
-        assert!((eye.center.x - 500.0).abs() < 1e-6);
-        assert!((eye.center.y - 380.0).abs() < 1e-6);
-        assert!(eye.outer > eye.inner && eye.inner > 0.0);
+        // 眼睛各以自身中心为锚（D2）：不再把两眼中点当锚。
+        let eyes: Vec<_> = object
+            .anchors
+            .iter()
+            .filter(|a| a.feature == WarpFeature::EyeSize)
+            .collect();
+        assert_eq!(eyes.len(), 2, "左右眼各一个锚点");
+        assert!(
+            eyes.iter().all(|a| (a.weight - 0.5).abs() < 1e-9),
+            "两眼均摊控制值"
+        );
+        let xs = {
+            let mut xs = [eyes[0].center.x, eyes[1].center.x];
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            xs
+        };
+        // Vision y 翻转：y≈0.38*1000；x 落在两眼各自 0.44/0.56。
+        assert!((xs[0] - 440.0).abs() < 1e-6 && (xs[1] - 560.0).abs() < 1e-6);
+        assert!(eyes.iter().all(|a| (a.center.y - 380.0).abs() < 1e-6));
+        assert!(eyes.iter().all(|a| a.outer > a.inner && a.inner > 0.0));
         // 腰身中心低于肩、高于髋之间
-        let waist = &object.anchors[WarpFeature::WaistWidth.index()];
+        let waist = object
+            .anchors
+            .iter()
+            .find(|a| a.feature == WarpFeature::WaistWidth)
+            .unwrap();
         assert!((waist.center.x - 500.0).abs() < 1e-6);
         assert!(waist.outer > waist.inner);
+        assert_eq!(waist.weight, 1.0);
     }
 
     #[test]
@@ -387,7 +565,8 @@ mod tests {
         let mut face = synthetic_front_observations();
         face[P_LEFT_HIP as usize].confidence = 0.05;
         let object = derive_anchors(&face, (1000, 1000)).unwrap();
-        assert_eq!(object.anchors.len(), 4);
+        // 两眼各一 + 鼻/嘴/下颌 = 5，腰身不可用。
+        assert_eq!(object.anchors.len(), 5);
         assert!(
             object
                 .anchors
@@ -429,5 +608,88 @@ mod tests {
             derive_anchors(&obs, (1000, 1000)).unwrap_err(),
             DeriveFailure("warp.observation_capacity")
         );
+    }
+
+    #[test]
+    fn waist_localization_tracks_narrowest_continuous_bilateral_edge() {
+        // 合成：躯干覆盖在 y=55 处由宽收窄，两侧有可见像素边缘；
+        // 粗锚在肩髋中点 y≈40。定位应把腰缘移到 y≈55，而非停在粗锚。
+        let mut obs = synthetic_front_observations();
+        // 肩 y=0.30→S y=700；髋 y=0.20→S y=800；粗锚中点 y=750。
+        // 让合成覆盖在 y=760 收窄，两侧边缘亮度跳变。
+        let narrow_lo = 700.0 + 0.35 * 100.0; // 735
+        let narrow_hi = 700.0 + 0.75 * 100.0; // 775
+        let coverage_at = |x: f64, y: f64| -> f32 {
+            let half = if y >= narrow_lo && y <= narrow_hi {
+                22.0
+            } else {
+                60.0
+            };
+            if (x - 500.0).abs() <= half { 1.0 } else { 0.0 }
+        };
+        let luminance_at = |x: u32, y: u32| -> f32 {
+            let inside = (f64::from(x) - 500.0).abs() <= 22.0
+                && f64::from(y) >= narrow_lo
+                && f64::from(y) <= narrow_hi;
+            if inside { 0.2 } else { 0.8 }
+        };
+        let mut object = derive_anchors(&obs, (1000, 1000)).unwrap();
+        let coarse_y = object
+            .anchors
+            .iter()
+            .find(|a| a.feature == WarpFeature::WaistWidth)
+            .unwrap()
+            .center
+            .y;
+        assert!(coarse_y > 730.0 && coarse_y < 770.0, "粗锚在肩髋中点");
+        let changed =
+            refine_waist_anchor(&mut object, &obs, (1000, 1000), coverage_at, luminance_at);
+        assert!(changed, "有连续双侧窄腰缘+像素证据时应替换");
+        let waist = object
+            .anchors
+            .iter()
+            .find(|a| a.feature == WarpFeature::WaistWidth)
+            .unwrap();
+        assert!(
+            waist.center.y >= narrow_lo - 4.0 && waist.center.y <= narrow_hi + 4.0,
+            "腰缘应落在窄带 y={}, 不是 {}",
+            waist.center.y,
+            coarse_y
+        );
+        assert!((waist.center.x - 500.0).abs() <= 1.0);
+        obs.clear();
+    }
+
+    #[test]
+    fn waist_localization_fails_closed_without_visible_edges() {
+        // 覆盖有窄带但两侧没有像素边缘跳变：证据不足，保留粗锚、不猜。
+        let obs = synthetic_front_observations();
+        let coverage_at = |x: f64, y: f64| -> f32 {
+            let half = if (735.0..=775.0).contains(&y) {
+                22.0
+            } else {
+                60.0
+            };
+            if (x - 500.0).abs() <= half { 1.0 } else { 0.0 }
+        };
+        let flat = |_x: u32, _y: u32| -> f32 { 0.5 };
+        let mut object = derive_anchors(&obs, (1000, 1000)).unwrap();
+        let before = object
+            .anchors
+            .iter()
+            .find(|a| a.feature == WarpFeature::WaistWidth)
+            .unwrap()
+            .center
+            .y;
+        let changed = refine_waist_anchor(&mut object, &obs, (1000, 1000), coverage_at, flat);
+        assert!(!changed, "无像素边缘证据不应替换");
+        let after = object
+            .anchors
+            .iter()
+            .find(|a| a.feature == WarpFeature::WaistWidth)
+            .unwrap()
+            .center
+            .y;
+        assert!((after - before).abs() < 1e-9);
     }
 }

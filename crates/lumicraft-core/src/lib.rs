@@ -111,9 +111,10 @@ pub use tiles::{
 };
 pub use warp::{
     LiquifyStroke, WARP_FEATURE_COUNT, WARP_ITERATION_EPSILON, WARP_LIPSCHITZ_LIMIT,
-    WARP_MAX_ITERATIONS, WARP_MAX_STROKE_POINTS, WARP_MAX_STROKES, WARP_MAX_TOTAL_POINTS,
-    WARP_OPERATOR_VERSION, WarpAnchor, WarpBinding, WarpError, WarpFeature, WarpField, WarpObject,
-    WarpRef, WarpSlot, displacement_pad, extend_warp_canonical, resample_path,
+    WARP_MAX_ANCHORS, WARP_MAX_ITERATIONS, WARP_MAX_STROKE_POINTS, WARP_MAX_STROKES,
+    WARP_MAX_TOTAL_POINTS, WARP_OPERATOR_VERSION, WarpAnchor, WarpBinding, WarpError, WarpFeature,
+    WarpField, WarpObject, WarpRef, WarpSlot, displacement_pad, extend_warp_canonical,
+    resample_path,
 };
 pub use work::{WorkError, WorkingColorSpace, WorkingImage, estimate_bytes};
 

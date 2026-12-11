@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 pub const WARP_OPERATOR_VERSION: u32 = 1;
 /// 独立双向控制数量：眼大小、鼻宽、嘴宽、下颌宽、腰身宽。
 pub const WARP_FEATURE_COUNT: usize = 5;
-/// 硬约束：锚点数上限（每部位至多一个可信锚点）。
-pub const WARP_MAX_ANCHORS: usize = WARP_FEATURE_COUNT;
+/// 硬约束：锚点数上限。五官各一个可信锚点，眼睛按左右各一个（同一个控制值驱动），
+/// 腰身一个：合计 6。控制值仍按 `WARP_FEATURE_COUNT` 个部位索引，两个眼锚共享眼大小值。
+pub const WARP_MAX_ANCHORS: usize = WARP_FEATURE_COUNT + 1;
 /// 硬约束：手动笔迹条数上限。
 pub const WARP_MAX_STROKES: usize = 32;
 /// 硬约束：单笔路径最大点数。
@@ -94,10 +95,21 @@ pub struct WarpAnchor {
     pub inner: f64,
     /// 影响边界半径（`S` 像素，须大于 `inner`）；之外恒等。
     pub outer: f64,
+    /// 该锚点对其部位控制值的分摊权重，(0,1]。缺省 1 表示独占控制值。
+    /// 左右眼各一个锚点共享眼大小控制值时各取 0.5，使总位移／Lipschitz 上界
+    /// 与单锚点等价；旧对象反序列化为 1，语义不变。
+    #[serde(default = "full_weight")]
+    pub weight: f64,
+}
+
+/// [`WarpAnchor::weight`] 的缺省值：旧对象与单锚点部位保持独占控制值。
+#[must_use]
+pub const fn full_weight() -> f64 {
+    1.0
 }
 
 impl WarpAnchor {
-    /// 形状校验：有限、半径正且有序、轴为单位向量。
+    /// 形状校验：有限、半径正且有序、轴为单位向量、权重在 (0,1]。
     ///
     /// # Errors
     /// 见 [`WarpError`]。
@@ -107,8 +119,14 @@ impl WarpAnchor {
             && self.axis[0].is_finite()
             && self.axis[1].is_finite()
             && self.inner.is_finite()
-            && self.outer.is_finite();
-        if !finite || self.inner <= 0.0 || self.outer <= self.inner {
+            && self.outer.is_finite()
+            && self.weight.is_finite();
+        if !finite
+            || self.inner <= 0.0
+            || self.outer <= self.inner
+            || self.weight <= 0.0
+            || self.weight > 1.0
+        {
             return Err(WarpError::InvalidValue);
         }
         let norm = self.axis[0] * self.axis[0] + self.axis[1] * self.axis[1];
@@ -213,15 +231,23 @@ impl WarpObject {
             format!("operator={WARP_OPERATOR_VERSION}"),
         ];
         for anchor in &self.anchors {
+            // weight==1 的旧对象沿用原规范串，保持既有存档 content_id 不变；
+            // 只有分摊权重（双眼各 0.5）才追加字段，进新成像身份。
+            let weight_part = if (anchor.weight - 1.0).abs() < 1e-9 {
+                String::new()
+            } else {
+                format!(":{:.6}", anchor.weight)
+            };
             parts.push(format!(
-                "anchor={}:{:.6},{:.6}:{:.6},{:.6}:{:.6}:{:.6}",
+                "anchor={}:{:.6},{:.6}:{:.6},{:.6}:{:.6}:{:.6}{}",
                 anchor.feature.index(),
                 anchor.center.x,
                 anchor.center.y,
                 anchor.axis[0],
                 anchor.axis[1],
                 anchor.inner,
-                anchor.outer
+                anchor.outer,
+                weight_part
             ));
         }
         for (index, value) in self.controls.iter().enumerate() {
@@ -256,20 +282,26 @@ impl WarpObject {
         if total_points > WARP_MAX_TOTAL_POINTS {
             return Err(WarpError::Capacity);
         }
-        let mut seen = [false; WARP_FEATURE_COUNT];
+        // 眼睛按左右各一个锚点、由同一个眼大小控制值驱动；其余部位至多一个。
+        let mut seen = [0u8; WARP_FEATURE_COUNT];
         for anchor in &self.anchors {
             anchor.validate()?;
             let index = anchor.feature.index();
-            if seen[index] {
+            let limit = if anchor.feature == WarpFeature::EyeSize {
+                2
+            } else {
+                1
+            };
+            seen[index] = seen[index].saturating_add(1);
+            if seen[index] > limit {
                 return Err(WarpError::InvalidValue);
             }
-            seen[index] = true;
             if self.controls[index].abs() > 100.0 || !self.controls[index].is_finite() {
                 return Err(WarpError::InvalidValue);
             }
         }
         for (index, value) in self.controls.iter().enumerate() {
-            if !value.is_finite() || value.abs() > 100.0 || (!seen[index] && *value != 0.0) {
+            if !value.is_finite() || value.abs() > 100.0 || (seen[index] == 0 && *value != 0.0) {
                 return Err(WarpError::InvalidValue);
             }
         }
@@ -295,6 +327,7 @@ impl WarpObject {
             .map(|anchor| {
                 // 过渡带中 |∇(along·weight)| ≤ weight + r/(outer-inner)。
                 (self.controls[anchor.feature.index()] / 200.0).abs()
+                    * anchor.weight
                     * (anchor.outer / (anchor.outer - anchor.inner))
                     * anchor.axis[0].hypot(anchor.axis[1]).powi(2)
             })
@@ -320,7 +353,8 @@ impl WarpObject {
     pub fn max_displacement(&self) -> f64 {
         let mut bound = 0.0;
         for anchor in &self.anchors {
-            bound += auto_displacement(anchor, self.controls[anchor.feature.index()]);
+            bound +=
+                anchor.weight * auto_displacement(anchor, self.controls[anchor.feature.index()]);
         }
         for stroke in &self.strokes {
             if stroke.strength == 0.0 {
@@ -380,7 +414,7 @@ impl<'a> WarpRead<'a> {
         // 不在 M 阶段夹边：被推到 W 外的点仍须执行 A，再按真正 S 域取样。
         let moved = w.expanded(manual);
         let automatic: f64 = Self::automatic_anchors(object, moved)
-            .map(|(anchor, control)| auto_displacement(anchor, control))
+            .map(|(anchor, control)| anchor.weight * auto_displacement(anchor, control))
             .sum();
         Self {
             object,
@@ -438,13 +472,14 @@ impl<'a> WarpRead<'a> {
         }
         for (a, value) in automatic {
             key.push(format!(
-                "warp-A:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
+                "warp-A:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
                 a.center.x.to_bits(),
                 a.center.y.to_bits(),
                 a.axis[0].to_bits(),
                 a.axis[1].to_bits(),
                 a.inner.to_bits(),
                 a.outer.to_bits(),
+                a.weight.to_bits(),
                 value.to_bits()
             ));
         }
@@ -614,7 +649,7 @@ impl WarpField<'_> {
             } else {
                 (anchor.outer - dist) / (anchor.outer - anchor.inner)
             };
-            let amplitude = value * anchor.inner * 0.5 * weight;
+            let amplitude = value * anchor.weight * anchor.inner * 0.5 * weight;
             x -= anchor.axis[0] * along * amplitude / anchor.inner;
             y -= anchor.axis[1] * along * amplitude / anchor.inner;
         }

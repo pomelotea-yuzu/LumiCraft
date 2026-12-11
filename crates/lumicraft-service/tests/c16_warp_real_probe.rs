@@ -1,7 +1,7 @@
 //! C16 · 真机 Vision 桥接的端到端观测/锚点派生（本机照片，不入仓）。
 //!
 //! 走与产品同一条原生桥 `lc_vision_warp_observe`，对已选样片求归一化观测，
-//! 再派生五个规范锚点。这里验证「平台能力→观测→锚点」这一段真实可用，
+//! 再派生规范锚点（左右眼各一 + 鼻/嘴/下颌/腰身）。这里验证「平台能力→观测→锚点」这一段真实可用，
 //! 不代替 C16-01/02/05 的真人主观质量验收。真实用例须单独 `-- --ignored --nocapture`，
 //! 并用 `LUMICRAFT_C16_WAIST_SAMPLE` / `LUMICRAFT_C16_MULTI_SAMPLE` 指定授权样片。
 
@@ -48,7 +48,7 @@ fn vision_capability_and_version_are_stable() {
 
 #[test]
 #[ignore = "本机 macOS Vision + LUMICRAFT_C16_WAIST_SAMPLE 指定的授权原片"]
-fn selected_sample_derives_five_anchors_on_mac() {
+fn selected_sample_derives_valid_anchors_on_mac() {
     assert!(vision_available(), "本机 Vision 不可用");
     let path = std::env::var_os("LUMICRAFT_C16_WAIST_SAMPLE").expect("指定本次授权样片");
     let p = proxy(std::path::Path::new(&path), 900);
@@ -69,7 +69,7 @@ fn selected_sample_derives_five_anchors_on_mac() {
             a.feature, a.center.x, a.center.y, a.inner, a.outer
         );
     }
-    assert_eq!(object.anchors.len(), 5, "五个部位各一个锚点");
+    assert_eq!(object.anchors.len(), 6, "左右眼各一 + 鼻/嘴/下颌/腰身");
     // 锚点都在代理范围内、半径有序。
     for anchor in &object.anchors {
         assert!(anchor.center.x >= 0.0 && anchor.center.x <= p.width as f64);
