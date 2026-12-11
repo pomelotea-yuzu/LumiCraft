@@ -250,3 +250,32 @@ test("适窗横纵取整比例不同，实际画面半像素独立回投", () =>
   near(p.x, 85.85);
   near(p.y, 1245.5 / 26);
 });
+
+// C16-R02 / C16-02：Fit 两轴各自取整的独立锚点。不是用正反同一公式自证，
+// 而是拿已知网格中心点算出它在设备上的位置，回投后必须仍是该点；若把横比例
+// 套到纵轴，误差必须超出规范要求的 0.5 源像素。
+test("C16-02 非整比 Fit 独立锚点：纵向不得套用横向比例", () => {
+  const canvas = { width: 1200, height: 800 };
+  const grid = { width: 3001, height: 2000 };
+  const frame = { width: 1000, height: 666 }; // 两轴取整比例 1000/3001 ≠ 666/2000
+  const mapping = frameMapping({
+    canvas, frame, grid, origin: { x: 0, y: 0 }, backing: 1,
+  });
+  near(mapping.scale, 1000 / 3001);
+  near(mapping.scaleY, 0.333);
+  assert.deepEqual({ dx: mapping.dx, dy: mapping.dy }, { dx: 100, dy: 67 });
+
+  // 独立锚点：网格 (1500.5, 1000) 的设备位置由各自比例解析算出。
+  const deviceX = 100 + 1500.5 * (1000 / 3001);
+  const deviceY = 67 + 1000 * 0.333;
+  const p = pointerToComposed(mapping, { left: 0, top: 0 }, deviceX, deviceY);
+  near(p.x, 1500.5, 1e-6);
+  near(p.y, 1000, 1e-6);
+
+  // 误用宽比例回投同一设备点，纵向偏出半像素：这正是被禁止的旧换算。
+  const wrongY = (deviceY - mapping.dy) / mapping.scale;
+  assert.ok(
+    Math.abs(wrongY - 1000) > 0.5,
+    `宽比例误投纵向偏差应大于半像素，实际 ${Math.abs(wrongY - 1000)}`,
+  );
+});

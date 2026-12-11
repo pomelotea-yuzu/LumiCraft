@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | C16-01 · 五官 | `untested`（控件、语义修正和近景反例已验） | `gui/face-r7-finish-33i88zr2/report.json`：近景独立分析只给四个锚，腰身不可用且有原因；确认前无像素变化。眼/鼻/嘴/下颌分别正负各一次、逐次归零，四次归零 RGBA8 零差。眼睛逐中心缩放语义已修正，`gui/face-r8-finish-v99a550j/report.json`：候选 5 锚（左右眼各一＋鼻/嘴/颌），逐项正负归零三态过、归零 imaging_id 收敛同一中性值。仍未量到规范要求的**近侧非目标锚点/作用边界外像素**在这一非零状态的独立见证，非零通道差不等于该判据，不整项打勾。 |
 | C16-01 · 腰身 | `untested`（双向、归零、定位与背景线已验；近侧非目标未单独量） | 汇总见 `gui/C16-01-waist-evidence.md`。`gui/waist-r9-localize-finish-ea3m8zpz/report.json`：锚 y 从肩髋粗中点 902.4 下移到可见腰缘 1103.6，`+40/-41/0` 最大通道差 `255/255/0`。`gui/waist-bkg-line-r9-finish-1phuuefv/report.json`：同一 `+40` 目标状态，锚影响区外栏杆斜线 14 点拟合完全一致、法向偏移 **0.0 px ≤ 2 px**，ROI 16384 像素逐通道零差（边界外不变）。轮廓无折叠由 compile 的全域 Lipschitz<1 保证。仍未单独量**近侧非目标锚点**（过渡带邻近、非作用部位），不整项打勾；不代签五官。 |
-| C16-02 · 手推 | `untested`（基础手势 + 当帧工具投影接线已验；A/B 联动未验） | `gui/manual-r7-finish-kfkuy0nm/report.json`：未分析、按住已画草稿且未保存；首尾 `(410,354)→(452,354)` 与入库一致。松手 `r0→r1`，撤销/重做 `r2/r3`，冷开后 ROI 字节不变。当帧工具投影已接线（见上节）：服务端 `project_warp_points` 独立几何判据测试 + 前端 7 项单测；真机 `release-r10` `gui/tool-projection-r10-finish-pwtrajlu/report.json`：同一画布点 (564,730)、腰身+40（roiDelta=255），落点 S0=(560.5,1100.5)→S1=(582.5,1101.5) 被投影 22px，独立复算反投影误差 0.59px（含量化误差；连续 ≤0.5px 由服务层测试覆盖）。仍未验构图/裁框/偏移的非整比 Fit 独立锚点、A/B 双方案共享源点联动，不整项打勾。 |
+| C16-02 · 手推 | `untested`（基础手势、当帧工具投影、非整比 Fit 独立锚点与 A/B 联动的定向自动化均已验；真机 GUI 腿未验） | `gui/manual-r7-finish-kfkuy0nm/report.json`：未分析、按住已画草稿且未保存；首尾 `(410,354)→(452,354)` 与入库一致。松手 `r0→r1`，撤销/重做 `r2/r3`，冷开后 ROI 字节不变。当帧工具投影已接线（见上节）：服务端 `project_warp_points` 独立几何判据测试 + 前端 7 项单测；真机 `release-r10` `gui/tool-projection-r10-finish-pwtrajlu/report.json`：同一画布点 (564,730)、腰身+40（roiDelta=255），落点 S0=(560.5,1100.5)→S1=(582.5,1101.5) 被投影 22px，独立复算反投影误差 0.59px（含量化误差；连续 ≤0.5px 由服务层测试覆盖）。**定向自动化补证（2026-12-11 续九）**：`region.test.js` 用 3001×2000 → 1000×666 的独立网格中心锚点验双轴各自比例，误用横比例回投纵向偏 >0.5 源像素；`warp_projection.test.js` 验 A/B 共享源标记按各自凭据投影、只读且切回不串侧；`c16_warp_end_to_end.rs::ab_shared_source_mark_projects_by_each_frame_without_writing_variant` 验非零侧搬动、中性侧恒等、切回 A 重现同一落点且不写方案/不推进修订。仍未验真机 GUI 里构图与缩放后的手推落点及旧工具命中，不整项打勾。 |
 | C16-03 · 重开和冻结 | `untested`（同修订实机联验已过） | 与腰身真机证据同卷：腰身与手推均非零，冷开使用原对象，实改控制后回到原成像，`r9` 正式出唯一 `1281×1920` Original RGBA PNG；`112×112@(562,870)` 与该已绘制确认帧逐通道吻合，出票身份吻合。`official_single_and_retired_manifest_keep_original_warp` 证实兼容单张/严格清单、退役缺件不改回执、恢复原引用重取。新增两项确定性测试：`cold_open_two_variants_restore_face_and_waist_and_compare_each`（同源 A 五官/B 腰身各自非零，隔离库冷开各自恢复、compare 两侧 plan 与像素可辨且不写当前方案）、`missing_auto_object_fails_new_admission_but_manual_only_still_renders`（自动依赖缺失时新接纳 fail closed、恢复后出帧、自动停用+手动非零不读自动对象仍出帧）。仍需真机组合 A/B 与缺件对照矩阵，不整项打勾。 |
 | C16-04 · 分析与恢复 | `untested`（分项、条件写和失效恢复已覆盖） | `partial_vision_groups_and_exact_confirmation_leave_no_half_writes`：仅脸/仅腰身各可确认，错凭据、活动手势和写失败不留半笔，冷开恢复原可用项。新增 `confirmed_warp_survives_provider_change_and_bad_object_can_be_disabled`（供应者版本变化不失效已确认对象；坏对象 fail closed、可显式停用保留引用）、`broken_upstream_person_fails_warp_closed_then_recovers`（C14 上游临时坏 → fail closed，还原后不重推理恢复）。仍需真实轮廓可信矩阵与并发实测。 |
 | C16-05 · 取样、失效、预算 | `untested`（主要路径已修并定向验） | `warp_discrete_alpha_and_fine_rotation_match_whole_grid_reference`：独立整张 W 参考、HDR/alpha、细转、跨缝块、不同 Fit 工作档。`local_key_follows_manual_then_auto_and_reuses_unaffected_warm_blocks`：手推搬入自动贡献、撤笔和远处键不变。`check/working-set-directed.log`：正式 100% 从 `256×256` 缩为 `128×128`、Original 从 `288` 行缩为 `36` 行，像素相同，硬不足无出帧和工作块分配；非中性 A/中性 B 各用自己的附件。未完成规范所要求同夹具的真实读/求值计数（目前是计算窗口与租约证据）、修补/局部前缀综合和框外半透明入 PNG 见证，不将成像场景整项打勾。 |
@@ -33,7 +33,7 @@
 
 这闭合的是 C16-02 的**落点/标记映射代码缺口**；规范 C16-02 的真机 GUI 腿（手推非零处修补工具命中、正向投影 ≤0.5 源像素的独立锚点实测、A/B 联动）仍未见证，故 C16-02 整项不勾选、不冒充通过。
 
-**续跑顺序（更新）**：C16-02 代码缺口已接线，剩真机 GUI 取证；C16-01 背景线 ≤2px 稳定量测、腰部双侧轮廓/固定保护仍未闭合；再补 C16-03/04/05 共用矩阵和同包重验。原门槛不变，不代签 C23/C24。
+**续跑顺序（更新）**：C16-02 代码缺口和非整比 Fit／A/B 联动的定向自动化已接线并补证，剩真机 GUI 取证；C16-01 腰身背景线 ≤2px 已量到 0.0px，五官近侧非目标按 Q-018 挂账后修；再补 C16-03/04/05 共用矩阵和同包重验。原门槛不变，不代签 C23/C24。
 
 ### C16-01 · 发现的画质缺陷（2026-12-11 续，待决策，不自行放宽）
 
@@ -49,3 +49,11 @@
 - 已闭合的实际缺口：C16-02 当帧工具投影接线（服务端投影 API + Tauri 命令 + 前端 + 7 项单测 + 独立几何判据测试 + r10 真机见证）、C16-01 腰身背景直线保护（0.0px）、C16-04 供应者版本对照与坏对象/上游失效恢复。
 - 仍未闭合（本轮不归档的真实原因）：C16-01 五官近侧非目标（Q-018 挂账）、C16-01 腰身与五官预登记容差表、C16-02 非整比 Fit 独立锚点与 A/B 联动、C16-03 组合 A/B 与缺件对照矩阵、C16-05 真实读/求值计数。
 - 工作树改动未提交、未 push；r8/r9/r10 内部 Release 与 GUI 证据在 `artifacts/`（不入库）。
+
+### C16-02 定向自动化补证（2026-12-11 续九）
+
+按续跑顺序闭合 C16-02 的两项定向缺口，只补自动化证据，不改产品成像语义、不动 Q-018 挂账：
+
+- **非整比 Fit 独立锚点**：`apps/desktop/src/region.test.js` 用 3001×2000 源网格 Fit 到 1000×666 帧的夹具（横比例 `1000/3001`、纵比例 `0.333`，画布居中留白 `(100,67)`），以网格中心 `(1500.5,1000)` 的解析设备位置为独立锚点回投；误用横比例代替纵比例会偏 **>0.5 源像素**。这是坐标层判据，不用正反同一公式自证。
+- **A/B 共享源标记联动**：`warp_projection.test.js` 验同一 S 标记按两侧各自凭据投影、换侧不复用缓存、切回 A 不串侧，且只调用只读 `prod_warp_project`；`crates/lumicraft-service/tests/c16_warp_end_to_end.rs::ab_shared_source_mark_projects_by_each_frame_without_writing_variant` 用真实服务确认几何：A 腰身 +40 在锚内区把共享标记搬动 >0.5px、B 控制归零后同一 S 点恒等、切回 A 重现同一落点与同一确认对象，投影不推进修订、不写方案。夹具锚 `outer≈17`，选点须落在 `inner≈5.76` 内区，否则作用区外恒等不能证明联动。
+- 门禁 `check/c16-ab-fit.log` 全绿（152 node tests）。**不整项勾选 C16-02**：真机 GUI 里构图/缩放后手推落点与旧工具命中的腿仍未取证；C16-05 真实读／求值计数、C16-01 五官 Q-018 仍按原门槛挂账，不代签 C23/C24。

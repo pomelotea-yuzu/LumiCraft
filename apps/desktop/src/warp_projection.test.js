@@ -98,6 +98,31 @@ test("形变升级使缓存失效，旧凭据不再命中", async () => {
   proj.invalidate();
 });
 
+test("A/B 共享源标记：按各自当帧凭据投影，不写方案", async () => {
+  const calls = [];
+  const proj = createWarpProjector({
+    invoke: async (name, { req }) => {
+      calls.push({ name, req });
+      // A 有生效形变，把标记右移 22px；B 中性，逐点恒等。
+      const shift = req.activation === 1 ? 22 : 0;
+      return { points: req.points.map(([x, y]) => [x + shift, y]) };
+    },
+  });
+  const shared = { x: 560.5, y: 1100.5 };
+  const a = await proj.project([shared], "toWarp", { activation: 1, revision: 2 }, true);
+  const b = await proj.project([shared], "toWarp", { activation: 2, revision: 3 }, true);
+  assert.deepEqual(a, [{ x: 582.5, y: 1100.5 }]);
+  assert.deepEqual(b, [shared], "同一源标记在中性侧保持原位");
+  assert.equal(calls.length, 2, "换侧不复用上一侧的缓存");
+  assert.ok(
+    calls.every(({ name }) => name === "prod_warp_project"),
+    "投影是只读查询，不得调用写入或切换命令",
+  );
+  const aAgain = await proj.project([shared], "toWarp", { activation: 1, revision: 2 }, true);
+  assert.deepEqual(aAgain, a, "切回 A 仍得到 A 的落点，不串侧");
+  assert.equal(calls.length, 3);
+});
+
 test("warpActive 只认生效形变", () => {
   assert.equal(warpActive(null), false);
   assert.equal(warpActive({ enabled: false, controls: [50] }), false);

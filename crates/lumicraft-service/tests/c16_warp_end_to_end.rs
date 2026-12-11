@@ -847,6 +847,121 @@ fn warp_point_projection_uses_current_frame_and_anchor_geometry() {
     );
 }
 
+/// C16-02 · A/B 共享源标记联动：同一 S 点按两侧各自当帧凭据投影，非零侧搬动、
+/// 中性侧恒等、切回 A 重现同一落点；投影本身只读，不推进修订或写方案。
+#[test]
+fn ab_shared_source_mark_projects_by_each_frame_without_writing_variant() {
+    use lumicraft_service::VariantRequest;
+    use lumicraft_service::warp::WarpProjectDirection;
+    let root = dir("warp-ab-project");
+    let (service, _file) = setup(&root);
+
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    let detection = service.request_warp_candidates().unwrap();
+    let waist = detection.candidates[0]
+        .anchors
+        .iter()
+        .find(|a| a.feature == "waistWidth")
+        .cloned()
+        .expect("waist anchor present");
+    let mut controls = [0.0f64; 5];
+    controls[4] = 40.0;
+    let a_confirm = service.confirm_warp(true, controls, Vec::new()).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let a_info = service.variant_info().unwrap();
+    let a_act = service.activation_id();
+    let a_rev = service.revision().unwrap();
+    let group = service.workspace_snapshot().unwrap();
+    let photo_id = group.current.clone().unwrap();
+
+    // 共享 S 标记取在腰身锚的内区（距中心 3px < inner），非零侧必须把它搬动；
+    // 96×64 夹具上该锚 outer≈17，外区点会恒等，不能拿来证明联动。
+    let shared = (waist.x + 3.0, waist.y);
+    let a_projected = service
+        .project_warp_points(a_act, a_rev, WarpProjectDirection::ToWarp, &[shared])
+        .unwrap();
+    assert!(
+        (a_projected[0].0 - shared.0).abs() > 0.5,
+        "non-zero side moves the shared source mark: {:?} -> {:?}",
+        shared,
+        a_projected[0]
+    );
+    assert_eq!(
+        service.activation_id(),
+        a_act,
+        "projection must not switch frame"
+    );
+    assert_eq!(
+        service.revision(),
+        Some(a_rev),
+        "projection must not commit"
+    );
+
+    // 另存 B，把形变控制全部归零：B 的同一 S 标记按中性映射保持原位。
+    let b = service
+        .variant_save_as(VariantRequest {
+            workspace_id: group.id.clone(),
+            photo_id: photo_id.clone(),
+            activation_id: service.activation_id(),
+            variant_id: Some(a_info.variant_id.clone()),
+            name: Some("中性对照".to_string()),
+            abandon: false,
+            target_variant_id: None,
+        })
+        .unwrap()
+        .variant;
+    let mut slot = service.document().unwrap().warp.unwrap();
+    slot.controls = [0.0f64; 5];
+    service.apply_warp_slot(slot).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let b_act = service.activation_id();
+    let b_rev = service.revision().unwrap();
+    let b_projected = service
+        .project_warp_points(b_act, b_rev, WarpProjectDirection::ToWarp, &[shared])
+        .unwrap();
+    assert_eq!(b_projected[0], shared, "neutral side projects identically");
+    assert_eq!(
+        service.variant_info().unwrap().variant_id,
+        b.variant_id,
+        "projection does not write or switch the active variant"
+    );
+    assert_eq!(
+        service.document().unwrap().warp.unwrap().controls,
+        [0.0f64; 5],
+        "projection does not modify the slot"
+    );
+
+    // 切回 A：按当前工作区凭据切换；同一确认几何与控制值重现切前落点。
+    let group_back = service.workspace_snapshot().unwrap();
+    let switched = service
+        .variant_switch(VariantRequest {
+            workspace_id: group_back.id.clone(),
+            photo_id: group_back.current.clone().unwrap(),
+            activation_id: service.activation_id(),
+            variant_id: Some(b.variant_id.clone()),
+            name: None,
+            abandon: false,
+            target_variant_id: Some(a_info.variant_id.clone()),
+        })
+        .unwrap();
+    let a_again = service
+        .project_warp_points(
+            switched.activation_id,
+            switched.revision,
+            WarpProjectDirection::ToWarp,
+            &[shared],
+        )
+        .unwrap();
+    assert_eq!(a_again, a_projected, "A-side projection is reproducible");
+    let restored = service.document().unwrap().warp.unwrap();
+    assert_eq!(restored.controls[4], 40.0, "A controls restored cold");
+    assert_eq!(
+        restored.object_id, a_confirm.object_id,
+        "same confirmed object"
+    );
+}
+
 /// C16-04 · 已确认自动对象不随当前供应者版本失效；坏对象 fail closed 且可显式停用恢复。
 #[test]
 fn confirmed_warp_survives_provider_change_and_bad_object_can_be_disabled() {
