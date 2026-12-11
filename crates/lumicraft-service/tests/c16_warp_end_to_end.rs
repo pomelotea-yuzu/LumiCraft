@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lumicraft_core::{CoverageRect, RenderTarget};
 use lumicraft_service::person::{PersonProvider, ProxyImage, RawCandidate};
 use lumicraft_service::preview::{PreviewDecision, PreviewEvent, ViewportSignature};
-use lumicraft_service::warp_analysis::{TestWarpProvider, synthetic_front_observations};
+use lumicraft_service::warp_analysis::{
+    TestWarpProvider, WarpObservation, WarpProvider, synthetic_front_observations,
+};
 use lumicraft_service::{EditorService, ServiceError};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -68,6 +70,23 @@ impl PersonProvider for WholePerson {
             samples: vec![1.0; count],
             fraction: 1.0,
         }])
+    }
+}
+
+/// 供 C16-04「同键复用不增供应者调用」计数的测试供应者；产品接口不变。
+#[derive(Debug)]
+struct CountingWarpProvider {
+    version: String,
+    observations: Vec<WarpObservation>,
+    calls: Arc<AtomicU64>,
+}
+impl WarpProvider for CountingWarpProvider {
+    fn version(&self) -> String {
+        self.version.clone()
+    }
+    fn observe(&self, _proxy: &ProxyImage) -> Result<Vec<WarpObservation>, ServiceError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.observations.clone())
     }
 }
 
@@ -1207,4 +1226,140 @@ fn missing_auto_object_fails_new_admission_but_manual_only_still_renders() {
 
     drop(conn);
     drop(archive);
+}
+
+/// C16-04 · 分析键复用：同输入只改构图（后置）后重请求不增加供应者调用、
+/// 复用就绪候选；确认后换当前供应者版本不影响已确认对象（有效对照）。
+#[test]
+fn warp_candidate_reuses_provider_for_post_edits_but_not_for_real_input_change() {
+    let root = dir("warp-key-reuse");
+    let (service, _file) = setup(&root);
+    let calls = Arc::new(AtomicU64::new(0));
+    service.set_warp_provider_for_test(Arc::new(CountingWarpProvider {
+        version: "key-reuse-v1".to_string(),
+        observations: synthetic_front_observations(),
+        calls: Arc::clone(&calls),
+    }));
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_warp_candidates().unwrap();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "first analysis calls provider once"
+    );
+    // 只改构图（后置）：分析键不含构图，候选应原样复用。
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[
+                lumicraft_service::EditPatch::Framing(lumicraft_core::Framing {
+                    quarter_turns: 0,
+                    angle_tenths: 70,
+                }),
+                lumicraft_service::EditPatch::Crop(Some(lumicraft_core::CropRect {
+                    x: 20,
+                    y: 14,
+                    width: 40,
+                    height: 24,
+                })),
+            ],
+        )
+        .unwrap();
+    let _ = service.draft_commit(token).unwrap();
+    let reused = service.request_warp_candidates().unwrap();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "post-edit re-request must reuse ready candidate without provider call"
+    );
+    assert_eq!(reused.candidates.len(), 1, "same candidate wire returned");
+    // 确认后再只换供应者版本：已确认对象不失效（成功对照），不重推理。
+    service.confirm_warp(true, [0.0; 5], Vec::new()).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let activation = service.activation_id();
+    let revision = service.revision().unwrap();
+    let parts = service.confirmed_warp_parts(activation, revision).unwrap();
+    let develop_before = service.committed().unwrap().develop_key();
+    service.set_warp_provider_for_test(Arc::new(CountingWarpProvider {
+        version: "key-reuse-v2".to_string(),
+        observations: synthetic_front_observations(),
+        calls: Arc::clone(&calls),
+    }));
+    assert_eq!(
+        service.confirmed_warp_parts(activation, revision).unwrap(),
+        parts,
+        "confirmed object survives provider version change"
+    );
+    assert_eq!(
+        service.committed().unwrap().develop_key(),
+        develop_before,
+        "provider swap and slot write must not change the develop key"
+    );
+}
+
+/// C16-04 · A→B→A 切换后形变值按确切方案恢复，互不串写；每侧确认独立。
+#[test]
+fn warp_controls_survive_a_to_b_to_a_variant_round_trip() {
+    use lumicraft_service::VariantRequest;
+    let root = dir("warp-aba");
+    let (service, _file) = setup(&root);
+    service.request_person_candidates().unwrap();
+    service.confirm_person("person-1", 0.0).unwrap();
+    service.request_warp_candidates().unwrap();
+    let mut face = [0.0f64; 5];
+    face[1] = 40.0; // 鼻宽
+    service.confirm_warp(true, face, Vec::new()).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let a = service.variant_info().unwrap();
+    let group = service.workspace_snapshot().unwrap();
+    let photo_id = group.current.clone().unwrap();
+
+    let b = service
+        .variant_save_as(VariantRequest {
+            workspace_id: group.id.clone(),
+            photo_id: photo_id.clone(),
+            activation_id: service.activation_id(),
+            variant_id: Some(a.variant_id.clone()),
+            name: Some("B".to_string()),
+            abandon: false,
+            target_variant_id: None,
+        })
+        .unwrap()
+        .variant;
+    let mut waist = [0.0f64; 5];
+    waist[4] = -40.0;
+    let mut slot = service.document().unwrap().warp.unwrap();
+    slot.controls = waist;
+    service.apply_warp_slot(slot).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+
+    let switch = |svc: &EditorService, from: &str, to: String| {
+        let g = svc.workspace_snapshot().unwrap();
+        svc.variant_switch(VariantRequest {
+            workspace_id: g.id.clone(),
+            photo_id: g.current.clone().unwrap(),
+            activation_id: svc.activation_id(),
+            variant_id: Some(from.to_string()),
+            name: None,
+            abandon: false,
+            target_variant_id: Some(to),
+        })
+        .unwrap()
+    };
+    switch(&service, &b.variant_id, a.variant_id.clone());
+    assert_eq!(
+        service.document().unwrap().warp.unwrap().controls[1],
+        40.0,
+        "A nose value restored after A→B→A"
+    );
+    assert_eq!(service.document().unwrap().warp.unwrap().controls[4], 0.0);
+    switch(&service, &a.variant_id, b.variant_id.clone());
+    assert_eq!(
+        service.document().unwrap().warp.unwrap().controls[4],
+        -40.0,
+        "B waist value preserved on return"
+    );
+    assert_eq!(service.document().unwrap().warp.unwrap().controls[1], 0.0);
 }

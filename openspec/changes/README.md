@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-- [C16 · 人像几何与液化](2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)（实施中、未归档）：五官及腰身双向、独立手推、冷开续改及同修订原尺寸 PNG 已有真机证据；腰身背景直线 ≤2px、当帧工具投影、非整比 Fit 与 A/B 联动定向自动化已闭合，五官近侧非目标按 Q-018 挂账后修，C16-05 真实读/求值计数仍未闭合，见[实施记录](2026-12-10-deliver-portrait-geometry-and-liquify/implementation/README.md)。
+- [C16 · 人像几何与液化](2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)（取证完成、待归档核对）：Q-018 已修复并 r11 同包真机复验（鼻宽 +60 眼中心 0.0/0.0px、目标点仍有 12.06px 变化）；五官/腰身逐项正负归零、背景线 0.0px、独立手推、冷开续修、同修订原尺寸 PNG maxdiff=0、C16-05 读/求值计数与修补前缀/框外半透明见证齐备，全门禁绿。尚待交付方定夺 C16-02 真机细转交叉手势与工具投影量化误差口径，不自行放宽、不代签 C23/C24，见[实施记录](2026-12-10-deliver-portrait-geometry-and-liquify/implementation/README.md)。
 
 ## 已归档与替代记录
 
