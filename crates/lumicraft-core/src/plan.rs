@@ -91,6 +91,7 @@ impl ImageVersions {
                 | crate::LUT_ENGINE_VERSION
                 | crate::PERSON_ENGINE_VERSION
                 | crate::SKIN_ENGINE_VERSION
+                | crate::WARP_ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -102,7 +103,7 @@ impl ImageVersions {
     /// - schema 2（C06）：engine 0.3.0；
     /// - schema 3（C07）：engine 0.4.0；
     /// - schema 4（C08）：engine 0.5.0；
-    /// - schema 5（C13，带本地 LUT 槽）：engine 0.6.0。
+    /// - schema 5–8（C13/C14/C15/C16）：LUT、人物、皮肤和形变分别匹配各自的版本。
     ///
     /// 混搭（旧文档配新引擎、或新文档配旧引擎）一律拒绝，不做"照着新语义猜"。
     #[must_use]

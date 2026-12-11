@@ -38,6 +38,21 @@ pub(crate) fn resolve_warp_attachment(
     if slot.neutral() {
         return Ok(None);
     }
+    if !slot.uses_automatic() {
+        let manual = WarpSlot::manual(slot.strokes.clone());
+        let mut object = lumicraft_core::WarpObject::neutral();
+        object.interpretation = slot.interpretation;
+        object.strokes.clone_from(&manual.strokes);
+        object
+            .compile()
+            .map_err(|_| crate::ServiceError::Fault("warp.object"))?;
+        return Ok(Some(WarpAttachment {
+            binding: WarpBinding::new(
+                object,
+                manual.expected_ref(snapshot.source.as_hex(), &snapshot.develop_key()),
+            ),
+        }));
+    }
     let person = person.ok_or(crate::ServiceError::Fault("warp.person_missing"))?;
     if slot.person_object_id != person.binding.reference().object_id {
         return Err(crate::ServiceError::Fault("warp.person_binding"));
@@ -78,19 +93,97 @@ impl crate::EditorService {
         slot: WarpSlot,
     ) -> Result<crate::CommitOutcome, crate::ServiceError> {
         let token = self.begin_gesture()?;
-        self.draft_apply(token, &[crate::EditPatch::Warp(Some(slot))])?;
+        if let Err(error) = self.draft_apply(token, &[crate::EditPatch::Warp(Some(slot))]) {
+            let _ = self.draft_cancel(token);
+            return Err(error);
+        }
         self.draft_commit(token)
     }
 
-    /// 停用形变：只移除当前方案槽，档库对象不删除，便于重开恢复。
+    /// 只停用自动形变；保留确切对象引用、参数和手推笔迹。
     ///
     /// # Errors
     /// 令牌过期或档库冻结。
     pub fn disable_warp(&self) -> Result<crate::CommitOutcome, crate::ServiceError> {
         let token = self.begin_gesture()?;
-        self.draft_apply(token, &[crate::EditPatch::Warp(None)])?;
+        let slot = self
+            .document()
+            .and_then(|document| document.warp)
+            .map(|mut slot| {
+                slot.enabled = false;
+                slot
+            });
+        if let Err(error) = self.draft_apply(token, &[crate::EditPatch::Warp(slot)]) {
+            let _ = self.draft_cancel(token);
+            return Err(error);
+        }
         self.draft_commit(token)
     }
+}
+
+/// 有界地沿输入路径累计弧长，取间距一致的采样点并保留末点。
+/// 额度内缩所请求的新增笔力，不改变以往已确认的任何笔迹。
+pub(crate) fn prepare_manual_stroke(
+    raw: &lumicraft_core::LiquifyStroke,
+    slot: &WarpSlot,
+    extent: (u32, u32),
+) -> Result<Option<lumicraft_core::LiquifyStroke>, lumicraft_core::DocumentError> {
+    use lumicraft_core::{DocumentError, LiquifyStroke, Point, WARP_MAX_STROKE_POINTS, WarpError};
+    raw.validate().map_err(DocumentError::Warp)?;
+    let inside = |p: &Point| {
+        (0.0..f64::from(extent.0)).contains(&p.x) && (0.0..f64::from(extent.1)).contains(&p.y)
+    };
+    if raw.radius > 256.0 || !raw.points.iter().all(inside) {
+        return Err(DocumentError::Warp(WarpError::InvalidValue));
+    }
+    let first = raw.points[0];
+    if raw.strength == 0.0 || raw.points.iter().all(|point| *point == first) {
+        return Ok(None);
+    }
+    let mut points = vec![first];
+    let spacing = (raw.radius * 0.5).max(1.0);
+    let mut next_distance = spacing;
+    for pair in raw.points.windows(2) {
+        let (dx, dy) = (pair[1].x - pair[0].x, pair[1].y - pair[0].y);
+        let length = dx.hypot(dy);
+        while next_distance <= length {
+            if points.len() == WARP_MAX_STROKE_POINTS {
+                return Err(DocumentError::Warp(WarpError::Capacity));
+            }
+            let t = next_distance / length;
+            points.push(Point::new(pair[0].x + dx * t, pair[0].y + dy * t));
+            next_distance += spacing;
+        }
+        next_distance -= length;
+    }
+    let last = raw.points[raw.points.len() - 1];
+    if points.last() != Some(&last) {
+        if points.len() == WARP_MAX_STROKE_POINTS {
+            return Err(DocumentError::Warp(WarpError::Capacity));
+        }
+        points.push(last);
+    }
+    let used: f64 = slot
+        .strokes
+        .iter()
+        .map(LiquifyStroke::lipschitz_bound)
+        .sum();
+    let mut stroke = LiquifyStroke {
+        radius: raw.radius,
+        strength: 1.0,
+        points,
+    };
+    let bound = stroke.lipschitz_bound();
+    if bound == 0.0 {
+        return Ok(None);
+    }
+    // 给自动叠加和正向求解留余量。自动是否可再叠加仍由组合场校验。
+    let available = 0.6 - used;
+    if available <= 1e-6 {
+        return Err(DocumentError::Warp(WarpError::NotInvertible));
+    }
+    stroke.strength = raw.strength.min(available.min(0.23) / bound);
+    Ok(Some(stroke))
 }
 
 // ---- 分析候选与确认事务（D1 归属门 + 分项验收） ----

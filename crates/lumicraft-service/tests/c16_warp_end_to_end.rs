@@ -200,3 +200,98 @@ fn reselect_new_source_invalidates_warp_candidate() {
     assert!(service.confirm_warp(true, [0.0; 5], Vec::new()).is_err());
     let _ = source;
 }
+
+#[test]
+fn manual_only_draft_commit_history_and_cold_open_need_no_analysis() {
+    use lumicraft_core::{LiquifyStroke, Point};
+    use lumicraft_service::{EditPatch, Observation};
+
+    let root = dir("manual-only");
+    let source = root.join("manual.png");
+    fixture_png(&source);
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(std::slice::from_ref(&source)).unwrap();
+    let capture = |seq, observation| {
+        let target = RenderTarget::Full;
+        let vp = ViewportSignature {
+            width: 96,
+            height: 64,
+            pan_x: 0,
+            pan_y: 0,
+            dpr_milli: 1000,
+        };
+        let PreviewDecision::Start(task) = service
+            .request_preview_observed(seq, vp, target, observation)
+            .unwrap()
+        else {
+            panic!("frame not admitted");
+        };
+        let frame = service.execute_preview(&task).unwrap();
+        let evidence = (
+            task.warp.is_some(),
+            task.plan_id.clone(),
+            frame.pixels.rgba.clone(),
+        );
+        assert!(
+            service
+                .complete_preview(task.token, Ok(frame))
+                .events
+                .iter()
+                .any(|event| matches!(event, PreviewEvent::FrameAccepted(_)))
+        );
+        evidence
+    };
+    let base = capture(1, Observation::After);
+    let patch = |x| EditPatch::Liquify {
+        index: 0,
+        stroke: LiquifyStroke {
+            radius: 12.0,
+            strength: 0.5,
+            points: vec![Point::new(30.0, 28.0), Point::new(x, 28.0)],
+        },
+    };
+    let revision = service.revision().unwrap();
+    let token = service.begin_gesture_intent(1).unwrap();
+    service
+        .draft_apply_intent(token, 1, 1, &[patch(34.0)])
+        .unwrap();
+    let draft = capture(2, Observation::After);
+    assert!(draft.0);
+    assert_ne!(draft.2, base.2);
+    assert_eq!(capture(3, Observation::Before), base);
+    assert!(service.document().unwrap().warp.is_none());
+    assert_eq!(service.revision(), Some(revision));
+    service.draft_cancel_intent(1).unwrap();
+    assert_eq!(capture(4, Observation::After), base);
+
+    let token = service.begin_gesture_intent(2).unwrap();
+    service
+        .draft_apply_intent(token, 2, 1, &[patch(36.0)])
+        .unwrap();
+    service
+        .draft_apply_intent(token, 2, 2, &[patch(42.0)])
+        .unwrap();
+    let final_draft = capture(5, Observation::After);
+    service.draft_commit_intent(token, 2).unwrap();
+    assert_eq!(service.revision(), Some(revision + 1));
+    let slot = service.document().unwrap().warp.unwrap();
+    assert!(slot.object_id.is_empty() && !slot.enabled);
+    assert_eq!(slot.strokes.len(), 1);
+    assert_eq!(slot.strokes[0].points.last(), Some(&Point::new(42.0, 28.0)));
+    assert_eq!(capture(6, Observation::After), final_draft);
+    assert!(!service.disable_warp().unwrap().changed());
+    service.undo().unwrap();
+    assert_eq!(capture(7, Observation::After), base);
+    service.redo().unwrap();
+    assert_eq!(capture(8, Observation::After), final_draft);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    service.close_archive().unwrap();
+    drop(service);
+
+    let cold = EditorService::new();
+    cold.attach_archive(&root.join("workspace")).unwrap();
+    cold.open_group(&[source]).unwrap();
+    assert_eq!(cold.document().unwrap().warp, Some(slot));
+    assert_eq!(preview_carries_warp(&cold, 1), (true, final_draft.1));
+}

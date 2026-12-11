@@ -238,3 +238,15 @@ test("历史按钮只认服务侧深度", () => {
   // 查不到历史（无会话）也算空，不能留一个能点的假按钮
   assert.deepEqual(historyEnabled(undefined), { undo: false, redo: false });
 });
+
+
+test("适窗横纵取整比例不同，实际画面半像素独立回投", () => {
+  // 101×53 的画面 Fit 为 50×26，横纵比例不同，居中物理偏移 (2, 6)。
+  const mapping = frameMapping({
+    canvas: { width: 54, height: 38 }, frame: { width: 50, height: 26 },
+    grid: { width: 101, height: 53 }, origin: { x: 0, y: 0 }, backing: 2,
+  });
+  const p = pointerToComposed(mapping, { left: 10, top: 20 }, 32.25, 34.75);
+  near(p.x, 85.85);
+  near(p.y, 1245.5 / 26);
+});

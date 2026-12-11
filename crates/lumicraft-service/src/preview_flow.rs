@@ -69,7 +69,7 @@ impl EditorService {
         target: RenderTarget,
         observation: Observation,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, mut snapshot, view, edit) = {
+        let (session, mut snapshot, view, edit, observed_warp) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             if state.view_generation != published.generation
@@ -90,6 +90,7 @@ impl EditorService {
                 snapshot,
                 published.generation,
                 ledger.render_generation(),
+                observed.warp,
             )
         };
         let identity = PreviewIdentity {
@@ -111,7 +112,7 @@ impl EditorService {
         let warp = crate::warp::resolve_warp_attachment(
             self,
             &snapshot,
-            document.as_ref().and_then(|doc| doc.warp.as_ref()),
+            observed_warp.as_ref(),
             person.as_ref(),
         )?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
@@ -274,7 +275,7 @@ impl EditorService {
         target: RenderTarget,
         observation: Observation,
     ) -> Result<PreviewDecision, ServiceError> {
-        let (session, mut snapshot, view, edit) = {
+        let (session, mut snapshot, view, edit, observed_warp) = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
@@ -290,6 +291,7 @@ impl EditorService {
                 snapshot,
                 state.view_generation,
                 ledger.render_generation(),
+                observed.warp,
             )
         };
         let identity = PreviewIdentity {
@@ -311,7 +313,7 @@ impl EditorService {
         let warp = crate::warp::resolve_warp_attachment(
             self,
             &snapshot,
-            document.as_ref().and_then(|doc| doc.warp.as_ref()),
+            observed_warp.as_ref(),
             person.as_ref(),
         )?;
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。

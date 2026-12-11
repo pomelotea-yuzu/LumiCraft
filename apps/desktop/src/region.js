@@ -60,6 +60,7 @@ export function frameMapping({ canvas, frame, grid, origin, backing }) {
   if (!Number.isFinite(backing) || backing <= 0) throw new Error("backing_scale_invalid");
   return {
     scale,
+    scaleY: frame.height / grid.height,
     backing,
     dx: Math.round((canvas.width - frame.width) / 2),
     dy: Math.round((canvas.height - frame.height) / 2),
@@ -78,7 +79,7 @@ export function pointerToComposed(mapping, rect, clientX, clientY) {
   const y = clientY - rect.top;
   return {
     x: mapping.originX + (x * mapping.backing - mapping.dx) / mapping.scale,
-    y: mapping.originY + (y * mapping.backing - mapping.dy) / mapping.scale,
+    y: mapping.originY + (y * mapping.backing - mapping.dy) / (mapping.scaleY ?? mapping.scale),
   };
 }
 

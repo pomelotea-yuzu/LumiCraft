@@ -2,7 +2,8 @@
 //!
 //! 区分「服务层 confirm 失败」与「GUI 前端未派发」：用真实照片源和真实
 //! VisionWarpProvider 走 person→候选→confirm→preview，断言档库 document 带 warp。
-//! 与合成供应者的 end_to_end 测试相对，这里只用真实几何数值。
+//! 用 `LUMICRAFT_C16_WAIST_SAMPLE` 指定授权照片并以 `-- --ignored --nocapture` 单跑；
+//! 默认仓库门禁不依赖私有输入。人物覆盖仍是夹具，不代签归属或 GUI 画质。
 
 #![allow(
     clippy::unwrap_used,
@@ -45,22 +46,15 @@ impl PersonProvider for WholePerson {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "native Vision bridge is macOS-only"
-)]
+#[ignore = "本机 macOS Vision + LUMICRAFT_C16_WAIST_SAMPLE 指定的授权原片"]
 fn real_vision_candidate_confirms_and_travels_with_preview() {
-    if !vision_available() {
-        eprintln!("Vision 不可用，跳过");
-        return;
-    }
+    assert!(vision_available(), "本机 Vision 不可用");
     let root = std::env::temp_dir().join(format!("lc-c16-vision-confirm-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let source = std::path::PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../datasets/person-samples/03_剑道服DSC03775ex_卡线.jpg"
-    ));
+    let source = std::path::PathBuf::from(
+        std::env::var_os("LUMICRAFT_C16_WAIST_SAMPLE").expect("指定本次授权样片"),
+    );
 
     let service = EditorService::new();
     service.attach_archive(&root.join("workspace")).unwrap();
@@ -74,9 +68,10 @@ fn real_vision_candidate_confirms_and_travels_with_preview() {
     service.confirm_person("person-1", 0.0).unwrap();
     let detection = service.request_warp_candidates().unwrap();
     eprintln!(
-        "candidates={} anchors={}",
+        "candidates={} anchors={} reason={}",
         detection.candidates.len(),
-        detection.candidates.first().map_or(0, |c| c.anchors.len())
+        detection.candidates.first().map_or(0, |c| c.anchors.len()),
+        detection.reason,
     );
     assert_eq!(
         detection.candidates.len(),

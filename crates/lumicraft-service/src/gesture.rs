@@ -79,6 +79,11 @@ pub enum EditPatch {
     /// C16：一个方案的确认形变槽整体替换；`None` 表示停用并移除。
     /// 槽的引用、控制值与笔迹合法性由 `EditDocument::validate` 统一把关。
     Warp(Option<lumicraft_core::WarpSlot>),
+    /// 当前手势的最新一笔目标；索引固定为起笔前笔迹数，更新草稿不累加。
+    Liquify {
+        index: usize,
+        stroke: lumicraft_core::LiquifyStroke,
+    },
 }
 
 /// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
@@ -1075,6 +1080,22 @@ fn apply_patch(
         }
         EditPatch::Warp(slot) => {
             next = next.with_warp(slot.clone());
+        }
+        EditPatch::Liquify { index, stroke } => {
+            let mut slot = doc
+                .warp
+                .clone()
+                .unwrap_or_else(|| lumicraft_core::WarpSlot::manual(Vec::new()));
+            if *index > slot.strokes.len() || slot.strokes.len().saturating_sub(*index) > 1 {
+                return Err(LedgerError::StaleGesture);
+            }
+            slot.strokes.truncate(*index);
+            if let Some(stroke) = crate::warp::prepare_manual_stroke(stroke, &slot, extent)? {
+                slot.strokes.push(stroke);
+            }
+            if doc.warp.is_some() || !slot.strokes.is_empty() {
+                next = next.with_warp(Some(slot));
+            }
         }
     }
     Ok(next)

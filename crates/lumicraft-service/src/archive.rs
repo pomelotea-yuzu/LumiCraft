@@ -1329,6 +1329,8 @@ pub(crate) fn interpret_record_variant(
             | DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::LUT_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::PERSON_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::SKIN_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::WARP_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

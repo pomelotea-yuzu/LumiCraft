@@ -67,6 +67,11 @@ pub struct PatchReq {
     /// `kind = "repairSpot"`：源像素半径（3…64）。
     #[serde(default)]
     pub radius: Option<u32>,
+    /// `liquify`：起笔时的槽长及在 W 网格上的当前整笔目标。
+    #[serde(default)]
+    pub liquify: Option<lumicraft_core::LiquifyStroke>,
+    #[serde(default)]
+    pub stroke_index: Option<usize>,
 }
 
 /// 选区几何的线上形态：`kind` 决定读哪些字段。
@@ -376,6 +381,10 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                 radius,
             })
         }
+        "liquify" => EditPatch::Liquify {
+            index: req.stroke_index.ok_or("liquify patch needs strokeIndex")?,
+            stroke: req.liquify.ok_or("liquify patch needs liquify")?,
+        },
         "repairRemove" => {
             let id = req.id.ok_or("repairRemove patch needs id")?;
             EditPatch::RepairRemove { id }

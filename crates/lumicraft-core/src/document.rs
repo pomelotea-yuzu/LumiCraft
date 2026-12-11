@@ -1007,7 +1007,10 @@ impl EditDocument {
             }
         }
         if let Some(slot) = self.warp.as_ref() {
-            if slot.object_id.is_empty() || slot.person_object_id.is_empty() {
+            let detached = slot.object_id.is_empty();
+            if detached != slot.person_object_id.is_empty()
+                || (detached && (slot.enabled || slot.controls.iter().any(|value| *value != 0.0)))
+            {
                 return Err(DocumentError::Malformed);
             }
             if slot
@@ -1020,7 +1023,17 @@ impl EditDocument {
             // 笔迹的形状、容量与位移上界交给内核唯一的 compile 判定；
             // 槽里没有锚点，用中性对象只装笔迹检查这一半约束。
             let mut shell = crate::WarpObject::neutral();
+            shell.interpretation = slot.interpretation;
             shell.strokes.clone_from(&slot.strokes);
+            let (width, height) = (f64::from(extent.0), f64::from(extent.1));
+            if slot
+                .strokes
+                .iter()
+                .flat_map(|stroke| &stroke.points)
+                .any(|point| !(0.0..width).contains(&point.x) || !(0.0..height).contains(&point.y))
+            {
+                return Err(DocumentError::Warp(crate::WarpError::InvalidValue));
+            }
             shell.compile().map_err(DocumentError::Warp)?;
         }
         validate_global_params(&self.global, source, &GLOBAL_PARAM_KEYS)?;

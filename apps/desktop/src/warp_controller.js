@@ -24,6 +24,8 @@ export function createWarpController({
 }) {
   const el = {
     controls: doc.getElementById("warp-controls"),
+    automatic: doc.getElementById("warp-automatic"),
+    manual: doc.getElementById("warp-manual"),
     detect: doc.getElementById("warp-detect"),
     apply: doc.getElementById("warp-apply"),
     disable: doc.getElementById("warp-disable"),
@@ -40,7 +42,8 @@ export function createWarpController({
   let candidate = null;
   let slot = null;
   let busy = false;
-  let pending = new Map();
+  const pending = new Map();
+  let candidateActivation;
 
   function context() {
     return readContext();
@@ -62,7 +65,7 @@ export function createWarpController({
     });
     renderStrokes();
     if (el.apply) el.apply.disabled = !candidate || busy;
-    if (el.disable) el.disable.disabled = !slot || busy;
+    if (el.disable) el.disable.disabled = !slot?.enabled || busy;
   }
 
   function renderStrokes() {
@@ -92,6 +95,7 @@ export function createWarpController({
   async function commitSlot(next, note) {
     if (!next || busy) return;
     const activation = context().activationId;
+    busy = true;
     try {
       const out = await invoke("prod_warp_edit", { req: { slot: next, activation } });
       if (applyRevision?.(out, activation) === false) return;
@@ -104,6 +108,8 @@ export function createWarpController({
     } catch (error) {
       fail?.(error?.message || String(error));
     } finally {
+      busy = false;
+      pending.clear();
       syncControls();
     }
   }
@@ -113,9 +119,12 @@ export function createWarpController({
     busy = true;
     if (el.detect) el.detect.disabled = true;
     if (el.status) el.status.textContent = "正在离线识别五官与腰身…";
+    const activation = context().activationId;
     try {
       const detection = await invoke("prod_warp_detect");
+      if (context().activationId !== activation) return;
       candidate = detection.candidates?.[0] ?? null;
+      candidateActivation = activation;
       if (el.candidates) {
         el.candidates.replaceChildren();
         const item = doc.createElement("button");
@@ -143,14 +152,14 @@ export function createWarpController({
   }
 
   async function apply() {
-    if (busy || !candidate) return;
+    if (busy || !candidate || candidateActivation !== context().activationId) return;
     busy = true;
     const activation = context().activationId;
     try {
       const out = await invoke("prod_warp_confirm", {
         req: {
           enabled: true,
-          controls: controls(),
+          controls: [0, 0, 0, 0, 0],
           strokes: slot?.strokes ?? [],
           activation,
         },
@@ -178,10 +187,10 @@ export function createWarpController({
     try {
       const out = await invoke("prod_warp_disable", { req: { activation } });
       if (applyRevision?.(out, activation) === false) return;
-      slot = null;
+      slot = clone(out.document.warp);
       candidate = null;
       pending.clear();
-      status?.("形变已停用，档库对象保留可恢复");
+      status?.("自动形变已停用，手推笔迹不变");
       clearError?.();
       refreshStatus?.();
       requestPreview?.();
@@ -193,7 +202,7 @@ export function createWarpController({
     }
   }
 
-  // 滑杆：草稿值先进 pending，变更走既有手势事务（与皮肤同源）。
+  // 滑杆：输入值先更新读数，change 时提交。
   FEATURES.forEach((name, i) => {
     const slider = el.sliders[i];
     if (!slider) return;
@@ -220,40 +229,30 @@ export function createWarpController({
     void commitSlot(next, "手推笔迹已清空");
   });
 
-  function setVisible(visible) {
-    if (el.controls) el.controls.hidden = !visible;
-    if (visible) syncFromDocument();
+  function setMode(mode) {
+    if (el.controls) el.controls.hidden = !mode;
+    if (el.automatic) el.automatic.hidden = mode !== "warp";
+    if (el.manual) el.manual.hidden = mode !== "liquify";
+    if (mode) syncFromDocument();
   }
 
   function syncFromDocument() {
-    const current = context().doc;
-    slot = clone(current?.warp ?? null);
+    const ctx = context();
+    if (candidateActivation !== ctx.activationId) {
+      candidate = null;
+      el.candidates?.replaceChildren();
+    }
+    slot = clone(ctx.doc?.warp ?? null);
     syncControls();
-  }
-
-  // 手推笔迹的数据入口：由画布指针事件按 W 像素中心追加，走同一事务。
-  function addStroke(points, radius, strength) {
-    if (!slot || !Array.isArray(points) || points.length === 0) return;
-    const next = clone(slot);
-    next.strokes = [
-      ...(next.strokes ?? []),
-      {
-        radius: clamp(Number(radius) || 8, 1, 256),
-        strength: clamp(Number(strength) || 0.5, 0, 1),
-        points: points.map((p) => ({ x: Number(p.x), y: Number(p.y) })),
-      },
-    ];
-    void commitSlot(next, "已添加手推笔迹");
   }
 
   syncControls();
   return {
-    setVisible,
+    setMode,
     syncFromDocument,
     detect,
     apply,
     disable,
-    addStroke,
     candidate: () => candidate,
     slot: () => clone(slot),
   };

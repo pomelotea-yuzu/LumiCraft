@@ -2,7 +2,8 @@
 //!
 //! 走与产品同一条原生桥 `lc_vision_warp_observe`，对已选样片求归一化观测，
 //! 再派生五个规范锚点。这里验证「平台能力→观测→锚点」这一段真实可用，
-//! 不代替 C16-01/02/05 的真人主观质量验收。
+//! 不代替 C16-01/02/05 的真人主观质量验收。真实用例须单独 `-- --ignored --nocapture`，
+//! 并用 `LUMICRAFT_C16_WAIST_SAMPLE` / `LUMICRAFT_C16_MULTI_SAMPLE` 指定授权样片。
 
 #![allow(
     clippy::unwrap_used,
@@ -18,7 +19,7 @@ use lumicraft_service::warp_analysis::{
     VisionWarpProvider, WarpProvider, derive_anchors, vision_available, vision_version,
 };
 
-fn proxy(path: &str, max_side: u32) -> ProxyImage {
+fn proxy(path: &std::path::Path, max_side: u32) -> ProxyImage {
     let dynamic = image::open(path).expect("decode sample");
     let (w, h) = (dynamic.width(), dynamic.height());
     let scale = (max_side as f32 / w.max(h) as f32).min(1.0);
@@ -46,29 +47,12 @@ fn vision_capability_and_version_are_stable() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "native Vision bridge is macOS-only"
-)]
-fn selected_kendo_sample_derives_five_anchors_on_mac() {
-    if !vision_available() {
-        eprintln!("Vision 不可用，跳过（本机策略/系统版本）");
-        return;
-    }
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../datasets/person-samples/03_剑道服DSC03775ex_卡线.jpg"
-    );
-    let p = proxy(path, 900);
-    let provider = VisionWarpProvider;
-    let observations = match provider.observe(&p) {
-        Ok(observations) => observations,
-        Err(error) => {
-            // 髋置信偏低是已知缺口：观测阶段可能因归属门明确拒绝，不算实现失败。
-            eprintln!("observe refused on selected sample: {error:?}");
-            return;
-        }
-    };
+#[ignore = "本机 macOS Vision + LUMICRAFT_C16_WAIST_SAMPLE 指定的授权原片"]
+fn selected_sample_derives_five_anchors_on_mac() {
+    assert!(vision_available(), "本机 Vision 不可用");
+    let path = std::env::var_os("LUMICRAFT_C16_WAIST_SAMPLE").expect("指定本次授权样片");
+    let p = proxy(std::path::Path::new(&path), 900);
+    let observations = VisionWarpProvider.observe(&p).expect("选定正例的真实观测");
     assert!(!observations.is_empty());
     eprintln!("observations: {}", observations.len());
     for o in &observations {
@@ -95,22 +79,13 @@ fn selected_kendo_sample_derives_five_anchors_on_mac() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "native Vision bridge is macOS-only"
-)]
-fn multiple_people_sample_is_rejected_or_single() {
-    if !vision_available() {
-        return;
-    }
-    // 1CR59352 在 T01 探针里 body=2，桥应明确拒绝多人，不私自挑一个。
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../datasets/person-samples/1CR59352.jpg"
-    );
-    let p = proxy(path, 700);
+#[ignore = "本机 macOS Vision + LUMICRAFT_C16_MULTI_SAMPLE 指定的授权原片"]
+fn multiple_people_sample_reason_probe() {
+    assert!(vision_available(), "本机 Vision 不可用");
+    let path = std::env::var_os("LUMICRAFT_C16_MULTI_SAMPLE").expect("指定本次授权样片");
+    let p = proxy(std::path::Path::new(&path), 700);
     match VisionWarpProvider.observe(&p) {
-        Ok(_) => {} // 若系统本次只检出单人也可接受
+        Ok(obs) => eprintln!("本次平台只提交 {} 点；不构成多人拒绝验收", obs.len()),
         Err(error) => {
             let code = format!("{error:?}");
             assert!(

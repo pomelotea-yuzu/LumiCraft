@@ -131,6 +131,15 @@ pub struct LiquifyStroke {
 }
 
 impl LiquifyStroke {
+    /// 每个非零线段的位移由距线段的 1-Lipschitz 距离控制。
+    /// smoothstep 的最大斜率是 1.5，半径在函数值和求导中相消。
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, reason = "笔迹点数有硬上限")]
+    pub fn lipschitz_bound(&self) -> f64 {
+        let segments = self.points.windows(2).filter(|p| p[0] != p[1]).count();
+        1.5 * self.strength * segments as f64
+    }
+
     /// 形状校验：有限、半径与强度合法、点数在界内。
     ///
     /// # Errors
@@ -276,36 +285,29 @@ impl WarpObject {
         })
     }
 
-    /// 位移场的保守全域 Lipschitz 上界。
-    ///
-    /// 自动段用 `Σ |v|/100 × (inner+outer)/(2·inner)`；手动段用
-    /// `Σ strength × (1 + radius/spacing)`。上界严格小于 1 时映射一一对应。
+    /// 复合位移 `D_m + D_a ∘ (Id + D_m)` 的保守 Lipschitz 上界。
     #[must_use]
     pub fn lipschitz_bound(&self) -> f64 {
-        let mut bound = 0.0;
-        for anchor in &self.anchors {
-            let value = (self.controls[anchor.feature.index()] / 100.0).abs();
-            bound += value * (anchor.inner + anchor.outer) / (2.0 * anchor.inner);
-        }
-        for stroke in &self.strokes {
-            if stroke.points.len() < 2 || stroke.strength == 0.0 {
-                continue;
-            }
-            let spacing = min_spacing(&stroke.points);
-            let factor = if spacing > 0.0 {
-                1.0 + stroke.radius / spacing
-            } else {
-                // 重定点；用半径归一的最坏情况。
-                3.0
-            };
-            bound += stroke.strength * factor;
-        }
-        bound
+        let automatic: f64 = self
+            .anchors
+            .iter()
+            .map(|anchor| {
+                // 过渡带中 |∇(along·weight)| ≤ weight + r/(outer-inner)。
+                (self.controls[anchor.feature.index()] / 200.0).abs() * anchor.outer
+                    / (anchor.outer - anchor.inner)
+            })
+            .sum();
+        let manual: f64 = self
+            .strokes
+            .iter()
+            .map(LiquifyStroke::lipschitz_bound)
+            .sum();
+        automatic * (1.0 + manual) + manual
     }
 
     /// 逆位移场的保守最大位移上界（S 像素），供分块足迹外扩。
     ///
-    /// 自动段位移幅度不超过 `|value|·inner·0.5`；手动段每段不超过
+    /// 自动段取径向衰减后横向位移的峰值；手动段每段不超过
     /// `strength·radius`，取所有段的合计上界。由此得到的界覆盖任意 `W` 点，
     /// 执行侧据此把源足迹外扩，保证 `q=A(M(w))` 的 taps 都落在读集内。
     #[allow(
@@ -317,7 +319,9 @@ impl WarpObject {
         let mut bound = 0.0;
         for anchor in &self.anchors {
             let value = (self.controls[anchor.feature.index()] / 100.0).abs();
-            bound += value * anchor.inner * 0.5;
+            let peak = (anchor.outer * 0.5).max(anchor.inner);
+            let weight = (anchor.outer - peak) / (anchor.outer - anchor.inner);
+            bound += value * peak * weight * 0.5;
         }
         for stroke in &self.strokes {
             if stroke.strength == 0.0 {
@@ -377,17 +381,6 @@ pub fn resample_path(path: &[Point], spacing: f64) -> Vec<Point> {
         }
     }
     out
-}
-
-fn min_spacing(points: &[Point]) -> f64 {
-    let mut min = f64::INFINITY;
-    for pair in points.windows(2) {
-        let d = (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y);
-        if d > 0.0 && d < min {
-            min = d;
-        }
-    }
-    min
 }
 
 /// 编译后的查询场：持有规范对象引用与已验证的 Lipschitz 上界。
@@ -475,7 +468,7 @@ impl WarpField<'_> {
             if dist >= anchor.outer {
                 continue;
             }
-            // 内区全强度、外区线性衰减到 0；位移幅度不超过内区半径的一半。
+            // 内区全强度、外区线性衰减到 0。
             let weight = if dist <= anchor.inner {
                 1.0
             } else {
@@ -534,10 +527,32 @@ pub struct WarpSlot {
 }
 
 impl WarpSlot {
-    /// 全中性：停用、控制值全零、无笔迹。
+    /// 不依赖分析的手推槽。两个空引用组成明确的无自动对象表示。
+    #[must_use]
+    pub fn manual(strokes: Vec<LiquifyStroke>) -> Self {
+        Self {
+            object_id: String::new(),
+            interpretation: WARP_OPERATOR_VERSION,
+            person_object_id: String::new(),
+            enabled: false,
+            controls: [0.0; WARP_FEATURE_COUNT],
+            strokes,
+        }
+    }
+
+    /// 自动附件仅在开关启用且实际存在非中性控制时参与成像。
+    #[must_use]
+    pub fn uses_automatic(&self) -> bool {
+        self.enabled && self.controls.iter().any(|value| *value != 0.0)
+    }
+
+    /// 无有效自动值也无有效手推时不参与成像。
     #[must_use]
     pub fn neutral(&self) -> bool {
-        !self.enabled || (self.controls.iter().all(|v| *v == 0.0) && self.strokes.is_empty())
+        !self.uses_automatic()
+            && !self.strokes.iter().any(|stroke| {
+                stroke.strength != 0.0 && stroke.points.windows(2).any(|pair| pair[0] != pair[1])
+            })
     }
 
     /// 对象期望引用：从确切方案与上游绑定推导，不能由附件自证。
@@ -624,9 +639,17 @@ impl WarpBinding {
         develop_key: &str,
         person_object_ids: &[&str],
     ) -> Result<(), WarpError> {
+        let manual = self.reference.object_id.is_empty()
+            && self.reference.person_object_id.is_empty()
+            && self.object.anchors.is_empty()
+            && self.object.controls.iter().all(|value| *value == 0.0);
+        let automatic = !self.reference.object_id.is_empty()
+            && !self.reference.person_object_id.is_empty()
+            && person_object_ids.contains(&self.reference.person_object_id.as_str());
         if self.reference.source_hex != source_hex
             || self.reference.develop_key != develop_key
-            || !person_object_ids.contains(&self.reference.person_object_id.as_str())
+            || self.reference.interpretation != self.object.interpretation
+            || !(manual || automatic)
         {
             return Err(WarpError::RefMismatch);
         }

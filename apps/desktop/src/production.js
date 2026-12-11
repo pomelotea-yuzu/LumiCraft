@@ -345,6 +345,7 @@ const readEditorContext = () => ({
   workspaceState: state.workspaceState,
   sessionToken: state.sessionToken,
   skinSlot: current()?.skin ?? null,
+  doc: state.doc,
   sourceSize: state.size ?? null,
 });
 
@@ -704,6 +705,9 @@ function regionPatch(region) {
 /** 选区变化＝新编辑上下文：作废在途手势与迟到回执，再让服务推进上下文。 */
 async function invalidateContext() {
   if (!state.sourceId) return;
+  state.paintedEdit = null;
+  state.warpStroke = null;
+  state.liquifyHover = null;
   // UI02：上下文推进前先按原身份取消试用；无 token 也发更高意图的取消。
   await styleController.notifyTrialInvalidated();
   lutPanel.resetTrial();
@@ -759,7 +763,9 @@ function syncLocalPanel(doc) {
   brushControlsEl.hidden = state.localTool !== "brush" && kind !== "brush";
   personControlsEl.hidden = state.localTool !== "person";
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
-  warpController.setVisible(state.tool === "gradient" && state.localTool === "warp");
+  const warpMode = state.tool === "gradient" && ["warp", "liquify"].includes(state.localTool)
+    ? state.localTool : null;
+  warpController.setMode(warpMode);
   for (const btn of document.querySelectorAll("[data-local-tool]")) {
     btn.dataset.active = btn.dataset.localTool === state.localTool ? "1" : "0";
   }
@@ -1406,6 +1412,10 @@ async function requestPreview() {
     const seq = ++state.seq;
     const requestedSource = state.sourceId;
     const requestedActivation = state.activationId;
+    const requestedContext = state.editContext;
+    const requestedRevision = state.revision;
+    const requestedTool = state.tool;
+    const requestedLocalTool = state.localTool;
     const requestedView = published.generation;
     const vp = resizeSurfaces();
     // 先有同代尺寸再取片：这份回执既是 100% 钳制与覆盖层映射的依据，
@@ -1472,7 +1482,6 @@ async function requestPreview() {
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
-      await fix07Capture(key, meta, imageData);
       state.frame = { width: meta.width, height: meta.height };
       state.composition = plan.composition;
       state.compositionMode = plan.mode;
@@ -1483,9 +1492,17 @@ async function requestPreview() {
         origin: plan.origin,
         backing: vp.width / (canvas.clientWidth || 1),
       });
+      state.paintedEdit = {
+        activation: requestedActivation, context: requestedContext, revision: requestedRevision,
+        tool: requestedTool, localTool: requestedLocalTool, view: requestedView,
+        generation: meta.editGeneration ?? report.editGeneration, mode: plan.mode,
+        observe: plan.observe, mapping: state.mapping, composition: state.composition,
+        grid: plan.grid, origin: plan.origin, width: canvas.width, height: canvas.height,
+      };
       drawOverlay();
       const tDrawn = performance.now();
       state.lastFrameSeq = meta.seq;
+      await fix07Capture(key, meta, imageData);
       fix02("draw", {
         intent: state.gesture?.intent ?? 0, seq: meta.seq,
         phase: state.gesture ? "candidate" : "confirmed",
@@ -1696,7 +1713,7 @@ function setServiceFrozen(freeze) {
 function composedToDevice(mapping, point) {
   return {
     x: (point.x - mapping.originX) * mapping.scale + mapping.dx,
-    y: (point.y - mapping.originY) * mapping.scale + mapping.dy,
+    y: (point.y - mapping.originY) * (mapping.scaleY ?? mapping.scale) + mapping.dy,
   };
 }
 
@@ -1713,6 +1730,19 @@ function drawOverlay() {
   const m = state.mapping;
   const inCropView = state.tool === "crop";
   const doc = current();
+  if (state.tool === "gradient" && state.localTool === "liquify") {
+    const hover = state.liquifyHover;
+    if (hover) {
+      octx.beginPath();
+      octx.strokeStyle = "#fff";
+      octx.lineWidth = 1.5;
+      octx.ellipse(hover.x, hover.y, hover.radius * m.scale,
+        hover.radius * (m.scaleY ?? m.scale), 0, 0, Math.PI * 2);
+      octx.stroke();
+    }
+    return;
+  }
+  if (state.tool === "gradient" && state.localTool === "warp") return;
   if (inCropView && doc.crop && state.composition) {
     const a = composedToDevice(m, { x: doc.crop.x, y: doc.crop.y });
     const b = composedToDevice(m, { x: doc.crop.x + doc.crop.width, y: doc.crop.y + doc.crop.height });
@@ -2146,6 +2176,42 @@ async function localMove(event, drag) {
   }
 }
 
+// 手推动的是 W，不沿已变形像素回投。本次映射固定在按下时实际绘制的帧。
+function matchesLiquifyPaint(paint) {
+  return paint && paint.activation === state.activationId && paint.context === state.editContext
+    && paint.revision === state.revision && paint.view === state.publishedView?.generation
+    && paint.observe === "after" && paint.tool === state.tool && paint.localTool === "liquify"
+    && state.tool === "gradient" && state.localTool === "liquify"
+    && paint.width === canvas.width && paint.height === canvas.height
+    && !state.compare && !state.compareSession && !state.serviceFrozen;
+}
+
+function liquifyPoint(event, paint) {
+  if (!matchesLiquifyPaint(paint)) return null;
+  const rect = canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  if (x < 0 || y < 0 || x >= rect.width || y >= rect.height) return null;
+  const o = pointerToComposed(paint.mapping, rect, event.clientX, event.clientY);
+  if (o.x < paint.origin.x || o.y < paint.origin.y
+    || o.x >= paint.origin.x + paint.grid.width || o.y >= paint.origin.y + paint.grid.height) return null;
+  const w = visibleToSource(paint.composition, o, paint.mode);
+  return insideSource(w, state.size) ? { o, w } : null;
+}
+
+function queueLiquify(stroke) {
+  return applyPatches([{
+    kind: "liquify", strokeIndex: stroke.index,
+    liquify: { points: stroke.points.slice(), radius: stroke.radius, strength: stroke.strength },
+  }]);
+}
+
+async function abortLiquify(error) {
+  state.warpStroke = null;
+  await cancelGesture();
+  if (error) fail(error?.message || String(error));
+}
+
 canvas.addEventListener("pointerdown", async (event) => {
   if (!state.sourceId || state.compare) return;
   const doc = current();
@@ -2192,13 +2258,22 @@ canvas.addEventListener("pointerdown", async (event) => {
       if (skinController.onPointerDown(pointerSource(event), event)) {
         canvas.setPointerCapture(event.pointerId);
       }
+    } else if (state.tool === "gradient" && state.localTool === "liquify") {
+      const paint = state.paintedEdit;
+      if (event.button !== 0 || !event.isPrimary || state.gesture || state.gesturePending
+        || paint?.generation !== state.editGeneration) return;
+      const point = liquifyPoint(event, paint);
+      const strength = Number(document.getElementById("warp-strength").value);
+      if (!point || !(strength > 0)) return;
+      canvas.setPointerCapture(event.pointerId);
+      state.warpStroke = {
+        paint, strength, index: state.doc.warp?.strokes.length ?? 0,
+        pointerId: event.pointerId, points: [point.w],
+        radius: Number(document.getElementById("warp-radius").value),
+      };
+      await ensureGesture();
     } else if (state.tool === "gradient" && state.localTool === "warp") {
-      // C16：形变笔迹按 W 网格（画布 100% 时即成片坐标）收集，松手经服务事务落定。
-      const point = pointerPoint(event);
-      if (Number.isFinite(point.x) && Number.isFinite(point.y)) {
-        canvas.setPointerCapture(event.pointerId);
-        state.warpStroke = { points: [{ x: point.x, y: point.y }] };
-      }
+      return; // 自动工具只在右栏编辑，不落通用局部选区。
     } else if (state.tool === "gradient") {
       canvas.setPointerCapture(event.pointerId);
       const point = pointerSource(event);
@@ -2247,19 +2322,29 @@ function scheduleOverlay() {
   });
 }
 
-canvas.addEventListener("pointermove", (event) => {
+canvas.addEventListener("pointermove", async (event) => {
   if (state.levelLine) {
     state.levelLine.end = pointerPoint(event);
     scheduleOverlay();
     return;
   }
   if (state.localTool === "skin" && skinController.onPointerMove(pointerSource(event))) return;
-  if (state.warpStroke) {
-    const point = pointerPoint(event);
-    const last = state.warpStroke.points[state.warpStroke.points.length - 1];
-    if (Number.isFinite(point.x) && Number.isFinite(point.y)
-      && Math.hypot(point.x - last.x, point.y - last.y) >= 2) {
-      state.warpStroke.points.push({ x: point.x, y: point.y });
+  if (state.tool === "gradient" && state.localTool === "liquify") {
+    const stroke = state.warpStroke;
+    const paint = stroke?.paint ?? state.paintedEdit;
+    const point = liquifyPoint(event, paint);
+    const radius = stroke?.radius ?? Number(document.getElementById("warp-radius").value);
+    state.liquifyHover = point ? { ...composedToDevice(paint.mapping, point.o), radius } : null;
+    scheduleOverlay();
+    if (!stroke || stroke.pointerId !== event.pointerId) return;
+    if (!point) { await abortLiquify(); return; }
+    const last = stroke.points.at(-1);
+    if (Math.hypot(point.w.x - last.x, point.w.y - last.y) >= 2) {
+      if (stroke.points.length === 512) { await abortLiquify("这笔手推路径过长，请缩短笔迹"); return; }
+      stroke.points.push(point.w);
+      try { await queueLiquify(stroke); } catch (error) {
+        if (state.warpStroke === stroke) await abortLiquify(error);
+      }
     }
     return;
   }
@@ -2321,14 +2406,25 @@ async function endPointerDrag() {
   await finishGesture();
 }
 
-canvas.addEventListener("pointerup", async () => {
+canvas.addEventListener("pointerup", async (event) => {
   if (state.warpStroke) {
     const stroke = state.warpStroke;
+    if (stroke.pointerId !== event.pointerId) return;
     state.warpStroke = null;
-    if (stroke.points.length >= 2) {
-      const radius = Number(doc.getElementById("warp-radius")?.value) || 32;
-      const strength = Number(doc.getElementById("warp-strength")?.value) || 0.5;
-      warpController.addStroke(stroke.points, radius, strength);
+    const point = liquifyPoint(event, stroke.paint);
+    if (!point) { await abortLiquify(); return; }
+    try {
+      if (Math.hypot(point.w.x - stroke.points.at(-1).x, point.w.y - stroke.points.at(-1).y) >= 0.5) {
+        if (stroke.points.length === 512) { await abortLiquify("这笔手推路径过长，请缩短笔迹"); return; }
+        stroke.points.push(point.w);
+      }
+      await state.gesturePending;
+      if (!matchesLiquifyPaint(stroke.paint)) return;
+      if (stroke.points.length < 2) { await abortLiquify(); return; }
+      const final = queueLiquify(stroke);
+      await Promise.all([final, finishGesture()]);
+    } catch (error) {
+      if (matchesLiquifyPaint(stroke.paint)) await abortLiquify(error);
     }
     return;
   }
@@ -2353,10 +2449,13 @@ canvas.addEventListener("pointerup", async () => {
   }
   await endPointerDrag();
 });
+canvas.addEventListener("pointerleave", () => {
+  state.liquifyHover = null;
+  scheduleOverlay();
+});
 canvas.addEventListener("pointercancel", async () => {
   // 捕获丢失＝未完成的手势整笔作废并推进上下文，迟到回执不再呈现
-  if (state.warpStroke) state.warpStroke = null;
-  const had = state.pendingPointer;
+  const had = state.pendingPointer || state.warpStroke;
   state.pendingPointer = null;
   if (state.levelLine) {
     state.levelLine = null;

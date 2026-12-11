@@ -1,4 +1,4 @@
-// C16 · 形变控制器的纯逻辑回归：控制值钳制、笔迹追加、槽位克隆与停用。
+// C16 · 形变控制器的纯逻辑回归：中性确认、工具隔离、槽位克隆与停用。
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createWarpController } from "./warp_controller.js";
@@ -41,7 +41,7 @@ function context(doc) {
   return { activationId: 42, doc };
 }
 
-test("确认形变把五控制值钳制到 -100..100 并回读权威文档", async () => {
+test("确认形变从五项中性值开始并回读权威文档", async () => {
   const ui = mockUi();
   for (const [i, name] of ["eyeSize", "noseWidth", "mouthWidth", "jawWidth", "waistWidth"].entries()) {
     ui.getElementById(`warp-${name}`).value = String(i === 4 ? 500 : -500);
@@ -69,43 +69,46 @@ test("确认形变把五控制值钳制到 -100..100 并回读权威文档", asy
     ui.getElementById(`warp-${name}`).fire("input");
   }
   await ctrl.apply();
-  assert.deepEqual(confirmed.controls, [-100, -100, -100, -100, 100]);
+  assert.deepEqual(confirmed.controls, [0, 0, 0, 0, 0]);
 });
 
-test("手推笔迹追加走编辑事务且不共享数组", async () => {
+test("自动几何和手动液化分栏，清笔不改自动控制值", async () => {
   const ui = mockUi();
-  let revision = 2;
-  const edits = [];
+  const initial = baseSlot([0, 3, 0, 0, 6]);
+  initial.strokes.push({ radius: 8, strength: 0.1, points: [{x: 20, y: 20}, {x: 24, y: 20}] });
+  let edited;
   const ctrl = createWarpController({
     document: ui,
     invoke: async (name, { req }) => {
       assert.equal(name, "prod_warp_edit");
-      edits.push(req.slot);
-      return { document: { warp: req.slot }, revision: ++revision, renderGeneration: 3 };
+      edited = req.slot;
+      return { document: { warp: edited }, revision: 3, renderGeneration: 4 };
     },
-    readContext: () => context({ warp: baseSlot() }),
-    status() {}, clearError() {}, fail() {}, applyRevision: () => true,
-    requestPreview() {}, refreshStatus() {},
+    readContext: () => context({ warp: initial }),
+    status() {}, clearError() {}, fail(msg) { throw new Error(msg); },
+    applyRevision: () => true, requestPreview() {}, refreshStatus() {},
   });
-  ctrl.syncFromDocument();
-  const original = ctrl.slot();
-  ctrl.addStroke([{ x: 1, y: 2 }, { x: 3, y: 4 }], 999, -1);
+  ctrl.setMode("warp");
+  assert.equal(ui.getElementById("warp-automatic").hidden, false);
+  assert.equal(ui.getElementById("warp-manual").hidden, true);
+  ctrl.setMode("liquify");
+  assert.equal(ui.getElementById("warp-automatic").hidden, true);
+  assert.equal(ui.getElementById("warp-manual").hidden, false);
+  ui.getElementById("warp-clear-strokes").fire("click");
   await new Promise((r) => setImmediate(r));
-  assert.equal(edits.length, 1);
-  assert.equal(edits[0].strokes.length, 1);
-  assert.equal(edits[0].strokes[0].radius, 256, "半径钳制到 256");
-  assert.equal(edits[0].strokes[0].strength, 0, "强度钳制到 0");
-  assert.equal(original.strokes.length, 0, "克隆不共享嵌套数组");
+  assert.deepEqual(edited.strokes, []);
+  assert.deepEqual(edited.controls, initial.controls);
+  assert.equal(initial.strokes.length, 1);
 });
 
-test("停用具名命令并清空本地槽", async () => {
+test("停用具名命令按服务回读，保留自动资料", async () => {
   const ui = mockUi();
   let called = null;
   const ctrl = createWarpController({
     document: ui,
     invoke: async (name) => {
       called = name;
-      return { document: { warp: null }, revision: 9, renderGeneration: 10 };
+      return { document: { warp: { ...baseSlot(), enabled: false } }, revision: 9, renderGeneration: 10 };
     },
     readContext: () => context({ warp: baseSlot() }),
     status() {}, clearError() {}, fail() {}, applyRevision: () => true,
@@ -114,5 +117,6 @@ test("停用具名命令并清空本地槽", async () => {
   ctrl.syncFromDocument();
   await ctrl.disable();
   assert.equal(called, "prod_warp_disable");
-  assert.equal(ctrl.slot(), null);
+  assert.equal(ctrl.slot().enabled, false);
+  assert.equal(ctrl.slot().object_id, "warp-obj-1");
 });

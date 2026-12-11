@@ -341,7 +341,7 @@ fn corrupt_unknown_schema_and_versions_are_preserved_not_overwritten() {
     let other = binding("/tmp/future.NEF", &"1".repeat(64));
     let third = binding("/tmp/shift.NEF", &"2".repeat(64));
     let mut moved = versions();
-    moved.engine = "0.9.0".into();
+    moved.engine = "999.0.0".into();
     {
         let a = Archive::open(&d).unwrap();
         a.save(&bind, 2, &document(1.0, None), &versions()).unwrap();

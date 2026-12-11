@@ -978,7 +978,11 @@ fn document_schema_and_engine_must_be_a_known_pair() {
     assert!(!current.accepts_document_schema(crate::document::LEGACY_DOCUMENT_SCHEMA_VERSION));
     assert!(!current.accepts_document_schema(crate::document::PREVIOUS_DOCUMENT_SCHEMA_VERSION));
     assert!(!current.accepts_document_schema(5), "未来 schema 不认识");
-    assert!(!group("0.9.0").is_supported_group(), "未来引擎不认识");
+    let warp = group(crate::WARP_ENGINE_VERSION);
+    assert!(warp.is_supported_group());
+    assert!(warp.accepts_document_schema(crate::WARP_DOCUMENT_SCHEMA_VERSION));
+    assert!(!warp.accepts_document_schema(crate::SKIN_DOCUMENT_SCHEMA_VERSION));
+    assert!(!group("999.0.0").is_supported_group(), "未来引擎不认识");
     // 编码策略变化仍整组拒绝
     let wrong_codec = ImageVersions {
         codec_policy: "1".into(),
