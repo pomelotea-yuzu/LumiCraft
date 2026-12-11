@@ -1175,3 +1175,38 @@ fn c07_documents_migrate_by_adding_empty_spots_and_neutral_detail() {
         "旧档不得混入修补点"
     );
 }
+
+#[test]
+fn content_key_includes_warp_controls_and_strokes() {
+    let base = EditDocument::baseline();
+    let slot = |controls: [f64; 5], stroke: bool| crate::WarpSlot {
+        object_id: "warp-1".to_string(),
+        interpretation: 1,
+        person_object_id: "person-1".to_string(),
+        enabled: true,
+        controls,
+        strokes: if stroke {
+            vec![crate::LiquifyStroke {
+                radius: 8.0,
+                strength: 0.5,
+                points: vec![
+                    crate::Point { x: 10.0, y: 10.0 },
+                    crate::Point { x: 20.0, y: 20.0 },
+                ],
+            }]
+        } else {
+            Vec::new()
+        },
+    };
+    let neutral = [0.0; 5];
+    let mut waist = neutral;
+    waist[4] = 60.0;
+
+    let a = base.clone().with_warp(Some(slot(neutral, false)));
+    let b = base.clone().with_warp(Some(slot(waist, false)));
+    let c = base.clone().with_warp(Some(slot(waist, true)));
+    let d = base.clone().with_warp(Some(slot(waist, false)));
+    assert_ne!(a.content_key(), b.content_key(), "控制值变化必须进内容身份");
+    assert_ne!(b.content_key(), c.content_key(), "手推笔迹必须进内容身份");
+    assert_eq!(b.content_key(), d.content_key(), "相同形变内容身份稳定");
+}

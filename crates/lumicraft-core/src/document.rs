@@ -1131,6 +1131,9 @@ impl EditDocument {
         if let Some(slot) = self.skin.as_ref() {
             parts.extend(slot.canonical());
         }
+        if let Some(slot) = self.warp.as_ref() {
+            parts.extend(slot.canonical());
+        }
         parts
     }
 
