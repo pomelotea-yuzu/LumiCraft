@@ -4,6 +4,8 @@
 
 ## 活动提案
 
+- [源码模块边界整理](2026-12-11-refine-source-module-boundaries/proposal.md)（提案双审放行，2026-12-11；待授权实施）：按职责评估 26 个千行候选，覆盖桌面、服务、Core/I/O、测试和工具。6 项任务、4 组回归判据；不改产品行为，也不设行数上限或发布前置。
+
 ## 已归档与替代记录
 
 - [C17 · 本地美妆](archive/2026-12-11-deliver-local-portrait-makeup/proposal.md)（已归档，2026-12-11）：单人唇色与腮红、已确认范围内的可见部位定位、内建色限域上色、单项复位与冷开续修、三条出片接纳分支冻结。T01–T13 完成，四判据与全门禁绿；Release 同包真样片确认/出片 maxdiff 70、≥2 码值像素 5414，见[交接](archive/2026-12-11-deliver-local-portrait-makeup/HANDOFF.md)与[证据](../../artifacts/c17-verification/probe/T01-conclusion.md)。增量并入新建 [portrait-makeup](../../specs/portrait-makeup/spec.md) 与另三份主 spec；真 GUI 导出按钮自动化未触发，已由 Release 服务同包出片补齐，不代签 C23／C24。
