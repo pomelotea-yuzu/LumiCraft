@@ -1,0 +1,351 @@
+//! C26 · 旧档识别、备份验证与版本步进。
+//! 只负责建表与迁移；方案、修订和 token 的条件写仍由 variants 的事务所有者完成。
+use super::{
+    ARCHIVE_USER_VERSION, ArchiveError, Connection, DEFAULT_VARIANT_NAME, LUT_SCHEMA_SQL,
+    MAKEUP_SCHEMA_SQL, OptionalExtension, PERSON_SCHEMA_SQL, PRESET_MIGRATION_FROM,
+    PRESET_SCHEMA_SQL, Path, PathBuf, SKIN_SCHEMA_SQL, SystemTime, UNIX_EPOCH, WARP_SCHEMA_SQL,
+    new_id, params,
+};
+
+/// 在持锁后、任何持久写入之前判断原库版本。`0` 表示全新空库。
+pub(crate) fn inspect_version(db_path: &Path) -> Result<(i32, bool), ArchiveError> {
+    if !db_path.exists() {
+        return Ok((0, true));
+    }
+    let conn =
+        Connection::open(db_path).map_err(|_| ArchiveError::Unavailable("inspect_database"))?;
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|_| ArchiveError::Init("inspect_user_version"))?;
+    if version != 0
+        && version != PRESET_MIGRATION_FROM
+        && version != 2
+        && version != 3
+        && version != ARCHIVE_USER_VERSION
+    {
+        return Err(ArchiveError::UnknownSchemaVersion(version));
+    }
+    Ok((version, false))
+}
+
+/// 建立 v3 结构。全新库直接走这里；旧库必须先由 [`migrate_v3`] 取一致备份。
+pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS photo_source (
+             source_id INTEGER PRIMARY KEY AUTOINCREMENT,
+             source_path BLOB NOT NULL,
+             source_sha256 TEXT NOT NULL COLLATE NOCASE,
+             current_variant_id TEXT NOT NULL,
+             UNIQUE (source_path, source_sha256)
+         );
+         CREATE TABLE IF NOT EXISTS photo_edit (
+             photo_id INTEGER PRIMARY KEY AUTOINCREMENT,
+             source_id INTEGER NOT NULL DEFAULT 0,
+             source_path BLOB NOT NULL,
+             source_sha256 TEXT NOT NULL COLLATE NOCASE,
+             variant_id TEXT NOT NULL DEFAULT '',
+             variant_name TEXT NOT NULL DEFAULT '',
+             revision INTEGER NOT NULL CHECK (revision > 0),
+             revision_token TEXT NOT NULL DEFAULT '',
+             document_schema INTEGER NOT NULL,
+             image_versions TEXT NOT NULL,
+             document TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS photo_edit_variant
+             ON photo_edit (variant_id);
+         CREATE UNIQUE INDEX IF NOT EXISTS photo_edit_source_variant
+             ON photo_edit (source_path, source_sha256, variant_name);
+         CREATE INDEX IF NOT EXISTS photo_edit_source
+             ON photo_edit (source_path, source_sha256);",
+    )
+    .map_err(|_| ArchiveError::Init("create_variant_schema"))?;
+    conn.execute_batch(PRESET_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_preset_table"))?;
+    conn.execute_batch(LUT_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_lut_index"))?;
+    conn.execute_batch(PERSON_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_person_mask"))?;
+    conn.execute_batch(SKIN_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_skin_mask"))?;
+    conn.execute_batch(WARP_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_warp_object"))?;
+    conn.execute_batch(MAKEUP_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_makeup_mask"))?;
+    conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("user_version"))
+}
+
+/// 旧库迁移总入口：更早的库先走已有迁移链到 v3，再用**独立事务**加 LUT 索引到 v4。
+/// 从 v1／v2 上来时备份在 v3 迁移里做一次；从 v3 上来时备份一次；不迁写方案行或指针。
+pub(crate) fn migrate_to_current(
+    conn: &mut Connection,
+    data_dir: &Path,
+    version: i32,
+) -> Result<(), ArchiveError> {
+    if version < 3 {
+        migrate_v3(conn, data_dir, version)?;
+    }
+    if version < 4 {
+        migrate_v4(conn, data_dir, version)?;
+    }
+    if version < 5 {
+        migrate_v5(conn, data_dir, version)?;
+    }
+    if version < 6 {
+        migrate_v6(conn, data_dir, version)?;
+    }
+    if version < 7 {
+        migrate_v7(conn, data_dir, version)?;
+    }
+    if version < 8 {
+        migrate_v8(conn, data_dir, version)?;
+    }
+    Ok(())
+}
+
+/// v7 → v8：持锁备份后只加确认美妆覆盖表，不迁写方案行或任何既有对象。
+fn migrate_v8(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    if version >= 7 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("makeup_migrate_begin"))?;
+    tx.execute_batch(MAKEUP_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("makeup_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("makeup_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("makeup_migrate_commit"))
+}
+
+/// v6 → v7：持锁备份后只加确认形变对象表，不迁写方案行、人物／皮肤对象或指针。
+fn migrate_v7(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    if version >= 6 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("warp_migrate_begin"))?;
+    tx.execute_batch(WARP_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("warp_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("warp_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("warp_migrate_commit"))
+}
+
+/// v5 → v6：持锁备份后只加确认皮肤覆盖表，不迁写方案行、人物对象或指针。
+fn migrate_v6(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    if version >= 5 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("skin_migrate_begin"))?;
+    tx.execute_batch(SKIN_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("skin_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("skin_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("skin_migrate_commit"))
+}
+
+/// v4 → v5：持锁备份后只加确认人物覆盖表，不迁写方案行或当前方案指针。
+fn migrate_v5(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    if version >= 4 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("person_migrate_begin"))?;
+    tx.execute_batch(PERSON_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("person_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("person_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("person_migrate_commit"))
+}
+
+/// v3 → v4：持锁备份后只加 LUT 索引表，`photo_edit`／`photo_source` 一行不碰。
+fn migrate_v4(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    // v1／v2 已经在 migrate_v3 里备份过同一份原库；只备份一次。
+    if version >= 3 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("lut_migrate_begin"))?;
+    tx.execute_batch(LUT_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("lut_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", 4)
+        .map_err(|_| ArchiveError::Init("lut_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("lut_migrate_commit"))
+}
+
+/// 旧库 → v3：先 `VACUUM INTO` 一致性备份（包含已提交的 WAL），校验可读回后才在
+/// 单一 `BEGIN IMMEDIATE` 内改结构、映射方案与推进版本。失败时原库保持旧版本。
+pub(crate) fn migrate_v3(
+    conn: &mut Connection,
+    data_dir: &Path,
+    version: i32,
+) -> Result<(), ArchiveError> {
+    let backup = consistent_backup(conn, data_dir, version)?;
+    verify_backup(&backup, version)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("variant_migrate_begin"))?;
+    if version == PRESET_MIGRATION_FROM {
+        tx.execute_batch(PRESET_SCHEMA_SQL)
+            .map_err(|_| ArchiveError::Init("variant_migrate_preset"))?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS photo_source (
+             source_id INTEGER PRIMARY KEY AUTOINCREMENT,
+             source_path BLOB NOT NULL,
+             source_sha256 TEXT NOT NULL COLLATE NOCASE,
+             current_variant_id TEXT NOT NULL,
+             UNIQUE (source_path, source_sha256)
+         );
+         DROP INDEX IF EXISTS photo_edit_source;",
+    )
+    .map_err(|_| ArchiveError::Init("variant_migrate_columns"))?;
+    for (column, definition) in [
+        ("source_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("variant_id", "TEXT NOT NULL DEFAULT ''"),
+        ("variant_name", "TEXT NOT NULL DEFAULT ''"),
+        ("revision_token", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        add_column_if_missing(&tx, column, definition)?;
+    }
+
+    let old: Vec<(i64, Vec<u8>, String, String)> = tx
+        .prepare("SELECT photo_id, source_path, source_sha256, variant_id FROM photo_edit ORDER BY photo_id")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map(|rows| rows.filter_map(Result::ok).collect())
+        })
+        .map_err(|_| ArchiveError::Init("variant_migrate_rows"))?;
+    for (photo_id, path, sha, stored_variant) in old {
+        let variant_id = if stored_variant.is_empty() {
+            format!("legacy-{photo_id}")
+        } else {
+            stored_variant
+        };
+        let source_id: i64 = tx
+            .query_row(
+                "SELECT source_id FROM photo_source WHERE source_path = ?1 AND source_sha256 = ?2",
+                params![path, sha],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Init("variant_migrate_source_probe"))?
+            .unwrap_or_else(|| {
+                tx.execute(
+                    "INSERT INTO photo_source (source_path, source_sha256, current_variant_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![path, sha, variant_id],
+                )
+                .map(|_| ())
+                .ok();
+                tx.last_insert_rowid()
+            });
+        tx.execute(
+            "UPDATE photo_edit
+                SET source_id = ?2,
+                    variant_id = CASE WHEN variant_id = '' THEN ?3 ELSE variant_id END,
+                    variant_name = CASE WHEN variant_name = '' THEN ?4 ELSE variant_name END,
+                    revision_token = CASE WHEN revision_token = '' THEN ?5 ELSE revision_token END
+              WHERE photo_id = ?1",
+            params![
+                photo_id,
+                source_id,
+                variant_id,
+                DEFAULT_VARIANT_NAME,
+                format!("legacy-{photo_id}-{version}")
+            ],
+        )
+        .map_err(|_| ArchiveError::Init("variant_migrate_map"))?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS photo_edit_variant
+             ON photo_edit (variant_id);
+         CREATE UNIQUE INDEX IF NOT EXISTS photo_edit_source_variant
+             ON photo_edit (source_path, source_sha256, variant_name);
+         CREATE INDEX IF NOT EXISTS photo_edit_source
+             ON photo_edit (source_path, source_sha256);",
+    )
+    .map_err(|_| ArchiveError::Init("variant_migrate_index"))?;
+    tx.pragma_update(None, "user_version", 3)
+        .map_err(|_| ArchiveError::Init("variant_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("variant_migrate_commit"))
+}
+
+fn consistent_backup(
+    conn: &Connection,
+    data_dir: &Path,
+    version: i32,
+) -> Result<PathBuf, ArchiveError> {
+    let dir = data_dir.join("archive-backups");
+    std::fs::create_dir_all(&dir).map_err(|_| ArchiveError::Unavailable("backup_dir"))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let path = dir.join(format!("pre-v3-{version}-{stamp}-{}.sqlite3", new_id("b")));
+    let quoted = path.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{quoted}'"))
+        .map_err(|_| ArchiveError::Init("migration_backup"))?;
+    Ok(path)
+}
+
+fn add_column_if_missing(
+    tx: &rusqlite::Transaction<'_>,
+    column: &str,
+    definition: &str,
+) -> Result<(), ArchiveError> {
+    let mut statement = tx
+        .prepare("PRAGMA table_info(photo_edit)")
+        .map_err(|_| ArchiveError::Init("variant_column_probe"))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|_| ArchiveError::Init("variant_column_probe_rows"))?;
+    let exists = rows.filter_map(Result::ok).any(|name| name == column);
+    drop(statement);
+    if !exists {
+        tx.execute(
+            &format!("ALTER TABLE photo_edit ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(|_| ArchiveError::Init("variant_migrate_column"))?;
+    }
+    Ok(())
+}
+
+fn verify_backup(path: &Path, version: i32) -> Result<(), ArchiveError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|_| ArchiveError::Init("backup_unreadable"))?;
+    let found: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|_| ArchiveError::Init("backup_version"))?;
+    if found != version {
+        return Err(ArchiveError::Init("backup_version_mismatch"));
+    }
+    let _: i64 = conn
+        .query_row("SELECT COUNT(*) FROM photo_edit", [], |row| row.get(0))
+        .map_err(|_| ArchiveError::Init("backup_rows"))?;
+    Ok(())
+}

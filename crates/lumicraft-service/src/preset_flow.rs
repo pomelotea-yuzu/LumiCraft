@@ -1,0 +1,164 @@
+// 源码模块边界整理 · 服务批：预设捕获与本机资源入口。
+use super::{
+    AdjustmentPatch, EditorService, Ordering, PresetListEntry, PresetRecord, PresetThumb,
+    ServiceError, lock, patch, preset,
+};
+
+impl EditorService {
+    /// 从**一次**服务端确认态快照捕获按项补丁。同步与预设只走这一个入口。
+    ///
+    /// 激活／上下文令牌可选；传入时先在同一状态锁内核对，过期请求不得读到新图的编辑。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、令牌过期、空项／表外 key，或确认文档不合法。
+    pub fn capture_confirmed_patch(
+        &self,
+        keys: &[String],
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<AdjustmentPatch, ServiceError> {
+        let state = lock(&self.state)?;
+        if activation.is_some_and(|value| value != state.activation_id) {
+            return Err(ServiceError::Stale("activation"));
+        }
+        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        if edit_context.is_some_and(|value| value != ledger.edit_context()) {
+            return Err(ServiceError::Stale("edit_context"));
+        }
+        let selected = patch::select_keys(keys)?;
+        Ok(patch::capture(ledger.confirmed(), &selected))
+    }
+
+    /// 按显式 LUT 选择投影并冻结一个补丁；未选不写分支，选中非零引用时验资源。
+    ///
+    /// # Errors
+    ///
+    /// 归属不符、key 非法或所选资源不可用。
+    pub fn capture_patch_with_lut(
+        &self,
+        keys: &[String],
+        lut: crate::patch::LutPatchSelection,
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<AdjustmentPatch, ServiceError> {
+        let state = lock(&self.state)?;
+        if activation.is_some_and(|value| value != state.activation_id) {
+            return Err(ServiceError::Stale("activation"));
+        }
+        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        if edit_context.is_some_and(|value| value != ledger.edit_context()) {
+            return Err(ServiceError::Stale("edit_context"));
+        }
+        let selected = patch::select_keys(keys).unwrap_or_default();
+        let mut outcome = patch::capture(ledger.confirmed(), &selected);
+        let local_lut = patch::capture_lut(ledger.confirmed(), lut);
+        if local_lut.is_some() {
+            outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
+            outcome.local_lut = local_lut;
+        }
+        drop(state);
+        self.verify_patch_resources(&outcome)?;
+        Ok(outcome)
+    }
+
+    /// 命名保存确认编辑，显式带 LUT 选择；只存引用不复制表。
+    ///
+    /// # Errors
+    ///
+    /// 投影或资源校验失败、未接入存档、名称非法或重名。
+    pub fn save_preset_with_lut(
+        &self,
+        name: &str,
+        keys: &[String],
+        lut: crate::patch::LutPatchSelection,
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<PresetRecord, ServiceError> {
+        let patch = self.capture_patch_with_lut(keys, lut, activation, edit_context)?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive.create_preset(name, &patch)?)
+    }
+
+    /// 命名保存当前确认编辑的所选参数。不写照片修订，也不进当前保存队列。
+    ///
+    /// # Errors
+    ///
+    /// 捕获失败、未接入存档、名称非法或重名。
+    pub fn save_preset(
+        &self,
+        name: &str,
+        keys: &[String],
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<PresetRecord, ServiceError> {
+        let patch = self.capture_confirmed_patch(keys, activation, edit_context)?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive.create_preset(name, &patch)?)
+    }
+
+    /// 预设目录；坏项按条标不可用，不清库也不封照片存档。
+    ///
+    /// # Errors
+    ///
+    /// 未接入存档或 SQL 失败。
+    pub fn list_presets(&self) -> Result<Vec<PresetListEntry>, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive.list_presets()?)
+    }
+
+    /// 读取一条可用预设。
+    ///
+    /// # Errors
+    ///
+    /// 未接入存档、条目不存在或条目损坏。
+    pub fn load_preset(&self, id: &str) -> Result<PresetRecord, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive.load_preset(id)?)
+    }
+
+    /// 参考小图：只按预设补丁与内容指纹出图，不读当前照片。
+    /// 返回的载荷受 `IpcCopy` 租约保护，直到前端显式归还。
+    ///
+    /// # Errors
+    ///
+    /// 条目不存在、指纹不符、补丁不能作用于普通参考图或预算不足。
+    pub fn preset_thumbnail(&self, id: &str, patch_id: &str) -> Result<PresetThumb, ServiceError> {
+        let record = self.load_preset(id)?;
+        let fingerprint = preset::patch_fingerprint(&record.patch);
+        if fingerprint != patch_id {
+            return Err(ServiceError::Stale("preset.patch"));
+        }
+        let (png, lease) = preset::render_reference_thumbnail(&record.patch, &self.budget)?;
+        let token = self.preset_thumb_seq.fetch_add(1, Ordering::SeqCst);
+        lock(&self.preset_thumbs)?.insert(token, lease);
+        Ok(PresetThumb {
+            token,
+            patch_id: fingerprint,
+            png_base64: preset::base64(&png),
+            bytes: png.len(),
+        })
+    }
+
+    /// 前端已收取／丢弃载荷后归还 IPC 租约；重复归还返回 `false`。
+    pub fn release_preset_thumbnail(&self, token: u64) -> bool {
+        match self.preset_thumbs.lock() {
+            Ok(mut map) => map.remove(&token).is_some(),
+            Err(_) => false,
+        }
+    }
+
+    /// 在途小图载荷数；压力测试用它确认关闭／重开不增加工作位。
+    #[must_use]
+    pub fn preset_thumbnail_outstanding(&self) -> usize {
+        self.preset_thumbs.lock().map_or(0, |map| map.len())
+    }
+}

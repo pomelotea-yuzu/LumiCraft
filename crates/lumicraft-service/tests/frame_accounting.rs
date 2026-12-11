@@ -196,26 +196,42 @@ fn frame_lease_is_held_until_frontend_ack() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// 同一身份被迟到请求再次登记时，旧租约先归还，避免重复占用/泄漏（D3）。
+/// 同一身份被迟到请求再次登记时保留**原租约**，立即归还新租（D3/R03）。
+/// 两份封包用不同额度，避免“随便退掉一份也会通过”的假证据。
 #[test]
-fn frame_lease_rehold_releases_previous_lease() {
+fn frame_lease_rehold_keeps_original_lease() {
     let dir = workdir("frame-rehold");
     let service = open(&dir, BudgetConfig::default());
     let frame = capture(&service);
     let meta = meta_of(&frame);
 
     let first = service.encode_frame(&meta, &frame.pixels.rgba).unwrap();
-    let bytes = u64::try_from(first.len()).unwrap();
+    let original_bytes = u64::try_from(first.len()).unwrap();
     let _ = service.hold_frame(first, "preview:9".to_string());
     assert_eq!(service.frame_lease_outstanding(), 1);
-    assert_eq!(service.budget_snapshot().ipc_copy, bytes);
+    assert_eq!(service.budget_snapshot().ipc_copy, original_bytes);
 
-    let second = service.encode_frame(&meta, &frame.pixels.rgba).unwrap();
+    // 第二份封包故意只装 2×2 像素，额度必须与原租不同。
+    let mut smaller = meta.clone();
+    smaller.width = 2;
+    smaller.height = 2;
+    let second = service
+        .encode_frame(&smaller, &frame.pixels.rgba[..16])
+        .unwrap();
+    let late_bytes = u64::try_from(second.len()).unwrap();
+    assert_ne!(late_bytes, original_bytes);
     let _ = service.hold_frame(second, "preview:9".to_string());
     assert_eq!(service.frame_lease_outstanding(), 1, "只保留一份在途租约");
-    assert_eq!(service.budget_snapshot().ipc_copy, bytes, "旧租约已先归还");
+    assert_eq!(
+        service.budget_snapshot().ipc_copy,
+        original_bytes,
+        "迟到登记退新租，原租仍在"
+    );
+
+    // 正确 ACK 只退原租一次；过期的同 key 晚 ACK 不再动任何租约。
     assert!(service.release_frame("preview:9"));
     assert_eq!(service.budget_snapshot().ipc_copy, 0);
+    assert!(!service.release_frame("preview:9"));
     std::fs::remove_dir_all(&dir).ok();
 }
 

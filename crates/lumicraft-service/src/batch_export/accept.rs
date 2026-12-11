@@ -1,0 +1,812 @@
+// 源码模块边界整理 · 服务批：批导接纳与冻结。
+use super::{
+    ActiveBatch, Arc, AtomicBool, BatchExportRequest, BatchItem, BatchItemState, BatchStart,
+    EditDocument, EditorService, ExportBatch, ExportScope, ExportTicket, FrozenArchive,
+    ImagingSnapshot, Lookup, MAX_TICKET_METADATA_BYTES, Ordering, PathBuf, PreparedItem,
+    PreparedSource, ServiceError, SourceBinding, StrictFrozenRow, StrictHeader, StrictRequest,
+    WorkspaceEntry, allocate_names, digest_bounded, failed_ticket, lock, resolve_scope,
+    snapshot_json_len, strict_scope_ids, verify_current_identity, warp_metadata_len,
+};
+#[cfg(test)]
+use crate::export_probe::ExportProbePoint;
+
+impl EditorService {
+    /// 接纳一批导出：核对组／激活／当前确认修订，按清单顺序展开范围，冻结每图编辑。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、无存档、令牌过期、范围为空或越组、目录非法、已有批次在跑。
+    #[allow(clippy::too_many_lines)]
+    pub fn export_begin(&self, req: &BatchExportRequest) -> Result<BatchStart, ServiceError> {
+        if !matches!(req.scope, ExportScope::Current) {
+            if req.manifest_id.is_none() {
+                // 保留旧范围的结构错误，但合法范围也不能靠裸请求放行。
+                if let Ok(state) = lock(&self.state)
+                    && let Some(group) = &state.workspace
+                    && let Some(current) = &group.current
+                    && let Err(error) = strict_scope_ids(group, current, &req.scope)
+                {
+                    return Err(error);
+                }
+                return Err(ServiceError::Stale("manifest.none"));
+            }
+            if !req.target_dir.is_dir() {
+                return Err(ServiceError::Fault("target_directory"));
+            }
+            self.begin_manifest_verify()?;
+            let result = self.export_begin_with_manifest(req);
+            self.end_manifest_verify();
+            return result;
+        }
+        if self.batch_busy() {
+            return Ok(BatchStart::Busy);
+        }
+        if !req.target_dir.is_dir() {
+            return Err(ServiceError::Fault("target_directory"));
+        }
+        // 接纳锁内一次取会话、账本与组：范围与当前确认在同一边界固定。
+        let (
+            group,
+            current_source,
+            current_binding,
+            current_variant,
+            current_token,
+            current_snapshot,
+            current_skin_slot,
+            current_warp_slot,
+            current_makeup_slot,
+        ) = {
+            let state = lock(&self.state)?;
+            let group = state
+                .workspace
+                .clone()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if group.id != req.workspace_id {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            if state.activation_id != req.activation_id {
+                return Err(ServiceError::Stale("activation"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.is_frozen() || ledger.revision() != req.base_revision {
+                return Err(ServiceError::Stale("revision"));
+            }
+            // UI03 R05：Current 正式接纳核对展示时固定的来源确认；兼容路径如旧。
+            verify_current_identity(req, &group, &state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &session.source,
+                ledger.confirmed(),
+                ledger.revision(),
+            );
+            snapshot.validate_params()?;
+            (
+                group,
+                session.source.clone(),
+                state
+                    .binding
+                    .clone()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+                state.variant.as_ref().map(|v| v.variant_id.clone()),
+                state.variant.as_ref().map(|v| v.revision_token.clone()),
+                snapshot,
+                ledger.confirmed().skin.clone(),
+                ledger.confirmed().warp.clone(),
+                ledger.confirmed().makeup.clone(),
+            )
+        };
+        let ids = resolve_scope(&group, &req.current_photo_id, &req.scope)?;
+        let entries: Vec<WorkspaceEntry> = ids
+            .iter()
+            .map(|id| {
+                group
+                    .find(id)
+                    .cloned()
+                    .ok_or(ServiceError::Fault("workspace.photo"))
+            })
+            .collect::<Result<_, _>>()?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        // 同一次只读事务截下所有路径的原始行；其后的保存不进入这批票。
+        let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+        let frozen: FrozenArchive = archive.frozen_rows(&paths)?;
+
+        let names = allocate_names(&entries, req.format.extension());
+        let mut metadata = 0usize;
+        let mut tickets = Vec::with_capacity(entries.len());
+        for (entry, file_name) in entries.iter().zip(names) {
+            let is_current = entry.photo_id == req.current_photo_id;
+            // 当前项在同一状态锁内已取到确认快照与源结论，不再读存档视图。
+            let (
+                snapshot,
+                source,
+                binding,
+                variant_id,
+                revision_token,
+                skin_slot,
+                warp_slot,
+                makeup_slot,
+            ) = if is_current {
+                (
+                    current_snapshot.clone(),
+                    current_source.clone(),
+                    current_binding.clone(),
+                    current_variant.clone(),
+                    current_token.clone(),
+                    current_skin_slot.clone(),
+                    current_warp_slot.clone(),
+                    current_makeup_slot.clone(),
+                )
+            } else if entry.failure.is_some() {
+                tickets.push(failed_ticket(
+                    entry,
+                    req,
+                    file_name,
+                    "source.unavailable".to_string(),
+                ));
+                continue;
+            } else {
+                let choice = req
+                    .target_variants
+                    .iter()
+                    .find(|choice| choice.photo_id == entry.photo_id);
+                match self.prepare_noncurrent(
+                    entry,
+                    &frozen,
+                    choice.and_then(|choice| choice.variant_id.as_deref()),
+                    choice.and_then(|choice| choice.revision_token.as_deref()),
+                ) {
+                    Ok(item) => {
+                        let Ok(snapshot) = Self::snapshot_for(&item) else {
+                            tickets.push(failed_ticket(
+                                entry,
+                                req,
+                                file_name,
+                                "document.invalid".to_string(),
+                            ));
+                            continue;
+                        };
+                        (
+                            snapshot,
+                            item.source,
+                            item.binding,
+                            item.variant_id,
+                            item.revision_token,
+                            item.document.skin.clone(),
+                            item.document.warp.clone(),
+                            item.document.makeup.clone(),
+                        )
+                    }
+                    Err(reason) => {
+                        tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
+                        continue;
+                    }
+                }
+            };
+            // 引用从这份已确认快照取；绑定在接纳边界逐项完成，失败只留回执。
+            let snapshot = self.capture_external(&snapshot);
+            let inputs = match self.prepare_external(&snapshot.external_refs) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            metadata = metadata
+                .saturating_add(snapshot_json_len(&snapshot))
+                .saturating_add(warp_metadata_len(warp_slot.as_ref()));
+            if metadata > MAX_TICKET_METADATA_BYTES {
+                return Err(ServiceError::Budget("batch_metadata"));
+            }
+            let local_lut = match self.prepare_local_lut(&snapshot) {
+                Ok(lut) => lut,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let target = req.size.render_target();
+            let person = match crate::person::resolve_person_attachment(self, &snapshot) {
+                Ok(person) => person,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let skin = match crate::skin::resolve_skin_attachment(
+                self,
+                &snapshot,
+                skin_slot.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(skin) => skin,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let warp = match crate::warp::resolve_warp_attachment(
+                self,
+                &snapshot,
+                warp_slot.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(warp) => warp,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let makeup = match crate::makeup::resolve_makeup_attachment(
+                self,
+                &snapshot,
+                makeup_slot.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(makeup) => makeup,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let plan = match crate::person::compile_plan_with_deps(
+                &snapshot,
+                target,
+                &inputs,
+                local_lut.as_ref(),
+                person.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.to_string()));
+                    continue;
+                }
+            };
+            let target_path = match req.target_file.as_deref() {
+                Some(file) if entries.len() == 1 => file.to_path_buf(),
+                Some(_) => return Err(ServiceError::Fault("target_file_scope")),
+                None => req.target_dir.join(&file_name),
+            };
+            tickets.push(ExportTicket {
+                photo_id: entry.photo_id.clone(),
+                path: entry.path.clone(),
+                source,
+                binding,
+                variant_id,
+                revision_token,
+                snapshot,
+                inputs,
+                local_lut,
+                person,
+                skin,
+                warp_slot: warp.as_ref().and(warp_slot),
+                warp,
+                makeup,
+                makeup_slot: makeup_slot.clone(),
+                format: req.format,
+                size: req.size,
+                plan_id: plan.plan_id,
+                file_name,
+                target: target_path,
+                prepare_failure: None,
+            });
+        }
+        let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
+        let batch = ExportBatch {
+            id,
+            items: tickets
+                .iter()
+                .map(|ticket| BatchItem {
+                    photo_id: ticket.photo_id.clone(),
+                    state: match &ticket.prepare_failure {
+                        Some(reason) => BatchItemState::Failed {
+                            reason: reason.clone(),
+                            retryable: false,
+                            attempt: 0,
+                        },
+                        None => BatchItemState::Pending,
+                    },
+                })
+                .collect(),
+            done: false,
+            stopped: false,
+            format: req.format,
+            size: req.size,
+        };
+        let mut slot = lock(&self.batch)?;
+        if slot.is_some() {
+            return Ok(BatchStart::Busy);
+        }
+        // UI03 R05：装批位前的短锁重验——身份在冻结后失效则不立批。
+        if req.current_confirmation.is_some() {
+            let state = lock(&self.state)?;
+            if verify_current_identity(req, &group, &state).is_err() {
+                return Err(ServiceError::Stale("export.current"));
+            }
+        }
+        *slot = Some(ActiveBatch {
+            id,
+            batch: batch.clone(),
+            tickets,
+            stop: Arc::new(AtomicBool::new(false)),
+            current_cancel: Arc::new(AtomicBool::new(false)),
+            attempts: std::collections::HashMap::new(),
+            retry: None,
+            retained_tickets: Vec::new(),
+        });
+        if let Ok(mut last) = self.last_batch.lock() {
+            *last = None;
+        }
+        Ok(BatchStart::Accepted(batch))
+    }
+
+    /// FIX05 D3 · 所选／整组接纳：清单表头 → 逐项重验 → 同事务严格冻结 → 原子装批位。
+    /// 与当前范围的两条路径不共用宽松入口；`Busy` 不消费仍有效的清单。
+    #[allow(clippy::too_many_lines)]
+    fn export_begin_with_manifest(
+        &self,
+        req: &BatchExportRequest,
+    ) -> Result<BatchStart, ServiceError> {
+        let wanted_id = req
+            .manifest_id
+            .ok_or(ServiceError::Stale("manifest.none"))?;
+        let (manifest, stored_bindings) = {
+            let state = lock(&self.manifest)?;
+            let found = state
+                .current
+                .as_ref()
+                .ok_or(ServiceError::Stale("manifest.none"))?;
+            if found.manifest_id != wanted_id {
+                return Err(ServiceError::Stale("manifest.id"));
+            }
+            (found.clone(), state.bindings.clone())
+        };
+        let (
+            group,
+            current_source,
+            current_binding,
+            current_variant,
+            current_token,
+            _current_snapshot,
+            current_document,
+            current_revision,
+        ) = {
+            let state = lock(&self.state)?;
+            let group = state
+                .workspace
+                .clone()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if group.id != req.workspace_id {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            if state.activation_id != req.activation_id {
+                return Err(ServiceError::Stale("activation"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.is_frozen() || ledger.revision() != req.base_revision {
+                return Err(ServiceError::Stale("revision"));
+            }
+            // UI03 R05：Current 正式接纳核对展示时固定的来源确认；兼容路径如旧。
+            verify_current_identity(req, &group, &state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &session.source,
+                ledger.confirmed(),
+                ledger.revision(),
+            );
+            snapshot.validate_params()?;
+            (
+                group,
+                session.source.clone(),
+                state
+                    .binding
+                    .clone()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+                state.variant.as_ref().map(|v| v.variant_id.clone()),
+                state.variant.as_ref().map(|v| v.revision_token.clone()),
+                snapshot,
+                ledger.confirmed().clone(),
+                ledger.revision(),
+            )
+        };
+        if manifest.workspace_id != req.workspace_id
+            || manifest.current_photo_id != req.current_photo_id
+            || manifest.activation_id != req.activation_id
+            || manifest.base_revision != req.base_revision
+            || manifest.variant_id.as_deref() != req.variant_id.as_deref()
+            || manifest.revision_token.as_deref() != req.base_revision_token.as_deref()
+        {
+            return Err(ServiceError::Stale("manifest.header"));
+        }
+        let ids = strict_scope_ids(&group, &req.current_photo_id, &req.scope)?;
+        if ids != manifest.photo_ids() {
+            return Err(ServiceError::Stale("manifest.scope"));
+        }
+        let entries = ids
+            .iter()
+            .map(|id| {
+                group
+                    .find(id)
+                    .cloned()
+                    .ok_or(ServiceError::Fault("workspace.photo"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let still_live = || {
+            lock(&self.manifest).is_ok_and(|state| {
+                state
+                    .current
+                    .as_ref()
+                    .is_some_and(|m| m.manifest_id == wanted_id)
+            })
+        };
+        let max_bytes = self.budget.config().max_source_bytes;
+        let mut verified: Vec<Option<PreparedSource>> = Vec::with_capacity(entries.len());
+        let mut source_failures: Vec<Option<String>> = vec![None; entries.len()];
+        for (index, entry) in entries.iter().enumerate() {
+            let (canonical, sha) = match digest_bounded(&entry.path, max_bytes, &still_live) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    source_failures[index] = Some(error.stable_code());
+                    verified.push(None);
+                    continue;
+                }
+            };
+            let stored = stored_bindings
+                .get(index)
+                .ok_or(ServiceError::Stale("manifest.bindings"))?;
+            if stored.canonical_path != canonical || stored.sha256 != sha {
+                source_failures[index] = Some("source.changed".to_string());
+                verified.push(None);
+                continue;
+            }
+            if let Ok(prepared) = self.prepare_source(&entry.path) {
+                if entry.photo_id == req.current_photo_id
+                    && (prepared.binding != current_binding || sha != current_binding.sha256)
+                {
+                    source_failures[index] = Some("source.changed".to_string());
+                    verified.push(None);
+                } else {
+                    verified.push(Some(prepared));
+                }
+            } else {
+                source_failures[index] = Some("source.unavailable".to_string());
+                verified.push(None);
+            }
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        if current_token.as_deref().is_none_or(str::is_empty) {
+            let headers = archive.strict_headers(std::slice::from_ref(&current_binding))?;
+            if !matches!(headers.first(), Some(StrictHeader::NoRecord)) {
+                return Err(ServiceError::Stale("manifest.current"));
+            }
+        }
+        // 这次只读事务就是非当前项的冻结截止点；安装批位之前的指针变化不再回读。
+        let mut requests = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.photo_id == req.current_photo_id
+                || source_failures[index].is_some()
+                || manifest
+                    .row(&entry.photo_id)
+                    .is_some_and(|row| row.kind == "unavailable")
+            {
+                continue;
+            }
+            let row = manifest
+                .row(&entry.photo_id)
+                .ok_or(ServiceError::Stale("manifest.row"))?;
+            let prepared = verified[index]
+                .as_ref()
+                .ok_or(ServiceError::Fault("source.unavailable"))?;
+            requests.push(StrictRequest {
+                binding: prepared.binding.clone(),
+                variant_id: row.variant_id.clone().unwrap_or_default(),
+                revision_token: row.revision_token.clone().unwrap_or_default(),
+                kind: prepared.info.source_kind,
+                extent: prepared.info.effective_size,
+            });
+        }
+        let frozen = if requests.is_empty() {
+            Vec::new()
+        } else {
+            archive.strict_frozen_rows(&requests, MAX_TICKET_METADATA_BYTES)?
+        };
+        // 测试专用相位握手：截止点已过、批位未装；不新增生产等待点。
+        #[cfg(test)]
+        self.probe_wait(ExportProbePoint::ManifestFrozenBeforeInstall);
+        let mut frozen_iter = frozen.into_iter();
+        let names = allocate_names(&entries, req.format.extension());
+        let mut metadata = 0usize;
+        let mut tickets = Vec::with_capacity(entries.len());
+        for (index, (entry, file_name)) in entries.iter().zip(names).enumerate() {
+            if let Some(reason) = &source_failures[index] {
+                tickets.push(failed_ticket(entry, req, file_name, reason.clone()));
+                continue;
+            }
+            let row = manifest
+                .row(&entry.photo_id)
+                .ok_or(ServiceError::Stale("manifest.row"))?;
+            let prepared = if entry.photo_id == req.current_photo_id {
+                PreparedItem {
+                    source: current_source.clone(),
+                    binding: current_binding.clone(),
+                    variant_id: current_variant.clone(),
+                    revision_token: current_token.clone(),
+                    document: current_document.clone(),
+                    revision: current_revision,
+                }
+            } else if row.kind == "unavailable" {
+                tickets.push(failed_ticket(
+                    entry,
+                    req,
+                    file_name,
+                    row.reason.unwrap_or("archive.unavailable").to_string(),
+                ));
+                continue;
+            } else {
+                let source = verified[index]
+                    .as_ref()
+                    .ok_or(ServiceError::Fault("source.unavailable"))?;
+                match frozen_iter.next() {
+                    Some(StrictFrozenRow::Matched(record)) => PreparedItem {
+                        source: source.session.source.clone(),
+                        binding: source.binding.clone(),
+                        variant_id: row.variant_id.clone(),
+                        revision_token: Some(record.revision_token.clone()),
+                        document: record.document,
+                        revision: record.revision,
+                    },
+                    Some(StrictFrozenRow::NoRecord) if row.kind == "noRecord" => PreparedItem {
+                        source: source.session.source.clone(),
+                        binding: source.binding.clone(),
+                        variant_id: None,
+                        revision_token: None,
+                        document: EditDocument::baseline(),
+                        revision: 0,
+                    },
+                    other => {
+                        let reason = match other {
+                            Some(StrictFrozenRow::Unavailable(code)) => code,
+                            _ => "variant.stale",
+                        };
+                        tickets.push(failed_ticket(entry, req, file_name, reason.to_string()));
+                        continue;
+                    }
+                }
+            };
+            let snapshot = match Self::snapshot_for(&prepared) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let snapshot = self.capture_external(&snapshot);
+            let inputs = match self.prepare_external(&snapshot.external_refs) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            metadata = metadata
+                .saturating_add(snapshot_json_len(&snapshot))
+                .saturating_add(warp_metadata_len(prepared.document.warp.as_ref()));
+            if metadata > MAX_TICKET_METADATA_BYTES {
+                return Err(ServiceError::Budget("batch_metadata"));
+            }
+            let local_lut = match self.prepare_local_lut(&snapshot) {
+                Ok(lut) => lut,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let target = req.size.render_target();
+            let person = match crate::person::resolve_person_attachment(self, &snapshot) {
+                Ok(person) => person,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let skin = match crate::skin::resolve_skin_attachment(
+                self,
+                &snapshot,
+                prepared.document.skin.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(skin) => skin,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let warp = match crate::warp::resolve_warp_attachment(
+                self,
+                &snapshot,
+                prepared.document.warp.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(warp) => warp,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let makeup = match crate::makeup::resolve_makeup_attachment(
+                self,
+                &snapshot,
+                prepared.document.makeup.as_ref(),
+                person.as_ref(),
+            ) {
+                Ok(makeup) => makeup,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
+            let plan = match crate::person::compile_plan_with_deps(
+                &snapshot,
+                target,
+                &inputs,
+                local_lut.as_ref(),
+                person.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.to_string()));
+                    continue;
+                }
+            };
+            let target_path = req.target_dir.join(&file_name);
+            tickets.push(ExportTicket {
+                photo_id: entry.photo_id.clone(),
+                path: entry.path.clone(),
+                source: prepared.source,
+                binding: prepared.binding,
+                variant_id: prepared.variant_id,
+                revision_token: prepared.revision_token,
+                snapshot,
+                inputs,
+                local_lut,
+                person,
+                skin,
+                warp_slot: warp.as_ref().and(prepared.document.warp.clone()),
+                warp,
+                makeup,
+                makeup_slot: prepared.document.makeup,
+                format: req.format,
+                size: req.size,
+                plan_id: plan.plan_id,
+                file_name,
+                target: target_path,
+                prepare_failure: None,
+            });
+        }
+        let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
+        let batch = ExportBatch {
+            id,
+            items: tickets
+                .iter()
+                .map(|ticket| BatchItem {
+                    photo_id: ticket.photo_id.clone(),
+                    state: match &ticket.prepare_failure {
+                        Some(reason) => BatchItemState::Failed {
+                            reason: reason.clone(),
+                            retryable: false,
+                            attempt: 0,
+                        },
+                        None => BatchItemState::Pending,
+                    },
+                })
+                .collect(),
+            done: false,
+            stopped: false,
+            format: req.format,
+            size: req.size,
+        };
+        // `state → batch → manifest` 的短锁序：锁内只比较与安装，不做 I/O。
+        let state = lock(&self.state)?;
+        if state
+            .workspace
+            .as_ref()
+            .is_none_or(|g| g.id != req.workspace_id)
+            || state.activation_id != req.activation_id
+            || state
+                .ledger
+                .as_ref()
+                .is_none_or(|ledger| ledger.is_frozen() || ledger.revision() != req.base_revision)
+        {
+            return Err(ServiceError::Stale("manifest.context"));
+        }
+        let mut slot = lock(&self.batch)?;
+        if slot.is_some() {
+            return Ok(BatchStart::Busy);
+        }
+        let mut manifest_state = lock(&self.manifest)?;
+        if manifest_state
+            .current
+            .as_ref()
+            .is_none_or(|m| m.manifest_id != wanted_id)
+        {
+            return Err(ServiceError::Stale("manifest.consumed"));
+        }
+        manifest_state.current = None;
+        manifest_state.bindings.clear();
+        drop(manifest_state);
+        *slot = Some(ActiveBatch {
+            id,
+            batch: batch.clone(),
+            tickets,
+            stop: Arc::new(AtomicBool::new(false)),
+            current_cancel: Arc::new(AtomicBool::new(false)),
+            attempts: std::collections::HashMap::new(),
+            retry: None,
+            retained_tickets: Vec::new(),
+        });
+        drop(slot);
+        drop(state);
+        if let Ok(mut last) = self.last_batch.lock() {
+            *last = None;
+        }
+        Ok(BatchStart::Accepted(batch))
+    }
+
+    /// 只读准备一个非当前项：探源 → 精确匹配冻结行 → 迁读。
+    /// `Ok(None)` 表示存档读不明；`Err(code)` 表示该项有明确失败原因。
+    fn prepare_noncurrent(
+        &self,
+        entry: &WorkspaceEntry,
+        frozen: &FrozenArchive,
+        variant_id: Option<&str>,
+        revision_token: Option<&str>,
+    ) -> Result<PreparedItem, &'static str> {
+        let prepared = self
+            .prepare_source(&entry.path)
+            .map_err(|_| "source.unavailable")?;
+        let kind = prepared.session.source.source_kind();
+        let extent = prepared.session.source.effective_size;
+        let binding = SourceBinding::new(
+            prepared.binding.canonical_path.clone(),
+            prepared.session.source.identity.as_hex(),
+        );
+        let (document, revision, token) = match crate::archive::Archive::lookup_frozen_variant(
+            frozen, &binding, variant_id, kind, extent,
+        ) {
+            Lookup::Matched(record) => (record.document, record.revision, record.revision_token),
+            Lookup::Clean => (EditDocument::baseline(), 0, String::new()),
+            Lookup::SourceChanged { .. } => return Err("source.changed"),
+            Lookup::Incompatible(_) => return Err("archive.incompatible"),
+        };
+        if revision_token.is_some_and(|expected| expected != token) {
+            return Err("variant.stale");
+        }
+        Ok(PreparedItem {
+            source: prepared.session.source.clone(),
+            binding,
+            variant_id: variant_id.map(str::to_string),
+            revision_token: Some(token),
+            document,
+            revision,
+        })
+    }
+
+    fn snapshot_for(prepared: &PreparedItem) -> Result<ImagingSnapshot, ServiceError> {
+        let snapshot = lumicraft_io::snapshot_with_document(
+            &prepared.source,
+            &prepared.document,
+            prepared.revision,
+        );
+        snapshot.validate_params()?;
+        Ok(snapshot)
+    }
+}

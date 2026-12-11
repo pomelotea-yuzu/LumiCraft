@@ -87,7 +87,7 @@ pub(crate) struct ManifestState {
     pub(crate) intent_high: u64,
     pub(crate) seq: u64,
     /// 同一服务只允许一份所选／整组接纳准备；不占 `ActiveBatch`。
-    pub(crate) verifying: bool,
+    pub verifying: bool,
 }
 
 fn scope_wire(scope: &ExportScope, ids: &[String]) -> serde_json::Value {
@@ -383,7 +383,10 @@ impl EditorService {
     }
 
     /// 安装接纳核验位；同一服务同时只允许一份所选／整组准备。
-    pub(crate) fn begin_manifest_verify(&self) -> Result<(), ServiceError> {
+    /// # Errors
+    ///
+    /// 已有清单在途或状态锁不可用时返回错误。
+    pub fn begin_manifest_verify(&self) -> Result<(), ServiceError> {
         let mut state = lock(&self.manifest)?;
         if state.verifying {
             return Err(ServiceError::Stale("manifest.verifying"));
@@ -392,7 +395,7 @@ impl EditorService {
         Ok(())
     }
 
-    pub(crate) fn end_manifest_verify(&self) {
+    pub fn end_manifest_verify(&self) {
         if let Ok(mut state) = lock(&self.manifest) {
             state.verifying = false;
         }
