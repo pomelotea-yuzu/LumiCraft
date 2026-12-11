@@ -246,6 +246,7 @@ fn batch_export_accepts_absent_variant_identity_from_first_save() {
         // 开图时前端只有空方案身份：等同未提供，由服务权威状态补齐。
         variant_id: Some(String::new()),
         base_revision_token: Some(String::new()),
+        current_confirmation: None,
         target_variants: vec![ExportVariantChoice {
             photo_id: current,
             variant_id: Some(String::new()),

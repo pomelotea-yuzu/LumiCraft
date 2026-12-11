@@ -6,8 +6,10 @@ import {
   buildManifestExportRequest,
   buildManifestRequest,
   canSubmitExport,
+  confirmButtonLabel,
   exportContextStale,
   manifestStale,
+  manifestSummary,
   openExportContext,
   scopeIds,
   summarizeBatch,
@@ -17,6 +19,8 @@ function state() {
   return {
     activationId: 17,
     revision: 4,
+    editContext: 9,
+    sourceSha256: "a".repeat(64),
     variant: { variantId: "v1", revisionToken: "r1" },
     workspaceState: {
       workspaceId: "w2",
@@ -63,6 +67,16 @@ test("request carries ids and directory only", () => {
     baseRevision: 4,
     variantId: "v1",
     baseRevisionToken: "r1",
+    currentConfirmation: {
+      sourcePhotoId: "p1",
+      bindingSha256: "a".repeat(64),
+      activationId: 17,
+      editContext: 9,
+      baseRevision: 4,
+      noRecord: false,
+      variantId: "v1",
+      revisionToken: "r1",
+    },
     targetVariants: [
       { photoId: "p1" },
       { photoId: "p3" },
@@ -98,6 +112,16 @@ test("single photo export uses the open receipt workspace identity", () => {
     baseRevision: 2,
     variantId: null,
     baseRevisionToken: null,
+    currentConfirmation: {
+      sourcePhotoId: "p-single",
+      bindingSha256: "",
+      activationId: 6,
+      editContext: 0,
+      baseRevision: 2,
+      noRecord: true,
+      variantId: null,
+      revisionToken: null,
+    },
     targetVariants: [{ photoId: "p-single" }],
     format: "png",
     size: "original",
@@ -180,4 +204,21 @@ test("batch summary counts stable statuses", () => {
   assert.equal(summary.failed, 1);
   assert.equal(summary.running, 1);
   assert.deepEqual(summary.reasons, ["io.publish.target_exists"]);
+});
+
+
+test("UI03 R15 mixed manifest shows range/processable/unavailable and honest label", () => {
+  const rows = [
+    { photoId: "p1", name: "一", kind: "currentConfirmed", revision: 3, revisionToken: "r1" },
+    { photoId: "p2", name: "二", kind: "archiveConfirmed", revision: 4, revisionToken: "r2" },
+    { photoId: "p3", name: "三", kind: "unavailable", reason: "archive.token_missing" },
+  ];
+  const summary = manifestSummary({ rows });
+  assert.equal(summary.range, 3);
+  assert.equal(summary.processable, 2);
+  assert.equal(summary.unavailable, 1);
+  assert.equal(summary.mixed, true);
+  assert.match(summary.reasons[0], /archive.token_missing/);
+  assert.equal(confirmButtonLabel(summary), "确认导出");
+  assert.equal(confirmButtonLabel(manifestSummary({ rows: rows.slice(0, 2) })), "导出 2 张");
 });

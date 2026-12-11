@@ -47,7 +47,9 @@ pub const ARCHIVE_USER_VERSION: i32 = 7;
 const PRESET_MIGRATION_FROM: i32 = 1;
 
 mod variants;
-pub use variants::{DEFAULT_VARIANT_NAME, VariantEntry, VariantSave};
+pub use variants::{
+    DEFAULT_VARIANT_NAME, HeaderStatus, VariantEntry, VariantHeaderSnapshot, VariantSave,
+};
 
 mod lut_index;
 pub use lut_index::{

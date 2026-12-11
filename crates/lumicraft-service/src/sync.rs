@@ -31,6 +31,10 @@ pub struct SyncRequest {
     /// 展示给用户的来源方案；缺省只兼容旧的内部夹具，正式面板必须给出。
     #[serde(default)]
     pub source_variant_id: Option<String>,
+    /// UI03 R01：展示时捕获的完整来源确认。正式面板必给；`None` 只用于旧内部
+    /// 兼容夹具，绝不在正式路径上把缺参当成"匹配任意来源"。
+    #[serde(default)]
+    pub source_confirmation: Option<SyncSourceConfirmation>,
     /// 展示过的逐项目标方案与原预期修订；准备阶段不得刷新这里的值。
     #[serde(default)]
     pub target_variants: Vec<SyncTargetChoice>,
@@ -39,7 +43,66 @@ pub struct SyncRequest {
     pub lut: crate::patch::LutPatchSelection,
 }
 
-/// 确认清单中的一项。没有存档时用 `expected_revision: None` 表示"未建档"。
+/// UI03 R01：展示时固定的来源确认，来源身份不含原片路径。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSourceConfirmation {
+    /// 展示时的来源照片；必须与接纳时的 `group.current` 完全一致。
+    pub source_photo_id: String,
+    /// 原片内容摘要，不含路径；与会话权威绑定核对。
+    pub binding_sha256: String,
+    /// 合法首存前的空身份分支；与已确认身份二选一。
+    #[serde(default)]
+    pub no_record: bool,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub revision: Option<u64>,
+    #[serde(default)]
+    pub revision_token: Option<String>,
+    pub activation_id: u64,
+    pub edit_context: u64,
+}
+
+/// UI03 T04：同步确认面板的只读预查请求。只收工作区内的目标 ID，不读整组像素。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPrecheckRequest {
+    pub workspace_id: String,
+    pub target_ids: Vec<String>,
+}
+
+/// 预查的一行：原绑定摘要（不含路径）+ 方案表头快照。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPrecheckRow {
+    pub photo_id: String,
+    pub name: String,
+    /// 内容摘要，供正式请求固定绑定。
+    pub binding_sha256: Option<String>,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// 同一只读快照下的方案目录；无档为空。
+    pub variants: Vec<crate::VariantEntry>,
+    /// 当前指针方案 ID（不回退别的方案）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_variant_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPrecheck {
+    pub workspace_id: String,
+    pub rows: Vec<SyncPrecheckRow>,
+}
+
+/// 确认清单中的一项。二选一：
+/// - `Exact { variant_id, revision, revision_token }`：展示过的确切方案头；
+/// - `NoRecord`：展示时确认同路径两表均无记录，不是缺参通配。
+///
+/// `expected_revision`/`variant_id` 是旧内部兼容调用的字段；正式面板必须给出
+/// `expectation`，否则按兼容路径处理（键缺省的旧测试夹具不改协议）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncTargetChoice {
@@ -48,6 +111,26 @@ pub struct SyncTargetChoice {
     pub variant_id: Option<String>,
     #[serde(default)]
     pub expected_revision: Option<u64>,
+    /// UI03 D2：显式目标期望。正式面板给出，旧内部调用可缺省。
+    #[serde(default)]
+    pub expectation: Option<SyncTargetExpectation>,
+    /// UI03 D2：展示时核对的目标原片摘要（不含路径）。
+    #[serde(default)]
+    pub binding_sha256: Option<String>,
+}
+
+/// 展示时固定的目标期望。严格二选一，缺参不能充当通配。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum SyncTargetExpectation {
+    /// 确切方案头：修订数字与不可复用标识都必须匹配。
+    Exact {
+        variant_id: String,
+        revision: u64,
+        revision_token: String,
+    },
+    /// 已确认的无档基线：准备与写事务都核对同路径两表无记录。
+    NoRecord,
 }
 
 /// 接纳后冻结的目标：清单顺序去重、排除源。
@@ -57,6 +140,10 @@ pub struct SyncTarget {
     pub path: PathBuf,
     pub variant_id: Option<String>,
     pub expected_revision: Option<u64>,
+    /// UI03 D2：展示时固定的确切期望；`None` 只表示旧内部兼容调用。
+    pub expectation: Option<SyncTargetExpectation>,
+    /// UI03 D2：展示时核对的原片绑定摘要（不含路径），准备时复核。
+    pub expected_sha256: Option<String>,
 }
 
 /// 接纳后冻结的作业。构造完成即不再读实时勾选或会话状态。
@@ -122,6 +209,8 @@ pub struct PreparedSyncTarget {
     pub binding: SourceBinding,
     pub document: EditDocument,
     pub expected: Option<u64>,
+    /// UI03 R02：展示时固定的旧修订标识，写事务用它核对确切方案头。
+    pub expected_token: Option<String>,
     pub variant_id: Option<String>,
     pub revision: u64,
 }
@@ -166,6 +255,70 @@ impl EditorService {
         result
     }
 
+    /// UI03 T04：同步确认窗的只读预查。按组顺序取目标，逐项分块摘要原片后在同一
+    /// 只读快照里取方案头与当前指针；不激活目标、不显影、不写库、不占批位。
+    /// 已知不可用保留行与原因，正文与实际兼容性留给正式准备流程验证。
+    ///
+    /// # Errors
+    ///
+    /// 无工作区、预查目标为空、组不匹配、原片不可用或存档不可读。
+    pub fn sync_precheck(&self, req: &SyncPrecheckRequest) -> Result<SyncPrecheck, ServiceError> {
+        let group = {
+            let state = lock(&self.state)?;
+            state
+                .workspace
+                .clone()
+                .ok_or(ServiceError::Fault("workspace.none"))?
+        };
+        if group.id != req.workspace_id {
+            return Err(ServiceError::Stale("workspace"));
+        }
+        if req.target_ids.is_empty() {
+            return Err(ServiceError::Fault("sync.precheck_empty"));
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let max_bytes = self.budget.config().max_source_bytes;
+        let mut rows = Vec::with_capacity(req.target_ids.len());
+        for photo_id in &req.target_ids {
+            let entry = group
+                .find(photo_id)
+                .ok_or(ServiceError::Fault("sync.target_shape"))?;
+            let always = || true;
+            let (canonical, sha) =
+                crate::export_manifest::digest_bounded(&entry.path, max_bytes, &always)?;
+            let binding = SourceBinding::new(canonical, sha.clone());
+            let snapshot = archive.variant_headers_snapshot(&binding)?;
+            let (status, reason) = match snapshot.status {
+                crate::HeaderStatus::Ready => ("ready", snapshot.reason),
+                crate::HeaderStatus::NoRecord => ("noRecord", snapshot.reason),
+                crate::HeaderStatus::Unavailable => (
+                    "unavailable",
+                    Some(snapshot.reason.unwrap_or("archive.unavailable")),
+                ),
+            };
+            let current_variant_id = snapshot
+                .variants
+                .iter()
+                .find(|v| v.current)
+                .map(|v| v.variant_id.clone());
+            rows.push(SyncPrecheckRow {
+                photo_id: photo_id.clone(),
+                name: entry.name.clone(),
+                binding_sha256: Some(sha),
+                status,
+                reason,
+                variants: snapshot.variants,
+                current_variant_id,
+            });
+        }
+        Ok(SyncPrecheck {
+            workspace_id: group.id,
+            rows,
+        })
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "同步接纳的归属与清单核对集中在同一临界区"
@@ -191,12 +344,54 @@ impl EditorService {
             return Err(ServiceError::Stale("activation"));
         }
         let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-        if !self.expected_variant_matches(
+        let source_binding = state
+            .binding
+            .clone()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        // UI03 R01：正式面板携带完整来源确认时，逐字段核对实际当前图、绑定、激活、
+        // 上下文、方案与确切确认；缺参（如来源计划）不回退成通配。无确认时沿用旧夹具路径。
+        if let Some(confirmed) = req.source_confirmation.as_ref() {
+            if group.current.as_deref() != Some(confirmed.source_photo_id.as_str())
+                || req.source_photo_id != confirmed.source_photo_id
+            {
+                return Err(ServiceError::Stale("sync.source"));
+            }
+            if confirmed.binding_sha256 != source_binding.sha256
+                || confirmed.activation_id != req.activation_id
+                || confirmed.edit_context != req.edit_context
+            {
+                return Err(ServiceError::Stale("sync.source"));
+            }
+            let variant_ok = if confirmed.no_record {
+                // 合法尚无已存身份：既可能是本会话未建档，也可能是首次保存后
+                // 仍是空方案头（旧默认行）。两者都以显式 no_record 分支证明，
+                // 不接受非空方案身份冒充。
+                state
+                    .variant
+                    .as_ref()
+                    .is_none_or(|v| v.variant_id.is_empty() && v.revision_token.is_empty())
+            } else {
+                let id_ok = confirmed
+                    .variant_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty());
+                let rev_ok = confirmed.revision == Some(ledger.revision());
+                let token_ok = state.variant.as_ref().is_some_and(|v| {
+                    confirmed.revision_token.as_deref() == Some(v.revision_token.as_str())
+                });
+                id_ok
+                    && rev_ok
+                    && token_ok
+                    && state.variant.as_ref().is_some_and(|v| {
+                        confirmed.variant_id.as_deref() == Some(v.variant_id.as_str())
+                    })
+            };
+            if !variant_ok {
+                return Err(ServiceError::Stale("sync.source"));
+            }
+        } else if !self.expected_variant_matches(
             state.variant.as_ref().map_or("", |v| v.variant_id.as_str()),
-            &state
-                .binding
-                .clone()
-                .ok_or(ServiceError::Fault("archive.detached"))?,
+            &source_binding,
             req.source_variant_id.as_deref(),
         ) {
             return Err(ServiceError::Stale("variant"));
@@ -208,10 +403,6 @@ impl EditorService {
             return Err(ServiceError::Stale("revision"));
         }
         let source_session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
-        let source_binding = state
-            .binding
-            .clone()
-            .ok_or(ServiceError::Fault("archive.detached"))?;
         let selected = patch::select_keys(&req.keys).unwrap_or_default();
         let mut patch = patch::capture(ledger.confirmed(), &selected);
         let local_lut = patch::capture_lut(ledger.confirmed(), req.lut);
@@ -229,6 +420,39 @@ impl EditorService {
         // 普通保存必须真实排空：不能用 `attach` 清掉在途元数据当作完成。
         self.drain_ordinary_writes()?;
 
+        // UI03 R02：正式面板给出 source_confirmation 时，目标必须严格一图一行，
+        // 完整覆盖确认目标；夹带源、越组、重项或缺项整单拒绝。
+        let formal = req.source_confirmation.is_some();
+        if formal {
+            let mut seen = std::collections::BTreeSet::new();
+            for choice in &req.target_variants {
+                if choice.photo_id == req.source_photo_id || !seen.insert(choice.photo_id.as_str())
+                {
+                    return Err(ServiceError::Fault("sync.target_shape"));
+                }
+                if group.find(&choice.photo_id).is_none() {
+                    return Err(ServiceError::Fault("sync.target_shape"));
+                }
+                // 方案头二选一：确切身份或缺省数据缺一不可，不能靠空值当通配。
+                match choice.expectation.as_ref() {
+                    Some(SyncTargetExpectation::Exact {
+                        variant_id,
+                        revision,
+                        revision_token,
+                    }) => {
+                        if variant_id.is_empty() || *revision == 0 || revision_token.is_empty() {
+                            return Err(ServiceError::Fault("sync.target_shape"));
+                        }
+                    }
+                    Some(SyncTargetExpectation::NoRecord) | None => {}
+                }
+            }
+            if seen.len() != req.target_ids.len()
+                || req.target_ids.iter().any(|id| !seen.contains(id.as_str()))
+            {
+                return Err(ServiceError::Fault("sync.target_shape"));
+            }
+        }
         let mut targets = Vec::new();
         for entry in &group.entries {
             if req.target_ids.contains(&entry.photo_id) && entry.photo_id != req.source_photo_id {
@@ -239,11 +463,29 @@ impl EditorService {
                     .target_variants
                     .iter()
                     .find(|choice| choice.photo_id == entry.photo_id);
+                // 正式路径的每行都带期望（含显式 NoRecord）；兼容路径沿用旧字段。
+                let expectation = if formal {
+                    choice.and_then(|c| c.expectation.clone()).or_else(|| {
+                        choice.and_then(|c| c.expected_revision).map(|rev| {
+                            SyncTargetExpectation::Exact {
+                                variant_id: choice
+                                    .and_then(|c| c.variant_id.clone())
+                                    .unwrap_or_default(),
+                                revision: rev,
+                                revision_token: String::new(),
+                            }
+                        })
+                    })
+                } else {
+                    None
+                };
                 targets.push(SyncTarget {
                     photo_id: entry.photo_id.clone(),
                     path: entry.path.clone(),
                     variant_id: choice.and_then(|choice| choice.variant_id.clone()),
                     expected_revision: choice.and_then(|choice| choice.expected_revision),
+                    expectation,
+                    expected_sha256: choice.and_then(|c| c.binding_sha256.clone()),
                 });
             }
         }
@@ -251,6 +493,9 @@ impl EditorService {
             return Err(ServiceError::Fault("sync.empty"));
         }
         let id = self.sync_seq.fetch_add(1, Ordering::SeqCst);
+        // UI03 R01：装批重验要用的来源标识先留下，避免随 job 移动。
+        let source_id_for_recheck = req.source_photo_id.clone();
+        let source_sha_for_recheck = source_binding.sha256.clone();
         let job = SyncJob {
             id,
             workspace_id: req.workspace_id,
@@ -279,6 +524,25 @@ impl EditorService {
         let mut slot = lock(&self.sync)?;
         if slot.is_some() {
             return Err(ServiceError::Busy("sync.batch"));
+        }
+        // UI03 R01：装批位前的最后一次重验在短锁内完成（资源校验与普通写排空
+        // 都不持状态锁）；此后执行只消费冻结的补丁，不再读实时来源。
+        if req.source_confirmation.is_some() {
+            let state = lock(&self.state)?;
+            let still_current = state.workspace.as_ref().and_then(|g| g.current.as_deref())
+                == Some(source_id_for_recheck.as_str())
+                && state.activation_id == req.activation_id
+                && state
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| b.sha256 == source_sha_for_recheck)
+                && state
+                    .ledger
+                    .as_ref()
+                    .is_some_and(|l| !l.is_frozen() && l.revision() == req.base_revision);
+            if !still_current {
+                return Err(ServiceError::Stale("sync.source"));
+            }
         }
         if let Ok(mut last) = self.last_sync.lock() {
             *last = None;
@@ -396,6 +660,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 作业不存在、目标不在作业内、预算不足、补丁不可应用。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "准备阶段按二选一期望分支核对精确头，集中在一处便于审计"
+    )]
     pub fn sync_prepare_target(
         &self,
         id: u64,
@@ -419,42 +687,98 @@ impl EditorService {
         let prepared = self.prepare_source(&target.path)?;
         let session = prepared.session;
         let binding = prepared.binding;
+        // UI03 R02：展示时核对过原片摘要，准备时重验；摘要变了就不是同一目标。
+        if target
+            .expected_sha256
+            .as_deref()
+            .is_some_and(|sha| sha != binding.sha256)
+        {
+            return Ok(SyncPrepareOutcome::Skipped {
+                reason: "sync.target_changed",
+            });
+        }
         let kind: SourceKind = session.source.source_kind();
         let extent = session.source.effective_size;
         // 展示过的预期就是写入时的预期：准备阶段不查当前头、不刷新这个值。
-        let (document, expected) = if let Some(expected) = target.expected_revision {
-            match archive.lookup_variant(
-                &binding,
-                target.variant_id.as_deref(),
-                kind,
-                extent,
-                true,
-            )? {
-                Lookup::Matched(record) if record.revision == expected => {
-                    (record.document, Some(record.revision))
-                }
-                _ => {
-                    return Ok(SyncPrepareOutcome::Skipped {
-                        reason: "sync.target_stale",
-                    });
+        let (document, expected, expected_token) = match target.expectation.as_ref() {
+            Some(SyncTargetExpectation::Exact {
+                variant_id,
+                revision,
+                revision_token,
+            }) => {
+                let record = match archive.lookup_variant(
+                    &binding,
+                    Some(variant_id.as_str()),
+                    kind,
+                    extent,
+                    true,
+                )? {
+                    Lookup::Matched(record)
+                        if record.revision == *revision
+                            && record.revision_token == *revision_token =>
+                    {
+                        record
+                    }
+                    _ => {
+                        return Ok(SyncPrepareOutcome::Skipped {
+                            reason: "sync.target_stale",
+                        });
+                    }
+                };
+                (
+                    record.document,
+                    Some(record.revision),
+                    Some(revision_token.clone()),
+                )
+            }
+            Some(SyncTargetExpectation::NoRecord) => {
+                // R03：确认无档必须是同路径两表都无记录；Lookup::Clean 正是该结论，
+                // 后来的建档或歧义都按冲突跳过，绝不吞进"无档"。
+                match archive.lookup_variant(&binding, None, kind, extent, true)? {
+                    Lookup::Clean => (EditDocument::baseline(), None, None),
+                    _ => {
+                        return Ok(SyncPrepareOutcome::Skipped {
+                            reason: "sync.target_stale",
+                        });
+                    }
                 }
             }
-        } else {
-            match archive.lookup_variant(
-                &binding,
-                target.variant_id.as_deref(),
-                kind,
-                extent,
-                true,
-            )? {
-                Lookup::Matched(record) => (record.document, Some(record.revision)),
-                // Clean 才建默认基线；SourceChanged / Incompatible 一律跳过。
-                Lookup::Clean => (EditDocument::baseline(), None),
-                Lookup::SourceChanged { .. } | Lookup::Incompatible(_) => {
-                    return Ok(SyncPrepareOutcome::Skipped {
-                        reason: "sync.source_changed",
-                    });
-                }
+            None => {
+                let result = if let Some(expected) = target.expected_revision {
+                    match archive.lookup_variant(
+                        &binding,
+                        target.variant_id.as_deref(),
+                        kind,
+                        extent,
+                        true,
+                    )? {
+                        Lookup::Matched(record) if record.revision == expected => {
+                            (record.document, Some(record.revision))
+                        }
+                        _ => {
+                            return Ok(SyncPrepareOutcome::Skipped {
+                                reason: "sync.target_stale",
+                            });
+                        }
+                    }
+                } else {
+                    match archive.lookup_variant(
+                        &binding,
+                        target.variant_id.as_deref(),
+                        kind,
+                        extent,
+                        true,
+                    )? {
+                        Lookup::Matched(record) => (record.document, Some(record.revision)),
+                        Lookup::Clean => (EditDocument::baseline(), None),
+                        Lookup::SourceChanged { .. } | Lookup::Incompatible(_) => {
+                            return Ok(SyncPrepareOutcome::Skipped {
+                                reason: "sync.source_changed",
+                            });
+                        }
+                    }
+                };
+                (result.0, result.1, None)
             }
         };
         // C13 D3：先结构校验，再按每个目标核对显式选中的非零 LUT；失联只跳过本目标，
@@ -482,6 +806,7 @@ impl EditorService {
             binding,
             document: outcome.document,
             expected,
+            expected_token,
             variant_id: target.variant_id.clone(),
             revision,
         })))
@@ -507,14 +832,50 @@ impl EditorService {
             &prepared.document,
             prepared.revision,
         );
-        let _ = archive.save_exact_variant(
-            &prepared.binding,
-            prepared.variant_id.as_deref(),
-            prepared.expected,
-            prepared.revision,
-            &prepared.document,
-            &snapshot.versions,
-        )?;
+        // UI03 R02/R03：按准备时冻结的二选一期望写。确切头带 token 参与条件；
+        // 无档在同事务建默认方案与唯一初始指针；旧兼容调用仍走原条件写。
+        match (
+            prepared.target.expectation.as_ref(),
+            prepared.expected_token.as_deref(),
+        ) {
+            (Some(SyncTargetExpectation::Exact { .. }), Some(token)) => {
+                let old = prepared
+                    .expected
+                    .ok_or(ServiceError::Fault("sync.expected"))?;
+                let variant_id = prepared
+                    .variant_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .ok_or(ServiceError::Fault("sync.expected"))?;
+                archive.save_exact_variant_checked(
+                    &prepared.binding,
+                    variant_id,
+                    old,
+                    token,
+                    prepared.revision,
+                    &prepared.document,
+                    &snapshot.versions,
+                )?;
+            }
+            (Some(SyncTargetExpectation::NoRecord), _) => {
+                archive.save_variant_no_record(
+                    &prepared.binding,
+                    prepared.revision,
+                    &prepared.document,
+                    &snapshot.versions,
+                )?;
+            }
+            _ => {
+                archive.save_exact_variant(
+                    &prepared.binding,
+                    prepared.variant_id.as_deref(),
+                    prepared.expected,
+                    prepared.revision,
+                    &prepared.document,
+                    &snapshot.versions,
+                )?;
+            }
+        }
         Ok(SyncOutcome::Saved {
             revision: prepared.revision,
         })

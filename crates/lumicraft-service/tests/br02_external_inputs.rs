@@ -303,6 +303,7 @@ fn export_request(service: &EditorService, dir: &Path, scope: ExportScope) -> Ba
         base_revision: service.revision().unwrap_or(0),
         variant_id: variant.as_ref().map(|v| v.variant_id.clone()),
         base_revision_token: variant.as_ref().map(|v| v.revision_token.clone()),
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope,
         format: OutputFormat::Png,
@@ -569,7 +570,7 @@ fn retries_keep_the_original_frozen_inputs() {
         inputs::Representation::CANONICAL,
     );
     service
-        .export_retry(batch.id, &ids[0], Some(&alternate))
+        .export_retry(batch.id, &ids[0], Some(&alternate), None)
         .unwrap();
     let done = driver.join().unwrap().unwrap();
     assert!(
@@ -640,7 +641,7 @@ fn retries_keep_the_original_frozen_inputs() {
         inputs::Representation::CANONICAL,
     );
     let err = terminal_service
-        .export_retry(failed_batch.id, &failed_id, Some(&terminal))
+        .export_retry(failed_batch.id, &failed_id, Some(&terminal), None)
         .unwrap_err();
     assert_eq!(err.stable_code(), "service.external.content_mismatch");
     assert_eq!(
@@ -659,7 +660,7 @@ fn retries_keep_the_original_frozen_inputs() {
         inputs::Representation::EQUIVALENT,
     );
     terminal_service
-        .export_retry(failed_batch.id, &failed_id, Some(&terminal))
+        .export_retry(failed_batch.id, &failed_id, Some(&terminal), None)
         .unwrap();
     let retried = terminal_service.export_drive(failed_batch.id).unwrap();
     assert!(matches!(

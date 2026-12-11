@@ -209,6 +209,7 @@ fn c26_02_variants_are_independent_and_late_commands_are_refused() {
         base_revision: service.revision().unwrap(),
         variant_id: Some(a_id.clone()),
         base_revision_token: Some(switched.variant.revision_token.clone()),
+        current_confirmation: None,
         target_variants: Vec::<ExportVariantChoice>::new(),
         scope: lumicraft_service::batch_export::ExportScope::Current,
         format: lumicraft_service::OutputFormat::Png,
@@ -260,6 +261,7 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         target_ids: vec![b.clone()],
         keys: vec!["tone.contrast".into()],
         source_variant_id: Some(source_variant.variant_id.clone()),
+        source_confirmation: None,
         target_variants: Vec::new(),
         lut: lumicraft_service::LutPatchSelection::default(),
     };
@@ -268,6 +270,8 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         photo_id: b.clone(),
         variant_id: None,
         expected_revision: Some(7),
+        expectation: None,
+        binding_sha256: None,
     });
     let job = service.sync_begin(request.clone()).unwrap();
     let batch = service.sync_drive(job.id).unwrap();
@@ -286,6 +290,7 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         base_revision: service.revision().unwrap(),
         variant_id: Some(source_variant.variant_id.clone()),
         base_revision_token: Some("stale-token".into()),
+        current_confirmation: None,
         target_variants: Vec::<ExportVariantChoice>::new(),
         scope: lumicraft_service::batch_export::ExportScope::Current,
         format: lumicraft_service::OutputFormat::Png,

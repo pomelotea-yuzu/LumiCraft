@@ -79,6 +79,7 @@ fn request(
         base_revision: service.revision().unwrap_or(0),
         variant_id: variant.as_ref().map(|v| v.variant_id.clone()),
         base_revision_token: variant.as_ref().map(|v| v.revision_token.clone()),
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope,
         format: OutputFormat::Png,
@@ -295,7 +296,7 @@ fn retry_after_target_conflict_uses_new_directory() {
     assert!(*retryable, "目录冲突可重试");
 
     service
-        .export_retry(batch.id, &done.items[0].photo_id, Some(&alternate))
+        .export_retry(batch.id, &done.items[0].photo_id, Some(&alternate), None)
         .unwrap();
     let pending = service.export_status(batch.id).unwrap();
     assert!(matches!(pending.items[0].state, BatchItemState::Pending));
@@ -323,7 +324,7 @@ fn source_change_cannot_be_retried() {
     let done = service.export_drive(batch.id).unwrap();
     assert_eq!(
         service
-            .export_retry(batch.id, &done.items[0].photo_id, None)
+            .export_retry(batch.id, &done.items[0].photo_id, None, None)
             .unwrap_err()
             .stable_code(),
         "service.fault.batch.not_retryable"

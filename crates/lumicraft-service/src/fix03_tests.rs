@@ -135,6 +135,7 @@ fn frozen_request(service: &EditorService, out: &std::path::Path) -> BatchExport
         base_revision: service.revision().unwrap_or(0),
         variant_id: None,
         base_revision_token: None,
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Current,
         format: OutputFormat::Png,

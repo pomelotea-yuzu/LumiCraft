@@ -79,6 +79,7 @@ fn request(service: &EditorService, out: &Path) -> BatchExportRequest {
         base_revision: service.revision().unwrap_or(0),
         variant_id: None,
         base_revision_token: None,
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Current,
         format: OutputFormat::Png,
@@ -130,7 +131,7 @@ fn in_flight_retry_keeps_frozen_lut_and_plan() {
     let alternate = dir.join("alternate");
     fs::create_dir_all(&alternate).unwrap();
     service
-        .export_retry(batch.id, &photo_id, Some(&alternate))
+        .export_retry(batch.id, &photo_id, Some(&alternate), None)
         .unwrap();
     let after = service.export_ticket_frozen_for_test(&photo_id).unwrap();
     assert_eq!(after, frozen, "在办重试不得换绑定或计划身份");
@@ -184,7 +185,7 @@ fn terminal_retry_rejects_non_equivalent_lut_binding() {
     fs::write(&object, b"tampered").unwrap();
     let alternate = dir.join("alternate");
     fs::create_dir_all(&alternate).unwrap();
-    let retry = service.export_retry(batch.id, &photo_id, Some(&alternate));
+    let retry = service.export_retry(batch.id, &photo_id, Some(&alternate), None);
     assert!(
         retry.is_err(),
         "终态重试必须因内容/身份不符或批次失效而拒绝: {:?}",

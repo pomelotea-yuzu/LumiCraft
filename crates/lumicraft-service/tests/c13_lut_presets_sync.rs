@@ -100,6 +100,7 @@ fn sync_req(
         target_ids: targets,
         keys: keys.iter().map(|key| (*key).to_string()).collect(),
         source_variant_id: service.variant_info().map(|v| v.variant_id),
+        source_confirmation: None,
         target_variants: Vec::new(),
         lut,
     }

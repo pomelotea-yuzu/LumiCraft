@@ -18,6 +18,8 @@ export function openExportContext(state) {
   }
   return {
     session: String(state.activationId ?? ""),
+    sourceSha256: state.sourceSha256 ?? null,
+    editContext: state.editContext ?? 0,
     workspaceId: state.workspaceState?.workspaceId ?? state.workspaceExportId ?? null,
     currentId: state.workspaceState?.currentId ?? state.currentPhotoId ?? null,
     selected: [...(state.workspaceState?.selected ?? [])],
@@ -78,6 +80,17 @@ export function buildExportRequest(captured, scope, format, size, directory) {
     baseRevision: captured.baseRevision ?? 0,
     variantId: captured.variant?.variantId ?? null,
     baseRevisionToken: captured.variant?.revisionToken ?? null,
+    // UI03 R05：Current 正式接纳固定来源身份，缺凭据不回读活态。
+    currentConfirmation: {
+      sourcePhotoId: ids[0] ?? captured.currentId,
+      bindingSha256: captured.sourceSha256 ?? "",
+      activationId: Number(captured.session),
+      editContext: Number(captured.editContext ?? 0),
+      baseRevision: captured.baseRevision ?? 0,
+      noRecord: !captured.variant?.variantId || !captured.variant?.revisionToken,
+      variantId: captured.variant?.variantId ?? null,
+      revisionToken: captured.variant?.revisionToken ?? null,
+    },
     targetVariants: ids.map((photoId) => ({ photoId })),
     format,
     size,
@@ -148,6 +161,28 @@ export function buildManifestExportRequest(manifest, format, size, directory) {
     targetDir: directory,
     scope,
   };
+}
+
+/**
+ * UI03 D3/R15：清单的范围/可处理/不可用三项计数与不可用原因。
+ * 不把"可处理"提前算成"已发布"，也不把不可用行静默去掉。
+ */
+export function manifestSummary(manifest) {
+  const rows = manifest?.rows ?? [];
+  const unavailable = rows.filter((row) => row.kind === "unavailable" || !row.revisionToken && row.kind !== "noRecord" && row.kind !== "currentConfirmed");
+  return {
+    range: rows.length,
+    processable: rows.length - unavailable.length,
+    unavailable: unavailable.length,
+    reasons: unavailable.map((row) => `${row.name}：${row.reason ?? "不可用"}`),
+    mixed: unavailable.length > 0,
+  };
+}
+
+/** UI03 D3：最终确认按钮文案；混合清单不承诺出片件数。 */
+export function confirmButtonLabel(summary) {
+  if (!summary || summary.processable === 0) return "无可导出项";
+  return summary.mixed ? "确认导出" : `导出 ${summary.processable} 张`;
 }
 
 /** 结果的稳定摘要：状态计数、失败原因与重试按钮的可见性。 */

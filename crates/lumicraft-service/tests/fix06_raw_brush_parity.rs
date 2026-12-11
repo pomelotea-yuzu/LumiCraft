@@ -142,6 +142,7 @@ fn raw_brush_region_matches_frozen_png_across_tiles() {
         base_revision: rev,
         variant_id: variant.as_ref().map(|v| v.variant_id.clone()),
         base_revision_token: variant.as_ref().map(|v| v.revision_token.clone()),
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Current,
         format: OutputFormat::Png,

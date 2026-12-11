@@ -455,6 +455,20 @@
     }
     #export-result[hidden] { display: none; }
     #export-result button { margin-left: 6px; height: 20px; padding: 0 8px; font-size: 11px; }
+    /* UI03 D4：固定任务入口的非模态结果区。只占自己的滚动区，不设焦点环。 */
+    #task-panel {
+      position: absolute; right: 12px; bottom: 40px; width: 340px; max-height: 220px;
+      overflow: auto; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px;
+      background: var(--surface); box-shadow: var(--shadow-lg); z-index: 4; font-size: 11px;
+    }
+    #task-panel[hidden] { display: none; }
+    #task-panel .task-row { display: flex; gap: 6px; align-items: center; padding: 2px 0; }
+    #task-panel .task-row .task-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #task-panel button { height: 20px; padding: 0 6px; font-size: 11px; }
+    .editing-flag { font-size: 9px; color: var(--accent); }
+    .sync-target-row { display: flex; gap: 6px; align-items: center; padding: 2px 0; }
+    .sync-target-row select { max-width: 200px; }
+    .sync-unavailable { color: var(--danger); }
     /* 离页确认：固定在状态区上方，不遮挡画布操作 */
     #leave {
       position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%);
@@ -614,6 +628,7 @@
       <span class="tb-sep"></span>
       <button id="theme" title="切换亮色／暗色外观">暗色</button>
       <button id="export-open">导出…</button>
+      <button id="task-open" title="查看当前或最近的同步／导出任务">任务</button>
     </div>
   </header>
   <div id="variant-bar" hidden>
@@ -937,9 +952,11 @@
       </div>
       <p class="dlg-note" id="export-note"></p>
       <div id="export-manifest" hidden aria-label="逐图确认清单"></div>
+      <p class="dlg-note" id="export-location" hidden aria-label="所选位置"></p>
       <div class="dlg-actions">
         <button id="export-cancel">取消</button>
-        <button id="export-start">选择文件夹并导出</button>
+        <button id="export-pick-dir">选择文件夹…</button>
+        <button id="export-start" disabled>导出</button>
       </div>
     </div>
   </div>
@@ -947,6 +964,14 @@
     <span id="export-result-text"></span>
     <button id="export-batch-stop" hidden>停止余项</button>
     <button id="export-batch-retry" hidden>替代目录重试</button>
+  </div>
+  <!-- UI03 D4：固定的非模态任务入口结果区；后台刷新不抢焦点。 -->
+  <div id="task-panel" hidden aria-label="任务结果">
+    <div id="task-rows"></div>
+    <div class="task-actions">
+      <button id="task-close">收起</button>
+      <button id="task-stop" hidden>停止余项</button>
+    </div>
   </div>
   <!-- C32 发布核对：无旧批也能显示未闭环的发布尝试 -->
   <div id="export-reconcile" hidden>
@@ -971,6 +996,7 @@
     <div class="dlg-card">
       <p class="dlg-title" id="c10-title">选择调整项</p>
       <p class="dlg-note" id="c10-note"></p>
+      <div id="sync-targets" hidden aria-label="同步目标确认"></div>
       <div id="c10-items"></div>
       <div class="dlg-actions">
         <button id="c10-cancel">取消</button>

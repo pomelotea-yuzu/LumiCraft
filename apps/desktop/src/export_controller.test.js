@@ -31,7 +31,9 @@ function harness(reconcileItems = []) {
   const context = {
     sessionToken: "7",
     activationId: 7,
+    editContext: 9,
     revision: 3,
+    sourceSha256: "a".repeat(64),
     sourceDir: "/photos",
     variant: { variantId: "v1", revisionToken: "r1" },
     workspaceState: {
@@ -141,6 +143,15 @@ function harness(reconcileItems = []) {
   return { context, calls, dialogs, manifests, listeners, elements, radios, doc, choose, rows, manifestValue, controller };
 }
 
+async function pickAndSubmit(h, dir = "/out") {
+  const picking = h.controller.pickDirectory();
+  await dispatched();
+  h.dialogs[h.dialogs.length - 1].resolve(dir);
+  await picking;
+  const submitting = h.controller.submitExport();
+  await submitting;
+}
+
 async function dispatched() {
   await Promise.resolve();
   await Promise.resolve();
@@ -172,10 +183,7 @@ test("当前范围沿用原请求形状且不准备清单", async () => {
   h.controller.bindButtons();
   h.controller.openExportDialog();
   assert.equal(h.calls.some((call) => call.command === "prod_export_manifest"), false);
-  const submitting = h.controller.submitExport();
-  await dispatched();
-  h.dialogs[0].resolve("/out");
-  await submitting;
+  await pickAndSubmit(h);
   const req = beginCall(h);
   assert.deepEqual(req.scope, { scope: "current" });
   assert.equal(req.targetDir, "/out");
@@ -199,10 +207,7 @@ test("所选范围展示清单并提交同一份逐图身份", async () => {
   await dispatched();
   assert.match(h.elements.get("export-manifest").textContent, /方案 A/);
   assert.equal(h.elements.get("export-manifest").hidden, false);
-  const submitting = h.controller.submitExport();
-  await dispatched();
-  h.dialogs[0].resolve("/out");
-  await submitting;
+  await pickAndSubmit(h);
   const req = beginCall(h);
   assert.equal(req.manifestId, 101);
   assert.deepEqual(req.scope, { scope: "selected", selected_ids: ["p2"] });
@@ -220,16 +225,13 @@ test("准备中不得选址，格式／尺寸变更不重扫原片", async () =>
   await dispatched();
   assert.equal(h.elements.get("export-start").disabled, true);
   await h.controller.submitExport();
-  assert.equal(h.dialogs.length, 0, "准备中不得打开原生选址");
+  assert.equal(h.calls.some((call) => call.command === "prod_export_begin"), false, "准备中不得提交");
   h.choose("export-format", "jpeg");
   h.choose("export-size", "fit2048");
   assert.equal(h.calls.filter((call) => call.command === "prod_export_manifest").length, 1);
   h.manifests[0].resolve(h.manifestValue(1, h.rows(), "all"));
   await dispatched();
-  const submitting = h.controller.submitExport();
-  await dispatched();
-  h.dialogs[0].resolve("/out");
-  await submitting;
+  await pickAndSubmit(h);
   const req = beginCall(h);
   assert.equal(req.format, "jpeg");
   assert.equal(req.size, "fit2048");
@@ -244,24 +246,21 @@ test("过期的准备与选址回执不得覆盖新面板或启动批次", async
   await dispatched();
   h.manifests[0].resolve(h.manifestValue(1, [h.rows()[1]]));
   await dispatched();
-  const staleSubmit = h.controller.submitExport();
+  const stalePick = h.controller.pickDirectory();
   await dispatched();
   const staleDialog = h.dialogs[0];
   h.choose("export-scope", "all");
   await dispatched();
   assert.equal(h.controller.manifest, null, "换范围使旧清单失效");
   staleDialog.resolve("/old");
-  await staleSubmit;
+  await stalePick;
   await dispatched();
   assert.equal(h.calls.some((call) => call.command === "prod_export_begin"), false);
   // 迟到准备也不得把旧清单装进新面板。
   h.manifests[1].resolve(h.manifestValue(2, h.rows(), "all"));
   await dispatched();
   assert.ok(h.controller.manifest, "新意图仍可准备成功");
-  const fresh = h.controller.submitExport();
-  await dispatched();
-  h.dialogs[1].resolve("/new");
-  await fresh;
+  await pickAndSubmit(h, "/new");
   assert.equal(beginCall(h).targetDir, "/new");
 });
 
@@ -273,14 +272,14 @@ test("有效取消作废服务清单，迟到错误不改变新面板", async ()
   await dispatched();
   h.manifests[0].resolve(h.manifestValue(1, [h.rows()[1]]));
   await dispatched();
-  const submitting = h.controller.submitExport();
+  const picking = h.controller.pickDirectory();
   await dispatched();
   h.dialogs[0].resolve(null);
-  await submitting;
+  await picking;
+  await h.controller.submitExport();
   assert.equal(h.calls.some((call) => call.command === "prod_export_begin"), false);
-  assert.equal(h.calls.filter((call) => call.command === "prod_export_manifest_cancel").length, 1);
   assert.equal(h.elements.get("export-dialog").hidden, false);
-  assert.ok(h.controller.manifest, "取消不清理面板清单");
+  assert.ok(h.controller.manifest, "取消选址不清理面板清单");
 });
 
 test("C32 发布核对区按状态显示，在途只落定、待核对才开放按钮", () => {

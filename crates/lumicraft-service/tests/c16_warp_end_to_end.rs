@@ -395,6 +395,7 @@ fn official_single_and_retired_manifest_keep_original_warp() {
         base_revision: confirmed.revision,
         variant_id: Some(variant.variant_id),
         base_revision_token: Some(variant.revision_token),
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope,
         format: OutputFormat::Png,
@@ -435,7 +436,7 @@ fn official_single_and_retired_manifest_keep_original_warp() {
     ));
     assert!(
         service
-            .export_retry(batch.id, &photo, Some(&alternate))
+            .export_retry(batch.id, &photo, Some(&alternate), None)
             .is_err()
     );
     assert_eq!(service.export_status(batch.id).unwrap(), failed);
@@ -444,7 +445,7 @@ fn official_single_and_retired_manifest_keep_original_warp() {
     conn.execute_batch("INSERT INTO warp_object SELECT * FROM c16_test_saved;")
         .unwrap();
     service
-        .export_retry(batch.id, &photo, Some(&alternate))
+        .export_retry(batch.id, &photo, Some(&alternate), None)
         .unwrap();
     assert_eq!(
         service.export_ticket_frozen_for_test(&photo).unwrap().1,

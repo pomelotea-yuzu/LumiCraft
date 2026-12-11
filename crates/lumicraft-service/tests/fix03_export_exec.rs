@@ -189,6 +189,7 @@ fn run_frozen(shape: &PathBuf, format: OutputFormat, size: OutputSize) -> PathBu
         base_revision: service.revision().unwrap_or(0),
         variant_id: None,
         base_revision_token: None,
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Current,
         format,

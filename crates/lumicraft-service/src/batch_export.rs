@@ -75,6 +75,26 @@ pub struct ExportVariantChoice {
     pub revision_token: Option<String>,
 }
 
+/// UI03 R05：Current 范围展示时固定的完整来源确认。缺一不可，空身份分支显式给出，
+/// 不靠空串回读实时状态补齐。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentConfirmation {
+    pub source_photo_id: String,
+    /// 原片内容摘要，不含路径。
+    pub binding_sha256: String,
+    pub activation_id: u64,
+    pub edit_context: u64,
+    pub base_revision: u64,
+    /// 合法首存前的空身份分支；与确切方案身份二选一。
+    #[serde(default)]
+    pub no_record: bool,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub revision_token: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchExportRequest {
@@ -87,6 +107,9 @@ pub struct BatchExportRequest {
     pub variant_id: Option<String>,
     #[serde(default)]
     pub base_revision_token: Option<String>,
+    /// UI03 R05：Current 范围正式接纳的来源确认；仅旧兼容调用缺省。
+    #[serde(default)]
+    pub current_confirmation: Option<CurrentConfirmation>,
     #[serde(default)]
     pub target_variants: Vec<ExportVariantChoice>,
     pub scope: ExportScope,
@@ -179,25 +202,35 @@ impl ExportBatch {
             .items
             .iter()
             .map(|item| {
-                let (status, reason, file_name, bytes, attempt) = match &item.state {
-                    BatchItemState::Pending => ("pending", None, None, None, None),
-                    BatchItemState::Running => ("running", None, None, None, None),
+                let (status, reason, file_name, bytes, attempt, retryable) = match &item.state {
+                    BatchItemState::Pending => ("pending", None, None, None, None, false),
+                    BatchItemState::Running => ("running", None, None, None, None, false),
                     BatchItemState::Published { file_name, bytes } => (
                         "published",
                         None,
                         Some(file_name.clone()),
                         Some(*bytes),
                         None,
+                        false,
                     ),
                     BatchItemState::Failed {
-                        reason, attempt, ..
-                    } => ("failed", Some(reason.clone()), None, None, Some(*attempt)),
+                        reason,
+                        attempt,
+                        retryable,
+                    } => (
+                        "failed",
+                        Some(reason.clone()),
+                        None,
+                        None,
+                        Some(*attempt),
+                        *retryable,
+                    ),
                     BatchItemState::Cancelled { attempt } => {
-                        ("cancelled", None, None, None, Some(*attempt))
+                        ("cancelled", None, None, None, Some(*attempt), false)
                     }
-                    BatchItemState::NotRun => ("notRun", None, None, None, None),
+                    BatchItemState::NotRun => ("notRun", None, None, None, None, false),
                     BatchItemState::Skipped { reason } => {
-                        ("skipped", Some(reason.clone()), None, None, None)
+                        ("skipped", Some(reason.clone()), None, None, None, false)
                     }
                 };
                 serde_json::json!({
@@ -207,6 +240,8 @@ impl ExportBatch {
                     "fileName": file_name,
                     "bytes": bytes,
                     "attempt": attempt,
+                    // UI03 R06：权威的可重试投影，不靠错误码前缀或外部资源猜测。
+                    "retryable": retryable,
                 })
             })
             .collect::<Vec<_>>();
@@ -234,6 +269,9 @@ pub struct ActiveBatch {
     pub attempts: std::collections::HashMap<String, u64>,
     /// 在办重试：由唯一驱动在本轮队列里重新领取，不另起驱动。
     pub retry: Option<String>,
+    /// UI03 R07：退役重试时同批其他项仍有效的轻量原票。终态重建时并回，
+    /// 不让只点了一项的重试抹掉同批其他结果与原票资格。
+    pub retained_tickets: Vec<RetiredTicket>,
 }
 
 /// 终态只留重试所需的原票约束与轻量元数据，不持有资源字节或租约。
@@ -274,6 +312,62 @@ const MAX_TICKET_METADATA_BYTES: usize = 64 * 1024 * 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ServiceError> {
     mutex.lock().map_err(|_| ServiceError::Fault("batch.lock"))
+}
+
+/// UI03 R05：Current 正式接纳核对展示时固定的来源确认；无确认走旧兼容路径。
+/// 状态锁内调用，不回读实时状态补齐缺参；未首存须显式 `no_record`。
+fn verify_current_identity(
+    req: &BatchExportRequest,
+    group: &Workspace,
+    state: &crate::ServiceState,
+) -> Result<(), ServiceError> {
+    let identity = state.variant.as_ref();
+    let Some(confirmed) = req.current_confirmation.as_ref() else {
+        // 旧兼容：空身份由权威状态补齐；显式且不匹配的身份仍拒绝。
+        if req
+            .variant_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && identity.is_none_or(|v| v.variant_id != id))
+            || req.base_revision_token.as_deref().is_some_and(|token| {
+                !token.is_empty() && identity.is_none_or(|v| v.revision_token != token)
+            })
+        {
+            return Err(ServiceError::Stale("variant"));
+        }
+        return Ok(());
+    };
+    let current_ok = group.current.as_deref() == Some(confirmed.source_photo_id.as_str())
+        && req.current_photo_id == confirmed.source_photo_id;
+    let binding = state
+        .binding
+        .as_ref()
+        .ok_or(ServiceError::Fault("archive.detached"))?;
+    let base_ok = confirmed.binding_sha256 == binding.sha256
+        && confirmed.activation_id == req.activation_id
+        && confirmed.base_revision == req.base_revision;
+    let variant_ok = if confirmed.no_record {
+        // 合法尚未物化方案身份：未建档或首次保存后的空默认行都算。
+        identity.is_none_or(|v| v.variant_id.is_empty() && v.revision_token.is_empty())
+    } else {
+        let id_ok = confirmed
+            .variant_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+        let token_ok = confirmed
+            .revision_token
+            .as_deref()
+            .is_some_and(|t| !t.is_empty());
+        id_ok
+            && token_ok
+            && identity.is_some_and(|v| {
+                confirmed.variant_id.as_deref() == Some(v.variant_id.as_str())
+                    && confirmed.revision_token.as_deref() == Some(v.revision_token.as_str())
+            })
+    };
+    if !current_ok || !base_ok || !variant_ok {
+        return Err(ServiceError::Stale("export.current"));
+    }
+    Ok(())
 }
 
 /// 文件名只用单个合法分量，避免路径穿越。
@@ -378,19 +472,8 @@ impl EditorService {
             if ledger.is_frozen() || ledger.revision() != req.base_revision {
                 return Err(ServiceError::Stale("revision"));
             }
-            let identity = state.variant.as_ref();
-            // 单图首次保存前前端只有空方案身份：空串等同"未提供"，由本处权威
-            // 状态补齐；只有显式给出且不匹配的身份才是真正的过期票。
-            if req
-                .variant_id
-                .as_deref()
-                .is_some_and(|id| !id.is_empty() && identity.is_none_or(|v| v.variant_id != id))
-                || req.base_revision_token.as_deref().is_some_and(|token| {
-                    !token.is_empty() && identity.is_none_or(|v| v.revision_token != token)
-                })
-            {
-                return Err(ServiceError::Stale("variant"));
-            }
+            // UI03 R05：Current 正式接纳核对展示时固定的来源确认；兼容路径如旧。
+            verify_current_identity(req, &group, &state)?;
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
             let snapshot = lumicraft_io::snapshot_with_document(
                 &session.source,
@@ -613,6 +696,13 @@ impl EditorService {
         if slot.is_some() {
             return Ok(BatchStart::Busy);
         }
+        // UI03 R05：装批位前的短锁重验——身份在冻结后失效则不立批。
+        if req.current_confirmation.is_some() {
+            let state = lock(&self.state)?;
+            if verify_current_identity(req, &group, &state).is_err() {
+                return Err(ServiceError::Stale("export.current"));
+            }
+        }
         *slot = Some(ActiveBatch {
             id,
             batch: batch.clone(),
@@ -621,6 +711,7 @@ impl EditorService {
             current_cancel: Arc::new(AtomicBool::new(false)),
             attempts: std::collections::HashMap::new(),
             retry: None,
+            retained_tickets: Vec::new(),
         });
         if let Ok(mut last) = self.last_batch.lock() {
             *last = None;
@@ -674,19 +765,8 @@ impl EditorService {
             if ledger.is_frozen() || ledger.revision() != req.base_revision {
                 return Err(ServiceError::Stale("revision"));
             }
-            let identity = state.variant.as_ref();
-            // 单图首次保存前前端只有空方案身份：空串等同"未提供"，由本处权威
-            // 状态补齐；只有显式给出且不匹配的身份才是真正的过期票。
-            if req
-                .variant_id
-                .as_deref()
-                .is_some_and(|id| !id.is_empty() && identity.is_none_or(|v| v.variant_id != id))
-                || req.base_revision_token.as_deref().is_some_and(|token| {
-                    !token.is_empty() && identity.is_none_or(|v| v.revision_token != token)
-                })
-            {
-                return Err(ServiceError::Stale("variant"));
-            }
+            // UI03 R05：Current 正式接纳核对展示时固定的来源确认；兼容路径如旧。
+            verify_current_identity(req, &group, &state)?;
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
             let snapshot = lumicraft_io::snapshot_with_document(
                 &session.source,
@@ -1031,6 +1111,7 @@ impl EditorService {
             current_cancel: Arc::new(AtomicBool::new(false)),
             attempts: std::collections::HashMap::new(),
             retry: None,
+            retained_tickets: Vec::new(),
         });
         drop(slot);
         drop(state);
@@ -1297,11 +1378,12 @@ impl EditorService {
         id: u64,
         photo_id: &str,
         target_dir: Option<&PathBuf>,
+        expected_attempt: Option<u64>,
     ) -> Result<(), ServiceError> {
         let terminal = lock(&self.retired_batch)?
             .as_ref()
             .is_some_and(|retired| retired.batch.id == id);
-        self.export_retry(id, photo_id, target_dir)?;
+        self.export_retry(id, photo_id, target_dir, expected_attempt)?;
         if terminal && let Err(error) = self.export_start(id) {
             // 启动失败：把刚恢复的票退回可诊断的失败终态，批位与临时占用都归还。
             if let Ok(mut slot) = lock(&self.batch)
@@ -1321,34 +1403,40 @@ impl EditorService {
                     };
                 }
                 if let Ok(mut retired) = lock(&self.retired_batch) {
+                    let mut rollback_tickets: Vec<RetiredTicket> = active
+                        .tickets
+                        .iter()
+                        .map(|ticket| RetiredTicket {
+                            photo_id: ticket.photo_id.clone(),
+                            path: ticket.path.clone(),
+                            source: ticket.source.clone(),
+                            binding: ticket.binding.clone(),
+                            variant_id: ticket.variant_id.clone(),
+                            revision_token: ticket.revision_token.clone(),
+                            snapshot: ticket.snapshot.clone(),
+                            skin: ticket.skin.clone(),
+                            skin_slot: None,
+                            warp_slot: ticket.warp_slot.clone(),
+                            format: ticket.format,
+                            size: ticket.size,
+                            plan_id: ticket.plan_id.clone(),
+                            file_name: ticket.file_name.clone(),
+                            target: ticket.target.clone(),
+                            attempt: active.attempts.get(&ticket.photo_id).copied().unwrap_or(0),
+                        })
+                        .collect();
+                    // UI03 R07/R08：启动失败也保留同批其他有效原票，不因回滚丢失。
+                    for retained in active.retained_tickets.iter().cloned() {
+                        if !rollback_tickets
+                            .iter()
+                            .any(|t| t.photo_id == retained.photo_id)
+                        {
+                            rollback_tickets.push(retained);
+                        }
+                    }
                     *retired = Some(RetiredBatch {
                         batch,
-                        tickets: active
-                            .tickets
-                            .iter()
-                            .map(|ticket| RetiredTicket {
-                                photo_id: ticket.photo_id.clone(),
-                                path: ticket.path.clone(),
-                                source: ticket.source.clone(),
-                                binding: ticket.binding.clone(),
-                                variant_id: ticket.variant_id.clone(),
-                                revision_token: ticket.revision_token.clone(),
-                                snapshot: ticket.snapshot.clone(),
-                                skin: ticket.skin.clone(),
-                                skin_slot: None,
-                                warp_slot: ticket.warp_slot.clone(),
-                                format: ticket.format,
-                                size: ticket.size,
-                                plan_id: ticket.plan_id.clone(),
-                                file_name: ticket.file_name.clone(),
-                                target: ticket.target.clone(),
-                                attempt: active
-                                    .attempts
-                                    .get(&ticket.photo_id)
-                                    .copied()
-                                    .unwrap_or(0),
-                            })
-                            .collect(),
+                        tickets: rollback_tickets,
                     });
                 }
             }
@@ -1367,13 +1455,14 @@ impl EditorService {
         id: u64,
         photo_id: &str,
         target_dir: Option<&PathBuf>,
+        expected_attempt: Option<u64>,
     ) -> Result<(), ServiceError> {
         // 原批可能已终态：终态只留轻量原票，按另一条两段核验路径恢复。
         {
             let slot = lock(&self.batch)?;
             if slot.as_ref().is_none_or(|a| a.id != id) {
                 drop(slot);
-                return self.retry_retired(id, photo_id, target_dir);
+                return self.retry_retired(id, photo_id, target_dir, expected_attempt);
             }
         }
         let (path, source, attempt) = {
@@ -1394,15 +1483,15 @@ impl EditorService {
             else {
                 return Err(ServiceError::Fault("batch.not_retryable"));
             };
-            if !retryable {
+            // UI03 R06：调用者给的失败尝试必须与初读到的失败尝试一致。
+            if !retryable || expected_attempt.is_some_and(|expected| expected != *attempt) {
                 return Err(ServiceError::Fault("batch.not_retryable"));
             }
             let ticket = active
                 .tickets
                 .iter()
                 .find(|t| t.photo_id == photo_id && t.prepare_failure.is_none())
-                .filter(|t| !t.inputs.is_empty())
-                .ok_or(ServiceError::Fault("batch.no_inputs"))?;
+                .ok_or(ServiceError::Fault("batch.no_ticket"))?;
             (ticket.path.clone(), ticket.source.clone(), *attempt)
         };
         // C31/T07：在办重试的锁外重验走单一句柄限读接缝（仅核验，租约随函数结束归还）。
@@ -1432,7 +1521,12 @@ impl EditorService {
         else {
             return Err(ServiceError::Fault("batch.not_retryable"));
         };
-        if !retryable || *current != attempt {
+        if !retryable
+            || *current != attempt
+            || expected_attempt.is_some_and(|expected| expected != *current)
+            || active.retry.is_some()
+        {
+            // 在办重试槽已被占用／尝试失配：拒绝且不改行。
             return Err(ServiceError::Fault("batch.not_retryable"));
         }
         if let Some(ticket) = active.tickets.iter_mut().find(|t| t.photo_id == photo_id)
@@ -1454,6 +1548,7 @@ impl EditorService {
         id: u64,
         photo_id: &str,
         target_dir: Option<&PathBuf>,
+        expected_attempt: Option<u64>,
     ) -> Result<(), ServiceError> {
         let original = {
             let retired = lock(&self.retired_batch)?;
@@ -1473,7 +1568,7 @@ impl EditorService {
             else {
                 return Err(ServiceError::Fault("batch.not_retryable"));
             };
-            if !retryable {
+            if !retryable || expected_attempt.is_some_and(|expected| expected != *attempt) {
                 return Err(ServiceError::Fault("batch.not_retryable"));
             }
             let ticket = retained
@@ -1547,10 +1642,20 @@ impl EditorService {
         else {
             return Err(ServiceError::Fault("batch.not_retryable"));
         };
-        if !retryable || *current != original.1 {
+        if !retryable
+            || *current != original.1
+            || expected_attempt.is_some_and(|expected| expected != *current)
+        {
             return Err(ServiceError::Fault("batch.not_retryable"));
         }
         let mut batch = retained.batch.clone();
+        // UI03 R07：保留整批权威行与同行其他仍有效的原票，只让所点行改目录和尝试。
+        let retained_tickets: Vec<RetiredTicket> = retained
+            .tickets
+            .iter()
+            .filter(|t| t.photo_id != photo_id)
+            .cloned()
+            .collect();
         let (constraint, attempt) = original;
         let target = match target_dir {
             Some(dir) => dir.join(&constraint.file_name),
@@ -1577,8 +1682,8 @@ impl EditorService {
             target,
             prepare_failure: None,
         };
-        batch.items.retain(|i| i.photo_id == photo_id);
-        if let Some(item) = batch.items.first_mut() {
+        // 不再 retain：整批行都留下，只把所点行恢复到 Pending。
+        if let Some(item) = batch.items.iter_mut().find(|i| i.photo_id == photo_id) {
             item.state = BatchItemState::Pending;
         }
         batch.done = false;
@@ -1597,6 +1702,7 @@ impl EditorService {
             current_cancel: Arc::new(AtomicBool::new(false)),
             attempts,
             retry: None,
+            retained_tickets,
         });
         *retired = None;
         Ok(())
@@ -1634,7 +1740,7 @@ impl EditorService {
         }
         let mut active = slot.take().ok_or(ServiceError::Stale("batch"))?;
         active.batch.done = true;
-        let tickets = active
+        let mut tickets: Vec<RetiredTicket> = active
             .tickets
             .iter()
             .filter(|ticket| ticket.prepare_failure.is_none())
@@ -1657,6 +1763,13 @@ impl EditorService {
                 attempt: active.attempts.get(&ticket.photo_id).copied().unwrap_or(0),
             })
             .collect();
+        // UI03 R07：退役重试只重派所点项；同批其他项的有效原票一并带回终态，
+        // 其结果与重试资格都不被这次单点重试抹掉。
+        for retained in active.retained_tickets.drain(..) {
+            if !tickets.iter().any(|t| t.photo_id == retained.photo_id) {
+                tickets.push(retained);
+            }
+        }
         // 票内资源随 ActiveBatch 一起释放；终态只留轻量原票约束。
         active.tickets.clear();
         if let Ok(mut retired) = lock(&self.retired_batch) {

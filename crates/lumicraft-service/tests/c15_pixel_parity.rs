@@ -225,6 +225,7 @@ fn skin_region_frame_matches_frozen_png_at_same_revision() {
         base_revision: service.revision().unwrap(),
         variant_id: variant.as_ref().map(|v| v.variant_id.clone()),
         base_revision_token: variant.as_ref().map(|v| v.revision_token.clone()),
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Current,
         format: OutputFormat::Png,

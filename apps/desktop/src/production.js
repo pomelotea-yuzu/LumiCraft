@@ -53,10 +53,20 @@ import { createPatchQueue } from "./patch_queue.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
 import { withFrameAck, withPreviewDeadline } from "./frame_ack.js";
+import { gridInitialFocus, topLayerKey } from "./focus_scope.js";
 import {
+  buildFormalSyncRequest,
+  captureSyncSource,
+  presentTargets,
+} from "./sync_confirm.js";
+import { acceptsResult, projectBatch, projectSync } from "./task_panel.js";
+import {
+  adoptActivation,
   createWorkspaceState,
   isGroup,
   markCurrent,
+  markFailed,
+  selectedCountLabel,
   selectedPhotoIds,
   setView as setWorkspaceView,
   stepPhotoId,
@@ -234,6 +244,7 @@ function showFileName(path) {
 
 const state = {
   sourceId: null,
+  sourceSha256: null,
   // 单图不建照片栏，但导出面板仍要冻结这一组/这一张的确认快照。
   workspaceExportId: "",
   currentPhotoId: "",
@@ -244,6 +255,15 @@ const state = {
   thumbCache: new Map(),
   thumbGeneration: 0,
   gridOpen: false,
+  // UI03 D3：当前接管键盘的最上层（网格／同步窗／导出窗）；为空时背景照常。
+  topLayer: null,
+  topLayerReturn: null,
+  // UI03 D4：任务区只保留本次进程当前或最近一批，非模态、不抢焦点。
+  task: null,
+  taskGeneration: 0,
+  taskRetryIntent: 0,
+  taskPoll: null,
+  taskNames: new Map(),
   // 原片所在目录：另存为面板的默认落点
   sourceDir: null,
   sourcePath: null,
@@ -340,6 +360,7 @@ invoke("prod_fix07_probe_config")
 // FIX04 D1：这两个只读投影是控制器访问页面上下文的唯一入口，不传可写 state。
 const readEditorContext = () => ({
   sourceId: state.sourceId,
+  sourceSha256: state.sourceSha256,
   workspaceExportId: state.workspaceExportId,
   currentPhotoId: state.currentPhotoId,
   sourceDir: state.sourceDir,
@@ -373,6 +394,22 @@ const exportController = createExportController({
   status: (text) => status(text),
   clearError: () => clearError(),
   fail: (message) => fail(message),
+  onDialogOpen: (dialog) => {
+    const initial = dialog.querySelector('#export-scope-current') ?? dialog.querySelector('button, input');
+    openTopLayer(dialog, initial);
+    setTimeout(() => initial?.focus?.(), 0);
+  },
+  onDialogClose: () => {
+    if (state.topLayer === document.getElementById("export-dialog")) closeTopLayer();
+  },
+  onBatchRefresh: (batch) => {
+    if (!batch) return;
+    // UI03 D4：接纳时固定批次的 ID→可读名称映射，供切图后回看仍按名可辨。
+    for (const item of batch.items ?? []) {
+      if (item.fileName) state.taskNames.set(item.photoId, item.fileName.replace(/\.[^.]+$/, ""));
+    }
+    showTask({ kind: "export", batch, generation: state.taskGeneration });
+  },
 });
 
 const styleController = createStyleController({
@@ -2565,6 +2602,37 @@ canvas.addEventListener("pointercancel", async () => {
 
 // 设计 §1 的 Esc 入口：画布与滑杆的未完成手势都整笔丢弃，回到已确认显示。
 // 此前只有 pointercancel 走这条路，键盘用户按 Esc 什么都不会发生。
+// UI03 D3/T03：最上层（网格／同步窗／导出窗）独占 Tab/Esc 与背景编辑键。
+// 捕获阶段先于画布手势、滑杆和全局撤销处理器，确保被盖住的操作收不到同一次按键。
+window.addEventListener("keydown", (event) => {
+  const top = topLayerKey(state.topLayer, document, event);
+  if (!top) return;
+  if (top.kind === "focus") {
+    event.preventDefault();
+    event.stopPropagation();
+    if (top.node) top.node.focus();
+    return;
+  }
+  if (top.kind === "escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    if (state.topLayer === gridEl) setGridOpen(false);
+    else if (state.topLayer === c10DialogEl) {
+      c10DialogEl.hidden = true;
+      state.c10Confirm = null;
+      closeTopLayer();
+    } else if (state.topLayer === document.getElementById("export-dialog")) {
+      exportController.closeDialog();
+    }
+    return;
+  }
+  // swallow：Tab/Esc 之外的键若来自最上层之外，一律吞掉，背景撤销/手势不触发。
+  if (!state.topLayer.contains(event.target)) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
+
 window.addEventListener("keydown", async (event) => {
   if (event.key !== "Escape" || (!state.gesture && !state.gesturePending)) return;
   event.preventDefault();
@@ -2888,6 +2956,8 @@ document.getElementById("redo").addEventListener("click", doRedo);
 
 // 窄窗下撤销／重做仍可键盘操作：⌘Z / ⇧⌘Z（D2）。折起的控件不接收焦点，这里在窗口层接。
 window.addEventListener("keydown", (event) => {
+  // UI03 D3：确认窗／网格打开时，全局撤销不得穿透到被盖住的编辑。
+  if (state.topLayer) return;
   if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "z") return;
   const enabled = state.historyOn ?? { undo: false, redo: false };
   if (event.shiftKey) {
@@ -3196,6 +3266,7 @@ async function adoptOpenInfo(info, path) {
     styleController.clearTrialUi();
     lutPanel.resetTrial();
     state.sourceId = info.sourceId;
+    state.sourceSha256 = info.sourceSha256 ?? null;
     state.workspaceExportId = info.workspaceId || info.workspace?.workspaceId || "";
     state.currentPhotoId = info.currentPhotoId || info.workspace?.currentPhotoId || "";
     state.sessionToken = String(info.activationId ?? 0);
@@ -3274,8 +3345,9 @@ async function adoptOpenInfo(info, path) {
     archiveNoteEl.textContent = noteText;
     await saveStatus.refresh();
     clearError();
-    // C09：切图即换组视图态；单图没有清单就不占照片栏空间。
-    state.workspaceState = createWorkspaceState(info.workspace ?? null);
+    // UI03 D1/T02：同组激活（切图／切方案／另存）保留仍属该组的勾选；
+    // 成功换组或回到单图才整体重置。
+    state.workspaceState = adoptActivation(state.workspaceState, info);
     state.gridOpen = false;
     state.thumbGeneration += 1;
     clearThumbnails();
@@ -3345,12 +3417,16 @@ function makePhotoCard(entry) {
   card.dataset.selected = group.selected.includes(entry.photoId) ? "1" : "0";
   card.dataset.failed = entry.failed ? "1" : "0";
   card.setAttribute("role", "listitem");
+  const isCurrent = entry.photoId === group.currentId;
   const open = document.createElement("button");
   open.type = "button";
   open.className = "photo-open";
   open.dataset.openPhoto = entry.photoId;
   open.title = entry.name;
-  open.setAttribute("aria-label", `打开 ${entry.name}`);
+  // UI03 D1：当前正在编辑用文字与原生 aria-current 同时可辨，不只靠边框颜色。
+  open.setAttribute("aria-label", `打开 ${entry.name}${isCurrent ? "（正在编辑）" : ""}`);
+  if (isCurrent) open.setAttribute("aria-current", "true");
+  else open.removeAttribute("aria-current");
   const box = document.createElement("div");
   box.className = "thumb-box";
   const url = state.thumbCache.get(entry.photoId);
@@ -3369,6 +3445,12 @@ function makePhotoCard(entry) {
   label.className = "photo-name";
   label.textContent = entry.name;
   open.append(box, label);
+  if (isCurrent) {
+    const editing = document.createElement("span");
+    editing.className = "editing-flag";
+    editing.textContent = "正在编辑";
+    open.append(editing);
+  }
   const check = document.createElement("input");
   check.type = "checkbox";
   check.className = "photo-select";
@@ -3390,13 +3472,92 @@ function renderWorkspace() {
     gridSlotEl.replaceChildren();
     return;
   }
-  const count = `已选 ${selectedPhotoIds(group).length} 张`;
+  const count = selectedCountLabel(group);
   selectedCountEl.textContent = count;
   gridCountEl.textContent = count;
   stripEl.replaceChildren(...group.entries.map(makePhotoCard));
   gridSlotEl.replaceChildren(...group.entries.map(makePhotoCard));
   document.getElementById("photo-prev").disabled = !stepPhotoId(group, -1);
   document.getElementById("photo-next").disabled = !stepPhotoId(group, 1);
+}
+
+/** UI03 D3：登记最上层键盘接管层，返回关闭用的焦点回收目标。 */
+function openTopLayer(el, initial) {
+  if (state.topLayer && state.topLayer !== el) return;
+  state.topLayer = el;
+  state.topLayerReturn = document.activeElement;
+  document.body.dataset.modal = "1";
+  if (initial) requestAnimationFrame(() => initial.focus?.());
+}
+
+function closeTopLayer() {
+  const back = state.topLayerReturn;
+  state.topLayer = null;
+  state.topLayerReturn = null;
+  delete document.body.dataset.modal;
+  if (back?.isConnected && !back.disabled) back.focus();
+}
+
+/** UI03 D4：把一批权威回执投影到固定任务区；后台刷新不移动焦点。 */
+function showTask(spec) {
+  const { kind, batch, generation } = spec;
+  const projected = kind === "sync"
+    ? projectSync(batch, { nameOf: (id) => state.taskNames.get(id), generation })
+    : projectBatch(batch, { kind, nameOf: (id) => state.taskNames.get(id), generation });
+  state.task = { kind, batchId: projected.batchId ?? batch?.id ?? batch?.batchId, generation, projected };
+  const panel = document.getElementById("task-panel");
+  const rows = document.getElementById("task-rows");
+  panel.hidden = false;
+  rows.replaceChildren();
+  for (const row of projected.rows) {
+    const line = document.createElement("div");
+    line.className = "task-row";
+    const name = document.createElement("span");
+    name.className = "task-name";
+    name.textContent = `${row.name}：${row.label}`;
+    line.append(name);
+    if (row.retryable) {
+      const retry = document.createElement("button");
+      retry.textContent = "换目录重试";
+      retry.addEventListener("click", () => retryTaskRow(row).catch((e) => fail(e?.message || String(e))));
+      line.append(retry);
+    }
+    rows.append(line);
+  }
+  const stop = document.getElementById("task-stop");
+  stop.hidden = !projected.stoppable;
+}
+
+/** 单个失败行换目录重试：固定原批/原图/原失败尝试，只提交所选行。 */
+async function retryTaskRow(row) {
+  if (!state.task || row.kind !== "export") return;
+  const intent = ++state.taskRetryIntent;
+  const chosen = await invoke("plugin:dialog|open", {
+    options: { title: `为 ${row.name} 选择替代文件夹`, directory: true, multiple: false },
+  });
+  if (intent !== state.taskRetryIntent || !chosen) return;
+  // 复查该行仍有效后才派单。
+  if (!state.task?.projected?.rows.some((r) => r.batchId === row.batchId && r.photoId === row.photoId && r.retryable)) return;
+  const generation = ++state.taskGeneration;
+  await invoke("prod_export_retry", {
+    batchId: row.batchId,
+    photoId: row.photoId,
+    targetDir: chosen,
+    expectedAttempt: row.attempt,
+  });
+  // 接纳只触发权威读取；新尝试进行中恢复有界刷新。
+  refreshTaskAfterRetry(row.batchId, generation);
+}
+
+function refreshTaskAfterRetry(batchId, generation) {
+  clearTimeout(state.taskPoll);
+  const tick = async () => {
+    const batch = await invoke("prod_export_status", { batchId });
+    if (!acceptsResult(batch, { batchId, generation })) return;
+    showTask({ kind: "export", batch, generation });
+    if (!batch.done) state.taskPoll = setTimeout(tick, 300);
+  };
+  state.taskPoll = setTimeout(tick, 200);
 }
 
 function setGridOpen(on) {
@@ -3408,6 +3569,12 @@ function setGridOpen(on) {
   state.thumbGeneration += 1;
   renderWorkspace();
   requestThumbnails();
+  if (on) {
+    const initial = gridInitialFocus(gridEl, state.workspaceState.currentId, document);
+    openTopLayer(gridEl, initial);
+  } else if (state.topLayer === gridEl) {
+    closeTopLayer();
+  }
 }
 
 /** 原生两种组图入口：只把路径交给服务，清单、排序与验证全在 Rust 侧。 */
@@ -3448,30 +3615,40 @@ async function openWorkspacePaths(paths) {
   status(`已打开组图 ${info.workspace.entries.length} 张`);
 }
 
+/** UI03 D1/R11：真正执行一次组内激活；离页守门通过后由 mayLeave 的续接或直接调用。 */
+async function performGroupActivation(photoId) {
+  const info = await invoke("prod_workspace_activate", { photoId });
+  const sourcePath = info.sourceDir && info.fileName
+    ? `${info.sourceDir}/${info.fileName}`
+    : (info.sourceDir ? `${info.sourceDir}/${photoId}` : photoId);
+  state.sourcePath = sourcePath;
+  await adoptOpenInfo(info, sourcePath);
+  if (state.gridOpen) setGridOpen(false);
+  status("已切换照片");
+}
+
 /** 组内切图：失败保持当前图与勾选，坏项反馈落在对应卡片。 */
 async function activateGroupPhoto(photoId) {
   if (photoId === state.workspaceState.currentId) {
     setGridOpen(false);
     return;
   }
+  const targetId = photoId;
+  // UI03 R11：组内离页意图固定原组、发起时的激活与目标；续接只激活该组目标，
+  // 不走单图选择器。离开被拦时保留原卡片与触发控件（留在这里不导航）。
+  const resume = () => performGroupActivation(targetId);
   try {
-    if (!(await mayLeave("switch"))) {
+    if (!(await mayLeave("switch", resume))) {
       status("已留在当前照片：请先处理未保存的编辑");
       return;
     }
-    const info = await invoke("prod_workspace_activate", { photoId });
-    const sourcePath = info.sourceDir && info.fileName
-      ? `${info.sourceDir}/${info.fileName}`
-      : (info.sourceDir ? `${info.sourceDir}/${photoId}` : photoId);
-    state.sourcePath = sourcePath;
-    await adoptOpenInfo(info, sourcePath);
-    if (state.gridOpen) setGridOpen(false);
-    status("已切换照片");
+    await performGroupActivation(targetId);
   } catch (error) {
     const code = error?.message || String(error);
     // 只有打不开的目标才标坏；离页、代次或取消失败不算坏文件。
     if (code.startsWith("io.") || code.startsWith("service.fault.workspace")) {
-      state.workspaceState = markCurrent(state.workspaceState, photoId, true);
+      // UI03 D1：失败只标对应卡片，不改当前图、不动勾选；离页取消也不算坏图。
+      state.workspaceState = markFailed(state.workspaceState, photoId, true);
     }
     renderWorkspace();
     const message = `${code}：打不开所选照片，仍在使用原来的照片`;
@@ -3542,6 +3719,23 @@ document.getElementById("blank-open-group").addEventListener("click", () => pick
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
 
 exportController.bindButtons();
+
+// UI03 D4：固定任务入口非模态打开；后台刷新不抢焦点，关闭不清除批次。
+document.getElementById("task-open").addEventListener("click", () => {
+  document.getElementById("task-panel").hidden = false;
+  document.getElementById("task-open").focus();
+});
+document.getElementById("task-close").addEventListener("click", () => {
+  document.getElementById("task-panel").hidden = true;
+  document.getElementById("task-open").focus();
+});
+document.getElementById("task-stop").addEventListener("click", () => {
+  const task = state.task;
+  if (!task || task.kind === "sync") return;
+  invoke("prod_export_stop", { batchId: task.batchId })
+    .then(() => status(`已请求停止批次 #${task.batchId}`))
+    .catch((error) => fail(error?.message || String(error)));
+});
 
 // 外部自动化按「窗口内容区原点 + 视口内中心」换算屏幕点；只报矩形，不报像素。
 function geometrySnapshot() {
@@ -3641,43 +3835,39 @@ function openItemDialog({ title, note, items, keys, onConfirm }) {
     label.append(box, document.createTextNode(item.label));
     return label;
   }));
+  const syncPanel = document.getElementById("sync-targets");
+  if (syncPanel) syncPanel.hidden = true;
+  document.getElementById("c10-confirm").disabled = false;
   c10DialogEl.hidden = false;
+  // UI03 D3：确认窗初始焦点在始终可用的「取消」，加载完成不抢焦点。
+  openTopLayer(c10DialogEl, document.getElementById("c10-cancel"));
   clearError();
 }
 
 document.getElementById("c10-cancel").addEventListener("click", () => {
   c10DialogEl.hidden = true;
   state.c10Confirm = null;
+  if (state.topLayer === c10DialogEl) closeTopLayer();
 });
 document.getElementById("c10-confirm").addEventListener("click", () => {
   const confirm = state.c10Confirm;
   const keys = state.c10Selection?.keys() ?? [];
   c10DialogEl.hidden = true;
   state.c10Confirm = null;
+  if (state.topLayer === c10DialogEl) closeTopLayer();
   confirm?.(keys);
 });
 
-async function runSync(targetIds, keys) {
-  if (!keys.length) {
+async function runSync(req, targetCount) {
+  if (!req || !(req.keys ?? []).length) {
     status("未勾选调整项，未启动同步");
     return;
   }
-  const out = await invoke("prod_sync_begin", {
-    req: {
-      workspaceId: state.workspaceState.workspaceId,
-      sourcePhotoId: state.workspaceState.currentId,
-      activationId: state.activationId,
-      editContext: state.editContext,
-      baseRevision: state.revision,
-      sourceVariantId: state.variant?.variantId ?? null,
-      targetVariants: targetIds.map((photoId) => ({ photoId })),
-      targetIds,
-      keys,
-    },
-  });
+  const out = await invoke("prod_sync_begin", { req });
+  const targetIds = req.targetIds ?? [];
   state.syncJobId = out.id;
   syncStopBtn.hidden = false;
-  status(`同步已接纳 ${targetIds.length} 张 / ${keys.length} 项，正在运行…`);
+  status(`同步已接纳 ${targetIds.length} 张 / ${(req.keys ?? []).length} 项，正在运行…`);
   clearError();
   pollSync(out.id);
 }
@@ -3688,6 +3878,7 @@ function pollSync(id) {
     try {
       const batch = await invoke("prod_sync_status", { id });
       if (!batch) return;
+      showTask({ kind: "sync", batch, generation: state.taskGeneration });
       if (!batch.done) {
         state.syncPoll = setTimeout(tick, 250);
         return;
@@ -3708,19 +3899,110 @@ function pollSync(id) {
   state.syncPoll = setTimeout(tick, 250);
 }
 
+/** UI03 D2/T06：把预查结果渲染成可核对的逐目标方案行。 */
+function renderSyncTargets(panel, presented) {
+  panel.hidden = false;
+  panel.replaceChildren();
+  const source = captureSyncSource(readEditorContext());
+  const head = document.createElement("p");
+  head.className = "sync-source";
+  head.textContent = `来源：${state.workspaceState.entries.find((e) => e.photoId === source.sourcePhotoId)?.name ?? source.sourcePhotoId}（${source.noRecord ? "默认方案（未首存）" : source.variantId}）`;
+  panel.append(head);
+  for (const row of presented.rows) {
+    const line = document.createElement("div");
+    line.className = "sync-target-row";
+    line.dataset.photo = row.photoId;
+    const label = document.createElement("span");
+    label.textContent = `${row.name}：`;
+    line.append(label);
+    if (row.status === "unavailable" || !row.bindingSha256) {
+      const reason = document.createElement("em");
+      reason.className = "sync-unavailable";
+      reason.textContent = `不可用（${row.reason ?? "archive.unavailable"}）`;
+      line.append(reason);
+    } else if (!row.variants.length) {
+      const badge = document.createElement("span");
+      badge.textContent = "默认方案（无存档）";
+      line.append(badge);
+    } else {
+      const select = document.createElement("select");
+      select.dataset.syncVariant = row.photoId;
+      select.setAttribute("aria-label", `${row.name} 的目标方案`);
+      for (const v of row.variants) {
+        const option = document.createElement("option");
+        option.value = v.variantId;
+        option.textContent = `${v.name || "默认方案"} · 第 ${v.revision} 版${v.current ? "（当前）" : ""}`;
+        select.append(option);
+      }
+      select.value = row.chosen ?? row.variants[0].variantId;
+      select.addEventListener("change", () => {
+        if (!state.syncPrecheck || !state.syncContext) return;
+        const choices = collectSyncChoices(panel);
+        state.syncPresented = presentTargets(state.syncPrecheck, choices);
+        refreshSyncConfirm();
+      });
+      line.append(select);
+    }
+    panel.append(line);
+  }
+}
+
+function collectSyncChoices(panel) {
+  const choices = {};
+  for (const select of panel.querySelectorAll("[data-sync-variant]")) {
+    choices[select.dataset.syncVariant] = select.value;
+  }
+  return choices;
+}
+
+function refreshSyncConfirm() {
+  const ok = Boolean(state.syncPresented?.confirmable);
+  document.getElementById("c10-confirm").disabled = !ok;
+}
+
 syncOpenBtn.addEventListener("click", () => {
   try {
     const group = state.workspaceState;
     const targets = orderedTargets(group, group.currentId, selectedPhotoIds(group));
     if (!targets.length) throw new Error("请先勾选其它照片（同步不含当前照片）");
-    c10Candidates().then(({ items }) => {
+    const context = readEditorContext();
+    Promise.all([
+      c10Candidates(),
+      invoke("prod_sync_precheck", {
+        req: { workspaceId: group.workspaceId, targetIds: targets },
+      }),
+    ]).then(([{ items }, precheck]) => {
+      state.syncContext = context;
+      state.syncPrecheck = precheck;
+      state.syncPresented = presentTargets(precheck, null);
       openItemDialog({
         title: "按项同步到所选",
         note: `来源：当前照片；目标：${targets.length} 张已勾选照片。未勾选的项目保持各自原值。`,
         items,
         keys: [],
-        onConfirm: (keys) => runSync(targets, keys).catch((error) => fail(error?.message || String(error))),
+        onConfirm: (keys) => {
+          const panel = document.getElementById("sync-targets");
+          const choices = collectSyncChoices(panel);
+          const req = buildFormalSyncRequest(
+            {
+              workspaceId: group.workspaceId,
+              sourcePhotoId: group.currentId,
+              activationId: context.activationId,
+              editContext: context.editContext,
+              baseRevision: context.revision,
+              sourceVariantId: context.variant?.variantId ?? null,
+              targetIds: targets,
+            },
+            captureSyncSource(context),
+            state.syncPresented.rows,
+            choices,
+            keys,
+          );
+          runSync(req, targets.length).catch((error) => fail(error?.message || String(error)));
+        },
       });
+      renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented);
+      refreshSyncConfirm();
     }).catch((error) => fail(error?.message || String(error)));
   } catch (error) {
     fail(error?.message || String(error));

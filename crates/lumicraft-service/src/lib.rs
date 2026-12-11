@@ -102,8 +102,8 @@ use sync::ActiveSync;
 
 pub use archive::LutQuery;
 pub use archive::{
-    IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, StoredRecord, VariantEntry,
-    WorkspaceLock,
+    HeaderStatus, IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, StoredRecord,
+    VariantEntry, VariantHeaderSnapshot, WorkspaceLock,
 };
 use block_cache::BlockCacheStats;
 pub use block_cache::BlockCacheStats as TileCacheStats;
@@ -137,7 +137,9 @@ pub use preview::{
     ViewportSignature,
 };
 pub use sync::{
-    SyncBatch, SyncItem, SyncJob, SyncOutcome, SyncPrepareOutcome, SyncRequest, SyncTarget,
+    SyncBatch, SyncItem, SyncJob, SyncOutcome, SyncPrecheck, SyncPrecheckRequest, SyncPrecheckRow,
+    SyncPrepareOutcome, SyncRequest, SyncSourceConfirmation, SyncTarget, SyncTargetChoice,
+    SyncTargetExpectation,
 };
 pub use trial::{TrialAck, TrialState};
 pub use variant_flow::{VariantRequest, VariantSwitch};

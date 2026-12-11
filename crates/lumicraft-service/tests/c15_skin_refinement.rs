@@ -553,6 +553,7 @@ fn batch_freezes_skin_protection_a_after_switching_to_b_with_same_params() {
         base_revision: manifest.base_revision,
         variant_id: manifest.variant_id.clone(),
         base_revision_token: manifest.revision_token.clone(),
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Selected {
             selected_ids: ids.clone(),

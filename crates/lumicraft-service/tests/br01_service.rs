@@ -145,6 +145,7 @@ fn frozen_fit2048_png_is_the_accepted_snapshot_not_a_later_draft() {
         base_revision: service.revision().unwrap(),
         variant_id: None,
         base_revision_token: None,
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Current,
         format: OutputFormat::Png,

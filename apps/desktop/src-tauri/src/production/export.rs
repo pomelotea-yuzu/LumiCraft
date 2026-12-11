@@ -302,10 +302,11 @@ pub fn prod_export_retry(
     batch_id: u64,
     photo_id: String,
     target_dir: Option<PathBuf>,
+    expected_attempt: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     state
         .service
-        .export_retry_with_worker(batch_id, &photo_id, target_dir.as_ref())
+        .export_retry_with_worker(batch_id, &photo_id, target_dir.as_ref(), expected_attempt)
         .map_err(|e| state.fail(e))?;
     Ok(state
         .service

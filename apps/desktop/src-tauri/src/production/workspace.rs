@@ -20,6 +20,8 @@ pub(super) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
     }
     json!({
         "sourceId": state.service.open_info().map(|i| i.source_id).unwrap_or_default(),
+        // UI03 D2/R05：当前原片的完整内容摘要（不含路径），供同步/出片确认窗固定来源身份。
+        "sourceSha256": state.service.current_binding().map(|b| b.sha256).unwrap_or_default(),
         "identity": state.service.open_info().map(|i| i.identity).unwrap_or_default(),
         // 单图不显示照片栏，但导出面板仍需要组编号与当前图编号来冻结确认快照。
         "workspaceId": state.service.workspace_snapshot().map(|g| g.id).unwrap_or_default(),

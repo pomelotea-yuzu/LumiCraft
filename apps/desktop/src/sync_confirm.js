@@ -1,0 +1,81 @@
+// UI03 D2/T06 · 同步确认窗的纯逻辑：来源身份 + 逐目标方案选择 + 严格请求。
+// 不碰 DOM、不缓存像素；可被 node:test 直接复跑。
+
+/**
+ * 从权威上下文捕获来源身份（展示时固定，不含路径）。
+ * 方案头为空（尚未物化身份）时走显式 no_record 分支，绝不靠空值通配。
+ */
+export function captureSyncSource(context) {
+  const variant = context.variant ?? null;
+  const noRecord = !variant || !variant.variantId || !variant.revisionToken;
+  return {
+    sourcePhotoId: context.currentPhotoId ?? context.currentId,
+    bindingSha256: context.sourceSha256 ?? "",
+    activationId: Number(context.activationId ?? 0),
+    editContext: Number(context.editContext ?? 0),
+    noRecord,
+    variantId: variant?.variantId ?? null,
+    revision: context.revision ?? context.baseRevision ?? 0,
+    revisionToken: variant?.revisionToken ?? null,
+  };
+}
+
+/**
+ * 把一份预查行投影成展示行：状态、可选方案、默认选择。
+ * 不可用行保留原因；无档明确标默认基线；多方案默认当前指针方案。
+ */
+export function presentTargets(precheck, selectedChoice) {
+  const rows = (precheck?.rows ?? []).map((row) => {
+    const variants = row.variants ?? [];
+    const chosen = selectedChoice?.[row.photoId]
+      ?? variants.find((v) => v.current)?.variantId
+      ?? variants[0]?.variantId
+      ?? null;
+    return {
+      photoId: row.photoId,
+      name: row.name,
+      status: row.status,
+      bindingSha256: row.bindingSha256 ?? null,
+      reason: row.reason ?? null,
+      variants,
+      chosen,
+    };
+  });
+  const unavailable = rows.filter((row) => row.status === "unavailable" || !row.bindingSha256);
+  return { rows, unavailable, confirmable: rows.length > 0 && unavailable.length === 0 };
+}
+
+/**
+ * 构造正式同步请求：来源完整确认 + 逐目标二选一期望（确切头或显式无档）。
+ * 不可用／缺绑定时不返回请求（调用方禁用确认）。
+ */
+export function buildFormalSyncRequest(base, source, targetRows, choices, keys) {
+  if (!source?.bindingSha256 || !keys?.length || !targetRows?.length) return null;
+  const targetVariants = [];
+  for (const row of targetRows) {
+    if (row.status === "unavailable" || !row.bindingSha256) return null;
+    const chosenId = choices?.[row.photoId] ?? row.chosen;
+    const variant = (row.variants ?? []).find((v) => v.variantId === chosenId);
+    const expectation = variant
+      ? {
+          kind: "exact",
+          variantId: variant.variantId,
+          revision: Number(variant.revision),
+          revisionToken: variant.revisionToken,
+        }
+      : { kind: "noRecord" };
+    targetVariants.push({
+      photoId: row.photoId,
+      variantId: variant?.variantId ?? null,
+      expectedRevision: variant ? Number(variant.revision) : null,
+      expectation,
+      bindingSha256: row.bindingSha256,
+    });
+  }
+  return {
+    ...base,
+    sourceConfirmation: source,
+    targetVariants,
+    keys,
+  };
+}

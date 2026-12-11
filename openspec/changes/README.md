@@ -5,9 +5,10 @@
 ## 活动提案
 
 - [C17 · 本地美妆](2026-12-11-deliver-local-portrait-makeup/proposal.md)（提案双审放行，2026-12-11；待授权实施）：单人唇色与腮红，13 项任务、4 条必要判据。
-- [UI03 · V2 组图与交付交互收口](2026-12-11-refine-group-delivery-ui/proposal.md)（提案双审放行，2026-12-11；待授权实施）：沿用并更新旧 UI03 的范围，收口同组勾选与键盘、同步方案确认、导出选址及原批结果；13 项任务、4 条判据。不接管 C22 新功能或 C24 发布验收。
 
 ## 已归档与替代记录
+
+- [UI03 · V2 组图与交付交互收口](archive/2026-12-11-refine-group-delivery-ui/proposal.md)（已归档，2026-12-11）：同组勾选与键盘、同步方案确认、导出选址及原批结果收口。T01–T12 完成，UI03-01～04 由 960×640 Release 真 GUI 串测 16/16 与定向自动化通过，全门禁绿；[实施摘要](archive/2026-12-11-refine-group-delivery-ui/implementation/01-judgement-summary.md)与[证据](../../artifacts/ui03-verification/README.md)。增量规范并入 [folder-workspace](../../specs/folder-workspace/spec.md)、[sync-and-presets](../../specs/sync-and-presets/spec.md) 与 [export-workflow](../../specs/export-workflow/spec.md)。不接管 C22 新功能或 C23／C24 验收。
 
 - [C16 · 人像几何与液化](archive/2026-12-10-deliver-portrait-geometry-and-liquify/proposal.md)（已归档，2026-12-11）：Q-018 修复并 r11 同包真机复验（鼻宽 +60 眼中心 0.0/0.0px、鼻侧目标点仍 12.06px 变化）；五官/腰身逐项正负归零、背景线 0.0px、独立手推、冷开续修、同修订原尺寸 PNG maxdiff=0、C16-05 读/求值计数与框外半透明见证齐备。T01–T16 完成、全门禁绿（152 node tests）。C16-02 工具投影 GUI 量化差 0.591px 与真机细转第二笔交叉手势按交付方决定以分层证据判定达标，如实保留边界见[交接](archive/2026-12-10-deliver-portrait-geometry-and-liquify/HANDOFF.md)。增量并入 [portrait-geometry-and-liquify](../../specs/portrait-geometry-and-liquify/spec.md)（新建）与另三份主 spec；不代签 C23／C24。
 

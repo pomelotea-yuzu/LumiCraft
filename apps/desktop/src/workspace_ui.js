@@ -72,6 +72,51 @@ export function markCurrent(state, photoId, failed = false) {
   };
 }
 
+/** UI03 D1：单独标一个打不开项，不动当前图、不动勾选。 */
+export function markFailed(state, photoId, failed = true) {
+  if (!entryAt(state, photoId)) return state;
+  return {
+    ...state,
+    entries: state.entries.map((entry) =>
+      entry.photoId === photoId ? { ...entry, failed } : entry,
+    ),
+  };
+}
+
+/**
+ * UI03 D1/T02：接纳同组激活回执。先比 workspaceId：同组只采用回执中的当前图与
+ * 权威清单，旧勾选与新清单求交、按新清单顺序排列；成功换组或回单图才清空。
+ * 切方案／另存方案走同一条"同组"路径，不清勾选。
+ */
+export function adoptActivation(state, info) {
+  const incoming = info?.workspace ?? null;
+  const incomingId = incoming?.workspaceId ?? info?.workspaceId ?? null;
+  if (!state?.workspaceId || incomingId !== state.workspaceId) {
+    // 换组或回到单图：整体替换，勾选清零。
+    return createWorkspaceState(incoming ?? { workspaceId: incomingId });
+  }
+  const entries = (incoming?.entries ?? state.entries).map((entry) => ({
+    photoId: entry.photoId,
+    name: entry.name,
+    failed: Boolean(entry.failed),
+  }));
+  const order = new Map(entries.map((entry, index) => [entry.photoId, index]));
+  const selected = (state.selected ?? [])
+    .filter((id) => order.has(id))
+    .sort((a, b) => order.get(a) - order.get(b));
+  return {
+    ...state,
+    entries,
+    currentId: incoming?.currentPhotoId ?? info?.currentPhotoId ?? state.currentId,
+    selected,
+  };
+}
+
+/** UI03 D1：两处视图共用的有序勾选计数文案。 */
+export function selectedCountLabel(state) {
+  return `已勾选 ${selectedPhotoIds(state).length} 张`;
+}
+
 export function setView(state, view) {
   return view === state.view ? state : { ...state, view };
 }

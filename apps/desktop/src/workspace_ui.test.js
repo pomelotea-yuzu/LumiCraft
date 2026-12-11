@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  adoptActivation,
   clearSelection,
   createWorkspaceState,
   isGroup,
   markCurrent,
+  markFailed,
+  selectedCountLabel,
   selectedPhotoIds,
   stepPhotoId,
   toggleSelection,
@@ -39,6 +42,41 @@ test("C09-02 有序选中接口按显示顺序，切图保留、换组重置", (
   assert.deepEqual(selectedPhotoIds(clearSelection(markCurrent(selected, "p4"))), []);
   const swapped = createWorkspaceState({ ...fixture(), workspaceId: "w2" });
   assert.deepEqual(selectedPhotoIds(swapped), []);
+});
+
+test("UI03-01 同组激活保留相交勾选，换组清空", () => {
+  const state = toggleSelection(createWorkspaceState(fixture()), "p2");
+  const picked = toggleSelection(state, "p4");
+  // 同组切图只换当前图与权威清单，勾选按清单顺序保留。
+  const same = adoptActivation(picked, {
+    workspaceId: "w1",
+    currentPhotoId: "p4",
+    workspace: { workspaceId: "w1", currentPhotoId: "p4", entries: fixture().entries },
+  });
+  assert.equal(same.currentId, "p4");
+  assert.deepEqual(selectedPhotoIds(same), ["p2", "p4"]);
+  // 同一组里换方案／另存也保留勾选。
+  assert.deepEqual(selectedPhotoIds(adoptActivation(same, {
+    workspaceId: "w1",
+    currentPhotoId: "p2",
+    workspace: { workspaceId: "w1", currentPhotoId: "p2", entries: fixture().entries },
+  })), ["p2", "p4"]);
+  // 新组清空。
+  assert.deepEqual(selectedPhotoIds(adoptActivation(same, {
+    workspaceId: "w2",
+    currentPhotoId: "p1",
+    workspace: { workspaceId: "w2", currentPhotoId: "p1", entries: fixture().entries },
+  })), []);
+});
+
+test("UI03-01 失败只标对应卡片，不改当前图与勾选", () => {
+  const state = toggleSelection(createWorkspaceState(fixture()), "p2");
+  const failed = markFailed(state, "p2", true);
+  assert.equal(failed.currentId, state.currentId);
+  assert.deepEqual(selectedPhotoIds(failed), ["p2"]);
+  assert.equal(failed.entries.find((e) => e.photoId === "p2").failed, true);
+  assert.equal(failed.entries.find((e) => e.photoId === "p1").failed, false);
+  assert.equal(selectedCountLabel(failed), "已勾选 1 张");
 });
 
 test("C09-04 上一张/下一张跳过坏项且首尾不循环", () => {

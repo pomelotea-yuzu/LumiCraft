@@ -6,8 +6,10 @@ import {
   buildManifestExportRequest,
   buildManifestRequest,
   canSubmitExport,
+  confirmButtonLabel,
   exportContextStale,
   manifestStale,
+  manifestSummary,
   openExportContext,
   scopeIds,
   summarizeBatch,
@@ -21,10 +23,15 @@ export function createExportController({
   status,
   clearError,
   fail,
+  onDialogOpen,
+  onDialogClose,
+  onBatchRefresh,
 }) {
   const el = {
     dialog: doc.getElementById("export-dialog"),
     note: doc.getElementById("export-note"),
+    location: doc.getElementById("export-location"),
+    pickDir: doc.getElementById("export-pick-dir"),
     task: doc.getElementById("export-task"),
     taskText: doc.getElementById("export-task-text"),
     start: doc.getElementById("export-start"),
@@ -39,6 +46,7 @@ export function createExportController({
   let preparingIntent = 0;
   let pickIntent = 0;
   let currentBatch = null;
+  let submitting = false;
   let buttonsBound = false;
   let eventsBound = false;
 
@@ -89,10 +97,33 @@ export function createExportController({
 
   function updateNote() {
     if (!pendingExport) return;
-    const ids = manifest
-      ? manifest.rows.map((row) => row.photoId)
-      : scopeIds(pendingExport, pendingExport.scope);
-    el.note.textContent = `将导出${formatScope(pendingExport.scope)} ${ids.length} 张的已确认编辑（不含未确认草稿）`;
+    if (manifest) {
+      const summary = manifestSummary(manifest);
+      const parts = [`范围 ${summary.range} 张`, `当前可处理 ${summary.processable} 张`];
+      if (summary.mixed) parts.push(`不可用 ${summary.unavailable} 张`);
+      el.note.textContent = `将导出${formatScope(pendingExport.scope)}：${parts.join("／")}（已确认编辑，不含草稿）`;
+      if (summary.reasons.length) el.note.textContent += `\n${summary.reasons.join("；")}`;
+      el.start.textContent = confirmButtonLabel(summary);
+    } else {
+      const ids = scopeIds(pendingExport, pendingExport.scope);
+      el.note.textContent = `将导出${formatScope(pendingExport.scope)} ${ids.length} 张的已确认编辑（不含未确认草稿）`;
+      el.start.textContent = "导出";
+    }
+    refreshStart();
+  }
+
+  /** UI03 D3：清单就绪且已选目录才允许最终提交；防重复提交。 */
+  function refreshStart() {
+    if (!pendingExport || submitting) {
+      el.start.disabled = true;
+      return;
+    }
+    const summary = manifest ? manifestSummary(manifest) : null;
+    const processable = summary ? summary.processable : scopeIds(pendingExport, pendingExport.scope).length;
+    el.start.disabled = processable === 0
+      || !pendingExport.chosenDir
+      || preparingIntent !== 0
+      || (pendingExport.scope !== "current" && !manifest);
   }
 
   function retireIntent() {
@@ -108,7 +139,7 @@ export function createExportController({
 
   async function prepareManifest(intent, captured, scope) {
     preparingIntent = intent;
-    el.start.disabled = true;
+    refreshStart();
     try {
       const req = buildManifestRequest(captured, scope, intent);
       const value = await invoke("prod_export_manifest", { req });
@@ -125,7 +156,7 @@ export function createExportController({
     } finally {
       if (intent === exportIntent) {
         preparingIntent = 0;
-        el.start.disabled = manifest == null && pendingExport?.scope !== "current";
+        refreshStart();
       }
     }
   }
@@ -146,9 +177,16 @@ export function createExportController({
         format: radioValue("export-format", "png"),
         scope,
         intent,
+        // UI03 D3：新开面板不继承上次目录；关面板作废意图。
+        chosenDir: null,
       };
       manifest = null;
       preparingIntent = 0;
+      submitting = false;
+      if (el.location) {
+        el.location.hidden = true;
+        el.location.textContent = "";
+      }
       renderManifest(null);
       const group = Boolean(captured.workspaceId);
       for (const item of ["current", "selected", "all"]) {
@@ -162,9 +200,10 @@ export function createExportController({
       if (selectedCountEl) selectedCountEl.textContent = `所选 ${count} 张`;
       const allCountEl = doc.getElementById("export-scope-all-count");
       if (allCountEl) allCountEl.textContent = `整组 ${captured.entries.length} 张`;
-      el.start.disabled = scope !== "current";
       updateNote();
+      refreshStart();
       el.dialog.hidden = false;
+      onDialogOpen?.(el.dialog);
       clearError();
       // C32-03：没有旧批时也必须能查看和发起核对；打开面板即只读列一次未闭环项。
       void refreshReconcile().catch(() => {});
@@ -178,6 +217,7 @@ export function createExportController({
     const batch = await invoke("prod_export_status", batchId == null ? {} : { batchId });
     currentBatch = batch || null;
     renderBatchResult(currentBatch);
+    onBatchRefresh?.(currentBatch);
     // C32：与批次结果并列的发布核对，旧批不存在也能显示。失败不遮断批次渲染。
     void refreshReconcile().catch(() => {});
     return currentBatch;
@@ -234,23 +274,14 @@ export function createExportController({
     return result;
   }
 
-  async function submitExport() {
+  /**
+   * UI03 D3/T07：第一步只选目录并回填面板，绝不启动批次。取消保留先前目录，
+   * 关面板／上下文过期作废；原生对话框返回后焦点回选址控件。
+   */
+  async function pickDirectory() {
     const captured = pendingExport;
     if (!captured) return;
-    const scope = captured.scope;
     const intent = captured.intent;
-    if (preparingIntent !== 0 || (scope !== "current" && !manifest)) {
-      status("清单尚未就绪：未启动任务");
-      return;
-    }
-    // 首次 await 之前固定全部选项与清单；回包只补目录。
-    const base = scope === "current"
-      ? buildExportRequest(captured, "current", captured.format, radioValue("export-size", "original"), "")
-      : buildManifestExportRequest(manifest, captured.format, radioValue("export-size", "original"), "");
-    if (!base) {
-      fail("service.fault.export.empty");
-      return;
-    }
     const pick = ++pickIntent;
     let chosen;
     try {
@@ -259,42 +290,77 @@ export function createExportController({
           title: "选择导出文件夹",
           directory: true,
           multiple: false,
-          defaultPath: captured.sourceDir || undefined,
+          defaultPath: captured.chosenDir || captured.sourceDir || undefined,
         },
       });
     } catch (error) {
       if (pick === pickIntent) fail(error?.message || String(error));
       return;
     }
-    // 过期回执不能清掉新面板、取消新意图、报当前错误或启动批次。
     if (
       pick !== pickIntent ||
       intent !== exportIntent ||
       pendingExport !== captured ||
       exportContextStale(captured, readExportContext())
     ) return;
-    if (!chosen || !canSubmitExport(captured, readExportContext(), chosen)) {
-      if (scope !== "current") {
-        void invoke("prod_export_manifest_cancel", { intent }).catch(() => {});
-      }
-      status("已取消导出或会话已变：未启动任务");
+    if (!chosen) {
+      // 取消选址保留先前已选目录与面板；焦点回选址控件。
+      el.pickDir?.focus?.();
+      status("已取消选择文件夹：保留先前位置");
       return;
     }
+    captured.chosenDir = chosen;
+    if (el.location) {
+      el.location.hidden = false;
+      el.location.textContent = `位置：${chosen}`;
+    }
+    refreshStart();
+    el.pickDir?.focus?.();
+    clearError();
+  }
+
+  /** UI03 D3/T07：第二步明确提交已展示的清单与目录；只调用一次正式入口。 */
+  async function submitExport() {
+    const captured = pendingExport;
+    if (!captured || submitting) return;
+    const scope = captured.scope;
+    if (!captured.chosenDir || preparingIntent !== 0 || (scope !== "current" && !manifest)) {
+      status("请先选择文件夹并等待清单就绪");
+      return;
+    }
+    if (!canSubmitExport(captured, readExportContext(), captured.chosenDir)) {
+      status("会话已变：请重新打开导出面板");
+      return;
+    }
+    submitting = true;
+    refreshStart();
     try {
-      const req = { ...base, targetDir: chosen };
-      const batch = await invoke("prod_export_begin", { req });
+      // 发令前固定不可变摘要；响应按发令意图与批次 ID 归属。
+      const base = scope === "current"
+        ? buildExportRequest(captured, "current", captured.format, radioValue("export-size", "original"), captured.chosenDir)
+        : buildManifestExportRequest(manifest, captured.format, radioValue("export-size", "original"), captured.chosenDir);
+      if (!base) {
+        fail("service.fault.export.empty");
+        return;
+      }
+      const batch = await invoke("prod_export_begin", { req: base });
       currentBatch = batch;
       renderBatchResult(batch);
+      onBatchRefresh?.(batch);
       exportTaskState(`正在导出批次 #${batch.batchId}…`);
-      status(`导出${formatScope(scope)} ${batch.items.length} 张 → ${chosen}`);
+      status(`导出${formatScope(scope)} ${batch.items.length} 张 → ${captured.chosenDir}`);
       clearError();
       el.dialog.hidden = true;
+      onDialogClose?.();
       pendingExport = null;
       manifest = null;
       renderManifest(null);
       pickIntent += 1;
     } catch (error) {
       fail(error?.message || String(error));
+    } finally {
+      submitting = false;
+      refreshStart();
     }
   }
 
@@ -327,6 +393,15 @@ export function createExportController({
     await refreshBatch(currentBatch.batchId);
   }
 
+  /** UI03 D3：取消当前草案并关面板；迟到的选址／清单回执不得复活。 */
+  function closeDialog() {
+    retireIntent();
+    el.dialog.hidden = true;
+    onDialogClose?.();
+    status("已取消导出：未写任何文件");
+    doc.getElementById("export-open")?.focus?.();
+  }
+
   /** 换图只清活动提示，批次与取消入口不动。 */
   function clearTaskState() {
     exportTaskState("");
@@ -336,13 +411,19 @@ export function createExportController({
     if (buttonsBound) return;
     buttonsBound = true;
     doc.getElementById("export-open").addEventListener("click", openExportDialog);
-    doc.getElementById("export-cancel").addEventListener("click", () => {
-      retireIntent();
-      el.dialog.hidden = true;
-      status("已取消导出：未写任何文件");
-    });
+    doc.getElementById("export-cancel").addEventListener("click", () => closeDialog());
     bindRadio("export-scope", () => {
-      if (pendingExport) openExportDialog();
+      // UI03 D3：改范围才重取清单，但同一面板保留已选目录。
+      const keepDir = pendingExport?.chosenDir ?? null;
+      openExportDialog();
+      if (keepDir && pendingExport) {
+        pendingExport.chosenDir = keepDir;
+        if (el.location) {
+          el.location.hidden = false;
+          el.location.textContent = `位置：${keepDir}`;
+        }
+        refreshStart();
+      }
     });
     bindRadio("export-format", () => {
       if (pendingExport) {
@@ -352,6 +433,9 @@ export function createExportController({
     });
     bindRadio("export-size", () => {
       if (pendingExport) updateNote();
+    });
+    el.pickDir?.addEventListener("click", () => {
+      pickDirectory().catch((error) => fail(error?.message || String(error)));
     });
     el.start.addEventListener("click", () => {
       submitExport().catch((error) => fail(error?.message || String(error)));
@@ -405,6 +489,8 @@ export function createExportController({
     bindButtons,
     bindEvents,
     clearTaskState,
+    closeDialog,
+    pickDirectory,
     openExportDialog,
     submitExport,
     refreshBatch,

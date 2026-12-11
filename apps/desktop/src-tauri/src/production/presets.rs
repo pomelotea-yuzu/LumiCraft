@@ -270,6 +270,20 @@ fn sync_batch_json(batch: &lumicraft_service::SyncBatch) -> serde_json::Value {
     })
 }
 
+/// UI03 T04：同步确认窗的只读预查；只列方案头与指针，不改变任何状态。
+#[tauri::command]
+pub fn prod_sync_precheck(
+    state: State<'_, ProdState>,
+    req: SyncPrecheckRequest,
+) -> Result<serde_json::Value, String> {
+    let precheck = state
+        .service
+        .sync_precheck(&req)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(precheck)
+        .map_err(|_| state.fail(ServiceError::Fault("sync.precheck.wire")))
+}
+
 /// C10：确认后接纳一次按项同步，并在后台工作位串行运行。
 #[tauri::command]
 pub fn prod_sync_begin(

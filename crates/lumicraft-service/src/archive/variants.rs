@@ -32,6 +32,25 @@ pub const DEFAULT_VARIANT_NAME: &str = "默认方案";
 /// 旧库尚未物化方案时的过渡 ID；只在迁移/测试夹具的旧行里出现。
 const LEGACY_VARIANT_ID: &str = "";
 
+/// UI03 T04：同一只读快照下的方案头预查结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderStatus {
+    /// 指针与表头一致，可作为展示候选；正文与实际兼容性仍由正式准备验证。
+    Ready,
+    /// 同路径两表均无记录：正常无档基线。
+    NoRecord,
+    /// 行读取错误／空或歧义指针／已知失配：不可用，保留原因。
+    Unavailable,
+}
+
+/// UI03 T04：一原片的方案头快照；不含正文、不激活目标、不写库。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantHeaderSnapshot {
+    pub status: HeaderStatus,
+    pub variants: Vec<VariantEntry>,
+    pub reason: Option<&'static str>,
+}
+
 /// 方案目录的一条。名称只作展示与选取，ID 才是权威身份。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -793,6 +812,94 @@ impl Archive {
         }
     }
 
+    /// UI03 T04：同步只读预查——同一只读事务里取当前指针与该原片下全部方案表头，
+    /// 不读正文、不写库。坏行、空/歧义指针、已知失配保留为不可用原因，不静默剔除。
+    pub fn variant_headers_snapshot(
+        &self,
+        binding: &SourceBinding,
+    ) -> Result<VariantHeaderSnapshot, ArchiveError> {
+        let conn = self.connection()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|_| ArchiveError::Write("header_snapshot_begin"))?;
+        let pointer: Option<(String, String)> = tx
+            .query_row(
+                "SELECT source_sha256, current_variant_id FROM photo_source
+                  WHERE source_path = ?1",
+                params![binding.path_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("header_snapshot_pointer"))?;
+        let mut statement = tx
+            .prepare(
+                "SELECT variant_id, variant_name, revision, revision_token FROM photo_edit
+                  WHERE source_path = ?1 AND source_sha256 = ?2 ORDER BY photo_id ASC",
+            )
+            .map_err(|_| ArchiveError::Write("header_snapshot_prepare"))?;
+        let collected = statement
+            .query_map(params![binding.path_bytes(), binding.sha256], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|_| ArchiveError::Write("header_snapshot_row"))?;
+        drop(statement);
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("header_snapshot_end"))?;
+        let mut variants = Vec::with_capacity(collected.len());
+        let mut unavailable = None;
+        for (id, name, revision, token) in collected {
+            if token.is_empty() || revision < 0 {
+                unavailable = Some("archive.token_missing");
+                continue;
+            }
+            variants.push(VariantEntry {
+                current: pointer
+                    .as_ref()
+                    .is_some_and(|(sha, current)| *sha == binding.sha256 && current == &id),
+                variant_id: id,
+                name,
+                revision: u64::try_from(revision).unwrap_or(u64::MAX),
+                revision_token: token,
+            });
+        }
+        let status = match pointer {
+            None => {
+                if variants.is_empty() {
+                    HeaderStatus::NoRecord
+                } else {
+                    unavailable = Some("archive.pointer_missing");
+                    HeaderStatus::Unavailable
+                }
+            }
+            Some((sha, _)) if sha != binding.sha256 => {
+                unavailable = Some("source.changed");
+                HeaderStatus::Unavailable
+            }
+            Some((_, current)) if current.is_empty() && !variants.is_empty() => {
+                unavailable = Some("archive.variant_missing");
+                HeaderStatus::Unavailable
+            }
+            Some(_) => {
+                if unavailable.is_some() {
+                    HeaderStatus::Unavailable
+                } else {
+                    HeaderStatus::Ready
+                }
+            }
+        };
+        Ok(VariantHeaderSnapshot {
+            status,
+            variants,
+            reason: unavailable,
+        })
+    }
+
     /// 指定方案的当前修订标识；无档返回 `None`。
     pub fn variant_revision_token(
         &self,
@@ -803,6 +910,236 @@ impl Archive {
         let row = read_row(&conn, binding, variant_id)?;
         Ok(row.map(|row| row.revision_token))
     }
+
+    /// UI03 R02：按确切方案头写一行——修订数字与不可复用标识必须同时匹配，
+    /// 更新后取回同一方案行，不借实时指针或别的方案补值。
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_exact_variant_checked(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        old_revision: u64,
+        old_token: &str,
+        revision: u64,
+        document: &EditDocument,
+        versions: &ImageVersions,
+    ) -> Result<VariantSave, ArchiveError> {
+        if self.is_sealed() {
+            return Err(ArchiveError::Sealed);
+        }
+        if revision == 0
+            || old_revision == 0
+            || variant_id.is_empty()
+            || !versions.accepts_document_schema(document.schema)
+        {
+            return Err(ArchiveError::Write("sync_document_version"));
+        }
+        let mut guard = self.connection()?;
+        let conn: &mut Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("sync_begin"))?;
+        match save_exact_variant_checked_in(
+            &tx,
+            binding,
+            variant_id,
+            old_revision,
+            old_token,
+            revision,
+            document,
+            versions,
+        ) {
+            Ok(saved) => {
+                commit_barrier(tx, self)?;
+                Ok(saved)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// UI03 R03：已确认无档时的原子首存——同事务排除后来建档／歧义，插入首个默认方案
+    /// 并建立唯一初始指针。已有目标指针不变；恰好无变化由调用方在准备阶段短路。
+    pub fn save_variant_no_record(
+        &self,
+        binding: &SourceBinding,
+        revision: u64,
+        document: &EditDocument,
+        versions: &ImageVersions,
+    ) -> Result<VariantSave, ArchiveError> {
+        if self.is_sealed() {
+            return Err(ArchiveError::Sealed);
+        }
+        if revision == 0 || !versions.accepts_document_schema(document.schema) {
+            return Err(ArchiveError::Write("sync_document_version"));
+        }
+        let mut guard = self.connection()?;
+        let conn: &mut Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("sync_begin"))?;
+        match save_variant_no_record_in(&tx, binding, revision, document, versions) {
+            Ok(saved) => {
+                commit_barrier(tx, self)?;
+                Ok(saved)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// UI03 R02 的事务体：确切方案头 + 修订 + token 一起作为条件，取回同一行。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_exact_variant_checked_in(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &SourceBinding,
+    variant_id: &str,
+    old_revision: u64,
+    old_token: &str,
+    revision: u64,
+    document: &EditDocument,
+    versions: &ImageVersions,
+) -> Result<VariantSave, ArchiveError> {
+    let json = document
+        .to_json()
+        .map_err(|_| ArchiveError::Write("sync_encode_document"))?;
+    let versions_text =
+        serde_json::to_string(versions).map_err(|_| ArchiveError::Write("sync_encode_versions"))?;
+    let revision_i64 = i64::try_from(revision).map_err(|_| ArchiveError::Write("sync_revision"))?;
+    let old_i64 =
+        i64::try_from(old_revision).map_err(|_| ArchiveError::Write("sync_old_revision"))?;
+    let token = new_id("r");
+    let changed = tx
+        .execute(
+            "UPDATE photo_edit
+                SET revision = ?2, revision_token = ?3, document = ?4,
+                    document_schema = ?5, image_versions = ?6, updated_at = ?7
+              WHERE source_path = ?1 AND source_sha256 = ?8
+                AND variant_id = ?9 AND revision = ?10 AND revision_token = ?11",
+            params![
+                binding.path_bytes(),
+                revision_i64,
+                token,
+                json,
+                document.schema,
+                versions_text,
+                now_seconds(),
+                binding.sha256,
+                variant_id,
+                old_i64,
+                old_token,
+            ],
+        )
+        .map_err(|_| ArchiveError::Write("sync_update_checked"))?;
+    if changed != 1 {
+        return Err(ArchiveError::Rejected);
+    }
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM photo_edit
+              WHERE source_path = ?1 AND source_sha256 = ?2
+                AND variant_id = ?3 AND revision = ?4 AND revision_token = ?5",
+            params![
+                binding.path_bytes(),
+                binding.sha256,
+                variant_id,
+                revision_i64,
+                token,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|_| ArchiveError::Write("sync_updated_row_checked"))?;
+    if count != 1 {
+        return Err(ArchiveError::Rejected);
+    }
+    let photo_id: i64 = tx
+        .query_row(
+            "SELECT photo_id FROM photo_edit
+              WHERE source_path = ?1 AND source_sha256 = ?2
+                AND variant_id = ?3 AND revision = ?4 AND revision_token = ?5",
+            params![
+                binding.path_bytes(),
+                binding.sha256,
+                variant_id,
+                revision_i64,
+                token,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|_| ArchiveError::Write("sync_updated_id_checked"))?;
+    Ok(VariantSave {
+        photo_id,
+        revision,
+        revision_token: token,
+    })
+}
+
+/// UI03 R03 的事务体：两表均无记录才首存默认方案并设唯一初始指针。
+pub(crate) fn save_variant_no_record_in(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &SourceBinding,
+    revision: u64,
+    document: &EditDocument,
+    versions: &ImageVersions,
+) -> Result<VariantSave, ArchiveError> {
+    let others: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM photo_edit WHERE source_path = ?1
+                 UNION SELECT 1 FROM photo_source WHERE source_path = ?1
+             )",
+            params![binding.path_bytes()],
+            |row| row.get(0),
+        )
+        .map_err(|_| ArchiveError::Write("sync_norecord_probe"))?;
+    if others != 0 {
+        return Err(ArchiveError::Rejected);
+    }
+    let json = document
+        .to_json()
+        .map_err(|_| ArchiveError::Write("sync_encode_document"))?;
+    let versions_text =
+        serde_json::to_string(versions).map_err(|_| ArchiveError::Write("sync_encode_versions"))?;
+    let revision_i64 = i64::try_from(revision).map_err(|_| ArchiveError::Write("sync_revision"))?;
+    let token = new_id("r");
+    let variant_id = new_id("v");
+    ensure_source(tx, binding)?;
+    tx.execute(
+        "INSERT INTO photo_edit (
+                 source_id, source_path, source_sha256, variant_id, variant_name,
+                 revision, revision_token, document_schema, image_versions, document, updated_at
+             ) SELECT source_id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                 FROM photo_source
+              WHERE source_path = ?2 AND source_sha256 = ?3",
+        params![
+            0_i64,
+            binding.path_bytes(),
+            binding.sha256,
+            variant_id,
+            DEFAULT_VARIANT_NAME,
+            revision_i64,
+            token,
+            document.schema,
+            versions_text,
+            json,
+            now_seconds(),
+        ],
+    )
+    .map_err(|_| ArchiveError::Write("sync_norecord_insert"))?;
+    let pointer_changed = tx
+        .execute(
+            "UPDATE photo_source SET current_variant_id = ?1
+              WHERE source_path = ?2 AND source_sha256 = ?3 AND current_variant_id = ''",
+            params![variant_id, binding.path_bytes(), binding.sha256],
+        )
+        .map_err(|_| ArchiveError::Write("sync_norecord_pointer"))?;
+    if pointer_changed != 1 {
+        return Err(ArchiveError::Rejected);
+    }
+    Ok(VariantSave {
+        photo_id: tx.last_insert_rowid(),
+        revision,
+        revision_token: token,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

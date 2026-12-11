@@ -66,6 +66,7 @@ fn export_current(service: &EditorService, out: &Path) {
         base_revision: service.revision().unwrap(),
         variant_id: None,
         base_revision_token: None,
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Current,
         format: OutputFormat::Png,

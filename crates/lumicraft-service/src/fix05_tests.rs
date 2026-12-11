@@ -171,6 +171,7 @@ impl Fixture {
             base_revision: self.service.revision().unwrap_or(0),
             variant_id,
             base_revision_token: token,
+            current_confirmation: None,
             target_variants: ids
                 .iter()
                 .map(|photo_id| ExportVariantChoice {

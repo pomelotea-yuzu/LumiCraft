@@ -9,8 +9,8 @@ use lumicraft_core::{
 use lumicraft_service::{
     ArchiveNote, CancelOutcome, CommitOutcome, EditPatch, EditorService, ExportSpec, ExportStart,
     FrameMeta, GestureToken, LeaveStatus, Observation, OutputFormat, PreviewDecision, PreviewEvent,
-    SaveRetryProjection, SaveState, ServiceError, SyncOutcome, SyncRequest, TraceContext,
-    ViewportSignature,
+    SaveRetryProjection, SaveState, ServiceError, SyncOutcome, SyncPrecheckRequest, SyncRequest,
+    TraceContext, ViewportSignature,
 };
 use serde::Deserialize;
 use serde_json::json;

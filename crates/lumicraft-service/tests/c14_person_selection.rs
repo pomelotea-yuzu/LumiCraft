@@ -516,6 +516,7 @@ fn presets_and_sync_never_carry_person_region() {
             target_ids: vec![target.clone()],
             keys: keys.clone(),
             source_variant_id: service.variant_info().map(|variant| variant.variant_id),
+            source_confirmation: None,
             target_variants: Vec::new(),
             lut: LutPatchSelection::Unselected,
         })
@@ -691,6 +692,7 @@ fn compatible_single_and_batch_freeze_person_and_lut_together() {
         base_revision: manifest.base_revision,
         variant_id: manifest.variant_id.clone(),
         base_revision_token: manifest.revision_token.clone(),
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Selected {
             selected_ids: ids.clone(),
@@ -784,6 +786,7 @@ fn batch_rejects_item_with_missing_person_object_but_keeps_valid_item() {
         base_revision: manifest.base_revision,
         variant_id: manifest.variant_id.clone(),
         base_revision_token: manifest.revision_token.clone(),
+        current_confirmation: None,
         target_variants: Vec::new(),
         scope: ExportScope::Selected {
             selected_ids: ids.clone(),
