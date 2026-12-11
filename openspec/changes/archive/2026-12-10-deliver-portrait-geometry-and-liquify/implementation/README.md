@@ -66,5 +66,5 @@
 
 - **判据**：C16-01 五官/腰身、C16-02 手推、C16-03 重开冻结、C16-04 分析恢复、C16-05 取样失效预算均达标；判据表逐项列证据。Q-018 已修复关闭。T01–T16 全部勾选，详见 `tasks.md`。
 - **构建**：内部 Release r11（`artifacts/c16-verification/release-r11/`），SHA-256 `f993f19277f34b0dab3b150fc88e051181270c7684082d635930ab3f3daff69d`，源同 commit `d500f13`；双击 `.app` 启动，不作 C24 正式安装包。全部门禁 `check/c16-archive-gate.log` = `all gates: ok`。
-- **交付方口径决定**：C16-02 工具投影 GUI 量化差 `guiErrorPx=0.591`（含 floor+0.5 量化 ±0.5px×2）与真机细转后第二笔交叉手势未单独跑，按交付方决定以「服务层连续域独立锚点判据 ≤0.5px + r11 基础手推真机 + 坐标/非整比 Fit 分层证据」判定达标，不自行放宽、不宣称真机逐点算法误差已 ≤0.5px。
+- **交付方口径决定**：C16-02 工具投影 GUI 量化差 `guiErrorPx=0.591`（含 floor+0.5 量化 ±0.5px×2）与真机细转后第二笔交叉手势未单独跑，按交付方决定以「服务层连续域独立锚点判据 ≤0.5px + r11 基础手推真机 + 坐标/非整比 Fit 分层证据」判定达标，不自行放宽、不宣称真机逐点算法误差已 ≤0.5px。**两项已入账** [Q-019／Q-020](../../../../../docs/engineering/quality-backlog.md)（均 `待确认`，去向后续已有验证工作/C24-04，不改判已归档的 C16）。
 - **归档动作**：增量 spec 并入 `openspec/specs/`（新建 portrait-geometry-and-liquify + 并入另三份），change 移入 `openspec/changes/archive/`，索引更新。如实保留的边界与不代签项见 [HANDOFF.md](../HANDOFF.md)。未 push、不代签 C23/C24。

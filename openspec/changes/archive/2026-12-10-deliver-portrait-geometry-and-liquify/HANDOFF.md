@@ -32,8 +32,8 @@
 
 ## 归档时如实保留的边界（不是新证据，不代签）
 
-- **C16-02 投影量化误差**：r10 真机 GUI 落点与独立连续复算差 `guiErrorPx=0.591`（含 spotCenter floor+0.5 量化 ±0.5px×2）；规范 ≤0.5px 的字面门槛由服务层独立锚点判据在连续域满足，GUI 量化差按交付方决定接受为分层证据，不宣称真机逐点 0.59px 已是算法误差。
-- **C16-02 真机细转/裁框后推第二笔交叉手势未单独跑**：由 r11 基础手推真机、`geometry.test.js` 源↔G↔O 互逆、`region.test.js` 非整比 Fit 独立锚点与 `warp_discrete_alpha_and_fine_rotation_match_whole_grid_reference` 分层覆盖；按交付方决定接受，保留"未单独真机交叉"事实。
+- **C16-02 投影量化误差**（已入账 [Q-019](../../../../docs/engineering/quality-backlog.md)）：r10 真机 GUI 落点与独立连续复算差 `guiErrorPx=0.591`（含 spotCenter floor+0.5 量化 ±0.5px×2）；规范 ≤0.5px 的字面门槛由服务层独立锚点判据在连续域满足，GUI 量化差按交付方决定接受为分层证据，不宣称真机逐点 0.59px 已是算法误差。Q-019 去向为并入后续已有验证工作（如 C24-04 同包核对）用保留亚像素的取证重跑，原判据不变。
+- **C16-02 真机细转/裁框后推第二笔交叉手势未单独跑**（已入账 [Q-020](../../../../docs/engineering/quality-backlog.md)）：由 r11 基础手推真机、`geometry.test.js` 源↔G↔O 互逆、`region.test.js` 非整比 Fit 独立锚点与 `warp_discrete_alpha_and_fine_rotation_match_whole_grid_reference` 分层覆盖；按交付方决定接受，保留"未单独真机交叉"事实。Q-020 为纯补验，去向 C24-04 或后续 FIX 的 GUI 专项，不新增实现任务。
 - **主观画质**：五官/腰身的自然度、与真人精修的观感差距不在本 Change 的量化判据内；合成夹具与授权照片只证像素与保护语义。
 - **性能与发布**：C16-05 只证形变自身的读/求值、失效与预算边界，不签 C23 真实负载帧率/吞吐；发布失败与原票 GUI 腿归 C24-03。
 - **未 push**：全部本地提交未推送远端，按项目规则不 push、不打 tag。
