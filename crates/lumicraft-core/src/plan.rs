@@ -1297,11 +1297,7 @@ impl ImageRecipe {
         if let Some(binding) = skin_binding.as_ref() {
             extend_skin_canonical(&mut canonical_no_local, binding);
         }
-        // C16：形变绑定进全局块键——形变是位置相关的采样，改一个控制值会移动
-        // 所有块的内容，不能像局部笔画那样只失效相交块。
-        if let Some(binding) = warp_binding.as_ref() {
-            extend_warp_canonical(&mut canonical_no_local, binding);
-        }
+        // 形变全量值留在成像/票身份；准确块键由 W→M(W)→S 的局部有序贡献构成。
         if let Some(binding) = composite_binding.as_ref() {
             extend_composite_canonical(&mut canonical_no_local, binding);
         }

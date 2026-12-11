@@ -235,42 +235,55 @@ fn luma(rgb: &[f32; 3]) -> f32 {
     0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
 }
 
-/// C16 D2：把构图前的 W 网格点 `w` 先手动、后自动逆映射到源采样点 `q=A(M(w))`。
-/// 无形变时恒等；形变已经过 plan 编译校验，这里只做查询。
-fn warp_point(warp: Option<&crate::WarpField<'_>>, w: Point) -> Point {
-    warp.map_or(w, |field| field.inverse(w))
+/// 形变 O 子块真正物化的前序 S 窗口；供服务分配前记账。源块、halo 和供体的
+/// 暂存另计，不把在册显影当作本窗口的分配。
+///
+/// # Errors
+/// 构图非法。
+pub fn warp_source_window(
+    plan: &RenderPlan,
+    source: Extent,
+    output_region: PixelRegion,
+) -> Result<Option<PixelRegion>, crate::DocumentError> {
+    let Some(binding) = plan.recipe().warp() else {
+        return Ok(None);
+    };
+    let geometry = plan.geometry(source)?;
+    Ok(
+        crate::tiles::reprojection_window(&geometry, geometry.output_region_to_grid(output_region))
+            .map(|w| crate::warp::WarpRead::new(binding.object(), w).source_region(w, source)),
+    )
 }
 
-/// C16：把源足迹按逆位移上界外扩并夹进图域，保证 `q=A(M(w))` 的所有 taps 落在读集内。
-fn warp_footprint(region: PixelRegion, pad: u32, source: (u32, u32)) -> PixelRegion {
-    if pad == 0 {
-        return region;
+/// 有效形变的前序核峰值，包含邻域块、修补决策以及可叠加的皮肤积分/供体暂存。
+///
+/// # Errors
+/// 额度换算溢出。
+pub fn warp_source_stage_bytes(plan: &RenderPlan) -> Result<u64, ExecError> {
+    let ops = plan.neighborhood_ops().unwrap_or_default();
+    let base = neighborhood::source_stage_scratch_bytes(ops, plan.repair_spots().len(), 0)?;
+    if plan.recipe().skin().is_none() {
+        return Ok(base);
     }
-    let x = region.x.saturating_sub(pad);
-    let y = region.y.saturating_sub(pad);
-    let right = region
-        .x
-        .saturating_add(region.width)
-        .saturating_add(pad)
-        .min(source.0);
-    let bottom = region
-        .y
-        .saturating_add(region.height)
-        .saturating_add(pad)
-        .min(source.1);
-    PixelRegion {
-        x,
-        y,
-        width: right.saturating_sub(x),
-        height: bottom.saturating_sub(y),
-    }
+    // 柔肤有两张 f64 积分表，含边界元素；点祛瑕供体嵌套时仍持有原块缓冲。
+    let halo = u64::from(ops.total_halo()) + u64::from(crate::SKIN_HALO);
+    let width = u64::from(neighborhood::BLOCK_WIDTH) + 2 * halo + 1;
+    let height = u64::from(neighborhood::BLOCK_HEIGHT) + 2 * halo + 1;
+    base.checked_add(width * height * 96)
+        .ok_or(ExecError::Overflow)
 }
 
-/// 从形变场取足迹外扩像素（向上取整，至少覆盖 1 像素 taps）。
-fn warp_pad(warp: Option<&crate::WarpField<'_>>) -> u32 {
-    warp.map_or(0, |field| {
-        crate::warp::displacement_pad(field.max_displacement())
-    })
+/// 同一 W 读盒供执行、块键和额度路径使用；无形变时保持旧构图行为。
+fn reprojection_source(
+    geometry: &FrameGeometry,
+    grid: PixelRegion,
+    warp: Option<&crate::WarpField<'_>>,
+) -> Option<PixelRegion> {
+    match warp {
+        Some(field) => crate::tiles::reprojection_window(geometry, grid)
+            .map(|w| field.read_set(w).source_region(w, geometry.source())),
+        None => geometry.source_footprint(grid),
+    }
 }
 
 /// 保留入口 `Y` 的色度缩放：`RGB = Y + (RGB−Y)·gain`（设计 §3 的浓淡）。
@@ -646,6 +659,22 @@ fn execute_with(
     stage: SampleStage<'_>,
     stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
+    execute_with_units(input, composition, target, max_pixels, stage, stages, None)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "执行目标与额度档和既有算子阶段独立"
+)]
+fn execute_with_units(
+    input: &WorkingImage,
+    composition: &Composition,
+    target: &RenderTarget,
+    max_pixels: u64,
+    stage: SampleStage<'_>,
+    stages: Option<&SourceStages<'_>>,
+    units: Option<Extent>,
+) -> Result<WorkingImage, ExecError> {
     let bounds = (input.width(), input.height());
     // 局部算子编译一次：索引按源足迹建，预览与导出、各目标共用同一份权重。
     // 带分析绑定时先核对实际工作图尺寸，不符就拒绝，不把结果改挂到新键上。
@@ -682,6 +711,7 @@ fn execute_with(
             stage,
             stages,
             warp.as_ref(),
+            units,
         );
     }
     // 1) 裁剪：定义成片网格。无裁剪时成片就是整张源。
@@ -889,6 +919,7 @@ fn execute_rotated(
     stage: SampleStage<'_>,
     stages: Option<&SourceStages<'_>>,
     warp: Option<&crate::WarpField<'_>>,
+    units: Option<Extent>,
 ) -> Result<WorkingImage, ExecError> {
     let geometry = composition.geometry((input.width(), input.height()))?;
     let output = geometry.output();
@@ -936,7 +967,7 @@ fn execute_rotated(
         RenderTarget::Fit { width, height } => {
             let out = fit_extent((output.width, output.height), *width, *height);
             require_budget(out, max_pixels)?;
-            if out == (output.width, output.height) {
+            if out == (output.width, output.height) && warp.is_none() {
                 return sample_rotated(
                     input,
                     &geometry,
@@ -953,8 +984,9 @@ fn execute_rotated(
                     warp,
                 );
             }
+            let units = warp.map(|_| units.unwrap_or_else(|| Extent::new(256, 128)));
             fit_rotated(
-                input, &geometry, out, local, stage, stages, max_pixels, warp,
+                input, &geometry, out, local, stage, stages, max_pixels, warp, units,
             )
         }
     }
@@ -1006,27 +1038,23 @@ fn sample_rotated(
     let len = stride
         .checked_mul(usize::try_from(region.height).map_err(|_| ExecError::Overflow)?)
         .ok_or(ExecError::Overflow)?;
-    let mut out = vec![0f32; len];
     let grid_region = geometry.output_region_to_grid(region);
     let source = (input.width(), input.height());
-    if let Some(footprint) = geometry.source_footprint(grid_region) {
-        // C16：形变把 W 点搬到更远的 q，源足迹按逆位移上界外扩。
-        let footprint = warp_footprint(footprint, warp_pad(warp), source);
-        require_budget((footprint.width, footprint.height), max_pixels)?;
+    let footprint = reprojection_source(geometry, grid_region, warp);
+    if let Some(read) = footprint {
+        require_budget((read.width, read.height), max_pixels)?;
+    }
+    let mut out = vec![0f32; len];
+    if let Some(footprint) = footprint {
         let processed = processed_region(input, footprint, local, stage, stages)?;
         // 纯 90° 转用整数重排：仅在无形变时一次 tap；形变要求双线性插值。
-        let quarter_only = warp.is_none() && geometry.framing().angle_tenths == 0;
+        let quarter_only = geometry.framing().angle_tenths == 0;
         for row in 0..region.height as usize {
             for col in 0..region.width as usize {
                 let oy = region.y + u32::try_from(row).map_err(|_| ExecError::Overflow)?;
                 let ox = region.x + u32::try_from(col).map_err(|_| ExecError::Overflow)?;
                 let w = geometry.output_pixel_center_to_source(ox, oy);
-                let point = warp_point(warp, w);
-                let px = if quarter_only {
-                    quarter_turn_sample(&processed, footprint, source, point)
-                } else {
-                    bilinear_sample(&processed, footprint, source, point)
-                };
+                let px = reproject_pixel(&processed, footprint, source, w, quarter_only, warp)?;
                 let dst = row * stride + col * SAMPLES_PER_PIXEL;
                 out[dst..dst + SAMPLES_PER_PIXEL].copy_from_slice(&px);
             }
@@ -1128,6 +1156,108 @@ fn bilinear_sample(
     ]
 }
 
+/// D2：先从离散 W 像素中心反查 M→A、只取一次 S，再由既有构图核从 W 取 taps。
+/// 不物化 W；细转不能先插成连续 W 再直接查形变。
+fn reproject_pixel(
+    processed: &WorkingImage,
+    footprint: PixelRegion,
+    source: (u32, u32),
+    w: Point,
+    quarter_only: bool,
+    warp: Option<&crate::WarpField<'_>>,
+) -> Result<[f32; SAMPLES_PER_PIXEL], ExecError> {
+    let Some(field) = warp else {
+        return Ok(if quarter_only {
+            quarter_turn_sample(processed, footprint, source, w)
+        } else {
+            bilinear_sample(processed, footprint, source, w)
+        });
+    };
+    if !inside_source(w, source) {
+        return Ok([0.0; SAMPLES_PER_PIXEL]);
+    }
+    let discrete_w = |center: Point| {
+        let q = field.inverse(center);
+        if q == center {
+            return read_source_tap(processed, footprint, center);
+        }
+        if !inside_source(q, source) {
+            return Ok([0.0; SAMPLES_PER_PIXEL]);
+        }
+        weighted_taps(q, source, true, |p| {
+            read_source_tap(processed, footprint, p)
+        })
+    };
+    if quarter_only {
+        // 消掉直角构图的浮点端点误差，精确落在离散 W 中心。
+        discrete_w(Point::new(w.x.floor() + 0.5, w.y.floor() + 0.5))
+    } else {
+        weighted_taps(w, source, false, discrete_w)
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "源 tap 来自真实域内像素中心"
+)]
+fn read_source_tap(
+    processed: &WorkingImage,
+    footprint: PixelRegion,
+    p: Point,
+) -> Result<[f32; SAMPLES_PER_PIXEL], ExecError> {
+    let x = p.x.floor() as u32;
+    let y = p.y.floor() as u32;
+    let sample = x
+        .checked_sub(footprint.x)
+        .zip(y.checked_sub(footprint.y))
+        .and_then(|(x, y)| processed.pixel(x, y));
+    // 内部块边不是图边：错足迹不能伪造成贴边取样。
+    sample.ok_or(ExecError::Geometry)
+}
+
+#[allow(clippy::cast_possible_truncation, reason = "按工作图格式还原 f32")]
+fn weighted_taps(
+    point: Point,
+    extent: (u32, u32),
+    warp_stage: bool,
+    tap: impl Fn(Point) -> Result<[f32; SAMPLES_PER_PIXEL], ExecError>,
+) -> Result<[f32; SAMPLES_PER_PIXEL], ExecError> {
+    let x = (point.x - 0.5).clamp(0.0, f64::from(extent.0 - 1));
+    let y = (point.y - 0.5).clamp(0.0, f64::from(extent.1 - 1));
+    let (left, top) = (x.floor(), y.floor());
+    let (fx, fy) = (x - left, y - top);
+    let mut acc = [0.0; SAMPLES_PER_PIXEL];
+    for (j, wy) in [(top, 1.0 - fy), (top + 1.0, fy)] {
+        for (i, wx) in [(left, 1.0 - fx), (left + 1.0, fx)] {
+            let weight = wx * wy;
+            if weight == 0.0 {
+                continue;
+            }
+            let rgba = tap(Point::new(i + 0.5, j + 0.5))?;
+            let alpha = f64::from(rgba[3]);
+            for c in 0..3 {
+                acc[c] += f64::from(rgba[c]) * alpha * weight;
+            }
+            // W 取样按 C16 累加 alpha；构图阶段沿用既有细转核的通道规则。
+            acc[3] += if warp_stage {
+                alpha * weight
+            } else {
+                alpha * alpha * weight
+            };
+        }
+    }
+    if acc[3] <= 0.0 {
+        return Ok([0.0; SAMPLES_PER_PIXEL]);
+    }
+    Ok([
+        (acc[0] / acc[3]) as f32,
+        (acc[1] / acc[3]) as f32,
+        (acc[2] / acc[3]) as f32,
+        acc[3] as f32,
+    ])
+}
+
 /// Fit + 构图角：在 O 上做面积平均，每个 G 像素中心反投一次源点。
 ///
 /// 与 C05 的 `scale_window` 同一套行带与权重口径，只是取像素这一步换成了旋转取样；
@@ -1149,6 +1279,7 @@ fn fit_rotated(
     stages: Option<&SourceStages<'_>>,
     max_pixels: u64,
     warp: Option<&crate::WarpField<'_>>,
+    units: Option<Extent>,
 ) -> Result<WorkingImage, ExecError> {
     let (ow, oh) = out;
     let output = geometry.output();
@@ -1166,8 +1297,8 @@ fn fit_rotated(
     let origin_x = origin.x as u32;
     let origin_y = origin.y as u32;
     let source = (input.width(), input.height());
-    let quarter_only = warp.is_none() && geometry.framing().angle_tenths == 0;
-    let band = fit_band_rows(ow, oh)?;
+    let quarter_only = geometry.framing().angle_tenths == 0;
+    let band = cap_fit_band((ow, oh), output.height, units)?;
     let mut start = 0u32;
     while start < oh {
         let end = (start + band).min(oh);
@@ -1179,45 +1310,39 @@ fn fit_rotated(
         let src_lo = row_spans.first().map_or(0, |span| span.lo);
         let src_hi = row_spans.last().map_or(0, |span| span.hi);
         let row_of = ScatterMap::build(&row_spans, src_lo);
-        let grid_region = PixelRegion {
-            x: origin_x,
-            y: origin_y + u32::try_from(src_lo).map_err(|_| ExecError::Overflow)?,
-            width: output.width,
-            height: u32::try_from(src_hi - src_lo).map_err(|_| ExecError::Overflow)?,
-        };
-        let footprint = geometry
-            .source_footprint(grid_region)
-            .map(|region| warp_footprint(region, warp_pad(warp), source));
-        let processed = match footprint {
-            Some(footprint) => {
-                require_budget((footprint.width, footprint.height), max_pixels)?;
-                Some(processed_region(input, footprint, local, stage, stages)?)
-            }
-            None => None,
-        };
         let mut acc = vec![[0f64; 4]; band_len * ow as usize];
-        for gx in 0..output.width {
-            for gy in src_lo..src_hi {
-                let w = geometry.grid_pixel_center_to_source(gx + origin_x, gy as u32 + origin_y);
-                let point = warp_point(warp, w);
-                let px = match (&processed, footprint) {
-                    (Some(processed), Some(footprint)) if quarter_only => {
-                        quarter_turn_sample(processed, footprint, source, point)
-                    }
-                    (Some(processed), Some(footprint)) => {
-                        bilinear_sample(processed, footprint, source, point)
-                    }
-                    _ => [0.0; SAMPLES_PER_PIXEL],
-                };
-                let alpha = f64::from(px[3]);
-                for (band_row, wy) in row_of.targets(gy - src_lo) {
-                    for (ox, wx) in col_of.targets(gx as usize) {
-                        let weight = wx * wy;
-                        let cell = &mut acc[*band_row * ow as usize + *ox];
-                        for channel in 0..3 {
-                            cell[channel] += f64::from(px[channel]) * alpha * weight;
+        for unit in fit_source_units(output.width, src_lo as u32, src_hi as u32, units) {
+            if stages.is_some_and(SourceStages::is_cancelled) {
+                return Err(ExecError::Cancelled);
+            }
+            let grid_region = geometry.output_region_to_grid(unit);
+            let footprint = reprojection_source(geometry, grid_region, warp);
+            let processed = match footprint {
+                Some(read) => {
+                    require_budget((read.width, read.height), max_pixels)?;
+                    Some(processed_region(input, read, local, stage, stages)?)
+                }
+                None => None,
+            };
+            for gx in unit.x..unit.x + unit.width {
+                for gy in unit.y..unit.y + unit.height {
+                    let w = geometry.grid_pixel_center_to_source(gx + origin_x, gy + origin_y);
+                    let px = match (&processed, footprint) {
+                        (Some(processed), Some(footprint)) => {
+                            reproject_pixel(processed, footprint, source, w, quarter_only, warp)?
                         }
-                        cell[3] += alpha * weight;
+                        _ => [0.0; SAMPLES_PER_PIXEL],
+                    };
+                    let alpha = f64::from(px[3]);
+                    for (band_row, wy) in row_of.targets(gy as usize - src_lo) {
+                        for (ox, wx) in col_of.targets(gx as usize) {
+                            let weight = wx * wy;
+                            let cell = &mut acc[*band_row * ow as usize + *ox];
+                            for channel in 0..3 {
+                                cell[channel] += f64::from(px[channel]) * alpha * weight;
+                            }
+                            cell[3] += alpha * weight;
+                        }
                     }
                 }
             }
@@ -1226,6 +1351,139 @@ fn fit_rotated(
         start = end;
     }
     WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
+}
+
+fn cap_fit_band(
+    out: (u32, u32),
+    source_rows: u32,
+    units: Option<Extent>,
+) -> Result<u32, ExecError> {
+    let cap = units.map_or(u32::MAX, |u| {
+        // 源端留两行给非整数比例相位。通常整带装得下，不触发逐列切行。
+        let n = u64::from(u.height.saturating_sub(2)) * u64::from(out.1)
+            / u64::from(source_rows.max(1));
+        u32::try_from(n).unwrap_or(u32::MAX).max(1)
+    });
+    Ok(fit_band_rows(out.0, out.1)?.min(cap))
+}
+
+/// 不重排同一像素的累加顺序。高倍缩小时，如源跨度须垂直切开，就逐列再切行，
+/// 否则同一 Fit 样本的浮点加法顺序会随额度档而变。
+fn fit_source_units(
+    width: u32,
+    top: u32,
+    bottom: u32,
+    units: Option<Extent>,
+) -> impl Iterator<Item = PixelRegion> {
+    let height = bottom - top;
+    let rows = units.map_or(height, |u| u.height.max(1)).min(height).max(1);
+    let cols = if rows < height {
+        1
+    } else {
+        units.map_or(width, |u| u.width.max(1))
+    };
+    (0..width.div_ceil(cols)).flat_map(move |column| {
+        (0..height.div_ceil(rows)).map(move |row| {
+            let x = column * cols;
+            let dy = row * rows;
+            PixelRegion {
+                x,
+                y: top + dy,
+                width: cols.min(width - x),
+                height: rows.min(height - dy),
+            }
+        })
+    })
+}
+
+/// Fit 的真实工作图、完整采样相位描述/反索引、累加面和峰值 S 暂存。返回
+/// (总字节, 单元最大源像素数)；调用方在整个 Fit 执行前预租。
+///
+/// # Errors
+/// 非 Fit 目标、几何非法或额度溢出。
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "span_at 已将边界收进 u32 输入尺寸"
+)]
+pub fn warp_fit_work(
+    plan: &RenderPlan,
+    source: Extent,
+    units: Extent,
+) -> Result<(u64, u64), ExecError> {
+    if !matches!(plan.target, RenderTarget::Fit { .. }) {
+        return Err(ExecError::Geometry);
+    }
+    let binding = plan.recipe().warp().ok_or(ExecError::Geometry)?;
+    let field = binding.object().compile().map_err(ExecError::Warp)?;
+    let geo = plan.geometry(source).map_err(|_| ExecError::Geometry)?;
+    let output = geo.output();
+    let fit = plan
+        .output_extent(source)
+        .map_err(|_| ExecError::Geometry)?;
+    let band = cap_fit_band((fit.width, fit.height), output.height, Some(units))?;
+    let mut scratch = 0;
+    let mut max_read_pixels = 0;
+    let mut y = 0;
+    while y < fit.height {
+        let rows = band.min(fit.height - y);
+        let top = span_at(output.height, fit.height, y).lo as u32;
+        let bottom = span_at(output.height, fit.height, y + rows - 1).hi as u32;
+        let scatter =
+            u64::from(bottom - top) * (core::mem::size_of::<[(usize, f64); 2]>() as u64 + 1);
+        let acc = u64::from(rows)
+            .checked_mul(fit_row_bytes(fit.width).ok_or(ExecError::Overflow)?)
+            .and_then(|n| n.checked_add(scatter))
+            .ok_or(ExecError::Overflow)?;
+        for unit in fit_source_units(output.width, top, bottom, Some(units)) {
+            if let Some(read) =
+                reprojection_source(&geo, geo.output_region_to_grid(unit), Some(&field))
+            {
+                let pixels = u64::from(read.width) * u64::from(read.height);
+                max_read_pixels = max_read_pixels.max(pixels);
+                scratch = scratch.max(
+                    pixels
+                        .checked_mul(16)
+                        .and_then(|n| n.checked_add(acc))
+                        .ok_or(ExecError::Overflow)?,
+                );
+            } else {
+                scratch = scratch.max(acc);
+            }
+        }
+        y += rows;
+    }
+    let xmap = u64::from(fit.width) * core::mem::size_of::<Span>() as u64
+        + u64::from(output.width) * (core::mem::size_of::<[(usize, f64); 2]>() as u64 + 1);
+    let bytes = u64::from(fit.width)
+        .checked_mul(u64::from(fit.height))
+        .and_then(|n| n.checked_mul(16))
+        .and_then(|n| n.checked_add(xmap))
+        .and_then(|n| n.checked_add(scratch))
+        .and_then(|n| n.checked_add(warp_source_stage_bytes(plan).ok()?))
+        .ok_or(ExecError::Overflow)?;
+    Ok((bytes, max_read_pixels))
+}
+
+/// 按分配前选定的源工作档执行 Fit；与默认档共用目标相位及逐样本累加顺序。
+///
+/// # Errors
+/// 同 [`execute_plan_with_stages`]。
+pub fn execute_warp_fit(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    max_pixels: u64,
+    stages: Option<&SourceStages<'_>>,
+    units: Extent,
+) -> Result<WorkingImage, ExecError> {
+    execute_with_units(
+        input,
+        &Composition::of(plan),
+        &plan.target,
+        max_pixels,
+        SampleStage::of(plan.config()),
+        stages,
+        Some(units),
+    )
 }
 
 /// Fit 行带预算：累加面与权重暂存合计 ≤4 MiB（设计 §4）。

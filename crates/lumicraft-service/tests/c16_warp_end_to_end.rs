@@ -474,3 +474,200 @@ fn candidate_anchors_use_native_source_extent_after_proxy_downscale() {
     assert!((anchors[1].x - 256.5).abs() <= 1e-9);
     assert!((anchors[1].y - 634.05).abs() <= 1e-9);
 }
+
+#[test]
+fn c16_actual_region_budget_selects_smaller_tiles_or_rejects_before_output() {
+    use lumicraft_core::{LiquifyStroke, PixelRegion, Point, WarpSlot};
+    use lumicraft_service::budget::BudgetConfig;
+    use lumicraft_service::faults::FaultInjector;
+    let root = dir("warp-work-budget");
+    let file = root.join("asymmetric.png");
+    let (width, height) = (384, 288);
+    image::RgbaImage::from_fn(width, height, |x, y| {
+        image::Rgba([
+            (x * 17 + y * 7) as u8,
+            (x * 3 + y * 11) as u8,
+            (x * 5 + y * 31) as u8,
+            255,
+        ])
+    })
+    .save(&file)
+    .unwrap();
+    let service_at = |max_work_bytes| {
+        let service = EditorService::with_config(
+            BudgetConfig {
+                max_work_bytes,
+                ..BudgetConfig::default()
+            },
+            FaultInjector::none(),
+        );
+        service.open(&file).unwrap();
+        service
+            .apply_warp_slot(WarpSlot::manual(vec![LiquifyStroke {
+                radius: 21.0,
+                strength: 0.22,
+                points: vec![Point::new(113.5, 113.5), Point::new(154.5, 129.5)],
+            }]))
+            .unwrap();
+        service
+    };
+    let request = |service: &EditorService, r: PixelRegion| {
+        let target = RenderTarget::Region(r);
+        let v = ViewportSignature {
+            width: r.width,
+            height: r.height,
+            pan_x: i32::try_from(r.x).unwrap(),
+            pan_y: i32::try_from(r.y).unwrap(),
+            dpr_milli: 1000,
+        };
+        let PreviewDecision::Start(task) = service.request_preview(1, v, target).unwrap() else {
+            panic!("no preview ticket")
+        };
+        let result = service.execute_preview(&task);
+        let completed = service.complete_preview(task.token, result);
+        completed.events
+    };
+    let fixed = PixelRegion {
+        x: 101,
+        y: 97,
+        width: 96,
+        height: 80,
+    };
+    let normal = service_at(7_000_000);
+    let tight = service_at(2_810_000);
+    let pixels = |ev: Vec<PreviewEvent>| {
+        ev.into_iter()
+            .find_map(|e| match e {
+                PreviewEvent::FrameAccepted(f) => Some(f.pixels.rgba.clone()),
+                _ => None,
+            })
+            .expect("missing delivered pixels")
+    };
+    let ref_bytes = pixels(request(&normal, fixed));
+    assert_eq!(
+        pixels(request(&tight, fixed)),
+        ref_bytes,
+        "pressure changes layout, never pixels"
+    );
+    let stages = |s: &EditorService, stage: &str| {
+        s.trace_events()
+            .into_iter()
+            .filter_map(|e| (e.stage == stage).then_some(e.detail))
+            .collect::<Vec<_>>()
+    };
+    let normal_tile = stages(&normal, "warp.tiles");
+    let tight_tile = stages(&tight, "warp.tiles");
+    eprintln!(
+        "default {normal_tile:?}, pressure {tight_tile:?}; reads {:?}",
+        stages(&tight, "warp.tile_read")
+    );
+    assert!(normal_tile[0].contains("tile=256x256"));
+    assert!(tight_tile[0].contains("tile=128x128"));
+    assert!(tight.budget_snapshot().peak_work <= 2_810_000);
+    assert_eq!(
+        tight.budget_snapshot().work,
+        u64::from(width) * u64::from(height) * 16 + tight.block_cache_stats().bytes
+    );
+
+    // 同一成像确认的 Original PNG 采用不同合法行带，读回完全一致。
+    let output = |svc: &EditorService, name: &str| {
+        let path = root.join(name);
+        let lumicraft_service::ExportStart::Accepted(task) = svc
+            .submit_export(lumicraft_service::ExportSpec {
+                snapshot: svc.committed().unwrap(),
+                format: lumicraft_service::OutputFormat::Png,
+                target: path.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("no export ticket")
+        };
+        svc.run_export(task.id).unwrap();
+        assert_eq!(fs::read(&path).unwrap()[25], 6, "RGBA output");
+        image::open(path).unwrap().to_rgba8()
+    };
+    assert_eq!(output(&normal, "normal.png"), output(&tight, "tight.png"));
+    let default_bands = stages(&normal, "warp.export_band");
+    let pressure_bands = stages(&tight, "warp.export_band");
+    eprintln!("Original bands: default={default_bands:?} pressure={pressure_bands:?}");
+    assert_ne!(default_bands, pressure_bands);
+
+    let hard = service_at(2_700_000);
+    let large = PixelRegion {
+        x: 31,
+        y: 13,
+        width: 300,
+        height: 240,
+    };
+    let fail = request(&hard, large);
+    assert!(
+        !fail
+            .iter()
+            .any(|e| matches!(e, PreviewEvent::FrameAccepted(_)))
+    );
+    assert!(stages(&hard, "warp.tiles").is_empty() && stages(&hard, "warp.tile_read").is_empty());
+    assert_eq!(
+        hard.budget_snapshot().work,
+        u64::from(width) * u64::from(height) * 16
+    );
+    assert!(hard.budget_snapshot().rejects > 0);
+}
+
+#[test]
+fn compared_warped_a_and_neutral_b_render_their_own_bindings() {
+    use lumicraft_core::{LiquifyStroke, Point, WarpSlot};
+    let root = dir("warp-compared");
+    let (service, file) = setup(&root);
+    let source = image::open(file).unwrap().to_rgba8();
+    let slot = WarpSlot::manual(vec![LiquifyStroke {
+        radius: 12.0,
+        strength: 0.18,
+        points: vec![Point::new(34.5, 26.5), Point::new(46.5, 26.5)],
+    }]);
+    service.apply_warp_slot(slot).unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let a = service.variant_info().unwrap();
+    let group = service.workspace_snapshot().unwrap();
+    let b = service
+        .variant_save_as(lumicraft_service::VariantRequest {
+            workspace_id: group.id,
+            photo_id: group.current.unwrap(),
+            activation_id: service.activation_id(),
+            variant_id: Some(a.variant_id.clone()),
+            name: Some("中性侧".to_string()),
+            abandon: false,
+            target_variant_id: None,
+        })
+        .unwrap()
+        .variant;
+    service
+        .apply_warp_slot(WarpSlot::manual(Vec::new()))
+        .unwrap();
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let opened = service.compare_open(&a.variant_id, &b.variant_id).unwrap();
+    let window = lumicraft_core::PixelRegion {
+        x: 19,
+        y: 13,
+        width: 44,
+        height: 37,
+    };
+    let target = RenderTarget::Region(window);
+    let left = service
+        .compare_frame(opened.session_id, 0, 1, target)
+        .unwrap();
+    let right = service
+        .compare_frame(opened.session_id, 1, 1, target)
+        .unwrap();
+    let (meta_a, pixels_a) = lumicraft_service::frame::decode_compare(&left).unwrap();
+    let (meta_b, pixels_b) = lumicraft_service::frame::decode_compare(&right).unwrap();
+    assert_ne!(meta_a.plan_id, meta_b.plan_id);
+    assert_ne!(pixels_a, pixels_b);
+    let exact_neutral =
+        image::imageops::crop_imm(&source, window.x, window.y, window.width, window.height)
+            .to_image();
+    assert_eq!(pixels_b, exact_neutral.as_raw());
+    assert!(
+        service.document().unwrap().warp.unwrap().neutral(),
+        "comparison never writes current B"
+    );
+}

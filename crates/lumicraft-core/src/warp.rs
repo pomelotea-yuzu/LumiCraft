@@ -8,7 +8,8 @@
 //! - 构造时给出位移场的全域 Lipschitz 上界与容量校验；不满足则拒绝当前对象，
 //!   不静默改旧值。真正的算子接线、足迹闭合与身份绑定由后续任务完成。
 
-use crate::geometry::Point;
+use crate::geometry::{Extent, Point};
+use crate::grid::PixelRegion;
 use serde::{Deserialize, Serialize};
 
 /// 形变算子语义版本；语义变化递增。
@@ -276,7 +277,7 @@ impl WarpObject {
             stroke.validate()?;
         }
         let bound = self.lipschitz_bound();
-        if bound >= WARP_LIPSCHITZ_LIMIT {
+        if !bound.is_finite() || bound >= WARP_LIPSCHITZ_LIMIT {
             return Err(WarpError::NotInvertible);
         }
         Ok(WarpField {
@@ -293,8 +294,9 @@ impl WarpObject {
             .iter()
             .map(|anchor| {
                 // 过渡带中 |∇(along·weight)| ≤ weight + r/(outer-inner)。
-                (self.controls[anchor.feature.index()] / 200.0).abs() * anchor.outer
-                    / (anchor.outer - anchor.inner)
+                (self.controls[anchor.feature.index()] / 200.0).abs()
+                    * (anchor.outer / (anchor.outer - anchor.inner))
+                    * anchor.axis[0].hypot(anchor.axis[1]).powi(2)
             })
             .sum();
         let manual: f64 = self
@@ -318,10 +320,7 @@ impl WarpObject {
     pub fn max_displacement(&self) -> f64 {
         let mut bound = 0.0;
         for anchor in &self.anchors {
-            let value = (self.controls[anchor.feature.index()] / 100.0).abs();
-            let peak = (anchor.outer * 0.5).max(anchor.inner);
-            let weight = (anchor.outer - peak) / (anchor.outer - anchor.inner);
-            bound += value * peak * weight * 0.5;
+            bound += auto_displacement(anchor, self.controls[anchor.feature.index()]);
         }
         for stroke in &self.strokes {
             if stroke.strength == 0.0 {
@@ -334,6 +333,143 @@ impl WarpObject {
     }
 }
 
+/// C16 D3：同一闭包用于源块准备、缓存等价判定与分配前额度。
+/// 不物化位移图。先用 W 盒查有序手推线段，扩到 M(W) 的保守盒，再查自动锚点。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WarpRead<'a> {
+    object: &'a WarpObject,
+    w: Bounds,
+    moved: Bounds,
+    displacement: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Bounds {
+    min: Point,
+    max: Point,
+}
+
+impl Bounds {
+    fn touches(self, a: Point, b: Point, radius: f64) -> bool {
+        a.x.min(b.x) - radius <= self.max.x
+            && a.x.max(b.x) + radius >= self.min.x
+            && a.y.min(b.y) - radius <= self.max.y
+            && a.y.max(b.y) + radius >= self.min.y
+    }
+
+    fn expanded(self, pad: f64) -> Self {
+        Self {
+            min: Point::new(self.min.x - pad, self.min.y - pad),
+            max: Point::new(self.max.x + pad, self.max.y + pad),
+        }
+    }
+}
+
+impl<'a> WarpRead<'a> {
+    pub(crate) fn new(object: &'a WarpObject, w: PixelRegion) -> Self {
+        let w = Bounds {
+            min: Point::new(f64::from(w.x) + 0.5, f64::from(w.y) + 0.5),
+            max: Point::new(
+                f64::from(w.x + w.width) - 0.5,
+                f64::from(w.y + w.height) - 0.5,
+            ),
+        };
+        let manual: f64 = Self::manual_segments(object, w)
+            .map(|(stroke, _, _)| stroke.strength * stroke.radius)
+            .sum();
+        // 不在 M 阶段夹边：被推到 W 外的点仍须执行 A，再按真正 S 域取样。
+        let moved = w.expanded(manual);
+        let automatic: f64 = Self::automatic_anchors(object, moved)
+            .map(|(anchor, control)| auto_displacement(anchor, control))
+            .sum();
+        Self {
+            object,
+            w,
+            moved,
+            displacement: manual + automatic,
+        }
+    }
+
+    fn manual_segments(
+        object: &WarpObject,
+        w: Bounds,
+    ) -> impl Iterator<Item = (&LiquifyStroke, Point, Point)> {
+        object
+            .strokes
+            .iter()
+            .filter(|s| s.strength != 0.0)
+            .flat_map(move |s| {
+                s.points.windows(2).filter_map(move |p| {
+                    (p[0] != p[1] && w.touches(p[0], p[1], s.radius)).then_some((s, p[0], p[1]))
+                })
+            })
+    }
+
+    fn automatic_anchors(
+        object: &WarpObject,
+        moved: Bounds,
+    ) -> impl Iterator<Item = (&WarpAnchor, f64)> {
+        object.anchors.iter().filter_map(move |a| {
+            let value = object.controls[a.feature.index()];
+            (value != 0.0 && moved.touches(a.center, a.center, a.outer * 1.001))
+                .then_some((a, value))
+        })
+    }
+
+    /// 局部依赖是有序实际贡献的完整规范值，不比较摘要或全槽。编辑在块内新增或者
+    /// 移除贡献，旧、新键都不同；仅移动块外线段不会逐出暖块。
+    pub(crate) fn extend_key(&self, key: &mut Vec<String>) {
+        let manual = Self::manual_segments(self.object, self.w);
+        let automatic = Self::automatic_anchors(self.object, self.moved);
+        if self.displacement == 0.0 {
+            return;
+        }
+        key.push(format!("warp-discrete.2:{}", self.object.interpretation));
+        for (stroke, a, b) in manual {
+            key.push(format!(
+                "warp-M:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
+                stroke.radius.to_bits(),
+                stroke.strength.to_bits(),
+                a.x.to_bits(),
+                a.y.to_bits(),
+                b.x.to_bits(),
+                b.y.to_bits()
+            ));
+        }
+        for (a, value) in automatic {
+            key.push(format!(
+                "warp-A:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
+                a.center.x.to_bits(),
+                a.center.y.to_bits(),
+                a.axis[0].to_bits(),
+                a.axis[1].to_bits(),
+                a.inner.to_bits(),
+                a.outer.to_bits(),
+                value.to_bits()
+            ));
+        }
+    }
+
+    pub(crate) fn source_region(self, w: PixelRegion, source: Extent) -> PixelRegion {
+        // 离散 W 中心 (i+0.5) 的双线性 S taps，按位移向外 ceil 已足以覆盖两端。
+        let pad = displacement_pad(self.displacement);
+        let x = w.x.saturating_sub(pad);
+        let y = w.y.saturating_sub(pad);
+        PixelRegion {
+            x,
+            y,
+            width: (w.x + w.width).saturating_add(pad).min(source.width) - x,
+            height: (w.y + w.height).saturating_add(pad).min(source.height) - y,
+        }
+    }
+}
+
+fn auto_displacement(anchor: &WarpAnchor, control: f64) -> f64 {
+    let peak = (anchor.outer * 0.5).max(anchor.inner);
+    let weight = (anchor.outer - peak) / (anchor.outer - anchor.inner);
+    (control / 200.0).abs() * peak * weight * anchor.axis[0].hypot(anchor.axis[1])
+}
+
 /// 把位移（S 像素）安全转成足迹外扩整数：向上取整、非负、夹到 u32 上限。
 #[allow(
     clippy::cast_possible_truncation,
@@ -342,7 +478,7 @@ impl WarpObject {
 )]
 #[must_use]
 pub fn displacement_pad(value: f64) -> u32 {
-    if !value.is_finite() || value <= 0.0 {
+    if value.is_nan() || value <= 0.0 {
         return 0;
     }
     let ceil = value.ceil();
@@ -399,6 +535,10 @@ impl WarpField<'_> {
     #[must_use]
     pub fn is_effective(&self) -> bool {
         self.object.is_effective()
+    }
+
+    pub(crate) fn read_set(&self, w: PixelRegion) -> WarpRead<'_> {
+        WarpRead::new(self.object, w)
     }
 
     /// 逆位移的最大幅度（S 像素），供执行侧外扩足迹。
@@ -676,6 +816,6 @@ impl WarpBinding {
 
 /// 把形变绑定内容追加到目标无关身份，供 `imaging_id` 与 `plan_id` 共用。
 pub fn extend_warp_canonical(parts: &mut Vec<String>, binding: &WarpBinding) {
-    parts.push("warp".to_string());
+    parts.push("warp-discrete-sampling.2".to_string());
     parts.extend(binding.canonical());
 }

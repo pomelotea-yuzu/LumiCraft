@@ -162,12 +162,16 @@ impl EditorService {
         // 导出侧的中止判据：取消标志由导出门禁持有，取一次即可，不在带循环里加锁。
         let cancel_flag = lock(&self.export)?.cancel_flag().clone();
         let cancel = || cancel_flag.load(Ordering::SeqCst);
+        let (rows, warp_work) =
+            self.choose_original_bands(&plan, &working.image, (width, height))?;
         // 一次整张导出只有一份点决策表：各带的供体与评分结果必须相同。
         let stages =
             SourceStages::of(&plan, &working.image).map(|stages| stages.with_cancel(&cancel));
-        // 有活跃 C08 算子时，租约覆盖整个导出带循环（设计 D3）。
-        let band_temp = Self::band_temp_bytes(width)?;
-        let _scratch = self.lease_source_scratch(&plan, stages.as_ref(), band_temp)?;
+        let _scratch = if warp_work.is_some() {
+            None
+        } else {
+            self.lease_source_scratch(&plan, stages.as_ref(), Self::band_temp_bytes(width)?)?
+        };
         let _output = self.trace.timed(
             "output",
             TraceContext::source(task.source.log_label()).with_task(task.id),
@@ -184,7 +188,7 @@ impl EditorService {
             OutputFormat::Png => self.write_png_export(
                 &plan,
                 &working.image,
-                (width, height),
+                (width, height, rows),
                 &mut target_file,
                 faults,
                 stages.as_ref(),
@@ -192,7 +196,7 @@ impl EditorService {
             OutputFormat::Jpeg => self.write_jpeg_export(
                 &plan,
                 &working.image,
-                (width, height),
+                (width, height, rows),
                 &mut target_file,
                 faults,
                 stages.as_ref(),
@@ -296,15 +300,24 @@ impl EditorService {
         let stop_now = || cancel.load(Ordering::SeqCst);
         match frozen.size {
             OutputSize::Original => {
+                let (rows, warp_work) = self.choose_original_bands(&plan, &working.image, full)?;
+                let band = (full.0, full.1, rows);
                 let source_stages = SourceStages::of(&plan, &working.image)
                     .map(|stages| stages.with_cancel(&stop_now));
-                let temp = Self::band_temp_bytes(full.0)?;
-                let _scratch = self.lease_source_scratch(&plan, source_stages.as_ref(), temp)?;
+                let _scratch = if warp_work.is_some() {
+                    None
+                } else {
+                    self.lease_source_scratch(
+                        &plan,
+                        source_stages.as_ref(),
+                        Self::band_temp_bytes(full.0)?,
+                    )?
+                };
                 match frozen.format {
                     OutputFormat::Png => self.write_png_export(
                         &plan,
                         &working.image,
-                        full,
+                        band,
                         &mut staged,
                         faults,
                         source_stages.as_ref(),
@@ -312,7 +325,7 @@ impl EditorService {
                     OutputFormat::Jpeg => self.write_jpeg_export(
                         &plan,
                         &working.image,
-                        full,
+                        band,
                         &mut staged,
                         faults,
                         source_stages.as_ref(),
@@ -320,18 +333,44 @@ impl EditorService {
                 };
             }
             OutputSize::Fit2048 => {
-                let temp = lumicraft_core::target_temp_bytes(&plan.target, full)
-                    .map_err(ServiceError::Exec)?;
-                let source_stages = SourceStages::of(&plan, &working.image)
-                    .map(|stages| stages.with_cancel(&stop_now));
-                let _scratch = self.lease_source_scratch(&plan, source_stages.as_ref(), temp)?;
-                let image = lumicraft_core::execute_plan_with_stages(
-                    &plan,
-                    &working.image,
-                    self.budget.config().max_pixels,
-                    source_stages.as_ref(),
-                )?;
-                let srgb = lumicraft_io::to_srgb8(&image, frozen.format.alpha());
+                let active_warp = plan.recipe().has_effective_warp();
+                let source_stages = if active_warp {
+                    None
+                } else {
+                    SourceStages::of(&plan, &working.image)
+                        .map(|stages| stages.with_cancel(&stop_now))
+                };
+                let _scratch = if active_warp {
+                    None
+                } else {
+                    self.lease_source_scratch(
+                        &plan,
+                        source_stages.as_ref(),
+                        lumicraft_core::target_temp_bytes(&plan.target, full)?,
+                    )?
+                };
+                let image = if active_warp {
+                    self.render_warp_fit(&plan, &working.image, Some(&stop_now))?
+                } else {
+                    crate::RenderedWork {
+                        image: lumicraft_core::execute_plan_with_stages(
+                            &plan,
+                            &working.image,
+                            self.budget.config().max_pixels,
+                            source_stages.as_ref(),
+                        )?,
+                        _lease: None,
+                    }
+                };
+                let _srgb_lease = if active_warp {
+                    let bytes =
+                        u64::from(image.image.width()) * u64::from(image.image.height()) * 4;
+                    Some(self.budget.try_acquire(BudgetKind::Encode, bytes)?)
+                } else {
+                    None
+                };
+                let srgb = lumicraft_io::to_srgb8(&image.image, frozen.format.alpha());
+                drop(image);
                 let encoded = match frozen.format {
                     OutputFormat::Png => lumicraft_io::encode_png(&srgb)?,
                     OutputFormat::Jpeg => lumicraft_io::encode_jpeg(&srgb)?,
@@ -394,6 +433,87 @@ impl EditorService {
             .ok_or(ServiceError::Budget("work_overflow"))
     }
 
+    /// Original 的最短合法单元为一整行。位移 footprint 与预览同口径，不使用固定的
+    /// 带宽近似反投临时量，额度不足时先尝试合法短带，不改变编码与采样。
+    fn choose_original_bands(
+        &self,
+        plan: &RenderPlan,
+        input: &lumicraft_core::WorkingImage,
+        size: (u32, u32),
+    ) -> Result<(u32, Option<crate::BudgetLease>), ServiceError> {
+        let (width, height) = size;
+        let start = Self::band_rows(width).min(height).max(1);
+        if !plan.recipe().has_effective_warp() {
+            return Ok((start, None));
+        }
+        let source = lumicraft_core::Extent::new(input.width(), input.height());
+        let stage = lumicraft_core::warp_source_stage_bytes(plan)?;
+        let max_pixels = self.budget.config().max_pixels;
+        let fits = |rows: u32| -> Result<(u64, bool), ServiceError> {
+            let mut peak = 0;
+            let mut pixels_ok = true;
+            let mut y = 0;
+            while y < height {
+                let tile = lumicraft_core::PixelRegion {
+                    x: 0,
+                    y,
+                    width,
+                    height: rows.min(height - y),
+                };
+                let (output, read) = Self::warp_tile_bytes(plan, source, tile)?;
+                pixels_ok &= output.max(read) / 16 <= max_pixels;
+                let rgba8 = output / 4;
+                let cost = output
+                    .checked_add(read)
+                    .and_then(|n| n.checked_add(rgba8))
+                    .ok_or(ServiceError::Budget("warp_band_overflow"))?;
+                peak = peak.max(cost);
+                y += tile.height;
+            }
+            Ok((
+                stage
+                    .checked_add(peak)
+                    .ok_or(ServiceError::Budget("warp_band_overflow"))?,
+                pixels_ok,
+            ))
+        };
+        let mut rows = start;
+        let mut did_evict = false;
+        loop {
+            let (bytes, pixels_ok) = fits(rows)?;
+            if pixels_ok && bytes <= self.budget.available(BudgetKind::Work) {
+                let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
+                self.trace.emit(
+                    "warp.export_band",
+                    TraceContext::source(plan.snapshot.source.as_hex()),
+                    0,
+                    &format!("rows={rows} width={width} work={bytes}"),
+                );
+                return Ok((rows, Some(lease)));
+            }
+            if !did_evict {
+                lock(&self.block_cache)?.clear();
+                did_evict = true;
+                continue;
+            }
+            if rows == 1 {
+                let held = lumicraft_core::tiles::tile_output_bytes(source.width, source.height)
+                    .unwrap_or(u64::MAX);
+                let observed = self.budget.try_acquire(BudgetKind::Work, bytes).err();
+                return Err(
+                    if !pixels_ok
+                        || held.saturating_add(bytes) > self.budget.config().max_work_bytes
+                    {
+                        ServiceError::BudgetOverLimit("work")
+                    } else {
+                        observed.unwrap_or(ServiceError::Budget("work"))
+                    },
+                );
+            }
+            rows = (rows / 2).max(1);
+        }
+    }
+
     /// 成片网格是否全不透明：PNG 用它预判 RGB／RGBA 颜色类型。
     ///
     /// 有构图角时一律按 RGBA 写出：旧的源网格轴对齐扫描不能证明 G 的区域完全不透明
@@ -424,14 +544,13 @@ impl EditorService {
     fn frame_rgb8(
         plan: &RenderPlan,
         working: &lumicraft_core::WorkingImage,
-        size: (u32, u32),
+        size: (u32, u32, u32),
         stages: Option<&SourceStages<'_>>,
     ) -> Result<Vec<u8>, ServiceError> {
-        let (width, height) = size;
+        let (width, height, band) = size;
         let bytes = usize::try_from(u64::from(width) * u64::from(height) * 3)
             .map_err(|_| ServiceError::Budget("encode_overflow"))?;
         let mut rgb = Vec::with_capacity(bytes);
-        let band = Self::band_rows(width);
         let mut y = 0u32;
         while y < height {
             let rows = band.min(height - y);
@@ -452,15 +571,14 @@ impl EditorService {
     fn stream_png(
         plan: &RenderPlan,
         working: &lumicraft_core::WorkingImage,
-        size: (u32, u32),
+        size: (u32, u32, u32),
         opaque: bool,
         writer: &mut dyn std::io::Write,
         stages: Option<&SourceStages<'_>>,
     ) -> Result<(), ServiceError> {
-        let (width, height) = size;
+        let (width, height, band) = size;
         let mut png = lumicraft_io::PngRowWriter::new(writer, width, height, opaque)?;
         let channels = png.channels();
-        let band = Self::band_rows(width);
         let mut row = Vec::new();
         let mut y = 0u32;
         while y < height {
@@ -491,7 +609,7 @@ impl EditorService {
         &self,
         plan: &RenderPlan,
         working: &lumicraft_core::WorkingImage,
-        size: (u32, u32),
+        size: (u32, u32, u32),
         target_file: &mut Staged,
         faults: lumicraft_io::Faults,
         stages: Option<&SourceStages<'_>>,
@@ -523,12 +641,12 @@ impl EditorService {
         &self,
         plan: &RenderPlan,
         working: &lumicraft_core::WorkingImage,
-        size: (u32, u32),
+        size: (u32, u32, u32),
         target_file: &mut Staged,
         faults: lumicraft_io::Faults,
         stages: Option<&SourceStages<'_>>,
     ) -> Result<u64, ServiceError> {
-        let (width, height) = size;
+        let (width, height, _) = size;
         let rgb_bytes = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|pixels| pixels.checked_mul(3))

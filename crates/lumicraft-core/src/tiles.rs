@@ -119,22 +119,18 @@ impl TileGrid {
     /// 不为后续复用而计算完整图（D1）。
     #[must_use]
     pub fn covering(&self, window: PixelRegion) -> Vec<PixelRegion> {
-        let Some((x0, y0, x1, y1)) = clipped_window(window, self.domain) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let first_col = x0 / self.tile_width;
-        let last_col = (x1 - 1) / self.tile_width;
-        let first_row = y0 / self.tile_height;
-        let last_row = (y1 - 1) / self.tile_height;
-        for row in first_row..=last_row {
-            for col in first_col..=last_col {
-                if let Some(tile) = self.tile(col, row) {
-                    out.push(tile);
-                }
-            }
-        }
-        out
+        self.covering_iter(window).collect()
+    }
+
+    /// 不分配描述表地遍历相交块；工作集规划与执行使用同一遍历。
+    pub fn covering_iter(&self, window: PixelRegion) -> impl Iterator<Item = PixelRegion> + '_ {
+        clipped_window(window, self.domain)
+            .into_iter()
+            .flat_map(move |(x0, y0, x1, y1)| {
+                let columns = x0 / self.tile_width..=(x1 - 1) / self.tile_width;
+                (y0 / self.tile_height..=(y1 - 1) / self.tile_height)
+                    .flat_map(move |row| columns.clone().filter_map(move |col| self.tile(col, row)))
+            })
     }
 }
 
@@ -258,7 +254,14 @@ pub fn input_footprint_for(
     tile: PixelRegion,
     conservative: bool,
 ) -> Result<InputFootprint, crate::DocumentError> {
-    if conservative {
+    if conservative
+        || (plan.recipe().has_effective_warp()
+            && (!plan.repair_spots().is_empty()
+                || plan
+                    .recipe()
+                    .skin()
+                    .is_some_and(|skin| skin.spots().iter().any(|spot| spot.donor.is_some()))))
+    {
         return Ok(InputFootprint::global(tile, source));
     }
     let geometry = plan.geometry(source)?;
@@ -274,33 +277,41 @@ pub fn input_footprint_for(
             crate::SKIN_HALO
         } else {
             0
-        })
-        // C16：形变把 W 像素反查到 q=A(M(w))，读集要外扩逆位移的最大幅度，
-        // 否则贴在块边的 taps 会读到过期缓存或块外未完成的前序结果。
-        .saturating_add(plan.recipe().warp().map_or(0, |binding| {
-            crate::warp::displacement_pad(binding.object().max_displacement())
-        }));
-    let in_grid = match plan.target {
-        RenderTarget::Region(_) | RenderTarget::Full => geometry.output_region_to_grid(tile),
-        RenderTarget::Fit { .. } => {
-            // Fit 的块在 Fit 格上：先用完整 Fit 相位映回 O，再按 O→G→S 反查。
-            let fit = plan.output_extent(source)?;
-            let output = geometry.output();
-            let in_output = fit_region_to_output(tile, fit, output);
-            geometry.output_region_to_grid(in_output)
+        });
+    let in_grid = tile_in_grid(plan, source, &geometry, tile)?;
+    let w = reprojection_window(&geometry, in_grid).unwrap_or_else(|| whole(source));
+    let footprint = plan.recipe().warp().map_or(w, |binding| {
+        crate::warp::WarpRead::new(binding.object(), w).source_region(w, source)
+    });
+    // 带前序块时核心先按固定 S 块栅格对齐，再为其读取 halo。
+    let aligned = if plan.recipe().has_effective_warp()
+        && (plan.neighborhood_ops().is_some() || plan.recipe().skin().is_some())
+    {
+        let (bw, bh) = (
+            crate::neighborhood::BLOCK_WIDTH,
+            crate::neighborhood::BLOCK_HEIGHT,
+        );
+        let x = footprint.x / bw * bw;
+        let y = footprint.y / bh * bh;
+        let x1 = (footprint.x + footprint.width)
+            .div_ceil(bw)
+            .saturating_mul(bw)
+            .min(source.width);
+        let y1 = (footprint.y + footprint.height)
+            .div_ceil(bh)
+            .saturating_mul(bh)
+            .min(source.height);
+        PixelRegion {
+            x,
+            y,
+            width: x1 - x,
+            height: y1 - y,
         }
-    };
-    // 直角（含四分之一转）走精确整数足迹，不外扩 taps；细转才用带 ±1 的保守
-    // source_footprint 覆盖双线性所有 taps。这是 D2 "纯直角整数重排、细转覆盖 taps"。
-    let footprint = if plan.framing().angle_tenths == 0 {
-        exact_source_footprint(&geometry, in_grid).unwrap_or_else(|| whole(source))
     } else {
-        geometry
-            .source_footprint(in_grid)
-            .unwrap_or_else(|| whole(source))
+        footprint
     };
-    let padded = pad(footprint, halo, source);
-    let kind = if halo > 0 {
+    let padded = pad(aligned, halo, source);
+    let kind = if halo > 0 || footprint != w {
         FootprintKind::FiniteNeighborhood
     } else if !geometry.framing().is_neutral() {
         FootprintKind::Reprojection
@@ -313,6 +324,33 @@ pub fn input_footprint_for(
         kind,
         conservative: false,
     })
+}
+
+fn tile_in_grid(
+    plan: &RenderPlan,
+    source: Extent,
+    geometry: &FrameGeometry,
+    tile: PixelRegion,
+) -> Result<PixelRegion, crate::DocumentError> {
+    let output = match plan.target {
+        RenderTarget::Region(_) | RenderTarget::Full => tile,
+        RenderTarget::Fit { .. } => {
+            fit_region_to_output(tile, plan.output_extent(source)?, geometry.output())
+        }
+    };
+    Ok(geometry.output_region_to_grid(output))
+}
+
+/// G 到离散 W taps：直角保持整像素，细转留出双线性足迹。
+pub(crate) fn reprojection_window(
+    geometry: &FrameGeometry,
+    in_grid: PixelRegion,
+) -> Option<PixelRegion> {
+    if geometry.framing().angle_tenths == 0 {
+        exact_source_footprint(geometry, in_grid)
+    } else {
+        geometry.source_footprint(in_grid)
+    }
 }
 
 /// Fit 格上的块映回 O 格：用块边界像素中心在**完整 Fit 格**上的比例反查，
@@ -509,6 +547,9 @@ pub fn prefix_dependencies(
 ) -> Vec<String> {
     let mut deps = develop_canonical.to_vec();
     for contract in contracts {
+        if contract.stage == "working.geometric_warp" {
+            continue;
+        }
         if contract.stage == "working.local_lut" || contract.stage == "compose.framing" {
             break;
         }
@@ -521,6 +562,7 @@ pub fn prefix_dependencies(
 #[must_use]
 pub fn target_dependencies(
     plan: &RenderPlan,
+    source: Extent,
     grid: &SamplingGrid,
     tile: PixelRegion,
     upstream: &WorkKey,
@@ -541,6 +583,17 @@ pub fn target_dependencies(
     deps.extend(upstream.dependencies.iter().cloned());
     // 与该块相交的局部笔画（含擦除、人物绑定）独立进键：修边增删／撤销只失效相交块。
     deps.push(format!("local:{local_signature}"));
+    if let Some(binding) = plan.recipe().warp() {
+        if let Ok(geometry) = plan.geometry(source)
+            && let Ok(in_grid) = tile_in_grid(plan, source, &geometry, tile)
+            && let Some(w) = reprojection_window(&geometry, in_grid)
+        {
+            crate::warp::WarpRead::new(binding.object(), w).extend_key(&mut deps);
+        } else {
+            // 无法证明局部才用整绑定；接纳和执行仍分别复核真实几何。
+            crate::warp::extend_warp_canonical(&mut deps, binding);
+        }
+    }
     deps
 }
 

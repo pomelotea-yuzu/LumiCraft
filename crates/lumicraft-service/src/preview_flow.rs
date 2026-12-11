@@ -416,14 +416,14 @@ impl EditorService {
         )?;
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。
-        let expected = u64::from(delivered.width())
-            .checked_mul(u64::from(delivered.height()))
+        let expected = u64::from(delivered.image.width())
+            .checked_mul(u64::from(delivered.image.height()))
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or(ServiceError::Fault("frame_size_overflow"))?;
         let lease = self
             .budget
             .try_acquire(BudgetKind::PreviewFrame, expected)?;
-        let pixels = to_srgb8(&delivered, lumicraft_io::AlphaHandling::Keep);
+        let pixels = to_srgb8(&delivered.image, lumicraft_io::AlphaHandling::Keep);
         drop(delivered);
         if u64::try_from(pixels.rgba.len()).unwrap_or(u64::MAX) != expected {
             return Err(ServiceError::Fault("frame_length"));

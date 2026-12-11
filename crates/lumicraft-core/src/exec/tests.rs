@@ -1730,6 +1730,7 @@ fn rotated_fit_with_detail_keeps_opaque_alpha() {
         }),
         ALL,
         None,
+        None,
     )
     .unwrap();
     let worst = out

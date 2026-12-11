@@ -235,21 +235,15 @@ impl EditorService {
             TaskPriority::Normal,
             Duration::from_secs(2),
         )?;
-        let plan = match view.person.as_ref() {
-            Some(attachment) => RenderPlan::compile_with_person_and_local_lut(
-                &view.snapshot,
-                target,
-                &view.inputs,
-                Some(&attachment.binding),
-                view.local_lut.as_ref(),
-            )?,
-            None => RenderPlan::compile_with_local_lut(
-                &view.snapshot,
-                target,
-                &view.inputs,
-                view.local_lut.as_ref(),
-            )?,
-        };
+        let plan = RenderPlan::compile_with_warp(
+            &view.snapshot,
+            target,
+            &view.inputs,
+            view.person.as_ref().map(|attachment| &attachment.binding),
+            view.local_lut.as_ref(),
+            view.skin.as_ref().map(|attachment| &attachment.binding),
+            view.warp.as_ref().map(|attachment| &attachment.binding),
+        )?;
         let delivered = self.render(
             &session.source,
             &bytes,
@@ -264,11 +258,20 @@ impl EditorService {
             view.skin.as_ref().map(|attachment| &attachment.binding),
             view.warp.as_ref().map(|attachment| &attachment.binding),
         )?;
-        let pixels = to_srgb8(&delivered, AlphaHandling::Keep);
-        let expected = u64::from(pixels.width)
-            .checked_mul(u64::from(pixels.height))
+        let expected = u64::from(delivered.image.width())
+            .checked_mul(u64::from(delivered.image.height()))
             .and_then(|value| value.checked_mul(4))
             .ok_or(ServiceError::Fault("frame_size_overflow"))?;
+        let _work_rgba = if plan.recipe().has_effective_warp() {
+            Some(
+                self.budget
+                    .try_acquire(BudgetKind::PreviewFrame, expected)?,
+            )
+        } else {
+            None
+        };
+        let pixels = to_srgb8(&delivered.image, AlphaHandling::Keep);
+        drop(delivered);
         // C31/T08：封包在 RGBA 之外还有 4B 头与 JSON 元数据。按可核对上界
         // 先租完整封包（而不是只租像素），分配前覆盖头+元数据+像素的实际长度。
         let packet_bound = expected

@@ -88,6 +88,12 @@ use export::{ExportGate, ExportTask};
 use external::ExternalBinder;
 use faults::{FaultInjector, FaultPoint};
 
+/// 工作输出随实际最后消费者持租（转 sRGB 后才归还）。
+struct RenderedWork {
+    image: lumicraft_core::WorkingImage,
+    _lease: Option<BudgetLease>,
+}
+
 use preview::{PreviewGate, PreviewIdentity};
 pub use save::{AbandonOutcome, AckOutcome, FailedSave, RetryReject, SaveState};
 use save::{SaveQueue, SaveWorker};
@@ -1798,7 +1804,7 @@ impl EditorService {
         person: Option<&lumicraft_core::PersonMaskBinding>,
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
-    ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
+    ) -> Result<RenderedWork, ServiceError> {
         self.render_with(
             source,
             bytes,
@@ -1834,7 +1840,7 @@ impl EditorService {
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
         lease: &mut Option<&mut LeaseSource<'_>>,
-    ) -> Result<lumicraft_core::WorkingImage, ServiceError> {
+    ) -> Result<RenderedWork, ServiceError> {
         let plan = if let Some(skin) = skin {
             // C16：带皮肤时形变与皮肤共用同一配方（含 BR03 分析Left，仅正式路径）。
             RenderPlan::compile_with_warp(
@@ -1867,6 +1873,15 @@ impl EditorService {
         let working = self.working_for_with(source, bytes, &plan, lease)?;
         let ctx = TraceContext::source(session_label(source));
         let _span = self.trace.timed("execute", ctx);
+        if plan.recipe().has_effective_warp() {
+            if matches!(plan.target, RenderTarget::Fit { .. }) {
+                return self.render_warp_fit(&plan, &working.image, cancel);
+            }
+            // 形变窗口由共享足迹闭合，额度不足不借用旧整图退路。
+            return self
+                .render_tiled_leased(&plan, &working, cancel)?
+                .ok_or(ServiceError::Fault("warp.tiles"));
+        }
         // 有活跃 C08 算子时，执行缓冲在分配前申请 Work 租约（设计 D3）。
         let stages = SourceStages::of(&plan, &working.image);
         let source = Extent::new(working.image.width(), working.image.height());
@@ -1880,15 +1895,18 @@ impl EditorService {
         // 计划里带着裁剪与局部渐变：预览与导出都从同一份 RenderPlan 取值执行。
         // C31：Full/Region 走按依赖复用的块执行；Fit 回退整图。原片重验与票门
         // 已在 render 之前完成，块键只从这份票内 plan 派生，不读当前工作区。
-        if let Some(tiled) = self.render_tiled(&plan, &working, cancel)? {
+        if let Some(tiled) = self.render_tiled_leased(&plan, &working, cancel)? {
             return Ok(tiled);
         }
-        Ok(execute_plan_with_stages(
-            &plan,
-            &working.image,
-            self.budget.config().max_pixels,
-            stages.as_ref(),
-        )?)
+        Ok(RenderedWork {
+            image: execute_plan_with_stages(
+                &plan,
+                &working.image,
+                self.budget.config().max_pixels,
+                stages.as_ref(),
+            )?,
+            _lease: None,
+        })
     }
 
     /// 有活跃 C08 算子时，按 D3 的口径在**分配前**申请 `Work` 租约。
@@ -1952,6 +1970,160 @@ impl EditorService {
         Ok(None)
     }
 
+    fn render_warp_fit(
+        &self,
+        plan: &RenderPlan,
+        input: &lumicraft_core::WorkingImage,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<RenderedWork, ServiceError> {
+        let source = Extent::new(input.width(), input.height());
+        let fit = plan.output_extent(source)?;
+        let runtime = self.budget.config();
+        let choose = |available| -> Result<_, ServiceError> {
+            let mut minimum = None;
+            for (w, h) in lumicraft_core::tiles::tile_size_ladder() {
+                let units = Extent::new(w, h);
+                let (bytes, read_pixels) = lumicraft_core::warp_fit_work(plan, source, units)?;
+                minimum = Some(match minimum {
+                    Some(prev) => bytes.min(prev),
+                    None => bytes,
+                });
+                if u64::from(fit.width) * u64::from(fit.height) <= runtime.max_pixels
+                    && read_pixels <= runtime.max_pixels
+                    && bytes <= available
+                {
+                    return Ok(Ok((units, bytes, read_pixels)));
+                }
+            }
+            Ok(Err(minimum.unwrap_or(u64::MAX)))
+        };
+        let mut selected = choose(self.budget.available(BudgetKind::Work))?;
+        if selected.is_err() {
+            lock(&self.block_cache)?.clear();
+            selected = choose(self.budget.available(BudgetKind::Work))?;
+        }
+        let (units, bytes, reads) = selected.map_err(|minimum| {
+            let held = lumicraft_core::tiles::tile_output_bytes(source.width, source.height)
+                .unwrap_or(u64::MAX);
+            if minimum.saturating_add(held) > runtime.max_work_bytes
+                || u64::from(fit.width) * u64::from(fit.height) > runtime.max_pixels
+            {
+                ServiceError::BudgetOverLimit("work")
+            } else {
+                ServiceError::Budget("work")
+            }
+        })?;
+        let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
+        let stages = SourceStages::of(plan, input).map(|stages| match cancel {
+            Some(cancel) => stages.with_cancel(cancel),
+            None => stages,
+        });
+        self.trace.emit(
+            "warp.fit",
+            TraceContext::source(plan.snapshot.source.as_hex()),
+            0,
+            &format!(
+                "unit={}x{} max_source_pixels={reads} work={bytes}",
+                units.width, units.height
+            ),
+        );
+        let image = lumicraft_core::execute_warp_fit(
+            plan,
+            input,
+            runtime.max_pixels,
+            stages.as_ref(),
+            units,
+        )?;
+        Ok(RenderedWork {
+            image,
+            _lease: Some(lease),
+        })
+    }
+
+    /// 实际 O 块输出与 W→S 暂存的字节数；前序邻域/供体工作缓冲另持请求级租约。
+    fn warp_tile_bytes(
+        plan: &RenderPlan,
+        source: Extent,
+        tile: lumicraft_core::PixelRegion,
+    ) -> Result<(u64, u64), ServiceError> {
+        use lumicraft_core::tiles::tile_output_bytes;
+        let out = tile_output_bytes(tile.width, tile.height)
+            .ok_or(ServiceError::Budget("tile_overflow"))?;
+        let window = lumicraft_core::warp_source_window(plan, source, tile)?;
+        let read = window
+            .map_or(Some(0), |s| tile_output_bytes(s.width, s.height))
+            .ok_or(ServiceError::Budget("warp_read_overflow"))?;
+        Ok((out, read))
+    }
+
+    fn choose_warp_tiles(
+        &self,
+        plan: &RenderPlan,
+        source: Extent,
+        window: lumicraft_core::PixelRegion,
+        output_and_stages: u64,
+    ) -> Result<(lumicraft_core::tiles::TileGrid, BudgetLease), ServiceError> {
+        use lumicraft_core::tiles::{tile_grid_for, tile_output_bytes, tile_size_ladder};
+        let choose = |room| -> Result<_, ServiceError> {
+            let mut minimum = 0;
+            for (w, h) in tile_size_ladder() {
+                let grid = tile_grid_for(plan, source, w, h)?;
+                let mut peak = 0;
+                for tile in grid.covering_iter(window) {
+                    let (out, read) = Self::warp_tile_bytes(plan, source, tile)?;
+                    let bytes = out
+                        .checked_add(read)
+                        .ok_or(ServiceError::Budget("warp_tile_overflow"))?;
+                    peak = peak.max(bytes);
+                }
+                minimum = output_and_stages
+                    .checked_add(peak)
+                    .ok_or(ServiceError::Budget("warp_tile_overflow"))?;
+                if minimum <= room {
+                    return Ok(Ok(grid));
+                }
+            }
+            Ok(Err(minimum))
+        };
+        let mut selected = choose(self.budget.available(BudgetKind::Work))?;
+        if selected.is_err() {
+            lock(&self.block_cache)?.clear();
+            selected = choose(self.budget.available(BudgetKind::Work))?;
+        }
+        let grid = match selected {
+            Ok(grid) => grid,
+            Err(minimum) => {
+                // 明确记录对应工作集申请失败，绝不分配交付画面或回退整图。
+                let error = self
+                    .budget
+                    .try_acquire(BudgetKind::Work, minimum)
+                    .err()
+                    .unwrap_or(ServiceError::Budget("work"));
+                let held = tile_output_bytes(source.width, source.height).unwrap_or(u64::MAX);
+                return Err(
+                    if held.saturating_add(minimum) > self.budget.config().max_work_bytes {
+                        ServiceError::BudgetOverLimit("work")
+                    } else {
+                        error
+                    },
+                );
+            }
+        };
+        let lease = self
+            .budget
+            .try_acquire(BudgetKind::Work, output_and_stages)?;
+        self.trace.emit(
+            "warp.tiles",
+            TraceContext::source(plan.snapshot.source.as_hex()),
+            0,
+            &format!(
+                "tile={}x{} assembled_and_prefix={output_and_stages}",
+                grid.tile_width, grid.tile_height
+            ),
+        );
+        Ok((grid, lease))
+    }
+
     /// C31 · 按固定锚点目标块执行并复用（T05/T06）。
     ///
     /// 只处理成片 O 格上的 `Full` 与 `Region` 目标——这两类的逐块 `Region` 执行拼接
@@ -1964,12 +2136,28 @@ impl EditorService {
     /// # Errors
     ///
     /// 块构造、执行或预算失败。
-    pub fn render_tiled(
+    #[cfg(test)]
+    pub(crate) fn render_tiled(
         &self,
         plan: &RenderPlan,
         working: &Arc<CachedImage>,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<lumicraft_core::WorkingImage>, ServiceError> {
+        Ok(self
+            .render_tiled_leased(plan, working, cancel)?
+            .map(|v| v.image))
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "统一持租、块缓存与拼接的准确执行路径"
+    )]
+    fn render_tiled_leased(
+        &self,
+        plan: &RenderPlan,
+        working: &Arc<CachedImage>,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
         use lumicraft_core::tiles::{
             MIN_TILE_HEIGHT, MIN_TILE_WIDTH, SamplingGrid, prefix_dependencies,
             region_local_signature, target_dependencies, tile_grid_for, tile_output_bytes,
@@ -1981,18 +2169,52 @@ impl EditorService {
             RenderTarget::Fit { .. } => return Ok(None),
         };
         let source = Extent::new(working.image.width(), working.image.height());
-        // T09/C31-03：预算紧时先驱逐自己的驻留块，再按合法阶梯逐级缩小块尺寸，
-        // 选一个"单块输出能装进 Work 可用额度"的最大合法块。缩块只改变执行方式，
-        // 足迹按每块独立反查，拼接像素与整图逐位相等（c31_tile_stitch）。
-        // 连最小合法块都装不下则回退整图（不为块驻留另租额度，低额度下更省）。
-        let Some((tile_width, tile_height)) = self.choose_tile_size()? else {
-            return Ok(None);
+        let warp = plan.recipe().has_effective_warp();
+        let output = plan.geometry(source)?.output();
+        let window = target_window.unwrap_or(lumicraft_core::PixelRegion {
+            x: 0,
+            y: 0,
+            width: output.width,
+            height: output.height,
+        });
+        let (grid, assemble_lease) = if warp {
+            if u64::from(window.width) * u64::from(window.height) > self.budget.config().max_pixels
+            {
+                return Err(ServiceError::BudgetOverLimit("work"));
+            }
+            if window.width == 0
+                || window.height == 0
+                || window
+                    .x
+                    .checked_add(window.width)
+                    .is_none_or(|x| x > output.width)
+                || window
+                    .y
+                    .checked_add(window.height)
+                    .is_none_or(|y| y > output.height)
+            {
+                return Err(ServiceError::Exec(
+                    lumicraft_core::ExecError::RegionOutside {
+                        region: window,
+                        bounds: (output.width, output.height),
+                    },
+                ));
+            }
+            let output_bytes = tile_output_bytes(window.width, window.height)
+                .ok_or(ServiceError::Budget("tiled_output"))?;
+            let work = output_bytes
+                .checked_add(lumicraft_core::warp_source_stage_bytes(plan)?)
+                .ok_or(ServiceError::Budget("warp_tile_overflow"))?;
+            let (grid, lease) = self.choose_warp_tiles(plan, source, window, work)?;
+            (grid, Some(lease))
+        } else {
+            let Some((width, height)) = self.choose_tile_size()? else {
+                return Ok(None);
+            };
+            (tile_grid_for(plan, source, width, height)?, None)
         };
-        debug_assert!(tile_width >= MIN_TILE_WIDTH && tile_height >= MIN_TILE_HEIGHT);
-        let grid =
-            tile_grid_for(plan, source, tile_width, tile_height).map_err(ServiceError::Document)?;
-        // 块执行期的输出字节在分配前预租；在缓存命中路径上不租，命中直接消费共享块。
-        let block_bytes = tile_output_bytes(tile_width, tile_height)
+        debug_assert!(grid.tile_width >= MIN_TILE_WIDTH && grid.tile_height >= MIN_TILE_HEIGHT);
+        let block_bytes = tile_output_bytes(grid.tile_width, grid.tile_height)
             .ok_or(ServiceError::Budget("tile_overflow"))?;
         let grid_desc = SamplingGrid::of(
             &plan.target,
@@ -2003,13 +2225,6 @@ impl EditorService {
             "develop",
             prefix_dependencies(&canonical_develop, &plan.contracts()),
         );
-        // 要交付的块：Full 全部；Region 只取相交块。
-        let tiles: Vec<lumicraft_core::PixelRegion> = match target_window {
-            Some(region) => grid.covering(region),
-            None => (0..grid.rows())
-                .flat_map(|row| (0..grid.columns()).filter_map(move |col| grid.tile(col, row)))
-                .collect(),
-        };
         let mut out = lumicraft_core::WorkingImage::zeros(
             target_window.map_or(grid.domain.width, |r| r.width),
             target_window.map_or(grid.domain.height, |r| r.height),
@@ -2019,19 +2234,23 @@ impl EditorService {
             Some(check) => s.with_cancel(check),
             None => s,
         });
-        for tile in tiles {
+        for tile in grid.covering_iter(window) {
             if cancel.is_some_and(|check| check()) {
                 return Err(ServiceError::Cancelled("tiles"));
             }
             let sig = tile_signature(&grid_desc, tile, plan.framing());
             // 该块足迹：既用于键（只叠加相交笔画），也用于未命中时记入缓存。
-            let footprint =
-                lumicraft_core::tiles::input_footprint_for(plan, source, tile, plan.c08_active())
-                    .map_err(ServiceError::Document)?;
+            let footprint = lumicraft_core::tiles::input_footprint_for(
+                plan,
+                source,
+                tile,
+                !warp && plan.c08_active(),
+            )
+            .map_err(ServiceError::Document)?;
             let local_sig = region_local_signature(plan, footprint.source, source);
             let key = WorkKey::new(
                 "target",
-                target_dependencies(plan, &grid_desc, tile, &upstream, &sig, &local_sig),
+                target_dependencies(plan, source, &grid_desc, tile, &upstream, &sig, &local_sig),
             );
             let block = {
                 let mut cache = lock(&self.block_cache)?;
@@ -2042,7 +2261,35 @@ impl EditorService {
             } else {
                 // 分配前先租本块输出额度；执行成功把同一租约移交给缓存块，命中者
                 // 成为最后持有者后退租。预算不足时在分配前失败，不改精度/效果。
-                let lease = self.budget.try_acquire(BudgetKind::Work, block_bytes)?;
+                let (lease, _warp_scratch) = if warp {
+                    let (out_bytes, read_bytes) = Self::warp_tile_bytes(plan, source, tile)?;
+                    let spec = [(
+                        BudgetKind::Work,
+                        out_bytes
+                            .checked_add(read_bytes)
+                            .ok_or(ServiceError::Budget("warp_tile_overflow"))?,
+                    )];
+                    let mut reservation = match self.budget.reserve(&spec) {
+                        Err(ServiceError::Budget(_)) => {
+                            lock(&self.block_cache)?.clear();
+                            self.budget.reserve(&spec)?
+                        }
+                        other => other?,
+                    };
+                    self.trace.emit("warp.tile_read", TraceContext::source(plan.snapshot.source.as_hex()), 0,
+                        &format!("O={},{},{}x{} prefix={},{},{}x{} source_window_bytes={read_bytes} analytic=1 grid_bytes=0",
+                            tile.x, tile.y, tile.width, tile.height,
+                            footprint.source.x, footprint.source.y, footprint.source.width, footprint.source.height));
+                    (
+                        reservation.take(BudgetKind::Work, out_bytes)?,
+                        Some(reservation),
+                    )
+                } else {
+                    (
+                        self.budget.try_acquire(BudgetKind::Work, block_bytes)?,
+                        None,
+                    )
+                };
                 let region_plan = RenderPlan::for_target(
                     plan.recipe().clone(),
                     &plan.snapshot,
@@ -2057,16 +2304,18 @@ impl EditorService {
                 )?;
                 lock(&self.block_cache)?.insert_with_lease(key, pixels, footprint, lease)
             };
-            // 把块拷到交付窗口的对应位置。Region 目标需要扣掉窗口起点：
-            // 块覆盖相交窗口，块左上可能早于窗口左上，用 saturating_sub 丢弃窗口外的行/列。
-            let (ox, oy) = target_window.map_or((0, 0), |r| (r.x, r.y));
+            // 块可伸出 Region 左/上边；只拷贝真正与交付区域相交的像素。
             for y in 0..piece.image.height() {
-                let dy = tile.y.saturating_add(y).saturating_sub(oy);
+                let Some(dy) = (tile.y + y).checked_sub(window.y) else {
+                    continue;
+                };
                 if dy >= out.height() {
                     continue;
                 }
                 for x in 0..piece.image.width() {
-                    let dx = tile.x.saturating_add(x).saturating_sub(ox);
+                    let Some(dx) = (tile.x + x).checked_sub(window.x) else {
+                        continue;
+                    };
                     if dx >= out.width() {
                         continue;
                     }
@@ -2075,7 +2324,10 @@ impl EditorService {
                 }
             }
         }
-        Ok(Some(out))
+        Ok(Some(RenderedWork {
+            image: out,
+            _lease: assemble_lease,
+        }))
     }
 
     fn working_for(

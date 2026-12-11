@@ -278,3 +278,280 @@ fn warp_tiled_region_matches_whole_and_alpha_survives() {
     // alpha 在形变后仍为 1
     assert_eq!(whole.pixel(32, 24).unwrap()[3], 1.0);
 }
+
+fn local_key(plan: &RenderPlan, tile: PixelRegion) -> Vec<String> {
+    use lumicraft_core::tiles::{
+        SamplingGrid, WorkKey, prefix_dependencies, target_dependencies, tile_signature,
+    };
+    let source = Extent::new(W, H);
+    let grid = SamplingGrid::of(&plan.target, plan.output_extent(source).unwrap());
+    let upstream = WorkKey::new(
+        "develop",
+        prefix_dependencies(&plan.snapshot.canonical_develop(), &plan.contracts()),
+    );
+    let tile_key = tile_signature(&grid, tile, plan.framing());
+    target_dependencies(plan, source, &grid, tile, &upstream, &tile_key, "fixture")
+}
+
+#[test]
+fn local_key_follows_manual_then_auto_and_reuses_unaffected_warm_blocks() {
+    // The probe tile's centre is (25.5, 19.5), outside the automatic support
+    // centred at (20, 19.5). The push sends it left to (23.1, 19.5), inside.
+    let mut object = WarpObject::neutral();
+    object.anchors.push(WarpAnchor {
+        feature: WarpFeature::NoseWidth,
+        center: Point::new(20.0, 19.5),
+        axis: [1.0, 0.0],
+        inner: 2.0,
+        outer: 4.0,
+    });
+    object.controls[1] = 20.0;
+    object.strokes.push(lumicraft_core::LiquifyStroke {
+        radius: 10.0,
+        strength: 0.24,
+        points: vec![Point::new(22.0, 19.5), Point::new(30.0, 19.5)],
+    });
+    let reference = waist_binding(20.0).reference().clone();
+    let p = |o: &WarpObject| {
+        plan(
+            RenderTarget::Full,
+            Some(&WarpBinding::new(o.clone(), reference.clone())),
+        )
+    };
+    let first = p(&object);
+    object.controls[1] = -20.0;
+    let changed = p(&object);
+    object.strokes.clear();
+    let removed = p(&object);
+    let near = PixelRegion {
+        x: 25,
+        y: 19,
+        width: 1,
+        height: 1,
+    };
+    let far = PixelRegion {
+        x: 49,
+        y: 42,
+        width: 7,
+        height: 4,
+    };
+    let neutral = plan(RenderTarget::Full, None);
+    let extent = Extent::new(W, H);
+    assert_ne!(first.imaging_id, changed.imaging_id);
+    assert_ne!(
+        local_key(&first, near),
+        local_key(&changed, near),
+        "must follow M(W) to automatic contribution"
+    );
+    assert_ne!(
+        local_key(&changed, near),
+        local_key(&removed, near),
+        "old stroke dependency must disappear"
+    );
+    assert_eq!(local_key(&removed, near), local_key(&neutral, near));
+    for q in [&first, &changed, &removed] {
+        assert_eq!(local_key(q, far), local_key(&neutral, far));
+        assert_eq!(
+            input_footprint_for(q, extent, far, false).unwrap().source,
+            far
+        );
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    reason = "单一夹具串联参考、交界数值、分块与适窗"
+)]
+fn warp_discrete_alpha_and_fine_rotation_match_whole_grid_reference() {
+    use lumicraft_core::{CropRect, FrameGeometry};
+    let source = Extent::new(W, H);
+    let mut snap = snapshot();
+    snap.framing = Framing {
+        quarter_turns: 0,
+        angle_tenths: 130,
+    };
+    snap.crop = Some(CropRect {
+        x: 17,
+        y: 14,
+        width: 35,
+        height: 31,
+    });
+    let geometry = FrameGeometry::new(source, snap.framing, snap.crop).unwrap();
+    let mut original = WorkingImage::zeros(W, H).unwrap();
+    for y in 0..H {
+        for x in 0..W {
+            // Non-symmetric pattern with HDR and two non-opaque source values.
+            original.set_pixel(
+                x,
+                y,
+                [
+                    1.1 + ((x * 13 + y * 7) % 31) as f32 * 0.05,
+                    ((x * 7 + y * 11) % 37) as f32 / 50.0,
+                    ((x * 19 + y * 5) % 23) as f32 / 28.0,
+                    if (x + y * 3) % 5 == 0 { 0.33 } else { 0.82 },
+                ],
+            );
+        }
+    }
+    let mut object = WarpObject::neutral();
+    object.strokes.push(lumicraft_core::LiquifyStroke {
+        radius: 7.0,
+        strength: 0.18,
+        points: vec![Point::new(25.5, 23.5), Point::new(38.5, 23.5)],
+    });
+    object.anchors.push(WarpAnchor {
+        feature: WarpFeature::NoseWidth,
+        center: Point::new(32.0, 23.0),
+        axis: [1.0, 0.0],
+        inner: 4.0,
+        outer: 9.0,
+    });
+    object.controls[1] = 27.0;
+    let binding = WarpBinding::new(object, waist_binding(20.0).reference().clone());
+    let build = |target| {
+        RenderPlan::compile_with_warp(
+            &snap,
+            target,
+            &[],
+            Some(&person()),
+            None,
+            None,
+            Some(&binding),
+        )
+        .unwrap()
+    };
+    let full = execute_plan(&build(RenderTarget::Full), &original, u64::MAX).unwrap();
+    // 独立物化整张 W（只在测试）。手推解析式针对固定水平线，自动解析式针对固定横轴；
+    // 未调用实际 WarpField、分块足迹、tile 或缓存接口。
+    let inverse = |x: f64, y: f64| {
+        let d = (x - x.clamp(25.5, 38.5)).hypot(y - 23.5);
+        let t = (1.0 - d / 7.0).max(0.0);
+        let m = x - 1.26 * t * t * (3.0 - 2.0 * t);
+        let r = (m - 32.0).hypot(y - 23.0);
+        (
+            m - 0.135 * (m - 32.0) * ((9.0 - r) / 5.0).clamp(0.0, 1.0),
+            y,
+        )
+    };
+    let mut w = WorkingImage::zeros(W, H).unwrap();
+    for y in 0..H {
+        for x in 0..W {
+            let (sx, sy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let (qx, qy) = inverse(sx, sy);
+            w.set_pixel(x, y, reference_taps(&original, qx, qy, false));
+        }
+    }
+    let (ow, oh) = (full.width(), full.height());
+    let mut reference = WorkingImage::zeros(ow, oh).unwrap();
+    for y in 0..oh {
+        for x in 0..ow {
+            let p = geometry.output_pixel_center_to_source(x, y);
+            let expect = reference_taps(&w, p.x, p.y, true);
+            reference.set_pixel(x, y, expect);
+            assert_near_pixel(full.pixel(x, y).unwrap(), expect);
+        }
+    }
+    let probe = geometry.grid_to_output(geometry.source_to_grid(Point::new(31.5, 24.5)));
+    let (x, y) = (probe.x.floor() as u32, probe.y.floor() as u32);
+    let p = geometry.output_pixel_center_to_source(x, y);
+    let (qx, qy) = inverse(p.x, p.y);
+    let direct = reference_taps(&original, qx, qy, false);
+    assert!((full.pixel(x, y).unwrap()[0] - direct[0]).abs() > 0.04);
+    assert!(w.pixel(34, 24).unwrap()[0] > 1.0);
+    assert!((0.33..0.82).contains(&w.pixel(34, 24).unwrap()[3]));
+    for step in [7, 11] {
+        for y in (0..oh).step_by(step) {
+            for x in (0..ow).step_by(step) {
+                let t = PixelRegion {
+                    x,
+                    y,
+                    width: (ow - x).min(step as u32),
+                    height: (oh - y).min(step as u32),
+                };
+                let p = build(RenderTarget::Region(t));
+                let r = execute_plan(&p, &original, u64::MAX).unwrap();
+                for j in 0..t.height {
+                    for i in 0..t.width {
+                        assert_eq!(r.pixel(i, j), full.pixel(x + i, y + j));
+                    }
+                }
+            }
+        }
+    }
+    let fit = execute_plan(
+        &build(RenderTarget::Fit {
+            width: 22,
+            height: 19,
+        }),
+        &original,
+        u64::MAX,
+    )
+    .unwrap();
+    let expected = lumicraft_core::execute(
+        &reference,
+        &RenderTarget::Fit {
+            width: 22,
+            height: 19,
+        },
+        u64::MAX,
+    )
+    .unwrap();
+    assert_eq!(
+        (fit.width(), fit.height()),
+        (expected.width(), expected.height())
+    );
+    let fit_plan = build(RenderTarget::Fit {
+        width: 22,
+        height: 19,
+    });
+    let downsized =
+        lumicraft_core::execute_warp_fit(&fit_plan, &original, u64::MAX, None, Extent::new(5, 6))
+            .unwrap();
+    assert_eq!(
+        downsized.as_slice(),
+        fit.as_slice(),
+        "small fit work units preserve accumulation order"
+    );
+    for y in 0..fit.height() {
+        for x in 0..fit.width() {
+            assert_near_pixel(fit.pixel(x, y).unwrap(), expected.pixel(x, y).unwrap());
+        }
+    }
+}
+
+fn assert_near_pixel(actual: [f32; 4], expected: [f32; 4]) {
+    for (a, b) in actual.into_iter().zip(expected) {
+        assert!((a - b).abs() <= 2e-6, "{actual:?} != {expected:?}");
+    }
+}
+
+fn reference_taps(image: &WorkingImage, x: f64, y: f64, legacy: bool) -> [f32; 4] {
+    let axis = |v: f64, size: u32| {
+        let f = (v - 0.5).clamp(0.0, f64::from(size - 1));
+        let i = f as u32;
+        [(i, 1.0 - f.fract()), ((i + 1).min(size - 1), f.fract())]
+    };
+    let mut sum = [0.0; 4];
+    for (column, u) in axis(x, image.width()) {
+        for (row, v) in axis(y, image.height()) {
+            let px = image.pixel(column, row).unwrap();
+            let a = f64::from(px[3]);
+            let mass = a * u * v;
+            for c in 0..3 {
+                sum[c] += mass * f64::from(px[c]);
+            }
+            sum[3] += if legacy { mass * a } else { mass };
+        }
+    }
+    if sum[3] == 0.0 {
+        return [0.0; 4];
+    }
+    [
+        (sum[0] / sum[3]) as f32,
+        (sum[1] / sum[3]) as f32,
+        (sum[2] / sum[3]) as f32,
+        sum[3] as f32,
+    ]
+}
