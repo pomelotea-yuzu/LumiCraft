@@ -21,6 +21,7 @@ pub mod composite_test;
 /// C19 · 合成素材绑定与方案内确认（与 C06 构图回执模块分开）。
 pub mod compositing;
 pub mod composition;
+pub mod depth;
 pub mod error;
 pub mod export;
 mod export_exec;
@@ -457,6 +458,10 @@ pub struct EditorService {
     auto_slot: Mutex<auto_mask::AutoSlot>,
     /// C18 隔离测试接线：产品路径只使用系统 Vision 与随包模型。
     auto_provider: Mutex<Option<Arc<dyn auto_mask::AutoProvider>>>,
+    /// C21 当前代次的深度候选；确认提交后才转成档库中的不可变对象。
+    depth_slot: Mutex<depth::DepthSlot>,
+    /// C21 隔离测试接线：产品路径只使用随包 Core ML 深度模型。
+    depth_provider: Mutex<Option<Arc<dyn depth::DepthProvider>>>,
     /// C17 当前代次的美妆候选集；确认提交后才转成档库中的不可变对象。
     makeup_slot: Mutex<makeup::MakeupSlotState>,
     /// C17 隔离测试接线：合成美妆供应者；产品路径只使用 Vision 适配。
@@ -542,6 +547,8 @@ impl EditorService {
             skin_provider: Mutex::new(None),
             auto_slot: Mutex::new(auto_mask::AutoSlot::default()),
             auto_provider: Mutex::new(None),
+            depth_slot: Mutex::new(depth::DepthSlot::default()),
+            depth_provider: Mutex::new(None),
             makeup_slot: Mutex::new(makeup::MakeupSlotState::default()),
             makeup_provider: Mutex::new(None),
             warp_slot: Mutex::new(crate::warp::WarpSlotState::default()),

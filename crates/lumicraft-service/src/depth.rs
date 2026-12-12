@@ -1,0 +1,591 @@
+//! C21 · 深度候选的离线供给：把已校验的 S 显影前缀适配到随包 Core ML 深度模型，
+//! 产出规范相对逆深度栅格（含有效域与引导亮度），供候选点焦与确认落库使用。
+//!
+//! 只接收方向已校正的 SDR RGBA 代理；等比缩放与中灰铺边在 Rust 侧完成并随解释版本冻结。
+//! 模型输出为 518×392 fp16 逆深度；P02/P98 归一、近常量拒绝与定点编码在 Rust 侧版本化。
+//! Core 只收规范深度对象，不认识平台张量、fp16 位或模型权重。
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments,
+    reason = "代理尺寸与深度格定点编码由固定 518×392 边界钳制，集中在本模块"
+)]
+
+use std::ffi::{c_char, c_void};
+use std::fmt::Debug;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lumicraft_core::{
+    ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageRect, RenderPlan, RenderTarget,
+};
+
+use crate::analysis::{self, AnalysisDecision, AnalysisTicket as SlotTicket};
+use crate::budget::{BudgetKind, BudgetLease};
+use crate::error::ServiceError;
+use crate::person::ProxyImage;
+use crate::{EditorService, TaskClass, TaskPriority, lock};
+
+/// 模型固定输入/输出：官方 Core ML 包为 4:3 的 518×392（非 518×518 方形）。
+pub const DEPTH_W: u32 = 518;
+pub const DEPTH_H: u32 = 392;
+/// 铺边中灰（SDR sRGB）：竖图等比缩放后左右补 0.46，横图上下补，避免拉伸。
+const PAD_GRAY: u8 = 117; // round(0.46 * 255)
+/// 近常量结果的健全性门槛（不是置信度）：(P98-P02)/max(|P98|,|P02|,1e-6) < 0.04 拒绝。
+const FLAT_SPREAD: f32 = 0.04;
+/// 解释版本标签：模型 + 预处理 + 归一化 + 铺边策略的任一变化都要递增。
+const DEPTH_INTERPRETATION: &str = "dadiv2s.f16.518x392.pad046.p02p98.r1";
+
+#[allow(unsafe_code)]
+type DepthCallback = unsafe extern "C" fn(c_uint, c_uint, *const f32, *mut c_void);
+use std::ffi::c_uint;
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn lc_depth_capabilities(version_out: *mut c_char, cap: usize) -> i32;
+    fn lc_depth_estimate(
+        rgba: *const u8,
+        width: c_uint,
+        height: c_uint,
+        callback: DepthCallback,
+        ctx: *mut c_void,
+    ) -> i32;
+}
+
+/// 一次深度估计的原始结果（模型坐标 518×392，含有效域）。
+#[derive(Debug, Clone)]
+pub struct RawDepth {
+    /// 归一到 [0,1] 的相对逆深度（越大越近），无效格为 0 但由 `valid` 区分。
+    pub depth: Vec<f32>,
+    /// 每格是否落在真实图域（铺边格为 false，不计分位、不可点焦）。
+    pub valid: Vec<bool>,
+    pub width: u32,
+    pub height: u32,
+    /// 有效图域在 518×392 内的整数半开矩形。
+    pub rect: CoverageRect,
+    /// 有效区 P02/P98（归一后），供诊断与方向核对。
+    pub p02: f32,
+    pub p98: f32,
+}
+
+/// 深度供应者的窄接口；产品构建只有随包 Core ML，测试可注入合成供应者。
+pub trait DepthProvider: Send + Sync + Debug {
+    fn version(&self) -> String;
+    /// # Errors
+    /// `unavailable`／`no_result`／`invalid_result` 三种稳定状态，不退化成平面深度。
+    fn estimate(&self, proxy: &ProxyImage) -> Result<RawDepth, crate::error::ServiceError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoreMlDepthProvider;
+
+impl CoreMlDepthProvider {
+    #[must_use]
+    pub fn version() -> String {
+        let mut buffer = [0u8; 256];
+        #[cfg(target_os = "macos")]
+        {
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = lc_depth_capabilities(buffer.as_mut_ptr().cast::<c_char>(), buffer.len());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let text = b"coreml.unsupported-platform\0";
+            buffer[..text.len()].copy_from_slice(text);
+        }
+        let end = buffer
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(buffer.len());
+        let base = String::from_utf8_lossy(&buffer[..end]);
+        format!("{DEPTH_INTERPRETATION}/{base}")
+    }
+
+    #[must_use]
+    pub fn available() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            #[allow(unsafe_code)]
+            unsafe {
+                let mut buffer = [0u8; 256];
+                lc_depth_capabilities(buffer.as_mut_ptr().cast::<c_char>(), buffer.len()) == 0
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+}
+
+/// 把 SDR 代理等比缩放到 518×392 内并以中灰铺边，返回 RGBA 与有效矩形。
+///
+/// 与 T01 探针一致：scale=min(W/pw,H/ph)，居中，短边补 `PAD_GRAY`。
+#[must_use]
+pub fn fit_proxy(proxy: &ProxyImage) -> (Vec<u8>, CoverageRect) {
+    let (pw, ph) = (proxy.width, proxy.height);
+    let scale = (f64::from(DEPTH_W) / f64::from(pw)).min(f64::from(DEPTH_H) / f64::from(ph));
+    let fw = (f64::from(pw) * scale).round().max(1.0) as u32;
+    let fh = (f64::from(ph) * scale).round().max(1.0) as u32;
+    let fw = fw.min(DEPTH_W);
+    let fh = fh.min(DEPTH_H);
+    let ox = (DEPTH_W - fw) / 2;
+    let oy = (DEPTH_H - fh) / 2;
+    let mut rgba = vec![PAD_GRAY; (DEPTH_W as usize) * (DEPTH_H as usize) * 4];
+    // 逐目标像素双线性反采样源代理；源代理本身是 sRGB8。
+    for ty in 0..fh {
+        for tx in 0..fw {
+            let sx = (f64::from(tx) + 0.5) / f64::from(fw) * f64::from(pw);
+            let sy = (f64::from(ty) + 0.5) / f64::from(fh) * f64::from(ph);
+            let ix = (sx.floor() as u32).min(pw - 1);
+            let iy = (sy.floor() as u32).min(ph - 1);
+            let src = ((iy * pw + ix) as usize) * 4;
+            let dst = (((oy + ty) * DEPTH_W + (ox + tx)) as usize) * 4;
+            rgba[dst..dst + 4].copy_from_slice(&proxy.rgba[src..src + 4]);
+        }
+    }
+    let rect = CoverageRect {
+        x0: ox,
+        y0: oy,
+        x1: ox + fw,
+        y1: oy + fh,
+    };
+    (rgba, rect)
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn collect_depth(
+    width: c_uint,
+    height: c_uint,
+    samples: *const f32,
+    ctx: *mut c_void,
+) {
+    if samples.is_null() || ctx.is_null() {
+        return;
+    }
+    let _ = (width, height);
+    let values = unsafe { &mut *(ctx.cast::<Vec<f32>>()) };
+    let count = (width as usize).saturating_mul(height as usize);
+    let borrowed = unsafe { std::slice::from_raw_parts(samples, count) };
+    values.clear();
+    values.extend_from_slice(borrowed);
+}
+
+impl DepthProvider for CoreMlDepthProvider {
+    fn version(&self) -> String {
+        Self::version()
+    }
+
+    #[allow(unsafe_code, reason = "平台桥接只在受界的 518×392 缓冲上调用")]
+    fn estimate(&self, proxy: &ProxyImage) -> Result<RawDepth, crate::error::ServiceError> {
+        if !Self::available() {
+            return Err(crate::error::ServiceError::Fault(
+                "depth.provider_unavailable",
+            ));
+        }
+        let (rgba, rect) = fit_proxy(proxy);
+        let mut values: Vec<f32> = Vec::new();
+        let ctx = std::ptr::from_mut(&mut values).cast::<c_void>();
+        let code =
+            unsafe { lc_depth_estimate(rgba.as_ptr(), DEPTH_W, DEPTH_H, collect_depth, ctx) };
+        match code {
+            0 => {}
+            1 => {
+                return Err(crate::error::ServiceError::Fault(
+                    "depth.provider_unavailable",
+                ));
+            }
+            2 => return Err(crate::error::ServiceError::Fault("depth.no_result")),
+            5 => return Err(crate::error::ServiceError::Fault("depth.invalid_result")),
+            _ => return Err(crate::error::ServiceError::Fault("depth.provider_failed")),
+        }
+        normalize_raw(&values, rect)
+    }
+}
+
+/// 对模型原始浮点深度做有效域 P02/P98 归一与近常量拒绝。
+///
+/// 只在有效图域内取分位；铺边格标无效、不计分位、不可点焦。归一采用参照自身的
+/// P02/P98 并夹紧到 [0,1]，与 T01 预登记口径一致。
+/// # Errors
+/// 尺寸/矩形非法、非有限值或有效域近常量时返回稳定错误码。
+pub fn normalize_raw(
+    values: &[f32],
+    rect: CoverageRect,
+) -> Result<RawDepth, crate::error::ServiceError> {
+    let count = (DEPTH_W as usize) * (DEPTH_H as usize);
+    if values.len() != count
+        || rect.x0 >= rect.x1
+        || rect.y0 >= rect.y1
+        || rect.x1 > DEPTH_W
+        || rect.y1 > DEPTH_H
+    {
+        return Err(crate::error::ServiceError::Fault("depth.invalid_result"));
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(crate::error::ServiceError::Fault("depth.invalid_result"));
+    }
+    // 有效域内取 P02/P98。
+    let mut valid_samples: Vec<f32> =
+        Vec::with_capacity(rect.width() as usize * rect.height() as usize);
+    for y in rect.y0 as usize..rect.y1 as usize {
+        valid_samples.extend_from_slice(
+            &values
+                [y * DEPTH_W as usize + rect.x0 as usize..y * DEPTH_W as usize + rect.x1 as usize],
+        );
+    }
+    if valid_samples.is_empty() {
+        return Err(crate::error::ServiceError::Fault("depth.no_result"));
+    }
+    valid_samples.sort_by(f32::total_cmp);
+    let at = |p: f32| -> f32 {
+        let idx = ((valid_samples.len() - 1) as f32 * p).round() as usize;
+        valid_samples[idx.min(valid_samples.len() - 1)]
+    };
+    let (lo, hi) = (at(0.02), at(0.98));
+    let spread = (hi - lo).abs() / lo.abs().max(hi.abs()).max(1e-6);
+    if spread < FLAT_SPREAD {
+        return Err(crate::error::ServiceError::Fault("depth.no_result"));
+    }
+    let span = hi - lo;
+    let mut norm = vec![0.0f32; count];
+    let mut valid = vec![false; count];
+    for y in rect.y0 as usize..rect.y1 as usize {
+        for x in rect.x0 as usize..rect.x1 as usize {
+            let i = y * DEPTH_W as usize + x;
+            norm[i] = ((values[i] - lo) / span).clamp(0.0, 1.0);
+            valid[i] = true;
+        }
+    }
+    Ok(RawDepth {
+        depth: norm,
+        valid,
+        width: DEPTH_W,
+        height: DEPTH_H,
+        rect,
+        p02: lo,
+        p98: hi,
+    })
+}
+
+/// 把规范深度栅格编码为存档 BLOB：每格 u16 深度码（0 无效）+ u8 SDR 线性亮度引导。
+/// 只存有效图域内的格，按行优先；`rect` 在元数据里，读取时按 checked 实长还原。
+#[must_use]
+pub fn encode_raster(raw: &RawDepth) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.rect.width() as usize * raw.rect.height() as usize * 3);
+    for y in raw.rect.y0 as usize..raw.rect.y1 as usize {
+        for x in raw.rect.x0 as usize..raw.rect.x1 as usize {
+            let i = y * DEPTH_W as usize + x;
+            let code = lumicraft_core::encode_depth(raw.depth[i]);
+            // 引导亮度：这里用深度归一值占位；真实 SDR 线性亮度由调用方从实际
+            // 显影前缀的 S taps 填入（T05 接线），本函数只固化编码布局。
+            let luma = (raw.depth[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.extend_from_slice(&code.to_le_bytes());
+            out.push(luma);
+        }
+    }
+    out
+}
+
+/// 一次深度估计的候选票：只活在当前代次槽里，确认成功后才转成档库对象。
+#[derive(Debug, Clone)]
+pub(crate) struct DepthCandidate {
+    pub(crate) ticket: SlotTicket,
+    pub(crate) key: AnalysisRequestKey,
+    pub(crate) raw: RawDepth,
+    pub(crate) provider_version: String,
+    /// 租约持有到候选被替换或会话退出，避免缓冲被提前复用。
+    pub(crate) _leases: Vec<Arc<BudgetLease>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DepthSlot {
+    pub(crate) candidate: Option<DepthCandidate>,
+}
+
+impl EditorService {
+    /// 隔离测试注入合成深度供应者；产品构建没有安装入口。
+    #[doc(hidden)]
+    pub fn set_depth_provider_for_test(
+        &self,
+        provider: Arc<dyn DepthProvider>,
+    ) -> Result<(), crate::error::ServiceError> {
+        self.depth_provider
+            .lock()
+            .map_err(|_| ServiceError::Fault("lock.depth_provider"))?
+            .replace(provider);
+        Ok(())
+    }
+
+    /// 按需为当前照片估计深度候选。浏览不写编辑、不进存档。
+    ///
+    /// 复用 C14/C18 的分析代次仲裁与 C32 分析准入：同键就绪直接复用、同键在途报忙、
+    /// 异键在途报忙；额度不足在加载/调用前拒绝，调用计数不增。
+    ///
+    /// # Errors
+    /// 无会话、预算不足、代次失效或供应者不可用；业务三态由调用方读 `reason`。
+    pub fn request_depth(&self) -> Result<DepthRequest, ServiceError> {
+        let (key, decision, session, provider_version) = {
+            let version = self
+                .depth_provider
+                .lock()
+                .map_err(|_| ServiceError::Fault("lock.depth_provider"))?
+                .as_ref()
+                .map_or_else(CoreMlDepthProvider::version, |p| p.version());
+            let mut state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &session.source,
+                ledger.confirmed(),
+                ledger.revision(),
+            );
+            let upstream = snapshot.upstream_only();
+            upstream.validate_params()?;
+            let mut key = analysis::canonical_request(
+                upstream.source.as_hex(),
+                &upstream.develop_key(),
+                session.source.effective_size,
+                &version,
+            );
+            key.result_type = DEPTH_RESULT_TYPE.to_string();
+            key.spec_version = ANALYSIS_SPEC_VERSION;
+            let activation = state.activation_id;
+            let decision = state.analysis.request(key.clone(), activation);
+            (key, decision, session, version)
+        };
+        let ticket = match decision {
+            AnalysisDecision::Ready(ticket) => {
+                let slot = lock(&self.depth_slot)?;
+                if let Some(candidate) = slot.candidate.as_ref().filter(|c| c.ticket == ticket) {
+                    return Ok(DepthRequest::from_candidate(candidate));
+                }
+                return Err(ServiceError::Stale("depth.candidates"));
+            }
+            AnalysisDecision::BusyTicket(_) | AnalysisDecision::Busy(_) => {
+                return Err(ServiceError::Busy("depth.analysis"));
+            }
+            AnalysisDecision::Start(ticket) => ticket,
+        };
+        let admit_key = format!("depth:{}", key.identity());
+        let _permit = match self.admit_task(
+            TaskClass::Analysis,
+            admit_key,
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(2),
+        ) {
+            Ok(permit) => permit,
+            Err(error) => {
+                let _ = lock(&self.state)?
+                    .analysis
+                    .finish(&ticket, Err(error.stable_code()));
+                return Err(error);
+            }
+        };
+        let outcome = self.prepare_depth(&session, &ticket, &key, &provider_version);
+        match outcome {
+            Ok(candidate) => {
+                let accepted = {
+                    let mut state = lock(&self.state)?;
+                    let accepted = state.analysis.finish(&ticket, Ok(()));
+                    if accepted {
+                        lock(&self.depth_slot)?.candidate = Some(candidate.clone());
+                    }
+                    accepted
+                };
+                if !accepted {
+                    return Err(ServiceError::Stale("depth.generation"));
+                }
+                Ok(DepthRequest::from_candidate(&candidate))
+            }
+            Err(error) => {
+                let stable = error.stable_code();
+                let _ = lock(&self.state)?
+                    .analysis
+                    .finish(&ticket, Err(stable.clone()));
+                Ok(DepthRequest::failure(&key, &provider_version, &stable))
+            }
+        }
+    }
+
+    fn prepare_depth(
+        &self,
+        session: &Arc<crate::Session>,
+        ticket: &SlotTicket,
+        key: &AnalysisRequestKey,
+        provider_version: &str,
+    ) -> Result<DepthCandidate, ServiceError> {
+        let snapshot = self.snapshot_of_confirmed()?;
+        let plan = RenderPlan::compile(&snapshot.upstream_only(), RenderTarget::Full)?;
+        if plan.develop_key() != key.develop_key {
+            return Err(ServiceError::Stale("depth.develop"));
+        }
+        let bytes = session.verified()?;
+        let working = self.working_for(&session.source, &bytes, &plan)?;
+        let size = (working.image.width(), working.image.height());
+        if size != key.source_size {
+            return Err(ServiceError::Stale("depth.source_size"));
+        }
+        let srgb = lumicraft_io::to_srgb8(
+            &working.image,
+            lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
+        );
+        let proxy = crate::person::downscale(&srgb);
+        // 额度：代理字节（可精确计量）+ 518×392 输出与栅格走 Work/External；
+        // 框架冷加载部分由 C21 专属 External 额度承担（T07 提升并登记实测值）。
+        let proxy_bytes = u64::from(proxy.width)
+            .checked_mul(u64::from(proxy.height))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(ServiceError::Budget("depth_proxy_overflow"))?;
+        let proxy_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, proxy_bytes)?);
+        let raw = {
+            let guard = self
+                .depth_provider
+                .lock()
+                .map_err(|_| ServiceError::Fault("lock.depth_provider"))?;
+            match guard.as_ref() {
+                Some(provider) => provider.estimate(&proxy),
+                None => CoreMlDepthProvider.estimate(&proxy),
+            }
+        }?;
+        let result_bytes = u64::from(raw.width)
+            .checked_mul(u64::from(raw.height))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64))
+            .ok_or(ServiceError::Budget("depth_result_overflow"))?;
+        let result_lease = Arc::new(
+            self.budget
+                .try_acquire(BudgetKind::External, result_bytes)?,
+        );
+        Ok(DepthCandidate {
+            ticket: ticket.clone(),
+            key: key.clone(),
+            raw,
+            provider_version: provider_version.to_string(),
+            _leases: vec![proxy_lease, result_lease],
+        })
+    }
+}
+
+/// 深度估计结果的任务回执：成功时带规范深度摘要，失败时带稳定原因码。
+#[derive(Debug, Clone)]
+pub struct DepthRequest {
+    pub key: String,
+    pub provider: String,
+    pub reason: String,
+    /// 有效域 P02/P98，成功时可核对方向；失败时为 0。
+    pub p02: f32,
+    pub p98: f32,
+    pub rect: Option<CoverageRect>,
+}
+
+impl DepthRequest {
+    fn from_candidate(candidate: &DepthCandidate) -> Self {
+        Self {
+            key: candidate.key.identity(),
+            provider: candidate.provider_version.clone(),
+            reason: String::new(),
+            p02: candidate.raw.p02,
+            p98: candidate.raw.p98,
+            rect: Some(candidate.raw.rect),
+        }
+    }
+
+    fn failure(key: &AnalysisRequestKey, provider: &str, reason: &str) -> Self {
+        Self {
+            key: key.identity(),
+            provider: provider.to_string(),
+            reason: reason.to_string(),
+            p02: 0.0,
+            p98: 0.0,
+            rect: None,
+        }
+    }
+}
+
+/// 深度分析请求键的结果类型标签。
+pub const DEPTH_RESULT_TYPE: &str = "depth.relative.v1";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy(w: u32, h: u32) -> ProxyImage {
+        ProxyImage {
+            rgba: vec![128; (w * h * 4) as usize],
+            width: w,
+            height: h,
+        }
+    }
+
+    #[test]
+    fn fit_proxy_keeps_aspect_and_pads() {
+        let (rgba, rect) = fit_proxy(&proxy(300, 600));
+        assert_eq!(rgba.len(), (DEPTH_W as usize) * (DEPTH_H as usize) * 4);
+        // 竖图：fit 196×392，左右各铺 (518-196)/2=161
+        assert_eq!(rect.width(), 196);
+        assert_eq!(rect.height(), DEPTH_H);
+        assert_eq!(rect.x0, 161);
+        assert_eq!(rect.y0, 0);
+        // 铺边位置是中灰
+        assert_eq!(rgba[0], PAD_GRAY);
+    }
+
+    #[test]
+    fn normalize_rejects_near_constant_and_keeps_valid_domain() {
+        let count = (DEPTH_W * DEPTH_H) as usize;
+        let rect = CoverageRect {
+            x0: 100,
+            y0: 0,
+            x1: 200,
+            y1: 50,
+        };
+        // 铺边区随机大值，有效区线性梯度；分位只取有效区。
+        let mut values = vec![1.0f32; count];
+        for y in 0..50usize {
+            for x in 100..200usize {
+                values[y * DEPTH_W as usize + x] = x as f32 / 100.0;
+            }
+        }
+        let raw = normalize_raw(&values, rect).unwrap();
+        assert!(!raw.valid[0]);
+        assert!(raw.valid[49 * DEPTH_W as usize + 150]);
+        assert!(raw.depth[49 * DEPTH_W as usize + 100] <= raw.depth[49 * DEPTH_W as usize + 199]);
+        // 近常量有效区拒绝
+        let flat = vec![0.5f32; count];
+        assert!(normalize_raw(&flat, rect).is_err());
+    }
+
+    #[test]
+    fn encode_raster_layout() {
+        let count = (DEPTH_W * DEPTH_H) as usize;
+        let mut depth = vec![0.5f32; count];
+        let valid = vec![true; count];
+        let rect = CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: 2,
+            y1: 1,
+        };
+        depth[0] = 0.0;
+        depth[1] = 1.0;
+        let raw = RawDepth {
+            depth,
+            valid,
+            width: DEPTH_W,
+            height: DEPTH_H,
+            rect,
+            p02: 0.0,
+            p98: 1.0,
+        };
+        let bytes = encode_raster(&raw);
+        assert_eq!(bytes.len(), 2 * 3);
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 0);
+        assert_eq!(u16::from_le_bytes([bytes[3], bytes[4]]), 65535);
+    }
+}

@@ -1,0 +1,44 @@
+{
+  "kind": "depth-anything-v2-small-coreml-f16",
+  "result_version": 1,
+  "input": {
+    "name": "image",
+    "size": [518, 392],
+    "color": "rgb",
+    "fit": "aspect-preserve-pad-0.46-srgb",
+    "normalized_in_model": true
+  },
+  "output": {
+    "name": "depth",
+    "size": [518, 392],
+    "format": "one_component_float16_relative_inverse_depth"
+  },
+  "postprocess": {
+    "normalize": "valid-domain P02/P98 clamp 0..1",
+    "flat_reject_spread": 0.04,
+    "invalid_code": 0,
+    "depth_mapping": "d=(code-1)/65534"
+  },
+  "license": "apache-2.0",
+  "interpretation": "dadiv2s.f16.518x392.pad046.p02p98.r1",
+  "upstream": {
+    "repo": "https://github.com/DepthAnything/Depth-Anything-V2",
+    "checkpoint": "depth_anything_v2_vits.pth",
+    "checkpoint_license": "Apache-2.0",
+    "note": "Base/Large/Giant are CC-BY-NC and are not used."
+  },
+  "derived": {
+    "repo": "https://huggingface.co/apple/coreml-depth-anything-v2-small",
+    "variant": "DepthAnythingV2SmallF16.mlpackage",
+    "upstream_abs_rel": 0.0089,
+    "files": {
+      "DepthAnythingV2SmallF16.mlpackage/Data/com.apple.CoreML/model.mlmodel": "44ac97a3efcfd52113183fb2862ff59cd0368e9ec2e30a90a54980dd11407042",
+      "DepthAnythingV2SmallF16.mlpackage/Data/com.apple.CoreML/weights/weight.bin": "fa60d9b6a155734f59029ebb882fd54e549bfaee3539c1a9cbd2cbbab64a0fed"
+    }
+  },
+  "budget": {
+    "note": "框架冷加载实测 RSS 增量约 187 MiB（M5 Pro，.cpuAndGPU，断网），由 C21 专属 External 额度承担；T01 结论见 artifacts/c21-verification/probe/T01-conclusion.md。",
+    "framework_external_reserve_bytes": 268435456
+  },
+  "runtime_resource": "apps/desktop/src-tauri/resources/DepthSmall.mlmodelc"
+}

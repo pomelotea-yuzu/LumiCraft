@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=skin_vision_bridge.m");
     println!("cargo:rerun-if-changed=warp_vision_bridge.m");
     println!("cargo:rerun-if-changed=sky_coreml_bridge.m");
+    println!("cargo:rerun-if-changed=depth_coreml_bridge.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -19,6 +20,7 @@ fn main() {
         "skin_vision_bridge.m",
         "warp_vision_bridge.m",
         "sky_coreml_bridge.m",
+        "depth_coreml_bridge.m",
     ] {
         let object = std::path::Path::new(&out_dir).join(source.replace(".m", ".o"));
         let status = std::process::Command::new("clang")
