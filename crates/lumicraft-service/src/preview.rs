@@ -88,6 +88,8 @@ pub struct PreviewTask {
     pub warp: Option<crate::warp::WarpAttachment>,
     /// C18：随票持有的主体／天空覆盖；执行侧只认这里的附件。
     pub auto: Option<crate::auto_mask::AutoAttachment>,
+    /// C21：随票持有的确认深度附件；执行侧只认这里的附件。
+    pub lens: Option<crate::lens::LensAttachment>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
     pub analysis_binding: Option<lumicraft_core::AnalysisBinding>,
 }
@@ -407,6 +409,7 @@ impl PreviewGate {
             analysis_binding,
             person,
             auto: None,
+            lens: None,
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
@@ -422,6 +425,21 @@ impl PreviewGate {
         let attach = |task: &mut PreviewTask| {
             if task.seq == seq {
                 task.auto = auto.cloned();
+            }
+        };
+        if let Some(task) = self.in_flight.as_mut() {
+            attach(task);
+        }
+        if let Some(task) = self.pending.as_mut() {
+            attach(task);
+        }
+    }
+
+    /// C21：给刚入队的预览票挂上确认深度附件。只按序号匹配，不改其他冻结字段。
+    pub fn bind_lens(&mut self, seq: u64, lens: Option<&crate::lens::LensAttachment>) {
+        let attach = |task: &mut PreviewTask| {
+            if task.seq == seq {
+                task.lens = lens.cloned();
             }
         };
         if let Some(task) = self.in_flight.as_mut() {

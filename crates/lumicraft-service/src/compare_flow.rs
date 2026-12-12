@@ -282,6 +282,7 @@ impl EditorService {
             view.warp.as_ref().map(|attachment| &attachment.binding),
             view.makeup.as_ref().map(|attachment| &attachment.binding),
             view.auto.as_ref(),
+            None,
         )?;
         let expected = u64::from(delivered.image.width())
             .checked_mul(u64::from(delivered.image.height()))

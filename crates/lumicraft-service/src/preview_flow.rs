@@ -126,7 +126,9 @@ impl EditorService {
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
         let auto = crate::auto_mask::resolve_auto_attachments(self, &snapshot)?;
-        let plan = RenderPlan::compile_with_auto_masks(
+        // C21：深度附件随确切方案从档库解析；与执行端共用同一份绑定编 plan_id。
+        let lens = self.resolve_lens_attachment(&snapshot)?;
+        let plan = RenderPlan::compile_with_lens_blur(
             &snapshot,
             target,
             &inputs,
@@ -137,6 +139,8 @@ impl EditorService {
             makeup.as_ref().map(|attachment| &attachment.binding),
             auto.as_ref()
                 .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+            None,
+            lens.as_ref().map(|attachment| &attachment.ops),
         )?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
@@ -158,6 +162,7 @@ impl EditorService {
         gate.bind_person(seq, person.as_ref());
         gate.bind_warp(seq, warp.as_ref());
         gate.bind_auto(seq, auto.as_ref());
+        gate.bind_lens(seq, lens.as_ref());
         Ok(decision)
     }
 
@@ -341,7 +346,9 @@ impl EditorService {
         // 最终入队复核：慢准备／编译期间代次若已推进，旧准备一律作废。
         self.verify_preview_context(&identity)?;
         let auto = crate::auto_mask::resolve_auto_attachments(self, &snapshot)?;
-        let plan = RenderPlan::compile_with_auto_masks(
+        // C21：深度附件随确切方案从档库解析；与执行端共用同一份绑定编 plan_id。
+        let lens = self.resolve_lens_attachment(&snapshot)?;
+        let plan = RenderPlan::compile_with_lens_blur(
             &snapshot,
             target,
             &inputs,
@@ -352,6 +359,8 @@ impl EditorService {
             makeup.as_ref().map(|attachment| &attachment.binding),
             auto.as_ref()
                 .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+            None,
+            lens.as_ref().map(|attachment| &attachment.ops),
         )?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
@@ -373,6 +382,7 @@ impl EditorService {
         gate.bind_person(seq, person.as_ref());
         gate.bind_warp(seq, warp.as_ref());
         gate.bind_auto(seq, auto.as_ref());
+        gate.bind_lens(seq, lens.as_ref());
         Ok(decision)
     }
 
@@ -443,6 +453,7 @@ impl EditorService {
             task.warp.as_ref().map(|attachment| &attachment.binding),
             task.makeup.as_ref().map(|attachment| &attachment.binding),
             task.auto.as_ref(),
+            task.lens.as_ref(),
         )?;
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。

@@ -42,6 +42,7 @@ mod frame_flow;
 pub mod frame_ledger;
 pub mod gesture;
 pub mod ledger;
+pub mod lens;
 pub mod lut;
 mod lut_trial;
 pub mod makeup;
@@ -1557,6 +1558,7 @@ impl EditorService {
         warp: Option<&lumicraft_core::WarpBinding>,
         makeup: Option<&lumicraft_core::MakeupBinding>,
         auto: Option<&auto_mask::AutoAttachment>,
+        lens: Option<&lens::LensAttachment>,
     ) -> Result<RenderedWork, ServiceError> {
         self.render_with(
             source,
@@ -1573,13 +1575,14 @@ impl EditorService {
             warp,
             makeup,
             auto,
+            lens,
             &mut None,
         )
     }
 
     /// C32：与 [`Self::render`] 相同，额外接受已获准任务的租约来源，让工作图分配
     /// 从准入预留拆借而非重复申请。既有调用点走 [`Self::render`] 传 `None`。
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn render_with(
         &self,
         source: &SourceRef,
@@ -1596,6 +1599,7 @@ impl EditorService {
         warp: Option<&lumicraft_core::WarpBinding>,
         makeup: Option<&lumicraft_core::MakeupBinding>,
         auto: Option<&auto_mask::AutoAttachment>,
+        lens: Option<&lens::LensAttachment>,
         lease: &mut Option<&mut LeaseSource<'_>>,
     ) -> Result<RenderedWork, ServiceError> {
         // C19：合成绑定只从这份快照（已冻结的方案内容）解析，主体消费者复用同一次
@@ -1603,8 +1607,22 @@ impl EditorService {
         let auto_bindings = auto.map_or(&[][..], |attachment| attachment.bindings.as_slice());
         let composition =
             self.resolve_composition_binding(snapshot, auto_bindings, source.effective_size)?;
-        let plan = if composition.is_some() || skin.is_some() || makeup.is_some() || auto.is_some()
-        {
+        let plan = if let Some(lens) = lens {
+            // C21：有确认深度附件时用含镜头虚化的最宽入口；与请求端同一份绑定编身份。
+            RenderPlan::compile_with_lens_blur(
+                snapshot,
+                target,
+                inputs,
+                person,
+                local_lut,
+                skin,
+                warp,
+                makeup,
+                auto_bindings,
+                composition.as_ref().map(|attachment| &attachment.binding),
+                Some(&lens.ops),
+            )?
+        } else if composition.is_some() || skin.is_some() || makeup.is_some() || auto.is_some() {
             // C18/C19：统一到含自动区的最宽正式入口；合成绑定为 None 时该入口与旧链等价。
             RenderPlan::compile_with_composition(
                 snapshot,

@@ -220,3 +220,71 @@ fn undo_restore_switches_lens_reference() {
     assert!(!slot.enabled);
     assert_eq!(slot.strength_percent, 40);
 }
+
+#[test]
+fn confirmed_depth_resolves_to_lens_plan_step() {
+    use lumicraft_service::EditorService;
+    use lumicraft_service::depth::DEPTH_RESULT_TYPE;
+
+    let root = dir("resolve");
+    let s: EditorService = service(&root, true);
+    assert!(s.request_depth().unwrap().provider.contains("synthetic"));
+    let confirmed = s.confirm_depth(0.5, 0.5, 60, false).unwrap();
+    let doc = s.document().unwrap();
+    assert!(doc.lens_blur.as_ref().unwrap().is_effective());
+
+    // 快照随确认文档带出 lens_blur 段；resolve 从档库装配 LensOps。
+    // 只解析 lens 段，用最小快照（source 细节不影响 lens 解析）。
+    let snapshot = lumicraft_core::ImagingSnapshot {
+        source: lumicraft_core::SourceIdentity::new("aa"),
+        source_kind: lumicraft_core::SourceKind::Ordinary,
+        params: lumicraft_core::ParamSet::default(),
+        crop: None,
+        local_regions: Vec::new(),
+        repair_spots: Vec::new(),
+        framing: lumicraft_core::Framing::NEUTRAL,
+        curves: lumicraft_core::Curves::default(),
+        color_mix: lumicraft_core::ColorMix::default(),
+        external_refs: Vec::new(),
+        local_lut: None,
+        composition: None,
+        film_style: None,
+        lens_blur: doc.lens_blur.clone(),
+        versions: lumicraft_core::ImageVersions {
+            engine: lumicraft_core::ENGINE_VERSION.into(),
+            source_interpretation: "1".into(),
+            raw_mapping: None,
+            codec_policy: "2".into(),
+        },
+        revision: s.revision().unwrap(),
+    };
+    let attachment = s.resolve_lens_attachment(&snapshot).unwrap().unwrap();
+    assert_eq!(attachment.ops.focus_depth, confirmed.focus_depth);
+    assert_eq!(attachment.ops.strength_percent, 60);
+    assert!(!attachment.ops.raster.is_empty());
+
+    // 用与预览请求同一入口编译：plan 含 LensBlur 步骤、身份随焦点/强度变化。
+    let plan_b = lumicraft_core::RenderPlan::compile_with_lens_blur(
+        &snapshot,
+        lumicraft_core::RenderTarget::Full,
+        &[],
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        None,
+        Some(&attachment.ops),
+    )
+    .unwrap();
+    assert!(plan_b.steps.contains(&lumicraft_core::PlanStep::LensBlur));
+
+    // 强度归零后 resolve 为 None（合法旁路，不解析对象）。
+    s.set_depth_settings(false, 0).unwrap();
+    let doc0 = s.document().unwrap();
+    let mut snap0 = snapshot;
+    snap0.lens_blur = doc0.lens_blur.clone();
+    assert!(s.resolve_lens_attachment(&snap0).unwrap().is_none());
+    let _ = DEPTH_RESULT_TYPE;
+}
