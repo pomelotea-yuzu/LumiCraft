@@ -1292,6 +1292,9 @@ impl EditDocument {
         if let Some(style) = self.film_style.as_ref() {
             parts.extend(style.canonical());
         }
+        if let Some(slot) = self.lens_blur.as_ref() {
+            parts.extend(slot.canonical());
+        }
         parts
     }
 

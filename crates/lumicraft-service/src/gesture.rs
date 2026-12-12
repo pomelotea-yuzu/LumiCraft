@@ -87,6 +87,10 @@ pub enum EditPatch {
     /// C20：按分量合并胶片段；未选分量保留目标原值。
     /// 选中分量的段版本与强度在归一前严格校验。
     Film(lumicraft_core::FilmPatchParts),
+    /// C21：一个方案的镜头虚化槽整体替换；`None` 表示移除段。
+    /// 焦点、强度、开关与解释引用由 `EditDocument::validate` 统一把关，
+    /// 坏段（未知版本/越界）即使全关也拒绝。
+    LensBlur(Option<lumicraft_core::LensBlurSlot>),
     /// 当前手势的最新一笔目标；索引固定为起笔前笔迹数，更新草稿不累加。
     Liquify {
         index: usize,
@@ -1122,6 +1126,14 @@ fn apply_patch(
                 .validate()
                 .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
             next = next.with_film_style(Some(style));
+        }
+        EditPatch::LensBlur(slot) => {
+            // 严格校验在归一之前；坏段即使全关也不落地。
+            if let Some(slot) = slot.as_ref() {
+                slot.validate()
+                    .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+            }
+            next = next.with_lens_blur(slot.clone());
         }
         EditPatch::Liquify { index, stroke } => {
             let mut slot = doc

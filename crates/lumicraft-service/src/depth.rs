@@ -16,10 +16,11 @@
 use std::ffi::{c_char, c_void};
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lumicraft_core::{
-    ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageRect, RenderPlan, RenderTarget,
+    ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageRect, DEPTH_OBJECT_VERSION, DepthObjectRef,
+    LENS_OPERATOR_VERSION, LensBlurSlot, RenderPlan, RenderTarget,
 };
 
 use crate::analysis::{self, AnalysisDecision, AnalysisTicket as SlotTicket};
@@ -276,20 +277,40 @@ pub fn normalize_raw(
 /// 把规范深度栅格编码为存档 BLOB：每格 u16 深度码（0 无效）+ u8 SDR 线性亮度引导。
 /// 只存有效图域内的格，按行优先；`rect` 在元数据里，读取时按 checked 实长还原。
 #[must_use]
-pub fn encode_raster(raw: &RawDepth) -> Vec<u8> {
+pub fn encode_raster(raw: &RawDepth, proxy_rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.rect.width() as usize * raw.rect.height() as usize * 3);
     for y in raw.rect.y0 as usize..raw.rect.y1 as usize {
         for x in raw.rect.x0 as usize..raw.rect.x1 as usize {
             let i = y * DEPTH_W as usize + x;
             let code = lumicraft_core::encode_depth(raw.depth[i]);
-            // 引导亮度：这里用深度归一值占位；真实 SDR 线性亮度由调用方从实际
-            // 显影前缀的 S taps 填入（T05 接线），本函数只固化编码布局。
-            let luma = (raw.depth[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let luma = linear_luma_at(proxy_rgba, i);
             out.extend_from_slice(&code.to_le_bytes());
             out.push(luma);
         }
     }
     out
+}
+
+fn srgb_to_linear(c: u8) -> f32 {
+    let v = f32::from(c) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// 从适配后代理的 SDR 线性亮度取 u8 引导；铺边格仍写中灰亮度，但深度码为 0（无效）。
+#[must_use]
+pub fn linear_luma_at(proxy_rgba: &[u8], index: usize) -> u8 {
+    let p = index * 4;
+    if p + 2 >= proxy_rgba.len() {
+        return 0;
+    }
+    let y = 0.2126 * srgb_to_linear(proxy_rgba[p])
+        + 0.7152 * srgb_to_linear(proxy_rgba[p + 1])
+        + 0.0722 * srgb_to_linear(proxy_rgba[p + 2]);
+    (y.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// 一次深度估计的候选票：只活在当前代次槽里，确认成功后才转成档库对象。
@@ -299,6 +320,8 @@ pub(crate) struct DepthCandidate {
     pub(crate) key: AnalysisRequestKey,
     pub(crate) raw: RawDepth,
     pub(crate) provider_version: String,
+    /// 适配后的 518×392 SDR RGBA，确认时据此取 SDR 线性亮度引导（D2）。
+    pub(crate) proxy_rgba: Vec<u8>,
     /// 租约持有到候选被替换或会话退出，避免缓冲被提前复用。
     pub(crate) _leases: Vec<Arc<BudgetLease>>,
 }
@@ -437,6 +460,8 @@ impl EditorService {
             lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
         );
         let proxy = crate::person::downscale(&srgb);
+        // 适配后的代理确定性重算一次并保留，供确认时取引导亮度；estimate 内部同法适配。
+        let (proxy_rgba, _) = fit_proxy(&proxy);
         // 额度：代理字节（可精确计量）+ 518×392 输出与栅格走 Work/External；
         // 框架冷加载部分由 C21 专属 External 额度承担（T07 提升并登记实测值）。
         let proxy_bytes = u64::from(proxy.width)
@@ -467,9 +492,276 @@ impl EditorService {
             key: key.clone(),
             raw,
             provider_version: provider_version.to_string(),
+            proxy_rgba,
             _leases: vec![proxy_lease, result_lease],
         })
     }
+
+    /// 在候选深度上点焦并确认：一次事务把深度对象与方案修订原子落库。
+    ///
+    /// `focus_x`/`focus_y` 是深度栅格 518×392 的归一化坐标（与 D1 适配版本同源）；
+    /// 焦深从候选在该点的有效邻域取中值。焦点无效、候选/头过期或写失败都不落库、
+    /// 不发布修订，确认/历史/出票仍指旧确认。
+    ///
+    /// # Errors
+    /// 候选过期、焦点落在无效域、方案并发更新或档库写失败。
+    #[allow(clippy::too_many_lines)]
+    pub fn confirm_depth(
+        &self,
+        focus_x: f32,
+        focus_y: f32,
+        strength_percent: u8,
+        replace: bool,
+    ) -> Result<DepthConfirm, ServiceError> {
+        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if !focus_x.is_finite()
+            || !focus_y.is_finite()
+            || !(0.0..1.0).contains(&focus_x)
+            || !(0.0..1.0).contains(&focus_y)
+        {
+            return Err(ServiceError::Fault("depth.focus"));
+        }
+        let (candidate, live, revision, variant_id, document, versions, binding, archive, expected) = {
+            let state = lock(&self.state)?;
+            let slot = lock(&self.depth_slot)?;
+            let candidate = slot
+                .candidate
+                .as_ref()
+                .filter(|c| {
+                    c.ticket.activation == state.activation_id
+                        && c.ticket.generation == state.analysis.generation
+                        && state.analysis.key.as_ref() == Some(&c.key)
+                })
+                .cloned()
+                .ok_or(ServiceError::Stale("depth.candidates"))?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.is_frozen() {
+                return Err(ServiceError::Stale("frozen"));
+            }
+            if ledger
+                .confirmed()
+                .lens_blur
+                .as_ref()
+                .is_some_and(|slot| !slot.object_id.is_empty())
+                && !replace
+            {
+                return Err(ServiceError::Stale("depth.replace_required"));
+            }
+            let variant_id = state
+                .variant
+                .as_ref()
+                .map_or_else(String::new, |v| v.variant_id.clone());
+            let binding = state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let expected_token = archive.variant_revision_token(
+                &binding,
+                (!variant_id.is_empty()).then_some(variant_id.as_str()),
+            )?;
+            let upstream = lumicraft_io::snapshot_with_document(
+                &state
+                    .session
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .source,
+                ledger.confirmed(),
+                ledger.revision(),
+            )
+            .upstream_only();
+            (
+                candidate,
+                state
+                    .analysis
+                    .key
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .clone(),
+                ledger.revision(),
+                variant_id,
+                ledger.confirmed().clone(),
+                upstream.versions.clone(),
+                binding,
+                archive,
+                expected_token,
+            )
+        };
+        if candidate.key != live {
+            return Err(ServiceError::Stale("depth.input"));
+        }
+        let focus_depth = sample_focus_depth(&candidate.raw, focus_x, focus_y)?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let object_id = format!(
+            "depth-{nanos:016x}-{}",
+            OBJECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        let mut confirmed = document.clone();
+        let slot = LensBlurSlot {
+            version: lumicraft_core::LENS_SEGMENT_VERSION,
+            object_id: object_id.clone(),
+            interpretation: LENS_OPERATOR_VERSION,
+            focus_x,
+            focus_y,
+            focus_depth,
+            enabled: true,
+            strength_percent,
+        };
+        slot.validate()
+            .map_err(|_| ServiceError::Fault("depth.segment"))?;
+        confirmed = confirmed.with_lens_blur(Some(slot));
+        let source_kind = lock(&self.state)?
+            .session
+            .as_ref()
+            .ok_or(ServiceError::NoSession)?
+            .source
+            .source_kind();
+        confirmed.validate(
+            (candidate.key.source_size.0, candidate.key.source_size.1),
+            source_kind,
+        )?;
+        let save_versions = versions.for_document(&confirmed);
+        let raster = encode_raster(&candidate.raw, &candidate.proxy_rgba);
+        let content_hex = lumicraft_core::digest_bytes(&raster);
+        let reference = DepthObjectRef {
+            object_id: object_id.clone(),
+            version: DEPTH_OBJECT_VERSION,
+            interpretation: LENS_OPERATOR_VERSION,
+            model_signature: candidate.provider_version.clone(),
+            source_hex: candidate.key.source_hex.clone(),
+            develop_key: candidate.key.develop_key.clone(),
+            source_width: DEPTH_W,
+            source_height: DEPTH_H,
+            rect: candidate.raw.rect,
+            content_hex,
+        };
+        let stored = crate::archive::StoredDepthObject::new(reference, raster.into())?;
+        let saved = {
+            let mut state = lock(&self.state)?;
+            let depth_slot = lock(&self.depth_slot)?;
+            if state.activation_id != candidate.ticket.activation
+                || state.binding.as_ref() != Some(&binding)
+                || state.variant.as_ref().map_or("", |v| v.variant_id.as_str()) != variant_id
+                || !depth_slot.candidate.as_ref().is_some_and(|active| {
+                    active.ticket == candidate.ticket && active.key == candidate.key
+                })
+                || state.analysis.key.as_ref() != Some(&live)
+            {
+                return Err(ServiceError::Stale("depth.confirm_context"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.is_frozen()
+                || ledger.revision() != revision
+                || ledger.gesture_owned()
+                || ledger.confirmed() != &document
+            {
+                return Err(ServiceError::Stale("depth.confirm_revision"));
+            }
+            if !self.queue.settle(Duration::ZERO)
+                || self.queue.failed_for_binding(&binding, revision).is_some()
+            {
+                return Err(ServiceError::Busy("depth.confirm_save"));
+            }
+            let saved = archive.save_lens_confirmation(
+                &binding,
+                (!variant_id.is_empty()).then_some(variant_id.as_str()),
+                expected.map(|_| revision),
+                revision + 1,
+                &confirmed,
+                &save_versions,
+                &stored,
+            )?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &state
+                    .session
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .source,
+                &confirmed,
+                revision + 1,
+            );
+            snapshot.validate_params()?;
+            state
+                .ledger
+                .as_mut()
+                .ok_or(ServiceError::NoSession)?
+                .publish_exact(confirmed, saved.revision, revision)?;
+            state.revision = saved.revision;
+            if let Some(variant) = state.variant.as_mut() {
+                variant.variant_id.clone_from(&variant_id);
+                variant.revision_token.clone_from(&saved.revision_token);
+            }
+            drop(depth_slot);
+            state.committed = Some(snapshot);
+            self.queue.attach(binding, Some(saved.revision), variant_id);
+            self.analysis_invalidate_locked(&mut state);
+            saved
+        };
+        lock(&self.depth_slot)?.candidate = None;
+        self.sync_preview_generations();
+        Ok(DepthConfirm {
+            object_id,
+            revision: saved.revision,
+            focus_depth,
+        })
+    }
+
+    /// 一次性设置已确认深度的强度与开关（不重估、不重写深度对象）。
+    /// 走草稿/确认链：手势松手或单次开关各推进一个修订。
+    ///
+    /// # Errors
+    /// 无段、坏段、令牌失效或冻结。
+    pub fn set_depth_settings(
+        &self,
+        enabled: bool,
+        strength_percent: u8,
+    ) -> Result<crate::CommitOutcome, ServiceError> {
+        let current = self.document().and_then(|doc| doc.lens_blur);
+        let mut slot = current.ok_or(ServiceError::Stale("depth.no_confirmation"))?;
+        slot.enabled = enabled;
+        slot.strength_percent = strength_percent;
+        slot.validate()
+            .map_err(|_| ServiceError::Fault("depth.segment"))?;
+        let token = self.begin_gesture()?;
+        self.draft_apply(token, &[crate::EditPatch::LensBlur(Some(slot))])?;
+        self.draft_commit(token)
+    }
+
+    /// 丢弃当前未确认的深度候选（取消、切图、切方案或输入变化时调用）。
+    ///
+    /// # Errors
+    /// 候选槽锁不可用时返回错误。
+    pub fn cancel_depth_candidate(&self) -> Result<(), ServiceError> {
+        lock(&self.depth_slot)?.candidate = None;
+        Ok(())
+    }
+}
+
+/// 焦点处焦深：从候选有效邻域取中值；落在无效域则拒绝（不可点焦）。
+fn sample_focus_depth(raw: &RawDepth, focus_x: f32, focus_y: f32) -> Result<f32, ServiceError> {
+    let x = (focus_x * DEPTH_W as f32).round() as usize;
+    let y = (focus_y * DEPTH_H as f32).round() as usize;
+    let mut values = Vec::new();
+    for dy in -2isize..=2 {
+        for dx in -2isize..=2 {
+            let xx = x.saturating_add_signed(dx).min((DEPTH_W - 1) as usize);
+            let yy = y.saturating_add_signed(dy).min((DEPTH_H - 1) as usize);
+            let i = yy * DEPTH_W as usize + xx;
+            if raw.valid[i] {
+                values.push(raw.depth[i]);
+            }
+        }
+    }
+    if values.is_empty() {
+        return Err(ServiceError::Fault("depth.focus_invalid"));
+    }
+    values.sort_by(f32::total_cmp);
+    Ok(values[values.len() / 2])
 }
 
 /// 深度估计结果的任务回执：成功时带规范深度摘要，失败时带稳定原因码。
@@ -506,6 +798,14 @@ impl DepthRequest {
             rect: None,
         }
     }
+}
+
+/// 确认落库回执：对象 ID、新修订与焦点处焦深。
+#[derive(Debug, Clone)]
+pub struct DepthConfirm {
+    pub object_id: String,
+    pub revision: u64,
+    pub focus_depth: f32,
 }
 
 /// 深度分析请求键的结果类型标签。
@@ -583,7 +883,8 @@ mod tests {
             p02: 0.0,
             p98: 1.0,
         };
-        let bytes = encode_raster(&raw);
+        let proxy = vec![0u8; (DEPTH_W * DEPTH_H * 4) as usize];
+        let bytes = encode_raster(&raw, &proxy);
         assert_eq!(bytes.len(), 2 * 3);
         assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 0);
         assert_eq!(u16::from_le_bytes([bytes[3], bytes[4]]), 65535);

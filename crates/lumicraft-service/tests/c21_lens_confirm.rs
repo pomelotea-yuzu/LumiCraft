@@ -1,0 +1,222 @@
+//! C21-01/02 · 点焦确认事务、强度/启停、撤销与冷开恢复。
+//! 合成供应者只在测试里安装；真实供应者与画质由 T03/T12 单独取证。
+
+#![allow(
+    unsafe_code,
+    clippy::unwrap_used,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lumicraft_core::{DEPTH_OBJECT_VERSION, LENS_DOCUMENT_SCHEMA_VERSION};
+use lumicraft_service::depth::{DEPTH_H, DEPTH_W, DepthProvider, RawDepth};
+use lumicraft_service::error::ServiceError;
+use lumicraft_service::person::ProxyImage;
+use lumicraft_service::{EditorService, ServiceError as SvcError};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+fn dir(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let p = std::env::temp_dir().join(format!("lumicraft-c21-{tag}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+fn source(path: &Path) {
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+    let img = RgbaImage::from_fn(32, 24, |x, y| {
+        image::Rgba([30 + x as u8 * 6, 40 + y as u8 * 8, 60, 255])
+    });
+    let mut bytes = Vec::new();
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png)
+        .unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+#[derive(Debug)]
+struct SyntheticDepth;
+impl DepthProvider for SyntheticDepth {
+    fn version(&self) -> String {
+        "synthetic.depth.confirm.r1".into()
+    }
+    fn estimate(&self, _proxy: &ProxyImage) -> Result<RawDepth, ServiceError> {
+        let count = (DEPTH_W * DEPTH_H) as usize;
+        // 背景 0.3，中央人形区域 0.8：焦点在人形处取到 0.8，背景 0.3。
+        let mut depth = vec![0.3f32; count];
+        let rect = lumicraft_core::CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: DEPTH_W,
+            y1: DEPTH_H,
+        };
+        for y in 100..300usize {
+            for x in 160..360usize {
+                depth[y * DEPTH_W as usize + x] = 0.8;
+            }
+        }
+        Ok(RawDepth {
+            depth,
+            valid: vec![true; count],
+            width: DEPTH_W,
+            height: DEPTH_H,
+            rect,
+            p02: 0.3,
+            p98: 0.8,
+        })
+    }
+}
+
+fn service(root: &Path, with_provider: bool) -> EditorService {
+    let s = EditorService::new();
+    s.attach_archive(&root.join("workspace")).unwrap();
+    let img = root.join("sample.png");
+    source(&img);
+    s.open_group(&[img]).unwrap();
+    if with_provider {
+        s.set_depth_provider_for_test(Arc::new(SyntheticDepth))
+            .unwrap();
+    }
+    s
+}
+
+#[test]
+fn confirm_then_settings_and_cold_restore() {
+    let root = dir("confirm");
+    let s = service(&root, true);
+    let req = s.request_depth().unwrap();
+    assert_eq!(req.reason, "");
+    // 焦点落在中央人形（模型坐标 0.5,0.5 -> 259,196，在人形区内）
+    let confirmed = s.confirm_depth(0.5, 0.5, 60, false).unwrap();
+    assert!(confirmed.object_id.starts_with("depth-"));
+    assert!((confirmed.focus_depth - 0.8).abs() < 1e-5);
+    let doc = s.document().unwrap();
+    assert_eq!(doc.schema, LENS_DOCUMENT_SCHEMA_VERSION);
+    let slot = doc.lens_blur.as_ref().unwrap();
+    assert!(slot.enabled);
+    assert_eq!(slot.strength_percent, 60);
+    assert!((slot.focus_depth - 0.8).abs() < 1e-5);
+
+    // 深度对象已原子落库
+    let stored = s
+        .archive()
+        .unwrap()
+        .load_depth_object(&confirmed.object_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.reference.version, DEPTH_OBJECT_VERSION);
+    assert_eq!(stored.raster.len(), (DEPTH_W * DEPTH_H * 3) as usize);
+
+    // 只改强度/启停：不重写对象，修订推进
+    let rev_before = s.revision().unwrap();
+    let v1 = slot.version;
+    s.set_depth_settings(false, 35).unwrap();
+    let doc2 = s.document().unwrap();
+    let slot2 = doc2.lens_blur.as_ref().unwrap();
+    assert!(!slot2.enabled);
+    assert_eq!(slot2.strength_percent, 35);
+    assert_eq!(slot2.object_id, slot.object_id);
+    assert_eq!(slot2.focus_depth, slot.focus_depth);
+    assert_eq!(slot2.version, v1);
+    assert!(s.revision().unwrap() > rev_before);
+    // 对象仍是同一份，未被改写
+    assert!(
+        s.archive()
+            .unwrap()
+            .load_depth_object(&confirmed.object_id)
+            .unwrap()
+            .is_some()
+    );
+
+    // 冷开：无供应者也能恢复确认段与设置
+    s.close_archive().unwrap();
+    let reopened = service(&root, false);
+    let restored = reopened.document().unwrap();
+    let rslot = restored.lens_blur.as_ref().unwrap();
+    assert_eq!(rslot.object_id, slot.object_id);
+    assert!(!rslot.enabled);
+    assert_eq!(rslot.strength_percent, 35);
+    // 冷开后仍可续改设置（不重估）
+    reopened.set_depth_settings(true, 50).unwrap();
+    assert!(
+        reopened
+            .document()
+            .unwrap()
+            .lens_blur
+            .as_ref()
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn replace_required_and_cancel_candidate() {
+    let root = dir("replace");
+    let s = service(&root, true);
+    s.request_depth().unwrap();
+    s.confirm_depth(0.5, 0.5, 50, false).unwrap();
+    // 再估一次候选，未声明替换时确认应拒绝
+    s.request_depth().unwrap();
+    let err = s.confirm_depth(0.5, 0.5, 50, false).unwrap_err();
+    assert!(
+        matches!(err, SvcError::Stale(_)),
+        "replace 必须显式声明: {err:?}"
+    );
+    // 取消候选后不能确认
+    s.cancel_depth_candidate().unwrap();
+    let err = s.confirm_depth(0.5, 0.5, 50, true).unwrap_err();
+    assert!(matches!(err, SvcError::Stale(_)));
+    // 重新估计 + replace=true 可替换
+    s.request_depth().unwrap();
+    let ok = s.confirm_depth(0.5, 0.5, 55, true).unwrap();
+    assert!(ok.object_id.starts_with("depth-"));
+}
+
+#[test]
+fn focus_outside_valid_domain_rejected() {
+    let root = dir("focusbad");
+    let s = service(&root, true);
+    s.request_depth().unwrap();
+    // 合成供应者全域有效，坐标越界先被拒
+    assert!(s.confirm_depth(1.5, 0.5, 50, false).is_err());
+    // 候选应仍在，合法焦点可确认
+    let ok = s.confirm_depth(0.5, 0.5, 50, false).unwrap();
+    assert!(ok.focus_depth > 0.0);
+}
+
+#[test]
+fn undo_restore_switches_lens_reference() {
+    let root = dir("undo");
+    let s = service(&root, true);
+    s.request_depth().unwrap();
+    s.confirm_depth(0.5, 0.5, 50, false).unwrap();
+    let obj_a = s
+        .document()
+        .unwrap()
+        .lens_blur
+        .as_ref()
+        .unwrap()
+        .object_id
+        .clone();
+    s.set_depth_settings(false, 40).unwrap();
+    // 撤销应回到强度 50、启用
+    s.undo().unwrap();
+    let doc = s.document().unwrap();
+    let slot = doc.lens_blur.as_ref().unwrap();
+    assert!(slot.enabled);
+    assert_eq!(slot.strength_percent, 50);
+    assert_eq!(slot.object_id, obj_a);
+    // 重做回到停用 40
+    s.redo().unwrap();
+    let redo_doc = s.document().unwrap();
+    let slot = redo_doc.lens_blur.as_ref().unwrap();
+    assert!(!slot.enabled);
+    assert_eq!(slot.strength_percent, 40);
+}
