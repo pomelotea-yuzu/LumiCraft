@@ -2153,3 +2153,31 @@ fn synthetic_probe_survives_the_neutral_fast_path() {
     let want = apply_probe(&input);
     assert_eq!(px(&out, 1, 1), px(&want, 1, 1));
 }
+
+#[test]
+fn lens_grid_coord_maps_o_through_letterbox_rect() {
+    // 竖图铺边：rect 只占整格的一段。O 格边缘必须落在带内边界，而不是整格边缘。
+    let lens = crate::lens_blur::LensOps {
+        raster: std::sync::Arc::from(vec![0u8; 20 * 18 * 3].into_boxed_slice()),
+        rect: crate::analysis::CoverageRect {
+            x0: 10,
+            y0: 2,
+            x1: 30,
+            y1: 20,
+        },
+        source_width: 32,
+        source_height: 24,
+        focus_x: 0.5,
+        focus_y: 0.5,
+        focus_depth: 0.5,
+        strength_percent: crate::lens_blur::DEFAULT_LENS_STRENGTH,
+        interpretation: crate::lens_blur::LENS_OPERATOR_VERSION,
+        content_identity: "test".into(),
+    };
+    let (gx0, gy0) = lens_grid_coord(&lens, 0, 0, 20, 18);
+    assert!((gx0 - 10.5).abs() < 1e-4, "左缘应贴带左界: {gx0}");
+    assert!((gy0 - 2.5).abs() < 1e-4, "上缘应贴带上界: {gy0}");
+    let (gx1, gy1) = lens_grid_coord(&lens, 19, 17, 20, 18);
+    assert!((gx1 - 29.5).abs() < 1e-4, "右缘应贴带右界: {gx1}");
+    assert!((gy1 - 19.5).abs() < 1e-4, "下缘应贴带下界: {gy1}");
+}

@@ -569,6 +569,27 @@ pub fn execute_plan_with_stages(
     )
 }
 
+/// O 格像素中心 → 深度栅格带内坐标（rect 内的格坐标）。
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "O 格与深度带都有界（≤16384），f32 可精确表示其整数中心"
+)]
+fn lens_grid_coord(
+    lens: &crate::lens_blur::LensOps,
+    x: usize,
+    y: usize,
+    ow: u32,
+    oh: u32,
+) -> (f32, f32) {
+    let rect = lens.rect;
+    let band_w = f32::from(u16::try_from(rect.width()).unwrap_or(u16::MAX));
+    let band_h = f32::from(u16::try_from(rect.height()).unwrap_or(u16::MAX));
+    (
+        rect.x0 as f32 + (x as f32 + 0.5) / ow as f32 * band_w,
+        rect.y0 as f32 + (y as f32 + 0.5) / oh as f32 * band_h,
+    )
+}
+
 /// C21 · 带镜头虚化的完整 O 格生产者：照片帧 → 深度虚化（P=O 语义）→ 合成 → 胶片 → 取样。
 ///
 /// 深度栅格是规范 518×392 相对逆深度；按 O 格坐标等比映射到深度格采样（首发 P=O，
@@ -636,8 +657,9 @@ fn execute_lens_plan(
     let mut guide_field = vec![0.0f32; pixels];
     for y in 0..oh as usize {
         for x in 0..ow as usize {
-            let gx = (x as f32 + 0.5) / ow as f32 * lens.source_width as f32;
-            let gy = (y as f32 + 0.5) / oh as f32 * lens.source_height as f32;
+            // 深度只在 rect 有效带内（等比缩放 + 铺边）：O 格比例先换到带内格坐标，
+            // 直接乘整格宽高会把竖图两侧对到铺边、整图按整格错位。
+            let (gx, gy) = lens_grid_coord(lens, x, y, ow, oh);
             if let Some(d) = crate::sample_depth_grid(
                 &lens.raster,
                 lens.rect,

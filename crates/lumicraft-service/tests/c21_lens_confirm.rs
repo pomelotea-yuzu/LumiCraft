@@ -384,3 +384,76 @@ fn confirmed_depth_exports_with_visible_difference_and_cold_reopen() {
         "冷开应复现同一确认深度的成片（maxdiff={max_diff}）"
     );
 }
+
+/// 竖图铺边候选：有效带只占整格中段（与真实 518×392 代理一致）。
+#[derive(Debug)]
+struct LetterboxDepth;
+impl DepthProvider for LetterboxDepth {
+    fn version(&self) -> String {
+        "synthetic.depth.letterbox.r1".into()
+    }
+    fn estimate(&self, _proxy: &ProxyImage) -> Result<RawDepth, ServiceError> {
+        let rect = lumicraft_core::CoverageRect {
+            x0: 160,
+            y0: 0,
+            x1: 358,
+            y1: DEPTH_H,
+        };
+        let count = (DEPTH_W * DEPTH_H) as usize;
+        let mut depth = vec![0.0f32; count];
+        let mut valid = vec![false; count];
+        for y in rect.y0..rect.y1 {
+            for x in rect.x0..rect.x1 {
+                let i = (y * DEPTH_W + x) as usize;
+                depth[i] = if x < rect.x0 + rect.width() / 2 {
+                    0.2
+                } else {
+                    0.9
+                };
+                valid[i] = true;
+            }
+        }
+        Ok(RawDepth {
+            depth,
+            valid,
+            width: DEPTH_W,
+            height: DEPTH_H,
+            rect,
+            p02: 0.2,
+            p98: 0.9,
+        })
+    }
+}
+
+#[test]
+fn focus_depth_samples_through_letterbox_rect() {
+    let root = dir("letterbox");
+    let s = EditorService::new();
+    s.attach_archive(&root.join("workspace")).unwrap();
+    let img = root.join("sample.png");
+    source(&img);
+    s.open_group(&[img]).unwrap();
+    s.set_depth_provider_for_test(Arc::new(LetterboxDepth))
+        .unwrap();
+    let req = s.request_depth().unwrap();
+    assert_eq!(req.reason, "");
+    // 原图左侧点 (0.2, 0.5)：带内格 x = 160 + 0.2*198 ≈ 200（左半 0.2）。
+    // 按整格归一化会落到铺边（x≈104）而被判无效——这是竖图两侧不可点焦的根因。
+    let confirmed = s.confirm_depth(0.2, 0.5, 50, false).unwrap();
+    assert!(
+        (confirmed.focus_depth - 0.2).abs() < 1e-4,
+        "focus_depth 应按带内坐标取样: {}",
+        confirmed.focus_depth
+    );
+    // 右侧点 (0.8, 0.5)：带内格 x = 160 + 0.8*198 ≈ 318（右半 0.9）。
+    s.set_depth_provider_for_test(Arc::new(LetterboxDepth))
+        .unwrap();
+    let req2 = s.request_depth().unwrap();
+    assert_eq!(req2.reason, "");
+    let confirmed2 = s.confirm_depth(0.8, 0.5, 50, true).unwrap();
+    assert!(
+        (confirmed2.focus_depth - 0.9).abs() < 1e-4,
+        "focus_depth 带内右半应为 0.9: {}",
+        confirmed2.focus_depth
+    );
+}

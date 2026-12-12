@@ -744,14 +744,20 @@ impl EditorService {
 }
 
 /// 焦点处焦深：从候选有效邻域取中值；落在无效域则拒绝（不可点焦）。
+///
+/// 焦点是方向校正 S 的归一化坐标，深度只在 `rect` 有效带内（等比缩放 + 铺边）；
+/// 先换到带内格坐标再取邻域，否则竖图两侧会采样到铺边、且整体按整格错位。
 fn sample_focus_depth(raw: &RawDepth, focus_x: f32, focus_y: f32) -> Result<f32, ServiceError> {
-    let x = (focus_x * DEPTH_W as f32).round() as usize;
-    let y = (focus_y * DEPTH_H as f32).round() as usize;
+    let rect = raw.rect;
+    let band_w = (rect.x1 - rect.x0) as f32;
+    let band_h = (rect.y1 - rect.y0) as f32;
+    let x = (rect.x0 as f32 + focus_x * band_w).round() as usize;
+    let y = (rect.y0 as f32 + focus_y * band_h).round() as usize;
     let mut values = Vec::new();
     for dy in -2isize..=2 {
         for dx in -2isize..=2 {
-            let xx = x.saturating_add_signed(dx).min((DEPTH_W - 1) as usize);
-            let yy = y.saturating_add_signed(dy).min((DEPTH_H - 1) as usize);
+            let xx = x.saturating_add_signed(dx).min((rect.x1 - 1) as usize);
+            let yy = y.saturating_add_signed(dy).min((rect.y1 - 1) as usize);
             let i = yy * DEPTH_W as usize + xx;
             if raw.valid[i] {
                 values.push(raw.depth[i]);
