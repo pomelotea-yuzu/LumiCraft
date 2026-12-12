@@ -17,7 +17,7 @@
 - Core 像素／身份夹具：`crates/lumicraft-core/tests/c19_compositing.rs`（7 项）。
 - 服务事务／绑定夹具：`crates/lumicraft-service/tests/c19_compositing.rs`（3 项）。
 - 桌面控制器：`apps/desktop/src/layers_controller.test.js`（10 项）、`layer_transform.test.js`（4 项）。
-- 门禁：`./scripts/check.sh` 全绿；Release `cargo build --release -p lumicraft-desktop-proto` 通过。
+- 门禁：`./scripts/check.sh` 全绿；Release `cargo build --release -p lumicraft-desktop-proto` 通过；候选 `.app` 启动冒烟 5/5（`artifacts/c19-verification/gui.json`，`build-identity.json`）。
 
 ## 增量规范落点
 
@@ -26,7 +26,7 @@
 
 ## 边界与未关闭项（如实保留）
 
-1. **真 GUI 主链（T12）**：未构建带真实 C18 模型的离线 Release 完成「确认主体→羽化修边→换两类背景→改调色→冷开→唯一 Original PNG 与绘制帧零差」；未列 `pass`。桌面控制器／命令已就位，但 `production.js` 全量 UI 集成与 AX 手势未完成。
+1. **真 GUI 主链（T12）**：候选 `.app`（`fc4ac6d`）已构建，启动／可访问性冒烟 5/5（`artifacts/c19-verification/gui.json`）：app 存在、进程存活、窗口与控件渲染、无崩溃标记。但未完成「确认主体→羽化修边→换两类背景→改调色→冷开→唯一 Original PNG 与绘制帧零差」的 AX 手势主链，该步仍为 `blocked/untested`；桌面控制器／命令已就位，`production.js` 全量 UI 集成与真机手势未完成。
 2. **A/B GUI 比较 / 冷开后再改值 / 导出按钮 AX**：未做真机，与 C18 同类项一致保留为 `untested`。
 3. **D4 预算矩阵**：`F + max(E₁,…,Eₙ,P) ≤ 限额` 的具名拒绝、迟到准确帧准入、同包围盒不同笔迹暖块失效探针未取证；逐素材先租后分配与租约随票移交已实现，但不冒充完整预算判据通过。
 4. **产品素材 provider**：仅内置角标与测试注入 provider 接通；真实档库＋本机定位 provider、真实格式解码与导入 GUI 不在此 Change。

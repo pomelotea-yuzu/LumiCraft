@@ -1,6 +1,6 @@
 # C19 · 实施交接与判据结果
 
-日期：2026-12-12。实现提交：本地工作树（未提交、未 push）。门禁 `./scripts/check.sh` 全绿（fmt + clippy -D warnings + cargo test + 189 node tests），Release `cargo build --release -p lumicraft-desktop-proto` 通过。
+日期：2026-12-12。实现提交：本地工作树（未提交、未 push）。门禁 `./scripts/check.sh` 全绿（fmt + clippy -D warnings + cargo test + 189 node tests），Release `cargo build --release -p lumicraft-desktop-proto` 通过；候选 `.app` 已构建（commit `fc4ac6d`，`artifacts/c19-verification/build-identity.json`），启动冒烟 5/5。
 
 ## 交付概览
 
@@ -16,7 +16,7 @@ C19 把 C18 已确认主体覆盖接成**可编辑、可恢复、可出片**的�
 
 | 判据 | 结果 | 证据 |
 | --- | --- | --- |
-| C19-01 主体裁切换背景后继续调色 | **核心数学已验，真 GUI 主链未跑** | `artifacts/c19-verification/probe/T01-conclusion.md` 登记见证；`c19_compositing.rs` 的 `alpha_multiply_once_alpha_quarter` / `compose_background_under_cutout_photo` / `transparent_hidden_color_does_not_bleed`；主体裁切按 S 求值后 A=0.25。真机修边→换两类背景→改调色→冷开→唯一 Original PNG 与绘制帧逐通道零差：`blocked`（未构建带真实 C18 模型的离线 Release 并完成 AX 手势）。 |
+| C19-01 主体裁切换背景后继续调色 | **核心数学已验，真 GUI 主链未跑** | `artifacts/c19-verification/probe/T01-conclusion.md` 登记见证；`c19_compositing.rs` 的 `alpha_multiply_once_alpha_quarter` / `compose_background_under_cutout_photo` / `transparent_hidden_color_does_not_bleed`；主体裁切按 S 求值后 A=0.25。候选包启动/可访问性冒烟 5/5（`artifacts/c19-verification/gui.json`，commit `fc4ac6d`，app 存在、进程存活、窗口与控件渲染、无崩溃标记）。真机修边→换两类背景→改调色→冷开→唯一 Original PNG 与绘制帧逐通道零差：`blocked`（未在该包完成 AX 手势主链）。 |
 | C19-02 模板可撤销可恢复、归属确切方案 | **域内已验，完整 A/B GUI 主链未跑** | service `c19_compositing.rs::template_apply_commits_and_cold_reopen_restores_stack`（应用→提交→冷开恢复层序/模板/主体开关）、`disabled_stack_preserves_layers_and_bypasses_binding`；JS `layers_controller.test.js` 10 项（排序/显隐/透明度/变换各一次补丁、纯色不接变换、模板试用取消不写档/确认一次、过期回执丢弃、素材诊断）；`layer_transform.test.js` 4 项（O 投影、等比缩放、手势一次确认、修边工具帧身份守卫）。另存 B/比较左右侧/离线进程冷开后再改值：未做真机，按边界记录。 |
 | C19-03 失联可恢复、原票不换素材 | **装配与冻结域内已验，真右栏恢复短支未跑** | service `asset_binding_fail_closed_on_missing_provider_and_content_mismatch`（无 provider 明确失败、摘要匹配装配、隐藏层不强制读取）；接纳/重试/冻结票在 `submit_export`、`batch_export/accept.rs`、`retry.rs`、`execute_frozen` 一致移交 auto + composition（修复 C19-R01），`plan_id` 复核防换素材。真 GUI 移走素材→重绑短支与三入口出票屏障：`blocked`。 |
 | C19-04 跨块执行、资源复用与预算 | **确定性夹具已验，完整预算矩阵未跑** | `c19_compositing.rs`（core 7 项）：分带=整图逐通道一致、A×覆盖只乘一次、层序差异、透明下藏色不混、身份含栈不含定位、停用旁路、模板展开；`compose_stack_on_o_band` 按全局 O 坐标不把块边当图边。小额度 `F+max(E,P)` 的具名拒绝与迟到准确帧准入矩阵、同包围盒不同羽化的笔迹暖块失效：`untested`，按 D4/评审边界保留，不冒充通过。 |
