@@ -14,6 +14,9 @@ pub struct PresetSaveReq {
     /// C13：显式 LUT 选择；缺省为未选，保持旧 C10 行为。
     #[serde(default)]
     pub lut: lumicraft_service::LutPatchSelection,
+    /// C20：显式胶片选择；缺省为未选。
+    #[serde(default)]
+    pub film: lumicraft_service::patch::FilmPatchSelection,
 }
 
 /// C10：试用控制命令；`intent` 由前端在发请求前分配，服务按水位拒绝迟到请求。
@@ -93,9 +96,39 @@ pub fn prod_preset_candidates(state: State<'_, ProdState>) -> Result<serde_json:
             })
         })
         .collect();
+    // C20-R11：胶片三项与基础项共用同一份选择表，默认／关闭也能明确勾选。
+    let film_style = document
+        .film_style
+        .unwrap_or_else(lumicraft_core::FilmStyle::initial);
+    let film_items = [
+        lumicraft_core::FILM_TEXTURE_KEY,
+        lumicraft_core::FILM_GRAIN_KEY,
+        lumicraft_core::FILM_GLOW_KEY,
+    ]
+    .iter()
+    .map(|key| {
+        const OFF: lumicraft_core::FilmComponent = lumicraft_core::FilmComponent {
+            enabled: false,
+            strength_percent: 0,
+        };
+        let component = film_style.component(key).unwrap_or(OFF);
+        json!({
+            "key": key,
+            "label": match *key {
+                lumicraft_core::FILM_TEXTURE_KEY => "胶片质感",
+                lumicraft_core::FILM_GRAIN_KEY => "颗粒",
+                _ => "辉光",
+            },
+            "group": "胶片效果",
+            "enabled": component.enabled,
+            "value": component.strength_percent,
+        })
+    })
+    .collect::<Vec<_>>();
     Ok(json!({
-        "formatVersion": lumicraft_service::PATCH_FORMAT_VERSION,
+        "formatVersion": lumicraft_service::PATCH_FORMAT_VERSION_V3,
         "items": items,
+        "filmItems": film_items,
     }))
 }
 
@@ -108,10 +141,11 @@ pub fn prod_preset_save(
     state.ensure_archive();
     let record = state
         .service
-        .save_preset_with_lut(
+        .save_preset_typed(
             &req.name,
             &req.keys,
             req.lut,
+            &req.film,
             req.activation,
             req.edit_context,
         )

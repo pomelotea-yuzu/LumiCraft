@@ -84,6 +84,9 @@ pub enum EditPatch {
     /// C19：一个方案的合成栈整体替换；`None` 表示移除。合法性由
     /// `EditDocument::validate` 统一把关（层 ID、槽约束、值域与素材引用）。
     Composition(Option<lumicraft_core::CompositionStack>),
+    /// C20：按分量合并胶片段；未选分量保留目标原值。
+    /// 选中分量的段版本与强度在归一前严格校验。
+    Film(lumicraft_core::FilmPatchParts),
     /// 当前手势的最新一笔目标；索引固定为起笔前笔迹数，更新草稿不累加。
     Liquify {
         index: usize,
@@ -1108,6 +1111,17 @@ fn apply_patch(
         }
         EditPatch::Composition(stack) => {
             next = next.with_composition(stack.clone());
+        }
+        EditPatch::Film(parts) => {
+            // 构造完整段后先严格校验再归一；坏项即使全关也不落地。
+            let base = doc
+                .film_style
+                .unwrap_or_else(lumicraft_core::FilmStyle::initial);
+            let style = parts.merge(base);
+            style
+                .validate()
+                .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+            next = next.with_film_style(Some(style));
         }
         EditPatch::Liquify { index, stroke } => {
             let mut slot = doc

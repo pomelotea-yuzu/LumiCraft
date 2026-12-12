@@ -25,6 +25,7 @@ fn snapshot() -> ImagingSnapshot {
         external_refs: Vec::new(),
         local_lut: None,
         composition: None,
+        film_style: None,
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),

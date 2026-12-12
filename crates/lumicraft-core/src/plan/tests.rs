@@ -57,6 +57,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
         external_refs: Vec::new(),
         local_lut: None,
         composition: None,
+        film_style: None,
         versions: v,
         revision: 7,
         synthetic_probe: None,

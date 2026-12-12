@@ -26,6 +26,8 @@ pub(crate) mod compare;
 pub(crate) mod composition;
 pub(crate) mod edit;
 pub(crate) mod export;
+/// C20 · 胶片效果命令。
+pub(crate) mod film;
 pub(crate) mod fix07_probe;
 pub(crate) mod lut;
 pub(crate) mod makeup;

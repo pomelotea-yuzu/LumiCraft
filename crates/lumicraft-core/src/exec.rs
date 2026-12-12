@@ -305,6 +305,8 @@ pub struct Composition {
     /// C19：随确切方案解析的合成绑定；未启用时 `None`，旧链完全不变。
     /// 持有克隆（素材样点走 `Arc`），使执行结构保持无生命周期参数。
     pub composition: Option<crate::CompositionBinding>,
+    /// C20：从胶片段派生的可执行算子；无有效分量时 `None`。
+    pub film: Option<crate::FilmOps>,
 }
 
 impl Composition {
@@ -330,6 +332,7 @@ impl Composition {
             person: config.person().cloned(),
             auto_masks: config.auto_masks().to_vec(),
             composition: config.composition().cloned(),
+            film: config.film().copied(),
         }
     }
 
@@ -380,6 +383,8 @@ pub enum ExecError {
     Warp(crate::WarpError),
     /// C19：合成绑定的形状／依赖在执行期不成立（稳定错误码）。
     Composition(&'static str),
+    /// C20：胶片算子的非有限中间结果或形状错误。
+    Film,
 }
 
 impl core::fmt::Display for ExecError {
@@ -407,6 +412,7 @@ impl core::fmt::Display for ExecError {
             Self::Lut(error) => write!(f, "{error}"),
             Self::Warp(error) => write!(f, "warp.{error}"),
             Self::Composition(code) => write!(f, "composition.{code}"),
+            Self::Film => f.write_str("film.invalid_frame"),
         }
     }
 }
@@ -514,11 +520,24 @@ pub fn execute_plan_with_stages(
     stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
     let composition = Composition::of(plan);
-    if let Some(binding) = composition.composition.as_ref()
-        && !binding.is_empty()
-        && binding.stack.enabled
-        && plan.recipe().steps().contains(&PlanStep::CompositionLayers)
-    {
+    let has_composition = composition.composition.as_ref().is_some_and(|binding| {
+        !binding.is_empty()
+            && binding.stack.enabled
+            && plan.recipe().steps().contains(&PlanStep::CompositionLayers)
+    });
+    let has_film = composition.film.is_some_and(|film| !film.is_empty());
+    // C20（D3）：有生效胶片段时先于形变 Fit／合成整图分派，统一走完整 O 格生产者。
+    if has_film {
+        return execute_film_plan(
+            plan,
+            input,
+            &composition,
+            max_pixels,
+            stages,
+            has_composition,
+        );
+    }
+    if has_composition {
         return execute_composed_plan(plan, input, &composition, max_pixels, stages);
     }
     execute_with(
@@ -529,6 +548,184 @@ pub fn execute_plan_with_stages(
         SampleStage::of(plan.config()),
         stages,
     )
+}
+
+/// C20 · 完整 O 格生产者：在成片网格上得到照片帧（可选合成），施加胶片效果后取样。
+///
+/// 准确 Fit、100% 区域、比较与 Full 都消费这一个生产者，保证效果次序／尺度／透明语义
+/// 只有一处。形变走 `execute_with` 的反投取样，因此这里天然兼容非零构图角。
+#[allow(clippy::too_many_arguments, reason = "与既有分派共用同源参数")]
+fn execute_film_plan(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    composition: &Composition,
+    max_pixels: u64,
+    stages: Option<&SourceStages<'_>>,
+    has_composition: bool,
+) -> Result<WorkingImage, ExecError> {
+    // 1) 完整 O 格照片帧（Full 目标、无目标缩放）。主体裁切仍在 S 阶段先乘 alpha。
+    let cut_input;
+    let input = if has_composition {
+        let binding = composition.composition.as_ref().ok_or(ExecError::Film)?;
+        if let Some(subject) = binding.subject.as_ref() {
+            cut_input = {
+                let mut copy = input.clone();
+                let pixels = input.width() as usize * input.height() as usize;
+                let samples = copy.as_slice_mut();
+                let width = input.width();
+                for index in 0..pixels {
+                    let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
+                    let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
+                    samples[index * 4 + 3] =
+                        subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
+                }
+                copy
+            };
+            &cut_input
+        } else {
+            input
+        }
+    } else {
+        input
+    };
+    let mut o_frame = execute_with(
+        input,
+        composition,
+        &RenderTarget::Full,
+        max_pixels,
+        SampleStage::of(plan.config()),
+        stages,
+    )?;
+    // 2) O 格合成（可选）。
+    if has_composition {
+        let binding = composition.composition.as_ref().ok_or(ExecError::Film)?;
+        let (ow, oh) = (o_frame.width(), o_frame.height());
+        crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
+            .map_err(ExecError::Composition)?;
+    }
+    // 3) 胶片 + 目标取样（复用 C19 的统一尾部）。
+    sample_o_to_target(o_frame, &plan.target, composition.film.as_ref())
+}
+
+/// C20 · 原尺寸分带施加胶片：按辉光半径向上下扩张读行，跨带 halo 补齐后再裁回目标带。
+///
+/// 颗粒相位与辉光取样都按全局 O 坐标求值，块边不当图边；不物化整幅效果临时量。
+#[allow(clippy::too_many_arguments, reason = "与既有分带执行共用同源参数")]
+fn execute_film_band(
+    composition: &Composition,
+    input: &WorkingImage,
+    first_row: u32,
+    rows: u32,
+    stage: SampleStage<'_>,
+    stages: Option<&SourceStages<'_>>,
+) -> Result<WorkingImage, ExecError> {
+    let bounds = (input.width(), input.height());
+    let frame = composition.geometry(bounds)?.output();
+    let outside = rows == 0
+        || first_row >= frame.height
+        || first_row
+            .checked_add(rows)
+            .is_none_or(|end| end > frame.height);
+    if outside {
+        return Err(ExecError::RegionOutside {
+            region: PixelRegion {
+                x: 0,
+                y: first_row,
+                width: frame.width,
+                height: rows,
+            },
+            bounds: (frame.width, frame.height),
+        });
+    }
+    let film_ops = composition.film.as_ref().ok_or(ExecError::Film)?;
+    // 辉光需要上下 halo；扩张读行只多取 R 行，质感与颗粒不扩。
+    let halo = if film_ops.glow.is_some() {
+        crate::glow_radius(frame.width, frame.height)
+    } else {
+        0
+    };
+    let read_y0 = first_row.saturating_sub(halo);
+    let read_y1 = first_row
+        .checked_add(rows)
+        .and_then(|end| end.checked_add(halo))
+        .unwrap_or(frame.height)
+        .min(frame.height);
+    let read_rows = read_y1 - read_y0;
+    // 主体裁切在 S 阶段乘 alpha（克隆，不污染缓存）。
+    let cut_input;
+    let input = if let Some(binding) = composition.composition.as_ref()
+        && !binding.is_empty()
+        && binding.stack.enabled
+        && let Some(subject) = binding.subject.as_ref()
+    {
+        cut_input = {
+            let mut copy = input.clone();
+            let pixels = input.width() as usize * input.height() as usize;
+            let samples = copy.as_slice_mut();
+            let width = input.width();
+            for index in 0..pixels {
+                let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
+                let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
+                samples[index * 4 + 3] = subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
+            }
+            copy
+        };
+        &cut_input
+    } else {
+        input
+    };
+    // 扩张带上的 O 照片帧。
+    let mut band = execute_with(
+        input,
+        composition,
+        &RenderTarget::Region(PixelRegion {
+            x: 0,
+            y: read_y0,
+            width: frame.width,
+            height: read_rows,
+        }),
+        u64::MAX,
+        stage,
+        stages,
+    )?;
+    // O 格合成（可选），按全局 O 坐标，层变换不因带边改变。
+    if let Some(binding) = composition.composition.as_ref()
+        && !binding.is_empty()
+        && binding.stack.enabled
+    {
+        crate::composition::compose_stack_on_o_band(
+            band.as_slice_mut(),
+            frame.width,
+            frame.height,
+            read_y0,
+            binding,
+        )
+        .map_err(ExecError::Composition)?;
+    }
+    // 胶片按全局 O 原点施加；halo 行只用于邻域卷积，不进入结果。
+    crate::apply_film_at(
+        band.as_slice_mut(),
+        frame.width,
+        read_rows,
+        frame.width,
+        frame.height,
+        film_ops,
+        0,
+        read_y0,
+    )
+    .map_err(|_| ExecError::Film)?;
+    // 裁回目标带：丢弃上方 halo 之前与之后的额外行。按源 stride 逐行拷贝，
+    // 使结果成为紧凑连续缓冲，与下游编码约定一致。
+    let top = (first_row - read_y0) as usize;
+    let stride = band.stride();
+    let row_len = frame.width as usize * 4;
+    let mut packed = Vec::with_capacity(row_len * rows as usize);
+    let source = band.as_slice();
+    for row in 0..rows as usize {
+        let start = (top + row) * stride;
+        packed.extend_from_slice(&source[start..start + row_len]);
+    }
+    WorkingImage::from_samples(frame.width, rows, row_len, packed).map_err(|_| ExecError::Film)
 }
 
 /// C19 · 带合成栈的执行：主体裁切在 S 阶段作用于照片 alpha，O 网格上按有序层
@@ -583,8 +780,25 @@ fn execute_composed_plan(
     let (ow, oh) = (o_frame.width(), o_frame.height());
     crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
         .map_err(ExecError::Composition)?;
-    // 3) 按目标从合成后的 O 网格取样。
-    match plan.target {
+    // 3) C20：若有生效胶片段，在合成后的完整 O 格上按 质感→辉光→颗粒 施加。
+    sample_o_to_target(o_frame, &plan.target, composition.film.as_ref())
+}
+
+/// C20 · 把完整 O 格（已含合成）按 胶片效果 → 目标取样 交付。
+///
+/// 胶片在最终画幅格上执行，之后才取样；无生效分量时保持纯取样，与 C19 原路一致。
+fn sample_o_to_target(
+    mut o_frame: WorkingImage,
+    target: &RenderTarget,
+    film: Option<&crate::FilmOps>,
+) -> Result<WorkingImage, ExecError> {
+    if let Some(film) = film
+        && !film.is_empty()
+    {
+        let (ow, oh) = (o_frame.width(), o_frame.height());
+        crate::apply_film(o_frame.as_slice_mut(), ow, oh, film).map_err(|_| ExecError::Film)?;
+    }
+    match *target {
         RenderTarget::Full => Ok(o_frame),
         RenderTarget::Region(region) => {
             let local = LocalOps::compile_with_all(
@@ -672,9 +886,14 @@ fn execute_full_band_with(
     rows: u32,
     stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
+    // C20：生效胶片段先于 C19 合成整图分派；分带消费同一 O 生产者。
+    let composition = Composition::of(plan);
+    let has_film = composition.film.is_some_and(|film| !film.is_empty());
+    if has_film {
+        return execute_film_band(&composition, input, first_row, rows, stage, stages);
+    }
     // C19：合成启用时走分带合成路径：主体裁切在 S 样点乘到照片 alpha，再对本带做
     // 有序层 source-over；层变换按全局 O 坐标求值，块边不当图边，不物化整图。
-    let composition = Composition::of(plan);
     if let Some(binding) = composition.composition.as_ref()
         && !binding.is_empty()
         && binding.stack.enabled

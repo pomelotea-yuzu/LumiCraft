@@ -1283,6 +1283,7 @@ mod region_invalidation_tests {
             external_refs: Vec::new(),
             local_lut: None,
             composition: None,
+            film_style: None,
             versions: ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),
@@ -1374,6 +1375,7 @@ mod binding_in_key_tests {
             external_refs: Vec::new(),
             local_lut: None,
             composition: None,
+            film_style: None,
             versions: crate::ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),

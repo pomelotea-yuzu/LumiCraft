@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 pub const PATCH_FORMAT_VERSION: u32 = 1;
 /// C13 按项补丁版本：与 JSON `format_version` 标签一致。
 pub const PATCH_FORMAT_VERSION_V2: u32 = 2;
+/// C20 按项补丁版本：在 v2 之上加入有类型的胶片分量项。
+pub const PATCH_FORMAT_VERSION_V3: u32 = 3;
 /// 本地 LUT 原子补丁项的保留键；不走 C05 标量白名单。
 pub const LUT_PATCH_KEY: &str = "style.local_lut";
 
@@ -53,8 +55,23 @@ pub enum LutPatch {
     Reset,
 }
 
+/// 同步／预设的胶片选择：按稳定键逐项选中，空集合表示整项未选。
+///
+/// 选择「源默认值」与「未选」不同：选中键后即使源无段，也按该项初值明确写入。
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilmPatchSelection {
+    /// 选中的胶片键（来自 `FILM_SELECT_KEYS`）；未选为空。
+    #[serde(default)]
+    pub keys: Vec<String>,
+}
+
+/// 一个原子胶片补丁项：每项独立可选，未选不写、选中则写开关与强度。
+/// 不复制种子、路径或档案身份；`None` 表示该项未选（保留目标原值）。
+pub type FilmPatch = lumicraft_core::FilmPatchParts;
+
 /// 已冻结的参数补丁。条目按 key 排序，不含路径、身份、目标或修订。
-/// v2 增加独立的 `local_lut` 分支；未选时该分支为 `None`，旧 v1 信封照读。
+/// v2 增加独立的 `local_lut` 分支；v3 增加独立的 `film` 分支；未选时为 `None`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdjustmentPatch {
@@ -62,6 +79,8 @@ pub struct AdjustmentPatch {
     pub entries: BTreeMap<String, PatchValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_lut: Option<LutPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film: Option<FilmPatch>,
 }
 
 impl AdjustmentPatch {
@@ -72,6 +91,7 @@ impl AdjustmentPatch {
             format_version: PATCH_FORMAT_VERSION,
             entries,
             local_lut: None,
+            film: None,
         }
     }
 
@@ -82,6 +102,22 @@ impl AdjustmentPatch {
             format_version: PATCH_FORMAT_VERSION_V2,
             entries,
             local_lut,
+            film: None,
+        }
+    }
+
+    /// v3 信封构造器：v2 之上带类型化胶片分支。
+    #[must_use]
+    pub fn v3(
+        entries: BTreeMap<String, PatchValue>,
+        local_lut: Option<LutPatch>,
+        film: Option<FilmPatch>,
+    ) -> Self {
+        Self {
+            format_version: PATCH_FORMAT_VERSION_V3,
+            entries,
+            local_lut,
+            film,
         }
     }
 }
@@ -176,6 +212,58 @@ pub fn capture(confirmed: &EditDocument, keys: &[&str]) -> AdjustmentPatch {
     AdjustmentPatch::v1(entries)
 }
 
+/// 按显式选择投影胶片分支：只写被选中的分量；源无该段时按初值明确复位目标该项。
+/// 未选项为 `None`，保留目标原值；整次未选任何分量时返回 `None`。
+#[must_use]
+pub fn capture_film(confirmed: &EditDocument, selection: &FilmPatchSelection) -> Option<FilmPatch> {
+    if selection.keys.is_empty() {
+        return None;
+    }
+    let style = confirmed
+        .film_style
+        .unwrap_or_else(lumicraft_core::FilmStyle::initial);
+    let mut patch = FilmPatch::default();
+    for key in &selection.keys {
+        let component = style.component(key)?;
+        patch = match key.as_str() {
+            lumicraft_core::FILM_TEXTURE_KEY => FilmPatch {
+                texture: Some(component),
+                ..patch
+            },
+            lumicraft_core::FILM_GRAIN_KEY => FilmPatch {
+                grain: Some(component),
+                ..patch
+            },
+            lumicraft_core::FILM_GLOW_KEY => FilmPatch {
+                glow: Some(component),
+                ..patch
+            },
+            _ => patch,
+        };
+    }
+    (!patch.is_empty()).then_some(patch)
+}
+
+/// 校验胶片选择键：非法或重复整次拒绝，不吞坏项。
+///
+/// # Errors
+/// 选择键不在胶片白名单，或同一键重复。
+pub fn select_film_keys(keys: &[String]) -> Result<Vec<&'static str>, PatchError> {
+    let mut selected = Vec::new();
+    for key in keys {
+        let known = lumicraft_core::FILM_SELECT_KEYS
+            .iter()
+            .find(|candidate| **candidate == key.as_str())
+            .copied()
+            .ok_or(PatchError::UnknownKey)?;
+        if selected.contains(&known) {
+            return Err(PatchError::DuplicateKey);
+        }
+        selected.push(known);
+    }
+    Ok(selected)
+}
+
 /// 按显式选择投影 LUT 分支：`Unselected` 不写；`FromSource` 取确认槽，源没有则
 /// 编码为 `Reset`；`Reset` 明确移除。零强度也保留引用，不在这里改强度。
 #[must_use]
@@ -202,16 +290,41 @@ pub fn capture_lut(confirmed: &EditDocument, selection: LutPatchSelection) -> Op
 pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
     if patch.format_version != PATCH_FORMAT_VERSION
         && patch.format_version != PATCH_FORMAT_VERSION_V2
+        && patch.format_version != PATCH_FORMAT_VERSION_V3
     {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
     }
-    if (patch.format_version == PATCH_FORMAT_VERSION && patch.local_lut.is_some())
-        || (patch.format_version == PATCH_FORMAT_VERSION_V2 && patch.local_lut.is_none())
+    // 版本与分支必须严格配对：v1 无分支、v2 只有 LUT、v3 至少一个分支。
+    if (patch.format_version == PATCH_FORMAT_VERSION
+        && (patch.local_lut.is_some() || patch.film.is_some()))
+        || (patch.format_version == PATCH_FORMAT_VERSION_V2
+            && (patch.local_lut.is_none() || patch.film.is_some()))
+        || (patch.format_version == PATCH_FORMAT_VERSION_V3
+            && patch.local_lut.is_none()
+            && patch.film.is_none())
     {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
     }
-    if patch.entries.is_empty() && patch.local_lut.is_none() {
+    if patch.entries.is_empty() && patch.local_lut.is_none() && patch.film.is_none() {
         return Err(PatchError::EmptySelection);
+    }
+    if let Some(film) = patch.film.as_ref() {
+        if film.is_empty() {
+            return Err(PatchError::EmptySelection);
+        }
+        for (key, component) in [
+            (lumicraft_core::FILM_TEXTURE_KEY, film.texture),
+            (lumicraft_core::FILM_GRAIN_KEY, film.grain),
+            (lumicraft_core::FILM_GLOW_KEY, film.glow),
+        ] {
+            if let Some(component) = component
+                && component.strength_percent > lumicraft_core::FILM_STRENGTH_MAX
+            {
+                return Err(PatchError::InvalidValue {
+                    key: key.to_string(),
+                });
+            }
+        }
     }
     for (key, value) in &patch.entries {
         let spec = C05_KEYS
@@ -256,6 +369,13 @@ pub fn apply(
             }
             LutPatch::Reset => after = after.with_local_lut(None),
         }
+    }
+    if let Some(film) = &patch.film {
+        // 逐分量合并：未选项保留目标原值；只写选中项的开关与强度。
+        let base = after
+            .film_style
+            .unwrap_or_else(lumicraft_core::FilmStyle::initial);
+        after = after.with_film_style(Some(film.merge(base)));
     }
     for (key, value) in &patch.entries {
         let spec = spec_for_str(key).ok_or(PatchError::UnknownKey)?;
@@ -379,6 +499,7 @@ mod tests {
             format_version: PATCH_FORMAT_VERSION,
             entries: [key_value("tone.contrast", 0.0)].into(),
             local_lut: None,
+            film: None,
         };
         let target = doc(&[("tone.contrast", 0.0)]);
         let outcome = apply(&target, &patch, SourceKind::Ordinary, (100, 100)).unwrap();
@@ -394,21 +515,25 @@ mod tests {
                 format_version: 2,
                 entries: [key_value("tone.contrast", 0.5)].into(),
                 local_lut: None,
+                film: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
                 entries: BTreeMap::new(),
                 local_lut: None,
+                film: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
                 entries: [key_value("detail.sharpen", 0.5)].into(),
                 local_lut: None,
+                film: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
                 entries: [key_value("tone.contrast", 9.0)].into(),
                 local_lut: None,
+                film: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -418,6 +543,7 @@ mod tests {
                 )]
                 .into(),
                 local_lut: None,
+                film: None,
             },
         ];
         for case in cases {
@@ -441,6 +567,7 @@ mod tests {
             ]
             .into(),
             local_lut: None,
+            film: None,
         };
         let text = to_json(&patch).unwrap();
         let back = from_json(&text).unwrap();

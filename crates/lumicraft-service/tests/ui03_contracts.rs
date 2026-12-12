@@ -110,6 +110,7 @@ fn formal_sync(
             binding_sha256: None,
         }],
         lut: lumicraft_service::LutPatchSelection::default(),
+        film: lumicraft_service::patch::FilmPatchSelection::default(),
     }
 }
 

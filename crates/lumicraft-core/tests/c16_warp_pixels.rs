@@ -56,6 +56,7 @@ fn snapshot() -> ImagingSnapshot {
         external_refs: Vec::new(),
         local_lut: None,
         composition: None,
+        film_style: None,
         versions: versions(),
         revision: 1,
     }

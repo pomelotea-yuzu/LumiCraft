@@ -96,6 +96,7 @@ impl ImageVersions {
                 | crate::MAKEUP_ENGINE_VERSION
                 | crate::AUTO_MASK_ENGINE_VERSION
                 | crate::COMPOSITION_ENGINE_VERSION
+                | crate::FILM_ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -146,6 +147,7 @@ impl ImageVersions {
             crate::COMPOSITION_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::COMPOSITION_ENGINE_VERSION
             }
+            crate::FILM_DOCUMENT_SCHEMA_VERSION => self.engine == crate::FILM_ENGINE_VERSION,
             _ => false,
         }
     }
@@ -157,7 +159,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document
+            if document.film_style.is_some() {
+                crate::FILM_ENGINE_VERSION.to_string()
+            } else if document
                 .composition
                 .as_ref()
                 .is_some_and(|stack| !stack.is_empty())
@@ -227,6 +231,9 @@ pub struct ImagingSnapshot {
     /// C19：当前方案已确认的合成栈；空／停用时旁路，不进显影键。
     /// 内容与素材绑定在窄编译入口追加身份，本体由服务按引用绑定。
     pub composition: Option<crate::CompositionStack>,
+    /// C20：当前方案的胶片段。只有有效分量进成像身份；整段不进显影键。
+    /// 算子版本与解释由 `FilmStyle::imaging_canonical` 追加，执行侧从此处派生。
+    pub film_style: Option<crate::FilmStyle>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -366,6 +373,12 @@ pub enum PlanStep {
     Crop,
     /// C19：O 网格上的有序层合成（预乘 source-over）。只在带合成绑定的窄编译入口出现。
     CompositionLayers,
+    /// C20：完整 O 格上的胶片质感（影调曲线）。质感 → 辉光 → 颗粒，固定次序。
+    FilmTexture,
+    /// C20：完整 O 格上的有限高光辉光（有限可分离高斯，跨块 halo）。
+    FilmGlow,
+    /// C20：完整 O 格上的确定性颗粒（原片指纹 + O 坐标）。
+    FilmGrain,
     /// 测试专用：曲线之后、颜色混合之前的非中性色彩步骤。生产构建没有这个变体。
     #[cfg(test)]
     SyntheticProbe { gain: f32 },
@@ -402,6 +415,9 @@ impl PlanStep {
             Self::Framing => "compose.framing",
             Self::Crop => "compose.crop",
             Self::CompositionLayers => "compose.layers",
+            Self::FilmTexture => "film.texture",
+            Self::FilmGlow => "film.glow",
+            Self::FilmGrain => "film.grain",
             #[cfg(test)]
             Self::SyntheticProbe { .. } => "test.synthetic_probe",
         }
@@ -500,6 +516,10 @@ impl PlanStep {
             Self::CompositionLayers => {
                 ("composition.layers", FootprintKind::External, true, "block")
             }
+            // C20：质感与颗粒逐像素；辉光从完整 O 格高光取有限邻域（halo=R）。
+            Self::FilmTexture => ("none", FootprintKind::PerPixel, false, "block"),
+            Self::FilmGlow => ("none", FootprintKind::FiniteNeighborhood, true, "block"),
+            Self::FilmGrain => ("none", FootprintKind::PerPixel, false, "block"),
             #[cfg(test)]
             Self::SyntheticProbe { .. } => ("none", FootprintKind::PerPixel, false, "block"),
         };
@@ -635,6 +655,7 @@ impl ImagingSnapshot {
                 | crate::MAKEUP_ENGINE_VERSION
                 | crate::AUTO_MASK_ENGINE_VERSION
                 | crate::COMPOSITION_ENGINE_VERSION
+                | crate::FILM_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -720,6 +741,12 @@ impl ImagingSnapshot {
         if let Some(stack) = self.composition.as_ref() {
             parts.extend(stack.canonical());
         }
+        // C20：只有有效分量进成像身份；关闭或零值即使入档也不改变观感与身份。
+        if let Some(style) = self.film_style.as_ref()
+            && style.has_effective()
+        {
+            parts.extend(style.imaging_canonical());
+        }
         parts
     }
 
@@ -756,6 +783,7 @@ impl ImagingSnapshot {
         snapshot.local_lut = None;
         snapshot.external_refs.clear();
         snapshot.composition = None;
+        snapshot.film_style = None;
         snapshot
     }
 
@@ -1151,6 +1179,8 @@ pub struct ImageRecipe {
     auto_masks: Vec<crate::AutoMaskBinding>,
     /// C19：已核对的合成绑定；停用或空栈时为 `None`，旧路径不变。
     composition: Option<crate::CompositionBinding>,
+    /// C20：从快照胶片段派生的可执行算子（含颗粒种子）；无有效分量时 `None`。
+    pub(crate) film: Option<crate::FilmOps>,
     #[cfg(test)]
     probe: Option<f32>,
 }

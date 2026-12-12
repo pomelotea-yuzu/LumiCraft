@@ -29,6 +29,8 @@ pub mod export_manifest;
 mod export_probe;
 pub mod external;
 pub mod faults;
+/// C20 · 胶片效果的会话编辑入口（草稿／确认／撤销）。
+pub mod film;
 #[cfg(test)]
 mod fix03_tests;
 #[cfg(test)]
@@ -133,8 +135,8 @@ pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, P
 pub use lut::LutImport;
 pub use lut_trial::LutTrialAck;
 pub use patch::{
-    AdjustmentPatch, ApplyOutcome, LutPatch, LutPatchSelection, PATCH_FORMAT_VERSION,
-    PATCH_FORMAT_VERSION_V2, PatchError, PatchValue,
+    AdjustmentPatch, ApplyOutcome, FilmPatch, FilmPatchSelection, LutPatch, LutPatchSelection,
+    PATCH_FORMAT_VERSION, PATCH_FORMAT_VERSION_V2, PATCH_FORMAT_VERSION_V3, PatchError, PatchValue,
 };
 pub use person::{PersonCandidateWire, PersonConfirmWire, PersonDetectionWire};
 pub use preset::PresetThumb;
@@ -1380,6 +1382,10 @@ impl EditorService {
         // 内容绑到 B 的重验路径上（设计 §1）。
         let (session, snapshot, skin_slot, warp_slot, makeup_slot) = {
             let state = lock(&self.state)?;
+            // C20-R04：坏段冷开的诊断基线不能走兼容单张出片。
+            if matches!(state.archive_note, Some(ArchiveNote::Incompatible(_))) {
+                return Err(ServiceError::Fault("archive.incompatible"));
+            }
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let document = state
                 .ledger
@@ -1625,6 +1631,41 @@ impl EditorService {
         let working = self.working_for_with(source, bytes, &plan, lease)?;
         let ctx = TraceContext::source(session_label(source));
         let _span = self.trace.timed("execute", ctx);
+        // C20（D3）：有生效胶片段时先于形变 Fit／整图块分派，统一走完整 O 格生产者。
+        // execute_film_plan 内部以 Full 目标调 execute_with，天然覆盖构图/形变反投。
+        if plan.has_film() {
+            let stages = SourceStages::of(&plan, &working.image).map(|stages| match cancel {
+                Some(check) => stages.with_cancel(check),
+                None => stages,
+            });
+            let src = Extent::new(working.image.width(), working.image.height());
+            let full = plan.output_extent(src)?;
+            let temp = lumicraft_core::target_temp_bytes(&plan.target, (full.width, full.height))?;
+            // C20（D3）：辉光临时量在分配前与源阶段／目标累加一起预租，不足即明确拒绝，
+            // 不降精度、不缩核、不走整图兜底。
+            let film_bytes = lumicraft_core::film_scratch_bytes(
+                full.width,
+                full.height,
+                plan.film_ops()
+                    .ok_or(ServiceError::Fault("film.missing_ops"))?,
+            )
+            .map_err(|_| ServiceError::Budget("film_scratch_overflow"))?;
+            let _scratch = self.lease_source_scratch(&plan, stages.as_ref(), temp)?;
+            let _film_scratch = if film_bytes > 0 {
+                Some(self.budget.try_acquire(BudgetKind::Work, film_bytes)?)
+            } else {
+                None
+            };
+            return Ok(RenderedWork {
+                image: execute_plan_with_stages(
+                    &plan,
+                    &working.image,
+                    self.budget.config().max_pixels,
+                    stages.as_ref(),
+                )?,
+                _lease: None,
+            });
+        }
         if plan.recipe().has_effective_warp() {
             if matches!(plan.target, RenderTarget::Fit { .. }) {
                 return self.render_warp_fit(&plan, &working.image, cancel);

@@ -52,11 +52,16 @@ pub const THUMB_MAX_ENCODED: usize = 128 * 1024;
 /// 从实际保存的键投影出可筛选的分类；同一项只属于右栏里的一个组。
 #[must_use]
 pub fn groups_for_patch(patch: &AdjustmentPatch) -> Vec<String> {
-    PRESET_GROUPS
+    let mut groups: Vec<String> = PRESET_GROUPS
         .iter()
         .filter(|(_, keys)| keys.iter().any(|key| patch.entries.contains_key(*key)))
         .map(|(title, _)| (*title).to_string())
-        .collect()
+        .collect();
+    // C20：胶片项归「胶片效果」，与既有细节「质感」分开；仅含胶片项也成类。
+    if patch.film.is_some() {
+        groups.push("胶片效果".to_string());
+    }
+    groups
 }
 
 /// 补丁内容的稳定指纹（FNV-1a 64）：排序后的键与值都参与，不依赖列表下标。
@@ -79,6 +84,22 @@ pub fn patch_fingerprint(patch: &AdjustmentPatch) -> String {
             feed(reference.content_sha256.as_bytes());
             feed(reference.interpretation.as_bytes());
             feed(&reference.strength_percent.to_le_bytes());
+        }
+    }
+    // C20：胶片分支参与内容身份（三项开关与强度），不含种子／路径／档案身份。
+    match &patch.film {
+        None => feed(b"film:none"),
+        Some(item) => {
+            feed(b"film:");
+            for key in lumicraft_core::FILM_SELECT_KEYS {
+                match item.selected(key) {
+                    None => feed(b"none;"),
+                    Some(component) => {
+                        feed(key.as_bytes());
+                        feed(&[u8::from(component.enabled), component.strength_percent]);
+                    }
+                }
+            }
         }
     }
     for (key, value) in &patch.entries {
@@ -168,6 +189,7 @@ pub fn render_reference_thumbnail(
         external_refs: Vec::new(),
         local_lut: None,
         composition: None,
+        film_style: outcome.document.film_style,
         versions: ImageVersions {
             engine: ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
@@ -269,6 +291,7 @@ mod tests {
             format_version: patch::PATCH_FORMAT_VERSION,
             entries: std::collections::BTreeMap::new(),
             local_lut: None,
+            film: None,
         };
         let first = patch_fingerprint(&patch);
         patch.entries.insert(

@@ -252,6 +252,24 @@ impl ImageRecipe {
             // O 网格合成：构图／裁剪之后，取样／输出之前。
             steps.push(PlanStep::CompositionLayers);
         }
+        // C20：胶片效果在完整 O 格上按 质感 → 辉光 → 颗粒 固定次序追加。
+        // 只有有效分量才装配；无有效分量时旧路径完全不变。
+        let film_ops = snapshot.film_style.as_ref().and_then(|style| {
+            style.has_effective().then(|| {
+                crate::FilmOps::from_style(style, crate::grain_seed(snapshot.source.as_hex()))
+            })
+        });
+        if let Some(film) = film_ops.as_ref() {
+            if film.texture.is_some() {
+                steps.push(PlanStep::FilmTexture);
+            }
+            if film.glow.is_some() {
+                steps.push(PlanStep::FilmGlow);
+            }
+            if film.grain.is_some() {
+                steps.push(PlanStep::FilmGrain);
+            }
+        }
         // 单 LUT 与复合同位：都落在曲线后、混色前；两者并存时复合在前。
         let local_lut_binding = Self::local_lut_step(snapshot, local_lut, &mut steps)?;
         // C16：形变在源网格算子（含局部增益）之后、构图取样之前。它在 W 像素中心
@@ -351,6 +369,7 @@ impl ImageRecipe {
             makeup: makeup_binding,
             auto_masks: auto_bindings,
             composition: composition_binding,
+            film: film_ops,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -517,6 +536,12 @@ impl ImageRecipe {
     #[must_use]
     pub fn composition(&self) -> Option<&crate::CompositionBinding> {
         self.composition.as_ref()
+    }
+
+    /// C20：从胶片段派生的可执行算子；无有效分量时为 `None`。
+    #[must_use]
+    pub const fn film(&self) -> Option<&crate::FilmOps> {
+        self.film.as_ref()
     }
 
     #[cfg(test)]

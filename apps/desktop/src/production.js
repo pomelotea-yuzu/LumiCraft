@@ -81,6 +81,7 @@ import {
 import { createExportController } from "./export_controller.js";
 import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
+import { createFilmController } from "./film_controller.js";
 import { createLeaveController } from "./leave_controller.js";
 import { createTaskController } from "./task_controller.js";
 import { createOverlayRenderer } from "./overlay_renderer.js";
@@ -429,6 +430,7 @@ const readEditorContext = () => ({
   sessionToken: state.sessionToken,
   skinSlot: current()?.skin ?? null,
   makeupSlot: current()?.makeup ?? null,
+  filmStyle: current()?.film_style ?? null,
   makeupRect: state.makeupRect ?? null,
   doc: state.doc,
   sourceSize: state.size ?? null,
@@ -493,10 +495,32 @@ const styleController = createStyleController({
   refreshPanel: () => refreshPanel(),
 });
 
+const filmController = createFilmController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  isTrialActive: () => Boolean(styleController.trialToken) || lutPanel.trialActive,
+  status: (text) => status(text),
+  fail: (message) => fail(message),
+  applyRevision: (out) => {
+    // 必须写回权威文档：否则下一次开关从 stale 的 current() 取基线，
+    // 会把刚拖出的强度覆盖掉（真 GUI 已复现）。
+    state.doc = out.document;
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    syncControlsFrom(state.doc);
+    void refreshVariantIdentity();
+  },
+  refreshStatus: () => refreshStatus(),
+  refreshPanel: () => refreshPanel(),
+  requestPreview: () => requestPreview(),
+});
+
 const lutPanel = createLutPanel({
   document,
   invoke,
   readContext: readEditorContext,
+  beforeTrial: () => filmController.discardDraft(),
   status: (text) => status(text),
   clearError: () => clearError(),
   fail: (message) => fail(message),
@@ -684,6 +708,7 @@ function syncControlsFrom(doc) {
   syncCropBar(doc);
   syncLocalPanel(doc);
   syncRepairPanel(doc);
+  filmController?.syncFromContext();
 }
 
 /** 文档里的构图角是 snake_case（存档形态），线上补丁是 camelCase：只在边界换算一次。 */
@@ -3369,7 +3394,8 @@ document.getElementById("c10-confirm").addEventListener("click", () => {
 });
 
 async function runSync(req, targetCount) {
-  if (!req || !(req.keys ?? []).length) {
+  const hasKeys = (req?.keys ?? []).length > 0 || (req?.film?.keys ?? []).length > 0;
+  if (!req || !hasKeys) {
     status("未勾选调整项，未启动同步");
     return;
   }
@@ -3481,14 +3507,14 @@ syncOpenBtn.addEventListener("click", () => {
       invoke("prod_sync_precheck", {
         req: { workspaceId: group.workspaceId, targetIds: targets },
       }),
-    ]).then(([{ items }, precheck]) => {
+    ]).then(([{ items, filmItems }, precheck]) => {
       state.syncContext = context;
       state.syncPrecheck = precheck;
       state.syncPresented = presentTargets(precheck, null);
       openItemDialog({
         title: "按项同步到所选",
         note: `来源：当前照片；目标：${targets.length} 张已勾选照片。未勾选的项目保持各自原值。`,
-        items,
+        items: [...items, ...(filmItems || [])],
         keys: [],
         onConfirm: (keys) => {
           const panel = document.getElementById("sync-targets");
@@ -3532,15 +3558,25 @@ document.getElementById("preset-save").addEventListener("click", () => {
     fail("请填写预设名称（1–64 字）");
     return;
   }
-  c10Candidates().then(({ items }) => {
+  c10Candidates().then(({ items, filmItems }) => {
+    // C20-R11：胶片三项与基础项共用同一选择表；选中的胶片键由服务投影为类型化补丁。
+    const allItems = [...items, ...(filmItems || [])];
     openItemDialog({
       title: "按项命名保存",
       note: `预设「${name}」只保存当前照片已确认的所选项目，不写照片修订。`,
-      items,
+      items: allItems,
       keys: [],
       onConfirm: (keys) => {
+        const filmKeys = keys.filter((key) => String(key).startsWith("style.film_"));
+        const scalarKeys = keys.filter((key) => !String(key).startsWith("style.film_"));
         invoke("prod_preset_save", {
-          req: { name, keys, activation: state.activationId, editContext: state.editContext },
+          req: {
+            name,
+            keys: scalarKeys,
+            film: { keys: filmKeys },
+            activation: state.activationId,
+            editContext: state.editContext,
+          },
         }).then((out) => {
           presetNameEl.value = "";
           status(`已保存预设「${out.name}」`);
@@ -3804,6 +3840,18 @@ styleController.bindPanelButtons();
 
 // 切工具、看「前」、离页都要作废试用；服务侧按原激活／上下文拒绝迟到应用。
 styleController.bindInvalidation();
+filmController.bind();
+filmController.syncFromContext();
+
+// D1：开始 LUT／预设试用前先丢弃未确认的胶片草稿，回到确认快照再派发试用；
+// 迟到请求不得补交旧草稿。试用在途时胶片控件由 isTrialActive 禁用。
+{
+  const rawStart = styleController.startTrial.bind(styleController);
+  styleController.startTrial = async (...args) => {
+    await filmController.discardDraft();
+    return rawStart(...args);
+  };
+}
 
 resizeSurfaces();
 window.addEventListener("resize", () => requestPreview());

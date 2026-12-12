@@ -628,6 +628,7 @@ pub fn snapshot_for(
         external_refs: Vec::new(),
         local_lut: None,
         composition: None,
+        film_style: None,
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
@@ -661,6 +662,8 @@ pub fn snapshot_with_document(
     snapshot.local_lut.clone_from(&document.local_lut);
     // C19：合成栈随确认文档进快照；素材本体在档库，由服务按层引用绑定。
     snapshot.composition.clone_from(&document.composition);
+    // C20：胶片段随确认文档进快照；只存设置，颗粒种子在配方编译时从源指纹派生。
+    snapshot.film_style = document.film_style;
     // 存档引擎标签只随实际待写文档派生，零强度有槽也算新版本；成像／显影身份
     // 不消费这个标签，LUT 步骤另行追加算子身份。
     snapshot.versions = snapshot.versions.for_document(document);

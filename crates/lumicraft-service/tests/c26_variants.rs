@@ -263,6 +263,7 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         source_variant_id: Some(source_variant.variant_id.clone()),
         source_confirmation: None,
         target_variants: Vec::new(),
+        film: lumicraft_service::patch::FilmPatchSelection::default(),
         lut: lumicraft_service::LutPatchSelection::default(),
     };
     // 展示后目标修订推进：仍按原预期条件写入，冲突不覆盖。

@@ -219,6 +219,8 @@ pub enum DocumentError {
     LocalLut(crate::lut::LutError),
     /// C16：形变槽不合法（空引用、控制值越界、笔迹超容量或不可逆）。
     Warp(crate::WarpError),
+    /// C20：胶片段不合法（未知段版本或强度越界）。
+    Film(crate::FilmError),
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -264,6 +266,7 @@ impl fmt::Display for DocumentError {
             Self::UnsupportedSchema(v) => write!(f, "document.unsupported_schema ({v})"),
             Self::LocalLut(error) => write!(f, "{error}"),
             Self::Warp(error) => write!(f, "warp.{error}"),
+            Self::Film(error) => write!(f, "{error}"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -894,6 +897,11 @@ pub struct EditDocument {
     /// `None` 或空栈表示未启用合成，原链完全不变。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composition: Option<crate::CompositionStack>,
+    /// C20：当前方案的胶片段。三项可分别开关与调强度；只存设置，不烘焙像素。
+    /// `None` 或整段初值时归一为缺段；带新持久标签（schema 12／engine 0.13.0），
+    /// 关闭或零值的分量不改变成像身份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_style: Option<crate::FilmStyle>,
 }
 
 impl Default for EditDocument {
@@ -912,6 +920,7 @@ impl Default for EditDocument {
             warp: None,
             makeup: None,
             composition: None,
+            film_style: None,
         }
     }
 }
@@ -941,6 +950,7 @@ impl EditDocument {
                 .composition
                 .as_ref()
                 .is_none_or(crate::CompositionStack::is_empty)
+            && self.film_style.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -985,11 +995,23 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含合成栈 v11，含主体／天空自动区 v10，
+    /// 选中或清除胶片段，并同步文档 schema 标签。
+    ///
+    /// 段按初值归一为缺段；带有效或全关自定义值时写 schema 12，优先于共存槽。
+    #[must_use]
+    pub fn with_film_style(mut self, style: Option<crate::FilmStyle>) -> Self {
+        self.film_style = style.and_then(crate::FilmStyle::normalized);
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self
+        if self.film_style.is_some() {
+            crate::FILM_DOCUMENT_SCHEMA_VERSION
+        } else if self
             .composition
             .as_ref()
             .is_some_and(|stack| !stack.is_empty())
@@ -1041,6 +1063,10 @@ impl EditDocument {
     pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), DocumentError> {
         if self.schema != self.effective_schema() {
             return Err(DocumentError::UnsupportedSchema(self.schema));
+        }
+        // C20：胶片段先严格校验（版本/字段），再谈归一；未知版本即使全关也拒绝。
+        if let Some(style) = self.film_style.as_ref() {
+            style.validate().map_err(DocumentError::Film)?;
         }
         if let Some(slot) = self.local_lut.as_ref() {
             slot.validate().map_err(DocumentError::LocalLut)?;
@@ -1135,6 +1161,11 @@ impl EditDocument {
             self.crop = None;
         }
         self.curves = self.curves.normalized();
+        // C20：整段初值归一为缺段；schema 标签随之回落。
+        if self.film_style.is_some() {
+            self.film_style = self.film_style.and_then(crate::FilmStyle::normalized);
+            self.schema = self.effective_schema();
+        }
         for region in &mut self.local_regions {
             let keys: Vec<String> = region
                 .params
@@ -1174,6 +1205,7 @@ impl EditDocument {
             && normalized.local_lut.is_none()
             && normalized.skin.is_none()
             && normalized.makeup.is_none()
+            && normalized.film_style.is_none()
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -1223,6 +1255,9 @@ impl EditDocument {
         }
         if let Some(stack) = self.composition.as_ref() {
             parts.extend(stack.canonical());
+        }
+        if let Some(style) = self.film_style.as_ref() {
+            parts.extend(style.canonical());
         }
         parts
     }
@@ -1405,6 +1440,7 @@ impl C06Document {
             warp: None,
             makeup: None,
             composition: None,
+            film_style: None,
         }
     }
 }
@@ -1482,6 +1518,7 @@ impl PreviousDocument {
             warp: None,
             makeup: None,
             composition: None,
+            film_style: None,
         }
     }
 }

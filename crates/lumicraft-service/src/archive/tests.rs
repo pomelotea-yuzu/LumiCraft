@@ -197,6 +197,7 @@ fn test_patch() -> crate::patch::AdjustmentPatch {
         )]
         .into(),
         local_lut: None,
+        film: None,
     }
 }
 
@@ -609,6 +610,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
         warp: None,
         makeup: None,
         composition: None,
+        film_style: None,
     };
     let key = doc.content_key();
     a.save(&bind, 1, &doc, &versions()).unwrap();

@@ -41,6 +41,9 @@ pub struct SyncRequest {
     /// C13：显式 LUT 选择。未选不写分支，只有选中非零引用才验资源。
     #[serde(default)]
     pub lut: crate::patch::LutPatchSelection,
+    /// C20：显式胶片选择。未选不写分支；选中时投影源已确认段（无段为复位）。
+    #[serde(default)]
+    pub film: crate::patch::FilmPatchSelection,
 }
 
 /// UI03 R01：展示时固定的来源确认，来源身份不含原片路径。
@@ -328,7 +331,9 @@ impl EditorService {
             return Err(ServiceError::Busy("sync.batch"));
         }
         if req.target_ids.is_empty()
-            || (req.keys.is_empty() && req.lut == crate::patch::LutPatchSelection::Unselected)
+            || (req.keys.is_empty()
+                && req.lut == crate::patch::LutPatchSelection::Unselected
+                && req.film.keys.is_empty())
         {
             return Err(ServiceError::Fault("sync.empty"));
         }
@@ -403,10 +408,32 @@ impl EditorService {
             return Err(ServiceError::Stale("revision"));
         }
         let source_session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
-        let selected = patch::select_keys(&req.keys).unwrap_or_default();
+        // C20：胶片/LUT 用独立选择键，不进 C05 标量白名单；无效标量键整单拒绝，
+        // 不再把选择错误吞成「无标量项」。
+        let scalar_keys: Vec<String> = req
+            .keys
+            .iter()
+            .filter(|key| {
+                key.as_str() != crate::patch::LUT_PATCH_KEY
+                    && !lumicraft_core::FILM_SELECT_KEYS.contains(&key.as_str())
+            })
+            .cloned()
+            .collect();
+        let selected = if scalar_keys.is_empty() {
+            Vec::new()
+        } else {
+            patch::select_keys(&scalar_keys)?
+        };
+        // C20：非法／重复的胶片选择整单拒绝，不吞坏项。
+        patch::select_film_keys(&req.film.keys)?;
         let mut patch = patch::capture(ledger.confirmed(), &selected);
         let local_lut = patch::capture_lut(ledger.confirmed(), req.lut);
-        if local_lut.is_some() {
+        let film = patch::capture_film(ledger.confirmed(), &req.film);
+        if film.is_some() {
+            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V3;
+            patch.local_lut = local_lut;
+            patch.film = film;
+        } else if local_lut.is_some() {
             patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
             patch.local_lut = local_lut;
         }

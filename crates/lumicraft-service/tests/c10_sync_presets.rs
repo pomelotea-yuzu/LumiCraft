@@ -82,6 +82,7 @@ fn sync_request(service: &EditorService, targets: Vec<String>, keys: &[&str]) ->
         source_confirmation: None,
         target_variants: Vec::new(),
         lut: lumicraft_service::LutPatchSelection::default(),
+        film: lumicraft_service::patch::FilmPatchSelection::default(),
     }
 }
 

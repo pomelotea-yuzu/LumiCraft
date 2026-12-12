@@ -249,6 +249,7 @@ fn patch_v2_only_accepts_explicit_lut_branch() {
         format_version: 1,
         entries: std::collections::BTreeMap::new(),
         local_lut: Some(lumicraft_service::patch::LutPatch::Reset),
+        film: None,
     };
     assert_eq!(
         lumicraft_service::patch::validate(&bad),

@@ -377,6 +377,18 @@ impl RenderPlan {
         self.recipe.mix.as_ref()
     }
 
+    /// C20：是否有生效胶片段。正式分派据此先于形变 Fit／整图块分派。
+    #[must_use]
+    pub const fn has_film(&self) -> bool {
+        self.recipe.film.is_some()
+    }
+
+    /// C20：计划携带的胶片算子，供预算／缓存／分派按同一足迹取键。
+    #[must_use]
+    pub const fn film_ops(&self) -> Option<&crate::FilmOps> {
+        self.recipe.film.as_ref()
+    }
+
     /// 按源尺寸派生构图几何（预览、导出、PNG 颜色类型判断都走这一份）。
     ///
     /// # Errors

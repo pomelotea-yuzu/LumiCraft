@@ -519,6 +519,7 @@ fn presets_and_sync_never_carry_person_region() {
             source_confirmation: None,
             target_variants: Vec::new(),
             lut: LutPatchSelection::Unselected,
+            film: lumicraft_service::patch::FilmPatchSelection::default(),
         })
         .unwrap();
     service.sync_drive(job.id).unwrap();

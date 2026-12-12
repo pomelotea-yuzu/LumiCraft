@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C20 · 胶片质感、颗粒与辉光](2026-12-12-deliver-film-texture-grain-and-glow/proposal.md)（独立双审通过，2026-12-12；待授权实施，12 项任务、4 个验收判据）。
+（暂无活动提案。）
 
 ## 已归档与替代记录
+
+- [C20 · 胶片质感、颗粒与辉光](archive/2026-12-12-deliver-film-texture-grain-and-glow/proposal.md)（已归档，2026-12-12）：三项可分别开关／调强度的胶片质感、颗粒与辉光，草稿/确认/撤销链、类型化预设与按项同步、完整 O 格正式分派与坏档出票拒绝。新建 [film-style](../specs/film-style/spec.md) 并增量并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md) 与 [sync-and-presets](../specs/sync-and-presets/spec.md)。全门禁绿（195 node tests）、C20 定向 Rust 8/8、服务级整链 2/2、core film 12/12、**真 GUI 普通图子链 10/10**（三项开关/滑块/复位→冷开→PNG 出片读回；GUI 交互另修三个前端 stale 基线/竞态 bug）。RAW／所选 GUI 整串、完整预算矩阵及退役重试未取全证据（`untested`），见[交接](archive/2026-12-12-deliver-film-texture-grain-and-glow/implementation/README.md)。不代签 C22/C23/C24。
 
 - [C19 · 背景、图层与模板](archive/2026-12-12-deliver-background-layers-and-templates/proposal.md)（已归档，2026-12-12）：有版本合成栈、O 网格主体裁切与有序合成、可撤销图层编辑与「照片卡片」模板、冷开恢复与三入口出票冻结；新建 [photo-compositing](../../specs/photo-compositing/spec.md) 并增量并入 [external-imaging-inputs](../../specs/external-imaging-inputs/spec.md) 与 [macos-image-pipeline](../../specs/macos-image-pipeline/spec.md)。Core／服务／控制器的确定性夹具与全门禁通过，Release 构建通过；真 GUI 主链与完整预算矩阵按边界记为 `blocked/untested`，见[交接](archive/2026-12-12-deliver-background-layers-and-templates/HANDOFF.md)。不代签 C23／C24。
 

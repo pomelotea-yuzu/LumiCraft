@@ -40,6 +40,7 @@ fn snapshot() -> ImagingSnapshot {
         external_refs: Vec::new(),
         local_lut: None,
         composition: None,
+        film_style: None,
         versions: ImageVersions {
             engine: SKIN_ENGINE_VERSION.to_string(),
             source_interpretation: "1".to_string(),

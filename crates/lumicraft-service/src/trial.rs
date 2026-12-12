@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use crate::archive::PresetRecord;
 use crate::error::ServiceError;
 use crate::gesture::EditPatch;
-use crate::patch::{self, AdjustmentPatch, PATCH_FORMAT_VERSION, PatchValue};
+use crate::patch::{self, AdjustmentPatch, PatchValue};
 use crate::{CommitOutcome, EditorService};
 
 /// 当前试用候选。只在确认基线之上叠加所选参数，不持有会话身份之外的东西。
@@ -39,7 +39,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, 
 }
 
 fn patches_of(patch: &AdjustmentPatch) -> Vec<EditPatch> {
-    patch
+    let mut patches: Vec<EditPatch> = patch
         .entries
         .iter()
         .map(|(key, value)| EditPatch::Global {
@@ -51,15 +51,48 @@ fn patches_of(patch: &AdjustmentPatch) -> Vec<EditPatch> {
                 }
             },
         })
-        .collect()
+        .collect();
+    // C20-R05：类型化分支必须与试用候选同语义一起应用，应用点不能只重放 C05 标量。
+    if let Some(lut) = &patch.local_lut {
+        patches.push(EditPatch::LocalLut(match lut {
+            crate::patch::LutPatch::Set(reference) => Some(reference.clone()),
+            crate::patch::LutPatch::Reset => None,
+        }));
+    }
+    if let Some(film) = &patch.film {
+        patches.push(EditPatch::Film(*film));
+    }
+    patches
 }
 
 /// 取预设中被勾选的项；空集合表示取预设保存时的全部项。
+///
+/// 标量项、LUT 与胶片项共用同一份选择表：film 选择键投影胶片分支，
+/// `style.local_lut` 投影 LUT 分支；三者可混选，空标量子集合法（全类型项）。
 fn project(preset: &PresetRecord, keys: &[String]) -> Result<AdjustmentPatch, ServiceError> {
     if keys.is_empty() {
         return Ok(preset.patch.clone());
     }
-    let selected = patch::select_keys(keys)?;
+    let mut scalar_keys = Vec::new();
+    let mut want_lut = false;
+    let mut film_keys: Vec<&str> = Vec::new();
+    for key in keys {
+        if key == crate::patch::LUT_PATCH_KEY {
+            want_lut = true;
+        } else if lumicraft_core::FILM_SELECT_KEYS.contains(&key.as_str()) {
+            if film_keys.contains(&key.as_str()) {
+                return Err(ServiceError::Patch(patch::PatchError::DuplicateKey));
+            }
+            film_keys.push(key.as_str());
+        } else {
+            scalar_keys.push(key.clone());
+        }
+    }
+    let selected = if scalar_keys.is_empty() {
+        Vec::new()
+    } else {
+        patch::select_keys(&scalar_keys)?
+    };
     let mut entries = std::collections::BTreeMap::new();
     for key in selected {
         let value = preset
@@ -70,11 +103,59 @@ fn project(preset: &PresetRecord, keys: &[String]) -> Result<AdjustmentPatch, Se
             .clone();
         entries.insert(key.to_string(), value);
     }
-    Ok(AdjustmentPatch {
-        format_version: PATCH_FORMAT_VERSION,
-        entries,
-        local_lut: None,
-    })
+    let local_lut = if want_lut {
+        preset
+            .patch
+            .local_lut
+            .clone()
+            .or(Some(crate::patch::LutPatch::Reset))
+    } else {
+        None
+    };
+    // 逐分量投影：只写被选中的键，未选项保留目标原值。
+    let film = if film_keys.is_empty() {
+        None
+    } else {
+        let initial = lumicraft_core::FilmStyle::initial();
+        let selected = preset.patch.film.as_ref();
+        let mut parts = lumicraft_core::FilmPatchParts::default();
+        for key in &film_keys {
+            let source_component =
+                selected
+                    .and_then(|item| item.selected(key))
+                    .unwrap_or_else(|| {
+                        initial
+                            .component(key)
+                            .unwrap_or(lumicraft_core::FilmComponent {
+                                enabled: false,
+                                strength_percent: 0,
+                            })
+                    });
+            parts = match *key {
+                lumicraft_core::FILM_TEXTURE_KEY => lumicraft_core::FilmPatchParts {
+                    texture: Some(source_component),
+                    ..parts
+                },
+                lumicraft_core::FILM_GRAIN_KEY => lumicraft_core::FilmPatchParts {
+                    grain: Some(source_component),
+                    ..parts
+                },
+                _ => lumicraft_core::FilmPatchParts {
+                    glow: Some(source_component),
+                    ..parts
+                },
+            };
+        }
+        Some(parts)
+    };
+    // 无类型化分支时保持旧信封，避免把纯标量选择误标成 v3。
+    if film.is_none() {
+        return Ok(match local_lut {
+            Some(lut) => AdjustmentPatch::v2(entries, Some(lut)),
+            None => AdjustmentPatch::v1(entries),
+        });
+    }
+    Ok(AdjustmentPatch::v3(entries, local_lut, film))
 }
 
 impl EditorService {

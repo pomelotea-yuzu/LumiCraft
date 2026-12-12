@@ -328,6 +328,13 @@ pub(super) fn verify_current_identity(
     group: &Workspace,
     state: &crate::ServiceState,
 ) -> Result<(), ServiceError> {
+    // C20-R04：冷开遇到坏段等不可解释存档时，账本是只读诊断基线，不能当可出票确认态。
+    if matches!(
+        state.archive_note,
+        Some(crate::ArchiveNote::Incompatible(_))
+    ) {
+        return Err(ServiceError::Fault("archive.incompatible"));
+    }
     let identity = state.variant.as_ref();
     let Some(confirmed) = req.current_confirmation.as_ref() else {
         // 旧兼容：空身份由权威状态补齐；显式且不匹配的身份仍拒绝。

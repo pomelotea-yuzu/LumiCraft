@@ -17,6 +17,7 @@ pub mod document;
 pub mod exec;
 pub mod exposure;
 pub mod external;
+pub mod film;
 pub mod geometry;
 pub mod grid;
 pub mod local;
@@ -83,6 +84,14 @@ pub use external::{
     AxisOrder, BoundInput, ByteOrder, ExternalError, ExternalRef, InputLease, InputSlot,
     SUPPORTED_INTERPRETATIONS, SampleTable, StorageLayout, TABLE_KIND, TABLE_LAYOUT_VERSION,
     digest_bytes,
+};
+pub use film::{
+    DEFAULT_GLOW_PERCENT, DEFAULT_GRAIN_PERCENT, DEFAULT_TEXTURE_PERCENT,
+    FILM_DOCUMENT_SCHEMA_VERSION, FILM_ENGINE_VERSION, FILM_GLOW_KEY, FILM_GRAIN_KEY,
+    FILM_OPERATOR_VERSION, FILM_SEGMENT_VERSION, FILM_SELECT_KEYS, FILM_STRENGTH_MAX,
+    FILM_TEXTURE_KEY, FilmBinding, FilmComponent, FilmError, FilmOps, FilmPatchParts, FilmStyle,
+    apply_film, apply_film_at, film_scratch_bytes, glow_radius, glow_sigma, grain_seed, grain_step,
+    splitmix64,
 };
 pub use geometry::{
     AspectRatio, Extent, FrameGeometry, Point, fit_crop, level_angle, reframe_crop,

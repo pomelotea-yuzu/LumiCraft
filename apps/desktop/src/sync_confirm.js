@@ -51,6 +51,9 @@ export function presentTargets(precheck, selectedChoice) {
  */
 export function buildFormalSyncRequest(base, source, targetRows, choices, keys) {
   if (!source?.bindingSha256 || !keys?.length || !targetRows?.length) return null;
+  // C20：胶片选择键投影为类型化 film 分支，C05 标量键仍走原 keys。
+  const filmKeys = keys.filter((key) => String(key).startsWith("style.film_"));
+  const scalarKeys = keys.filter((key) => !String(key).startsWith("style.film_"));
   const targetVariants = [];
   for (const row of targetRows) {
     if (row.status === "unavailable" || !row.bindingSha256) return null;
@@ -76,6 +79,7 @@ export function buildFormalSyncRequest(base, source, targetRows, choices, keys) 
     ...base,
     sourceConfirmation: source,
     targetVariants,
-    keys,
+    keys: scalarKeys,
+    film: { keys: filmKeys },
   };
 }

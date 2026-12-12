@@ -576,6 +576,7 @@ mod tests {
             external_refs: Vec::new(),
             local_lut: None,
             composition: None,
+            film_style: None,
             versions: lumicraft_core::ImageVersions {
                 engine: "0.1.0".into(),
                 source_interpretation: "1".into(),

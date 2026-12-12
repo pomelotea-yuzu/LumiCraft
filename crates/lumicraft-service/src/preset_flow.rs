@@ -62,6 +62,80 @@ impl EditorService {
         Ok(outcome)
     }
 
+    /// 按显式选择投影一个含标量/LUT/胶片的补丁；三类共用同一份键表。
+    ///
+    /// 胶片键投影整个胶片段，未选不写；只标量时可退化为旧信封。
+    ///
+    /// # Errors
+    ///
+    /// 归属不符、key 非法或所选资源不可用。
+    pub fn capture_patch_typed(
+        &self,
+        keys: &[String],
+        lut: crate::patch::LutPatchSelection,
+        film: &crate::patch::FilmPatchSelection,
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<AdjustmentPatch, ServiceError> {
+        let state = lock(&self.state)?;
+        if activation.is_some_and(|value| value != state.activation_id) {
+            return Err(ServiceError::Stale("activation"));
+        }
+        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+        if edit_context.is_some_and(|value| value != ledger.edit_context()) {
+            return Err(ServiceError::Stale("edit_context"));
+        }
+        let scalar_keys: Vec<String> = keys
+            .iter()
+            .filter(|key| {
+                key.as_str() != crate::patch::LUT_PATCH_KEY
+                    && !lumicraft_core::FILM_SELECT_KEYS.contains(&key.as_str())
+            })
+            .cloned()
+            .collect();
+        let selected = if scalar_keys.is_empty() {
+            Vec::new()
+        } else {
+            patch::select_keys(&scalar_keys)?
+        };
+        patch::select_film_keys(&film.keys)?;
+        let mut outcome = patch::capture(ledger.confirmed(), &selected);
+        let local_lut = patch::capture_lut(ledger.confirmed(), lut);
+        let film_patch = patch::capture_film(ledger.confirmed(), film);
+        if film_patch.is_some() {
+            outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V3;
+            outcome.local_lut = local_lut;
+            outcome.film = film_patch;
+        } else if local_lut.is_some() {
+            outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
+            outcome.local_lut = local_lut;
+        }
+        drop(state);
+        self.verify_patch_resources(&outcome)?;
+        Ok(outcome)
+    }
+
+    /// 命名保存确认编辑，显式带 LUT 与胶片选择。
+    ///
+    /// # Errors
+    ///
+    /// 投影或资源校验失败、未接入存档、名称非法或重名。
+    pub fn save_preset_typed(
+        &self,
+        name: &str,
+        keys: &[String],
+        lut: crate::patch::LutPatchSelection,
+        film: &crate::patch::FilmPatchSelection,
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+    ) -> Result<PresetRecord, ServiceError> {
+        let patch = self.capture_patch_typed(keys, lut, film, activation, edit_context)?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive.create_preset(name, &patch)?)
+    }
+
     /// 命名保存确认编辑，显式带 LUT 选择；只存引用不复制表。
     ///
     /// # Errors

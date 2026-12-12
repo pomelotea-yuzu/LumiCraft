@@ -144,6 +144,29 @@
             </div>
             <p id="lut-hint" class="tool-hint" hidden></p>
           </fieldset>
+          <fieldset id="film-box" class="tool-group">
+            <legend>胶片效果</legend>
+            <p id="film-trial-hint" class="tool-hint" hidden>试用 LUT／预设时先「应用」或「取消」，再调胶片效果。</p>
+            <div class="tool-row film-row" data-film="texture">
+              <label><input id="film-texture-on" class="film-on" type="checkbox" /> 胶片质感</label>
+              <input id="film-texture" class="film-strength" type="range" min="0" max="100" step="1" value="35" aria-label="胶片质感强度" />
+              <output id="film-texture-out">35</output>
+              <button id="film-texture-reset" class="film-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="tool-row film-row" data-film="grain">
+              <label><input id="film-grain-on" class="film-on" type="checkbox" /> 颗粒</label>
+              <input id="film-grain" class="film-strength" type="range" min="0" max="100" step="1" value="25" aria-label="颗粒强度" />
+              <output id="film-grain-out">25</output>
+              <button id="film-grain-reset" class="film-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="tool-row film-row" data-film="glow">
+              <label><input id="film-glow-on" class="film-on" type="checkbox" /> 辉光</label>
+              <input id="film-glow" class="film-strength" type="range" min="0" max="100" step="1" value="30" aria-label="辉光强度" />
+              <output id="film-glow-out">30</output>
+              <button id="film-glow-reset" class="film-reset" type="button" disabled>复位</button>
+            </div>
+            <p id="film-status" class="tool-hint" hidden></p>
+          </fieldset>
           <div id="preset-trial-bar" hidden>
             <span id="preset-trial-name">试用中</span>
             <button id="preset-trial-switch">换项</button>

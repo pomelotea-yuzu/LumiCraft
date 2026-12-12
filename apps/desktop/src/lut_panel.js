@@ -15,6 +15,7 @@ export function createLutPanel({
   applyRevision,
   requestPreview,
   refreshStatus,
+  beforeTrial,
 }) {
   const el = {
     import: doc.getElementById("lut-import"),
@@ -101,6 +102,8 @@ export function createLutPanel({
   }
 
   async function select(entry) {
+    // C20 D1：反向开始试用前先丢弃未确认胶片草稿，回到确认态再派发。
+    if (!trialActive && typeof beforeTrial === "function") await beforeTrial();
     selected = entry;
     render();
     strength = Number(el.strength.value) || 100;
@@ -297,6 +300,9 @@ export function createLutPanel({
     bind,
     refresh,
     resetTrial,
+    get trialActive() {
+      return trialActive;
+    },
     get selected() {
       return selected;
     },

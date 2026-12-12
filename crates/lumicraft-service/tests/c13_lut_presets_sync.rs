@@ -103,6 +103,7 @@ fn sync_req(
         source_confirmation: None,
         target_variants: Vec::new(),
         lut,
+        film: lumicraft_service::patch::FilmPatchSelection::default(),
     }
 }
 

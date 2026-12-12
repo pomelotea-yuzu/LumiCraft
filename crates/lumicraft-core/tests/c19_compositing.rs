@@ -190,6 +190,7 @@ fn identity_includes_stack_excludes_locator() {
             external_refs: Vec::new(),
             local_lut: None,
             composition: None,
+            film_style: None,
             versions: ImageVersions {
                 engine: ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),

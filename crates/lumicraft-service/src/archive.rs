@@ -1118,7 +1118,8 @@ impl Archive {
                 let structural = serde_json::from_str::<AdjustmentPatch>(&text);
                 let parsed = if structural.is_err()
                     || (format != i64::from(patch::PATCH_FORMAT_VERSION)
-                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V2))
+                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V2)
+                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V3))
                 {
                     Err(patch::PatchError::UnsupportedVersion(
                         u32::try_from(format).unwrap_or(u32::MAX),
@@ -1138,11 +1139,22 @@ impl Archive {
                     }
                 };
                 let (patch_id, keys, categories) = match parsed {
-                    Ok(patch) => (
-                        crate::preset::patch_fingerprint(&patch),
-                        patch.entries.keys().cloned().collect(),
-                        crate::preset::groups_for_patch(&patch),
-                    ),
+                    Ok(patch) => {
+                        let mut keys: Vec<String> = patch.entries.keys().cloned().collect();
+                        // C20-R11：胶片项进目录键表，仅含胶片的预设也能「试全部／换项」。
+                        if patch.film.is_some() {
+                            keys.extend(
+                                lumicraft_core::FILM_SELECT_KEYS
+                                    .iter()
+                                    .map(|key| (*key).to_string()),
+                            );
+                        }
+                        (
+                            crate::preset::patch_fingerprint(&patch),
+                            keys,
+                            crate::preset::groups_for_patch(&patch),
+                        )
+                    }
                     Err(_) => (String::new(), Vec::new(), Vec::new()),
                 };
                 PresetListEntry {
@@ -1179,6 +1191,7 @@ impl Archive {
         };
         if format != i64::from(patch::PATCH_FORMAT_VERSION)
             && format != i64::from(patch::PATCH_FORMAT_VERSION_V2)
+            && format != i64::from(patch::PATCH_FORMAT_VERSION_V3)
         {
             return Err(ArchiveError::PresetCorrupt);
         }
@@ -1342,6 +1355,7 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::MAKEUP_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::AUTO_MASK_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::COMPOSITION_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::FILM_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }
