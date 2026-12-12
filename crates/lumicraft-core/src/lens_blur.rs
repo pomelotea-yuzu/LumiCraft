@@ -371,14 +371,23 @@ struct SubTap {
     b: f32,
 }
 
-/// 把一个盘点（相对接收点的浮点 P 坐标）展开为 P 格四个双线性子 tap。
-fn expand_disk_point(px: f32, py: f32, width: usize, height: usize, out: &mut Vec<SubTap>) {
+/// 把一个盘点（P 格浮点坐标）展开为至多四个双线性子 tap，写入定长数组并返回个数。
+///
+/// 全尺寸散景是逐像素 17 盘点热循环，内层不再做任何堆分配。
+fn expand_disk_point(
+    px: f32,
+    py: f32,
+    width: usize,
+    height: usize,
+    out: &mut [SubTap; 4],
+) -> usize {
     let gx = px.floor();
     let gy = py.floor();
     let fx = px - gx;
     let fy = py - gy;
     let x0 = gx as isize;
     let y0 = gy as isize;
+    let mut n = 0;
     // 行优先四子 tap，权重为双线性系数 b。
     for (dx, dy, b) in [
         (0isize, 0isize, (1.0 - fx) * (1.0 - fy)),
@@ -391,24 +400,26 @@ fn expand_disk_point(px: f32, py: f32, width: usize, height: usize, out: &mut Ve
         if b <= 0.0 || x < 0 || y < 0 || x >= width as isize || y >= height as isize {
             continue;
         }
-        out.push(SubTap {
+        out[n] = SubTap {
             x: x as usize,
             y: y as usize,
             b,
-        });
+        };
+        n += 1;
     }
+    n
 }
 
-/// 盘采样点（相对中心，P 格像素）：中心 + 0.35(相位0°)/0.80(相位22.5°) 各八点，
-/// 从 +X 沿 +Y 方向每 45° 递增。共 17 个盘点（中心 1 + 16 环点）。
-fn disk_offsets(radius: f32) -> [(f32, f32); 17] {
-    let mut out = [(0.0f32, 0.0f32); 17];
-    let mut k = 1;
+/// 盘采样方向的单位偏移（不含半径）：0.35(相位0°)/0.80(相位22.5°) 各八点，
+/// 从 +X 沿 +Y 方向每 45° 递增。半径缩放放到逐像素内层，三角函数每帧只算一次。
+fn unit_disk() -> [(f32, f32); 16] {
+    let mut out = [(0.0f32, 0.0f32); 16];
+    let mut k = 0;
     for (scale, phase_deg) in [(0.35f32, 0.0f32), (0.80, 22.5)] {
         let phase = phase_deg.to_radians();
         for i in 0..8 {
             let angle = phase + (i as f32) * (PI / 4.0);
-            out[k] = (radius * scale * angle.cos(), radius * scale * angle.sin());
+            out[k] = (scale * angle.cos(), scale * angle.sin());
             k += 1;
         }
     }
@@ -443,6 +454,10 @@ pub fn apply_lens_blur(
     }
     let rmax = max_blur_radius(width, height);
     let original = src.to_vec();
+    // 近侧遮挡半径与方向表是整帧不变量，热循环内只做缩放。
+    let r_near = blur_radius(1.0, focus, u, rmax);
+    let do_near = r_near >= 0.5;
+    let units = unit_disk();
     for py in 0..h {
         for px in 0..w {
             let pi = py * w + px;
@@ -458,18 +473,20 @@ pub fn apply_lens_blur(
             }
             let r_p = blur_radius(d_p, focus, u, rmax);
             // 收集底色子 tap 与近侧遮挡子 tap。
-            let offsets = disk_offsets(r_p);
             let mut base_w = 0.0f32;
             let mut base_rgb = [0.0f32; 3];
             let mut near_w = 0.0f32;
             let mut near_rgb = [0.0f32; 3];
-            let r_near = blur_radius(1.0, focus, u, rmax);
-            let do_near = r_near >= 0.5;
-            for (ox, oy) in offsets {
-                // 无贡献的盘点（半径过小）跳过；中心盘恒在。
-                let mut taps: Vec<SubTap> = Vec::with_capacity(4);
-                expand_disk_point(px as f32 + ox, py as f32 + oy, w, h, &mut taps);
-                for tap in taps {
+            for k in 0..17 {
+                // 中心盘恒在；环点按当前半径缩放单位方向。
+                let (ox, oy) = if k == 0 {
+                    (0.0f32, 0.0f32)
+                } else {
+                    (r_p * units[k - 1].0, r_p * units[k - 1].1)
+                };
+                let mut taps = [SubTap { x: 0, y: 0, b: 0.0 }; 4];
+                let count = expand_disk_point(px as f32 + ox, py as f32 + oy, w, h, &mut taps);
+                for tap in &taps[..count] {
                     let qi = tap.y * w + tap.x;
                     let a_q = original[qi * 4 + 3];
                     if a_q <= 0.0 {
