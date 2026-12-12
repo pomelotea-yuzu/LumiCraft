@@ -389,6 +389,7 @@ impl EditorService {
             warp_slot.as_ref(),
             person.as_ref(),
         )?;
+        let auto = crate::auto_mask::resolve_auto_attachments(self, &snapshot)?;
         let plan = crate::person::compile_plan_with_deps(
             &snapshot,
             RenderTarget::Full,
@@ -398,6 +399,7 @@ impl EditorService {
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),
             None,
+            auto.as_ref(),
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -412,10 +414,12 @@ impl EditorService {
                 gate.bind_person(task.id, person.clone());
                 gate.bind_skin(task.id, skin.clone());
                 gate.bind_warp(task.id, warp.clone());
+                gate.bind_auto(task.id, auto.clone());
                 task.person = person;
                 task.skin = skin;
                 task.warp = warp;
                 task.makeup = None;
+                task.auto = auto;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),

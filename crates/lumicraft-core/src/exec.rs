@@ -300,6 +300,8 @@ pub struct Composition {
     pub analysis: Option<AnalysisBinding>,
     /// C14：随确切方案解析的确认人物覆盖；无人物区时为 `None`。
     pub person: Option<PersonMaskBinding>,
+    /// C18：随确切方案解析的主体／天空覆盖；停用或中性区不在其中。
+    pub auto_masks: Vec<crate::AutoMaskBinding>,
 }
 
 impl Composition {
@@ -323,6 +325,7 @@ impl Composition {
             repair_spots: config.repair_spots().to_vec(),
             analysis: config.analysis().cloned(),
             person: config.person().cloned(),
+            auto_masks: config.auto_masks().to_vec(),
         }
     }
 
@@ -333,6 +336,7 @@ impl Composition {
             && self.crop.is_none()
             && self.analysis.is_none()
             && self.person.is_none()
+            && self.auto_masks.is_empty()
             && !self.local_regions.iter().any(LocalRegion::is_effective)
     }
 
@@ -655,6 +659,10 @@ fn execute_with(
     clippy::too_many_arguments,
     reason = "执行目标与额度档和既有算子阶段独立"
 )]
+#[allow(
+    clippy::manual_option_as_slice,
+    reason = "Option<&Binding> 需转成 &[&Binding] 或空切片，现有写法跨编译器稳定"
+)]
 fn execute_with_units(
     input: &WorkingImage,
     composition: &Composition,
@@ -667,11 +675,16 @@ fn execute_with_units(
     let bounds = (input.width(), input.height());
     // 局部算子编译一次：索引按源足迹建，预览与导出、各目标共用同一份权重。
     // 带分析绑定时先核对实际工作图尺寸，不符就拒绝，不把结果改挂到新键上。
-    let local = if let Some(person) = composition.person.as_ref() {
-        LocalOps::compile_with_person(
+    let local = if composition.person.is_some() || !composition.auto_masks.is_empty() {
+        LocalOps::compile_with_all(
             &composition.local_regions,
             bounds,
-            std::slice::from_ref(person),
+            composition
+                .person
+                .as_ref()
+                .map_or(&[][..], std::slice::from_ref),
+            &composition.auto_masks,
+            composition.analysis.as_ref(),
         )
         .map_err(ExecError::Analysis)?
     } else {

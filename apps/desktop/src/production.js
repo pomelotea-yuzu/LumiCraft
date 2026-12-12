@@ -92,6 +92,12 @@ import {
   recordFrontend as recordFrontendEvent,
   resizeSurfaces as resizeFrameSurfaces,
 } from "./frame_delivery.js";
+import {
+  autoStroke,
+  createAutoMaskController,
+  isAutoKind,
+  paintCandidatePreview,
+} from "./auto_mask_controller.js";
 import { createSkinController } from "./skin_controller.js";
 import { createMakeupController } from "./makeup_controller.js";
 import { createWarpController } from "./warp_controller.js";
@@ -135,6 +141,14 @@ const personDetectEl = document.getElementById("person-detect");
 const personApplyEl = document.getElementById("person-apply");
 const personCandidatesEl = document.getElementById("person-candidates");
 const personStatusEl = document.getElementById("person-status");
+const autoControlsEl = document.getElementById("auto-controls");
+const autoDetectEl = document.getElementById("auto-detect");
+const autoApplyEl = document.getElementById("auto-apply");
+const autoReplaceEl = document.getElementById("auto-replace");
+const autoCancelEl = document.getElementById("auto-cancel");
+const autoInvertEl = document.getElementById("auto-invert");
+const autoPreviewEl = document.getElementById("auto-preview");
+const autoStatusEl = document.getElementById("auto-status");
 const localParamsEl = document.getElementById("local-params");
 const localHintEl = document.getElementById("local-hint");
 const radialControlsEl = document.getElementById("radial-controls");
@@ -909,6 +923,7 @@ function syncLocalPanel(doc) {
   radialControlsEl.hidden = kind !== "radial";
   brushControlsEl.hidden = state.localTool !== "brush" && kind !== "brush";
   personControlsEl.hidden = state.localTool !== "person";
+  syncAutoPanel();
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
   makeupController.setVisible(state.tool === "gradient" && state.localTool === "makeup");
   const warpMode = state.tool === "gradient" && ["warp", "liquify"].includes(state.localTool)
@@ -933,6 +948,8 @@ function syncLocalPanel(doc) {
     radial: "从中心拖出椭圆；拖动轴端点改形状，羽化在下方。",
     brush: "在画面上涂抹；勾选擦除可修边，一次松手是一笔。",
     person: "单人照离线检测；查看覆盖后点「应用」，只改当前方案的人物区。",
+    subject: "本机离线选主体。已有区时只查看或修边；重新识别后需明确「替换」。",
+    sky: "本机离线选可见天空。可用「反选」把调整转到补集，再在画布加减修边。",
     skin: "先识别皮肤并显式应用；画布点击落祛瑕点，拖动移动，Alt+点击删除。",
   };
   localHintEl.textContent = hints[state.localTool];
@@ -1047,6 +1064,74 @@ async function applyPerson() {
     syncPersonPanel();
   }
 }
+
+const autoController = createAutoMaskController({
+  invoke,
+  current,
+  status: (text) => status(text),
+  applyPatches: (patches, options) => applyPatches(patches, options),
+});
+
+async function refreshAutoStatus(kind) {
+  if (!isAutoKind(kind)) return;
+  try {
+    const statuses = await invoke("prod_auto_status");
+    const found = statuses.find((entry) => entry.kind === kind);
+    if (found && found.reason !== "ok" && found.reason !== "inactive") {
+      autoStatusEl.textContent = `选区附件不可用（${found.reason}）：可停用，或用「本机识别」后明确替换；不等待准确帧。`;
+      autoInvertEl.disabled = false;
+    }
+  } catch {
+    // 状态是提示，不能拦住停用／重选入口。
+  }
+}
+
+async function detectAuto() {
+  const kind = state.localTool;
+  if (!isAutoKind(kind)) return;
+  autoController.setKind(kind);
+  status(`${kind === "subject" ? "主体" : "天空"}识别在本机进行…`);
+  await autoController.detect(kind);
+  syncAutoPanel();
+}
+
+async function applyAuto(replace) {
+  const confirmed = await autoController.apply(replace);
+  if (!confirmed) return;
+  state.selectedRegionId = confirmed.region_id;
+  syncLocalPanel(current());
+  scheduleOverlay();
+  requestPreview();
+}
+
+function syncAutoPanel() {
+  const visible = state.tool === "gradient" && isAutoKind(state.localTool);
+  autoControlsEl.hidden = !visible;
+  if (!visible) return;
+  const kind = state.localTool;
+  autoController.setKind(kind);
+  const candidate = autoController.candidate();
+  const existing = autoController.existingRegion();
+  const locked = state.compare || state.serviceFrozen;
+  autoDetectEl.disabled = locked;
+  autoDetectEl.textContent = kind === "subject" ? "识别主体" : "识别天空";
+  autoApplyEl.disabled = locked || !candidate || Boolean(existing);
+  autoReplaceEl.disabled = locked || !candidate || !existing;
+  autoCancelEl.disabled = locked || !candidate;
+  autoInvertEl.disabled = locked || !existing;
+  paintCandidatePreview(autoPreviewEl, candidate);
+  autoStatusEl.textContent = autoController.message();
+  brushControlsEl.hidden = !existing;
+  void refreshAutoStatus(kind);
+}
+
+autoDetectEl.addEventListener("click", () => detectAuto().catch((error) => fail(error?.message || String(error))));
+autoApplyEl.addEventListener("click", () => applyAuto(false).catch((error) => fail(error?.message || String(error))));
+autoReplaceEl.addEventListener("click", () => applyAuto(true).catch((error) => fail(error?.message || String(error))));
+autoCancelEl.addEventListener("click", () => { autoController.cancel(); syncAutoPanel(); });
+autoInvertEl.addEventListener("click", () => autoController.invert()
+  .then(() => { syncLocalPanel(current()); requestPreview(); })
+  .catch((error) => fail(error?.message || String(error))));
 
 personDetectEl.addEventListener("click", detectPerson);
 personApplyEl.addEventListener("click", applyPerson);
@@ -1940,13 +2025,21 @@ function brushDown(event, point, region) {
     outside: false,
     sent: false,
   };
-  if (region?.geometry?.kind === "brush") {
+  if (region?.geometry?.kind === "brush" || isAutoKind(region?.geometry?.kind)) {
     drag.regionId = region.id;
-    drag.base = region.geometry.strokes ?? [];
     drag.params = region.params ?? {};
     drag.enabled = region.enabled !== false;
-    // 首笔必须是加画：没有加画笔画时勾了擦除也先画一笔
-    drag.stroke.erase = state.brush.erase && drag.base.some((stroke) => !stroke.erase);
+    if (isAutoKind(region.geometry.kind)) {
+      drag.autoKind = region.geometry.kind;
+      drag.autoInverted = Boolean(region.geometry.inverted);
+      drag.objectId = region.geometry.object_id;
+      drag.base = region.geometry.strokes ?? [];
+      drag.stroke.erase = state.brush.erase;
+    } else {
+      drag.base = region.geometry.strokes ?? [];
+      // 首笔必须是加画：没有加画笔画时勾了擦除也先画一笔
+      drag.stroke.erase = state.brush.erase && drag.base.some((stroke) => !stroke.erase);
+    }
   } else {
     drag.regionId = newLocalRegionId();
     state.selectedRegionId = drag.regionId;
@@ -1956,10 +2049,18 @@ function brushDown(event, point, region) {
 }
 
 function brushPatch(drag) {
+  const geometry = drag.autoKind
+    ? {
+        kind: drag.autoKind,
+        object_id: drag.objectId,
+        inverted: drag.autoInverted,
+        strokes: [...drag.base, autoStroke(drag.stroke, drag.autoInverted)],
+      }
+    : { kind: "brush", strokes: [...drag.base, drag.stroke] };
   return regionPatch({
     id: drag.regionId,
     enabled: drag.enabled,
-    geometry: { kind: "brush", strokes: [...drag.base, drag.stroke] },
+    geometry,
     params: drag.params,
   });
 }

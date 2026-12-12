@@ -194,6 +194,8 @@
             <button data-local-tool="radial">径向</button>
             <button data-local-tool="brush">画笔</button>
             <button data-local-tool="person">人物</button>
+            <button data-local-tool="subject">选择主体</button>
+            <button data-local-tool="sky">选择天空</button>
             <button data-local-tool="skin">肤质</button>
             <button data-local-tool="makeup">美妆</button>
             <button data-local-tool="warp">自动几何</button>
@@ -214,6 +216,17 @@
             </div>
             <div id="person-candidates" role="listbox" aria-label="人物候选"></div>
             <p class="tool-hint" id="person-status">检测在设备上离线进行，浏览候选不会改动照片。</p>
+          </div>
+          <div id="auto-controls" hidden>
+            <div class="tool-row">
+              <button id="auto-detect" type="button">本机识别</button>
+              <button id="auto-apply" type="button" disabled>应用</button>
+              <button id="auto-replace" type="button" disabled>替换</button>
+              <button id="auto-cancel" type="button" disabled>取消候选</button>
+              <button id="auto-invert" type="button" disabled>反选</button>
+            </div>
+            <canvas id="auto-preview" width="128" height="128" aria-label="候选覆盖预览"></canvas>
+            <p class="tool-hint" id="auto-status"></p>
           </div>
           <div id="skin-controls" hidden>
             <div class="tool-row">

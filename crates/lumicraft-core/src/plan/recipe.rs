@@ -8,6 +8,7 @@ use super::{
     extend_makeup_canonical, extend_person_canonical, extend_skin_canonical, extend_warp_canonical,
     ordinary_white_balance_gains,
 };
+use crate::auto_mask::extend_auto_canonical;
 
 impl ImageRecipe {
     /// 一次解释快照：既有 getter 的口径逐项收拢到这里，数值核不变。
@@ -30,6 +31,7 @@ impl ImageRecipe {
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
+        auto_masks: &[crate::AutoMaskBinding],
     ) -> Result<Self, PlanError> {
         let references = &snapshot.external_refs;
         if references.len() > 1 {
@@ -96,6 +98,35 @@ impl ImageRecipe {
                 return Err(PlanError::Analysis(AnalysisError::MissingPersonObject));
             }
         }
+        // C18：启用且非中性的主体／天空区必须各自解析到同类型的确认附件；
+        // 停用或三项中性的区不查对象，也不追加成像身份。
+        let mut auto_bindings: Vec<crate::AutoMaskBinding> = Vec::new();
+        for region in snapshot.local_regions.iter().filter(|r| r.is_effective()) {
+            if let crate::local::RegionGeometry::Auto {
+                auto_kind,
+                object_id,
+                ..
+            } = &region.geometry
+            {
+                let binding = auto_masks
+                    .iter()
+                    .find(|binding| {
+                        binding.kind() == *auto_kind && binding.object_id() == *object_id
+                    })
+                    .ok_or(PlanError::Analysis(AnalysisError::MissingAutoObject))?;
+                let reference = binding.reference();
+                if reference.source_hex != snapshot.source.as_hex()
+                    || reference.develop_key != snapshot.develop_key()
+                {
+                    return Err(PlanError::Analysis(AnalysisError::AutoMaskMismatch));
+                }
+                if !auto_bindings.iter().any(|used| {
+                    used.kind() == binding.kind() && used.object_id() == binding.object_id()
+                }) {
+                    auto_bindings.push(binding.clone());
+                }
+            }
+        }
         // C15：槽中期望的人物对象必须与方案一致；皮肤附件不能自证绑定。
         // 总关或全中性且无点时，不查皮肤对象、不追加身份。
         let skin_binding = skin
@@ -124,6 +155,7 @@ impl ImageRecipe {
                 Ok(binding.clone())
             })
             .transpose()?;
+        // C18 自动区身份按稳定区顺序追加；不进 canonical_no_local，块键另按读集取键。
         // C17：全中性槽不查覆盖对象、不追加身份；活跃槽必须与确切人物范围和显影
         // 前缀吻合，解释版本也必须与槽一致。覆盖内容自洽由 MakeupMask::new 完成。
         let makeup_binding = makeup
@@ -237,6 +269,9 @@ impl ImageRecipe {
         if let Some(binding) = warp_binding.as_ref() {
             extend_warp_canonical(&mut canonical, binding);
         }
+        for binding in &auto_bindings {
+            extend_auto_canonical(&mut canonical, binding);
+        }
         if let Some(binding) = composite_binding.as_ref() {
             extend_composite_canonical(&mut canonical, binding);
         }
@@ -289,6 +324,7 @@ impl ImageRecipe {
             skin: skin_binding,
             warp: warp_binding,
             makeup: makeup_binding,
+            auto_masks: auto_bindings,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -445,6 +481,12 @@ impl ImageRecipe {
         self.warp.is_some()
     }
 
+    /// C18：随确切方案装配的主体／天空覆盖；未生效的区不在其中。
+    #[must_use]
+    pub fn auto_masks(&self) -> &[crate::AutoMaskBinding] {
+        &self.auto_masks
+    }
+
     #[cfg(test)]
     pub(crate) const fn probe(&self) -> Option<f32> {
         self.probe
@@ -480,7 +522,18 @@ impl ImageRecipe {
         inputs: &[Arc<BoundInput>],
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, None, None, None, None, None)
+        Self::of(
+            snapshot,
+            inputs,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
     }
 
     /// 带已核验单 LUT 附件的配方编译：文档引用与附件的规范内容、解释必须吻合。
@@ -496,7 +549,18 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, None, None, lut, None, None, None)
+        Self::of(
+            snapshot,
+            inputs,
+            None,
+            None,
+            None,
+            lut,
+            None,
+            None,
+            None,
+            &[],
+        )
     }
 
     /// 带已确认分析绑定的配方编译。期望键由服务侧从确切修订独立推导，附件不能自证。
@@ -527,6 +591,7 @@ impl ImageRecipe {
             None,
             None,
             None,
+            &[],
         )
     }
 
@@ -552,6 +617,7 @@ impl ImageRecipe {
             None,
             None,
             None,
+            &[],
         )
     }
 
@@ -578,6 +644,7 @@ impl ImageRecipe {
             None,
             None,
             None,
+            &[],
         )
     }
 
@@ -610,6 +677,7 @@ impl ImageRecipe {
             None,
             None,
             None,
+            &[],
         )
     }
 
@@ -643,6 +711,7 @@ impl ImageRecipe {
             None,
             None,
             None,
+            &[],
         )
     }
 
@@ -659,7 +728,18 @@ impl ImageRecipe {
         lut: Option<&VerifiedLut>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, person, None, lut, None, None, None)
+        Self::of(
+            snapshot,
+            inputs,
+            None,
+            person,
+            None,
+            lut,
+            None,
+            None,
+            None,
+            &[],
+        )
     }
 
     /// C15 正式配方入口：人物覆盖、单 LUT 与确认皮肤精修共用一份目标无关配方。
@@ -676,7 +756,18 @@ impl ImageRecipe {
         skin: Option<&crate::SkinBinding>,
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
-        Self::of(snapshot, inputs, None, person, None, lut, skin, None, None)
+        Self::of(
+            snapshot,
+            inputs,
+            None,
+            person,
+            None,
+            lut,
+            skin,
+            None,
+            None,
+            &[],
+        )
     }
 
     /// C16 正式配方入口：人物覆盖、LUT、皮肤与形变共用一份目标无关配方。
@@ -693,7 +784,7 @@ impl ImageRecipe {
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
     ) -> Result<Self, PlanError> {
-        Self::compile_with_makeup(snapshot, inputs, person, lut, skin, warp, None)
+        Self::compile_with_makeup(snapshot, inputs, person, lut, skin, warp, None, &[])
     }
 
     /// C17 正式配方入口：人物、LUT、皮肤、形变与美妆共用一份目标无关配方。
@@ -701,6 +792,10 @@ impl ImageRecipe {
     /// # Errors
     ///
     /// 同 [`Self::compile_with_warp`]，外加美妆引用、解释或参数不合法。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
     pub fn compile_with_makeup(
         snapshot: &ImagingSnapshot,
         inputs: &[Arc<BoundInput>],
@@ -709,10 +804,11 @@ impl ImageRecipe {
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
+        auto_masks: &[crate::AutoMaskBinding],
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
         Self::of(
-            snapshot, inputs, None, person, None, lut, skin, warp, makeup,
+            snapshot, inputs, None, person, None, lut, skin, warp, makeup, auto_masks,
         )
     }
 }

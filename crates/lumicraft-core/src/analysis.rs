@@ -119,6 +119,10 @@ pub enum AnalysisError {
     SkinFootprint,
     /// 确认美妆对象的绑定、硬排除、尺寸或内容与文档引用不符。
     MakeupMaskMismatch,
+    /// 文档引用了确认的主体／天空对象，但本次执行没有解析到对应附件。
+    MissingAutoObject,
+    /// 自动覆盖对象的类型、绑定、尺寸或内容与文档引用不符。
+    AutoMaskMismatch,
 }
 
 impl core::fmt::Display for AnalysisError {
@@ -140,6 +144,8 @@ impl core::fmt::Display for AnalysisError {
             Self::SkinSpotInvalid => "invalid skin spot",
             Self::SkinFootprint => "skin spot footprint",
             Self::MakeupMaskMismatch => "confirmed makeup object mismatch",
+            Self::MissingAutoObject => "missing confirmed auto object",
+            Self::AutoMaskMismatch => "confirmed auto object mismatch",
         };
         f.write_str(text)
     }

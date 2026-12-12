@@ -47,7 +47,14 @@ export function radialHandles(region) {
 
 /** 选区类型的中文名。 */
 export function regionKindLabel(kind) {
-  return { linear: "线性", radial: "径向", brush: "画笔" }[kind] ?? kind;
+  return {
+    linear: "线性",
+    radial: "径向",
+    brush: "画笔",
+    person: "人物",
+    subject: "主体",
+    sky: "天空",
+  }[kind] ?? kind;
 }
 
 /** 列表里的读数：`#3 线性 · 开`。 */
@@ -77,7 +84,7 @@ export function strokePointCount(stroke) {
 /** 画笔选区总点数。 */
 export function regionPointCount(region) {
   const strokes = region?.geometry?.strokes ?? [];
-  return strokes.reduce((sum, stroke) => sum + strokePointCount(stroke), 0);
+  return strokes.reduce((sum, stroke) => sum + strokePointCount(stroke.stroke ?? stroke), 0);
 }
 
 /** 源坐标点是否落在源图内（含边界）；出图再进入要另起子路径。 */

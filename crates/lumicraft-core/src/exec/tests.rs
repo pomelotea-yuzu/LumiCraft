@@ -468,6 +468,7 @@ fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
         repair_spots: Vec::new(),
         analysis: None,
         person: None,
+        auto_masks: Vec::new(),
     };
     let full = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
     assert_eq!((full.width(), full.height()), (5, 4), "成片尺寸 = 裁剪宽高");
@@ -526,6 +527,7 @@ fn crop_outside_the_working_image_is_refused() {
         repair_spots: Vec::new(),
         analysis: None,
         person: None,
+        auto_masks: Vec::new(),
     };
     assert!(matches!(
         execute_composed(&src, &composition, &RenderTarget::Full, ALL),
@@ -551,6 +553,7 @@ fn local_gain_follows_source_coordinates_and_leaves_alpha_alone() {
         repair_spots: Vec::new(),
         analysis: None,
         person: None,
+        auto_masks: Vec::new(),
     };
     let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
     for x in 0..10 {
@@ -580,6 +583,7 @@ fn migrated_single_gradient_matches_the_independent_legacy_reference() {
         repair_spots: Vec::new(),
         analysis: None,
         person: None,
+        auto_masks: Vec::new(),
     };
     let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
     for y in 0..src.height() {
@@ -617,6 +621,7 @@ fn crop_does_not_move_the_gradient_field() {
         repair_spots: Vec::new(),
         analysis: None,
         person: None,
+        auto_masks: Vec::new(),
     };
     let big = Composition {
         framing: Framing::NEUTRAL,
@@ -631,6 +636,7 @@ fn crop_does_not_move_the_gradient_field() {
         repair_spots: Vec::new(),
         analysis: None,
         person: None,
+        auto_masks: Vec::new(),
     };
     let a = execute_composed(&src, &small, &RenderTarget::Full, ALL).unwrap();
     let b = execute_composed(&src, &big, &RenderTarget::Full, ALL).unwrap();
@@ -661,6 +667,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
         repair_spots: Vec::new(),
         analysis: None,
         person: None,
+        auto_masks: Vec::new(),
     };
     let fit = execute_composed(
         &src,
@@ -691,6 +698,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
 
             repair_spots: Vec::new(),
             analysis: None,
+            auto_masks: Vec::new(),
             person: None,
         },
         &RenderTarget::Fit {
@@ -726,6 +734,7 @@ fn uniform_field_with_gain_stays_exact_after_scaling() {
 
             repair_spots: Vec::new(),
             analysis: None,
+            auto_masks: Vec::new(),
             person: None,
         },
         &RenderTarget::Fit {
@@ -787,6 +796,7 @@ fn budget_is_checked_against_the_cropped_extent() {
         repair_spots: Vec::new(),
         analysis: None,
         person: None,
+        auto_masks: Vec::new(),
     };
     // 裁后只有 16 像素：按成片网格判预算，而不是按源 1600 像素
     assert!(execute_composed(&src, &composition, &RenderTarget::Full, 16).is_ok());
@@ -960,6 +970,7 @@ fn fit_matches_independent_linear_area_reference_with_alpha_and_gradient() {
 
             repair_spots: Vec::new(),
             analysis: None,
+            auto_masks: Vec::new(),
             person: None,
         },
         &RenderTarget::Fit {

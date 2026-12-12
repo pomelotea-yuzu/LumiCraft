@@ -145,7 +145,7 @@ impl EditorService {
         let (verified, _verify_lease) = self.reopen_verified(&task.path, task.source.identity)?;
         self.faults.pause(FaultPoint::BeforeExecute);
         self.require_not_cancelled(task)?;
-        let plan = RenderPlan::compile_with_makeup(
+        let plan = RenderPlan::compile_with_auto_masks(
             &task.spec.snapshot,
             RenderTarget::Full,
             &[],
@@ -154,6 +154,9 @@ impl EditorService {
             task.skin.as_ref().map(|attachment| &attachment.binding),
             task.warp.as_ref().map(|attachment| &attachment.binding),
             task.makeup.as_ref().map(|attachment| &attachment.binding),
+            task.auto
+                .as_ref()
+                .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
         )?;
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));

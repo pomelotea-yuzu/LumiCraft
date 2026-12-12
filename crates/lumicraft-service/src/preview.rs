@@ -86,6 +86,8 @@ pub struct PreviewTask {
     pub makeup: Option<crate::archive::MakeupAttachment>,
     /// C16：随票持有的确认形变；执行侧只认这里的附件。
     pub warp: Option<crate::warp::WarpAttachment>,
+    /// C18：随票持有的主体／天空覆盖；执行侧只认这里的附件。
+    pub auto: Option<crate::auto_mask::AutoAttachment>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
     pub analysis_binding: Option<lumicraft_core::AnalysisBinding>,
 }
@@ -95,7 +97,7 @@ impl PreviewTask {
     #[doc(hidden)]
     #[must_use]
     pub fn imaging_identity_for_evidence(&self) -> Option<String> {
-        let plan = lumicraft_core::RenderPlan::compile_with_makeup(
+        let plan = lumicraft_core::RenderPlan::compile_with_auto_masks(
             &self.snapshot,
             self.target,
             &self.inputs,
@@ -104,6 +106,9 @@ impl PreviewTask {
             self.skin.as_ref().map(|attachment| &attachment.binding),
             self.warp.as_ref().map(|attachment| &attachment.binding),
             self.makeup.as_ref().map(|attachment| &attachment.binding),
+            self.auto
+                .as_ref()
+                .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
         )
         .ok()?;
         (plan.plan_id == self.plan_id).then_some(plan.imaging_id)
@@ -401,6 +406,7 @@ impl PreviewGate {
             analysis,
             analysis_binding,
             person,
+            auto: None,
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
@@ -408,6 +414,21 @@ impl PreviewGate {
         } else {
             self.pending = Some(task.clone());
             Ok(PreviewDecision::Queue(task))
+        }
+    }
+
+    /// C18：给刚入队的预览票挂上确认自动蒙版。只按序号匹配，不改其他冻结字段。
+    pub fn bind_auto(&mut self, seq: u64, auto: Option<&crate::auto_mask::AutoAttachment>) {
+        let attach = |task: &mut PreviewTask| {
+            if task.seq == seq {
+                task.auto = auto.cloned();
+            }
+        };
+        if let Some(task) = self.in_flight.as_mut() {
+            attach(task);
+        }
+        if let Some(task) = self.pending.as_mut() {
+            attach(task);
         }
     }
 

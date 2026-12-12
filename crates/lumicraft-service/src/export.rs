@@ -73,6 +73,8 @@ pub struct ExportTask {
     pub makeup: Option<crate::archive::MakeupAttachment>,
     /// C16：入场时冻结的确认形变；执行时只认这里的附件。
     pub warp: Option<crate::warp::WarpAttachment>,
+    /// C18：入场时冻结的主体／天空覆盖；执行与重取只认票内附件。
+    pub auto: Option<crate::auto_mask::AutoAttachment>,
 }
 
 // 任务票只在接纳时构造一次；Box 化只会给 C04 的调用点增加解引用噪声。
@@ -163,6 +165,7 @@ impl ExportGate {
             skin: None,
             warp: None,
             makeup: None,
+            auto: None,
         };
         self.in_flight = Some(task.clone());
         ExportStart::Accepted(task)
@@ -174,6 +177,15 @@ impl ExportGate {
             && task.id == id
         {
             task.person = person;
+        }
+    }
+
+    /// C18：由服务在计划编译后挂上确认自动蒙版；只按任务 ID 匹配。
+    pub fn bind_auto(&mut self, id: u64, auto: Option<crate::auto_mask::AutoAttachment>) {
+        if let Some(task) = self.in_flight.as_mut()
+            && task.id == id
+        {
+            task.auto = auto;
         }
     }
 

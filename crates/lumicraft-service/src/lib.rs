@@ -8,6 +8,7 @@
 
 pub mod analysis;
 pub mod archive;
+pub mod auto_mask;
 pub mod batch_export;
 pub mod block_cache;
 #[cfg(test)]
@@ -448,6 +449,10 @@ pub struct EditorService {
     skin_slot: Mutex<skin::SkinSlotState>,
     /// C15 隔离测试接线：合成皮肤供应者；产品路径只使用 Vision 适配。
     skin_provider: Mutex<Option<Arc<dyn skin::SkinProvider>>>,
+    /// C18 当前代次的主体／天空候选集；确认提交后才转成档库中的不可变对象。
+    auto_slot: Mutex<auto_mask::AutoSlot>,
+    /// C18 隔离测试接线：产品路径只使用系统 Vision 与随包模型。
+    auto_provider: Mutex<Option<Arc<dyn auto_mask::AutoProvider>>>,
     /// C17 当前代次的美妆候选集；确认提交后才转成档库中的不可变对象。
     makeup_slot: Mutex<makeup::MakeupSlotState>,
     /// C17 隔离测试接线：合成美妆供应者；产品路径只使用 Vision 适配。
@@ -529,6 +534,8 @@ impl EditorService {
             person_provider: Mutex::new(None),
             skin_slot: Mutex::new(skin::SkinSlotState::default()),
             skin_provider: Mutex::new(None),
+            auto_slot: Mutex::new(auto_mask::AutoSlot::default()),
+            auto_provider: Mutex::new(None),
             makeup_slot: Mutex::new(makeup::MakeupSlotState::default()),
             makeup_provider: Mutex::new(None),
             warp_slot: Mutex::new(crate::warp::WarpSlotState::default()),
@@ -1402,7 +1409,8 @@ impl EditorService {
             makeup_slot.as_ref(),
             person.as_ref(),
         )?;
-        let plan = RenderPlan::compile_with_makeup(
+        let auto = auto_mask::resolve_auto_attachments(self, &snapshot)?;
+        let plan = RenderPlan::compile_with_auto_masks(
             &snapshot,
             RenderTarget::Full,
             &[],
@@ -1411,6 +1419,8 @@ impl EditorService {
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),
             makeup.as_ref().map(|attachment| &attachment.binding),
+            auto.as_ref()
+                .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -1514,6 +1524,7 @@ impl EditorService {
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
         makeup: Option<&lumicraft_core::MakeupBinding>,
+        auto: Option<&auto_mask::AutoAttachment>,
     ) -> Result<RenderedWork, ServiceError> {
         self.render_with(
             source,
@@ -1529,6 +1540,7 @@ impl EditorService {
             skin,
             warp,
             makeup,
+            auto,
             &mut None,
         )
     }
@@ -1551,12 +1563,22 @@ impl EditorService {
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
         makeup: Option<&lumicraft_core::MakeupBinding>,
+        auto: Option<&auto_mask::AutoAttachment>,
         lease: &mut Option<&mut LeaseSource<'_>>,
     ) -> Result<RenderedWork, ServiceError> {
-        let plan = if skin.is_some() || makeup.is_some() {
-            // C17：皮肤与美妆共用同一正式配方；形变与 BR03 绑定沿用同一目标。
-            RenderPlan::compile_with_makeup(
-                snapshot, target, inputs, person, local_lut, skin, warp, makeup,
+        let plan = if skin.is_some() || makeup.is_some() || auto.is_some() {
+            // C18：统一到同一正式入口（各绑定可为 None），与预览/出票接纳点的
+            // 编译入口完全同源，避免票内 plan_id 与执行重编译不一致。
+            RenderPlan::compile_with_auto_masks(
+                snapshot,
+                target,
+                inputs,
+                person,
+                local_lut,
+                skin,
+                warp,
+                makeup,
+                auto.map_or(&[][..], |attachment| attachment.bindings.as_slice()),
             )?
         } else if let Some(binding) = analysis {
             // BR03 测试路径：带分析绑定时仍走专用入口（含测试合成步骤）。
@@ -1569,8 +1591,7 @@ impl EditorService {
                 local_lut,
             )?
         } else {
-            // C16：统一到 compile_with_warp（warp 可为 None），与预览/出票接纳点
-            // 的编译入口完全同源，避免票内 plan_id 与执行重编译不一致。
+            // C16：统一到 compile_with_warp（warp 可为 None），与正式接纳点同源。
             RenderPlan::compile_with_warp(snapshot, target, inputs, person, local_lut, None, warp)?
         };
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {

@@ -144,6 +144,8 @@ pub struct ExportTicket {
     pub warp: Option<crate::warp::WarpAttachment>,
     /// C17：接纳时冻结的确认美妆；在办持有租约，退役只留轻量原槽。
     pub makeup: Option<crate::archive::MakeupAttachment>,
+    /// C18：接纳时冻结的主体／天空覆盖；在办持租，退役与重试只认票内绑定。
+    pub auto: Option<crate::auto_mask::AutoAttachment>,
     /// 原确认槽：仅有效形变／美妆保留，退役重取不读取活态方案。
     pub warp_slot: Option<lumicraft_core::WarpSlot>,
     pub makeup_slot: Option<lumicraft_core::MakeupSlot>,
@@ -475,6 +477,7 @@ pub(super) fn failed_ticket(
         skin: None,
         warp: None,
         makeup: None,
+        auto: None,
         warp_slot: None,
         makeup_slot: None,
         format: req.format,

@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=person_vision_bridge.m");
     println!("cargo:rerun-if-changed=skin_vision_bridge.m");
     println!("cargo:rerun-if-changed=warp_vision_bridge.m");
+    println!("cargo:rerun-if-changed=sky_coreml_bridge.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -17,6 +18,7 @@ fn main() {
         "person_vision_bridge.m",
         "skin_vision_bridge.m",
         "warp_vision_bridge.m",
+        "sky_coreml_bridge.m",
     ] {
         let object = std::path::Path::new(&out_dir).join(source.replace(".m", ".o"));
         let status = std::process::Command::new("clang")
@@ -47,6 +49,7 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
     println!("cargo:rustc-link-lib=framework=CoreVideo");
+    println!("cargo:rustc-link-lib=framework=CoreML");
     // 弱链接：macOS 13 仍能启动二进制，只是检测明确报不可用。
     println!("cargo:rustc-link-arg=-Wl,-weak_framework,Vision");
 }

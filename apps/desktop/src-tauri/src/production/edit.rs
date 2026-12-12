@@ -95,6 +95,19 @@ pub enum RegionGeometryWire {
         object_id: String,
         strokes: Vec<BrushStrokeWire>,
     },
+    Auto {
+        auto_kind: lumicraft_core::AutoRegionKind,
+        object_id: String,
+        inverted: bool,
+        strokes: Vec<AutoStrokeWire>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoStrokeWire {
+    pub stroke: BrushStrokeWire,
+    pub inverted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -172,6 +185,40 @@ impl RegionGeometryWire {
                                     .collect()
                             })
                             .collect(),
+                    })
+                    .collect(),
+            },
+            Self::Auto {
+                auto_kind,
+                object_id,
+                inverted,
+                strokes,
+            } => RegionGeometry::Auto {
+                auto_kind,
+                object_id,
+                inverted,
+                strokes: strokes
+                    .into_iter()
+                    .map(|entry| lumicraft_core::AutoStroke {
+                        inverted: entry.inverted,
+                        stroke: BrushStroke {
+                            erase: entry.stroke.erase,
+                            radius: entry.stroke.radius,
+                            feather: entry.stroke.feather,
+                            paths: entry
+                                .stroke
+                                .paths
+                                .into_iter()
+                                .map(|path| {
+                                    path.into_iter()
+                                        .map(|point| GradientEnd {
+                                            x: point.x,
+                                            y: point.y,
+                                        })
+                                        .collect()
+                                })
+                                .collect(),
+                        },
                     })
                     .collect(),
             },

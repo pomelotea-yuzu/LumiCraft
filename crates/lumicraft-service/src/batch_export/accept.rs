@@ -250,6 +250,13 @@ impl EditorService {
                     continue;
                 }
             };
+            let auto = match crate::auto_mask::resolve_auto_attachments(self, &snapshot) {
+                Ok(auto) => auto,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -259,6 +266,7 @@ impl EditorService {
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
+                auto.as_ref(),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -286,6 +294,7 @@ impl EditorService {
                 warp_slot: warp.as_ref().and(warp_slot),
                 warp,
                 makeup,
+                auto,
                 makeup_slot: makeup_slot.clone(),
                 format: req.format,
                 size: req.size,
@@ -651,6 +660,13 @@ impl EditorService {
                     continue;
                 }
             };
+            let auto = match crate::auto_mask::resolve_auto_attachments(self, &snapshot) {
+                Ok(auto) => auto,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -660,6 +676,7 @@ impl EditorService {
                 skin.as_ref().map(|attachment| &attachment.binding),
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
+                auto.as_ref(),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -683,6 +700,7 @@ impl EditorService {
                 warp_slot: warp.as_ref().and(prepared.document.warp.clone()),
                 warp,
                 makeup,
+                auto,
                 makeup_slot: prepared.document.makeup,
                 format: req.format,
                 size: req.size,

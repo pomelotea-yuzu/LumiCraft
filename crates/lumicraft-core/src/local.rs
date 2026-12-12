@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{AnalysisBinding, AnalysisError, CoverageMap, PersonMaskBinding};
+use crate::auto_mask::{AutoMaskBinding, AutoRegionKind};
 use crate::document::{DocumentError, GradientEnd};
 use crate::param::{ParamSet, ParamValue, SourceKind, spec_for_str};
 
@@ -61,6 +62,38 @@ pub enum RegionGeometry {
         object_id: String,
         strokes: Vec<BrushStroke>,
     },
+    /// C18 确认主体／天空覆盖：每方案每类至多一区，`inverted` 是当前反选状态，
+    /// 每笔额外记住落笔时所在的反选侧，反转后仍按用户当时所见解释加／减。
+    Auto {
+        auto_kind: AutoRegionKind,
+        object_id: String,
+        inverted: bool,
+        strokes: Vec<AutoStroke>,
+    },
+}
+
+/// 一笔自动区手修：几何与既有画笔一致，额外的 `inverted` 是落笔时的作用侧。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoStroke {
+    pub stroke: BrushStroke,
+    pub inverted: bool,
+}
+
+impl AutoStroke {
+    #[must_use]
+    pub fn point_count(&self) -> usize {
+        self.stroke.point_count()
+    }
+
+    /// 形状校验：几何与点数走既有画笔规则，反选侧只是解释标记。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`DocumentError`] 的局部几何分支。
+    pub fn validate(&self) -> Result<(), DocumentError> {
+        self.stroke.validate()
+    }
 }
 
 impl RegionGeometry {
@@ -72,6 +105,7 @@ impl RegionGeometry {
             Self::Radial { .. } => "radial",
             Self::Brush { .. } => "brush",
             Self::Person { .. } => "person",
+            Self::Auto { auto_kind, .. } => auto_kind.as_str(),
         }
     }
 
@@ -81,7 +115,7 @@ impl RegionGeometry {
         match self {
             Self::Linear { .. } | Self::Radial { .. } => true,
             Self::Brush { strokes } => !strokes.is_empty(),
-            Self::Person { object_id, .. } => !object_id.is_empty(),
+            Self::Person { object_id, .. } | Self::Auto { object_id, .. } => !object_id.is_empty(),
         }
     }
 }
@@ -251,6 +285,21 @@ impl LocalRegion {
                 }
                 validate_strokes(strokes, true)?;
             }
+            RegionGeometry::Auto {
+                object_id, strokes, ..
+            } => {
+                if object_id.is_empty() || strokes.len() > MAX_LOCAL_STROKES {
+                    return Err(DocumentError::LocalBrushLimits);
+                }
+                let mut total = 0usize;
+                for stroke in strokes {
+                    stroke.validate()?;
+                    total += stroke.point_count();
+                }
+                if total > MAX_LOCAL_POINTS {
+                    return Err(DocumentError::LocalBrushLimits);
+                }
+            }
         }
         for (key, value) in self.params.iter() {
             if !LOCAL_ADJUSTMENT_KEYS.contains(&key) {
@@ -329,10 +378,16 @@ pub fn validate_regions(
         return Err(DocumentError::LocalRegionCount);
     }
     let mut ids = std::collections::BTreeSet::new();
+    let mut kinds = std::collections::BTreeSet::new();
     for region in regions {
         region.validate(extent, source)?;
         if !ids.insert(region.id) {
             return Err(DocumentError::LocalRegionId);
+        }
+        if let RegionGeometry::Auto { auto_kind, .. } = region.geometry
+            && !kinds.insert(auto_kind)
+        {
+            return Err(DocumentError::LocalRegionCount);
         }
     }
     Ok(())
@@ -497,6 +552,8 @@ struct BrushIndex {
     segments: Vec<Segment>,
     /// 每条笔画的加／擦属性，按笔画顺序。
     erase: Vec<bool>,
+    /// 每条笔画落笔时的反选侧；普通区恒为 false。
+    inverted: Vec<bool>,
     /// 网格单元 → 段下标（按笔画、段序升序，天然分组）。
     cells: Vec<Vec<u32>>,
     cols: u32,
@@ -525,6 +582,7 @@ impl BrushIndex {
         let mut index = Self {
             segments: Vec::new(),
             erase: strokes.iter().map(|stroke| stroke.erase).collect(),
+            inverted: vec![false; strokes.len()],
             cells: vec![Vec::new(); (cols as usize) * (rows as usize)],
             cols,
             rows,
@@ -532,34 +590,65 @@ impl BrushIndex {
             global: Vec::new(),
         };
         for (stroke_idx, brush) in strokes.iter().enumerate() {
-            let stroke = u32::try_from(stroke_idx).unwrap_or(u32::MAX);
-            let radius = brush.radius;
-            let inner = radius * (1.0 - brush.feather);
-            for path in &brush.paths {
-                if path.len() == 1 {
-                    index.push(Segment {
-                        a: path[0],
-                        b: path[0],
-                        radius,
-                        inner,
-                        feather: brush.feather,
-                        stroke,
-                    });
-                    continue;
-                }
-                for pair in path.windows(2) {
-                    index.push(Segment {
-                        a: pair[0],
-                        b: pair[1],
-                        radius,
-                        inner,
-                        feather: brush.feather,
-                        stroke,
-                    });
-                }
-            }
+            index.push_stroke(stroke_idx, brush, &brush.paths);
         }
         index
+    }
+
+    /// 自动区的手修索引：每笔保留落笔时的反选侧，仍按同一网格与顺序求值。
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "网格行列由源尺寸与固定单元尺寸算出，已夹在非负整数范围"
+    )]
+    fn build_auto(strokes: &[AutoStroke], extent: (u32, u32)) -> Self {
+        let cell = BRUSH_CELL;
+        let cols = (extent.0 as f32 / cell).ceil().max(1.0) as u32;
+        let rows = (extent.1 as f32 / cell).ceil().max(1.0) as u32;
+        let mut index = Self {
+            segments: Vec::new(),
+            erase: strokes.iter().map(|entry| entry.stroke.erase).collect(),
+            inverted: strokes.iter().map(|entry| entry.inverted).collect(),
+            cells: vec![Vec::new(); (cols as usize) * (rows as usize)],
+            cols,
+            rows,
+            cell,
+            global: Vec::new(),
+        };
+        for (stroke_idx, entry) in strokes.iter().enumerate() {
+            index.push_stroke(stroke_idx, &entry.stroke, &entry.stroke.paths);
+        }
+        index
+    }
+
+    fn push_stroke(&mut self, stroke_idx: usize, brush: &BrushStroke, paths: &[Vec<GradientEnd>]) {
+        let stroke = u32::try_from(stroke_idx).unwrap_or(u32::MAX);
+        let radius = brush.radius;
+        let inner = radius * (1.0 - brush.feather);
+        for path in paths {
+            if path.len() == 1 {
+                self.push(Segment {
+                    a: path[0],
+                    b: path[0],
+                    radius,
+                    inner,
+                    feather: brush.feather,
+                    stroke,
+                });
+                continue;
+            }
+            for pair in path.windows(2) {
+                self.push(Segment {
+                    a: pair[0],
+                    b: pair[1],
+                    radius,
+                    inner,
+                    feather: brush.feather,
+                    stroke,
+                });
+            }
+        }
     }
 
     #[allow(
@@ -656,13 +745,17 @@ impl BrushIndex {
         if weight <= 0.0 {
             return coverage;
         }
-        if self.erase.get(stroke as usize).copied().unwrap_or(false) {
-            coverage * (1.0 - weight)
-        } else if weight > coverage {
+        let inverted = self.inverted.get(stroke as usize).copied().unwrap_or(false);
+        // 先把工作权重切到该笔落笔时所见的一侧；反选笔结束后再切回基础侧。
+        let mut side = if inverted { 1.0 - coverage } else { coverage };
+        side = if self.erase.get(stroke as usize).copied().unwrap_or(false) {
+            side * (1.0 - weight)
+        } else if weight > side {
             weight
         } else {
-            coverage
-        }
+            side
+        };
+        if inverted { 1.0 - side } else { side }
     }
 }
 
@@ -682,6 +775,11 @@ enum CompiledGeometry {
     Person {
         coverage: CoverageMap,
         strokes: BrushIndex,
+    },
+    Auto {
+        coverage: CoverageMap,
+        strokes: BrushIndex,
+        inverted: bool,
     },
 }
 
@@ -706,6 +804,14 @@ impl CompiledRegion {
             CompiledGeometry::Brush(index) => index.coverage(x, y),
             CompiledGeometry::Person { coverage, strokes } => {
                 strokes.coverage_from(coverage.weight_at(x, y), x, y)
+            }
+            CompiledGeometry::Auto {
+                coverage,
+                strokes,
+                inverted,
+            } => {
+                let edited = strokes.coverage_from(coverage.weight_at(x, y), x, y);
+                if *inverted { 1.0 - edited } else { edited }
             }
         }
     }
@@ -738,6 +844,7 @@ fn compile_region(
     region: &LocalRegion,
     extent: (u32, u32),
     persons: &[PersonMaskBinding],
+    autos: &[AutoMaskBinding],
 ) -> Result<Option<CompiledRegion>, AnalysisError> {
     if !region.is_effective() {
         return Ok(None);
@@ -772,6 +879,23 @@ fn compile_region(
                 strokes: BrushIndex::build(strokes, extent),
             }
         }
+        RegionGeometry::Auto {
+            auto_kind: kind,
+            object_id,
+            inverted,
+            strokes,
+        } => {
+            let binding = autos
+                .iter()
+                .find(|binding| binding.kind() == *kind && binding.object_id() == *object_id)
+                .ok_or(AnalysisError::MissingAutoObject)?;
+            binding.check_source_size(extent)?;
+            CompiledGeometry::Auto {
+                coverage: binding.coverage().clone(),
+                strokes: BrushIndex::build_auto(strokes, extent),
+                inverted: *inverted,
+            }
+        }
     };
     Ok(Some(CompiledRegion {
         geometry,
@@ -789,7 +913,7 @@ impl LocalOps {
     pub fn compile(regions: &[LocalRegion], extent: (u32, u32)) -> Self {
         let mut compiled = Vec::new();
         for region in regions {
-            if let Ok(Some(region)) = compile_region(region, extent, &[]) {
+            if let Ok(Some(region)) = compile_region(region, extent, &[], &[]) {
                 compiled.push(region);
             }
         }
@@ -812,7 +936,7 @@ impl LocalOps {
     ) -> Result<Self, AnalysisError> {
         let mut compiled = Vec::new();
         for region in regions {
-            if let Some(region) = compile_region(region, extent, persons)? {
+            if let Some(region) = compile_region(region, extent, persons, &[])? {
                 compiled.push(region);
             }
         }
@@ -833,6 +957,36 @@ impl LocalOps {
         analysis: Option<&AnalysisBinding>,
     ) -> Result<Self, AnalysisError> {
         let mut ops = Self::compile(regions, extent);
+        if let Some(binding) = analysis {
+            binding.check_source_size(extent)?;
+            ops.analysis = Some(binding.clone());
+        }
+        Ok(ops)
+    }
+
+    /// C18 正式编译入口：人物、主体／天空覆盖与 BR03 测试消费者共用一份局部算子。
+    /// 任一启用且有效的自动区没有解析到对应附件时整次失败，不退化成无蒙版。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`compile_region`]；自动对象缺失、类型不符、版本或 S 网格不一致。
+    pub fn compile_with_all(
+        regions: &[LocalRegion],
+        extent: (u32, u32),
+        persons: &[PersonMaskBinding],
+        autos: &[AutoMaskBinding],
+        analysis: Option<&AnalysisBinding>,
+    ) -> Result<Self, AnalysisError> {
+        let mut compiled = Vec::new();
+        for region in regions {
+            if let Some(region) = compile_region(region, extent, persons, autos)? {
+                compiled.push(region);
+            }
+        }
+        let mut ops = Self {
+            regions: compiled,
+            analysis: None,
+        };
         if let Some(binding) = analysis {
             binding.check_source_size(extent)?;
             ops.analysis = Some(binding.clone());
@@ -949,6 +1103,23 @@ pub fn canonical_regions(
                 let _ = write!(body, "person:{object_id}:");
                 canonical_strokes(&mut body, strokes);
             }
+            RegionGeometry::Auto {
+                auto_kind: kind,
+                object_id,
+                inverted,
+                strokes,
+            } => {
+                let _ = write!(
+                    body,
+                    "auto:{}:{object_id}:inv={}:",
+                    kind.as_str(),
+                    u8::from(*inverted)
+                );
+                for stroke in strokes {
+                    let _ = write!(body, "s{}:", u8::from(stroke.inverted));
+                    canonical_strokes(&mut body, std::slice::from_ref(&stroke.stroke));
+                }
+            }
         }
         body.push_str(":params=");
         for (key, value) in region.params.iter() {
@@ -1010,10 +1181,11 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::float_cmp)]
 
     use super::{
-        BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalRegion, MAX_LOCAL_POINTS, MAX_STROKE_POINTS,
-        RegionGeometry, brush_weight, compose_strokes, linear_weight, radial_weight,
-        validate_regions,
+        AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_LOCAL_POINTS,
+        MAX_STROKE_POINTS, RegionGeometry, brush_weight, compose_strokes, linear_weight,
+        radial_weight, validate_regions,
     };
+    use crate::CoverageRect;
     use crate::document::{DocumentError, GradientEnd};
     use crate::param::{ParamKey, ParamValue, SourceKind};
 
@@ -1343,5 +1515,91 @@ mod tests {
             let legacy = (2.0f32).powf(weight * -1.25);
             assert_eq!(ops.gain_at_pixel(px, py, [0.2, 0.2, 0.2]), legacy);
         }
+    }
+    #[test]
+    fn auto_region_inverts_completed_coverage_and_stroke_side() {
+        use crate::auto_mask::{
+            AUTO_MAPPING_VERSION, AUTO_MASK_SCHEMA_VERSION, AUTO_RESULT_VERSION, AutoMaskBinding,
+            AutoMaskRef, AutoRegionKind, build_coverage,
+        };
+        let extent = (16, 16);
+        let rect = CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: 16,
+            y1: 16,
+        };
+        let mut reference = AutoMaskRef {
+            object_id: "auto-test".to_string(),
+            kind: AutoRegionKind::Subject,
+            schema: AUTO_MASK_SCHEMA_VERSION,
+            source_hex: "aa".to_string(),
+            develop_key: "dev".to_string(),
+            source_size: extent,
+            rect,
+            width: 2,
+            height: 2,
+            content_id: String::new(),
+            mapping_version: AUTO_MAPPING_VERSION,
+            result_version: AUTO_RESULT_VERSION,
+            provider_version: "test".to_string(),
+            os_version: "test".to_string(),
+        };
+        let coverage = build_coverage(&reference, 2, 2, vec![0.25; 4].into()).unwrap();
+        reference.content_id = coverage.content_id().to_string();
+        let binding = AutoMaskBinding::new(reference, coverage).unwrap();
+        let mut region = LocalRegion::linear(1, point(0.0, 0.0), point(1.0, 0.0), 1.0);
+        region.geometry = RegionGeometry::Auto {
+            auto_kind: AutoRegionKind::Subject,
+            object_id: "auto-test".to_string(),
+            inverted: false,
+            strokes: Vec::new(),
+        };
+        let ops = LocalOps::compile_with_all(
+            std::slice::from_ref(&region),
+            extent,
+            &[],
+            std::slice::from_ref(&binding),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ops.exponent_at(8.0, 8.0, [0.2, 0.2, 0.2]), 0.25);
+        if let RegionGeometry::Auto { inverted, .. } = &mut region.geometry {
+            *inverted = true;
+        }
+        let ops_inv = LocalOps::compile_with_all(
+            std::slice::from_ref(&region),
+            extent,
+            &[],
+            std::slice::from_ref(&binding),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ops_inv.exponent_at(8.0, 8.0, [0.2, 0.2, 0.2]), 0.75);
+        // 在反选态落一笔「擦除」：作用到补集侧后切回，基础侧覆盖会上升。
+        if let RegionGeometry::Auto { strokes, .. } = &mut region.geometry {
+            strokes.push(AutoStroke {
+                inverted: true,
+                stroke: BrushStroke {
+                    erase: true,
+                    radius: 1.0,
+                    feather: 0.0,
+                    paths: vec![vec![point(8.0, 8.0)]],
+                },
+            });
+        }
+        let ops_stroke = LocalOps::compile_with_all(
+            std::slice::from_ref(&region),
+            extent,
+            &[],
+            &[binding],
+            None,
+        )
+        .unwrap();
+        let exponent = ops_stroke.exponent_at(8.0, 8.0, [0.2, 0.2, 0.2]);
+        assert!(
+            exponent < 0.25,
+            "反选侧擦除应转到基础侧补回，实测 {exponent}"
+        );
     }
 }

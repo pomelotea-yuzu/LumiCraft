@@ -119,8 +119,42 @@ impl RenderPlan {
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
     ) -> Result<Self, PlanError> {
-        let recipe =
-            ImageRecipe::compile_with_makeup(snapshot, inputs, person, lut, skin, warp, makeup)?;
+        let recipe = ImageRecipe::compile_with_makeup(
+            snapshot,
+            inputs,
+            person,
+            lut,
+            skin,
+            warp,
+            makeup,
+            &[],
+        )?;
+        Self::from_recipe(recipe, snapshot, target)
+    }
+
+    /// C18 正式目标计划入口：主体／天空覆盖与人物、LUT、皮肤、形变、美妆共用同一配方。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ImageRecipe::compile_with_makeup`]，外加自动区缺附件或类型／源／显影不符。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_auto_masks(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+        autos: &[crate::AutoMaskBinding],
+    ) -> Result<Self, PlanError> {
+        let recipe = ImageRecipe::compile_with_makeup(
+            snapshot, inputs, person, lut, skin, warp, makeup, autos,
+        )?;
         Self::from_recipe(recipe, snapshot, target)
     }
 

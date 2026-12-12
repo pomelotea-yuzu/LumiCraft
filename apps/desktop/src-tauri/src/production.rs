@@ -19,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{append_line, sanitize_name};
 
+pub(crate) mod auto_mask;
 pub(crate) mod c32_trace;
 pub(crate) mod compare;
 pub(crate) mod edit;

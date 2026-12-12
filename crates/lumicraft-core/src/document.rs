@@ -46,6 +46,8 @@ pub const SKIN_DOCUMENT_SCHEMA_VERSION: u32 = 7;
 pub const WARP_DOCUMENT_SCHEMA_VERSION: u32 = 8;
 /// C17：文档含美妆槽（即使两项全零）时写 v9，无槽沿用旧版本。
 pub const MAKEUP_DOCUMENT_SCHEMA_VERSION: u32 = 9;
+/// C18：文档含主体或天空自动区（含停用）时写 v10，无此类区沿用旧版本。
+pub const AUTO_MASK_DOCUMENT_SCHEMA_VERSION: u32 = 10;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -966,11 +968,13 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含美妆槽 v9，含形变槽 v8，含精修槽 v7，
-    /// 含人物区 v6，有 LUT 槽 v5，其余 v4。
+    /// 这份文档实际应写的 schema：含主体／天空自动区 v10，含美妆槽 v9，
+    /// 含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.makeup.is_some() {
+        if self.has_auto_region() {
+            crate::AUTO_MASK_DOCUMENT_SCHEMA_VERSION
+        } else if self.makeup.is_some() {
             crate::MAKEUP_DOCUMENT_SCHEMA_VERSION
         } else if self.warp.is_some() {
             crate::WARP_DOCUMENT_SCHEMA_VERSION
@@ -991,6 +995,14 @@ impl EditDocument {
         self.local_regions
             .iter()
             .any(|region| matches!(region.geometry, crate::local::RegionGeometry::Person { .. }))
+    }
+
+    /// 是否含主体或天空自动区（含停用状态）。
+    #[must_use]
+    pub fn has_auto_region(&self) -> bool {
+        self.local_regions
+            .iter()
+            .any(|region| matches!(region.geometry, crate::local::RegionGeometry::Auto { .. }))
     }
 
     /// 校验整份文档。`extent` 为方向校正后的未裁剪源尺寸，`source` 为实际源类型。

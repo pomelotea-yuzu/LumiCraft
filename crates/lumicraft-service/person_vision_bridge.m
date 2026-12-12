@@ -9,6 +9,8 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Vision/Vision.h>
 
+#include <math.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -226,5 +228,121 @@ int32_t lc_vision_segment(const uint8_t *rgba, uint32_t width, uint32_t height,
             return 0;
         }
     }
+    return 1;
+}
+
+static int32_t lc_fg_fail(int32_t code, const char *where) {
+    if (getenv("LUMICRAFT_C18_SUBJECT_DEBUG") != NULL) {
+        fprintf(stderr, "subject-bridge: %s -> %d\n", where, code);
+    }
+    return code;
+}
+
+// C18 · 通用前景实例并集。零实例是「未找到主体」，坏栅格是失败；
+// 不按序号或面积挑实例，也不调用人物实例供应者。
+int32_t lc_vision_foreground(const uint8_t *rgba, uint32_t width, uint32_t height,
+                             lc_vision_mask_cb callback, void *ctx,
+                             uint32_t *out_width, uint32_t *out_height) {
+    if (out_width != NULL) { *out_width = 0; }
+    if (out_height != NULL) { *out_height = 0; }
+    if (rgba == NULL || width == 0 || height == 0 || callback == NULL
+        || out_width == NULL || out_height == NULL) {
+        return lc_fg_fail(3, "args");
+    }
+    if (@available(macOS 14.0, *)) {
+        Class request_class = NSClassFromString(@"VNGenerateForegroundInstanceMaskRequest");
+        if (request_class == Nil) {
+            return lc_fg_fail(1, "class");
+        }
+        @autoreleasepool {
+            NSError *error = nil;
+            CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+            CGContextRef context = CGBitmapContextCreate(
+                (void *)rgba, width, height, 8, (size_t)width * 4, space,
+                kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+            CGColorSpaceRelease(space);
+            if (context == NULL) { return lc_fg_fail(3, "context"); }
+            CGImageRef image = CGBitmapContextCreateImage(context);
+            CGContextRelease(context);
+            if (image == NULL) { return lc_fg_fail(3, "image"); }
+            VNImageRequestHandler *handler =
+                [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+            CGImageRelease(image);
+            VNGenerateForegroundInstanceMaskRequest *request = [[request_class alloc] init];
+            if (![handler performRequests:@[ request ] error:&error]) {
+                return lc_fg_fail(3, "perform");
+            }
+            NSArray<VNInstanceMaskObservation *> *results = request.results;
+            if (results.count == 0) { return lc_fg_fail(2, "no_result"); }
+            VNInstanceMaskObservation *observation = results.firstObject;
+            NSIndexSet *instances = observation.allInstances;
+            NSMutableIndexSet *foreground = [NSMutableIndexSet indexSet];
+            for (NSUInteger instance = [instances firstIndex]; instance != NSNotFound;
+                 instance = [instances indexGreaterThanIndex:instance]) {
+                if (instance != 0) { [foreground addIndex:instance]; }
+            }
+            if (foreground.count == 0) { return 2; }
+            NSError *mask_error = nil;
+            CVPixelBufferRef first = [observation generateMaskForInstances:foreground
+                                                                     error:&mask_error];
+            uint32_t mask_width = 0;
+            uint32_t mask_height = 0;
+            if (!lc_valid_mask_buffer(first, &mask_width, &mask_height)) {
+                if (first != NULL) { CVPixelBufferRelease(first); }
+                return lc_fg_fail(5, "bad_mask");
+            }
+            size_t count = (size_t)mask_width * (size_t)mask_height;
+            if (count == 0 || count > SIZE_MAX / sizeof(float)) {
+                CVPixelBufferRelease(first);
+                return lc_fg_fail(5, "alloc");
+            }
+            float *samples = (float *)malloc(count * sizeof(float));
+            if (samples == NULL || !lc_copy_rows(first, mask_width, mask_height, samples)) {
+                free(samples);
+                CVPixelBufferRelease(first);
+                return 5;
+            }
+            CVPixelBufferRelease(first);
+            uint32_t nonzero = 0;
+            for (size_t i = 0; i < count; i++) {
+                float value = samples[i];
+                if (!isfinite(value)) {
+                    free(samples);
+                    return 5;
+                }
+                if (value <= 0.0f) {
+                    samples[i] = 0.0f;
+                    continue;
+                }
+                samples[i] = value > 1.0f ? 1.0f : value;
+                nonzero++;
+            }
+            if (nonzero == 0) {
+                free(samples);
+                return lc_fg_fail(5, "empty");
+            }
+            *out_width = mask_width;
+            *out_height = mask_height;
+            callback(0, mask_width, mask_height, samples, ctx);
+            free(samples);
+            return 0;
+        }
+    }
+    return lc_fg_fail(1, "unavailable");
+}
+
+// C18 · 通用前景能力的轻量探针，不构造请求也不分配蒙版。
+int32_t lc_foreground_capabilities(char *version_out, size_t cap, uint32_t *revision) {
+    if (revision != NULL) { *revision = 0; }
+    if (@available(macOS 14.0, *)) {
+        Class request_class = NSClassFromString(@"VNGenerateForegroundInstanceMaskRequest");
+        if (request_class == Nil) {
+            return 1;
+        }
+        if (revision != NULL) { *revision = 1; }
+        lc_vision_write_version(version_out, cap, "vision.foreground.rev1");
+        return 0;
+    }
+    lc_vision_write_version(version_out, cap, "vision.unsupported-os");
     return 1;
 }

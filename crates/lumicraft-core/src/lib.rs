@@ -7,6 +7,7 @@
 //! 4. 后端可替换，CPU 是基准与降级路径。
 
 pub mod analysis;
+pub mod auto_mask;
 pub mod backend;
 pub mod color;
 pub mod composite;
@@ -39,6 +40,11 @@ pub use analysis::{
     PERSON_COVERAGE_RESULT_TYPE, PERSON_MAPPING_VERSION, PERSON_MASK_SCHEMA_VERSION,
     PersonMaskBinding, PersonMaskRef, extend_canonical, extend_person_canonical,
 };
+pub use auto_mask::{
+    AUTO_MAPPING_VERSION, AUTO_MASK_SCHEMA_VERSION, AUTO_RESULT_VERSION, AutoMaskBinding,
+    AutoMaskRef, AutoRegionKind, SKY_COVERAGE_RESULT_TYPE, SUBJECT_COVERAGE_RESULT_TYPE,
+    build_coverage, extend_auto_canonical,
+};
 pub use backend::{Backend, EngineError, Frame};
 pub use color::{srgb_decode, srgb_encode};
 pub use composite::{
@@ -47,14 +53,14 @@ pub use composite::{
 };
 pub use curve::{CurveLut, CurveOps};
 pub use document::{
-    BandAdjust, C06_DOCUMENT_SCHEMA_VERSION, C06Document, CURVE_TICKS, ColorMix, CropRect,
-    CurveChannel, CurvePoint, Curves, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument,
-    FINE_ANGLE_LIMIT_TENTHS, Framing, GLOBAL_PARAM_KEYS, GradientEnd, HUE_SHIFT_LIMIT, HueBand,
-    LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS, LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument,
-    LinearGradient, MAKEUP_DOCUMENT_SCHEMA_VERSION, MAX_QUARTER_TURNS,
-    PERSON_DOCUMENT_SCHEMA_VERSION, PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument,
-    SKIN_DOCUMENT_SCHEMA_VERSION, ToneCurve, WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec,
-    migrate_gradient,
+    AUTO_MASK_DOCUMENT_SCHEMA_VERSION, BandAdjust, C06_DOCUMENT_SCHEMA_VERSION, C06Document,
+    CURVE_TICKS, ColorMix, CropRect, CurveChannel, CurvePoint, Curves, DOCUMENT_SCHEMA_VERSION,
+    DocumentError, EditDocument, FINE_ANGLE_LIMIT_TENTHS, Framing, GLOBAL_PARAM_KEYS, GradientEnd,
+    HUE_SHIFT_LIMIT, HueBand, LEGACY_DOCUMENT_SCHEMA_VERSION, LOCAL_PARAM_KEYS,
+    LUT_DOCUMENT_SCHEMA_VERSION, LegacyDocument, LinearGradient, MAKEUP_DOCUMENT_SCHEMA_VERSION,
+    MAX_QUARTER_TURNS, PERSON_DOCUMENT_SCHEMA_VERSION, PREVIOUS_DOCUMENT_SCHEMA_VERSION,
+    ParamScope, PreviousDocument, SKIN_DOCUMENT_SCHEMA_VERSION, ToneCurve,
+    WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec, migrate_gradient,
 };
 pub use exec::{
     Composition, ExecError, execute, execute_composed, execute_full_band,
@@ -73,9 +79,9 @@ pub use geometry::{
 };
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
 pub use local::{
-    BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS, MAX_LOCAL_POINTS,
-    MAX_LOCAL_REGIONS, MAX_LOCAL_STROKES, MAX_STROKE_POINTS, MIN_BRUSH_RADIUS, RegionGeometry,
-    RegionId, compose_strokes, linear_weight, radial_weight, validate_regions,
+    AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS,
+    MAX_LOCAL_POINTS, MAX_LOCAL_REGIONS, MAX_LOCAL_STROKES, MAX_STROKE_POINTS, MIN_BRUSH_RADIUS,
+    RegionGeometry, RegionId, compose_strokes, linear_weight, radial_weight, validate_regions,
 };
 pub use lut::{
     LOCAL_LUT_CANONICAL_TAG, LOCAL_LUT_CANONICAL_VERSION, LOCAL_LUT_INTERPRETATION,
@@ -154,6 +160,9 @@ pub const WARP_ENGINE_VERSION: &str = "0.9.0";
 
 /// C17 的存档标签：只标记文档含美妆槽，显影前缀仍按基础语义计算。
 pub const MAKEUP_ENGINE_VERSION: &str = "0.10.0";
+
+/// C18 的存档标签：只标记文档含主体或天空自动区，显影前缀仍按基础语义计算。
+pub const AUTO_MASK_ENGINE_VERSION: &str = "0.11.0";
 
 /// C07 写出的引擎版本（文档 schema 3，多选区局部调整）。
 pub const PREVIOUS_ENGINE_VERSION: &str = "0.4.0";

@@ -6,6 +6,7 @@ use super::{
     PRESET_SCHEMA_SQL, Path, PathBuf, SKIN_SCHEMA_SQL, SystemTime, UNIX_EPOCH, WARP_SCHEMA_SQL,
     new_id, params,
 };
+use crate::archive::AUTO_SCHEMA_SQL;
 
 /// 在持锁后、任何持久写入之前判断原库版本。`0` 表示全新空库。
 pub(crate) fn inspect_version(db_path: &Path) -> Result<(i32, bool), ArchiveError> {
@@ -17,12 +18,7 @@ pub(crate) fn inspect_version(db_path: &Path) -> Result<(i32, bool), ArchiveErro
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|_| ArchiveError::Init("inspect_user_version"))?;
-    if version != 0
-        && version != PRESET_MIGRATION_FROM
-        && version != 2
-        && version != 3
-        && version != ARCHIVE_USER_VERSION
-    {
+    if version != 0 && !(1..=ARCHIVE_USER_VERSION).contains(&version) {
         return Err(ArchiveError::UnknownSchemaVersion(version));
     }
     Ok((version, false))
@@ -72,6 +68,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_warp_object"))?;
     conn.execute_batch(MAKEUP_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_makeup_mask"))?;
+    conn.execute_batch(AUTO_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_auto_mask"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -101,7 +99,28 @@ pub(crate) fn migrate_to_current(
     if version < 8 {
         migrate_v8(conn, data_dir, version)?;
     }
+    if version < 9 {
+        migrate_v9(conn, data_dir, version)?;
+    }
     Ok(())
+}
+
+/// v8 → v9：持锁备份后只加确认主体／天空覆盖表，不迁写方案行或任何既有对象。
+fn migrate_v9(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    // 更早的迁移链已经备份过原库；只在原库本身就是 v8 时再备份一次。
+    if version >= 8 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("auto_migrate_begin"))?;
+    tx.execute_batch(AUTO_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("auto_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("auto_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("auto_migrate_commit"))
 }
 
 /// v7 → v8：持锁备份后只加确认美妆覆盖表，不迁写方案行或任何既有对象。
@@ -115,7 +134,7 @@ fn migrate_v8(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<()
         .map_err(|_| ArchiveError::Init("makeup_migrate_begin"))?;
     tx.execute_batch(MAKEUP_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("makeup_migrate_schema"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 8)
         .map_err(|_| ArchiveError::Init("makeup_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("makeup_migrate_commit"))
@@ -132,7 +151,7 @@ fn migrate_v7(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<()
         .map_err(|_| ArchiveError::Init("warp_migrate_begin"))?;
     tx.execute_batch(WARP_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("warp_migrate_schema"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 7)
         .map_err(|_| ArchiveError::Init("warp_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("warp_migrate_commit"))
@@ -149,7 +168,7 @@ fn migrate_v6(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<()
         .map_err(|_| ArchiveError::Init("skin_migrate_begin"))?;
     tx.execute_batch(SKIN_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("skin_migrate_schema"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 6)
         .map_err(|_| ArchiveError::Init("skin_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("skin_migrate_commit"))
@@ -166,7 +185,7 @@ fn migrate_v5(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<()
         .map_err(|_| ArchiveError::Init("person_migrate_begin"))?;
     tx.execute_batch(PERSON_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("person_migrate_schema"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 5)
         .map_err(|_| ArchiveError::Init("person_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("person_migrate_commit"))

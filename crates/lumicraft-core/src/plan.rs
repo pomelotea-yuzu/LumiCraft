@@ -93,6 +93,8 @@ impl ImageVersions {
                 | crate::PERSON_ENGINE_VERSION
                 | crate::SKIN_ENGINE_VERSION
                 | crate::WARP_ENGINE_VERSION
+                | crate::MAKEUP_ENGINE_VERSION
+                | crate::AUTO_MASK_ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -137,6 +139,9 @@ impl ImageVersions {
             crate::document::MAKEUP_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::MAKEUP_ENGINE_VERSION
             }
+            crate::document::AUTO_MASK_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::AUTO_MASK_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -148,7 +153,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.makeup.is_some() {
+            if document.has_auto_region() {
+                crate::AUTO_MASK_ENGINE_VERSION.to_string()
+            } else if document.makeup.is_some() {
                 crate::MAKEUP_ENGINE_VERSION.to_string()
             } else if document.warp.is_some() {
                 crate::WARP_ENGINE_VERSION.to_string()
@@ -604,6 +611,7 @@ impl ImagingSnapshot {
                 | crate::SKIN_ENGINE_VERSION
                 | crate::WARP_ENGINE_VERSION
                 | crate::MAKEUP_ENGINE_VERSION
+                | crate::AUTO_MASK_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -703,7 +711,11 @@ impl ImagingSnapshot {
     pub fn without_person_regions(&self) -> Self {
         let mut snapshot = self.clone();
         snapshot.local_regions.retain(|region| {
-            !matches!(region.geometry, crate::local::RegionGeometry::Person { .. })
+            !matches!(
+                region.geometry,
+                crate::local::RegionGeometry::Person { .. }
+                    | crate::local::RegionGeometry::Auto { .. }
+            )
         });
         snapshot
     }
@@ -1107,6 +1119,8 @@ pub struct ImageRecipe {
     warp: Option<crate::WarpBinding>,
     /// C17：已核对的美妆覆盖与两项强度；全中性时不装配、不追加身份。
     makeup: Option<crate::MakeupBinding>,
+    /// C18：已核对的主体／天空覆盖；停用或中性区不在其中。
+    auto_masks: Vec<crate::AutoMaskBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }

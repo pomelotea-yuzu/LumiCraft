@@ -59,6 +59,10 @@ pub use lut_index::{
 mod person_mask;
 pub use person_mask::StoredPersonMask;
 
+mod auto_mask;
+pub(crate) use auto_mask::AUTO_SCHEMA_SQL;
+pub use auto_mask::StoredAutoMask;
+
 mod makeup_mask;
 pub use makeup_mask::{MakeupAttachment, StoredMakeupMask};
 mod skin_mask;
@@ -1335,6 +1339,8 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::PERSON_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::SKIN_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::WARP_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::MAKEUP_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::AUTO_MASK_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

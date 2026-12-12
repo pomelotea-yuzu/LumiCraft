@@ -1,0 +1,27 @@
+{
+  "kind": "u2netp-sky-demo-coreml-fp16",
+  "result_version": 1,
+  "input": { "name": "image", "size": 384, "color": "rgb", "normalized_in_model": true },
+  "output": { "name": "sky", "size": 384, "format": "one_component_float16" },
+  "postprocess": {
+    "soft_low": 0.2,
+    "soft_high": 0.8,
+    "min_confident_peak": 0.9,
+    "min_confident_area": 0.01,
+    "per_frame_minmax_stretch": false
+  },
+  "license": "MIT",
+  "upstream": {
+    "repo": "https://github.com/xiongzhu666/Sky-Segmentation-and-Post-processing",
+    "checkpoint": "skysegsmall_sim-opt-fp16.bin"
+  },
+  "derived": {
+    "repo": "https://huggingface.co/twistlabs/fotometis-sky",
+    "revision": "97dfe50bf3fe4dc02badea287512afaf4ce857c2",
+    "files": {
+      "SkySegSmall.mlpackage/Data/com.apple.CoreML/model.mlmodel": "f12a39fe104d0a5d2285820d322d9697de5a5011ee355132cbc01822e9d1a06f",
+      "SkySegSmall.mlpackage/Data/com.apple.CoreML/weights/weight.bin": "5df3feebcc15a77480fabb9896b96036e5acc38dc043af414f09dc5b1d296efb"
+    }
+  },
+  "runtime_resource": "apps/desktop/src-tauri/resources/SkySegSmall.mlmodelc"
+}

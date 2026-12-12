@@ -39,6 +39,8 @@ pub struct CompareView {
     /// 本侧确认快照冻结的美妆与轻量槽。
     pub makeup: Option<crate::archive::MakeupAttachment>,
     pub makeup_slot: Option<lumicraft_core::MakeupSlot>,
+    /// 本侧确认快照冻结的主体／天空覆盖；两侧互不读取活态槽。
+    pub auto: Option<crate::auto_mask::AutoAttachment>,
     /// 本侧已接纳的最大意图；对侧推进不影响这里。
     pub intent_high: u64,
 }
@@ -125,6 +127,7 @@ impl EditorService {
                 warp_slot: record.document.warp.clone(),
                 makeup: None,
                 makeup_slot: record.document.makeup.clone(),
+                auto: None,
                 intent_high: 0,
             });
         }
@@ -151,9 +154,10 @@ impl EditorService {
                 view.makeup_slot.as_ref(),
                 person.as_ref(),
             )?;
-            prepared.push((inputs, local_lut, person, skin, warp, makeup));
+            let auto = crate::auto_mask::resolve_auto_attachments(self, &view.snapshot)?;
+            prepared.push((inputs, local_lut, person, skin, warp, makeup, auto));
         }
-        for (view, (inputs, local_lut, person, skin, warp, makeup)) in
+        for (view, (inputs, local_lut, person, skin, warp, makeup, auto)) in
             views.iter_mut().zip(prepared)
         {
             view.inputs = inputs;
@@ -162,6 +166,7 @@ impl EditorService {
             view.skin = skin;
             view.warp = warp;
             view.makeup = makeup;
+            view.auto = auto;
         }
         let id = self
             .activation_seq
@@ -249,7 +254,7 @@ impl EditorService {
             TaskPriority::Normal,
             Duration::from_secs(2),
         )?;
-        let plan = RenderPlan::compile_with_makeup(
+        let plan = RenderPlan::compile_with_auto_masks(
             &view.snapshot,
             target,
             &view.inputs,
@@ -258,6 +263,9 @@ impl EditorService {
             view.skin.as_ref().map(|attachment| &attachment.binding),
             view.warp.as_ref().map(|attachment| &attachment.binding),
             view.makeup.as_ref().map(|attachment| &attachment.binding),
+            view.auto
+                .as_ref()
+                .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
         )?;
         let delivered = self.render(
             &session.source,
@@ -273,6 +281,7 @@ impl EditorService {
             view.skin.as_ref().map(|attachment| &attachment.binding),
             view.warp.as_ref().map(|attachment| &attachment.binding),
             view.makeup.as_ref().map(|attachment| &attachment.binding),
+            view.auto.as_ref(),
         )?;
         let expected = u64::from(delivered.image.width())
             .checked_mul(u64::from(delivered.image.height()))

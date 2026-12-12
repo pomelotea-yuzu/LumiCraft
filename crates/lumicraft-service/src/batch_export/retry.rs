@@ -254,6 +254,7 @@ impl EditorService {
         } else {
             None
         };
+        let retry_auto = crate::auto_mask::resolve_auto_attachments(self, &original.0.snapshot)?;
         let retry_plan = crate::person::compile_plan_with_deps(
             &original.0.snapshot,
             retry_target,
@@ -263,6 +264,7 @@ impl EditorService {
             retry_skin.as_ref().map(|attachment| &attachment.binding),
             retry_warp.as_ref().map(|attachment| &attachment.binding),
             retry_makeup.as_ref().map(|attachment| &attachment.binding),
+            retry_auto.as_ref(),
         )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -324,6 +326,7 @@ impl EditorService {
             skin: retry_skin,
             warp: retry_warp,
             makeup: retry_makeup,
+            auto: retry_auto,
             warp_slot: constraint.warp_slot,
             makeup_slot: constraint.makeup_slot,
             format: constraint.format,

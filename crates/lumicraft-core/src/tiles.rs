@@ -583,6 +583,12 @@ pub fn target_dependencies(
     deps.extend(upstream.dependencies.iter().cloned());
     // 与该块相交的局部笔画（含擦除、人物绑定）独立进键：修边增删／撤销只失效相交块。
     deps.push(format!("local:{local_signature}"));
+    let read = input_footprint_for(plan, source, tile, false)
+        .map_or_else(|_| whole(source), |footprint| footprint.source);
+    let auto = auto_region_signature(plan, read, source);
+    if !auto.is_empty() {
+        deps.push(format!("auto:{auto}"));
+    }
     if let Some(binding) = plan.recipe().makeup() {
         // 美妆键按本块真实 S 读集追加，不进全局 canonical_no_local：只失效读到
         // 生效覆盖的块，强度归零或覆盖移除后旧贡献也从键中消失。
@@ -660,6 +666,29 @@ pub fn plan_stroke_signature(plan: &RenderPlan, source: Extent) -> String {
                     stroke_footprint(strokes, source, false)
                 ));
             }
+            RegionGeometry::Auto {
+                auto_kind,
+                object_id,
+                inverted,
+                strokes,
+            } => {
+                let signature = strokes
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "s{}:{}",
+                            u8::from(entry.inverted),
+                            stroke_footprint(std::slice::from_ref(&entry.stroke), source, false)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|");
+                parts.push(format!(
+                    "auto:{}:{object_id}:inv={}:{signature}",
+                    auto_kind.as_str(),
+                    u8::from(*inverted)
+                ));
+            }
             RegionGeometry::Linear { .. } | RegionGeometry::Radial { .. } => {
                 // 渐变几何按选区身份参与；其参数变化由配方身份在上游键区分。
                 parts.push(format!("gradient:{}", region.id));
@@ -721,6 +750,8 @@ pub fn region_local_signature(
                     stroke_footprint(&intersecting, source, false)
                 ));
             }
+            // 自动区的类型化贡献由 auto_region_signature 按真实读集统一追加。
+            RegionGeometry::Auto { .. } => {}
             RegionGeometry::Linear { start, end } => {
                 let boxed = line_bbox(*start, *end, source);
                 if intersects(boxed, tile_source) {
@@ -740,10 +771,90 @@ pub fn region_local_signature(
             }
         }
     }
+    let auto = auto_region_signature(plan, tile_source, source);
+    if !auto.is_empty() {
+        parts.push(auto);
+    }
     if parts.is_empty() {
         "none".to_string()
     } else {
         parts.join("|")
+    }
+}
+
+/// C18：按本块真实 S 读集派生主体／天空贡献签名。
+///
+/// 反选的补集覆盖整个有效 S，因此必须整区参与；未反选时只用覆盖矩形与
+/// 相交笔迹。形变间接回读由 `input_footprint_for` 先闭合到离散 W taps。
+#[must_use]
+pub fn auto_region_signature(
+    plan: &RenderPlan,
+    tile_source: PixelRegion,
+    source: Extent,
+) -> String {
+    use crate::local::RegionGeometry;
+    let read = tile_source;
+    let mut parts = Vec::new();
+    for region in plan.local_regions() {
+        if !region.enabled || !region.is_effective() {
+            continue;
+        }
+        let RegionGeometry::Auto {
+            auto_kind,
+            object_id,
+            inverted,
+            strokes,
+        } = &region.geometry
+        else {
+            continue;
+        };
+        let binding = plan
+            .recipe()
+            .auto_masks()
+            .iter()
+            .find(|binding| binding.kind() == *auto_kind && binding.object_id() == *object_id);
+        let Some(binding) = binding else { continue };
+        let coverage_hit = binding.coverage().rect().x0 < read.x.saturating_add(read.width)
+            && read.x < binding.coverage().rect().x1
+            && binding.coverage().rect().y0 < read.y.saturating_add(read.height)
+            && read.y < binding.coverage().rect().y1;
+        let contributing: Vec<&crate::local::AutoStroke> = strokes
+            .iter()
+            .filter(|entry| {
+                stroke_effective(&entry.stroke, source)
+                    && intersects(stroke_bbox(&entry.stroke, source), read)
+            })
+            .collect();
+        if !*inverted && !coverage_hit && contributing.is_empty() {
+            continue;
+        }
+        let mut body = vec![
+            auto_kind.as_str().to_string(),
+            object_id.clone(),
+            format!("inv={}", u8::from(*inverted)),
+            format!("params={}", region_params(region)),
+        ];
+        if *inverted || coverage_hit {
+            body.push(format!("content={}", binding.reference().content_id));
+            body.push(format!("provider={}", binding.reference().provider_version));
+        }
+        for stroke in contributing {
+            body.push(format!(
+                "s{}:{}:{}:{}:{}={}",
+                u8::from(stroke.inverted),
+                u8::from(stroke.stroke.erase),
+                stroke_bbox(&stroke.stroke, source).x,
+                stroke_bbox(&stroke.stroke, source).y,
+                stroke_bbox(&stroke.stroke, source).width,
+                stroke_bbox(&stroke.stroke, source).height,
+            ));
+        }
+        parts.push(format!("auto:{}", body.join("|")));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        parts.join("||")
     }
 }
 
