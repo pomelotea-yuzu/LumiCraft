@@ -203,4 +203,34 @@ fn real_depth_on_registered_samples() {
         pv.contains("dadiv2s.f16.518x392"),
         "解释版本应锁定预处理: {pv}"
     );
+
+    // B 图发丝边缘：横图 5000×3333 → fit 518×345，oy=(392-345)/2≈23。
+    // 预登记发束(0.62,0.33) 应比发隙/亮天(0.66,0.33 / 0.85,0.15) 更近。
+    let b = samples.join("person-samples/picture4.jpg");
+    let img_b = image::open(&b).unwrap().to_rgba8();
+    let (bw, bh) = (img_b.width(), img_b.height());
+    let proxy_b = ProxyImage {
+        rgba: img_b.into_raw(),
+        width: bw,
+        height: bh,
+    };
+    let raw_b = provider.estimate(&proxy_b).unwrap();
+    fn map_horizontal(nx: f64, ny: f64) -> (f64, f64) {
+        (nx, (23.0 + ny * 345.0) / DEPTH_H as f64)
+    }
+    let (nx, ny) = map_horizontal(0.62, 0.33);
+    let strand = median_at(&raw_b, nx, ny);
+    let (nx, ny) = map_horizontal(0.66, 0.33);
+    let gap = median_at(&raw_b, nx, ny);
+    let (nx, ny) = map_horizontal(0.85, 0.15);
+    let sky = median_at(&raw_b, nx, ny);
+    println!("B 发丝边缘: hair_strand={strand:.4} hair_gap={gap:.4} sky_open={sky:.4}");
+    assert!(
+        strand > gap,
+        "发束应比发隙更近(分层): strand={strand} gap={gap}"
+    );
+    assert!(
+        gap > sky || (gap - sky).abs() < 0.05,
+        "发隙天空应不比开阔天空更近: gap={gap} sky={sky}"
+    );
 }
