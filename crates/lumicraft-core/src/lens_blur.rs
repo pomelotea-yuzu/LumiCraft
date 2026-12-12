@@ -11,6 +11,8 @@
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_lossless,
+    clippy::cast_possible_wrap,
+    clippy::many_single_char_names,
     clippy::too_many_arguments,
     reason = "格点/坐标换算与定点深度编码由有界 P/S 尺寸钳制，集中在本模块"
 )]
@@ -337,6 +339,262 @@ pub fn encode_depth(depth: f32) -> u16 {
     (d * 65534.0).round() as u16 + 1
 }
 
+/// smoothstep(a,b,x)：clamp((x-a)/(b-a)) 后 3t²-2t³。
+#[must_use]
+pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let span = b - a;
+    if span == 0.0 {
+        return if x < a { 0.0 } else { 1.0 };
+    }
+    let t = ((x - a) / span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 虚化核的最大半径（P 格像素）：D3 锁定的 0.010×min(P宽,P高)，夹到 1…48。
+#[must_use]
+pub fn max_blur_radius(width: u32, height: u32) -> u32 {
+    let raw = (0.010 * width.min(height) as f32).round() as i64;
+    raw.clamp(1, 48) as u32
+}
+
+/// 在相对逆深度 `d`、焦点 `f`、强度比例 `u` 下的散景半径：
+/// `r(d)=u*Rmax*smoothstep(0.025,0.70,|d-f|)`。
+#[must_use]
+pub fn blur_radius(d: f32, focus: f32, strength: f32, rmax: u32) -> f32 {
+    strength * rmax as f32 * smoothstep(0.025, 0.70, (d - focus).abs())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SubTap {
+    x: usize,
+    y: usize,
+    b: f32,
+}
+
+/// 把一个盘点（相对接收点的浮点 P 坐标）展开为 P 格四个双线性子 tap。
+fn expand_disk_point(px: f32, py: f32, width: usize, height: usize, out: &mut Vec<SubTap>) {
+    let gx = px.floor();
+    let gy = py.floor();
+    let fx = px - gx;
+    let fy = py - gy;
+    let x0 = gx as isize;
+    let y0 = gy as isize;
+    // 行优先四子 tap，权重为双线性系数 b。
+    for (dx, dy, b) in [
+        (0isize, 0isize, (1.0 - fx) * (1.0 - fy)),
+        (1, 0, fx * (1.0 - fy)),
+        (0, 1, (1.0 - fx) * fy),
+        (1, 1, fx * fy),
+    ] {
+        let x = x0 + dx;
+        let y = y0 + dy;
+        if b <= 0.0 || x < 0 || y < 0 || x >= width as isize || y >= height as isize {
+            continue;
+        }
+        out.push(SubTap {
+            x: x as usize,
+            y: y as usize,
+            b,
+        });
+    }
+}
+
+/// 盘采样点（相对中心，P 格像素）：中心 + 0.35(相位0°)/0.80(相位22.5°) 各八点，
+/// 从 +X 沿 +Y 方向每 45° 递增。共 17 个盘点（中心 1 + 16 环点）。
+fn disk_offsets(radius: f32) -> [(f32, f32); 17] {
+    let mut out = [(0.0f32, 0.0f32); 17];
+    let mut k = 1;
+    for (scale, phase_deg) in [(0.35f32, 0.0f32), (0.80, 22.5)] {
+        let phase = phase_deg.to_radians();
+        for i in 0..8 {
+            let angle = phase + (i as f32) * (PI / 4.0);
+            out[k] = (radius * scale * angle.cos(), radius * scale * angle.sin());
+            k += 1;
+        }
+    }
+    out
+}
+
+use core::f32::consts::PI;
+
+/// 在完整照片格 P 上执行一次镜头虚化（D3）。
+///
+/// `src` 是前置几何/调色之后、C19 照片层放置之前的非预乘线性 RGBA（P 格，按行优先）。
+/// `depth` 是同一 P 格的相对逆深度（越大越近，<0 表示该点无有效深度）。
+/// `guide` 是 SDR 线性引导亮度（仅作诊断/版本，本核的方向门控用 `depth`）。
+/// 输出写回 `src`：颜色在线性域预乘混色，alpha 保持接收点原值；全透明 RGBA 清零。
+/// 强度为 0 或所有点深度无效时旁路（原样不变）。
+pub fn apply_lens_blur(
+    src: &mut [f32],
+    depth: &[f32],
+    guide: &[f32],
+    width: u32,
+    height: u32,
+    focus: f32,
+    strength_percent: u8,
+) {
+    let (w, h) = (width as usize, height as usize);
+    if src.len() != w * h * 4 || depth.len() != w * h || guide.len() != w * h {
+        return;
+    }
+    let u = f32::from(strength_percent) / LENS_STRENGTH_MAX as f32;
+    if u <= 0.0 {
+        return;
+    }
+    let rmax = max_blur_radius(width, height);
+    let original = src.to_vec();
+    for py in 0..h {
+        for px in 0..w {
+            let pi = py * w + px;
+            let p_alpha = original[pi * 4 + 3];
+            if p_alpha <= 0.0 {
+                // 全透明接收点：RGBA 清零。
+                src[pi * 4..pi * 4 + 4].fill(0.0);
+                continue;
+            }
+            let d_p = depth[pi];
+            if d_p < 0.0 {
+                continue; // 无有效深度：该点不做准确虚化。
+            }
+            let r_p = blur_radius(d_p, focus, u, rmax);
+            // 收集底色子 tap 与近侧遮挡子 tap。
+            let offsets = disk_offsets(r_p);
+            let mut base_w = 0.0f32;
+            let mut base_rgb = [0.0f32; 3];
+            let mut near_w = 0.0f32;
+            let mut near_rgb = [0.0f32; 3];
+            let r_near = blur_radius(1.0, focus, u, rmax);
+            let do_near = r_near >= 0.5;
+            for (ox, oy) in offsets {
+                // 无贡献的盘点（半径过小）跳过；中心盘恒在。
+                let mut taps: Vec<SubTap> = Vec::with_capacity(4);
+                expand_disk_point(px as f32 + ox, py as f32 + oy, w, h, &mut taps);
+                for tap in taps {
+                    let qi = tap.y * w + tap.x;
+                    let a_q = original[qi * 4 + 3];
+                    if a_q <= 0.0 {
+                        continue;
+                    }
+                    let d_q = depth[qi];
+                    if d_q < 0.0 {
+                        continue;
+                    }
+                    let b = tap.b;
+                    // 底色：按深度接近度门控（保焦内、去远色混入）。
+                    let gate = 1.0 - smoothstep(0.035, 0.10, (d_q - d_p).abs());
+                    let wb = b * a_q * gate;
+                    if wb > 0.0 {
+                        let q = qi * 4;
+                        base_rgb[0] += wb * original[q];
+                        base_rgb[1] += wb * original[q + 1];
+                        base_rgb[2] += wb * original[q + 2];
+                        base_w += wb;
+                    }
+                    // 近侧遮挡：仅收比接收点/焦平面更近的样点，距离在样点自身半径内。
+                    if do_near && d_q > (d_p + 0.035).max(focus + 0.025) {
+                        let rq = blur_radius(d_q, focus, u, rmax);
+                        let distance = ox.hypot(oy);
+                        if rq > 0.0 {
+                            let v = b * a_q * (1.0 - smoothstep(0.0, 1.0, distance / rq));
+                            if v > 0.0 {
+                                let q = qi * 4;
+                                near_rgb[0] += v * original[q];
+                                near_rgb[1] += v * original[q + 1];
+                                near_rgb[2] += v * original[q + 2];
+                                near_w += v;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut rgb = if base_w > 0.0 && r_p >= 0.5 {
+                [
+                    base_rgb[0] / base_w,
+                    base_rgb[1] / base_w,
+                    base_rgb[2] / base_w,
+                ]
+            } else {
+                [original[pi * 4], original[pi * 4 + 1], original[pi * 4 + 2]]
+            };
+            if near_w > 0.0 {
+                let cover = (2.0 * near_w / 17.0).clamp(0.0, 1.0);
+                let near = [
+                    near_rgb[0] / near_w,
+                    near_rgb[1] / near_w,
+                    near_rgb[2] / near_w,
+                ];
+                for c in 0..3 {
+                    rgb[c] = rgb[c] * (1.0 - cover) + near[c] * cover;
+                }
+            }
+            src[pi * 4] = rgb[0];
+            src[pi * 4 + 1] = rgb[1];
+            src[pi * 4 + 2] = rgb[2];
+            src[pi * 4 + 3] = p_alpha;
+        }
+    }
+}
+
+/// 从规范深度对象栅格按格坐标双线性采样相对逆深度。
+///
+/// `raster` 每格 3 字节（u16 小端深度码 + u8 SDR 线性引导亮度），按 `rect` 行优先。
+/// `gx`/`gy` 是深度栅格坐标（像素中心）；四邻中无效格（码 0）不参与，权重为双线性
+/// 系数 × `1/(1+((Y_s−Y格)/LENS_LUMA_SCALE)^2)`（D3 的引导亮度门控）；`Y_s` 是
+/// 实际显影前缀在接收点的 SDR 线性亮度，不从后置颜色取。无有效邻域返回 `None`。
+#[must_use]
+pub fn sample_depth_grid(
+    raster: &[u8],
+    rect: crate::analysis::CoverageRect,
+    gx: f32,
+    gy: f32,
+    y_source: f32,
+) -> Option<f32> {
+    let (rw, rh) = (rect.width() as usize, rect.height() as usize);
+    if rw == 0 || rh == 0 || raster.len() < rw * rh * 3 {
+        return None;
+    }
+    let x = gx - rect.x0 as f32 - 0.5;
+    let y = gy - rect.y0 as f32 - 0.5;
+    let fx = x.floor();
+    let fy = y.floor();
+    let ax = x - fx;
+    let ay = y - fy;
+    let x0 = fx as isize;
+    let y0 = fy as isize;
+    let mut sum_w = 0.0f32;
+    let mut sum_d = 0.0f32;
+    for (dx, dy, b) in [
+        (0isize, 0isize, (1.0 - ax) * (1.0 - ay)),
+        (1, 0, ax * (1.0 - ay)),
+        (0, 1, (1.0 - ax) * ay),
+        (1, 1, ax * ay),
+    ] {
+        if b <= 0.0 {
+            continue;
+        }
+        let cx = x0 + dx;
+        let cy = y0 + dy;
+        if cx < 0 || cy < 0 || cx >= rw as isize || cy >= rh as isize {
+            continue;
+        }
+        let cell = (cy as usize * rw + cx as usize) * 3;
+        let code = u16::from_le_bytes([raster[cell], raster[cell + 1]]);
+        let Some(depth) = decode_depth(code) else {
+            continue; // 无效格（码 0）不参与。
+        };
+        let guide_luma = f32::from(raster[cell + 2]) / 255.0;
+        let luma_gate = 1.0 / (1.0 + ((y_source - guide_luma) / LENS_LUMA_SCALE).powi(2));
+        let weight = b * luma_gate;
+        sum_d += weight * depth;
+        sum_w += weight;
+    }
+    if sum_w <= 0.0 {
+        None
+    } else {
+        Some(sum_d / sum_w)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +697,128 @@ mod tests {
         c.strength_percent = 66;
         assert_ne!(a.identity(), b.identity());
         assert_ne!(a.identity(), c.identity());
+    }
+
+    #[test]
+    fn radius_and_smoothstep_contract() {
+        assert_eq!(smoothstep(0.0, 1.0, -0.5), 0.0);
+        assert_eq!(smoothstep(0.0, 1.0, 1.5), 1.0);
+        assert!((smoothstep(0.0, 1.0, 0.5) - 0.5).abs() < 1e-6);
+        assert_eq!(max_blur_radius(100, 80), 1); // 0.8 -> round 1
+        assert_eq!(max_blur_radius(10000, 10000), 48); // 100 -> clamp 48
+        let rmax = max_blur_radius(1000, 1000);
+        assert_eq!(blur_radius(0.5, 0.5, 1.0, rmax), 0.0); // 焦点处无离焦
+        assert!(blur_radius(0.0, 0.5, 1.0, rmax) > 0.0); // 远离焦点有离焦
+        assert_eq!(blur_radius(0.0, 0.5, 0.0, rmax), 0.0); // 零强度
+    }
+
+    /// 构造竖直条纹（列交替黑白）的 P 格，测焦内/离焦的相邻差。
+    fn stripes(w: usize, h: usize) -> Vec<f32> {
+        let mut src = vec![0.0f32; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let v = if x % 2 == 0 { 0.9 } else { 0.1 };
+                src[i] = v;
+                src[i + 1] = v;
+                src[i + 2] = v;
+                src[i + 3] = 1.0;
+            }
+        }
+        src
+    }
+
+    fn texture(src: &[f32], w: usize, h: usize) -> f32 {
+        let mut sum = 0.0;
+        let mut n = 0;
+        for y in 0..h {
+            for x in 0..w - 1 {
+                let a = (y * w + x) * 4;
+                sum += (src[a] - src[a + 4]).abs();
+                n += 1;
+            }
+        }
+        sum / n as f32
+    }
+
+    #[test]
+    fn in_focus_keeps_texture_off_focus_blurs() {
+        let (w, h) = (64usize, 64usize);
+        let focus = 0.7;
+        // 上半区深度=焦点（焦内），下半区深度=0.1（离焦），中间隔开避免边界串扰。
+        let mut depth = vec![focus; w * h];
+        for y in (h / 2 + 8)..h {
+            for x in 0..w {
+                depth[y * w + x] = 0.1;
+            }
+        }
+        let guide = vec![0.5f32; w * h];
+        let mut src = stripes(w, h);
+        let before_focus = texture(&src[..w * h / 2 * 4], w, h / 2);
+        apply_lens_blur(&mut src, &depth, &guide, w as u32, h as u32, focus, 100);
+        // 焦内纹理保留（>90% 原值），离焦纹理明显下降。
+        let after_focus = texture(&src[..w * h / 2 * 4], w, h / 2);
+        let after_off = texture(&src[w * h / 2 * 4..], w, h / 2);
+        assert!(
+            after_focus > before_focus * 0.9,
+            "焦内应保纹理: {after_focus} vs {before_focus}"
+        );
+        assert!(
+            after_off < before_focus * 0.6,
+            "离焦应模糊: {after_off} vs {before_focus}"
+        );
+    }
+
+    #[test]
+    fn transparent_pixels_zero_and_alpha_preserved() {
+        let (w, h) = (16usize, 16usize);
+        let mut src = stripes(w, h);
+        // 中央一像素全透明
+        src[(8 * w + 8) * 4 + 3] = 0.0;
+        src[(8 * w + 8) * 4] = 0.7;
+        let depth = vec![0.5f32; w * h];
+        let guide = vec![0.5f32; w * h];
+        apply_lens_blur(&mut src, &depth, &guide, w as u32, h as u32, 0.9, 100);
+        let i = (8 * w + 8) * 4;
+        assert_eq!(&src[i..i + 4], &[0.0, 0.0, 0.0, 0.0]);
+        // 不透明点 alpha 不变
+        let j = (4 * w + 4) * 4;
+        assert_eq!(src[j + 3], 1.0);
+    }
+
+    #[test]
+    fn zero_strength_is_bypass() {
+        let (w, h) = (16usize, 16usize);
+        let mut src = stripes(w, h);
+        let before = src.clone();
+        let depth = vec![0.1f32; w * h];
+        let guide = vec![0.5f32; w * h];
+        apply_lens_blur(&mut src, &depth, &guide, w as u32, h as u32, 0.9, 0);
+        assert_eq!(src, before);
+    }
+
+    #[test]
+    fn depth_grid_sample_bilinear_and_invalid() {
+        let rect = crate::analysis::CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: 2,
+            y1: 2,
+        };
+        // 2×2：左上深 0.2/亮度高，右上深 0.8/亮度高，左下无效，右下深 0.6/亮度高。
+        let mut raster = Vec::new();
+        for (d, luma) in [(0.2f32, 200u8), (0.8, 200), (0.0, 0), (0.6, 200)] {
+            raster.extend_from_slice(&encode_depth(d).to_le_bytes());
+            raster.push(luma);
+        }
+        // 采样左上格点中心 (0.5,0.5)，Y_s 与引导亮度接近 -> 取该格深度 0.2。
+        let d = sample_depth_grid(&raster, rect, 0.5, 0.5, 200.0 / 255.0).unwrap();
+        assert!((d - 0.2).abs() < 0.01, "d={d}");
+        // 采样中心 (1.0,1.0)：左下无效剔除，用其余三格双线性。
+        let center = sample_depth_grid(&raster, rect, 1.0, 1.0, 200.0 / 255.0).unwrap();
+        assert!(center > 0.2 && center < 0.8, "center={center}");
+        // 全无效邻域 -> None
+        let empty = vec![0u8; 2 * 2 * 3];
+        assert!(sample_depth_grid(&empty, rect, 0.5, 0.5, 0.5).is_none());
     }
 }
