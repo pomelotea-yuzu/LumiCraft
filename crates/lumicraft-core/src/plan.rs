@@ -238,6 +238,9 @@ pub struct ImagingSnapshot {
     /// C20：当前方案的胶片段。只有有效分量进成像身份；整段不进显影键。
     /// 算子版本与解释由 `FilmStyle::imaging_canonical` 追加，执行侧从此处派生。
     pub film_style: Option<crate::FilmStyle>,
+    /// C21：当前方案的镜头虚化段（确认深度引用、焦点、强度）。只存设置，
+    /// 不进显影键；深度对象本体与算子身份由窄编译入口在下游追加。
+    pub lens_blur: Option<crate::LensBlurSlot>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。

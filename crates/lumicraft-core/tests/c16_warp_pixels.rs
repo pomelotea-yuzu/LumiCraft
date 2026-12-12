@@ -57,6 +57,7 @@ fn snapshot() -> ImagingSnapshot {
         local_lut: None,
         composition: None,
         film_style: None,
+        lens_blur: None,
         versions: versions(),
         revision: 1,
     }

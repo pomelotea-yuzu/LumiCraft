@@ -309,6 +309,7 @@ mod tests {
             local_lut: None,
             composition: None,
             film_style: None,
+            lens_blur: None,
             versions: ImageVersions {
                 engine: ENGINE_VERSION.to_string(),
                 source_interpretation: "1".into(),

@@ -102,6 +102,7 @@ fn snapshot(params: &[(&str, f64)]) -> ImagingSnapshot {
         local_lut: None,
         composition: None,
         film_style: None,
+        lens_blur: None,
         versions: ImageVersions {
             engine: "0.2.0".into(),
             source_interpretation: "1".into(),

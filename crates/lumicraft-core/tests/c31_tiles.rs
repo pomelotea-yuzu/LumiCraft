@@ -40,6 +40,7 @@ fn snapshot(framing: Framing) -> ImagingSnapshot {
         local_lut: None,
         composition: None,
         film_style: None,
+        lens_blur: None,
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),

@@ -629,6 +629,7 @@ pub fn snapshot_for(
         local_lut: None,
         composition: None,
         film_style: None,
+        lens_blur: None,
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
@@ -664,6 +665,8 @@ pub fn snapshot_with_document(
     snapshot.composition.clone_from(&document.composition);
     // C20：胶片段随确认文档进快照；只存设置，颗粒种子在配方编译时从源指纹派生。
     snapshot.film_style = document.film_style;
+    // C21：镜头虚化段随确认文档进快照；深度对象由服务按引用绑定，算子身份下游追加。
+    snapshot.lens_blur.clone_from(&document.lens_blur);
     // 存档引擎标签只随实际待写文档派生，零强度有槽也算新版本；成像／显影身份
     // 不消费这个标签，LUT 步骤另行追加算子身份。
     snapshot.versions = snapshot.versions.for_document(document);

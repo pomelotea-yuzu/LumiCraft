@@ -166,6 +166,7 @@ fn person_local_exposure_consumes_lut_output_and_not_the_reverse() {
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 80).unwrap()),
         composition: None,
         film_style: None,
+        lens_blur: None,
         versions: ImageVersions {
             engine: PERSON_ENGINE_VERSION.to_string(),
             source_interpretation: "1".to_string(),
@@ -306,6 +307,7 @@ fn person_binding_changes_imaging_identity_but_not_develop_key() {
         local_lut: None,
         composition: None,
         film_style: None,
+        lens_blur: None,
         versions: ImageVersions {
             engine: PERSON_ENGINE_VERSION.to_string(),
             source_interpretation: "1".to_string(),

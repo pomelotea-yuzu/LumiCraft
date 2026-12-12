@@ -1284,6 +1284,7 @@ mod region_invalidation_tests {
             local_lut: None,
             composition: None,
             film_style: None,
+            lens_blur: None,
             versions: ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),
@@ -1376,6 +1377,7 @@ mod binding_in_key_tests {
             local_lut: None,
             composition: None,
             film_style: None,
+            lens_blur: None,
             versions: crate::ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),

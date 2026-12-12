@@ -191,6 +191,7 @@ fn identity_includes_stack_excludes_locator() {
             local_lut: None,
             composition: None,
             film_style: None,
+            lens_blur: None,
             versions: ImageVersions {
                 engine: ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),

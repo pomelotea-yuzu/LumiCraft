@@ -58,6 +58,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
         local_lut: None,
         composition: None,
         film_style: None,
+        lens_blur: None,
         versions: v,
         revision: 7,
         synthetic_probe: None,

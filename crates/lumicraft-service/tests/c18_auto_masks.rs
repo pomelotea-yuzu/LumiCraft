@@ -301,6 +301,7 @@ fn auto_region_signature_tracks_inversion_and_stroke_polarity() {
         source_kind: SourceKind::Ordinary,
         composition: None,
         film_style: None,
+        lens_blur: None,
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
             source_interpretation: "1".to_string(),

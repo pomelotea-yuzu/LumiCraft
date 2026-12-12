@@ -190,6 +190,7 @@ pub fn render_reference_thumbnail(
         local_lut: None,
         composition: None,
         film_style: outcome.document.film_style,
+        lens_blur: outcome.document.lens_blur,
         versions: ImageVersions {
             engine: ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
