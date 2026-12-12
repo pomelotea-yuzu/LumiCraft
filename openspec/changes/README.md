@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C21 · 深度与镜头虚化](2026-12-12-deliver-depth-and-lens-blur/proposal.md)（独立双审通过，2026-12-12；待授权实施，13 项任务、4 个验收场景）。
+_当前无活动提案。_
 
 ## 已归档与替代记录
+
+- [C21 · 深度与镜头虚化](archive/2026-12-12-deliver-depth-and-lens-blur/proposal.md)（已归档，2026-12-12）：离线相对深度驱动的镜头虚化，候选检查/点焦确认/强度草稿/撤销冷开、P 格散景核与遮挡、正式预览与出票冻结重取。T01–T13 完成；新建 [lens-blur](../../specs/lens-blur/spec.md) 并增量并入 [analysis-results](../../specs/analysis-results/spec.md)、[macos-image-pipeline](../../specs/macos-image-pipeline/spec.md) 与 [export-workflow](../../specs/export-workflow/spec.md)。全门禁绿（200 node tests）；包内真实模型跑通 A 三层 0.359>0.017>0.004 与 B 发丝 0.196>0.000，分带重拼/Region/两档预算对照通过，出片端到端冷开零差。整链抓修六处真 bug（canonical_parts 漏段、栅格坐标语义、快照层漏字段、分带绕过 lens、单票附件未绑定、模型未随包）。真 GUI 点焦主链 `blocked`（CGEvent 滚动 SIGSEGV，交用户肉眼验收），块级 halo 复用计数 `untested`，见[交接](archive/2026-12-12-deliver-depth-and-lens-blur/implementation/README.md)。不代签 C23/C24。
 
 - [C20 · 胶片质感、颗粒与辉光](archive/2026-12-12-deliver-film-texture-grain-and-glow/proposal.md)（已归档，2026-12-12）：三项可分别开关／调强度的胶片质感、颗粒与辉光，草稿/确认/撤销链、类型化预设与按项同步、完整 O 格正式分派与坏档出票拒绝。新建 [film-style](../specs/film-style/spec.md) 并增量并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md) 与 [sync-and-presets](../specs/sync-and-presets/spec.md)。全门禁绿（195 node tests）、C20 定向 Rust 8/8、服务级整链 2/2、core film 12/12、**真 GUI 普通图子链 10/10**（三项开关/滑块/复位→冷开→PNG 出片读回；GUI 交互另修三个前端 stale 基线/竞态 bug）。RAW／所选 GUI 整串、完整预算矩阵及退役重试未取全证据（`untested`），见[交接](archive/2026-12-12-deliver-film-texture-grain-and-glow/implementation/README.md)。不代签 C22/C23/C24。
 
