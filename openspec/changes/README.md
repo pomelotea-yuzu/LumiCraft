@@ -4,6 +4,8 @@
 
 ## 活动提案
 
+- [C19 · 背景、图层与模板](2026-12-12-deliver-background-layers-and-templates/proposal.md)（独立双审通过，待授权实施，2026-12-12）。
+
 ## 已归档与替代记录
 
 - [C18 · 主体与天空蒙版](archive/2026-12-12-deliver-subject-and-sky-masks/proposal.md)（已归档，2026-12-12）：主体／天空两套独立离线入口、反选与修边、方案恢复和正式冻结；T01–T13 完成，服务级四判据与真供应者定向测试通过，全门禁绿。候选包带随包模型，真 GUI 冒烟 9/10（主体／天空候选可见并应用；反选 GUI 与完整 A/B/冷开/PNG 主链未测，按边界记录）。增量规范并入 [analysis-results](../../specs/analysis-results/spec.md)、[local-adjustments](../../specs/local-adjustments/spec.md) 与 [export-workflow](../../specs/export-workflow/spec.md)。[交接](archive/2026-12-12-deliver-subject-and-sky-masks/HANDOFF.md)。不代签 C23／C24。
