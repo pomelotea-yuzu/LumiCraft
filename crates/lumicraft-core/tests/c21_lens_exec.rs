@@ -246,3 +246,138 @@ fn samples_of(img: &WorkingImage) -> Vec<f32> {
         })
         .collect()
 }
+
+/// T11 · 分带编码前像素与整帧逐位一致（D4：Fit2048/Original 同一生产者）。
+#[test]
+fn lens_band_matches_full_frame_bit_for_bit() {
+    let input = stripes();
+    let snap = snapshot();
+    let lens = lens_ops(0.7, 100);
+    let full_plan = RenderPlan::compile_with_lens_blur(
+        &snap,
+        RenderTarget::Full,
+        &[],
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        None,
+        Some(&lens),
+    )
+    .unwrap();
+    let full = execute_plan(&full_plan, &input, u64::MAX).unwrap();
+
+    // 逐行带重拼，必须等于整帧对应行。
+    let mut rebuilt = vec![0.0f32; (W * H * 4) as usize];
+    const BAND: u32 = 7;
+    let mut first = 0;
+    while first < H {
+        let rows = BAND.min(H - first);
+        let band = execute_full_band(&full_plan, &input, first, rows).unwrap();
+        assert_eq!(band.width(), W);
+        assert_eq!(band.height(), rows);
+        for oy in 0..rows {
+            for ox in 0..W {
+                let p = band.pixel(ox, oy).unwrap();
+                let dst = (((first + oy) * W + ox) * 4) as usize;
+                rebuilt[dst..dst + 4].copy_from_slice(&p);
+            }
+        }
+        first += rows;
+    }
+    for y in 0..H {
+        for x in 0..W {
+            let p = full.pixel(x, y).unwrap();
+            let src = ((y * W + x) * 4) as usize;
+            assert_eq!(&rebuilt[src..src + 4], p, "分带重拼在 ({x},{y}) 必须零差");
+        }
+    }
+}
+
+/// T11 · Region 目标与整帧对应区域一致（100%／并排一侧语义）。
+#[test]
+fn lens_region_matches_full_frame_region() {
+    let input = stripes();
+    let snap = snapshot();
+    let lens = lens_ops(0.7, 100);
+    let region = PixelRegion {
+        x: 8,
+        y: 12,
+        width: 24,
+        height: 20,
+    };
+    let region_plan = RenderPlan::compile_with_lens_blur(
+        &snap,
+        RenderTarget::Region(region),
+        &[],
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        None,
+        Some(&lens),
+    )
+    .unwrap();
+    let full_plan = RenderPlan::compile_with_lens_blur(
+        &snap,
+        RenderTarget::Full,
+        &[],
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        None,
+        Some(&lens),
+    )
+    .unwrap();
+    let region_out = execute_plan(&region_plan, &input, u64::MAX).unwrap();
+    let full_out = execute_plan(&full_plan, &input, u64::MAX).unwrap();
+    assert_eq!(
+        (region_out.width(), region_out.height()),
+        (region.width, region.height)
+    );
+    for oy in 0..region.height {
+        for ox in 0..region.width {
+            assert_eq!(
+                region_out.pixel(ox, oy).unwrap(),
+                full_out.pixel(region.x + ox, region.y + oy).unwrap(),
+                "Region 目标必须与整帧对应区域零差"
+            );
+        }
+    }
+}
+
+/// T11 · 两档预算不改变输出（合法缩档不降质，最小档不足则拒绝）。
+#[test]
+fn lens_two_budgets_produce_identical_output() {
+    let input = stripes();
+    let snap = snapshot();
+    let lens = lens_ops(0.7, 100);
+    let plan = RenderPlan::compile_with_lens_blur(
+        &snap,
+        RenderTarget::Full,
+        &[],
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        None,
+        Some(&lens),
+    )
+    .unwrap();
+    let big = execute_plan(&plan, &input, u64::MAX).unwrap();
+    let small = execute_plan(&plan, &input, (W * H * 4) as u64).unwrap();
+    assert_eq!(
+        samples_of(&big),
+        samples_of(&small),
+        "两档预算应产出相同像素"
+    );
+}
