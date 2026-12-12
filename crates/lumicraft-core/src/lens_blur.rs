@@ -535,6 +535,48 @@ pub fn apply_lens_blur(
     }
 }
 
+/// 执行侧的镜头虚化算子：规范深度栅格 + 确认焦点/强度 + 算子版本。
+/// 由窄编译入口从已核对的深度对象与方案槽装配；进成像身份，不含本机路径。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LensOps {
+    /// 规范深度对象栅格（每格 u16 深度 + u8 引导，按 rect 行优先）。
+    pub raster: std::sync::Arc<[u8]>,
+    pub rect: crate::analysis::CoverageRect,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub focus_x: f32,
+    pub focus_y: f32,
+    pub focus_depth: f32,
+    pub strength_percent: u8,
+    pub interpretation: u32,
+    /// 深度对象内容身份，进成像身份；不含焦点/强度（那两项另计）。
+    pub content_identity: String,
+}
+
+impl LensOps {
+    /// 执行身份：规范映射、深度内容、算子版本、焦点与强度；目标只进执行身份。
+    #[must_use]
+    pub fn imaging_canonical(&self) -> Vec<String> {
+        vec![
+            "lens_blur".to_string(),
+            format!("op:{LENS_OPERATOR_VERSION}"),
+            format!("interp:{}", self.interpretation),
+            self.content_identity.clone(),
+            format!("{}x{}", self.source_width, self.source_height),
+            self.rect.canonical(),
+            format!("f:{:.6},{:.6}", self.focus_x, self.focus_y),
+            format!("fd:{:.6}", self.focus_depth),
+            format!("s:{:03}", self.strength_percent),
+        ]
+    }
+
+    /// 是否实际生效（启用且强度非零由槽保证；这里只确认栅格非空）。
+    #[must_use]
+    pub fn is_effective(&self) -> bool {
+        self.strength_percent > 0 && !self.raster.is_empty()
+    }
+}
+
 /// 从规范深度对象栅格按格坐标双线性采样相对逆深度。
 ///
 /// `raster` 每格 3 字节（u16 小端深度码 + u8 SDR 线性引导亮度），按 `rect` 行优先。

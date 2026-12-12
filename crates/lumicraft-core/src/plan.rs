@@ -378,6 +378,9 @@ pub enum PlanStep {
     Framing,
     /// 裁剪成片网格。出现在局部调整之后、取样／输出之前（顺序语义见设计 §3）。
     Crop,
+    /// C21：完整照片格 P 上的镜头虚化（焦点/强度/深度遮挡）。在形变与构图之后、
+    /// C19 照片层放置与合成之前、C20 整幅胶片之前。只在带深度绑定的窄编译入口出现。
+    LensBlur,
     /// C19：O 网格上的有序层合成（预乘 source-over）。只在带合成绑定的窄编译入口出现。
     CompositionLayers,
     /// C20：完整 O 格上的胶片质感（影调曲线）。质感 → 辉光 → 颗粒，固定次序。
@@ -421,6 +424,7 @@ impl PlanStep {
             Self::ExternalSample { .. } => "working.external_sample",
             Self::Framing => "compose.framing",
             Self::Crop => "compose.crop",
+            Self::LensBlur => "working.lens_blur",
             Self::CompositionLayers => "compose.layers",
             Self::FilmTexture => "film.texture",
             Self::FilmGlow => "film.glow",
@@ -520,6 +524,13 @@ impl PlanStep {
             ),
             Self::Framing => ("none", FootprintKind::Reprojection, true, "block"),
             Self::Crop => ("none", FootprintKind::PerPixel, false, "atomic"),
+            // C21：散景是 P 格有限邻域（半经 Rmax≤48），依赖确认深度对象。
+            Self::LensBlur => (
+                "depth.object",
+                FootprintKind::FiniteNeighborhood,
+                true,
+                "block",
+            ),
             Self::CompositionLayers => {
                 ("composition.layers", FootprintKind::External, true, "block")
             }
@@ -755,6 +766,13 @@ impl ImagingSnapshot {
         {
             parts.extend(style.imaging_canonical());
         }
+        // C21：生效的镜头虚化槽进成像身份（对象引用/焦点/强度/解释）；
+        // 合法停用或零强度不改变观感与身份。深度对象内容由窄编译入口另附身份。
+        if let Some(slot) = self.lens_blur.as_ref()
+            && slot.is_effective()
+        {
+            parts.extend(slot.canonical());
+        }
         parts
     }
 
@@ -792,6 +810,7 @@ impl ImagingSnapshot {
         snapshot.external_refs.clear();
         snapshot.composition = None;
         snapshot.film_style = None;
+        snapshot.lens_blur = None;
         snapshot
     }
 
@@ -1189,6 +1208,8 @@ pub struct ImageRecipe {
     composition: Option<crate::CompositionBinding>,
     /// C20：从快照胶片段派生的可执行算子（含颗粒种子）；无有效分量时 `None`。
     pub(crate) film: Option<crate::FilmOps>,
+    /// C21：随确切方案装配的镜头虚化算子（深度栅格 + 焦点/强度）；生效时才装配。
+    pub(crate) lens: Option<crate::LensOps>,
     #[cfg(test)]
     probe: Option<f32>,
 }

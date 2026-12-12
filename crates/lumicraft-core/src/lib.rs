@@ -102,8 +102,9 @@ pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
 pub use lens_blur::{
     DEFAULT_LENS_STRENGTH, DEPTH_MAX_SIDE, DEPTH_OBJECT_VERSION, DepthObjectRef,
     LENS_DOCUMENT_SCHEMA_VERSION, LENS_ENGINE_VERSION, LENS_LUMA_SCALE, LENS_OPERATOR_VERSION,
-    LENS_SEGMENT_VERSION, LENS_STRENGTH_MAX, LensBlurRef, LensBlurSlot, LensError, apply_lens_blur,
-    blur_radius, decode_depth, encode_depth, max_blur_radius, sample_depth_grid, smoothstep,
+    LENS_SEGMENT_VERSION, LENS_STRENGTH_MAX, LensBlurRef, LensBlurSlot, LensError, LensOps,
+    apply_lens_blur, blur_radius, decode_depth, encode_depth, max_blur_radius, sample_depth_grid,
+    smoothstep,
 };
 pub use local::{
     AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS,

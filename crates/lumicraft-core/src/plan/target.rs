@@ -194,6 +194,42 @@ impl RenderPlan {
         )
     }
 
+    /// C21 窄目标计划入口：装配已核对的镜头虚化深度算子；无绑定时等价 `compile_with_composition`。
+    ///
+    /// # Errors
+    /// 同 [`Self::compile_with_composition`]。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_lens_blur(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+        autos: &[crate::AutoMaskBinding],
+        composition: Option<&crate::CompositionBinding>,
+        lens: Option<&crate::LensOps>,
+    ) -> Result<Self, PlanError> {
+        ImageRecipe::compile_with_lens_blur(
+            snapshot,
+            target,
+            inputs,
+            person,
+            lut,
+            skin,
+            warp,
+            makeup,
+            autos,
+            composition,
+            lens,
+        )
+    }
+
     /// 带已核对分析结果的窄编译入口。core 只认规范蒙版，不认识供应者、服务代次或
     /// 激活号；期望键由调用方按实际消费快照导出，交来的结果必须与它逐字段相等。
     ///

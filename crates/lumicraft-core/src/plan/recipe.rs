@@ -33,6 +33,7 @@ impl ImageRecipe {
         makeup: Option<&crate::MakeupBinding>,
         auto_masks: &[crate::AutoMaskBinding],
         composition: Option<&crate::CompositionBinding>,
+        lens: Option<&crate::LensOps>,
     ) -> Result<Self, PlanError> {
         let references = &snapshot.external_refs;
         if references.len() > 1 {
@@ -248,6 +249,10 @@ impl ImageRecipe {
         if composite_binding.is_some() {
             Self::insert_composite_step(&mut steps);
         }
+        // C21：镜头虚化在完整照片格 P 上执行，位于形变/构图之后、C19 放置与合成之前。
+        if lens.is_some_and(crate::LensOps::is_effective) {
+            steps.push(PlanStep::LensBlur);
+        }
         if composition_binding.is_some() {
             // O 网格合成：构图／裁剪之后，取样／输出之前。
             steps.push(PlanStep::CompositionLayers);
@@ -321,6 +326,11 @@ impl ImageRecipe {
         if let Some(binding) = composition_binding.as_ref() {
             canonical.extend(binding.canonical());
         }
+        if let Some(ops) = lens
+            && ops.is_effective()
+        {
+            canonical.extend(ops.imaging_canonical());
+        }
         // 块键全局部分：同一批绑定，但基础规范串去掉局部笔画区。
         let mut canonical_no_local = snapshot.canonical_without_local();
         if let Some(binding) = analysis {
@@ -338,6 +348,12 @@ impl ImageRecipe {
         }
         if let Some(binding) = local_lut_binding.as_ref() {
             canonical_no_local.extend(binding.canonical());
+        }
+        // C21：虚化后缀依赖焦点/强度/深度内容，进块键的全局部分。
+        if let Some(ops) = lens
+            && ops.is_effective()
+        {
+            canonical_no_local.extend(ops.imaging_canonical());
         }
         let imaging_id = digest(&canonical);
         Ok(Self {
@@ -370,6 +386,7 @@ impl ImageRecipe {
             auto_masks: auto_bindings,
             composition: composition_binding,
             film: film_ops,
+            lens: lens.cloned(),
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -544,6 +561,12 @@ impl ImageRecipe {
         self.film.as_ref()
     }
 
+    /// C21：随确切方案装配的镜头虚化算子；未生效时为 `None`。
+    #[must_use]
+    pub const fn lens(&self) -> Option<&crate::LensOps> {
+        self.lens.as_ref()
+    }
+
     #[cfg(test)]
     pub(crate) const fn probe(&self) -> Option<f32> {
         self.probe
@@ -591,6 +614,7 @@ impl ImageRecipe {
             None,
             &[],
             None,
+            None,
         )
     }
 
@@ -618,6 +642,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
             None,
         )
     }
@@ -652,6 +677,7 @@ impl ImageRecipe {
             None,
             &[],
             None,
+            None,
         )
     }
 
@@ -678,6 +704,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
             None,
         )
     }
@@ -706,6 +733,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
             None,
         )
     }
@@ -740,6 +768,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
             None,
         )
     }
@@ -776,6 +805,7 @@ impl ImageRecipe {
             None,
             &[],
             None,
+            None,
         )
     }
 
@@ -803,6 +833,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
             None,
         )
     }
@@ -832,6 +863,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
             None,
         )
     }
@@ -874,7 +906,7 @@ impl ImageRecipe {
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
         Self::of(
-            snapshot, inputs, None, person, None, lut, skin, warp, makeup, auto_masks, None,
+            snapshot, inputs, None, person, None, lut, skin, warp, makeup, auto_masks, None, None,
         )
     }
 
@@ -914,6 +946,46 @@ impl ImageRecipe {
             makeup,
             auto_masks,
             composition,
+            None,
+        )?;
+        super::RenderPlan::for_target(recipe, snapshot, target)
+    }
+
+    /// C21 窄编译入口：在 C19 全套绑定之上装配已核对的镜头虚化深度算子。
+    /// 深度栅格、焦点与强度都必须由服务从确认方案与档库对象核对后传入，core 不自行解析。
+    ///
+    /// # Errors
+    /// 同 [`Self::compile_with_composition`]；深度绑定非法不在此另造旁路。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_lens_blur(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+        auto_masks: &[crate::AutoMaskBinding],
+        composition: Option<&crate::CompositionBinding>,
+        lens: Option<&crate::LensOps>,
+    ) -> Result<super::RenderPlan, PlanError> {
+        let recipe = Self::of(
+            snapshot,
+            inputs,
+            None,
+            person,
+            None,
+            lut,
+            skin,
+            warp,
+            makeup,
+            auto_masks,
+            composition,
+            lens,
         )?;
         super::RenderPlan::for_target(recipe, snapshot, target)
     }

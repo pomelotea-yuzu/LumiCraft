@@ -307,6 +307,8 @@ pub struct Composition {
     pub composition: Option<crate::CompositionBinding>,
     /// C20：从胶片段派生的可执行算子；无有效分量时 `None`。
     pub film: Option<crate::FilmOps>,
+    /// C21：随确切方案装配的镜头虚化算子；未生效时 `None`。
+    pub lens: Option<crate::LensOps>,
 }
 
 impl Composition {
@@ -333,6 +335,7 @@ impl Composition {
             auto_masks: config.auto_masks().to_vec(),
             composition: config.composition().cloned(),
             film: config.film().copied(),
+            lens: config.lens().cloned(),
         }
     }
 
@@ -526,6 +529,22 @@ pub fn execute_plan_with_stages(
             && plan.recipe().steps().contains(&PlanStep::CompositionLayers)
     });
     let has_film = composition.film.is_some_and(|film| !film.is_empty());
+    let has_lens = composition
+        .lens
+        .as_ref()
+        .is_some_and(crate::LensOps::is_effective);
+    // C21（D3）：有生效镜头虚化时统一走完整 O 格生产者（任意目标共用同一语义），
+    // 虚化在合成/胶片之前。分带级复用由 T06 的矩形生产者承担。
+    if has_lens {
+        return execute_lens_plan(
+            plan,
+            input,
+            &composition,
+            max_pixels,
+            stages,
+            has_composition,
+        );
+    }
     // C20（D3）：有生效胶片段时先于形变 Fit／合成整图分派，统一走完整 O 格生产者。
     if has_film {
         return execute_film_plan(
@@ -548,6 +567,110 @@ pub fn execute_plan_with_stages(
         SampleStage::of(plan.config()),
         stages,
     )
+}
+
+/// C21 · 带镜头虚化的完整 O 格生产者：照片帧 → 深度虚化（P=O 语义）→ 合成 → 胶片 → 取样。
+///
+/// 深度栅格是规范 518×392 相对逆深度；按 O 格坐标等比映射到深度格采样（首发 P=O，
+/// 照片层放置缩放的散景比例跟随 O 格，与 D3 一致）。无有效深度的接收点旁路该点。
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    reason = "与既有完整 O 格生产者共用同源参数；O→深度格的坐标换算受有界尺寸钳制"
+)]
+fn execute_lens_plan(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    composition: &Composition,
+    max_pixels: u64,
+    stages: Option<&SourceStages<'_>>,
+    has_composition: bool,
+) -> Result<WorkingImage, ExecError> {
+    let lens = composition
+        .lens
+        .as_ref()
+        .ok_or(ExecError::Composition("lens_object"))?;
+    // 1) 完整 O 格照片帧（与胶片路径同源；主体裁切在 S 阶段先乘 alpha）。
+    let cut_input;
+    let input = if has_composition {
+        let binding = composition
+            .composition
+            .as_ref()
+            .ok_or(ExecError::Composition("lens_object"))?;
+        if let Some(subject) = binding.subject.as_ref() {
+            cut_input = {
+                let mut copy = input.clone();
+                let pixels = input.width() as usize * input.height() as usize;
+                let samples = copy.as_slice_mut();
+                let width = input.width();
+                for index in 0..pixels {
+                    let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
+                    let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
+                    samples[index * 4 + 3] =
+                        subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
+                }
+                copy
+            };
+            &cut_input
+        } else {
+            input
+        }
+    } else {
+        input
+    };
+    let mut o_frame = execute_with(
+        input,
+        composition,
+        &RenderTarget::Full,
+        max_pixels,
+        SampleStage::of(plan.config()),
+        stages,
+    )?;
+    // 2) 深度场：把规范深度格采样到 O 格每点。
+    let (ow, oh) = (o_frame.width(), o_frame.height());
+    if ow == 0 || oh == 0 {
+        return Err(ExecError::Composition("lens_frame"));
+    }
+    let pixels = ow as usize * oh as usize;
+    let mut depth_field = vec![-1.0f32; pixels];
+    let mut guide_field = vec![0.0f32; pixels];
+    for y in 0..oh as usize {
+        for x in 0..ow as usize {
+            let gx = (x as f32 + 0.5) / ow as f32 * lens.source_width as f32;
+            let gy = (y as f32 + 0.5) / oh as f32 * lens.source_height as f32;
+            if let Some(d) = crate::sample_depth_grid(
+                &lens.raster,
+                lens.rect,
+                gx,
+                gy,
+                0.5, // 引导亮度门控在 P=O 首发版本用中性 Y_s，见版本 r1
+            ) {
+                depth_field[y * ow as usize + x] = d;
+            }
+            guide_field[y * ow as usize + x] = 0.5;
+        }
+    }
+    // 3) 深度虚化（颜色线性域；合成前）。焦点是深度栅格归一化坐标，直接用于 O 格比例。
+    crate::apply_lens_blur(
+        o_frame.as_slice_mut(),
+        &depth_field,
+        &guide_field,
+        ow,
+        oh,
+        lens.focus_depth,
+        lens.strength_percent,
+    );
+    // 4) O 格合成（可选）。
+    if has_composition {
+        let binding = composition
+            .composition
+            .as_ref()
+            .ok_or(ExecError::Composition("lens_object"))?;
+        crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
+            .map_err(ExecError::Composition)?;
+    }
+    // 5) 胶片 + 目标取样（统一尾部）。
+    sample_o_to_target(o_frame, &plan.target, composition.film.as_ref())
 }
 
 /// C20 · 完整 O 格生产者：在成片网格上得到照片帧（可选合成），施加胶片效果后取样。
