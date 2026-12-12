@@ -536,8 +536,9 @@ pub(crate) fn compile_plan_with_deps(
     warp: Option<&lumicraft_core::WarpBinding>,
     makeup: Option<&lumicraft_core::MakeupBinding>,
     autos: Option<&crate::auto_mask::AutoAttachment>,
+    composition: Option<&crate::compositing::CompositionBinding>,
 ) -> Result<RenderPlan, ServiceError> {
-    Ok(RenderPlan::compile_with_auto_masks(
+    Ok(RenderPlan::compile_with_composition(
         snapshot,
         target,
         inputs,
@@ -547,6 +548,7 @@ pub(crate) fn compile_plan_with_deps(
         warp,
         makeup,
         autos.map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+        composition,
     )?)
 }
 

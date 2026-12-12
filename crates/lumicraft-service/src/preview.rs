@@ -575,6 +575,7 @@ mod tests {
             color_mix: lumicraft_core::ColorMix::default(),
             external_refs: Vec::new(),
             local_lut: None,
+            composition: None,
             versions: lumicraft_core::ImageVersions {
                 engine: "0.1.0".into(),
                 source_interpretation: "1".into(),

@@ -167,6 +167,7 @@ pub fn render_reference_thumbnail(
         color_mix: outcome.document.color_mix,
         external_refs: Vec::new(),
         local_lut: None,
+        composition: None,
         versions: ImageVersions {
             engine: ENGINE_VERSION.to_string(),
             source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),

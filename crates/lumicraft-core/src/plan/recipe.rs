@@ -3,8 +3,8 @@ use super::{
     AnalysisBinding, AnalysisError, AnalysisRequestKey, Arc, BoundInput, CompositeBinding,
     ContrastAdjustment, CropRect, ExternalError, Framing, ImageRecipe, ImagingSnapshot, InputSlot,
     LightAdjustments, LocalLutBinding, LocalRegion, LutError, PersonMaskBinding, PlanError,
-    PlanStep, SUPPORTED_INTERPRETATIONS, SampleTable, SaturationAdjustment, VerifiedLut,
-    VibranceAdjustment, digest, extend_canonical, extend_composite_canonical,
+    PlanStep, RenderTarget, SUPPORTED_INTERPRETATIONS, SampleTable, SaturationAdjustment,
+    VerifiedLut, VibranceAdjustment, digest, extend_canonical, extend_composite_canonical,
     extend_makeup_canonical, extend_person_canonical, extend_skin_canonical, extend_warp_canonical,
     ordinary_white_balance_gains,
 };
@@ -32,6 +32,7 @@ impl ImageRecipe {
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
         auto_masks: &[crate::AutoMaskBinding],
+        composition: Option<&crate::CompositionBinding>,
     ) -> Result<Self, PlanError> {
         let references = &snapshot.external_refs;
         if references.len() > 1 {
@@ -189,6 +190,23 @@ impl ImageRecipe {
             }
             None => None,
         };
+        // C19：合成绑定自洽，且栈中的合成段必须与快照一致；未启用时不装配。
+        let composition_binding = match composition {
+            Some(binding) => {
+                binding
+                    .validate()
+                    .map_err(|_| PlanError::Composition(crate::CompositionError::InvalidAsset))?;
+                if binding.stack.canonical().is_empty()
+                    || binding.stack != snapshot.composition.clone().unwrap_or_default()
+                {
+                    return Err(PlanError::Composition(
+                        crate::CompositionError::InvalidAsset,
+                    ));
+                }
+                Some(binding.clone())
+            }
+            None => None,
+        };
         let mut steps = snapshot.steps();
         if skin_binding.is_some() {
             // 即使曲线中性也要有确定的锚点：C08 源阶段之后、曲线／LUT 之前。
@@ -229,6 +247,10 @@ impl ImageRecipe {
         }
         if composite_binding.is_some() {
             Self::insert_composite_step(&mut steps);
+        }
+        if composition_binding.is_some() {
+            // O 网格合成：构图／裁剪之后，取样／输出之前。
+            steps.push(PlanStep::CompositionLayers);
         }
         // 单 LUT 与复合同位：都落在曲线后、混色前；两者并存时复合在前。
         let local_lut_binding = Self::local_lut_step(snapshot, local_lut, &mut steps)?;
@@ -278,6 +300,9 @@ impl ImageRecipe {
         if let Some(binding) = local_lut_binding.as_ref() {
             canonical.extend(binding.canonical());
         }
+        if let Some(binding) = composition_binding.as_ref() {
+            canonical.extend(binding.canonical());
+        }
         // 块键全局部分：同一批绑定，但基础规范串去掉局部笔画区。
         let mut canonical_no_local = snapshot.canonical_without_local();
         if let Some(binding) = analysis {
@@ -325,6 +350,7 @@ impl ImageRecipe {
             warp: warp_binding,
             makeup: makeup_binding,
             auto_masks: auto_bindings,
+            composition: composition_binding,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -487,6 +513,12 @@ impl ImageRecipe {
         &self.auto_masks
     }
 
+    /// C19：随确切方案装配的已核对合成绑定；未启用或空栈时为 `None`。
+    #[must_use]
+    pub fn composition(&self) -> Option<&crate::CompositionBinding> {
+        self.composition.as_ref()
+    }
+
     #[cfg(test)]
     pub(crate) const fn probe(&self) -> Option<f32> {
         self.probe
@@ -533,6 +565,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
         )
     }
 
@@ -560,6 +593,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
         )
     }
 
@@ -592,6 +626,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
         )
     }
 
@@ -618,6 +653,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
         )
     }
 
@@ -645,6 +681,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
         )
     }
 
@@ -678,6 +715,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
         )
     }
 
@@ -712,6 +750,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
         )
     }
 
@@ -739,6 +778,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
         )
     }
 
@@ -767,6 +807,7 @@ impl ImageRecipe {
             None,
             None,
             &[],
+            None,
         )
     }
 
@@ -808,7 +849,47 @@ impl ImageRecipe {
     ) -> Result<Self, PlanError> {
         snapshot.validate_params()?;
         Self::of(
-            snapshot, inputs, None, person, None, lut, skin, warp, makeup, auto_masks,
+            snapshot, inputs, None, person, None, lut, skin, warp, makeup, auto_masks, None,
         )
+    }
+
+    /// C19 正式配方入口：在 C18 全套绑定之上装配已核对的合成栈与素材。
+    ///
+    /// 合成段停用／空栈时传 `None`，配方与旧链完全等价；启用时主体裁切消费者、
+    /// 逐层素材与源／显影键都由服务侧独立核对，缺任一必需依赖在此明确失败。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::compile_with_makeup`]，外加 [`PlanError::Composition`]。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_composition(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+        auto_masks: &[crate::AutoMaskBinding],
+        composition: Option<&crate::CompositionBinding>,
+    ) -> Result<super::RenderPlan, PlanError> {
+        let recipe = Self::of(
+            snapshot,
+            inputs,
+            None,
+            person,
+            None,
+            lut,
+            skin,
+            warp,
+            makeup,
+            auto_masks,
+            composition,
+        )?;
+        super::RenderPlan::for_target(recipe, snapshot, target)
     }
 }

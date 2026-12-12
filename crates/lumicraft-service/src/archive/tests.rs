@@ -608,6 +608,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
         skin: None,
         warp: None,
         makeup: None,
+        composition: None,
     };
     let key = doc.content_key();
     a.save(&bind, 1, &doc, &versions()).unwrap();

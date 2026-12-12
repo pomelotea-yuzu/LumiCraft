@@ -1341,6 +1341,7 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::WARP_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::MAKEUP_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::AUTO_MASK_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::COMPOSITION_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

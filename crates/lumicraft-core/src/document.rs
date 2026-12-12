@@ -890,6 +890,10 @@ pub struct EditDocument {
     /// 覆盖对象本体在档库，不内联在文档里。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub makeup: Option<crate::MakeupSlot>,
+    /// C19：当前方案的合成栈。可停用但保留层；素材本体在档库，定位与摘要只追溯。
+    /// `None` 或空栈表示未启用合成，原链完全不变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<crate::CompositionStack>,
 }
 
 impl Default for EditDocument {
@@ -907,6 +911,7 @@ impl Default for EditDocument {
             skin: None,
             warp: None,
             makeup: None,
+            composition: None,
         }
     }
 }
@@ -932,6 +937,10 @@ impl EditDocument {
             && self.skin.is_none()
             && self.warp.is_none()
             && self.makeup.is_none()
+            && self
+                .composition
+                .as_ref()
+                .is_none_or(crate::CompositionStack::is_empty)
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -968,11 +977,25 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含主体／天空自动区 v10，含美妆槽 v9，
-    /// 含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
+    /// 选中或清除合成栈，并同步文档 schema 标签。
+    #[must_use]
+    pub fn with_composition(mut self, stack: Option<crate::CompositionStack>) -> Self {
+        self.composition = stack;
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含合成栈 v11，含主体／天空自动区 v10，
+    /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.has_auto_region() {
+        if self
+            .composition
+            .as_ref()
+            .is_some_and(|stack| !stack.is_empty())
+        {
+            crate::COMPOSITION_DOCUMENT_SCHEMA_VERSION
+        } else if self.has_auto_region() {
             crate::AUTO_MASK_DOCUMENT_SCHEMA_VERSION
         } else if self.makeup.is_some() {
             crate::MAKEUP_DOCUMENT_SCHEMA_VERSION
@@ -1079,6 +1102,9 @@ impl EditDocument {
                 return Err(DocumentError::Warp(crate::WarpError::InvalidValue));
             }
             shell.compile().map_err(DocumentError::Warp)?;
+        }
+        if let Some(stack) = self.composition.as_ref() {
+            stack.validate().map_err(|_| DocumentError::Malformed)?;
         }
         validate_global_params(&self.global, source, &GLOBAL_PARAM_KEYS)?;
         self.framing.validate()?;
@@ -1194,6 +1220,9 @@ impl EditDocument {
         }
         if let Some(slot) = self.makeup.as_ref() {
             parts.extend(slot.canonical());
+        }
+        if let Some(stack) = self.composition.as_ref() {
+            parts.extend(stack.canonical());
         }
         parts
     }
@@ -1375,6 +1404,7 @@ impl C06Document {
             skin: None,
             warp: None,
             makeup: None,
+            composition: None,
         }
     }
 }
@@ -1451,6 +1481,7 @@ impl PreviousDocument {
             skin: None,
             warp: None,
             makeup: None,
+            composition: None,
         }
     }
 }

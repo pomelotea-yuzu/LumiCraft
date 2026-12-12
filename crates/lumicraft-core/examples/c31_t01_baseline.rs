@@ -42,6 +42,7 @@ fn snapshot(framing: Framing, crop: Option<CropRect>) -> ImagingSnapshot {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        composition: None,
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),

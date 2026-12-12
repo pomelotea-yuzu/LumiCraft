@@ -255,6 +255,15 @@ impl EditorService {
             None
         };
         let retry_auto = crate::auto_mask::resolve_auto_attachments(self, &original.0.snapshot)?;
+        // C19：终态重试只从原票约束重取经核验等价的合成素材，重编后核对原计划。
+        let retry_auto_bindings = retry_auto
+            .as_ref()
+            .map_or(&[][..], |attachment| attachment.bindings.as_slice());
+        let retry_composition = self.resolve_composition_binding(
+            &original.0.snapshot,
+            retry_auto_bindings,
+            original.0.source.effective_size,
+        )?;
         let retry_plan = crate::person::compile_plan_with_deps(
             &original.0.snapshot,
             retry_target,
@@ -265,6 +274,7 @@ impl EditorService {
             retry_warp.as_ref().map(|attachment| &attachment.binding),
             retry_makeup.as_ref().map(|attachment| &attachment.binding),
             retry_auto.as_ref(),
+            retry_composition.as_ref().map(|a| &a.binding),
         )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -327,6 +337,7 @@ impl EditorService {
             warp: retry_warp,
             makeup: retry_makeup,
             auto: retry_auto,
+            composition: retry_composition,
             warp_slot: constraint.warp_slot,
             makeup_slot: constraint.makeup_slot,
             format: constraint.format,
@@ -460,6 +471,8 @@ impl EditorService {
                 skin: ticket.skin.clone(),
                 warp: ticket.warp.clone(),
                 makeup: ticket.makeup.clone(),
+                auto: ticket.auto.clone(),
+                composition: ticket.composition.clone(),
                 source: ticket.source.clone(),
                 path: ticket.path.clone(),
                 plan_id: ticket.plan_id.clone(),

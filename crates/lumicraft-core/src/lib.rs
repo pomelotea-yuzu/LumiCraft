@@ -11,6 +11,7 @@ pub mod auto_mask;
 pub mod backend;
 pub mod color;
 pub mod composite;
+pub mod composition;
 pub mod curve;
 pub mod document;
 pub mod exec;
@@ -51,6 +52,16 @@ pub use composite::{
     AuxImage, COMPOSITE_COVERAGE_RESULT_TYPE, COMPOSITE_MAX_BYTES, CompositeBinding,
     CompositeError, LUT_MAX_SIZE, LUT_MIN_SIZE, LutCube, extend_composite_canonical,
 };
+pub use composition::{
+    BUILTIN_BADGE_ID, CENTER_DEFAULT, CENTER_MAX_PER_MILLE, CENTER_MIN_PER_MILLE,
+    COMPOSITION_DOCUMENT_SCHEMA_VERSION, COMPOSITION_ENGINE_VERSION, COMPOSITION_OPERATOR_VERSION,
+    COMPOSITION_STACK_VERSION, CompositionAsset, CompositionAssetRef, CompositionBinding,
+    CompositionError, CompositionLayer, CompositionStack, LayerContent, LayerTransform,
+    MAX_COMPOSITION_LAYERS, SCALE_DEFAULT_PERCENT, SCALE_MAX_PERCENT, SCALE_MIN_PERCENT,
+    TEMPLATE_PHOTO_CARD, apply_subject_cutout_to_working, builtin_badge_content_id,
+    builtin_badge_rgba, compose_stack_on_o_band, compose_stack_on_o_grid, expand_template,
+    sample_layer_bilinear_premul, source_over, subject_cutout_alpha,
+};
 pub use curve::{CurveLut, CurveOps};
 pub use document::{
     AUTO_MASK_DOCUMENT_SCHEMA_VERSION, BandAdjust, C06_DOCUMENT_SCHEMA_VERSION, C06Document,
@@ -81,7 +92,8 @@ pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
 pub use local::{
     AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS,
     MAX_LOCAL_POINTS, MAX_LOCAL_REGIONS, MAX_LOCAL_STROKES, MAX_STROKE_POINTS, MIN_BRUSH_RADIUS,
-    RegionGeometry, RegionId, compose_strokes, linear_weight, radial_weight, validate_regions,
+    RegionGeometry, RegionId, SubjectCutout, compose_strokes, linear_weight, radial_weight,
+    validate_regions,
 };
 pub use lut::{
     LOCAL_LUT_CANONICAL_TAG, LOCAL_LUT_CANONICAL_VERSION, LOCAL_LUT_INTERPRETATION,

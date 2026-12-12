@@ -196,6 +196,7 @@ fn composite_and_local_lut_share_one_recipe_and_missing_binding_is_rejected() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 60).unwrap()),
+        composition: None,
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),
@@ -345,6 +346,7 @@ fn one_recipe_executes_full_region_and_fit_with_independent_reference() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 80).unwrap()),
+        composition: None,
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),
@@ -506,6 +508,7 @@ fn sub_8bit_pre_quantization_differences_survive_in_working_f32() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(reference),
+        composition: None,
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),
@@ -564,6 +567,7 @@ fn finite_decode_overflow_fails_execution_without_a_frame() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 100).unwrap()),
+        composition: None,
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),
@@ -612,6 +616,7 @@ fn composite_and_lut_match_independent_samples_and_reject_wrong_bindings() {
         color_mix: Default::default(),
         external_refs: Vec::new(),
         local_lut: Some(LocalLutRef::new(DIGEST, LOCAL_LUT_INTERPRETATION, 75).unwrap()),
+        composition: None,
         versions: ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),

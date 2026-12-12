@@ -57,6 +57,7 @@ fn snapshot(params: &Value) -> ImagingSnapshot {
         color_mix: lumicraft_core::ColorMix::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        composition: None,
         versions: ImageVersions {
             engine: "0.4.0".into(),
             source_interpretation: "1".into(),

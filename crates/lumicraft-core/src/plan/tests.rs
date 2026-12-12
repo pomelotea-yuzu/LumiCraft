@@ -56,6 +56,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
         color_mix: ColorMix::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        composition: None,
         versions: v,
         revision: 7,
         synthetic_probe: None,

@@ -257,6 +257,21 @@ impl EditorService {
                     continue;
                 }
             };
+            // C19：接纳点核对并冻结合成附件；缺必需依赖的项按具体原因失败，不派工。
+            let auto_bindings = auto
+                .as_ref()
+                .map_or(&[][..], |attachment| attachment.bindings.as_slice());
+            let composition = match self.resolve_composition_binding(
+                &snapshot,
+                auto_bindings,
+                source.effective_size,
+            ) {
+                Ok(composition) => composition,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -267,6 +282,7 @@ impl EditorService {
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
                 auto.as_ref(),
+                composition.as_ref().map(|attachment| &attachment.binding),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -295,6 +311,7 @@ impl EditorService {
                 warp,
                 makeup,
                 auto,
+                composition,
                 makeup_slot: makeup_slot.clone(),
                 format: req.format,
                 size: req.size,
@@ -667,6 +684,21 @@ impl EditorService {
                     continue;
                 }
             };
+            // C19：接纳点核对并冻结合成附件；缺必需依赖的项按具体原因失败，不派工。
+            let auto_bindings = auto
+                .as_ref()
+                .map_or(&[][..], |attachment| attachment.bindings.as_slice());
+            let composition = match self.resolve_composition_binding(
+                &snapshot,
+                auto_bindings,
+                prepared.source.effective_size,
+            ) {
+                Ok(composition) => composition,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -677,6 +709,7 @@ impl EditorService {
                 warp.as_ref().map(|attachment| &attachment.binding),
                 makeup.as_ref().map(|attachment| &attachment.binding),
                 auto.as_ref(),
+                composition.as_ref().map(|attachment| &attachment.binding),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -700,6 +733,7 @@ impl EditorService {
                 warp_slot: warp.as_ref().and(prepared.document.warp.clone()),
                 warp,
                 makeup,
+                composition,
                 auto,
                 makeup_slot: prepared.document.makeup,
                 format: req.format,

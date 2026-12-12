@@ -81,6 +81,9 @@ pub enum EditPatch {
     Warp(Option<lumicraft_core::WarpSlot>),
     /// C17：一个方案的确认美妆槽整体替换；`None` 表示停用并移除。
     Makeup(Option<lumicraft_core::MakeupSlot>),
+    /// C19：一个方案的合成栈整体替换；`None` 表示移除。合法性由
+    /// `EditDocument::validate` 统一把关（层 ID、槽约束、值域与素材引用）。
+    Composition(Option<lumicraft_core::CompositionStack>),
     /// 当前手势的最新一笔目标；索引固定为起笔前笔迹数，更新草稿不累加。
     Liquify {
         index: usize,
@@ -1102,6 +1105,9 @@ fn apply_patch(
                 }
             }
             next = next.with_makeup(slot.clone());
+        }
+        EditPatch::Composition(stack) => {
+            next = next.with_composition(stack.clone());
         }
         EditPatch::Liquify { index, stroke } => {
             let mut slot = doc

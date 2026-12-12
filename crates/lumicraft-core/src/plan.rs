@@ -95,6 +95,7 @@ impl ImageVersions {
                 | crate::WARP_ENGINE_VERSION
                 | crate::MAKEUP_ENGINE_VERSION
                 | crate::AUTO_MASK_ENGINE_VERSION
+                | crate::COMPOSITION_ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -142,6 +143,9 @@ impl ImageVersions {
             crate::document::AUTO_MASK_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::AUTO_MASK_ENGINE_VERSION
             }
+            crate::COMPOSITION_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::COMPOSITION_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -153,7 +157,13 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.has_auto_region() {
+            if document
+                .composition
+                .as_ref()
+                .is_some_and(|stack| !stack.is_empty())
+            {
+                crate::COMPOSITION_ENGINE_VERSION.to_string()
+            } else if document.has_auto_region() {
                 crate::AUTO_MASK_ENGINE_VERSION.to_string()
             } else if document.makeup.is_some() {
                 crate::MAKEUP_ENGINE_VERSION.to_string()
@@ -214,6 +224,9 @@ pub struct ImagingSnapshot {
     /// 不进 [`ImagingSnapshot::canonical`] 与 [`ImagingSnapshot::canonical_develop`]：
     /// 只有已核验附件编成步骤后，才由配方在下游身份里追加算子版本、解释、规范内容与强度。
     pub local_lut: Option<LocalLutRef>,
+    /// C19：当前方案已确认的合成栈；空／停用时旁路，不进显影键。
+    /// 内容与素材绑定在窄编译入口追加身份，本体由服务按引用绑定。
+    pub composition: Option<crate::CompositionStack>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -351,6 +364,8 @@ pub enum PlanStep {
     Framing,
     /// 裁剪成片网格。出现在局部调整之后、取样／输出之前（顺序语义见设计 §3）。
     Crop,
+    /// C19：O 网格上的有序层合成（预乘 source-over）。只在带合成绑定的窄编译入口出现。
+    CompositionLayers,
     /// 测试专用：曲线之后、颜色混合之前的非中性色彩步骤。生产构建没有这个变体。
     #[cfg(test)]
     SyntheticProbe { gain: f32 },
@@ -386,6 +401,7 @@ impl PlanStep {
             Self::ExternalSample { .. } => "working.external_sample",
             Self::Framing => "compose.framing",
             Self::Crop => "compose.crop",
+            Self::CompositionLayers => "compose.layers",
             #[cfg(test)]
             Self::SyntheticProbe { .. } => "test.synthetic_probe",
         }
@@ -481,6 +497,9 @@ impl PlanStep {
             ),
             Self::Framing => ("none", FootprintKind::Reprojection, true, "block"),
             Self::Crop => ("none", FootprintKind::PerPixel, false, "atomic"),
+            Self::CompositionLayers => {
+                ("composition.layers", FootprintKind::External, true, "block")
+            }
             #[cfg(test)]
             Self::SyntheticProbe { .. } => ("none", FootprintKind::PerPixel, false, "block"),
         };
@@ -523,6 +542,8 @@ pub enum PlanError {
     Analysis(AnalysisError),
     /// C30：复合资源／分析绑定的形状、内容或请求键不匹配。
     Composite(CompositeError),
+    /// C19：合成栈／素材／主体裁切绑定非法或与快照不一致。
+    Composition(crate::CompositionError),
     /// C13：本地 LUT 引用与附件不一致、缺附件或步骤数值非法。
     Lut(LutError),
     /// C16：形变对象非法、不可逆，或绑定与实际源／显影／人物对象不符。
@@ -541,6 +562,7 @@ impl core::fmt::Display for PlanError {
             Self::InvalidVersionCombination => write!(f, "plan.invalid_version_combination"),
             Self::Analysis(error) => write!(f, "analysis.{error}"),
             Self::Composite(error) => write!(f, "composite.{error}"),
+            Self::Composition(error) => write!(f, "composition.{error}"),
             Self::Lut(error) => write!(f, "{error}"),
             Self::Warp(error) => write!(f, "warp.{error}"),
         }
@@ -612,6 +634,7 @@ impl ImagingSnapshot {
                 | crate::WARP_ENGINE_VERSION
                 | crate::MAKEUP_ENGINE_VERSION
                 | crate::AUTO_MASK_ENGINE_VERSION
+                | crate::COMPOSITION_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -693,6 +716,10 @@ impl ImagingSnapshot {
         for reference in &self.external_refs {
             parts.extend(reference.canonical());
         }
+        // C19：合成栈内容进成像身份（停用或空栈不追加）；素材内容由窄编译入口另附。
+        if let Some(stack) = self.composition.as_ref() {
+            parts.extend(stack.canonical());
+        }
         parts
     }
 
@@ -728,6 +755,7 @@ impl ImagingSnapshot {
         let mut snapshot = self.without_person_regions();
         snapshot.local_lut = None;
         snapshot.external_refs.clear();
+        snapshot.composition = None;
         snapshot
     }
 
@@ -1121,6 +1149,8 @@ pub struct ImageRecipe {
     makeup: Option<crate::MakeupBinding>,
     /// C18：已核对的主体／天空覆盖；停用或中性区不在其中。
     auto_masks: Vec<crate::AutoMaskBinding>,
+    /// C19：已核对的合成绑定；停用或空栈时为 `None`，旧路径不变。
+    composition: Option<crate::CompositionBinding>,
     #[cfg(test)]
     probe: Option<f32>,
 }

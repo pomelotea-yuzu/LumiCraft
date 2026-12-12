@@ -55,6 +55,7 @@ fn snapshot() -> ImagingSnapshot {
         color_mix: ColorMix::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        composition: None,
         versions: versions(),
         revision: 1,
     }

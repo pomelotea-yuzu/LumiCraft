@@ -39,6 +39,7 @@ fn snapshot() -> ImagingSnapshot {
         color_mix: ColorMix::default(),
         external_refs: Vec::new(),
         local_lut: None,
+        composition: None,
         versions: ImageVersions {
             engine: SKIN_ENGINE_VERSION.to_string(),
             source_interpretation: "1".to_string(),

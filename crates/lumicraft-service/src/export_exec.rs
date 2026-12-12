@@ -145,7 +145,12 @@ impl EditorService {
         let (verified, _verify_lease) = self.reopen_verified(&task.path, task.source.identity)?;
         self.faults.pause(FaultPoint::BeforeExecute);
         self.require_not_cancelled(task)?;
-        let plan = RenderPlan::compile_with_auto_masks(
+        let auto_bindings = task
+            .auto
+            .as_ref()
+            .map_or(&[][..], |attachment| attachment.bindings.as_slice());
+        // C19：接纳与执行用同一编译契约；合成附件只从原票取，不回查档库／活态定位。
+        let plan = RenderPlan::compile_with_composition(
             &task.spec.snapshot,
             RenderTarget::Full,
             &[],
@@ -154,9 +159,10 @@ impl EditorService {
             task.skin.as_ref().map(|attachment| &attachment.binding),
             task.warp.as_ref().map(|attachment| &attachment.binding),
             task.makeup.as_ref().map(|attachment| &attachment.binding),
-            task.auto
+            auto_bindings,
+            task.composition
                 .as_ref()
-                .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+                .map(|attachment| &attachment.binding),
         )?;
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -281,7 +287,13 @@ impl EditorService {
         let (verified, _verify_lease) =
             self.reopen_verified(&frozen.path, frozen.source.identity)?;
         let target = frozen.size.render_target();
-        let plan = RenderPlan::compile_with_makeup(
+        // C19-R01：冻结票必须同时移交 C18 本地消费者与 C19 裁切消费者所需附件；
+        // 接纳与执行用同一编译契约，执行端不补查档库或活态定位。
+        let auto_bindings = frozen
+            .auto
+            .as_ref()
+            .map_or(&[][..], |attachment| attachment.bindings.as_slice());
+        let plan = RenderPlan::compile_with_composition(
             &frozen.snapshot,
             target,
             &frozen.inputs,
@@ -290,6 +302,8 @@ impl EditorService {
             frozen.skin.as_ref().map(|attachment| &attachment.binding),
             frozen.warp.as_ref().map(|attachment| &attachment.binding),
             frozen.makeup.as_ref().map(|attachment| &attachment.binding),
+            auto_bindings,
+            frozen.composition.as_ref().map(|a| &a.binding),
         )?;
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -524,6 +538,14 @@ impl EditorService {
     /// 有构图角时一律按 RGBA 写出：旧的源网格轴对齐扫描不能证明 G 的区域完全不透明
     /// （细转的角落可能落在源四边形之外），零旋转才保留扫描与 RGB 快路（设计 §D4）。
     fn frame_is_opaque(plan: &RenderPlan, working: &lumicraft_core::WorkingImage) -> bool {
+        // C19-R02：合成栈（主体裁切／图层透明度／变换）可以产生透明，原片工作图
+        // 不透明不能证明成片不透明；直接走 RGBA，不用原片快路、不再全图预扫。
+        if plan
+            .steps
+            .contains(&lumicraft_core::PlanStep::CompositionLayers)
+        {
+            return false;
+        }
         // 形变可反查原裁框之外的 taps，裁框采样不能证明输出不透明。
         if plan.recipe().has_effective_warp() {
             return false;

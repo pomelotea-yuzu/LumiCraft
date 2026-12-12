@@ -791,21 +791,21 @@ struct CompiledRegion {
     shadows: f32,
 }
 
-impl CompiledRegion {
+impl CompiledGeometry {
     fn weight(&self, x: f32, y: f32) -> f32 {
-        match &self.geometry {
-            CompiledGeometry::Linear { start, end } => linear_weight(*start, *end, x, y),
-            CompiledGeometry::Radial {
+        match self {
+            Self::Linear { start, end } => linear_weight(*start, *end, x, y),
+            Self::Radial {
                 center,
                 radius_x,
                 radius_y,
                 feather,
             } => radial_weight(*center, *radius_x, *radius_y, *feather, x, y),
-            CompiledGeometry::Brush(index) => index.coverage(x, y),
-            CompiledGeometry::Person { coverage, strokes } => {
+            Self::Brush(index) => index.coverage(x, y),
+            Self::Person { coverage, strokes } => {
                 strokes.coverage_from(coverage.weight_at(x, y), x, y)
             }
-            CompiledGeometry::Auto {
+            Self::Auto {
                 coverage,
                 strokes,
                 inverted,
@@ -814,6 +814,12 @@ impl CompiledRegion {
                 if *inverted { 1.0 - edited } else { edited }
             }
         }
+    }
+}
+
+impl CompiledRegion {
+    fn weight(&self, x: f32, y: f32) -> f32 {
+        self.geometry.weight(x, y)
     }
 
     /// 本区在入口亮度 `y` 下的指数：`EV + 高光响应 + 阴影响应`（C05 同一响应函数）。
@@ -1041,6 +1047,106 @@ impl LocalOps {
         let x = px as f32 + 0.5;
         let y = py as f32 + 0.5;
         (2.0f32).powf(self.exponent_at(x, y, rgb))
+    }
+}
+
+/// C19 T04 · 照片层的主体裁切消费者。
+///
+/// 从**确切修订**的唯一 `Subject` 自动区装配：复用 C18 同一份软覆盖、反选与有序
+/// 手修笔求值器（含每笔落笔时的极性），与局部三参数的有效性筛选分开。局部曝光／
+/// 高光／阴影全中性也仍可消费主体裁切（裁切开关独立于局部三项）。坏对象、类型／
+/// 源／显影不符一律 fail closed——由构建入口拒绝，不在此退化成全幅。
+#[derive(Debug, Clone)]
+pub struct SubjectCutout {
+    geometry: CompiledGeometry,
+    /// 按 S 实际读取的覆盖与有序笔求值参数取的签名，供 C19 块键使用（D5）。
+    signature: String,
+}
+
+impl SubjectCutout {
+    /// 从一份已核对的 C18 主体绑定 + 该区反选与有序笔迹装配裁切消费者。
+    ///
+    /// # Errors
+    ///
+    /// 源尺寸与覆盖栅格不符时返回 [`AnalysisError`]。
+    pub fn new(
+        binding: &AutoMaskBinding,
+        inverted: bool,
+        strokes: &[AutoStroke],
+        extent: (u32, u32),
+    ) -> Result<Self, AnalysisError> {
+        binding.check_source_size(extent)?;
+        let geometry = CompiledGeometry::Auto {
+            coverage: binding.coverage().clone(),
+            strokes: BrushIndex::build_auto(strokes, extent),
+            inverted,
+        };
+        // 签名取实际覆盖内容、映射解释、反选与每笔规范求值参数（坐标、半径、羽化、
+        // 添减、极性、子路径与顺序）；包围盒只用于剔除，不在此表达。
+        let mut sig = format!(
+            "subject:content={}:inv={}:",
+            binding.coverage().content_id(),
+            u8::from(inverted)
+        );
+        for stroke in strokes {
+            let _ = write!(sig, "p{}:", u8::from(stroke.inverted));
+            canonical_auto_stroke(&mut sig, &stroke.stroke);
+        }
+        Ok(Self {
+            geometry,
+            signature: sig,
+        })
+    }
+
+    /// S 像素中心的主体覆盖权重（含反选与有序笔迹求值），范围 [0,1]。
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "像素索引远小于 2^24，u32→f32 精确"
+    )]
+    pub fn weight_at_pixel(&self, x: u32, y: u32) -> f32 {
+        self.geometry
+            .weight(x as f32 + 0.5, y as f32 + 0.5)
+            .clamp(0.0, 1.0)
+    }
+
+    /// S 浮点坐标上的主体覆盖权重。
+    #[must_use]
+    pub fn weight_at(&self, x: f32, y: f32) -> f32 {
+        self.geometry.weight(x, y).clamp(0.0, 1.0)
+    }
+
+    #[must_use]
+    pub fn signature(&self) -> &str {
+        &self.signature
+    }
+}
+
+impl PartialEq for SubjectCutout {
+    fn eq(&self, other: &Self) -> bool {
+        self.signature == other.signature
+    }
+}
+
+/// 有序笔迹的规范求值参数（半径、羽化、添减、子路径断点与顺序）。
+fn canonical_auto_stroke(out: &mut String, stroke: &BrushStroke) {
+    let _ = write!(
+        out,
+        "r{}:f{}:e{}:",
+        canonical_f32(stroke.radius),
+        canonical_f32(stroke.feather),
+        u8::from(stroke.erase)
+    );
+    for (idx, path) in stroke.paths.iter().enumerate() {
+        let _ = write!(out, "sub{idx}=");
+        for point in path {
+            let _ = write!(
+                out,
+                "{},{};",
+                canonical_f32(point.x),
+                canonical_f32(point.y)
+            );
+        }
     }
 }
 

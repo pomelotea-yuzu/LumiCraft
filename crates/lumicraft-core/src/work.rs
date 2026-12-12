@@ -235,6 +235,11 @@ impl WorkingImage {
         &self.data
     }
 
+    /// C19：O 网格上合成栈写入用的可变样点视图（含 stride 尾部填充）。
+    pub fn as_slice_mut(&mut self) -> &mut [f32] {
+        &mut self.data
+    }
+
     const fn index(&self, x: u32, y: u32) -> usize {
         (y as usize) * self.stride + (x as usize) * SAMPLES_PER_PIXEL
     }

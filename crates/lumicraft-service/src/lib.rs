@@ -18,6 +18,8 @@ pub mod cache;
 mod compare_flow;
 #[doc(hidden)]
 pub mod composite_test;
+/// C19 · 合成素材绑定与方案内确认（与 C06 构图回执模块分开）。
+pub mod compositing;
 pub mod composition;
 pub mod error;
 pub mod export;
@@ -461,6 +463,8 @@ pub struct EditorService {
     warp_slot: Mutex<crate::warp::WarpSlotState>,
     /// C16 隔离测试接线：合成形变供应者；产品路径只使用 Vision 适配。
     warp_provider: Mutex<Option<crate::warp_analysis::SharedWarpProvider>>,
+    /// C19 合成素材提供者；产品路径按档库与本机定位，测试注入隔离实现。
+    composition_provider: Mutex<Option<Arc<dyn compositing::CompositionAssetProvider>>>,
     /// C26 同图比较会话：只持有不可变快照与独立侧别意图。
     compare: Mutex<Option<compare_flow::CompareState>>,
     /// C32 D4：发布尝试键的进程内单调源，与时间组合成跨重启不复用键。
@@ -540,6 +544,7 @@ impl EditorService {
             makeup_provider: Mutex::new(None),
             warp_slot: Mutex::new(crate::warp::WarpSlotState::default()),
             warp_provider: Mutex::new(None),
+            composition_provider: Mutex::new(None),
             publish_seq: AtomicU64::new(1),
             #[cfg(test)]
             export_probe: Mutex::new(export_probe::ExportProbeSlot::default()),
@@ -1410,7 +1415,16 @@ impl EditorService {
             person.as_ref(),
         )?;
         let auto = auto_mask::resolve_auto_attachments(self, &snapshot)?;
-        let plan = RenderPlan::compile_with_auto_masks(
+        let auto_bindings = auto
+            .as_ref()
+            .map_or(&[][..], |attachment| attachment.bindings.as_slice());
+        // C19：接纳点一次性核对并冻结合成附件；主体消费者复用同一份 C18 附件。
+        let composition = self.resolve_composition_binding(
+            &snapshot,
+            auto_bindings,
+            session.source.effective_size,
+        )?;
+        let plan = RenderPlan::compile_with_composition(
             &snapshot,
             RenderTarget::Full,
             &[],
@@ -1419,8 +1433,8 @@ impl EditorService {
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),
             makeup.as_ref().map(|attachment| &attachment.binding),
-            auto.as_ref()
-                .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+            auto_bindings,
+            composition.as_ref().map(|attachment| &attachment.binding),
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -1436,10 +1450,15 @@ impl EditorService {
                 gate.bind_skin(task.id, skin.clone());
                 gate.bind_makeup(task.id, makeup.clone());
                 gate.bind_warp(task.id, warp.clone());
+                // C19-R01：auto 与 composition 都随原票移交，执行端不回查。
+                gate.bind_auto(task.id, auto.clone());
+                gate.bind_composition(task.id, composition.clone());
                 task.person = person;
                 task.skin = skin;
                 task.makeup = makeup;
                 task.warp = warp;
+                task.auto = auto;
+                task.composition = composition;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),
@@ -1566,10 +1585,15 @@ impl EditorService {
         auto: Option<&auto_mask::AutoAttachment>,
         lease: &mut Option<&mut LeaseSource<'_>>,
     ) -> Result<RenderedWork, ServiceError> {
-        let plan = if skin.is_some() || makeup.is_some() || auto.is_some() {
-            // C18：统一到同一正式入口（各绑定可为 None），与预览/出票接纳点的
-            // 编译入口完全同源，避免票内 plan_id 与执行重编译不一致。
-            RenderPlan::compile_with_auto_masks(
+        // C19：合成绑定只从这份快照（已冻结的方案内容）解析，主体消费者复用同一次
+        // 已核对的 C18 附件；未启用合成或空栈时解析为 None，下面全部走旧链。
+        let auto_bindings = auto.map_or(&[][..], |attachment| attachment.bindings.as_slice());
+        let composition =
+            self.resolve_composition_binding(snapshot, auto_bindings, source.effective_size)?;
+        let plan = if composition.is_some() || skin.is_some() || makeup.is_some() || auto.is_some()
+        {
+            // C18/C19：统一到含自动区的最宽正式入口；合成绑定为 None 时该入口与旧链等价。
+            RenderPlan::compile_with_composition(
                 snapshot,
                 target,
                 inputs,
@@ -1578,7 +1602,8 @@ impl EditorService {
                 skin,
                 warp,
                 makeup,
-                auto.map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+                auto_bindings,
+                composition.as_ref().map(|attachment| &attachment.binding),
             )?
         } else if let Some(binding) = analysis {
             // BR03 测试路径：带分析绑定时仍走专用入口（含测试合成步骤）。
@@ -2706,6 +2731,10 @@ pub struct FrozenExport {
     pub warp: Option<crate::warp::WarpAttachment>,
     /// C17：票内已核验的确认美妆；重取从原槽重新核验。
     pub makeup: Option<crate::archive::MakeupAttachment>,
+    /// C18：票内已核验的主体／天空覆盖；执行只认票内附件，不回查档库。
+    pub auto: Option<auto_mask::AutoAttachment>,
+    /// C19：票内已冻结的合成栈、主体裁切与素材及租约；执行不回查档库／活态定位。
+    pub composition: Option<compositing::CompositionAttachment>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

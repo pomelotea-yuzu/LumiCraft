@@ -1282,6 +1282,7 @@ mod region_invalidation_tests {
             color_mix: Default::default(),
             external_refs: Vec::new(),
             local_lut: None,
+            composition: None,
             versions: ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),
@@ -1372,6 +1373,7 @@ mod binding_in_key_tests {
             color_mix: Default::default(),
             external_refs: Vec::new(),
             local_lut: None,
+            composition: None,
             versions: crate::ImageVersions {
                 engine: crate::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),

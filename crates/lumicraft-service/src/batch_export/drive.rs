@@ -154,6 +154,7 @@ impl EditorService {
             ticket.warp.as_ref().map(|attachment| &attachment.binding),
             ticket.makeup.as_ref().map(|attachment| &attachment.binding),
             ticket.auto.as_ref(),
+            ticket.composition.as_ref().map(|a| &a.binding),
         )
         .ok()?;
         (plan.plan_id == ticket.plan_id).then(|| {

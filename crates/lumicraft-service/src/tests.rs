@@ -794,6 +794,7 @@ mod c31_tiled_tests {
             color_mix: Default::default(),
             external_refs: Vec::new(),
             local_lut: None,
+            composition: None,
             versions: lumicraft_core::ImageVersions {
                 engine: lumicraft_core::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),
@@ -1322,6 +1323,8 @@ mod c31_tiled_tests {
             skin: None,
             warp: None,
             makeup: None,
+            auto: None,
+            composition: None,
             snapshot: snapshot.clone(),
             inputs: Vec::new(),
             local_lut: None,

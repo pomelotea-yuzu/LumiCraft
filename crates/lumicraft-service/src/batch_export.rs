@@ -146,6 +146,8 @@ pub struct ExportTicket {
     pub makeup: Option<crate::archive::MakeupAttachment>,
     /// C18：接纳时冻结的主体／天空覆盖；在办持租，退役与重试只认票内绑定。
     pub auto: Option<crate::auto_mask::AutoAttachment>,
+    /// C19：接纳时冻结的合成栈、主体裁切与素材及租约；执行不回查档库。
+    pub composition: Option<crate::compositing::CompositionAttachment>,
     /// 原确认槽：仅有效形变／美妆保留，退役重取不读取活态方案。
     pub warp_slot: Option<lumicraft_core::WarpSlot>,
     pub makeup_slot: Option<lumicraft_core::MakeupSlot>,
@@ -478,6 +480,7 @@ pub(super) fn failed_ticket(
         warp: None,
         makeup: None,
         auto: None,
+        composition: None,
         warp_slot: None,
         makeup_slot: None,
         format: req.format,

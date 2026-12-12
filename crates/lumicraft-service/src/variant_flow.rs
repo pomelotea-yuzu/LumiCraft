@@ -400,6 +400,7 @@ impl EditorService {
             warp.as_ref().map(|attachment| &attachment.binding),
             None,
             auto.as_ref(),
+            None,
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(

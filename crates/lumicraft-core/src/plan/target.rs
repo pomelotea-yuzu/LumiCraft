@@ -158,6 +158,42 @@ impl RenderPlan {
         Self::from_recipe(recipe, snapshot, target)
     }
 
+    /// C19 正式目标计划入口：在 C18 全套绑定之上装配已核对的合成栈与素材。
+    ///
+    /// 未启用合成（绑定为 `None`）时与 [`Self::compile_with_auto_masks`] 完全等价。
+    ///
+    /// # Errors
+    /// 同 [`Self::compile_with_auto_masks`]，外加 [`PlanError::Composition`]。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_composition(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+        autos: &[crate::AutoMaskBinding],
+        composition: Option<&crate::CompositionBinding>,
+    ) -> Result<Self, PlanError> {
+        ImageRecipe::compile_with_composition(
+            snapshot,
+            target,
+            inputs,
+            person,
+            lut,
+            skin,
+            warp,
+            makeup,
+            autos,
+            composition,
+        )
+    }
+
     /// 带已核对分析结果的窄编译入口。core 只认规范蒙版，不认识供应者、服务代次或
     /// 激活号；期望键由调用方按实际消费快照导出，交来的结果必须与它逐字段相等。
     ///

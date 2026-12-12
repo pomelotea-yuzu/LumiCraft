@@ -22,7 +22,7 @@ use crate::mix::ColorMixOps;
 use crate::neighborhood::{self, SourceStages};
 use crate::plan::ImagingConfig;
 use crate::plan::LightAdjustments;
-use crate::plan::{ContrastAdjustment, RenderPlan, RenderTarget};
+use crate::plan::{ContrastAdjustment, PlanStep, RenderPlan, RenderTarget};
 use crate::plan::{SaturationAdjustment, VibranceAdjustment};
 use crate::repair::RepairSpot;
 use crate::work::{SAMPLES_PER_PIXEL, WorkingImage};
@@ -302,6 +302,9 @@ pub struct Composition {
     pub person: Option<PersonMaskBinding>,
     /// C18：随确切方案解析的主体／天空覆盖；停用或中性区不在其中。
     pub auto_masks: Vec<crate::AutoMaskBinding>,
+    /// C19：随确切方案解析的合成绑定；未启用时 `None`，旧链完全不变。
+    /// 持有克隆（素材样点走 `Arc`），使执行结构保持无生命周期参数。
+    pub composition: Option<crate::CompositionBinding>,
 }
 
 impl Composition {
@@ -326,6 +329,7 @@ impl Composition {
             analysis: config.analysis().cloned(),
             person: config.person().cloned(),
             auto_masks: config.auto_masks().to_vec(),
+            composition: config.composition().cloned(),
         }
     }
 
@@ -374,6 +378,8 @@ pub enum ExecError {
     Lut(LutError),
     /// C16：形变对象在编译后仍不可查询。
     Warp(crate::WarpError),
+    /// C19：合成绑定的形状／依赖在执行期不成立（稳定错误码）。
+    Composition(&'static str),
 }
 
 impl core::fmt::Display for ExecError {
@@ -400,6 +406,7 @@ impl core::fmt::Display for ExecError {
             Self::Analysis(error) => write!(f, "analysis.{error}"),
             Self::Lut(error) => write!(f, "{error}"),
             Self::Warp(error) => write!(f, "warp.{error}"),
+            Self::Composition(code) => write!(f, "composition.{code}"),
         }
     }
 }
@@ -506,14 +513,112 @@ pub fn execute_plan_with_stages(
     max_pixels: u64,
     stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
+    let composition = Composition::of(plan);
+    if let Some(binding) = composition.composition.as_ref()
+        && !binding.is_empty()
+        && binding.stack.enabled
+        && plan.recipe().steps().contains(&PlanStep::CompositionLayers)
+    {
+        return execute_composed_plan(plan, input, &composition, max_pixels, stages);
+    }
     execute_with(
         input,
-        &Composition::of(plan),
+        &composition,
         &plan.target,
         max_pixels,
         SampleStage::of(plan.config()),
         stages,
     )
+}
+
+/// C19 · 带合成栈的执行：主体裁切在 S 阶段作用于照片 alpha，O 网格上按有序层
+/// source-over，再按目标取样。为保证 Fit 与限长目标在**合成后**的预乘样点上累积，
+/// 先在 O 网格得到照片帧，合成后再套目标；分带／块路径由服务侧按同一配方派生。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "与既有 execute_with 共用同源参数"
+)]
+fn execute_composed_plan(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    composition: &Composition,
+    max_pixels: u64,
+    stages: Option<&SourceStages<'_>>,
+) -> Result<WorkingImage, ExecError> {
+    let binding = composition
+        .composition
+        .as_ref()
+        .ok_or(ExecError::Composition("composition.missing_binding"))?;
+    // 主体裁切：在 S 样点上把已确认覆盖乘到照片 alpha。颜色算子不改 alpha，
+    // 因此在源阶段先乘与"颜色计算后乘"逐像素等价；随后走与形变／构图相同的 taps
+    // 到 O，透明背景色不会被几何采样带入边缘。克隆工作图，绝不污染缓存条目。
+    let cut_input;
+    let input = if let Some(subject) = binding.subject.as_ref() {
+        cut_input = {
+            let mut copy = input.clone();
+            let pixels = input.width() as usize * input.height() as usize;
+            let samples = copy.as_slice_mut();
+            let width = input.width();
+            for index in 0..pixels {
+                let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
+                let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
+                samples[index * 4 + 3] = subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
+            }
+            copy
+        };
+        &cut_input
+    } else {
+        input
+    };
+    // 1) 先在 O 网格得到照片帧（Full 目标 = 构图裁后的整幅，不做目标缩放）。
+    let mut o_frame = execute_with(
+        input,
+        composition,
+        &RenderTarget::Full,
+        max_pixels,
+        SampleStage::of(plan.config()),
+        stages,
+    )?;
+    // 2) O 网格上按栈顺序合成。
+    let (ow, oh) = (o_frame.width(), o_frame.height());
+    crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
+        .map_err(ExecError::Composition)?;
+    // 3) 按目标从合成后的 O 网格取样。
+    match plan.target {
+        RenderTarget::Full => Ok(o_frame),
+        RenderTarget::Region(region) => {
+            let local = LocalOps::compile_with_all(
+                &[],
+                (o_frame.width(), o_frame.height()),
+                &[],
+                &[],
+                None,
+            )
+            .map_err(ExecError::Analysis)?;
+            take_window(&o_frame, region, &local, SampleStage::NONE)
+        }
+        RenderTarget::Fit { width, height } => {
+            let base = (o_frame.width(), o_frame.height());
+            let out = fit_extent(base, width, height);
+            if out == base {
+                return Ok(o_frame);
+            }
+            let local = LocalOps::compile_with_all(&[], base, &[], &[], None)
+                .map_err(ExecError::Analysis)?;
+            scale_window(
+                &o_frame,
+                PixelRegion {
+                    x: 0,
+                    y: 0,
+                    width: base.0,
+                    height: base.1,
+                },
+                out,
+                &local,
+                SampleStage::NONE,
+            )
+        }
+    }
 }
 
 /// 分带交付 Full：返回裁后网格中从 `first_row` 起的 `rows` 行（含点算子与质感）。
@@ -567,6 +672,16 @@ fn execute_full_band_with(
     rows: u32,
     stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
+    // C19：合成启用时走分带合成路径：主体裁切在 S 样点乘到照片 alpha，再对本带做
+    // 有序层 source-over；层变换按全局 O 坐标求值，块边不当图边，不物化整图。
+    let composition = Composition::of(plan);
+    if let Some(binding) = composition.composition.as_ref()
+        && !binding.is_empty()
+        && binding.stack.enabled
+        && plan.recipe().steps().contains(&PlanStep::CompositionLayers)
+    {
+        return execute_composed_band(plan, &composition, input, first_row, rows, stage, stages);
+    }
     let bounds = (input.width(), input.height());
     // 成片网格随构图角变化：转 90° 后宽高互换，细转后按 G 的尺寸
     let frame = Composition::of(plan).geometry(bounds)?.output();
@@ -599,6 +714,88 @@ fn execute_full_band_with(
         stage,
         stages,
     )
+}
+
+/// C19 · 原尺寸分带的合成执行：裁切覆盖乘到照片 alpha（克隆工作图，不污染缓存），
+/// 取本带后按全局 O 坐标做有序层合成。分带之间不物化整张合成图。
+#[allow(clippy::too_many_arguments, reason = "与既有分带执行共用同源参数")]
+fn execute_composed_band(
+    plan: &RenderPlan,
+    composition: &Composition,
+    input: &WorkingImage,
+    first_row: u32,
+    rows: u32,
+    stage: SampleStage<'_>,
+    stages: Option<&SourceStages<'_>>,
+) -> Result<WorkingImage, ExecError> {
+    let binding = composition
+        .composition
+        .as_ref()
+        .ok_or(ExecError::Composition("composition.missing_binding"))?;
+    let cut_input;
+    let input = if let Some(subject) = binding.subject.as_ref() {
+        cut_input = {
+            let mut copy = input.clone();
+            let width = input.width();
+            let pixels = width as usize * input.height() as usize;
+            let samples = copy.as_slice_mut();
+            for index in 0..pixels {
+                let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
+                let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
+                samples[index * 4 + 3] = subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
+            }
+            copy
+        };
+        &cut_input
+    } else {
+        input
+    };
+    let bounds = (input.width(), input.height());
+    let frame = composition.geometry(bounds)?.output();
+    let outside = rows == 0
+        || first_row >= frame.height
+        || first_row
+            .checked_add(rows)
+            .is_none_or(|end| end > frame.height);
+    if outside {
+        return Err(ExecError::RegionOutside {
+            region: PixelRegion {
+                x: 0,
+                y: first_row,
+                width: frame.width,
+                height: rows,
+            },
+            bounds: (frame.width, frame.height),
+        });
+    }
+    let mut band = execute_with(
+        input,
+        composition,
+        &RenderTarget::Region(PixelRegion {
+            x: 0,
+            y: first_row,
+            width: frame.width,
+            height: rows,
+        }),
+        u64::MAX,
+        stage,
+        stages,
+    )?;
+    crate::composition::compose_stack_on_o_band(
+        band.as_slice_mut(),
+        frame.width,
+        frame.height,
+        first_row,
+        binding,
+    )
+    .map_err(ExecError::Composition)?;
+    let _ = plan;
+    Ok(band)
+}
+
+#[inline]
+fn subject_cutout_mul(alpha: f32, subject: &crate::SubjectCutout, x: u32, y: u32) -> f32 {
+    (alpha * subject.weight_at_pixel(x, y)).clamp(0.0, 1.0)
 }
 
 /// 带构图配方的执行。

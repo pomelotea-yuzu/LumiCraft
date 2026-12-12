@@ -22,6 +22,8 @@ use crate::{append_line, sanitize_name};
 pub(crate) mod auto_mask;
 pub(crate) mod c32_trace;
 pub(crate) mod compare;
+/// C19 · 合成栈右栏命令。
+pub(crate) mod composition;
 pub(crate) mod edit;
 pub(crate) mod export;
 pub(crate) mod fix07_probe;
