@@ -74,7 +74,17 @@ pub fn prod_lens_confirm(
         .service
         .confirm_depth(req.focus_x, req.focus_y, req.strength_percent, req.replace)
         .map_err(|e| state.fail(e))?;
-    serde_json::to_value(confirmed).map_err(|e| e.to_string())
+    // 前端按与 prod_lens_set 相同的文档回执推进本地状态；只回 object_id/revision
+    // 会让 state.doc 被清空（角标停旧版、提示"首次编辑"）。
+    let document = state.service.document();
+    Ok(json!({
+        "revision": confirmed.revision,
+        "changed": true,
+        "document": document.as_ref().map_or(serde_json::Value::Null, document_json),
+        "renderGeneration": state.service.render_generation(),
+        "objectId": confirmed.object_id,
+        "focusDepth": confirmed.focus_depth,
+    }))
 }
 
 /// 一次性设置已确认深度的强度/开关；不重估、不重写深度对象。

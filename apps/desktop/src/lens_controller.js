@@ -141,7 +141,10 @@ export function createLensController({
       candidate = null;
       focus = null;
       if (typeof applyRevision === "function") applyRevision(result);
+      setHint("");
       await refresh();
+      // 保存角标/历史是服务侧真相，确认后必须重读（否则停在旧修订）。
+      if (typeof refreshStatus === "function") await refreshStatus();
       if (typeof requestPreview === "function") requestPreview();
     } catch (error) {
       if (typeof fail === "function") fail(error);
@@ -177,7 +180,9 @@ export function createLensController({
         },
       });
       if (typeof applyRevision === "function") applyRevision(result);
+      setHint("");
       await refresh();
+      if (typeof refreshStatus === "function") await refreshStatus();
       if (typeof requestPreview === "function") requestPreview();
     } catch (error) {
       if (typeof fail === "function") fail(error);

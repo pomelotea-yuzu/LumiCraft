@@ -33,6 +33,7 @@ function mockDom() {
 function makeController({ lensBlur = null, available = true, trialActive = false, reason = "" } = {}) {
   const doc = mockDom();
   const calls = [];
+  let statusRefreshes = 0;
   let confirmed = lensBlur;
   const controller = createLensController({
     document: doc,
@@ -57,7 +58,14 @@ function makeController({ lensBlur = null, available = true, trialActive = false
           enabled: true,
           strength_percent: req.req.strengthPercent,
         };
-        return { object_id: "depth-1", revision: 2, focus_depth: 0.6 };
+        return {
+          revision: 2,
+          changed: true,
+          document: {},
+          renderGeneration: 2,
+          objectId: "depth-1",
+          focusDepth: 0.6,
+        };
       }
       if (name === "prod_lens_set") {
         confirmed = { ...confirmed, enabled: req.req.enabled, strength_percent: req.req.strengthPercent };
@@ -70,15 +78,21 @@ function makeController({ lensBlur = null, available = true, trialActive = false
     isTrialActive: () => trialActive,
     fail: (e) => { throw e; },
     applyRevision: () => {},
-    refreshStatus: () => {},
+    refreshStatus: () => { statusRefreshes += 1; },
     refreshPanel: () => {},
     requestPreview: () => {},
   });
-  return { doc, calls, controller, state: () => ({ lensBlur: confirmed }) };
+  return {
+    doc,
+    calls,
+    controller,
+    state: () => ({ lensBlur: confirmed }),
+    statusRefreshes: () => statusRefreshes,
+  };
 }
 
 test("estimate then focus then confirm goes through Tauri with activation", async () => {
-  const { doc, calls, controller } = makeController();
+  const { doc, calls, controller, statusRefreshes } = makeController();
   await controller.refresh();
   assert.equal(doc.ids["lens-confirm"].disabled, true);
   await controller.estimate();
@@ -96,6 +110,8 @@ test("estimate then focus then confirm goes through Tauri with activation", asyn
   assert.equal(confirmCall[1].req.activation, 9);
   assert.equal(confirmCall[1].req.replace, false, "first confirm is not a replace");
   assert.equal(controller.candidate, null);
+  assert.equal(doc.ids["lens-hint"].hidden, true, "确认后点焦提示应清空");
+  assert.ok(statusRefreshes() >= 1, "确认后要重读保存角标");
 });
 
 test("replace flag set when a confirmed object exists", async () => {
