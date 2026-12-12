@@ -1011,6 +1011,37 @@ fn execute_full_band_with(
 ) -> Result<WorkingImage, ExecError> {
     // C20：生效胶片段先于 C19 合成整图分派；分带消费同一 O 生产者。
     let composition = Composition::of(plan);
+    // C21：生效镜头虚化先在完整 O 格上执行（P=O 语义），再按全局坐标裁本带。
+    // 这是分带对虚化的语义正确回退（不物化跨带 halo 复用）；域内性能由 C21 域证据管。
+    if composition
+        .lens
+        .as_ref()
+        .is_some_and(crate::LensOps::is_effective)
+    {
+        let _ = stage;
+        let has_comp = composition
+            .composition
+            .as_ref()
+            .is_some_and(|b| !b.is_empty() && b.stack.enabled);
+        let full = execute_lens_plan(plan, input, &composition, u64::MAX, stages, has_comp)?;
+        let (fw, fh) = (full.width(), full.height());
+        if first_row >= fh || first_row.checked_add(rows).is_none_or(|end| end > fh) {
+            return Err(ExecError::RegionOutside {
+                region: PixelRegion {
+                    x: 0,
+                    y: first_row,
+                    width: fw,
+                    height: rows,
+                },
+                bounds: (fw, fh),
+            });
+        }
+        let stride = fw as usize * 4;
+        let start = first_row as usize * stride;
+        let len = rows as usize * stride;
+        let band = full.as_slice()[start..start + len].to_vec();
+        return WorkingImage::from_samples(fw, rows, stride, band).map_err(|_| ExecError::Overflow);
+    }
     let has_film = composition.film.is_some_and(|film| !film.is_empty());
     if has_film {
         return execute_film_band(&composition, input, first_row, rows, stage, stages);

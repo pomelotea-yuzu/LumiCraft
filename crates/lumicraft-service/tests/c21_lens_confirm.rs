@@ -31,8 +31,10 @@ fn dir(tag: &str) -> PathBuf {
 }
 fn source(path: &Path) {
     use image::{DynamicImage, ImageFormat, RgbaImage};
-    let img = RgbaImage::from_fn(32, 24, |x, y| {
-        image::Rgba([30 + x as u8 * 6, 40 + y as u8 * 8, 60, 255])
+    // 高频竖条纹：小图 Rmax=1 时也能让 1 像素散景产生可观测码值差。
+    let img = RgbaImage::from_fn(64, 48, |x, _y| {
+        let v = if x % 2 == 0 { 230u8 } else { 25u8 };
+        image::Rgba([v, v, v, 255])
     });
     let mut bytes = Vec::new();
     DynamicImage::ImageRgba8(img)
@@ -287,4 +289,98 @@ fn confirmed_depth_resolves_to_lens_plan_step() {
     snap0.lens_blur = doc0.lens_blur.clone();
     assert!(s.resolve_lens_attachment(&snap0).unwrap().is_none());
     let _ = DEPTH_RESULT_TYPE;
+}
+
+#[test]
+fn confirmed_depth_exports_with_visible_difference_and_cold_reopen() {
+    use lumicraft_service::{ExportSpec, ExportStart, OutputFormat};
+
+    let root = dir("export");
+    let s = service(&root, true);
+    // 无虚化基线出片
+    let base_target = root.join("base.png");
+    let snap0 = s.committed().unwrap();
+    let start = s
+        .submit_export(ExportSpec {
+            snapshot: snap0,
+            format: OutputFormat::Png,
+            target: base_target.clone(),
+        })
+        .unwrap();
+    let ExportStart::Accepted(task0) = start else {
+        panic!("busy")
+    };
+    s.run_export(task0.id).unwrap();
+
+    // 估计+确认后出片
+    s.request_depth().unwrap();
+    let conf = s.confirm_depth(0.5, 0.5, 90, false).unwrap();
+    let _ = s.flush_saves(std::time::Duration::from_secs(3));
+    let target = root.join("blur.png");
+    let snap = s.committed().unwrap();
+    let start = s
+        .submit_export(ExportSpec {
+            snapshot: snap,
+            format: OutputFormat::Png,
+            target: target.clone(),
+        })
+        .unwrap();
+    let ExportStart::Accepted(task) = start else {
+        panic!("busy")
+    };
+    s.run_export(task.id).unwrap();
+
+    let base = image::open(&base_target).unwrap().to_rgba8();
+    let blurred = image::open(&target).unwrap().to_rgba8();
+    assert_eq!(base.dimensions(), blurred.dimensions());
+    // 虚化后与原图有可区分像素（合成供应者全域深度 0.3/0.8，焦点 0.5 处产生离焦）。
+    let mut changed = 0usize;
+    for (a, b) in base.pixels().zip(blurred.pixels()) {
+        if (0..3).any(|c| a[c].abs_diff(b[c]) >= 2) {
+            changed += 1;
+        }
+    }
+    assert!(
+        changed > 0,
+        "确认虚化后出片应与无虚化基线有区分像素（changed={changed}）"
+    );
+
+    // 冷开恢复：无供应者也能按档库确认段出片。
+    s.close_archive().unwrap();
+    let reopened = service(&root, false);
+    assert_eq!(
+        reopened
+            .document()
+            .unwrap()
+            .lens_blur
+            .as_ref()
+            .unwrap()
+            .object_id,
+        conf.object_id
+    );
+    let target2 = root.join("blur_reopen.png");
+    let snap2 = reopened.committed().unwrap();
+    let start = reopened
+        .submit_export(ExportSpec {
+            snapshot: snap2,
+            format: OutputFormat::Png,
+            target: target2.clone(),
+        })
+        .unwrap();
+    let ExportStart::Accepted(task2) = start else {
+        panic!("busy")
+    };
+    reopened.run_export(task2.id).unwrap();
+    let reopened_img = image::open(&target2).unwrap().to_rgba8();
+    // 冷开出片与确认出片一致（同一深度对象，不重估）。
+    let mut max_diff = 0u8;
+    for (a, b) in blurred.pixels().zip(reopened_img.pixels()) {
+        for c in 0..3 {
+            max_diff = max_diff.max(a[c].abs_diff(b[c]));
+        }
+    }
+    assert_eq!(
+        max_diff, 0,
+        "冷开应复现同一确认深度的成片（maxdiff={max_diff}）"
+    );
 }

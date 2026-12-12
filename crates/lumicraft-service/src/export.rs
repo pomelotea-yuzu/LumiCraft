@@ -195,6 +195,15 @@ impl ExportGate {
         }
     }
 
+    /// C21：由服务在计划编译后挂上冻结的确认深度附件；只按任务 ID 匹配。
+    pub fn bind_lens(&mut self, id: u64, lens: Option<crate::lens::LensAttachment>) {
+        if let Some(task) = self.in_flight.as_mut()
+            && task.id == id
+        {
+            task.lens = lens;
+        }
+    }
+
     /// C19：由服务在计划编译后挂上冻结的合成附件；只按任务 ID 匹配。
     pub fn bind_composition(
         &mut self,

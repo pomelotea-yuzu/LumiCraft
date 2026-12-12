@@ -1470,6 +1470,8 @@ impl EditorService {
                 // C19-R01：auto 与 composition 都随原票移交，执行端不回查。
                 gate.bind_auto(task.id, auto.clone());
                 gate.bind_composition(task.id, composition.clone());
+                // C21：深度附件同时挂到 gate 内的在办票与返回给调用方的副本。
+                gate.bind_lens(task.id, lens.clone());
                 task.person = person;
                 task.skin = skin;
                 task.makeup = makeup;
