@@ -82,6 +82,7 @@ import { createExportController } from "./export_controller.js";
 import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
 import { createFilmController } from "./film_controller.js";
+import { createLensController } from "./lens_controller.js";
 import { createLeaveController } from "./leave_controller.js";
 import { createTaskController } from "./task_controller.js";
 import { createOverlayRenderer } from "./overlay_renderer.js";
@@ -505,6 +506,26 @@ const filmController = createFilmController({
   applyRevision: (out) => {
     // 必须写回权威文档：否则下一次开关从 stale 的 current() 取基线，
     // 会把刚拖出的强度覆盖掉（真 GUI 已复现）。
+    state.doc = out.document;
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    syncControlsFrom(state.doc);
+    void refreshVariantIdentity();
+  },
+  refreshStatus: () => refreshStatus(),
+  refreshPanel: () => refreshPanel(),
+  requestPreview: () => requestPreview(),
+});
+
+const lensController = createLensController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  // C21：与胶片相同的试用互斥；lutPanel 在下方定义，这里延迟读取。
+  isTrialActive: () => Boolean(styleController.trialToken) || Boolean(lutPanel?.trialActive),
+  status: (text) => status(text),
+  fail: (message) => fail(message),
+  applyRevision: (out) => {
     state.doc = out.document;
     state.revision = out.revision;
     state.editGeneration = out.renderGeneration;
@@ -2272,6 +2293,16 @@ async function abortLiquify(error) {
 canvas.addEventListener("pointerdown", async (event) => {
   if (!state.sourceId || state.compare) return;
   const doc = current();
+  // C21：候选点焦态下，画布点击是选焦点（首版 O→深度栅格等比映射），不触发其他工具。
+  if (lensController.candidate && !lensController.focus) {
+    const point = pointerPoint(event);
+    const ow = Math.max(1, state.size.width);
+    const oh = Math.max(1, state.size.height);
+    if (lensController.setFocusFromCanvas(point.x / ow, point.y / oh)) {
+      refreshPanel();
+      return;
+    }
+  }
   try {
     if (state.levelling && state.tool === "crop") {
       // 拉水平：一条两点线，松手时交给 Rust 求角度，预览中只画线
@@ -3842,6 +3873,7 @@ styleController.bindPanelButtons();
 styleController.bindInvalidation();
 filmController.bind();
 filmController.syncFromContext();
+lensController.bind();
 
 // D1：开始 LUT／预设试用前先丢弃未确认的胶片草稿，回到确认快照再派发试用；
 // 迟到请求不得补交旧草稿。试用在途时胶片控件由 isTrialActive 禁用。
@@ -3849,6 +3881,8 @@ filmController.syncFromContext();
   const rawStart = styleController.startTrial.bind(styleController);
   styleController.startTrial = async (...args) => {
     await filmController.discardDraft();
+    // C21：试用开始前丢弃未确认的深度候选，不把候选带进新上下文。
+    await lensController.cancel();
     return rawStart(...args);
   };
 }

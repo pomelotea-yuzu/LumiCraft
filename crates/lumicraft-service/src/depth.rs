@@ -22,6 +22,7 @@ use lumicraft_core::{
     ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageRect, DEPTH_OBJECT_VERSION, DepthObjectRef,
     LENS_OPERATOR_VERSION, LensBlurSlot, RenderPlan, RenderTarget,
 };
+use serde::Serialize;
 
 use crate::analysis::{self, AnalysisDecision, AnalysisTicket as SlotTicket};
 use crate::budget::{BudgetKind, BudgetLease};
@@ -765,7 +766,7 @@ fn sample_focus_depth(raw: &RawDepth, focus_x: f32, focus_y: f32) -> Result<f32,
 }
 
 /// 深度估计结果的任务回执：成功时带规范深度摘要，失败时带稳定原因码。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DepthRequest {
     pub key: String,
     pub provider: String,
@@ -801,7 +802,7 @@ impl DepthRequest {
 }
 
 /// 确认落库回执：对象 ID、新修订与焦点处焦深。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DepthConfirm {
     pub object_id: String,
     pub revision: u64,

@@ -29,6 +29,8 @@ pub(crate) mod export;
 /// C20 · 胶片效果命令。
 pub(crate) mod film;
 pub(crate) mod fix07_probe;
+/// C21 · 镜头虚化命令。
+pub(crate) mod lens;
 pub(crate) mod lut;
 pub(crate) mod makeup;
 pub(crate) mod person;

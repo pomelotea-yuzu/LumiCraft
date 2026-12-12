@@ -167,6 +167,21 @@
             </div>
             <p id="film-status" class="tool-hint" hidden></p>
           </fieldset>
+          <fieldset id="lens-box" class="tool-group">
+            <legend>镜头虚化</legend>
+            <p id="lens-hint" class="tool-hint" hidden></p>
+            <div class="tool-row">
+              <button id="lens-estimate" type="button">估计深度</button>
+              <button id="lens-confirm" type="button" disabled>应用焦点</button>
+              <button id="lens-cancel" type="button" disabled>取消</button>
+            </div>
+            <div class="tool-row">
+              <label><input id="lens-on" type="checkbox" /> 启用虚化</label>
+              <input id="lens-strength" type="range" min="0" max="100" step="1" value="50" aria-label="虚化强度" />
+              <output id="lens-output">50</output>
+            </div>
+            <p id="lens-status" class="tool-hint" hidden></p>
+          </fieldset>
           <div id="preset-trial-bar" hidden>
             <span id="preset-trial-name">试用中</span>
             <button id="preset-trial-switch">换项</button>
