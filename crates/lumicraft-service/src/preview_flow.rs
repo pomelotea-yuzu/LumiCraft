@@ -163,7 +163,14 @@ impl EditorService {
         gate.bind_warp(seq, warp.as_ref());
         gate.bind_auto(seq, auto.as_ref());
         gate.bind_lens(seq, lens.as_ref());
-        Ok(decision)
+        // 返回挂完附件的票副本；只挂在 gate 内会让执行端缺绑定重编出不同计划。
+        let bound = gate
+            .bound_task(seq)
+            .ok_or(ServiceError::Fault("preview.bind"))?;
+        Ok(match decision {
+            PreviewDecision::Start(_) => PreviewDecision::Start(bound),
+            PreviewDecision::Queue(_) => PreviewDecision::Queue(bound),
+        })
     }
 
     pub fn bump_view_generation(&self) -> u64 {
@@ -383,7 +390,14 @@ impl EditorService {
         gate.bind_warp(seq, warp.as_ref());
         gate.bind_auto(seq, auto.as_ref());
         gate.bind_lens(seq, lens.as_ref());
-        Ok(decision)
+        // 返回挂完附件的票副本；只挂在 gate 内会让执行端缺绑定重编出不同计划。
+        let bound = gate
+            .bound_task(seq)
+            .ok_or(ServiceError::Fault("preview.bind"))?;
+        Ok(match decision {
+            PreviewDecision::Start(_) => PreviewDecision::Start(bound),
+            PreviewDecision::Queue(_) => PreviewDecision::Queue(bound),
+        })
     }
 
     /// 带构图回执的预览请求：**先核对同代几何，再取票**（C06 T07）。

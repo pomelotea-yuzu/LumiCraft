@@ -10,6 +10,7 @@ function element() {
     checked: false,
     value: "50",
     textContent: "",
+    hidden: true,
     addEventListener(name, fn) { listeners[name] = fn; },
     fire(name, event) { return listeners[name]?.(event ?? { target: this }); },
   };
@@ -82,6 +83,9 @@ test("estimate then focus then confirm goes through Tauri with activation", asyn
   assert.equal(doc.ids["lens-confirm"].disabled, true);
   await controller.estimate();
   assert.ok(controller.candidate);
+  assert.equal(doc.ids["lens-hint"].hidden, false, "点焦提示必须可见");
+  assert.match(doc.ids["lens-hint"].textContent, /点选焦点/);
+  assert.equal(doc.ids["lens-status"].hidden, false, "供应者状态必须可见");
   assert.equal(doc.ids["lens-confirm"].disabled, true, "no focus yet");
   controller.setFocusFromCanvas(0.4, 0.7);
   assert.equal(doc.ids["lens-confirm"].disabled, false);
@@ -115,6 +119,7 @@ test("estimate failure clears candidate and cannot focus", async () => {
   assert.equal(controller.candidate, null);
   assert.equal(controller.setFocusFromCanvas(0.5, 0.5), false);
   assert.match(doc.ids["lens-hint"].textContent, /估计失败/);
+  assert.equal(doc.ids["lens-hint"].hidden, false, "失败原因同样要可见");
 });
 
 test("set settings sends enabled and strength", async () => {

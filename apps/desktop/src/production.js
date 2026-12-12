@@ -2293,8 +2293,9 @@ async function abortLiquify(error) {
 canvas.addEventListener("pointerdown", async (event) => {
   if (!state.sourceId || state.compare) return;
   const doc = current();
-  // C21：候选点焦态下，画布点击是选焦点（首版 O→深度栅格等比映射），不触发其他工具。
-  if (lensController.candidate && !lensController.focus) {
+  // C21：候选点焦态下，画布点击是选焦点（首版 O→深度栅格等比映射），不触发其他工具；
+  // 同候选内可反复改点，应用前允许逐点检查。
+  if (lensController.candidate) {
     const point = pointerPoint(event);
     const ow = Math.max(1, state.size.width);
     const oh = Math.max(1, state.size.height);
@@ -2880,6 +2881,8 @@ async function doUndo() {
     await refreshVariantIdentity();
     state.doc = out.document;
     syncControlsFrom(state.doc);
+    // C21：撤销/重做换掉文档后，镜头面板的确认态必须跟着服务重读。
+    void lensController.refresh();
     saveStatus.invalidate("confirmation");
     void saveStatus.refresh();
     state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
@@ -2900,6 +2903,8 @@ async function doRedo() {
     await refreshVariantIdentity();
     state.doc = out.document;
     syncControlsFrom(state.doc);
+    // C21：撤销/重做换掉文档后，镜头面板的确认态必须跟着服务重读。
+    void lensController.refresh();
     saveStatus.invalidate("confirmation");
     void saveStatus.refresh();
     state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
@@ -3147,6 +3152,8 @@ async function adoptOpenInfo(info, path) {
     await refreshVariantBar();
     buildLocalParams();
     syncControlsFrom(state.doc);
+    // C21：冷开/换图接回存档后，镜头面板要按恢复的确认段重绘（否则谎报未启用）。
+    void lensController.refresh();
     setBlank(false);
     showFileName(info.fileName ?? path);
     const note = info.archive?.kind ?? "detached";

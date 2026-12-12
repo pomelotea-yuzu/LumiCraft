@@ -51,7 +51,11 @@ export function createLensController({
   }
 
   function setHint(text) {
-    if (hint) hint.textContent = text || "";
+    if (hint) {
+      hint.textContent = text || "";
+      // 有文案才显示提示条；「请点选焦点／估计失败」等状态必须让用户看得见。
+      hint.hidden = !text;
+    }
   }
 
   function paint() {
@@ -76,6 +80,7 @@ export function createLensController({
         statusEl.textContent = status?.providerAvailable
           ? "离线深度可用"
           : "深度模型不可用";
+        statusEl.hidden = false;
       }
       paint();
     } catch (error) {

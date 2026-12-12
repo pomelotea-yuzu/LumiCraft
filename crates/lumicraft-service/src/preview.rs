@@ -450,6 +450,19 @@ impl PreviewGate {
         }
     }
 
+    /// 取回指定票在挂完自动区/深度附件后的最终副本。
+    ///
+    /// `request_with_lut` 返回的是建票时的克隆；附件若只挂进 gate 内部副本，
+    /// 执行端拿到的票会缺绑定并重编出不同计划（C21 冷开预览报 stale.plan）。
+    #[must_use]
+    pub fn bound_task(&self, seq: u64) -> Option<PreviewTask> {
+        self.in_flight
+            .as_ref()
+            .filter(|task| task.seq == seq)
+            .or_else(|| self.pending.as_ref().filter(|task| task.seq == seq))
+            .cloned()
+    }
+
     /// C16：给刚入队的预览票挂上确认形变附件。只按序号匹配，不改其他冻结字段。
     pub fn bind_warp(&mut self, seq: u64, warp: Option<&crate::warp::WarpAttachment>) {
         for task in [self.in_flight.as_mut(), self.pending.as_mut()]
