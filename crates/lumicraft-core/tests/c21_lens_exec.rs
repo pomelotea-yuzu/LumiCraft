@@ -250,6 +250,7 @@ fn samples_of(img: &WorkingImage) -> Vec<f32> {
 /// T11 · 分带编码前像素与整帧逐位一致（D4：Fit2048/Original 同一生产者）。
 #[test]
 fn lens_band_matches_full_frame_bit_for_bit() {
+    const BAND: u32 = 7;
     let input = stripes();
     let snap = snapshot();
     let lens = lens_ops(0.7, 100);
@@ -271,7 +272,6 @@ fn lens_band_matches_full_frame_bit_for_bit() {
 
     // 逐行带重拼，必须等于整帧对应行。
     let mut rebuilt = vec![0.0f32; (W * H * 4) as usize];
-    const BAND: u32 = 7;
     let mut first = 0;
     while first < H {
         let rows = BAND.min(H - first);
@@ -374,7 +374,7 @@ fn lens_two_budgets_produce_identical_output() {
     )
     .unwrap();
     let big = execute_plan(&plan, &input, u64::MAX).unwrap();
-    let small = execute_plan(&plan, &input, (W * H * 4) as u64).unwrap();
+    let small = execute_plan(&plan, &input, u64::from(W * H * 4)).unwrap();
     assert_eq!(
         samples_of(&big),
         samples_of(&small),
