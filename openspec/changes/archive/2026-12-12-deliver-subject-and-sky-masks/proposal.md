@@ -1,6 +1,6 @@
 # C18 · 主体与天空蒙版
 
-**状态：技术及产品／工作流独立复核已通过，待授权实施。** 见[作者回应](review-response.md)；T01 尚未执行。
+**状态：已实施并归档（2026-12-12）。** 见[作者回应](review-response.md)、[交接](HANDOFF.md)与[实施摘要](implementation/00-summary.md)；T01 已过，真 GUI 边界按交接记录。
 
 ## 为什么做
 

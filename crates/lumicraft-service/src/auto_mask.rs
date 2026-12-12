@@ -421,19 +421,16 @@ fn failure_wire(
     key: &AnalysisRequestKey,
     error: &ServiceError,
 ) -> AutoDetectionWire {
-    if std::env::var("LUMICRAFT_C18_SKY_DEBUG").as_deref() == Ok("1") {
-        eprintln!("auto-wire: kind={kind} error={:?}", error.stable_code());
-    }
     let reason = match error {
-        ServiceError::Fault("auto.no_result") => "auto.no_result",
-        ServiceError::Fault("auto.provider_unavailable") => "auto.unavailable",
-        ServiceError::Budget(_) | ServiceError::BudgetOverLimit(_) => "auto.budget",
-        _ => "auto.failed",
+        ServiceError::Fault("auto.no_result") => "auto.no_result".to_string(),
+        ServiceError::Fault("auto.provider_unavailable") => "auto.unavailable".to_string(),
+        ServiceError::Budget(_) | ServiceError::BudgetOverLimit(_) => "auto.budget".to_string(),
+        _ => error.stable_code(),
     };
     AutoDetectionWire {
         kind,
         candidates: Vec::new(),
-        reason: reason.to_string(),
+        reason,
         provider: version.to_string(),
         key: key.identity(),
     }

@@ -4,9 +4,9 @@
 
 ## 活动提案
 
-- [C18 · 主体与天空蒙版](2026-12-12-deliver-subject-and-sky-masks/proposal.md)（独立双审通过，待授权实施）：独立离线选择、反选与修边、局部调整、方案恢复与正式冻结；13 项任务、四组判据，供应者仍须过 T01。
-
 ## 已归档与替代记录
+
+- [C18 · 主体与天空蒙版](archive/2026-12-12-deliver-subject-and-sky-masks/proposal.md)（已归档，2026-12-12）：主体／天空两套独立离线入口、反选与修边、方案恢复和正式冻结；T01–T13 完成，服务级四判据与真供应者定向测试通过，全门禁绿。候选包带随包模型，真 GUI 冒烟 9/10（主体／天空候选可见并应用；反选 GUI 与完整 A/B/冷开/PNG 主链未测，按边界记录）。增量规范并入 [analysis-results](../../specs/analysis-results/spec.md)、[local-adjustments](../../specs/local-adjustments/spec.md) 与 [export-workflow](../../specs/export-workflow/spec.md)。[交接](archive/2026-12-12-deliver-subject-and-sky-masks/HANDOFF.md)。不代签 C23／C24。
 
 - [源码模块边界整理](archive/2026-12-11-refine-source-module-boundaries/proposal.md)（已归档，2026-12-11）：26 个千行候选逐项拆/留，桌面、服务、Core/I/O 与测试工具分批收口；T01–T06 完成，SC-01～04 有证据，最终门禁全绿，Release 真 GUI 16/16、两份成片跨构建独立读回逐通道零差且哈希一致；增量规范并入 [desktop-editor-shell](../../specs/desktop-editor-shell/spec.md)。[交接](archive/2026-12-11-refine-source-module-boundaries/HANDOFF.md)。首次全门禁有一次并行 LUT 测试波动，单独与全量重跑通过，已如实记录；不代签 C23/C24。
 

@@ -21,10 +21,11 @@
 - 模型资源：`scripts/c18_sky_model.json` 锁定摘要与参数；`scripts/build_sky_model.sh` 从本机已登记原件校验双摘要并生成 `apps/desktop/src-tauri/resources/SkySegSmall.mlmodelc`，产物不入库。
 - 运行包络与许可：见 T01 结论；MIT 署名随许可清单交付，运行时只从主包读取模型，无联网。
 - 门禁：`./scripts/check.sh` 全绿（fmt、clippy `-D warnings`、workspace 测试、node 测试、洁净度）。
+- 真 GUI：候选包 AX 冒烟 9/10（`artifacts/c18-verification/gui.json`）：主体／天空入口、主体真候选可见与应用、天空真候选可见与应用均实际发生；反选按钮在同次冒烟未被触发，服务签名与核心笔迹数学已单独验过，不把该 GUI 步写成通过。
 - 真供应者命令：`LUMICRAFT_C18_SAMPLES=datasets LUMICRAFT_C18_SKY_MODEL=<编译模型> cargo test -p lumicraft-service --test c18_auto_masks -- --ignored real_providers`。
 
 ## 边界与未测
 
-- 真机 GUI 的完整 A/B、构图、冷开后 Original PNG 读回链未在本文件声称通过；已有证据是同一 Release 源码上的服务级真供应者与出票测试。若 T11 GUI 腿未跑通，按未测记录，不冒充通过。
+- 真机 GUI 的完整 A/B、构图、冷开后 Original PNG 读回链未在本文件声称通过；已有证据是同一 Release 源码上的服务级真供应者、出票测试与 9/10 冒烟。反选 GUI 按钮、完整主链按未测记录，不冒充通过。
 - 13.0 只验证启动兼容与手工局部门；自动入口承诺 14+，本机无 14.0 实机可复核。
 - 不代签 C23／C24。

@@ -94,14 +94,15 @@ export function createAutoMaskController({ invoke, applyPatches, current, status
     state.reasons[kind] = "";
     status(`${kind === "subject" ? "主体" : "天空"}识别在本机进行…`);
     try {
-      const wire = await invoke("prod_auto_detect", { kind });
+      const wire = await invoke("prod_auto_detect", { req: { kind } });
       state.candidates[kind] = wire.candidates?.[0] ?? null;
       state.reasons[kind] = wire.candidates?.length ? "" : wire.reason || "auto.failed";
       status(message());
       return state.candidates[kind];
     } catch (error) {
       state.candidates[kind] = null;
-      state.reasons[kind] = error?.message || "auto.failed";
+      state.reasons[kind] = error?.message
+        || (typeof error === "string" ? error : String(error || "auto.failed"));
       status(message());
       return null;
     } finally {
@@ -113,7 +114,9 @@ export function createAutoMaskController({ invoke, applyPatches, current, status
     if (!candidate() || state.busy) return null;
     state.busy = true;
     try {
-      const confirmed = await invoke("prod_auto_confirm", { kind: state.kind, replace });
+      const confirmed = await invoke("prod_auto_confirm", {
+        req: { kind: state.kind, replace },
+      });
       state.candidates[state.kind] = null;
       status(`已${replace ? "替换" : "应用"}选区，修订 ${confirmed.revision}。`);
       return confirmed;

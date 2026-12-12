@@ -208,7 +208,7 @@ fn provider_states_are_distinct_and_do_not_touch_existing_region() {
     for (fail, code) in [
         ("auto.no_result", "auto.no_result"),
         ("auto.provider_unavailable", "auto.unavailable"),
-        ("auto.invalid_result", "auto.failed"),
+        ("auto.invalid_result", "service.fault.auto.invalid_result"),
     ] {
         let root = dir("states");
         let service = service(&root, None);

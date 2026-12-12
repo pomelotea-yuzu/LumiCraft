@@ -72,7 +72,7 @@ test("候选只在显式应用后进入文档；失败状态可区分", async ()
   assert.deepEqual(doc.local_regions, [], "查看候选不写文档");
   assert.match(controller.message(), /未应用候选/);
   await controller.apply(false);
-  assert.deepEqual(calls[1], ["prod_auto_confirm", { kind: "subject", replace: false }]);
+  assert.deepEqual(calls[1], ["prod_auto_confirm", { req: { kind: "subject", replace: false } }]);
   assert.equal(doc.local_regions.length, 1);
   controller.cancel("subject");
   assert.equal(controller.candidate(), null);

@@ -1098,6 +1098,9 @@ async function detectAuto() {
 async function applyAuto(replace) {
   const confirmed = await autoController.apply(replace);
   if (!confirmed) return;
+  state.revision = confirmed.revision;
+  state.doc = await invoke("prod_document");
+  state.draft = null;
   state.selectedRegionId = confirmed.region_id;
   syncLocalPanel(current());
   scheduleOverlay();

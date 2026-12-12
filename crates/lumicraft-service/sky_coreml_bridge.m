@@ -45,6 +45,12 @@ static float lc_half_to_float(uint16_t h) {
 static NSURL *lc_sky_model_url(void) {
     NSBundle *bundle = [NSBundle mainBundle];
     NSURL *url = [bundle URLForResource:@"SkySegSmall" withExtension:@"mlmodelc"];
+    if (url == NULL) {
+        NSURL *nested = [[bundle resourceURL] URLByAppendingPathComponent:@"resources/SkySegSmall.mlmodelc"];
+        if (nested != NULL && [[NSFileManager defaultManager] fileExistsAtPath:[nested path]]) {
+            url = nested;
+        }
+    }
     if (url == NULL && [bundle bundleIdentifier] == NULL) {
         // 独立探针与测试宿主没有主包标识：只认显式注入的已编译资源路径。
         NSString *path = [[NSProcessInfo processInfo].environment objectForKey:@"LUMICRAFT_C18_SKY_MODEL"];
