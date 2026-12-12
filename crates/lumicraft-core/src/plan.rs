@@ -97,6 +97,7 @@ impl ImageVersions {
                 | crate::AUTO_MASK_ENGINE_VERSION
                 | crate::COMPOSITION_ENGINE_VERSION
                 | crate::FILM_ENGINE_VERSION
+                | crate::LENS_ENGINE_VERSION
         ) && self.source_interpretation == "1"
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -148,6 +149,7 @@ impl ImageVersions {
                 self.engine == crate::COMPOSITION_ENGINE_VERSION
             }
             crate::FILM_DOCUMENT_SCHEMA_VERSION => self.engine == crate::FILM_ENGINE_VERSION,
+            crate::LENS_DOCUMENT_SCHEMA_VERSION => self.engine == crate::LENS_ENGINE_VERSION,
             _ => false,
         }
     }
@@ -159,7 +161,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.film_style.is_some() {
+            if document.lens_blur.is_some() {
+                crate::LENS_ENGINE_VERSION.to_string()
+            } else if document.film_style.is_some() {
                 crate::FILM_ENGINE_VERSION.to_string()
             } else if document
                 .composition
@@ -656,6 +660,7 @@ impl ImagingSnapshot {
                 | crate::AUTO_MASK_ENGINE_VERSION
                 | crate::COMPOSITION_ENGINE_VERSION
                 | crate::FILM_ENGINE_VERSION
+                | crate::LENS_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {

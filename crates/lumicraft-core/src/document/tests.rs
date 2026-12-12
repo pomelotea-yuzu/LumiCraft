@@ -402,6 +402,7 @@ fn json_roundtrips_typed_and_rejects_unknown_shapes() {
         makeup: None,
         composition: None,
         film_style: None,
+        lens_blur: None,
     };
     let text = doc.to_json().unwrap();
     // typed JSON：值带类型标签，schema 号自描述，字段名稳定

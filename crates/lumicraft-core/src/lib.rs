@@ -20,6 +20,7 @@ pub mod external;
 pub mod film;
 pub mod geometry;
 pub mod grid;
+pub mod lens_blur;
 pub mod local;
 pub mod lut;
 pub mod makeup;
@@ -98,6 +99,12 @@ pub use geometry::{
     rotate_composition, rotate_crop_clockwise, rotate_crop_counterclockwise,
 };
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
+pub use lens_blur::{
+    DEFAULT_LENS_STRENGTH, DEPTH_MAX_SIDE, DEPTH_OBJECT_VERSION, DepthObjectRef,
+    LENS_DOCUMENT_SCHEMA_VERSION, LENS_ENGINE_VERSION, LENS_LUMA_SCALE, LENS_OPERATOR_VERSION,
+    LENS_SEGMENT_VERSION, LENS_STRENGTH_MAX, LensBlurRef, LensBlurSlot, LensError, decode_depth,
+    encode_depth,
+};
 pub use local::{
     AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS,
     MAX_LOCAL_POINTS, MAX_LOCAL_REGIONS, MAX_LOCAL_STROKES, MAX_STROKE_POINTS, MIN_BRUSH_RADIUS,

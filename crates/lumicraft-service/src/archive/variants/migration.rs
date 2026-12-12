@@ -6,7 +6,7 @@ use super::{
     PRESET_SCHEMA_SQL, Path, PathBuf, SKIN_SCHEMA_SQL, SystemTime, UNIX_EPOCH, WARP_SCHEMA_SQL,
     new_id, params,
 };
-use crate::archive::AUTO_SCHEMA_SQL;
+use crate::archive::{AUTO_SCHEMA_SQL, DEPTH_SCHEMA_SQL};
 
 /// 在持锁后、任何持久写入之前判断原库版本。`0` 表示全新空库。
 pub(crate) fn inspect_version(db_path: &Path) -> Result<(i32, bool), ArchiveError> {
@@ -70,6 +70,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_makeup_mask"))?;
     conn.execute_batch(AUTO_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_auto_mask"))?;
+    conn.execute_batch(DEPTH_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_depth_object"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }

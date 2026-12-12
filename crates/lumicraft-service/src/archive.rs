@@ -63,6 +63,10 @@ mod auto_mask;
 pub(crate) use auto_mask::AUTO_SCHEMA_SQL;
 pub use auto_mask::StoredAutoMask;
 
+mod lens_depth;
+pub(crate) use lens_depth::DEPTH_SCHEMA_SQL;
+pub use lens_depth::StoredDepthObject;
+
 mod makeup_mask;
 pub use makeup_mask::{MakeupAttachment, StoredMakeupMask};
 mod skin_mask;
@@ -504,7 +508,10 @@ impl Archive {
         if fresh {
             variants::init_schema(&conn)?;
         } else if version == ARCHIVE_USER_VERSION {
-            // 已是本版本：常规工作区配置可以在这里完成。
+            // 已是本版本：C21 的深度对象表以幂等方式补齐（旧库没有该表），
+            // 不重写方案行、不动 user_version、不改任何其他对象。
+            conn.execute_batch(DEPTH_SCHEMA_SQL)
+                .map_err(|_| ArchiveError::Init("ensure_depth_object"))?;
         } else {
             // 备份成功后才进入写事务；备份前不改日志模式。
             variants::migrate_to_current(&mut conn, data_dir, version)?;
@@ -1356,6 +1363,7 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::AUTO_MASK_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::COMPOSITION_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::FILM_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::LENS_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }
