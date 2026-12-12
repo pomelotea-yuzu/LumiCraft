@@ -231,10 +231,10 @@ pub struct DepthObjectRef {
     pub source_hex: String,
     /// 实际显影键（分析输入身份）。
     pub develop_key: String,
-    /// S 尺寸（方向校正后）。
+    /// 规范深度栅格尺寸（模型输出分辨率，如 518×392）；`rect` 在此坐标系内。
     pub source_width: u32,
     pub source_height: u32,
-    /// 有效格映射矩形（S 网格，格边坐标）。
+    /// 有效格映射矩形（深度栅格坐标，格边坐标；铺边区不在其中）。
     pub rect: crate::analysis::CoverageRect,
     /// 规范栅格字节摘要（u16 深度 + u8 引导，按 rect 有效区）。
     pub content_hex: String,
