@@ -52,7 +52,11 @@ impl BudgetKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetConfig {
     pub max_source_bytes: u64,
-    /// 默认 64 MiB：一类合成样点表，峰值只允许原字节与解码临时量重叠。
+    /// 默认 256 MiB：一类合成样点表或一份已核准的随包深度模型工作集。
+    /// C21 T01 实测：Depth Anything V2 Small（Apple Core ML F16）冷加载+推理
+    /// RSS 增量约 187 MiB（`artifacts/c21-verification/probe/T01-conclusion.md`，M5 Pro），
+    /// 原 64 MiB 装不下；用户 2026-12-12 授权提额度继续 F16，作为 C21 专属 External 配额。
+    /// 峰值仍只允许原字节与解码临时量/框架驻留重叠，消费者按实际字节租、先租后加载。
     pub max_external_bytes: u64,
     pub max_pixels: u64,
     pub max_work_bytes: u64,
@@ -66,7 +70,8 @@ impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
             max_source_bytes: 512 * 1024 * 1024,
-            max_external_bytes: 64 * 1024 * 1024,
+            // C21：见字段注释（T01 实测 187 MiB，用户授权提升）。
+            max_external_bytes: 256 * 1024 * 1024,
             max_pixels: 200_000_000,
             // 5568×3712 单张 f32 RGBA 约 315 MiB：留下工作图 + 一次执行副本的余量
             max_work_bytes: 1_100_000_000,
