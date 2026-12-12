@@ -401,6 +401,7 @@ impl EditorService {
             None,
             auto.as_ref(),
             None,
+            None,
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(

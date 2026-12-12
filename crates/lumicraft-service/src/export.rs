@@ -77,6 +77,8 @@ pub struct ExportTask {
     pub auto: Option<crate::auto_mask::AutoAttachment>,
     /// C19：入场时冻结的合成栈、主体裁切与已验证素材及租约；执行不回查档库。
     pub composition: Option<crate::compositing::CompositionAttachment>,
+    /// C21：入场时冻结的确认深度附件；执行与重试只认票内附件，不回查档库。
+    pub lens: Option<crate::lens::LensAttachment>,
 }
 
 // 任务票只在接纳时构造一次；Box 化只会给 C04 的调用点增加解引用噪声。
@@ -169,6 +171,7 @@ impl ExportGate {
             makeup: None,
             auto: None,
             composition: None,
+            lens: None,
         };
         self.in_flight = Some(task.clone());
         ExportStart::Accepted(task)

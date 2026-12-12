@@ -1327,6 +1327,7 @@ mod c31_tiled_tests {
             makeup: None,
             auto: None,
             composition: None,
+            lens: None,
             snapshot: snapshot.clone(),
             inputs: Vec::new(),
             local_lut: None,

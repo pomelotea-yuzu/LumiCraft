@@ -150,7 +150,7 @@ impl EditorService {
             .as_ref()
             .map_or(&[][..], |attachment| attachment.bindings.as_slice());
         // C19：接纳与执行用同一编译契约；合成附件只从原票取，不回查档库／活态定位。
-        let plan = RenderPlan::compile_with_composition(
+        let plan = RenderPlan::compile_with_lens_blur(
             &task.spec.snapshot,
             RenderTarget::Full,
             &[],
@@ -163,6 +163,7 @@ impl EditorService {
             task.composition
                 .as_ref()
                 .map(|attachment| &attachment.binding),
+            task.lens.as_ref().map(|attachment| &attachment.ops),
         )?;
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -293,7 +294,7 @@ impl EditorService {
             .auto
             .as_ref()
             .map_or(&[][..], |attachment| attachment.bindings.as_slice());
-        let plan = RenderPlan::compile_with_composition(
+        let plan = RenderPlan::compile_with_lens_blur(
             &frozen.snapshot,
             target,
             &frozen.inputs,
@@ -304,6 +305,7 @@ impl EditorService {
             frozen.makeup.as_ref().map(|attachment| &attachment.binding),
             auto_bindings,
             frozen.composition.as_ref().map(|a| &a.binding),
+            frozen.lens.as_ref().map(|attachment| &attachment.ops),
         )?;
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));

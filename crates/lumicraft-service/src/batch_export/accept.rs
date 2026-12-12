@@ -272,6 +272,14 @@ impl EditorService {
                     continue;
                 }
             };
+            // C21：接纳点核对并冻结确认深度附件；坏档按具体原因失败，不派工。
+            let lens = match self.resolve_lens_attachment(&snapshot) {
+                Ok(lens) => lens,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -283,6 +291,7 @@ impl EditorService {
                 makeup.as_ref().map(|attachment| &attachment.binding),
                 auto.as_ref(),
                 composition.as_ref().map(|attachment| &attachment.binding),
+                lens.as_ref().map(|attachment| &attachment.ops),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -312,6 +321,7 @@ impl EditorService {
                 makeup,
                 auto,
                 composition,
+                lens,
                 makeup_slot: makeup_slot.clone(),
                 format: req.format,
                 size: req.size,
@@ -699,6 +709,14 @@ impl EditorService {
                     continue;
                 }
             };
+            // C21：接纳点核对并冻结确认深度附件；坏档按具体原因失败，不派工。
+            let lens = match self.resolve_lens_attachment(&snapshot) {
+                Ok(lens) => lens,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -710,6 +728,7 @@ impl EditorService {
                 makeup.as_ref().map(|attachment| &attachment.binding),
                 auto.as_ref(),
                 composition.as_ref().map(|attachment| &attachment.binding),
+                lens.as_ref().map(|attachment| &attachment.ops),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -735,6 +754,7 @@ impl EditorService {
                 makeup,
                 composition,
                 auto,
+                lens,
                 makeup_slot: prepared.document.makeup,
                 format: req.format,
                 size: req.size,

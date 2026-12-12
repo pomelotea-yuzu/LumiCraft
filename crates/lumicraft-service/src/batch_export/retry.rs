@@ -264,6 +264,8 @@ impl EditorService {
             retry_auto_bindings,
             original.0.source.effective_size,
         )?;
+        // C21：终态重试从原票快照重取确认深度；缺件/不等价在此拒绝，不读活态方案。
+        let retry_lens = self.resolve_lens_attachment(&original.0.snapshot)?;
         let retry_plan = crate::person::compile_plan_with_deps(
             &original.0.snapshot,
             retry_target,
@@ -275,6 +277,7 @@ impl EditorService {
             retry_makeup.as_ref().map(|attachment| &attachment.binding),
             retry_auto.as_ref(),
             retry_composition.as_ref().map(|a| &a.binding),
+            retry_lens.as_ref().map(|a| &a.ops),
         )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -338,6 +341,7 @@ impl EditorService {
             makeup: retry_makeup,
             auto: retry_auto,
             composition: retry_composition,
+            lens: retry_lens,
             warp_slot: constraint.warp_slot,
             makeup_slot: constraint.makeup_slot,
             format: constraint.format,
@@ -473,6 +477,7 @@ impl EditorService {
                 makeup: ticket.makeup.clone(),
                 auto: ticket.auto.clone(),
                 composition: ticket.composition.clone(),
+                lens: ticket.lens.clone(),
                 source: ticket.source.clone(),
                 path: ticket.path.clone(),
                 plan_id: ticket.plan_id.clone(),

@@ -537,7 +537,23 @@ pub(crate) fn compile_plan_with_deps(
     makeup: Option<&lumicraft_core::MakeupBinding>,
     autos: Option<&crate::auto_mask::AutoAttachment>,
     composition: Option<&crate::compositing::CompositionBinding>,
+    lens: Option<&lumicraft_core::LensOps>,
 ) -> Result<RenderPlan, ServiceError> {
+    if let Some(lens) = lens {
+        return Ok(RenderPlan::compile_with_lens_blur(
+            snapshot,
+            target,
+            inputs,
+            person.map(|attachment| &attachment.binding),
+            lut,
+            skin,
+            warp,
+            makeup,
+            autos.map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+            composition,
+            Some(lens),
+        )?);
+    }
     Ok(RenderPlan::compile_with_composition(
         snapshot,
         target,

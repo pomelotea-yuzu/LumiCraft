@@ -1438,7 +1438,9 @@ impl EditorService {
             auto_bindings,
             session.source.effective_size,
         )?;
-        let plan = RenderPlan::compile_with_composition(
+        // C21：接纳点核对并冻结确认深度；坏档/缺件明确拒绝，不产出降级成片。
+        let lens = self.resolve_lens_attachment(&snapshot)?;
+        let plan = RenderPlan::compile_with_lens_blur(
             &snapshot,
             RenderTarget::Full,
             &[],
@@ -1449,6 +1451,7 @@ impl EditorService {
             makeup.as_ref().map(|attachment| &attachment.binding),
             auto_bindings,
             composition.as_ref().map(|attachment| &attachment.binding),
+            lens.as_ref().map(|attachment| &attachment.ops),
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -1473,6 +1476,7 @@ impl EditorService {
                 task.warp = warp;
                 task.auto = auto;
                 task.composition = composition;
+                task.lens = lens;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),
@@ -2801,6 +2805,8 @@ pub struct FrozenExport {
     pub auto: Option<auto_mask::AutoAttachment>,
     /// C19：票内已冻结的合成栈、主体裁切与素材及租约；执行不回查档库／活态定位。
     pub composition: Option<compositing::CompositionAttachment>,
+    /// C21：票内已冻结的确认深度附件；执行与重取只认票内附件，不回查档库。
+    pub lens: Option<lens::LensAttachment>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

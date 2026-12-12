@@ -155,6 +155,7 @@ impl EditorService {
             ticket.makeup.as_ref().map(|attachment| &attachment.binding),
             ticket.auto.as_ref(),
             ticket.composition.as_ref().map(|a| &a.binding),
+            ticket.lens.as_ref().map(|a| &a.ops),
         )
         .ok()?;
         (plan.plan_id == ticket.plan_id).then(|| {
