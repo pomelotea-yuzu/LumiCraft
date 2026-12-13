@@ -244,7 +244,7 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 **依赖**：C26、C27 与其他实际写入首版必要存档的功能；可提前定义备份边界，最终验证覆盖首版的数据种类。**交付**：手动导出一致快照并校验恢复，包含项目、同图多方案、必要的确认分析和手修蒙版；记录原片及私有素材引用，不把素材本体、普通缓存或批导队列打进备份。恢复保留当前状态以便失败回退，失联按既有规则重连。**不做**：跨 Mac 便携项目包、云备份、跨库合并。
 
-**OpenSpec**：[C29 提案](../../openspec/changes/2026-12-13-deliver-local-backup-and-restore/proposal.md)。`C29-01～03` 的完整判据见[非破坏存档增量](../../openspec/changes/2026-12-13-deliver-local-backup-and-restore/specs/nondestructive-workspace/spec.md)（L24）。
+**OpenSpec**：[C29 提案（已归档）](../../openspec/changes/archive/2026-12-13-deliver-local-backup-and-restore/proposal.md)。`C29-01～03` 的完整判据见已归档 change 内的[非破坏存档增量](../../openspec/changes/archive/2026-12-13-deliver-local-backup-and-restore/specs/nondestructive-workspace/spec.md)，并已并入[主规范 nondestructive-workspace](../../openspec/specs/nondestructive-workspace/spec.md)（L24）。T01–T13 完成，真 GUI 14/14、全门禁绿；边界见[交接](../../openspec/changes/archive/2026-12-13-deliver-local-backup-and-restore/HANDOFF.md)。
 
 ## 6. 性能、加速与正式放行：C23、C33、C24
 

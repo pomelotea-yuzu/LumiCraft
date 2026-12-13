@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C29 · 本地备份与恢复](2026-12-13-deliver-local-backup-and-restore/proposal.md)（已双审定稿，未实施）：手动一致快照、校验并显式整库恢复、失败回退与原片／素材失联接续；13 项任务，`C29-01～03`。
+（暂无）
 
 ## 已归档与替代记录
+
+- [C29 · 本地备份与恢复](archive/2026-12-13-deliver-local-backup-and-restore/proposal.md)（已归档，2026-12-13）：手动一致快照、校验并显式整库恢复、失败回退与原片／素材失联接续；增量并入 [nondestructive-workspace](../specs/nondestructive-workspace/spec.md)。T01–T13 完成，真 GUI 主串 14/14（同一 Release bin `db2330b8…`）、定向往返 3/3、进程崩溃 4/4、私有层 3/3，全门禁绿；GUI 夹具未造两方案／非中性确认值、失联时预览／出片组合腿与私有层右栏定位入口按边界未签，见[交接](archive/2026-12-13-deliver-local-backup-and-restore/HANDOFF.md)。实现提交 `32614f3`，不代签 C23/C24。
 
 - [C28 · 离线辅助选片](archive/2026-12-13-deliver-offline-culling-suggestions/proposal.md)（已归档，2026-12-13）：按需对当前组图离线只读检查，给出模糊／过曝／相似／单人闭眼四类可忽略建议，走 C32 后台分析、经意图／视图／结果版本仲裁，不写原片／编辑／项目／出片清单。增量并入 [folder-workspace](../specs/folder-workspace/spec.md)。T01–T08、T10–T12 完成，真 GUI 主串 10/10（同一 Release bin `417957e2…`）、闭眼类正式入口真证据；`C28-01` 全类质量未签通过（模糊／过曝／相似缺预标对照，用户决定不补证，`untested`），边界见[交接](archive/2026-12-13-deliver-offline-culling-suggestions/HANDOFF.md)，不代签 C23/C24。
 
