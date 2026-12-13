@@ -1,6 +1,6 @@
 # C28 · 离线辅助选片
 
-**状态：独立双审复核通过（2026-12-13）；待授权实施。** [产品审阅](review.md) · [技术审阅](review-architecture.md) · [作者回应](review-response.md)。
+**状态：已归档（2026-12-13）。** 见[交接](HANDOFF.md)：C28-02/03 通过、C28-01 全类质量未签通过（用户决定不补证）。 [产品审阅](review.md) · [技术审阅](review-architecture.md) · [作者回应](review-response.md)。
 
 ## 为什么做
 

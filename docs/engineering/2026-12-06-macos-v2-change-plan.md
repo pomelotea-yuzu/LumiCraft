@@ -234,7 +234,7 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 **依赖**：C22 的手动工作区、C32 的后台分析准入；C14 只提供源输入绑定、坐标与平台分析接缝，不提供人脸／眼部结果。**交付**：按需查看模糊、过曝、相似与单人闭眼建议及原因；C28 负责单人闭眼的离线供应者准入和 C28-01 实测，结果按实际输入绑定。手动开修、比较与交付不等分析。按 [D23](../knowledge/decisions.md#d23--v2-首版闭眼选片建议只支持单人2026-12-13) 替代原多人闭眼口径，其他三类建议范围不变。**不做**：合照闭眼判断、自动打星、删除、决定导出、必经 AI 步骤或联网处理。
 
-**验收索引（L18；接原 C22 的辅助选片主题）**：完整判据只写在 [C28 增量规范](../../openspec/changes/2026-12-13-deliver-offline-culling-suggestions/specs/folder-workspace/spec.md)。
+**验收索引（L18；接原 C22 的辅助选片主题）**：完整判据只写在 [C28 增量规范](../../openspec/changes/archive/2026-12-13-deliver-offline-culling-suggestions/specs/folder-workspace/spec.md)（已归档；判据已并入 [folder-workspace 主 spec](../../openspec/specs/folder-workspace/spec.md)，C28-01 全类质量未签通过）。
 
 - `C28-01`：离线真样片复核模糊、过曝、相似与单人闭眼建议的提示、原因及误报；不以 API 返回值代签质量。
 - `C28-02`：切图、换组、文件变化、取消、晚到结果不串照片；建议不会改星标、编辑或交付集合。

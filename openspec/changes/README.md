@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C28 · 离线辅助选片](2026-12-13-deliver-offline-culling-suggestions/proposal.md)（独立双审复核通过，2026-12-13；待授权实施，闭眼仅单人，12 项任务、3 个验收场景）。
+（当前无）
 
 ## 已归档与替代记录
+
+- [C28 · 离线辅助选片](archive/2026-12-13-deliver-offline-culling-suggestions/proposal.md)（已归档，2026-12-13）：按需对当前组图离线只读检查，给出模糊／过曝／相似／单人闭眼四类可忽略建议，走 C32 后台分析、经意图／视图／结果版本仲裁，不写原片／编辑／项目／出片清单。增量并入 [folder-workspace](../specs/folder-workspace/spec.md)。T01–T08、T10–T12 完成，真 GUI 主串 10/10（同一 Release bin `417957e2…`）、闭眼类正式入口真证据；`C28-01` 全类质量未签通过（模糊／过曝／相似缺预标对照，用户决定不补证，`untested`），边界见[交接](archive/2026-12-13-deliver-offline-culling-suggestions/HANDOFF.md)，不代签 C23/C24。
 
 - [C27 · 持久文件夹项目与原片重连](archive/2026-12-13-deliver-persistent-folder-projects/proposal.md)（已归档，2026-12-13）：显式保存具名项目、冷开恢复有序范围/星标/上次位置，目录与单张经内容核验重定位、同名替换不串档；增量并入 [folder-workspace](../specs/folder-workspace/spec.md) 与 [nondestructive-workspace](../specs/nondestructive-workspace/spec.md)。T01–T12 完成，定向 7/7、同一 Release 真 GUI 主串 10/10 + 无项目重连短探针 8/8，全门禁绿；边界见[交接](archive/2026-12-13-deliver-persistent-folder-projects/HANDOFF.md)，不代签 C23/C24。
 - [C22 · 手动选片与组图交付入口](archive/2026-12-13-deliver-manual-culling-and-group-delivery/proposal.md)（已归档，2026-12-13）：交付本次星标与网格、不同照片比较、显式导出星标及原生退出守门；增量并入 [folder-workspace](../specs/folder-workspace/spec.md) 与 [export-workflow](../specs/export-workflow/spec.md)。T01–T13 完成，修复版同一 Release 主串 15/15、原生退出 2/2，修复后全门禁通过。证据覆盖边界见[交接](archive/2026-12-13-deliver-manual-culling-and-group-delivery/HANDOFF.md)，不代签 C24。
