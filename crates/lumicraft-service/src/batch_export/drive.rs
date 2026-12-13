@@ -106,6 +106,15 @@ impl EditorService {
                 (ticket, Arc::clone(&active.current_cancel), attempt)
             };
             let (ticket, cancel, attempt) = claim;
+            // C23 D3：逐项绝对时钟——领取/尝试已定，记一项 claim；同一 Rust 单调钟，
+            // 与发布、终态按 batch/item/attempt/冻结修订配对，供首发布与项间间隔复算。
+            self.observe_log().emit(
+                "export.claim",
+                id,
+                &ticket.photo_id,
+                attempt,
+                ticket.snapshot.revision,
+            );
             // C22 D4/R05：领取后、开工前的定点；此时 stop 必须已被本尝试绑定，
             // 执行前再核一次停止，已领取项也不得越过发布门。
             #[cfg(test)]
@@ -121,6 +130,20 @@ impl EditorService {
                 continue;
             }
             let result = self.execute_ticket(&ticket, &cancel);
+            // C23 D3：实际发布/失败时刻（同一 Rust 单调钟），绑定批次/项/尝试/冻结修订；
+            // `export_batch.done` 是整批终态，不能替代逐项实际发布。
+            let observe_event = if result.is_ok() {
+                "export.published"
+            } else {
+                "export.failed"
+            };
+            self.observe_log().emit(
+                observe_event,
+                id,
+                &ticket.photo_id,
+                attempt,
+                ticket.snapshot.revision,
+            );
             let (state, release) = match result {
                 Ok(report) => (
                     BatchItemState::Published {

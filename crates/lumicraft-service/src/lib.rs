@@ -16,6 +16,8 @@ pub mod block_cache;
 #[cfg(test)]
 mod br03_tests;
 pub mod budget;
+/// C23 D3 · 只观测的逐项绝对时钟事件日志（默认关闭）。
+pub mod c23_observe;
 pub mod cache;
 mod compare_flow;
 #[doc(hidden)]
@@ -399,6 +401,8 @@ pub struct EditorService {
     budget: Arc<ResourceBudget>,
     /// C32 D5 · 结构化账本事件日志：预算预留/拆借/归还与任务生命周期共用一份。
     ledger: Arc<LedgerLog>,
+    /// C23 D3 · 只观测逐项绝对时钟事件（默认关闭）；与账本共进程、同单调原点族。
+    observe: Arc<c23_observe::ObserveLog>,
     /// C32 · 三类正式工作统一准入：与 `budget` 共用同一账本，交互/交付/分析各有
     /// 独立有界工作位；重工作开始前在此取得凭证，排队不占工作位。
     scheduler: Arc<Scheduler>,
@@ -525,16 +529,50 @@ impl EditorService {
 
     #[must_use]
     pub fn with_config(config: BudgetConfig, faults: FaultInjector) -> Self {
+        Self::with_config_and_observe(config, faults, None)
+    }
+
+    /// C23 D3：带显式逐项观测开关的构造（默认配置、无故障注入）。
+    /// 集成测试用它避免进程级 `set_var` 的并行竞争；产品路径走 [`Self::new`]。
+    #[must_use]
+    pub fn with_observe(observe_enabled: bool) -> Self {
+        Self::with_config_and_observe(
+            BudgetConfig::default(),
+            FaultInjector::none(),
+            Some(observe_enabled),
+        )
+    }
+
+    /// 带显式逐项观测开关与配置／故障注入的构造。`None` 走环境变量门控。
+    #[must_use]
+    pub fn with_config_and_observe(
+        config: BudgetConfig,
+        faults: FaultInjector,
+        observe_enabled: Option<bool>,
+    ) -> Self {
         let config = faults.budget_override.unwrap_or(config);
         let ledger = Arc::new(LedgerLog::new());
+        let observe_enabled = observe_enabled
+            .unwrap_or_else(|| std::env::var("LUMICRAFT_C23_TRACE").as_deref() == Ok("1"));
+        let observe = Arc::new(c23_observe::ObserveLog::new(observe_enabled));
         let budget = Arc::new(ResourceBudget::new(config).with_ledger(Arc::clone(&ledger)));
-        let cache_bytes = config.max_work_bytes;
-        let block_cache_bytes = cache_bytes / 8;
+        // C23 T05/Q-009：真实额度下显影工作图缓存驻留上限收至 1/3（≈366 MB，
+        // 容纳一张 RAW 330 MB），给"在途工作图 + 执行块"留 Work 余量，避免
+        // execute.block 被纯驻留条目挤到 99.9% 而 squeeze。小额度（诊断/单测，
+        // < 512 MB）保持全额，避免连一张工作图都放不下而改变其测试前提。
+        // 只动驻留上限，不改 develop_key/显影参数/精度/输出。
+        let cache_bytes = if config.max_work_bytes >= 512 * 1024 * 1024 {
+            config.max_work_bytes / 3
+        } else {
+            config.max_work_bytes
+        };
+        let block_cache_bytes = config.max_work_bytes / 8;
         Self {
             cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
             block_cache: Mutex::new(block_cache::BlockCache::new(&budget, block_cache_bytes)),
             scheduler: Arc::new(Scheduler::new(Arc::clone(&budget))),
             ledger,
+            observe,
             budget,
             faults,
             state: Mutex::new(ServiceState::default()),
@@ -656,6 +694,12 @@ impl EditorService {
     #[must_use]
     pub const fn ledger(&self) -> &Arc<LedgerLog> {
         &self.ledger
+    }
+
+    /// C23 D3：逐项绝对时钟事件日志的只读引用（默认关闭）。
+    #[must_use]
+    pub const fn observe_log(&self) -> &Arc<c23_observe::ObserveLog> {
+        &self.observe
     }
 
     /// FIX03 隔离测试：安装相位握手探针。产品构建没有这个方法。
@@ -948,6 +992,21 @@ impl EditorService {
     #[must_use]
     pub fn trace_events(&self) -> Vec<TraceEvent> {
         self.trace.events()
+    }
+
+    /// C23 D4 · Q-009：一次 Work 申请被拒后记下申请点（站点、请求／在用／上限、稳定码）。
+    /// 只在失败路径调用，成功时零开销；详情是受控值，无路径／像素。
+    fn emit_work_reject(&self, site: &'static str, bytes: u64, error: &ServiceError) {
+        let snap = self.budget.snapshot();
+        let detail = work_reject_detail(
+            site,
+            bytes,
+            snap.work,
+            self.budget.limit(BudgetKind::Work),
+            &error.stable_code(),
+        );
+        self.trace
+            .emit("work.reject", TraceContext::source("budget"), 0, &detail);
     }
 
     #[must_use]
@@ -1889,7 +1948,13 @@ impl EditorService {
                 ServiceError::Budget("work")
             }
         })?;
-        let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
+        let lease = match self.budget.try_acquire(BudgetKind::Work, bytes) {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.emit_work_reject("execute.fit", bytes, &error);
+                return Err(error);
+            }
+        };
         let stages = SourceStages::of(plan, input).map(|stages| match cancel {
             Some(cancel) => stages.with_cancel(cancel),
             None => stages,
@@ -1985,9 +2050,13 @@ impl EditorService {
                 );
             }
         };
-        let lease = self
-            .budget
-            .try_acquire(BudgetKind::Work, output_and_stages)?;
+        let lease = match self.budget.try_acquire(BudgetKind::Work, output_and_stages) {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.emit_work_reject("execute.tiles", output_and_stages, &error);
+                return Err(error);
+            }
+        };
         self.trace.emit(
             "warp.tiles",
             TraceContext::source(plan.snapshot.source.as_hex()),
@@ -2148,9 +2217,21 @@ impl EditorService {
                     let mut reservation = match self.budget.reserve(&spec) {
                         Err(ServiceError::Budget(_)) => {
                             lock(&self.block_cache)?.clear();
-                            self.budget.reserve(&spec)?
+                            match self.budget.reserve(&spec) {
+                                Ok(reservation) => reservation,
+                                Err(error) => {
+                                    let requested = spec.first().map_or(0, |(_, b)| *b);
+                                    self.emit_work_reject("execute.warp_tile", requested, &error);
+                                    return Err(error);
+                                }
+                            }
                         }
-                        other => other?,
+                        Err(error) => {
+                            let requested = spec.first().map_or(0, |(_, b)| *b);
+                            self.emit_work_reject("execute.warp_tile", requested, &error);
+                            return Err(error);
+                        }
+                        Ok(reservation) => reservation,
                     };
                     self.trace.emit("warp.tile_read", TraceContext::source(plan.snapshot.source.as_hex()), 0,
                         &format!("O={},{},{}x{} prefix={},{},{}x{} source_window_bytes={read_bytes} analytic=1 grid_bytes=0",
@@ -2162,7 +2243,13 @@ impl EditorService {
                     )
                 } else {
                     (
-                        self.budget.try_acquire(BudgetKind::Work, block_bytes)?,
+                        match self.budget.try_acquire(BudgetKind::Work, block_bytes) {
+                            Ok(lease) => lease,
+                            Err(error) => {
+                                self.emit_work_reject("execute.block", block_bytes, &error);
+                                return Err(error);
+                            }
+                        },
                         None,
                     )
                 };
@@ -2259,10 +2346,22 @@ impl EditorService {
         // C32：正式入口的预留已覆盖 samples + work 的峰值，这里从同一预留拆借；
         // 既有路径（lease=None）仍直接从账本申请，行为不变。
         let decode_samples = match samples {
-            Some(bytes) => Some(acquire_work(&self.budget, lease.as_deref_mut(), bytes)?),
+            Some(bytes) => match acquire_work(&self.budget, lease.as_deref_mut(), bytes) {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    self.emit_work_reject("develop.samples", bytes, &error);
+                    return Err(error);
+                }
+            },
             None => None,
         };
-        let work_lease = acquire_work(&self.budget, lease.as_deref_mut(), needed)?;
+        let work_lease = match acquire_work(&self.budget, lease.as_deref_mut(), needed) {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.emit_work_reject("develop.work_image", needed, &error);
+                return Err(error);
+            }
+        };
         // 上游 EV 与 RAW 两轴都从计划一次性取出：缓存键与显影参数同源。
         let upstream = plan.develop_inputs();
         let exposure = exposure_plan(source, upstream.exposure_ev)?;
@@ -3269,6 +3368,12 @@ fn acquire_work(
         Some(source) => source.acquire(BudgetKind::Work, bytes),
         None => budget.try_acquire(BudgetKind::Work, bytes),
     }
+}
+
+/// C23 D4 · Q-009 申请点取证：把一次 Work 拒绝记成**受控** trace 详情。
+/// 只写稳定站点名与计数／字节，不含路径、文件名、像素或 EXIF。
+fn work_reject_detail(site: &'static str, bytes: u64, used: u64, limit: u64, code: &str) -> String {
+    format!("site={site} req={bytes} used={used} limit={limit} code={code}")
 }
 
 /// 两个路径是否指向同一个文件。先比规范路径（挡符号链接别名），

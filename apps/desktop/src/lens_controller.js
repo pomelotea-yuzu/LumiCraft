@@ -24,6 +24,7 @@ export function createLensController({
   refreshStatus,
   refreshPanel,
   requestPreview,
+  fix02,
 }) {
   const estimateBtn = doc.getElementById("lens-estimate");
   const confirmBtn = doc.getElementById("lens-confirm");
@@ -206,6 +207,9 @@ export function createLensController({
     }
     if (slider) {
       slider.addEventListener("change", () => {
+        // C23 D3：强度滑杆只在松手时提交；这里记末有效输入的绝对时刻与目标值，
+        // 供「末输入→同确认修订 putImageData」复算；只写受控标签与数值。
+        fix02?.("target", { label: "虚化强度", value: clampPercent(slider.value, 50) });
         setSettings(Boolean(toggle?.checked), Number(slider.value));
       });
     }

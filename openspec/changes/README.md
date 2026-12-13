@@ -4,7 +4,9 @@
 
 ## 活动提案
 
-- [C23 · 真实负载性能基线与剩余瓶颈](2026-12-13-validate-real-workload-performance/proposal.md)（双审修订通过，待实施授权）：先采现有 Release 基线并为 C33 锁门槛，再用默认 Metal 的正式候选收口真实混合负载和适用 B11 性能证据。尚未开始实施或实测。
+- [C33 · 镜头虚化 Metal 加速](2026-12-13-accelerate-lens-blur-with-metal/proposal.md)（双审修订通过，T01／T02 前置准备完成，正式实现仍受闸门阻断）：先接原尺寸出片，再复用同核接准确预览；沿用 C23 已确认工程配置，须取得 C23-01／T04 的工程口径后才进入正式优化。两边共采默认路径成功证据，C33 单独验取消和 GPU 失败。已冻结叶算子整图 CPU 参照（非对称跨块夹具，定向 3/3，见[实施索引](2026-12-13-accelerate-lens-blur-with-metal/implementation/README.md)）；T03+ 卡在 C23 T04 门槛未锁与 R03 共享放置／R05 语义合同两处裁决，未写 Metal、未实测、不代签 C23／C24。
+
+- [C23 · 真实负载性能基线与剩余瓶颈](2026-12-13-validate-real-workload-performance/proposal.md)（设备口径修订，待确认工程基准）：先确认可用设备和本轮覆盖范围，再采 Release 工程基线并为 C33 锁门槛。默认 Metal 的同包复测及适用 B11 证据照旧；不把首版支持下限作为工程基线前置。
 
 ## 已归档与替代记录
 

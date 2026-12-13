@@ -373,3 +373,96 @@ mod tests {
         assert_eq!(budget.snapshot().work, 0, "末持有者退出后归还一次");
     }
 }
+
+#[cfg(test)]
+mod c23_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::budget::BudgetConfig;
+
+    fn big(v: f32, w: u32, h: u32) -> WorkingImage {
+        let mut img = WorkingImage::zeros(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                img.set_pixel(x, y, [v, v, v, 1.0]);
+            }
+        }
+        img
+    }
+
+    /// C23 Q-009 确定性复现：显影工作图被"在途预览"持有（Arc 不 drop），
+    /// 缓存驻留又占一份，Work 被工作图占满时执行块的小租约被 squeeze。
+    /// 这是 bug 证据，修复前的期望是 end 为 Err；修复后若方案成立则反转为 Ok。
+    #[test]
+    fn c23_q009_inflight_held_work_squeezes_execute_block() {
+        let per = 64u64; // 每张工作图 64B（量级缩放）
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig {
+            max_work_bytes: per * 4, // 容纳 4 张
+            ..BudgetConfig::default()
+        }));
+        let mut cache = WorkCache::new(&budget, per * 4); // 缓存上限=全额（现状）
+        // 模拟拖动：3 个 EV 值的工作图被在途预览持有（Arc 保活，不 drop）。
+        // make_room 驱逐这些条目时租约随 Arc 走，不归还 → Work 无法回收。
+        let mut inflight = Vec::new();
+        for i in 0..4 {
+            inflight.push(cache.insert(&format!("ev{i}"), big(0.1, 2, 2)).unwrap());
+        }
+        assert_eq!(budget.snapshot().work, per * 4, "4 张在途工作图占满 Work");
+        // 第 4 张（新 EV 的 develop miss）：缓存驱逐无法释放被持有的 3 张，
+        // 预算满 → develop 申请失败（证伪轮里申请点漂移到 develop.work_image）。
+        let develop_miss = cache.insert("ev3", big(0.2, 2, 2));
+        assert!(
+            develop_miss.is_err(),
+            "修复前：在途持有占满 Work，新显影工作图申请被拒绝（Q-009 现象）"
+        );
+        assert_eq!(budget.snapshot().work, per * 4, "拒绝后占用不变化");
+        // 执行块的小租约同样被 squeeze。
+        assert!(budget.try_acquire(BudgetKind::Work, 8).is_err());
+        // 缓存仍登记 3 份驻留属设计（非 Q-009 判据）。此处只验证现象本身：
+        // develop miss 与执行块在途持有占满时被 squeeze，而非缓存空却被拒。
+        drop(inflight);
+    }
+}
+
+#[cfg(test)]
+mod c23_fix_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::budget::BudgetConfig;
+
+    fn img(v: f32) -> WorkingImage {
+        let mut im = WorkingImage::zeros(2, 2).unwrap();
+        for y in 0..2 {
+            for x in 0..2 {
+                im.set_pixel(x, y, [v, v, v, 1.0]);
+            }
+        }
+        im
+    }
+
+    /// C23 方向 A：缓存驻留上限小于 Work 全额时，新显影申请前 reserve 会
+    /// 驱逐纯驻留条目（无在途持有者）并立即归还租约，执行块拿到额度。
+    #[test]
+    fn c23_bounded_cache_reserve_frees_resident_for_execute() {
+        let per = 64u64;
+        let budget = Arc::new(ResourceBudget::new(BudgetConfig {
+            max_work_bytes: per * 4, // 4 张的 Work 额度
+            ..BudgetConfig::default()
+        }));
+        // 缓存上限 = 1 张（远小于 Work 全额），给在途执行留 3 张余量。
+        let mut cache = WorkCache::new(&budget, per);
+        // 1 张在途持有（前端预览串行）。
+        let inflight = cache.insert("ev0", img(0.1)).unwrap();
+        // 新 EV 的 develop miss：reserve 驱逐纯驻留条目后应能申请到工作图。
+        assert!(cache.reserve(per), "reserve 应驱逐驻留腾额度");
+        let new_work = budget.try_acquire(BudgetKind::Work, per);
+        assert!(new_work.is_ok(), "有在途 1 张 + 新 1 张，Work 够用");
+        // 执行块小租约仍可拿（在途1+新1=2张，上限4张）。
+        assert!(
+            budget.try_acquire(BudgetKind::Work, 8).is_ok(),
+            "执行块应有额度"
+        );
+        drop(new_work);
+        drop(inflight);
+    }
+}

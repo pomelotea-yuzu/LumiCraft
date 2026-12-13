@@ -53,6 +53,11 @@ fn c12_trace_enabled() -> bool {
     std::env::var("LUMICRAFT_C12_TRACE").as_deref() == Ok("1")
 }
 
+/// C23 D4：只观测的 Work 拒绝申请点接缝默认关闭；打开后随诊断落有界事件。
+fn c23_trace_enabled() -> bool {
+    std::env::var("LUMICRAFT_C23_TRACE").as_deref() == Ok("1")
+}
+
 fn elapsed_us(origin: &Instant) -> u64 {
     origin.elapsed().as_micros() as u64
 }
@@ -425,6 +430,10 @@ pub fn prod_boot_hint() -> serde_json::Value {
         // C29 T11：真 GUI 主串预置路径，绕过自动化不可达的原生文件面板；仍走同一服务命令。
         "c29BackupSave": std::env::var("LUMICRAFT_C29_BACKUP_SAVE").unwrap_or_default(),
         "c29BackupOpen": std::env::var("LUMICRAFT_C29_BACKUP_OPEN").unwrap_or_default(),
+        // C23 T03 阶段 A：真 GUI 混合串预置导出目录，绕过自动化不可达的原生目录面板。
+        // 只注入目录字符串，清单／接纳／校验/出片仍走同一 pickDirectory → prod_export_begin；
+        // 默认空（关闭），未设置时前端照常调用原生面板。
+        "c23ExportDir": std::env::var("LUMICRAFT_C23_EXPORT_DIR").unwrap_or_default(),
     })
 }
 
@@ -665,6 +674,37 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
     let cache = state.service.cache_stats();
     let budget = state.service.budget_snapshot();
     let summary = state.service.trace_summary();
+    // C23 D4 / Q-009：开关打开时带出有界的 Work 拒绝申请点（站点／字节／在用／上限／
+    // 稳定码，均为受控值）。默认关闭，不影响产品路径，也不改成像与写档。
+    let c23_rejects: Vec<serde_json::Value> = if c23_trace_enabled() {
+        state
+            .service
+            .trace_events()
+            .into_iter()
+            .filter(|event| event.stage == "work.reject")
+            .rev()
+            .take(64)
+            .map(|event| {
+                json!({ "detail": event.detail, "seq": event.seq, "taskId": event.task_id })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // C23 D3：逐项绝对时钟事件（领取/发布/失败），同一门控，有界。
+    let c23_events: Vec<serde_json::Value> = if c23_trace_enabled() {
+        state
+            .service
+            .observe_log()
+            .events()
+            .iter()
+            .rev()
+            .take(128)
+            .map(|event| serde_json::to_value(event).unwrap_or_default())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let task_ledger = state.service.ledger();
     let ledger_events = task_ledger.events();
     let ledger_seen = ledger_events
@@ -710,6 +750,8 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
         "archiveAttached": state.service.archive_attached(),
         "archiveAttachError": state.archive_attach_error(),
         "c12Trace": c12_trace_enabled(),
+        "c23RejectSites": c23_rejects,
+        "c23Events": c23_events,
         "c32ContentionTrace": contention_trace,
         "lastError": state.last_error.lock().map_or(None, |e| e.clone()),
     });
@@ -800,9 +842,10 @@ pub struct Fix02TraceReq {
 
 #[tauri::command]
 pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Result<(), String> {
-    const EVENTS: [&str; 8] = [
+    const EVENTS: [&str; 9] = [
         "gesture",
         "input",
+        "target",
         "overlay",
         "candidate",
         "preview",

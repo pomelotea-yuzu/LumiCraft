@@ -829,6 +829,7 @@ const lensController = createLensController({
   refreshStatus: () => refreshStatus(),
   refreshPanel: () => refreshPanel(),
   requestPreview: () => requestPreview(),
+  fix02,
 });
 
 const lutPanel = createLutPanel({
@@ -1322,24 +1323,6 @@ function syncPersonPanel() {
   }
   personStatusEl.textContent =
     state.person.status || "检测在设备上离线进行；查看覆盖后点「应用」才会改动照片。";
-}
-
-function drawPersonCandidates() {
-  if (!state.mapping || !state.composition) return;
-  const m = state.mapping;
-  for (const candidate of state.person.candidates) {
-    const a = composedToDevice(
-      m,
-      overlayPoint({ x: candidate.x0, y: candidate.y0 }),
-    );
-    const b = composedToDevice(
-      m,
-      overlayPoint({ x: candidate.x1, y: candidate.y1 }),
-    );
-    octx.strokeStyle = candidate.handle === state.person.handle ? "#f2c14e" : "#7ad7ff";
-    octx.lineWidth = candidate.handle === state.person.handle ? 3 : 1;
-    octx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
-  }
 }
 
 async function detectPerson() {
@@ -2180,6 +2163,12 @@ function composedToDevice(mapping, point) {
   return overlayRenderer.composedToDevice(mapping, point);
 }
 
+/** 源坐标 → 当前画面网格坐标；覆盖层与画布手势命中测试共用同一投影。 */
+function overlayPoint(point) {
+  if (!state.composition) return point;
+  return geometrySourceToVisible(state.composition, point, state.compositionMode);
+}
+
 function drawOverlay() {
   overlayRenderer.render({
     mapping: state.mapping,
@@ -2939,6 +2928,17 @@ function bindSlider(el, patchOf, outEl, format = (v) => Number(v).toFixed(2)) {
   el.addEventListener("input", async () => {
     setReadout(outEl, format(Number(el.value)));
     syncSliderVisuals();
+    // C23 D3：滑杆原始末输入的目标值端点，绝对 JS 钟；与 gesture/candidate/finish/draw
+    // 按 intent 配对，供「末有效输入→同确认修订 putImageData」复算。只写受控标签与数值。
+    // 只在手势在期内发：松手后到新手势 begin 前的 re-zero 输入没有活动 intent，
+    // 若回退到 state.intent 会被误配到上一轮，破坏 D3 的按票配对。
+    if (state.gesture) {
+      fix02("target", {
+        intent: state.gesture.intent,
+        label: (el.getAttribute("aria-label") || el.id || "slider").slice(0, 24),
+        value: Number(el.value),
+      });
+    }
     try {
       await applyPatches([patchOf(Number(el.value))]);
     } catch (error) {

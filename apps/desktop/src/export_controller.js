@@ -290,15 +290,23 @@ export function createExportController({
     const intent = captured.intent;
     const pick = ++pickIntent;
     let chosen;
+    // C23 T03：真 GUI 混合串预置目录提示，绕过自动化不可达的原生目录面板。
+    // 只在提示非空时短路选址，仍回填同一 chosenDir 并走同一 submitExport；
+    // 默认未设置时保持原生面板路径不变。提示只含目录字符串，不改清单/成像。
     try {
-      chosen = await invoke("plugin:dialog|open", {
-        options: {
-          title: "选择导出文件夹",
-          directory: true,
-          multiple: false,
-          defaultPath: captured.chosenDir || captured.sourceDir || undefined,
-        },
-      });
+      const hint = await invoke("prod_boot_hint").catch(() => ({}));
+      if (typeof hint?.c23ExportDir === "string" && hint.c23ExportDir) {
+        chosen = hint.c23ExportDir;
+      } else {
+        chosen = await invoke("plugin:dialog|open", {
+          options: {
+            title: "选择导出文件夹",
+            directory: true,
+            multiple: false,
+            defaultPath: captured.chosenDir || captured.sourceDir || undefined,
+          },
+        });
+      }
     } catch (error) {
       if (pick === pickIntent) fail(error?.message || String(error));
       return;

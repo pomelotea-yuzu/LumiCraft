@@ -1365,3 +1365,76 @@ mod c31_tiled_tests {
         std::fs::remove_dir_all(&d).ok();
     }
 }
+
+/// C23 D4 / Q-009：Work 拒绝详情只含受控字段，不写路径、文件名或像素。
+#[test]
+fn c23_work_reject_detail_is_controlled() {
+    let detail = work_reject_detail(
+        "develop.work_image",
+        330_694_656,
+        700_000_000,
+        1_100_000_000,
+        "service.budget.work",
+    );
+    assert_eq!(
+        detail,
+        "site=develop.work_image req=330694656 used=700000000 limit=1100000000 code=service.budget.work"
+    );
+    assert!(!detail.contains('/'), "拒绝详情不得含路径分隔符");
+}
+
+/// C23 D4 / Q-009：显影工作图申请被挤占时，trace 精确记下申请点、申请字节、
+/// 当时在用／上限与稳定码；能从原始事件复算，不靠错误码猜根因。
+#[test]
+fn c23_develop_work_image_reject_records_site() {
+    let d = dir("c23-reject");
+    let shot = d.join("ramp.png");
+    std::fs::write(&shot, png_2x2(&[120, 90, 60, 255])).unwrap();
+
+    // 2×2 普通图：解码样本 32 B，显影工作图 64 B。额度 80 B 让样本成功、
+    // 工作图被 squeeze（64 > 80−32），稳定码正是 service.budget.work。
+    let service = EditorService::with_config(
+        BudgetConfig {
+            max_work_bytes: 80,
+            ..BudgetConfig::default()
+        },
+        crate::faults::FaultInjector::none(),
+    );
+    service.open(&shot).unwrap();
+    let (session, snapshot) = {
+        let state = lock(&service.state).expect("state");
+        let session = Arc::clone(state.session.as_ref().expect("session"));
+        let ledger = state.ledger.as_ref().expect("ledger");
+        let snapshot = lumicraft_io::snapshot_with_document(
+            &session.source,
+            ledger.confirmed(),
+            ledger.revision(),
+        );
+        (session, snapshot)
+    };
+    let bytes = session.verified().unwrap();
+    let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    let error = match service.working_for(&session.source, &bytes, &plan) {
+        Ok(_) => panic!("工作图申请应被挤占"),
+        Err(error) => error,
+    };
+    assert_eq!(error.stable_code(), "service.budget.work");
+
+    let rejects: Vec<_> = service
+        .trace_events()
+        .into_iter()
+        .filter(|event| event.stage == "work.reject")
+        .collect();
+    assert!(!rejects.is_empty(), "拒绝必须留下 trace 申请点");
+    let hit = rejects
+        .iter()
+        .find(|event| event.detail.contains("site=develop.work_image"))
+        .expect("显影工作图申请点必须被记录");
+    assert!(hit.detail.contains("req=64"), "记下实际申请字节");
+    assert!(hit.detail.contains("limit=80"), "记下当轮上限");
+    assert!(
+        hit.detail.contains("code=service.budget.work"),
+        "记下稳定码"
+    );
+    std::fs::remove_dir_all(&d).ok();
+}

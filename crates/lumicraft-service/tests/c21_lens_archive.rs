@@ -6,6 +6,7 @@
     clippy::unwrap_used,
     clippy::too_many_lines,
     clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
     reason = "测试数据构造的有界字节填充"
 )]
 
@@ -213,4 +214,41 @@ fn corrupt_depth_blob_is_rejected_on_load() {
     }
     let a = Archive::open(&d).unwrap();
     assert!(a.load_depth_object("depth-bad").is_err());
+}
+
+#[test]
+fn first_lens_save_initializes_current_variant_pointer() {
+    // C23 T03：无档照片首次经镜头确认建立默认方案后，photo_source 的当前方案
+    // 指针必须指向该方案；否则整组批导清单会把该照片判为 archive.variant_missing。
+    let d = dir("c23-pointer");
+    let bind = binding(&d.join("photo.jpg"), "a".repeat(64));
+    let a = Archive::open(&d).unwrap();
+    let saved = a
+        .save_lens_confirmation(
+            &bind,
+            None,
+            None,
+            1,
+            &lens_doc(effective_slot()),
+            &versions(),
+            &depth_object("depth-pointer"),
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(a.db_path()).unwrap();
+    let pointer: String = conn
+        .query_row(
+            "SELECT current_variant_id FROM photo_source WHERE source_sha256 = ?1",
+            ["a".repeat(64)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!pointer.is_empty(), "current_variant_id 必须初始化");
+    let variant: String = conn
+        .query_row(
+            "SELECT variant_id FROM photo_edit WHERE source_sha256 = ?1 AND revision = ?2",
+            rusqlite::params!["a".repeat(64), saved.revision as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pointer, variant);
 }

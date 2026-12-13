@@ -919,7 +919,7 @@ pub(crate) fn save_exact_variant_in(
                 0_i64,
                 binding.path_bytes(),
                 binding.sha256,
-                id,
+                id.clone(),
                 DEFAULT_VARIANT_NAME,
                 revision_i64,
                 token,
@@ -930,6 +930,15 @@ pub(crate) fn save_exact_variant_in(
             ],
         )
         .map_err(|_| ArchiveError::Write("sync_insert"))?;
+        // C23 T03：无档照片首次经对象保存（镜头确认／蒙版／形变）建立默认方案时，
+        // 必须同时初始化当前方案指针；否则按 photo_source 解析非当前照片的批导
+        // 清单会得到 archive.variant_missing，把该项从整组导出里排除。
+        tx.execute(
+            "UPDATE photo_source SET current_variant_id = ?1
+              WHERE source_path = ?2 AND source_sha256 = ?3 AND current_variant_id = ''",
+            params![id, binding.path_bytes(), binding.sha256],
+        )
+        .map_err(|_| ArchiveError::Write("variant_pointer_init"))?;
         tx.last_insert_rowid()
     };
     Ok(VariantSave {

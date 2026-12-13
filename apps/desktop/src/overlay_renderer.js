@@ -86,6 +86,20 @@ function drawOverlay() {
   if (view.tool === "repair") drawRepairOverlay(doc);
 }
 
+/** C14：把已检测的候选覆盖框投到画布；只画覆盖层，不进照片帧。 */
+function drawPersonCandidates() {
+  const m = view.mapping;
+  const person = view.person;
+  if (!m || !view.composition || !person) return;
+  for (const candidate of person.candidates ?? []) {
+    const a = composedToDevice(m, overlayPoint({ x: candidate.x0, y: candidate.y0 }));
+    const b = composedToDevice(m, overlayPoint({ x: candidate.x1, y: candidate.y1 }));
+    ctx.strokeStyle = candidate.handle === person.handle ? "#f2c14e" : "#7ad7ff";
+    ctx.lineWidth = candidate.handle === person.handle ? 3 : 1;
+    ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+  }
+}
+
 /** C17：按已画帧把候选作用区投到画布；非准确候选不写入照片。 */
 function drawMakeupOverlay() {
   const overlay = view.makeupOverlay;
