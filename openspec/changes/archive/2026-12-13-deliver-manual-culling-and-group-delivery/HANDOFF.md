@@ -1,6 +1,6 @@
 # C22 · 手动选片与组图交付入口 · 交接
 
-**状态（2026-12-13）**：13 项任务全部实施；全量门禁绿；T11 Release 真 GUI 主串 15/15；T12 两个原生退出短分支的真 GUI 时序取证未稳定命中，记为 `untested`，需人工验收。不代签 C23/C24。
+**状态（2026-12-13）**：已归档。T01–T13 已实施，修复版同一 Release 的 T11 主串 15/15、T12 原生退出 2/2，修复后全量门禁通过。增量并入文件夹工作区与导出主规范；不代签 C23/C24。
 
 ## 交付内容
 
@@ -16,7 +16,7 @@
 | C22-01 | pass | `c22_manual_culling` 星标来源/代次测试；workspace_ui node 测试；T11 GUI `gui.json` |
 | C22-03 | pass | `c22_manual_culling` 星标清单代次/范围种类；export_ui node 测试；T11 GUI 星标清单与 A/C 成片读回 |
 | C22-04 | pass（定向+主串） | `c22_04_compare_two_photos…`、photo_compare node 测试、C26 4/4 未回归；T11 GUI 双图比较 |
-| C22-05 | 代码与定向 pass，真 GUI 短分支 untested | exit_flow 6/6、`c22_05_stop_after_claim…` 1/1、exit_controller node 测试；人工步骤见 `implementation/02-release-gui.md` |
+| C22-05 | pass（定向 + 真 GUI 两腿） | 修复版 `c22_manual_culling` 7/7、退出控制器 4/4；⌘Q 等待、关窗停止分别核对批次落定、保存门与实际退出，见[同构建证据](implementation/02-release-gui.md) |
 | 全量门禁 | pass | `./scripts/check.sh` all gates ok，205 node tests |
 
 ## 已修真缺陷
@@ -27,12 +27,12 @@
 
 ## 边界与未测（如实保留）
 
-- **T12 真 GUI 短分支 untested**：退出状态机与 R05/R20 定向证据齐备，受控接缝已证实能停住真实工作者（批导出 ms=10030），但 ⌘Q/关窗退出确认弹窗在自动化时序窗口内未稳定捕获。需人工按 `implementation/02-release-gui.md` 两步验收后回填；未命中在办交叠不用空闲退出代签。
+- T11 的 15/15 只统计实际记录的步骤。该 Release 串没有单独记录 17 张末页／占位、原生多选实拍、双图 100% 后选侧续修、同步后方案像素见证；这些实机细项不记为通过，定向支持和已有覆盖见各自记录。同组导出两张 PNG 有独立尺寸读回，不等于方案像素对照。
 - Compare 的慢开场/晚回、迟到 ACK 与真未应答隔离、混合清单逐项不可用、发布故障矩阵由既有 C31/C32/C11 契约与定向测试承担，不重跑全套矩阵。
 - C23 性能、C24 干净离线首装与首版放行不在本 Change 内。
 
 ## 证据索引
 
 - `implementation/00-t01-baseline.md`、`01-directed-verification.md`、`02-release-gui.md`
-- `artifacts/c22-verification/build-identity.json`、`gui/run/gui.json`（15/15）、`gui/c22_gui.py`、`gui/c22_exit_gui.py`
+- 启动已验证的本机 Release：在仓库根运行 `./artifacts/c22-verification/exit-fix/bin/lumicraft-desktop-proto`。构建摘要、隔离运行与原始日志路径见 [02-release-gui.md](implementation/02-release-gui.md)；这不是 C24 的正式发布包。
 - 未 push；按工作流提交后由用户手动同步双远程。

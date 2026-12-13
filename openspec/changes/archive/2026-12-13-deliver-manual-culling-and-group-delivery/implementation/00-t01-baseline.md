@@ -4,7 +4,7 @@
 
 - 基线提交：`4432ca3`（`docs(c22): 定稿手动选片与组图交付提案`）；工作树干净。
 - 提案状态：独立双审复核通过（审阅 A 七条、审阅 B 二十一条全部闭合，见 `review.md` / `review-architecture.md`），用户指令「开始c22」为授权实施。
-- 实施记录：`openspec/changes/2026-12-13-deliver-manual-culling-and-group-delivery/implementation/`。
+- 实施记录：`openspec/changes/archive/2026-12-13-deliver-manual-culling-and-group-delivery/implementation/`。
 - 原始证据、隔离库、成片、构建身份写 `artifacts/c22-verification/`，不留在 `target/`。
 
 ## 固定输入（沿用 UI03 已登记混合组，许可复用）

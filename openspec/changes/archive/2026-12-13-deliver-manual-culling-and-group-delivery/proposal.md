@@ -1,6 +1,6 @@
 # C22 · 手动选片与组图交付入口
 
-**状态：独立双审复核通过（2026-12-13），待授权实施。** [用户动线与验收审阅](review.md) · [技术审阅](review-architecture.md) · [作者回应](review-response.md)。审阅通过不代表实现或验收通过。
+**状态：已归档（2026-12-13）。** [交付与证据边界](HANDOFF.md) · [用户动线与验收审阅](review.md) · [技术审阅](review-architecture.md) · [作者回应](review-response.md)。
 
 ## 为什么做
 
@@ -19,6 +19,6 @@ C09–C11、C26 和 UI03 已能打开一组、逐张修图、明确勾选、按�
 
 ## 验收与投入
 
-承接 [V2 定稿 §2 的 02／08／09](../../../docs/architecture/macos-v2-architecture-and-features.md#02--工作区与选片)和 [路线图 L18](../../../docs/engineering/2026-12-06-macos-v2-change-plan.md#c22--手动选片与组图交付入口)。判据只写在[工作区增量](specs/folder-workspace/spec.md)的 `C22-01／04` 和[导出增量](specs/export-workflow/spec.md)的 `C22-03／05`。只补一条 Release 主串、两个短退出分支和组内定向边界验证；历史证据只复用适用部分，不改判。
+承接 [V2 定稿 §2 的 02／08／09](../../../../docs/architecture/macos-v2-architecture-and-features.md#02--工作区与选片)和 [路线图 L18](../../../../docs/engineering/2026-12-06-macos-v2-change-plan.md#c22--手动选片与组图交付入口)。判据只写在[工作区增量](specs/folder-workspace/spec.md)的 `C22-01／04` 和[导出增量](specs/export-workflow/spec.md)的 `C22-03／05`。只补一条 Release 主串、两个短退出分支和组内定向边界验证；历史证据只复用适用部分，不改判。
 
-沿用 [UI03 已登记的混合组](../archive/2026-12-11-refine-group-delivery-ui/implementation/01-judgement-summary.md)（两张合成普通图、一张可复用 RAW），同组的滚动测试用既有合成夹具扩清单，不新增真实样片；竞态和失败沿用受控测试接缝。**实施估计：单人 7–10 个工作日、约 12–18 万模型 token，13 项任务，不含审阅或等待授权。** 若现有输入确实无法覆盖判据，先说明缺哪类样片、为什么无法替代，等用户决定后再写入；若预计需达到 20 项、改动持久化、重做成像／任务框架或超出上述投入，同样先征询，不自行追加或降低判据。
+沿用 [UI03 已登记的混合组](../2026-12-11-refine-group-delivery-ui/implementation/01-judgement-summary.md)（两张合成普通图、一张可复用 RAW），同组的滚动测试用既有合成夹具扩清单，不新增真实样片；竞态和失败沿用受控测试接缝。**实施估计：单人 7–10 个工作日、约 12–18 万模型 token，13 项任务，不含审阅或等待授权。** 若现有输入确实无法覆盖判据，先说明缺哪类样片、为什么无法替代，等用户决定后再写入；若预计需达到 20 项、改动持久化、重做成像／任务框架或超出上述投入，同样先征询，不自行追加或降低判据。

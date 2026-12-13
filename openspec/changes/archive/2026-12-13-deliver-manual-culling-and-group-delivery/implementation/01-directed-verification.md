@@ -31,10 +31,9 @@
 - C22-04：`c22_04_compare_two_photos_is_independent_of_variant_compare`、photo_compare 选取纯逻辑测试；C26 同图比较未回归。
 - C22-05：`exit_flow` 仲裁测试、`c22_05_stop_after_claim…` 领取后停止、exit_controller 代次测试。
 
-## 仍待 T11/T12/T13
+## 后续证据
 
-- Release 同构建选片→比较→星标出片主串（T11）与两个原生退出短分支（T12）尚未跑；以真机证据为准，未命中在办交叠照实记录，不用空闲退出代签。
-- 全量 `./scripts/check.sh`（T13）尚未执行。
+修复版 T11、T12 与最终门禁见[同构建 Release 记录](02-release-gui.md)；下节保留首轮门禁记录。
 
 ## T13 全量门禁（2026-12-13 末）
 
