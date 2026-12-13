@@ -282,6 +282,7 @@ fn export_request(service: &EditorService, dir: &Path, scope: ExportScope) -> Ba
             ExportScope::All => ws.entries.iter().map(|e| e.photo_id.clone()).collect(),
             ExportScope::Selected { selected_ids } => selected_ids.clone(),
             ExportScope::Current => Vec::new(),
+            ExportScope::Stars => ws.stars.clone(),
         };
         let manifest = service
             .prepare_export_manifest(&ExportManifestRequest {

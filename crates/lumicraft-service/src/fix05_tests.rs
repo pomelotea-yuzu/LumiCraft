@@ -442,3 +442,46 @@ fn fix05_02_changed_source_rejects_only_its_item() {
         BatchItemState::Published { .. }
     ));
 }
+
+#[test]
+fn c22_05_stop_after_claim_before_execute_never_publishes() {
+    let f = fixture("c22-stop-after-claim");
+    let out = out_dir(&f, "out");
+    let manifest = f
+        .service
+        .prepare_export_manifest(&f.manifest_request(1, vec![f.other.clone()]))
+        .unwrap();
+    let probe = Arc::new(ExportProbe::new([
+        ExportProbePoint::TicketClaimedBeforeExecute,
+    ]));
+    let _ = f.service.install_export_probe_for_test(Arc::clone(&probe));
+    let BatchStart::Accepted(batch) = f
+        .service
+        .export_begin(&f.request(manifest.manifest_id, vec![f.other.clone()], &out))
+        .unwrap()
+    else {
+        panic!("有效清单应接纳");
+    };
+    let runner = {
+        let service = Arc::clone(&f.service);
+        thread::spawn(move || service.export_drive(batch.id))
+    };
+    assert!(
+        probe.await_arrival(ExportProbePoint::TicketClaimedBeforeExecute),
+        "必须停在已领取、执行前"
+    );
+    // 停止在领取之后到达：不得被清掉，也不得越过发布门。
+    assert!(f.service.export_stop(batch.id));
+    probe.release(ExportProbePoint::TicketClaimedBeforeExecute);
+    let done = runner.join().unwrap().unwrap();
+    assert_eq!(png_files(&out).len(), 0, "领取后停止不得留下成片");
+    assert!(
+        matches!(
+            done.items[0].state,
+            BatchItemState::Cancelled { .. } | BatchItemState::NotRun
+        ),
+        "已领取项应标为取消/未运行，不报成功: {:?}",
+        done.items[0].state
+    );
+    assert!(!f.service.batch_busy(), "终态后批位归还");
+}

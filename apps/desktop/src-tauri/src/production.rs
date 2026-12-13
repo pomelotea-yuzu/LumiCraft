@@ -10,7 +10,7 @@ use lumicraft_service::{
     ArchiveNote, CancelOutcome, CommitOutcome, EditPatch, EditorService, ExportSpec, ExportStart,
     FrameMeta, GestureToken, LeaveStatus, Observation, OutputFormat, PreviewDecision, PreviewEvent,
     SaveRetryProjection, SaveState, ServiceError, SyncOutcome, SyncPrecheckRequest, SyncRequest,
-    TraceContext, ViewportSignature,
+    TraceContext, ViewportSignature, exit_flow::ExitKind,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -25,6 +25,7 @@ pub(crate) mod compare;
 /// C19 · 合成栈右栏命令。
 pub(crate) mod composition;
 pub(crate) mod edit;
+pub(crate) mod exit;
 pub(crate) mod export;
 /// C20 · 胶片效果命令。
 pub(crate) mod film;
@@ -561,6 +562,18 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     };
     match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
+            // C22 D4：先过任务门。有在办出片只拦截并发信，等待/停止/留下由前端选择，
+            // 原保存门在任务落定后再异步接上；原生回调不同步等待任务或保存。
+            let active = state.service.exit_active_batch_id();
+            let exit_verdict = state.service.begin_exit(ExitKind::WindowClose, active);
+            if exit_verdict.status == "need-choice" {
+                let _ = window.emit(
+                    "prod-exit",
+                    serde_json::to_value(&exit_verdict).unwrap_or_default(),
+                );
+                api.prevent_close();
+                return;
+            }
             let verdict = state.service.request_leave();
             let payload = leave_json(&verdict);
             let _ = append_line(

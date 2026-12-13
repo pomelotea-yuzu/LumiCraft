@@ -59,6 +59,9 @@ pub struct ExportManifest {
     pub variant_id: Option<String>,
     pub revision_token: Option<String>,
     pub scope: serde_json::Value,
+    /// C22 D3/R15：星标范围准备时钉住的星标代次；仅 Stars 范围为 `Some`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub star_generation: Option<u64>,
     pub rows: Vec<ManifestRow>,
     pub intent: u64,
 }
@@ -81,8 +84,8 @@ impl ExportManifest {
 #[derive(Debug, Default)]
 pub(crate) struct ManifestState {
     pub(crate) current: Option<ExportManifest>,
-    /// 与 `rows` 同序的服务内部源绑定；只留在进程内，不下发前端。
-    pub(crate) bindings: Vec<SourceBinding>,
+    /// 与 `rows` 同序的服务内部源绑定；`None` 表示准备时原片不可读（Stars 不可用行）。
+    pub(crate) bindings: Vec<Option<SourceBinding>>,
     pub(crate) preparing_intent: Option<u64>,
     pub(crate) intent_high: u64,
     pub(crate) seq: u64,
@@ -97,6 +100,7 @@ fn scope_wire(scope: &ExportScope, ids: &[String]) -> serde_json::Value {
             serde_json::json!({ "scope": "selected", "selected_ids": ids })
         }
         ExportScope::All => serde_json::json!({ "scope": "all" }),
+        ExportScope::Stars => serde_json::json!({ "scope": "stars" }),
     }
 }
 
@@ -113,6 +117,7 @@ pub(crate) fn strict_scope_ids(
         ExportScope::Current => vec![current.to_string()],
         ExportScope::Selected { selected_ids } => selected_ids.clone(),
         ExportScope::All => group.entries.iter().map(|e| e.photo_id.clone()).collect(),
+        ExportScope::Stars => group.stars.clone(),
     };
     if raw.is_empty() || raw.len() > MAX_GROUP_ITEMS {
         return Err(ServiceError::Fault("export.empty"));
@@ -210,13 +215,13 @@ impl EditorService {
     fn prepare_manifest_inner(
         &self,
         req: &ExportManifestRequest,
-    ) -> Result<(ExportManifest, Vec<SourceBinding>), ServiceError> {
+    ) -> Result<(ExportManifest, Vec<Option<SourceBinding>>), ServiceError> {
         if matches!(req.scope, ExportScope::Current) {
             return Err(ServiceError::Fault("manifest.scope"));
         }
         let still_current =
             || lock(&self.manifest).is_ok_and(|state| state.preparing_intent == Some(req.intent));
-        let (group, current, activation, revision, variant_id, token, current_sha) = {
+        let (group, current, activation, revision, variant_id, token, current_sha, star_generation) = {
             let state = lock(&self.state)?;
             let group = state
                 .workspace
@@ -236,6 +241,11 @@ impl EditorService {
             if ledger.is_frozen() {
                 return Err(ServiceError::Stale("manifest.revision"));
             }
+            let star_generation = if matches!(req.scope, ExportScope::Stars) {
+                Some(group.star_generation)
+            } else {
+                None
+            };
             (
                 group,
                 current,
@@ -244,6 +254,7 @@ impl EditorService {
                 state.variant.as_ref().map(|v| v.variant_id.clone()),
                 state.variant.as_ref().map(|v| v.revision_token.clone()),
                 state.binding.as_ref().map(|b| b.sha256.clone()),
+                star_generation,
             )
         };
         let ids = strict_scope_ids(&group, &current, &req.scope)?;
@@ -257,14 +268,32 @@ impl EditorService {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let max_bytes = self.budget.config().max_source_bytes;
-        let mut digests = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let (canonical, sha) = digest_bounded(&entry.path, max_bytes, &still_current)?;
-            let is_current = entry.photo_id == current;
-            if is_current && current_sha.as_deref().is_some_and(|known| known != sha) {
-                return Err(ServiceError::Stale("manifest.current"));
+        // C22 D3/R16：Stars 清单里准备时不可读的**非当前**原片保留原位与稳定原因，
+        // 不生成源绑定、不成失败整单；其它范围沿用原严格失败策略。
+        let tolerate_unreadable = matches!(req.scope, ExportScope::Stars);
+        let mut digests: Vec<Option<SourceBinding>> = Vec::with_capacity(entries.len());
+        let mut unreadable: Vec<Option<&'static str>> = vec![None; entries.len()];
+        for (index, entry) in entries.iter().enumerate() {
+            match digest_bounded(&entry.path, max_bytes, &still_current) {
+                Ok((canonical, sha)) => {
+                    let is_current = entry.photo_id == current;
+                    if is_current && current_sha.as_deref().is_some_and(|known| known != sha) {
+                        return Err(ServiceError::Stale("manifest.current"));
+                    }
+                    digests.push(Some(SourceBinding::new(canonical, sha)));
+                }
+                Err(error) => {
+                    if tolerate_unreadable && entry.photo_id != current {
+                        unreadable[index] = Some(match error.stable_code().as_str() {
+                            "service.budget.source.limit" => "source.limit",
+                            _ => "source.unavailable",
+                        });
+                        digests.push(None);
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
-            digests.push(SourceBinding::new(canonical, sha));
         }
         let archive = self
             .archive_handle()
@@ -273,8 +302,12 @@ impl EditorService {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| (entry.photo_id != current).then_some(index))
+            .filter(|i| digests[*i].is_some())
             .collect();
-        let bindings: Vec<SourceBinding> = noncurrent.iter().map(|i| digests[*i].clone()).collect();
+        let bindings: Vec<SourceBinding> = noncurrent
+            .iter()
+            .filter_map(|i| digests[*i].clone())
+            .collect();
         let headers = if bindings.is_empty() {
             Vec::new()
         } else {
@@ -285,7 +318,7 @@ impl EditorService {
         }
         let mut header_iter = headers.into_iter();
         let mut rows = Vec::with_capacity(entries.len());
-        for entry in &entries {
+        for (index, entry) in entries.iter().enumerate() {
             let row = if entry.photo_id == current {
                 ManifestRow {
                     photo_id: entry.photo_id.clone(),
@@ -296,6 +329,18 @@ impl EditorService {
                     revision,
                     revision_token: token.clone(),
                     reason: None,
+                }
+            } else if let Some(reason) = unreadable[index] {
+                // 准备时原片不可读：保留原位置和稳定原因，不消耗表头、不成可出项。
+                ManifestRow {
+                    photo_id: entry.photo_id.clone(),
+                    name: entry.name.clone(),
+                    kind: "unavailable",
+                    variant_id: None,
+                    variant_name: None,
+                    revision: 0,
+                    revision_token: None,
+                    reason: Some(reason),
                 }
             } else {
                 match header_iter
@@ -356,6 +401,7 @@ impl EditorService {
                 variant_id,
                 revision_token: token,
                 scope: scope_wire(&req.scope, &ids),
+                star_generation,
                 rows,
                 intent: req.intent,
             },

@@ -23,8 +23,12 @@ pub mod compositing;
 pub mod composition;
 pub mod depth;
 pub mod error;
+/// C22 D4 · 统一退出意图与出片/保存两道门。
+pub mod exit_flow;
 pub mod export;
 mod export_exec;
+/// C22 D4 · 默认关闭的领取前真机验证接缝。
+pub mod export_gate;
 pub mod export_manifest;
 #[cfg(test)]
 mod export_probe;
@@ -158,7 +162,7 @@ pub use trace::{
     IPC_BOUNDARY, MEMORY_BOUNDARY, TraceContext, TraceEvent, TraceLog, TraceLog as ServiceTrace,
     TraceSummary,
 };
-pub use workspace::{Discovery, EntryWire, Workspace, WorkspaceEntry, discover};
+pub use workspace::{Discovery, EntryWire, OpenSource, Workspace, WorkspaceEntry, discover};
 
 /// 一个已打开、已核对不可变字节的会话。路径只用于导出前的重新核对。
 #[derive(Debug)]
@@ -404,6 +408,8 @@ pub struct EditorService {
     pub(crate) batch_seq: AtomicU64,
     /// FIX05 · 一次性确认清单、代次门与接纳核验位；不占批次工作位。
     manifest: Mutex<export_manifest::ManifestState>,
+    /// C22 D4 · 统一退出意图；与出片接纳共用短仲裁。
+    exit: Mutex<exit_flow::ExitState>,
     trace: Arc<TraceLog>,
     /// 已接入的本机存档（`None` = 只读诊断路径）。
     archive: Mutex<Option<Arc<Archive>>>,
@@ -519,6 +525,7 @@ impl EditorService {
             last_batch: Mutex::new(None),
             batch_seq: AtomicU64::new(1),
             manifest: Mutex::new(export_manifest::ManifestState::default()),
+            exit: Mutex::new(exit_flow::ExitState::default()),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),

@@ -28,6 +28,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 批次号不存在或与当前不符。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "串行驱动按领取/执行/落定/重试四段展开"
+    )]
     pub fn export_drive(&self, id: u64) -> Result<ExportBatch, ServiceError> {
         let mut queue: VecDeque<String> = {
             let slot = lock(&self.batch)?;
@@ -43,7 +47,12 @@ impl EditorService {
                 .map(|item| item.photo_id.clone())
                 .collect()
         };
+        let mut claim_ordinal = 0_u32;
         while let Some(photo_id) = queue.pop_front() {
+            claim_ordinal += 1;
+            // C22 D4/R06：默认关闭的领取前接缝；只调整真实工作者的时序，不持批锁、
+            // 不模拟回执、超时自动放行。用于 T12 稳定取得受控退出时点。
+            crate::export_gate::ExportClaimGate::wait_if_armed(id, claim_ordinal);
             // 停止、领取与尝试号在同一锁边界仲裁：停止先落就不再派工。
             let claim = {
                 let mut slot = lock(&self.batch)?;
@@ -80,14 +89,37 @@ impl EditorService {
                     active.batch.stopped = true;
                     continue;
                 }
+                // D4/R05/R19：领取、初始化本尝试取消位与停止在同一临界区仲裁。
+                // 若停止已先赢，绝不领此项、更不在锁外清掉已收到的停止。
+                if active.stop.load(Ordering::SeqCst) {
+                    item.state = BatchItemState::NotRun;
+                    active.batch.stopped = true;
+                    continue;
+                }
                 let attempt = active.attempts.entry(photo_id.clone()).or_insert(0);
                 *attempt += 1;
                 let attempt = *attempt;
                 item.state = BatchItemState::Running;
+                // 仅在本尝试尚未被停止时清零上一项遗留的取消位；清零在锁内完成，
+                // 之后到达的 stop 只置真、绝不被这里覆盖。
+                active.current_cancel.store(false, Ordering::SeqCst);
                 (ticket, Arc::clone(&active.current_cancel), attempt)
             };
             let (ticket, cancel, attempt) = claim;
-            cancel.store(false, Ordering::SeqCst);
+            // C22 D4/R05：领取后、开工前的定点；此时 stop 必须已被本尝试绑定，
+            // 执行前再核一次停止，已领取项也不得越过发布门。
+            #[cfg(test)]
+            self.probe_wait(ExportProbePoint::TicketClaimedBeforeExecute);
+            if cancel.load(Ordering::SeqCst) {
+                self.export_mark_attempt(
+                    id,
+                    &photo_id,
+                    attempt,
+                    BatchItemState::Cancelled { attempt },
+                );
+                self.release_ticket_inputs(id, &photo_id);
+                continue;
+            }
             let result = self.execute_ticket(&ticket, &cancel);
             let (state, release) = match result {
                 Ok(report) => (
@@ -195,6 +227,20 @@ impl EditorService {
             return Some(active.batch.clone());
         }
         self.last_batch.lock().ok().and_then(|last| last.clone())
+    }
+
+    /// C22 D4：当前有在办（已接纳未终态）批次 ID，供退出任务门判定。
+    #[must_use]
+    pub fn exit_active_batch_id(&self) -> Option<u64> {
+        let slot = lock(&self.batch).ok()?;
+        let active = slot.as_ref()?;
+        let open = active.batch.items.iter().any(|item| {
+            matches!(
+                item.state,
+                BatchItemState::Pending | BatchItemState::Running
+            )
+        });
+        (open || active.batch.items.is_empty()).then_some(active.id)
     }
 
     /// 请求停止：不冒充当前项已取消，未派发项由驱动循环标未运行。

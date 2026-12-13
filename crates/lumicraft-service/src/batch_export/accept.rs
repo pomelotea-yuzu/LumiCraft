@@ -18,6 +18,8 @@ impl EditorService {
     /// 无会话、无存档、令牌过期、范围为空或越组、目录非法、已有批次在跑。
     #[allow(clippy::too_many_lines)]
     pub fn export_begin(&self, req: &BatchExportRequest) -> Result<BatchStart, ServiceError> {
+        // C22 D4/R18：退出意图先赢则拒绝新票；与装批短仲裁共用同一状态。
+        self.require_exit_admission()?;
         if !matches!(req.scope, ExportScope::Current) {
             if req.manifest_id.is_none() {
                 // 保留旧范围的结构错误，但合法范围也不能靠裸请求放行。
@@ -410,6 +412,7 @@ impl EditorService {
             _current_snapshot,
             current_document,
             current_revision,
+            group_star_generation,
         ) = {
             let state = lock(&self.state)?;
             let group = state
@@ -435,6 +438,7 @@ impl EditorService {
                 ledger.revision(),
             );
             snapshot.validate_params()?;
+            let star_generation = group.star_generation;
             (
                 group,
                 session.source.clone(),
@@ -447,6 +451,7 @@ impl EditorService {
                 snapshot,
                 ledger.confirmed().clone(),
                 ledger.revision(),
+                star_generation,
             )
         };
         if manifest.workspace_id != req.workspace_id
@@ -457,6 +462,23 @@ impl EditorService {
             || manifest.revision_token.as_deref() != req.base_revision_token.as_deref()
         {
             return Err(ServiceError::Stale("manifest.header"));
+        }
+        // C22 D3/R15：范围种类必须一致；Stars 还须钉住准备时的星标代次。
+        // 即使有序列表相同（改回又改回、或不同范围同序），也不得混用旧票。
+        let manifest_scope_kind = manifest.scope.get("scope").and_then(|v| v.as_str());
+        let req_scope_kind = match req.scope {
+            ExportScope::Current => "current",
+            ExportScope::Selected { .. } => "selected",
+            ExportScope::All => "all",
+            ExportScope::Stars => "stars",
+        };
+        if manifest_scope_kind != Some(req_scope_kind) {
+            return Err(ServiceError::Stale("manifest.scope_kind"));
+        }
+        if matches!(req.scope, ExportScope::Stars)
+            && manifest.star_generation != Some(group_star_generation)
+        {
+            return Err(ServiceError::Stale("manifest.star_generation"));
         }
         let ids = strict_scope_ids(&group, &req.current_photo_id, &req.scope)?;
         if ids != manifest.photo_ids() {
@@ -483,9 +505,35 @@ impl EditorService {
         let mut verified: Vec<Option<PreparedSource>> = Vec::with_capacity(entries.len());
         let mut source_failures: Vec<Option<String>> = vec![None; entries.len()];
         for (index, entry) in entries.iter().enumerate() {
+            // C22 D3/R16：准备时已展示为不可用的行保留原原因，绝不重新解释为可出项。
+            if manifest
+                .row(&entry.photo_id)
+                .is_some_and(|row| row.kind == "unavailable")
+            {
+                let reason = manifest
+                    .row(&entry.photo_id)
+                    .and_then(|row| row.reason)
+                    .unwrap_or("archive.unavailable");
+                source_failures[index] = Some(reason.to_string());
+                verified.push(None);
+                continue;
+            }
+            // C22 D3/R16：Stars 里原展示为可用的行若在冻结时失效，整单作废重确认，
+            // 不悄悄降级成失败行、也不补成实时票。
+            let stars_scope = matches!(req.scope, ExportScope::Stars);
+            let invalidate_on_change = || {
+                if stars_scope {
+                    Err(ServiceError::Stale("manifest.stars_changed"))
+                } else {
+                    Ok(())
+                }
+            };
             let (canonical, sha) = match digest_bounded(&entry.path, max_bytes, &still_live) {
                 Ok(pair) => pair,
                 Err(error) => {
+                    if stars_scope {
+                        return Err(ServiceError::Stale("manifest.stars_changed"));
+                    }
                     source_failures[index] = Some(error.stable_code());
                     verified.push(None);
                     continue;
@@ -493,8 +541,10 @@ impl EditorService {
             };
             let stored = stored_bindings
                 .get(index)
+                .and_then(Option::as_ref)
                 .ok_or(ServiceError::Stale("manifest.bindings"))?;
             if stored.canonical_path != canonical || stored.sha256 != sha {
+                invalidate_on_change()?;
                 source_failures[index] = Some("source.changed".to_string());
                 verified.push(None);
                 continue;
@@ -606,6 +656,11 @@ impl EditorService {
                         revision: 0,
                     },
                     other => {
+                        // C22 D3/R16：Stars 原可用行的确认身份在冻结时变化（含无档变有档）
+                        // 必须整单重确认，不改成失败行也不补实时票。
+                        if matches!(req.scope, ExportScope::Stars) {
+                            return Err(ServiceError::Stale("manifest.stars_changed"));
+                        }
                         let reason = match other {
                             Some(StrictFrozenRow::Unavailable(code)) => code,
                             _ => "variant.stale",

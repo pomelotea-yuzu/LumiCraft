@@ -53,12 +53,27 @@ impl WorkspaceEntry {
     }
 }
 
+/// 打开来源。决定本次星标初值：只有手选多张按去重入组条目打星；目录与单张不打星。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenSource {
+    /// 单张直接开，不含组图星标。
+    Single,
+    /// 从目录打开：当前层候选全部入组，不自动打星。
+    Directory,
+    /// 显式多选文件：去重后按入组条目打本次星标。
+    Files,
+}
+
 /// 一个在途组。退出即丢弃，不持久化。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
     pub id: String,
     pub entries: Vec<WorkspaceEntry>,
     pub current: Option<String>,
+    /// 本次星标的**有序**照片 ID（跟随 entries 顺序），与勾选彼此独立。
+    pub stars: Vec<String>,
+    /// 星标变更代次：每次实际增/删递增；出片接纳用它钉住范围代次。
+    pub star_generation: u64,
 }
 
 impl Workspace {
@@ -68,6 +83,8 @@ impl Workspace {
             "workspaceId": self.id,
             "currentPhotoId": self.current,
             "entries": self.entries.iter().map(WorkspaceEntry::wire).collect::<Vec<_>>(),
+            "starIds": self.stars,
+            "starGeneration": self.star_generation,
         })
     }
 
@@ -81,6 +98,60 @@ impl Workspace {
     #[must_use]
     pub fn find(&self, photo_id: &str) -> Option<&WorkspaceEntry> {
         self.entries.iter().find(|e| e.photo_id == photo_id)
+    }
+
+    /// 本次星标初始化：入组条目去重且有序。只由成功开组建组时调用。
+    #[must_use]
+    pub fn with_initial_stars(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        let id_set: std::collections::BTreeSet<String> = ids.into_iter().collect();
+        self.stars = self
+            .entries
+            .iter()
+            .filter(|e| id_set.contains(&e.photo_id))
+            .map(|e| e.photo_id.clone())
+            .collect();
+        self.star_generation = u64::from(!self.stars.is_empty());
+        self
+    }
+
+    /// 打星／取消星标：核对组与成员，实际变化才递增代次。返回是否变化。
+    pub fn set_star(&mut self, photo_id: &str, starred: bool) -> bool {
+        if self.find(photo_id).is_none() {
+            return false;
+        }
+        let present = self.stars.iter().any(|id| id == photo_id);
+        if present == starred {
+            return false;
+        }
+        if starred {
+            // 保持与 entries 相同的稳定顺序，不以点击顺序打乱导出与展示。
+            let pos = self
+                .entries
+                .iter()
+                .position(|e| e.photo_id == photo_id)
+                .unwrap_or(usize::MAX);
+            let insert_at = self
+                .stars
+                .iter()
+                .position(|id| {
+                    self.entries
+                        .iter()
+                        .position(|e| e.photo_id == *id)
+                        .unwrap_or(usize::MAX)
+                        > pos
+                })
+                .unwrap_or(self.stars.len());
+            self.stars.insert(insert_at, photo_id.to_string());
+        } else {
+            self.stars.retain(|id| id != photo_id);
+        }
+        self.star_generation = self.star_generation.saturating_add(1);
+        true
+    }
+
+    #[must_use]
+    pub fn is_starred(&self, photo_id: &str) -> bool {
+        self.stars.iter().any(|id| id == photo_id)
     }
 
     pub fn mark_failed(&mut self, photo_id: &str, reason: &str) {
@@ -291,6 +362,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found.entries.len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn c22_star_initialization_is_ordered_and_mutation_bumps_generation() {
+        let root = temp_dir("stars");
+        for name in ["a.png", "b.png", "c.png"] {
+            file(&root, name);
+        }
+        let found = discover(std::slice::from_ref(&root), "w-").unwrap();
+        let entries = found.entries;
+        let ids: Vec<String> = entries.iter().map(|e| e.photo_id.clone()).collect();
+        let empty = Workspace {
+            id: "w1".into(),
+            entries: entries.clone(),
+            current: Some(ids[0].clone()),
+            stars: Vec::new(),
+            star_generation: 0,
+        };
+        assert_eq!(empty.stars, Vec::<String>::new());
+        assert_eq!(empty.star_generation, 0);
+
+        // 手选多张：按入组顺序打星，与传入顺序无关，代次从 1 起。
+        let seeded = Workspace {
+            id: "w1".into(),
+            entries: entries.clone(),
+            current: Some(ids[0].clone()),
+            stars: Vec::new(),
+            star_generation: 0,
+        }
+        .with_initial_stars([ids[2].clone(), ids[0].clone(), ids[2].clone()]);
+        assert_eq!(seeded.stars, vec![ids[0].clone(), ids[2].clone()]);
+        assert_eq!(seeded.star_generation, 1);
+        assert!(seeded.is_starred(&ids[0]));
+        assert!(!seeded.is_starred(&ids[1]));
+
+        // 幂等点击不改代次；增删各递增一次；未知成员被拒。
+        let mut seeded = seeded;
+        assert!(!seeded.set_star(&ids[0], true));
+        assert_eq!(seeded.star_generation, 1);
+        assert!(seeded.set_star(&ids[1], true));
+        assert_eq!(
+            seeded.stars,
+            vec![ids[0].clone(), ids[1].clone(), ids[2].clone()]
+        );
+        assert_eq!(seeded.star_generation, 2);
+        assert!(seeded.set_star(&ids[0], false));
+        assert_eq!(seeded.stars, vec![ids[1].clone(), ids[2].clone()]);
+        assert_eq!(seeded.star_generation, 3);
+        assert!(!seeded.set_star("missing", true));
+        assert_eq!(seeded.star_generation, 3);
         fs::remove_dir_all(root).unwrap();
     }
 

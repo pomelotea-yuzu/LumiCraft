@@ -1,13 +1,21 @@
 // 源码模块边界整理 · 桌面批：组图照片栏、网格与有界缩略图。
-// 只持有缩略图缓存与请求代次；组图清单、勾选和当前照片仍由页面拥有。
+// 只持有缩略图缓存与请求代次；组图清单、勾选、星标和当前照片仍由页面拥有。
 import {
   isGroup,
   selectedCountLabel,
+  starredPhotoIds,
   stepPhotoId,
   toggleSelection,
   clearSelection,
 } from "./workspace_ui.js";
 import { gridInitialFocus } from "./focus_scope.js";
+import {
+  compareReady,
+  compareStatusText,
+  createPhotoCompareState,
+  pickForCompare,
+  sideOf,
+} from "./photo_compare.js";
 
 export function createWorkspaceView({
   document: doc,
@@ -19,6 +27,10 @@ export function createWorkspaceView({
   onWorkspaceChange,
   onGridChange,
   onActivate,
+  onStar,
+  onComparePick,
+  onCompareView,
+  onCompareCancel,
   openTopLayer,
   closeTopLayer,
 }) {
@@ -33,10 +45,22 @@ export function createWorkspaceView({
     next: doc.getElementById("photo-next"),
     gridOpen: doc.getElementById("grid-open"),
     gridBack: doc.getElementById("grid-back"),
+    gridFilter: doc.getElementById("grid-filter"),
+    gridDensity: doc.getElementById("grid-density"),
+    gridCompare: doc.getElementById("grid-compare"),
+    gridCompareBar: doc.getElementById("grid-compare-bar"),
+    gridCompareStatus: doc.getElementById("grid-compare-status"),
+    gridCompareView: doc.getElementById("grid-compare-view"),
+    gridCompareCancel: doc.getElementById("grid-compare-cancel"),
     selectedClear: doc.getElementById("selected-clear"),
   };
   const thumbCache = new Map();
   let generation = 0;
+  // C22：网格仅显示筛选；只影响可视卡片，不改组范围、星标或勾选。默认 9（3×3）。
+  let gridFilter = "all";
+  let gridDensity = 9;
+  // C22 D2：双图选取模式；left/right 由点选顺序决定，独立于星标与勾选。
+  let compareSel = createPhotoCompareState();
 
   function clear() {
     for (const url of thumbCache.values()) URL.revokeObjectURL(url);
@@ -46,15 +70,31 @@ export function createWorkspaceView({
   function reset() {
     generation += 1;
     clear();
+    gridFilter = "all";
+    gridDensity = 9;
+    compareSel = createPhotoCompareState();
   }
 
-  /** 照片栏只请求可见窗口；网格最多 64 张前端驻留，与 D5 上限一致。 */
-  function visiblePhotoIds() {
+  /** C22：可见卡片按视图与筛选决定；星标投影只影响照片条，网格仍看全组或只看星标。 */
+  function visibleEntries() {
     const group = readWorkspace();
-    if (readGridOpen()) return group.entries.slice(0, 64).map((e) => e.photoId);
-    const current = group.entries.findIndex((e) => e.photoId === group.currentId);
-    const from = Math.max(0, Math.min(current < 0 ? 0 : current - 4, group.entries.length - 1));
-    return group.entries.slice(from, from + 12).map((e) => e.photoId);
+    if (!isGroup(group)) return [];
+    if (!readGridOpen()) {
+      const stars = new Set(starredPhotoIds(group));
+      return group.entries.filter((e) => stars.has(e.photoId));
+    }
+    if (gridFilter === "starred") {
+      const stars = new Set(starredPhotoIds(group));
+      return group.entries.filter((e) => stars.has(e.photoId));
+    }
+    return group.entries;
+  }
+
+  /** 照片栏只请求可见星标；网格最多 64 张前端驻留，与 D5 上限一致。 */
+  function visiblePhotoIds() {
+    const entries = visibleEntries();
+    if (readGridOpen()) return entries.slice(0, 64).map((e) => e.photoId);
+    return entries.map((e) => e.photoId);
   }
 
   /** 串行 1 个工作位；换组/切视图时递增代次淘汰排队与迟到回包。 */
@@ -62,7 +102,8 @@ export function createWorkspaceView({
     const group = readWorkspace();
     if (!isGroup(group) || !group.workspaceId) return;
     const ticket = ++generation;
-    for (const photoId of visiblePhotoIds().slice(0, 32)) {
+    const ids = visiblePhotoIds().slice(0, 32);
+    for (const photoId of ids) {
       if (ticket !== generation) return;
       if (thumbCache.has(photoId)) continue;
       try {
@@ -99,7 +140,10 @@ export function createWorkspaceView({
     card.dataset.photoCard = entry.photoId;
     card.dataset.current = entry.photoId === group.currentId ? "1" : "0";
     card.dataset.selected = group.selected.includes(entry.photoId) ? "1" : "0";
+    card.dataset.starred = starredPhotoIds(group).includes(entry.photoId) ? "1" : "0";
     card.dataset.failed = entry.failed ? "1" : "0";
+    const compareSide = compareSel.active ? sideOf(compareSel, entry.photoId) : null;
+    if (compareSide) card.dataset.compareSide = compareSide;
     card.setAttribute("role", "listitem");
     const isCurrent = entry.photoId === group.currentId;
     const open = doc.createElement("button");
@@ -135,13 +179,21 @@ export function createWorkspaceView({
       editing.textContent = "正在编辑";
       open.append(editing);
     }
+    // C22：星标控件（左上）与勾选（右上）彼此独立；文字与 aria-pressed 可辨。
+    const star = doc.createElement("button");
+    star.type = "button";
+    star.className = "photo-star";
+    star.dataset.starPhoto = entry.photoId;
+    star.textContent = card.dataset.starred === "1" ? "★" : "☆";
+    star.setAttribute("aria-pressed", card.dataset.starred === "1" ? "true" : "false");
+    star.setAttribute("aria-label", `${card.dataset.starred === "1" ? "取消星标" : "打星"} ${entry.name}`);
     const check = doc.createElement("input");
     check.type = "checkbox";
     check.className = "photo-select";
     check.checked = group.selected.includes(entry.photoId);
     check.dataset.selectPhoto = entry.photoId;
     check.setAttribute("aria-label", `选择 ${entry.name}`);
-    card.append(open, check);
+    card.append(open, star, check);
     return card;
   }
 
@@ -160,8 +212,36 @@ export function createWorkspaceView({
     const count = selectedCountLabel(group);
     el.selectedCount.textContent = count;
     el.gridCount.textContent = count;
-    el.strip.replaceChildren(...group.entries.map(makePhotoCard));
-    el.gridSlot.replaceChildren(...group.entries.map(makePhotoCard));
+    // C22：照片条只投影星标；零星标只留可见的展开入口。
+    const starEntries = visibleEntries();
+    if (!gridOpen && starEntries.length === 0) {
+      const empty = doc.createElement("span");
+      empty.className = "strip-empty";
+      empty.textContent = "暂无星标 · 点「展开选图」";
+      el.strip.replaceChildren(empty);
+    } else {
+      el.strip.replaceChildren(...starEntries.map(makePhotoCard));
+    }
+    if (gridOpen) {
+      el.gridSlot.dataset.density = String(gridDensity);
+      el.gridSlot.replaceChildren(...starEntries.map(makePhotoCard));
+    } else {
+      el.gridSlot.replaceChildren();
+    }
+    el.gridFilter.setAttribute("aria-pressed", gridFilter === "starred" ? "true" : "false");
+    el.gridFilter.textContent = gridFilter === "starred" ? "显示全部" : "只看星标";
+    el.gridDensity.textContent = gridDensity === 9 ? "9 张/屏" : "16 张/屏";
+    // C22 D2：选取模式的左右反馈与「查看比较」启用态。
+    el.gridCompare.setAttribute("aria-pressed", compareSel.active ? "true" : "false");
+    el.gridCompareBar.hidden = !compareSel.active;
+    if (compareSel.active) {
+      const group = readWorkspace();
+      el.gridCompareStatus.textContent = compareStatusText(
+        compareSel,
+        (id) => group.entries.find((e) => e.photoId === id)?.name ?? id,
+      );
+      el.gridCompareView.disabled = !compareReady(compareSel);
+    }
     el.prev.disabled = !stepPhotoId(group, -1);
     el.next.disabled = !stepPhotoId(group, 1);
   }
@@ -173,15 +253,29 @@ export function createWorkspaceView({
 
   for (const container of [el.strip, el.gridSlot]) {
     container.addEventListener("click", (event) => {
-      // 勾选框的点击只走 change，不能冒泡成「打开这张」。
+      // 勾选框与星标按钮各有自己的处理，不能冒泡成「打开这张」。
       if (event.target.closest("[data-select-photo]")) return;
+      const star = event.target.closest("[data-star-photo]");
+      if (star) {
+        const id = star.dataset.starPhoto;
+        onStar(id, star.getAttribute("aria-pressed") !== "true");
+        return;
+      }
+      const id = event.target.closest("[data-photo-card]")?.dataset.photoCard;
+      if (!id) return;
+      // C22 D2：选取模式内点卡片只改左右选择，不切图、不打星、不改勾选。
+      if (compareSel.active) {
+        compareSel = pickForCompare(compareSel, id);
+        onComparePick?.(compareSel);
+        render();
+        return;
+      }
       const open = event.target.closest("[data-open-photo]");
       if (open) {
         onActivate(open.dataset.openPhoto);
         return;
       }
-      const id = event.target.closest("[data-photo-card]")?.dataset.photoCard;
-      if (id) onActivate(id);
+      onActivate(id);
     });
     container.addEventListener("change", (event) => {
       const check = event.target.closest("[data-select-photo]");
@@ -198,12 +292,59 @@ export function createWorkspaceView({
     const next = stepPhotoId(readWorkspace(), 1);
     if (next) onActivate(next);
   });
+  // C22 R01：清空勾选在网格工具区常驻，不依赖照片条是否有星标。
   el.selectedClear.addEventListener("click", () => {
     onWorkspaceChange(clearSelection(readWorkspace()));
     render();
   });
   el.gridOpen.addEventListener("click", () => onGridChange(true));
   el.gridBack.addEventListener("click", () => onGridChange(false));
+  el.gridFilter.addEventListener("click", () => {
+    gridFilter = gridFilter === "starred" ? "all" : "starred";
+    render();
+    // 焦点跟随可见卡片；筛选后当前图不可见时落在筛选控件本身。
+    const focusTarget = gridInitialFocus(el.gridSlot, readWorkspace().currentId, doc) ?? el.gridFilter;
+    focusTarget.focus?.();
+  });
+  el.gridDensity.addEventListener("click", () => {
+    gridDensity = gridDensity === 9 ? 16 : 9;
+    render();
+    const focusTarget = gridInitialFocus(el.gridSlot, readWorkspace().currentId, doc) ?? el.gridDensity;
+    focusTarget.focus?.();
+  });
+  // C22 D2/R03：独立双图比较模式；Esc 只退一层（查看层回网格、选取内只取消）。
+  el.gridCompare.addEventListener("click", () => {
+    compareSel = createPhotoCompareState();
+    compareSel.active = true;
+    render();
+    el.gridCompareStatus.focus?.();
+    onComparePick?.(compareSel);
+  });
+  el.gridCompareCancel.addEventListener("click", () => {
+    compareSel = createPhotoCompareState();
+    render();
+    onCompareCancel?.();
+    el.gridCompare.focus?.();
+  });
+  el.gridCompareView.addEventListener("click", () => {
+    if (!compareReady(compareSel)) return;
+    onCompareView?.(compareSel.left, compareSel.right);
+  });
 
-  return { clear, reset, refreshThumbs, render, setGridEnabled, gridEl: el.grid };
+  /** 查看层退出后回到网格、聚焦双图比较按钮；不切图。 */
+  function returnFromCompareView() {
+    compareSel = createPhotoCompareState();
+    render();
+    el.gridCompare.focus?.();
+  }
+
+  return {
+    clear, reset, refreshThumbs, render, setGridEnabled,
+    gridEl: el.grid, returnFromCompareView,
+    isCompareSelecting: () => compareSel.active,
+    cancelCompareSelection: () => {
+      compareSel = createPhotoCompareState();
+      render();
+    },
+  };
 }

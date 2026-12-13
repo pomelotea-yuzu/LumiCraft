@@ -2,6 +2,21 @@
 use super::*;
 use lumicraft_service::{RenderTarget, VariantRequest};
 
+/// C22 D2：同组两张不同照片的只读比较开场。逐侧返回身份与可用性。
+#[tauri::command]
+pub fn prod_photo_compare_open(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+    left_photo_id: String,
+    right_photo_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .compare_open_photos(&workspace_id, &left_photo_id, &right_photo_id)
+        .map_err(|e| state.fail(e))
+        .map(|open| serde_json::to_value(open).unwrap_or(serde_json::Value::Null))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompareFrameReq {

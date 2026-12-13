@@ -16,7 +16,7 @@ use std::time::{Instant, SystemTime};
 use serde::Deserialize;
 use serde::Serialize;
 use tauri::ipc::Response;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Semaphore;
 
 use imaging::{Photo, RenderMode, render, render_full_rgb8};
@@ -562,6 +562,7 @@ pub fn run() {
             compare_crop,
             production::workspace::prod_open,
             production::workspace::prod_workspace_open,
+            production::workspace::prod_workspace_star,
             production::workspace::prod_workspace_activate,
             production::workspace::prod_workspace_thumbnail,
             production::prod_panel_specs,
@@ -653,6 +654,7 @@ pub fn run() {
             production::variant::prod_variant_save_as,
             production::variant::prod_variant_switch,
             production::compare::prod_variant_compare_open,
+            production::compare::prod_photo_compare_open,
             production::compare::prod_variant_compare_frame,
             production::compare::prod_variant_compare_close,
             production::compare::prod_variant_compare_continue,
@@ -678,6 +680,15 @@ pub fn run() {
             production::prod_document,
             production::prod_save_retry,
             production::prod_save_retry_local,
+            production::exit::prod_exit_begin,
+            production::exit::prod_exit_choose,
+            production::exit::prod_exit_tasks_settled,
+            production::exit::prod_exit_final,
+            production::exit::prod_exit_status,
+            production::exit::prod_exit_perform,
+            production::exit::prod_c22_gate_arm,
+            production::exit::prod_c22_gate_status,
+            production::exit::prod_c22_gate_release,
             production::prod_leave_request,
             production::prod_leave_cancel,
             production::prod_leave_give_up,
@@ -689,6 +700,27 @@ pub fn run() {
         ])
         // C04 2.3：退出确认由 Rust 拦截，未落定的编辑把窗口留在当前页。
         .on_window_event(production::on_window_event)
-        .run(tauri::generate_context!())
-        .expect("run prototype");
+        .build(tauri::generate_context!())
+        .expect("build prototype")
+        // C22 D4：应用运行循环的可拦截退出（⌘Q / 系统退出）与窗口关闭共用后端
+        // 退出意图。原生回调只登记并发出选择要求，不同步等待任务/保存；无在办时
+        // 放行，由窗口关闭的保存门与工作区收尾继续处理。
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                let state = app.try_state::<production::ProdState>();
+                if let Some(state) = state {
+                    let active = state.service.exit_active_batch_id();
+                    let verdict = state
+                        .service
+                        .begin_exit(lumicraft_service::exit_flow::ExitKind::AppExit, active);
+                    if verdict.status == "need-choice" {
+                        api.prevent_exit();
+                        let _ = app.emit(
+                            "prod-exit",
+                            serde_json::to_value(&verdict).unwrap_or(serde_json::Value::Null),
+                        );
+                    }
+                }
+            }
+        });
 }

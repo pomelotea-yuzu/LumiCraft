@@ -188,6 +188,8 @@ impl EditorService {
                     failure: None,
                 }],
                 current: Some(photo_id),
+                stars: Vec::new(),
+                star_generation: 0,
             }
         });
         // 同图重开前排空尚未落定的写入；这是接纳动作，不发生在准备阶段。
@@ -242,13 +244,39 @@ impl EditorService {
     ///
     /// 清单不可建、全组无法激活或激活事务正忙。
     pub fn open_group(&self, paths: &[PathBuf]) -> Result<serde_json::Value, ServiceError> {
+        // 兼容未带来源的调用：目录按 Directory、多文件按 Files、单文件按 Single 推断。
+        // 正式桌面入口走 open_group_with_source，显式来源不由清单总数推断。
+        let inferred = if paths.iter().any(|p| p.is_dir()) {
+            workspace::OpenSource::Directory
+        } else if paths.len() > 1 {
+            workspace::OpenSource::Files
+        } else {
+            workspace::OpenSource::Single
+        };
+        self.open_group_with_source(paths, inferred)
+    }
+
+    /// 带明确来源的组图打开：只有 `Files`（手选多张）按去重入组条目初始化星标。
+    ///
+    /// # Errors
+    ///
+    /// 清单不可建、全组无法激活或激活事务正忙。
+    pub fn open_group_with_source(
+        &self,
+        paths: &[PathBuf],
+        source: workspace::OpenSource,
+    ) -> Result<serde_json::Value, ServiceError> {
         self.begin_switch()?;
-        let result = self.open_group_inner(paths);
+        let result = self.open_group_inner(paths, source);
         self.switching.store(false, Ordering::SeqCst);
         result
     }
 
-    fn open_group_inner(&self, paths: &[PathBuf]) -> Result<serde_json::Value, ServiceError> {
+    fn open_group_inner(
+        &self,
+        paths: &[PathBuf],
+        source: workspace::OpenSource,
+    ) -> Result<serde_json::Value, ServiceError> {
         let group_no = self.workspace_seq.fetch_add(1, Ordering::SeqCst);
         let prefix = format!("w{group_no}-");
         let Discovery {
@@ -259,7 +287,17 @@ impl EditorService {
             id: format!("w{group_no}"),
             entries: entries.clone(),
             current: None,
+            stars: Vec::new(),
+            star_generation: 0,
         };
+        // 只有手选多张成功入组才打本次星标；从多选器只选一张（Single）与目录都不打。
+        if source == workspace::OpenSource::Files {
+            let ids = entries
+                .iter()
+                .map(|e| e.photo_id.clone())
+                .collect::<Vec<_>>();
+            group = group.with_initial_stars(ids);
+        }
         self.drain_ordinary_writes()?;
         for entry in &mut entries {
             let prepared = match self.prepare(&entry.path, true) {
@@ -408,6 +446,38 @@ impl EditorService {
             .find(photo_id)
             .map(|e| e.path.clone())
             .ok_or(ServiceError::Fault("workspace.photo"))
+    }
+
+    /// C22 D1：给同组一张照片打星／取消星标。按 `(workspaceId, starGeneration)` 乐观核验，
+    /// 过期的星标回执不得覆盖新状态。只改星标，不换当前图、不碰勾选、不写存档。
+    ///
+    /// # Errors
+    ///
+    /// 组不符、条目不存在或代次过期时返回稳定错误码。
+    pub fn set_workspace_star(
+        &self,
+        workspace_id: &str,
+        photo_id: &str,
+        starred: bool,
+        expected_generation: u64,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let mut state = lock(&self.state)?;
+        let group = state
+            .workspace
+            .as_mut()
+            .ok_or(ServiceError::Fault("workspace.none"))?;
+        if group.id != workspace_id {
+            return Err(ServiceError::Stale("workspace"));
+        }
+        if group.find(photo_id).is_none() {
+            return Err(ServiceError::Fault("workspace.photo"));
+        }
+        if group.star_generation != expected_generation {
+            return Err(ServiceError::Stale("star.generation"));
+        }
+        // 幂等点击（已星再星）不改代次，但回执仍带回当前权威星标快照。
+        group.set_star(photo_id, starred);
+        Ok(group.wire())
     }
 
     /// 浏览小图：普通图有界解码，RAW 返回不支持（前端用文件名占位）。

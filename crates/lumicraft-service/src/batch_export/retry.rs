@@ -95,6 +95,8 @@ impl EditorService {
         target_dir: Option<&PathBuf>,
         expected_attempt: Option<u64>,
     ) -> Result<(), ServiceError> {
+        // C22 D4/R18：退出先赢则不再接纳新重试（原票在办重试按身份另行纳入等待/停止）。
+        self.require_exit_admission()?;
         // 原批可能已终态：终态只留轻量原票，按另一条两段核验路径恢复。
         {
             let slot = lock(&self.batch)?;

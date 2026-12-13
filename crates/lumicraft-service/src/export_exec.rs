@@ -71,6 +71,16 @@ impl EditorService {
             journal.begin(&intent)?;
             // T12 子进程中断：意图已持久化、链接未发生。
             maybe_crash("after_intent");
+            // C22 D4/R20：尝试级发布门——持久意图之后、不可撤回链接之前仲裁停止。
+            // 停止先赢则收尾本次意图与暂存、不链接；不把物理暂存当成已发布。
+            if cancel() {
+                let _ = journal.settle(
+                    &key,
+                    &PublishSettlement::NotPublished("cancelled_before_link"),
+                );
+                journal.clear_in_flight(&key);
+                return Err(ServiceError::Cancelled("export"));
+            }
             let result = staged.publish(&faults, outcome);
             match &result {
                 Ok(_) => {

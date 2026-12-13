@@ -66,7 +66,7 @@ export function createExportController({
   }
 
   function formatScope(scope) {
-    return { current: "当前", selected: "所选", all: "整组" }[scope] ?? scope;
+    return { current: "当前", selected: "所选", all: "整组", stars: "星标" }[scope] ?? scope;
   }
 
   function renderManifest(value) {
@@ -189,7 +189,7 @@ export function createExportController({
       }
       renderManifest(null);
       const group = Boolean(captured.workspaceId);
-      for (const item of ["current", "selected", "all"]) {
+      for (const item of ["current", "selected", "all", "stars"]) {
         const scopeEl = doc.getElementById(`export-scope-${item}`);
         if (scopeEl) scopeEl.disabled = !group && item !== "current";
       }
@@ -200,6 +200,12 @@ export function createExportController({
       if (selectedCountEl) selectedCountEl.textContent = `所选 ${count} 张`;
       const allCountEl = doc.getElementById("export-scope-all-count");
       if (allCountEl) allCountEl.textContent = `整组 ${captured.entries.length} 张`;
+      // C22：零星标不可选「导出星标」，不回退为整组。
+      const starsCount = scopeIds(captured, "stars").length;
+      const starsEl = doc.getElementById("export-scope-stars");
+      const starsCountEl = doc.getElementById("export-scope-stars-count");
+      if (starsEl) starsEl.disabled = starsCount === 0;
+      if (starsCountEl) starsCountEl.textContent = `星标 ${starsCount} 张`;
       updateNote();
       refreshStart();
       el.dialog.hidden = false;

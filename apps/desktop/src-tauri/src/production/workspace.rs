@@ -59,21 +59,46 @@ pub fn prod_open(state: State<'_, ProdState>, path: String) -> Result<serde_json
     Ok(open_json(&state, Path::new(&path)))
 }
 
-/// C09：从显式多文件或文件夹进入组图。失败不改旧组，错误为稳定码。
+/// C09 / C22：从显式多文件或文件夹进入组图。失败不改旧组，错误为稳定码。
+///
+/// `source` 取 `single` / `files` / `directory`，决定本次星标初值：只有 `files`
+/// （手选多张）按去重入组条目打星。缺省按 `directory` 兼容旧调用。
 #[tauri::command]
 pub fn prod_workspace_open(
     state: State<'_, ProdState>,
     paths: Vec<String>,
+    source: Option<String>,
 ) -> Result<serde_json::Value, String> {
     state.ensure_archive();
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let open_source = match source.as_deref() {
+        Some("files") => lumicraft_service::OpenSource::Files,
+        Some("single") => lumicraft_service::OpenSource::Single,
+        _ => lumicraft_service::OpenSource::Directory,
+    };
     let group = state
         .service
-        .open_group(&paths)
+        .open_group_with_source(&paths, open_source)
         .map_err(|e| state.fail(e))?;
     let mut out = open_json(&state, Path::new(&paths[0]));
     out["workspace"] = group["workspace"].clone();
     Ok(out)
+}
+
+/// C22 D1：给同组一张照片打星／取消星标。前台带 `(workspaceId, starGeneration)`，
+/// 过期回执由服务按代次拒绝，不覆盖新状态。
+#[tauri::command]
+pub fn prod_workspace_star(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+    photo_id: String,
+    starred: bool,
+    expected_generation: u64,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .set_workspace_star(&workspace_id, &photo_id, starred, expected_generation)
+        .map_err(|e| state.fail(e))
 }
 
 /// C09：激活同组另一张；打不开时当前图保持不变。

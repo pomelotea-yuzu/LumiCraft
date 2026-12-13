@@ -222,3 +222,35 @@ test("UI03 R15 mixed manifest shows range/processable/unavailable and honest lab
   assert.equal(confirmButtonLabel(summary), "确认导出");
   assert.equal(confirmButtonLabel(manifestSummary({ rows: rows.slice(0, 2) })), "导出 2 张");
 });
+
+test("C22-03 星标范围独立：不改勾选，请求只声明范围种类", () => {
+  const s = state();
+  s.workspaceState.stars = ["p3", "p1"];
+  s.workspaceState.starGeneration = 5;
+  const captured = openExportContext(s);
+  assert.deepEqual(scopeIds(captured, "stars"), ["p1", "p3"], "按显示同序");
+  assert.deepEqual(scopeIds(captured, "selected"), ["p1", "p3"]);
+  const req = buildManifestRequest(captured, "stars", 7);
+  assert.deepEqual(req.scope, { scope: "stars" }, "不携带客户端星标 ID");
+  const full = buildExportRequest(captured, "stars", "png", "original", "/tmp/out");
+  assert.deepEqual(full.scope, { scope: "stars" });
+});
+
+test("C22-03 星标代次变化使旧面板与旧清单过期", () => {
+  const s = state();
+  s.workspaceState.stars = ["p1"];
+  s.workspaceState.starGeneration = 2;
+  const captured = openExportContext(s);
+  s.workspaceState.stars = ["p1"];
+  s.workspaceState.starGeneration = 3;
+  assert.equal(exportContextStale(captured, s), true, "改后又改回仍过期");
+  const manifest = {
+    workspaceId: "w2", currentPhotoId: "p1", activationId: 17, baseRevision: 4,
+    variantId: "v1", revisionToken: "r1", starGeneration: 2,
+    scope: { scope: "stars" }, rows: [{ photoId: "p1" }],
+  };
+  const fresh = openExportContext(s);
+  assert.equal(manifestStale(manifest, fresh, "stars"), true, "旧代次清单不得提交");
+  manifest.starGeneration = 3;
+  assert.equal(manifestStale(manifest, fresh, "stars"), false);
+});

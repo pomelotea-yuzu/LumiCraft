@@ -13,6 +13,9 @@ export function createWorkspaceState(workspace) {
     entries,
     currentId: workspace?.currentPhotoId ?? null,
     selected: [],
+    // C22：星标与勾选彼此独立；只认服务回执的权威有序集合与代次。
+    stars: (workspace?.starIds ?? []).filter((id) => entries.some((e) => e.photoId === id)),
+    starGeneration: workspace?.starGeneration ?? 0,
     view: "strip",
   };
 }
@@ -104,12 +107,38 @@ export function adoptActivation(state, info) {
   const selected = (state.selected ?? [])
     .filter((id) => order.has(id))
     .sort((a, b) => order.get(a) - order.get(b));
+  // C22：星标只认同组回执里的权威集合与代次；旧组/旧星标代次不覆盖新状态。
+  const incomingStars = incoming?.starIds ?? state.stars ?? [];
+  const starGeneration = incoming?.starGeneration ?? state.starGeneration ?? 0;
+  const stars = incomingStars.filter((id) => order.has(id));
   return {
     ...state,
     entries,
     currentId: incoming?.currentPhotoId ?? info?.currentPhotoId ?? state.currentId,
     selected,
+    stars,
+    starGeneration,
   };
+}
+
+/**
+ * C22 D1：合入一次打星回执。仅当组号与代次都匹配当前等待的意图才采用；
+ * 过期的回执原样返回，避免晚到的旧星标覆盖新状态。打星不动当前图与勾选。
+ */
+export function adoptStarReceipt(state, receipt, expectedGeneration) {
+  if (!receipt?.workspaceId || receipt.workspaceId !== state?.workspaceId) return state;
+  if (expectedGeneration !== state?.starGeneration) return state;
+  if (receipt.starGeneration === undefined) return state;
+  const known = new Set((state.entries ?? []).map((e) => e.photoId));
+  return {
+    ...state,
+    stars: (receipt.starIds ?? []).filter((id) => known.has(id)),
+    starGeneration: receipt.starGeneration,
+  };
+}
+
+export function starredPhotoIds(state) {
+  return (state?.stars ?? []).filter((id) => entryAt(state, id) !== null);
 }
 
 /** UI03 D1：两处视图共用的有序勾选计数文案。 */

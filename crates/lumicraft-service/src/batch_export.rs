@@ -59,8 +59,12 @@ impl OutputSize {
 #[serde(tag = "scope", rename_all = "camelCase")]
 pub enum ExportScope {
     Current,
-    Selected { selected_ids: Vec<String> },
+    Selected {
+        selected_ids: Vec<String>,
+    },
     All,
+    /// C22 D3：显式「导出星标」。只按服务侧本组星标有序集合展开，不收客户端 ID。
+    Stars,
 }
 
 /// 一次导出的接纳请求。路径只来自服务侧清单，前端只给 ID 与目标目录。
@@ -540,6 +544,7 @@ pub(super) fn resolve_scope(
             selected_ids.clone()
         }
         ExportScope::All => group.entries.iter().map(|e| e.photo_id.clone()).collect(),
+        ExportScope::Stars => group.stars.clone(),
     };
     if ids.is_empty() || ids.len() > MAX_GROUP_ITEMS {
         return Err(ServiceError::Fault("export.empty"));
@@ -636,6 +641,8 @@ mod tests {
                 entry("p1", "p1.png"),
                 entry("p2", "p2.png"),
             ],
+            stars: Vec::new(),
+            star_generation: 0,
         };
         let ids = resolve_scope(
             &workspace,

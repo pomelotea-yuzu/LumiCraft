@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   adoptActivation,
+  adoptStarReceipt,
   clearSelection,
   createWorkspaceState,
   isGroup,
@@ -9,6 +10,7 @@ import {
   markFailed,
   selectedCountLabel,
   selectedPhotoIds,
+  starredPhotoIds,
   stepPhotoId,
   toggleSelection,
 } from "./workspace_ui.js";
@@ -87,4 +89,45 @@ test("C09-04 上一张/下一张跳过坏项且首尾不循环", () => {
   assert.equal(stepPhotoId(markCurrent(state, "p1"), -1), null, "开头不循环");
   const retried = markCurrent(state, "p3", false);
   assert.equal(stepPhotoId(markCurrent(retried, "p2"), 1), "p3");
+});
+
+test("C22-01 星标与勾选独立：星标只认权威集合，勾选不动", () => {
+  const starred = createWorkspaceState({ ...fixture(), starIds: ["p1", "p3"], starGeneration: 2 });
+  assert.deepEqual(starredPhotoIds(starred), ["p1", "p3"]);
+  const picked = toggleSelection(starred, "p2");
+  assert.deepEqual(starredPhotoIds(picked), ["p1", "p3"], "勾选不改星标");
+  assert.deepEqual(selectedPhotoIds(picked), ["p2"], "星标不改勾选");
+  assert.equal(picked.currentId, "p1");
+});
+
+test("C22-01 过期星标回执不覆盖，当前代次回执合入", () => {
+  const state = createWorkspaceState({ ...fixture(), starIds: ["p1"], starGeneration: 3 });
+  const stale = adoptStarReceipt(state, { workspaceId: "w1", starIds: ["p2"], starGeneration: 4 }, 2);
+  assert.deepEqual(starredPhotoIds(stale), ["p1"], "意图代次过期不采用");
+  const otherGroup = adoptStarReceipt(state, { workspaceId: "w2", starIds: ["p2"], starGeneration: 4 }, 3);
+  assert.deepEqual(starredPhotoIds(otherGroup), ["p1"], "换组回执不覆盖");
+  const fresh = adoptStarReceipt(state, { workspaceId: "w1", starIds: ["p2", "p4"], starGeneration: 4 }, 3);
+  assert.deepEqual(starredPhotoIds(fresh), ["p2", "p4"]);
+  assert.equal(fresh.starGeneration, 4);
+  assert.equal(fresh.currentId, "p1", "打星不换图");
+  assert.deepEqual(fresh.selected, [], "打星不动勾选");
+});
+
+test("C22-01 同组激活保留星标并采用回执代次，换组重置", () => {
+  const state = createWorkspaceState({ ...fixture(), starIds: ["p1", "p4"], starGeneration: 5 });
+  const same = adoptActivation(state, {
+    workspaceId: "w1",
+    currentPhotoId: "p2",
+    workspace: {
+      workspaceId: "w1", currentPhotoId: "p2", entries: fixture().entries,
+      starIds: ["p1", "p4"], starGeneration: 6,
+    },
+  });
+  assert.deepEqual(starredPhotoIds(same), ["p1", "p4"]);
+  assert.equal(same.starGeneration, 6);
+  const swapped = adoptActivation(same, {
+    workspaceId: "w2",
+    workspace: { workspaceId: "w2", entries: fixture().entries, starIds: [], starGeneration: 0 },
+  });
+  assert.deepEqual(starredPhotoIds(swapped), [], "换组清空星标");
 });

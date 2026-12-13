@@ -23,6 +23,9 @@ export function openExportContext(state) {
     workspaceId: state.workspaceState?.workspaceId ?? state.workspaceExportId ?? null,
     currentId: state.workspaceState?.currentId ?? state.currentPhotoId ?? null,
     selected: [...(state.workspaceState?.selected ?? [])],
+    // C22：星标是独立范围；面板打开时固定代次，改星即旧面板过期。
+    stars: [...(state.workspaceState?.stars ?? [])],
+    starGeneration: state.workspaceState?.starGeneration ?? 0,
     sourceDir: state.sourceDir ?? null,
     baseRevision: state.revision ?? 0,
     variant: state.variant ?? null,
@@ -40,6 +43,8 @@ export function scopeIds(context, scope) {
     ids = [...context.selected];
   } else if (scope === "all") {
     ids = [...order];
+  } else if (scope === "stars") {
+    ids = [...context.stars];
   } else {
     return [];
   }
@@ -58,7 +63,9 @@ export function exportContextStale(captured, state) {
     now.baseRevision !== captured.baseRevision ||
     (now.variant?.variantId ?? null) !== (captured.variant?.variantId ?? null) ||
     (now.variant?.revisionToken ?? null) !== (captured.variant?.revisionToken ?? null) ||
-    now.selected.join("\u0000") !== captured.selected.join("\u0000")
+    now.selected.join("\u0000") !== captured.selected.join("\u0000") ||
+    now.stars.join("\u0000") !== captured.stars.join("\u0000") ||
+    now.starGeneration !== captured.starGeneration
   );
 }
 
@@ -101,6 +108,7 @@ export function buildExportRequest(captured, scope, format, size, directory) {
     // Selected 变体的字段是 selected_ids（serde 只改了变体名，未改字段名）。
     req.scope = { scope: "selected", selected_ids: ids };
   } else {
+    // C22：Stars 只声明范围种类，不携带客户端星标 ID；服务从权威状态展开。
     req.scope = { scope };
   }
   return req;
@@ -115,7 +123,9 @@ export function buildManifestRequest(captured, scope, intent) {
     activationId: Number(captured.session),
     scope: scope === "selected"
       ? { scope: "selected", selected_ids: scopeIds(captured, "selected") }
-      : { scope: "all" },
+      : scope === "stars"
+        ? { scope: "stars" }
+        : { scope: "all" },
     intent,
   };
 }
@@ -131,7 +141,9 @@ export function manifestStale(manifest, captured, scope) {
     (manifest.variantId ?? null) !== (captured.variant?.variantId ?? null) ||
     (manifest.revisionToken ?? null) !== (captured.variant?.revisionToken ?? null)
   ) return true;
-  const expected = scope === "all" ? scopeIds(captured, "all") : scopeIds(captured, "selected");
+  // C22：Stars 清单钉住准备时的星标代次；改了又改回也必须重确认。
+  if (scope === "stars" && manifest.starGeneration !== captured.starGeneration) return true;
+  const expected = scopeIds(captured, scope === "stars" ? "stars" : (scope === "all" ? "all" : "selected"));
   const actual = (manifest.rows ?? []).map((row) => row.photoId);
   return expected.length !== actual.length || expected.some((id, i) => id !== actual[i]);
 }

@@ -19,6 +19,9 @@ pub enum ExportProbePoint {
     RetryBeforeTake,
     /// FIX05：严格读快照已建立、尚未原子安装批位之前。
     ManifestFrozenBeforeInstall,
+    /// C22 D4/R05：批项已领取、本尝试取消位已初始化，尚未开始执行之前。
+    /// 只用于定向测试：此时发停止，验证已领取项不被发布且停止位不被清掉。
+    TicketClaimedBeforeExecute,
 }
 
 #[derive(Debug, Default)]

@@ -24,6 +24,13 @@ use lumicraft_io::{AlphaHandling, to_srgb8};
 #[derive(Debug, Clone)]
 pub struct CompareView {
     pub info: VariantEntry,
+    /// C22 D2：本侧独立源（同图方案两侧共享，双照片两侧各自准备）。
+    pub session: Arc<Session>,
+    /// C22 D2/R12：本侧照片 ID 与展示名；开场回执逐侧给出。
+    pub photo_id: String,
+    pub file_name: String,
+    /// 本侧裁后 O 尺寸（100% 平移限位按本侧，不借当前画布）。
+    pub o_size: (u32, u32),
     pub snapshot: ImagingSnapshot,
     pub inputs: Vec<Arc<lumicraft_core::BoundInput>>,
     /// 本侧确认快照冻结的 LUT 持有者；不读当前试用或对侧资源。
@@ -41,6 +48,10 @@ pub struct CompareView {
     pub makeup_slot: Option<lumicraft_core::MakeupSlot>,
     /// 本侧确认快照冻结的主体／天空覆盖；两侧互不读取活态槽。
     pub auto: Option<crate::auto_mask::AutoAttachment>,
+    /// C22 D2/R11：本侧确认快照冻结的合成附件；两侧互不读取活态栈。
+    pub composition: Option<crate::compositing::CompositionAttachment>,
+    /// C22 D2/R11：本侧确认快照冻结的景深附件；两侧互不读取活态深度。
+    pub lens: Option<crate::lens::LensAttachment>,
     /// 本侧已接纳的最大意图；对侧推进不影响这里。
     pub intent_high: u64,
 }
@@ -52,7 +63,6 @@ pub struct CompareState {
     pub open_generation: u64,
     /// 开场时冻结的原激活；安装会话后原激活失效时旧开场的准备必须作废。
     pub activation_id: u64,
-    pub session: Arc<Session>,
     pub views: [CompareView; 2],
 }
 
@@ -66,22 +76,106 @@ pub struct CompareOpen {
     pub activation_id: u64,
 }
 
+/// C22 双照片比较开场回执：逐侧身份与可用性，任一侧坏不影响另一侧。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparePhotosOpen {
+    pub session_id: u64,
+    pub left: CompareViewInfo,
+    pub right: CompareViewInfo,
+    pub activation_id: u64,
+    /// 至少一侧可用才安装会话；两侧都不可用为 false。
+    pub installed: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompareViewInfo {
     pub variant_id: String,
     pub name: String,
     pub revision: u64,
+    /// C22 D2/R12：逐侧 photographic 身份与裁后尺寸；不可用侧 reason 有值。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub o_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub o_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// C22 D2/R12：确认身份（方案 + 修订 token），供「续修」核确切目标。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_token: Option<String>,
 }
 
+/// 双照片开场逐侧准备结果：Ok 为可用视图，Err 为（原因，不可用回执）。
+type PreparedSide = Result<(CompareView, CompareViewInfo), (&'static str, CompareViewInfo)>;
+
 impl EditorService {
+    /// 把一个已冻结的 `CompareView` 解析出全部附件（外部输入、LUT、人物、皮肤、
+    /// 形变、美妆、主体/天空、合成、景深），并编成该侧完整绑定。C22 D2/R11：
+    /// 比较与正式单栏必须用同一份完整绑定，不再漏掉合成与景深。
+    fn prepare_view_attachments(&self, view: &mut CompareView) -> Result<(), ServiceError> {
+        let inputs = self.prepare_external(&view.snapshot.external_refs)?;
+        let local_lut = self.prepare_local_lut(&view.snapshot)?;
+        let person = crate::person::resolve_person_attachment(self, &view.snapshot)?;
+        let skin = crate::skin::resolve_skin_attachment(
+            self,
+            &view.snapshot,
+            view.skin_slot.as_ref(),
+            person.as_ref(),
+        )?;
+        let warp = crate::warp::resolve_warp_attachment(
+            self,
+            &view.snapshot,
+            view.warp_slot.as_ref(),
+            person.as_ref(),
+        )?;
+        let makeup = crate::makeup::resolve_makeup_attachment(
+            self,
+            &view.snapshot,
+            view.makeup_slot.as_ref(),
+            person.as_ref(),
+        )?;
+        let auto = crate::auto_mask::resolve_auto_attachments(self, &view.snapshot)?;
+        // 合成绑定：主体消费者复用本侧已解析的自动区，素材按本侧快照绑定。
+        let composition = self.resolve_composition_binding(
+            &view.snapshot,
+            auto.as_ref().map_or(&[][..], |a| a.bindings.as_slice()),
+            view.session.source().effective_size,
+        )?;
+        // 深度绑定：按本侧快照的确认焦点/强度解析，坏档 fail closed。
+        let lens = self.resolve_lens_attachment(&view.snapshot)?;
+        view.inputs = inputs;
+        view.local_lut = local_lut;
+        view.person = person;
+        view.skin = skin;
+        view.warp = warp;
+        view.makeup = makeup;
+        view.auto = auto;
+        view.composition = composition;
+        view.lens = lens;
+        Ok(())
+    }
+
     /// 开场：两套已存方案必须属于当前同一原片；读档失败时旧会话不变。
     pub fn compare_open(&self, left_id: &str, right_id: &str) -> Result<CompareOpen, ServiceError> {
         if left_id == right_id {
             return Err(ServiceError::Fault("compare.same_variant"));
         }
-        let (binding, session, archive, activation) = {
+        let (binding, session, archive, activation, photo_id, file_name) = {
             let state = lock(&self.state)?;
+            let group = state.workspace.clone();
+            let current = group
+                .as_ref()
+                .and_then(|g| g.current.clone())
+                .unwrap_or_default();
+            let name = group
+                .as_ref()
+                .and_then(|g| g.find(&current))
+                .map_or_else(|| current.clone(), |e| e.name.clone());
             (
                 state
                     .binding
@@ -91,10 +185,13 @@ impl EditorService {
                 self.archive_handle()
                     .ok_or(ServiceError::Fault("archive.detached"))?,
                 state.activation_id,
+                current,
+                name,
             )
         };
         let kind: SourceKind = session.source.source_kind();
         let extent = session.source.effective_size;
+        let o_size = Self::o_size_of(&session, extent);
         let mut views = Vec::with_capacity(2);
         for id in [left_id, right_id] {
             let Lookup::Matched(record) =
@@ -117,6 +214,10 @@ impl EditorService {
             };
             views.push(CompareView {
                 info,
+                session: Arc::clone(&session),
+                photo_id: photo_id.clone(),
+                file_name: file_name.clone(),
+                o_size,
                 snapshot: self.capture_external(&snapshot),
                 inputs: Vec::new(),
                 local_lut: None,
@@ -128,45 +229,13 @@ impl EditorService {
                 makeup: None,
                 makeup_slot: record.document.makeup.clone(),
                 auto: None,
+                composition: None,
+                lens: None,
                 intent_high: 0,
             });
         }
-        let mut prepared = Vec::new();
-        for view in &views {
-            let inputs = self.prepare_external(&view.snapshot.external_refs)?;
-            let local_lut = self.prepare_local_lut(&view.snapshot)?;
-            let person = crate::person::resolve_person_attachment(self, &view.snapshot)?;
-            let skin = crate::skin::resolve_skin_attachment(
-                self,
-                &view.snapshot,
-                view.skin_slot.as_ref(),
-                person.as_ref(),
-            )?;
-            let warp = crate::warp::resolve_warp_attachment(
-                self,
-                &view.snapshot,
-                view.warp_slot.as_ref(),
-                person.as_ref(),
-            )?;
-            let makeup = crate::makeup::resolve_makeup_attachment(
-                self,
-                &view.snapshot,
-                view.makeup_slot.as_ref(),
-                person.as_ref(),
-            )?;
-            let auto = crate::auto_mask::resolve_auto_attachments(self, &view.snapshot)?;
-            prepared.push((inputs, local_lut, person, skin, warp, makeup, auto));
-        }
-        for (view, (inputs, local_lut, person, skin, warp, makeup, auto)) in
-            views.iter_mut().zip(prepared)
-        {
-            view.inputs = inputs;
-            view.local_lut = local_lut;
-            view.person = person;
-            view.skin = skin;
-            view.warp = warp;
-            view.makeup = makeup;
-            view.auto = auto;
+        for view in &mut views {
+            self.prepare_view_attachments(view)?;
         }
         let id = self
             .activation_seq
@@ -177,16 +246,8 @@ impl EditorService {
         };
         let open = CompareOpen {
             session_id: id,
-            left: CompareViewInfo {
-                variant_id: left.info.variant_id.clone(),
-                name: left.info.name.clone(),
-                revision: left.info.revision,
-            },
-            right: CompareViewInfo {
-                variant_id: right.info.variant_id.clone(),
-                name: right.info.name.clone(),
-                revision: right.info.revision,
-            },
+            left: Self::view_info(&left),
+            right: Self::view_info(&right),
             activation_id: activation,
         };
         // 慢准备（读档／解码）期间原激活可能已变；安装前复核开场仍有效。
@@ -201,10 +262,358 @@ impl EditorService {
             id,
             open_generation: id,
             activation_id: activation,
-            session,
             views: [left, right],
         });
         Ok(open)
+    }
+
+    /// 本侧裁后 O 尺寸：构图网格 + 裁框算出输出尺寸；非法文档回落到有效尺寸。
+    fn o_size_of_snapshot(
+        source: &lumicraft_io::SourceRef,
+        snapshot: &ImagingSnapshot,
+    ) -> (u32, u32) {
+        let extent = source.effective_size;
+        let geometry = lumicraft_core::FrameGeometry::new(
+            lumicraft_core::Extent::new(extent.0, extent.1),
+            snapshot.framing,
+            snapshot.crop,
+        );
+        geometry.map_or(extent, |g| {
+            let output = g.output();
+            (output.width, output.height)
+        })
+    }
+
+    /// 兼容同图方案的 O 尺寸入口（无 snap，按有效尺寸）。
+    fn o_size_of(session: &Session, extent: (u32, u32)) -> (u32, u32) {
+        let _ = session;
+        extent
+    }
+
+    /// 由视图构造逐侧开场信息。
+    fn view_info(view: &CompareView) -> CompareViewInfo {
+        CompareViewInfo {
+            variant_id: view.info.variant_id.clone(),
+            name: view.info.name.clone(),
+            revision: view.info.revision,
+            photo_id: Some(view.photo_id.clone()),
+            file_name: Some(view.file_name.clone()),
+            o_width: Some(view.o_size.0),
+            o_height: Some(view.o_size.1),
+            reason: None,
+            revision_token: Some(view.info.revision_token.clone()),
+        }
+    }
+
+    /// 构造一个「不可用侧」的开场信息（R12：一侧坏档不影响另一侧）。
+    fn unavailable_view_info(photo_id: &str, name: &str, reason: &'static str) -> CompareViewInfo {
+        CompareViewInfo {
+            variant_id: String::new(),
+            name: name.to_string(),
+            revision: 0,
+            photo_id: Some(photo_id.to_string()),
+            file_name: Some(name.to_string()),
+            o_width: None,
+            o_height: None,
+            reason: Some(reason),
+            revision_token: None,
+        }
+    }
+
+    /// C22 D2 双照片比较开场：按组内 `photo_id` 定位两张**不同**照片，各自以确认方案
+    /// 与资源只读渲染。当前侧从一致的会话快照取真实源与账本；非当前侧走限额验源与
+    /// 严格当前指针／修订判定，只有明确正常无档才取基线。任一侧失败不影响另一侧。
+    ///
+    /// # Errors
+    ///
+    /// 组不符、两张同 ID、激活事务忙或会话约束不满足时返回稳定错误码。
+    pub fn compare_open_photos(
+        &self,
+        workspace_id: &str,
+        left_photo_id: &str,
+        right_photo_id: &str,
+    ) -> Result<ComparePhotosOpen, ServiceError> {
+        if left_photo_id == right_photo_id {
+            return Err(ServiceError::Fault("compare.same_photo"));
+        }
+        // 开场代次在慢准备前登记：关闭／激活／换组使旧准备作废（D2/R13）。
+        let open_generation = self
+            .activation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (activation, group, current_session, current_binding, current_variant) = {
+            let state = lock(&self.state)?;
+            if state
+                .workspace
+                .as_ref()
+                .is_none_or(|g| g.id != workspace_id)
+            {
+                return Err(ServiceError::Stale("compare.workspace"));
+            }
+            let can_open = state.session.is_some()
+                && !self.sync_occupies(left_photo_id)
+                && !self.sync_occupies(right_photo_id);
+            if !can_open {
+                return Err(ServiceError::Busy("compare.photo"));
+            }
+            // 当前侧权威来源：会话、绑定、方案身份；账本需在快照里核对。
+            state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let binding = state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let variant = state.variant.clone();
+            (
+                state.activation_id,
+                state
+                    .workspace
+                    .clone()
+                    .ok_or(ServiceError::Fault("workspace.none"))?,
+                session,
+                binding,
+                variant,
+            )
+        };
+
+        let mut prepared: Vec<PreparedSide> = Vec::with_capacity(2);
+        for photo_id in [left_photo_id, right_photo_id] {
+            let Some(entry) = group.find(photo_id).cloned() else {
+                prepared.push(Err((
+                    "compare.photo_missing",
+                    Self::unavailable_view_info(photo_id, photo_id, "compare.photo_missing"),
+                )));
+                continue;
+            };
+            match self.prepare_compare_side(
+                &entry,
+                photo_id == group.current.as_deref().unwrap_or_default(),
+                &current_session,
+                &current_binding,
+                current_variant.as_ref(),
+                open_generation,
+            ) {
+                Ok(view) => {
+                    let info = Self::view_info(&view);
+                    prepared.push(Ok((view, info)));
+                }
+                Err(reason) => {
+                    prepared.push(Err((
+                        reason,
+                        Self::unavailable_view_info(photo_id, &entry.name, reason),
+                    )));
+                }
+            }
+        }
+        // 慢准备结束后复核：激活／组变化则整次作废，不安装半份会话。
+        {
+            let state = lock(&self.state)?;
+            if state.activation_id != activation
+                || state
+                    .workspace
+                    .as_ref()
+                    .is_none_or(|g| g.id != workspace_id)
+            {
+                return Err(ServiceError::Stale("compare_activation"));
+            }
+        }
+        let left = prepared.remove(0);
+        let right = prepared.remove(0);
+        // 两侧都不可用不安装会话，直接回执原因。
+        let both_unavailable = left.is_err() && right.is_err();
+        let session_id = open_generation;
+        let info_of = |result: &PreparedSide| match result {
+            Ok((_, info)) | Err((_, info)) => info.clone(),
+        };
+        let left_info = info_of(&left);
+        let right_info = info_of(&right);
+        if !both_unavailable {
+            let mk_view = |result: Result<(CompareView, CompareViewInfo), _>| match result {
+                Ok((view, _)) => view,
+                Err(_) => Self::placeholder_view(&current_session),
+            };
+            *lock(&self.compare)? = Some(CompareState {
+                id: session_id,
+                open_generation,
+                activation_id: activation,
+                views: [mk_view(left), mk_view(right)],
+            });
+        }
+        Ok(ComparePhotosOpen {
+            session_id,
+            left: left_info,
+            right: right_info,
+            activation_id: activation,
+            installed: !both_unavailable,
+        })
+    }
+
+    /// 准备一侧：当前侧用会话内真实账本；非当前侧限额验源 + 严格当前指针读档。
+    #[allow(clippy::too_many_arguments, reason = "逐侧上下文字段均为只读冻结输入")]
+    fn prepare_compare_side(
+        &self,
+        entry: &crate::WorkspaceEntry,
+        is_current: bool,
+        current_session: &Arc<Session>,
+        current_binding: &crate::archive::SourceBinding,
+        current_variant: Option<&crate::VariantIdentity>,
+        open_generation: u64,
+    ) -> Result<CompareView, &'static str> {
+        if is_current {
+            let state = lock(&self.state).map_err(|_| "compare.state")?;
+            let snapshot = state.committed.clone().ok_or("compare.no_snapshot")?;
+            let info = VariantEntry {
+                variant_id: current_variant.map_or_else(String::new, |v| v.variant_id.clone()),
+                name: current_variant.map_or_else(String::new, |v| v.name.clone()),
+                revision: snapshot.revision,
+                revision_token: current_variant
+                    .map_or_else(String::new, |v| v.revision_token.clone()),
+                current: true,
+            };
+            let o_size = Self::o_size_of_snapshot(current_session.source(), &snapshot);
+            drop(state);
+            let mut view = CompareView {
+                info,
+                session: Arc::clone(current_session),
+                photo_id: entry.photo_id.clone(),
+                file_name: entry.name.clone(),
+                o_size,
+                snapshot: self.capture_external(&snapshot),
+                inputs: Vec::new(),
+                local_lut: None,
+                person: None,
+                skin: None,
+                skin_slot: None,
+                warp: None,
+                warp_slot: None,
+                makeup: None,
+                makeup_slot: None,
+                auto: None,
+                composition: None,
+                lens: None,
+                intent_high: 0,
+            };
+            let _ = (current_binding, open_generation);
+            self.prepare_view_attachments(&mut view)
+                .map_err(|_| "compare.attach")?;
+            return Ok(view);
+        }
+        // 非当前侧：限额验源 → 严格当前指针 → 严格行读取，只有明确 NoRecord 取基线。
+        let prepared = self
+            .prepare_source(&entry.path)
+            .map_err(|_| "source.unavailable")?;
+        let binding = prepared.binding;
+        let archive = self.archive_handle().ok_or("archive.detached")?;
+        let headers = archive
+            .strict_headers(std::slice::from_ref(&binding))
+            .map_err(|_| "archive.unreadable")?;
+        let header = headers.into_iter().next().ok_or("archive.unreadable")?;
+        let (document, revision, info) = match header {
+            crate::archive::StrictHeader::NoRecord => (
+                lumicraft_core::EditDocument::baseline(),
+                0,
+                VariantEntry {
+                    variant_id: String::new(),
+                    name: String::new(),
+                    revision: 0,
+                    revision_token: String::new(),
+                    current: false,
+                },
+            ),
+            crate::archive::StrictHeader::Confirmed {
+                variant_id: id,
+                variant_name,
+                revision: rev,
+                revision_token: token,
+            } => {
+                let kind = prepared.session.source.source_kind();
+                let extent = prepared.session.source.effective_size;
+                let Lookup::Matched(record) = archive
+                    .lookup_variant(&binding, Some(&id), kind, extent, true)
+                    .map_err(|_| "archive.unreadable")?
+                else {
+                    return Err("variant.stale");
+                };
+                if record.revision_token != token {
+                    return Err("variant.stale");
+                }
+                (
+                    record.document,
+                    record.revision,
+                    VariantEntry {
+                        variant_id: id,
+                        name: variant_name,
+                        revision: rev,
+                        revision_token: token,
+                        current: false,
+                    },
+                )
+            }
+            crate::archive::StrictHeader::Unavailable(code) => return Err(code),
+        };
+        let snapshot =
+            lumicraft_io::snapshot_with_document(&prepared.session.source, &document, revision);
+        snapshot.validate_params().map_err(|_| "compare.invalid")?;
+        let o_size = Self::o_size_of_snapshot(prepared.session.source(), &snapshot);
+        let mut view = CompareView {
+            info,
+            session: Arc::clone(&prepared.session),
+            photo_id: entry.photo_id.clone(),
+            file_name: entry.name.clone(),
+            o_size,
+            snapshot: self.capture_external(&snapshot),
+            inputs: Vec::new(),
+            local_lut: None,
+            person: None,
+            skin: None,
+            skin_slot: document.skin.clone(),
+            warp: None,
+            warp_slot: document.warp.clone(),
+            makeup: None,
+            makeup_slot: document.makeup.clone(),
+            auto: None,
+            composition: None,
+            lens: None,
+            intent_high: 0,
+        };
+        let _ = open_generation;
+        self.prepare_view_attachments(&mut view)
+            .map_err(|_| "compare.attach")?;
+        Ok(view)
+    }
+
+    /// 不可用侧占位视图：source 复用当前会话，但 `compare_frame` 按无确认身份拒绝取帧。
+    fn placeholder_view(session: &Arc<Session>) -> CompareView {
+        CompareView {
+            info: VariantEntry {
+                variant_id: String::new(),
+                name: String::new(),
+                revision: 0,
+                revision_token: String::new(),
+                current: false,
+            },
+            session: Arc::clone(session),
+            photo_id: String::new(),
+            file_name: String::new(),
+            o_size: (0, 0),
+            snapshot: lumicraft_io::snapshot_with_document(
+                session.source(),
+                &lumicraft_core::EditDocument::baseline(),
+                0,
+            ),
+            inputs: Vec::new(),
+            local_lut: None,
+            person: None,
+            skin: None,
+            skin_slot: None,
+            warp: None,
+            warp_slot: None,
+            makeup: None,
+            makeup_slot: None,
+            auto: None,
+            composition: None,
+            lens: None,
+            intent_high: 0,
+        }
     }
 
     /// 单侧取片：只有本侧更新的意图能替换本侧上一帧；另一侧不受影响。
@@ -238,8 +647,13 @@ impl EditorService {
             if intent <= state.views[side].intent_high {
                 return Err(ServiceError::Stale("compare_intent"));
             }
+            // C22 D2：不可用侧占位视图不得取帧，也不得用对侧/旧帧替代。
+            if state.views[side].photo_id.is_empty() {
+                return Err(ServiceError::Fault("compare.side_unavailable"));
+            }
+            // C22 D2：取本侧独立源，不再固定用会话共享 session。
             (
-                Arc::clone(&state.session),
+                Arc::clone(&state.views[side].session),
                 state.views[side].clone(),
                 state.open_generation,
             )
@@ -254,19 +668,41 @@ impl EditorService {
             TaskPriority::Normal,
             Duration::from_secs(2),
         )?;
-        let plan = RenderPlan::compile_with_auto_masks(
-            &view.snapshot,
-            target,
-            &view.inputs,
-            view.person.as_ref().map(|attachment| &attachment.binding),
-            view.local_lut.as_ref(),
-            view.skin.as_ref().map(|attachment| &attachment.binding),
-            view.warp.as_ref().map(|attachment| &attachment.binding),
-            view.makeup.as_ref().map(|attachment| &attachment.binding),
-            view.auto
-                .as_ref()
-                .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
-        )?;
+        let auto_bindings = view
+            .auto
+            .as_ref()
+            .map_or(&[][..], |attachment| attachment.bindings.as_slice());
+        // C22 D2/R11：完整绑定编计划，合成/景深都在内；与 render 内部按同一快照
+        // 解析出的绑定一致，避免有效合成时 plan_id 失配或漏掉确认的虚化。
+        let plan = if view.lens.is_some() || view.composition.is_some() {
+            RenderPlan::compile_with_lens_blur(
+                &view.snapshot,
+                target,
+                &view.inputs,
+                view.person.as_ref().map(|attachment| &attachment.binding),
+                view.local_lut.as_ref(),
+                view.skin.as_ref().map(|attachment| &attachment.binding),
+                view.warp.as_ref().map(|attachment| &attachment.binding),
+                view.makeup.as_ref().map(|attachment| &attachment.binding),
+                auto_bindings,
+                view.composition
+                    .as_ref()
+                    .map(|attachment| &attachment.binding),
+                view.lens.as_ref().map(|attachment| &attachment.ops),
+            )?
+        } else {
+            RenderPlan::compile_with_auto_masks(
+                &view.snapshot,
+                target,
+                &view.inputs,
+                view.person.as_ref().map(|attachment| &attachment.binding),
+                view.local_lut.as_ref(),
+                view.skin.as_ref().map(|attachment| &attachment.binding),
+                view.warp.as_ref().map(|attachment| &attachment.binding),
+                view.makeup.as_ref().map(|attachment| &attachment.binding),
+                auto_bindings,
+            )?
+        };
         let delivered = self.render(
             &session.source,
             &bytes,
@@ -282,7 +718,7 @@ impl EditorService {
             view.warp.as_ref().map(|attachment| &attachment.binding),
             view.makeup.as_ref().map(|attachment| &attachment.binding),
             view.auto.as_ref(),
-            None,
+            view.lens.as_ref(),
         )?;
         let expected = u64::from(delivered.image.width())
             .checked_mul(u64::from(delivered.image.height()))

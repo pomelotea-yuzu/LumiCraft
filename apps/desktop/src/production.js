@@ -62,6 +62,7 @@ import {
 import { acceptsResult, projectBatch, projectSync } from "./task_panel.js";
 import {
   adoptActivation,
+  adoptStarReceipt,
   createWorkspaceState,
   isGroup,
   markCurrent,
@@ -84,6 +85,12 @@ import { createStyleController } from "./style_controller.js";
 import { createFilmController } from "./film_controller.js";
 import { createLensController } from "./lens_controller.js";
 import { createLeaveController } from "./leave_controller.js";
+import {
+  adoptExitIntent,
+  canChoose,
+  createExitState,
+  exitPrompt,
+} from "./exit_controller.js";
 import { createTaskController } from "./task_controller.js";
 import { createOverlayRenderer } from "./overlay_renderer.js";
 import { createWorkspaceView } from "./workspace_view.js";
@@ -271,6 +278,9 @@ const workspaceView = createWorkspaceView({
   onWorkspaceChange: (next) => { state.workspaceState = next; },
   onGridChange: (on) => setGridOpen(on),
   onActivate: (id) => activateGroupPhoto(id),
+  onStar: (id, starred) => { void toggleWorkspaceStar(id, starred); },
+  onCompareView: (leftId, rightId) => { void openPhotoCompare(leftId, rightId); },
+  onCompareCancel: () => { /* 选取模式自身已退出，状态在 view 内 */ },
   openTopLayer,
   closeTopLayer,
 });
@@ -323,6 +333,8 @@ const state = {
   variant: null,
   compareSession: null,
   compareIntent: [0, 0],
+  // C22 D2：双照片比较——独立会话、左右照片身份、视窗模式与两侧 O 尺寸。
+  photoCompare: null,
   size: { width: 0, height: 0 },
   doc: { global: {}, crop: null, local_regions: [], repair_spots: [] },
   draft: null,
@@ -408,6 +420,65 @@ const leaveController = createLeaveController({
   defaultResume: () => pickAndOpen,
   status,
   fail,
+});
+
+// C22 D4/T09：有在办出片时的退出确认；等待/停止/留下共用后端代次仲裁。
+const exitEl = {
+  dialog: document.getElementById("exit-dialog"),
+  text: document.getElementById("exit-text"),
+  wait: document.getElementById("exit-wait"),
+  stop: document.getElementById("exit-stop"),
+  stay: document.getElementById("exit-stay"),
+};
+let exitState = createExitState();
+
+function closeExitDialog() {
+  exitEl.dialog.dataset.open = "0";
+  exitState = createExitState();
+}
+
+/** 选择后按权威回执推进：等待/停止落定走保存门，留下只解除本轮。 */
+async function chooseExit(choice) {
+  if (!canChoose(exitState, exitState.generation)) return;
+  const generation = exitState.generation;
+  exitEl.dialog.dataset.open = "0";
+  try {
+    await invoke("prod_exit_choose", { generation, choice });
+    if (choice === "stay") {
+      exitState = createExitState();
+      status("已留下：任务与编辑保持原状");
+      return;
+    }
+    // 等待/停止：任务落定后推进保存门；保存通过才回入与原发起类型一致的原生终结。
+    status(choice === "stop" ? "正在停止未发布任务…" : "等待在办任务落定…");
+    await invoke("prod_exit_tasks_settled", { generation });
+    // 既有保存守门：拦下时留给 leave 控制器处理，不放行原生终结。
+    const leaveVerdict = await invoke("prod_leave_request");
+    if (leaveVerdict?.status === "waiting" || leaveVerdict?.status === "blocked") {
+      exitState = createExitState();
+      status("编辑尚未保存，请先处理保存");
+      return;
+    }
+    const finalVerdict = await invoke("prod_exit_final", { generation, finalClose: true });
+    exitState = createExitState();
+    if (finalVerdict?.status === "save-gate" || finalVerdict?.status === "granted") {
+      // 一次性许可回入原发起的终结类型（⌘Q 退出应用、关窗关闭窗口）。
+      await invoke("prod_exit_perform", { generation }).catch((e) => fail(e?.message || String(e)));
+    }
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+exitEl.wait.addEventListener("click", () => { void chooseExit("wait"); });
+exitEl.stop.addEventListener("click", () => { void chooseExit("stop"); });
+exitEl.stay.addEventListener("click", () => { void chooseExit("stay"); });
+
+listen("prod-exit", (event) => {
+  exitState = adoptExitIntent(exitState, event.payload);
+  if (exitState.status !== "need-choice") return;
+  exitEl.text.textContent = exitPrompt(exitState.kind, exitState.activeTask);
+  exitEl.dialog.dataset.open = "1";
 });
 
 // 冻结在预览发令处、按帧 key 关联；成功绘制并取证后立刻删除，不留第二份像素。
@@ -2577,7 +2648,12 @@ window.addEventListener("keydown", (event) => {
   if (top.kind === "escape") {
     event.preventDefault();
     event.stopPropagation();
-    if (state.topLayer === gridEl) setGridOpen(false);
+    // C22 R03：比较查看层 Esc 只退一层回网格，不连网格一起收起、不切图。
+    if (state.photoCompare && state.topLayer === variantPair) {
+      closePhotoCompare().catch((e) => fail(e?.message || String(e)));
+    } else if (state.topLayer === gridEl && workspaceView.isCompareSelecting?.()) {
+      workspaceView.cancelCompareSelection?.();
+    } else if (state.topLayer === gridEl) setGridOpen(false);
     else if (state.topLayer === c10DialogEl) {
       c10DialogEl.hidden = true;
       state.c10Confirm = null;
@@ -3122,6 +3198,9 @@ async function adoptOpenInfo(info, path) {
     state.taskId = null;
     exportController.clearTaskState();
     state.compare = false;
+    // C22：换组/激活使旧比较会话作废（不在此发命令，服务侧按激活代次拒绝旧帧）。
+    state.photoCompare = null;
+    variantPair.dataset.open = "0";
     state.serviceFrozen = false;
     state.historyOn = { undo: false, redo: false };
     syncCompareButton();
@@ -3222,15 +3301,36 @@ async function pickGroup(directory) {
       await keepCurrentSession(state.sourceId ? "已取消选择，仍在使用原来的照片" : "已取消选择");
       return;
     }
-    await openWorkspacePaths(paths);
+    // C22 D1：手选多个文件才按入组条目打星；目录打开不打星。
+    await openWorkspacePaths(paths, directory ? "directory" : (paths.length > 1 ? "files" : "single"));
   } catch (error) {
     fail(`${error?.message || error}：组图未打开${state.sourceId ? "，仍在使用原来的照片" : ""}`);
     await keepCurrentSession();
   }
 }
 
-async function openWorkspacePaths(paths) {
-  const info = await invoke("prod_workspace_open", { paths });
+/** C22 D1：打星/取消星标，走服务乐观代次核验；回执按意图代次合入，过期不覆盖。 */
+async function toggleWorkspaceStar(photoId, starred) {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId) return;
+  const expected = ws.starGeneration ?? 0;
+  try {
+    const receipt = await invoke("prod_workspace_star", {
+      workspaceId: ws.workspaceId,
+      photoId,
+      starred,
+      expectedGeneration: expected,
+    });
+    state.workspaceState = adoptStarReceipt(ws, receipt, expected);
+    workspaceView.render();
+  } catch (error) {
+    // 过期回执只刷新权威状态，不把打星失败误报成编辑错误。
+    fail(`${error?.message || error}：星标未更新`);
+  }
+}
+
+async function openWorkspacePaths(paths, source = "directory") {
+  const info = await invoke("prod_workspace_open", { paths, source });
   // C26：组图也要记住当前原片的规范路径，方案条与方案回执都按它归属。
   state.sourcePath = info.sourceDir && info.fileName
     ? `${info.sourceDir}/${info.fileName}`
@@ -3248,6 +3348,12 @@ async function performGroupActivation(photoId) {
   state.sourcePath = sourcePath;
   await adoptOpenInfo(info, sourcePath);
   if (state.gridOpen) setGridOpen(false);
+  // C22 R02：从网格开图成功后，优先聚焦当前图在星标照片条的可见卡片，
+  // 不在照片条（未打星）则回退到可见的「展开选图」。
+  const stripCard = document.querySelector(
+    `#strip-slot [data-photo-card="${photoId}"] [data-open-photo]`,
+  );
+  (stripCard ?? document.getElementById("grid-open"))?.focus?.();
   status("已切换照片");
 }
 
@@ -3842,6 +3948,121 @@ async function continueVariantCompare(side) {
   }
 }
 
+// ---- C22 D2/D3：同组两张不同照片的并排比较 ----
+/** 双照片取帧：复用比较帧协议与收包 ACK，左右独立意图，逐侧核会话/侧别/意图。 */
+async function refreshPhotoCompareFrames() {
+  const pc = state.photoCompare;
+  if (!pc) return;
+  const mode = pc.view === "full100" ? "full100" : "fit";
+  for (const side of [0, 1]) {
+    const canvas = document.getElementById(side === 0 ? "variant-left-canvas" : "variant-right-canvas");
+    const rect = canvas.getBoundingClientRect();
+    const intent = ++state.compareIntent[side];
+    const width = Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1)));
+    const height = Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1)));
+    const info = side === 0 ? pc.left : pc.right;
+    if (info.reason) continue; // 不可用侧不取帧、不用对侧或旧帧替代。
+    try {
+      const bytes = await withFrameAck(
+        invoke("prod_variant_compare_frame", {
+          req: {
+            sessionId: pc.sessionId, side, intent, mode, width, height,
+            x: pc.origin[side].x, y: pc.origin[side].y,
+          },
+        }),
+        (key) => invoke("prod_frame_ack", { key }),
+        `compare:${pc.sessionId}:${side}:${intent}`,
+      );
+      if (state.photoCompare !== pc || pc.sessionId !== state.photoCompare.sessionId) continue;
+      drawCompareSide(side, canvas, bytes, {
+        sessionId: pc.sessionId, side, intent, maxWidth: width, maxHeight: height,
+      });
+    } catch (error) {
+      // 单侧失败只标该侧，不遮掉另一侧；状态行说明原因。
+      status(`${info.fileName || "一侧"}：${error?.message || error}`);
+    }
+  }
+}
+
+async function openPhotoCompare(leftId, rightId) {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId) return;
+  if (state.compareSession) await closeVariantCompare();
+  await closePhotoCompare();
+  try {
+    const open = await invoke("prod_photo_compare_open", {
+      workspaceId: ws.workspaceId, leftPhotoId: leftId, rightPhotoId: rightId,
+    });
+    if (!open.installed) {
+      status("两张照片都不可用，无法比较");
+      return;
+    }
+    state.photoCompare = {
+      sessionId: open.sessionId,
+      workspaceId: ws.workspaceId,
+      left: open.left, right: open.right,
+      leftId, rightId,
+      view: "fit",
+      origin: [{ x: 0, y: 0 }, { x: 0, y: 0 }],
+    };
+    state.compareIntent = [0, 0];
+    document.getElementById("variant-left-name").textContent =
+      `${open.left.fileName || "左"}${open.left.reason ? `（${open.left.reason}）` : ""}`;
+    document.getElementById("variant-right-name").textContent =
+      `${open.right.fileName || "右"}${open.right.reason ? `（${open.right.reason}）` : ""}`;
+    variantPair.dataset.open = "1";
+    // C22 R03：比较查看层先退掉网格的最上层占用，再独占键盘；Esc 只退比较这一层。
+    if (state.topLayer === workspaceView.gridEl) closeTopLayer();
+    openTopLayer(variantPair, document.getElementById("variant-choose-left"));
+    await refreshPhotoCompareFrames();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+async function closePhotoCompare() {
+  const pc = state.photoCompare;
+  if (!pc) return;
+  await invoke("prod_variant_compare_close", { sessionId: pc.sessionId }).catch(() => false);
+  state.photoCompare = null;
+  variantPair.dataset.open = "0";
+  if (state.topLayer === variantPair) closeTopLayer();
+  // 查看层关闭只回网格并聚焦「双图比较」，不切图。
+  workspaceView.returnFromCompareView?.();
+}
+
+async function switchPhotoCompareView() {
+  const pc = state.photoCompare;
+  if (!pc) return;
+  pc.view = pc.view === "fit" ? "full100" : "fit";
+  status(pc.view === "full100" ? "100%：按本侧原尺寸查看" : "适窗");
+  await refreshPhotoCompareFrames();
+}
+
+/** 续修某侧：消费该会话冻结的组与确切照片身份，走正常切图守门；身份过期不改当前图。 */
+async function continuePhotoCompare(side) {
+  const pc = state.photoCompare;
+  if (!pc) return;
+  const info = side === 0 ? pc.left : pc.right;
+  const photoId = side === 0 ? pc.leftId : pc.rightId;
+  if (info.reason || !photoId) {
+    status("该侧不可用，不能续修");
+    return;
+  }
+  const ws = state.workspaceState;
+  if (ws?.workspaceId !== pc.workspaceId && pc.workspaceId) {
+    status("比较来源组已变化，请重新打开比较");
+    return;
+  }
+  try {
+    await closePhotoCompare();
+    await activateGroupPhoto(photoId);
+    status(`已切到 ${info.fileName || photoId} 续修`);
+  } catch (error) {
+    status(`续修失败：${error?.message || error}`);
+  }
+}
+
 variantSelect.addEventListener("change", () => { switchVariant().catch((e) => fail(e?.message || String(e))); });
 document.getElementById("variant-save-as").addEventListener("click", openVariantSaveAsDialog);
 document.getElementById("variant-name-cancel").addEventListener("click", () => {
@@ -3863,10 +4084,20 @@ document.getElementById("variant-compare").addEventListener("click", () => {
   }
 });
 document.getElementById("variant-choose-left").addEventListener("click", () => {
-  continueVariantCompare(0).catch((e) => fail(e?.message || String(e)));
+  if (state.photoCompare) continuePhotoCompare(0).catch((e) => fail(e?.message || String(e)));
+  else continueVariantCompare(0).catch((e) => fail(e?.message || String(e)));
 });
 document.getElementById("variant-choose-right").addEventListener("click", () => {
-  continueVariantCompare(1).catch((e) => fail(e?.message || String(e)));
+  if (state.photoCompare) continuePhotoCompare(1).catch((e) => fail(e?.message || String(e)));
+  else continueVariantCompare(1).catch((e) => fail(e?.message || String(e)));
+});
+document.getElementById("compare-view-mode").addEventListener("click", () => {
+  if (state.photoCompare) switchPhotoCompareView().catch((e) => fail(e?.message || String(e)));
+  else status("同图方案比较：适窗与 100% 随主视图");
+});
+document.getElementById("compare-close").addEventListener("click", () => {
+  if (state.photoCompare) closePhotoCompare().catch((e) => fail(e?.message || String(e)));
+  else closeVariantCompare().catch((e) => fail(e?.message || String(e)));
 });
 window.addEventListener("resize", () => { refreshCompareFrames().catch(() => {}); });
 
