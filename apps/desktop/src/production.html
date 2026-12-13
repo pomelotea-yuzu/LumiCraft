@@ -104,7 +104,14 @@
           <button id="grid-filter" aria-pressed="false">只看星标</button>
           <button id="grid-density" aria-label="网格密度">9 张/屏</button>
           <button id="grid-compare" aria-pressed="false">双图比较</button>
+          <button id="culling-open" aria-pressed="false" title="按当前组图给出可忽略的选片建议">辅助选片</button>
           <button id="grid-back">返回大图</button>
+        </div>
+        <div id="culling-bar" hidden aria-live="polite">
+          <span id="culling-progress">准备检查…</span>
+          <button id="culling-refresh" hidden>重查</button>
+          <button id="culling-stop" hidden>停止</button>
+          <button id="culling-hide" hidden>隐藏建议</button>
         </div>
         <div id="grid-compare-bar" hidden aria-live="polite">
           <span id="grid-compare-status">请选择两张不同照片</span>

@@ -255,6 +255,10 @@ impl EditorService {
         self.analysis_invalidate_locked(&mut state);
         let persisted = state_persisted(&note);
         drop(state);
+        // C28：换组/换项目整体失效旧检查（原工作区的结果、视图与取消水位不跨组）。
+        if let Ok(mut runtime) = self.culling.lock() {
+            runtime.reset_workspace();
+        }
         self.reset_trial_on_activation();
         self.leave_granted.store(false, Ordering::SeqCst);
         lock(&self.preview)?.reset();

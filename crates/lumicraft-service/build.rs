@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=person_vision_bridge.m");
     println!("cargo:rerun-if-changed=skin_vision_bridge.m");
     println!("cargo:rerun-if-changed=warp_vision_bridge.m");
+    println!("cargo:rerun-if-changed=culling_eye_bridge.m");
     println!("cargo:rerun-if-changed=sky_coreml_bridge.m");
     println!("cargo:rerun-if-changed=depth_coreml_bridge.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
@@ -19,6 +20,7 @@ fn main() {
         "person_vision_bridge.m",
         "skin_vision_bridge.m",
         "warp_vision_bridge.m",
+        "culling_eye_bridge.m",
         "sky_coreml_bridge.m",
         "depth_coreml_bridge.m",
     ] {

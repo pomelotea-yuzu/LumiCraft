@@ -1,0 +1,341 @@
+//! C28 · 辅助选片的服务编排（FIX04 边界：只经只读投影读工作区）。
+//!
+//! 命令层先把 `workspaceId + bindingGeneration` 与递增意图号交给这里；本模块冻结组
+//! 范围、经 C32 `Analysis` 工作位逐张读取未编辑原片→中性显影→代理→规则，落定结果。
+//! 全程不写编辑文档、项目、星标或导出清单；读文件只走 `verify_source` 的单句柄、
+//! 限长、可取消接缝，退出工作位才归还租约。
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::doc_markdown,
+    reason = "组计数换算与协议文档"
+)]
+use std::time::Duration;
+
+use lumicraft_io::AlphaHandling;
+
+use crate::culling::Proxy;
+use crate::culling::analyze::{
+    AnalysisMember, MemberEyes, RuleSet, analyze_group, member_eyes_from_vision,
+};
+use crate::culling::eyes::{EyeProvider, VisionEyeProvider};
+use crate::culling::proxy::proxy_from_srgb8;
+use crate::culling::source::{SourceTicket, classify_ticket};
+use crate::culling::state::{
+    CullingAccepted, CullingIntent, CullingPage, CullingStatus, CullingView, FrozenGroup, IntentId,
+    ItemWire, RunId,
+};
+use crate::error::ServiceError;
+use crate::lock;
+use crate::{EditorService, TaskClass, TaskPriority};
+
+use crate::archive::SourceBinding;
+use crate::verify::{Verification, verify_source};
+
+/// start 请求（命令层传入；不含路径与成员列表）。
+#[derive(Debug, Clone)]
+pub struct CullingStart {
+    pub workspace_id: String,
+    pub binding_generation: u64,
+    pub intent: IntentId,
+    pub refresh: bool,
+}
+
+impl EditorService {
+    /// 分配一个作用域明确的意图号（invoke 之前调用，回票前即可撤销）。
+    #[must_use]
+    pub fn culling_alloc_intent(&self) -> IntentId {
+        match self.culling.lock() {
+            Ok(mut rt) => rt.alloc_intent(),
+            Err(_) => 0,
+        }
+    }
+
+    /// 只读小摘要轮询（不打开投影门、不重扫磁盘）。
+    #[must_use]
+    pub fn culling_status(&self) -> Option<CullingStatus> {
+        self.culling.lock().ok()?.status()
+    }
+
+    /// 按原意图停止（回票前也可撤销）。
+    #[must_use]
+    pub fn culling_stop(&self, intent: IntentId) -> bool {
+        match self.culling.lock() {
+            Ok(mut rt) => rt.stop(intent),
+            Err(_) => false,
+        }
+    }
+
+    /// 冻结当前工作区范围并启动一次检查；分析在门外作业，状态/停止不等后台结果。
+    ///
+    /// 这里同步执行逐张分析（与 person/depth 的分析同构），但**不持有**服务状态锁或
+    /// culling 运行时尚未落定的视图门。迟到回包按原意图/版本接纳。
+    ///
+    /// # Errors
+    /// 无工作区、工作区/代次不符、意图被撤销或 C32 准入失败时返回稳定错误码。
+    #[allow(clippy::too_many_lines)]
+    pub fn culling_start(&self, req: &CullingStart) -> Result<CullingAccepted, ServiceError> {
+        // 冻结范围：一次性从工作区取有序 photo_id 快照，之后切图/筛选/星标不改它。
+        let group = {
+            let state = lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if ws.id != req.workspace_id {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            if ws.binding_generation != req.binding_generation {
+                return Err(ServiceError::Stale("workspace.binding"));
+            }
+            FrozenGroup {
+                workspace_id: ws.id.clone(),
+                binding_generation: ws.binding_generation,
+                photo_ids: ws.entries.iter().map(|e| e.photo_id.clone()).collect(),
+            }
+        };
+        let (accepted, cancel) = {
+            let mut rt = lock(&self.culling)?;
+            rt.accept(CullingIntent {
+                intent: req.intent,
+                group: group.clone(),
+                refresh: req.refresh,
+            })
+            .ok_or(ServiceError::Stale("culling.intent"))?
+        };
+        if accepted.already_running {
+            return Ok(accepted);
+        }
+
+        let run_id = accepted.run_id;
+        let total = group.photo_ids.len() as u32;
+        // 组级能力：闭眼供应者不可用时只停闭眼项，其他三类照常。
+        let eye_available = VisionEyeProvider::available();
+
+        // C32：分析类工作位准入。demand 不预留字节：源/代理/解码按既有分项计费。
+        let admit_key = format!("culling:{run_id}");
+        let permit = match self.admit_task(
+            TaskClass::Analysis,
+            admit_key,
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(3),
+        ) {
+            Ok(p) => p,
+            Err(error) => {
+                let mut rt = lock(&self.culling)?;
+                rt.progress(run_id, "cancelled", 0, total);
+                rt.finish(run_id);
+                return Err(error);
+            }
+        };
+
+        // 逐张读取、解码、分析。取消在入队前与每张开始前查（握手点）。
+        let mut members: Vec<AnalysisMember> = Vec::with_capacity(group.photo_ids.len());
+        let mut eyes: Vec<MemberEyes> = Vec::with_capacity(group.photo_ids.len());
+        let max_bytes = self.budget.config().max_source_bytes;
+        let limits = crate::culling_limits(self.budget.config());
+        let still_current = || !cancel.is_cancelled();
+
+        if still_current() {
+            for (index, photo_id) in group.photo_ids.iter().enumerate() {
+                if !still_current() {
+                    break;
+                }
+                let outcome =
+                    self.read_one_for_culling(photo_id, max_bytes, &limits, &still_current);
+                if let Ok((srgb, ticket)) = outcome {
+                    let proxy = proxy_from_srgb8(&srgb);
+                    // 眼部观测：能力不可用只停该项。
+                    let member_eyes = if eye_available {
+                        let p = crate::culling::Proxy {
+                            width: proxy.width,
+                            height: proxy.height,
+                            rgba: proxy.rgba.clone(),
+                        };
+                        match VisionEyeProvider.observe(&p) {
+                            Ok(v) => member_eyes_from_vision(v),
+                            Err(_) => MemberEyes {
+                                raw_face_count: 0,
+                                face_confidence: 0.0,
+                                left: None,
+                                right: None,
+                                unavailable: Some("culling.eye.observe_failed"),
+                            },
+                        }
+                    } else {
+                        MemberEyes {
+                            raw_face_count: 0,
+                            face_confidence: 0.0,
+                            left: None,
+                            right: None,
+                            unavailable: Some("culling.eye.unavailable"),
+                        }
+                    };
+                    let _ = ticket; // 源票已在读取时收敛（未核验项不为它建基准）。
+                    members.push(AnalysisMember {
+                        photo_id: photo_id.clone(),
+                        proxy,
+                    });
+                    eyes.push(member_eyes);
+                } else {
+                    // 单项读失败不影响其余项：留一个空成员占位，状态标 failed。
+                    members.push(AnalysisMember {
+                        photo_id: photo_id.clone(),
+                        proxy: Proxy {
+                            width: 1,
+                            height: 1,
+                            rgba: vec![0, 0, 0, 0],
+                        },
+                    });
+                    eyes.push(MemberEyes {
+                        raw_face_count: 0,
+                        face_confidence: 0.0,
+                        left: None,
+                        right: None,
+                        unavailable: Some("source.read_failed"),
+                    });
+                }
+                {
+                    let mut rt = lock(&self.culling)?;
+                    rt.progress(run_id, "reading", (index + 1) as u32, total);
+                }
+            }
+        }
+
+        // 规则分析（含相似配对），取消在每个成员开始前查。
+        let is_cancelled = || cancel.is_cancelled();
+        let items: Vec<ItemWire> =
+            analyze_group(&members, &eyes, RuleSet::default(), &is_cancelled);
+        // 读取失败项覆盖为 failed（只影响该项）。
+        let items: Vec<ItemWire> = items
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut w)| {
+                if eyes[i].unavailable == Some("source.read_failed") {
+                    w.states = vec![("all".to_string(), "failed".to_string())];
+                    w.suggestions.clear();
+                }
+                w
+            })
+            .collect();
+
+        {
+            let mut rt = lock(&self.culling)?;
+            if still_current() {
+                rt.settle(run_id, items);
+            }
+            // 不 finish：落定的 run 仍须能被 status/view/page 查询；显式停止、
+            // 重查或换组才撤销它。取消信号保留作握手点，工作位 Permit 在此释放。
+        }
+        drop(permit);
+        Ok(accepted)
+    }
+
+    /// 读一名成员并生成 SDR 成品；返回源票供调用方决定是否建立 C28 基准。
+    #[allow(clippy::too_many_arguments)]
+    fn read_one_for_culling(
+        &self,
+        photo_id: &str,
+        max_bytes: u64,
+        limits: &lumicraft_io::Limits,
+        still_current: &impl Fn() -> bool,
+    ) -> Result<(lumicraft_io::Srgb8, SourceTicket), ServiceError> {
+        let (path, ticket, expected) = {
+            let state = lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            let entry = ws
+                .find(photo_id)
+                .ok_or(ServiceError::Fault("workspace.photo"))?;
+            let ticket = classify_ticket(entry);
+            let expected = entry
+                .expected_binding
+                .clone()
+                .or_else(|| entry.verified_binding.clone());
+            (entry.path.clone(), ticket, expected)
+        };
+        // 项目未核验占位不建立 C28 基准：不读、不发布该项建议。
+        if ticket == SourceTicket::ProjectUnverified {
+            return Err(ServiceError::Fault("culling.source.unverified"));
+        }
+        let root = {
+            let state = lock(&self.state)?;
+            state.workspace.as_ref().and_then(|ws| ws.root_path.clone())
+        };
+        let verification = verify_source(
+            &path,
+            root.as_deref(),
+            expected.as_ref(),
+            max_bytes,
+            still_current,
+        );
+        let binding: SourceBinding = match verification {
+            Verification::Verified(b) | Verification::Unverified(b) => b,
+            Verification::Missing => return Err(ServiceError::Fault("source.missing")),
+            Verification::Mismatch => return Err(ServiceError::Stale("source.mismatch")),
+            Verification::Retryable(e) => return Err(e),
+        };
+        // 源票严格性：有预期的成员必须核对同一份绑定，不因同路径换字节而降级。
+        if ticket.requires_expected()
+            && expected
+                .as_ref()
+                .is_some_and(|e| e.sha256 != binding.sha256)
+        {
+            return Err(ServiceError::Stale("source.mismatch"));
+        }
+        // 解码只消费本轮核验的同一缓冲，不按路径重开。
+        let bytes =
+            lumicraft_io::ReadOnlyInput::open(&path, max_bytes).map_err(ServiceError::Io)?;
+        let verified = lumicraft_io::VerifiedBytes::establish(bytes);
+        let source = lumicraft_io::inspect(&verified, limits).map_err(ServiceError::Io)?;
+        let exposure = lumicraft_io::exposure_plan(&source, 0.0).map_err(ServiceError::Io)?;
+        let axes = lumicraft_io::RawAxes {
+            temperature_offset: 0.0,
+            tint_offset: 0.0,
+        };
+        let working = lumicraft_io::working_with_axes(&source, &verified, limits, &exposure, axes)
+            .map_err(ServiceError::Io)?;
+        let srgb = lumicraft_io::to_srgb8(&working, AlphaHandling::FlattenOnLinearWhite);
+        Ok((srgb, ticket))
+    }
+
+    /// 恢复可见：先关投影门，登记一个待复验视图（权威版本从状态取）。
+    #[must_use]
+    pub fn culling_begin_view(&self, run_id: RunId) -> Option<CullingView> {
+        self.culling.lock().ok()?.begin_view(run_id)
+    }
+
+    /// 复验回执：绑定视图与结果版本才打开投影门。
+    #[must_use]
+    pub fn culling_authorize_view(&self, view: &CullingView) -> bool {
+        self.culling
+            .lock()
+            .is_ok_and(|mut rt| rt.authorize_view(view))
+    }
+
+    /// 按有效视图取一页（单在途）。
+    #[must_use]
+    pub fn culling_page(&self, view: &CullingView, page_size: usize) -> Option<CullingPage> {
+        self.culling.lock().ok()?.take_page(view, page_size.min(32))
+    }
+
+    /// 按原票 ACK 页租约。
+    #[must_use]
+    pub fn culling_ack_page(&self, token: u64) -> bool {
+        self.culling.lock().is_ok_and(|mut rt| rt.ack_page(token))
+    }
+
+    /// 组级眼部能力（供 UI 显示不可用原因）。
+    #[must_use]
+    pub fn culling_capabilities(&self) -> serde_json::Value {
+        serde_json::json!({
+            "eyeAvailable": VisionEyeProvider::available(),
+            "eyeProvider": VisionEyeProvider::version(),
+            "rulesVersion": crate::culling::rules::RULES_VERSION,
+            "inputVersion": crate::culling::rules::INPUT_VERSION,
+        })
+    }
+}

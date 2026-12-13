@@ -100,6 +100,19 @@ import { createTaskController } from "./task_controller.js";
 import { createOverlayRenderer } from "./overlay_renderer.js";
 import { createWorkspaceView } from "./workspace_view.js";
 import {
+  adoptAuthorized,
+  adoptPage,
+  adoptStart,
+  adoptStatus,
+  allocateIntent,
+  beginView,
+  createCullingState,
+  hideSuggestions,
+  markStarted,
+  markStopped,
+} from "./culling_controller.js";
+import { createCullingView } from "./culling_view.js";
+import {
   createFrameProbe,
   decodeFrame as decodeFrameBuffer,
   frameDigest as digestFrame,
@@ -280,7 +293,12 @@ const workspaceView = createWorkspaceView({
   readWorkspace: () => state.workspaceState,
   readGridOpen: () => state.gridOpen,
   readSourceId: () => state.sourceId,
-  onWorkspaceChange: (next) => { state.workspaceState = next; },
+  onWorkspaceChange: (next) => {
+    const changed = next?.workspaceId !== state.workspaceState?.workspaceId;
+    state.workspaceState = next;
+    // 换组整体失效旧检查；同组内的星标/勾选变化不碰建议。
+    if (changed) cullingReset();
+  },
   onGridChange: (on) => setGridOpen(on),
   onActivate: (id) => activateGroupPhoto(id),
   onStar: (id, starred) => { void toggleWorkspaceStar(id, starred); },
@@ -289,6 +307,139 @@ const workspaceView = createWorkspaceView({
   openTopLayer,
   closeTopLayer,
 });
+
+// C28 · 辅助选片：纯状态 + 薄 DOM 投影。所有 invoke 都带工作区身份与意图，
+// 建议按原意图、视图与结果版本接纳；不重建网格、不改星标/勾选/筛选。
+const cullingView = createCullingView({
+  document,
+  readWorkspace: () => ({ ...state.workspaceState, starred: state.workspaceState.stars }),
+  readFilter: () => (document.getElementById("grid-filter")?.getAttribute("aria-pressed") === "true" ? "starred" : "all"),
+  onStart: () => { void cullingRun(false); },
+  onStop: () => { void cullingStop(); },
+  onRefresh: () => { void cullingRun(true); },
+  onHide: () => {
+    state.culling = hideSuggestions(state.culling);
+    cullingView.sync(state.culling);
+  },
+  onVisible: (s) => { void cullingRefreshVisible(s); },
+});
+
+function cullingReset() {
+  state.culling = createCullingState();
+  cullingView.setActive(false);
+  cullingView.sync(state.culling);
+}
+
+// 网格重建（打星/筛选/切图）后把建议重新投影到新卡片；不改焦点、滚动或网格状态。
+if (cullingView.el?.gridSlot && typeof MutationObserver !== "undefined") {
+  let reprojecting = false;
+  new MutationObserver(() => {
+    if (reprojecting) return;
+    reprojecting = true;
+    queueMicrotask(() => {
+      cullingView.project(state.culling);
+      reprojecting = false;
+    });
+  }).observe(cullingView.el.gridSlot, { childList: true });
+}
+
+async function cullingPollLoop(runId) {
+  // 普通轮询只取小摘要；落定后复用视图复验一次取页，不多次复制整组。
+  for (let i = 0; i < 120; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    if (state.culling.runId !== runId) return;
+    let status;
+    try {
+      status = await invoke("prod_culling_status");
+    } catch {
+      return;
+    }
+    if (!status || status.idle || status.runId !== runId) return;
+    state.culling = adoptStatus(state.culling, status);
+    cullingView.sync(state.culling);
+    if (status.phase === "settled" || status.phase === "cancelled") {
+      await cullingFetchVisible();
+      return;
+    }
+  }
+}
+
+async function cullingFetchVisible() {
+  const s = state.culling;
+  if (!s.visible || s.runId === null) return;
+  let view = s.view;
+  if (!view) {
+    state.culling = beginView(s);
+    view = state.culling.view;
+  }
+  try {
+    const granted = await invoke("prod_culling_view", {
+      runId: view.runId,
+      viewEpoch: view.viewEpoch,
+      resultRevision: view.resultRevision,
+    });
+    if (!granted || granted.stale) return;
+    const authorized = await invoke("prod_culling_authorize", {
+      runId: granted.runId,
+      viewEpoch: granted.viewEpoch,
+      resultRevision: granted.resultRevision,
+    });
+    state.culling = adoptAuthorized(state.culling, authorized);
+    if (!state.culling.projectionOpen) return;
+    const page = await invoke("prod_culling_page", {
+      runId: granted.runId,
+      viewEpoch: granted.viewEpoch,
+      resultRevision: granted.resultRevision,
+    });
+    if (page && !page.stale) {
+      state.culling = adoptPage(state.culling, page);
+      await invoke("prod_culling_page_ack", { pageToken: page.pageToken }).catch(() => {});
+    }
+    cullingView.project(state.culling);
+  } catch {
+    // 建议失败不影响手动工作流。
+  }
+}
+
+async function cullingRefreshVisible(_s) {
+  await cullingFetchVisible();
+}
+
+async function cullingRun(refresh) {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId) return;
+  const allocated = allocateIntent(state.culling);
+  state.culling = allocated.state;
+  const intent = allocated.intent;
+  state.culling = markStarted(state.culling, intent);
+  try {
+    const receipt = await invoke("prod_culling_start", {
+      workspaceId: ws.workspaceId,
+      bindingGeneration: ws.bindingGeneration ?? 0,
+      intent,
+      refresh,
+    });
+    state.culling = adoptStart(state.culling, intent, receipt);
+    cullingView.sync(state.culling);
+    void cullingPollLoop(receipt.runId);
+  } catch (error) {
+    state.culling = markStopped(state.culling, intent);
+    cullingView.sync(state.culling);
+    fail(`${error?.message || error}：辅助选片未启动`);
+  }
+}
+
+async function cullingStop() {
+  const intent = state.culling.activeIntent;
+  if (intent === null) return;
+  state.culling = markStopped(state.culling, intent);
+  try {
+    await invoke("prod_culling_cancel", { intent });
+  } catch {
+    // 停止失败只提示，不改建议投影的权威状态。
+  }
+  cullingView.sync(state.culling);
+}
 
 /** 空白态与照片态的唯一开关；打开成功与否不改变当前照片身份。 */
 /** C27：仅临时组可另存为项目；已挂项目或单图不显示该入口。 */
@@ -336,6 +487,9 @@ const state = {
   activationId: 0,
   workspaceState: createWorkspaceState(null),
   gridOpen: false,
+  // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
+  culling: createCullingState(),
+  cullingPoll: null,
   // UI03 D3：当前接管键盘的最上层（网格／同步窗／导出窗）；为空时背景照常。
   topLayer: null,
   topLayerReturn: null,

@@ -24,6 +24,8 @@ pub(crate) mod c32_trace;
 pub(crate) mod compare;
 /// C19 · 合成栈右栏命令。
 pub(crate) mod composition;
+/// C28 · 离线辅助选片命令。
+pub(crate) mod culling;
 pub(crate) mod edit;
 pub(crate) mod exit;
 pub(crate) mod export;

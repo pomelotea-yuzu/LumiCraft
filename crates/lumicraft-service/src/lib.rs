@@ -21,6 +21,10 @@ pub mod composite_test;
 /// C19 · 合成素材绑定与方案内确认（与 C06 构图回执模块分开）。
 pub mod compositing;
 pub mod composition;
+/// C28 · 离线辅助选片：只读、按需的四类建议。
+pub mod culling;
+/// C28 · 辅助选片的服务编排（只读，不进编辑/出片状态）。
+pub mod culling_flow;
 pub mod depth;
 pub mod error;
 /// C22 D4 · 统一退出意图与出片/保存两道门。
@@ -487,6 +491,8 @@ pub struct EditorService {
     composition_provider: Mutex<Option<Arc<dyn compositing::CompositionAssetProvider>>>,
     /// C26 同图比较会话：只持有不可变快照与独立侧别意图。
     compare: Mutex<Option<compare_flow::CompareState>>,
+    /// C28 辅助选片运行时：只读检查的状态门、意图水位与取消信号；与编辑状态分离。
+    culling: Mutex<culling::CullingRuntime>,
     /// C32 D4：发布尝试键的进程内单调源，与时间组合成跨重启不复用键。
     publish_seq: AtomicU64,
     /// FIX03 隔离测试接线：出片相位握手。产品构建没有安装者。
@@ -555,6 +561,7 @@ impl EditorService {
             external: Mutex::new(None),
             external_allocations: Arc::new(AtomicU64::new(0)),
             compare: Mutex::new(None),
+            culling: Mutex::new(culling::CullingRuntime::default()),
             #[cfg(test)]
             analysis_provider: Mutex::new(None),
             person_slot: Mutex::new(person::PersonSlot::default()),
@@ -2960,6 +2967,11 @@ fn limits_from(config: &BudgetConfig) -> Limits {
         max_pixels: config.max_pixels,
         max_dimension: 32_768,
     }
+}
+
+/// C28：分析只读入口复用与会话相同的解码上限（不引会话/查档）。
+pub(crate) fn culling_limits(config: &BudgetConfig) -> Limits {
+    limits_from(config)
 }
 
 impl Default for EditorService {
