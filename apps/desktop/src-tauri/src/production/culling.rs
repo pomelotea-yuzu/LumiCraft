@@ -33,9 +33,10 @@ pub fn prod_culling_alloc_intent(state: State<'_, ProdState>) -> serde_json::Val
     json!({ "intent": intent })
 }
 
-/// 显式检查当前组图；冻结范围后立即回票，逐张分析在门外作业。
+/// 显式检查当前组图；冻结范围后**立即回票**，逐张分析交给门外后台作业（D1）。
+/// 状态与停止不等后台结果，故命令是 async 且用 spawn_blocking 跑重工作。
 #[tauri::command]
-pub fn prod_culling_start(
+pub async fn prod_culling_start(
     state: State<'_, ProdState>,
     req: CullingStartReq,
 ) -> Result<serde_json::Value, String> {
@@ -45,10 +46,18 @@ pub fn prod_culling_start(
         intent: req.intent,
         refresh: req.refresh,
     };
-    let accepted = state
+    let (accepted, group, cancel) = state
         .service
-        .culling_start(&start)
+        .culling_accept(&start)
         .map_err(|e| state.fail(e))?;
+    if !accepted.already_running {
+        // 后台作业：不阻塞回票；取消状态由共享句柄携带，停止命令随时可置位。
+        let service = Arc::clone(&state.service);
+        let run_id = accepted.run_id;
+        tauri::async_runtime::spawn_blocking(move || {
+            service.culling_execute(run_id, &group, &cancel);
+        });
+    }
     serde_json::to_value(serde_json::json!({
         "runId": accepted.run_id,
         "intent": accepted.intent,

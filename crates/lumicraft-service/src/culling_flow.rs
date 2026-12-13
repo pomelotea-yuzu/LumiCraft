@@ -10,6 +10,7 @@
     clippy::doc_markdown,
     reason = "组计数换算与协议文档"
 )]
+use std::sync::Arc;
 use std::time::Duration;
 
 use lumicraft_io::AlphaHandling;
@@ -19,6 +20,7 @@ use crate::culling::analyze::{
     AnalysisMember, MemberEyes, RuleSet, analyze_group, member_eyes_from_vision,
 };
 use crate::culling::eyes::{EyeProvider, VisionEyeProvider};
+use crate::culling::flow::CheckCancel;
 use crate::culling::proxy::proxy_from_srgb8;
 use crate::culling::source::{SourceTicket, classify_ticket};
 use crate::culling::state::{
@@ -66,15 +68,17 @@ impl EditorService {
         }
     }
 
-    /// 冻结当前工作区范围并启动一次检查；分析在门外作业，状态/停止不等后台结果。
+    /// 冻结当前工作区范围并登记一次检查，**立即回票**：读取/等额度/显影/复验全部
+    /// 由 [`Self::culling_execute`] 在门外后台执行，状态与停止不等后台结果（D1）。
     ///
-    /// 这里同步执行逐张分析（与 person/depth 的分析同构），但**不持有**服务状态锁或
-    /// culling 运行时尚未落定的视图门。迟到回包按原意图/版本接纳。
+    /// 返回票、冻结范围与本次取消句柄；调用方把后两者交给 `culling_execute`。
     ///
     /// # Errors
-    /// 无工作区、工作区/代次不符、意图被撤销或 C32 准入失败时返回稳定错误码。
-    #[allow(clippy::too_many_lines)]
-    pub fn culling_start(&self, req: &CullingStart) -> Result<CullingAccepted, ServiceError> {
+    /// 无工作区、工作区/代次不符或意图已被撤销时返回稳定错误码。
+    pub fn culling_accept(
+        &self,
+        req: &CullingStart,
+    ) -> Result<(CullingAccepted, FrozenGroup, Arc<CheckCancel>), ServiceError> {
         // 冻结范围：一次性从工作区取有序 photo_id 快照，之后切图/筛选/星标不改它。
         let group = {
             let state = lock(&self.state)?;
@@ -103,14 +107,20 @@ impl EditorService {
             })
             .ok_or(ServiceError::Stale("culling.intent"))?
         };
-        if accepted.already_running {
-            return Ok(accepted);
-        }
+        Ok((accepted, group, cancel))
+    }
 
-        let run_id = accepted.run_id;
+    /// 后台执行已受理的检查：逐张读取/显影/观测→规则→落定。不持有服务状态锁或视图门。
+    /// 取消信号在每个握手点查；迟到回包按原 run/版本接纳，不覆盖新状态。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "逐张读取/观测/规则/落定在同一函数内保持取消与租约顺序"
+    )]
+    pub fn culling_execute(&self, run_id: RunId, group: &FrozenGroup, cancel: &CheckCancel) {
         let total = group.photo_ids.len() as u32;
         // 组级能力：闭眼供应者不可用时只停闭眼项，其他三类照常。
         let eye_available = VisionEyeProvider::available();
+        let still_current = || !cancel.is_cancelled();
 
         // C32：分析类工作位准入。demand 不预留字节：源/代理/解码按既有分项计费。
         let admit_key = format!("culling:{run_id}");
@@ -122,11 +132,11 @@ impl EditorService {
             Duration::from_secs(3),
         ) {
             Ok(p) => p,
-            Err(error) => {
-                let mut rt = lock(&self.culling)?;
-                rt.progress(run_id, "cancelled", 0, total);
-                rt.finish(run_id);
-                return Err(error);
+            Err(_error) => {
+                let _ = self.culling.lock().map(|mut rt| {
+                    rt.progress(run_id, "cancelled", 0, total);
+                });
+                return;
             }
         };
 
@@ -135,7 +145,6 @@ impl EditorService {
         let mut eyes: Vec<MemberEyes> = Vec::with_capacity(group.photo_ids.len());
         let max_bytes = self.budget.config().max_source_bytes;
         let limits = crate::culling_limits(self.budget.config());
-        let still_current = || !cancel.is_cancelled();
 
         if still_current() {
             for (index, photo_id) in group.photo_ids.iter().enumerate() {
@@ -144,7 +153,7 @@ impl EditorService {
                 }
                 let outcome =
                     self.read_one_for_culling(photo_id, max_bytes, &limits, &still_current);
-                if let Ok((srgb, ticket)) = outcome {
+                if let Ok((srgb, _ticket)) = outcome {
                     let proxy = proxy_from_srgb8(&srgb);
                     // 眼部观测：能力不可用只停该项。
                     let member_eyes = if eye_available {
@@ -172,7 +181,7 @@ impl EditorService {
                             unavailable: Some("culling.eye.unavailable"),
                         }
                     };
-                    let _ = ticket; // 源票已在读取时收敛（未核验项不为它建基准）。
+                    // 源票已在读取时收敛（未核验项不为它建基准）。
                     members.push(AnalysisMember {
                         photo_id: photo_id.clone(),
                         proxy,
@@ -196,10 +205,9 @@ impl EditorService {
                         unavailable: Some("source.read_failed"),
                     });
                 }
-                {
-                    let mut rt = lock(&self.culling)?;
-                    rt.progress(run_id, "reading", (index + 1) as u32, total);
-                }
+                let _ = self.culling.lock().map(|mut rt| {
+                    rt.progress(run_id, "reading", index as u32 + 1, total);
+                });
             }
         }
 
@@ -220,15 +228,26 @@ impl EditorService {
             })
             .collect();
 
+        if let Ok(mut rt) = self.culling.lock()
+            && still_current()
         {
-            let mut rt = lock(&self.culling)?;
-            if still_current() {
-                rt.settle(run_id, items);
-            }
-            // 不 finish：落定的 run 仍须能被 status/view/page 查询；显式停止、
-            // 重查或换组才撤销它。取消信号保留作握手点，工作位 Permit 在此释放。
+            rt.settle(run_id, items);
         }
+        // 不 finish：落定的 run 仍须能被 status/view/page 查询；显式停止、
+        // 重查或换组才撤销它。取消信号保留作握手点，工作位 Permit 在此释放。
         drop(permit);
+    }
+
+    /// 同步便利封装：受理并就地执行完（供确定性测试与非 Tauri 调用方）。
+    /// 桌面正式入口用 `culling_accept` + 后台 `culling_execute`，不阻塞回票。
+    ///
+    /// # Errors
+    /// 同 [`Self::culling_accept`]：无工作区、代次不符或意图被撤销。
+    pub fn culling_start(&self, req: &CullingStart) -> Result<CullingAccepted, ServiceError> {
+        let (accepted, group, cancel) = self.culling_accept(req)?;
+        if !accepted.already_running {
+            self.culling_execute(accepted.run_id, &group, &cancel);
+        }
         Ok(accepted)
     }
 
