@@ -36,6 +36,10 @@ export function createCullingView({
     const summary = doc.createElement("summary");
     const kinds = (item.suggestions || []).map((s) => REASON_TEXT[s.reason] || s.kind);
     summary.textContent = kinds.length ? `选片建议 ${kinds.length}` : "已检查";
+    // R03：理由须可用键盘读到；用 role=button + aria-label 让辅助技术与 AX 稳定读到原因。
+    summary.setAttribute("role", "button");
+    summary.setAttribute("aria-label",
+      `${summary.textContent}。${info.text || ""}`.trim());
     details.append(summary);
     if (info.text) {
       const body = doc.createElement("span");
