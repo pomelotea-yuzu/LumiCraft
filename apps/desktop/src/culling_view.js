@@ -70,10 +70,7 @@ export function createCullingView({
     for (const card of el.gridSlot.querySelectorAll("[data-photo-card]")) {
       const id = card.dataset.photoCard;
       const badge = badgeFor(id, state.suggestions?.[id]);
-      if (badge) {
-        const box = card.querySelector(".thumb-box") || card;
-        box.append(badge);
-      }
+      if (badge) card.append(badge);
     }
   }
 

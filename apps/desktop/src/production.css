@@ -639,3 +639,17 @@
     #project-dialog .dlg-card, #project-relocate-dialog .dlg-card, #reconnect-dialog .dlg-card {
       width: 440px; max-height: 80vh; overflow: auto;
     }
+
+/* C28 · 辅助选片建议徽标：贴卡片底部，理由面板展开时浮在卡片上方，不挤开缩略图。 */
+.culling-badge { position: absolute; left: 2px; right: 2px; bottom: 2px; z-index: 2; }
+.culling-badge-toggle {
+  max-width: 100%; height: 15px; padding: 0 4px; border: 1px solid var(--accent);
+  border-radius: 3px; background: var(--surface); color: var(--accent);
+  font-size: 9px; line-height: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.culling-reason {
+  position: absolute; left: 0; bottom: 18px; z-index: 3; min-width: 150px; max-width: 260px;
+  padding: 5px 7px; border: 1px solid var(--line); border-radius: 4px;
+  background: var(--bg); color: var(--text); font-size: 11px; line-height: 1.4; box-shadow: 0 2px 8px rgba(0,0,0,.25);
+}
+.culling-state { color: var(--muted); }
