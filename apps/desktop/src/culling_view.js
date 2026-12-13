@@ -30,31 +30,35 @@ export function createCullingView({
     const group = readWorkspace();
     const filter = readFilter?.() || "all";
     const info = reasonFor(item, group, filter);
-    const details = doc.createElement("details");
-    details.className = "culling-badge";
-    details.dataset.cullingFor = photoId;
-    const summary = doc.createElement("summary");
     const kinds = (item.suggestions || []).map((s) => REASON_TEXT[s.reason] || s.kind);
-    summary.textContent = kinds.length ? `选片建议 ${kinds.length}` : "已检查";
-    // R03：理由须可用键盘读到；用 role=button + aria-label 让辅助技术与 AX 稳定读到原因。
-    summary.setAttribute("role", "button");
-    summary.setAttribute("aria-label",
-      `${summary.textContent}。${info.text || ""}`.trim());
-    details.append(summary);
-    if (info.text) {
-      const body = doc.createElement("span");
-      body.className = "culling-reason";
-      body.textContent = info.text;
-      details.append(body);
-    }
-    const undecidable = (item.states || []).filter(([, s]) => s === "undecidable" || s === "unavailable" || s === "failed");
-    if (undecidable.length) {
-      const note = doc.createElement("span");
-      note.className = "culling-state";
-      note.textContent = undecidable.map(([, s]) => STATE_TEXT[s] || s).join("、");
-      details.append(note);
-    }
-    return details;
+    const undecidable = (item.states || []).filter(([, s]) =>
+      s === "undecidable" || s === "unavailable" || s === "failed");
+    const stateText = undecidable.map(([, s]) => STATE_TEXT[s] || s).join("、");
+    const reasonText = [info.text, stateText].filter(Boolean).join("；");
+
+    // R03：用一个真正的 <button> 承载理由，可用键盘聚焦/展开，辅助技术与 AX 都能读到。
+    // 理由写进 title/aria-label，折叠时不占卡片空间，展开后面板显示全文。
+    const wrap = doc.createElement("span");
+    wrap.className = "culling-badge";
+    wrap.dataset.cullingFor = photoId;
+    const toggle = doc.createElement("button");
+    toggle.type = "button";
+    toggle.className = "culling-badge-toggle";
+    const label = kinds.length ? `选片建议 ${kinds.length}` : "已检查";
+    toggle.textContent = label;
+    toggle.setAttribute("aria-label", reasonText ? `${label}：${reasonText}` : label);
+    toggle.setAttribute("aria-expanded", "false");
+    const panel = doc.createElement("span");
+    panel.className = "culling-reason";
+    panel.hidden = true;
+    if (reasonText) panel.textContent = reasonText;
+    toggle.addEventListener("click", (event) => {
+      event.stopPropagation(); // 点徽标不冒泡成「打开这张」
+      panel.hidden = !panel.hidden;
+      toggle.setAttribute("aria-expanded", panel.hidden ? "false" : "true");
+    });
+    wrap.append(toggle, panel);
+    return wrap;
   }
 
   /** 在现有卡片上覆盖建议，不重建网格、不动焦点与滚动。 */
