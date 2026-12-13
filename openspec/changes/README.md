@@ -4,6 +4,8 @@
 
 ## 活动提案
 
+- [C28 · 离线辅助选片](2026-12-13-deliver-offline-culling-suggestions/proposal.md)（独立双审复核通过，2026-12-13；待授权实施，闭眼仅单人，12 项任务、3 个验收场景）。
+
 ## 已归档与替代记录
 
 - [C27 · 持久文件夹项目与原片重连](archive/2026-12-13-deliver-persistent-folder-projects/proposal.md)（已归档，2026-12-13）：显式保存具名项目、冷开恢复有序范围/星标/上次位置，目录与单张经内容核验重定位、同名替换不串档；增量并入 [folder-workspace](../specs/folder-workspace/spec.md) 与 [nondestructive-workspace](../specs/nondestructive-workspace/spec.md)。T01–T12 完成，定向 7/7、同一 Release 真 GUI 主串 10/10 + 无项目重连短探针 8/8，全门禁绿；边界见[交接](archive/2026-12-13-deliver-persistent-folder-projects/HANDOFF.md)，不代签 C23/C24。
