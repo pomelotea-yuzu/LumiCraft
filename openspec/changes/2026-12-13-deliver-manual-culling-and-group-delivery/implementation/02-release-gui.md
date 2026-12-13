@@ -23,7 +23,7 @@
 - 服务级退出状态机：`c22_manual_culling` 6/6（代次、终结类型保留、留下/最终关闭仲裁、接纳门）；
 - R05 领取后停止：`fix05_tests::c22_05_stop_after_claim_before_execute_never_publishes` 1/1；
 - 领前受控接缝 `LUMICRAFT_C22_TRACE=1` + `LUMICRAFT_C22_GATE=1:1`（默认关闭、10s 超时放行、不持批锁、不模拟回执）已随 Release 构建；
-- 真 GUI 脚本 `c22_exit_gui.py` 跑了 4 轮：第 3 轮观测到 gate 生效（批导出 ms=10030，停在领取前），但 ⌘Q/关窗的退出确认弹窗在自动化的时序窗口内未稳定捕获；第 4 轮导出未提交导致无在办可拦。
+- 真 GUI 脚本 `c22_exit_gui.py` 跑了 4 轮：第 3 轮观测到 gate 生效（批导出 ms=10030，停在领取前），但 ⌘Q/关窗的退出确认弹窗在自动化的时序窗口内未稳定捕获；第 4 轮导出未提交导致无在办可拦。脚本输出目录 `artifacts/c22-verification/run-exit/`（与 T11 的 `gui/run/` 隔离，避免互相清理）。
 
 **结论**：退出守门的代码路径与定向证据齐备，但两个原生短分支的真 GUI 时序取证本轮未稳定命中，**记为 untested，不用空闲退出代签**。需人工按下列步骤验收后回填：
 
