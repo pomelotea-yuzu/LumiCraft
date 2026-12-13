@@ -4,10 +4,9 @@
 
 ## 活动提案
 
-- [C27 · 持久文件夹项目与原片重连](2026-12-13-deliver-persistent-folder-projects/proposal.md)（独立双审复核通过，2026-12-13；待授权实施，12 项任务、3 个验收场景）。
-
 ## 已归档与替代记录
 
+- [C27 · 持久文件夹项目与原片重连](archive/2026-12-13-deliver-persistent-folder-projects/proposal.md)（已归档，2026-12-13）：显式保存具名项目、冷开恢复有序范围/星标/上次位置，目录与单张经内容核验重定位、同名替换不串档；增量并入 [folder-workspace](../specs/folder-workspace/spec.md) 与 [nondestructive-workspace](../specs/nondestructive-workspace/spec.md)。T01–T12 完成，定向 7/7、同一 Release 真 GUI 主串 10/10 + 无项目重连短探针 8/8，全门禁绿；边界见[交接](archive/2026-12-13-deliver-persistent-folder-projects/HANDOFF.md)，不代签 C23/C24。
 - [C22 · 手动选片与组图交付入口](archive/2026-12-13-deliver-manual-culling-and-group-delivery/proposal.md)（已归档，2026-12-13）：交付本次星标与网格、不同照片比较、显式导出星标及原生退出守门；增量并入 [folder-workspace](../specs/folder-workspace/spec.md) 与 [export-workflow](../specs/export-workflow/spec.md)。T01–T13 完成，修复版同一 Release 主串 15/15、原生退出 2/2，修复后全门禁通过。证据覆盖边界见[交接](archive/2026-12-13-deliver-manual-culling-and-group-delivery/HANDOFF.md)，不代签 C24。
 
 - [C21 · 深度与镜头虚化](archive/2026-12-12-deliver-depth-and-lens-blur/proposal.md)（已归档，2026-12-12）：离线相对深度驱动的镜头虚化，候选检查/点焦确认/强度草稿/撤销冷开、P 格散景核与遮挡、正式预览与出票冻结重取。T01–T13 完成；新建 [lens-blur](../../specs/lens-blur/spec.md) 并增量并入 [analysis-results](../../specs/analysis-results/spec.md)、[macos-image-pipeline](../../specs/macos-image-pipeline/spec.md) 与 [export-workflow](../../specs/export-workflow/spec.md)。全门禁绿（200 node tests）；包内真实模型跑通 A 三层 0.359>0.017>0.004 与 B 发丝 0.196>0.000，分带重拼/Region/两档预算对照通过，出片端到端冷开零差。整链抓修六处真 bug（canonical_parts 漏段、栅格坐标语义、快照层漏字段、分带绕过 lens、单票附件未绑定、模型未随包）。真 GUI 点焦主链 `pass`（`c07ad80` 修复包：估计→改点→应用→冷开→强度→PNG 出片独立读回；主链修出预览票缺绑定、面板不刷新、确认回执缺文档、铺边深度整格归一化、散景热循环五处缺陷），块级 halo 复用计数 `untested`，见[交接](archive/2026-12-12-deliver-depth-and-lens-blur/implementation/README.md)。不代签 C23/C24。

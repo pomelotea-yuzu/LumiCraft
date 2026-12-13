@@ -1,6 +1,6 @@
 # C27 · 持久文件夹项目与原片重连
 
-**状态：独立双审复核通过（2026-12-13），待授权实施。** [用户动线与验收审阅](review.md) · [技术审阅](review-architecture.md) · [作者回应](review-response.md)。审阅通过不表示已经实施或验收。
+**状态：已归档（2026-12-13）。** 独立双审复核通过后授权实施，T01–T12 完成并提交 `bb37949`（未 push）；验收结果见[交接](HANDOFF.md)。[用户动线与验收审阅](review.md) · [技术审阅](review-architecture.md) · [作者回应](review-response.md)。审阅通过不表示已经实施或验收。
 
 ## 为什么做
 
