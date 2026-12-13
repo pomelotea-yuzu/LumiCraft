@@ -59,6 +59,8 @@ pub trait CompositionAssetProvider: Debug + Send + Sync {
         layer_id: u32,
         expected_content_id: &str,
         builtin: &str,
+        // 该层在确切方案里的素材定位（仅作定位线索，身份仍由解码样点重算核对）。
+        locator: &str,
     ) -> Result<RawLayerAsset, ServiceError>;
 }
 
@@ -147,8 +149,12 @@ impl EditorService {
             if !layer.visible || layer.opacity == 0 {
                 continue;
             }
-            let (expected, builtin) = match &layer.content {
-                LayerContent::Image { asset } => (&asset.content_id, asset.builtin.as_str()),
+            let (expected, builtin, locator) = match &layer.content {
+                LayerContent::Image { asset } => (
+                    &asset.content_id,
+                    asset.builtin.as_str(),
+                    asset.locator.as_str(),
+                ),
                 _ => continue,
             };
             let raw = if builtin == lumicraft_core::BUILTIN_BADGE_ID {
@@ -169,7 +175,7 @@ impl EditorService {
                 let provider = provider
                     .as_ref()
                     .ok_or(ServiceError::Fault("composition.provider_unavailable"))?;
-                provider.load(layer.id, expected, builtin)?
+                provider.load(layer.id, expected, builtin, locator)?
             };
             // 解码样点的规范摘要与栈内引用必须一致；路径与自报摘要都不采信。
             let samples = raw.rgba;
@@ -241,7 +247,12 @@ impl EditorService {
                     match provider {
                         None => reason = "composition.provider_unavailable".to_string(),
                         Some(provider) => {
-                            match provider.load(layer.id, &asset.content_id, &asset.builtin) {
+                            match provider.load(
+                                layer.id,
+                                &asset.content_id,
+                                &asset.builtin,
+                                &asset.locator,
+                            ) {
                                 Ok(raw) => {
                                     let canonical = lumicraft_core::digest_bytes(
                                         &canonical_rgba_bytes(&raw.rgba),
@@ -287,7 +298,8 @@ impl EditorService {
 }
 
 /// 规范 RGBA 字节：与 `digest_bytes` 共用的稳定布局（类型前缀 + 维度 + f32 位）。
-fn canonical_rgba_bytes(samples: &[f32]) -> Vec<u8> {
+/// `pub(crate)`：正式素材 provider 在落库前复用它核对候选身份，避免两套摘要口径。
+pub(crate) fn canonical_rgba_bytes(samples: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(20 + samples.len() * 4);
     out.extend_from_slice(b"lumicraft.composition.rgba.v1");
     out.extend_from_slice(
@@ -359,6 +371,28 @@ impl EditorService {
             .as_ref()
             .filter(|stack| !stack.is_empty())
             .ok_or(ServiceError::Fault("composition.no_stack"))?;
+        // C29/R10：候选必须在改档前经正式 provider 验同——按新定位解码，重算内容身份与
+        // 目标层引用一致；错件即时拒绝，原定位／追溯信息不动。
+        let target = stack
+            .layers
+            .iter()
+            .find(|layer| layer.id == layer_id)
+            .and_then(|layer| match &layer.content {
+                LayerContent::Image { asset } => {
+                    Some((asset.content_id.clone(), asset.builtin.clone()))
+                }
+                _ => None,
+            })
+            .ok_or(ServiceError::Fault("composition.layer_not_found"))?;
+        if target.1 != lumicraft_core::BUILTIN_BADGE_ID {
+            let provider = self
+                .composition_provider
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .ok_or(ServiceError::Fault("composition.provider_unavailable"))?;
+            provider.load(layer_id, &target.0, &target.1, locator)?;
+        }
         let mut next = stack.clone();
         let mut found = false;
         for layer in &mut next.layers {
@@ -375,7 +409,39 @@ impl EditorService {
         }
         next.validate()
             .map_err(|_| ServiceError::Fault("composition.stack_invalid"))?;
-        self.set_composition(Some(next))
+        // locator 不进成像身份，普通 commit 会判同值而不落档。这里走"同身份换定位"的
+        // 强制新修订：保留 content_key、不推进渲染代次，但持久化新文档并写账本。
+        let (binding, variant_id, revision, document, versions) = {
+            let state = lock(&self.state)?;
+            let binding = state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Fault("composition.no_binding"))?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let mut document = ledger.confirmed().clone();
+            document.composition = Some(next);
+            let variant_id = state
+                .variant
+                .as_ref()
+                .map_or_else(String::new, |v| v.variant_id.clone());
+            let versions = state
+                .committed
+                .as_ref()
+                .map(|snap| snap.versions.clone())
+                .ok_or(ServiceError::NotCommitted)?;
+            (binding, variant_id, ledger.revision(), document, versions)
+        };
+        let revision = {
+            let mut state = lock(&self.state)?;
+            let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+            let rev = ledger
+                .publish_relocation(document.clone(), revision)
+                .map_err(|_| ServiceError::Fault("composition.relink_frozen"))?;
+            state.revision = rev;
+            rev
+        };
+        self.enqueue_save_ticket(&binding, &variant_id, revision, &document, &versions);
+        Ok(())
     }
 
     /// 模板试用预览：返回展开后的栈（独立层），试用本身不写档。

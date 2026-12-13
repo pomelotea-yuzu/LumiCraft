@@ -1,0 +1,67 @@
+// C29 D5 · 备份与恢复命令：原生文件选择由前端发起，Rust 只收路径并做门位／校验／文件事务。
+use super::*;
+
+/// 默认备份文件名（用户可在原生保存面板里改）。
+#[tauri::command]
+pub fn prod_backup_default_name() -> serde_json::Value {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    json!({ "name": format!("lumicraft-backup-{stamp}.lcbackup") })
+}
+
+/// 创建备份：目标由前端经原生保存面板选定；应用数据目录内部路径会被服务拒绝。
+#[tauri::command]
+pub fn prod_backup_create(
+    state: State<'_, ProdState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let dest = PathBuf::from(&path);
+    state
+        .service
+        .backup_create(&dest)
+        .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null))
+        .map_err(|e| state.fail(e))
+}
+
+/// 候选预检：只产生展示摘要与一次性票，不切换档库。
+#[tauri::command]
+pub fn prod_backup_precheck(
+    state: State<'_, ProdState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let workspace = state
+        .workspace_dir()
+        .ok_or_else(|| "backup.no_data_dir".to_string())?;
+    let candidate = PathBuf::from(&path);
+    state
+        .service
+        .backup_precheck(&candidate, &workspace)
+        .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null))
+        .map_err(|e| state.fail(e))
+}
+
+/// 确认整库恢复：成功后前端必须退出应用，下次打开从恢复后的档库继续。
+#[tauri::command]
+pub fn prod_backup_confirm(
+    state: State<'_, ProdState>,
+    ticket: String,
+    digest: String,
+) -> Result<serde_json::Value, String> {
+    let workspace = state
+        .workspace_dir()
+        .ok_or_else(|| "backup.no_data_dir".to_string())?;
+    state
+        .service
+        .backup_restore(&ticket, &digest, &workspace)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "restartRequired": true }))
+}
+
+/// 取消候选：使票失效并清理私有暂存。
+#[tauri::command]
+pub fn prod_backup_cancel(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.service.backup_cancel();
+    Ok(json!({ "cancelled": true }))
+}

@@ -787,6 +787,39 @@ impl EditLedger {
         Ok(())
     }
 
+    /// C29/R10：只持久化追溯定位（如私有图层 locator）的强制新修订。
+    /// locator 不进成像身份，普通 `commit_current` 会判同值而不写档；这里保留原
+    /// `content_key`（成像身份不变）、不推进渲染代次，但递增修订并落历史，使条件写
+    /// 能把新定位持久化。只用于"同身份换定位"，不携带任何成像参数变化。
+    ///
+    /// # Errors
+    ///
+    /// 冻结中或仍有在途手势时拒绝。
+    pub fn publish_relocation(
+        &mut self,
+        document: EditDocument,
+        expected_revision: u64,
+    ) -> Result<u64, LedgerError> {
+        if self.frozen_by != 0
+            || self.pending.is_some()
+            || self.gesture.as_ref().is_some_and(|g| g.intent.is_some())
+            || self.revision != expected_revision
+        {
+            return Err(LedgerError::Frozen);
+        }
+        let key = self.confirmed.content_key.clone();
+        self.push_undo(self.confirmed.clone());
+        self.redo.clear();
+        let revision = self.revision + 1;
+        self.revision = revision;
+        self.confirmed = RevisionRecord {
+            revision,
+            content_key: key,
+            document,
+        };
+        Ok(revision)
+    }
+
     /// 取消草稿：令牌立刻失效，之后的迟到确认必须被拒（Esc／pointercancel）。
     ///
     /// # Errors

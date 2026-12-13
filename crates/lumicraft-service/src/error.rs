@@ -53,6 +53,8 @@ pub enum ServiceError {
     Lut(lumicraft_core::LutError),
     /// C13 `.cube` 导入的格式／限额失败。
     Cube(lumicraft_io::CubeError),
+    /// C29 备份／恢复的阶段化失败（封装、结构、预算、切换或门位）。
+    Backup(crate::backup::BackupError),
     /// 诊断注入点触发。
     Fault(&'static str),
 }
@@ -80,6 +82,7 @@ impl ServiceError {
             Self::Patch(e) => e.stable_code().to_string(),
             Self::Lut(e) => format!("service.lut.{e}"),
             Self::Cube(e) => format!("service.cube.{e}"),
+            Self::Backup(e) => e.stable_code().to_string(),
             Self::Fault(what) => format!("service.fault.{what}"),
         }
     }

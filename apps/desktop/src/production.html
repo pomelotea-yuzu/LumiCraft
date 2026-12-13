@@ -14,6 +14,7 @@
       <button id="open-folder">文件夹…</button>
       <button id="project-open" title="打开本机已存项目">项目…</button>
       <button id="project-save" title="把当前组另存为项目" hidden>保存为项目…</button>
+      <button id="backup-open" title="备份或恢复本机已保存的编辑">备份与恢复…</button>
       <span id="file-name" hidden></span>
     </div>
     <div id="tool-tabs" role="tablist" aria-label="工具">
@@ -61,6 +62,7 @@
             <button id="blank-open-folder">打开文件夹…</button>
             <button id="blank-project-open">项目…</button>
             <button id="blank-reconnect">重连原片…</button>
+            <button id="blank-backup-open">备份与恢复…</button>
           </div>
           <p class="blank-hint">支持 JPEG、PNG、HEIC、TIFF 与实测通过的 RAW</p>
         </div>
@@ -556,6 +558,32 @@
       <div class="dlg-actions">
         <button id="reconnect-cancel">取消</button>
       </div>
+    </div>
+  </div>
+  <!-- C29 备份与恢复：共用入口，含创建备份、候选摘要与整库覆盖确认 -->
+  <div id="backup-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">备份与恢复</p>
+      <p class="dlg-note">备份只保存本机已保存的编辑档库，不包含原片与私有素材本体。</p>
+      <div class="dlg-actions">
+        <button id="backup-create">创建备份…</button>
+        <button id="backup-restore">从备份恢复…</button>
+        <button id="backup-dialog-close">关闭</button>
+      </div>
+      <p class="dlg-note" id="backup-note"></p>
+    </div>
+  </div>
+  <!-- C29 恢复候选摘要与一次性确认 -->
+  <div id="backup-confirm-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">从备份恢复</p>
+      <p class="dlg-note" id="backup-confirm-meta"></p>
+      <p class="dlg-note" id="backup-confirm-impact"></p>
+      <div class="dlg-actions">
+        <button id="backup-confirm-cancel">取消</button>
+        <button id="backup-confirm-apply">替换本机编辑档库</button>
+      </div>
+      <p class="dlg-note" id="backup-confirm-note"></p>
     </div>
   </div>
   <script type="module" src="production.js"></script>

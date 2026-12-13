@@ -20,6 +20,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::{append_line, sanitize_name};
 
 pub(crate) mod auto_mask;
+pub(crate) mod backup;
 pub(crate) mod c32_trace;
 pub(crate) mod compare;
 /// C19 · 合成栈右栏命令。
@@ -99,6 +100,14 @@ impl ProdState {
         if let Ok(mut slot) = self.data_dir.lock() {
             *slot = Some(dir);
         }
+    }
+
+    /// C29：档库所在目录（`data_dir/workspace`）。空白态也能取到，供备份／恢复使用。
+    pub(crate) fn workspace_dir(&self) -> Option<PathBuf> {
+        self.data_dir
+            .lock()
+            .ok()
+            .and_then(|d| d.as_ref().map(|p| p.join("workspace")))
     }
 
     /// 接入本机存档。已接入时幂等；第二个持有同一数据目录的进程会在锁上被拒，
@@ -413,6 +422,9 @@ pub fn prod_boot_hint() -> serde_json::Value {
         "autoWorkspace": std::env::var("LUMICRAFT_AUTOWORKSPACE").unwrap_or_default(),
         "dev": std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1"),
         "c12Trace": c12_trace_enabled(),
+        // C29 T11：真 GUI 主串预置路径，绕过自动化不可达的原生文件面板；仍走同一服务命令。
+        "c29BackupSave": std::env::var("LUMICRAFT_C29_BACKUP_SAVE").unwrap_or_default(),
+        "c29BackupOpen": std::env::var("LUMICRAFT_C29_BACKUP_OPEN").unwrap_or_default(),
     })
 }
 

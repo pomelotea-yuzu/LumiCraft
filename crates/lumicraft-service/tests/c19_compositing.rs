@@ -58,6 +58,7 @@ impl CompositionAssetProvider for SyntheticProvider {
         _layer_id: u32,
         expected: &str,
         _builtin: &str,
+        _locator: &str,
     ) -> Result<RawLayerAsset, ServiceError> {
         // 生成与 expected 匹配的规范 RGBA：颜色由内容 ID 末位决定，摘要由服务重算核对。
         let rgba: Vec<f32> = vec![[0.2f32, 0.4, 0.6, 1.0]; 16]

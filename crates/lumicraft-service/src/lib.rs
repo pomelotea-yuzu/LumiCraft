@@ -9,6 +9,8 @@
 pub mod analysis;
 pub mod archive;
 pub mod auto_mask;
+/// C29 · 本地备份与恢复：一致快照、候选预检与可回退整库切换。
+pub mod backup;
 pub mod batch_export;
 pub mod block_cache;
 #[cfg(test)]
@@ -21,6 +23,8 @@ pub mod composite_test;
 /// C19 · 合成素材绑定与方案内确认（与 C06 构图回执模块分开）。
 pub mod compositing;
 pub mod composition;
+/// C29/R10 · 私有合成图层的正式本机文件 provider。
+pub mod composition_asset;
 /// C28 · 离线辅助选片：只读、按需的四类建议。
 pub mod culling;
 /// C28 · 辅助选片的服务编排（只读，不进编辑/出片状态）。
@@ -420,6 +424,10 @@ pub struct EditorService {
     invalidated_bindings: Mutex<std::collections::HashSet<SourceBinding>>,
     /// C22 D4 · 统一退出意图；与出片接纳共用短仲裁。
     exit: Mutex<exit_flow::ExitState>,
+    /// C29 · 备份／恢复与写入的短仲裁；确认头推进前领取许可，持到结算。
+    backup_gate: backup::gate::WriteGate,
+    /// C29 · 当前候选恢复票；取消、换选、过期与确认消费都由它仲裁。
+    backup_ticket: Mutex<Option<backup::flow::RestoreTicket>>,
     trace: Arc<TraceLog>,
     /// 已接入的本机存档（`None` = 只读诊断路径）。
     archive: Mutex<Option<Arc<Archive>>>,
@@ -540,6 +548,8 @@ impl EditorService {
             binding_generation: AtomicU64::new(1),
             invalidated_bindings: Mutex::new(std::collections::HashSet::new()),
             exit: Mutex::new(exit_flow::ExitState::default()),
+            backup_gate: backup::gate::WriteGate::new(),
+            backup_ticket: Mutex::new(None),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),
@@ -1301,6 +1311,18 @@ impl EditorService {
     ///
     /// 没有会话，或草稿与源类型不自洽。
     pub fn commit(&self) -> Result<ImagingSnapshot, ServiceError> {
+        // C29/R01：在推进确认头之前领取写入许可；备份门封新后这里会直接拒绝，
+        // 许可持到入队结算，使"已确认未入队"窗口不会让快照漏掉新修订。
+        let admission = self.backup_gate.admit().ok_or(ServiceError::Backup(
+            backup::BackupError::Unsettled("maintenance"),
+        ))?;
+        let result = self.commit_admitted();
+        // 入队/同值分支都已走完；写是否最终落库由备份门位另核 save queue 状态。
+        self.backup_gate.settle(admission, result.is_ok());
+        result
+    }
+
+    fn commit_admitted(&self) -> Result<ImagingSnapshot, ServiceError> {
         let changed = {
             let mut state = lock(&self.state)?;
             let outcome = {
@@ -1390,7 +1412,7 @@ impl EditorService {
     }
 
     /// 用已冻结的票据入队：应用预设后不再从当前会话重取绑定／文档／修订。
-    fn enqueue_save_ticket(
+    pub(crate) fn enqueue_save_ticket(
         &self,
         binding: &SourceBinding,
         variant_id: &str,
@@ -2304,6 +2326,19 @@ impl EditorService {
             archive,
             Arc::clone(&self.budget),
         )));
+        // C29/R10：产品路径安装正式的本机素材 provider（_test 注入优先级更高，不覆盖）。
+        // 素材定位落在应用数据根内；data_dir 是 workspace 子目录，取其父为根。
+        if let Ok(mut provider) = self.composition_provider.lock()
+            && provider.is_none()
+        {
+            let root = data_dir.parent().unwrap_or(data_dir);
+            *provider = Some(Arc::new(
+                composition_asset::LocalFileCompositionProvider::new(
+                    root,
+                    Arc::clone(&self.budget),
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -2747,6 +2782,305 @@ impl EditorService {
             }
         }
         Ok(())
+    }
+
+    // ---- C29 · 本地备份与恢复 ----------------------------------------------------
+
+    /// 数据根：接档时用的 workspace 目录（档库父目录）。诊断路径无档时返回 `None`。
+    fn backup_workspace_dir(&self) -> Result<PathBuf, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("backup.no_archive"))?;
+        archive
+            .db_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or(ServiceError::Fault("backup.no_parent"))
+    }
+
+    /// 封门后有界排空写入：等 gate 结算，并核保存队列无在途、无未解决失败、同步批次安静。
+    /// 任一未落定都退回（解门），返回 `Err`。
+    fn maintenance_quiesce(&self) -> Result<(), ServiceError> {
+        self.backup_gate.seal();
+        let gate_ok = self.backup_gate.drain(Duration::from_secs(8));
+        let save_ok = !matches!(self.queue.state(None), SaveState::Failed { .. })
+            && self.queue.in_flight_revision().is_none();
+        let sync_ok = self.sync_quiesce(Duration::from_secs(5));
+        if gate_ok && save_ok && sync_ok {
+            return Ok(());
+        }
+        self.backup_gate.unseal();
+        Err(ServiceError::Backup(backup::BackupError::Unsettled(
+            "drain",
+        )))
+    }
+
+    /// 手动创建备份：一致快照 → 封装 v1 → 无覆盖发布。成功仅在文件已发布时回报。
+    ///
+    /// `dest` 是用户选择的保存位置；应用数据目录内的路径被拒，不覆盖既有文件。
+    ///
+    /// # Errors
+    ///
+    /// 门位未落定、空间／路径故障或写出失败。
+    pub fn backup_create(&self, dest: &Path) -> Result<backup::flow::BackupSummary, ServiceError> {
+        self.maintenance_quiesce()?;
+        let result = self.backup_create_locked(dest);
+        self.backup_gate.unseal();
+        result
+    }
+
+    fn backup_create_locked(
+        &self,
+        dest: &Path,
+    ) -> Result<backup::flow::BackupSummary, ServiceError> {
+        let workspace = self.backup_workspace_dir()?;
+        // 应用数据根（workspace 的父目录）内部不许作为备份目标。
+        let app_data = workspace.parent().unwrap_or(&workspace);
+        let stage_dir = workspace.join("backup-staging");
+        std::fs::create_dir_all(&stage_dir)
+            .map_err(|_| ServiceError::Backup(backup::BackupError::Io("stage_dir")))?;
+        let op_id = backup::flow::new_id("bak-");
+        let snapshot_path = stage_dir.join(format!("{op_id}.sqlite3"));
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("backup.no_archive"))?;
+        archive
+            .consistent_snapshot_into(&snapshot_path)
+            .map_err(ServiceError::Archive)?;
+        let created_at = backup::flow::now_secs();
+        let digest = backup::format::create(
+            &snapshot_path,
+            dest,
+            created_at,
+            crate::archive::ARCHIVE_USER_VERSION as u32,
+            Some(app_data),
+            &format!("{op_id}.lcstage"),
+        )
+        .map_err(backup::BackupError::from)?;
+        let _ = std::fs::remove_file(&snapshot_path);
+        Ok(backup::flow::BackupSummary {
+            created_at,
+            path: dest.to_string_lossy().to_string(),
+            digest,
+            db_version: crate::archive::ARCHIVE_USER_VERSION as u32,
+        })
+    }
+
+    /// 候选预检：从同一文件句柄流式拷入私有暂存，核封装／摘要／结构／内容，签发一次性票。
+    /// 只产生展示摘要；外部依赖离线不当作坏包。取消或换选调用 [`Self::backup_cancel`]。
+    ///
+    /// # Errors
+    ///
+    /// 候选损坏、版本不兼容、结构越界、字段超限或内部断链。
+    pub fn backup_precheck(
+        &self,
+        candidate: &Path,
+        workspace_dir: &Path,
+    ) -> Result<backup::flow::CandidateSummary, ServiceError> {
+        let stage_dir = workspace_dir.join("backup-staging");
+        std::fs::create_dir_all(&stage_dir)
+            .map_err(|_| ServiceError::Backup(backup::BackupError::Io("stage_dir")))?;
+        let stage_name = format!("candidate-{}.sqlite3", backup::flow::new_id(""));
+        let opened = backup::format::open_into_staging(candidate, &stage_dir, &stage_name)
+            .map_err(backup::BackupError::from)?;
+        // 摘要不符是封装层的事；这里已核摘要，接着核结构与内容。任何失败都清理暂存。
+        let validation = (|| -> Result<backup::inspect::Inspection, ServiceError> {
+            backup::schema::validate_schema(&opened.staged_snapshot)
+                .map_err(ServiceError::Backup)?;
+            backup::inspect::inspect(&opened.staged_snapshot).map_err(ServiceError::Backup)
+        })();
+        let inspection = match validation {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = std::fs::remove_file(&opened.staged_snapshot);
+                return Err(e);
+            }
+        };
+        let ticket = backup::flow::RestoreTicket {
+            id: backup::flow::new_id("rst-"),
+            created_at: opened.header.created_at,
+            digest: opened.digest,
+            staged_snapshot: opened.staged_snapshot,
+            inspection,
+            issued_at_ms: backup::flow::now_ms(),
+        };
+        let summary = ticket.summary();
+        if let Ok(mut slot) = self.backup_ticket.lock() {
+            // 换选使旧票失效并清理其暂存。
+            if let Some(old) = slot.take() {
+                let _ = std::fs::remove_file(&old.staged_snapshot);
+            }
+            *slot = Some(ticket);
+        }
+        Ok(summary)
+    }
+
+    /// 取消候选：使当前票失效并清理私有暂存。
+    pub fn backup_cancel(&self) {
+        if let Ok(mut slot) = self.backup_ticket.lock()
+            && let Some(old) = slot.take()
+        {
+            let _ = std::fs::remove_file(&old.staged_snapshot);
+        }
+    }
+
+    /// 确认整库恢复：消费已验票 → 封门排空 → 停 writer → 同一锁 guard 下 checkpoint／关连接／
+    /// 可回退切换。成功后必须重启应用；旧票与新写入都被拒绝。
+    ///
+    /// # Errors
+    ///
+    /// 票失效、门位未落定、持有者未退场、I/O 无法裁决或切换失败。
+    pub fn backup_restore(
+        &self,
+        ticket_id: &str,
+        digest: &str,
+        workspace_dir: &Path,
+    ) -> Result<(), ServiceError> {
+        let ticket = {
+            let slot = self
+                .backup_ticket
+                .lock()
+                .map_err(|_| ServiceError::Fault("backup.ticket"))?;
+            backup::flow::consume(slot.as_ref(), ticket_id, digest).map_err(ServiceError::Backup)?
+        };
+        self.maintenance_quiesce()?;
+        let result = self.backup_restore_locked(workspace_dir, &ticket);
+        match &result {
+            Ok(()) => {
+                // 成功后票已消费；暂存仍保留给切换的留存件使用，不在这里删除。
+                if let Ok(mut slot) = self.backup_ticket.lock() {
+                    *slot = None;
+                }
+            }
+            Err(_) => self.backup_gate.unseal(),
+        }
+        result
+    }
+
+    fn backup_restore_locked(
+        &self,
+        workspace: &Path,
+        ticket: &backup::flow::RestoreTicket,
+    ) -> Result<(), ServiceError> {
+        // 停写入线程；worker.join 把已排队且能写的最后一版写完。
+        self.queue.request_stop();
+        let worker = lock(&self.writer)?.take();
+        if let Some(worker) = worker {
+            worker.join();
+        }
+        // 释放 LUT 库持有的 Arc<Archive>，使下面能独占 Archive。
+        *lock(&self.lut)? = None;
+        let archive = lock(&self.archive)?.take();
+
+        let had_original = workspace.join(crate::archive::DB_FILE_NAME).exists();
+        let original_sha = if had_original {
+            Some(
+                backup::file_sha256(&workspace.join(crate::archive::DB_FILE_NAME))
+                    .map_err(ServiceError::Backup)?,
+            )
+        } else {
+            None
+        };
+        let op_id = backup::flow::new_id("res-");
+        let plan = backup::switch::SwitchPlan {
+            op_id: op_id.clone(),
+            workspace_dir: workspace.to_path_buf(),
+            staged_snapshot: ticket.staged_snapshot.clone(),
+            candidate_sha: ticket.digest.clone(),
+            had_original,
+            original_sha,
+            checkpoint_verified: true,
+        };
+        backup::switch::prepare(&plan).map_err(ServiceError::Backup)?;
+
+        let install = |_db: &Path| -> Result<(), crate::archive::ArchiveError> {
+            match backup::switch::install(&plan, &backup::switch::SwitchHooks::default())
+                .map_err(|_| crate::archive::ArchiveError::Write("switch_install"))?
+            {
+                backup::switch::SwitchOutcome::Committed => Ok(()),
+                backup::switch::SwitchOutcome::PendingDecision
+                | backup::switch::SwitchOutcome::RolledBack => {
+                    Err(crate::archive::ArchiveError::Write("switch_pending"))
+                }
+            }
+        };
+
+        if let Some(archive) = archive {
+            // 已接档：用同一 WorkspaceLock guard 连续覆盖 checkpoint／关连接／文件切换。
+            let arc = Arc::try_unwrap(archive).map_err(|_| {
+                ServiceError::Backup(backup::BackupError::Unsettled("archive_holder"))
+            })?;
+            arc.switch_locked(install).map_err(ServiceError::Archive)?;
+        } else {
+            // 空白态：没有已接的存档，独立取得同一把进程锁后再切换；不放宽文件事务。
+            let _guard = crate::archive::WorkspaceLock::acquire(workspace).map_err(|_| {
+                ServiceError::Backup(backup::BackupError::Unsettled("workspace_lock"))
+            })?;
+            install(workspace).map_err(ServiceError::Archive)?;
+        }
+        backup::switch::finish(&plan).map_err(ServiceError::Backup)?;
+        Ok(())
+    }
+
+    /// 启动裁决：接库前在持锁入口核对恢复记录。由桌面壳在 `attach_archive` 之前调用。
+    /// 返回 `true` 表示已完成一次恢复的交接（档库位可写），可正常接库。
+    ///
+    /// # Errors
+    ///
+    /// 记录不可裁决、无法核对摘要或切换失败。
+    pub fn resolve_restore_on_boot(&self, workspace_dir: &Path) -> Result<bool, ServiceError> {
+        match backup::switch::resolve_on_boot(workspace_dir).map_err(ServiceError::Backup)? {
+            backup::switch::BootPhase::None => Ok(false),
+            backup::switch::BootPhase::Done | backup::switch::BootPhase::RolledBack => Ok(true),
+            backup::switch::BootPhase::CommitVisible => {
+                backup::switch::commit_visible_finish(workspace_dir)
+                    .map_err(ServiceError::Backup)?;
+                Ok(true)
+            }
+            backup::switch::BootPhase::Prepared => {
+                // 只见准备记录：用档库位身份构造回退计划并装回旧库。
+                Self::rollback_prepared(workspace_dir)?;
+                Ok(true)
+            }
+            backup::switch::BootPhase::Undecidable => Err(ServiceError::Backup(
+                backup::BackupError::Undecidable("boot"),
+            )),
+        }
+    }
+
+    fn rollback_prepared(workspace_dir: &Path) -> Result<(), ServiceError> {
+        #[derive(serde::Deserialize)]
+        struct Rec {
+            op_id: String,
+            candidate_sha: String,
+            had_original: bool,
+            original_sha: String,
+        }
+        let dir = workspace_dir.join(".c29-restore");
+        let rec: backup::switch::BootPhase =
+            backup::switch::resolve_on_boot(workspace_dir).map_err(ServiceError::Backup)?;
+        if rec != backup::switch::BootPhase::Prepared {
+            return Ok(());
+        }
+        // 从准备记录读取 op_id 与身份，构造一次性回退计划。
+        let raw = std::fs::read(dir.join("prepare.json"))
+            .map_err(|_| ServiceError::Backup(backup::BackupError::Undecidable("read")))?;
+        let r: Rec = serde_json::from_slice(&raw)
+            .map_err(|_| ServiceError::Backup(backup::BackupError::Undecidable("parse")))?;
+        let db = workspace_dir.join(crate::archive::DB_FILE_NAME);
+        let original_sha = r.had_original.then_some(r.original_sha.clone());
+        let plan = backup::switch::SwitchPlan {
+            op_id: r.op_id,
+            workspace_dir: workspace_dir.to_path_buf(),
+            staged_snapshot: dir.join("candidate.sqlite3"),
+            candidate_sha: r.candidate_sha,
+            had_original: r.had_original,
+            original_sha,
+            checkpoint_verified: true,
+        };
+        let _ = &db;
+        backup::switch::rollback(&plan, &backup::switch::SwitchHooks::default())
+            .map_err(ServiceError::Backup)
     }
 
     #[must_use]

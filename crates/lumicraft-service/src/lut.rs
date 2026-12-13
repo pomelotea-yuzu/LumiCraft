@@ -4,7 +4,7 @@
 //! 原字节、标题、来源路径都不入库。绑定按摘要与解释核对，强度变化复用同一持有者。
 
 use std::fmt::Write as FmtWrite;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -185,6 +185,68 @@ impl LutLibrary {
         std::fs::rename(&temp_path, &final_path)
             .map_err(|_| ServiceError::Archive(ArchiveError::Write("lut_publish")))?;
         Ok(hex_digest(hasher.finalize()))
+    }
+
+    /// C29/R07：重绑专用发布——先验规范内容，再向**全新无覆盖路径**发布，返回相对位置与摘要。
+    /// 路径带随机后缀，绝不落在既有 `v*.lut` 上；调用方据此做条件索引切换。
+    ///
+    /// # Errors
+    ///
+    /// 目录不可写、占位冲突、写出失败或长度不符。
+    pub(crate) fn publish_rebind_object(
+        &self,
+        asset_id: &str,
+        cube: &LutCube,
+        expected_bytes: u64,
+    ) -> Result<(String, String), ServiceError> {
+        let dir = self
+            .data_dir
+            .join(crate::archive::LUT_ASSET_DIR)
+            .join(asset_id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| ServiceError::Archive(ArchiveError::Unavailable("lut_rebind_dir")))?;
+        // 新唯一相对位置；create_new 保证不覆盖任何既有版本。
+        let relative = format!(
+            "{}/{asset_id}/rebind-{}.lut",
+            crate::archive::LUT_ASSET_DIR,
+            new_asset_id()
+        );
+        let final_path = self.data_dir.join(&relative);
+        let mut hasher = Sha256::new();
+        let mut written = 0_u64;
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&final_path)
+                .map_err(|_| {
+                    ServiceError::Archive(ArchiveError::Unavailable("lut_rebind_create"))
+                })?;
+            let mut write_failure: Option<ServiceError> = None;
+            let mut emit = |chunk: &[u8]| {
+                hasher.update(chunk);
+                if let Err(error) = file.write_all(chunk) {
+                    write_failure = Some(ServiceError::Archive(ArchiveError::Write(
+                        "lut_rebind_write",
+                    )));
+                    drop(error);
+                    return;
+                }
+                written += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            };
+            cube.write_canonical(&mut emit);
+            if let Some(error) = write_failure {
+                let _ = std::fs::remove_file(&final_path);
+                return Err(error);
+            }
+            file.sync_all()
+                .map_err(|_| ServiceError::Archive(ArchiveError::Write("lut_rebind_sync")))?;
+        }
+        if written != expected_bytes {
+            let _ = std::fs::remove_file(&final_path);
+            return Err(ServiceError::Lut(LutError::InvalidCanonicalLength));
+        }
+        Ok((relative, hex_digest(hasher.finalize())))
     }
 
     fn remove_object_dir(&self, asset_id: &str) {
@@ -389,17 +451,18 @@ impl LutLibrary {
         let cube = LutCube::new(header.size, Arc::from(samples))
             .map_err(|_| ServiceError::Lut(LutError::InvalidCanonicalSize))?;
         let canonical_len = u64::try_from(cube.canonical_len()).unwrap_or(u64::MAX);
-        let digest = self.publish_object(asset_id, &cube, canonical_len, 2)?;
+        // C29/R07：先验规范内容，再发布到全新无覆盖路径；绝不覆写后来的 v2.lut 或回退副本引用的对象。
+        let (location, digest) = self.publish_rebind_object(asset_id, &cube, canonical_len)?;
         if digest != asset.content_sha256 {
-            self.remove_new_object(asset_id, 2);
+            let _ = std::fs::remove_file(self.data_dir.join(&location));
             return Err(ArchiveError::Lut(LutIssue::TamperedObject).into());
         }
-        let location = format!("{}/{asset_id}/v2.lut", crate::archive::LUT_ASSET_DIR);
         if let Err(error) =
             self.archive
                 .rebind_lut_asset(asset_id, &asset.content_sha256, &location, canonical_len)
         {
-            self.remove_new_object(asset_id, 2);
+            // 条件写在同一事务内：失败即回滚，索引仍指旧位置；只清本次创建且未被引用文件。
+            let _ = std::fs::remove_file(self.data_dir.join(&location));
             return Err(error.into());
         }
         self.invalidate_prepared(&asset.content_sha256);
@@ -410,15 +473,6 @@ impl LutLibrary {
                 .ok_or(ArchiveError::Rejected)?,
             short_digest: short_digest(&digest),
         })
-    }
-
-    fn remove_new_object(&self, asset_id: &str, revision: u32) {
-        let _ = std::fs::remove_file(
-            self.data_dir
-                .join(crate::archive::LUT_ASSET_DIR)
-                .join(asset_id)
-                .join(format!("v{revision}.lut")),
-        );
     }
 
     fn invalidate_prepared(&self, digest: &str) {

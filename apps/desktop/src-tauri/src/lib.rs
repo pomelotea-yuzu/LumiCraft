@@ -531,6 +531,22 @@ pub fn run() {
             // C04：存档在首次开图时接入；第二个进程会在锁上被拒并显式呈现。
             app.state::<production::ProdState>()
                 .set_data_dir(data_dir.clone());
+            // C29 D4：任何生产接库之前先在持锁入口裁决上一次恢复记录（提交落实／回退／阻写）。
+            // 只有可裁决才继续；不可裁决时本进程不接库、不自动新建空库。
+            if let Err(error) = app
+                .state::<production::ProdState>()
+                .service
+                .resolve_restore_on_boot(&data_dir.join("workspace"))
+            {
+                let _ = append_line(
+                    &log_dir,
+                    "session.jsonl",
+                    &serde_json::json!({
+                        "event": "restore-boot-blocked", "code": error.stable_code(),
+                    })
+                    .to_string(),
+                );
+            }
             let photo_ids: Vec<String> = photos.keys().cloned().collect();
             app.manage(AppState {
                 photos: Mutex::new(photos),
@@ -586,6 +602,11 @@ pub fn run() {
             production::project::prod_project_known_sources,
             production::project::prod_project_reconnect,
             production::project::prod_project_open_source,
+            production::backup::prod_backup_default_name,
+            production::backup::prod_backup_create,
+            production::backup::prod_backup_precheck,
+            production::backup::prod_backup_confirm,
+            production::backup::prod_backup_cancel,
             production::prod_panel_specs,
             production::presets::prod_preset_candidates,
             production::presets::prod_preset_save,

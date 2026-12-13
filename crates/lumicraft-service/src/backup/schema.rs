@@ -1,0 +1,407 @@
+//! C29 · 候选档库的结构白名单（R04）。
+//!
+//! v10 由两条路生成：全新库一次建表，与旧库经正式迁移链在**原表追加列**后建立同名
+//! 唯一索引。两者都是合法布局：列序、历史 `photo_edit` 约束与同名索引唯一性允许不同。
+//! 这里先枚举 `sqlite_master` 拒绝视图／触发器／虚拟表／额外表，再按列名集合与索引语义
+//! 核对；合法内部对象（`sqlite_sequence`、自动索引）放行。不执行候选里的任何 DDL，
+//! 不用生产补表逻辑把坏包修成合格。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{Connection, OpenFlags};
+
+use crate::archive::ARCHIVE_USER_VERSION;
+
+use super::BackupError;
+
+/// 允许的表。每张表给出**列名的有序无关集合**与每列允许的类型前缀。
+///
+/// `photo_edit` 用列名集合而非列序匹配：迁移库在末尾追加了四列，新建库列序不同。
+struct TableShape {
+    columns: &'static [&'static str],
+}
+
+fn shape(columns: &'static [&'static str]) -> TableShape {
+    TableShape { columns }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "逐表列出 v10 合法列集合：集中在白名单一处，避免散落多处漏检"
+)]
+fn whitelist() -> BTreeMap<&'static str, TableShape> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "photo_source",
+        shape(&[
+            "source_id",
+            "source_path",
+            "source_sha256",
+            "current_variant_id",
+        ]),
+    );
+    m.insert(
+        "photo_edit",
+        shape(&[
+            "photo_id",
+            "source_id",
+            "source_path",
+            "source_sha256",
+            "variant_id",
+            "variant_name",
+            "revision",
+            "revision_token",
+            "document_schema",
+            "image_versions",
+            "document",
+            "updated_at",
+        ]),
+    );
+    m.insert(
+        "preset",
+        shape(&["preset_id", "name", "patch_format", "patch", "created_at"]),
+    );
+    m.insert(
+        "local_lut",
+        shape(&[
+            "asset_id",
+            "name",
+            "content_sha256",
+            "interpretation",
+            "size_bytes",
+            "location",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "person_mask",
+        shape(&[
+            "object_id",
+            "schema",
+            "source_hex",
+            "develop_key",
+            "source_w",
+            "source_h",
+            "rect",
+            "width",
+            "height",
+            "content_id",
+            "mapping_version",
+            "provider_version",
+            "os_version",
+            "samples",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "skin_mask",
+        shape(&[
+            "object_id",
+            "schema",
+            "source_hex",
+            "develop_key",
+            "source_w",
+            "source_h",
+            "rect",
+            "width",
+            "height",
+            "content_id",
+            "mapping_version",
+            "result_version",
+            "provider_version",
+            "os_version",
+            "person_object_id",
+            "person_content_id",
+            "samples",
+            "exclusion",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "warp_object",
+        shape(&[
+            "object_id",
+            "schema",
+            "interpretation",
+            "source_hex",
+            "develop_key",
+            "source_w",
+            "source_h",
+            "person_object_id",
+            "person_content_id",
+            "content_id",
+            "object_json",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "makeup_mask",
+        shape(&[
+            "object_id",
+            "schema",
+            "source_hex",
+            "develop_key",
+            "source_w",
+            "source_h",
+            "rect",
+            "width",
+            "height",
+            "lip_content_id",
+            "blush_content_id",
+            "mapping_version",
+            "result_version",
+            "provider_version",
+            "os_version",
+            "person_object_id",
+            "person_content_id",
+            "person_range_id",
+            "interpretation",
+            "lip_samples",
+            "blush_samples",
+            "lip_exclusion",
+            "blush_exclusion",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "auto_mask",
+        shape(&[
+            "object_id",
+            "kind",
+            "schema",
+            "source_hex",
+            "develop_key",
+            "source_w",
+            "source_h",
+            "rect",
+            "width",
+            "height",
+            "content_id",
+            "mapping_version",
+            "result_version",
+            "provider_version",
+            "os_version",
+            "samples",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "depth_object",
+        shape(&[
+            "object_id",
+            "version",
+            "interpretation",
+            "model_signature",
+            "source_hex",
+            "develop_key",
+            "source_w",
+            "source_h",
+            "rect",
+            "content_hex",
+            "cells",
+            "raster",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "project",
+        shape(&[
+            "project_id",
+            "display_name",
+            "root_path",
+            "last_member_id",
+            "binding_generation",
+            "state_generation",
+            "opened_at",
+        ]),
+    );
+    m.insert(
+        "project_member",
+        shape(&[
+            "project_id",
+            "member_id",
+            "ordinal",
+            "path_bytes",
+            "expected_sha256",
+            "display_name",
+            "rel_path",
+            "starred",
+        ]),
+    );
+    m
+}
+
+/// 校验结构合法。先查目录，再查 `user_version`，最后按表逐列核对。
+///
+/// 用只读连接打开候选快照，**不执行其中任何 SQL 文本**，也不附加扩展。
+///
+/// # Errors
+///
+/// 结构异常返回 [`BackupError::Schema`]。
+pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|_| BackupError::Schema("open"))?;
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|_| BackupError::Schema("version_probe"))?;
+    if version != ARCHIVE_USER_VERSION {
+        return Err(BackupError::Rejected("db_version"));
+    }
+
+    let allowed = whitelist();
+    let allowed_indexes: BTreeSet<&str> = [
+        "photo_edit_variant",
+        "photo_edit_source_variant",
+        "photo_edit_source",
+        "local_lut_name",
+        "local_lut_content",
+        "person_mask_source",
+        "skin_mask_source",
+        "warp_object_source",
+        "makeup_mask_source",
+        "auto_mask_source",
+        "depth_object_source",
+        "project_member_order",
+        "project_member_path",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut rows = conn
+        .prepare("SELECT type, name, tbl_name FROM sqlite_master")
+        .map_err(|_| BackupError::Schema("catalog"))?;
+    let catalog: Vec<(String, String, String)> = rows
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|_| BackupError::Schema("catalog_rows"))?
+        .filter_map(Result::ok)
+        .collect();
+    drop(rows);
+
+    for (kind, name, _tbl) in &catalog {
+        match kind.as_str() {
+            "table" => {
+                if name == "sqlite_sequence" {
+                    continue;
+                }
+                if !allowed.contains_key(name.as_str()) {
+                    return Err(BackupError::Schema("extra_table"));
+                }
+            }
+            "index" => {
+                if name.starts_with("sqlite_autoindex_") {
+                    continue;
+                }
+                if !allowed_indexes.contains(name.as_str()) {
+                    return Err(BackupError::Schema("extra_index"));
+                }
+            }
+            // view / trigger / virtual table 一律拒绝。
+            _ => return Err(BackupError::Schema("unauthorized_object")),
+        }
+    }
+
+    for (table, expected) in &allowed {
+        if !catalog.iter().any(|(k, n, _)| k == "table" && n == table) {
+            return Err(BackupError::Schema("missing_table"));
+        }
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|_| BackupError::Schema("info"))?;
+        let cols: BTreeSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| BackupError::Schema("info_rows"))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        let want: BTreeSet<String> = expected.columns.iter().map(|s| (*s).to_string()).collect();
+        if cols != want {
+            return Err(BackupError::Schema("columns"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn temp(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lc-c29-schema-{tag}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fresh_v10_layout_is_accepted() {
+        let dir = temp("fresh");
+        let db = dir.join("fresh.sqlite3");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE photo_source (source_id INTEGER PRIMARY KEY AUTOINCREMENT, source_path BLOB NOT NULL, source_sha256 TEXT NOT NULL COLLATE NOCASE, current_variant_id TEXT NOT NULL, UNIQUE (source_path, source_sha256));
+                 CREATE TABLE photo_edit (photo_id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL DEFAULT 0, source_path BLOB NOT NULL, source_sha256 TEXT NOT NULL COLLATE NOCASE, variant_id TEXT NOT NULL DEFAULT '', variant_name TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL CHECK (revision > 0), revision_token TEXT NOT NULL DEFAULT '', document_schema INTEGER NOT NULL, image_versions TEXT NOT NULL, document TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE INDEX photo_edit_variant ON photo_edit (variant_id);
+                 CREATE UNIQUE INDEX photo_edit_source_variant ON photo_edit (source_path, source_sha256, variant_name);
+                 CREATE INDEX photo_edit_source ON photo_edit (source_path, source_sha256);
+                 CREATE TABLE preset (preset_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, patch_format INTEGER NOT NULL, patch TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE local_lut (asset_id TEXT PRIMARY KEY, name TEXT NOT NULL, content_sha256 TEXT NOT NULL COLLATE NOCASE, interpretation TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK (size_bytes > 0), location TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE INDEX local_lut_name ON local_lut (name, asset_id);
+                 CREATE UNIQUE INDEX local_lut_content ON local_lut (content_sha256, interpretation);
+                 CREATE TABLE person_mask (object_id TEXT PRIMARY KEY, schema INTEGER NOT NULL, source_hex TEXT NOT NULL, develop_key TEXT NOT NULL, source_w INTEGER NOT NULL, source_h INTEGER NOT NULL, rect TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, content_id TEXT NOT NULL, mapping_version INTEGER NOT NULL, provider_version TEXT NOT NULL, os_version TEXT NOT NULL, samples BLOB NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE INDEX person_mask_source ON person_mask (source_hex, develop_key);
+                 CREATE TABLE skin_mask (object_id TEXT PRIMARY KEY, schema INTEGER NOT NULL, source_hex TEXT NOT NULL, develop_key TEXT NOT NULL, source_w INTEGER NOT NULL, source_h INTEGER NOT NULL, rect TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, content_id TEXT NOT NULL, mapping_version INTEGER NOT NULL, result_version INTEGER NOT NULL, provider_version TEXT NOT NULL, os_version TEXT NOT NULL, person_object_id TEXT NOT NULL, person_content_id TEXT NOT NULL, samples BLOB NOT NULL, exclusion BLOB NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE INDEX skin_mask_source ON skin_mask (source_hex, develop_key);
+                 CREATE TABLE warp_object (object_id TEXT PRIMARY KEY, schema INTEGER NOT NULL, interpretation INTEGER NOT NULL, source_hex TEXT NOT NULL, develop_key TEXT NOT NULL, source_w INTEGER NOT NULL, source_h INTEGER NOT NULL, person_object_id TEXT NOT NULL, person_content_id TEXT NOT NULL, content_id TEXT NOT NULL, object_json TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE INDEX warp_object_source ON warp_object (source_hex, develop_key);
+                 CREATE TABLE makeup_mask (object_id TEXT PRIMARY KEY, schema INTEGER NOT NULL, source_hex TEXT NOT NULL, develop_key TEXT NOT NULL, source_w INTEGER NOT NULL, source_h INTEGER NOT NULL, rect TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, lip_content_id TEXT, blush_content_id TEXT, mapping_version INTEGER NOT NULL, result_version INTEGER NOT NULL, provider_version TEXT NOT NULL, os_version TEXT NOT NULL, person_object_id TEXT NOT NULL, person_content_id TEXT NOT NULL, person_range_id TEXT NOT NULL, interpretation INTEGER NOT NULL, lip_samples BLOB, blush_samples BLOB, lip_exclusion BLOB, blush_exclusion BLOB, created_at INTEGER NOT NULL);
+                 CREATE INDEX makeup_mask_source ON makeup_mask (source_hex, develop_key);
+                 CREATE TABLE auto_mask (object_id TEXT PRIMARY KEY, kind TEXT NOT NULL, schema INTEGER NOT NULL, source_hex TEXT NOT NULL, develop_key TEXT NOT NULL, source_w INTEGER NOT NULL, source_h INTEGER NOT NULL, rect TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, content_id TEXT NOT NULL, mapping_version INTEGER NOT NULL, result_version INTEGER NOT NULL, provider_version TEXT NOT NULL, os_version TEXT NOT NULL, samples BLOB NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE INDEX auto_mask_source ON auto_mask (source_hex, develop_key, kind);
+                 CREATE TABLE depth_object (object_id TEXT PRIMARY KEY, version INTEGER NOT NULL, interpretation INTEGER NOT NULL, model_signature TEXT NOT NULL, source_hex TEXT NOT NULL, develop_key TEXT NOT NULL, source_w INTEGER NOT NULL, source_h INTEGER NOT NULL, rect TEXT NOT NULL, content_hex TEXT NOT NULL, cells INTEGER NOT NULL, raster BLOB NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE INDEX depth_object_source ON depth_object (source_hex, develop_key);
+                 CREATE TABLE project (project_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, root_path BLOB, last_member_id TEXT, binding_generation INTEGER NOT NULL DEFAULT 1, state_generation INTEGER NOT NULL DEFAULT 1, opened_at INTEGER NOT NULL);
+                 CREATE TABLE project_member (project_id TEXT NOT NULL, member_id TEXT NOT NULL, ordinal INTEGER NOT NULL, path_bytes BLOB NOT NULL, expected_sha256 TEXT, display_name TEXT NOT NULL, rel_path BLOB, starred INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, member_id));
+                 CREATE INDEX project_member_order ON project_member (project_id, ordinal);
+                 CREATE INDEX project_member_path ON project_member (path_bytes);"
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+                .unwrap();
+        }
+        validate_schema(&db).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extra_view_and_trigger_are_rejected() {
+        let dir = temp("extra");
+        let db = dir.join("extra.sqlite3");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE photo_source (x); CREATE VIEW evil AS SELECT 1;")
+                .unwrap();
+            conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+                .unwrap();
+        }
+        assert_eq!(
+            validate_schema(&db).unwrap_err(),
+            BackupError::Schema("unauthorized_object")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

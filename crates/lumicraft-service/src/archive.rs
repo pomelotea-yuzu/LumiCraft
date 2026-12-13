@@ -546,6 +546,22 @@ impl Archive {
         &self.db_path
     }
 
+    /// C29：用同一个已开连接做 `VACUUM INTO`，取得事务一致的独立快照（含已提交 WAL），
+    /// 不复制活主文件、不分别打包 WAL/SHM、不提交草稿。目标必须尚不存在。
+    ///
+    /// # Errors
+    ///
+    /// 目标已存在或 `VACUUM INTO` 执行失败。
+    pub fn consistent_snapshot_into(&self, path: &Path) -> Result<(), ArchiveError> {
+        if path.exists() {
+            return Err(ArchiveError::Unavailable("snapshot_target_exists"));
+        }
+        let conn = self.connection()?;
+        let quoted = path.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!("VACUUM INTO '{quoted}'"))
+            .map_err(|_| ArchiveError::Write("consistent_snapshot"))
+    }
+
     /// 激活查档：坏记录会封住本会话的后续写入（C04 既有语义）。
     ///
     /// # Errors
@@ -1281,6 +1297,36 @@ impl Archive {
             .map_err(|_| ArchiveError::Write("checkpoint"))?;
         drop(conn);
         Ok(())
+    }
+
+    /// C29 · 在同一 `WorkspaceLock` guard 连续覆盖下，checkpoint 并显式关闭 SQLite 连接，
+    /// 然后把档库目录交给闭包做文件切换。闭包执行期间工作区锁仍由本 `Archive` 持有；
+    /// 返回后 `self` 析构才释放锁。调用方须确保无其他 `Arc<Archive>` 持有者、保存队列已停。
+    ///
+    /// # Errors
+    ///
+    /// checkpoint 失败、连接锁中毒或闭包失败。
+    pub fn switch_locked<T>(
+        self,
+        switch: impl FnOnce(&Path) -> Result<T, ArchiveError>,
+    ) -> Result<T, ArchiveError> {
+        let db_path = self.db_path.clone();
+        let conn = self
+            .conn
+            .into_inner()
+            .map_err(|_| ArchiveError::Unavailable("connection_lock"))?;
+        let busy: (i32, i32, i32) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|_| ArchiveError::Write("checkpoint"))?;
+        if busy.0 != 0 {
+            return Err(ArchiveError::Write("checkpoint_busy"));
+        }
+        conn.close()
+            .map_err(|_| ArchiveError::Write("connection_close"))?;
+        // self（含 _lock guard）在返回时析构，锁直到切换闭包完成后才释放。
+        switch(&db_path)
     }
 
     fn seal(&self, reason: IncompatibleReason) -> Lookup {
