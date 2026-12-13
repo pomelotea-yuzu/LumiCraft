@@ -366,12 +366,14 @@ async function cullingPollLoop(runId) {
 
 async function cullingFetchVisible() {
   const s = state.culling;
-  if (!s.visible || s.runId === null) return;
+  // 落定后必须主动登记视图：visible/view 都由 beginView 设置，不能用它们当入口门。
+  if (s.runId === null) return;
   let view = s.view;
   if (!view) {
     state.culling = beginView(s);
     view = state.culling.view;
   }
+  if (!view) return;
   try {
     const granted = await invoke("prod_culling_view", {
       req: {
