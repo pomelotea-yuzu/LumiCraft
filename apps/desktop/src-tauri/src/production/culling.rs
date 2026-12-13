@@ -106,7 +106,13 @@ pub fn prod_culling_authorize(
         view_epoch: req.view_epoch,
         result_revision: req.result_revision,
     };
-    json!({ "authorized": state.service.culling_authorize_view(&view) })
+    // 复验回执按 D1 携带 run/视图/结果版本，供前端核对"迟到的 V1 不填 V2"。
+    json!({
+        "authorized": state.service.culling_authorize_view(&view),
+        "runId": view.run_id,
+        "viewEpoch": view.view_epoch,
+        "resultRevision": view.result_revision,
+    })
 }
 
 /// 按有效视图取一页（单在途），WebView 收包后 ACK。
