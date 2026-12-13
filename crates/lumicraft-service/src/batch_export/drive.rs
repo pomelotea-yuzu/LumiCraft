@@ -232,15 +232,8 @@ impl EditorService {
     /// C22 D4：当前有在办（已接纳未终态）批次 ID，供退出任务门判定。
     #[must_use]
     pub fn exit_active_batch_id(&self) -> Option<u64> {
-        let slot = lock(&self.batch).ok()?;
-        let active = slot.as_ref()?;
-        let open = active.batch.items.iter().any(|item| {
-            matches!(
-                item.state,
-                BatchItemState::Pending | BatchItemState::Running
-            )
-        });
-        (open || active.batch.items.is_empty()).then_some(active.id)
+        // 最后一项变终态不等于批位已经归还：票据与资源还可能在收尾。
+        lock(&self.batch).ok()?.as_ref().map(|active| active.id)
     }
 
     /// 请求停止：不冒充当前项已取消，未派发项由驱动循环标未运行。

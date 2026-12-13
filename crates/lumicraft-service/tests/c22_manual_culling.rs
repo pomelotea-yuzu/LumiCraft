@@ -176,7 +176,7 @@ fn c22_04_compare_two_photos_is_independent_of_variant_compare() {
 fn c22_05_exit_gate_arbitrates_choice_and_admission() {
     use lumicraft_service::exit_flow::{ExitChoice, ExitKind};
     let service = EditorService::new();
-    // 无在办：直接进入保存门，且接纳门暂未被封（用户尚未选择最终关闭）。
+    // 无在办：直接进入保存门，但已经阻止新的出片接纳。
     let v = service.begin_exit(ExitKind::WindowClose, None);
     assert_eq!(v.status, "save-gate");
     assert_eq!(v.kind, "window");
@@ -208,8 +208,72 @@ fn c22_05_exit_choice_generation_guarded_and_terminal_kind_preserved() {
     assert_eq!(wait.status, "awaiting");
     let _ = service.exit_tasks_settled(v.generation);
     let finalizing = service.settle_exit_final(v.generation, true);
-    assert_eq!(finalizing.status, "save-gate");
+    assert_eq!(finalizing.status, "finalizing");
+    assert_eq!(
+        service.choose_exit(v.generation, "stay").status,
+        "finalizing"
+    );
     let granted = service.grant_exit(v.generation);
     assert_eq!(granted.status, "granted");
     assert_eq!(granted.kind, "app");
+}
+
+#[test]
+fn c22_05_stop_choice_does_not_treat_a_held_worker_as_settled() {
+    use lumicraft_service::batch_export::{BatchItemState, BatchStart, ExportVariantChoice};
+    use lumicraft_service::exit_flow::ExitKind;
+    let dir = temp_dir("exit-before-claim");
+    let service = group(&dir, &["a.png", "b.png"], OpenSource::Files);
+    let spec = manifest_req(&service, ExportScope::Stars, 1);
+    let manifest = service.prepare_export_manifest(&spec).unwrap();
+    let target_dir = dir.join("exports");
+    std::fs::create_dir(&target_dir).unwrap();
+    let BatchStart::Accepted(batch) = service
+        .export_begin(&BatchExportRequest {
+            workspace_id: spec.workspace_id,
+            current_photo_id: spec.current_photo_id,
+            activation_id: spec.activation_id,
+            base_revision: manifest.base_revision,
+            variant_id: manifest.variant_id.clone(),
+            base_revision_token: manifest.revision_token.clone(),
+            current_confirmation: None,
+            target_variants: manifest
+                .rows
+                .iter()
+                .map(|row| ExportVariantChoice {
+                    photo_id: row.photo_id.clone(),
+                    variant_id: row.variant_id.clone(),
+                    revision_token: row.revision_token.clone(),
+                })
+                .collect(),
+            scope: ExportScope::Stars,
+            format: OutputFormat::Png,
+            size: OutputSize::Original,
+            target_dir: target_dir.clone(),
+            target_file: None,
+            manifest_id: Some(manifest.manifest_id),
+        })
+        .unwrap()
+    else {
+        panic!("星标批未接纳")
+    };
+    let intent = service.begin_exit(ExitKind::WindowClose, None);
+    assert_eq!(intent.active_task, Some(batch.id));
+    let generation = intent.generation;
+    assert_eq!(service.choose_exit(generation, "stop").status, "awaiting");
+    assert_eq!(service.exit_tasks_settled(generation).status, "awaiting");
+    assert_eq!(
+        service.settle_exit_final(generation, true).status,
+        "awaiting"
+    );
+    let settled = service.export_drive(batch.id).unwrap();
+    assert!(settled.done);
+    assert!(
+        settled
+            .items
+            .iter()
+            .all(|item| matches!(item.state, BatchItemState::NotRun))
+    );
+    assert_eq!(std::fs::read_dir(&target_dir).unwrap().count(), 0);
+    assert_eq!(service.exit_tasks_settled(generation).status, "save-gate");
 }

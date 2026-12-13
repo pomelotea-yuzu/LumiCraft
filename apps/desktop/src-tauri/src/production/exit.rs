@@ -1,6 +1,30 @@
 // C22 D4 · 统一退出意图命令：窗口关闭与 ⌘Q 共用后端状态机。
 use super::*;
-use lumicraft_service::exit_flow::{ExitChoice, ExitKind};
+use lumicraft_service::exit_flow::{ExitKind, ExitVerdict};
+
+pub(super) fn trace(state: &ProdState, event: &str, verdict: &ExitVerdict) {
+    if trace_allowed() {
+        let _ = append_line(
+            &state.log_dir,
+            "c22-exit.jsonl",
+            &json!({
+                "event": event, "atUs": state.process_us(), "intent": verdict,
+            })
+            .to_string(),
+        );
+    }
+}
+
+pub(crate) fn request_app_exit(app: &AppHandle, state: &ProdState) {
+    let before = state.service.exit_verdict();
+    let verdict = state
+        .service
+        .begin_exit(ExitKind::AppExit, active_export(state));
+    trace(state, "native-app-request", &verdict);
+    if verdict.status == "need-choice" || before.generation != verdict.generation {
+        let _ = app.emit("prod-exit", verdict);
+    }
+}
 
 /// 在办出片批 ID：权威状态来自服务的当前批，只取已接纳未终态者。
 fn active_export(state: &ProdState) -> Option<u64> {
@@ -30,20 +54,11 @@ pub fn prod_exit_choose(
     generation: u64,
     choice: String,
 ) -> Result<serde_json::Value, String> {
-    let parsed = match choice.as_str() {
-        "wait" => ExitChoice::Wait,
-        "stop" => ExitChoice::Stop,
-        "stay" => ExitChoice::Stay,
-        _ => return Err("exit.choice_invalid".to_string()),
-    };
-    let mut verdict = state.service.choose_exit(generation, parsed.as_str());
-    // 停止选择：按权威批 ID 发一次停止，原任务身份不再领后续项。
-    if parsed == ExitChoice::Stop {
-        if let Some(id) = verdict.active_task.or_else(|| active_export(&state)) {
-            state.service.export_stop(id);
-        }
-        verdict = state.service.exit_verdict();
+    if !matches!(choice.as_str(), "wait" | "stop" | "stay") {
+        return Err("exit.choice_invalid".to_string());
     }
+    let verdict = state.service.choose_exit(generation, &choice);
+    trace(&state, "choice", &verdict);
     Ok(serde_json::to_value(verdict).unwrap_or(serde_json::Value::Null))
 }
 
@@ -54,6 +69,9 @@ pub fn prod_exit_tasks_settled(
     generation: u64,
 ) -> Result<serde_json::Value, String> {
     let verdict = state.service.exit_tasks_settled(generation);
+    if verdict.status == "save-gate" {
+        trace(&state, "tasks-settled", &verdict);
+    }
     Ok(serde_json::to_value(verdict).unwrap_or(serde_json::Value::Null))
 }
 
@@ -65,6 +83,7 @@ pub fn prod_exit_final(
     final_close: bool,
 ) -> Result<serde_json::Value, String> {
     let verdict = state.service.settle_exit_final(generation, final_close);
+    trace(&state, "save-settled", &verdict);
     Ok(serde_json::to_value(verdict).unwrap_or(serde_json::Value::Null))
 }
 
@@ -111,20 +130,26 @@ pub fn prod_c22_gate_release(batch_id: u64, ordinal: u32) -> Result<(), String> 
 /// 工作区收尾完成后回入原生终结：按发起类型关闭窗口或退出应用，一次性许可。
 /// 只允许在 Finalizing/Granted 代次上执行，避免普通调用绕过退出守门。
 #[tauri::command]
-pub fn prod_exit_perform(
+pub async fn prod_exit_perform(
     app: tauri::AppHandle,
     state: State<'_, ProdState>,
     generation: u64,
 ) -> Result<serde_json::Value, String> {
     use tauri::Manager;
+    let verdict = state.service.exit_verdict();
+    if verdict.generation != generation || verdict.status != "finalizing" {
+        return Err("exit.not_finalizing".to_string());
+    }
+    let service = Arc::clone(&state.service);
+    tauri::async_runtime::spawn_blocking(move || service.close_archive())
+        .await
+        .map_err(|_| "exit.cleanup_task".to_string())?
+        .map_err(|error| error.stable_code())?;
     let verdict = state.service.grant_exit(generation);
     if verdict.status != "granted" {
         return Err("exit.not_finalizing".to_string());
     }
-    // 只有工作区锁实际释放才回入原生终结；仍有持有者或清理失败不当成功。
-    if let Err(error) = state.service.close_archive() {
-        return Err(error.stable_code());
-    }
+    trace(&state, "archive-released", &verdict);
     match verdict.kind {
         "app" => {
             app.exit(0);

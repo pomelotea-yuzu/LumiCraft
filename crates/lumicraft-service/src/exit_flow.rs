@@ -38,7 +38,11 @@ enum Phase {
     /// 无在途退出。
     Idle,
     /// 已登记意图，等待用户选择（有在办任务）。
-    NeedChoice { generation: u64, kind: ExitKind },
+    NeedChoice {
+        generation: u64,
+        kind: ExitKind,
+        task_id: Option<u64>,
+    },
     /// 已选择等待或停止，任务尚未落定。
     AwaitingTasks {
         generation: u64,
@@ -50,7 +54,7 @@ enum Phase {
     AwaitingFinal {
         generation: u64,
         kind: ExitKind,
-        choice: ExitChoice,
+        choice: Option<ExitChoice>,
     },
     /// 「留下」先赢：本轮解除，可继续编辑。
     Stayed { generation: u64 },
@@ -97,11 +101,15 @@ impl ExitVerdict {
                 active_task: None,
                 choice: None,
             },
-            Phase::NeedChoice { generation, kind } => Self {
+            Phase::NeedChoice {
+                generation,
+                kind,
+                task_id,
+            } => Self {
                 generation: *generation,
                 kind: kind.as_str(),
                 status: "need-choice",
-                active_task: None,
+                active_task: *task_id,
                 choice: None,
             },
             Phase::AwaitingTasks {
@@ -125,7 +133,7 @@ impl ExitVerdict {
                 kind: kind.as_str(),
                 status: "save-gate",
                 active_task: None,
-                choice: Some(choice.as_str()),
+                choice: choice.map(ExitChoice::as_str),
             },
             Phase::Stayed { generation } => Self {
                 generation: *generation,
@@ -137,7 +145,7 @@ impl ExitVerdict {
             Phase::Finalizing { generation, kind } => Self {
                 generation: *generation,
                 kind: kind.as_str(),
-                status: "save-gate",
+                status: "finalizing",
                 active_task: None,
                 choice: None,
             },
@@ -180,36 +188,26 @@ impl EditorService {
         let Ok(mut state) = lock(&self.exit) else {
             return ExitVerdict::of(&ExitState::default());
         };
-        // 已有在途意图：重复退出只回当前状态，不重建确认。
-        if state.phase != Phase::Idle {
+        if !matches!(state.phase, Phase::Idle | Phase::Stayed { .. }) {
             return ExitVerdict::of(&state);
         }
         state.seq = state.seq.saturating_add(1);
         let generation = state.seq;
-        state.phase = match active_task {
-            Some(_task_id) => Phase::NeedChoice { generation, kind },
-            None => Phase::Finalizing { generation, kind },
-        };
-        // 有任务时把 task_id 留在 verdict 里（由返回时按 phase 填）。
-        let verdict = if let Some(task_id) = active_task {
-            ExitVerdict {
+        let task_id = active_task.or_else(|| self.exit_active_batch_id());
+        state.phase = if task_id.is_some() || self.export_busy() {
+            Phase::NeedChoice {
                 generation,
-                kind: kind.as_str(),
-                status: "need-choice",
-                active_task: Some(task_id),
-                choice: None,
+                kind,
+                task_id,
             }
         } else {
-            ExitVerdict {
+            Phase::AwaitingFinal {
                 generation,
-                kind: kind.as_str(),
-                status: "save-gate",
-                active_task: None,
+                kind,
                 choice: None,
             }
         };
-        drop(state);
-        verdict
+        ExitVerdict::of(&state)
     }
 
     /// 有在办任务时的选择。按代次核验；「留下」先赢则本轮立即解除。
@@ -222,15 +220,13 @@ impl EditorService {
         let Some(choice) = ExitChoice::parse(choice) else {
             return ExitVerdict::of(&state);
         };
-        // R17：留下可在不可逆收尾前先赢，从 NeedChoice / AwaitingTasks /
-        // AwaitingFinal / Finalizing 任一等待态都能解除本轮。
+        // R17：最终关闭赢得仲裁后，已经不能取消不可逆收尾。
         if choice == ExitChoice::Stay {
             let in_window = matches!(
                 phase,
                 Phase::NeedChoice { generation: g, .. }
                     | Phase::AwaitingTasks { generation: g, .. }
                     | Phase::AwaitingFinal { generation: g, .. }
-                    | Phase::Finalizing { generation: g, .. }
                     if g == generation
             );
             if in_window {
@@ -238,23 +234,30 @@ impl EditorService {
             }
             return ExitVerdict::of(&state);
         }
-        let kind = match phase {
-            Phase::NeedChoice {
-                generation: g,
-                kind,
-            } if g == generation => kind,
-            Phase::AwaitingTasks {
-                generation: g,
-                kind,
-                ..
-            } if g == generation => kind,
-            _ => return ExitVerdict::of(&state),
+        let Phase::NeedChoice {
+            generation: g,
+            kind,
+            task_id,
+        } = phase
+        else {
+            return ExitVerdict::of(&state);
         };
+        if g != generation {
+            return ExitVerdict::of(&state);
+        }
+        if choice == ExitChoice::Stop {
+            if let Some(id) = task_id {
+                self.export_stop(id);
+            }
+            if let Some((id, _)) = self.export_cancel_handle() {
+                let _ = self.cancel_export(id);
+            }
+        }
         state.phase = Phase::AwaitingTasks {
             generation,
             kind,
             choice,
-            task_id: None,
+            task_id,
         };
         ExitVerdict::of(&state)
     }
@@ -273,11 +276,13 @@ impl EditorService {
             ..
         } = phase
             && g == generation
+            && !self.batch_busy()
+            && !self.export_busy()
         {
             state.phase = Phase::AwaitingFinal {
                 generation,
                 kind,
-                choice,
+                choice: Some(choice),
             };
         }
         ExitVerdict::of(&state)
@@ -300,9 +305,6 @@ impl EditorService {
                 state.phase = Phase::Finalizing { generation, kind };
             }
             Phase::AwaitingFinal { generation: g, .. } if g == generation => {
-                state.phase = Phase::Stayed { generation };
-            }
-            Phase::Finalizing { generation: g, .. } if g == generation && !final_close => {
                 state.phase = Phase::Stayed { generation };
             }
             _ => {}

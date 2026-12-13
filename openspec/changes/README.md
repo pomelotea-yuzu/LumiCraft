@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-- [C22 · 手动选片与组图交付入口](2026-12-13-deliver-manual-culling-and-group-delivery/proposal.md)（独立双审复核通过，2026-12-13；待授权实施）：本次星标与网格、不同照片比较、显式导出星标及原生退出守门；13 项任务，实施及验收尚未开始。
+- [C22 · 手动选片与组图交付入口](2026-12-13-deliver-manual-culling-and-group-delivery/proposal.md)（已实施，待归档）：本次星标与网格、不同照片比较、显式导出星标及原生退出守门。[同一 Release 证据](2026-12-13-deliver-manual-culling-and-group-delivery/implementation/02-release-gui.md)：T11 15/15、T12 原生退出 2/2，修复后全门禁通过。
 
 ## 已归档与替代记录
 

@@ -434,36 +434,73 @@ let exitState = createExitState();
 
 function closeExitDialog() {
   exitEl.dialog.dataset.open = "0";
+  exitEl.wait.hidden = false;
+  exitEl.stop.hidden = false;
   exitState = createExitState();
 }
 
-/** 选择后按权威回执推进：等待/停止落定走保存门，留下只解除本轮。 */
-async function chooseExit(choice) {
-  if (!canChoose(exitState, exitState.generation)) return;
-  const generation = exitState.generation;
+async function finishExitSaveGate(generation) {
+  let finalizing = false;
+  const stay = async () => {
+    await invoke("prod_exit_choose", { generation, choice: "stay" });
+    closeExitDialog();
+  };
+  const finish = async () => {
+    if (exitState.generation !== generation || finalizing) return;
+    finalizing = true;
+    try {
+      const verdict = await invoke("prod_exit_final", { generation, finalClose: true });
+      if (verdict?.generation === generation && verdict.status === "finalizing") {
+        await invoke("prod_exit_perform", { generation });
+      }
+    } catch (error) {
+      fail(error?.message || String(error));
+      // 最终关闭已仲裁，不能回到编辑；保留同代收尾重试。
+      exitEl.text.textContent = "工作区尚未完成关闭，可重试收尾";
+      exitEl.wait.hidden = false;
+      exitEl.wait.textContent = "重试收尾";
+      exitEl.stay.hidden = true;
+      exitEl.dialog.dataset.open = "1";
+    } finally {
+      finalizing = false;
+    }
+  };
+  exitState = { ...exitState, status: "saving", finish };
   exitEl.dialog.dataset.open = "0";
+  if (await leaveController.mayLeave("close", finish, stay)) await finish();
+}
+
+/** 选择与落定分开；只有服务的同代任务门允许时才进入保存流程。 */
+async function chooseExit(choice) {
+  const { generation } = exitState;
+  if (exitState.status === "saving" && choice === "wait") {
+    await exitState.finish?.();
+    return;
+  }
+  if (!canChoose(exitState, generation) && !(choice === "stay" && exitState.status === "awaiting")) return;
+  // 点击即封住两条执行路径的重复选择；等待期间仍可单独取消退出意图。
+  exitState = { ...exitState, status: choice === "stay" ? "canceling" : "awaiting" };
+  exitEl.wait.hidden = true;
+  exitEl.stop.hidden = true;
   try {
-    await invoke("prod_exit_choose", { generation, choice });
+    const verdict = await invoke("prod_exit_choose", { generation, choice });
+    if (generation !== exitState.generation) return;
     if (choice === "stay") {
-      exitState = createExitState();
-      status("已留下：任务与编辑保持原状");
+      closeExitDialog();
+      status("已留下：不再退出；已经发出的停止不会撤回");
       return;
     }
-    // 等待/停止：任务落定后推进保存门；保存通过才回入与原发起类型一致的原生终结。
-    status(choice === "stop" ? "正在停止未发布任务…" : "等待在办任务落定…");
-    await invoke("prod_exit_tasks_settled", { generation });
-    // 既有保存守门：拦下时留给 leave 控制器处理，不放行原生终结。
-    const leaveVerdict = await invoke("prod_leave_request");
-    if (leaveVerdict?.status === "waiting" || leaveVerdict?.status === "blocked") {
-      exitState = createExitState();
-      status("编辑尚未保存，请先处理保存");
-      return;
-    }
-    const finalVerdict = await invoke("prod_exit_final", { generation, finalClose: true });
-    exitState = createExitState();
-    if (finalVerdict?.status === "save-gate" || finalVerdict?.status === "granted") {
-      // 一次性许可回入原发起的终结类型（⌘Q 退出应用、关窗关闭窗口）。
-      await invoke("prod_exit_perform", { generation }).catch((e) => fail(e?.message || String(e)));
+    if (verdict?.status !== "awaiting") return;
+    exitEl.text.textContent = choice === "stop" ? "正在停止未发布任务…" : "等待在办任务落定…";
+    while (exitState.generation === generation && exitState.status === "awaiting") {
+      const settled = await invoke("prod_exit_tasks_settled", { generation });
+      if (exitState.generation !== generation || exitState.status !== "awaiting") return;
+      if (settled?.generation === generation && settled.status === "save-gate") {
+        await finishExitSaveGate(generation);
+        return;
+      }
+      if (settled?.status !== "awaiting") return;
+      await new Promise((resolve) => setTimeout(resolve, 125));
     }
   } catch (error) {
     fail(error?.message || String(error));
@@ -475,7 +512,14 @@ exitEl.stop.addEventListener("click", () => { void chooseExit("stop"); });
 exitEl.stay.addEventListener("click", () => { void chooseExit("stay"); });
 
 listen("prod-exit", (event) => {
-  exitState = adoptExitIntent(exitState, event.payload);
+  const verdict = event.payload;
+  if (exitState.generation === verdict?.generation) return;
+  if (verdict?.status === "save-gate") {
+    exitState = { generation: verdict.generation, kind: verdict.kind, status: "saving" };
+    void finishExitSaveGate(verdict.generation).catch((e) => fail(e?.message || String(e)));
+    return;
+  }
+  exitState = adoptExitIntent(exitState, verdict);
   if (exitState.status !== "need-choice") return;
   exitEl.text.textContent = exitPrompt(exitState.kind, exitState.activeTask);
   exitEl.dialog.dataset.open = "1";

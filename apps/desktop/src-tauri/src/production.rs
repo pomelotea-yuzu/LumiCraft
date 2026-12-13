@@ -565,13 +565,23 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             // C22 D4：先过任务门。有在办出片只拦截并发信，等待/停止/留下由前端选择，
             // 原保存门在任务落定后再异步接上；原生回调不同步等待任务或保存。
             let active = state.service.exit_active_batch_id();
-            let exit_verdict = state.service.begin_exit(ExitKind::WindowClose, active);
-            if exit_verdict.status == "need-choice" {
-                let _ = window.emit(
-                    "prod-exit",
-                    serde_json::to_value(&exit_verdict).unwrap_or_default(),
-                );
+            let prior = state.service.exit_verdict();
+            if prior.status == "granted" {
+                // 只有工作区已经释放的本轮回入会获得许可。
+                return;
+            }
+            if active.is_some()
+                || state.service.export_busy()
+                || !matches!(prior.status, "idle" | "stayed")
+            {
+                let exit_verdict = state.service.begin_exit(ExitKind::WindowClose, active);
                 api.prevent_close();
+                exit::trace(&state, "native-window-request", &exit_verdict);
+                if exit_verdict.status == "need-choice"
+                    || prior.generation != exit_verdict.generation
+                {
+                    let _ = window.emit("prod-exit", exit_verdict);
+                }
                 return;
             }
             let verdict = state.service.request_leave();

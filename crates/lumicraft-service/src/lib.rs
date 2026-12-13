@@ -2710,11 +2710,17 @@ impl EditorService {
         }
         // LUT 库持有同一份 Archive 的 Arc；先释放它，工作区锁才能随最后一个持有者归还。
         *lock(&self.lut)? = None;
-        let archive = lock(&self.archive)?.take();
-        if let Some(archive) = archive {
-            // 仍有其它 Arc 引用（例如在途任务）时不强制关闭。
-            if let Some(archive) = Arc::into_inner(archive) {
-                archive.close()?;
+        let mut slot = lock(&self.archive)?;
+        if let Some(archive) = slot.take() {
+            match Arc::try_unwrap(archive) {
+                Ok(archive) => {
+                    drop(slot);
+                    archive.close()?;
+                }
+                Err(held) => {
+                    *slot = Some(held);
+                    return Err(ServiceError::Busy("archive.close"));
+                }
             }
         }
         Ok(())

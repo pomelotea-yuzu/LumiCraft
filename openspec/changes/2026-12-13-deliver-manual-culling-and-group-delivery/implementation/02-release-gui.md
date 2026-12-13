@@ -1,12 +1,12 @@
 # C22 · Release 真 GUI 证据（2026-12-13）
 
-## 构建身份
+## 首轮构建身份（保留原证据）
 
 - 二进制：`artifacts/c22-verification/bin/lumicraft-desktop-proto`
-- 最终 sha256：`7c2ca72d…`（以 `artifacts/c22-verification/build-identity.json` 为准）
+- 最终 sha256：`0441e780…`（以 `artifacts/c22-verification/build-identity.json` 为准）
 - 构建命令：`cd apps/desktop && npm run build:release`，commit `4432ca3` + 本轮未提交源码改动。
 
-## T11 主串：PASS（15/15）
+## 首轮 T11 主串：PASS（15/15）
 
 `artifacts/c22-verification/gui/c22_gui.py` → `artifacts/c22-verification/gui/run/gui.json`，15/15 passed：
 
@@ -18,17 +18,18 @@
 1. 比较查看层未退掉网格的 top-layer 占用，导致 Esc 落在网格而非比较层（`production.js::openPhotoCompare`）；
 2. C-tone 夹具带非法 EXIF orientation=0，出片 fail closed（夹具去坏 EXIF，非产品行为改动）。
 
-## T12 两个原生退出短分支：部分验证 / 待人工
+## T12 两个原生退出短分支：PASS（2/2）
 
-- 服务级退出状态机：`c22_manual_culling` 6/6（代次、终结类型保留、留下/最终关闭仲裁、接纳门）；
-- R05 领取后停止：`fix05_tests::c22_05_stop_after_claim_before_execute_never_publishes` 1/1；
-- 领前受控接缝 `LUMICRAFT_C22_TRACE=1` + `LUMICRAFT_C22_GATE=1:1`（默认关闭、10s 超时放行、不持批锁、不模拟回执）已随 Release 构建；
-- 真 GUI 脚本 `c22_exit_gui.py` 跑了 4 轮：第 3 轮观测到 gate 生效（批导出 ms=10030，停在领取前），但 ⌘Q/关窗的退出确认弹窗在自动化的时序窗口内未稳定捕获；第 4 轮导出未提交导致无在办可拦。脚本输出目录 `artifacts/c22-verification/run-exit/`（与 T11 的 `gui/run/` 隔离，避免互相清理）。
+原构建未通过实机复验：标题栏关窗选择停止后，首项已落盘，但进程在原批工作者落定前退出（`artifacts/c22-verification/run-exit/native-eet28ynl/stop/branch.json`）。窄修将退出选择和任务落定分开，服务在批位归还前不推进保存门；macOS 应用菜单／⌘Q 走同一守门，保存放行并实际释放档案锁后才回入原生终结。未以空闲退出代签。
 
-**结论**：退出守门的代码路径与定向证据齐备，但两个原生短分支的真 GUI 时序取证本轮未稳定命中，**记为 untested，不用空闲退出代签**。需人工按下列步骤验收后回填：
+- 修复版 Release：`artifacts/c22-verification/exit-fix/bin/lumicraft-desktop-proto`，SHA-256 `7865b2b34b8cf99fb885045e9b94383f920207205f4c846f7286d0c0e20ede75`；基线 `2de08e8` 加本次修订，构建与差异摘要见同目录上一级 `build-identity.json`。
+- 原生取证：`artifacts/c22-verification/run-exit/native-so017en9/exit.json`，两腿用同一构建、同一已登记组图输入，各自隔离本机应用数据和成片目录。使用真实工作者领取前接缝 `1:1`／`1:2`，超时放行；实际驱动各约 10 秒，不模拟回执。
+- **⌘Q → 等待完成后退出**：确认显示在办批次 #1；选择后窗口仍在、接缝未放行、无成片及终态回执。放行后 `A-wave.png` 发布，原批 1 成功、0 未运行；任务门、保存门及档案释放后应用正常退出。
+- **标题栏关窗 → 停止后退出**：批次 #1 首项已发布、次项待领；选择后窗口仍在，未提前报终态。放行后 `A-wave.png` 保留且摘要不变，`C-tone` 明确 `notRun`、未发布；任务门、保存门及档案释放后正常关窗。
+- 两腿都按同一 Rust 时钟关联同批接纳、原生请求、用户选择、权威批终态、保存与档案释放，并记录实际进程退出码 0。定向回归：`c22_manual_culling` 7/7、`exit_controller`／`leave_controller` 4/4；不重复既有故障矩阵。
 
-1. 隔离环境启动同 sha 二进制：`LUMICRAFT_DEV=1 LUMICRAFT_C22_TRACE=1 LUMICRAFT_C22_GATE=1:1 HOME=<隔离目录> <binary>`，打开组图，星标 A，导出星标提交（驱动停在领取前，约 10s）。
-2. 在 10s 内按 ⌘Q：应弹「等待完成后退出／停止后退出／留下」。选「等待完成后退出」，10s 超时放行后 A 成片落盘，随后应用退出。
-3. 另起 `LUMICRAFT_C22_GATE=1:2`，星标 A/C 导出，首项 A 落盘后第二项卡领取前；点标题栏关窗，选「停止后退出」：A 成片保留，C 不发布，批终态不把 C 报成功。
+## 修复版同构建核对
 
-按 `docs/engineering/quality-backlog.md` 与规范终点如实保留该边界，不冒充通过。
+只为满足同构建条件，用同一修复版补跑一次既有 T11 主串：`artifacts/c22-verification/t11-paired-smhmv9lw/gui.json`，15/15；独立读回两张 PNG 均 320×192，T11／T12 的二进制和原片摘要逐项相同。原首轮证据未覆盖。
+
+修复后执行 `CARGO_NET_OFFLINE=true ./scripts/check.sh`，`all gates: ok`（含 205 项 Node 测试），记录 `artifacts/c22-verification/exit-fix/check.log`。只签 C22 本次原生退出与同构建主串，不代签 C24 的正式安装包放行。

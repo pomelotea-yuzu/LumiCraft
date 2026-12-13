@@ -699,28 +699,42 @@ pub fn run() {
             production::prod_boot_hint
         ])
         // C04 2.3：退出确认由 Rust 拦截，未落定的编辑把窗口留在当前页。
+        // macOS 默认 Quit 菜单项直接调用 AppKit terminate:；换成同样的原生
+        // 菜单入口和 ⌘Q 快捷键，使两者先走可异步完成的退出守门。
+        .menu(|app| {
+            let menu = tauri::menu::Menu::default(app)?;
+            #[cfg(target_os = "macos")]
+            if let Some(tauri::menu::MenuItemKind::Submenu(app_menu)) = menu.items()?.first() {
+                let last = app_menu.items()?.len().saturating_sub(1);
+                app_menu.remove_at(last)?;
+                app_menu.append(&tauri::menu::MenuItem::with_id(
+                    app,
+                    "lumicraft-quit",
+                    "退出 LumiCraft",
+                    true,
+                    Some("Cmd+Q"),
+                )?)?;
+            }
+            Ok(menu)
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "lumicraft-quit"
+                && let Some(state) = app.try_state::<production::ProdState>()
+            {
+                production::exit::request_app_exit(app, &state);
+            }
+        })
         .on_window_event(production::on_window_event)
         .build(tauri::generate_context!())
         .expect("build prototype")
-        // C22 D4：应用运行循环的可拦截退出（⌘Q / 系统退出）与窗口关闭共用后端
-        // 退出意图。原生回调只登记并发出选择要求，不同步等待任务/保存；无在办时
-        // 放行，由窗口关闭的保存门与工作区收尾继续处理。
         .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                let state = app.try_state::<production::ProdState>();
-                if let Some(state) = state {
-                    let active = state.service.exit_active_batch_id();
-                    let verdict = state
-                        .service
-                        .begin_exit(lumicraft_service::exit_flow::ExitKind::AppExit, active);
-                    if verdict.status == "need-choice" {
-                        api.prevent_exit();
-                        let _ = app.emit(
-                            "prod-exit",
-                            serde_json::to_value(&verdict).unwrap_or(serde_json::Value::Null),
-                        );
-                    }
-                }
+            if let tauri::RunEvent::ExitRequested { api, .. } = event
+                && let Some(state) = app.try_state::<production::ProdState>()
+                && state.service.exit_verdict().status != "granted"
+                && app.get_webview_window("main").is_some()
+            {
+                api.prevent_exit();
+                production::exit::request_app_exit(app, &state);
             }
         });
 }

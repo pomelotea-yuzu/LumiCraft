@@ -26,6 +26,7 @@ export function createLeaveController({
   };
   let intent = "none";
   let nextResume = null;
+  let nextStay = null;
   let timer = null;
 
   const idle = () => intent === "none";
@@ -51,6 +52,7 @@ export function createLeaveController({
     stopPoll();
     intent = "none";
     nextResume = null;
+    nextStay = null;
   }
 
   function begin(next, resumeFn = null) {
@@ -85,8 +87,7 @@ export function createLeaveController({
         setServiceFrozen(poll.freeze);
         if (poll.status === "free") {
           if (intent === "close") {
-            close();
-            await invoke("prod_close_window").catch(() => {});
+            await resumeIntent(ticket);
           } else {
             // 换图等待成功不自动开面板；旧流程只提示可重新选择。
             await keepCurrentSession("已保存，可重新选择照片");
@@ -106,8 +107,9 @@ export function createLeaveController({
     timer = setTimeout(tick, LEAVE_POLL_MS);
   }
 
-  async function mayLeave(next, nextResume) {
-    const ticket = begin(next, nextResume ?? defaultResume());
+  async function mayLeave(next, resume, onStay = null) {
+    const ticket = begin(next, resume ?? (next === "close" ? null : defaultResume()));
+    nextStay = onStay;
     const verdict = await invoke("prod_leave_request");
     if (!leaveRequests.current(ticket)) return false;
     if (verdict.status === "free" || verdict.status === "no-session") {
@@ -123,17 +125,20 @@ export function createLeaveController({
   async function resumeIntent(ticket) {
     if (!leaveRequests.current(ticket)) return;
     const original = intent;
-    const resumeFn = nextResume ?? defaultResume();
-    nextResume = null;
+    const resumeFn = nextResume;
     close();
-    if (original === "close") {
+    if (original === "close" && !resumeFn) {
       await invoke("prod_close_window").catch(reportError);
     } else if (original !== "none") {
-      await resumeFn();
+      await (resumeFn ?? defaultResume())();
     }
   }
 
-  el.stay.addEventListener("click", () => keepCurrentSession());
+  el.stay.addEventListener("click", async () => {
+    const cancel = nextStay;
+    if (cancel) await cancel().catch(reportError);
+    await keepCurrentSession();
+  });
 
   el.retry.addEventListener("click", async () => {
     if (idle() || saveStatus.isRetryPending()) return;
