@@ -7,6 +7,7 @@ export function createWorkspaceState(workspace) {
     photoId: entry.photoId,
     name: entry.name,
     failed: Boolean(entry.failed),
+    reason: entry.reason ?? null,
   }));
   return {
     workspaceId: workspace?.workspaceId ?? null,
@@ -16,6 +17,10 @@ export function createWorkspaceState(workspace) {
     // C22：星标与勾选彼此独立；只认服务回执的权威有序集合与代次。
     stars: (workspace?.starIds ?? []).filter((id) => entries.some((e) => e.photoId === id)),
     starGeneration: workspace?.starGeneration ?? 0,
+    // C27：项目身份与各代次，随回执走，供保存／定位／出票核对。
+    projectId: workspace?.projectId ?? null,
+    bindingGeneration: workspace?.bindingGeneration ?? 0,
+    stateGeneration: workspace?.stateGeneration ?? 0,
     view: "strip",
   };
 }
@@ -102,6 +107,7 @@ export function adoptActivation(state, info) {
     photoId: entry.photoId,
     name: entry.name,
     failed: Boolean(entry.failed),
+    reason: entry.reason ?? null,
   }));
   const order = new Map(entries.map((entry, index) => [entry.photoId, index]));
   const selected = (state.selected ?? [])
@@ -118,6 +124,9 @@ export function adoptActivation(state, info) {
     selected,
     stars,
     starGeneration,
+    projectId: incoming?.projectId ?? state.projectId ?? null,
+    bindingGeneration: incoming?.bindingGeneration ?? state.bindingGeneration ?? 0,
+    stateGeneration: incoming?.stateGeneration ?? state.stateGeneration ?? 0,
   };
 }
 

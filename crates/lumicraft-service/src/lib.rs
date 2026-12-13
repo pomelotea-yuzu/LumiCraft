@@ -56,6 +56,7 @@ pub mod preset;
 mod preset_flow;
 pub mod preview;
 mod preview_flow;
+mod project_flow;
 pub mod save;
 /// C32 · 三类任务统一准入与生命周期。
 pub mod scheduler;
@@ -65,6 +66,7 @@ pub mod sync;
 pub mod trace;
 pub mod trial;
 mod variant_flow;
+pub mod verify;
 pub mod warp;
 pub mod warp_analysis;
 pub mod workspace;
@@ -93,7 +95,7 @@ const SAMPLES: usize = 4;
 use analysis::AnalysisState;
 #[cfg(test)]
 use analysis::{AnalysisDecision, AnalysisProvider, AnalysisTicket};
-use archive::{Archive, Lookup, SourceBinding, TxBarrier};
+use archive::{Archive, Lookup, TxBarrier};
 use batch_export::{ActiveBatch, OutputSize};
 use budget::{BudgetConfig, BudgetKind, BudgetLease, BudgetSnapshot, ResourceBudget};
 use cache::CachedImage;
@@ -116,8 +118,8 @@ use sync::ActiveSync;
 
 pub use archive::LutQuery;
 pub use archive::{
-    HeaderStatus, IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, StoredRecord,
-    VariantEntry, VariantHeaderSnapshot, WorkspaceLock,
+    HeaderStatus, IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, SourceBinding,
+    StoredRecord, VariantEntry, VariantHeaderSnapshot, WorkspaceLock,
 };
 use block_cache::BlockCacheStats;
 pub use block_cache::BlockCacheStats as TileCacheStats;
@@ -408,6 +410,10 @@ pub struct EditorService {
     pub(crate) batch_seq: AtomicU64,
     /// FIX05 · 一次性确认清单、代次门与接纳核验位；不占批次工作位。
     manifest: Mutex<export_manifest::ManifestState>,
+    /// C27 D4：绑定迁移代次与已失效的旧绑定集合。清单发布、装批与当前／单张入槽
+    /// 在最终点核对代次与旧绑定，旧票只认原冻结定位。
+    binding_generation: AtomicU64,
+    invalidated_bindings: Mutex<std::collections::HashSet<SourceBinding>>,
     /// C22 D4 · 统一退出意图；与出片接纳共用短仲裁。
     exit: Mutex<exit_flow::ExitState>,
     trace: Arc<TraceLog>,
@@ -525,6 +531,8 @@ impl EditorService {
             last_batch: Mutex::new(None),
             batch_seq: AtomicU64::new(1),
             manifest: Mutex::new(export_manifest::ManifestState::default()),
+            binding_generation: AtomicU64::new(1),
+            invalidated_bindings: Mutex::new(std::collections::HashSet::new()),
             exit: Mutex::new(exit_flow::ExitState::default()),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
@@ -1407,6 +1415,14 @@ impl EditorService {
                 .as_ref()
                 .ok_or(ServiceError::NoSession)?
                 .confirmed();
+            // C27 D4/T07：当前绑定若因重连失效，旧票（含兼容单张）不得借新定位出片。
+            if state
+                .binding
+                .as_ref()
+                .is_some_and(|b| self.binding_invalidated(b))
+            {
+                return Err(ServiceError::Stale("binding.generation"));
+            }
             (
                 session,
                 state.committed.clone().ok_or(ServiceError::NotCommitted)?,
@@ -2949,6 +2965,32 @@ fn limits_from(config: &BudgetConfig) -> Limits {
 impl Default for EditorService {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl EditorService {
+    /// 当前绑定迁移代次（只读诊断）。
+    #[must_use]
+    pub fn binding_epoch(&self) -> u64 {
+        self.binding_generation.load(Ordering::SeqCst)
+    }
+
+    /// 登记一批旧绑定为失效并推进代次；在迁移事务提交后调用。
+    pub(crate) fn note_binding_invalidation(&self, relocations: &[crate::archive::Relocation]) {
+        if let Ok(mut set) = self.invalidated_bindings.lock() {
+            for item in relocations {
+                set.insert(item.old_binding.clone());
+            }
+        }
+        self.binding_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 一个绑定是否已因重连失效；清单装批与入槽前核对。
+    #[must_use]
+    pub(crate) fn binding_invalidated(&self, binding: &SourceBinding) -> bool {
+        self.invalidated_bindings
+            .lock()
+            .is_ok_and(|set| set.contains(binding))
     }
 }
 

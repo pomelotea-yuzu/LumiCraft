@@ -40,11 +40,20 @@ pub const DB_FILE_NAME: &str = "lumicraft.edits.sqlite3";
 pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// `user_version`：C04 的 1 → C10 加预设表升到 2 → C26 加方案与修订身份升到 3
 /// → C13 加本机 LUT 索引升到 4 → C14 加确认人物覆盖对象升到 5
-/// → C15 加确认皮肤覆盖对象升到 6 → C16 加确认形变对象升到 7。
+/// → C15 加确认皮肤覆盖对象升到 6 → C16 加确认形变对象升到 7
+/// → C17 加美妆覆盖表升到 8 → C18 加确认主体／天空表升到 9
+/// → C27 加项目与成员表升到 10。
 /// 档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 8;
+pub const ARCHIVE_USER_VERSION: i32 = 10;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
+
+mod project;
+pub(crate) use project::PROJECT_SCHEMA_SQL;
+pub use project::{
+    NewProjectMember, ProjectListEntry, ProjectMemberRecord, ProjectRecord, ProjectState,
+    Relocation,
+};
 
 mod variants;
 pub use variants::{
@@ -508,10 +517,12 @@ impl Archive {
         if fresh {
             variants::init_schema(&conn)?;
         } else if version == ARCHIVE_USER_VERSION {
-            // 已是本版本：C21 的深度对象表以幂等方式补齐（旧库没有该表），
+            // 已是本版本：C21 深度对象表与 C27 项目表以幂等方式补齐（部分 v9 库没有），
             // 不重写方案行、不动 user_version、不改任何其他对象。
             conn.execute_batch(DEPTH_SCHEMA_SQL)
                 .map_err(|_| ArchiveError::Init("ensure_depth_object"))?;
+            conn.execute_batch(PROJECT_SCHEMA_SQL)
+                .map_err(|_| ArchiveError::Init("ensure_project"))?;
         } else {
             // 备份成功后才进入写事务；备份前不改日志模式。
             variants::migrate_to_current(&mut conn, data_dir, version)?;

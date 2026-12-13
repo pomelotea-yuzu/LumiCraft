@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::archive::SourceBinding;
 use crate::error::ServiceError;
 
 /// 单组去重后的候选上限；超限整个请求被拒，不静默截前 1000 张。
@@ -29,6 +30,14 @@ pub struct WorkspaceEntry {
     pub name: String,
     /// 已知打不开的原因（稳定码），由激活失败填；不影响条目顺序。
     pub failure: Option<String>,
+    /// C27：一次成功的正式验源后保留的可信绑定，切图不丢，保存项目直接复用。
+    pub verified_binding: Option<SourceBinding>,
+    /// C27：从项目恢复时的预期身份。实际读取前必须核对同一份字节，绝不降为普通路径。
+    pub expected_binding: Option<SourceBinding>,
+    /// C27：项目内稳定成员 ID；临时组为空。
+    pub member_id: Option<String>,
+    /// C27：目录项目内相对候选路径；逐张定位项目为空。
+    pub rel_path: Option<PathBuf>,
 }
 
 /// 线上清单条目：不暴露绝对路径。
@@ -74,9 +83,40 @@ pub struct Workspace {
     pub stars: Vec<String>,
     /// 星标变更代次：每次实际增/删递增；出片接纳用它钉住范围代次。
     pub star_generation: u64,
+    /// C27：本项目目录来源提示；逐张项目为空。目录定位只按成员的相对候选匹配。
+    pub root_path: Option<PathBuf>,
+    /// C27：来源项目 ID；临时组为空。
+    pub project_id: Option<String>,
+    /// C27：项目目录绑定代次；重连成功后递增，使旧清单准备与旧票失效。
+    pub binding_generation: u64,
+    /// C27：项目状态（星标／上次位置）代次，供条件写。
+    pub state_generation: u64,
 }
 
 impl Workspace {
+    /// 建一个临时组（无项目）。C22 现有入口统一走这里，避免逐个字段初始化漏掉 C27 新字段。
+    #[must_use]
+    pub fn temporary(id: String, entries: Vec<WorkspaceEntry>, current: Option<String>) -> Self {
+        Self {
+            id,
+            entries,
+            current,
+            stars: Vec::new(),
+            star_generation: 0,
+            root_path: None,
+            project_id: None,
+            binding_generation: 0,
+            state_generation: 0,
+        }
+    }
+
+    /// 一次成功验源后把可信绑定记到成员条目；后续切图与保存项目都复用，不重读摘要。
+    pub fn record_verified_binding(&mut self, photo_id: &str, binding: SourceBinding) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.photo_id == photo_id) {
+            entry.verified_binding = Some(binding);
+        }
+    }
+
     #[must_use]
     pub fn wire(&self) -> serde_json::Value {
         serde_json::json!({
@@ -85,6 +125,9 @@ impl Workspace {
             "entries": self.entries.iter().map(WorkspaceEntry::wire).collect::<Vec<_>>(),
             "starIds": self.stars,
             "starGeneration": self.star_generation,
+            "projectId": self.project_id,
+            "bindingGeneration": self.binding_generation,
+            "stateGeneration": self.state_generation,
         })
     }
 
@@ -239,6 +282,10 @@ pub fn discover(paths: &[PathBuf], id_prefix: &str) -> Result<Discovery, Service
             path,
             name,
             failure: None,
+            verified_binding: None,
+            expected_binding: None,
+            member_id: None,
+            rel_path: None,
         })
         .collect();
     Ok(Discovery { entries, rejected })
@@ -380,6 +427,10 @@ mod tests {
             current: Some(ids[0].clone()),
             stars: Vec::new(),
             star_generation: 0,
+            root_path: None,
+            project_id: None,
+            binding_generation: 0,
+            state_generation: 0,
         };
         assert_eq!(empty.stars, Vec::<String>::new());
         assert_eq!(empty.star_generation, 0);
@@ -391,6 +442,10 @@ mod tests {
             current: Some(ids[0].clone()),
             stars: Vec::new(),
             star_generation: 0,
+            root_path: None,
+            project_id: None,
+            binding_generation: 0,
+            state_generation: 0,
         }
         .with_initial_stars([ids[2].clone(), ids[0].clone(), ids[2].clone()]);
         assert_eq!(seeded.stars, vec![ids[0].clone(), ids[2].clone()]);

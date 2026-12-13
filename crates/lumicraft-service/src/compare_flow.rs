@@ -498,8 +498,10 @@ impl EditorService {
             return Ok(view);
         }
         // 非当前侧：限额验源 → 严格当前指针 → 严格行读取，只有明确 NoRecord 取基线。
+        // C27 D2/R13：项目成员的非当前侧也按预期身份核对实际读取字节。
+        let expected = entry.expected_binding.clone();
         let prepared = self
-            .prepare_source(&entry.path)
+            .prepare_source_expected(&entry.path, expected.as_ref())
             .map_err(|_| "source.unavailable")?;
         let binding = prepared.binding;
         let archive = self.archive_handle().ok_or("archive.detached")?;

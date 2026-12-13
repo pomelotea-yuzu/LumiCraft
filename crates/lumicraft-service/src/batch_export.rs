@@ -628,6 +628,10 @@ mod tests {
             path: PathBuf::from(id),
             name: name.into(),
             failure: None,
+            verified_binding: None,
+            expected_binding: None,
+            member_id: None,
+            rel_path: None,
         }
     }
 
@@ -643,6 +647,10 @@ mod tests {
             ],
             stars: Vec::new(),
             star_generation: 0,
+            root_path: None,
+            project_id: None,
+            binding_generation: 0,
+            state_generation: 0,
         };
         let ids = resolve_scope(
             &workspace,

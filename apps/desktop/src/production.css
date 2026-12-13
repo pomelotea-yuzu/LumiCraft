@@ -623,3 +623,19 @@
         width: auto; height: 44%; border-left: 0; border-top: 1px solid var(--line);
       }
     }
+
+    /* C27 · 项目列表／定位结果：轻量行，沿用对话框卡片样式 */
+    .project-card {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 6px;
+    }
+    .project-card > span { flex: 1 1 auto; font-size: 12px; }
+    .project-card button, .relocate-row button { height: 26px; white-space: nowrap; }
+    .relocate-row {
+      display: flex; align-items: center; gap: 8px;
+      padding: 5px 8px; border-bottom: 1px solid var(--line); font-size: 12px;
+    }
+    .relocate-row > span { flex: 1 1 auto; }
+    #project-dialog .dlg-card, #project-relocate-dialog .dlg-card, #reconnect-dialog .dlg-card {
+      width: 440px; max-height: 80vh; overflow: auto;
+    }

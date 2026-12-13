@@ -6,7 +6,7 @@ use super::{
     PRESET_SCHEMA_SQL, Path, PathBuf, SKIN_SCHEMA_SQL, SystemTime, UNIX_EPOCH, WARP_SCHEMA_SQL,
     new_id, params,
 };
-use crate::archive::{AUTO_SCHEMA_SQL, DEPTH_SCHEMA_SQL};
+use crate::archive::{AUTO_SCHEMA_SQL, DEPTH_SCHEMA_SQL, PROJECT_SCHEMA_SQL};
 
 /// 在持锁后、任何持久写入之前判断原库版本。`0` 表示全新空库。
 pub(crate) fn inspect_version(db_path: &Path) -> Result<(i32, bool), ArchiveError> {
@@ -72,6 +72,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_auto_mask"))?;
     conn.execute_batch(DEPTH_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_depth_object"))?;
+    conn.execute_batch(PROJECT_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_project"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -101,28 +103,34 @@ pub(crate) fn migrate_to_current(
     if version < 8 {
         migrate_v8(conn, data_dir, version)?;
     }
-    if version < 9 {
-        migrate_v9(conn, data_dir, version)?;
+    if version < ARCHIVE_USER_VERSION {
+        migrate_v10(conn, data_dir, version)?;
     }
     Ok(())
 }
 
-/// v8 → v9：持锁备份后只加确认主体／天空覆盖表，不迁写方案行或任何既有对象。
-fn migrate_v9(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
-    // 更早的迁移链已经备份过原库；只在原库本身就是 v8 时再备份一次。
+/// v8／v9 → v10：主体／天空表、深度表与项目表／索引**在同一事务**补齐后写终版号。
+///
+/// C27 D1：不单独提交 v9——从实际 v8 直升时若项目 DDL 后失败，重开仍见起始版与原库。
+/// 更早的旧库已由前序链备份，这里不再备份；原库本身是 v8／v9 时持锁先做一致备份并读回校验。
+fn migrate_v10(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
     if version >= 8 {
         let backup = consistent_backup(conn, data_dir, version)?;
         verify_backup(&backup, version)?;
     }
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|_| ArchiveError::Init("auto_migrate_begin"))?;
+        .map_err(|_| ArchiveError::Init("project_migrate_begin"))?;
     tx.execute_batch(AUTO_SCHEMA_SQL)
-        .map_err(|_| ArchiveError::Init("auto_migrate_schema"))?;
+        .map_err(|_| ArchiveError::Init("project_migrate_auto"))?;
+    tx.execute_batch(DEPTH_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("project_migrate_depth"))?;
+    tx.execute_batch(PROJECT_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("project_migrate_schema"))?;
     tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
-        .map_err(|_| ArchiveError::Init("auto_migrate_version"))?;
+        .map_err(|_| ArchiveError::Init("project_migrate_version"))?;
     tx.commit()
-        .map_err(|_| ArchiveError::Init("auto_migrate_commit"))
+        .map_err(|_| ArchiveError::Init("project_migrate_commit"))
 }
 
 /// v7 → v8：持锁备份后只加确认美妆覆盖表，不迁写方案行或任何既有对象。

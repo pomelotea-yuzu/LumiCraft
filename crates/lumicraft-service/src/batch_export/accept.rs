@@ -403,6 +403,15 @@ impl EditorService {
             }
             (found.clone(), state.bindings.clone())
         };
+        // C27 D4/T07：迁移若先于装批赢得接纳序点，未入槽的旧准备一律过期；
+        // 任一冻结绑定已失效就不成立，不回填清单、不立旧票。
+        if stored_bindings
+            .iter()
+            .flatten()
+            .any(|b| self.binding_invalidated(b))
+        {
+            return Err(ServiceError::Stale("binding.generation"));
+        }
         let (
             group,
             current_source,
@@ -462,6 +471,10 @@ impl EditorService {
             || manifest.revision_token.as_deref() != req.base_revision_token.as_deref()
         {
             return Err(ServiceError::Stale("manifest.header"));
+        }
+        // C27 D4：当前绑定同样在最终入槽点核对，旧票不借新定位出片。
+        if self.binding_invalidated(&current_binding) {
+            return Err(ServiceError::Stale("binding.generation"));
         }
         // C22 D3/R15：范围种类必须一致；Stars 还须钉住准备时的星标代次。
         // 即使有序列表相同（改回又改回、或不同范围同序），也不得混用旧票。

@@ -2,7 +2,7 @@
 use super::*;
 
 /// 开图回执的公共组装：单图与组图必须完全一致，只有 `workspace` 不同。
-pub(super) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
+pub(crate) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
     let snapshot = state.service.committed();
     let mut archive = note_json(&state.service.archive_note());
     if !archive.is_object() {

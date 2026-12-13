@@ -4,7 +4,8 @@ use super::{
     Arc, ArchiveNote, BudgetKind, BudgetLease, Discovery, EditDocument, EditLedger, EditorService,
     Lookup, OpenInfo, Ordering, Path, PathBuf, PreparedSource, REOPEN_DRAIN_TIMEOUT, ReadOnlyInput,
     RenderPlan, RenderTarget, ServiceError, Session, SourceBinding, TraceContext, VariantIdentity,
-    VerifiedBytes, Workspace, WorkspaceEntry, inspect, is_retryable, limits_from, lock, workspace,
+    VerifiedBytes, Workspace, WorkspaceEntry, inspect, is_retryable, limits_from, lock, verify,
+    workspace,
 };
 
 /// 已验证、尚未接纳的一张候选。只存在于一次激活事务内。
@@ -41,6 +42,16 @@ impl EditorService {
     ///
     /// 打开、身份、格式、方向或预算错误沿用 io 的分类。
     pub(crate) fn prepare_source(&self, path: &Path) -> Result<PreparedSource, ServiceError> {
+        self.prepare_source_expected(path, None)
+    }
+
+    /// C27 D2/R13：带预期身份的正式读取。规范路径与实际读取的同一份字节在解码、查档、
+    /// 首存分类**之前**核对；不符直接 fail closed，不产生新绑定、不降为普通无档。
+    pub(crate) fn prepare_source_expected(
+        &self,
+        path: &Path,
+        expected: Option<&SourceBinding>,
+    ) -> Result<PreparedSource, ServiceError> {
         let mut span = self.trace.timed("open", TraceContext::source("session"));
         let canonical = path.canonicalize().map_err(|_| {
             ServiceError::Io(lumicraft_io::IoError::new(
@@ -77,6 +88,13 @@ impl EditorService {
         // 读入被 io 层限长：实际字节不会超过已租额度，租约无需调整。
         debug_assert!(u64::try_from(input.len()).unwrap_or(u64::MAX) <= declared);
         let bytes = VerifiedBytes::establish(input.clone());
+        // C27 D2：同一份读入字节的身份先核对预期；错件在这里 fail closed。
+        if let Some(want) = expected
+            && !want.sha256.is_empty()
+            && !want.sha256.eq_ignore_ascii_case(&bytes.identity().as_hex())
+        {
+            return Err(ServiceError::Fault("source.identity_mismatch"));
+        }
         let limits = limits_from(self.budget.config());
         let source = inspect(&bytes, &limits)?;
         let session = Arc::new(Session {
@@ -104,7 +122,11 @@ impl EditorService {
     /// 准备一张候选：只读、不改会话、不排队、不碰当前画布。
     /// `verify_decode` 为真时走正式解码并复用工作缓存，用于组图接纳前验证；
     /// 预算不足返回可重试错误，绝不在这里把候选标为坏文件。
-    fn prepare(&self, path: &Path, verify_decode: bool) -> Result<PreparedOpen, ServiceError> {
+    pub(crate) fn prepare(
+        &self,
+        path: &Path,
+        verify_decode: bool,
+    ) -> Result<PreparedOpen, ServiceError> {
         self.prepare_variant(path, verify_decode, None)
     }
 
@@ -114,11 +136,21 @@ impl EditorService {
         verify_decode: bool,
         variant_id: Option<&str>,
     ) -> Result<PreparedOpen, ServiceError> {
+        self.prepare_variant_with_expected(path, verify_decode, variant_id, None)
+    }
+
+    pub(crate) fn prepare_variant_with_expected(
+        &self,
+        path: &Path,
+        verify_decode: bool,
+        variant_id: Option<&str>,
+        expected: Option<&SourceBinding>,
+    ) -> Result<PreparedOpen, ServiceError> {
         let PreparedSource {
             session,
             binding,
             info,
-        } = self.prepare_source(path)?;
+        } = self.prepare_source_expected(path, expected)?;
         let activation_id = self.activation_seq.fetch_add(1, Ordering::SeqCst);
         let (ledger, note, seal_queue, identity) =
             self.restore_ledger(&session, &binding, activation_id, variant_id);
@@ -186,10 +218,18 @@ impl EditorService {
                         .to_string_lossy()
                         .into_owned(),
                     failure: None,
+                    verified_binding: None,
+                    expected_binding: None,
+                    member_id: None,
+                    rel_path: None,
                 }],
                 current: Some(photo_id),
                 stars: Vec::new(),
                 star_generation: 0,
+                root_path: None,
+                project_id: None,
+                binding_generation: 0,
+                state_generation: 0,
             }
         });
         // 同图重开前排空尚未落定的写入；这是接纳动作，不发生在准备阶段。
@@ -289,6 +329,10 @@ impl EditorService {
             current: None,
             stars: Vec::new(),
             star_generation: 0,
+            root_path: None,
+            project_id: None,
+            binding_generation: 0,
+            state_generation: 0,
         };
         // 只有手选多张成功入组才打本次星标；从多选器只选一张（Single）与目录都不打。
         if source == workspace::OpenSource::Files {
@@ -348,7 +392,9 @@ impl EditorService {
             return Err(ServiceError::Busy("sync.target"));
         }
         self.drain_ordinary_writes()?;
-        let prepared = match self.prepare(&entry.path, true) {
+        // C27 D2：项目成员按预期绑定正式读取；错件 fail closed，不降为普通无档。
+        let expected = entry.expected_binding.as_ref();
+        let prepared = match self.prepare_variant_with_expected(&entry.path, true, None, expected) {
             Ok(p) => p,
             Err(error) => {
                 if !is_retryable(&error)
@@ -361,7 +407,11 @@ impl EditorService {
             }
         };
         group.clear_failure(photo_id);
-        let _info = self.accept(prepared, Some(group.clone_with_current(photo_id)))?;
+        let mut next = group.clone_with_current(photo_id);
+        // 一次成功验源后把可信绑定记到成员，切图与保存项目复用。
+        let fresh = prepared.binding.clone();
+        next.record_verified_binding(photo_id, fresh);
+        let _info = self.accept(prepared, Some(next))?;
         self.group_wire()
     }
 
@@ -388,7 +438,7 @@ impl EditorService {
     }
 
     /// 组状态 + 当前照片的完整前端回执，与 `prod_open` 共用同一组装。
-    fn group_wire(&self) -> Result<serde_json::Value, ServiceError> {
+    pub(crate) fn group_wire(&self) -> Result<serde_json::Value, ServiceError> {
         let state = lock(&self.state)?;
         let workspace = state.workspace.as_ref().map(Workspace::wire);
         let activation = state.activation_id;
@@ -491,7 +541,30 @@ impl EditorService {
         workspace_id: &str,
         photo_id: &str,
     ) -> Result<(Vec<u8>, BudgetLease), ServiceError> {
-        let path = self.workspace_path(workspace_id, photo_id)?;
+        let (path, expected) = {
+            let state = lock(&self.state)?;
+            let group = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if group.id != workspace_id {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            let entry = group
+                .find(photo_id)
+                .ok_or(ServiceError::Fault("workspace.photo"))?;
+            (entry.path.clone(), entry.expected_binding.clone())
+        };
+        // C27 D2/R13：项目成员缩略图按预期身份核对实际源，失败项不展示替代图。
+        if let Some(expected) = expected {
+            let max_bytes = self.budget.config().max_source_bytes;
+            let yes = || true;
+            match verify::verify_source(&path, None, Some(&expected), max_bytes, &yes) {
+                verify::Verification::Verified(_) => {}
+                verify::Verification::Retryable(e) => return Err(e),
+                _ => return Err(ServiceError::Fault("source.identity_mismatch")),
+            }
+        }
         let bytes = lumicraft_io::thumbnail_png(&path)?;
         let lease = self.budget.try_acquire(
             BudgetKind::IpcCopy,

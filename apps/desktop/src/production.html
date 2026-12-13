@@ -12,6 +12,8 @@
       <button id="open">打开…</button>
       <button id="open-group">多张…</button>
       <button id="open-folder">文件夹…</button>
+      <button id="project-open" title="打开本机已存项目">项目…</button>
+      <button id="project-save" title="把当前组另存为项目" hidden>保存为项目…</button>
       <span id="file-name" hidden></span>
     </div>
     <div id="tool-tabs" role="tablist" aria-label="工具">
@@ -57,6 +59,8 @@
           <div class="blank-group">
             <button id="blank-open-group">打开多张…</button>
             <button id="blank-open-folder">打开文件夹…</button>
+            <button id="blank-project-open">项目…</button>
+            <button id="blank-reconnect">重连原片…</button>
           </div>
           <p class="blank-hint">支持 JPEG、PNG、HEIC、TIFF 与实测通过的 RAW</p>
         </div>
@@ -494,6 +498,56 @@
       <div class="dlg-actions">
         <button id="c10-cancel">取消</button>
         <button id="c10-confirm">确认</button>
+      </div>
+    </div>
+  </div>
+  <!-- C27 项目列表：本机项目只读列表，打开／定位／保存 -->
+  <div id="project-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">本机项目</p>
+      <div id="project-list" role="list" aria-label="项目列表"></div>
+      <p class="dlg-note" id="project-note"></p>
+      <div class="dlg-actions">
+        <button id="project-dialog-close">关闭</button>
+        <button id="project-save-here">保存当前组为项目…</button>
+      </div>
+    </div>
+  </div>
+  <!-- C27 项目命名 -->
+  <div id="project-name-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">保存为项目</p>
+      <label>名称
+        <input id="project-name-input" maxlength="64" aria-label="项目名称" />
+      </label>
+      <p class="dlg-note" id="project-name-note"></p>
+      <div class="dlg-actions">
+        <button id="project-name-cancel">取消</button>
+        <button id="project-name-confirm">保存</button>
+      </div>
+    </div>
+  </div>
+  <!-- C27 目录重定位结果 -->
+  <div id="project-relocate-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title" id="project-relocate-title">项目文件夹定位结果</p>
+      <div id="project-relocate-rows" role="list" aria-label="定位匹配结果"></div>
+      <p class="dlg-note" id="project-relocate-note"></p>
+      <div class="dlg-actions">
+        <button id="project-relocate-cancel">取消</button>
+        <button id="project-relocate-confirm">确认定位</button>
+        <button id="project-relocate-open">打开项目</button>
+      </div>
+    </div>
+  </div>
+  <!-- C27 无项目旧档重连：选旧身份 → 原生选新文件 -->
+  <div id="reconnect-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">重连原片</p>
+      <div id="reconnect-list" role="list" aria-label="已存编辑的原片"></div>
+      <p class="dlg-note" id="reconnect-note"></p>
+      <div class="dlg-actions">
+        <button id="reconnect-cancel">取消</button>
       </div>
     </div>
   </div>

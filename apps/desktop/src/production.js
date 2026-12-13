@@ -86,6 +86,11 @@ import { createFilmController } from "./film_controller.js";
 import { createLensController } from "./lens_controller.js";
 import { createLeaveController } from "./leave_controller.js";
 import {
+  projectListModel,
+  relocationModel,
+  reconnectListModel,
+} from "./project_controller.js";
+import {
   adoptExitIntent,
   canChoose,
   createExitState,
@@ -286,9 +291,18 @@ const workspaceView = createWorkspaceView({
 });
 
 /** 空白态与照片态的唯一开关；打开成功与否不改变当前照片身份。 */
+/** C27：仅临时组可另存为项目；已挂项目或单图不显示该入口。 */
+function syncProjectSaveButton() {
+  const btn = document.getElementById("project-save");
+  if (!btn) return;
+  const ws = state.workspaceState;
+  btn.hidden = !state.sourceId || !ws?.workspaceId || Boolean(ws?.projectId);
+}
+
 function setBlank(on) {
   blankEl.hidden = !on;
   document.body.dataset.blank = on ? "1" : "0";
+  syncProjectSaveButton();
   for (const el of photoControls) el.disabled = on;
   for (const id of ["open-group", "open-folder", "grid-open", "selected-clear", "sync-open", "preset-save", "preset-apply", "style-browse-open", "style-trial-all", "style-apply"]) {
     const el = document.getElementById(id);
@@ -3301,6 +3315,7 @@ async function adoptOpenInfo(info, path) {
     // UI03 D1/T02：同组激活（切图／切方案／另存）保留仍属该组的勾选；
     // 成功换组或回到单图才整体重置。
     state.workspaceState = adoptActivation(state.workspaceState, info);
+    syncProjectSaveButton();
     state.gridOpen = false;
     workspaceView.reset();
     workspaceView.render();
@@ -3353,6 +3368,20 @@ async function pickGroup(directory) {
   }
 }
 
+/** C27 D1/D4：把已打开的临时组项目状态（星标 + 显式当前）在条件写成功后发布。 */
+async function persistProjectState(lastPhotoId = null) {
+  const ws = state.workspaceState;
+  if (!ws?.projectId || !ws?.workspaceId) return null;
+  const expected = ws.stateGeneration ?? 0;
+  const receipt = await invoke("prod_project_state", {
+    workspaceId: ws.workspaceId,
+    expectedGeneration: expected,
+    lastPhotoId,
+  });
+  state.workspaceState = adoptActivation(ws, receipt);
+  return receipt;
+}
+
 /** C22 D1：打星/取消星标，走服务乐观代次核验；回执按意图代次合入，过期不覆盖。 */
 async function toggleWorkspaceStar(photoId, starred) {
   const ws = state.workspaceState;
@@ -3367,6 +3396,8 @@ async function toggleWorkspaceStar(photoId, starred) {
     });
     state.workspaceState = adoptStarReceipt(ws, receipt, expected);
     workspaceView.render();
+    // C27 T05：项目打星落条件写；失败只提示，不改内存权威状态。
+    void persistProjectState().catch((error) => fail(`${error?.message || error}：项目星标未保存`));
   } catch (error) {
     // 过期回执只刷新权威状态，不把打星失败误报成编辑错误。
     fail(`${error?.message || error}：星标未更新`);
@@ -3399,6 +3430,8 @@ async function performGroupActivation(photoId) {
   );
   (stripCard ?? document.getElementById("grid-open"))?.focus?.();
   status("已切换照片");
+  // C27 T05：显式切图才写项目上次位置；自动回退不写。
+  void persistProjectState(photoId).catch((error) => fail(`${error?.message || error}：项目位置未保存`));
 }
 
 /** 组内切图：失败保持当前图与勾选，坏项反馈落在对应卡片。 */
@@ -3450,12 +3483,266 @@ async function keepCurrentSession(note) {
   }, leaveController.reportError);
 }
 
+// ---- C27 项目与原片重连 ----
+const projectEls = {
+  dialog: document.getElementById("project-dialog"),
+  list: document.getElementById("project-list"),
+  note: document.getElementById("project-note"),
+  nameDialog: document.getElementById("project-name-dialog"),
+  nameInput: document.getElementById("project-name-input"),
+  nameNote: document.getElementById("project-name-note"),
+  relocateDialog: document.getElementById("project-relocate-dialog"),
+  relocateRows: document.getElementById("project-relocate-rows"),
+  relocateNote: document.getElementById("project-relocate-note"),
+  reconnectDialog: document.getElementById("reconnect-dialog"),
+  reconnectList: document.getElementById("reconnect-list"),
+  reconnectNote: document.getElementById("reconnect-note"),
+  saveBtn: document.getElementById("project-save"),
+};
+let pendingRelocation = null;
+let pendingReconnectSha = null;
+
+function projectDialogOpen(el, initial) {
+  el.hidden = false;
+  openTopLayer(el, initial ?? el.querySelector("button, input"));
+}
+function projectDialogClose(el) {
+  el.hidden = true;
+  if (state.topLayer === el) closeTopLayer();
+}
+
+async function showProjectList() {
+  try {
+    const payload = await invoke("prod_project_list");
+    const rows = projectListModel(payload);
+    projectEls.list.replaceChildren();
+    if (!rows.length) {
+      const empty = document.createElement("p");
+      empty.className = "dlg-note";
+      empty.textContent = "还没有项目。可把当前组另存为项目。";
+      projectEls.list.append(empty);
+    }
+    for (const p of rows) {
+      const card = document.createElement("div");
+      card.className = "project-card";
+      card.setAttribute("role", "listitem");
+      const label = document.createElement("span");
+      label.setAttribute("aria-label", `项目 ${p.displayName}`);
+      label.textContent = `${p.displayName} · ${p.memberCount} 张`;
+      const open = document.createElement("button");
+      open.textContent = "打开";
+      open.setAttribute("aria-label", `打开项目 ${p.displayName}`);
+      open.addEventListener("click", () => void openProjectById(p.projectId));
+      card.append(label, open);
+      if (p.hasRoot) {
+        const locate = document.createElement("button");
+        locate.textContent = "定位项目文件夹…";
+        locate.setAttribute("aria-label", `定位项目文件夹 ${p.displayName}`);
+        locate.addEventListener("click", () => void beginRelocation(p.projectId));
+        card.append(locate);
+      }
+      projectEls.list.append(card);
+    }
+    projectEls.note.textContent = rows.length ? `共 ${rows.length} 个项目` : "";
+    projectDialogOpen(projectEls.dialog);
+  } catch (error) {
+    fail(`${error?.message || error}：项目列表未加载`);
+  }
+}
+
+async function openProjectById(projectId) {
+  if (!(await leaveController.mayLeave("switch", () => openProjectById(projectId)))) {
+    status("已留在当前照片：请先处理未保存的编辑");
+    return;
+  }
+  try {
+    projectDialogClose(projectEls.dialog);
+    const info = await invoke("prod_project_open", { projectId });
+    state.sourcePath = info.sourceDir && info.fileName
+      ? `${info.sourceDir}/${info.fileName}` : "";
+    await adoptOpenInfo(info, state.sourcePath);
+    status(`已打开项目 ${info.workspace?.projectId ?? ""}`);
+  } catch (error) {
+    fail(`${error?.message || error}：项目未打开`);
+    await keepCurrentSession();
+  }
+}
+
+async function showSaveProject() {
+  if (!state.workspaceState?.workspaceId || state.workspaceState.projectId) {
+    status("当前没有可另存的临时组");
+    return;
+  }
+  try {
+    const name = await invoke("prod_project_default_name");
+    projectEls.nameInput.value = name || "";
+  } catch {
+    projectEls.nameInput.value = "";
+  }
+  projectEls.nameNote.textContent = "";
+  projectDialogClose(projectEls.dialog);
+  projectDialogOpen(projectEls.nameDialog, projectEls.nameInput);
+}
+
+async function confirmSaveProject() {
+  const name = projectEls.nameInput.value.trim();
+  if (!name) {
+    projectEls.nameNote.textContent = "名称不能为空";
+    return;
+  }
+  try {
+    const receipt = await invoke("prod_project_save", { displayName: name });
+    projectDialogClose(projectEls.nameDialog);
+    state.workspaceState = adoptActivation(state.workspaceState, receipt);
+    projectEls.saveBtn.hidden = true;
+    status(`已保存项目 ${receipt.displayName}`);
+  } catch (error) {
+    projectEls.nameNote.textContent = `${error?.message || error}`;
+  }
+}
+
+async function beginRelocation(projectId) {
+  try {
+    const chosen = await invoke("plugin:dialog|open", { options: { multiple: false, directory: true } });
+    if (!chosen) return;
+    const root = Array.isArray(chosen) ? chosen[0] : chosen;
+    const plan = await invoke("prod_project_relocate_plan", { projectId, newRoot: root });
+    pendingRelocation = { projectId, root, ...relocationModel(plan) };
+    projectEls.relocateRows.replaceChildren();
+    for (const row of pendingRelocation.rows) {
+      const line = document.createElement("div");
+      line.className = "relocate-row";
+      line.setAttribute("role", "listitem");
+      const text = document.createElement("span");
+      text.textContent = `${row.displayName}：${row.outcome === "match" ? "可重连" : (row.outcome === "mismatch" ? "内容不符" : "未匹配")}`;
+      line.append(text);
+      if (row.outcome !== "match") {
+        const locateOne = document.createElement("button");
+        locateOne.textContent = "定位原片…";
+        locateOne.setAttribute("aria-label", `定位原片 ${row.displayName}`);
+        locateOne.addEventListener("click", () => void beginMemberRelocation(projectId, row.memberId));
+        line.append(locateOne);
+      }
+      projectEls.relocateRows.append(line);
+    }
+    projectEls.relocateNote.textContent = `${pendingRelocation.matchedIds.length} 张可重连`;
+    projectDialogClose(projectEls.dialog);
+    projectDialogOpen(projectEls.relocateDialog);
+  } catch (error) {
+    fail(`${error?.message || error}：定位预检失败`);
+  }
+}
+
+async function confirmRelocation() {
+  if (!pendingRelocation) return;
+  try {
+    await invoke("prod_project_relocate_commit", {
+      projectId: pendingRelocation.projectId,
+      newRoot: pendingRelocation.root,
+      memberIds: pendingRelocation.matchedIds,
+    });
+    projectEls.relocateNote.textContent = "定位已保存，可打开项目";
+  } catch (error) {
+    fail(`${error?.message || error}：定位未保存`);
+  }
+}
+
+async function beginMemberRelocation(projectId, memberId) {
+  try {
+    const chosen = await invoke("plugin:dialog|open", {
+      options: { multiple: false, filters: [{ name: "照片", extensions: ["png", "jpg", "jpeg", "heic", "tif", "tiff", "nef"] }] },
+    });
+    if (!chosen) return;
+    const path = Array.isArray(chosen) ? chosen[0] : chosen;
+    await invoke("prod_project_relocate_member", { projectId, memberId, newPath: path });
+    projectEls.relocateNote.textContent = "单张定位已保存";
+  } catch (error) {
+    fail(`${error?.message || error}：单张定位失败`);
+  }
+}
+
+async function showReconnect() {
+  try {
+    const payload = await invoke("prod_project_known_sources", { limit: 50, offset: 0, nameContains: null });
+    const rows = reconnectListModel(payload);
+    projectEls.reconnectList.replaceChildren();
+    if (!rows.length) {
+      const empty = document.createElement("p");
+      empty.className = "dlg-note";
+      empty.textContent = "本机没有可重连的旧编辑记录";
+      projectEls.reconnectList.append(empty);
+    }
+    for (const s of rows) {
+      const card = document.createElement("div");
+      card.className = "project-card";
+      card.setAttribute("role", "listitem");
+      const label = document.createElement("span");
+      label.setAttribute("aria-label", `旧记录 ${s.fileName}`);
+      label.textContent = `${s.fileName} · ${s.oldLocation}`;
+      const pick = document.createElement("button");
+      pick.textContent = "重连此原片…";
+      pick.setAttribute("aria-label", `重连 ${s.fileName}`);
+      pick.addEventListener("click", () => void reconnectPicked(s));
+      card.append(label, pick);
+      projectEls.reconnectList.append(card);
+    }
+    projectEls.reconnectNote.textContent = "";
+    projectDialogOpen(projectEls.reconnectDialog);
+  } catch (error) {
+    fail(`${error?.message || error}：旧记录未加载`);
+  }
+}
+
+async function reconnectPicked(source) {
+  try {
+    const chosen = await invoke("plugin:dialog|open", {
+      options: { multiple: false, filters: [{ name: "照片", extensions: ["png", "jpg", "jpeg", "heic", "tif", "tiff", "nef"] }] },
+    });
+    if (!chosen) return;
+    const newPath = Array.isArray(chosen) ? chosen[0] : chosen;
+    const oldPath = source.oldLocation && source.fileName
+      ? `${source.oldLocation}/${source.fileName}` : source.fileName;
+    await invoke("prod_project_reconnect", {
+      oldSha256: source.sha256,
+      oldPath,
+      newPath,
+    });
+    pendingReconnectSha = source.sha256;
+    projectEls.reconnectNote.textContent = "已核验并重连，正在打开…";
+    projectDialogClose(projectEls.reconnectDialog);
+    const info = await invoke("prod_project_open_source", { path: newPath });
+    state.sourcePath = newPath;
+    await adoptOpenInfo(info, newPath);
+    status("已重连原片（未创建项目）");
+  } catch (error) {
+    fail(`${error?.message || error}：重连失败`);
+  }
+}
+
 document.getElementById("open").addEventListener("click", pickAndOpen);
 document.getElementById("blank-open").addEventListener("click", pickAndOpen);
 document.getElementById("open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("open-folder").addEventListener("click", () => pickGroup(true));
 document.getElementById("blank-open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
+document.getElementById("project-open").addEventListener("click", () => void showProjectList());
+document.getElementById("blank-project-open").addEventListener("click", () => void showProjectList());
+document.getElementById("blank-reconnect").addEventListener("click", () => void showReconnect());
+projectEls.saveBtn.addEventListener("click", () => void showSaveProject());
+projectEls.nameInput.addEventListener("input", () => { projectEls.nameNote.textContent = ""; });
+document.getElementById("project-name-cancel").addEventListener("click", () => projectDialogClose(projectEls.nameDialog));
+document.getElementById("project-name-confirm").addEventListener("click", () => void confirmSaveProject());
+document.getElementById("project-dialog-close").addEventListener("click", () => projectDialogClose(projectEls.dialog));
+document.getElementById("project-save-here").addEventListener("click", () => void showSaveProject());
+document.getElementById("project-relocate-cancel").addEventListener("click", () => {
+  projectDialogClose(projectEls.relocateDialog);
+  pendingRelocation = null;
+});
+document.getElementById("project-relocate-confirm").addEventListener("click", () => void confirmRelocation());
+document.getElementById("project-relocate-open").addEventListener("click", () => {
+  if (pendingRelocation) void openProjectById(pendingRelocation.projectId);
+});
+document.getElementById("reconnect-cancel").addEventListener("click", () => projectDialogClose(projectEls.reconnectDialog));
 
 exportController.bindButtons();
 

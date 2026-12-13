@@ -37,6 +37,8 @@ pub(crate) mod makeup;
 pub(crate) mod person;
 pub(crate) mod presets;
 pub(crate) mod preview;
+/// C27 · 持久项目与原片重连命令。
+pub(crate) mod project;
 pub(crate) mod skin;
 pub(crate) mod variant;
 pub(crate) mod warp;
