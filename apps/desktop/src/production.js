@@ -374,26 +374,32 @@ async function cullingFetchVisible() {
   }
   try {
     const granted = await invoke("prod_culling_view", {
-      runId: view.runId,
-      viewEpoch: view.viewEpoch,
-      resultRevision: view.resultRevision,
+      req: {
+        runId: view.runId,
+        viewEpoch: view.viewEpoch,
+        resultRevision: view.resultRevision,
+      },
     });
     if (!granted || granted.stale) return;
     const authorized = await invoke("prod_culling_authorize", {
-      runId: granted.runId,
-      viewEpoch: granted.viewEpoch,
-      resultRevision: granted.resultRevision,
+      req: {
+        runId: granted.runId,
+        viewEpoch: granted.viewEpoch,
+        resultRevision: granted.resultRevision,
+      },
     });
     state.culling = adoptAuthorized(state.culling, authorized);
     if (!state.culling.projectionOpen) return;
     const page = await invoke("prod_culling_page", {
-      runId: granted.runId,
-      viewEpoch: granted.viewEpoch,
-      resultRevision: granted.resultRevision,
+      req: {
+        runId: granted.runId,
+        viewEpoch: granted.viewEpoch,
+        resultRevision: granted.resultRevision,
+      },
     });
     if (page && !page.stale) {
       state.culling = adoptPage(state.culling, page);
-      await invoke("prod_culling_page_ack", { pageToken: page.pageToken }).catch(() => {});
+      await invoke("prod_culling_page_ack", { req: { pageToken: page.pageToken } }).catch(() => {});
     }
     cullingView.project(state.culling);
   } catch {
@@ -414,10 +420,12 @@ async function cullingRun(refresh) {
   state.culling = markStarted(state.culling, intent);
   try {
     const receipt = await invoke("prod_culling_start", {
-      workspaceId: ws.workspaceId,
-      bindingGeneration: ws.bindingGeneration ?? 0,
-      intent,
-      refresh,
+      req: {
+        workspaceId: ws.workspaceId,
+        bindingGeneration: ws.bindingGeneration ?? 0,
+        intent,
+        refresh,
+      },
     });
     state.culling = adoptStart(state.culling, intent, receipt);
     cullingView.sync(state.culling);
