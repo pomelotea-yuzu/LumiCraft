@@ -34,7 +34,7 @@
 
 ### 干净窗口的获得（2026-12-14 18:35）
 
-- **做法**：用 AX 对 Qoder 进程设 `AXHidden=true`（进程与会话保留、agent 继续执行），WindowServer 由 ~48% 降至 **4–8%**、load ~1.8，达到 [09](09-frontstage-runbook.md) §0 的干净环境要求；18:51 全部计分腿完成后恢复 `AXHidden=false` 并核 `open -a` 窗口复原。
+- **事实认定（用户 2026-12-14 19:15 更正）**：18:35 前后的 WindowServer 由 ~48% 降至 **4–8%**（load ~1.8）是**用户收工时自行把 Qoder 收起**的结果；agent 当次也调用过 AX `AXHidden`，但与用户手动操作重合，**不作为归因**。后续计分只在用户让出的窗口内测量，agent 不自行切换 Qoder 可见性。
 - **18:24–18:33 的 v12 首采在负载环境进行，只登记为负载参考、不计分**：冷开 RAW max 3726（>3650 失败）/普通 max 3404；EV raw-100 4/5 有效（p95 250）、raw-60 4/5（525）。18:35 起以新输出名（v12b/v12c/v12d、b11）在干净窗口重采全部计分腿，未覆盖失败轮。
 - **取证驱动健壮性修复（不改轨迹与端点口径）**：EV 驱动在每轮开始前重新置前应用（`A.app_frontmost`+`AXRaise`）——18:35–18:41 观测到轮间激活被后台进程抢走时，第一次 mousedown 被系统当作「激活窗口」吞掉、整轮静默丢失（traces 仅 4 次 gesture，而 JS 帧仍在）。修复前后有效轮的值按原口径照录，失效轮保留（raw-100-v12b、raw-60-v12b/v12c）。
 
@@ -110,7 +110,7 @@
 | 三类同窗 | ✓ 手势窗口 530 ms 内：A 实际成像/编码、人物供应者 283.8 ms、人物代理 69.9 ms 交叠；有效候选与确认帧实际绘制 |
 | 批中切 B 方案、两份成片独立读回 | ✓ bokeh vs 中性 max 164、ordinary vs 中性 max 45、ordinary vs B max 59（风格方案可区分） |
 | 比较生效侧 | ✓ 双侧 `completed`+`bypass`，实际 compare draw 各侧身份齐 |
-| **App RSS v1.2** | **峰值 2,297,328 KiB ≤ 3.5 GiB（3,670,016）**；**尾值 1,254,896 KiB，100×尾值 = 54.62% ≤ 65%**；394 样本、批终态后 10 s 覆盖完整；WebContent 峰/尾 220,144/220,016 KiB |
+| **App RSS v1.2** | **峰值 2,297,328 KiB ≤ 3.5 GiB（3,670,016）**；**尾值 1,254,896 KiB，100×尾值 = 54.62% ≤ 65%**；394 样本、批终态后 10 s 覆盖完整；WebContent 峰/尾 220,144/220,016 KiB（本行为旧候选 `4622ab56…` 轮，保留；最终候选的两轮见下「evfix」节） |
 | 禁网（引擎进程级） | ✓ offline 守卫 rc 0/1 `PermissionError` |
 | 预算/站点拒绝 | ✓ 0 / 0 |
 
@@ -131,17 +131,41 @@ C04 旧构建基线（`fa1e05c`）与本候选构建不同，只按 B11 原相�
 
 ### C33 T12 回填项（同候选，证据在 `artifacts/c33-verification/short-trace/`）
 
-| 腿 | 结果 | 证据 |
+| 腿（最终候选 `adaa8f72…`） | 结果 | 证据 |
 | --- | --- | --- |
-| A 预登记近焦质量窗（非计分） | 焦点 `(0.5484,0.6683)`/强度 82；纹理比 **0.9739 / 0.2764 / 0.6271**，PNG SHA `297032da…`——与 C21 预登记见证逐位一致；Metal full 回执 rev 2 | `a-quality-near-final/texture-windows.json` |
-| B 发丝准确窗口（不导出） | 焦点 `(0.6202,0.3302)`/强度 83；最大差 26；发丝/发隙可辨，无新增连续亮边、重影、串色（`lens.png`、`difference-x6.png` 检视） | `b-window-final/evidence.json` 与两图 |
-| 小夹具限长边 JPEG 正式发布 | 1600×1067 夹具 → PNG 参考 + JPEG 长边 2048 同冻结 rev 2；JPEG 解码 1600×1067、ICC 在、平坦块通道最大 1/2（≤5）、尺寸=回执=参考；两批 published、`fit`/`full` Metal 回执、attempt 1、`completed=1` | `jpeg-fixture-final2/{result.json,readback.json,out/}` |
+| A 预登记近焦质量窗（非计分） | 焦点 `(0.5484,0.6683)`/强度 82；纹理比 **0.9739 / 0.2764 / 0.6271**、PNG SHA `297032da…`——与 C21 见证逐位一致（两候选相同）；Metal full 回执 rev 2 | `a-quality-near-fix/texture-windows.json` |
+| B 发丝准确窗口（不导出） | 焦点 `(0.6202,0.3302)`/强度 83；最大差 26；无新增亮边/重影/串色 | `b-window-fix/evidence.json` 与两图 |
+| 小夹具限长边 JPEG 正式发布 | 全 13 项读回判据 true：JPEG 1600×1067、ICC、平坦块 1/2（≤5）、尺寸=回执=参考、两批 published、`fit`/`full` Metal 回执 rev 2 attempt 1 | `jpeg-fixture-fix/{result.json,readback.json}` |
+| 24MP 原尺寸 PNG（7/8/9） | 3/3 PASS，各 16.3 s、maxdiff 188、`single-receipts-v12-7.json`（Metal 回执同票据） | `baseline/bokeh-chain-{7,8,9}/` |
+| Fit／100% 真拖（v12fix） | Fit p95 **821**≤2833（5/5）；100% 5/5 无隔离 p95 **691** | `baseline/bokeh-gesture-v12fix/summary.json` |
+
+（修复前候选 `4622ab56…` 的同名单已保留：`a-quality-near-final/`、`b-window-final/`、`jpeg-fixture-final2/`、`bokeh-chain-{4,5,6}`、`bokeh-gesture-v12b`。）
+
+### EV 复测与 evfix（2026-12-14 19:10–19:30，用户决定在 C23 内修复）
+
+- **定位（A/B 证据）**：同构建把 C23 trace 关掉后，raw-60 Fit 帧 renderUs 分布回到阶段 A fix2 水平（p50 350.9 vs 349.7；trace-on 为 354.2）——C33 T08 的**逐帧镜头回执**（每次请求/交付构建 JSON + 有界日志写入）在 Release 上约 **3–4 ms/帧**，恰好把 max 轮抬出锁定值。EV 路径无镜头附件，回执对验收无贡献。
+- **修复（提交 `5d0f138`）**：`preview_flow.rs` 只在 `task.lens` 存在时构建 `lens_trace`；无附件预览零回执。比较/出片侧回执不变；测试契约同步（`c33_lens_receipt` 3/3，含新回归：无附件预览无 `lens-*`，停用附件同样不发，比较侧旁路由 compare 路由覆盖）。全量门禁 `check-b-evfix.log` **all gates: ok**（110 组测试、node 全绿）。
+- **新候选**：`artifacts/release-evidence/c23b-evfix-adaa8f72/LumiCraft.app`，主可执行 SHA-256 `adaa8f727b8aef697e511424a5389aaebb3f7b5ca1d14a10a4f5305e5ca0987c`（`5d0f138` 源码，模型随包）。旧候选 `4622ab56…` 标注为历史版本，其 v1.2 混合轮与修复前 EV 轮保留。
+- **新候选计分（v12fix/v12fix2）**：
+
+| 组 | 逐轮 ms | p95 | 锁定 | 结论 |
+| --- | --- | --- | --- | --- |
+| RAW 100%（v12fix） | 294/293/253/233/284（3 轮慢模式，commitΔ≈250） | 294 | ≤ 246 | **未通过**（慢模式整轮 +~50 ms；快模式 233/253） |
+| RAW 100%（v12fix2 重采） | 325/345/332/336/340（4 轮慢模式 + 渲染环境漂移） | 340 | ≤ 246 | **未通过**（见下「模式与漂移」） |
+| RAW Fit（v12fix） | 537/536/359/363/538（3 轮慢模式） | 538 | ≤ 532 | **未通过**（慢模式 536–538，快模式 359/363） |
+| RAW Fit（v12fix2 重采） | 529/547/536/547/357 | 547 | ≤ 532 | **未通过**（慢模式 4/5） |
+| 普通 100%（v12fix） | 5/5 有效 | **372** | ≤ 376 | **通过** |
+| 普通 Fit（v12fix） | 5/5 有效 | **423** | ≤ 430 | **通过** |
+
+- **模式与漂移（实测事实，非借口）**：EV 确认存在两种既有调度模式——松手落在帧边界前（commitΔ≈4–6 ms，快模式）或落在在途渲染中（commitΔ≈一个帧长，慢模式；preview/patch 队列与浏览器事件派发共同决定，阶段 A 同样存在：fix2 raw-60 为 4 慢 1 快）。p95=max 的判法使整组结果由模式抽样决定。另观测到本次会话内渲染速度漂移（同负载 raw-100 帧 renderUs 230→253ms，约 +9%），跨轮环境噪声 ±10% 与锁定值的刀口余量（fix2 锁值即其当轮 max）同量级。修复后的候选在快模式的 raw 两格均不超锁（raw-100 233/253 ≤246；raw-60 359/363 ≤532），普通两格整体通过；慢模式轮仍超 5–6 ms（raw Fit）或 ~48 ms（raw 100）。
+- **混合串（最终候选）**：`mixed-c23b-evfix-20261214-192912` 除 **RSS 尾比 66.03% > 65%** 外全判据通过；`mixed-c23b-evfix2-20261214-193125` **全部判据 true**（峰 2,168,656 / 尾 1,021,584 KiB，尾比 **47.11%**，WebContent 归属在）。同一工作负载三轮 App 尾值 1,021,584 / 1,254,896 / 1,416,624 KiB（峰 2.15–2.30 GiB）——**65% 线落在平台解码器尾值波动带内**（即 C33 归档已登记的服务账本外限制）。旧候选 `4622ab56…` 的 `mixed-c23b-v12-20261214-184857`（54.62%）保留为历史轮，不回退。
+- **结论**：C33 引入的回执开销已修复并验证（A/B + 门禁 + 全腿复测）；**EV 四格仍按锁定值如实判失败**（raw 两格），不因修复而改判、不改门槛。剩余偏差由慢模式调度与环境漂移主导，属锁定边界的测量口径问题，是否接受或另定复测条件由用户决定（C23-02 维持未通过）。
 
 ## T11 · 门禁（通过；同候选复用）
 
-- 命令：`CARGO_NET_OFFLINE=true RUST_TEST_THREADS=1 ./scripts/check.sh`，日志 `artifacts/c23-verification/check-b-final.log`（2026-12-14 17:02，HEAD `9938f22` 冻结源码）。
+- 命令：`CARGO_NET_OFFLINE=true RUST_TEST_THREADS=1 ./scripts/check.sh`。最终候选（evfix）门禁日志 `artifacts/c23-verification/check-b-evfix.log`（2026-12-14 19:10，`5d0f138` 源码）**all gates: ok**；旧候选门禁为 `check-b-final.log`（17:02，`9938f22`）。
 - 结果：**all gates: ok**；hygiene ok；Rust 全套（core 278、service 等）通过，其中 `c33_metal_conformance`（CPU↔Metal 同目标 5/5）、`c33_default_backend`、`c33_gpu_budget`、`c33_lens_producer`、`c33_lens_export`（限长边 JPEG 冻结→发布→读回 4/4）、`c33_lifecycle_tests` 等随门禁通过；node 217/217，0 失败。
-- 适用性：门禁后仅改验收文档与本机取证驱动（`artifacts/` 下脚本），**产品源码零改动**（`git status crates apps` 为空、HEAD 未变）。该日志同时作为 C33 T13 的同候选门禁证据复用；门禁通过不等于性能判据通过。
+- 适用性：evfix 门禁覆盖最终候选源码（`5d0f138`）；其后仅新增/调整本机取证驱动（`artifacts/` 下脚本）与文档，产品源码未再改动。该日志同时作为 C33 T13 的同候选门禁证据；门禁通过不等于性能判据通过。
 
 ## T12 · 交接（判据 → 结论 → 证据路径）
 
@@ -150,13 +174,13 @@ C04 旧构建基线（`fa1e05c`）与本候选构建不同，只按 B11 原相�
 | C23-01 基线与门槛 | **按 D4 不签过（维持）**：散景 100% CPU 行阶段 A 缺证已由 C33 Metal 补齐，但 C23-01 本身不改判 | 05 表、07 交接 |
 | C23-02 冷开 | **通过**（RAW 3423≤3650、普通 3216≤3415） | `baseline/cold-open-v12b/`、`baseline/cold-open-b11/` |
 | C23-02 EV 四格 | **未通过**：RAW 100% 251>246、RAW Fit 543>532、普通 Fit 442>430（各 5/5 有效）；普通 100% 375≤376 通过 | `baseline/{raw-100-v12c,raw-60-v12d,ordinary-100-v12b,ordinary-60-v12b}/summary.json`；失效轮 v12b/v12c 保留 |
-| C23-02 混合项目（切图/双方案/TIFF 局部/风格/散景批项/分析叠加） | **通过**：4/4 发布、三类同窗、双方案切换、两份成片读回可区分、RSS v1.2 峰 2.30 GiB/尾比 54.62%、拒绝 0 | `c33-verification/short-trace/mixed-c23b-v12-20261214-184857/d3-verdict-v1.2.json` |
+| C23-02 混合项目（切图/双方案/TIFF 局部/风格/散景批项/分析叠加） | **结构判据全轮通过**；RSS v1.2 三轮分布：54.62%（旧候选）过、**66.03% 败**、**47.11% 过**（最终候选 1 过 1 败，波动带见 evfix 节） | `mixed-c23b-v12-20261214-184857/`、`mixed-c23b-evfix-20261214-192912/`、`mixed-c23b-evfix2-20261214-193125/` 各 `d3-verdict-v1.2.json` |
 | C23-03 24MP Metal 单项 | **通过**：三轮 16.1 s≤431.9 s、Fit p95 803≤2833、100% 5/5 无隔离（683）、Metal 回执与独立读回齐 | `short-trace/baseline/bokeh-chain-{4,5,6}/`、`a-png-readback-v12-4.json`、`single-receipts-v12-4.json` |
 | C23-03 并发（复用混合串） | **通过**：A 批项 Metal 实发、三类同窗、资源按 v1.2 | 同上 mixed |
 | B11 适用组 | 四格 EV 按 C05 相对式全部达标（可复用）；冷开 5 次/源齐；点调色/全质感组保留阻塞 | 本页 T10 节 |
-| 候选与包身份 | `9938f22` 源码、`4622ab56…` 主可执行；包内嵌 `c33.metal.r1`、`DepthSmall.mlmodelc`、`SkySegSmall.mlmodelc` | `release-evidence/c23b-final-9938f22/identity.json` |
+| 候选与包身份 | **最终候选**：`5d0f138` 源码（evfix）、`adaa8f72…` 主可执行；包内嵌 `c33.metal.r1`、`DepthSmall.mlmodelc`、`SkySegSmall.mlmodelc`。旧候选 `4622ab56…` 标为历史版本 | `release-evidence/c23b-evfix-adaa8f72/identity.json`；旧包 `c23b-final-9938f22/`（保留 v1.2 混合轮与修复前 EV 轮） |
 | 发布覆盖 | **未定**（最低机型/macOS 单列留空），不写成已验证 | — |
 
-**C23 整体结论：C23-02 未通过（EV p95 3 格超锁定值 5–12 ms），C23-01 维持不签，C23-03 通过。C23 不归档，不代签 C24；EV 超限项交用户决定是否另立项定向修复（本机工程结论，不改门槛）。**
+**C23 整体结论（最终候选 `adaa8f72…`）：C23-02 未通过（EV raw 两格 p95 超锁定值，快模式轮不超；混合 RSS 尾比 1 过 1 败分布于 65% 线两侧，均已登记）；C23-01 维持不签；C23-03 的 24MP/手势/混合结构判据全部通过（混合资源门槛分布如上）。C33 回执回归已在本 change 内修复（`5d0f138`）。C23 不归档，不代签 C24；EV 与 RSS 尾比的波动带边界由用户/C24 复核，门槛原值不改。**
 
 C33 侧：T12 全部回填项已齐（A/B/JPEG/24MP/混合），T13 复用同候选门禁，T14 交接见 C33 归档 HANDOFF 的 v1.2 回填段。发布覆盖未定或缺证照实保留。

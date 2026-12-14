@@ -1,6 +1,6 @@
 # C33 · 实施归档与验收交接（2026-12-14）
 
-> **现行处置：C33 实施保持归档，最终同包验收已由 C23 阶段 B 按 v1.2 共采完成（2026-12-14 18:51），T12–T14 与 C33-01～03 已回填签过，见文末「v1.2 接续」。** 用户已批准 [C23 门槛 v1.2](../../2026-12-13-validate-real-workload-performance/implementation/10-threshold-v1.2.md)，新共采轮 App RSS 峰值 2.30 GiB、尾峰比 54.62%。旧轮按 v1.1 仍失败、不重打分。下文保留原停点与归因记录。
+> **现行处置：C33 实施保持归档；最终同包验收已由 C23 阶段 B 按 v1.2 完成（2026-12-14 19:35），最终候选 `adaa8f72…`（evfix，`5d0f138`）取代 `4622ab56…`；T12–T14 回填、C33-01／02 签过，C33-03 的结构判据全过、RSS v1.2 尾比分布于 47.11%／66.03%（1 过 1 败，照实登记）。** 旧轮按 v1.1 仍失败、不重打分。下文保留原停点与归因记录。
 
 **停在 RSS 尾值判据无法满足、按用户决定登记为已知限制的位置。** T01–T11 已勾选；T12–T14 仍未勾。两轮混合串（strip-r1 与 fromvec-r1）各 12 项复核均 11 项成立，唯一失败都是 **App RSS 尾值 > 锁定上限 50%**（62.9% / 63.3%）。这不是 T12 整体通过：最终同包计分、质量及原生门禁仍缺。按用户决定未通过即归档、增量带验收状态说明并入主规范；判据原值不改，不签 C33-01～03，不代签 C23/C24。窄修①已试验证伪并回退、窄修②查证推翻未实施，病根定位在服务账本外的平台解码器侧；见 [07](implementation/07-rss-tail-attribution.md) 与下方「最终处置」。
 
@@ -43,24 +43,26 @@ PYTHONDONTWRITEBYTECODE=1 python3 artifacts/c33-verification/short-trace/c33_ver
 ## v1.2 接续（已完成，2026-12-14 18:35–18:51 回填）
 
 - **C33 归档留存实现、规范和历史证据；C23 继续执行，不等 C33 单独开工。** 用 C23 冻结包按[阶段 B 清单](../../2026-12-13-validate-real-workload-performance/implementation/09-frontstage-runbook.md)共采。混合串只跑一次，用于 C23-02／03 与 C33-03，不重用旧包成绩。
-- **共采轮身份**：候选 `artifacts/release-evidence/c23b-final-9938f22/LumiCraft.app`，主可执行 SHA-256 `4622ab56…`（`identity.json`）；干净窗口（AX 隐藏 Qoder 后 WindowServer 4–8%、load ~1.8），全部禁网腿 `C33_NETWORK_DENIED=1` 启动并有 `offline-probe.json`（守卫 rc 0/1 `PermissionError`）。原始证据在 `artifacts/c33-verification/short-trace/` 与 C23 `08-phase-b.md`。
+- **共采轮身份**：**最终候选 `artifacts/release-evidence/c23b-evfix-adaa8f72/LumiCraft.app`，主可执行 SHA-256 `adaa8f727b8aef697e511424a5389aaebb3f7b5ca1d14a10a4f5305e5ca0987c`（`5d0f138` 源码）**；先行候选 `c23b-final-9938f22`（`4622ab56…`）在 C23 复测中暴露逐帧回执开销（EV p95 超锁），已在本 change 内修复（`5d0f138`）并标注为历史版本，其轮次保留。干净窗口（用户收起 Qoder 后 WindowServer 4–8%；用户 19:15 更正归因），全部禁网腿 `C33_NETWORK_DENIED=1` 启动并有 `offline-probe.json`。原始证据在 `artifacts/c33-verification/short-trace/` 与 C23 `08-phase-b.md`。
+- **修复说明（C23 T08 evfix）**：`preview_flow.rs` 只在 `task.lens` 存在时构建 `lens_trace`——无镜头附件的预览不再产生逐帧 `lens-*` 回执（A/B 实测每帧约 3–4 ms，恰好抬出 EV 锁定值）；比较/出片侧回执与有附件预览回执不变；门禁 `check-b-evfix.log` all gates ok（含 `c33_lens_receipt` 3/3 新契约）。
 
 ### 回填结果（T12／T13／T14）
 
-| 项 | 结果 | 证据 |
+| 项 | 结果（最终候选 `adaa8f72…`） | 证据 |
 | --- | --- | --- |
-| T12 · A 计分 PNG 独立读回（chain 4–6） | 三轮 4020×6028/方向 1/逐字节相同 `808cfd87…`、maxdiff 188；纹理窗 0.3801/1.0000/1.0000 与阶段 A 同配方一致 | `c33_readback_a_v12.py` → `baseline/a-png-readback-v12-4.json` |
-| T12 · A 预登记近焦见证（非计分轮） | 焦点 `(0.5484,0.6683)`/强度 82；纹理比 **0.9739 / 0.2764 / 0.6271**、PNG SHA `297032da…`——与 C21 预登记见证逐位一致；Metal full 回执 rev 2 | `c33_a_quality_final.py` → `a-quality-near-final/texture-windows.json` |
-| T12 · B 发丝准确窗口 | 焦点 `(0.6202,0.3302)`/强度 83；最大差 26；发丝/发隙可辨、无新增连续亮边/重影/串色 | `b-window-final/{evidence.json,lens.png,difference-x6.png}` |
-| T12 · 小夹具限长边 JPEG 正式发布 | 同冻结 rev 2：PNG 参考 + JPEG 长边 2048 两批 published；JPEG 解码 1600×1067、ICC 在、平坦块通道最大 1/2 ≤5、尺寸=回执=参考；`fit`/`full` Metal 回执、attempt 1、`completed=1` | `c33_jpeg_fixture.py` → `jpeg-fixture-final2/{result.json,readback.json}` |
-| T12 · 24MP 原尺寸 PNG（C33-02） | 三轮 16.1 s ≤431.9 s、4020×6028、maxdiff 188；`single-receipts-v12-4.json`：claim→渲染→published 同票据（4.72–4.75 s）、Metal 完成 1 次 | `baseline/bokeh-chain-{4,5,6}/` |
-| T12 · Fit／100% 真拖（C33-02） | Fit p95 **803**≤2833（5/5）；100% 5/5 无隔离出帧 p95 **683**；冻结手势焦点与强度交替 81/83 | `baseline/bokeh-gesture-v12b/summary.json` |
-| T12 · 混合串（C33-03） | **v1.2 全部判据 true**：4/4 发布、A 首发 Metal 实发、三类同窗（手势窗 530 ms 内人物供应者 283.8 ms/代理 69.9 ms 交叠）、双方案比较双侧生效、两份成片读回可区分、RSS 峰 2,297,328 KiB/尾比 **54.62%** | `mixed-c23b-v12-20261214-184857/d3-verdict-v1.2.json` |
-| T13 · 同候选门禁 | 复用 `artifacts/c23-verification/check-b-final.log`（all gates ok；`c33_metal_conformance` 5/5、`c33_lens_export` 4/4、`c33_lens_producer`、`c33_lifecycle`、`c33_gpu_budget`、`c33_default_backend` 在列）；此后产品源码零改动（`git status crates apps` 为空） | 同日志 |
-| T14 · 交接 | 本页回填 + C23 [08](../../2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md) 判据→结论→证据表；包按发布证据登记 | 本页、C23 08 |
+| T12 · A 计分 PNG 独立读回（chain 7–9） | 三轮 4020×6028/方向 1、maxdiff 188；纹理窗 0.3801/1.0000/1.0000 与阶段 A 同配方一致；`single-receipts-v12-7.json` Metal 同票据 | `baseline/a-png-readback-v12-7.json` |
+| T12 · A 预登记近焦见证（非计分轮） | 焦点 `(0.5484,0.6683)`/强度 82；纹理比 **0.9739 / 0.2764 / 0.6271**、PNG SHA `297032da…`——与 C21 见证逐位一致；Metal full 回执 rev 2 | `a-quality-near-fix/texture-windows.json` |
+| T12 · B 发丝准确窗口 | 焦点 `(0.6202,0.3302)`/强度 83；最大差 26；无新增连续亮边/重影/串色 | `b-window-fix/` |
+| T12 · 小夹具限长边 JPEG 正式发布 | 全 13 项读回判据 true：1600×1067、ICC、平坦块 1/2 ≤5、尺寸=回执=参考、两批 published、`fit`/`full` Metal 回执 rev 2 | `jpeg-fixture-fix/{result.json,readback.json}` |
+| T12 · 24MP 原尺寸 PNG（C33-02） | 三轮各 16.3 s ≤431.9 s、4020×6028、maxdiff 188；Metal 回执同票据（rev 2、attempt 1、completed 1） | `baseline/bokeh-chain-{7,8,9}/` |
+| T12 · Fit／100% 真拖（C33-02） | Fit p95 **821**≤2833（5/5）；100% 5/5 无隔离出帧 p95 **691** | `baseline/bokeh-gesture-v12fix/summary.json` |
+| T12 · 混合串（C33-03） | 结构判据每轮全过（4/4、A 首发 Metal、三类同窗、双侧比较、两份读回）；RSS v1.2 在最终候选 **1 过 1 败**：`evfix2` 全 true（峰 2,168,656/尾 1,021,584 KiB，**47.11%**）、`evfix` 尾比 66.03% 败；旧候选轮 54.62% 过（历史）。65% 线位于平台解码器尾值波动带内（C33 归档已登记限制） | `mixed-c23b-evfix-20261214-192912/`、`mixed-c23b-evfix2-20261214-193125/` 各 `d3-verdict-v1.2.json` |
+| T13 · 同候选门禁 | 最终候选门禁 `artifacts/c23-verification/check-b-evfix.log` **all gates: ok**（含 `c33_lens_receipt` 3/3 新契约、`c33_metal_conformance`、`c33_lens_export` 等；110 组测试、node 全绿）；此后产品源码未再改动 | 同日志 |
+| T14 · 交接 | 本页回填 + C23 [08](../../2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md) 判据→结论→证据表；两代候选均按发布证据登记 | 本页、C23 08 |
 
-### 签收状态（更新）
+### 签收状态（更新，最终候选 `adaa8f72…`）
 
-- **T12／T13／T14 完成；C33-01／02／03 按同候选证据签过**：C33-01（同目标对照由门禁 5/5、A/B 见证、近焦逐位复现）、C33-02（三轮 PNG/两档拖动/限长边 JPEG 发布读回/回执），C33-03（混合三类并进 + 受控生命周期与受控故障回归由门禁 `c33_lifecycle`/`c33_gpu_budget` 覆盖）。
-- **RSS 尾值已知限制的处理**：旧两轮按 v1.1 仍失败、不重打分；同候选新轮按用户批准的 [v1.2](../../2026-12-13-validate-real-workload-performance/implementation/10-threshold-v1.2.md) 达标（峰 ≤3.5 GiB、尾峰比 54.62% ≤65%）。这不是旧轮追认，也不改判据原值。
-- **不代签 C23／C24**：C23-02 的 EV p95 三格超锁定值（5–12 ms）在 C23 侧照实保留失败；发布覆盖未定。C24 放行仍独立。
+- **T12／T13／T14 完成**：最终候选上 A/B/JPEG/24MP/手势全部复采通过（见上表），T13 门禁为 `check-b-evfix.log` all gates ok。
+- **C33-01／02 签过**（两代候选证据一致，像素/质量见证逐位相同；时序余量数倍）。
+- **C33-03**：结构判据每轮全过；RSS v1.2 在最终候选 1 过 1 败（47.11% / 66.03%，均为有效轮），**尾值波动带跨越 65% 线**——该线原为 C33 归档登记的服务账本外平台解码器限制而设。按"实测失败保留失败"，66.03% 轮记为失败；最终判定是否接受该分布交用户/C24 复核，本交接不做隐藏或重打分。
+- **EV 与 C23**：C23-02 的 EV raw 两格 p95 超锁定值（慢模式轮；快模式轮不超）在 C23 侧照实保留；C33 引入的回执开销已在本 change 内修复（`5d0f138`）。发布覆盖未定，C24 放行仍独立。

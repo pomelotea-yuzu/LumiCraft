@@ -86,7 +86,7 @@ B11 原协议见 [01-protocol-freeze.md](01-protocol-freeze.md) §4 与 `archive
 
 ## 执行记录（2026-12-14 18:35–18:51，agent 代跑，干净窗口，全部完成）
 
-环境：18:24 首测发现 WindowServer ~48%（Qoder 本体渲染，关停其他应用无效）；18:35 以 AX 设 Qoder `AXHidden=true`（进程保留）后 WindowServer 4–8%、load ~1.8，满足 §0；18:51 全部腿完成后已恢复 `AXHidden=false`。18:24–18:33 的 v12 首采只作负载参考。禁网守卫在本轮可用（`offline-probe.json`：普通 rc 0 / 受限 rc 1 `PermissionError`），全部禁网腿 agent 代跑。
+环境：18:24 首测发现 WindowServer ~48%（Qoder 本体渲染，关停其他应用无效）；18:35 起用户收工收起 Qoder 后 WindowServer 4–8%、load ~1.8，满足 §0（用户 19:15 更正：干净窗口来自用户操作，agent 的 AX `AXHidden` 与之重合，不作为归因；agent 不自行切换 Qoder 可见性）。18:24–18:33 的 v12 首采只作负载参考。禁网守卫在本轮可用（`offline-probe.json`：普通 rc 0 / 受限 rc 1 `PermissionError`），全部禁网腿 agent 代跑。
 
 在 `/Users/yangzhicheng/Developer/project/LumiCraft` 依次执行（`PYTHONDONTWRITEBYTECODE=1`；`C23_APP`/`C33_APP` 均指向冻结候选 `/…/c23b-final-9938f22/LumiCraft.app/Contents/MacOS/lumicraft-desktop-proto`，运行前 `shasum -a 256 -c` 核过 `4622ab56…`）：
 
@@ -129,3 +129,23 @@ python3 c33_verify_d3.py "$RUN_ID" --threshold-version v1.2 \
 - `c23_ev_baseline.py`：每轮开始前重新置前应用（`app_frontmost`+`AXRaise`）；轮间激活被抢时首击会被系统激活吞掉导致整轮静默丢失，修复只影响轮次完整性，不改 48 槽轨迹/端点/毫秒口径。
 - `c33` 版 `c23_bokeh_gesture.py`/`c23_bokeh_chain.py`：`APP` 支持 `C33_APP`/`C23_APP` 覆盖（默认值不变），用于指向留存候选。
 - 新增 `c33_readback_a_v12.py`、`c33_single_receipts_v12.py`（参数化起始轮与 SHA；执行区间改用 `c23WorkIntervals.export.formed_and_written` 按票据绑定）、`c33_a_quality_final.py`（近焦见证 + 回执断言）、`c33_jpeg_fixture.py`（小夹具限长边 JPEG 正式发布腿；`ui.DB` 指向本 run）。
+
+## 执行记录（2026-12-14 19:10–19:35，evfix 最终候选复采）
+
+**背景**：同包首轮计分发现 EV 四格 3 格 p95 超锁定值 5–12 ms。同构建 trace-off A/B 定位为 C33 T08 逐帧镜头回执（无镜头预览每帧约 3–4 ms），修复提交 `5d0f138`（`preview_flow.rs` 仅在有镜头附件时构建 `lens_trace`；测试契约同步）。门禁 `artifacts/c23-verification/check-b-evfix.log` all gates ok。新候选留存 `artifacts/release-evidence/c23b-evfix-adaa8f72/`，主可执行 SHA-256 `adaa8f727b8aef697e511424a5389aaebb3f7b5ca1d14a10a4f5305e5ca0987c`；旧候选 `c23b-final-9938f22`（`4622ab56…`）标注为历史版本。
+
+```sh
+export C23_APP="$PWD/artifacts/release-evidence/c23b-evfix-adaa8f72/LumiCraft.app/Contents/MacOS/lumicraft-desktop-proto"
+export C33_APP="$C23_APP" C33_EXPECTED_BIN_SHA256=adaa8f727b8aef697e511424a5389aaebb3f7b5ca1d14a10a4f5305e5ca0987c
+artifacts/c23-verification/frontstage/run-evfix-legs.sh   # EV×4 / 冷开×2 组 / 手势 / 链 7–9 / 读回 / A / B / JPEG
+# EV raw 两格重采样（新名字，保留失败轮）
+python3 artifacts/c23-verification/short-trace/c23_ev_baseline.py raw 100 v12fix2
+python3 artifacts/c23-verification/short-trace/c23_ev_baseline.py raw 60 v12fix2
+# 混合串（禁网 v1.2，两轮）
+cd artifacts/c33-verification/short-trace
+C33_THRESHOLD_VERSION=v1.2 C33_MIXED_RUN=mixed-c23b-evfix-20261214-192912 C33_NETWORK_DENIED=1 python3 c33_mixed_d3.py
+C33_THRESHOLD_VERSION=v1.2 C33_MIXED_RUN=mixed-c23b-evfix2-20261214-193125 C33_NETWORK_DENIED=1 python3 c33_mixed_d3.py
+# 各自 verify --threshold-version v1.2 --expected-bin-sha256 $C33_EXPECTED_BIN_SHA256
+```
+
+**结果**：冷开通过（RAW max 3377 / 普通 max 3279）；EV 普通两格通过（372≤376、423≤430），RAW 两格失败保留（慢模式轮；快模式 233/253、359/363 不超）；24MP 7–9 三轮 16.3 s/maxdiff 188/Metal 回执；手势 Fit p95 821、100% 5/5 无隔离 691；A/B/JPEG 全绿（与旧候选逐位一致）；混合串结构每轮全过，RSS v1.2 尾比 66.03%（败）/47.11%（过）两轮均有效。逐项见 [08](08-phase-b.md)「EV 复测与 evfix」。Qoder 可见性未由 agent 切换（干净窗口由用户提供；19:15 用户更正归因）。
