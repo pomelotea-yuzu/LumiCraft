@@ -61,7 +61,7 @@ CPU 冻结参照（T02）3/3、core 窄接口 3/3、Metal 适配层单元 2/2 �
 
 | 项 | 落点 | 关键证据（定向，非全量） |
 | --- | --- | --- |
-| T06 出片共享生产者 | `core/exec.rs` `produce_lens_shared_frame`/`band_from_lens_frame` + `LensSharedFrame`；`lens_metrics.rs` 见证；`service/export_exec.rs` `lens_frame_for` 并接入 `export_inner`/`execute_frozen` | `c33_lens_producer.rs` 3/3 + 2 项（生产1/裁行N/重算0/核心求值1、两档工作单元、halo 变化失效、拼接逐点一致、与旧路径量化一致）；`fix03_export_exec.rs` 2/2 无回归 |
+| T06 出片共享生产者 | `core/exec.rs` `produce_lens_shared_frame`/`band_from_lens_frame` + `LensSharedFrame`；`lens_metrics.rs` 见证；`service/export_exec.rs` `lens_frame_for` 并接入 `export_inner`/`execute_frozen`（Fit2048 分支缺口见 4d） | `c33_lens_producer.rs` 3/3 + 2 项（生产1/裁行N/重算0/核心求值1、两档工作单元、halo 变化失效、拼接逐点一致、与旧路径量化一致）；`fix03_export_exec.rs` 2/2 无回归 |
 | T07 预览同一生产者 | `service/lib.rs::render_with` 在形变 Fit/块快路前插入 `plan.has_lens()` 分支走统一 `execute_plan_with_stages`；`RenderPlan::has_lens()` | `c21_lens_preview.rs` 2/2（lens+Fit 核心求值见证≥1、重算0；冷开无回归） |
 | T08 票据回执 | `core/tiles.rs` 生效散景时块键追加 `lens-exec:<身份>`（不进配方/imaging 身份） | `c33_ticket_receipt.rs` 2/2（CPU/Metal 不串缓存、无散景键不变、身份可进回执） |
 | T09 取消/失败重取 | `exec.rs` 后端错误按变体映射稳定码；`batch_export.rs::retryable` 认暂态命令失败/争用为可重试、硬配置错不可重试 | `batch_export` 单测 1/1；`c33_backend_required`/`c33_gpu_budget` 无回归 |
@@ -70,6 +70,23 @@ CPU 冻结参照（T02）3/3、core 窄接口 3/3、Metal 适配层单元 2/2 �
 
 见证计数 `lens_metrics` 为 thread_local 显式 gated（修掉并行测试全局开关竞态），只在诊断测试开启，不进身份、不改像素/控制流。
 全程只跑定向测试与 `cargo check`/clippy；全量门禁 `./scripts/check.sh` 留到 T13 一次。
+
+## 4d. T06 限长边缺口修复与出片/预览补证（2026-12-14 第三轮）
+
+补测暴露并修复一处真缺陷：**冻结票 `OutputSize::Fit2048` 分支未接共享生产者**——lens 生效时无 warp 走整图 `execute_plan_with_stages`（无 produce 见证），有 warp 直落 `render_warp_fit`（逐单元执行，违反 D2"冻结限长边不得直落 execute_warp_fit"）。修复：`export_exec.rs::execute_frozen` 的 Fit2048 分支在 `plan.has_lens()` 时先 `lens_frame_for` 生产一次共享帧（含形变照片前缀与 Fit 目标取样），再交 `write_png_export`/`write_jpeg_export` 逐行取；无散景路径保持原逻辑不变。
+
+新增 `crates/lumicraft-service/tests/c33_lens_export.rs` **4/4**：
+
+| 测试 | 判据 |
+| --- | --- |
+| `frozen_fit_lens_jpeg_publishes_and_reads_back` | 小型限长边（Fit2048）JPEG 冻结票走 `export_begin → export_drive` 至 `Published`；produce=1、核心求值=1、前缀=1、上传见证>0、逐带重算=0；磁盘 JPEG 独立解码，尺寸/ICC/平坦块（每通道 ≤5）对齐独立编译执行的同快照参照 |
+| `frozen_fit_warp_lens_export_uses_shared_producer` | 形变+散景冻结限长边出片发布，且只生产一次共享帧、核心求值 1 次、无逐单元重算（证明不落 `render_warp_fit`） |
+| `warp_lens_fit_preview_avoids_old_warp_fast_path` | 形变限长边预览（`render_with`）核心求值 ≥1、逐带重算 0，散景先于形变 Fit 旧快路 |
+| `region_target_lens_preview_uses_shared_producer` | Region 目标未命中原块快路仍走共同分派：核心求值 ≥1、逐带重算 0 |
+
+回归：`fix03_export_exec` 2/2、`c11_export_workflow` 10/10、`c19_compositing` 3/3、C21 五组 19/19（1 例既有忽略）、C33 服务侧 `c33_metal_conformance` 5/5 / `c33_default_backend` 1/1 / `c33_gpu_budget` 4/4、core 侧 `c33_cpu_reference` 3/3 / `c33_lens_producer` 5/5 / `c33_ticket_receipt` 2/2 / `c33_backend_required` 1/1；`cargo clippy -p lumicraft-service --all-targets -- -D warnings` 净；全量门禁 `./scripts/check.sh` **all gates: ok**（含 217 node tests）。
+
+未闭合（T12/T11 依赖，不勾）：T08 的"至少一条既有计分腿实际装载随包资源并执行"回执随 T12 共采回填；T11 的 C33 专属错开取消/作废与 GPU 完成受控时序夹具未建（机制由 T05 租约、T09 错误分类与既有 C32/FIX06 ACK 取消覆盖）；T03 的构建期 `.metallib` 发布形态仍受本机工具链限制（见 §3）。
 
 ## 4. 未做边界（不得越过）
 

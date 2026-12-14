@@ -376,50 +376,75 @@ impl EditorService {
             }
             OutputSize::Fit2048 => {
                 let active_warp = plan.recipe().has_effective_warp();
-                let source_stages = if active_warp {
-                    None
-                } else {
-                    SourceStages::of(&plan, &working.image)
-                        .map(|stages| stages.with_cancel(&stop_now))
-                };
-                let _scratch = if active_warp {
-                    None
-                } else {
-                    self.lease_source_scratch(
-                        &plan,
-                        source_stages.as_ref(),
-                        lumicraft_core::target_temp_bytes(&plan.target, full)?,
-                    )?
-                };
-                let image = if active_warp {
-                    self.render_warp_fit(&plan, &working.image, Some(&stop_now))?
-                } else {
-                    crate::RenderedWork {
-                        image: lumicraft_core::execute_plan_with_stages(
+                let lens_stages = SourceStages::of(&plan, &working.image)
+                    .map(|stages| stages.with_cancel(&stop_now));
+                if plan.has_lens() {
+                    // C33 T06：限长边冻结出片先生产一次共享散景帧（形变作照片前缀、
+                    // 含 Fit 目标取样），编码器只逐行取；不得直落 render_warp_fit 旧快路。
+                    let (lens_frame, _lens_lease) =
+                        self.lens_frame_for(&plan, &working.image, lens_stages.as_ref())?;
+                    let rows = Self::band_rows(full.0);
+                    match frozen.format {
+                        OutputFormat::Png => self.write_png_export(
                             &plan,
                             &working.image,
-                            self.budget.config().max_pixels,
-                            source_stages.as_ref(),
+                            (full.0, full.1, rows),
+                            &mut staged,
+                            faults,
+                            lens_stages.as_ref(),
+                            lens_frame.as_ref(),
                         )?,
-                        _lease: None,
-                    }
-                };
-                let _srgb_lease = if active_warp {
-                    let bytes =
-                        u64::from(image.image.width()) * u64::from(image.image.height()) * 4;
-                    Some(self.budget.try_acquire(BudgetKind::Encode, bytes)?)
+                        OutputFormat::Jpeg => self.write_jpeg_export(
+                            &plan,
+                            &working.image,
+                            (full.0, full.1, rows),
+                            &mut staged,
+                            faults,
+                            lens_stages.as_ref(),
+                            lens_frame.as_ref(),
+                        )?,
+                    };
                 } else {
-                    None
-                };
-                let srgb = lumicraft_io::to_srgb8(&image.image, frozen.format.alpha());
-                drop(image);
-                let encoded = match frozen.format {
-                    OutputFormat::Png => lumicraft_io::encode_png(&srgb)?,
-                    OutputFormat::Jpeg => lumicraft_io::encode_jpeg(&srgb)?,
-                };
-                let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
-                let _encode = self.budget.try_acquire(BudgetKind::Encode, len)?;
-                staged.write(&encoded, &faults)?;
+                    let source_stages = if active_warp { None } else { lens_stages };
+                    let _scratch = if active_warp {
+                        None
+                    } else {
+                        self.lease_source_scratch(
+                            &plan,
+                            source_stages.as_ref(),
+                            lumicraft_core::target_temp_bytes(&plan.target, full)?,
+                        )?
+                    };
+                    let image = if active_warp {
+                        self.render_warp_fit(&plan, &working.image, Some(&stop_now))?
+                    } else {
+                        crate::RenderedWork {
+                            image: lumicraft_core::execute_plan_with_stages(
+                                &plan,
+                                &working.image,
+                                self.budget.config().max_pixels,
+                                source_stages.as_ref(),
+                            )?,
+                            _lease: None,
+                        }
+                    };
+                    let _srgb_lease = if active_warp {
+                        let bytes =
+                            u64::from(image.image.width()) * u64::from(image.image.height()) * 4;
+                        Some(self.budget.try_acquire(BudgetKind::Encode, bytes)?)
+                    } else {
+                        None
+                    };
+                    let srgb = lumicraft_io::to_srgb8(&image.image, frozen.format.alpha());
+                    drop(image);
+                    let encoded = match frozen.format {
+                        OutputFormat::Png => lumicraft_io::encode_png(&srgb)?,
+                        OutputFormat::Jpeg => lumicraft_io::encode_jpeg(&srgb)?,
+                    };
+                    let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+                    let _encode = self.budget.try_acquire(BudgetKind::Encode, len)?;
+                    staged.write(&encoded, &faults)?;
+                }
             }
         }
         #[cfg(test)]
