@@ -61,4 +61,42 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Metal");
     // 弱链接：macOS 13 仍能启动二进制，只是检测明确报不可用。
     println!("cargo:rustc-link-arg=-Wl,-weak_framework,Vision");
+    // C33 T03（D1）：有完整 Xcode 的 metal 工具链时，构建期把 shader 预编译为随包
+    // `.metallib`（运行期 newLibraryWithData，不依赖现装工具）；无工具链（仅 CLT/CI）
+    // 时保持源码内嵌、运行期建库的既有形态，不阻塞构建。两种形态由 cfg 区分，
+    // 执行身份分别记 `mlib<长度>` / `src<长度>`，不进成像身份。
+    println!("cargo:rustc-check-cfg=cfg(lumicraft_has_metallib)");
+    let metal_available = std::process::Command::new("xcrun")
+        .args(["-f", "metal"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    let mut has_metallib = false;
+    if metal_available {
+        let air = std::path::Path::new(&out_dir).join("lc_lens_blur.air");
+        let metallib = std::path::Path::new(&out_dir).join("lc_lens_blur.metallib");
+        let compiled = std::process::Command::new("xcrun")
+            .args([
+                "-sdk",
+                "macosx",
+                "metal",
+                "-mmacosx-version-min=13.0",
+                "-c",
+                "shaders/lc_lens_blur.metal",
+                "-o",
+            ])
+            .arg(&air)
+            .status()
+            .is_ok_and(|status| status.success());
+        has_metallib = compiled
+            && std::process::Command::new("xcrun")
+                .args(["-sdk", "macosx", "metallib"])
+                .arg(&air)
+                .arg("-o")
+                .arg(&metallib)
+                .status()
+                .is_ok_and(|status| status.success());
+    }
+    if has_metallib {
+        println!("cargo:rustc-cfg=lumicraft_has_metallib");
+    }
 }

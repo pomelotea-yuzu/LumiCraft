@@ -746,7 +746,6 @@ impl EditorService {
         // 前端原始 invoke Promise 收全包后 ack 才归还（D3/R02）。帧格式不变。
         let lease = self.budget.try_acquire(BudgetKind::IpcCopy, packet_bound)?;
         let ack_key = format!("compare:{session_id}:{side}:{intent}");
-        self.hold_lease(ack_key, lease);
         let meta = CompareFrameMeta {
             version: COMPARE_FRAME_VERSION,
             session_id,
@@ -770,6 +769,9 @@ impl EditorService {
             }
             state.views[side].intent_high = intent;
         }
+        // C33 T11（D3）：交付前拒交（会话作废／意图被覆盖）不得遗留待 ACK 租约，
+        // 因此登记推迟到全部再核通过之后；拒交路径的租约随作用域归还。
+        self.hold_lease(ack_key, lease);
         Ok(encoded)
     }
 

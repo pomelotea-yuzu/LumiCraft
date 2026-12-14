@@ -88,16 +88,28 @@ CPU 冻结参照（T02）3/3、core 窄接口 3/3、Metal 适配层单元 2/2 �
 
 未闭合（T12/T11 依赖，不勾）：T08 的"至少一条既有计分腿实际装载随包资源并执行"回执随 T12 共采回填；T11 的 C33 专属错开取消/作废与 GPU 完成受控时序夹具未建（机制由 T05 租约、T09 错误分类与既有 C32/FIX06 ACK 取消覆盖）；T03 的构建期 `.metallib` 发布形态仍受本机工具链限制（见 §3）。
 
+## 4e. T03 metallib 发布形态、T08 执行回执与 T11 受控生命周期（2026-12-14 第四轮）
+
+环境变化：本机安装完整 Xcode 27.2 并下载 Metal Toolchain 组件后，`xcrun metal`/`metallib` 可用，§3 的构建期预编译偏差已消除。
+
+| 件 | 落点 | 说明 |
+| --- | --- | --- |
+| T03 构建期 metallib | `build.rs` + `lens_metal_bridge.m` + `lens_metal.rs` | build.rs 检测 `xcrun -f metal` 可用时把 shader 预编译为 `OUT_DIR/lc_lens_blur.metallib` 并置 `cfg(lumicraft_has_metallib)`；桥接抽出公共执行体，新增 `lc_lens_metal_apply_mlib`（`newLibraryWithData` 装载预编译库）；无工具链环境保留内嵌源码形态，不阻塞构建。执行身份区分装载形态：`mlib6841`（预编译）/`src6310`（源码），不进成像身份 |
+| T08 执行回执 | `lens.rs::emit_lens_exec_receipt` + `render_with`/`lens_frame_for` + `production.rs` | 每次实际派工记一条 `lens-exec` trace（route/target/输出尺寸/真实后端身份），线程级后端身份优先（新增 `current_lens_kernel_identity`）；`prod_diagnostics` 在 C23 门控下带出有界 `c33LensExec`。合法旁路不产生事件 |
+| T11 受控生命周期 | `src/c33_lifecycle_tests.rs`（probe + 可控内核） | 冻结散景出片在完成（生产+编码）后取消：`Cancelled`、无成片、常驻不高于正常完成、批位归还并恢复出片成功；散景命令失败：`Failed{retryable, reason=lens_backend_retryable}` 可见、失败项无残留、已发布前项不变、原票重试完整成功；比较帧渲染中会话作废：交付前拒交且 `frame_pending()==0`、`frame_lease_outstanding()==0` |
+| 拒交 ACK 缺陷修复 | `compare_flow.rs` | `hold_lease` 原在交付前再核之前：会话作废/意图被覆盖的迟到帧会遗留待 ACK 租约（D3 禁止）。已把登记移到全部再核通过之后，拒交路径租约随作用域归还 |
+
+证据：`c33_lifecycle_tests` **3/3**、`c33_lens_receipt` **1/1**（出片/预览回执带身份、CPU 如实标注、旁路零事件）、真机身份 `lens-kernel:metal:c33.metal.r1:mlib6841:Apple M5 Pro`（`c33_metal_conformance` 5/5 走预编译库）、`c33_default_backend` 1/1、`c33_gpu_budget` 4/4、`c33_lens_export` 4/4、core C33 11/11、fix03/c11/c21 回归 14/14；clippy `-D warnings` 净；全量门禁 `all gates: ok`。
+
 ## 4. 未做边界（不得越过）
 
-- **T12 正式候选与 C23 共采 blocked**：需洁净 Release `.app`、C23 锁表、占机窗口与真机 GUI/24MP 样片，属沙箱外/另行授权；本机只做源码级候选与前置同目标对照，不跑共采、不冒充性能通过。
-- **shader 装载与缓存**：内嵌源码运行期编译（非构建时 `.metallib`），未做 library/pipeline 缓存；首次编译开销未纳入性能口径。
 - **R03 组合验收 halt**：`compose_stack_on_o_band` 照片层放置缺口未修，含非中性照片层的组合像素对照保持 untested；夹具 `composition=None`，不以 CPU/Metal 同错代签绝对放置锚。
 - **R05 语义未回 C21-03**：近侧距离仍用盘偏移、引导仍中性；CPU/Metal 相等只证明同语义移植，不补签。
-- **C33-01/02/03 验收主题未签**：本轮交付的是工程机制与本机可验证证据，不是完整验收；不代签 C23 性能收口与 C24 发布放行。
+- **C33-01/02/03 验收主题未签**：工程机制与定向证据不等同整机验收；T12 共采完成前不签性能通过，不代签 C23 性能收口与 C24 发布放行。
+- **metallib 跨环境差异**：预编译形态已在本机（Xcode 27.2 + Metal Toolchain）验证；无该工具的构建环境仍产出源码形态（身份 `src6310`），发布候选须按所构建环境登记身份。
 
-## 5. 下一步（需按授权继续）
+## 5. 下一步
 
-1. T12：在有完整 Xcode 的环境补 `.metallib` 构建产物与缓存，按 C23 锁表共采正式轮（需占机授权）。
+1. T12：以当前候选按 C23 锁表共采 A 原尺寸、Fit／100% 与混合并发，回填后端回执与代表 PNG 独立读回。
 2. R03 共享放置接缝由所有者裁决归属后另立授权，不在 Metal 内核补第二套放置。
-3. 各项在 `tasks.md` 勾选前，以全量门禁与整机证据复核；不代签 C23/C24。
+3. T13 终局门禁与 T14 交接按共采结果收口；不代签 C23/C24。

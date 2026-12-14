@@ -163,6 +163,17 @@ pub fn installed_identity() -> Option<String> {
     guard.as_ref().map(|k| k.identity().to_owned())
 }
 
+/// 当前线程实际生效的后端身份：线程级覆盖优先，其次进程级；均无时为 `None`（CPU 参照）。
+/// 供执行回执如实登记本次派工的真实后端，不改执行路由。
+#[must_use]
+pub fn current_identity() -> Option<String> {
+    let thread_kernel = THREAD_KERNEL.with(|cell| cell.borrow().clone());
+    if let Some(kernel) = thread_kernel {
+        return Some(kernel.identity().to_owned());
+    }
+    installed_identity()
+}
+
 /// 仅在本次调用的线程上指定后端，`closure` 返回（含 panic）后自动恢复。并发测试隔离。
 pub fn with_kernel<R>(kernel: Arc<dyn LensBlurKernel>, closure: impl FnOnce() -> R) -> R {
     let previous = THREAD_KERNEL.with(|cell| cell.borrow_mut().replace(kernel));

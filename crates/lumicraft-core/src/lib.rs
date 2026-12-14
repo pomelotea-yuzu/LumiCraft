@@ -111,9 +111,10 @@ pub use lens_blur::{
 };
 pub use lens_exec::{
     CpuLensKernel, LensBlurKernel, LensExecError, apply as apply_lens_blur_dispatched,
-    install as install_lens_kernel, installed_identity as lens_kernel_identity,
-    is_backend_required as is_lens_backend_required, require_backend as require_lens_backend,
-    uninstall as uninstall_lens_kernel, with_kernel as with_lens_kernel,
+    current_identity as current_lens_kernel_identity, install as install_lens_kernel,
+    installed_identity as lens_kernel_identity, is_backend_required as is_lens_backend_required,
+    require_backend as require_lens_backend, uninstall as uninstall_lens_kernel,
+    with_kernel as with_lens_kernel,
 };
 pub use lens_metrics::{
     LensMetrics, add_uploaded_bytes as lens_metrics_add_uploaded,

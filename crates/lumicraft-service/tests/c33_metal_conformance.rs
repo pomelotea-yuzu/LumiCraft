@@ -133,11 +133,14 @@ fn c33_metal_device_available_and_kernel_identity_real() {
         }
         Err(e) => panic!("Metal 后端构造失败: {e}"),
     };
-    // 真实设备身份（非默认占位），带内嵌 shader 版本与源码长度。
+    // 真实设备身份（非默认占位），带随包 shader 版本与装载形态（src/metallib 长度）。
     assert!(
         kernel
             .identity()
             .contains("lens-kernel:metal:c33.metal.r1:src")
+            || kernel
+                .identity()
+                .contains("lens-kernel:metal:c33.metal.r1:mlib")
     );
     assert!(kernel.identity().contains("Apple"));
     assert_eq!(kernel.shader_identity(), kernel.identity());

@@ -18,6 +18,9 @@ mod br03_tests;
 pub mod budget;
 /// C23 D3 · 只观测的逐项绝对时钟事件日志（默认关闭）。
 pub mod c23_observe;
+/// C33 T11 · 受控生命周期回归（取消/作废与完成错开、失败重试、拒交无 ACK）。
+#[cfg(test)]
+mod c33_lifecycle_tests;
 pub mod cache;
 mod compare_flow;
 #[doc(hidden)]
@@ -1818,13 +1821,21 @@ impl EditorService {
                 Some(check) => stages.with_cancel(check),
                 None => stages,
             });
+            let image = execute_plan_with_stages(
+                &plan,
+                &working.image,
+                self.budget.config().max_pixels,
+                stages.as_ref(),
+            )?;
+            self.emit_lens_exec_receipt(
+                &plan,
+                "preview",
+                image.width(),
+                image.height(),
+                TraceContext::source(session_label(source)),
+            );
             return Ok(RenderedWork {
-                image: execute_plan_with_stages(
-                    &plan,
-                    &working.image,
-                    self.budget.config().max_pixels,
-                    stages.as_ref(),
-                )?,
+                image,
                 _lease: None,
             });
         }

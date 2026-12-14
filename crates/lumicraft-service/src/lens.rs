@@ -25,6 +25,29 @@ impl PartialEq for LensAttachment {
 }
 
 impl EditorService {
+    /// C33 T08 · 散景执行回执：每次实际派工记一条内存 trace（后端身份、目标类别、
+    /// 输出尺寸），供门控诊断导出核对"已交付散景项由同一执行标识完成"。
+    /// 不进成像身份、不改控制流；合法旁路（无生效散景）不产生事件。
+    pub(crate) fn emit_lens_exec_receipt(
+        &self,
+        plan: &lumicraft_core::RenderPlan,
+        route: &'static str,
+        width: u32,
+        height: u32,
+        ctx: crate::trace::TraceContext,
+    ) {
+        let backend =
+            lumicraft_core::current_lens_kernel_identity().unwrap_or_else(|| "cpu".to_string());
+        let target = match plan.target {
+            lumicraft_core::RenderTarget::Full => "full",
+            lumicraft_core::RenderTarget::Fit { .. } => "fit",
+            lumicraft_core::RenderTarget::Region(_) => "region",
+        };
+        let detail =
+            format!("route={route} backend={backend} target={target} out={width}x{height}");
+        self.trace().emit("lens-exec", ctx, 0, &detail);
+    }
+
     /// 按确切方案解析镜头虚化深度附件；无生效段返回 `None`（旧链完全不变）。
     ///
     /// 生效段必须有可核对的深度对象；坏档、缺件或绑定不符明确失败，不退化成平面深度。

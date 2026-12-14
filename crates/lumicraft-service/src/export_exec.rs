@@ -492,6 +492,14 @@ impl EditorService {
         let bytes = lumicraft_core::estimate_bytes(frame.width(), frame.height())
             .map_err(|_| ServiceError::Budget("lens_frame_overflow"))? as u64;
         let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
+        // C33 T08：出片链的实际派工回执（后端身份/目标/输出尺寸），随门控诊断导出。
+        self.emit_lens_exec_receipt(
+            plan,
+            "export",
+            frame.width(),
+            frame.height(),
+            TraceContext::source(plan.snapshot.source.as_hex()),
+        );
         Ok((Some(frame), Some(lease)))
     }
 

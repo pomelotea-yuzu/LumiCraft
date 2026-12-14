@@ -62,7 +62,91 @@ typedef struct {
     uint32_t reserved;
 } lc_lens_params;
 
-/// 执行一次散景核心。
+/// 公共执行体：库已建好后，绑定缓冲并在设备上跑一次散景核。
+static int lc_lens_run(
+    id<MTLDevice> device,
+    id<MTLLibrary> library,
+    float *src,
+    const float *depth,
+    const uint32_t width,
+    const uint32_t height,
+    const float focus,
+    const float strength,
+    const float rmax,
+    const float rnear,
+    const uint32_t do_near,
+    const float *units,
+    uint32_t *status_out
+) {
+    id<MTLFunction> function = [library newFunctionWithName:@"lc_lens_blur_kernel"];
+    if (function == nil) {
+        if (status_out != NULL) { *status_out = LC_LENS_PIPELINE_FAIL; }
+        return LC_LENS_PIPELINE_FAIL;
+    }
+    NSError *pipe_error = nil;
+    id<MTLComputePipelineState> pipeline =
+        [device newComputePipelineStateWithFunction:function error:&pipe_error];
+    if (pipeline == nil) {
+        if (status_out != NULL) { *status_out = LC_LENS_PIPELINE_FAIL; }
+        return LC_LENS_PIPELINE_FAIL;
+    }
+
+    const NSUInteger pixels = (NSUInteger)width * (NSUInteger)height;
+    // 读写分离：src_in 是快照（对应 CPU 的 original），src_out 收结果；
+    // 各线程从快照采样、写独立输出，避免原地读写的并发覆盖。
+    id<MTLBuffer> src_in = [device newBufferWithBytes:src
+                                              length:pixels * 4 * sizeof(float)
+                                             options:MTLResourceStorageModeShared];
+    id<MTLBuffer> src_out = [device newBufferWithLength:pixels * 4 * sizeof(float)
+                                               options:MTLResourceStorageModeShared];
+    id<MTLBuffer> depth_buf = [device newBufferWithBytes:depth
+                                                 length:pixels * sizeof(float)
+                                                options:MTLResourceStorageModeShared];
+    lc_lens_params params;
+    params.width = width;
+    params.height = height;
+    params.focus = focus;
+    params.strength = strength;
+    params.rmax = rmax;
+    params.rnear = rnear;
+    params.do_near = do_near;
+    params.reserved = 0;
+    id<MTLBuffer> params_buf = [device newBufferWithBytes:&params
+                                                  length:sizeof(params)
+                                                 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> units_buf = [device newBufferWithBytes:units
+                                                 length:16 * 2 * sizeof(float)
+                                                options:MTLResourceStorageModeShared];
+
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:src_in offset:0 atIndex:0];
+    [encoder setBuffer:depth_buf offset:0 atIndex:1];
+    [encoder setBuffer:params_buf offset:0 atIndex:2];
+    [encoder setBuffer:units_buf offset:0 atIndex:3];
+    [encoder setBuffer:src_out offset:0 atIndex:4];
+
+    MTLSize tg = MTLSizeMake(8, 8, 1);
+    NSUInteger max_tg = [pipeline maxTotalThreadsPerThreadgroup];
+    if (max_tg < 64) { tg = MTLSizeMake(4, 4, 1); }
+    MTLSize grid = MTLSizeMake((NSUInteger)width, (NSUInteger)height, 1);
+    [encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+    [encoder endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+
+    if ([cmd status] == MTLCommandBufferStatusError) {
+        if (status_out != NULL) { *status_out = LC_LENS_DISPATCH_FAIL; }
+        return LC_LENS_DISPATCH_FAIL;
+    }
+    memcpy(src, [src_out contents], pixels * 4 * sizeof(float));
+    if (status_out != NULL) { *status_out = LC_LENS_OK; }
+    return LC_LENS_OK;
+}
+
+/// 执行一次散景核心（构建期无 metal 工具链时的源码形态）。
 ///
 /// src: in/out，w*h*4 个 float（线性 RGBA）；depth: w*h 个 float；units: 16 个 float2。
 /// source: shader 源码 C 字符串；status_out: 失败诊断码。
@@ -107,71 +191,50 @@ int lc_lens_metal_apply(
             if (status_out != NULL) { *status_out = LC_LENS_LIBRARY_FAIL; }
             return LC_LENS_LIBRARY_FAIL;
         }
-        id<MTLFunction> function = [library newFunctionWithName:@"lc_lens_blur_kernel"];
-        if (function == nil) {
-            if (status_out != NULL) { *status_out = LC_LENS_PIPELINE_FAIL; }
-            return LC_LENS_PIPELINE_FAIL;
+        return lc_lens_run(device, library, src, depth, width, height, focus, strength,
+                           rmax, rnear, do_near, units, status_out);
+    }
+}
+
+/// 执行一次散景核心（构建期预编译 `.metallib` 形态，D1 发布口径）。
+///
+/// 与源码形态共用同一执行体与失败语义；`library_bytes` 是随包带入的预编译库。
+int lc_lens_metal_apply_mlib(
+    float *src,
+    const float *depth,
+    const uint32_t width,
+    const uint32_t height,
+    const float focus,
+    const float strength,
+    const float rmax,
+    const float rnear,
+    const uint32_t do_near,
+    const float *units,
+    const uint8_t *library_bytes,
+    size_t library_len,
+    uint32_t *status_out
+) {
+    if (src == NULL || depth == NULL || units == NULL || library_bytes == NULL ||
+        library_len == 0 || width == 0 || height == 0) {
+        if (status_out != NULL) { *status_out = LC_LENS_BAD_ARG; }
+        return LC_LENS_BAD_ARG;
+    }
+
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device == nil) {
+            if (status_out != NULL) { *status_out = LC_LENS_NO_DEVICE; }
+            return LC_LENS_NO_DEVICE;
         }
-        NSError *pipe_error = nil;
-        id<MTLComputePipelineState> pipeline =
-            [device newComputePipelineStateWithFunction:function error:&pipe_error];
-        if (pipeline == nil) {
-            if (status_out != NULL) { *status_out = LC_LENS_PIPELINE_FAIL; }
-            return LC_LENS_PIPELINE_FAIL;
+        dispatch_data_t data = dispatch_data_create(library_bytes, library_len, NULL,
+                                                    DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        NSError *lib_error = nil;
+        id<MTLLibrary> library = [device newLibraryWithData:data error:&lib_error];
+        if (library == nil) {
+            if (status_out != NULL) { *status_out = LC_LENS_LIBRARY_FAIL; }
+            return LC_LENS_LIBRARY_FAIL;
         }
-
-        const NSUInteger pixels = (NSUInteger)width * (NSUInteger)height;
-        // 读写分离：src_in 是快照（对应 CPU 的 original），src_out 收结果；
-        // 各线程从快照采样、写独立输出，避免原地读写的并发覆盖。
-        id<MTLBuffer> src_in = [device newBufferWithBytes:src
-                                                  length:pixels * 4 * sizeof(float)
-                                                 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> src_out = [device newBufferWithLength:pixels * 4 * sizeof(float)
-                                                   options:MTLResourceStorageModeShared];
-        id<MTLBuffer> depth_buf = [device newBufferWithBytes:depth
-                                                     length:pixels * sizeof(float)
-                                                    options:MTLResourceStorageModeShared];
-        lc_lens_params params;
-        params.width = width;
-        params.height = height;
-        params.focus = focus;
-        params.strength = strength;
-        params.rmax = rmax;
-        params.rnear = rnear;
-        params.do_near = do_near;
-        params.reserved = 0;
-        id<MTLBuffer> params_buf = [device newBufferWithBytes:&params
-                                                      length:sizeof(params)
-                                                     options:MTLResourceStorageModeShared];
-        id<MTLBuffer> units_buf = [device newBufferWithBytes:units
-                                                     length:16 * 2 * sizeof(float)
-                                                    options:MTLResourceStorageModeShared];
-
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        id<MTLCommandBuffer> cmd = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoder];
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:src_in offset:0 atIndex:0];
-        [encoder setBuffer:depth_buf offset:0 atIndex:1];
-        [encoder setBuffer:params_buf offset:0 atIndex:2];
-        [encoder setBuffer:units_buf offset:0 atIndex:3];
-        [encoder setBuffer:src_out offset:0 atIndex:4];
-
-        MTLSize tg = MTLSizeMake(8, 8, 1);
-        NSUInteger max_tg = [pipeline maxTotalThreadsPerThreadgroup];
-        if (max_tg < 64) { tg = MTLSizeMake(4, 4, 1); }
-        MTLSize grid = MTLSizeMake((NSUInteger)width, (NSUInteger)height, 1);
-        [encoder dispatchThreads:grid threadsPerThreadgroup:tg];
-        [encoder endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
-
-        if ([cmd status] == MTLCommandBufferStatusError) {
-            if (status_out != NULL) { *status_out = LC_LENS_DISPATCH_FAIL; }
-            return LC_LENS_DISPATCH_FAIL;
-        }
-        memcpy(src, [src_out contents], pixels * 4 * sizeof(float));
-        if (status_out != NULL) { *status_out = LC_LENS_OK; }
-        return LC_LENS_OK;
+        return lc_lens_run(device, library, src, depth, width, height, focus, strength,
+                           rmax, rnear, do_near, units, status_out);
     }
 }

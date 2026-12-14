@@ -37,6 +37,7 @@ type LensStatus = c_uint;
 unsafe extern "C" {
     fn lc_lens_metal_available(name_out: *mut c_char, name_cap: c_uint) -> LensStatus;
     fn lc_lens_metal_max_threads(out: *mut c_uint) -> LensStatus;
+    #[cfg(not(lumicraft_has_metallib))]
     #[allow(clippy::too_many_arguments, reason = "与 C 适配层固定参数块一一对应")]
     fn lc_lens_metal_apply(
         src: *mut f32,
@@ -52,12 +53,38 @@ unsafe extern "C" {
         source: *const c_char,
         status_out: *mut LensStatus,
     ) -> LensStatus;
+    #[cfg(lumicraft_has_metallib)]
+    #[allow(clippy::too_many_arguments, reason = "与 C 适配层固定参数块一一对应")]
+    fn lc_lens_metal_apply_mlib(
+        src: *mut f32,
+        depth: *const f32,
+        width: c_uint,
+        height: c_uint,
+        focus: f32,
+        strength: f32,
+        rmax: f32,
+        rnear: f32,
+        do_near: c_uint,
+        units: *const f32,
+        library_bytes: *const u8,
+        library_len: usize,
+        status_out: *mut LensStatus,
+    ) -> LensStatus;
 }
 
 const LC_LENS_OK: LensStatus = 0;
 
-/// 内嵌 shader 源码（构建期编进二进制）。版本随本 crate 走，身份串含源码长度与版本。
+/// 随包 shader 的两种发布形态（D1）：有完整 Xcode 的 metal 工具链时构建期产出
+/// `.metallib` 并经 `newLibraryWithData` 装载；无工具链时内嵌源码、运行期建库。
+/// 身份串带形态与长度（`mlib<len>` / `src<len>`），执行/缓存键随之区分，不进成像身份。
+#[cfg(lumicraft_has_metallib)]
+const LENS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lc_lens_blur.metallib"));
+#[cfg(not(lumicraft_has_metallib))]
 const LENS_SHADER_SOURCE: &str = include_str!("../shaders/lc_lens_blur.metal");
+#[cfg(lumicraft_has_metallib)]
+const LENS_BUNDLE: (&str, usize) = ("mlib", LENS_METALLIB.len());
+#[cfg(not(lumicraft_has_metallib))]
+const LENS_BUNDLE: (&str, usize) = ("src", LENS_SHADER_SOURCE.len());
 const LENS_SHADER_VERSION: &str = "c33.metal.r1";
 
 const PI: f32 = core::f32::consts::PI;
@@ -140,9 +167,8 @@ impl MetalLensKernel {
                 .unwrap_or(name_buf.len());
             let device_name = String::from_utf8_lossy(&name_buf[..end]).into_owned();
             let identity = format!(
-                "lens-kernel:metal:{LENS_SHADER_VERSION}:src{}:{}",
-                LENS_SHADER_SOURCE.len(),
-                device_name
+                "lens-kernel:metal:{LENS_SHADER_VERSION}:{}{}:{}",
+                LENS_BUNDLE.0, LENS_BUNDLE.1, device_name
             );
             Ok(Self {
                 device_name,
@@ -233,24 +259,23 @@ impl LensBlurKernel for MetalLensKernel {
         let rnear = u * rmax as f32 * smoothstep(0.025, 0.70, (1.0f32 - focus).abs());
         let do_near: c_uint = u32::from(rnear >= 0.5);
         let units = lens_units_f32();
-        let source =
-            std::ffi::CString::new(LENS_SHADER_SOURCE).map_err(|_| LensExecError::Unavailable)?;
         let mut status: LensStatus = LC_LENS_OK;
 
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (depth, rmax, rnear, do_near, units, source, &mut status);
+            let _ = (depth, rmax, rnear, do_near, units, &mut status);
             Err(LensExecError::Unavailable)
         }
         #[cfg(target_os = "macos")]
         {
+            #[cfg(lumicraft_has_metallib)]
             #[allow(
                 clippy::too_many_arguments,
                 unsafe_code,
                 reason = "与 C 适配层固定参数块一一对应，缓冲形状已由上方 checked 校验"
             )]
             let rc = unsafe {
-                lc_lens_metal_apply(
+                lc_lens_metal_apply_mlib(
                     src.as_mut_ptr(),
                     depth.as_ptr(),
                     width,
@@ -261,9 +286,36 @@ impl LensBlurKernel for MetalLensKernel {
                     rnear,
                     do_near,
                     units.as_ptr(),
-                    source.as_ptr(),
+                    LENS_METALLIB.as_ptr(),
+                    LENS_METALLIB.len(),
                     std::ptr::addr_of_mut!(status),
                 )
+            };
+            #[cfg(not(lumicraft_has_metallib))]
+            let rc = {
+                let source = std::ffi::CString::new(LENS_SHADER_SOURCE)
+                    .map_err(|_| LensExecError::Unavailable)?;
+                #[allow(
+                    clippy::too_many_arguments,
+                    unsafe_code,
+                    reason = "与 C 适配层固定参数块一一对应，缓冲形状已由上方 checked 校验"
+                )]
+                unsafe {
+                    lc_lens_metal_apply(
+                        src.as_mut_ptr(),
+                        depth.as_ptr(),
+                        width,
+                        height,
+                        focus,
+                        u,
+                        rmax as f32,
+                        rnear,
+                        do_near,
+                        units.as_ptr(),
+                        source.as_ptr(),
+                        std::ptr::addr_of_mut!(status),
+                    )
+                }
             };
             if rc == LC_LENS_OK {
                 Ok(())
@@ -328,9 +380,20 @@ mod tests {
     }
 
     #[test]
-    fn shader_source_is_embedded() {
-        assert!(LENS_SHADER_SOURCE.contains("lc_lens_blur_kernel"));
-        assert!(LENS_SHADER_SOURCE.contains("float3"));
-        assert!(!LENS_SHADER_SOURCE.contains("half"));
+    fn shader_bundle_is_embedded() {
+        // 两种发布形态都随二进制带入：无 metal 工具链时内嵌源码，有工具链时内嵌预编译库。
+        #[cfg(not(lumicraft_has_metallib))]
+        {
+            assert!(LENS_SHADER_SOURCE.contains("lc_lens_blur_kernel"));
+            assert!(LENS_SHADER_SOURCE.contains("float3"));
+            assert!(!LENS_SHADER_SOURCE.contains("half"));
+            assert_eq!(LENS_BUNDLE.0, "src");
+        }
+        #[cfg(lumicraft_has_metallib)]
+        {
+            assert!(LENS_METALLIB.len() > 64, "metallib 应非空");
+            assert_eq!(LENS_BUNDLE.0, "mlib");
+            assert_eq!(LENS_BUNDLE.1, LENS_METALLIB.len());
+        }
     }
 }

@@ -705,6 +705,22 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
     } else {
         Vec::new()
     };
+    // C33 T08：散景实际派工回执（后端身份/目标/输出尺寸），同一门控、有界。
+    let c33_lens_exec: Vec<serde_json::Value> = if c23_trace_enabled() {
+        state
+            .service
+            .trace_events()
+            .into_iter()
+            .filter(|event| event.stage == "lens-exec")
+            .rev()
+            .take(32)
+            .map(|event| {
+                json!({ "detail": event.detail, "seq": event.seq, "taskId": event.task_id })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let task_ledger = state.service.ledger();
     let ledger_events = task_ledger.events();
     let ledger_seen = ledger_events
@@ -752,6 +768,7 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
         "c12Trace": c12_trace_enabled(),
         "c23RejectSites": c23_rejects,
         "c23Events": c23_events,
+        "c33LensExec": c33_lens_exec,
         "c32ContentionTrace": contention_trace,
         "lastError": state.last_error.lock().map_or(None, |e| e.clone()),
     });
