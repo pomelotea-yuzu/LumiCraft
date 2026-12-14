@@ -252,7 +252,7 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 **依赖**：先确认实际可用的设备和工程基准，用现有正式配置的 Release 采基线；最终收口使用 C25 真实输入、C30–C32 正式架构、C33 默认散景路径和各功能真实样片。**交付**：冻结测试条件，为 C33 锁定绑定实测配置的散景工程门槛，再收口真实复合负载。正式发布覆盖单独确认，不为开工预设最低机型或假定只有当前开发机；只补无法复用的发布证据。其他计算热点按实测安排连续加速段；只有证明呈现持续主导延迟才试局部原生画布。**不做**：在 C23 重复实现 C33、用跑分取消 C30–C32、盲目全量 GPU、整体换壳、降质或少交付有效帧换成绩。
 
-**OpenSpec（阶段 A 已交接；阶段 B 于 2026-12-14 两轮共采收口）**：[C23 提案](../../openspec/changes/2026-12-13-validate-real-workload-performance/proposal.md)。最终候选 `adaa8f72…`（evfix `5d0f138`）：C23-02 未通过（EV raw 两格慢模式轮超锁；混合 RSS v1.2 尾比 66.03%/47.11% 两轮分布照实登记），C23-03 的 24MP/手势/混合结构判据通过；判据→证据见 [C23 08](../../openspec/changes/2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)。不代签 C24。
+**OpenSpec（阶段 A 已交接；阶段 B 于 2026-12-14 两轮共采收口）**：[C23 提案](../../openspec/changes/2026-12-13-validate-real-workload-performance/proposal.md)。最终候选 `adaa8f72…`（evfix `5d0f138`）：C23-02 混合 RSS 按 v1.2 有效轮语义判过（47.11%；66.03% 失败轮保留），EV raw 两格维持未通过、冷机确认轮已预登记待跑；C23-03 的 24MP/手势/混合结构判据通过；B11 点调色/全质感组保持阻塞、发布覆盖维持未定（用户 2026-12-14 决策）。判据→证据见 [C23 08](../../openspec/changes/2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)。不代签 C24。
 
 ### C33 · 镜头虚化 Metal 加速
 
@@ -260,7 +260,7 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 **交付**：先上 Metal 全尺寸散景核，再让准确预览使用同核，走同一共享配方与既有任务入口。在支持的 Apple Silicon 正式配置候选中让默认路径就绪供验收，不等 C23 整机签收才启用；同包、同协议的成功路径证据可与 C23 共用，取消／GPU 失败仍归 C33。面向用户的正式包须在 C33 全项和 C23 整机通过后才可放行。CPU 留作准确参考与诊断，不作为正常重负载路径或放行替代。**不做**：重开 C21、重做深度模型／点焦／存档／UI，或把其他已完成效果、编解码和发布链一并迁到 GPU。
 
-**OpenSpec（实施已归档，终验由 C23 回填完成）**：[C33 交接](../../openspec/changes/archive/2026-12-13-accelerate-lens-blur-with-metal/HANDOFF.md)。最终候选上 C33-01／02 签过、C33-03 结构判据全过（资源项分布照实登记）；旧轮按原门槛保留失败。V2 最低支持档位验证属于正式发布覆盖，不是 C33 开测前置。
+**OpenSpec（实施已归档，终验由 C23 回填完成）**：[C33 交接](../../openspec/changes/archive/2026-12-13-accelerate-lens-blur-with-metal/HANDOFF.md)。最终候选上 C33-01／02 签过；C33-03 已签收（结构全过，RSS 按 v1.2 有效轮语义通过、66.03% 失败轮保留、波动带交 C24 复核）；旧轮按原门槛保留失败。V2 最低支持档位验证属于正式发布覆盖，不是 C33 开测前置。
 
 ### C24 · 首个正式 macOS 安装包放行
 

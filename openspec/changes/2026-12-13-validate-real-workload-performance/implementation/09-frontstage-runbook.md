@@ -21,11 +21,13 @@ ps -axo %cpu,comm -r | head -5; uptime
 
 ```sh
 cd /Users/yangzhicheng/Developer/project/LumiCraft
-export C23_APP="$PWD/artifacts/release-evidence/c23b-final-9938f22/LumiCraft.app/Contents/MacOS/lumicraft-desktop-proto"
-export C23_SHA=4622ab56f7bb4bbfa597c5adf4b0c6ff5de55751882a3e1f1e9c4c063cf693e2
+export C23_APP="$PWD/artifacts/release-evidence/c23b-evfix-adaa8f72/LumiCraft.app/Contents/MacOS/lumicraft-desktop-proto"
+export C23_SHA=adaa8f727b8aef697e511424a5389aaebb3f7b5ca1d14a10a4f5305e5ca0987c
 export PYTHONDONTWRITEBYTECODE=1
 printf '%s  %s\n' "$C23_SHA" "$C23_APP" | shasum -a 256 -c -
 ```
+
+现行冻结候选为阶段 B 复测后的 evfix 包（`c23b-evfix-adaa8f72`，`5d0f138` 源码）；原 `c23b-final-9938f22`（`4622ab56…`）为历史候选，其执行记录保留于 [08](08-phase-b.md) 与下方两条执行记录。
 
 校验失败不要开始，不覆盖 build-target 或历史证据目录。身份见留存包的 `identity.json`；后端以运行回执 `lens-kernel:metal:c33.metal.r1:...:Apple M5 Pro` 确认，不只看包配置。
 
@@ -43,6 +45,7 @@ python3 "$C23_SHORT/c23_ev_baseline.py" ordinary 60 v12
 ```
 - 冷开 RAW／普通图各 3 轮，目标 max ≤3650／3415 ms；EV 四格门槛按 v1.1 未变项，确认四格有效轮各 5/5、`budget.rejects` 与 `c23RejectSites` 为 0，且输出 `buildBinSha256` 等于 `$C23_SHA`。
 - 新输出用 `v12` 标识，与阶段 A 和旧远程会话数据分开；重复采样用新输出名，不覆盖失败轮。
+- 阶段 B 收口决策 1 的**冷机确认轮**：见 [11](11-ev-cold-confirm.md)；本机一条命令 `artifacts/c23-verification/frontstage/run-ev-cold-confirm.sh`（新输出名 `v12cold`，前置与判定规则已在 11 预登记）。
 
 ## 2. T09 · 24MP Metal 散景单项（对应 C23-03）
 

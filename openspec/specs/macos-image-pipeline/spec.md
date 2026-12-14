@@ -430,7 +430,7 @@ C03-V11 保留无文档裁剪及渐变的管线兼容基线；单张工作区裁
 
 ## C33 增量 · Metal 散景默认路径（实施已归档，终验由 C23 接续）
 
-> **验收状态（2026-12-14 19:35）**：C33 实施已归档；旧两轮 RSS 尾峰比 62.9%／63.3% 按 v1.1（≤50%）仍为失败、不重打分。最终同包验收已由 C23 阶段 B 按 [v1.2](../../changes/2026-12-13-validate-real-workload-performance/implementation/10-threshold-v1.2.md) 共采回填：逐帧回执开销在 C23 内修复（`5d0f138`），最终候选 `adaa8f72…` 上 C33-01／02 签过（A/B/JPEG/24MP/手势证据见 [C23 08](../../changes/2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)），C33-03 结构判据每轮全过、RSS 尾比 47.11%（过）／66.03%（败）两轮照实登记（65% 线位于平台解码器尾值波动带内）。不代签 C23-02 的 EV 失败项与 C24 放行。
+> **验收状态（2026-12-14 19:35；收口决策回填 2026-12-14）**：C33 实施已归档；旧两轮 RSS 尾峰比 62.9%／63.3% 按 v1.1（≤50%）仍为失败、不重打分。最终同包验收已由 C23 阶段 B 按 [v1.2](../../changes/2026-12-13-validate-real-workload-performance/implementation/10-threshold-v1.2.md) 共采回填：逐帧回执开销在 C23 内修复（`5d0f138`），最终候选 `adaa8f72…` 上 C33-01／02 签过（A/B/JPEG/24MP/手势证据见 [C23 08](../../changes/2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)）；C33-03 已按 v1.2 有效轮语义签收：结构判据每轮全过、RSS 尾比 47.11%（过）／66.03%（败）两轮照实登记（65% 线位于平台解码器尾值波动带内），失败轮保留、波动带交 C24 复核。不代签 C23-02 的 EV 未通过项与 C24 放行。
 
 ### Requirement: Metal 散景沿用同一配方和准确照片网格语义
 
