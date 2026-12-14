@@ -17,15 +17,22 @@
 - 定向：`fix08_composition_relink.rs` 9/9、`layers_controller.test.js` 13/13；既有 C19/C29 合成测试保持通过。
 - 真 GUI：`artifacts/fix08-verification/gui/run/result.json` **17/17**，同一 Release + 真实人像 `1CR59352.jpg`：图层入口、模板试用/应用（档库确认文档含合成段）、诊断、冷开恢复、两步导出、独立 PNG 读回。`export_witness`：成片 2075×3112 原尺寸，四角为模板纯色背景 `[0.12,0.14,0.18]→sRGB(97,105,118)`，中心为照片主体，证明换背景＋照片层真实合成，非截图或参考帧。
 
+## 第二轮补验（2026-12-14 晚）
+
+- **R02 失联 GUI 负例腿 18/18**：`artifacts/fix08-verification/gui/fix08_relink_gui.py`。同一 Release + 真实人像 + 本机素材：导入受管→健康出片成功→移走受管对象失联→诊断报 `composition.asset_missing` 且出片明确失败无新成片→错件重连被拒（内容身份不同、档不变）→正确素材重连→冷开恢复→最终出片成功。素材路径用 `LUMICRAFT_FIX08_ASSET{,_INTENT}` boot hint 预置（与 C29/C23 同类，只注入路径、仍走正式 import/relink 命令）。补 `initialStack()`：无栈时第一次「添加图片层」用一层原照片初始化（D1）；按钮在无栈时不再禁用。
+- **R03 A/B 并排 2/2**：`crates/lumicraft-service/tests/fix08_compare_ab.rs`。两方案各用红/绿背景合成栈，并排取帧像素可辨、进出不改 A 存档头、不切方案。
+- **R01 域内见证 2/2**：`crates/lumicraft-core/tests/fix08_background_isolation.rs`。纯背景见证不随原片调色改变；重叠层重排像素可辨且撤销逐通道还原。
+- 真 GUI 冒烟 17/17、定向 9/9+13/13、门禁全绿保持；bin sha 见 `build-identity.json`。
+
 ## 边界与未关闭项（如实保留）
 
-1. **R01 细粒度见证**：主体内部／纯背景／发丝软边／相邻空隙四类见证裁片、重叠层重排撤销重做的可见效果，未在 GUI 逐帧留存；C19 core/service 像素测试与本次装配证据覆盖其语义，本轮未重跑完整手势矩阵。
-2. **R02 GUI 负例腿**：失联时正式预览／出片失败→错件→正确重连后再冷开，未在同一 GUI 串逐帧取证；由 `fix08_composition_relink.rs` 定向（过期／错件／条件写／同摘要异形状）与 C29 失联入口 GUI 证据覆盖。
-3. **R03 A/B 与修边往返**：`layer_transform.js::acceptsEdgeStroke` 纯函数与单测在，但生产预览帧尚未携带 `kind`/`activation`/`revision`/`hasLayerTransform` 元数据，并排各自合成与「照片层变换后返回修边的工具帧接笔」完整 GUI 往返为 `untested`。
+1. **R03 修边工具帧接笔（需授权扩范围）**：判据要求「照片层变换后返回修边，旧合成帧不接笔，当前未叠层变换的同修订工具帧才落笔并落在正确 S 坐标」。`layer_transform.js::acceptsEdgeStroke` 纯函数与单测在，但**生产代码不存在「修边工具帧」观察配方**：`Observation` 只有 After/Before/CropTool（后两者 baseline 掉 composition 或 crop 都不满足"保留编辑但不叠层变换"），`FrameMeta` v2 无 `kind`/`activation`/`revision`/`hasLayerTransform` 字段。落地须新增 Observation 变体 + bump `FRAME_VERSION` + 前端帧版本校验与落笔守卫——属改共享引擎，命中提案 D1「若必须改共享引擎，先记录卡点和追加成本，不边修边扩」，**本轮不擅自扩**。A/B 并排部分已完成（见上）。
+2. **R01 发丝软边/空隙四类见证真 GUI 逐帧**：主体确认 + 羽化修边 + 四类见证裁片需真实 AX 手势，C19 原判据即记为 `blocked/untested` 并声明「不把受控夹具或截图写成主链通过」（见 `artifacts/c19-verification/probe/T01-conclusion.md` 替代路径）。本轮按同一口径保留：域内见证（背景隔离/重排撤销）已补，软边逐帧不冒充。
+3. **生产真原片全尺寸导出零差**：GUI 用真实人像完成出片见证（背景/主体可辨、原尺寸），未逐像素比对「实际绘制准确帧 vs 独立解码 PNG 同修订 O 裁片 maxdiff=0」；该硬判据由 C19/C31 既有像素测试覆盖，本轮未重跑完整 C19 故障/性能矩阵。
 4. **外部图片导入 GUI 腿**：原生 `plugin:dialog|open` 真机选择未跑；D2 导入/幂等/身份核对由定向测试覆盖。显隐／透明度／设背景按钮已接线，未逐一做可见效果裁片取证。
 5. 不代签 C24 本机自用总验收；不重跑 C23 性能矩阵与完整备份矩阵。
 
 ## 增量规范与后续
 
 - 增量 spec 在 `specs/photo-compositing/spec.md`（本 change 内），待归档时并入 `openspec/specs/photo-compositing/spec.md`。
-- 接手点：R03 工具帧接笔需给预览帧回执补 `kind`/身份元数据并在生产.js 的修边落点调用 `acceptsEdgeStroke`；R01/R02 细粒度 GUI 见证可按 C19/C29 脚本扩展本 change 的 GUI 脚本。
+- 接手点（需先获扩范围授权）：R03 工具帧接笔要新增 `Observation::EdgeTool`（保留编辑但跳过 composition 段）、给 `FrameMeta` 补 `kind`/`activation`/`revision`/`hasLayerTransform`、bump `FRAME_VERSION` 并同步前端帧版本校验，再在生产.js 修边落笔入口按 `acceptsEdgeStroke` 守卫；这是共享引擎改动，成本约半工作日 + 全量门禁/真机复验。R01 软边四类见证需真实主体确认 + AX 修边手势，沿用 C19 替代路径按 blocked 保留。

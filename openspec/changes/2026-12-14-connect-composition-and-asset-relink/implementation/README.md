@@ -17,21 +17,25 @@
 | 判据 | 结果 | 证据 |
 | --- | --- | --- |
 | FIX08-01 换背景／模板／冷开续修 | pass（GUI 主链 + 服务级） | `artifacts/fix08-verification/gui/run/result.json`：图层 tab、模板试用启用、应用后档库含合成段、冷开后入口与栈仍在；导出成片见证背景为模板纯色、中心为照片主体 |
-| FIX08-02 失联拒绝错件并正确恢复 | 服务级 pass；GUI 负例腿见边界 | `fix08_composition_relink.rs` 9/9：R11 过期拒绝／错件不改档／条件写一致发布；R12 同摘要异形状与解释算子核对；D2 导入幂等 |
-| FIX08-03 意图隔离与同修订成片 | 服务级 + 导出见证 pass | 同上 stale intent；GUI 导出 PNG 原尺寸独立解码 + 背景/主体见证（非截图/参考帧） |
+| FIX08-02 失联拒绝错件并正确恢复 | pass（GUI 18/18 + 服务级 9/9） | `fix08-relink-run/result.json`：受管导入→健康出片→失联诊断 `asset_missing`＋出片失败无成片→错件重连拒绝→正确重连冷开恢复→最终出片；`fix08_composition_relink.rs` 9/9 |
+| FIX08-03 意图隔离与同修订成片 | 服务级 + 导出见证 pass | `fix08_composition_relink.rs` stale intent/条件写；GUI 导出 PNG 原尺寸独立解码 + 背景/主体见证（非截图/参考帧） |
+| R01 背景隔离与重排撤销 | pass（域内 2/2） | `fix08_background_isolation.rs`：背景见证不随调色变、重排可见且撤销逐通道还原 |
+| R03 A/B 并排 | pass（服务级 2/2） | `fix08_compare_ab.rs`：红/绿背景两侧并可辨、进出不改存档头、不切方案 |
 
 ## 定向测试
 
 - `crates/lumicraft-service/tests/fix08_composition_relink.rs`：9/9。
+- `crates/lumicraft-service/tests/fix08_compare_ab.rs`：2/2（R03 A/B 并排）。
+- `crates/lumicraft-core/tests/fix08_background_isolation.rs`：2/2（R01 背景隔离/重排撤销）。
 - `apps/desktop/src/layers_controller.test.js`：13/13（wire 往返、意图随重绑、导入请求）。
 - 既有 `c19_compositing`（core 8/8、service 3/3）、`c29_composition_asset`（3/3）保持通过。
 
 ## 真 GUI 主链
 
-- 脚本：`artifacts/fix08-verification/gui/fix08_gui_smoke.py`。
-- 构建身份：`artifacts/fix08-verification/build-identity.json`（bin sha `9bb36615f8ea…`）；二进制另存 `artifacts/fix08-verification/bin/`。
-- 结果：`gui/run/result.json` 17/17，含 `export_witness`（原尺寸、背景模板纯色、中心照片主体）。
-- 驱动：隔离 `HOME`，`LUMICRAFT_AUTOWORKSPACE` 打开真实人像 `datasets/person-samples/1CR59352.jpg`，AX 驱动右栏模式／模板／诊断／两步导出，`LUMICRAFT_C23_EXPORT_DIR` 预置导出目录。
+- 冒烟：`artifacts/fix08-verification/gui/fix08_gui_smoke.py` → `gui/run/result.json` 17/17（图层入口/模板/诊断/冷开/两步导出/独立读回，含 `export_witness`）。
+- 失联负例：`artifacts/fix08-verification/gui/fix08_relink_gui.py` → `gui/relink-run/result.json` 18/18（受管导入/健康出片/失联失败/错件拒绝/正确重连冷开恢复/最终出片）。
+- 构建身份：`artifacts/fix08-verification/build-identity.json`；二进制另存 `artifacts/fix08-verification/bin/`。
+- 驱动：隔离 `HOME`，`LUMICRAFT_AUTOWORKSPACE` 打开真实人像，AX 驱动右栏／模板／诊断／两步导出；`LUMICRAFT_C23_EXPORT_DIR` 预置导出目录、`LUMICRAFT_FIX08_ASSET{,_INTENT}` 预置素材路径（与 C29/C23 同类，只注入路径、仍走正式命令）。
 
 ## 门禁
 
@@ -39,9 +43,8 @@
 
 ## 边界（如实保留，不冒充通过）
 
-- GUI 主链**未**逐帧留存 R01 要求的四类见证裁片（主体内部／纯背景／发丝软边／空隙）与重叠层重排撤销重做的可见效果；这些细粒度像素断言由 C19 既有 core/service 测试与本次合成装配证据覆盖，本轮未重跑完整 C19 手势矩阵。
-- R02 的 GUI 负例腿（失联时正式预览／出片失败→错件→正确重连后再次冷开）未在同一 GUI 串逐帧取证；对应语义由 `fix08_composition_relink.rs` 定向与 C29 失联入口 GUI 证据覆盖。
-- R03 的 A/B 并排各自合成、照片层变换后返回修边的工具帧接笔：`layer_transform.js::acceptsEdgeStroke` 纯函数与单测在，但生产预览帧尚未携带 `kind`/`activation`/`revision`/`hasLayerTransform` 元数据，完整 GUI 往返未接线，记为 `untested`。
-- 显隐／透明度／设背景按钮已接线并可点，但未逐一做 GUI 可见效果裁片取证。
-- 素材导入的原生 `plugin:dialog|open` 在自动化下用预置路径更稳；GUI 已验证模板路径（内建角标），外部图片导入的 GUI 腿由 D2 定向测试覆盖，未做原生选择面板真机腿。
+- **R03 修边工具帧接笔（需授权扩范围，未做）**：判据要求"照片层变换后返回修边，旧合成帧不接笔，未叠层变换的同修订工具帧才落笔到正确 S 坐标"。`acceptsEdgeStroke` 纯函数+单测在，但生产无"修边工具帧"观察配方：`Observation` 仅 After/Before/CropTool，`FrameMeta` v2 无 `kind`/`activation`/`revision`/`hasLayerTransform`。落地需新增 Observation 变体 + bump `FRAME_VERSION` + 前端帧校验与落笔守卫，属改共享引擎，命中提案 D1 停点，本轮不擅自扩。A/B 并排已由 `fix08_compare_ab.rs` 2/2 完成。
+- **R01 发丝软边/空隙四类见证真 GUI 逐帧（blocked）**：需主体确认+羽化修边 AX 手势；C19 原判据即记 blocked 并声明"不把受控夹具或截图写成主链通过"。本轮补域内见证（背景隔离/重排撤销 2/2），软边逐帧不冒充。
+- **原片全尺寸逐像素零差**：GUI 出片见证为背景/主体可辨+原尺寸，未逐像素比对"准确帧 vs 独立 PNG 同修订 O 裁片 maxdiff=0"；该硬判据由 C19/C31 既有像素测试覆盖。
+- 显隐／透明度／设背景按钮已接线可点，未逐一做 GUI 可见效果裁片取证；素材导入原生面板自动化下用预置路径，未做原生选择面板真机腿。
 - 不代跑 C24 本机自用总验收；不重跑 C23 性能矩阵。

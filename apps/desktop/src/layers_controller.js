@@ -140,6 +140,25 @@ function nextLayerId(layers) {
   return layers.reduce((max, layer) => Math.max(max, layer.id ?? 0), 0) + 1;
 }
 
+/** D1：无合成栈时，第一次实际编辑用一层原照片（居中、100%、不裁切）初始化。 */
+export function initialStack() {
+  return {
+    version: 1,
+    enabled: true,
+    template: "",
+    layers: [
+      {
+        id: 1,
+        content: { kind: "photo", subject_cutout: false },
+        visible: true,
+        opacity: 100,
+        transform: { center_x_permille: 500, center_y_permille: 500, scale_percent: 100 },
+        background: false,
+      },
+    ],
+  };
+}
+
 /** 打开图层右栏的控制器；所有变更经 applyStack 一次性提交为可撤销步。 */
 export function createLayersController({ invoke, currentStack, applyStack, status, captureIntent }) {
   const state = {
@@ -182,7 +201,7 @@ export function createLayersController({ invoke, currentStack, applyStack, statu
 
   /** 换背景：把某层标为背景（至多一层），纯色铺满 O。 */
   function setBackground(id) {
-    const stack = currentStack();
+    const stack = currentStack() ?? initialStack();
     if (!stack) return null;
     const next = {
       ...stack,
@@ -191,9 +210,9 @@ export function createLayersController({ invoke, currentStack, applyStack, statu
     return commitStack(next, "背景已更新；可继续换色或换图。");
   }
 
-  /** 添加一层图片素材（引用由选片步骤给出，本体在档库）。 */
+  /** 添加一层图片素材（引用由选片步骤给出，本体在档库）。无栈时先用原照片层初始化。 */
   function addImage(reference) {
-    const stack = currentStack();
+    const stack = currentStack() ?? initialStack();
     if (!stack) return null;
     const id = nextLayerId(stack.layers);
     const next = {

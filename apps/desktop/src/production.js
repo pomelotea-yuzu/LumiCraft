@@ -901,7 +901,8 @@ function renderLayers() {
   const stack = state.doc?.composition ? stackFromWire(state.doc.composition) : null;
   const layers = stack?.layers ?? [];
   layersEl.enabled.checked = Boolean(stack?.enabled);
-  layersEl.addImage.disabled = layers.length === 0;
+  // 无栈时「添加图片层」仍可用：D1 第一次实际编辑用原照片层初始化。
+  layersEl.addImage.disabled = false;
   layersEl.list.replaceChildren();
   for (const layer of layers) {
     const row = document.createElement("div");
@@ -4770,10 +4771,20 @@ if (layersEl.templateCancel) {
   });
 }
 async function layersPickFile(intent) {
-  const chosen = await invoke("plugin:dialog|open", {
-    options: { multiple: false, filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg"] }] },
-  });
-  const path = Array.isArray(chosen) ? chosen[0] : chosen;
+  // FIX08/D2：真 GUI 取证用启动提示预置素材路径，绕过自动不可达的原生文件面板；
+  // 只注入路径，验真／受管发布／重连条件写仍走同一 importAsset／relink 正式链。
+  const hint = await invoke("prod_boot_hint").catch(() => ({}));
+  const preset = hint?.fix08Asset;
+  const presetIntent = hint?.fix08AssetIntent;
+  let path;
+  if (preset && (!presetIntent || presetIntent === intent.kind)) {
+    path = preset;
+  } else {
+    const chosen = await invoke("plugin:dialog|open", {
+      options: { multiple: false, filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg"] }] },
+    });
+    path = Array.isArray(chosen) ? chosen[0] : chosen;
+  }
   if (!path) return;
   const name = String(path).split(/[\\/]/).pop() || "素材";
   layersStatus("正在导入本机素材…");
