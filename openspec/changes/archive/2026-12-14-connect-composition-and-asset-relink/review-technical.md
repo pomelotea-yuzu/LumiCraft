@@ -4,19 +4,19 @@
 
 ### FIX08-R11｜高｜重连必须先条件落库，再一致地发布确认头
 
-**依据：** [D1/D2](design.md#d1--接已有右栏与确认事务) 写了核身份及「C29 条件持久化」，但[现有重连](../../../crates/lumicraft-service/src/compositing.rs#L363) 先取确认栈、锁外验素材，然后重新取当时的 binding／方案／修订并拼入旧栈，之后又单独加锁，仅以数字修订 `publish_relocation`，最后才入普通保存队列。验素材时切到 B，或 A→B→A、同会话推进修订，都不能靠末段的数字检查排除；它还先返回成功、未更新 `committed` 镜像，正常[当前图出票](../../../crates/lumicraft-service/src/variant_flow.rs#L324) 会拒绝镜像与确认头不一致。代码不是 [C29 设计的条件写](../archive/2026-12-13-deliver-local-backup-and-restore/design.md#L56)。
+**依据：** [D1/D2](design.md#d1--接已有右栏与确认事务) 写了核身份及「C29 条件持久化」，但[现有重连](../../../../crates/lumicraft-service/src/compositing.rs#L363) 先取确认栈、锁外验素材，然后重新取当时的 binding／方案／修订并拼入旧栈，之后又单独加锁，仅以数字修订 `publish_relocation`，最后才入普通保存队列。验素材时切到 B，或 A→B→A、同会话推进修订，都不能靠末段的数字检查排除；它还先返回成功、未更新 `committed` 镜像，正常[当前图出票](../../../../crates/lumicraft-service/src/variant_flow.rs#L324) 会拒绝镜像与确认头不一致。代码不是 [C29 设计的条件写](../2026-12-13-deliver-local-backup-and-restore/design.md#L56)。
 
 **最小修订：** D1/D2/T02–T03 固定异步前的源绑定、激活代次、方案、预期修订／不可复用头标识及目标层原引用；最终检查须与使用受检对象处于同一服务仲裁段，不能以实时身份补齐。模板／整栈普通编辑的补丁与确认也不能分成两次无绑定调用。重连走维护写入许可和确切方案头条件写，落库成功后才共同发布账本、确认快照、修订与存档凭据；过期或写失败不动旧头，已冻结票不换附件。
 
 ### FIX08-R12｜高｜同内容须比较完整成像身份，不能只比较样点摘要
 
-**依据：** [规范摘要布局](../../../crates/lumicraft-service/src/compositing.rs#L300) 写的是样点数和 f32 位，不含宽高；[现有重连](../../../crates/lumicraft-service/src/compositing.rs#L374) 只把 `content_id` 交给 provider，调用后只改 `locator`。例如同序四个像素的 1×4 和 2×2 可以同摘要，但[引用键](../../../crates/lumicraft-core/src/composition.rs#L171) 含尺寸、解释／算子版本，装配实际用 provider 返回的尺寸；放行可在旧键下改变采样，且留下错的字节追溯。
+**依据：** [规范摘要布局](../../../../crates/lumicraft-service/src/compositing.rs#L300) 写的是样点数和 f32 位，不含宽高；[现有重连](../../../../crates/lumicraft-service/src/compositing.rs#L374) 只把 `content_id` 交给 provider，调用后只改 `locator`。例如同序四个像素的 1×4 和 2×2 可以同摘要，但[引用键](../../../../crates/lumicraft-core/src/composition.rs#L171) 含尺寸、解释／算子版本，装配实际用 provider 返回的尺寸；放行可在旧键下改变采样，且留下错的字节追溯。
 
 **最小修订：** D2/FIX08-02 钉死重连对实解码的 `content_id`、宽高、解释／算子版本及来源类型核同；同摘要异形状照样拒绝。普通装配也须核解码形状／适用解释与引用一致。正确重连只写新 `locator` 与同一份已验字节的 `byte_sha256`；不同成像身份由服务生成新引用，走可撤销的显式替换。不改既有摘要布局或重解释旧引用。
 
 ### FIX08-R13｜高｜预算与暂存约束必须覆盖后续正式读取及发布交界
 
-**依据：** [D2](design.md#d2--新素材接入不放开-provider-的路径边界) 要求导入预检，但[正式 provider](../../../crates/lumicraft-service/src/composition_asset.rs#L90) 当前只按初始长度租用，随后 `read_to_end`，解码后才验尺寸；[装配](../../../crates/lumicraft-service/src/compositing.rs#L178) 在解码、物化摘要之后才补样点租约，诊断／重连也会调用 provider。只加固新入口，仍会留下文件增长超读、分配先于准入以及读回预算不一致的路径。若验完又按外部路径重新复制，受管对象也不一定是验过的那份字节。
+**依据：** [D2](design.md#d2--新素材接入不放开-provider-的路径边界) 要求导入预检，但[正式 provider](../../../../crates/lumicraft-service/src/composition_asset.rs#L90) 当前只按初始长度租用，随后 `read_to_end`，解码后才验尺寸；[装配](../../../../crates/lumicraft-service/src/compositing.rs#L178) 在解码、物化摘要之后才补样点租约，诊断／重连也会调用 provider。只加固新入口，仍会留下文件增长超读、分配先于准入以及读回预算不一致的路径。若验完又按外部路径重新复制，受管对象也不一定是验过的那份字节。
 
 **最小修订：** D2/T03 明确候选一次有界读取到独占、自有暂存，验、算摘要、无覆盖发布均使用这份字节；引用只指向已发布对象，失败只清理能证明未被引用的本次对象（结果不明则保留）。导入、重连、诊断及冷开／正式装配共用有界读取和解码前的峰值计费，覆盖实际重叠的压缩字节、解码／转换、样点与摘要工作区；样点租约随最后持有者释放，不能先分配再补租。
 

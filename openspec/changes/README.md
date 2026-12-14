@@ -4,10 +4,11 @@
 
 ## 活动提案
 
-- [C24 · V2 本机自用收尾](2026-12-14-qualify-macos-v2-release/proposal.md)（范围已修订，未执行本机验收）：只验本人 Mac 的同一 Release App。C19／C29 的正式合成与本机素材重连由 [FIX08](2026-12-14-connect-composition-and-asset-relink/proposal.md) 承接；旧性能失败、证据缺口及不适用的发布条件见[分流](2026-12-14-qualify-macos-v2-release/design.md#d4--已知阻塞先分流不改历史结论)。
-- [FIX08 · 接通图层合成与本机素材重连](2026-12-14-connect-composition-and-asset-relink/proposal.md)（已实施，主链 17/17，见[交接](2026-12-14-connect-composition-and-asset-relink/HANDOFF.md)）：接通 C19／C29 的正式右栏、素材选取与失联重连，完成同一本地构建的可编辑合成、冷开与独立出片读回；R11/R12/R13 修复与两处主链 bug 已修。仅解除 C24 的实际合成缺项；A/B 与修边往返 GUI 腿为边界，不代跑 C24。
+- [C24 · V2 本机自用收尾](2026-12-14-qualify-macos-v2-release/proposal.md)（范围已修订，未执行本机验收）：只验本人 Mac 的同一 Release App。C19／C29 的正式合成与本机素材重连已由 [FIX08](archive/2026-12-14-connect-composition-and-asset-relink/HANDOFF.md) 承接并归档；旧性能失败、证据缺口及不适用的发布条件见[分流](2026-12-14-qualify-macos-v2-release/design.md#d4--已知阻塞先分流不改历史结论)。
 
 ## 已归档与替代记录
+
+- [FIX08 · 接通图层合成与本机素材重连](archive/2026-12-14-connect-composition-and-asset-relink/HANDOFF.md)（已归档，2026-12-14）：C19/C29 的正式图层右栏、本机素材导入/失联重连接进生产链；R11 条件写+R12 完整身份+R13 有界计费落地，修模板应用不落档、内置角标身份冲突、首次编辑层表不刷新、cutout wire 往返丢失四处真 bug；FRAME_VERSION bump v3 接修边工具帧守卫（用户授权扩范围）。四判据证据：冒烟 17/17、失联 18/18、R03 9/9、R01 链路 10/10、门禁 222 node 全绿。**R01 四类见证裁片逐帧 + 准确帧/独立 PNG 零差按 C19 替代路径 blocked**（帧探针只抓到相同旧帧），不冒充；不代签 C24。判据→证据见 [implementation](archive/2026-12-14-connect-composition-and-asset-relink/implementation/README.md)。
 
 - [C23 · 真实负载性能基线与剩余瓶颈](archive/2026-12-13-validate-real-workload-performance/HANDOFF.md)（已归档，2026-12-14，用户决定接受现状）：C23-01 维持不签；**C23-02 EV raw-100 未通过**（冷机确认轮 229/269/234/219/215，单轮尖峰超 246；raw Fit/普通两格/冷开通过），混合 RSS 按 v1.2 有效轮语义判过（47.11%；66.03% 失败轮与历史轮 54.62% 全登记）；**C23-03 通过**（24MP Metal/Fit·100%/混合结构）。B11 点调色/全质感组阻塞、发布覆盖未定（已决）；C33-03 签收（附波动带边界）。**归档不等于判据通过，不是发布证据，不代签 C24。** 判据→证据见 [08](archive/2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)、[11](archive/2026-12-13-validate-real-workload-performance/implementation/11-ev-cold-confirm.md)。
 
