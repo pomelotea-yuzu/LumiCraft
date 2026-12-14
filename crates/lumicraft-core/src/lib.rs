@@ -21,6 +21,8 @@ pub mod film;
 pub mod geometry;
 pub mod grid;
 pub mod lens_blur;
+pub mod lens_exec;
+pub mod lens_metrics;
 pub mod local;
 pub mod lut;
 pub mod makeup;
@@ -76,9 +78,10 @@ pub use document::{
     WARP_DOCUMENT_SCHEMA_VERSION, local_exposure_spec, migrate_gradient,
 };
 pub use exec::{
-    Composition, ExecError, execute, execute_composed, execute_full_band,
-    execute_full_band_with_stages, execute_plan, execute_plan_with_stages, execute_warp_fit,
-    target_extent, target_temp_bytes, warp_fit_work, warp_source_stage_bytes, warp_source_window,
+    Composition, ExecError, LensSharedFrame, band_from_lens_frame, execute, execute_composed,
+    execute_full_band, execute_full_band_with_stages, execute_plan, execute_plan_with_stages,
+    execute_warp_fit, produce_lens_shared_frame, target_extent, target_temp_bytes, warp_fit_work,
+    warp_source_stage_bytes, warp_source_window,
 };
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
 pub use external::{
@@ -105,6 +108,20 @@ pub use lens_blur::{
     LENS_SEGMENT_VERSION, LENS_STRENGTH_MAX, LensBlurRef, LensBlurSlot, LensError, LensOps,
     apply_lens_blur, blur_radius, decode_depth, encode_depth, max_blur_radius, sample_depth_grid,
     smoothstep,
+};
+pub use lens_exec::{
+    CpuLensKernel, LensBlurKernel, LensExecError, apply as apply_lens_blur_dispatched,
+    install as install_lens_kernel, installed_identity as lens_kernel_identity,
+    is_backend_required as is_lens_backend_required, require_backend as require_lens_backend,
+    uninstall as uninstall_lens_kernel, with_kernel as with_lens_kernel,
+};
+pub use lens_metrics::{
+    LensMetrics, add_uploaded_bytes as lens_metrics_add_uploaded,
+    band_from_frame as lens_metrics_band, core_evaluations as lens_metrics_core,
+    disable as lens_metrics_disable, enable as lens_metrics_enable,
+    full_recompute as lens_metrics_recompute, prefix_builds as lens_metrics_prefix,
+    produce_calls as lens_metrics_produce, reset as lens_metrics_reset,
+    snapshot as lens_metrics_snapshot,
 };
 pub use local::{
     AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS,

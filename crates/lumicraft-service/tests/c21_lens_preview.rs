@@ -133,3 +133,39 @@ fn cold_reopen_with_confirmed_lens_previews() {
         Err(error) => panic!("preview failed: {error:?}"),
     }
 }
+
+/// C33 T07 · 生效散景的准确 Fit 预览必须经统一散景生产者（核心求值见证 >=1），
+/// 不得被形变 Fit／块快路绕过。见证只在测试线程显式开启，不影响产品路径。
+#[test]
+fn c33_confirmed_lens_fit_preview_uses_shared_producer() {
+    let root = dir("c33-fit");
+    let s = service(&root, true);
+    let _req = s.request_depth().unwrap();
+    s.confirm_depth(0.5, 0.5, 50, false).unwrap();
+    let published = s.publish_viewport(1, viewport()).unwrap();
+    let decision = s
+        .request_preview_published(
+            1,
+            published,
+            RenderTarget::Fit {
+                width: 64,
+                height: 48,
+            },
+            Observation::After,
+        )
+        .unwrap();
+    let task = match decision {
+        PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
+    };
+    lumicraft_core::lens_metrics_enable();
+    lumicraft_core::lens_metrics_reset();
+    s.execute_preview(&task)
+        .expect("fit preview with lens must succeed");
+    let m = lumicraft_core::lens_metrics_snapshot();
+    lumicraft_core::lens_metrics_disable();
+    assert!(
+        m.core_evaluations >= 1,
+        "lens+Fit 必须走统一散景生产者，核心求值见证={m:?}"
+    );
+    assert_eq!(m.full_recompute, 0, "准确预览不得走逐带完整重算回退");
+}

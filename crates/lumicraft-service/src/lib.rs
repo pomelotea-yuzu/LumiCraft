@@ -57,6 +57,7 @@ pub mod frame_ledger;
 pub mod gesture;
 pub mod ledger;
 pub mod lens;
+pub mod lens_metal;
 pub mod lut;
 mod lut_trial;
 pub mod makeup;
@@ -89,9 +90,10 @@ use std::time::Duration;
 use lumicraft_core::neighborhood::{SourceStages, source_stage_scratch_bytes};
 use lumicraft_core::{BoundInput, ExternalRef, WorkKey};
 pub use lumicraft_core::{
-    Domain, EditDocument, Extent, FrameGeometry, ImagingSnapshot, ParamKey, ParamSet, ParamValue,
-    RenderPlan, RenderTarget, SourceKind, execute, execute_full_band,
-    execute_full_band_with_stages, execute_plan, execute_plan_with_stages,
+    Domain, EditDocument, Extent, FrameGeometry, ImagingSnapshot, LensSharedFrame, ParamKey,
+    ParamSet, ParamValue, RenderPlan, RenderTarget, SourceKind, band_from_lens_frame, execute,
+    execute_full_band, execute_full_band_with_stages, execute_plan, execute_plan_with_stages,
+    produce_lens_shared_frame,
 };
 use lumicraft_io::{
     Limits, OutcomeJournal, PublishIntent, PublishJournal, PublishSettlement, RawAxes,
@@ -1798,6 +1800,24 @@ impl EditorService {
             } else {
                 None
             };
+            return Ok(RenderedWork {
+                image: execute_plan_with_stages(
+                    &plan,
+                    &working.image,
+                    self.budget.config().max_pixels,
+                    stages.as_ref(),
+                )?,
+                _lease: None,
+            });
+        }
+        // C33 T07（D2/R01）：生效散景必须先于形变 Fit 与块快路，统一走完整 O 生产者。
+        // 否则形变 Fit 会直落 render_warp_fit、Region 未命中改编块快路而绕过散景核；
+        // execute_plan_with_stages 内部 has_lens 分支天然含形变反投与任意目标取样。
+        if plan.has_lens() {
+            let stages = SourceStages::of(&plan, &working.image).map(|stages| match cancel {
+                Some(check) => stages.with_cancel(check),
+                None => stages,
+            });
             return Ok(RenderedWork {
                 image: execute_plan_with_stages(
                     &plan,

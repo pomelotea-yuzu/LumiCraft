@@ -599,7 +599,7 @@ fn lens_grid_coord(
     clippy::cast_precision_loss,
     reason = "与既有完整 O 格生产者共用同源参数；O→深度格的坐标换算受有界尺寸钳制"
 )]
-fn execute_lens_plan(
+pub(crate) fn execute_lens_plan(
     plan: &RenderPlan,
     input: &WorkingImage,
     composition: &Composition,
@@ -647,6 +647,7 @@ fn execute_lens_plan(
         SampleStage::of(plan.config()),
         stages,
     )?;
+    crate::lens_metrics::prefix_builds();
     // 2) 深度场：把规范深度格采样到 O 格每点。
     let (ow, oh) = (o_frame.width(), o_frame.height());
     if ow == 0 || oh == 0 {
@@ -673,7 +674,11 @@ fn execute_lens_plan(
         }
     }
     // 3) 深度虚化（颜色线性域；合成前）。焦点是深度栅格归一化坐标，直接用于 O 格比例。
-    crate::apply_lens_blur(
+    // C33：经平台无关窄接口执行；未安装后端时逐位等同叶算子 CPU 参照，安装后失败不静默回退。
+    // 见证：有效核心一次求值；上传/快照量按 src+depth+guide 的 f32 字节估计。
+    crate::lens_metrics::core_evaluations();
+    crate::lens_metrics::add_uploaded_bytes((pixels as u64) * 4 * 4 + (pixels as u64) * 4 * 2);
+    crate::lens_exec::apply(
         o_frame.as_slice_mut(),
         &depth_field,
         &guide_field,
@@ -681,7 +686,15 @@ fn execute_lens_plan(
         oh,
         lens.focus_depth,
         lens.strength_percent,
-    );
+    )
+    .map_err(|error| match error {
+        // 暂态：命令/读回失败与预算争用可按原票重试；硬超限/设备不可用/形状不可重试。
+        crate::LensExecError::Backend => ExecError::Composition("lens_backend_retryable"),
+        crate::LensExecError::Contended => ExecError::Composition("lens_contended"),
+        crate::LensExecError::OverLimit => ExecError::Composition("lens_over_limit"),
+        crate::LensExecError::Unavailable => ExecError::Composition("lens_unavailable"),
+        crate::LensExecError::Shape => ExecError::Composition("lens_shape"),
+    })?;
     // 4) O 格合成（可选）。
     if has_composition {
         let binding = composition
@@ -998,6 +1011,91 @@ pub fn execute_full_band(
     execute_full_band_with_stages(plan, input, first_row, rows, stages.as_ref())
 }
 
+/// C33 T06 · 每次导出尝试共享的完整散景帧：生产一次，各带只裁行。
+#[derive(Debug, Clone)]
+pub struct LensSharedFrame {
+    pub(crate) image: WorkingImage,
+}
+
+impl LensSharedFrame {
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.image.width()
+    }
+
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.image.height()
+    }
+
+    /// 完整帧的线性 RGBA 样本（只读），供拼接/对照见证。
+    #[must_use]
+    pub fn as_slice(&self) -> &[f32] {
+        self.image.as_slice()
+    }
+}
+
+/// C33 T06 · 为一个生效散景方案生产一次完整 O 格成片帧（P=O、含合成/胶片/取样）。
+///
+/// 这是"每项每尝试一个生产者"的唯一生产点：出片循环先调它一次，再对返回的共享帧
+/// 逐带调 [`band_from_lens_frame`]；不得再逐带重新走 [`execute_full_band_with_stages`]
+/// 的散景回退。调用方须在 plan 里确认散景生效且目标为 Full。
+///
+/// # Errors
+///
+/// 无生效散景、尺寸非法、预算不足或后端执行失败。
+pub fn produce_lens_shared_frame(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    stages: Option<&SourceStages<'_>>,
+) -> Result<LensSharedFrame, ExecError> {
+    let composition = Composition::of(plan);
+    if !composition
+        .lens
+        .as_ref()
+        .is_some_and(crate::LensOps::is_effective)
+    {
+        return Err(ExecError::Composition("lens_not_effective"));
+    }
+    let has_comp = composition
+        .composition
+        .as_ref()
+        .is_some_and(|b| !b.is_empty() && b.stack.enabled);
+    crate::lens_metrics::produce_calls();
+    let image = execute_lens_plan(plan, input, &composition, u64::MAX, stages, has_comp)?;
+    Ok(LensSharedFrame { image })
+}
+
+/// C33 T06 · 从共享散景帧裁出一段全局行带；编码器只消费这里的行，不再重算核心。
+///
+/// # Errors
+///
+/// 行范围越出帧边界。
+pub fn band_from_lens_frame(
+    frame: &LensSharedFrame,
+    first_row: u32,
+    rows: u32,
+) -> Result<WorkingImage, ExecError> {
+    let (fw, fh) = (frame.image.width(), frame.image.height());
+    if first_row >= fh || first_row.checked_add(rows).is_none_or(|end| end > fh) {
+        return Err(ExecError::RegionOutside {
+            region: PixelRegion {
+                x: 0,
+                y: first_row,
+                width: fw,
+                height: rows,
+            },
+            bounds: (fw, fh),
+        });
+    }
+    let stride = fw as usize * 4;
+    let start = first_row as usize * stride;
+    let len = rows as usize * stride;
+    let band = frame.image.as_slice()[start..start + len].to_vec();
+    crate::lens_metrics::band_from_frame();
+    WorkingImage::from_samples(fw, rows, stride, band).map_err(|_| ExecError::Overflow)
+}
+
 /// 分带交付 Full，但**共用调用方给的一份源阶段配置**。
 ///
 /// PNG 逐带导出用它保证"一次导出只有一份点决策表"：各带的供体与评分结果相同，
@@ -1040,6 +1138,9 @@ fn execute_full_band_with(
         .as_ref()
         .is_some_and(crate::LensOps::is_effective)
     {
+        // 旧回退：每带重做完整散景。新出片生产者（produce_lens_shared_frame +
+        // band_from_lens_frame）不应走这里；见证计数用于证明该回退在共用生产者下为 0。
+        crate::lens_metrics::full_recompute();
         let _ = stage;
         let has_comp = composition
             .composition

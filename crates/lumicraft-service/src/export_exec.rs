@@ -7,9 +7,10 @@
 use super::export_probe::ExportProbePoint;
 use super::{
     Arc, AtomicBool, BudgetKind, EditorService, ExportResult, ExportTask, FaultPoint, FrozenExport,
-    Ordering, OutcomeJournal, OutputFormat, OutputSize, PublishIntent, PublishJournal,
-    PublishSettlement, RenderPlan, RenderTarget, SAMPLES, ServiceError, SourceStages, Staged,
-    TaskClass, TaskPriority, TerminalState, TraceContext, execute_full_band_with_stages, lock,
+    LensSharedFrame, Ordering, OutcomeJournal, OutputFormat, OutputSize, PublishIntent,
+    PublishJournal, PublishSettlement, RenderPlan, RenderTarget, SAMPLES, ServiceError,
+    SourceStages, Staged, TaskClass, TaskPriority, TerminalState, TraceContext,
+    band_from_lens_frame, execute_full_band_with_stages, lock, produce_lens_shared_frame,
     same_file, to_srgb8,
 };
 use lumicraft_io::Faults;
@@ -193,6 +194,9 @@ impl EditorService {
         } else {
             self.lease_source_scratch(&plan, stages.as_ref(), Self::band_temp_bytes(width)?)?
         };
+        // C33 T06：一次导出只生产一次完整散景帧，各带从它裁行；租约持有到本函数末。
+        let (lens_frame, _lens_lease) =
+            self.lens_frame_for(&plan, &working.image, stages.as_ref())?;
         let _output = self.trace.timed(
             "output",
             TraceContext::source(task.source.log_label()).with_task(task.id),
@@ -213,6 +217,7 @@ impl EditorService {
                 &mut target_file,
                 faults,
                 stages.as_ref(),
+                lens_frame.as_ref(),
             ),
             OutputFormat::Jpeg => self.write_jpeg_export(
                 &plan,
@@ -221,6 +226,7 @@ impl EditorService {
                 &mut target_file,
                 faults,
                 stages.as_ref(),
+                lens_frame.as_ref(),
             ),
         };
         let _written = match written {
@@ -344,6 +350,9 @@ impl EditorService {
                         Self::band_temp_bytes(full.0)?,
                     )?
                 };
+                // C33 T06：冻结票同样一次尝试只生产一次共享散景帧，各带裁行。
+                let (lens_frame, _lens_lease) =
+                    self.lens_frame_for(&plan, &working.image, source_stages.as_ref())?;
                 match frozen.format {
                     OutputFormat::Png => self.write_png_export(
                         &plan,
@@ -352,6 +361,7 @@ impl EditorService {
                         &mut staged,
                         faults,
                         source_stages.as_ref(),
+                        lens_frame.as_ref(),
                     )?,
                     OutputFormat::Jpeg => self.write_jpeg_export(
                         &plan,
@@ -360,6 +370,7 @@ impl EditorService {
                         &mut staged,
                         faults,
                         source_stages.as_ref(),
+                        lens_frame.as_ref(),
                     )?,
                 };
             }
@@ -437,6 +448,28 @@ impl EditorService {
     /// 成片网格尺寸：随构图角变化（转 90° 后宽高互换，细转后按 G 的裁框）。
     ///
     /// 几何不合法时**报错而不是退回源尺寸**：退回会把错误构图静默写成一张猜出来的图。
+    /// C33 T06 · 若本票散景生效，先生产一次完整共享帧并为其常驻入账 Work；
+    /// 返回帧与租约（租约由调用方持有到导出结束），否则返回 `(None, None)`。
+    fn lens_frame_for(
+        &self,
+        plan: &RenderPlan,
+        working: &lumicraft_core::WorkingImage,
+        stages: Option<&SourceStages<'_>>,
+    ) -> Result<(Option<LensSharedFrame>, Option<crate::BudgetLease>), ServiceError> {
+        let lens_effective = lumicraft_core::Composition::of(plan)
+            .lens
+            .as_ref()
+            .is_some_and(lumicraft_core::LensOps::is_effective);
+        if !lens_effective {
+            return Ok((None, None));
+        }
+        let frame = produce_lens_shared_frame(plan, working, stages)?;
+        let bytes = lumicraft_core::estimate_bytes(frame.width(), frame.height())
+            .map_err(|_| ServiceError::Budget("lens_frame_overflow"))? as u64;
+        let lease = self.budget.try_acquire(BudgetKind::Work, bytes)?;
+        Ok((Some(frame), Some(lease)))
+    }
+
     fn frame_size(
         plan: &RenderPlan,
         working: &lumicraft_core::WorkingImage,
@@ -585,15 +618,24 @@ impl EditorService {
         working: &lumicraft_core::WorkingImage,
         size: (u32, u32, u32),
         stages: Option<&SourceStages<'_>>,
+        lens_frame: Option<&LensSharedFrame>,
     ) -> Result<Vec<u8>, ServiceError> {
         let (width, height, band) = size;
+        if let Some(frame) = lens_frame
+            && (frame.width() != width || frame.height() != height)
+        {
+            return Err(ServiceError::Fault("lens_frame_size"));
+        }
         let bytes = usize::try_from(u64::from(width) * u64::from(height) * 3)
             .map_err(|_| ServiceError::Budget("encode_overflow"))?;
         let mut rgb = Vec::with_capacity(bytes);
         let mut y = 0u32;
         while y < height {
             let rows = band.min(height - y);
-            let band_image = execute_full_band_with_stages(plan, working, y, rows, stages)?;
+            let band_image = match lens_frame {
+                Some(frame) => band_from_lens_frame(frame, y, rows)?,
+                None => execute_full_band_with_stages(plan, working, y, rows, stages)?,
+            };
             let srgb = to_srgb8(
                 &band_image,
                 lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
@@ -614,15 +656,24 @@ impl EditorService {
         opaque: bool,
         writer: &mut dyn std::io::Write,
         stages: Option<&SourceStages<'_>>,
+        lens_frame: Option<&LensSharedFrame>,
     ) -> Result<(), ServiceError> {
         let (width, height, band) = size;
+        if let Some(frame) = lens_frame
+            && (frame.width() != width || frame.height() != height)
+        {
+            return Err(ServiceError::Fault("lens_frame_size"));
+        }
         let mut png = lumicraft_io::PngRowWriter::new(writer, width, height, opaque)?;
         let channels = png.channels();
         let mut row = Vec::new();
         let mut y = 0u32;
         while y < height {
             let rows = band.min(height - y);
-            let band_image = execute_full_band_with_stages(plan, working, y, rows, stages)?;
+            let band_image = match lens_frame {
+                Some(frame) => band_from_lens_frame(frame, y, rows)?,
+                None => execute_full_band_with_stages(plan, working, y, rows, stages)?,
+            };
             let srgb = to_srgb8(&band_image, lumicraft_io::AlphaHandling::Keep);
             let row_rgba = usize::try_from(u64::from(width) * 4)
                 .map_err(|_| ServiceError::Budget("encode_overflow"))?;
@@ -644,6 +695,10 @@ impl EditorService {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "出片写入沿用既有 plan/working/size/staged/faults 参数，新增共享帧一个参数"
+    )]
     fn write_png_export(
         &self,
         plan: &RenderPlan,
@@ -652,6 +707,7 @@ impl EditorService {
         target_file: &mut Staged,
         faults: lumicraft_io::Faults,
         stages: Option<&SourceStages<'_>>,
+        lens_frame: Option<&LensSharedFrame>,
     ) -> Result<u64, ServiceError> {
         let opaque = Self::frame_is_opaque(plan, working);
         let _encode_lease = self
@@ -659,7 +715,7 @@ impl EditorService {
             .try_acquire(BudgetKind::Encode, lumicraft_io::PNG_STREAM_BYTES)?;
         let mut failure: Option<ServiceError> = None;
         let result = target_file.write_with(&faults, |writer| {
-            match Self::stream_png(plan, working, size, opaque, writer, stages) {
+            match Self::stream_png(plan, working, size, opaque, writer, stages, lens_frame) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     failure = Some(error);
@@ -676,6 +732,10 @@ impl EditorService {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "出片写入沿用既有 plan/working/size/staged/faults 参数，新增共享帧一个参数"
+    )]
     fn write_jpeg_export(
         &self,
         plan: &RenderPlan,
@@ -684,6 +744,7 @@ impl EditorService {
         target_file: &mut Staged,
         faults: lumicraft_io::Faults,
         stages: Option<&SourceStages<'_>>,
+        lens_frame: Option<&LensSharedFrame>,
     ) -> Result<u64, ServiceError> {
         let (width, height, _) = size;
         let rgb_bytes = u64::from(width)
@@ -691,7 +752,7 @@ impl EditorService {
             .and_then(|pixels| pixels.checked_mul(3))
             .ok_or(ServiceError::Budget("encode_overflow"))?;
         let _rgb_lease = self.budget.try_acquire(BudgetKind::Encode, rgb_bytes)?;
-        let rgb = Self::frame_rgb8(plan, working, size, stages)?;
+        let rgb = Self::frame_rgb8(plan, working, size, stages, lens_frame)?;
         let encoded = lumicraft_io::encode_jpeg_rgb(width, height, &rgb)?;
         drop(rgb);
         let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);

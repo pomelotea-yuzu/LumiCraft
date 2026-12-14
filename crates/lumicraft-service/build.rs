@@ -10,6 +10,8 @@ fn main() {
     println!("cargo:rerun-if-changed=culling_eye_bridge.m");
     println!("cargo:rerun-if-changed=sky_coreml_bridge.m");
     println!("cargo:rerun-if-changed=depth_coreml_bridge.m");
+    println!("cargo:rerun-if-changed=lens_metal_bridge.m");
+    println!("cargo:rerun-if-changed=shaders/lc_lens_blur.metal");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -23,6 +25,7 @@ fn main() {
         "culling_eye_bridge.m",
         "sky_coreml_bridge.m",
         "depth_coreml_bridge.m",
+        "lens_metal_bridge.m",
     ] {
         let object = std::path::Path::new(&out_dir).join(source.replace(".m", ".o"));
         let status = std::process::Command::new("clang")
@@ -54,6 +57,8 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
     println!("cargo:rustc-link-lib=framework=CoreVideo");
     println!("cargo:rustc-link-lib=framework=CoreML");
+    // C33：Metal 为 macOS 13 系统必备框架，散景执行段走它；shader 源码内嵌编进二进制。
+    println!("cargo:rustc-link-lib=framework=Metal");
     // 弱链接：macOS 13 仍能启动二进制，只是检测明确报不可用。
     println!("cargo:rustc-link-arg=-Wl,-weak_framework,Vision");
 }

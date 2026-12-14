@@ -579,6 +579,12 @@ pub fn target_dependencies(
         "tile:{}:{}:{}:{}",
         tile.x, tile.y, tile.width, tile.height
     ));
+    // C33 T08（D1）：散景执行策略进执行缓存键，不进配方/imaging_id。CPU 输出不得冒充
+    // Metal 命中（反之亦然）；仅当本 plan 有生效散景时追加，避免无关块键变化。
+    if plan.has_lens() {
+        let backend = crate::lens_kernel_identity().unwrap_or_else(|| "cpu".to_string());
+        deps.push(format!("lens-exec:{backend}"));
+    }
     // 上游用完整规范依赖，不用短摘要代替等价校验（D1、C31-R06）。
     deps.extend(upstream.dependencies.iter().cloned());
     // 与该块相交的局部笔画（含擦除、人物绑定）独立进键：修边增删／撤销只失效相交块。

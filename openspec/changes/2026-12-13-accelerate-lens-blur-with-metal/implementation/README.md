@@ -1,11 +1,11 @@
 # C33 · 实施索引与状态
 
 > 实时状态，不替代 `tasks.md` 勾选或 `openspec/specs/` 验收。只写已取证部分；未测、受阻照实记。
-> 提案已双审定稿（技术／产品两路复核均同意），但**实施尚未授权到位**：正式优化闸门未开。
+> 提案已双审定稿（技术／产品两路复核均同意）。
 
-## 结论先行：本轮只做授权的 T01／T02 前置准备
+## 结论先行：T01／T02 前置 + 一个可本机闭环的 Metal 核核心切片已取证
 
-C33 提案与其双审意见把 T03 起的正式实现（Metal 内核、随包资源、服务注入、出片／预览分派、预算与生命周期）绑定在 **C23-01／T04 的工程交接**上。该交接已于 2026-12-13 晚完成（[门槛表 v1.1](../2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md)、[阶段 A 交接](../2026-12-13-validate-real-workload-performance/implementation/07-phase-a-handoff.md)），T03 闸门条件满足；但仍有 R03／R05 两处需所有者裁决的停点，且 T03+ 尚未获实施授权。因此**本轮不实现 Metal、不签任何 C33 验收主题、不代签 C23／C24**。已完成的是提案明文允许先做的 T01／T02 准备。
+C33 提案把 T03 起的正式实现绑定在 **C23-01／T04 工程交接**上；该交接已于 2026-12-13 晚完成（[门槛表 v1.1](../2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md)、[阶段 A 交接](../2026-12-13-validate-real-workload-performance/implementation/07-phase-a-handoff.md)），T03 闸门条件满足。R03／R05 维持既有裁决（共享放置暂不处理、冻结现行解释）。本轮在"完成未完成任务"授权下，实现并验证了**可在本机闭环的核心切片**（见[03](03-metal-core-and-conformance.md)）：平台无关窄接口 + 同语义 Metal 核 + 随包适配层 + 真机 CPU↔Metal 同目标对照（量化层逐点一致、线性 1.8e-7）。本机为 Apple M5 Pro、Metal compute 全链路可用；因只有 CommandLineTools，shader 采用内嵌源码运行期编译而非构建时 metallib（[偏差登记](03-metal-core-and-conformance.md#3-环境偏差如实登记与-d1-的字面要求不同)）。**尚未接入正式默认路径**：未安装 Metal 后端、未做预算/生命周期/共采/GUI，不签 C33-01／02／03、不代签 C23／C24。
 
 ## 任务状态（截至 2026-12-13）
 
@@ -13,7 +13,7 @@ C33 提案与其双审意见把 T03 起的正式实现（Metal 内核、随包�
 | --- | --- | --- |
 | T01 核对前置与可用材料 | **完成（静态核对）** | 交接完整性、缺项与停点、A／B 与混合项目可重放性、工时与占机重估见 [01](01-prereq-audit.md)。 |
 | T02 冻结 CPU 参考与最小夹具 | **完成（CPU 参照侧）** | 叶算子整图参照 + 非对称跨块夹具 + 语义／放置停点登记，见 [02](02-cpu-reference-and-gaps.md)；3/3 定向测试绿。T02 的「共享放置确认归属」部分**未闭合**（R03，需用户裁决）。 |
-| T03～T14 正式实现与验收 | **blocked** | C23 T04 交接已满足；仍卡在 R03／R05 裁决与实施授权，见下。 |
+| T03～T14 正式实现与验收 | **部分未勾选**（见 03） | C23 T04 交接已满足；R03/R05 维持裁决。T03（窄接口+随包资源）、T04（同语义 Metal 核）、T10 同目标对照的核心切片已取证；正式分派/预算/生命周期/共采（T05～T09、T11～T14）未做。`tasks.md` 不勾未闭合项。 |
 
 ## 三项处置决定（2026-12-13，用户授权由实施方裁量）
 
@@ -34,13 +34,17 @@ C33 提案与其双审意见把 T03 起的正式实现（Metal 内核、随包�
 ## 已取得的证据
 
 - 冻结 CPU 参照：`crates/lumicraft-core/tests/c33_cpu_reference.rs`，定向 `cargo test -p lumicraft-core --test c33_cpu_reference` **3/3**（叶算子参照与现行正式路径逐位一致、核锚、近侧遮挡生效）；`cargo clippy -p lumicraft-core --test c33_cpu_reference -- -D warnings` 净。
-- 前置核对、素材清单、代码接缝证据：见 [01](01-prereq-audit.md)、[02](02-cpu-reference-and-gaps.md)。
+- 平台无关窄接口：`crates/lumicraft-core/src/lens_exec.rs`，`cargo test -p lumicraft-core --lib lens_exec` **3/3**（默认走 CPU 逐位一致、线程级注入路由与恢复、形状不符显式失败）。
+- 真机 CPU↔Metal 同目标对照：`crates/lumicraft-service/tests/c33_metal_conformance.rs`，`cargo test -p lumicraft-service --test c33_metal_conformance` **5/5**（设备真实装载、线性 1.8e-7、量化逐点一致、语义锚、边界旁路）。
+- 全量门禁：`./scripts/check.sh` **all gates: ok**（fmt + clippy -D warnings + Rust test + 217 node tests + 洁净度）。
+- 前置核对、素材清单、代码接缝证据：见 [01](01-prereq-audit.md)、[02](02-cpu-reference-and-gaps.md)；本轮实现与环境偏差见 [03](03-metal-core-and-conformance.md)。
 
 ## 尚未授权／未做
 
-- 未写任何 Metal／shader／objc 适配代码，未注入服务，未改正式分派或预算——这些是 T03+，受闸门约束。
-- 未跑 GUI／正式出片／共采（需洁净候选与 C23 锁表，且前次 GUI 补轮已被叫停，须另行授权）。
-- 未改 `tasks.md` 勾选：T01／T02 的完成记在本索引，T02 的放置确认部分未闭合前不勾选；T03+ 一律不勾。
+- 未在桌面服务初始化安装 Metal 后端，正式 app 仍走 CPU 参照；未接正式出片/预览分派（T06/T07）。
+- 未做预算/生命周期（T05/T09）、票据回执（T08）、C23 共采（T12）、GUI、R03 共享放置接缝。
+- shader 为内嵌源码运行期编译（本机无 `metal`/`metallib`），未构建时产出 `.metallib`，未做 library/pipeline 缓存。
+- 未改 `tasks.md` 勾选：只在本索引与 [03](03-metal-core-and-conformance.md) 记取证切片；T01/T02 的放置确认（R03）未闭合前不勾，T03+ 一律不勾。不签 C33-01／02／03，不代签 C23／C24。
 
 ## 产物与落点
 

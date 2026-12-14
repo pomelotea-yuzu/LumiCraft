@@ -528,6 +528,24 @@ pub fn run() {
                 log_dir.clone(),
                 export_dir.clone(),
             ));
+            // C33：正式进程声明散景默认走 Metal；装成功记录身份，装失败显式记可见错误，
+            // 不静默回退 CPU（D3）。测试进程不走此 setup，保持可移植 CPU 参照。
+            let lens_startup = app
+                .state::<production::ProdState>()
+                .service
+                .install_default_lens_backend();
+            let lens_event = match &lens_startup {
+                Ok(info) => serde_json::json!({
+                    "event": "lens-backend", "status": "metal",
+                    "identity": info.identity, "device": info.device,
+                    "maxThreads": info.max_threads,
+                }),
+                Err(err) => serde_json::json!({
+                    "event": "lens-backend", "status": "unavailable",
+                    "code": err.to_string(),
+                }),
+            };
+            let _ = append_line(&log_dir, "session.jsonl", &lens_event.to_string());
             // C04：存档在首次开图时接入；第二个进程会在锁上被拒并显式呈现。
             app.state::<production::ProdState>()
                 .set_data_dir(data_dir.clone());

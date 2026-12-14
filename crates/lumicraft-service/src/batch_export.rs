@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lumicraft_core::{BoundInput, EditDocument, RenderTarget};
+use lumicraft_core::{BoundInput, EditDocument, ExecError, RenderTarget};
 use serde::Deserialize;
 
 pub(super) use crate::PreparedSource;
@@ -413,6 +413,11 @@ pub(super) fn retryable(error: &ServiceError) -> bool {
     match error {
         ServiceError::Budget(_) | ServiceError::Busy(_) => true,
         ServiceError::Io(io) => io.stable_code().starts_with("io.publish"),
+        // C33 T09：Metal 暂态命令/读回失败与工作窗争用可按原票重试；
+        // 设备不可用、硬超限、形状/坏依赖按源/坏档同级处理，不冒充可重试瞬态错误。
+        ServiceError::Exec(ExecError::Composition(code)) => {
+            matches!(*code, "lens_backend_retryable" | "lens_contended")
+        }
         _ => false,
     }
 }
@@ -621,6 +626,23 @@ mod retry;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c33_metal_failures_split_retryable_from_config() {
+        // 暂态命令/读回失败与工作窗争用：可按原票重试。
+        assert!(retryable(&ServiceError::Exec(ExecError::Composition(
+            "lens_backend_retryable"
+        ))));
+        assert!(retryable(&ServiceError::Exec(ExecError::Composition(
+            "lens_contended"
+        ))));
+        // 设备不可用、硬超限、形状/坏依赖：不冒充可重试瞬态错误。
+        for code in ["lens_unavailable", "lens_over_limit", "lens_shape"] {
+            assert!(!retryable(&ServiceError::Exec(ExecError::Composition(
+                code
+            ))));
+        }
+    }
 
     fn entry(id: &str, name: &str) -> WorkspaceEntry {
         WorkspaceEntry {

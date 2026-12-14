@@ -1,0 +1,336 @@
+//! C33 · 散景 Metal 后端：把平台无关窄接口 [`LensBlurKernel`] 接到随包 Metal 适配层。
+//!
+//! 只在 macOS 编译与装载：shader 源码构建期经 `include_str!` 编进二进制，运行期不从
+//! 工作树找源码、不联网、不依赖现装工具。设备、命令与缓冲都在 Objective-C 适配层，
+//! 核心与 Tauri 都不搬线性图。失败返回稳定状态码，不静默回退 CPU。
+//!
+//! 方向表与参数口径严格复刻 core 的 `apply_lens_blur`／`unit_disk`（R05 冻结解释）：
+//! 近侧距离用盘偏移、引导中性、17 盘点×四子 tap、透明清零、无效深度保原、alpha 保留。
+//! 任一口径变化都必须同步更新本表与 `shaders/lc_lens_blur.metal`，并由同目标对照锁定。
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_lossless,
+    reason = "方向表/半径/强度与 C 参数块换算由有界 P 格钳制，集中在本适配层"
+)]
+
+use std::ffi::{c_char, c_uint};
+use std::fmt;
+use std::sync::Arc;
+
+use lumicraft_core::{
+    LENS_STRENGTH_MAX, LensBlurKernel, LensExecError, install_lens_kernel, max_blur_radius,
+    require_lens_backend, smoothstep,
+};
+
+use crate::EditorService;
+use crate::budget::{BudgetKind, ResourceBudget};
+use crate::error::ServiceError;
+
+#[allow(unsafe_code)]
+type LensStatus = c_uint;
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn lc_lens_metal_available(name_out: *mut c_char, name_cap: c_uint) -> LensStatus;
+    fn lc_lens_metal_max_threads(out: *mut c_uint) -> LensStatus;
+    #[allow(clippy::too_many_arguments, reason = "与 C 适配层固定参数块一一对应")]
+    fn lc_lens_metal_apply(
+        src: *mut f32,
+        depth: *const f32,
+        width: c_uint,
+        height: c_uint,
+        focus: f32,
+        strength: f32,
+        rmax: f32,
+        rnear: f32,
+        do_near: c_uint,
+        units: *const f32,
+        source: *const c_char,
+        status_out: *mut LensStatus,
+    ) -> LensStatus;
+}
+
+const LC_LENS_OK: LensStatus = 0;
+
+/// 内嵌 shader 源码（构建期编进二进制）。版本随本 crate 走，身份串含源码长度与版本。
+const LENS_SHADER_SOURCE: &str = include_str!("../shaders/lc_lens_blur.metal");
+const LENS_SHADER_VERSION: &str = "c33.metal.r1";
+
+const PI: f32 = core::f32::consts::PI;
+
+/// 与 core `unit_disk()` 完全一致：0.35/0.80 两圈各八点，phase 0°/22.5°，每 45° 递增。
+/// 展开成 32 个 float（16 个 float2）供 Metal buffer(3) 消费。
+fn lens_units_f32() -> [f32; 32] {
+    let mut out = [0.0f32; 32];
+    let mut k = 0usize;
+    for (scale, phase_deg) in [(0.35f32, 0.0f32), (0.80f32, 22.5f32)] {
+        let phase = phase_deg.to_radians();
+        for i in 0..8 {
+            let angle = phase + (i as f32) * (PI / 4.0);
+            out[k * 2] = scale * angle.cos();
+            out[k * 2 + 1] = scale * angle.sin();
+            k += 1;
+        }
+    }
+    out
+}
+
+/// 散景 Metal 后端实例。构造即探测设备；不可用时 `new` 返回明确错误，不产生"伪成功"后端。
+#[derive(Debug, Clone)]
+pub struct MetalLensKernel {
+    device_name: String,
+    identity: String,
+    max_threads: u32,
+    /// T05：正式路径注入；每次执行前按工作窗峰值预留，租约持有到最后持有者退出。
+    /// 无预算实例（纯核对照/身份探测）仍可运行，但只用于测试与诊断。
+    budget: Option<Arc<ResourceBudget>>,
+}
+
+/// T05 · 一次散景核心的 GPU 工作窗峰值字节上界（有界 P 格，checked）。
+///
+/// 覆盖适配层实际分配：`src_in` + `src_out`（各 w*h*4 个 f32 = w*h*16）、`depth`
+/// （w*h 个 f32 = w*h*4）、`params`（8×u32）与 `units`（16×float2）；读写双缓冲与
+/// 快照都在内，不留无人计费的整图。溢出返回 `None`，由调用方判为形状/预算错误。
+#[must_use]
+pub fn lens_work_window_bytes(width: u32, height: u32) -> Option<u64> {
+    let pixels = u64::from(width).checked_mul(u64::from(height))?;
+    let rgba = pixels.checked_mul(16)?; // w*h*4 channels * 4 bytes (f32)
+    let depth = pixels.checked_mul(4)?;
+    let fixed = 8u64 * 4 + 16u64 * 2 * 4; // params + units
+    rgba.checked_mul(2)?.checked_add(depth)?.checked_add(fixed)
+}
+
+impl MetalLensKernel {
+    /// 探测可用 Metal 设备并记录身份。任何失败都返回 [`LensExecError::Unavailable`]。
+    ///
+    /// # Errors
+    ///
+    /// 设备不可用或能力探测失败。
+    pub fn new() -> Result<Self, LensExecError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(LensExecError::Unavailable)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut name_buf = [0u8; 128];
+            let mut max_threads = 0u32;
+            #[allow(unsafe_code, reason = "只在定长 128 字节与 u32 输出缓冲上调用平台桥接")]
+            let rc = unsafe {
+                lc_lens_metal_available(
+                    name_buf.as_mut_ptr().cast::<c_char>(),
+                    name_buf.len() as c_uint,
+                )
+            };
+            if rc != LC_LENS_OK {
+                return Err(LensExecError::Unavailable);
+            }
+            #[allow(unsafe_code, reason = "只写栈上 u32")]
+            let rc2 = unsafe { lc_lens_metal_max_threads(std::ptr::addr_of_mut!(max_threads)) };
+            if rc2 != LC_LENS_OK {
+                return Err(LensExecError::Unavailable);
+            }
+            let end = name_buf
+                .iter()
+                .position(|b| *b == 0)
+                .unwrap_or(name_buf.len());
+            let device_name = String::from_utf8_lossy(&name_buf[..end]).into_owned();
+            let identity = format!(
+                "lens-kernel:metal:{LENS_SHADER_VERSION}:src{}:{}",
+                LENS_SHADER_SOURCE.len(),
+                device_name
+            );
+            Ok(Self {
+                device_name,
+                identity,
+                max_threads,
+                budget: None,
+            })
+        }
+    }
+
+    /// 正式路径：注入预算，使每次执行的工作窗峰值先租后分配（T05）。
+    #[must_use]
+    pub fn with_budget(mut self, budget: Arc<ResourceBudget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// 本后端是否已接入预算账本（诊断/回执用）。
+    #[must_use]
+    pub fn has_budget(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    /// 随包 shader 身份（版本 + 内嵌源码长度），供执行回执登记，不进成像身份。
+    #[must_use]
+    pub fn shader_identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// 探测到的设备名（诊断用，不含用户内容）。
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    /// 设备支持的 threadgroup 最大线程数（诊断用）。
+    #[must_use]
+    pub fn max_threads_per_group(&self) -> u32 {
+        self.max_threads
+    }
+}
+
+impl fmt::Display for MetalLensKernel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.identity)
+    }
+}
+
+impl LensBlurKernel for MetalLensKernel {
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    fn apply(
+        &self,
+        src: &mut [f32],
+        depth: &[f32],
+        guide: &[f32],
+        width: u32,
+        height: u32,
+        focus: f32,
+        strength_percent: u8,
+    ) -> Result<(), LensExecError> {
+        let (w, h) = (width as usize, height as usize);
+        let pixels = w.checked_mul(h).ok_or(LensExecError::Shape)?;
+        if src.len() != pixels * 4 || depth.len() != pixels || guide.len() != pixels {
+            return Err(LensExecError::Shape);
+        }
+        let u = f32::from(strength_percent) / LENS_STRENGTH_MAX as f32;
+        if u <= 0.0 {
+            return Ok(()); // 零强度：合法旁路，与 CPU 一致，且不占工作窗额度。
+        }
+
+        // T05：分配/提交前按工作窗峰值原子预留；租约持有到本函数返回（最后持有者退租）。
+        // 无预算实例（纯核对照/诊断）跳过记账；正式路径必带预算。
+        let _window_lease = if let Some(budget) = &self.budget {
+            let needed = lens_work_window_bytes(width, height).ok_or(LensExecError::Shape)?;
+            Some(match budget.try_acquire(BudgetKind::Work, needed) {
+                Ok(lease) => lease,
+                Err(ServiceError::BudgetOverLimit(_)) => return Err(LensExecError::OverLimit),
+                Err(ServiceError::Budget(_)) => return Err(LensExecError::Contended),
+                Err(_) => return Err(LensExecError::Unavailable),
+            })
+        } else {
+            None
+        };
+        let rmax = max_blur_radius(width, height);
+        let rnear = u * rmax as f32 * smoothstep(0.025, 0.70, (1.0f32 - focus).abs());
+        let do_near: c_uint = u32::from(rnear >= 0.5);
+        let units = lens_units_f32();
+        let source =
+            std::ffi::CString::new(LENS_SHADER_SOURCE).map_err(|_| LensExecError::Unavailable)?;
+        let mut status: LensStatus = LC_LENS_OK;
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (depth, rmax, rnear, do_near, units, source, &mut status);
+            Err(LensExecError::Unavailable)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            #[allow(
+                clippy::too_many_arguments,
+                unsafe_code,
+                reason = "与 C 适配层固定参数块一一对应，缓冲形状已由上方 checked 校验"
+            )]
+            let rc = unsafe {
+                lc_lens_metal_apply(
+                    src.as_mut_ptr(),
+                    depth.as_ptr(),
+                    width,
+                    height,
+                    focus,
+                    u,
+                    rmax as f32,
+                    rnear,
+                    do_near,
+                    units.as_ptr(),
+                    source.as_ptr(),
+                    std::ptr::addr_of_mut!(status),
+                )
+            };
+            if rc == LC_LENS_OK {
+                Ok(())
+            } else {
+                let _ = status; // 失败诊断码由桥接记录，映射为稳定后端错误，不外泄细节。
+                Err(LensExecError::Backend)
+            }
+        }
+    }
+}
+
+/// 启动期 Metal 后端安装结果（只含身份/能力，不含路径或内容）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LensBackendStartup {
+    /// 后端身份（含 shader 版本与设备名），进启动日志，不进成像身份。
+    pub identity: String,
+    /// 探测到的设备名。
+    pub device: String,
+    /// 设备支持的 threadgroup 最大线程数。
+    pub max_threads: u32,
+}
+
+impl EditorService {
+    /// 正式启动期安装散景 Metal 后端为默认路径。
+    ///
+    /// 无论成功与否都声明"本进程要求平台后端"（D3）：Metal 不可用时 `lens_exec::apply`
+    /// 显式失败，不静默回退 CPU。成功后该进程的散景默认走 Metal；测试进程不调用本方法，
+    /// 保持可移植 CPU 参照。
+    ///
+    /// # Errors
+    ///
+    /// Metal 设备不可用或能力探测失败，返回 [`LensExecError::Unavailable`]。
+    pub fn install_default_lens_backend(&self) -> Result<LensBackendStartup, LensExecError> {
+        require_lens_backend();
+        // T05：正式后端注入预算账本，每次执行的工作窗峰值先租后分配。
+        let kernel = MetalLensKernel::new()?.with_budget(Arc::clone(self.budget()));
+        let startup = LensBackendStartup {
+            identity: kernel.identity().to_owned(),
+            device: kernel.device_name().to_owned(),
+            max_threads: kernel.max_threads_per_group(),
+        };
+        install_lens_kernel(std::sync::Arc::new(kernel));
+        Ok(startup)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lens_units_match_disk_geometry() {
+        let units = lens_units_f32();
+        assert_eq!(units.len(), 32);
+        // 两圈半径分别恒为 0.35 / 0.80（浮点容差内）。
+        for i in 0..8 {
+            let r0 = (units[i * 2].powi(2) + units[i * 2 + 1].powi(2)).sqrt();
+            let r1 = (units[(8 + i) * 2].powi(2) + units[(8 + i) * 2 + 1].powi(2)).sqrt();
+            assert!((r0 - 0.35).abs() < 1e-5, "r0={r0}");
+            assert!((r1 - 0.80).abs() < 1e-5, "r1={r1}");
+        }
+    }
+
+    #[test]
+    fn shader_source_is_embedded() {
+        assert!(LENS_SHADER_SOURCE.contains("lc_lens_blur_kernel"));
+        assert!(LENS_SHADER_SOURCE.contains("float3"));
+        assert!(!LENS_SHADER_SOURCE.contains("half"));
+    }
+}

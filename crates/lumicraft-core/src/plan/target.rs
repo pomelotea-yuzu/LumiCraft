@@ -425,6 +425,15 @@ impl RenderPlan {
         self.recipe.film.as_ref()
     }
 
+    /// C33：是否有生效镜头虚化。正式分派据此在形变 Fit／块快路之前走统一散景生产者。
+    #[must_use]
+    pub fn has_lens(&self) -> bool {
+        self.recipe
+            .lens
+            .as_ref()
+            .is_some_and(crate::LensOps::is_effective)
+    }
+
     /// 按源尺寸派生构图几何（预览、导出、PNG 颜色类型判断都走这一份）。
     ///
     /// # Errors
