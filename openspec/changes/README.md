@@ -4,7 +4,8 @@
 
 ## 活动提案
 
-- [C24 · 首个正式 macOS 安装包放行](2026-12-14-qualify-macos-v2-release/proposal.md)（提案，未实施）：冻结唯一实测安装包，统验离线单图、V1 升级／恢复、故障、架构与性能和组图交付。C23 RAW 100% EV 等已知缺口与发布覆盖未定仍阻塞放行，见[设计](2026-12-14-qualify-macos-v2-release/design.md#d4--已知阻塞先分流不改历史结论)。
+- [C24 · V2 本机自用收尾](2026-12-14-qualify-macos-v2-release/proposal.md)（范围已修订，未执行本机验收）：只验本人 Mac 的同一 Release App。C19／C29 的正式合成与本机素材重连由 [FIX08](2026-12-14-connect-composition-and-asset-relink/proposal.md) 承接；旧性能失败、证据缺口及不适用的发布条件见[分流](2026-12-14-qualify-macos-v2-release/design.md#d4--已知阻塞先分流不改历史结论)。
+- [FIX08 · 接通图层合成与本机素材重连](2026-12-14-connect-composition-and-asset-relink/proposal.md)（提案双审确认，未实施）：接通 C19／C29 的正式右栏、素材选取与失联重连，完成同一本地构建的可编辑合成、冷开与独立出片读回；仅解除 C24 的实际合成缺项。
 
 ## 已归档与替代记录
 
