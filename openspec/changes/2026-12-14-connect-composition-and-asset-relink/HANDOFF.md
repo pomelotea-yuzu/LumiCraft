@@ -31,10 +31,17 @@
 - 顺带修真 bug：首次编辑空档应用模板后右栏层表不刷新（`prod_composition_apply_template` 未回传 document）。
 - 帧协议 bump 到 v3：v2 帧在服务端 `decode` 与前端两道门均被拒，无"尽力显示"。
 
+## 第四轮：R01 主体确认与裁切链路（2026-12-14 晚）
+
+- 真 GUI `gui/fix08_r01_probe.py` → `r01-run/result.json` 10/10：真实人像 `picture2.jpg` 本机识别主体→确认→模板主体裁切生效（档库 `subject_cutout: true`）→调色→FIX07 准确帧探针 5 帧带 revision 身份。
+- 抓修真 bug：`confirmTemplate` 从预览 wire 回读 `subject_cutout`，但 Rust serde 输出 `subjectCutout`，回读得 undefined→false，致已有确认主体区时模板仍不裁切；改为试用时固定裁切选择（`_subjectCutout`），确认阶段用之，加回归测试。提交 `4acbe31`。
+- 四条 GUI 统一 bin `a87f6f34`：R01 10/10、冒烟 17/17、R02 18/18、R03 9/9；门禁 222 node 全绿。
+- 未取到：四类见证裁片像素差异、准确帧 vs 独立 PNG 逐通道零差（帧探针抓到的是相同旧帧，见边界 2）。
+
 ## 边界与未关闭项（如实保留）
 
 1. **R03 修边工具帧接笔（已授权扩范围并完成）**：新增 `Observation::EdgeTool`（保留全局/局部/调色，去掉 composition 段），`FrameMeta` bump v3 并带 `kind`/`activation`/`revision`/`hasLayerTransform`，桌面桥按观察与照片层变换填字段，前端两道帧版本门 + `strokeFrameFromPaint` 接 `acceptsEdgeStroke` 落笔守卫。原照片层有非中性变换时合成帧不接源落点，只在同修订未叠变换的 c18-tool 帧接笔。顺带修首次编辑空档应用模板后右栏层表不刷新（命令回传 document）。证据：`fix08_edge_tool.rs` 3/3、frame.rs 工具帧往返与 v2 拒绝、`layer_transform.test.js` 5/5、真 GUI `edge-run/result.json` 10/10（变换照片层→画笔→画布落笔→无合成帧拒绝→出片）。
-2. **R01 发丝软边/空隙四类见证真 GUI 逐帧**：主体确认 + 羽化修边 + 四类见证裁片需真实 AX 手势，C19 原判据即记为 `blocked/untested` 并声明「不把受控夹具或截图写成主链通过」（见 `artifacts/c19-verification/probe/T01-conclusion.md` 替代路径）。本轮按同一口径保留：域内见证（背景隔离/重排撤销）已补，软边逐帧不冒充。
+2. **R01 发丝软边/空隙四类见证真 GUI 逐帧 + 零差（blocked）**：本轮把主体确认→模板主体裁切链路在真 GUI 跑通（`gui/r01-run/result.json` 10/10：识别确认主体→模板 `subject_cutout: true`→调色→FIX07 准确帧探针 5 帧带 revision 身份），并抓修一处真 bug（`confirmTemplate` 从 wire 回读 `subject_cutout`，但 Rust serde 用 `subjectCutout`，导致有确认主体区时裁切仍为 false；改为试用时固定选择，回归测试固定 camelCase wire 仍带 true）。但帧探针抓到的 5 帧像素完全相同、revision 停在 1，模板/调色后的新帧未被探针覆盖，**四类见证裁片的像素差异与实际绘制帧 vs 独立解码 PNG 逐通道零差未取到有效证据**；按 C19 替代路径（`artifacts/c19-verification/probe/T01-conclusion.md`：不把受控夹具或截图写成主链通过）保留为 blocked，不冒充。域内见证（背景隔离/重排撤销 2/2）与出片见证（冒烟/R02 背景主体可辨、原尺寸）作为现有证据。
 3. **生产真原片全尺寸导出零差**：GUI 用真实人像完成出片见证（背景/主体可辨、原尺寸），未逐像素比对「实际绘制准确帧 vs 独立解码 PNG 同修订 O 裁片 maxdiff=0」；该硬判据由 C19/C31 既有像素测试覆盖，本轮未重跑完整 C19 故障/性能矩阵。
 4. **外部图片导入 GUI 腿**：原生 `plugin:dialog|open` 真机选择未跑；D2 导入/幂等/身份核对由定向测试覆盖。显隐／透明度／设背景按钮已接线，未逐一做可见效果裁片取证。
 5. 不代签 C24 本机自用总验收；不重跑 C23 性能矩阵与完整备份矩阵。
@@ -42,4 +49,4 @@
 ## 增量规范与后续
 
 - 增量 spec 在 `specs/photo-compositing/spec.md`（本 change 内），待归档时并入 `openspec/specs/photo-compositing/spec.md`。
-- 接手点：R03 工具帧接笔已在用户授权下完成（见上）。仅余 R01 软边/空隙四类见证真 GUI 逐帧需真实主体确认 + 羽化修边 AX 手势，沿用 C19 替代路径按 blocked 保留；原片全尺寸逐像素零差沿用 C19/C31 既有像素测试，不重跑完整故障/性能矩阵。
+- 接手点：R03 工具帧接笔已完成；R01 主体确认→模板裁切链路已跑通并修复 cutout 往返 bug。仅余 R01 四类见证裁片逐帧 + 准确帧/独立 PNG 零差：需让 FIX07 帧探针覆盖模板/调色后的新帧（当前只抓到相同旧帧、revision 停在 1），并做羽化修边手势，按 C19 替代路径保留 blocked；不代跑完整故障/性能矩阵。
