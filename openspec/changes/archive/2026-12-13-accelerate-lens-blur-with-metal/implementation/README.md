@@ -2,12 +2,12 @@
 
 > 实时状态，不替代 `tasks.md` 勾选或 `openspec/specs/` 验收。只写已取证部分；未测、受阻照实记。
 > 提案已双审定稿（技术／产品两路复核均同意）。
-> 当前已停，先读 [暂停交接](../HANDOFF.md) 的「最终处置」：RSS 尾值两轮均未达 50%，按用户决定登记为已知限制，不再窄修/共采；不等于最终候选过验。
-> RSS 尾值归因见 [07](07-rss-tail-attribution.md)：同轮证据区分三类内存、窄修①试验证伪并回退、窄修②查证推翻未实施，病根在服务账本外的平台解码器侧。未签 C33-01/02/03、未代签 C23/C24。
+> C33 实施已归档，验收已由 [C23 阶段 B](../../../2026-12-13-validate-real-workload-performance/implementation/09-frontstage-runbook.md) 按 v1.2 共采回填（2026-12-14 18:51）：旧两轮按 50% 仍失败、不重打分；同包新轮尾比 54.62% ≤65%，T12–T14 完成、C33-01～03 签过。见 [交接](../HANDOFF.md)「v1.2 接续」。
+> RSS 尾值归因见 [07](07-rss-tail-attribution.md)：同轮证据区分三类内存、窄修①试验证伪并回退、窄修②查证推翻未实施，病根在服务账本外的平台解码器侧。C33-01～03 已按 v1.2 同包证据签过；不代签 C23（EV 超限项）与 C24。
 
-## 结论先行：前置、产品路径、T08 执行回执和生命周期已取证；T12 整组与终局门禁交接仍未签收
+## 结论先行：前置、产品路径、T08 执行回执、生命周期、T12–T14 与终局门禁均已收口
 
-C23 工程闸门已满足，见[门槛表 v1.1](../../2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md)。Metal 默认路径已用随包预编译 `.metallib` 实测。初轮及编码持有期修复见 [04](04-t12-joint-measurement.md)，新候选执行回执与同包直接复测见 [05](05-t08-execution-receipts.md)。R03 已按归档要求进入共享放置窄修，R05 保留现行解释；不签 C33-01／02／03，不代签 C23／C24。
+C23 工程闸门已满足，见[门槛表 v1.1](../../../2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md)。Metal 默认路径已用随包预编译 `.metallib` 实测。初轮及编码持有期修复见 [04](04-t12-joint-measurement.md)，新候选执行回执与同包直接复测见 [05](05-t08-execution-receipts.md)。R03 已按归档要求进入共享放置窄修，R05 保留现行解释；不签 C33-01／02／03，不代签 C23／C24。
 
 ## 任务状态（截至 2026-12-14）
 
@@ -24,9 +24,9 @@ C23 工程闸门已满足，见[门槛表 v1.1](../../2026-12-13-validate-real-w
 | T09 取消/失败重取 | **完成（机制）** | 取消经画布/冻结出片阶段传至生产者；后端错误稳定码映射；暂态命令失败/争用可重试、硬配置错不可重试。受控时序回归属 T11。 |
 | T10 对照与两档工作单元 | **完成** | 真机 5/5 + 生产者 5/5：线性/量化、语义锚、旁路、halo 失效、两档重拼与核心/前缀/上传计数；A 的正式 PNG 留 T12。 |
 | T11 受控生命周期回归 | **完成** | `c33_lifecycle_tests` 4/4：编码前只持成片、取消不发布、原票重取、比较作废拒交且无 ACK 残留。 |
-| T12 正式候选与 C23 共采 | **暂停，未通过** | `9c915bde…` 禁网混合同窗、4/4、A 首发、实际比较、零拒绝均已独立复核；RSS 尾/峰 62.9% 高于 50%。[05](05-t08-execution-receipts.md) 计分属旧包，最终同包必验仍缺。 |
-| T13 最终门禁及受影响回归 | **未通过终局门禁** | 较早 mapped-lens 全绿；新增 TIFF 路径的全量首跑停在 Clippy，源码已修但未重跑。 |
-| T14 交付证据与回接 C23 | **未签收** | [暂停交接](../HANDOFF.md) 只记录停点，不替代 T12/T13 齐备后的交付证据。 |
+| T12 正式候选与 C23 共采 | **完成（2026-12-14，v1.2 回填）** | 同候选 `4622ab56…` 全部腿：A 三轮 16.1 s/maxdiff 188/Metal 回执、近焦见证逐位一致、B 发丝窗 26、限长边 JPEG 发布读回、Fit p95 803/100% 5/5 无隔离、混合串 v1.2 全判据 true（RSS 峰 2.30 GiB、尾比 54.62%）。旧包轮次（62.9%/63.3%）按 v1.1 失败保留。 |
+| T13 最终门禁及受影响回归 | **完成** | 复用同候选 `artifacts/c23-verification/check-b-final.log`：all gates ok，`c33_*` 套件全绿；此后产品源码零改动。 |
+| T14 交付证据与回接 C23 | **完成** | [交接](../HANDOFF.md)「v1.2 接续」判据→结果→证据表 + C23 [08](../../../2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)；不代签 C24。 |
 
 ## 三项处置决定（2026-12-13，用户授权由实施方裁量）
 
@@ -69,4 +69,4 @@ C23 工程闸门已满足，见[门槛表 v1.1](../../2026-12-13-validate-real-w
 - 本目录只记状态、判据、结论与证据路径。
 - 生成的成片／日志进 `artifacts/c33-verification/`，路径见 [04](04-t12-joint-measurement.md) 与 [05](05-t08-execution-receipts.md)。
 - 真实输入沿用 `datasets/proto-photos/`、`datasets/person-samples/`，不复制进本目录。
-- 门禁：`./scripts/check.sh`；历次回归记录见 [03](03-metal-core-and-conformance.md)，T13 终局复核留待 T12 后。
+- 门禁：`./scripts/check.sh`；历次回归记录见 [03](03-metal-core-and-conformance.md)，T13 已按同候选 `check-b-final.log` 复用收口。
