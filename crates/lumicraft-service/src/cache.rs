@@ -205,6 +205,22 @@ impl WorkCache {
         self.stats
     }
 
+    /// Drop an offscreen cache owner's reference, leaving the current photo
+    /// warm and never revoking an in-flight holder's lease.
+    pub(crate) fn retain_current(&mut self, current: Option<&str>) {
+        let victims: Vec<_> = self
+            .entries
+            .keys()
+            .filter(|key| Some(key.as_str()) != current)
+            .cloned()
+            .collect();
+        for key in victims {
+            self.drop_entry(&key);
+            self.stats.evictions += 1;
+        }
+        self.lru.retain(|key| Some(key.as_str()) == current);
+    }
+
     pub fn clear(&mut self) {
         let keys: Vec<String> = self.entries.keys().cloned().collect();
         for key in keys {

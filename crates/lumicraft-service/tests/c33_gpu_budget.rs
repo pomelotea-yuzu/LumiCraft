@@ -38,35 +38,33 @@ fn metal_or_none() -> Option<MetalLensKernel> {
     }
 }
 
-/// 行带执行的窗口等价式：请求级整图快照（16B/px）+ 带 + 双 pad 行的
-/// `src_in`/`depth` + 带内 `src_out` + 固定参数。
+/// Each native allocation can round to a page; only prior original halo
+/// rows are saved in addition to input/depth/output rows.
 fn expect_window(w: u32, h: u32) -> u64 {
     let rows = h.min(64);
     let pad = lumicraft_core::max_blur_radius(w, h) + 2;
-    let buf = (rows + 2 * pad).min(h.max(1));
-    u64::from(w) * u64::from(h) * 16
-        + u64::from(w) * u64::from(buf) * 16
-        + u64::from(w) * u64::from(buf) * 4
-        + u64::from(w) * u64::from(rows) * 16
-        + 9 * 4
-        + 16 * 2 * 4
+    let buf = (rows + 2 * pad).min(h);
+    let page = |n: u32, pix: u64| (u64::from(w) * u64::from(n) * pix).div_ceil(16384) * 16384;
+    page(buf, 16) + page(buf, 4) + page(rows, 16) + page(pad.min(h), 16) + 2 * 16384
 }
 
 #[test]
 fn work_window_formula_is_bounded_and_checked() {
-    // T05/D3 行带执行：设备侧窗口与图宽线性、与带高固定；请求级快照为 16B/px。
     assert_eq!(lens_work_window_bytes(8, 4), Some(expect_window(8, 4)));
     assert_eq!(
         lens_work_window_bytes(300, 160),
         Some(expect_window(300, 160))
     );
-    // 24MP 级：整图快照（≈387MB）+ 设备侧行带窗（≈26MB）远低于整图双缓冲+深度的旧窗。
     let big = lens_work_window_bytes(6000, 4032).unwrap();
-    assert!(
-        big < 480 * 1024 * 1024,
-        "24MP 行带工作窗（含快照）应 < 480 MiB，实际 {big}"
+    assert_eq!(
+        lens_work_window_bytes(6000, 5000).unwrap(),
+        lens_work_window_bytes(6000, 6000).unwrap(),
+        "large heights no longer materialize an extra O frame"
     );
-    // 溢出：整图快照项在极大输入下被 checked 拒绝。
+    assert!(
+        big < 64 * 1024 * 1024,
+        "24MP 工作窗必须保持在有界行存储内: {big}"
+    );
     assert_eq!(lens_work_window_bytes(u32::MAX, u32::MAX), None);
 }
 
@@ -133,5 +131,43 @@ fn contention_is_distinct_from_hard_limit() {
     kernel
         .apply(&mut src, &depth, &guide, 8, 4, 0.7, 100)
         .expect("争用解除后应恢复执行");
+    assert_eq!(budget.snapshot().work, 0);
+}
+
+#[test]
+fn native_stop_after_first_command_settles_never_touches_the_next_window() {
+    use std::cell::Cell;
+    let kernel = MetalLensKernel::new().expect("native Metal required");
+    let budget = Arc::new(ResourceBudget::new(tiny_config(64 * 1024 * 1024)));
+    let kernel = kernel.with_budget(Arc::clone(&budget));
+    let (mut src, mut depth, guide) = fixture(120, 130);
+    for (index, d) in depth.iter_mut().enumerate() {
+        *d = if index % 121 < 40 { 0.08 } else { 0.9 };
+        src[index * 4] = if index % 2 == 0 { 0.08 } else { 0.9 };
+    }
+    let original = src.clone();
+    let checks = Cell::new(0);
+    // Rust preflight, native preflight, prepare first band, pre-submit,
+    // then after the first command has really completed but before readback.
+    let stop = || {
+        let next = checks.get() + 1;
+        checks.set(next);
+        if next == 5 {
+            assert!(
+                budget.snapshot().work > 0,
+                "completed native command is still leased"
+            );
+        }
+        next >= 5
+    };
+    assert_eq!(
+        kernel.apply_controlled(&mut src, &depth, &guide, 120, 130, 0.8, 100, Some(&stop)),
+        Err(LensExecError::Cancelled)
+    );
+    assert_eq!(checks.get(), 5, "do not advance to the next band");
+    assert_eq!(
+        src, original,
+        "late result must not be read back into the producer result"
+    );
     assert_eq!(budget.snapshot().work, 0);
 }

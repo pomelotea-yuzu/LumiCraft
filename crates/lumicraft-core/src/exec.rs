@@ -522,6 +522,26 @@ pub fn execute_plan_with_stages(
     max_pixels: u64,
     stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
+    execute_plan_with_cancel(
+        plan,
+        input,
+        max_pixels,
+        stages,
+        stages.and_then(|s| s.cancel),
+    )
+}
+
+/// Pass a cancellation predicate even when there is no neighbourhood stage.
+///
+/// # Errors
+/// The same errors as [`execute_plan_with_stages`], including cancellation.
+pub fn execute_plan_with_cancel(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    max_pixels: u64,
+    stages: Option<&SourceStages<'_>>,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<WorkingImage, ExecError> {
     let composition = Composition::of(plan);
     let has_composition = composition.composition.as_ref().is_some_and(|binding| {
         !binding.is_empty()
@@ -543,6 +563,7 @@ pub fn execute_plan_with_stages(
             max_pixels,
             stages,
             has_composition,
+            cancel,
         );
     }
     // C20（D3）：有生效胶片段时先于形变 Fit／合成整图分派，统一走完整 O 格生产者。
@@ -596,6 +617,7 @@ fn lens_grid_coord(
 /// 照片层放置缩放的散景比例跟随 O 格，与 D3 一致）。无有效深度的接收点旁路该点。
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     clippy::cast_precision_loss,
     reason = "与既有完整 O 格生产者共用同源参数；O→深度格的坐标换算受有界尺寸钳制"
 )]
@@ -606,47 +628,54 @@ pub(crate) fn execute_lens_plan(
     max_pixels: u64,
     stages: Option<&SourceStages<'_>>,
     has_composition: bool,
+    cancel: Option<&dyn Fn() -> bool>,
 ) -> Result<WorkingImage, ExecError> {
+    let stopped = || cancel.is_some_and(|f| f());
+    if stopped() {
+        return Err(ExecError::Cancelled);
+    }
     let lens = composition
         .lens
         .as_ref()
         .ok_or(ExecError::Composition("lens_object"))?;
     // 1) 完整 O 格照片帧（与胶片路径同源；主体裁切在 S 阶段先乘 alpha）。
-    let cut_input;
-    let input = if has_composition {
-        let binding = composition
-            .composition
-            .as_ref()
-            .ok_or(ExecError::Composition("lens_object"))?;
-        if let Some(subject) = binding.subject.as_ref() {
-            cut_input = {
-                let mut copy = input.clone();
-                let pixels = input.width() as usize * input.height() as usize;
-                let samples = copy.as_slice_mut();
-                let width = input.width();
-                for index in 0..pixels {
-                    let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
-                    let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
-                    samples[index * 4 + 3] =
-                        subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
-                }
-                copy
-            };
-            &cut_input
+    let mut o_frame = {
+        let cut_input;
+        let input = if has_composition {
+            let binding = composition
+                .composition
+                .as_ref()
+                .ok_or(ExecError::Composition("lens_object"))?;
+            if let Some(subject) = binding.subject.as_ref() {
+                cut_input = {
+                    let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
+                    let pixels = input.width() as usize * input.height() as usize;
+                    let samples = copy.as_slice_mut();
+                    let width = input.width();
+                    for index in 0..pixels {
+                        let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
+                        let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
+                        samples[index * 4 + 3] =
+                            subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
+                    }
+                    copy
+                };
+                &cut_input
+            } else {
+                input
+            }
         } else {
             input
-        }
-    } else {
-        input
+        };
+        execute_with(
+            input,
+            composition,
+            &RenderTarget::Full,
+            max_pixels,
+            SampleStage::of(plan.config()),
+            stages,
+        )?
     };
-    let mut o_frame = execute_with(
-        input,
-        composition,
-        &RenderTarget::Full,
-        max_pixels,
-        SampleStage::of(plan.config()),
-        stages,
-    )?;
     crate::lens_metrics::prefix_builds();
     // 2) 深度场：把规范深度格采样到 O 格每点。
     let (ow, oh) = (o_frame.width(), o_frame.height());
@@ -654,9 +683,14 @@ pub(crate) fn execute_lens_plan(
         return Err(ExecError::Composition("lens_frame"));
     }
     let pixels = ow as usize * oh as usize;
-    let mut depth_field = vec![-1.0f32; pixels];
-    let mut guide_field = vec![0.0f32; pixels];
+    let mut depth_field = crate::work::storage::FloatSamples::filled(pixels, -1.0)
+        .map_err(|_| ExecError::Composition("lens_work_allocation"))?;
+    let guide_field = crate::work::storage::FloatSamples::filled(pixels, 0.5)
+        .map_err(|_| ExecError::Composition("lens_work_allocation"))?;
     for y in 0..oh as usize {
+        if y.is_multiple_of(64) && stopped() {
+            return Err(ExecError::Cancelled);
+        }
         for x in 0..ow as usize {
             // 深度只在 rect 有效带内（等比缩放 + 铺边）：O 格比例先换到带内格坐标，
             // 直接乘整格宽高会把竖图两侧对到铺边、整图按整格错位。
@@ -670,7 +704,6 @@ pub(crate) fn execute_lens_plan(
             ) {
                 depth_field[y * ow as usize + x] = d;
             }
-            guide_field[y * ow as usize + x] = 0.5;
         }
     }
     // 3) 深度虚化（颜色线性域；合成前）。焦点是深度栅格归一化坐标，直接用于 O 格比例。
@@ -678,7 +711,7 @@ pub(crate) fn execute_lens_plan(
     // 见证：有效核心一次求值；上传/快照量按 src+depth+guide 的 f32 字节估计。
     crate::lens_metrics::core_evaluations();
     crate::lens_metrics::add_uploaded_bytes((pixels as u64) * 4 * 4 + (pixels as u64) * 4 * 2);
-    crate::lens_exec::apply(
+    crate::lens_exec::apply_with_cancel(
         o_frame.as_slice_mut(),
         &depth_field,
         &guide_field,
@@ -686,15 +719,22 @@ pub(crate) fn execute_lens_plan(
         oh,
         lens.focus_depth,
         lens.strength_percent,
+        cancel,
     )
     .map_err(|error| match error {
         // 暂态：命令/读回失败与预算争用可按原票重试；硬超限/设备不可用/形状不可重试。
+        crate::LensExecError::Cancelled => ExecError::Cancelled,
         crate::LensExecError::Backend => ExecError::Composition("lens_backend_retryable"),
         crate::LensExecError::Contended => ExecError::Composition("lens_contended"),
         crate::LensExecError::OverLimit => ExecError::Composition("lens_over_limit"),
         crate::LensExecError::Unavailable => ExecError::Composition("lens_unavailable"),
         crate::LensExecError::Shape => ExecError::Composition("lens_shape"),
     })?;
+    if stopped() {
+        return Err(ExecError::Cancelled);
+    }
+    drop(depth_field);
+    drop(guide_field);
     // 4) O 格合成（可选）。
     if has_composition {
         let binding = composition
@@ -727,7 +767,7 @@ fn execute_film_plan(
         let binding = composition.composition.as_ref().ok_or(ExecError::Film)?;
         if let Some(subject) = binding.subject.as_ref() {
             cut_input = {
-                let mut copy = input.clone();
+                let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
                 let pixels = input.width() as usize * input.height() as usize;
                 let samples = copy.as_slice_mut();
                 let width = input.width();
@@ -817,7 +857,7 @@ fn execute_film_band(
         && let Some(subject) = binding.subject.as_ref()
     {
         cut_input = {
-            let mut copy = input.clone();
+            let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
             let pixels = input.width() as usize * input.height() as usize;
             let samples = copy.as_slice_mut();
             let width = input.width();
@@ -832,34 +872,8 @@ fn execute_film_band(
     } else {
         input
     };
-    // 扩张带上的 O 照片帧。
-    let mut band = execute_with(
-        input,
-        composition,
-        &RenderTarget::Region(PixelRegion {
-            x: 0,
-            y: read_y0,
-            width: frame.width,
-            height: read_rows,
-        }),
-        u64::MAX,
-        stage,
-        stages,
-    )?;
-    // O 格合成（可选），按全局 O 坐标，层变换不因带边改变。
-    if let Some(binding) = composition.composition.as_ref()
-        && !binding.is_empty()
-        && binding.stack.enabled
-    {
-        crate::composition::compose_stack_on_o_band(
-            band.as_slice_mut(),
-            frame.width,
-            frame.height,
-            read_y0,
-            binding,
-        )
-        .map_err(ExecError::Composition)?;
-    }
+    let mut band =
+        execute_placed_o_rows(input, composition, frame, read_y0, read_rows, stage, stages)?;
     // 胶片按全局 O 原点施加；halo 行只用于邻域卷积，不进入结果。
     crate::apply_film_at(
         band.as_slice_mut(),
@@ -910,7 +924,7 @@ fn execute_composed_plan(
     let cut_input;
     let input = if let Some(subject) = binding.subject.as_ref() {
         cut_input = {
-            let mut copy = input.clone();
+            let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
             let pixels = input.width() as usize * input.height() as usize;
             let samples = copy.as_slice_mut();
             let width = input.width();
@@ -1049,6 +1063,19 @@ pub fn produce_lens_shared_frame(
     input: &WorkingImage,
     stages: Option<&SourceStages<'_>>,
 ) -> Result<LensSharedFrame, ExecError> {
+    produce_lens_shared_frame_with_cancel(plan, input, stages, stages.and_then(|s| s.cancel))
+}
+
+/// Full lens production with a request stop flag independent of source stages.
+///
+/// # Errors
+/// The same errors as [`produce_lens_shared_frame`], including cancellation.
+pub fn produce_lens_shared_frame_with_cancel(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    stages: Option<&SourceStages<'_>>,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<LensSharedFrame, ExecError> {
     let composition = Composition::of(plan);
     if !composition
         .lens
@@ -1062,7 +1089,15 @@ pub fn produce_lens_shared_frame(
         .as_ref()
         .is_some_and(|b| !b.is_empty() && b.stack.enabled);
     crate::lens_metrics::produce_calls();
-    let image = execute_lens_plan(plan, input, &composition, u64::MAX, stages, has_comp)?;
+    let image = execute_lens_plan(
+        plan,
+        input,
+        &composition,
+        u64::MAX,
+        stages,
+        has_comp,
+        cancel,
+    )?;
     Ok(LensSharedFrame { image })
 }
 
@@ -1146,7 +1181,15 @@ fn execute_full_band_with(
             .composition
             .as_ref()
             .is_some_and(|b| !b.is_empty() && b.stack.enabled);
-        let full = execute_lens_plan(plan, input, &composition, u64::MAX, stages, has_comp)?;
+        let full = execute_lens_plan(
+            plan,
+            input,
+            &composition,
+            u64::MAX,
+            stages,
+            has_comp,
+            stages.and_then(|s| s.cancel),
+        )?;
         let (fw, fh) = (full.width(), full.height());
         if first_row >= fh || first_row.checked_add(rows).is_none_or(|end| end > fh) {
             return Err(ExecError::RegionOutside {
@@ -1231,7 +1274,7 @@ fn execute_composed_band(
     let cut_input;
     let input = if let Some(subject) = binding.subject.as_ref() {
         cut_input = {
-            let mut copy = input.clone();
+            let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
             let width = input.width();
             let pixels = width as usize * input.height() as usize;
             let samples = copy.as_slice_mut();
@@ -1264,19 +1307,73 @@ fn execute_composed_band(
             bounds: (frame.width, frame.height),
         });
     }
-    let mut band = execute_with(
-        input,
-        composition,
-        &RenderTarget::Region(PixelRegion {
-            x: 0,
-            y: first_row,
-            width: frame.width,
-            height: rows,
-        }),
-        u64::MAX,
-        stage,
-        stages,
-    )?;
+    let _ = plan;
+    execute_placed_o_rows(input, composition, frame, first_row, rows, stage, stages)
+}
+
+/// Fetch the phase-correct photo samples required by this destination strip.
+/// The renderer already reads its own source-stage/warp footprint for the
+/// selected O region. Placement adds only its inverse-mapped O rows, not the
+/// whole image or a second lens render. Film callers pass their expanded halo.
+fn execute_placed_o_rows(
+    input: &WorkingImage,
+    composition: &Composition,
+    frame: Extent,
+    first_row: u32,
+    rows: u32,
+    stage: SampleStage<'_>,
+    stages: Option<&SourceStages<'_>>,
+) -> Result<WorkingImage, ExecError> {
+    let render = |y, h| {
+        execute_with(
+            input,
+            composition,
+            &RenderTarget::Region(PixelRegion {
+                x: 0,
+                y,
+                width: frame.width,
+                height: h,
+            }),
+            u64::MAX,
+            stage,
+            stages,
+        )
+    };
+    let Some(binding) = composition
+        .composition
+        .as_ref()
+        .filter(|b| b.stack.enabled && !b.is_empty())
+    else {
+        return render(first_row, rows);
+    };
+    if let Some(placement) = crate::composition::photo_placement(binding) {
+        let read = crate::composition::photo_source_rows(
+            frame.width,
+            frame.height,
+            first_row,
+            rows,
+            placement,
+        );
+        let photo = read
+            .map(|r| render(r.start, r.end - r.start).map(|p| (p, r.start)))
+            .transpose()?;
+        let len =
+            crate::work::estimate_bytes(frame.width, rows).map_err(|_| ExecError::Overflow)? / 4;
+        let stride = frame.width as usize * 4;
+        let mut band = WorkingImage::from_samples(frame.width, rows, stride, vec![0.0; len])
+            .map_err(|_| ExecError::Overflow)?;
+        crate::composition::compose_with_photo_rows(
+            band.as_slice_mut(),
+            frame.width,
+            frame.height,
+            first_row,
+            binding,
+            photo.as_ref().map(|(p, y)| (p.as_slice(), *y)),
+        )
+        .map_err(ExecError::Composition)?;
+        return Ok(band);
+    }
+    let mut band = render(first_row, rows)?;
     crate::composition::compose_stack_on_o_band(
         band.as_slice_mut(),
         frame.width,
@@ -1285,7 +1382,6 @@ fn execute_composed_band(
         binding,
     )
     .map_err(ExecError::Composition)?;
-    let _ = plan;
     Ok(band)
 }
 
@@ -1416,7 +1512,7 @@ fn execute_with_units(
         match target {
             RenderTarget::Full => {
                 require_budget(bounds, max_pixels)?;
-                return Ok(input.clone());
+                return input.try_clone().map_err(|_| ExecError::Overflow);
             }
             RenderTarget::Region(region) => {
                 validate_region(*region, bounds)?;
@@ -1427,7 +1523,7 @@ fn execute_with_units(
                 let out = fit_extent(bounds, *width, *height);
                 if out == bounds {
                     require_budget(bounds, max_pixels)?;
-                    return Ok(input.clone());
+                    return input.try_clone().map_err(|_| ExecError::Overflow);
                 }
                 require_budget(out, max_pixels)?;
                 return scale_window(input, frame, out, &local, SampleStage::NONE);
@@ -1536,12 +1632,10 @@ fn take_window(
     local: &LocalOps,
     stage: SampleStage<'_>,
 ) -> Result<WorkingImage, ExecError> {
-    let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
-        .map_err(|_| ExecError::Overflow)?;
-    let len = stride
-        .checked_mul(usize::try_from(region.height).map_err(|_| ExecError::Overflow)?)
-        .ok_or(ExecError::Overflow)?;
-    let mut out = vec![0f32; len];
+    let mut output =
+        WorkingImage::zeros(region.width, region.height).map_err(|_| ExecError::Overflow)?;
+    let stride = output.stride();
+    let out = output.as_slice_mut();
     for row in 0..region.height as usize {
         // 行号要从区域的 y 起点算起，否则会取到从第 0 行开始的错位切片
         let src_start =
@@ -1590,8 +1684,7 @@ fn take_window(
             dst[3] = s[3];
         }
     }
-    WorkingImage::from_samples(region.width, region.height, stride, out)
-        .map_err(|_| ExecError::Overflow)
+    Ok(output)
 }
 
 /// 有构图角时的执行（设计 §D4）。

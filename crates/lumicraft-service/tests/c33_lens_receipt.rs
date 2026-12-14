@@ -84,7 +84,7 @@ impl DepthProvider for SyntheticDepth {
 }
 
 fn service(root: &Path, with_lens: bool) -> EditorService {
-    let s = EditorService::new();
+    let s = EditorService::with_observe(true);
     s.attach_archive(&root.join("workspace")).unwrap();
     let img = root.join("sample.png");
     fixture_png(&img);
@@ -166,75 +166,135 @@ fn run_fit_preview(s: &EditorService, seq: u64) {
     let task = match decision {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
     };
-    s.execute_preview(&task).expect("fit preview");
+    let completion = s.complete_preview(task.token, s.execute_preview(&task));
+    assert!(completion.events.iter().any(|event| matches!(
+        event,
+        lumicraft_service::preview::PreviewEvent::FrameAccepted(_)
+    )));
 }
 
-/// T08 · 出片与准确预览的实际派工都带后端身份；CPU 参照如实标注；无散景旁路不产生。
+fn assert_pair(
+    service: &EditorService,
+    stage: &str,
+    endpoint: &str,
+    select: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let events = service.trace_events();
+    let (producer, detail) = events
+        .iter()
+        .filter(|event| event.stage == stage)
+        .map(|event| (event, serde_json::from_str(&event.detail).unwrap()))
+        .find(|(_, detail)| select(detail))
+        .unwrap();
+    assert!(producer.task_id.is_some());
+    assert!(events.iter().any(|event| event.stage == endpoint
+        && event.detail == producer.detail
+        && event.task_id == producer.task_id
+        && event.seq == producer.seq
+        && event.source_id == producer.source_id));
+    detail
+}
+
 #[test]
-fn receipts_carry_backend_identity_for_export_and_preview() {
+fn receipts_follow_completed_core_to_accepted_preview_and_published_attempt() {
     let root = dir("receipts");
     let s = service(&root, true);
     let out = root.join("out");
     std::fs::create_dir_all(&out).unwrap();
-    // 出片：线程级命名后端执行，冻结 Fit2048 走共享生产者并出回执。
     let BatchStart::Accepted(batch) = s.export_begin(&frozen_request(&s, &out)).unwrap() else {
         panic!("批项应被接纳");
     };
-    let kernel: Arc<dyn LensBlurKernel> =
-        Arc::new(NamedBackend("lens-kernel:metal:receipt:src9:Apple M5 Pro"));
-    let done = lumicraft_core::with_lens_kernel(kernel, || s.export_drive(batch.id)).unwrap();
-    assert!(
-        matches!(done.items[0].state, BatchItemState::Published { .. }),
-        "冻结票应发布: {:?}",
-        done.items[0].state
-    );
-    let events = s.trace_events();
-    let receipts: Vec<_> = events
-        .iter()
-        .filter(|event| event.stage == "lens-exec")
-        .collect();
-    assert!(
-        receipts.iter().any(|event| {
-            event.detail.contains("route=export")
-                && event.detail.contains("lens-kernel:metal:receipt:src9")
-                && event.detail.contains("target=fit")
-                && event.detail.contains("out=")
-        }),
-        "出片回执须带执行身份与目标: {receipts:?}"
-    );
-    // 预览：同一命名后端，回执 route=preview。
-    let kernel: Arc<dyn LensBlurKernel> =
-        Arc::new(NamedBackend("lens-kernel:metal:receipt:src9:Apple M5 Pro"));
+    let kernel: Arc<dyn LensBlurKernel> = Arc::new(NamedBackend("lens-kernel:test:receipt"));
+    let done =
+        lumicraft_core::with_lens_kernel(Arc::clone(&kernel), || s.export_drive(batch.id)).unwrap();
+    assert!(matches!(
+        done.items[0].state,
+        BatchItemState::Published { .. }
+    ));
+    let export = assert_pair(&s, "lens-exec", "lens-published", |r| {
+        r["route"] == "export"
+    });
+    assert_eq!(export["ticket"]["batchId"], batch.id);
+    assert_eq!(export["ticket"]["photoId"], done.items[0].photo_id);
+    assert_eq!(export["ticket"]["attempt"], 1);
+    assert_eq!(export["target"]["mode"], "fit");
+    assert_eq!(export["core"]["width"], 64);
+    assert_eq!(export["core"]["completed"], 1);
+    assert_eq!(export["core"]["backend"], "lens-kernel:test:receipt");
+
     lumicraft_core::with_lens_kernel(kernel, || run_fit_preview(&s, 1));
-    let events = s.trace_events();
-    assert!(
-        events.iter().any(|event| event.stage == "lens-exec"
-            && event.detail.contains("route=preview")
-            && event.detail.contains("lens-kernel:metal:receipt:src9")),
-        "预览回执须带执行身份"
+    let preview = assert_pair(&s, "lens-exec", "lens-accepted", |r| {
+        r["route"] == "preview"
+    });
+    assert_eq!(preview["ticket"]["seq"], 1);
+    assert_eq!(preview["output"]["width"], 32);
+    assert_eq!(
+        preview["core"]["width"], 64,
+        "核定义在完整 O 网格而非 Fit 交付尺寸"
     );
-    // CPU 参照：无后端安装时如实标注 backend=cpu。
+    assert_ne!(preview["execution"], export["execution"]);
+
     run_fit_preview(&s, 2);
-    let events = s.trace_events();
-    assert!(
-        events.iter().any(|event| event.stage == "lens-exec"
-            && event.detail.contains("route=preview")
-            && event.detail.contains("backend=cpu")),
-        "CPU 参照须如实标注"
-    );
-    // 合法旁路：无生效散景不产生任何执行回执。
-    let bypass_root = dir("bypass");
-    let plain = service(&bypass_root, false);
-    let before = plain
-        .trace_events()
-        .iter()
-        .filter(|event| event.stage == "lens-exec")
-        .count();
+    let cpu = assert_pair(&s, "lens-exec", "lens-accepted", |r| {
+        r["ticket"]["seq"] == 2
+    });
+    assert_eq!(cpu["core"]["backend"], "lens-kernel:cpu:1");
+
+    let plain = service(&dir("bypass"), false);
     run_fit_preview(&plain, 1);
-    let after = plain
-        .trace_events()
-        .iter()
-        .filter(|event| event.stage == "lens-exec")
-        .count();
-    assert_eq!(after, before, "无散景旁路不得产生执行回执");
+    let bypass = assert_pair(&plain, "lens-bypass", "lens-accepted", |r| {
+        r["route"] == "preview"
+    });
+    assert_eq!(bypass["outcome"], "bypass");
+    assert!(bypass.get("core").is_none());
+    assert!(
+        !plain
+            .trace_events()
+            .iter()
+            .any(|event| event.stage == "lens-exec")
+    );
+}
+
+#[test]
+fn comparison_pairs_same_intent_on_two_sides_to_their_own_frozen_revisions() {
+    use lumicraft_service::VariantRequest;
+    let s = service(&dir("compare-identity"), true);
+    let first = s.variant_info().unwrap();
+    let workspace = s.workspace_snapshot().unwrap();
+    let second = s
+        .variant_save_as(VariantRequest {
+            workspace_id: workspace.id,
+            photo_id: workspace.current.unwrap(),
+            activation_id: s.activation_id(),
+            variant_id: Some(first.variant_id.clone()),
+            name: Some("侧 B".into()),
+            abandon: false,
+            target_variant_id: None,
+        })
+        .unwrap();
+    // A keeps actual lens; B keeps an independent confirmed revision with legal bypass.
+    s.set_depth_settings(false, 60).unwrap();
+    let _ = s.flush_saves(std::time::Duration::from_secs(2));
+    let open = s
+        .compare_open(&first.variant_id, &second.variant.variant_id)
+        .unwrap();
+    let target = RenderTarget::Fit {
+        width: 32,
+        height: 24,
+    };
+    for (side, info, stage) in [(0, open.left, "lens-exec"), (1, open.right, "lens-bypass")] {
+        let data = s.compare_frame(open.session_id, side, 7, target).unwrap();
+        let (wire, _) = lumicraft_service::decode_compare(&data).unwrap();
+        let detail = assert_pair(&s, stage, "lens-accepted", |r| r["ticket"]["side"] == side);
+        assert_eq!(detail["planId"], wire.plan_id);
+        assert_eq!(detail["ticket"]["sessionId"], wire.session_id);
+        assert_eq!(detail["ticket"]["intent"], wire.intent);
+        assert_eq!(detail["ticket"]["variantId"], info.variant_id);
+        assert_eq!(
+            detail["ticket"]["revisionToken"].as_str(),
+            info.revision_token.as_deref()
+        );
+        assert_eq!(detail["revision"], info.revision);
+        assert!(s.release_frame(&format!("compare:{}:{side}:7", open.session_id)));
+    }
 }

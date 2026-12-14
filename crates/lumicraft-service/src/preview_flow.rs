@@ -6,6 +6,7 @@ use super::{
     ServiceError, TaskClass, TaskPriority, ViewportSignature, lock, observed_document, preview,
     to_srgb8,
 };
+use crate::{lens::LensTrace, trace::TraceContext};
 use std::time::Duration;
 
 impl EditorService {
@@ -443,7 +444,7 @@ impl EditorService {
         // C32：交互类工作位准入。demand 不预留字节——工作图的分配前计费与最后持有
         // 退租由 C31 既有路径负责（C08 峰值判据以此为准），准入只协调工作位与排队，
         // 避免与既有租约双重计费或抬高峰值。permit 离开作用域即归还工作位。
-        let _permit = self.admit_task(
+        let permit = self.admit_task(
             TaskClass::Interactive,
             format!("canvas:{}", task.identity.source_id),
             Vec::new(),
@@ -452,23 +453,42 @@ impl EditorService {
         )?;
         // 被新请求取代时不再白算：块之间与修补候选之间都可中止。
         let superseded = || lock(&self.preview).is_ok_and(|gate| gate.is_superseded(task));
-        let delivered = self.render(
-            &session.source,
-            &bytes,
-            &task.snapshot,
-            task.target,
-            &task.plan_id,
-            &task.inputs,
-            Some(&superseded),
-            task.analysis_binding.as_ref(),
-            task.local_lut.as_ref(),
-            task.person.as_ref().map(|attachment| &attachment.binding),
-            task.skin.as_ref().map(|attachment| &attachment.binding),
-            task.warp.as_ref().map(|attachment| &attachment.binding),
-            task.makeup.as_ref().map(|attachment| &attachment.binding),
-            task.auto.as_ref(),
-            task.lens.as_ref(),
-        )?;
+        let trace = self.lens_trace(
+            TraceContext::source(task.identity.source_id.clone()).with_seq(task.seq).with_task(permit.id().get()),
+            "preview", &task.plan_id, task.snapshot.revision, task.target,
+            || serde_json::json!({"seq": task.seq, "token": task.token,
+                "editGeneration": task.identity.edit_generation, "viewGeneration": task.identity.view_generation}),
+        );
+        let (delivered, core) = LensTrace::capture(trace.as_ref(), || {
+            self.render(
+                &session.source,
+                &bytes,
+                &task.snapshot,
+                task.target,
+                &task.plan_id,
+                &task.inputs,
+                Some(&superseded),
+                task.analysis_binding.as_ref(),
+                task.local_lut.as_ref(),
+                task.person.as_ref().map(|attachment| &attachment.binding),
+                task.skin.as_ref().map(|attachment| &attachment.binding),
+                task.warp.as_ref().map(|attachment| &attachment.binding),
+                task.makeup.as_ref().map(|attachment| &attachment.binding),
+                task.auto.as_ref(),
+                task.lens.as_ref(),
+            )
+        });
+        let delivered = delivered?;
+        let lens_receipt = trace.map(|trace| {
+            trace.finish(
+                self.trace(),
+                task.lens
+                    .as_ref()
+                    .is_some_and(|lens| lens.ops.is_effective()),
+                (delivered.image.width(), delivered.image.height()),
+                core,
+            )
+        });
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。
         let expected = u64::from(delivered.image.width())
@@ -490,6 +510,7 @@ impl EditorService {
             plan_id: task.plan_id.clone(),
             pixels,
             lease: Some(std::sync::Arc::new(lease)),
+            lens_receipt,
         })
     }
 
@@ -501,7 +522,7 @@ impl EditorService {
         outcome: Result<PreviewFrame, ServiceError>,
     ) -> PreviewCompletion {
         let generation = lock(&self.state).map_or(0, |state| state.analysis.generation);
-        match lock(&self.preview) {
+        let completion = match lock(&self.preview) {
             Ok(mut gate) => gate.complete(token, outcome, generation),
             Err(_) => PreviewCompletion {
                 events: vec![preview::PreviewEvent::Discarded {
@@ -509,6 +530,14 @@ impl EditorService {
                     reason: preview::RejectReason::UnknownToken,
                 }],
             },
+        };
+        for event in &completion.events {
+            if let preview::PreviewEvent::FrameAccepted(frame) = event
+                && let Some(receipt) = &frame.lens_receipt
+            {
+                receipt.delivered(self.trace(), "lens-accepted");
+            }
         }
+        completion
     }
 }

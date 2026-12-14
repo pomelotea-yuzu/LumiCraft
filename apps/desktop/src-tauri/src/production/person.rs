@@ -16,11 +16,19 @@ fn default_exposure() -> f32 {
 }
 
 #[tauri::command]
-pub fn prod_person_detect(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
-    let detection = state
-        .service
-        .request_person_candidates()
-        .map_err(|e| state.fail(e))?;
+pub async fn prod_person_detect(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    // A real Vision call must not occupy the IPC lane used by local gestures.
+    // The service owns admission, and rejects publication after stale activation.
+    let service = Arc::clone(&state.service);
+    let detection = tauri::async_runtime::spawn_blocking(move || {
+        service.request_person_candidates_at(activation)
+    })
+    .await
+    .map_err(|_| state.fail(ServiceError::Fault("person.worker")))?
+    .map_err(|e| state.fail(e))?;
     serde_json::to_value(detection).map_err(|e| e.to_string())
 }
 

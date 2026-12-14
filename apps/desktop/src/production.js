@@ -1326,10 +1326,12 @@ function syncPersonPanel() {
 }
 
 async function detectPerson() {
+  const activation = state.activationId;
   personDetectEl.disabled = true;
   personStatusEl.textContent = "正在本机检测人物候选…";
   try {
-    const detected = await invoke("prod_person_detect");
+    const detected = await invoke("prod_person_detect", { activation });
+    if (activation !== state.activationId) return;
     const candidates = detected?.candidates ?? [];
     state.person = {
       candidates,
@@ -1341,6 +1343,7 @@ async function detectPerson() {
     syncPersonPanel();
     drawOverlay();
   } catch (error) {
+    if (activation !== state.activationId) return;
     const code = String(error?.message ?? error ?? "");
     const messages = {
       "person.no_person": "没有检出人物；可用手工局部工具。",
@@ -1351,7 +1354,7 @@ async function detectPerson() {
     state.person = { candidates: [], handle: null, status: messages[code] ?? code };
     syncPersonPanel();
   } finally {
-    personDetectEl.disabled = state.compare || state.serviceFrozen;
+    if (activation === state.activationId) personDetectEl.disabled = state.compare || state.serviceFrozen;
   }
 }
 
@@ -1956,6 +1959,7 @@ async function requestPreview() {
         intent: state.gesture?.intent ?? 0, seq: meta.seq,
         phase: state.gesture ? "candidate" : "confirmed",
         generation: meta.editGeneration ?? report.editGeneration,
+        planId: meta.planId, revision: requestedRevision, viewGeneration: meta.viewGeneration,
         digest: frameDigest(), bytesMs: Math.round(tBytes - tSent), paintMs: Math.round(tDrawn - tBytes),
       });
       clearError();
@@ -4350,6 +4354,10 @@ function drawCompareSide(side, canvas, bytes, expected) {
     Math.round((canvas.width - meta.width) / 2),
     Math.round((canvas.height - meta.height) / 2),
   );
+  // Not an ACK or a render request: the actual pixels passed putImageData.
+  fix02("compare-draw", {
+    sessionId: meta.sessionId, side: meta.side, intent: meta.intent, planId: meta.planId,
+  });
 }
 
 async function refreshCompareFrames() {

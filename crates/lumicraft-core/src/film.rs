@@ -52,6 +52,7 @@ pub const FILM_SELECT_KEYS: [&str; 3] = [FILM_TEXTURE_KEY, FILM_GRAIN_KEY, FILM_
 /// 胶片段字段的校验失败原因，只作稳定诊断码，不携带用户数值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilmError {
+    AllocationFailed,
     /// 段版本未知。
     UnsupportedVersion(u32),
     /// 强度越出 0…100。
@@ -63,6 +64,7 @@ pub enum FilmError {
 impl core::fmt::Display for FilmError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::AllocationFailed => f.write_str("film.allocation"),
             Self::UnsupportedVersion(v) => write!(f, "film.version ({v})"),
             Self::StrengthOutOfRange => f.write_str("film.strength"),
             Self::NonFinite => f.write_str("film.non_finite"),
@@ -589,9 +591,13 @@ pub fn apply_film_at(
     if let Some(u) = ops.glow {
         let radius = glow_radius(full_width, full_height);
         let size = w * h;
-        let mut field = vec![0.0f32; size];
-        let mut tmp = vec![0.0f32; size];
-        let mut blurred = vec![0.0f32; size];
+        let zeroed = || {
+            crate::work::storage::FloatSamples::filled(size, 0.0)
+                .map_err(|_| FilmError::AllocationFailed)
+        };
+        let mut field = zeroed()?;
+        let mut tmp = zeroed()?;
+        let mut blurred = zeroed()?;
         for index in 0..size {
             field[index] = glow_field(frame, index * 4);
         }

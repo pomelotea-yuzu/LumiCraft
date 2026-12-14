@@ -261,3 +261,58 @@ fn template_expands_editable_layers() {
     assert!(!builtin_badge_content_id().is_empty());
     assert_eq!(builtin_badge_rgba().len(), 128 * 128 * 4);
 }
+
+#[test]
+fn absolute_placed_photo_interpolates_alpha_and_ignores_hidden_color() {
+    // 10×10 at 200%, center=(5.5,5.5): (0,0) reads source (2,2),
+    // (1,0) reads (2.5,2), (2,0) reads (3,2). Independent hand-calculated anchors.
+    let mut stack = CompositionStack::new();
+    let mut layer = photo();
+    layer.transform = LayerTransform {
+        center_x_permille: 550,
+        center_y_permille: 550,
+        scale_percent: 200,
+    };
+    stack.layers.push(layer);
+    let mut source = vec![0.0f32; 400];
+    source[88..92].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+    source[92..96].copy_from_slice(&[0.0, 1.0, 0.0, 0.0]);
+    let mut binding = CompositionBinding {
+        stack,
+        subject: None,
+        assets: Vec::new(),
+    };
+    let mut frame = source.clone();
+    compose_stack_on_o_grid(&mut frame, 10, 10, &binding).unwrap();
+    assert_eq!(
+        &frame[0..12],
+        &[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0]
+    );
+    assert!(
+        compose_stack_on_o_band(&mut frame[..40], 10, 10, 0, &binding).is_err(),
+        "a partial band cannot manufacture required source taps"
+    );
+    let mut at_edge = binding.clone();
+    at_edge.stack.layers[0].transform = LayerTransform {
+        center_x_permille: 550,
+        center_y_permille: 500,
+        scale_percent: 100,
+    };
+    let mut edge_pixels = vec![0.0; 400];
+    edge_pixels[0..4].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+    compose_stack_on_o_grid(&mut edge_pixels, 10, 10, &at_edge).unwrap();
+    assert_eq!(
+        &edge_pixels[..4],
+        &[1.0, 0.0, 0.0, 0.5],
+        "first tap outside the true photo edge is transparent"
+    );
+    binding
+        .stack
+        .layers
+        .insert(0, solid(2, [0.0, 0.0, 1.0], true));
+    compose_stack_on_o_grid(&mut source, 10, 10, &binding).unwrap();
+    assert_eq!(
+        &source[0..12],
+        &[1.0, 0.0, 0.0, 1.0, 0.5, 0.0, 0.5, 1.0, 0.0, 0.0, 1.0, 1.0]
+    );
+}

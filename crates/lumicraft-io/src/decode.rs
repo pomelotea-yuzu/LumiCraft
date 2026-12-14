@@ -425,6 +425,108 @@ fn check_dims(w: u32, h: u32, limits: &Limits) -> Result<(), IoError> {
     Ok(())
 }
 
+/// Uncompressed chunky RGB16 (C25's covered TIFF class) can be read a
+/// strip at a time. Never create both a full RGB16 decode and a full RGBA16
+/// widening copy. Other layouts keep the existing validated reader.
+fn striped_rgb16_tiff(
+    source: &SourceRef,
+    bytes: &VerifiedBytes,
+    limits: &Limits,
+) -> Result<Option<WorkingImage>, IoError> {
+    use tiff::decoder::{ChunkType, Decoder, DecodingResult};
+    use tiff::tags::Tag;
+    let invalid = || IoError::new(Stage::Decode, IoErrorCode::Corrupt);
+    let budget = || IoError::new(Stage::Budget, IoErrorCode::MemoryBudget);
+    let mut reader = Decoder::new(Cursor::new(bytes.bytes())).map_err(|_| invalid())?;
+    let (width, height) = reader.dimensions().map_err(|_| invalid())?;
+    if (width, height) != source.stored_size {
+        return Err(invalid());
+    }
+    if reader.get_chunk_type() != ChunkType::Strip
+        || reader.colortype().map_err(|_| invalid())? != tiff::ColorType::RGB(16)
+        || reader
+            .find_tag_unsigned::<u16>(Tag::Compression)
+            .map_err(|_| invalid())?
+            .unwrap_or(1)
+            != 1
+        || reader
+            .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)
+            .map_err(|_| invalid())?
+            .unwrap_or(1)
+            != 1
+        || reader
+            .find_tag_unsigned_vec::<u16>(Tag::SampleFormat)
+            .map_err(|_| invalid())?
+            .is_some_and(|values| values.iter().any(|v| *v != 1))
+    {
+        return Ok(None);
+    }
+    let strip_rows = reader
+        .find_tag_unsigned::<u32>(Tag::RowsPerStrip)
+        .map_err(|_| invalid())?
+        .unwrap_or(height);
+    if strip_rows == 0 {
+        return Err(invalid());
+    }
+    let strip_bytes = usize::try_from(u64::from(width) * u64::from(strip_rows.min(height)) * 6)
+        .map_err(|_| budget())?;
+    // Large single-strip files retain the existing codec behavior. On the
+    // bounded path both the typed strip and codec scratch fit the sample grant.
+    if strip_bytes > 4 * 1024 * 1024 || strip_rows >= height {
+        return Ok(None);
+    }
+    let mut strip_limits = tiff::decoder::Limits::default();
+    strip_limits.decoding_buffer_size = strip_bytes;
+    strip_limits.intermediate_buffer_size = strip_bytes;
+    let mut reader = reader.with_limits(strip_limits);
+    let count = reader.strip_count().map_err(|_| invalid())?;
+    if count != height.div_ceil(strip_rows) {
+        return Err(invalid());
+    }
+    let rotation = match (source.orientation, source.orientation_applied_by) {
+        (OrientationState::Declared(o), AppliedBy::Pending) => o,
+        _ => Orientation::Normal,
+    };
+    let (cw, ch) = rotation.oriented_size(width, height);
+    let profile = if matches!(&source.color, ColorLabel::Icc { .. }) {
+        Some(profile_from_bytes(bytes.bytes(), source.container)?)
+    } else {
+        None
+    };
+    let mut out = WorkingImage::with_limits(cw, ch, limits.max_pixels).map_err(|_| budget())?;
+    let mut row_storage = DecodingResult::U16(Vec::new());
+    for strip in 0..count {
+        let first = strip * strip_rows;
+        let rows = (height - first).min(strip_rows);
+        reader
+            .read_chunk_to_buffer(&mut row_storage, strip, width as usize * 6)
+            .map_err(|_| invalid())?;
+        let DecodingResult::U16(values) = &row_storage else {
+            return Err(invalid());
+        };
+        if values.len() != width as usize * rows as usize * 3 {
+            return Err(invalid());
+        }
+        for (i, pixel) in values.as_chunks::<3>().0.iter().enumerate() {
+            let x = u32::try_from(i % width as usize).map_err(|_| invalid())?;
+            let y = first + u32::try_from(i / width as usize).map_err(|_| invalid())?;
+            let (cx, cy) = rotation.stored_to_canonical(x, y, width, height);
+            let [red, green, blue] = rgb16_to_working(profile.as_ref(), *pixel);
+            if !out.set_pixel(cx, cy, [red, green, blue, 1.0]) {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn rgb16_to_working(profile: Option<&RgbProfile>, rgb: [u16; 3]) -> [f32; 3] {
+    match profile {
+        Some(p) => p.code16_to_linear_srgb(rgb),
+        None => rgb.map(|code| crate::icc::srgb_eotf(f32::from(code) / 65535.0)),
+    }
+}
+
 fn decode_to_rgba16(bytes: &[u8], container: Container) -> Result<(u32, u32, Vec<u16>), IoError> {
     let guessed = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -513,6 +615,11 @@ pub fn normalize_with(
     if source.container.is_raw() {
         return develop_raw_with(source, bytes, limits, RawSettings::default());
     }
+    if source.container == Container::Tiff
+        && let Some(work) = striped_rgb16_tiff(source, bytes, limits)?
+    {
+        return Ok(work);
+    }
     // HEIC 主项经平台适配层解码：样本是**源色彩空间码值**，ICC 由同一主项给出
     // （D2：平台已应用的变换由适配层记录；这里的变换全部来自源声明）
     let (w, h, samples, profile) = if source.container == Container::Heic {
@@ -561,21 +668,12 @@ pub fn normalize_with(
     };
     let (cw, ch) = rotation.map_or((w, h), |orientation| orientation.oriented_size(w, h));
     // 唯一一幅方向后浮点图：直接从存储方向样本按显示次序取值，不先建原方向再旋转
-    let mut buf = Vec::with_capacity(
-        usize::try_from(u64::from(cw) * u64::from(ch) * 4)
-            .map_err(|_| IoError::new(Stage::Geometry, IoErrorCode::DimensionOverflow))?,
-    );
+    let mut work = WorkingImage::with_limits(cw, ch, limits.max_pixels)
+        .map_err(|_| IoError::new(Stage::Budget, IoErrorCode::MemoryBudget))?;
+    let out = work.as_slice_mut();
     let convert = |codes: &[u16]| -> [f32; 4] {
-        let rgb = [codes[0], codes[1], codes[2]];
-        let lin = match &profile {
-            Some(p) => p.code16_to_linear_srgb(rgb),
-            None => [
-                crate::icc::srgb_eotf(f32::from(rgb[0]) / 65535.0),
-                crate::icc::srgb_eotf(f32::from(rgb[1]) / 65535.0),
-                crate::icc::srgb_eotf(f32::from(rgb[2]) / 65535.0),
-            ],
-        };
-        [lin[0], lin[1], lin[2], f32::from(codes[3]) / 65535.0]
+        let [red, green, blue] = rgb16_to_working(profile.as_ref(), [codes[0], codes[1], codes[2]]);
+        [red, green, blue, f32::from(codes[3]) / 65535.0]
     };
     match rotation {
         Some(orientation) => {
@@ -584,22 +682,23 @@ pub fn normalize_with(
                     let (source_x, source_y) =
                         orientation.canonical_to_stored(canonical_x, canonical_y, cw, ch);
                     let index = (source_y as usize * w as usize + source_x as usize) * SAMPLES;
-                    buf.extend_from_slice(&convert(&samples[index..index + SAMPLES]));
+                    let target =
+                        (canonical_y as usize * cw as usize + canonical_x as usize) * SAMPLES;
+                    out[target..target + SAMPLES]
+                        .copy_from_slice(&convert(&samples[index..index + SAMPLES]));
                 }
             }
         }
         None => {
             // 样本数固定是 4 的倍数（RGBA），用 chunks 即可
             // 样本数恒为 4 的倍数（RGBA），chunks 的语义与既有实现一致
-            for px in samples.chunks(SAMPLES) {
-                buf.extend_from_slice(&convert(px));
+            for (dst, px) in out.chunks_mut(SAMPLES).zip(samples.chunks(SAMPLES)) {
+                dst.copy_from_slice(&convert(px));
             }
         }
     }
     // 原生 RGBA16 样本到此结束：先释放，再把唯一浮点图交给调用方
     drop(samples);
-    let mut work = WorkingImage::from_samples(cw, ch, (cw * 4) as usize, buf)
-        .map_err(|_| IoError::new(Stage::Budget, IoErrorCode::MemoryBudget))?;
     work.normalize_fully_transparent();
     Ok(work)
 }

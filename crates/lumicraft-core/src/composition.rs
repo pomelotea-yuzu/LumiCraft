@@ -701,87 +701,176 @@ pub fn sample_layer_bilinear_premul(
     if width == 0 || height == 0 || o_width == 0 || o_height == 0 {
         return [0.0; 4];
     }
-    let ow = o_width as f32;
-    let oh = o_height as f32;
-    let center_x = transform.center_x_permille as f32 / 1000.0 * ow;
-    let center_y = transform.center_y_permille as f32 / 1000.0 * oh;
-    let scale = f32::from(transform.scale_percent) / 100.0;
-    // 基准尺寸：cover 用较大比例，contain 用较小比例；照片层按 O 等大。
-    let base = if contain {
-        (ow / width as f32).min(oh / height as f32)
-    } else {
-        (ow / width as f32).max(oh / height as f32)
-    };
-    let draw_w = width as f32 * base * scale;
-    let draw_h = height as f32 * base * scale;
-    let left = center_x - draw_w * 0.5;
-    let top = center_y - draw_h * 0.5;
-    let lx = (ox - left) / draw_w * width as f32 - 0.5;
-    let ly = (oy - top) / draw_h * height as f32 - 0.5;
-    if lx < 0.0 || ly < 0.0 || lx > (width - 1) as f32 || ly > (height - 1) as f32 {
+    let map = LayerSampling::new(width, height, o_width, o_height, transform, contain);
+    let (x, y) = (map.x(ox), map.y(oy));
+    // Preserve the existing image-layer center support; placed photos below
+    // instead use the contracted individual transparent out-of-domain taps.
+    if x < 0.0 || y < 0.0 || x > (width - 1) as f32 || y > (height - 1) as f32 {
         return [0.0; 4];
     }
-    let x0 = lx.floor() as u32;
-    let y0 = ly.floor() as u32;
-    let x1 = (x0 + 1).min(width - 1);
-    let y1 = (y0 + 1).min(height - 1);
-    let tx = lx - x0 as f32;
-    let ty = ly - y0 as f32;
-    let at = |x: u32, y: u32| -> [f32; 4] {
-        let i = (y as usize * width as usize + x as usize) * 4;
-        [samples[i], samples[i + 1], samples[i + 2], samples[i + 3]]
-    };
-    let mut out = [0.0f32; 4];
-    for (c, slot) in out.iter_mut().enumerate() {
-        let p00 = at(x0, y0)[c] * at(x0, y0)[3];
-        let p10 = at(x1, y0)[c] * at(x1, y0)[3];
-        let p01 = at(x0, y1)[c] * at(x0, y1)[3];
-        let p11 = at(x1, y1)[c] * at(x1, y1)[3];
-        let top_v = p00 * (1.0 - tx) + p10 * tx;
-        let bottom_v = p01 * (1.0 - tx) + p11 * tx;
-        *slot = top_v * (1.0 - ty) + bottom_v * ty;
-    }
-    // 反预乘：alpha 通道已是预乘 alpha，颜色通道除以它。
-    let a = out[3];
-    if a > 0.0 {
-        for slot in out.iter_mut().take(3) {
-            *slot /= a;
-        }
-    } else {
-        out[0] = 0.0;
-        out[1] = 0.0;
-        out[2] = 0.0;
-    }
-    out
+    bilinear_premul(width, height, x, y, |x, y| rgba_at(samples, width, x, y))
 }
 
-/// 在成片 O 网格上按栈顺序合成一层素材。
-///
-/// `photo` 是已经过显影、调色、主体裁切与构图取样后的非预乘线性 RGBA（O 网格，
-/// 即当前照片层）；其余层按栈自底向顶做预乘 source-over。纯色铺满 O；图片层按
-/// 等比变换双线性取样；全层透明处输出 RGBA 归零。
-///
-/// - `o_width/o_height`：成片 O 宽高（构图裁后）。
-/// - `photo_first`：照片层在栈中的索引；位于其下的层是背景，先画，照片叠上。
+/// Inverse layer placement in full-grid coordinates. The same arithmetic is
+/// used for querying a source-row footprint and sampling inside that footprint.
+#[derive(Clone, Copy)]
+struct LayerSampling {
+    left: f32,
+    top: f32,
+    draw_width: f32,
+    draw_height: f32,
+    width: f32,
+    height: f32,
+}
+
+impl LayerSampling {
+    fn new(width: u32, height: u32, ow: u32, oh: u32, t: &LayerTransform, contain: bool) -> Self {
+        let (w, h, ow, oh) = (width as f32, height as f32, ow as f32, oh as f32);
+        let scale = f32::from(t.scale_percent) / 100.0;
+        let base = if contain {
+            (ow / w).min(oh / h)
+        } else {
+            (ow / w).max(oh / h)
+        };
+        let (dw, dh) = (w * base * scale, h * base * scale);
+        Self {
+            left: t.center_x_permille as f32 / 1000.0 * ow - dw * 0.5,
+            top: t.center_y_permille as f32 / 1000.0 * oh - dh * 0.5,
+            draw_width: dw,
+            draw_height: dh,
+            width: w,
+            height: h,
+        }
+    }
+
+    fn x(self, center: f32) -> f32 {
+        (center - self.left) / self.draw_width * self.width - 0.5
+    }
+
+    fn y(self, center: f32) -> f32 {
+        (center - self.top) / self.draw_height * self.height - 0.5
+    }
+}
+
+fn rgba_at(samples: &[f32], width: u32, x: u32, y: u32) -> [f32; 4] {
+    let i = (y as usize * width as usize + x as usize) * 4;
+    [samples[i], samples[i + 1], samples[i + 2], samples[i + 3]]
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "坐标校验在取整前"
+)]
+fn bilinear_premul(
+    width: u32,
+    height: u32,
+    lx: f32,
+    ly: f32,
+    read: impl Fn(u32, u32) -> [f32; 4],
+) -> [f32; 4] {
+    if lx <= -1.0 || ly <= -1.0 || lx >= width as f32 || ly >= height as f32 {
+        return [0.0; 4];
+    }
+    let (x0, y0) = (lx.floor() as i64, ly.floor() as i64);
+    let (x1, y1) = (x0 + 1, y0 + 1);
+    let (tx, ty) = (lx - x0 as f32, ly - y0 as f32);
+    let at = |x: i64, y: i64| {
+        if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
+            [0.0; 4]
+        } else {
+            read(x as u32, y as u32)
+        }
+    };
+    let taps = [at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)];
+    let interp = |c: usize| {
+        // RGB is premultiplied once; alpha itself is interpolated, not squared.
+        let value = |p: [f32; 4]| if c < 3 { p[c] * p[3] } else { p[3] };
+        let top = value(taps[0]) * (1.0 - tx) + value(taps[1]) * tx;
+        let bottom = value(taps[2]) * (1.0 - tx) + value(taps[3]) * tx;
+        top * (1.0 - ty) + bottom * ty
+    };
+    let a = interp(3);
+    if a > 0.0 {
+        [interp(0) / a, interp(1) / a, interp(2) / a, a]
+    } else {
+        [0.0; 4]
+    }
+}
+
+/// The extra immutable photo rows required by placement, in global, half-open O
+/// coordinates. None means all destination row centers miss the photo.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "反投坐标钳到源范围后取整"
+)]
+pub(crate) fn photo_source_rows(
+    w: u32,
+    h: u32,
+    y: u32,
+    rows: u32,
+    t: &LayerTransform,
+) -> Option<std::ops::Range<u32>> {
+    if w == 0 || h == 0 || rows == 0 {
+        return None;
+    }
+    let map = LayerSampling::new(w, h, w, h, t, true);
+    let first = map.y(y as f32 + 0.5);
+    let last = map.y(y.saturating_add(rows - 1) as f32 + 0.5);
+    if first >= h as f32 || last <= -1.0 {
+        return None;
+    }
+    let start = first.max(0.0).floor() as u32;
+    let end = if last < 0.0 {
+        1
+    } else {
+        (last.min((h - 1) as f32).floor() as u32)
+            .saturating_add(2)
+            .min(h)
+    };
+    Some(start..end)
+}
+
+/// Active transformed photo, as distinct from identity/no-photo paths.
+pub(crate) fn photo_placement(binding: &CompositionBinding) -> Option<&LayerTransform> {
+    binding
+        .stack
+        .photo_layer()
+        .filter(|layer| {
+            layer.visible && layer.opacity > 0 && layer.transform != LayerTransform::default()
+        })
+        .map(|layer| &layer.transform)
+}
+
+/// Compose the full O grid; a placed photo samples the immutable original O
+/// result (including any confirmed scatter) before adding other layers.
 ///
 /// # Errors
-///
-/// 素材缺失或形状不符时返回稳定错误码。
+/// Invalid bounds or missing bound inputs.
 pub fn compose_stack_on_o_grid(
     frame: &mut [f32],
     o_width: u32,
     o_height: u32,
     binding: &CompositionBinding,
 ) -> Result<(), &'static str> {
-    compose_stack_on_o_band(frame, o_width, o_height, 0, binding)
+    let source = photo_placement(binding).map(|_| frame.to_vec());
+    compose_with_photo_rows(
+        frame,
+        o_width,
+        o_height,
+        0,
+        binding,
+        source.as_deref().map(|p| (p, 0)),
+    )
 }
 
-/// [`compose_stack_on_o_grid`] 的分带版：`frame` 是全局 O 网格从 `y_offset` 起的
-/// `frame_height = frame.len()/4/o_width` 行；层变换按**全局 O 坐标**求值，块边不
-/// 被当作图边。与原尺寸分带写出同源，不物化整张合成中间量。
+/// Compose a band whose neutral photo samples already lie on its O rows.
+/// The placed-photo producer instead calls `compose_with_photo_rows` with the
+/// bounded inverse-mapped O rows; a partial band cannot fake those samples.
 ///
 /// # Errors
-/// 素材缺失或形状不符时返回稳定错误码。
+/// Invalid bounds, missing binding, or an unavailable placed-photo footprint.
 pub fn compose_stack_on_o_band(
     frame: &mut [f32],
     o_width: u32,
@@ -789,65 +878,92 @@ pub fn compose_stack_on_o_band(
     y_offset: u32,
     binding: &CompositionBinding,
 ) -> Result<(), &'static str> {
+    if y_offset == 0 && frame.len() / 4 == o_width as usize * o_height as usize {
+        return compose_stack_on_o_grid(frame, o_width, o_height, binding);
+    }
+    compose_with_photo_rows(frame, o_width, o_height, y_offset, binding, None)
+}
+
+pub(crate) fn compose_with_photo_rows(
+    frame: &mut [f32],
+    w: u32,
+    h: u32,
+    y_offset: u32,
+    binding: &CompositionBinding,
+    photo_rows: Option<(&[f32], u32)>,
+) -> Result<(), &'static str> {
     if !binding.stack.enabled || binding.stack.is_empty() {
         return Ok(());
     }
-    if o_width == 0 || o_height == 0 || !frame.len().is_multiple_of(4) {
+    let stride = w as usize * 4;
+    if h == 0 || stride == 0 || frame.is_empty() || !frame.len().is_multiple_of(stride) {
         return Err("composition.frame_length");
     }
-    let frame_height = frame.len() / 4 / o_width as usize;
+    let rows = u32::try_from(frame.len() / stride).map_err(|_| "composition.frame_length")?;
+    if y_offset.checked_add(rows).is_none_or(|end| end > h) {
+        return Err("composition.frame_length");
+    }
     binding.validate().map_err(|_| "composition.binding")?;
-
-    // 先把当前照片帧作为其层的基准 RGBA；照片层的值来自 frame，其余层来自素材。
-    // 逐像素自底向顶累加，避免物化整张中间合成图。
-    let photo_index = binding
-        .stack
-        .layers
-        .iter()
-        .position(CompositionLayer::is_photo)
-        .ok_or("composition.photo_layer")?;
-    let photo_frame = frame.to_vec();
-
-    for row in 0..frame_height {
-        let global_y = y_offset as usize + row;
-        if global_y >= o_height as usize {
-            break;
+    let transformed = if let Some(t) = photo_placement(binding) {
+        if let Some(required) = photo_source_rows(w, h, y_offset, rows, t) {
+            let (pixels, base) = photo_rows.ok_or("composition.photo_footprint")?;
+            let row_count =
+                u32::try_from(pixels.len() / stride).map_err(|_| "composition.photo_footprint")?;
+            if !pixels.len().is_multiple_of(stride)
+                || base > required.start
+                || base
+                    .checked_add(row_count)
+                    .is_none_or(|end| end < required.end || end > h)
+            {
+                return Err("composition.photo_footprint");
+            }
+            Some(Some((
+                LayerSampling::new(w, h, w, h, t, true),
+                pixels,
+                base,
+            )))
+        } else {
+            Some(None)
         }
-        for col in 0..o_width as usize {
-            let index = row * o_width as usize + col;
-            let out = &mut frame[index * 4..index * 4 + 4];
+    } else {
+        None
+    };
+    for (row, band) in frame.chunks_exact_mut(stride).enumerate() {
+        let oy = (y_offset as usize + row) as f32 + 0.5;
+        for (col, out) in band.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let ox = col as f32 + 0.5;
             let mut acc = [0.0f32; 4];
-            for (layer_index, layer) in binding.stack.layers.iter().enumerate() {
+            for layer in &binding.stack.layers {
                 if !layer.visible || layer.opacity == 0 {
                     continue;
                 }
-                let opacity = f32::from(layer.opacity) / 100.0;
-                let src = if layer_index == photo_index {
-                    let p = &photo_frame[index * 4..index * 4 + 4];
-                    [p[0], p[1], p[2], p[3]]
-                } else {
-                    match &layer.content {
-                        LayerContent::Solid { color } => [color[0], color[1], color[2], 1.0],
-                        LayerContent::Image { asset: _ } => {
-                            let decoded =
-                                binding.asset(layer.id).ok_or("composition.asset_missing")?;
-                            let contain = !layer.background;
-                            sample_layer_bilinear_premul(
-                                &decoded.samples,
-                                decoded.width,
-                                decoded.height,
-                                col as f32 + 0.5,
-                                global_y as f32 + 0.5,
-                                o_width,
-                                o_height,
-                                &layer.transform,
-                                contain,
-                            )
+                let src = match &layer.content {
+                    LayerContent::Photo { .. } => match transformed {
+                        None => [out[0], out[1], out[2], out[3]],
+                        Some(None) => [0.0; 4],
+                        Some(Some((map, pixels, base))) => {
+                            bilinear_premul(w, h, map.x(ox), map.y(oy), |x, y| {
+                                rgba_at(pixels, w, x, y - base)
+                            })
                         }
-                        LayerContent::Photo { .. } => [0.0; 4],
+                    },
+                    LayerContent::Solid { color } => [color[0], color[1], color[2], 1.0],
+                    LayerContent::Image { .. } => {
+                        let asset = binding.asset(layer.id).ok_or("composition.asset_missing")?;
+                        sample_layer_bilinear_premul(
+                            &asset.samples,
+                            asset.width,
+                            asset.height,
+                            ox,
+                            oy,
+                            w,
+                            h,
+                            &layer.transform,
+                            !layer.background,
+                        )
                     }
                 };
-                source_over(&mut acc, src, opacity);
+                source_over(&mut acc, src, f32::from(layer.opacity) / 100.0);
             }
             out.copy_from_slice(&acc);
         }

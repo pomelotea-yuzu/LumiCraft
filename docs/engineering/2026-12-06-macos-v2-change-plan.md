@@ -260,7 +260,7 @@ OpenSpec：[C26 提案](../../openspec/changes/2026-12-08-deliver-photo-edit-var
 
 **交付**：先上 Metal 全尺寸散景核，再让准确预览使用同核，走同一共享配方与既有任务入口。在支持的 Apple Silicon 正式配置候选中让默认路径就绪供验收，不等 C23 整机签收才启用；同包、同协议的成功路径证据可与 C23 共用，取消／GPU 失败仍归 C33。面向用户的正式包须在 C33 全项和 C23 整机通过后才可放行。CPU 留作准确参考与诊断，不作为正常重负载路径或放行替代。**不做**：重开 C21、重做深度模型／点焦／存档／UI，或把其他已完成效果、编解码和发布链一并迁到 GPU。
 
-**OpenSpec（双审通过；C23 工程交接已满足，待 R03／R05 裁决与实施授权）**：[C33 提案](../../openspec/changes/2026-12-13-accelerate-lens-blur-with-metal/proposal.md)；L19 的 `C33-01` 同目标像素、`C33-02` 默认 Metal 端到端、`C33-03` 并发与失败边界完整判据见[成像管线增量](../../openspec/changes/2026-12-13-accelerate-lens-blur-with-metal/specs/macos-image-pipeline/spec.md)。沿用 C23 已确认工程配置；V2 的最低支持档位验证属于正式发布覆盖，不是 C33 开测前置。
+**OpenSpec（已实施，T08 同身份回执已取证；T12 部分计分腿已实测，R03／混合仍未签收）**：[C33 提案](../../openspec/changes/2026-12-13-accelerate-lens-blur-with-metal/proposal.md)；L19 的 `C33-01` 同目标像素、`C33-02` 默认 Metal 端到端、`C33-03` 并发与失败边界完整判据见[成像管线增量](../../openspec/changes/2026-12-13-accelerate-lens-blur-with-metal/specs/macos-image-pipeline/spec.md)。沿用 C23 已确认工程配置；V2 的最低支持档位验证属于正式发布覆盖，不是 C33 开测前置。
 
 ### C24 · 首个正式 macOS 安装包放行
 

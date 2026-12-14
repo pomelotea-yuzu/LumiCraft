@@ -341,6 +341,12 @@ impl ResourceBudget {
         let entries = match self.reserve_locked(&mut guard, spec) {
             Ok(entries) => entries,
             Err(error) => {
+                if matches!(
+                    error,
+                    ServiceError::Budget(_) | ServiceError::BudgetOverLimit(_)
+                ) {
+                    guard.snapshot.rejects += 1;
+                }
                 // 失败分项记 ReserveFail，稳定码区分硬超限与暂时挤占。
                 if let Some((kind, bytes)) = spec.first() {
                     let code = if matches!(error, ServiceError::BudgetOverLimit(_)) {
@@ -401,14 +407,12 @@ impl ResourceBudget {
         }
         for &(kind, bytes) in &merged {
             if bytes > self.config.limit(kind) {
-                guard.snapshot.rejects += 1;
                 return Err(ServiceError::BudgetOverLimit(kind.as_str()));
             }
         }
         for &(kind, bytes) in &merged {
             let used = guard.snapshot.used(kind);
             if bytes > self.config.limit(kind).saturating_sub(used) {
-                guard.snapshot.rejects += 1;
                 return Err(ServiceError::Budget(kind.as_str()));
             }
         }
@@ -474,7 +478,23 @@ impl ResourceBudget {
                     ));
                 }
                 Err(ServiceError::Budget(_)) => {}
-                Err(other) => return Err(other),
+                Err(other) => {
+                    if matches!(other, ServiceError::BudgetOverLimit(_)) {
+                        guard.snapshot.rejects += 1;
+                        if let Some((kind, bytes)) = spec.first() {
+                            self.log(
+                                &guard,
+                                LedgerPhase::ReserveFail,
+                                0,
+                                OwnerKind::Reservation,
+                                *kind,
+                                *bytes,
+                                "over_limit",
+                            );
+                        }
+                    }
+                    return Err(other);
+                }
             }
             let observed = guard.generation;
             let now = Instant::now();
@@ -603,6 +623,10 @@ impl BudgetLease {
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    pub(crate) fn covers(&self, budget: &ResourceBudget, kind: BudgetKind, bytes: u64) -> bool {
+        self.kind == kind && self.bytes >= bytes && Arc::ptr_eq(&self.budget, &budget.state)
     }
 
     /// 关联一个任务身份，供归还事件回链。
@@ -930,6 +954,11 @@ mod tests {
         drop(hold);
         let reservation = handle.join().unwrap().unwrap();
         assert_eq!(budget.snapshot().work, 40);
+        assert_eq!(
+            budget.snapshot().rejects,
+            0,
+            "a successful bounded wait is not a failed request"
+        );
         assert!(budget.generation() >= 1, "归还推进了容量代次");
         drop(reservation);
         assert_eq!(budget.snapshot().work, 0);
@@ -948,5 +977,10 @@ mod tests {
             Err(ServiceError::Budget("wait_timeout"))
         ));
         assert!(started.elapsed() >= Duration::from_millis(25));
+        assert_eq!(
+            budget.snapshot().rejects,
+            1,
+            "one terminal refusal, not one per recheck"
+        );
     }
 }

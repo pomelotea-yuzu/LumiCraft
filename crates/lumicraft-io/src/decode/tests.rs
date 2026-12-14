@@ -508,3 +508,37 @@ fn rotate_moves_corner_pixels_where_orientation_says() {
     assert_eq!(m.pixel(2, 0), Some([1.0, 0.0, 0.0, 1.0]));
     assert_eq!(m.pixel(0, 1), Some([0.0, 1.0, 0.0, 1.0]));
 }
+
+#[test]
+fn striped_rgb16_matches_typed_legacy_decode_with_odd_tail_and_rotation() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB16};
+    use tiff::tags::Tag;
+    let (w, h) = (7u32, 5u32);
+    let samples = (0..w * h * 3)
+        .map(|i| i.wrapping_mul(601) as u16)
+        .collect::<Vec<_>>();
+    let mut encoded = Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut encoded).unwrap();
+    let mut writer = enc.new_image::<RGB16>(w, h).unwrap();
+    writer.rows_per_strip(2).unwrap();
+    writer.encoder().write_tag(Tag::Orientation, 6u16).unwrap();
+    writer.write_data(&samples).unwrap();
+    let bytes = verified(encoded.into_inner());
+    let limits = Limits::default();
+    let source = inspect(&bytes, &limits).unwrap();
+    let decoded = striped_rgb16_tiff(&source, &bytes, &limits)
+        .unwrap()
+        .expect("three bounded strips, including one-row tail");
+    let (_, _, reference) = decode_to_rgba16(bytes.bytes(), Container::Tiff).unwrap();
+    let rotation = Orientation::from_exif(6).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (h, w));
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let [red, green, blue] =
+                rgb16_to_working(None, [reference[i], reference[i + 1], reference[i + 2]]);
+            let (cx, cy) = rotation.stored_to_canonical(x, y, w, h);
+            assert_eq!(decoded.pixel(cx, cy), Some([red, green, blue, 1.0]));
+        }
+    }
+}

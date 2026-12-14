@@ -219,7 +219,7 @@ mod tests {
         assert_eq!(p.working_gain_ev(), None);
         assert_eq!(p.stages(), vec!["raw_develop.exposure"]);
         let mut img = gray_block(8, 8, 0.25);
-        let before = img.data().clone();
+        let before = img.data().to_vec();
         assert!(
             !p.apply_working(&mut img),
             "RAW 计划在工作图上施加了增益，等于把 EV 算了两遍"

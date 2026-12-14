@@ -434,6 +434,32 @@ impl RenderPlan {
             .is_some_and(crate::LensOps::is_effective)
     }
 
+    /// Non-neutral visible photo-layer placement consumes an immutable O
+    /// region. It cannot use a block computed for the unplaced photo.
+    #[must_use]
+    pub fn placed_photo(&self) -> bool {
+        self.recipe
+            .composition()
+            .and_then(crate::composition::photo_placement)
+            .is_some()
+    }
+
+    /// O input rows for an original-size output band (after any film halo).
+    #[must_use]
+    pub fn placed_photo_rows(
+        &self,
+        full: crate::Extent,
+        y: u32,
+        rows: u32,
+    ) -> Option<std::ops::Range<u32>> {
+        self.recipe
+            .composition()
+            .and_then(crate::composition::photo_placement)
+            .and_then(|t| {
+                crate::composition::photo_source_rows(full.width, full.height, y, rows, t)
+            })
+    }
+
     /// 按源尺寸派生构图几何（预览、导出、PNG 颜色类型判断都走这一份）。
     ///
     /// # Errors

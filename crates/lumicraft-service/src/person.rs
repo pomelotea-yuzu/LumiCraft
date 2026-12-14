@@ -347,11 +347,15 @@ fn segment(service: &EditorService, proxy: &ProxyImage) -> Result<Vec<RawCandida
 }
 
 /// 与 BR03 同一前缀身份，只把结果类型换成人物覆盖；下游参数不进键。
-pub(crate) fn person_request_key(
+fn person_request_key(
     service: &EditorService,
+    expected_activation: Option<u64>,
 ) -> Result<(AnalysisRequestKey, AnalysisDecision, Arc<crate::Session>), ServiceError> {
     let version = provider_version(service);
     let mut state = lock(&service.state)?;
+    if expected_activation.is_some_and(|expected| expected != state.activation_id) {
+        return Err(ServiceError::Stale("activation"));
+    }
     let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
     let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
     let snapshot = lumicraft_io::snapshot_with_document(
@@ -591,7 +595,18 @@ impl EditorService {
     ///
     /// 无会话、供应者不可用、预算不足、系统不支持或代次失效。
     pub fn request_person_candidates(&self) -> Result<PersonDetectionWire, ServiceError> {
-        let (key, decision, session) = person_request_key(self)?;
+        self.request_person_candidates_at(None)
+    }
+
+    /// Request against the user's original activation, even when a worker starts later.
+    ///
+    /// # Errors
+    /// The activation changed or preparation/detection failed (as for `request_person_candidates`).
+    pub fn request_person_candidates_at(
+        &self,
+        activation: Option<u64>,
+    ) -> Result<PersonDetectionWire, ServiceError> {
+        let (key, decision, session) = person_request_key(self, activation)?;
         let ticket = match decision {
             AnalysisDecision::Ready(ticket) => {
                 let slot = lock(&self.person_slot)?;
@@ -615,7 +630,7 @@ impl EditorService {
         // 额外把它纳入三类共享协调，使分析不阻塞交互浏览/编辑/出片，且分析工作有界。
         // demand 不预留字节：人物代理与蒙版的分配前计费沿用 C14/C31 既有路径。
         let admit_key = format!("person:{}", key.identity());
-        let _permit = match self.admit_task(
+        let permit = match self.admit_task(
             TaskClass::Analysis,
             admit_key,
             Vec::new(),
@@ -631,7 +646,8 @@ impl EditorService {
                 return Err(error);
             }
         };
-        let prepared = self.prepare_person_work(&session, &ticket);
+        let start = self.observe_log().start_work();
+        let prepared = self.prepare_person_work(&session, &ticket, permit.id().get());
         let outcome = match prepared {
             Ok((set, leases)) => {
                 let accepted = {
@@ -661,6 +677,9 @@ impl EditorService {
             }
         };
         outcome?;
+        self.observe_log().finish_work("person.completed", start, || serde_json::json!({
+            "sourceId": session.source.log_label(), "taskId": permit.id().get(), "key": key.identity(),
+        }));
         Ok(PersonDetectionWire {
             candidates: candidate_wire(
                 &lock(&self.person_slot)?
@@ -678,7 +697,10 @@ impl EditorService {
         &self,
         session: &Arc<crate::Session>,
         ticket: &SlotTicket,
+        task_id: u64,
     ) -> Result<(Vec<PersonCandidate>, Vec<Arc<BudgetLease>>), ServiceError> {
+        let work_trace = self.observe_log();
+        let proxy_start = work_trace.start_work();
         let snapshot = {
             let state = lock(&self.state)?;
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
@@ -707,7 +729,12 @@ impl EditorService {
             .and_then(|n| n.checked_mul(4))
             .ok_or(ServiceError::Budget("person_proxy_overflow"))?;
         let proxy_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, proxy_bytes)?);
+        let identity =
+            || serde_json::json!({"sourceId": session.source.log_label(), "taskId": task_id});
+        work_trace.finish_work("person.proxy", proxy_start, identity);
+        let provider_start = work_trace.start_work();
         let raw = segment(self, &proxy)?;
+        work_trace.finish_work("person.provider", provider_start, identity);
         if raw.is_empty() {
             drop(proxy_lease);
             return Err(ServiceError::Fault("person.no_person"));

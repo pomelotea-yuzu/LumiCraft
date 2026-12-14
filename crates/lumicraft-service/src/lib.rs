@@ -1775,12 +1775,33 @@ impl EditorService {
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
         }
+        lens::check_frozen_backend(lens)?;
+        if plan.has_lens() {
+            let (working, allowance) = self.prepare_lens_work(source, bytes, &plan, 0)?;
+            let stages = SourceStages::of(&plan, &working.image).map(|stages| match cancel {
+                Some(check) => stages.with_cancel(check),
+                None => stages,
+            });
+            let (image, result) = allowance.execute(|| {
+                lumicraft_core::exec::execute_plan_with_cancel(
+                    &plan,
+                    &working.image,
+                    self.budget.config().max_pixels,
+                    stages.as_ref(),
+                    cancel,
+                )
+            })?;
+            return Ok(RenderedWork {
+                image,
+                _lease: Some(result.pixels),
+            });
+        }
         let working = self.working_for_with(source, bytes, &plan, lease)?;
         let ctx = TraceContext::source(session_label(source));
         let _span = self.trace.timed("execute", ctx);
         // C20（D3）：有生效胶片段时先于形变 Fit／整图块分派，统一走完整 O 格生产者。
         // execute_film_plan 内部以 Full 目标调 execute_with，天然覆盖构图/形变反投。
-        if plan.has_film() {
+        if plan.has_film() || plan.placed_photo() {
             let stages = SourceStages::of(&plan, &working.image).map(|stages| match cancel {
                 Some(check) => stages.with_cancel(check),
                 None => stages,
@@ -1790,13 +1811,11 @@ impl EditorService {
             let temp = lumicraft_core::target_temp_bytes(&plan.target, (full.width, full.height))?;
             // C20（D3）：辉光临时量在分配前与源阶段／目标累加一起预租，不足即明确拒绝，
             // 不降精度、不缩核、不走整图兜底。
-            let film_bytes = lumicraft_core::film_scratch_bytes(
-                full.width,
-                full.height,
-                plan.film_ops()
-                    .ok_or(ServiceError::Fault("film.missing_ops"))?,
-            )
-            .map_err(|_| ServiceError::Budget("film_scratch_overflow"))?;
+            let film_bytes = plan.film_ops().map_or(Ok(0), |ops| {
+                lumicraft_core::film_scratch_bytes(full.width, full.height, ops)
+                    .map_err(|_| ServiceError::Budget("film_scratch_overflow"))
+            })?;
+            let _placed_photo = self.lease_placed_photo(&plan, &working.image)?;
             let _scratch = self.lease_source_scratch(&plan, stages.as_ref(), temp)?;
             let _film_scratch = if film_bytes > 0 {
                 Some(self.budget.try_acquire(BudgetKind::Work, film_bytes)?)
@@ -1810,32 +1829,6 @@ impl EditorService {
                     self.budget.config().max_pixels,
                     stages.as_ref(),
                 )?,
-                _lease: None,
-            });
-        }
-        // C33 T07（D2/R01）：生效散景必须先于形变 Fit 与块快路，统一走完整 O 生产者。
-        // 否则形变 Fit 会直落 render_warp_fit、Region 未命中改编块快路而绕过散景核；
-        // execute_plan_with_stages 内部 has_lens 分支天然含形变反投与任意目标取样。
-        if plan.has_lens() {
-            let stages = SourceStages::of(&plan, &working.image).map(|stages| match cancel {
-                Some(check) => stages.with_cancel(check),
-                None => stages,
-            });
-            let image = execute_plan_with_stages(
-                &plan,
-                &working.image,
-                self.budget.config().max_pixels,
-                stages.as_ref(),
-            )?;
-            self.emit_lens_exec_receipt(
-                &plan,
-                "preview",
-                image.width(),
-                image.height(),
-                TraceContext::source(session_label(source)),
-            );
-            return Ok(RenderedWork {
-                image,
                 _lease: None,
             });
         }
@@ -1873,6 +1866,23 @@ impl EditorService {
             )?,
             _lease: None,
         })
+    }
+
+    /// Full producer holds one additional immutable O copy for placed photos.
+    /// Keep that copy inside the same Work ceiling; no new untracked fallback.
+    fn lease_placed_photo(
+        &self,
+        plan: &RenderPlan,
+        image: &lumicraft_core::WorkingImage,
+    ) -> Result<Option<BudgetLease>, ServiceError> {
+        if !plan.placed_photo() {
+            return Ok(None);
+        }
+        let full = plan
+            .geometry(Extent::new(image.width(), image.height()))?
+            .output();
+        let bytes = ResourceBudget::estimate_work_bytes(full.width, full.height)?;
+        Ok(Some(self.budget.try_acquire(BudgetKind::Work, bytes)?))
     }
 
     /// 有活跃 C08 算子时，按 D3 的口径在**分配前**申请 `Work` 租约。
@@ -2393,6 +2403,20 @@ impl EditorService {
                 return Err(error);
             }
         };
+        let result = self.develop_with_lease(source, bytes, plan, work_lease);
+        drop(decode_samples);
+        result
+    }
+
+    /// The caller retains the decode-sample allowance until this returns. The
+    /// actual output lease is transferred without releasing/reacquiring it.
+    fn develop_with_lease(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &RenderPlan,
+        work_lease: BudgetLease,
+    ) -> Result<Arc<CachedImage>, ServiceError> {
         // 上游 EV 与 RAW 两轴都从计划一次性取出：缓存键与显影参数同源。
         let upstream = plan.develop_inputs();
         let exposure = exposure_plan(source, upstream.exposure_ev)?;
@@ -2415,8 +2439,32 @@ impl EditorService {
         )?;
         // 原生样本已随解码释放，租约交回；浮点图连同其解码前租约一起移交缓存，
         // 全程没有"先退后租"的账本空窗（D3/T07）。
-        drop(decode_samples);
-        lock(&self.cache)?.insert_with_lease(&key, image, work_lease)
+        lock(&self.cache)?.insert_with_lease(&plan.develop_key(), image, work_lease)
+    }
+
+    /// Same-source variant switches may briefly contend with a running lens
+    /// producer. Wait for the *entire* short decode envelope without holding a
+    /// partial Work allocation or a workspace lock.
+    fn working_for_variant_switch(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &RenderPlan,
+    ) -> Result<Arc<CachedImage>, ServiceError> {
+        let key = plan.develop_key();
+        if let Some(hit) = lock(&self.cache)?.get(&key) {
+            return Ok(hit);
+        }
+        let peak = self.work_peak_bytes(source)?;
+        lock(&self.cache)?.reserve(peak);
+        let mut grant = self.budget.wait_reserve(
+            &[(BudgetKind::Work, peak)],
+            std::time::Duration::from_secs(2),
+        )?;
+        let allocation =
+            ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
+        let work = grant.take(BudgetKind::Work, allocation)?;
+        self.develop_with_lease(source, bytes, plan, work)
     }
 
     /// 接入本机存档目录（任务 1.3）。取得进程级排他锁后才打开数据库，
@@ -3249,6 +3297,36 @@ impl EditorService {
     /// 5.6：故意驱逐一个缓存键并重算，像素必须相同（V16）。
     pub fn evict_work_cache(&self, key: &str) -> bool {
         self.cache.lock().is_ok_and(|mut c| c.evict(key))
+    }
+
+    /// A completed multi-image delivery no longer needs offscreen developed
+    /// images. Release its cache owners, then offer unused allocator pages to
+    /// the OS. Never run this under the batch/workspace lock or during encoding.
+    fn reclaim_delivery_residency(&self) {
+        let current = self.committed().map(|snap| snap.develop_key());
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain_current(current.as_deref());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            #[allow(unsafe_code)]
+            unsafe extern "C" {
+                fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+            }
+            // SAFETY: documented Darwin SDK ABI: NULL examines registered
+            // zones, and a goal of 0 advises reclamation of unused pages only.
+            // Nothing here revokes a live allocation or changes the Work cap.
+            #[allow(unsafe_code)]
+            let released = unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+            if self.observe.enabled() {
+                self.trace.emit(
+                    "delivery.residency_release",
+                    TraceContext::source("delivery"),
+                    0,
+                    &format!("heap_advised_bytes={released}"),
+                );
+            }
+        }
     }
 
     /// 5.6：切换源解释版本，用于验证快照身份与缓存随之失效。

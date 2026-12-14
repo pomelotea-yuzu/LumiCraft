@@ -138,7 +138,7 @@ impl EditorService {
             .name
             .clone()
             .ok_or(ServiceError::Fault("variant.name"))?;
-        let (binding, activation, variant_id) = {
+        let (binding, activation, variant_id, group) = {
             let state = lock(&self.state)?;
             let group = state
                 .workspace
@@ -177,6 +177,7 @@ impl EditorService {
                     .ok_or(ServiceError::Fault("archive.detached"))?,
                 state.activation_id,
                 variant.variant_id.clone(),
+                group.clone(),
             )
         };
         let archive = self
@@ -199,7 +200,9 @@ impl EditorService {
             revision_token: entry.revision_token.clone(),
         };
         let edit_context = prepared.ledger.edit_context();
-        self.accept(prepared, None)?;
+        // Saving a variant re-activates this photo, not a new single-photo
+        // workspace. Keep the list, ordered selection identity, and project bindings.
+        self.accept(prepared, Some(group))?;
         Ok(VariantSwitch {
             variant: entry,
             activation_id: self.activation_id(),

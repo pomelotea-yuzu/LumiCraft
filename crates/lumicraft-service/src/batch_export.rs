@@ -302,6 +302,7 @@ pub struct RetiredTicket {
     pub makeup_slot: Option<lumicraft_core::MakeupSlot>,
     pub format: OutputFormat,
     pub size: OutputSize,
+    pub(crate) lens_policy: Option<crate::lens::LensPolicy>,
     pub plan_id: String,
     pub file_name: String,
     pub target: PathBuf,

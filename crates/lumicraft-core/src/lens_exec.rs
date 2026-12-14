@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// 后端执行失败。稳定诊断码，不携带设备细节、路径或内容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LensExecError {
+    /// The owner no longer accepts this production attempt.
+    Cancelled,
     /// 输入形状不符（RGBA／depth／guide 长度与格尺寸不一致）。
     Shape,
     /// 平台后端不可用（设备、资源或 shader 编译失败）。
@@ -42,6 +44,7 @@ pub enum LensExecError {
 impl fmt::Display for LensExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("lens_exec.cancelled"),
             Self::Shape => f.write_str("lens_exec.shape"),
             Self::Unavailable => f.write_str("lens_exec.unavailable"),
             Self::Backend => f.write_str("lens_exec.backend"),
@@ -76,6 +79,32 @@ pub trait LensBlurKernel: fmt::Debug + Send + Sync {
         focus: f32,
         strength_percent: u8,
     ) -> Result<(), LensExecError>;
+
+    /// Cancellation-aware entry. Backends which split commands override this to
+    /// stop before submitting another unit while keeping the current unit alive.
+    ///
+    /// # Errors
+    /// The attempt was cancelled, or the backend failed as in [`Self::apply`].
+    fn apply_controlled(
+        &self,
+        src: &mut [f32],
+        depth: &[f32],
+        guide: &[f32],
+        width: u32,
+        height: u32,
+        focus: f32,
+        strength_percent: u8,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), LensExecError> {
+        if cancel.is_some_and(|f| f()) {
+            return Err(LensExecError::Cancelled);
+        }
+        self.apply(src, depth, guide, width, height, focus, strength_percent)?;
+        if cancel.is_some_and(|f| f()) {
+            return Err(LensExecError::Cancelled);
+        }
+        Ok(())
+    }
 }
 
 /// 可移植 CPU 参照后端：逐位等同 [`crate::apply_lens_blur`]。
@@ -181,6 +210,78 @@ pub fn with_kernel<R>(kernel: Arc<dyn LensBlurKernel>, closure: impl FnOnce() ->
     closure()
 }
 
+/// One completed call to the current full-photo core. Multiple calls must not
+/// silently be presented as one full core (e.g. if a future producer tiles it).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum CapturedLensCore {
+    #[default]
+    None,
+    Whole {
+        backend: String,
+        width: u32,
+        height: u32,
+    },
+    Multiple,
+}
+
+thread_local! {
+    static CAPTURE: RefCell<Option<CapturedLensCore>> = const { RefCell::new(None) };
+}
+
+/// Observe actual successful backend returns on this thread, not selection or
+/// plan inspection. The scope restores any outer observer even on unwind.
+pub fn capture_lens_core<T>(f: impl FnOnce() -> T) -> (T, CapturedLensCore) {
+    struct Restore(Option<CapturedLensCore>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURE.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(CAPTURE.with(|slot| slot.replace(Some(CapturedLensCore::None))));
+    let result = f();
+    let core = CAPTURE.with(|slot| slot.take().unwrap_or_default());
+    (result, core)
+}
+
+fn apply_captured(
+    kernel: &dyn LensBlurKernel,
+    src: &mut [f32],
+    depth: &[f32],
+    guide: &[f32],
+    width: u32,
+    height: u32,
+    focus: f32,
+    strength_percent: u8,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<(), LensExecError> {
+    kernel.apply_controlled(
+        src,
+        depth,
+        guide,
+        width,
+        height,
+        focus,
+        strength_percent,
+        cancel,
+    )?;
+    if strength_percent != 0 {
+        CAPTURE.with(|slot| {
+            if let Some(core) = slot.borrow_mut().as_mut() {
+                *core = if *core == CapturedLensCore::None {
+                    CapturedLensCore::Whole {
+                        backend: kernel.identity().to_owned(),
+                        width,
+                        height,
+                    }
+                } else {
+                    CapturedLensCore::Multiple
+                };
+            }
+        });
+    }
+    Ok(())
+}
+
 /// 正式执行入口：线程级覆盖 → 进程级后端 → 可移植 CPU 参照。
 ///
 /// # Errors
@@ -195,21 +296,77 @@ pub fn apply(
     focus: f32,
     strength_percent: u8,
 ) -> Result<(), LensExecError> {
+    apply_with_cancel(
+        src,
+        depth,
+        guide,
+        width,
+        height,
+        focus,
+        strength_percent,
+        None,
+    )
+}
+
+/// Dispatch actual work with a borrowed cancellation predicate for this attempt.
+///
+/// # Errors
+/// Cancellation, incompatible buffers, or an unavailable/failed requested backend.
+pub fn apply_with_cancel(
+    src: &mut [f32],
+    depth: &[f32],
+    guide: &[f32],
+    width: u32,
+    height: u32,
+    focus: f32,
+    strength_percent: u8,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<(), LensExecError> {
     let thread_kernel = THREAD_KERNEL.with(|cell| cell.borrow().clone());
     if let Some(kernel) = thread_kernel {
-        return kernel.apply(src, depth, guide, width, height, focus, strength_percent);
+        return apply_captured(
+            kernel.as_ref(),
+            src,
+            depth,
+            guide,
+            width,
+            height,
+            focus,
+            strength_percent,
+            cancel,
+        );
     }
     let guard = GLOBAL_KERNEL
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(kernel) = guard.as_ref() {
-        return kernel.apply(src, depth, guide, width, height, focus, strength_percent);
+        return apply_captured(
+            kernel.as_ref(),
+            src,
+            depth,
+            guide,
+            width,
+            height,
+            focus,
+            strength_percent,
+            cancel,
+        );
     }
     if REQUIRED.load(Ordering::Relaxed) {
         // D3：正式进程声明要求平台后端后，缺后端是显式失败，不静默落回 CPU。
         return Err(LensExecError::Unavailable);
     }
-    CpuLensKernel.apply(src, depth, guide, width, height, focus, strength_percent)
+    apply_captured(
+        &CpuLensKernel,
+        src,
+        depth,
+        guide,
+        width,
+        height,
+        focus,
+        strength_percent,
+        cancel,
+    )
 }
 
 #[cfg(test)]

@@ -4,11 +4,11 @@
 
 ## 活动提案
 
-- [C33 · 镜头虚化 Metal 加速](2026-12-13-accelerate-lens-blur-with-metal/proposal.md)（双审通过；本机可闭环部分已完成，T12 共采 blocked）：先接原尺寸出片，再复用同核接准确预览；沿用 C23 已确认工程配置，[门槛表 v1.1](2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md) 已交接（C23-01 不签过仅因散景 100% 在 CPU 上不可得，正是 C33 Metal 必验路径）。已完成 CPU 参照冻结（3/3）、Metal 核真机同目标对照（5/5，量化逐点一致）、默认后端真实身份装载（1/1）、GPU 工作窗预算（4/4）、出片/预览统一生产者（producer 5/5，export 4/4：限长边 JPEG 冻结发布读回、形变限长边不落旧快路、Region 共同分派）与票据回执（2/2）；2026-12-14 修复冻结 Fit2048 未接共享生产者的真缺陷。未闭合：T12 正式候选与 C23 共采（Release／占机／完整 Xcode）、T03 构建期 `.metallib` 发布形态、T08 计分腿装载回执、T11 受控时序夹具；门禁全绿，不签 C33-01／02／03、不代签 C23／C24。详见[实施索引](2026-12-13-accelerate-lens-blur-with-metal/implementation/README.md)。
-
 - [C23 · 真实负载性能基线与剩余瓶颈](2026-12-13-validate-real-workload-performance/proposal.md)（阶段 A 已实测并交接；C23-01 按 D4 不签过，阶段 B 待 C33）：T01–T06 完成——冷开、EV 四格（修复后 5/5）、24MP 散景三轮、散景 Fit p95 2833 ms、逐进程 RSS、混合串 4/4＋两份成片读回均锁入[门槛表 v1.1](2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md)；Q-009 修复（拒绝 6→0）与三处产品回归修复已回填，门禁全绿。唯一缺证：散景 100% CPU 帧期限隔离，交 C33 Metal 必验。阶段 B（T07–T12）待 C33 默认 Metal 候选，补 100% 与 B11 同口径后整机收口。
 
 ## 已归档与替代记录
+
+- [C33 · 镜头虚化 Metal 加速](archive/2026-12-13-accelerate-lens-blur-with-metal/proposal.md)（已归档，2026-12-14，**未通过即归档，非首版发布证据**）：默认随包 Metal、同执行号执行/发布回执、R03 共享照片放置与 C32 生命周期已取证（Metal 核真机对照 6/6、生产者 5/5、T01–T11 完成）。T12 混合串两轮各 11/12 项过，唯一失败为 RSS 尾/峰 62.9% / 63.3%（C23 锁表上限 50%）；窄修①试验证伪并回退、窄修②查证推翻未实施，病根在服务账本外的平台解码器常驻。**C33-01/02/03 判据均不签过**，T12–T14 未完成、终局门禁未跑；经用户决定按 C12 先例接受限制并归档，50% 判据原值不改、移交 C23/C24 决策。增量并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)（段首带验收状态说明）。证据与归因见[交接](archive/2026-12-13-accelerate-lens-blur-with-metal/HANDOFF.md)与[RSS 归因](archive/2026-12-13-accelerate-lens-blur-with-metal/implementation/07-rss-tail-attribution.md)。不代签 C23/C24。
 
 - [C29 · 本地备份与恢复](archive/2026-12-13-deliver-local-backup-and-restore/proposal.md)（已归档，2026-12-13）：手动一致快照、校验并显式整库恢复、失败回退与原片／素材失联接续；增量并入 [nondestructive-workspace](../specs/nondestructive-workspace/spec.md)。T01–T13 完成，真 GUI 主串 14/14（同一 Release bin `db2330b8…`）、定向往返 3/3、进程崩溃 4/4、私有层 3/3，全门禁绿；GUI 夹具未造两方案／非中性确认值、失联时预览／出片组合腿与私有层右栏定位入口按边界未签，见[交接](archive/2026-12-13-deliver-local-backup-and-restore/HANDOFF.md)。实现提交 `32614f3`，不代签 C23/C24。
 

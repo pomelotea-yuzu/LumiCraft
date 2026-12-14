@@ -139,6 +139,7 @@ pub struct PreviewFrame {
     pub pixels: Srgb8,
     /// 像素缓冲的实际占用：随帧的**最后一个持有者**归还。
     pub lease: Option<Arc<BudgetLease>>,
+    pub(crate) lens_receipt: Option<crate::lens::LensReceipt>,
 }
 
 impl PartialEq for PreviewFrame {
@@ -652,6 +653,7 @@ mod tests {
                 opaque: true,
             },
             lease: None,
+            lens_receipt: None,
         }
     }
 

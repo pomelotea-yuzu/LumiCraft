@@ -29,12 +29,24 @@ pub struct ObserveEvent {
     pub t_us: u64,
 }
 
+/// A measured production work interval in the same Rust clock as batch items.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkInterval {
+    stage: &'static str,
+    /// Service-generated identities only (no paths, names, or pixels).
+    identity: serde_json::Value,
+    start_us: u64,
+    end_us: u64,
+}
+
 /// 有界事件日志。关闭时 `emit` 立即返回；序号只在真正记录时推进。
 #[derive(Debug)]
 pub struct ObserveLog {
     enabled: bool,
     origin: Instant,
     events: Mutex<Vec<ObserveEvent>>,
+    intervals: Mutex<std::collections::VecDeque<WorkInterval>>,
     next_seq: AtomicU64,
 }
 
@@ -51,6 +63,7 @@ impl ObserveLog {
             enabled,
             origin: Instant::now(),
             events: Mutex::new(Vec::new()),
+            intervals: Mutex::new(std::collections::VecDeque::new()),
             next_seq: AtomicU64::new(1),
         }
     }
@@ -58,6 +71,51 @@ impl ObserveLog {
     #[must_use]
     pub const fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    #[must_use]
+    pub const fn origin(&self) -> Instant {
+        self.origin
+    }
+
+    #[must_use]
+    pub fn now_us(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    #[must_use]
+    pub fn start_work(&self) -> Option<u64> {
+        self.enabled.then(|| self.now_us())
+    }
+
+    pub fn finish_work(
+        &self,
+        stage: &'static str,
+        start_us: Option<u64>,
+        identity: impl FnOnce() -> serde_json::Value,
+    ) {
+        if let Some(start_us) = start_us.filter(|_| self.enabled) {
+            let interval = WorkInterval {
+                stage,
+                start_us,
+                end_us: self.now_us(),
+                identity: identity(),
+            };
+            if let Ok(mut records) = self.intervals.lock() {
+                if records.len() == MAX_EVENTS {
+                    records.pop_front();
+                }
+                records.push_back(interval);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn work_intervals(&self) -> Vec<WorkInterval> {
+        self.intervals.lock().map_or_else(
+            |_| Vec::new(),
+            |rows| rows.iter().rev().take(128).cloned().collect(),
+        )
     }
 
     /// 内容短标识：截前 24 字符并去掉路径分隔符，避免日志里出现路径。
@@ -87,7 +145,7 @@ impl ObserveLog {
             photo: Self::short_label(photo_id),
             attempt,
             revision,
-            t_us: u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX),
+            t_us: self.now_us(),
         };
         if let Ok(mut events) = self.events.lock() {
             if events.len() >= MAX_EVENTS {
@@ -132,6 +190,26 @@ mod tests {
         assert_eq!(events[1].revision, 7);
         assert!(events[1].t_us >= events[0].t_us, "绝对时钟单调不倒退");
         assert_eq!(events[1].photo, "sha256:abcdef#raw");
+    }
+
+    #[test]
+    fn work_and_publication_share_one_origin() {
+        let log = ObserveLog::new(true);
+        let begin = log.start_work();
+        log.emit("export.claim", 1, "photo", 1, 3);
+        log.finish_work("test.codec", begin, || serde_json::json!({"taskId": 42}));
+        log.emit("export.published", 1, "photo", 1, 3);
+        let events = log.events();
+        let work = log.work_intervals();
+        assert_eq!(work.len(), 1);
+        assert!(work[0].start_us <= events[0].t_us);
+        assert!(events[0].t_us <= work[0].end_us);
+        assert!(work[0].end_us <= events[1].t_us);
+        let disabled = ObserveLog::new(false);
+        disabled.finish_work("test.codec", disabled.start_work(), || {
+            panic!("must remain gated")
+        });
+        assert!(disabled.work_intervals().is_empty());
     }
 
     #[test]

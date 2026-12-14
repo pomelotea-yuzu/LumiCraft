@@ -80,14 +80,16 @@ pub struct ProdState {
 impl ProdState {
     #[must_use]
     pub fn new(log_dir: PathBuf, export_dir: PathBuf) -> Self {
+        let service = Arc::new(EditorService::new());
+        let clock_origin = Arc::new(service.observe_log().origin());
         Self {
-            service: Arc::new(EditorService::new()),
+            service,
             log_dir,
             export_dir,
             data_dir: Mutex::new(None),
             archive_error: Mutex::new(None),
             last_error: Mutex::new(None),
-            clock_origin: Arc::new(Instant::now()),
+            clock_origin,
         }
     }
 
@@ -705,17 +707,29 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
     } else {
         Vec::new()
     };
-    // C33 T08：散景实际派工回执（后端身份/目标/输出尺寸），同一门控、有界。
+    // C33 T08: actual execution plus accepted/published boundary; preserve both
+    // sides of each identity pair in the bounded diagnostic snapshot.
     let c33_lens_exec: Vec<serde_json::Value> = if c23_trace_enabled() {
         state
             .service
             .trace_events()
             .into_iter()
-            .filter(|event| event.stage == "lens-exec")
+            .filter(|event| {
+                matches!(
+                    event.stage,
+                    "lens-exec"
+                        | "lens-bypass"
+                        | "lens-unverified"
+                        | "lens-accepted"
+                        | "lens-published"
+                )
+            })
             .rev()
-            .take(32)
-            .map(|event| {
-                json!({ "detail": event.detail, "seq": event.seq, "taskId": event.task_id })
+            .take(128)
+            .filter_map(|event| {
+                let receipt: serde_json::Value = serde_json::from_str(&event.detail).ok()?;
+                Some(json!({"stage": event.stage, "sourceId": event.source_id,
+                            "seq": event.seq, "taskId": event.task_id, "receipt": receipt}))
             })
             .collect()
     } else {
@@ -768,6 +782,7 @@ pub fn prod_diagnostics(state: State<'_, ProdState>) -> serde_json::Value {
         "c12Trace": c12_trace_enabled(),
         "c23RejectSites": c23_rejects,
         "c23Events": c23_events,
+        "c23WorkIntervals": state.service.observe_log().work_intervals(),
         "c33LensExec": c33_lens_exec,
         "c32ContentionTrace": contention_trace,
         "lastError": state.last_error.lock().map_or(None, |e| e.clone()),
@@ -859,7 +874,7 @@ pub struct Fix02TraceReq {
 
 #[tauri::command]
 pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Result<(), String> {
-    const EVENTS: [&str; 9] = [
+    const EVENTS: [&str; 10] = [
         "gesture",
         "input",
         "target",
@@ -867,11 +882,15 @@ pub fn prod_fix02_trace(state: State<'_, ProdState>, req: Fix02TraceReq) -> Resu
         "candidate",
         "preview",
         "draw",
+        "compare-draw",
         "finish",
         "cancel",
     ];
     if !EVENTS.contains(&req.event.as_str()) {
         return Err("event not allowed".to_string());
+    }
+    if req.event == "compare-draw" && !c23_trace_enabled() {
+        return Ok(());
     }
     if req.detail.len() > 768 || req.detail.contains('\n') || req.detail.contains('\r') {
         return Err("invalid fix02 trace detail".to_string());

@@ -22,6 +22,7 @@ enum {
     LC_LENS_PIPELINE_FAIL = 4,
     LC_LENS_BAD_ARG = 5,
     LC_LENS_DISPATCH_FAIL = 6,
+    LC_LENS_CANCELLED = 7,
 };
 
 /// 设备能力探测：有可用 Metal 设备返回 0，并通过 name_out 写设备名（可为空）。
@@ -63,26 +64,34 @@ typedef struct {
     uint32_t do_near;
 } lc_lens_params;
 
+typedef uint32_t (*lc_lens_stop)(const void *);
+
 /// 公共执行体：库已建好后，按 64 行带在设备上跑散景核。
 ///
 /// T05/D3：每带只物化「本带 + 上下 pad 行」的输入快照、带内深度与带内输出，
-/// 活动工作窗与图宽线性、与带高固定；taps 仍按全局坐标丢弃图外点，语义与整图一致。
+/// 活动工作窗与图宽线性、与带高固定；原输入只保留前带 halo，始终按整图全局坐标取样。
 static int lc_lens_run(
     id<MTLDevice> device,
     id<MTLLibrary> library,
     float *dst,
-    const float *src,
     const float *depth,
     const uint32_t width,
     const uint32_t height,
+    const uint32_t band,
     const float focus,
     const float strength,
     const float rmax,
     const float rnear,
     const uint32_t do_near,
     const float *units,
+    lc_lens_stop stop,
+    const void *stop_ctx,
     uint32_t *status_out
 ) {
+    if (stop != NULL && stop(stop_ctx)) {
+        if (status_out != NULL) { *status_out = LC_LENS_CANCELLED; }
+        return LC_LENS_CANCELLED;
+    }
     id<MTLFunction> function = [library newFunctionWithName:@"lc_lens_blur_kernel"];
     if (function == nil) {
         if (status_out != NULL) { *status_out = LC_LENS_PIPELINE_FAIL; }
@@ -98,28 +107,52 @@ static int lc_lens_run(
 
     // pad 覆盖双线性 taps 的最大整数偏移：floor(±rmax)+1，再留 1 行余量。
     const uint32_t pad = (uint32_t)ceilf(rmax) + 2;
-    const uint32_t band = 64;
+    const NSUInteger row_bytes = (NSUInteger)width * 4 * sizeof(float);
+    const NSUInteger depth_row_bytes = (NSUInteger)width * sizeof(float);
+    const uint32_t output_rows = MIN(band, height);
+    const uint32_t max_window = MIN(output_rows + 2 * pad, height);
 
+    // One bounded window, reused only after the GPU command settles. The only
+    // overwritten source values a later band can read are the preceding `pad`
+    // original rows; keep exactly those rather than duplicating the whole O grid.
+    id<MTLBuffer> src_in = [device newBufferWithLength:(NSUInteger)max_window * row_bytes
+                                              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> depth_buf = [device newBufferWithLength:(NSUInteger)max_window * depth_row_bytes
+                                                 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> src_out = [device newBufferWithLength:(NSUInteger)output_rows * row_bytes
+                                               options:MTLResourceStorageModeShared];
+    id<MTLBuffer> params_buf = [device newBufferWithLength:sizeof(lc_lens_params)
+                                                  options:MTLResourceStorageModeShared];
     id<MTLBuffer> units_buf = [device newBufferWithBytes:units
                                                  length:16 * 2 * sizeof(float)
                                                 options:MTLResourceStorageModeShared];
+    __attribute__((objc_precise_lifetime)) NSMutableData *past = [NSMutableData dataWithLength:(NSUInteger)MIN(pad, height) * row_bytes];
     id<MTLCommandQueue> queue = [device newCommandQueue];
-
-    for (uint32_t row0 = 0; row0 < height; row0 += band) {
+    if (src_in == nil || depth_buf == nil || src_out == nil || params_buf == nil ||
+        units_buf == nil || past == nil || queue == nil) {
+        if (status_out != NULL) { *status_out = LC_LENS_DISPATCH_FAIL; }
+        return LC_LENS_DISPATCH_FAIL;
+    }
+    uint8_t *window = [src_in contents];
+    uint8_t *saved = [past mutableBytes];
+    uint8_t *source = (uint8_t *)dst;
+    for (uint32_t row0 = 0; row0 < height;) {
+      @autoreleasepool {
+        if (stop != NULL && stop(stop_ctx)) {
+            if (status_out != NULL) { *status_out = LC_LENS_CANCELLED; }
+            return LC_LENS_CANCELLED;
+        }
         const uint32_t rows_out = MIN(band, height - row0);
         const uint32_t origin = (row0 > pad) ? (row0 - pad) : 0;
-        const uint32_t end = MIN(row0 + rows_out + pad, height);
+        const uint32_t next = row0 + rows_out;
+        const uint32_t end = next + MIN(pad, height - next);
         const uint32_t buf_rows = end - origin;
-
-        const NSUInteger row_floats = (NSUInteger)width * 4;
-        id<MTLBuffer> src_in = [device newBufferWithBytes:src + (NSUInteger)origin * row_floats
-                                                  length:(NSUInteger)buf_rows * row_floats * sizeof(float)
-                                                 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> depth_buf = [device newBufferWithBytes:depth + (NSUInteger)origin * width
-                                                     length:(NSUInteger)buf_rows * width * sizeof(float)
-                                                    options:MTLResourceStorageModeShared];
-        id<MTLBuffer> src_out = [device newBufferWithLength:(NSUInteger)rows_out * row_floats * sizeof(float)
-                                                   options:MTLResourceStorageModeShared];
+        const NSUInteger intro = (NSUInteger)(row0 - origin) * row_bytes;
+        if (intro > 0) { memcpy(window, saved, intro); }
+        memcpy(window + intro, source + (NSUInteger)row0 * row_bytes,
+               (NSUInteger)(end - row0) * row_bytes);
+        memcpy([depth_buf contents], depth + (NSUInteger)origin * width,
+               (NSUInteger)buf_rows * depth_row_bytes);
 
         lc_lens_params params;
         params.width = width;
@@ -131,12 +164,13 @@ static int lc_lens_run(
         params.rmax = rmax;
         params.rnear = rnear;
         params.do_near = do_near;
-        id<MTLBuffer> params_buf = [device newBufferWithBytes:&params
-                                                      length:sizeof(params)
-                                                     options:MTLResourceStorageModeShared];
-
+        memcpy([params_buf contents], &params, sizeof(params));
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoder];
+        if (cmd == nil || encoder == nil) {
+            if (status_out != NULL) { *status_out = LC_LENS_DISPATCH_FAIL; }
+            return LC_LENS_DISPATCH_FAIL;
+        }
         [encoder setComputePipelineState:pipeline];
         [encoder setBuffer:src_in offset:0 atIndex:0];
         [encoder setBuffer:depth_buf offset:0 atIndex:1];
@@ -150,16 +184,31 @@ static int lc_lens_run(
         MTLSize grid = MTLSizeMake((NSUInteger)width, (NSUInteger)rows_out, 1);
         [encoder dispatchThreads:grid threadsPerThreadgroup:tg];
         [encoder endEncoding];
+        if (stop != NULL && stop(stop_ctx)) {
+            if (status_out != NULL) { *status_out = LC_LENS_CANCELLED; }
+            return LC_LENS_CANCELLED;
+        }
         [cmd commit];
         [cmd waitUntilCompleted];
 
-        if ([cmd status] == MTLCommandBufferStatusError) {
+        if ([cmd status] != MTLCommandBufferStatusCompleted) {
             if (status_out != NULL) { *status_out = LC_LENS_DISPATCH_FAIL; }
             return LC_LENS_DISPATCH_FAIL;
         }
-        memcpy(dst + (NSUInteger)row0 * row_floats,
-               [src_out contents],
-               (NSUInteger)rows_out * row_floats * sizeof(float));
+        // The driver has settled. Never expose or reuse partial work as a result.
+        if (stop != NULL && stop(stop_ctx)) {
+            if (status_out != NULL) { *status_out = LC_LENS_CANCELLED; }
+            return LC_LENS_CANCELLED;
+        }
+        if (next < height) {
+            const uint32_t next_origin = (next > pad) ? next - pad : 0;
+            memcpy(saved, window + (NSUInteger)(next_origin - origin) * row_bytes,
+                   (NSUInteger)(next - next_origin) * row_bytes);
+        }
+        memcpy(source + (NSUInteger)row0 * row_bytes, [src_out contents],
+               (NSUInteger)rows_out * row_bytes);
+        row0 = next;
+      }
     }
 
     if (status_out != NULL) { *status_out = LC_LENS_OK; }
@@ -173,10 +222,10 @@ static int lc_lens_run(
 /// 返回 0 成功，非 0 见枚举；任何失败都不改写出参语义、不降级 CPU。
 int lc_lens_metal_apply(
     float *dst,
-    const float *src,
     const float *depth,
     const uint32_t width,
     const uint32_t height,
+    const uint32_t band,
     const float focus,
     const float strength,
     const float rmax,
@@ -184,10 +233,12 @@ int lc_lens_metal_apply(
     const uint32_t do_near,
     const float *units,       // 16 * 2 floats
     const char *source,
+    lc_lens_stop stop,
+    const void *stop_ctx,
     uint32_t *status_out
 ) {
-    if (dst == NULL || src == NULL || depth == NULL || units == NULL || source == NULL ||
-        width == 0 || height == 0) {
+    if (dst == NULL || depth == NULL || units == NULL || source == NULL ||
+        width == 0 || height == 0 || band == 0 || band > 128) {
         if (status_out != NULL) { *status_out = LC_LENS_BAD_ARG; }
         return LC_LENS_BAD_ARG;
     }
@@ -212,8 +263,8 @@ int lc_lens_metal_apply(
             if (status_out != NULL) { *status_out = LC_LENS_LIBRARY_FAIL; }
             return LC_LENS_LIBRARY_FAIL;
         }
-        return lc_lens_run(device, library, dst, src, depth, width, height, focus, strength,
-                           rmax, rnear, do_near, units, status_out);
+        return lc_lens_run(device, library, dst, depth, width, height, band, focus, strength,
+                           rmax, rnear, do_near, units, stop, stop_ctx, status_out);
     }
 }
 
@@ -222,10 +273,10 @@ int lc_lens_metal_apply(
 /// 与源码形态共用同一执行体与失败语义；`library_bytes` 是随包带入的预编译库。
 int lc_lens_metal_apply_mlib(
     float *dst,
-    const float *src,
     const float *depth,
     const uint32_t width,
     const uint32_t height,
+    const uint32_t band,
     const float focus,
     const float strength,
     const float rmax,
@@ -234,10 +285,12 @@ int lc_lens_metal_apply_mlib(
     const float *units,
     const uint8_t *library_bytes,
     size_t library_len,
+    lc_lens_stop stop,
+    const void *stop_ctx,
     uint32_t *status_out
 ) {
-    if (dst == NULL || src == NULL || depth == NULL || units == NULL ||
-        library_bytes == NULL || library_len == 0 || width == 0 || height == 0) {
+    if (dst == NULL || depth == NULL || units == NULL ||
+        library_bytes == NULL || library_len == 0 || width == 0 || height == 0 || band == 0 || band > 128) {
         if (status_out != NULL) { *status_out = LC_LENS_BAD_ARG; }
         return LC_LENS_BAD_ARG;
     }
@@ -256,7 +309,7 @@ int lc_lens_metal_apply_mlib(
             if (status_out != NULL) { *status_out = LC_LENS_LIBRARY_FAIL; }
             return LC_LENS_LIBRARY_FAIL;
         }
-        return lc_lens_run(device, library, dst, src, depth, width, height, focus, strength,
-                           rmax, rnear, do_near, units, status_out);
+        return lc_lens_run(device, library, dst, depth, width, height, band, focus, strength,
+                           rmax, rnear, do_near, units, stop, stop_ctx, status_out);
     }
 }

@@ -316,7 +316,8 @@ fn map_work_error(err: &lumicraft_core::WorkError) -> IoError {
         lumicraft_core::WorkError::SizeOverflow => {
             IoError::new(Stage::Geometry, IoErrorCode::DimensionOverflow)
         }
-        lumicraft_core::WorkError::OverBudget { .. } => {
+        lumicraft_core::WorkError::AllocationFailed
+        | lumicraft_core::WorkError::OverBudget { .. } => {
             IoError::new(Stage::Budget, IoErrorCode::MemoryBudget)
         }
         lumicraft_core::WorkError::StrideMismatch { .. } => raw_failed("工作图行长与尺寸不符"),

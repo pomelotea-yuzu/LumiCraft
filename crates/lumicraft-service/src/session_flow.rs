@@ -172,7 +172,12 @@ impl EditorService {
                 local_lut.as_ref(),
             )?;
             // 冷解码结果留在工作缓存里，首帧直接复用；租约由 working_for 自行归还。
-            self.working_for(&session.source, &session.verified()?, &plan)?;
+            let bytes = session.verified()?;
+            if variant_id.is_some() {
+                self.working_for_variant_switch(&session.source, &bytes, &plan)?;
+            } else {
+                self.working_for(&session.source, &bytes, &plan)?;
+            }
         }
         Ok(PreparedOpen {
             session,

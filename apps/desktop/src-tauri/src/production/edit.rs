@@ -598,10 +598,20 @@ pub fn prod_gesture_begin_intent(
     state
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
+    let start = state.service.observe_log().start_work();
     let token = state
         .service
         .begin_gesture_intent(req.intent)
         .map_err(|e| state.fail(e))?;
+    state
+        .service
+        .observe_log()
+        .finish_work("gesture.begin", start, || {
+            json!({
+                "activation": req.activation, "intent": req.intent,
+                "sourceId": state.service.open_info().map(|i| i.source_id),
+            })
+        });
     Ok(token_json(token))
 }
 
@@ -621,10 +631,21 @@ pub fn prod_gesture_apply_intent(
     for patch in req.patches {
         built.push(to_patch(patch).map_err(|code| state.fail(ServiceError::Fault(code)))?);
     }
+    let start = state.service.observe_log().start_work();
     let draft = state
         .service
         .draft_apply_intent(req.token.token(), req.intent, req.seq, &built)
         .map_err(|e| state.fail(e))?;
+    state
+        .service
+        .observe_log()
+        .finish_work("gesture.apply", start, || {
+            json!({
+                "activation": req.activation, "intent": req.intent, "seq": req.seq,
+                "generation": state.service.render_generation(),
+                "sourceId": state.service.open_info().map(|i| i.source_id),
+            })
+        });
     Ok(json!({
         "draft": document_json(&draft),
         "renderGeneration": state.service.render_generation(),
@@ -640,6 +661,7 @@ pub fn prod_gesture_commit_intent(
     state
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
+    let start = state.service.observe_log().start_work();
     let outcome = state
         .service
         .draft_commit_intent(req.token.token(), req.intent)
@@ -648,6 +670,13 @@ pub fn prod_gesture_commit_intent(
         .service
         .committed()
         .ok_or_else(|| state.fail(ServiceError::NotCommitted))?;
+    if matches!(outcome, CommitOutcome::Committed { .. }) {
+        state.service.observe_log().finish_work("gesture.commit", start, || json!({
+            "activation": req.activation, "intent": req.intent, "revision": snapshot.revision,
+            "generation": state.service.render_generation(),
+            "sourceId": state.service.open_info().map(|i| i.source_id),
+        }));
+    }
     Ok(json!({
         "outcome": if matches!(outcome, CommitOutcome::Committed { .. }) { "committed" } else { "unchanged" },
         "revision": snapshot.revision,

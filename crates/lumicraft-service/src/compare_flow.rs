@@ -17,6 +17,7 @@ use super::{
     TaskClass, TaskPriority, VariantEntry, lock,
 };
 use crate::frame::{COMPARE_FRAME_VERSION, CompareFrameMeta, encode_compare};
+use crate::{lens::LensTrace, trace::TraceContext};
 use lumicraft_core::{ImagingSnapshot, VerifiedLut};
 use lumicraft_io::{AlphaHandling, to_srgb8};
 
@@ -663,7 +664,7 @@ impl EditorService {
         let bytes = session.verified()?;
         // C32：并排帧与主画布共用交互工作位（不另配账本）。每侧最新意图作 key，
         // 同侧新意图 Latest 覆盖旧待取；准确帧优先，并排用 Normal 不与主画布冲突。
-        let _permit = self.admit_task(
+        let permit = self.admit_task(
             TaskClass::Interactive,
             format!("compare:{session_id}:{side}"),
             Vec::new(),
@@ -705,23 +706,64 @@ impl EditorService {
                 auto_bindings,
             )?
         };
-        let delivered = self.render(
-            &session.source,
-            &bytes,
-            &view.snapshot,
-            target,
+        let trace = self.lens_trace(
+            TraceContext::source(session.source.log_label())
+                .with_seq(intent)
+                .with_task(permit.id().get()),
+            "compare",
             &plan.plan_id,
-            &view.inputs,
-            None,
-            None,
-            view.local_lut.as_ref(),
-            view.person.as_ref().map(|attachment| &attachment.binding),
-            view.skin.as_ref().map(|attachment| &attachment.binding),
-            view.warp.as_ref().map(|attachment| &attachment.binding),
-            view.makeup.as_ref().map(|attachment| &attachment.binding),
-            view.auto.as_ref(),
-            view.lens.as_ref(),
-        )?;
+            view.snapshot.revision,
+            target,
+            || {
+                serde_json::json!({"sessionId": session_id, "side": side, "intent": intent,
+                "variantId": view.info.variant_id, "revisionToken": view.info.revision_token})
+            },
+        );
+        let obsolete = || {
+            !lock(&self.compare).is_ok_and(|slot| {
+                slot.as_ref().is_some_and(|s| {
+                    s.id == session_id
+                        && s.open_generation == open_generation
+                        && s.views[side].intent_high < intent
+                })
+            })
+        };
+        let (delivered, core) = LensTrace::capture(trace.as_ref(), || {
+            self.render(
+                &session.source,
+                &bytes,
+                &view.snapshot,
+                target,
+                &plan.plan_id,
+                &view.inputs,
+                Some(&obsolete),
+                None,
+                view.local_lut.as_ref(),
+                view.person.as_ref().map(|attachment| &attachment.binding),
+                view.skin.as_ref().map(|attachment| &attachment.binding),
+                view.warp.as_ref().map(|attachment| &attachment.binding),
+                view.makeup.as_ref().map(|attachment| &attachment.binding),
+                view.auto.as_ref(),
+                view.lens.as_ref(),
+            )
+        });
+        let delivered = delivered.map_err(|error| match error {
+            ServiceError::Cancelled(_) if !self.compare_active(session_id) => {
+                ServiceError::Stale("compare_session")
+            }
+            ServiceError::Cancelled(_) => ServiceError::Stale("compare_intent"),
+            other => other,
+        })?;
+        let lens_receipt = trace.map(|trace| {
+            trace.finish(
+                self.trace(),
+                view.lens
+                    .as_ref()
+                    .is_some_and(|lens| lens.ops.is_effective()),
+                (delivered.image.width(), delivered.image.height()),
+                core,
+            )
+        });
         let expected = u64::from(delivered.image.width())
             .checked_mul(u64::from(delivered.image.height()))
             .and_then(|value| value.checked_mul(4))
@@ -772,6 +814,9 @@ impl EditorService {
         // C33 T11（D3）：交付前拒交（会话作废／意图被覆盖）不得遗留待 ACK 租约，
         // 因此登记推迟到全部再核通过之后；拒交路径的租约随作用域归还。
         self.hold_lease(ack_key, lease);
+        if let Some(receipt) = lens_receipt {
+            receipt.delivered(self.trace(), "lens-accepted");
+        }
         Ok(encoded)
     }
 

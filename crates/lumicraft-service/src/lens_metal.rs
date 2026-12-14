@@ -16,7 +16,7 @@
     reason = "方向表/半径/强度与 C 参数块换算由有界 P 格钳制，集中在本适配层"
 )]
 
-use std::ffi::{c_char, c_uint};
+use std::ffi::{c_char, c_uint, c_void};
 use std::fmt;
 use std::sync::Arc;
 
@@ -33,6 +33,27 @@ use crate::error::ServiceError;
 type LensStatus = c_uint;
 
 #[cfg(target_os = "macos")]
+type StopFn = extern "C" fn(*const c_void) -> c_uint;
+
+#[cfg(target_os = "macos")]
+struct StopContext<'a>(Option<&'a dyn Fn() -> bool>);
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "native bridge invokes this only synchronously with the current stack context"
+)]
+extern "C" fn stop_requested(context: *const c_void) -> c_uint {
+    // SAFETY: the only caller is given a non-null, live StopContext for the
+    // duration of the call; it must not retain or call this pointer on the GPU.
+    let check = unsafe { &*context.cast::<StopContext<'_>>() };
+    let cancelled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check.0.is_some_and(|f| f())
+    }));
+    c_uint::from(cancelled.unwrap_or(true))
+}
+
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 unsafe extern "C" {
     fn lc_lens_metal_available(name_out: *mut c_char, name_cap: c_uint) -> LensStatus;
@@ -41,10 +62,10 @@ unsafe extern "C" {
     #[allow(clippy::too_many_arguments, reason = "与 C 适配层固定参数块一一对应")]
     fn lc_lens_metal_apply(
         dst: *mut f32,
-        src: *const f32,
         depth: *const f32,
         width: c_uint,
         height: c_uint,
+        band_rows: c_uint,
         focus: f32,
         strength: f32,
         rmax: f32,
@@ -52,16 +73,18 @@ unsafe extern "C" {
         do_near: c_uint,
         units: *const f32,
         source: *const c_char,
+        stop: Option<StopFn>,
+        context: *const c_void,
         status_out: *mut LensStatus,
     ) -> LensStatus;
     #[cfg(lumicraft_has_metallib)]
     #[allow(clippy::too_many_arguments, reason = "与 C 适配层固定参数块一一对应")]
     fn lc_lens_metal_apply_mlib(
         dst: *mut f32,
-        src: *const f32,
         depth: *const f32,
         width: c_uint,
         height: c_uint,
+        band_rows: c_uint,
         focus: f32,
         strength: f32,
         rmax: f32,
@@ -70,11 +93,15 @@ unsafe extern "C" {
         units: *const f32,
         library_bytes: *const u8,
         library_len: usize,
+        stop: Option<StopFn>,
+        context: *const c_void,
         status_out: *mut LensStatus,
     ) -> LensStatus;
 }
 
 const LC_LENS_OK: LensStatus = 0;
+#[cfg(target_os = "macos")]
+const LC_LENS_CANCELLED: LensStatus = 7;
 
 /// 随包 shader 的两种发布形态（D1）：有完整 Xcode 的 metal 工具链时构建期产出
 /// `.metallib` 并经 `newLibraryWithData` 装载；无工具链时内嵌源码、运行期建库。
@@ -114,6 +141,7 @@ pub struct MetalLensKernel {
     device_name: String,
     identity: String,
     max_threads: u32,
+    band_rows: u32,
     /// T05：正式路径注入；每次执行前按工作窗峰值预留，租约持有到最后持有者退出。
     /// 无预算实例（纯核对照/身份探测）仍可运行，但只用于测试与诊断。
     budget: Option<Arc<ResourceBudget>>,
@@ -121,40 +149,34 @@ pub struct MetalLensKernel {
 
 /// T05/D3 · 一次散景核心的 GPU 工作窗峰值字节上界（行带执行，checked）。
 ///
-/// 适配层按 [`LENS_BAND_ROWS`] 行带执行：请求级必需常驻一份整图只读快照
-/// （16B/px，与 CPU 核 `original` 等价，保证各带从原始值采样）；每带只物化
-/// 「带 + 上下 pad 行」的 `src_in`、带内 `depth` 与带内 `src_out`（RGBA 16B/px、
-/// 深度 4B/px），pads 覆盖双线性 taps 的 `rmax + 2` 行。设备侧活动窗与图宽线性、
-/// 与带高固定，24MP 不再整图双缓冲进显存；固定 params(9×4B) 与 units(16×float2) 计入。
-/// 溢出返回 `None`，由调用方判为形状/预算错误。
+/// One reused Metal input/scale/output/parameter window plus a host copy of
+/// the immediately preceding original pad rows (not a full immutable O copy).
 pub const LENS_BAND_ROWS: u32 = 64;
 
 #[must_use]
 pub fn lens_work_window_bytes(width: u32, height: u32) -> Option<u64> {
-    let pixels = u64::from(width).checked_mul(u64::from(height))?;
-    // 请求级只读快照（整图原始值，带间不变）。
-    let snapshot = pixels.checked_mul(16)?;
-    let rows_out = height.min(LENS_BAND_ROWS);
+    window_bytes(width, height, LENS_BAND_ROWS)
+}
+
+fn window_bytes(width: u32, height: u32, band: u32) -> Option<u64> {
+    // A full RGBA input must fit the ABI even though the window does not grow by height.
+    u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(16)?;
+    let rows_out = height.min(band);
     let pad = max_blur_radius(width, height).checked_add(2)?;
-    // 首/尾带的 pad 被图边夹短，取「带 + 双 pad」与图高的较小者作为上界。
-    let buf_rows = rows_out
-        .checked_add(pad.checked_mul(2)?)?
-        .min(height.max(1));
-    let rgba = u64::from(width)
-        .checked_mul(u64::from(buf_rows))?
-        .checked_mul(16)?;
-    let depth = u64::from(width)
-        .checked_mul(u64::from(buf_rows))?
-        .checked_mul(4)?;
-    let out = u64::from(width)
-        .checked_mul(u64::from(rows_out))?
-        .checked_mul(16)?;
-    let fixed = 9u64 * 4 + 16u64 * 2 * 4; // params + units
-    snapshot
-        .checked_add(rgba)?
+    let buf_rows = rows_out.checked_add(pad.checked_mul(2)?)?.min(height);
+    let w = u64::from(width);
+    let round_page = |bytes: u64| bytes.checked_add(16383).map(|len| len & !16383);
+    let color = round_page(w.checked_mul(u64::from(buf_rows))?.checked_mul(16)?)?;
+    let depth = round_page(w.checked_mul(u64::from(buf_rows))?.checked_mul(4)?)?;
+    let output = round_page(w.checked_mul(u64::from(rows_out))?.checked_mul(16)?)?;
+    let past = round_page(w.checked_mul(u64::from(pad.min(height)))?.checked_mul(16)?)?;
+    color
         .checked_add(depth)?
-        .checked_add(out)?
-        .checked_add(fixed)
+        .checked_add(output)?
+        .checked_add(past)?
+        .checked_add(2 * 16384)
 }
 
 impl MetalLensKernel {
@@ -200,6 +222,7 @@ impl MetalLensKernel {
                 device_name,
                 identity,
                 max_threads,
+                band_rows: LENS_BAND_ROWS,
                 budget: None,
             })
         }
@@ -209,6 +232,14 @@ impl MetalLensKernel {
     #[must_use]
     pub fn with_budget(mut self, budget: Arc<ResourceBudget>) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// Exercise a second legal Metal window without changing pixel semantics.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_band_rows_for_evidence(mut self, rows: u32) -> Self {
+        self.band_rows = rows.clamp(1, 128);
         self
     }
 
@@ -237,6 +268,26 @@ impl MetalLensKernel {
     }
 }
 
+thread_local! {
+    static PREPAID_WINDOW: std::cell::RefCell<Option<crate::budget::BudgetLease>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Retain a window grant allocated atomically with the producer's host phase.
+/// A different budget or a larger actual window cannot borrow this allowance.
+pub(crate) fn with_window_grant<T>(
+    grant: Option<crate::budget::BudgetLease>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<crate::budget::BudgetLease>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PREPAID_WINDOW.with(|cell| cell.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(PREPAID_WINDOW.with(|cell| cell.replace(grant)));
+    f()
+}
+
 impl fmt::Display for MetalLensKernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.identity)
@@ -258,6 +309,36 @@ impl LensBlurKernel for MetalLensKernel {
         focus: f32,
         strength_percent: u8,
     ) -> Result<(), LensExecError> {
+        self.apply_controlled(
+            src,
+            depth,
+            guide,
+            width,
+            height,
+            focus,
+            strength_percent,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "native launch variants share the same leased lifetime and error mapping"
+    )]
+    fn apply_controlled(
+        &self,
+        src: &mut [f32],
+        depth: &[f32],
+        guide: &[f32],
+        width: u32,
+        height: u32,
+        focus: f32,
+        strength_percent: u8,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), LensExecError> {
+        if cancel.is_some_and(|f| f()) {
+            return Err(LensExecError::Cancelled);
+        }
         let (w, h) = (width as usize, height as usize);
         let pixels = w.checked_mul(h).ok_or(LensExecError::Shape)?;
         if src.len() != pixels * 4 || depth.len() != pixels || guide.len() != pixels {
@@ -271,19 +352,24 @@ impl LensBlurKernel for MetalLensKernel {
         // T05：分配/提交前按工作窗峰值原子预留；租约持有到本函数返回（最后持有者退租）。
         // 无预算实例（纯核对照/诊断）跳过记账；正式路径必带预算。
         let _window_lease = if let Some(budget) = &self.budget {
-            let needed = lens_work_window_bytes(width, height).ok_or(LensExecError::Shape)?;
-            Some(match budget.try_acquire(BudgetKind::Work, needed) {
-                Ok(lease) => lease,
-                Err(ServiceError::BudgetOverLimit(_)) => return Err(LensExecError::OverLimit),
-                Err(ServiceError::Budget(_)) => return Err(LensExecError::Contended),
-                Err(_) => return Err(LensExecError::Unavailable),
-            })
+            let needed = window_bytes(width, height, self.band_rows).ok_or(LensExecError::Shape)?;
+            if PREPAID_WINDOW.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .is_some_and(|grant| grant.covers(budget, BudgetKind::Work, needed))
+            }) {
+                None
+            } else {
+                Some(match budget.try_acquire(BudgetKind::Work, needed) {
+                    Ok(lease) => lease,
+                    Err(ServiceError::BudgetOverLimit(_)) => return Err(LensExecError::OverLimit),
+                    Err(ServiceError::Budget(_)) => return Err(LensExecError::Contended),
+                    Err(_) => return Err(LensExecError::Unavailable),
+                })
+            }
         } else {
             None
         };
-        // T05/D3：请求级只读快照（整图原始值）。分带从快照采样、写回 src，
-        // 保证各带看到的邻域与 CPU 核的 original 逐点一致。
-        let snapshot = src.to_vec();
         let rmax = max_blur_radius(width, height);
         let rnear = u * rmax as f32 * smoothstep(0.025, 0.70, (1.0f32 - focus).abs());
         let do_near: c_uint = u32::from(rnear >= 0.5);
@@ -292,11 +378,14 @@ impl LensBlurKernel for MetalLensKernel {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (snapshot, depth, rmax, rnear, do_near, units, &mut status);
+            let _ = (depth, rmax, rnear, do_near, units, &mut status);
             Err(LensExecError::Unavailable)
         }
         #[cfg(target_os = "macos")]
         {
+            let context = StopContext(cancel);
+            let context = std::ptr::from_ref(&context).cast();
+            let stop = cancel.map(|_| stop_requested as StopFn);
             #[cfg(lumicraft_has_metallib)]
             #[allow(
                 clippy::too_many_arguments,
@@ -306,10 +395,10 @@ impl LensBlurKernel for MetalLensKernel {
             let rc = unsafe {
                 lc_lens_metal_apply_mlib(
                     src.as_mut_ptr(),
-                    snapshot.as_ptr(),
                     depth.as_ptr(),
                     width,
                     height,
+                    self.band_rows,
                     focus,
                     u,
                     rmax as f32,
@@ -318,6 +407,8 @@ impl LensBlurKernel for MetalLensKernel {
                     units.as_ptr(),
                     LENS_METALLIB.as_ptr(),
                     LENS_METALLIB.len(),
+                    stop,
+                    context,
                     std::ptr::addr_of_mut!(status),
                 )
             };
@@ -333,10 +424,10 @@ impl LensBlurKernel for MetalLensKernel {
                 unsafe {
                     lc_lens_metal_apply(
                         src.as_mut_ptr(),
-                        snapshot.as_ptr(),
                         depth.as_ptr(),
                         width,
                         height,
+                        self.band_rows,
                         focus,
                         u,
                         rmax as f32,
@@ -344,6 +435,8 @@ impl LensBlurKernel for MetalLensKernel {
                         do_near,
                         units.as_ptr(),
                         source.as_ptr(),
+                        stop,
+                        context,
                         std::ptr::addr_of_mut!(status),
                     )
                 }
@@ -351,8 +444,14 @@ impl LensBlurKernel for MetalLensKernel {
             if rc == LC_LENS_OK {
                 Ok(())
             } else {
-                let _ = status; // 失败诊断码由桥接记录，映射为稳定后端错误，不外泄细节。
-                Err(LensExecError::Backend)
+                // Bridge ABI: device/library/pipeline are a configuration or
+                // resource failure. Only submission/completion failures retry.
+                Err(match rc {
+                    LC_LENS_CANCELLED => LensExecError::Cancelled,
+                    1..=4 => LensExecError::Unavailable,
+                    5 => LensExecError::Shape,
+                    _ => LensExecError::Backend,
+                })
             }
         }
     }

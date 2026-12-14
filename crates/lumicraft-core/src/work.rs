@@ -8,6 +8,8 @@
 //! - 分配前做尺寸与乘法溢出检查，超预算明确失败而不是先分配再崩（V17）。
 
 use core::fmt;
+pub(crate) mod storage;
+use storage::FloatSamples;
 
 /// 每像素通道数：R、G、B、A。
 pub const SAMPLES_PER_PIXEL: usize = 4;
@@ -25,6 +27,8 @@ pub enum WorkError {
     EmptyDimension,
     /// `宽 × 高 × 每像素字节` 溢出目标整数宽度。
     SizeOverflow,
+    /// The OS would not provide the already checked sized allocation.
+    AllocationFailed,
     /// 超过调用方给出的像素或字节上限。
     OverBudget { needed_pixels: u64, limit: u64 },
     /// 行长与尺寸不匹配：`data.len() < stride * height`。
@@ -40,6 +44,7 @@ impl fmt::Display for WorkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyDimension => write!(f, "工作图尺寸不得为 0"),
+            Self::AllocationFailed => write!(f, "工作图无法分配"),
             Self::SizeOverflow => write!(f, "工作图尺寸乘法溢出"),
             Self::OverBudget {
                 needed_pixels,
@@ -83,13 +88,12 @@ pub fn estimate_bytes(width: u32, height: u32) -> Result<usize, WorkError> {
 }
 
 /// 带显式行跨距的 `f32` RGBA 工作图。
-#[derive(Clone)]
 pub struct WorkingImage {
     width: u32,
     height: u32,
     /// 每行样本数，允许 `>= width * 4`（承接外部解码器的对齐跨距）。
     stride: usize,
-    data: Vec<f32>,
+    data: FloatSamples,
     color_space: WorkingColorSpace,
 }
 
@@ -130,7 +134,7 @@ impl WorkingImage {
             width,
             height,
             stride,
-            data: vec![0.0f32; len],
+            data: FloatSamples::filled(len, 0.0)?,
             color_space: WorkingColorSpace::ExtendedLinearSrgb,
         })
     }
@@ -175,8 +179,22 @@ impl WorkingImage {
             width,
             height,
             stride,
-            data,
+            data: FloatSamples::Heap(data),
             color_space: WorkingColorSpace::ExtendedLinearSrgb,
+        })
+    }
+
+    /// Copy using the same reclaimable storage for a large duplicate.
+    ///
+    /// # Errors
+    /// Allocation of the identically sized private storage failed.
+    pub fn try_clone(&self) -> Result<Self, WorkError> {
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            data: self.data.try_copy()?,
+            color_space: self.color_space,
         })
     }
 
@@ -226,7 +244,7 @@ impl WorkingImage {
     }
 
     #[must_use]
-    pub const fn data(&self) -> &Vec<f32> {
+    pub fn data(&self) -> &[f32] {
         &self.data
     }
 
@@ -289,6 +307,13 @@ impl WorkingImage {
         } else {
             (lo, hi)
         }
+    }
+}
+
+impl Clone for WorkingImage {
+    fn clone(&self) -> Self {
+        self.try_clone()
+            .unwrap_or_else(|error| panic!("cannot duplicate work image: {error}"))
     }
 }
 

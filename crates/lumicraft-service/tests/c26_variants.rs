@@ -163,10 +163,17 @@ fn c26_01_v2_archive_upgrades_with_a_readable_backup_and_keeps_default_variant()
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "exercise the same group through save, switch, and strict export"
+)]
 fn c26_02_variants_are_independent_and_late_commands_are_refused() {
     let dir = temp_dir("variants");
     std::fs::write(dir.join("a.png"), png(10, 20, 30)).unwrap();
+    std::fs::write(dir.join("next.png"), png(50, 20, 30)).unwrap();
     let service = group(&dir);
+    let workspace = service.workspace_snapshot().unwrap().wire();
+    assert_eq!(workspace["entries"].as_array().unwrap().len(), 2);
     let activation = service.activation_id();
     let base = set(&service, "exposure.ev", 0.4);
     let _ = service.flush_saves(std::time::Duration::from_secs(2));
@@ -175,6 +182,7 @@ fn c26_02_variants_are_independent_and_late_commands_are_refused() {
     let mut save_as = req(&service, Some(current.variant_id.clone()));
     save_as.name = Some("B 方案".into());
     let created = service.variant_save_as(save_as).unwrap();
+    assert_eq!(service.workspace_snapshot().unwrap().wire(), workspace);
     assert_ne!(created.variant.variant_id, current.variant_id);
     assert_eq!(
         service.variant_info().unwrap().variant_id,
@@ -195,6 +203,7 @@ fn c26_02_variants_are_independent_and_late_commands_are_refused() {
     let mut switch = req(&service, Some(created.variant.variant_id.clone()));
     switch.target_variant_id = Some(a_id.clone());
     let switched = service.variant_switch(switch).unwrap();
+    assert_eq!(service.workspace_snapshot().unwrap().wire(), workspace);
     assert_eq!(service.variant_info().unwrap().variant_id, a_id);
     assert_eq!(value(&service, "exposure.ev"), 0.4);
     assert_eq!(service.revision().unwrap(), base);
@@ -202,6 +211,16 @@ fn c26_02_variants_are_independent_and_late_commands_are_refused() {
     // 否则 UI 看似在 A，导出请求却会被内部空身份判成过期。
     let export_out = dir.join("export-after-switch");
     std::fs::create_dir_all(&export_out).unwrap();
+    let manifest = service
+        .prepare_export_manifest(&lumicraft_service::export_manifest::ExportManifestRequest {
+            workspace_id: service.workspace_snapshot().unwrap().id,
+            current_photo_id: service.workspace_snapshot().unwrap().current.unwrap(),
+            activation_id: service.activation_id(),
+            scope: lumicraft_service::batch_export::ExportScope::All,
+            intent: 1,
+        })
+        .unwrap();
+    assert_eq!(manifest.rows.len(), 2);
     let export = lumicraft_service::batch_export::BatchExportRequest {
         workspace_id: service.workspace_snapshot().unwrap().id,
         current_photo_id: service.workspace_snapshot().unwrap().current.unwrap(),
@@ -211,17 +230,19 @@ fn c26_02_variants_are_independent_and_late_commands_are_refused() {
         base_revision_token: Some(switched.variant.revision_token.clone()),
         current_confirmation: None,
         target_variants: Vec::<ExportVariantChoice>::new(),
-        scope: lumicraft_service::batch_export::ExportScope::Current,
+        scope: lumicraft_service::batch_export::ExportScope::All,
         format: lumicraft_service::OutputFormat::Png,
         size: lumicraft_service::batch_export::OutputSize::Original,
         target_dir: export_out,
         target_file: None,
-        manifest_id: None,
+        manifest_id: Some(manifest.manifest_id),
     };
-    assert!(matches!(
-        service.export_begin(&export).unwrap(),
-        lumicraft_service::batch_export::BatchStart::Accepted(_)
-    ));
+    let lumicraft_service::batch_export::BatchStart::Accepted(batch) =
+        service.export_begin(&export).unwrap()
+    else {
+        panic!("same group must remain available for export");
+    };
+    assert_eq!(batch.items.len(), 2);
     // 发令前 A→B→A 之后，A 的旧代次撤销不得落到 B。
     assert!(matches!(
         service.undo_variant(activation, &a_id),

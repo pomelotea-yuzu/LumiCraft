@@ -92,7 +92,7 @@ fn lens_service(root: &Path, names: &[&str]) -> Arc<EditorService> {
         fixture_png(&path);
         paths.push(path);
     }
-    let service = EditorService::new();
+    let service = EditorService::with_observe(true);
     service.attach_archive(&root.join("workspace")).unwrap();
     service.open_group(&paths).unwrap();
     service
@@ -132,6 +132,104 @@ fn png_files(out: &Path) -> usize {
     })
 }
 
+/// C33 真机混合串暴露：编码期曾同时占有两个 A 整图 Work 租约，挤掉 TIFF 显影。
+/// 不依赖尺寸/机器内存：禁用夹具工作图驻留，停在共享帧第一次读取之前核对归还。
+#[test]
+fn frozen_lens_encoder_only_holds_the_result_frame() {
+    let root = dir("lens-before-encode");
+    let service = lens_service(&root, &["shot.png"]);
+    *service.cache.lock().unwrap() = crate::cache::WorkCache::new(service.budget(), 0);
+    let out = root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut request = frozen_request(&service, &out);
+    request.size = OutputSize::Original;
+    let BatchStart::Accepted(batch) = service.export_begin(&request).unwrap() else {
+        panic!("批项应被接纳");
+    };
+    let point = ExportProbePoint::LensBeforeEncode;
+    let probe = Arc::new(ExportProbe::new([point]));
+    service
+        .install_export_probe_for_test(Arc::clone(&probe))
+        .unwrap();
+    let runner = {
+        let service = Arc::clone(&service);
+        thread::spawn(move || service.export_drive(batch.id))
+    };
+    let reached = probe.await_arrival(point);
+    let work_at_encode = service.budget_snapshot().work;
+    let published_at_encode = out.join("shot.png").exists();
+    probe.release(point);
+    let done = runner.join().unwrap().unwrap();
+    assert!(reached, "必须到达共享成片编码相位");
+    assert_eq!(
+        work_at_encode,
+        64 * 48 * 16 + 64 * (48 * 20 + 4),
+        "只保留一份已完成的 RGBAf32 成片和有限编码行窗"
+    );
+    assert!(!published_at_encode, "不得提前发布");
+    assert!(matches!(
+        done.items[0].state,
+        BatchItemState::Published { .. }
+    ));
+    assert_eq!(png_files(&out), 1);
+    assert_eq!(service.budget_snapshot().work, 0, "编码结束后归还成片租约");
+}
+
+/// Another consumer takes every remaining byte after the producer starts.
+/// The first ticket must still deliver its already-reserved output.
+#[test]
+fn competing_work_cannot_steal_a_prebooked_lens_result() {
+    use crate::budget::BudgetKind;
+    let root = dir("lens-prebook");
+    let service = lens_service(&root, &["shot.png"]);
+    *service.cache.lock().unwrap() = crate::cache::WorkCache::new(service.budget(), 0);
+    let out = root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut request = frozen_request(&service, &out);
+    request.size = OutputSize::Original;
+    let BatchStart::Accepted(batch) = service.export_begin(&request).unwrap() else {
+        panic!("expected admitted batch");
+    };
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let kernel = Arc::new(SlowKernel {
+        gate: Arc::clone(&gate),
+    });
+    let runner = {
+        let service = Arc::clone(&service);
+        thread::spawn(move || {
+            lumicraft_core::with_lens_kernel(kernel, || service.export_drive(batch.id))
+        })
+    };
+    let (lock, cv) = &*gate;
+    let state = lock.lock().unwrap();
+    let (mut state, _) = cv
+        .wait_timeout_while(state, Duration::from_secs(8), |s| !s.0)
+        .unwrap();
+    assert!(state.0, "must reach actual kernel");
+    let used = service.budget_snapshot().work;
+    assert!(
+        used >= 64 * 48 * (16 + 16 + 8),
+        "source, formed image and fields are in the grant"
+    );
+    let remaining = service.budget().available(BudgetKind::Work);
+    let competitor = service
+        .budget()
+        .try_acquire(BudgetKind::Work, remaining)
+        .unwrap();
+    assert_eq!(service.budget().available(BudgetKind::Work), 0);
+    state.1 = true;
+    cv.notify_all();
+    drop(state);
+    let done = runner.join().unwrap().unwrap();
+    assert!(matches!(
+        done.items[0].state,
+        BatchItemState::Published { .. }
+    ));
+    assert_eq!(service.budget_snapshot().work, competitor.bytes());
+    drop(competitor);
+    assert_eq!(service.budget_snapshot().work, 0);
+}
+
 /// C33 T11 · 散景帧已生产、编码完成后才到达的取消：不得发布、租约归零、
 /// 批位归还，且同一服务能再次接纳并完成出片。
 #[test]
@@ -169,6 +267,9 @@ fn frozen_lens_cancel_after_completion_never_publishes_and_recovers() {
         done.items[0].state
     );
     assert_eq!(png_files(&out), 0, "不得发布成片");
+    let evidence = service.trace_events();
+    assert!(evidence.iter().any(|row| row.stage == "lens-exec"));
+    assert!(!evidence.iter().any(|row| row.stage == "lens-published"));
     assert!(!service.batch_busy(), "终态后批位归还");
     let canceled_work = service.budget_snapshot().work;
     // 恢复：同一服务再次接纳并完成出片。
@@ -295,6 +396,16 @@ fn backend_failure_is_visible_retryable_and_prior_published_item_kept() {
     assert!(published, "原票重试应完整成功");
     assert_eq!(png_files(&second), 1);
     assert_eq!(png_files(&first), 1);
+    let executions: Vec<serde_json::Value> = service
+        .trace_events()
+        .iter()
+        .filter(|row| row.stage == "lens-published")
+        .map(|row| serde_json::from_str(&row.detail).unwrap())
+        .collect();
+    assert_eq!(executions.len(), 2);
+    assert_eq!(executions[1]["ticket"]["batchId"], batch2.id);
+    assert_eq!(executions[1]["ticket"]["attempt"], 2);
+    assert_ne!(executions[0]["execution"], executions[1]["execution"]);
 }
 
 /// 慢内核：进入后通知控制线程，等放行再委托 CPU 叶算子。
@@ -390,4 +501,10 @@ fn compare_void_during_render_leaves_no_pending_ack() {
     );
     assert_eq!(service.frame_pending(), 0, "拒交不得遗留待 ACK 登记");
     assert_eq!(service.frame_lease_outstanding(), 0, "拒交不得遗留帧租约");
+    let evidence = service.trace_events();
+    assert!(
+        !evidence.iter().any(|row| row.stage == "lens-exec"),
+        "obsolete attempt no longer delivers a producer result"
+    );
+    assert!(!evidence.iter().any(|row| row.stage == "lens-accepted"));
 }

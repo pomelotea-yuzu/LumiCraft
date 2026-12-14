@@ -58,6 +58,7 @@ impl EditorService {
                             format: ticket.format,
                             size: ticket.size,
                             plan_id: ticket.plan_id.clone(),
+                            lens_policy: ticket.lens.as_ref().map(|lens| lens.policy.clone()),
                             file_name: ticket.file_name.clone(),
                             target: ticket.target.clone(),
                             attempt: active.attempts.get(&ticket.photo_id).copied().unwrap_or(0),
@@ -132,6 +133,7 @@ impl EditorService {
                 .iter()
                 .find(|t| t.photo_id == photo_id && t.prepare_failure.is_none())
                 .ok_or(ServiceError::Fault("batch.no_ticket"))?;
+            crate::lens::check_frozen_backend(ticket.lens.as_ref())?;
             (ticket.path.clone(), ticket.source.clone(), *attempt)
         };
         // C31/T07：在办重试的锁外重验走单一句柄限读接缝（仅核验，租约随函数结束归还）。
@@ -219,6 +221,9 @@ impl EditorService {
                 .clone();
             (ticket, *attempt)
         };
+        if let Some(policy) = &original.0.lens_policy {
+            policy.check()?;
+        }
         // C31/T07：终态重试的锁外重验走单一句柄限读接缝（仅核验，租约随函数结束归还）。
         // 再按原引用核对候选并重新租额度；任一步失败都不改回执。
         let (_verified, _verify_lease) =
@@ -436,6 +441,7 @@ impl EditorService {
                 format: ticket.format,
                 size: ticket.size,
                 plan_id: ticket.plan_id.clone(),
+                lens_policy: ticket.lens.as_ref().map(|lens| lens.policy.clone()),
                 file_name: ticket.file_name.clone(),
                 target: ticket.target.clone(),
                 attempt: active.attempts.get(&ticket.photo_id).copied().unwrap_or(0),
@@ -459,16 +465,23 @@ impl EditorService {
         if let Ok(mut last) = self.last_batch.lock() {
             *last = Some(active.batch.clone());
         }
-        Ok(active.batch)
+        let result = active.batch;
+        drop(slot);
+        if result.items.len() > 1 {
+            self.reclaim_delivery_residency();
+        }
+        Ok(result)
     }
 
     /// 执行一张冻结票：重验源 → 计划核对 → 共享成像 → 共用编码发布器。
     pub(super) fn execute_ticket(
         &self,
+        batch: u64,
         ticket: &ExportTicket,
+        attempt: u64,
         cancel: &AtomicBool,
     ) -> Result<crate::ExportResult, ServiceError> {
-        self.execute_frozen(
+        self.execute_frozen_traced(
             &crate::FrozenExport {
                 snapshot: ticket.snapshot.clone(),
                 inputs: ticket.inputs.clone(),
@@ -488,6 +501,10 @@ impl EditorService {
                 target: ticket.target.clone(),
             },
             cancel,
+            || {
+                serde_json::json!({"batchId": batch, "photoId": ticket.photo_id, "attempt": attempt,
+                "variantId": ticket.variant_id, "revisionToken": ticket.revision_token})
+            },
         )
     }
 }
