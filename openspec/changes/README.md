@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [C23 · 真实负载性能基线与剩余瓶颈](2026-12-13-validate-real-workload-performance/proposal.md)（阶段 A 已交接；**阶段 B 已于 2026-12-14 同包计分收口并经用户批准五项收口决策**）：C23-01 维持不签；**C23-02 的 EV raw 两格维持未通过**（慢模式轮；快模式不超；**冷机确认轮已预登记待跑**，见 [11](2026-12-13-validate-real-workload-performance/implementation/11-ev-cold-confirm.md)）；混合 RSS 按 v1.2 **有效轮语义判过**（47.11% 轮；66.03% 失败轮与历史轮 54.62% 全登记）；**C23-03 通过**（24MP Metal 三轮/Fit·100%/混合结构）。B11 点调色/全质感组保持阻塞、发布覆盖维持未定（已决）。C33-03 签收（附波动带边界）。判据→证据见 [08](2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)，不代签 C24。
+（当前无活动提案；C23 已于 2026-12-14 归档，见下。）
 
 ## 已归档与替代记录
+
+- [C23 · 真实负载性能基线与剩余瓶颈](archive/2026-12-13-validate-real-workload-performance/HANDOFF.md)（已归档，2026-12-14，用户决定接受现状）：C23-01 维持不签；**C23-02 EV raw-100 未通过**（冷机确认轮 229/269/234/219/215，单轮尖峰超 246；raw Fit/普通两格/冷开通过），混合 RSS 按 v1.2 有效轮语义判过（47.11%；66.03% 失败轮与历史轮 54.62% 全登记）；**C23-03 通过**（24MP Metal/Fit·100%/混合结构）。B11 点调色/全质感组阻塞、发布覆盖未定（已决）；C33-03 签收（附波动带边界）。**归档不等于判据通过，不是发布证据，不代签 C24。** 判据→证据见 [08](archive/2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)、[11](archive/2026-12-13-validate-real-workload-performance/implementation/11-ev-cold-confirm.md)。
 
 - [C33 · 镜头虚化 Metal 加速](archive/2026-12-13-accelerate-lens-blur-with-metal/HANDOFF.md)（**实施归档，终验交 C23 接续**）：默认随包 Metal、同执行号回执、R03 共享照片放置与 C32 生命周期已取证，T01–T11 完成，增量并入 [macos-image-pipeline](../specs/macos-image-pipeline/spec.md)。旧混合串 62.9%／63.3% 按 v1.1 未过；T12–T14 由 C23 阶段 B 同包计分与门禁回填完成：C33-01／02 签过，C33-03 按 v1.2 有效轮语义签收（47.11% 轮；66.03% 失败轮保留，波动带交 C24 复核），不代签 C24。
 

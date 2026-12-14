@@ -2,12 +2,12 @@
 
 > 实时状态，不替代 `tasks.md` 勾选或 `openspec/specs/` 验收。只写已取证部分；未测、受阻照实记。
 > 提案已双审定稿（技术／产品两路复核均同意）。
-> C33 实施已归档，验收由 [C23 阶段 B](../../../2026-12-13-validate-real-workload-performance/implementation/09-frontstage-runbook.md) 按 v1.2 共采回填（2026-12-14 19:35，最终候选 `adaa8f72…`）：逐帧回执开销在 C23 内修复（`5d0f138`）；旧两轮按 50% 仍失败、不重打分；新轮尾比 47.11%（过）与 66.03%（败）照实登记，T12–T14 完成、C33-01／02 签过、C33-03 结构全过。见 [交接](../HANDOFF.md)「v1.2 接续」。
+> C33 实施已归档，验收由 [C23 阶段 B](../../2026-12-13-validate-real-workload-performance/implementation/09-frontstage-runbook.md) 按 v1.2 共采回填（2026-12-14 19:35，最终候选 `adaa8f72…`）：逐帧回执开销在 C23 内修复（`5d0f138`）；旧两轮按 50% 仍失败、不重打分；新轮尾比 47.11%（过）与 66.03%（败）照实登记，T12–T14 完成、C33-01／02 签过、C33-03 结构全过。见 [交接](../HANDOFF.md)「v1.2 接续」。
 > RSS 尾值归因见 [07](07-rss-tail-attribution.md)：同轮证据区分三类内存、窄修①试验证伪并回退、窄修②查证推翻未实施，病根在服务账本外的平台解码器侧。C33-01～03 已按 v1.2 同包证据签过；不代签 C23（EV 超限项）与 C24。
 
 ## 结论先行：前置、产品路径、T08 执行回执、生命周期、T12–T14 与终局门禁均已收口
 
-C23 工程闸门已满足，见[门槛表 v1.1](../../../2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md)。Metal 默认路径已用随包预编译 `.metallib` 实测。初轮及编码持有期修复见 [04](04-t12-joint-measurement.md)，新候选执行回执与同包直接复测见 [05](05-t08-execution-receipts.md)。R03 已按归档要求进入共享放置窄修，R05 保留现行解释；不签 C33-01／02／03，不代签 C23／C24。
+C23 工程闸门已满足，见[门槛表 v1.1](../../2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md)。Metal 默认路径已用随包预编译 `.metallib` 实测。初轮及编码持有期修复见 [04](04-t12-joint-measurement.md)，新候选执行回执与同包直接复测见 [05](05-t08-execution-receipts.md)。R03 已按归档要求进入共享放置窄修，R05 保留现行解释；不签 C33-01／02／03，不代签 C23／C24。
 
 ## 任务状态（截至 2026-12-14）
 
@@ -26,7 +26,7 @@ C23 工程闸门已满足，见[门槛表 v1.1](../../../2026-12-13-validate-rea
 | T11 受控生命周期回归 | **完成** | `c33_lifecycle_tests` 4/4：编码前只持成片、取消不发布、原票重取、比较作废拒交且无 ACK 残留。 |
 | T12 正式候选与 C23 共采 | **完成（2026-12-14 最终候选 `adaa8f72…`，evfix `5d0f138`）** | A 7–9 三轮 16.3 s/maxdiff 188/Metal 回执、近焦见证逐位一致、B 发丝窗 26、限长边 JPEG 全判据、Fit p95 821/100% 无隔离 691；混合串结构每轮全过、RSS v1.2 尾比 47.11%（过）/66.03%（败）两轮照实登记。先行候选 `4622ab56…` 的同名腿与 v1.2 混合轮（54.62%）保留；旧包 v1.1 轮（62.9%/63.3%）失败保留。 |
 | T13 最终门禁及受影响回归 | **完成** | 复用同候选 `artifacts/c23-verification/check-b-final.log`：all gates ok，`c33_*` 套件全绿；此后产品源码零改动。 |
-| T14 交付证据与回接 C23 | **完成** | [交接](../HANDOFF.md)「v1.2 接续」判据→结果→证据表 + C23 [08](../../../2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)；不代签 C24。 |
+| T14 交付证据与回接 C23 | **完成** | [交接](../HANDOFF.md)「v1.2 接续」判据→结果→证据表 + C23 [08](../../2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)；不代签 C24。 |
 
 ## 三项处置决定（2026-12-13，用户授权由实施方裁量）
 
