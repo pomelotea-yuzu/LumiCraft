@@ -240,18 +240,30 @@ fn receipts_follow_completed_core_to_accepted_preview_and_published_attempt() {
     });
     assert_eq!(cpu["core"]["backend"], "lens-kernel:cpu:1");
 
-    let plain = service(&dir("bypass"), false);
+    // 无镜头附件的照片不产生逐帧回执（C23 T08 复测性能修复：逐帧回执在
+    // Release 上有可测开销，只保留给随图实际派工的镜头证据面）。
+    let plain = service(&dir("no-lens"), false);
     run_fit_preview(&plain, 1);
-    let bypass = assert_pair(&plain, "lens-bypass", "lens-accepted", |r| {
-        r["route"] == "preview"
-    });
-    assert_eq!(bypass["outcome"], "bypass");
-    assert!(bypass.get("core").is_none());
     assert!(
         !plain
             .trace_events()
             .iter()
-            .any(|event| event.stage == "lens-exec")
+            .any(|event| event.stage.starts_with("lens-")),
+        "无镜头附件的预览不得产生 lens-* 事件"
+    );
+
+    // 停用/零强度时附件解析返回 None，预览同样不发回执；比较侧的合法旁路
+    // 仍由 comparison_pairs_same_intent_on_two_sides_to_their_own_frozen_revisions
+    // 按 compare 路由覆盖，不依赖预览逐帧回执。
+    let disabled = service(&dir("disabled"), true);
+    disabled.set_depth_settings(false, 60).unwrap();
+    run_fit_preview(&disabled, 1);
+    assert!(
+        !disabled
+            .trace_events()
+            .iter()
+            .any(|event| event.stage.starts_with("lens-")),
+        "停用镜头后的预览不得产生 lens-* 事件"
     );
 }
 
@@ -297,4 +309,36 @@ fn comparison_pairs_same_intent_on_two_sides_to_their_own_frozen_revisions() {
         assert_eq!(detail["revision"], info.revision);
         assert!(s.release_frame(&format!("compare:{}:{side}:7", open.session_id)));
     }
+}
+
+/// C23 T08 复测 · 逐帧回执只服务散景证据：无镜头附件的预览不产生 lens-* 事件
+/// （Release 上每次请求/交付的 JSON 与有界日志写入会抬 EV 确认 p95）；
+/// 有镜头附件时仍须有 accepted 与执行／旁路回执。
+#[test]
+fn lens_free_preview_emits_no_lens_receipts() {
+    let root = dir("no-lens-preview");
+    let plain = service(&root, false);
+    run_fit_preview(&plain, 1);
+    assert!(
+        !plain
+            .trace_events()
+            .iter()
+            .any(|event| event.stage.starts_with("lens-")),
+        "无镜头附件的预览不得产生 lens-* 逐帧回执"
+    );
+
+    let lensed_root = dir("lens-preview");
+    let lensed = service(&lensed_root, true);
+    run_fit_preview(&lensed, 1);
+    let events = lensed.trace_events();
+    assert!(
+        events.iter().any(|event| event.stage == "lens-accepted"),
+        "有镜头附件的预览仍须产生 lens-accepted 回执"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.stage == "lens-exec" || event.stage == "lens-bypass"),
+        "有镜头附件的预览仍须产生执行／旁路回执"
+    );
 }

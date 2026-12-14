@@ -2,7 +2,7 @@
 
 ## 取证口径
 
-- `lens-exec` 在**实际调用的后端成功返回**且生产者返回有效全 O 结果后发出；核心范围记录完整像素尺寸，用 `planId` 关联冻结配方、绑定输入和目标空间。结果大小另记，不把 Fit 或 100% 裁片的大小冒充核工作量。当前路径执行完整的单个 O 核，没有散景结果缓存命中；纯上游缓存不计作 Metal。零强度或未启用单列 `lens-bypass`；没取到有效核心或出现不支持的多核覆盖单列 `lens-unverified`，都不能算成功 Metal。
+- `lens-exec` 在**实际调用的后端成功返回**且生产者返回有效全 O 结果后发出；核心范围记录完整像素尺寸，用 `planId` 关联冻结配方、绑定输入和目标空间。结果大小另记，不把 Fit 或 100% 裁片的大小冒充核工作量。当前路径执行完整的单个 O 核，没有散景结果缓存命中；纯上游缓存不计作 Metal。零强度或未启用单列 `lens-bypass`；没取到有效核心或出现不支持的多核覆盖单列 `lens-unverified`，都不能算成功 Metal。**预览的逐帧回执只随镜头附件发出**（C23 T08 复测 evfix：无镜头附件的预览不产生 `lens-*` 事件——逐帧 JSON/有界日志写入在 Release 上有每帧约 3–4 ms 的可测开销，会把 EV 确认 p95 抬出锁定值；比较侧与出片侧回执不受影响）。
 - 票据身份包括进程内唯一执行号、准入 `taskId`、目标窗、`planId`、修订，加上各交接点自己的票：主画布 `seq/token/viewGeneration/editGeneration`、比较 `sessionId/side/intent/variantId/revisionToken`、批项 `batchId/photoId/attempt/variantId/revisionToken`。`lens-accepted`／`lens-published` 复用**同一份回执**。比较只在实际 `putImageData` 之后发 `compare-draw`，不把收包 ACK、画布标签或截图差异当作画出来。主画布使用已有 FIX02 draw，并补足版本、视图代次和计划标识。
 - 生产者结束不等于发布或画出：作废侧只能有生产者记录，不得有 `lens-accepted`；GPU 失败没有核成功；已经成像但被取消的出片没有 `lens-published`。显式重试用新尝试号、准入身份与执行号。证据仍由 `LUMICRAFT_C23_TRACE=1` 门控，有界；不写图像、原片路径或用户方案名称，不改存档、预算、像素或帧协议。
 

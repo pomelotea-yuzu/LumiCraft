@@ -453,12 +453,24 @@ impl EditorService {
         )?;
         // 被新请求取代时不再白算：块之间与修补候选之间都可中止。
         let superseded = || lock(&self.preview).is_ok_and(|gate| gate.is_superseded(task));
-        let trace = self.lens_trace(
-            TraceContext::source(task.identity.source_id.clone()).with_seq(task.seq).with_task(permit.id().get()),
-            "preview", &task.plan_id, task.snapshot.revision, task.target,
-            || serde_json::json!({"seq": task.seq, "token": task.token,
-                "editGeneration": task.identity.edit_generation, "viewGeneration": task.identity.view_generation}),
-        );
+        // C23 T08 复测：无镜头附件的预览不构建逐帧回执（请求/交付两端的 JSON 与
+        // 有界日志写入在 Release 上有可测开销，会把 EV 确认 p95 抬出锁定值）；
+        // 有镜头附件时保持 lens-* 回执，含零强度／未启用的合法旁路。
+        let trace = task.lens.as_ref().and_then(|_| {
+            self.lens_trace(
+                TraceContext::source(task.identity.source_id.clone())
+                    .with_seq(task.seq)
+                    .with_task(permit.id().get()),
+                "preview",
+                &task.plan_id,
+                task.snapshot.revision,
+                task.target,
+                || {
+                    serde_json::json!({"seq": task.seq, "token": task.token,
+                "editGeneration": task.identity.edit_generation, "viewGeneration": task.identity.view_generation})
+                },
+            )
+        });
         let (delivered, core) = LensTrace::capture(trace.as_ref(), || {
             self.render(
                 &session.source,
