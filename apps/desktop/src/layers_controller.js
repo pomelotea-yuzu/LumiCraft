@@ -334,7 +334,9 @@ export function createLayersController({ invoke, currentStack, applyStack, statu
       const wire = await invoke("prod_composition_template", {
         req: { template: TEMPLATE_PHOTO_CARD, subjectCutout: Boolean(subjectCutout) },
       });
-      state.templatePreview = wire;
+      // 固定本次试用的裁切选择：wire 的字段名由 Rust serde 决定（subjectCutout/cutout/嵌套），
+      // 不能依赖回读某个固定键；确认阶段必须用用户当时看到的那次选择。
+      state.templatePreview = { ...wire, _subjectCutout: Boolean(subjectCutout) };
       status("照片卡片已展开为独立层；确认替换整个栈，取消不改动。");
       return wire;
     } finally {
@@ -352,11 +354,11 @@ export function createLayersController({ invoke, currentStack, applyStack, statu
     const gen = state.generation;
     state.busy = true;
     try {
-      // 根字段 subjectCutout 由调用方在打开面板时固定（模板试用本身不缓存根开关）。
+      // 用试用时固定的裁切选择，不从 wire 回读（其字段名随 serde 形态，易读成 undefined）。
       const wire = await invoke("prod_composition_apply_template", {
         req: {
           template: TEMPLATE_PHOTO_CARD,
-          subjectCutout: Boolean(state.templatePreview.subject_cutout),
+          subjectCutout: Boolean(state.templatePreview._subjectCutout),
         },
       });
       if (gen !== state.generation) return null;

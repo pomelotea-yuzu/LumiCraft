@@ -243,3 +243,26 @@ test("importAsset posts path to prod_composition_import and returns reference", 
   assert.equal(req.path, "/outside/photo.png");
   assert.equal(req.name, "photo.png");
 });
+
+test("FIX08/R01 template cutout survives wire shape (confirm uses trial choice)", async () => {
+  const calls = [];
+  const ctrl = createLayersController({
+    invoke: async (name, args) => {
+      calls.push([name, args]);
+      // 真实 prod_composition_template 的 Photo 层字段是 camelCase，根无 subject_cutout；
+      // 确认阶段必须从试用入参固定裁切选择，不能回读这个 wire。
+      if (name === "prod_composition_template") {
+        return { template: "photo-card.v1", layers: [{ Photo: { subjectCutout: true } }] };
+      }
+      if (name === "prod_composition_apply_template") return { revision: 5 };
+      return null;
+    },
+    currentStack: () => null,
+    applyStack: async () => true,
+    status: () => {},
+  });
+  await ctrl.previewTemplate(true);
+  await ctrl.confirmTemplate();
+  const apply = calls.find(([n]) => n === "prod_composition_apply_template")[1];
+  assert.equal(apply.req.subjectCutout, true, "确认应用必须带试用时的主体裁切选择");
+});
