@@ -658,6 +658,7 @@ pub fn run() {
             production::composition::prod_composition_status,
             production::composition::prod_composition_relink,
             production::composition::prod_composition_set_stack,
+            production::composition::prod_composition_import,
             production::skin::prod_skin_detect,
             production::skin::prod_skin_confirm,
             production::skin::prod_skin_edit,

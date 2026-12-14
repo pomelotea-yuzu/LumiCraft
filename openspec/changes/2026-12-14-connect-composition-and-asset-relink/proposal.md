@@ -1,6 +1,6 @@
 # FIX08 · 接通图层合成与本机素材重连
 
-**状态：提案已修订，[产品](review.md)与[技术](review-technical.md)均复审确认；待实施授权。** 见[作者回应](review-response.md)。
+**状态：提案已修订，[产品](review.md)与[技术](review-technical.md)均复审确认；已实施，见[交接](HANDOFF.md)与[证据索引](implementation/README.md)。** 见[作者回应](review-response.md)。
 
 ## 为什么做
 

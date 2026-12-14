@@ -20,11 +20,81 @@ export function messageOf(reason) {
 }
 
 export function isSolid(layer) {
-  return layer?.content?.kind === "solid";
+  return contentKind(layer) === "solid";
 }
 
 export function isPhoto(layer) {
-  return layer?.content?.kind === "photo";
+  return contentKind(layer) === "photo";
+}
+
+/** 内容种类：兼容内部 `{content:{kind}}` 与 Rust Serde 外部标记 `{content:{Photo|Solid|Image}}`。 */
+export function contentKind(layer) {
+  const c = layer?.content;
+  if (!c) return "";
+  if (typeof c.kind === "string") return c.kind;
+  if (Object.hasOwn(c, "Photo")) return "photo";
+  if (Object.hasOwn(c, "Solid")) return "solid";
+  if (Object.hasOwn(c, "Image")) return "image";
+  return "";
+}
+
+/** 层内容的规范身份字段：内部模型取 `reference`，Serde 外部标记取 `Image.asset`。 */
+function contentAsset(layer) {
+  const c = layer?.content ?? {};
+  return c.reference ?? c.Image?.asset ?? null;
+}
+
+/**
+ * 外部（档库／服务 Serde）栈 → 控制器内部模型。只做形状归一，不改层值。
+ * Rust `LayerContent` 是外部标记枚举且字段 snake_case；控制器统一用 `content.kind`。
+ */
+export function stackFromWire(stack) {
+  if (!stack) return stack;
+  return {
+    ...stack,
+    layers: (stack.layers ?? []).map((layer) => {
+      const kind = contentKind(layer);
+      let content;
+      if (kind === "solid") {
+        content = { kind: "solid", color: layer.content.Solid?.color ?? layer.content.color };
+      } else if (kind === "photo") {
+        content = {
+          kind: "photo",
+          subject_cutout: layer.content.Photo?.subject_cutout ?? layer.content.subject_cutout ?? false,
+        };
+      } else if (kind === "image") {
+        content = { kind: "image", reference: contentAsset(layer) };
+      } else {
+        content = layer.content;
+      }
+      return { ...layer, content };
+    }),
+  };
+}
+
+/**
+ * 控制器内部模型 → 生产命令 wire。输出 Rust `CompositionStack` 可直反序列化的
+ * 外部标记枚举（camelCase 请求由 Tauri serde 处理，这里只管结构）。
+ */
+export function stackToWire(stack) {
+  if (!stack) return stack;
+  return {
+    ...stack,
+    layers: (stack.layers ?? []).map((layer) => {
+      const kind = contentKind(layer);
+      let content;
+      if (kind === "solid") {
+        content = { Solid: { color: layer.content.color } };
+      } else if (kind === "photo") {
+        content = { Photo: { subject_cutout: Boolean(layer.content.subject_cutout) } };
+      } else if (kind === "image") {
+        content = { Image: { asset: layer.content.reference } };
+      } else {
+        content = layer.content;
+      }
+      return { ...layer, content };
+    }),
+  };
 }
 
 /** 纯色层不接受位置 / 缩放；返回规整后的层（不可变）。 */
@@ -71,7 +141,7 @@ function nextLayerId(layers) {
 }
 
 /** 打开图层右栏的控制器；所有变更经 applyStack 一次性提交为可撤销步。 */
-export function createLayersController({ invoke, currentStack, applyStack, status }) {
+export function createLayersController({ invoke, currentStack, applyStack, status, captureIntent }) {
   const state = {
     selected: null,
     reasons: [],
@@ -143,6 +213,41 @@ export function createLayersController({ invoke, currentStack, applyStack, statu
     return commitStack(next, "已添加图片层。");
   }
 
+  /**
+   * FIX08/D2：从原生选中的文件导入为受管素材，返回新引用（不写栈）。
+   * 「添加」由调用方再 addImage(reference)；「替换」走显式 replaceAsset。
+   */
+  async function importAsset(path, name) {
+    state.busy = true;
+    try {
+      const reference = await invoke("prod_composition_import", {
+        req: { path, name: String(name ?? "").slice(0, 128) },
+      });
+      status("本机素材已导入为受管引用；图片层可添加或替换。");
+      return reference;
+    } catch (error) {
+      status(error?.message ?? "素材导入失败；源文件未改动。");
+      return null;
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  /** 显式替换目标层素材为新身份（可撤销）；与同身份重绑严格分开。 */
+  function replaceAsset(id, reference) {
+    const stack = currentStack();
+    if (!stack) return null;
+    const next = {
+      ...stack,
+      layers: stack.layers.map((layer) =>
+        layer.id === id && contentKind(layer) === "image"
+          ? { ...layer, content: { kind: "image", reference } }
+          : layer,
+      ),
+    };
+    return commitStack(next, "素材已替换（新身份，可撤销）。");
+  }
+
   /** 排序：把 from 层移到 to 层位置（自底向顶）。 */
   function reorder(from, to) {
     const stack = currentStack();
@@ -208,7 +313,7 @@ export function createLayersController({ invoke, currentStack, applyStack, statu
     state.busy = true;
     try {
       const wire = await invoke("prod_composition_template", {
-        req: { template: TEMPLATE_PHOTO_CARD, subject_cutout: Boolean(subjectCutout) },
+        req: { template: TEMPLATE_PHOTO_CARD, subjectCutout: Boolean(subjectCutout) },
       });
       state.templatePreview = wire;
       status("照片卡片已展开为独立层；确认替换整个栈，取消不改动。");
@@ -228,8 +333,12 @@ export function createLayersController({ invoke, currentStack, applyStack, statu
     const gen = state.generation;
     state.busy = true;
     try {
+      // 根字段 subjectCutout 由调用方在打开面板时固定（模板试用本身不缓存根开关）。
       const wire = await invoke("prod_composition_apply_template", {
-        req: { template: TEMPLATE_PHOTO_CARD, subject_cutout: Boolean(state.templatePreview.subject_cutout) },
+        req: {
+          template: TEMPLATE_PHOTO_CARD,
+          subjectCutout: Boolean(state.templatePreview.subject_cutout),
+        },
       });
       if (gen !== state.generation) return null;
       state.templatePreview = null;
@@ -256,10 +365,22 @@ export function createLayersController({ invoke, currentStack, applyStack, statu
 
   /** 同身份重绑：只改目标层定位，不改身份、不改其他方案。 */
   async function relink(layerId, locator) {
+    // FIX08/R11：异步前固定捕获身份，服务端按确切方案头条件落库。
+    const intent = typeof captureIntent === "function" ? captureIntent() : null;
+    const req = {
+      layerId,
+      locator,
+      ...(intent
+        ? {
+            activation: intent.activationId,
+            variantId: intent.variantId,
+            expectedRevision: intent.revision,
+            revisionToken: intent.revisionToken,
+          }
+        : {}),
+    };
     try {
-      const wire = await invoke("prod_composition_relink", {
-        req: { layer_id: layerId, locator },
-      });
+      const wire = await invoke("prod_composition_relink", { req });
       status("已重绑到同身份素材；等待当前方案的新准确帧确认恢复。");
       return wire;
     } catch (error) {
@@ -298,6 +419,8 @@ export function createLayersController({ invoke, currentStack, applyStack, statu
     confirmTemplate,
     diagnose,
     relink,
+    importAsset,
+    replaceAsset,
     setEnabled,
     invalidate,
     messageOf,

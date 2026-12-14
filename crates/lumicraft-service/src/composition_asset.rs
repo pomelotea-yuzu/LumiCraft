@@ -1,18 +1,25 @@
 //! C29/R10 · 私有合成图层的正式本机文件 provider。
 //!
 //! 从**确切方案素材引用里的 `locator`** 定位（相对应用数据根解析，拒绝逃出根与绝对路径），
-//! 在独占暂存下有界读取、解码为规范线性 RGBA；身份 `content_id` 由装配层按样点重算核对，
+//! 一次有界读到独占暂存、解码为规范线性 RGBA；身份 `content_id` 由装配层按样点重算核对，
 //! provider 不自证身份。只读身份不采信候选自报；零权重／停用层仍走既有旁路。
+//!
+//! FIX08/R13：候选字节一次读定（读中增长即拒），压缩／解码／转换／样点在**分配前**
+//! 按峰值一并计费，逐项返回实解码身份供装配层核同（R12）。
 
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use lumicraft_core::digest_bytes;
+use lumicraft_core::{
+    COMPOSITION_INPUT_INTERPRETATION, COMPOSITION_OPERATOR_VERSION, CompositionAssetRef,
+    digest_bytes,
+};
 use sha2::{Digest as _, Sha256};
 
 use crate::budget::{BudgetKind, ResourceBudget};
-use crate::compositing::{CompositionAssetProvider, RawLayerAsset};
+use crate::compositing::{COMPOSITION_SOURCE_FILE, CompositionAssetProvider, RawLayerAsset};
 use crate::error::ServiceError;
 
 /// 有界读上限：单张图层素材原始字节（128 MiB，覆盖产品图层尺寸并留余量）。
@@ -71,6 +78,115 @@ impl LocalFileCompositionProvider {
         }
         Ok(canonical)
     }
+
+    /// FIX08/D2：从用户选择的外部文件导入为受管规范素材，返回新引用。
+    ///
+    /// 一次有界读到独占暂存，验真／算身份／无覆盖发布共用同一份字节；不重开外部路径，
+    /// 不覆盖旧对象。若同字节对象已存在则幂等复用其 locator。来源路径不留进引用。
+    ///
+    /// # Errors
+    /// 源文件不可读／超预算／解码失败／无法解释，或受管对象发布失败。
+    pub fn import_asset(
+        &self,
+        source: &Path,
+        display_name: &str,
+    ) -> Result<CompositionAssetRef, ServiceError> {
+        if display_name.chars().count() > 128 || display_name.chars().any(char::is_control) {
+            return Err(ServiceError::External("composition.name_invalid".into()));
+        }
+        let mut file = std::fs::File::open(source)
+            .map_err(|_| ServiceError::External("composition.source_unreadable".into()))?;
+        let len = file
+            .metadata()
+            .map_err(|_| ServiceError::External("composition.source_unreadable".into()))?
+            .len();
+        if len == 0 || len > MAX_ASSET_BYTES {
+            return Err(ServiceError::External("composition.asset_too_large".into()));
+        }
+        let read_cap = len.saturating_add(1);
+        let _read_lease = self.budget.try_acquire(BudgetKind::External, read_cap)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(usize::MAX));
+        (&mut file)
+            .take(read_cap)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ServiceError::External("composition.source_read".into()))?;
+        if bytes.len() as u64 != len {
+            return Err(ServiceError::External("composition.asset_changed".into()));
+        }
+        let image = image::load_from_memory(&bytes)
+            .map_err(|_| ServiceError::External("composition.asset_decode".into()))?;
+        let (w, h) = (image.width(), image.height());
+        if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > MAX_ASSET_PIXELS) {
+            return Err(ServiceError::External("composition.asset_too_large".into()));
+        }
+        let pixels = u64::from(w) * u64::from(h);
+        let peak = pixels
+            .checked_mul(4)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64 * 2))
+            .ok_or(ServiceError::Budget("composition_overflow"))?;
+        let _decode_lease = self.budget.try_acquire(BudgetKind::External, peak)?;
+        let rgba8 = image.to_rgba8().into_raw();
+        let mut samples = Vec::with_capacity(rgba8.len());
+        for px in rgba8.as_chunks::<4>().0 {
+            samples.push(srgb_to_linear(px[0]));
+            samples.push(srgb_to_linear(px[1]));
+            samples.push(srgb_to_linear(px[2]));
+            samples.push(f32::from(px[3]) / 255.0);
+        }
+        let content_id = digest_bytes(&crate::compositing::canonical_rgba_bytes(&samples));
+        let byte_sha256 = hex_digest(Sha256::digest(&bytes));
+
+        // 受管对象目录：相对数据根，名字由内容摘要前缀保证同字节幂等、异内容隔离。
+        let dir = self.data_dir.join("composition-assets");
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| ServiceError::External("composition.publish_dir".into()))?;
+        let object_name = format!("{}.png", content_id.chars().take(24).collect::<String>());
+        let relative = format!("composition-assets/{object_name}");
+        let final_path = dir.join(&object_name);
+        if !final_path.exists() {
+            // create_new 无覆盖发布；并发下同字节被别的调用先发布也算成功。
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&final_path)
+            {
+                Ok(mut out) => {
+                    out.write_all(&bytes)
+                        .map_err(|_| ServiceError::External("composition.publish_write".into()))?;
+                    out.flush()
+                        .map_err(|_| ServiceError::External("composition.publish_flush".into()))?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(ServiceError::External("composition.publish_create".into())),
+            }
+        }
+        // 发布后按新 locator 回读并逐项核对，确保引用指向已验的同一份字节。
+        let checked = self.load(0, &content_id, "", &relative)?;
+        if !checked.matches_ref(&CompositionAssetRef {
+            content_id: content_id.clone(),
+            width: w,
+            height: h,
+            interpretation: COMPOSITION_INPUT_INTERPRETATION,
+            operator_version: COMPOSITION_OPERATOR_VERSION,
+            byte_sha256: byte_sha256.clone(),
+            locator: relative.clone(),
+            builtin: String::new(),
+        }) {
+            return Err(ServiceError::External(
+                "composition.publish_mismatch".into(),
+            ));
+        }
+        Ok(CompositionAssetRef {
+            content_id,
+            width: w,
+            height: h,
+            interpretation: COMPOSITION_INPUT_INTERPRETATION,
+            operator_version: COMPOSITION_OPERATOR_VERSION,
+            byte_sha256,
+            locator: relative,
+            builtin: String::new(),
+        })
+    }
 }
 
 impl CompositionAssetProvider for LocalFileCompositionProvider {
@@ -88,7 +204,7 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
             ));
         }
         let path = self.resolve(locator)?;
-        let file = std::fs::File::open(&path)
+        let mut file = std::fs::File::open(&path)
             .map_err(|_| ServiceError::External("composition.asset_missing".into()))?;
         let len = file
             .metadata()
@@ -97,14 +213,18 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
         if len == 0 || len > MAX_ASSET_BYTES {
             return Err(ServiceError::External("composition.asset_too_large".into()));
         }
-        let _lease = self.budget.try_acquire(BudgetKind::External, len)?;
+        // R13：一次有界读取到本调用独占的暂存（`take(len+1)` 同时探测读中增长）。
+        // 压缩字节在分配暂存前先租；读取期间字节数不超过 len+1，租约据此固定。
+        let read_cap = len.saturating_add(1);
+        let _read_lease = self.budget.try_acquire(BudgetKind::External, read_cap)?;
         let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(usize::MAX));
-        let mut reader = file;
-        reader
+        (&mut file)
+            .take(read_cap)
             .read_to_end(&mut bytes)
             .map_err(|_| ServiceError::External("composition.asset_read".into()))?;
+        // 读中增长（文件被换成更长的同名内容）与缩短都拒，绝不验一份、发布另一份。
         if bytes.len() as u64 != len {
-            return Err(ServiceError::External("composition.asset_short".into()));
+            return Err(ServiceError::External("composition.asset_changed".into()));
         }
         let image = image::load_from_memory(&bytes)
             .map_err(|_| ServiceError::External("composition.asset_decode".into()))?;
@@ -112,6 +232,15 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
         if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > MAX_ASSET_PIXELS) {
             return Err(ServiceError::External("composition.asset_too_large".into()));
         }
+        // R13：解码／转换工作区与线性样点在**分配前**按峰值一并计费，与上面的压缩
+        // 暂存租约重叠计入同一 ResourceBudget；租约随本函数返回移交到最终持有者。
+        let pixels = u64::from(w) * u64::from(h);
+        let rgba8_bytes = pixels * 4;
+        let linear_bytes = pixels * 4 * std::mem::size_of::<f32>() as u64;
+        let peak = rgba8_bytes
+            .checked_add(linear_bytes)
+            .ok_or(ServiceError::Budget("composition_overflow"))?;
+        let _decode_lease = self.budget.try_acquire(BudgetKind::External, peak)?;
         let rgba8 = image.to_rgba8().into_raw();
         // sRGB 8-bit → 线性 f32；alpha 保持 0..1，不作预乘。
         let mut samples = Vec::with_capacity(rgba8.len());
@@ -137,7 +266,18 @@ impl CompositionAssetProvider for LocalFileCompositionProvider {
             height: h,
             rgba: Arc::from(samples.into_boxed_slice()),
             byte_sha256,
+            interpretation: COMPOSITION_INPUT_INTERPRETATION,
+            operator_version: COMPOSITION_OPERATOR_VERSION,
+            source_kind: COMPOSITION_SOURCE_FILE.to_string(),
         })
+    }
+
+    fn import_asset(
+        &self,
+        source: &Path,
+        display_name: &str,
+    ) -> Result<CompositionAssetRef, ServiceError> {
+        LocalFileCompositionProvider::import_asset(self, source, display_name)
     }
 }
 

@@ -8,6 +8,9 @@ import {
   validateStack,
   normalizeLayer,
   isSolid,
+  contentKind,
+  stackFromWire,
+  stackToWire,
   MAX_LAYERS,
 } from "./layers_controller.js";
 
@@ -179,4 +182,64 @@ test("enable toggle preserves stack", async () => {
   await h.ctrl.setEnabled(false);
   assert.equal(h.current.enabled, false);
   assert.equal(h.current.layers.length, 2, "停用保留栈");
+});
+
+// FIX08 · 生产命令 wire：内部 kind 模型 ↔ Rust Serde 外部标记。
+test("stackToWire emits externally-tagged LayerContent and stackFromWire round-trips", () => {
+  const internal = {
+    version: 1,
+    enabled: true,
+    template: "",
+    layers: [
+      { id: 1, content: { kind: "photo", subject_cutout: true }, visible: true, opacity: 100, transform: {}, background: false },
+      { id: 2, content: { kind: "solid", color: [0.1, 0.2, 0.3] }, visible: true, opacity: 100, transform: {}, background: true },
+      { id: 3, content: { kind: "image", reference: { content_id: "c3", width: 4, height: 4 } }, visible: true, opacity: 90, transform: {}, background: false },
+    ],
+  };
+  const wire = stackToWire(internal);
+  assert.ok(Object.hasOwn(wire.layers[0].content, "Photo"));
+  assert.ok(Object.hasOwn(wire.layers[1].content, "Solid"));
+  assert.ok(Object.hasOwn(wire.layers[2].content, "Image"));
+  assert.equal(wire.layers[0].content.Photo.subject_cutout, true);
+  assert.deepEqual(wire.layers[2].content.Image.asset, { content_id: "c3", width: 4, height: 4 });
+  // 外部 Serde 栈归一回内部模型，层值与顺序不变。
+  const back = stackFromWire(wire);
+  assert.equal(contentKind(back.layers[0]), "photo");
+  assert.equal(contentKind(back.layers[1]), "solid");
+  assert.equal(contentKind(back.layers[2]), "image");
+  assert.equal(back.layers[2].content.reference.content_id, "c3");
+  assert.equal(back.layers[2].opacity, 90);
+});
+
+test("relink sends captured intent when captureIntent is provided", async () => {
+  const calls = [];
+  const ctrl = createLayersController({
+    invoke: async (name, args) => { calls.push([name, args]); return { ok: true }; },
+    currentStack: () => ({ version: 1, enabled: true, layers: [photo()] }),
+    applyStack: async () => true,
+    status: () => {},
+    captureIntent: () => ({ activationId: 7, variantId: "v1", revision: 4, revisionToken: "tok" }),
+  });
+  await ctrl.relink(2, "moved.png");
+  const req = calls.find(([n]) => n === "prod_composition_relink")[1].req;
+  assert.equal(req.activation, 7);
+  assert.equal(req.variantId, "v1");
+  assert.equal(req.expectedRevision, 4);
+  assert.equal(req.revisionToken, "tok");
+});
+
+test("importAsset posts path to prod_composition_import and returns reference", async () => {
+  const calls = [];
+  const ref = { content_id: "c", width: 4, height: 4, locator: "composition-assets/x.png" };
+  const ctrl = createLayersController({
+    invoke: async (name, args) => { calls.push([name, args]); return ref; },
+    currentStack: () => null,
+    applyStack: async () => true,
+    status: () => {},
+  });
+  const got = await ctrl.importAsset("/outside/photo.png", "photo.png");
+  assert.deepEqual(got, ref);
+  const req = calls.find(([n]) => n === "prod_composition_import")[1].req;
+  assert.equal(req.path, "/outside/photo.png");
+  assert.equal(req.name, "photo.png");
 });

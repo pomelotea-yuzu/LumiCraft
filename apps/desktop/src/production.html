@@ -128,6 +128,27 @@
         <div id="panel-mode-tabs" role="tablist" aria-label="右栏模式">
           <button id="panel-mode-adjust" data-active="1">调整</button>
           <button id="panel-mode-style">风格</button>
+          <button id="panel-mode-layers">图层</button>
+        </div>
+        <div id="panel-layers" hidden>
+          <fieldset id="layers-box" class="tool-group">
+            <legend>照片合成</legend>
+            <div class="tool-row">
+              <label><input id="layers-enabled" type="checkbox" /> 启用合成栈</label>
+              <button id="layers-diagnose" type="button">诊断素材</button>
+            </div>
+            <div class="tool-row">
+              <button id="layers-template-photo-card" type="button">试用「照片卡片」</button>
+              <button id="layers-template-apply" type="button" disabled>应用模板</button>
+              <button id="layers-template-cancel" type="button" disabled>取消试用</button>
+            </div>
+            <div id="layers-list" role="list"></div>
+            <div class="tool-row">
+              <button id="layers-add-image" type="button" disabled>添加图片层…</button>
+              <button id="layers-import" type="button">导入本机素材…</button>
+            </div>
+            <p id="layers-status" class="tool-hint" hidden></p>
+          </fieldset>
         </div>
         <div id="panel-adjust">
           <div id="adjust-slot"></div>

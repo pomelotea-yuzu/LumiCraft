@@ -75,6 +75,9 @@ impl CompositionAssetProvider for SyntheticProvider {
             height: 4,
             rgba: Arc::from(rgba.into_boxed_slice()),
             byte_sha256: "test".to_string(),
+            interpretation: lumicraft_core::COMPOSITION_INPUT_INTERPRETATION,
+            operator_version: lumicraft_core::COMPOSITION_OPERATOR_VERSION,
+            source_kind: "file".to_string(),
         })
     }
 }

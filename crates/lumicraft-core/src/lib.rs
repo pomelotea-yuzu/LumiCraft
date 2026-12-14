@@ -58,13 +58,13 @@ pub use composite::{
 };
 pub use composition::{
     BUILTIN_BADGE_ID, CENTER_DEFAULT, CENTER_MAX_PER_MILLE, CENTER_MIN_PER_MILLE,
-    COMPOSITION_DOCUMENT_SCHEMA_VERSION, COMPOSITION_ENGINE_VERSION, COMPOSITION_OPERATOR_VERSION,
-    COMPOSITION_STACK_VERSION, CompositionAsset, CompositionAssetRef, CompositionBinding,
-    CompositionError, CompositionLayer, CompositionStack, LayerContent, LayerTransform,
-    MAX_COMPOSITION_LAYERS, SCALE_DEFAULT_PERCENT, SCALE_MAX_PERCENT, SCALE_MIN_PERCENT,
-    TEMPLATE_PHOTO_CARD, apply_subject_cutout_to_working, builtin_badge_content_id,
-    builtin_badge_rgba, compose_stack_on_o_band, compose_stack_on_o_grid, expand_template,
-    sample_layer_bilinear_premul, source_over, subject_cutout_alpha,
+    COMPOSITION_DOCUMENT_SCHEMA_VERSION, COMPOSITION_ENGINE_VERSION,
+    COMPOSITION_INPUT_INTERPRETATION, COMPOSITION_OPERATOR_VERSION, COMPOSITION_STACK_VERSION,
+    CompositionAsset, CompositionAssetRef, CompositionBinding, CompositionError, CompositionLayer,
+    CompositionStack, LayerContent, LayerTransform, MAX_COMPOSITION_LAYERS, SCALE_DEFAULT_PERCENT,
+    SCALE_MAX_PERCENT, SCALE_MIN_PERCENT, TEMPLATE_PHOTO_CARD, apply_subject_cutout_to_working,
+    builtin_badge_content_id, builtin_badge_rgba, compose_stack_on_o_band, compose_stack_on_o_grid,
+    expand_template, sample_layer_bilinear_premul, source_over, subject_cutout_alpha,
 };
 pub use curve::{CurveLut, CurveOps};
 pub use document::{

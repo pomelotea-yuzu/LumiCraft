@@ -5,7 +5,7 @@
 ## 活动提案
 
 - [C24 · V2 本机自用收尾](2026-12-14-qualify-macos-v2-release/proposal.md)（范围已修订，未执行本机验收）：只验本人 Mac 的同一 Release App。C19／C29 的正式合成与本机素材重连由 [FIX08](2026-12-14-connect-composition-and-asset-relink/proposal.md) 承接；旧性能失败、证据缺口及不适用的发布条件见[分流](2026-12-14-qualify-macos-v2-release/design.md#d4--已知阻塞先分流不改历史结论)。
-- [FIX08 · 接通图层合成与本机素材重连](2026-12-14-connect-composition-and-asset-relink/proposal.md)（提案双审确认，未实施）：接通 C19／C29 的正式右栏、素材选取与失联重连，完成同一本地构建的可编辑合成、冷开与独立出片读回；仅解除 C24 的实际合成缺项。
+- [FIX08 · 接通图层合成与本机素材重连](2026-12-14-connect-composition-and-asset-relink/proposal.md)（已实施，主链 17/17，见[交接](2026-12-14-connect-composition-and-asset-relink/HANDOFF.md)）：接通 C19／C29 的正式右栏、素材选取与失联重连，完成同一本地构建的可编辑合成、冷开与独立出片读回；R11/R12/R13 修复与两处主链 bug 已修。仅解除 C24 的实际合成缺项；A/B 与修边往返 GUI 腿为边界，不代跑 C24。
 
 ## 已归档与替代记录
 

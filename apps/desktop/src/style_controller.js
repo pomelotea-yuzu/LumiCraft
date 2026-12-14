@@ -28,6 +28,7 @@ export function createStyleController({
   applyRevision,
   refreshStatus,
   refreshPanel,
+  onModeChange,
 }) {
   const el = {
     presetList: doc.getElementById("preset-list"),
@@ -38,8 +39,10 @@ export function createStyleController({
     styleTrialName: doc.getElementById("style-hint"),
     styleAdjustBtn: doc.getElementById("panel-mode-adjust"),
     styleModeBtn: doc.getElementById("panel-mode-style"),
+    layersBtn: doc.getElementById("panel-mode-layers"),
     stylePane: doc.getElementById("panel-style"),
     adjustPane: doc.getElementById("panel-adjust"),
+    layersPane: doc.getElementById("panel-layers"),
     styleBrowser: doc.getElementById("style-browser"),
     styleSearch: doc.getElementById("style-search"),
     styleCategories: doc.getElementById("style-categories"),
@@ -193,13 +196,18 @@ export function createStyleController({
 
   function setPanelMode(mode) {
     if (panelMode === mode) return;
+    // 离开风格/调整前作废未确认试用，防止旧试用回执落到别处。
+    if (panelMode === "adjust" || panelMode === "style") void notifyTrialInvalidated();
     if (mode === "adjust") void notifyTrialInvalidated();
     panelMode = mode;
     el.styleAdjustBtn.dataset.active = mode === "adjust" ? "1" : "0";
     el.styleModeBtn.dataset.active = mode === "style" ? "1" : "0";
+    if (el.layersBtn) el.layersBtn.dataset.active = mode === "layers" ? "1" : "0";
     el.adjustPane.hidden = mode !== "adjust";
     el.stylePane.hidden = mode !== "style";
+    if (el.layersPane) el.layersPane.hidden = mode !== "layers";
     if (mode === "style") refreshPresets().catch((error) => fail(error?.message || String(error)));
+    if (typeof onModeChange === "function") onModeChange(mode);
   }
 
   /** 开始／换项：发请求前预留单调意图，迟到回执按身份丢弃，不覆盖新试用。 */
@@ -449,6 +457,7 @@ export function createStyleController({
     panelBound = true;
     el.styleAdjustBtn.addEventListener("click", () => setPanelMode("adjust"));
     el.styleModeBtn.addEventListener("click", () => setPanelMode("style"));
+    if (el.layersBtn) el.layersBtn.addEventListener("click", () => setPanelMode("layers"));
     el.styleBrowseBtn.addEventListener("click", () => {
       openStyleBrowser().catch((error) => fail(error?.message || String(error)));
     });

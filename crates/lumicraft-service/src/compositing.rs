@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 pub use lumicraft_core::CompositionBinding;
 use lumicraft_core::{
-    AutoMaskBinding, AutoRegionKind, CompositionAsset, CompositionStack, ExternalError,
-    ImagingSnapshot, LayerContent, RegionGeometry, SubjectCutout,
+    AutoMaskBinding, AutoRegionKind, CompositionAsset, CompositionAssetRef, CompositionStack,
+    ExternalError, ImagingSnapshot, LayerContent, RegionGeometry, SubjectCutout,
 };
 
 use crate::budget::{BudgetKind, BudgetLease};
@@ -38,6 +38,7 @@ impl PartialEq for CompositionAttachment {
 /// 一份候选层素材：原字节 + 解码后的规范线性 RGBA。
 ///
 /// `content_id` 由解码样点重算，provider 自报的只作提示；服务按重算值核对引用。
+/// 宽高、解释／算子版本与来源类型随实解码返回，供重连与装配逐项核同（R12）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawLayerAsset {
     pub width: u32,
@@ -46,7 +47,40 @@ pub struct RawLayerAsset {
     pub rgba: Arc<[f32]>,
     /// 原字节 SHA-256，仅追溯。
     pub byte_sha256: String,
+    /// 解码采用的解释版本（文件 provider 恒为 `COMPOSITION_INPUT_INTERPRETATION`）。
+    pub interpretation: u32,
+    /// 解码／归一化算子版本。
+    pub operator_version: u32,
+    /// 来源类型：`file` 或内建标识；只作身份核对，不进 locator。
+    pub source_kind: String,
 }
+
+impl RawLayerAsset {
+    /// 实解码身份是否与引用逐项一致（R12：摘要、宽高、解释、算子、来源）。
+    /// `locator`／`byte_sha256` 只追溯，不参与身份。
+    #[must_use]
+    pub fn matches_ref(&self, expected: &CompositionAssetRef) -> bool {
+        let digest = lumicraft_core::digest_bytes(&canonical_rgba_bytes(&self.rgba));
+        digest.eq_ignore_ascii_case(&expected.content_id)
+            && self.width == expected.width
+            && self.height == expected.height
+            && self.interpretation == expected.interpretation
+            && self.operator_version == expected.operator_version
+            && self.source_kind == expected_asset_source(expected)
+    }
+}
+
+/// 引用对应的来源类型串：内建标识优先，否则为文件。
+pub(crate) fn expected_asset_source(reference: &CompositionAssetRef) -> &str {
+    if reference.builtin.is_empty() {
+        COMPOSITION_SOURCE_FILE
+    } else {
+        &reference.builtin
+    }
+}
+
+/// 文件来源类型的稳定串（与内置角标身份里的 `source:` 分支同口径）。
+pub(crate) const COMPOSITION_SOURCE_FILE: &str = "file";
 
 /// 素材定位者：产品构建按档库与本机定位，测试按夹具。只给字节与解释线索。
 pub trait CompositionAssetProvider: Debug + Send + Sync {
@@ -62,6 +96,18 @@ pub trait CompositionAssetProvider: Debug + Send + Sync {
         // 该层在确切方案里的素材定位（仅作定位线索，身份仍由解码样点重算核对）。
         locator: &str,
     ) -> Result<RawLayerAsset, ServiceError>;
+
+    /// FIX08/D2：导入外部图片为受管规范素材并生成新引用。测试／内置 provider 不支持。
+    ///
+    /// # Errors
+    /// 该 provider 不支持导入，或源文件／预算／发布失败。
+    fn import_asset(
+        &self,
+        _source: &std::path::Path,
+        _display_name: &str,
+    ) -> Result<CompositionAssetRef, ServiceError> {
+        Err(ServiceError::Fault("composition.import_unsupported"))
+    }
 }
 
 impl EditorService {
@@ -149,27 +195,24 @@ impl EditorService {
             if !layer.visible || layer.opacity == 0 {
                 continue;
             }
-            let (expected, builtin, locator) = match &layer.content {
-                LayerContent::Image { asset } => (
-                    &asset.content_id,
-                    asset.builtin.as_str(),
-                    asset.locator.as_str(),
-                ),
-                _ => continue,
+            let LayerContent::Image { asset } = &layer.content else {
+                continue;
             };
+            let (expected, builtin, locator) = (
+                &asset.content_id,
+                asset.builtin.as_str(),
+                asset.locator.as_str(),
+            );
             let raw = if builtin == lumicraft_core::BUILTIN_BADGE_ID {
                 let samples = lumicraft_core::builtin_badge_rgba();
-                let content_id = lumicraft_core::builtin_badge_content_id();
-                if &content_id != expected {
-                    return Err(ServiceError::External(
-                        ExternalError::ContentMismatch.to_string(),
-                    ));
-                }
                 RawLayerAsset {
                     width: 128,
                     height: 128,
                     rgba: samples,
                     byte_sha256: String::new(),
+                    interpretation: lumicraft_core::COMPOSITION_INPUT_INTERPRETATION,
+                    operator_version: lumicraft_core::COMPOSITION_OPERATOR_VERSION,
+                    source_kind: builtin.to_string(),
                 }
             } else {
                 let provider = provider
@@ -177,14 +220,16 @@ impl EditorService {
                     .ok_or(ServiceError::Fault("composition.provider_unavailable"))?;
                 provider.load(layer.id, expected, builtin, locator)?
             };
-            // 解码样点的规范摘要与栈内引用必须一致；路径与自报摘要都不采信。
-            let samples = raw.rgba;
-            let canonical = lumicraft_core::digest_bytes(&canonical_rgba_bytes(&samples));
-            if canonical != *expected {
+            // R12：实解码的摘要、宽高、解释／算子版本与来源类型须与引用逐项一致；
+            // 同摘要异形状也拒。路径与自报摘要都不采信。
+            if !raw.matches_ref(asset) {
                 return Err(ServiceError::External(
                     ExternalError::ContentMismatch.to_string(),
                 ));
             }
+            // 解码样点的规范摘要与栈内引用必须一致（matches_ref 已含此核对，复用结果）。
+            let canonical = lumicraft_core::digest_bytes(&canonical_rgba_bytes(&raw.rgba));
+            let samples = raw.rgba;
             let pixels = u64::from(raw.width)
                 .checked_mul(u64::from(raw.height))
                 .and_then(|n| n.checked_mul(4))
@@ -254,10 +299,7 @@ impl EditorService {
                                 &asset.locator,
                             ) {
                                 Ok(raw) => {
-                                    let canonical = lumicraft_core::digest_bytes(
-                                        &canonical_rgba_bytes(&raw.rgba),
-                                    );
-                                    if canonical != asset.content_id {
+                                    if !raw.matches_ref(asset) {
                                         reason = "composition.content_mismatch".to_string();
                                     }
                                 }
@@ -294,6 +336,25 @@ impl EditorService {
     ) -> Result<(), ServiceError> {
         *lock(&self.composition_provider)? = Some(provider);
         Ok(())
+    }
+
+    /// FIX08/D2：把用户选择的外部图片导入为受管规范素材，返回新引用。
+    /// 引用只指向已发布、已验字节的受管对象；来源路径不留进引用。
+    ///
+    /// # Errors
+    /// provider 不可用／不支持导入、源文件非法、超预算或发布失败。
+    pub fn import_composition_asset(
+        &self,
+        source: &std::path::Path,
+        display_name: &str,
+    ) -> Result<CompositionAssetRef, ServiceError> {
+        let provider = self
+            .composition_provider
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or(ServiceError::Fault("composition.provider_unavailable"))?;
+        provider.import_asset(source, display_name)
     }
 }
 
@@ -355,12 +416,21 @@ impl EditorService {
 
     /// 只改目标素材层的本机定位（同身份重绑）；层身份、内容与其他层不动。
     ///
-    /// 走草稿补丁 → 确认 → 保存的权威链；内容不符由 `resolve_composition_binding`
-    /// 在下次装配时 fail closed，重绑不静默改身份。
+    /// 兼容入口供隔离测试／无档诊断使用（可能没有完整方案头凭据）。生产命令 MUST 走
+    /// [`Self::relink_composition_asset_intent`]，在异步前固定捕获身份并按确切头条件落库（R11）。
     ///
     /// # Errors
     /// 层不存在、无会话或账本冻结。
     pub fn relink_composition_asset(
+        &self,
+        layer_id: u32,
+        locator: &str,
+    ) -> Result<(), ServiceError> {
+        self.relink_composition_asset_legacy(layer_id, locator)
+    }
+
+    /// 无完整方案头时的兼容重绑：验同候选后走强制新修订的普通保存链。
+    fn relink_composition_asset_legacy(
         &self,
         layer_id: u32,
         locator: &str,
@@ -371,27 +441,33 @@ impl EditorService {
             .as_ref()
             .filter(|stack| !stack.is_empty())
             .ok_or(ServiceError::Fault("composition.no_stack"))?;
-        // C29/R10：候选必须在改档前经正式 provider 验同——按新定位解码，重算内容身份与
-        // 目标层引用一致；错件即时拒绝，原定位／追溯信息不动。
-        let target = stack
+        let target_ref = stack
             .layers
             .iter()
             .find(|layer| layer.id == layer_id)
             .and_then(|layer| match &layer.content {
-                LayerContent::Image { asset } => {
-                    Some((asset.content_id.clone(), asset.builtin.clone()))
-                }
+                LayerContent::Image { asset } => Some(asset.clone()),
                 _ => None,
             })
             .ok_or(ServiceError::Fault("composition.layer_not_found"))?;
-        if target.1 != lumicraft_core::BUILTIN_BADGE_ID {
+        if target_ref.builtin != lumicraft_core::BUILTIN_BADGE_ID {
             let provider = self
                 .composition_provider
                 .lock()
                 .ok()
                 .and_then(|guard| guard.clone())
                 .ok_or(ServiceError::Fault("composition.provider_unavailable"))?;
-            provider.load(layer_id, &target.0, &target.1, locator)?;
+            let raw = provider.load(
+                layer_id,
+                &target_ref.content_id,
+                &target_ref.builtin,
+                locator,
+            )?;
+            if !raw.matches_ref(&target_ref) {
+                return Err(ServiceError::External(
+                    ExternalError::ContentMismatch.to_string(),
+                ));
+            }
         }
         let mut next = stack.clone();
         let mut found = false;
@@ -409,8 +485,6 @@ impl EditorService {
         }
         next.validate()
             .map_err(|_| ServiceError::Fault("composition.stack_invalid"))?;
-        // locator 不进成像身份，普通 commit 会判同值而不落档。这里走"同身份换定位"的
-        // 强制新修订：保留 content_key、不推进渲染代次，但持久化新文档并写账本。
         let (binding, variant_id, revision, document, versions) = {
             let state = lock(&self.state)?;
             let binding = state
@@ -441,6 +515,186 @@ impl EditorService {
             rev
         };
         self.enqueue_save_ticket(&binding, &variant_id, revision, &document, &versions);
+        Ok(())
+    }
+
+    /// FIX08/R11：按**捕获身份**同身份重绑本机定位，维护许可下按确切方案头条件落库。
+    ///
+    /// `activation`／`variant_id`／`expected_revision`／`revision_token` 全部由调用方在
+    /// 异步操作前从权威上下文捕获，服务不回读实时值补齐；验素材用捕获段里受检的目标引用，
+    /// 最终核对与条件写处于同一状态仲裁段。只有档库条件写成功后才一起推进账本、确认镜像、
+    /// 修订与存档凭据；过期或写失败保持旧头，不先报成功，已冻结票不换附件。
+    ///
+    /// # Errors
+    /// 意图过期、目标层不存在、候选身份不符、档库条件冲突、预算不足或账本冻结。
+    pub fn relink_composition_asset_intent(
+        &self,
+        layer_id: u32,
+        locator: &str,
+        activation: u64,
+        variant_id: &str,
+        expected_revision: u64,
+        revision_token: &str,
+    ) -> Result<(), ServiceError> {
+        let admission = self.backup_gate.admit().ok_or(ServiceError::Backup(
+            crate::backup::BackupError::Unsettled("maintenance"),
+        ))?;
+        let result = self.relink_intent_admitted(
+            layer_id,
+            locator,
+            activation,
+            variant_id,
+            expected_revision,
+            revision_token,
+        );
+        self.backup_gate.settle(admission, result.is_ok());
+        result
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "R11 重连按捕获身份、验素材、条件写与一致发布四段展开，须在同一仲裁段"
+    )]
+    fn relink_intent_admitted(
+        &self,
+        layer_id: u32,
+        locator: &str,
+        activation: u64,
+        variant_id: &str,
+        expected_revision: u64,
+        revision_token: &str,
+    ) -> Result<(), ServiceError> {
+        // 第一段：在锁内一次性捕获受检对象（绑定／确切方案文档／版本／目标层引用／
+        // provider），核对捕获身份；锁外验素材用同一份受检引用，不读实时状态。
+        let (binding, document, target_ref, provider) = {
+            let state = lock(&self.state)?;
+            if state.activation_id != activation {
+                return Err(ServiceError::Stale("activation"));
+            }
+            let variant = state
+                .variant
+                .as_ref()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            if variant.variant_id != variant_id || variant.revision_token != revision_token {
+                return Err(ServiceError::Stale("revision_token"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.revision() != expected_revision || ledger.is_frozen() {
+                return Err(ServiceError::Stale("revision"));
+            }
+            let binding = state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Fault("composition.no_binding"))?;
+            if state.committed.is_none() {
+                return Err(ServiceError::NotCommitted);
+            }
+            let document = ledger.confirmed().clone();
+            let stack = document
+                .composition
+                .as_ref()
+                .filter(|stack| !stack.is_empty())
+                .ok_or(ServiceError::Fault("composition.no_stack"))?;
+            let target_ref = stack
+                .layers
+                .iter()
+                .find(|layer| layer.id == layer_id)
+                .and_then(|layer| match &layer.content {
+                    LayerContent::Image { asset } => Some(asset.clone()),
+                    _ => None,
+                })
+                .ok_or(ServiceError::Fault("composition.layer_not_found"))?;
+            let provider = self
+                .composition_provider
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            (binding, document, target_ref, provider)
+        };
+
+        // 锁外验候选：按捕获的目标引用逐项核同（摘要、宽高、解释、算子、来源），
+        // 同摘要异形状也拒；内建角标不接受外部重绑。验过的同一份字节摘要随定位落库。
+        let verified_sha256 = if target_ref.builtin == lumicraft_core::BUILTIN_BADGE_ID {
+            None
+        } else {
+            let provider =
+                provider.ok_or(ServiceError::Fault("composition.provider_unavailable"))?;
+            let raw = provider.load(
+                layer_id,
+                &target_ref.content_id,
+                &target_ref.builtin,
+                locator,
+            )?;
+            if !raw.matches_ref(&target_ref) {
+                return Err(ServiceError::External(
+                    ExternalError::ContentMismatch.to_string(),
+                ));
+            }
+            Some(raw.byte_sha256)
+        };
+
+        // 只在目标层换定位与已验字节追溯；成像身份与其他层不动。
+        let mut next = document.composition.clone().unwrap_or_default();
+        let mut found = false;
+        for layer in &mut next.layers {
+            if layer.id == layer_id {
+                if let LayerContent::Image { asset } = &mut layer.content {
+                    asset.locator = locator.to_string();
+                    if let Some(sha) = &verified_sha256 {
+                        asset.byte_sha256.clone_from(sha);
+                    }
+                    found = true;
+                }
+                break;
+            }
+        }
+        if !found {
+            return Err(ServiceError::Fault("composition.layer_not_found"));
+        }
+        next.validate()
+            .map_err(|_| ServiceError::Fault("composition.stack_invalid"))?;
+        let mut next_document = document;
+        next_document.composition = Some(next);
+        let new_revision = expected_revision.saturating_add(1);
+
+        // 第二段：同一锁内按确切方案头条件写档库，成功后一起推进账本／镜像／凭据。
+        // 档库同步落库（不进普通保存队列），避免"先报成功再异步失败"与镜像-头不一致。
+        let mut state = lock(&self.state)?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let snapshot = lumicraft_io::snapshot_with_document(
+            &state
+                .session
+                .as_ref()
+                .ok_or(ServiceError::NoSession)?
+                .source,
+            &next_document,
+            new_revision,
+        );
+        let saved = archive.save_exact_variant_checked(
+            &binding,
+            variant_id,
+            expected_revision,
+            revision_token,
+            new_revision,
+            &next_document,
+            &snapshot.versions,
+        )?;
+        // 条件写成功后的推进不可失败地整体完成；账本 publish_relocation 保留 content_key、
+        // 不推进渲染代次（locator 不进成像身份），但持久化新文档并写历史。
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        let published = ledger
+            .publish_relocation(next_document.clone(), expected_revision)
+            .map_err(|_| ServiceError::Fault("composition.relink_frozen"))?;
+        if published != new_revision {
+            return Err(ServiceError::Fault("composition.relink_revision"));
+        }
+        state.revision = published;
+        if let Some(variant) = state.variant.as_mut() {
+            variant.revision_token = saved.revision_token;
+        }
+        state.committed = Some(snapshot);
         Ok(())
     }
 

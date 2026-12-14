@@ -85,6 +85,12 @@ import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
 import { createFilmController } from "./film_controller.js";
 import { createLensController } from "./lens_controller.js";
+import {
+  createLayersController,
+  contentKind,
+  stackFromWire,
+  stackToWire,
+} from "./layers_controller.js";
 import { createLeaveController } from "./leave_controller.js";
 import {
   projectListModel,
@@ -788,6 +794,13 @@ const styleController = createStyleController({
   },
   refreshStatus: () => refreshStatus(),
   refreshPanel: () => refreshPanel(),
+  onModeChange: (mode) => {
+    if (mode === "layers") {
+      layerController.invalidate();
+      renderLayers();
+      void layerController.diagnose().then(renderLayers);
+    }
+  },
 });
 
 const filmController = createFilmController({
@@ -831,6 +844,108 @@ const lensController = createLensController({
   requestPreview: () => requestPreview(),
   fix02,
 });
+
+// FIX08 · 图层合成右栏：内部模型 ↔ 生产命令 wire 在此边界转换；无合成栈的照片不预写空档。
+const layersEl = {
+  enabled: document.getElementById("layers-enabled"),
+  diagnose: document.getElementById("layers-diagnose"),
+  templatePhotoCard: document.getElementById("layers-template-photo-card"),
+  templateApply: document.getElementById("layers-template-apply"),
+  templateCancel: document.getElementById("layers-template-cancel"),
+  list: document.getElementById("layers-list"),
+  addImage: document.getElementById("layers-add-image"),
+  importBtn: document.getElementById("layers-import"),
+  status: document.getElementById("layers-status"),
+};
+
+function layersStatus(text) {
+  if (!layersEl.status) return;
+  layersEl.status.textContent = text || "";
+  layersEl.status.hidden = !text;
+}
+
+const layerController = createLayersController({
+  invoke,
+  currentStack: () => {
+    const raw = state.doc?.composition ?? null;
+    return raw ? stackFromWire(raw) : null;
+  },
+  applyStack: async (next) => {
+    const ctx = readEditorContext();
+    const out = await invoke("prod_composition_set_stack", {
+      req: { stack: stackToWire(next), activation: ctx.activationId },
+    });
+    if (ctx.activationId !== state.activationId) return false;
+    if (out.document) state.doc = out.document;
+    state.revision = out.revision ?? state.revision;
+    state.editGeneration = out.renderGeneration ?? state.editGeneration;
+    void refreshVariantIdentity();
+    renderLayers();
+    await requestPreview();
+    return true;
+  },
+  status: (text) => layersStatus(text),
+  captureIntent: () => {
+    const ctx = readEditorContext();
+    return {
+      activationId: ctx.activationId,
+      variantId: ctx.variant?.variantId ?? "",
+      revision: ctx.revision,
+      revisionToken: ctx.variant?.revisionToken ?? "",
+    };
+  },
+});
+
+function renderLayers() {
+  if (!layersEl.list) return;
+  const stack = state.doc?.composition ? stackFromWire(state.doc.composition) : null;
+  const layers = stack?.layers ?? [];
+  layersEl.enabled.checked = Boolean(stack?.enabled);
+  layersEl.addImage.disabled = layers.length === 0;
+  layersEl.list.replaceChildren();
+  for (const layer of layers) {
+    const row = document.createElement("div");
+    row.className = "layer-row";
+    row.dataset.layerId = String(layer.id);
+    const kind = contentKind(layer);
+    const label = document.createElement("span");
+    label.textContent = `#${layer.id} ${kind}${layer.background ? " · 背景" : ""}`;
+    const vis = document.createElement("input");
+    vis.type = "checkbox";
+    vis.checked = Boolean(layer.visible);
+    vis.title = "显隐";
+    vis.addEventListener("change", () => layerController.setVisible(layer.id, vis.checked));
+    const opacity = document.createElement("input");
+    opacity.type = "range";
+    opacity.min = "0";
+    opacity.max = "100";
+    opacity.value = String(layer.opacity ?? 100);
+    opacity.title = "透明度";
+    opacity.addEventListener("change", () => layerController.setOpacity(layer.id, Number(opacity.value)));
+    const bg = document.createElement("button");
+    bg.type = "button";
+    bg.textContent = "设为背景";
+    bg.disabled = Boolean(layer.background);
+    bg.addEventListener("click", () => layerController.setBackground(layer.id));
+    row.append(label, vis, opacity, bg);
+    if (kind === "image") {
+      const relink = document.createElement("button");
+      relink.type = "button";
+      relink.textContent = "重新定位…";
+      relink.addEventListener("click", () => {
+        void layersPickFile({ kind: "relink", layerId: layer.id });
+      });
+      const replace = document.createElement("button");
+      replace.type = "button";
+      replace.textContent = "替换素材…";
+      replace.addEventListener("click", () => {
+        void layersPickFile({ kind: "replace", layerId: layer.id });
+      });
+      row.append(relink, replace);
+    }
+    layersEl.list.append(row);
+  }
+}
 
 const lutPanel = createLutPanel({
   document,
@@ -1025,6 +1140,8 @@ function syncControlsFrom(doc) {
   syncLocalPanel(doc);
   syncRepairPanel(doc);
   filmController?.syncFromContext();
+  // FIX08：图层面板可见时随确认文档刷新（按 state.doc，不受草稿影响）。
+  if (styleController?.mode === "layers" && typeof renderLayers === "function") renderLayers();
 }
 
 /** 文档里的构图角是 snake_case（存档形态），线上补丁是 camelCase：只在边界换算一次。 */
@@ -4616,6 +4733,69 @@ styleController.bindInvalidation();
 filmController.bind();
 filmController.syncFromContext();
 lensController.bind();
+
+// FIX08 · 图层合成右栏事件
+if (layersEl.enabled) {
+  layersEl.enabled.addEventListener("change", () => layerController.setEnabled(layersEl.enabled.checked));
+}
+if (layersEl.diagnose) {
+  layersEl.diagnose.addEventListener("click", () => {
+    void layerController.diagnose().then(renderLayers);
+  });
+}
+if (layersEl.templatePhotoCard) {
+  layersEl.templatePhotoCard.addEventListener("click", () => {
+    const cutout = Array.isArray(state.doc?.local_regions)
+      && state.doc.local_regions.some((r) => r.enabled && r.geometry?.auto_kind === "subject");
+    void layerController.previewTemplate(cutout).then(() => {
+      layersEl.templateApply.disabled = false;
+      layersEl.templateCancel.disabled = false;
+    });
+  });
+}
+if (layersEl.templateApply) {
+  layersEl.templateApply.addEventListener("click", () => {
+    void layerController.confirmTemplate().then(() => {
+      layersEl.templateApply.disabled = true;
+      layersEl.templateCancel.disabled = true;
+      renderLayers();
+    });
+  });
+}
+if (layersEl.templateCancel) {
+  layersEl.templateCancel.addEventListener("click", () => {
+    layerController.cancelTemplate();
+    layersEl.templateApply.disabled = true;
+    layersEl.templateCancel.disabled = true;
+  });
+}
+async function layersPickFile(intent) {
+  const chosen = await invoke("plugin:dialog|open", {
+    options: { multiple: false, filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg"] }] },
+  });
+  const path = Array.isArray(chosen) ? chosen[0] : chosen;
+  if (!path) return;
+  const name = String(path).split(/[\\/]/).pop() || "素材";
+  layersStatus("正在导入本机素材…");
+  const reference = await layerController.importAsset(path, name);
+  if (!reference) return;
+  if (intent.kind === "add") layerController.addImage(reference);
+  else if (intent.kind === "replace") layerController.replaceAsset(intent.layerId, reference);
+  else if (intent.kind === "relink") {
+    await layerController.relink(intent.layerId, reference.locator);
+    renderLayers();
+  }
+}
+if (layersEl.importBtn) {
+  layersEl.importBtn.addEventListener("click", () => {
+    void layersPickFile({ kind: "import", layerId: 0 });
+  });
+}
+if (layersEl.addImage) {
+  layersEl.addImage.addEventListener("click", () => {
+    void layersPickFile({ kind: "add", layerId: 0 });
+  });
+}
 
 // D1：开始 LUT／预设试用前先丢弃未确认的胶片草稿，回到确认快照再派发试用；
 // 迟到请求不得补交旧草稿。试用在途时胶片控件由 isTrialActive 禁用。

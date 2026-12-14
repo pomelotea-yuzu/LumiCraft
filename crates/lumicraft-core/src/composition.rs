@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::external::digest_bytes;
 use crate::plan::{canonical_f32, digest};
 
 /// C19 存档标签：仅标记文档含合成段；显影前缀仍按基础语义计算。
@@ -33,6 +34,8 @@ pub const COMPOSITION_DOCUMENT_SCHEMA_VERSION: u32 = 11;
 pub const COMPOSITION_STACK_VERSION: u32 = 1;
 /// 合成算子解释版本；参与配方身份。
 pub const COMPOSITION_OPERATOR_VERSION: u32 = 1;
+/// 规范线性 RGBA 的输入解释版本（sRGB 8-bit → 线性 f32）；参与素材身份。
+pub const COMPOSITION_INPUT_INTERPRETATION: u32 = 1;
 /// 栈内最大层数（含照片层）。
 pub const MAX_COMPOSITION_LAYERS: usize = 8;
 /// 层中心千分比范围（相对 O 宽高）。
@@ -436,7 +439,7 @@ pub fn expand_template(
                 content_id: content_id.to_string(),
                 width: 128,
                 height: 128,
-                interpretation: 1,
+                interpretation: COMPOSITION_INPUT_INTERPRETATION,
                 operator_version: COMPOSITION_OPERATOR_VERSION,
                 byte_sha256: String::new(),
                 locator: loc.to_string(),
@@ -484,7 +487,8 @@ pub fn expand_template(
                 background: false,
             },
             // 自制双彩角标：内置内容，不取外部材料，可被本机图替换。
-            badge(3, "builtin-photo-card-badge-v1", ""),
+            // content_id 与装配层 canonical 摘要同源，保证模板应用后能装配出片。
+            badge(3, &builtin_badge_content_id(), ""),
         ],
     };
     stack.validate()?;
@@ -512,26 +516,24 @@ pub fn builtin_badge_rgba() -> Arc<[f32]> {
 }
 
 /// 内置角标的规范内容 ID（与 [`builtin_badge_rgba`] 的固定像素同源）。
+///
+/// FIX08：与装配层 `canonical_rgba_bytes` 用同一字节布局（类型前缀 + 样点数 + f32 位），
+/// 使模板引用、装配核对与按层诊断三处口径一致；旧实现的独立摘要布局与装配层冲突，
+/// 导致内置角标装配恒被判内容不符。角标不进用户存档语义，身份变更无需迁移。
 #[must_use]
-#[allow(clippy::format_collect, reason = "稳定内容摘要按固定十六进制拼接")]
 pub fn builtin_badge_content_id() -> String {
     let samples = builtin_badge_rgba();
-    let sample_parts = samples
-        .chunks(1024)
-        .map(|chunk| {
-            chunk
-                .iter()
-                .map(|v| format!("{:08x}", v.to_bits()))
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>();
-    let parts = vec![
-        "builtin".to_string(),
-        BUILTIN_BADGE_ID.to_string(),
-        format!("{:08x}", samples.len() as u32),
-        digest(&sample_parts),
-    ];
-    digest(&parts)
+    let mut bytes = Vec::with_capacity(30 + samples.len() * 4);
+    bytes.extend_from_slice(b"lumicraft.composition.rgba.v1");
+    bytes.extend_from_slice(
+        &u32::try_from(samples.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for value in samples.iter() {
+        bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    digest_bytes(&bytes)
 }
 
 /// 一层已核对的素材像素（规范线性 RGBA，非预乘），按层 ID 装配进绑定。
