@@ -430,7 +430,7 @@ C03-V11 保留无文档裁剪及渐变的管线兼容基线；单张工作区裁
 
 ## C33 增量 · Metal 散景默认路径（实施已归档，终验由 C23 接续）
 
-> **验收状态**：C33 实施已归档，旧两轮 RSS 尾峰比 62.9%／63.3% 按 v1.1（≤50%）未过，最终同包计分与验收未签收。用户批准 [C23 工程门槛 v1.2](../../changes/2026-12-13-validate-real-workload-performance/implementation/10-threshold-v1.2.md)，混合串 App RSS 峰值仍 ≤3.5 GiB、尾峰比 ≤65%，只适用于阶段 B 新共采轮。C33-01／02／03 仍需同包适用证据，不代签首版放行。
+> **验收状态（2026-12-14 19:35）**：C33 实施已归档；旧两轮 RSS 尾峰比 62.9%／63.3% 按 v1.1（≤50%）仍为失败、不重打分。最终同包验收已由 C23 阶段 B 按 [v1.2](../../changes/2026-12-13-validate-real-workload-performance/implementation/10-threshold-v1.2.md) 共采回填：逐帧回执开销在 C23 内修复（`5d0f138`），最终候选 `adaa8f72…` 上 C33-01／02 签过（A/B/JPEG/24MP/手势证据见 [C23 08](../../changes/2026-12-13-validate-real-workload-performance/implementation/08-phase-b.md)），C33-03 结构判据每轮全过、RSS 尾比 47.11%（过）／66.03%（败）两轮照实登记（65% 线位于平台解码器尾值波动带内）。不代签 C23-02 的 EV 失败项与 C24 放行。
 
 ### Requirement: Metal 散景沿用同一配方和准确照片网格语义
 
