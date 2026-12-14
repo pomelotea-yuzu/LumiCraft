@@ -12,7 +12,7 @@
 | T04 锁门槛并交接 C33 | **门槛表 v1.1 成稿 / C23-01 按 D4 不签过** | [05](05-threshold-table.md) v1.1：冷开、EV 四格、24MP 三轮、散景 Fit p95、RSS、混合并发全部锁定工程参考；**仅散景 100% 行缺证**（CPU 帧期限隔离），作为 C33 Metal 必验；B11 阶段 B。交接见 [07](07-phase-a-handoff.md)，C33 T04 闸门满足。 |
 | T05（Q-009 修复） | **已修复，真机 2 轮复核通过** | 第一次「让位+重试」证伪回退（6→40）；第二次改「限显影缓存驻留至 Work 1/3（小额度保护）」（[03](03-q009-localization.md)）。真机同轨迹 2 轮：预算拒绝 6→**0**、peakWork 99.9%→**42.6%**、缓存驻留 3 张→**1 张**、19 帧正常无 error。254 测试+全门禁绿。只动驻留上限，未调额度/精度/显影；开发机参考不锁发布门槛。 |
 | T06 其余取舍 | **Q-009 方向 A 已实施验证 / 方向 B 未实施** | 方向 A（限显影缓存驻留）已实施并真机 2 轮验证（见 T05）；方向 B（EV 移出 develop_key）触显影语义、波及 C33 容差，不实施（[06](06-t06-tradeoff.md)）。 |
-| T07–T12 阶段 B | 有部分共采证据，未签收 | 当前 C33 工程候选 100% 散景 5/5 无隔离、原尺寸三轮最大 15.4 s；单张比较已配对，混合会话同窗、RSS 尾段及双侧回执仍缺。[C33 共采记录](../../2026-12-13-accelerate-lens-blur-with-metal/implementation/05-t08-execution-receipts.md)；B11 本轮未测。 |
+| T07–T12 阶段 B | **T07/T09/T11/T12 完成；T08/T10 未勾（见注）** | 2026-12-14 干净窗口（AX 隐藏 Qoder，WindowServer 4–8%）同候选全腿计分：冷开/混合项目/24MP Metal 通过；**EV 四格 3 格 p95 超锁定值 5–12 ms → C23-02 未通过**；B11 共通 EV 四组按 C05 相对式达标、冷开 5 次/源，点调色/全质感组保留阻塞。RSS v1.2 峰 2.30 GiB/尾比 54.62%。见 [08](08-phase-b.md)「T08/T09/T10 结果」。 |
 
 ## 已确认口径（用户 2026-12-13）
 
@@ -38,6 +38,8 @@
 - [05-threshold-table.md](05-threshold-table.md) — T04 工程门槛表 v1.1（已测组锁值；仅散景 100% 行缺证，C23-01 不签过）。
 - [06-t06-tradeoff.md](06-t06-tradeoff.md) — T06 Q-009 候选修复方向取舍（A 已实施验证／B 触语义未实施）。
 - [07-phase-a-handoff.md](07-phase-a-handoff.md) — 阶段 A 交接：判据→结论→证据路径、已冻结给 C33 的协议/口径/身份、受阻根因。C23-01 按 D4 不签过。
+- [08-phase-b.md](08-phase-b.md) — 阶段 B 实施记录：RSS 已知限制决策、T07 最终候选冻结、环境能力边界、复用矩阵与 T08–T12 状态。
+- [09-frontstage-runbook.md](09-frontstage-runbook.md) — 阶段 B 前台执行清单：真机计分腿逐条命令、身份核对与收口步骤。
 
 ## 本轮源码改动（已提交 `671ef00`）
 
@@ -67,8 +69,18 @@
 - 已测：冷开 6/6、EV 四格修复后全 5/5（拒绝 0）、24MP 散景三轮原尺寸 PNG、散景 Fit p95 2833 ms、逐进程 RSS、混合串 4/4＋两份成片读回。B11 同口径留阶段 B（T10）。
 - Q-009（T05）已修复并真机 2 轮复核（预算拒绝 6→0，[03](03-q009-localization.md)）；方向 B（EV 移出 develop_key）未实施（[06](06-t06-tradeoff.md)）。
 - 逐项判据→结论→证据路径、为 C33 冻结的协议／计时／身份、受阻根因见 [07-phase-a-handoff.md](07-phase-a-handoff.md)。
-- T07–T12：依赖 C33 默认 Metal 散景；阶段 B 在最终候选上补 100% 与 B11 同口径，并与本页 CPU 基线对照。
+- T07–T12：C33 默认 Metal 实现已归档交接；阶段 B 在最终候选补 100% 与 B11 同口径、与 CPU 基线对照，并共采 [v1.2](10-threshold-v1.2.md) 混合串。
 
 ## 门控观测接缝（默认关闭，已在混合串使用）
 
 - `prod_boot_hint.c23ExportDir`（`production.rs`）与 `export_controller.js` 的目录提示分支：env 未设置时走原生面板。mixed-full 在 fix4 上经 `LUMICRAFT_C23_EXPORT_DIR` 跑通 4/4 claim+published 与两份成片读回（`artifacts/c23-verification/short-trace/mixed-full/`），据此端到端验证；仍是只观测门控接缝，默认关闭、不改成像，阶段 B 继续同口径使用。
+
+## 阶段 B 收口结论（2026-12-14 18:51，同候选 `4622ab56…`）
+
+- **C23-01**：维持按 D4 不签过（阶段 A 100% CPU 缺证；不改判）。
+- **C23-02**：**未通过**。冷开（3423≤3650 / 3216≤3415）与混合项目全部通过（4/4、三类同窗、双方案、两份读回、RSS v1.2 54.62%）；EV 四格仅普通 100% 通过（375≤376），RAW 100%（251>246）、RAW Fit（543>532）、普通 Fit（442>430）各 5/5 有效但超锁定值 5–12 ms。失效轮（4/5）留档，不掺入。
+- **C23-03**：**通过**。三轮 24MP 原尺寸 PNG 16.1 s（≤431.9 s）、maxdiff 188、Metal 回执同票据（4.72–4.75 s）；Fit p95 803（≤2833）、100% 5/5 无隔离 p95 683；混合串 A 项 Metal 实发 + 三类同窗。
+- **B11（适用范围）**：共通 EV 四组按 C05 相对式（对 C04 p95）全部达标、冷开 5 次/源补齐；点调色/全质感为 C05-only 组，无同候选驱动，保留阻塞，不代签全部 B11（C05 历史亦未签收）。
+- **门禁**：复用 `check-b-final.log`（all gates ok，`c33_*` 全绿），此后产品源码零改动。
+- **边界**：工程结果仅对所测 M5 Pro 配置有效；发布覆盖未定；不代签 C24。EV 超限项交用户决定是否立项定向修复，门槛原值不改。
+- 原始证据：`artifacts/c23-verification/short-trace/baseline/{cold-open-v12b,cold-open-b11,raw-100-v12c,raw-60-v12d,ordinary-100-v12b,ordinary-60-v12b}/`（C23）；`artifacts/c33-verification/short-trace/{baseline/bokeh-chain-4..6,baseline/bokeh-gesture-v12b,a-quality-near-final,b-window-final,jpeg-fixture-final2,mixed-c23b-v12-20261214-184857}/`（C33 共用）；日志副本 `artifacts/c23-verification/frontstage/`。
