@@ -2,7 +2,7 @@
 
 > 本页是实施期的实时状态，不替代 `tasks.md` 勾选或 `openspec/specs/` 验收。结论只写已取证的部分；未测、受阻照实记。
 
-## 阶段与任务状态（截至 2026-12-13，工作树含设备口径修订）
+## 阶段与任务状态（截至 2026-12-13 收尾，阶段 A 完成）
 
 | 任务 | 状态 | 说明 |
 | --- | --- | --- |
@@ -39,7 +39,7 @@
 - [06-t06-tradeoff.md](06-t06-tradeoff.md) — T06 Q-009 候选修复方向取舍（A 已实施验证／B 触语义未实施）。
 - [07-phase-a-handoff.md](07-phase-a-handoff.md) — 阶段 A 交接：判据→结论→证据路径、已冻结给 C33 的协议/口径/身份、受阻根因。C23-01 按 D4 不签过。
 
-## 本轮源码改动（未提交）
+## 本轮源码改动（已提交 `671ef00`）
 
 - **T03 发现并修复的两处产品回归**（详见 [03](03-q009-localization.md)）：
   - `apps/desktop/src/overlay_renderer.js` + `production.js`：`drawPersonCandidates` 移入渲染器（用 view 快照）、补回 `overlayPoint` —— 修复 12-11 重构引入的跨模块自由变量（人物检测一画候选就抛错）。
@@ -53,21 +53,22 @@
 
 ## 构建与真机取证（本机 M5 Pro 参考）
 
-- 门控 Release：git `9b48e3a`（含未提交源码改动），基线 bin SHA-256 `36930ee8c1893e4219b86408e2450aa519c67f28c2ed83b6bc17664ac5a4f44e`（build5.log，含逐项事件日志 + `fix02("target")` + 松手不误配 intent）；**Q-009 修复后构建 `1e9e223f4deffdba09c35279267f6efd4f1c2abdb4642872a382f0d4c5f1372b`**（build-t05a.log，限显影缓存驻留 1/3）。中间构建：定位轮 `dc515b4b…`、逐项接线 `31c92172…`、证伪轮 `8828c574…`。
+- 门控 Release：git `9b48e3a`（含未提交源码改动），基线 bin SHA-256 `36930ee8c1893e4219b86408e2450aa519c67f28c2ed83b6bc17664ac5a4f44e`（build5.log，含逐项事件日志 + `fix02("target")` + 松手不误配 intent）；**Q-009 修复后构建 `1e9e223f4deffdba09c35279267f6efd4f1c2abdb4642872a382f0d4c5f1372b`**（build-t05a.log，限显影缓存驻留 1/3）。中间构建：定位轮 `dc515b4b…`、逐项接线 `31c92172…`、证伪轮 `8828c574…`。修复后测量链：`e0930938…`（导出目录提示）→ `811cd3b3…`（覆盖层修复，fix2）→ `22956eaf…`（镜头强度端点）→ `91992c20…`（方案指针初始化，fix4，混合串 4/4）；完整身份链见 [05](05-threshold-table.md) 首行。
 - 短轨迹：`artifacts/c23-verification/short-trace/result.json`（12/12，Fit、冷开、EV 拖动、IPC/事件配对、隐私）。
 - Q-009 复现：`artifacts/c23-verification/short-trace/q009/result.json`（8/8，100% 48 槽 EV，6 次拒绝定位 `execute.block`）；修复后 `q009-fixcheck/`、`q009-fixcheck-2/result.json`（2 轮拒绝均 0、peakWork 42.6%、缓存 1 张、19 帧正常）。
 - EV 无导出四格基线：`artifacts/c23-verification/short-trace/baseline/{raw,ordinary}-{100,60}/summary.json`（各 5 轮，统一毫秒单位与 2s 确认窗；raw-100 仅 2/5 有效、其余 5/5；见 [04](04-ev-baseline.md)）。开发机参考，不锁门槛。
-- 24MP 单项：`baseline/bokeh-1/` 为 C21 旧档跨构建冷开的反例（成片=未散景，作废）；`bokeh-tools/` + `c23_bokeh_chain.py` 在当前构建重走完整链，轮 1 7/7（带散景 maxdiff=188、出片 188.8s）、轮 2 日志 7/7（431.9s，未写 result 即被叫停）、轮 3 到强度确认被终止。两轮离散大、未达 3 轮一致，不锁墙钟门槛。
-- 逐进程 RSS：受阻 `artifacts/c23-verification/short-trace/resources/result.json`（沙箱拒绝 ps/top/libproc/task_info，记缺证）。
+- 24MP 单项：`baseline/bokeh-1/` 为 C21 旧档跨构建冷开的反例（成片=未散景，作废）；`bokeh-tools/` + `c23_bokeh_chain.py` 在当前构建重走完整链，三轮均有效：188.8 / 431.9 / 256.0 s，成片 maxdiff=188（确带散景）。v1.1 按逐次与最大值锁工程参考，不以一致性作废。
+- 逐进程 RSS：已解阻。EV 轨迹 App 峰值 1.41 GiB、尾段不增长；混合串 App 峰值 3.45 GiB、尾值 1.61 GiB；见 `short-trace/resources/summary.json`、`mixed-full/rss.json`，归属规则见 [02](02-measurement-chain-gaps.md)。
 - 驱动脚本 `short-trace/*.py`（本机产物，不入库）；日志副本在各自 `logs/`。
 
-## 阶段 A 收口（T01–T04）
+## 阶段 A 收口（T01–T06）
 
-- **工作做尽，C23-01 按 D4「工程数据不足则不签该项」不签过**。已测组锁工程门槛（[05](05-threshold-table.md) v1.0），受阻组按 D3/R07 记缺证（混合串环境死结、散景 Fit/100% p95、RSS 沙箱限制、B11 同口径、24MP 三轮一致）。
+- **数据做齐，C23-01 按 D4 不签过**：唯一缺证是散景 100% 拖动——CPU 全分辨率帧 `renderUs≈149.75 s` 超帧应答期限，产品按设计隔离实例，不允许绕过帧期限取证；已测组与混合串判据全部锁入[门槛表 v1.1](05-threshold-table.md)，C33 的 T04 闸门已满足。
+- 已测：冷开 6/6、EV 四格修复后全 5/5（拒绝 0）、24MP 散景三轮原尺寸 PNG、散景 Fit p95 2833 ms、逐进程 RSS、混合串 4/4＋两份成片读回。B11 同口径留阶段 B（T10）。
+- Q-009（T05）已修复并真机 2 轮复核（预算拒绝 6→0，[03](03-q009-localization.md)）；方向 B（EV 移出 develop_key）未实施（[06](06-t06-tradeoff.md)）。
 - 逐项判据→结论→证据路径、为 C33 冻结的协议／计时／身份、受阻根因见 [07-phase-a-handoff.md](07-phase-a-handoff.md)。
-- Q-009（T05）已修复并真机 2 轮复核；末值独立 PNG 逐通道对照与修复后 EV 重采留阶段 B。
-- T07–T12：依赖 C33 默认 Metal 散景；阶段 B 在最终候选上补受阻组并与同目标 CPU 对照。
+- T07–T12：依赖 C33 默认 Metal 散景；阶段 B 在最终候选上补 100% 与 B11 同口径，并与本页 CPU 基线对照。
 
-## 本轮新增的门控接缝（未验证价值，需复核）
+## 门控观测接缝（默认关闭，已在混合串使用）
 
-- `prod_boot_hint.c23ExportDir`（`production.rs`）与 `export_controller.js` 的目录提示分支：默认关闭（env 未设置时走原生面板），为混合串绕过不可达的 NSOpenPanel。混合串因进程视图／env 注入死结未跑通，此接缝**未经端到端验证**；阶段 B 在允许注入的主机上复核后再依赖。
+- `prod_boot_hint.c23ExportDir`（`production.rs`）与 `export_controller.js` 的目录提示分支：env 未设置时走原生面板。mixed-full 在 fix4 上经 `LUMICRAFT_C23_EXPORT_DIR` 跑通 4/4 claim+published 与两份成片读回（`artifacts/c23-verification/short-trace/mixed-full/`），据此端到端验证；仍是只观测门控接缝，默认关闭、不改成像，阶段 B 继续同口径使用。

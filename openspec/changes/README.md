@@ -4,9 +4,9 @@
 
 ## 活动提案
 
-- [C33 · 镜头虚化 Metal 加速](2026-12-13-accelerate-lens-blur-with-metal/proposal.md)（双审修订通过，T01／T02 前置准备完成，正式实现仍受闸门阻断）：先接原尺寸出片，再复用同核接准确预览；沿用 C23 已确认工程配置，须取得 C23-01／T04 的工程口径后才进入正式优化。两边共采默认路径成功证据，C33 单独验取消和 GPU 失败。已冻结叶算子整图 CPU 参照（非对称跨块夹具，定向 3/3，见[实施索引](2026-12-13-accelerate-lens-blur-with-metal/implementation/README.md)）；T03+ 卡在 C23 T04 门槛未锁与 R03 共享放置／R05 语义合同两处裁决，未写 Metal、未实测、不代签 C23／C24。
+- [C33 · 镜头虚化 Metal 加速](2026-12-13-accelerate-lens-blur-with-metal/proposal.md)（双审通过；T01／T02 前置完成，C23 T04 门槛已满足，T03+ 待 R03／R05 裁决与实施授权）：先接原尺寸出片，再复用同核接准确预览；沿用 C23 已确认工程配置，[门槛表 v1.1](2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md) 已交接（C23-01 不签过仅因散景 100% 在 CPU 上不可得，正是 C33 Metal 必验路径）。两边共采默认路径成功证据，C33 单独验取消和 GPU 失败。已冻结叶算子整图 CPU 参照（非对称跨块夹具，定向 3/3，见[实施索引](2026-12-13-accelerate-lens-blur-with-metal/implementation/README.md)）；T03+ 仍卡在 R03 共享放置／R05 语义合同两处裁决，未写 Metal、未实测、不代签 C23／C24。
 
-- [C23 · 真实负载性能基线与剩余瓶颈](2026-12-13-validate-real-workload-performance/proposal.md)（设备口径修订，待确认工程基准）：先确认可用设备和本轮覆盖范围，再采 Release 工程基线并为 C33 锁门槛。默认 Metal 的同包复测及适用 B11 证据照旧；不把首版支持下限作为工程基线前置。
+- [C23 · 真实负载性能基线与剩余瓶颈](2026-12-13-validate-real-workload-performance/proposal.md)（阶段 A 已实测并交接；C23-01 按 D4 不签过，阶段 B 待 C33）：T01–T06 完成——冷开、EV 四格（修复后 5/5）、24MP 散景三轮、散景 Fit p95 2833 ms、逐进程 RSS、混合串 4/4＋两份成片读回均锁入[门槛表 v1.1](2026-12-13-validate-real-workload-performance/implementation/05-threshold-table.md)；Q-009 修复（拒绝 6→0）与三处产品回归修复已回填，门禁全绿。唯一缺证：散景 100% CPU 帧期限隔离，交 C33 Metal 必验。阶段 B（T07–T12）待 C33 默认 Metal 候选，补 100% 与 B11 同口径后整机收口。
 
 ## 已归档与替代记录
 
