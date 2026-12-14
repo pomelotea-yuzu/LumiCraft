@@ -101,6 +101,20 @@ CPU 冻结参照（T02）3/3、core 窄接口 3/3、Metal 适配层单元 2/2 �
 
 证据：`c33_lifecycle_tests` **3/3**、`c33_lens_receipt` **1/1**（出片/预览回执带身份、CPU 如实标注、旁路零事件）、真机身份 `lens-kernel:metal:c33.metal.r1:mlib6841:Apple M5 Pro`（`c33_metal_conformance` 5/5 走预编译库）、`c33_default_backend` 1/1、`c33_gpu_budget` 4/4、`c33_lens_export` 4/4、core C33 11/11、fix03/c11/c21 回归 14/14；clippy `-D warnings` 净；全量门禁 `all gates: ok`。
 
+## 4f. T12 共采第一轮实测：分带核修复与 24MP 出片达标（2026-12-14 第五轮）
+
+T12 首次正式测量暴露并修复 T05 工作窗的整图计费缺陷：24MP 散景出片报 `service.exec.composition.lens_contended`——旧公式按整图双缓冲计 872MB，叠加共享帧租约 387MB 超 1.1GB 预算。按 D3「最小单元」改为**64 行带执行**：适配层每带只物化「带 + 上下 pad 行（rmax+2）」的输入/深度与带内输出，taps 仍按全局坐标丢图外；apply 侧持有请求级整图只读快照（16B/px，与 CPU `original` 等价，修复分带从已写回行采样的语义偏差）。工作窗公式随之为「快照 + 行带窗」，24MP 设备侧窗约 26MB。conformance 重验 5/5（量化逐点一致恢复）、budget 4/4（新公式等价式）、lens_export 4/4、default_backend 1/1；clippy 净。
+
+正式候选（`LumiCraft.app` bin SHA-256 `d274e065…`，metallib 身份 `lens-kernel:metal:c33.metal.r1:mlib7001:Apple M5 Pro`）24MP 原尺寸三轮实测（`artifacts/c33-verification/short-trace/baseline/bokeh-chain-{1,2,3}/`）：
+
+| 轮 | 散景出片墙钟 | 成片 | 判据（C23 锁表 max ≤ 431.9 s） |
+| --- | --- | --- | --- |
+| 1 | **15.0 s** | 19840393 B，maxdiff=188（同轮基线对照） | ✅ |
+| 2 | **15.0 s** | 19840393 B，maxdiff=188（补跑轮） | ✅ |
+| 3 | **15.0 s** | 19840393 B，maxdiff=188（跨轮基线独立补算） | ✅ |
+
+对比 C23 CPU 基线 188.8/431.9/256.0 s，提速约 12.6–28.8×。24MP 三项判据（成片确带散景、原尺寸、格式）全部满足，T12 的 A 原尺寸组闭环。
+
 ## 4. 未做边界（不得越过）
 
 - **R03 组合验收 halt**：`compose_stack_on_o_band` 照片层放置缺口未修，含非中性照片层的组合像素对照保持 untested；夹具 `composition=None`，不以 CPU/Metal 同错代签绝对放置锚。

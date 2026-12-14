@@ -38,12 +38,35 @@ fn metal_or_none() -> Option<MetalLensKernel> {
     }
 }
 
+/// 行带执行的窗口等价式：请求级整图快照（16B/px）+ 带 + 双 pad 行的
+/// `src_in`/`depth` + 带内 `src_out` + 固定参数。
+fn expect_window(w: u32, h: u32) -> u64 {
+    let rows = h.min(64);
+    let pad = lumicraft_core::max_blur_radius(w, h) + 2;
+    let buf = (rows + 2 * pad).min(h.max(1));
+    u64::from(w) * u64::from(h) * 16
+        + u64::from(w) * u64::from(buf) * 16
+        + u64::from(w) * u64::from(buf) * 4
+        + u64::from(w) * u64::from(rows) * 16
+        + 9 * 4
+        + 16 * 2 * 4
+}
+
 #[test]
 fn work_window_formula_is_bounded_and_checked() {
-    // w*h*36 + 固定 160（params 32 + units 128）。
-    assert_eq!(lens_work_window_bytes(8, 4), Some(8 * 4 * 36 + 160));
-    assert_eq!(lens_work_window_bytes(300, 160), Some(300 * 160 * 36 + 160));
-    // checked 溢出：极大尺寸相乘溢出 u64。
+    // T05/D3 行带执行：设备侧窗口与图宽线性、与带高固定；请求级快照为 16B/px。
+    assert_eq!(lens_work_window_bytes(8, 4), Some(expect_window(8, 4)));
+    assert_eq!(
+        lens_work_window_bytes(300, 160),
+        Some(expect_window(300, 160))
+    );
+    // 24MP 级：整图快照（≈387MB）+ 设备侧行带窗（≈26MB）远低于整图双缓冲+深度的旧窗。
+    let big = lens_work_window_bytes(6000, 4032).unwrap();
+    assert!(
+        big < 480 * 1024 * 1024,
+        "24MP 行带工作窗（含快照）应 < 480 MiB，实际 {big}"
+    );
+    // 溢出：整图快照项在极大输入下被 checked 拒绝。
     assert_eq!(lens_work_window_bytes(u32::MAX, u32::MAX), None);
 }
 

@@ -5,6 +5,10 @@
 // 只算散景核心：输入是已在前缀采样好的完整照片格 P（首发 P=O）线性 RGBA 与相对逆深度场，
 // 输出写回同一 src。底板合成、胶片与目标取样仍由共同 CPU 后缀按原顺序处理。
 //
+// C33 T05/D3：按行带执行（每带由宿主循环 dispatch），输入快照带上下 pad 行；
+// 活动工作窗与图宽线性、与带高固定，24MP 不再整图进显存。taps 仍按**全局**坐标
+// 判定越界并丢弃（块边不钳位），语义与整图执行逐点一致。
+//
 // 方向表（unit_disk 的 16 个单位方向）由 CPU 侧算好经 buffer(3) 传入，避免 GPU 的
 // cos/sin 与 Rust f32 出现位差；半径/门控全部用 f32 与手写 smoothstep，不用半精度、
 // 不用硬件线性采样代替逐 tap 深度/alpha 判定。
@@ -13,8 +17,10 @@
 using namespace metal;
 
 struct LensParams {
-    uint width;
-    uint height;
+    uint width;       // 全局宽
+    uint height;      // 全局高
+    uint row0;        // 本带输出首行的全局 y
+    uint origin;      // src_in/depth 缓冲首行的全局 y（含 pad）
     float focus;      // 接收点焦深（归一化相对逆深度）
     float strength;   // u = strength_percent / 100
     float rmax;       // max_blur_radius(width, height)
@@ -36,35 +42,37 @@ inline float lc_blur_radius(float d, float focus, float u, float rmax) {
 }
 
 kernel void lc_lens_blur_kernel(
-    constant float *src_in [[buffer(0)]],   // 只读输入快照，w*h*4（对应 CPU 的 original）
-    constant float *depth [[buffer(1)]],    // 相对逆深度场，<0 无效，w*h
+    constant float *src_in [[buffer(0)]],   // 只读输入快照（本带 + pad 行），w*buf_rows*4
+    constant float *depth [[buffer(1)]],    // 相对逆深度场（同布局），<0 无效
     constant LensParams &p [[buffer(2)]],
     constant float2 *units [[buffer(3)]],   // 16 个单位方向，(float2)*16
-    device float *src_out [[buffer(4)]],    // 输出，w*h*4；不与读同源，避免并发覆盖
+    device float *src_out [[buffer(4)]],    // 本带输出，w*rows_out*4
     uint2 gid [[thread_position_in_grid]])
 {
     uint x = gid.x;
-    uint y = gid.y;
-    if (x >= p.width || y >= p.height) {
+    uint local_y = gid.y;
+    uint gy = p.row0 + local_y;
+    if (x >= p.width || gy >= p.height) {
         return;
     }
-    uint pi = y * p.width + x;
+    uint pi_out = local_y * p.width + x;
+    uint pi = (gy - p.origin) * p.width + x;
     float p_alpha = src_in[pi * 4 + 3];
     if (p_alpha <= 0.0f) {
         // 全透明接收点：RGBA 清零（隐藏 RGB 不参与任何邻域）。
-        src_out[pi * 4 + 0] = 0.0f;
-        src_out[pi * 4 + 1] = 0.0f;
-        src_out[pi * 4 + 2] = 0.0f;
-        src_out[pi * 4 + 3] = 0.0f;
+        src_out[pi_out * 4 + 0] = 0.0f;
+        src_out[pi_out * 4 + 1] = 0.0f;
+        src_out[pi_out * 4 + 2] = 0.0f;
+        src_out[pi_out * 4 + 3] = 0.0f;
         return;
     }
     float d_p = depth[pi];
     if (d_p < 0.0f) {
         // 无有效深度：保持原值（从只读快照逐通道写回，不依赖输出初值）。
-        src_out[pi * 4 + 0] = src_in[pi * 4 + 0];
-        src_out[pi * 4 + 1] = src_in[pi * 4 + 1];
-        src_out[pi * 4 + 2] = src_in[pi * 4 + 2];
-        src_out[pi * 4 + 3] = src_in[pi * 4 + 3];
+        src_out[pi_out * 4 + 0] = src_in[pi * 4 + 0];
+        src_out[pi_out * 4 + 1] = src_in[pi * 4 + 1];
+        src_out[pi_out * 4 + 2] = src_in[pi * 4 + 2];
+        src_out[pi_out * 4 + 3] = src_in[pi * 4 + 3];
         return;
     }
     float r_p = lc_blur_radius(d_p, p.focus, p.strength, p.rmax);
@@ -84,7 +92,7 @@ kernel void lc_lens_blur_kernel(
             oy = r_p * dir.y;
         }
         float px = float(x) + ox;
-        float py = float(y) + oy;
+        float py = float(gy) + oy;
         float gxf = floor(px);
         float gyf = floor(py);
         float fx = px - gxf;
@@ -109,10 +117,11 @@ kernel void lc_lens_blur_kernel(
             if (b <= 0.0f) {
                 continue;
             }
+            // 全局坐标判定图外：块边不钳位，pad 只提供真实邻行。
             if (tx < 0 || ty < 0 || tx >= int(p.width) || ty >= int(p.height)) {
-                continue; // 图外 tap 依原规则丢弃，块边不钳位。
+                continue;
             }
-            uint qi = uint(ty) * p.width + uint(tx);
+            uint qi = (uint(ty) - p.origin) * p.width + uint(tx);
             float a_q = src_in[qi * 4 + 3];
             if (a_q <= 0.0f) {
                 continue;
@@ -156,8 +165,8 @@ kernel void lc_lens_blur_kernel(
         float3 near_c = near_rgb / near_w;
         rgb = rgb * (1.0f - cover) + near_c * cover;
     }
-    src_out[pi * 4 + 0] = rgb.x;
-    src_out[pi * 4 + 1] = rgb.y;
-    src_out[pi * 4 + 2] = rgb.z;
-    src_out[pi * 4 + 3] = p_alpha;
+    src_out[pi_out * 4 + 0] = rgb.x;
+    src_out[pi_out * 4 + 1] = rgb.y;
+    src_out[pi_out * 4 + 2] = rgb.z;
+    src_out[pi_out * 4 + 3] = p_alpha;
 }

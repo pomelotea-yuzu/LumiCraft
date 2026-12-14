@@ -40,7 +40,8 @@ unsafe extern "C" {
     #[cfg(not(lumicraft_has_metallib))]
     #[allow(clippy::too_many_arguments, reason = "与 C 适配层固定参数块一一对应")]
     fn lc_lens_metal_apply(
-        src: *mut f32,
+        dst: *mut f32,
+        src: *const f32,
         depth: *const f32,
         width: c_uint,
         height: c_uint,
@@ -56,7 +57,8 @@ unsafe extern "C" {
     #[cfg(lumicraft_has_metallib)]
     #[allow(clippy::too_many_arguments, reason = "与 C 适配层固定参数块一一对应")]
     fn lc_lens_metal_apply_mlib(
-        src: *mut f32,
+        dst: *mut f32,
+        src: *const f32,
         depth: *const f32,
         width: c_uint,
         height: c_uint,
@@ -117,18 +119,42 @@ pub struct MetalLensKernel {
     budget: Option<Arc<ResourceBudget>>,
 }
 
-/// T05 · 一次散景核心的 GPU 工作窗峰值字节上界（有界 P 格，checked）。
+/// T05/D3 · 一次散景核心的 GPU 工作窗峰值字节上界（行带执行，checked）。
 ///
-/// 覆盖适配层实际分配：`src_in` + `src_out`（各 w*h*4 个 f32 = w*h*16）、`depth`
-/// （w*h 个 f32 = w*h*4）、`params`（8×u32）与 `units`（16×float2）；读写双缓冲与
-/// 快照都在内，不留无人计费的整图。溢出返回 `None`，由调用方判为形状/预算错误。
+/// 适配层按 [`LENS_BAND_ROWS`] 行带执行：请求级必需常驻一份整图只读快照
+/// （16B/px，与 CPU 核 `original` 等价，保证各带从原始值采样）；每带只物化
+/// 「带 + 上下 pad 行」的 `src_in`、带内 `depth` 与带内 `src_out`（RGBA 16B/px、
+/// 深度 4B/px），pads 覆盖双线性 taps 的 `rmax + 2` 行。设备侧活动窗与图宽线性、
+/// 与带高固定，24MP 不再整图双缓冲进显存；固定 params(9×4B) 与 units(16×float2) 计入。
+/// 溢出返回 `None`，由调用方判为形状/预算错误。
+pub const LENS_BAND_ROWS: u32 = 64;
+
 #[must_use]
 pub fn lens_work_window_bytes(width: u32, height: u32) -> Option<u64> {
     let pixels = u64::from(width).checked_mul(u64::from(height))?;
-    let rgba = pixels.checked_mul(16)?; // w*h*4 channels * 4 bytes (f32)
-    let depth = pixels.checked_mul(4)?;
-    let fixed = 8u64 * 4 + 16u64 * 2 * 4; // params + units
-    rgba.checked_mul(2)?.checked_add(depth)?.checked_add(fixed)
+    // 请求级只读快照（整图原始值，带间不变）。
+    let snapshot = pixels.checked_mul(16)?;
+    let rows_out = height.min(LENS_BAND_ROWS);
+    let pad = max_blur_radius(width, height).checked_add(2)?;
+    // 首/尾带的 pad 被图边夹短，取「带 + 双 pad」与图高的较小者作为上界。
+    let buf_rows = rows_out
+        .checked_add(pad.checked_mul(2)?)?
+        .min(height.max(1));
+    let rgba = u64::from(width)
+        .checked_mul(u64::from(buf_rows))?
+        .checked_mul(16)?;
+    let depth = u64::from(width)
+        .checked_mul(u64::from(buf_rows))?
+        .checked_mul(4)?;
+    let out = u64::from(width)
+        .checked_mul(u64::from(rows_out))?
+        .checked_mul(16)?;
+    let fixed = 9u64 * 4 + 16u64 * 2 * 4; // params + units
+    snapshot
+        .checked_add(rgba)?
+        .checked_add(depth)?
+        .checked_add(out)?
+        .checked_add(fixed)
 }
 
 impl MetalLensKernel {
@@ -255,6 +281,9 @@ impl LensBlurKernel for MetalLensKernel {
         } else {
             None
         };
+        // T05/D3：请求级只读快照（整图原始值）。分带从快照采样、写回 src，
+        // 保证各带看到的邻域与 CPU 核的 original 逐点一致。
+        let snapshot = src.to_vec();
         let rmax = max_blur_radius(width, height);
         let rnear = u * rmax as f32 * smoothstep(0.025, 0.70, (1.0f32 - focus).abs());
         let do_near: c_uint = u32::from(rnear >= 0.5);
@@ -263,7 +292,7 @@ impl LensBlurKernel for MetalLensKernel {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (depth, rmax, rnear, do_near, units, &mut status);
+            let _ = (snapshot, depth, rmax, rnear, do_near, units, &mut status);
             Err(LensExecError::Unavailable)
         }
         #[cfg(target_os = "macos")]
@@ -277,6 +306,7 @@ impl LensBlurKernel for MetalLensKernel {
             let rc = unsafe {
                 lc_lens_metal_apply_mlib(
                     src.as_mut_ptr(),
+                    snapshot.as_ptr(),
                     depth.as_ptr(),
                     width,
                     height,
@@ -303,6 +333,7 @@ impl LensBlurKernel for MetalLensKernel {
                 unsafe {
                     lc_lens_metal_apply(
                         src.as_mut_ptr(),
+                        snapshot.as_ptr(),
                         depth.as_ptr(),
                         width,
                         height,
