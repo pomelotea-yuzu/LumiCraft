@@ -91,6 +91,15 @@ import {
   stackFromWire,
   stackToWire,
 } from "./layers_controller.js";
+import { acceptsEdgeStroke, strokeFrameFromPaint } from "./layer_transform.js";
+
+// FIX08/R03：修边落笔守卫。只有已绘制、未叠层变换、同激活同修订的 c18-tool 帧可接源落点。
+function edgeStrokeAllowed() {
+  const frame = strokeFrameFromPaint(state.paintedEdit);
+  if (!frame) return false;
+  const identity = { activation: state.activationId, revision: state.revision };
+  return acceptsEdgeStroke(frame, identity);
+}
 import { createLeaveController } from "./leave_controller.js";
 import {
   projectListModel,
@@ -929,6 +938,20 @@ function renderLayers() {
     bg.disabled = Boolean(layer.background);
     bg.addEventListener("click", () => layerController.setBackground(layer.id));
     row.append(label, vis, opacity, bg);
+    if (kind !== "solid") {
+      // 层水平位置（千分比）：真实编辑能力，也是 R03「变换照片层后返回修边」的 GUI 入口。
+      const posX = document.createElement("input");
+      posX.type = "number";
+      posX.min = "0";
+      posX.max = "1000";
+      posX.step = "50";
+      posX.value = String(layer.transform?.center_x_permille ?? 500);
+      posX.title = "水平位置";
+      posX.setAttribute("aria-label", `层${layer.id}水平位置`);
+      posX.addEventListener("change", () =>
+        layerController.setTransform(layer.id, { center_x_permille: Number(posX.value) }));
+      row.append(posX);
+    }
     if (kind === "image") {
       const relink = document.createElement("button");
       relink.type = "button";
@@ -1902,6 +1925,17 @@ async function ensurePublishedView() {
   return publishViewport();
 }
 
+// FIX08/R03：确认栈的照片层是否叠了非中性变换。是则合成帧的坐标不是源坐标，
+// 修边落笔必须用未叠层变换的 edge-tool 帧（否则旧合成帧不接笔）。
+function photoLayerTransformed() {
+  const stack = state.doc?.composition;
+  if (!stack?.enabled) return false;
+  const photo = (stack.layers ?? []).find((layer) => contentKind(layer) === "photo");
+  const t = photo?.transform;
+  if (!t) return false;
+  return t.center_x_permille !== 500 || t.center_y_permille !== 500 || t.scale_percent !== 100;
+}
+
 function targetPlan(vp, report) {
   // 三种观察配方各自的几何由服务算好：构图工具看 G，其余看成片 O。
   const composition = state.tool === "crop" && !state.compare
@@ -1938,6 +1972,13 @@ function targetPlan(vp, report) {
       grid: { width: region.width, height: region.height },
       origin: { x: region.x, y: region.y },
     };
+  }
+  // FIX08/R03：从变换过的合成层返回修边时，取未叠层变换的工具帧，落笔才落在正确 S 坐标。
+  const edgeTool = state.tool === "gradient"
+    && (state.localTool === "brush" || isAutoKind(state.localTool))
+    && photoLayerTransformed();
+  if (edgeTool) {
+    return { mode: "fit", observe: "edge-tool", composition, grid: output, origin: { x: 0, y: 0 } };
   }
   return { mode: "fit", observe: "after", composition, grid: output, origin: { x: 0, y: 0 } };
 }
@@ -2068,6 +2109,9 @@ async function requestPreview() {
         generation: meta.editGeneration ?? report.editGeneration, mode: plan.mode,
         observe: plan.observe, mapping: state.mapping, composition: state.composition,
         grid: plan.grid, origin: plan.origin, width: canvas.width, height: canvas.height,
+        // FIX08/R03：帧自证身份，修边落笔据此守卫（kind/层变换以帧为准，不用-plan 推断）。
+        frameKind: meta.kind, frameActivation: meta.activation, frameRevision: meta.revision,
+        hasLayerTransform: meta.hasLayerTransform, drawn: true,
       };
       drawOverlay();
       const tDrawn = performance.now();
@@ -2463,6 +2507,12 @@ function radialDown(event, point, region) {
 function brushDown(event, point, region) {
   if (!insideSource(point, state.size)) {
     status("开始局部手势要先落在图像内");
+    return null;
+  }
+  // FIX08/R03：照片层变换后返回修边，旧/未就绪的合成帧不接源落点；
+  // 只有同激活同修订、未叠层变换的 c18-tool 帧才允许落笔到正确 S 坐标。
+  if (photoLayerTransformed() && !edgeStrokeAllowed()) {
+    status("当前是叠加了层变换的合成帧，不能在此修边；请在未变换的工具帧上落笔。");
     return null;
   }
   const drag = {
@@ -4756,10 +4806,15 @@ if (layersEl.templatePhotoCard) {
 }
 if (layersEl.templateApply) {
   layersEl.templateApply.addEventListener("click", () => {
-    void layerController.confirmTemplate().then(() => {
+    void layerController.confirmTemplate().then((out) => {
       layersEl.templateApply.disabled = true;
       layersEl.templateCancel.disabled = true;
+      // 首次编辑（空档）也要立即刷新层表：用命令回执的确认文档，不等下一次 full refresh。
+      if (out?.document) state.doc = out.document;
+      if (out?.revision) state.revision = out.revision;
+      void refreshVariantIdentity();
       renderLayers();
+      void requestPreview();
     });
   });
 }

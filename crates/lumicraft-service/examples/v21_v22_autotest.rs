@@ -108,6 +108,10 @@ fn frame_roundtrip(service: &EditorService, task: &PreviewTask) -> (u32, u32, u6
         accepted: true,
         render_us: 0,
         composition: lumicraft_service::CompositionWire::neutral((2, 2), 0),
+        kind: lumicraft_service::FRAME_KIND_COMPOSITE.to_string(),
+        activation: 0,
+        revision: 0,
+        has_layer_transform: false,
     };
     let bytes = frame::encode(&meta, &frame_data.pixels.rgba).expect("编码帧");
     let decoded = frame::decode(&bytes).expect("解码帧");

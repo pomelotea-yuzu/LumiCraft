@@ -72,3 +72,18 @@ export function acceptsEdgeStroke(frame, identity) {
 export function isCompositeFrame(frame) {
   return Boolean(frame && frame.kind === "composite" && frame.drawn);
 }
+
+/**
+ * FIX08/R03：把已绘制帧的身份投影成 `acceptsEdgeStroke` 的 frame 参数。
+ * 四项身份都取自帧本身（服务端随帧下发），不从 UI 状态补算，避免"看起来同修订"的误判。
+ */
+export function strokeFrameFromPaint(paint) {
+  if (!paint) return null;
+  return {
+    kind: paint.frameKind,
+    activation: paint.frameActivation,
+    revision: paint.frameRevision,
+    drawn: Boolean(paint.drawn),
+    hasLayerTransform: Boolean(paint.hasLayerTransform),
+  };
+}

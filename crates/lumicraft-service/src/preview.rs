@@ -32,12 +32,15 @@ pub struct ViewportSignature {
 ///   是同构图比较，切过去不会让画面跳位；
 /// - [`Observation::CropTool`]：显示当前全局与局部效果但**不应用裁剪**，裁剪边界
 ///   只作为覆盖层，用户才能在原图范围内把框拖回去。
+/// - [`Observation::EdgeTool`]：FIX08/R03 修边工具帧——保留全局/局部/调色与裁剪几何，
+///   但**不叠合成层变换**，画面回到未变换的 O 网格；修边笔迹据此落在正确 S 坐标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Observation {
     #[default]
     After,
     Before,
     CropTool,
+    EdgeTool,
 }
 
 impl Observation {
@@ -47,6 +50,7 @@ impl Observation {
             Self::After => "after",
             Self::Before => "before",
             Self::CropTool => "crop-view",
+            Self::EdgeTool => "edge-tool",
         }
     }
 }

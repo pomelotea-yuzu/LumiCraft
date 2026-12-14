@@ -21,19 +21,22 @@
 | FIX08-03 意图隔离与同修订成片 | 服务级 + 导出见证 pass | `fix08_composition_relink.rs` stale intent/条件写；GUI 导出 PNG 原尺寸独立解码 + 背景/主体见证（非截图/参考帧） |
 | R01 背景隔离与重排撤销 | pass（域内 2/2） | `fix08_background_isolation.rs`：背景见证不随调色变、重排可见且撤销逐通道还原 |
 | R03 A/B 并排 | pass（服务级 2/2） | `fix08_compare_ab.rs`：红/绿背景两侧并可辨、进出不改存档头、不切方案 |
+| R03 修边工具帧接笔 | pass（域内 3/3 + 真 GUI 10/10） | `fix08_edge_tool.rs`、frame.rs v3 往返/v2 拒绝、`layer_transform.test.js` 5/5；`gui/edge-run/result.json`：变换照片层→画笔→落笔→无合成帧拒绝→出片 |
 
 ## 定向测试
 
 - `crates/lumicraft-service/tests/fix08_composition_relink.rs`：9/9。
 - `crates/lumicraft-service/tests/fix08_compare_ab.rs`：2/2（R03 A/B 并排）。
 - `crates/lumicraft-core/tests/fix08_background_isolation.rs`：2/2（R01 背景隔离/重排撤销）。
+- `crates/lumicraft-service/tests/fix08_edge_tool.rs`：3/3（R03 EdgeTool 观察、帧身份缺省、几何贯通）。
 - `apps/desktop/src/layers_controller.test.js`：13/13（wire 往返、意图随重绑、导入请求）。
 - 既有 `c19_compositing`（core 8/8、service 3/3）、`c29_composition_asset`（3/3）保持通过。
 
 ## 真 GUI 主链
 
-- 冒烟：`artifacts/fix08-verification/gui/fix08_gui_smoke.py` → `gui/run/result.json` 17/17（图层入口/模板/诊断/冷开/两步导出/独立读回，含 `export_witness`）。
-- 失联负例：`artifacts/fix08-verification/gui/fix08_relink_gui.py` → `gui/relink-run/result.json` 18/18（受管导入/健康出片/失联失败/错件拒绝/正确重连冷开恢复/最终出片）。
+- 冒烟：`artifacts/fix08-verification/gui/fix08_gui_smoke.py` → `gui/run/result.json` 17/17。
+- 失联负例：`artifacts/fix08-verification/gui/fix08_relink_gui.py` → `gui/relink-run/result.json` 18/18。
+- R03 工具帧往返：`artifacts/fix08-verification/gui/fix08_edge_tool_gui.py` → `gui/edge-run/result.json` 10/10（变换照片层/切画笔/画布落笔/无合成帧拒绝/出片）。
 - 构建身份：`artifacts/fix08-verification/build-identity.json`；二进制另存 `artifacts/fix08-verification/bin/`。
 - 驱动：隔离 `HOME`，`LUMICRAFT_AUTOWORKSPACE` 打开真实人像，AX 驱动右栏／模板／诊断／两步导出；`LUMICRAFT_C23_EXPORT_DIR` 预置导出目录、`LUMICRAFT_FIX08_ASSET{,_INTENT}` 预置素材路径（与 C29/C23 同类，只注入路径、仍走正式命令）。
 
@@ -43,7 +46,7 @@
 
 ## 边界（如实保留，不冒充通过）
 
-- **R03 修边工具帧接笔（需授权扩范围，未做）**：判据要求"照片层变换后返回修边，旧合成帧不接笔，未叠层变换的同修订工具帧才落笔到正确 S 坐标"。`acceptsEdgeStroke` 纯函数+单测在，但生产无"修边工具帧"观察配方：`Observation` 仅 After/Before/CropTool，`FrameMeta` v2 无 `kind`/`activation`/`revision`/`hasLayerTransform`。落地需新增 Observation 变体 + bump `FRAME_VERSION` + 前端帧校验与落笔守卫，属改共享引擎，命中提案 D1 停点，本轮不擅自扩。A/B 并排已由 `fix08_compare_ab.rs` 2/2 完成。
+- **R03 修边工具帧接笔（用户授权扩范围，已完成）**：新增 `Observation::EdgeTool` + `FrameMeta` v3（带 kind/activation/revision/hasLayerTransform）+ 前端两道帧版本门 + `strokeFrameFromPaint`→`acceptsEdgeStroke` 守卫；v2 帧在服务端与前端均被拒。域内 3/3 + 真 GUI 10/10。A/B 并排 2/2。
 - **R01 发丝软边/空隙四类见证真 GUI 逐帧（blocked）**：需主体确认+羽化修边 AX 手势；C19 原判据即记 blocked 并声明"不把受控夹具或截图写成主链通过"。本轮补域内见证（背景隔离/重排撤销 2/2），软边逐帧不冒充。
 - **原片全尺寸逐像素零差**：GUI 出片见证为背景/主体可辨+原尺寸，未逐像素比对"准确帧 vs 独立 PNG 同修订 O 裁片 maxdiff=0"；该硬判据由 C19/C31 既有像素测试覆盖。
 - 显隐／透明度／设背景按钮已接线可点，未逐一做 GUI 可见效果裁片取证；素材导入原生面板自动化下用预置路径，未做原生选择面板真机腿。

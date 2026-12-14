@@ -8,6 +8,7 @@ import {
   createLayerGesture,
   acceptsEdgeStroke,
   isCompositeFrame,
+  strokeFrameFromPaint,
 } from "./layer_transform.js";
 
 test("O point to center permille and back", () => {
@@ -52,4 +53,22 @@ test("edge stroke only accepted on drawn same-revision C18 tool frame", () => {
   assert.equal(acceptsEdgeStroke(composite, id), false, "合成帧不接源落点");
   assert.equal(isCompositeFrame(composite), true);
   assert.equal(isCompositeFrame(tool), false);
+});
+
+test("FIX08/R03 paintedEdit frame identity is enforced at stroke time", () => {
+  const identity = { activation: 7, revision: 12 };
+  const toolPaint = {
+    frameKind: "c18-tool", frameActivation: 7, frameRevision: 12,
+    drawn: true, hasLayerTransform: false,
+  };
+  assert.equal(acceptsEdgeStroke(strokeFrameFromPaint(toolPaint), identity), true,
+    "同修订未叠变换的工具帧可接笔");
+  const compositePaint = { ...toolPaint, frameKind: "composite", hasLayerTransform: true };
+  assert.equal(acceptsEdgeStroke(strokeFrameFromPaint(compositePaint), identity), false,
+    "合成帧即使同修订也不接源落点");
+  assert.equal(acceptsEdgeStroke(strokeFrameFromPaint({ ...toolPaint, frameRevision: 11 }), identity), false,
+    "旧修订工具帧不接");
+  assert.equal(acceptsEdgeStroke(strokeFrameFromPaint({ ...toolPaint, drawn: false }), identity), false,
+    "未绘制帧不接");
+  assert.equal(strokeFrameFromPaint(null), null);
 });

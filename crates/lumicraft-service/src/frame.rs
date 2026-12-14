@@ -14,7 +14,13 @@ use crate::preview::ViewportSignature;
 ///
 /// v2（C06 T07）：元数据带 `composition`（G／O 尺寸、构图身份与映射参数），
 /// 帧因此可以自证"属于哪份几何"；v1 前端读不到这个字段，必须拒绝。
-pub const FRAME_VERSION: u8 = 2;
+/// v3（FIX08 R03）：元数据带 `kind`/`activation`/`revision`/`has_layer_transform`，
+/// 修边落笔据此只在"未叠层变换的同修订工具帧"上接笔；v2 前端读不到，必须拒绝。
+pub const FRAME_VERSION: u8 = 3;
+
+/// 帧的观察种类：合成帧不接修边源落点，只有工具帧可接。
+pub const FRAME_KIND_COMPOSITE: &str = "composite";
+pub const FRAME_KIND_C18_TOOL: &str = "c18-tool";
 /// 元数据上限，防止一个坏长度把对端拖进大分配。
 pub const MAX_META_BYTES: usize = 64 * 1024;
 const HEADER_LEN: usize = 4;
@@ -41,6 +47,22 @@ pub struct FrameMeta {
     pub render_us: u64,
     /// 本帧所依据的构图：前端据它建立/核验映射，不再自己从角度重算（C06 T07）。
     pub composition: crate::composition::CompositionWire,
+    /// FIX08/R03：帧种类（`composite` 或 `c18-tool`）。修边笔迹只接工具帧。
+    #[serde(default = "default_frame_kind")]
+    pub kind: String,
+    /// FIX08/R03：出帧时的激活代次，修边落笔核对同代次。
+    #[serde(default)]
+    pub activation: u64,
+    /// FIX08/R03：出帧所据的确认修订，修边落笔核对同修订。
+    #[serde(default)]
+    pub revision: u64,
+    /// FIX08/R03：本帧是否叠了合成层变换。为真时修边不接源落点。
+    #[serde(default)]
+    pub has_layer_transform: bool,
+}
+
+fn default_frame_kind() -> String {
+    FRAME_KIND_COMPOSITE.to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +316,10 @@ mod tests {
             accepted: true,
             render_us: 1234,
             composition: crate::composition::CompositionWire::neutral((2, 2), 3),
+            kind: FRAME_KIND_COMPOSITE.to_string(),
+            activation: 1,
+            revision: 3,
+            has_layer_transform: false,
         }
     }
 
@@ -307,6 +333,39 @@ mod tests {
         let decoded = decode(&frame).unwrap();
         assert_eq!(decoded.meta, meta());
         assert_eq!(decoded.rgba, vec![7; 16]);
+    }
+
+    #[test]
+    fn r03_tool_frame_identity_roundtrips() {
+        // FIX08/R03：工具帧的四项身份随帧往返，供修边落笔逐项核对。
+        let mut tool = meta();
+        tool.kind = FRAME_KIND_C18_TOOL.to_string();
+        tool.activation = 7;
+        tool.revision = 12;
+        tool.has_layer_transform = false;
+        let decoded = decode(&encode(&tool, &[3; 16]).unwrap()).unwrap();
+        assert_eq!(decoded.meta.kind, FRAME_KIND_C18_TOOL);
+        assert_eq!(decoded.meta.activation, 7);
+        assert_eq!(decoded.meta.revision, 12);
+        assert!(!decoded.meta.has_layer_transform);
+
+        let mut composite = meta();
+        composite.has_layer_transform = true;
+        let decoded = decode(&encode(&composite, &[3; 16]).unwrap()).unwrap();
+        assert_eq!(decoded.meta.kind, FRAME_KIND_COMPOSITE);
+        assert!(decoded.meta.has_layer_transform);
+    }
+
+    #[test]
+    fn r03_legacy_v2_frame_is_rejected() {
+        // bump 到 v3 后旧 v2 帧必须被拒，前端也不得"尽力显示"。
+        let mut old = meta();
+        old.version = 2;
+        let encoded = encode(&old, &[0; 16]).unwrap();
+        assert_eq!(
+            decode(&encoded).unwrap_err(),
+            ServiceError::Fault("frame_version")
+        );
     }
 
     #[test]

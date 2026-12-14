@@ -298,6 +298,8 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
     };
     let observation = match req.mode.as_str() {
         "cropview" => Observation::CropTool,
+        // FIX08/R03：修边工具帧——保留编辑但不叠合成层变换，供源坐标落笔。
+        _ if req.observe == "edge-tool" => Observation::EdgeTool,
         _ if req.observe == "before" => Observation::Before,
         _ => Observation::After,
     };
@@ -388,6 +390,23 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         )
     })
     .map_err(|e| state.fail(ServiceError::Document(e)))?;
+    // FIX08/R03：帧自证"是不是修边可接笔的工具帧"。只有 edge-tool 观察帧是工具帧；
+    // 合成帧即便同修订也带 has_layer_transform（照片层非默认变换时），修边一律不接源落点。
+    let is_tool = observation == Observation::EdgeTool;
+    let has_layer_transform = task
+        .snapshot
+        .composition
+        .as_ref()
+        .filter(|stack| stack.enabled)
+        .is_some_and(|stack| {
+            let neutral = lumicraft_core::LayerTransform::default();
+            stack.layers.iter().any(|layer| {
+                matches!(layer.content, lumicraft_core::LayerContent::Photo { .. })
+                    && (layer.transform.center_x_permille != neutral.center_x_permille
+                        || layer.transform.center_y_permille != neutral.center_y_permille
+                        || layer.transform.scale_percent != neutral.scale_percent)
+            })
+        });
     let meta = FrameMeta {
         version: lumicraft_service::FRAME_VERSION,
         source_id,
@@ -402,6 +421,14 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         accepted,
         render_us: started.elapsed().as_micros() as u64,
         composition,
+        kind: if is_tool {
+            lumicraft_service::FRAME_KIND_C18_TOOL.to_string()
+        } else {
+            lumicraft_service::FRAME_KIND_COMPOSITE.to_string()
+        },
+        activation: state.service.activation_id(),
+        revision: task.snapshot.revision,
+        has_layer_transform: has_layer_transform && !is_tool,
     };
     let encode_started = Instant::now();
     let packet = state

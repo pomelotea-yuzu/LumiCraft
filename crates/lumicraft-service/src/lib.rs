@@ -147,7 +147,8 @@ pub use error::ServiceError as Error;
 pub use export::{CancelOutcome, ExportSpec, ExportStart, OutputFormat};
 pub use export::{CancelOutcome as ExportCancel, ExportStart as StartResult};
 pub use frame::{
-    COMPARE_FRAME_VERSION, CompareFrameMeta, FRAME_VERSION, FrameMeta, FramePacket, decode_compare,
+    COMPARE_FRAME_VERSION, CompareFrameMeta, FRAME_KIND_C18_TOOL, FRAME_KIND_COMPOSITE,
+    FRAME_VERSION, FrameMeta, FramePacket, decode_compare,
 };
 pub use gesture::{
     CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,
@@ -3453,6 +3454,12 @@ fn observed_document(candidate: &EditDocument, observation: Observation) -> Edit
         },
         Observation::CropTool => EditDocument {
             crop: None,
+            ..candidate.clone()
+        },
+        Observation::EdgeTool => EditDocument {
+            // FIX08/R03：修边工具帧保留全局/局部/调色与裁剪几何，但不叠合成层变换；
+            // 画面回到未变换的 O 网格，笔迹据此落在正确 S 坐标。只读投影，不写回账本。
+            composition: None,
             ..candidate.clone()
         },
     }

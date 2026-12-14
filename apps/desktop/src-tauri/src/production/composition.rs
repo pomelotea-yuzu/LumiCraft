@@ -88,7 +88,13 @@ pub fn prod_composition_apply_template(
         .map_err(|e| state.fail(e))?;
     // FIX08/D1：一次确认动作即推进确认头并入队保存，冷开能从档库读回。
     state.service.commit().map_err(|e| state.fail(e))?;
-    serde_json::to_value(wire).map_err(|e| e.to_string())
+    let document = document_json(&state.service.document().unwrap_or_default());
+    let mut out = serde_json::to_value(wire).map_err(|e| e.to_string())?;
+    // 首次编辑（空档）无 document 回显会让右栏层表不刷新；同 set_stack 一并返回确认文档。
+    if let serde_json::Value::Object(map) = &mut out {
+        map.insert("document".to_string(), document);
+    }
+    Ok(out)
 }
 
 #[tauri::command]

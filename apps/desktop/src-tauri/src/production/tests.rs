@@ -131,6 +131,10 @@ fn protocol_stage_names_are_fixed() {
         accepted: true,
         render_us: 1,
         composition: lumicraft_service::CompositionWire::neutral((2, 2), 1),
+        kind: lumicraft_service::FRAME_KIND_COMPOSITE.to_string(),
+        activation: 0,
+        revision: 1,
+        has_layer_transform: false,
     };
     let bytes = lumicraft_service::frame::encode(&meta, &[0; 16]).unwrap();
     let decoded = lumicraft_service::frame::decode(&bytes).unwrap();

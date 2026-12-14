@@ -26,7 +26,7 @@ export function decodeFrame(buf, canvas) {
     throw new Error("frame_meta_size");
   }
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
-  if (meta.version !== 2) throw new Error("frame_version");
+  if (meta.version !== 3) throw new Error("frame_version");
   if (meta.colorSpace !== "srgb") throw new Error("frame_color_space");
   if (!meta.width || !meta.height) throw new Error("frame_dimension");
   const need = meta.width * meta.height * 4;
