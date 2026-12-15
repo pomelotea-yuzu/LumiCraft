@@ -16,8 +16,11 @@
   - 安全边界：快路径仅当计划 steps 全为 NormalizeInput/WorkingLinearGain（带曲线/局部/白平衡/形变/合成/裁剪的图一律走原完整路径）；fit 键含 base 身份+输出尺寸（换源/改尺寸不串图）；三处预算申请失败均降级；仅 ≥100 万像素大图启用（小图不扰诊断预算）。
   - 画质：逐字节等价 diff=0（纯曝光 + 带白平衡/色调/对比度；快路径命中与非命中；4,367,360 字节），证据 `artifacts/v3-01-verification/preview-equivalence.jsonl`。service lib 268 测试全绿。诊断 stage（working/execute/to_srgb8 细分）用 service 既有 trace，默认关闭零开销，证据 `preview-stages.jsonl`。
 - [x] 2.2 **处理 RAW 连续显影。** 分测首次显影与连续调节，复用不受曝光影响的输入和上下文。以同一张 RAW 的完整显影对照不同曝光和非默认白平衡，确认没有额外增益或方向偏差。
-  - 实测依据：RAW 曝光参与 CIRAWFilter 显影，不能套用 JPEG 底图复用；`base_develop_key` 对 RAW 退化为 `develop_key`（已单测），`derive_ordinary_working` 严格只对普通图调用。分测（基准探针）：RAW 连续改 EV 中位 316ms、0/9 命中、同 EV 重绘 135ms；JPEG 底图复用后 RAW 性能未受影响。端到端正确性探针 `--raw-check`（正式服务 + DSC_0055.NEF）：EV 亮度单调 −1EV=25.95 < 0EV=41.18 < +1EV=62.59，非默认色温改变像素且尺寸不变，同 EV 重绘逐字节一致；证据 `artifacts/v3-01-verification/preview-raw-correctness.jsonl`。叠加 core 单测（RAW 不叠工作图增益）证明无双调、白平衡保留、方向正确。
-  - 限制：CIContext/CIRAWFilter 跨 EV 复用会引入跨线程可变共享状态（`apple.rs` 刻意无状态为线程安全），按 design"若仍拖慢才试"原则本轮不做该有风险优化，RAW 连续调节仍约 316ms；如需提速按 design §视口出图 分支实测。
+  - 实测依据（两阶段）：①分测（`crates/lumicraft-io/examples/v3_01_raw_stages.rs`，真实 DSC_0055.NEF）：`probe`（只建 CIRAWFilter）中位 46ms、全尺寸 `develop` 194ms——**render 才是大头 148ms**，不是建滤镜。据此排除"复用 CIContext"（只解决零头），按 design §RAW 走视口出图。②`AppleRawDeveloper::develop_scaled`（trait 默认实现全尺寸、Apple 用 `setScaleFactor` 覆盖）：缩放只改取样尺度，曝光/白平衡配方不变；缩放后尺寸**独立核对**（发现 CIRAWFilter 用 f32 取整，`scale_dimension` 同步 f32 口径才不误判）；产物是预览专用小图，**不写入 develop_key 完整工作图缓存**。service `try_raw_fit_fast` 对 RAW+Fit+大图接入，分配前申请 Work 租约、失败/异常降级全尺寸路径。
+  - 收益：RAW 连续改 EV 中位 **307→125.4ms（−59%）**；JPEG 不受影响（11.7ms）。画质对照（io 探针 `raw-stages.jsonl`）：全尺寸 vs scaled 平均亮度 0.07/0.07、高光峰值 1.00/1.00，取景/高光/白平衡一致；`--raw-check` EV 单调 −1<0<+1、非默认色温生效、同 EV 逐字节一致；core 单测保证不叠工作图增益（无双调）。
+  - 顺带修复：`to_srgb8` 逐行跳过 stride padding（scaled 宽度 853 非 64 倍数会暴露 padding，旧实现只因全尺寸恰好对齐才没触发）；全尺寸路径逐位不变（JPEG 等价性 diff=0 复测通过）。
+  - 真机 GUI：`artifacts/v3-01-verification/gui/v3_01_raw_preview.py`，bin `37555e45…`，真实 NEF 连续调节+反向、切 100% 保末值、撤销/重做、冷开恢复、导出 **13/13 全过**；导出 PNG 独立解码为原尺寸 5568×3712，证明适窗小图未污染完整工作图缓存（design 硬约束）。
+  - 限制：CIRAWFilter 非 Send（`objc2` 对象），进程级 filter 缓存被类型系统正确阻止，不用 unsafe 绕过——每次改 EV 仍重建滤镜（46ms 固定成本），故 RAW 125ms 未达 50ms 目标；该限制记入 3.3。
 - [x] 2.3 **接通画布显示与失败恢复。** 保持适窗和 100% 的取景，松手后只补当前视图的细节。用乱序回包和临时资源不足验证旧画面与旧错误被忽略，当前失败可见，重试不改变编辑和保存状态。
   - 实测依据：异步化后画面接纳判据不变——`frameRejection`（source/view/edit/composition/seq 守卫）在 `requestPreview` 绘制前逐帧核对，旧帧/乱序帧被拒且不覆盖当前画面（`frame_gate.test.js` + service `expired_view` 测试）；`requestPreviewFinal` 在确认后先等在途收尾再发当前视图终帧，松手只补当前视图。失败恢复：新增 `tests.rs::v3_01_preview_resource_failure_keeps_edit_then_retries`——临时占满帧预算使预览失败，已确认 revision/render_generation 不变、失败票归还状态机，释放后重试成功且不新增修订；`tight_budget_fails_before_allocation_then_recovers` 覆盖预算失败归还。当前失败由 `fail()` 显示，重试不改编辑。GUI 视觉复核待 3.3。
 
@@ -26,15 +29,15 @@
 3.1 和 3.2 都先复测。无需替换时，在对应任务旁简记实测依据即可。仍明显卡顿时，按[方案对照](design.md#仍然卡顿时怎么选方案)继续定位和试换，直到正常入口可以连贯调整。
 
 - [x] 3.1 **复测成像。** 对比 JPEG 与 RAW 优化前后的耗时、画质和内存占用。计算仍慢时实际试做视口计算、局部更新或 GPU 加速，计入传输代价后接入有效方案。
-  - 实测依据：JPEG 连续改 EV 中位 **418.8→163.9→11.7ms（累计 −97%）**，逐字节画质 diff=0（纯曝光 + 带下游调整 + 快路径命中/非命中）；内存仍受 C08/C23 既有 Work 额度约束、各级失败即降级，未抬高峰值。RAW 307ms 未变（曝光走显影，JPEG 底图/适窗缓存不适用），正确性单调+白平衡探针通过。
+  - 实测依据：JPEG 连续改 EV 中位 **418.8→163.9→11.7ms（累计 −97%）**，逐字节画质 diff=0（纯曝光 + 带下游调整 + 快路径命中/非命中）；内存仍受 C08/C23 既有 Work 额度约束、各级失败即降级，未抬高峰值。RAW 走独立路径（曝光参与显影，不能套 JPEG 底图/适窗缓存）：分测定位 render 是大头后按 design §RAW 做视口出图 `develop_scaled`，连续改 EV 307→125.4ms（−59%），全尺寸 vs scaled 高光/亮度/取景统计一致，导出仍原尺寸，正确性单调+白平衡探针通过。
   - 选方案过程：第一阶段底图复用（−61%）后仍未达 50ms，按 design"仍卡顿就在本项内继续"做 `--stages` 分解，定位 execute 面积采样 119ms 是固定大头，据此做适窗底图缓存（再 −93%）——**未跳过方案对照、未把局部提速当结项**。成像已不是瓶颈（11.7ms），无需再试视口/GPU，也未替换画布/窗口。证据见 1.1/2.1/2.2 的 jsonl 与 preview-stages.jsonl。
 - [x] 3.2 **复测窗口与画布。** 传输或绘制仍慢时用相同画面比较网页与原生 Metal 画布。控件或混合界面仍卡时，接同一 Rust 核心实测 SwiftUI 或 AppKit 窗口。将选定路径接回真实拖动操作。
   - 实测依据：无需替换。成像优化 + 后台化后，真机 GUI（3.3）连续调节、反向、切 100%、撤销全过，控件与画面跟手，传输/绘制未成为可见瓶颈；按 design"现有路径已连贯就保留，不为比较而重写窗口"，不做画布/窗口替换试验。选定路径（底图复用 + 后台预览 + 末值守卫）已接回正常桌面入口并用真机拖动验证。
 - [x] 3.3 **开发方实机复核。** 从交付版本正常入口用两类原片验证[连续调节](specs/interactive-exposure-preview/spec.md)、撤销、切图、保存重开和导出回读。乱序和故障复用同版本的针对性测试。修复并复测发现的问题，简述前后表现、选型理由、打开方式和剩余限制。
   - 实测依据：`artifacts/v3-01-verification/gui/v3_01_exposure_preview.py`，最终 Release bin `e656d96becc0516f…`，从正常入口打开真实 JPEG（DSC_0055.JPG 5568×3712）：连续调节+快速反向、松手切 100% 保末值、一次撤销、重做、冷开 EV 恢复、导出 PNG 独立解码非空白、原片哈希不变，**12/12 全过**；导出 R 均值 45.15 与优化前一致（端到端证明画面未变）。证据 `artifacts/c24-verification/gui/v3-01-exposure/result.json`，复用 c24lib harness。RAW 端到端正确性由 `--raw-check` 探针覆盖。乱序与资源失败复用同版本 service 专项测试（v3_01_preview_resource_failure、frame_ledger、frame_gate.test.js），GUI 未重复制造。
-  - **前后表现**：JPEG 连续改 EV 单帧成像 418.8→11.7ms（−97%），回执不回拉滑块、反向不追播；控件在输入当下即时回显，照片下一帧跟上（成像 11.7ms 已低于一帧预算，达成"看着照片连贯调整"）。**达成 design §51 的 50ms 起变/30fps 目标**（成像侧；传输/绘制在 GUI 实测未见瓶颈）。
+  - **前后表现**：JPEG 连续改 EV 单帧成像 418.8→11.7ms（−97%），RAW 307→125.4ms（−59%）；回执不回拉滑块、反向不追播；控件在输入当下即时回显，照片下一帧跟上。JPEG 达成 design §51 的 50ms/30fps 目标；RAW 因 Apple 显影固有重建成本仍 125ms（未达 50ms，见限制）。
   - **选型理由**：阶段分解（--stages）定位面积采样为固定大头，用"适窗 0EV 底图缓存 + 单次增益"消除重复采样；利用线性增益与面积采样可交换保证逐字节等价。保留 Tauri+Canvas2D，未替换画布/窗口。
   - **打开方式**：`cargo build -p lumicraft-desktop-proto --release` 后运行 `target/release/lumicraft-desktop-proto`，从「打开照片」进入，右栏「调整→基础与光调→曝光」。
-  - **剩余限制**：①RAW 连续显影仍约 307ms、同 EV 重绘 123ms（Apple CIRAWFilter 每次重建，曝光参与显影不能套用 JPEG 底图/适窗缓存；复用上下文会引入跨线程共享状态，按风险原则本轮不做，如需提速走 design §视口出图 分支）。②GUI AX 滑块步进使末值落在 0.15 而非脚本目标 0.3，判据按实际末值自洽验证。③乱序/故障的 GUI 逐帧未重造，复用同版本针对性测试。④GPU/Metal 画布未替换（成像已达标，无证据表明需要）。
+  - **剩余限制**：①RAW 连续改 EV 仍约 125ms（视口出图已 −59%，但每次改 EV 仍重建 CIRAWFilter 的 46ms 固定成本；滤镜缓存被 objc2 非 Send 正确阻止，不用 unsafe 绕过；未达 50ms 目标）。②GUI AX 滑块步进使末值落在 0.15 而非脚本目标 0.3，判据按实际末值自洽验证。③乱序/故障的 GUI 逐帧未重造，复用同版本针对性测试。④GPU/Metal 画布未替换（成像已达标，无证据表明需要）。
 - [x] 3.4 **整合检查与归档。** 按[V3 工作流](../../../docs/development/workflow.md)在整合后统一跑一次全量 `./scripts/check.sh`，失败项单独修复复测。完成后合入新能力规范，归档本项并更新索引。
   - 实测依据：全量 `./scripts/check.sh` 一次通过（hygiene ok、Rust fmt/clippy -D warnings/test、node tests 222/222、`all gates: ok`）；clippy 暴露的 6+ 处问题（manual_let_else、items_after_statements、doc_markdown、chunks_exact、ok_or）逐个修复复测。行为规范已合入 `openspec/specs/interactive-exposure-preview/spec.md`，change 已 `git mv` 到 `openspec/changes/archive/`，`openspec/changes/README.md`、`openspec/specs/README.md`、`docs/engineering/v3-change-plan.md` 索引与链接已更新。

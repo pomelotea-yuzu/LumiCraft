@@ -99,9 +99,10 @@ pub use lumicraft_core::{
     produce_lens_shared_frame,
 };
 use lumicraft_io::{
-    Limits, OutcomeJournal, PublishIntent, PublishJournal, PublishSettlement, RawAxes,
-    ReadOnlyInput, SourceRef, Staged, TerminalState, UnsettledPublish, VerifiedBytes,
-    exposure_plan, inspect, reuse_session, to_srgb8, working_with_axes,
+    Limits, OrientationState, OutcomeJournal, PublishIntent, PublishJournal, PublishSettlement,
+    RawAxes, RawDeveloper, RawRequest, RawSettings, ReadOnlyInput, SourceRef, Staged,
+    TerminalState, UnsettledPublish, VerifiedBytes, exposure_plan, inspect, platform_developer,
+    reuse_session, to_srgb8, working_with_axes,
 };
 
 /// RGBA 每像素样本数。
@@ -1808,6 +1809,10 @@ impl EditorService {
                 _lease: Some(result.pixels),
             });
         }
+        // V3-01/T02：RAW 适窗按视口出图（曝光仍在显影里生效一次，小图不进工作图缓存）。
+        if let Some(fast) = self.try_raw_fit_fast(source, bytes, &plan)? {
+            return Ok(fast);
+        }
         // V3-01/T01：纯曝光适窗快路径——缓存适窗 0 EV 底图，每帧只施加一次增益，
         // 跳过对全尺寸工作图的重复面积采样（trace 实测 119ms 大头）。仅在判据完全
         // 满足时生效；任何失败回退下面既有完整路径。
@@ -2468,6 +2473,75 @@ impl EditorService {
         lock(&self.base_cache)?
             .get(base_key)
             .map_or(Ok(None), |v| Ok(Some(v)))
+    }
+
+    /// V3-01/T02：RAW 适窗按视口出图。RAW 曝光参与显影，不能套 JPEG 的"底图+增益"；
+    /// 但 `CIRAWFilter` 支持按尺度出图，适窗只渲染约 1/20 像素（实测 194→109ms）。
+    /// 产物是预览专用小图：**不写入 `develop_key` 完整工作图缓存**，不供导出/分析使用。
+    /// 曝光与白平衡仍按快照在显影里生效一次，与全尺寸路径同一配方。
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "scale ∈ (0,1]、effective ≤ 16384，ceil 结果必在 u32 范围；f32 与 CIRAWFilter 对齐"
+    )]
+    fn try_raw_fit_fast(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &lumicraft_core::RenderPlan,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
+        const BASE_CACHE_MIN_PIXELS: u64 = 1_000_000;
+        let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
+            return Ok(None);
+        };
+        let pixels = u64::from(source.effective_size.0) * u64::from(source.effective_size.1);
+        if source.source_kind() != lumicraft_core::SourceKind::Raw
+            || pixels < BASE_CACHE_MIN_PIXELS
+            || width == 0
+            || height == 0
+        {
+            return Ok(None);
+        }
+        // 尺度取宽高两轴较小者，保证缩放后两维都不超过目标视口。
+        let scale = (f64::from(width) / f64::from(source.effective_size.0))
+            .min(f64::from(height) / f64::from(source.effective_size.1));
+        if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+            return Ok(None);
+        }
+        let ev = plan.develop_inputs();
+        let settings = RawSettings {
+            exposure_ev: ev.exposure_ev,
+            temperature_offset: ev.temperature,
+            tint_offset: ev.tint,
+        };
+        settings.validate()?;
+        let exif_orientation = match source.orientation {
+            OrientationState::Missing => None,
+            OrientationState::Declared(o) => Some(o.exif_value()),
+            OrientationState::Illegal(_) => return Ok(None),
+        };
+        let req = RawRequest {
+            bytes,
+            container: source.container,
+            settings,
+            limits: &limits_from(self.budget.config()),
+            exif_orientation,
+        };
+        // 分配前按缩放后像素申请 Work 租约：scaled render 的内部缓冲即最终图（零拷贝转移）。
+        // 尺度为保守上限（ceil），宁可多租不低估峰值。
+        let sw = (f64::from(source.effective_size.0) * scale).ceil() as u32;
+        let sh = (f64::from(source.effective_size.1) * scale).ceil() as u32;
+        let needed = ResourceBudget::estimate_work_bytes(sw.max(1), sh.max(1))?;
+        let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+            return Ok(None); // 预算不足降级到全尺寸既有路径
+        };
+        let Ok(out) = platform_developer().develop_scaled(&req, scale as f32) else {
+            return Ok(None); // 尺寸/解码异常一律回退，不放宽校验
+        };
+        Ok(Some(RenderedWork {
+            image: out.image,
+            _lease: Some(lease),
+        }))
     }
 
     /// V3-01/T01：纯曝光适窗快路径。适窗面积采样（trace 实测 119ms 大头）只做一次

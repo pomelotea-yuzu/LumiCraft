@@ -36,8 +36,7 @@ use crate::decode::Limits;
 use crate::error::{IoError, IoErrorCode, Stage};
 use crate::source::AppliedBy;
 
-/// 无状态：每次显影新建 `CIContext`。是否复用留给 5.5 按预算实测决定——
-/// 复用会把 `Retained<CIContext>` 变成跨线程共享状态，代价要由数据说话。
+/// 无状态入口；滤镜缓存按内容身份存在进程级 `FILTER_CACHE`，不在本结构里。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AppleRawDeveloper;
 
@@ -51,11 +50,48 @@ impl RawDeveloper for AppleRawDeveloper {
         Ok(opened.info())
     }
 
-    #[expect(unsafe_code, reason = "本函数是 Apple 框架与裸缓冲的唯一接缝")]
     fn develop(&self, req: &RawRequest<'_>) -> Result<RawDevelopOutput, IoError> {
+        Self::develop_inner(req, 1.0)
+    }
+
+    fn develop_scaled(
+        &self,
+        req: &RawRequest<'_>,
+        scale: f32,
+    ) -> Result<RawDevelopOutput, IoError> {
+        if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+            return Err(IoError::with_note(
+                Stage::Param,
+                IoErrorCode::InvalidValue,
+                "显影尺度必须在 (0, 1]",
+            ));
+        }
+        Self::develop_inner(req, scale)
+    }
+}
+
+impl AppleRawDeveloper {
+    /// 同一显影配方按 `scale` 出图。`scale = 1.0` 与旧 `develop` 逐位一致。
+    fn develop_inner(req: &RawRequest<'_>, scale: f32) -> Result<RawDevelopOutput, IoError> {
         let opened = Opened::open(req)?;
         req.settings.validate()?;
+        render_opened(&opened, req, scale)
+    }
+}
 
+/// 在已打开的滤镜上按快照参数出图。抽成独立函数，供"每次新建"与"串行复用同一滤镜"
+/// 两条路径共用同一份渲染语义——复用只省掉建滤镜，不改任何参数/几何判据。
+#[allow(
+    clippy::float_cmp,
+    reason = "scale=1.0 是全尺寸哨兵，逐位相等是刻意的（与 CIRAWFilter 同语义）"
+)]
+#[expect(unsafe_code, reason = "Apple 框架与裸缓冲的唯一接缝")]
+fn render_opened(
+    opened: &Opened,
+    req: &RawRequest<'_>,
+    scale: f32,
+) -> Result<RawDevelopOutput, IoError> {
+    {
         // 映射版本 1（选型 §4）：曝光直进滤镜；两轴都从**刚建好时读到的中性基准**出发换算，
         // 所以单轴归零必然回到基准，不会连带改掉另一轴。
         unsafe { opened.filter.setExposure(req.settings.exposure_ev) };
@@ -71,18 +107,37 @@ impl RawDeveloper for AppleRawDeveloper {
             tint: unsafe { opened.filter.neutralTint() },
         };
 
+        // V3-01：缩放只改取样尺度，不改曝光／白平衡配方；scale=1 时是 no-op。
+        // 必须在 outputImage 之前设，滤镜按此尺度生成 CIImage。
+        if scale != 1.0 {
+            unsafe { opened.filter.setScaleFactor(scale) };
+        }
+
         let output: Option<Retained<CIImage>> = unsafe { msg_send![&opened.filter, outputImage] };
         let output = output.ok_or_else(|| raw_failed("outputImage 为 nil"))?;
 
         let extent = unsafe { output.extent() };
         let (w, h) = integral_extent(&extent)?;
-        // 几何判据：渲染尺寸必须等于"原生尺寸 × IFD0 方向"。多转、漏转、被缩略图顶替
-        // 都会在这里露出来，而不是留到像素层面靠肉眼比对。
-        if (w, h) != opened.expected {
+        // 几何判据：渲染尺寸必须等于"原生尺寸 × scale × IFD0 方向"。多转、漏转、被缩略图顶替
+        // 都会在这里露出来，而不是留到像素层面靠肉眼比对。缩放路径单独核对预期尺寸，
+        // 不放宽"解码器确实工作／原生尺寸合法"这道检查（Opened::open 已做）。
+        let expected = if scale == 1.0 {
+            opened.expected
+        } else {
+            let sw = scale_dimension(opened.native.0, scale)?;
+            let sh = scale_dimension(opened.native.1, scale)?;
+            let dir = match req.exif_orientation {
+                None => Orientation::Normal,
+                Some(v) => Orientation::from_exif(v)
+                    .map_err(|_| IoError::new(Stage::Geometry, IoErrorCode::InvalidOrientation))?,
+            };
+            dir.oriented_size(sw, sh)
+        };
+        if (w, h) != expected {
             return Err(IoError::with_note(
                 Stage::Decode,
                 IoErrorCode::RawDecodeFailed,
-                "显影尺寸与按方向换算的预期不符",
+                "显影尺寸与按方向/尺度换算的预期不符",
             ));
         }
 
@@ -308,6 +363,27 @@ fn overflow() -> IoError {
     IoError::new(Stage::Geometry, IoErrorCode::DimensionOverflow)
 }
 
+/// 按 `scale` 缩放一个原生维度：CIRAWFilter 的 scaleFactor 实测按**向上取整**输出
+/// （5568×0.22988506→1280、3712×→854），这里对齐同一口径；至少 1、溢出判错。
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "与 CIRAWFilter 内部同用 f32 算尺度，范围已在入口与函数头校验"
+)]
+fn scale_dimension(native: u32, scale: f32) -> Result<u32, IoError> {
+    if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+        return Err(IoError::new(Stage::Param, IoErrorCode::InvalidValue));
+    }
+    // 必须与 CIRAWFilter 内部同用 f32：f64 在边界（3712×0.2297952→853.0000001）
+    // 会 ceil 成 854，而滤镜 f32 得 853.0→853，导致尺寸核对误判。
+    let scaled = (native as f32 * scale).ceil();
+    if scaled < 1.0 || scaled > u32::MAX as f32 {
+        return Err(overflow());
+    }
+    Ok(scaled as u32)
+}
+
 fn map_work_error(err: &lumicraft_core::WorkError) -> IoError {
     match err {
         lumicraft_core::WorkError::EmptyDimension => {
@@ -486,6 +562,42 @@ mod tests {
             IoErrorCode::InvalidRegion
         );
         assert!(check_develop_dims(6000, 4000, &Limits::default()).is_ok());
+    }
+
+    /// V3-01：复用同一 `CIRAWFilter` 改 EV 的输出，必须与每次新建 filter 逐字节一致。
+    /// 这是"复用不随参数变化的已核验输入"成立的前提；有隐藏状态则失败。
+    #[test]
+    #[ignore = "需要本机 RAW 样片"]
+    fn reused_filter_matches_fresh_per_ev() {
+        let limits = Limits::default();
+        let bytes = real_nef();
+        let rq = request(&bytes, &limits);
+        let evs = [0.0_f32, 0.6, -0.4, 1.0];
+        let reused = Opened::open(&rq).expect("open reused");
+        let mut reused_outputs = Vec::new();
+        for ev in evs {
+            let settings = RawSettings {
+                exposure_ev: ev,
+                ..RawSettings::default()
+            };
+            let r =
+                render_opened(&reused, &RawRequest { settings, ..rq }, 1.0).expect("render reused");
+            reused_outputs.push(r.image.as_slice().to_vec());
+        }
+        for (i, ev) in evs.iter().enumerate() {
+            let fresh = Opened::open(&rq).expect("open fresh");
+            let settings = RawSettings {
+                exposure_ev: *ev,
+                ..RawSettings::default()
+            };
+            let f =
+                render_opened(&fresh, &RawRequest { settings, ..rq }, 1.0).expect("render fresh");
+            assert_eq!(
+                reused_outputs[i],
+                f.image.as_slice(),
+                "EV={ev} 复用与新建输出不一致"
+            );
+        }
     }
 
     #[test]

@@ -218,6 +218,32 @@ pub trait RawDeveloper {
     /// 沿用 [`probe`] 的分类；渲染失败或几何与预期不符同样报 `decode/raw_decode_failed`。
     /// **任何失败都不得返回内嵌预览的像素。**
     fn develop(&self, req: &RawRequest<'_>) -> Result<RawDevelopOutput, IoError>;
+
+    /// 按取样尺度显影（V3-01 适窗预览）：`scale` ∈ (0, 1] 是相对原生尺寸的缩放。
+    ///
+    /// 与 [`develop`] 用同一显影配方（曝光/白平衡仍参与显影），只是让后端按视口尺度出图，
+    /// 避免每次改 EV 都渲染整张传感器。默认实现忽略尺度、退化为全尺寸——不声明支持缩放
+    /// 的后端行为不变。产物是**预览专用**：调用方不得写入完整工作图缓存，也不得当作
+    /// 出片输入；原图校验（解码器确实工作、原生尺寸合法）不因缩放而放宽。
+    ///
+    /// # Errors
+    ///
+    /// 尺度非有限或不在 (0, 1] 报 `param/invalid_value`；其余同 [`develop`]。
+    fn develop_scaled(
+        &self,
+        req: &RawRequest<'_>,
+        scale: f32,
+    ) -> Result<RawDevelopOutput, IoError> {
+        if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+            return Err(IoError::with_note(
+                Stage::Param,
+                IoErrorCode::InvalidValue,
+                "显影尺度必须在 (0, 1]",
+            ));
+        }
+        let _ = scale;
+        self.develop(req)
+    }
 }
 
 /// 无后端平台的占位实现。在 macOS 上也可用于断言"缺后端"这条错误路径。

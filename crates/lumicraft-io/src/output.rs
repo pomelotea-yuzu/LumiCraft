@@ -78,31 +78,41 @@ pub fn encode_alpha(linear: f32) -> u8 {
 /// 不能在编码后的码值上做，否则边缘会发灰。
 #[must_use]
 pub fn to_srgb8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
-    let mut rgba = Vec::with_capacity(image.as_slice().len());
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let row_samples = width * SAMPLES_PER_PIXEL;
+    // 工作图行跨距按 64 B 对齐，可能宽于 width*4（例如适窗 853 px）。逐行只取有效
+    // 样本，跳过 padding，保证输出恰为 width*height*4——否则帧长度校验会失败，
+    // 且 padding 里的零值会被误当作透明像素写进成片。整行对齐时与旧实现逐位一致。
+    let mut rgba = Vec::with_capacity(row_samples * height);
     let mut opaque = true;
-    for px in image.as_slice().chunks(SAMPLES_PER_PIXEL) {
-        let a = px[3].clamp(0.0, 1.0);
-        let flat = 1.0 - a;
-        let (red, green, blue, out_alpha) = match alpha {
-            AlphaHandling::Keep if a == 0.0 => (0.0, 0.0, 0.0, 0.0),
-            AlphaHandling::Keep => (px[0], px[1], px[2], a),
-            AlphaHandling::FlattenOnLinearWhite => {
-                (px[0] * a + flat, px[1] * a + flat, px[2] * a + flat, 1.0)
+    let data = image.as_slice();
+    for y in 0..height {
+        let row = &data[y * image.stride()..y * image.stride() + row_samples];
+        for px in row.chunks(SAMPLES_PER_PIXEL) {
+            let a = px[3].clamp(0.0, 1.0);
+            let flat = 1.0 - a;
+            let (red, green, blue, out_alpha) = match alpha {
+                AlphaHandling::Keep if a == 0.0 => (0.0, 0.0, 0.0, 0.0),
+                AlphaHandling::Keep => (px[0], px[1], px[2], a),
+                AlphaHandling::FlattenOnLinearWhite => {
+                    (px[0] * a + flat, px[1] * a + flat, px[2] * a + flat, 1.0)
+                }
+            };
+            let enc = [
+                encode_u8(red),
+                encode_u8(green),
+                encode_u8(blue),
+                // alpha 不跟着颜色走 sRGB 传输曲线：PNG 的 alpha 通道本来就是线性强度，
+                // 解码时也没有线性化它（见 decode 里的 `px[3] / 65535`）。给它套一层
+                // 编码曲线会把 53.7% 不透明度写成 76%，半透明边缘直接偏白。
+                encode_alpha(out_alpha),
+            ];
+            if enc[3] != 255 {
+                opaque = false;
             }
-        };
-        let enc = [
-            encode_u8(red),
-            encode_u8(green),
-            encode_u8(blue),
-            // alpha 不跟着颜色走 sRGB 传输曲线：PNG 的 alpha 通道本来就是线性强度，
-            // 解码时也没有线性化它（见 decode 里的 `px[3] / 65535`）。给它套一层
-            // 编码曲线会把 53.7% 不透明度写成 76%，半透明边缘直接偏白。
-            encode_alpha(out_alpha),
-        ];
-        if enc[3] != 255 {
-            opaque = false;
+            rgba.extend_from_slice(&enc);
         }
-        rgba.extend_from_slice(&enc);
     }
     Srgb8 {
         width: image.width(),
