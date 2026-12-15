@@ -78,47 +78,86 @@ pub fn encode_alpha(linear: f32) -> u8 {
 /// 不能在编码后的码值上做，否则边缘会发灰。
 #[must_use]
 pub fn to_srgb8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
+    // 小图开线程反而不划算：低于约 20 万像素直接串行。
+    const PARALLEL_MIN_SAMPLES: usize = 200_000;
     let width = image.width() as usize;
     let height = image.height() as usize;
     let row_samples = width * SAMPLES_PER_PIXEL;
+    let total = row_samples * height;
     // 工作图行跨距按 64 B 对齐，可能宽于 width*4（例如适窗 853 px）。逐行只取有效
     // 样本，跳过 padding，保证输出恰为 width*height*4——否则帧长度校验会失败，
-    // 且 padding 里的零值会被误当作透明像素写进成片。整行对齐时与旧实现逐位一致。
-    let mut rgba = Vec::with_capacity(row_samples * height);
-    let mut opaque = true;
+    // 且 padding 里的零值会被误当作透明像素写进成片。
+    // V3-01：逐像素 sRGB 编码含 powf，是纯 CPU 热点（适窗 254 万像素约 8ms）。
+    // 按行分块并行；每线程只写自己那段输出、只读工作图，逐字节结果与串行一致。
+    let mut rgba = vec![0u8; total];
+    let opaque = AtomicBool::new(true);
     let data = image.as_slice();
-    for y in 0..height {
-        let row = &data[y * image.stride()..y * image.stride() + row_samples];
-        for px in row.chunks(SAMPLES_PER_PIXEL) {
-            let a = px[3].clamp(0.0, 1.0);
-            let flat = 1.0 - a;
-            let (red, green, blue, out_alpha) = match alpha {
-                AlphaHandling::Keep if a == 0.0 => (0.0, 0.0, 0.0, 0.0),
-                AlphaHandling::Keep => (px[0], px[1], px[2], a),
-                AlphaHandling::FlattenOnLinearWhite => {
-                    (px[0] * a + flat, px[1] * a + flat, px[2] * a + flat, 1.0)
-                }
-            };
-            let enc = [
-                encode_u8(red),
-                encode_u8(green),
-                encode_u8(blue),
+    let stride = image.stride();
+
+    let rows_per_chunk = if total >= PARALLEL_MIN_SAMPLES {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(height);
+        height.div_ceil(threads.max(1)).max(1)
+    } else {
+        height
+    };
+
+    let encode_rows = |y0: usize, y1: usize, out: &mut [u8]| {
+        for (y, chunk) in (y0..y1).zip(out.chunks_exact_mut(row_samples)) {
+            let row = &data[y * stride..y * stride + row_samples];
+            for (px, enc) in row
+                .chunks(SAMPLES_PER_PIXEL)
+                .zip(chunk.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let enc = &mut enc[..];
+                let a = px[3].clamp(0.0, 1.0);
+                let flat = 1.0 - a;
+                let (red, green, blue, out_alpha) = match alpha {
+                    AlphaHandling::Keep if a == 0.0 => (0.0, 0.0, 0.0, 0.0),
+                    AlphaHandling::Keep => (px[0], px[1], px[2], a),
+                    AlphaHandling::FlattenOnLinearWhite => {
+                        (px[0] * a + flat, px[1] * a + flat, px[2] * a + flat, 1.0)
+                    }
+                };
+                enc[0] = encode_u8(red);
+                enc[1] = encode_u8(green);
+                enc[2] = encode_u8(blue);
                 // alpha 不跟着颜色走 sRGB 传输曲线：PNG 的 alpha 通道本来就是线性强度，
                 // 解码时也没有线性化它（见 decode 里的 `px[3] / 65535`）。给它套一层
                 // 编码曲线会把 53.7% 不透明度写成 76%，半透明边缘直接偏白。
-                encode_alpha(out_alpha),
-            ];
-            if enc[3] != 255 {
-                opaque = false;
+                enc[3] = encode_alpha(out_alpha);
+                if enc[3] != 255 {
+                    opaque.store(false, Ordering::Relaxed);
+                }
             }
-            rgba.extend_from_slice(&enc);
         }
+    };
+
+    if rows_per_chunk < height {
+        // 输出按行块切成互不重叠的可变切片，交给 scoped 线程；借用在 scope 内有效。
+        // 用游标推进而非 chunks_exact，避免 height 不被 rows_per_chunk 整除时漏掉尾块。
+        std::thread::scope(|scope| {
+            let mut rest = rgba.as_mut_slice();
+            let mut y0 = 0usize;
+            while y0 < height {
+                let y1 = (y0 + rows_per_chunk).min(height);
+                let bytes = (y1 - y0) * row_samples;
+                let (chunk, tail) = rest.split_at_mut(bytes);
+                rest = tail;
+                scope.spawn(move || encode_rows(y0, y1, chunk));
+                y0 = y1;
+            }
+        });
+    } else {
+        encode_rows(0, height, &mut rgba);
     }
+
     Srgb8 {
         width: image.width(),
         height: image.height(),
         rgba,
-        opaque,
+        opaque: opaque.load(Ordering::Relaxed),
     }
 }
 

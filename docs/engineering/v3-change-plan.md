@@ -1,6 +1,6 @@
 # LumiCraft V3 第六块 · Change 规划
 
-2026-12-15 · **已确认优先解决卡顿。** [V3-01 · 让曝光预览跟上滑杆](../../openspec/changes/archive/2026-12-15-improve-interactive-exposure-preview/proposal.md)已交付并归档：曝光前底图复用 + 适窗底图缓存使 JPEG 连续改 EV 的成像中位从 418.8ms 降到 **11.7ms（−97%）**，RAW 按视口出图 + 单线程复用 filter/context（常驻 worker，ObjC 对象不跨线程）307→18.3ms（−94%），预览后台化让控件不再被主线程冻住，逐字节画质等价、切图隔离，真机 GUI JPEG 12/12 + RAW 13/13、门禁全绿，**两类原片成像均进入 33ms/帧预算（30fps）**。首帧建会话约 70ms 由预热吸收、RAW worker 单线程串行等限制见[任务](../../openspec/changes/archive/2026-12-15-improve-interactive-exposure-preview/tasks.md)。
+2026-12-15 · **已确认优先解决卡顿。** [V3-01 · 让曝光预览跟上滑杆](../../openspec/changes/archive/2026-12-15-improve-interactive-exposure-preview/proposal.md)已交付并归档：曝光前底图复用 + 适窗底图缓存使 JPEG 连续改 EV 的成像中位从 418.8ms 降到 **11.7ms（−97%）**，RAW 按视口出图 + 单线程复用 filter/context（常驻 worker，ObjC 对象不跨线程）307→18.3ms（−94%），预览后台化让控件不再被主线程冻住，逐字节画质等价、切图隔离，真机 GUI JPEG 12/12 + RAW 13/13、门禁全绿；sRGB 编码并行化后**端到端 JPEG 9ms / RAW 21ms，连续拖曝光 30fps 达标**（首帧建会话/切 100% 仍有长尾）。首帧建会话约 70ms 由预热吸收、RAW worker 单线程串行等限制见[任务](../../openspec/changes/archive/2026-12-15-improve-interactive-exposure-preview/tasks.md)。
 
 后续 02–27 仍保留为草案。是否进入 02 及如何排期，留待下一次产品讨论决定——不因本项归档而自动启动后续 Change。
 
