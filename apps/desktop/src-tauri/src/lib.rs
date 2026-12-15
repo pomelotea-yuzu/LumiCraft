@@ -695,6 +695,7 @@ pub fn run() {
             production::edit::prod_commit,
             production::preview::prod_preview,
             production::prod_frame_ack,
+            production::prod_frame_probe,
             production::prod_frame_quarantine,
             production::prod_frame_gate_status,
             production::preview::prod_viewport_publish,

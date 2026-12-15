@@ -814,6 +814,35 @@ impl ImagingSnapshot {
         snapshot
     }
 
+    /// 曝光前底图缓存键（V3-01）：普通图把 `exposure.ev` 从显影规范里剔除后取摘要，
+    /// 得到只依赖源内容身份、方向、色彩解释、解码策略与引擎版本的键——改 EV 不击穿，
+    /// 换源不串图。普通图工作图 = 0 EV 底图 + 一次线性增益，故底图可跨 EV 共享。
+    ///
+    /// RAW 的曝光参与显影，没有"曝光后增益"这层，底图键退化成 [`Self::develop_key`]
+    /// 原样返回（调用方只对普通图启用底图复用，这里保持语义完整以防误用）。
+    #[must_use]
+    pub fn base_develop_key(&self) -> String {
+        if self.source_kind == SourceKind::Raw {
+            return self.develop_key();
+        }
+        // 普通图的 develop 参数只有 exposure.ev（`develop_param_keys`），剔除后底图
+        // 不依赖任何参数，只由源内容身份、方向（已含在 source 解释里）、色彩解释、
+        // 解码策略与引擎版本决定。与 canonical_develop 共用同一套取值，保证同源。
+        let parts = vec![
+            "source".to_string(),
+            self.source.as_hex().to_string(),
+            "kind".to_string(),
+            kind_str(self.source_kind).to_string(),
+            "engine".to_string(),
+            self.imaging_engine().to_string(),
+            "interpretation".to_string(),
+            self.versions.source_interpretation.clone(),
+            "codec".to_string(),
+            self.versions.codec_policy.clone(),
+        ];
+        digest(&parts)
+    }
+
     /// [`Self::develop_key`] 的规范文本，供诊断与测试直接比对。
     #[must_use]
     pub fn canonical_develop(&self) -> Vec<String> {

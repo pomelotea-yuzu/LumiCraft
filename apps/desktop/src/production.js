@@ -51,6 +51,7 @@ import {
 } from "./repair_tool.js";
 import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
+import { createSettleGuard } from "./gesture_settle.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
 import { withFrameAck, withPreviewDeadline } from "./frame_ack.js";
@@ -1356,6 +1357,10 @@ async function invalidateContext() {
   lutPanel.resetTrial();
   state.localDrag = null;
   state.pendingPointer = null;
+  // V3-01 / R1：若刚松手、确认仍在途，先等末值落档再清理上下文。
+  // 落档后 commitGesture 已清空 state.gesture，下面的 cancelGesture 变成 no-op，
+  // 不会把这次确认当取消 discard。拖动中（未松手）不登记守卫，仍是即时取消。
+  await settleGuard.beforeContextChange();
   await cancelGesture().catch(() => {});
   try {
     const out = await invoke("prod_edit_context_bump");
@@ -1999,7 +2004,9 @@ async function requestPreview() {
       do {
         previewQueued = false;
         await withPreviewDeadline(once, () => {
-          void invoke("prod_frame_quarantine", {}).catch(() => {});
+          // V3-01 / R2：超时不再直接隔离实例。后台排队／慢计算时帧包还没交给
+          // 传输层，服务端 probe 只对已登记且确已到期的帧仲裁；普通慢帧可重试恢复。
+          void invoke("prod_frame_probe", {}).catch(() => {});
         });
       } while (previewQueued);
     } finally {
@@ -2227,6 +2234,8 @@ const patchQueue = createPatchQueue({
   commit: () => commitGesture(),
   requestPreview: () => requestPreview(),
 });
+// V3-01 / R1：松手确认在途时，上下文清理先等它落档，避免末值被 discard 作废。
+const settleGuard = createSettleGuard();
 
 /** 最多一个在途补丁、一个可替换的待办目标；松手优先冲刷最新目标再确认。 */
 function applyPatches(patches, options = {}) {
@@ -2273,7 +2282,11 @@ function discardPendingPatches() {
 /** 松手先冲刷最新目标，再确认一次；在途补丁期间只登记"待确认"。 */
 async function finishGesture() {
   fix02("finish", { intent: state.gesture?.intent ?? 0, phase: "release" });
-  await patchQueue.finish();
+  // 登记到守卫：松手到确认落档之间的上下文切换（切视图／切图／撤销／导出）
+  // 会先等这里的 promise，避免末值补丁被当作旧草稿 discard。
+  const settling = patchQueue.finish();
+  settleGuard.track(settling);
+  await settling;
 }
 
 async function cancelGesture() {
@@ -3344,6 +3357,9 @@ function bindDisc(disc, face) {
 
 async function doUndo() {
   try {
+    // V3-01 / R1：松手确认在途时先等末值落档，撤销才退回到"本次拖动后"的修订，
+    // 一次撤销回到拖动前的值；拖动中被打断则守卫不 active，照旧即时取消。
+    await settleGuard.beforeContextChange();
     await cancelGesture();
     const requestedVariant = state.variant?.variantId ?? null;
     const out = await invoke("prod_undo", { activation: state.activationId, variantId: requestedVariant });
@@ -3367,6 +3383,7 @@ async function doUndo() {
 
 async function doRedo() {
   try {
+    await settleGuard.beforeContextChange();
     const requestedVariant = state.variant?.variantId ?? null;
     const out = await invoke("prod_redo", { activation: state.activationId, variantId: requestedVariant });
     state.revision = out.revision;

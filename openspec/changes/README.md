@@ -4,8 +4,8 @@
 
 ## 活动提案
 
-- [V3-01 · 让曝光预览跟上滑杆](2026-12-15-improve-interactive-exposure-preview/proposal.md) · 已审阅并修订，待实施 · [设计](2026-12-15-improve-interactive-exposure-preview/design.md) · [任务](2026-12-15-improve-interactive-exposure-preview/tasks.md) · [行为规范](2026-12-15-improve-interactive-exposure-preview/specs/interactive-exposure-preview/spec.md) · [审阅与处理](2026-12-15-improve-interactive-exposure-preview/review.md)
+暂无。当前优先项 V3-01 已交付并归档；后续 02–27 保持草案、暂不排期，见 [Change 规划](../../docs/engineering/v3-change-plan.md)。
 
 ## 已归档
 
-暂无 V3 条目。已交付的行为将汇入[能力规范](../specs/README.md)。
+- [V3-01 · 让曝光预览跟上滑杆](archive/2026-12-15-improve-interactive-exposure-preview/proposal.md) · 已交付：曝光前底图复用 + 适窗底图缓存（连续改 EV 418.8→11.7ms，−97%）+ 预览后台化 + 松手末值守卫，逐字节等价，真机 GUI 12/12、门禁全绿，达成 50ms/30fps 目标。行为规范已汇入[能力规范](../specs/interactive-exposure-preview/spec.md)。剩余限制（RAW 连续显影约 307ms）记于[任务](archive/2026-12-15-improve-interactive-exposure-preview/tasks.md)。

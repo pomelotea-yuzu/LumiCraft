@@ -993,3 +993,50 @@ fn document_schema_and_engine_must_be_a_known_pair() {
     };
     assert!(!wrong_codec.is_supported_group());
 }
+
+/// V3-01/T01：普通图底图键跨 EV 稳定、换源击穿；RAW 底图键退化为显影键。
+#[test]
+fn base_develop_key_is_ev_invariant_for_ordinary_and_source_bound() {
+    let a = snapshot(SourceKind::Ordinary, &[("exposure.ev", 0.5)]);
+    let base = a.base_develop_key();
+
+    // 改 EV：显影键变，底图键不变——这是复用的前提。
+    let mut ev = a.clone();
+    ev.params = params(&[("exposure.ev", -0.7)], SourceKind::Ordinary);
+    assert_ne!(ev.develop_key(), a.develop_key(), "EV 必须击穿显影键");
+    assert_eq!(ev.base_develop_key(), base, "EV 不得击穿曝光前底图键");
+
+    // 归零同样共享底图。
+    let zero = snapshot(SourceKind::Ordinary, &[("exposure.ev", 0.0)]);
+    assert_eq!(zero.base_develop_key(), base);
+
+    // 换源内容身份：底图键必须击穿，杜绝串图。
+    let mut other = a.clone();
+    other.source = crate::SourceIdentity::new("b".repeat(64));
+    assert_ne!(other.base_develop_key(), base, "换源必须击穿底图键");
+
+    // 换色彩解释 / 引擎 / 解码策略都要击穿底图键。
+    let mut interp = a.clone();
+    interp.versions.source_interpretation = "2".into();
+    assert_ne!(interp.base_develop_key(), base);
+    let mut engine = a.clone();
+    engine.versions.engine = "9.9.9".into();
+    assert_ne!(engine.base_develop_key(), base);
+    let mut codec = a.clone();
+    codec.versions.codec_policy = "9".into();
+    assert_ne!(codec.base_develop_key(), base);
+
+    // 普通图的下游参数（温度/色调/曲线）不参与显影，也不该击穿底图键。
+    let mut wb = a.clone();
+    wb.params = params(
+        &[("exposure.ev", 0.5), ("color.temperature", 0.4)],
+        SourceKind::Ordinary,
+    );
+    assert_eq!(wb.base_develop_key(), base, "普通图白平衡不在显影阶段");
+
+    // RAW 底图键 = 显影键（曝光参与显影，无复用层）。
+    let raw = snapshot(SourceKind::Raw, &[("exposure.ev", 0.5)]);
+    assert_eq!(raw.base_develop_key(), raw.develop_key());
+    let raw_ev = snapshot(SourceKind::Raw, &[("exposure.ev", 0.8)]);
+    assert_ne!(raw_ev.base_develop_key(), raw.base_develop_key());
+}

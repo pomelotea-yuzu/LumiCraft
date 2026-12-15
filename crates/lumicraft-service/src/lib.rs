@@ -413,6 +413,15 @@ pub struct EditorService {
     /// 独立有界工作位；重工作开始前在此取得凭证，排队不占工作位。
     scheduler: Arc<Scheduler>,
     cache: Mutex<WorkCache>,
+    /// V3-01/T01：普通图曝光前线性底图缓存。键为 `base_develop_key`（不含 EV），
+    /// 0 EV 工作图 = 底图 + 一次线性增益，故改曝光只 clone 底图施加增益，不重解码整图。
+    /// 只服务普通图；与显影缓存共用 Work 分项预算，驻留上限同源，预算不足即降级到解码路径。
+    base_cache: Mutex<WorkCache>,
+    /// V3-01/T01：适窗曝光前底图缓存。键 = `base_develop_key` + 输出尺寸；值是已经
+    /// 面积采样到适窗尺寸的 0 EV 线性图。纯曝光适窗拖动时每帧只 clone 这张小图并施加
+    /// 一次增益，跳过对全尺寸工作图的 f64 面积累加（那是 119ms 的真正大头）。
+    /// 只服务普通图纯曝光 Fit；其余路径原样执行。与其余缓存共用 Work 预算。
+    fit_base_cache: Mutex<WorkCache>,
     /// C31 目标块／前缀块复用缓存：与显影缓存分工，共用 Work 分项预算。
     /// 初始驻留上限取 `max_work_bytes` 的 1/8（D1），锁定实测配置后再定是否调整。
     block_cache: Mutex<block_cache::BlockCache>,
@@ -575,6 +584,8 @@ impl EditorService {
         let block_cache_bytes = config.max_work_bytes / 8;
         Self {
             cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
+            base_cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
+            fit_base_cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
             block_cache: Mutex::new(block_cache::BlockCache::new(&budget, block_cache_bytes)),
             scheduler: Arc::new(Scheduler::new(Arc::clone(&budget))),
             ledger,
@@ -1797,7 +1808,17 @@ impl EditorService {
                 _lease: Some(result.pixels),
             });
         }
+        // V3-01/T01：纯曝光适窗快路径——缓存适窗 0 EV 底图，每帧只施加一次增益，
+        // 跳过对全尺寸工作图的重复面积采样（trace 实测 119ms 大头）。仅在判据完全
+        // 满足时生效；任何失败回退下面既有完整路径。
+        if let Some(fast) = self.try_fit_exposure_fast(source, bytes, &plan)? {
+            return Ok(fast);
+        }
+        // V3-01 诊断：把工作图派生/解码从成像执行分开计时（默认关闭零开销）。
+        let working_ctx = TraceContext::source(session_label(source));
+        let working_span = self.trace.timed("working", working_ctx);
         let working = self.working_for_with(source, bytes, &plan, lease)?;
+        drop(working_span);
         let ctx = TraceContext::source(session_label(source));
         let _span = self.trace.timed("execute", ctx);
         // C20（D3）：有生效胶片段时先于形变 Fit／整图块分派，统一走完整 O 格生产者。
@@ -2363,6 +2384,13 @@ impl EditorService {
             return Ok(hit);
         }
         self.trace.emit("cache", ctx, 0, "miss");
+        // V3-01/T01：普通图先尝试从曝光前底图派生（改 EV 只 clone + 一次增益）。
+        // 只在普通图且派生彻底成功时走快路径；任何环节失败原样回退下面的解码路径。
+        if source.source_kind() == lumicraft_core::SourceKind::Ordinary
+            && let Some(derived) = self.derive_ordinary_working(source, bytes, plan, &key)?
+        {
+            return Ok(derived);
+        }
         let needed =
             ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
         // 普通图解码会同时持有存储方向的 RGBA16 样本（8 B／像素）与唯一浮点图：
@@ -2407,6 +2435,162 @@ impl EditorService {
         let result = self.develop_with_lease(source, bytes, plan, work_lease);
         drop(decode_samples);
         result
+    }
+
+    /// 保证 0 EV 全尺寸底图存在并返回共享引用（V3-01）。底图只依赖源身份/解释/版本，
+    /// 与 EV、目标、下游参数无关，故可跨帧、跨目标共享；失败返回 None 让调用方降级。
+    fn ensure_ordinary_base(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        base_key: &str,
+    ) -> Result<Option<Arc<CachedImage>>, ServiceError> {
+        {
+            let mut base = lock(&self.base_cache)?;
+            if base.get(base_key).is_none() {
+                // 解码一份全尺寸 0 EV 线性图：与正式路径同一 working_with_axes，
+                // 普通图分支即纯 normalize，不含任何下游算子。
+                let zero = exposure_plan(source, 0.0)?;
+                let Ok(image) = working_with_axes(
+                    source,
+                    bytes,
+                    &limits_from(self.budget.config()),
+                    &zero,
+                    RawAxes::default(),
+                ) else {
+                    return Ok(None);
+                };
+                if base.insert(base_key, image).is_err() {
+                    return Ok(None);
+                }
+            }
+        }
+        lock(&self.base_cache)?
+            .get(base_key)
+            .map_or(Ok(None), |v| Ok(Some(v)))
+    }
+
+    /// V3-01/T01：纯曝光适窗快路径。适窗面积采样（trace 实测 119ms 大头）只做一次
+    /// 并缓存适窗 0 EV 底图；此后每帧只 clone 这张小图、施加一次线性增益，跳过对全
+    /// 尺寸工作图的 f64 面积累加。仅对大图、普通图、`Fit` 目标、且计划只有规范化+一次
+    /// 曝光时启用；其余路径返回 None 走既有完整链（带曲线/局部/形变/合成/RAW 全部保持）。
+    fn try_fit_exposure_fast(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &lumicraft_core::RenderPlan,
+    ) -> Result<Option<RenderedWork>, ServiceError> {
+        use lumicraft_core::PlanStep;
+        const BASE_CACHE_MIN_PIXELS: u64 = 1_000_000;
+
+        let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
+            return Ok(None);
+        };
+        let pure_exposure = plan.steps.iter().all(|s| {
+            matches!(
+                s,
+                PlanStep::NormalizeInput | PlanStep::WorkingLinearGain { .. }
+            )
+        });
+        let pixels = u64::from(source.effective_size.0) * u64::from(source.effective_size.1);
+        if !pure_exposure
+            || source.source_kind() != lumicraft_core::SourceKind::Ordinary
+            || pixels < BASE_CACHE_MIN_PIXELS
+            || width == 0
+            || height == 0
+        {
+            return Ok(None);
+        }
+
+        let base_key = plan.snapshot.base_develop_key();
+        let Some(base) = self.ensure_ordinary_base(source, bytes, &base_key)? else {
+            return Ok(None);
+        };
+        let fit_key = format!("{base_key}:{width}x{height}");
+
+        // 适窗 0 EV 底图缺失：把全尺寸 0 EV 底图面积采样到适窗尺寸并驻留。
+        // execute_plan 对纯曝光只做 scale_window（曝光不进 SampleStage），输入是 0 EV
+        // 图，输出自然是 0 EV 适窗图。首次一次 119ms，之后每帧省掉。
+        {
+            let mut fit = lock(&self.fit_base_cache)?;
+            if fit.get(&fit_key).is_none() {
+                let Ok(scaled) = execute_plan(plan, &base.image, self.budget.config().max_pixels)
+                else {
+                    return Ok(None);
+                };
+                if fit.insert(&fit_key, scaled).is_err() {
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(fit_base) = lock(&self.fit_base_cache)?.get(&fit_key) else {
+            return Ok(None);
+        };
+
+        // 每帧：clone 适窗小底图 → 施加一次增益 → 申请与输出匹配的租约。
+        let mut image = fit_base.image.clone();
+        let ev = plan.develop_inputs().exposure_ev;
+        let exposure = exposure_plan(source, ev)?;
+        exposure.apply_working(&mut image);
+        let needed = ResourceBudget::estimate_work_bytes(image.width(), image.height())?;
+        let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+            return Ok(None);
+        };
+        Ok(Some(RenderedWork {
+            image,
+            _lease: Some(lease),
+        }))
+    }
+
+    /// V3-01/T01：普通图从曝光前底图派生当前工作图。
+    ///
+    /// 普通图工作图 = `normalize(0 EV) + 一次线性增益`（见 `working_with_axes`）。
+    /// 底图按 `base_develop_key` 缓存（不含 EV），改曝光只 clone 底图并施加一次增益，
+    /// 省掉整图解码。任何预算／缓存失败返回 `Ok(None)`，调用方原样回退到解码路径。
+    /// 增益与 `develop_with_lease` 共用同一个 `ExposurePlan`，逐字节等价，且仍只生效一次。
+    fn derive_ordinary_working(
+        &self,
+        source: &SourceRef,
+        bytes: &VerifiedBytes,
+        plan: &lumicraft_core::RenderPlan,
+        develop_key: &str,
+    ) -> Result<Option<Arc<CachedImage>>, ServiceError> {
+        // 只对大图启用底图复用：小图的整图解码本就亚毫秒，缓存没有收益，反而多驻留
+        // 一份工作图、改变小预算诊断路径的占用时序。目标场景是约两千万像素的大图。
+        const BASE_CACHE_MIN_PIXELS: u64 = 1_000_000;
+        debug_assert_eq!(source.source_kind(), lumicraft_core::SourceKind::Ordinary);
+
+        let pixels =
+            u64::from(source.effective_size.0).saturating_mul(u64::from(source.effective_size.1));
+        if pixels < BASE_CACHE_MIN_PIXELS {
+            return Ok(None);
+        }
+
+        // 预算不足自然降级：底图 insert、派生 clone 的 try_acquire 与工作图
+        // insert_with_lease 三处都已在失败时返回 None 回退既有解码路径，无需在此预判
+        // （预判会把正常的 LRU 腾退误判为额度不足，反而使大图永远走不成快路径）。
+
+        let base_key = plan.snapshot.base_develop_key();
+
+        // 取出（必要时先解码）0 EV 全尺寸底图。
+        let Some(base) = self.ensure_ordinary_base(source, bytes, &base_key)? else {
+            return Ok(None);
+        };
+
+        // 取出底图 → clone → 施加一次增益 → 以 develop_key 入显影缓存。
+        let mut image = base.image.clone();
+        let ev = plan.develop_inputs().exposure_ev;
+        let exposure = exposure_plan(source, ev)?;
+        exposure.apply_working(&mut image);
+        let needed =
+            ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
+        let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+            return Ok(None);
+        };
+        match lock(&self.cache)?.insert_with_lease(develop_key, image, lease) {
+            Ok(shared) => Ok(Some(shared)),
+            Err(_) => Ok(None),
+        }
     }
 
     /// The caller retains the decode-sample allowance until this returns. The

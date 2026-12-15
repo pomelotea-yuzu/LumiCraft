@@ -917,8 +917,42 @@ pub fn prod_frame_ack(state: State<'_, ProdState>, key: String) -> bool {
     state.service.release_frame(&key)
 }
 
+/// V3-01/R2：预览超时后的服务端仲裁。只对**已经交给传输层**（`hold_frame` 登记到
+/// frame_ledger）、且超过窗口仍未 ACK 的帧判到期并隔离；后台仍在排队／计算的慢请求
+/// 尚未登记帧包，不会被误判为传输失联，实例保持可用、允许重试。
+///
+/// 返回 `{ expired, quarantined, outstanding }`：expired 为本次新到期的帧数
+/// （>0 表示确有帧包交出后未应答）；quarantined 为仲裁后的隔离位。
+#[tauri::command]
+pub fn prod_frame_probe(state: State<'_, ProdState>) -> serde_json::Value {
+    // 用与前端 withPreviewDeadline 默认截止一致的窗口（15s）：只有登记满窗口仍未
+    // 确认才算真失联。后台计算慢不登记帧包，这里不会命中。
+    let expired = state
+        .service
+        .expire_stale_frames(std::time::Duration::from_secs(15));
+    let quarantined = state.service.frames_quarantined();
+    let _ = append_line(
+        &state.log_dir,
+        "production.jsonl",
+        &json!({
+            "event": "frame_probe",
+            "expired": expired,
+            "quarantined": quarantined,
+            "outstanding": state.service.frame_lease_outstanding(),
+        })
+        .to_string(),
+    );
+    json!({
+        "expired": expired,
+        "quarantined": quarantined,
+    })
+}
+
 /// C31/T08：真实封包从未到达前端时隔离本实例，此后不再接纳新帧。
 /// 不释放任何在途租约；返回调用前是否已经隔离（幂等）。
+///
+/// V3-01/R2：常规超时路径改走 `prod_frame_probe` 仲裁；本命令保留给 C31/C32 既有
+/// 针对性测试与前端明确判定"封包确已丢失"的场景，不再由普通预览超时直接调用。
 #[tauri::command]
 pub fn prod_frame_quarantine(state: State<'_, ProdState>) -> bool {
     let was_quarantined = state.service.quarantine_frames();

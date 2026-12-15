@@ -260,19 +260,50 @@ pub fn prod_viewport_publish(
 }
 
 /// 6.2：返回 4 字节小端元数长度 + JSON + RGBA8；控制消息永不带像素。
+///
+/// V3-01/T03：异步命令。同步命令在主线程执行，成像／封包会把整个界面冻住；
+/// 这里在主线程只做快速门禁，取票→执行→编码→封包移入 `spawn_blocking`，
+/// 界面线程只派发工作与显示结果（service 内部锁与 C32 准入负责并发安全）。
 #[tauri::command]
-pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Response, String> {
-    // C31/T08：真实封包从未应答的实例不再接纳新帧；在途租约不靠超时归还。
+pub async fn prod_preview(
+    state: State<'_, ProdState>,
+    req: PreviewReq,
+) -> Result<Response, String> {
+    // 主线程快速门禁：真实封包从未应答的实例不再接纳新帧；在途租约不靠超时归还。
     if state.service.frames_quarantined() {
         return Err(state.fail(ServiceError::FrameQuarantined));
     }
-    let request_us = c12_trace_enabled().then(|| state.process_us());
     state
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
     if req.width == 0 || req.height == 0 || req.width > 16_384 || req.height > 16_384 {
         return Err(state.fail(ServiceError::Fault("invalid_viewport")));
     }
+
+    // clone 出 'static 依赖进后台；State<'_> 借用不能直接进 spawn_blocking。
+    let service = Arc::clone(&state.service);
+    let log_dir = state.log_dir.clone();
+    let origin = Arc::clone(&state.clock_origin);
+    let request_us = c12_trace_enabled().then(|| state.process_us());
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        prod_preview_blocking(&service, &log_dir, origin.as_ref(), request_us, req)
+    })
+    .await
+    .map_err(|_| ServiceError::Fault("preview.worker"))
+    .and_then(|outcome| outcome);
+
+    outcome.map_err(|e| state.fail(e))
+}
+
+/// 预览的取票→执行→编码→封包（阻塞部分）。不含任何 `State<'_>` 借用；错误以
+/// `ServiceError` 返回，由 async 壳统一 `state.fail` 记录稳定码。
+fn prod_preview_blocking(
+    service: &lumicraft_service::EditorService,
+    log_dir: &std::path::Path,
+    origin: &Instant,
+    request_us: Option<u64>,
+    req: PreviewReq,
+) -> Result<Response, ServiceError> {
     // 预览不写视图：只认已经发布的那一份代次与几何。
     let viewport = viewport_of(&req.viewport);
     let published = lumicraft_service::PublishedView {
@@ -294,7 +325,7 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
             width: req.width,
             height: req.height,
         }),
-        _ => return Err(state.fail(ServiceError::Fault("unknown_view_mode"))),
+        _ => return Err(ServiceError::Fault("unknown_view_mode")),
     };
     let observation = match req.mode.as_str() {
         "cropview" => Observation::CropTool,
@@ -305,26 +336,22 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
     };
     // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，
     // 服务侧再核一次（旧 G／O 一律拒绝，不拿旧尺寸钳新视口）。
-    let task = match state
-        .service
-        .request_preview_composed(
-            req.seq,
-            published,
-            target,
-            observation,
-            &req.composition_id,
-            req.edit_generation,
-        )
-        .map_err(|e| state.fail(e))?
-    {
+    let task = match service.request_preview_composed(
+        req.seq,
+        published,
+        target,
+        observation,
+        &req.composition_id,
+        req.edit_generation,
+    )? {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
     };
     if observation == Observation::After && req.mode == "full100" {
         super::fix07_probe::record_ticket(&format!("ticket-{}", req.seq), || {
-            let variant = state.service.variant_info();
-            let confirmed = state.service.revision() == Some(task.snapshot.revision)
-                && state.service.render_generation() == Some(task.identity.edit_generation)
-                && state.service.draft_document().is_none();
+            let variant = service.variant_info();
+            let confirmed = service.revision() == Some(task.snapshot.revision)
+                && service.render_generation() == Some(task.identity.edit_generation)
+                && service.draft_document().is_none();
             Some(json!({
                 "requestSeq": task.seq,
                 "sourceId": task.identity.source_id,
@@ -337,16 +364,14 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         });
     }
     let started = Instant::now();
-    let outcome = state.service.execute_preview(&task);
+    let outcome = service.execute_preview(&task);
     // 无论成功失败都要把票交还状态机，否则一次失败会让后续请求永远排在待处理槽里。
     // 帧按值交还，从接纳事件里取回；不再克隆整帧。
     let completion = match outcome {
-        Ok(frame) => state.service.complete_preview(task.token, Ok(frame)),
+        Ok(frame) => service.complete_preview(task.token, Ok(frame)),
         Err(error) => {
-            let _ = state
-                .service
-                .complete_preview(task.token, Err(error.clone()));
-            return Err(state.fail(error));
+            let _ = service.complete_preview(task.token, Err(error.clone()));
+            return Err(error);
         }
     };
     let result = completion
@@ -356,18 +381,13 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
             PreviewEvent::FrameAccepted(frame) => Some(frame),
             _ => None,
         })
-        .ok_or_else(|| state.fail(ServiceError::Fault("frame_not_accepted")))?;
+        .ok_or(ServiceError::Fault("frame_not_accepted"))?;
     let pixels = result.pixels;
     let accepted = task.identity.view_generation == req.view_generation;
-    let source_id = state
-        .service
-        .open_info()
-        .map(|i| i.source_id)
-        .unwrap_or_default();
+    let source_id = service.open_info().map(|i| i.source_id).unwrap_or_default();
     // 帧携带**它自己那份**构图：从这次渲染的快照派生，而不是再读一次账本，
     // 否则并发提交时帧会声称属于一个它并没有画过的几何。
-    let extent = state
-        .service
+    let extent = service
         .open_info()
         .map(|i| i.effective_size)
         .unwrap_or((0, 0));
@@ -389,7 +409,7 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
             observation,
         )
     })
-    .map_err(|e| state.fail(ServiceError::Document(e)))?;
+    .map_err(ServiceError::Document)?;
     // FIX08/R03：帧自证"是不是修边可接笔的工具帧"。只有 edge-tool 观察帧是工具帧；
     // 合成帧即便同修订也带 has_layer_transform（照片层非默认变换时），修边一律不接源落点。
     let is_tool = observation == Observation::EdgeTool;
@@ -426,30 +446,26 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
         } else {
             lumicraft_service::FRAME_KIND_COMPOSITE.to_string()
         },
-        activation: state.service.activation_id(),
+        activation: service.activation_id(),
         revision: task.snapshot.revision,
         has_layer_transform: has_layer_transform && !is_tool,
     };
     let encode_started = Instant::now();
-    let packet = state
-        .service
-        .encode_frame(&meta, &pixels.rgba)
-        .map_err(|e| state.fail(e))?;
+    let packet = service.encode_frame(&meta, &pixels.rgba)?;
     let encode_us = encode_started.elapsed().as_micros() as u64;
     // C31/T08：租约按请求身份登记到待确认表，前端原始 invoke Promise 收全包后
     // 调用 prod_frame_ack 才归还；命令返回不等于已消费（D3/R02）。帧格式不变。
-    let bytes = state
-        .service
-        .hold_frame(packet, format!("preview:{}", req.seq));
+    let bytes = service.hold_frame(packet, format!("preview:{}", req.seq));
     if let Some(request_us) = request_us {
+        let response_us = u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
         let _ = append_line(
-            &state.log_dir,
+            log_dir,
             "c12-preview.jsonl",
             &json!({
                 "event": "frame",
                 "clock": "rust_instant_since_state_init_us",
                 "requestUs": request_us,
-                "responseUs": state.process_us(),
+                "responseUs": response_us,
                 "source": meta.source_id,
                 "seq": meta.seq,
                 "viewGeneration": meta.view_generation,
@@ -461,8 +477,8 @@ pub fn prod_preview(state: State<'_, ProdState>, req: PreviewReq) -> Result<Resp
                 "renderUs": meta.render_us,
                 "encodeUs": encode_us,
                 "frameBytes": bytes.len(),
-                "frameLeaseOutstanding": state.service.frame_lease_outstanding(),
-                "quarantined": state.service.frames_quarantined(),
+                "frameLeaseOutstanding": service.frame_lease_outstanding(),
+                "quarantined": service.frames_quarantined(),
             })
             .to_string(),
         );

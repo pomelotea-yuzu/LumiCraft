@@ -1438,3 +1438,117 @@ fn c23_develop_work_image_reject_records_site() {
     );
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// V3-01/R2：后台慢请求（帧包尚未交给传输层）不得被误判为传输失联而隔离实例；
+/// 只有已经登记到 `frame_ledger`、超过窗口仍未 ACK 的帧包才触发隔离。
+#[test]
+fn v3_01_only_registered_expired_frames_quarantine() {
+    use crate::budget::BudgetKind;
+
+    let service = EditorService::new();
+    // 没有任何登记：即使探测到期也不隔离（后台排队／计算中的慢请求）。
+    assert_eq!(service.expire_stale_frames(Duration::ZERO), 0);
+    assert!(!service.frames_quarantined(), "无已登记帧包时不得隔离实例");
+
+    // 登记一份帧包租约（模拟 hold_frame 之后、前端 ACK 之前）。
+    let lease = service
+        .budget()
+        .try_acquire(BudgetKind::PreviewFrame, 64)
+        .expect("帧租约");
+    service.hold_lease("preview:900".to_string(), lease);
+    assert_eq!(service.frame_pending(), 1);
+
+    // 窗口内（用足够大的 timeout）不隔离。
+    assert_eq!(service.expire_stale_frames(Duration::from_secs(3600)), 0);
+    assert!(!service.frames_quarantined());
+
+    // 到期仍未 ACK：隔离，且一次性（再探不再计数）。
+    assert_eq!(service.expire_stale_frames(Duration::ZERO), 1);
+    assert!(service.frames_quarantined(), "确已交出且未应答的帧才隔离");
+    assert_eq!(
+        service.expire_stale_frames(Duration::ZERO),
+        0,
+        "同一帧只隔离一次"
+    );
+    // 隔离不退租：真实未应答的租约留给旧进程退出回收（C31 语义）。
+    assert_eq!(service.frame_lease_outstanding(), 1);
+}
+
+/// V3-01/2.3：临时资源不足使预览失败时，已确认编辑与保存状态不变；释放后可重试，
+/// 重试不改编辑修订。乱序/旧帧由 generation 守卫与 frameRejection 处理（见本文件
+/// 既有 `expired_view...` 与前端 `frame_gate.test.js`）。
+#[test]
+fn v3_01_preview_resource_failure_keeps_edit_then_retries() {
+    use crate::budget::BudgetKind;
+
+    let d = dir("v3-01-recover");
+    let source = d.join("s.png");
+    std::fs::write(&source, png_2x2(&[40, 90, 130, 255])).unwrap();
+    // 帧预算 32B：2×2 帧需 16B（未硬超限），临时占 20B 后剩 12B → 短暂不足。
+    let service = EditorService::with_config(
+        BudgetConfig {
+            max_frame_bytes: 32,
+            ..BudgetConfig::default()
+        },
+        crate::faults::FaultInjector::none(),
+    );
+    service.open(&source).unwrap();
+    let _ = service.commit().unwrap();
+    let rev_before = service.revision();
+    let gen_before = service.render_generation();
+
+    // 临时占用使剩余额度不足一帧，模拟短暂资源不足（非硬超限）。
+    let occupant = service
+        .budget()
+        .try_acquire(BudgetKind::PreviewFrame, 20)
+        .expect("占用 20B");
+    let task = match service
+        .request_preview(
+            1,
+            viewport(),
+            RenderTarget::Fit {
+                width: 4,
+                height: 4,
+            },
+        )
+        .unwrap()
+    {
+        PreviewDecision::Start(t) => t,
+        PreviewDecision::Queue(_) => panic!("串行用例不该排队"),
+    };
+    let failed = service.execute_preview(&task).unwrap_err();
+    // 失败票也必须归还状态机，否则后续永远排队。
+    let _ = service.complete_preview(task.token, Err(failed));
+    assert_eq!(service.revision(), rev_before, "预览失败不得改已确认修订");
+    assert_eq!(
+        service.render_generation(),
+        gen_before,
+        "预览失败不得推进代次"
+    );
+
+    // 释放挤占后重试成功，且不新增修订。
+    drop(occupant);
+    let task2 = match service
+        .request_preview(
+            2,
+            viewport(),
+            RenderTarget::Fit {
+                width: 4,
+                height: 4,
+            },
+        )
+        .unwrap()
+    {
+        PreviewDecision::Start(t) => t,
+        PreviewDecision::Queue(_) => panic!("恢复后应可开跑"),
+    };
+    let frame = service.execute_preview(&task2).expect("恢复后重试成功");
+    let done = service.complete_preview(task2.token, Ok(frame));
+    assert!(
+        done.events
+            .iter()
+            .any(|e| matches!(e, PreviewEvent::FrameAccepted(_)))
+    );
+    assert_eq!(service.revision(), rev_before, "重试不新增修订");
+    std::fs::remove_dir_all(&d).ok();
+}

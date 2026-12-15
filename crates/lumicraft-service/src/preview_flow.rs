@@ -510,7 +510,11 @@ impl EditorService {
         let lease = self
             .budget
             .try_acquire(BudgetKind::PreviewFrame, expected)?;
+        // V3-01 诊断：把 sRGB 转换从 render 分开计时，定位帧耗时大头（默认关闭零开销）。
+        let srgb_ctx = TraceContext::source(task.identity.source_id.clone()).with_seq(task.seq);
+        let srgb_span = self.trace().timed("to_srgb8", srgb_ctx);
         let pixels = to_srgb8(&delivered.image, lumicraft_io::AlphaHandling::Keep);
+        drop(srgb_span);
         drop(delivered);
         if u64::try_from(pixels.rgba.len()).unwrap_or(u64::MAX) != expected {
             return Err(ServiceError::Fault("frame_length"));
