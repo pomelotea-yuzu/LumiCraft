@@ -1,6 +1,6 @@
 # C24 · V2 本机自用收尾 · 交接（2026-12-15）
 
-> 状态：**本机自用五组判据 T02–T08 已在同一 canonical Release 二进制上执行，GUI 93/93、门禁全绿。** 只记本人 Mac（macOS 27.2.1 / arm64 / Apple M5 Pro）本地构建的完成状态，不构成对外发布结论。旧失败、未测与阻塞项按 D4 原样保留，不代签 C23/C28/B11，不重跑历史全矩阵。执行事实见 [implementation/02](implementation/02-local-selfuse-run.md)，逐条证据见 `artifacts/c24-verification/`。
+> 状态：**本机自用五组判据 T02–T08 已在同一 canonical Release 二进制上执行，GUI 93/93、门禁全绿；C24-04 遗留的 RSS 腿已由用户本人 Mac 前台复核取得一轮 v1.2 达标证据（14/14）。** 只记本人 Mac（macOS 27.2.1 / arm64 / Apple M5 Pro）本地构建的完成状态，不构成对外发布结论。旧失败、未测与阻塞项按 D4 原样保留，不代签 C23/C28/B11，不重跑历史全矩阵。执行事实见 [implementation/02](implementation/02-local-selfuse-run.md)，逐条证据见 `artifacts/c24-verification/`。
 
 ## 身份与构建
 
@@ -21,12 +21,12 @@
 ## 已知限制与边界（原样保留，不冒充通过）
 
 1. **C23-02 RAW 100% EV `269 > 246 ms` 未通过**：用户已决定接受。本机 100% 拖动 2.57s 响应、确认末值落档，无可复现的实际使用阻断，按 D4 作已知性能限制保留；不重开 C23、不刷轮、不改门槛。
-2. **RSS 尾/峰采样 blocked**：需 `ps`/`sandbox-exec`，agent 沙箱拒绝。按 C23 v1.2 有效轮语义交用户本机前台复核；本机不新判工程轮、不推广到其它机型。
+2. **RSS 尾/峰采样（已由用户本机前台复核）**：因 `ps`/`sandbox-exec` 在 agent 沙箱被拒，用户在本人 Mac 前台、干净窗口以冻结候选 `adaa8f72…` 跑 v1.2 混合串，取得**一轮有效且双项达标**（14/14 checks；峰值 2.197 GiB ≤ 3.5 GiB，尾/峰 50.45% ≤ 65%，392 点覆盖批终 +10 s），见 `artifacts/c24-verification/rss-frontstage-recheck.md`。按 C23 v1.2「任一有效轮双项达标即过」该腿达标；但 C23 历史轮（47.11% 过 / 66.03% 败 / 54.62% 异候选）原样保留，不重打分、不改写 C23-02 归档结论、不推广到其它机型。该轮 `webRssKiB=null`（禁网下 WebContent 无唯一归属，按口径不写零），v1.2 判据只核 App RSS，不依赖该项。
 3. **B11 点调色/全质感组、C28-01 模糊/过曝/相似、C12 独立新手（L02）** 等旧状态按 D4 原样保留，不因本次抽检改签。
 4. **FIX08 R01 四类见证裁片逐帧 + 准确帧/独立 PNG 零差**：维持 blocked（C19 替代路径），冷开主体裁切链路与出片见证已过，零差硬判据由 C19/C31 既有像素测试覆盖，本次不重跑、不代签。
 5. **写失败原票同会话重试成功后半腿**：故障注入在进程启动时一次性生效，同会话重试仍失败已在 GUI 验证；重试成功后半腿由 `ui04_retry.rs`/`edit_session.rs` 服务级覆盖，未在本机 GUI 单列。
 6. 只记本机自用完成。其他机型、最低支持档、签名公证、独立新手测试不适用：既不记通过，也不产生对外支持或发布结论。
 
-## 归档说明
+## 归档与后续补记
 
-增量规范按 openspec 工作流并入 `openspec/specs/`、change 移入 `archive/` 由用户确认后执行；本交接先留在活动 change 目录，不擅自归档或提交（未经指示不 push/tag）。
+增量规范已并入 `openspec/specs/macos-launch-candidate/spec.md`，change 已移入 `archive/`，索引（README/AGENTS）已更新，本地提交 `5fd0e12`（未 push）。RSS 前台复核证据为归档后补记，登记于 `artifacts/c24-verification/rss-frontstage-recheck.md`，仅更新本交接的边界状态，不改判据、不重打分。

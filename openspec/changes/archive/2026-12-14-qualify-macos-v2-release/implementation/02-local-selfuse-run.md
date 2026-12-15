@@ -39,3 +39,4 @@ GUI 记录合计 **93/93**（8 个 case 文件，均同一二进制）。逐条�
 
 - FIX08 R02 失联→错件→正确重连→冷开→出片：`artifacts/fix08-verification/gui/relink-run/result.json` **18/18**，同一二进制；C24 只做写失败这条未覆盖腿。
 - C29 备份内容/冲突矩阵、C30/C31/C32 架构判据、C32 `ui04_retry.rs`/`edit_session.rs` 原票重试与发布交界、C12 20 张原生 Full PNG/未选对照：按 D2 复用，未重跑。
+- **RSS 腿（归档后补记，2026-12-15 11:47）**：`ps`/`sandbox-exec` 在 agent 沙箱被拒，用户在本人 Mac 前台、干净窗口以冻结候选 `adaa8f72…` 跑 v1.2 混合串 + verify，得一轮 14/14（峰值 2.197 GiB ≤3.5 GiB、尾/峰 50.45% ≤65%、392 点覆盖批终+10s）；`webRssKiB=null`（禁网无唯一 WebContent 归属，按口径不写零，v1.2 判据不依赖）。证据 `artifacts/c24-verification/rss-frontstage-recheck.md`，run 目录 `artifacts/c33-verification/short-trace/mixed-c24-recheck-20261215-114731/`。C23 历史轮不重打分、不改判。
