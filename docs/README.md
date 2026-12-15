@@ -1,32 +1,20 @@
-# docs/ · 文档地图
+# LumiCraft V3 文档
 
-结构参照 `../dsh-cona` 的文档分层。未定稿内容使用 `yyyy-mm-dd-<english-name>.md`，确定后升为无日期定稿并同步更新引用。
+从用户确认的方向开始规划。V3 之前的资料保留在原位置，不列入当前索引，也不作为设计、实施或验收依据。
 
-## 入口
+## 产品与调研
 
-- [已定决策](knowledge/decisions.md)：当前方向、有效边界与被替代内容。
-- [桌面编辑实验结论](knowledge/desktop-editing-feasibility.md)：C02 实测、适用边界与各阶段要补的验证。
-- [V1 软件架构](architecture/2026-12-01-macos-editor-architecture-v1.md)：从编辑、渲染到保存与交付，包含 L01–L11 × C01–C12 对照。
-- [V2 首版架构与功能](architecture/macos-v2-architecture-and-features.md)：首版定稿，包含十个模块、必做架构与放行条件。
-- [V2 Change 清单](engineering/2026-12-06-macos-v2-change-plan.md)：按定稿拆分功能与架构的实施责任、依赖和验收（候选，待审）。
-- [首发功能与验收](product/2026-11-30-launch-scope-and-acceptance.md)：macOS 首发范围、工作区与真实修片任务。
-- [首发路线图](engineering/2026-11-30-macos-launch-roadmap.md)与 [Change 清单](engineering/2026-11-30-macos-launch-change-plan.md)：M0–M3 的交付顺序与依赖。
-- [开发流程](development/workflow.md)：change 双审、归档、门禁与提交规范。
-- [调研索引](research/README.md)：公开资料与开源实现的调研结论。
+- [继续上次讨论](product/v3-positioning.md#规划进度)查看当前模块、尚未回答的问题和后续讨论顺序。
+- [产品定位与规划草案](product/v3-positioning.md)列出已确认的创作重点、离线使用要求和五组共 20 个功能模块。
+- [UI 与交互设计基准](product/v3-positioning.md#第三块-ui-与交互)记录已确认的 V3 原型、三个工作区的布局与操作反馈，以及待细化的交互。
+- [画质与算法规划](product/v3-positioning.md#第四块-画质与算法)从 RAW 显影起点讲到人像精修、合成与输出，列出各项画质取舍和评估方法。
+- [性能与技术架构](product/v3-positioning.md#第五块-性能与技术架构)记录[13 项规划决定](product/v3-positioning.md#第五块性能与架构取舍)，区分优化目标、实测数据和待验证的画布方案。
+- [Apple 图像处理与 AI 接口](research/2026-12-15-apple-imaging-apis.md)汇总官方接口、本机样片结果与待验证的技术选择。
+- [实时预览性能调研](research/2026-12-15-preview-latency.md)区分照片生成慢与控件响应慢，记录曝光调整时工作图缓存失效的影响。
 
-## 目录职责
+## 开发与交付
 
-| 目录 | 内容 |
-| --- | --- |
-| `knowledge/` | 决策索引与踩坑记录，只写结论，不写过程 |
-| `architecture/` | 引擎与工程结构设计 |
-| `product/` | 场景、参数、交互与范围 |
-| `engineering/` | 路线图、里程碑、质量与性能目标 |
-| `development/` | 协作流程、门禁、发布 |
-| `research/` | 公开资料、论文与开源实现的调研索引（材料本身不进本仓库） |
-
-## 命名
-
-- 草案：`yyyy-mm-dd-<english-name>.md`。
-- 定稿：去掉日期前缀，并更新所有引用。
-- `README.md`、模板文件与 OpenSpec 结构名不受日期规则影响。
+- [第六块 · Change 规划](engineering/v3-change-plan.md)优先[解决修图卡顿](engineering/v3-change-plan.md#61-先解决修图卡顿)，仍不跟手就试换方案。其余 Change 留待实机复测后再讨论。
+- [V3 开发流程](development/workflow.md)说明 Change 如何设计、审阅、验证和交付。
+- [开发目录](development/README.md)说明源码、测试输入、构建缓存和本机产物放在哪里。
+- [Change 索引](../openspec/changes/README.md)与[能力规范](../openspec/specs/README.md)仅列 V3 条目。

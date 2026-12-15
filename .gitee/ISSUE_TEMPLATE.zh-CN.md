@@ -11,4 +11,3 @@
 ## 确认
 
 - [ ] 未包含凭据或本机私有路径
-- [ ] 已读 docs/knowledge/decisions.md 的已定决定

@@ -1,31 +1,18 @@
 # LumiCraft
 
-LumiCraft 的首发目标是一款**打开就能修的轻量 macOS 修图软件**：独立修完一张，也能按项同步并交付一组。不用先建项目、登录或下载模型；保存的是编辑，原片不动。它不以替代完整的专业摄影套件为目标。
+LumiCraft 是一款面向 macOS 的综合型专业修图软件。V3 规划覆盖 RAW 显影与调色、人像精修、局部调整、图层合成和批量出片。轻量只指安装包体积。AI 优先使用本机能力，允许接入可选的外部服务。
 
-## 状态
+## V3 规划
 
-Tauri + Rust 桌面原型已验证视口预览、后台导出和已测样片的真实 RAW 显影；正式编辑器尚未发布。实验组合不等于首发支持清单。见[原型运行方法](apps/desktop/README.md)和[实验结论](docs/knowledge/desktop-editing-feasibility.md)。
+当前正在梳理功能与改进。规划中的能力不代表已经交付。
 
-## 首版设计
-
-- 一个本地工作区：打开单张直接编辑，打开文件夹也能看大图、切换照片和选择导出范围。
-- Rust 保存每张照片的非破坏编辑；预览和导出共用同一份成像计划。
-- 先做好运行、操作和依赖三个层面的轻量；完整图库、项目管理、云同步、插件和 AI 不作为首发前置。
+- [产品定位与功能讨论清单](docs/product/v3-positioning.md)
+- [Apple 图像处理与 AI 接口调研](docs/research/2026-12-15-apple-imaging-apis.md)
+- [V3 文档索引](docs/README.md)
 
 ## 开发检查
 
-```bash
-./scripts/check.sh
-```
-
-## 文档
-
-- [首发定位、能力与验收](docs/product/2026-11-30-launch-scope-and-acceptance.md)
-- [macOS 首发路线图](docs/engineering/2026-11-30-macos-launch-roadmap.md)
-- [首版软件架构](docs/architecture/2026-12-01-macos-editor-architecture-v1.md)
-- [已定决策](docs/knowledge/decisions.md)
-- [开发流程](docs/development/workflow.md)
-- [开发目录、生成产物与清理约定](docs/development/README.md#目录与文件落点)
+按 [V3 开发流程](docs/development/workflow.md#精简验收)，单个任务按需检查，整个 Change 收尾时统一跑一次全量 `./scripts/check.sh`。
 
 ## 许可
 

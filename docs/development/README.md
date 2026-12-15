@@ -1,6 +1,6 @@
 # development/ · 协作流程
 
-- [workflow.md](workflow.md)：Change 双审、归档、门禁与提交规范。
+- [V3 开发流程](workflow.md)说明怎样规划 Change、开展一次独立审阅并归档。
 
 ## 目录与文件落点
 

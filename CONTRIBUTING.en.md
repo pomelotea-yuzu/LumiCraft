@@ -1,21 +1,10 @@
 # Contributing
 
-## Before committing
+## V3 change workflow
 
-```bash
-./scripts/check.sh
-```
+When work on a change begins, write the OpenSpec proposal, design, tasks and delta specs following the [V3 workflow](docs/development/workflow.md). One independent agent reviews the design before implementation. Keep the review and the author's responses together in `review.md`. Consider a second look only if the design changes substantially.
 
-The gate runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` and repository hygiene checks.
-
-## Change workflow
-
-1. Create `openspec/changes/<yyyy-mm-dd>-<english-name>/` with `proposal.md`, `design.md`, `tasks.md` and `specs/<capability>/spec.md`.
-2. Do not commit immediately: a non-author reviews it and writes `review.md` inside the change.
-3. The author revises and records the rationale in `review-response.md`.
-4. After both reviews, commit; then merge the delta spec into `openspec/specs/` and move the change into `openspec/changes/archive/`.
-
-See [docs/development/workflow.md](docs/development/workflow.md).
+Use targeted checks during individual tasks. Run the full `./scripts/check.sh` once when the whole change is ready. Developers own testing, fixes and retesting. Verify that users can complete the intended task through the normal interface before delivery. Ask for help only with steps that genuinely require the user.
 
 ## Code rules
 

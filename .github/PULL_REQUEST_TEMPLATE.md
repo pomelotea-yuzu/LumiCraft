@@ -4,12 +4,12 @@
 
 ## 关联 change
 
-- [ ] `openspec/changes/<name>/` 已建立或已归档
-- [ ] 双审完成（`review.md` / `review-response.md`）
+<!-- 如有关联的 OpenSpec Change，链接其目录即可。审阅意见和处理结果见其中的 review.md。 -->
 
 ## 自检
 
-- [ ] `./scripts/check.sh` 通过
+<!-- 简述验证过的操作。整个 Change 收尾时附一次 ./scripts/check.sh 的结果。 -->
+
 - [ ] 参数 key 是否改名（若改，说明迁移方案）
 - [ ] 预览与导出是否仍走同一份 op 列表
 - [ ] 是否引入新依赖（许可证、用途）

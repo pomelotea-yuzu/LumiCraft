@@ -1,21 +1,10 @@
 # 贡献指南
 
-## 提交前
+## V3 变更流程
 
-```bash
-./scripts/check.sh
-```
+轮到某个 Change 时，按 [V3 开发流程](docs/development/workflow.md) 编写 OpenSpec 提案、设计、任务和增量规范。实施前由一位非作者 Agent 审阅一次。审阅意见和作者的处理结果共用 `review.md`，只有方案发生重大变化时才考虑复审。
 
-门禁包含 `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test` 与仓库洁净度检查。
-
-## 变更流程
-
-1. 在 `openspec/changes/<yyyy-mm-dd>-<english-name>/` 新建 change：`proposal.md`、`design.md`、`tasks.md`、`specs/<capability>/spec.md`。
-2. 写完不立即提交，交非作者 Agent 审阅，结果写入该 change 的 `review.md`。
-3. 作者逐条修订，并在 `review-response.md` 记录处理依据。
-4. 双审确认后再提交；完成后把增量 spec 并入 `openspec/specs/`，change 移入 `openspec/changes/archive/`。
-
-详见 [docs/development/workflow.md](docs/development/workflow.md)。
+单个任务按需做针对性检查，整个 Change 收尾时统一跑一次全量 `./scripts/check.sh`。开发者负责测试、修复和复测，交付前从正常入口确认功能可直接使用。仅在确实无法代办时请用户协助完成必要步骤。
 
 ## 代码约定
 
