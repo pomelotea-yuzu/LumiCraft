@@ -2044,7 +2044,7 @@ fn fit_rotated(
                 }
             }
         }
-        write_band_output(&acc, start, end, ow as usize, &mut data, stride);
+        write_band_output(&acc, start, end, ow as usize, &mut data, stride, 0);
         start = end;
     }
     WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
@@ -2288,18 +2288,47 @@ fn scale_window(
     // 每个输出像素覆盖到的源列区间先算一次：纵横独立，乘起来就是二维面积权重
     let col_spans = spans(window.width, ow);
     let band = fit_band_rows(ow, oh)?;
-    let mut sink = BandSink {
-        window,
-        out_height: oh,
-        col_spans: &col_spans,
-        data: &mut data,
-        stride,
-    };
+    // 预先切出行带边界。每条带的累加是独立的（见 accumulate_band 注释），
+    // 数据段互不重叠，可并行写。带内求和顺序不变，跨带也不改变任何输出值，
+    // 因此逐位结果与串行完全一致。
+    let mut bands: Vec<(u32, u32)> = Vec::new();
     let mut start = 0u32;
     while start < oh {
         let end = (start + band).min(oh);
-        accumulate_band(input, &mut sink, start..end, local, stage)?;
+        bands.push((start, end));
         start = end;
+    }
+    // 带宽由 FIT_BAND_BUDGET_BYTES 限制；并行线程数不超过带数，
+    // 总累加面预算与串行持平（每条带各自一份，但同时只有这些带）。
+    let mut failed = false;
+    std::thread::scope(|scope| {
+        let mut rest = data.as_mut_slice();
+        let mut handles = Vec::with_capacity(bands.len());
+        for (bs, be) in &bands {
+            let n = ((be - bs) as usize) * stride;
+            let (seg, tail) = rest.split_at_mut(n);
+            rest = tail;
+            let mut sink = BandSink {
+                window,
+                out_height: oh,
+                col_spans: &col_spans,
+                data: seg,
+                stride,
+                row_base: *bs,
+            };
+            handles.push(
+                scope.spawn(move || accumulate_band(input, &mut sink, *bs..*be, local, stage)),
+            );
+        }
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                _ => failed = true,
+            }
+        }
+    });
+    if failed {
+        return Err(ExecError::Overflow);
     }
     WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
 }
@@ -2311,6 +2340,8 @@ struct BandSink<'a> {
     col_spans: &'a [Span],
     data: &'a mut [f32],
     stride: usize,
+    /// data 若是按带切出的子切片，这里是该带首行的全局行号；整块缓冲为 0。
+    row_base: u32,
 }
 
 /// 累加一条目标行带：按源行、源列顺序把预乘贡献加到 32 B／像素的 `f64` 面，
@@ -2373,6 +2404,7 @@ fn accumulate_band(
         sink.col_spans.len(),
         sink.data,
         sink.stride,
+        sink.row_base,
     );
     Ok(())
 }
@@ -2450,7 +2482,7 @@ fn scale_window_detail(
                 }
             }
         }
-        write_band_output(&acc, start, end, ow as usize, &mut data, stride);
+        write_band_output(&acc, start, end, ow as usize, &mut data, stride, 0);
         start = end;
     }
     WorkingImage::from_samples(ow, oh, stride, data).map_err(|_| ExecError::Overflow)
@@ -2469,13 +2501,16 @@ fn write_band_output(
     width: usize,
     data: &mut [f32],
     stride: usize,
+    row_base: u32,
 ) {
     for (band_row, oy) in (band_start..band_end).enumerate() {
         for (ox, cell) in acc[band_row * width..(band_row + 1) * width]
             .iter()
             .enumerate()
         {
-            let o = oy as usize * stride + ox * SAMPLES_PER_PIXEL;
+            // row_base=0 表示 data 是整块缓冲；并行时 data 是按带切出的子切片，
+            // 传 band_start 使索引起于子带第 0 行。两种情形写出的字节完全相同。
+            let o = (oy - row_base) as usize * stride + ox * SAMPLES_PER_PIXEL;
             let pa = cell[3];
             if pa == 0.0 {
                 // 全透明：按约定 RGBA 归零，不留"透明下藏色"

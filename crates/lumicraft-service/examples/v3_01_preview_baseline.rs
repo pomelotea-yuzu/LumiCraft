@@ -479,6 +479,94 @@ fn check_session_isolation(log: &mut Log, raw_a: &Path, raw_b: &Path) {
     assert!(cross_distinct, "两张不同 RAW 的帧不得相同（串图）");
 }
 
+/// 带下游调整（饱和度）时连续改饱和度：定位"滑杆多了"的耗时落在哪个阶段。
+fn run_adjusted(log: &mut Log, path: &Path, tag: &str) {
+    use std::collections::HashMap;
+    let service = EditorService::new();
+    service
+        .open(path)
+        .unwrap_or_else(|e| panic!("打开 {tag}: {e}"));
+    let _ = service.commit().expect("快照");
+
+    // 先设一组下游调整（模拟用户已调过多个滑杆），再连续改饱和度。
+    service
+        .set_param("color.saturation", ParamValue::F32(0.1))
+        .expect("saturation");
+    service
+        .set_param("tone.contrast", ParamValue::F32(0.15))
+        .expect("contrast");
+    let _ = service.commit().expect("调整快照");
+    frame(&service, 1, 0.0); // 预热
+
+    let before: HashMap<&'static str, (u64, u64)> = service
+        .trace_summary()
+        .into_iter()
+        .map(|s| (s.stage, (s.count, s.total_micros)))
+        .collect();
+
+    let mut times = Vec::new();
+    let sats = [0.12_f32, 0.15, 0.18, 0.2, 0.22, 0.24, 0.26, 0.28, 0.3];
+    for (i, sat) in sats.iter().enumerate() {
+        let t = std::time::Instant::now();
+        service
+            .set_param("color.saturation", ParamValue::F32(*sat))
+            .expect("saturation");
+        let _ = service.commit().expect("快照");
+        let task = match service
+            .request_preview(
+                100 + i as u64,
+                viewport(),
+                RenderTarget::Fit {
+                    width: 853,
+                    height: 1280,
+                },
+            )
+            .expect("请求")
+        {
+            PreviewDecision::Start(t) | PreviewDecision::Queue(t) => t,
+        };
+        let _ = service.execute_preview(&task).expect("执行");
+        times.push(t.elapsed().as_micros() as u64);
+    }
+    let med = median(&times);
+    log.emit(
+        "adjusted_summary",
+        &json!({
+            "kind": tag, "medianUs": med,
+            "samples": times.iter().map(|t| t / 1000).collect::<Vec<_>>(),
+        }),
+    );
+
+    let after: HashMap<&'static str, (u64, u64)> = service
+        .trace_summary()
+        .into_iter()
+        .map(|s| (s.stage, (s.count, s.total_micros)))
+        .collect();
+    let mut rows: Vec<_> = after
+        .iter()
+        .filter_map(|(stage, (cnt, us))| {
+            let (c0, u0) = before.get(stage).copied().unwrap_or((0, 0));
+            let dc = cnt.saturating_sub(c0);
+            let du = us.saturating_sub(u0);
+            (dc > 0).then(|| (*stage, du.checked_div(dc).unwrap_or(0)))
+        })
+        .collect();
+    rows.sort_by_key(|(_, avg)| std::cmp::Reverse(*avg));
+    let breakdown: Vec<_> = rows
+        .iter()
+        .map(|(s, a)| json!({"stage": s, "avgUs": a}))
+        .collect();
+    println!(
+        "[{tag}] adjusted median={}ms stages={:?}",
+        med / 1000,
+        rows.iter().map(|(s, a)| (*s, a / 1000)).collect::<Vec<_>>()
+    );
+    log.emit(
+        "adjusted_stages",
+        &json!({"kind": tag, "stages": breakdown}),
+    );
+}
+
 fn main() {
     let base = root();
     // 允许用环境变量覆盖样片，便于复现"换图后连续拖动"的具体照片。
@@ -491,6 +579,7 @@ fn main() {
     let raw_check = std::env::args().any(|a| a == "--raw-check");
     let stages = std::env::args().any(|a| a == "--stages");
     let isolation = std::env::args().any(|a| a == "--session-isolation");
+    let adjusted = std::env::args().any(|a| a == "--adjusted");
     let log_name = if equiv {
         "preview-equivalence.jsonl"
     } else if raw_check {
@@ -499,6 +588,8 @@ fn main() {
         "preview-stages.jsonl"
     } else if isolation {
         "preview-session-isolation.jsonl"
+    } else if adjusted {
+        "preview-adjusted.jsonl"
     } else {
         "preview-baseline.jsonl"
     };
@@ -518,6 +609,11 @@ fn main() {
         let raw_b = base.join("datasets/raw-samples/_DSC3505.NEF");
         assert!(raw.exists() && raw_b.exists(), "两张 RAW 样片必须都在");
         check_session_isolation(&mut log, &raw, &raw_b);
+    } else if adjusted {
+        run_adjusted(&mut log, &jpeg, "jpeg");
+        if raw.exists() {
+            run_adjusted(&mut log, &raw, "raw");
+        }
     } else if raw_check {
         assert!(raw.exists(), "RAW 样片缺失: {}", raw.display());
         check_raw_correctness(&mut log, &raw);
