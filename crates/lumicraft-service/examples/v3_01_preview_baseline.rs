@@ -426,6 +426,59 @@ fn run_stages(log: &mut Log, path: &Path, tag: &str) {
     }
 }
 
+/// session worker 按内容身份隔离滤镜：同一进程内交替渲染两张不同 RAW，
+/// 回到同一张图同一 EV 时必须逐字节一致（不串图、不串滤镜参数）。
+fn check_session_isolation(log: &mut Log, raw_a: &Path, raw_b: &Path) {
+    let service = EditorService::new();
+
+    service
+        .open(raw_a)
+        .unwrap_or_else(|e| panic!("打开 A: {e}"));
+    let _ = service.commit().expect("A 快照");
+    let (_, _, _, a_first) = frame_pixels(&service, 1, 0.2);
+
+    // 切到 B 并渲染不同 EV——worker 内为 B 建独立 filter。
+    service
+        .open(raw_b)
+        .unwrap_or_else(|e| panic!("打开 B: {e}"));
+    let _ = service.commit().expect("B 快照");
+    let (_, _, _, b_frame) = frame_pixels(&service, 2, -0.3);
+
+    // 切回 A 再渲同一 EV——应命中 A 的缓存 filter 且参数正确复位。
+    service
+        .open(raw_a)
+        .unwrap_or_else(|e| panic!("切回 A: {e}"));
+    let _ = service.commit().expect("A 再快照");
+    let (_, _, _, a_again) = frame_pixels(&service, 3, 0.2);
+
+    let a_equal = a_first == a_again;
+    let diff = if a_equal {
+        0
+    } else {
+        a_first
+            .iter()
+            .zip(a_again.iter())
+            .filter(|(x, y)| x != y)
+            .count()
+    };
+    // 两张不同 RAW 的帧必须不同，否则说明串图。
+    let cross_distinct = b_frame != a_first;
+    log.emit(
+        "session_isolation",
+        &json!({
+            "sameRawSameEvIdentical": a_equal,
+            "diffBytes": diff,
+            "differentRawFramesDistinct": cross_distinct,
+            "bytesA": a_first.len(), "bytesB": b_frame.len(),
+        }),
+    );
+    assert!(
+        a_equal,
+        "切回同一 RAW 同一 EV 必须逐字节一致，差异 {diff} 字节"
+    );
+    assert!(cross_distinct, "两张不同 RAW 的帧不得相同（串图）");
+}
+
 fn main() {
     let base = root();
     let jpeg = base.join("datasets/proto-photos/DSC_0055.JPG");
@@ -433,12 +486,15 @@ fn main() {
     let equiv = std::env::args().any(|a| a == "--equiv");
     let raw_check = std::env::args().any(|a| a == "--raw-check");
     let stages = std::env::args().any(|a| a == "--stages");
+    let isolation = std::env::args().any(|a| a == "--session-isolation");
     let log_name = if equiv {
         "preview-equivalence.jsonl"
     } else if raw_check {
         "preview-raw-correctness.jsonl"
     } else if stages {
         "preview-stages.jsonl"
+    } else if isolation {
+        "preview-session-isolation.jsonl"
     } else {
         "preview-baseline.jsonl"
     };
@@ -454,7 +510,11 @@ fn main() {
         }),
     );
     assert!(jpeg.exists(), "JPEG 样片缺失: {}", jpeg.display());
-    if raw_check {
+    if isolation {
+        let raw_b = base.join("datasets/raw-samples/_DSC3505.NEF");
+        assert!(raw.exists() && raw_b.exists(), "两张 RAW 样片必须都在");
+        check_session_isolation(&mut log, &raw, &raw_b);
+    } else if raw_check {
         assert!(raw.exists(), "RAW 样片缺失: {}", raw.display());
         check_raw_correctness(&mut log, &raw);
     } else if stages {

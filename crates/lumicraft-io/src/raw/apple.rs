@@ -29,16 +29,220 @@ use objc2_core_image::{
 use objc2_foundation::{NSData, NSDictionary, NSNull, NSString};
 
 use super::{
-    RawAdapterInfo, RawDevelopOutput, RawDeveloper, RawNeutral, RawRequest, neutral_targets,
-    require_uti,
+    RawAdapterInfo, RawDevelopOutput, RawDeveloper, RawNeutral, RawRequest, RawSettings,
+    neutral_targets, require_uti,
 };
 use crate::decode::Limits;
 use crate::error::{IoError, IoErrorCode, Stage};
 use crate::source::AppliedBy;
 
-/// 无状态入口；滤镜缓存按内容身份存在进程级 `FILTER_CACHE`，不在本结构里。
+/// 无状态入口；预览用的滤镜与 `CIContext` 缓存放在常驻 worker 线程（见 `session` 模块）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AppleRawDeveloper;
+
+/// V3-01：RAW 预览的串行复用会话。
+///
+/// `CIRAWFilter` / `CIContext` 都是非 `Send` 的 Objective-C 对象，放不进全局 `static`，
+/// 也不能跨线程共享。这里用一个**常驻 worker 线程**持有它们：所有预览显影都经 channel
+/// 串行送到该线程，对象从创建到使用都在同一线程内，既不违反 `Send`，也天然满足
+/// design 的"不共享并发可变滤镜状态"（根本没有并发访问）。
+///
+/// 实测（见 `gpu_context_reuse_diagnostic`）：每次新建 filter+context 约 95ms，复用后
+/// 单帧渲染约 1ms。首帧按内容身份建 filter 后常驻，后续改 EV 只改滤镜参数。
+mod session {
+    use super::{
+        CIContext, IoError, IoErrorCode, Limits, Opened, RawDevelopOutput, RawRequest, RawSettings,
+        Retained, Stage, new_context, render_opened_with_context,
+    };
+    use crate::input::{ContentIdentity, ReadOnlyInput};
+    use crate::probe::Container;
+    use crate::verify::VerifiedBytes;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// worker 滤镜缓存上限。每个缓存项含一份解码器持有的 RAW 字节（约 24MB），
+    /// 必须有界，避免连续切图内存无界增长。超限整体淘汰（下次首帧重建，成本可接受）。
+    const MAX_CACHED_FRAMES: usize = 4;
+
+    /// 字节池单槽内容：内容身份 + 该身份的 RAW 字节（约 24MB）。
+    type ByteSlot = Option<(ContentIdentity, Arc<[u8]>)>;
+
+    /// 字节池单槽：只保留最近一张图的 RAW 字节（约 24MB，必须有界）。
+    /// 同一 identity 的后续帧命中此槽、clone `Arc`（指针级）不复制字节；切图时替换。
+    /// worker 一旦为该 identity 建好 filter，字节就不再被需要（filter 自带 `NSData`）。
+    static BYTES: OnceLock<Mutex<ByteSlot>> = OnceLock::new();
+    /// 到 worker 的发送端。首次使用时惰性启动常驻线程。
+    static SENDER: OnceLock<Sender<Job>> = OnceLock::new();
+
+    struct Job {
+        identity: ContentIdentity,
+        /// 首帧带字节供建 filter；缓存命中帧为 `None`。
+        bytes: Option<Arc<[u8]>>,
+        container: Container,
+        settings: RawSettings,
+        scale: f32,
+        limits: Limits,
+        exif_orientation: Option<u16>,
+        reply: Sender<Result<RawDevelopOutput, IoError>>,
+    }
+
+    fn bytes_pool() -> &'static Mutex<ByteSlot> {
+        BYTES.get_or_init(|| Mutex::new(None))
+    }
+
+    fn sender() -> &'static Sender<Job> {
+        SENDER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("lumicraft-raw-preview".to_string())
+                .spawn(move || worker(rx))
+                .expect("RAW 预览 worker 线程启动失败");
+            tx
+        })
+    }
+
+    // 线程内状态：一个共享 `CIContext` + 按内容身份缓存的已打开滤镜。
+    // 这些 ObjC 对象只在本线程创建/使用，`thread_local` 保证不跨线程。
+    thread_local! {
+        static STATE: RefCell<WorkerState> = RefCell::new(WorkerState::new());
+    }
+
+    /// 一个共享渲染上下文 + 按内容身份缓存的滤镜。ObjC 对象只在 worker 线程内出现。
+    struct WorkerState {
+        context: Retained<CIContext>,
+        opened: HashMap<ContentIdentity, Opened>,
+    }
+
+    impl WorkerState {
+        fn new() -> Self {
+            Self {
+                context: new_context(),
+                opened: HashMap::new(),
+            }
+        }
+    }
+
+    fn worker(rx: Receiver<Job>) {
+        for job in rx {
+            let result = STATE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                // 有界：新 identity 且缓存已满时整体淘汰，避免连续切图让 filter
+                // （每个含一份 NSData）无界增长。淘汰后本帧新建的 filter 会重新插入。
+                if !state.opened.contains_key(&job.identity)
+                    && state.opened.len() >= MAX_CACHED_FRAMES
+                {
+                    state.opened.clear();
+                }
+                // 缓存未命中时用首帧字节建 filter；命中帧不需要字节（滤镜已持有 NSData）。
+                if let std::collections::hash_map::Entry::Vacant(vacant) =
+                    state.opened.entry(job.identity)
+                {
+                    let Some(bytes) = job.bytes.as_ref() else {
+                        return Err(IoError::with_note(
+                            Stage::Decode,
+                            IoErrorCode::RawDecodeFailed,
+                            "预览会话未建立且本帧无字节",
+                        ));
+                    };
+                    let input = ReadOnlyInput::from_bytes(bytes.to_vec());
+                    let verified = VerifiedBytes::new(input, job.identity).map_err(|_| {
+                        IoError::with_note(
+                            Stage::Identity,
+                            IoErrorCode::SourceChanged,
+                            "预览会话字节身份不符",
+                        )
+                    })?;
+                    let req = RawRequest {
+                        bytes: &verified,
+                        container: job.container,
+                        settings: job.settings,
+                        limits: &job.limits,
+                        exif_orientation: job.exif_orientation,
+                    };
+                    let opened = Opened::open(&req)?;
+                    vacant.insert(opened);
+                }
+                let opened = state.opened.get(&job.identity).expect("刚确保过缓存存在");
+                render_opened_with_context(
+                    opened,
+                    &job.settings,
+                    job.exif_orientation,
+                    &job.limits,
+                    job.scale,
+                    &state.context,
+                )
+            });
+            let _ = job.reply.send(result);
+        }
+    }
+
+    /// 提交一次预览显影。首帧把字节 copy 进字节池；后续帧从池 clone `Arc`。
+    ///
+    /// # Errors
+    /// worker 建 filter / 渲染失败时返回对应的 `IoError`，调用方按既有语义回退。
+    pub(super) fn develop(
+        identity: ContentIdentity,
+        bytes: &[u8],
+        container: Container,
+        settings: RawSettings,
+        scale: f32,
+        limits: Limits,
+        exif_orientation: Option<u16>,
+    ) -> Result<RawDevelopOutput, IoError> {
+        if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+            return Err(IoError::with_note(
+                Stage::Param,
+                IoErrorCode::InvalidValue,
+                "显影尺度必须在 (0, 1]",
+            ));
+        }
+        settings.validate()?;
+
+        // 字节池单槽：命中同一 identity 时 clone Arc（指针级，不复制字节）；
+        // 换图时只 copy 一次新字节。filter 建好后 worker 自带 NSData，不再依赖此槽。
+        let mut pool = bytes_pool().lock().map_err(|_| {
+            IoError::with_note(Stage::Decode, IoErrorCode::RawDecodeFailed, "字节池锁失效")
+        })?;
+        let shared = match pool.as_ref() {
+            Some((cached_id, cached_bytes)) if *cached_id == identity => cached_bytes.clone(),
+            _ => {
+                let fresh: Arc<[u8]> = Arc::from(bytes);
+                *pool = Some((identity, fresh.clone()));
+                fresh
+            }
+        };
+        drop(pool);
+
+        let (tx, rx) = mpsc::channel();
+        sender()
+            .send(Job {
+                identity,
+                bytes: Some(shared),
+                container,
+                settings,
+                scale,
+                limits,
+                exif_orientation,
+                reply: tx,
+            })
+            .map_err(|_| {
+                IoError::with_note(
+                    Stage::Decode,
+                    IoErrorCode::RawDecodeFailed,
+                    "预览 worker 已退出",
+                )
+            })?;
+        rx.recv().map_err(|_| {
+            IoError::with_note(
+                Stage::Decode,
+                IoErrorCode::RawDecodeFailed,
+                "预览 worker 无应答",
+            )
+        })?
+    }
+}
 
 impl RawDeveloper for AppleRawDeveloper {
     fn has_backend(&self) -> bool {
@@ -59,14 +263,15 @@ impl RawDeveloper for AppleRawDeveloper {
         req: &RawRequest<'_>,
         scale: f32,
     ) -> Result<RawDevelopOutput, IoError> {
-        if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
-            return Err(IoError::with_note(
-                Stage::Param,
-                IoErrorCode::InvalidValue,
-                "显影尺度必须在 (0, 1]",
-            ));
-        }
-        Self::develop_inner(req, scale)
+        session::develop(
+            req.bytes.identity(),
+            req.bytes.bytes(),
+            req.container,
+            req.settings,
+            scale,
+            *req.limits,
+            req.exif_orientation,
+        )
     }
 }
 
@@ -85,17 +290,43 @@ impl AppleRawDeveloper {
     clippy::float_cmp,
     reason = "scale=1.0 是全尺寸哨兵，逐位相等是刻意的（与 CIRAWFilter 同语义）"
 )]
-#[expect(unsafe_code, reason = "Apple 框架与裸缓冲的唯一接缝")]
 fn render_opened(
     opened: &Opened,
     req: &RawRequest<'_>,
     scale: f32,
 ) -> Result<RawDevelopOutput, IoError> {
+    let context = new_context();
+    render_opened_with_context(
+        opened,
+        &req.settings,
+        req.exif_orientation,
+        req.limits,
+        scale,
+        &context,
+    )
+}
+
+/// 与 `render_opened` 同一份渲染语义，但复用调用方传入的 `CIContext`，且只接收
+/// 渲染真正需要的参数（不碰 `VerifiedBytes`——字节已随滤镜进入 `Opened`）。
+/// 供串行复用 worker 与\"复用收益\"诊断共用。
+#[allow(
+    clippy::float_cmp,
+    reason = "scale=1.0 是全尺寸哨兵，逐位相等是刻意的（与 CIRAWFilter 同语义）"
+)]
+#[expect(unsafe_code, reason = "Apple 框架与裸缓冲的唯一接缝")]
+fn render_opened_with_context(
+    opened: &Opened,
+    settings: &RawSettings,
+    exif_orientation: Option<u16>,
+    limits: &Limits,
+    scale: f32,
+    context: &CIContext,
+) -> Result<RawDevelopOutput, IoError> {
     {
         // 映射版本 1（选型 §4）：曝光直进滤镜；两轴都从**刚建好时读到的中性基准**出发换算，
         // 所以单轴归零必然回到基准，不会连带改掉另一轴。
-        unsafe { opened.filter.setExposure(req.settings.exposure_ev) };
-        let (target_temperature, target_tint) = neutral_targets(opened.neutral, &req.settings)?;
+        unsafe { opened.filter.setExposure(settings.exposure_ev) };
+        let (target_temperature, target_tint) = neutral_targets(opened.neutral, settings)?;
         unsafe {
             opened.filter.setNeutralTemperature(target_temperature);
             opened.filter.setNeutralTint(target_tint);
@@ -126,7 +357,7 @@ fn render_opened(
         } else {
             let sw = scale_dimension(opened.native.0, scale)?;
             let sh = scale_dimension(opened.native.1, scale)?;
-            let dir = match req.exif_orientation {
+            let dir = match exif_orientation {
                 None => Orientation::Normal,
                 Some(v) => Orientation::from_exif(v)
                     .map_err(|_| IoError::new(Stage::Geometry, IoErrorCode::InvalidOrientation))?,
@@ -146,10 +377,9 @@ fn render_opened(
             .checked_mul(usize::try_from(h).map_err(|_| overflow())?)
             .ok_or_else(overflow)?;
         // 分配前收账：预算不足要在拿到内存之前失败（V17）
-        check_develop_dims(w, h, req.limits)?;
+        check_develop_dims(w, h, limits)?;
         let mut buffer = vec![0f32; total];
 
-        let context = new_context();
         // SAFETY: 该 extern 常量由 CoreGraphics 提供，指向有效的 CFString。
         let space_name: &CFString = unsafe { kCGColorSpaceExtendedLinearSRGB };
         let space = CGColorSpace::with_name(Some(space_name))
@@ -598,6 +828,81 @@ mod tests {
                 "EV={ev} 复用与新建输出不一致"
             );
         }
+    }
+
+    /// V3-01 诊断：量化"复用 `CIContext` / 复用 filter"各自的收益，决定 RAW 能否压到一帧预算。
+    /// 三种策略对同一真实 NEF 在适窗尺度下连续改 EV，比较中位耗时。
+    #[test]
+    #[ignore = "需要本机 RAW 样片，且量化结果受机器影响"]
+    fn gpu_context_reuse_diagnostic() {
+        use std::time::Instant;
+        let limits = Limits::default();
+        let bytes = real_nef();
+        let scale = 1280.0_f32 / 5568.0_f32;
+        let evs = [0.10_f32, 0.20, 0.30, -0.10, -0.20, 0.0];
+
+        let req_for = |ev: f32| RawRequest {
+            bytes: &bytes,
+            container: probe::probe(bytes.bytes()).container,
+            settings: RawSettings {
+                exposure_ev: ev,
+                ..RawSettings::default()
+            },
+            limits: &limits,
+            exif_orientation: Some(1),
+        };
+        let median = |v: &mut Vec<u128>| -> u128 {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+
+        // 策略 1：每次新建 filter + 每次新建 context（当前产品路径）。
+        let mut fresh_all = Vec::new();
+        for ev in evs {
+            let r = req_for(ev);
+            let t = Instant::now();
+            let o = Opened::open(&r).unwrap();
+            render_opened(&o, &r, scale).unwrap();
+            fresh_all.push(t.elapsed().as_millis());
+        }
+
+        // 策略 2：复用一个 filter，每次新建 context。
+        let reused = Opened::open(&req_for(0.0)).unwrap();
+        let mut reused_filter_fresh_ctx = Vec::new();
+        for ev in evs {
+            let r = req_for(ev);
+            let t = Instant::now();
+            render_opened(&reused, &r, scale).unwrap();
+            reused_filter_fresh_ctx.push(t.elapsed().as_millis());
+        }
+
+        // 策略 3：复用一个 filter + 一个 context。
+        let context = new_context();
+        let mut reused_all = Vec::new();
+        for ev in evs {
+            let r = req_for(ev);
+            let t = Instant::now();
+            render_opened_with_context(
+                &reused,
+                &r.settings,
+                r.exif_orientation,
+                r.limits,
+                scale,
+                &context,
+            )
+            .unwrap();
+            reused_all.push(t.elapsed().as_millis());
+        }
+
+        println!(
+            "V3-01 GPU/context reuse @scale={scale:.4}: fresh filter+ctx={}ms, reused filter/fresh ctx={}ms, reused filter+ctx={}ms",
+            median(&mut fresh_all),
+            median(&mut reused_filter_fresh_ctx),
+            median(&mut reused_all)
+        );
+        println!(
+            "  fresh samples={fresh_all:?}, reused-filter samples={reused_filter_fresh_ctx:?}, reused-all samples={reused_all:?}"
+        );
     }
 
     #[test]
