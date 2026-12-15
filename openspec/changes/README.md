@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-暂无。当前处于[整体规划](../../docs/product/v3-positioning.md)阶段。
+- [V3-01 · 让曝光预览跟上滑杆](2026-12-15-improve-interactive-exposure-preview/proposal.md) · 已审阅并修订，待实施 · [设计](2026-12-15-improve-interactive-exposure-preview/design.md) · [任务](2026-12-15-improve-interactive-exposure-preview/tasks.md) · [行为规范](2026-12-15-improve-interactive-exposure-preview/specs/interactive-exposure-preview/spec.md) · [审阅与处理](2026-12-15-improve-interactive-exposure-preview/review.md)
 
 ## 已归档
 
