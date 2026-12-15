@@ -583,9 +583,15 @@ impl EditorService {
             config.max_work_bytes
         };
         let block_cache_bytes = config.max_work_bytes / 8;
+        // 曝光前底图（base_cache）必须能驻留「一张最大工作图」：它一旦因单张超过
+        // 驻留上限被 register 跳过，快路径就每帧失效、退回整图解码（实测一张
+        // 4020×6028 竖图工作图 388MB > 366MB 时连续拖动从 9ms 劣化到 1.2s）。
+        // 三个缓存共享同一 Work 预算，真实内存由 try_acquire 兜底；这里只放宽
+        // base_cache 的**登记**上限，允许单张超额驻留，不突破总预算。
+        let base_cache_bytes = config.max_work_bytes;
         Self {
             cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
-            base_cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
+            base_cache: Mutex::new(WorkCache::new(&budget, base_cache_bytes)),
             fit_base_cache: Mutex::new(WorkCache::new(&budget, cache_bytes)),
             block_cache: Mutex::new(block_cache::BlockCache::new(&budget, block_cache_bytes)),
             scheduler: Arc::new(Scheduler::new(Arc::clone(&budget))),

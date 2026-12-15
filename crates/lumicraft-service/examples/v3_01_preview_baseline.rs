@@ -481,7 +481,11 @@ fn check_session_isolation(log: &mut Log, raw_a: &Path, raw_b: &Path) {
 
 fn main() {
     let base = root();
-    let jpeg = base.join("datasets/proto-photos/DSC_0055.JPG");
+    // 允许用环境变量覆盖样片，便于复现"换图后连续拖动"的具体照片。
+    let jpeg = std::env::var_os("V3_PROBE_JPEG").map_or_else(
+        || base.join("datasets/proto-photos/DSC_0055.JPG"),
+        PathBuf::from,
+    );
     let raw = base.join("datasets/raw-samples/DSC_0055.NEF");
     let equiv = std::env::args().any(|a| a == "--equiv");
     let raw_check = std::env::args().any(|a| a == "--raw-check");
