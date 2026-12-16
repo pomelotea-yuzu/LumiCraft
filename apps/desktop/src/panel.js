@@ -1,6 +1,7 @@
 // C05 右栏：只消费 Rust 返回的规格建控件。
 // 范围、步长、单位、源适用性都不在这里另写；本模块只负责分组、显示格式和可访问性。
 import { markerPosition } from "./disc.js";
+import { formatForInput, parseInput, validateInput, stepValue, displayText } from "./numeric_input.js";
 
 export function panelModel(spec) {
   if (!spec || !Array.isArray(spec.groups) || !Array.isArray(spec.discs)) {
@@ -15,6 +16,8 @@ export function panelModel(spec) {
       min: Number(item.min),
       max: Number(item.max),
       step: Number(item.step),
+      // V3-03/1.3：默认值来自同一份规格；缺省 0 保持旧行为（本地 LUT 等自造规格无此字段）。
+      default: Number.isFinite(Number(item.default)) ? Number(item.default) : 0,
       unit: item.unit === "ev" ? "ev" : "offset",
       applicable: item.applicable !== false,
     })),
@@ -73,6 +76,7 @@ export function createPanel(doc, model, handlers = {}) {
   const root = make(doc, "div", "panel-root");
   const inputs = new Map();
   const outputs = new Map();
+  const numbers = new Map();
   const discs = new Map();
   const discSections = new Map();
 
@@ -163,6 +167,73 @@ export function createPanel(doc, model, handlers = {}) {
       const output = doc.createElement("output");
       output.dataset.out = item.key;
       output.textContent = formatValue(item, 0);
+      // V3-03/1.3：数值输入框（点击 output 显示），回车确认一次、Esc 取消、方向键微调。
+      // 解析/越界判定只走 numeric_input 纯逻辑；本模块不替用户钳值提交。
+      const number = doc.createElement("input");
+      number.type = "text";
+      number.className = "param-number";
+      number.inputMode = "decimal";
+      number.hidden = true;
+      number.dataset.number = item.key;
+      number.setAttribute("aria-label", `${item.label}数值`);
+      number.disabled = !item.applicable;
+      const range = doc.createElement("div");
+      range.className = "param-range";
+      range.appendChild(input);
+      range.appendChild(output);
+      // 点击读数进入数值编辑：显示原值文本（聚焦时保留精度）。
+      output.tabIndex = 0;
+      output.setAttribute("role", "button");
+      output.setAttribute("aria-label", `${item.label}读数，回车输入数值`);
+      let editing = false;
+      const openNumber = () => {
+        if (number.disabled) return;
+        editing = true;
+        number.value = displayText(item, Number(input.value), false);
+        range.hidden = true;
+        number.hidden = false;
+        number.focus();
+        number.select();
+      };
+      const closeNumber = (commit) => {
+        editing = false;
+        number.hidden = true;
+        range.hidden = false;
+        if (!commit) return;
+        const check = validateInput(item, number.value);
+        if (!check.ok) {
+          number.setAttribute("aria-invalid", "true");
+          number.title = check.message;
+          handlers.onInvalid?.(item.key, check.message);
+          // 越界不提交：光标留回输入框，用户自己改（design「不替用户提交」）。
+          number.hidden = false;
+          range.hidden = true;
+          number.focus();
+          editing = true;
+          return;
+        }
+        number.removeAttribute("aria-invalid");
+        number.removeAttribute("title");
+        handlers.onCommit?.(item.key, check.value);
+      };
+      output.addEventListener("click", openNumber);
+      output.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openNumber(); }
+      });
+      number.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === "Enter") { event.preventDefault(); closeNumber(true); }
+        else if (event.key === "Escape") { event.preventDefault(); closeNumber(false); }
+        else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          event.preventDefault();
+          const base = parseInput(item, number.value) ?? Number(input.value);
+          number.value = displayText(item, stepValue(item, base, event.key === "ArrowUp" ? 1 : -1), true);
+        }
+      });
+      number.addEventListener("blur", () => {
+        // 失焦不自动提交（design「回车确认一次」），只收起并恢复读数。
+        if (editing) closeNumber(false);
+      });
       const reset = make(doc, "button", "param-reset");
       reset.type = "button";
       reset.textContent = "↺";
@@ -171,12 +242,13 @@ export function createPanel(doc, model, handlers = {}) {
       reset.addEventListener("click", () => handlers.onReset?.(item.key));
 
       row.appendChild(name);
-      row.appendChild(input);
-      row.appendChild(output);
+      row.appendChild(range);
+      row.appendChild(number);
       row.appendChild(reset);
       fieldset.appendChild(row);
       inputs.set(item.key, input);
       outputs.set(item.key, output);
+      numbers.set(item.key, number);
       handlers.onBind?.(input, item, output);
     }
     root.appendChild(fieldset);
@@ -188,6 +260,12 @@ export function createPanel(doc, model, handlers = {}) {
         const value = Number(values?.[item.key] ?? 0);
         inputs.get(item.key).value = String(value);
         outputs.get(item.key).textContent = formatValue(item, value);
+        // 数值框未编辑时同步读数，编辑中不覆盖用户的输入。
+        const numEl = numbers.get(item.key);
+        const active = typeof document !== "undefined" ? document.activeElement : null;
+        if (numEl?.hidden && active !== numEl) {
+          numEl.value = formatForInput(item, value);
+        }
       }
     }
     for (const disc of model.discs) {
@@ -212,9 +290,10 @@ export function createPanel(doc, model, handlers = {}) {
     for (const group of model.groups) {
       for (const item of group.items) {
         inputs.get(item.key).disabled = Boolean(flag) || !item.applicable;
+        numbers.get(item.key).disabled = Boolean(flag) || !item.applicable;
       }
     }
   }
 
-  return { root, model, inputs, outputs, discs, setValues, setDisabled };
+  return { root, model, inputs, outputs, numbers, discs, setValues, setDisabled };
 }

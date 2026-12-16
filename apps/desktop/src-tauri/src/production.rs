@@ -294,6 +294,8 @@ fn panel_specs(source: SourceKind) -> serde_json::Value {
                 "min": spec.min,
                 "max": spec.max,
                 "step": spec.step,
+                // V3-03/1.3：规格自带的默认值下发，前端数值框据此显示零位与复位目标。
+                "default": spec.default,
                 "unit": unit,
                 "applicable": applicable,
             }));

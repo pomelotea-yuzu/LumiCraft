@@ -3601,6 +3601,12 @@ async function refreshPanel() {
       onReset: (key) => {
         resetParam(key).catch((error) => fail(error?.message || String(error)));
       },
+      // V3-03/1.3：数值框回车确认一次（commit:true 与单项复位同语义，可撤销）。
+      onCommit: (key, value) => {
+        applyPatches([{ kind: "global", key, value }], { commit: true })
+          .catch((error) => fail(error?.message || String(error)));
+      },
+      onInvalid: (key, message) => status(message),
       onDisc: (disc, face) => bindDisc(disc, face),
     });
     state.curveEditor = createCurveEditor(document, {
