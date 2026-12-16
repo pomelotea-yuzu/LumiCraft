@@ -268,7 +268,142 @@ impl EditorService {
         Ok(open)
     }
 
-    /// 本侧裁后 O 尺寸：构图网格 + 裁框算出输出尺寸；非法文档回落到有效尺寸。
+    /// V3-03/2.2：同图「当前 vs 基准」分割对照。
+    ///
+    /// base="original"：左侧为原图（全局调整清零，保留当前构图与输入解释）；
+    /// base="before"：左侧为本次修改前（撤销栈顶文档）；右侧恒为当前确认文档。
+    /// 两侧共享同一原片与版本组，只换文档；比较期间不改账本/历史/当前方案指针。
+    /// 没有上一步而选 before 时明确拒绝，不用原图冒充上一步。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、无上一步、参数非法或附件准备失败。
+    pub fn compare_open_self(&self, base: &str) -> Result<CompareOpen, ServiceError> {
+        let (binding, session, archive, activation, photo_id, file_name, base_doc, current_doc) = {
+            let state = lock(&self.state)?;
+            let group = state.workspace.clone();
+            let current = group
+                .as_ref()
+                .and_then(|g| g.current.clone())
+                .unwrap_or_default();
+            let name = group
+                .as_ref()
+                .and_then(|g| g.find(&current))
+                .map_or_else(|| current.clone(), |e| e.name.clone());
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let confirmed = ledger.confirmed().clone();
+            let export = ledger.history_export();
+            let baseline_doc = match base {
+                "original" => {
+                    // 原图：清空全局调整，保留当前构图（crop/framing）与输入解释。
+                    let mut d = lumicraft_core::EditDocument::baseline();
+                    d.crop = confirmed.crop;
+                    d.framing = confirmed.framing;
+                    d.input_profile = confirmed.input_profile;
+                    d
+                }
+                "before" => {
+                    // 本次修改前：撤销栈顶（最近一步之前的确认文档）。
+                    let prev = export
+                        .undo
+                        .last()
+                        .ok_or(ServiceError::Fault("compare.no_before"))?;
+                    prev.document.clone()
+                }
+                _ => return Err(ServiceError::Fault("compare.unknown_base")),
+            };
+            (
+                state
+                    .binding
+                    .clone()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+                Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?),
+                self.archive_handle()
+                    .ok_or(ServiceError::Fault("archive.detached"))?,
+                state.activation_id,
+                current,
+                name,
+                baseline_doc,
+                confirmed,
+            )
+        };
+        let _ = (&binding, &archive); // 附件准备走 service 绑定，这里仅确保已挂载会话
+        let extent = session.source.effective_size;
+        let o_size = Self::o_size_of(&session, extent);
+        let mut views = Vec::with_capacity(2);
+        for (doc, rev, name) in [
+            (
+                &base_doc,
+                0u64,
+                if base == "original" {
+                    "原图"
+                } else {
+                    "本次修改前"
+                },
+            ),
+            (&current_doc, 1u64, "当前"),
+        ] {
+            let snapshot = lumicraft_io::snapshot_with_document(&session.source, doc, rev);
+            snapshot.validate_params()?;
+            let info = VariantEntry {
+                variant_id: format!("self:{name}"),
+                name: name.to_string(),
+                revision: rev,
+                revision_token: format!("self-{name}-{rev}"),
+                current: name == "当前",
+            };
+            views.push(CompareView {
+                info,
+                session: Arc::clone(&session),
+                photo_id: photo_id.clone(),
+                file_name: file_name.clone(),
+                o_size,
+                snapshot: self.capture_external(&snapshot),
+                inputs: Vec::new(),
+                local_lut: None,
+                person: None,
+                skin: None,
+                skin_slot: doc.skin.clone(),
+                warp: None,
+                warp_slot: doc.warp.clone(),
+                makeup: None,
+                makeup_slot: doc.makeup.clone(),
+                auto: None,
+                composition: None,
+                lens: None,
+                intent_high: 0,
+            });
+        }
+        for view in &mut views {
+            self.prepare_view_attachments(view)?;
+        }
+        let id = self
+            .activation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (left, right) = {
+            let mut iter = views.into_iter();
+            (iter.next().expect("两侧"), iter.next().expect("两侧"))
+        };
+        let now_activation = { lock(&self.state)?.activation_id };
+        if now_activation != activation {
+            return Err(ServiceError::Stale("compare_activation"));
+        }
+        let open = CompareOpen {
+            session_id: id,
+            left: Self::view_info(&left),
+            right: Self::view_info(&right),
+            activation_id: activation,
+        };
+        *lock(&self.compare)? = Some(CompareState {
+            id,
+            open_generation: id,
+            activation_id: activation,
+            views: [left, right],
+        });
+        Ok(open)
+    }
+
+    /// 本侧裁后 O 尺寸：构图网格 + 裁框算出输出尺寸；非法维度回退到源尺寸。
     fn o_size_of_snapshot(
         source: &lumicraft_io::SourceRef,
         snapshot: &ImagingSnapshot,

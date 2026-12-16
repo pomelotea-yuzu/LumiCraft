@@ -390,3 +390,82 @@ fn c26_04_compare_keeps_both_sides_independent_and_never_switches() {
     assert_eq!(service.revision().unwrap(), 2);
     let _ = ParamKey::new(lumicraft_core::Domain::Exposure, "ev");
 }
+
+#[test]
+fn v303_self_compare_opens_original_and_before_and_rejects_missing_before() {
+    let dir = temp_dir("self-compare");
+    std::fs::write(dir.join("a.png"), png(240, 20, 30)).unwrap();
+    let service = group(&dir);
+
+    // 无上一步时选「本次修改前」必须拒绝，不用原图冒充。
+    let no_before = service.compare_open_self("before");
+    assert!(
+        no_before.is_err(),
+        "no history step must not fall back to original"
+    );
+
+    // 设一次曝光并确认，形成「上一步」。
+    set(&service, "exposure.ev", 0.6);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+
+    // 原图对照：左原图、右当前，同会话两帧。
+    let opened = service.compare_open_self("original").unwrap();
+    assert_eq!(opened.left.name, "原图");
+    assert_eq!(opened.right.name, "当前");
+    assert!(service.compare_active(opened.session_id));
+    assert_eq!(
+        service.compare_variant_id(opened.session_id, 0),
+        Some(opened.left.variant_id.clone())
+    );
+    assert_eq!(
+        service.compare_variant_id(opened.session_id, 1),
+        Some(opened.right.variant_id.clone())
+    );
+    service.compare_close(opened.session_id);
+
+    // 修改前对照：有上一步时成功，左为「本次修改前」。
+    let before = service.compare_open_self("before").unwrap();
+    assert_eq!(before.left.name, "本次修改前");
+    assert_eq!(before.right.name, "当前");
+    service.compare_close(before.session_id);
+
+    // 非法基准被拒。
+    assert!(service.compare_open_self("bogus").is_err());
+}
+
+#[test]
+fn v303_self_compare_original_and_current_render_different_pixels() {
+    let dir = temp_dir("self-compare-pixels");
+    std::fs::write(dir.join("a.png"), png(60, 50, 40)).unwrap();
+    let service = group(&dir);
+    // 当前做一次明显提亮
+    set(&service, "exposure.ev", 1.2);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+
+    let open = service.compare_open_self("original").unwrap();
+    let target = lumicraft_service::RenderTarget::Fit {
+        width: 48,
+        height: 48,
+    };
+    let left_bytes = service
+        .compare_frame(open.session_id, 0, 1, target)
+        .unwrap();
+    let right_bytes = service
+        .compare_frame(open.session_id, 1, 1, target)
+        .unwrap();
+    let (_, left_rgba) = lumicraft_service::frame::decode_compare(&left_bytes).unwrap();
+    let (_, right_rgba) = lumicraft_service::frame::decode_compare(&right_bytes).unwrap();
+    assert_eq!(left_rgba.len(), right_rgba.len());
+    let mean = |buf: &[u8]| -> f64 {
+        let n = f64::from(u32::try_from(buf.len().max(1)).unwrap());
+        buf.iter().map(|&v| f64::from(v)).sum::<f64>() / n
+    };
+    let lm = mean(left_rgba);
+    let rm = mean(right_rgba);
+    // 当前侧经曝光提亮，均值必须高于原图侧；两侧不是同一张帧。
+    assert!(
+        rm > lm + 8.0,
+        "current must be visibly brighter: left={lm:.1} right={rm:.1}"
+    );
+    service.compare_close(open.session_id);
+}

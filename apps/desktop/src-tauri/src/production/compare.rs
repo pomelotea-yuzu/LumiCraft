@@ -45,6 +45,20 @@ pub fn prod_variant_compare_open(
         .map(|open| serde_json::to_value(open).unwrap_or(serde_json::Value::Null))
 }
 
+/// V3-03/2.2：同图「当前 vs 原图/修改前」分割对照开场。
+/// base="original" | "before"；帧与关闭复用现有 prod_variant_compare_* 命令。
+#[tauri::command]
+pub fn prod_self_compare_open(
+    state: State<'_, ProdState>,
+    base: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .compare_open_self(&base)
+        .map_err(|e| state.fail(e))
+        .map(|open| serde_json::to_value(open).unwrap_or(serde_json::Value::Null))
+}
+
 #[tauri::command]
 pub fn prod_variant_compare_frame(
     state: State<'_, ProdState>,

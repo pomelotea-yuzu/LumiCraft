@@ -758,6 +758,7 @@ pub fn run() {
             production::variant::prod_variant_from_step,
             production::variant::prod_recent_saved,
             production::compare::prod_variant_compare_open,
+            production::compare::prod_self_compare_open,
             production::compare::prod_photo_compare_open,
             production::compare::prod_variant_compare_frame,
             production::compare::prod_variant_compare_close,

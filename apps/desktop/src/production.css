@@ -204,6 +204,40 @@
     #variant-pair header { display: flex; gap: 8px; align-items: center; }
     #compare-toolbar { position: absolute; top: 8px; right: 20px; display: flex; gap: 6px; z-index: 1; }
     #compare-toolbar button { height: 22px; padding: 0 8px; }
+    /* V3-03/2.2：同图分割对照——覆盖舞台，左基准右当前，分界线只合成不改编辑 */
+    #split-compare { position: absolute; inset: 0; z-index: 6; background: var(--canvas-bg); }
+    #split-compare[hidden] { display: none; }
+    #split-toolbar {
+      position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 3;
+      display: flex; align-items: center; gap: 6px; padding: 4px 8px;
+      border-radius: 16px; background: rgba(0,0,0,0.55); border: 1px solid rgba(255,255,255,0.1);
+      backdrop-filter: blur(6px); color: #fff; font-size: 12px;
+    }
+    #split-toolbar button {
+      height: 24px; padding: 0 10px; border: 0; border-radius: 12px;
+      background: transparent; color: #fff; font-size: 12px;
+    }
+    #split-toolbar button:hover { background: rgba(255,255,255,0.14); }
+    #split-toolbar button[data-active="1"] { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+    .split-title { font-weight: 600; margin-right: 2px; }
+    .split-status { color: var(--accent, #e9b872); max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #split-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #split-divider {
+      position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; z-index: 2;
+      background: rgba(255,255,255,0.85); cursor: ew-resize; touch-action: none;
+    }
+    #split-divider .split-grip {
+      position: absolute; top: 50%; left: 50%; width: 22px; height: 22px;
+      transform: translate(-50%, -50%); border-radius: 50%;
+      background: #fff; color: #1a1a1a;
+    }
+    #split-divider .split-grip::after { content: "↔"; display: block; text-align: center; line-height: 22px; font-size: 12px; }
+    #split-divider:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #split-hint {
+      position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); z-index: 3;
+      padding: 5px 12px; border-radius: 12px; background: rgba(0,0,0,0.5); color: #ddd;
+      font-size: 11px; pointer-events: none; white-space: nowrap;
+    }
 
     /* ---- 主区：画布吃满，右栏固定宽独立滚动 ---- */
     main { flex: 1 1 auto; display: flex; min-height: 0; }

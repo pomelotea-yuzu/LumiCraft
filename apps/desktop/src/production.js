@@ -7,6 +7,14 @@ import { createBackupController, IMPACT_NOTICE } from "./backup_controller.js";
 import { createHistoryController, validPointName } from "./history_controller.js";
 import { defaultCompareSides, resolveCompareSides, swapCompareSides } from "./compare_sides.js";
 import {
+  canUseBefore,
+  clampFraction,
+  createSplitCompareState,
+  fractionFromPointer,
+  setTemporary,
+  splitRegions,
+} from "./split_compare.js";
+import {
   clampRegion,
   compareTarget,
   composedSize,
@@ -581,6 +589,8 @@ const state = {
   compareIntent: [0, 0],
   // C22 D2：双照片比较——独立会话、左右照片身份、视窗模式与两侧 O 尺寸。
   photoCompare: null,
+  // V3-03/2.2：同图分割对照——基准、分界线、临时查看；独立会话不改历史。
+  split: createSplitCompareState(),
   size: { width: 0, height: 0 },
   doc: { global: {}, crop: null, local_regions: [], repair_spots: [] },
   draft: null,
@@ -5157,6 +5167,188 @@ document.getElementById("variant-compare").addEventListener("click", () => {
     openVariantCompare().catch((e) => fail(e?.message || String(e)));
   }
 });
+
+// ---- V3-03/2.2：同图分割对照（当前 vs 原图/修改前）----
+const splitEl = document.getElementById("split-compare");
+const splitCanvas = document.getElementById("split-canvas");
+const splitDivider = document.getElementById("split-divider");
+const splitStatusEl = document.getElementById("split-status");
+const splitBaseCanvas = document.getElementById("split-base-canvas");
+const splitCurrentCanvas = document.getElementById("split-current-canvas");
+let splitFrames = [null, null]; // 两侧解码后的 ImageData，仅显示用
+
+/** 打开/切换分割对照：先关掉并排比较避免抢帧会话，再开 self 会话。 */
+async function openSplitCompare(base) {
+  if (base === "before") {
+    const view = state.historyState ?? await historyController.refresh().catch(() => null);
+    if (!canUseBefore(view)) {
+      status("没有上一步可对照；先做一次调整再试「修改前」");
+      return;
+    }
+  }
+  if (state.compareSession) await closeVariantCompare().catch(() => false);
+  if (state.split.sessionId) await invoke("prod_variant_compare_close", { sessionId: state.split.sessionId }).catch(() => false);
+  try {
+    const open = await invoke("prod_self_compare_open", { base });
+    state.split = { ...createSplitCompareState(base), active: true, sessionId: open.sessionId };
+    splitEl.hidden = false;
+    splitEl.dataset.open = "1";
+    document.getElementById("split-compare-open").setAttribute("aria-pressed", "true");
+    syncSplitBaseButtons();
+    splitStatusEl.textContent = `${open.left.name} ←→ ${open.right.name}`;
+    await refreshSplitFrames();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+function syncSplitBaseButtons() {
+  for (const [id, base] of [["split-base-original", "original"], ["split-base-before", "before"]]) {
+    const btn = document.getElementById(id);
+    const on = state.split.base === base;
+    btn.dataset.active = on ? "1" : "0";
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+}
+
+/** 取两侧帧并按分界线合成。拖线/临时查看只重合成，不重新取帧、不记步骤。 */
+async function refreshSplitFrames() {
+  const sid = state.split.sessionId;
+  if (!sid) return;
+  const mode = state.view === "full100" ? "full100" : "fit";
+  const rect = splitCanvas.getBoundingClientRect();
+  const ratio = window.devicePixelRatio || 1;
+  const width = Math.max(1, Math.round(rect.width * ratio));
+  const height = Math.max(1, Math.round(rect.height * ratio));
+  for (const side of [0, 1]) {
+    const intent = (state.split.intents ??= [0, 0]);
+    const seq = ++intent[side];
+    try {
+      const bytes = await withFrameAck(
+        invoke("prod_variant_compare_frame", {
+          req: { sessionId: sid, side, intent: seq, mode, width, height,
+            x: state.region?.x ?? 0, y: state.region?.y ?? 0 },
+        }),
+        (key) => invoke("prod_frame_ack", { key }),
+        `selfcompare:${sid}:${side}:${seq}`,
+      );
+      if (state.split.sessionId !== sid) continue; // 迟到帧丢弃，不覆盖新会话
+      const { imageData } = decodeCompareFrame(bytes, {
+        sessionId: sid, side, intent: seq, maxWidth: width, maxHeight: height,
+      });
+      splitFrames[side] = imageData;
+    } catch (error) {
+      status(error?.message || String(error));
+    }
+  }
+  compositeSplit();
+}
+
+/** 按 splitRegions 把两侧帧裁切合成到显示画布；分界只影响合成区。 */
+function compositeSplit() {
+  if (!splitEl || splitEl.hidden) return;
+  const ratio = window.devicePixelRatio || 1;
+  const rect = splitCanvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(rect.width * ratio));
+  const h = Math.max(1, Math.round(rect.height * ratio));
+  if (splitCanvas.width !== w || splitCanvas.height !== h) {
+    splitCanvas.width = w; splitCanvas.height = h;
+  }
+  const ctx = splitCanvas.getContext("2d");
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, w, h);
+  const regions = splitRegions(state.split);
+  // 两侧同图同取景，帧尺寸一致；各自铺满画布，用 clip 只显示分界线一侧。
+  for (const [side, src, region] of [[0, splitFrames[0], regions.base], [1, splitFrames[1], regions.current]]) {
+    if (!src) continue;
+    const off = side === 0 ? splitBaseCanvas : splitCurrentCanvas;
+    if (off.width !== src.width || off.height !== src.height) { off.width = src.width; off.height = src.height; }
+    off.getContext("2d").putImageData(src, 0, 0);
+    const x0 = Math.round(region[0] * w);
+    const x1 = Math.round(region[1] * w);
+    const cw = x1 - x0;
+    if (cw <= 0) continue;
+    // 帧等比缩放、居中（与 decodeCompareFrame 的 meta 尺寸一致），再裁切到区域。
+    const scale = Math.min(w / src.width, h / src.height);
+    const dw = src.width * scale;
+    const dh = src.height * scale;
+    const dx = Math.round((w - dw) / 2);
+    const dy = Math.round((h - dh) / 2);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x0, 0, cw, h);
+    ctx.clip();
+    ctx.drawImage(off, dx, dy, dw, dh);
+    ctx.restore();
+  }
+  const f = state.split.temporary ? (state.split.tempSide === "base" ? 1 : 0) : clampFraction(state.split.fraction);
+  splitDivider.style.left = `${f * 100}%`;
+  splitDivider.setAttribute("aria-valuenow", String(Math.round(f * 100)));
+  splitDivider.hidden = state.split.temporary;
+}
+
+async function closeSplitCompare() {
+  if (!state.split.sessionId) return;
+  await invoke("prod_variant_compare_close", { sessionId: state.split.sessionId }).catch(() => false);
+  state.split.sessionId = null;
+  state.split.active = false;
+  state.split.temporary = false;
+  splitFrames = [null, null];
+  splitEl.hidden = true;
+  splitEl.dataset.open = "0";
+  document.getElementById("split-compare-open").setAttribute("aria-pressed", "false");
+}
+
+// 分界线拖动：只改 fraction 与合成，不取新帧、不记步骤。
+function setSplitFractionFromX(clientX) {
+  const rect = splitCanvas.getBoundingClientRect();
+  state.split = { ...state.split, ...fractionFromPointer(state.split, clientX, rect.left, rect.width) };
+  compositeSplit();
+}
+splitDivider.addEventListener("pointerdown", (e) => {
+  splitDivider.setPointerCapture?.(e.pointerId);
+  setSplitFractionFromX(e.clientX);
+});
+splitDivider.addEventListener("pointermove", (e) => {
+  if (e.buttons) setSplitFractionFromX(e.clientX);
+});
+splitDivider.addEventListener("keydown", (e) => {
+  const step = e.shiftKey ? 0.1 : 0.02;
+  if (e.key === "ArrowLeft") { state.split = { ...state.split, fraction: clampFraction(state.split.fraction - step) }; compositeSplit(); e.preventDefault(); }
+  if (e.key === "ArrowRight") { state.split = { ...state.split, fraction: clampFraction(state.split.fraction + step) }; compositeSplit(); e.preventDefault(); }
+});
+
+document.getElementById("split-compare-open").addEventListener("click", () => {
+  if (state.split.active) {
+    closeSplitCompare().catch((e) => fail(e?.message || String(e)));
+  } else {
+    openSplitCompare(state.split.base).catch((e) => fail(e?.message || String(e)));
+  }
+});
+document.getElementById("split-close").addEventListener("click", () => {
+  closeSplitCompare().catch((e) => fail(e?.message || String(e)));
+});
+for (const [id, base] of [["split-base-original", "original"], ["split-base-before", "before"]]) {
+  document.getElementById(id).addEventListener("click", () => {
+    state.split = { ...state.split, base };
+    syncSplitBaseButtons();
+    if (state.split.active) openSplitCompare(base).catch((e) => fail(e?.message || String(e)));
+  });
+}
+// 按住 \ 临时查看当前侧，松开恢复；失焦也退出临时查看（不退出整个对照）。
+function splitTemp(on) {
+  if (!state.split.active) return;
+  state.split = setTemporary(state.split, on ? "current" : null);
+  compositeSplit();
+}
+window.addEventListener("keydown", (e) => {
+  if (state.split.active && (e.key === "\\" || e.code === "Backslash") && !e.repeat) {
+    e.preventDefault(); splitTemp(true);
+  }
+});
+window.addEventListener("keyup", (e) => {
+  if ((e.key === "\\" || e.code === "Backslash")) splitTemp(false);
+});
+window.addEventListener("blur", () => splitTemp(false));
 document.getElementById("variant-choose-left").addEventListener("click", () => {
   if (state.photoCompare) continuePhotoCompare(0).catch((e) => fail(e?.message || String(e)));
   else continueVariantCompare(0).catch((e) => fail(e?.message || String(e)));
@@ -5189,7 +5381,10 @@ document.getElementById("compare-close").addEventListener("click", () => {
   if (state.photoCompare) closePhotoCompare().catch((e) => fail(e?.message || String(e)));
   else closeVariantCompare().catch((e) => fail(e?.message || String(e)));
 });
-window.addEventListener("resize", () => { refreshCompareFrames().catch(() => {}); });
+window.addEventListener("resize", () => {
+  refreshCompareFrames().catch(() => {});
+  if (state.split.active) refreshSplitFrames().catch(() => {});
+});
 
 lutPanel.bind();
 lutPanel.refresh().catch(() => {});

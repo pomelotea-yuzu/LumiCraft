@@ -85,6 +85,25 @@
           <span class="pill-div"></span>
           <button id="variant-compare" aria-pressed="false">并排比较</button>
           <button id="history-open" aria-pressed="false" title="查看命名版本、保存点与近期历史">版本与历史</button>
+          <span class="pill-div"></span>
+          <button id="split-compare-open" aria-pressed="false" title="同图分割对照：原图／修改前 与当前拖线比较">分割对照</button>
+        </div>
+        <!-- V3-03/2.2：同图分割对照——左基准右当前，可拖动分界线；按住 \ 临时查看单侧 -->
+        <div id="split-compare" data-open="0" aria-label="分割对照" hidden>
+          <div id="split-toolbar">
+            <span class="split-title">对照</span>
+            <button id="split-base-original" data-active="1" aria-pressed="true">原图</button>
+            <button id="split-base-before" aria-pressed="false" title="本次修改前">修改前</button>
+            <span id="split-status" class="split-status"></span>
+            <button id="split-close" aria-label="关闭分割对照">关闭</button>
+          </div>
+          <canvas id="split-canvas" aria-label="分割对照画面"></canvas>
+          <div id="split-divider" role="slider" tabindex="0" aria-label="对照分界线" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+            <span class="split-grip"></span>
+          </div>
+          <div id="split-hint">拖分界线比较 · 按住 \ 临时看当前，松开恢复</div>
+          <canvas id="split-base-canvas" hidden></canvas>
+          <canvas id="split-current-canvas" hidden></canvas>
         </div>
         <div id="blank" hidden>
           <p class="blank-title">打开一张照片开始编辑</p>
