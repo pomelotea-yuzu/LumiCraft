@@ -374,6 +374,35 @@ impl RgbProfile {
             f32::from(rgb[2]) / 65535.0,
         ])
     }
+
+    /// 内建 Display P3 profile，供"无声明 JPEG 手动指定按 P3 解释"使用（V3-03/3.2）。
+    ///
+    /// 原色矩阵与传递函数都是公开标准常量（与 1.3 登记值、`p3_like_profile` 测试夹具
+    /// 一致），不内嵌任何第三方 profile 字节。Display P3 的 TRC 与 sRGB 相同（sRGB
+    /// 分段曲线），因此 `eotf` 三条都用标准 sRGB 参数；矩阵是 P3 原色的列向量转置成
+    /// 行主序，与 [`Self::parse`] 的输出形态一致。
+    #[must_use]
+    pub fn display_p3() -> Self {
+        const SRGB_CURVE: Curve = Curve::Piecewise {
+            g: 2.4,
+            a: 1.0 / 1.055,
+            b: 0.055 / 1.055,
+            c: 1.0 / 12.92,
+            d: 0.04045,
+        };
+        Self {
+            // Display P3 原色（D50 适配，列 r/g/b）转置为行主序：
+            // r=[0.515121,0.241196,-0.001053], g=[0.291977,0.692245,0.041885],
+            // b=[0.157104,0.066574,0.784073]
+            matrix: [
+                [0.515_121, 0.291_977, 0.157_104],
+                [0.241_196, 0.692_245, 0.066_574],
+                [-0.001_053, 0.041_885, 0.784_073],
+            ],
+            eotf: [SRGB_CURVE, SRGB_CURVE, SRGB_CURVE],
+            wtpt: [0.964_188, 1.0, 0.824_890],
+        }
+    }
 }
 
 /// 纯 sRGB 源的 EOTF（无声明按 sRGB 假设时也用这条）。
@@ -699,6 +728,36 @@ mod tests {
                 assert!(
                     (i32::from(got[ch]) - i32::from(want[ch])).abs() <= 1,
                     "P3 {src:?} → {got:?}，期望 {want:?}（通道 {ch} 超出 1 码值）"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_display_p3_matches_published_profile() {
+        // 生产用内建 P3 必须与从已发布常量构造的 profile 逐码值一致（容差 1 码值），
+        // 这样"手动指定按 P3 解释"与真正的 P3 声明得到同一结果。
+        let published = RgbProfile::parse(&p3_like_profile()).unwrap();
+        let builtin = RgbProfile::display_p3();
+        let cases = [
+            [124u8, 240, 244],
+            [124, 240, 124],
+            [104, 188, 240],
+            [248, 244, 100],
+            [236, 188, 88],
+            [128, 188, 244],
+            [150, 70, 68],
+            [184, 184, 84],
+            [0, 0, 0],
+            [255, 255, 255],
+        ];
+        for src in cases {
+            let a = published.code8_to_linear_srgb(src);
+            let b = builtin.code8_to_linear_srgb(src);
+            for ch in 0..3 {
+                assert!(
+                    (a[ch] - b[ch]).abs() < 2e-4,
+                    "码值 {src:?} 通道 {ch}: 内建 {b:?} vs 已发布 {a:?}"
                 );
             }
         }

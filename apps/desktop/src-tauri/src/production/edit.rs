@@ -72,6 +72,9 @@ pub struct PatchReq {
     pub liquify: Option<lumicraft_core::LiquifyStroke>,
     #[serde(default)]
     pub stroke_index: Option<usize>,
+    /// `kind = "inputProfile"`：`srgb`／`p3`，缺省或 `auto` 表示恢复自动（V3-03/3.2）。
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 /// 选区几何的线上形态：`kind` 决定读哪些字段。
@@ -436,6 +439,20 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
             let id = req.id.ok_or("repairRemove patch needs id")?;
             EditPatch::RepairRemove { id }
         }
+        "inputProfile" => {
+            // 缺省 / "auto" / clear → 恢复自动；"srgb" / "p3" → 明确指定（V3-03/3.2）。
+            let profile = if clear {
+                None
+            } else {
+                match req.profile.as_deref().unwrap_or("auto") {
+                    "auto" => None,
+                    "srgb" => Some(lumicraft_core::InputProfile::Srgb),
+                    "p3" => Some(lumicraft_core::InputProfile::DisplayP3),
+                    _ => return Err("unknown_input_profile"),
+                }
+            };
+            EditPatch::InputProfile(profile)
+        }
         _ => return Err("unknown_patch_kind"),
     })
 }
@@ -799,4 +816,63 @@ pub fn prod_edit_status(state: State<'_, ProdState>) -> serde_json::Value {
         "editContext": state.service.edit_context(),
         "freeze": freeze_json(&state.service),
     })
+}
+
+#[cfg(test)]
+mod v303_tests {
+    use super::*;
+
+    fn profile_req(profile: Option<&str>, clear: bool) -> PatchReq {
+        PatchReq {
+            kind: "inputProfile".to_string(),
+            key: None,
+            value: None,
+            x: None,
+            y: None,
+            width: None,
+            height: None,
+            clear: Some(clear),
+            quarter_turns: None,
+            angle_tenths: None,
+            channel: None,
+            curve: None,
+            band: None,
+            adjust: None,
+            id: None,
+            enabled: None,
+            geometry: None,
+            params: None,
+            center: None,
+            radius: None,
+            liquify: None,
+            stroke_index: None,
+            profile: profile.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn v303_input_profile_patch_wire() {
+        assert_eq!(
+            to_patch(profile_req(Some("srgb"), false)).unwrap(),
+            EditPatch::InputProfile(Some(lumicraft_core::InputProfile::Srgb))
+        );
+        assert_eq!(
+            to_patch(profile_req(Some("p3"), false)).unwrap(),
+            EditPatch::InputProfile(Some(lumicraft_core::InputProfile::DisplayP3))
+        );
+        // 缺省 / auto / clear 都是"恢复自动"
+        assert_eq!(
+            to_patch(profile_req(None, false)).unwrap(),
+            EditPatch::InputProfile(None)
+        );
+        assert_eq!(
+            to_patch(profile_req(Some("auto"), false)).unwrap(),
+            EditPatch::InputProfile(None)
+        );
+        assert_eq!(
+            to_patch(profile_req(Some("p3"), true)).unwrap(),
+            EditPatch::InputProfile(None)
+        );
+        assert!(to_patch(profile_req(Some("adobergb"), false)).is_err());
+    }
 }

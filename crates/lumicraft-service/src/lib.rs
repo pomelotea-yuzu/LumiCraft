@@ -202,6 +202,14 @@ impl Session {
         &self.source
     }
 
+    /// 把当前版本手动指定的输入配置写进会话源解释（V3-03/3.2）。
+    ///
+    /// 只在会话刚建立、尚未被共享时调用；之后 source 的色域解释随文档走，
+    /// 保证重开/切版/恢复后解码与缓存身份都按该版本的配置。
+    pub(crate) fn set_input_profile(&mut self, profile: Option<lumicraft_core::InputProfile>) {
+        self.source.input_profile = profile;
+    }
+
     #[must_use]
     pub const fn limits(&self) -> &Limits {
         &self.limits
@@ -1492,10 +1500,11 @@ impl EditorService {
         let revision = ledger.revision();
         let document = ledger.confirmed().clone();
         let versions = snapshot.versions.clone();
+        // V3-03/3.2：每步携带自己的版本组，不再用当前快照版本覆盖历史步。
         // V3-02：把可回读的历史一并冻结进票据；普通入队路径保持无历史。
         let exported = ledger.history_export();
         let history = crate::save::TaskHistory {
-            steps: ledger.history_all_steps(&versions),
+            steps: ledger.history_all_steps(),
             position: crate::archive::HistoryPosition {
                 current_step_id: exported.current_step_id,
                 undo: exported
@@ -3934,6 +3943,7 @@ pub fn placeholder_export_source() -> SourceRef {
             raw_mapping: None,
             codec_policy: "1".into(),
         },
+        input_profile: None,
     }
 }
 

@@ -225,6 +225,7 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
         color: color_label(&color),
         raw: None,
         versions: versions(),
+        input_profile: None,
     })
 }
 
@@ -265,6 +266,7 @@ fn inspect_heic(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoE
         color,
         raw: None,
         versions: versions(),
+        input_profile: None,
     })
 }
 
@@ -340,6 +342,7 @@ fn inspect_tiff(
         color,
         raw: None,
         versions: versions(),
+        input_profile: None,
     })
 }
 
@@ -383,6 +386,7 @@ fn inspect_raw(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<Sour
             native_size: info.native_size,
         }),
         versions: raw_versions(),
+        input_profile: None,
     })
 }
 
@@ -592,6 +596,27 @@ pub fn normalize(source: &SourceRef, bytes: &VerifiedBytes) -> Result<WorkingIma
     normalize_with(source, bytes, &Limits::default())
 }
 
+/// 普通图的源 profile 解析（V3-03/3.2）。
+///
+/// 有嵌入 ICC 时永远按 ICC（可靠声明优先）；否则若该源允许手动覆盖且当前版本指定了
+/// 输入配置，就按内建 sRGB／Display P3 解释同一组码值；其余情况沿用无 profile
+/// （即假定 sRGB 的 `srgb_eotf` 路径）。RAW／HEIC 不走这里。
+fn profile_for_decode(
+    source: &SourceRef,
+    bytes: &VerifiedBytes,
+) -> Result<Option<RgbProfile>, IoError> {
+    if matches!(source.color, ColorLabel::Icc { .. }) {
+        return Ok(Some(profile_from_bytes(bytes.bytes(), source.container)?));
+    }
+    if source.profile_override_applies() {
+        return Ok(match source.input_profile {
+            Some(lumicraft_core::InputProfile::Srgb) | None => None,
+            Some(lumicraft_core::InputProfile::DisplayP3) => Some(RgbProfile::display_p3()),
+        });
+    }
+    Ok(None)
+}
+
 /// [`normalize`] 的预算显式版：RAW 的 300 MiB 级工作缓冲必须按调用方上限收账（V17、5.5）。
 ///
 /// # Errors
@@ -658,10 +683,7 @@ pub fn normalize_with(
                 "解码尺寸与探测尺寸不符",
             ));
         }
-        let profile = match &source.color {
-            ColorLabel::Icc { .. } => Some(profile_from_bytes(bytes.bytes(), source.container)?),
-            _ => None,
-        };
+        let profile = profile_for_decode(source, bytes)?;
         (w, h, samples, profile)
     };
 
@@ -735,7 +757,8 @@ pub fn snapshot_for(
         lens_blur: None,
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
-            source_interpretation: SOURCE_INTERPRETATION_VERSION.to_string(),
+            // V3-03/3.2：手动指定的输入配置进入解释版本，因而进入成像身份与底图缓存键。
+            source_interpretation: source.interpretation_version(),
             raw_mapping: source.versions.raw_mapping.clone(),
             codec_policy: CODEC_POLICY_VERSION.to_string(),
         },

@@ -1405,3 +1405,149 @@ fn equivalent_composition_forms_do_not_create_revisions() {
     ));
     assert_eq!(l.confirmed().framing.quarter_turns, 1);
 }
+
+// ===== V3-03/3.2 审阅 R1：每步携带自己的版本组 =====
+
+fn versions_tag(tag: &str) -> lumicraft_core::ImageVersions {
+    lumicraft_core::ImageVersions {
+        engine: lumicraft_core::ENGINE_VERSION.to_string(),
+        source_interpretation: tag.to_string(),
+        raw_mapping: None,
+        codec_policy: "2".to_string(),
+    }
+}
+
+#[test]
+fn r1_each_history_step_keeps_its_own_versions() {
+    // 旧步用 "1" 解释，改解释策略到 "2" 后再确认一步；落盘时各自保留，不被当前覆盖。
+    let mut l = ledger();
+    assert_eq!(l.versions().source_interpretation, "1");
+    drag(&mut l, &[0.5]); // s0(基线,"1") -> s1(0.5EV,"1")
+    l.set_versions(versions_tag("2")); // 指定输入配置，解释策略升到 "2"
+    drag(&mut l, &[1.0]); // s1 -> s2(1.0EV,"2")
+
+    let steps = l.history_all_steps();
+    // 当前步 s2 用新解释
+    assert_eq!(steps[0].versions.source_interpretation, "2");
+    // 历史步 s1 仍是旧解释，未被当前版本组覆盖（R1 核心）
+    let s1 = steps
+        .iter()
+        .find(|s| s.step_id == "s1")
+        .expect("s1 应在历史中");
+    assert_eq!(
+        s1.versions.source_interpretation, "1",
+        "旧步必须保留归档时的解释策略，不能被当前 '2' 覆盖"
+    );
+}
+
+#[test]
+fn r1_undo_restore_carries_target_step_versions_back() {
+    let mut l = ledger();
+    drag(&mut l, &[0.5]); // s1, 版本组 "1"
+    l.set_versions(versions_tag("2"));
+    drag(&mut l, &[1.0]); // s2, 版本组 "2"
+    assert_eq!(l.versions().source_interpretation, "2");
+
+    // 撤销回到 s1：当前版本组应回到 s1 的 "1"，而不是停在 "2"
+    let restored = l.undo().unwrap();
+    assert_eq!(restored.versions.source_interpretation, "1");
+    assert_eq!(l.versions().source_interpretation, "1");
+
+    // 重做回到 s2：版本组回到 "2"
+    let redone = l.redo().unwrap();
+    assert_eq!(redone.versions.source_interpretation, "2");
+    assert_eq!(l.versions().source_interpretation, "2");
+}
+
+#[test]
+fn r1_restore_roundtrip_preserves_per_step_versions() {
+    use super::RestoredStep;
+
+    // 构造：当前步 "2"，撤销栈一步 "1"，各自版本组不同
+    let current_doc = EditDocument::baseline();
+    let mut seed = ledger();
+    drag(&mut seed, &[0.5]);
+    let undo_doc = seed.confirmed().clone();
+    let ledger = EditLedger::restore(
+        current_doc,
+        7,
+        SourceKind::Raw,
+        EXTENT,
+        9,
+        "s2".to_string(),
+        versions(2),
+        vec![RestoredStep {
+            step_id: "s1".into(),
+            revision: 6,
+            document: undo_doc,
+            versions: versions(1),
+        }],
+        Vec::new(),
+        3,
+    );
+    // 当前步与历史步版本组各自保留
+    assert_eq!(ledger.versions().source_interpretation, "2");
+    let steps = ledger.history_all_steps();
+    let hist = steps.iter().find(|s| s.step_id == "s1").unwrap();
+    assert_eq!(hist.versions.source_interpretation, "1");
+}
+
+fn versions(n: u32) -> lumicraft_core::ImageVersions {
+    versions_tag(&n.to_string())
+}
+
+// ===== V3-03/3.2：输入配置补丁经账本落步 =====
+
+#[test]
+fn v303_input_profile_patch_creates_one_revision_and_restores() {
+    use lumicraft_core::InputProfile;
+
+    let mut l = ledger();
+    let auto_key = l.confirmed().content_key();
+    assert_eq!(l.confirmed().input_profile, None);
+
+    // 指定 P3：一次提交产生一步，内容身份改变
+    let token = l.begin_gesture().unwrap();
+    l.apply(
+        token,
+        &[super::EditPatch::InputProfile(Some(
+            InputProfile::DisplayP3,
+        ))],
+    )
+    .unwrap();
+    let out = l.commit(token).unwrap();
+    assert!(matches!(out, CommitOutcome::Committed { .. }));
+    assert_eq!(l.confirmed().input_profile, Some(InputProfile::DisplayP3));
+    assert_ne!(l.confirmed().content_key(), auto_key);
+    let p3_key = l.confirmed().content_key();
+
+    // 同值再提交一次：不产生新修订（恢复自动前的幂等性）
+    let token = l.begin_gesture().unwrap();
+    l.apply(
+        token,
+        &[super::EditPatch::InputProfile(Some(
+            InputProfile::DisplayP3,
+        ))],
+    )
+    .unwrap();
+    assert!(matches!(
+        l.commit(token).unwrap(),
+        CommitOutcome::Unchanged { .. }
+    ));
+
+    // 恢复自动：回到自动身份，内容身份与最初一致
+    let token = l.begin_gesture().unwrap();
+    l.apply(token, &[super::EditPatch::InputProfile(None)])
+        .unwrap();
+    l.commit(token).unwrap();
+    assert_eq!(l.confirmed().input_profile, None);
+    assert_eq!(l.confirmed().content_key(), auto_key);
+    assert_ne!(l.confirmed().content_key(), p3_key);
+
+    // 撤销回到 P3 步时，配置也随之恢复
+    let restored = l.undo().unwrap();
+    assert_eq!(
+        restored.document.input_profile,
+        Some(InputProfile::DisplayP3)
+    );
+}

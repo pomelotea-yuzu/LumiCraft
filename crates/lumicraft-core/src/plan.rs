@@ -74,6 +74,17 @@ pub struct ImageVersions {
     pub codec_policy: String,
 }
 
+/// 源解释策略版本是否为本构建可读（V3-03/3.2）。
+///
+/// - `"1"`：自动识别策略（V3-02 及之前的存档）；
+/// - `"1:srgb"` / `"1:p3"`：新策略下对无声明 JPEG 手动指定的输入解释。
+///
+/// 后缀只允许这两种已知值，未知串一律拒绝，不"尽力解释"。
+#[must_use]
+pub fn is_supported_interpretation(v: &str) -> bool {
+    v == "1" || v == "1:srgb" || v == "1:p3"
+}
+
 impl ImageVersions {
     /// 本构建接受的完整版本组：engine 0.1.0（C04）、0.2.0（C05）、0.3.0（C06）、
     /// 0.4.0（C07）或 0.5.0（C08），解释与编码策略固定，RAW 映射只允许空或 "1"。
@@ -98,7 +109,7 @@ impl ImageVersions {
                 | crate::COMPOSITION_ENGINE_VERSION
                 | crate::FILM_ENGINE_VERSION
                 | crate::LENS_ENGINE_VERSION
-        ) && self.source_interpretation == "1"
+        ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
     }

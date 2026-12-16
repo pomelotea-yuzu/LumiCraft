@@ -859,9 +859,25 @@ impl LinearGradient {
     }
 }
 
+/// 输入配置：对缺少可靠色域声明的 JPEG，手动指定源码值按哪个色彩空间解释。
+///
+/// V3-03/3.2：只改变"源码值 → 线性工作图"的解释，不改原文件、不改文件声明。
+/// 它**正交于**成像槽（LUT／人物／形变等），因此不参与 [`EditDocument::effective_schema`]
+/// 的按槽派生——清除后 schema 自然回落到由剩余效果决定。解释策略的具体代际由
+/// [`crate::ImageVersions::source_interpretation`] 表达；缺省 `None` 表示自动（沿用文件
+/// 声明或假定 sRGB），与显式指定 sRGB／P3 在内容身份上分开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputProfile {
+    /// 按 sRGB 解释源码值。
+    Srgb,
+    /// 按 Display P3 解释源码值。
+    DisplayP3,
+}
+
 /// 一份编辑文档。字段即 Schema v4 的对外形态，`schema` 让 JSON 自描述。
 ///
-/// 八个字段都是"这张照片被修成什么样"，没有视口、工具状态或派生数据。
+/// 字段都是"这张照片被修成什么样"，没有视口、工具状态或派生数据。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditDocument {
@@ -911,6 +927,10 @@ pub struct EditDocument {
     /// 未知段版本先拒绝，不伪装成空方案。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens_blur: Option<crate::LensBlurSlot>,
+    /// V3-03/3.2：手动指定的输入配置；`None` 为自动（缺省）。正交于成像槽，
+    /// 进入内容身份但不改变 schema 派生。仅对需要假定的 JPEG 有意义。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_profile: Option<InputProfile>,
 }
 
 impl Default for EditDocument {
@@ -931,6 +951,7 @@ impl Default for EditDocument {
             composition: None,
             film_style: None,
             lens_blur: None,
+            input_profile: None,
         }
     }
 }
@@ -962,6 +983,7 @@ impl EditDocument {
                 .is_none_or(crate::CompositionStack::is_empty)
             && self.film_style.is_none()
             && self.lens_blur.is_none()
+            && self.input_profile.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1022,6 +1044,16 @@ impl EditDocument {
     #[must_use]
     pub fn with_lens_blur(mut self, slot: Option<crate::LensBlurSlot>) -> Self {
         self.lens_blur = slot.and_then(crate::LensBlurSlot::normalized);
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// V3-03/3.2：选中或清除输入配置；`None` 为恢复自动。
+    ///
+    /// 正交于成像槽，刷新 schema 后仍由剩余效果决定（通常不变）。
+    #[must_use]
+    pub fn with_input_profile(mut self, profile: Option<InputProfile>) -> Self {
+        self.input_profile = profile;
         self.schema = self.effective_schema();
         self
     }
@@ -1269,6 +1301,15 @@ impl EditDocument {
             "color_mix".to_string(),
             crate::plan::canonical_color_mix(&self.color_mix),
         ];
+        // V3-03/3.2：手动指定的输入配置进入内容身份；缺省自动不贡献任何字节，
+        // 因此旧档（无此字段）与显式"恢复自动"得到相同身份，不会制造假修订。
+        if let Some(profile) = self.input_profile {
+            parts.push("input_profile".to_string());
+            parts.push(match profile {
+                InputProfile::Srgb => "srgb".to_string(),
+                InputProfile::DisplayP3 => "display_p3".to_string(),
+            });
+        }
         for (key, value) in self.global.iter() {
             parts.push("param".to_string());
             parts.push(key.to_string());
@@ -1478,6 +1519,7 @@ impl C06Document {
             composition: None,
             film_style: None,
             lens_blur: None,
+            input_profile: None,
         }
     }
 }
@@ -1557,6 +1599,7 @@ impl PreviousDocument {
             composition: None,
             film_style: None,
             lens_blur: None,
+            input_profile: None,
         }
     }
 }

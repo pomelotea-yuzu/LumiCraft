@@ -15,9 +15,23 @@
 
 use lumicraft_core::{
     BandAdjust, ColorMix, CropRect, CurveChannel, DocumentError, EditDocument, Framing, HueBand,
-    LOCAL_PARAM_KEYS, LocalRegion, MAX_LOCAL_REGIONS, MAX_REPAIR_SPOTS, ParamScope, ParamValue,
-    RegionId, RepairSpot, RepairSpotId, SourceKind, ToneCurve, spec_for_str,
+    InputProfile, LOCAL_PARAM_KEYS, LocalRegion, MAX_LOCAL_REGIONS, MAX_REPAIR_SPOTS, ParamScope,
+    ParamValue, RegionId, RepairSpot, RepairSpotId, SourceKind, ToneCurve, spec_for_str,
 };
+
+/// 会话基线的版本组：无档打开或新建账本时用。
+///
+/// V3-03/3.2：源解释策略与编码策略版本的真相在 io 层，service 在此组装唯一基线；
+/// 从存档恢复时由调用方注入该步自己的版本组，不用它覆盖历史。
+#[must_use]
+pub(crate) fn baseline_versions() -> lumicraft_core::ImageVersions {
+    lumicraft_core::ImageVersions {
+        engine: lumicraft_core::ENGINE_VERSION.to_string(),
+        source_interpretation: lumicraft_io::SOURCE_INTERPRETATION_VERSION.to_string(),
+        raw_mapping: None,
+        codec_policy: lumicraft_io::CODEC_POLICY_VERSION.to_string(),
+    }
+}
 
 /// 撤销历史上限：超过就丢最旧的一条（设计 §1）。
 pub const MAX_UNDO_HISTORY: usize = 100;
@@ -91,6 +105,9 @@ pub enum EditPatch {
     /// 焦点、强度、开关与解释引用由 `EditDocument::validate` 统一把关，
     /// 坏段（未知版本/越界）即使全关也拒绝。
     LensBlur(Option<lumicraft_core::LensBlurSlot>),
+    /// V3-03/3.2：输入配置整体替换；`None` 为恢复自动。正交于参数与成像槽，
+    /// 仅在确实改变内容身份时产生修订（同值提交由账本归一丢弃）。
+    InputProfile(Option<InputProfile>),
     /// 当前手势的最新一笔目标；索引固定为起笔前笔迹数，更新草稿不累加。
     Liquify {
         index: usize,
@@ -107,6 +124,11 @@ pub struct RevisionRecord {
     pub content_key: String,
     /// 版本内稳定的历史步骤 ID。撤销／重做复用旧步的文档与 ID，但每次落盘仍换写入凭据。
     pub step_id: String,
+    /// 这一步自己的版本组（含源解释策略）。
+    ///
+    /// V3-03/3.2 审阅 R1：每步必须携带自己归档时的解释策略与成像版本，不能被当前
+    /// 版本组覆盖——否则给旧编辑指定 P3 再恢复自动后，旧步骤会配上新解释。
+    pub versions: lumicraft_core::ImageVersions,
 }
 
 impl RevisionRecord {
@@ -118,6 +140,7 @@ impl RevisionRecord {
             document,
             content_key,
             step_id: String::new(),
+            versions: baseline_versions(),
         }
     }
 }
@@ -137,6 +160,8 @@ pub struct RestoredStep {
     pub step_id: String,
     pub revision: u64,
     pub document: EditDocument,
+    /// 该步归档时的版本组，按步保留不被当前版本覆盖（V3-03/3.2、审阅 R1）。
+    pub versions: lumicraft_core::ImageVersions,
 }
 
 /// 确认结果。
@@ -265,6 +290,9 @@ pub struct EditLedger {
     render_generation: u64,
     undo: Vec<RevisionRecord>,
     redo: Vec<RevisionRecord>,
+    /// 当前步骤的版本组（含源解释策略）。新确认的步骤继承它；从存档恢复的历史步
+    /// 保留各自的版本组。V3-03/3.2。
+    versions: lumicraft_core::ImageVersions,
     /// 版本内下一个历史步骤序号。步骤 ID 用 `s{n}`；与写入凭据分开。
     next_step: u64,
     /// 禁编辑成因位图：见 [`FreezeReason`]。非零即不可编辑。
@@ -309,11 +337,13 @@ impl EditLedger {
         session_generation: u64,
     ) -> Self {
         let document = document.normalized(extent);
+        let versions = baseline_versions();
         let confirmed = RevisionRecord {
             revision,
             content_key: document.content_key(),
             document,
             step_id: "s0".to_string(),
+            versions: versions.clone(),
         };
         Self {
             session_generation,
@@ -329,6 +359,7 @@ impl EditLedger {
             render_generation: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            versions,
             next_step: 1,
             frozen_by: 0,
             edit_context: 0,
@@ -349,12 +380,15 @@ impl EditLedger {
         extent: (u32, u32),
         session_generation: u64,
         current_step_id: String,
+        current_versions: lumicraft_core::ImageVersions,
         undo: Vec<RestoredStep>,
         redo: Vec<RestoredStep>,
         next_step: u64,
     ) -> Self {
         let mut ledger = Self::new(document, revision, source_kind, extent, session_generation);
         ledger.confirmed.step_id = current_step_id;
+        ledger.confirmed.versions = current_versions.clone();
+        ledger.versions = current_versions;
         ledger.undo = undo
             .into_iter()
             .map(|step| {
@@ -364,6 +398,7 @@ impl EditLedger {
                     document: step.document,
                     content_key,
                     step_id: step.step_id,
+                    versions: step.versions,
                 }
             })
             .collect();
@@ -376,6 +411,7 @@ impl EditLedger {
                     document: step.document,
                     content_key,
                     step_id: step.step_id,
+                    versions: step.versions,
                 }
             })
             .collect();
@@ -394,19 +430,18 @@ impl EditLedger {
         }
     }
 
-    /// V3-02：当前步 + 两栈引用的全部步骤，去重后供落盘。当前步用本次确认文档的
-    /// 版本与内容身份，历史步保留各自归档时的写入凭据。
+    /// 当前步 + 两栈引用的全部步骤，去重后供落盘。
+    ///
+    /// V3-03/3.2 审阅 R1：当前步用账本的版本组，历史步各自用它归档时的版本组——
+    /// 不再把当前版本组复制给每一步，否则改解释策略会重写旧步骤。
     #[must_use]
-    pub fn history_all_steps(
-        &self,
-        versions: &lumicraft_core::ImageVersions,
-    ) -> Vec<super::archive::HistoryStepRecord> {
+    pub fn history_all_steps(&self) -> Vec<super::archive::HistoryStepRecord> {
         let mut out = Vec::with_capacity(self.undo.len() + self.redo.len() + 1);
         out.push(super::archive::HistoryStepRecord {
             step_id: self.confirmed.step_id.clone(),
             revision: self.revision,
             document: self.confirmed.document.clone(),
-            versions: versions.clone(),
+            versions: self.confirmed.versions.clone(),
             content_key: self.confirmed.content_key.clone(),
         });
         for record in self.undo.iter().chain(self.redo.iter()) {
@@ -414,7 +449,7 @@ impl EditLedger {
                 step_id: record.step_id.clone(),
                 revision: record.revision,
                 document: record.document.clone(),
-                versions: versions.clone(),
+                versions: record.versions.clone(),
                 content_key: record.content_key.clone(),
             });
         }
@@ -445,6 +480,18 @@ impl EditLedger {
     #[must_use]
     pub fn confirmed_record(&self) -> &RevisionRecord {
         &self.confirmed
+    }
+
+    /// 当前版本组（含源解释策略），供视图与导出核对（V3-03/3.2）。
+    #[must_use]
+    pub fn versions(&self) -> &lumicraft_core::ImageVersions {
+        &self.versions
+    }
+
+    /// 设置当前版本组（含源解释策略）。指定／恢复输入配置时由服务层调用，
+    /// 之后新确认的步骤继承新版本，而历史里的旧步骤保留各自版本（V3-03/3.2）。
+    pub fn set_versions(&mut self, versions: lumicraft_core::ImageVersions) {
+        self.versions = versions;
     }
 
     /// 渲染代次：预览票据的编辑栅栏用它，而不是修订号
@@ -854,6 +901,7 @@ impl EditLedger {
             content_key: self.confirmed.content_key.clone(),
             document: self.confirmed.document.clone(),
             step_id: self.confirmed.step_id.clone(),
+            versions: self.confirmed.versions.clone(),
         });
         self.redo.clear();
         self.revision += 1;
@@ -864,6 +912,7 @@ impl EditLedger {
             content_key: key,
             document: draft.clone(),
             step_id,
+            versions: self.versions.clone(),
         };
         CommitOutcome::Committed {
             revision: self.revision,
@@ -904,6 +953,7 @@ impl EditLedger {
             content_key: key,
             document,
             step_id,
+            versions: self.versions.clone(),
         };
         Ok(())
     }
@@ -939,6 +989,7 @@ impl EditLedger {
             content_key: key,
             document,
             step_id,
+            versions: self.versions.clone(),
         };
         Ok(revision)
     }
@@ -977,6 +1028,7 @@ impl EditLedger {
             content_key: self.confirmed.content_key.clone(),
             document: self.confirmed.document.clone(),
             step_id: self.confirmed.step_id.clone(),
+            versions: self.confirmed.versions.clone(),
         });
         Ok(self.publish_restored(&target))
     }
@@ -998,6 +1050,7 @@ impl EditLedger {
             content_key: self.confirmed.content_key.clone(),
             document: self.confirmed.document.clone(),
             step_id: self.confirmed.step_id.clone(),
+            versions: self.confirmed.versions.clone(),
         });
         Ok(self.publish_restored(&target))
     }
@@ -1035,6 +1088,7 @@ impl EditLedger {
             content_key: target.content_key(),
             document: target,
             step_id: step_id.to_string(),
+            versions: self.versions.clone(),
         };
         Ok(self.confirmed.clone())
     }
@@ -1049,8 +1103,11 @@ impl EditLedger {
             content_key: target.content_key.clone(),
             document: target.document.clone(),
             step_id: target.step_id.clone(),
+            versions: target.versions.clone(),
         };
         self.confirmed = restored.clone();
+        // 回到旧步后，当前版本组也回到那一步的，避免后续编辑继承新解释
+        self.versions = target.versions.clone();
         self.render_generation += 1;
         // 恢复动作之后不允许再接着确认一个旧草稿
         self.gesture = None;
@@ -1331,6 +1388,9 @@ fn apply_patch(
                     .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
             }
             next = next.with_lens_blur(slot.clone());
+        }
+        EditPatch::InputProfile(profile) => {
+            next = next.with_input_profile(*profile);
         }
         EditPatch::Liquify { index, stroke } => {
             let mut slot = doc

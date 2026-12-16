@@ -5,6 +5,7 @@
 
 use crate::input::ContentIdentity;
 use crate::probe::Container;
+use lumicraft_core::InputProfile;
 use lumicraft_core::grid::Orientation;
 
 /// 方向标签的处理状态。缺失与"显式非法"是两回事（V04）。
@@ -104,6 +105,12 @@ pub struct SourceRef {
     pub color: ColorLabel,
     pub raw: Option<RawInfo>,
     pub versions: VersionTags,
+    /// V3-03/3.2：用户在当前版本手动指定的输入解释；`None` 为自动。
+    ///
+    /// 只对「无可靠声明的普通图」生效（见 [`Self::profile_override_applies`]）；
+    /// 不改文件声明 `color`，只在解码与缓存身份里覆盖解释。RAW／HEIC／带有效 ICC
+    /// 的图忽略它。随文档保存，重开/切版按各自版本注入。
+    pub input_profile: Option<InputProfile>,
 }
 
 impl SourceRef {
@@ -114,6 +121,32 @@ impl SourceRef {
             lumicraft_core::SourceKind::Raw
         } else {
             lumicraft_core::SourceKind::Ordinary
+        }
+    }
+
+    /// 手动输入配置是否对该源生效。
+    ///
+    /// 只对普通图（非 RAW／HEIC）且没有有效嵌入 ICC 的生像素生效——这些正是
+    /// 「文件声明缺失、需要假定」的 JPEG/PNG。带 ICC 的源已有可靠解释，RAW／HEIC
+    /// 由显影/主项决定，均不接受覆盖（V3-03/3.2）。
+    #[must_use]
+    pub fn profile_override_applies(&self) -> bool {
+        !self.container.is_raw()
+            && self.container != Container::Heic
+            && !matches!(self.color, ColorLabel::Icc { .. })
+    }
+
+    /// 该源在当前手动配置下的源解释策略版本串。
+    ///
+    /// 缺省自动时沿用存档里的基础解释版本；明确指定时追加 `srgb`／`p3` 后缀，
+    /// 使指定解释进入成像身份与底图缓存键（自动与两种指定互不复用缓存）。
+    #[must_use]
+    pub fn interpretation_version(&self) -> String {
+        let base = &self.versions.source_interpretation;
+        match self.input_profile {
+            None => base.clone(),
+            Some(InputProfile::Srgb) => format!("{base}:srgb"),
+            Some(InputProfile::DisplayP3) => format!("{base}:p3"),
         }
     }
 
@@ -160,6 +193,7 @@ mod tests {
                 raw_mapping: None,
                 codec_policy: "1".into(),
             },
+            input_profile: None,
         }
     }
 

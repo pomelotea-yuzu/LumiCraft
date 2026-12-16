@@ -584,3 +584,66 @@ fn inspect_jpeg_with_exif_srgb_is_exif_srgb_label() {
     assert_eq!(source.color, ColorLabel::ExifSrgb);
     assert!(source.color.is_actionable());
 }
+
+// ===== V3-03/3.2：手动输入配置覆盖解码与缓存身份 =====
+
+#[test]
+fn v303_profile_override_applies_only_to_plain_no_icc_sources() {
+    let bytes = verified(png_2x2(&[240, 0, 0, 255]));
+    let mut source = inspect(&bytes, &Limits::default()).unwrap();
+    assert!(source.profile_override_applies(), "无声明 PNG 应允许覆盖");
+    assert_eq!(source.interpretation_version(), "1");
+
+    source.input_profile = Some(lumicraft_core::InputProfile::DisplayP3);
+    assert_eq!(source.interpretation_version(), "1:p3");
+    source.input_profile = Some(lumicraft_core::InputProfile::Srgb);
+    assert_eq!(source.interpretation_version(), "1:srgb");
+
+    // 有 ICC 的源不接受覆盖
+    source.color = ColorLabel::Icc {
+        profile_sha256: "x".into(),
+    };
+    assert!(!source.profile_override_applies());
+}
+
+#[test]
+fn v303_p3_override_keeps_two_reds_distinct_that_srgb_merges() {
+    // design 的例子：Display P3 码值 (240,0,0) 与 (255,0,0) 在 sRGB 限幅下同为满红，
+    // 按 P3 解释应保留两个可辨红阶。
+    let a = verified(png_2x2(&[240, 0, 0, 255]));
+    let b = verified(png_2x2(&[255, 0, 0, 255]));
+
+    let mut sa = inspect(&a, &Limits::default()).unwrap();
+    let mut sb = inspect(&b, &Limits::default()).unwrap();
+    // sRGB 假定（自动）
+    let srgb_a = normalize_with(&sa, &a, &Limits::default())
+        .unwrap()
+        .pixel(0, 0)
+        .unwrap()[0];
+    let srgb_b = normalize_with(&sb, &b, &Limits::default())
+        .unwrap()
+        .pixel(0, 0)
+        .unwrap()[0];
+
+    // P3 手动指定
+    sa.input_profile = Some(lumicraft_core::InputProfile::DisplayP3);
+    sb.input_profile = Some(lumicraft_core::InputProfile::DisplayP3);
+    let p3_a = normalize_with(&sa, &a, &Limits::default())
+        .unwrap()
+        .pixel(0, 0)
+        .unwrap()[0];
+    let p3_b = normalize_with(&sb, &b, &Limits::default())
+        .unwrap()
+        .pixel(0, 0)
+        .unwrap()[0];
+
+    // 两种解释都产出有效工作值
+    assert!(srgb_a > 0.0 && srgb_b > 0.0 && p3_a > 0.0 && p3_b > 0.0);
+    // P3 下两阶的差必须比 sRGB 下更可分辨（sRGB 假定把高红压到 1 合并）
+    let srgb_gap = (srgb_b - srgb_a).abs();
+    let p3_gap = (p3_b - p3_a).abs();
+    assert!(
+        p3_gap > srgb_gap,
+        "P3 应保留两红阶差异: srgb_gap={srgb_gap}, p3_gap={p3_gap} (srgb {srgb_a}/{srgb_b}, p3 {p3_a}/{p3_b})"
+    );
+}

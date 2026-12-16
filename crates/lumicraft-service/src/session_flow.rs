@@ -147,13 +147,18 @@ impl EditorService {
         expected: Option<&SourceBinding>,
     ) -> Result<PreparedOpen, ServiceError> {
         let PreparedSource {
-            session,
+            mut session,
             binding,
             info,
         } = self.prepare_source_expected(path, expected)?;
         let activation_id = self.activation_seq.fetch_add(1, Ordering::SeqCst);
         let (ledger, note, seal_queue, identity) =
             self.restore_ledger(&session, &binding, activation_id, variant_id);
+        // V3-03/3.2：把恢复出的当前版本输入配置写进会话源，之后所有走该会话的
+        // snapshot/decode/缓存键都按这个解释。此时 session 尚未共享，get_mut 必成。
+        if let Some(open) = Arc::get_mut(&mut session) {
+            open.set_input_profile(ledger.confirmed().input_profile);
+        }
         if verify_decode {
             let snapshot = lumicraft_io::snapshot_with_document(
                 &session.source,
@@ -629,6 +634,7 @@ impl EditorService {
                                 step_id: step.step_id,
                                 revision: step.revision,
                                 document: step.document,
+                                versions: step.versions,
                             }
                         };
                         EditLedger::restore(
@@ -638,6 +644,7 @@ impl EditorService {
                             extent,
                             activation,
                             history.position.current_step_id,
+                            record.image_versions.clone(),
                             history.undo.into_iter().map(to_restored).collect(),
                             history.redo.into_iter().map(to_restored).collect(),
                             history.position.next_step,

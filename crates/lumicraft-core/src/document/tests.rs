@@ -3,11 +3,12 @@
 use super::{
     BandAdjust, C06_DOCUMENT_SCHEMA_VERSION, C06Document, CURVE_TICKS, ColorMix, CropRect,
     CurveChannel, CurvePoint, Curves, DOCUMENT_SCHEMA_VERSION, DocumentError, EditDocument,
-    Framing, GLOBAL_PARAM_KEYS, GradientEnd, HueBand, LEGACY_DOCUMENT_SCHEMA_VERSION,
+    Framing, GLOBAL_PARAM_KEYS, GradientEnd, HueBand, InputProfile, LEGACY_DOCUMENT_SCHEMA_VERSION,
     LOCAL_PARAM_KEYS, LegacyDocument, LinearGradient, MAX_QUARTER_TURNS,
     PREVIOUS_DOCUMENT_SCHEMA_VERSION, ParamScope, PreviousDocument, ToneCurve, local_exposure_spec,
     migrate_gradient,
 };
+use crate::lens_blur::LensBlurSlot;
 use crate::local::{LocalRegion, RegionGeometry};
 use crate::param::{Domain, ParamKey, ParamValue, SourceKind};
 
@@ -403,6 +404,7 @@ fn json_roundtrips_typed_and_rejects_unknown_shapes() {
         composition: None,
         film_style: None,
         lens_blur: None,
+        input_profile: None,
     };
     let text = doc.to_json().unwrap();
     // typed JSON：值带类型标签，schema 号自描述，字段名稳定
@@ -1213,4 +1215,97 @@ fn content_key_includes_warp_controls_and_strokes() {
     assert_ne!(a.content_key(), b.content_key(), "控制值变化必须进内容身份");
     assert_ne!(b.content_key(), c.content_key(), "手推笔迹必须进内容身份");
     assert_eq!(b.content_key(), d.content_key(), "相同形变内容身份稳定");
+}
+
+// ===== V3-03/3.2：输入配置进内容身份 =====
+
+#[test]
+fn v303_input_profile_enters_content_identity() {
+    let auto = EditDocument::baseline();
+    let srgb = EditDocument {
+        input_profile: Some(InputProfile::Srgb),
+        ..EditDocument::baseline()
+    };
+    let p3 = EditDocument {
+        input_profile: Some(InputProfile::DisplayP3),
+        ..EditDocument::baseline()
+    };
+    // 自动 / sRGB / P3 三者身份两两不同
+    assert_ne!(auto.content_key(), srgb.content_key());
+    assert_ne!(auto.content_key(), p3.content_key());
+    assert_ne!(srgb.content_key(), p3.content_key());
+    // 相同配置身份稳定
+    let srgb_again = EditDocument {
+        input_profile: Some(InputProfile::Srgb),
+        ..EditDocument::baseline()
+    };
+    assert_eq!(srgb.content_key(), srgb_again.content_key());
+}
+
+#[test]
+fn v303_input_profile_is_orthogonal_to_schema() {
+    // 输入配置不改变 schema 派生：清除后 schema 由剩余效果决定（正交于成像槽）
+    let base = EditDocument::baseline();
+    let with_profile = EditDocument {
+        input_profile: Some(InputProfile::DisplayP3),
+        ..EditDocument::baseline()
+    };
+    assert_eq!(base.effective_schema(), with_profile.effective_schema());
+    // 有 lens_blur 槽时 schema 由该槽决定，输入配置不掺入
+    let lens = EditDocument {
+        lens_blur: Some(LensBlurSlot::initial()),
+        ..EditDocument::baseline()
+    };
+    let lens_p3 = EditDocument {
+        lens_blur: Some(LensBlurSlot::initial()),
+        input_profile: Some(InputProfile::DisplayP3),
+        ..EditDocument::baseline()
+    };
+    assert_eq!(lens.effective_schema(), lens_p3.effective_schema());
+}
+
+#[test]
+fn v303_input_profile_roundtrips_and_absent_json_is_auto() {
+    let p3 = EditDocument {
+        input_profile: Some(InputProfile::DisplayP3),
+        ..EditDocument::baseline()
+    };
+    let text = p3.to_json().unwrap();
+    assert!(text.contains("display_p3"), "{text}");
+    assert_eq!(EditDocument::from_json(&text).unwrap(), p3);
+
+    // 显式自动：序列化省略该字段，身份与缺省旧档一致
+    let auto_text = EditDocument::baseline().to_json().unwrap();
+    assert!(!auto_text.contains("input_profile"), "{auto_text}");
+    assert_eq!(
+        EditDocument::from_json(&auto_text).unwrap().input_profile,
+        None
+    );
+
+    // 旧档（无 input_profile 字段）严格解析仍成功，且为自动 —— 向后兼容。
+    // 用真实序列化结果构造，避免手写 JSON 与 typed ParamSet/Curves 格式不符。
+    let p3_text = p3.to_json().unwrap();
+    let legacy_json = p3_text.replace(",\"input_profile\":\"display_p3\"", "");
+    assert!(!legacy_json.contains("input_profile"), "夹具应已移除该字段");
+    let parsed = EditDocument::from_json(&legacy_json);
+    assert!(parsed.is_ok(), "旧档必须可读: {parsed:?}");
+    assert_eq!(parsed.unwrap().input_profile, None);
+}
+
+#[test]
+fn v303_clearing_input_profile_restores_auto_identity() {
+    // "恢复自动"移除非缺省指定后，身份回到从未指定过的自动文档
+    let auto = EditDocument::baseline();
+    let p3 = EditDocument {
+        input_profile: Some(InputProfile::DisplayP3),
+        ..EditDocument::baseline()
+    };
+    let restored = EditDocument {
+        input_profile: None,
+        ..p3.clone()
+    };
+    assert_eq!(restored.content_key(), auto.content_key());
+    // 而且复原后 is_baseline 也回到真
+    assert!(restored.is_baseline());
+    assert!(!p3.is_baseline());
 }

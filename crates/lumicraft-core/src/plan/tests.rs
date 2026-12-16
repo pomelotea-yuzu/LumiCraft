@@ -1,6 +1,6 @@
 use super::{
     DevelopInputs, ImageVersions, ImagingSnapshot, PlanError, PlanStep, RenderPlan, RenderTarget,
-    SourceIdentity, TargetError, digest,
+    SourceIdentity, TargetError, digest, is_supported_interpretation,
 };
 use crate::document::{ColorMix, CropRect, CurveChannel, Curves, Framing, HueBand};
 use crate::grid::PixelRegion;
@@ -1039,4 +1039,25 @@ fn base_develop_key_is_ev_invariant_for_ordinary_and_source_bound() {
     assert_eq!(raw.base_develop_key(), raw.develop_key());
     let raw_ev = snapshot(SourceKind::Raw, &[("exposure.ev", 0.8)]);
     assert_ne!(raw_ev.base_develop_key(), raw.base_develop_key());
+}
+
+#[test]
+fn v303_interpretation_versions_with_input_profile_are_readable() {
+    // 自动 / 手动 sRGB / 手动 P3 的解释版本都必须可读；未知串拒绝（V3-03/3.2）
+    for v in ["1", "1:srgb", "1:p3"] {
+        assert!(is_supported_interpretation(v), "解释版本 {v} 应可读");
+        let group = ImageVersions {
+            engine: crate::ENGINE_VERSION.into(),
+            source_interpretation: v.into(),
+            raw_mapping: None,
+            codec_policy: "2".into(),
+        };
+        assert!(group.is_supported_group(), "版本组 {v} 应通过整组校验");
+    }
+    for bad in ["", "2", "1:p3:x", "1:adobergb", "1:"] {
+        assert!(
+            !is_supported_interpretation(bad),
+            "未知解释版本 {bad} 不得放行"
+        );
+    }
 }

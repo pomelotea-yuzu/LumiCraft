@@ -130,6 +130,7 @@ impl EditorService {
             document: ledger.confirmed().clone(),
             content_key: ledger.confirmed_record().content_key.clone(),
             step_id: export.current_step_id.clone(),
+            versions: ledger.versions().clone(),
         };
         Ok(HistoryView {
             current: Some(entry(&current)),

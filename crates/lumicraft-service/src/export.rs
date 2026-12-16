@@ -345,6 +345,7 @@ mod tests {
             color: lumicraft_io::ColorLabel::AssumedSrgb,
             raw: None,
             versions: snapshot().versions,
+            input_profile: None,
         }
     }
 
