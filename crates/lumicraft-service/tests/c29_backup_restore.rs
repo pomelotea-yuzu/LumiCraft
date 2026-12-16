@@ -243,3 +243,55 @@ fn c29_02_ticket_expiry_and_double_consume_are_rejected() {
         "service.backup.stale"
     );
 }
+
+/// V3-02/R2：一次恢复落定后，目录被整体归档，能立即进行第二次整库恢复。
+/// 旧实现留下 done 记录占用单槽目录，第二次 prepare 会因 `op_in_progress` 被拒。
+#[test]
+fn v302_restore_settled_then_restore_again() {
+    let root = temp_dir("restore-again");
+    let group = root.join("group");
+    std::fs::create_dir_all(&group).unwrap();
+    std::fs::write(group.join("A-sample.png"), png(20)).unwrap();
+    let data = root.join("data");
+
+    // 备份一个值 1.0 的库。
+    let (service, binding) = seed(&data, &group, 1.0);
+    let dest = root.join("one.lcbackup");
+    service.backup_create(&dest).unwrap();
+    service.close_archive().unwrap();
+    drop(service);
+
+    // 第一次恢复。
+    {
+        let fresh = EditorService::new();
+        let cand = fresh.backup_precheck(&dest, &workspace(&data)).unwrap();
+        fresh
+            .backup_restore(&cand.ticket, &cand.digest, &workspace(&data))
+            .unwrap();
+        drop(fresh);
+    }
+    {
+        let boot = EditorService::new();
+        assert!(boot.resolve_restore_on_boot(&workspace(&data)).unwrap());
+        assert_eq!(cold_read_value(&data, &binding), 1.0);
+        drop(boot);
+    }
+    // 已落定操作目录被整体移出活动位，活动目录不再存在。
+    assert!(!workspace(&data).join(".c29-restore").exists());
+
+    // 第二次恢复同一备份：必须能重新建准备记录并成功。
+    {
+        let fresh = EditorService::new();
+        let cand = fresh.backup_precheck(&dest, &workspace(&data)).unwrap();
+        fresh
+            .backup_restore(&cand.ticket, &cand.digest, &workspace(&data))
+            .unwrap();
+        drop(fresh);
+    }
+    {
+        let boot = EditorService::new();
+        assert!(boot.resolve_restore_on_boot(&workspace(&data)).unwrap());
+        assert_eq!(cold_read_value(&data, &binding), 1.0);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

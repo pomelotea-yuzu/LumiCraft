@@ -23,6 +23,8 @@ use super::BackupError;
 use super::format::hex_digest;
 
 const RESTORE_DIR: &str = ".c29-restore";
+/// V3-02/R2：已落定操作的独立归档目录前缀。与活动目录同卷，整体原子换名。
+const SETTLED_DIR_PREFIX: &str = ".c29-restore-settled-";
 const PREPARE_FILE: &str = "prepare.json";
 const COMMIT_FILE: &str = "commit.json";
 const DONE_FILE: &str = "done.json";
@@ -503,6 +505,61 @@ pub fn commit_visible_finish(workspace_dir: &Path) -> Result<(), BackupError> {
     )
 }
 
+/// V3-02/R2 · 读取已落定操作的编号，供启动裁决确认后归档。未落定时返回 `None`。
+#[must_use]
+pub fn settled_op_id(workspace_dir: &Path) -> Option<String> {
+    let dir = workspace_dir.join(RESTORE_DIR);
+    let record_path = [DONE_FILE, ROLLBACK_FILE]
+        .iter()
+        .map(|f| dir.join(f))
+        .find(|path| path.exists())?;
+    let rec: IdRecord = serde_json::from_slice(&std::fs::read(record_path).ok()?).ok()?;
+    Some(rec.op_id)
+}
+
+/// V3-02/R2 · 交接完成后把已落定的整库切换目录**整体原子移出**活动位，让下一次
+/// 升级／恢复能重新建准备记录；独立的升级前副本不在这里删除。
+///
+/// 只在核对了终态记录（`done`／`rollback`）与本次操作编号一致后移动，防止误把
+/// 未决或换选的操作目录搬走；目标同卷、原先不存在。可重复调用（已移走即成功）。
+///
+/// # Errors
+///
+/// 记录损坏、操作 ID 不符或同卷换名失败时返回错误。
+pub fn archive_settled(workspace_dir: &Path, op_id: &str) -> Result<(), BackupError> {
+    let dir = workspace_dir.join(RESTORE_DIR);
+    if !dir.exists() {
+        return Ok(());
+    }
+    let done = dir.join(DONE_FILE);
+    let rollback = dir.join(ROLLBACK_FILE);
+    let record_path = if done.exists() {
+        done
+    } else if rollback.exists() {
+        rollback
+    } else {
+        // 只有准备／提交记录说明尚未落定，不能搬走。
+        return Ok(());
+    };
+    let settled_id: IdRecord = serde_json::from_slice(
+        &std::fs::read(&record_path).map_err(|_| BackupError::Undecidable("archive_read"))?,
+    )
+    .map_err(|_| BackupError::Undecidable("archive_parse"))?;
+    if settled_id.op_id != op_id {
+        return Err(BackupError::Undecidable("archive_op_mismatch"));
+    }
+    let target = workspace_dir.join(format!("{SETTLED_DIR_PREFIX}{op_id}"));
+    if target.exists() {
+        return Ok(());
+    }
+    std::fs::rename(&dir, &target).map_err(|_| BackupError::Io("archive_rename"))?;
+    sync_dir_guarded(
+        workspace_dir,
+        &SwitchHooks::default(),
+        Breakpoint::AfterCommit,
+    )
+}
+
 /// # Errors
 ///
 /// 记录损坏或操作 ID 不符。
@@ -660,6 +717,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolve_on_boot(&dir).unwrap(), BootPhase::Undecidable);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settled_op_is_archived_and_a_fresh_op_can_start() {
+        let dir = temp("archive");
+        let (staged, sha) = make_staged(&dir, b"candidate");
+        let plan = make_plan(&dir, &staged, &sha, true);
+        prepare(&plan).unwrap();
+        assert_eq!(
+            install(&plan, &SwitchHooks::default()).unwrap(),
+            SwitchOutcome::Committed
+        );
+        finish(&plan).unwrap();
+        // R2：核对终态与 op 后整体移出，不能删掉升级前副本语义（这里只验目录搬家）。
+        archive_settled(&dir, &plan.op_id).unwrap();
+        assert!(!dir.join(RESTORE_DIR).exists());
+        assert!(
+            dir.join(format!("{SETTLED_DIR_PREFIX}{}", plan.op_id))
+                .exists()
+        );
+        // 归档后 resolve 视为无进行中操作，可再开一次切换。
+        assert_eq!(resolve_on_boot(&dir).unwrap(), BootPhase::None);
+        // 新操作基于当前档库位（已是 candidate）重新取身份。
+        let (staged2, sha2) = make_staged(&dir, b"candidate-2");
+        let new_db_sha = sha_of(&dir.join(crate::archive::DB_FILE_NAME)).unwrap();
+        let plan2 = SwitchPlan {
+            op_id: "op-2".into(),
+            staged_snapshot: staged2,
+            candidate_sha: sha2,
+            original_sha: Some(new_db_sha),
+            ..plan.clone()
+        };
+        prepare(&plan2).unwrap();
+        assert_eq!(resolve_on_boot(&dir).unwrap(), BootPhase::Prepared);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undecided_op_is_not_archived() {
+        let dir = temp("archive-undecided");
+        let (staged, sha) = make_staged(&dir, b"candidate");
+        let plan = make_plan(&dir, &staged, &sha, false);
+        prepare(&plan).unwrap();
+        // 只有准备记录，没有终态，不能搬走。
+        archive_settled(&dir, &plan.op_id).unwrap();
+        assert!(dir.join(RESTORE_DIR).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

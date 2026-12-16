@@ -3443,53 +3443,58 @@ impl EditorService {
         *lock(&self.lut)? = None;
         let archive = lock(&self.archive)?.take();
 
-        let had_original = workspace.join(crate::archive::DB_FILE_NAME).exists();
-        let original_sha = if had_original {
-            Some(
-                backup::file_sha256(&workspace.join(crate::archive::DB_FILE_NAME))
-                    .map_err(ServiceError::Backup)?,
-            )
-        } else {
-            None
-        };
         let op_id = backup::flow::new_id("res-");
-        let plan = backup::switch::SwitchPlan {
-            op_id: op_id.clone(),
-            workspace_dir: workspace.to_path_buf(),
-            staged_snapshot: ticket.staged_snapshot.clone(),
-            candidate_sha: ticket.digest.clone(),
-            had_original,
-            original_sha,
-            checkpoint_verified: true,
-        };
-        backup::switch::prepare(&plan).map_err(ServiceError::Backup)?;
-
-        let install = |_db: &Path| -> Result<(), crate::archive::ArchiveError> {
-            match backup::switch::install(&plan, &backup::switch::SwitchHooks::default())
-                .map_err(|_| crate::archive::ArchiveError::Write("switch_install"))?
-            {
-                backup::switch::SwitchOutcome::Committed => Ok(()),
-                backup::switch::SwitchOutcome::PendingDecision
-                | backup::switch::SwitchOutcome::RolledBack => {
-                    Err(crate::archive::ArchiveError::Write("switch_pending"))
+        // R1：回退副本必须在 checkpoint／关库**之后**再取摘要并复制，否则最后一笔仍在
+        // WAL 的保存不会进回退件。`switch_locked` 的闭包正好在 checkpoint 完成后运行，
+        // 因此把准备（取旧库摘要＋复制回退件＋写准备记录）与安装都放进同一持锁闭包。
+        let execute =
+            |db: &Path| -> Result<backup::switch::SwitchPlan, crate::archive::ArchiveError> {
+                let had_original = db.exists();
+                let original_sha = if had_original {
+                    Some(
+                        backup::file_sha256(db)
+                            .map_err(|_| crate::archive::ArchiveError::Write("original_sha"))?,
+                    )
+                } else {
+                    None
+                };
+                let plan = backup::switch::SwitchPlan {
+                    op_id: op_id.clone(),
+                    workspace_dir: workspace.to_path_buf(),
+                    staged_snapshot: ticket.staged_snapshot.clone(),
+                    candidate_sha: ticket.digest.clone(),
+                    had_original,
+                    original_sha,
+                    checkpoint_verified: true,
+                };
+                backup::switch::prepare(&plan)
+                    .map_err(|_| crate::archive::ArchiveError::Write("switch_prepare"))?;
+                match backup::switch::install(&plan, &backup::switch::SwitchHooks::default())
+                    .map_err(|_| crate::archive::ArchiveError::Write("switch_install"))?
+                {
+                    backup::switch::SwitchOutcome::Committed => Ok(plan),
+                    backup::switch::SwitchOutcome::PendingDecision
+                    | backup::switch::SwitchOutcome::RolledBack => {
+                        Err(crate::archive::ArchiveError::Write("switch_pending"))
+                    }
                 }
-            }
-        };
+            };
 
-        if let Some(archive) = archive {
-            // 已接档：用同一 WorkspaceLock guard 连续覆盖 checkpoint／关连接／文件切换。
+        let plan = if let Some(archive) = archive {
+            // 已接档：用同一 WorkspaceLock guard 连续覆盖 checkpoint／关连接／准备／安装。
             let arc = Arc::try_unwrap(archive).map_err(|_| {
                 ServiceError::Backup(backup::BackupError::Unsettled("archive_holder"))
             })?;
-            arc.switch_locked(install).map_err(ServiceError::Archive)?;
+            arc.switch_locked(execute).map_err(ServiceError::Archive)?
         } else {
             // 空白态：没有已接的存档，独立取得同一把进程锁后再切换；不放宽文件事务。
             let _guard = crate::archive::WorkspaceLock::acquire(workspace).map_err(|_| {
                 ServiceError::Backup(backup::BackupError::Unsettled("workspace_lock"))
             })?;
-            install(workspace).map_err(ServiceError::Archive)?;
-        }
+            execute(&workspace.join(crate::archive::DB_FILE_NAME)).map_err(ServiceError::Archive)?
+        };
         backup::switch::finish(&plan).map_err(ServiceError::Backup)?;
+        // 终态记录在启动裁决时被确认后才归档（R2）；这里不删，重启需据此识别交接。
         Ok(())
     }
 
@@ -3500,17 +3505,30 @@ impl EditorService {
     ///
     /// 记录不可裁决、无法核对摘要或切换失败。
     pub fn resolve_restore_on_boot(&self, workspace_dir: &Path) -> Result<bool, ServiceError> {
-        match backup::switch::resolve_on_boot(workspace_dir).map_err(ServiceError::Backup)? {
+        let phase = backup::switch::resolve_on_boot(workspace_dir).map_err(ServiceError::Backup)?;
+        // R2：任何终态被本进程确认后，把已落定目录整体移出活动位，使下一次升级／恢复
+        // 能重新建准备记录；独立的升级前副本不动。
+        let settle = |workspace: &Path| {
+            if let Some(op_id) = backup::switch::settled_op_id(workspace) {
+                let _ = backup::switch::archive_settled(workspace, &op_id);
+            }
+        };
+        match phase {
             backup::switch::BootPhase::None => Ok(false),
-            backup::switch::BootPhase::Done | backup::switch::BootPhase::RolledBack => Ok(true),
+            backup::switch::BootPhase::Done | backup::switch::BootPhase::RolledBack => {
+                settle(workspace_dir);
+                Ok(true)
+            }
             backup::switch::BootPhase::CommitVisible => {
                 backup::switch::commit_visible_finish(workspace_dir)
                     .map_err(ServiceError::Backup)?;
+                settle(workspace_dir);
                 Ok(true)
             }
             backup::switch::BootPhase::Prepared => {
                 // 只见准备记录：用档库位身份构造回退计划并装回旧库。
                 Self::rollback_prepared(workspace_dir)?;
+                settle(workspace_dir);
                 Ok(true)
             }
             backup::switch::BootPhase::Undecidable => Err(ServiceError::Backup(
