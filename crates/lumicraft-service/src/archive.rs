@@ -91,6 +91,60 @@ pub use history::{HistoryPosition, HistorySnapshot, HistoryStepRecord, SavePoint
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///
 /// 路径是**已解析符号链接后的绝对路径**的原生字节，不用有损显示字符串：同一个文件从
+/// 从档库文件只读列出最近完整保存；供冷启动（尚未接档）时的恢复列表使用。
+/// 只读打开，不建库、不迁移；库不存在返回空列表。
+///
+/// # Errors
+///
+/// 库存在但无法查询时返回 [`ArchiveError`]。
+pub fn recent_saved_from_db(workspace_dir: &Path) -> Result<Vec<RecentSaved>, ArchiveError> {
+    let db = workspace_dir.join(DB_FILE_NAME);
+    if !db.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|_| ArchiveError::Unavailable("recent_saved_open"))?;
+    let rows: Vec<(Vec<u8>, String, String, i64, i64)> = conn
+        .prepare(
+            "SELECT source_path, source_sha256, variant_name, revision, updated_at
+              FROM photo_edit WHERE revision > 0 AND revision_token != ''
+              ORDER BY updated_at DESC, photo_id DESC LIMIT 50",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .map(|rows| rows.filter_map(Result::ok).collect())
+        })
+        .map_err(|_| ArchiveError::Write("recent_saved_read"))?;
+    Ok(rows
+        .into_iter()
+        .map(|(path, sha, name, revision, updated_at)| RecentSaved {
+            file_name: Path::new(std::ffi::OsStr::from_bytes(&path))
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            source_path: PathBuf::from(std::ffi::OsStr::from_bytes(&path))
+                .to_string_lossy()
+                .to_string(),
+            sha256: sha,
+            variant_name: name,
+            revision: u64::try_from(revision).unwrap_or(u64::MAX),
+            updated_at,
+        })
+        .collect())
+}
+
 /// 最近一次完整保存的展示条目（异常退出恢复列表用）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

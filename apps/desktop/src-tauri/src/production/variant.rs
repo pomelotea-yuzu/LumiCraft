@@ -71,7 +71,13 @@ pub fn prod_variant_switch(
 /// 最近一次完整保存列表（异常退出恢复用）。
 #[tauri::command]
 pub fn prod_recent_saved(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
-    let entries = state.service.recent_saved().map_err(|e| state.fail(e))?;
+    // 冷启动尚未接档时也要能列出上次保存：直接只读档库文件。
+    let entries = if let Some(workspace) = state.workspace_dir() {
+        state.service.recent_saved_at(&workspace)
+    } else {
+        state.service.recent_saved()
+    }
+    .map_err(|e| state.fail(e))?;
     serde_json::to_value(entries).map_err(|e| e.to_string())
 }
 

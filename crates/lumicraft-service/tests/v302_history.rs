@@ -568,3 +568,42 @@ fn edit_copy_saves_and_imports_as_new_variant() {
     assert!(variants.len() >= 2, "原版本保留，导入为新增");
     service.close_archive().unwrap();
 }
+
+/// 另存为新版本后，起始历史立即可用：无需先编辑即可建保存点并列出历史步。
+#[test]
+fn save_point_right_after_variant_save_as() {
+    use lumicraft_service::VariantRequest;
+
+    fn req(service: &EditorService, name: &str) -> VariantRequest {
+        let group = service.workspace_snapshot().unwrap();
+        VariantRequest {
+            workspace_id: group.id,
+            photo_id: group.current.unwrap(),
+            activation_id: service.activation_id(),
+            variant_id: None,
+            name: Some(name.to_string()),
+            abandon: false,
+            target_variant_id: None,
+        }
+    }
+
+    let dir = temp_dir("spafter");
+    let src = dir.join("photo.png");
+    png(&src);
+    let ws = dir.join("workspace");
+    let service = EditorService::new();
+    service.attach_archive(&ws).unwrap();
+    service.open(&src).unwrap();
+    apply(&service, "exposure.ev", 0.5);
+    let _ = service.flush_saves(Duration::from_secs(30));
+
+    // 另存新版本，不产生任何新编辑。
+    service.variant_save_as(req(&service, "新版本")).unwrap();
+    // 立即建保存点：s0 必须已在档库里。
+    let point = service.save_point_create("起点").unwrap();
+    assert_eq!(point.name, "起点");
+    let view = service.history_view().unwrap();
+    assert_eq!(view.save_points.len(), 1);
+    assert!(view.current.is_some(), "新版本应有当前历史步");
+    service.close_archive().unwrap();
+}

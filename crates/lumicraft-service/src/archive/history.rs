@@ -463,6 +463,105 @@ impl Archive {
         Self::list_save_points_in(&conn, variant_id)
     }
 
+    /// 为一个刚建成、尚无历史的版本建立起始步 s0（幂等）。
+    /// 从 `photo_edit` 读该版本的确认文档与成像版本；历史缺失时补一条起始步与空两栈，
+    /// 让「另存后立即建保存点」等读取历史的入口可用。已有历史不动。
+    ///
+    /// # Errors
+    ///
+    /// 归属不符或写入失败时返回 [`ArchiveError`]。
+    pub fn init_history_if_missing(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+    ) -> Result<(), ArchiveError> {
+        let mut guard = self.connection()?;
+        let conn: &mut Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("history_init_begin"))?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT source_sha256 FROM photo_edit
+                  WHERE source_path = ?1 AND variant_id = ?2 LIMIT 1",
+                params![binding.path_bytes(), variant_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("history_init_owner"))?;
+        if owner.as_deref() != Some(binding.sha256.as_str()) {
+            drop(tx);
+            return Err(ArchiveError::Rejected);
+        }
+        // 已有位置就不重复初始化。
+        let has: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM history_position WHERE variant_id = ?1",
+                params![variant_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("history_init_probe"))?;
+        if has > 0 {
+            drop(tx);
+            return Ok(());
+        }
+        let row: Option<(i64, i64, String, String, String)> = tx
+            .query_row(
+                "SELECT revision, document_schema, image_versions, document, revision_token
+                  FROM photo_edit
+                  WHERE source_path = ?1 AND source_sha256 = ?2 AND variant_id = ?3",
+                params![binding.path_bytes(), binding.sha256, variant_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("history_init_row"))?;
+        let Some((revision, schema, versions_json, json, token)) = row else {
+            drop(tx);
+            return Ok(());
+        };
+        if schema != i64::from(DOCUMENT_SCHEMA_VERSION) {
+            drop(tx);
+            return Ok(());
+        }
+        let Ok(document) = EditDocument::from_json(&json) else {
+            drop(tx);
+            return Ok(());
+        };
+        let Ok(versions) = serde_json::from_str::<ImageVersions>(&versions_json) else {
+            drop(tx);
+            return Ok(());
+        };
+        let now = super::now_seconds();
+        let content_key = document.content_key();
+        tx.execute(
+            "INSERT OR IGNORE INTO edit_step (
+                 step_id, variant_id, ordinal, revision, document_schema,
+                 image_versions, document, content_key, created_at
+             ) VALUES ('s0', ?1, 0, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                variant_id,
+                revision,
+                schema,
+                versions_json,
+                json,
+                content_key,
+                now,
+            ],
+        )
+        .map_err(|_| ArchiveError::Write("history_init_step"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO history_position (
+                 variant_id, current_step_id, undo_stack, redo_stack,
+                 next_step, revision, revision_token, updated_at
+             ) VALUES (?1, 's0', '[]', '[]', 1, ?2, ?3, ?4)",
+            params![variant_id, revision, token, now],
+        )
+        .map_err(|_| ArchiveError::Write("history_init_position"))?;
+        let _ = versions;
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("history_init_commit"))
+    }
+
     /// 回收方案内不再被引用的历史步骤，返回删除行数。
     ///
     /// 被当前步、撤销栈、重做栈或命名保存点引用的步骤一律保留：命名保存点即使已离开

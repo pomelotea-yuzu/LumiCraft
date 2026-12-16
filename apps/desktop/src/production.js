@@ -4581,6 +4581,7 @@ function renderHistory(view) {
       del.addEventListener("click", () => {
         historyController.deletePoint(point.pointId).then((r) => {
           status(r.ok ? "已删除保存点" : `删除失败：${r.reason}`);
+          if (r.ok) renderHistory(historyController.state());
         });
       });
       row.append(label, jump, del);
@@ -4641,6 +4642,8 @@ document.getElementById("history-point-add").addEventListener("click", () => {
     if (r.ok) {
       historyPointName.value = "";
       status("已建立保存点");
+      // 控制器已刷新投影，但 DOM 列表由 renderHistory 渲染，必须同步重画。
+      renderHistory(historyController.state());
     } else {
       status(`建立保存点失败：${r.reason}`);
     }
@@ -5273,16 +5276,22 @@ backupEls.restore?.addEventListener("click", async () => {
 document.getElementById("backup-import-copy")?.addEventListener("click", () => void importEditCopy());
 async function importEditCopy() {
   try {
-    const chosen = await invoke("plugin:dialog|open", {
-      options: {
-        title: "选择编辑副本",
-        filters: [{ name: "LumiCraft 编辑副本", extensions: ["lcedit"] }],
-      },
-    }).catch(() => null);
+    const hint = await invoke("prod_boot_hint").catch(() => ({}));
+    let chosen = hint?.lceditOpen;
+    if (!chosen) {
+      chosen = await invoke("plugin:dialog|open", {
+        options: {
+          title: "选择编辑副本",
+          filters: [{ name: "LumiCraft 编辑副本", extensions: ["lcedit"] }],
+        },
+      }).catch(() => null);
+    }
     if (!chosen) return;
     const path = Array.isArray(chosen) ? chosen[0] : chosen;
     const summary = await invoke("prod_edit_copy_inspect", { path });
-    const name = window.prompt("导入为新版本的名称", `副本 ${summary.sourceFileName}`);
+    // 自动化走预置名称，普通用户用输入框；两者都进同一 prod_edit_copy_import。
+    const presetName = hint?.lceditName;
+    const name = presetName || window.prompt("导入为新版本的名称", `副本 ${summary.sourceFileName}`);
     if (!name || !name.trim()) return;
     const result = await invoke("prod_edit_copy_import", { path, name: name.trim() });
     backupMenuClose();

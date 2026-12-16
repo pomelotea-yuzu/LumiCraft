@@ -434,6 +434,10 @@ pub fn prod_boot_hint() -> serde_json::Value {
         // C29 T11：真 GUI 主串预置路径，绕过自动化不可达的原生文件面板；仍走同一服务命令。
         "c29BackupSave": std::env::var("LUMICRAFT_C29_BACKUP_SAVE").unwrap_or_default(),
         "c29BackupOpen": std::env::var("LUMICRAFT_C29_BACKUP_OPEN").unwrap_or_default(),
+        // V3-02 真 GUI：预置 `.lcedit` 另存／导入路径，绕过自动化不可达的原生面板；仍走同一服务命令。
+        "lceditSave": std::env::var("LUMICRAFT_LCEDIT_SAVE").unwrap_or_default(),
+        "lceditOpen": std::env::var("LUMICRAFT_LCEDIT_OPEN").unwrap_or_default(),
+        "lceditName": std::env::var("LUMICRAFT_LCEDIT_NAME").unwrap_or_default(),
         // C23 T03 阶段 A：真 GUI 混合串预置导出目录，绕过自动化不可达的原生目录面板。
         // 只注入目录字符串，清单／接纳／校验/出片仍走同一 pickDirectory → prod_export_begin；
         // 默认空（关闭），未设置时前端照常调用原生面板。

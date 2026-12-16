@@ -137,6 +137,18 @@ impl EditorService {
         archive.recent_saved(50).map_err(Into::into)
     }
 
+    /// 指定工作区目录的冷启动恢复列表（桌面壳尚未接档时传入应用数据目录）。
+    ///
+    /// # Errors
+    ///
+    /// 档库存在但不可读时返回错误。
+    pub fn recent_saved_at(
+        &self,
+        workspace_dir: &std::path::Path,
+    ) -> Result<Vec<super::archive::RecentSaved>, ServiceError> {
+        super::archive::recent_saved_from_db(workspace_dir).map_err(Into::into)
+    }
+
     /// 以当前确认文档为起点另存命名方案并切过去。
     pub fn variant_save_as(&self, req: VariantRequest) -> Result<VariantSwitch, ServiceError> {
         self.begin_switch()?;
@@ -242,6 +254,10 @@ impl EditorService {
         let kind = prepared.info.source_kind;
         let entry = archive
             .create_variant(&binding, &name, kind, extent)
+            .map_err(ServiceError::from)?;
+        // 新版从修订 1 起，先建好起始历史，保证「另存后立即建保存点/回到某步」可用。
+        archive
+            .init_history_if_missing(&binding, &entry.variant_id)
             .map_err(ServiceError::from)?;
         prepared.ledger = EditLedger::new(document, 1, kind, extent, activation);
         prepared.note = ArchiveNote::Restored { revision: 1 };
