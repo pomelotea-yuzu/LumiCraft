@@ -9,13 +9,21 @@
 <body data-theme="light">
   <header id="topbar">
     <div class="tb-group tb-left">
-      <button id="open">打开…</button>
-      <button id="open-group">多张…</button>
-      <button id="open-folder">文件夹…</button>
-      <button id="project-open" title="打开本机已存项目">项目…</button>
-      <button id="project-save" title="把当前组另存为项目" hidden>保存为项目…</button>
-      <button id="backup-open" title="备份或恢复本机已保存的编辑">备份与恢复…</button>
-      <span id="file-name" hidden></span>
+      <!-- V3-03/1.2：品牌标识 + 文件菜单（原型布局） -->
+      <span class="brand" aria-hidden="true"><span class="brand-mark">✦</span><span class="brand-name">lumi<span>craft</span></span></span>
+      <div class="file-menu-wrap" id="file-menu-wrap">
+        <button id="file-menu-btn" class="tb-btn-file" type="button" aria-expanded="false">文件 <span class="caret">▾</span></button>
+        <div class="menu" id="file-menu" role="menu">
+          <button id="open" role="menuitem">打开照片…</button>
+          <button id="open-group" role="menuitem">打开多张…</button>
+          <button id="open-folder" role="menuitem">打开文件夹…</button>
+          <button id="project-open" role="menuitem" title="打开本机已存项目">打开项目…</button>
+          <button id="project-save" role="menuitem" title="把当前组另存为项目" hidden>保存为项目…</button>
+        </div>
+      </div>
+      <!-- 备份与恢复保持常驻可达（design 1.2：备份入口仍可用），不依赖菜单展开。 -->
+      <button id="backup-open" class="tb-btn-file" title="备份或恢复本机已保存的编辑">备份与恢复…</button>
+      <span id="file-name" hidden><span class="saved-dot" id="file-saved-dot"></span><span id="file-title"></span></span>
     </div>
     <div id="tool-tabs" role="tablist" aria-label="工具">
       <button id="tool-view" data-tool-tab="view" data-active="1">调整</button>
@@ -24,23 +32,15 @@
       <button id="tool-repair" data-tool-tab="repair">修补</button>
     </div>
     <div class="tb-group tb-right">
-      <button id="compare" data-active="0">看「前」</button>
-      <span class="tb-sep"></span>
-      <button id="undo" title="⌘Z">撤销</button>
-      <button id="redo" title="⇧⌘Z">重做</button>
-      <span class="tb-sep"></span>
+      <button id="compare" data-active="0" title="看原图（前）">前</button>
+      <button id="undo" title="⌘Z" aria-label="撤销">撤销</button>
+      <button id="redo" title="⇧⌘Z" aria-label="重做">重做</button>
+      <button id="grid-open-top" title="打开选片网格" aria-label="选片">选片</button>
+      <button id="task-open" title="查看当前或最近的同步／导出任务" aria-label="任务">任务<span class="badge" id="task-badge" hidden></span></button>
       <button id="theme" title="切换亮色／暗色外观">暗色</button>
-      <button id="export-open">导出…</button>
-      <button id="task-open" title="查看当前或最近的同步／导出任务">任务</button>
+      <button id="export-open" class="primary-cta" aria-label="导出…">导出 <span class="caret">▾</span></button>
     </div>
   </header>
-  <div id="variant-bar" hidden>
-    <label for="variant-select">方案</label>
-    <select id="variant-select" aria-label="当前原片的方案"></select>
-    <button id="variant-save-as">另存方案…</button>
-    <button id="variant-compare" aria-pressed="false">并排比较</button>
-    <button id="history-open" aria-pressed="false" title="查看命名版本、保存点与近期历史">版本与历史</button>
-  </div>
   <!-- V3-02：版本与历史浮层，列出保存点与近期步骤并可回到某步 -->
   <section id="history-panel" hidden aria-label="版本与历史">
     <header>
@@ -77,6 +77,15 @@
       <div id="stage">
         <canvas id="view-canvas"></canvas>
         <canvas id="overlay"></canvas>
+        <!-- V3-03/1.2：方案条改为画面左上浮动 pill（原型 variant-pill），id 与绑定不变 -->
+        <div id="variant-bar" class="float-pill variant-pill" hidden>
+          <select id="variant-select" aria-label="当前原片的方案"></select>
+          <span class="pill-div"></span>
+          <button id="variant-save-as">另存方案…</button>
+          <span class="pill-div"></span>
+          <button id="variant-compare" aria-pressed="false">并排比较</button>
+          <button id="history-open" aria-pressed="false" title="查看命名版本、保存点与近期历史">版本与历史</button>
+        </div>
         <div id="blank" hidden>
           <p class="blank-title">打开一张照片开始编辑</p>
           <button id="blank-open">打开照片…</button>
@@ -90,9 +99,12 @@
           </div>
           <p class="blank-hint">支持 JPEG、PNG、HEIC、TIFF 与实测通过的 RAW</p>
         </div>
-        <div id="view-toggle">
-          <button id="view-fit" data-view-tab="fit" data-active="1">适窗</button>
-          <button id="view-100" data-view-tab="full100">100%</button>
+        <!-- V3-03/1.2+2.1：画面上浮动条（原型 zoom pill），− / 标签 / ＋ 接真实适窗/100% 切换 -->
+        <div id="view-toggle" class="float-pill zoom-pill">
+          <button id="view-out" aria-label="缩小视图" title="适窗">−</button>
+          <button id="view-fit" data-view-tab="fit" data-active="1" aria-label="适窗视图">适窗</button>
+          <button id="view-100" data-view-tab="full100" aria-label="100% 视图">100%</button>
+          <button id="view-in" aria-label="放大视图" title="100%">＋</button>
           <button id="color-info-open" title="查看文件声明与实际色彩解释" aria-label="文件与色彩">文件与色彩</button>
         </div>
         <div id="color-info-panel" role="dialog" aria-label="文件与色彩" hidden>
@@ -467,6 +479,11 @@
               <button id="repair-delete" disabled>删除选中点</button>
             </div>
           </div>
+      </div>
+      <!-- V3-03/1.3：常驻 dock（原型 panel-dock），曲线/混色快捷入口，展开对应折叠面板 -->
+      <div id="panel-dock" class="panel-dock" aria-label="常用工具">
+        <button id="dock-curve" type="button" title="曲线" aria-label="曲线">曲线</button>
+        <button id="dock-mix" type="button" title="颜色混合" aria-label="颜色混合">混色</button>
       </div>
     </aside>
   </main>

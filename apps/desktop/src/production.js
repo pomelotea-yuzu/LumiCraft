@@ -233,6 +233,7 @@ const leaveEl = document.getElementById("leave");
 const leaveText = document.getElementById("leave-text");
 const blankEl = document.getElementById("blank");
 const fileNameEl = document.getElementById("file-name");
+const fileTitleEl = document.getElementById("file-title");
 const toolBackBtn = document.getElementById("tool-back");
 const cropControlsEl = document.getElementById("crop-controls");
 const localControlsEl = document.getElementById("local-controls");
@@ -284,6 +285,48 @@ themeBtn.addEventListener("click", () => {
     // 存储不可用时只影响下一次启动的默认值
   }
 });
+
+// V3-03/1.2：顶栏布局接线集中在此函数，脚本末尾统一调用（确保 DOM 与初始态就绪）。
+function wireTopbarLayout() {
+  const wrap = document.getElementById("file-menu-wrap");
+  const btn = document.getElementById("file-menu-btn");
+  const menu = document.getElementById("file-menu");
+  if (wrap && btn && menu) {
+    const setOpen = (open) => {
+      wrap.classList.toggle("open", open);
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    };
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setOpen(!wrap.classList.contains("open"));
+    });
+    for (const item of menu.querySelectorAll("button")) {
+      item.addEventListener("click", () => setOpen(false));
+    }
+    btn.addEventListener("blur", () => {
+      window.setTimeout(() => {
+        if (!wrap.contains(document.activeElement)) setOpen(false);
+      }, 120);
+    });
+  }
+  // 顶栏「选片」复用画面下沿已有的 grid-open 逻辑，避免两套状态。
+  const topGrid = document.getElementById("grid-open-top");
+  const gridBtn = document.getElementById("grid-open");
+  topGrid?.addEventListener("click", () => {
+    if (gridBtn && !gridBtn.disabled) gridBtn.click();
+  });
+
+  // V3-03/1.3：常驻 dock——曲线/混色快捷入口，切到调整模式并展开对应折叠面板。
+  const dockTo = (id) => {
+    styleController.setPanelMode("adjust");
+    const fold = document.getElementById(id);
+    if (!fold) return;
+    fold.open = true;
+    fold.scrollIntoView?.({ block: "nearest" });
+  };
+  document.getElementById("dock-curve")?.addEventListener("click", () => dockTo("curve-fold"));
+  document.getElementById("dock-mix")?.addEventListener("click", () => dockTo("mix-fold"));
+}
 
 applyTheme(storedTheme() ?? "light");
 
@@ -495,7 +538,7 @@ function setBlank(on) {
   }
   fileNameEl.hidden = on;
   if (on) {
-    fileNameEl.textContent = "";
+    if (fileTitleEl) fileTitleEl.textContent = "";
     document.title = "LumiCraft";
     workspaceBarEl.hidden = true;
     gridEl.hidden = true;
@@ -505,7 +548,8 @@ function setBlank(on) {
 /** 开图成功才更新照片身份：文件名徽标与窗口标题都用原片 basename。 */
 function showFileName(path) {
   const name = String(path).split("/").pop() || String(path);
-  fileNameEl.textContent = name;
+  if (fileTitleEl) fileTitleEl.textContent = name;
+  else fileNameEl.textContent = name;
   fileNameEl.hidden = false;
   document.title = `${name} – LumiCraft`;
 }
@@ -3502,6 +3546,11 @@ saveRetryBtn.addEventListener("click", async () => {
 for (const btn of document.querySelectorAll("[data-view-tab]")) {
   btn.addEventListener("click", () => setView(btn.dataset.viewTab).catch((error) => fail(error?.message || String(error))));
 }
+// V3-03/2.1：浮动缩放条 −/＋ 接真实两档视图，标签由 syncViewTabs 高亮当前档。
+document.getElementById("view-out")?.addEventListener("click", () =>
+  setView("fit").catch((error) => fail(error?.message || String(error))));
+document.getElementById("view-in")?.addEventListener("click", () =>
+  setView("full100").catch((error) => fail(error?.message || String(error))));
 
 // V3-03/3.1：「文件与色彩」详情浮层 + 无声明 JPEG 的输入配置入口。
 const colorInfoOpen = document.getElementById("color-info-open");
@@ -4672,7 +4721,11 @@ function renderHistory(view) {
       row.className = `history-row${step.current ? " is-current" : ""}`;
       const label = document.createElement("span");
       label.className = "history-label";
-      label.textContent = `r${step.revision} · ${step.stepId}`;
+      // V3-03/1.4：可辨认步骤优先显示动作名；无法识别时回退到步骤与版本，不补造。
+      label.textContent = step.actionLabel
+        ? `${step.actionLabel} · r${step.revision}`
+        : `r${step.revision} · ${step.stepId}`;
+      label.title = step.actionLabel ? `${step.actionLabel}（r${step.revision} · ${step.stepId}）` : label.textContent;
       const jump = document.createElement("button");
       jump.textContent = "回到此步";
       jump.disabled = !!step.current;
@@ -5395,6 +5448,8 @@ window.addEventListener("resize", () => requestPreview());
 
 // 空白态启动；dev 证据（原型跳转、诊断）只在 LUMICRAFT_DEV=1 时出现（UI01 D1）。
 setBlank(true);
+// V3-03/1.2：顶栏文件菜单与选片入口接线（在所有初始态之后绑定，确保不被覆盖）。
+wireTopbarLayout();
 
 // 只作测试：真 GUI 取证用 `LUMICRAFT_AUTOOPEN` 指定原片，走与面板完全相同的 `prod_open`
 // 流程（不绕过任何校验）。系统文件面板对 CGEvent 键盘不可达，自动化不能靠它选图。

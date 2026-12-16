@@ -114,9 +114,44 @@
     #topbar button { background: transparent; border-color: transparent; color: var(--text-2); }
     #topbar button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
     #topbar button[data-active="1"] { background: var(--accent-soft); color: var(--accent); }
+    /* V3-03/1.2：原型顶栏——品牌、文件菜单、文件名状态、徽标 */
+    .brand { display: flex; align-items: center; gap: 6px; flex: none; }
+    .brand-mark {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 20px; height: 20px; border-radius: 6px; font-size: 12px;
+      background: var(--accent); color: var(--accent-text);
+    }
+    .brand-name { font-size: 13px; font-weight: 700; white-space: nowrap; }
+    .brand-name span { font-weight: 500; color: var(--muted); margin-left: 1px; }
+    .file-menu-wrap { position: relative; flex: none; }
+    .tb-btn-file { display: inline-flex; align-items: center; gap: 4px; }
+    .caret { font-size: 9px; opacity: 0.7; }
+    #file-menu {
+      display: none; position: absolute; top: calc(100% + 6px); left: 0; z-index: 40;
+      min-width: 172px; padding: 5px; border: 1px solid var(--line); border-radius: 7px;
+      background: var(--surface); box-shadow: var(--shadow-lg);
+    }
+    .file-menu-wrap.open #file-menu { display: block; }
+    #file-menu button {
+      display: block; width: 100%; text-align: left; padding: 7px 10px;
+      border-radius: 5px; font-size: 12px; color: var(--text); background: transparent;
+    }
+    #file-menu button:hover:not(:disabled) { background: var(--hover); }
+    #file-menu button[hidden] { display: none; }
+    #file-name { display: inline-flex; align-items: center; gap: 6px; }
+    #file-name[hidden] { display: none; }
+    .saved-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex: none; }
+    .saved-dot[data-state="saved"] { background: var(--green, #56c48c); }
+    .saved-dot[data-state="dirty"] { background: var(--accent); }
+    .badge {
+      display: inline-block; min-width: 15px; padding: 0 4px; margin-left: 4px;
+      border-radius: 8px; font-size: 10px; line-height: 15px; text-align: center;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .badge[hidden] { display: none; }
     #export-open {
       background: var(--accent) !important; color: var(--accent-text) !important;
-      border-color: var(--accent) !important; font-weight: 500;
+      border-color: var(--accent) !important; font-weight: 600;
     }
     #export-open:hover:not(:disabled) { filter: brightness(1.08); }
     #export-open:disabled { background: var(--inset) !important; color: var(--muted) !important; border-color: transparent !important; }
@@ -143,12 +178,23 @@
     body[data-dev="1"] div[data-dev][hidden] { display: block !important; }
 
     /* ---- C26：方案条与同图并排 ---- */
+    /* V3-03/1.2：方案条——画面左上浮动 pill（原型 variant-pill） */
     #variant-bar {
-      display: flex; align-items: center; gap: 8px; padding: 6px 12px;
-      border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12px;
+      position: absolute; top: 12px; left: 12px; z-index: 5;
+      display: flex; align-items: center; gap: 4px; padding: 3px 5px;
+      border-radius: 16px; background: rgba(0, 0, 0, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.08); backdrop-filter: blur(6px);
+      font-size: 12px; color: #fff;
     }
     #variant-bar[hidden] { display: none; }
-    #variant-bar select { max-width: 220px; }
+    #variant-bar select {
+      max-width: 180px; height: 24px; border: 0; border-radius: 12px; padding: 0 8px;
+      background: rgba(255,255,255,0.1); color: #fff; font-size: 12px;
+    }
+    #variant-bar button { height: 24px; padding: 0 8px; border: 0; border-radius: 12px; background: transparent; color: #fff; font-size: 12px; }
+    #variant-bar button:hover { background: var(--canvas-ctl); }
+    #variant-bar button[aria-pressed="true"] { background: var(--canvas-ctl-active); }
+    .pill-div { width: 1px; height: 14px; background: rgba(255,255,255,0.18); margin: 0 2px; }
     #compare-toolbar label { display: inline-flex; align-items: center; gap: 4px; }
     #compare-toolbar select { max-width: 120px; }
     #variant-pair { flex: 1; min-height: 0; display: none; flex-direction: row; gap: 8px; padding: 8px; }
@@ -166,17 +212,22 @@
     canvas { display: block; }
     #view-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
     #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; background: transparent; }
-    /* 视图切换在画布边缘，不另铺工具栏 */
+    /* V3-03/1.2+2.1：原型浮动 zoom pill——画布右下、半透明深色、圆角 */
     #view-toggle {
-      position: absolute; right: 12px; bottom: 12px; display: flex; gap: 2px; padding: 2px;
-      border-radius: 6px; background: rgba(0, 0, 0, 0.42);
+      position: absolute; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 1px;
+      padding: 3px; border-radius: 16px; background: rgba(0, 0, 0, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.08); backdrop-filter: blur(6px);
     }
     #view-toggle button {
-      height: 22px; padding: 0 10px; border: 0; border-radius: 4px; background: transparent;
-      color: var(--canvas-text); font-size: 11px;
+      height: 24px; min-width: 26px; padding: 0 8px; border: 0; border-radius: 12px;
+      background: transparent; color: var(--canvas-text); font-size: 12px;
     }
     #view-toggle button:hover:not(:disabled) { background: var(--canvas-ctl); }
     #view-toggle button[data-active="1"] { background: var(--canvas-ctl-active); color: #ffffff; }
+    #view-toggle #color-info-open {
+      margin-left: 4px; border-left: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 0 12px 12px 0;
+    }
     /* V3-03/3.1：文件与色彩详情浮层（画布右下，视图切换之上） */
     #color-info-panel {
       position: absolute; right: 12px; bottom: 46px; z-index: 6; width: 320px; max-width: calc(100% - 24px);
@@ -225,6 +276,17 @@
       display: flex; flex-direction: column;
     }
     #panel[hidden] { display: none; }
+    /* V3-03/1.3：常驻 dock（原型 panel-dock）——曲线/混色快捷入口，滚动时贴底 */
+    .panel-dock {
+      position: sticky; bottom: -14px; z-index: 2; display: flex; gap: 6px;
+      margin: 8px -14px -14px; padding: 8px 14px; border-top: 1px solid var(--line);
+      background: var(--surface);
+    }
+    .panel-dock button {
+      flex: 1; height: 30px; border: 1px solid var(--line); border-radius: 6px;
+      background: var(--raised); color: var(--text); font-size: 12px;
+    }
+    .panel-dock button:hover { background: var(--hover); border-color: var(--accent); color: var(--accent); }
     /* UI04：右栏内所有子页签与工具组都走同一隐藏规则，嵌套 fieldset 的 display 不得覆盖 hidden。 */
     #panel [hidden] { display: none !important; }
     #panel::-webkit-scrollbar { width: 10px; }

@@ -14,6 +14,9 @@ pub struct HistoryEntry {
     pub revision: u64,
     pub content_key: String,
     pub current: bool,
+    /// V3-03/1.4：从相邻文档推断的可辨认动作名（如「曝光 · 全局」「裁剪」）。
+    /// 无法可靠识别时为 `None`，界面回退到步骤与版本，绝不补造。
+    pub action_label: Option<String>,
 }
 
 /// 历史与保存点的完整只读投影。
@@ -29,12 +32,66 @@ pub struct HistoryView {
     pub activation_id: u64,
 }
 
-fn entry(record: &RevisionRecord) -> HistoryEntry {
+fn entry(record: &RevisionRecord, prev: Option<&EditDocument>) -> HistoryEntry {
     HistoryEntry {
         step_id: record.step_id.clone(),
         revision: record.revision,
         content_key: record.content_key.clone(),
         current: false,
+        action_label: prev.and_then(|p| describe_change(p, &record.document)),
+    }
+}
+
+/// 从相邻两份文档推断这一步做了什么（V3-03/1.4）。
+///
+/// 只认能可靠判断的类别；类别唯一时给出「动作 · 对象」，多个或无变化时返回 `None`
+/// 让界面回退到「步骤 · 版本」，不补造历史名。
+fn describe_change(prev: &EditDocument, next: &EditDocument) -> Option<String> {
+    let mut labels: Vec<&str> = Vec::new();
+    if prev.global != next.global {
+        labels.push("全局调整");
+    }
+    if prev.crop != next.crop {
+        labels.push("裁剪");
+    }
+    if prev.framing != next.framing {
+        labels.push("构图旋转");
+    }
+    if prev.curves != next.curves {
+        labels.push("曲线");
+    }
+    if prev.color_mix != next.color_mix {
+        labels.push("颜色混合");
+    }
+    if prev.local_regions.len() != next.local_regions.len()
+        || prev.local_regions != next.local_regions
+    {
+        labels.push("局部选区");
+    }
+    if prev.repair_spots != next.repair_spots {
+        labels.push("修补点");
+    }
+    if prev.local_lut != next.local_lut {
+        labels.push("本地 LUT");
+    }
+    if prev.skin != next.skin {
+        labels.push("人像精修");
+    }
+    if prev.warp != next.warp {
+        labels.push("形变");
+    }
+    if prev.makeup != next.makeup {
+        labels.push("美妆");
+    }
+    if prev.composition != next.composition {
+        labels.push("合成层");
+    }
+    if prev.input_profile != next.input_profile {
+        labels.push("输入配置");
+    }
+    match labels.len() {
+        1 => Some(labels[0].to_string()),
+        _ => None, // 无变化或多类同时变化：界面回退到步骤与版本，不臆测主次
     }
 }
 
@@ -132,10 +189,24 @@ impl EditorService {
             step_id: export.current_step_id.clone(),
             versions: ledger.versions().clone(),
         };
+        // 动作名由相邻文档推断：undo 从旧到新，current 接其后，redo 最后（V3-03/1.4）。
+        let mut undo_entries = Vec::with_capacity(export.undo.len());
+        let mut prev: Option<&EditDocument> = None;
+        for rec in &export.undo {
+            undo_entries.push(entry(rec, prev));
+            prev = Some(&rec.document);
+        }
+        let current_entry = entry(&current, prev);
+        let mut redo_entries = Vec::with_capacity(export.redo.len());
+        let mut prev_redo: Option<&EditDocument> = Some(&current.document);
+        for rec in &export.redo {
+            redo_entries.push(entry(rec, prev_redo));
+            prev_redo = Some(&rec.document);
+        }
         Ok(HistoryView {
-            current: Some(entry(&current)),
-            undo: export.undo.iter().map(entry).collect(),
-            redo: export.redo.iter().map(entry).collect(),
+            current: Some(current_entry),
+            undo: undo_entries,
+            redo: redo_entries,
             save_points,
             activation_id: state.activation_id,
         })
@@ -249,5 +320,47 @@ impl EditorService {
         self.sync_preview_generations();
         self.publish_committed()?;
         Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod v303_tests {
+    use super::*;
+    use lumicraft_core::{CropRect, Framing};
+
+    #[test]
+    fn v303_describe_change_names_single_category_only() {
+        let base = EditDocument::baseline();
+
+        // 单一类别变化：给出可辨认名
+        let mut crop = base.clone();
+        crop.crop = Some(CropRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        });
+        assert_eq!(describe_change(&base, &crop).as_deref(), Some("裁剪"));
+
+        let mut framing = base.clone();
+        framing.framing = Framing {
+            quarter_turns: 1,
+            angle_tenths: 0,
+        };
+        assert_eq!(
+            describe_change(&base, &framing).as_deref(),
+            Some("构图旋转")
+        );
+
+        // 无变化：不补造名称
+        assert_eq!(describe_change(&base, &base), None);
+
+        // 多类同时变化：不臆测主次，回退到步骤与版本
+        let mut both = crop.clone();
+        both.framing = Framing {
+            quarter_turns: 1,
+            angle_tenths: 0,
+        };
+        assert_eq!(describe_change(&base, &both), None);
     }
 }
