@@ -110,6 +110,7 @@ impl EditorService {
             identity: session.source.identity.as_hex(),
             source_kind: session.source.source_kind(),
             effective_size: session.source.effective_size,
+            color_info: session.source.color_info(),
         };
         let binding = SourceBinding::new(canonical, session.source.identity.as_hex());
         Ok(PreparedSource {
@@ -697,6 +698,7 @@ impl EditorService {
             identity: session.source.identity.as_hex(),
             source_kind: session.source.source_kind(),
             effective_size: session.source.effective_size,
+            color_info: session.source.color_info(),
         })
     }
 }

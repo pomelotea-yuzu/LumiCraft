@@ -35,6 +35,10 @@ export function createExportController({
     task: doc.getElementById("export-task"),
     taskText: doc.getElementById("export-task-text"),
     start: doc.getElementById("export-start"),
+    preview: doc.getElementById("export-preview"),
+    previewCanvas: doc.getElementById("export-preview-canvas"),
+    previewMeta: doc.getElementById("export-preview-meta"),
+    previewNote: doc.getElementById("export-preview-note"),
     reconcile: doc.getElementById("export-reconcile"),
     reconcileText: doc.getElementById("export-reconcile-text"),
     reconcileRun: doc.getElementById("export-reconcile-run"),
@@ -161,6 +165,48 @@ export function createExportController({
     }
   }
 
+  // V3-03/4.1：当前一张的成片预览。收到 PNG 字节后按 blob 画到画布；
+  // 更换尺寸/范围作废旧预览，只有 scope=current 才显示（批量走清单）。
+  let previewToken = 0;
+  async function refreshPreview(scope) {
+    const token = ++previewToken;
+    if (!el.preview) return;
+    if (scope !== "current") {
+      el.preview.hidden = true;
+      return;
+    }
+    const originalSize = radioValue("export-size", "original") === "original";
+    try {
+      const res = await invoke("prod_export_preview", { originalSize });
+      if (token !== previewToken || el.dialog.hidden) return; // 迟到/已关：丢弃
+      const bytes = new Uint8Array(res.png);
+      const blob = new Blob([bytes], { type: "image/png" });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        if (token !== previewToken) return;
+        const ctx = el.previewCanvas.getContext("2d");
+        el.previewCanvas.width = img.naturalWidth;
+        el.previewCanvas.height = img.naturalHeight;
+        ctx.clearRect(0, 0, img.naturalWidth, img.naturalHeight);
+        ctx.drawImage(img, 0, 0);
+        URL.revokeObjectURL(url);
+      };
+      img.onerror = () => URL.revokeObjectURL(url);
+      img.src = url;
+      const space = res.colorSpace === "display-p3" ? "Display P3" : "sRGB";
+      el.previewMeta.textContent = `${space} · SDR · ${res.width}×${res.height}`;
+      el.previewNote.textContent = res.note || "";
+      el.preview.hidden = false;
+    } catch (error) {
+      if (token === previewToken) {
+        // 预览失败不阻断导出确认（R3）：只在本区说明原因。
+        el.preview.hidden = false;
+        el.previewNote.textContent = `预览不可用：${error?.message || error}`;
+      }
+    }
+  }
+
   function openExportDialog() {
     try {
       if (pendingExport) retireIntent();
@@ -213,6 +259,7 @@ export function createExportController({
       clearError();
       // C32-03：没有旧批时也必须能查看和发起核对；打开面板即只读列一次未闭环项。
       void refreshReconcile().catch(() => {});
+      void refreshPreview(scope);
       if (scope !== "current") void prepareManifest(intent, pendingExport, scope);
     } catch (error) {
       fail(error?.message || String(error));
@@ -447,6 +494,8 @@ export function createExportController({
     });
     bindRadio("export-size", () => {
       if (pendingExport) updateNote();
+      // V3-03/4.1：切换原尺寸/2048 后重新取预览，旧帧由 previewToken 作废。
+      void refreshPreview(radioValue("export-scope", "current"));
     });
     el.pickDir?.addEventListener("click", () => {
       pickDirectory().catch((error) => fail(error?.message || String(error)));

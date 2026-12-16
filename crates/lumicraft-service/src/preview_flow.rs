@@ -7,6 +7,7 @@ use super::{
     to_srgb8,
 };
 use crate::{lens::LensTrace, trace::TraceContext};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 impl EditorService {
@@ -56,6 +57,60 @@ impl EditorService {
     /// 元数据或长度不符，或 IPC 预算拒绝。
     pub fn encode_frame(&self, meta: &FrameMeta, rgba: &[u8]) -> Result<FramePacket, ServiceError> {
         crate::frame::encode_leased(meta, rgba, &self.budget)
+    }
+
+    /// V3-03/4.1：导出目标预览——取当前确认文档按成片目标（原尺寸或长边 2048）
+    /// 离屏渲染成固定 sRGB SDR 的 8-bit 像素，不写真文件、不改主画布帧代次。
+    ///
+    /// 复用 [`Self::execute_preview`] 的成像管线：预览与成片共用同一浮点配方，
+    /// 只是末端固定 sRGB 变换（即使编辑画布在 P3 模式）。用独立的高位 seq 段避免
+    /// 与主画布预览的序号空间冲突；渲染完即释放像素租约。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、成片目标非法、计划／预算／解码失败。
+    pub fn export_preview(&self, original_size: bool) -> Result<lumicraft_io::Srgb8, ServiceError> {
+        let (generation, viewport) = {
+            let state = lock(&self.state)?;
+            state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            // R2：导出预览只反映已确认文档；有未提交草稿时先确认，不拿草稿冒充成片。
+            if ledger.has_draft() {
+                return Err(ServiceError::Fault("export_preview_unconfirmed"));
+            }
+            let viewport = state
+                .published_viewport
+                .ok_or(ServiceError::Fault("no_viewport"))?;
+            (state.view_generation, viewport)
+        };
+        // 高位 seq 段 + 单调递增：导出预览不与主画布预览共用序号，多次调用也不撞号。
+        let seq = u64::MAX - 1_000_000 + self.export_preview_seq.fetch_add(1, Ordering::SeqCst);
+        let published = PublishedView {
+            intent: 0,
+            generation,
+            viewport,
+        };
+        let target = if original_size {
+            RenderTarget::Full
+        } else {
+            RenderTarget::Fit {
+                width: 2048,
+                height: 2048,
+            }
+        };
+        // 导出预览不能抢占主画布在途票：有在途时明确拒绝，调用方可重试。
+        if lock(&self.preview)?.has_in_flight() {
+            return Err(ServiceError::Busy("preview"));
+        }
+        let task =
+            match self.request_preview_published(seq, published, target, Observation::After)? {
+                PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
+            };
+        let frame = self.execute_preview(&task)?;
+        // 立即结算并归还 gate 的票与像素租约；导出预览的高位 seq 不会被主画布认作新帧。
+        let pixels = frame.pixels.clone();
+        let _ = self.complete_preview(frame.token, Ok(frame));
+        Ok(pixels)
     }
 
     /// 按已发布视图登记一次预览请求：预览本身**不写视图**。

@@ -36,6 +36,15 @@ pub(crate) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
         "sourceKind": state.service.open_info().map_or("ordinary", |i| if i.source_kind == SourceKind::Raw { "raw" } else { "ordinary" }),
         "width": state.service.open_info().map_or(0, |i| i.effective_size.0),
         "height": state.service.open_info().map_or(0, |i| i.effective_size.1),
+        // V3-03/3.1：「文件与色彩」详情——声明/实际解释/位深/动态范围/工作空间。
+        "colorInfo": state.service.open_info().map(|i| json!({
+            "container": i.color_info.container,
+            "bitDepth": i.color_info.bit_depth,
+            "dynamicRange": i.color_info.dynamic_range,
+            "declared": i.color_info.declared,
+            "effective": i.color_info.effective,
+            "workingSpace": i.color_info.working_space,
+        })),
         "archive": archive,
         "variant": state.service.variant_info(),
         "document": state.service.document().map(|d| document_json(&d)),

@@ -18,7 +18,9 @@
 
 - [ ] 3.1 **核实文件色彩信息。** 统一 JPEG 的 ICC 分片读取、EXIF 判定与转换，接入「文件与色彩」及无声明 JPEG 的配置预览。用 sRGB、P3、仅 EXIF、缺失、冲突及已支持 RAW 核对实际解释。让缓存区分输入解释，检查命中与重新解码结果一致。
   - 进展（2026-12-16）：后端声明判读已补 EXIF `ColorSpace`（审阅 S1）。`tiff::TiffMeta` 现从 EXIF 子 IFD 读取 `0xA001`（修复"主 IFD 有方向时不跟进子 IFD"的旧缺陷）；`ColorLabel` 新增 `ExifSrgb` 变体，与 `DeclaredSrgb`（嵌入配置声明）和 `AssumedSrgb`（缺失假定）三者区分；`jpeg_declarations_with_exif` 实现四种分流 + 有效非 sRGB ICC 与 EXIF sRGB 矛盾时报冲突 + 未校准不覆盖有效 ICC。新增 6 个单测含 `inspect` 端到端，全部通过；core/service 共 600+ 测试无回归。
-  - 待完成：把文件声明/实际解释/位深/动态范围/工作空间/显示模式接入「文件与色彩」界面；无声明 JPEG 的输入配置预览；让上游缓存键区分输入解释（与 3.2 一并做，届时统一 bump `SOURCE_INTERPRETATION_VERSION` 并放开 `plan.rs::is_supported_group` 的版本组）。
+  - 进展（2026-12-16，界面闭环）：`io::ColorInfo` 由 `SourceRef::color_info()` 派生——源格式/位深/动态范围/文件声明/实际解释/工作空间，声明与实际解释分开、未知标未知；随 `OpenInfo` + `prod_open` 回执 `colorInfo` 交给界面。前端新增 `color_info_panel.js`（纯函数渲染 + 输入配置请求，3 单测）与画面下沿「文件与色彩」浮层（production.html/css/js）：展示六项详情，仅无声明/EXIF 的普通图可选输入配置（自动/sRGB/P3 走 `applyPatches(commit)` 记一步）。上游缓存键区分输入解释已在 3.2 完成（`interpretation_version`）。新增 `v303_color_info_separates_declared_from_effective` 单测。全量 check.sh 绿（242 node 测试）。
+  - 真机 GUI（2026-12-16，`artifacts/v3-03-verification/gui/v3_03_acceptance.py` 10/10）：真片 DSC_0055.JPG 从正式入口开图→点「文件与色彩」→六项详情齐全→EXIF 判读在真机生效（显示「EXIF 声明 sRGB」）→声明/实际解释分开→选 Display P3 产生修订（已保存 r1）+状态反馈+重开面板显示「手动指定 Display P3」→恢复自动回「假定 sRGB」→原片摘要不变。
+  - 限制：位深当前一律显示"未知"（源里没有可靠逐源位深字段，按 design「未知标未知」）。
 - [ ] 3.2 **按版本保存指定的输入配置。** 接通[编辑文档、各历史步骤与成像身份](design.md#输入配置怎样随编辑保存)。用已有调整的旧版建保存点、指定 P3、恢复自动，重开后逐步撤销重做，从保存点另建并对照导出。核对编辑副本保留选择、跨图同步不传播。
   - 进展（2026-12-16）：审阅 R1 的「逐步版本组携带」管线已修复。`RevisionRecord`/`RestoredStep` 各携带自己的 `versions`；`EditLedger` 持有当前版本组并提供 `set_versions`（供后续指定/恢复输入配置调用）；新步继承当前版本组、撤销/重做/回到某步恢复目标步版本组；`history_all_steps` 用每步自己的版本组写盘（不再用当前覆盖），`session_flow::restore` 从存档逐步恢复（不再丢弃）；`save.rs` 写盘本就逐 `step.versions` 落地，闭环成立。新增 3 个 R1 单测；全 workspace 1158 测试 + clippy -D warnings 全绿。
   - 进展（2026-12-16，续）：`EditDocument` 增加可选 `input_profile: Option<InputProfile>`（`None`＝自动，`Srgb`/`DisplayP3`），正交于成像槽不进 `effective_schema` 派生，进 `canonical_parts` 内容身份；`with_input_profile` setter + `EditPatch::InputProfile(Option<InputProfile>)` 走账本正常提交/同值幂等/撤销/恢复自动路径。新增 5 单测（core 内容身份/正交/旧档兼容/清除回落 + service 账本提交）。全 workspace 1163 测试 + clippy -D warnings 全绿。
@@ -35,5 +37,7 @@
 ## 4. 导出、整体验证与归档
 
 - [ ] 4.1 **接通当前一张的目标预览。** 按原尺寸和长边 2048 生成适窗与 100% 的 sRGB 预览，接入现有「当前」导出流程。分别读回 JPEG、PNG 核对标记、颜色与透明边缘。检查松手即导出时确认失败和预览失败的区别，覆盖设置变化后旧帧迟到、提交后切版与目录冲突重试。
+  - 进展（2026-12-16，可单测闭环 + 真机待补）：服务 `EditorService::export_preview(original_size)` 复用现有预览成像管线按成片目标（Full/Fit2048）离屏渲染，固定 sRGB SDR 末端，不写真文件；只接受已确认文档（有草稿返回 `export_preview_unconfirmed`，R2）；专用高位 seq + 独立计数器不撞主画布序号，且主画布有在途票时拒绝抢占（Busy），渲染后立即结算归还租约。Tauri `prod_export_preview` 返回 PNG 字节 + 尺寸 + 色彩空间；前端导出对话框加「成片预览」画布，切换尺寸重新取帧、previewToken 作废旧帧，预览失败只在本区说明不阻断导出确认（R3）。2 个服务单测（尺寸/确认态）+ 全量门禁绿。
+  - 真机 GUI（2026-12-16，`v3_03_acceptance.py` 13/13）：真片 DSC_0055 从正式入口点导出→成片预览出现（sRGB · SDR · 3712×5568，AXImage 画布）→切长边 2048 刷新→取消关闭，均可用。JPEG/PNG 成片导出回读由 V3-02 真机（20/20）覆盖，本项新增的是只读预览。
 - [ ] 4.2 **开发方从正式桌面入口复测。** 用真实 JPEG、已支持 RAW 和广色域样本走通打开、查找、拖动、对照、保存、重开及导出。按 1.1 同条件对照完整界面的响应和细节，复核实际显示与可用的跨屏路径。修复并复测问题，明确未能验证的设备条件。
 - [ ] 4.3 **整合检查并交付。** 按[V3 工作流](../../../docs/development/workflow.md)在整合后统一跑一次全量 `./scripts/check.sh`，同版本结果可复用，失败项单独复测。简述打开方式、实测结果与限制，合入两项能力规范，只归档本 Change 并更新索引。

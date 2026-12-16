@@ -61,7 +61,9 @@ pub use raw::{
 };
 pub use regress::Report as RegressionReport;
 pub use regress::Report;
-pub use source::{AppliedBy, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags};
+pub use source::{
+    AppliedBy, ColorInfo, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags,
+};
 pub use thumbnail::{THUMBNAIL_MAX_EDGE, thumbnail_png};
 pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
 

@@ -91,6 +91,27 @@ pub struct RawInfo {
 pub type VersionTags = lumicraft_core::ImageVersions;
 
 /// 已识别源的结构化结论。
+/// 「文件与色彩」详情的判定结论（V3-03/3.1）。
+///
+/// 全部用稳定的展示串表达，未知项一律写"未知"，不臆造、不从显示帧反推。
+/// 文件声明（`declared`）与实际采用的解释（`effective`）分开：前者是文件里写了什么，
+/// 后者是本版真正按什么解释码值（含手动输入配置覆盖）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorInfo {
+    /// 源格式，如 JPEG / PNG / HEIC / RAW（厂商）。
+    pub container: String,
+    /// 可确认的位深；无法从源可靠确认时"未知"。
+    pub bit_depth: String,
+    /// 动态范围判定：当前均为 SDR 工作图；不从单通道>1 或 P3 推断 HDR。
+    pub dynamic_range: String,
+    /// 文件声明：嵌入 ICC / EXIF sRGB / 声明 sRGB / 无声明 / 冲突 / 损坏。
+    pub declared: String,
+    /// 实际采用的解释策略（含手动输入配置覆盖）。
+    pub effective: String,
+    /// 工作空间：扩展线性 sRGB 浮点。
+    pub working_space: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRef {
     pub identity: ContentIdentity,
@@ -147,6 +168,58 @@ impl SourceRef {
             None => base.clone(),
             Some(InputProfile::Srgb) => format!("{base}:srgb"),
             Some(InputProfile::DisplayP3) => format!("{base}:p3"),
+        }
+    }
+
+    /// 「文件与色彩」详情判定（V3-03/3.1）。
+    ///
+    /// 声明与实际解释分开；手动覆盖只在 `effective` 里体现，不改 `declared`。
+    /// 位深与动态范围按"能确认才说"的口径：普通图若没有可靠位深字段就写未知，
+    /// 绝不从 P3 或单通道超过 1 反推 HDR。
+    #[must_use]
+    pub fn color_info(&self) -> ColorInfo {
+        let container = match self.container {
+            Container::Png => "PNG",
+            Container::Jpeg => "JPEG",
+            Container::Heic => "HEIC",
+            Container::Raw(_) => "RAW",
+            Container::Tiff => "TIFF",
+            Container::Unknown => "未知",
+        }
+        .to_string();
+        let declared = match &self.color {
+            ColorLabel::Icc { .. } => "嵌入 RGB ICC".to_string(),
+            ColorLabel::DeclaredSrgb => "声明 sRGB".to_string(),
+            ColorLabel::ExifSrgb => "EXIF 声明 sRGB".to_string(),
+            ColorLabel::AssumedSrgb => "无声明（假定 sRGB）".to_string(),
+            ColorLabel::Unsupported { reason } => format!("不支持：{reason}"),
+            ColorLabel::Conflicting { .. } => "声明冲突".to_string(),
+            ColorLabel::Corrupt { reason } => format!("ICC 损坏：{reason}"),
+            ColorLabel::RawNative => "RAW 原生（由显影解释）".to_string(),
+        };
+        let effective = if self.container.is_raw() {
+            "RAW 默认显影 → 线性工作图".to_string()
+        } else {
+            match self.input_profile {
+                None => match &self.color {
+                    ColorLabel::Icc { .. } => "按嵌入 ICC 转换一次".to_string(),
+                    _ => "假定 sRGB".to_string(),
+                },
+                Some(InputProfile::Srgb) => "手动指定 sRGB".to_string(),
+                Some(InputProfile::DisplayP3) => "手动指定 Display P3".to_string(),
+            }
+        };
+        // 位深：源信息里没有逐源可靠位深字段；RAW 有原生传感器数据但不在此推断位深。
+        // 统一标"未知"，遵守 design「可确认的才写，未知项标未知」。
+        let bit_depth = "未知".to_string();
+        let dynamic_range = "SDR".to_string();
+        ColorInfo {
+            container,
+            bit_depth,
+            dynamic_range,
+            declared,
+            effective,
+            working_space: "扩展线性 sRGB（浮点）".to_string(),
         }
     }
 
@@ -255,5 +328,64 @@ mod tests {
             "{label}"
         );
         assert!(!label.contains('/'), "日志标识不得含路径: {label}");
+    }
+}
+
+#[cfg(test)]
+mod v303_color_info_tests {
+    use super::*;
+
+    fn src(color: ColorLabel, profile: Option<InputProfile>) -> SourceRef {
+        let input = crate::input::ReadOnlyInput::from_bytes(b"\x89PNG\r\n\x1a\nfake".to_vec());
+        let p = crate::probe::probe(input.bytes());
+        SourceRef {
+            identity: input.identity(),
+            container: p.container,
+            byte_len: input.len() as u64,
+            stored_size: (320, 192),
+            effective_size: (320, 192),
+            orientation: OrientationState::Declared(lumicraft_core::grid::Orientation::Normal),
+            orientation_applied_by: AppliedBy::IoNormalize,
+            color,
+            raw: None,
+            versions: VersionTags {
+                engine: "0.1.0".into(),
+                source_interpretation: "1".into(),
+                raw_mapping: None,
+                codec_policy: "1".into(),
+            },
+            input_profile: profile,
+        }
+    }
+
+    #[test]
+    fn v303_color_info_separates_declared_from_effective() {
+        // 无声明：声明写"无声明"，实际写"假定 sRGB"
+        let auto_info = src(ColorLabel::AssumedSrgb, None).color_info();
+        assert_eq!(auto_info.declared, "无声明（假定 sRGB）");
+        assert_eq!(auto_info.effective, "假定 sRGB");
+        assert_eq!(auto_info.dynamic_range, "SDR");
+        assert_eq!(auto_info.bit_depth, "未知");
+
+        // 仅 EXIF sRGB：声明与假定分开，两者不塌成同一句
+        let exif = src(ColorLabel::ExifSrgb, None).color_info();
+        assert_eq!(exif.declared, "EXIF 声明 sRGB");
+        assert_ne!(exif.declared, auto_info.declared);
+
+        // 手动指定只改实际解释，声明保持"无声明"
+        let p3 = src(ColorLabel::AssumedSrgb, Some(InputProfile::DisplayP3)).color_info();
+        assert_eq!(p3.declared, "无声明（假定 sRGB）");
+        assert_eq!(p3.effective, "手动指定 Display P3");
+
+        // 嵌入 ICC：声明显示 ICC，实际按其转换
+        let icc = src(
+            ColorLabel::Icc {
+                profile_sha256: "x".into(),
+            },
+            None,
+        )
+        .color_info();
+        assert_eq!(icc.declared, "嵌入 RGB ICC");
+        assert_eq!(icc.effective, "按嵌入 ICC 转换一次");
     }
 }

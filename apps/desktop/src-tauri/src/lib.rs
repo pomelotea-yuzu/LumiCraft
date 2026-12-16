@@ -739,6 +739,7 @@ pub fn run() {
             production::export::prod_export_manifest,
             production::export::prod_export_manifest_cancel,
             production::export::prod_export_begin,
+            production::export::prod_export_preview,
             production::export::prod_export_status,
             production::export::prod_publish_reconcile,
             production::export::prod_export_stop,

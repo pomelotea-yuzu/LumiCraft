@@ -278,6 +278,8 @@ pub struct OpenInfo {
     pub identity: String,
     pub source_kind: SourceKind,
     pub effective_size: (u32, u32),
+    /// V3-03/3.1：「文件与色彩」详情判定，随打开回执交给界面。
+    pub color_info: lumicraft_io::ColorInfo,
 }
 
 /// 源读取与验证结果：不查档、不分配代次、不碰会话（C10 D4 的共享准备段）。
@@ -533,6 +535,8 @@ pub struct EditorService {
     culling: Mutex<culling::CullingRuntime>,
     /// C32 D4：发布尝试键的进程内单调源，与时间组合成跨重启不复用键。
     publish_seq: AtomicU64,
+    /// V3-03/4.1：导出预览专用 seq 源，高位段与主画布预览序号隔离。
+    export_preview_seq: AtomicU64,
     /// FIX03 隔离测试接线：出片相位握手。产品构建没有安装者。
     #[cfg(test)]
     export_probe: Mutex<export_probe::ExportProbeSlot>,
@@ -660,6 +664,7 @@ impl EditorService {
             warp_provider: Mutex::new(None),
             composition_provider: Mutex::new(None),
             publish_seq: AtomicU64::new(1),
+            export_preview_seq: AtomicU64::new(1),
             #[cfg(test)]
             export_probe: Mutex::new(export_probe::ExportProbeSlot::default()),
             #[cfg(debug_assertions)]

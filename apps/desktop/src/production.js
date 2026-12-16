@@ -139,6 +139,11 @@ import {
   resizeSurfaces as resizeFrameSurfaces,
 } from "./frame_delivery.js";
 import {
+  canChooseInputProfile,
+  colorInfoRows,
+  inputProfilePatch,
+} from "./color_info_panel.js";
+import {
   autoStroke,
   createAutoMaskController,
   isAutoKind,
@@ -3498,6 +3503,68 @@ for (const btn of document.querySelectorAll("[data-view-tab]")) {
   btn.addEventListener("click", () => setView(btn.dataset.viewTab).catch((error) => fail(error?.message || String(error))));
 }
 
+// V3-03/3.1：「文件与色彩」详情浮层 + 无声明 JPEG 的输入配置入口。
+const colorInfoOpen = document.getElementById("color-info-open");
+const colorInfoPanel = document.getElementById("color-info-panel");
+const colorInfoRowsEl = document.getElementById("color-info-rows");
+const colorInfoProfile = document.getElementById("color-info-profile");
+const colorInfoClose = document.getElementById("color-info-close");
+
+function renderColorInfo() {
+  if (!colorInfoRowsEl) return;
+  colorInfoRowsEl.replaceChildren(
+    ...colorInfoRows(state.colorInfo).map(({ label, value }) => {
+      const row = document.createElement("div");
+      const dt = document.createElement("dt");
+      const dd = document.createElement("dd");
+      dt.textContent = label;
+      dd.textContent = value;
+      row.append(dt, dd);
+      return row;
+    }),
+  );
+  const chooseable = canChooseInputProfile(state.colorInfo, state.sourceKind);
+  if (colorInfoProfile) colorInfoProfile.hidden = !chooseable;
+  // 同步当前配置选中态：文档里的 inputProfile 决定自动/srgb/p3 哪一项高亮。
+  const current = state.doc?.inputProfile ?? null;
+  for (const btn of document.querySelectorAll("[data-input-profile]")) {
+    const want = current === null ? "auto" : current;
+    btn.setAttribute("data-active", btn.dataset.inputProfile === want ? "1" : "0");
+  }
+}
+
+function closeColorInfo() {
+  if (colorInfoPanel) colorInfoPanel.hidden = true;
+  colorInfoOpen?.setAttribute("aria-pressed", "false");
+}
+
+colorInfoOpen?.addEventListener("click", () => {
+  if (!colorInfoPanel) return;
+  renderColorInfo();
+  colorInfoPanel.hidden = !colorInfoPanel.hidden;
+  colorInfoOpen.setAttribute("aria-pressed", colorInfoPanel.hidden ? "false" : "true");
+});
+colorInfoClose?.addEventListener("click", closeColorInfo);
+for (const btn of document.querySelectorAll("[data-input-profile]")) {
+  btn.addEventListener("click", async () => {
+    const patch = inputProfilePatch(btn.dataset.inputProfile);
+    if (!patch) return;
+    try {
+      await applyPatches([patch], { commit: true });
+      state.colorInfo = {
+        ...(state.colorInfo || {}),
+        effective: btn.dataset.inputProfile === "auto"
+          ? (state.colorInfo?.declared?.startsWith("EXIF") ? "假定 sRGB" : "假定 sRGB")
+          : btn.dataset.inputProfile === "p3" ? "手动指定 Display P3" : "手动指定 sRGB",
+      };
+      closeColorInfo();
+      status(`输入配置已更新：${btn.textContent}`);
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  });
+}
+
 /** 转 90° 时比例锁在同一工具内交换横竖（设计 §D1），不留一个横着的 16:9 去套竖图。 */
 function swapAspect() {
   if (!state.cropAspect) return;
@@ -3658,6 +3725,10 @@ async function adoptOpenInfo(info, path) {
     state.imagingId = info.snapshot?.imagingId ?? null;
     state.editGeneration = info.renderGeneration ?? 0;
     state.sourceLabel = `${info.sourceKind} ${info.width}×${info.height}`;
+    // V3-03/3.1：保存打开回执里的「文件与色彩」判定，供详情浮层渲染。
+    state.colorInfo = info.colorInfo ?? null;
+    state.sourceKind = info.sourceKind ?? "ordinary";
+    closeColorInfo();
     await refreshPanel();
     await refreshVariantBar();
     // V3-02：换图/切版后作废旧历史回包，关掉上一张图的历史浮层。

@@ -1552,3 +1552,43 @@ fn v3_01_preview_resource_failure_keeps_edit_then_retries() {
     assert_eq!(service.revision(), rev_before, "重试不新增修订");
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn v303_export_preview_uses_confirmed_document_and_output_sizes() {
+    let (_d, service) = open_service(&[180, 90, 40, 255]);
+    // 导出预览需要已发布的视图几何；用固定 intent 发布一次。
+    service.publish_viewport(1, viewport()).unwrap();
+
+    // 长边 2048 档：源是 2×2，Fit 不放大，输出保持源尺寸且为 sRGB8 四通道。
+    let fit = service.export_preview(false).unwrap();
+    assert_eq!((fit.width, fit.height), (2, 2));
+    assert_eq!(fit.rgba.len(), 2 * 2 * 4);
+    assert_eq!(fit.rgba.len(), fit.rgba.len());
+
+    // 原尺寸档：同样产出像素，走同一成像配方。
+    let full = service.export_preview(true).unwrap();
+    assert_eq!((full.width, full.height), (2, 2));
+    assert_eq!(full.rgba.len(), 2 * 2 * 4);
+
+    // 两档都产出有效像素；尺寸由成片计划决定（Full 按成片网格，Fit 不放大源）。
+    assert!(!fit.rgba.is_empty() && !full.rgba.is_empty());
+}
+
+#[test]
+fn v303_export_preview_rejects_unconfirmed_draft() {
+    let (_d, service) = open_service(&[180, 90, 40, 255]);
+    service.publish_viewport(1, viewport()).unwrap();
+    // 建立一个未提交草稿：导出预览必须要求先确认，不拿草稿冒充成片（R2）。
+    let token = service.begin_gesture().unwrap();
+    service
+        .draft_apply(
+            token,
+            &[crate::gesture::EditPatch::Global {
+                key: "exposure.ev".into(),
+                value: lumicraft_core::ParamValue::F32(0.5),
+            }],
+        )
+        .unwrap();
+    let err = service.export_preview(false).unwrap_err();
+    assert!(format!("{err:?}").contains("unconfirmed"), "{err:?}");
+}

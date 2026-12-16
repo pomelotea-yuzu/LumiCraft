@@ -326,3 +326,28 @@ pub fn prod_publish_reconcile(state: State<'_, ProdState>) -> Result<serde_json:
         Err(e) => Err(state.fail(e)),
     }
 }
+
+/// V3-03/4.1：导出目标预览。按当前确认文档与成片目标（原尺寸或长边 2048）离屏渲染，
+/// 固定 sRGB SDR 末端，编码为 PNG 字节交前端显示，不写任何临时成片文件。
+///
+/// 有未确认草稿时服务返回 `export_preview_unconfirmed`，调用方应先确认再预览。
+#[tauri::command]
+pub fn prod_export_preview(
+    state: State<'_, ProdState>,
+    original_size: bool,
+) -> Result<serde_json::Value, String> {
+    let pixels = state
+        .service
+        .export_preview(original_size)
+        .map_err(|e| state.fail(e))?;
+    let width = pixels.width;
+    let height = pixels.height;
+    let png = lumicraft_io::encode_png(&pixels).map_err(|e| state.fail(e.into()))?;
+    Ok(serde_json::json!({
+        "png": png,
+        "width": width,
+        "height": height,
+        "colorSpace": "srgb",
+        "note": "预览未模拟 JPEG 压缩",
+    }))
+}

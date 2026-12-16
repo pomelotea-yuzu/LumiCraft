@@ -177,6 +177,25 @@
     }
     #view-toggle button:hover:not(:disabled) { background: var(--canvas-ctl); }
     #view-toggle button[data-active="1"] { background: var(--canvas-ctl-active); color: #ffffff; }
+    /* V3-03/3.1：文件与色彩详情浮层（画布右下，视图切换之上） */
+    #color-info-panel {
+      position: absolute; right: 12px; bottom: 46px; z-index: 6; width: 320px; max-width: calc(100% - 24px);
+      padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px;
+      background: var(--panel); box-shadow: var(--shadow-lg); color: var(--text);
+    }
+    #color-info-panel[hidden] { display: none; }
+    .color-info-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .color-info-head button { background: transparent; border: 1px solid var(--line); border-radius: 4px; color: var(--text); padding: 2px 8px; }
+    #color-info-rows > div { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+    #color-info-rows dt { color: var(--muted); }
+    #color-info-rows dd { margin: 0; text-align: right; word-break: break-all; }
+    #color-info-profile { margin-top: 10px; }
+    #color-info-profile[hidden] { display: none; }
+    #color-info-profile p { font-size: 12px; color: var(--muted); margin: 0 0 6px; }
+    #color-info-profile [role="group"] { display: flex; gap: 4px; }
+    #color-info-profile button { flex: 1; padding: 4px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--text); font-size: 12px; }
+    #color-info-profile button[data-active="1"] { background: var(--accent-soft); border-color: var(--accent); }
+    body[data-blank="1"] #color-info-open { visibility: hidden; }
     body[data-levelling="1"] #view-canvas { cursor: crosshair; }
     #stage-wrap[data-tool="crop"] #view-canvas { cursor: crosshair; }
     #stage-wrap[data-tool="gradient"] #view-canvas { cursor: crosshair; }
@@ -517,6 +536,14 @@
       white-space: pre-wrap; flex: 0 1 auto; min-height: 0;
     }
     #export-manifest[hidden] { display: none; }
+    /* V3-03/4.1：成片预览（固定 sRGB SDR），限高不挤掉确认按钮 */
+    #export-preview { border: 1px solid var(--line); border-radius: 6px; padding: 8px; background: var(--raised); }
+    #export-preview[hidden] { display: none; }
+    .export-preview-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; margin-bottom: 6px; }
+    .export-preview-head strong { font-size: 12px; }
+    .export-preview-head span { color: var(--muted); }
+    #export-preview-canvas { display: block; max-width: 100%; max-height: 180px; margin: 0 auto; background: #1a1a1a; }
+    #export-preview-note { margin: 6px 0 0; font-size: 10px; color: var(--muted); }
     .dlg-title { margin: 0; font-size: 13px; font-weight: 600; }
     .dlg-formats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     .fmt {

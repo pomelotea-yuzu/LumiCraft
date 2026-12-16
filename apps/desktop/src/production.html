@@ -93,6 +93,22 @@
         <div id="view-toggle">
           <button id="view-fit" data-view-tab="fit" data-active="1">适窗</button>
           <button id="view-100" data-view-tab="full100">100%</button>
+          <button id="color-info-open" title="查看文件声明与实际色彩解释" aria-label="文件与色彩">文件与色彩</button>
+        </div>
+        <div id="color-info-panel" role="dialog" aria-label="文件与色彩" hidden>
+          <div class="color-info-head">
+            <strong>文件与色彩</strong>
+            <button id="color-info-close" aria-label="关闭文件与色彩">关闭</button>
+          </div>
+          <dl id="color-info-rows"></dl>
+          <div id="color-info-profile" hidden>
+            <p>为缺少可靠声明的 JPEG 指定输入配置（仅影响当前版本）：</p>
+            <div role="group" aria-label="输入配置">
+              <button data-input-profile="auto" data-active="1">自动</button>
+              <button data-input-profile="srgb">sRGB</button>
+              <button data-input-profile="p3">Display P3</button>
+            </div>
+          </div>
         </div>
       </div>
       <!-- UI02：全览只临时借用当前画布旁的宽度，不新增常驻栏 -->
@@ -501,6 +517,12 @@
       <div class="dlg-formats" role="radiogroup" aria-label="导出尺寸">
         <label class="fmt"><span><input type="radio" name="export-size" value="original" checked /> 原尺寸</span><em>不缩</em></label>
         <label class="fmt"><span><input type="radio" name="export-size" value="fit2048" /> 长边 2048</span><em>等比</em></label>
+      </div>
+      <!-- V3-03/4.1：当前一张的 sRGB SDR 成片预览（不写真文件、不模拟 JPEG 压缩） -->
+      <div id="export-preview" hidden aria-label="成片预览">
+        <div class="export-preview-head"><strong>成片预览</strong><span id="export-preview-meta">sRGB · SDR</span></div>
+        <canvas id="export-preview-canvas" aria-label="成片预览画面"></canvas>
+        <p id="export-preview-note" class="dlg-note"></p>
       </div>
       <p class="dlg-note" id="export-note"></p>
       <div id="export-manifest" hidden aria-label="逐图确认清单"></div>

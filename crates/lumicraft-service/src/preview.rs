@@ -215,6 +215,12 @@ pub struct PreviewGate {
 }
 
 impl PreviewGate {
+    /// V3-03/4.1：是否有主画布在途预览票。导出预览不能在它上面抢占或覆盖。
+    #[must_use]
+    pub(crate) const fn has_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
