@@ -72,6 +72,12 @@ import {
   clampZoom,
 } from "./zoom_view.js";
 import {
+  initialLayout, enterFocus, exitFocus, togglePanel, toggleStrip, applyNarrowRules,
+} from "./focus_layout.js";
+import {
+  buildCatalog, toolEntries, searchCatalog, locateResult, hasBothScopesFor,
+} from "./tool_catalog.js";
+import {
   SRGB as DISPLAY_SRGB,
   chooseDisplayTarget,
   createDisplayMode,
@@ -627,6 +633,8 @@ const state = {
   lastFrameSeq: 0,
   // V3-03/3.4：送显模式（目标 + 显示环境代次）。默认 sRGB，探测到可靠 P3 才切换。
   displayMode: createDisplayMode(DISPLAY_SRGB),
+  // V3-03/1.2：布局状态（专注查看/右栏/照片带收起），只在本窗口内保存。
+  layout: initialLayout(),
   pan: { x: 0, y: 0 },
   frame: { width: 0, height: 0 },
   region: { x: 0, y: 0 },
@@ -1358,6 +1366,157 @@ async function setZoom(nextZoom, anchor = null) {
   syncViewTabs();
   state.lastFrameSeq = 0;
   await requestPreview();
+}
+
+// ---- V3-03/1.2：窄窗收纳与专注查看 ----
+function applyLayout() {
+  const l = state.layout;
+  // 收起用 body 属性驱动 CSS display:none，不改控件自己的 hidden（后者由
+  // setBlank / workspaceView / panel 各自管理），避免两处显隐互相打架。
+  document.body.dataset.focus = l.focus ? "1" : "0";
+  document.body.dataset.panelCollapsed = l.panelCollapsed ? "1" : "0";
+  document.body.dataset.stripCollapsed = l.stripCollapsed ? "1" : "0";
+  const panelExpand = document.getElementById("panel-expand");
+  const stripExpand = document.getElementById("strip-expand");
+  if (panelExpand) panelExpand.hidden = !l.panelCollapsed;
+  if (stripExpand) stripExpand.hidden = !l.stripCollapsed || !state.workspaceState;
+  const focusBtn = document.getElementById("focus-toggle");
+  if (focusBtn) {
+    focusBtn.setAttribute("aria-pressed", l.focus ? "true" : "false");
+    focusBtn.textContent = l.focus ? "退出专注" : "专注";
+    // aria-label 必须与可见文字同步，否则 AX 读到的还是旧标签（可访问性 + 自动化契约）。
+    focusBtn.setAttribute("aria-label", l.focus ? "退出专注" : "专注查看");
+    focusBtn.title = l.focus ? "退出专注查看" : "专注查看（隐藏面板，保留退出入口）";
+  }
+}
+
+function toggleFocus() {
+  const wasFocus = state.layout.focus;
+  state.layout = wasFocus
+    ? exitFocus(state.layout, window.innerWidth)
+    : enterFocus(state.layout);
+  applyLayout();
+  status(wasFocus ? "已退出专注查看" : "专注查看：按「退出专注」或点顶栏返回");
+  // 画布尺寸可能因侧栏收放变化，重取帧（保留 pan/zoom 查看中心）。
+  void requestPreview();
+}
+
+function onLayoutResize() {
+  const next = applyNarrowRules(state.layout, window.innerWidth);
+  if (next.panelCollapsed !== state.layout.panelCollapsed
+      || next.stripCollapsed !== state.layout.stripCollapsed) {
+    state.layout = next;
+    applyLayout();
+    void requestPreview();
+  }
+}
+
+// ---- V3-03/1.3：⌘K 工具查找 ----
+let findCatalog = null;
+let findResults = [];
+let findIndex = 0;
+
+function ensureFindCatalog() {
+  if (findCatalog) return findCatalog;
+  const model = state.panelModel ?? null;
+  findCatalog = [...buildCatalog(model), ...toolEntries()];
+  return findCatalog;
+}
+
+function openFind() {
+  const dialog = document.getElementById("find-dialog");
+  const input = document.getElementById("find-input");
+  if (!dialog || !input) return;
+  dialog.hidden = false;
+  document.body.dataset.modal = "1";
+  ensureFindCatalog();
+  input.value = "";
+  renderFindResults("");
+  input.focus();
+}
+
+function closeFind() {
+  const dialog = document.getElementById("find-dialog");
+  if (!dialog) return;
+  dialog.hidden = true;
+  document.body.dataset.modal = "0";
+  document.getElementById("find-input")?.blur();
+}
+
+function renderFindResults(query) {
+  const list = document.getElementById("find-results");
+  if (!list) return;
+  findResults = searchCatalog(ensureFindCatalog(), query);
+  findIndex = 0;
+  list.replaceChildren();
+  for (let i = 0; i < findResults.length; i += 1) {
+    const entry = findResults[i];
+    const row = document.createElement("button");
+    row.type = "button";
+    // 保留 button 原生可访问语义（Android/WebView 下 role=option 会被读成 StaticText），
+    // 用 aria-selected 表达选中态，listbox 语义由容器承担。
+    row.setAttribute("aria-selected", i === 0 ? "true" : "false");
+    row.dataset.findIndex = String(i);
+    row.dataset.active = i === 0 ? "1" : "0";
+    const scope = entry.scope === "local" ? "局部" : "全局";
+    row.textContent = `${entry.label} · ${scope}${entry.groupTitle ? ` · ${entry.groupTitle}` : ""}`;
+    row.addEventListener("click", () => selectFindResult(i));
+    list.appendChild(row);
+  }
+  if (!findResults.length) {
+    const empty = document.createElement("p");
+    empty.className = "find-empty";
+    empty.textContent = "没有匹配的工具";
+    list.appendChild(empty);
+  }
+}
+
+function moveFindSelection(delta) {
+  if (!findResults.length) return;
+  findIndex = (findIndex + delta + findResults.length) % findResults.length;
+  const list = document.getElementById("find-results");
+  list?.querySelectorAll("[data-find-index]").forEach((el) => {
+    const active = Number(el.dataset.findIndex) === findIndex;
+    el.dataset.active = active ? "1" : "0";
+    el.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  list?.children[findIndex]?.scrollIntoView?.({ block: "nearest" });
+}
+
+/** 选中结果：只展开/滚动/聚焦控件，不应用任何效果（design 1.3）。 */
+function selectFindResult(index) {
+  const entry = findResults[index];
+  if (!entry) return;
+  const loc = locateResult(entry);
+  if (!loc) return;
+  closeFind();
+  if (loc.kind === "tool") {
+    if (loc.tool === "colorInfo") {
+      document.getElementById("color-info-open")?.click();
+    } else if (loc.tool === "style") {
+      document.getElementById("panel-mode-style")?.click();
+    } else {
+      void setTool(loc.tool);
+    }
+    return;
+  }
+  // 滑杆/圆盘：确保在调整模式、必要时退出工具页，再滚动定位到控件。
+  void setTool("view").then(() => {
+    document.getElementById("panel-mode-adjust")?.click();
+    if (state.layout.panelCollapsed) {
+      state.layout = togglePanel(state.layout);
+      applyLayout();
+    }
+    const panel = document.getElementById("panel");
+    if (!panel) return;
+    // 控件由 panel.js 打 data-param / data-disc；查找只定位，不写值。
+    const target = panel.querySelector(`[data-param="${loc.key}"]`)
+      ?? (loc.axis ? panel.querySelector(`[data-disc]`) : null);
+    requestAnimationFrame(() => {
+      target?.scrollIntoView?.({ block: "center" });
+      target?.focus?.({ preventScroll: true });
+    });
+  });
 }
 
 /** 构图工具条：角度值始终从候选文档回读（不另存一份）；可用性由锁与工具态共同决定。 */
@@ -3660,6 +3819,13 @@ document.getElementById("redo").addEventListener("click", doRedo);
 
 // 窄窗下撤销／重做仍可键盘操作：⌘Z / ⇧⌘Z（D2）。折起的控件不接收焦点，这里在窗口层接。
 window.addEventListener("keydown", (event) => {
+  // V3-03/1.3：⌘K 查找工具（在任何界面层都可调用，除中文输入法组字）。
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+    if (event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    openFind();
+    return;
+  }
   // UI03 D3：确认窗／网格打开时，全局快捷键不得穿透到被盖住的编辑。
   if (state.topLayer) return;
   // V3-03/2.1：⌘0 适窗、⌘1 100%（design「用 ⌘0/⌘1」）。
@@ -3763,6 +3929,31 @@ document.getElementById("zoom-input")?.addEventListener("keydown", (event) => {
 document.getElementById("zoom-input")?.addEventListener("blur", (event) => {
   // 失焦后按当前倍率重新格式化（回车输入纯数字后显示成 150%）。
   event.currentTarget.value = `${Math.round(state.zoom * 100)}%`;
+});
+
+// V3-03/1.2：专注查看与栏收放的文字入口（始终可达）。
+document.getElementById("focus-toggle")?.addEventListener("click", toggleFocus);
+document.getElementById("panel-expand")?.addEventListener("click", () => {
+  state.layout = togglePanel(state.layout);
+  applyLayout();
+  void requestPreview();
+});
+document.getElementById("strip-expand")?.addEventListener("click", () => {
+  state.layout = toggleStrip(state.layout);
+  applyLayout();
+});
+
+// V3-03/1.3：⌘K 查找对话框交互。
+document.getElementById("tool-find")?.addEventListener("click", openFind);
+document.getElementById("find-input")?.addEventListener("input", (event) => {
+  renderFindResults(event.currentTarget.value);
+});
+document.getElementById("find-input")?.addEventListener("keydown", (event) => {
+  if (event.isComposing || event.keyCode === 229) return; // 中文输入法组字不触发画布快捷键
+  if (event.key === "ArrowDown") { event.preventDefault(); moveFindSelection(1); }
+  else if (event.key === "ArrowUp") { event.preventDefault(); moveFindSelection(-1); }
+  else if (event.key === "Enter") { event.preventDefault(); selectFindResult(findIndex); }
+  else if (event.key === "Escape") { event.preventDefault(); closeFind(); }
 });
 
 // V3-03/3.1：「文件与色彩」详情浮层 + 无声明 JPEG 的输入配置入口。
@@ -5601,6 +5792,7 @@ document.getElementById("compare-close").addEventListener("click", () => {
 });
 window.addEventListener("resize", () => {
   refreshDisplayEnvironment();
+  onLayoutResize();
   refreshCompareFrames().catch(() => {});
   if (state.split.active) refreshSplitFrames().catch(() => {});
 });
@@ -5858,6 +6050,9 @@ backupEls.confirmApply?.addEventListener("click", async () => {
 });
 
 resizeSurfaces();
+// V3-03/1.2：按启动窗口宽度应用收纳规则并落布局状态。
+state.layout = applyNarrowRules(state.layout, window.innerWidth);
+applyLayout();
 // V3-03/3.4：启动时探测一次送显能力；首帧即按正确目标/代次出帧（无 P3 时仍 sRGB）。
 refreshDisplayEnvironment();
 window.addEventListener("resize", () => requestPreview());

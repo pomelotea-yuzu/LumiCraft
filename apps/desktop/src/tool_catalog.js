@@ -1,0 +1,123 @@
+// V3-03/1.3：一份工具目录给查找、左栏、菜单共用（纯函数，可单测）。
+//
+// 目录只描述"工具叫什么、在哪分类、属于哪个作用域、控件怎么定位"，选中结果只做
+// 展开/滚动/聚焦，**不应用效果**。中文名、别名都从同一份目录来，避免每个入口各抄一遍。
+
+/** 曝光这类同名工具的别名：全局与局部靠 scope 区分，不靠名字。 */
+const ALIASES = {
+  "exposure.ev": ["曝光", "亮度", "ev"],
+  "color.temperature": ["色温", "白平衡", "冷暖"],
+  "color.tint": ["色调", "洋红", "绿色"],
+  "tone.highlights": ["高光", "亮部"],
+  "tone.shadows": ["阴影", "暗部"],
+  "tone.contrast": ["对比", "反差"],
+  "color.vibrance": ["自然饱和度", "鲜艳"],
+  "color.saturation": ["饱和度"],
+};
+
+/**
+ * 从面板规格建目录。model 形状见 panel.js::panelModel：
+ * { groups:[{id,title,items:[{key,label,...}]}], discs:[...], local:[{key,label,...}] }
+ * 每项结果：{ key, label, aliases, group, scope, kind }
+ * scope: "global" | "local"；kind: "slider" | "disc" | "tool"
+ */
+export function buildCatalog(model) {
+  const entries = [];
+  if (!model) return entries;
+  for (const group of model.groups ?? []) {
+    for (const item of group.items ?? []) {
+      entries.push({
+        key: item.key,
+        label: item.label ?? item.key,
+        aliases: ALIASES[item.key] ?? [],
+        group: group.id,
+        groupTitle: group.title ?? "",
+        scope: "global",
+        kind: "slider",
+      });
+    }
+  }
+  for (const disc of model.discs ?? []) {
+    for (const axis of ["x", "y"]) {
+      const spec = disc[axis];
+      if (!spec?.key) continue;
+      entries.push({
+        key: spec.key,
+        label: spec.label ?? spec.key,
+        aliases: ALIASES[spec.key] ?? [],
+        group: disc.id,
+        groupTitle: disc.title ?? "",
+        scope: "global",
+        kind: "disc",
+        axis,
+      });
+    }
+  }
+  for (const item of model.local ?? []) {
+    entries.push({
+      key: item.key,
+      label: item.label ?? item.key,
+      aliases: ALIASES[item.key] ?? [],
+      group: "local",
+      groupTitle: "局部",
+      scope: "local",
+      kind: "slider",
+    });
+  }
+  return entries;
+}
+
+/** 专用工具入口（裁剪/局部/修补/风格…），控件位置是工具页签 id。 */
+export function toolEntries() {
+  return [
+    { key: "tool.crop", label: "裁剪", aliases: ["裁切", "旋转", "构图"], scope: "global", kind: "tool", tool: "crop" },
+    { key: "tool.local", label: "局部", aliases: ["选区", "渐变", "笔刷"], scope: "local", kind: "tool", tool: "gradient" },
+    { key: "tool.repair", label: "修补", aliases: ["点修", "修复"], scope: "global", kind: "tool", tool: "repair" },
+    { key: "tool.style", label: "风格", aliases: ["预设", "胶片", "lut", "镜头虚化"], scope: "global", kind: "tool", tool: "style" },
+    { key: "tool.colorInfo", label: "文件与色彩", aliases: ["色彩", "色域", "配置", "icc"], scope: "global", kind: "tool", tool: "colorInfo" },
+  ];
+}
+
+function matches(entry, needle) {
+  const q = needle.trim().toLowerCase();
+  if (!q) return true;
+  const haystack = [entry.label, ...(entry.aliases ?? []), entry.key, entry.groupTitle]
+    .filter(Boolean)
+    .map((s) => String(s).toLowerCase());
+  return haystack.some((h) => h.includes(q));
+}
+
+/**
+ * 搜索目录：中文名/别名/英文 key 命中都算；query 空时返回全部。
+ * 同名全局/局部都保留（靠 scope 区分），不合并。
+ */
+export function searchCatalog(catalog, query) {
+  return catalog.filter((entry) => matches(entry, query ?? ""));
+}
+
+/**
+ * 选中结果 → 定位描述（调用方据此展开/滚动/聚焦，不应用效果）。
+ * 返回 { scope, group, key, kind, tool? }；找不到返回 null。
+ */
+export function locateResult(entry) {
+  if (!entry) return null;
+  return {
+    key: entry.key,
+    label: entry.label,
+    scope: entry.scope,
+    group: entry.group,
+    groupTitle: entry.groupTitle ?? "",
+    kind: entry.kind,
+    ...(entry.axis ? { axis: entry.axis } : {}),
+    ...(entry.tool ? { tool: entry.tool } : {}),
+  };
+}
+
+/** 查找结果是否区分全局/局部曝光（spec Scenario：查找「曝光」要能选全局项）。 */
+export function hasBothScopesFor(results, key) {
+  const hits = results.filter((r) => r.key === key);
+  return {
+    global: hits.some((r) => r.scope === "global"),
+    local: hits.some((r) => r.scope === "local"),
+  };
+}

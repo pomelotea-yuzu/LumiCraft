@@ -37,6 +37,8 @@
       <button id="redo" title="⇧⌘Z" aria-label="重做">重做</button>
       <button id="grid-open-top" title="打开选片网格" aria-label="选片">选片</button>
       <button id="task-open" title="查看当前或最近的同步／导出任务" aria-label="任务">任务<span class="badge" id="task-badge" hidden></span></button>
+      <button id="tool-find" title="查找工具（⌘K）" aria-label="查找工具">查找</button>
+      <button id="focus-toggle" aria-pressed="false" title="专注查看（隐藏面板，保留退出入口）" aria-label="专注查看">专注</button>
       <button id="theme" title="切换亮色／暗色外观">暗色</button>
       <button id="export-open" class="primary-cta" aria-label="导出…">导出 <span class="caret">▾</span></button>
     </div>
@@ -127,6 +129,9 @@
           <button id="view-in" aria-label="放大视图" title="放大">＋</button>
           <button id="color-info-open" title="查看文件声明与实际色彩解释" aria-label="文件与色彩">文件与色彩</button>
         </div>
+        <!-- V3-03/1.2：收起后的文字入口——右栏/照片带收起时仍可展开 -->
+        <button id="panel-expand" class="edge-entry" aria-label="展开调整栏" hidden>展开调整</button>
+        <button id="strip-expand" class="edge-entry strip-entry" aria-label="展开照片带" hidden>展开照片带</button>
         <div id="color-info-panel" role="dialog" aria-label="文件与色彩" hidden>
           <div class="color-info-head">
             <strong>文件与色彩</strong>
@@ -702,6 +707,15 @@
         <button id="backup-confirm-apply">替换本机编辑档库</button>
       </div>
       <p class="dlg-note" id="backup-confirm-note"></p>
+    </div>
+  </div>
+  <!-- V3-03/1.3：⌘K 工具查找——选结果只定位控件，不应用效果 -->
+  <div id="find-dialog" hidden role="dialog" aria-label="查找工具">
+    <div class="dlg-card find-card">
+      <p class="dlg-title">查找工具</p>
+      <input id="find-input" type="search" placeholder="输入中文名或别名，如「曝光」「色温」" aria-label="查找工具" autocomplete="off" />
+      <div id="find-results" role="listbox" aria-label="工具结果"></div>
+      <p class="dlg-note" id="find-hint">↑↓ 选择 · 回车定位 · Esc 关闭 · 查找不会修改照片</p>
     </div>
   </div>
   <script type="module" src="production.js"></script>

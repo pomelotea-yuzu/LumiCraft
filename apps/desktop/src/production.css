@@ -258,6 +258,23 @@
     }
     #view-toggle button:hover:not(:disabled) { background: var(--canvas-ctl); }
     #view-toggle button[data-active="1"] { background: var(--canvas-ctl-active); color: #ffffff; }
+    /* V3-03/1.2：收起后的文字入口（画布边缘，始终可达） */
+    .edge-entry {
+      position: absolute; z-index: 5; height: 26px; padding: 0 10px;
+      border: 1px solid var(--line); border-radius: 13px;
+      background: rgba(0, 0, 0, 0.55); color: var(--canvas-text); font-size: 12px;
+      backdrop-filter: blur(6px);
+    }
+    #panel-expand { right: 10px; top: 12px; }
+    .strip-entry { left: 50%; bottom: 12px; transform: translateX(-50%); }
+    /* 专注查看：隐藏右栏与照片带；顶栏的退出入口、底栏保存反馈保留 */
+    body[data-focus="1"] #panel,
+    body[data-focus="1"] #workspace-bar { display: none !important; }
+    body[data-focus="1"] #panel-expand,
+    body[data-focus="1"] #strip-expand { display: none !important; }
+    /* 手动收起（专注查看之外）：同样用 display:none，文字入口保留 */
+    body[data-panel-collapsed="1"][data-focus="0"] #panel { display: none !important; }
+    body[data-strip-collapsed="1"][data-focus="0"] #workspace-bar { display: none !important; }
     /* V3-03/2.1：倍率输入框——直接输入如 150% 回车确认 */
     #view-toggle .zoom-input {
       width: 54px; height: 24px; padding: 0 4px; border: 0; border-radius: 6px;
@@ -627,6 +644,24 @@
       background: rgba(0, 0, 0, 0.45); z-index: 6;
     }
     #export-dialog[hidden] { display: none; }
+    /* V3-03/1.3：⌘K 工具查找对话框 */
+    #find-dialog {
+      position: fixed; inset: 0; display: flex; align-items: flex-start; justify-content: center;
+      padding-top: 14vh; background: rgba(0, 0, 0, 0.35); z-index: 12;
+    }
+    #find-dialog[hidden] { display: none; }
+    .find-card { width: 420px; max-width: calc(100% - 32px); gap: 10px; }
+    #find-input {
+      width: 100%; height: 34px; padding: 0 10px; font-size: 14px;
+      border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--text);
+    }
+    #find-results { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+    #find-results button {
+      display: block; width: 100%; text-align: left; padding: 7px 10px; border: 0;
+      border-radius: 5px; background: transparent; color: var(--text); font-size: 13px;
+    }
+    #find-results button[data-active="1"] { background: var(--accent); color: var(--accent-text); }
+    .find-empty { padding: 8px 10px; color: var(--muted); font-size: 12px; }
     .dlg-card {
       width: 320px; max-height: 82vh; background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
       padding: 18px; display: flex; flex-direction: column; gap: 14px; box-shadow: var(--shadow-lg);
