@@ -565,6 +565,34 @@ pub fn run() {
                     .to_string(),
                 );
             }
+            // V3-02/R3：旧结构档库在接库前先保留升级前副本、副本迁移并校验后经切库安装。
+            match app
+                .state::<production::ProdState>()
+                .service
+                .upgrade_on_boot(&data_dir, &data_dir.join("workspace"))
+            {
+                Ok(upgraded) => {
+                    let _ = append_line(
+                        &log_dir,
+                        "session.jsonl",
+                        &serde_json::json!({
+                            "event": "archive-upgrade-boot", "upgraded": upgraded,
+                        })
+                        .to_string(),
+                    );
+                }
+                Err(error) => {
+                    // 升级受阻：保留原库并记日志；不在这里自动新建空库覆盖旧档。
+                    let _ = append_line(
+                        &log_dir,
+                        "session.jsonl",
+                        &serde_json::json!({
+                            "event": "archive-upgrade-blocked", "code": error.stable_code(),
+                        })
+                        .to_string(),
+                    );
+                }
+            }
             let photo_ids: Vec<String> = photos.keys().cloned().collect();
             app.manage(AppState {
                 photos: Mutex::new(photos),

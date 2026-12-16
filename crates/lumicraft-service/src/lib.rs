@@ -3498,6 +3498,67 @@ impl EditorService {
         Ok(())
     }
 
+    /// V3-02/R3 启动升级：在接库前把旧结构档库先保留升级前副本、在私有副本上迁移并
+    /// 校验，再经可回退切库安装。`data_root` 为应用数据根，`workspace_dir` 为其下工作区。
+    /// 返回 `true` 表示本次执行了一次升级安装（随后需重启／重新接库）；已是目标或无库返回 `false`。
+    ///
+    /// 必须在 [`Self::resolve_restore_on_boot`] 之后、`attach_archive` 之前调用。
+    ///
+    /// # Errors
+    ///
+    /// 版本不可解释、保留副本或迁移校验失败、切换不可裁决时返回错误并保留原库。
+    pub fn upgrade_on_boot(
+        &self,
+        data_root: &Path,
+        workspace_dir: &Path,
+    ) -> Result<bool, ServiceError> {
+        let db_path = workspace_dir.join(crate::archive::DB_FILE_NAME);
+        let Some(from_version) =
+            backup::upgrade::needs_upgrade(&db_path).map_err(ServiceError::Backup)?
+        else {
+            return Ok(false);
+        };
+        // 升级发生在接库前：没有在途写入，但取进程锁覆盖保留/迁移/切换全过程。
+        let guard = crate::archive::WorkspaceLock::acquire(workspace_dir)
+            .map_err(|_| ServiceError::Backup(backup::BackupError::Unsettled("upgrade_lock")))?;
+        let pre = backup::upgrade::preserve_pre_upgrade(&db_path, data_root, from_version)
+            .map_err(ServiceError::Backup)?;
+        let work_dir = workspace_dir.join("upgrade-work");
+        let candidate = backup::upgrade::prepare_candidate(&pre, &work_dir, from_version)
+            .map_err(ServiceError::Backup)?;
+        let original_sha = backup::file_sha256(&db_path).map_err(ServiceError::Backup)?;
+        let op_id = backup::flow::new_id("upg-");
+        let plan = backup::switch::SwitchPlan {
+            op_id: op_id.clone(),
+            workspace_dir: workspace_dir.to_path_buf(),
+            staged_snapshot: candidate.staged_snapshot.clone(),
+            candidate_sha: candidate.final_sha.clone(),
+            had_original: true,
+            original_sha: Some(original_sha),
+            checkpoint_verified: true,
+        };
+        backup::switch::prepare(&plan).map_err(ServiceError::Backup)?;
+        match backup::switch::install(&plan, &backup::switch::SwitchHooks::default())
+            .map_err(ServiceError::Backup)?
+        {
+            backup::switch::SwitchOutcome::Committed => {}
+            backup::switch::SwitchOutcome::PendingDecision
+            | backup::switch::SwitchOutcome::RolledBack => {
+                return Err(ServiceError::Backup(backup::BackupError::Undecidable(
+                    "upgrade_switch",
+                )));
+            }
+        }
+        backup::switch::finish(&plan).map_err(ServiceError::Backup)?;
+        // 升级完成已在本次进程确认：核对终态后归档，下一次启动直接接新库。
+        if let Err(error) = backup::switch::archive_settled(workspace_dir, &op_id) {
+            drop(guard);
+            return Err(ServiceError::Backup(error));
+        }
+        let _ = std::fs::remove_dir_all(&work_dir);
+        Ok(true)
+    }
+
     /// 启动裁决：接库前在持锁入口核对恢复记录。由桌面壳在 `attach_archive` 之前调用。
     /// 返回 `true` 表示已完成一次恢复的交接（档库位可写），可正常接库。
     ///

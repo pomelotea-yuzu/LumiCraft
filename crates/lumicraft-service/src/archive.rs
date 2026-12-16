@@ -59,6 +59,7 @@ mod variants;
 pub use variants::{
     DEFAULT_VARIANT_NAME, HeaderStatus, VariantEntry, VariantHeaderSnapshot, VariantSave,
 };
+pub(crate) use variants::{inspect_version, migrate_to_current};
 
 mod lut_index;
 pub use lut_index::{

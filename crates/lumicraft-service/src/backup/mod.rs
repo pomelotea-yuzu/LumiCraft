@@ -11,6 +11,8 @@ pub mod gate;
 pub mod inspect;
 pub mod schema;
 pub mod switch;
+/// V3-02 · 升级前保护与副本迁移。
+pub mod upgrade;
 
 use crate::error::ServiceError;
 
