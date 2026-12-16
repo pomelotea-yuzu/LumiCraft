@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-暂无。当前优先项 V3-01 已交付并归档；后续 02–27 保持草案、暂不排期，见 [Change 规划](../../docs/engineering/v3-change-plan.md)。
+- [V3-02 · 版本、保存与升级保护](2026-12-16-protect-photo-versions-and-saves/proposal.md) · 待实施。查看[设计](2026-12-16-protect-photo-versions-and-saves/design.md)、[实施任务](2026-12-16-protect-photo-versions-and-saves/tasks.md)和[独立审阅](2026-12-16-protect-photo-versions-and-saves/review.md)。
 
 ## 已归档
 

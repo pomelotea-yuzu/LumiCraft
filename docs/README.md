@@ -14,7 +14,7 @@
 
 ## 开发与交付
 
-- [第六块 · Change 规划](engineering/v3-change-plan.md)优先[解决修图卡顿](engineering/v3-change-plan.md#61-先解决修图卡顿)，仍不跟手就试换方案。其余 Change 留待实机复测后再讨论。
+- [第六块 · Change 规划](engineering/v3-change-plan.md)记录单张修图到整组出片的范围与依赖。当前[活动提案](../openspec/changes/README.md#活动提案)为 V3-02 版本、保存与升级保护。
 - [V3 开发流程](development/workflow.md)说明 Change 如何设计、审阅、验证和交付。
 - [开发目录](development/README.md)说明源码、测试输入、构建缓存和本机产物放在哪里。
 - [Change 索引](../openspec/changes/README.md)与[能力规范](../openspec/specs/README.md)仅列 V3 条目。
