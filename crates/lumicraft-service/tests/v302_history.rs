@@ -291,3 +291,280 @@ fn save_point_survives_reopen_and_goto_is_undoable() {
     let _ = service.flush_saves(Duration::from_secs(30));
     service.close_archive().unwrap();
 }
+
+/// 历史清理：孤立的重做分支被回收；命名保存点的目标即使在两栈外也保留，且仍可回到。
+#[test]
+fn gc_removes_orphans_but_keeps_save_point_target() {
+    let dir = temp_dir("gc");
+    let src = dir.join("photo.png");
+    png(&src);
+    let ws = dir.join("workspace");
+
+    // A(曝光) → B(色温) → C(对比度)，在 B 上建保存点，然后撤销到 A 再做新调整 D。
+    // 此时 B、C 从两栈移出，但 B 被保存点引用，必须保留；C 变孤立应被回收。
+    let (b_step, c_step) = {
+        let service = EditorService::new();
+        service.attach_archive(&ws).unwrap();
+        service.open(&src).unwrap();
+        apply(&service, "exposure.ev", 0.4);
+        apply(&service, "color.temperature", 0.25);
+        let _ = service.flush_saves(Duration::from_secs(30));
+        let b_step = service.history_view().unwrap().current.unwrap().step_id;
+        let point = service.save_point_create("B点").unwrap();
+        assert_eq!(point.step_id, b_step);
+        apply(&service, "tone.contrast", 0.3);
+        let _ = service.flush_saves(Duration::from_secs(30));
+        let c_step = service.history_view().unwrap().current.unwrap().step_id;
+
+        // 撤销两次回到曝光后，再做新调整 → redo 栈被清空，B、C 离开两栈。
+        service.undo().unwrap();
+        service.undo().unwrap();
+        apply(&service, "tone.highlights", -0.2);
+        let _ = service.flush_saves(Duration::from_secs(30));
+        service.close_archive().unwrap();
+        (b_step, c_step)
+    };
+
+    // 直接数清理前的行数（此刻 B、C 的行仍在库里，只是不再被引用）。
+    let db = crate_db(&ws);
+    let before: i64 = db
+        .query_row("SELECT COUNT(*) FROM edit_step", [], |r| r.get(0))
+        .unwrap();
+
+    let service = EditorService::new();
+    service.attach_archive(&ws).unwrap();
+    service.open(&src).unwrap();
+    let removed = service.history_gc().unwrap();
+    assert!(removed >= 1, "至少回收一个孤立步骤，实际 {removed}");
+
+    let db = crate_db(&ws);
+    let after: i64 = db
+        .query_row("SELECT COUNT(*) FROM edit_step", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after, before - i64::try_from(removed).unwrap());
+    // C 是孤立步骤，必须不在；B 是保存点目标，必须仍在。
+    let has_c: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM edit_step WHERE step_id = ?1",
+            [&c_step],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let has_b: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM edit_step WHERE step_id = ?1",
+            [&b_step],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_c, 0, "孤立步骤 C 应被回收");
+    assert_eq!(has_b, 1, "保存点目标 B 必须保留");
+    drop(db);
+
+    // 清理后仍能回到保存点 B（色温 0.25）。
+    service.history_goto_step(&b_step).unwrap();
+    assert_eq!(
+        service
+            .document()
+            .unwrap()
+            .global
+            .f32(&ParamKey::new(lumicraft_core::Domain::Color, "temperature")),
+        0.25
+    );
+    service.close_archive().unwrap();
+}
+
+fn crate_db(ws: &std::path::Path) -> rusqlite::Connection {
+    use lumicraft_service::archive::DB_FILE_NAME;
+    rusqlite::Connection::open(ws.join(DB_FILE_NAME)).unwrap()
+}
+
+/// 只读预览某步不改变历史位置与当前文档；从历史步骤另建版本以后，原版仍可回到最新编辑。
+#[test]
+fn preview_step_is_readonly_and_variant_from_step_is_independent() {
+    use lumicraft_service::VariantRequest;
+
+    fn variant_req(service: &EditorService, name: &str) -> VariantRequest {
+        let group = service.workspace_snapshot().unwrap();
+        VariantRequest {
+            workspace_id: group.id,
+            photo_id: group.current.unwrap(),
+            activation_id: service.activation_id(),
+            variant_id: None,
+            name: Some(name.to_string()),
+            abandon: false,
+            target_variant_id: None,
+        }
+    }
+
+    let dir = temp_dir("fromstep");
+    let src = dir.join("photo.png");
+    png(&src);
+    let ws = dir.join("workspace");
+    {
+        let service = EditorService::new();
+        service.attach_archive(&ws).unwrap();
+        service.open(&src).unwrap();
+        apply(&service, "exposure.ev", 0.4); // 步骤 1：曝光
+        let _ = service.flush_saves(Duration::from_secs(30));
+        let first_step = service.history_view().unwrap().current.unwrap().step_id;
+        apply(&service, "color.temperature", 0.3); // 步骤 2：色温
+        let _ = service.flush_saves(Duration::from_secs(30));
+
+        // 只读预览第一步：文档变为曝光后，但撤销栈深度与当前 revision 不变。
+        let depth = service.undo_depth();
+        let revision = service.revision();
+        let preview = service.history_preview_step(&first_step).unwrap();
+        assert!(
+            preview.get("global").is_some(),
+            "预览应返回完整文档: {preview}"
+        );
+        assert_eq!(service.undo_depth(), depth, "预览不改撤销栈");
+        assert_eq!(service.revision(), revision, "预览不改修订");
+        assert_eq!(ev(&service), 0.4, "预览不改当前画面");
+
+        // 从第一步另建「暖色起点」：新版本以曝光为起点，无色温。
+        let created = service
+            .variant_from_step(variant_req(&service, "暖色起点"), &first_step)
+            .unwrap();
+        assert_eq!(created.variant.name, "暖色起点");
+        assert_eq!(ev(&service), 0.4);
+        assert_eq!(
+            service
+                .document()
+                .unwrap()
+                .global
+                .f32(&ParamKey::new(lumicraft_core::Domain::Color, "temperature")),
+            0.0,
+            "新版本只带另建那一步的画面"
+        );
+        service.close_archive().unwrap();
+    }
+
+    // 重开：当前是「暖色起点」，原版本仍在且保留色温那步。
+    let service = EditorService::new();
+    service.attach_archive(&ws).unwrap();
+    service.open(&src).unwrap();
+    assert_eq!(service.variant_info().unwrap().name, "暖色起点");
+    let variants = service.variant_list().unwrap();
+    assert_eq!(variants.len(), 2, "两版并存");
+    // 切回原版（第一个非当前版本）。
+    let original = variants.iter().find(|v| v.name != "暖色起点").unwrap();
+    let mut switch_req = variant_req(&service, "");
+    switch_req.target_variant_id = Some(original.variant_id.clone());
+    service.variant_switch(switch_req).unwrap();
+    assert_eq!(
+        service
+            .document()
+            .unwrap()
+            .global
+            .f32(&ParamKey::new(lumicraft_core::Domain::Color, "temperature")),
+        0.3,
+        "原版仍保留另建之后的最新编辑"
+    );
+    service.close_archive().unwrap();
+}
+
+/// 自动轮换：服务从一致快照生成当天副本并列出，重复调用同一天不重复生成。
+#[test]
+fn auto_backup_creates_and_lists_and_dedupes_per_day() {
+    let dir = temp_dir("autobak");
+    let src = dir.join("photo.png");
+    png(&src);
+    let data_root = dir.join("appdata");
+    let ws = data_root.join("workspace");
+
+    let service = EditorService::new();
+    service.attach_archive(&ws).unwrap();
+    service.open(&src).unwrap();
+    apply(&service, "exposure.ev", 0.5);
+    let _ = service.flush_saves(Duration::from_secs(30));
+
+    let first = service.auto_backup_maybe().unwrap();
+    assert!(first.is_some(), "当天首次应生成自动副本");
+    let list = service.auto_backup_list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].db_version, 11);
+    // 同日再次调用不再生成。
+    assert!(service.auto_backup_maybe().unwrap().is_none());
+    assert_eq!(service.auto_backup_list().unwrap().len(), 1);
+    service.close_archive().unwrap();
+}
+
+/// 最近完整保存列表：只列已写入的修订，按更新时间从新到旧。
+#[test]
+fn recent_saved_reports_committed_revisions_only() {
+    let dir = temp_dir("recent");
+    let src = dir.join("photo.png");
+    png(&src);
+    let ws = dir.join("workspace");
+
+    // 未建档之前列表为空。
+    {
+        let service = EditorService::new();
+        service.attach_archive(&ws).unwrap();
+        assert_eq!(service.recent_saved().unwrap().len(), 0);
+        service.close_archive().unwrap();
+    }
+    {
+        let service = EditorService::new();
+        service.attach_archive(&ws).unwrap();
+        service.open(&src).unwrap();
+        apply(&service, "exposure.ev", 0.3);
+        let _ = service.flush_saves(Duration::from_secs(30));
+        let list = service.recent_saved().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].revision, 1);
+        assert_eq!(list[0].file_name, "photo.png");
+        service.close_archive().unwrap();
+    }
+}
+
+/// 另存编辑副本：写到独立路径、不覆盖、作为新版本导入，原版本不受影响。
+#[test]
+fn edit_copy_saves_and_imports_as_new_variant() {
+    use lumicraft_service::VariantRequest;
+
+    let dir = temp_dir("editcopy");
+    let src = dir.join("photo.png");
+    png(&src);
+    let ws = dir.join("workspace");
+    let copy_path = dir.join("carry.lcedit");
+
+    {
+        let service = EditorService::new();
+        service.attach_archive(&ws).unwrap();
+        service.open(&src).unwrap();
+        apply(&service, "exposure.ev", 0.6);
+        let _ = service.flush_saves(Duration::from_secs(30));
+        let summary = service.edit_copy_save(&copy_path).unwrap();
+        assert_eq!(summary.source_file_name, "photo.png");
+        // 不能覆盖已存在的副本。
+        assert!(service.edit_copy_save(&copy_path).is_err());
+        // 预读摘要成功。
+        let _ = service.edit_copy_inspect(&copy_path).unwrap();
+        service.close_archive().unwrap();
+    }
+
+    let service = EditorService::new();
+    service.attach_archive(&ws).unwrap();
+    service.open(&src).unwrap();
+    let group = service.workspace_snapshot().unwrap();
+    let req = VariantRequest {
+        workspace_id: group.id,
+        photo_id: group.current.unwrap(),
+        activation_id: service.activation_id(),
+        variant_id: None,
+        name: Some("副本导入".into()),
+        abandon: false,
+        target_variant_id: None,
+    };
+    // 直接走变体导入（内部冻结副本文档）。
+    let (_copy, document) = lumicraft_service::backup::edit_copy::read_copy(&copy_path).unwrap();
+    service.variant_from_document(req, document).unwrap();
+    assert_eq!(service.variant_info().unwrap().name, "副本导入");
+    assert_eq!(ev(&service), 0.6, "导入版本沿用副本里的修法");
+    let variants = service.variant_list().unwrap();
+    assert!(variants.len() >= 2, "原版本保留，导入为新增");
+    service.close_archive().unwrap();
+}

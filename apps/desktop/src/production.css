@@ -149,6 +149,8 @@
     }
     #variant-bar[hidden] { display: none; }
     #variant-bar select { max-width: 220px; }
+    #compare-toolbar label { display: inline-flex; align-items: center; gap: 4px; }
+    #compare-toolbar select { max-width: 120px; }
     #variant-pair { flex: 1; min-height: 0; display: none; flex-direction: row; gap: 8px; padding: 8px; }
     #variant-pair[data-open="1"] { display: flex; }
     #variant-pair section { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }

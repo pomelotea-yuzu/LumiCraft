@@ -3386,6 +3386,153 @@ impl EditorService {
         Ok(summary)
     }
 
+    /// 把当前确认的一套修法另存为 `.lcedit` 副本到用户另选的可写位置。
+    /// 失败不改内存编辑、不碰主库；副本不含历史与原片本体。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、目标被占或写出失败时返回错误。
+    pub fn edit_copy_save(
+        &self,
+        dest: &Path,
+    ) -> Result<backup::edit_copy::EditCopySummary, ServiceError> {
+        let (binding, document, versions) = {
+            let state = lock(&self.state)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let binding = state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let versions = state.committed.as_ref().map_or_else(
+                || ImageVersions {
+                    engine: lumicraft_core::ENGINE_VERSION.to_string(),
+                    source_interpretation: "1".into(),
+                    raw_mapping: None,
+                    codec_policy: "1".into(),
+                },
+                |s| s.versions.clone(),
+            );
+            (binding, ledger.confirmed().clone(), versions)
+        };
+        backup::edit_copy::save_copy(
+            dest,
+            &binding,
+            &document,
+            &versions,
+            backup::flow::now_secs(),
+        )
+        .map_err(ServiceError::Backup)
+    }
+
+    /// 把一份 `.lcedit` 作为新版本导入到当前原片：来源文档作为新版本起点，
+    /// 不替换任何已有版本；原片须可核验，失败保留来源副本。
+    ///
+    /// # Errors
+    ///
+    /// 副本损坏、无会话、原片不可读或写入失败时返回错误。
+    pub fn edit_copy_import(
+        &self,
+        path: &Path,
+        name: &str,
+    ) -> Result<crate::variant_flow::VariantSwitch, ServiceError> {
+        let (_copy, document) = backup::edit_copy::read_copy(path).map_err(ServiceError::Backup)?;
+        let (group, activation) = {
+            let state = lock(&self.state)?;
+            (
+                state
+                    .workspace
+                    .clone()
+                    .ok_or(ServiceError::Fault("workspace.none"))?,
+                state.activation_id,
+            )
+        };
+        let req = crate::variant_flow::VariantRequest {
+            workspace_id: group.id,
+            photo_id: group.current.unwrap_or_default(),
+            activation_id: activation,
+            variant_id: None,
+            name: Some(name.to_string()),
+            abandon: false,
+            target_variant_id: None,
+        };
+        // 走与「从步骤另建」同一条临界区，只是起点来自副本文档。
+        self.variant_from_document(req, document)
+    }
+
+    /// 预读一份 `.lcedit` 的摘要（只读，不导入）。改扩展名也不会被当整库恢复。
+    ///
+    /// # Errors
+    ///
+    /// 文件损坏、magic 不符或文档不可解释时返回错误。
+    pub fn edit_copy_inspect(
+        &self,
+        path: &Path,
+    ) -> Result<backup::edit_copy::EditCopySummary, ServiceError> {
+        let (copy, _document) = backup::edit_copy::read_copy(path).map_err(ServiceError::Backup)?;
+        let digest = backup::file_sha256(path).map_err(ServiceError::Backup)?;
+        Ok(backup::edit_copy::EditCopySummary {
+            created_at: 0,
+            source_file_name: std::path::Path::new(&copy.source_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            digest,
+            contains_notice: backup::edit_copy::CONTAINS_NOTICE,
+        })
+    }
+
+    /// 列出本机自动轮换副本（按时间从新到旧）。只读，不改会话。
+    ///
+    /// # Errors
+    ///
+    /// 应用数据目录不可用或目录无法读取时返回错误。
+    pub fn auto_backup_list(&self) -> Result<Vec<backup::rotation::RotationEntry>, ServiceError> {
+        let workspace = self.backup_workspace_dir()?;
+        let data_root = workspace.parent().unwrap_or(&workspace);
+        backup::rotation::list(data_root).map_err(ServiceError::Backup)
+    }
+
+    /// 机会式生成当天自动副本：忙时或当天已有副本就跳过，不打断编辑。
+    /// 在写入门排空后取一致快照，回读校验并轮换；失败只提示，不影响已保存的编辑。
+    ///
+    /// # Errors
+    ///
+    /// 门位未落定、无法接档或快照／封装失败时返回错误（调用方可忽略）。
+    pub fn auto_backup_maybe(
+        &self,
+    ) -> Result<Option<backup::rotation::RotationEntry>, ServiceError> {
+        self.maintenance_quiesce()?;
+        let result = self.auto_backup_maybe_locked();
+        self.backup_gate.unseal();
+        result
+    }
+
+    fn auto_backup_maybe_locked(
+        &self,
+    ) -> Result<Option<backup::rotation::RotationEntry>, ServiceError> {
+        let workspace = self.backup_workspace_dir()?;
+        let data_root = workspace.parent().unwrap_or(&workspace);
+        let now = backup::flow::now_secs();
+        if backup::rotation::has_backup_for_day(data_root, now).map_err(ServiceError::Backup)? {
+            return Ok(None);
+        }
+        let stage_dir = workspace.join("backup-staging");
+        std::fs::create_dir_all(&stage_dir)
+            .map_err(|_| ServiceError::Backup(backup::BackupError::Io("auto_stage_dir")))?;
+        let op_id = backup::flow::new_id("autosnap-");
+        let snapshot = stage_dir.join(format!("{op_id}.sqlite3"));
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("backup.no_archive"))?;
+        archive
+            .consistent_snapshot_into(&snapshot)
+            .map_err(ServiceError::Archive)?;
+        let created = backup::rotation::create_if_due(&snapshot, data_root, now)
+            .map_err(ServiceError::Backup);
+        let _ = std::fs::remove_file(&snapshot);
+        created
+    }
+
     /// 取消候选：使当前票失效并清理私有暂存。
     pub fn backup_cancel(&self) {
         if let Ok(mut slot) = self.backup_ticket.lock()

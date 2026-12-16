@@ -63,6 +63,9 @@
   <main>
     <section id="variant-pair" data-open="0" aria-label="并排比较">
       <div id="compare-toolbar">
+        <label>左 <select id="compare-left" aria-label="比较左侧方案"></select></label>
+        <label>右 <select id="compare-right" aria-label="比较右侧方案"></select></label>
+        <button id="compare-swap" title="交换左右两侧">换侧</button>
         <button id="compare-view-mode" title="切换适窗/100%">适窗</button>
         <button id="compare-close" title="关闭比较（Esc）">关闭</button>
       </div>
@@ -82,6 +85,7 @@
             <button id="blank-open-folder">打开文件夹…</button>
             <button id="blank-project-open">项目…</button>
             <button id="blank-reconnect">重连原片…</button>
+            <button id="blank-recent">最近保存…</button>
             <button id="blank-backup-open">备份与恢复…</button>
           </div>
           <p class="blank-hint">支持 JPEG、PNG、HEIC、TIFF 与实测通过的 RAW</p>
@@ -454,6 +458,7 @@
     <span id="save-slot">
       <span id="save-chip" data-state="detached">未接入存档</span>
       <button id="save-retry" hidden>重试保存</button>
+      <button id="save-copy" hidden title="把当前修法另存为 .lcedit 副本">另存副本…</button>
     </span>
     <span id="archive-note"></span>
     <span id="status">尚未打开照片</span>
@@ -601,6 +606,18 @@
       </div>
     </div>
   </div>
+  <!-- V3-02 最近保存：异常退出后辨认从哪一步继续 -->
+  <div id="recent-dialog" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">最近保存</p>
+      <p class="dlg-note">列出本机实际写入过的修订；未保存的修改不在此列。</p>
+      <div id="recent-list" role="list" aria-label="最近保存的版本"></div>
+      <p class="dlg-note" id="recent-note"></p>
+      <div class="dlg-actions">
+        <button id="recent-cancel">关闭</button>
+      </div>
+    </div>
+  </div>
   <!-- C29 备份与恢复：共用入口，含创建备份、候选摘要与整库覆盖确认 -->
   <div id="backup-dialog" hidden>
     <div class="dlg-card">
@@ -609,6 +626,7 @@
       <div class="dlg-actions">
         <button id="backup-create">创建备份…</button>
         <button id="backup-restore">从备份恢复…</button>
+        <button id="backup-import-copy">导入编辑副本（.lcedit）…</button>
         <button id="backup-dialog-close">关闭</button>
       </div>
       <p class="dlg-note" id="backup-note"></p>

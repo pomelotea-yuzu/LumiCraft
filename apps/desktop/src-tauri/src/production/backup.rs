@@ -65,3 +65,67 @@ pub fn prod_backup_cancel(state: State<'_, ProdState>) -> Result<serde_json::Val
     state.service.backup_cancel();
     Ok(json!({ "cancelled": true }))
 }
+
+/// 另存当前修法为 `.lcedit` 单版本副本。
+#[tauri::command]
+pub fn prod_edit_copy_save(
+    state: State<'_, ProdState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let summary = state
+        .service
+        .edit_copy_save(&PathBuf::from(&path))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(summary).map_err(|e| e.to_string())
+}
+
+/// 预读 `.lcedit` 摘要（只读）。
+#[tauri::command]
+pub fn prod_edit_copy_inspect(
+    state: State<'_, ProdState>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let summary = state
+        .service
+        .edit_copy_inspect(&PathBuf::from(&path))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(summary).map_err(|e| e.to_string())
+}
+
+/// 把 `.lcedit` 作为新版本导入（按文件名分流，不替换已有版本）。
+#[tauri::command]
+pub fn prod_edit_copy_import(
+    state: State<'_, ProdState>,
+    path: String,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    let result = state
+        .service
+        .edit_copy_import(&PathBuf::from(&path), &name)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "variant": result.variant,
+        "activationId": result.activation_id,
+        "revision": result.revision,
+    }))
+}
+
+/// 列出本机自动轮换副本。
+#[tauri::command]
+pub fn prod_auto_backup_list(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let entries = state
+        .service
+        .auto_backup_list()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(entries).map_err(|e| e.to_string())
+}
+
+/// 机会式生成当天自动副本；忙或当天已有则跳过。
+#[tauri::command]
+pub fn prod_auto_backup_now(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let created = state
+        .service
+        .auto_backup_maybe()
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::to_value(created).unwrap_or(serde_json::Value::Null))
+}

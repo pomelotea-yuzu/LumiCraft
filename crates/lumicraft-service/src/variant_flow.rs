@@ -125,15 +125,66 @@ impl EditorService {
         archive.list_variants(&binding).map_err(Into::into)
     }
 
+    /// 最近一次完整保存列表（异常退出后辨认从哪一步继续）。只报告实际写入过的修订。
+    ///
+    /// # Errors
+    ///
+    /// 无档或档库查询失败时返回错误。
+    pub fn recent_saved(&self) -> Result<Vec<super::archive::RecentSaved>, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        archive.recent_saved(50).map_err(Into::into)
+    }
+
     /// 以当前确认文档为起点另存命名方案并切过去。
     pub fn variant_save_as(&self, req: VariantRequest) -> Result<VariantSwitch, ServiceError> {
         self.begin_switch()?;
-        let result = self.variant_save_as_inner(&req);
+        let result = self.variant_save_as_inner(&req, None);
         self.switching.store(false, Ordering::SeqCst);
         result
     }
 
-    fn variant_save_as_inner(&self, req: &VariantRequest) -> Result<VariantSwitch, ServiceError> {
+    /// 以外部冻结的文档为起点另存命名版本（`.lcedit` 导入用）。文档已由调用方校验。
+    ///
+    /// # Errors
+    ///
+    /// 身份过期、原片不可读或写入失败时返回错误；失败时留在原版本。
+    pub fn variant_from_document(
+        &self,
+        req: VariantRequest,
+        document: super::EditDocument,
+    ) -> Result<VariantSwitch, ServiceError> {
+        self.begin_switch()?;
+        let result = self.variant_save_as_inner(&req, Some(document));
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    /// 以某个历史步骤的画面为起点另存命名版本。目标必须先按归属解析为完整文档，
+    /// 再走与「另存为」相同的身份核对、原片准备与事务提交。
+    ///
+    /// # Errors
+    ///
+    /// 目标步骤不可达、身份过期或写入失败时返回错误；失败时留在原版本。
+    pub fn variant_from_step(
+        &self,
+        req: VariantRequest,
+        step_id: &str,
+    ) -> Result<VariantSwitch, ServiceError> {
+        // 先解析并冻结目标文档，再进入切换临界区。
+        let document = self.history_step_document(step_id)?;
+        self.begin_switch()?;
+        let result = self.variant_save_as_inner(&req, Some(document));
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn variant_save_as_inner(
+        &self,
+        req: &VariantRequest,
+        origin: Option<super::EditDocument>,
+    ) -> Result<VariantSwitch, ServiceError> {
         let name = req
             .name
             .clone()
@@ -186,7 +237,7 @@ impl EditorService {
         self.gate_variant_write(&binding, &variant_id, req.abandon)?;
         // 原片可读、文档可解释、快照可编译都在指针变更前完成。
         let mut prepared = self.prepare_variant(&binding.canonical_path, true, None)?;
-        let document = prepared.ledger.confirmed().clone();
+        let document = origin.unwrap_or_else(|| prepared.ledger.confirmed().clone());
         let extent = prepared.info.effective_size;
         let kind = prepared.info.source_kind;
         let entry = archive

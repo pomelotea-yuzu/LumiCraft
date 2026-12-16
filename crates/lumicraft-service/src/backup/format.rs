@@ -84,7 +84,14 @@ pub struct OpenedBackup {
     pub staged_snapshot: PathBuf,
 }
 
-/// 生成一份 `.lcbackup`：把只读快照流封装到同目录唯一暂存，校验头与摘要，
+/// 从文件前若干字节只读解析封装头，供列表展示；不校验摘要（那在恢复预检里做）。
+/// 字节不足或 magic／版本不符返回 `None`。
+#[must_use]
+pub fn peek_header_bytes(bytes: &[u8]) -> Option<BackupHeader> {
+    let raw: [u8; HEADER_LEN] = bytes.get(..HEADER_LEN)?.try_into().ok()?;
+    let header = BackupHeader::from_bytes(&raw)?;
+    (header.version == ENVELOPE_VERSION).then_some(header)
+}
 /// 先 `sync_all` 文件再无覆盖原子发布（rename 不覆盖已存在目标），最后同步父目录。
 ///
 /// `snapshot` 必须是已经一致的 SQLite 快照文件；`dest` 是用户选择的目标路径。

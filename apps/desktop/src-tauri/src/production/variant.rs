@@ -68,6 +68,33 @@ pub fn prod_variant_switch(
     }))
 }
 
+/// 最近一次完整保存列表（异常退出恢复用）。
+#[tauri::command]
+pub fn prod_recent_saved(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let entries = state.service.recent_saved().map_err(|e| state.fail(e))?;
+    serde_json::to_value(entries).map_err(|e| e.to_string())
+}
+
+/// 从某个历史步骤的画面另存命名版本并切过去。
+#[tauri::command]
+pub fn prod_variant_from_step(
+    state: State<'_, ProdState>,
+    req: VariantRequest,
+    step_id: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let result = state
+        .service
+        .variant_from_step(req, &step_id)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "variant": result.variant,
+        "activationId": result.activation_id,
+        "editContext": result.edit_context,
+        "revision": result.revision,
+    }))
+}
+
 /// FIX07：导出等条件写入口需要从服务权威状态取当前方案身份。
 /// 单图首存后 `variant_info()` 会按档库唯一方案回填，前端开图时取到的空身份必须刷新。
 #[tauri::command]

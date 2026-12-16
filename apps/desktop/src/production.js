@@ -5,6 +5,7 @@ import { listen } from "./vendor/@tauri-apps/api/event.js";
 import { createLeaveRequests, createSaveStatus } from "./save_status.js";
 import { createBackupController, IMPACT_NOTICE } from "./backup_controller.js";
 import { createHistoryController, validPointName } from "./history_controller.js";
+import { defaultCompareSides, resolveCompareSides, swapCompareSides } from "./compare_sides.js";
 import {
   clampRegion,
   compareTarget,
@@ -1869,6 +1870,23 @@ function applySaveProjection(save, retry) {
   state.saveRetry = retry && retry.available ? retry : null;
   saveRetryBtn.hidden = !state.saveRetry;
   saveRetryBtn.disabled = !state.saveRetry;
+  // 另存副本在任何已打开会话都可用：磁盘满等失败时把内存编辑带到其他可写卷。
+  document.getElementById("save-copy").hidden = !state.sourcePath;
+  // V3-02：落盘成功后机会式安排当天自动副本；服务按日去重、忙时跳过，不打断编辑。
+  if (save?.state === "saved") void maybeAutoBackup();
+}
+
+let autoBackupInFlight = false;
+async function maybeAutoBackup() {
+  if (autoBackupInFlight) return;
+  autoBackupInFlight = true;
+  try {
+    await invoke("prod_auto_backup_now");
+  } catch {
+    // 自动副本失败只提示一次、不影响已保存编辑；下次保存日再试。
+  } finally {
+    autoBackupInFlight = false;
+  }
 }
 
 function resizeSurfaces() {
@@ -4079,6 +4097,81 @@ async function reconnectPicked(source) {
   }
 }
 
+/** V3-02：异常退出后从档库列出最近一次完整保存，选一项按规范路径重开。 */
+async function showRecentSaved() {
+  const dialog = document.getElementById("recent-dialog");
+  const list = document.getElementById("recent-list");
+  const note = document.getElementById("recent-note");
+  note.textContent = "";
+  try {
+    const entries = await invoke("prod_recent_saved");
+    list.replaceChildren();
+    if (!Array.isArray(entries) || !entries.length) {
+      const empty = document.createElement("p");
+      empty.textContent = "本机还没有已保存的编辑";
+      list.append(empty);
+    } else {
+      for (const entry of entries) {
+        const card = document.createElement("div");
+        const label = document.createElement("span");
+        const when = entry.updatedAt
+          ? new Date(entry.updatedAt * 1000).toLocaleString()
+          : "时间未知";
+        label.textContent = `${entry.fileName} · ${entry.variantName || "默认"} · 修订 ${entry.revision} · ${when}`;
+        const open = document.createElement("button");
+        open.textContent = "继续";
+        open.setAttribute("aria-label", `打开 ${entry.fileName}`);
+        open.addEventListener("click", () => void continueRecent(entry));
+        card.append(label, open);
+        list.append(card);
+      }
+    }
+    projectDialogOpen(dialog);
+  } catch (error) {
+    fail(`${error?.message || error}：读取最近保存失败`);
+  }
+}
+
+async function continueRecent(entry) {
+  const dialog = document.getElementById("recent-dialog");
+  if (!entry.sourcePath) {
+    document.getElementById("recent-note").textContent = "该记录没有可用的原片路径，请用「重连原片」定位";
+    return;
+  }
+  try {
+    const info = await invoke("prod_open", { path: entry.sourcePath });
+    state.sourcePath = entry.sourcePath;
+    await adoptOpenInfo(info, entry.sourcePath);
+    projectDialogClose(dialog);
+    status(`已从最近保存继续：${entry.fileName}`);
+  } catch (error) {
+    document.getElementById("recent-note").textContent =
+      `原片可能已离线，请用「重连原片」定位：${error?.message || error}`;
+  }
+}
+
+document.getElementById("save-copy").addEventListener("click", () => void saveEditCopy());
+async function saveEditCopy() {
+  try {
+    const hint = await invoke("prod_boot_hint").catch(() => ({}));
+    let chosen = hint?.lceditSave;
+    if (!chosen) {
+      chosen = await invoke("plugin:dialog|save", {
+        options: {
+          title: "另存编辑副本",
+          defaultPath: "edit-copy.lcedit",
+          filters: [{ name: "LumiCraft 编辑副本", extensions: ["lcedit"] }],
+        },
+      }).catch(() => null);
+    }
+    if (!chosen) return;
+    const summary = await invoke("prod_edit_copy_save", { path: chosen });
+    status(`已另存编辑副本：${summary.sourceFileName}（副本不含历史与原片本体）`);
+  } catch (error) {
+    fail(`${error?.message || error}：另存副本失败，原编辑仍在`);
+  }
+}
+
 document.getElementById("open").addEventListener("click", pickAndOpen);
 document.getElementById("blank-open").addEventListener("click", pickAndOpen);
 document.getElementById("open-group").addEventListener("click", () => pickGroup(false));
@@ -4088,6 +4181,10 @@ document.getElementById("blank-open-folder").addEventListener("click", () => pic
 document.getElementById("project-open").addEventListener("click", () => void showProjectList());
 document.getElementById("blank-project-open").addEventListener("click", () => void showProjectList());
 document.getElementById("blank-reconnect").addEventListener("click", () => void showReconnect());
+document.getElementById("blank-recent").addEventListener("click", () => void showRecentSaved());
+document.getElementById("recent-cancel").addEventListener("click", () => {
+  projectDialogClose(document.getElementById("recent-dialog"));
+});
 projectEls.saveBtn.addEventListener("click", () => void showSaveProject());
 projectEls.nameInput.addEventListener("input", () => { projectEls.nameNote.textContent = ""; });
 document.getElementById("project-name-cancel").addEventListener("click", () => projectDialogClose(projectEls.nameDialog));
@@ -4706,6 +4803,35 @@ async function refreshCompareFrames() {
   }
 }
 
+/** 用方案列表填充比较两侧下拉；名称缺失时退回 ID。 */
+function populateCompareSelects(variants, sides) {
+  const left = document.getElementById("compare-left");
+  const right = document.getElementById("compare-right");
+  const fill = (select, selected) => {
+    select.replaceChildren();
+    for (const v of variants) {
+      const option = document.createElement("option");
+      option.value = v.variantId;
+      option.textContent = v.name || v.variantId;
+      option.selected = v.variantId === selected;
+      select.appendChild(option);
+    }
+  };
+  fill(left, sides.left);
+  fill(right, sides.right);
+}
+
+/** 换侧：交换状态下两侧并重开比较会话。 */
+async function swapVariantCompare() {
+  if (!state.compareSession) return;
+  const swapped = swapCompareSides({ left: state.compareLeft, right: state.compareRight });
+  state.compareLeft = swapped.left;
+  state.compareRight = swapped.right;
+  await invoke("prod_variant_compare_close", { sessionId: state.compareSession }).catch(() => false);
+  state.compareSession = null;
+  await openVariantCompare();
+}
+
 async function openVariantCompare() {
   if (!state.variant) return;
   if (state.compareSession) {
@@ -4713,15 +4839,26 @@ async function openVariantCompare() {
     state.compareSession = null;
   }
   const out = await invoke("prod_variant_list").catch(() => null);
-  const options = (out?.variants ?? []).filter((v) => v.variantId !== state.variant.variantId);
-  if (!options.length) {
+  const variants = out?.variants ?? [];
+  const chosen = resolveCompareSides(state.compareLeft, state.compareRight);
+  if (variants.length < 2 && !chosen) {
     status("还没有第二套方案：先「另存方案」再比较");
     return;
   }
+  // 首次打开或选侧失效时，用纯逻辑给出默认两侧并填充下拉。
+  const fallback = defaultCompareSides(variants, state.variant.variantId);
+  const sides = chosen ?? resolveCompareSides(fallback.left, fallback.right);
+  if (!sides) {
+    status("还没有第二套方案：先「另存方案」再比较");
+    return;
+  }
+  state.compareLeft = sides.left;
+  state.compareRight = sides.right;
+  populateCompareSelects(variants, sides);
   try {
     const open = await invoke("prod_variant_compare_open", {
-      leftVariantId: state.variant.variantId,
-      rightVariantId: options[0].variantId,
+      leftVariantId: sides.left,
+      rightVariantId: sides.right,
     });
     state.compareSession = open.sessionId;
     state.compareIntent = [0, 0];
@@ -4897,6 +5034,22 @@ document.getElementById("variant-choose-left").addEventListener("click", () => {
 document.getElementById("variant-choose-right").addEventListener("click", () => {
   if (state.photoCompare) continuePhotoCompare(1).catch((e) => fail(e?.message || String(e)));
   else continueVariantCompare(1).catch((e) => fail(e?.message || String(e)));
+});
+document.getElementById("compare-left").addEventListener("change", (e) => {
+  state.compareLeft = e.target.value;
+  if (state.compareSession && !state.photoCompare) {
+    openVariantCompare().catch((e) => fail(e?.message || String(e)));
+  }
+});
+document.getElementById("compare-right").addEventListener("change", (e) => {
+  state.compareRight = e.target.value;
+  if (state.compareSession && !state.photoCompare) {
+    openVariantCompare().catch((e) => fail(e?.message || String(e)));
+  }
+});
+document.getElementById("compare-swap").addEventListener("click", () => {
+  if (state.photoCompare) return;
+  swapVariantCompare().catch((e) => fail(e?.message || String(e)));
 });
 document.getElementById("compare-view-mode").addEventListener("click", () => {
   if (state.photoCompare) switchPhotoCompareView().catch((e) => fail(e?.message || String(e)));
@@ -5117,6 +5270,28 @@ backupEls.restore?.addEventListener("click", async () => {
     backupEls.note.textContent = error?.message || String(error);
   }
 });
+document.getElementById("backup-import-copy")?.addEventListener("click", () => void importEditCopy());
+async function importEditCopy() {
+  try {
+    const chosen = await invoke("plugin:dialog|open", {
+      options: {
+        title: "选择编辑副本",
+        filters: [{ name: "LumiCraft 编辑副本", extensions: ["lcedit"] }],
+      },
+    }).catch(() => null);
+    if (!chosen) return;
+    const path = Array.isArray(chosen) ? chosen[0] : chosen;
+    const summary = await invoke("prod_edit_copy_inspect", { path });
+    const name = window.prompt("导入为新版本的名称", `副本 ${summary.sourceFileName}`);
+    if (!name || !name.trim()) return;
+    const result = await invoke("prod_edit_copy_import", { path, name: name.trim() });
+    backupMenuClose();
+    await adoptVariantReceipt();
+    status(`已导入为新版本：${result.variant?.name || name}`);
+  } catch (error) {
+    backupEls.note.textContent = `${error?.message || error}：导入失败，来源保留`;
+  }
+}
 backupEls.confirmCancel?.addEventListener("click", () => {
   backupController.cancel();
   backupConfirmClose();

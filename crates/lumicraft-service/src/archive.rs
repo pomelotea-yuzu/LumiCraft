@@ -91,6 +91,19 @@ pub use history::{HistoryPosition, HistorySnapshot, HistoryStepRecord, SavePoint
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///
 /// 路径是**已解析符号链接后的绝对路径**的原生字节，不用有损显示字符串：同一个文件从
+/// 最近一次完整保存的展示条目（异常退出恢复列表用）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentSaved {
+    pub file_name: String,
+    /// 档库记录的规范路径，供「继续」直接打开。
+    pub source_path: String,
+    pub sha256: String,
+    pub variant_name: String,
+    pub revision: u64,
+    pub updated_at: i64,
+}
+
 /// `/Volumes/X` 与 `/private/var/folders/...` 进来应当命中不同记录还是同一记录，必须由
 /// 规范路径决定，而不是由字符串拼接决定。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

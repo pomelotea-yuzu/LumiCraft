@@ -5,10 +5,14 @@
 //! `workspace.lock` guard 下把旧库换成候选、持久化可回退记录并支持启动判定（[`switch`]）。
 //! 不备份原片与私有素材本体、缓存、草稿、成片或发布账本。
 
+/// V3-02 · `.lcedit` 单版本编辑副本。
+pub mod edit_copy;
 pub mod flow;
 pub mod format;
 pub mod gate;
 pub mod inspect;
+/// V3-02 · 自动轮换的本机近期备份。
+pub mod rotation;
 pub mod schema;
 pub mod switch;
 /// V3-02 · 升级前保护与副本迁移。

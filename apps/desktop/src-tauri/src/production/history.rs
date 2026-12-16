@@ -46,3 +46,21 @@ pub fn prod_history_goto(
         "revision": record.revision,
     }))
 }
+
+/// 回收不再被引用的历史步骤，返回删除数。
+#[tauri::command]
+pub fn prod_history_gc(state: State<'_, ProdState>) -> Result<usize, String> {
+    state.service.history_gc().map_err(|e| state.fail(e))
+}
+
+/// 只读预览某一步的文档，不移动历史位置。
+#[tauri::command]
+pub fn prod_history_preview(
+    state: State<'_, ProdState>,
+    step_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .history_preview_step(&step_id)
+        .map_err(|e| state.fail(e))
+}

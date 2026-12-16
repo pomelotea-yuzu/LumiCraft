@@ -11,6 +11,8 @@
     clippy::too_many_lines
 )]
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 pub(super) use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,6 +29,26 @@ pub(super) use super::{
     lut_index::LUT_SCHEMA_SQL, normalize_preset_name, now_seconds,
 };
 pub(super) use lumicraft_core::{EditDocument, ImageVersions, SourceKind};
+
+/// 把档库里的路径 BLOB 还原成展示用文件名（坏字节不 panic）。
+fn recent_path(bytes: &[u8]) -> std::path::PathBuf {
+    #[cfg(unix)]
+    let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    #[cfg(not(unix))]
+    let path = std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
+    path
+}
+
+fn recent_file_name(bytes: &[u8]) -> String {
+    recent_path(bytes)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn recent_path_string(bytes: &[u8]) -> String {
+    recent_path(bytes).to_string_lossy().to_string()
+}
 
 /// 默认方案名：只用于显示，不进入成像身份。
 pub const DEFAULT_VARIANT_NAME: &str = "默认方案";
@@ -148,6 +170,52 @@ impl Archive {
             )
             .optional()
             .map_err(|_| ArchiveError::Write("saved_variant_lookup"))
+    }
+
+    /// 异常退出后展示「最近一次完整保存」的条目：按档库里已提交修订的更新时间排序。
+    /// 只报告实际写入过的版本与修订，不声称找回未写入的草稿。
+    ///
+    /// # Errors
+    ///
+    /// 档库查询失败时返回 [`ArchiveError::Write`]。
+    pub fn recent_saved(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::archive::RecentSaved>, ArchiveError> {
+        let conn = self.connection()?;
+        let rows: Vec<(Vec<u8>, String, String, i64, i64)> = conn
+            .prepare(
+                "SELECT source_path, source_sha256, variant_name, revision, updated_at
+                  FROM photo_edit WHERE revision > 0 AND revision_token != ''
+                  ORDER BY updated_at DESC, photo_id DESC LIMIT ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![i64::try_from(limit.min(50)).unwrap_or(50)], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .map_err(|_| ArchiveError::Write("recent_saved"))?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(path, sha, name, revision, updated_at)| crate::archive::RecentSaved {
+                    file_name: recent_file_name(&path),
+                    source_path: recent_path_string(&path),
+                    sha256: sha,
+                    variant_name: name,
+                    revision: u64::try_from(revision).unwrap_or(u64::MAX),
+                    updated_at,
+                },
+            )
+            .collect())
     }
 
     /// 一张原片下的方案目录；无档返回空，不写库。

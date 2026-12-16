@@ -298,6 +298,59 @@ impl Archive {
         }))
     }
 
+    /// 按步骤 ID 从存档读回单个历史步骤，核对它仍属于该原片绑定与该版本。
+    /// 供「回到已离开近期两栈、但仍被保存点引用的步骤」使用。
+    pub(crate) fn load_step(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        step_id: &str,
+    ) -> Result<Option<HistoryStepRecord>, ArchiveError> {
+        let conn = self.connection()?;
+        // 归属核对：该版本行必须仍属于这条原片绑定。
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT source_sha256 FROM photo_edit
+                  WHERE source_path = ?1 AND variant_id = ?2 LIMIT 1",
+                params![binding.path_bytes(), variant_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("history_step_owner"))?;
+        if owner.as_deref() != Some(binding.sha256.as_str()) {
+            return Ok(None);
+        }
+        let row: Option<(i64, i64, String, String, String)> = conn
+            .query_row(
+                "SELECT revision, document_schema, image_versions, document, content_key
+                  FROM edit_step WHERE variant_id = ?1 AND step_id = ?2",
+                params![variant_id, step_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("history_step_read_one"))?;
+        let Some((revision, schema, versions_json, json, content_key)) = row else {
+            return Ok(None);
+        };
+        if schema != i64::from(DOCUMENT_SCHEMA_VERSION) {
+            return Ok(None);
+        }
+        let Ok(document) = EditDocument::from_json(&json) else {
+            return Ok(None);
+        };
+        let Ok(versions) = serde_json::from_str::<ImageVersions>(&versions_json) else {
+            return Ok(None);
+        };
+        let _ = versions;
+        Ok(Some(HistoryStepRecord {
+            step_id: step_id.to_string(),
+            revision: revision as u64,
+            document,
+            versions,
+            content_key,
+        }))
+    }
+
     /// 在指定步骤上建立命名保存点。步骤必须存在、名称同一版本内唯一；失败不改库。
     pub fn create_save_point(
         &self,
@@ -408,6 +461,94 @@ impl Archive {
     pub fn list_save_points(&self, variant_id: &str) -> Result<Vec<SavePointRecord>, ArchiveError> {
         let conn = self.connection()?;
         Self::list_save_points_in(&conn, variant_id)
+    }
+
+    /// 回收方案内不再被引用的历史步骤，返回删除行数。
+    ///
+    /// 被当前步、撤销栈、重做栈或命名保存点引用的步骤一律保留：命名保存点即使已离开
+    /// 近期两栈，其目标步骤与文档仍必须可回读。只删除 `edit_step` 行；步骤文档引用的
+    /// 库内对象由各自表按其生命周期管理，这里不触碰，避免误删仍在用的附件。
+    /// 归属在同一事务内核对，坏档不借清理洗白。
+    pub fn gc_history(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+    ) -> Result<usize, ArchiveError> {
+        let mut guard = self.connection()?;
+        let conn: &mut Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("history_gc_begin"))?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT source_sha256 FROM photo_edit
+                  WHERE source_path = ?1 AND variant_id = ?2 LIMIT 1",
+                params![binding.path_bytes(), variant_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("history_gc_owner"))?;
+        if owner.as_deref() != Some(binding.sha256.as_str()) {
+            drop(tx);
+            return Err(ArchiveError::Rejected);
+        }
+        // 位置与保存点是保留集的权威来源；缺位置时保守不清理。
+        let pos: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT current_step_id, undo_stack, redo_stack
+                  FROM history_position WHERE variant_id = ?1",
+                params![variant_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("history_gc_position"))?;
+        let Some((current, undo_json, redo_json)) = pos else {
+            drop(tx);
+            return Ok(0);
+        };
+        let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+        keep.insert(current);
+        for json in [undo_json, redo_json] {
+            let ids: Vec<String> = serde_json::from_str(&json)
+                .map_err(|_| ArchiveError::Write("history_gc_stack_decode"))?;
+            keep.extend(ids);
+        }
+        let mut statement = tx
+            .prepare("SELECT step_id FROM save_point WHERE variant_id = ?1")
+            .map_err(|_| ArchiveError::Write("history_gc_sp_prepare"))?;
+        let point_steps = statement
+            .query_map(params![variant_id], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|_| ArchiveError::Write("history_gc_sp_read"))?;
+        drop(statement);
+        keep.extend(point_steps);
+
+        // 逐行判断保留集：SQL 参数上限不随历史规模增长。
+        let all: Vec<String> = {
+            let mut statement = tx
+                .prepare("SELECT step_id FROM edit_step WHERE variant_id = ?1")
+                .map_err(|_| ArchiveError::Write("history_gc_steps_prepare"))?;
+            let rows = statement
+                .query_map(params![variant_id], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                .map_err(|_| ArchiveError::Write("history_gc_steps_read"))?;
+            drop(statement);
+            rows
+        };
+        let mut removed = 0usize;
+        for step_id in all {
+            if !keep.contains(&step_id) {
+                tx.execute(
+                    "DELETE FROM edit_step WHERE variant_id = ?1 AND step_id = ?2",
+                    params![variant_id, step_id],
+                )
+                .map_err(|_| ArchiveError::Write("history_gc_delete"))?;
+                removed += 1;
+            }
+        }
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("history_gc_commit"))?;
+        Ok(removed)
     }
 
     fn list_save_points_in(
