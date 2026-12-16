@@ -4,9 +4,10 @@
 
 ## 活动提案
 
-- [V3-03 · 新版修图工作区与色彩显示](2026-12-16-build-editing-workspace-and-sdr-display/proposal.md) · 提案阶段。接入单张修图、原图与修改前对照、输入配置、广色域 SDR 显示和 sRGB 单张输出预览，检查换屏与 HDR 亮部保留情况。
+（无。V3-03 已归档，下一 Change 待提案。）
 
 ## 已归档
 
+- [V3-03 · 新版修图工作区与色彩显示](archive/2026-12-16-build-editing-workspace-and-sdr-display/proposal.md) · 已交付：正式入口直接续修、分类/⌘K 查找/已启用调整共用一份工具目录且查找不应用效果、全局滑杆数值输入（越界不替用户提交）、窄窗收纳与专注查看、适窗/100%/指定倍率与指针锚点缩放（`RenderTarget::Scaled`）、原图/修改前/版本并排与同图分割对照、按版本保存无声明 JPEG 的输入配置、P3/sRGB 双目标出帧与帧门禁、超白阶梯只在工作图保留到送显末端、sRGB 单张成片预览。全量门禁绿（270 node 测试 + workspace Rust + clippy + fmt + hygiene），真机六套全绿（V3-03 主 19/19、分割 8/8、倍率 9/9、工作区 9/9、数值 8/8、V3-02 回归 20/20）。行为规范已汇入[单张修图工作区](../specs/photo-editing-workspace/spec.md)与[广色域 SDR 显示](../specs/sdr-color-display/spec.md)。物理广色域屏、同像素比例双屏换屏与 HDR 屏幕亮度段本机无设备未实测，按 design 允许如实标注，留待 Change 19；限制记于[任务](archive/2026-12-16-build-editing-workspace-and-sdr-display/tasks.md)。
 - [V3-02 · 版本、保存与升级保护](archive/2026-12-16-protect-photo-versions-and-saves/proposal.md) · 已交付：档库 v11 持久历史与命名保存点（重开保留撤销/重做、回到已离开近期栈的保存点）、历史 GC、只读预览与从步骤另建版本、版本比较选侧、保存状态与异常退出恢复列表、`.lcedit` 单版本副本、单文件重连、自动轮换备份，以及升级前整库保护/副本迁移与可回退切库。真机 GUI 从正常入口用真实 JPEG/RAW 走通 20/20（`artifacts/v3-02-verification/gui/v3_02_acceptance.py`），全量门禁绿（237 node 测试）。行为规范已汇入[照片版本与历史](../specs/photo-version-history/spec.md)与[编辑存档保护](../specs/edit-archive-protection/spec.md)。强杀断点矩阵、对象提交/同步写路径的历史及写盘重叠计时对照尚未逐项点验，限制记于[任务](archive/2026-12-16-protect-photo-versions-and-saves/tasks.md)。
 - [V3-01 · 让曝光预览跟上滑杆](archive/2026-12-15-improve-interactive-exposure-preview/proposal.md) · 已交付：曝光前底图复用 + 适窗底图缓存（JPEG 连续改 EV 418.8→11.6ms，−97%）+ RAW 视口出图 + 单线程复用 filter/context（307→18.3ms，−94%）+ 预览后台化 + 松手末值守卫，逐字节等价、切图隔离，真机 GUI JPEG 12/12 + RAW 13/13、门禁全绿；sRGB 编码并行化后端到端 JPEG 9ms / RAW 21ms，**连续拖曝光 30fps 达标**（长尾仅首帧建会话与切 100%）。行为规范已汇入[能力规范](../specs/interactive-exposure-preview/spec.md)。首帧建会话/单线程串行等限制记于[任务](archive/2026-12-15-improve-interactive-exposure-preview/tasks.md)。
