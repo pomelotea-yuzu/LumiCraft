@@ -13,12 +13,18 @@ pub struct TiffMeta {
     pub model: Option<String>,
     /// `None` ＝ 标签不存在（区别于值为 0 的"存在但非法"）。
     pub orientation: Option<u16>,
+    /// EXIF `ColorSpace`（tag 0xA001）。`None` ＝ 标签不存在。
+    ///
+    /// V3-03 / 3.1：仅 `1` 明示 sRGB、`0xFFFF` 为"未校准"，其余为未覆盖的声明。
+    /// 该字段是**文件声明**，不等于实际采用的解释；不与 `orientation` 互相覆盖。
+    pub color_space: Option<u16>,
 }
 
 const TAG_MAKE: u16 = 0x010F;
 const TAG_MODEL: u16 = 0x0110;
 const TAG_ORIENTATION: u16 = 0x0112;
 const TAG_EXIF_IFD: u16 = 0x8769;
+const TAG_COLOR_SPACE: u16 = 0xA001;
 
 /// C25：IFD0 主图的像素结构结论（探测与解码共用同一份字节）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +345,10 @@ fn read_ifd(bytes: &[u8], endian: Endian, ifd_off: usize, follow_exif: bool) -> 
             TAG_ORIENTATION => {
                 meta.orientation = endian.u16(&e[8..10]);
             }
+            TAG_COLOR_SPACE => {
+                // SHORT、count=1：内联在 e[8..10]，字节序随容器。
+                meta.color_space = endian.u16(&e[8..10]);
+            }
             TAG_MAKE | TAG_MODEL => {
                 let raw = read_entry_value(endian, bytes, typ, count, &e[8..12])?;
                 let s = String::from_utf8_lossy(&raw).trim_matches('\0').to_string();
@@ -348,13 +358,20 @@ fn read_ifd(bytes: &[u8], endian: Endian, ifd_off: usize, follow_exif: bool) -> 
                     meta.model = Some(s);
                 }
             }
-            // EXIF 子 IFD 里也可能带方向；主 IFD 已有就不覆盖
-            TAG_EXIF_IFD if follow_exif && meta.orientation.is_none() => {
+            // EXIF 子 IFD 里可能带方向与色彩声明；主 IFD 已有同项就不覆盖。
+            // V3-03/3.1：ColorSpace 通常只存在于 EXIF 子 IFD，因此不能像旧版那样
+            // 仅当 orientation 缺失时才跟进——否则永远读不到 ColorSpace。
+            TAG_EXIF_IFD if follow_exif => {
                 let sub = endian.u32(&e[8..12]).and_then(|v| usize::try_from(v).ok());
                 if let Some(sub) = sub
                     && let Some(extra) = read_ifd(bytes, endian, sub, false)
                 {
-                    meta.orientation = extra.orientation;
+                    if meta.orientation.is_none() {
+                        meta.orientation = extra.orientation;
+                    }
+                    if meta.color_space.is_none() {
+                        meta.color_space = extra.color_space;
+                    }
                 }
             }
             _ => {}
@@ -407,6 +424,16 @@ mod tests {
 
     /// 构造只带方向与 Make 的最小 little-endian TIFF。
     fn tiff(orientation: Option<u16>, make: Option<&str>, little: bool) -> Vec<u8> {
+        tiff_with_color_space(orientation, make, None, little)
+    }
+
+    /// 同上，可额外在 EXIF 子 IFD 写入 ColorSpace（V3-03/3.1）。
+    fn tiff_with_color_space(
+        orientation: Option<u16>,
+        make: Option<&str>,
+        color_space: Option<u16>,
+        little: bool,
+    ) -> Vec<u8> {
         let mut entries: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new();
         if let Some(o) = orientation {
             // 值的字节序必须跟 TIFF 头一致，否则大端用例读到的就是换位数字
@@ -416,6 +443,16 @@ mod tests {
                 o.to_be_bytes()
             };
             entries.push((TAG_ORIENTATION, 3, 1, vec![raw[0], raw[1], 0, 0]));
+        }
+        if let Some(cs) = color_space {
+            let raw = if little {
+                cs.to_le_bytes()
+            } else {
+                cs.to_be_bytes()
+            };
+            // EXIF ColorSpace 在正常文件里位于 EXIF 子 IFD。这里直接放 IFD0 也能
+            // 测到 read_ifd 对该 tag 的读取；EXIF 子 IFD 跟进另设专门用例。
+            entries.push((TAG_COLOR_SPACE, 3, 1, vec![raw[0], raw[1], 0, 0]));
         }
         if let Some(m) = make {
             let raw = format!("{m}\0").into_bytes();
@@ -474,6 +511,61 @@ mod tests {
         let m = parse_tiff(&tiff(Some(3), None, false)).unwrap();
         assert_eq!(m.orientation, Some(3));
         assert_eq!(m.make, None);
+    }
+
+    #[test]
+    fn reads_exif_color_space_from_ifd0() {
+        let m = parse_tiff(&tiff_with_color_space(None, None, Some(1), true)).unwrap();
+        assert_eq!(m.color_space, Some(1));
+        let uncal = parse_tiff(&tiff_with_color_space(None, None, Some(0xFFFF), true)).unwrap();
+        assert_eq!(uncal.color_space, Some(0xFFFF));
+        let absent = parse_tiff(&tiff(None, None, true)).unwrap();
+        assert_eq!(absent.color_space, None, "缺失必须与 sRGB 值区分");
+    }
+
+    /// 构造 EXIF 子 IFD：IFD0 带方向 + 指向子 IFD 的指针，子 IFD 只带 `ColorSpace`。
+    /// 用于验证"主 IFD 已有方向时仍跟进 EXIF 子 IFD"——这是 3.1 修复的旧缺陷。
+    fn tiff_with_exif_sub_ifd(orientation: u16, color_space: u16) -> Vec<u8> {
+        // 布局（little-endian）：header(8) | IFD0 | EXIF IFD
+        // IFD0: 2 entries(orientation, exif-ifd ptr) => 2 + 24 + 4 = 30 bytes, at 8..38
+        // EXIF IFD at 38: 1 entry(color space) => 2 + 12 + 4 = 18 bytes
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0
+        out.extend_from_slice(&2u16.to_le_bytes());
+        // entry 1: orientation, SHORT, 1, inline
+        out.extend_from_slice(&TAG_ORIENTATION.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&orientation.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        // entry 2: EXIF IFD pointer, LONG, 1, value = 38
+        out.extend_from_slice(&TAG_EXIF_IFD.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&38u32.to_le_bytes());
+        // IFD0 next = 0
+        out.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(out.len(), 38, "EXIF IFD 必须恰好落在偏移 38");
+        // EXIF IFD
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&TAG_COLOR_SPACE.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&color_space.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn reads_exif_color_space_from_sub_ifd_even_with_orientation_present() {
+        // 旧代码仅在 orientation 缺失时跟进 EXIF IFD，导致有方向的照片读不到 ColorSpace。
+        let m = parse_tiff(&tiff_with_exif_sub_ifd(6, 1)).unwrap();
+        assert_eq!(m.orientation, Some(6), "主 IFD 方向保留");
+        assert_eq!(m.color_space, Some(1), "EXIF 子 IFD 的 ColorSpace 必须读到");
     }
 
     #[test]

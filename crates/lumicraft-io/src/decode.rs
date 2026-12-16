@@ -14,7 +14,7 @@ use lumicraft_core::ExposurePlan;
 use lumicraft_core::grid::Orientation;
 use lumicraft_core::{WorkingImage, estimate_bytes};
 
-use crate::declarations::{ColorDeclaration, jpeg_declarations, png_declarations};
+use crate::declarations::{ColorDeclaration, png_declarations};
 use crate::error::{IoError, IoErrorCode, Stage};
 use crate::icc::RgbProfile;
 use crate::input::DEFAULT_MAX_SOURCE_BYTES;
@@ -159,7 +159,11 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
             let (w, h) = jpeg_sof_size(bytes.bytes()).ok_or_else(|| {
                 IoError::with_note(Stage::Decode, IoErrorCode::Corrupt, "找不到 JPEG SOF 段")
             })?;
-            let (_, verdict) = jpeg_declarations(bytes.bytes());
+            // V3-03/3.1：并入 APP1/EXIF 的 ColorSpace。ICC 存在时以其为准，
+            // 缺失声明的 JPEG 由 EXIF 决定是否标为「EXIF 声明 sRGB」。
+            let exif_cs = p.meta.as_ref().and_then(|m| m.color_space);
+            let (_, verdict) =
+                crate::declarations::jpeg_declarations_with_exif(bytes.bytes(), exif_cs);
             ((w, h), verdict, p.meta.as_ref().and_then(|m| m.orientation))
         }
         Container::Raw(_) => return inspect_raw(&p, bytes, limits),

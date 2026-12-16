@@ -14,6 +14,10 @@ pub enum ColorDeclaration {
     ValidIcc { sha256: String, bytes: usize },
     /// 标准 sRGB 标记（PNG `sRGB` 块 / JPEG 里的 sRGB ICC）。
     Srgb,
+    /// 仅 EXIF `ColorSpace=1` 明示 sRGB，没有嵌入 RGB ICC（V3-03/3.1）。
+    ExifSrgb,
+    /// EXIF `ColorSpace=0xFFFF`（未校准）。它不指定色域，不单独构成可行动的解释。
+    Uncalibrated,
     /// 完全没有色彩声明。
     None,
     /// 只有当前实现未覆盖的声明（例如仅 `gAMA`+`cHRM`）。
@@ -33,7 +37,9 @@ impl ColorDeclaration {
                 profile_sha256: sha256.clone(),
             },
             Self::Srgb => ColorLabel::DeclaredSrgb,
-            Self::None => ColorLabel::AssumedSrgb,
+            Self::ExifSrgb => ColorLabel::ExifSrgb,
+            // 未校准本身不指定色域：与"缺失"同归到按 sRGB 假定，由界面另行说明未校准标记。
+            Self::Uncalibrated | Self::None => ColorLabel::AssumedSrgb,
             Self::Unsupported(r) => ColorLabel::Unsupported { reason: r },
             Self::Conflicting { .. } => ColorLabel::Conflicting {
                 present: match self {
@@ -309,6 +315,90 @@ pub fn jpeg_declarations(bytes: &[u8]) -> (JpegDeclarations, ColorDeclaration) {
     (d, verdict)
 }
 
+/// EXIF `ColorSpace`（tag 0xA001）的判读常量。
+pub const EXIF_COLOR_SPACE_SRGB: u16 = 1;
+pub const EXIF_COLOR_SPACE_UNCALIBRATED: u16 = 0xFFFF;
+
+/// JPEG 的综合声明判读：在 ICC 证据之外并入 EXIF `ColorSpace`（V3-03/3.1、审阅 S1）。
+///
+/// 规则：
+/// - **嵌入 ICC 优先**：只要存在 ICC 分片，结论只由 ICC 决定；EXIF 不改变可行动解释。
+///   ICC 有效且非 sRGB 时即便 EXIF 说 sRGB，也不静默降级——ICC 与 EXIF 明确矛盾时
+///   报 [`ColorDeclaration::Conflicting`]，交界面说明而不擅自选一边。
+/// - **无 ICC 时**才看 EXIF：`1` → [`ColorDeclaration::ExifSrgb`]；`0xFFFF` →
+///   [`ColorDeclaration::Uncalibrated`]（按 sRGB 假定，但界面另行说明）；
+///   其他未覆盖值 → [`ColorDeclaration::Unsupported`]；缺失 → [`ColorDeclaration::None`]。
+///
+/// `exif_color_space` 由探测层从 APP1/EXIF 读出（见 `tiff::jpeg_exif_meta`）。
+#[must_use]
+pub fn jpeg_declarations_with_exif(
+    bytes: &[u8],
+    exif_color_space: Option<u16>,
+) -> (JpegDeclarations, ColorDeclaration) {
+    let (d, icc_verdict) = jpeg_declarations(bytes);
+    if d.has_icc_app2 {
+        // 嵌入 ICC 存在：EXIF 只做一致性核对。有效非 sRGB ICC + EXIF 明示 sRGB = 冲突。
+        if matches!(icc_verdict, ColorDeclaration::ValidIcc { .. })
+            && matches!(exif_color_space, Some(EXIF_COLOR_SPACE_SRGB))
+        {
+            return (
+                d,
+                ColorDeclaration::Conflicting(vec![
+                    "嵌入 RGB ICC".to_string(),
+                    "EXIF sRGB".to_string(),
+                ]),
+            );
+        }
+        return (d, icc_verdict);
+    }
+    // 无嵌入 ICC：按 EXIF ColorSpace 分流
+    let verdict = match exif_color_space {
+        Some(EXIF_COLOR_SPACE_SRGB) => ColorDeclaration::ExifSrgb,
+        Some(EXIF_COLOR_SPACE_UNCALIBRATED) => ColorDeclaration::Uncalibrated,
+        Some(_) => ColorDeclaration::Unsupported("EXIF ColorSpace 取值未覆盖"),
+        None => ColorDeclaration::None,
+    };
+    (d, verdict)
+}
+
+/// 构造一张只带 EXIF `ColorSpace` 声明、没有嵌入 ICC 的最小 JPEG 字节序列。
+/// `color_space` 为 `None` 时完全省略 APP1。
+#[cfg(test)]
+#[allow(clippy::cast_possible_truncation)]
+fn jpeg_with_exif_color_space(color_space: Option<u16>) -> Vec<u8> {
+    // 复用 tiff::tests 的思路，在模块内自造一个只含 ColorSpace 的 TIFF（EXIF 子 IFD）。
+    let mut tiff: Vec<u8> = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // IFD0 一项：EXIF IFD 指针
+    tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&26u32.to_le_bytes()); // EXIF IFD 偏移（IFD0: 2+12+4=18，8..26）
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // IFD0 next
+    debug_assert_eq!(tiff.len(), 26);
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // EXIF IFD 一项：ColorSpace
+    tiff.extend_from_slice(&0xA001u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&color_space.unwrap_or(0).to_le_bytes());
+    tiff.extend_from_slice(&[0, 0]);
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut j = vec![0xFF, 0xD8];
+    if color_space.is_some() {
+        j.push(0xFF);
+        j.push(0xE1);
+        let payload_len = (tiff.len() + 6 + 2) as u16;
+        j.extend_from_slice(&payload_len.to_be_bytes());
+        j.extend_from_slice(b"Exif\x00\x00");
+        j.extend_from_slice(&tiff);
+    }
+    j.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00]);
+    j
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -483,6 +573,76 @@ mod tests {
             ),
             "{v:?}"
         );
+    }
+
+    #[test]
+    fn exif_only_srgb_uncalibrated_and_missing_are_four_distinct_verdicts() {
+        let srgb = jpeg_with_exif_color_space(Some(EXIF_COLOR_SPACE_SRGB));
+        let (_, v1) = jpeg_declarations_with_exif(&srgb, Some(EXIF_COLOR_SPACE_SRGB));
+        assert_eq!(v1, ColorDeclaration::ExifSrgb);
+        assert_eq!(v1.to_label(), ColorLabel::ExifSrgb);
+        assert!(v1.to_label().is_actionable());
+
+        let uncal = jpeg_with_exif_color_space(Some(EXIF_COLOR_SPACE_UNCALIBRATED));
+        let (_, v2) = jpeg_declarations_with_exif(&uncal, Some(EXIF_COLOR_SPACE_UNCALIBRATED));
+        assert_eq!(v2, ColorDeclaration::Uncalibrated);
+        // 未校准不指定色域：归到假定 sRGB，但声明层仍与"缺失"分开
+        assert_eq!(v2.to_label(), ColorLabel::AssumedSrgb);
+        assert_ne!(v2, ColorDeclaration::None);
+
+        let missing = jpeg_with_exif_color_space(None);
+        let (_, v3) = jpeg_declarations_with_exif(&missing, None);
+        assert_eq!(v3, ColorDeclaration::None);
+        assert_eq!(v3.to_label(), ColorLabel::AssumedSrgb);
+
+        let unknown = jpeg_with_exif_color_space(Some(2));
+        let (_, v4) = jpeg_declarations_with_exif(&unknown, Some(2));
+        assert!(matches!(v4, ColorDeclaration::Unsupported(_)));
+    }
+
+    #[test]
+    fn uncalibrated_does_not_override_a_valid_non_srgb_icc() {
+        // 设计：未校准本身不指定色域，不与有效 ICC 冲突，ICC 照常生效
+        let mut p = minimal_rgb_icc(b"RGB ");
+        p.extend_from_slice(b"Display P3 custom profile");
+        let total = p.len();
+        p[0..4].copy_from_slice(&(total as u32).to_be_bytes());
+        let mut j = vec![0xFF, 0xD8, 0xFF, 0xE2];
+        let body_len = (2 + 12 + 2 + p.len()) as u16;
+        j.extend_from_slice(&body_len.to_be_bytes());
+        j.extend_from_slice(b"ICC_PROFILE\x00");
+        j.push(1);
+        j.push(1);
+        j.extend_from_slice(&p);
+        j.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00]);
+        let (_, v) = jpeg_declarations_with_exif(&j, Some(EXIF_COLOR_SPACE_UNCALIBRATED));
+        assert!(
+            matches!(v, ColorDeclaration::ValidIcc { .. }),
+            "未校准声明不得改变有效 ICC 的结论: {v:?}"
+        );
+    }
+
+    #[test]
+    fn valid_non_srgb_icc_plus_exif_srgb_is_conflict() {
+        // 有效非 sRGB ICC + EXIF 明示 sRGB = 明确矛盾，报冲突而不静默选一边
+        let mut p = minimal_rgb_icc(b"RGB ");
+        p.extend_from_slice(b"Display P3 custom profile");
+        let total = p.len();
+        p[0..4].copy_from_slice(&(total as u32).to_be_bytes());
+        let mut j = vec![0xFF, 0xD8, 0xFF, 0xE2];
+        let body_len = (2 + 12 + 2 + p.len()) as u16;
+        j.extend_from_slice(&body_len.to_be_bytes());
+        j.extend_from_slice(b"ICC_PROFILE\x00");
+        j.push(1);
+        j.push(1);
+        j.extend_from_slice(&p);
+        j.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00]);
+        let (_, v) = jpeg_declarations_with_exif(&j, Some(EXIF_COLOR_SPACE_SRGB));
+        assert!(
+            matches!(v, ColorDeclaration::Conflicting(_)),
+            "ICC 与 EXIF 明确矛盾必须报冲突: {v:?}"
+        );
+        assert!(!v.to_label().is_actionable());
     }
 
     #[test]

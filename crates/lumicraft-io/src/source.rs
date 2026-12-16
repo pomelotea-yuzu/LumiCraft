@@ -36,6 +36,12 @@ pub enum ColorLabel {
     Icc { profile_sha256: String },
     /// 标准 sRGB 标记。
     DeclaredSrgb,
+    /// 仅 EXIF `ColorSpace=1` 明示 sRGB，没有嵌入 RGB ICC。
+    ///
+    /// V3-03/3.1：与 [`ColorLabel::DeclaredSrgb`]（来自 sRGB ICC／PNG sRGB 块）和
+    /// [`ColorLabel::AssumedSrgb`]（完全没有声明）都不同——界面据此区分
+    /// 「EXIF 声明 sRGB」「嵌入配置声明」「假定 sRGB」三种来源。
+    ExifSrgb,
     /// 完全没有声明：按 sRGB 假设，并记录诊断。
     AssumedSrgb,
     /// 当前实现无法正确解释的声明（如仅 gAMA/cHRM）。
@@ -57,7 +63,11 @@ impl ColorLabel {
     pub fn is_actionable(&self) -> bool {
         matches!(
             self,
-            Self::Icc { .. } | Self::DeclaredSrgb | Self::AssumedSrgb | Self::RawNative
+            Self::Icc { .. }
+                | Self::DeclaredSrgb
+                | Self::ExifSrgb
+                | Self::AssumedSrgb
+                | Self::RawNative
         )
     }
 }
@@ -186,6 +196,9 @@ mod tests {
         assert!(!conflict.is_actionable());
         assert!(!unsupported.is_actionable());
         assert!(ColorLabel::AssumedSrgb.is_actionable());
+        assert!(ColorLabel::ExifSrgb.is_actionable());
+        assert_ne!(ColorLabel::ExifSrgb, ColorLabel::DeclaredSrgb);
+        assert_ne!(ColorLabel::ExifSrgb, ColorLabel::AssumedSrgb);
         assert_ne!(corrupt, ColorLabel::AssumedSrgb);
         assert_ne!(conflict, unsupported, "冲突与不支持必须是不同分类");
         assert_ne!(corrupt, unsupported, "损坏与不支持声明不得归为同一原因");

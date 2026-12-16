@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（暂无）
+- [V3-03 · 新版修图工作区与色彩显示](2026-12-16-build-editing-workspace-and-sdr-display/proposal.md) · 提案阶段。接入单张修图、原图与修改前对照、输入配置、广色域 SDR 显示和 sRGB 单张输出预览，检查换屏与 HDR 亮部保留情况。
 
 ## 已归档
 

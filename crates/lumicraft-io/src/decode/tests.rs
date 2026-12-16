@@ -542,3 +542,45 @@ fn striped_rgb16_matches_typed_legacy_decode_with_odd_tail_and_rotation() {
         }
     }
 }
+
+/// V3-03/3.1 端到端：带 EXIF ColorSpace=sRGB、无嵌入 ICC 的 JPEG，
+/// `inspect` 必须把它标成 [`ColorLabel::ExifSrgb`]（S1）。
+#[test]
+fn inspect_jpeg_with_exif_srgb_is_exif_srgb_label() {
+    // 最小 SOF0：宽 2、高 2、3 分量
+    let mut j: Vec<u8> = vec![0xFF, 0xD8];
+    // APP1/EXIF：仅一个 IFD0 entry（EXIF IFD 指针），子 IFD 里放 ColorSpace=1
+    let mut tiff: Vec<u8> = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // IFD0 一项
+    tiff.extend_from_slice(&0x8769u16.to_le_bytes()); // EXIF IFD 指针
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&26u32.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // EXIF IFD 一项
+    tiff.extend_from_slice(&0xA001u16.to_le_bytes()); // ColorSpace
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // sRGB
+    tiff.extend_from_slice(&[0, 0]);
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    j.push(0xFF);
+    j.push(0xE1);
+    let app1_len = (tiff.len() + 6 + 2) as u16;
+    j.extend_from_slice(&app1_len.to_be_bytes());
+    j.extend_from_slice(b"Exif\x00\x00");
+    j.extend_from_slice(&tiff);
+    // SOF0
+    j.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+    j.extend_from_slice(&2u16.to_be_bytes()); // height
+    j.extend_from_slice(&2u16.to_be_bytes()); // width
+    j.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+    j.extend_from_slice(&[0xFF, 0xD9]);
+
+    let source = inspect(&verified(j), &Limits::default()).unwrap();
+    assert_eq!(source.color, ColorLabel::ExifSrgb);
+    assert!(source.color.is_actionable());
+}
