@@ -271,6 +271,16 @@ pub enum RenderTarget {
     Fit { width: u32, height: u32 },
     /// 100% 物理像素裁片：半开区间，与工作图网格一致。
     Region(PixelRegion),
+    /// V3-03/2.1 中间倍率：把成片 O 网格上的 `region` 取样到 `width×height` 物理像素。
+    ///
+    /// `region` 尺寸与输出尺寸可不同——小于输出时放大（>100%），大于输出时缩小
+    /// （适窗与 100% 之间）。复用与 `Fit` 相同的 `scale_window` 取样算子，
+    /// 只多一个"取样哪块成片矩形"的参数；`Fit` 是整幅、`Region` 是 1:1，二者不变。
+    Scaled {
+        region: PixelRegion,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// 目标自身不合法（与图像边界无关的那部分）。
@@ -288,7 +298,9 @@ impl RenderTarget {
     pub const fn size(self) -> Option<(u32, u32)> {
         match self {
             Self::Full => None,
-            Self::Fit { width, height } => Some((width, height)),
+            Self::Fit { width, height } | Self::Scaled { width, height, .. } => {
+                Some((width, height))
+            }
             Self::Region(r) => Some((r.width, r.height)),
         }
     }
@@ -316,6 +328,27 @@ impl RenderTarget {
                 }
                 r.x.checked_add(r.width).ok_or(TargetError::Overflow)?;
                 r.y.checked_add(r.height).ok_or(TargetError::Overflow)?;
+                Ok(())
+            }
+            Self::Scaled {
+                region,
+                width,
+                height,
+            } => {
+                if region.width == 0 || region.height == 0 || *width == 0 || *height == 0 {
+                    return Err(TargetError::Empty);
+                }
+                region
+                    .x
+                    .checked_add(region.width)
+                    .ok_or(TargetError::Overflow)?;
+                region
+                    .y
+                    .checked_add(region.height)
+                    .ok_or(TargetError::Overflow)?;
+                u64::from(*width)
+                    .checked_mul(u64::from(*height))
+                    .ok_or(TargetError::Overflow)?;
                 Ok(())
             }
         }
@@ -1482,6 +1515,14 @@ fn canonical_target(target: &RenderTarget) -> String {
         RenderTarget::Full => "full".to_string(),
         RenderTarget::Fit { width, height } => format!("fit:{width}x{height}"),
         RenderTarget::Region(r) => format!("region:{},{},{},{}", r.x, r.y, r.width, r.height),
+        RenderTarget::Scaled {
+            region,
+            width,
+            height,
+        } => format!(
+            "scaled:{},{},{},{}:{}x{}",
+            region.x, region.y, region.width, region.height, width, height
+        ),
     }
 }
 

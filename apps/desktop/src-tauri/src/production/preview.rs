@@ -18,8 +18,13 @@ pub struct PreviewReq {
     pub seq: u64,
     pub view_generation: u64,
     pub viewport: WireViewport,
-    /// 取景目标："fit" | "full100" | "cropview"
+    /// 取景目标："fit" | "full100" | "cropview" | "scaled"（V3-03/2.1 中间倍率）
     pub mode: String,
+    /// 仅 `scaled`：取样成片矩形的尺寸（原点仍是 x/y）；`width`/`height` 是输出物理像素。
+    #[serde(default)]
+    pub region_width: u32,
+    #[serde(default)]
+    pub region_height: u32,
     /// 观察配方："after" | "before"；`cropview` 自带配方，此项忽略
     #[serde(default)]
     pub observe: String,
@@ -331,6 +336,22 @@ fn prod_preview_blocking(
             width: req.width,
             height: req.height,
         }),
+        // V3-03/2.1：中间倍率——按 x/y + region 尺寸取成片矩形，缩放到 width×height 物理像素。
+        "scaled" => {
+            if req.region_width == 0 || req.region_height == 0 {
+                return Err(ServiceError::Fault("invalid_scaled_region"));
+            }
+            RenderTarget::Scaled {
+                region: PixelRegion {
+                    x: req.x,
+                    y: req.y,
+                    width: req.region_width,
+                    height: req.region_height,
+                },
+                width: req.width,
+                height: req.height,
+            }
+        }
         _ => return Err(ServiceError::Fault("unknown_view_mode")),
     };
     let observation = match req.mode.as_str() {

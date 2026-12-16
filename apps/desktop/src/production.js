@@ -65,6 +65,13 @@ import { createSettleGuard } from "./gesture_settle.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
 import {
+  fitZoom as computeFitZoom,
+  regionForZoom,
+  panAfterZoom,
+  pointerAnchor,
+  clampZoom,
+} from "./zoom_view.js";
+import {
   SRGB as DISPLAY_SRGB,
   chooseDisplayTarget,
   createDisplayMode,
@@ -627,8 +634,10 @@ const state = {
   geometryReport: null,
   composition: null,
   compositionMode: "fit",
-  // 视图模式：适窗 / 100%。切换入口在画布边缘（D2），不再是顶栏下拉。
+  // 视图模式：适窗 / 100% / custom（V3-03/2.1 中间倍率）。切换入口在画面浮动条。
   view: "fit",
+  // 中间倍率：目标物理像素 / 成片像素（1=100%）；pan 仍是成片 O 网格左上角。
+  zoom: 1,
   // 构图工具：比例锁只在本次操作生效，不入档；拉水平是一次两点手势
   cropAspect: "",
   levelling: false,
@@ -1305,6 +1314,12 @@ async function setView(view) {
   if (state.tool === "crop") return; // 裁剪工具下视图切换已禁用
   await invalidateContext();
   state.view = view;
+  // V3-03/2.1：切到固定档时同步 zoom 读数；从 custom 回 fit/100% 保留 pan 作为查看中心。
+  if (view === "full100") state.zoom = 1;
+  else if (view === "fit" && state.geometryReport?.after) {
+    const vp = resizeSurfaces();
+    state.zoom = computeFitZoom(outputSize(state.geometryReport.after), vp);
+  }
   syncViewTabs();
   state.lastFrameSeq = 0;
   clearError();
@@ -1315,6 +1330,34 @@ function syncViewTabs() {
   for (const btn of document.querySelectorAll("[data-view-tab]")) {
     btn.dataset.active = btn.dataset.viewTab === state.view ? "1" : "0";
   }
+  const zoomEl = document.getElementById("zoom-input");
+  if (zoomEl && document.activeElement !== zoomEl) {
+    zoomEl.value = `${Math.round(state.zoom * 100)}%`;
+  }
+}
+
+/** V3-03/2.1：设置中间倍率（view=custom），以画布中心或指针为锚点保持成片位置。 */
+async function setZoom(nextZoom, anchor = null) {
+  if (state.tool === "crop" || !state.sourceId) return;
+  const composition = state.geometryReport?.after;
+  if (!composition) return;
+  const vp = resizeSurfaces();
+  const output = outputSize(composition);
+  const minZ = computeFitZoom(output, vp);
+  const z = clampZoom(nextZoom, minZ);
+  const before = state.zoom;
+  // 从 fit 进入时 pan 可能是整幅左上(0,0)，先把可见中心对到画布中心再缩放。
+  const pan = state.view === "fit"
+    ? { x: Math.max(0, (output.width - vp.width / Math.max(before, minZ)) / 2),
+        y: Math.max(0, (output.height - vp.height / Math.max(before, minZ)) / 2) }
+    : state.pan;
+  const next = panAfterZoom(pan, before, z, vp, anchor);
+  state.pan = next;
+  state.zoom = z;
+  state.view = "custom";
+  syncViewTabs();
+  state.lastFrameSeq = 0;
+  await requestPreview();
 }
 
 /** 构图工具条：角度值始终从候选文档回读（不另存一份）；可用性由锁与工具态共同决定。 */
@@ -2110,6 +2153,22 @@ function targetPlan(vp, report) {
       origin: { x: region.x, y: region.y },
     };
   }
+  if (state.view === "custom") {
+    // V3-03/2.1：成片坐标的可见矩形按倍率取样，缩放到画布物理尺寸。
+    // pan 是成片左上角；region 是取样矩形，grid 是输出物理尺寸（预览目标）。
+    const region = regionForZoom(output, vp, state.pan, state.zoom);
+    state.pan.x = region.x;
+    state.pan.y = region.y;
+    return {
+      mode: "scaled",
+      observe: "after",
+      composition,
+      // grid 用成片取样矩形：frameMapping 的 scale=画布物理/成片=倍率，命中测试才对齐。
+      grid: { width: region.width, height: region.height },
+      origin: { x: region.x, y: region.y },
+      region: { width: region.width, height: region.height },
+    };
+  }
   // FIX08/R03：从变换过的合成层返回修边时，取未叠层变换的工具帧，落笔才落在正确 S 坐标。
   const edgeTool = state.tool === "gradient"
     && (state.localTool === "brush" || isAutoKind(state.localTool))
@@ -2181,6 +2240,10 @@ async function requestPreview() {
       // Fit／观察配方的目标尺寸是画布设备像素，不是源尺寸：把 grid 当目标送过去，
       // 大图会按原始分辨率出帧，回来又被"帧比画布大"拒掉，画面永远空白（2026-12-03 真 GUI 复跑发现）。
       ...previewTarget(plan.mode, plan.grid, vp),
+      // V3-03/2.1：scaled 档额外带成片取样矩形尺寸（width/height 已是输出物理像素）。
+      ...(plan.region
+        ? { regionWidth: plan.region.width, regionHeight: plan.region.height }
+        : {}),
       ...displayReqFields(),
     };
     const requestedDisplay = { ...displayReqFields() };
@@ -3215,17 +3278,64 @@ window.addEventListener("keydown", async (event) => {
   await invalidateContext();
 });
 
-canvas.addEventListener("wheel", async (event) => {
-  if (state.view !== "full100" || state.compare || state.tool === "crop") return;
+// V3-03/2.1：空格抓手——按住空格在画布上拖动即平移（非适窗档），松开还原。
+// 捕获阶段拦截，避免落到裁剪/局部等工具的 pointerdown；只在 spaceHeld 时生效。
+let spaceHeld = false;
+let handDrag = null;
+window.addEventListener("keydown", (event) => {
+  const tag = event.target?.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || event.target?.isContentEditable;
+  if (event.code === "Space" && !typing && !state.compare) {
+    spaceHeld = true;
+    event.preventDefault(); // 空格抓手不触发页面滚动/按钮
+  }
+});
+window.addEventListener("keyup", (event) => {
+  if (event.code === "Space") { spaceHeld = false; handDrag = null; }
+});
+window.addEventListener("blur", () => { spaceHeld = false; handDrag = null; });
+canvas.addEventListener("pointerdown", (event) => {
+  if (!spaceHeld || state.view === "fit") return;
+  event.stopImmediatePropagation();
   event.preventDefault();
-  const scale = canvas.width / (canvas.clientWidth || 1);
-  const composed = state.geometryReport?.after
-    ? outputSize(state.geometryReport.after)
-    : composedSize(state.size, current().crop);
-  const nx = Math.round(state.pan.x + event.deltaX * scale);
-  const ny = Math.round(state.pan.y + event.deltaY * scale);
-  state.pan.x = Math.max(0, Math.min(Math.max(0, composed.width - canvas.width), nx));
-  state.pan.y = Math.max(0, Math.min(Math.max(0, composed.height - canvas.height), ny));
+  canvas.setPointerCapture(event.pointerId);
+  handDrag = { x: event.clientX, y: event.clientY };
+}, true);
+canvas.addEventListener("pointermove", (event) => {
+  if (!handDrag) return;
+  event.stopImmediatePropagation();
+  const dpr = window.devicePixelRatio || 1;
+  const z = state.view === "full100" ? 1 : state.zoom;
+  state.pan.x = Math.max(0, state.pan.x - ((event.clientX - handDrag.x) * dpr) / z);
+  state.pan.y = Math.max(0, state.pan.y - ((event.clientY - handDrag.y) * dpr) / z);
+  handDrag = { x: event.clientX, y: event.clientY };
+  void requestPreview();
+}, true);
+canvas.addEventListener("pointerup", (event) => {
+  if (!handDrag) return;
+  event.stopImmediatePropagation();
+  handDrag = null;
+}, true);
+
+canvas.addEventListener("wheel", async (event) => {
+  if (state.compare || state.tool === "crop") return;
+  if (state.view === "fit") return; // 适窗档轮子不动（要缩放先点倍率）
+  event.preventDefault();
+  // V3-03/2.1：触控板捏合/⌘+滚轮 = 以指针为锚点缩放；普通滚轮 = 平移。
+  if (event.ctrlKey || event.metaKey) {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const anchor = pointerAnchor(canvas, rect, event.clientX, event.clientY, dpr);
+    const factor = Math.exp(-event.deltaY * 0.002);
+    await setZoom(state.zoom * factor, anchor);
+    return;
+  }
+  // 平移：pan 是成片坐标，物理位移除以当前倍率。边界由 targetPlan 的 clamp 收口。
+  state.pan.x += event.deltaX / (state.view === "full100" ? 1 : state.zoom);
+  state.pan.y += event.deltaY / (state.view === "full100" ? 1 : state.zoom);
+  // 负 pan 直接收口到 0；上界由 targetPlan 的 regionForZoom/clampOutputRegion 按新画布钳制。
+  state.pan.x = Math.max(0, state.pan.x);
+  state.pan.y = Math.max(0, state.pan.y);
   await requestPreview();
 }, { passive: false });
 
@@ -3550,8 +3660,16 @@ document.getElementById("redo").addEventListener("click", doRedo);
 
 // 窄窗下撤销／重做仍可键盘操作：⌘Z / ⇧⌘Z（D2）。折起的控件不接收焦点，这里在窗口层接。
 window.addEventListener("keydown", (event) => {
-  // UI03 D3：确认窗／网格打开时，全局撤销不得穿透到被盖住的编辑。
+  // UI03 D3：确认窗／网格打开时，全局快捷键不得穿透到被盖住的编辑。
   if (state.topLayer) return;
+  // V3-03/2.1：⌘0 适窗、⌘1 100%（design「用 ⌘0/⌘1」）。
+  if ((event.metaKey || event.ctrlKey) && (event.key === "0" || event.key === "1")) {
+    const tag = event.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    event.preventDefault();
+    setView(event.key === "0" ? "fit" : "full100").catch((error) => fail(error?.message || String(error)));
+    return;
+  }
   if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "z") return;
   const enabled = state.historyOn ?? { undo: false, redo: false };
   if (event.shiftKey) {
@@ -3619,11 +3737,33 @@ saveRetryBtn.addEventListener("click", async () => {
 for (const btn of document.querySelectorAll("[data-view-tab]")) {
   btn.addEventListener("click", () => setView(btn.dataset.viewTab).catch((error) => fail(error?.message || String(error))));
 }
-// V3-03/2.1：浮动缩放条 −/＋ 接真实两档视图，标签由 syncViewTabs 高亮当前档。
-document.getElementById("view-out")?.addEventListener("click", () =>
-  setView("fit").catch((error) => fail(error?.message || String(error))));
-document.getElementById("view-in")?.addEventListener("click", () =>
-  setView("full100").catch((error) => fail(error?.message || String(error))));
+// V3-03/2.1：浮动缩放条 −/＋ 按倍率阶梯缩放（0.5/0.75/1/1.5/2/4…），倍率框可直接输入。
+const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
+function stepZoom(direction) {
+  const cur = state.zoom;
+  const next = direction > 0
+    ? (ZOOM_STEPS.find((z) => z > cur + 1e-3) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1])
+    : ([...ZOOM_STEPS].reverse().find((z) => z < cur - 1e-3) ?? ZOOM_STEPS[0]);
+  setZoom(next).catch((error) => fail(error?.message || String(error)));
+}
+document.getElementById("view-out")?.addEventListener("click", () => stepZoom(-1));
+document.getElementById("view-in")?.addEventListener("click", () => stepZoom(1));
+document.getElementById("zoom-input")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  const text = String(event.currentTarget.value).trim().replace(/%$/, "");
+  const value = Number(text) / 100;
+  if (!Number.isFinite(value) || value <= 0) {
+    fail("倍率无效，请输入如 150%");
+    event.currentTarget.value = `${Math.round(state.zoom * 100)}%`;
+    return;
+  }
+  setZoom(value).catch((error) => fail(error?.message || String(error)));
+  event.currentTarget.blur();
+});
+document.getElementById("zoom-input")?.addEventListener("blur", (event) => {
+  // 失焦后按当前倍率重新格式化（回车输入纯数字后显示成 150%）。
+  event.currentTarget.value = `${Math.round(state.zoom * 100)}%`;
+});
 
 // V3-03/3.1：「文件与色彩」详情浮层 + 无声明 JPEG 的输入配置入口。
 const colorInfoOpen = document.getElementById("color-info-open");

@@ -182,9 +182,9 @@ impl InputFootprint {
 /// 完整块只为后续复用而计算，缓存键必须带它，避免同输出尺寸但不同采样格误命中。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SamplingGrid {
-    /// 目标类型标签（`full` / `region` / `fit`）。
+    /// 目标类型标签（`full` / `region` / `fit` / `scaled`）。
     pub kind: &'static str,
-    /// Fit 的完整输出格；其余目标为 `None`。
+    /// Fit / Scaled 的完整输出格；其余目标为 `None`。
     pub fit_extent: Option<Extent>,
 }
 
@@ -200,8 +200,12 @@ impl SamplingGrid {
                 kind: "region",
                 fit_extent: None,
             },
-            RenderTarget::Fit { .. } => Self {
-                kind: "fit",
+            RenderTarget::Scaled { .. } | RenderTarget::Fit { .. } => Self {
+                kind: if matches!(target, RenderTarget::Scaled { .. }) {
+                    "scaled"
+                } else {
+                    "fit"
+                },
                 fit_extent: Some(fit_extent),
             },
         }
@@ -211,6 +215,8 @@ impl SamplingGrid {
     #[must_use]
     pub fn canonical(&self) -> String {
         match self.fit_extent {
+            // V3-03/2.1：Scaled 与 Fit 输出尺寸可能相同但取样区域不同，缓存键必须区分。
+            Some(e) if self.kind == "scaled" => format!("scaled:{}x{}", e.width, e.height),
             Some(e) => format!("fit:{}x{}", e.width, e.height),
             None => self.kind.to_string(),
         }
@@ -233,7 +239,9 @@ pub fn tile_grid_for(
 ) -> Result<TileGrid, crate::DocumentError> {
     let domain = match plan.target {
         RenderTarget::Full | RenderTarget::Region(_) => plan.output_extent(source)?,
-        RenderTarget::Fit { width, height } => Extent::new(width, height),
+        RenderTarget::Scaled { width, height, .. } | RenderTarget::Fit { width, height } => {
+            Extent::new(width, height)
+        }
     };
     TileGrid::new(domain, tile_width, tile_height).ok_or(crate::DocumentError::LocalGeometry)
 }
@@ -334,7 +342,9 @@ fn tile_in_grid(
 ) -> Result<PixelRegion, crate::DocumentError> {
     let output = match plan.target {
         RenderTarget::Region(_) | RenderTarget::Full => tile,
-        RenderTarget::Fit { .. } => {
+        // Scaled 与 Fit 同为缩放取样：块映射同走 fit_region_to_output（实际块缓存
+        // 在服务侧对 Scaled 关闭，此臂仅为穷尽匹配保持一致语义）。
+        RenderTarget::Scaled { .. } | RenderTarget::Fit { .. } => {
             fit_region_to_output(tile, plan.output_extent(source)?, geometry.output())
         }
     };

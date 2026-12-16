@@ -258,6 +258,12 @@
     }
     #view-toggle button:hover:not(:disabled) { background: var(--canvas-ctl); }
     #view-toggle button[data-active="1"] { background: var(--canvas-ctl-active); color: #ffffff; }
+    /* V3-03/2.1：倍率输入框——直接输入如 150% 回车确认 */
+    #view-toggle .zoom-input {
+      width: 54px; height: 24px; padding: 0 4px; border: 0; border-radius: 6px;
+      background: var(--canvas-ctl); color: var(--canvas-text); font-size: 12px;
+      text-align: center; font-variant-numeric: tabular-nums;
+    }
     #view-toggle #color-info-open {
       margin-left: 4px; border-left: 1px solid rgba(255, 255, 255, 0.14);
       border-radius: 0 12px 12px 0;

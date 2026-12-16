@@ -2181,3 +2181,196 @@ fn lens_grid_coord_maps_o_through_letterbox_rect() {
     assert!((gx1 - 29.5).abs() < 1e-4, "右缘应贴带右界: {gx1}");
     assert!((gy1 - 19.5).abs() < 1e-4, "下缘应贴带下界: {gy1}");
 }
+
+#[test]
+fn v303_scaled_target_samples_a_sub_region_into_physical_pixels() {
+    // V3-03/2.1：中间倍率——把成片的一块区域取样到任意物理尺寸，
+    // 缩小（>region）与放大（<region）都复用同一 area-sampling 算子。
+    let src = asymmetric(8, 8);
+    let region = PixelRegion {
+        x: 2,
+        y: 2,
+        width: 4,
+        height: 4,
+    };
+    // 1:1 的 Region 作为参照：4×4 的源块被照搬
+    let one_to_one = execute(&src, &RenderTarget::Region(region), ALL).unwrap();
+    // Scaled 取样同一区域、输出仍是 4×4：应与 1:1 逐字节一致（无钻位）
+    let same = execute(
+        &src,
+        &RenderTarget::Scaled {
+            region,
+            width: 4,
+            height: 4,
+        },
+        ALL,
+    )
+    .unwrap();
+    assert_eq!((same.width(), same.height()), (4, 4));
+    assert_eq!(same.as_slice(), one_to_one.as_slice());
+
+    // 放大到 8×8：每源像素覆盖 2×2 输出，值不变（阶梯保持，细节来自该成片区域）
+    let up = execute(
+        &src,
+        &RenderTarget::Scaled {
+            region,
+            width: 8,
+            height: 8,
+        },
+        ALL,
+    )
+    .unwrap();
+    assert_eq!((up.width(), up.height()), (8, 8));
+    let p = |img: &WorkingImage, x, y| img.pixel(x, y).unwrap_or([0.0; 4]);
+    for y in 0..4 {
+        for x in 0..4 {
+            let expected = p(&one_to_one, x, y);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let got = p(&up, x * 2 + dx, y * 2 + dy);
+                    for (c, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+                        assert!(
+                            (g - e).abs() <= 1e-4,
+                            "放大块 ({x},{y})+({dx},{dy}) 通道 {c}: {g} vs {e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 缩小到 2×2：每输出像素覆盖 2×2 源块，值等于该块的面积平均
+    let down = execute(
+        &src,
+        &RenderTarget::Scaled {
+            region,
+            width: 2,
+            height: 2,
+        },
+        ALL,
+    )
+    .unwrap();
+    assert_eq!((down.width(), down.height()), (2, 2));
+    let avg2 = |ox: u32, oy: u32, c: usize| -> f32 {
+        let mut s = 0.0;
+        for dy in 0..2 {
+            for dx in 0..2 {
+                s += p(&one_to_one, ox * 2 + dx, oy * 2 + dy)[c];
+            }
+        }
+        s / 4.0
+    };
+    for oy in 0..2 {
+        for ox in 0..2 {
+            let got = p(&down, ox, oy);
+            for (c, g) in got.iter().enumerate() {
+                let avg = avg2(ox, oy, c);
+                assert!(
+                    (g - avg).abs() <= 1e-3,
+                    "缩小块 ({ox},{oy}) 通道 {c}: {g} vs {avg}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn v303_scaled_target_rejects_out_of_bounds_and_zero_size() {
+    let src = asymmetric(8, 8);
+    let outside = PixelRegion {
+        x: 6,
+        y: 6,
+        width: 4,
+        height: 4,
+    };
+    assert!(
+        execute(
+            &src,
+            &RenderTarget::Scaled {
+                region: outside,
+                width: 4,
+                height: 4,
+            },
+            ALL
+        )
+        .is_err()
+    );
+    let zero_out = PixelRegion {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+    };
+    assert!(
+        execute(
+            &src,
+            &RenderTarget::Scaled {
+                region: zero_out,
+                width: 0,
+                height: 4,
+            },
+            ALL
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn v303_scaled_target_translates_cropped_region_to_source() {
+    // 裁后 O 网格上的 Scaled 取样：区域先按裁后坐标校验、平移回源，再缩放。
+    let src = asymmetric(8, 6);
+    let crop = CropRect {
+        x: 3,
+        y: 2,
+        width: 5,
+        height: 4,
+    };
+    let composition = Composition {
+        framing: Framing::NEUTRAL,
+        crop: Some(crop),
+        local_regions: Vec::new(),
+        repair_spots: Vec::new(),
+        analysis: None,
+        person: None,
+        auto_masks: Vec::new(),
+        composition: None,
+        film: None,
+        lens: None,
+    };
+    let full = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
+    let region = PixelRegion {
+        x: 1,
+        y: 1,
+        width: 4,
+        height: 2,
+    };
+    // 参照：整幅成片 → 在成片上缩放同一区域到 8×4
+    let expected = execute(
+        &full,
+        &RenderTarget::Scaled {
+            region,
+            width: 8,
+            height: 4,
+        },
+        ALL,
+    )
+    .unwrap();
+    // 实际：直接从源 + 裁剪构图，用 O 网格区域取样到同样尺寸
+    let got = execute_composed(
+        &src,
+        &composition,
+        &RenderTarget::Scaled {
+            region,
+            width: 8,
+            height: 4,
+        },
+        ALL,
+    )
+    .unwrap();
+    assert_eq!((got.width(), got.height()), (8, 4));
+    assert_eq!(
+        got.as_slice(),
+        expected.as_slice(),
+        "带裁剪的 Scaled 取样必须与先裁后缩放逐字节一致"
+    );
+}

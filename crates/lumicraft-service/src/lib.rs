@@ -1908,6 +1908,29 @@ impl EditorService {
                 _lease: None,
             });
         }
+        // V3-03/2.1：Scaled 目标的块网格域是物理输出格，warp 的分块足迹按 O 格假设，
+        // 二者口径不同；走完整 O 格生产者（execute_plan→execute_lens_plan→Scaled 臂），
+        // 与胶片/合成路径同一保证，不在错误网格上按块取片。
+        if matches!(plan.target, RenderTarget::Scaled { .. }) && plan.recipe().has_effective_warp()
+        {
+            let stages = SourceStages::of(&plan, &working.image).map(|stages| match cancel {
+                Some(check) => stages.with_cancel(check),
+                None => stages,
+            });
+            let src = Extent::new(working.image.width(), working.image.height());
+            let full = plan.output_extent(src)?;
+            let temp = lumicraft_core::target_temp_bytes(&plan.target, (full.width, full.height))?;
+            let _scratch = self.lease_source_scratch(&plan, stages.as_ref(), temp)?;
+            return Ok(RenderedWork {
+                image: execute_plan_with_stages(
+                    &plan,
+                    &working.image,
+                    self.budget.config().max_pixels,
+                    stages.as_ref(),
+                )?,
+                _lease: None,
+            });
+        }
         if plan.recipe().has_effective_warp() {
             if matches!(plan.target, RenderTarget::Fit { .. }) {
                 return self.render_warp_fit(&plan, &working.image, cancel);
@@ -2228,7 +2251,8 @@ impl EditorService {
         let target_window = match plan.target {
             RenderTarget::Full => None,
             RenderTarget::Region(region) => Some(region),
-            RenderTarget::Fit { .. } => return Ok(None),
+            // Scaled 是子区域缩放取样，与 Fit 一样不走逐块缓存（避免缩放后块键错配）。
+            RenderTarget::Scaled { .. } | RenderTarget::Fit { .. } => return Ok(None),
         };
         let source = Extent::new(working.image.width(), working.image.height());
         let warp = plan.recipe().has_effective_warp();

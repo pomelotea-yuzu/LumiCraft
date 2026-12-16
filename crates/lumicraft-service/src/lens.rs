@@ -160,6 +160,15 @@ impl EditorService {
             RenderTarget::Region(r) => {
                 json!({"mode": "region", "x": r.x, "y": r.y, "width": r.width, "height": r.height})
             }
+            RenderTarget::Scaled {
+                region,
+                width,
+                height,
+            } => json!({
+                "mode": "scaled", "x": region.x, "y": region.y,
+                "regionWidth": region.width, "regionHeight": region.height,
+                "outWidth": width, "outHeight": height,
+            }),
         };
         let execution = NEXT_EXECUTION.fetch_add(1, Ordering::Relaxed);
         Some(LensTrace {

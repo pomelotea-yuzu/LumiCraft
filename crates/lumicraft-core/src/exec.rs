@@ -428,6 +428,7 @@ pub fn target_extent(source: (u32, u32), target: &RenderTarget) -> (u32, u32) {
     match target {
         RenderTarget::Full => source,
         RenderTarget::Region(r) => (r.width, r.height),
+        RenderTarget::Scaled { width, height, .. } => (*width, *height),
         RenderTarget::Fit { width, height } => fit_extent(
             source,
             (*width).min(source.0.max(1)),
@@ -479,13 +480,18 @@ pub fn target_temp_bytes(target: &RenderTarget, full_extent: (u32, u32)) -> Resu
     let (out_w, out_h) = match target {
         RenderTarget::Full => full_extent,
         RenderTarget::Region(region) => (region.width, region.height),
-        RenderTarget::Fit { width, height } => (*width, *height),
+        RenderTarget::Scaled { width, height, .. } | RenderTarget::Fit { width, height } => {
+            (*width, *height)
+        }
     };
     let pixels = u64::from(out_w)
         .checked_mul(u64::from(out_h))
         .ok_or(ExecError::Overflow)?;
     let mut total = pixels.checked_mul(16).ok_or(ExecError::Overflow)?;
-    if matches!(target, RenderTarget::Fit { .. }) {
+    if matches!(
+        target,
+        RenderTarget::Fit { .. } | RenderTarget::Scaled { .. }
+    ) {
         total = total
             .checked_add(fit_band_peak_bytes(out_w, out_h)?)
             .ok_or(ExecError::Overflow)?;
@@ -983,6 +989,18 @@ fn sample_o_to_target(
             .map_err(ExecError::Analysis)?;
             take_window(&o_frame, region, &local, SampleStage::NONE)
         }
+        RenderTarget::Scaled {
+            region,
+            width,
+            height,
+        } => {
+            // V3-03/2.1：从成片 O 网格取 region，缩放到物理像素 (width,height)。
+            // 复用 Fit 的 area-sampling 算子；local/stage 为空（film 已在上面施加）。
+            let base = (o_frame.width(), o_frame.height());
+            let local = LocalOps::compile_with_all(&[], base, &[], &[], None)
+                .map_err(ExecError::Analysis)?;
+            scale_window(&o_frame, region, (width, height), &local, SampleStage::NONE)
+        }
         RenderTarget::Fit { width, height } => {
             let base = (o_frame.width(), o_frame.height());
             let out = fit_extent(base, width, height);
@@ -1452,6 +1470,10 @@ fn execute_with(
     clippy::manual_option_as_slice,
     reason = "Option<&Binding> 需转成 &[&Binding] 或空切片，现有写法跨编译器稳定"
 )]
+#[allow(
+    clippy::too_many_lines,
+    reason = "V3-03/2.1：新增 Scaled 目标的两个取样分支后超过 100 行，四目标共用同一份执行入口"
+)]
 fn execute_with_units(
     input: &WorkingImage,
     composition: &Composition,
@@ -1519,6 +1541,15 @@ fn execute_with_units(
                 require_budget((region.width, region.height), max_pixels)?;
                 return take_window(input, *region, &local, SampleStage::NONE);
             }
+            RenderTarget::Scaled {
+                region,
+                width,
+                height,
+            } => {
+                validate_region(*region, bounds)?;
+                require_budget((*width, *height), max_pixels)?;
+                return scale_window(input, *region, (*width, *height), &local, SampleStage::NONE);
+            }
             RenderTarget::Fit { width, height } => {
                 let out = fit_extent(bounds, *width, *height);
                 if out == bounds {
@@ -1551,6 +1582,27 @@ fn execute_with_units(
             match stages {
                 Some(stages) => take_window_detail(input, in_source, &local, stage, stages),
                 None => take_window(input, in_source, &local, stage),
+            }
+        }
+        RenderTarget::Scaled {
+            region,
+            width,
+            height,
+        } => {
+            // O 网格区域先校验再平移回源网格，与 Region 同口径；再按目标尺寸缩放。
+            validate_region(*region, (frame.width, frame.height))?;
+            let in_source = PixelRegion {
+                x: frame.x + region.x,
+                y: frame.y + region.y,
+                width: region.width,
+                height: region.height,
+            };
+            require_budget((*width, *height), max_pixels)?;
+            match stages {
+                Some(stages) => {
+                    scale_window_detail(input, in_source, (*width, *height), &local, stage, stages)
+                }
+                None => scale_window(input, in_source, (*width, *height), &local, stage),
             }
         }
         RenderTarget::Fit { width, height } => {
@@ -1750,6 +1802,34 @@ fn execute_rotated(
             require_budget((region.width, region.height), max_pixels)?;
             sample_rotated(
                 input, &geometry, *region, local, stage, stages, max_pixels, warp,
+            )
+        }
+        RenderTarget::Scaled {
+            region,
+            width,
+            height,
+        } => {
+            // V3-03/2.1 旋转构图中间倍率：先在 O 网格按 region 取 1:1（保留所有阶段与形变），
+            // 再把结果缩放到目标物理像素。与目标无旋转路径语义一致（先阶段后重采样）。
+            validate_region(*region, (output.width, output.height))?;
+            require_budget((*width, *height), max_pixels)?;
+            let sampled = sample_rotated(
+                input, &geometry, *region, local, stage, stages, max_pixels, warp,
+            )?;
+            let base = (sampled.width(), sampled.height());
+            let empty = LocalOps::compile_with_all(&[], base, &[], &[], None)
+                .map_err(ExecError::Analysis)?;
+            scale_window(
+                &sampled,
+                PixelRegion {
+                    x: 0,
+                    y: 0,
+                    width: base.0,
+                    height: base.1,
+                },
+                (*width, *height),
+                &empty,
+                SampleStage::NONE,
             )
         }
         RenderTarget::Fit { width, height } => {
