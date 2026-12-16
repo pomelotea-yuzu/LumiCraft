@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use lumicraft_core::{EditDocument, ImageVersions};
 
-use crate::archive::{Archive, ArchiveError, SourceBinding};
+use crate::archive::{Archive, ArchiveError, HistoryPosition, HistoryStepRecord, SourceBinding};
 
 /// 队列里的一次保存待办。
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +29,16 @@ pub struct SaveTask {
     pub revision: u64,
     pub document: EditDocument,
     pub versions: ImageVersions,
+    /// V3-02：与文档同事务落盘的历史步骤与位置。留空的对象路径不带历史。
+    pub history: Option<TaskHistory>,
+}
+
+/// 一次保存携带的历史负载。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskHistory {
+    /// 可落盘的完整步骤集合（当前步 + 两栈引用的所有步骤）。
+    pub steps: Vec<HistoryStepRecord>,
+    pub position: HistoryPosition,
 }
 
 /// 对外可见的保存状态。UI 只显示这四种加上"未接入存档"。
@@ -186,9 +196,23 @@ impl SaveQueue {
         document: &EditDocument,
         versions: &ImageVersions,
     ) -> bool {
+        self.enqueue_with_history(binding, variant_id, revision, document, versions, None)
+    }
+
+    /// V3-02：带历史入队；合并时新待办替换同目标旧待办，历史随之一起更新。
+    pub fn enqueue_with_history(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        revision: u64,
+        document: &EditDocument,
+        versions: &ImageVersions,
+        history: Option<TaskHistory>,
+    ) -> bool {
         let mut q = self.lock();
-        let queued =
-            Self::enqueue_locked(&mut q, binding, variant_id, revision, document, versions);
+        let queued = Self::enqueue_locked(
+            &mut q, binding, variant_id, revision, document, versions, history,
+        );
         if queued {
             self.changed.notify_all();
         }
@@ -202,6 +226,7 @@ impl SaveQueue {
         revision: u64,
         document: &EditDocument,
         versions: &ImageVersions,
+        history: Option<TaskHistory>,
     ) -> bool {
         if revision == 0 {
             return false;
@@ -225,6 +250,7 @@ impl SaveQueue {
             revision,
             document: document.clone(),
             versions: versions.clone(),
+            history,
         });
         q.confirmed = Some(revision);
         q.last_failure = None;
@@ -464,7 +490,9 @@ impl SaveQueue {
             q.failure_token = None;
             q.last_failure = None;
             q.pending.push_front(task);
-        } else if !Self::enqueue_locked(&mut q, binding, variant_id, revision, document, versions) {
+        } else if !Self::enqueue_locked(
+            &mut q, binding, variant_id, revision, document, versions, None,
+        ) {
             return false;
         }
         self.changed.notify_all();
@@ -656,12 +684,16 @@ impl SaveWorker {
                         Some(task) => {
                             let variant =
                                 (!task.variant_id.is_empty()).then_some(task.variant_id.as_str());
-                            let result = archive.save_variant(
+                            let history = task.history.as_ref().map(|h| {
+                                (task.variant_id.as_str(), h.steps.as_slice(), &h.position)
+                            });
+                            let result = archive.save_variant_history(
                                 &task.binding,
                                 variant,
                                 task.revision,
                                 &task.document,
                                 &task.versions,
+                                history,
                             );
                             if let Err(error) = &result {
                                 // 写失败不能静默：step 详情只进 stderr，不进状态码。
@@ -682,12 +714,17 @@ impl SaveWorker {
                 // 停机前把已排队且能写的最后一版写完（安全退出，不静默丢编辑）
                 while let Some(task) = worker_queue.take_next() {
                     let variant = (!task.variant_id.is_empty()).then_some(task.variant_id.as_str());
-                    let result = archive.save_variant(
+                    let history = task
+                        .history
+                        .as_ref()
+                        .map(|h| (task.variant_id.as_str(), h.steps.as_slice(), &h.position));
+                    let result = archive.save_variant_history(
                         &task.binding,
                         variant,
                         task.revision,
                         &task.document,
                         &task.versions,
+                        history,
                     );
                     worker_queue.complete(
                         task.id,

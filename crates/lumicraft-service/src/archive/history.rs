@@ -1,0 +1,560 @@
+//! V3-02 · 版本内历史步骤、历史位置与命名保存点。
+//!
+//! `photo_edit` 仍只保存**一份当前确认文档**；本模块在同一个写事务里额外保存可回读的
+//! 近期步骤与当前位置，让重开后能继续撤销／重做。三条边界：
+//! 1. 步骤 ID 只在版本内有意义，与写入凭据（revision／token）分开：撤销到旧步复用其
+//!    文档和 ID，但每次落盘仍换新的revision／token。
+//! 2. 历史步骤是不可变记录，一旦被位置或保存点引用就不再原地改写；清理只能回收
+//!    当前步、两栈、保存点与在用快照都不再引用的内容。
+//! 3. 无法解释的历史不猜：整段历史读不回时只恢复到当前文档，不伪造栈、不静默覆盖。
+//!
+//! SQL 值都来自本构建写入的列或稳定 ID，错误分类由 [`ArchiveError`] 承载。
+
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines
+)]
+
+use rusqlite::{OptionalExtension, params};
+
+use super::{Archive, ArchiveError, Connection, SourceBinding};
+use lumicraft_core::{DOCUMENT_SCHEMA_VERSION, EditDocument, ImageVersions};
+
+/// 历史表随 `user_version=11` 的同一事务建立，新库直建走同一 SQL，幂等可重复执行。
+pub(crate) const HISTORY_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS edit_step (
+    step_id TEXT NOT NULL,
+    variant_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    document_schema INTEGER NOT NULL,
+    image_versions TEXT NOT NULL,
+    document TEXT NOT NULL,
+    content_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (variant_id, step_id)
+);
+CREATE INDEX IF NOT EXISTS edit_step_order ON edit_step (variant_id, ordinal);
+CREATE TABLE IF NOT EXISTS history_position (
+    variant_id TEXT PRIMARY KEY,
+    current_step_id TEXT NOT NULL,
+    undo_stack TEXT NOT NULL,
+    redo_stack TEXT NOT NULL,
+    next_step INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    revision_token TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS save_point (
+    point_id TEXT PRIMARY KEY,
+    variant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (variant_id, name)
+);
+CREATE INDEX IF NOT EXISTS save_point_variant ON save_point (variant_id);
+";
+
+/// 一个可落盘的历史步骤。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryStepRecord {
+    pub step_id: String,
+    pub revision: u64,
+    pub document: EditDocument,
+    pub versions: ImageVersions,
+    pub content_key: String,
+}
+
+/// 落盘的历史位置：当前步骤、按顺序排列的撤销／重做步骤 ID 与下一步序号。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryPosition {
+    pub current_step_id: String,
+    pub undo: Vec<String>,
+    pub redo: Vec<String>,
+    pub next_step: u64,
+}
+
+/// 从存档读回的一整套历史：当前步之外还带可恢复的撤销／重做步骤。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistorySnapshot {
+    pub position: HistoryPosition,
+    pub current: HistoryStepRecord,
+    pub undo: Vec<HistoryStepRecord>,
+    pub redo: Vec<HistoryStepRecord>,
+    pub save_points: Vec<SavePointRecord>,
+}
+
+/// 命名保存点。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavePointRecord {
+    pub point_id: String,
+    pub name: String,
+    pub step_id: String,
+    pub created_at: i64,
+}
+
+impl Archive {
+    /// 在既有写事务内落盘一整套历史：先写步骤（按 ID 幂等），再写位置。
+    ///
+    /// 调用方必须已经在同一事务里写过 `photo_edit` 的当前文档与修订。
+    pub(crate) fn write_history_in(
+        tx: &rusqlite::Transaction<'_>,
+        binding: &SourceBinding,
+        variant_id: &str,
+        revision: u64,
+        revision_token: &str,
+        steps: &[HistoryStepRecord],
+        position: &HistoryPosition,
+    ) -> Result<(), ArchiveError> {
+        let now = super::now_seconds();
+        for (ordinal, step) in steps.iter().enumerate() {
+            let json = step
+                .document
+                .to_json()
+                .map_err(|_| ArchiveError::Write("history_step_encode"))?;
+            let versions = serde_json::to_string(&step.versions)
+                .map_err(|_| ArchiveError::Write("history_versions"))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO edit_step (
+                     step_id, variant_id, ordinal, revision, document_schema,
+                     image_versions, document, content_key, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    step.step_id,
+                    variant_id,
+                    ordinal as i64,
+                    step.revision as i64,
+                    i64::from(step.document.schema),
+                    versions,
+                    json,
+                    step.content_key,
+                    now,
+                ],
+            )
+            .map_err(|_| ArchiveError::Write("history_step_insert"))?;
+        }
+        let undo = serde_json::to_string(&position.undo)
+            .map_err(|_| ArchiveError::Write("history_undo_encode"))?;
+        let redo = serde_json::to_string(&position.redo)
+            .map_err(|_| ArchiveError::Write("history_redo_encode"))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO history_position (
+                 variant_id, current_step_id, undo_stack, redo_stack,
+                 next_step, revision, revision_token, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                variant_id,
+                position.current_step_id,
+                undo,
+                redo,
+                position.next_step as i64,
+                revision as i64,
+                revision_token,
+                now,
+            ],
+        )
+        .map_err(|_| ArchiveError::Write("history_position_insert"))?;
+        let _ = binding;
+        Ok(())
+    }
+
+    /// 读回指定方案的完整历史。位置缺失或任一步骤无法解释时返回 `Ok(None)`，
+    /// 调用方据此只保留当前文档，不伪造撤销／重做栈。
+    pub(crate) fn load_history(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+    ) -> Result<Option<HistorySnapshot>, ArchiveError> {
+        let conn = self.connection()?;
+        Self::load_history_in(&conn, binding, variant_id)
+    }
+
+    fn load_history_in(
+        conn: &Connection,
+        binding: &SourceBinding,
+        variant_id: &str,
+    ) -> Result<Option<HistorySnapshot>, ArchiveError> {
+        // 先核对该方案仍属于这条原片绑定，避免换片后把历史附到别的图。
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT source_sha256 FROM photo_edit
+                  WHERE source_path = ?1 AND variant_id = ?2 LIMIT 1",
+                params![binding.path_bytes(), variant_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("history_owner_probe"))?;
+        if owner.as_deref() != Some(binding.sha256.as_str()) {
+            return Ok(None);
+        }
+        let pos: Option<(String, String, String, i64, i64, String)> = conn
+            .query_row(
+                "SELECT current_step_id, undo_stack, redo_stack, next_step, revision, revision_token
+                  FROM history_position WHERE variant_id = ?1",
+                params![variant_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("history_position_read"))?;
+        let Some((current_id, undo_json, redo_json, next_step, _revision, _token)) = pos else {
+            return Ok(None);
+        };
+        let undo_ids: Vec<String> = serde_json::from_str(&undo_json)
+            .map_err(|_| ArchiveError::Write("history_undo_decode"))?;
+        let redo_ids: Vec<String> = serde_json::from_str(&redo_json)
+            .map_err(|_| ArchiveError::Write("history_redo_decode"))?;
+        let mut ids = Vec::with_capacity(undo_ids.len() + redo_ids.len() + 1);
+        ids.push(current_id.clone());
+        ids.extend(undo_ids.iter().cloned());
+        ids.extend(redo_ids.iter().cloned());
+        let mut rows: std::collections::HashMap<String, HistoryStepRecord> =
+            std::collections::HashMap::new();
+        let mut statement = conn
+            .prepare(
+                "SELECT step_id, revision, document_schema, image_versions, document, content_key
+                  FROM edit_step WHERE variant_id = ?1",
+            )
+            .map_err(|_| ArchiveError::Write("history_step_prepare"))?;
+        let collected = statement
+            .query_map(params![variant_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|_| ArchiveError::Write("history_step_read"))?;
+        drop(statement);
+        for (step_id, revision, schema, versions_json, json, content_key) in collected {
+            if schema != i64::from(DOCUMENT_SCHEMA_VERSION) {
+                // 只接受当前文档版本的历史步骤；旧版步骤按无法解释整段处理。
+                return Ok(None);
+            }
+            let Ok(document) = EditDocument::from_json(&json) else {
+                return Ok(None);
+            };
+            let Ok(versions) = serde_json::from_str::<ImageVersions>(&versions_json) else {
+                return Ok(None);
+            };
+            rows.insert(
+                step_id.clone(),
+                HistoryStepRecord {
+                    step_id,
+                    revision: revision as u64,
+                    document,
+                    versions,
+                    content_key,
+                },
+            );
+        }
+        let take = |id: &str| -> Option<HistoryStepRecord> { rows.get(id).cloned() };
+        let Some(current) = take(&current_id) else {
+            return Ok(None);
+        };
+        let Some(undo) = undo_ids
+            .iter()
+            .map(|id| take(id))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let Some(redo) = redo_ids
+            .iter()
+            .map(|id| take(id))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let save_points = Self::list_save_points_in(conn, variant_id)?;
+        Ok(Some(HistorySnapshot {
+            position: HistoryPosition {
+                current_step_id: current_id,
+                undo: undo_ids,
+                redo: redo_ids,
+                next_step: next_step as u64,
+            },
+            current,
+            undo,
+            redo,
+            save_points,
+        }))
+    }
+
+    /// 在指定步骤上建立命名保存点。步骤必须存在、名称同一版本内唯一；失败不改库。
+    pub fn create_save_point(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        name: &str,
+        step_id: &str,
+    ) -> Result<SavePointRecord, ArchiveError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 || name.contains(['\0', '\n', '\r']) {
+            return Err(ArchiveError::PresetName);
+        }
+        let mut guard = self.connection()?;
+        let conn: &mut Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("save_point_begin"))?;
+        // 归属与步骤存在性都在事务内核对，坏档不借保存点洗白。
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT source_sha256 FROM photo_edit
+                  WHERE source_path = ?1 AND variant_id = ?2 LIMIT 1",
+                params![binding.path_bytes(), variant_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("save_point_owner"))?;
+        if owner.as_deref() != Some(binding.sha256.as_str()) {
+            drop(tx);
+            return Err(ArchiveError::Rejected);
+        }
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM edit_step WHERE variant_id = ?1 AND step_id = ?2",
+                params![variant_id, step_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("save_point_step_probe"))?;
+        if exists != 1 {
+            drop(tx);
+            return Err(ArchiveError::Rejected);
+        }
+        let duplicate: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM save_point WHERE variant_id = ?1 AND name = ?2",
+                params![variant_id, name],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("save_point_dup_probe"))?;
+        if duplicate != 0 {
+            drop(tx);
+            return Err(ArchiveError::PresetDuplicate);
+        }
+        let point_id = super::variants::new_id("sp");
+        let now = super::now_seconds();
+        tx.execute(
+            "INSERT INTO save_point (point_id, variant_id, name, step_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![point_id, variant_id, name, step_id, now],
+        )
+        .map_err(|_| ArchiveError::Write("save_point_insert"))?;
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("save_point_commit"))?;
+        Ok(SavePointRecord {
+            point_id,
+            name: name.to_string(),
+            step_id: step_id.to_string(),
+            created_at: now,
+        })
+    }
+
+    /// 删除命名保存点；不存在也按成功处理，便于幂等重试。
+    pub fn delete_save_point(
+        &self,
+        binding: &SourceBinding,
+        variant_id: &str,
+        point_id: &str,
+    ) -> Result<(), ArchiveError> {
+        let mut guard = self.connection()?;
+        let conn: &mut Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("save_point_delete_begin"))?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT source_sha256 FROM photo_edit
+                  WHERE source_path = ?1 AND variant_id = ?2 LIMIT 1",
+                params![binding.path_bytes(), variant_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("save_point_delete_owner"))?;
+        if owner.as_deref() != Some(binding.sha256.as_str()) {
+            drop(tx);
+            return Err(ArchiveError::Rejected);
+        }
+        tx.execute(
+            "DELETE FROM save_point WHERE variant_id = ?1 AND point_id = ?2",
+            params![variant_id, point_id],
+        )
+        .map_err(|_| ArchiveError::Write("save_point_delete"))?;
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("save_point_delete_commit"))?;
+        Ok(())
+    }
+
+    /// 列出方案的命名保存点。归属由 [`Archive::load_history`] 在同一绑定下核对。
+    pub fn list_save_points(&self, variant_id: &str) -> Result<Vec<SavePointRecord>, ArchiveError> {
+        let conn = self.connection()?;
+        Self::list_save_points_in(&conn, variant_id)
+    }
+
+    fn list_save_points_in(
+        conn: &Connection,
+        variant_id: &str,
+    ) -> Result<Vec<SavePointRecord>, ArchiveError> {
+        let mut statement = conn
+            .prepare(
+                "SELECT point_id, name, step_id, created_at FROM save_point
+                  WHERE variant_id = ?1 ORDER BY created_at ASC, point_id ASC",
+            )
+            .map_err(|_| ArchiveError::Write("save_point_prepare"))?;
+        let rows = statement
+            .query_map(params![variant_id], |row| {
+                Ok(SavePointRecord {
+                    point_id: row.get(0)?,
+                    name: row.get(1)?,
+                    step_id: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|_| ArchiveError::Write("save_point_read"))?;
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::archive::{Archive, DB_FILE_NAME, SourceBinding};
+    use std::path::PathBuf;
+
+    fn dir(tag: &str) -> PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("lumicraft-history-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn binding(tag: &str) -> SourceBinding {
+        SourceBinding::new(PathBuf::from(format!("/tmp/{tag}.jpg")), tag.repeat(64))
+    }
+
+    fn versions() -> ImageVersions {
+        ImageVersions {
+            engine: lumicraft_core::ENGINE_VERSION.into(),
+            source_interpretation: "1".into(),
+            raw_mapping: None,
+            codec_policy: "2".into(),
+        }
+    }
+
+    #[test]
+    fn schema_includes_history_tables() {
+        let d = dir("schema");
+        let archive = Archive::open(&d).unwrap();
+        let conn = archive.connection().unwrap();
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 11);
+        for table in ["edit_step", "history_position", "save_point"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "缺失历史表 {table}");
+        }
+        assert!(d.join(DB_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn history_round_trip_restores_steps_and_position() {
+        let d = dir("roundtrip");
+        let archive = Archive::open(&d).unwrap();
+        let b = binding("roundtrip");
+        let mut guard = archive.connection().unwrap();
+        let conn: &mut Connection = &mut guard;
+        let tx = conn.transaction().unwrap();
+        // 造一条 photo_edit 让归属核对通过。
+        tx.execute(
+            "INSERT INTO photo_source (source_path, source_sha256, current_variant_id)
+             VALUES (?1, ?2, 'v-round')",
+            params![b.path_bytes(), b.sha256],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO photo_edit (
+                 source_id, source_path, source_sha256, variant_id, variant_name,
+                 revision, revision_token, document_schema, image_versions, document, updated_at
+             ) SELECT source_id, ?1, ?2, ?3, '默认方案', 3, 'tok', ?4, ?5, ?6, 0
+                 FROM photo_source WHERE source_path = ?1 AND source_sha256 = ?2",
+            params![
+                b.path_bytes(),
+                b.sha256,
+                "v-round",
+                i64::from(DOCUMENT_SCHEMA_VERSION),
+                serde_json::to_string(&versions()).unwrap(),
+                lumicraft_core::EditDocument::baseline().to_json().unwrap(),
+            ],
+        )
+        .unwrap();
+        let steps: Vec<_> = ["s0", "s1", "s2"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| HistoryStepRecord {
+                step_id: (*id).to_string(),
+                revision: i as u64 + 1,
+                document: lumicraft_core::EditDocument::baseline(),
+                versions: versions(),
+                content_key: format!("ck{i}"),
+            })
+            .collect();
+        let position = HistoryPosition {
+            current_step_id: "s2".into(),
+            undo: vec!["s0".into(), "s1".into()],
+            redo: vec![],
+            next_step: 2,
+        };
+        Archive::write_history_in(&tx, &b, "v-round", 3, "tok", &steps, &position).unwrap();
+        tx.commit().unwrap();
+        drop(guard);
+
+        let snapshot = archive.load_history(&b, "v-round").unwrap().unwrap();
+        assert_eq!(snapshot.position.current_step_id, "s2");
+        assert_eq!(snapshot.position.undo, vec!["s0", "s1"]);
+        assert_eq!(snapshot.undo.len(), 2);
+        assert_eq!(snapshot.current.step_id, "s2");
+        assert_eq!(snapshot.redo.len(), 0);
+    }
+
+    #[test]
+    fn foreign_variant_history_is_not_attached() {
+        let d = dir("foreign");
+        let archive = Archive::open(&d).unwrap();
+        assert!(
+            archive
+                .load_history(&binding("foreign"), "missing")
+                .unwrap()
+                .is_none()
+        );
+    }
+}

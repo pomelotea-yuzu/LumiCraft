@@ -87,7 +87,7 @@ struct RawVariantRow {
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn new_id(prefix: &str) -> String {
+pub(crate) fn new_id(prefix: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
@@ -338,6 +338,20 @@ impl Archive {
         document: &EditDocument,
         versions: &ImageVersions,
     ) -> Result<VariantSave, ArchiveError> {
+        self.save_variant_history(binding, variant_id, revision, document, versions, None)
+    }
+
+    /// V3-02：与 [`Archive::save_variant`] 同事务，可附带一整套历史步骤与位置。
+    /// `history` 为 `None` 时保持原行为（对象确认等不携带历史的写入路径）。
+    pub fn save_variant_history(
+        &self,
+        binding: &SourceBinding,
+        variant_id: Option<&str>,
+        revision: u64,
+        document: &EditDocument,
+        versions: &ImageVersions,
+        history: Option<(&str, &[super::HistoryStepRecord], &super::HistoryPosition)>,
+    ) -> Result<VariantSave, ArchiveError> {
         if self.is_sealed() {
             return Err(ArchiveError::Sealed);
         }
@@ -397,12 +411,15 @@ impl Archive {
             ),
         };
         let token = new_id("r");
+        // V3-02：历史写入必须用最终落库的方案 ID（首存时这里才生成）。
+        let mut history_target = resolved_id.clone();
         let photo_id = if photo_id == 0 {
             let id = if resolved_id.is_empty() {
                 new_id("v")
             } else {
                 resolved_id
             };
+            history_target.clone_from(&id);
             tx.execute(
                 "INSERT INTO photo_edit (
                      source_id, source_path, source_sha256, variant_id, variant_name,
@@ -452,6 +469,14 @@ impl Archive {
             .map_err(|_| ArchiveError::Write("update"))?;
             photo_id
         };
+        if let Some((resolved_variant, steps, position)) = history {
+            let target_id = if resolved_variant.is_empty() {
+                history_target.as_str()
+            } else {
+                resolved_variant
+            };
+            Self::write_history_in(&tx, binding, target_id, revision, &token, steps, position)?;
+        }
         commit_barrier(tx, self)?;
         Ok(VariantSave {
             photo_id,

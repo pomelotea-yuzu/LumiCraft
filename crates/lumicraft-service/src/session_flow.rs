@@ -617,8 +617,36 @@ impl EditorService {
                     name: record.variant_name.clone(),
                     revision_token: record.revision_token.clone(),
                 };
+                // V3-02：历史可完整读回时沿两栈恢复，否则只恢复到当前文档（不伪造）。
+                let snapshot = archive
+                    .load_history(binding, &record.variant_id)
+                    .ok()
+                    .flatten();
+                let ledger = match snapshot {
+                    Some(history) => {
+                        let to_restored = |step: crate::archive::HistoryStepRecord| {
+                            crate::gesture::RestoredStep {
+                                step_id: step.step_id,
+                                revision: step.revision,
+                                document: step.document,
+                            }
+                        };
+                        EditLedger::restore(
+                            doc,
+                            record.revision,
+                            kind,
+                            extent,
+                            activation,
+                            history.position.current_step_id,
+                            history.undo.into_iter().map(to_restored).collect(),
+                            history.redo.into_iter().map(to_restored).collect(),
+                            history.position.next_step,
+                        )
+                    }
+                    None => EditLedger::new(doc, record.revision, kind, extent, activation),
+                };
                 (
-                    EditLedger::new(doc, record.revision, kind, extent, activation),
+                    ledger,
                     ArchiveNote::Restored {
                         revision: record.revision,
                     },

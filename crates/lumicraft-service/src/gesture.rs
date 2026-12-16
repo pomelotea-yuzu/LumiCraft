@@ -105,6 +105,8 @@ pub struct RevisionRecord {
     pub document: EditDocument,
     /// 内容身份，用于"同值不产生新修订"的判定与存档对照。
     pub content_key: String,
+    /// 版本内稳定的历史步骤 ID。撤销／重做复用旧步的文档与 ID，但每次落盘仍换写入凭据。
+    pub step_id: String,
 }
 
 impl RevisionRecord {
@@ -115,8 +117,26 @@ impl RevisionRecord {
             revision: 0,
             document,
             content_key,
+            step_id: String::new(),
         }
     }
+}
+
+/// 一份可落盘的历史：当前步、撤销栈、重做栈。步骤 ID 与写入凭据分开。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryExport {
+    pub current_step_id: String,
+    pub undo: Vec<RevisionRecord>,
+    pub redo: Vec<RevisionRecord>,
+    pub next_step: u64,
+}
+
+/// 从存档恢复历史时的一步输入。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestoredStep {
+    pub step_id: String,
+    pub revision: u64,
+    pub document: EditDocument,
 }
 
 /// 确认结果。
@@ -245,6 +265,8 @@ pub struct EditLedger {
     render_generation: u64,
     undo: Vec<RevisionRecord>,
     redo: Vec<RevisionRecord>,
+    /// 版本内下一个历史步骤序号。步骤 ID 用 `s{n}`；与写入凭据分开。
+    next_step: u64,
     /// 禁编辑成因位图：见 [`FreezeReason`]。非零即不可编辑。
     frozen_by: u8,
     /// 编辑上下文：切图、切工具／选区、取景或构图变化时推进。
@@ -291,6 +313,7 @@ impl EditLedger {
             revision,
             content_key: document.content_key(),
             document,
+            step_id: "s0".to_string(),
         };
         Self {
             session_generation,
@@ -306,9 +329,102 @@ impl EditLedger {
             render_generation: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            next_step: 1,
             frozen_by: 0,
             edit_context: 0,
         }
+    }
+
+    /// V3-02：用存档恢复的历史重建账本。当前步、两栈及下一步序号都来自可靠存档，
+    /// 缺任一步骤时调用方不得构造（由存档层返回 `None` 退化为普通打开）。
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "恢复参数是一组来自同一存档事务的字段，拆成结构体只会把它们再包一层"
+    )]
+    pub fn restore(
+        document: EditDocument,
+        revision: u64,
+        source_kind: SourceKind,
+        extent: (u32, u32),
+        session_generation: u64,
+        current_step_id: String,
+        undo: Vec<RestoredStep>,
+        redo: Vec<RestoredStep>,
+        next_step: u64,
+    ) -> Self {
+        let mut ledger = Self::new(document, revision, source_kind, extent, session_generation);
+        ledger.confirmed.step_id = current_step_id;
+        ledger.undo = undo
+            .into_iter()
+            .map(|step| {
+                let content_key = step.document.content_key();
+                RevisionRecord {
+                    revision: step.revision,
+                    document: step.document,
+                    content_key,
+                    step_id: step.step_id,
+                }
+            })
+            .collect();
+        ledger.redo = redo
+            .into_iter()
+            .map(|step| {
+                let content_key = step.document.content_key();
+                RevisionRecord {
+                    revision: step.revision,
+                    document: step.document,
+                    content_key,
+                    step_id: step.step_id,
+                }
+            })
+            .collect();
+        ledger.next_step = next_step.max(1);
+        ledger
+    }
+
+    /// V3-02：导出当前历史供保存队列在写事务内一起落盘。
+    #[must_use]
+    pub fn history_export(&self) -> HistoryExport {
+        HistoryExport {
+            current_step_id: self.confirmed.step_id.clone(),
+            undo: self.undo.clone(),
+            redo: self.redo.clone(),
+            next_step: self.next_step,
+        }
+    }
+
+    /// V3-02：当前步 + 两栈引用的全部步骤，去重后供落盘。当前步用本次确认文档的
+    /// 版本与内容身份，历史步保留各自归档时的写入凭据。
+    #[must_use]
+    pub fn history_all_steps(
+        &self,
+        versions: &lumicraft_core::ImageVersions,
+    ) -> Vec<super::archive::HistoryStepRecord> {
+        let mut out = Vec::with_capacity(self.undo.len() + self.redo.len() + 1);
+        out.push(super::archive::HistoryStepRecord {
+            step_id: self.confirmed.step_id.clone(),
+            revision: self.revision,
+            document: self.confirmed.document.clone(),
+            versions: versions.clone(),
+            content_key: self.confirmed.content_key.clone(),
+        });
+        for record in self.undo.iter().chain(self.redo.iter()) {
+            out.push(super::archive::HistoryStepRecord {
+                step_id: record.step_id.clone(),
+                revision: record.revision,
+                document: record.document.clone(),
+                versions: versions.clone(),
+                content_key: record.content_key.clone(),
+            });
+        }
+        out
+    }
+
+    fn next_step_id(&mut self) -> String {
+        let id = format!("s{}", self.next_step);
+        self.next_step += 1;
+        id
     }
 
     #[must_use]
@@ -737,14 +853,17 @@ impl EditLedger {
             revision: self.confirmed.revision,
             content_key: self.confirmed.content_key.clone(),
             document: self.confirmed.document.clone(),
+            step_id: self.confirmed.step_id.clone(),
         });
         self.redo.clear();
         self.revision += 1;
         self.render_generation += 1;
+        let step_id = self.next_step_id();
         self.confirmed = RevisionRecord {
             revision: self.revision,
             content_key: key,
             document: draft.clone(),
+            step_id,
         };
         CommitOutcome::Committed {
             revision: self.revision,
@@ -779,10 +898,12 @@ impl EditLedger {
         self.redo.clear();
         self.revision = revision;
         self.render_generation += 1;
+        let step_id = self.next_step_id();
         self.confirmed = RevisionRecord {
             revision,
             content_key: key,
             document,
+            step_id,
         };
         Ok(())
     }
@@ -812,10 +933,12 @@ impl EditLedger {
         self.redo.clear();
         let revision = self.revision + 1;
         self.revision = revision;
+        let step_id = self.next_step_id();
         self.confirmed = RevisionRecord {
             revision,
             content_key: key,
             document,
+            step_id,
         };
         Ok(revision)
     }
@@ -853,6 +976,7 @@ impl EditLedger {
             revision: self.confirmed.revision,
             content_key: self.confirmed.content_key.clone(),
             document: self.confirmed.document.clone(),
+            step_id: self.confirmed.step_id.clone(),
         });
         Ok(self.publish_restored(&target))
     }
@@ -873,18 +997,58 @@ impl EditLedger {
             revision: self.confirmed.revision,
             content_key: self.confirmed.content_key.clone(),
             document: self.confirmed.document.clone(),
+            step_id: self.confirmed.step_id.clone(),
         });
         Ok(self.publish_restored(&target))
+    }
+
+    /// V3-02：回到指定历史步骤（含命名保存点）。目标作为一次新的调整：内容变了才
+    /// 入撤销栈，撤销一次回到恢复前；与当前内容相同则不添步。目标必须属于本版本，
+    /// 由调用方在存档层核对后传入。
+    ///
+    /// # Errors
+    ///
+    /// 冻结中或仍有在途手势时拒绝。
+    pub fn goto_step(
+        &mut self,
+        document: EditDocument,
+        step_id: &str,
+    ) -> Result<RevisionRecord, LedgerError> {
+        if self.frozen_by != 0
+            || self.pending.is_some()
+            || self.gesture.as_ref().is_some_and(|g| g.intent.is_some())
+        {
+            return Err(LedgerError::Frozen);
+        }
+        let target = document.normalized(self.extent);
+        if target.content_key() == self.confirmed.content_key {
+            // 内容未变：不添步，但把位置对齐到目标步骤，方便后续保存点定位。
+            self.confirmed.step_id = step_id.to_string();
+            return Ok(self.confirmed.clone());
+        }
+        self.push_undo(self.confirmed.clone());
+        self.redo.clear();
+        self.revision += 1;
+        self.render_generation += 1;
+        self.confirmed = RevisionRecord {
+            revision: self.revision,
+            content_key: target.content_key(),
+            document: target,
+            step_id: step_id.to_string(),
+        };
+        Ok(self.confirmed.clone())
     }
 
     fn publish_restored(&mut self, target: &RevisionRecord) -> RevisionRecord {
         // 撤销／重做不改写历史里的旧修订号：当前修订继续单调递增，
         // 否则存档的"严格更新才写"与在途任务的归属都会失去参照。
+        // 步骤 ID 复用目标步的：撤销到 B 就是回到 B 这一步，不是新步。
         self.revision += 1;
         let restored = RevisionRecord {
             revision: self.revision,
             content_key: target.content_key.clone(),
             document: target.document.clone(),
+            step_id: target.step_id.clone(),
         };
         self.confirmed = restored.clone();
         self.render_generation += 1;

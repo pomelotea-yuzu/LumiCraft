@@ -225,7 +225,7 @@ fn open_edit_save_reopen_restores_the_saved_revision() {
     service.close_archive().unwrap();
     drop(service);
 
-    // 重开：命中之前的修订，历史为空，从该修订继续递增
+    // 重开：命中之前的修订与两步历史（V3-02），从该修订继续递增
     let service = EditorService::new();
     service.attach_archive(&db).unwrap();
     service.open(&shot).unwrap();
@@ -235,7 +235,7 @@ fn open_edit_save_reopen_restores_the_saved_revision() {
     );
     assert_eq!(service.revision(), Some(2));
     assert_eq!(ev_of(&service.document().unwrap()), 2.0);
-    assert_eq!(service.undo_depth(), 0, "重开不带撤销历史");
+    assert_eq!(service.undo_depth(), 2, "V3-02 重开保留两步撤销历史");
     assert_eq!(service.redo_depth(), 0);
     assert_eq!(
         service.save_state(),
@@ -416,7 +416,7 @@ fn switching_photos_keeps_states_isolated() {
         Some(ArchiveNote::Restored { revision: 1 })
     );
     assert_eq!(ev_of(&service.document().unwrap()), 1.0);
-    assert_eq!(service.undo_depth(), 0);
+    assert_eq!(service.undo_depth(), 1, "V3-02 重开保留一步提交历史");
     service.close_archive().unwrap();
     drop(service);
 

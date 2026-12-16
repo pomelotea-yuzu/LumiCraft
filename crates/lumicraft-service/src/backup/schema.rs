@@ -228,6 +228,38 @@ fn whitelist() -> BTreeMap<&'static str, TableShape> {
             "starred",
         ]),
     );
+    // V3-02：版本内历史三表随 v11 建立。
+    m.insert(
+        "edit_step",
+        shape(&[
+            "step_id",
+            "variant_id",
+            "ordinal",
+            "revision",
+            "document_schema",
+            "image_versions",
+            "document",
+            "content_key",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "history_position",
+        shape(&[
+            "variant_id",
+            "current_step_id",
+            "undo_stack",
+            "redo_stack",
+            "next_step",
+            "revision",
+            "revision_token",
+            "updated_at",
+        ]),
+    );
+    m.insert(
+        "save_point",
+        shape(&["point_id", "variant_id", "name", "step_id", "created_at"]),
+    );
     m
 }
 
@@ -266,6 +298,8 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
         "depth_object_source",
         "project_member_order",
         "project_member_path",
+        "edit_step_order",
+        "save_point_variant",
     ]
     .into_iter()
     .collect();
@@ -377,7 +411,12 @@ mod tests {
                  CREATE TABLE project (project_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, root_path BLOB, last_member_id TEXT, binding_generation INTEGER NOT NULL DEFAULT 1, state_generation INTEGER NOT NULL DEFAULT 1, opened_at INTEGER NOT NULL);
                  CREATE TABLE project_member (project_id TEXT NOT NULL, member_id TEXT NOT NULL, ordinal INTEGER NOT NULL, path_bytes BLOB NOT NULL, expected_sha256 TEXT, display_name TEXT NOT NULL, rel_path BLOB, starred INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, member_id));
                  CREATE INDEX project_member_order ON project_member (project_id, ordinal);
-                 CREATE INDEX project_member_path ON project_member (path_bytes);"
+                 CREATE INDEX project_member_path ON project_member (path_bytes);
+                 CREATE TABLE edit_step (step_id TEXT NOT NULL, variant_id TEXT NOT NULL, ordinal INTEGER NOT NULL, revision INTEGER NOT NULL, document_schema INTEGER NOT NULL, image_versions TEXT NOT NULL, document TEXT NOT NULL, content_key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (variant_id, step_id));
+                 CREATE INDEX edit_step_order ON edit_step (variant_id, ordinal);
+                 CREATE TABLE history_position (variant_id TEXT PRIMARY KEY, current_step_id TEXT NOT NULL, undo_stack TEXT NOT NULL, redo_stack TEXT NOT NULL, next_step INTEGER NOT NULL, revision INTEGER NOT NULL, revision_token TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE save_point (point_id TEXT PRIMARY KEY, variant_id TEXT NOT NULL, name TEXT NOT NULL, step_id TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (variant_id, name));
+                 CREATE INDEX save_point_variant ON save_point (variant_id);"
             )
             .unwrap();
             conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)

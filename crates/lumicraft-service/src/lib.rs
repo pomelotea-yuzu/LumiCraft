@@ -58,6 +58,8 @@ mod frame_flow;
 /// C32 · 帧传输一次性登记与 ACK/到期原子仲裁。
 pub mod frame_ledger;
 pub mod gesture;
+mod history_flow;
+pub use history_flow::{HistoryEntry, HistoryView};
 pub mod ledger;
 pub mod lens;
 pub mod lens_metal;
@@ -1490,8 +1492,34 @@ impl EditorService {
         let revision = ledger.revision();
         let document = ledger.confirmed().clone();
         let versions = snapshot.versions.clone();
+        // V3-02：把可回读的历史一并冻结进票据；普通入队路径保持无历史。
+        let exported = ledger.history_export();
+        let history = crate::save::TaskHistory {
+            steps: ledger.history_all_steps(&versions),
+            position: crate::archive::HistoryPosition {
+                current_step_id: exported.current_step_id,
+                undo: exported
+                    .undo
+                    .iter()
+                    .map(|record| record.step_id.clone())
+                    .collect(),
+                redo: exported
+                    .redo
+                    .iter()
+                    .map(|record| record.step_id.clone())
+                    .collect(),
+                next_step: exported.next_step,
+            },
+        };
         drop(state);
-        self.enqueue_save_ticket(&binding, &variant_id, revision, &document, &versions);
+        self.queue.enqueue_with_history(
+            &binding,
+            &variant_id,
+            revision,
+            &document,
+            &versions,
+            Some(history),
+        );
     }
 
     /// 用已冻结的票据入队：应用预设后不再从当前会话重取绑定／文档／修订。

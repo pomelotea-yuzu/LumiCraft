@@ -381,7 +381,7 @@ fn real_samples_fourteen_item_roundtrip_and_restart() {
             svc.archive_note(),
             tag = plan.tag
         );
-        assert_eq!(svc.undo_depth(), 0, "重开不带历史（无假历史）");
+        assert_eq!(svc.undo_depth(), 1, "V3-02 重开保留一步新构建提交历史");
         let doc = svc.document().expect("恢复文档");
         assert_eq!(
             &doc,

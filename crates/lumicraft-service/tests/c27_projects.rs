@@ -280,7 +280,7 @@ fn c27_01_v8_upgrade_preserves_edits_and_creates_project_tables() {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 10, "直升 v10，不单独落 v9");
+    assert_eq!(version, 11, "旧链直升到当前 v11，不单独落 v9");
     let project_rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM project", [], |r| r.get(0))
         .unwrap();

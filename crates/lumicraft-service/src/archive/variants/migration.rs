@@ -6,7 +6,8 @@ use super::{
     PRESET_SCHEMA_SQL, Path, PathBuf, SKIN_SCHEMA_SQL, SystemTime, UNIX_EPOCH, WARP_SCHEMA_SQL,
     new_id, params,
 };
-use crate::archive::{AUTO_SCHEMA_SQL, DEPTH_SCHEMA_SQL, PROJECT_SCHEMA_SQL};
+use crate::archive::{AUTO_SCHEMA_SQL, DEPTH_SCHEMA_SQL, HISTORY_SCHEMA_SQL, PROJECT_SCHEMA_SQL};
+use lumicraft_core::DOCUMENT_SCHEMA_VERSION;
 
 /// 在持锁后、任何持久写入之前判断原库版本。`0` 表示全新空库。
 pub(crate) fn inspect_version(db_path: &Path) -> Result<(i32, bool), ArchiveError> {
@@ -74,6 +75,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_depth_object"))?;
     conn.execute_batch(PROJECT_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_project"))?;
+    conn.execute_batch(HISTORY_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_history"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -103,8 +106,11 @@ pub(crate) fn migrate_to_current(
     if version < 8 {
         migrate_v8(conn, data_dir, version)?;
     }
-    if version < ARCHIVE_USER_VERSION {
+    if version < 10 {
         migrate_v10(conn, data_dir, version)?;
+    }
+    if version < ARCHIVE_USER_VERSION {
+        migrate_v11(conn, data_dir, version)?;
     }
     Ok(())
 }
@@ -127,10 +133,102 @@ fn migrate_v10(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(
         .map_err(|_| ArchiveError::Init("project_migrate_depth"))?;
     tx.execute_batch(PROJECT_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("project_migrate_schema"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 10)
         .map_err(|_| ArchiveError::Init("project_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("project_migrate_commit"))
+}
+
+/// v10 → v11：建历史三表，并为每个已有方案以当前文档建立**唯一起始步骤**，
+/// 撤销／重做栈留空，保留原修订、身份、指针与时间。旧步骤不伪造、不重解释像素。
+/// 原库本身是 v10 时持锁先做一致备份并读回校验；更早库已由前序链备份。
+fn migrate_v11(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    if version >= 10 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("history_migrate_begin"))?;
+    tx.execute_batch(HISTORY_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("history_migrate_schema"))?;
+    // 每个 photo_edit 行的当前文档即起始步骤 s0；只建实际存在的方案。
+    let rows: Vec<(i64, String, i64, i64, String, String)> = tx
+        .prepare(
+            "SELECT photo_id, variant_id, revision,
+                    document_schema, image_versions, document
+               FROM photo_edit ORDER BY photo_id",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })
+                .map(|rows| rows.filter_map(Result::ok).collect())
+        })
+        .map_err(|_| ArchiveError::Init("history_migrate_rows"))?;
+    for (photo_id, variant_id, revision, schema, versions, document) in rows {
+        // 只迁移能被当前解释的文档；不认识的版本保留原行，不伪造历史。
+        let parsed: serde_json::Value = match serde_json::from_str(&document) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let declared = parsed
+            .get("schema")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if u64::from(DOCUMENT_SCHEMA_VERSION) != declared {
+            continue;
+        }
+        let content_key = parsed
+            .get("contentKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let now = super::now_seconds();
+        tx.execute(
+            "INSERT OR IGNORE INTO edit_step (
+                 step_id, variant_id, ordinal, revision, document_schema,
+                 image_versions, document, content_key, created_at
+             ) VALUES ('s0', ?1, 0, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                variant_id,
+                revision,
+                schema,
+                versions,
+                document,
+                content_key,
+                now,
+            ],
+        )
+        .map_err(|_| ArchiveError::Init("history_migrate_step"))?;
+        let token: String = tx
+            .query_row(
+                "SELECT revision_token FROM photo_edit WHERE photo_id = ?1",
+                params![photo_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_default();
+        tx.execute(
+            "INSERT OR IGNORE INTO history_position (
+                 variant_id, current_step_id, undo_stack, redo_stack,
+                 next_step, revision, revision_token, updated_at
+             ) VALUES (?1, 's0', '[]', '[]', 0, ?2, ?3, ?4)",
+            params![variant_id, revision, token, now],
+        )
+        .map_err(|_| ArchiveError::Init("history_migrate_position"))?;
+    }
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("history_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("history_migrate_commit"))
 }
 
 /// v7 → v8：持锁备份后只加确认美妆覆盖表，不迁写方案行或任何既有对象。
