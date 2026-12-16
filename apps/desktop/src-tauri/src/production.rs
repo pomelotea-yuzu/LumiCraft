@@ -33,6 +33,8 @@ pub(crate) mod export;
 /// C20 · 胶片效果命令。
 pub(crate) mod film;
 pub(crate) mod fix07_probe;
+/// V3-02 · 版本内历史与命名保存点命令。
+pub(crate) mod history;
 /// C21 · 镜头虚化命令。
 pub(crate) mod lens;
 pub(crate) mod lut;

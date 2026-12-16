@@ -535,6 +535,28 @@
     #variant-name-dialog[hidden] { display: none; }
     #variant-name-dialog input { width: 100%; box-sizing: border-box; height: 26px; }
 
+    /* V3-02 版本与历史浮层：窄窗可关闭，不遮挡当前画面主体 */
+    #history-panel {
+      position: absolute; top: 96px; right: 12px; width: 320px; max-height: 70vh; overflow: auto;
+      display: flex; flex-direction: column; gap: 10px; padding: 12px;
+      background: var(--panel-bg, rgba(28, 28, 30, 0.96)); color: var(--text);
+      border: 1px solid var(--border, #444); border-radius: 8px; z-index: 6;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
+    }
+    #history-panel[hidden] { display: none; }
+    #history-panel header { display: flex; align-items: center; justify-content: space-between; }
+    #history-panel .history-block { display: flex; flex-direction: column; gap: 6px; }
+    #history-panel .history-block > strong { font-size: 12px; }
+    #history-save-points, #history-steps { display: flex; flex-direction: column; gap: 4px; }
+    #history-panel .history-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 4px 6px; border: 1px solid var(--border, #444); border-radius: 5px; font-size: 12px;
+    }
+    #history-panel .history-row .history-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #history-panel .history-row.is-current { border-color: var(--accent); }
+    #history-panel .history-new-point { display: flex; gap: 6px; }
+    #history-panel .history-new-point input { flex: 1; min-width: 0; height: 26px; box-sizing: border-box; }
+
     /* C10 项选择器与预设面板 */
     #c10-dialog {
       position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;

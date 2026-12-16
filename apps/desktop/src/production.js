@@ -4,6 +4,7 @@ import { invoke } from "./vendor/@tauri-apps/api/core.js";
 import { listen } from "./vendor/@tauri-apps/api/event.js";
 import { createLeaveRequests, createSaveStatus } from "./save_status.js";
 import { createBackupController, IMPACT_NOTICE } from "./backup_controller.js";
+import { createHistoryController, validPointName } from "./history_controller.js";
 import {
   clampRegion,
   compareTarget,
@@ -3641,6 +3642,11 @@ async function adoptOpenInfo(info, path) {
     state.sourceLabel = `${info.sourceKind} ${info.width}×${info.height}`;
     await refreshPanel();
     await refreshVariantBar();
+    // V3-02：换图/切版后作废旧历史回包，关掉上一张图的历史浮层。
+    historyController.invalidate();
+    historyPanel.hidden = true;
+    historyOpenBtn.setAttribute("aria-pressed", "false");
+    void refreshHistory();
     buildLocalParams();
     syncControlsFrom(state.doc);
     // C21：冷开/换图接回存档后，镜头面板要按恢复的确认段重绘（否则谎报未启用）。
@@ -4438,11 +4444,123 @@ async function refreshVariantBar() {
   if (state.variant?.variantId) variantSelect.value = state.variant.variantId;
 }
 
+// ---- V3-02：版本与历史浮层 ----
+const historyPanel = document.getElementById("history-panel");
+const historyOpenBtn = document.getElementById("history-open");
+const historySavePoints = document.getElementById("history-save-points");
+const historySteps = document.getElementById("history-steps");
+const historyPointName = document.getElementById("history-point-name");
+
+const historyController = createHistoryController({
+  view: () => invoke("prod_history_view"),
+  createPoint: (name) => invoke("prod_save_point_create", { name }),
+  deletePoint: (pointId) => invoke("prod_save_point_delete", { pointId }),
+  gotoStep: (stepId) => invoke("prod_history_goto", { stepId }),
+  fail: (message) => fail(message),
+  matches: (view) => !view || !view.activationId || view.activationId === state.activationId,
+});
+
+function renderHistory(view) {
+  if (!view) return;
+  historySavePoints.replaceChildren(
+    ...view.savePoints.map((point) => {
+      const row = document.createElement("div");
+      row.className = "history-row";
+      const label = document.createElement("span");
+      label.className = "history-label";
+      label.textContent = point.name;
+      label.title = point.name;
+      const jump = document.createElement("button");
+      jump.textContent = "回到此步";
+      jump.addEventListener("click", () => {
+        historyController.gotoStep(point.stepId).then((r) => {
+          status(r.ok ? `已回到保存点「${point.name}」` : `无法回到该步：${r.reason}`);
+          if (r.ok) adoptVariantReceipt().catch((e) => fail(e?.message || String(e)));
+        });
+      });
+      const del = document.createElement("button");
+      del.textContent = "删除";
+      del.title = "删除保存点（不改历史步骤）";
+      del.addEventListener("click", () => {
+        historyController.deletePoint(point.pointId).then((r) => {
+          status(r.ok ? "已删除保存点" : `删除失败：${r.reason}`);
+        });
+      });
+      row.append(label, jump, del);
+      return row;
+    }),
+  );
+  if (!historySavePoints.childElementCount) {
+    const empty = document.createElement("span");
+    empty.className = "dlg-note";
+    empty.textContent = "还没有保存点。输入名称可固定当前这一步。";
+    historySavePoints.append(empty);
+  }
+  const steps = [...view.redo].reverse().concat(view.undo.slice().reverse(), view.current ? [view.current] : []);
+  historySteps.replaceChildren(
+    ...steps.map((step) => {
+      const row = document.createElement("div");
+      row.className = `history-row${step.current ? " is-current" : ""}`;
+      const label = document.createElement("span");
+      label.className = "history-label";
+      label.textContent = `r${step.revision} · ${step.stepId}`;
+      const jump = document.createElement("button");
+      jump.textContent = "回到此步";
+      jump.disabled = !!step.current;
+      jump.addEventListener("click", () => {
+        historyController.gotoStep(step.stepId).then((r) => {
+          status(r.ok ? `已回到步骤 ${step.stepId}` : `无法回到该步：${r.reason}`);
+          if (r.ok) adoptVariantReceipt().catch((e) => fail(e?.message || String(e)));
+        });
+      });
+      row.append(label, jump);
+      return row;
+    }),
+  );
+}
+
+async function refreshHistory() {
+  if (historyPanel.hidden) return;
+  const view = await historyController.refresh();
+  renderHistory(view);
+}
+
+function toggleHistoryPanel() {
+  const open = historyPanel.hidden;
+  historyPanel.hidden = !open;
+  historyOpenBtn.setAttribute("aria-pressed", open ? "true" : "false");
+  if (open) refreshHistory().catch((e) => fail(e?.message || String(e)));
+}
+
+document.getElementById("history-close").addEventListener("click", toggleHistoryPanel);
+historyOpenBtn.addEventListener("click", toggleHistoryPanel);
+document.getElementById("history-point-add").addEventListener("click", () => {
+  const name = historyPointName.value;
+  if (!validPointName(name)) {
+    status("保存点名称需为 1–64 字且不含换行");
+    return;
+  }
+  historyController.createPoint(name).then((r) => {
+    if (r.ok) {
+      historyPointName.value = "";
+      status("已建立保存点");
+    } else {
+      status(`建立保存点失败：${r.reason}`);
+    }
+  });
+});
+historyPointName.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  document.getElementById("history-point-add").click();
+});
+
 async function adoptVariantReceipt() {
   if (!state.sourcePath) return;
   // 不能走 prod_open：那会把组图激活换成单图，丢失照片栏与导出清单。
   const info = await invoke("prod_variant_receipt", { path: state.sourcePath });
   await adoptOpenInfo(info, state.sourcePath);
+  void refreshHistory();
 }
 
 async function switchVariant() {

@@ -39,7 +39,27 @@
     <select id="variant-select" aria-label="当前原片的方案"></select>
     <button id="variant-save-as">另存方案…</button>
     <button id="variant-compare" aria-pressed="false">并排比较</button>
+    <button id="history-open" aria-pressed="false" title="查看命名版本、保存点与近期历史">版本与历史</button>
   </div>
+  <!-- V3-02：版本与历史浮层，列出保存点与近期步骤并可回到某步 -->
+  <section id="history-panel" hidden aria-label="版本与历史">
+    <header>
+      <strong>版本与历史</strong>
+      <button id="history-close" aria-label="关闭版本与历史">关闭</button>
+    </header>
+    <div class="history-block">
+      <strong>命名保存点</strong>
+      <div id="history-save-points" role="list"></div>
+      <div class="history-new-point">
+        <input id="history-point-name" maxlength="64" aria-label="新保存点名称" placeholder="保存点名称" />
+        <button id="history-point-add">建立保存点</button>
+      </div>
+    </div>
+    <div class="history-block">
+      <strong>近期步骤</strong>
+      <div id="history-steps" role="list"></div>
+    </div>
+  </section>
   <main>
     <section id="variant-pair" data-open="0" aria-label="并排比较">
       <div id="compare-toolbar">
