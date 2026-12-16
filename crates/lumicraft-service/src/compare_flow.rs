@@ -16,10 +16,10 @@ use super::{
     BudgetKind, EditorService, Lookup, RenderPlan, RenderTarget, ServiceError, Session, SourceKind,
     TaskClass, TaskPriority, VariantEntry, lock,
 };
-use crate::frame::{COMPARE_FRAME_VERSION, CompareFrameMeta, encode_compare};
+use crate::frame::{COMPARE_FRAME_VERSION, CompareFrameMeta, DisplayTarget, encode_compare};
 use crate::{lens::LensTrace, trace::TraceContext};
 use lumicraft_core::{ImagingSnapshot, VerifiedLut};
-use lumicraft_io::{AlphaHandling, to_srgb8};
+use lumicraft_io::{AlphaHandling, to_display_p3_8, to_srgb8};
 
 /// 比较会话中的一侧：身份与不可变快照在开场时冻结。
 #[derive(Debug, Clone)]
@@ -766,6 +766,24 @@ impl EditorService {
         intent: u64,
         target: RenderTarget,
     ) -> Result<Vec<u8>, ServiceError> {
+        self.compare_frame_with_display(session_id, side, intent, target, DisplayTarget::Srgb, 0)
+    }
+
+    /// V3-03/3.4：带送显目标与显示代次的比较帧。与 [`Self::compare_frame`] 共用同一
+    /// 成像与封包路径，只把末端变换与元数据里的色域/代次换成发起时固定的目标。
+    ///
+    /// # Errors
+    ///
+    /// 会话/侧别/意图不合法、计划/预算/解码失败，或帧尺寸与长度不符。
+    pub fn compare_frame_with_display(
+        &self,
+        session_id: u64,
+        side: usize,
+        intent: u64,
+        target: RenderTarget,
+        display_target: DisplayTarget,
+        display_generation: u64,
+    ) -> Result<Vec<u8>, ServiceError> {
         if side > 1 {
             return Err(ServiceError::Fault("compare.side"));
         }
@@ -911,7 +929,10 @@ impl EditorService {
         } else {
             None
         };
-        let pixels = to_srgb8(&delivered.image, AlphaHandling::Keep);
+        let pixels = match display_target {
+            DisplayTarget::DisplayP3 => to_display_p3_8(&delivered.image, AlphaHandling::Keep),
+            DisplayTarget::Srgb => to_srgb8(&delivered.image, AlphaHandling::Keep),
+        };
         drop(delivered);
         // C31/T08：封包在 RGBA 之外还有 4B 头与 JSON 元数据。按可核对上界
         // 先租完整封包（而不是只租像素），分配前覆盖头+元数据+像素的实际长度。
@@ -931,7 +952,8 @@ impl EditorService {
             plan_id: plan.plan_id.clone(),
             width: pixels.width,
             height: pixels.height,
-            color_space: "srgb".to_string(),
+            color_space: display_target.as_wire().to_string(),
+            display_generation,
         };
         let encoded = encode_compare(&meta, &pixels.rgba)?;
         // 交付前再核一次：仍是同一开场、同一侧、且该侧意图未被更新的接纳覆盖。

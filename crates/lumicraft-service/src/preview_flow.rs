@@ -4,7 +4,7 @@ use super::{
     FrameMeta, FramePacket, ImagingSnapshot, Observation, PreviewCompletion, PreviewDecision,
     PreviewFrame, PreviewIdentity, PreviewTask, PublishedView, RenderPlan, RenderTarget,
     ServiceError, TaskClass, TaskPriority, ViewportSignature, lock, observed_document, preview,
-    to_srgb8,
+    to_display_p3_8, to_srgb8,
 };
 use crate::{lens::LensTrace, trace::TraceContext};
 use std::sync::atomic::Ordering;
@@ -565,11 +565,20 @@ impl EditorService {
         let lease = self
             .budget
             .try_acquire(BudgetKind::PreviewFrame, expected)?;
-        // V3-01 诊断：把 sRGB 转换从 render 分开计时，定位帧耗时大头（默认关闭零开销）。
-        let srgb_ctx = TraceContext::source(task.identity.source_id.clone()).with_seq(task.seq);
-        let srgb_span = self.trace().timed("to_srgb8", srgb_ctx);
-        let pixels = to_srgb8(&delivered.image, lumicraft_io::AlphaHandling::Keep);
-        drop(srgb_span);
+        // V3-01 诊断：把送显变换从 render 分开计时，定位帧耗时大头（默认关闭零开销）。
+        // V3-03/3.4：按发起时冻结的送显目标选末端变换；两目标共用同一浮点工作图和
+        // encode_rgba8 路径，只是 RGB 目标不同。sRGB 仍是默认/回退目标。
+        let encode_ctx = TraceContext::source(task.identity.source_id.clone()).with_seq(task.seq);
+        let encode_span = self.trace().timed("to_display", encode_ctx);
+        let pixels = match task.display_target {
+            crate::frame::DisplayTarget::DisplayP3 => {
+                to_display_p3_8(&delivered.image, lumicraft_io::AlphaHandling::Keep)
+            }
+            crate::frame::DisplayTarget::Srgb => {
+                to_srgb8(&delivered.image, lumicraft_io::AlphaHandling::Keep)
+            }
+        };
+        drop(encode_span);
         drop(delivered);
         if u64::try_from(pixels.rgba.len()).unwrap_or(u64::MAX) != expected {
             return Err(ServiceError::Fault("frame_length"));
@@ -582,6 +591,8 @@ impl EditorService {
             pixels,
             lease: Some(std::sync::Arc::new(lease)),
             lens_receipt,
+            display_target: task.display_target,
+            display_generation: task.display_generation,
         })
     }
 

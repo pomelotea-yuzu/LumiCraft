@@ -96,6 +96,10 @@ pub struct PreviewTask {
     pub lens: Option<crate::lens::LensAttachment>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
     pub analysis_binding: Option<lumicraft_core::AnalysisBinding>,
+    /// V3-03/3.4：发起时冻结的送显目标与显示环境代次。不进成像身份/缓存键，
+    /// 只决定出帧末端的 SDR 变换并写进帧元数据，供前端按代次接纳。
+    pub display_target: crate::frame::DisplayTarget,
+    pub display_generation: u64,
 }
 
 impl PreviewTask {
@@ -144,6 +148,9 @@ pub struct PreviewFrame {
     /// 像素缓冲的实际占用：随帧的**最后一个持有者**归还。
     pub lease: Option<Arc<BudgetLease>>,
     pub(crate) lens_receipt: Option<crate::lens::LensReceipt>,
+    /// V3-03/3.4：本帧的送显目标与显示环境代次（从冻结的票透传）。
+    pub display_target: crate::frame::DisplayTarget,
+    pub display_generation: u64,
 }
 
 impl PartialEq for PreviewFrame {
@@ -421,6 +428,8 @@ impl PreviewGate {
             person,
             auto: None,
             lens: None,
+            display_target: crate::frame::DisplayTarget::Srgb,
+            display_generation: 0,
         };
         if self.in_flight.is_none() {
             self.in_flight = Some(task.clone());
@@ -664,6 +673,8 @@ mod tests {
             },
             lease: None,
             lens_receipt: None,
+            display_target: task.display_target,
+            display_generation: task.display_generation,
         }
     }
 

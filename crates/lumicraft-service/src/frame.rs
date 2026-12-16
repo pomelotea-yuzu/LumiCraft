@@ -32,6 +32,42 @@ pub const MAX_META_BYTES: usize = 64 * 1024;
 pub fn is_known_frame_color_space(v: &str) -> bool {
     v == FRAME_COLOR_SRGB || v == FRAME_COLOR_DISPLAY_P3
 }
+
+/// 送显目标（V3-03/3.4）：决定浮点工作图在出帧末端走哪个 SDR 变换。
+///
+/// 这是**显示环境**的选择，不进成像身份、不进缓存键（design「显示器、画布和输出目标
+/// 不进入这些上游键」）；同一份浮点结果可以按目标换帧。线协议用 [`Self::as_wire`]
+/// 写进帧元数据，前端据此用匹配色域的画布上下文绘制。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayTarget {
+    /// sRGB SDR，也是所有受限/未知环境的回退目标。
+    #[default]
+    Srgb,
+    /// Display P3 广色域 SDR。
+    DisplayP3,
+}
+
+impl DisplayTarget {
+    /// 从线协议字符串解析；未知值安全回退 sRGB（design「绘制目标不确定就切回 sRGB」）。
+    #[must_use]
+    pub fn from_wire(v: &str) -> Self {
+        if v == FRAME_COLOR_DISPLAY_P3 {
+            Self::DisplayP3
+        } else {
+            Self::Srgb
+        }
+    }
+
+    /// 写进帧元数据的色彩空间标识。
+    #[must_use]
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Srgb => FRAME_COLOR_SRGB,
+            Self::DisplayP3 => FRAME_COLOR_DISPLAY_P3,
+        }
+    }
+}
+
 const HEADER_LEN: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,6 +133,9 @@ pub struct CompareFrameMeta {
     pub width: u32,
     pub height: u32,
     pub color_space: String,
+    /// V3-03/3.4：显示环境代次。换屏/色域变化推进它，前端据此拒收旧环境迟到的比较帧。
+    #[serde(default)]
+    pub display_generation: u64,
 }
 
 /// 比较帧协议版本。与画布帧分开，旧前端遇到新版本必须拒绝。
@@ -395,6 +434,23 @@ mod tests {
     }
 
     #[test]
+    fn v303_display_target_wire_roundtrip_and_unknown_falls_back_to_srgb() {
+        assert_eq!(DisplayTarget::Srgb.as_wire(), FRAME_COLOR_SRGB);
+        assert_eq!(DisplayTarget::DisplayP3.as_wire(), FRAME_COLOR_DISPLAY_P3);
+        assert_eq!(
+            DisplayTarget::from_wire(FRAME_COLOR_DISPLAY_P3),
+            DisplayTarget::DisplayP3
+        );
+        assert_eq!(
+            DisplayTarget::from_wire(FRAME_COLOR_SRGB),
+            DisplayTarget::Srgb
+        );
+        // 未知/空串都安全回退 sRGB（design「绘制目标不确定就切回 sRGB」）。
+        assert_eq!(DisplayTarget::from_wire("adobergb"), DisplayTarget::Srgb);
+        assert_eq!(DisplayTarget::from_wire(""), DisplayTarget::Srgb);
+    }
+
+    #[test]
     fn rejects_truncation_wrong_length_and_wrong_colorspace() {
         let frame = encode(&meta(), &[0; 16]).unwrap();
         for bad in [&frame[..2], &frame[..frame.len() - 1], &[0u8; 4]] {
@@ -434,6 +490,7 @@ mod tests {
             width: 2,
             height: 2,
             color_space: "srgb".to_string(),
+            display_generation: 0,
         }
     }
 

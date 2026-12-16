@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lumicraft_core::{
     BrushStroke, CropRect, EditDocument, GradientEnd, LocalRegion, ParamSet, ParamValue,
@@ -645,6 +646,24 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         tauri::WindowEvent::Destroyed => {
             // 未经 CloseRequested 的销毁路径（如退出进程）同样释放工作区锁；幂等。
             let _ = state.service.close_archive();
+        }
+        // V3-03/3.4：像素比例变化（换到不同缩放的屏幕 / 系统改分辨率）由原生窗口层捕获，
+        // 合并连续通知后推给前端重新探测色域并重取帧。前端据此推进显示代次，旧帧被拒。
+        tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            static LAST_EMIT_MS: AtomicU64 = AtomicU64::new(0);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let last = LAST_EMIT_MS.load(Ordering::Relaxed);
+            // 150ms 合并：换屏常连发多次配置通知，只让前端重取一次。
+            if now_ms.saturating_sub(last) >= 150
+                && LAST_EMIT_MS
+                    .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let _ = window.emit("prod-display-change", json!({ "scaleFactorChanged": true }));
+            }
         }
         _ => {}
     }

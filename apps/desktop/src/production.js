@@ -64,6 +64,12 @@ import { createPatchQueue } from "./patch_queue.js";
 import { createSettleGuard } from "./gesture_settle.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
+import {
+  SRGB as DISPLAY_SRGB,
+  chooseDisplayTarget,
+  createDisplayMode,
+  probeDisplayP3,
+} from "./display_mode.js";
 import { withFrameAck, withPreviewDeadline } from "./frame_ack.js";
 import { gridInitialFocus, topLayerKey } from "./focus_scope.js";
 import {
@@ -187,7 +193,9 @@ window.addEventListener("unhandledrejection", (event) => {
   const el = document.getElementById("error");
   if (el) el.textContent = `启动拒绝：${String(event.reason?.message ?? event.reason)}`;
 });
-const ctx = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
+// V3-03/3.4：主画布上下文随送显目标色域创建；P3 帧必须用 display-p3 上下文绘制。
+// 默认 sRGB；只有探测到可靠 P3 才重建为广色域上下文。
+let ctx = canvas.getContext("2d", { alpha: false, colorSpace: DISPLAY_SRGB });
 const overlay = document.getElementById("overlay");
 const octx = overlay.getContext("2d");
 const statusEl = document.getElementById("status");
@@ -610,6 +618,8 @@ const state = {
   editGeneration: 0,
   seq: 0,
   lastFrameSeq: 0,
+  // V3-03/3.4：送显模式（目标 + 显示环境代次）。默认 sRGB，探测到可靠 P3 才切换。
+  displayMode: createDisplayMode(DISPLAY_SRGB),
   pan: { x: 0, y: 0 },
   frame: { width: 0, height: 0 },
   region: { x: 0, y: 0 },
@@ -766,6 +776,12 @@ async function chooseExit(choice) {
 exitEl.wait.addEventListener("click", () => { void chooseExit("wait"); });
 exitEl.stop.addEventListener("click", () => { void chooseExit("stop"); });
 exitEl.stay.addEventListener("click", () => { void chooseExit("stay"); });
+
+// V3-03/3.4：原生窗口层报告的像素比例/屏幕变化；推进显示代次并重取帧。
+// 与 resize 触发的 refreshDisplayEnvironment 幂等：同一次变化只推进一代。
+listen("prod-display-change", () => {
+  refreshDisplayEnvironment();
+});
 
 listen("prod-exit", (event) => {
   const verdict = event.payload;
@@ -1956,6 +1972,44 @@ function decodeFrame(buf) {
   return decodeFrameBuffer(buf, canvas);
 }
 
+/** V3-03/3.4：发起取帧时固定的送显目标与显示代次（主画布与比较帧共用）。 */
+function displayReqFields() {
+  const snap = state.displayMode.snapshot();
+  return { displayTarget: snap.target, displayGeneration: snap.generation };
+}
+
+/**
+ * V3-03/3.4：窗口环境变化时用可控事件补测显示链路。
+ * 像素比例变化（换到不同缩放的屏幕 / 系统改分辨率）视作环境变化，强制推进代次；
+ * 仅窗口尺寸变化不推进代次（那只是取景变化，交给正常的重新取帧）。
+ * 无广色域屏时 probe 判不可用 → 回退 sRGB，画面与旧行为一致。
+ */
+let lastDevicePixelRatio = window.devicePixelRatio || 1;
+function refreshDisplayEnvironment() {
+  const dpr = window.devicePixelRatio || 1;
+  const scaleChanged = dpr !== lastDevicePixelRatio;
+  const probe = probeDisplayP3(() => document.createElement("canvas"));
+  const target = chooseDisplayTarget(probe);
+  const changed = state.displayMode.onEnvironmentChange(target, scaleChanged);
+  lastDevicePixelRatio = dpr;
+  if (!changed) return;
+  // 环境代次推进后旧帧一律作废，按新目标/代次重取主图与各比较视图。
+  ensureCanvasColorSpace(state.displayMode.target);
+  requestPreview().catch(() => {});
+  refreshCompareFrames().catch(() => {});
+  if (state.split.active) refreshSplitFrames().catch(() => {});
+}
+
+/** 按送显目标确保主画布上下文色域匹配；返回是否重建过。 */
+function ensureCanvasColorSpace(target) {
+  const wanted = target === "display-p3" ? "display-p3" : DISPLAY_SRGB;
+  if (ctx && ctx.canvas === canvas && ctx.getContextAttributes?.().colorSpace === wanted) {
+    return false;
+  }
+  ctx = canvas.getContext("2d", { alpha: false, colorSpace: wanted });
+  return true;
+}
+
 function frameDigest() {
   return digestFrame(canvas, ctx);
 }
@@ -2127,7 +2181,9 @@ async function requestPreview() {
       // Fit／观察配方的目标尺寸是画布设备像素，不是源尺寸：把 grid 当目标送过去，
       // 大图会按原始分辨率出帧，回来又被"帧比画布大"拒掉，画面永远空白（2026-12-03 真 GUI 复跑发现）。
       ...previewTarget(plan.mode, plan.grid, vp),
+      ...displayReqFields(),
     };
+    const requestedDisplay = { ...displayReqFields() };
     const tSent = performance.now();
     fix02("preview", {
       intent: state.gesture?.intent ?? 0, seq, phase: "sent",
@@ -2163,9 +2219,13 @@ async function requestPreview() {
           viewGeneration: state.viewGeneration,
           editGeneration: state.editGeneration,
           compositionId: plan.composition.compositionId,
+          displayGeneration: requestedDisplay.displayGeneration,
+          colorSpace: requestedDisplay.displayTarget,
         },
         state.lastFrameSeq,
       );
+      if (rejection === "stale_display") throw new Error("帧来自旧显示环境（换屏/色域已变）");
+      if (rejection === "wrong_color_space") throw new Error("帧色域与发起目标不符");
       if (rejection === "not_accepted") throw new Error("帧被服务状态机丢弃");
       if (rejection === "wrong_source") throw new Error("帧属于另一张照片");
       if (rejection === "stale_view") throw new Error("帧来自过期视图");
@@ -2175,6 +2235,9 @@ async function requestPreview() {
       if (rejection === "unsupported_version") throw new Error("帧协议版本不受支持");
       if (rejection === "missing_composition") throw new Error("帧缺少构图回执");
 
+      // V3-03/3.4：按接纳帧的色域确保画布上下文匹配，再绘制。P3 帧落 display-p3 上下文，
+      // 由系统做最后一次屏幕适配；sRGB 回退落 sRGB 上下文。覆盖层坐标系不变。
+      ensureCanvasColorSpace(meta.colorSpace);
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
@@ -4871,6 +4934,10 @@ function decodeCompareFrame(buf, expected) {
   if (meta.sessionId !== expected.sessionId) throw new Error("compare_stale_session");
   if (meta.side !== expected.side) throw new Error("compare_wrong_side");
   if (meta.intent !== expected.intent) throw new Error("compare_stale_intent");
+  // V3-03/3.4：换屏后旧环境的比较帧即使会话/侧别/意图都对也要丢弃。
+  if ((meta.displayGeneration ?? 0) !== (expected.displayGeneration ?? 0)) {
+    throw new Error("compare_stale_display");
+  }
   const need = meta.width * meta.height * 4;
   if (meta.width > expected.maxWidth || meta.height > expected.maxHeight) {
     throw new Error("frame_exceeds_canvas");
@@ -4886,7 +4953,8 @@ function drawCompareSide(side, canvas, bytes, expected) {
   const rect = canvas.getBoundingClientRect();
   canvas.width = Math.max(1, Math.round(rect.width * ratio));
   canvas.height = Math.max(1, Math.round(rect.height * ratio));
-  const ctx = canvas.getContext("2d");
+  // V3-03/3.4：按帧自带色域建上下文，避免把 P3 像素画进 sRGB 画布被改色。
+  const ctx = canvas.getContext("2d", { colorSpace: meta.colorSpace });
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   // 1:1 对设备像素：帧物理尺寸即画布物理尺寸，居中放置仅处理边框取整。
   ctx.putImageData(
@@ -4910,6 +4978,7 @@ async function refreshCompareFrames() {
     const intent = ++state.compareIntent[side];
     const width = Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1)));
     const height = Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1)));
+    const requestedDisplay = displayReqFields();
     try {
       // C31/T08：并排帧与画布帧共用收包即确认接缝，按会话/侧别/意图归还 IPC 租约。
       const bytes = await withFrameAck(
@@ -4923,6 +4992,7 @@ async function refreshCompareFrames() {
             height,
             x: state.region?.x ?? 0,
             y: state.region?.y ?? 0,
+            ...requestedDisplay,
           },
         }),
         (key) => invoke("prod_frame_ack", { key }),
@@ -4936,6 +5006,7 @@ async function refreshCompareFrames() {
         intent,
         maxWidth: width,
         maxHeight: height,
+        displayGeneration: requestedDisplay.displayGeneration,
       });
     } catch (error) {
       status(error?.message || String(error));
@@ -5046,12 +5117,14 @@ async function refreshPhotoCompareFrames() {
     const height = Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1)));
     const info = side === 0 ? pc.left : pc.right;
     if (info.reason) continue; // 不可用侧不取帧、不用对侧或旧帧替代。
+    const requestedDisplay = displayReqFields();
     try {
       const bytes = await withFrameAck(
         invoke("prod_variant_compare_frame", {
           req: {
             sessionId: pc.sessionId, side, intent, mode, width, height,
             x: pc.origin[side].x, y: pc.origin[side].y,
+            ...requestedDisplay,
           },
         }),
         (key) => invoke("prod_frame_ack", { key }),
@@ -5060,6 +5133,7 @@ async function refreshPhotoCompareFrames() {
       if (state.photoCompare !== pc || pc.sessionId !== state.photoCompare.sessionId) continue;
       drawCompareSide(side, canvas, bytes, {
         sessionId: pc.sessionId, side, intent, maxWidth: width, maxHeight: height,
+        displayGeneration: requestedDisplay.displayGeneration,
       });
     } catch (error) {
       // 单侧失败只标该侧，不遮掉另一侧；状态行说明原因。
@@ -5223,11 +5297,12 @@ async function refreshSplitFrames() {
   for (const side of [0, 1]) {
     const intent = (state.split.intents ??= [0, 0]);
     const seq = ++intent[side];
+    const requestedDisplay = displayReqFields();
     try {
       const bytes = await withFrameAck(
         invoke("prod_variant_compare_frame", {
           req: { sessionId: sid, side, intent: seq, mode, width, height,
-            x: state.region?.x ?? 0, y: state.region?.y ?? 0 },
+            x: state.region?.x ?? 0, y: state.region?.y ?? 0, ...requestedDisplay },
         }),
         (key) => invoke("prod_frame_ack", { key }),
         `selfcompare:${sid}:${side}:${seq}`,
@@ -5235,6 +5310,7 @@ async function refreshSplitFrames() {
       if (state.split.sessionId !== sid) continue; // 迟到帧丢弃，不覆盖新会话
       const { imageData } = decodeCompareFrame(bytes, {
         sessionId: sid, side, intent: seq, maxWidth: width, maxHeight: height,
+        displayGeneration: requestedDisplay.displayGeneration,
       });
       splitFrames[side] = imageData;
     } catch (error) {
@@ -5254,7 +5330,9 @@ function compositeSplit() {
   if (splitCanvas.width !== w || splitCanvas.height !== h) {
     splitCanvas.width = w; splitCanvas.height = h;
   }
-  const ctx = splitCanvas.getContext("2d");
+  // V3-03/3.4：分割对照两侧同取景同送显目标，按当前目标色域建上下文。
+  const splitColorSpace = state.displayMode.target;
+  const ctx = splitCanvas.getContext("2d", { colorSpace: splitColorSpace });
   ctx.fillStyle = "#000"; ctx.fillRect(0, 0, w, h);
   const regions = splitRegions(state.split);
   // 两侧同图同取景，帧尺寸一致；各自铺满画布，用 clip 只显示分界线一侧。
@@ -5262,7 +5340,7 @@ function compositeSplit() {
     if (!src) continue;
     const off = side === 0 ? splitBaseCanvas : splitCurrentCanvas;
     if (off.width !== src.width || off.height !== src.height) { off.width = src.width; off.height = src.height; }
-    off.getContext("2d").putImageData(src, 0, 0);
+    off.getContext("2d", { colorSpace: splitColorSpace }).putImageData(src, 0, 0);
     const x0 = Math.round(region[0] * w);
     const x1 = Math.round(region[1] * w);
     const cw = x1 - x0;
@@ -5382,6 +5460,7 @@ document.getElementById("compare-close").addEventListener("click", () => {
   else closeVariantCompare().catch((e) => fail(e?.message || String(e)));
 });
 window.addEventListener("resize", () => {
+  refreshDisplayEnvironment();
   refreshCompareFrames().catch(() => {});
   if (state.split.active) refreshSplitFrames().catch(() => {});
 });
@@ -5639,6 +5718,8 @@ backupEls.confirmApply?.addEventListener("click", async () => {
 });
 
 resizeSurfaces();
+// V3-03/3.4：启动时探测一次送显能力；首帧即按正确目标/代次出帧（无 P3 时仍 sRGB）。
+refreshDisplayEnvironment();
 window.addEventListener("resize", () => requestPreview());
 
 // 空白态启动；dev 证据（原型跳转、诊断）只在 LUMICRAFT_DEV=1 时出现（UI01 D1）。

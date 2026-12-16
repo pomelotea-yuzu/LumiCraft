@@ -104,7 +104,7 @@ use lumicraft_io::{
     Limits, OrientationState, OutcomeJournal, PublishIntent, PublishJournal, PublishSettlement,
     RawAxes, RawDeveloper, RawRequest, RawSettings, ReadOnlyInput, SourceRef, Staged,
     TerminalState, UnsettledPublish, VerifiedBytes, exposure_plan, inspect, platform_developer,
-    reuse_session, to_srgb8, working_with_axes,
+    reuse_session, to_display_p3_8, to_srgb8, working_with_axes,
 };
 
 /// RGBA 每像素样本数。
@@ -150,8 +150,9 @@ pub use error::ServiceError as Error;
 pub use export::{CancelOutcome, ExportSpec, ExportStart, OutputFormat};
 pub use export::{CancelOutcome as ExportCancel, ExportStart as StartResult};
 pub use frame::{
-    COMPARE_FRAME_VERSION, CompareFrameMeta, FRAME_KIND_C18_TOOL, FRAME_KIND_COMPOSITE,
-    FRAME_VERSION, FrameMeta, FramePacket, decode_compare,
+    COMPARE_FRAME_VERSION, CompareFrameMeta, DisplayTarget, FRAME_COLOR_DISPLAY_P3,
+    FRAME_COLOR_SRGB, FRAME_KIND_C18_TOOL, FRAME_KIND_COMPOSITE, FRAME_VERSION, FrameMeta,
+    FramePacket, decode_compare, is_known_frame_color_space,
 };
 pub use gesture::{
     CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,

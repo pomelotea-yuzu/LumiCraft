@@ -49,7 +49,8 @@ pub use lut::{
 };
 pub use output::{
     AlphaHandling, JPEG_QUALITY, PNG_STREAM_BYTES, PNG_ZLIB_LEVEL, PngRowWriter, Srgb8,
-    encode_alpha, encode_jpeg, encode_jpeg_rgb, encode_png, jpeg_settings, png_settings, to_srgb8,
+    encode_alpha, encode_jpeg, encode_jpeg_rgb, encode_png, jpeg_settings, png_settings,
+    to_display_p3_8, to_srgb8,
 };
 pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
 pub use publish::{Faults, OutcomeJournal, Staged, TerminalState, cleanup_task_temps};

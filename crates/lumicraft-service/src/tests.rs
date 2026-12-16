@@ -1592,3 +1592,39 @@ fn v303_export_preview_rejects_unconfirmed_draft() {
     let err = service.export_preview(false).unwrap_err();
     assert!(format!("{err:?}").contains("unconfirmed"), "{err:?}");
 }
+
+#[test]
+fn v303_preview_frame_follows_display_target_and_generation() {
+    // 同一浮点工作图、同一请求，P3 与 sRGB 两个送显目标必须给出不同码值，
+    // 且帧原样带回发起时冻结的显示代次（V3-03/3.4）。
+    let (_d, service) = open_service(&[235, 60, 30, 255]);
+    let viewport = viewport();
+
+    let encode = |seq, target, generation| {
+        let published = service.publish_viewport(seq, viewport).unwrap();
+        let decision = service
+            .request_preview_published(seq, published, RenderTarget::Full, Observation::After)
+            .unwrap();
+        let PreviewDecision::Start(mut task) = decision else {
+            panic!("首个预览请求必须开跑")
+        };
+        task.display_target = target;
+        task.display_generation = generation;
+        let frame = service.execute_preview(&task).unwrap();
+        let _ = service.complete_preview(task.token, Ok(frame.clone()));
+        frame
+    };
+
+    let srgb = encode(1, DisplayTarget::Srgb, 3);
+    let p3 = encode(2, DisplayTarget::DisplayP3, 3);
+    assert_eq!(srgb.display_target, DisplayTarget::Srgb);
+    assert_eq!(p3.display_target, DisplayTarget::DisplayP3);
+    assert_eq!(srgb.display_generation, 3);
+    assert_eq!(p3.display_generation, 3);
+    assert_eq!(srgb.pixels.rgba.len(), p3.pixels.rgba.len());
+    // 饱和红在无 sRGB 钳位的前提下，P3 与 sRGB 末端变换给出不同码值。
+    assert_ne!(
+        srgb.pixels.rgba, p3.pixels.rgba,
+        "广色域与 sRGB 目标必须对同一工作图给出不同送显像素"
+    );
+}

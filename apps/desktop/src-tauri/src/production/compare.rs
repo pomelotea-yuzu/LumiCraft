@@ -30,6 +30,12 @@ pub struct CompareFrameReq {
     pub x: u32,
     #[serde(default)]
     pub y: u32,
+    /// V3-03/3.4：发起时固定的送显目标（"srgb" | "display-p3"）。未知值回退 sRGB。
+    #[serde(default)]
+    pub display_target: String,
+    /// V3-03/3.4：发起时固定的显示环境代次。
+    #[serde(default)]
+    pub display_generation: u64,
 }
 
 #[tauri::command]
@@ -84,9 +90,17 @@ pub fn prod_variant_compare_frame(
         }),
         _ => return Err(state.fail(ServiceError::Fault("unknown_view_mode"))),
     };
+    let display = lumicraft_service::DisplayTarget::from_wire(&req.display_target);
     let bytes = state
         .service
-        .compare_frame(req.session_id, req.side, req.intent, target)
+        .compare_frame_with_display(
+            req.session_id,
+            req.side,
+            req.intent,
+            target,
+            display,
+            req.display_generation,
+        )
         .map_err(|e| state.fail(e))?;
     Ok(Response::new(bytes))
 }

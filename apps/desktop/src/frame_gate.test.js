@@ -30,6 +30,22 @@ test("合格帧放行，各类过期/错源逐项拒绝", () => {
   assert.equal(frameRejection({ ...meta, seq: 10 }, expect, 11), "stale_seq");
 });
 
+test("V3-03/3.4：旧显示代次与错标色域的帧一律拒绝", () => {
+  const withDisplay = { ...expect, displayGeneration: 5, colorSpace: "display-p3" };
+  const displayMeta = {
+    ...meta,
+    displayGeneration: 5,
+    colorSpace: "display-p3",
+  };
+  assert.equal(frameRejection(displayMeta, withDisplay, 11), null);
+  // 换屏后环境代次推进，旧环境那帧即使身份全对也要丢弃。
+  assert.equal(frameRejection(displayMeta, { ...withDisplay, displayGeneration: 6 }, 11), "stale_display");
+  // 色域错标：发起时要 P3，回来的帧声称 sRGB → 拒。
+  assert.equal(frameRejection({ ...displayMeta, colorSpace: "srgb" }, withDisplay, 11), "wrong_color_space");
+  // 缺省视为 0/不检查，兼容未带显示字段的旧帧。
+  assert.equal(frameRejection(meta, expect, 11), null);
+});
+
 test("帧必须自证构图：旧版本、缺回执、旧构图一律拒绝", () => {
   assert.equal(frameRejection({ ...meta, version: 1 }, expect, 11), "unsupported_version");
   assert.equal(frameRejection({ ...meta, composition: undefined }, expect, 11), "missing_composition");

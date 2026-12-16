@@ -34,6 +34,12 @@ pub struct PreviewReq {
     /// 请求发出时的激活代次；切图后的迟到请求必须被拒。
     #[serde(default)]
     pub activation: Option<u64>,
+    /// V3-03/3.4：发起时固定的送显目标（"srgb" | "display-p3"）。未知值回退 sRGB。
+    #[serde(default)]
+    pub display_target: String,
+    /// V3-03/3.4：发起时固定的显示环境代次；换屏后旧代次的帧必须被前端拒收。
+    #[serde(default)]
+    pub display_generation: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -336,7 +342,7 @@ fn prod_preview_blocking(
     };
     // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，
     // 服务侧再核一次（旧 G／O 一律拒绝，不拿旧尺寸钳新视口）。
-    let task = match service.request_preview_composed(
+    let mut task = match service.request_preview_composed(
         req.seq,
         published,
         target,
@@ -346,6 +352,11 @@ fn prod_preview_blocking(
     )? {
         PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
     };
+    // V3-03/3.4：把发起时固定的送显目标与显示代次写进冻结的票；出帧按它选末端变换，
+    // 帧元数据再原样带回给前端核对。显示目标不进成像身份/缓存键，只影响送显。
+    let display = lumicraft_service::DisplayTarget::from_wire(&req.display_target);
+    task.display_target = display;
+    task.display_generation = req.display_generation;
     if observation == Observation::After && req.mode == "full100" {
         super::fix07_probe::record_ticket(&format!("ticket-{}", req.seq), || {
             let variant = service.variant_info();
@@ -382,6 +393,9 @@ fn prod_preview_blocking(
             _ => None,
         })
         .ok_or(ServiceError::Fault("frame_not_accepted"))?;
+    // V3-03/3.4：从帧取出送显目标与代次（像素在此后被移走），写进元数据供前端核对。
+    let display_target = result.display_target;
+    let display_generation = result.display_generation;
     let pixels = result.pixels;
     let accepted = task.identity.view_generation == req.view_generation;
     let source_id = service.open_info().map(|i| i.source_id).unwrap_or_default();
@@ -437,7 +451,7 @@ fn prod_preview_blocking(
         plan_id: task.plan_id,
         width: pixels.width,
         height: pixels.height,
-        color_space: "srgb".to_string(),
+        color_space: display_target.as_wire().to_string(),
         accepted,
         render_us: started.elapsed().as_micros() as u64,
         composition,
@@ -449,7 +463,7 @@ fn prod_preview_blocking(
         activation: service.activation_id(),
         revision: task.snapshot.revision,
         has_layer_transform: has_layer_transform && !is_tool,
-        display_generation: 0, // V3-03/3.3 字段就位；跨屏代次推进由任务 3.4 接入
+        display_generation, // V3-03/3.4：发起时固定的显示环境代次，前端据此拒收旧环境迟到帧
     };
     let encode_started = Instant::now();
     let packet = service.encode_frame(&meta, &pixels.rgba)?;
