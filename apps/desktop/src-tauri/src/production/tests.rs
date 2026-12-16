@@ -135,6 +135,7 @@ fn protocol_stage_names_are_fixed() {
         activation: 0,
         revision: 1,
         has_layer_transform: false,
+        display_generation: 0,
     };
     let bytes = lumicraft_service::frame::encode(&meta, &[0; 16]).unwrap();
     let decoded = lumicraft_service::frame::decode(&bytes).unwrap();

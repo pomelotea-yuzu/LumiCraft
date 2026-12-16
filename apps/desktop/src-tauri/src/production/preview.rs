@@ -449,6 +449,7 @@ fn prod_preview_blocking(
         activation: service.activation_id(),
         revision: task.snapshot.revision,
         has_layer_transform: has_layer_transform && !is_tool,
+        display_generation: 0, // V3-03/3.3 字段就位；跨屏代次推进由任务 3.4 接入
     };
     let encode_started = Instant::now();
     let packet = service.encode_frame(&meta, &pixels.rgba)?;

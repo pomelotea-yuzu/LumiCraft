@@ -25,8 +25,12 @@
   - 进展（2026-12-16，续）：后端解码与缓存联动已接通。`icc::RgbProfile::display_p3()` 生产版内建 P3（与已发布矩阵/LCMS 期望逐码值一致）；`SourceRef` 新增 `input_profile` + `profile_override_applies`（仅普通无 ICC 图生效，RAW/HEIC/带 ICC 忽略）+ `interpretation_version`（自动=`"1"`、指定=`"1:srgb"`/`"1:p3"`）；`normalize` 普通图路径按 `input_profile` 选内建 profile（`profile_for_decode`）；`snapshot_for` 用 `interpretation_version` 使缓存键/成像身份区分解释；`plan::is_supported_interpretation` 放开接受三种版本、未知串拒绝；打开/恢复时把文档 `input_profile` 注入 `Session.source`。新增 4 单测（内建 P3 一致性、覆盖适用性、P3 保留 sRGB 合并的两红阶、版本可读）。全 workspace 1166+ 测试 + clippy 全绿。
   - 待完成（仍未宣称整项完成）：①运行期即时生效——当前 `Session` 是 `Arc`，运行期指定配置后画面不会立刻重解，需让 source 的 profile 可运行时变更（如 `Cell`）并在 commit 后同步；②Tauri 命令暴露指定/恢复入口；③「文件与色彩」界面显示声明/解释/位深/动态范围/工作空间/显示模式；④无声明 JPEG 的配置预览；⑤真机 GUI 用 P3 样本核对。重开带 P3 的版本已能正确按该解释解码（打开时注入）。另：`archive::history::load_step` 的 `schema != DOCUMENT_SCHEMA_VERSION` 单一判断（R1 关联）留待任务 1.4。
 - [ ] 3.3 **统一两种 SDR 帧的编码与校验。** 从浮点结果生成 P3 或 sRGB 帧，更新主预览与比较的封包、解码和接纳检查。用独立色块参考值核对转换，验证错标、旧代次和异常长度被拒且资源释放。
+  - 进展（2026-12-16，可单测闭环）：`icc::linear_srgb_to_linear_p3`（矩阵 `P3⁻¹·sRGB`，往返验证）；`output::to_display_p3_8` 与 `to_srgb8` 共用参数化 `encode_rgba8`（限幅/并行/alpha 逐字节一致，sRGB 全部 output 测试无回归）；色块判据验证：P3 帧还原 240/255 两红阶、sRGB 帧都合并到 255。`frame.rs` 加 `FRAME_COLOR_SRGB`/`FRAME_COLOR_DISPLAY_P3` + `is_known_frame_color_space` + `FrameMeta.display_generation`（serde default），主帧/比较帧解码接受两种目标、拒未知；前端 `frame_delivery.js`/`production.js` 同步放宽并新增 `frame_delivery.test.js`（纳入 check.sh 显式清单）。FRAME_VERSION 保持 3（P3 是新增合法 colorSpace，非语义破坏）。
+  - 未做（待 3.4 联动 + 真机）：生产出帧点 `preview.rs` 仍固定 `to_srgb8`+"srgb"，按显示目标选帧与推进 display_generation 需接屏幕色域决策（3.4）；P3 画布上下文/色块读回/实际广色域显示需真机广色域屏验证。当前 P3 能力在协议与转换层就绪，未宣称端到端显示完成。
 - [ ] 3.4 **接通实际画布和跨屏更新。** 按[画布方案](design.md#画布和跨屏)接入屏幕环境变化、回退与重试，联动直方图。检查主图、比较及预览在同倍率换屏、像素比例变化和断屏时刷新正确。网页路径受限时对照并接回有效的原生显示方案。
 - [ ] 3.5 **定位亮部损失。** 用超白阶梯逐段核对输入、浮点调整、送显和屏幕，降低曝光检查层次。若工作图提前截断则修复并复测，在本项记下实际测到的环节、首个损失点及留给 19 的限制。
+  - 进展（2026-12-16，后端段）：超白阶梯（线性 0.5/1/1.5/2）逐段核对——工作图 `WorkingImage` 保留扩展值不提前截断（`rgb_range()` 实测 `(0.5, 2.0)`），`apply_linear_gain` 不钳位；**首个（也是唯一）钳位点 = `output::encode_u8`（送显末端）**，1.5 与 2.0 在 SDR 输出都夹到 255 合并，这是 sRGB SDR 目标的预期限幅、不是工作图损失。降曝光 ×0.4 后两级回到 ≤1 并重新可分辨（新增 `v303_superwhite_survives_until_output_and_recovers_after_exposure_down`），证明没有提前损失。
+  - 未测/限制：真正的「显示与屏幕」段（P3 显示面、色块读回、屏幕实际亮度）依赖广色域/真机屏幕，本轮未验证；留给 Change 19（单张 HDR）继续。当前 SDR 画布不宣称 HDR 亮度。
 
 ## 4. 导出、整体验证与归档
 

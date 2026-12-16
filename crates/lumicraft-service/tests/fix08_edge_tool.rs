@@ -134,6 +134,7 @@ fn r03_frame_meta_default_kind_is_composite() {
         activation: 7,
         revision: 12,
         has_layer_transform: true,
+        display_generation: 0,
     };
     // 模拟缺字段的旧 meta：删掉四项新字段后反序列化应取缺省 kind=composite。
     let mut value = serde_json::to_value(&full).unwrap();

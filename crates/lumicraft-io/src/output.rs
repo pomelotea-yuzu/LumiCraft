@@ -78,6 +78,34 @@ pub fn encode_alpha(linear: f32) -> u8 {
 /// 不能在编码后的码值上做，否则边缘会发灰。
 #[must_use]
 pub fn to_srgb8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
+    // 唯一的钳位点仍在 encode_u8；sRGB 目标直接把三个线性分量编码。
+    encode_rgba8(image, alpha, |rgb| {
+        [encode_u8(rgb[0]), encode_u8(rgb[1]), encode_u8(rgb[2])]
+    })
+}
+
+/// 从扩展线性工作图生成 Display P3 的 8-bit 送显像素（V3-03/3.3）。
+///
+/// 走与 [`to_srgb8`] 完全相同的并行/限幅/alpha 路径，只把 RGB 目标换成线性 Display P3
+/// （`sRGB → XYZ → P3`），再用 Display P3 的 sRGB 形状 TRC 编码。alpha 仍线性量化，
+/// 不套颜色曲线。这是送显帧：本函数不写任何 ICC 标签，色彩空间由帧元数据携带。
+#[must_use]
+pub fn to_display_p3_8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
+    encode_rgba8(image, alpha, |rgb| {
+        let p3 = crate::icc::linear_srgb_to_linear_p3(rgb);
+        [encode_u8(p3[0]), encode_u8(p3[1]), encode_u8(p3[2])]
+    })
+}
+
+/// 参数化 RGB 转换的 8-bit RGBA 编码：限幅只发生在 `encode_rgb` 内。
+///
+/// `to_srgb8` 与 `to_display_p3_8` 共用这一份实现，保证两目标的并行、padding 跳过、
+/// alpha 量化与透明标记逻辑逐字节一致（红线：预览与显示目标共用成像配方）。
+fn encode_rgba8(
+    image: &WorkingImage,
+    alpha: AlphaHandling,
+    encode_rgb: impl Fn([f32; 3]) -> [u8; 3] + Sync,
+) -> Srgb8 {
     // 小图开线程反而不划算：低于约 20 万像素直接串行。
     const PARALLEL_MIN_SAMPLES: usize = 200_000;
     let width = image.width() as usize;
@@ -85,10 +113,7 @@ pub fn to_srgb8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
     let row_samples = width * SAMPLES_PER_PIXEL;
     let total = row_samples * height;
     // 工作图行跨距按 64 B 对齐，可能宽于 width*4（例如适窗 853 px）。逐行只取有效
-    // 样本，跳过 padding，保证输出恰为 width*height*4——否则帧长度校验会失败，
-    // 且 padding 里的零值会被误当作透明像素写进成片。
-    // V3-01：逐像素 sRGB 编码含 powf，是纯 CPU 热点（适窗 254 万像素约 8ms）。
-    // 按行分块并行；每线程只写自己那段输出、只读工作图，逐字节结果与串行一致。
+    // 样本，跳过 padding，保证输出恰为 width*height*4——否则帧长度校验会失败。
     let mut rgba = vec![0u8; total];
     let opaque = AtomicBool::new(true);
     let data = image.as_slice();
@@ -120,12 +145,11 @@ pub fn to_srgb8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
                         (px[0] * a + flat, px[1] * a + flat, px[2] * a + flat, 1.0)
                     }
                 };
-                enc[0] = encode_u8(red);
-                enc[1] = encode_u8(green);
-                enc[2] = encode_u8(blue);
-                // alpha 不跟着颜色走 sRGB 传输曲线：PNG 的 alpha 通道本来就是线性强度，
-                // 解码时也没有线性化它（见 decode 里的 `px[3] / 65535`）。给它套一层
-                // 编码曲线会把 53.7% 不透明度写成 76%，半透明边缘直接偏白。
+                let encoded = encode_rgb([red, green, blue]);
+                enc[0] = encoded[0];
+                enc[1] = encoded[1];
+                enc[2] = encoded[2];
+                // alpha 不跟着颜色走传输曲线：PNG 的 alpha 通道本来就是线性强度。
                 enc[3] = encode_alpha(out_alpha);
                 if enc[3] != 255 {
                     opaque.store(false, Ordering::Relaxed);
@@ -135,8 +159,6 @@ pub fn to_srgb8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
     };
 
     if rows_per_chunk < height {
-        // 输出按行块切成互不重叠的可变切片，交给 scoped 线程；借用在 scope 内有效。
-        // 用游标推进而非 chunks_exact，避免 height 不被 rows_per_chunk 整除时漏掉尾块。
         std::thread::scope(|scope| {
             let mut rest = rgba.as_mut_slice();
             let mut y0 = 0usize;
@@ -965,5 +987,80 @@ mod tests {
         // 校验和写错的话整张 PNG 都会被解码器拒收，先用公开向量钉住实现
         assert_eq!(crc32(b"IEND"), 0xAE_42_60_82);
         assert_eq!(crc32(&[]), 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_possible_truncation)]
+mod v303_tests {
+    use super::*;
+
+    /// V3-03/3.5：超白阶梯逐段核对——工作图保留扩展值，首个钳位在送显末端 `encode_u8`。
+    /// 降曝光后两级重新可分辨，证明工作图没有提前截断（design「暂时超过普通白后压回」）。
+    #[test]
+    fn v303_superwhite_survives_until_output_and_recovers_after_exposure_down() {
+        let steps = [0.5_f32, 1.0, 1.5, 2.0];
+        let mut img = WorkingImage::zeros(steps.len() as u32, 1).unwrap();
+        for (i, v) in steps.iter().enumerate() {
+            img.set_pixel(i as u32, 0, [*v, *v, *v, 1.0]);
+        }
+        // 工作图阶段：四级原样保留，无提前截断
+        assert_eq!(img.rgb_range(), (0.5, 2.0));
+
+        // 送显（SDR）：1.5 与 2.0 都夹到 255，合并——这是 SDR 目标的预期限幅，不是损失点
+        let before = to_srgb8(&img, AlphaHandling::Keep);
+        let red_at = |out: &Srgb8, i: usize| out.rgba[i * 4];
+        assert_eq!(red_at(&before, 2), 255);
+        assert_eq!(red_at(&before, 3), 255);
+        assert_eq!(
+            red_at(&before, 2),
+            red_at(&before, 3),
+            "超白两级在 SDR 下合并"
+        );
+
+        // 线性降曝光到 ×0.4（约 -1.32 EV）：超白两级都回到 ≤1 的可显示范围并重新可分辨。
+        // 若工作图早已截断到 1，这里两级都会是 1、无法分开——所以这是"没提前损失"的判据。
+        img.apply_linear_gain(0.4);
+        assert_eq!(img.rgb_range().1, 2.0 * 0.4, "增益不钳位");
+        let after = to_srgb8(&img, AlphaHandling::Keep);
+        assert!(
+            red_at(&after, 2) < red_at(&after, 3),
+            "降曝光后两级应重新可分辨: {:?}",
+            (0..4).map(|i| red_at(&after, i)).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[cfg(test)]
+mod v303_p3_frame_tests {
+    use super::*;
+
+    /// design 的判据：Display P3 目标下可辨的两个红阶，在 sRGB 送显变换后合并。
+    /// 用 P3 profile 把码值解到线性工作图，再分别走 `to_srgb8` / `to_display_p3_8`。
+    #[test]
+    fn v303_two_reds_merge_in_srgb_frame_but_split_in_p3_frame() {
+        let p3 = crate::icc::RgbProfile::display_p3();
+        let a = p3.code8_to_linear_srgb([240, 0, 0]);
+        let b = p3.code8_to_linear_srgb([255, 0, 0]);
+        let mut img = WorkingImage::zeros(2, 1).unwrap();
+        img.set_pixel(0, 0, [a[0], a[1], a[2], 1.0]);
+        img.set_pixel(1, 0, [b[0], b[1], b[2], 1.0]);
+
+        let srgb = to_srgb8(&img, AlphaHandling::Keep);
+        let p3_frame = to_display_p3_8(&img, AlphaHandling::Keep);
+        let red = |out: &Srgb8, i: usize| out.rgba[i * 4];
+
+        // P3 帧应还原出两个不同的红码值（240 vs 255）
+        assert!(
+            red(&p3_frame, 0) < red(&p3_frame, 1),
+            "P3 帧必须保留两红阶: {} vs {}",
+            red(&p3_frame, 0),
+            red(&p3_frame, 1)
+        );
+        assert!((i32::from(red(&p3_frame, 0)) - 240).abs() <= 1);
+        assert_eq!(red(&p3_frame, 1), 255);
+        // sRGB 帧下两者都限幅到满红，合并
+        assert_eq!(red(&srgb, 0), 255);
+        assert_eq!(red(&srgb, 1), 255);
     }
 }

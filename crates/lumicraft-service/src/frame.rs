@@ -21,8 +21,17 @@ pub const FRAME_VERSION: u8 = 3;
 /// 帧的观察种类：合成帧不接修边源落点，只有工具帧可接。
 pub const FRAME_KIND_COMPOSITE: &str = "composite";
 pub const FRAME_KIND_C18_TOOL: &str = "c18-tool";
+/// 送显像素的色彩空间（V3-03/3.3）：sRGB 回退与 Display P3 广色域。
+pub const FRAME_COLOR_SRGB: &str = "srgb";
+pub const FRAME_COLOR_DISPLAY_P3: &str = "display-p3";
 /// 元数据上限，防止一个坏长度把对端拖进大分配。
 pub const MAX_META_BYTES: usize = 64 * 1024;
+
+/// 帧元数据声明的色彩空间是否为已知目标（V3-03/3.3）。
+#[must_use]
+pub fn is_known_frame_color_space(v: &str) -> bool {
+    v == FRAME_COLOR_SRGB || v == FRAME_COLOR_DISPLAY_P3
+}
 const HEADER_LEN: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +68,9 @@ pub struct FrameMeta {
     /// FIX08/R03：本帧是否叠了合成层变换。为真时修边不接源落点。
     #[serde(default)]
     pub has_layer_transform: bool,
+    /// V3-03/3.3：显示环境代次。换屏/色域变化推进它，前端据此拒绝旧环境迟到的帧。
+    #[serde(default)]
+    pub display_generation: u64,
 }
 
 fn default_frame_kind() -> String {
@@ -143,7 +155,7 @@ pub fn decode_compare(bytes: &[u8]) -> Result<(CompareFrameMeta, &[u8]), Service
     if meta.version != COMPARE_FRAME_VERSION {
         return Err(ServiceError::Fault("frame_version"));
     }
-    if meta.color_space != "srgb" || meta.width == 0 || meta.height == 0 {
+    if !is_known_frame_color_space(&meta.color_space) || meta.width == 0 || meta.height == 0 {
         return Err(ServiceError::Fault("frame_invalid"));
     }
     let expected = usize::try_from(u64::from(meta.width) * u64::from(meta.height) * 4)
@@ -271,7 +283,7 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedFrame, ServiceError> {
     if meta.version != FRAME_VERSION {
         return Err(ServiceError::Fault("frame_version"));
     }
-    if meta.color_space != "srgb" {
+    if !is_known_frame_color_space(&meta.color_space) {
         return Err(ServiceError::Fault("frame_color_space"));
     }
     if meta.width == 0 || meta.height == 0 {
@@ -320,6 +332,7 @@ mod tests {
             activation: 1,
             revision: 3,
             has_layer_transform: false,
+            display_generation: 0,
         }
     }
 
@@ -369,13 +382,26 @@ mod tests {
     }
 
     #[test]
+    fn v303_display_p3_frame_roundtrips_with_display_generation() {
+        let mut p3 = meta();
+        p3.color_space = FRAME_COLOR_DISPLAY_P3.to_string();
+        p3.display_generation = 7;
+        let decoded = decode(&encode(&p3, &[5; 16]).unwrap()).unwrap();
+        assert_eq!(decoded.meta.color_space, FRAME_COLOR_DISPLAY_P3);
+        assert_eq!(decoded.meta.display_generation, 7);
+        assert!(is_known_frame_color_space(FRAME_COLOR_SRGB));
+        assert!(is_known_frame_color_space(FRAME_COLOR_DISPLAY_P3));
+        assert!(!is_known_frame_color_space("adobergb"));
+    }
+
+    #[test]
     fn rejects_truncation_wrong_length_and_wrong_colorspace() {
         let frame = encode(&meta(), &[0; 16]).unwrap();
         for bad in [&frame[..2], &frame[..frame.len() - 1], &[0u8; 4]] {
             assert!(decode(bad).is_err());
         }
         let mut wrong = meta();
-        wrong.color_space = "display-p3".to_string();
+        wrong.color_space = "adobergb".to_string(); // 未知目标必须拒绝
         let encoded = encode(&wrong, &[0; 16]).unwrap();
         assert_eq!(
             decode(&encoded).unwrap_err(),

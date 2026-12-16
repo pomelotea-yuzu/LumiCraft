@@ -405,6 +405,38 @@ impl RgbProfile {
     }
 }
 
+/// 线性 sRGB（D50 适配工作图）→ 线性 Display P3（V3-03/3.3）。
+///
+/// Display P3 的 TRC 与 sRGB 相同，因此从浮点工作图到 P3 送显像素只需一次矩阵变换
+/// （`P3⁻¹ · sRGB`），随后在目标范围限幅并用与 sRGB 相同的 OETF 编码。不在这里钳位：
+/// 扩展值由调用方的限幅边界处理，便于「降曝光后重新可分辨」。
+///
+/// # Panics
+///
+/// 内建 Display P3 矩阵非奇异，`inv3` 的 `expect` 只在矩阵常量被改坏时才触发。
+#[must_use]
+pub fn linear_srgb_to_linear_p3(rgb: [f32; 3]) -> [f32; 3] {
+    let p3 = RgbProfile::display_p3();
+    let inv = inv3(&p3.matrix).expect("P3 矩阵非奇异");
+    // 先 sRGB 线性 → D50 XYZ（SRGB_D50_MATRIX 行主序），再 XYZ → P3 线性
+    let xyz = [
+        SRGB_D50_MATRIX[0][0] * rgb[0]
+            + SRGB_D50_MATRIX[0][1] * rgb[1]
+            + SRGB_D50_MATRIX[0][2] * rgb[2],
+        SRGB_D50_MATRIX[1][0] * rgb[0]
+            + SRGB_D50_MATRIX[1][1] * rgb[1]
+            + SRGB_D50_MATRIX[1][2] * rgb[2],
+        SRGB_D50_MATRIX[2][0] * rgb[0]
+            + SRGB_D50_MATRIX[2][1] * rgb[1]
+            + SRGB_D50_MATRIX[2][2] * rgb[2],
+    ];
+    [
+        inv[0][0] * xyz[0] + inv[0][1] * xyz[1] + inv[0][2] * xyz[2],
+        inv[1][0] * xyz[0] + inv[1][1] * xyz[1] + inv[1][2] * xyz[2],
+        inv[2][0] * xyz[0] + inv[2][1] * xyz[1] + inv[2][2] * xyz[2],
+    ]
+}
+
 /// 纯 sRGB 源的 EOTF（无声明按 sRGB 假设时也用这条）。
 #[must_use]
 pub fn srgb_eotf(x: f32) -> f32 {
@@ -841,5 +873,34 @@ mod tests {
         let bxyz = 132 + 2 * 12;
         q[bxyz..bxyz + 4].copy_from_slice(b"zzzz");
         assert!(RgbProfile::parse(&q).is_err());
+    }
+}
+
+#[cfg(test)]
+mod v303_tests {
+    use super::*;
+
+    #[test]
+    fn v303_linear_srgb_to_p3_roundtrips_through_p3_profile() {
+        // P3 码值 → (profile) → 线性 sRGB 工作图 → (新变换) → 应回到同一 P3 线性值。
+        let p3 = RgbProfile::display_p3();
+        for code in [
+            [124u8, 240, 244],
+            [255, 0, 0],
+            [0, 255, 0],
+            [240, 0, 0],
+            [128, 128, 128],
+        ] {
+            let lin_srgb = p3.code8_to_linear_srgb(code);
+            let back = linear_srgb_to_linear_p3(lin_srgb);
+            // P3 的线性值 = 对 P3 码值套 sRGB EOTF（P3 TRC 与 sRGB 相同）
+            for ch in 0..3 {
+                let want = srgb_eotf(f32::from(code[ch]) / 255.0);
+                assert!(
+                    (back[ch] - want).abs() < 2e-3,
+                    "码值 {code:?} 通道 {ch}: 回到 P3 线性 {back:?}，期望 EOTF {want}"
+                );
+            }
+        }
     }
 }

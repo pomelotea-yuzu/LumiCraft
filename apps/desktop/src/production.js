@@ -4728,7 +4728,10 @@ function decodeCompareFrame(buf, expected) {
   }
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
   if (meta.version !== 1) throw new Error("frame_version");
-  if (meta.colorSpace !== "srgb") throw new Error("frame_color_space");
+  // V3-03/3.3：比较帧也携带目标色彩空间；srgb/display-p3 都合法，未知拒收。
+  if (meta.colorSpace !== "srgb" && meta.colorSpace !== "display-p3") {
+    throw new Error("frame_color_space");
+  }
   if (!meta.width || !meta.height) throw new Error("frame_dimension");
   // 归属门禁：会话、侧别、意图都必须是发起时捕获的同一份，拒绝旧帧与串侧帧。
   if (meta.sessionId !== expected.sessionId) throw new Error("compare_stale_session");
