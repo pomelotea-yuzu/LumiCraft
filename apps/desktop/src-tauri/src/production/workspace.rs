@@ -45,6 +45,24 @@ pub(crate) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
             "effective": i.color_info.effective,
             "workingSpace": i.color_info.working_space,
         })),
+        // V3-04：RAW 显影来源、白平衡依据、逐片可调项与系统初值（普通图为 null）。
+        // 前端据此显示实际解码器、受限原因与"本片初值"，不按扩展名猜测能力。
+        "developInfo": state.service.open_info().and_then(|i| i.develop_info).map(|d| json!({
+            "decoder": d.decoder,
+            "wbBasis": match d.wb_basis {
+                lumicraft_core::WhiteBalanceBasis::AsShot => "as_shot",
+                lumicraft_core::WhiteBalanceBasis::Estimated => "estimated",
+            },
+            "neutralTemperatureK": d.neutral_temperature_k,
+            "highlightRecoverySupported": d.highlight_recovery_supported,
+            "luminanceDenoiseSupported": d.luminance_denoise_supported,
+            "colorDenoiseSupported": d.color_denoise_supported,
+            "sharpenSupported": d.sharpen_supported,
+            "lensCorrectionSupported": d.lens_correction_supported,
+            "luminanceDenoiseDefault": d.luminance_denoise_default,
+            "colorDenoiseDefault": d.color_denoise_default,
+            "sharpenDefault": d.sharpen_default,
+        })),
         "archive": archive,
         "variant": state.service.variant_info(),
         "document": state.service.document().map(|d| document_json(&d)),

@@ -91,6 +91,7 @@ import {
   presentTargets,
 } from "./sync_confirm.js";
 import { acceptsResult, projectBatch, projectSync } from "./task_panel.js";
+import { photoDialogFilter } from "./open_formats.js";
 import {
   adoptActivation,
   adoptStarReceipt,
@@ -4088,7 +4089,7 @@ async function pickAndOpen() {
     const path = await invoke("plugin:dialog|open", {
       options: {
         multiple: false,
-        filters: [{ name: "照片", extensions: ["png", "jpg", "jpeg", "heic", "nef", "tif", "tiff"] }],
+        filters: photoDialogFilter(),
       },
     });
     if (!path) {
@@ -4258,9 +4259,7 @@ async function pickGroup(directory) {
       options: {
         multiple: !directory,
         directory,
-        filters: directory ? undefined : [
-          { name: "照片", extensions: ["png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "nef", "cr2", "cr3", "arw", "raf", "orf", "rw2", "dng", "nrw"] },
-        ],
+        filters: directory ? undefined : photoDialogFilter(),
       },
     });
     const paths = Array.isArray(chosen) ? chosen : chosen ? [chosen] : [];
@@ -4558,7 +4557,7 @@ async function confirmRelocation() {
 async function beginMemberRelocation(projectId, memberId) {
   try {
     const chosen = await invoke("plugin:dialog|open", {
-      options: { multiple: false, filters: [{ name: "照片", extensions: ["png", "jpg", "jpeg", "heic", "tif", "tiff", "nef"] }] },
+      options: { multiple: false, filters: photoDialogFilter() },
     });
     if (!chosen) return;
     const path = Array.isArray(chosen) ? chosen[0] : chosen;
@@ -4604,7 +4603,7 @@ async function showReconnect() {
 async function reconnectPicked(source) {
   try {
     const chosen = await invoke("plugin:dialog|open", {
-      options: { multiple: false, filters: [{ name: "照片", extensions: ["png", "jpg", "jpeg", "heic", "tif", "tiff", "nef"] }] },
+      options: { multiple: false, filters: photoDialogFilter() },
     });
     if (!chosen) return;
     const newPath = Array.isArray(chosen) ? chosen[0] : chosen;

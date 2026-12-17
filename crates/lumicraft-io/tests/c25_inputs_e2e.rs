@@ -164,3 +164,55 @@ fn real_nef_still_routes_to_raw() {
     );
     let _source: SourceRef = inspect(&bytes, &Limits::default()).expect("RAW 源结论");
 }
+
+/// V3-04/1.2：本机 CR3/RAF/HEIC 真样片按内容正确分流。
+#[test]
+#[ignore = "需要本机许可的 CR3/RAF/HEIC 样片（不入库）"]
+fn v304_real_cr3_raf_heic_route_by_content() {
+    // CR3：佳能 crx 容器 → RAW(CanonCr3)
+    let cr3 = verified_at("datasets/cr3-samples/Canon_EOS_R_CRAW_ISO_100.CR3");
+    let p = probe(cr3.bytes());
+    assert_eq!(
+        p.container,
+        Container::Raw(lumicraft_io::RawFlavor::CanonCr3)
+    );
+    assert_eq!(p.container.ciraw_uti(), Some("com.canon.cr3-raw-image"));
+
+    // RAF：富士固定头 → RAW(Fuji)
+    let raf = verified_at("datasets/person-samples/01_花柒天桥阴天_卡正.RAF");
+    let p = probe(raf.bytes());
+    assert_eq!(p.container, Container::Raw(lumicraft_io::RawFlavor::Fuji));
+    assert_eq!(p.container.ciraw_uti(), Some("com.fuji.raw-image"));
+
+    // HEIC 仍走 HEIC，不得被 CR3/RAF 判据抢走
+    let heic = verified_at("datasets/heic-samples/IMG_1054.HEIC");
+    let p = probe(heic.bytes());
+    assert_eq!(p.container, Container::Heic);
+    assert!(
+        matches!(p.heic, Some(lumicraft_io::HeicVerdict::StaticMaster(_))),
+        "真 HEIC 应验证出静态主项: {:?}",
+        p.heic
+    );
+
+    // 分流后必须能建立可编辑 RAW 源（Apple 后端能建滤镜并给出原生尺寸），
+    // 而不是静默降级为普通图或只给内嵌缩略图。
+    for (label, bytes) in [("CR3", &cr3), ("RAF", &raf)] {
+        let src = inspect(bytes, &Limits::default())
+            .unwrap_or_else(|e| panic!("{label} 应能建立 RAW 源，实际 {e}"));
+        assert_eq!(
+            src.source_kind(),
+            lumicraft_core::SourceKind::Raw,
+            "{label}"
+        );
+        assert!(
+            u64::from(src.effective_size.0) * u64::from(src.effective_size.1) > 1_000_000,
+            "{label} 不得只给内嵌缩略图: {:?}",
+            src.effective_size
+        );
+        println!("V3-04 {label} inspect 成功: size={:?}", src.effective_size);
+    }
+    println!(
+        "V3-04 真样片分流：CR3={:?} RAF=Fuji HEIC=StaticMaster",
+        probe(cr3.bytes()).container
+    );
+}

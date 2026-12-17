@@ -6,7 +6,10 @@
 
 - [ ] 1.1 **核对原片与现有表现。** 按[复测条件](design.md#怎样验证画质和响应)整理可用的常见 RAW、普通 DNG 与 ProRAW 样片。保留已能打开的 RAW 旧版编辑、100% 局部、导出回读与连续拖动对照，另选 JPEG 回归。复用已有同条件结果。
 - [ ] 1.2 **接通单张选择与内容识别。** 统一打开和重连的候选格式，补齐[容器分流](design.md#哪些文件能开始编辑)、方向与尺寸核验。覆盖 CR3 与 HEIC、RAF、NEF 与 ARW、DNG 与普通 TIFF、错误后缀及损坏目录。
+  - 已实施（未勾框，因 DNG/ProRAW 分流、错误后缀/损坏目录尚未补）：`probe.rs` 新增有界 `verify_cr3`（ftyp 盒长/品牌/后续 moov|uuid 边界）与 `verify_raf`（FUJIFILM + CCD-RAW 文件头），CR3 先于 HEIC 分流、RAF 先于通用容器分流。桌面单张打开/组图/重定位/重连的选择器候选格式统一到 `open_formats.js::photoDialogFilter()`（含 cr3/arw/raf/dng 等），4 处不再各自硬编码；`open_formats.test.js` 3 项单测钉住清单一致与防漂移。
+  - 真机验证（`c25_inputs_e2e::v304_real_cr3_raf_heic_route_by_content`）：CR3→Raw(CanonCr3) 且 inspect 建立 6720×4480 RAW 源、RAF→Raw(Fuji) 且 6240×4160 RAW 源、HEIC 仍 StaticMaster 未被抢走；5 项夹具单测覆盖伪造 crx/坏 RAF 头/HEIC 不误判。
 - [ ] 1.3 **核实能力并安全换片。** 读取解码器初值、拍摄白平衡依据和可调项。在可用的同一原片上对照 RAW 8 与 9，记录选用依据。首帧通过再切换，核对打开坏片后保留原会话、冷启动配方缺失时可选其他版本，以及过期回执被丢弃。
+  - 已实施（未勾框，因安全换片状态机、RAW 8/9 对照、AsShot 白平衡来源尚未补）：`RawDevelopCaps` 从 Apple probe 回读四项旋钮可用性+系统初值，`RawInfo` 带 decoder/neutral/wb_basis；打开回执 `OpenInfo.develop_info` → `open_json.developInfo` 把实际解码器、白平衡依据、逐片可用性与本片初值交给界面（普通图为 null）。真机 E2E 验证回执：`_DSC3073.NEF` decoder=com.nikon.raw-image|8、lens_correction=true、sharp 初值 100；`_DSC3505.NEF` lens=false——证明能力逐文件不同，前端须按回执说明限制而非按扩展名猜。
 
 ## 2. 保存并执行显影配方
 

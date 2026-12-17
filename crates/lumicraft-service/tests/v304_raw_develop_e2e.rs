@@ -29,6 +29,26 @@ fn v304_raw_develop_from_open_to_committed_snapshot() {
     let service = EditorService::new();
     service.open(&raw_sample()).expect("打开真 RAW");
 
+    // 打开回执带真实显影能力与初值（供面板显示，前端不按扩展名猜）
+    let info = service.open_info().expect("打开回执就位");
+    let dev = info.develop_info.as_ref().expect("RAW 应带显影能力回执");
+    assert!(
+        dev.decoder.contains("nikon"),
+        "实际解码器应可见: {}",
+        dev.decoder
+    );
+    assert!(dev.neutral_temperature_k > 0);
+    assert!(
+        dev.sharpen_supported || dev.color_denoise_supported || dev.luminance_denoise_supported,
+        "真 RAW 至少有一项基础旋钮可调"
+    );
+    // 初值在 0–100 内（供面板显示本片初值）
+    assert!(dev.sharpen_default <= 100 && dev.color_denoise_default <= 100);
+    println!(
+        "V3-04 developInfo: decoder={} wb={:?} lens={} default(sharp={})",
+        dev.decoder, dev.wb_basis, dev.lens_correction_supported, dev.sharpen_default
+    );
+
     // 打开时无段（只有基础显影，打开不写历史）
     let doc = service.document().expect("文档就位");
     assert!(doc.raw_develop.is_none(), "未编辑的 RAW 不应带显影段");

@@ -281,6 +281,55 @@ pub struct OpenInfo {
     pub effective_size: (u32, u32),
     /// V3-03/3.1：「文件与色彩」详情判定，随打开回执交给界面。
     pub color_info: lumicraft_io::ColorInfo,
+    /// V3-04：RAW 显影来源、逐片能力与系统初值（普通图为 None）。
+    /// 全用可 Eq 的展示值，让「文件与色彩/显影」面板能说明实际解码器与受限项。
+    pub develop_info: Option<RawDevelopInfo>,
+}
+
+/// V3-04 打开回执里的 RAW 显影能力（从已核对源字节的解码器回读得到）。
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawDevelopInfo {
+    /// 实际解码器标识（UTI + decoderVersion）。
+    pub decoder: String,
+    /// 白平衡依据：拍摄值 / 估算值。
+    pub wb_basis: lumicraft_core::WhiteBalanceBasis,
+    /// 中性基准温度（开尔文，四舍五入供展示；用户偏移仍以原值为原点换算）。
+    pub neutral_temperature_k: u32,
+    /// 各项基础显影旋钮是否可调（受限项据此显示原因，不给无效滑杆）。
+    pub highlight_recovery_supported: bool,
+    pub luminance_denoise_supported: bool,
+    pub color_denoise_supported: bool,
+    pub sharpen_supported: bool,
+    pub lens_correction_supported: bool,
+    /// 系统初值（整数百分比），供面板显示"本片初值"。
+    pub luminance_denoise_default: u8,
+    pub color_denoise_default: u8,
+    pub sharpen_default: u8,
+}
+
+impl RawDevelopInfo {
+    /// 从源结论构造；非 RAW 源返回 None。
+    #[must_use]
+    pub fn from_source(source: &lumicraft_io::SourceRef) -> Option<Self> {
+        let raw = source.raw.as_ref()?;
+        let caps = raw.develop_caps;
+        Some(Self {
+            decoder: format!("{}|{}", raw.uti, raw.decoder_version),
+            wb_basis: raw.wb_basis,
+            // neutral 已在解码器回读处校验为有限且 > 0，round+max 后转 u32 安全。
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            neutral_temperature_k: raw.neutral.temperature.round().max(0.0) as u32,
+            highlight_recovery_supported: caps.highlight_recovery_supported,
+            luminance_denoise_supported: caps.luminance_denoise_supported,
+            color_denoise_supported: caps.color_denoise_supported,
+            sharpen_supported: caps.sharpen_supported,
+            lens_correction_supported: caps.lens_correction_supported,
+            luminance_denoise_default: caps.luminance_denoise_default,
+            color_denoise_default: caps.color_denoise_default,
+            sharpen_default: caps.sharpen_default,
+        })
+    }
 }
 
 /// 源读取与验证结果：不查档、不分配代次、不碰会话（C10 D4 的共享准备段）。

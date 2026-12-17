@@ -2,10 +2,10 @@
 // 共享的准备入口/账本/保存接续保持原作用域与顺序。
 use super::{
     Arc, ArchiveNote, BudgetKind, BudgetLease, Discovery, EditDocument, EditLedger, EditorService,
-    Lookup, OpenInfo, Ordering, Path, PathBuf, PreparedSource, REOPEN_DRAIN_TIMEOUT, ReadOnlyInput,
-    RenderPlan, RenderTarget, ServiceError, Session, SourceBinding, TraceContext, VariantIdentity,
-    VerifiedBytes, Workspace, WorkspaceEntry, inspect, is_retryable, limits_from, lock, verify,
-    workspace,
+    Lookup, OpenInfo, Ordering, Path, PathBuf, PreparedSource, REOPEN_DRAIN_TIMEOUT,
+    RawDevelopInfo, ReadOnlyInput, RenderPlan, RenderTarget, ServiceError, Session, SourceBinding,
+    TraceContext, VariantIdentity, VerifiedBytes, Workspace, WorkspaceEntry, inspect, is_retryable,
+    limits_from, lock, verify, workspace,
 };
 
 /// 已验证、尚未接纳的一张候选。只存在于一次激活事务内。
@@ -111,6 +111,7 @@ impl EditorService {
             source_kind: session.source.source_kind(),
             effective_size: session.source.effective_size,
             color_info: session.source.color_info(),
+            develop_info: RawDevelopInfo::from_source(&session.source),
         };
         let binding = SourceBinding::new(canonical, session.source.identity.as_hex());
         Ok(PreparedSource {
@@ -699,6 +700,7 @@ impl EditorService {
             source_kind: session.source.source_kind(),
             effective_size: session.source.effective_size,
             color_info: session.source.color_info(),
+            develop_info: RawDevelopInfo::from_source(&session.source),
         })
     }
 }

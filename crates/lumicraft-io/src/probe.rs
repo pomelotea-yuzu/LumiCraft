@@ -66,6 +66,72 @@ pub struct Probe {
     pub tiff_image: Option<TiffImageInfo>,
 }
 
+/// CR3（佳能 ISO-BMFF RAW）判据。ftyp 的 major/compatible brand 含 `crx `，
+/// 且 ftyp 盒长合法、其后还有至少一个边界自洽的盒（moov/uuid）——不是只写品牌两个字。
+/// 有界的盒遍历，越界或矛盾按"不是 CR3"处理，交给后续分流，不猜。
+#[must_use]
+fn verify_cr3(bytes: &[u8]) -> bool {
+    const MAX_BOXES: usize = 16;
+    let be32 = |o: usize| -> Option<u32> {
+        let s = bytes.get(o..o + 4)?;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let Some(size) = be32(0) else {
+        return false;
+    };
+    // ftyp 盒：长度 ≥16（size+type+major+minor），且不越界、type 必须是 ftyp。
+    if size < 16 || bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let ftyp_end = match usize::try_from(size) {
+        Ok(v) if v <= bytes.len() => v,
+        _ => return false,
+    };
+    // major brand（8..12）或 compatible brands（16..ftyp_end，按 4 字节步进）含 crx。
+    let has_crx = bytes.get(8..12) == Some(b"crx ")
+        || (16..ftyp_end)
+            .step_by(4)
+            .any(|o| bytes.get(o..o + 4) == Some(b"crx "));
+    if !has_crx {
+        return false;
+    }
+    // ftyp 之后至少有一个边界自洽的盒，证明有实际媒体结构而非伪造品牌。
+    let mut off = ftyp_end;
+    for _ in 0..MAX_BOXES {
+        if off >= bytes.len() {
+            return false;
+        }
+        let Some(next_size) = be32(off) else {
+            return false;
+        };
+        if next_size < 8 {
+            return false;
+        }
+        let Some(next_end) = usize::try_from(next_size)
+            .ok()
+            .and_then(|n| off.checked_add(n))
+        else {
+            return false;
+        };
+        if next_end > bytes.len() {
+            return false;
+        }
+        let kind = bytes.get(off + 4..off + 8);
+        if kind == Some(b"moov") || kind == Some(b"uuid") {
+            return true;
+        }
+        off = next_end;
+    }
+    false
+}
+
+/// RAF（富士 RAW）判据：固定文件头 `FUJIFILMCCD-RAW ` + 版本字节，且长度足够容纳头。
+/// 数据区边界由 Apple 适配器在显影时核验，这里只做内容分流、不把坏文件伪装成可编辑。
+#[must_use]
+fn verify_raf(bytes: &[u8]) -> bool {
+    bytes.len() >= 16 && bytes.starts_with(b"FUJIFILM") && bytes.get(8..16) == Some(b"CCD-RAW ")
+}
+
 /// 只读前若干字节即可定类的"魔数"表。
 #[must_use]
 pub fn probe(bytes: &[u8]) -> Probe {
@@ -85,11 +151,28 @@ pub fn probe(bytes: &[u8]) -> Probe {
             tiff_image: None,
         };
     }
-    // ISO BMFF：4 字节盒长 + 'ftyp'。HEIC 判定走有界结构验证，
-    // 通用 ftyp 或子串匹配都不算数（D1）。
+    // RAF（富士 RAW）：固定文件头，先于通用容器分流识别。
+    if verify_raf(bytes) {
+        return Probe {
+            container: Container::Raw(RawFlavor::Fuji),
+            meta: None,
+            heic: None,
+            tiff_image: None,
+        };
+    }
+    // ISO BMFF：4 字节盒长 + 'ftyp'。CR3（crx 品牌）先分流为 RAW，
+    // 再走 HEIC 的有界结构验证；通用 ftyp 或子串匹配都不算数（D1）。
     if bytes.len() >= 8 && u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) >= 8 {
         let kind = [bytes[4], bytes[5], bytes[6], bytes[7]];
         if kind == *b"ftyp" {
+            if verify_cr3(bytes) {
+                return Probe {
+                    container: Container::Raw(RawFlavor::CanonCr3),
+                    meta: None,
+                    heic: None,
+                    tiff_image: None,
+                };
+            }
             let verdict = verify_heic(bytes);
             return Probe {
                 container: Container::Heic,
@@ -436,5 +519,63 @@ mod tests {
         // 没有可靠 UTI 时绝不能给 hint：1.4 实测错 hint 会静默回退内嵌预览
         assert_eq!(RawFlavor::UnknownRaw.ciraw_uti(), None);
         assert_eq!(RawFlavor::Nikon.ciraw_uti(), Some("com.nikon.raw-image"));
+    }
+
+    /// V3-04/1.2：CR3（crx 品牌 + 边界自洽的 moov）分流为 RAW，不被误认作 HEIC。
+    #[test]
+    fn v304_cr3_routes_to_raw_not_heic() {
+        // ftyp: size=0x18, 'ftyp', 'crx ', minor=1, compatible='crx ','isom'
+        let mut v = Vec::new();
+        v.extend_from_slice(&0x18u32.to_be_bytes());
+        v.extend_from_slice(b"ftypcrx \x00\x00\x00\x01crx isom");
+        // 紧接一个合法 moov 盒（size=8, 'moov'）
+        v.extend_from_slice(&0x08u32.to_be_bytes());
+        v.extend_from_slice(b"moov");
+        let p = probe(&v);
+        assert_eq!(p.container, Container::Raw(RawFlavor::CanonCr3));
+        assert_eq!(p.container.ciraw_uti(), Some("com.canon.cr3-raw-image"));
+        assert!(p.heic.is_none());
+    }
+
+    /// 只有 crx 品牌、没有后续媒体盒的伪造文件不得分流为 RAW。
+    #[test]
+    fn v304_crx_brand_alone_is_not_cr3() {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0x10u32.to_be_bytes());
+        v.extend_from_slice(b"ftypcrx \x00\x00\x00\x01"); // ftyp 到此结束，无 moov/uuid
+        let p = probe(&v);
+        assert_ne!(p.container, Container::Raw(RawFlavor::CanonCr3));
+    }
+
+    /// HEIC（heic 品牌）不得被 CR3 判据抢走。
+    #[test]
+    fn v304_heic_not_misrouted_as_cr3() {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0x18u32.to_be_bytes());
+        v.extend_from_slice(b"ftypheic\x00\x00\x00\x00mif1MiHE");
+        v.extend_from_slice(&0x08u32.to_be_bytes());
+        v.extend_from_slice(b"meta");
+        let p = probe(&v);
+        assert_eq!(p.container, Container::Heic);
+    }
+
+    /// V3-04/1.2：RAF（富士）文件头分流为 RAW，且错后缀不影响判定。
+    #[test]
+    fn v304_raf_routes_to_raw_by_header() {
+        let v = b"FUJIFILMCCD-RAW 0201".to_vec();
+        let p = probe(&v);
+        assert_eq!(p.container, Container::Raw(RawFlavor::Fuji));
+        assert_eq!(p.container.ciraw_uti(), Some("com.fuji.raw-image"));
+        assert!(!extension_matches("jpg", p.container));
+    }
+
+    /// 近似但错误的 RAF 头不得分流为 RAW。
+    #[test]
+    fn v304_bad_raf_header_is_not_raw() {
+        assert_ne!(
+            probe(b"FUJIFILMXXXXXXXX 0201").container,
+            Container::Raw(RawFlavor::Fuji)
+        );
+        assert_eq!(probe(b"FUJIFILM").container, Container::Unknown);
     }
 }
