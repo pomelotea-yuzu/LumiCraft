@@ -6,6 +6,7 @@ import {
   memberCount,
   resolveEditTarget,
   visibleEntryIds,
+  directJpegFor,
 } from "./pairing_view.js";
 
 const entries = [{ photoId: "r1" }, { photoId: "j1" }, { photoId: "solo" }];
@@ -38,4 +39,12 @@ test("修图目标默认 RAW，有续修来源或明确指定时按之", () => {
 test("可见条目只保留合并锚点与独立项", () => {
   const view = createPairView(pairs, entries);
   assert.deepEqual(visibleEntryIds(entries, view), ["r1", "solo"]);
+});
+
+test("查看直出只在修 RAW 时给出配对 JPEG", () => {
+  const view = createPairView(pairs, entries);
+  assert.equal(directJpegFor(view, "r1"), "j1", "修 RAW → 可看配对 JPEG");
+  assert.equal(directJpegFor(view, "j1"), null, "修 JPEG 无直出可看");
+  assert.equal(directJpegFor(view, "solo"), null, "独立项无直出");
+  assert.equal(directJpegFor(null, "r1"), null);
 });

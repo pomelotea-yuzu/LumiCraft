@@ -53,3 +53,16 @@ export function visibleEntryIds(entries, pairView) {
     .map((e) => e.photoId)
     .filter((id) => !isMergedMember(pairView, id) || pairView.byAnchor.get(id)?.anchorId === id);
 }
+
+/**
+ * 当前编辑文件是否可「查看直出」，返回配对 JPEG 的 photoId。
+ * 只有正在修 RAW（合并锚点）时才有配对 JPEG 可看；修 JPEG 或独立项返回 null。
+ * 查看直出只临时换画面，不改编辑来源。
+ */
+export function directJpegFor(pairView, currentPhotoId) {
+  if (!pairView || !currentPhotoId) return null;
+  for (const group of pairView.groups ?? []) {
+    if (group.rawId === currentPhotoId) return group.jpegId;
+  }
+  return null;
+}

@@ -149,7 +149,7 @@ import {
 import { createTaskController } from "./task_controller.js";
 import { createOverlayRenderer } from "./overlay_renderer.js";
 import { createWorkspaceView } from "./workspace_view.js";
-import { createPairView, resolveEditTarget } from "./pairing_view.js";
+import { createPairView, resolveEditTarget, directJpegFor } from "./pairing_view.js";
 import {
   adoptAuthorized,
   adoptPage,
@@ -349,6 +349,10 @@ function wireTopbarLayout() {
   topGrid?.addEventListener("click", () => {
     if (gridBtn && !gridBtn.disabled) gridBtn.click();
   });
+  // V3-05/3.3：临时查看配对 JPEG 的相机直出（不改编辑来源）。
+  document.getElementById("view-direct")?.addEventListener("click", () => {
+    void viewDirectJpeg();
+  });
 
   // V3-03/1.3：常驻 dock——曲线/混色快捷入口，切到调整模式并展开对应折叠面板。
   const dockTo = (id) => {
@@ -404,6 +408,8 @@ const workspaceView = createWorkspaceView({
   },
   onGridChange: (on) => setGridOpen(on),
   onActivate: (id) => activateGroupPhoto(id),
+  // V3-05/3.3：明确指定 JPEG 单独进修图（走同一离页守门的激活路径）。
+  onChooseJpeg: (id) => activateGroupPhoto(id),
   onStar: (id, starred) => { void toggleWorkspaceStar(id, starred); },
   onCompareView: (leftId, rightId) => { void openPhotoCompare(leftId, rightId); },
   onCompareCancel: () => { /* 选取模式自身已退出，状态在 view 内 */ },
@@ -4283,6 +4289,7 @@ async function adoptOpenInfo(info, path) {
     workspaceView.render();
     await requestPreview();
     void workspaceView.refreshThumbs();
+    syncViewDirectButton();
 }
 
 function setGridOpen(on) {
@@ -4365,6 +4372,7 @@ async function openBrowse(paths, source) {
   document.getElementById("grid-open-top")?.focus?.();
   openTopLayer(workspaceView.gridEl);
   status(`选片：${info.fileCount ?? info.workspace?.entries?.length ?? 0} 张照片`);
+  syncViewDirectButton();
 }
 
 /** C27 D1/D4：把已打开的临时组项目状态（星标 + 显式当前）在条件写成功后发布。 */
@@ -5612,9 +5620,49 @@ async function closePhotoCompare() {
   await invoke("prod_variant_compare_close", { sessionId: pc.sessionId }).catch(() => false);
   state.photoCompare = null;
   variantPair.dataset.open = "0";
+  // 直出查看禁用过「续修」按钮，退出后恢复默认可用态（下一次比较会重设）。
+  const chooseRight = document.getElementById("variant-choose-right");
+  if (chooseRight) {
+    chooseRight.disabled = false;
+    chooseRight.removeAttribute("title");
+  }
   if (state.topLayer === variantPair) closeTopLayer();
   // 查看层关闭只回网格并聚焦「双图比较」，不切图。
   workspaceView.returnFromCompareView?.();
+}
+
+/**
+ * V3-05/3.3：临时查看配对 JPEG 的相机直出。复用比较会话（只读、退出恢复取景、
+ * 迟到帧按代次隔离），右侧标「相机直出」并禁用续修，确保不切换编辑文件。
+ */
+async function viewDirectJpeg() {
+  const jpegId = directJpegFor(state.browsePairs, state.currentPhotoId);
+  const rawId = state.currentPhotoId;
+  if (!jpegId || !rawId) {
+    status("当前照片没有可查看的配对直出");
+    return;
+  }
+  await openPhotoCompare(rawId, jpegId);
+  if (!state.photoCompare) return;
+  state.photoCompare.directView = true;
+  const rightName = document.getElementById("variant-right-name");
+  if (rightName) rightName.textContent = `${rightName.textContent}（相机直出 · 未修改）`;
+  // 直出侧禁止续修：查看只换画面，不把编辑文件切到 JPEG。
+  const chooseRight = document.getElementById("variant-choose-right");
+  if (chooseRight) {
+    chooseRight.disabled = true;
+    chooseRight.title = "查看直出不会切换编辑文件";
+  }
+  status("正在查看相机直出 · 编辑仍在 RAW，按 Esc 返回");
+}
+
+/** 更新「看直出」按钮：仅当正在修某个合并对的 RAW 时可用。 */
+function syncViewDirectButton() {
+  const btn = document.getElementById("view-direct");
+  if (!btn) return;
+  const available = Boolean(directJpegFor(state.browsePairs, state.currentPhotoId)) && Boolean(state.sourceId);
+  btn.hidden = !available;
+  btn.disabled = !available;
 }
 
 async function switchPhotoCompareView() {

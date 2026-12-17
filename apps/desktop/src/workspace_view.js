@@ -30,6 +30,7 @@ export function createWorkspaceView({
   onWorkspaceChange,
   onGridChange,
   onActivate,
+  onChooseJpeg,
   onStar,
   onComparePick,
   onCompareView,
@@ -143,17 +144,21 @@ export function createWorkspaceView({
 
   function makePhotoCard(entry) {
     const group = readWorkspace();
+    const pairView = readPairView?.();
+    const pairGroup = pairView?.byAnchor?.get(entry.photoId);
+    // 合并卡片：修 RAW 或修其配对 JPEG 时都算「当前」，便于找回所选成员。
+    const isCurrent = entry.photoId === group.currentId
+      || Boolean(pairGroup && pairGroup.jpegId === group.currentId);
     const card = doc.createElement("div");
     card.className = "photo-card";
     card.dataset.photoCard = entry.photoId;
-    card.dataset.current = entry.photoId === group.currentId ? "1" : "0";
+    card.dataset.current = isCurrent ? "1" : "0";
     card.dataset.selected = group.selected.includes(entry.photoId) ? "1" : "0";
     card.dataset.starred = starredPhotoIds(group).includes(entry.photoId) ? "1" : "0";
     card.dataset.failed = entry.failed ? "1" : "0";
     const compareSide = compareSel.active ? sideOf(compareSel, entry.photoId) : null;
     if (compareSide) card.dataset.compareSide = compareSide;
     card.setAttribute("role", "listitem");
-    const isCurrent = entry.photoId === group.currentId;
     const open = doc.createElement("button");
     open.type = "button";
     open.className = "photo-open";
@@ -182,18 +187,26 @@ export function createWorkspaceView({
     label.textContent = entry.name;
     open.append(box, label);
     // V3-05/3.1：合并卡片标注双格式与文件数（默认修 RAW，点卡片即激活 RAW 锚点）。
-    const pairView = readPairView?.();
-    if (pairView?.byAnchor?.has(entry.photoId)) {
+    if (pairGroup) {
       const flag = doc.createElement("span");
       flag.className = "pair-flag";
       flag.textContent = "RAW + JPEG · 2 文件";
       flag.setAttribute("aria-label", "同一次拍摄的 RAW 与 JPEG，默认修 RAW");
       open.append(flag);
+      // V3-05/3.3：明确指定 JPEG 单独进修图（不改 RAW 的版本/历史）。
+      const jpegBtn = doc.createElement("button");
+      jpegBtn.type = "button";
+      jpegBtn.className = "pair-choose-jpeg";
+      jpegBtn.dataset.chooseJpeg = pairGroup.jpegId;
+      jpegBtn.textContent = "修 JPEG";
+      jpegBtn.setAttribute("aria-label", `单独修同组的 JPEG（${group.entries.find((e) => e.photoId === pairGroup.jpegId)?.name ?? "JPEG"}）`);
+      card._jpegBtn = jpegBtn;
     }
     if (isCurrent) {
       const editing = doc.createElement("span");
       editing.className = "editing-flag";
-      editing.textContent = "正在编辑";
+      editing.textContent = pairGroup && group.currentId === pairGroup.jpegId
+        ? "正在编辑 · JPEG" : "正在编辑";
       open.append(editing);
     }
     // C22：星标控件（左上）与勾选（右上）彼此独立；文字与 aria-pressed 可辨。
@@ -211,6 +224,7 @@ export function createWorkspaceView({
     check.dataset.selectPhoto = entry.photoId;
     check.setAttribute("aria-label", `选择 ${entry.name}`);
     card.append(open, star, check);
+    if (card._jpegBtn) card.append(card._jpegBtn);
     return card;
   }
 
@@ -277,6 +291,12 @@ export function createWorkspaceView({
       if (star) {
         const id = star.dataset.starPhoto;
         onStar(id, star.getAttribute("aria-pressed") !== "true");
+        return;
+      }
+      // V3-05/3.3：明确指定同组 JPEG 进修图（不冒泡成打开合并卡的 RAW）。
+      const jpeg = event.target.closest("[data-choose-jpeg]");
+      if (jpeg) {
+        onChooseJpeg?.(jpeg.dataset.chooseJpeg);
         return;
       }
       const id = event.target.closest("[data-photo-card]")?.dataset.photoCard;
