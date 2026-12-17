@@ -115,6 +115,8 @@ test("受限项禁用并给出说明，暗角/紫边自研恒可用", () => {
   assert.equal(h.dom.rows.colorDenoise.input.disabled, true);
   assert.ok(h.dom.rows.colorDenoise.limit.textContent.includes("彩色降噪"));
   assert.equal(h.dom.rows.distortionCorrection.input.disabled, true);
+  assert.equal(h.dom.rows.lateralCa.input.disabled, true, "横向色差无可靠数据恒禁用");
+  assert.ok(h.dom.rows.lateralCa.limit.textContent.includes("分通道"));
   assert.equal(h.dom.rows.vignette.input.disabled, false);
   assert.equal(h.dom.rows.defringe.input.disabled, false);
 });

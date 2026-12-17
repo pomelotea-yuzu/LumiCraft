@@ -468,6 +468,13 @@ fn v3_04_raw_develop_segment_identity() {
     vignette.raw_develop = Some(raw_segment(40, 35));
     assert_ne!(vignette.develop_key(), key, "暗角强度变了必须重算工作图");
 
+    // V3-04/2.4：畸变开关改变画面内容，必须改 develop_key
+    let mut distortion = with_seg.clone();
+    let mut dseg = distortion.raw_develop.clone().unwrap();
+    dseg.lens.distortion_correction = Some(true);
+    distortion.raw_develop = Some(dseg);
+    assert_ne!(distortion.develop_key(), key, "畸变开关变了必须重算工作图");
+
     // 下游曲线：不重跑显影，但改成像身份
     let mut curve = with_seg.clone();
     curve.curves = Curves::default();

@@ -308,6 +308,19 @@ pub struct RawDevelopInfo {
     pub sharpen_default: u8,
 }
 
+/// V3-04/2.4：文档是否含依赖源位置、会因畸变切换而错位的编辑。
+/// 只把真正有内容的项算作落点（空表/停用槽不算），避免过度拒绝。
+fn has_position_bound_edits(doc: &EditDocument) -> bool {
+    !doc.repair_spots.is_empty()
+        || !doc.local_regions.is_empty()
+        || doc.crop.is_some()
+        || doc.warp.as_ref().is_some_and(|s| s.enabled)
+        || doc.skin.is_some()
+        || doc.makeup.is_some()
+        || doc.composition.as_ref().is_some_and(|s| !s.is_empty())
+        || doc.lens_blur.as_ref().is_some_and(|s| s.enabled)
+}
+
 impl RawDevelopInfo {
     /// 从源结论构造；非 RAW 源返回 None。
     #[must_use]
@@ -1192,6 +1205,21 @@ impl EditorService {
         segment
             .validate()
             .map_err(|_| ServiceError::Fault("raw_develop.invalid"))?;
+
+        // V3-04/2.4：畸变会移动画面内容，Apple 未给出可换算的坐标映射。
+        // 若本版已有依赖源位置的编辑（修补点/局部/形变/精修/美妆/合成/虚化/裁框），
+        // 切换畸变会让落点错位——按 design 限制这次切换，提示从原片另建版本先校正。
+        let before = ledger
+            .confirmed()
+            .raw_develop
+            .as_ref()
+            .is_some_and(|seg| seg.effective().distortion_correction);
+        let after = segment.effective().distortion_correction;
+        if before != after && has_position_bound_edits(ledger.confirmed()) {
+            return Err(ServiceError::Fault(
+                "raw_develop.distortion_conflicts_with_edits",
+            ));
+        }
 
         let patch = EditPatch::RawDevelop(Some(segment));
         let draft = ledger.apply_implicit(&[patch])?;

@@ -23,6 +23,9 @@
   - 真机证据：`v304_develop_knobs_probe_and_change_pixels`（本机 `_DSC3505.NEF`，解码器 RAW 8）四项旋钮 supported，拉满后像素改变 58650213/82673664，旋钮真实生效；初值 lum_nr≈0、color_nr=0.5、sharp=1.0。`v304_reused_filter_matches_fresh_per_develop_spec`：复用同一滤镜交替施加四组 develop spec，与每次新建逐字节一致（适窗尺度），证明滤镜无残留隐藏状态、每次写全有效值成立。
   - 待补：拍摄白平衡 AsShot 来源（DNG AsShotWhiteXY）尚未读取，wb_basis 目前未接入 SourceRef（本机 NEF 非 DNG，无法据此核验，降级标估算值符合 spec）。
 - [ ] 2.4 **处理畸变和横向色差。** 按[镜头依据](design.md#镜头校正怎样落到画面)区分系统联动、已处理和可独立应用的分通道数据。用已知偏移网格和实片核对开关、直线与色边，检查已有修补点随动、撤销及无法换算时的保护。
+  - 畸变（已实施）：`RawDevelopSpec.distortion_correction` 贯通到 Apple `setLensCorrectionEnabled`（按 `isLensCorrectionSupported` 逐文件核对）；真机 `_DSC3073.NEF`（supported、系统默认开）开关改变 1093120/1093120 像素且取景尺寸保持 1280×854，经完整配方路径验证。develop_key 随畸变开关变化。落点保护：文档已有修补点/局部/裁框/形变/精修/美妆/合成/虚化时切换畸变被拒（Apple 无坐标映射，无法换算落点），提示从原片另建版本先校正。
+  - 横向色差（受限未实现）：本机样片为 NEF/CR3/RAF，无 DNG `WarpRectilinear` 分通道系数，无法核对"对应当前平面/可分离相对位移/解码器未做过"；按 design 不臆造算子、不自动套用。前端横向色差控件恒禁用并说明"缺少可靠分通道数据"，段内 `lateral_ca` 恒关（LensCorrectionState=NoData），不产生"开关有效却无像素变化"的假象。
+  - 未勾框原因：横向色差算子与网格核对未实现；已有修补点随动的实片核对、撤销逐项验收留待 4.1。
 - [x] 2.5 **实现手动暗角补偿和去紫边。** 在浮点成像链中接入两项独立强度。核对中心与四角、紫色实物和细边，比较裁剪前后、局部与整图取样，检查过渡、接缝和单项归零。
   - 实施：`lumicraft-core::vignette_defringe`（`apply_vignette` 归一化椭圆半径平滑提亮边角、中央不变、分带/整图/裁剪一致；`apply_defringe`/`defringe_pixel` 只在局部异常品红窄带削减色度、保留明度与大块紫色）。接入点选在 `decode.rs::develop_raw_with`——Apple 显影输出的方向已校正整幅浮点图，在进入修补/调色/细节之前施加，半径以未裁剪整图为准；`RawDevelopSpec` 带 vignette/defringe 两字段贯通。带这两项时 `try_raw_fit_fast` 退避缩放快路径、走完整计划（缩放无法表达整图邻域）。
   - 验证：7 项算子单测 + `v304_needs_full_frame_postprocess_only_for_vignette_defringe` 退避判定；真机 `_DSC3505.NEF`（`raw_e2e::v304_vignette_defringe_apply_on_full_frame`）：暗角中心 Δ=0、边角 Δ=0.044，去紫边仅改 1545/20668416 像素（0.0075%，大块紫色保留），并加防回归断言（改动 >0.1% 即失败）。

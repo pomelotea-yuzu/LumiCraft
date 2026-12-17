@@ -52,6 +52,8 @@ pub struct RawDevelopSpec {
     pub luminance_denoise: u8,
     pub color_denoise: u8,
     pub sharpen: u8,
+    /// 畸变校正开关（系统校正，按 isLensCorrectionSupported 逐文件核对）。
+    pub distortion_correction: bool,
     /// 手动暗角提亮强度（0=不施加）。
     pub vignette: u8,
     /// 手动去紫边强度（0=不施加）。
@@ -67,6 +69,7 @@ impl RawDevelopSpec {
             luminance_denoise: e.luminance_denoise,
             color_denoise: e.color_denoise,
             sharpen: e.sharpen,
+            distortion_correction: e.distortion_correction,
             vignette: e.vignette,
             defringe: e.defringe,
         }
@@ -728,13 +731,17 @@ mod tests {
                 sharpen: Some(0),
                 ..RawOverrides::default()
             },
-            lens: LensManuals::default(),
+            lens: LensManuals {
+                distortion_correction: Some(true),
+                ..LensManuals::default()
+            },
         };
         let spec = RawDevelopSpec::from_effective(&seg.effective());
         assert!(spec.highlight_recovery);
         assert_eq!(spec.luminance_denoise, 25);
         assert_eq!(spec.color_denoise, 60);
         assert_eq!(spec.sharpen, 0, "显式关闭基础锐化应生效");
+        assert!(spec.distortion_correction, "畸变开关应贯通到后端配方");
     }
 
     #[test]

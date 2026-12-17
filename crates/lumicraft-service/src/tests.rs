@@ -1629,3 +1629,47 @@ fn v303_preview_frame_follows_display_target_and_generation() {
         "广色域与 sRGB 目标必须对同一工作图给出不同送显像素"
     );
 }
+
+// ===== V3-04/2.4：畸变切换的落点保护 =====
+
+#[test]
+fn v304_position_bound_edits_detected() {
+    use lumicraft_core::{GradientEnd, LocalRegion};
+
+    // 空文档：无落点
+    assert!(!has_position_bound_edits(&EditDocument::baseline()));
+
+    // 修补点
+    let doc = EditDocument {
+        repair_spots: vec![lumicraft_core::RepairSpot::new(
+            1,
+            GradientEnd { x: 5.0, y: 5.0 },
+        )],
+        ..EditDocument::baseline()
+    };
+    assert!(has_position_bound_edits(&doc));
+
+    // 局部选区
+    let doc = EditDocument {
+        local_regions: vec![LocalRegion::linear(
+            1,
+            GradientEnd { x: 0.0, y: 0.0 },
+            GradientEnd { x: 10.0, y: 0.0 },
+            0.5,
+        )],
+        ..EditDocument::baseline()
+    };
+    assert!(has_position_bound_edits(&doc));
+
+    // 裁框
+    let doc = EditDocument {
+        crop: Some(lumicraft_core::CropRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        }),
+        ..EditDocument::baseline()
+    };
+    assert!(has_position_bound_edits(&doc));
+}

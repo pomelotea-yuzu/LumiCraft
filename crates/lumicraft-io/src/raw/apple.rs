@@ -326,6 +326,11 @@ fn apply_develop_knobs(opened: &Opened, develop: super::RawDevelopSpec) {
         if filter.isSharpnessSupported() {
             filter.setSharpnessAmount(unit(develop.sharpen));
         }
+        // V3-04/2.4：畸变用系统校正开关，按文件可用性核对；不支持时不写，
+        // 避免声称完成了没有依据的校正（横向色差无可靠分通道数据，不在这里套用）。
+        if filter.isLensCorrectionSupported() {
+            filter.setLensCorrectionEnabled(develop.distortion_correction);
+        }
     }
 }
 
@@ -1094,5 +1099,71 @@ mod tests {
                 "develop spec#{i} ({spec:?}) 复用与新建输出不一致——滤镜有残留状态"
             );
         }
+    }
+
+    /// V3-04/2.4：畸变校正开关经完整配方路径真实生效（_DSC3073.NEF 支持系统校正）。
+    /// 开关改变内容但不改变取景尺寸；关/开之间不能残留状态。
+    #[test]
+    #[allow(clippy::float_cmp)]
+    #[expect(unsafe_code, reason = "诊断直接读 CIRAWFilter 镜头开关")]
+    #[ignore = "需要本机 RAW 样片"]
+    fn v304_distortion_correction_via_spec() {
+        use super::super::RawDevelopSpec;
+        let limits = Limits::default();
+        // _DSC3505 的 lens_correction 不支持；用 _DSC3073（支持且默认开）
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        let path = root.join("datasets/raw-samples/_DSC3073.NEF");
+        let input =
+            ReadOnlyInput::open(&path, crate::input::DEFAULT_MAX_SOURCE_BYTES).expect("read NEF");
+        let bytes = VerifiedBytes::establish(input);
+        let mk_req = |develop: RawDevelopSpec| RawRequest {
+            bytes: &bytes,
+            container: probe::probe(bytes.bytes()).container,
+            settings: RawSettings {
+                develop: Some(develop),
+                ..RawSettings::default()
+            },
+            limits: &limits,
+            exif_orientation: Some(1),
+        };
+        let opened = Opened::open(&mk_req(RawDevelopSpec::default())).expect("open NEF");
+        assert!(
+            unsafe { opened.filter.isLensCorrectionSupported() },
+            "该样片应支持系统镜头校正"
+        );
+        let scale = 1280.0_f32 / 5568.0_f32;
+
+        let spec_off = RawDevelopSpec {
+            distortion_correction: false,
+            ..RawDevelopSpec::default()
+        };
+        let spec_on = RawDevelopSpec {
+            distortion_correction: true,
+            ..RawDevelopSpec::default()
+        };
+        let off = render_opened(&opened, &mk_req(spec_off), scale).expect("render off");
+        let on = render_opened(&opened, &mk_req(spec_on), scale).expect("render on");
+        let a = off.image.as_slice();
+        let b = on.image.as_slice();
+        assert_eq!(a.len(), b.len());
+        assert_eq!(
+            (off.image.width(), off.image.height()),
+            (on.image.width(), on.image.height()),
+            "Apple 镜头校正应保持取景尺寸"
+        );
+        let diff = a
+            .chunks(4)
+            .zip(b.chunks(4))
+            .filter(|(x, y)| x[..3] != y[..3])
+            .count();
+        println!(
+            "V3-04 畸变开关改变像素 = {diff} / {}, size={:?}",
+            a.len() / 4,
+            (on.image.width(), on.image.height())
+        );
+        assert!(diff > 0, "畸变开关必须真实改变内容，不能是无效开关");
     }
 }

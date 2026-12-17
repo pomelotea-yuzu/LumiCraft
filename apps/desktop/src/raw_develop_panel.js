@@ -63,11 +63,14 @@ function isBoolItem(key) {
 
 /**
  * 镜头项是否可独立调节：
- * - 畸变/色差：回执 lensCorrectionSupported 为真才给控件，否则说明受限；
+ * - 畸变：回执 lensCorrectionSupported 为真才给控件（系统校正，已真接后端）；
+ * - 横向色差：无可靠分通道位移数据且未实现独立重采样，恒不可用——按 design 不声称
+ *   完成了没有依据的校正（给稳定说明，而不是一个能拖却无效的开关）；
  * - 暗角/紫边：LumiCraft 自研算子，恒可调（不依赖 Apple）。
  */
 export function lensSupported(key, developInfo) {
   if (key === "vignette" || key === "defringe") return true;
+  if (key === "lateralCa") return false;
   return developInfo?.lensCorrectionSupported === true;
 }
 
@@ -85,7 +88,10 @@ export function limitationText(key, developInfo) {
   if (key === "sharpen" && developInfo?.sharpenSupported === false) {
     return "当前解码器不允许单独调节基础锐化";
   }
-  if ((key === "distortionCorrection" || key === "lateralCa") && developInfo?.lensCorrectionSupported !== true) {
+  if (key === "lateralCa") {
+    return "缺少可靠的分通道色差数据，未启用自动校正";
+  }
+  if (key === "distortionCorrection" && developInfo?.lensCorrectionSupported !== true) {
     return "缺少可靠的镜头校正数据，此项不可用";
   }
   return null;

@@ -65,6 +65,11 @@ test("受限项给稳定说明，可调项无说明", () => {
   assert.equal(limitationText("sharpen", info), null);
   assert.equal(limitationText("vignette", info), null);
   assert.equal(lensSupported("defringe", info), true);
+  // 横向色差：即使 lensCorrectionSupported=true 也不自动套用（无可靠分通道数据）
+  const withLens = developInfo({ lensCorrectionSupported: true });
+  assert.equal(lensSupported("lateralCa", withLens), false);
+  assert.ok(limitationText("lateralCa", withLens));
+  assert.equal(lensSupported("distortionCorrection", withLens), true);
 });
 
 test("请求体：null=继承，显式 0/false=关闭", () => {
