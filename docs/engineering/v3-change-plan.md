@@ -4,7 +4,9 @@
 
 2026-12-16 · [V3-02 · 版本、保存与升级保护](../../openspec/changes/archive/2026-12-16-protect-photo-versions-and-saves/proposal.md)与 [V3-03 · 新版修图工作区与色彩显示](../../openspec/changes/archive/2026-12-16-build-editing-workspace-and-sdr-display/proposal.md)已归档，验证范围与限制见 [02 任务](../../openspec/changes/archive/2026-12-16-protect-photo-versions-and-saves/tasks.md)和 [03 任务](../../openspec/changes/archive/2026-12-16-build-editing-workspace-and-sdr-display/tasks.md)。
 
-2026-12-17 · [V3-04 · RAW 显影与细节](../../openspec/changes/archive/2026-12-17-develop-raw-photos-and-refine-detail/proposal.md)已交付并归档：逐片 RAW 显影起点与手动覆盖成段（schema v14/engine 0.15.0）、按内容辨认 NEF/CR3/ARW/RAF/DNG/ProRAW（真 CR3/RAF/DNG 样片验证）、基础旋钮+暗角/去紫边/畸变真实生效并有真机像素证据、显影面板按文件说明能力与限制、适窗与成片共用配方、确认快照出片。全量 check.sh 绿，真机 E2E/GUI 取证全绿；横向色差无可靠分通道数据不臆造、RAW 8/9 单一解码器版本、GUI 逐项 AX 受工具限制等如实标注，见[任务](../../openspec/changes/archive/2026-12-17-develop-raw-photos-and-refine-detail/tasks.md)。05–27 保持草案，暂不排期。
+2026-12-17 · [V3-04 · RAW 显影与细节](../../openspec/changes/archive/2026-12-17-develop-raw-photos-and-refine-detail/proposal.md)已交付并归档：逐片 RAW 显影起点与手动覆盖成段（schema v14/engine 0.15.0）、按内容辨认 NEF/CR3/ARW/RAF/DNG/ProRAW（真 CR3/RAF/DNG 样片验证）、基础旋钮+暗角/去紫边/畸变真实生效并有真机像素证据、显影面板按文件说明能力与限制、适窗与成片共用配方、确认快照出片。全量 check.sh 绿，真机 E2E/GUI 取证全绿；横向色差无可靠分通道数据不臆造、RAW 8/9 单一解码器版本、GUI 逐项 AX 受工具限制等如实标注，见[任务](../../openspec/changes/archive/2026-12-17-develop-raw-photos-and-refine-detail/tasks.md)。06–27 保持草案，暂不排期。
+
+2026-12-17 · [V3-05 · 文件夹与双格式](../../openspec/changes/2026-12-17-browse-folders-and-pair-raw-jpeg/proposal.md)已进入提案阶段，接续 V3-04 的单张输入与显影。
 
 [V3-01 复盘](#61-先解决修图卡顿) · [后续候选](#62-后续候选) · [依赖与调整](#63-依赖与调整) · [20 个模块对照](#64-功能覆盖) · [返回前五块](../product/v3-positioning.md#规划进度)
 
@@ -61,7 +63,7 @@
 
 | 编号与主题 | 依赖 | 本次范围 | 怎么判断做成了 |
 | --- | --- | --- | --- |
-| 05 · 文件夹与双格式 | 04 | 接通选片工作区、Finder 拖入、最近打开、可见区域优先、相邻预读和目录重连。补齐 PNG、HEIC、TIFF、WebP、AVIF 输入，核对 RAW 与 JPEG 配对、拆分和来源切换 | 同一对照片共享标记、独立编辑。合并时首次默认修 RAW，查看直出不切换编辑来源。单个坏文件不影响浏览 |
+| [05 · 文件夹与双格式](../../openspec/changes/2026-12-17-browse-folders-and-pair-raw-jpeg/proposal.md) | 04 | 接通选片工作区、Finder 拖入、最近打开、可见区域优先、相邻预读和目录重连。补齐 PNG、HEIC、TIFF、WebP、AVIF 输入，核对 RAW 与 JPEG 配对、拆分和来源切换 | 同一对照片共享标记、独立编辑。合并时首次默认修 RAW，查看直出不切换编辑来源。单个坏文件不影响浏览 |
 | 06 · 筛选、比较与组图 | 05 | 网格、大图、多图比较、初选与精选、淘汰、查找筛选、联动缩放、手动组图排序与版本选择 | 切换筛选和比较不丢标记。进入单张修图再返回，仍在原组图位置。四张、九张和自定义张数按手动顺序恢复 |
 | 07 · 裁剪与几何 | 04 | 裁剪、旋转、拉直、透视与画面变换，统一工具在照片和画布上的位置换算 | 取消可还原，重开可找回框外画面。放大检查和导出采用相同取景。为后续笔触和蒙版保留位置依据 |
 | 08 · 光色工具与查找 | 04 | 补齐直方图、明暗、曲线、分色、分级、黑白、纹理与去雾。接通工具搜索、常用、最近、已调整、快捷键与精确输入 | 同一工具从不同入口修改同一组参数。拖动连续反馈，复位只影响所选项。全局调色默认不额外保护肤色 |
