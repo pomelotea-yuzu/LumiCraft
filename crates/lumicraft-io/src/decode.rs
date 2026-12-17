@@ -925,6 +925,8 @@ pub fn snapshot_with_document(
     snapshot.repair_spots.clone_from(&document.repair_spots);
     // C06：构图角与两组颜色是同一份确认文档的一部分，预览与导出共用
     snapshot.framing = document.framing;
+    // V3-07：构图扩展段随确认文档进快照；预览与导出共用同一份构图几何。
+    snapshot.frame_extras.clone_from(&document.frame_extras);
     snapshot.curves = document.curves.clone();
     snapshot.color_mix = document.color_mix;
     // C13：本地 LUT 槽随确认文档一起进快照；资源本体由服务按引用另行绑定。

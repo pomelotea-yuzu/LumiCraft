@@ -1049,6 +1049,8 @@ fn original_compare_document(
     let mut d = lumicraft_core::EditDocument::baseline();
     d.crop = confirmed.crop;
     d.framing = confirmed.framing;
+    // V3-07：同构图原图对照保留构图扩展段，左右按同一取景对齐。
+    d.frame_extras.clone_from(&confirmed.frame_extras);
     d.input_profile = confirmed.input_profile;
     d.raw_develop =
         confirmed
@@ -1067,6 +1069,23 @@ fn original_compare_document(
 mod tests {
     use super::*;
     use lumicraft_core::{Domain, ParamKey, ParamValue, raw_develop::*};
+
+    #[test]
+    fn v3_07_original_compare_keeps_frame_extras() {
+        use lumicraft_core::frame_extras::{BlankPolicy, FrameExtras};
+        let mut doc = lumicraft_core::EditDocument::baseline();
+        doc.frame_extras = Some(FrameExtras {
+            flip_h: true,
+            perspective_p_milli: 150,
+            blank: BlankPolicy::KeepBlank,
+            ..FrameExtras::default()
+        });
+        let out = original_compare_document(&doc);
+        assert_eq!(
+            out.frame_extras, doc.frame_extras,
+            "同构图原图对照应保留扩展段"
+        );
+    }
 
     #[test]
     fn v304_original_compare_keeps_baseline_clears_manuals() {

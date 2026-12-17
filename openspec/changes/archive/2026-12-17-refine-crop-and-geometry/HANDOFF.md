@@ -15,11 +15,13 @@
 - 核心：`frame_extras` 6 项、`FrameGeometry` V3-07 4 项、exec 方向夹具（水平翻转镜像、分带一致、空白 alpha=0）2 项、plan 身份/版本 3 项、档库往返 1 项，全绿；core 全量 326+ 通过。
 - 前端：node 353/353（`geometry` 往返、`crop_controller` 草稿/同批/取消/归一）。
 - GUI：`artifacts/v3-07-verification/gui/v3_07_acceptance.py`，Release 二进制 `target/release/lumicraft-desktop-proto`，结果 `result.json` 11/11。正式入口真 JPEG 进工具、控件可见、水平翻转+完成落 schema v15 与 `frame_extras.flip_h=true`、取消后 revision 不变且无 flipV、检查成片切换通过。
+- 补测（`gui/v3_07_pixel_roundtrip.py` 3/3、`gui/v3_07_raw_flip.py` 3/3）：方向夹具水平翻转后导出 PNG，独立解码确认成片左右对调；真 RAW 打开→翻转→完成→导出走查通过。
+- **补测发现并修复的真实缺陷**：`lumicraft_io::snapshot_with_document`（预览/导出/对照/同步/批导共用的文档→快照唯一入口）漏拷 `frame_extras`，导致档库存了翻转/透视但成像恒按旧构图、导出不成片镜像。修复并加 IO 回归 `v3_07_snapshot_with_document_carries_frame_extras`；`compare_flow::original_compare_document` 同步补带扩展段以保同构图对照对齐。
 
 ## 支持边界与未测
 
-- 透视/长宽/缩放/位移数值框的真机 AX 设值受焦点与输入法限制，记 SKILL-LIMITED；由 core exec 方向夹具（翻转、分带、空白透明）与前端单测覆盖，不冒充真机通过。
-- 真 RAW 上逐格实时透视拖动、导出 PNG 透明边/JPEG 白底的像素级回读、跨版本构图对照未逐项真机走查，由成像链路单测与 GUI 入口走查替代并如实标注。
+- 透视/长宽/缩放/位移数值框的**批量**真机 AX 设值手法不稳定（WKWebView 数字框全选失效、退格后焦点丢失）；单项可干净输入（如透视垂直 -90 落草稿），但批量落档不冒充真机通过，由 core exec 方向夹具与前端单测覆盖。
+- 真 RAW 已完成翻转+导出走查；逐格实时透视拖动的帧率观测、导出 PNG 纯空白边 alpha=0 的像素级回读（由 core exec 夹具覆盖）、跨版本构图对照未逐项真机走查，如实标注。
 - 自动透视求解、引导线求值与生成式扩图不在本次范围（见 proposal）。
 
 ## 接手点

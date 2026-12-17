@@ -707,3 +707,40 @@ fn v304_raw_develop_segment_flows_from_snapshot_to_backend_spec() {
     assert_eq!(spec.color_denoise, 0, "显式关闭：彩色降噪 0");
     assert_eq!(spec.sharpen, 75, "显式覆盖：锐化 75");
 }
+
+#[test]
+fn v3_07_snapshot_with_document_carries_frame_extras() {
+    // 回归：文档→快照是预览与导出的唯一入口，构图扩展段必须随文档进来，
+    // 否则档库存了翻转/透视但成像恒按旧构图，导出不会镜像（真机像素回读发现）。
+    use lumicraft_core::frame_extras::{BlankPolicy, FrameExtras};
+    let source = crate::SourceRef {
+        identity: verified(b"v37-source".to_vec()).identity(),
+        container: crate::Container::Png,
+        byte_len: 0,
+        stored_size: (100, 50),
+        effective_size: (100, 50),
+        orientation: crate::OrientationState::Missing,
+        orientation_applied_by: crate::AppliedBy::Pending,
+        color: crate::ColorLabel::AssumedSrgb,
+        raw: None,
+        versions: versions(),
+        input_profile: None,
+    };
+    let extras = FrameExtras {
+        flip_h: true,
+        perspective_p_milli: 150,
+        perspective_q_milli: -80,
+        zoom_milli: 1300,
+        blank: BlankPolicy::KeepBlank,
+        ..FrameExtras::default()
+    };
+    let doc = lumicraft_core::EditDocument {
+        frame_extras: Some(extras.clone()),
+        ..Default::default()
+    };
+    let snap = snapshot_with_document(&source, &doc, 3);
+    assert_eq!(snap.frame_extras, Some(extras));
+    // 中性文档的快照不带段，旧路径不变。
+    let snap_plain = snapshot_with_document(&source, &lumicraft_core::EditDocument::default(), 3);
+    assert!(snap_plain.frame_extras.is_none());
+}
