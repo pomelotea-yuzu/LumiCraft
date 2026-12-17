@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-05 · 文件夹与双格式](2026-12-17-browse-folders-and-pair-raw-jpeg/proposal.md) · 提案。先浏览目录，再修选中的原片。补齐静态照片输入、RAW + JPEG 配对与共享标记、独立续修及目录重连。[设计](2026-12-17-browse-folders-and-pair-raw-jpeg/design.md) · [任务](2026-12-17-browse-folders-and-pair-raw-jpeg/tasks.md) · [审阅](2026-12-17-browse-folders-and-pair-raw-jpeg/review.md)
+（暂无。所有 V3 Change 已归档。）
 
 ## 已归档
+
+- [V3-05 · 文件夹与双格式](archive/2026-12-17-browse-folders-and-pair-raw-jpeg/proposal.md) · 已交付。从文件夹/多选进入纯浏览选片再按需进修图，补齐静态 WebP/AVIF 输入，真实同拍 RAW+JPEG 按拍摄时间/机身合并并共享标记、独立续修、临时查看直出，最近使用与目录重连按内容身份接回。行为规范汇入 [文件夹选片与双格式照片](../specs/folder-photo-workspace/spec.md) 与 [编辑存档保护](../specs/edit-archive-protection/spec.md)；真机走查与限制见[任务](archive/2026-12-17-browse-folders-and-pair-raw-jpeg/tasks.md)。
 
 - [V3-04 · RAW 显影与细节](archive/2026-12-17-develop-raw-photos-and-refine-detail/proposal.md) · 已交付。按文件核实 Apple 基础显影，在 100% 下检查降噪、锐化与镜头校正，按版本续修和出片。行为已汇入 [RAW 显影与细节](../specs/raw-development/spec.md)，实测范围与限制见[任务](archive/2026-12-17-develop-raw-photos-and-refine-detail/tasks.md)。
 - [V3-03 · 新版修图工作区与色彩显示](archive/2026-12-16-build-editing-workspace-and-sdr-display/proposal.md) · 已交付：正式入口直接续修、分类/⌘K 查找/已启用调整共用一份工具目录且查找不应用效果、全局滑杆数值输入（越界不替用户提交）、窄窗收纳与专注查看、适窗/100%/指定倍率与指针锚点缩放（`RenderTarget::Scaled`）、原图/修改前/版本并排与同图分割对照、按版本保存无声明 JPEG 的输入配置、P3/sRGB 双目标出帧与帧门禁、超白阶梯只在工作图保留到送显末端、sRGB 单张成片预览。全量门禁绿（270 node 测试 + workspace Rust + clippy + fmt + hygiene），真机六套全绿（V3-03 主 19/19、分割 8/8、倍率 9/9、工作区 9/9、数值 8/8、V3-02 回归 20/20）。行为规范已汇入[单张修图工作区](../specs/photo-editing-workspace/spec.md)与[广色域 SDR 显示](../specs/sdr-color-display/spec.md)。物理广色域屏、同像素比例双屏换屏与 HDR 屏幕亮度段本机无设备未实测，按 design 允许如实标注，留待 Change 19；限制记于[任务](archive/2026-12-16-build-editing-workspace-and-sdr-display/tasks.md)。
