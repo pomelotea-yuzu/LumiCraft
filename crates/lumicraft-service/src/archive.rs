@@ -68,6 +68,9 @@ pub use lut_index::{
     LUT_ASSET_DIR, LUT_INDEX_PAGE_SIZE, LutAsset, LutIssue, LutListEntry, LutQuery,
 };
 
+mod style_catalog;
+pub use style_catalog::{StyleKind, StyleMeta};
+
 mod person_mask;
 pub use person_mask::StoredPersonMask;
 
@@ -625,6 +628,9 @@ impl Archive {
             // 备份成功后才进入写事务；备份前不改日志模式。
             variants::migrate_to_current(&mut conn, data_dir, version)?;
         }
+        // V3-09：风格目录元数据表幂等补齐；新库与升级库都走到这里。
+        conn.execute_batch(style_catalog::STYLE_META_SCHEMA_SQL)
+            .map_err(|_| ArchiveError::Init("ensure_style_meta"))?;
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|_| ArchiveError::Init("journal_mode"))?;
@@ -1176,6 +1182,74 @@ impl Archive {
         Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
+    /// V3-09：按规范补丁指纹找已有预设（判重忽略来源路径、显示名与文件排版）。
+    /// 坏行跳过，不因一条坏记录阻断整批导入。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn find_preset_by_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<PresetRecord>, ArchiveError> {
+        let entries = self.list_presets()?;
+        for entry in entries {
+            if !entry.usable || entry.patch_id != fingerprint {
+                continue;
+            }
+            let preset_id: i64 = entry.id.parse().map_err(|_| ArchiveError::PresetCorrupt)?;
+            let conn = self.connection()?;
+            let row = conn
+                .query_row(
+                    "SELECT name, patch FROM preset WHERE preset_id = ?1",
+                    [preset_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(|_| ArchiveError::Write("preset_fingerprint_probe"))?;
+            if let Some((name, patch_text)) = row {
+                let patch =
+                    patch::from_json(&patch_text).map_err(|_| ArchiveError::PresetCorrupt)?;
+                return Ok(Some(PresetRecord {
+                    id: entry.id,
+                    name,
+                    patch,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// V3-09：为导入生成不与现有名冲突的显示名；同名异内容加 ` (2)`、` (3)` 序号。
+    ///
+    /// # Errors
+    ///
+    /// SQL 失败。
+    pub fn unique_preset_name(&self, base: &str) -> Result<String, ArchiveError> {
+        let base = normalize_preset_name(base).ok_or(ArchiveError::PresetName)?;
+        let conn = self.connection()?;
+        let exists = |name: &str| -> Result<bool, ArchiveError> {
+            conn.query_row("SELECT 1 FROM preset WHERE name = ?1", [name], |_| Ok(()))
+                .optional()
+                .map(|v| v.is_some())
+                .map_err(|_| ArchiveError::Write("preset_name_probe"))
+        };
+        if !exists(base)? {
+            return Ok(base.to_string());
+        }
+        // 序号后缀占用长度，截短基名保证总长不超 64。
+        for seq in 2..=9999u32 {
+            let suffix = format!(" ({seq})");
+            let keep = 64usize.saturating_sub(suffix.chars().count());
+            let stem: String = base.chars().take(keep).collect();
+            let candidate = format!("{stem}{suffix}");
+            if !exists(&candidate)? {
+                return Ok(candidate);
+            }
+        }
+        Err(ArchiveError::PresetName)
+    }
+
     /// 新增一条本机预设。名称去首尾空白后 1–64 字符、无控制字符，精确同名拒绝。
     ///
     /// 成功以 `BEGIN IMMEDIATE` 事务提交为准；不写照片表、不产生照片修订。
@@ -1251,7 +1325,8 @@ impl Archive {
                 let parsed = if structural.is_err()
                     || (format != i64::from(patch::PATCH_FORMAT_VERSION)
                         && format != i64::from(patch::PATCH_FORMAT_VERSION_V2)
-                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V3))
+                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V3)
+                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V4))
                 {
                     Err(patch::PatchError::UnsupportedVersion(
                         u32::try_from(format).unwrap_or(u32::MAX),

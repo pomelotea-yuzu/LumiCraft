@@ -83,6 +83,7 @@ pub mod save;
 pub mod scheduler;
 mod session_flow;
 pub mod skin;
+mod style_catalog_service;
 mod style_preflight;
 pub mod sync;
 pub mod trace;
@@ -145,6 +146,7 @@ pub use archive::{
     HeaderStatus, IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, SourceBinding,
     StoredRecord, VariantEntry, VariantHeaderSnapshot, WorkspaceLock,
 };
+pub use archive::{StyleKind, StyleMeta};
 use block_cache::BlockCacheStats;
 pub use block_cache::BlockCacheStats as TileCacheStats;
 pub use budget::{BudgetSnapshot as ResourceSnapshot, LeaseSource};
@@ -179,6 +181,7 @@ pub use preview::{
     Observation, PreviewCompletion, PreviewDecision, PreviewEvent, PreviewFrame, PreviewTask,
     ViewportSignature,
 };
+pub use style_catalog_service::{ImportOutcome, ReportWire};
 pub use sync::{
     SyncBatch, SyncItem, SyncJob, SyncOutcome, SyncPrecheck, SyncPrecheckRequest, SyncPrecheckRow,
     SyncPrepareOutcome, SyncRequest, SyncSourceConfirmation, SyncTarget, SyncTargetChoice,
@@ -443,6 +446,9 @@ struct ServiceState {
     trial: Option<TrialState>,
     /// 同一激活内已接纳的最大试用意图号；取消也推进。
     trial_intent_high: u64,
+    /// V3-09：本次激活以"无 LUT 临时配方"打开（原确认文档引用的表失联）。
+    /// 画布明确标注未应用 LUT；正式导出仍核验原引用并报缺失，重连成功后清除。
+    lut_recovery: bool,
     /// BR03：分析输入键、在途与就绪结果；与账本同锁失效。
     analysis: AnalysisState,
 }
@@ -467,6 +473,7 @@ impl Default for ServiceState {
             workspace: None,
             trial: None,
             trial_intent_high: 0,
+            lut_recovery: false,
             analysis: AnalysisState::default(),
         }
     }

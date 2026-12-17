@@ -128,10 +128,36 @@ pub fn prod_lut_rebind(
     let rebound = library
         .rebind(&req.asset_id, &PathBuf::from(&req.path))
         .map_err(|e| error(&state, e))?;
+    // V3-09：重连成功后清除"无 LUT 恢复预览"标注，下次按原解释与强度刷新出片。
+    state.service.clear_lut_recovery();
     Ok(json!({
         "assetId": rebound.asset.asset_id,
         "digest": rebound.asset.content_sha256,
         "shortDigest": rebound.short_digest,
+        "available": true,
+    }))
+}
+
+/// V3-09：查询本次激活是否处于 LUT 失联恢复态（画布据此明确标注未应用 LUT）。
+#[tauri::command]
+pub fn prod_lut_recovery_status(state: State<'_, ProdState>) -> serde_json::Value {
+    json!({ "recovery": state.service.is_lut_recovery() })
+}
+
+/// V3-09：按文档摘要重连 LUT（索引缺失也可重建）；误选其它表不改原引用。
+#[tauri::command]
+pub fn prod_lut_reconnect(
+    state: State<'_, ProdState>,
+    req: LutImportReq,
+) -> Result<serde_json::Value, String> {
+    let imported = state
+        .service
+        .reconnect_lut_from_path(std::path::Path::new(&req.path))
+        .map_err(|e| error(&state, e))?;
+    Ok(json!({
+        "assetId": imported.asset.asset_id,
+        "digest": imported.asset.content_sha256,
+        "shortDigest": imported.short_digest,
         "available": true,
     }))
 }

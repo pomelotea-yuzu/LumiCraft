@@ -20,9 +20,58 @@ use crate::external::InputLease;
 pub const LOCAL_LUT_CANONICAL_TAG: &str = "lumicraft.lut.cube.v1";
 /// 规范二进制的布局版本；布局变化即换标签内容摘要。
 pub const LOCAL_LUT_CANONICAL_VERSION: u32 = 1;
-/// 唯一的成像解释：归一化 SDR sRGB 的单段 3D 表。
+/// 默认成像解释：归一化 SDR sRGB 色域 + sRGB 传递曲线的单段 3D 表。
 pub const LOCAL_LUT_INTERPRETATION: &str = "style.lut.srgb.v1";
-/// 算子语义版本；采样、编解码或混合语义变化时递增。
+/// V3-09：sRGB 色域 + 线性传递（无曲线，直接对线性光查表）。
+pub const LUT_INTERPRETATION_SRGB_LINEAR: &str = "style.lut.srgb_linear.v1";
+/// V3-09：Display P3 色域 + sRGB 传递曲线。
+pub const LUT_INTERPRETATION_P3_SRGB: &str = "style.lut.p3_srgb.v1";
+/// 全部受支持的 LUT 输入解释，顺序即界面呈现顺序。
+pub const LUT_INTERPRETATIONS: [&str; 3] = [
+    LOCAL_LUT_INTERPRETATION,
+    LUT_INTERPRETATION_SRGB_LINEAR,
+    LUT_INTERPRETATION_P3_SRGB,
+];
+
+/// 判断一个解释标识是否受支持。
+#[must_use]
+pub fn is_supported_interpretation(interpretation: &str) -> bool {
+    LUT_INTERPRETATIONS.contains(&interpretation)
+}
+
+/// 一个解释的可读标签（给面板显示输入条件）。
+#[must_use]
+pub fn interpretation_label(interpretation: &str) -> &'static str {
+    match interpretation {
+        LOCAL_LUT_INTERPRETATION => "sRGB 色域 · sRGB 曲线 · 0–1",
+        LUT_INTERPRETATION_SRGB_LINEAR => "sRGB 色域 · 线性",
+        LUT_INTERPRETATION_P3_SRGB => "Display P3 色域 · sRGB 曲线",
+        _ => "未知解释",
+    }
+}
+
+/// sRGB 线性 ↔ Display P3 线性 的 3×3 适配矩阵（D65, Bradford）。
+/// 标准色度换算常量，工作像素经它往返到 P3 查表域；不是第三方实现。
+const SRGB_TO_P3: [[f32; 3]; 3] = [
+    [0.822_462_1, 0.177_538_0, 0.0],
+    [0.033_194_2, 0.966_805_8, 0.0],
+    [0.017_082_7, 0.072_397_4, 0.910_519_9],
+];
+const P3_TO_SRGB: [[f32; 3]; 3] = [
+    [1.224_940_1, -0.224_940_1, 0.0],
+    [-0.042_056_9, 1.042_056_9, 0.0],
+    [-0.019_637_6, -0.078_636_1, 1.098_273_6],
+];
+
+fn apply_matrix(rgb: &[f32; 3], m: &[[f32; 3]; 3]) -> [f32; 3] {
+    [
+        m[0][0] * rgb[0] + m[0][1] * rgb[1] + m[0][2] * rgb[2],
+        m[1][0] * rgb[0] + m[1][1] * rgb[1] + m[1][2] * rgb[2],
+        m[2][0] * rgb[0] + m[2][1] * rgb[1] + m[2][2] * rgb[2],
+    ]
+}
+
+/// 算子语义版本；默认 sRGB 分支语义不变，新解释由 `interpretation` 字符串区分身份。
 pub const LOCAL_LUT_OPERATOR_VERSION: u32 = 1;
 /// 强度上限（百分比整数）。
 pub const LOCAL_LUT_MAX_STRENGTH: u8 = 100;
@@ -124,7 +173,7 @@ impl LocalLutRef {
         if !is_sha256_hex(&self.content_sha256) {
             return Err(LutError::InvalidDigest);
         }
-        if self.interpretation != LOCAL_LUT_INTERPRETATION {
+        if !is_supported_interpretation(&self.interpretation) {
             return Err(LutError::UnsupportedInterpretation);
         }
         if self.strength_percent > LOCAL_LUT_MAX_STRENGTH {
@@ -195,7 +244,7 @@ impl VerifiedLut {
         if !is_sha256_hex(&content_sha256) {
             return Err(LutError::InvalidDigest);
         }
-        if interpretation != LOCAL_LUT_INTERPRETATION {
+        if !is_supported_interpretation(&interpretation) {
             return Err(LutError::UnsupportedInterpretation);
         }
         Ok(Self {
@@ -321,23 +370,54 @@ impl LocalLutBinding {
         if rgb.iter().any(|value| !(0.0..=1.0).contains(value)) {
             return Ok(());
         }
-        let mix = f32::from(self.strength_percent) / 100.0;
-        let mut encoded = [0.0f32; 3];
-        for (slot, value) in encoded.iter_mut().zip(rgb.iter()) {
-            // 编码值钳在 [0,1]：域内输入经幂运算可能溢出 1e-7，采样器会把越界当旁路。
-            *slot = encode_pinned(*value).clamp(0.0, 1.0);
+        // V3-09：默认 sRGB 解释走原路径（逐字节不变）；新解释由 interpretation 区分。
+        match self.lut.interpretation() {
+            LUT_INTERPRETATION_SRGB_LINEAR => self.apply_in(rgb, |v| *v, |c| *c),
+            LUT_INTERPRETATION_P3_SRGB => {
+                // 工作线性 sRGB → P3 线性 → sRGB 曲线编码 → 查表；回程反向。
+                self.apply_in(
+                    rgb,
+                    |v| {
+                        let p3 = apply_matrix(v, &SRGB_TO_P3);
+                        [
+                            encode_pinned(p3[0]).clamp(0.0, 1.0),
+                            encode_pinned(p3[1]).clamp(0.0, 1.0),
+                            encode_pinned(p3[2]).clamp(0.0, 1.0),
+                        ]
+                    },
+                    |c| {
+                        let p3 = [
+                            decode_pinned(c[0]),
+                            decode_pinned(c[1]),
+                            decode_pinned(c[2]),
+                        ];
+                        apply_matrix(&p3, &P3_TO_SRGB)
+                    },
+                )
+            }
+            _ => self.apply_in(rgb, default_encode, default_decode),
         }
+    }
+
+    /// 按给定的「工作线性 → 查表码值」与「查表码值 → 工作线性」函数施加单槽。
+    fn apply_in<E, D>(&self, rgb: &mut [f32; 3], encode: E, decode: D) -> Result<(), LutError>
+    where
+        E: Fn(&[f32; 3]) -> [f32; 3],
+        D: Fn(&[f32; 3]) -> [f32; 3],
+    {
+        let mix = f32::from(self.strength_percent) / 100.0;
+        let encoded = encode(rgb);
         let looked = self.lut.cube().sample(encoded);
         if looked.iter().any(|value| !value.is_finite()) {
             return Err(LutError::NonFiniteLookup);
         }
+        let working = decode(&looked);
+        if working.iter().any(|value| !value.is_finite()) {
+            return Err(LutError::NonFiniteDecode);
+        }
         let mut out = [0.0f32; 3];
-        for (slot, (source, code)) in out.iter_mut().zip(rgb.iter().zip(looked.iter())) {
-            let decoded = decode_pinned(*code);
-            if !decoded.is_finite() {
-                return Err(LutError::NonFiniteDecode);
-            }
-            let mixed = *source * (1.0 - mix) + decoded * mix;
+        for (slot, (source, decoded)) in out.iter_mut().zip(rgb.iter().zip(working.iter())) {
+            let mixed = *source * (1.0 - mix) + *decoded * mix;
             if !mixed.is_finite() {
                 return Err(LutError::NonFiniteBlend);
             }
@@ -346,6 +426,24 @@ impl LocalLutBinding {
         *rgb = out;
         Ok(())
     }
+}
+
+/// 默认 sRGB 解释的编码：逐分量 encode_pinned 后钳在 [0,1]。
+fn default_encode(rgb: &[f32; 3]) -> [f32; 3] {
+    [
+        encode_pinned(rgb[0]).clamp(0.0, 1.0),
+        encode_pinned(rgb[1]).clamp(0.0, 1.0),
+        encode_pinned(rgb[2]).clamp(0.0, 1.0),
+    ]
+}
+
+/// 默认 sRGB 解释的解码：逐分量 decode_pinned。
+fn default_decode(code: &[f32; 3]) -> [f32; 3] {
+    [
+        decode_pinned(code[0]),
+        decode_pinned(code[1]),
+        decode_pinned(code[2]),
+    ]
 }
 
 /// 线性 → sRGB 码值，端点 0／1 固定到精确值。
@@ -578,5 +676,74 @@ mod tests {
             LutCube::from_canonical_bytes(&broken),
             Err(LutError::InvalidCanonicalHeader)
         );
+    }
+
+    fn binding_with_interpretation(interpretation: &str, strength: u8) -> LocalLutBinding {
+        let lut = VerifiedLut::new(identity_cube(3), digest(), interpretation, None).unwrap();
+        LocalLutBinding::new(lut, strength).unwrap()
+    }
+
+    fn binding_with_dense_identity(interpretation: &str) -> LocalLutBinding {
+        // 17 点表把三线性量化误差压到 <1e-3，用于验证色域往返的数学正确性。
+        let lut = VerifiedLut::new(identity_cube(17), digest(), interpretation, None).unwrap();
+        LocalLutBinding::new(lut, 100).unwrap()
+    }
+
+    #[test]
+    fn new_interpretations_are_accepted_and_labelled() {
+        for interp in super::LUT_INTERPRETATIONS {
+            assert!(super::is_supported_interpretation(interp));
+            assert!(!super::interpretation_label(interp).is_empty());
+            assert!(LocalLutRef::new(digest(), interp, 50).is_ok());
+        }
+        assert!(!super::is_supported_interpretation("style.lut.log.v1"));
+    }
+
+    #[test]
+    fn identity_table_stays_neutral_under_every_interpretation() {
+        // 密恒等表在任何解释下都不改变画面：编码/解码互逆，色域矩阵往返互逆，
+        // 只有三线性查表的量化误差（3 点表在 P3 往返可达 ~1e-2，属查表固有）。
+        for interp in super::LUT_INTERPRETATIONS {
+            let step = binding_with_dense_identity(interp);
+            let mut rgb = [0.18f32, 0.5, 0.9];
+            step.apply(&mut rgb).unwrap();
+            for (got, want) in rgb.iter().zip([0.18f32, 0.5, 0.9].iter()) {
+                assert!((got - want).abs() < 2e-3, "{interp}: {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_identity_table_distinguishes_interpretations() {
+        // 一张把码值 0.5 抬高的表：sRGB 曲线解释与线性解释作用于不同输入点，
+        // 同一像素应产生不同输出，证明解释真的进入成像而不是只改标签。
+        let mut samples = Vec::new();
+        for _ in 0..27 {
+            samples.extend_from_slice(&[0.8f32, 0.2, 0.5]);
+        }
+        let cube = Arc::new(LutCube::new(3, Arc::from(samples)).unwrap());
+        let apply_for = |interp: &str| {
+            let lut = VerifiedLut::new(cube.clone(), digest(), interp, None).unwrap();
+            let step = LocalLutBinding::new(lut, 100).unwrap();
+            let mut rgb = [0.5f32, 0.5, 0.5];
+            step.apply(&mut rgb).unwrap();
+            rgb
+        };
+        let srgb = apply_for(super::LOCAL_LUT_INTERPRETATION);
+        let linear = apply_for(super::LUT_INTERPRETATION_SRGB_LINEAR);
+        let p3 = apply_for(super::LUT_INTERPRETATION_P3_SRGB);
+        // sRGB(0.5)≈0.214，线性 0.5，P3 适配后各异 → 三路采样点不同。
+        assert!(srgb != linear, "sRGB 与线性解释应产生不同效果");
+        assert!(p3 != linear, "P3 与线性解释应产生不同效果");
+    }
+
+    #[test]
+    fn out_of_domain_bypass_holds_for_new_interpretations() {
+        for interp in super::LUT_INTERPRETATIONS {
+            let step = binding_with_interpretation(interp, 100);
+            let mut rgb = [1.4f32, 0.5, 0.9];
+            step.apply(&mut rgb).unwrap();
+            assert_eq!(rgb, [1.4, 0.5, 0.9], "{interp}");
+        }
     }
 }

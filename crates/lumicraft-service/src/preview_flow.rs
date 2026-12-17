@@ -156,7 +156,14 @@ impl EditorService {
             edit_generation: edit,
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
-        let local_lut = self.prepare_local_lut(&snapshot)?;
+        // V3-09：LUT 失联时降级为无 LUT 临时配方，画布标注恢复态；其它错误照常返回。
+        let (view_snapshot, local_lut, lut_recovery) = self.prepare_lut_for_view(&snapshot)?;
+        if lut_recovery {
+            snapshot = view_snapshot;
+            if let Ok(mut state) = self.state.lock() {
+                state.lut_recovery = true;
+            }
+        }
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
         let document = self.document();
         // C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。
@@ -385,7 +392,14 @@ impl EditorService {
             edit_generation: edit,
         };
         let inputs = self.prepare_preview_inputs(&identity, seq, &mut snapshot)?;
-        let local_lut = self.prepare_local_lut(&snapshot)?;
+        // V3-09：LUT 失联时降级为无 LUT 临时配方，画布标注恢复态；其它错误照常返回。
+        let (view_snapshot, local_lut, lut_recovery) = self.prepare_lut_for_view(&snapshot)?;
+        if lut_recovery {
+            snapshot = view_snapshot;
+            if let Ok(mut state) = self.state.lock() {
+                state.lut_recovery = true;
+            }
+        }
         let person = crate::person::resolve_person_attachment(self, &snapshot)?;
         let document = self.document();
         // C17：滑杆草稿随候选文档进入预览，确认头不动但照片像素必须变。

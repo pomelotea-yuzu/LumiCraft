@@ -206,7 +206,74 @@ pub fn prod_preset_save(
     }))
 }
 
-/// C10：预设短列表。坏项按条给出原因，不能试用或应用。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleImportReq {
+    pub path: String,
+}
+
+/// V3-09：导入一份显影预设文件（`.lrtemplate` / `.xmp`）。
+#[tauri::command]
+pub fn prod_style_import_preset(
+    state: State<'_, ProdState>,
+    req: StyleImportReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let outcome = state
+        .service
+        .import_develop_preset(std::path::Path::new(&req.path))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(&outcome).map_err(|_| state.fail(ServiceError::Fault("style.import.wire")))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleMetaReq {
+    pub kind: String,
+    pub resource_id: String,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+fn style_kind(kind: &str) -> Result<lumicraft_service::StyleKind, String> {
+    match kind {
+        "preset" => Ok(lumicraft_service::StyleKind::Preset),
+        "lut" => Ok(lumicraft_service::StyleKind::Lut),
+        other => Err(format!("未知风格类别: {other}")),
+    }
+}
+
+/// V3-09：收藏预设或 LUT；只改目录元数据，不改成像身份。
+#[tauri::command]
+pub fn prod_style_favorite(
+    state: State<'_, ProdState>,
+    req: StyleMetaReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    state
+        .service
+        .set_style_favorite(style_kind(&req.kind)?, &req.resource_id, req.favorite)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "ok": true }))
+}
+
+/// V3-09：改显示名；空名恢复资源原名。
+#[tauri::command]
+pub fn prod_style_rename(
+    state: State<'_, ProdState>,
+    req: StyleMetaReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    state
+        .service
+        .rename_style(style_kind(&req.kind)?, &req.resource_id, &req.display_name)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "ok": true }))
+}
+
+/// V3-09：预设短列表。坏项按条给出原因，不能试用或应用。
 #[tauri::command]
 pub fn prod_preset_list(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
     state.ensure_archive();

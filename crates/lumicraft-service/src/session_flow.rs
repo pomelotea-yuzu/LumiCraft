@@ -18,6 +18,8 @@ pub(crate) struct PreparedOpen {
     pub(crate) activation_id: u64,
     pub(crate) info: OpenInfo,
     pub(crate) identity: VariantIdentity,
+    /// V3-09：原确认文档引用的 LUT 失联，本次以无 LUT 临时配方打开。
+    pub(crate) lut_recovery: bool,
 }
 
 impl EditorService {
@@ -31,7 +33,22 @@ impl EditorService {
     ///
     /// 打开、身份、格式、方向或预算错误沿用 io 的分类。
     pub fn open(&self, path: &Path) -> Result<OpenInfo, ServiceError> {
-        let prepared = self.prepare(path, false)?;
+        let mut prepared = self.prepare(path, false)?;
+        // V3-09（审阅意见 3）：普通打开不预解码，但也要在接纳前判定 LUT 失联，
+        // 让编辑恢复状态可进入、画布能明确标注未应用 LUT；正式导出仍核验原引用。
+        let lut_recovery =
+            prepared
+                .ledger
+                .confirmed()
+                .local_lut
+                .as_ref()
+                .is_some_and(|reference| {
+                    reference.is_effective()
+                        && self
+                            .lut_library()
+                            .is_some_and(|library| library.verify(reference).is_err())
+                });
+        prepared.lut_recovery = lut_recovery;
         self.accept(prepared, None)
     }
 
@@ -168,12 +185,14 @@ impl EditorService {
                 ledger.revision(),
             )
             .without_person_regions();
-            // C13：带 LUT 槽的方案在接纳前也要核验并绑定资源，不能拿裸计划编译；
-            // 失联对象必须在打开／切换／另存的准备阶段就拒绝。C14：坏人物对象
-            // 只让准确成像 fail closed，不能挡住进入原方案与恢复工具。
-            let local_lut = self.prepare_local_lut(&snapshot)?;
+            // C13：带 LUT 槽的方案在接纳前核验并绑定资源。V3-09（审阅意见 3）：
+            // 资源失联不再让冷开／切版本提前返回——保留原确认文档与其引用，画布用
+            // 明确标注的"无 LUT 临时配方"预览，正式导出仍核验原引用并报缺失。
+            // 预算不足等其它错误沿原路径返回，可重试。
+            // 冷开无最近有效帧时也要能进入编辑：临时配方只影响这一次预览工作图。
+            let (view_snapshot, local_lut, lut_recovery) = self.prepare_lut_for_view(&snapshot)?;
             let plan = RenderPlan::compile_with_local_lut(
-                &snapshot,
+                &view_snapshot,
                 RenderTarget::Full,
                 &[],
                 local_lut.as_ref(),
@@ -185,17 +204,30 @@ impl EditorService {
             } else {
                 self.working_for(&session.source, &bytes, &plan)?;
             }
+            Ok(PreparedOpen {
+                session,
+                binding,
+                ledger,
+                note,
+                seal_queue,
+                activation_id,
+                info,
+                identity,
+                lut_recovery,
+            })
+        } else {
+            Ok(PreparedOpen {
+                session,
+                binding,
+                ledger,
+                note,
+                seal_queue,
+                activation_id,
+                info,
+                identity,
+                lut_recovery: false,
+            })
         }
-        Ok(PreparedOpen {
-            session,
-            binding,
-            ledger,
-            note,
-            seal_queue,
-            activation_id,
-            info,
-            identity,
-        })
     }
 
     /// 接纳已准备的候选：只有这里改会话、存档绑定与激活代次。
@@ -213,6 +245,7 @@ impl EditorService {
             activation_id,
             info,
             identity,
+            lut_recovery,
         } = prepared;
         // 单图不显示照片栏，但仍需一份一项组供导出冻结确认快照；组图沿用传入的清单。
         let workspace = workspace.unwrap_or_else(|| {
@@ -264,6 +297,7 @@ impl EditorService {
         state.archive_note = Some(note.clone());
         state.activation_id = activation_id;
         state.workspace = Some(workspace);
+        state.lut_recovery = lut_recovery;
         self.analysis_invalidate_locked(&mut state);
         let persisted = state_persisted(&note);
         drop(state);

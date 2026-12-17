@@ -414,6 +414,9 @@ mod tests {
     #[test]
     fn group_key_maps_to_own_group() {
         assert_eq!(keys::group_of(keys::GROUP_CURVES), Some("curves"));
-        assert_eq!(keys::group_of(keys::LUMA_CURVE), None);
+        // 明度曲线属于 curves 组，跳过时归因到该组；黑白自带开关、不属任何组。
+        assert_eq!(keys::group_of(keys::LUMA_CURVE), Some("curves"));
+        assert_eq!(keys::group_of(keys::BAND_RED), Some("split"));
+        assert_eq!(keys::group_of(keys::MONOCHROME), None);
     }
 }

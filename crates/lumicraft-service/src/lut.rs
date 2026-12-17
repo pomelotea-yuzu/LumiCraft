@@ -675,4 +675,90 @@ impl EditorService {
         };
         Ok(Some(library.prepare_verified(reference)?))
     }
+
+    /// V3-09：为**预览**准备 LUT；资源失联时降级为无 LUT 临时配方并报告恢复态。
+    /// 预算不足等其它错误照常返回（可重试）。正式出片不走这里，仍核验原引用。
+    ///
+    /// 返回 `(预览快照, 绑定, 是否恢复)`；调用方把恢复态标注给用户，且不写档不进导出。
+    pub(crate) fn prepare_lut_for_view(
+        &self,
+        snapshot: &lumicraft_core::ImagingSnapshot,
+    ) -> Result<(lumicraft_core::ImagingSnapshot, Option<PreparedLut>, bool), ServiceError> {
+        match self.prepare_local_lut(snapshot) {
+            Ok(value) => Ok((snapshot.clone(), value, false)),
+            Err(error) => {
+                let missing = snapshot.local_lut.as_ref().is_some_and(|reference| {
+                    reference.is_effective()
+                        && self
+                            .lut_library()
+                            .is_some_and(|library| library.verify(reference).is_err())
+                });
+                if missing {
+                    let mut fallback = snapshot.clone();
+                    fallback.local_lut = None;
+                    Ok((fallback, None, true))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// V3-09：按当前确认文档的 LUT 引用摘要重连表内容（索引缺失也可重建）。
+    ///
+    /// 读用户选择的文件算规范摘要，与文档引用摘要核对；匹配后走既有导入（按摘要判重、
+    /// 缺索引则建回），成功后清恢复态。不匹配不改原引用与索引。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、文档无有效 LUT 槽、文件读取/解析失败或额度不足。
+    pub fn reconnect_lut_from_path(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<LutImport, ServiceError> {
+        let reference = {
+            let state = lock(&self.state)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            ledger
+                .confirmed()
+                .local_lut
+                .clone()
+                .ok_or_else(|| ServiceError::Fault("lut.reconnect_no_slot"))?
+        };
+        let library = self
+            .lut_library()
+            .ok_or(ServiceError::Fault("lut.unavailable"))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("lut")
+            .trim_end_matches(".cube")
+            .to_string();
+        let imported = library.import(path, &name)?;
+        if !imported
+            .asset
+            .content_sha256
+            .eq_ignore_ascii_case(&reference.content_sha256)
+        {
+            // 误选其它表：不接回、不改引用与索引，也不清恢复态。
+            return Err(ServiceError::External(
+                "lut.reconnect_digest_mismatch".into(),
+            ));
+        }
+        self.clear_lut_recovery();
+        Ok(imported)
+    }
+
+    /// V3-09：本次激活是否以"无 LUT 临时配方"打开（原引用失联）。
+    #[must_use]
+    pub fn is_lut_recovery(&self) -> bool {
+        self.state.lock().map_or(false, |state| state.lut_recovery)
+    }
+
+    /// V3-09：重连成功后清除恢复标注；原确认文档与引用不变，下次预览按原解释恢复出片。
+    pub fn clear_lut_recovery(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.lut_recovery = false;
+        }
+    }
 }
