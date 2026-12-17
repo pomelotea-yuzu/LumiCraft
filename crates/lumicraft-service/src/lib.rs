@@ -2735,8 +2735,15 @@ impl EditorService {
                 .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())),
         };
         settings.validate()?;
-        // V3-04：暗角/紫边须在整幅浮点图上以未裁剪坐标施加（邻域与半径语义），
+        // V3-04/3.2：缩放显影只能表达显影阶段，之后作用在成片网格上的步骤一律无法用
+        // 缩小图代替。计划只要含 DevelopRaw 以外的任一步骤（曲线/锐化/降噪/裁剪/局部/
+        // 胶片/合成等）就退避到完整计划，避免适窗静默漏效果、与成片不一致。
+        if !plan.can_raw_fit_fast() {
+            return Ok(None);
+        }
+        // V3-04/2.5：暗角/紫边须在整幅浮点图上以未裁剪坐标施加（邻域与半径语义），
         // 缩放显影无法表达它们；此时退避到完整计划（全尺寸显影→算子→取样到适窗）。
+        // 保留此显式检查：它是 develop 算子语义的一部分，不依赖 plan 步骤是否覆盖。
         if settings
             .develop
             .is_some_and(lumicraft_io::raw::RawDevelopSpec::needs_full_frame_postprocess)

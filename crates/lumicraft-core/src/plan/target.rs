@@ -2,9 +2,9 @@
 use super::{
     AnalysisBinding, AnalysisRequestKey, Arc, BoundInput, CompositeBinding, ContrastAdjustment,
     CropRect, DevelopInputs, Extent, FrameGeometry, Framing, ImageRecipe, ImagingSnapshot,
-    LightAdjustments, LocalRegion, PersonMaskBinding, PlanError, RenderPlan, RenderTarget,
-    ResolveError, SampleTable, SaturationAdjustment, StepContract, TargetDescription, VerifiedLut,
-    VibranceAdjustment, canonical_target, digest,
+    LightAdjustments, LocalRegion, PersonMaskBinding, PlanError, PlanStep, RenderPlan,
+    RenderTarget, ResolveError, SampleTable, SaturationAdjustment, StepContract, TargetDescription,
+    VerifiedLut, VibranceAdjustment, canonical_target, digest,
 };
 
 impl RenderPlan {
@@ -423,6 +423,17 @@ impl RenderPlan {
     #[must_use]
     pub const fn film_ops(&self) -> Option<&crate::FilmOps> {
         self.recipe.film.as_ref()
+    }
+
+    /// V3-04/3.2：缩放显影快路径能否表达完整计划。
+    ///
+    /// `CIRAWFilter` 按尺度出图只在显影阶段生效，之后的所有成像步骤都作用在**成片网格**上，
+    /// 无法用一张缩小显影图代替。因此仅当计划恰好只有 `DevelopRaw`（曝光与白平衡已由显影
+    /// 按尺度表达一次）时才可走快路径；曲线、锐化、降噪、裁剪、局部、胶片、合成等任一步骤
+    /// 出现都必须退避到完整计划，否则适窗会静默漏掉这些效果、与成片不一致。
+    #[must_use]
+    pub fn can_raw_fit_fast(&self) -> bool {
+        self.steps.len() == 1 && matches!(self.steps.first(), Some(PlanStep::DevelopRaw { .. }))
     }
 
     /// C33：是否有生效镜头虚化。正式分派据此在形变 Fit／块快路之前走统一散景生产者。

@@ -294,14 +294,7 @@ impl EditorService {
             let confirmed = ledger.confirmed().clone();
             let export = ledger.history_export();
             let baseline_doc = match base {
-                "original" => {
-                    // 原图：清空全局调整，保留当前构图（crop/framing）与输入解释。
-                    let mut d = lumicraft_core::EditDocument::baseline();
-                    d.crop = confirmed.crop;
-                    d.framing = confirmed.framing;
-                    d.input_profile = confirmed.input_profile;
-                    d
-                }
+                "original" => original_compare_document(&confirmed),
                 "before" => {
                     // 本次修改前：撤销栈顶（最近一步之前的确认文档）。
                     let prev = export
@@ -1041,5 +1034,99 @@ impl EditorService {
                     state.views[1].snapshot.local_lut.clone(),
                 ]
             })
+    }
+}
+
+/// V3-04/3.3：构造「原图」对照基准文档。
+///
+/// 清空全局调整与显影手调，保留当前构图（crop/framing）、输入解释，以及本版显影**起点**
+/// （baseline）。RAW 的逐片初值是打开时锁定的；若退回空段（用系统当前默认值重新显影），
+/// 两栏差异会混入起点漂移而非手调本身。这里保留 baseline，只清 overrides/lens。
+#[must_use]
+fn original_compare_document(
+    confirmed: &lumicraft_core::EditDocument,
+) -> lumicraft_core::EditDocument {
+    let mut d = lumicraft_core::EditDocument::baseline();
+    d.crop = confirmed.crop;
+    d.framing = confirmed.framing;
+    d.input_profile = confirmed.input_profile;
+    d.raw_develop =
+        confirmed
+            .raw_develop
+            .as_ref()
+            .map(|seg| lumicraft_core::raw_develop::RawDevelopSegment {
+                version: seg.version,
+                baseline: seg.baseline.clone(),
+                overrides: lumicraft_core::raw_develop::RawOverrides::default(),
+                lens: lumicraft_core::raw_develop::LensManuals::default(),
+            });
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumicraft_core::{Domain, ParamKey, ParamValue, raw_develop::*};
+
+    #[test]
+    fn v304_original_compare_keeps_baseline_clears_manuals() {
+        // 无 RAW 段时：退化为纯基线 + 构图（既有行为不变）。
+        let mut plain = lumicraft_core::EditDocument::baseline();
+        plain.crop = Some(lumicraft_core::CropRect {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        });
+        plain
+            .global
+            .insert(
+                &ParamKey::new(Domain::Exposure, "ev"),
+                ParamValue::F32(0.7),
+                lumicraft_core::SourceKind::Raw,
+            )
+            .unwrap();
+        let out = original_compare_document(&plain);
+        assert_eq!(out.crop, plain.crop, "构图应保留");
+        assert_eq!(
+            out.global.f32(&ParamKey::new(Domain::Exposure, "ev")),
+            0.0,
+            "手调曝光应清除"
+        );
+        assert!(out.raw_develop.is_none());
+
+        // 有 RAW 段时：保留 baseline + version，清空 overrides/lens。
+        let seg = RawDevelopSegment {
+            version: 3,
+            baseline: RawBaseline {
+                version: 1,
+                decoder_id: "com.apple.raw.8".into(),
+                wb_basis: WhiteBalanceBasis::Estimated,
+                neutral_temperature: 5500.0,
+                neutral_tint: 0.0,
+                lens_state: LensCorrectionState::NoData,
+                highlight_recovery: true,
+                luminance_denoise: 10,
+                color_denoise: 20,
+                sharpen: 30,
+            },
+            overrides: RawOverrides {
+                sharpen: Some(90),
+                color_denoise: Some(0),
+                ..Default::default()
+            },
+            lens: LensManuals {
+                vignette: Some(70),
+                ..Default::default()
+            },
+        };
+        let mut raw_doc = lumicraft_core::EditDocument::baseline();
+        raw_doc.raw_develop = Some(seg.clone());
+        let out = original_compare_document(&raw_doc);
+        let kept = out.raw_develop.expect("应保留显影段");
+        assert_eq!(kept.version, 3);
+        assert_eq!(kept.baseline, seg.baseline, "本版起点必须保留");
+        assert_eq!(kept.overrides, RawOverrides::default(), "基础手调必须清空");
+        assert_eq!(kept.lens, LensManuals::default(), "镜头手调必须清空");
     }
 }

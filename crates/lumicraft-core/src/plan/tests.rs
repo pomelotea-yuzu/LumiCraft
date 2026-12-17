@@ -1159,3 +1159,108 @@ fn v303_interpretation_versions_with_input_profile_are_readable() {
         );
     }
 }
+
+// ===== V3-04/3.2：缩放显影快路径准入 =====
+
+fn fit_plan(s: &ImagingSnapshot) -> RenderPlan {
+    RenderPlan::compile(
+        s,
+        RenderTarget::Fit {
+            width: 800,
+            height: 600,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn v304_can_raw_fit_fast_only_for_pure_develop() {
+    // 纯显影（含曝光/白平衡，都已在 DevelopRaw 按尺度表达）→ 可走快路径
+    let base = snapshot(SourceKind::Raw, &[("exposure.ev", 0.5)]);
+    let plan = fit_plan(&base);
+    assert_eq!(
+        plan.steps,
+        vec![PlanStep::DevelopRaw {
+            ev: 0.5,
+            temperature_offset: 0.0,
+            tint_offset: 0.0
+        }]
+    );
+    assert!(plan.can_raw_fit_fast(), "纯显影可走缩放快路径");
+
+    // 普通图永远不走 RAW 快路径（steps 是 NormalizeInput[+增益]）
+    let ordinary = snapshot(SourceKind::Ordinary, &[("exposure.ev", 0.5)]);
+    assert!(!fit_plan(&ordinary).can_raw_fit_fast());
+
+    // 以下任一步骤出现都必须退避——缩小显影图无法表达成片网格上的后处理。
+    let cases: Vec<(&str, ImagingSnapshot)> = vec![
+        {
+            let mut s = snapshot(SourceKind::Raw, &[]);
+            s.params
+                .insert(
+                    &ParamKey::new(Domain::Detail, "sharpen"),
+                    ParamValue::F32(0.4),
+                    SourceKind::Raw,
+                )
+                .unwrap();
+            ("额外锐化", s)
+        },
+        {
+            let mut s = snapshot(SourceKind::Raw, &[]);
+            s.params
+                .insert(
+                    &ParamKey::new(Domain::Detail, "denoise"),
+                    ParamValue::F32(0.6),
+                    SourceKind::Raw,
+                )
+                .unwrap();
+            ("降噪", s)
+        },
+        {
+            let mut s = snapshot(SourceKind::Raw, &[]);
+            s.params
+                .insert(
+                    &ParamKey::new(Domain::Tone, "contrast"),
+                    ParamValue::F32(0.3),
+                    SourceKind::Raw,
+                )
+                .unwrap();
+            ("中灰反差", s)
+        },
+        {
+            let mut s = snapshot(SourceKind::Raw, &[]);
+            s.crop = Some(CropRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            });
+            ("裁剪", s)
+        },
+        {
+            let mut s = snapshot(SourceKind::Raw, &[]);
+            s.repair_spots = vec![crate::repair::RepairSpot {
+                id: 1,
+                center: crate::document::GradientEnd { x: 5.0, y: 5.0 },
+                radius: 8,
+            }];
+            ("修补点", s)
+        },
+        {
+            let mut s = snapshot(SourceKind::Raw, &[]);
+            s.local_regions = vec![crate::local::LocalRegion::linear(
+                1,
+                crate::document::GradientEnd { x: 0.0, y: 0.0 },
+                crate::document::GradientEnd { x: 10.0, y: 0.0 },
+                0.6,
+            )];
+            ("局部调整", s)
+        },
+    ];
+    for (label, s) in cases {
+        assert!(
+            !fit_plan(&s).can_raw_fit_fast(),
+            "{label} 出现时缩放快路径必须退避，否则适窗漏效果"
+        );
+    }
+}

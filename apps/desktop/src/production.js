@@ -92,6 +92,7 @@ import {
 } from "./sync_confirm.js";
 import { acceptsResult, projectBatch, projectSync } from "./task_panel.js";
 import { photoDialogFilter } from "./open_formats.js";
+import { sourcePathAfterOpen, createOpenSequence } from "./session_open.js";
 import {
   adoptActivation,
   adoptStarReceipt,
@@ -2637,6 +2638,9 @@ const patchQueue = createPatchQueue({
 });
 // V3-01 / R1：松手确认在途时，上下文清理先等它落档，避免末值被 discard 作废。
 const settleGuard = createSettleGuard();
+// V3-04/1.3（R1）：单张打开的回执序号。快速连续打开时只有最后一次能接替会话，
+// 先发出的慢回执即使晚到也不得把路径／激活代次改回旧图。
+const openSequence = createOpenSequence();
 
 /** 最多一个在途补丁、一个可替换的待办目标；松手优先冲刷最新目标再确认。 */
 function applyPatches(patches, options = {}) {
@@ -4144,12 +4148,20 @@ async function pickAndOpen() {
 /** 真正的开图流程。面板与自动化入口共用同一条路径，不另设绕过校验的后门。 */
 async function openPath(path) {
   const hadSession = Boolean(state.sourceId);
-  state.sourcePath = path;
+  const previousPath = state.sourcePath;
+  const seq = openSequence.next();
   try {
     const info = await invoke("prod_open", { path });
+    // R1：过期的打开回执直接丢弃——快速连开 A、B 时 A 的慢回执不得把会话改回旧图。
+    if (!openSequence.isCurrent(seq)) return;
+    // R1：路径与会话一起接替——只有打开成功才让候选路径替换原路径。此前先改路径再开图，
+    // 坏片失败后 sourcePath 停留在坏片路径，而会话仍是原片，另存/重连/导出会用错路径。
+    state.sourcePath = sourcePathAfterOpen(previousPath, { ok: true, path });
     await adoptOpenInfo(info, path);
   } catch (error) {
+    if (!openSequence.isCurrent(seq)) return;
     // 空白态失败仍是空白态；已开图失败才说"仍在使用原来的照片"
+    state.sourcePath = sourcePathAfterOpen(previousPath, { ok: false });
     fail(`${error?.message || error}：开图失败${hadSession ? "，仍在使用原来的照片" : ""}`);
     await keepCurrentSession();
   }
