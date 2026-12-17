@@ -230,7 +230,7 @@ fn v10_upgrade_seeds_only_initial_step() {
     let version: i32 = check
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, lumicraft_service::archive::ARCHIVE_USER_VERSION);
     let steps: i64 = check
         .query_row("SELECT COUNT(*) FROM edit_step", [], |r| r.get(0))
         .unwrap();
@@ -496,7 +496,10 @@ fn auto_backup_creates_and_lists_and_dedupes_per_day() {
     assert!(first.is_some(), "当天首次应生成自动副本");
     let list = service.auto_backup_list().unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].db_version, 11);
+    assert_eq!(
+        list[0].db_version,
+        lumicraft_service::archive::ARCHIVE_USER_VERSION as u32
+    );
     // 同日再次调用不再生成。
     assert!(service.auto_backup_maybe().unwrap().is_none());
     assert_eq!(service.auto_backup_list().unwrap().len(), 1);

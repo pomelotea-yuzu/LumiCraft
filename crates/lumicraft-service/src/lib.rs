@@ -66,6 +66,8 @@ pub mod lens_metal;
 pub mod lut;
 mod lut_trial;
 pub mod makeup;
+/// V3-05/3.1 · RAW + JPEG 自动配对规则。
+pub mod pairing;
 pub mod patch;
 pub mod person;
 pub mod preset;

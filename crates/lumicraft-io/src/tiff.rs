@@ -28,6 +28,11 @@ pub struct TiffMeta {
     /// V3-03 / 3.1：仅 `1` 明示 sRGB、`0xFFFF` 为"未校准"，其余为未覆盖的声明。
     /// 该字段是**文件声明**，不等于实际采用的解释；不与 `orientation` 互相覆盖。
     pub color_space: Option<u16>,
+    /// V3-05/3.1：`DateTimeOriginal`（EXIF `SubIFD` tag 0x9003），原始串
+    /// `YYYY:MM:DD HH:MM:SS`。只按内容读取、不按文件修改时间推断，供双格式配对佐证。
+    pub date_time_original: Option<String>,
+    /// V3-05/3.1：`BodySerialNumber`（EXIF tag 0xA431），机身序号，供配对佐证。
+    pub body_serial: Option<String>,
 }
 
 const TAG_MAKE: u16 = 0x010F;
@@ -35,6 +40,8 @@ const TAG_MODEL: u16 = 0x0110;
 const TAG_ORIENTATION: u16 = 0x0112;
 const TAG_EXIF_IFD: u16 = 0x8769;
 const TAG_COLOR_SPACE: u16 = 0xA001;
+const TAG_DATE_TIME_ORIGINAL: u16 = 0x9003;
+const TAG_BODY_SERIAL: u16 = 0xA431;
 
 /// C25：IFD0 主图的像素结构结论（探测与解码共用同一份字节）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,13 +476,15 @@ fn read_ifd(bytes: &[u8], endian: Endian, ifd_off: usize, follow_exif: bool) -> 
                 // SHORT、count=1：内联在 e[8..10]，字节序随容器。
                 meta.color_space = endian.u16(&e[8..10]);
             }
-            TAG_MAKE | TAG_MODEL => {
+            TAG_MAKE | TAG_MODEL | TAG_DATE_TIME_ORIGINAL | TAG_BODY_SERIAL => {
                 let raw = read_entry_value(endian, bytes, typ, count, &e[8..12])?;
                 let s = String::from_utf8_lossy(&raw).trim_matches('\0').to_string();
-                if tag == TAG_MAKE {
-                    meta.make = Some(s);
-                } else {
-                    meta.model = Some(s);
+                match tag {
+                    TAG_MAKE => meta.make = Some(s),
+                    TAG_MODEL => meta.model = Some(s),
+                    TAG_DATE_TIME_ORIGINAL if !s.is_empty() => meta.date_time_original = Some(s),
+                    TAG_BODY_SERIAL if !s.is_empty() => meta.body_serial = Some(s),
+                    _ => {}
                 }
             }
             // EXIF 子 IFD 里可能带方向与色彩声明；主 IFD 已有同项就不覆盖。
@@ -491,6 +500,12 @@ fn read_ifd(bytes: &[u8], endian: Endian, ifd_off: usize, follow_exif: bool) -> 
                     }
                     if meta.color_space.is_none() {
                         meta.color_space = extra.color_space;
+                    }
+                    if meta.date_time_original.is_none() {
+                        meta.date_time_original = extra.date_time_original;
+                    }
+                    if meta.body_serial.is_none() {
+                        meta.body_serial = extra.body_serial;
                     }
                 }
             }

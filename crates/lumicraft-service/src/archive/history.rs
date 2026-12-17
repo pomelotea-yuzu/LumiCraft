@@ -23,7 +23,7 @@ use rusqlite::{OptionalExtension, params};
 use super::{Archive, ArchiveError, Connection, SourceBinding};
 use lumicraft_core::{DOCUMENT_SCHEMA_VERSION, EditDocument, ImageVersions};
 
-/// 历史表随 `user_version=11` 的同一事务建立，新库直建走同一 SQL，幂等可重复执行。
+/// 历史表最初随 `user_version=11` 建立，新库直建仍走同一 SQL，幂等可重复执行。
 pub(crate) const HISTORY_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS edit_step (
     step_id TEXT NOT NULL,
@@ -712,7 +712,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, crate::archive::ARCHIVE_USER_VERSION);
         for table in ["edit_step", "history_position", "save_point"] {
             let count: i64 = conn
                 .query_row(

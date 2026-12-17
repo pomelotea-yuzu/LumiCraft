@@ -6,7 +6,9 @@ use super::{
     PRESET_SCHEMA_SQL, Path, PathBuf, SKIN_SCHEMA_SQL, SystemTime, UNIX_EPOCH, WARP_SCHEMA_SQL,
     new_id, params,
 };
-use crate::archive::{AUTO_SCHEMA_SQL, DEPTH_SCHEMA_SQL, HISTORY_SCHEMA_SQL, PROJECT_SCHEMA_SQL};
+use crate::archive::{
+    AUTO_SCHEMA_SQL, DEPTH_SCHEMA_SQL, HISTORY_SCHEMA_SQL, PAIRING_SCHEMA_SQL, PROJECT_SCHEMA_SQL,
+};
 use lumicraft_core::DOCUMENT_SCHEMA_VERSION;
 
 /// 在持锁后、任何持久写入之前判断原库版本。`0` 表示全新空库。
@@ -77,6 +79,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_project"))?;
     conn.execute_batch(HISTORY_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_history"))?;
+    conn.execute_batch(PAIRING_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_pairing"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -109,8 +113,11 @@ pub(crate) fn migrate_to_current(
     if version < 10 {
         migrate_v10(conn, data_dir, version)?;
     }
-    if version < ARCHIVE_USER_VERSION {
+    if version < 12 {
         migrate_v11(conn, data_dir, version)?;
+    }
+    if version < ARCHIVE_USER_VERSION {
+        migrate_v12(conn, data_dir, version)?;
     }
     Ok(())
 }
@@ -225,10 +232,28 @@ fn migrate_v11(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(
         )
         .map_err(|_| ArchiveError::Init("history_migrate_position"))?;
     }
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 11)
         .map_err(|_| ArchiveError::Init("history_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("history_migrate_commit"))
+}
+
+/// v11 → v12：加配对关系／共享标记／解除记录表，幂等不改写任何既有对象。
+/// 原库本身是 v11 时持锁先做一致备份并读回校验；更早库已由前序链备份。
+fn migrate_v12(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(), ArchiveError> {
+    if version >= 11 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("pairing_migrate_begin"))?;
+    tx.execute_batch(PAIRING_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("pairing_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("pairing_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("pairing_migrate_commit"))
 }
 
 /// v7 → v8：持锁备份后只加确认美妆覆盖表，不迁写方案行或任何既有对象。

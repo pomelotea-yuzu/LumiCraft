@@ -260,6 +260,25 @@ fn whitelist() -> BTreeMap<&'static str, TableShape> {
         "save_point",
         shape(&["point_id", "variant_id", "name", "step_id", "created_at"]),
     );
+    // V3-05：配对关系／共享标记与解除记录随 v12 建立。
+    m.insert(
+        "pair_group",
+        shape(&[
+            "pair_id",
+            "raw_path",
+            "raw_sha256",
+            "jpeg_path",
+            "jpeg_sha256",
+            "shared_flag",
+            "edit_source",
+            "revision",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "pair_exclusion",
+        shape(&["raw_sha256", "jpeg_sha256", "created_at"]),
+    );
     m
 }
 
@@ -300,6 +319,8 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
         "project_member_path",
         "edit_step_order",
         "save_point_variant",
+        "pair_group_raw",
+        "pair_group_jpeg",
     ]
     .into_iter()
     .collect();
@@ -416,7 +437,11 @@ mod tests {
                  CREATE INDEX edit_step_order ON edit_step (variant_id, ordinal);
                  CREATE TABLE history_position (variant_id TEXT PRIMARY KEY, current_step_id TEXT NOT NULL, undo_stack TEXT NOT NULL, redo_stack TEXT NOT NULL, next_step INTEGER NOT NULL, revision INTEGER NOT NULL, revision_token TEXT NOT NULL, updated_at INTEGER NOT NULL);
                  CREATE TABLE save_point (point_id TEXT PRIMARY KEY, variant_id TEXT NOT NULL, name TEXT NOT NULL, step_id TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (variant_id, name));
-                 CREATE INDEX save_point_variant ON save_point (variant_id);"
+                 CREATE INDEX save_point_variant ON save_point (variant_id);
+                 CREATE TABLE pair_group (pair_id TEXT PRIMARY KEY, raw_path BLOB NOT NULL, raw_sha256 TEXT NOT NULL, jpeg_path BLOB NOT NULL, jpeg_sha256 TEXT NOT NULL, shared_flag INTEGER NOT NULL DEFAULT 0, edit_source TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
+                 CREATE INDEX pair_group_raw ON pair_group (raw_sha256);
+                 CREATE INDEX pair_group_jpeg ON pair_group (jpeg_sha256);
+                 CREATE TABLE pair_exclusion (raw_sha256 TEXT NOT NULL, jpeg_sha256 TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (raw_sha256, jpeg_sha256));"
             )
             .unwrap();
             conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)

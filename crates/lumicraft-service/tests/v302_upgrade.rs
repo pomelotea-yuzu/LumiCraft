@@ -126,7 +126,10 @@ fn r3_preserve_copy_migrate_and_validate_candidate() {
     let work = root.join("upgrade-work");
     let cand = backup::upgrade::prepare_candidate(&pre, &work, 10).unwrap();
     assert_eq!(cand.from_version, 10);
-    assert_eq!(cand.to_version, 11);
+    assert_eq!(
+        cand.to_version,
+        lumicraft_service::archive::ARCHIVE_USER_VERSION
+    );
     assert!(
         cand.staged_snapshot.starts_with(&work),
         "候选工作副本位于私有目录"
@@ -136,7 +139,7 @@ fn r3_preserve_copy_migrate_and_validate_candidate() {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, lumicraft_service::archive::ARCHIVE_USER_VERSION);
     let steps: i64 = conn
         .query_row("SELECT COUNT(*) FROM edit_step", [], |r| r.get(0))
         .unwrap();
@@ -174,7 +177,7 @@ fn r3_upgrade_on_boot_installs_and_keeps_pre_upgrade_copy() {
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, lumicraft_service::archive::ARCHIVE_USER_VERSION);
     let steps: i64 = conn
         .query_row("SELECT COUNT(*) FROM edit_step", [], |r| r.get(0))
         .unwrap();

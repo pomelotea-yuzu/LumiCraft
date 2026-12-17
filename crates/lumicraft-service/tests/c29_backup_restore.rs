@@ -131,7 +131,10 @@ fn c29_01_backup_diverge_restore_cold_read_and_rewrite() {
     // 创建备份到隔离位置（不在应用数据内）。
     let dest = root.join("snapshot.lcbackup");
     let summary = service.backup_create(&dest).unwrap();
-    assert_eq!(summary.db_version, 11);
+    assert_eq!(
+        summary.db_version,
+        lumicraft_service::archive::ARCHIVE_USER_VERSION as u32
+    );
     assert_eq!(summary.digest.len(), 64);
     assert!(dest.exists());
 

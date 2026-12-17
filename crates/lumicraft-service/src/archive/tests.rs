@@ -1011,3 +1011,45 @@ fn warp_confirmation_resolves_geometry_and_rejects_wrong_binding() {
     }
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// V3-05/3.2：v11 旧档打开时自动建配对表到 v12，既有编辑记录保留，二次打开幂等。
+#[test]
+fn v305_v11_to_v12_migration_creates_pair_tables_and_keeps_records() {
+    let d = dir("pair-migrate");
+    let bind = binding("/tmp/lumicraft-pair-migrate.raw", "aabb1122");
+    {
+        let a = Archive::open(&d).unwrap();
+        a.save(&bind, 3, &document(0.7, None), &versions()).unwrap();
+        assert_eq!(a.record_count().unwrap(), 1);
+    }
+    // 退回 v11：删配对表、版本调回 11。
+    {
+        let conn = rusqlite::Connection::open(d.join(DB_FILE_NAME)).unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS pair_group; DROP TABLE IF EXISTS pair_exclusion;")
+            .unwrap();
+        conn.pragma_update(None, "user_version", 11).unwrap();
+    }
+    {
+        let a = Archive::open(&d).unwrap();
+        let conn = a.connection().unwrap();
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 12, "旧档应迁移到当前版本");
+        for table in ["pair_group", "pair_exclusion"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "迁移后应有 {table} 表");
+        }
+        drop(conn);
+        assert_eq!(a.record_count().unwrap(), 1, "既有编辑记录保留");
+    }
+    // 二次打开幂等
+    let a = Archive::open(&d).unwrap();
+    assert_eq!(a.record_count().unwrap(), 1);
+}
