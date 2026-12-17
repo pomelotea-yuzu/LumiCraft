@@ -914,3 +914,7 @@
 }
 .compare-slot-image img { width: 100%; height: 100%; object-fit: contain; }
 .compare-slot-image .thumb-placeholder { color: var(--muted); font-size: 11px; }
+/* hidden 属性必须覆盖 flex 布局（UA 的 [hidden]{display:none} 会被 display:flex 盖掉）。 */
+#curation-bar[hidden], #mark-bar[hidden], #multi-compare-bar[hidden], #multi-compare-slots[hidden],
+#photo-set-dialog[hidden], #photo-set-edit-dialog[hidden],
+.photo-card[hidden], .compare-slot[hidden] { display: none !important; }

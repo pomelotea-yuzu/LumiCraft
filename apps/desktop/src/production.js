@@ -5059,6 +5059,10 @@ async function openBrowse(paths, source) {
   workspaceView.reset();
   workspaceView.render();
   workspaceView.setGridEnabled(false);
+  // V3-06：浏览入口直接进入网格，显示查询/标记条并加载初始结果与已存标记。
+  setCurationBarsVisible(true);
+  refreshCurationQuery();
+  void loadCurationMarks();
   document.getElementById("grid-open-top")?.focus?.();
   openTopLayer(workspaceView.gridEl);
   status(`选片：${info.fileCount ?? info.workspace?.entries?.length ?? 0} 张照片`);
