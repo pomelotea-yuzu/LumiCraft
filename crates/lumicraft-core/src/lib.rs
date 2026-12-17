@@ -26,6 +26,7 @@ pub mod lens_blur;
 pub mod lens_exec;
 pub mod lens_metrics;
 pub mod light_color;
+pub mod light_color_patch;
 pub mod local;
 pub mod lut;
 pub mod makeup;
@@ -147,6 +148,7 @@ pub use light_color::{
     LightColorGroupKind, LightColorGroups, LightColorSegment, MIX_DEFAULT_MILLI, MIX_MAX_MILLI,
     MIX_MIN_MILLI, MonochromeMix, SPLIT_SOFTNESS_MAX_DEG, SPLIT_WIDTH_MAX_DEG,
 };
+pub use light_color_patch::{LightColorPatchParts, keys as light_color_keys};
 pub use local::{
     AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS,
     MAX_LOCAL_POINTS, MAX_LOCAL_REGIONS, MAX_LOCAL_STROKES, MAX_STROKE_POINTS, MIN_BRUSH_RADIUS,

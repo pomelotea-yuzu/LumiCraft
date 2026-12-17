@@ -19,6 +19,8 @@ pub const PATCH_FORMAT_VERSION: u32 = 1;
 pub const PATCH_FORMAT_VERSION_V2: u32 = 2;
 /// C20 按项补丁版本：在 v2 之上加入有类型的胶片分量项。
 pub const PATCH_FORMAT_VERSION_V3: u32 = 3;
+/// V3-09 按项补丁版本：在 v3 之上加入有类型的光色按项分支。
+pub const PATCH_FORMAT_VERSION_V4: u32 = 4;
 /// 本地 LUT 原子补丁项的保留键；不走 C05 标量白名单。
 pub const LUT_PATCH_KEY: &str = "style.local_lut";
 
@@ -81,9 +83,36 @@ pub struct AdjustmentPatch {
     pub local_lut: Option<LutPatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub film: Option<FilmPatch>,
+    /// V3-09 v4：有类型的光色按项分支，未选子结构保留目标原值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_color: Option<lumicraft_core::LightColorPatchParts>,
 }
 
 impl AdjustmentPatch {
+    /// v4 信封的空构造器：仅测试与增量构造使用，调用方须随后填入有效分支。
+    #[must_use]
+    pub fn default_for_v4() -> Self {
+        Self {
+            format_version: PATCH_FORMAT_VERSION_V4,
+            entries: BTreeMap::new(),
+            local_lut: None,
+            film: None,
+            light_color: None,
+        }
+    }
+
+    /// v4 信封构造器：带光色按项分支。
+    #[must_use]
+    pub fn v4(light_color: lumicraft_core::LightColorPatchParts) -> Self {
+        Self {
+            format_version: PATCH_FORMAT_VERSION_V4,
+            entries: BTreeMap::new(),
+            local_lut: None,
+            film: None,
+            light_color: Some(light_color),
+        }
+    }
+
     /// v1 信封构造器：没有 LUT 分支。
     #[must_use]
     pub fn v1(entries: BTreeMap<String, PatchValue>) -> Self {
@@ -92,6 +121,7 @@ impl AdjustmentPatch {
             entries,
             local_lut: None,
             film: None,
+            light_color: None,
         }
     }
 
@@ -103,6 +133,7 @@ impl AdjustmentPatch {
             entries,
             local_lut,
             film: None,
+            light_color: None,
         }
     }
 
@@ -118,6 +149,7 @@ impl AdjustmentPatch {
             entries,
             local_lut,
             film,
+            light_color: None,
         }
     }
 }
@@ -212,6 +244,94 @@ pub fn capture(confirmed: &EditDocument, keys: &[&str]) -> AdjustmentPatch {
     AdjustmentPatch::v1(entries)
 }
 
+/// 从一份确认文档按选择键捕获光色按项补丁。
+///
+/// 组暂停语义：源组暂停时默认不捕获该组保留值（跳过），除非明确选中对应组开关——
+/// 选中开关时连同该组值一起捕获。这与试套合并侧 [`crate::style_preflight::merge_effective`]
+/// 的放行规则对称，保证"保存—试套—确认"三处对停用值的处理一致（审阅意见 1）。
+///
+/// # Errors
+///
+/// 选择键不在光色白名单或重复。
+pub fn capture_light(
+    confirmed: &EditDocument,
+    keys: &[String],
+) -> Result<Option<lumicraft_core::LightColorPatchParts>, PatchError> {
+    use lumicraft_core::light_color_keys as LCK;
+    let mut selected = Vec::with_capacity(keys.len());
+    for key in keys {
+        if !LCK::ALL.contains(&key.as_str()) {
+            return Err(PatchError::UnknownKey);
+        }
+        if selected.contains(&key.as_str()) {
+            return Err(PatchError::DuplicateKey);
+        }
+        selected.push(key.as_str());
+    }
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let segment = confirmed.light_color.clone().unwrap_or_default();
+    let group_enabled = |g: lumicraft_core::LightColorGroupKind| segment.groups.enabled(g);
+    use lumicraft_core::LightColorGroupKind as G;
+    // 明确选中某组开关键时，组即使暂停也放行其保留值（design §3）。
+    let group_switch_picked =
+        |group: &str| selected.iter().any(|key| LCK::group_of(key) == Some(group));
+    let mut parts = lumicraft_core::LightColorPatchParts::default();
+    let identity_curve =
+        |curve: &Option<lumicraft_core::ToneCurve>| curve.clone().filter(|c| !c.is_identity());
+    if group_enabled(G::Curves) || group_switch_picked("curves") {
+        if selected.contains(&LCK::LUMA_CURVE) {
+            parts.luma_curve = identity_curve(&segment.luma_curve);
+        }
+        if selected.contains(&LCK::CURVE_RGB) {
+            parts.curve_rgb = identity_curve(&confirmed.curves.rgb);
+        }
+        if selected.contains(&LCK::CURVE_RED) {
+            parts.curve_red = identity_curve(&confirmed.curves.red);
+        }
+        if selected.contains(&LCK::CURVE_GREEN) {
+            parts.curve_green = identity_curve(&confirmed.curves.green);
+        }
+        if selected.contains(&LCK::CURVE_BLUE) {
+            parts.curve_blue = identity_curve(&confirmed.curves.blue);
+        }
+    }
+    if group_enabled(G::Split) || group_switch_picked("split") {
+        let band = |key: &str, adjust: lumicraft_core::BandAdjust| {
+            if selected.contains(&key) && !adjust.is_neutral() {
+                Some(adjust)
+            } else {
+                None
+            }
+        };
+        parts.band_red = band(LCK::BAND_RED, confirmed.color_mix.red);
+        parts.band_orange = band(LCK::BAND_ORANGE, confirmed.color_mix.orange);
+        parts.band_yellow = band(LCK::BAND_YELLOW, confirmed.color_mix.yellow);
+        parts.band_green = band(LCK::BAND_GREEN, confirmed.color_mix.green);
+        parts.band_cyan = band(LCK::BAND_CYAN, confirmed.color_mix.cyan);
+        parts.band_blue = band(LCK::BAND_BLUE, confirmed.color_mix.blue);
+        parts.band_purple = band(LCK::BAND_PURPLE, confirmed.color_mix.purple);
+        parts.band_magenta = band(LCK::BAND_MAGENTA, confirmed.color_mix.magenta);
+        if selected.contains(&LCK::SPLIT) && segment.split.is_some_and(|v| !v.is_neutral()) {
+            parts.split = segment.split;
+        }
+    }
+    if (group_enabled(G::Grading) || group_switch_picked("grading"))
+        && selected.contains(&LCK::GRADING)
+        && segment.grading.is_some_and(|v| !v.is_neutral())
+    {
+        parts.grading = segment.grading;
+    }
+    if selected.contains(&LCK::MONOCHROME) && segment.monochrome.is_some_and(|v| !v.is_neutral()) {
+        parts.monochrome = segment.monochrome;
+    }
+    if selected.iter().any(|key| LCK::group_of(key).is_some()) {
+        parts.groups = Some(segment.groups);
+    }
+    Ok((!parts.is_empty()).then_some(parts))
+}
+
 /// 按显式选择投影胶片分支：只写被选中的分量；源无该段时按初值明确复位目标该项。
 /// 未选项为 `None`，保留目标原值；整次未选任何分量时返回 `None`。
 #[must_use]
@@ -291,22 +411,39 @@ pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
     if patch.format_version != PATCH_FORMAT_VERSION
         && patch.format_version != PATCH_FORMAT_VERSION_V2
         && patch.format_version != PATCH_FORMAT_VERSION_V3
+        && patch.format_version != PATCH_FORMAT_VERSION_V4
     {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
     }
-    // 版本与分支必须严格配对：v1 无分支、v2 只有 LUT、v3 至少一个分支。
+    // 版本与分支必须严格配对：v1 无分支、v2 只有 LUT、v3 胶片必有且可带 LUT、
+    // v4 光色必有且可与其它分支共存（光色按项要与标量/LUT/胶片混选）。
     if (patch.format_version == PATCH_FORMAT_VERSION
-        && (patch.local_lut.is_some() || patch.film.is_some()))
+        && (patch.local_lut.is_some() || patch.film.is_some() || patch.light_color.is_some()))
         || (patch.format_version == PATCH_FORMAT_VERSION_V2
-            && (patch.local_lut.is_none() || patch.film.is_some()))
+            && (patch.local_lut.is_none() || patch.film.is_some() || patch.light_color.is_some()))
         || (patch.format_version == PATCH_FORMAT_VERSION_V3
-            && patch.local_lut.is_none()
-            && patch.film.is_none())
+            && patch.film.is_none()
+            && patch.light_color.is_some())
+        || (patch.format_version == PATCH_FORMAT_VERSION_V3
+            && patch.film.is_none()
+            && patch.local_lut.is_none())
+        || (patch.format_version == PATCH_FORMAT_VERSION_V4 && patch.light_color.is_none())
     {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
     }
-    if patch.entries.is_empty() && patch.local_lut.is_none() && patch.film.is_none() {
+    if patch.entries.is_empty()
+        && patch.local_lut.is_none()
+        && patch.film.is_none()
+        && patch.light_color.is_none()
+    {
         return Err(PatchError::EmptySelection);
+    }
+    if let Some(light) = patch.light_color.as_ref()
+        && light.validate().is_err()
+    {
+        return Err(PatchError::InvalidValue {
+            key: "light_color".to_string(),
+        });
     }
     if let Some(film) = patch.film.as_ref() {
         if film.is_empty() {
@@ -500,6 +637,7 @@ mod tests {
             entries: [key_value("tone.contrast", 0.0)].into(),
             local_lut: None,
             film: None,
+            light_color: None,
         };
         let target = doc(&[("tone.contrast", 0.0)]);
         let outcome = apply(&target, &patch, SourceKind::Ordinary, (100, 100)).unwrap();
@@ -516,24 +654,28 @@ mod tests {
                 entries: [key_value("tone.contrast", 0.5)].into(),
                 local_lut: None,
                 film: None,
+                light_color: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
                 entries: BTreeMap::new(),
                 local_lut: None,
                 film: None,
+                light_color: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
                 entries: [key_value("detail.sharpen", 0.5)].into(),
                 local_lut: None,
                 film: None,
+                light_color: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
                 entries: [key_value("tone.contrast", 9.0)].into(),
                 local_lut: None,
                 film: None,
+                light_color: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -544,6 +686,7 @@ mod tests {
                 .into(),
                 local_lut: None,
                 film: None,
+                light_color: None,
             },
         ];
         for case in cases {
@@ -568,6 +711,7 @@ mod tests {
             .into(),
             local_lut: None,
             film: None,
+            light_color: None,
         };
         let text = to_json(&patch).unwrap();
         let back = from_json(&text).unwrap();

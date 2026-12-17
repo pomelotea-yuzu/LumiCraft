@@ -1,0 +1,13 @@
+<?xpacket begin=""?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
+  <rdf:Description rdf:about=""
+    crs:PresetType="Normal"
+    crs:UUID="11111111-2222-3333-4444-555555555555"
+    crs:ProcessVersion="11.0"
+    crs:Exposure2012="+0.50"
+    crs:Contrast2012="+25"
+    crs:Vibrance="+40"
+    crs:CameraProfile="Linear"/>
+ </rdf:RDF>
+</x:xmpmeta>

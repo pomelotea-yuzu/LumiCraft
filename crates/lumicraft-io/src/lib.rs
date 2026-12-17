@@ -8,6 +8,7 @@
 
 pub mod declarations;
 pub mod decode;
+pub mod develop_preset;
 pub mod error;
 pub mod heif;
 pub mod icc;

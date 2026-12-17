@@ -73,6 +73,7 @@ pub mod pairing;
 pub mod patch;
 pub mod person;
 pub mod preset;
+pub mod preset_convert;
 mod preset_flow;
 pub mod preview;
 mod preview_flow;
@@ -82,6 +83,7 @@ pub mod save;
 pub mod scheduler;
 mod session_flow;
 pub mod skin;
+mod style_preflight;
 pub mod sync;
 pub mod trace;
 pub mod trial;
@@ -168,7 +170,8 @@ pub use lut::LutImport;
 pub use lut_trial::LutTrialAck;
 pub use patch::{
     AdjustmentPatch, ApplyOutcome, FilmPatch, FilmPatchSelection, LutPatch, LutPatchSelection,
-    PATCH_FORMAT_VERSION, PATCH_FORMAT_VERSION_V2, PATCH_FORMAT_VERSION_V3, PatchError, PatchValue,
+    PATCH_FORMAT_VERSION, PATCH_FORMAT_VERSION_V2, PATCH_FORMAT_VERSION_V3,
+    PATCH_FORMAT_VERSION_V4, PatchError, PatchValue,
 };
 pub use person::{PersonCandidateWire, PersonConfirmWire, PersonDetectionWire};
 pub use preset::PresetThumb;
@@ -181,7 +184,7 @@ pub use sync::{
     SyncPrepareOutcome, SyncRequest, SyncSourceConfirmation, SyncTarget, SyncTargetChoice,
     SyncTargetExpectation,
 };
-pub use trial::{TrialAck, TrialState};
+pub use trial::{TrialAck, TrialEffectWire, TrialState};
 pub use variant_flow::{VariantRequest, VariantSwitch};
 
 pub use trace::{

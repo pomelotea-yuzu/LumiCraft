@@ -250,6 +250,7 @@ fn patch_v2_only_accepts_explicit_lut_branch() {
         entries: std::collections::BTreeMap::new(),
         local_lut: Some(lumicraft_service::patch::LutPatch::Reset),
         film: None,
+        light_color: None,
     };
     assert_eq!(
         lumicraft_service::patch::validate(&bad),

@@ -1,0 +1,15 @@
+s = {
+  id = "11111111-2222-3333-4444-555555555555",
+  internalName = "Warm Look",
+  title = "Warm Look",
+  type = "Develop",
+  value = {
+    settings = {
+      ProcessVersion = 11.0,
+      Exposure2012 = 0.5,
+      Contrast2012 = 25,
+      Vibrance = 40,
+      CameraProfile = "Linear",
+    },
+  },
+}

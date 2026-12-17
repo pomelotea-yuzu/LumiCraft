@@ -296,6 +296,7 @@ mod tests {
             entries: std::collections::BTreeMap::new(),
             local_lut: None,
             film: None,
+            light_color: None,
         };
         let first = patch_fingerprint(&patch);
         patch.entries.insert(

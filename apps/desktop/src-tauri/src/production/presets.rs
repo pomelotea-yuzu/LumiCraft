@@ -27,12 +27,20 @@ pub struct PresetTrialReq {
     pub intent: u64,
     #[serde(default)]
     pub keys: Vec<String>,
+    /// V3-09：true=按预设全部项试套（旧约定）；false=仅勾选，空键即显式空集合。
+    /// 缺省 true 保持旧调用方行为。
+    #[serde(default = "default_all")]
+    pub all: bool,
     #[serde(default)]
     pub activation: Option<u64>,
     #[serde(default)]
     pub edit_context: Option<u64>,
     #[serde(default)]
     pub base_revision: Option<u64>,
+}
+
+fn default_all() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,11 +133,52 @@ pub fn prod_preset_candidates(state: State<'_, ProdState>) -> Result<serde_json:
         })
     })
     .collect::<Vec<_>>();
+    // V3-09：光色按项选择键，与标量／胶片共用同一份候选表。
+    let light_items: Vec<serde_json::Value> = lumicraft_core::light_color_keys::ALL
+        .iter()
+        .map(|key| {
+            json!({
+                "key": key,
+                "label": light_label(key),
+                "group": lumicraft_core::light_color_keys::group_of(key),
+            })
+        })
+        .collect();
     Ok(json!({
-        "formatVersion": lumicraft_service::PATCH_FORMAT_VERSION_V3,
+        "formatVersion": lumicraft_service::PATCH_FORMAT_VERSION_V4,
         "items": items,
         "filmItems": film_items,
+        "lightItems": light_items,
     }))
+}
+
+fn light_label(key: &str) -> &'static str {
+    use lumicraft_core::light_color_keys as LCK;
+    match key {
+        LCK::LUMA_CURVE => "明度曲线",
+        LCK::CURVE_RGB => "RGB 总曲线",
+        LCK::CURVE_RED => "红通道曲线",
+        LCK::CURVE_GREEN => "绿通道曲线",
+        LCK::CURVE_BLUE => "蓝通道曲线",
+        LCK::BAND_RED => "红色域",
+        LCK::BAND_ORANGE => "橙色域",
+        LCK::BAND_YELLOW => "黄色域",
+        LCK::BAND_GREEN => "绿色域",
+        LCK::BAND_CYAN => "青色域",
+        LCK::BAND_BLUE => "蓝色域",
+        LCK::BAND_PURPLE => "紫色域",
+        LCK::BAND_MAGENTA => "洋红色域",
+        LCK::SPLIT => "自定义分色",
+        LCK::GRADING => "四区分级",
+        LCK::MONOCHROME => "黑白混色",
+        LCK::GROUP_BASE_TONE => "基础明暗开关",
+        LCK::GROUP_VIBRANCE => "浓淡开关",
+        LCK::GROUP_CURVES => "曲线开关",
+        LCK::GROUP_SPLIT => "分色开关",
+        LCK::GROUP_GRADING => "分级开关",
+        LCK::GROUP_TEXTURE => "质感开关",
+        _ => "光色",
+    }
 }
 
 /// C10：把当前确认编辑的所选参数命名保存为本机预设。
@@ -211,6 +260,7 @@ fn trial_ack_json(ack: &lumicraft_service::TrialAck) -> serde_json::Value {
         "baseRevision": ack.base_revision,
         "renderGeneration": ack.render_generation,
         "keys": ack.keys,
+        "effects": ack.effects,
     })
 }
 
@@ -222,10 +272,11 @@ pub fn prod_preset_trial(
 ) -> Result<serde_json::Value, String> {
     let ack = state
         .service
-        .trial_begin(
+        .trial_begin_selected(
             req.intent,
             &req.preset_id,
             &req.keys,
+            req.all,
             req.activation,
             req.edit_context,
             req.base_revision,

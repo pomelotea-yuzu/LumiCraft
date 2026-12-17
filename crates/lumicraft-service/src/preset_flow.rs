@@ -90,7 +90,13 @@ impl EditorService {
             .filter(|key| {
                 key.as_str() != crate::patch::LUT_PATCH_KEY
                     && !lumicraft_core::FILM_SELECT_KEYS.contains(&key.as_str())
+                    && !lumicraft_core::light_color_keys::ALL.contains(&key.as_str())
             })
+            .cloned()
+            .collect();
+        let light_keys: Vec<String> = keys
+            .iter()
+            .filter(|key| lumicraft_core::light_color_keys::ALL.contains(&key.as_str()))
             .cloned()
             .collect();
         let selected = if scalar_keys.is_empty() {
@@ -102,7 +108,14 @@ impl EditorService {
         let mut outcome = patch::capture(ledger.confirmed(), &selected);
         let local_lut = patch::capture_lut(ledger.confirmed(), lut);
         let film_patch = patch::capture_film(ledger.confirmed(), film);
-        if film_patch.is_some() {
+        let light_patch = patch::capture_light(ledger.confirmed(), &light_keys)?;
+        // V3-09：有光色项时进 v4 信封；其它分支可共存。
+        if let Some(light) = light_patch {
+            outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V4;
+            outcome.light_color = Some(light);
+            outcome.local_lut = local_lut;
+            outcome.film = film_patch;
+        } else if film_patch.is_some() {
             outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V3;
             outcome.local_lut = local_lut;
             outcome.film = film_patch;

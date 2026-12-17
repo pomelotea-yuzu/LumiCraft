@@ -598,6 +598,43 @@ impl EditLedger {
         self.apply(token, patches)
     }
 
+    /// V3-09：把已经在确认基线上合并好的确切候选文档作为一次隐式手势提交。
+    ///
+    /// 与 [`Self::apply_implicit`] 的差别：不接收补丁、不重放任何字段，直接消费预览阶段
+    /// 已产出的候选文档。审阅意见 1——确认必须与预览用同一份有效合并结果，避免预检
+    /// 跳过的停用值在重放时写进目标。调用方须在锁内核对修订／上下文未变。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`LedgerError`]；文档不合法或仍有在途显式意图时拒绝。
+    pub fn commit_exact_document(
+        &mut self,
+        document: EditDocument,
+    ) -> Result<CommitOutcome, LedgerError> {
+        if self.frozen_by != 0 {
+            return Err(LedgerError::Frozen);
+        }
+        if self.gesture.as_ref().is_some_and(|g| g.intent.is_some()) || self.pending.is_some() {
+            return Err(LedgerError::GestureOwned);
+        }
+        let normalized = document.normalized(self.extent);
+        normalized
+            .validate(self.extent, self.source_kind)
+            .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+        if self.gesture.is_none() {
+            self.begin_gesture()?;
+        }
+        let token = self.gesture.as_ref().ok_or(LedgerError::NoGesture)?.token;
+        if let Some(active) = self.gesture.as_mut()
+            && active.draft.content_key() != normalized.content_key()
+        {
+            active.draft = normalized;
+            active.generation += 1;
+            self.render_generation += 1;
+        }
+        self.commit(token)
+    }
+
     /// 确认当前（含隐式）手势。无草稿时返回未变更。
     ///
     /// # Errors

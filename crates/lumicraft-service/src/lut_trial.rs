@@ -108,10 +108,8 @@ impl EditorService {
             let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
             let context = ledger.edit_context();
             let revision = ledger.revision();
-            let document = ledger
-                .confirmed()
-                .clone()
-                .with_local_lut(Some(reference.clone()));
+            let base = ledger.confirmed().clone();
+            let document = base.clone().with_local_lut(Some(reference.clone()));
             let generation = ledger.bump_render_generation();
             state.trial_intent_high = intent;
             state.trial = Some(TrialState {
@@ -122,7 +120,10 @@ impl EditorService {
                     std::collections::BTreeMap::new(),
                     Some(crate::patch::LutPatch::Set(reference.clone())),
                 ),
+                base,
                 document,
+                // LUT 走自己的 lut_trial_apply，按项摘要不参与；留空仅供只读查询。
+                effects: Vec::new(),
             });
             (activation_id, context, revision, generation, issued)
         };

@@ -4,13 +4,12 @@
 //! 开始／换项／取消／应用共用前端单调递增的意图号；服务先核对激活、上下位和意图水位，
 //! 再改候选。迟到命令只会撞上水位，无法复活已取消的试用或撤掉更新的候选。
 
-use lumicraft_core::{EditDocument, ParamValue, spec_for_str};
+use lumicraft_core::EditDocument;
 use std::sync::atomic::Ordering;
 
 use crate::archive::PresetRecord;
 use crate::error::ServiceError;
-use crate::gesture::EditPatch;
-use crate::patch::{self, AdjustmentPatch, PatchValue};
+use crate::patch::{self, AdjustmentPatch};
 use crate::{CommitOutcome, EditorService};
 
 /// 当前试用候选。只在确认基线之上叠加所选参数，不持有会话身份之外的东西。
@@ -20,7 +19,22 @@ pub struct TrialState {
     pub intent: u64,
     pub preset_id: String,
     pub patch: AdjustmentPatch,
+    /// 确认基线：候选与最终确认都从它合并，保证预览／应用逐字节一致。
+    pub base: EditDocument,
     pub document: EditDocument,
+    /// 按项预检摘要；确认时随候选一起消费，不重算、不重放补丁。
+    pub effects: Vec<crate::style_preflight::EffectRow>,
+}
+
+/// 给前端的一条按项预检结论（serde 友好，不含非静态引用）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialEffectWire {
+    pub key: String,
+    /// `changed` / `reset` / `skipped_paused` / `inactive_by_mono`。
+    pub kind: String,
+    /// 跳过的成因组；其余为 `null`。
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,48 +46,40 @@ pub struct TrialAck {
     pub base_revision: u64,
     pub render_generation: u64,
     pub keys: Vec<String>,
+    /// V3-09：按项预检摘要；取消时为空。
+    pub effects: Vec<TrialEffectWire>,
 }
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ServiceError> {
     mutex.lock().map_err(|_| ServiceError::Fault("trial.lock"))
 }
 
-fn patches_of(patch: &AdjustmentPatch) -> Vec<EditPatch> {
-    let mut patches: Vec<EditPatch> = patch
-        .entries
-        .iter()
-        .map(|(key, value)| EditPatch::Global {
-            key: key.clone(),
-            value: match value {
-                PatchValue::Set(raw) => raw.clone(),
-                PatchValue::UseDefault => {
-                    ParamValue::F32(spec_for_str(key).map_or(0.0, |spec| spec.default))
-                }
-            },
-        })
-        .collect();
-    // C20-R05：类型化分支必须与试用候选同语义一起应用，应用点不能只重放 C05 标量。
-    if let Some(lut) = &patch.local_lut {
-        patches.push(EditPatch::LocalLut(match lut {
-            crate::patch::LutPatch::Set(reference) => Some(reference.clone()),
-            crate::patch::LutPatch::Reset => None,
-        }));
+fn effect_kind_code(kind: crate::style_preflight::EffectKind) -> String {
+    use crate::style_preflight::EffectKind as E;
+    match kind {
+        E::Changed => "changed",
+        E::Reset => "reset",
+        E::SkippedPaused => "skippedPaused",
+        E::InactiveByMono => "inactiveByMono",
     }
-    if let Some(film) = &patch.film {
-        patches.push(EditPatch::Film(*film));
-    }
-    patches
+    .to_string()
 }
 
-/// 取预设中被勾选的项；空集合表示取预设保存时的全部项。
+/// 取预设中被勾选的项。
 ///
-/// 标量项、LUT 与胶片项共用同一份选择表：film 选择键投影胶片分支，
-/// `style.local_lut` 投影 LUT 分支；三者可混选，空标量子集合法（全类型项）。
-fn project(preset: &PresetRecord, keys: &[String]) -> Result<AdjustmentPatch, ServiceError> {
-    if keys.is_empty() {
+/// 审阅意见 1：`all=true`（"试全部"）才展开预设保存的全部项；`all=false` 时即使
+/// `keys` 为空也是**显式空集合**，返回空补丁，由调用方撤销候选并禁用应用。
+/// 标量、LUT、胶片与光色按项共用一份选择表，可混选；空标量子集合法（全类型项）。
+fn project(
+    preset: &PresetRecord,
+    keys: &[String],
+    all: bool,
+) -> Result<AdjustmentPatch, ServiceError> {
+    if all {
         return Ok(preset.patch.clone());
     }
     let mut scalar_keys = Vec::new();
+    let mut light_keys = Vec::new();
     let mut want_lut = false;
     let mut film_keys: Vec<&str> = Vec::new();
     for key in keys {
@@ -84,6 +90,11 @@ fn project(preset: &PresetRecord, keys: &[String]) -> Result<AdjustmentPatch, Se
                 return Err(ServiceError::Patch(patch::PatchError::DuplicateKey));
             }
             film_keys.push(key.as_str());
+        } else if lumicraft_core::light_color_keys::ALL.contains(&key.as_str()) {
+            if light_keys.contains(key) {
+                return Err(ServiceError::Patch(patch::PatchError::DuplicateKey));
+            }
+            light_keys.push(key.clone());
         } else {
             scalar_keys.push(key.clone());
         }
@@ -148,6 +159,25 @@ fn project(preset: &PresetRecord, keys: &[String]) -> Result<AdjustmentPatch, Se
         }
         Some(parts)
     };
+    // 光色按项投影：只保留被选中的子结构，未选保留目标原值。
+    let light = if light_keys.is_empty() {
+        None
+    } else {
+        preset
+            .patch
+            .light_color
+            .as_ref()
+            .map(|parts| parts.select(&light_keys))
+            .filter(|parts| !parts.is_empty())
+    };
+    // 有光色时进 v4 信封（可与其它分支共存）；否则沿用旧信封避免误标版本。
+    if let Some(light) = light {
+        let mut patch = AdjustmentPatch::v4(light);
+        patch.entries = entries;
+        patch.local_lut = local_lut;
+        patch.film = film;
+        return Ok(patch);
+    }
     // 无类型化分支时保持旧信封，避免把纯标量选择误标成 v3。
     if film.is_none() {
         return Ok(match local_lut {
@@ -190,10 +220,42 @@ impl EditorService {
         edit_context: Option<u64>,
         base_revision: Option<u64>,
     ) -> Result<TrialAck, ServiceError> {
+        self.trial_begin_selected(
+            intent,
+            preset_id,
+            keys,
+            true,
+            activation,
+            edit_context,
+            base_revision,
+        )
+    }
+
+    /// V3-09：显式区分「全部」与「勾选」。
+    /// `all=true` 展开预设保存的全部项；`all=false` 时 `keys` 空即显式空集合，
+    /// 投影为空补丁，调用方据此撤销候选并禁用应用（审阅意见 1）。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::trial_begin`]；空集合不是错误，而是返回没有有效项的 ack。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "同一接纳边界的七个契约令牌与选择模式必须同时到达"
+    )]
+    pub fn trial_begin_selected(
+        &self,
+        intent: u64,
+        preset_id: &str,
+        keys: &[String],
+        all: bool,
+        activation: Option<u64>,
+        edit_context: Option<u64>,
+        base_revision: Option<u64>,
+    ) -> Result<TrialAck, ServiceError> {
         let preset = self.load_preset(preset_id)?;
-        let projected = project(&preset, keys)?;
+        let projected = project(&preset, keys, all)?;
         // 第一临界区：只读校验并在确认基线上算出候选，不写任何试用状态。
-        let (document, activation_id, edit_context_value, revision) = {
+        let (document, effects, base, activation_id, edit_context_value, revision) = {
             let state = lock(&self.state)?;
             if activation.is_some_and(|value| value != state.activation_id) {
                 return Err(ServiceError::Stale("activation"));
@@ -210,14 +272,25 @@ impl EditorService {
                 return Err(ServiceError::Stale("trial.intent"));
             }
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
-            let outcome = patch::apply(
-                ledger.confirmed(),
+            let base = ledger.confirmed().clone();
+            // 预检与确认共用同一合并入口：显式空补丁产出"无有效项"的确认文档，
+            // 由调用方撤销候选、禁用应用（审阅意见 1）。
+            let preflight = crate::style_preflight::merge_effective(
+                &base,
                 &projected,
+                &base,
                 session.source.source_kind(),
                 session.source.effective_size,
             )?;
             let activation_id = state.activation_id;
-            (outcome.document, activation_id, context, ledger.revision())
+            (
+                preflight.document,
+                preflight.effects,
+                base,
+                activation_id,
+                context,
+                ledger.revision(),
+            )
         };
         // 调试构建可在此停住，让「旧开始已校验、尚未安装」与取消／换图交错。
         #[cfg(debug_assertions)]
@@ -258,11 +331,36 @@ impl EditorService {
                 intent,
                 preset_id: preset_id.to_string(),
                 patch: projected.clone(),
+                base,
                 document,
+                effects: effects.clone(),
             });
             generation
         };
         self.sync_preview_generations();
+        // 回执的 keys 覆盖所有选中单位：标量、LUT、胶片与光色子结构。
+        let mut keys: Vec<String> = projected.entries.keys().cloned().collect();
+        if projected.local_lut.is_some() {
+            keys.push(crate::patch::LUT_PATCH_KEY.to_string());
+        }
+        if let Some(film) = &projected.film {
+            for key in lumicraft_core::FILM_SELECT_KEYS {
+                if film.selected(key).is_some() {
+                    keys.push(key.to_string());
+                }
+            }
+        }
+        if let Some(light) = &projected.light_color {
+            keys.extend(light.selected_keys().iter().map(|key| key.to_string()));
+        }
+        let effects = effects
+            .iter()
+            .map(|row| TrialEffectWire {
+                key: row.key.clone(),
+                kind: effect_kind_code(row.kind),
+                group: row.group.map(str::to_string),
+            })
+            .collect();
         Ok(TrialAck {
             token,
             intent,
@@ -270,7 +368,8 @@ impl EditorService {
             edit_context: edit_context_value,
             base_revision: revision,
             render_generation: generation,
-            keys: projected.entries.keys().cloned().collect(),
+            keys,
+            effects,
         })
     }
 
@@ -318,6 +417,7 @@ impl EditorService {
             base_revision: revision,
             render_generation: generation,
             keys: Vec::new(),
+            effects: Vec::new(),
         })
     }
 
@@ -361,7 +461,9 @@ impl EditorService {
             if activation.is_some_and(|value| value != state.activation_id) {
                 return Err(ServiceError::Stale("activation"));
             }
-            let trial_patch = {
+            // 消费预览阶段已合并好的候选文档，不再重放补丁（审阅意见 1）：
+            // 预检跳过的停用值与预览画面逐字节对应，确认不会偷偷写回。
+            let (candidate, candidate_base_key) = {
                 let trial = state
                     .trial
                     .as_ref()
@@ -369,7 +471,7 @@ impl EditorService {
                 if trial.token != token || trial.intent != intent {
                     return Err(ServiceError::Stale("trial.token"));
                 }
-                trial.patch.clone()
+                (trial.document.clone(), trial.base.content_key())
             };
             // 票据在消费令牌的同一临界区冻结：后续发布与保存只用这份绑定与文档。
             let source = state
@@ -390,9 +492,11 @@ impl EditorService {
             if ledger.draft().is_some() {
                 return Err(ServiceError::Fault("trial.draft_pending"));
             }
-            let patches = patches_of(&trial_patch);
-            let _ = ledger.apply_implicit(&patches)?;
-            let outcome = ledger.commit_current()?;
+            // 基线变化（确认文档内容身份与候选基线不符）时拒绝陈旧确认，要求重新预览。
+            if ledger.confirmed().content_key() != candidate_base_key {
+                return Err(ServiceError::Stale("revision"));
+            }
+            let outcome = ledger.commit_exact_document(candidate)?;
             let revision = ledger.revision();
             let document = ledger.confirmed().clone();
             let snapshot = lumicraft_io::snapshot_with_document(&source, &document, revision);
@@ -462,5 +566,99 @@ impl EditorService {
         if let Some(library) = self.lut_library() {
             library.release_prepared();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use lumicraft_core::{BandAdjust, LightColorPatchParts};
+
+    fn preset(light: Option<LightColorPatchParts>) -> PresetRecord {
+        let patch = match light {
+            Some(parts) => AdjustmentPatch::v4(parts),
+            None => AdjustmentPatch {
+                format_version: patch::PATCH_FORMAT_VERSION,
+                entries: [(
+                    "tone.contrast".to_string(),
+                    patch::PatchValue::Set(lumicraft_core::ParamValue::F32(0.4)),
+                )]
+                .into(),
+                ..AdjustmentPatch::default_for_v4()
+            },
+        };
+        PresetRecord {
+            id: "1".to_string(),
+            name: "p".to_string(),
+            patch,
+        }
+    }
+
+    #[test]
+    fn empty_keys_mean_all_only_when_all_flag_set() {
+        let record = preset(Some(LightColorPatchParts {
+            band_red: Some(BandAdjust {
+                hue_shift: 1,
+                saturation: 2,
+                lightness: 3,
+            }),
+            ..LightColorPatchParts::default()
+        }));
+        // 旧约定（全部）：空键展开预设的所有项。
+        let all = project(&record, &[], true).unwrap();
+        assert!(all.light_color.is_some());
+        // 显式空（勾选模式且无勾选项）：空补丁，不展开成全部。
+        let none = project(&record, &[], false).unwrap();
+        assert!(none.light_color.is_none());
+        assert!(none.entries.is_empty());
+        assert!(none.film.is_none());
+    }
+
+    #[test]
+    fn explicit_selection_projects_only_chosen_substructure() {
+        let record = preset(Some(LightColorPatchParts {
+            band_red: Some(BandAdjust {
+                hue_shift: 1,
+                saturation: 2,
+                lightness: 3,
+            }),
+            band_blue: Some(BandAdjust {
+                hue_shift: 4,
+                saturation: 5,
+                lightness: 6,
+            }),
+            ..LightColorPatchParts::default()
+        }));
+        let projected = project(
+            &record,
+            &[lumicraft_core::light_color_keys::BAND_RED.to_string()],
+            false,
+        )
+        .unwrap();
+        let light = projected.light_color.unwrap();
+        assert!(light.band_red.is_some());
+        assert!(light.band_blue.is_none());
+    }
+
+    #[test]
+    fn explicit_empty_patch_produces_no_effects() {
+        let base = lumicraft_core::EditDocument::baseline();
+        let empty = AdjustmentPatch::v1(std::collections::BTreeMap::new());
+        // 空 v1 信封在 validate 处被拒（不是一次有效操作），服务据此禁用应用。
+        assert!(patch::validate(&empty).is_err());
+        // 预检对含有效项的补丁给出摘要。
+        let record = preset(None);
+        let projected = project(&record, &[], true).unwrap();
+        let outcome = crate::style_preflight::merge_effective(
+            &base,
+            &projected,
+            &base,
+            lumicraft_core::SourceKind::Ordinary,
+            (100, 100),
+        )
+        .unwrap();
+        assert_eq!(outcome.effects.len(), 1);
     }
 }
