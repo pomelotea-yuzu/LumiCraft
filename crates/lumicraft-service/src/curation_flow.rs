@@ -46,6 +46,15 @@ fn new_member_id() -> String {
     format!("sm{nanos:016x}{:08x}", SEQ.fetch_add(1, Ordering::SeqCst))
 }
 
+fn flag_code(flag: SharedFlag) -> u8 {
+    match flag {
+        SharedFlag::None => 0,
+        SharedFlag::Picked => 1,
+        SharedFlag::Selected => 2,
+        SharedFlag::Rejected => 3,
+    }
+}
+
 /// 一条批量打标输入。成员用清单里的 photoId；配对用 pairId + 两侧 photoId（确认时用绑定）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkRequest {
@@ -54,28 +63,46 @@ pub struct MarkRequest {
     pub items: Vec<MarkRequestItem>,
 }
 
-/// 打标输入项：已持久配对按 pair_id；独立文件按 photo_id + 绑定；确认配对带两侧绑定。
+/// 打标输入项：前端只持有 photo_id（协议不传路径/摘要），绑定由服务按成员身份解析。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkRequestItem {
+    /// 独立文件：按 photo_id 解析已验源绑定。
     File {
-        binding: SourceBinding,
+        photo_id: String,
         expected_revision: u64,
         flag: SharedFlag,
     },
+    /// 已持久配对：按 pair_id 条件写共享标记。
     Pair {
         pair_id: String,
         expected_revision: u64,
         flag: SharedFlag,
     },
+    /// 首次对建议配对改标：按两侧 photo_id 解析绑定并同事务确认关系。
     ConfirmPair {
-        raw: SourceBinding,
-        jpeg: SourceBinding,
+        raw_id: String,
+        jpeg_id: String,
         flag: SharedFlag,
     },
 }
 
 impl EditorService {
-    /// 读取当前工作区每条成员的标记与修订，按摘要索引。只为可见清单服务，不读原片像素。
+    /// 按 photo_id 解析工作区成员已验源绑定（无绑定返回 None）。
+    fn binding_for_photo(&self, photo_id: &str) -> Result<Option<SourceBinding>, ServiceError> {
+        let state = lock(&self.state)?;
+        Ok(state
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.find(photo_id))
+            .and_then(|e| {
+                e.verified_binding
+                    .clone()
+                    .or_else(|| e.expected_binding.clone())
+            }))
+    }
+
+    /// 读取当前工作区每条成员的标记与修订，按 photo_id 索引。只为可见清单服务，不读原片像素。
+    /// 已确认配对按共享标记给两侧同一个值，并回传 pair 描述供前端合并投影。
     ///
     /// # Errors
     ///
@@ -84,7 +111,7 @@ impl EditorService {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("curation.archive"))?;
-        let bindings: Vec<SourceBinding> = {
+        let entries: Vec<(String, Option<SourceBinding>)> = {
             let state = lock(&self.state)?;
             let ws = state
                 .workspace
@@ -95,43 +122,55 @@ impl EditorService {
             }
             ws.entries
                 .iter()
-                .filter_map(|e| {
-                    e.verified_binding
-                        .clone()
-                        .or_else(|| e.expected_binding.clone())
+                .map(|e| {
+                    (
+                        e.photo_id.clone(),
+                        e.verified_binding
+                            .clone()
+                            .or_else(|| e.expected_binding.clone()),
+                    )
                 })
                 .collect()
         };
+        let bindings: Vec<SourceBinding> = entries.iter().filter_map(|(_, b)| b.clone()).collect();
         let marks = archive
             .load_marks(&bindings)
             .map_err(ServiceError::Archive)?;
-        // 配对共享标记：按任一侧摘要查已确认配对，覆盖独立标记投影。
-        let mut out = BTreeMap::new();
-        for binding in &bindings {
+        let mut flags = BTreeMap::new();
+        let mut revisions = BTreeMap::new();
+        let mut pairs = Vec::new();
+        for (photo_id, binding) in &entries {
+            let Some(binding) = binding else {
+                flags.insert(photo_id.clone(), 0u8);
+                revisions.insert(photo_id.clone(), 0u64);
+                continue;
+            };
             let pair = archive
                 .load_pair_by_sha(&binding.sha256)
                 .map_err(ServiceError::Archive)?;
             if let Some(pair) = pair {
-                out.insert(binding.sha256.clone(), pair.shared_flag);
-            } else if let Some(flag) = marks.get(&binding.sha256) {
-                out.insert(binding.sha256.clone(), *flag);
+                let code = flag_code(pair.shared_flag);
+                flags.insert(photo_id.clone(), code);
+                revisions.insert(photo_id.clone(), pair.revision);
+                if pair.raw.sha256 == binding.sha256 {
+                    pairs.push(serde_json::json!({
+                        "pairId": pair.pair_id,
+                        "rawId": photo_id,
+                        "sharedFlag": code,
+                        "revision": pair.revision,
+                    }));
+                }
+            } else {
+                let flag = marks
+                    .get(&binding.sha256)
+                    .copied()
+                    .unwrap_or(SharedFlag::None);
+                let record = archive.load_mark(binding).map_err(ServiceError::Archive)?;
+                flags.insert(photo_id.clone(), flag_code(flag));
+                revisions.insert(photo_id.clone(), record.map_or(0, |r| r.revision));
             }
         }
-        let flags: BTreeMap<&str, u8> = out
-            .iter()
-            .map(|(sha, flag)| {
-                (
-                    sha.as_str(),
-                    match flag {
-                        SharedFlag::None => 0,
-                        SharedFlag::Picked => 1,
-                        SharedFlag::Selected => 2,
-                        SharedFlag::Rejected => 3,
-                    },
-                )
-            })
-            .collect();
-        Ok(serde_json::json!({ "flags": flags }))
+        Ok(serde_json::json!({ "flags": flags, "revisions": revisions, "pairs": pairs }))
     }
 
     /// 一次事务写入一批标记；每条按调用方读到的修订条件更新。
@@ -150,16 +189,21 @@ impl EditorService {
         for item in &req.items {
             match item {
                 MarkRequestItem::File {
-                    binding,
+                    photo_id,
                     expected_revision,
                     flag,
-                } => items.push(MarkItem {
-                    entity: MarkEntity::File {
-                        binding: binding.clone(),
-                        expected_revision: *expected_revision,
-                    },
-                    flag: *flag,
-                }),
+                } => {
+                    let binding = self
+                        .binding_for_photo(photo_id)?
+                        .ok_or(ServiceError::Fault("curation.binding"))?;
+                    items.push(MarkItem {
+                        entity: MarkEntity::File {
+                            binding,
+                            expected_revision: *expected_revision,
+                        },
+                        flag: *flag,
+                    });
+                }
                 MarkRequestItem::Pair {
                     pair_id,
                     expected_revision,
@@ -171,14 +215,26 @@ impl EditorService {
                     },
                     flag: *flag,
                 }),
-                MarkRequestItem::ConfirmPair { raw, jpeg, flag } => items.push(MarkItem {
-                    entity: MarkEntity::ConfirmPair {
-                        pair_id: new_pair_id(),
-                        raw: raw.clone(),
-                        jpeg: jpeg.clone(),
-                    },
-                    flag: *flag,
-                }),
+                MarkRequestItem::ConfirmPair {
+                    raw_id,
+                    jpeg_id,
+                    flag,
+                } => {
+                    let raw = self
+                        .binding_for_photo(raw_id)?
+                        .ok_or(ServiceError::Fault("curation.binding"))?;
+                    let jpeg = self
+                        .binding_for_photo(jpeg_id)?
+                        .ok_or(ServiceError::Fault("curation.binding"))?;
+                    items.push(MarkItem {
+                        entity: MarkEntity::ConfirmPair {
+                            pair_id: new_pair_id(),
+                            raw,
+                            jpeg,
+                        },
+                        flag: *flag,
+                    });
+                }
             }
         }
         archive
@@ -332,6 +388,63 @@ impl EditorService {
     #[must_use]
     pub fn new_photo_set_member_id(&self) -> String {
         new_member_id()
+    }
+
+    /// 从组图成员准备精修：核对成员绑定仍指向同一份原片，返回确切文件与版本引用。
+    /// 任何验源失败都 fail-closed，返回错误而不改当前会话；前端据此决定进入或保留原位置。
+    /// 版本引用为空表示原片起点；已有其他修法时由前端走明确的另建版本入口。
+    ///
+    /// # Errors
+    ///
+    /// 组不存在、成员缺失、验源失败或版本不可用时返回稳定错误码。
+    pub fn photo_set_member_edit(
+        &self,
+        set_id: &str,
+        member_id: &str,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("photo_set.archive"))?;
+        let record = archive
+            .load_photo_set(set_id)
+            .map_err(ServiceError::Archive)?
+            .ok_or(ServiceError::Fault("photo_set.missing"))?;
+        let member = record
+            .members
+            .iter()
+            .find(|m| m.member_id == member_id)
+            .ok_or(ServiceError::Fault("photo_set.member_missing"))?;
+        let expected = member.expected_binding();
+        // 有预期绑定时按内容核对；未核验占位（无摘要）返回受限标记，前端据此提示。
+        let verified = if let Some(expected) = &expected {
+            match crate::verify::verify_source(
+                &member.path,
+                None,
+                Some(expected),
+                self.budget.config().max_source_bytes,
+                &|| true,
+            ) {
+                crate::verify::Verification::Verified(b)
+                | crate::verify::Verification::Unverified(b) => Some(b),
+                crate::verify::Verification::Missing => {
+                    return Err(ServiceError::Fault("photo_set.source_missing"));
+                }
+                crate::verify::Verification::Mismatch => {
+                    return Err(ServiceError::Stale("photo_set.source_mismatch"));
+                }
+                crate::verify::Verification::Retryable(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        Ok(serde_json::json!({
+            "setId": set_id,
+            "memberId": member_id,
+            "path": member.path.to_string_lossy(),
+            "variantId": member.variant_id,
+            "verified": verified.is_some(),
+            "sha256": verified.as_ref().map(|b| b.sha256.clone()).unwrap_or_default(),
+        }))
     }
 }
 

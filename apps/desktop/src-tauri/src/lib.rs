@@ -648,6 +648,7 @@ pub fn run() {
             production::curation::prod_photo_set_rewrite,
             production::curation::prod_photo_set_delete,
             production::curation::prod_photo_set_new_member_id,
+            production::curation::prod_photo_set_member_edit,
             production::project::prod_project_default_name,
             production::project::prod_project_save,
             production::project::prod_project_list,

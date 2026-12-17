@@ -150,6 +150,50 @@ import { createTaskController } from "./task_controller.js";
 import { createOverlayRenderer } from "./overlay_renderer.js";
 import { createWorkspaceView } from "./workspace_view.js";
 import { createPairView, resolveEditTarget, directJpegFor } from "./pairing_view.js";
+// V3-06 · 筛选、标记、比较、组图
+import {
+  activeConditions,
+  clearConditions,
+  createCurationQuery,
+  removeCondition,
+  runCurationQuery,
+  toggleFacet,
+} from "./curation_query.js";
+import {
+  MARK,
+  MARK_LABEL,
+  adoptBatch,
+  adoptUndo,
+  collectBatchTargets,
+  createMarkState,
+  flagOf,
+  freezeBatch,
+  nextFlag,
+  rejectBatch,
+  sourceSignature,
+} from "./mark_controller.js";
+import {
+  applyFraming,
+  closeCompare,
+  createCompareState,
+  setActiveSlot,
+  setLinked,
+  stepCandidate,
+  toggleReference,
+} from "./curation_compare.js";
+import {
+  addMember,
+  createSetState,
+  moveMember,
+  pageCount,
+  removeMember,
+  setLayout,
+  setMemberVariant,
+  stepPage,
+  wireMembers,
+} from "./curation_set.js";
+import { createCurationPanel } from "./curation_panel.js";
+import { createPhotoSetDialog } from "./photo_set_dialog.js";
 import {
   adoptAuthorized,
   adoptPage,
@@ -447,10 +491,509 @@ if (cullingView.el?.gridSlot && typeof MutationObserver !== "undefined") {
     reprojecting = true;
     queueMicrotask(() => {
       cullingView.project(state.culling);
+      injectMarkButtons();
       reprojecting = false;
     });
   }).observe(cullingView.el.gridSlot, { childList: true });
 }
+
+/** V3-06/1.3：给每张卡片注入四态标记按钮（薄 DOM 层，不改组图视图的状态）。 */
+function injectMarkButtons() {
+  if (!state.gridOpen) return;
+  const slot = document.getElementById("grid-slot");
+  if (!slot) return;
+  for (const card of slot.querySelectorAll("[data-photo-card]")) {
+    const id = card.dataset.photoCard;
+    const flag = flagOf(state.curationMarks, id);
+    let mark = card.querySelector(".photo-mark");
+    if (!mark) {
+      mark = document.createElement("button");
+      mark.type = "button";
+      mark.className = "photo-mark";
+      mark.dataset.markPhoto = id;
+      mark.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void markOnePhoto(id);
+      });
+      card.append(mark);
+    }
+    mark.dataset.flag = String(flag);
+    mark.textContent = MARK_LABEL[flag] ?? "标记";
+    mark.setAttribute("aria-label", `标记：当前 ${MARK_LABEL[flag] ?? "未标记"}，点击切换`);
+    card.dataset.flag = String(flag);
+  }
+}
+
+/** 单张四态标记：photo_id 交给服务解析绑定，保证与批量/撤回同事务同语义。 */
+async function markOnePhoto(photoId) {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId) return;
+  const current = flagOf(state.curationMarks, photoId);
+  const next = nextFlag(current);
+  const entry = curationEntriesProjection().find((e) => e.photoId === photoId);
+  const confirmed = confirmedPairFor(photoId);
+  const item = confirmed
+    ? { kind: "pair", pairId: confirmed.pairId, expectedRevision: confirmed.revision ?? 0, flag: next }
+    : entry?.pairId
+      ? { kind: "confirmPair", rawId: entry.pairRawId ?? photoId, jpegId: entry.pairJpegId ?? photoId, flag: next }
+      : { kind: "file", photoId, expectedRevision: entry?.revision ?? 0, flag: next };
+  const sig = sourceSignature({ sourceId: ws.workspaceId, queryKey: state.curationResult.resultRevision, focusId: ws.currentId });
+  const frozen = freezeBatch(state.curationMarks, {
+    scope: ws.workspaceId,
+    targets: [item],
+    signature: sig,
+    advanceTo: stepPhotoId(ws, 1),
+  });
+  state.curationMarks = frozen.state;
+  const intent = frozen.intent;
+  try {
+    await invoke("prod_curation_apply_marks", { req: frozen.request });
+    const flags = { [photoId]: next };
+    if (entry?.pairJpegId) flags[entry.pairJpegId] = next;
+    if (entry?.pairRawId) flags[entry.pairRawId] = next;
+    const adopted = adoptBatch(state.curationMarks, intent, { applied: 1 }, {
+      signature: sig,
+      flags,
+      revisions: { [photoId]: (entry?.revision ?? 0) + 1 },
+    });
+    state.curationMarks = adopted.state;
+    refreshCurationQuery();
+    injectMarkButtons();
+  } catch (error) {
+    state.curationMarks = rejectBatch(state.curationMarks, intent);
+    fail(`${error?.message || error}：标记未保存`);
+  }
+}
+
+/** 已确认配对：服务返回 pairs（按 rawId），两侧 photoId 都能查到。 */
+function confirmedPairFor(photoId) {
+  const pairs = state.curationMarks.confirmedPairs ?? [];
+  return pairs.find((p) => p.rawId === photoId || p.jpegId === photoId) ?? null;
+}
+
+// ---- V3-06 · 筛选、标记、多图比较、组图 ----
+
+/** 把工作区条目投影成查询模块需要的轻量字段（含 V3-05 配对合并与已存标记）。 */
+function curationEntriesProjection() {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId) return [];
+  const pairView = state.browsePairs;
+  const flagBySha = state.curationMarks.flags ?? {};
+  const entries = [];
+  for (const e of ws.entries) {
+    // 合并卡片成员只保留锚点，与被合并成员分离判断。
+    if (pairView?.anchorOf?.has(e.photoId) && pairView.byAnchor?.get(e.photoId)?.anchorId !== e.photoId) {
+      continue;
+    }
+    const pair = pairView?.byAnchor?.get(e.photoId) ?? confirmedPairFor(e.photoId);
+    const members = pair
+      ? [pair.rawId, pair.jpegId].map((id) => {
+          const member = ws.entries.find((x) => x.photoId === id);
+          return {
+            name: member?.name ?? id,
+            format: formatOfName(member?.name),
+            device: null, // 设备待探测，null = 待补齐
+            edited: null,
+            time: null,
+            primary: id === pair.rawId,
+          };
+        })
+      : [{
+          name: e.name,
+          format: formatOfName(e.name),
+          device: null,
+          edited: null,
+          time: null,
+          primary: true,
+        }];
+    entries.push({
+      photoId: e.photoId,
+      name: e.name,
+      flag: flagBySha[e.photoId] ?? MARK.none,
+      members,
+      format: formatOfName(e.name),
+      device: null,
+      edited: null,
+      time: null,
+      pairId: pair ? `${pair.rawId}|${pair.jpegId}` : null,
+      pairRawId: pair?.rawId ?? null,
+      pairJpegId: pair?.jpegId ?? null,
+      revision: state.curationMarks.revisions?.[e.photoId] ?? 0,
+      failed: e.failed,
+    });
+  }
+  return entries;
+}
+
+function formatOfName(name = "") {
+  const ext = String(name).split(".").pop()?.toLowerCase();
+  if (["nef", "cr3", "cr2", "arw", "raf", "dng", "orf", "rw2"].includes(ext)) return "raw";
+  return ext ?? "";
+}
+
+/** 重新执行查询并把结果Revision投影到网格：隐藏不在结果中的卡片。 */
+function refreshCurationQuery() {
+  const entries = curationEntriesProjection();
+  state.curationResult = runCurationQuery(entries, state.curationQuery);
+  const visibleIds = new Set(state.curationResult.visible.map((e) => e.photoId));
+  const cards = document.querySelectorAll("#grid-slot [data-photo-card]");
+  for (const card of cards) {
+    const id = card.dataset.photoCard;
+    card.hidden = visibleIds.size && !visibleIds.has(id);
+  }
+  curationPanel.renderConditions(
+    activeConditions(state.curationQuery),
+    (cond) => {
+      state.curationQuery = removeCondition(state.curationQuery, cond);
+      refreshCurationQuery();
+    },
+  );
+  updateMarkBar();
+}
+
+function updateMarkBar() {
+  const checked = state.workspaceState?.selected ?? [];
+  const { targets, hidden } = collectBatchTargets(
+    checked,
+    curationEntriesProjection(),
+    state.curationResult.visible.map((e) => e.photoId),
+  );
+  curationPanel.renderMarkBar({
+    selectedCount: checked.length,
+    resultCount: state.curationResult.visible.length,
+    hiddenCount: hidden.length,
+    canUndo: Boolean(state.curationMarks.pending === null && state.curationMarks.lastUndone !== undefined),
+  });
+  return { targets, hidden };
+}
+
+const curationPanel = createCurationPanel({
+  document,
+  invoke,
+  readWorkspace: () => state.workspaceState,
+  readGridOpen: () => state.gridOpen,
+  onQueryChange: (change) => {
+    if (change.clear) state.curationQuery = clearConditions(state.curationQuery);
+    else if (change.toggle) {
+      state.curationQuery = toggleFacet(state.curationQuery, change.toggle.dimension, change.toggle.value);
+    } else if (change.toggleSort) {
+      state.curationQuery = { ...state.curationQuery, sort: state.curationQuery.sort === "name" ? "time" : "name" };
+      curationPanel.el.sort.textContent = `排序：${state.curationQuery.sort === "name" ? "名称" : "拍摄时间"}`;
+    } else if (change.reverse !== undefined) {
+      state.curationQuery = { ...state.curationQuery, reverse: change.reverse };
+    } else if (change.search !== undefined) {
+      state.curationQuery = { ...state.curationQuery, search: change.search };
+    }
+    refreshCurationQuery();
+  },
+  onMarkBatch: (flag) => { void batchMark(flag); },
+  onUndoMarks: () => { void undoMarks(); },
+  onEnterCompare: () => { void enterMultiCompare(); },
+  onExitCompare: () => { void exitMultiCompare(); },
+  onCompareFraming: (op) => { void applyCompareFraming(op); },
+  onNotice: (text) => status(text),
+});
+
+const photoSetDialog = createPhotoSetDialog({
+  document,
+  openTopLayer,
+  closeTopLayer,
+  onList: () => { void refreshPhotoSetList(); },
+  onCreate: (name) => { void createPhotoSet(name); },
+  onOpen: (arg) => { void handlePhotoSetOpen(arg); },
+  onSave: (op) => { void handlePhotoSetSave(op); },
+  onDelete: () => { void deleteCurrentPhotoSet(); },
+  onEditMember: (memberId) => { void editSetMember(memberId); },
+  onNotice: (text) => status(text),
+});
+
+/** 冻结并提交一批四态标记；来源签名未变才接纳回执与自动前进。 */
+async function batchMark(flag) {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId) return;
+  const wsId = ws.workspaceId;
+  const { targets } = updateMarkBar();
+  if (!targets.length) {
+    status("请先在结果中勾选照片");
+    return;
+  }
+  const entries = curationEntriesProjection();
+  const items = [];
+  const flags = {};
+  const revisions = {};
+  for (const t of targets) {
+    const entry = entries.find((e) => e.photoId === t.photoId);
+    const newFlag = flag ?? nextFlag(flagOf(state.curationMarks, t.photoId));
+    const confirmed = confirmedPairFor(t.photoId);
+    if (confirmed) {
+      items.push({ kind: "pair", pairId: confirmed.pairId, expectedRevision: confirmed.revision ?? 0, flag: newFlag });
+    } else if (entry?.pairId) {
+      items.push({ kind: "confirmPair", rawId: entry.pairRawId, jpegId: entry.pairJpegId, flag: newFlag });
+    } else {
+      items.push({ kind: "file", photoId: t.photoId, expectedRevision: t.expectedRevision, flag: newFlag });
+    }
+    flags[t.photoId] = newFlag;
+    if (entry?.pairJpegId) flags[entry.pairJpegId] = newFlag;
+    if (entry?.pairRawId) flags[entry.pairRawId] = newFlag;
+    revisions[t.photoId] = (t.expectedRevision ?? 0) + 1;
+  }
+  const sig = sourceSignature({ sourceId: wsId, queryKey: state.curationResult.resultRevision, focusId: ws.currentId });
+  const frozen = freezeBatch(state.curationMarks, {
+    scope: wsId,
+    targets: items,
+    signature: sig,
+    advanceTo: null,
+  });
+  state.curationMarks = frozen.state;
+  const intent = frozen.intent;
+  try {
+    await invoke("prod_curation_apply_marks", { req: frozen.request });
+    const adopted = adoptBatch(state.curationMarks, intent, { applied: items.length }, {
+      signature: sig,
+      flags,
+      revisions,
+    });
+    state.curationMarks = adopted.state;
+    refreshCurationQuery();
+    status(`已标记 ${items.length} 张`);
+  } catch (error) {
+    state.curationMarks = rejectBatch(state.curationMarks, intent);
+    fail(`${error?.message || error}：标记未保存`);
+  }
+}
+
+async function undoMarks() {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId) return;
+  try {
+    const out = await invoke("prod_curation_undo_marks", { scope: ws.workspaceId });
+    // 撤回后端按 undo 记录恢复；前端重新拉取权威标记投影。
+    const marks = await invoke("prod_curation_marks", { workspaceId: ws.workspaceId });
+    state.curationMarks = adoptUndo(state.curationMarks, out?.undone === true, marks?.flags ?? {});
+    state.curationMarks.revisions = marks?.revisions ?? {};
+    state.curationMarks.confirmedPairs = marks?.pairs ?? [];
+    refreshCurationQuery();
+    status(out?.undone ? "已撤回上次改标" : "没有可撤回的改标");
+  } catch (error) {
+    fail(`${error?.message || error}：撤回失败`);
+  }
+}
+
+/** 从勾选照片进入多图比较（纯浏览，不建编辑会话）。 */
+async function enterMultiCompare() {
+  const selected = state.workspaceState?.selected ?? [];
+  if (selected.length < 2) {
+    status("请勾选至少两张照片再进入比较");
+    return;
+  }
+  const ordered = curationEntriesProjection()
+    .filter((e) => selected.includes(e.photoId))
+    .map((e) => e.photoId);
+  state.multiCompare = createCompareState(ordered, Math.min(4, Math.max(2, ordered.length)));
+  curationPanel.setCompareVisible(true);
+  renderMultiCompare();
+  status(`已比较 ${ordered.length} 张 · 固定参考后可换候选`);
+}
+
+const compareThumbCache = new Map();
+
+function renderMultiCompare() {
+  const names = (id) => state.workspaceState?.entries?.find((e) => e.photoId === id)?.name ?? id;
+  const sourceOf = (id) => {
+    const pair = state.browsePairs?.byAnchor?.get(id);
+    return pair ? "RAW+JPEG" : formatOfName(names(id)).toUpperCase();
+  };
+  curationPanel.renderCompare(state.multiCompare, {
+    nameOf: names,
+    sourceOf,
+    thumbOf: (id) => compareThumbCache.get(id) ?? null,
+    onToggleReference: (i) => { state.multiCompare = toggleReference(state.multiCompare, i); renderMultiCompare(); },
+    onRotate: (i, dir) => { state.multiCompare = stepCandidate(state.multiCompare, dir); renderMultiCompare(); loadCompareThumbs(); },
+    onActivate: (i) => { state.multiCompare = setActiveSlot(state.multiCompare, i); renderMultiCompare(); },
+  });
+  loadCompareThumbs();
+}
+
+/** 为比较格按需加载轻量缩略图（失败只留占位，不影响其余格）。 */
+function loadCompareThumbs() {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId) return;
+  const ids = state.multiCompare.slots.filter((id) => id && !compareThumbCache.has(id));
+  for (const id of ids) {
+    invoke("prod_workspace_thumbnail", { workspaceId: ws.workspaceId, photoId: id })
+      .then((bytes) => {
+        compareThumbCache.set(id, URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" })));
+        if (state.multiCompare.open) renderMultiCompare();
+      })
+      .catch(() => {});
+  }
+}
+
+function exitMultiCompare() {
+  state.multiCompare = closeCompare(state.multiCompare);
+  curationPanel.setCompareVisible(false);
+  workspaceView.render();
+}
+
+async function applyCompareFraming(op) {
+  if (op.linked !== undefined) {
+    state.multiCompare = setLinked(state.multiCompare, op.linked);
+  } else if (op.mode === "fit") {
+    state.multiCompare = applyFraming(state.multiCompare, { cx: 0.5, cy: 0.5, scale: 1 });
+  } else if (op.mode === "original") {
+    state.multiCompare = applyFraming(state.multiCompare, { scale: 2, mode: "zoom" });
+  }
+  renderMultiCompare();
+}
+
+// ---- 命名组图弹窗 ----
+
+async function refreshPhotoSetList() {
+  try {
+    const payload = await invoke("prod_photo_set_list");
+    photoSetDialog.renderList(payload?.sets ?? []);
+    photoSetDialog.openList();
+  } catch (error) {
+    fail(`${error?.message || error}：组图列表未加载`);
+  }
+}
+
+async function createPhotoSet(name) {
+  const selected = state.workspaceState?.selected ?? [];
+  if (!selected.length) {
+    photoSetDialog.setListNote("请先勾选照片再新建组图");
+    return;
+  }
+  const entries = curationEntriesProjection().filter((e) => selected.includes(e.photoId));
+  const members = entries.map((e) => ({
+    memberId: e.photoId,
+    path: pathForPhoto(e.photoId),
+    sha256: e.sha ?? "",
+    displayName: e.name,
+    variantId: "",
+  }));
+  try {
+    await invoke("prod_photo_set_create", {
+      req: { displayName: name, layout: { perPage: 9, aspectMode: "original", targetRatio: "1:1" }, members },
+    });
+    photoSetDialog.setListNote(`已新建组图 ${name}`);
+    await refreshPhotoSetList();
+  } catch (error) {
+    photoSetDialog.setListNote(`${error?.message || error}`);
+  }
+}
+
+async function handlePhotoSetOpen(arg) {
+  if (arg.step !== undefined) {
+    state.photoSet = stepPage(state.photoSet, arg.step);
+    renderPhotoSetEdit();
+    return;
+  }
+  if (!arg.setId) return;
+  try {
+    const detail = await invoke("prod_photo_set_detail", { setId: arg.setId });
+    state.photoSet = createSetState(detail);
+    photoSetDialog.openEdit();
+    renderPhotoSetEdit();
+  } catch (error) {
+    photoSetDialog.setListNote(`${error?.message || error}：组图未打开`);
+  }
+}
+
+function renderPhotoSetEdit() {
+  photoSetDialog.renderEdit(state.photoSet, {
+    onSetVariant: (memberId) => {
+      // 版本选择当前固定为原片（空 variantId）；切版本走精修入口另建后再选。
+      state.photoSet = setMemberVariant(state.photoSet, memberId, "");
+      renderPhotoSetEdit();
+    },
+    onMove: (index, delta) => {
+      const target = index + delta;
+      if (target < 0 || target >= state.photoSet.members.length) return;
+      state.photoSet = moveMember(state.photoSet, index, target);
+      renderPhotoSetEdit();
+    },
+    onRemove: (memberId) => {
+      state.photoSet = removeMember(state.photoSet, memberId);
+      renderPhotoSetEdit();
+    },
+    onAdd: () => {},
+    onEditMember: (memberId) => { void editSetMember(memberId); },
+  });
+}
+
+/** 从组图成员进入精修：先由服务核对绑定与版本，失败保留当前视图。 */
+async function editSetMember(memberId) {
+  try {
+    const info = await invoke("prod_photo_set_member_edit", {
+      req: { setId: state.photoSet.setId, memberId },
+    });
+    state.photoSet = focusMember(state.photoSet, memberId);
+    photoSetDialog.closeEdit();
+    // 返回位置记在组图状态；按成员的确切文件激活（复用单文件打开入口）。
+    state.photoSetReturn = { setId: state.photoSet.setId, memberId };
+    const opened = await invoke("prod_open", { path: info.path });
+    await adoptOpenInfo(opened, info.path);
+    if (info.variantId) {
+      await invoke("prod_variant_switch", {
+        req: {
+          workspaceId: state.workspaceState?.workspaceId ?? "",
+          photoId: opened?.currentPhotoId ?? "",
+          activationId: state.activationId,
+          variantId: info.variantId,
+        },
+      }).catch(() => { status("引用的版本暂不可用，已按原片起点打开"); });
+    }
+    status(`已进入组图成员精修${info.verified ? "" : "（原片未核验，按路径打开）"}`);
+  } catch (error) {
+    photoSetDialog.setEditNote(`${error?.message || error}：无法进入该成员，当前位置未变`);
+  }
+}
+
+async function handlePhotoSetSave(op) {
+  if (op.name) state.photoSet = { ...state.photoSet, displayName: op.name };
+  if (op.perPage !== undefined) state.photoSet = setLayout(state.photoSet, { perPage: op.perPage });
+  if (op.cycleAspect) {
+    const nextMode = state.photoSet.aspectMode === "original" ? "target" : "original";
+    state.photoSet = setLayout(state.photoSet, { aspectMode: nextMode });
+  }
+  renderPhotoSetEdit();
+  try {
+    await invoke("prod_photo_set_rewrite", {
+      req: {
+        setId: state.photoSet.setId,
+        expectedRevision: state.photoSet.revision,
+        displayName: state.photoSet.displayName,
+        layout: {
+          perPage: state.photoSet.perPage,
+          aspectMode: state.photoSet.aspectMode,
+          targetRatio: state.photoSet.targetRatio,
+        },
+        lastMemberId: state.photoSet.lastMemberId,
+        members: wireMembers(state.photoSet),
+      },
+    });
+    state.photoSet = { ...state.photoSet, revision: state.photoSet.revision + 1 };
+    photoSetDialog.setEditNote("已保存");
+  } catch (error) {
+    photoSetDialog.setEditNote(`${error?.message || error}：保存失败，保留上次结构`);
+  }
+}
+
+async function deleteCurrentPhotoSet() {
+  if (!state.photoSet.setId) return;
+  try {
+    await invoke("prod_photo_set_delete", {
+      req: { setId: state.photoSet.setId, expectedRevision: state.photoSet.revision },
+    });
+    photoSetDialog.closeEdit();
+    await refreshPhotoSetList();
+  } catch (error) {
+    photoSetDialog.setEditNote(`${error?.message || error}：删除失败`);
+  }
+}
+
+// ---- end V3-06 ----
 
 async function cullingPollLoop(runId) {
   // 普通轮询只取小摘要；落定后复用视图复验一次取页，不多次复制整组。
@@ -617,6 +1160,12 @@ const state = {
   // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
   culling: createCullingState(),
   cullingPoll: null,
+  // V3-06：选片查询 / 标记 / 多图比较 / 组图
+  curationQuery: createCurationQuery(),
+  curationResult: { visible: [], resultRevision: "" },
+  curationMarks: createMarkState(),
+  multiCompare: createCompareState([]),
+  photoSet: createSetState(null),
   // UI03 D3：当前接管键盘的最上层（网格／同步窗／导出窗）；为空时背景照常。
   topLayer: null,
   topLayerReturn: null,
@@ -4303,11 +4852,43 @@ function setGridOpen(on) {
   workspaceView.reset();
   workspaceView.render();
   void workspaceView.refreshThumbs();
+  // V3-06：网格打开时显示查询/标记条，并加载已存标记与初始结果。
+  setCurationBarsVisible(on);
   if (on) {
+    refreshCurationQuery();
+    void loadCurationMarks();
     const initial = gridInitialFocus(workspaceView.gridEl, state.workspaceState.currentId, document);
     openTopLayer(workspaceView.gridEl, initial);
   } else if (state.topLayer === workspaceView.gridEl) {
     closeTopLayer();
+  }
+}
+
+function setCurationBarsVisible(on) {
+  for (const id of ["curation-bar", "mark-bar"]) {
+    const bar = document.getElementById(id);
+    if (bar) bar.hidden = !on;
+  }
+  if (!on) {
+    curationPanel.setCompareVisible(false);
+  }
+}
+
+/** 从存档加载当前工作区已存标记（纯投影，不读像素）。 */
+async function loadCurationMarks() {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId || !state.browseMode) return;
+  try {
+    const payload = await invoke("prod_curation_marks", { workspaceId: ws.workspaceId });
+    state.curationMarks = {
+      ...state.curationMarks,
+      flags: payload?.flags ?? {},
+      revisions: payload?.revisions ?? {},
+      confirmedPairs: payload?.pairs ?? [],
+    };
+    refreshCurationQuery();
+  } catch {
+    // 标记读取失败只留空投影，不挡浏览。
   }
 }
 
@@ -4921,6 +5502,8 @@ document.getElementById("blank-open-group").addEventListener("click", () => pick
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
 document.getElementById("project-open").addEventListener("click", () => void showProjectList());
 document.getElementById("blank-project-open").addEventListener("click", () => void showProjectList());
+// V3-06：命名组图入口（在选片网格工具条）。
+document.getElementById("photo-set-open")?.addEventListener("click", () => void refreshPhotoSetList());
 document.getElementById("blank-reconnect").addEventListener("click", () => void showReconnect());
 document.getElementById("blank-recent").addEventListener("click", () => void showRecentSaved());
 document.getElementById("recent-cancel").addEventListener("click", () => {

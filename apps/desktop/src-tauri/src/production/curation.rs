@@ -1,20 +1,7 @@
 // V3-06 · 选片标记与命名组图命令：只传来源身份、稳定摘要与版本引用，不上传原片字节。
 use super::*;
-use lumicraft_service::archive::{PhotoSetLayout, SharedFlag, SourceBinding};
+use lumicraft_service::archive::{PhotoSetLayout, SharedFlag};
 use lumicraft_service::curation_flow::{MarkRequest, MarkRequestItem};
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BindingReq {
-    path: String,
-    sha256: String,
-}
-
-impl BindingReq {
-    fn to_binding(&self) -> SourceBinding {
-        SourceBinding::new(PathBuf::from(&self.path), self.sha256.clone())
-    }
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,11 +11,11 @@ pub struct MarkItemReq {
     #[serde(default)]
     pair_id: String,
     #[serde(default)]
-    binding: Option<BindingReq>,
+    photo_id: String,
     #[serde(default)]
-    raw: Option<BindingReq>,
+    raw_id: String,
     #[serde(default)]
-    jpeg: Option<BindingReq>,
+    jpeg_id: String,
     expected_revision: u64,
     flag: u8,
 }
@@ -72,36 +59,21 @@ pub fn prod_curation_apply_marks(
     for item in &req.items {
         let flag = decode_flag(item.flag)?;
         let parsed = match item.kind.as_str() {
-            "file" => {
-                let binding = item
-                    .binding
-                    .as_ref()
-                    .ok_or_else(|| "missing binding".to_string())?
-                    .to_binding();
-                MarkRequestItem::File {
-                    binding,
-                    expected_revision: item.expected_revision,
-                    flag,
-                }
-            }
+            "file" => MarkRequestItem::File {
+                photo_id: item.photo_id.clone(),
+                expected_revision: item.expected_revision,
+                flag,
+            },
             "pair" => MarkRequestItem::Pair {
                 pair_id: item.pair_id.clone(),
                 expected_revision: item.expected_revision,
                 flag,
             },
-            "confirmPair" => {
-                let raw = item
-                    .raw
-                    .as_ref()
-                    .ok_or_else(|| "missing raw".to_string())?
-                    .to_binding();
-                let jpeg = item
-                    .jpeg
-                    .as_ref()
-                    .ok_or_else(|| "missing jpeg".to_string())?
-                    .to_binding();
-                MarkRequestItem::ConfirmPair { raw, jpeg, flag }
-            }
+            "confirmPair" => MarkRequestItem::ConfirmPair {
+                raw_id: item.raw_id.clone(),
+                jpeg_id: item.jpeg_id.clone(),
+                flag,
+            },
             _ => return Err("unknown mark kind".into()),
         };
         items.push(parsed);
@@ -254,4 +226,23 @@ pub fn prod_photo_set_delete(
 #[tauri::command]
 pub fn prod_photo_set_new_member_id(state: State<'_, ProdState>) -> serde_json::Value {
     json!({ "memberId": state.service.new_photo_set_member_id() })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberEditReq {
+    set_id: String,
+    member_id: String,
+}
+
+/// 从组图成员准备精修：先核对绑定，不改当前会话。
+#[tauri::command]
+pub fn prod_photo_set_member_edit(
+    state: State<'_, ProdState>,
+    req: MemberEditReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .photo_set_member_edit(&req.set_id, &req.member_id)
+        .map_err(|e| state.fail(e))
 }

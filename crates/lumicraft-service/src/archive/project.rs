@@ -401,6 +401,25 @@ impl Archive {
             if occupant.is_some() {
                 return Err(ArchiveError::Rejected);
             }
+            // V3-06：目标路径也不得被命名组图成员或普通标记占用。
+            let set_member_occupant: Option<String> = tx
+                .query_row(
+                    "SELECT set_id FROM photo_set_member WHERE path_bytes = ?1 LIMIT 1",
+                    params![item.new_binding.canonical_path.as_os_str().as_bytes()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ArchiveError::Write("relocate_target_set_member"))?;
+            let mark_occupant: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM photo_mark WHERE path_bytes = ?1",
+                    params![item.new_binding.canonical_path.as_os_str().as_bytes()],
+                    |row| row.get(0),
+                )
+                .map_err(|_| ArchiveError::Write("relocate_target_mark"))?;
+            if set_member_occupant.is_some() || mark_occupant > 0 {
+                return Err(ArchiveError::Rejected);
+            }
 
             // 精确旧绑定 + 查得的 source_id 条件迁移两档案表。无档成员（没有
             // photo_source 行）只迁移下面的项目引用，不造默认编辑。
@@ -476,6 +495,58 @@ impl Archive {
                     touched_projects.push(id);
                 }
             }
+
+            // V3-06：命名组图成员与普通标记按精确旧绑定一起迁移；无组/无档也迁已存在的引用。
+            let old_path = item.old_binding.canonical_path.as_os_str().as_bytes();
+            let old_sha = &item.old_binding.sha256;
+            let new_path = item.new_binding.canonical_path.as_os_str().as_bytes();
+            let new_sha = &item.new_binding.sha256;
+            let mut set_stmt = tx
+                .prepare(
+                    "SELECT DISTINCT set_id FROM photo_set_member
+                      WHERE path_bytes = ?1 AND expected_sha256 = ?2",
+                )
+                .map_err(|_| ArchiveError::Write("relocate_set_members_prepare"))?;
+            let set_ids = set_stmt
+                .query_map(params![old_path, old_sha], |row| row.get::<_, String>(0))
+                .map_err(|_| ArchiveError::Write("relocate_set_members_query"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ArchiveError::Write("relocate_set_members_rows"))?;
+            drop(set_stmt);
+            for set_id in set_ids {
+                tx.execute(
+                    "UPDATE photo_set_member
+                        SET path_bytes = ?2, expected_sha256 = ?3
+                      WHERE set_id = ?1 AND path_bytes = ?4 AND expected_sha256 = ?5",
+                    params![set_id, new_path, new_sha, old_path, old_sha],
+                )
+                .map_err(|_| ArchiveError::Write("relocate_set_member"))?;
+                // 组图修订推进，使在途编辑失效；布局与版本引用保持不变。
+                tx.execute(
+                    "UPDATE photo_set SET revision = revision + 1, updated_at = ?2 WHERE set_id = ?1",
+                    params![set_id, super::now_seconds()],
+                )
+                .map_err(|_| ArchiveError::Write("relocate_set_generation"))?;
+            }
+            // 普通标记：内容摘要随重连更新，路径随新位置；flag/revision 原样保留。
+            tx.execute(
+                "UPDATE photo_mark
+                    SET path_bytes = ?1, source_sha256 = ?2
+                  WHERE path_bytes = ?3 AND source_sha256 = ?4",
+                params![new_path, new_sha, old_path, old_sha],
+            )
+            .map_err(|_| ArchiveError::Write("relocate_mark"))?;
+            // 配对两侧路径随重连更新（共享标记与关系保留）。
+            tx.execute(
+                "UPDATE pair_group SET raw_path = ?1 WHERE raw_path = ?2 AND raw_sha256 = ?3",
+                params![new_path, old_path, old_sha],
+            )
+            .map_err(|_| ArchiveError::Write("relocate_pair_raw"))?;
+            tx.execute(
+                "UPDATE pair_group SET jpeg_path = ?1 WHERE jpeg_path = ?2 AND jpeg_sha256 = ?3",
+                params![new_path, old_path, old_sha],
+            )
+            .map_err(|_| ArchiveError::Write("relocate_pair_jpeg"))?;
         }
         if !touched_projects.is_empty() {
             if let Some(root) = new_root {

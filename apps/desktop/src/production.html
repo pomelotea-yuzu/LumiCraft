@@ -188,9 +188,45 @@
           <button id="grid-filter" aria-pressed="false">只看星标</button>
           <button id="grid-density" aria-label="网格密度">9 张/屏</button>
           <button id="grid-compare" aria-pressed="false">双图比较</button>
+          <button id="multi-compare" aria-pressed="false" title="多选照片进入并排比较">多图比较</button>
           <button id="culling-open" aria-pressed="false" title="按当前组图给出可忽略的选片建议">辅助选片</button>
+          <button id="photo-set-open" title="命名组图：保存顺序与版本">组图…</button>
           <button id="grid-back">返回大图</button>
         </div>
+        <!-- V3-06/1.1：查找、组合筛选、排序与标记条 -->
+        <div id="curation-bar" hidden>
+          <input id="curation-search" type="search" placeholder="按文件名查找" aria-label="按文件名查找" />
+          <span class="curation-facets" role="group" aria-label="标记筛选">
+            <button class="curation-facet" data-facet="flags" data-value="1" aria-pressed="false">初选</button>
+            <button class="curation-facet" data-facet="flags" data-value="2" aria-pressed="false">精选</button>
+            <button class="curation-facet" data-facet="flags" data-value="3" aria-pressed="false">淘汰</button>
+          </span>
+          <span class="curation-facets" role="group" aria-label="编辑状态筛选">
+            <button class="curation-facet" data-facet="edited" data-value="edited" aria-pressed="false">已修</button>
+            <button class="curation-facet" data-facet="edited" data-value="unedited" aria-pressed="false">未修</button>
+          </span>
+          <button id="curation-sort" title="切换按名称/拍摄时间排序">排序：名称</button>
+          <button id="curation-reverse" aria-pressed="false" title="反向排序">⇅</button>
+          <span id="curation-conditions" aria-live="polite"></span>
+          <button id="curation-clear">清除筛选</button>
+        </div>
+        <!-- V3-06/1.3：批量标记与撤回 -->
+        <div id="mark-bar" hidden aria-live="polite">
+          <span id="mark-notice">勾选照片后批量标记</span>
+          <button class="mark-batch" data-flag="1">标初选</button>
+          <button class="mark-batch" data-flag="2">标精选</button>
+          <button class="mark-batch" data-flag="3">标淘汰</button>
+          <button id="mark-undo" disabled>撤回上次改标</button>
+        </div>
+        <!-- V3-06/2.1：多图比较面板 -->
+        <div id="multi-compare-bar" hidden aria-live="polite">
+          <span id="multi-compare-status">从勾选照片进入比较</span>
+          <button id="multi-compare-link" aria-pressed="false">联动</button>
+          <button id="multi-compare-fit">适窗</button>
+          <button id="multi-compare-original">100%</button>
+          <button id="multi-compare-close">退出比较</button>
+        </div>
+        <div id="multi-compare-slots" hidden role="list" aria-label="并排比较"></div>
         <div id="culling-bar" hidden aria-live="polite">
           <span id="culling-progress">准备检查…</span>
           <button id="culling-refresh" hidden>重查</button>
@@ -686,6 +722,46 @@
     </div>
   </div>
   <!-- C27 项目列表：本机项目只读列表，打开／定位／保存 -->
+  <div id="photo-set-dialog" hidden>
+    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-title">
+      <p class="dlg-title" id="photo-set-title">命名组图</p>
+      <div id="photo-set-list" role="list" aria-label="组图列表"></div>
+      <div class="dlg-row">
+        <label>名称 <input id="photo-set-name" maxlength="64" aria-label="组图名称" /></label>
+        <button id="photo-set-create">新建组图</button>
+      </div>
+      <p class="dlg-note" id="photo-set-note"></p>
+      <div class="dlg-actions">
+        <button id="photo-set-close">关闭</button>
+      </div>
+    </div>
+  </div>
+  <div id="photo-set-edit-dialog" hidden>
+    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-edit-title">
+      <p class="dlg-title" id="photo-set-edit-title">编排组图</p>
+      <div class="dlg-row">
+        <label>名称 <input id="photo-set-edit-name" maxlength="64" aria-label="组图名称" /></label>
+      </div>
+      <div id="photo-set-members" role="list" aria-label="组图成员"></div>
+      <div class="dlg-row">
+        <span>每页</span>
+        <button class="set-per-page" data-count="1">1</button>
+        <button class="set-per-page" data-count="4">4</button>
+        <button class="set-per-page" data-count="9">9</button>
+        <button class="set-per-page" data-count="16">16</button>
+        <button id="set-aspect">比例：原比例</button>
+      </div>
+      <div id="photo-set-page" aria-live="polite"></div>
+      <p class="dlg-note" id="photo-set-edit-note"></p>
+      <div class="dlg-actions">
+        <button id="photo-set-edit-prev">上一页</button>
+        <button id="photo-set-edit-next">下一页</button>
+        <button id="photo-set-save">保存</button>
+        <button id="photo-set-delete">删除组图</button>
+        <button id="photo-set-edit-close">返回</button>
+      </div>
+    </div>
+  </div>
   <div id="project-dialog" hidden>
     <div class="dlg-card">
       <p class="dlg-title">本机项目</p>

@@ -944,6 +944,57 @@ mod tests {
     }
 
     #[test]
+    fn relocate_migrates_set_members_marks_and_pairs_atomically() {
+        use super::super::Relocation;
+        let a = archive();
+        let old = bind("old.png", "sha-old");
+        let new = bind("new-dir/old.png", "sha-new");
+        // 两个组图引用同一已移动文件；普通标记 + 配对也引用它。
+        a.create_photo_set(
+            "set-1",
+            "A",
+            &PhotoSetLayout::default(),
+            &[member("m1", "old.png", "sha-old", "")],
+        )
+        .unwrap();
+        a.create_photo_set(
+            "set-2",
+            "B",
+            &PhotoSetLayout::default(),
+            &[member("m2", "old.png", "sha-old", "v-look")],
+        )
+        .unwrap();
+        a.apply_marks(
+            "scope",
+            &[MarkItem {
+                entity: MarkEntity::File {
+                    binding: old.clone(),
+                    expected_revision: 0,
+                },
+                flag: SharedFlag::Selected,
+            }],
+        )
+        .unwrap();
+        let relocation = Relocation {
+            old_binding: old.clone(),
+            source_id: None,
+            new_binding: new.clone(),
+        };
+        a.relocate_bindings("", None, &[relocation]).unwrap();
+        // 两个组图的成员绑定都迁到新位置，版本引用保留。
+        let s1 = a.load_photo_set("set-1").unwrap().unwrap();
+        let s2 = a.load_photo_set("set-2").unwrap().unwrap();
+        assert_eq!(s1.members[0].expected_sha256.as_deref(), Some("sha-new"));
+        assert_eq!(s2.members[0].expected_sha256.as_deref(), Some("sha-new"));
+        assert_eq!(s2.members[0].variant_id, "v-look");
+        assert_eq!(s1.revision, 2, "重连推进组图代次使在途失效");
+        // 普通标记摘要随迁，flag 保留。
+        let mark = a.load_mark(&new).unwrap().unwrap();
+        assert_eq!(mark.flag, SharedFlag::Selected);
+        assert!(a.load_mark(&old).unwrap().is_none());
+    }
+
+    #[test]
     fn expected_binding_of_unverified_member_is_none() {
         let m = member("m1", "x.png", "", "");
         // 直接构造读回值验证：空摘要不造绑定。
