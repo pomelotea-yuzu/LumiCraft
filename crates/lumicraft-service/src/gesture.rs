@@ -910,13 +910,18 @@ impl EditLedger {
         self.revision += 1;
         self.render_generation += 1;
         let step_id = self.next_step_id();
+        // V3-04/2.2：版本组随文档一起切换——带 RAW 段的文档派生 engine 0.15.0，
+        // 与 schema v14 配对；否则历史步骤记着旧 engine，重开读档会被拒。
+        // for_document 从当前版本组派生，只改 engine，保留输入配置等其它字段。
+        let versions = self.versions.for_document(&draft);
         self.confirmed = RevisionRecord {
             revision: self.revision,
             content_key: key,
             document: draft.clone(),
             step_id,
-            versions: self.versions.clone(),
+            versions: versions.clone(),
         };
+        self.versions = versions;
         CommitOutcome::Committed {
             revision: self.revision,
             document: draft,

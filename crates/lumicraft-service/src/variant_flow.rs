@@ -252,8 +252,21 @@ impl EditorService {
         let document = origin.unwrap_or_else(|| prepared.ledger.confirmed().clone());
         let extent = prepared.info.effective_size;
         let kind = prepared.info.source_kind;
+        // V3-04/2.6（R2）：把所选起点的文档/版本组在同一次创建事务里落盘，
+        // 避免"内存是 A、存档行是 B"导致另建后立即重开跳回 B。
+        let origin_json = document
+            .to_json()
+            .map_err(|_| ServiceError::Fault("variant.origin_document"))?;
+        let origin_versions = prepared.ledger.versions().clone().for_document(&document);
+        let origin_versions_json = serde_json::to_string(&origin_versions)
+            .map_err(|_| ServiceError::Fault("variant.origin_versions"))?;
+        let stored_origin = super::archive::StoredOrigin {
+            document: origin_json,
+            document_schema: i64::from(document.schema),
+            image_versions: origin_versions_json,
+        };
         let entry = archive
-            .create_variant(&binding, &name, kind, extent)
+            .create_variant(&binding, &name, kind, extent, Some(&stored_origin))
             .map_err(ServiceError::from)?;
         // 新版从修订 1 起，先建好起始历史，保证「另存后立即建保存点/回到某步」可用。
         archive

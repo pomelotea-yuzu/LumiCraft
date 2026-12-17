@@ -446,6 +446,18 @@ fn preview_step_is_readonly_and_variant_from_step_is_independent() {
     service.attach_archive(&ws).unwrap();
     service.open(&src).unwrap();
     assert_eq!(service.variant_info().unwrap().name, "暖色起点");
+    // V3-04/2.6（R2）：另建时内存是 A（曝光、无色温），立即重开必须仍是 A，
+    // 不能因为存档行复制了 B（含色温）而跳回 B。
+    assert_eq!(ev(&service), 0.4, "重开后新版本仍是另建起点的曝光");
+    assert_eq!(
+        service
+            .document()
+            .unwrap()
+            .global
+            .f32(&ParamKey::new(lumicraft_core::Domain::Color, "temperature")),
+        0.0,
+        "重开后新版本不得带上另建之后留在 B 的色温"
+    );
     let variants = service.variant_list().unwrap();
     assert_eq!(variants.len(), 2, "两版并存");
     // 切回原版（第一个非当前版本）。

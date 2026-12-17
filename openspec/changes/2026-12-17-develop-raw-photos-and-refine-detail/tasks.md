@@ -18,6 +18,8 @@
   - 验证：core lib 单测绿（含 10 项 raw_develop 单测 + 2.1 身份测试：等值写法同身份、关闭/越界拒绝、普通图拒绝、下游曲线不重跑显影）；`cargo check --workspace --all-targets` 绿。
   - 编辑闭环（后续提交 e21b60f）：`EditDocument::with_raw_develop` + `EditPatch::RawDevelop`（严格校验、走草稿/确认/撤销）+ 服务 `set_raw_develop`（逐片初值由解码器回读锁定、前端只提交覆盖、起点不漂移）；gesture 账本测试 + 真 RAW 端到端（打开无段→设覆盖→提交→快照携带段→develop_key 区分）。
 - [ ] 2.2 **按步骤保存和恢复显影。** 按[逐步还原规则](design.md#旧编辑和新步骤怎样共存)初始化账本和起始步，核对旧版首次修改前后、重开撤销重做及保存点。覆盖确实无历史、旧映射标记缺失和已有历史读错，确认不会重置或覆盖原记录。
+  - 已实施（未勾框，因旧档兼容场景本机无法复现、保存点/读取失败保护未逐项点验）：`EditLedger::commit_active` 的版本组改为随文档派生（`self.versions.for_document(&draft)`）——带 RAW 段的步骤写 engine 0.15.0 与 schema v14 配对，否则重开读档 `accepts_document_schema(14)` 会因 engine 仍是 0.5.0 被拒；`self.versions` 同步切换，撤销/重做经 `publish_restored` 恢复目标步自己的版本组（engine 回到 0.5.0）。单测覆盖切换与撤销恢复。
+  - 待补：旧 RAW 档（无逐片初值）首次确认新显影项时"以旧版基础处理为起点"的还原；旧映射标记缺失/已有历史读错的读取保护（R3）；保存点核对。
 - [ ] 2.3 **执行基础显影。** 让适窗和全尺寸共用一份有效参数，接通拍摄或估算白平衡、高光恢复、两种降噪和基础锐化。交替改变数值和尺度，比较复用滤镜与新建结果，验证曝光只生效一次、额外调整独立。
   - 已实施（未勾框，因复用滤镜一致性尚未逐项验证）：`RawSettings.develop` + `RawDevelopSpec::from_effective`；Apple `apply_develop_knobs` 按 `isXxxSupported` 接高光恢复/亮度降噪/彩色降噪/锐化，强度百分比 /100 映射；`RawAxes`/`RawDevelopCaps` 把逐片初值与能力从 probe→SourceRef→快照→plan→后端贯通（适窗快路径与 develop_with_lease 都接）。
   - 真机证据：`v304_develop_knobs_probe_and_change_pixels`（本机 `_DSC3505.NEF`，解码器 RAW 8）四项旋钮 supported，拉满后像素改变 58650213/82673664，旋钮真实生效；初值 lum_nr≈0、color_nr=0.5、sharp=1.0。`v304_reused_filter_matches_fresh_per_develop_spec`：复用同一滤镜交替施加四组 develop spec，与每次新建逐字节一致（适窗尺度），证明滤镜无残留隐藏状态、每次写全有效值成立。
@@ -31,6 +33,8 @@
   - 验证：7 项算子单测 + `v304_needs_full_frame_postprocess_only_for_vignette_defringe` 退避判定；真机 `_DSC3505.NEF`（`raw_e2e::v304_vignette_defringe_apply_on_full_frame`）：暗角中心 Δ=0、边角 Δ=0.044，去紫边仅改 1545/20668416 像素（0.0075%，大块紫色保留），并加防回归断言（改动 >0.1% 即失败）。
   - 记录：真机诊断曾发现"去紫边改 99.4% 像素"，定位为测试对照基准错误（develop=None 保留 Apple 默认旋钮），非算子缺陷；真实判据只命中极少数异常紫像素。
 - [ ] 2.6 **按所选起点另建版本。** 核对原片和资源，一次写入文档、版本组、起始历史与当前指针。当前为 B 时从 A 的保存点、编辑副本分别另建，立即重开并导出核对。验证错片和写入失败不改原指针，跨图复制不带走显影起点。
+  - 已实施（未勾框，因起始历史同事务、编辑副本独立验证、导出核对、错片/失败回退未逐项点验）：R2 核心 bug 修复——`archive::create_variant` 加 `StoredOrigin`（文档 JSON + schema + 版本组），`variant_save_as_inner` 把所选起点的文档/版本组在**同一创建事务**里写入，不再复制当前存档行；原片摘要仍取已核验的 binding.sha256。`v302_history` 测试先复现 bug（另建后重开跳回 B 的色温 0.3），修复后重开保持 A（色温 0.0、曝光 0.4）通过。
+  - 待补：起始历史初始化并入创建事务（当前仍 `init_history_if_missing` 在事务后）；从步骤另建时用该步自己的版本组（当前用 `for_document` 派生，无输入配置差异时等价）；编辑副本路径独立验证、导出核对、错片/失败回退、跨图复制不带起点。
 
 ## 3. 在工作区检查细节并出片
 

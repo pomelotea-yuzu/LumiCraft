@@ -167,6 +167,17 @@ pub struct SourceBinding {
     pub sha256: String,
 }
 
+/// V3-04/2.6（R2）：另建版本时指定的起点已确认文档与版本组（存档形态）。
+/// 三者来自同一步/同一副本，必须一起写进创建事务，避免内存与重开不一致。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOrigin {
+    /// `EditDocument::to_json()` 的结果。
+    pub document: String,
+    pub document_schema: i64,
+    /// `ImageVersions` 的 JSON。
+    pub image_versions: String,
+}
+
 impl SourceBinding {
     #[must_use]
     pub fn new(canonical_path: PathBuf, sha256_hex: impl Into<String>) -> Self {

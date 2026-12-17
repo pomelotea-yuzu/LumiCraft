@@ -1594,6 +1594,19 @@ fn v304_raw_develop_patch_commits_and_restores() {
     assert_eq!(seg.effective().luminance_denoise, 30, "其余继承初值");
     assert_ne!(l.confirmed().content_key(), base_key);
 
+    // V3-04/2.2：文档带 RAW 段（schema v14）时，步骤版本组一起切到 engine 0.15.0，
+    // 否则重开读档 accepts_document_schema(14) 会因 engine 不匹配被拒。
+    assert_eq!(
+        l.confirmed_record().versions.engine,
+        lumicraft_core::RAW_DEVELOP_ENGINE_VERSION,
+        "RAW 显影步的版本组必须随文档切换"
+    );
+    assert!(
+        l.confirmed_record()
+            .versions
+            .accepts_document_schema(l.confirmed().schema)
+    );
+
     // 同值再提交：归一后不产生新修订
     let token = l.begin_gesture().unwrap();
     l.apply(token, &[EditPatch::RawDevelop(Some(raw_seg(0)))])
@@ -1603,10 +1616,16 @@ fn v304_raw_develop_patch_commits_and_restores() {
         CommitOutcome::Unchanged { .. }
     ));
 
-    // 撤销：回到无段基线
+    // 撤销：回到无段基线，版本组也回到该步自己的（engine 0.5.0）
     let restored = l.undo().unwrap();
     assert!(restored.document.raw_develop.is_none());
     assert_eq!(restored.document.content_key(), base_key);
+    assert_eq!(restored.versions.engine, lumicraft_core::ENGINE_VERSION);
+    assert_eq!(
+        l.versions().engine,
+        lumicraft_core::ENGINE_VERSION,
+        "撤销后当前版本组也回到目标步"
+    );
 }
 
 #[test]

@@ -261,12 +261,16 @@ impl Archive {
     }
 
     /// 从当前确认修订另存命名方案，并把当前指针一并提交。失败不留新行。
+    /// V3-04/2.6（R2）：另建版本时可选地指定起点的已确认文档/版本组。
+    /// 不指定时沿用当前存档行（原「另存为」行为）；指定时在同一事务里写入这个起点，
+    /// 保证"另建后立即重开"拿到的就是所选起点，而不是当前版本的行。
     pub fn create_variant(
         &self,
         binding: &SourceBinding,
         name: &str,
         kind: SourceKind,
         extent: (u32, u32),
+        origin: Option<&super::StoredOrigin>,
     ) -> Result<VariantEntry, ArchiveError> {
         if self.is_sealed() {
             return Err(ArchiveError::Sealed);
@@ -310,6 +314,20 @@ impl Archive {
         }
         let variant_id = new_id("v");
         let token = new_id("r");
+        // V3-04/2.6（R2）：起点文档/版本组来自同一个已核验来源（历史步/编辑副本），
+        // 在同一事务里写入；未指定时保持原「另存为」行为沿用当前行。
+        let (doc_schema, versions_json, document_json) = match origin {
+            Some(o) => (
+                o.document_schema,
+                o.image_versions.as_str(),
+                o.document.as_str(),
+            ),
+            None => (
+                row.document_schema,
+                row.image_versions.as_str(),
+                row.document.as_str(),
+            ),
+        };
         tx.execute(
             "INSERT INTO photo_edit (
                  source_id, source_path, source_sha256, variant_id, variant_name,
@@ -322,9 +340,9 @@ impl Archive {
                 variant_id,
                 name,
                 token,
-                row.document_schema,
-                row.image_versions,
-                row.document,
+                doc_schema,
+                versions_json,
+                document_json,
                 now_seconds(),
             ],
         )
