@@ -497,6 +497,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
     let bind = binding("/tmp/grad.NEF", &"6".repeat(64));
     // 末位敏感的负值：0xBE99999A = -0.300000012，比 -0.3 更能暴露序列化丢位
     let doc = EditDocument {
+        frame_extras: None,
         schema: DOCUMENT_SCHEMA_VERSION,
         global: {
             let mut set = lumicraft_core::ParamSet::new();
@@ -1059,4 +1060,50 @@ fn v305_v11_to_v12_migration_creates_pair_tables_and_keeps_records() {
     // 二次打开幂等
     let a = Archive::open(&d).unwrap();
     assert_eq!(a.record_count().unwrap(), 1);
+}
+
+#[test]
+fn v3_07_frame_extras_with_raw_develop_survives_round_trip() {
+    use lumicraft_core::frame_extras::{BlankPolicy, FrameExtras};
+    let d = dir("v37-frame-extras");
+    let a = Archive::open(&d).unwrap();
+    let bind = binding("/tmp/v37.NEF", &"b1".repeat(32));
+    let mut doc = EditDocument::default();
+    doc.frame_extras = Some(FrameExtras {
+        flip_h: true,
+        perspective_p_milli: 120,
+        perspective_q_milli: -80,
+        aspect_milli: 1250,
+        zoom_milli: 1150,
+        offset_x_milli: 150,
+        offset_y_milli: -90,
+        blank: BlankPolicy::KeepBlank,
+        ..FrameExtras::default()
+    });
+    doc.crop = Some(CropRect {
+        x: 10,
+        y: 5,
+        width: 80,
+        height: 40,
+    });
+    doc.schema = doc.effective_schema();
+    // 存档标签由文档派生：带构图扩展段应写 v15 标签。
+    let stored_versions = versions().for_document(&doc);
+    assert_eq!(
+        stored_versions.engine,
+        lumicraft_core::FRAME_EXTRAS_ENGINE_VERSION
+    );
+    let key = doc.content_key();
+    a.save(&bind, 1, &doc, &stored_versions).unwrap();
+    let Lookup::Matched(loaded) = a.lookup(&bind, SourceKind::Raw, (1000, 1000)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(loaded.document.frame_extras, doc.frame_extras);
+    assert_eq!(loaded.document.crop, doc.crop);
+    assert_eq!(loaded.document.content_key(), key, "扩展段不得丢位");
+    assert_eq!(
+        loaded.document_schema,
+        lumicraft_core::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION
+    );
+    std::fs::remove_dir_all(&d).ok();
 }

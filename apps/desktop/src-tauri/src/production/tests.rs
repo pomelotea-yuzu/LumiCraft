@@ -337,6 +337,14 @@ fn compose_req(op: &str) -> ComposeReq {
         from: None,
         to: None,
         aspect: None,
+        frame_extras: None,
+        p_milli: None,
+        q_milli: None,
+        zoom_milli: None,
+        aspect_milli: None,
+        offset_x_milli: None,
+        offset_y_milli: None,
+        blank: None,
     }
 }
 
@@ -354,7 +362,7 @@ fn rotate_turns_the_frame_and_carries_the_crop_as_integers() {
     let source = lumicraft_core::Extent::new(400, 300);
     let mut req = compose_req("rotate");
     req.crop = Some(rect(10, 20, 100, 60));
-    let (framing, crop) = compose_next(source, req).unwrap();
+    let (framing, crop, _extras) = compose_next(source, req).unwrap();
     assert_eq!(framing.quarter_turns, 1);
     let crop = crop.expect("有裁框时旋转后仍是裁框");
     // 顺时针：x' = 旧 G 高 − y − h，y' = x，宽高互换
@@ -376,7 +384,7 @@ fn rotate_turns_the_frame_and_carries_the_crop_as_integers() {
             angle_tenths: framing_now.angle_tenths,
         };
         req.crop = crop_now.map(|c| rect(c.x, c.y, c.width, c.height));
-        let (next, next_crop) = compose_next(source, req).unwrap();
+        let (next, next_crop, _extras) = compose_next(source, req).unwrap();
         framing_now = next;
         crop_now = next_crop;
     }
@@ -393,7 +401,7 @@ fn angle_changes_reframe_the_crop_and_return_to_zero() {
     let mut req = compose_req("angle");
     req.tenths = Some(200);
     req.crop = Some(rect(10, 10, 380, 280));
-    let (framing, crop) = compose_next(source, req).unwrap();
+    let (framing, crop, _extras) = compose_next(source, req).unwrap();
     assert_eq!(framing.angle_tenths, 200);
     let crop = crop.expect("细转必须有内接裁框");
     // 新裁框必须落在新 G 的源四边形内
@@ -409,7 +417,7 @@ fn angle_changes_reframe_the_crop_and_return_to_zero() {
     };
     back.tenths = Some(0);
     back.crop = Some(rect(crop.x, crop.y, crop.width, crop.height));
-    let (framing, crop) = compose_next(source, back).unwrap();
+    let (framing, crop, _extras) = compose_next(source, back).unwrap();
     assert_eq!(framing, lumicraft_core::Framing::NEUTRAL);
     assert!(crop.is_some(), "回零不该把用户框丢掉");
 }
@@ -430,7 +438,7 @@ fn level_cancels_the_drawn_slope_and_ignores_direction() {
         x: 50.0 + dx,
         y: 50.0 + dy,
     });
-    let (framing, _) = compose_next(source, req).unwrap();
+    let (framing, _, _extras) = compose_next(source, req).unwrap();
     assert_eq!(framing.angle_tenths, 50);
 
     // 反向画同一条线结果相同
@@ -444,7 +452,7 @@ fn level_cancels_the_drawn_slope_and_ignores_direction() {
         y: 50.0 + dy,
     });
     reverse.to = Some(WirePoint { x: 50.0, y: 50.0 });
-    let (framing_rev, _) = compose_next(source, reverse).unwrap();
+    let (framing_rev, _, _extras) = compose_next(source, reverse).unwrap();
     assert_eq!(framing_rev.angle_tenths, 50);
 
     // 退化线段：明确拒绝而不是猜一个角度
@@ -463,7 +471,7 @@ fn aspect_refits_the_current_box_without_growing_it() {
     let mut req = compose_req("aspect");
     req.crop = Some(rect(0, 0, 400, 300));
     req.aspect = Some("16:9".to_string());
-    let (framing, crop) = compose_next(source, req).unwrap();
+    let (framing, crop, _extras) = compose_next(source, req).unwrap();
     assert_eq!(framing, lumicraft_core::Framing::NEUTRAL);
     let crop = crop.unwrap();
     assert_eq!(
@@ -477,7 +485,7 @@ fn aspect_refits_the_current_box_without_growing_it() {
     let mut again = compose_req("aspect");
     again.crop = Some(rect(crop.x, crop.y, crop.width, crop.height));
     again.aspect = Some("16:9".to_string());
-    let (_, same) = compose_next(source, again).unwrap();
+    let (_, same, _extras) = compose_next(source, again).unwrap();
     assert_eq!(
         same.map(|c| (c.x, c.y, c.width, c.height)),
         Some((crop.x, crop.y, 400, 225))
@@ -493,7 +501,7 @@ fn reset_returns_to_the_neutral_full_frame() {
         angle_tenths: -150,
     };
     req.crop = Some(rect(10, 10, 50, 40));
-    let (framing, crop) = compose_next(source, req).unwrap();
+    let (framing, crop, _extras) = compose_next(source, req).unwrap();
     assert_eq!(framing, lumicraft_core::Framing::NEUTRAL);
     assert_eq!(crop, None);
     // 未知操作明确报错，不静默返回原值

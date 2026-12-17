@@ -277,10 +277,12 @@ impl EditorService {
             )
         };
         let extent = Extent::new(source.0, source.1);
+        // V3-07：观测文档里的构图扩展段一并进入几何，三种观察配方共用同一映射源。
+        let extras = document.frame_extras.clone();
         let geometry = if document.crop.is_some() {
-            FrameGeometry::new(extent, document.framing, document.crop)
+            FrameGeometry::new_extras(extent, document.framing, document.crop, extras)
         } else {
-            FrameGeometry::grid_of(extent, document.framing)
+            FrameGeometry::grid_of_extras(extent, document.framing, extras)
         }
         .map_err(ServiceError::Document)?;
         Ok(CompositionWire::of(&geometry, generation, observation))

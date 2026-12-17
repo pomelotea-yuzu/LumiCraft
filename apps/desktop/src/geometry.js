@@ -44,6 +44,74 @@ function turnsOf(composition) {
   return ((composition.framing.quarterTurns % 4) + 4) % 4;
 }
 
+// V3-07 构图扩展段：与 Rust `frame_extras.rs` 同一套中心归一化变换。
+// 变换作用在固定的未裁网格 G 上：源→G 叠加正变换，G→源叠加逆变换。
+const UNIT = 1000;
+
+function extrasOf(composition) {
+  const e = composition.frameExtras;
+  if (!e) return null;
+  const neutral =
+    !e.flipH && !e.flipV && e.perspectivePMilli === 0 && e.perspectiveQMilli === 0 &&
+    e.aspectMilli === UNIT && e.zoomMilli === UNIT &&
+    e.offsetXMilli === 0 && e.offsetYMilli === 0;
+  return neutral ? null : e;
+}
+
+function toUnit(point, grid) {
+  return {
+    x: (point.x - grid.width / 2) / (grid.width / 2),
+    y: (point.y - grid.height / 2) / (grid.height / 2),
+  };
+}
+
+function fromUnit(u, grid) {
+  return {
+    x: grid.width / 2 + u.x * (grid.width / 2),
+    y: grid.height / 2 + u.y * (grid.height / 2),
+  };
+}
+
+/** G0 → G：翻转 → 透视 → 长宽 → 缩放 → 位移。缺段/中性返回原点（逐字节旧路径）。 */
+function extrasForward(composition, point) {
+  const e = extrasOf(composition);
+  if (!e) return point;
+  let { x: u, y: v } = toUnit(point, composition.grid);
+  if (e.flipH) u = -u;
+  if (e.flipV) v = -v;
+  const p = e.perspectivePMilli / UNIT;
+  const q = e.perspectiveQMilli / UNIT;
+  const den = 1 + p * u + q * v;
+  u /= den;
+  v /= den;
+  u *= e.aspectMilli / UNIT;
+  u *= e.zoomMilli / UNIT;
+  v *= e.zoomMilli / UNIT;
+  u += e.offsetXMilli / UNIT;
+  v += e.offsetYMilli / UNIT;
+  return fromUnit({ x: u, y: v }, composition.grid);
+}
+
+/** G → G0：逆位移 → 逆缩放 → 逆长宽 → 逆透视 → 逆翻转（翻转自逆）。 */
+function extrasInverse(composition, point) {
+  const e = extrasOf(composition);
+  if (!e) return point;
+  let { x: u, y: v } = toUnit(point, composition.grid);
+  u -= e.offsetXMilli / UNIT;
+  v -= e.offsetYMilli / UNIT;
+  u /= e.zoomMilli / UNIT;
+  v /= e.zoomMilli / UNIT;
+  u /= e.aspectMilli / UNIT;
+  const p = e.perspectivePMilli / UNIT;
+  const q = e.perspectiveQMilli / UNIT;
+  const den = 1 - p * u - q * v;
+  u /= den;
+  v /= den;
+  if (e.flipH) u = -u;
+  if (e.flipV) v = -v;
+  return fromUnit({ x: u, y: v }, composition.grid);
+}
+
 /** S → B：整数四分之一转（顺时针），只交换、不插值。 */
 export function sourceToBase(composition, point) {
   const sw = composition.source.width;
@@ -98,14 +166,16 @@ export function gridToBase(composition, point) {
   };
 }
 
-/** S → G（画覆盖层用）。 */
+/** S → G（画覆盖层用）：整数转＋细转到 G0，再叠加 V3-07 扩展变换。 */
 export function sourceToGrid(composition, point) {
-  return baseToGrid(composition, sourceToBase(composition, point));
+  const inBaseGrid = baseToGrid(composition, sourceToBase(composition, point));
+  return extrasForward(composition, inBaseGrid);
 }
 
-/** G → S（画布落点回源坐标用）。 */
+/** G → S（画布落点回源坐标用）：先逆扩展变换回 G0，再逆细转＋整数转。 */
 export function gridToSource(composition, point) {
-  return baseToSource(composition, gridToBase(composition, point));
+  const inBaseGrid = extrasInverse(composition, point);
+  return baseToSource(composition, gridToBase(composition, inBaseGrid));
 }
 
 /** G → O：减去裁框左上角。 */

@@ -875,6 +875,7 @@ fn br03_01_rotated_fit_matches_independent_weighting_then_original_sampling() {
         }
     }
     let composition = lumicraft_core::Composition {
+        frame_extras: None,
         framing: snapshot.framing,
         crop: snapshot.crop,
         local_regions: Vec::new(),

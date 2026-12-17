@@ -445,6 +445,49 @@
             </label>
           </div>
           <div class="tool-row">
+            <button id="flip-h" title="水平翻转">⇋ 水平翻转</button>
+            <button id="flip-v" title="垂直翻转">⇅ 垂直翻转</button>
+          </div>
+          <div class="tool-row">
+            <label>透视水平
+              <input id="persp-p" type="number" step="10" min="-350" max="350" value="0" />
+            </label>
+            <label>透视垂直
+              <input id="persp-q" type="number" step="10" min="-350" max="350" value="0" />
+            </label>
+          </div>
+          <div class="tool-row">
+            <label>长宽
+              <input id="geo-aspect" type="number" step="50" min="300" max="3000" value="1000" />
+              <span>‰</span>
+            </label>
+            <label>缩放
+              <input id="geo-zoom" type="number" step="50" min="250" max="4000" value="1000" />
+              <span>‰</span>
+            </label>
+          </div>
+          <div class="tool-row">
+            <label>位移 X
+              <input id="geo-offset-x" type="number" step="50" min="-1000" max="1000" value="0" />
+            </label>
+            <label>位移 Y
+              <input id="geo-offset-y" type="number" step="50" min="-1000" max="1000" value="0" />
+            </label>
+          </div>
+          <div class="tool-row">
+            <label>空白
+              <select id="blank-policy">
+                <option value="crop">裁切空白</option>
+                <option value="keep">保留空白</option>
+              </select>
+            </label>
+          </div>
+          <div class="tool-row">
+            <button id="check-final" title="适窗/100% 检查裁后画面">检查成片</button>
+            <span id="crop-size">成片 — × —</span>
+          </div>
+          <div class="tool-row">
+            <button id="crop-done" title="确认整次构图">完成</button>
             <button id="clear-crop">清除构图</button>
             <button id="crop-cancel">取消</button>
           </div>

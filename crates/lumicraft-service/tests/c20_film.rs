@@ -31,6 +31,7 @@ fn style_on(strength: u8) -> FilmStyle {
 
 fn snapshot(doc: &EditDocument) -> ImagingSnapshot {
     ImagingSnapshot {
+        frame_extras: None,
         source: SourceIdentity::new(source_hex()),
         source_kind: SourceKind::Ordinary,
         params: doc.global.clone(),

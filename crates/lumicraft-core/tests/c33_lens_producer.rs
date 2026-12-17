@@ -22,6 +22,7 @@ const BAND: u32 = 17; // 不整除 H：跨块边且末尾带更短。
 
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
+        frame_extras: None,
         source: SourceIdentity::new("c33-producer"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

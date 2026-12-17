@@ -13,6 +13,7 @@ use lumicraft_core::{
 
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
+        frame_extras: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params: Default::default(),

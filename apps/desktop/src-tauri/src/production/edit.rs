@@ -37,6 +37,9 @@ pub struct PatchReq {
     pub quarter_turns: Option<u8>,
     #[serde(default)]
     pub angle_tenths: Option<i16>,
+    /// V3-07 `kind = "frameExtras"`：构图扩展段整体替换；缺省且 clear=true 表示移除。
+    #[serde(default)]
+    pub frame_extras: Option<FrameExtrasWireReq>,
     /// `kind = "curve"`：通道名 `rgb`／`red`／`green`／`blue`（C06 T09）。
     #[serde(default)]
     pub channel: Option<String>,
@@ -255,6 +258,60 @@ fn local_region_wire(
     })
 }
 
+/// V3-07 构图扩展段的线上形态；整数千分刻度，缺字段取中性值。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameExtrasWireReq {
+    #[serde(default)]
+    pub version: Option<u32>,
+    #[serde(default)]
+    pub flip_h: bool,
+    #[serde(default)]
+    pub flip_v: bool,
+    #[serde(default)]
+    pub perspective_p_milli: i32,
+    #[serde(default)]
+    pub perspective_q_milli: i32,
+    #[serde(default = "default_thousand")]
+    pub aspect_milli: u32,
+    #[serde(default = "default_thousand")]
+    pub zoom_milli: u32,
+    #[serde(default)]
+    pub offset_x_milli: i32,
+    #[serde(default)]
+    pub offset_y_milli: i32,
+    #[serde(default)]
+    pub blank: Option<String>,
+}
+
+fn default_thousand() -> u32 {
+    1000
+}
+
+impl FrameExtrasWireReq {
+    pub(super) fn into_core(self) -> Result<lumicraft_core::FrameExtras, String> {
+        let blank = match self.blank.as_deref() {
+            None | Some("crop") => lumicraft_core::BlankPolicy::CropBlank,
+            Some("keep") => lumicraft_core::BlankPolicy::KeepBlank,
+            _ => return Err("frameExtras blank must be crop or keep".to_string()),
+        };
+        Ok(lumicraft_core::FrameExtras {
+            version: self
+                .version
+                .unwrap_or(lumicraft_core::FRAME_EXTRAS_SEGMENT_VERSION),
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
+            perspective_p_milli: self.perspective_p_milli,
+            perspective_q_milli: self.perspective_q_milli,
+            aspect_milli: self.aspect_milli,
+            zoom_milli: self.zoom_milli,
+            offset_x_milli: self.offset_x_milli,
+            offset_y_milli: self.offset_y_milli,
+            blank,
+        })
+    }
+}
+
 /// 一条点曲线的线上形态：控制点按 x 递增，刻度 0…4096。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -385,6 +442,16 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                 quarter_turns,
                 angle_tenths,
             })
+        }
+        "frameExtras" => {
+            // V3-07：clear 或空段 → 移除，回到旧构图路径；否则整段替换。
+            let extras = if clear {
+                None
+            } else {
+                let wire = req.frame_extras.ok_or("frameExtras patch needs a value")?;
+                Some(wire.into_core().map_err(|_| "frameExtras out of range")?)
+            };
+            EditPatch::FrameExtras(extras)
         }
         "localRegion" => {
             let id = req.id.ok_or("localRegion patch needs id")?;
@@ -896,6 +963,7 @@ mod v303_tests {
             width: None,
             height: None,
             clear: Some(clear),
+            frame_extras: None,
             quarter_turns: None,
             angle_tenths: None,
             channel: None,

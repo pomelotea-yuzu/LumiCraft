@@ -56,6 +56,42 @@ pub struct FramingWire {
     pub angle_tenths: i16,
 }
 
+/// V3-07 构图扩展段的参数镜像。前端用它与后端同一套映射画手柄、落点；
+/// 整数千分刻度，避免重开与帧对齐依赖浮点打印。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameExtrasWire {
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub perspective_p_milli: i32,
+    pub perspective_q_milli: i32,
+    pub aspect_milli: u32,
+    pub zoom_milli: u32,
+    pub offset_x_milli: i32,
+    pub offset_y_milli: i32,
+    /// "crop" | "keep"
+    pub blank: String,
+}
+
+impl From<&lumicraft_core::FrameExtras> for FrameExtrasWire {
+    fn from(extras: &lumicraft_core::FrameExtras) -> Self {
+        Self {
+            flip_h: extras.flip_h,
+            flip_v: extras.flip_v,
+            perspective_p_milli: extras.perspective_p_milli,
+            perspective_q_milli: extras.perspective_q_milli,
+            aspect_milli: extras.aspect_milli,
+            zoom_milli: extras.zoom_milli,
+            offset_x_milli: extras.offset_x_milli,
+            offset_y_milli: extras.offset_y_milli,
+            blank: match extras.blank {
+                lumicraft_core::BlankPolicy::CropBlank => "crop".to_string(),
+                lumicraft_core::BlankPolicy::KeepBlank => "keep".to_string(),
+            },
+        }
+    }
+}
+
 impl From<Framing> for FramingWire {
     fn from(framing: Framing) -> Self {
         Self {
@@ -84,7 +120,11 @@ pub struct CompositionWire {
     pub output: SizeWire,
     pub crop: Option<CropWire>,
     pub framing: FramingWire,
+    /// V3-07：构图扩展段参数；缺段时为 `None`，前端按旧路径映射。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_extras: Option<FrameExtrasWire>,
     /// 有效源四边形在 G 中的四角（顺时针），供覆盖层画源范围。
+    /// 带扩展段时是叠加变换后的四边形。
     pub quad: [[f64; 2]; 4],
     /// 细转余弦／正弦（屏幕坐标，y 向下）。
     pub cos: f64,
@@ -118,6 +158,7 @@ impl CompositionWire {
             output: SizeWire::of(geometry.output()),
             crop: geometry.crop().map(CropWire::from),
             framing: FramingWire::from(geometry.framing()),
+            frame_extras: geometry.extras().map(FrameExtrasWire::from),
             quad,
             cos: geometry.cos(),
             sin: geometry.sin(),

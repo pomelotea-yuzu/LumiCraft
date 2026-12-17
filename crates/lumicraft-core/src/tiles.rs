@@ -321,7 +321,9 @@ pub fn input_footprint_for(
     let padded = pad(aligned, halo, source);
     let kind = if halo > 0 || footprint != w {
         FootprintKind::FiniteNeighborhood
-    } else if !geometry.framing().is_neutral() {
+    } else if !geometry.framing().is_neutral() || geometry.extras().is_some() {
+        // V3-07：构图扩展段（翻转/透视/缩放/位移）同样需要反投足迹，
+        // 不能按逐像素 1:1 分类，否则块缓存会漏掉变换后的源读取范围。
         FootprintKind::Reprojection
     } else {
         FootprintKind::PerPixel
@@ -1287,6 +1289,7 @@ mod region_invalidation_tests {
         };
         let source = Extent::new(64, 64);
         let mut snap = ImagingSnapshot {
+            frame_extras: None,
             source: SourceIdentity::new("c".repeat(64)),
             source_kind: SourceKind::Ordinary,
             params: Default::default(),
@@ -1381,6 +1384,7 @@ mod binding_in_key_tests {
 
     fn snap() -> crate::ImagingSnapshot {
         crate::ImagingSnapshot {
+            frame_extras: None,
             source: crate::SourceIdentity::new("c".repeat(64)),
             source_kind: crate::param::SourceKind::Ordinary,
             params: Default::default(),

@@ -77,6 +77,9 @@ pub enum EditPatch {
     RepairRemove { id: RepairSpotId },
     /// 构图角：四分之一转与细转。裁框仍走 [`EditPatch::Crop`]，两者可同批。
     Framing(Framing),
+    /// V3-07：构图扩展段整体替换；`None` 表示移除（回到旧构图路径）。
+    /// 段内版本/字段/范围在补丁落地时校验，几何（分母/裁框）由整批 `EditDocument::validate` 复核。
+    FrameExtras(Option<lumicraft_core::FrameExtras>),
     /// 单条点曲线；`None` 重置该通道（单位线归一后与 `None` 同义）。
     Curve {
         channel: CurveChannel,
@@ -1318,6 +1321,21 @@ fn apply_patch(
             let framing = framing.normalized();
             framing.validate().map_err(LedgerError::Document)?;
             next.framing = framing;
+        }
+        EditPatch::FrameExtras(extras) => {
+            // 段字段先严格校验（版本/范围）；分母与裁框由整批 validate 复核。
+            // 中性段归一为缺段，避免制造无意义的修订。
+            let normalized = extras
+                .as_ref()
+                .filter(|extras| !extras.is_neutral())
+                .cloned();
+            if let Some(extras) = &normalized {
+                extras
+                    .validate()
+                    .map_err(|_| LedgerError::Document(DocumentError::FrameExtras))?;
+            }
+            next.frame_extras = normalized;
+            next.schema = next.effective_schema();
         }
         EditPatch::Curve { channel, curve } => {
             if let Some(curve) = curve {

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::document::{
     CropRect, DocumentError, FINE_ANGLE_LIMIT_TENTHS, Framing, MAX_QUARTER_TURNS,
 };
+use crate::frame_extras::{BlankPolicy, FrameExtras, clip_region_to_quad};
 use crate::grid::PixelRegion;
 
 /// 几何容差。源单边上限 32 768、双精度相对误差 ~1e-16，绝对误差在 1e-11 量级；
@@ -173,10 +174,13 @@ pub struct FrameGeometry {
     crop: Option<CropRect>,
     output: Extent,
     /// 有效源四边形在 G 中的四个角，顺时针：左上、右上、右下、左下。
+    /// 带扩展段时这是叠加变换后的四边形；缺段时就是直角转＋细转的结果。
     quad: [Point; 4],
     /// 细转余弦／正弦（屏幕坐标，y 向下；正角顺时针）。
     cos: f64,
     sin: f64,
+    /// V3-07 构图扩展段。`None` 表示旧构图路径，所有映射逐字节等价。
+    extras: Option<FrameExtras>,
 }
 
 impl FrameGeometry {
@@ -186,6 +190,19 @@ impl FrameGeometry {
     ///
     /// 构图角越界（四分之一转 0…3、细转 ±45.0°）。
     pub fn grid_of(source: Extent, framing: Framing) -> Result<Self, DocumentError> {
+        Self::grid_of_extras(source, framing, None)
+    }
+
+    /// 带 V3-07 扩展段的网格构造。扩展段全中性时等价于 [`Self::grid_of`]。
+    ///
+    /// # Errors
+    ///
+    /// 构图角越界，或扩展段非法（未知版本、越界、透视分母穿越零或面积退化）。
+    pub fn grid_of_extras(
+        source: Extent,
+        framing: Framing,
+        extras: Option<FrameExtras>,
+    ) -> Result<Self, DocumentError> {
         framing.validate()?;
         let base = if framing.quarter_turns.is_multiple_of(2) {
             source
@@ -203,7 +220,14 @@ impl FrameGeometry {
         } else {
             grid_bounds(base, cos, sin)
         };
-        let quad = quad_in_grid(base, grid, cos, sin);
+        let base_quad = quad_in_grid(base, grid, cos, sin);
+        let extras = extras.filter(|extras| !extras.is_neutral());
+        let quad = match &extras {
+            Some(extras) => extras
+                .effective_quad(&base_quad, grid)
+                .map_err(|_| DocumentError::FrameExtras)?,
+            None => base_quad,
+        };
         Ok(Self {
             source,
             framing,
@@ -214,6 +238,7 @@ impl FrameGeometry {
             quad,
             cos,
             sin,
+            extras,
         })
     }
 
@@ -229,7 +254,21 @@ impl FrameGeometry {
         framing: Framing,
         crop: Option<CropRect>,
     ) -> Result<Self, DocumentError> {
-        let mut geometry = Self::grid_of(source, framing)?;
+        Self::new_extras(source, framing, crop, None)
+    }
+
+    /// 带 V3-07 扩展段的完整构图。扩展段全中性时等价于 [`Self::new`]。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::new`]，外加扩展段非法。
+    pub fn new_extras(
+        source: Extent,
+        framing: Framing,
+        crop: Option<CropRect>,
+        extras: Option<FrameExtras>,
+    ) -> Result<Self, DocumentError> {
+        let mut geometry = Self::grid_of_extras(source, framing, extras)?;
         if framing.angle_tenths != 0 && crop.is_none() {
             return Err(DocumentError::CropRequiredForAngle);
         }
@@ -241,7 +280,7 @@ impl FrameGeometry {
         Ok(geometry)
     }
 
-    /// 构图身份：只由源尺寸、构图角与裁框决定（不含颜色、目标与代次）。
+    /// 构图身份：只由源尺寸、构图角、扩展段与裁框决定（不含颜色、目标与代次）。
     ///
     /// 前端拿它把"这一帧属于哪份几何"钉在协议上：帧、覆盖层映射和 100% 取片请求
     /// 必须携带同一个值，任何一项变了就必须重新取尺寸（设计 §D4）。
@@ -251,7 +290,7 @@ impl FrameGeometry {
             || "none".to_string(),
             |crop| format!("{},{},{},{}", crop.x, crop.y, crop.width, crop.height),
         );
-        crate::plan::digest(&[
+        let mut parts = vec![
             "source".to_string(),
             format!("{}x{}", self.source.width, self.source.height),
             "framing".to_string(),
@@ -264,7 +303,11 @@ impl FrameGeometry {
             format!("{}x{}", self.grid.width, self.grid.height),
             "crop".to_string(),
             crop,
-        ])
+        ];
+        if let Some(extras) = &self.extras {
+            parts.extend(extras.canonical());
+        }
+        crate::plan::digest(&parts)
     }
 
     #[must_use]
@@ -314,6 +357,28 @@ impl FrameGeometry {
     #[must_use]
     pub const fn sin(&self) -> f64 {
         self.sin
+    }
+
+    /// 是否可用纯整数四分之一转取样快路。带扩展段（翻转/透视/缩放/位移）时映射
+    /// 不再是整数格对齐，必须走双线性并逐点判源域，否则空白区会被错当成不透明。
+    #[must_use]
+    pub const fn quarter_only(&self) -> bool {
+        self.framing.angle_tenths == 0 && self.extras.is_none()
+    }
+
+    /// V3-07 构图扩展段；`None` 表示旧构图路径。
+    #[must_use]
+    pub const fn extras(&self) -> Option<&FrameExtras> {
+        self.extras.as_ref()
+    }
+
+    /// 空白策略：缺段时恒为裁切空白。
+    #[must_use]
+    pub const fn blank_policy(&self) -> BlankPolicy {
+        match &self.extras {
+            Some(extras) => extras.blank,
+            None => BlankPolicy::CropBlank,
+        }
     }
 
     // ---- 映射：S ↔ B ↔ G ↔ O ----
@@ -371,15 +436,27 @@ impl FrameGeometry {
     }
 
     /// S → G：正变换（画源坐标覆盖层用）。
+    ///
+    /// 先直角转＋细转到未裁网格 G0，再叠加 V3-07 扩展变换；缺段时退化为旧路径。
     #[must_use]
     pub fn source_to_grid(&self, point: Point) -> Point {
-        self.base_to_grid(self.source_to_base(point))
+        let in_base_grid = self.base_to_grid(self.source_to_base(point));
+        match &self.extras {
+            Some(extras) => extras.map_forward(in_base_grid, self.grid),
+            None => in_base_grid,
+        }
     }
 
     /// G → S：逆变换（画布落点回源坐标用）。
+    ///
+    /// 先逆 V3-07 扩展变换回未裁网格 G0，再逆细转＋直角转回源；缺段时退化为旧路径。
     #[must_use]
     pub fn grid_to_source(&self, point: Point) -> Point {
-        self.base_to_source(self.grid_to_base(point))
+        let in_base_grid = match &self.extras {
+            Some(extras) => extras.map_inverse(point, self.grid),
+            None => point,
+        };
+        self.base_to_source(self.grid_to_base(in_base_grid))
     }
 
     /// G 像素中心的源坐标：细转取样就按它反投。
@@ -468,30 +545,45 @@ impl FrameGeometry {
     /// 略大。质感 halo 不在这里加——它属于调度侧，按现有规则扩同一块足迹。
     ///
     /// 完全落在源四边形之外时返回 `None`。
+    ///
+    /// V3-07（审阅 R2）：带透视时先把读取块与有效四边形求交，只对交集顶点反投。
+    /// 否则目标块跨过有效边和逆映射极点时，直接反投四角会低估所需源范围，
+    /// 导致 100% 裁片或分带边缘丢像素；空交集直接返回 `None`（纯空白块）。
     #[must_use]
     pub fn source_footprint(&self, region: PixelRegion) -> Option<PixelRegion> {
         if region.width == 0 || region.height == 0 {
             return None;
         }
-        let x0 = f64::from(region.x);
-        let y0 = f64::from(region.y);
-        let x1 = x0 + f64::from(region.width);
-        let y1 = y0 + f64::from(region.height);
+        let vertices: Vec<Point> = if self.extras.is_some() {
+            clip_region_to_quad(region, &self.quad)
+        } else {
+            let x0 = f64::from(region.x);
+            let y0 = f64::from(region.y);
+            let x1 = x0 + f64::from(region.width);
+            let y1 = y0 + f64::from(region.height);
+            vec![
+                Point::new(x0, y0),
+                Point::new(x1, y0),
+                Point::new(x1, y1),
+                Point::new(x0, y1),
+            ]
+        };
+        if vertices.is_empty() {
+            return None;
+        }
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-        for corner in [
-            Point::new(x0, y0),
-            Point::new(x1, y0),
-            Point::new(x1, y1),
-            Point::new(x0, y1),
-        ] {
-            let source = self.grid_to_source(corner);
+        for vertex in vertices {
+            let source = self.grid_to_source(vertex);
             min_x = min_x.min(source.x);
             min_y = min_y.min(source.y);
             max_x = max_x.max(source.x);
             max_y = max_y.max(source.y);
+        }
+        if !min_x.is_finite() || !max_x.is_finite() {
+            return None;
         }
         let width = f64::from(self.source.width);
         let height = f64::from(self.source.height);
@@ -517,23 +609,41 @@ impl FrameGeometry {
 
     fn check_crop(&self, crop: CropRect) -> Result<(), DocumentError> {
         crop.validate_shape()?;
-        if self.framing.angle_tenths == 0 {
-            // 零细转时 G 就是 B：整条边界比较保持整数，不引入浮点容差。
-            crop.validate(self.grid.as_tuple())?;
+        // 裁框始终必须在固定的未裁网格 G 内。
+        crop.validate(self.grid.as_tuple())?;
+        // 没有细转、没有扩展段时走旧整数快路（逐字节等价）。
+        if self.framing.angle_tenths == 0 && self.extras.is_none() {
             return Ok(());
         }
         let x0 = f64::from(crop.x);
         let y0 = f64::from(crop.y);
         let x1 = x0 + f64::from(crop.width);
         let y1 = y0 + f64::from(crop.height);
-        for corner in [
+        let corners = [
             Point::new(x0, y0),
             Point::new(x1, y0),
             Point::new(x1, y1),
             Point::new(x0, y1),
-        ] {
-            if !self.contains(corner) {
-                return Err(DocumentError::CropOutsideSource);
+        ];
+        match self.blank_policy() {
+            // 裁切空白：四角都必须落在有效源四边形内（与旧细转规则一致）。
+            BlankPolicy::CropBlank => {
+                if !corners.iter().all(|corner| self.contains(*corner)) {
+                    return Err(DocumentError::CropOutsideSource);
+                }
+            }
+            // 保留空白：裁框越出有效画面也可，但必须包含至少一个有效源点，
+            // 否则就是全空白成片（无解）。
+            BlankPolicy::KeepBlank => {
+                let center = Point::new(f64::midpoint(x0, x1), f64::midpoint(y0, y1));
+                let meaningful = self.contains(center)
+                    || corners.iter().any(|corner| self.contains(*corner))
+                    || self.quad.iter().any(|corner| {
+                        corner.x >= x0 && corner.x <= x1 && corner.y >= y0 && corner.y <= y1
+                    });
+                if !meaningful {
+                    return Err(DocumentError::CropOutsideSource);
+                }
             }
         }
         Ok(())
@@ -898,6 +1008,7 @@ mod tests {
         rotate_composition,
     };
     use crate::document::{CropRect, DocumentError, Framing};
+    use crate::frame_extras::{BlankPolicy, FrameExtras};
     use crate::grid::PixelRegion;
 
     const SOURCE: Extent = Extent::new(100, 50);
@@ -1432,5 +1543,119 @@ mod tests {
         let (turned, none) = rotate_composition(SOURCE, framing(0, 0), None, true).unwrap();
         assert_eq!(turned.quarter_turns, 1);
         assert_eq!(none, None);
+    }
+
+    // ---- V3-07 构图扩展段 ----
+
+    /// 中性扩展段与无段路径逐步等价：网格、四边形、裁框与全部映射。
+    #[test]
+    fn v37_neutral_extras_matches_legacy_geometry() {
+        for turns in 0..4 {
+            for angle in [0, 150, -300] {
+                let framing = framing(turns, angle);
+                let legacy = FrameGeometry::grid_of(SOURCE, framing).unwrap();
+                let neutral =
+                    FrameGeometry::grid_of_extras(SOURCE, framing, Some(FrameExtras::default()))
+                        .unwrap();
+                assert!(neutral.extras().is_none(), "中性段归一为缺段");
+                assert_eq!(legacy.grid(), neutral.grid());
+                assert_eq!(legacy.quad(), neutral.quad());
+                assert_eq!(legacy.composition_id(), neutral.composition_id());
+                for point in [
+                    Point::new(0.0, 0.0),
+                    Point::new(50.0, 25.0),
+                    Point::new(99.5, 49.5),
+                ] {
+                    let a = legacy.grid_to_source(point);
+                    let b = neutral.grid_to_source(point);
+                    assert!((a.x - b.x).abs() < TOLERANCE && (a.y - b.y).abs() < TOLERANCE);
+                }
+            }
+        }
+    }
+
+    /// 扩展段下 G→S→G 往返成立，且与非零细转正交。
+    #[test]
+    fn v37_extras_round_trip_and_composition_id_changes() {
+        let framing = framing(0, 120);
+        let legacy = FrameGeometry::grid_of(SOURCE, framing).unwrap();
+        let extras = FrameExtras {
+            flip_h: true,
+            perspective_p_milli: 150,
+            aspect_milli: 1200,
+            zoom_milli: 1300,
+            ..FrameExtras::default()
+        };
+        let geometry =
+            FrameGeometry::grid_of_extras(SOURCE, framing, Some(extras.clone())).unwrap();
+        for point in [
+            Point::new(20.0, 10.0),
+            Point::new(60.0, 30.0),
+            Point::new(90.0, 44.0),
+        ] {
+            let source = geometry.grid_to_source(point);
+            let back = geometry.source_to_grid(source);
+            assert!(
+                (back.x - point.x).abs() < 1e-6 && (back.y - point.y).abs() < 1e-6,
+                "往返：{point:?} -> {source:?} -> {back:?}"
+            );
+        }
+        assert_ne!(geometry.composition_id(), legacy.composition_id());
+        assert_eq!(geometry.extras(), Some(&extras));
+    }
+
+    /// 保留空白允许裁框越出有效画面；裁切空白拒绝越界。
+    #[test]
+    fn v37_blank_policy_changes_crop_validation() {
+        let framing = framing(0, 0);
+        let extras = FrameExtras {
+            zoom_milli: 700,
+            blank: BlankPolicy::KeepBlank,
+            ..FrameExtras::default()
+        };
+        let geometry = FrameGeometry::grid_of_extras(SOURCE, framing, Some(extras)).unwrap();
+        // 缩小后有效四边形比 G 小，G 边缘的框落在空白里：保留空白可确认，裁切空白拒绝。
+        let edge = CropRect::full(SOURCE.width, SOURCE.height);
+        assert!(geometry.contains_crop(edge), "保留空白应允许边缘框");
+
+        let crop_extras = FrameExtras {
+            zoom_milli: 700,
+            blank: BlankPolicy::CropBlank,
+            ..FrameExtras::default()
+        };
+        let crop_geometry =
+            FrameGeometry::grid_of_extras(SOURCE, framing, Some(crop_extras)).unwrap();
+        assert!(
+            !crop_geometry.contains_crop(edge),
+            "裁切空白应拒绝越出有效画面的框"
+        );
+    }
+
+    /// 透视时足迹先与有效四边形求交；纯空白块无足迹。
+    #[test]
+    fn v37_footprint_is_empty_for_blank_block_under_perspective() {
+        let framing = framing(0, 0);
+        let extras = FrameExtras {
+            perspective_p_milli: 200,
+            zoom_milli: 700,
+            ..FrameExtras::default()
+        };
+        let geometry = FrameGeometry::grid_of_extras(SOURCE, framing, Some(extras)).unwrap();
+        // 远离有效四边形的块（缩小后有效区收缩在中心），足迹为空。
+        let blank = PixelRegion {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        assert!(geometry.source_footprint(blank).is_none());
+        // 中心块有足迹。
+        let center = PixelRegion {
+            x: 48,
+            y: 23,
+            width: 4,
+            height: 4,
+        };
+        assert!(geometry.source_footprint(center).is_some());
     }
 }

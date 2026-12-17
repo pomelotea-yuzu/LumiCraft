@@ -177,6 +177,7 @@ pub fn render_reference_thumbnail(
     )
     .map_err(|_| ServiceError::Fault("ui02.thumb.patch"))?;
     let snapshot = lumicraft_core::ImagingSnapshot {
+        frame_extras: None,
         source: SourceIdentity::new("ui02-reference"),
         source_kind: SourceKind::Ordinary,
         params: outcome.document.global,

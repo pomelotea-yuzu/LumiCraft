@@ -21,6 +21,7 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::frame_extras::FrameExtras;
 use crate::local::{LOCAL_ADJUSTMENT_KEYS, LocalRegion, validate_regions};
 use crate::lut::LocalLutRef;
 use crate::param::{C03_KEYS, C05_KEYS, ParamSet, ParamValue, SourceKind, spec_for_str};
@@ -227,6 +228,8 @@ pub enum DocumentError {
     RawDevelop(crate::raw_develop::RawDevelopError),
     /// V3-04：普通图带了 RAW 显影段。
     RawDevelopNotApplicable,
+    /// V3-07：构图扩展段不合法（未知版本、越界、透视奇异或面积退化）。
+    FrameExtras,
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -276,6 +279,7 @@ impl fmt::Display for DocumentError {
             Self::Lens(error) => write!(f, "{error}"),
             Self::RawDevelop(error) => write!(f, "{error}"),
             Self::RawDevelopNotApplicable => f.write_str("raw_develop.not_applicable"),
+            Self::FrameExtras => f.write_str("frame_extras.invalid"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -941,6 +945,11 @@ pub struct EditDocument {
     /// 带合法段时写 schema v14；段内容进入内容与成像身份。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_develop: Option<crate::raw_develop::RawDevelopSegment>,
+    /// V3-07：构图扩展段（翻转、透视、长宽、缩放、位移与空白策略）。
+    /// 中性段归一为缺段；缺段按旧 `framing`＋`crop` 行为。带合法段时写 schema v15。
+    /// 段内容进入内容与成像身份，不进显影键。与 RAW 显影段共存时各按自身版本解释。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_extras: Option<crate::frame_extras::FrameExtras>,
 }
 
 impl Default for EditDocument {
@@ -963,6 +972,7 @@ impl Default for EditDocument {
             lens_blur: None,
             input_profile: None,
             raw_develop: None,
+            frame_extras: None,
         }
     }
 }
@@ -1085,12 +1095,14 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，
-    /// 含主体／天空自动区 v10，含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，
-    /// 有 LUT 槽 v5，其余 v4。
+    /// 这份文档实际应写的 schema：含构图扩展段 v15，含镜头虚化段 v13，含胶片段 v12，
+    /// 含合成栈 v11，含主体／天空自动区 v10，含美妆槽 v9，含形变槽 v8，含精修槽 v7，
+    /// 含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.raw_develop.is_some() {
+        if self.frame_extras.is_some() {
+            crate::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION
+        } else if self.raw_develop.is_some() {
             crate::RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION
         } else if self.lens_blur.is_some() {
             crate::LENS_DOCUMENT_SCHEMA_VERSION
@@ -1230,9 +1242,19 @@ impl EditDocument {
         }
         validate_global_params(&self.global, source, &GLOBAL_PARAM_KEYS)?;
         self.framing.validate()?;
-        // 构图几何一次判完：非零细转缺框、裁框越出 G、或越出有效源四边形。
-        // 零细转时 G 就是四分之一转后的整数网格，边界比较保持整数。
-        crate::geometry::FrameGeometry::new(extent.into(), self.framing, self.crop)?;
+        // V3-07：构图扩展段先严格校验（版本/字段/范围），再进入几何判定。
+        if let Some(extras) = self.frame_extras.as_ref() {
+            extras.validate().map_err(|_| DocumentError::FrameExtras)?;
+        }
+        // 构图几何一次判完：非零细转缺框、裁框越出 G、或越出有效源四边形；
+        // 带扩展段时四边形是叠加变换后的有效画面，空白策略也在这里判（审阅 R1/S1）。
+        // 零细转且无扩展段时 G 就是四分之一转后的整数网格，边界比较保持整数。
+        crate::geometry::FrameGeometry::new_extras(
+            extent.into(),
+            self.framing,
+            self.crop,
+            self.frame_extras.clone(),
+        )?;
         validate_regions(&self.local_regions, extent, source)?;
         validate_spots(&self.repair_spots, extent)?;
         self.curves.validate()?;
@@ -1251,8 +1273,18 @@ impl EditDocument {
     #[must_use]
     pub fn normalized(mut self, extent: (u32, u32)) -> Self {
         self.framing = self.framing.normalized();
+        // V3-07：中性扩展段归一为缺段，schema 随之回落；非中性段保留并按自身版本解释。
+        if self
+            .frame_extras
+            .as_ref()
+            .is_some_and(FrameExtras::is_neutral)
+        {
+            self.frame_extras = None;
+            self.schema = self.effective_schema();
+        }
         if let Some(grid) = self.framing.grid_extent(extent)
             && self.crop.is_some_and(|c| c.covers_all(grid))
+            && self.frame_extras.is_none()
         {
             self.crop = None;
         }
@@ -1315,6 +1347,8 @@ impl EditDocument {
             // V3-04：RAW 段在首次有效编辑时创建（见 design §旧编辑和新步骤怎样共存）；
             // 段存在即表示已锁定起点，算已修改。
             && normalized.raw_develop.is_none()
+            // V3-07：非中性构图段是一次实际构图修改。
+            && normalized.frame_extras.is_none()
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -1382,6 +1416,10 @@ impl EditDocument {
         }
         if let Some(seg) = self.raw_develop.as_ref() {
             parts.extend(seg.canonical());
+        }
+        // V3-07：非中性构图段进入内容身份；中性段归一后为缺段，贡献空串。
+        if let Some(extras) = self.frame_extras.as_ref() {
+            parts.extend(extras.canonical());
         }
         parts
     }
@@ -1480,6 +1518,7 @@ impl LegacyDocument {
     #[must_use]
     pub fn into_current(self) -> EditDocument {
         EditDocument {
+            frame_extras: None,
             schema: DOCUMENT_SCHEMA_VERSION,
             global: self.global,
             crop: self.crop,
@@ -1568,6 +1607,7 @@ impl C06Document {
             lens_blur: None,
             input_profile: None,
             raw_develop: None,
+            frame_extras: None,
         }
     }
 }
@@ -1649,6 +1689,7 @@ impl PreviousDocument {
             lens_blur: None,
             input_profile: None,
             raw_develop: None,
+            frame_extras: None,
         }
     }
 }

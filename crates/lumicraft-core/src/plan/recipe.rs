@@ -374,6 +374,7 @@ impl ImageRecipe {
             external,
             framing: snapshot.framing,
             crop: snapshot.crop,
+            frame_extras: snapshot.frame_extras.clone(),
             local_regions: snapshot.local_regions.clone(),
             repair_spots: snapshot.repair_spots.clone(),
             analysis: analysis.cloned(),
@@ -480,6 +481,10 @@ impl ImageRecipe {
 
     pub(crate) const fn crop(&self) -> Option<CropRect> {
         self.crop
+    }
+
+    pub(crate) const fn frame_extras(&self) -> Option<&crate::frame_extras::FrameExtras> {
+        self.frame_extras.as_ref()
     }
 
     pub(crate) fn local_regions(&self) -> &[LocalRegion] {

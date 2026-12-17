@@ -309,6 +309,7 @@ mod tests {
 
     fn snapshot() -> ImagingSnapshot {
         ImagingSnapshot {
+            frame_extras: None,
             source: SourceIdentity::new("a".repeat(64)),
             source_kind: lumicraft_core::SourceKind::Ordinary,
             params: ParamSet::new(),

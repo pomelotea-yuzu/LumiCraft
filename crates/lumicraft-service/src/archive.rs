@@ -1519,6 +1519,7 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::COMPOSITION_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::FILM_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::LENS_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

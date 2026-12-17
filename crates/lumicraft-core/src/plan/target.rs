@@ -478,9 +478,18 @@ impl RenderPlan {
     /// 构图角越界，或裁框越出 G／有效源四边形。
     pub fn geometry(&self, source: Extent) -> Result<FrameGeometry, crate::DocumentError> {
         if self.recipe.crop.is_some() {
-            FrameGeometry::new(source, self.recipe.framing, self.recipe.crop)
+            FrameGeometry::new_extras(
+                source,
+                self.recipe.framing,
+                self.recipe.crop,
+                self.recipe.frame_extras().cloned(),
+            )
         } else {
-            FrameGeometry::grid_of(source, self.recipe.framing)
+            FrameGeometry::grid_of_extras(
+                source,
+                self.recipe.framing,
+                self.recipe.frame_extras().cloned(),
+            )
         }
     }
 

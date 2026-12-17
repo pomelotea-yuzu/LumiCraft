@@ -4178,18 +4178,22 @@ fn observed_document(candidate: &EditDocument, observation: Observation) -> Edit
     match observation {
         Observation::After => candidate.clone(),
         Observation::Before => EditDocument {
-            // 默认全局、无局部、无曲线与颜色混合，但构图与裁框保持不变
+            // V3-07：同构图对照保留扩展段（设计 §3「保留同构图的原图分割对照」）；
+            // 只清掉全局/局部/曲线/颜色混合，构图角、裁框与扩展段保持不变。
+            frame_extras: candidate.frame_extras.clone(),
             crop: candidate.crop,
             framing: candidate.framing,
             ..EditDocument::baseline()
         },
         Observation::CropTool => EditDocument {
+            // V3-07：裁剪工具视图要看叠加变换后的画面与框外内容，保留扩展段、只去裁框。
             crop: None,
             ..candidate.clone()
         },
         Observation::EdgeTool => EditDocument {
             // FIX08/R03：修边工具帧保留全局/局部/调色与裁剪几何，但不叠合成层变换；
             // 画面回到未变换的 O 网格，笔迹据此落在正确 S 坐标。只读投影，不写回账本。
+            // V3-07：构图扩展段属于照片几何本身，保留以便笔迹落点对准变换后的内容。
             composition: None,
             ..candidate.clone()
         },

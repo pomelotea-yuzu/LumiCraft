@@ -225,6 +225,7 @@ fn snapshot(params: &[(&str, f64)]) -> ImagingSnapshot {
         .expect("param admitted");
     }
     ImagingSnapshot {
+        frame_extras: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params: set,

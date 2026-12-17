@@ -110,6 +110,7 @@ impl ImageVersions {
                 | crate::FILM_ENGINE_VERSION
                 | crate::LENS_ENGINE_VERSION
                 | crate::RAW_DEVELOP_ENGINE_VERSION
+                | crate::FRAME_EXTRAS_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -165,6 +166,9 @@ impl ImageVersions {
             crate::RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::RAW_DEVELOP_ENGINE_VERSION
             }
+            crate::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::FRAME_EXTRAS_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -176,7 +180,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.raw_develop.is_some() {
+            if document.frame_extras.is_some() {
+                crate::FRAME_EXTRAS_ENGINE_VERSION.to_string()
+            } else if document.raw_develop.is_some() {
                 crate::RAW_DEVELOP_ENGINE_VERSION.to_string()
             } else if document.lens_blur.is_some() {
                 crate::LENS_ENGINE_VERSION.to_string()
@@ -261,6 +267,9 @@ pub struct ImagingSnapshot {
     /// V3-04：RAW 显影段（本版初值 + 手动覆盖）。只有 RAW 源可带。
     /// 逐片初值与有效显影项进成像身份与显影键；改变了显影像素，故两者都消费。
     pub raw_develop: Option<crate::raw_develop::RawDevelopSegment>,
+    /// V3-07：构图扩展段。进成像身份与构图身份，不进显影键（不改变显影像素）。
+    /// 中性段归一为缺段，缺段按旧 `framing`＋`crop` 行为。
+    pub frame_extras: Option<crate::frame_extras::FrameExtras>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -729,6 +738,7 @@ impl ImagingSnapshot {
                 | crate::FILM_ENGINE_VERSION
                 | crate::LENS_ENGINE_VERSION
                 | crate::RAW_DEVELOP_ENGINE_VERSION
+                | crate::FRAME_EXTRAS_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -802,6 +812,11 @@ impl ImagingSnapshot {
         if !self.framing.is_neutral() {
             parts.push("framing".to_string());
             parts.push(canonical_framing(self.framing));
+        }
+        // V3-07：构图扩展段进完整成像身份（改观感），但不进显影键；
+        // 中性段贡献空串，缺段与显式中性落到同一身份（审阅 R4）。
+        if let Some(extras) = self.frame_extras.as_ref() {
+            parts.extend(extras.canonical());
         }
         parts.push("curves".to_string());
         parts.push(canonical_curves(&self.curves));
@@ -1027,7 +1042,7 @@ impl ImagingSnapshot {
         if self.local_regions.iter().any(LocalRegion::is_effective) {
             steps.push(PlanStep::LocalAdjustments);
         }
-        if !self.framing.is_neutral() {
+        if !self.framing.is_neutral() || self.frame_extras.is_some() {
             steps.push(PlanStep::Framing);
         }
         if self.crop.is_some() {
@@ -1052,9 +1067,9 @@ impl ImagingSnapshot {
     /// 构图角越界，或裁框越出 G／有效源四边形。
     pub fn geometry(&self, source: Extent) -> Result<FrameGeometry, crate::DocumentError> {
         if self.crop.is_some() {
-            FrameGeometry::new(source, self.framing, self.crop)
+            FrameGeometry::new_extras(source, self.framing, self.crop, self.frame_extras.clone())
         } else {
-            FrameGeometry::grid_of(source, self.framing)
+            FrameGeometry::grid_of_extras(source, self.framing, self.frame_extras.clone())
         }
     }
 
@@ -1278,6 +1293,8 @@ pub struct ImageRecipe {
     external: Vec<(InputSlot, Arc<SampleTable>, u32)>,
     framing: Framing,
     crop: Option<CropRect>,
+    /// V3-07：构图扩展段，执行侧成片几何从这里取，不回头重读快照。
+    frame_extras: Option<crate::frame_extras::FrameExtras>,
     local_regions: Vec<LocalRegion>,
     repair_spots: Vec<crate::repair::RepairSpot>,
     /// BR03：仅在显式窄编译入口装配；正式入口恒为 `None`。

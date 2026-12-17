@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-07 · 裁剪与几何](2026-12-17-refine-crop-and-geometry/proposal.md) · 从单张修图进入裁剪、拉直、透视和画面变换，整次构图确认一步，按版本续修与出片。
+（当前无活动提案）
 
 ## 已归档
+
+- [V3-07 · 裁剪与几何](archive/2026-12-17-refine-crop-and-geometry/proposal.md) · 已交付。同一工具内拉直、翻转、双轴透视、长宽/缩放/位移与裁框，裁切或保留空白；整次构图一份草稿只在完成时确认一步，取消恢复进工具前取景；同一构图贯穿适窗/倍率/100%/导出与落点，改构图不改显影键。档库升到 v15。行为规范合入 [照片裁剪与几何](../specs/photo-framing/spec.md)；真机 11/11（10 通过 + 1 项如实受限）与限制见[交接](archive/2026-12-17-refine-crop-and-geometry/HANDOFF.md)。
 
 - [V3-06 · 筛选、比较与组图](archive/2026-12-17-filter-compare-and-curate-photo-sets/proposal.md) · 已交付。当前来源内查找/组合筛选/排序与网格大图、四态持久标记与整批撤回、纯浏览固定参考多图比较与独立/联动取景、命名组图跨来源编排与版本引用、从成员精修返回与原片重连。档库升到 v13。行为规范合入 [文件夹选片与双格式照片](../specs/folder-photo-workspace/spec.md) 与 [命名组图](../specs/photo-set-curation/spec.md)；真机 14/14 与限制见[任务](archive/2026-12-17-filter-compare-and-curate-photo-sets/tasks.md)。
 

@@ -36,6 +36,7 @@ fn versions() -> ImageVersions {
 /// 一个含人物区（供形变绑定上游核对）的快照。
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
+        frame_extras: None,
         source: SourceIdentity::new("c16-fixture-source-hex-00000000000000000000000000000000"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

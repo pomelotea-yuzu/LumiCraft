@@ -1,5 +1,5 @@
 // FIX04 D3 · 构图、视口与预览命令：wire 与求解辅助随组。
-use super::edit::WirePoint;
+use super::edit::{FrameExtrasWireReq, WirePoint};
 use super::*;
 
 #[derive(Debug, Deserialize)]
@@ -86,8 +86,25 @@ pub fn prod_compose(
         .ok_or_else(|| state.fail(ServiceError::NoSession))?
         .effective_size;
     let source = lumicraft_core::Extent::new(extent.0, extent.1);
-    let (framing, crop) =
+    let (framing, crop, extras) =
         compose_next(source, req).map_err(|code| state.fail(ServiceError::Fault(code)))?;
+    let extras_json = extras.map(|extras| {
+        json!({
+            "version": extras.version,
+            "flipH": extras.flip_h,
+            "flipV": extras.flip_v,
+            "perspectivePMilli": extras.perspective_p_milli,
+            "perspectiveQMilli": extras.perspective_q_milli,
+            "aspectMilli": extras.aspect_milli,
+            "zoomMilli": extras.zoom_milli,
+            "offsetXMilli": extras.offset_x_milli,
+            "offsetYMilli": extras.offset_y_milli,
+            "blank": match extras.blank {
+                lumicraft_core::BlankPolicy::CropBlank => "crop",
+                lumicraft_core::BlankPolicy::KeepBlank => "keep",
+            },
+        })
+    });
     Ok(json!({
         "framing": {
             "quarterTurns": framing.quarter_turns,
@@ -96,6 +113,7 @@ pub fn prod_compose(
         "crop": crop.map(|c| json!({
             "x": c.x, "y": c.y, "width": c.width, "height": c.height,
         })),
+        "frameExtras": extras_json,
     }))
 }
 
@@ -123,6 +141,25 @@ pub struct ComposeReq {
     /// `op = "aspect"`：`"16:9"` 之类的比例锁；空串／缺省是自由。
     #[serde(default)]
     pub aspect: Option<String>,
+    /// V3-07：当前候选的构图扩展段（工具草稿值）。
+    #[serde(default)]
+    pub frame_extras: Option<FrameExtrasWireReq>,
+    /// V3-07 数值型操作的目标值（透视 p/q、缩放、位移、长宽、细转等在 0.1° 之外）。
+    #[serde(default)]
+    pub p_milli: Option<i32>,
+    #[serde(default)]
+    pub q_milli: Option<i32>,
+    #[serde(default)]
+    pub zoom_milli: Option<u32>,
+    #[serde(default)]
+    pub aspect_milli: Option<u32>,
+    #[serde(default)]
+    pub offset_x_milli: Option<i32>,
+    #[serde(default)]
+    pub offset_y_milli: Option<i32>,
+    /// V3-07 `op = "blank"`：空白策略（"crop" | "keep"）。
+    #[serde(default)]
+    pub blank: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -149,11 +186,66 @@ fn parse_aspect(text: Option<&str>) -> Option<lumicraft_core::AspectRatio> {
     (width > 0 && height > 0).then(|| lumicraft_core::AspectRatio::new(width, height))
 }
 
-/// 纯几何：把一次构图操作解成新的（构图角，裁框）。
+/// 裁框在新几何下是否合法；不合法时按当前框形状收回有效四边形（保中心、只缩不放）。
+/// 保留空白策略下裁框允许越出有效画面，合法性只要求仍含有效内容。
+fn refit_crop_under(
+    source: lumicraft_core::Extent,
+    framing: lumicraft_core::Framing,
+    crop: Option<CropRect>,
+    extras: Option<&lumicraft_core::FrameExtras>,
+) -> Result<Option<CropRect>, &'static str> {
+    use lumicraft_core::FrameGeometry;
+    let Some(crop) = crop else {
+        // 零细转且中性段允许无框；否则补一个覆盖整幅 G 的框再校验。
+        if framing.angle_tenths == 0 && extras.is_none_or(|e| e.is_neutral()) {
+            return Ok(None);
+        }
+        let whole = FrameGeometry::grid_of_extras(source, framing, extras.cloned())
+            .map_err(|_| "compose.invalid_geometry")?;
+        return Ok(Some(CropRect::full(
+            whole.grid().width,
+            whole.grid().height,
+        )));
+    };
+    let geometry = FrameGeometry::new_extras(source, framing, Some(crop), extras.cloned());
+    if geometry.is_ok() {
+        return Ok(Some(crop));
+    }
+    // 逐步缩小裁框直到落回有效区（保中心）。
+    let (mut width, mut height) = (crop.width, crop.height);
+    for _ in 0..32 {
+        width = width.saturating_sub(1);
+        height = height.saturating_sub(1);
+        if width == 0 || height == 0 {
+            return Err("compose.no_solution");
+        }
+        let x = crop.x + (crop.width - width) / 2;
+        let y = crop.y + (crop.height - height) / 2;
+        let candidate = CropRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        if FrameGeometry::new_extras(source, framing, Some(candidate), extras.cloned()).is_ok() {
+            return Ok(Some(candidate));
+        }
+    }
+    Err("compose.no_solution")
+}
+
+/// 纯几何：把一次构图操作解成新的（构图角，裁框，扩展段）。
 pub(super) fn compose_next(
     source: lumicraft_core::Extent,
     req: ComposeReq,
-) -> Result<(lumicraft_core::Framing, Option<CropRect>), &'static str> {
+) -> Result<
+    (
+        lumicraft_core::Framing,
+        Option<CropRect>,
+        Option<lumicraft_core::FrameExtras>,
+    ),
+    &'static str,
+> {
     use lumicraft_core::{AspectRatio, FrameGeometry, Framing, Point, fit_crop, level_angle};
 
     let framing = Framing {
@@ -166,10 +258,23 @@ pub(super) fn compose_next(
         width: c.width,
         height: c.height,
     });
+    let extras = match req.frame_extras {
+        Some(wire) => {
+            let extras = wire.into_core().map_err(|_| "compose.invalid_extras")?;
+            (!extras.is_neutral()).then_some(extras)
+        }
+        None => None,
+    };
     let aspect: Option<AspectRatio> = parse_aspect(req.aspect.as_deref());
+    let done = |framing, crop, extras| Ok((framing, crop, extras));
     match req.op.as_str() {
-        "rotate" => lumicraft_core::rotate_composition(source, framing, crop, req.clockwise)
-            .map_err(|_| "compose.no_solution"),
+        "rotate" => {
+            let (next_framing, next_crop) =
+                lumicraft_core::rotate_composition(source, framing, crop, req.clockwise)
+                    .map_err(|_| "compose.no_solution")?;
+            let next_crop = refit_crop_under(source, next_framing, next_crop, extras.as_ref())?;
+            done(next_framing, next_crop, extras)
+        }
         "angle" | "level" => {
             let tenths = if req.op == "level" {
                 let (Some(from), Some(to)) = (req.from.as_ref(), req.to.as_ref()) else {
@@ -190,25 +295,71 @@ pub(super) fn compose_next(
             };
             next.validate().map_err(|_| "compose.invalid_tenths")?;
             if next == framing {
-                return Ok((framing, crop));
-            }
-            if next.angle_tenths == 0 && crop.is_none() {
-                // 纯四分之一转允许省略裁框：整幅就是合法成片
-                return Ok((next, None));
+                return done(framing, crop, extras);
             }
             let fitted = lumicraft_core::reframe_crop(source, framing, crop, next, aspect)
                 .ok_or("compose.no_solution")?;
-            Ok((next, Some(fitted)))
+            done(next, Some(fitted), extras)
         }
         "aspect" => {
-            let geometry =
-                FrameGeometry::grid_of(source, framing).map_err(|_| "compose.invalid_framing")?;
+            let geometry = FrameGeometry::grid_of_extras(source, framing, extras.clone())
+                .map_err(|_| "compose.invalid_framing")?;
             let grid = geometry.grid();
             let desired = crop.unwrap_or_else(|| CropRect::full(grid.width, grid.height));
             let fitted = fit_crop(&geometry, desired, aspect).ok_or("compose.no_solution")?;
-            Ok((framing, Some(fitted)))
+            done(framing, Some(fitted), extras)
         }
-        "reset" => Ok((Framing::NEUTRAL, None)),
+        // ---- V3-07 新增几何操作：改扩展段，裁框随有效区重收 ----
+        "flipH" | "flipV" => {
+            let mut next = extras.clone().unwrap_or_default();
+            if req.op == "flipH" {
+                next.flip_h = !next.flip_h;
+            } else {
+                next.flip_v = !next.flip_v;
+            }
+            let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            done(framing, next_crop, Some(next))
+        }
+        "perspective" => {
+            let mut next = extras.clone().unwrap_or_default();
+            next.perspective_p_milli = req.p_milli.ok_or("compose.invalid_perspective")?;
+            next.perspective_q_milli = req.q_milli.ok_or("compose.invalid_perspective")?;
+            next.validate().map_err(|_| "compose.invalid_perspective")?;
+            let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            done(framing, next_crop, Some(next))
+        }
+        "aspectScale" => {
+            let mut next = extras.clone().unwrap_or_default();
+            next.aspect_milli = req.aspect_milli.ok_or("compose.invalid_aspect")?;
+            next.validate().map_err(|_| "compose.invalid_aspect")?;
+            let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            done(framing, next_crop, Some(next))
+        }
+        "zoom" | "offset" => {
+            let mut next = extras.clone().unwrap_or_default();
+            if let Some(zoom) = req.zoom_milli {
+                next.zoom_milli = zoom;
+            }
+            if let Some(x) = req.offset_x_milli {
+                next.offset_x_milli = x;
+            }
+            if let Some(y) = req.offset_y_milli {
+                next.offset_y_milli = y;
+            }
+            next.validate().map_err(|_| "compose.invalid_transform")?;
+            let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            done(framing, next_crop, Some(next))
+        }
+        "blank" => {
+            let mut next = extras.clone().unwrap_or_default();
+            next.blank = match req.blank.as_deref() {
+                Some("keep") => lumicraft_core::BlankPolicy::KeepBlank,
+                _ => lumicraft_core::BlankPolicy::CropBlank,
+            };
+            let next_crop = refit_crop_under(source, framing, crop, Some(&next))?;
+            done(framing, next_crop, Some(next))
+        }
+        "reset" => done(Framing::NEUTRAL, None, None),
         _ => Err("compose.unknown_op"),
     }
 }

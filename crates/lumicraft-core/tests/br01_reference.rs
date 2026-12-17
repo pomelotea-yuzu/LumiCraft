@@ -68,6 +68,7 @@ fn fixture() -> ImagingSnapshot {
     );
 
     ImagingSnapshot {
+        frame_extras: None,
         source: SourceIdentity::new("b".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params,

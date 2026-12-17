@@ -881,6 +881,7 @@ pub fn snapshot_for(
     revision: u64,
 ) -> lumicraft_core::ImagingSnapshot {
     lumicraft_core::ImagingSnapshot {
+        frame_extras: None,
         repair_spots: Vec::new(),
         source: lumicraft_core::SourceIdentity::new(source.identity.as_hex()),
         source_kind: source.source_kind(),

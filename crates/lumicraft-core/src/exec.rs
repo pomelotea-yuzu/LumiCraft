@@ -292,6 +292,8 @@ pub struct Composition {
     pub framing: Framing,
     /// 成片裁框：**构图网格 G** 上的整数半开区间。
     pub crop: Option<CropRect>,
+    /// V3-07：构图扩展段；中性时为 `None`，执行与旧构图逐字节等价。
+    pub frame_extras: Option<crate::frame_extras::FrameExtras>,
     /// 局部选区；空表示无局部调整。
     pub local_regions: Vec<LocalRegion>,
     /// 修补点（C08）；空表示无修补。
@@ -328,6 +330,7 @@ impl Composition {
         Self {
             framing: config.framing(),
             crop: config.crop(),
+            frame_extras: config.frame_extras().cloned(),
             local_regions: config.local_regions().to_vec(),
             repair_spots: config.repair_spots().to_vec(),
             analysis: config.analysis().cloned(),
@@ -344,6 +347,7 @@ impl Composition {
     pub fn is_identity(&self) -> bool {
         self.framing.is_neutral()
             && self.crop.is_none()
+            && self.frame_extras.is_none()
             && self.analysis.is_none()
             && self.person.is_none()
             && self.auto_masks.is_empty()
@@ -354,9 +358,9 @@ impl Composition {
     fn geometry(&self, bounds: (u32, u32)) -> Result<FrameGeometry, ExecError> {
         let source = Extent::new(bounds.0, bounds.1);
         let geometry = if self.crop.is_some() {
-            FrameGeometry::new(source, self.framing, self.crop)
+            FrameGeometry::new_extras(source, self.framing, self.crop, self.frame_extras.clone())
         } else {
-            FrameGeometry::grid_of(source, self.framing)
+            FrameGeometry::grid_of_extras(source, self.framing, self.frame_extras.clone())
         };
         geometry.map_err(|_| ExecError::Geometry)
     }
@@ -1512,9 +1516,11 @@ fn execute_with_units(
         .warp
         .map(|binding| binding.object().compile().map_err(ExecError::Warp))
         .transpose()?;
-    // 有构图角或形变时走反投取样路径：S 上的算子先做完，再按 O/W 像素中心反查源点。
+    // 有构图角、构图扩展段或形变时走反投取样路径：S 上的算子先做完，再按 O/W 像素中心反查源点。
+    // V3-07：非中性 frame_extras（翻转/透视/缩放/位移）必须走这条路径，不能落进 1:1 快路，
+    // 否则变换被丢弃、空白区被当成原图内容。
     // 形变必须走双线性重采样，不能复用 1:1 零拷贝快路。
-    if !composition.framing.is_neutral() || warp.is_some() {
+    if !composition.framing.is_neutral() || composition.frame_extras.is_some() || warp.is_some() {
         return execute_rotated(
             input,
             composition,
@@ -1916,7 +1922,7 @@ fn sample_rotated(
     if let Some(footprint) = footprint {
         let processed = processed_region(input, footprint, local, stage, stages)?;
         // 纯 90° 转用整数重排：仅在无形变时一次 tap；形变要求双线性插值。
-        let quarter_only = geometry.framing().angle_tenths == 0;
+        let quarter_only = geometry.quarter_only();
         for row in 0..region.height as usize {
             for col in 0..region.width as usize {
                 let oy = region.y + u32::try_from(row).map_err(|_| ExecError::Overflow)?;
@@ -2074,7 +2080,7 @@ fn fit_rotated(
     let origin_x = origin.x as u32;
     let origin_y = origin.y as u32;
     let source = (input.width(), input.height());
-    let quarter_only = geometry.framing().angle_tenths == 0;
+    let quarter_only = geometry.quarter_only();
     let band = cap_fit_band((ow, oh), output.height, units)?;
     let mut start = 0u32;
     while start < oh {

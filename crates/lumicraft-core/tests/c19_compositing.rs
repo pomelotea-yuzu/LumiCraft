@@ -178,6 +178,7 @@ fn stack_order_changes_pixels() {
 fn identity_includes_stack_excludes_locator() {
     fn snap(stack: CompositionStack) -> ImagingSnapshot {
         let mut s = ImagingSnapshot {
+            frame_extras: None,
             source: SourceIdentity::new("aa"),
             source_kind: SourceKind::Ordinary,
             params: Default::default(),

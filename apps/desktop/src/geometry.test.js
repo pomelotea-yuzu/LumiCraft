@@ -271,3 +271,34 @@ test("裁框手势接缝：合法中间草稿→退化末态→松手不确认�
   assert.ok(cropDragCandidate(resize, { x: 260, y: 180 }));
   assert.equal(cropDragCandidate(resize, { x: 50, y: 180 }), null);
 });
+
+// ---- V3-07 构图扩展段：前端映射与后端同一套公式 ----
+
+test("v37 extras neutral keeps legacy mapping", () => {
+  const extras = {
+    flipH: false, flipV: false, perspectivePMilli: 0, perspectiveQMilli: 0,
+    aspectMilli: 1000, zoomMilli: 1000, offsetXMilli: 0, offsetYMilli: 0, blank: "crop",
+  };
+  const withExtras = { ...quarter, frameExtras: extras };
+  for (const point of [{ x: 1, y: 1 }, { x: 0.5, y: 2.5 }]) {
+    const a = sourceToGrid(quarter, point);
+    const b = sourceToGrid(withExtras, point);
+    near(a.x, b.x);
+    near(a.y, b.y);
+  }
+});
+
+test("v37 extras source→grid→source round trips", () => {
+  const composed = {
+    ...fine,
+    frameExtras: {
+      flipH: true, flipV: false, perspectivePMilli: 120, perspectiveQMilli: -80,
+      aspectMilli: 1300, zoomMilli: 1200, offsetXMilli: 150, offsetYMilli: -90, blank: "keep",
+    },
+  };
+  for (const point of [{ x: 1.5, y: 1.5 }, { x: 3, y: 4 }, { x: 5.5, y: 2.5 }]) {
+    const back = gridToSource(composed, sourceToGrid(composed, point));
+    near(back.x, point.x, 1e-6);
+    near(back.y, point.y, 1e-6);
+  }
+});

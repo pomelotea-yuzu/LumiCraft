@@ -461,6 +461,7 @@ fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
         height: 4,
     };
     let composition = Composition {
+        frame_extras: None,
         framing: Framing::NEUTRAL,
         crop: Some(crop),
         local_regions: Vec::new(),
@@ -518,6 +519,7 @@ fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
 fn crop_outside_the_working_image_is_refused() {
     let src = asymmetric(8, 6);
     let composition = Composition {
+        frame_extras: None,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 6,
@@ -552,6 +554,7 @@ fn local_gain_follows_source_coordinates_and_leaves_alpha_alone() {
     }
     let g = grad(2.0, 0.0, 6.0, 0.0, 1.5);
     let composition = Composition {
+        frame_extras: None,
         framing: Framing::NEUTRAL,
         crop: None,
         local_regions: vec![region(g)],
@@ -585,6 +588,7 @@ fn migrated_single_gradient_matches_the_independent_legacy_reference() {
     let src = asymmetric(40, 24);
     let old = grad(3.5, 2.0, 30.0, 18.0, -1.25);
     let composition = Composition {
+        frame_extras: None,
         framing: Framing::NEUTRAL,
         crop: None,
         local_regions: vec![crate::migrate_gradient(Some(old)).remove(0)],
@@ -621,6 +625,7 @@ fn crop_does_not_move_the_gradient_field() {
     let src = asymmetric(12, 3);
     let g = grad(0.0, 0.0, 12.0, 0.0, 1.0);
     let small = Composition {
+        frame_extras: None,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 4,
@@ -639,6 +644,7 @@ fn crop_does_not_move_the_gradient_field() {
         lens: None,
     };
     let big = Composition {
+        frame_extras: None,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 2,
@@ -673,6 +679,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
     // 60×40 裁到 30×20，再适窗 10×10：只缩不放，且缩放的是裁后网格
     let src = asymmetric(60, 40);
     let composition = Composition {
+        frame_extras: None,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 10,
@@ -708,6 +715,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
     let small_frame = execute_composed(
         &src,
         &Composition {
+            frame_extras: None,
             framing: Framing::NEUTRAL,
             crop: Some(CropRect {
                 x: 10,
@@ -752,6 +760,7 @@ fn uniform_field_with_gain_stays_exact_after_scaling() {
     let out = execute_composed(
         &src,
         &Composition {
+            frame_extras: None,
             framing: Framing::NEUTRAL,
             crop: None,
             local_regions: vec![region(g)],
@@ -811,6 +820,7 @@ fn identity_composition_is_bitwise_identical_to_c03_path() {
 fn budget_is_checked_against_the_cropped_extent() {
     let src = asymmetric(40, 40);
     let composition = Composition {
+        frame_extras: None,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 0,
@@ -857,6 +867,7 @@ fn wb_snapshot(ev: f32, temperature: f32, tint: f32) -> crate::ImagingSnapshot {
             .unwrap();
     }
     crate::ImagingSnapshot {
+        frame_extras: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params,
@@ -998,6 +1009,7 @@ fn fit_matches_independent_linear_area_reference_with_alpha_and_gradient() {
     let out = execute_composed(
         &src,
         &Composition {
+            frame_extras: None,
             framing: Framing::NEUTRAL,
             crop: None,
             local_regions: vec![region(gradient)],
@@ -1113,6 +1125,7 @@ fn detail_snapshot(pairs: &[(&str, f32)]) -> crate::ImagingSnapshot {
             .unwrap();
     }
     crate::ImagingSnapshot {
+        frame_extras: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params,
@@ -2328,6 +2341,7 @@ fn v303_scaled_target_translates_cropped_region_to_source() {
         height: 4,
     };
     let composition = Composition {
+        frame_extras: None,
         framing: Framing::NEUTRAL,
         crop: Some(crop),
         local_regions: Vec::new(),
@@ -2375,4 +2389,104 @@ fn v303_scaled_target_translates_cropped_region_to_source() {
         expected.as_slice(),
         "带裁剪的 Scaled 取样必须与先裁后缩放逐字节一致"
     );
+}
+
+// ---- V3-07：透视/缩放/空白的分带取样一致性 ----
+
+#[test]
+fn v37_framing_extras_bands_match_full_and_blank_is_transparent() {
+    use crate::frame_extras::{BlankPolicy, FrameExtras};
+
+    let (w, h) = (120u32, 80u32);
+    // 四角方向可辨：每个像素编码唯一位置，任何反投错位都会暴露。
+    let mut src = WorkingImage::zeros(w, h).unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            src.set_pixel(
+                x,
+                y,
+                [
+                    x as f32 / w as f32,
+                    y as f32 / h as f32,
+                    ((x + y) % 17) as f32 / 17.0,
+                    1.0,
+                ],
+            );
+        }
+    }
+
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.framing = Framing::NEUTRAL;
+    // 缩小到 0.6，使有效四边形收缩、G 四角成为空白；保留空白纳入成片。
+    snapshot.frame_extras = Some(FrameExtras {
+        zoom_milli: 600,
+        perspective_p_milli: 150,
+        blank: BlankPolicy::KeepBlank,
+        ..FrameExtras::default()
+    });
+    snapshot.crop = Some(CropRect {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    });
+
+    let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    let full = execute_plan(&plan, &src, ALL).unwrap();
+    assert_eq!((full.width(), full.height()), (w, h));
+
+    // 分带与整幅逐字节一致（审阅 R2：透视域外空白跨极点时足迹仍保守）。
+    for (first, rows) in [(0u32, 13u32), (13, 27), (40, 40)] {
+        let band = execute_full_band(&plan, &src, first, rows).unwrap();
+        assert_eq!((band.width(), band.height()), (w, rows));
+        for yy in 0..rows {
+            for x in 0..w {
+                assert_eq!(
+                    band.pixel(x, yy).unwrap(),
+                    full.pixel(x, first + yy).unwrap(),
+                    "带 {first}+{rows} 在 ({x},{yy}) 不一致"
+                );
+            }
+        }
+    }
+
+    // 成片四角落在有效画面外：alpha 必须为 0（PNG 透明 / JPEG 白底的来源）。
+    let corner = full.pixel(0, 0).unwrap();
+    assert!(corner[3] < 1e-6, "空白角落应透明，实际 {corner:?}");
+    // 中心仍在有效画面内：不透明。
+    let center = full.pixel(w / 2, h / 2).unwrap();
+    assert!(center[3] > 0.99, "有效区中心应不透明，实际 {center:?}");
+}
+
+#[test]
+fn v37_horizontal_flip_mirrors_content() {
+    use crate::frame_extras::{BlankPolicy, FrameExtras};
+
+    let (w, h) = (40u32, 20u32);
+    // 左半红、右半蓝：水平翻转应左右对调。
+    let mut src = WorkingImage::zeros(w, h).unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            if x < w / 2 {
+                src.set_pixel(x, y, [1.0, 0.0, 0.0, 1.0]);
+            } else {
+                src.set_pixel(x, y, [0.0, 0.0, 1.0, 1.0]);
+            }
+        }
+    }
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.framing = Framing::NEUTRAL;
+    snapshot.crop = Some(CropRect::full(w, h));
+    snapshot.frame_extras = Some(FrameExtras {
+        flip_h: true,
+        blank: BlankPolicy::KeepBlank,
+        ..FrameExtras::default()
+    });
+    let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    let out = execute_plan(&plan, &src, ALL).unwrap();
+    // 翻转后左侧应是蓝、右侧应是红。
+    let left = out.pixel(4, 10).unwrap();
+    let right = out.pixel(w - 5, 10).unwrap();
+    assert!(left[2] > 0.9 && left[0] < 0.1, "左侧应翻成蓝: {left:?}");
+    assert!(right[0] > 0.9 && right[2] < 0.1, "右侧应翻成红: {right:?}");
 }

@@ -18,6 +18,7 @@ pub mod exec;
 pub mod exposure;
 pub mod external;
 pub mod film;
+pub mod frame_extras;
 pub mod geometry;
 pub mod grid;
 pub mod lens_blur;
@@ -98,6 +99,12 @@ pub use film::{
     FILM_TEXTURE_KEY, FilmBinding, FilmComponent, FilmError, FilmOps, FilmPatchParts, FilmStyle,
     apply_film, apply_film_at, film_scratch_bytes, glow_radius, glow_sigma, grain_seed, grain_step,
     splitmix64,
+};
+pub use frame_extras::{
+    ASPECT_MAX_MILLI, ASPECT_MIN_MILLI, BlankPolicy, FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION,
+    FRAME_EXTRAS_ENGINE_VERSION, FRAME_EXTRAS_SEGMENT_VERSION, FrameExtras, FrameExtrasError,
+    OFFSET_LIMIT_MILLI, PERSPECTIVE_LIMIT_MILLI, PERSPECTIVE_SUM_LIMIT_MILLI, ZOOM_MAX_MILLI,
+    ZOOM_MIN_MILLI,
 };
 pub use geometry::{
     AspectRatio, Extent, FrameGeometry, Point, fit_crop, level_angle, reframe_crop,

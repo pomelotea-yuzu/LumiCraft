@@ -45,6 +45,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
         SourceKind::Ordinary => None,
     };
     ImagingSnapshot {
+        frame_extras: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: kind,
         params: params(pairs, kind),
@@ -1263,4 +1264,92 @@ fn v304_can_raw_fit_fast_only_for_pure_develop() {
             "{label} 出现时缩放快路径必须退避，否则适窗漏效果"
         );
     }
+}
+
+// ---- V3-07 构图扩展段的身份与兼容性（审阅 R4） ----
+
+#[test]
+fn v3_07_frame_extras_change_imaging_id_but_not_develop_key() {
+    use crate::frame_extras::FrameExtras;
+    let base = snapshot(SourceKind::Ordinary, &[]);
+    let key = base.develop_key();
+    let id = base.imaging_id();
+
+    let mut with_extras = base.clone();
+    with_extras.frame_extras = Some(FrameExtras {
+        perspective_p_milli: 120,
+        zoom_milli: 1300,
+        ..FrameExtras::default()
+    });
+    assert_eq!(with_extras.develop_key(), key, "构图几何不得重跑显影");
+    assert_ne!(
+        with_extras.imaging_id(),
+        id,
+        "构图几何改变观感必须改成像身份"
+    );
+
+    // 中性段与缺段同一身份。
+    let mut neutral = base.clone();
+    neutral.frame_extras = Some(FrameExtras::default());
+    assert_eq!(neutral.imaging_id(), id, "中性段不得制造假修订");
+
+    // 同值不同写法同一身份。
+    let mut equal = base.clone();
+    equal.frame_extras = Some(FrameExtras {
+        perspective_p_milli: 120,
+        zoom_milli: 1300,
+        ..FrameExtras::default()
+    });
+    assert_eq!(equal.imaging_id(), with_extras.imaging_id());
+}
+
+#[test]
+fn v3_07_frame_extras_version_labels_and_schema() {
+    use crate::frame_extras::{
+        FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION, FRAME_EXTRAS_ENGINE_VERSION, FrameExtras,
+    };
+    let mut doc = crate::EditDocument::default();
+    assert_ne!(doc.effective_schema(), FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION);
+    doc.frame_extras = Some(FrameExtras {
+        flip_h: true,
+        ..FrameExtras::default()
+    });
+    assert_eq!(doc.effective_schema(), FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION);
+
+    let base_versions = versions();
+    let stored = base_versions.for_document(&doc);
+    assert_eq!(stored.engine, FRAME_EXTRAS_ENGINE_VERSION);
+    assert!(
+        stored.accepts_document_schema(FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION),
+        "新标签应被接受"
+    );
+    // 存档标签归一到基础语义：从本构建基础引擎换到新标签，显影键不变。
+    let snap = snapshot(SourceKind::Ordinary, &[]);
+    let base = ImagingSnapshot {
+        versions: ImageVersions {
+            engine: crate::ENGINE_VERSION.to_string(),
+            ..snap.versions.clone()
+        },
+        ..snap.clone()
+    };
+    let tagged = ImagingSnapshot {
+        versions: ImageVersions {
+            engine: FRAME_EXTRAS_ENGINE_VERSION.to_string(),
+            ..snap.versions.clone()
+        },
+        ..snap.clone()
+    };
+    assert_eq!(tagged.develop_key(), base.develop_key());
+}
+
+#[test]
+fn v3_07_neutral_frame_extras_normalizes_away() {
+    use crate::frame_extras::FrameExtras;
+    let doc = crate::EditDocument {
+        frame_extras: Some(FrameExtras::default()),
+        ..Default::default()
+    };
+    let normalized = doc.clone().normalized((100, 50));
+    assert!(normalized.frame_extras.is_none());
+    assert_eq!(normalized.schema, crate::DOCUMENT_SCHEMA_VERSION);
 }

@@ -783,6 +783,7 @@ mod c31_tiled_tests {
 
     fn snapshot() -> ImagingSnapshot {
         ImagingSnapshot {
+            frame_extras: None,
             source: lumicraft_core::SourceIdentity::new("c".repeat(64)),
             source_kind: lumicraft_core::SourceKind::Ordinary,
             params: Default::default(),
@@ -1641,6 +1642,7 @@ fn v304_position_bound_edits_detected() {
 
     // 修补点
     let doc = EditDocument {
+        frame_extras: None,
         repair_spots: vec![lumicraft_core::RepairSpot::new(
             1,
             GradientEnd { x: 5.0, y: 5.0 },
@@ -1651,6 +1653,7 @@ fn v304_position_bound_edits_detected() {
 
     // 局部选区
     let doc = EditDocument {
+        frame_extras: None,
         local_regions: vec![LocalRegion::linear(
             1,
             GradientEnd { x: 0.0, y: 0.0 },
@@ -1663,6 +1666,7 @@ fn v304_position_bound_edits_detected() {
 
     // 裁框
     let doc = EditDocument {
+        frame_extras: None,
         crop: Some(lumicraft_core::CropRect {
             x: 0,
             y: 0,

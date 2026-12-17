@@ -244,6 +244,14 @@ import {
   visibleGrid,
   visibleToSource,
 } from "./geometry.js";
+// V3-07 构图草稿：进工具取基线，所有操作更新同一份候选，完成一次提交、取消恢复基线。
+import {
+  applyComposeResult,
+  commitPatches as cropCommitPatches,
+  composeRequest as cropComposeRequest,
+  createCropDraft,
+  draftChanged as cropDraftChanged,
+} from "./crop_controller.js";
 
 const canvas = document.getElementById("view-canvas");
 // 启动期错误直写状态区：Release 无 devtools，真 GUI 冒烟时 AX 能读到失败原因
@@ -1224,6 +1232,9 @@ const state = {
   cropAspect: "",
   levelling: false,
   levelLine: null,
+  // V3-07 构图草稿：进工具取基线；所有几何操作改候选；完成一次提交、取消恢复。
+  cropDraft: null,
+  checkingFinal: false,
   save: "detached",
   saveRetry: null,
   // UI04：共享滚动容器在进入专用栏前的位置；只记调整子模式，不记忆各专用栏。
@@ -1277,6 +1288,12 @@ const leaveController = createLeaveController({
   defaultResume: () => pickAndOpen,
   status,
   fail,
+});
+
+// V3-07（审阅 R1）：原生关窗/退出会由 Rust 拦下并 emit `prod-leave`，不经 JS 按钮守门。
+// 这里在草稿仍活跃时先把整次构图作为一步确认，避免原生关窗丢掉未完成的取景。
+listen("prod-leave", () => {
+  if (state.cropDraft) void completeCropDraft().catch(() => {});
 });
 
 // C22 D4/T09：有在办出片时的退出确认；等待/停止/留下共用后端代次仲裁。
@@ -1875,8 +1892,12 @@ async function setTool(tool) {
   const previous = state.tool;
   const active = document.activeElement;
   if (styleController.isOpen) await styleController.closeStyleBrowser();
+  // V3-07：离开裁剪工具时，未完成的构图草稿按"放弃"处理（R1：切工具须先有草稿决策；
+  // 这里先落定再让 invalidateContext 冻结上下文，避免旧守门把活跃手势直接清掉）。
+  if (previous === "crop" && state.cropDraft) await abandonCropDraft();
   await invalidateContext();
   state.tool = tool;
+  if (tool === "crop" && !state.cropDraft) enterCropDraft();
   exitLevelMode();
   state.lastFrameSeq = 0;
   stageWrap.dataset.tool = tool;
@@ -1915,8 +1936,10 @@ async function setTool(tool) {
     占着画面时，用户点「适窗」的期待是回到成片视图，不能因为状态相同而静默无动作。
     取景变化同样是新的编辑上下文（C07 D4）。 */
 async function setView(view) {
-  if (state.tool === "crop") return; // 裁剪工具下视图切换已禁用
-  await invalidateContext();
+  // V3-07：裁剪工具下仅「检查成片」才允许切适窗/100%；改框时视图切换禁用。
+  if (state.tool === "crop" && !state.checkingFinal) return;
+  // 检查成片只是观察方式，不推进编辑上下文、不打断构图草稿手势。
+  if (!(state.tool === "crop" && state.checkingFinal)) await invalidateContext();
   state.view = view;
   // V3-03/2.1：切到固定档时同步 zoom 读数；从 custom 回 fit/100% 保留 pan 作为查看中心。
   if (view === "full100") state.zoom = 1;
@@ -2131,12 +2154,34 @@ function selectFindResult(index) {
 
 /** 构图工具条：角度值始终从候选文档回读（不另存一份）；可用性由锁与工具态共同决定。 */
 function syncCropBar(doc) {
+  // V3-07：草稿期间控件回显草稿候选；否则回显确认文档。
+  const draft = state.cropDraft?.candidate;
   const target = doc ?? current();
-  const tenths = framingOf(target).angleTenths;
+  const tenths = draft ? draft.framing.angleTenths : framingOf(target).angleTenths;
   if (document.activeElement !== angleEl) angleEl.value = (tenths / 10).toFixed(1);
+  const extras = draft?.frameExtras ?? normalizeDocExtras(target);
+  const active = document.activeElement;
+  const put = (id, value) => {
+    const el = document.getElementById(id);
+    if (el && active !== el) el.value = String(value);
+  };
+  if (extras) {
+    put("persp-p", extras.perspectivePMilli ?? 0);
+    put("persp-q", extras.perspectiveQMilli ?? 0);
+    put("geo-aspect", extras.aspectMilli ?? 1000);
+    put("geo-zoom", extras.zoomMilli ?? 1000);
+    put("geo-offset-x", extras.offsetXMilli ?? 0);
+    put("geo-offset-y", extras.offsetYMilli ?? 0);
+    put("blank-policy", extras.blank ?? "crop");
+  }
   const locked = state.compare || state.serviceFrozen;
-  for (const id of ["rotate-left", "rotate-right", "level", "crop-reset", "crop-cancel", "clear-crop"]) {
-    document.getElementById(id).disabled = locked;
+  for (const id of [
+    "rotate-left", "rotate-right", "level", "crop-reset", "crop-cancel", "clear-crop",
+    "flip-h", "flip-v", "persp-p", "persp-q", "geo-aspect", "geo-zoom",
+    "geo-offset-x", "geo-offset-y", "blank-policy", "check-final", "crop-done",
+  ]) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = locked;
   }
   angleEl.disabled = locked;
   aspectEl.disabled = locked;
@@ -2144,30 +2189,106 @@ function syncCropBar(doc) {
   document.body.dataset.levelling = state.levelling ? "1" : "0";
 }
 
+function normalizeDocExtras(doc) {
+  const e = doc?.frame_extras ?? doc?.frameExtras;
+  if (!e) return null;
+  return {
+    perspectivePMilli: e.perspective_p_milli ?? e.perspectivePMilli ?? 0,
+    perspectiveQMilli: e.perspective_q_milli ?? e.perspectiveQMilli ?? 0,
+    aspectMilli: e.aspect_milli ?? e.aspectMilli ?? 1000,
+    zoomMilli: e.zoom_milli ?? e.zoomMilli ?? 1000,
+    offsetXMilli: e.offset_x_milli ?? e.offsetXMilli ?? 0,
+    offsetYMilli: e.offset_y_milli ?? e.offsetYMilli ?? 0,
+    blank: e.blank === "keep" || e.blank === "keep_blank" ? "keep" : "crop",
+  };
+}
+
 /**
- * 构图工具的一次操作：由 Rust 的几何层解出新的构图角与裁框，再作为**同一批**补丁提交。
- * 前端不自己算旋转后的裁框：角度与为它收回的裁框必须同批落地。
+ * V3-07 构图工具的一次操作。
+ *
+ * 整个工具会话是一份草稿：进工具取基线（见 enterCropDraft），每次操作由 Rust 几何层
+ * 解出新构图，更新草稿候选并把补丁送进**同一个常开手势**（不提交）。只有点「完成」
+ * 才一次确认成一步历史；点「取消」取消整份手势回到进工具前的取景。这样连续试几种
+ * 构图不会写入中间修订，撤销/重做一次即可切换整组结果。
  */
 async function composeAndApply(op) {
   if (state.compare || state.serviceFrozen) throw new Error("当前不可编辑");
-  const doc = current();
-  const out = await invoke("prod_compose", {
-    req: {
-      op: op.kind,
-      framing: framingOf(doc),
-      crop: doc.crop ? { ...doc.crop } : null,
-      clockwise: Boolean(op.clockwise),
-      tenths: op.tenths ?? null,
-      from: op.from ?? null,
-      to: op.to ?? null,
-      aspect: state.cropAspect || null,
-    },
+  if (!state.cropDraft) enterCropDraft();
+  const req = cropComposeRequest(state.cropDraft, op.kind, {
+    clockwise: Boolean(op.clockwise),
+    tenths: op.tenths ?? null,
+    from: op.from ?? null,
+    to: op.to ?? null,
+    aspect: state.cropAspect || null,
+    p_milli: op.p_milli ?? null,
+    q_milli: op.q_milli ?? null,
+    zoom_milli: op.zoom_milli ?? null,
+    aspect_milli: op.aspect_milli ?? null,
+    offset_x_milli: op.offset_x_milli ?? null,
+    offset_y_milli: op.offset_y_milli ?? null,
+    blank: op.blank ?? null,
   });
+  const out = await invoke("prod_compose", { req });
   clearError();
-  await applyPatches(composePatches(out), { commit: true });
-  // 构图变化推进编辑上下文：旧几何上的把手与在途手势全部作废
-  await invalidateContext();
+  // 草稿旧编辑上下文与在途手势保持稳定：几何变化仍落在同一手势里。
+  state.cropDraft = applyComposeResult(state.cropDraft, out);
+  // 构图角与为它收回的裁框同批落地；扩展段一并进同一批。草稿模式不提交。
+  const patches = composePatches(out);
+  if (out.frameExtras) {
+    const extras = out.frameExtras;
+    patches.push({
+      kind: "frameExtras",
+      frameExtras: {
+        flipH: extras.flipH, flipV: extras.flipV,
+        perspectivePMilli: extras.perspectivePMilli, perspectiveQMilli: extras.perspectiveQMilli,
+        aspectMilli: extras.aspectMilli, zoomMilli: extras.zoomMilli,
+        offsetXMilli: extras.offsetXMilli, offsetYMilli: extras.offsetYMilli,
+        blank: extras.blank,
+      },
+    });
+  } else {
+    patches.push({ kind: "frameExtras", clear: true });
+  }
+  await applyPatches(patches);
+  syncCropBar(current());
+  updateCropSize();
   await requestPreview();
+}
+
+/** 进裁剪工具时建立构图草稿；离开时（完成/取消/切工具）清掉。 */
+function enterCropDraft() {
+  state.cropDraft = createCropDraft(current());
+  state.checkingFinal = false;
+}
+
+/** 完成整次构图：一次确认（手势只提交一次），随后退出草稿态。 */
+async function completeCropDraft() {
+  if (!state.cropDraft) return;
+  const changed = cropDraftChanged(state.cropDraft);
+  state.cropDraft = null;
+  state.checkingFinal = false;
+  if (!changed) {
+    // 没有实际变化：取消多余的空手势，回到确认文档。
+    await cancelGesture().catch(() => {});
+    return;
+  }
+  await finishGesture();
+}
+
+/** 取消整份构图草稿：恢复基线取景。 */
+async function abandonCropDraft() {
+  if (!state.cropDraft) return;
+  state.cropDraft = null;
+  state.checkingFinal = false;
+  await cancelGesture().catch(() => {});
+  await requestPreviewFinal();
+}
+
+function updateCropSize() {
+  const el = document.getElementById("crop-size");
+  if (!el || !state.geometryReport?.after) return;
+  const size = outputSize(state.geometryReport.after);
+  el.textContent = `成片 ${size.width} × ${size.height}`;
 }
 
 /** `"16:9"` → 16/9；空串／非法 → null（自由框）。 */
@@ -2238,6 +2359,10 @@ function regionPatch(region) {
 /** 选区变化＝新编辑上下文：作废在途手势与迟到回执，再让服务推进上下文。 */
 async function invalidateContext() {
   if (!state.sourceId) return;
+  // V3-07（审阅 R1）：上下文即将失效（切照片/版本、撤销、导出、历史、对照、关窗前置等）
+  // 会清掉活跃手势。构图草稿若未完成，先把整次构图作为一步确认，避免丢掉用户改动。
+  // 工具切换与「检查成片」视图切换已在各自入口先处理，不走到这里。
+  if (state.cropDraft) await completeCropDraft();
   state.paintedEdit = null;
   state.warpStroke = null;
   state.liquifyHover = null;
@@ -2887,7 +3012,9 @@ function photoLayerTransformed() {
 
 function targetPlan(vp, report) {
   // 三种观察配方各自的几何由服务算好：构图工具看 G，其余看成片 O。
-  const composition = state.tool === "crop" && !state.compare
+  // V3-07「检查成片」在草稿的裁后画面上用适窗/100%，返回继续改框。
+  const inCropView = state.tool === "crop" && !state.compare && !state.checkingFinal;
+  const composition = inCropView
     ? report.cropView
     : state.compare
       ? report.before
@@ -2908,7 +3035,7 @@ function targetPlan(vp, report) {
       origin: { x: region.x, y: region.y },
     };
   }
-  if (state.tool === "crop") {
+  if (state.tool === "crop" && !state.checkingFinal) {
     // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G
     return { mode: "cropview", observe: "after", composition, grid: visibleGrid(composition, "cropview"), origin: { x: 0, y: 0 } };
   }
@@ -3917,6 +4044,13 @@ canvas.addEventListener("pointermove", async (event) => {
     drag.lastRect = rect;
     if (rect) {
       drag.sent = true;
+      // V3-07：草稿模式下同步候选裁框，后续几何操作以它为基线；补丁仍落同一手势。
+      if (state.cropDraft) {
+        state.cropDraft = {
+          ...state.cropDraft,
+          candidate: { ...state.cropDraft.candidate, crop: { ...rect } },
+        };
+      }
       void applyPatches([{ kind: "crop", ...rect }]).catch(onError);
     }
   } else if (drag.mode === "repairMove") {
@@ -3940,6 +4074,13 @@ async function endPointerDrag() {
   } else if (drag?.mode && !drag.sent) {
     // 拖成退化形状（太短的线／零半径椭圆）或一笔没画成：整笔作废，不留草稿
     await cancelGesture();
+    return;
+  }
+  // V3-07：裁剪工具里的拖框属于同一份构图草稿，松手只冲刷候选、不提交；
+  // 真正确认由「完成」统一触发（整次构图一步历史）。
+  if (state.cropDraft && state.tool === "crop") {
+    await Promise.resolve(state.gesturePending).catch(() => {});
+    await requestPreview();
     return;
   }
   // 松手＝冲刷最新完整候选后至多确认一次（review P1）：不直接 commit，
@@ -4389,6 +4530,8 @@ async function doUndo() {
     // V3-01 / R1：松手确认在途时先等末值落档，撤销才退回到"本次拖动后"的修订，
     // 一次撤销回到拖动前的值；拖动中被打断则守卫不 active，照旧即时取消。
     await settleGuard.beforeContextChange();
+    // V3-07：未完成的构图草稿先作为一步确认，撤销才退到这整组构图之前。
+    if (state.cropDraft) await completeCropDraft();
     await cancelGesture();
     const requestedVariant = state.variant?.variantId ?? null;
     const out = await invoke("prod_undo", { activation: state.activationId, variantId: requestedVariant });
@@ -4413,6 +4556,7 @@ async function doUndo() {
 async function doRedo() {
   try {
     await settleGuard.beforeContextChange();
+    if (state.cropDraft) await completeCropDraft();
     const requestedVariant = state.variant?.variantId ?? null;
     const out = await invoke("prod_redo", { activation: state.activationId, variantId: requestedVariant });
     state.revision = out.revision;
@@ -4679,12 +4823,87 @@ document.getElementById("crop-reset").addEventListener("click", () => runCompose
 document.getElementById("crop-cancel").addEventListener("click", async () => {
   exitLevelMode();
   try {
-    await cancelGesture();
+    await abandonCropDraft();
     state.lastFrameSeq = 0;
-    await requestPreview();
+    syncCropBar(current());
+    updateCropSize();
   } catch (error) {
     fail(error?.message || String(error));
   }
+});
+
+// ---- V3-07 裁剪与几何：翻转、透视、长宽、缩放、位移、空白、完成 ----
+document.getElementById("crop-done").addEventListener("click", async () => {
+  exitLevelMode();
+  try {
+    await completeCropDraft();
+    state.lastFrameSeq = 0;
+    syncCropBar(current());
+    updateCropSize();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+});
+
+document.getElementById("flip-h").addEventListener("click", () => runCompose({ kind: "flipH" }));
+document.getElementById("flip-v").addEventListener("click", () => runCompose({ kind: "flipV" }));
+
+/** 从数值框读刻度，越界或非法时明确提示，不提交旧值。 */
+function readScaled(id, low, high, label) {
+  const el = document.getElementById(id);
+  const value = Number(el.value);
+  if (!Number.isFinite(value) || value < low || value > high) {
+    fail(`${label} 需在 ${low}…${high} 内`);
+    return null;
+  }
+  return Math.round(value);
+}
+
+document.getElementById("persp-p").addEventListener("change", async () => {
+  const p = readScaled("persp-p", -350, 350, "透视水平");
+  if (p === null) return;
+  const q = readScaled("persp-q", -350, 350, "透视垂直");
+  if (q === null) return;
+  await runCompose({ kind: "perspective", p_milli: p, q_milli: q });
+});
+document.getElementById("persp-q").addEventListener("change", async () => {
+  const p = readScaled("persp-p", -350, 350, "透视水平");
+  const q = readScaled("persp-q", -350, 350, "透视垂直");
+  if (p === null || q === null) return;
+  await runCompose({ kind: "perspective", p_milli: p, q_milli: q });
+});
+document.getElementById("geo-aspect").addEventListener("change", async () => {
+  const value = readScaled("geo-aspect", 300, 3000, "长宽");
+  if (value !== null) await runCompose({ kind: "aspectScale", aspect_milli: value });
+});
+document.getElementById("geo-zoom").addEventListener("change", async () => {
+  const value = readScaled("geo-zoom", 250, 4000, "缩放");
+  if (value !== null) await runCompose({ kind: "zoom", zoom_milli: value });
+});
+document.getElementById("geo-offset-x").addEventListener("change", async () => {
+  const x = readScaled("geo-offset-x", -1000, 1000, "位移 X");
+  const y = readScaled("geo-offset-y", -1000, 1000, "位移 Y");
+  if (x === null || y === null) return;
+  await runCompose({ kind: "offset", offset_x_milli: x, offset_y_milli: y });
+});
+document.getElementById("geo-offset-y").addEventListener("change", async () => {
+  const x = readScaled("geo-offset-x", -1000, 1000, "位移 X");
+  const y = readScaled("geo-offset-y", -1000, 1000, "位移 Y");
+  if (x === null || y === null) return;
+  await runCompose({ kind: "offset", offset_x_milli: x, offset_y_milli: y });
+});
+document.getElementById("blank-policy").addEventListener("change", async () => {
+  await runCompose({ kind: "blank", blank: document.getElementById("blank-policy").value });
+});
+document.getElementById("check-final").addEventListener("click", async () => {
+  state.checkingFinal = !state.checkingFinal;
+  document.body.dataset.checkingFinal = state.checkingFinal ? "1" : "0";
+  document.getElementById("check-final").textContent = state.checkingFinal ? "返回改框" : "检查成片";
+  // 检查成片时放开适窗/100% 供查看；返回改框后恢复禁用。
+  for (const btn of document.querySelectorAll("[data-view-tab]")) {
+    btn.disabled = !state.checkingFinal && state.tool === "crop";
+  }
+  await requestPreview();
 });
 
 // 视图切换改由画布边缘页签驱动（setView），不再有下拉的 change 事件。
