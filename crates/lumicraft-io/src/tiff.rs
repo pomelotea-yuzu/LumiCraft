@@ -6,6 +6,16 @@
 //!
 //! 同一份字节既用于识别厂商 RAW，也用于取方向——满足"探测与身份消费同一份输入"。
 
+/// V3-04/1.2：DNG 签名核验结果。
+///
+/// `version` 是 `DNGVersion`（tag 0xC612）的 4 个字节，证明这是真 `DNG` 而非凭扩展名；
+/// `pro_raw` 只有在 `Make`/`Model` 能核实 Apple `ProRAW` 身份时才为真，证据不足只报 `DNG`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DngSignature {
+    pub version: [u8; 4],
+    pub pro_raw: bool,
+}
+
 /// 从 IFD0 读到的少量 metadata。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TiffMeta {
@@ -47,6 +57,62 @@ pub struct TiffImageInfo {
     pub next_ifd: u32,
     /// 嵌入的 ICC profile（tag 34675），原样字节。
     pub icc: Option<Vec<u8>>,
+}
+
+/// V3-04/1.2：从有界 IFD 扫描里核验 `DNGVersion`，返回 DNG 签名。
+///
+/// 只读 `DNGVersion`（BYTE×4）与 `Make`/`Model`，不依赖厂商名单：任何带合法
+/// `DNGVersion` 的 TIFF 都是 DNG。ProRAW 需同时核实 `Make`≈Apple 与 `Model`≈iPhone，
+/// 证据不足只报普通 DNG。解析失败/越界一律返回 `None`（不猜）。
+#[must_use]
+pub fn dng_signature(bytes: &[u8]) -> Option<DngSignature> {
+    let endian = endian_of(bytes)?;
+    let mut off = usize::try_from(endian.u32(bytes.get(4..8)?).unwrap_or(u32::MAX)).ok()?;
+    let mut visited = 0usize;
+    let mut found: Option<[u8; 4]> = None;
+    let mut make = String::new();
+    let mut model = String::new();
+    while off != 0 && visited < 8 {
+        visited += 1;
+        let n = usize::from(endian.u16(bytes.get(off..off.checked_add(2)?)?)?);
+        for i in 0..n {
+            let entry = off.checked_add(2)?.checked_add(i.checked_mul(12)?);
+            let e = entry
+                .and_then(|s| s.checked_add(12))
+                .and_then(|end| bytes.get(entry?..end))?;
+            let tag = endian.u16(&e[0..2])?;
+            let typ = endian.u16(&e[2..4])?;
+            let count = endian.u32(&e[4..8])?;
+            match tag {
+                0xC612 => {
+                    // DNGVersion：BYTE×4，通常内联；count 必须 >= 4
+                    if typ == 1 && count >= 4 {
+                        let raw = read_entry_value(endian, bytes, typ, 4, &e[8..12])?;
+                        if raw.len() >= 4 {
+                            found = Some([raw[0], raw[1], raw[2], raw[3]]);
+                        }
+                    }
+                }
+                0x010F | 0x0110 => {
+                    if let Some(raw) = read_entry_value(endian, bytes, typ, count, &e[8..12]) {
+                        let s = String::from_utf8_lossy(&raw).trim_matches('\0').to_string();
+                        if tag == 0x010F {
+                            make = s;
+                        } else {
+                            model = s;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        off = ifd_next_offset(bytes, endian, off).unwrap_or(0);
+    }
+    let version = found?;
+    let up_make = make.to_ascii_uppercase();
+    let up_model = model.to_ascii_uppercase();
+    let pro_raw = up_make.contains("APPLE") && up_model.contains("IPHONE");
+    Some(DngSignature { version, pro_raw })
 }
 
 /// 结构性 RAW 证据（D1：相机 `Make`／EXIF 不是 RAW 证据）。

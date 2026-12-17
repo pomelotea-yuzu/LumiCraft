@@ -93,6 +93,7 @@ import {
 import { acceptsResult, projectBatch, projectSync } from "./task_panel.js";
 import { photoDialogFilter } from "./open_formats.js";
 import { sourcePathAfterOpen, createOpenSequence } from "./session_open.js";
+import { archiveNoteText } from "./archive_note.js";
 import {
   adoptActivation,
   adoptStarReceipt,
@@ -4254,17 +4255,7 @@ async function adoptOpenInfo(info, path) {
     void lensController.refresh();
     setBlank(false);
     showFileName(info.fileName ?? path);
-    const note = info.archive?.kind ?? "detached";
-    const attachError = info.archive?.attachError;
-    const noteText = attachError && note === "detached"
-      ? `存档不可用（${attachError}）：本次编辑不会写入`
-      : {
-          restored: `已接回第 ${info.archive.revision} 版编辑`,
-          fresh: "首次编辑这张照片",
-          "source-changed": "原片已变化：未按旧记录加载",
-          incompatible: `存档不可用：${info.archive.reason}`,
-          detached: "未接入存档",
-        }[note];
+    const noteText = archiveNoteText(info.archive);
     status(state.sourceLabel);
     // 重开没有历史：撤销／重做必须先禁用，否则点了才报 service.history.empty
     syncHistory({ undo: 0, redo: 0 });

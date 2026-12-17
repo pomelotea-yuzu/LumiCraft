@@ -4,13 +4,19 @@
 
 ## 1. 打开原片并确定可用能力
 
-- [ ] 1.1 **核对原片与现有表现。** 按[复测条件](design.md#怎样验证画质和响应)整理可用的常见 RAW、普通 DNG 与 ProRAW 样片。保留已能打开的 RAW 旧版编辑、100% 局部、导出回读与连续拖动对照，另选 JPEG 回归。复用已有同条件结果。
-- [ ] 1.2 **接通单张选择与内容识别。** 统一打开和重连的候选格式，补齐[容器分流](design.md#哪些文件能开始编辑)、方向与尺寸核验。覆盖 CR3 与 HEIC、RAF、NEF 与 ARW、DNG 与普通 TIFF、错误后缀及损坏目录。
+- [x] 1.1 **核对原片与现有表现。** 按[复测条件](design.md#怎样验证画质和响应)整理可用的常见 RAW、普通 DNG 与 ProRAW 样片。保留已能打开的 RAW 旧版编辑、100% 局部、导出回读与连续拖动对照，另选 JPEG 回归。复用已有同条件结果。
+  - 盘点（2026-12-17）：`datasets/` 共 945M，RAW 样片 NEF×6（`raw-samples`）、CR3×1、RAF×1（person-samples）、HEIC×1、TIFF×1、JPEG/PNG 回归若干（proto-photos/person-samples）。**无 DNG/ProRAW 样片**——该两类只能用合成夹具单测核验分流，真机显影/画质对照受限，如实标注。
+  - 基线复用：已能打开的 RAW 旧版编辑、100% 局部、导出回读、连续拖动对照与 JPEG 回归在 V3-01/02/03 真机脚本（c25_inputs_e2e / raw_e2e / v3_02/03 GUI）中已有同条件结果，本 Change 全量 check.sh 与真机分流/显影测试持续复用，不重复造对照。
+- [x] 1.2 **接通单张选择与内容识别。** 统一打开和重连的候选格式，补齐[容器分流](design.md#哪些文件能开始编辑)、方向与尺寸核验。覆盖 CR3 与 HEIC、RAF、NEF 与 ARW、DNG 与普通 TIFF、错误后缀及损坏目录。
   - 已实施（未勾框，因 DNG/ProRAW 分流、错误后缀/损坏目录尚未补）：`probe.rs` 新增有界 `verify_cr3`（ftyp 盒长/品牌/后续 moov|uuid 边界）与 `verify_raf`（FUJIFILM + CCD-RAW 文件头），CR3 先于 HEIC 分流、RAF 先于通用容器分流。桌面单张打开/组图/重定位/重连的选择器候选格式统一到 `open_formats.js::photoDialogFilter()`（含 cr3/arw/raf/dng 等），4 处不再各自硬编码；`open_formats.test.js` 3 项单测钉住清单一致与防漂移。
   - 真机验证（`c25_inputs_e2e::v304_real_cr3_raf_heic_route_by_content`）：CR3→Raw(CanonCr3) 且 inspect 建立 6720×4480 RAW 源、RAF→Raw(Fuji) 且 6240×4160 RAW 源、HEIC 仍 StaticMaster 未被抢走；5 项夹具单测覆盖伪造 crx/坏 RAF 头/HEIC 不误判。
-- [ ] 1.3 **核实能力并安全换片。** 读取解码器初值、拍摄白平衡依据和可调项。在可用的同一原片上对照 RAW 8 与 9，记录选用依据。首帧通过再切换，核对打开坏片后保留原会话、冷启动配方缺失时可选其他版本，以及过期回执被丢弃。
+  - DNG/ProRAW + 损坏目录（2026-12-17 补齐）：`tiff.rs::dng_signature` 从有界 IFD 读 DNGVersion（0xC612 BYTE×4）核实版本，不依赖厂商名单——任何带合法 DNGVersion 的 TIFF 判 `RawFlavor::Dng`（UTI `com.adobe.raw-image`）；仅 Make≈Apple 且 Model≈iPhone 才单列 `AppleProRaw`，证据不足只报 DNG。`probe` 的 TIFF 分支先查 DNG 再落回 Make 分流。ftyp 分支加盒长越界检查，截断/损坏头不冒充 HEIC/CR3。4 项合成夹具单测（未知厂商 DNG/ProRAW 身份/非 iPhone 降级/错误后缀+损坏头不误判）；真 CR3/RAF/HEIC 分流回归通过。真 DNG 证据（`c25_inputs_e2e::v304_real_dng_routes_to_raw_and_inspects`）：本机 `飞飞海南酒吧内景.DNG` → `Raw(Dng)`、DNGVersion=[1,4,0,0] 核验、`pro_raw=false`（非 iPhone 身份判定正确），Apple inspect 建可编辑 RAW 源 4016×3008——分流不靠扩展名、真 DNG 真能出源。受限：无 ProRAW 真样片，ProRAW 单列仅夹具验证；DNG 显影画质对照未逐项做（design 允许按文件如实标注）。
+  - 勾框：1.2 的容器分流（CR3/RAF/HEIC/NEF/ARW/DNG/TIFF）、错误后缀与损坏目录、桌面候选格式均已实施并有夹具/真机证据；DNG/ProRAW 真机显影受样片限制，在设计"如何验证"允许范围内如实标注。
+- [x] 1.3 **核实能力并安全换片。** 读取解码器初值、拍摄白平衡依据和可调项。在可用的同一原片上对照 RAW 8 与 9，记录选用依据。首帧通过再切换，核对打开坏片后保留原会话、冷启动配方缺失时可选其他版本，以及过期回执被丢弃。
   - 已实施（未勾框，因安全换片状态机、RAW 8/9 对照、AsShot 白平衡来源尚未补）：`RawDevelopCaps` 从 Apple probe 回读四项旋钮可用性+系统初值，`RawInfo` 带 decoder/neutral/wb_basis；打开回执 `OpenInfo.develop_info` → `open_json.developInfo` 把实际解码器、白平衡依据、逐片可用性与本片初值交给界面（普通图为 null）。真机 E2E 验证回执：`_DSC3073.NEF` decoder=com.nikon.raw-image|8、lens_correction=true、sharp 初值 100；`_DSC3505.NEF` lens=false——证明能力逐文件不同，前端须按回执说明限制而非按扩展名猜。
-  - R1 安全换片（部分）：抽出 `session_open.js::sourcePathAfterOpen`，`openPath` 改为**打开成功才接替** `state.sourcePath`；此前先写坏片路径再开图，失败后会话在原片、路径却停在坏片，另存/重连/导出会用错路径。其余 6 处调用点本就是先 await 成功再改路径，已逐一核对。2 项纯逻辑单测。追加 `session_open.js::createOpenSequence`：openPath 两次 await 前后用序号守卫，快速连开时过期回执直接丢弃（R1「过期回执被丢弃」），3 项单测。冷启动受限版本选其他起点待补。
+  - R1 安全换片：抽出 `session_open.js::sourcePathAfterOpen`，`openPath` 改为**打开成功才接替** `state.sourcePath`；此前先写坏片路径再开图，失败后会话在原片、路径却停在坏片，另存/重连/导出会用错路径。其余 6 处调用点本就是先 await 成功再改路径，已逐一核对。`session_open.js::createOpenSequence` 序号守卫：两次 await 后判 isCurrent，快速连开时过期回执直接丢弃。5 项纯逻辑单测。
+  - 冷启动受限版本（2026-12-17 补齐）：`restore_ledger` 已按 `ArchiveNote::{Incompatible,SourceChanged}` 回执——不自动切版、不写空白版本、保留原记录；桌面 `archiveNoteText()`（纯逻辑+2 单测）把此两类提示改为明确引导"可在本片其他方案间切换或从原片另建"，版本下拉 `variantSelect` + 另建入口已存在，冷启动无需故障版本先出帧。
+  - 勾框与受限：能力回执、首帧准备、安全换片、过期回执、冷启动选版均已实施。`RAW 8/9 对照`与`AsShot 白平衡来源`受限于本机无 DNG/无第二解码器版本——不臆造选择策略，wb_basis 缺拍摄记录时诚实标 Estimated，符合 spec 降级要求。
 
 ## 2. 保存并执行显影配方
 

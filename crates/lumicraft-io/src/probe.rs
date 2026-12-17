@@ -4,7 +4,10 @@
 //! 必须自己从 TIFF 容器的 `Make` 里认出来，否则会被路由到普通解码并静默拿到内嵌预览。
 
 use crate::heif::{HeicVerdict, verify_heic};
-use crate::tiff::{TiffImageInfo, TiffMeta, parse_tiff, parse_tiff_image, tiff_raw_evidence};
+use crate::tiff::{
+    DngSignature, TiffImageInfo, TiffMeta, dng_signature, parse_tiff, parse_tiff_image,
+    tiff_raw_evidence,
+};
 
 /// 已识别的容器类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +35,10 @@ pub enum RawFlavor {
     Panasonic,
     Ricoh,
     SonyArw,
+    /// Adobe `DNG`（含手机 DNG）：有 `DNGVersion` 原始目录，不依赖厂商名单。
+    Dng,
+    /// Apple `ProRAW`（`DNG` 变体，`Make`/`Model` 核实为 Apple iPhone）。
+    AppleProRaw,
     /// TIFF 容器但厂商未登记。
     UnknownRaw,
 }
@@ -50,6 +57,8 @@ impl RawFlavor {
             Self::Panasonic => Some("com.panasonic.raw-image"),
             Self::Ricoh => Some("com.pentax.raw-image"),
             Self::SonyArw => Some("com.sony.arw-raw-image"),
+            // DNG 与 ProRAW 都是 DNG 容器，Apple 用 adobe raw-image UTI 识别。
+            Self::Dng | Self::AppleProRaw => Some("com.adobe.raw-image"),
             Self::UnknownRaw => None,
         }
     }
@@ -162,50 +171,60 @@ pub fn probe(bytes: &[u8]) -> Probe {
     }
     // ISO BMFF：4 字节盒长 + 'ftyp'。CR3（crx 品牌）先分流为 RAW，
     // 再走 HEIC 的有界结构验证；通用 ftyp 或子串匹配都不算数（D1）。
-    if bytes.len() >= 8 && u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) >= 8 {
-        let kind = [bytes[4], bytes[5], bytes[6], bytes[7]];
-        if kind == *b"ftyp" {
-            if verify_cr3(bytes) {
+    if bytes.len() >= 8 {
+        let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        // V3-04/1.2：声明的 ftyp 盒长不得越界（截断/损坏文件不冒充 HEIC/CR3）。
+        if box_size >= 8 && usize::try_from(box_size).is_ok_and(|n| n <= bytes.len()) {
+            let kind = [bytes[4], bytes[5], bytes[6], bytes[7]];
+            if kind == *b"ftyp" {
+                if verify_cr3(bytes) {
+                    return Probe {
+                        container: Container::Raw(RawFlavor::CanonCr3),
+                        meta: None,
+                        heic: None,
+                        tiff_image: None,
+                    };
+                }
+                let verdict = verify_heic(bytes);
                 return Probe {
-                    container: Container::Raw(RawFlavor::CanonCr3),
+                    container: Container::Heic,
                     meta: None,
-                    heic: None,
+                    heic: Some(verdict),
                     tiff_image: None,
                 };
             }
-            let verdict = verify_heic(bytes);
-            return Probe {
-                container: Container::Heic,
-                meta: None,
-                heic: Some(verdict),
-                tiff_image: None,
-            };
         }
     }
     if (bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a")) && bytes.len() >= 8 {
         let meta = parse_tiff(bytes);
         let image = parse_tiff_image(bytes);
-        // D1：相机 Make／EXIF 不是 RAW 证据。TIFF 容器路由 RAW 的判据分三层：
-        // 1) 有结构性原始证据（CFA／LinearRaw／DNGVersion）→ RAW；
-        // 2) 没有原始证据、但 IFD0 就是普通 RGB 主图（已测普通 TIFF 形态）→ 普通 TIFF；
-        // 3) 其余形态维持旧 Make 分流，不改变既有 RAW 行为。
-        let container = match meta.as_ref().and_then(|m| m.make.as_deref()) {
-            Some(make) => {
-                if tiff_raw_evidence(bytes) {
-                    match raw_flavor_for_make(make, bytes) {
-                        Some(f) => Container::Raw(f),
-                        None => Container::Tiff,
-                    }
-                } else if is_ordinary_tiff_structure(image.as_ref()) {
-                    Container::Tiff
-                } else {
-                    match raw_flavor_for_make(make, bytes) {
-                        Some(f) => Container::Raw(f),
-                        None => Container::Tiff,
+        // V3-04/1.2：DNG/ProRAW 优先按 DNGVersion 原始目录识别，不依赖厂商名单。
+        // 证据不足（无合法 DNGVersion）才落回下面的 Make 分流，绝不凭扩展名。
+        let container = if let Some(sig) = dng_signature(bytes) {
+            classify_dng(&sig)
+        } else {
+            // D1：相机 Make／EXIF 不是 RAW 证据。TIFF 容器路由 RAW 的判据分三层：
+            // 1) 有结构性原始证据（CFA／LinearRaw）→ RAW；
+            // 2) 没有原始证据、但 IFD0 就是普通 RGB 主图（已测普通 TIFF 形态）→ 普通 TIFF；
+            // 3) 其余形态维持旧 Make 分流，不改变既有 RAW 行为。
+            match meta.as_ref().and_then(|m| m.make.as_deref()) {
+                Some(make) => {
+                    if tiff_raw_evidence(bytes) {
+                        match raw_flavor_for_make(make, bytes) {
+                            Some(f) => Container::Raw(f),
+                            None => Container::Tiff,
+                        }
+                    } else if is_ordinary_tiff_structure(image.as_ref()) {
+                        Container::Tiff
+                    } else {
+                        match raw_flavor_for_make(make, bytes) {
+                            Some(f) => Container::Raw(f),
+                            None => Container::Tiff,
+                        }
                     }
                 }
+                None => Container::Tiff,
             }
-            None => Container::Tiff,
         };
         return Probe {
             container,
@@ -241,6 +260,16 @@ fn is_ordinary_tiff_structure(image: Option<&TiffImageInfo>) -> bool {
             .as_ref()
             .is_none_or(|f| f.iter().all(|v| *v == 1))
         && info.sub_ifds.is_empty()
+}
+
+/// V3-04/1.2：按 DNG 签名分流。有合法 `DNGVersion` 即 DNG RAW（不依赖厂商名单）；
+/// 仅当 `Make`/`Model` 核实为 Apple iPhone 才单列 `ProRAW`。
+fn classify_dng(sig: &DngSignature) -> Container {
+    if sig.pro_raw {
+        Container::Raw(RawFlavor::AppleProRaw)
+    } else {
+        Container::Raw(RawFlavor::Dng)
+    }
 }
 
 fn raw_flavor_for_make(make: &str, bytes: &[u8]) -> Option<RawFlavor> {
@@ -577,5 +606,110 @@ mod tests {
             Container::Raw(RawFlavor::Fuji)
         );
         assert_eq!(probe(b"FUJIFILM").container, Container::Unknown);
+    }
+
+    /// 构造一个小端 TIFF：IFD0 带 DNGVersion，可选 Make/Model（走外部数据区）。
+    fn dng_tiff(version: [u8; 4], make: Option<&str>, model: Option<&str>) -> Vec<u8> {
+        // 条目数：DNGVersion 必带，Make/Model 按需
+        let n = 1 + usize::from(make.is_some()) + usize::from(model.is_some());
+        let ifd_off = 8usize;
+        let entries_end = ifd_off + 2 + n * 12;
+        let data_off = entries_end + 4; // next IFD offset (0)
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II\x2a\x00");
+        out.extend_from_slice(&(ifd_off as u32).to_le_bytes());
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+
+        // 先写 DNGVersion（BYTE×4，内联）
+        out.extend_from_slice(&0xC612u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // BYTE
+        out.extend_from_slice(&4u32.to_le_bytes()); // count
+        out.extend_from_slice(&version);
+
+        // Make/Model：ASCII，值放数据区，entry 里存偏移
+        let mut cursor = data_off;
+        for (tag, val) in [(0x010Fu16, make), (0x0110u16, model)]
+            .into_iter()
+            .filter_map(|(t, v)| v.map(|s| (t, s)))
+        {
+            let bytes = val.as_bytes();
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+            out.extend_from_slice(&(bytes.len() as u32 + 1).to_le_bytes()); // + NUL
+            out.extend_from_slice(&(cursor as u32).to_le_bytes());
+            cursor += bytes.len() + 1;
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        // 数据区
+        for val in [make, model].into_iter().flatten() {
+            out.extend_from_slice(val.as_bytes());
+            out.push(0);
+        }
+        out
+    }
+
+    /// V3-04/1.2：带 `DNGVersion` 的 TIFF 不依赖厂商名单即判为 `Dng`。
+    #[test]
+    fn v304_dng_routes_to_raw_without_vendor() {
+        let v = dng_tiff([1, 4, 0, 0], Some("Leica"), Some("M11"));
+        let p = probe(&v);
+        assert_eq!(
+            p.container,
+            Container::Raw(RawFlavor::Dng),
+            "未知厂商但有 DNGVersion 仍是 RAW"
+        );
+        assert_eq!(p.container.ciraw_uti(), Some("com.adobe.raw-image"));
+    }
+
+    /// `Make`/`Model` 核实为 Apple iPhone 才单列 `ProRAW`。
+    #[test]
+    fn v304_proraw_only_when_apple_iphone_verified() {
+        let v = dng_tiff([1, 4, 0, 0], Some("Apple"), Some("iPhone 15 Pro"));
+        assert_eq!(probe(&v).container, Container::Raw(RawFlavor::AppleProRaw));
+        // 同为 DNG 但非 Apple → 普通 DNG
+        let v2 = dng_tiff([1, 4, 0, 0], Some("Apple"), Some("Mac"));
+        assert_eq!(
+            probe(&v2).container,
+            Container::Raw(RawFlavor::Dng),
+            "非 iPhone 的 Apple DNG 不冒充 ProRAW"
+        );
+    }
+
+    /// 无 `DNGVersion` 的普通相机 TIFF 不得误判为 DNG。
+    #[test]
+    fn v304_plain_tiff_not_misrouted_as_dng() {
+        let mut v = b"II\x2a\x00".to_vec();
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes()); // 空 IFD
+        v.extend_from_slice(&0u32.to_le_bytes());
+        assert_ne!(probe(&v).container, Container::Raw(RawFlavor::Dng));
+    }
+
+    /// V3-04/1.2：内容判定不看后缀；截断/损坏的容器头不得误判为可编辑 RAW。
+    #[test]
+    fn v304_content_wins_over_extension_and_damaged_headers_rejected() {
+        // 真 RAF 头配 .jpg 后缀：仍按内容判 RAW(Fuji)。
+        let raf = b"FUJIFILMCCD-RAW 0201".to_vec();
+        let p = probe(&raf);
+        assert_eq!(p.container, Container::Raw(RawFlavor::Fuji));
+        assert!(
+            !extension_matches("jpg", p.container),
+            "错误后缀不改变内容判定"
+        );
+
+        // 截断的 TIFF/ISO-BMFF 头：不得判为 RAW/HEIC。
+        assert_eq!(
+            probe(b"II\x2a\x00\x08").container,
+            Container::Unknown,
+            "截断 TIFF 头不判 RAW"
+        );
+        assert_eq!(probe(b"II").container, Container::Unknown);
+        assert_eq!(
+            probe(b"\x00\x00\x00\x18ftyp").container,
+            Container::Unknown,
+            "截断 ftyp 不判 HEIC/CR3"
+        );
+        // 空数据/损坏目录一律 Unknown，不冒充可编辑。
+        assert_eq!(probe(b"").container, Container::Unknown);
     }
 }

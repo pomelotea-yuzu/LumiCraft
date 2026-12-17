@@ -216,3 +216,39 @@ fn v304_real_cr3_raf_heic_route_by_content() {
         probe(cr3.bytes()).container
     );
 }
+
+/// V3-04/1.2：本机真 DNG 样片按 `DNGVersion` 分流为可编辑 RAW（不依赖厂商名单）。
+#[test]
+#[ignore = "需要本机许可的 DNG 样片（不入库）"]
+fn v304_real_dng_routes_to_raw_and_inspects() {
+    let dng = verified_at("datasets/raw-samples/飞飞海南酒吧内景.DNG");
+    let p = probe(dng.bytes());
+    assert!(
+        matches!(
+            p.container,
+            Container::Raw(lumicraft_io::RawFlavor::Dng | lumicraft_io::RawFlavor::AppleProRaw)
+        ),
+        "真 DNG 必须按 DNGVersion 分流为 RAW，实际 {:?}",
+        p.container
+    );
+    assert_eq!(p.container.ciraw_uti(), Some("com.adobe.raw-image"));
+
+    // 真 DNG 的 DNGVersion 必须被 dng_signature 读到（证明不是靠扩展名）。
+    let sig =
+        lumicraft_io::tiff::dng_signature(dng.bytes()).expect("真 DNG 应核验出 DNGVersion 签名");
+    println!(
+        "V3-04 真 DNG: flavor={:?} version={:?} pro_raw={}",
+        p.container, sig.version, sig.pro_raw
+    );
+
+    // 分流后建立可编辑 RAW 源（Apple 后端能建滤镜并给出原生尺寸）。
+    let src = inspect(&dng, &Limits::default())
+        .unwrap_or_else(|e| panic!("真 DNG 应能建立 RAW 源，实际 {e}"));
+    assert_eq!(src.source_kind(), lumicraft_core::SourceKind::Raw);
+    assert!(
+        u64::from(src.effective_size.0) * u64::from(src.effective_size.1) > 1_000_000,
+        "真 DNG 不得只给内嵌缩略图: {:?}",
+        src.effective_size
+    );
+    println!("V3-04 真 DNG inspect 成功: size={:?}", src.effective_size);
+}
