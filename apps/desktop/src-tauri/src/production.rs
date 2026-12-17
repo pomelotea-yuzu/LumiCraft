@@ -34,6 +34,8 @@ pub(crate) mod export;
 /// C20 · 胶片效果命令。
 pub(crate) mod film;
 pub(crate) mod fix07_probe;
+/// V3-05 · 文件夹浏览范围重连。
+pub(crate) mod folder_reconnect;
 /// V3-02 · 版本内历史与命名保存点命令。
 pub(crate) mod history;
 /// C21 · 镜头虚化命令。
@@ -45,6 +47,8 @@ pub(crate) mod presets;
 pub(crate) mod preview;
 /// C27 · 持久项目与原片重连命令。
 pub(crate) mod project;
+/// V3-05 · 最近使用轻量列表。
+pub(crate) mod recent;
 pub(crate) mod skin;
 pub(crate) mod variant;
 pub(crate) mod warp;
@@ -110,6 +114,11 @@ impl ProdState {
         if let Ok(mut slot) = self.data_dir.lock() {
             *slot = Some(dir);
         }
+    }
+
+    /// V3-05/4.1：应用数据目录根，供「最近使用」轻量列表等不放进档库的引用数据使用。
+    pub(crate) fn app_data_dir(&self) -> Option<PathBuf> {
+        self.data_dir.lock().ok().and_then(|d| d.clone())
     }
 
     /// C29：档库所在目录（`data_dir/workspace`）。空白态也能取到，供备份／恢复使用。
@@ -435,6 +444,9 @@ pub fn prod_boot_hint() -> serde_json::Value {
         // V3-05 真 GUI：以 `LUMICRAFT_AUTOBROWSE` 从正式入口注入浏览范围，
         // 前端仍走同一 `prod_browse_open`（不绕过验源/清单/配对）。
         "autoBrowse": std::env::var("LUMICRAFT_AUTOBROWSE").unwrap_or_default(),
+        // V3-05 真 GUI：预置「最近使用重连」的目标目录，绕过自动化不可达的原生面板；
+        // 只注入路径字符串，核对/验源/条件写仍走同一 prod_folder_reconnect_plan/relink。
+        "relinkRoot": std::env::var("LUMICRAFT_RELINK_ROOT").unwrap_or_default(),
         "dev": std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1"),
         "c12Trace": c12_trace_enabled(),
         // C29 T11：真 GUI 主串预置路径，绕过自动化不可达的原生文件面板；仍走同一服务命令。

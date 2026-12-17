@@ -572,6 +572,8 @@ function syncProjectSaveButton() {
 function setBlank(on) {
   blankEl.hidden = !on;
   document.body.dataset.blank = on ? "1" : "0";
+  // V3-05/4.1：回到空白态时刷新「最近使用」入口。
+  if (on) void refreshRecentList();
   syncProjectSaveButton();
   for (const el of photoControls) el.disabled = on;
   for (const id of ["open-group", "open-folder", "grid-open", "selected-clear", "sync-open", "preset-save", "preset-apply", "style-browse-open", "style-trial-all", "style-apply"]) {
@@ -4173,6 +4175,7 @@ async function openPath(path) {
     // 坏片失败后 sourcePath 停留在坏片路径，而会话仍是原片，另存/重连/导出会用错路径。
     state.sourcePath = sourcePathAfterOpen(previousPath, { ok: true, path });
     await adoptOpenInfo(info, path);
+    recordRecent(path, "single", info.fileName ?? String(path).split("/").pop(), info.currentPhotoId);
   } catch (error) {
     if (!openSequence.isCurrent(seq)) return;
     // 空白态失败仍是空白态；已开图失败才说"仍在使用原来的照片"
@@ -4341,6 +4344,112 @@ async function pickGroup(directory) {
 }
 
 /**
+ * V3-05/4.1：记录一次成功打开到「最近使用」（folder/single 入口）。
+ * 只记引用与恢复信息，不触碰编辑/标记。失败静默，不打断主流程。
+ */
+async function recordRecent(path, kind, name, lastPhotoId = null) {
+  if (!path) return;
+  // V3-05/4.2：文件夹入口记录成员指纹，供目录搬移后按内容身份重连。
+  let members = null;
+  if (kind === "folder") {
+    try { members = await invoke("prod_folder_fingerprint", { path }); } catch { /* 指纹失败不挡记录 */ }
+  }
+  try {
+    await invoke("prod_recent_record", {
+      path, kind, name: name || String(path).split("/").pop() || String(path),
+      lastPhotoId, members,
+    });
+  } catch { /* 最近使用是辅助信息，失败不打断主流程 */ }
+}
+
+/** 刷新空白态的「最近使用」列表（只读入口，点选走与面板相同的打开流程）。 */
+async function refreshRecentList() {
+  const box = document.getElementById("recent-open-items");
+  const wrap = document.getElementById("recent-open-list");
+  if (!box || !wrap) return;
+  let entries = [];
+  try {
+    const list = await invoke("prod_recent_list");
+    entries = Array.isArray(list) ? list : [];
+  } catch { entries = []; }
+  box.replaceChildren();
+  wrap.hidden = entries.length === 0;
+  for (const e of entries) {
+    const row = docCreateRecentRow(e);
+    box.append(row);
+  }
+}
+
+function docCreateRecentRow(entry) {
+  const row = document.createElement("div");
+  row.className = "recent-open-row";
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "recent-open-item";
+  open.setAttribute("aria-label", `打开最近使用 ${entry.name}`);
+  open.textContent = `${entry.kind === "folder" ? "📁" : "▧"} ${entry.name}`;
+  open.addEventListener("click", () => {
+    void (entry.kind === "folder"
+      ? openBrowse([entry.path], "directory")
+      : openPath(entry.path));
+  });
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "recent-open-remove";
+  remove.textContent = "×";
+  remove.setAttribute("aria-label", `从最近使用移除 ${entry.name}`);
+  remove.addEventListener("click", () => {
+    void invoke("prod_recent_remove", { path: entry.path })
+      .then(() => refreshRecentList())
+      .catch((err) => fail(`${err?.message || err}：移除最近使用失败`));
+  });
+  row.append(open, remove);
+  if (entry.kind === "folder") {
+    const relink = document.createElement("button");
+    relink.type = "button";
+    relink.className = "recent-open-relink";
+    relink.textContent = "定位文件夹…";
+    relink.setAttribute("aria-label", `重连 ${entry.name} 到新位置`);
+    relink.addEventListener("click", () => void relinkRecentFolder(entry));
+    row.append(relink);
+  }
+  return row;
+}
+
+/**
+ * V3-05/4.2：最近使用的文件夹离线后重连。选新目录 → 按相对路径+内容摘要核对 →
+ * 只有全部匹配才提交（保守：部分匹配/冲突不自动接回，避免同名错配）。
+ */
+async function relinkRecentFolder(entry) {
+  try {
+    // 测试提示：预置目标目录绕过原生面板；仍走同一核对/验源/条件写流程。
+    const chosen = boot?.relinkRoot
+      || await invoke("plugin:dialog|open", { options: { multiple: false, directory: true } });
+    if (!chosen) return;
+    const plan = await invoke("prod_folder_reconnect_plan", {
+      members: entry.members ?? [], newRoot: chosen,
+    });
+    const total = plan.total ?? 0;
+    const matched = plan.matched ?? 0;
+    if (total > 0 && matched === total) {
+      await invoke("prod_recent_relink", { oldPath: entry.path, newPath: chosen });
+      await refreshRecentList();
+      status(`已重连到新位置：${matched}/${total} 张原片内容一致`);
+    } else {
+      // 保守拒绝：逐项结果里只接回全部可核实的，部分匹配留用户重新定位。
+      const detail = (plan.results ?? [])
+        .filter((r) => r.outcome !== "match")
+        .map((r) => `${r.rel}:${r.outcome}`)
+        .slice(0, 5)
+        .join("，");
+      status(`未重连：仅 ${matched}/${total} 张一致（${detail || "无可用成员"}），请确认目录后重试`);
+    }
+  } catch (err) {
+    fail(`${err?.message || err}：目录重连未完成`);
+  }
+}
+
+/**
  * V3-05/2.1：接纳浏览清单进入选片，不激活首张、不建编辑会话。
  * 显示覆盖在空白画布上的选片网格；点某张卡片才正式进修图。
  */
@@ -4373,6 +4482,9 @@ async function openBrowse(paths, source) {
   openTopLayer(workspaceView.gridEl);
   status(`选片：${info.fileCount ?? info.workspace?.entries?.length ?? 0} 张照片`);
   syncViewDirectButton();
+  if (source === "directory" && paths.length === 1) {
+    recordRecent(paths[0], "folder", String(paths[0]).split("/").filter(Boolean).pop());
+  }
 }
 
 /** C27 D1/D4：把已打开的临时组项目状态（星标 + 显式当前）在条件写成功后发布。 */
@@ -6221,3 +6333,4 @@ if (boot?.autoBrowse) {
   const browsePaths = String(boot.autoBrowse).split(":").filter(Boolean);
   if (browsePaths.length) await openBrowse(browsePaths, browsePaths.length > 1 ? "files" : "directory");
 }
+void refreshRecentList();

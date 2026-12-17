@@ -119,7 +119,11 @@
             <button id="blank-recent">最近保存…</button>
             <button id="blank-backup-open">备份与恢复…</button>
           </div>
-          <p class="blank-hint">支持 JPEG、PNG、HEIC、TIFF 与实测通过的 RAW</p>
+          <div id="recent-open-list" hidden aria-label="最近使用">
+            <div class="recent-open-head">最近使用 <button id="recent-open-clear-hint" hidden>移除选中</button></div>
+            <div id="recent-open-items"></div>
+          </div>
+          <p class="blank-hint">支持 JPEG、PNG、HEIC、TIFF、WebP、AVIF 与实测通过的 RAW</p>
         </div>
         <!-- V3-03/1.2+2.1：画面上浮动条（原型 zoom pill），− / 标签 / ＋ 接真实适窗/100% 切换 -->
         <div id="view-toggle" class="float-pill zoom-pill">
