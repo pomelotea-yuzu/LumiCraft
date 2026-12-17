@@ -417,6 +417,7 @@ fn composed_lens_uses_the_same_pre_film_placement_for_every_target() {
         composition: Some(stack),
         film_style: Some(film),
         lens_blur: None,
+        raw_develop: None,
         revision: 1,
         versions: ImageVersions {
             engine: ENGINE_VERSION.into(),

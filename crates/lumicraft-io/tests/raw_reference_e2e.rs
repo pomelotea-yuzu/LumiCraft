@@ -413,6 +413,7 @@ fn platform_reset_is_clean_and_our_domain_stays_out_of_the_collapse_zone() {
                 exposure_ev: 0.0,
                 temperature_offset: -1.0,
                 tint_offset: 0.0,
+                develop: None,
             },
         )
         .unwrap()
@@ -423,6 +424,7 @@ fn platform_reset_is_clean_and_our_domain_stays_out_of_the_collapse_zone() {
                 exposure_ev: 0.0,
                 temperature_offset: 1.0,
                 tint_offset: 0.0,
+                develop: None,
             },
         )
         .unwrap()

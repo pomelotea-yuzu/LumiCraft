@@ -42,6 +42,7 @@ fn snapshot() -> ImagingSnapshot {
         composition: None,
         film_style: None,
         lens_blur: None,
+        raw_develop: None,
         versions: ImageVersions {
             engine: SKIN_ENGINE_VERSION.to_string(),
             source_interpretation: "1".to_string(),

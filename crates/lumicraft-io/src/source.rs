@@ -74,7 +74,7 @@ impl ColorLabel {
 }
 
 /// RAW 侧的诊断信息（非 RAW 源为 `None`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RawInfo {
     pub uti: String,
     pub decoder_version: String,
@@ -82,6 +82,12 @@ pub struct RawInfo {
     pub model: Option<String>,
     /// 传感器原生尺寸（**未**应用方向）。
     pub native_size: (u32, u32),
+    /// V3-04：基础显影旋钮的可用性与系统初值（滤镜刚建好时回读）。
+    pub develop_caps: crate::raw::RawDevelopCaps,
+    /// V3-04：解码器原始中性基准（用户色温/色调以它为原点换算）。
+    pub neutral: crate::raw::RawNeutral,
+    /// V3-04：白平衡依据。当前仅在能核验拍摄记录时才置 AsShot；缺记录一律 Estimated。
+    pub wb_basis: lumicraft_core::WhiteBalanceBasis,
 }
 
 /// 版本标记：任一项变化都要能在计划身份上区分出来（任务 4.1）。
@@ -112,7 +118,7 @@ pub struct ColorInfo {
     pub working_space: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SourceRef {
     pub identity: ContentIdentity,
     pub container: Container,

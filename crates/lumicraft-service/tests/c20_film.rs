@@ -45,6 +45,7 @@ fn snapshot(doc: &EditDocument) -> ImagingSnapshot {
         composition: doc.composition.clone(),
         film_style: doc.film_style,
         lens_blur: doc.lens_blur.clone(),
+        raw_develop: None,
         versions: ImageVersions::for_document(
             &ImageVersions {
                 engine: lumicraft_core::ENGINE_VERSION.to_string(),

@@ -404,6 +404,7 @@ fn json_roundtrips_typed_and_rejects_unknown_shapes() {
         composition: None,
         film_style: None,
         lens_blur: None,
+        raw_develop: None,
         input_profile: None,
     };
     let text = doc.to_json().unwrap();
@@ -1254,10 +1255,12 @@ fn v303_input_profile_is_orthogonal_to_schema() {
     // 有 lens_blur 槽时 schema 由该槽决定，输入配置不掺入
     let lens = EditDocument {
         lens_blur: Some(LensBlurSlot::initial()),
+        raw_develop: None,
         ..EditDocument::baseline()
     };
     let lens_p3 = EditDocument {
         lens_blur: Some(LensBlurSlot::initial()),
+        raw_develop: None,
         input_profile: Some(InputProfile::DisplayP3),
         ..EditDocument::baseline()
     };
@@ -1308,4 +1311,77 @@ fn v303_clearing_input_profile_restores_auto_identity() {
     // 而且复原后 is_baseline 也回到真
     assert!(restored.is_baseline());
     assert!(!p3.is_baseline());
+}
+
+fn raw_segment_for_doc() -> crate::raw_develop::RawDevelopSegment {
+    use crate::raw_develop::*;
+    RawDevelopSegment {
+        version: RAW_DEVELOP_SEGMENT_VERSION,
+        baseline: RawBaseline {
+            version: RAW_DEVELOP_SEGMENT_VERSION,
+            decoder_id: "com.nikon.raw-image|4.5.0".into(),
+            wb_basis: WhiteBalanceBasis::AsShot,
+            neutral_temperature: 5000.0,
+            neutral_tint: 11.0,
+            highlight_recovery: true,
+            luminance_denoise: 30,
+            color_denoise: 40,
+            sharpen: 20,
+            lens_state: LensCorrectionState::NoData,
+        },
+        overrides: RawOverrides::default(),
+        lens: LensManuals::default(),
+    }
+}
+
+#[test]
+fn v304_raw_segment_sets_schema_v14_and_enters_content_key() {
+    let mut doc = EditDocument::baseline();
+    doc.raw_develop = Some(raw_segment_for_doc());
+    doc.schema = doc.effective_schema();
+    assert_eq!(doc.schema, crate::RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION);
+    // RAW 源可用
+    assert!(doc.validate(EXTENT, SourceKind::Raw).is_ok());
+    // 段进入内容身份：有段与无段不同
+    assert_ne!(doc.content_key(), EditDocument::baseline().content_key());
+    // 有段即非基线
+    assert!(!doc.is_baseline());
+}
+
+#[test]
+fn v304_raw_segment_rejected_for_ordinary_source() {
+    let mut doc = EditDocument::baseline();
+    doc.raw_develop = Some(raw_segment_for_doc());
+    doc.schema = doc.effective_schema();
+    assert_eq!(
+        doc.validate(EXTENT, SourceKind::Ordinary),
+        Err(DocumentError::RawDevelopNotApplicable)
+    );
+}
+
+#[test]
+fn v304_raw_segment_equal_override_normalizes_to_same_content_key() {
+    let mut a = EditDocument::baseline();
+    a.raw_develop = Some(raw_segment_for_doc());
+    a.schema = a.effective_schema();
+
+    let mut b = a.clone();
+    let mut seg = b.raw_develop.clone().unwrap();
+    seg.overrides.color_denoise = Some(40); // 等于初值
+    b.raw_develop = Some(seg);
+    b = b.normalized(EXTENT);
+
+    assert_eq!(a.content_key(), b.content_key());
+}
+
+#[test]
+fn v304_raw_segment_json_roundtrip_preserves_segment() {
+    let mut doc = EditDocument::baseline();
+    doc.raw_develop = Some(raw_segment_for_doc());
+    doc.schema = doc.effective_schema();
+    let json = serde_json::to_string(&doc).unwrap();
+    assert!(json.contains("raw_develop"));
+    let parsed: EditDocument = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.raw_develop, doc.raw_develop);
+    assert_eq!(parsed.content_key(), doc.content_key());
 }

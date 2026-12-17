@@ -36,6 +36,47 @@ pub struct RawSettings {
     pub temperature_offset: f32,
     /// 色调偏移：负=偏绿，正=偏品红。
     pub tint_offset: f32,
+    /// V3-04：基础显影旋钮的有效值（由 RAW 段的逐片初值 + 覆盖算好）。
+    /// `None` = 旧路径（V3-01 三轴显影），后端不碰这些旋钮，行为逐位不变。
+    pub develop: Option<RawDevelopSpec>,
+}
+
+/// V3-04 交给显影链的有效配方。强度为整数百分比 0–100，
+/// 由计划层按本片能力映射后填入；开关是用户最终意图（含继承初值）。
+///
+/// 四项旋钮交给 Apple 后端；暗角/紫边是跨平台 CPU 算子，由 I/O 层在全尺寸整图上施加，
+/// 故一并放在同一份配方里，避免两处各推导一次有效值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RawDevelopSpec {
+    pub highlight_recovery: bool,
+    pub luminance_denoise: u8,
+    pub color_denoise: u8,
+    pub sharpen: u8,
+    /// 手动暗角提亮强度（0=不施加）。
+    pub vignette: u8,
+    /// 手动去紫边强度（0=不施加）。
+    pub defringe: u8,
+}
+
+impl RawDevelopSpec {
+    /// 从 core 的 RAW 段一次算出全部有效值（旋钮 + 镜头后处理）。
+    #[must_use]
+    pub fn from_effective(e: &lumicraft_core::RawEffective) -> Self {
+        Self {
+            highlight_recovery: e.highlight_recovery,
+            luminance_denoise: e.luminance_denoise,
+            color_denoise: e.color_denoise,
+            sharpen: e.sharpen,
+            vignette: e.vignette,
+            defringe: e.defringe,
+        }
+    }
+
+    /// 是否需要整图后处理（暗角/紫边）——用于让适窗缩放快路径正确退避。
+    #[must_use]
+    pub const fn needs_full_frame_postprocess(self) -> bool {
+        self.vignette > 0 || self.defringe > 0
+    }
 }
 
 impl Default for RawSettings {
@@ -44,6 +85,7 @@ impl Default for RawSettings {
             exposure_ev: 0.0,
             temperature_offset: 0.0,
             tint_offset: 0.0,
+            develop: None,
         }
     }
 }
@@ -89,6 +131,23 @@ impl RawSettings {
                         "色调偏移超出归一化区间"
                     },
                 ));
+            }
+        }
+        if let Some(develop) = self.develop {
+            for value in [
+                develop.luminance_denoise,
+                develop.color_denoise,
+                develop.sharpen,
+                develop.vignette,
+                develop.defringe,
+            ] {
+                if value > lumicraft_core::RAW_STRENGTH_MAX {
+                    return Err(IoError::with_note(
+                        Stage::Param,
+                        IoErrorCode::OutOfRange,
+                        "显影强度超出 0–100",
+                    ));
+                }
             }
         }
         Ok(())
@@ -174,6 +233,53 @@ pub struct RawAdapterInfo {
     /// 依据以核对的方向值：来自 IFD0，由适配器负责在像素里应用。
     pub exif_orientation: Option<u16>,
     pub neutral: RawNeutral,
+    /// V3-04：基础显影旋钮的可用性与本片初值（从滤镜回读）。
+    pub develop_caps: RawDevelopCaps,
+}
+
+/// V3-04：基础显影旋钮的逐片可用性与系统初值。给打开回执和建立版本写初值用。
+/// 强度百分比 0–100，由 Apple 的 0…1 量纲换算（四舍五入），保留整数精度。
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawDevelopCaps {
+    pub highlight_recovery_supported: bool,
+    pub luminance_denoise_supported: bool,
+    pub color_denoise_supported: bool,
+    pub sharpen_supported: bool,
+    pub lens_correction_supported: bool,
+    pub highlight_recovery_default: bool,
+    pub luminance_denoise_default: u8,
+    pub color_denoise_default: u8,
+    pub sharpen_default: u8,
+}
+
+impl RawDevelopCaps {
+    /// 无能力回退态：各项都不可用、初值中性。非 Apple 后端用它。
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            highlight_recovery_supported: false,
+            luminance_denoise_supported: false,
+            color_denoise_supported: false,
+            sharpen_supported: false,
+            lens_correction_supported: false,
+            highlight_recovery_default: false,
+            luminance_denoise_default: 0,
+            color_denoise_default: 0,
+            sharpen_default: 0,
+        }
+    }
+}
+
+/// Apple 的 0…1 强度量纲换算为 0–100 百分比，钳制到合法区间。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[must_use]
+pub fn amount_to_percent(amount: f32) -> u8 {
+    if !amount.is_finite() {
+        return 0;
+    }
+    // 先 clamp 到 [0,100] 再转 u8：截断与符号都由 clamp 排除，语义安全。
+    (amount * 100.0).round().clamp(0.0, 100.0) as u8
 }
 
 /// 一次显影的全部输入。字节必须是已核对身份的那一份（V03）。
@@ -400,6 +506,7 @@ mod tests {
             } else {
                 RawSettings {
                     tint_offset: value,
+                    develop: None,
                     ..RawSettings::default()
                 }
             };
@@ -412,6 +519,7 @@ mod tests {
             RawSettings {
                 temperature_offset: -1.0,
                 tint_offset: 1.0,
+                develop: None,
                 ..RawSettings::default()
             }
             .validate()
@@ -498,6 +606,7 @@ mod tests {
             RAW_BASE,
             &RawSettings {
                 tint_offset: -1.0,
+                develop: None,
                 ..RawSettings::default()
             },
         )
@@ -506,6 +615,7 @@ mod tests {
             RAW_BASE,
             &RawSettings {
                 tint_offset: 1.0,
+                develop: None,
                 ..RawSettings::default()
             },
         )
@@ -532,6 +642,7 @@ mod tests {
                 exposure_ev: 0.0,
                 temperature_offset: 0.7,
                 tint_offset: -0.4,
+                develop: None,
             },
         )
         .unwrap();
@@ -541,6 +652,7 @@ mod tests {
             exposure_ev: 0.0,
             temperature_offset: 0.7,
             tint_offset: 0.0,
+            develop: None,
         };
         let (k_after_reset, t_after_reset) = neutral_targets(RAW_BASE, &reset).unwrap();
         assert_eq!((k_after_reset, t_after_reset), (k_only, t_only));
@@ -589,5 +701,91 @@ mod tests {
             (4000, 6000)
         );
         assert_eq!(Orientation::Normal.oriented_size(6000, 4000), (6000, 4000));
+    }
+
+    /// V3-04/2.3：从 core 的有效值映射到显影旋钮规格；镜头项不混进来。
+    #[test]
+    fn v304_develop_spec_maps_core_effective() {
+        use lumicraft_core::{
+            LensCorrectionState, LensManuals, RAW_DEVELOP_SEGMENT_VERSION, RawBaseline,
+            RawDevelopSegment, RawOverrides, WhiteBalanceBasis,
+        };
+        let seg = RawDevelopSegment {
+            version: RAW_DEVELOP_SEGMENT_VERSION,
+            baseline: RawBaseline {
+                version: RAW_DEVELOP_SEGMENT_VERSION,
+                decoder_id: "uti|1".into(),
+                wb_basis: WhiteBalanceBasis::Estimated,
+                neutral_temperature: 5000.0,
+                neutral_tint: 10.0,
+                highlight_recovery: true,
+                luminance_denoise: 25,
+                color_denoise: 60,
+                sharpen: 35,
+                lens_state: LensCorrectionState::NoData,
+            },
+            overrides: RawOverrides {
+                sharpen: Some(0),
+                ..RawOverrides::default()
+            },
+            lens: LensManuals::default(),
+        };
+        let spec = RawDevelopSpec::from_effective(&seg.effective());
+        assert!(spec.highlight_recovery);
+        assert_eq!(spec.luminance_denoise, 25);
+        assert_eq!(spec.color_denoise, 60);
+        assert_eq!(spec.sharpen, 0, "显式关闭基础锐化应生效");
+    }
+
+    #[test]
+    fn v304_develop_strength_out_of_range_rejected() {
+        let e = RawSettings {
+            develop: Some(RawDevelopSpec {
+                highlight_recovery: true,
+                luminance_denoise: 101,
+                color_denoise: 0,
+                sharpen: 0,
+                ..Default::default()
+            }),
+            ..RawSettings::default()
+        };
+        assert_eq!(e.validate().unwrap_err().code(), IoErrorCode::OutOfRange);
+    }
+
+    #[test]
+    fn v304_amount_to_percent_rounds_and_clamps() {
+        assert_eq!(amount_to_percent(0.0), 0);
+        assert_eq!(amount_to_percent(0.5), 50);
+        // sharp 初值 1.0 → 100（满），不是 0
+        assert_eq!(amount_to_percent(1.0), 100);
+        assert_eq!(amount_to_percent(0.000_503_8), 0);
+        assert_eq!(amount_to_percent(-1.0), 0);
+        assert_eq!(amount_to_percent(9.0), 100);
+        assert_eq!(amount_to_percent(f32::NAN), 0);
+    }
+
+    #[test]
+    fn v304_needs_full_frame_postprocess_only_for_vignette_defringe() {
+        let none = RawDevelopSpec::default();
+        assert!(!none.needs_full_frame_postprocess());
+        let knobs_only = RawDevelopSpec {
+            luminance_denoise: 100,
+            sharpen: 100,
+            ..RawDevelopSpec::default()
+        };
+        assert!(
+            !knobs_only.needs_full_frame_postprocess(),
+            "纯旋钮仍可走缩放快路径"
+        );
+        let vignette = RawDevelopSpec {
+            vignette: 1,
+            ..RawDevelopSpec::default()
+        };
+        assert!(vignette.needs_full_frame_postprocess());
+        let defringe = RawDevelopSpec {
+            defringe: 1,
+            ..RawDevelopSpec::default()
+        };
+        assert!(defringe.needs_full_frame_postprocess());
     }
 }

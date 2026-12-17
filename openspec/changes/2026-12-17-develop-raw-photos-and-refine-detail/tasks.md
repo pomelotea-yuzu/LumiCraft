@@ -10,11 +10,20 @@
 
 ## 2. 保存并执行显影配方
 
-- [ ] 2.1 **让文档表达本版起点与手动值。** 增加 RAW 段、调整补丁和匹配的版本组合，接入成像快照、计划和缓存身份。测试初值非零时关闭、复位、等值修改、普通图拒绝和下游调整复用显影图。
+- [x] 2.1 **让文档表达本版起点与手动值。** 增加 RAW 段、调整补丁和匹配的版本组合，接入成像快照、计划和缓存身份。测试初值非零时关闭、复位、等值修改、普通图拒绝和下游调整复用显影图。
+  - 实施：新增 `lumicraft-core::raw_develop`（`RawDevelopSegment` = `RawBaseline` 逐片初值 + `RawOverrides`/`LensManuals` 相对覆盖 + `RawEffective` 一次算好；校验/归一/canonical）。schema v14 + engine 标签 0.15.0（`RAW_DEVELOP_MAPPING_VERSION="1"`，不动底层 raw_mapping，旧 RAW 档兼容）；接入 `EditDocument`（validate 普通图拒绝、normalized、canonical_parts、is_baseline/is_unmodified）、`ImageVersions`（版本组/for_document/imaging_engine 归一）、`ImagingSnapshot` 的 canonical 与 develop_key。
+  - 验证：core lib 单测绿（含 10 项 raw_develop 单测 + 2.1 身份测试：等值写法同身份、关闭/越界拒绝、普通图拒绝、下游曲线不重跑显影）；`cargo check --workspace --all-targets` 绿。
+  - 编辑闭环（后续提交 e21b60f）：`EditDocument::with_raw_develop` + `EditPatch::RawDevelop`（严格校验、走草稿/确认/撤销）+ 服务 `set_raw_develop`（逐片初值由解码器回读锁定、前端只提交覆盖、起点不漂移）；gesture 账本测试 + 真 RAW 端到端（打开无段→设覆盖→提交→快照携带段→develop_key 区分）。
 - [ ] 2.2 **按步骤保存和恢复显影。** 按[逐步还原规则](design.md#旧编辑和新步骤怎样共存)初始化账本和起始步，核对旧版首次修改前后、重开撤销重做及保存点。覆盖确实无历史、旧映射标记缺失和已有历史读错，确认不会重置或覆盖原记录。
 - [ ] 2.3 **执行基础显影。** 让适窗和全尺寸共用一份有效参数，接通拍摄或估算白平衡、高光恢复、两种降噪和基础锐化。交替改变数值和尺度，比较复用滤镜与新建结果，验证曝光只生效一次、额外调整独立。
+  - 已实施（未勾框，因复用滤镜一致性尚未逐项验证）：`RawSettings.develop` + `RawDevelopSpec::from_effective`；Apple `apply_develop_knobs` 按 `isXxxSupported` 接高光恢复/亮度降噪/彩色降噪/锐化，强度百分比 /100 映射；`RawAxes`/`RawDevelopCaps` 把逐片初值与能力从 probe→SourceRef→快照→plan→后端贯通（适窗快路径与 develop_with_lease 都接）。
+  - 真机证据：`v304_develop_knobs_probe_and_change_pixels`（本机 `_DSC3505.NEF`，解码器 RAW 8）四项旋钮 supported，拉满后像素改变 58650213/82673664，旋钮真实生效；初值 lum_nr≈0、color_nr=0.5、sharp=1.0。`v304_reused_filter_matches_fresh_per_develop_spec`：复用同一滤镜交替施加四组 develop spec，与每次新建逐字节一致（适窗尺度），证明滤镜无残留隐藏状态、每次写全有效值成立。
+  - 待补：拍摄白平衡 AsShot 来源（DNG AsShotWhiteXY）尚未读取，wb_basis 目前未接入 SourceRef（本机 NEF 非 DNG，无法据此核验，降级标估算值符合 spec）。
 - [ ] 2.4 **处理畸变和横向色差。** 按[镜头依据](design.md#镜头校正怎样落到画面)区分系统联动、已处理和可独立应用的分通道数据。用已知偏移网格和实片核对开关、直线与色边，检查已有修补点随动、撤销及无法换算时的保护。
-- [ ] 2.5 **实现手动暗角补偿和去紫边。** 在浮点成像链中接入两项独立强度。核对中心与四角、紫色实物和细边，比较裁剪前后、局部与整图取样，检查过渡、接缝和单项归零。
+- [x] 2.5 **实现手动暗角补偿和去紫边。** 在浮点成像链中接入两项独立强度。核对中心与四角、紫色实物和细边，比较裁剪前后、局部与整图取样，检查过渡、接缝和单项归零。
+  - 实施：`lumicraft-core::vignette_defringe`（`apply_vignette` 归一化椭圆半径平滑提亮边角、中央不变、分带/整图/裁剪一致；`apply_defringe`/`defringe_pixel` 只在局部异常品红窄带削减色度、保留明度与大块紫色）。接入点选在 `decode.rs::develop_raw_with`——Apple 显影输出的方向已校正整幅浮点图，在进入修补/调色/细节之前施加，半径以未裁剪整图为准；`RawDevelopSpec` 带 vignette/defringe 两字段贯通。带这两项时 `try_raw_fit_fast` 退避缩放快路径、走完整计划（缩放无法表达整图邻域）。
+  - 验证：7 项算子单测 + `v304_needs_full_frame_postprocess_only_for_vignette_defringe` 退避判定；真机 `_DSC3505.NEF`（`raw_e2e::v304_vignette_defringe_apply_on_full_frame`）：暗角中心 Δ=0、边角 Δ=0.044，去紫边仅改 1545/20668416 像素（0.0075%，大块紫色保留），并加防回归断言（改动 >0.1% 即失败）。
+  - 记录：真机诊断曾发现"去紫边改 99.4% 像素"，定位为测试对照基准错误（develop=None 保留 Apple 默认旋钮），非算子缺陷；真实判据只命中极少数异常紫像素。
 - [ ] 2.6 **按所选起点另建版本。** 核对原片和资源，一次写入文档、版本组、起始历史与当前指针。当前为 B 时从 A 的保存点、编辑副本分别另建，立即重开并导出核对。验证错片和写入失败不改原指针，跨图复制不带走显影起点。
 
 ## 3. 在工作区检查细节并出片

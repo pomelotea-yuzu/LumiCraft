@@ -108,6 +108,9 @@ pub enum EditPatch {
     /// V3-03/3.2：输入配置整体替换；`None` 为恢复自动。正交于参数与成像槽，
     /// 仅在确实改变内容身份时产生修订（同值提交由账本归一丢弃）。
     InputProfile(Option<InputProfile>),
+    /// V3-04：RAW 显影段整体替换；`None` 表示移除（回到基础显影）。
+    /// 段内逐片初值由服务层从解码器回读后构造，前端只提交覆盖意图；坏段在落地前严格校验。
+    RawDevelop(Option<lumicraft_core::RawDevelopSegment>),
     /// 当前手势的最新一笔目标；索引固定为起笔前笔迹数，更新草稿不累加。
     Liquify {
         index: usize,
@@ -1391,6 +1394,15 @@ fn apply_patch(
         }
         EditPatch::InputProfile(profile) => {
             next = next.with_input_profile(*profile);
+        }
+        EditPatch::RawDevelop(segment) => {
+            // 严格校验在归一之前；坏段（未知版本/空解码器/越界强度）即使改动很小也不落地。
+            if let Some(segment) = segment.as_ref() {
+                segment
+                    .validate()
+                    .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+            }
+            next = next.with_raw_develop(segment.clone());
         }
         EditPatch::Liquify { index, stroke } => {
             let mut slot = doc

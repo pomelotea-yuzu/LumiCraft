@@ -89,6 +89,7 @@ fn main() {
                 exposure_ev: ev,
                 temperature_offset: 0.0,
                 tint_offset: 0.0,
+                develop: None,
             },
             limits: &limits,
             exif_orientation,

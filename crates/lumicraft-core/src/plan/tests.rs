@@ -59,6 +59,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
         composition: None,
         film_style: None,
         lens_blur: None,
+        raw_develop: None,
         versions: v,
         revision: 7,
         synthetic_probe: None,
@@ -414,6 +415,96 @@ fn develop_key_ignores_crop_and_gradient_but_not_global_params() {
         cropped.canonical().len() - cropped.canonical_develop().len(),
         base.canonical().len() - base.canonical_develop().len()
     );
+}
+
+fn raw_segment(color_denoise: u8, vignette: u8) -> crate::raw_develop::RawDevelopSegment {
+    use crate::raw_develop::*;
+    RawDevelopSegment {
+        version: RAW_DEVELOP_SEGMENT_VERSION,
+        baseline: RawBaseline {
+            version: RAW_DEVELOP_SEGMENT_VERSION,
+            decoder_id: "com.nikon.raw-image|4.5.0".into(),
+            wb_basis: WhiteBalanceBasis::AsShot,
+            neutral_temperature: 5000.0,
+            neutral_tint: 11.0,
+            highlight_recovery: true,
+            luminance_denoise: 30,
+            color_denoise: 40,
+            sharpen: 20,
+            lens_state: LensCorrectionState::NoData,
+        },
+        overrides: RawOverrides {
+            color_denoise: (color_denoise != 40).then_some(color_denoise),
+            ..RawOverrides::default()
+        },
+        lens: LensManuals {
+            vignette: (vignette != 0).then_some(vignette),
+            ..LensManuals::default()
+        },
+    }
+}
+
+/// V3-04/2.1：改 RAW 显影旋钮重跑显影，改下游项仍复用完整显影图。
+#[test]
+fn v3_04_raw_develop_segment_identity() {
+    let mut base = snapshot(SourceKind::Raw, &[("exposure.ev", 1.0)]);
+    base.versions.engine = crate::RAW_DEVELOP_ENGINE_VERSION.into();
+    let mut with_seg = base.clone();
+    with_seg.raw_develop = Some(raw_segment(40, 0));
+    let key = with_seg.develop_key();
+
+    // 等值写法（显式写初值）与缺省继承得到同一身份
+    let mut equal_written = with_seg.clone();
+    equal_written.raw_develop = Some(raw_segment(40, 0));
+    assert_eq!(equal_written.develop_key(), key);
+
+    // 改基础彩色降噪：重跑显影
+    let mut denoise = with_seg.clone();
+    denoise.raw_develop = Some(raw_segment(0, 0));
+    assert_ne!(denoise.develop_key(), key, "基础降噪变了必须重显影");
+
+    // 改镜头暗角：也改变显影后的整幅工作图
+    let mut vignette = with_seg.clone();
+    vignette.raw_develop = Some(raw_segment(40, 35));
+    assert_ne!(vignette.develop_key(), key, "暗角强度变了必须重算工作图");
+
+    // 下游曲线：不重跑显影，但改成像身份
+    let mut curve = with_seg.clone();
+    curve.curves = Curves::default();
+    curve.params = params(
+        &[("exposure.ev", 1.0), ("tone.contrast", 0.3)],
+        SourceKind::Raw,
+    );
+    assert_eq!(curve.develop_key(), key, "下游对比度不得重跑 RAW 显影");
+    assert_ne!(curve.imaging_id(), with_seg.imaging_id());
+
+    // 普通图带段：develop_key 不消费（段只在 RAW 源有意义的身份里）
+    let mut ordinary = snapshot(SourceKind::Ordinary, &[]);
+    ordinary.raw_develop = Some(raw_segment(40, 0));
+    assert_eq!(
+        ordinary.develop_key(),
+        snapshot(SourceKind::Ordinary, &[]).develop_key(),
+        "普通图的显影键不得消费 RAW 段"
+    );
+}
+
+/// V3-04/2.1：新 engine 标签与 schema v14 组合可读，且不破坏旧 RAW 版本组。
+#[test]
+fn v3_04_raw_engine_version_group() {
+    let v = ImageVersions {
+        engine: crate::RAW_DEVELOP_ENGINE_VERSION.into(),
+        source_interpretation: "1".into(),
+        raw_mapping: Some("1".into()),
+        codec_policy: "2".into(),
+    };
+    assert!(v.is_supported_group());
+    assert!(v.accepts_document_schema(crate::RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION));
+    // 旧映射标记仍可读（旧 RAW 档不受影响）
+    let old = ImageVersions {
+        raw_mapping: None,
+        ..v.clone()
+    };
+    assert!(old.is_supported_group());
 }
 
 #[test]

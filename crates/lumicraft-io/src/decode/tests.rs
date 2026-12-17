@@ -81,10 +81,12 @@ fn ordinary_source_rejects_nonzero_raw_axes_but_accepts_zero() {
         RawAxes {
             temperature_offset: 0.2,
             tint_offset: 0.0,
+            develop: None,
         },
         RawAxes {
             temperature_offset: 0.0,
             tint_offset: -0.3,
+            develop: None,
         },
     ] {
         let e = working_with_axes(&source, &bytes, &Limits::default(), &plan, axes).unwrap_err();
@@ -646,4 +648,61 @@ fn v303_p3_override_keeps_two_reds_distinct_that_srgb_merges() {
         p3_gap > srgb_gap,
         "P3 应保留两红阶差异: srgb_gap={srgb_gap}, p3_gap={p3_gap} (srgb {srgb_a}/{srgb_b}, p3 {p3_a}/{p3_b})"
     );
+}
+
+/// V3-04/2.3：RAW 段从快照贯通到后端旋钮 spec——证明段不是死数据。
+#[test]
+fn v304_raw_develop_segment_flows_from_snapshot_to_backend_spec() {
+    use lumicraft_core::{
+        LensCorrectionState, ParamSet, RawDevelopSegment, RawOverrides, SourceIdentity,
+        WhiteBalanceBasis,
+    };
+    let seg = RawDevelopSegment::baseline_for(
+        "com.nikon.raw-image|4.5.0",
+        WhiteBalanceBasis::AsShot,
+        5000.0,
+        11.0,
+        true,
+        30,
+        40,
+        20,
+        LensCorrectionState::NoData,
+    );
+    let mut seg = seg;
+    seg.overrides = RawOverrides {
+        color_denoise: Some(0), // 显式关闭基础彩色降噪
+        sharpen: Some(75),
+        ..RawOverrides::default()
+    };
+    let snap = lumicraft_core::ImagingSnapshot {
+        source: SourceIdentity::new("a".repeat(64)),
+        source_kind: lumicraft_core::SourceKind::Raw,
+        params: ParamSet::new(),
+        crop: None,
+        local_regions: Vec::new(),
+        repair_spots: Vec::new(),
+        framing: lumicraft_core::Framing::NEUTRAL,
+        curves: lumicraft_core::Curves::default(),
+        color_mix: lumicraft_core::ColorMix::default(),
+        external_refs: Vec::new(),
+        local_lut: None,
+        composition: None,
+        film_style: None,
+        lens_blur: None,
+        raw_develop: Some(seg),
+        versions: lumicraft_core::ImageVersions {
+            engine: lumicraft_core::RAW_DEVELOP_ENGINE_VERSION.into(),
+            source_interpretation: "1".into(),
+            raw_mapping: Some("1".into()),
+            codec_policy: "2".into(),
+        },
+        revision: 0,
+    };
+
+    let axes = RawAxes::from_snapshot(&snap);
+    let spec = axes.develop.expect("带段的 RAW 快照必须给出后端旋钮 spec");
+    assert!(spec.highlight_recovery, "继承初值：高光恢复开");
+    assert_eq!(spec.luminance_denoise, 30, "继承初值：亮度降噪 30");
+    assert_eq!(spec.color_denoise, 0, "显式关闭：彩色降噪 0");
+    assert_eq!(spec.sharpen, 75, "显式覆盖：锐化 75");
 }

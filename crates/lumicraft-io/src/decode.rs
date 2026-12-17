@@ -384,6 +384,9 @@ fn inspect_raw(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<Sour
             make: p.meta.as_ref().and_then(|m| m.make.clone()),
             model: p.meta.as_ref().and_then(|m| m.model.clone()),
             native_size: info.native_size,
+            develop_caps: info.develop_caps,
+            neutral: info.neutral,
+            wb_basis: lumicraft_core::WhiteBalanceBasis::Estimated,
         }),
         versions: raw_versions(),
         input_profile: None,
@@ -755,6 +758,7 @@ pub fn snapshot_for(
         composition: None,
         film_style: None,
         lens_blur: None,
+        raw_develop: None,
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
             // V3-03/3.2：手动指定的输入配置进入解释版本，因而进入成像身份与底图缓存键。
@@ -793,6 +797,8 @@ pub fn snapshot_with_document(
     snapshot.film_style = document.film_style;
     // C21：镜头虚化段随确认文档进快照；深度对象由服务按引用绑定，算子身份下游追加。
     snapshot.lens_blur.clone_from(&document.lens_blur);
+    // V3-04：RAW 显影段随确认文档进快照，预览与导出共用同一份显影配方。
+    snapshot.raw_develop.clone_from(&document.raw_develop);
     // 存档引擎标签只随实际待写文档派生，零强度有槽也算新版本；成像／显影身份
     // 不消费这个标签，LUT 步骤另行追加算子身份。
     snapshot.versions = snapshot.versions.for_document(document);
@@ -824,10 +830,13 @@ pub fn exposure_plan(source: &SourceRef, ev: f32) -> Result<ExposurePlan, IoErro
 pub struct RawAxes {
     pub temperature_offset: f32,
     pub tint_offset: f32,
+    /// V3-04：从 RAW 段算出的基础显影旋钮有效值。缺省保持 V3-01 三轴行为。
+    pub develop: Option<crate::raw::RawDevelopSpec>,
 }
 
 impl RawAxes {
-    /// 从快照的已冻结参数取两轴。缺少键按默认零值读（键已由 `ParamSet` 校验）。
+    /// 从快照的已冻结参数取两轴，并从 RAW 段取基础显影旋钮。
+    /// 缺少键按默认零值读（键已由 `ParamSet` 校验）。
     #[must_use]
     pub fn from_snapshot(snapshot: &lumicraft_core::ImagingSnapshot) -> Self {
         use lumicraft_core::ParamKey;
@@ -838,6 +847,10 @@ impl RawAxes {
             tint_offset: snapshot
                 .params
                 .f32(&ParamKey::new(lumicraft_core::Domain::Color, "tint")),
+            develop: snapshot
+                .raw_develop
+                .as_ref()
+                .map(|seg| crate::raw::RawDevelopSpec::from_effective(&seg.effective())),
         }
     }
 
@@ -846,6 +859,7 @@ impl RawAxes {
             exposure_ev: 0.0,
             temperature_offset: self.temperature_offset,
             tint_offset: self.tint_offset,
+            develop: None,
         };
         settings.validate()?;
         if source_kind == lumicraft_core::SourceKind::Ordinary
@@ -925,6 +939,7 @@ pub fn working_with_axes(
                     exposure_ev: plan.develop_exposure().unwrap_or(0.0),
                     temperature_offset: axes.temperature_offset,
                     tint_offset: axes.tint_offset,
+                    develop: axes.develop,
                 },
             )
         }
@@ -957,6 +972,9 @@ fn develop_raw_with(
             ));
         }
     };
+    // V3-04：暗角/紫边是跨平台 CPU 后处理，须在全尺寸、方向已校正的整幅图上施加
+    // （邻域语义与半径都以未裁剪整图为准）。先取出配方，settings 随后 move 给后端。
+    let postprocess = settings.develop;
     let req = RawRequest {
         bytes,
         container: source.container,
@@ -981,7 +999,14 @@ fn develop_raw_with(
             "显影结论与源结论不一致",
         ));
     }
-    Ok(out.image)
+    let mut image = out.image;
+    if let Some(spec) = postprocess {
+        // 半径/中心以未裁剪整图为准：这里出图即整图（无裁剪），origin=(0,0)。
+        let (w, h) = (image.width(), image.height());
+        lumicraft_core::apply_vignette(image.as_slice_mut(), w, h, w, h, spec.vignette, 0, 0);
+        lumicraft_core::apply_defringe(image.as_slice_mut(), w, h, spec.defringe);
+    }
+    Ok(image)
 }
 
 fn profile_from_bytes(bytes: &[u8], container: Container) -> Result<RgbProfile, IoError> {

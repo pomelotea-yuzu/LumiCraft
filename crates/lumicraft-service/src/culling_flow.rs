@@ -314,6 +314,7 @@ impl EditorService {
         let axes = lumicraft_io::RawAxes {
             temperature_offset: 0.0,
             tint_offset: 0.0,
+            develop: None,
         };
         let working = lumicraft_io::working_with_axes(&source, &verified, limits, &exposure, axes)
             .map_err(ServiceError::Io)?;

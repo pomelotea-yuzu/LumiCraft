@@ -109,6 +109,7 @@ impl ImageVersions {
                 | crate::COMPOSITION_ENGINE_VERSION
                 | crate::FILM_ENGINE_VERSION
                 | crate::LENS_ENGINE_VERSION
+                | crate::RAW_DEVELOP_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -161,6 +162,9 @@ impl ImageVersions {
             }
             crate::FILM_DOCUMENT_SCHEMA_VERSION => self.engine == crate::FILM_ENGINE_VERSION,
             crate::LENS_DOCUMENT_SCHEMA_VERSION => self.engine == crate::LENS_ENGINE_VERSION,
+            crate::RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::RAW_DEVELOP_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -172,7 +176,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.lens_blur.is_some() {
+            if document.raw_develop.is_some() {
+                crate::RAW_DEVELOP_ENGINE_VERSION.to_string()
+            } else if document.lens_blur.is_some() {
                 crate::LENS_ENGINE_VERSION.to_string()
             } else if document.film_style.is_some() {
                 crate::FILM_ENGINE_VERSION.to_string()
@@ -252,6 +258,9 @@ pub struct ImagingSnapshot {
     /// C21：当前方案的镜头虚化段（确认深度引用、焦点、强度）。只存设置，
     /// 不进显影键；深度对象本体与算子身份由窄编译入口在下游追加。
     pub lens_blur: Option<crate::LensBlurSlot>,
+    /// V3-04：RAW 显影段（本版初值 + 手动覆盖）。只有 RAW 源可带。
+    /// 逐片初值与有效显影项进成像身份与显影键；改变了显影像素，故两者都消费。
+    pub raw_develop: Option<crate::raw_develop::RawDevelopSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -719,6 +728,7 @@ impl ImagingSnapshot {
                 | crate::COMPOSITION_ENGINE_VERSION
                 | crate::FILM_ENGINE_VERSION
                 | crate::LENS_ENGINE_VERSION
+                | crate::RAW_DEVELOP_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -817,6 +827,10 @@ impl ImagingSnapshot {
         {
             parts.extend(slot.canonical());
         }
+        // V3-04：RAW 显影段的逐片初值与有效显影项进成像身份。
+        if let Some(seg) = self.raw_develop.as_ref() {
+            parts.extend(seg.canonical());
+        }
         parts
     }
 
@@ -903,6 +917,11 @@ impl ImagingSnapshot {
         if self.source_kind == SourceKind::Raw {
             parts.push("raw_mapping".to_string());
             parts.push(self.versions.raw_mapping.clone().unwrap_or_default());
+            // V3-04：显影旋钮改变工作图像素，逐片初值与有效值都进显影键。
+            // 只改下游项（曲线/LUT/显示目标/倍率）时这一段不变，完整显影图仍可复用。
+            if let Some(seg) = self.raw_develop.as_ref() {
+                parts.extend(seg.develop_canonical());
+            }
         }
         for key in develop_param_keys(self.source_kind) {
             if let Some((_, value)) = self.params.iter().find(|(k, _)| k == key) {

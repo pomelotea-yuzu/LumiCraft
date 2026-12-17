@@ -797,6 +797,7 @@ mod c31_tiled_tests {
             composition: None,
             film_style: None,
             lens_blur: None,
+            raw_develop: None,
             versions: lumicraft_core::ImageVersions {
                 engine: lumicraft_core::ENGINE_VERSION.into(),
                 source_interpretation: "1".into(),

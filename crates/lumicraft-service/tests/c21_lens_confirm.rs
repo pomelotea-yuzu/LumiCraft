@@ -252,6 +252,7 @@ fn confirmed_depth_resolves_to_lens_plan_step() {
         composition: None,
         film_style: None,
         lens_blur: doc.lens_blur.clone(),
+        raw_develop: None,
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.into(),
             source_interpretation: "1".into(),

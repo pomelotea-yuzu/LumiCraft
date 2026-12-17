@@ -1085,6 +1085,71 @@ impl EditorService {
         Ok(())
     }
 
+    /// V3-04：设置 RAW 显影段的手动覆盖（基础恢复/降噪/锐化 + 镜头/暗角/紫边）。
+    ///
+    /// 逐片初值由服务从当前会话的解码器回读后锁定，前端只提交覆盖意图：
+    /// 若该版本已有段则沿用其初值（起点不漂移），否则新建段并写入回读初值。
+    /// 覆盖经账本草稿走同一套确认/撤销路径；坏值（未知段版本/越界强度）不落地。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、源不是 RAW、源未带显影能力、值越界或账本拒绝时返回对应错误。
+    pub fn set_raw_develop(
+        &self,
+        overrides: lumicraft_core::RawOverrides,
+        lens: lumicraft_core::LensManuals,
+    ) -> Result<(), ServiceError> {
+        use lumicraft_core::RawDevelopSegment;
+        self.invalidate_trial();
+        let mut state = lock(&self.state)?;
+        // 先克隆出 RAW 诊断信息再取 ledger 可变借用，避免同一次 state 借用的别名冲突。
+        let raw = state
+            .session
+            .as_ref()
+            .ok_or(ServiceError::NoSession)?
+            .source
+            .raw
+            .clone()
+            .ok_or(ServiceError::Fault("raw_develop.not_raw"))?;
+        let caps = raw.develop_caps;
+
+        // 起点锁定：已有段沿用其 baseline，避免重开后系统默认值变化导致起点漂移。
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        let baseline = ledger.confirmed().raw_develop.as_ref().map_or_else(
+            || lumicraft_core::RawBaseline {
+                version: lumicraft_core::RAW_DEVELOP_SEGMENT_VERSION,
+                decoder_id: format!("{}|{}", raw.uti, raw.decoder_version),
+                wb_basis: raw.wb_basis,
+                neutral_temperature: raw.neutral.temperature,
+                neutral_tint: raw.neutral.tint,
+                highlight_recovery: caps.highlight_recovery_default,
+                luminance_denoise: caps.luminance_denoise_default,
+                color_denoise: caps.color_denoise_default,
+                sharpen: caps.sharpen_default,
+                // 本机未提供可独立应用的镜头数据证据时保守取 NoData，横向色差不自动开。
+                lens_state: lumicraft_core::LensCorrectionState::NoData,
+            },
+            |seg| seg.baseline.clone(),
+        );
+
+        // 只保留与继承值不同的覆盖；等值写法归一后不制造假修订。
+        let segment = RawDevelopSegment {
+            version: lumicraft_core::RAW_DEVELOP_SEGMENT_VERSION,
+            baseline,
+            overrides,
+            lens,
+        }
+        .normalized();
+        segment
+            .validate()
+            .map_err(|_| ServiceError::Fault("raw_develop.invalid"))?;
+
+        let patch = EditPatch::RawDevelop(Some(segment));
+        let draft = ledger.apply_implicit(&[patch])?;
+        state.draft = draft.global.clone();
+        Ok(())
+    }
+
     /// 当前已确认的成像快照（导出与预览的唯一入口）。
     #[must_use]
     pub fn committed(&self) -> Option<ImagingSnapshot> {
@@ -2586,8 +2651,21 @@ impl EditorService {
             exposure_ev: ev.exposure_ev,
             temperature_offset: ev.temperature,
             tint_offset: ev.tint,
+            develop: plan
+                .snapshot
+                .raw_develop
+                .as_ref()
+                .map(|seg| lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())),
         };
         settings.validate()?;
+        // V3-04：暗角/紫边须在整幅浮点图上以未裁剪坐标施加（邻域与半径语义），
+        // 缩放显影无法表达它们；此时退避到完整计划（全尺寸显影→算子→取样到适窗）。
+        if settings
+            .develop
+            .is_some_and(lumicraft_io::raw::RawDevelopSpec::needs_full_frame_postprocess)
+        {
+            return Ok(None);
+        }
         let exif_orientation = match source.orientation {
             OrientationState::Missing => None,
             OrientationState::Declared(o) => Some(o.exif_value()),
@@ -2752,16 +2830,21 @@ impl EditorService {
         // 上游 EV 与 RAW 两轴都从计划一次性取出：缓存键与显影参数同源。
         let upstream = plan.develop_inputs();
         let exposure = exposure_plan(source, upstream.exposure_ev)?;
-        let axes = match source.source_kind() {
-            lumicraft_core::SourceKind::Raw => RawAxes {
-                temperature_offset: upstream.temperature,
-                tint_offset: upstream.tint,
-            },
-            lumicraft_core::SourceKind::Ordinary => RawAxes {
-                temperature_offset: 0.0,
-                tint_offset: 0.0,
-            },
-        };
+        let axes =
+            match source.source_kind() {
+                lumicraft_core::SourceKind::Raw => RawAxes {
+                    temperature_offset: upstream.temperature,
+                    tint_offset: upstream.tint,
+                    develop: plan.snapshot.raw_develop.as_ref().map(|seg| {
+                        lumicraft_io::raw::RawDevelopSpec::from_effective(&seg.effective())
+                    }),
+                },
+                lumicraft_core::SourceKind::Ordinary => RawAxes {
+                    temperature_offset: 0.0,
+                    tint_offset: 0.0,
+                    develop: None,
+                },
+            };
         let image = working_with_axes(
             source,
             bytes,

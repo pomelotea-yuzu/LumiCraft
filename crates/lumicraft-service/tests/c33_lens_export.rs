@@ -170,6 +170,7 @@ fn reference(plan: &RenderPlan, source: &SourceRef, bytes: &VerifiedBytes) -> lu
     let axes = RawAxes {
         temperature_offset: develop.temperature,
         tint_offset: develop.tint,
+        develop: None,
     };
     let working = working_with_axes(source, bytes, &Limits::default(), &exposure, axes)
         .expect("reference working");

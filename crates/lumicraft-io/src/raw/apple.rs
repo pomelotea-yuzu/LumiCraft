@@ -306,6 +306,29 @@ fn render_opened(
     )
 }
 
+/// V3-04：把基础显影旋钮写到 `CIRAWFilter`。百分比线性映射到 Apple 的 0…1 量纲；
+/// 每项先看系统是否声明支持，不支持就不写（不制造"滑杆能动却无效"的假象）。
+/// 任一项写入失败都不渲染错误——旋钮是可选增强，失败时其余配方仍然有效。
+#[expect(unsafe_code, reason = "对 CIRAWFilter 的调用只在 Apple 适配器内")]
+fn apply_develop_knobs(opened: &Opened, develop: super::RawDevelopSpec) {
+    let filter = &opened.filter;
+    let unit = |percent: u8| f32::from(percent) / f32::from(lumicraft_core::RAW_STRENGTH_MAX);
+    unsafe {
+        if filter.isHighlightRecoverySupported() {
+            filter.setHighlightRecoveryEnabled(develop.highlight_recovery);
+        }
+        if filter.isLuminanceNoiseReductionSupported() {
+            filter.setLuminanceNoiseReductionAmount(unit(develop.luminance_denoise));
+        }
+        if filter.isColorNoiseReductionSupported() {
+            filter.setColorNoiseReductionAmount(unit(develop.color_denoise));
+        }
+        if filter.isSharpnessSupported() {
+            filter.setSharpnessAmount(unit(develop.sharpen));
+        }
+    }
+}
+
 /// 与 `render_opened` 同一份渲染语义，但复用调用方传入的 `CIContext`，且只接收
 /// 渲染真正需要的参数（不碰 `VerifiedBytes`——字节已随滤镜进入 `Opened`）。
 /// 供串行复用 worker 与\"复用收益\"诊断共用。
@@ -332,6 +355,11 @@ fn render_opened_with_context(
             opened.filter.setNeutralTint(target_tint);
         }
         // 回读实际生效值：请求值与滤镜值不等必须能被看见（V09 的单轴复位判据依赖它）
+        // V3-04：基础显影旋钮。只在 develop 给出时施加；可用性由后端逐项核对，
+        // 不支持的项不写（避免用无效设置污染滤镜），其余项照常生效。
+        if let Some(develop) = settings.develop {
+            apply_develop_knobs(opened, develop);
+        }
         let exposure_applied = unsafe { opened.filter.exposure() };
         let neutral_applied = RawNeutral {
             temperature: unsafe { opened.filter.neutralTemperature() },
@@ -432,6 +460,8 @@ struct Opened {
     expected: (u32, u32),
     exif_orientation: Option<u16>,
     neutral: RawNeutral,
+    /// 滤镜刚建好、未施加用户设置时的能力/初值（不能被后续旋钮写入污染）。
+    develop_caps: super::RawDevelopCaps,
 }
 
 #[expect(
@@ -468,6 +498,22 @@ impl Opened {
             temperature: unsafe { filter.neutralTemperature() },
             tint: unsafe { filter.neutralTint() },
         };
+        // V3-04：在施加任何用户设置之前回读能力与系统初值。
+        let develop_caps = unsafe {
+            super::RawDevelopCaps {
+                highlight_recovery_supported: filter.isHighlightRecoverySupported(),
+                luminance_denoise_supported: filter.isLuminanceNoiseReductionSupported(),
+                color_denoise_supported: filter.isColorNoiseReductionSupported(),
+                sharpen_supported: filter.isSharpnessSupported(),
+                lens_correction_supported: filter.isLensCorrectionSupported(),
+                highlight_recovery_default: filter.isHighlightRecoveryEnabled(),
+                luminance_denoise_default: super::amount_to_percent(
+                    filter.luminanceNoiseReductionAmount(),
+                ),
+                color_denoise_default: super::amount_to_percent(filter.colorNoiseReductionAmount()),
+                sharpen_default: super::amount_to_percent(filter.sharpnessAmount()),
+            }
+        };
         Ok(Self {
             filter,
             uti,
@@ -476,6 +522,7 @@ impl Opened {
             expected,
             exif_orientation: req.exif_orientation,
             neutral,
+            develop_caps,
         })
     }
 
@@ -487,6 +534,7 @@ impl Opened {
             rendered_size: self.expected,
             exif_orientation: self.exif_orientation,
             neutral: self.neutral,
+            develop_caps: self.develop_caps,
         }
     }
 }
@@ -913,5 +961,138 @@ mod tests {
         let samples = row_samples(6001).unwrap();
         assert!(samples >= 6001 * 4, "不得小于紧凑行长");
         assert_eq!(samples * 4, 96_064);
+    }
+
+    /// V3-04/1.3+2.3 真机诊断：登记本机 NEF 的基础显影旋钮可用性与初值，
+    /// 并验证设置非零旋钮后出帧确实改变像素（证明不是"滑杆能拖却无效"）。
+    #[test]
+    #[allow(clippy::float_cmp)]
+    #[expect(unsafe_code, reason = "直接读 CIRAWFilter 能力/初值并渲染对照")]
+    #[ignore = "需要本机 RAW 样片，且登记值受解码器版本影响"]
+    fn v304_develop_knobs_probe_and_change_pixels() {
+        use super::super::RawDevelopSpec;
+        let limits = Limits::default();
+        let bytes = real_nef();
+        let rq = request(&bytes, &limits);
+        let opened = Opened::open(&rq).expect("open NEF");
+        let f = &opened.filter;
+        unsafe {
+            println!(
+                "decoder={} highlight_supported={} lum_nr_supported={} color_nr_supported={} sharp_supported={} lens_supported={}",
+                opened.decoder_version,
+                f.isHighlightRecoverySupported(),
+                f.isLuminanceNoiseReductionSupported(),
+                f.isColorNoiseReductionSupported(),
+                f.isSharpnessSupported(),
+                f.isLensCorrectionSupported(),
+            );
+            println!(
+                "baseline lum_nr={} color_nr={} sharp={}",
+                f.luminanceNoiseReductionAmount(),
+                f.colorNoiseReductionAmount(),
+                f.sharpnessAmount(),
+            );
+        }
+
+        // 默认（只有曝光/白平衡）出帧
+        let base_req = RawRequest {
+            settings: RawSettings::default(),
+            ..rq
+        };
+        let base = render_opened(&opened, &base_req, 1.0).expect("render base");
+
+        // 施加显影旋钮：亮度降噪拉满、彩色降噪拉满、锐化拉满、关高光恢复
+        let spec = RawDevelopSpec {
+            highlight_recovery: false,
+            luminance_denoise: 100,
+            color_denoise: 100,
+            sharpen: 100,
+            ..Default::default()
+        };
+        let knobs_req = RawRequest {
+            settings: RawSettings {
+                develop: Some(spec),
+                ..RawSettings::default()
+            },
+            ..rq
+        };
+        let changed = render_opened(&opened, &knobs_req, 1.0).expect("render knobs");
+
+        let a = base.image.as_slice();
+        let b = changed.image.as_slice();
+        assert_eq!(a.len(), b.len());
+        let diff = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        println!("V3-04 旋钮改变像素数 = {diff} / {}", a.len());
+        assert!(diff > 0, "显影旋钮必须真实改变像素，不能只是可拖的装饰");
+    }
+
+    /// V3-04/2.3：复用同一 filter 交替改基础显影旋钮，必须与每次新建 filter 逐字节一致。
+    /// 这验证 `apply_develop_knobs` 每次写全所有受支持旋钮（含关闭/归零），滤镜无残留隐藏状态。
+    #[test]
+    #[allow(clippy::float_cmp)]
+    #[ignore = "需要本机 RAW 样片；全尺寸渲染较慢"]
+    fn v304_reused_filter_matches_fresh_per_develop_spec() {
+        use super::super::RawDevelopSpec;
+        let limits = Limits::default();
+        let bytes = real_nef();
+        let scale = 1280.0_f32 / 5568.0_f32;
+        let specs = [
+            RawDevelopSpec {
+                highlight_recovery: true,
+                luminance_denoise: 0,
+                color_denoise: 0,
+                sharpen: 0,
+                ..Default::default()
+            },
+            RawDevelopSpec {
+                highlight_recovery: false,
+                luminance_denoise: 60,
+                color_denoise: 80,
+                sharpen: 30,
+                ..Default::default()
+            },
+            RawDevelopSpec {
+                highlight_recovery: true,
+                luminance_denoise: 100,
+                color_denoise: 0,
+                sharpen: 100,
+                ..Default::default()
+            },
+            RawDevelopSpec {
+                highlight_recovery: false,
+                luminance_denoise: 0,
+                color_denoise: 50,
+                sharpen: 0,
+                ..Default::default()
+            },
+        ];
+        let req_for = |spec: RawDevelopSpec| RawRequest {
+            bytes: &bytes,
+            container: probe::probe(bytes.bytes()).container,
+            settings: RawSettings {
+                develop: Some(spec),
+                ..RawSettings::default()
+            },
+            limits: &limits,
+            exif_orientation: Some(1),
+        };
+
+        let reused = Opened::open(&req_for(specs[0])).expect("open reused");
+        let mut reused_outputs = Vec::new();
+        for spec in specs {
+            let r = req_for(spec);
+            let out = render_opened(&reused, &r, scale).expect("render reused");
+            reused_outputs.push(out.image.as_slice().to_vec());
+        }
+        for (i, spec) in specs.iter().enumerate() {
+            let fresh = Opened::open(&req_for(*spec)).expect("open fresh");
+            let r = req_for(*spec);
+            let out = render_opened(&fresh, &r, scale).expect("render fresh");
+            assert_eq!(
+                reused_outputs[i],
+                out.image.as_slice(),
+                "develop spec#{i} ({spec:?}) 复用与新建输出不一致——滤镜有残留状态"
+            );
+        }
     }
 }

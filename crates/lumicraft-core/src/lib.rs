@@ -32,9 +32,11 @@ pub mod op;
 pub mod param;
 pub mod pipeline;
 pub mod plan;
+pub mod raw_develop;
 pub mod repair;
 pub mod skin;
 pub mod tiles;
+pub mod vignette_defringe;
 pub mod warp;
 pub mod warp_metrics;
 pub mod work;
@@ -156,6 +158,12 @@ pub use plan::{
     SourceIdentity, StepContract, TargetDescription, TargetError, digest,
     ordinary_white_balance_gains,
 };
+pub use raw_develop::{
+    LensCorrectionState, LensManuals, RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION,
+    RAW_DEVELOP_ENGINE_VERSION, RAW_DEVELOP_MAPPING_VERSION, RAW_DEVELOP_SEGMENT_VERSION,
+    RAW_STRENGTH_MAX, RawBaseline, RawDevelopError, RawDevelopSegment, RawEffective, RawOverrides,
+    WhiteBalanceBasis,
+};
 pub use repair::{
     DEFAULT_REPAIR_RADIUS, MAX_REPAIR_RADIUS, MAX_REPAIR_SPOTS, MIN_REPAIR_RADIUS, RepairSpot,
     RepairSpotId, canonical_spots, validate_spots,
@@ -171,6 +179,7 @@ pub use tiles::{
     input_footprint_for, plan_stroke_signature, prefix_dependencies, region_local_signature,
     stroke_footprint, target_dependencies, tile_grid_for, tile_signature,
 };
+pub use vignette_defringe::{apply_defringe, apply_vignette, defringe_pixel, vignette_gain};
 pub use warp::{
     LiquifyStroke, WARP_FEATURE_COUNT, WARP_ITERATION_EPSILON, WARP_LIPSCHITZ_LIMIT,
     WARP_MAX_ANCHORS, WARP_MAX_ITERATIONS, WARP_MAX_STROKE_POINTS, WARP_MAX_STROKES,

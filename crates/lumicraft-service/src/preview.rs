@@ -629,6 +629,7 @@ mod tests {
             composition: None,
             film_style: None,
             lens_blur: None,
+            raw_develop: None,
             versions: lumicraft_core::ImageVersions {
                 engine: "0.1.0".into(),
                 source_interpretation: "1".into(),

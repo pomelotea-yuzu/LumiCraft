@@ -1551,3 +1551,72 @@ fn v303_input_profile_patch_creates_one_revision_and_restores() {
         Some(InputProfile::DisplayP3)
     );
 }
+
+// ===== V3-04：RAW 显影段补丁经账本落步 =====
+
+fn raw_seg(color_denoise: u8) -> lumicraft_core::RawDevelopSegment {
+    use lumicraft_core::{LensCorrectionState, RawOverrides, WhiteBalanceBasis};
+    let mut seg = lumicraft_core::RawDevelopSegment::baseline_for(
+        "com.nikon.raw-image|4.5.0",
+        WhiteBalanceBasis::AsShot,
+        5000.0,
+        11.0,
+        true,
+        30,
+        40,
+        20,
+        LensCorrectionState::NoData,
+    );
+    if color_denoise != 40 {
+        seg.overrides = RawOverrides {
+            color_denoise: Some(color_denoise),
+            ..RawOverrides::default()
+        };
+    }
+    seg
+}
+
+#[test]
+fn v304_raw_develop_patch_commits_and_restores() {
+    use super::EditPatch;
+    let mut l = ledger();
+    let base_key = l.confirmed().content_key();
+    assert!(l.confirmed().raw_develop.is_none());
+
+    // 首次建段：一次提交产生一步，内容身份改变
+    let token = l.begin_gesture().unwrap();
+    l.apply(token, &[EditPatch::RawDevelop(Some(raw_seg(0)))])
+        .unwrap();
+    let out = l.commit(token).unwrap();
+    assert!(matches!(out, CommitOutcome::Committed { .. }));
+    let seg = l.confirmed().raw_develop.clone().unwrap();
+    assert_eq!(seg.effective().color_denoise, 0, "显式关闭基础彩色降噪");
+    assert_eq!(seg.effective().luminance_denoise, 30, "其余继承初值");
+    assert_ne!(l.confirmed().content_key(), base_key);
+
+    // 同值再提交：归一后不产生新修订
+    let token = l.begin_gesture().unwrap();
+    l.apply(token, &[EditPatch::RawDevelop(Some(raw_seg(0)))])
+        .unwrap();
+    assert!(matches!(
+        l.commit(token).unwrap(),
+        CommitOutcome::Unchanged { .. }
+    ));
+
+    // 撤销：回到无段基线
+    let restored = l.undo().unwrap();
+    assert!(restored.document.raw_develop.is_none());
+    assert_eq!(restored.document.content_key(), base_key);
+}
+
+#[test]
+fn v304_raw_develop_patch_rejects_bad_segment() {
+    use super::EditPatch;
+    let mut l = ledger();
+    let mut bad = raw_seg(0);
+    bad.version = 99; // 未知段版本
+    let token = l.begin_gesture().unwrap();
+    assert!(l.apply(token, &[EditPatch::RawDevelop(Some(bad))]).is_err());
+    l.cancel(token).unwrap();
+    assert!(l.confirmed().raw_develop.is_none());
+}

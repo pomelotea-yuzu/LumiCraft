@@ -223,6 +223,10 @@ pub enum DocumentError {
     Film(crate::FilmError),
     /// C21：镜头虚化段不合法（未知段版本、坐标/焦深/强度越界）。
     Lens(crate::LensError),
+    /// V3-04：RAW 显影段不合法（未知段版本、空解码器、非有限中性基准、强度越界）。
+    RawDevelop(crate::raw_develop::RawDevelopError),
+    /// V3-04：普通图带了 RAW 显影段。
+    RawDevelopNotApplicable,
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -270,6 +274,8 @@ impl fmt::Display for DocumentError {
             Self::Warp(error) => write!(f, "warp.{error}"),
             Self::Film(error) => write!(f, "{error}"),
             Self::Lens(error) => write!(f, "{error}"),
+            Self::RawDevelop(error) => write!(f, "{error}"),
+            Self::RawDevelopNotApplicable => f.write_str("raw_develop.not_applicable"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -931,6 +937,10 @@ pub struct EditDocument {
     /// 进入内容身份但不改变 schema 派生。仅对需要假定的 JPEG 有意义。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_profile: Option<InputProfile>,
+    /// V3-04：RAW 显影段（本版初值 + 手动覆盖）。仅 RAW 源可带，普通图带段在校验时拒绝。
+    /// 带合法段时写 schema v14；段内容进入内容与成像身份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_develop: Option<crate::raw_develop::RawDevelopSegment>,
 }
 
 impl Default for EditDocument {
@@ -952,6 +962,7 @@ impl Default for EditDocument {
             film_style: None,
             lens_blur: None,
             input_profile: None,
+            raw_develop: None,
         }
     }
 }
@@ -984,6 +995,7 @@ impl EditDocument {
             && self.film_style.is_none()
             && self.lens_blur.is_none()
             && self.input_profile.is_none()
+            && self.raw_develop.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1058,12 +1070,29 @@ impl EditDocument {
         self
     }
 
+    /// V3-04：整体替换 RAW 显影段；`None` 表示移除（回到基础显影）。
+    ///
+    /// 带段时写 schema v14；段内版本、解码器、中性基准与强度由段自身校验保证，
+    /// 但本 setter 只做整段替换，调用方须在写入前用 [`raw_develop::RawDevelopSegment::validate`]
+    /// 校验。同步刷新 schema 标签。
+    #[must_use]
+    pub fn with_raw_develop(
+        mut self,
+        segment: Option<crate::raw_develop::RawDevelopSegment>,
+    ) -> Self {
+        self.raw_develop = segment;
+        self.schema = self.effective_schema();
+        self
+    }
+
     /// 这份文档实际应写的 schema：含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，
     /// 含主体／天空自动区 v10，含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，
     /// 有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.lens_blur.is_some() {
+        if self.raw_develop.is_some() {
+            crate::RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION
+        } else if self.lens_blur.is_some() {
             crate::LENS_DOCUMENT_SCHEMA_VERSION
         } else if self.film_style.is_some() {
             crate::FILM_DOCUMENT_SCHEMA_VERSION
@@ -1119,6 +1148,13 @@ impl EditDocument {
     pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), DocumentError> {
         if self.schema != self.effective_schema() {
             return Err(DocumentError::UnsupportedSchema(self.schema));
+        }
+        // V3-04：RAW 显影段先严格校验（版本/字段/强度），普通图带段一律拒绝。
+        if let Some(seg) = self.raw_develop.as_ref() {
+            seg.validate().map_err(DocumentError::RawDevelop)?;
+            if source != SourceKind::Raw {
+                return Err(DocumentError::RawDevelopNotApplicable);
+            }
         }
         // C21：镜头虚化段先严格校验（版本/字段），再谈旁路；未知版本即使全关也拒绝。
         if let Some(slot) = self.lens_blur.as_ref() {
@@ -1221,6 +1257,11 @@ impl EditDocument {
             self.crop = None;
         }
         self.curves = self.curves.normalized();
+        // V3-04：RAW 段即便没有手动覆盖也要保留（它锁定逐片初值），只移除等值覆盖。
+        // 归一后 schema 不变（段仍在），但内容身份不会因写法不同产生假修订。
+        if let Some(seg) = self.raw_develop.take() {
+            self.raw_develop = Some(seg.normalized());
+        }
         // C21：镜头虚化整段初值归一为缺段；schema 标签随之回落。
         if self.lens_blur.is_some() {
             self.lens_blur = self.lens_blur.and_then(crate::LensBlurSlot::normalized);
@@ -1271,6 +1312,9 @@ impl EditDocument {
             && normalized.skin.is_none()
             && normalized.makeup.is_none()
             && normalized.film_style.is_none()
+            // V3-04：RAW 段在首次有效编辑时创建（见 design §旧编辑和新步骤怎样共存）；
+            // 段存在即表示已锁定起点，算已修改。
+            && normalized.raw_develop.is_none()
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -1335,6 +1379,9 @@ impl EditDocument {
         }
         if let Some(slot) = self.lens_blur.as_ref() {
             parts.extend(slot.canonical());
+        }
+        if let Some(seg) = self.raw_develop.as_ref() {
+            parts.extend(seg.canonical());
         }
         parts
     }
@@ -1520,6 +1567,7 @@ impl C06Document {
             film_style: None,
             lens_blur: None,
             input_profile: None,
+            raw_develop: None,
         }
     }
 }
@@ -1600,6 +1648,7 @@ impl PreviousDocument {
             film_style: None,
             lens_blur: None,
             input_profile: None,
+            raw_develop: None,
         }
     }
 }

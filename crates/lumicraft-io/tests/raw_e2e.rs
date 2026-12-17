@@ -31,7 +31,7 @@ use lumicraft_io::{
     AppliedBy, ColorLabel, Container, DEFAULT_MAX_SOURCE_BYTES, IoErrorCode, Limits,
     OrientationState, RawDeveloper, RawFlavor, RawRequest, RawSettings, ReadOnlyInput,
     VerifiedBytes, exposure_plan, inspect, neutral_targets, normalize_with, platform_developer,
-    working_with_exposure,
+    working_with_axes, working_with_exposure,
 };
 
 /// 登记文件里每份样片的代号与 IFD0 方向（本机独立核对的结论）。
@@ -402,6 +402,7 @@ fn raw_axis_mapping_moves_pixels_in_the_promised_direction() {
                 exposure_ev: 0.0,
                 temperature_offset: off,
                 tint_offset: 0.0,
+                develop: None,
             },
         );
         let magenta = develop_at(
@@ -411,6 +412,7 @@ fn raw_axis_mapping_moves_pixels_in_the_promised_direction() {
                 exposure_ev: 0.0,
                 temperature_offset: 0.0,
                 tint_offset: off,
+                develop: None,
             },
         );
         rb.push((off, chroma(&warm).0));
@@ -460,6 +462,7 @@ fn single_axis_reset_and_full_reset_are_exact() {
             exposure_ev: 0.0,
             temperature_offset: 0.6,
             tint_offset: 0.0,
+            develop: None,
         },
     );
     let both = develop_at(
@@ -469,6 +472,7 @@ fn single_axis_reset_and_full_reset_are_exact() {
             exposure_ev: 0.0,
             temperature_offset: 0.6,
             tint_offset: 0.4,
+            develop: None,
         },
     );
     let back = develop_at(
@@ -478,6 +482,7 @@ fn single_axis_reset_and_full_reset_are_exact() {
             exposure_ev: 0.0,
             temperature_offset: 0.6,
             tint_offset: 0.0,
+            develop: None,
         },
     );
     assert_ne!(
@@ -498,6 +503,7 @@ fn single_axis_reset_and_full_reset_are_exact() {
             exposure_ev: 0.0,
             temperature_offset: 0.0,
             tint_offset: 0.4,
+            develop: None,
         },
     );
     let temp_reset = develop_at(
@@ -507,6 +513,7 @@ fn single_axis_reset_and_full_reset_are_exact() {
             exposure_ev: 0.0,
             temperature_offset: 0.0,
             tint_offset: 0.4,
+            develop: None,
         },
     );
     assert_eq!(temp_reset.as_slice(), green_only.as_slice());
@@ -532,6 +539,7 @@ fn filter_actually_accepts_the_mapped_values() {
             exposure_ev: 1.5,
             temperature_offset: 0.5,
             tint_offset: -0.25,
+            develop: None,
         },
         limits: &Limits::default(),
         exif_orientation: Some(1),
@@ -567,6 +575,7 @@ fn extreme_offsets_do_not_collapse_into_each_other() {
             exposure_ev: 0.0,
             temperature_offset: -1.0,
             tint_offset: -1.0,
+            develop: None,
         },
     );
     let hot = develop_at(
@@ -576,6 +585,7 @@ fn extreme_offsets_do_not_collapse_into_each_other() {
             exposure_ev: 0.0,
             temperature_offset: 1.0,
             tint_offset: 1.0,
+            develop: None,
         },
     );
     let base = develop_at(&table, sample, RawSettings::default());
@@ -662,4 +672,83 @@ fn raw_exposure_goes_to_the_developer_exactly_once() {
     let mismatch = ExposurePlan::compile(lumicraft_core::SourceKind::Ordinary, 1.0);
     let e = working_with_exposure(&source, &bytes, &limits, &mismatch).unwrap_err();
     assert_eq!(e.stage(), lumicraft_io::Stage::Param);
+}
+
+/// V3-04/2.5：暗角/紫边经 `working_with_axes` 在全尺寸整图上真实生效。
+/// 暗角提亮边角、中央几乎不变；两者都进 develop 路径而非缩放快路径。
+#[test]
+#[ignore = "需要本机许可 NEF 样片（不入库）"]
+fn v304_vignette_defringe_apply_on_full_frame() {
+    use lumicraft_io::RawAxes;
+    use lumicraft_io::raw::RawDevelopSpec;
+
+    let table = register();
+    let sample = &SAMPLES[0];
+    let bytes = verified_for(sample, &table);
+    let source = inspect(&bytes, &Limits::default()).expect("应识别为 RAW");
+    let plan = exposure_plan(&source, 0.0).unwrap();
+    let limits = Limits::default();
+
+    // 基准：显式全零配方（与旋钮对照组一致，排除 Apple 默认旋钮的影响）
+    let zero_axes = RawAxes {
+        temperature_offset: 0.0,
+        tint_offset: 0.0,
+        develop: Some(RawDevelopSpec::default()),
+    };
+    let base = working_with_axes(&source, &bytes, &limits, &plan, zero_axes).unwrap();
+
+    // 暗角拉满
+    let axes = RawAxes {
+        temperature_offset: 0.0,
+        tint_offset: 0.0,
+        develop: Some(RawDevelopSpec {
+            vignette: 100,
+            ..RawDevelopSpec::default()
+        }),
+    };
+    let vg = working_with_axes(&source, &bytes, &limits, &plan, axes).unwrap();
+
+    assert_eq!(base.as_slice().len(), vg.as_slice().len());
+    let (w, h) = (base.width(), base.height());
+    let px = |img: &WorkingImage, x: u32, y: u32| -> [f32; 3] {
+        let b = ((y * w + x) * 4) as usize;
+        let s = img.as_slice();
+        [s[b], s[b + 1], s[b + 2]]
+    };
+    let lum = |p: [f32; 3]| -> f32 { 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] };
+
+    let center = (w / 2, h / 2);
+    let center_delta =
+        (lum(px(&vg, center.0, center.1)) - lum(px(&base, center.0, center.1))).abs();
+    let corner_delta = lum(px(&vg, 0, 0)) - lum(px(&base, 0, 0));
+    println!("V3-04 暗角：中心 Δ={center_delta:.6}，边角 Δ={corner_delta:.6}（{w}x{h}）");
+    assert!(corner_delta > 0.0, "边角应被提亮");
+    assert!(
+        center_delta < corner_delta * 0.5,
+        "中心亮度变化应远小于边角"
+    );
+
+    // 紫边拉满：整体像素应有变化（真实照片边缘处触发），但 alpha 不变
+    let axes_df = RawAxes {
+        temperature_offset: 0.0,
+        tint_offset: 0.0,
+        develop: Some(RawDevelopSpec {
+            defringe: 100,
+            ..RawDevelopSpec::default()
+        }),
+    };
+    let df = working_with_axes(&source, &bytes, &limits, &plan, axes_df).unwrap();
+    let diff = base
+        .as_slice()
+        .chunks(4)
+        .zip(df.as_slice().chunks(4))
+        .filter(|(a, b)| a[..3] != b[..3])
+        .count();
+    println!("V3-04 去紫边改变像素数 = {diff} / {}", w * h);
+    // 去紫边只应作用于极少数异常紫色窄带；若大面积改动说明判据退化成整幅偏色。
+    assert!(
+        diff * 1000 < (w as usize) * (h as usize),
+        "去紫边改动超过 0.1% 像素，判据过松"
+    );
+    assert_eq!(df.as_slice()[3], base.as_slice()[3], "alpha 不变");
 }

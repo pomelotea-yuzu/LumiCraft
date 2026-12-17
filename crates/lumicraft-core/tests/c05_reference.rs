@@ -60,6 +60,7 @@ fn snapshot(params: &Value) -> ImagingSnapshot {
         composition: None,
         film_style: None,
         lens_blur: None,
+        raw_develop: None,
         versions: ImageVersions {
             engine: "0.4.0".into(),
             source_interpretation: "1".into(),
