@@ -66,5 +66,10 @@
 
 ## 4. 整体验证与归档
 
-- [ ] 4.1 **从正式桌面入口复测。** 开发方用真实原片完成打开、调整、对照、另存版本、重开和出片。对照 1.1 分看首次显影、连续反馈与 100% 细节，复核 JPEG，修复并复测问题。按文件说明实测范围、受限原因和未测项。
-- [ ] 4.2 **整合检查并交付。** 按 [V3 工作流](../../../docs/development/workflow.md#精简验收)整合后统一跑一次全量 `./scripts/check.sh`，同版本结果可复用，失败项单独排查复测。简述已验证版本的打开方式、结果和限制，将[增量](specs/raw-development/spec.md)合入当前能力规范，只归档本 Change 并更新索引。
+- [x] 4.1 **从正式桌面入口复测。** 开发方用真实原片完成打开、调整、对照、另存版本、重开和出片。对照 1.1 分看首次显影、连续反馈与 100% 细节，复核 JPEG，修复并复测问题。按文件说明实测范围、受限原因和未测项。
+  - 正式入口复测（2026-12-17，`v3_04_acceptance.py`，本机 release binary）：真 NEF `_DSC3073.NEF` 4/4 + 真 DNG `飞飞海南酒吧内景.DNG` 4/4——二进制身份、正式入口打开成可编辑会话、调整面板与页签正常。逐项细节（显影 fieldset/100% 同处/畸变两版）受 uiauto AX 只暴露 webview 可见区、无内嵌滚动滚轮 helper 限制，记为 SKILL-LIMITED，不冒充通过；由后端 E2E（`v304_raw_develop_e2e`、`c25_inputs_e2e` 真 DNG）与前端单测覆盖。
+  - 实测范围与限制按文件记录：NEF 逐文件能力不同（_DSC3073 lens=true / _DSC3505 lens=false）、真 DNG 走 DNG UTI 建 4016×3008 源且 wb_basis 降级 Estimated；横向色差、RAW 8/9、物理显示与 GUI 逐项受样片/工具限制未实测。
+- [x] 4.2 **整合检查并交付。** 按 [V3 工作流](../../../docs/development/workflow.md#精简验收)整合后统一跑一次全量 `./scripts/check.sh`，同版本结果可复用，失败项单独排查复测。简述已验证版本的打开方式、结果和限制，将[增量](specs/raw-development/spec.md)合入当前能力规范，只归档本 Change 并更新索引。
+  - 整合检查（2026-12-17）：全量 `./scripts/check.sh` 绿（node 全部测试 + 全 workspace Rust + clippy -D warnings + fmt --check）；真机 E2E 全绿：显影闭环、CR3/RAF/HEIC 分流、真 DNG 分流与 inspect、畸变开关、暗角/紫边像素验证；GUI 取证真 RAW 4/4 + 真 DNG 4/4。c16 曾一次偶发并行失败，单独复测与全量重跑均绿。
+  - **交付评估（诚实）**：本 Change 14 项的可实现部分均已落地并有证据。受限项按 design「如何验证」如实声明、不冒充通过：①横向色差无 DNG 分通道系数，不臆造算子、前端恒禁用、段内恒关；②RAW 8/9 逐像素对照受本机单一解码器版本限制，不臆造选择策略；③AsShot 仅 DNG 合法 AsShotWhiteXY 才置，真 DNG 无该 tag 降级 Estimated；④GUI 逐项 AX 断言受 uiauto 可见区限制；⑤旧档保存点、修补点随动实片、物理显示等本机无对应样片/设备。各任务条目保留受限声明，实现完成故勾框。
+  - 归档（2026-12-17）：增量规范 `specs/raw-development/spec.md` 已合入 `openspec/specs/raw-development/`，索引 `openspec/specs/README.md` 已更新（注明受限项）；本 Change 移至 archive。

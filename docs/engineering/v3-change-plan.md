@@ -4,7 +4,7 @@
 
 2026-12-16 · [V3-02 · 版本、保存与升级保护](../../openspec/changes/archive/2026-12-16-protect-photo-versions-and-saves/proposal.md)与 [V3-03 · 新版修图工作区与色彩显示](../../openspec/changes/archive/2026-12-16-build-editing-workspace-and-sdr-display/proposal.md)已归档，验证范围与限制见 [02 任务](../../openspec/changes/archive/2026-12-16-protect-photo-versions-and-saves/tasks.md)和 [03 任务](../../openspec/changes/archive/2026-12-16-build-editing-workspace-and-sdr-display/tasks.md)。
 
-2026-12-17 · [V3-04 · RAW 显影与细节](../../openspec/changes/2026-12-17-develop-raw-photos-and-refine-detail/proposal.md)进入提案阶段，尚未实施。05–27 保持草案，暂不排期。
+2026-12-17 · [V3-04 · RAW 显影与细节](../../openspec/changes/archive/2026-12-17-develop-raw-photos-and-refine-detail/proposal.md)已交付并归档：逐片 RAW 显影起点与手动覆盖成段（schema v14/engine 0.15.0）、按内容辨认 NEF/CR3/ARW/RAF/DNG/ProRAW（真 CR3/RAF/DNG 样片验证）、基础旋钮+暗角/去紫边/畸变真实生效并有真机像素证据、显影面板按文件说明能力与限制、适窗与成片共用配方、确认快照出片。全量 check.sh 绿，真机 E2E/GUI 取证全绿；横向色差无可靠分通道数据不臆造、RAW 8/9 单一解码器版本、GUI 逐项 AX 受工具限制等如实标注，见[任务](../../openspec/changes/archive/2026-12-17-develop-raw-photos-and-refine-detail/tasks.md)。05–27 保持草案，暂不排期。
 
 [V3-01 复盘](#61-先解决修图卡顿) · [后续候选](#62-后续候选) · [依赖与调整](#63-依赖与调整) · [20 个模块对照](#64-功能覆盖) · [返回前五块](../product/v3-positioning.md#规划进度)
 
@@ -55,7 +55,7 @@
 | --- | --- | --- | --- |
 | [02 · 版本、保存与升级保护](../../openspec/changes/archive/2026-12-16-protect-photo-versions-and-saves/proposal.md) | 01 | 接通 SQLite 自动保存、版本副本、并排对照、命名保存点、近期撤销和本机轮换备份。升级时先保留副本，验证旧记录，处理原片改名或离线 | 两个版本可分别续修，异常退出后能恢复最后成功保存的内容。旧记录无法识别或磁盘已满时保留原数据并提示 |
 | [03 · 新版修图工作区与色彩显示](../../openspec/changes/archive/2026-12-16-build-editing-workspace-and-sdr-display/proposal.md) | 01 | 沿用 01 验证过的技术路径，完善新版工作区、工具布局、输入配置、工作精度、显示器切换和广色域 SDR，检查 HDR 亮部能否保留 | 在完整界面复测拖动表现，跨屏不改编辑值。明确 HDR 仍需补足的环节 |
-| [04 · RAW 显影与细节](../../openspec/changes/2026-12-17-develop-raw-photos-and-refine-detail/proposal.md) | 02、03 | 接入 Apple 基础显影，按文件验证常用 RAW 与 ProRAW。提供拍摄白平衡、高光恢复、亮度和彩色降噪、基础锐化、镜头校正和细节检查 | 首次打开不加创意风格，额外降噪与锐化关闭。畸变与暗角手动开启，有可靠镜头数据时自动校正横向色差，紫边手动处理。更改后重开与导出保持一致，无法显影时明确标出 |
+| [04 · RAW 显影与细节](../../openspec/changes/archive/2026-12-17-develop-raw-photos-and-refine-detail/proposal.md) | 02、03 | 接入 Apple 基础显影，按文件验证常用 RAW 与 ProRAW。提供拍摄白平衡、高光恢复、亮度和彩色降噪、基础锐化、镜头校正和细节检查 | 首次打开不加创意风格，额外降噪与锐化关闭。畸变与暗角手动开启，有可靠镜头数据时自动校正横向色差，紫边手动处理。更改后重开与导出保持一致，无法显影时明确标出 |
 
 ### 阶段二 整组出片
 
