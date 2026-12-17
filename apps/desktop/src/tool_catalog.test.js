@@ -76,3 +76,26 @@ test("选中结果只返回定位描述：含作用域/分类/控件，不含任
   assert.equal(Object.hasOwn(loc, "patch"), false, "定位不能携带补丁");
   assert.deepEqual(locateResult(null), null);
 });
+
+test("V3-04 查找「降噪」区分基础显影与额外降噪", () => {
+  // 额外降噪：全局滑杆 detail.denoise（C08 画质轴）
+  const extraModel = {
+    sourceKind: "raw",
+    groups: [{
+      id: "detail",
+      title: "画质",
+      items: [{ key: "detail.denoise", label: "降噪", min: -1, max: 1, step: 0.01 }],
+    }],
+    discs: [],
+    local: [],
+  };
+  const combined = [...buildCatalog(extraModel), ...toolEntries()];
+  const hits = searchCatalog(combined, "降噪");
+  const extra = hits.find((e) => e.key === "detail.denoise");
+  const basic = hits.find((e) => e.key === "tool.rawDevelop");
+  assert.ok(extra, "额外降噪滑杆应命中");
+  assert.ok(basic, "基础显影入口应命中（别名含基础降噪）");
+  assert.notEqual(extra.label, basic.label, "两者标签必须可区分");
+  assert.equal(extra.kind, "slider");
+  assert.equal(basic.kind, "tool");
+});

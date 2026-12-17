@@ -267,6 +267,61 @@
             </div>
             <p id="lut-hint" class="tool-hint" hidden></p>
           </fieldset>
+          <fieldset id="raw-develop-box" class="tool-group" hidden>
+            <legend>显影</legend>
+            <p class="develop-meta">显影来源 <span id="raw-develop-decoder"></span></p>
+            <p class="develop-meta">白平衡 <span id="raw-develop-wb"></span> · <span id="raw-develop-style"></span></p>
+            <div class="tool-row develop-row" data-develop="highlightRecovery">
+              <label><input type="checkbox" /> 高光恢复</label>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="luminanceDenoise">
+              <label>亮度降噪</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="亮度降噪强度" />
+              <output>0</output>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="colorDenoise">
+              <label>彩色降噪</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="彩色降噪强度" />
+              <output>0</output>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="sharpen">
+              <label>基础锐化</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="基础锐化强度" />
+              <output>0</output>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="distortionCorrection">
+              <label><input type="checkbox" /> 畸变校正</label>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="lateralCa">
+              <label><input type="checkbox" /> 横向色差</label>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="vignette">
+              <label>暗角提亮</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="暗角提亮强度" />
+              <output>0</output>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+            <div class="tool-row develop-row" data-develop="defringe">
+              <label>去紫边</label>
+              <input type="range" min="0" max="100" step="1" value="0" aria-label="去紫边强度" />
+              <output>0</output>
+              <button type="button" class="develop-reset" disabled>复位</button>
+              <p class="tool-hint develop-limit" hidden></p>
+            </div>
+          </fieldset>
           <fieldset id="film-box" class="tool-group">
             <legend>胶片效果</legend>
             <p id="film-trial-hint" class="tool-hint" hidden>试用 LUT／预设时先「应用」或「取消」，再调胶片效果。</p>

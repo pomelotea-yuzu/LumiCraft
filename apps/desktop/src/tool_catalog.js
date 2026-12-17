@@ -75,6 +75,9 @@ export function toolEntries() {
     { key: "tool.repair", label: "修补", aliases: ["点修", "修复"], scope: "global", kind: "tool", tool: "repair" },
     { key: "tool.style", label: "风格", aliases: ["预设", "胶片", "lut", "镜头虚化"], scope: "global", kind: "tool", tool: "style" },
     { key: "tool.colorInfo", label: "文件与色彩", aliases: ["色彩", "色域", "配置", "icc"], scope: "global", kind: "tool", tool: "colorInfo" },
+    // V3-04：显影面板的基础项作为独立查找入口，与「额外降噪/锐化」全局滑杆同名不同类，
+    // 查找「降噪」时两者都出现，用户能区分基础与额外并定位到各自控件。
+    { key: "tool.rawDevelop", label: "基础显影", aliases: ["显影", "镜头校正", "基础降噪", "基础锐化", "高光恢复", "暗角", "紫边", "畸变"], scope: "global", kind: "tool", tool: "rawDevelop" },
   ];
 }
 

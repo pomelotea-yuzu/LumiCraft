@@ -115,6 +115,7 @@ import { createExportController } from "./export_controller.js";
 import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
 import { createFilmController } from "./film_controller.js";
+import { createRawDevelopController } from "./raw_develop_controller.js";
 import { createLensController } from "./lens_controller.js";
 import {
   createLayersController,
@@ -837,6 +838,8 @@ const readEditorContext = () => ({
   skinSlot: current()?.skin ?? null,
   makeupSlot: current()?.makeup ?? null,
   filmStyle: current()?.film_style ?? null,
+  developInfo: state.developInfo ?? null,
+  document: current(),
   makeupRect: state.makeupRect ?? null,
   doc: state.doc,
   sourceSize: state.size ?? null,
@@ -926,6 +929,25 @@ const filmController = createFilmController({
   },
   refreshStatus: () => refreshStatus(),
   refreshPanel: () => refreshPanel(),
+  requestPreview: () => requestPreview(),
+});
+
+// V3-04：显影面板（基础恢复/降噪/锐化 + 镜头/暗角/紫边）走专用命令，
+// 逐片初值由服务从解码器锁定；这里只做控件绑定与回填。
+const rawDevelopController = createRawDevelopController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  status: (text) => status(text),
+  fail: (message) => fail(message),
+  applyRevision: (out) => {
+    state.doc = out.document ?? state.doc;
+    state.revision = out.revision ?? state.revision;
+    state.editGeneration = out.renderGeneration ?? state.editGeneration;
+    syncControlsFrom(state.doc);
+    void refreshVariantIdentity();
+  },
+  refreshStatus: () => refreshStatus(),
   requestPreview: () => requestPreview(),
 });
 
@@ -1260,6 +1282,7 @@ function syncControlsFrom(doc) {
   syncLocalPanel(doc);
   syncRepairPanel(doc);
   filmController?.syncFromContext();
+  rawDevelopController?.syncFromContext();
   // FIX08：图层面板可见时随确认文档刷新（按 state.doc，不受草稿影响）。
   if (styleController?.mode === "layers" && typeof renderLayers === "function") renderLayers();
 }
@@ -1496,6 +1519,20 @@ function selectFindResult(index) {
       document.getElementById("color-info-open")?.click();
     } else if (loc.tool === "style") {
       document.getElementById("panel-mode-style")?.click();
+    } else if (loc.tool === "rawDevelop") {
+      // V3-04：切回调整模式、展开右栏，滚动到显影面板（只定位不写值）。
+      void setTool("view").then(() => {
+        document.getElementById("panel-mode-adjust")?.click();
+        if (state.layout.panelCollapsed) {
+          state.layout = togglePanel(state.layout);
+          applyLayout();
+        }
+        requestAnimationFrame(() => {
+          const box = document.getElementById("raw-develop-box");
+          box?.scrollIntoView?.({ block: "center" });
+          box?.querySelector("input:not([disabled])")?.focus?.({ preventScroll: true });
+        });
+      });
     } else {
       void setTool(loc.tool);
     }
@@ -4188,6 +4225,9 @@ async function adoptOpenInfo(info, path) {
     // V3-03/3.1：保存打开回执里的「文件与色彩」判定，供详情浮层渲染。
     state.colorInfo = info.colorInfo ?? null;
     state.sourceKind = info.sourceKind ?? "ordinary";
+    // V3-04：保存 RAW 显影能力回执，供「显影」面板按文件说明来源与受限项。
+    state.developInfo = info.developInfo ?? null;
+    rawDevelopController?.syncFromContext();
     closeColorInfo();
     await refreshPanel();
     await refreshVariantBar();
@@ -5812,6 +5852,8 @@ styleController.bindPanelButtons();
 styleController.bindInvalidation();
 filmController.bind();
 filmController.syncFromContext();
+rawDevelopController.bind();
+rawDevelopController.syncFromContext();
 lensController.bind();
 
 // FIX08 · 图层合成右栏事件

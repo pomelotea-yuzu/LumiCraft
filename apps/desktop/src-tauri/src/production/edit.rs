@@ -457,6 +457,70 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
     })
 }
 
+/// V3-04：RAW 显影覆盖的 wire 形态。每项 `null` = 继承本版初值；
+/// 显式值（含 0/false）= 用户覆盖。语义是"本次要设置的完整覆盖状态"，幂等。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawDevelopReq {
+    #[serde(default)]
+    pub highlight_recovery: Option<bool>,
+    #[serde(default)]
+    pub luminance_denoise: Option<u8>,
+    #[serde(default)]
+    pub color_denoise: Option<u8>,
+    #[serde(default)]
+    pub sharpen: Option<u8>,
+    #[serde(default)]
+    pub distortion_correction: Option<bool>,
+    #[serde(default)]
+    pub lateral_ca: Option<bool>,
+    #[serde(default)]
+    pub vignette: Option<u8>,
+    #[serde(default)]
+    pub defringe: Option<u8>,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V3-04：写 RAW 显影覆盖（基础恢复/降噪/锐化 + 镜头/暗角/紫边）。
+/// 逐片初值由服务从解码器回读锁定，这里只传用户覆盖意图；走同一套草稿/确认/撤销。
+#[tauri::command]
+pub fn prod_set_raw_develop(
+    state: State<'_, ProdState>,
+    req: RawDevelopReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let overrides = lumicraft_core::RawOverrides {
+        highlight_recovery: req.highlight_recovery,
+        luminance_denoise: req.luminance_denoise,
+        color_denoise: req.color_denoise,
+        sharpen: req.sharpen,
+    };
+    let lens = lumicraft_core::LensManuals {
+        distortion_correction: req.distortion_correction,
+        lateral_ca: req.lateral_ca,
+        vignette: req.vignette,
+        defringe: req.defringe,
+    };
+    state
+        .service
+        .set_raw_develop(overrides, lens)
+        .map_err(|e| state.fail(e))?;
+    // 一次控件变更确认一步：写草稿后立即提交，返回修订与文档供前端回填。
+    // 同值提交由账本归一丢弃，不产生新修订。
+    let snapshot = state.service.commit().map_err(|e| state.fail(e))?;
+    let document = state.service.document();
+    Ok(json!({
+        "draft": "raw_develop",
+        "revision": snapshot.revision,
+        "imagingId": snapshot.imaging_id(),
+        "renderGeneration": state.service.render_generation(),
+        "document": document.as_ref().map(document_json),
+    }))
+}
+
 /// 6.1：写草稿参数。三个 key 都是 C03 冻结的稳定标识。
 #[tauri::command]
 pub fn prod_set_params(
