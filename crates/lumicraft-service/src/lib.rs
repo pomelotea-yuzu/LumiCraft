@@ -34,6 +34,8 @@ pub mod composition_asset;
 pub mod culling;
 /// C28 · 辅助选片的服务编排（只读，不进编辑/出片状态）。
 pub mod culling_flow;
+/// V3-06 · 选片标记与命名组图的服务编排。
+pub mod curation_flow;
 pub mod depth;
 pub mod error;
 /// C22 D4 · 统一退出意图与出片/保存两道门。

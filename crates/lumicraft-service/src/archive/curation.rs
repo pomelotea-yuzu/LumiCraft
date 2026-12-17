@@ -95,6 +95,13 @@ pub enum MarkEntity {
         pair_id: String,
         expected_revision: u64,
     },
+    /// 首次对建议配对改标时一并确认关系：同事务建 `pair_group` 并写入共享标记。
+    /// 任一侧已属于别的配对或已解除时整批退回。
+    ConfirmPair {
+        pair_id: String,
+        raw: SourceBinding,
+        jpeg: SourceBinding,
+    },
 }
 
 /// 一批标记中的一条目标与新值。
@@ -272,6 +279,54 @@ impl Archive {
                         key: pair_id.clone(),
                         old_flag,
                         committed_revision: next as i64,
+                    });
+                }
+                MarkEntity::ConfirmPair { pair_id, raw, jpeg } => {
+                    // 两侧任一方已被配对或已解除 → 整批退回，不产生半关系。
+                    let occupied: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM pair_group
+                              WHERE raw_sha256 = ?1 OR jpeg_sha256 = ?1
+                                 OR raw_sha256 = ?2 OR jpeg_sha256 = ?2",
+                            params![raw.sha256, jpeg.sha256],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| ArchiveError::Write("mark_confirm_pair_probe"))?;
+                    let excluded: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM pair_exclusion
+                              WHERE (raw_sha256 = ?1 AND jpeg_sha256 = ?2)
+                                 OR (raw_sha256 = ?2 AND jpeg_sha256 = ?1)",
+                            params![raw.sha256, jpeg.sha256],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| ArchiveError::Write("mark_confirm_pair_exclusion"))?;
+                    if occupied > 0 || excluded > 0 {
+                        return Err(ArchiveError::Rejected);
+                    }
+                    tx.execute(
+                        "INSERT INTO pair_group
+                             (pair_id, raw_path, raw_sha256, jpeg_path, jpeg_sha256,
+                              shared_flag, edit_source, revision, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 1, ?7)",
+                        params![
+                            pair_id,
+                            path_bytes(&raw.canonical_path),
+                            raw.sha256,
+                            path_bytes(&jpeg.canonical_path),
+                            jpeg.sha256,
+                            item.flag as i64,
+                            super::now_seconds(),
+                        ],
+                    )
+                    .map_err(|_| ArchiveError::Write("mark_confirm_pair_insert"))?;
+                    // 撤回只恢复共享标记（回到未标记），已确认的配对关系保留。
+                    undo.push(UndoEntry {
+                        kind: UndoKind::Pair,
+                        path: Vec::new(),
+                        key: pair_id.clone(),
+                        old_flag: SharedFlag::None as i64,
+                        committed_revision: 1,
                     });
                 }
             }
@@ -757,6 +812,45 @@ mod tests {
         assert_eq!(a.load_mark(&b2).unwrap().unwrap().flag, SharedFlag::None);
         // 再撤回无记录返回 false。
         assert!(!a.undo_marks("src-1").unwrap());
+    }
+
+    #[test]
+    fn confirm_pair_in_mark_batch_is_atomic_and_undo_keeps_relation() {
+        let a = archive();
+        let raw = bind("r.NEF", "sha-raw");
+        let jpeg = bind("r.JPG", "sha-jpg");
+        a.apply_marks(
+            "src-pair",
+            &[MarkItem {
+                entity: MarkEntity::ConfirmPair {
+                    pair_id: "pair-1".into(),
+                    raw: raw.clone(),
+                    jpeg: jpeg.clone(),
+                },
+                flag: SharedFlag::Selected,
+            }],
+        )
+        .unwrap();
+        let pair = a.load_pair_by_sha("sha-raw").unwrap().unwrap();
+        assert_eq!(pair.shared_flag, SharedFlag::Selected);
+        // 再确认同一对：被占用，整批拒绝。
+        let dup = a.apply_marks(
+            "src-pair-2",
+            &[MarkItem {
+                entity: MarkEntity::ConfirmPair {
+                    pair_id: "pair-2".into(),
+                    raw: raw.clone(),
+                    jpeg: jpeg.clone(),
+                },
+                flag: SharedFlag::Picked,
+            }],
+        );
+        assert!(matches!(dup, Err(ArchiveError::Rejected)));
+        // 撤回：共享标记回未标记，配对关系仍在。
+        assert!(a.undo_marks("src-pair").unwrap());
+        let pair = a.load_pair_by_sha("sha-raw").unwrap().unwrap();
+        assert_eq!(pair.shared_flag, SharedFlag::None);
+        assert_eq!(pair.pair_id, "pair-1");
     }
 
     #[test]

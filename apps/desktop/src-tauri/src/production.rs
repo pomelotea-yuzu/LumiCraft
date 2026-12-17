@@ -28,6 +28,8 @@ pub(crate) mod compare;
 pub(crate) mod composition;
 /// C28 · 离线辅助选片命令。
 pub(crate) mod culling;
+/// V3-06 · 选片标记与命名组图命令。
+pub(crate) mod curation;
 pub(crate) mod edit;
 pub(crate) mod exit;
 pub(crate) mod export;
