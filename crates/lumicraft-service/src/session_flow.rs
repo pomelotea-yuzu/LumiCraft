@@ -2,7 +2,7 @@
 // 共享的准备入口/账本/保存接续保持原作用域与顺序。
 use super::{
     Arc, ArchiveNote, BudgetKind, BudgetLease, Discovery, EditDocument, EditLedger, EditorService,
-    Lookup, OpenInfo, Ordering, Path, PathBuf, PreparedSource, REOPEN_DRAIN_TIMEOUT,
+    EntryWire, Lookup, OpenInfo, Ordering, Path, PathBuf, PreparedSource, REOPEN_DRAIN_TIMEOUT,
     RawDevelopInfo, ReadOnlyInput, RenderPlan, RenderTarget, ServiceError, Session, SourceBinding,
     TraceContext, VariantIdentity, VerifiedBytes, Workspace, WorkspaceEntry, inspect, is_retryable,
     limits_from, lock, verify, workspace,
@@ -376,6 +376,118 @@ impl EditorService {
         }
         let _ = rejected;
         Err(ServiceError::Fault("workspace.unusable"))
+    }
+
+    /// V3-05/2.1：接纳一份浏览清单，**不激活任何照片、不创建编辑记录、不做 RAW 显影**。
+    /// 浏览清单与修图会话各自独立：写入 `state.workspace` 但不动 session/ledger/binding。
+    /// 用户随后以 `activate_photo` 从清单正式进修图。大目录不设旧 1000 项上限，以分页承载。
+    ///
+    /// # Errors
+    ///
+    /// 清单不可建、激活事务正忙或在途写入未落定时返回稳定错误码。
+    pub fn accept_browse(
+        &self,
+        paths: &[PathBuf],
+        source: workspace::OpenSource,
+    ) -> Result<serde_json::Value, ServiceError> {
+        self.begin_switch()?;
+        let result = self.accept_browse_inner(paths, source);
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn accept_browse_inner(
+        &self,
+        paths: &[PathBuf],
+        source: workspace::OpenSource,
+    ) -> Result<serde_json::Value, ServiceError> {
+        self.drain_ordinary_writes()?;
+        let group_no = self.workspace_seq.fetch_add(1, Ordering::SeqCst);
+        let prefix = format!("w{group_no}-");
+        let Discovery { entries, rejected } = workspace::discover_with_limit(paths, &prefix, None)?;
+        let file_count = entries.len();
+        // 目录来源记住根，供「浏览所在文件夹」与后续重连；新选片页勾选初始为空。
+        let root_path = if source == workspace::OpenSource::Directory {
+            paths
+                .iter()
+                .find(|p| p.is_dir())
+                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        } else {
+            None
+        };
+        let mut group = Workspace::temporary(format!("w{group_no}"), entries, None);
+        group.root_path = root_path;
+        // 坏项（路径无法规范化的显式项）按失败状态保留在清单，位置不丢。
+        for (name, reason) in &rejected {
+            group.entries.push(WorkspaceEntry {
+                photo_id: format!("{prefix}r{}", group.entries.len() + 1),
+                path: PathBuf::from(name),
+                name: name.clone(),
+                failure: Some(reason.clone()),
+                verified_binding: None,
+                expected_binding: None,
+                member_id: None,
+                rel_path: None,
+            });
+        }
+        let wire = group.wire();
+        let scan_generation = group.binding_generation;
+        let photo_count = group.entries.iter().filter(|e| e.failure.is_none()).count();
+        let mut state = lock(&self.state)?;
+        state.workspace = Some(group);
+        drop(state);
+        // 换清单使旧检查失效（原工作区的视图与结果不跨组）。
+        if let Ok(mut runtime) = self.culling.lock() {
+            runtime.reset_workspace();
+        }
+        Ok(serde_json::json!({
+            "workspace": wire,
+            "photoCount": photo_count,
+            "fileCount": file_count,
+            "scanGeneration": scan_generation,
+        }))
+    }
+
+    /// V3-05/2.1：按页取浏览清单成员。浏览项只含定位与显示名，路径不出现在协议里。
+    /// 代次不符返回 `stale`，避免旧扫描的页覆盖新清单。
+    ///
+    /// # Errors
+    ///
+    /// 没有清单、清单 ID 或代次不符时返回稳定错误码。
+    pub fn browse_page(
+        &self,
+        workspace_id: &str,
+        scan_generation: u64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let state = lock(&self.state)?;
+        let group = state
+            .workspace
+            .as_ref()
+            .ok_or(ServiceError::Fault("workspace.none"))?;
+        if group.id != workspace_id {
+            return Err(ServiceError::Stale("workspace"));
+        }
+        if group.binding_generation != scan_generation {
+            return Err(ServiceError::Stale("workspace.scan"));
+        }
+        let total = group.entries.len();
+        let end = offset.saturating_add(limit.min(64)).min(total);
+        let page: Vec<EntryWire> = if offset >= total {
+            Vec::new()
+        } else {
+            group.entries[offset..end]
+                .iter()
+                .map(WorkspaceEntry::wire)
+                .collect()
+        };
+        Ok(serde_json::json!({
+            "entries": page,
+            "offset": offset,
+            "total": total,
+            "hasMore": end < total,
+        }))
     }
 
     /// 切到同组另一张：失败不改变当前照片，可重试错误不标成坏文件。

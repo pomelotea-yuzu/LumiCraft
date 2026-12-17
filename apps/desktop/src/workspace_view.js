@@ -24,6 +24,7 @@ export function createWorkspaceView({
   readWorkspace,
   readGridOpen,
   readSourceId,
+  readBrowseMode,
   onWorkspaceChange,
   onGridChange,
   onActivate,
@@ -199,7 +200,8 @@ export function createWorkspaceView({
 
   function render() {
     const group = readWorkspace();
-    const active = isGroup(group) && Boolean(readSourceId());
+    // V3-05/2.1：纯浏览清单（尚未激活任何照片）也显示选片网格。
+    const active = isGroup(group) && (Boolean(readSourceId()) || Boolean(readBrowseMode?.()));
     const gridOpen = readGridOpen();
     el.bar.hidden = !active;
     el.grid.hidden = !active || !gridOpen;

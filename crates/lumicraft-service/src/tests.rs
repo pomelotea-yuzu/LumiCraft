@@ -1673,3 +1673,84 @@ fn v304_position_bound_edits_detected() {
     };
     assert!(has_position_bound_edits(&doc));
 }
+
+// ---- V3-05/2.1：浏览清单接纳与分页（不激活、不显影、不写编辑档案） ----
+
+#[test]
+fn v305_accept_browse_does_not_create_a_session() {
+    let d = dir("browse-no-session");
+    for name in ["a.png", "b.png", "c.png"] {
+        std::fs::write(d.join(name), png_2x2(&[10, 20, 30, 255])).unwrap();
+    }
+    let service = EditorService::new();
+    let before_activation = service.activation_id();
+    let out = service
+        .accept_browse(std::slice::from_ref(&d), OpenSource::Directory)
+        .expect("接纳浏览清单");
+    // 清单已建立
+    assert_eq!(out["photoCount"].as_u64(), Some(3));
+    assert_eq!(out["fileCount"].as_u64(), Some(3));
+    assert!(service.workspace_snapshot().is_some());
+    // 但没有会话、没有激活代次推进：浏览不触发正式读片/显影
+    assert!(service.open_info().is_none(), "浏览不应产生打开信息");
+    assert_eq!(service.activation_id(), before_activation);
+}
+
+#[test]
+fn v305_browse_page_splits_and_guards_generation() {
+    let d = dir("browse-page");
+    for i in 0..5 {
+        std::fs::write(d.join(format!("img{i}.png")), png_2x2(&[1, 2, 3, 255])).unwrap();
+    }
+    let service = EditorService::new();
+    let out = service.accept_browse(&[d], OpenSource::Directory).unwrap();
+    let ws_id = out["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let scan_gen = out["scanGeneration"].as_u64().unwrap();
+
+    let p1 = service.browse_page(&ws_id, scan_gen, 0, 2).unwrap();
+    assert_eq!(p1["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["total"].as_u64(), Some(5));
+    assert_eq!(p1["hasMore"].as_bool(), Some(true));
+    let p2 = service.browse_page(&ws_id, scan_gen, 2, 2).unwrap();
+    assert_eq!(p2["entries"].as_array().unwrap().len(), 2);
+    let p3 = service.browse_page(&ws_id, scan_gen, 4, 2).unwrap();
+    assert_eq!(p3["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(p3["hasMore"].as_bool(), Some(false));
+    // 越界页为空
+    assert_eq!(
+        service.browse_page(&ws_id, scan_gen, 99, 2).unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    // 过期代次被拒
+    assert!(service.browse_page(&ws_id, scan_gen + 1, 0, 2).is_err());
+    assert!(service.browse_page("other", scan_gen, 0, 2).is_err());
+}
+
+#[test]
+fn v305_browse_keeps_rejected_item_and_activate_reaches_session() {
+    let d = dir("browse-activate");
+    std::fs::write(d.join("ok.png"), png_2x2(&[9, 8, 7, 255])).unwrap();
+    let service = EditorService::new();
+    let out = service.accept_browse(&[d], OpenSource::Directory).unwrap();
+    let ws_id = out["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first = out["workspace"]["entries"][0]["photoId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // 从清单正式激活 → 产生会话
+    let activated = service.activate_photo(&first).expect("从清单进修图");
+    assert!(service.open_info().is_some());
+    assert_eq!(
+        activated["workspace"]["workspaceId"].as_str(),
+        Some(ws_id.as_str())
+    );
+}

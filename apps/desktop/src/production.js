@@ -393,6 +393,7 @@ const workspaceView = createWorkspaceView({
   readWorkspace: () => state.workspaceState,
   readGridOpen: () => state.gridOpen,
   readSourceId: () => state.sourceId,
+  readBrowseMode: () => state.browseMode,
   onWorkspaceChange: (next) => {
     const changed = next?.workspaceId !== state.workspaceState?.workspaceId;
     state.workspaceState = next;
@@ -598,6 +599,9 @@ const state = {
   activationId: 0,
   workspaceState: createWorkspaceState(null),
   gridOpen: false,
+  // V3-05/2.1：纯浏览态——已接纳清单但尚未激活任何照片（无会话、无大图）。
+  browseMode: false,
+  browseScanGeneration: 0,
   // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
   culling: createCullingState(),
   cullingPoll: null,
@@ -4170,6 +4174,8 @@ async function openPath(path) {
 
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
+    // V3-05/2.1：一旦正式激活某张，就退出纯浏览态（进入修图会话）。
+    state.browseMode = false;
     // 新激活的失败凭据与新激活无关：先作废旧投影与旧查询。
     leaveController.close();
     saveStatus.invalidate("activation");
@@ -4310,12 +4316,42 @@ async function pickGroup(directory) {
       await keepCurrentSession(state.sourceId ? "已取消选择，仍在使用原来的照片" : "已取消选择");
       return;
     }
-    // C22 D1：手选多个文件才按入组条目打星；目录打开不打星。
-    await openWorkspacePaths(paths, directory ? "directory" : (paths.length > 1 ? "files" : "single"));
+    // V3-05/2.1：明确选中单片直接进修图；目录与多选先接纳浏览清单进入选片。
+    const source = directory ? "directory" : (paths.length > 1 ? "files" : "single");
+    if (source === "single") {
+      await openWorkspacePaths(paths, source);
+    } else {
+      await openBrowse(paths, source);
+    }
   } catch (error) {
     fail(`${error?.message || error}：组图未打开${state.sourceId ? "，仍在使用原来的照片" : ""}`);
     await keepCurrentSession();
   }
+}
+
+/**
+ * V3-05/2.1：接纳浏览清单进入选片，不激活首张、不建编辑会话。
+ * 显示覆盖在空白画布上的选片网格；点某张卡片才正式进修图。
+ */
+async function openBrowse(paths, source) {
+  const seq = openSequence.next();
+  const info = await invoke("prod_browse_open", { paths, source });
+  if (!openSequence.isCurrent(seq)) return;
+  state.browseMode = true;
+  state.browseScanGeneration = info.scanGeneration ?? 0;
+  state.workspaceState = createWorkspaceState(info.workspace);
+  // 清掉旧会话痕迹：纯浏览态没有当前大图。
+  state.sourceId = null;
+  state.currentPhotoId = null;
+  state.workspaceExportId = info.workspace?.workspaceId ?? "";
+  state.gridOpen = true;
+  setBlank(true);
+  workspaceView.reset();
+  workspaceView.render();
+  workspaceView.setGridEnabled(false);
+  document.getElementById("grid-open-top")?.focus?.();
+  openTopLayer(workspaceView.gridEl);
+  status(`选片：${info.fileCount ?? info.workspace?.entries?.length ?? 0} 张照片`);
 }
 
 /** C27 D1/D4：把已打开的临时组项目状态（星标 + 显式当前）在条件写成功后发布。 */

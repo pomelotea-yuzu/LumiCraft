@@ -225,6 +225,20 @@ pub struct Discovery {
 /// 候选为空、目录不可读或去重后超过 [`MAX_GROUP_ITEMS`] 时返回错误；超限用
 /// `ServiceError::Fault("workspace.too_many")`，调用方据此提示改为选部分照片。
 pub fn discover(paths: &[PathBuf], id_prefix: &str) -> Result<Discovery, ServiceError> {
+    discover_with_limit(paths, id_prefix, Some(MAX_GROUP_ITEMS))
+}
+
+/// V3-05/2.1：浏览入口用无硬上限的发现（大目录以分页与有界队列承载，不整批拒绝）。
+/// `limit=None` 表示不设条目上限；仍保持去重、自然序与逐项错误保留。
+///
+/// # Errors
+///
+/// 候选为空、目录不可读或超过给定 `limit` 时返回错误（同 [`discover`]）。
+pub fn discover_with_limit(
+    paths: &[PathBuf],
+    id_prefix: &str,
+    limit: Option<usize>,
+) -> Result<Discovery, ServiceError> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     let mut rejected = Vec::new();
     for path in paths {
@@ -269,7 +283,7 @@ pub fn discover(paths: &[PathBuf], id_prefix: &str) -> Result<Discovery, Service
     if unique.is_empty() {
         return Err(ServiceError::Fault("workspace.empty"));
     }
-    if unique.len() > MAX_GROUP_ITEMS {
+    if limit.is_some_and(|max| unique.len() > max) {
         return Err(ServiceError::Fault("workspace.too_many"));
     }
     unique.sort_by(|(a, an), (b, bn)| {

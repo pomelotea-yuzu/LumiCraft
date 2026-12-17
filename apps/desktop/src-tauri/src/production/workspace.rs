@@ -112,6 +112,42 @@ pub fn prod_workspace_open(
     Ok(out)
 }
 
+/// V3-05/2.1：接纳浏览清单，不激活首张、不建编辑记录。返回清单、计数与扫描代次；
+/// 用户随后以 `prod_workspace_activate` 从清单正式进修图。
+#[tauri::command]
+pub fn prod_browse_open(
+    state: State<'_, ProdState>,
+    paths: Vec<String>,
+    source: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let open_source = match source.as_deref() {
+        Some("files") => lumicraft_service::OpenSource::Files,
+        Some("single") => lumicraft_service::OpenSource::Single,
+        _ => lumicraft_service::OpenSource::Directory,
+    };
+    state
+        .service
+        .accept_browse(&paths, open_source)
+        .map_err(|e| state.fail(e))
+}
+
+/// V3-05/2.1：按页取浏览清单成员；代次不符由服务拒绝。
+#[tauri::command]
+pub fn prod_browse_page(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+    scan_generation: u64,
+    offset: usize,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .browse_page(&workspace_id, scan_generation, offset, limit)
+        .map_err(|e| state.fail(e))
+}
+
 /// C22 D1：给同组一张照片打星／取消星标。前台带 `(workspaceId, starGeneration)`，
 /// 过期回执由服务按代次拒绝，不覆盖新状态。
 #[tauri::command]

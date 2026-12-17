@@ -624,6 +624,8 @@ pub fn run() {
             compare_crop,
             production::workspace::prod_open,
             production::workspace::prod_workspace_open,
+            production::workspace::prod_browse_open,
+            production::workspace::prod_browse_page,
             production::workspace::prod_workspace_star,
             production::workspace::prod_workspace_activate,
             production::workspace::prod_workspace_thumbnail,

@@ -184,7 +184,9 @@ pub use trace::{
     IPC_BOUNDARY, MEMORY_BOUNDARY, TraceContext, TraceEvent, TraceLog, TraceLog as ServiceTrace,
     TraceSummary,
 };
-pub use workspace::{Discovery, EntryWire, OpenSource, Workspace, WorkspaceEntry, discover};
+pub use workspace::{
+    Discovery, EntryWire, OpenSource, Workspace, WorkspaceEntry, discover, discover_with_limit,
+};
 
 /// 一个已打开、已核对不可变字节的会话。路径只用于导出前的重新核对。
 #[derive(Debug)]
