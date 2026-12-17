@@ -626,6 +626,7 @@ pub fn run() {
             production::workspace::prod_workspace_open,
             production::workspace::prod_browse_open,
             production::workspace::prod_browse_page,
+            production::workspace::prod_browse_pairs,
             production::workspace::prod_workspace_star,
             production::workspace::prod_workspace_activate,
             production::workspace::prod_workspace_thumbnail,

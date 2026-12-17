@@ -490,6 +490,88 @@ impl EditorService {
         }))
     }
 
+    /// V3-05/3.1：按当前浏览清单计算自动配对建议（只读、不改会话、不写存档）。
+    /// 每个候选只按内容 probe 头部（EXIF 在前部），有界读取且不触发全图解码。
+    /// 返回的配对是**建议**，尚未持久生效；前端据此合并卡片，手配/确认仍走存档条件写。
+    ///
+    /// # Errors
+    ///
+    /// 没有清单、清单 ID 不符时返回稳定错误码；单项读失败只跳过该项，不影响其余。
+    pub fn browse_pair_suggestions(
+        &self,
+        workspace_id: &str,
+    ) -> Result<serde_json::Value, ServiceError> {
+        use std::io::Read as _;
+        const PAIR_PROBE_BYTES: usize = 256 * 1024;
+        const PAIR_MAX_ITEMS: usize = 500;
+        let group = lock(&self.state)?
+            .workspace
+            .clone()
+            .ok_or(ServiceError::Fault("workspace.none"))?;
+        if group.id != workspace_id {
+            return Err(ServiceError::Stale("workspace"));
+        }
+        let root = group.root_path.as_deref();
+        let mut candidates: Vec<crate::pairing::PairCandidate> = Vec::new();
+        for entry in group.entries.iter().take(PAIR_MAX_ITEMS) {
+            if entry.failure.is_some() {
+                continue;
+            }
+            // 只读前部字节：EXIF APP1/IFD0 都在头部，不做全图解码。
+            let Ok(mut file) = std::fs::File::open(&entry.path) else {
+                continue;
+            };
+            let mut head = vec![0u8; PAIR_PROBE_BYTES];
+            let n = file.read(&mut head).unwrap_or(0);
+            head.truncate(n);
+            let p = lumicraft_io::probe(&head);
+            let kind = if p.container.is_raw() {
+                crate::pairing::PairKind::Raw
+            } else if p.container == lumicraft_io::Container::Jpeg {
+                crate::pairing::PairKind::Jpeg
+            } else {
+                continue;
+            };
+            let rel_dir = entry
+                .rel_path
+                .as_ref()
+                .and_then(|r| r.parent())
+                .or_else(|| {
+                    root.and_then(|r| entry.path.parent().and_then(|p| p.strip_prefix(r).ok()))
+                })
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let meta = p.meta;
+            let camera = meta.as_ref().and_then(|m| {
+                m.body_serial
+                    .clone()
+                    .or_else(|| match (m.make.as_deref(), m.model.as_deref()) {
+                        (Some(make), Some(model)) => Some(format!("{make} {model}")),
+                        _ => None,
+                    })
+            });
+            candidates.push(crate::pairing::PairCandidate {
+                photo_id: entry.photo_id.clone(),
+                stem: crate::pairing::normalize_stem(&entry.name),
+                rel_dir,
+                kind,
+                date_time: meta.as_ref().and_then(|m| m.date_time_original.clone()),
+                camera,
+            });
+        }
+        let suggestions = crate::pairing::suggest_pairs(&candidates);
+        let pairs: Vec<serde_json::Value> = suggestions
+            .into_iter()
+            .map(|s| {
+                serde_json::json!({
+                    "rawId": s.raw_id,
+                    "jpegId": s.jpeg_id,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({ "pairs": pairs }))
+    }
+
     /// 切到同组另一张：失败不改变当前照片，可重试错误不标成坏文件。
     ///
     /// # Errors

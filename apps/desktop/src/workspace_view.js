@@ -9,6 +9,7 @@ import {
   clearSelection,
 } from "./workspace_ui.js";
 import { gridInitialFocus } from "./focus_scope.js";
+import { isMergedMember } from "./pairing_view.js";
 import {
   compareReady,
   compareStatusText,
@@ -25,6 +26,7 @@ export function createWorkspaceView({
   readGridOpen,
   readSourceId,
   readBrowseMode,
+  readPairView,
   onWorkspaceChange,
   onGridChange,
   onActivate,
@@ -80,15 +82,20 @@ export function createWorkspaceView({
   function visibleEntries() {
     const group = readWorkspace();
     if (!isGroup(group)) return [];
+    // V3-05/3.1：合并卡片只保留锚点（RAW），被合并的 JPEG 不单独显示；
+    // 照片条（非网格）仍按星标投影，不额外合并，避免改动既有条带语义。
+    const pairView = readGridOpen() ? readPairView?.() : null;
+    const merged = (e) => !pairView || !isMergedMember(pairView, e.photoId)
+      || pairView.byAnchor?.get(e.photoId)?.anchorId === e.photoId;
     if (!readGridOpen()) {
       const stars = new Set(starredPhotoIds(group));
       return group.entries.filter((e) => stars.has(e.photoId));
     }
     if (gridFilter === "starred") {
       const stars = new Set(starredPhotoIds(group));
-      return group.entries.filter((e) => stars.has(e.photoId));
+      return group.entries.filter((e) => stars.has(e.photoId) && merged(e));
     }
-    return group.entries;
+    return group.entries.filter(merged);
   }
 
   /** 照片栏只请求可见星标；网格最多 64 张前端驻留，与 D5 上限一致。 */
@@ -174,6 +181,15 @@ export function createWorkspaceView({
     label.className = "photo-name";
     label.textContent = entry.name;
     open.append(box, label);
+    // V3-05/3.1：合并卡片标注双格式与文件数（默认修 RAW，点卡片即激活 RAW 锚点）。
+    const pairView = readPairView?.();
+    if (pairView?.byAnchor?.has(entry.photoId)) {
+      const flag = doc.createElement("span");
+      flag.className = "pair-flag";
+      flag.textContent = "RAW + JPEG · 2 文件";
+      flag.setAttribute("aria-label", "同一次拍摄的 RAW 与 JPEG，默认修 RAW");
+      open.append(flag);
+    }
     if (isCurrent) {
       const editing = doc.createElement("span");
       editing.className = "editing-flag";

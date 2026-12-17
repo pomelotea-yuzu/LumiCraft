@@ -148,6 +148,18 @@ pub fn prod_browse_page(
         .map_err(|e| state.fail(e))
 }
 
+/// V3-05/3.1：按当前浏览清单计算自动配对建议（只读，不改会话、不写存档）。
+#[tauri::command]
+pub fn prod_browse_pairs(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .browse_pair_suggestions(&workspace_id)
+        .map_err(|e| state.fail(e))
+}
+
 /// C22 D1：给同组一张照片打星／取消星标。前台带 `(workspaceId, starGeneration)`，
 /// 过期回执由服务按代次拒绝，不覆盖新状态。
 #[tauri::command]

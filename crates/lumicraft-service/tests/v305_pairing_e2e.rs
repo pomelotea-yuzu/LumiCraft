@@ -80,3 +80,43 @@ fn real_raw_jpeg_pair_by_capture_time_and_camera() {
     assert_eq!(suggestions[0].raw_id, "raw");
     assert_eq!(suggestions[0].jpeg_id, "jpg");
 }
+
+#[test]
+#[ignore = "需要本机许可双格式样片（不入库）"]
+fn browse_list_reports_pair_suggestion_for_real_pair() {
+    use lumicraft_service::OpenSource;
+
+    let d = std::env::temp_dir().join(format!(
+        "lumicraft-v305-browse-pair-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    // 复制同拍 RAW + JPEG 到一个独立目录（按自然名同名）。
+    std::fs::copy(
+        repo_root().join("datasets/proto-photos/_DSC3073.NEF"),
+        d.join("_DSC3073.NEF"),
+    )
+    .unwrap();
+    std::fs::copy(
+        repo_root().join("datasets/proto-photos/_DSC3073.JPG"),
+        d.join("_DSC3073.JPG"),
+    )
+    .unwrap();
+
+    let service = lumicraft_service::EditorService::new();
+    let browsed = service
+        .accept_browse(std::slice::from_ref(&d), OpenSource::Directory)
+        .expect("接纳浏览清单");
+    let ws_id = browsed["workspace"]["workspaceId"].as_str().unwrap();
+    let out = service.browse_pair_suggestions(ws_id).expect("配对建议");
+    let pairs = out["pairs"].as_array().expect("pairs 数组");
+    assert_eq!(pairs.len(), 1, "真实同拍一对应给出一条配对建议");
+    assert!(pairs[0]["rawId"].as_str().is_some_and(|s| s.contains('p')));
+    assert!(pairs[0]["jpegId"].as_str().is_some_and(|s| s.contains('p')));
+    assert_ne!(pairs[0]["rawId"], pairs[0]["jpegId"]);
+
+    std::fs::remove_dir_all(&d).unwrap();
+}

@@ -547,6 +547,8 @@
     .photo-card img { width: 100%; height: 100%; object-fit: contain; }
     .thumb-placeholder { max-width: 100%; padding: 0 2px; color: var(--muted); text-align: center; overflow: hidden; }
     .photo-name { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* V3-05/3.1：双格式合并卡片的来源标注 */
+    .pair-flag { display: block; max-width: 100%; margin-top: 2px; color: var(--accent); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     #grid-view {
       position: absolute; inset: 40px 0 26px var(--panel-w, 0px); z-index: 4;
       background: var(--bg); display: flex; flex-direction: column; padding: 10px 14px;

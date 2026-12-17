@@ -149,6 +149,7 @@ import {
 import { createTaskController } from "./task_controller.js";
 import { createOverlayRenderer } from "./overlay_renderer.js";
 import { createWorkspaceView } from "./workspace_view.js";
+import { createPairView, resolveEditTarget } from "./pairing_view.js";
 import {
   adoptAuthorized,
   adoptPage,
@@ -394,6 +395,7 @@ const workspaceView = createWorkspaceView({
   readGridOpen: () => state.gridOpen,
   readSourceId: () => state.sourceId,
   readBrowseMode: () => state.browseMode,
+  readPairView: () => state.browsePairs,
   onWorkspaceChange: (next) => {
     const changed = next?.workspaceId !== state.workspaceState?.workspaceId;
     state.workspaceState = next;
@@ -602,6 +604,8 @@ const state = {
   // V3-05/2.1：纯浏览态——已接纳清单但尚未激活任何照片（无会话、无大图）。
   browseMode: false,
   browseScanGeneration: 0,
+  // V3-05/3.1：浏览清单的配对合并视图（只读投影，不改清单/勾选/编辑来源）。
+  browsePairs: createPairView({ pairs: [] }, []),
   // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
   culling: createCullingState(),
   cullingPoll: null,
@@ -4340,6 +4344,15 @@ async function openBrowse(paths, source) {
   state.browseMode = true;
   state.browseScanGeneration = info.scanGeneration ?? 0;
   state.workspaceState = createWorkspaceState(info.workspace);
+  // V3-05/3.1：取配对建议并按合并视图投影（失败只退化为不合并，不挡浏览）。
+  try {
+    const pairInfo = await invoke("prod_browse_pairs", { workspaceId: info.workspace.workspaceId });
+    if (openSequence.isCurrent(seq)) {
+      state.browsePairs = createPairView(pairInfo, info.workspace.entries);
+    }
+  } catch {
+    state.browsePairs = createPairView({ pairs: [] }, info.workspace.entries);
+  }
   // 清掉旧会话痕迹：纯浏览态没有当前大图。
   state.sourceId = null;
   state.currentPhotoId = null;
