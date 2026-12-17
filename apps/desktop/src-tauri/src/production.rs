@@ -432,6 +432,9 @@ pub fn prod_boot_hint() -> serde_json::Value {
         "autoOpen": std::env::var("LUMICRAFT_AUTOOPEN").unwrap_or_default(),
         // 自动化只注入路径；选图、清单、接纳与校验仍走与面板相同的 prod_workspace_open。
         "autoWorkspace": std::env::var("LUMICRAFT_AUTOWORKSPACE").unwrap_or_default(),
+        // V3-05 真 GUI：以 `LUMICRAFT_AUTOBROWSE` 从正式入口注入浏览范围，
+        // 前端仍走同一 `prod_browse_open`（不绕过验源/清单/配对）。
+        "autoBrowse": std::env::var("LUMICRAFT_AUTOBROWSE").unwrap_or_default(),
         "dev": std::env::var("LUMICRAFT_DEV").as_deref() == Ok("1"),
         "c12Trace": c12_trace_enabled(),
         // C29 T11：真 GUI 主串预置路径，绕过自动化不可达的原生文件面板；仍走同一服务命令。

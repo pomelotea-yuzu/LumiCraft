@@ -6169,3 +6169,7 @@ if (boot?.autoOpen) await openPath(boot.autoOpen);
 if (boot?.autoWorkspace) {
   await openWorkspacePaths(String(boot.autoWorkspace).split(":").filter(Boolean));
 }
+if (boot?.autoBrowse) {
+  const browsePaths = String(boot.autoBrowse).split(":").filter(Boolean);
+  if (browsePaths.length) await openBrowse(browsePaths, browsePaths.length > 1 ? "files" : "directory");
+}
