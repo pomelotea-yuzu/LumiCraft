@@ -251,4 +251,16 @@ fn v304_real_dng_routes_to_raw_and_inspects() {
         src.effective_size
     );
     println!("V3-04 真 DNG inspect 成功: size={:?}", src.effective_size);
+
+    // 这份 DNG 无 AsShotWhiteXY tag：白平衡依据必须诚实降级为 Estimated，不臆造 AsShot。
+    let raw = src.raw.as_ref().expect("DNG 源应带 RawInfo");
+    assert_eq!(
+        raw.wb_basis,
+        lumicraft_core::WhiteBalanceBasis::Estimated,
+        "缺拍摄白点记录时不得谎报 AsShot"
+    );
+    println!(
+        "V3-04 真 DNG wb_basis={:?}（无白点记录→Estimated）",
+        raw.wb_basis
+    );
 }

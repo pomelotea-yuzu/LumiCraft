@@ -386,7 +386,13 @@ fn inspect_raw(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<Sour
             native_size: info.native_size,
             develop_caps: info.develop_caps,
             neutral: info.neutral,
-            wb_basis: lumicraft_core::WhiteBalanceBasis::Estimated,
+            // V3-04/2.3：只有 DNG 明确带合法的 AsShotWhiteXY（拍摄白点）时才标 AsShot；
+            // 缺记录/损坏/非 DNG 一律 Estimated，不臆造拍摄白平衡依据。
+            wb_basis: if crate::tiff::dng_as_shot_white_xy(bytes.bytes()).is_some() {
+                lumicraft_core::WhiteBalanceBasis::AsShot
+            } else {
+                lumicraft_core::WhiteBalanceBasis::Estimated
+            },
         }),
         versions: raw_versions(),
         input_profile: None,

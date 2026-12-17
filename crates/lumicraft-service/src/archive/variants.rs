@@ -353,6 +353,42 @@ impl Archive {
             params![variant_id, binding.path_bytes(), binding.sha256],
         )
         .map_err(|_| ArchiveError::Write("variant_pointer_update"))?;
+        // V3-04/2.6（R2）：起始历史（s0 + position）与版本指针在同一创建事务内写入，
+        // 不再分两次事务——失败时一起回滚，不会出现"版本已建但起始历史缺失"的半成品。
+        // 仅当起点文档可解释且 schema 为当前版本时才建 s0，与 init_history_if_missing 一致；
+        // 旧档另建仍保留记录、留待后续按需初始化，不伪造兼容。
+        if doc_schema == i64::from(lumicraft_core::DOCUMENT_SCHEMA_VERSION)
+            && EditDocument::from_json(document_json).is_ok()
+            && serde_json::from_str::<ImageVersions>(versions_json).is_ok()
+        {
+            let now = now_seconds();
+            let content_key = EditDocument::from_json(document_json)
+                .map(|d| d.content_key())
+                .unwrap_or_default();
+            tx.execute(
+                "INSERT OR IGNORE INTO edit_step (
+                     step_id, variant_id, ordinal, revision, document_schema,
+                     image_versions, document, content_key, created_at
+                 ) VALUES ('s0', ?1, 0, 1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    variant_id,
+                    doc_schema,
+                    versions_json,
+                    document_json,
+                    content_key,
+                    now
+                ],
+            )
+            .map_err(|_| ArchiveError::Write("variant_history_step"))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO history_position (
+                     variant_id, current_step_id, undo_stack, redo_stack,
+                     next_step, revision, revision_token, updated_at
+                 ) VALUES (?1, 's0', '[]', '[]', 1, 1, ?2, ?3)",
+                params![variant_id, token, now],
+            )
+            .map_err(|_| ArchiveError::Write("variant_history_position"))?;
+        }
         if let Some(barrier) = &self.barrier {
             barrier
                 .wait_inside_transaction()

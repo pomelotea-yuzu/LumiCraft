@@ -115,6 +115,60 @@ pub fn dng_signature(bytes: &[u8]) -> Option<DngSignature> {
     Some(DngSignature { version, pro_raw })
 }
 
+/// V3-04/2.3：读 DNG `AsShotWhiteXY`（tag 0xC629，SRATIONAL×2）核验拍摄白点。
+///
+/// 返回 `(x, y)` 仅当两份 SRATIONAL 的分母非零且商有限、落在合理 XY 色度范围（0..1）；
+/// 否则返回 `None`——不把损坏/越界的白点当有效拍摄记录。
+#[must_use]
+pub fn dng_as_shot_white_xy(bytes: &[u8]) -> Option<(f64, f64)> {
+    let endian = endian_of(bytes)?;
+    let mut off = usize::try_from(endian.u32(bytes.get(4..8)?).unwrap_or(u32::MAX)).ok()?;
+    let mut visited = 0usize;
+    while off != 0 && visited < 8 {
+        visited += 1;
+        let n = usize::from(endian.u16(bytes.get(off..off.checked_add(2)?)?)?);
+        for i in 0..n {
+            let entry = off.checked_add(2)?.checked_add(i.checked_mul(12)?);
+            let e = entry
+                .and_then(|s| s.checked_add(12))
+                .and_then(|end| bytes.get(entry?..end))?;
+            if endian.u16(&e[0..2])? != 0xC629 {
+                continue;
+            }
+            // SRATIONAL×2：8 字节。内联放不下（>4），必在数据区。
+            let typ = endian.u16(&e[2..4])?;
+            let count = endian.u32(&e[4..8])?;
+            if typ != 10 || count != 2 {
+                return None;
+            }
+            let data_off = usize::try_from(endian.u32(&e[8..12])?).ok()?;
+            // AsShotWhiteXY = SRATIONAL×2 = 16 字节。
+            let raw = bytes.get(data_off..data_off.checked_add(16)?)?;
+            let rat = |i: usize| -> Option<f64> {
+                // 每个 SRATIONAL 占 8 字节（分子 4 + 分母 4），字节序跟随容器。
+                let base = i.checked_mul(8)?;
+                let q4: [u8; 4] = raw.get(base..base.checked_add(4)?)?.try_into().ok()?;
+                let d4: [u8; 4] = raw.get(base + 4..base.checked_add(8)?)?.try_into().ok()?;
+                let (num, den) = if endian.little {
+                    (i32::from_le_bytes(q4), i32::from_le_bytes(d4))
+                } else {
+                    (i32::from_be_bytes(q4), i32::from_be_bytes(d4))
+                };
+                if den == 0 {
+                    return None;
+                }
+                let q = f64::from(num) / f64::from(den);
+                (q.is_finite() && q > 0.0 && q < 1.0).then_some(q)
+            };
+            let x = rat(0)?;
+            let y = rat(1)?;
+            return Some((x, y));
+        }
+        off = ifd_next_offset(bytes, endian, off).unwrap_or(0);
+    }
+    None
+}
+
 /// 结构性 RAW 证据（D1：相机 `Make`／EXIF 不是 RAW 证据）。
 ///
 /// 扫描 IFD0、IFD 链与 `SubIFDs`（有界）：
@@ -676,5 +730,42 @@ mod tests {
         // 没有 APP1：报"缺失"而不是 1
         let bare = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x03, 0x01, 0xFF, 0xD9];
         assert!(jpeg_exif_meta(&bare).map(|m| m.orientation).is_none());
+    }
+
+    /// 构造带 AsShotWhiteXY（SRATIONAL×2）的小端 TIFF。
+    fn tiff_with_as_shot_xy(x: (i32, i32), y: (i32, i32)) -> Vec<u8> {
+        // IFD0@8: 1 entry; entry@10..22; next@22..26; data@26
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II\x2a\x00");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0xC629u16.to_le_bytes()); // tag
+        out.extend_from_slice(&10u16.to_le_bytes()); // SRATIONAL
+        out.extend_from_slice(&2u32.to_le_bytes()); // count
+        out.extend_from_slice(&26u32.to_le_bytes()); // value offset (data area)
+        out.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        out.extend_from_slice(&x.0.to_le_bytes());
+        out.extend_from_slice(&x.1.to_le_bytes());
+        out.extend_from_slice(&y.0.to_le_bytes());
+        out.extend_from_slice(&y.1.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn v304_dng_as_shot_white_xy_reads_valid_and_rejects_bad() {
+        let v = tiff_with_as_shot_xy((3128, 10000), (3290, 10000));
+        assert_eq!(dng_as_shot_white_xy(&v), Some((0.3128, 0.329)));
+        // 分母 0：不把损坏白点当有效记录
+        let bad = tiff_with_as_shot_xy((3128, 0), (3290, 10000));
+        assert_eq!(dng_as_shot_white_xy(&bad), None);
+        // 超出合理色度范围：拒绝
+        let oor = tiff_with_as_shot_xy((31280, 10000), (3290, 10000));
+        assert_eq!(dng_as_shot_white_xy(&oor), None);
+        // 无该 tag：None
+        let mut none = b"II\x2a\x00".to_vec();
+        none.extend_from_slice(&8u32.to_le_bytes());
+        none.extend_from_slice(&0u16.to_le_bytes());
+        none.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(dng_as_shot_white_xy(&none), None);
     }
 }
