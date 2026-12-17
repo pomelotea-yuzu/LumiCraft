@@ -498,6 +498,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
     // 末位敏感的负值：0xBE99999A = -0.300000012，比 -0.3 更能暴露序列化丢位
     let doc = EditDocument {
         frame_extras: None,
+        light_color: None,
         schema: DOCUMENT_SCHEMA_VERSION,
         global: {
             let mut set = lumicraft_core::ParamSet::new();

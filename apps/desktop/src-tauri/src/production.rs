@@ -355,6 +355,83 @@ fn panel_specs(source: SourceKind) -> serde_json::Value {
         "groups": groups,
         "discs": discs,
         "local": local,
+        "lightColor": light_color_spec(),
+    })
+}
+
+/// V3-08：光色段的控件规格。范围与默认值全部来自 Rust 常量，前端只消费。
+fn light_color_spec() -> serde_json::Value {
+    use lumicraft_core::light_color::{
+        BALANCE_LIMIT_MILLI, COLOR_AXIS_LIMIT, HUE_SHIFT_MAX_DEG, MIX_DEFAULT_MILLI, MIX_MAX_MILLI,
+        MIX_MIN_MILLI, SPLIT_SOFTNESS_MAX_DEG, SPLIT_WIDTH_MAX_DEG,
+    };
+    let axis = |label: &str| {
+        json!({
+            "label": label,
+            "min": -i32::from(COLOR_AXIS_LIMIT),
+            "max": i32::from(COLOR_AXIS_LIMIT),
+            "step": 1,
+            "default": 0,
+        })
+    };
+    let hue = |label: &str| {
+        json!({
+            "label": label,
+            "min": -i32::from(HUE_SHIFT_MAX_DEG),
+            "max": i32::from(HUE_SHIFT_MAX_DEG),
+            "step": 1,
+            "default": 0,
+        })
+    };
+    let groups = [
+        ("baseTone", "基础明暗"),
+        ("vibranceSaturation", "浓淡"),
+        ("curves", "曲线"),
+        ("split", "分色"),
+        ("grading", "分级"),
+        ("texture", "质感"),
+    ]
+    .into_iter()
+    .map(|(id, label)| json!({ "id": id, "label": label, "defaultEnabled": true }))
+    .collect::<Vec<_>>();
+    let zones = [
+        ("total", "总体"),
+        ("shadows", "阴影"),
+        ("midtones", "中间调"),
+        ("highlights", "高光"),
+    ]
+    .into_iter()
+    .map(|(id, label)| {
+        json!({
+            "id": id,
+            "label": label,
+            "hueShift": hue("色相"),
+            "saturation": axis("饱和度"),
+            "lightness": axis("明度"),
+        })
+    })
+    .collect::<Vec<_>>();
+    json!({
+        "groups": groups,
+        "split": {
+            "centerHueDeg": { "label": "中心色相", "min": 0, "max": 360, "step": 1, "default": 0 },
+            "widthDeg": { "label": "范围宽度", "min": 0, "max": SPLIT_WIDTH_MAX_DEG, "step": 1, "default": 0 },
+            "softnessDeg": { "label": "软过渡", "min": 0, "max": SPLIT_SOFTNESS_MAX_DEG, "step": 1, "default": 0 },
+            "hueShift": hue("色相"),
+            "saturation": axis("饱和度"),
+            "lightness": axis("明度"),
+        },
+        "grading": {
+            "zones": zones,
+            "balanceMilli": { "label": "平衡", "min": -BALANCE_LIMIT_MILLI, "max": BALANCE_LIMIT_MILLI, "step": 10, "default": 0 },
+            "mixMilli": { "label": "混合", "min": MIX_MIN_MILLI, "max": MIX_MAX_MILLI, "step": 10, "default": MIX_DEFAULT_MILLI },
+        },
+        "mono": {
+            "label": "黑白混色",
+            "bands": lumicraft_core::HueBand::ALL.iter().map(|band| band.as_str()).collect::<Vec<_>>(),
+            "weight": axis("灰度权重"),
+        },
+        "lumaCurveChannel": "luma",
     })
 }
 

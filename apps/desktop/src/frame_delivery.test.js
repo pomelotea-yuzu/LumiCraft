@@ -12,7 +12,7 @@ globalThis.ImageData = class ImageData {
 };
 const { decodeFrame } = await import("./frame_delivery.js");
 
-function frame(colorSpace, version = 3, w = 2, h = 2) {
+function frame(colorSpace, version = 4, w = 2, h = 2) {
   const meta = {
     version,
     colorSpace,
@@ -43,5 +43,5 @@ test("sRGB 与 Display P3 帧都被解码，像素长度/值正确", () => {
 
 test("未知色彩空间与其它协议错误一样被拒绝", () => {
   assert.throws(() => decodeFrame(frame("adobergb"), canvas), /frame_color_space/);
-  assert.throws(() => decodeFrame(frame("srgb", 4), canvas), /frame_version/);
+  assert.throws(() => decodeFrame(frame("srgb", 3), canvas), /frame_version/);
 });

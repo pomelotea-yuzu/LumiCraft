@@ -4181,6 +4181,7 @@ fn observed_document(candidate: &EditDocument, observation: Observation) -> Edit
             // V3-07：同构图对照保留扩展段（设计 §3「保留同构图的原图分割对照」）；
             // 只清掉全局/局部/曲线/颜色混合，构图角、裁框与扩展段保持不变。
             frame_extras: candidate.frame_extras.clone(),
+            light_color: None,
             crop: candidate.crop,
             framing: candidate.framing,
             ..EditDocument::baseline()

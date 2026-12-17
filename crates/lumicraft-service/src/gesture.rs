@@ -114,6 +114,9 @@ pub enum EditPatch {
     /// V3-04：RAW 显影段整体替换；`None` 表示移除（回到基础显影）。
     /// 段内逐片初值由服务层从解码器回读后构造，前端只提交覆盖意图；坏段在落地前严格校验。
     RawDevelop(Option<lumicraft_core::RawDevelopSegment>),
+    /// V3-08：全局光色段整体替换；`None` 表示移除（回到原有曲线／八色域行为）。
+    /// 段内版本与值域在落地前严格校验；中性段由 setter 归一为缺段。
+    LightColor(Option<lumicraft_core::LightColorSegment>),
     /// 当前手势的最新一笔目标；索引固定为起笔前笔迹数，更新草稿不累加。
     Liquify {
         index: usize,
@@ -1426,6 +1429,15 @@ fn apply_patch(
                     .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
             }
             next = next.with_raw_develop(segment.clone());
+        }
+        EditPatch::LightColor(segment) => {
+            // 严格校验在归一之前；坏段（未知版本/越界色相/非法明度曲线）不落地。
+            if let Some(segment) = segment.as_ref() {
+                segment
+                    .validate()
+                    .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+            }
+            next = next.with_light_color(segment.clone());
         }
         EditPatch::Liquify { index, stroke } => {
             let mut slot = doc

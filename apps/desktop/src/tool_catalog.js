@@ -13,6 +13,13 @@ const ALIASES = {
   "tone.contrast": ["对比", "反差"],
   "color.vibrance": ["自然饱和度", "鲜艳"],
   "color.saturation": ["饱和度"],
+  // V3-08：光色进阶控件别名，按修图目的/画面部位可查。
+  "light.grading.total": ["分级", "色彩分级", "调色", "总体色调"],
+  "light.grading.shadows": ["阴影染色", "暗部色调"],
+  "light.grading.highlights": ["高光染色", "亮部色调"],
+  "light.split": ["分色", "指定颜色", "色相范围", "取色"],
+  "light.mono": ["黑白", "灰度", "黑白混色", "去色"],
+  "light.luma": ["明度曲线", "亮度曲线"],
 };
 
 /**
@@ -78,6 +85,10 @@ export function toolEntries() {
     // V3-04：显影面板的基础项作为独立查找入口，与「额外降噪/锐化」全局滑杆同名不同类，
     // 查找「降噪」时两者都出现，用户能区分基础与额外并定位到各自控件。
     { key: "tool.rawDevelop", label: "基础显影", aliases: ["显影", "镜头校正", "基础降噪", "基础锐化", "高光恢复", "暗角", "紫边", "畸变"], scope: "global", kind: "tool", tool: "rawDevelop" },
+    // V3-08：光色进阶控件入口，定位到「分级与黑白」折叠组内的对应控件。
+    { key: "light.grading", label: "色彩分级", aliases: ["分级", "阴影", "中间调", "高光", "色调", "平衡", "混合"], scope: "global", kind: "tool", tool: "lightColor" },
+    { key: "light.split", label: "自定义分色", aliases: ["分色", "指定颜色", "色相范围", "取色"], scope: "global", kind: "tool", tool: "lightColor" },
+    { key: "light.mono", label: "黑白混色", aliases: ["黑白", "灰度", "去色"], scope: "global", kind: "tool", tool: "lightColor" },
   ];
 }
 

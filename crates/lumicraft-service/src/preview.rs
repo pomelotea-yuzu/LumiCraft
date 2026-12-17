@@ -151,6 +151,8 @@ pub struct PreviewFrame {
     /// V3-03/3.4：本帧的送显目标与显示环境代次（从冻结的票透传）。
     pub display_target: crate::frame::DisplayTarget,
     pub display_generation: u64,
+    /// V3-08：本帧工作图的直方图统计（有界采样）。辅助数据，缺失时前端显示待更新。
+    pub histogram: Option<lumicraft_core::HistogramStats>,
 }
 
 impl PartialEq for PreviewFrame {
@@ -617,6 +619,7 @@ mod tests {
     fn snap() -> lumicraft_core::ImagingSnapshot {
         lumicraft_core::ImagingSnapshot {
             frame_extras: None,
+            light_color: None,
             source: lumicraft_core::SourceIdentity::new("0".repeat(64)),
             source_kind: lumicraft_core::SourceKind::Ordinary,
             params: lumicraft_core::ParamSet::new(),
@@ -677,6 +680,7 @@ mod tests {
             lens_receipt: None,
             display_target: task.display_target,
             display_generation: task.display_generation,
+            histogram: None,
         }
     }
 

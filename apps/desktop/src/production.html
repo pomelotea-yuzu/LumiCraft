@@ -269,6 +269,13 @@
           </fieldset>
         </div>
         <div id="panel-adjust">
+          <fieldset class="tool-group" id="histogram-box">
+            <legend>明暗分布</legend>
+            <canvas id="histogram-canvas" width="240" height="80" aria-label="亮度与 RGB 直方图"></canvas>
+            <p id="histogram-note" class="tool-hint">工作图 sRGB SDR 参考</p>
+            <label class="param-row"><input id="histogram-toggle" type="checkbox" checked aria-label="显示直方图" /><span class="param-name">直方图</span></label>
+            <label class="param-row"><input id="endpoint-toggle" type="checkbox" aria-label="显示黑白端点提示" /><span class="param-name">高光／阴影端点</span></label>
+          </fieldset>
           <div id="adjust-slot"></div>
           <details class="fold" id="curve-fold">
             <summary>曲线</summary>
@@ -277,6 +284,10 @@
           <details class="fold" id="mix-fold">
             <summary>颜色混合</summary>
             <div id="mix-slot"></div>
+          </details>
+          <details class="fold" id="light-color-fold">
+            <summary>分级与黑白</summary>
+            <div id="light-color-slot"></div>
           </details>
         </div>
         <div id="panel-style" hidden>
@@ -416,6 +427,14 @@
       </div>
       <div id="panel-tool" hidden>
         <button id="tool-back">← 返回调整</button>
+        <dialog id="crop-leave-dialog">
+          <p>当前有未完成的构图草稿，离开前如何处理？</p>
+          <div class="dlg-actions">
+            <button id="crop-leave-finish" type="button">完成构图并继续</button>
+            <button id="crop-leave-discard" type="button">放弃并继续</button>
+            <button id="crop-leave-stay" type="button">继续编辑</button>
+          </div>
+        </dialog>
         <fieldset id="crop-controls" class="tool-group" hidden>
           <legend>裁剪构图</legend>
           <div class="tool-row">

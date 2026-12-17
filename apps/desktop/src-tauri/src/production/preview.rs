@@ -568,6 +568,8 @@ fn prod_preview_blocking(
     // V3-03/3.4：从帧取出送显目标与代次（像素在此后被移走），写进元数据供前端核对。
     let display_target = result.display_target;
     let display_generation = result.display_generation;
+    // V3-08：直方图是帧自带的辅助统计，与帧同票取走。
+    let histogram = result.histogram;
     let pixels = result.pixels;
     let accepted = task.identity.view_generation == req.view_generation;
     let source_id = service.open_info().map(|i| i.source_id).unwrap_or_default();
@@ -636,6 +638,7 @@ fn prod_preview_blocking(
         revision: task.snapshot.revision,
         has_layer_transform: has_layer_transform && !is_tool,
         display_generation, // V3-03/3.4：发起时固定的显示环境代次，前端据此拒收旧环境迟到帧
+        histogram,          // V3-08：工作图直方图（辅助数据，透明视口无样本）
     };
     let encode_started = Instant::now();
     let packet = service.encode_frame(&meta, &pixels.rgba)?;

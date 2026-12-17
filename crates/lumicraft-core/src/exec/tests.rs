@@ -868,6 +868,7 @@ fn wb_snapshot(ev: f32, temperature: f32, tint: f32) -> crate::ImagingSnapshot {
     }
     crate::ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params,
@@ -1126,6 +1127,7 @@ fn detail_snapshot(pairs: &[(&str, f32)]) -> crate::ImagingSnapshot {
     }
     crate::ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params,

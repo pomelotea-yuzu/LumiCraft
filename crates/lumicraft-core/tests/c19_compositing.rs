@@ -179,6 +179,7 @@ fn identity_includes_stack_excludes_locator() {
     fn snap(stack: CompositionStack) -> ImagingSnapshot {
         let mut s = ImagingSnapshot {
             frame_extras: None,
+            light_color: None,
             source: SourceIdentity::new("aa"),
             source_kind: SourceKind::Ordinary,
             params: Default::default(),

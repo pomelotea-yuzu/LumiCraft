@@ -7,13 +7,14 @@
 #![allow(clippy::default_trait_access)]
 
 use lumicraft_core::{
-    ExecutionStrategy, Extent, ImageRecipe, ImageVersions, ImagingSnapshot, PixelRegion,
+    ExecutionStrategy, Extent, ImageRecipe, ImageVersions, ImagingSnapshot, PixelRegion, PlanStep,
     RenderPlan, RenderTarget, ResolveError, SourceIdentity, SourceKind, TargetDescription,
 };
 
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params: Default::default(),
@@ -154,4 +155,154 @@ fn contract_registry_tracks_declared_footprints_and_temp() {
     assert_eq!(stages, plan.stages());
     // 朴素图至少有源解释与裁剪步骤；无邻域时不声明临时量。
     assert!(contracts.iter().any(|c| c.stage == "io.normalize"));
+}
+
+// ===== V3-08 · 光色段经共享配方编译 =====
+
+#[test]
+fn v308_light_color_steps_compile_in_design_order() {
+    use lumicraft_core::{
+        ColorGrading, CurvePoint, CustomSplit, GradeBand, LightColorSegment, PlanStep, ToneCurve,
+    };
+    let mut snap = snapshot();
+    let grading = ColorGrading {
+        shadows: GradeBand {
+            hue_shift: 15,
+            saturation: 10,
+            lightness: 0,
+        },
+        ..ColorGrading::default()
+    };
+    snap.light_color = Some(LightColorSegment {
+        luma_curve: Some(ToneCurve {
+            points: vec![
+                CurvePoint { x: 0, y: 0 },
+                CurvePoint { x: 2048, y: 2400 },
+                CurvePoint { x: 4096, y: 4096 },
+            ],
+        }),
+        split: Some(CustomSplit {
+            center_hue_deg: 240,
+            width_deg: 30,
+            softness_deg: 20,
+            saturation: 30,
+            ..CustomSplit::default()
+        }),
+        grading: Some(grading),
+        ..LightColorSegment::default()
+    });
+    let recipe = ImageRecipe::compile(&snap, &[]).unwrap();
+    let steps = recipe.steps();
+    // 设计 §2 顺序：明度曲线 → 分色 → 分级。
+    let luma = steps
+        .iter()
+        .position(|s| *s == PlanStep::LumaCurve)
+        .expect("明度曲线步骤");
+    let split = steps
+        .iter()
+        .position(|s| *s == PlanStep::Split)
+        .expect("分色步骤");
+    let grading = steps
+        .iter()
+        .position(|s| *s == PlanStep::Grading)
+        .expect("分级步骤");
+    assert!(luma < split && split < grading, "{steps:?}");
+    // 无黑白时不得生成 Monochrome。
+    assert!(!steps.contains(&PlanStep::Monochrome));
+}
+
+#[test]
+fn v308_monochrome_pauses_grading_and_neutral_segment_is_bypassed() {
+    use lumicraft_core::{ColorGrading, GradeBand, LightColorSegment, MonochromeMix, PlanStep};
+    let grading = ColorGrading {
+        total: GradeBand {
+            hue_shift: 20,
+            saturation: 0,
+            lightness: 0,
+        },
+        ..ColorGrading::default()
+    };
+    let mut snap = snapshot();
+    snap.light_color = Some(LightColorSegment {
+        grading: Some(grading),
+        monochrome: Some(MonochromeMix {
+            enabled: true,
+            ..MonochromeMix::default()
+        }),
+        ..LightColorSegment::default()
+    });
+    let recipe = ImageRecipe::compile(&snap, &[]).unwrap();
+    let steps = recipe.steps();
+    assert!(steps.contains(&PlanStep::Monochrome));
+    assert!(!steps.contains(&PlanStep::Grading), "黑白开启时暂停分级");
+
+    // 中性光色段：步骤与无段完全一致，成像身份一致。
+    let mut neutral = snapshot();
+    neutral.light_color = Some(LightColorSegment::default());
+    let neutral_recipe = ImageRecipe::compile(&neutral, &[]).unwrap();
+    let plain_recipe = ImageRecipe::compile(&snapshot(), &[]).unwrap();
+    assert_eq!(neutral_recipe.steps(), plain_recipe.steps());
+    assert_eq!(neutral_recipe.imaging_id(), plain_recipe.imaging_id());
+}
+
+#[test]
+fn v308_light_color_changes_imaging_not_develop_identity() {
+    use lumicraft_core::{ColorGrading, GradeBand, LightColorSegment};
+    let base = snapshot();
+    let mut with = snapshot();
+    let grading = ColorGrading {
+        highlights: GradeBand {
+            hue_shift: 0,
+            saturation: 40,
+            lightness: 0,
+        },
+        ..ColorGrading::default()
+    };
+    with.light_color = Some(LightColorSegment {
+        grading: Some(grading),
+        ..LightColorSegment::default()
+    });
+    assert_ne!(with.imaging_id(), base.imaging_id());
+    assert_eq!(with.develop_key(), base.develop_key(), "光色不改显影键");
+}
+
+#[test]
+fn v308_disabled_group_bypasses_upstream_steps() {
+    use lumicraft_core::{LightColorGroups, LightColorSegment};
+    let mut snap = snapshot();
+    snap.params
+        .insert(
+            &lumicraft_core::ParamKey::new(lumicraft_core::Domain::Tone, "contrast"),
+            lumicraft_core::ParamValue::F32(0.8),
+            lumicraft_core::SourceKind::Ordinary,
+        )
+        .unwrap();
+    // 基础明暗组关闭：contrast 步骤不生成。
+    snap.light_color = Some(LightColorSegment {
+        groups: LightColorGroups {
+            base_tone: false,
+            ..LightColorGroups::default()
+        },
+        ..LightColorSegment::default()
+    });
+    let recipe = ImageRecipe::compile(&snap, &[]).unwrap();
+    let steps = recipe.steps();
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step, PlanStep::ContrastAdjustment(_))),
+        "基础明暗组关闭时不得生成反差步骤: {steps:?}"
+    );
+
+    // 停用组的保留值进内容身份但不进成像身份：改 contrast 不改变 imaging_id。
+    let mut another = snap.clone();
+    another
+        .params
+        .insert(
+            &lumicraft_core::ParamKey::new(lumicraft_core::Domain::Tone, "contrast"),
+            lumicraft_core::ParamValue::F32(-0.5),
+            lumicraft_core::SourceKind::Ordinary,
+        )
+        .unwrap();
+    assert_eq!(another.imaging_id(), snap.imaging_id());
 }

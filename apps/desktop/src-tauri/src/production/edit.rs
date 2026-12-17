@@ -78,6 +78,10 @@ pub struct PatchReq {
     /// `kind = "inputProfile"`：`srgb`／`p3`，缺省或 `auto` 表示恢复自动（V3-03/3.2）。
     #[serde(default)]
     pub profile: Option<String>,
+    /// V3-08 `kind = "lightColor"`：光色段整体替换（snake_case JSON，前端按 Rust 字段构造）。
+    /// 缺省且 clear=true 表示移除段。
+    #[serde(default)]
+    pub light_color: Option<serde_json::Value>,
 }
 
 /// 选区几何的线上形态：`kind` 决定读哪些字段。
@@ -410,6 +414,18 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                 curve: req.curve.map(|curve| lumicraft_core::ToneCurve {
                     points: curve.points,
                 }),
+            }
+        }
+        "lightColor" => {
+            // V3-08：整段替换。前端传 snake_case JSON，直接反序列化成 core 段；
+            // 版本与值域由 EditPatch::LightColor 落地前严格校验。
+            if clear {
+                EditPatch::LightColor(None)
+            } else {
+                let value = req.light_color.ok_or("lightColor patch needs lightColor")?;
+                let segment: lumicraft_core::LightColorSegment =
+                    serde_json::from_value(value).map_err(|_| "lightColor patch malformed")?;
+                EditPatch::LightColor(Some(segment))
             }
         }
         "mix" => {
@@ -979,6 +995,7 @@ mod v303_tests {
             liquify: None,
             stroke_index: None,
             profile: profile.map(str::to_string),
+            light_color: None,
         }
     }
 

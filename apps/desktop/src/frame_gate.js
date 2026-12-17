@@ -2,7 +2,8 @@
 // C06 T07 起多一条：帧必须属于前端规划这次取片时用的那份构图（compositionId）。
 export function frameRejection(meta, expected, lastSeq) {
   if (!meta || meta.accepted !== true) return "not_accepted";
-  if (meta.version !== 3) return "unsupported_version";
+  // V3-08：帧版本 4（带直方图）；旧帧拒收。
+  if (meta.version !== 4) return "unsupported_version";
   if (!meta.composition) return "missing_composition";
   if (meta.sourceId !== expected.sourceId) return "wrong_source";
   if (meta.viewGeneration !== expected.viewGeneration) return "stale_view";

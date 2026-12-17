@@ -21,9 +21,11 @@ pub mod film;
 pub mod frame_extras;
 pub mod geometry;
 pub mod grid;
+pub mod histogram;
 pub mod lens_blur;
 pub mod lens_exec;
 pub mod lens_metrics;
+pub mod light_color;
 pub mod local;
 pub mod lut;
 pub mod makeup;
@@ -37,6 +39,7 @@ pub mod raw_develop;
 pub mod repair;
 pub mod skin;
 pub mod tiles;
+pub mod tone_ops;
 pub mod vignette_defringe;
 pub mod warp;
 pub mod warp_metrics;
@@ -111,6 +114,10 @@ pub use geometry::{
     rotate_composition, rotate_crop_clockwise, rotate_crop_counterclockwise,
 };
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
+pub use histogram::{
+    BINS as HISTOGRAM_BINS, ChannelStats, HistogramStats, accumulate as accumulate_histogram,
+    accumulate_with_limit as accumulate_histogram_with_limit,
+};
 pub use lens_blur::{
     DEFAULT_LENS_STRENGTH, DEPTH_MAX_SIDE, DEPTH_OBJECT_VERSION, DepthObjectRef,
     LENS_DOCUMENT_SCHEMA_VERSION, LENS_ENGINE_VERSION, LENS_LUMA_SCALE, LENS_OPERATOR_VERSION,
@@ -132,6 +139,13 @@ pub use lens_metrics::{
     full_recompute as lens_metrics_recompute, prefix_builds as lens_metrics_prefix,
     produce_calls as lens_metrics_produce, reset as lens_metrics_reset,
     snapshot as lens_metrics_snapshot,
+};
+pub use light_color::{
+    BALANCE_LIMIT_MILLI, CENTER_HUE_MAX_DEG, COLOR_AXIS_LIMIT, ColorGrading, CustomSplit,
+    GradeBand, HUE_SHIFT_MAX_DEG, LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION, LIGHT_COLOR_ENGINE_VERSION,
+    LIGHT_COLOR_OPERATOR_VERSION, LIGHT_COLOR_SEGMENT_VERSION, LightColorError,
+    LightColorGroupKind, LightColorGroups, LightColorSegment, MIX_DEFAULT_MILLI, MIX_MAX_MILLI,
+    MIX_MIN_MILLI, MonochromeMix, SPLIT_SOFTNESS_MAX_DEG, SPLIT_WIDTH_MAX_DEG,
 };
 pub use local::{
     AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS,
@@ -186,6 +200,7 @@ pub use tiles::{
     input_footprint_for, plan_stroke_signature, prefix_dependencies, region_local_signature,
     stroke_footprint, target_dependencies, tile_grid_for, tile_signature,
 };
+pub use tone_ops::{GradingOps, LumaCurveOps, MonoOps, SplitOps};
 pub use vignette_defringe::{apply_defringe, apply_vignette, defringe_pixel, vignette_gain};
 pub use warp::{
     LiquifyStroke, WARP_FEATURE_COUNT, WARP_ITERATION_EPSILON, WARP_LIPSCHITZ_LIMIT,

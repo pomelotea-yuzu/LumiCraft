@@ -5,7 +5,7 @@ import { frameRejection } from "./frame_gate.js";
 
 const composition = { compositionId: "comp-1" };
 const meta = {
-  version: 3,
+  version: 4,
   accepted: true,
   sourceId: "src-1",
   viewGeneration: 4,

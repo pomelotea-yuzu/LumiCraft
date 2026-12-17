@@ -83,6 +83,7 @@ fn meta_of(frame: &lumicraft_service::PreviewFrame) -> FrameMeta {
         revision: 0,
         has_layer_transform: false,
         display_generation: 0,
+        histogram: None,
     }
 }
 

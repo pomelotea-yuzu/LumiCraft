@@ -16,7 +16,9 @@ use crate::preview::ViewportSignature;
 /// 帧因此可以自证"属于哪份几何"；v1 前端读不到这个字段，必须拒绝。
 /// v3（FIX08 R03）：元数据带 `kind`/`activation`/`revision`/`has_layer_transform`，
 /// 修边落笔据此只在"未叠层变换的同修订工具帧"上接笔；v2 前端读不到，必须拒绝。
-pub const FRAME_VERSION: u8 = 3;
+/// v4（V3-08）：元数据带 `histogram`（工作图有界统计），直方图与帧同票到达；
+/// v3 前端读不到，必须拒绝。统计为辅助数据，失败或透明视口时为 `null`。
+pub const FRAME_VERSION: u8 = 4;
 
 /// 帧的观察种类：合成帧不接修边源落点，只有工具帧可接。
 pub const FRAME_KIND_COMPOSITE: &str = "composite";
@@ -107,6 +109,10 @@ pub struct FrameMeta {
     /// V3-03/3.3：显示环境代次。换屏/色域变化推进它，前端据此拒绝旧环境迟到的帧。
     #[serde(default)]
     pub display_generation: u64,
+    /// V3-08：本帧工作图的有界直方图统计（辅助数据，与帧同票到达）。
+    /// 透明视口无有效样本时 `has_samples` 为 false；统计缺失为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub histogram: Option<lumicraft_core::HistogramStats>,
 }
 
 fn default_frame_kind() -> String {
@@ -372,6 +378,7 @@ mod tests {
             revision: 3,
             has_layer_transform: false,
             display_generation: 0,
+            histogram: None,
         }
     }
 
@@ -406,6 +413,30 @@ mod tests {
         let decoded = decode(&encode(&composite, &[3; 16]).unwrap()).unwrap();
         assert_eq!(decoded.meta.kind, FRAME_KIND_COMPOSITE);
         assert!(decoded.meta.has_layer_transform);
+    }
+
+    #[test]
+    fn v308_histogram_roundtrips_and_old_frame_version_is_rejected() {
+        // 直方图随帧同票到达；v3 前端读不到 histogram 字段，必须拒收（bump 到 v4）。
+        assert_eq!(FRAME_VERSION, 4);
+        let mut with_hist = meta();
+        let mut luma = lumicraft_core::ChannelStats::default();
+        luma.bins[118] = 2.0;
+        let stats = lumicraft_core::HistogramStats {
+            sample_weight: 3.0,
+            luma,
+            clipped_white: 1.0,
+            sampled: 3,
+            ..lumicraft_core::HistogramStats::default()
+        };
+        with_hist.histogram = Some(stats.clone());
+        let decoded = decode(&encode(&with_hist, &[3; 16]).unwrap()).unwrap();
+        assert_eq!(decoded.meta.histogram, Some(stats));
+
+        // 手写 v3 版本帧：降级必须被拒。
+        let mut old = with_hist;
+        old.version = 3;
+        assert!(decode(&encode(&old, &[3; 16]).unwrap()).is_err());
     }
 
     #[test]

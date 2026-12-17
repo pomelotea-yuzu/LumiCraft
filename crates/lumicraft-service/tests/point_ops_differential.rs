@@ -226,6 +226,7 @@ fn snapshot(params: &[(&str, f64)]) -> ImagingSnapshot {
     }
     ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params: set,

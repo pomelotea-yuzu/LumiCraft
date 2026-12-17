@@ -37,6 +37,7 @@ fn versions() -> ImageVersions {
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: SourceIdentity::new("c16-fixture-source-hex-00000000000000000000000000000000"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

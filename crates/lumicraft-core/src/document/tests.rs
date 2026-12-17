@@ -254,6 +254,7 @@ fn baseline_is_unmodified_and_full_crop_normalizes_away() {
     // Some(full) 归一成 None：同一成像只能有一个身份
     let whole = EditDocument {
         frame_extras: None,
+        light_color: None,
         crop: Some(CropRect::full(100, 50)),
         global: doc_with_global("exposure.ev", 0.0).global,
         ..EditDocument::baseline()
@@ -319,6 +320,7 @@ fn content_key_ignores_order_and_sign_of_zero_but_not_any_real_change() {
     // 端点末位变化必须可分辨，否则重开后会"看不出改了哪里"
     let g1 = EditDocument {
         frame_extras: None,
+        light_color: None,
         local_regions: vec![LocalRegion::linear(
             1,
             GradientEnd { x: 0.0, y: 0.0 },
@@ -329,6 +331,7 @@ fn content_key_ignores_order_and_sign_of_zero_but_not_any_real_change() {
     };
     let g2 = EditDocument {
         frame_extras: None,
+        light_color: None,
         local_regions: vec![LocalRegion::linear(
             1,
             GradientEnd { x: 0.0, y: 0.0 },
@@ -343,6 +346,7 @@ fn content_key_ignores_order_and_sign_of_zero_but_not_any_real_change() {
     assert_ne!(g1.content_key(), g2.content_key());
     let c1 = EditDocument {
         frame_extras: None,
+        light_color: None,
         crop: Some(CropRect {
             x: 1,
             y: 2,
@@ -353,6 +357,7 @@ fn content_key_ignores_order_and_sign_of_zero_but_not_any_real_change() {
     };
     let c2 = EditDocument {
         frame_extras: None,
+        light_color: None,
         crop: Some(CropRect {
             x: 1,
             y: 2,
@@ -377,6 +382,7 @@ fn json_roundtrips_typed_and_rejects_unknown_shapes() {
     );
     let doc = EditDocument {
         frame_extras: None,
+        light_color: None,
         global: doc_with_global("exposure.ev", 1.5).global,
         crop: Some(CropRect {
             x: 4,
@@ -584,6 +590,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     // 转 90° 后 G 是 50×100：按源尺寸 100×50 判会误拒
     let turned = EditDocument {
         frame_extras: None,
+        light_color: None,
         framing: Framing {
             quarter_turns: 1,
             angle_tenths: 0,
@@ -599,6 +606,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     assert_eq!(turned.validate(EXTENT, SourceKind::Ordinary), Ok(()));
     let too_wide = EditDocument {
         frame_extras: None,
+        light_color: None,
         crop: Some(CropRect {
             x: 0,
             y: 0,
@@ -619,6 +627,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     // 非零细转不持有裁框：没有可交付的成片范围
     let angled = EditDocument {
         frame_extras: None,
+        light_color: None,
         framing: Framing {
             quarter_turns: 0,
             angle_tenths: 5,
@@ -632,6 +641,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     // 细转后 G 的角落没有像素：裁框必须落在有效源四边形内
     let outside_quad = EditDocument {
         frame_extras: None,
+        light_color: None,
         crop: Some(CropRect {
             x: 0,
             y: 0,
@@ -646,6 +656,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     );
     let angled_with_crop = EditDocument {
         frame_extras: None,
+        light_color: None,
         crop: Some(CropRect {
             x: 45,
             y: 20,
@@ -660,6 +671,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     );
     let angled_empty = EditDocument {
         frame_extras: None,
+        light_color: None,
         crop: Some(CropRect {
             x: 0,
             y: 0,
@@ -680,6 +692,7 @@ fn normalization_collapses_equivalent_compositions() {
     // 4 次四分之一转 = 不转
     let four = EditDocument {
         frame_extras: None,
+        light_color: None,
         framing: Framing {
             quarter_turns: 4,
             angle_tenths: 0,
@@ -695,6 +708,7 @@ fn normalization_collapses_equivalent_compositions() {
     // 整幅裁框（含转 90° 后交换的宽高）= 没有裁框
     let full_frame = EditDocument {
         frame_extras: None,
+        light_color: None,
         framing: Framing {
             quarter_turns: 1,
             angle_tenths: 0,
@@ -712,6 +726,7 @@ fn normalization_collapses_equivalent_compositions() {
         full_frame.clone().normalized(EXTENT).content_key(),
         EditDocument {
             frame_extras: None,
+            light_color: None,
             framing: full_frame.framing,
             ..base.clone()
         }
@@ -721,6 +736,7 @@ fn normalization_collapses_equivalent_compositions() {
     // 单位曲线 = 没有曲线
     let identity = EditDocument {
         frame_extras: None,
+        light_color: None,
         curves: Curves {
             rgb: Some(curve(&[(0, 0), (CURVE_TICKS, CURVE_TICKS)])),
             ..Curves::default()
@@ -869,6 +885,7 @@ fn new_slices_enter_identity_without_touching_other_slices() {
     let base = EditDocument::baseline();
     let curve_doc = EditDocument {
         frame_extras: None,
+        light_color: None,
         curves: Curves {
             rgb: Some(curve(&[(0, 0), (2048, 2200), (CURVE_TICKS, CURVE_TICKS)])),
             ..Curves::default()
@@ -885,6 +902,7 @@ fn new_slices_enter_identity_without_touching_other_slices() {
     );
     let mix_doc = EditDocument {
         frame_extras: None,
+        light_color: None,
         color_mix: mix,
         ..base.clone()
     };
@@ -904,6 +922,7 @@ fn new_slices_enter_identity_without_touching_other_slices() {
         curve_doc.content_key(),
         EditDocument {
             frame_extras: None,
+            light_color: None,
             curves: curve_doc.curves.clone(),
             ..base.clone()
         }
@@ -1244,11 +1263,13 @@ fn v303_input_profile_enters_content_identity() {
     let auto = EditDocument::baseline();
     let srgb = EditDocument {
         frame_extras: None,
+        light_color: None,
         input_profile: Some(InputProfile::Srgb),
         ..EditDocument::baseline()
     };
     let p3 = EditDocument {
         frame_extras: None,
+        light_color: None,
         input_profile: Some(InputProfile::DisplayP3),
         ..EditDocument::baseline()
     };
@@ -1259,6 +1280,7 @@ fn v303_input_profile_enters_content_identity() {
     // 相同配置身份稳定
     let srgb_again = EditDocument {
         frame_extras: None,
+        light_color: None,
         input_profile: Some(InputProfile::Srgb),
         ..EditDocument::baseline()
     };
@@ -1271,6 +1293,7 @@ fn v303_input_profile_is_orthogonal_to_schema() {
     let base = EditDocument::baseline();
     let with_profile = EditDocument {
         frame_extras: None,
+        light_color: None,
         input_profile: Some(InputProfile::DisplayP3),
         ..EditDocument::baseline()
     };
@@ -1278,12 +1301,14 @@ fn v303_input_profile_is_orthogonal_to_schema() {
     // 有 lens_blur 槽时 schema 由该槽决定，输入配置不掺入
     let lens = EditDocument {
         frame_extras: None,
+        light_color: None,
         lens_blur: Some(LensBlurSlot::initial()),
         raw_develop: None,
         ..EditDocument::baseline()
     };
     let lens_p3 = EditDocument {
         frame_extras: None,
+        light_color: None,
         lens_blur: Some(LensBlurSlot::initial()),
         raw_develop: None,
         input_profile: Some(InputProfile::DisplayP3),
@@ -1296,6 +1321,7 @@ fn v303_input_profile_is_orthogonal_to_schema() {
 fn v303_input_profile_roundtrips_and_absent_json_is_auto() {
     let p3 = EditDocument {
         frame_extras: None,
+        light_color: None,
         input_profile: Some(InputProfile::DisplayP3),
         ..EditDocument::baseline()
     };
@@ -1327,11 +1353,13 @@ fn v303_clearing_input_profile_restores_auto_identity() {
     let auto = EditDocument::baseline();
     let p3 = EditDocument {
         frame_extras: None,
+        light_color: None,
         input_profile: Some(InputProfile::DisplayP3),
         ..EditDocument::baseline()
     };
     let restored = EditDocument {
         frame_extras: None,
+        light_color: None,
         input_profile: None,
         ..p3.clone()
     };
@@ -1412,4 +1440,90 @@ fn v304_raw_segment_json_roundtrip_preserves_segment() {
     let parsed: EditDocument = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.raw_develop, doc.raw_develop);
     assert_eq!(parsed.content_key(), doc.content_key());
+}
+
+// ===== V3-08 · 光色段 =====
+
+fn light_segment_for_doc() -> crate::light_color::LightColorSegment {
+    use crate::light_color::{ColorGrading, LightColorSegment};
+    let mut grading = ColorGrading::default();
+    grading.highlights.saturation = 25;
+    LightColorSegment {
+        grading: Some(grading),
+        ..LightColorSegment::default()
+    }
+}
+
+#[test]
+fn v308_light_color_sets_schema_v16_and_enters_content_key() {
+    use crate::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION;
+    let mut doc = EditDocument::baseline();
+    doc.light_color = Some(light_segment_for_doc());
+    doc.schema = doc.effective_schema();
+    assert_eq!(doc.schema, LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION);
+    assert!(doc.validate(EXTENT, SourceKind::Ordinary).is_ok());
+    assert_ne!(doc.content_key(), EditDocument::baseline().content_key());
+    assert!(!doc.is_baseline());
+    assert!(!doc.is_unmodified(EXTENT));
+}
+
+#[test]
+fn v308_neutral_light_color_normalizes_away_and_schema_falls_back() {
+    use crate::light_color::{ColorGrading, LightColorSegment};
+    let mut doc = EditDocument::baseline();
+    // 显式中性段 + 构图扩展段：归一后只剩构图段，schema 回落到 v15。
+    doc.frame_extras = Some(crate::frame_extras::FrameExtras {
+        flip_h: true,
+        ..crate::frame_extras::FrameExtras::default()
+    });
+    doc.light_color = Some(LightColorSegment {
+        grading: Some(ColorGrading::default()),
+        ..LightColorSegment::default()
+    });
+    let doc = doc.normalized(EXTENT);
+    assert!(doc.light_color.is_none());
+    assert_eq!(doc.schema, crate::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION);
+}
+
+#[test]
+fn v308_light_color_json_roundtrip_preserves_all_three_segments() {
+    let mut doc = EditDocument::baseline();
+    // 三段共存：RAW 显影（先换成普通图可容纳的光色/构图，这里只验 JSON 字段不校验源）。
+    doc.light_color = Some(light_segment_for_doc());
+    doc.frame_extras = Some(crate::frame_extras::FrameExtras {
+        flip_h: true,
+        ..crate::frame_extras::FrameExtras::default()
+    });
+    doc.schema = doc.effective_schema();
+    assert_eq!(doc.schema, crate::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION);
+    let json = doc.to_json().unwrap();
+    assert!(json.contains("light_color"));
+    assert!(json.contains("frame_extras"));
+    let parsed = EditDocument::from_json(&json).unwrap();
+    assert_eq!(parsed.light_color, doc.light_color);
+    assert_eq!(parsed.frame_extras, doc.frame_extras);
+    assert_eq!(parsed.content_key(), doc.content_key());
+}
+
+#[test]
+fn v308_disabled_group_value_survives_content_key_but_not_imaging() {
+    use crate::light_color::{ColorGrading, LightColorGroups, LightColorSegment};
+    let base = LightColorSegment {
+        groups: LightColorGroups {
+            grading: false,
+            ..LightColorGroups::default()
+        },
+        ..LightColorSegment::default()
+    };
+    let mut with_value = base.clone();
+    with_value.grading = Some(ColorGrading {
+        highlights: crate::light_color::GradeBand {
+            saturation: 30,
+            ..crate::light_color::GradeBand::NEUTRAL
+        },
+        ..ColorGrading::default()
+    });
+    // 停用组改值：内容身份不同，成像身份相同。
+    assert_ne!(base.canonical(), with_value.canonical());
+    assert_eq!(base.imaging_canonical(), with_value.imaging_canonical());
 }

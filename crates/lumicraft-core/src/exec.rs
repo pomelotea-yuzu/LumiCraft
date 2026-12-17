@@ -93,8 +93,12 @@ impl PointOps {
 #[derive(Clone, Copy)]
 struct SampleStage<'a> {
     point: Option<PointOps>,
+    luma_curve: Option<&'a crate::LumaCurveOps>,
     curves: Option<&'a CurveOps>,
     mix: Option<&'a ColorMixOps>,
+    split: Option<&'a crate::SplitOps>,
+    grading: Option<&'a crate::GradingOps>,
+    mono: Option<&'a crate::MonoOps>,
     /// 已绑定的规范样点表与解释版本；没有外部步骤时为 `None`。
     external: Option<(&'a SampleTable, u32)>,
     /// C30：显式复合绑定；无绑定时旧路径不变。
@@ -110,8 +114,12 @@ struct SampleStage<'a> {
 impl<'a> SampleStage<'a> {
     const NONE: Self = Self {
         point: None,
+        luma_curve: None,
         curves: None,
         mix: None,
+        split: None,
+        grading: None,
+        mono: None,
         external: None,
         composite: None,
         local_lut: None,
@@ -123,8 +131,12 @@ impl<'a> SampleStage<'a> {
     fn of(config: &'a ImagingConfig) -> Self {
         Self {
             point: PointOps::of(config),
+            luma_curve: config.luma_curve_ref(),
             curves: config.curves_ref(),
             mix: config.mix_ref(),
+            split: config.split_ref(),
+            grading: config.grading_ref(),
+            mono: config.mono_ref(),
             external: config
                 .external()
                 .first()
@@ -139,8 +151,12 @@ impl<'a> SampleStage<'a> {
 
     fn is_empty(&self) -> bool {
         self.point.is_none()
+            && self.luma_curve.is_none()
             && self.curves.is_none()
             && self.mix.is_none()
+            && self.split.is_none()
+            && self.grading.is_none()
+            && self.mono.is_none()
             && self.external.is_none()
             && self.composite.is_none()
             && self.local_lut.is_none()
@@ -169,6 +185,10 @@ impl<'a> SampleStage<'a> {
     /// `sx/sy` 是该像素在源工作网格 S 上的坐标；复合的辅助图与覆盖度都按 S 像素中心取样。
     /// 数值失败（单 LUT 的非有限输入／溢出）经共享分派向上返回，不产出"看起来正常"的帧。
     fn apply_color(&self, rgb: &mut [f32; 3], sx: u32, sy: u32) -> Result<(), ExecError> {
+        // V3-08：明度曲线在 RGB 曲线之前。
+        if let Some(luma) = self.luma_curve {
+            luma.apply(rgb);
+        }
         if let Some(curves) = self.curves {
             curves.apply(rgb);
         }
@@ -199,6 +219,16 @@ impl<'a> SampleStage<'a> {
         if let Some(mix) = self.mix {
             mix.apply(rgb);
         }
+        // V3-08：自定义分色 → 分级 → 黑白（黑白开启时分级算子不装配）。
+        if let Some(split) = self.split {
+            split.apply(rgb);
+        }
+        if let Some(grading) = self.grading {
+            grading.apply(rgb);
+        }
+        if let Some(mono) = self.mono {
+            mono.apply(rgb);
+        }
         Ok(())
     }
 
@@ -209,8 +239,12 @@ impl<'a> SampleStage<'a> {
         sx: u32,
         sy: u32,
     ) -> Result<(), ExecError> {
-        if self.curves.is_none()
+        if self.luma_curve.is_none()
+            && self.curves.is_none()
             && self.mix.is_none()
+            && self.split.is_none()
+            && self.grading.is_none()
+            && self.mono.is_none()
             && self.external.is_none()
             && self.composite.is_none()
             && self.local_lut.is_none()
@@ -1441,8 +1475,12 @@ fn execute_composed_with_gain(
         max_pixels,
         SampleStage {
             point,
+            luma_curve: None,
             curves: None,
             mix: None,
+            split: None,
+            grading: None,
+            mono: None,
             external: None,
             composite: None,
             local_lut: None,

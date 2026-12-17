@@ -23,6 +23,7 @@ const H: u32 = 48;
 fn snapshot(lens: bool) -> ImagingSnapshot {
     ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: SourceIdentity::new("c33-ticket"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

@@ -28,6 +28,15 @@ import {
 } from "./region.js";
 import { createPanel, formatValue, panelModel } from "./panel.js";
 import { CHANNELS, createCurveEditor, isIdentity } from "./curve_editor.js";
+import { createLightColorControls } from "./light_color_controls.js";
+import { drawHistogram as drawHistogramView, endpointText } from "./histogram_view.js";
+import {
+  withGradingAxis,
+  withGradingField,
+  withSplitField,
+  withMonoEnabled,
+  withMonoWeight,
+} from "./light_color_panel.js";
 import {
   BANDS,
   adjustWithAxis,
@@ -328,6 +337,12 @@ const curveSlot = document.getElementById("curve-slot");
 const mixSlot = document.getElementById("mix-slot");
 const curveFold = document.getElementById("curve-fold");
 const mixFold = document.getElementById("mix-fold");
+const lightColorSlot = document.getElementById("light-color-slot");
+const lightColorFold = document.getElementById("light-color-fold");
+const histogramCanvas = document.getElementById("histogram-canvas");
+const histogramNote = document.getElementById("histogram-note");
+const histogramToggle = document.getElementById("histogram-toggle");
+const endpointToggle = document.getElementById("endpoint-toggle");
 const exportTaskText = document.getElementById("export-task-text");
 const themeBtn = document.getElementById("theme");
 const workspaceBarEl = document.getElementById("workspace-bar");
@@ -1205,6 +1220,7 @@ const state = {
   panelModel: null,
   curveEditor: null,
   colorMixPanel: null,
+  lightColorControls: null,
   revision: 0,
   imagingId: null,
   viewGeneration: 0,
@@ -1865,6 +1881,7 @@ function syncControlsFrom(doc) {
   }
   state.curveEditor?.setDocument(doc);
   state.colorMixPanel?.setDocument(doc);
+  state.lightColorControls?.setDocument(doc);
   syncSliderVisuals();
   applyEditLock(doc);
   syncCropBar(doc);
@@ -2102,18 +2119,67 @@ function moveFindSelection(delta) {
   list?.children[findIndex]?.scrollIntoView?.({ block: "nearest" });
 }
 
+/**
+ * V3-08/R1：查找定位若发生在裁剪草稿未确认时，先给「完成/放弃/继续编辑」决策。
+ * 返回 true 表示可以继续定位；"继续编辑"保留草稿与焦点并取消本次定位。
+ */
+function resolveCropBeforeLocate() {
+  if (state.tool !== "crop" || !state.cropDraft) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const dialog = document.getElementById("crop-leave-dialog");
+    const finish = document.getElementById("crop-leave-finish");
+    const discard = document.getElementById("crop-leave-discard");
+    const stay = document.getElementById("crop-leave-stay");
+    const settle = (decision) => {
+      dialog?.close();
+      finish?.removeEventListener("click", onFinish);
+      discard?.removeEventListener("click", onDiscard);
+      stay?.removeEventListener("click", onStay);
+      resolve(decision);
+    };
+    const onFinish = () => {
+      document.getElementById("crop-done")?.click();
+      settle(true);
+    };
+    const onDiscard = () => {
+      document.getElementById("crop-cancel")?.click();
+      settle(true);
+    };
+    const onStay = () => settle(false);
+    finish?.addEventListener("click", onFinish);
+    discard?.addEventListener("click", onDiscard);
+    stay?.addEventListener("click", onStay);
+    if (dialog?.showModal) dialog.showModal();
+    else resolve(true); // 无 dialog 支持时不阻塞定位
+  });
+}
+
 /** 选中结果：只展开/滚动/聚焦控件，不应用任何效果（design 1.3）。 */
-function selectFindResult(index) {
+async function selectFindResult(index) {
   const entry = findResults[index];
   if (!entry) return;
   const loc = locateResult(entry);
   if (!loc) return;
   closeFind();
+  if (!(await resolveCropBeforeLocate())) return;
   if (loc.kind === "tool") {
     if (loc.tool === "colorInfo") {
       document.getElementById("color-info-open")?.click();
     } else if (loc.tool === "style") {
       document.getElementById("panel-mode-style")?.click();
+    } else if (loc.tool === "lightColor") {
+      // V3-08：展开「分级与黑白」折叠组，滚动聚焦（只定位不写值）。
+      void setTool("view").then(() => {
+        document.getElementById("panel-mode-adjust")?.click();
+        if (lightColorFold) lightColorFold.open = true;
+        requestAnimationFrame(() => {
+          const target = loc.key?.startsWith?.("light.mono")
+            ? document.getElementById("lc-mono-switch")
+            : lightColorSlot?.querySelector("input:not([disabled])");
+          lightColorFold?.scrollIntoView?.({ block: "center" });
+          target?.focus?.({ preventScroll: true });
+        });
+      });
     } else if (loc.tool === "rawDevelop") {
       // V3-04：切回调整模式、展开右栏，滚动到显影面板（只定位不写值）。
       void setTool("view").then(() => {
@@ -2133,7 +2199,8 @@ function selectFindResult(index) {
     }
     return;
   }
-  // 滑杆/圆盘：确保在调整模式、必要时退出工具页，再滚动定位到控件。
+  // 滑杆/圆盘：确保在调整模式、必要时退出工具页，再按作用域定位控件（只定位不写值）。
+  // V3-08/R1：局部项走局部面板与 [data-local-param]，不被同名全局控件截获。
   void setTool("view").then(() => {
     document.getElementById("panel-mode-adjust")?.click();
     if (state.layout.panelCollapsed) {
@@ -2142,9 +2209,22 @@ function selectFindResult(index) {
     }
     const panel = document.getElementById("panel");
     if (!panel) return;
-    // 控件由 panel.js 打 data-param / data-disc；查找只定位，不写值。
-    const target = panel.querySelector(`[data-param="${loc.key}"]`)
-      ?? (loc.axis ? panel.querySelector(`[data-disc]`) : null);
+    let target;
+    if (loc.scope === "local") {
+      // 局部曝光需要已有选区；没有就进入局部工具并展示选择入口，不写任何值。
+      if (!selectedRegion()) {
+        document.querySelector('[data-local-tool="gradient"]')?.click();
+        requestAnimationFrame(() => {
+          localParamsEl?.scrollIntoView?.({ block: "center" });
+        });
+        status("先建立一个局部选区，再调整局部参数");
+        return;
+      }
+      target = panel.querySelector(`[data-local-param="${loc.key}"]`);
+    } else {
+      target = panel.querySelector(`[data-param="${loc.key}"]`)
+        ?? (loc.axis ? panel.querySelector(`[data-disc]`) : null);
+    }
     requestAnimationFrame(() => {
       target?.scrollIntoView?.({ block: "center" });
       target?.focus?.({ preventScroll: true });
@@ -2329,6 +2409,7 @@ function applyEditLock(doc) {
   redoBtn.disabled = locked || !on.redo;
   state.curveEditor?.setDisabled(locked);
   state.colorMixPanel?.setDisabled(locked);
+  state.lightColorControls?.setDisabled(locked);
   syncCropBar(target);
   syncLocalPanel(target);
   syncRepairPanel(target);
@@ -2721,6 +2802,8 @@ function buildLocalParams() {
   localParamControls = state.panelModel.local.map((spec) => {
     const row = document.createElement("div");
     row.className = "param-row";
+    // V3-08/R1：局部控件打独立标记，查找按 scope 定位，避免误命中同名全局控件。
+    row.dataset.localParam = spec.key;
     const name = document.createElement("span");
     name.className = "param-name";
     name.textContent = spec.label;
@@ -3223,6 +3306,9 @@ async function requestPreview() {
       drawOverlay();
       const tDrawn = performance.now();
       state.lastFrameSeq = meta.seq;
+      // V3-08：直方图随帧到达，按双开关与对照状态绘制。
+      state.lastHistogram = meta.histogram ?? null;
+      showHistogram(meta);
       await frameProbe.capture(key, meta, imageData);
       fix02("draw", {
         intent: state.gesture?.intent ?? 0, seq: meta.seq,
@@ -4338,6 +4424,54 @@ async function applyMix(patches, { commit }) {
   await applyPatches(patches, { commit });
 }
 
+/**
+ * V3-08：把光色段的候选构造发成补丁。每次操作重建完整段，避免多处状态分叉。
+ * 控件拖动期间不 commit（commit:false），松手由手势收尾确认一步。
+ */
+async function applyLightColor(segment, { commit = false } = {}) {
+  clearError();
+  const patch = segment
+    ? { kind: "lightColor", lightColor: segment }
+    : { kind: "lightColor", clear: true };
+  try {
+    await applyPatches([patch], { commit });
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+/** 从候选文档当前光色段派生，调用纯逻辑改写一字段并提交。 */
+async function patchLightColor(mutator, { commit = false } = {}) {
+  const segment = mutator(current());
+  await applyLightColor(segment, { commit });
+}
+
+/** V3-08：帧自带直方图统计；对照期间暂停，双开关独立控制显示。 */
+function showHistogram(meta) {
+  if (!histogramCanvas) return;
+  const paused = Boolean(state.compare || state.historyOn);
+  const stats = paused ? null : meta?.histogram;
+  const showHist = histogramToggle?.checked && !endpointToggle?.checked;
+  const showEndpoints = endpointToggle?.checked;
+  if (paused) {
+    histogramNote.textContent = "对照期间统计暂停";
+    drawHistogramView(histogramCanvas, null);
+    return;
+  }
+  if (!stats) {
+    histogramNote.textContent = "统计更新中…";
+    return;
+  }
+  const label = state.view === "fit" ? "成片取景 · 近似" : "当前视口";
+  histogramNote.textContent = endpointText(stats, label);
+  // 直方图与端点提示各自独立；端点开关开启时仍绘制直方图底图，并叠加端点文字说明。
+  drawHistogramView(histogramCanvas, showHist || showEndpoints ? stats : null);
+}
+
+// 双开关切换时立即重绘最近一帧的统计，不必等下一帧。
+histogramToggle?.addEventListener("change", () => showHistogram({ histogram: state.lastHistogram }));
+endpointToggle?.addEventListener("change", () => showHistogram({ histogram: state.lastHistogram }));
+
 async function refreshPanel() {
   try {
     const spec = await invoke("prod_panel_specs");
@@ -4418,14 +4552,29 @@ async function refreshPanel() {
         );
       },
     });
+    // V3-08：分级/分色/黑白控件，改动走统一光色段补丁。
+    state.lightColorControls = createLightColorControls(document, {
+      onGrading: (zone, axis, value) =>
+        patchLightColor((doc) => withGradingAxis(doc, zone, axis, value)),
+      onGradingField: (field, value) =>
+        patchLightColor((doc) => withGradingField(doc, field, value)),
+      onSplit: (field, value) => patchLightColor((doc) => withSplitField(doc, field, value)),
+      onMono: (enabled) => patchLightColor((doc) => withMonoEnabled(doc, enabled)),
+      onMonoWeight: (index, value) =>
+        patchLightColor((doc) => withMonoWeight(doc, index, value)),
+      // 手势由 sendBatch → ensureGesture 在首笔补丁时自动开始，这里只做松手确认。
+      onGestureEnd: () => finishGesture().catch((error) => fail(error?.message || String(error))),
+    });
     // 挂载点固定：全图滑块与圆盘进 adjust-slot，曲线与颜色混合在各自的折叠组里
     // （D2：初次默认收起；折起的控件不接收焦点）。重新开图只替换内容，不重建折叠结构。
     buildLocalParams();
     adjustSlot.replaceChildren(state.panel.root);
     curveSlot.replaceChildren(state.curveEditor.root);
     mixSlot.replaceChildren(state.colorMixPanel.root);
+    lightColorSlot.replaceChildren(state.lightColorControls.root);
     curveFold.open = false;
     mixFold.open = false;
+    lightColorFold.open = false;
     panelEl.hidden = false;
     syncControlsFrom(current());
   } catch (error) {
@@ -4434,6 +4583,7 @@ async function refreshPanel() {
     state.panelModel = null;
     state.curveEditor = null;
     state.colorMixPanel = null;
+    state.lightColorControls = null;
     fail(error?.message || String(error));
   }
 }

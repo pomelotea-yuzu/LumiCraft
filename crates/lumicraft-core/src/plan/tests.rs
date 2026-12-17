@@ -46,6 +46,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
     };
     ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: kind,
         params: params(pairs, kind),
@@ -1347,6 +1348,7 @@ fn v3_07_neutral_frame_extras_normalizes_away() {
     use crate::frame_extras::FrameExtras;
     let doc = crate::EditDocument {
         frame_extras: Some(FrameExtras::default()),
+        light_color: None,
         ..Default::default()
     };
     let normalized = doc.clone().normalized((100, 50));

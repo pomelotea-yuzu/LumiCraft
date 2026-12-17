@@ -1639,3 +1639,48 @@ fn v304_raw_develop_patch_rejects_bad_segment() {
     l.cancel(token).unwrap();
     assert!(l.confirmed().raw_develop.is_none());
 }
+
+#[test]
+fn v308_light_color_patch_applies_and_rejects_bad_segment() {
+    use super::EditPatch;
+    use lumicraft_core::{ColorGrading, GradeBand, LightColorSegment};
+
+    let mut l = ledger();
+    let grading = ColorGrading {
+        shadows: GradeBand {
+            hue_shift: 15,
+            saturation: 20,
+            lightness: 0,
+        },
+        ..ColorGrading::default()
+    };
+    let segment = LightColorSegment {
+        grading: Some(grading),
+        ..LightColorSegment::default()
+    };
+    let doc = l
+        .apply_implicit(&[EditPatch::LightColor(Some(segment.clone()))])
+        .unwrap();
+    assert_eq!(doc.light_color, Some(segment));
+    assert_eq!(
+        doc.schema,
+        lumicraft_core::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION
+    );
+
+    // 中性段落地后被归一为缺段。
+    let doc2 = l
+        .apply_implicit(&[EditPatch::LightColor(Some(LightColorSegment::default()))])
+        .unwrap();
+    assert!(doc2.light_color.is_none());
+    assert_eq!(doc2.schema, lumicraft_core::DOCUMENT_SCHEMA_VERSION);
+
+    // 未知版本坏段拒绝，已确认文档不变。
+    let bad = LightColorSegment {
+        version: 99,
+        ..LightColorSegment::default()
+    };
+    let token = l.begin_gesture().unwrap();
+    assert!(l.apply(token, &[EditPatch::LightColor(Some(bad))]).is_err());
+    l.cancel(token).unwrap();
+    assert!(l.confirmed().light_color.is_none());
+}

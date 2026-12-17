@@ -1290,6 +1290,7 @@ mod region_invalidation_tests {
         let source = Extent::new(64, 64);
         let mut snap = ImagingSnapshot {
             frame_extras: None,
+            light_color: None,
             source: SourceIdentity::new("c".repeat(64)),
             source_kind: SourceKind::Ordinary,
             params: Default::default(),
@@ -1385,6 +1386,7 @@ mod binding_in_key_tests {
     fn snap() -> crate::ImagingSnapshot {
         crate::ImagingSnapshot {
             frame_extras: None,
+            light_color: None,
             source: crate::SourceIdentity::new("c".repeat(64)),
             source_kind: crate::param::SourceKind::Ordinary,
             params: Default::default(),

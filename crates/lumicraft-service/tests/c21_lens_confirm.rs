@@ -239,6 +239,7 @@ fn confirmed_depth_resolves_to_lens_plan_step() {
     // 只解析 lens 段，用最小快照（source 细节不影响 lens 解析）。
     let snapshot = lumicraft_core::ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: lumicraft_core::SourceIdentity::new("aa"),
         source_kind: lumicraft_core::SourceKind::Ordinary,
         params: lumicraft_core::ParamSet::default(),

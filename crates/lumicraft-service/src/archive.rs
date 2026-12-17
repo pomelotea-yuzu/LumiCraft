@@ -1469,7 +1469,11 @@ pub(crate) fn interpret_record(
     )
 }
 
-#[allow(clippy::too_many_arguments, reason = "解释一条存档行所需的全部输入")]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "解释一条存档行所需的全部输入与逐 schema 分支"
+)]
 pub(crate) fn interpret_record_variant(
     photo_id: i64,
     revision: i64,
@@ -1520,6 +1524,7 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::FILM_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::LENS_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

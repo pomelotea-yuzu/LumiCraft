@@ -16,6 +16,7 @@ const H: u32 = 48;
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: SourceIdentity::new("aa"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

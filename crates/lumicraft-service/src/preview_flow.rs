@@ -558,6 +558,9 @@ impl EditorService {
                 core,
             )
         });
+        // V3-08：在送显变换与释放浮点工作图之前累计直方图（有界采样，辅助数据）。
+        // 统计失败不影响主帧交付；透明视口返回无有效样本由前端按 has_samples 判定。
+        let histogram = Some(lumicraft_core::accumulate_histogram(&delivered.image));
         // 先在**分配之前**按实际交付尺寸申请帧租约，再转 sRGB8；
         // 租约放进帧里，随最后一个持有者释放。
         let expected = u64::from(delivered.image.width())
@@ -595,6 +598,7 @@ impl EditorService {
             lens_receipt,
             display_target: task.display_target,
             display_generation: task.display_generation,
+            histogram,
         })
     }
 

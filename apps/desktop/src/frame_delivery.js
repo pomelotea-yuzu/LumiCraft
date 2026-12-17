@@ -26,7 +26,8 @@ export function decodeFrame(buf, canvas) {
     throw new Error("frame_meta_size");
   }
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
-  if (meta.version !== 3) throw new Error("frame_version");
+  // V3-08：帧版本升到 4（元数据带 histogram）；旧帧必须拒收而非尽力显示。
+  if (meta.version !== 4) throw new Error("frame_version");
   // V3-03/3.3：送显帧可能是 sRGB 回退或 Display P3 广色域；未知目标必须拒绝，
   // 不能当 sRGB 硬显示（那会把 P3 像素画错色）。与后端 is_known_frame_color_space 对齐。
   if (meta.colorSpace !== "srgb" && meta.colorSpace !== "display-p3") {

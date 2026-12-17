@@ -230,6 +230,8 @@ pub enum DocumentError {
     RawDevelopNotApplicable,
     /// V3-07：构图扩展段不合法（未知版本、越界、透视奇异或面积退化）。
     FrameExtras,
+    /// V3-08：光色段不合法（未知版本、分级／分色／黑白权重越界、明度曲线非法）。
+    LightColor,
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -280,6 +282,7 @@ impl fmt::Display for DocumentError {
             Self::RawDevelop(error) => write!(f, "{error}"),
             Self::RawDevelopNotApplicable => f.write_str("raw_develop.not_applicable"),
             Self::FrameExtras => f.write_str("frame_extras.invalid"),
+            Self::LightColor => f.write_str("light_color.invalid"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -950,6 +953,11 @@ pub struct EditDocument {
     /// 段内容进入内容与成像身份，不进显影键。与 RAW 显影段共存时各按自身版本解释。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_extras: Option<crate::frame_extras::FrameExtras>,
+    /// V3-08：全局光色段（明度曲线、自定义分色、四区分级、黑白混色与组开关）。
+    /// 中性段归一为缺段；缺段按原有曲线、八色域与全局参数行为。带合法段时写 schema v16。
+    /// 段内容进内容与成像身份，不进显影键；停用组保留的值不进成像身份（审阅 R5）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_color: Option<crate::light_color::LightColorSegment>,
 }
 
 impl Default for EditDocument {
@@ -973,6 +981,7 @@ impl Default for EditDocument {
             input_profile: None,
             raw_develop: None,
             frame_extras: None,
+            light_color: None,
         }
     }
 }
@@ -1006,6 +1015,7 @@ impl EditDocument {
             && self.lens_blur.is_none()
             && self.input_profile.is_none()
             && self.raw_develop.is_none()
+            && self.light_color.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1095,12 +1105,29 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含构图扩展段 v15，含镜头虚化段 v13，含胶片段 v12，
-    /// 含合成栈 v11，含主体／天空自动区 v10，含美妆槽 v9，含形变槽 v8，含精修槽 v7，
-    /// 含人物区 v6，有 LUT 槽 v5，其余 v4。
+    /// V3-08：整体替换光色段；`None` 表示移除（回到原有光色行为）。
+    ///
+    /// 段按等价写法归一：中性段落回 `None`，schema 随之回落。段内校验由调用方在写入前
+    /// 用 [`crate::light_color::LightColorSegment::validate`] 完成。同步刷新 schema 标签。
+    #[must_use]
+    pub fn with_light_color(
+        mut self,
+        segment: Option<crate::light_color::LightColorSegment>,
+    ) -> Self {
+        self.light_color = segment.map(crate::light_color::LightColorSegment::normalized);
+        self.light_color = self.light_color.filter(|segment| !segment.is_neutral());
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含全局光色段 v16，含构图扩展段 v15，
+    /// 含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
+    /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.frame_extras.is_some() {
+        if self.light_color.is_some() {
+            crate::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION
+        } else if self.frame_extras.is_some() {
             crate::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION
         } else if self.raw_develop.is_some() {
             crate::RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION
@@ -1246,6 +1273,10 @@ impl EditDocument {
         if let Some(extras) = self.frame_extras.as_ref() {
             extras.validate().map_err(|_| DocumentError::FrameExtras)?;
         }
+        // V3-08：光色段先严格校验（版本/字段/范围），再进入成像。
+        if let Some(segment) = self.light_color.as_ref() {
+            segment.validate().map_err(|_| DocumentError::LightColor)?;
+        }
         // 构图几何一次判完：非零细转缺框、裁框越出 G、或越出有效源四边形；
         // 带扩展段时四边形是叠加变换后的有效画面，空白策略也在这里判（审阅 R1/S1）。
         // 零细转且无扩展段时 G 就是四分之一转后的整数网格，边界比较保持整数。
@@ -1280,6 +1311,15 @@ impl EditDocument {
             .is_some_and(FrameExtras::is_neutral)
         {
             self.frame_extras = None;
+            self.schema = self.effective_schema();
+        }
+        // V3-08：中性光色段归一为缺段，schema 随之回落。
+        if self.light_color.is_some() {
+            self.light_color = self
+                .light_color
+                .take()
+                .map(crate::light_color::LightColorSegment::normalized)
+                .filter(|segment| !segment.is_neutral());
             self.schema = self.effective_schema();
         }
         if let Some(grid) = self.framing.grid_extent(extent)
@@ -1349,6 +1389,8 @@ impl EditDocument {
             && normalized.raw_develop.is_none()
             // V3-07：非中性构图段是一次实际构图修改。
             && normalized.frame_extras.is_none()
+            // V3-08：非中性光色段是一次实际光色修改。
+            && normalized.light_color.is_none()
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -1420,6 +1462,10 @@ impl EditDocument {
         // V3-07：非中性构图段进入内容身份；中性段归一后为缺段，贡献空串。
         if let Some(extras) = self.frame_extras.as_ref() {
             parts.extend(extras.canonical());
+        }
+        // V3-08：光色段内容身份包含停用组保留的值与开关（审阅 R5）。
+        if let Some(segment) = self.light_color.as_ref() {
+            parts.extend(segment.canonical());
         }
         parts
     }
@@ -1519,6 +1565,7 @@ impl LegacyDocument {
     pub fn into_current(self) -> EditDocument {
         EditDocument {
             frame_extras: None,
+            light_color: None,
             schema: DOCUMENT_SCHEMA_VERSION,
             global: self.global,
             crop: self.crop,
@@ -1608,6 +1655,7 @@ impl C06Document {
             input_profile: None,
             raw_develop: None,
             frame_extras: None,
+            light_color: None,
         }
     }
 }
@@ -1690,6 +1738,7 @@ impl PreviousDocument {
             input_profile: None,
             raw_develop: None,
             frame_extras: None,
+            light_color: None,
         }
     }
 }

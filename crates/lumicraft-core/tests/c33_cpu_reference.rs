@@ -40,6 +40,7 @@ const STRENGTH: u8 = 100;
 fn snapshot_neutral() -> ImagingSnapshot {
     ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: SourceIdentity::new("c33-cpu-ref"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

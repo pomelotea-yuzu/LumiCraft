@@ -32,6 +32,7 @@ const FIT_BAND_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
 fn snapshot(framing: Framing, crop: Option<CropRect>) -> ImagingSnapshot {
     ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: SourceIdentity::new("c".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params: Default::default(),

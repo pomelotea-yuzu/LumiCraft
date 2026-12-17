@@ -298,6 +298,7 @@ fn auto_region_signature_tracks_inversion_and_stroke_polarity() {
     };
     let snapshot = ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: lumicraft_core::SourceIdentity::new("aa"),
         source_kind: SourceKind::Ordinary,
         composition: None,

@@ -676,6 +676,7 @@ fn v304_raw_develop_segment_flows_from_snapshot_to_backend_spec() {
     };
     let snap = lumicraft_core::ImagingSnapshot {
         frame_extras: None,
+        light_color: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: lumicraft_core::SourceKind::Raw,
         params: ParamSet::new(),
@@ -736,6 +737,7 @@ fn v3_07_snapshot_with_document_carries_frame_extras() {
     };
     let doc = lumicraft_core::EditDocument {
         frame_extras: Some(extras.clone()),
+        light_color: None,
         ..Default::default()
     };
     let snap = snapshot_with_document(&source, &doc, 3);
@@ -743,4 +745,45 @@ fn v3_07_snapshot_with_document_carries_frame_extras() {
     // 中性文档的快照不带段，旧路径不变。
     let snap_plain = snapshot_with_document(&source, &lumicraft_core::EditDocument::default(), 3);
     assert!(snap_plain.frame_extras.is_none());
+}
+
+#[test]
+fn v3_08_snapshot_with_document_carries_light_color() {
+    // 文档→快照是预览与导出的唯一入口：光色段必须随文档进来，且只改光色不得击穿显影键。
+    use lumicraft_core::{ColorGrading, LightColorSegment, MonochromeMix};
+    let source = crate::SourceRef {
+        identity: verified(b"v38-source".to_vec()).identity(),
+        container: crate::Container::Png,
+        byte_len: 0,
+        stored_size: (100, 50),
+        effective_size: (100, 50),
+        orientation: crate::OrientationState::Missing,
+        orientation_applied_by: crate::AppliedBy::Pending,
+        color: crate::ColorLabel::AssumedSrgb,
+        raw: None,
+        versions: versions(),
+        input_profile: None,
+    };
+    let mut grading = ColorGrading::default();
+    grading.shadows.hue_shift = 20;
+    let segment = LightColorSegment {
+        grading: Some(grading),
+        monochrome: Some(MonochromeMix {
+            enabled: true,
+            ..MonochromeMix::default()
+        }),
+        ..LightColorSegment::default()
+    };
+    let doc = lumicraft_core::EditDocument {
+        light_color: Some(segment.clone()),
+        ..Default::default()
+    };
+    let snap = snapshot_with_document(&source, &doc, 3);
+    assert_eq!(snap.light_color, Some(segment));
+    // 光色是下游项：显影键不因光色改变。
+    let snap_plain = snapshot_with_document(&source, &lumicraft_core::EditDocument::default(), 3);
+    assert_eq!(snap.develop_key(), snap_plain.develop_key());
+    assert!(snap_plain.light_color.is_none());
+    // 但成像身份必须区分光色。
+    assert_ne!(snap.imaging_id(), snap_plain.imaging_id());
 }

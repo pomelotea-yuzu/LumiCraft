@@ -111,6 +111,7 @@ impl ImageVersions {
                 | crate::LENS_ENGINE_VERSION
                 | crate::RAW_DEVELOP_ENGINE_VERSION
                 | crate::FRAME_EXTRAS_ENGINE_VERSION
+                | crate::LIGHT_COLOR_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -169,6 +170,9 @@ impl ImageVersions {
             crate::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::FRAME_EXTRAS_ENGINE_VERSION
             }
+            crate::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::LIGHT_COLOR_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -180,7 +184,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.frame_extras.is_some() {
+            if document.light_color.is_some() {
+                crate::LIGHT_COLOR_ENGINE_VERSION.to_string()
+            } else if document.frame_extras.is_some() {
                 crate::FRAME_EXTRAS_ENGINE_VERSION.to_string()
             } else if document.raw_develop.is_some() {
                 crate::RAW_DEVELOP_ENGINE_VERSION.to_string()
@@ -270,6 +276,9 @@ pub struct ImagingSnapshot {
     /// V3-07：构图扩展段。进成像身份与构图身份，不进显影键（不改变显影像素）。
     /// 中性段归一为缺段，缺段按旧 `framing`＋`crop` 行为。
     pub frame_extras: Option<crate::frame_extras::FrameExtras>,
+    /// V3-08：全局光色段。进成像身份，不进显影键；停用组保留值不进成像身份。
+    /// 中性段归一为缺段；缺段按原有曲线／八色域／全局参数行为。
+    pub light_color: Option<crate::light_color::LightColorSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -434,6 +443,14 @@ pub enum PlanStep {
     LocalLut,
     /// 八色域颜色混合（C06）。与曲线同一处，曲线在前。
     ColorMix,
+    /// V3-08：明度曲线。在 RGB 曲线之前，取工作图线性亮度 Y 查表后三通道同加亮度差。
+    LumaCurve,
+    /// V3-08：自定义分色范围。八色域之后、分级之前。
+    Split,
+    /// V3-08：四区分级。分色之后、黑白之前（黑白开启时此步不生成）。
+    Grading,
+    /// V3-08：黑白混色。分级之后，三通道取同一灰度。
+    Monochrome,
     /// 外部样点表：曲线之后、颜色混合之前，只消费票内已绑定的规范内容。
     ExternalSample { slot: InputSlot },
     /// 构图取样：四分之一转与细转（C06）。出现在局部之前的所有步骤之后、裁剪之前。
@@ -483,6 +500,10 @@ impl PlanStep {
             Self::Composite => "working.composite",
             Self::LocalLut => "working.local_lut",
             Self::ColorMix => "working.color_mix",
+            Self::LumaCurve => "working.luma_curve",
+            Self::Split => "working.split",
+            Self::Grading => "working.grading",
+            Self::Monochrome => "working.monochrome",
             Self::ExternalSample { .. } => "working.external_sample",
             Self::Framing => "compose.framing",
             Self::Crop => "compose.crop",
@@ -578,6 +599,9 @@ impl PlanStep {
             ),
             Self::LocalLut => ("local_lut.cube", FootprintKind::PerPixel, false, "block"),
             Self::ColorMix => ("none", FootprintKind::PerPixel, false, "block"),
+            Self::LumaCurve | Self::Split | Self::Grading | Self::Monochrome => {
+                ("none", FootprintKind::PerPixel, false, "block")
+            }
             Self::ExternalSample { .. } => (
                 "external.sample_table",
                 FootprintKind::External,
@@ -739,6 +763,7 @@ impl ImagingSnapshot {
                 | crate::LENS_ENGINE_VERSION
                 | crate::RAW_DEVELOP_ENGINE_VERSION
                 | crate::FRAME_EXTRAS_ENGINE_VERSION
+                | crate::LIGHT_COLOR_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -787,9 +812,13 @@ impl ImagingSnapshot {
         }
         parts.push("codec".to_string());
         parts.push(self.versions.codec_policy.clone());
-        // 全部非默认参数；缺席与显式 ±0 在计划入口就等价，不依赖账本先归一化
+        // 全部非默认参数；缺席与显式 ±0 在计划入口就等价，不依赖账本先归一化。
+        // V3-08：停用组内的参数值被旁路，不进成像身份（审阅 R5），但保留在内容身份里。
         for (key, value) in self.params.iter() {
             if crate::document::is_default_value(key, value) {
+                continue;
+            }
+            if self.param_is_bypassed(key) {
                 continue;
             }
             parts.push("param".to_string());
@@ -817,6 +846,10 @@ impl ImagingSnapshot {
         // 中性段贡献空串，缺段与显式中性落到同一身份（审阅 R4）。
         if let Some(extras) = self.frame_extras.as_ref() {
             parts.extend(extras.canonical());
+        }
+        // V3-08：光色段只把实际生效的部分计入成像身份；停用组保留值不击穿缓存。
+        if let Some(segment) = self.light_color.as_ref() {
+            parts.extend(segment.imaging_canonical());
         }
         parts.push("curves".to_string());
         parts.push(canonical_curves(&self.curves));
@@ -884,6 +917,7 @@ impl ImagingSnapshot {
         snapshot.composition = None;
         snapshot.film_style = None;
         snapshot.lens_blur = None;
+        snapshot.light_color = None;
         snapshot
     }
 
@@ -953,6 +987,7 @@ impl ImagingSnapshot {
 
     /// 编译出成像侧步骤序列。RAW 的曝光只出现在 `DevelopRaw` 里。
     #[must_use]
+    #[allow(clippy::too_many_lines, reason = "步骤按设计 §2 固定顺序逐项生成")]
     pub fn steps(&self) -> Vec<PlanStep> {
         let ev = self.param_ev();
         let upstream = self.develop_inputs();
@@ -1024,7 +1059,19 @@ impl ImagingSnapshot {
                 });
             }
         }
-        if !self.curves.is_neutral() {
+        // V3-08：明度曲线在 RGB 曲线之前；受光色段的曲线组开关控制。
+        let light = self.light_color.as_ref();
+        let curves_enabled = light.is_none_or(|seg| seg.groups.curves);
+        if curves_enabled
+            && light.is_some_and(|seg| {
+                seg.luma_curve
+                    .as_ref()
+                    .is_some_and(|curve| !curve.is_identity())
+            })
+        {
+            steps.push(PlanStep::LumaCurve);
+        }
+        if curves_enabled && !self.curves.is_neutral() {
             steps.push(PlanStep::Curves);
         }
         #[cfg(test)]
@@ -1036,8 +1083,30 @@ impl ImagingSnapshot {
                 slot: reference.slot,
             });
         }
-        if !self.color_mix.is_neutral() {
+        let split_enabled = light.is_none_or(|seg| seg.groups.split);
+        if split_enabled && !self.color_mix.is_neutral() {
             steps.push(PlanStep::ColorMix);
+        }
+        // V3-08：自定义分色 → 分级 → 黑白。黑白开启时暂停分级（保留值不生成步骤）。
+        let mono_on = light.is_some_and(|seg| seg.monochrome.as_ref().is_some_and(|m| m.enabled));
+        if split_enabled
+            && light.is_some_and(|seg| seg.split.as_ref().is_some_and(|split| !split.is_neutral()))
+        {
+            steps.push(PlanStep::Split);
+        }
+        let grading_enabled = light.is_none_or(|seg| seg.groups.grading);
+        if grading_enabled
+            && !mono_on
+            && light.is_some_and(|seg| {
+                seg.grading
+                    .as_ref()
+                    .is_some_and(|grade| !grade.is_neutral())
+            })
+        {
+            steps.push(PlanStep::Grading);
+        }
+        if mono_on {
+            steps.push(PlanStep::Monochrome);
         }
         if self.local_regions.iter().any(LocalRegion::is_effective) {
             steps.push(PlanStep::LocalAdjustments);
@@ -1093,9 +1162,36 @@ impl ImagingSnapshot {
             .f32(&crate::ParamKey::new(crate::Domain::Detail, name))
     }
 
-    /// 五项光调；全零时返回 `None`。
+    /// V3-08：某个参数是否因所属组停用而被旁路。曝光／白平衡不属于任何组，恒生效。
+    fn param_is_bypassed(&self, key: &str) -> bool {
+        use crate::light_color::LightColorGroupKind as G;
+        let Some(segment) = self.light_color.as_ref() else {
+            return false;
+        };
+        let group = match key {
+            "tone.brightness" | "tone.highlights" | "tone.shadows" | "tone.whites"
+            | "tone.blacks" | "tone.contrast" => G::BaseTone,
+            "color.vibrance" | "color.saturation" => G::VibranceSaturation,
+            "detail.texture" | "detail.clarity" | "detail.dehaze" | "detail.sharpen"
+            | "detail.denoise" => G::Texture,
+            _ => return false,
+        };
+        !segment.groups.enabled(group)
+    }
+
+    /// V3-08：某个全局组是否生效。缺光色段时全部生效。
+    fn group_enabled(&self, group: crate::light_color::LightColorGroupKind) -> bool {
+        self.light_color
+            .as_ref()
+            .is_none_or(|seg| seg.groups.enabled(group))
+    }
+
+    /// 五项光调；全零或基础明暗组停用时返回 `None`。
     #[must_use]
     pub fn light_adjustments(&self) -> Option<LightAdjustments> {
+        if !self.group_enabled(crate::light_color::LightColorGroupKind::BaseTone) {
+            return None;
+        }
         let light = LightAdjustments {
             brightness: self.param_tone("brightness"),
             highlights: self.param_tone("highlights"),
@@ -1106,36 +1202,48 @@ impl ImagingSnapshot {
         (!light.is_identity()).then_some(light)
     }
 
-    /// 中灰反差；零时返回 `None`。
+    /// 中灰反差；零或基础明暗组停用时返回 `None`。
     #[must_use]
     pub fn contrast_adjustment(&self) -> Option<ContrastAdjustment> {
+        if !self.group_enabled(crate::light_color::LightColorGroupKind::BaseTone) {
+            return None;
+        }
         let contrast = ContrastAdjustment {
             contrast: self.param_tone("contrast"),
         };
         (!contrast.is_identity()).then_some(contrast)
     }
 
-    /// 自然饱和度；零时返回 `None`。
+    /// 自然饱和度；零或浓淡组停用时返回 `None`。
     #[must_use]
     pub fn vibrance_adjustment(&self) -> Option<VibranceAdjustment> {
+        if !self.group_enabled(crate::light_color::LightColorGroupKind::VibranceSaturation) {
+            return None;
+        }
         let vibrance = VibranceAdjustment {
             vibrance: self.param_color("vibrance"),
         };
         (!vibrance.is_identity()).then_some(vibrance)
     }
 
-    /// 统一饱和度；零时返回 `None`。
+    /// 统一饱和度；零或浓淡组停用时返回 `None`。
     #[must_use]
     pub fn saturation_adjustment(&self) -> Option<SaturationAdjustment> {
+        if !self.group_enabled(crate::light_color::LightColorGroupKind::VibranceSaturation) {
+            return None;
+        }
         let saturation = SaturationAdjustment {
             saturation: self.param_color("saturation"),
         };
         (!saturation.is_identity()).then_some(saturation)
     }
 
-    /// 邻域步骤的带值配置：三项质感 + 两条画质轴。全默认时为 `None`。
+    /// 邻域步骤的带值配置：三项质感 + 两条画质轴。全默认或质感组停用时为 `None`。
     #[must_use]
     pub fn neighborhood_ops(&self) -> Option<crate::neighborhood::NeighborhoodOps> {
+        if !self.group_enabled(crate::light_color::LightColorGroupKind::Texture) {
+            return None;
+        }
         let ops = crate::neighborhood::NeighborhoodOps {
             dehaze: self.param_detail("dehaze"),
             clarity: self.param_detail("clarity"),
@@ -1289,6 +1397,11 @@ pub struct ImageRecipe {
     neighborhood: Option<crate::neighborhood::NeighborhoodOps>,
     curves: Option<crate::CurveOps>,
     mix: Option<crate::ColorMixOps>,
+    /// V3-08：从光色段派生的运行时算子；全中性或组停用时为 `None`。
+    luma_curve: Option<crate::LumaCurveOps>,
+    split: Option<crate::SplitOps>,
+    grading: Option<crate::GradingOps>,
+    mono: Option<crate::MonoOps>,
     /// 已核对的外部样点表：目标无关，执行侧只从这里取，不按引用再解析。
     external: Vec<(InputSlot, Arc<SampleTable>, u32)>,
     framing: Framing,

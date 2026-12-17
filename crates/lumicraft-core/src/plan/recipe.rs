@@ -369,8 +369,54 @@ impl ImageRecipe {
             vibrance: snapshot.vibrance_adjustment(),
             saturation: snapshot.saturation_adjustment(),
             neighborhood: snapshot.neighborhood_ops(),
-            curves: crate::CurveOps::from_curves(&snapshot.curves),
-            mix: crate::ColorMixOps::from_mix(&snapshot.color_mix),
+            curves: {
+                let curves_off = snapshot
+                    .light_color
+                    .as_ref()
+                    .is_some_and(|seg| !seg.groups.curves);
+                if curves_off {
+                    None
+                } else {
+                    crate::CurveOps::from_curves(&snapshot.curves)
+                }
+            },
+            mix: {
+                let split_off = snapshot
+                    .light_color
+                    .as_ref()
+                    .is_some_and(|seg| !seg.groups.split);
+                if split_off {
+                    None
+                } else {
+                    crate::ColorMixOps::from_mix(&snapshot.color_mix)
+                }
+            },
+            luma_curve: snapshot.light_color.as_ref().and_then(|seg| {
+                if seg.groups.curves {
+                    crate::LumaCurveOps::from_curve(seg.luma_curve.as_ref())
+                } else {
+                    None
+                }
+            }),
+            split: snapshot.light_color.as_ref().and_then(|seg| {
+                if seg.groups.split {
+                    crate::SplitOps::from_split(seg.split.as_ref())
+                } else {
+                    None
+                }
+            }),
+            grading: snapshot.light_color.as_ref().and_then(|seg| {
+                let mono_on = seg.monochrome.as_ref().is_some_and(|m| m.enabled);
+                if seg.groups.grading && !mono_on {
+                    crate::GradingOps::from_grading(seg.grading.as_ref())
+                } else {
+                    None
+                }
+            }),
+            mono: snapshot
+                .light_color
+                .as_ref()
+                .and_then(|seg| crate::MonoOps::from_mono(seg.monochrome.as_ref())),
             external,
             framing: snapshot.framing,
             crop: snapshot.crop,
@@ -501,6 +547,22 @@ impl ImageRecipe {
 
     pub(crate) const fn mix_ref(&self) -> Option<&crate::ColorMixOps> {
         self.mix.as_ref()
+    }
+
+    pub(crate) const fn luma_curve_ref(&self) -> Option<&crate::LumaCurveOps> {
+        self.luma_curve.as_ref()
+    }
+
+    pub(crate) const fn split_ref(&self) -> Option<&crate::SplitOps> {
+        self.split.as_ref()
+    }
+
+    pub(crate) const fn grading_ref(&self) -> Option<&crate::GradingOps> {
+        self.grading.as_ref()
+    }
+
+    pub(crate) const fn mono_ref(&self) -> Option<&crate::MonoOps> {
+        self.mono.as_ref()
     }
 
     pub(crate) fn external(&self) -> &[(InputSlot, Arc<SampleTable>, u32)] {
