@@ -2,6 +2,7 @@
 // 纯 DOM 绑定与状态回填，可在 mock DOM 上单测；数据变换委托 raw_develop_panel.js。
 
 import { buildDevelopSpec, developRequest, developValues, limitationText } from "./raw_develop_panel.js";
+import { validateDevelopNumber } from "./develop_number.js";
 
 const KNOBS = ["highlightRecovery", "luminanceDenoise", "colorDenoise", "sharpen"];
 const LENS = ["distortionCorrection", "lateralCa", "vignette", "defringe"];
@@ -25,6 +26,7 @@ export function createRawDevelopController({
       rows.set(key, {
         row,
         input: row.querySelector("input"),
+        number: row.querySelector(".develop-num"),
         output: row.querySelector("output"),
         limit: row.querySelector(".develop-limit"),
         reset: row.querySelector(".develop-reset"),
@@ -41,6 +43,11 @@ export function createRawDevelopController({
 
   function isBool(key) {
     return key === "highlightRecovery" || key === "distortionCorrection" || key === "lateralCa";
+  }
+
+  function itemInitial(key) {
+    const item = [...(spec?.knobs ?? []), ...(spec?.lens ?? [])].find((i) => i.key === key);
+    return item?.initial ?? 0;
   }
 
   function currentValues() {
@@ -77,6 +84,10 @@ export function createRawDevelopController({
       }
       if (r.output && !isBool(item.key)) {
         r.output.textContent = String(values[item.key] ?? item.initial ?? 0);
+      }
+      if (r.number) {
+        r.number.disabled = !supported;
+        r.number.value = String(values[item.key] ?? item.initial ?? 0);
       }
       const reason = limitationText(item.key, readContext()?.developInfo);
       if (r.limit) {
@@ -128,6 +139,23 @@ export function createRawDevelopController({
           ? Boolean(r.input.checked)
           : Number(r.input.value);
         void applyChange(key, value);
+      });
+      // 数值精确输入：回车或失焦提交；越界/非法就地提示，不夹取、不改滑杆。
+      r.number?.addEventListener("change", () => {
+        const check = validateDevelopNumber(r.number.value);
+        if (!check.ok) {
+          fail?.(check.message);
+          r.number.value = String(values[key] ?? itemInitial(key));
+          return;
+        }
+        if (r.input) r.input.value = String(check.value);
+        void applyChange(key, check.value);
+      });
+      r.number?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          r.number.blur?.(); // 触发 change 统一处理
+        }
       });
       r.reset?.addEventListener("click", () => {
         void applyChange(key, null);

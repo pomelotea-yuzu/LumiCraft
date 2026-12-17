@@ -28,15 +28,17 @@ function mockDom() {
     const output = element();
     const limit = element();
     const reset = element();
+    const number = element();
     const row = element();
     row.querySelector = (sel) => {
       if (sel === "input") return input;
       if (sel === "output") return output;
       if (sel === ".develop-limit") return limit;
       if (sel === ".develop-reset") return reset;
+      if (sel === ".develop-num") return number;
       return null;
     };
-    rows[key] = { row, input, output, limit, reset };
+    rows[key] = { row, input, output, limit, reset, number };
   }
   const box = element();
   box.querySelector = (sel) => {
@@ -177,4 +179,25 @@ test("复位按钮：有覆盖时可用，点击发 null 继承初值", async ()
   assert.equal(h.calls[0].args.req.vignette, null, "复位发 null 继承本片初值");
   // 其它未动项保持原覆盖或 null
   assert.equal(h.calls[0].args.req.colorDenoise, 0, "其它覆盖不受影响");
+});
+
+test("数值精确输入：合法值提交、非法值就地提示且不发命令", async () => {
+  const h = harness();
+  h.c.syncFromContext();
+  h.c.bind();
+
+  // 亮度降噪输入 55（合法）：发命令，值为 55。
+  h.dom.rows.luminanceDenoise.number.value = "55";
+  h.dom.rows.luminanceDenoise.number.fire("change");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.calls.length, 1, "合法值应提交一次");
+  assert.equal(h.calls[0].args.req.luminanceDenoise, 55);
+
+  // 越界 150：提示范围，不发新命令，输入框回填原值。
+  const before = h.calls.length;
+  h.dom.rows.luminanceDenoise.number.value = "150";
+  h.dom.rows.luminanceDenoise.number.fire("change");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.calls.length, before, "越界值不得提交");
+  assert.match(h.ctx.lastError ?? "", /超出范围/);
 });
