@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-06 · 筛选、比较与组图](2026-12-17-filter-compare-and-curate-photo-sets/proposal.md) · 活动提案。按标记和文件条件找照片，固定参考并排比较，保存组图的成员、版本和手动顺序。
+（当前无活动提案。）
 
 ## 已归档
+
+- [V3-06 · 筛选、比较与组图](archive/2026-12-17-filter-compare-and-curate-photo-sets/proposal.md) · 已交付。当前来源内查找/组合筛选/排序与网格大图、四态持久标记与整批撤回、纯浏览固定参考多图比较与独立/联动取景、命名组图跨来源编排与版本引用、从成员精修返回与原片重连。档库升到 v13。行为规范合入 [文件夹选片与双格式照片](../specs/folder-photo-workspace/spec.md) 与 [命名组图](../specs/photo-set-curation/spec.md)；真机 14/14 与限制见[任务](archive/2026-12-17-filter-compare-and-curate-photo-sets/tasks.md)。
 
 - [V3-05 · 文件夹与双格式](archive/2026-12-17-browse-folders-and-pair-raw-jpeg/proposal.md) · 已交付。从文件夹/多选进入纯浏览选片再按需进修图，补齐静态 WebP/AVIF 输入，真实同拍 RAW+JPEG 按拍摄时间/机身合并并共享标记、独立续修、临时查看直出，最近使用与目录重连按内容身份接回。行为规范汇入 [文件夹选片与双格式照片](../specs/folder-photo-workspace/spec.md) 与 [编辑存档保护](../specs/edit-archive-protection/spec.md)；真机走查与限制见[任务](archive/2026-12-17-browse-folders-and-pair-raw-jpeg/tasks.md)。
 
