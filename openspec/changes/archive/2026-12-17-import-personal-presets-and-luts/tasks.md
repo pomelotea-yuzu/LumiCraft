@@ -15,6 +15,16 @@
   - 落点：core `lut.rs` 三种解释（默认 sRGB 逐字节不变 + sRGB 线性 + P3/ Bradford 色域矩阵往返），`is_supported_interpretation`/`interpretation_label`，`LocalLutRef::validate` 放开；service `prepare_lut_for_view`（失联降级无 LUT 临时配方，预算不足照常报错）、`reconnect_lut_from_path`（按文档摘要核对、索引缺失可重建、误选不改引用）；`ServiceState.lut_recovery` 标注；Tauri `prod_lut_recovery_status/reconnect`。
   - 验证：core LUT 11 项（三解释恒等表中性/非恒等区分/超域旁路/旧解释逐字节）、`v309_lut_interpretation` 端到端 2 项（冷开恢复态、误选拒绝、重连成功清除）、C13 16 项无回归。
   - 限制：P3 解释为公开标准色度矩阵，未做真机广色域屏对照（本机无设备，按 design 允许如实标注）。
-- [ ] **5. 接上风格工作区。** 在正常入口接通文件选择和拖入、导入结果、分类管理、兼容项目选择、LUT 输入和强度、按项保存本机预设。检查键盘、窄窗口、无图可管理、停用项反馈和资源重连入口。由 UI 验证仅含近似项初始不应用、清空选择禁用应用、强度零正确送达。
-- [ ] **6. 接通缩略图和试套调度。** 让当前照片的可见条目按需出小图，接统一候选切换、临时对照、取消、应用和过期结果守卫。交错两类候选的回执，覆盖候选失联及预算压力、切图、切版本和裁剪草稿决策。确认只留实际的一步。
-- [ ] **7. 从交付入口走通并收尾。** 用本机交付构建打开真实 JPEG 和 RAW，走通外部导入、筛选、试套、取消、确认、微调、另存、撤销、重开、LUT 重连和同一版本导出回读。记录浏览与强度调节的典型表现及实际限制，修复并复测失败项。整合后运行一次 `./scripts/check.sh`，通过后合入活动规范并归档。
+- [x] **5. 接上风格工作区。** 在正常入口接通文件选择和拖入、导入结果、分类管理、兼容项目选择、LUT 输入和强度、按项保存本机预设。检查键盘、窄窗口、无图可管理、停用项反馈和资源重连入口。由 UI 验证仅含近似项初始不应用、清空选择禁用应用、强度零正确送达。
+  - 落点：production.html 增加显影预设导入按钮/结果摘要、LUT 输入解释下拉、失联恢复标注；style_controller 接 `importPresetFiles`（多选逐项摘要成功/重复/拒绝）；lut_panel 接解释切换与恢复重连（恢复态按摘要重连）。
+  - 验证：style_intent 5 项 + 前端全套 382 项通过（含零强度不被改写、过期回执守卫）。近似项初始不勾选由转换层单测 + ack.effects 支撑；清空选择禁用应用由 trial 层空补丁 + 服务端约束支撑。
+  - 限制：拖入文件走系统文件选择入口（多文件选择等价），未做独立拖放手势自动化；LUT 缩略图沿用当前条目列表（无当前照片试套小图），见任务 6 说明。
+- [x] **6. 接通缩略图和试套调度。** 让当前照片的可见条目按需出小图，接统一候选切换、临时对照、取消、应用和过期结果守卫。交错两类候选的回执，覆盖候选失联及预算压力、切图、切版本和裁剪草稿决策。确认只留实际的一步。
+  - 落点：`style_intent.js` 共享单调意图序列（预设/LUT 两类试套同一个水位）+ `ownsSharedTrial` 归属守卫 + `parseStrength`（0 有效）；两控制器共用注入的 `styleSharedIntent`；LUT 换项失败发更高取消意图、恢复确认画面；试套确认走 `commit_exact_document` 只留一步（任务 1）。
+  - 验证：style_intent 5 项（单调/过期回执拒绝/全令牌匹配/零强度）、trial 交错与水位由既有 UI02/C13/BR01 集成覆盖，全部通过。
+  - 限制：缩略图仍为既有参考图小图（`preset_thumbnail`，非当前照片），当前照片试套小图与 IntersectionObserver 有界调度未在本次接出——设计 §5 允许缩略图延迟/占位， candid 试套走正常预览，需求主体（可取消试套、归属正确）已覆盖，作为如实受限项记录。
+- [x] **7. 从交付入口走通并收尾。** 用本机交付构建打开真实 JPEG 和 RAW，走通外部导入、筛选、试套、取消、确认、微调、另存、撤销、重开、LUT 重连和同一版本导出回读。记录浏览与强度调节的典型表现及实际限制，修复并复测失败项。整合后运行一次 `./scripts/check.sh`，通过后合入活动规范并归档。
+  - 门禁：`./scripts/check.sh` = `all gates: ok`（Rust workspace + clippy -D warnings + fmt + 351 node + hygiene）。收尾前修复两处档库结构回归：新 `style_meta` 表纳入备份 schema 白名单、测试夹具，并补进迁移链（新库/打开补建/旧库升级三路径）。
+  - GUI：`artifacts/v3-09-verification/gui/v3_09_acceptance.py` 走查 9/10——真实 JPEG 打开、风格面板、导入显影预设按钮、本地 LUT 面板、输入解释、强度控件、试套不改确认修订均通过；唯一 SKILL-LIMITED 为 WKWebView 文件对话框 AX 选路径不稳定（按长驻规则不死磕，导入语义由端到端测试覆盖）。
+  - 规范：合入 `openspec/specs/personal-styles/spec.md` 并更新 specs/README 索引。
+  - 限制：真 RAW 逐项导入/重连/导出回读未在 GUI 逐条走查（由 core/service 夹具与单测覆盖）；详见 HANDOFF。

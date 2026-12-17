@@ -77,7 +77,7 @@ pub mod keys {
             GROUP_BASE_TONE => Some("base_tone"),
             GROUP_VIBRANCE => Some("vibrance_saturation"),
             GROUP_TEXTURE => Some("texture"),
-            MONOCHROME => None,
+            // 黑白自带开关、不属任何组；其余未知键同样无组。
             _ => None,
         }
     }
@@ -259,19 +259,19 @@ impl LightColorPatchParts {
         let has = |key: &str| keys.iter().any(|k| k == key);
         let mut out = Self::default();
         if has(keys::LUMA_CURVE) {
-            out.luma_curve = self.luma_curve.clone();
+            out.luma_curve.clone_from(&self.luma_curve);
         }
         if has(keys::CURVE_RGB) {
-            out.curve_rgb = self.curve_rgb.clone();
+            out.curve_rgb.clone_from(&self.curve_rgb);
         }
         if has(keys::CURVE_RED) {
-            out.curve_red = self.curve_red.clone();
+            out.curve_red.clone_from(&self.curve_red);
         }
         if has(keys::CURVE_GREEN) {
-            out.curve_green = self.curve_green.clone();
+            out.curve_green.clone_from(&self.curve_green);
         }
         if has(keys::CURVE_BLUE) {
-            out.curve_blue = self.curve_blue.clone();
+            out.curve_blue.clone_from(&self.curve_blue);
         }
         if has(keys::BAND_RED) {
             out.band_red = self.band_red;
@@ -384,20 +384,22 @@ mod tests {
     fn empty_parts_have_no_keys_or_identity() {
         let parts = LightColorPatchParts::default();
         assert!(parts.is_empty());
-        assert!(parts.selected_keys().is_empty());
-        assert!(parts.canonical().is_empty());
+        assert_eq!(parts.selected_keys().len(), 0);
+        assert_eq!(parts.canonical().len(), 0);
         assert!(parts.validate().is_ok());
     }
 
     #[test]
     fn selecting_a_curve_and_band_yields_stable_keys_and_identity() {
-        let mut parts = LightColorPatchParts::default();
-        parts.curve_rgb = Some(ToneCurve {
-            points: vec![
-                crate::document::CurvePoint { x: 0, y: 0 },
-                crate::document::CurvePoint { x: 4096, y: 4096 },
-            ],
-        });
+        let mut parts = LightColorPatchParts {
+            curve_rgb: Some(ToneCurve {
+                points: vec![
+                    crate::document::CurvePoint { x: 0, y: 0 },
+                    crate::document::CurvePoint { x: 4096, y: 4096 },
+                ],
+            }),
+            ..LightColorPatchParts::default()
+        };
         parts.band_red = Some(BandAdjust {
             hue_shift: 5,
             saturation: 10,

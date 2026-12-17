@@ -723,7 +723,7 @@ impl EditorService {
                 .confirmed()
                 .local_lut
                 .clone()
-                .ok_or_else(|| ServiceError::Fault("lut.reconnect_no_slot"))?
+                .ok_or(ServiceError::Fault("lut.reconnect_no_slot"))?
         };
         let library = self
             .lut_library()
@@ -752,7 +752,7 @@ impl EditorService {
     /// V3-09：本次激活是否以"无 LUT 临时配方"打开（原引用失联）。
     #[must_use]
     pub fn is_lut_recovery(&self) -> bool {
-        self.state.lock().map_or(false, |state| state.lut_recovery)
+        self.state.lock().is_ok_and(|state| state.lut_recovery)
     }
 
     /// V3-09：重连成功后清除恢复标注；原确认文档与引用不变，下次预览按原解释恢复出片。

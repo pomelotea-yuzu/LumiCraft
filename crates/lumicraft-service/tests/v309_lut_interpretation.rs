@@ -1,7 +1,14 @@
 //! V3-09 T4：LUT 输入解释与失联恢复的端到端验证。
 //! 用代码生成的合成表，不依赖外部资源。
 
-#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::manual_assert,
+    reason = "合成 LUT 夹具按整数网格生成，索引转 f32/u8 是表构造惯例"
+)]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -78,7 +85,7 @@ fn three_interpretations_are_distinct_and_labelled() {
     ];
     for interp in all {
         assert!(is_supported_interpretation(interp));
-        assert!(!interpretation_label(interp).is_empty());
+        assert_ne!(interpretation_label(interp), "");
         // 引用校验接受新解释。
         let digest = "a".repeat(64);
         assert!(LocalLutRef::new(&digest, interp, 80).is_ok());

@@ -1,9 +1,14 @@
 // C13 · 本机 LUT 面板控制器。
 // 只持有导入索引与试用归属；当前照片、确认修订与预览调度仍由页面/风格控制器持有。
-import { nextIntent } from "./c10_ui.js";
+import { parseStrength, ownsSharedTrial } from "./style_intent.js";
 
 const PAGE_SIZE = 64;
-const INTERPRETATION = "style.lut.srgb.v1";
+// V3-09：三种输入解释，默认保持旧 sRGB 语义。
+export const LUT_INTERPRETATIONS = [
+  { value: "style.lut.srgb.v1", label: "sRGB 色域 · sRGB 曲线 · 0–1" },
+  { value: "style.lut.srgb_linear.v1", label: "sRGB 色域 · 线性" },
+  { value: "style.lut.p3_srgb.v1", label: "Display P3 色域 · sRGB 曲线" },
+];
 
 export function createLutPanel({
   document: doc,
@@ -16,6 +21,7 @@ export function createLutPanel({
   requestPreview,
   refreshStatus,
   beforeTrial,
+  sharedIntent,
 }) {
   const el = {
     import: doc.getElementById("lut-import"),
@@ -30,6 +36,8 @@ export function createLutPanel({
     remove: doc.getElementById("lut-remove"),
     rebind: doc.getElementById("lut-rebind"),
     hint: doc.getElementById("lut-hint"),
+    interpretation: doc.getElementById("lut-interpretation"),
+    recovery: doc.getElementById("lut-recovery-banner"),
   };
 
   let entries = [];
@@ -37,16 +45,24 @@ export function createLutPanel({
   let strength = 100;
   let token = 0;
   let intent = 0;
+  let interpretation = "style.lut.srgb.v1";
   let candidate = 0;
   let trialActive = false;
   let generation = 0;
   let searchTimer = 0;
   let bound = false;
 
+  // 共享意图缺省时用局部序列，保持旧装配与单测可用。
+  const intentSeq = sharedIntent || {
+    next: () => (intent += 1),
+    get current() { return intent; },
+    isCurrent: (value) => value === intent,
+  };
+
   function ticket() {
     const context = readContext();
     return {
-      intent: nextIntent(intent),
+      intent: intentSeq.next(),
       activation: context.activationId,
       editContext: context.editContext,
       baseRevision: context.revision,
@@ -54,13 +70,7 @@ export function createLutPanel({
   }
 
   function owns(t) {
-    const context = readContext();
-    return (
-      t &&
-      t.activation === context.activationId &&
-      t.editContext === context.editContext &&
-      t.baseRevision === context.revision
-    );
+    return ownsSharedTrial(intentSeq, t, readContext);
   }
 
   function render() {
@@ -106,7 +116,7 @@ export function createLutPanel({
     if (!trialActive && typeof beforeTrial === "function") await beforeTrial();
     selected = entry;
     render();
-    strength = Number(el.strength.value) || 100;
+    strength = parseStrength(el.strength.value);
     const t = ticket();
     const nextCandidate = candidate + 1;
     const req = {
@@ -114,7 +124,7 @@ export function createLutPanel({
       candidate: nextCandidate,
       token,
       digest: entry.digest,
-      interpretation: INTERPRETATION,
+      interpretation,
       strength,
       activation: t.activation,
       editContext: t.editContext,
@@ -133,15 +143,26 @@ export function createLutPanel({
       requestPreview();
       status(`正在试用「${entry.name}」${strength}%`);
     } catch (error) {
-      // 失败不能让本地候选号跑在服务接纳的候选之前；已有有效试用则保留其号。
+      // 审阅意见 2：换项失败时恢复确认画面，旧候选帧由共享意图水位挡掉，
+      // 并登记更高的取消意图清掉服务端候选；用户仍可试套其它条目。
       if (!trialActive) candidate = nextCandidate - 1;
       resetTrial();
+      const cancel = ticket();
+      void invoke("prod_lut_trial_cancel", {
+        req: {
+          intent: cancel.intent,
+          activation: cancel.activation,
+          editContext: cancel.editContext,
+          baseRevision: cancel.baseRevision,
+        },
+      }).catch(() => {});
+      requestPreview();
       fail(error);
     }
   }
 
   async function onStrength() {
-    strength = Number(el.strength.value) || 100;
+    strength = parseStrength(el.strength.value);
     el.strengthValue.textContent = `${strength}%`;
     if (!selected || !trialActive) return;
     const t = ticket();
@@ -152,7 +173,7 @@ export function createLutPanel({
           candidate: ++candidate,
           token,
           digest: selected.digest,
-          interpretation: INTERPRETATION,
+          interpretation,
           strength,
           activation: t.activation,
           editContext: t.editContext,
@@ -271,10 +292,17 @@ export function createLutPanel({
     });
     if (!path) return;
     try {
-      await invoke("prod_lut_rebind", { req: { assetId: selected.assetId, path } });
+      const inRecovery = await refreshRecovery();
+      if (inRecovery) {
+        // V3-09：恢复态按文档摘要重连，索引缺失也可重建；误选其它表会被服务端拒绝。
+        await invoke("prod_lut_reconnect", { req: { path } });
+        await refreshRecovery();
+      } else {
+        await invoke("prod_lut_rebind", { req: { assetId: selected.assetId, path } });
+      }
       await refresh();
       clearError();
-      status(`已重绑「${selected.name}」`);
+      status(`已重连「${selected.name}」`);
     } catch (error) {
       fail(error);
     }
@@ -294,12 +322,42 @@ export function createLutPanel({
     el.apply.addEventListener("click", onApply);
     el.remove.addEventListener("click", onRemove);
     el.rebind.addEventListener("click", onRebind);
+    if (el.interpretation) {
+      el.interpretation.addEventListener("change", () =>
+        setInterpretation(el.interpretation.value),
+      );
+    }
+  }
+
+  /** V3-09：刷新失联恢复标注（打开/重连后由页面调用）。 */
+  async function refreshRecovery() {
+    if (!el.recovery) return false;
+    try {
+      const out = await invoke("prod_lut_recovery_status");
+      el.recovery.hidden = !out?.recovery;
+      return Boolean(out?.recovery);
+    } catch {
+      el.recovery.hidden = true;
+      return false;
+    }
+  }
+
+  /** 切换 LUT 输入解释：仅改预览解释，未确认时不写档；下次试套按新解释发请求。 */
+  function setInterpretation(value) {
+    if (!LUT_INTERPRETATIONS.some((item) => item.value === value)) return false;
+    interpretation = value;
+    return true;
   }
 
   return {
     bind,
     refresh,
+    refreshRecovery,
     resetTrial,
+    setInterpretation,
+    get interpretation() {
+      return interpretation;
+    },
     get trialActive() {
       return trialActive;
     },

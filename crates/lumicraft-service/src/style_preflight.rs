@@ -11,6 +11,15 @@
 //!
 //! 不写历史、不读档库、不碰渲染；纯文档 → 文档的函数。
 
+// 光色选择键到组的映射天然是多键归一：多个键落到同一组，分支体相同但语义不同。
+#![allow(
+    clippy::match_same_arms,
+    clippy::too_many_lines,
+    clippy::collapsible_if,
+    clippy::trivially_copy_pass_by_ref,
+    reason = "多键归一到同一组；合并入口按四类子结构顺序展开；关卡判断按阶段分层表达"
+)]
+
 use lumicraft_core::{
     CurveChannel, EditDocument, HueBand, LightColorGroupKind, LightColorGroups,
     LightColorPatchParts, ParamValue, SourceKind, spec_for_str,
@@ -170,7 +179,7 @@ pub fn merge_effective(
                     .validate()
                     .map_err(|_| crate::patch::PatchError::InvalidValue {
                         key: crate::patch::LUT_PATCH_KEY.to_string(),
-                    })?
+                    })?;
             }
             crate::patch::LutPatch::Reset => {}
         }
@@ -468,7 +477,12 @@ fn merge_groups(segment: &mut lumicraft_core::LightColorSegment, groups: &LightC
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::field_reassign_with_default,
+        clippy::manual_assert_eq,
+        reason = "夹具按基线逐项构造，逐字段赋值比巨型初始化式更易读"
+    )]
 
     use super::*;
     use crate::patch::{PATCH_FORMAT_VERSION_V4, PatchValue};

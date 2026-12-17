@@ -308,8 +308,12 @@
             <button id="preset-save">按项命名保存…</button>
           </div>
           <p id="style-empty" hidden>还没有本机预设。保存一条后即可在这里试用。</p>
+          <div class="tool-row">
+            <button id="style-import-preset">导入显影预设…</button>
+            <button id="style-browse-open" hidden>浏览全部</button>
+          </div>
+          <p id="style-import-result" class="tool-hint" hidden></p>
           <div id="preset-list"></div>
-          <button id="style-browse-open" hidden>浏览全部</button>
           <fieldset id="local-lut-box" class="tool-group">
             <legend>本地 LUT</legend>
             <div class="tool-row">
@@ -323,6 +327,14 @@
               <label>强度 <input id="lut-strength" type="range" min="0" max="100" step="1" value="100" /></label>
               <span id="lut-strength-value">100%</span>
             </div>
+            <label>输入解释
+              <select id="lut-interpretation" aria-label="LUT 输入色彩条件">
+                <option value="style.lut.srgb.v1">sRGB 色域 · sRGB 曲线 · 0–1</option>
+                <option value="style.lut.srgb_linear.v1">sRGB 色域 · 线性</option>
+                <option value="style.lut.p3_srgb.v1">Display P3 色域 · sRGB 曲线</option>
+              </select>
+            </label>
+            <p id="lut-recovery-banner" class="tool-hint" hidden>当前以无 LUT 临时配方预览：原引用的表失联。可重连相同表或移除后再出片。</p>
             <div class="tool-row">
               <button id="lut-cancel">取消</button>
               <button id="lut-apply" aria-label="应用 LUT">应用</button>

@@ -1,4 +1,9 @@
 // FIX04 D4 · 视口发布与预览编排。PreviewGate / PublishedView 与账本联动仍在根模块。
+// V3-09：预览请求在既有附件解析链上加了 LUT 恢复判定，顺序展开略超百行。
+#![allow(
+    clippy::too_many_lines,
+    reason = "预览请求按附件解析顺序展开，恢复判定插入其中"
+)]
 use super::{
     Arc, BoundInput, BudgetKind, CompositionWire, EditorService, Extent, FaultPoint, FrameGeometry,
     FrameMeta, FramePacket, ImagingSnapshot, Observation, PreviewCompletion, PreviewDecision,

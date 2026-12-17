@@ -8,7 +8,7 @@ use super::{
 };
 use crate::archive::{
     AUTO_SCHEMA_SQL, CURATION_SCHEMA_SQL, DEPTH_SCHEMA_SQL, HISTORY_SCHEMA_SQL, PAIRING_SCHEMA_SQL,
-    PROJECT_SCHEMA_SQL,
+    PROJECT_SCHEMA_SQL, STYLE_META_SCHEMA_SQL,
 };
 use lumicraft_core::DOCUMENT_SCHEMA_VERSION;
 
@@ -84,6 +84,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_pairing"))?;
     conn.execute_batch(CURATION_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_curation"))?;
+    conn.execute_batch(STYLE_META_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_style_meta"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -125,6 +127,9 @@ pub(crate) fn migrate_to_current(
     if version < 13 {
         migrate_v12_to_v13(conn, data_dir, version)?;
     }
+    // V3-09：升级路径幂等补齐风格目录元数据表，使迁移候选通过备份结构校验。
+    conn.execute_batch(STYLE_META_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("migrate_style_meta"))?;
     Ok(())
 }
 

@@ -73,6 +73,19 @@ fn whitelist() -> BTreeMap<&'static str, TableShape> {
             "created_at",
         ]),
     );
+    // V3-09：风格目录元数据（收藏/显示名/来源/导入报告）。
+    m.insert(
+        "style_meta",
+        shape(&[
+            "kind",
+            "resource_id",
+            "favorite",
+            "display_name",
+            "source_note",
+            "import_report",
+            "created_at",
+        ]),
+    );
     m.insert(
         "person_mask",
         shape(&[
@@ -490,7 +503,8 @@ mod tests {
                  CREATE TABLE photo_set_member (set_id TEXT NOT NULL, member_id TEXT NOT NULL, ordinal INTEGER NOT NULL, path_bytes BLOB NOT NULL, expected_sha256 TEXT, display_name TEXT NOT NULL, variant_id TEXT NOT NULL DEFAULT '', rel_path BLOB, PRIMARY KEY (set_id, member_id));
                  CREATE INDEX photo_set_member_order ON photo_set_member (set_id, ordinal);
                  CREATE INDEX photo_set_member_path ON photo_set_member (path_bytes);
-                 CREATE INDEX photo_set_member_variant ON photo_set_member (set_id, variant_id);"
+                 CREATE INDEX photo_set_member_variant ON photo_set_member (set_id, variant_id);
+                 CREATE TABLE style_meta (kind TEXT NOT NULL, resource_id TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, display_name TEXT NOT NULL DEFAULT '', source_note TEXT NOT NULL DEFAULT '', import_report TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (kind, resource_id));"
             )
             .unwrap();
             conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)

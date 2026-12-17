@@ -1,6 +1,6 @@
 //! V3-09 · 显影预设的有界读取与结构识别。
 //!
-//! 只做"文件是什么、含哪些原始键值"这一半；把键值转成 LumiCraft 参数、判定兼容性的
+//! 只做"文件是什么、含哪些原始键值"这一半；把键值转成 `LumiCraft` 参数、判定兼容性的
 //! 另一半在 service 层。这样 io 不依赖成像规格，转换规则可独立演进（design §2）。
 //!
 //! 边界固定：文件字节、解析深度、字段数、字符串字节都有上限；超限与损坏按整文件拒绝，
@@ -143,10 +143,14 @@ fn check_size(bytes: &[u8]) -> Result<(), PresetError> {
 ///
 /// 后缀未知、文件或结构不合法。
 pub fn parse_preset(bytes: &[u8], file_name: &str) -> Result<DevelopPreset, PresetError> {
-    let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".lrtemplate") {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "lrtemplate" {
         parse_lrtemplate(bytes)
-    } else if lower.ends_with(".xmp") {
+    } else if ext == "xmp" {
         parse_xmp(bytes)
     } else {
         Err(PresetError::UnsupportedType)
@@ -187,9 +191,8 @@ pub fn parse_lrtemplate(bytes: &[u8]) -> Result<DevelopPreset, PresetError> {
         SettingValue::Table(map) => map.get("settings").cloned().ok_or(PresetError::BadSyntax)?,
         _ => return Err(PresetError::BadSyntax),
     };
-    let settings = match settings {
-        SettingValue::Table(map) => map,
-        _ => return Err(PresetError::BadSyntax),
+    let SettingValue::Table(settings) = settings else {
+        return Err(PresetError::BadSyntax);
     };
     let mut flat = BTreeMap::new();
     flatten_numeric(&settings, &mut flat)?;
@@ -212,7 +215,7 @@ pub fn parse_lrtemplate(bytes: &[u8]) -> Result<DevelopPreset, PresetError> {
 }
 
 fn find_top_level_assign(text: &str, name: &str) -> Result<usize, PresetError> {
-    let needle = format!("{name}");
+    let needle = name.to_string();
     let mut from = 0;
     while let Some(pos) = text[from..].find(&needle) {
         let idx = from + pos;
@@ -225,7 +228,7 @@ fn find_top_level_assign(text: &str, name: &str) -> Result<usize, PresetError> {
     Err(PresetError::BadSyntax)
 }
 
-fn table_body<'a>(text: &'a str, assign_end: usize) -> Result<&'a str, PresetError> {
+fn table_body(text: &str, assign_end: usize) -> Result<&str, PresetError> {
     // assign_end 指向变量名之后；从它开始找 '=' 与随后的 '{'。
     let eq_rel = text[assign_end..].find('=').ok_or(PresetError::BadSyntax)?;
     let after_eq = assign_end + eq_rel + 1;
@@ -239,7 +242,7 @@ fn table_body<'a>(text: &'a str, assign_end: usize) -> Result<&'a str, PresetErr
         return Err(PresetError::BadSyntax);
     }
     // 从 '{' 起找匹配的右花括号（忽略字符串里的花括号）。
-    let bytes = text[open_pos..].as_bytes();
+    let bytes = &text.as_bytes()[open_pos..];
     let mut depth = 0usize;
     let mut in_str = false;
     let mut escaped = false;
@@ -265,7 +268,7 @@ fn table_body<'a>(text: &'a str, assign_end: usize) -> Result<&'a str, PresetErr
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Ok(&text[open_pos..open_pos + i + 1]);
+                    return Ok(&text[open_pos..=open_pos + i]);
                 }
             }
             _ => {}
@@ -486,6 +489,11 @@ const PER_PHOTO_MARKERS: [&str; 4] = [
     "OriginalDocumentID",
 ];
 
+/// 属性名去命名空间前缀（crs:/xmp:），用于身份与逐片标记匹配。
+fn local_name(k: &str) -> &str {
+    k.rsplit(':').next().unwrap_or(k)
+}
+
 /// 解析 XMP 显影预设。
 ///
 /// 首版准入：RDF 描述中同一节点同时带 `PresetType="Normal"` 与合法 `UUID`，并绑定
@@ -518,28 +526,24 @@ pub fn parse_xmp(bytes: &[u8]) -> Result<DevelopPreset, PresetError> {
     // 正向标识：同一描述内 PresetType=Normal 且 UUID 非空。
     let attrs = parse_xml_attributes(desc)?;
     // 身份属性可能带命名空间前缀（crs:/xmp:），按去前缀后的属性名匹配。
-    fn local(k: &str) -> &str {
-        k.rsplit(':').next().unwrap_or(k)
-    }
     let preset_type = attrs
         .iter()
-        .find(|(k, _)| local(k) == XMP_PRESET_TYPE)
+        .find(|(k, _)| local_name(k) == XMP_PRESET_TYPE)
         .map(|(_, v)| v.as_str());
     if preset_type != Some("Normal") {
         return Err(PresetError::MissingIdentity);
     }
     let uuid = attrs
         .iter()
-        .find(|(k, _)| local(k) == XMP_PRESET_UUID)
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("");
+        .find(|(k, _)| local_name(k) == XMP_PRESET_UUID)
+        .map_or("", |(_, v)| v.as_str());
     if !valid_uuid(uuid) {
         return Err(PresetError::MissingIdentity);
     }
     // 逐片绑定标记：属性名去前缀后出现即拒绝。
     if attrs
         .keys()
-        .any(|k| PER_PHOTO_MARKERS.iter().any(|m| local(k) == *m))
+        .any(|k| PER_PHOTO_MARKERS.iter().any(|m| local_name(k) == *m))
     {
         return Err(PresetError::PerPhotoBinding);
     }
@@ -550,7 +554,7 @@ pub fn parse_xmp(bytes: &[u8]) -> Result<DevelopPreset, PresetError> {
     let mut settings = BTreeMap::new();
     for (key, value) in &attrs {
         if let Some(name) = key.strip_prefix("crs:") {
-            let parsed = parse_xmp_value(value)?;
+            let parsed = parse_xmp_value(value);
             if settings.len() >= PRESET_MAX_FIELDS {
                 return Err(PresetError::TooManyFields);
             }
@@ -670,14 +674,14 @@ fn valid_uuid(uuid: &str) -> bool {
 }
 
 /// XMP 属性值：带符号数值（如 `+0.50`、`-25`）转数值；其它留字符串（无法转换项）。
-fn parse_xmp_value(value: &str) -> Result<SettingValue, PresetError> {
+fn parse_xmp_value(value: &str) -> SettingValue {
     let trimmed = value.trim();
     if trimmed.len() > PRESET_MAX_NUMBER_CHARS {
-        return Ok(SettingValue::Text(trimmed.to_string()));
+        return SettingValue::Text(trimmed.to_string());
     }
     match trimmed.parse::<f64>() {
-        Ok(v) if v.is_finite() => Ok(SettingValue::Number(v)),
-        _ => Ok(SettingValue::Text(trimmed.to_string())),
+        Ok(v) if v.is_finite() => SettingValue::Number(v),
+        _ => SettingValue::Text(trimmed.to_string()),
     }
 }
 
@@ -734,7 +738,7 @@ s = {
 
     #[test]
     fn lrtemplate_enforces_file_and_field_limits() {
-        let big = vec![b' '; PRESET_MAX_FILE_BYTES as usize + 1];
+        let big = vec![b' '; usize::try_from(PRESET_MAX_FILE_BYTES).unwrap() + 1];
         assert_eq!(parse_lrtemplate(&big), Err(PresetError::TooLarge));
     }
 

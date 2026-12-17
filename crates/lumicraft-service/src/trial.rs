@@ -4,6 +4,12 @@
 //! 开始／换项／取消／应用共用前端单调递增的意图号；服务先核对激活、上下位和意图水位，
 //! 再改候选。迟到命令只会撞上水位，无法复活已取消的试用或撤掉更新的候选。
 
+// 试套接纳边界要把七个契约令牌与四类选择分支一次性核对，函数天然较长。
+#![allow(
+    clippy::too_many_lines,
+    reason = "project 覆盖标量/LUT/胶片/光色四类选择；试套接纳在两临界区内核对全部令牌"
+)]
+
 use lumicraft_core::EditDocument;
 use std::sync::atomic::Ordering;
 
@@ -351,7 +357,7 @@ impl EditorService {
             }
         }
         if let Some(light) = &projected.light_color {
-            keys.extend(light.selected_keys().iter().map(|key| key.to_string()));
+            keys.extend(light.selected_keys().into_iter().map(str::to_string));
         }
         let effects = effects
             .iter()

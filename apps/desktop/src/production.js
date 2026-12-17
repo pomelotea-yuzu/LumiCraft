@@ -146,6 +146,7 @@ import {
 import { createExportController } from "./export_controller.js";
 import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
+import { createSharedIntent } from "./style_intent.js";
 import { createFilmController } from "./film_controller.js";
 import { createRawDevelopController } from "./raw_develop_controller.js";
 import { createLensController } from "./lens_controller.js";
@@ -1531,8 +1532,12 @@ const exportController = createExportController({
   },
 });
 
+// V3-09：预设与 LUT 两类试套共用单调意图序列，防止较新操作被旧回执覆盖。
+const styleSharedIntent = createSharedIntent();
+
 const styleController = createStyleController({
   document,
+  sharedIntent: styleSharedIntent,
   invoke,
   readContext: readEditorContext,
   openItemDialog: (options) => openItemDialog(options),
@@ -1739,6 +1744,7 @@ function renderLayers() {
 const lutPanel = createLutPanel({
   document,
   invoke,
+  sharedIntent: styleSharedIntent,
   readContext: readEditorContext,
   beforeTrial: () => filmController.discardDraft(),
   status: (text) => status(text),
@@ -5399,6 +5405,8 @@ async function adoptOpenInfo(info, path) {
     state.currentPhotoId = info.currentPhotoId || info.workspace?.currentPhotoId || "";
     state.sessionToken = String(info.activationId ?? 0);
     state.activationId = info.activationId ?? 0;
+    // V3-09：切图后刷新 LUT 失联恢复标注（画布明确提示未应用 LUT）。
+    void lutPanel.refreshRecovery();
     state.editContext = info.editContext ?? 0;
     state.sourceDir = info.sourceDir || null;
   state.variant = info.variant ?? null;

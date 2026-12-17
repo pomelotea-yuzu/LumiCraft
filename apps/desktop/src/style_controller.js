@@ -12,7 +12,7 @@ import {
   selectionForTrial,
   trialRequestOwned,
 } from "./style_browser.js";
-import { nextIntent } from "./c10_ui.js";
+import { ownsSharedTrial } from "./style_intent.js";
 
 export function createStyleController({
   document: doc,
@@ -29,6 +29,7 @@ export function createStyleController({
   refreshStatus,
   refreshPanel,
   onModeChange,
+  sharedIntent,
 }) {
   const el = {
     presetList: doc.getElementById("preset-list"),
@@ -48,6 +49,8 @@ export function createStyleController({
     styleCategories: doc.getElementById("style-categories"),
     styleGrid: doc.getElementById("style-grid"),
     panel: doc.getElementById("panel"),
+    importPreset: doc.getElementById("style-import-preset"),
+    importResult: doc.getElementById("style-import-result"),
   };
 
   let panelMode = "adjust";
@@ -88,10 +91,17 @@ export function createStyleController({
     isCurrent: (requestGeneration, currentGeneration) => requestGeneration === currentGeneration,
   });
 
+  // V3-09：与 LUT 面板共用意图序列；缺省时保留局部序列兼容旧装配。
+  const intentSeq = sharedIntent || {
+    next: () => (trialIntent += 1),
+    get current() { return trialIntent; },
+    isCurrent: (value) => value === trialIntent,
+  };
+
   function trialTicket() {
     const context = readContext();
     return {
-      intent: nextIntent(trialIntent),
+      intent: intentSeq.next(),
       requestId: ++trialReqId,
       activationId: context.activationId,
       editContext: context.editContext,
@@ -116,7 +126,12 @@ export function createStyleController({
       activationId: context.activationId,
       editContext: context.editContext,
       revision: context.revision,
-    }, ticket);
+    }, ticket) && ownsSharedTrial(intentSeq, {
+      intent: ticket.intent,
+      activation: ticket.activationId,
+      editContext: ticket.editContext,
+      baseRevision: ticket.baseRevision,
+    }, readContext);
   }
 
   function syncTrialControls() {
@@ -231,6 +246,8 @@ export function createStyleController({
           presetId,
           intent: ticket.intent,
           keys: selected,
+          // V3-09：显式区分「试全部」与「仅勾选」（审阅意见 1）。
+          all: mode === "all",
           activation: ticket.activationId,
           editContext: ticket.editContext,
           baseRevision: ticket.baseRevision,
@@ -382,6 +399,36 @@ export function createStyleController({
     for (const { card } of cards) styleObserver.observe(card);
   }
 
+  /** V3-09：导入显影预设（.lrtemplate/.xmp），逐文件摘要成功/重复/拒绝。 */
+  async function importPresetFiles() {
+    const paths = await invoke("plugin:dialog|open", {
+      options: {
+        multiple: true,
+        filters: [{ name: "显影预设", extensions: ["lrtemplate", "xmp"] }],
+      },
+    });
+    const list = Array.isArray(paths) ? paths : paths ? [paths] : [];
+    if (!list.length) return;
+    const rows = [];
+    for (const path of list) {
+      try {
+        const out = await invoke("prod_style_import_preset", { req: { path } });
+        if (out.status === "imported") {
+          rows.push(`已导入：${out.displayName}${out.usable ? "" : "（无可套用项，可查看诊断）"}`);
+        } else if (out.status === "duplicate") {
+          rows.push(`重复：${out.displayName}（定位到已有条目）`);
+        } else {
+          rows.push(`已拒绝：${out.reason || "无法识别"}`);
+        }
+      } catch (error) {
+        rows.push(`导入失败：${error?.message || String(error)}`);
+      }
+    }
+    el.importResult.hidden = false;
+    el.importResult.textContent = rows.join("；");
+    await refreshPresets();
+  }
+
   async function openStyleBrowser() {
     if (styleBrowse.open) return;
     if (!readContext().sourceId) {
@@ -461,6 +508,11 @@ export function createStyleController({
     el.styleBrowseBtn.addEventListener("click", () => {
       openStyleBrowser().catch((error) => fail(error?.message || String(error)));
     });
+    if (el.importPreset) {
+      el.importPreset.addEventListener("click", () => {
+        importPresetFiles().catch((error) => fail(error?.message || String(error)));
+      });
+    }
     doc.getElementById("style-back").addEventListener("click", () => {
       closeStyleBrowser().catch((error) => fail(error?.message || String(error)));
     });
@@ -501,6 +553,7 @@ export function createStyleController({
     setPanelMode,
     openStyleBrowser,
     closeStyleBrowser,
+    importPresetFiles,
     startTrial,
     notifyTrialInvalidated,
     clearTrialUi,

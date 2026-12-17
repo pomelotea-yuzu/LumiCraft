@@ -8,6 +8,15 @@
 //! 无或未知 `ProcessVersion` 时，只允许双边样本都核实过同量程同含义的 `Vibrance`、
 //! `Saturation`；其余项报"处理版本无法确认"。转换结果冻结在报告里，不随应用升级改写。
 
+// 显影字段转换是逐键规则表：量程归一化集中在一处，按项分支与数值换算天然较长。
+#![allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::map_unwrap_or,
+    reason = "逐字段兼容性规则表集中处理，f64→f32 写入核心规格前已做范围校验"
+)]
+
 use std::collections::BTreeMap;
 
 use lumicraft_core::ParamValue;
@@ -95,23 +104,23 @@ const APPROX: [(&str, &str); 10] = [
 const VERSION_FREE: [&str; 2] = ["Vibrance", "Saturation"];
 
 // 明确无法转换的源键类别 → 稳定原因。
-fn unsupported_reason(key: &str) -> Option<&'static str> {
+fn unsupported_reason(key: &str) -> &'static str {
     match key {
         "WhiteBalance" | "Temperature" | "Tint" | "Temperature2012" | "Tint2012" => {
-            Some("convert.absolute_white_balance")
+            "convert.absolute_white_balance"
         }
-        "CameraProfile" | "Look" | "Look2012" => Some("convert.camera_profile"),
+        "CameraProfile" | "Look" | "Look2012" => "convert.camera_profile",
         "ToneCurve" | "ToneCurvePV2012" | "ToneCurveRed" | "ToneCurveGreen" | "ToneCurveBlue" => {
-            Some("convert.curve")
+            "convert.curve"
         }
         "HueAdjustmentHue" | "HueAdjustmentSaturation" | "HueAdjustmentLuminance" => {
-            Some("convert.split_toning")
+            "convert.split_toning"
         }
         "LensManualDistortionAmount" | "VignetteAmount" | "Defringe" | "ChromaticAberrationR" => {
-            Some("convert.lens")
+            "convert.lens"
         }
-        "Mask" | "Clarity2012Mask" => Some("convert.mask"),
-        _ => Some("convert.unknown_field"),
+        "Mask" | "Clarity2012Mask" => "convert.mask",
+        _ => "convert.unknown_field",
     }
 }
 
@@ -153,8 +162,7 @@ pub fn convert(preset: &DevelopPreset) -> ConvertedPreset {
                 let target = APPROX
                     .iter()
                     .find(|(s, _)| *s == source)
-                    .map(|(_, t)| *t)
-                    .unwrap_or("");
+                    .map_or("", |(_, t)| *t);
                 let version_ok = has_version || VERSION_FREE.contains(&source);
                 if version_ok {
                     FieldReport {
@@ -176,10 +184,10 @@ pub fn convert(preset: &DevelopPreset) -> ConvertedPreset {
             }
             // ProcessVersion 自身是元信息，不作为调整项报告。
             "ProcessVersion" => continue,
-            source => unsupported(unsupported_reason(source).unwrap_or("convert.unknown_field")),
+            source => unsupported(unsupported_reason(source)),
         };
         if report.source_key.is_empty() {
-            report.source_key = key.clone();
+            report.source_key.clone_from(key);
         }
 
         // 数值转换：只有数值字面量可写补丁；文本字面量一律无法转换。
@@ -214,18 +222,19 @@ pub fn convert(preset: &DevelopPreset) -> ConvertedPreset {
                 spec.validate(&candidate, lumicraft_core::SourceKind::Ordinary)
                     .is_ok()
             });
-            if !valid {
-                report.compatibility = Compatibility::Unsupported;
-                report.target_key = None;
-                report.reason = Some("convert.target_out_of_range");
-                report.selected_by_default = false;
-            } else {
+            if valid {
                 let entry = PatchValue::Set(ParamValue::F32(converted as f32));
                 // full 含所有可用项；direct 只含直接兼容项（近似项默认不勾选）。
                 full_entries.insert(target.clone(), entry.clone());
                 if report.compatibility == Compatibility::Direct {
                     direct_entries.insert(target.clone(), entry);
                 }
+            } else {
+                // 越界：整项不写补丁，标原因，不夹值。
+                report.compatibility = Compatibility::Unsupported;
+                report.target_key = None;
+                report.reason = Some("convert.target_out_of_range");
+                report.selected_by_default = false;
             }
         }
         reports.push(report);

@@ -257,7 +257,7 @@ pub fn capture_light(
     confirmed: &EditDocument,
     keys: &[String],
 ) -> Result<Option<lumicraft_core::LightColorPatchParts>, PatchError> {
-    use lumicraft_core::light_color_keys as LCK;
+    use lumicraft_core::{LightColorGroupKind as G, light_color_keys as LCK};
     let mut selected = Vec::with_capacity(keys.len());
     for key in keys {
         if !LCK::ALL.contains(&key.as_str()) {
@@ -272,8 +272,7 @@ pub fn capture_light(
         return Ok(None);
     }
     let segment = confirmed.light_color.clone().unwrap_or_default();
-    let group_enabled = |g: lumicraft_core::LightColorGroupKind| segment.groups.enabled(g);
-    use lumicraft_core::LightColorGroupKind as G;
+    let group_enabled = |g: G| segment.groups.enabled(g);
     // 明确选中某组开关键时，组即使暂停也放行其保留值（design §3）。
     let group_switch_picked =
         |group: &str| selected.iter().any(|key| LCK::group_of(key) == Some(group));

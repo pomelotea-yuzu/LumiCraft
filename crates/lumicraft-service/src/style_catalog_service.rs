@@ -4,6 +4,13 @@
 //! 索引可见时条目已完整；判重返回已有条目，不产生半条记录。收藏/重命名只改元数据，
 //! 不进任何成像指纹，也不改照片修订。
 
+// 导入编排按"读入→转换→判重→入库→报告"顺序展开，单函数较长但每步都是一次决策。
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "导入流水线顺序展开；name/base_name/final_name 各表不同阶段"
+)]
+
 use std::path::Path;
 
 use lumicraft_io::develop_preset::parse_preset;
@@ -73,11 +80,8 @@ impl EditorService {
             .and_then(|n| n.to_str())
             .unwrap_or("preset")
             .to_string();
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(_) => {
-                return Ok(rejected(&name, "preset.unreadable", Vec::new(), false));
-            }
+        let Ok(bytes) = std::fs::read(path) else {
+            return Ok(rejected(&name, "preset.unreadable", Vec::new(), false));
         };
         let parsed = match parse_preset(&bytes, &name) {
             Ok(p) => p,

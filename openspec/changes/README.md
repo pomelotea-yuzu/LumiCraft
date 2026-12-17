@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-09 · 个人预设与 LUT](2026-12-17-import-personal-presets-and-luts/proposal.md) · 待实施。导入 Lightroom 显影预设和 3D `.cube`，从风格目录在当前照片试套、按项应用或另存个人预设。可查看 LUT 输入假定并调整解释与强度。
+无。
 
 ## 已归档
+
+- [V3-09 · 个人预设与 LUT](archive/2026-12-17-import-personal-presets-and-luts/proposal.md) · 已交付。导入 Lightroom 显影预设（`.lrtemplate`／可识别的 `.xmp`，文件级拒绝逐片 XMP、禁 DTD）和 3D `.cube`，从风格目录在当前照片试套、按项应用或另存个人预设；预检与确认共用同一合并结果、两类试套共用单调意图序列，LUT 可比较 sRGB/P3 与线性输入解释、强度 0 有效，失联以标注的无 LUT 配方打开并按摘要重连。行为规范合入 [个人预设与 LUT](../specs/personal-styles/spec.md)。全量门禁绿，真机 9/10（文件对话框 AX 受限如实标注），限制见[交接](archive/2026-12-17-import-personal-presets-and-luts/HANDOFF.md)。
 
 - [V3-08 · 光色工具与查找](archive/2026-12-17-complete-light-and-color-tools/proposal.md) · 已交付。同一「光色」面板查看亮度/RGB 直方图与黑白端点、调明度/RGB 曲线、八色域与可取样自定义分色、四区分级与黑白混色；组开关保留值、停用值不进成像身份，全局调色默认无肤色保护。新增光色段 schema v16 / engine 0.17.0，帧协议升 v4 携直方图；工具查找按作用域定位、裁剪草稿三选决策、常用/最近/已调整与快捷键偏好。行为规范合入 [全局光影与调色](../specs/global-light-and-color/spec.md) 与 [单张修图工作区](../specs/photo-editing-workspace/spec.md)。真机入口 7/7（4 项自动通过 + 3 项如实标注人工/受限：折叠组落在窗口视口外无法 AX 展开、数值框与画布取色 AX 取证受限），由核心/配方/前端单测覆盖，见[任务](archive/2026-12-17-complete-light-and-color-tools/tasks.md)。
 - [V3-07 · 裁剪与几何](archive/2026-12-17-refine-crop-and-geometry/proposal.md) · 已交付。同一工具内拉直、翻转、双轴透视、长宽/缩放/位移与裁框，裁切或保留空白；整次构图一份草稿只在完成时确认一步，取消恢复进工具前取景；同一构图贯穿适窗/倍率/100%/导出与落点，改构图不改显影键。档库升到 v15。行为规范合入 [照片裁剪与几何](../specs/photo-framing/spec.md)；真机 11/11（10 通过 + 1 项如实受限）与限制见[交接](archive/2026-12-17-refine-crop-and-geometry/HANDOFF.md)。

@@ -20,7 +20,7 @@ pub(crate) const STYLE_META_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS style
          PRIMARY KEY (kind, resource_id)
      );";
 
-/// 资源类别，与 preset 数字 id / LUT asset_id 字符串配对。
+/// 资源类别，与 `preset` 数字 id / LUT `asset_id` 字符串配对。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StyleKind {
     Preset,
@@ -199,7 +199,7 @@ fn validate_display_name(name: &str) -> Result<(), ArchiveError> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::manual_assert_eq)]
 
     use super::*;
 
@@ -239,7 +239,7 @@ mod tests {
         // 缺省行与写入行都可区分。
         let missing = archive.style_meta(StyleKind::Lut, "nope").unwrap();
         assert!(!missing.favorite);
-        assert!(missing.display_name.is_empty());
+        assert_eq!(missing.display_name, "");
         archive
             .set_style_favorite(StyleKind::Preset, "1", true)
             .unwrap();

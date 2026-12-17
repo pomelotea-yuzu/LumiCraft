@@ -69,6 +69,7 @@ pub use lut_index::{
 };
 
 mod style_catalog;
+pub(crate) use style_catalog::STYLE_META_SCHEMA_SQL;
 pub use style_catalog::{StyleKind, StyleMeta};
 
 mod person_mask;
@@ -1355,6 +1356,10 @@ impl Archive {
                                     .iter()
                                     .map(|key| (*key).to_string()),
                             );
+                        }
+                        // V3-09：光色按项键进目录表，仅含光色项的预设也能试全部／换项。
+                        if let Some(light) = patch.light_color.as_ref() {
+                            keys.extend(light.selected_keys().into_iter().map(str::to_string));
                         }
                         (
                             crate::preset::patch_fingerprint(&patch),

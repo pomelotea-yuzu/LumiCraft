@@ -102,6 +102,17 @@ pub fn patch_fingerprint(patch: &AdjustmentPatch) -> String {
             }
         }
     }
+    // V3-09：光色按项分支参与内容身份（选中子结构与值），不含显示名/收藏。
+    match &patch.light_color {
+        None => feed(b"light:none"),
+        Some(light) => {
+            feed(b"light:");
+            for part in light.canonical() {
+                feed(part.as_bytes());
+                feed(b";");
+            }
+        }
+    }
     for (key, value) in &patch.entries {
         feed(key.as_bytes());
         match value {

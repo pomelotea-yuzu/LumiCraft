@@ -53,7 +53,7 @@ pub fn interpretation_label(interpretation: &str) -> &'static str {
 /// sRGB 线性 ↔ Display P3 线性 的 3×3 适配矩阵（D65, Bradford）。
 /// 标准色度换算常量，工作像素经它往返到 P3 查表域；不是第三方实现。
 const SRGB_TO_P3: [[f32; 3]; 3] = [
-    [0.822_462_1, 0.177_538_0, 0.0],
+    [0.822_462_1, 0.177_538, 0.0],
     [0.033_194_2, 0.966_805_8, 0.0],
     [0.017_082_7, 0.072_397_4, 0.910_519_9],
 ];
@@ -428,7 +428,7 @@ impl LocalLutBinding {
     }
 }
 
-/// 默认 sRGB 解释的编码：逐分量 encode_pinned 后钳在 [0,1]。
+/// 默认 sRGB 解释的编码：逐分量 `encode_pinned` 后钳在 [0,1]。
 fn default_encode(rgb: &[f32; 3]) -> [f32; 3] {
     [
         encode_pinned(rgb[0]).clamp(0.0, 1.0),
@@ -437,7 +437,7 @@ fn default_encode(rgb: &[f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// 默认 sRGB 解释的解码：逐分量 decode_pinned。
+/// 默认 sRGB 解释的解码：逐分量 `decode_pinned`。
 fn default_decode(code: &[f32; 3]) -> [f32; 3] {
     [
         decode_pinned(code[0]),
@@ -693,7 +693,7 @@ mod tests {
     fn new_interpretations_are_accepted_and_labelled() {
         for interp in super::LUT_INTERPRETATIONS {
             assert!(super::is_supported_interpretation(interp));
-            assert!(!super::interpretation_label(interp).is_empty());
+            assert_ne!(super::interpretation_label(interp), "");
             assert!(LocalLutRef::new(digest(), interp, 50).is_ok());
         }
         assert!(!super::is_supported_interpretation("style.lut.log.v1"));
@@ -733,8 +733,10 @@ mod tests {
         let linear = apply_for(super::LUT_INTERPRETATION_SRGB_LINEAR);
         let p3 = apply_for(super::LUT_INTERPRETATION_P3_SRGB);
         // sRGB(0.5)≈0.214，线性 0.5，P3 适配后各异 → 三路采样点不同。
-        assert!(srgb != linear, "sRGB 与线性解释应产生不同效果");
-        assert!(p3 != linear, "P3 与线性解释应产生不同效果");
+        let differs =
+            |a: [f32; 3], b: [f32; 3]| a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 1e-3);
+        assert!(differs(srgb, linear), "sRGB 与线性解释应产生不同效果");
+        assert!(differs(p3, linear), "P3 与线性解释应产生不同效果");
     }
 
     #[test]
