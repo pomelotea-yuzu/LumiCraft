@@ -7,7 +7,8 @@ use super::{
     new_id, params,
 };
 use crate::archive::{
-    AUTO_SCHEMA_SQL, DEPTH_SCHEMA_SQL, HISTORY_SCHEMA_SQL, PAIRING_SCHEMA_SQL, PROJECT_SCHEMA_SQL,
+    AUTO_SCHEMA_SQL, CURATION_SCHEMA_SQL, DEPTH_SCHEMA_SQL, HISTORY_SCHEMA_SQL, PAIRING_SCHEMA_SQL,
+    PROJECT_SCHEMA_SQL,
 };
 use lumicraft_core::DOCUMENT_SCHEMA_VERSION;
 
@@ -81,6 +82,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_history"))?;
     conn.execute_batch(PAIRING_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_pairing"))?;
+    conn.execute_batch(CURATION_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_curation"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -116,10 +119,35 @@ pub(crate) fn migrate_to_current(
     if version < 12 {
         migrate_v11(conn, data_dir, version)?;
     }
-    if version < ARCHIVE_USER_VERSION {
+    if version < 12 {
         migrate_v12(conn, data_dir, version)?;
     }
+    if version < 13 {
+        migrate_v12_to_v13(conn, data_dir, version)?;
+    }
     Ok(())
+}
+
+/// v12 → v13：加普通文件标记／撤回与命名组图表，幂等不改写任何既有对象。
+/// 原库本身是 v12 时持锁先做一致备份并读回校验；更早库已由前序链备份。
+fn migrate_v12_to_v13(
+    conn: &mut Connection,
+    data_dir: &Path,
+    version: i32,
+) -> Result<(), ArchiveError> {
+    if version >= 12 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("curation_migrate_begin"))?;
+    tx.execute_batch(CURATION_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("curation_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+        .map_err(|_| ArchiveError::Init("curation_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("curation_migrate_commit"))
 }
 
 /// v8／v9 → v10：主体／天空表、深度表与项目表／索引**在同一事务**补齐后写终版号。
@@ -250,7 +278,7 @@ fn migrate_v12(conn: &mut Connection, data_dir: &Path, version: i32) -> Result<(
         .map_err(|_| ArchiveError::Init("pairing_migrate_begin"))?;
     tx.execute_batch(PAIRING_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("pairing_migrate_schema"))?;
-    tx.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
+    tx.pragma_update(None, "user_version", 12)
         .map_err(|_| ArchiveError::Init("pairing_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("pairing_migrate_commit"))

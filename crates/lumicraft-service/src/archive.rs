@@ -43,9 +43,10 @@ pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// → C15 加确认皮肤覆盖对象升到 6 → C16 加确认形变对象升到 7
 /// → C17 加美妆覆盖表升到 8 → C18 加确认主体／天空表升到 9
 /// → C27 加项目与成员表升到 10 → V3-02 加历史步骤／位置／保存点表升到 11
-/// → V3-05 加配对关系／共享标记／解除记录表升到 12。
+/// → V3-05 加配对关系／共享标记／解除记录表升到 12
+/// → V3-06 加普通文件标记／撤回与命名组图表升到 13。
 /// 档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 12;
+pub const ARCHIVE_USER_VERSION: i32 = 13;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
@@ -92,6 +93,13 @@ pub use history::{HistoryPosition, HistorySnapshot, HistoryStepRecord, SavePoint
 mod pairing;
 pub(crate) use pairing::PAIRING_SCHEMA_SQL;
 pub use pairing::{NewPairGroup, PairGroupRecord, PairWrite, SharedFlag};
+
+mod curation;
+pub(crate) use curation::CURATION_SCHEMA_SQL;
+pub use curation::{
+    MarkEntity, MarkItem, NewPhotoSetMember, PhotoMarkRecord, PhotoSetLayout, PhotoSetListEntry,
+    PhotoSetMemberRecord, PhotoSetRecord,
+};
 
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///

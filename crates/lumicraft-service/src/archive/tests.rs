@@ -1035,8 +1035,15 @@ fn v305_v11_to_v12_migration_creates_pair_tables_and_keeps_records() {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12, "旧档应迁移到当前版本");
-        for table in ["pair_group", "pair_exclusion"] {
+        assert_eq!(version, ARCHIVE_USER_VERSION, "旧档应迁移到当前版本");
+        for table in [
+            "pair_group",
+            "pair_exclusion",
+            "photo_mark",
+            "mark_undo",
+            "photo_set",
+            "photo_set_member",
+        ] {
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
