@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（无。下一 Change 待讨论后编写提案。）
+- [V3-09 · 个人预设与 LUT](2026-12-17-import-personal-presets-and-luts/proposal.md) · 待实施。导入 Lightroom 显影预设和 3D `.cube`，从风格目录在当前照片试套、按项应用或另存个人预设。可查看 LUT 输入假定并调整解释与强度。
 
 ## 已归档
 
