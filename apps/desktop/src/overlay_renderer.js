@@ -30,6 +30,20 @@ function drawOverlay() {
   }
   if (!view.mapping || view.compare) return;
   const m = view.mapping;
+  // V3-08：取样位置十字标记（查看状态，跟随成片映射、不写历史）。
+  if (view.sampleMark) {
+    const d = composedToDevice(m, overlayPoint(view.sampleMark.source));
+    ctx.strokeStyle = view.sampleMark.kind === "split" ? "#f2c14e" : "#4ea8f2";
+    ctx.lineWidth = 1.5;
+    const r = 9;
+    ctx.beginPath();
+    ctx.moveTo(d.x - r, d.y); ctx.lineTo(d.x + r, d.y);
+    ctx.moveTo(d.x, d.y - r); ctx.lineTo(d.x, d.y + r);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, 4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
   const inCropView = view.tool === "crop";
   const doc = view.doc;
   if (view.tool === "gradient" && view.localTool === "liquify") {

@@ -12,6 +12,8 @@
 
 2026-12-17 · [V3-07 · 裁剪与几何](../../openspec/changes/archive/2026-12-17-refine-crop-and-geometry/proposal.md)已交付并归档：同一工具内拉直、翻转、双轴透视、长宽/缩放/位移与裁框，裁切或保留空白，整次构图一份草稿只在完成时确认一步；新构图段贯通取景/落点/成片且不改显影键，档库升到 v15。修掉扩展段落 1:1 取样快路导致变换丢失的实缺陷；透视足迹先与有效四边形求交再反投。全量 check.sh 绿，真机入口 11/11（10 通过 + 1 项如实受限）。透视数值框 AX 取证与真 RAW 逐格实时拖动未覆盖，按 design 如实标注，见[交接](../../openspec/changes/archive/2026-12-17-refine-crop-and-geometry/HANDOFF.md)。
 
+2026-12-17 · [V3-08 · 光色工具与查找](../../openspec/changes/archive/2026-12-17-complete-light-and-color-tools/proposal.md)已交付并归档：同一「光色」面板查看亮度/RGB 直方图与黑白端点、调明度/RGB 曲线、八色域与可取样自定义分色、四区分级与黑白混色；组开关保留值且停用值不进成像身份，全局调色默认无肤色保护。新增光色段 schema v16 / engine 0.17.0，帧协议升 v4 携带直方图；工具查找按作用域定位、裁剪草稿三选决策、常用/最近/已调整与快捷键偏好。全量 check.sh 绿（Rust workspace + clippy + fmt + 351 node）。真机入口 7/7（4 项自动通过 + 3 项如实标注人工/受限：折叠组落在窗口视口外无法 AX 展开、数值框与画布取色 AX 取证受限），由核心/配方/前端单测覆盖，见[任务](../../openspec/changes/archive/2026-12-17-complete-light-and-color-tools/tasks.md)。
+
 [V3-01 复盘](#61-先解决修图卡顿) · [后续候选](#62-后续候选) · [依赖与调整](#63-依赖与调整) · [20 个模块对照](#64-功能覆盖) · [返回前五块](../product/v3-positioning.md#规划进度)
 
 ## 6.1 先解决修图卡顿

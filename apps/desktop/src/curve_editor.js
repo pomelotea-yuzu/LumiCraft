@@ -176,6 +176,9 @@ export function createCurveEditor(doc, handlers = {}) {
     svg.appendChild(el(doc, "line", { x1: 0, y1: tick, x2: TICKS, y2: tick, class: "curve-grid" }));
   }
   svg.appendChild(el(doc, "line", { x1: 0, y1: TICKS, x2: TICKS, y2: 0, class: "curve-diagonal" }));
+  // V3-08：取样定位竖线，只标输入编码值，不参与曲线点、不写历史。
+  const sampleLine = el(doc, "line", { class: "curve-sample-line", x1: 0, y1: 0, x2: 0, y2: TICKS, hidden: "hidden" });
+  svg.appendChild(sampleLine);
   const polyline = el(doc, "polyline", { class: "curve-line", fill: "none" });
   svg.appendChild(polyline);
   const dots = el(doc, "g", { class: "curve-points" });
@@ -224,6 +227,7 @@ export function createCurveEditor(doc, handlers = {}) {
   let selected = 0;
   let dragging = false;
   let disabled = false;
+  let sampleTick = null; // V3-08：画面取样在横轴的标记刻度，null 表示无标记
   // 唯一事实来源：候选文档。切换通道必须**从同一份文档重新取**，不能沿用上一个通道的点。
   let document_ = {};
   let points = identityCurve();
@@ -246,6 +250,14 @@ export function createCurveEditor(doc, handlers = {}) {
     for (const [id, button] of tabButtons) {
       button.dataset.active = id === channel ? "1" : "0";
       button.disabled = disabled;
+    }
+    // V3-08：取样竖线只标输入编码值，不与曲线点混在一起、不写历史。
+    if (sampleTick === null) {
+      sampleLine.setAttribute("visibility", "hidden");
+    } else {
+      sampleLine.setAttribute("visibility", "visible");
+      sampleLine.setAttribute("x1", String(sampleTick));
+      sampleLine.setAttribute("x2", String(sampleTick));
     }
     const svgPoints = points.map((point) => `${point.x},${TICKS - point.y}`).join(" ");
     polyline.setAttribute("points", svgPoints);
@@ -380,6 +392,12 @@ export function createCurveEditor(doc, handlers = {}) {
     render();
   }
 
+  /** V3-08：设置/清除画面取样标记（仅查看状态）。 */
+  function setSampleTick(tick) {
+    sampleTick = Number.isFinite(tick) ? Math.max(0, Math.min(TICKS, Math.round(tick))) : null;
+    render();
+  }
+
   render();
-  return { root, setDocument, setDisabled, channel: () => channel };
+  return { root, setDocument, setDisabled, setSampleTick, channel: () => channel };
 }

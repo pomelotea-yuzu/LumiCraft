@@ -136,6 +136,13 @@ export function withSplitField(document, field, value) {
   return normalizeSegment(seg);
 }
 
+/** 一次写入整个分色候选（中心/宽度/过渡 + 当前三轴），采用时一步确认。 */
+export function withSplitFields(document, fields) {
+  const seg = { ...(document?.light_color ?? {}) };
+  seg.split = { ...splitParams(document), ...fields };
+  return normalizeSegment(seg);
+}
+
 /** 生成"设置明度曲线"的段补丁。points 为 null 表示移除曲线。 */
 export function withLumaCurve(document, points) {
   const seg = { ...(document?.light_color ?? {}) };
@@ -162,5 +169,17 @@ export function withMonoWeight(document, index, value) {
   mono.weights = monoWeights(document);
   mono.weights[index] = value;
   seg.monochrome = mono;
+  return normalizeSegment(seg);
+}
+
+/** 整组重置：只清目标子段到默认，其余组与开关保留（审阅 §1 组内重置）。 */
+export function resetGroup(document, group) {
+  const seg = { ...(document?.light_color ?? {}) };
+  if (group === "grading") delete seg.grading;
+  else if (group === "split") delete seg.split;
+  else if (group === "mono") {
+    // 黑白重置只清灰度权重，保留开关（开关另有独立控件）。
+    seg.monochrome = { ...(seg.monochrome ?? {}), weights: Array(8).fill(0) };
+  }
   return normalizeSegment(seg);
 }

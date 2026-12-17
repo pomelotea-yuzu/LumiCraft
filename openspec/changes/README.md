@@ -4,10 +4,11 @@
 
 ## 活动提案
 
-- [V3-08 · 光色工具与查找](2026-12-17-complete-light-and-color-tools/proposal.md) · 待实施。补齐直方图、全局光色工具和统一工具定位。
+（无。下一 Change 待讨论后编写提案。）
 
 ## 已归档
 
+- [V3-08 · 光色工具与查找](archive/2026-12-17-complete-light-and-color-tools/proposal.md) · 已交付。同一「光色」面板查看亮度/RGB 直方图与黑白端点、调明度/RGB 曲线、八色域与可取样自定义分色、四区分级与黑白混色；组开关保留值、停用值不进成像身份，全局调色默认无肤色保护。新增光色段 schema v16 / engine 0.17.0，帧协议升 v4 携直方图；工具查找按作用域定位、裁剪草稿三选决策、常用/最近/已调整与快捷键偏好。行为规范合入 [全局光影与调色](../specs/global-light-and-color/spec.md) 与 [单张修图工作区](../specs/photo-editing-workspace/spec.md)。真机入口 7/7（4 项自动通过 + 3 项如实标注人工/受限：折叠组落在窗口视口外无法 AX 展开、数值框与画布取色 AX 取证受限），由核心/配方/前端单测覆盖，见[任务](archive/2026-12-17-complete-light-and-color-tools/tasks.md)。
 - [V3-07 · 裁剪与几何](archive/2026-12-17-refine-crop-and-geometry/proposal.md) · 已交付。同一工具内拉直、翻转、双轴透视、长宽/缩放/位移与裁框，裁切或保留空白；整次构图一份草稿只在完成时确认一步，取消恢复进工具前取景；同一构图贯穿适窗/倍率/100%/导出与落点，改构图不改显影键。档库升到 v15。行为规范合入 [照片裁剪与几何](../specs/photo-framing/spec.md)；真机 11/11（10 通过 + 1 项如实受限）与限制见[交接](archive/2026-12-17-refine-crop-and-geometry/HANDOFF.md)。
 
 - [V3-06 · 筛选、比较与组图](archive/2026-12-17-filter-compare-and-curate-photo-sets/proposal.md) · 已交付。当前来源内查找/组合筛选/排序与网格大图、四态持久标记与整批撤回、纯浏览固定参考多图比较与独立/联动取景、命名组图跨来源编排与版本引用、从成员精修返回与原片重连。档库升到 v13。行为规范合入 [文件夹选片与双格式照片](../specs/folder-photo-workspace/spec.md) 与 [命名组图](../specs/photo-set-curation/spec.md)；真机 14/14 与限制见[任务](archive/2026-12-17-filter-compare-and-curate-photo-sets/tasks.md)。

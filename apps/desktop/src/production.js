@@ -18,6 +18,7 @@ import {
   clampRegion,
   compareTarget,
   composedSize,
+  composedToSource,
   frameMapping,
   gradientUsable,
   gradientWeight,
@@ -31,11 +32,31 @@ import { CHANNELS, createCurveEditor, isIdentity } from "./curve_editor.js";
 import { createLightColorControls } from "./light_color_controls.js";
 import { drawHistogram as drawHistogramView, endpointText } from "./histogram_view.js";
 import {
+  curveTick,
+  hueOf,
+  isSampleable,
+  createSampleGuard,
+  splitCandidate,
+} from "./sampling.js";
+import {
+  emptyPrefs,
+  loadPrefs,
+  toggleFavorite,
+  pushRecent,
+  adjustedKeys,
+  bindShortcut,
+  clearShortcut,
+  toolForShortcut,
+} from "./tool_prefs.js";
+import {
   withGradingAxis,
   withGradingField,
   withSplitField,
+  withSplitFields,
+  splitParams,
   withMonoEnabled,
   withMonoWeight,
+  resetGroup,
 } from "./light_color_panel.js";
 import {
   BANDS,
@@ -1168,6 +1189,18 @@ function showFileName(path) {
   document.title = `${name} – LumiCraft`;
 }
 
+// V3-08：工具偏好的本机持久化（失败时退回内存状态，不影响编辑）。
+const TOOL_PREFS_KEY = "lumicraft.toolPrefs.v1";
+function safeReadPrefs() {
+  try {
+    const text = localStorage.getItem(TOOL_PREFS_KEY);
+    return text ? JSON.parse(text) : null;
+  } catch { return null; }
+}
+function saveToolPrefs() {
+  try { localStorage.setItem(TOOL_PREFS_KEY, JSON.stringify(state.toolPrefs)); } catch { /* 存储不可用时仅保留内存态 */ }
+}
+
 const state = {
   sourceId: null,
   sourceSha256: null,
@@ -1221,6 +1254,15 @@ const state = {
   curveEditor: null,
   colorMixPanel: null,
   lightColorControls: null,
+  // V3-08：工具偏好（本机 localStorage），不进照片历史。
+  toolPrefs: loadPrefs(safeReadPrefs()),
+  // V3-08：取样模式与防乱序守卫。sampleMode ∈ {null, "curve", "split"}；
+  // 取样只写查看状态（标记/候选），不进历史。
+  sampleMode: null,
+  sampleChannel: "luma",
+  sampleGuard: createSampleGuard(),
+  curveSampleTick: null,
+  splitDraft: null,
   revision: 0,
   imagingId: null,
   viewGeneration: 0,
@@ -2079,12 +2121,50 @@ function closeFind() {
   document.getElementById("find-input")?.blur();
 }
 
+/** V3-08：配置工具定位快捷键。系统保留键与已占用组合拒绝，保留既有命令。 */
+function configureToolShortcut(toolId) {
+  const reserved = ["⌘K", "⌘Z", "⌘⇧Z", "⌘Y", "⌘S", "⌘O", "⌘P", "⌘0", "⌘1", "⌘2"];
+  const currentCombo = state.toolPrefs.shortcuts[toolId];
+  const occupied = Object.entries(state.toolPrefs.shortcuts)
+    .filter(([id]) => id !== toolId)
+    .map(([, combo]) => combo);
+  const hint = currentCombo
+    ? `当前：${currentCombo}。输入新组合，或输入「清除」解除绑定。`
+    : "输入快捷键组合（如 ⌥1）。保留 ⌘K / 撤销等系统命令。";
+  const answer = window.prompt?.(`${toolId} 定位快捷键\n${hint}`, currentCombo ?? "");
+  if (answer === null) return;
+  const text = String(answer).trim();
+  if (text === "清除" || text === "") {
+    state.toolPrefs = clearShortcut(state.toolPrefs, toolId);
+    saveToolPrefs();
+    status("已清除该工具快捷键");
+    renderFindResults(document.getElementById("find-input")?.value ?? "");
+    return;
+  }
+  const result = bindShortcut(state.toolPrefs, toolId, text, [...reserved, ...occupied]);
+  if (!result.ok) {
+    status(result.reason === "conflict" ? "组合已被占用或属系统命令，请先解除" : "快捷键无效");
+    return;
+  }
+  state.toolPrefs = result.prefs;
+  saveToolPrefs();
+  status(`已绑定 ${text}`);
+  renderFindResults(document.getElementById("find-input")?.value ?? "");
+}
+
 function renderFindResults(query) {
   const list = document.getElementById("find-results");
   if (!list) return;
   findResults = searchCatalog(ensureFindCatalog(), query);
   findIndex = 0;
   list.replaceChildren();
+  // V3-08：已调整从当前确认文档推导（只展示，不改文档）。默认值取面板规格。
+  const specDefaults = new Map(
+    (state.panelModel?.groups ?? []).flatMap((g) => g.items).map((it) => [it.key, it.default ?? 0]),
+  );
+  const adjusted = new Set(adjustedKeys(current(), (key, value) =>
+    Number(value) === Number(specDefaults.get(key) ?? 0),
+  ).map((e) => e.key));
   for (let i = 0; i < findResults.length; i += 1) {
     const entry = findResults[i];
     const row = document.createElement("button");
@@ -2095,8 +2175,42 @@ function renderFindResults(query) {
     row.dataset.findIndex = String(i);
     row.dataset.active = i === 0 ? "1" : "0";
     const scope = entry.scope === "local" ? "局部" : "全局";
-    row.textContent = `${entry.label} · ${scope}${entry.groupTitle ? ` · ${entry.groupTitle}` : ""}`;
-    row.addEventListener("click", () => selectFindResult(i));
+    const toolId = entry.key;
+    const isFav = state.toolPrefs.favorites.includes(toolId);
+    const shortcut = state.toolPrefs.shortcuts[toolId] ? ` [${state.toolPrefs.shortcuts[toolId]}]` : "";
+    const adjustedMark = adjusted.has(entry.key) ? " · 已调整" : "";
+    row.textContent = `${isFav ? "★ " : ""}${entry.label} · ${scope}${entry.groupTitle ? ` · ${entry.groupTitle}` : ""}${adjustedMark}${shortcut}`;
+    row.addEventListener("click", () => {
+      // 真实操作才推进最近；查询/悬停不写入。
+      state.toolPrefs = pushRecent(state.toolPrefs, toolId);
+      saveToolPrefs();
+      selectFindResult(i);
+    });
+    // 常用固定按钮（独立小按钮，冒泡阻止，不触发定位）。
+    const star = document.createElement("span");
+    star.className = "find-fav";
+    star.textContent = isFav ? "★" : "☆";
+    star.setAttribute("role", "button");
+    star.setAttribute("aria-label", isFav ? "取消常用" : "固定为常用");
+    star.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.toolPrefs = toggleFavorite(state.toolPrefs, toolId);
+      saveToolPrefs();
+      renderFindResults(query);
+    });
+    // 快捷键配置：只给光色类工具开放，冲突请用户先解除已有绑定。
+    if (toolId.startsWith("light.") || entry.group === "light") {
+      const keyBtn = document.createElement("span");
+      keyBtn.className = "find-key";
+      keyBtn.textContent = "⌨";
+      keyBtn.setAttribute("role", "button");
+      keyBtn.setAttribute("aria-label", state.toolPrefs.shortcuts[toolId] ? "修改快捷键" : "设置快捷键");
+      keyBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        configureToolShortcut(toolId);
+      });
+      row.appendChild(keyBtn);
+    }
     list.appendChild(row);
   }
   if (!findResults.length) {
@@ -2447,6 +2561,15 @@ async function invalidateContext() {
   state.paintedEdit = null;
   state.warpStroke = null;
   state.liquifyHover = null;
+  // V3-08/R2：编辑/视图/对照身份变化，作废在途取样请求与未采用的候选。
+  state.sampleGuard.reset();
+  state.splitDraft = null;
+  state.curveSampleTick = null;
+  state.curveEditor?.setSampleTick(null);
+  state.splitOverlay = null;
+  state.sampleMark = null;
+  state.sampleMode = null;
+  state.lightColorControls?.setSampleCandidate(null, false);
   // UI02：上下文推进前先按原身份取消试用；无 token 也发更高意图的取消。
   await styleController.notifyTrialInvalidated();
   lutPanel.resetTrial();
@@ -3553,6 +3676,7 @@ function drawOverlay() {
     fix02Pending: fix02OverlayPending,
     fix02LastInputT,
     doc: current(),
+    sampleMark: state.sampleMark,
     makeupOverlay: makeupController.overlay(),
     skinSpots: skinController.spots(),
     skinActive: skinController.activeSpot(),
@@ -3947,8 +4071,151 @@ async function abortLiquify(error) {
   if (error) fail(error?.message || String(error));
 }
 
+/**
+ * V3-08：画布取样。读当前帧在点击处的显示像素，反投到源网格，生成曲线标记或分色候选。
+ * 取样是查看状态、不写历史；请求序号守卫让同帧乱序回包只有最新一份生效。
+ */
+async function handleCanvasSample(event) {
+  const mode = state.sampleMode;
+  const seq = state.sampleGuard.request();
+  const gen = state.sampleGuard.generation();
+  try {
+    const rect = canvas.getBoundingClientRect();
+    const px = Math.round((event.clientX - rect.left) * (canvas.width / rect.width));
+    const py = Math.round((event.clientY - rect.top) * (canvas.height / rect.height));
+    if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height) return;
+    const ctx = canvas.getContext("2d");
+    // 可能有独立 display-p3 上下文，getImageData 返回的是解码后的 RGB（0..255）。
+    const data = ctx.getImageData(px, py, 1, 1).data;
+    const alpha = data[3] / 255;
+    // 异步边界后校验：切图/切版本/切对照会 reset 守卫，作废旧回包。
+    await Promise.resolve();
+    if (!state.sampleGuard.isCurrent(seq, gen)) return;
+    if (!isSampleable(alpha)) {
+      status("该处透明或构图空白，无法取样；请用手动输入");
+      return;
+    }
+    const rgb = [data[0] / 255, data[1] / 255, data[2] / 255];
+    const composed = pointerPoint(event);
+    const src = composedToSource(composed, current()?.crop);
+    state.sampleMark = { source: src, kind: mode };
+    if (mode === "curve") {
+      state.curveSampleTick = curveTick(rgb, state.sampleChannel);
+      // 标记画在曲线编辑器的输入轴上；取样通道需与当前显示的通道一致才可见。
+      if (state.sampleChannel === state.curveEditor?.channel()) {
+        state.curveEditor?.setSampleTick(state.curveSampleTick);
+      }
+      showSampleMark(`取样 ${state.sampleChannel}：${state.curveSampleTick}/4096 · 源(${Math.round(src.x)},${Math.round(src.y)})`);
+    } else if (mode === "split") {
+      const hue = hueOf(rgb);
+      if (hue === null) {
+        status("该处色度不足（灰），分色范围保持原值；请用手动输入色相");
+        return;
+      }
+      state.splitDraft = splitCandidate(hue);
+      // 候选宽度/过渡沿用当前文档值，只更新中心色相。
+      const currentSplit = splitParams(current());
+      state.splitDraft.width_deg = currentSplit.width_deg || state.splitDraft.width_deg;
+      state.splitDraft.softness_deg = currentSplit.softness_deg || state.splitDraft.softness_deg;
+      state.lightColorControls?.setSampleCandidate(state.splitDraft, true);
+      showSampleMark(`取样色相 ${Math.round(hue)}° · 源(${Math.round(src.x)},${Math.round(src.y)})`);
+      showSplitOverlay(state.splitDraft);
+    }
+    drawOverlay();
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+/** 进入/退出取样模式：只改查看状态，取消当前候选与标记。 */
+function toggleSampleMode(mode, button) {
+  const picking = state.sampleMode !== mode;
+  state.sampleMode = picking ? mode : null;
+  if (mode === "curve") state.sampleChannel = document.getElementById("sample-channel")?.value ?? "luma";
+  if (!picking) {
+    state.curveSampleTick = null;
+    state.curveEditor?.setSampleTick(null);
+    state.splitDraft = null;
+    state.splitOverlay = null;
+    state.sampleMark = null;
+  }
+  // 同步两个入口的按钮 pressed 态。
+  const curveBtn = document.getElementById("curve-sample-pick");
+  if (curveBtn) {
+    const on = state.sampleMode === "curve";
+    curveBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    curveBtn.textContent = on ? "取色中…点画面" : "点画面取样";
+  }
+  state.lightColorControls?.setSampleCandidate(state.splitDraft, state.sampleMode === "split");
+  drawOverlay();
+  status(picking ? "取样模式：点击画面取色；再次点按钮退出" : "已退出取样模式");
+}
+
+/** 采用分色候选：中心/宽度/过渡一次写入，只确认一步（审阅 R2）。 */
+async function adoptSplitDraft() {
+  const candidate = state.splitDraft;
+  if (!candidate) return;
+  try {
+    await patchLightColor((doc) => withSplitFields(doc, candidate), { commit: true });
+    state.splitDraft = null;
+    state.sampleMode = null;
+    state.splitOverlay = null;
+    state.sampleMark = null;
+    state.lightColorControls?.setSampleCandidate(null, false);
+    drawOverlay();
+    status(`已采用分色范围：中心 ${candidate.center_hue_deg}°`);
+  } catch (error) {
+    fail(error?.message || String(error));
+  }
+}
+
+/** 取消取样：丢弃候选与标记，可重新取样。 */
+function cancelSample() {
+  state.splitDraft = null;
+  state.curveSampleTick = null;
+  state.curveEditor?.setSampleTick(null);
+  state.splitOverlay = null;
+  state.sampleMark = null;
+  state.sampleMode = null;
+  state.lightColorControls?.setSampleCandidate(null, false);
+  const curveBtn = document.getElementById("curve-sample-pick");
+  if (curveBtn) {
+    curveBtn.setAttribute("aria-pressed", "false");
+    curveBtn.textContent = "点画面取样";
+  }
+  drawOverlay();
+  status("已取消取样，可重新取色");
+}
+
+// V3-08：曲线取样按钮与通道选择。取样模式互斥，进入一个会退出另一个。
+document.getElementById("curve-sample-pick")?.addEventListener("click", (event) =>
+  toggleSampleMode("curve", event.currentTarget),
+);
+document.getElementById("sample-channel")?.addEventListener("change", (event) => {
+  state.sampleChannel = event.target.value;
+});
+
+/** 取样结果提示（查看状态，不写历史）。 */
+function showSampleMark(text) {
+  if (histogramNote) histogramNote.dataset.sample = text;
+  status(text);
+}
+
+/** 分色影响范围浮层：在画面上叠加一个只读标记，采用/取消时清除。 */
+function showSplitOverlay(candidate) {
+  // 覆盖层由 overlayRenderer 统一绘制；这里只保存候选，采用/取消清空。
+  state.splitOverlay = candidate;
+  drawOverlay();
+}
+
 canvas.addEventListener("pointerdown", async (event) => {
   if (!state.sourceId || state.compare) return;
+  // V3-08：取样模式优先——点击画面取色，反投源坐标，生成曲线标记/分色候选（不写历史）。
+  if (state.sampleMode) {
+    event.preventDefault();
+    handleCanvasSample(event);
+    return;
+  }
   const doc = current();
   // C21：候选点焦态下，画布点击是选焦点（首版 O→深度栅格等比映射），不触发其他工具；
   // 同候选内可反复改点，应用前允许逐点检查。
@@ -4562,6 +4829,13 @@ async function refreshPanel() {
       onMono: (enabled) => patchLightColor((doc) => withMonoEnabled(doc, enabled)),
       onMonoWeight: (index, value) =>
         patchLightColor((doc) => withMonoWeight(doc, index, value)),
+      // V3-08：整组重置（一次确认）；单项复位由各滑杆 ↺ 按钮发纯值补丁。
+      onResetGroup: (group) =>
+        patchLightColor((doc) => resetGroup(doc, group), { commit: true }),
+      // V3-08/R2：分色取色——进入取样模式只改查看状态，采用整组一次确认。
+      onSamplePick: (button) => toggleSampleMode("split", button),
+      onSampleAdopt: () => adoptSplitDraft(),
+      onSampleCancel: () => cancelSample(),
       // 手势由 sendBatch → ensureGesture 在首笔补丁时自动开始，这里只做松手确认。
       onGestureEnd: () => finishGesture().catch((error) => fail(error?.message || String(error))),
     });
@@ -6983,6 +7257,25 @@ function splitTemp(on) {
 window.addEventListener("keydown", (e) => {
   if (state.split.active && (e.key === "\\" || e.code === "Backslash") && !e.repeat) {
     e.preventDefault(); splitTemp(true);
+  }
+  // V3-08：工具定位快捷键。输入框/输入法/模态/画布手势优先，不抢占。
+  if (e.isComposing || e.keyCode === 229 || e.repeat || state.gesture) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if (document.getElementById("find-dialog")?.hidden === false) return;
+  if (!e.metaKey && !e.altKey) return;
+  const combo = `${e.metaKey ? "⌘" : ""}${e.altKey ? "⌥" : ""}${e.shiftKey ? "⇧" : ""}${e.key.toUpperCase()}`;
+  const toolId = toolForShortcut(state.toolPrefs, combo);
+  if (!toolId) return;
+  e.preventDefault();
+  // 定位到该工具：复用查找结果定位（按 key 找到目录项）。
+  const catalog = ensureFindCatalog();
+  const index = catalog.findIndex((entry) => entry.key === toolId);
+  if (index >= 0) {
+    findResults = [catalog[index]];
+    selectFindResult(0);
+    state.toolPrefs = pushRecent(state.toolPrefs, toolId);
+    saveToolPrefs();
   }
 });
 window.addEventListener("keyup", (e) => {

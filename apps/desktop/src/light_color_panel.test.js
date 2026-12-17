@@ -17,6 +17,7 @@ import {
   withLumaCurve,
   withMonoEnabled,
   withMonoWeight,
+  resetGroup,
 } from "./light_color_panel.js";
 
 test("空文档全部组启用、值为默认", () => {
@@ -87,4 +88,21 @@ test("分色字段补丁与读取", () => {
   doc = { light_color: withSplitField(doc, "center_hue_deg", 240) };
   assert.equal(splitParams(doc).center_hue_deg, 240);
   assert.equal(splitParams(doc).saturation, 30);
+});
+
+test("整组重置只清目标子段，保留其它组", () => {
+  const withAll = {
+    light_color: {
+      grading: { shadows: { saturation: 30 }, mix_milli: 700 },
+      split: { saturation: 40 },
+      monochrome: { enabled: true, weights: [20, 0, 0, 0, 0, 0, 0, 0] },
+    },
+  };
+  const afterGrade = { light_color: resetGroup(withAll, "grading") };
+  assert.equal(gradingZone(afterGrade, "shadows").saturation, 0);
+  assert.equal(splitParams(afterGrade).saturation, 40, "分色保留");
+  assert.equal(monoEnabled(afterGrade), true, "黑白开关保留");
+  const afterMono = { light_color: resetGroup(withAll, "mono") };
+  assert.equal(monoEnabled(afterMono), true, "黑白重置只清权重、保留开关");
+  assert.deepEqual(monoWeights(afterMono), Array(8).fill(0));
 });

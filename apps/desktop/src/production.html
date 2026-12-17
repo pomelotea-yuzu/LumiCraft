@@ -279,6 +279,18 @@
           <div id="adjust-slot"></div>
           <details class="fold" id="curve-fold">
             <summary>曲线</summary>
+            <div class="sampling-bar" id="curve-sample-bar">
+              <label>取样定位
+                <select id="sample-channel" aria-label="取样通道">
+                  <option value="luma">明度 Y</option>
+                  <option value="red">红</option>
+                  <option value="green">绿</option>
+                  <option value="blue">蓝</option>
+                </select>
+              </label>
+              <button id="curve-sample-pick" type="button" aria-pressed="false">点画面取样</button>
+              <span id="curve-sample-hint" class="tool-hint">取样只在轴上标记，不改曲线</span>
+            </div>
             <div id="curve-slot"></div>
           </details>
           <details class="fold" id="mix-fold">
