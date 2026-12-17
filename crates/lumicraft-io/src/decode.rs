@@ -231,12 +231,115 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
     })
 }
 
+// ---- 平台读片适配层 ----
+//
+// `heic_apple` 只在 macOS 编译（见 lib.rs 的 `#[cfg(target_os = "macos")]`）。
+// 这里把四类平台调用收敛成跨平台签名：macOS 委托给 Apple 图像层，其它平台
+// 明确返回 `unsupported_format`，既不引用不存在的平台类型，也不伪造成功帧。
+// 与 thumbnail.rs 的 `*_apple` 双实现保持同一模式。
+
+#[derive(Debug, Clone)]
+struct PlatformProbe {
+    width: u32,
+    height: u32,
+    orientation: Option<u16>,
+    icc: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+struct PlatformRaster {
+    width: u32,
+    height: u32,
+    samples: Vec<u16>,
+    icc: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "macos")]
+fn probe_heic_platform(bytes: &[u8], limits: &Limits) -> Result<PlatformProbe, IoError> {
+    let info = crate::heic_apple::AppleHeicReader.probe(bytes, limits)?;
+    Ok(PlatformProbe {
+        width: info.native_size.0,
+        height: info.native_size.1,
+        orientation: info.orientation,
+        icc: info.icc,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_heic_platform(_bytes: &[u8], _limits: &Limits) -> Result<PlatformProbe, IoError> {
+    Err(IoError::with_note(
+        Stage::Decode,
+        IoErrorCode::UnsupportedFormat,
+        "HEIC 需 Apple 平台读片层，本平台不支持",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn probe_bitmap_platform(bytes: &[u8], limits: &Limits) -> Result<PlatformProbe, IoError> {
+    let info = crate::heic_apple::AppleBitmapReader.probe(bytes, limits)?;
+    Ok(PlatformProbe {
+        width: info.native_size.0,
+        height: info.native_size.1,
+        orientation: info.orientation,
+        icc: info.icc,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_bitmap_platform(_bytes: &[u8], _limits: &Limits) -> Result<PlatformProbe, IoError> {
+    Err(IoError::with_note(
+        Stage::Decode,
+        IoErrorCode::UnsupportedFormat,
+        "WebP/AVIF 需 Apple 平台读片层，本平台不支持",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn decode_heic_platform(bytes: &[u8], limits: &Limits) -> Result<PlatformRaster, IoError> {
+    let out = crate::heic_apple::AppleHeicReader.decode(bytes, limits)?;
+    Ok(PlatformRaster {
+        width: out.width,
+        height: out.height,
+        samples: out.samples,
+        icc: out.icc,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn decode_heic_platform(_bytes: &[u8], _limits: &Limits) -> Result<PlatformRaster, IoError> {
+    Err(IoError::with_note(
+        Stage::Decode,
+        IoErrorCode::UnsupportedFormat,
+        "HEIC 需 Apple 平台读片层，本平台不支持",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn decode_bitmap_platform(bytes: &[u8], limits: &Limits) -> Result<PlatformRaster, IoError> {
+    let out = crate::heic_apple::AppleBitmapReader.decode(bytes, limits)?;
+    Ok(PlatformRaster {
+        width: out.width,
+        height: out.height,
+        samples: out.samples,
+        icc: out.icc,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn decode_bitmap_platform(_bytes: &[u8], _limits: &Limits) -> Result<PlatformRaster, IoError> {
+    Err(IoError::with_note(
+        Stage::Decode,
+        IoErrorCode::UnsupportedFormat,
+        "WebP/AVIF 需 Apple 平台读片层，本平台不支持",
+    ))
+}
+
 /// HEIC 的源结论来自平台主项属性（C25 T03、D2）。
 ///
 /// 尺寸、方向与色彩解释都取自**同一主项索引**；ICC 字节由平台色彩空间给出，
 /// 转换仍在规范化层用本仓库的 ICC 机制完成。
 fn inspect_heic(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoError> {
-    let info = crate::heic_apple::AppleHeicReader.probe(bytes.bytes(), limits)?;
+    let info = probe_heic_platform(bytes.bytes(), limits)?;
     let color = match &info.icc {
         Some(icc) => crate::declarations::classify_profile(icc).to_label(),
         // D2：不能独立按 SDR 解释的输入明确拒绝，不当作无配置 JPEG
@@ -251,7 +354,7 @@ fn inspect_heic(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoE
             Err(_) => OrientationState::Illegal(v),
         },
     };
-    let (sw, sh) = info.native_size;
+    let (sw, sh) = (info.width, info.height);
     check_dims(sw, sh, limits)?;
     let effective = match state {
         OrientationState::Declared(o) => o.oriented_size(sw, sh),
@@ -278,7 +381,7 @@ fn inspect_heic(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoE
 ///   sRGB 色彩空间冒充文件声明（R4）。
 /// - AVIF：nclx 声明由平台解析为可核实的 ICC，按 ICC 转换；拿不到按不支持拒绝。
 fn inspect_bitmap(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoError> {
-    let info = crate::heic_apple::AppleBitmapReader.probe(bytes.bytes(), limits)?;
+    let info = probe_bitmap_platform(bytes.bytes(), limits)?;
     let color = match p.container {
         Container::WebP => match webp_icc(bytes.bytes()) {
             Some(icc) => crate::declarations::classify_profile(icc).to_label(),
@@ -299,7 +402,7 @@ fn inspect_bitmap(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<S
             Err(_) => OrientationState::Illegal(v),
         },
     };
-    let (sw, sh) = info.native_size;
+    let (sw, sh) = (info.width, info.height);
     check_dims(sw, sh, limits)?;
     let effective = match state {
         OrientationState::Declared(o) => o.oriented_size(sw, sh),
@@ -762,7 +865,7 @@ pub fn normalize_with(
     // HEIC 主项经平台适配层解码：样本是**源色彩空间码值**，ICC 由同一主项给出
     // （D2：平台已应用的变换由适配层记录；这里的变换全部来自源声明）
     let (w, h, samples, profile) = if source.container == Container::Heic {
-        let out = crate::heic_apple::AppleHeicReader.decode(bytes.bytes(), limits)?;
+        let out = decode_heic_platform(bytes.bytes(), limits)?;
         if (out.width, out.height) != source.stored_size {
             return Err(IoError::with_note(
                 Stage::Decode,
@@ -786,7 +889,7 @@ pub fn normalize_with(
         (out.width, out.height, out.samples, profile)
     } else if matches!(source.container, Container::WebP | Container::Avif) {
         // V3-05/1.3：WebP/AVIF 经通用适配层解码（非预乘样本）。
-        let out = crate::heic_apple::AppleBitmapReader.decode(bytes.bytes(), limits)?;
+        let out = decode_bitmap_platform(bytes.bytes(), limits)?;
         if (out.width, out.height) != source.stored_size {
             return Err(IoError::with_note(
                 Stage::Decode,
