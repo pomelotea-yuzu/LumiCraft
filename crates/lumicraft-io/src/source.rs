@@ -187,7 +187,9 @@ impl SourceRef {
         let container = match self.container {
             Container::Png => "PNG",
             Container::Jpeg => "JPEG",
+            Container::WebP => "WebP",
             Container::Heic => "HEIC",
+            Container::Avif => "AVIF",
             Container::Raw(_) => "RAW",
             Container::Tiff => "TIFF",
             Container::Unknown => "未知",
@@ -238,7 +240,9 @@ impl SourceRef {
             match self.container {
                 Container::Png => "png",
                 Container::Jpeg => "jpeg",
+                Container::WebP => "webp",
                 Container::Heic => "heic",
+                Container::Avif => "avif",
                 Container::Raw(_) => "raw",
                 Container::Tiff => "tiff",
                 Container::Unknown => "unknown",

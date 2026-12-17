@@ -201,7 +201,9 @@ pub fn run_one(
         container: match src.container {
             crate::Container::Png => "png",
             crate::Container::Jpeg => "jpeg",
+            crate::Container::WebP => "webp",
             crate::Container::Heic => "heic",
+            crate::Container::Avif => "avif",
             crate::Container::Raw(_) => "raw",
             crate::Container::Tiff => "tiff",
             crate::Container::Unknown => "unknown",

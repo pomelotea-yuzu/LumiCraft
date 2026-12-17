@@ -6,7 +6,9 @@
 
 - [ ] **1.1 桌面打开意图。** 从启动页、菜单和 Finder 拖入接入单片、目录和多选，统一处理取消、混合拖入及未保存保护。单片直接进修图，目录或多选由 2.1 接纳。验证多选清单只含指定文件，初始勾选为空，旧组图的本次星标沿用原语义。
 - [ ] **1.2 格式分流与现有输入回归。** 对齐对话框、目录和重连的候选格式，对实际内容做 WebP、AVIF、HEIC 与 CR3 分流。用静态 PNG、HEIC 静态主项、当前可读单页 TIFF、JPEG、RAW 及坏片验证普通输入、方向和既有 RAW 路径，保留逐项限制。
-- [ ] **1.3 WebP 与 AVIF 正式读片。** 用无 ICC 的静态 WebP 和有明确非 ICC 声明的静态 SDR AVIF 验定解码路径，接通正式工作图、缩略图和出片。核对方向、颜色、透明度与重开续修，验证待核验、仅预览和缩略图失败的区别。
+  - 进展：候选格式清单已统一（open_formats.js + workspace.rs 的 CANDIDATE_EXTENSIONS 纳入 webp/avif）。probe 已按内容分流静态 WebP（RIFF/WEBP + VP8/VP8L/VP8X，拒绝 ANIM/ANMF）与 AVIF 静态主图（avif 品牌、排除 avis 序列），与 CR3/HEIC 明确区分；单测覆盖静态/序列/动画分流。现有 PNG/HEIC/TIFF/JPEG/RAW 的 159 项 IO 测试无回归。剩余：重连入口的格式清单核对随 4.2 完成。
+- [x] **1.3 WebP 与 AVIF 正式读片。** 用无 ICC 的静态 WebP 和有明确非 ICC 声明的静态 SDR AVIF 验定解码路径，接通正式工作图、缩略图和出片。核对方向、颜色、透明度与重开续修，验证待核验、仅预览和缩略图失败的区别。
+  - 已完成：走 macOS ImageIO 通用位图适配层（`AppleBitmapReader`，与 HEIC 同构，不引入新依赖）。WebP 无 ICC → 假定 sRGB；AVIF 的 nclx 声明由平台解析为可核实 ICC → 按声明转换。正式工作图、浏览缩略图（有界 ≤256）均接通并与正式读片共用同一份已核对字节。真实样片端到端 4/4（有损/无损 WebP、带 alpha 边缘、AVIF 重开逐位一致、缩略图有界）。样片生成脚本 `fixtures/tools/gen_v3_05_formats.py`，产物在 artifacts（不入库）。动画 WebP/AVIF 序列明确拒绝。
 
 ## 2. 渐进浏览
 

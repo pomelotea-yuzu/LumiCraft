@@ -39,7 +39,10 @@ pub use decode::{
 };
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
 #[cfg(target_os = "macos")]
-pub use heic_apple::{AppleHeicReader, HeicDecodeOutput, HeicProbeInfo};
+pub use heic_apple::{
+    AppleBitmapReader, AppleHeicReader, BitmapDecodeOutput, BitmapProbeInfo, HeicDecodeOutput,
+    HeicProbeInfo,
+};
 pub use heif::{HeicInfo, HeicVerdict};
 pub use icc::RgbProfile;
 pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
@@ -65,7 +68,7 @@ pub use regress::Report;
 pub use source::{
     AppliedBy, ColorInfo, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags,
 };
-pub use thumbnail::{THUMBNAIL_MAX_EDGE, thumbnail_png};
+pub use thumbnail::{THUMBNAIL_MAX_EDGE, thumbnail_png, thumbnail_png_from_verified};
 pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
 
 /// 支持的输出格式。C03 的候选只有 JPEG／PNG，其余保留给后续切片。

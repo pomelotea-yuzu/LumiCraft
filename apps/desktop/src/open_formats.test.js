@@ -6,6 +6,7 @@ import { PHOTO_OPEN_EXTENSIONS, photoDialogFilter } from "./open_formats.js";
 test("打开照片候选含全部已支持的相机 RAW 与普通格式", () => {
   for (const ext of [
     "png", "jpg", "jpeg", "heic", "tif", "tiff",
+    "webp", "avif",
     "nef", "cr3", "arw", "raf", "dng",
   ]) {
     assert.ok(PHOTO_OPEN_EXTENSIONS.includes(ext), `缺少候选格式 ${ext}`);

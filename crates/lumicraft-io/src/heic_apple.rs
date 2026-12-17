@@ -57,6 +57,24 @@ pub struct HeicDecodeOutput {
     pub icc: Option<Vec<u8>>,
 }
 
+/// V3-05/1.3：通用静态位图探测结论（WebP/AVIF 复用 Apple 图像适配层）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmapProbeInfo {
+    pub native_size: (u32, u32),
+    pub orientation: Option<u16>,
+    /// 色彩空间 ICC 字节；`None` 表示平台只给出通用色彩空间（如无声明 WebP）。
+    pub icc: Option<Vec<u8>>,
+}
+
+/// V3-05/1.3：通用静态位图解码结论。样本为**源色彩空间码值**、预乘 alpha。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmapDecodeOutput {
+    pub width: u32,
+    pub height: u32,
+    pub samples: Vec<u16>,
+    pub icc: Option<Vec<u8>>,
+}
+
 /// 平台读片器。无状态：每次调用独立建源。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AppleHeicReader;
@@ -126,6 +144,153 @@ impl AppleHeicReader {
             icc,
         })
     }
+}
+
+/// V3-05/1.3：通用静态位图读片器（`WebP`/`AVIF`）。与 HEIC 共用同一套 `CGImageSource`
+/// 接缝，区别只在：不强制主项 ICC（无声明 WebP 走假定 sRGB）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AppleBitmapReader;
+
+impl AppleBitmapReader {
+    /// 只读属性探测：尺寸、方向与色彩空间 ICC。
+    ///
+    /// # Errors
+    ///
+    /// 源建立失败、主项越界或属性缺失时返回带阶段的错误。
+    #[expect(unsafe_code, reason = "CGImageSource 属性读取是 Apple 框架接缝")]
+    // SAFETY: 每个调用只消费刚建立的有效 CF 对象；值指针仅按 CFNumber 读取。
+    pub fn probe(&self, bytes: &[u8], _limits: &Limits) -> Result<BitmapProbeInfo, IoError> {
+        let source = open_source(bytes)?;
+        let count = unsafe { source.count() };
+        if count == 0 {
+            return Err(corrupt("ImageIO 未识别出任何图像项"));
+        }
+        let primary = unsafe { source.primary_image_index() };
+        if primary >= count {
+            return Err(corrupt("主项索引越界"));
+        }
+        let dims = read_dims(&source, primary)?;
+        let orientation = read_orientation(&source, primary)?;
+        // 主图自身的色彩空间 ICC；没有可核实 ICC 时返回 None，交由上层按声明分流。
+        let icc = (unsafe { source.image_at_index(primary, None) })
+            .and_then(|image| CGImage::color_space(Some(&image)))
+            .filter(|space| CGColorSpace::model(Some(space)) == CGColorSpaceModel::RGB)
+            .and_then(|space| copy_icc_profile(&space));
+        Ok(BitmapProbeInfo {
+            native_size: dims,
+            orientation,
+            icc,
+        })
+    }
+
+    /// 解码主项到 RGBA16（**源色彩空间码值**，预乘 alpha，与 HEIC 同一约定）。
+    ///
+    /// # Errors
+    ///
+    /// 源建立失败、主项越界、尺寸超预算或渲染失败时返回带阶段的错误。
+    #[expect(unsafe_code, reason = "CGImageSource 解码与位图渲染是 Apple 框架接缝")]
+    // SAFETY: image/渲染缓冲由本函数建立并独占使用；跨距与格式声明一致。
+    pub fn decode(&self, bytes: &[u8], limits: &Limits) -> Result<BitmapDecodeOutput, IoError> {
+        let source = open_source(bytes)?;
+        let count = unsafe { source.count() };
+        if count == 0 {
+            return Err(corrupt("ImageIO 未识别出任何图像项"));
+        }
+        let primary = unsafe { source.primary_image_index() };
+        if primary >= count {
+            return Err(corrupt("主项索引越界"));
+        }
+        let image: CFRetained<CGImage> = unsafe { source.image_at_index(primary, None) }
+            .ok_or_else(|| corrupt("主项解码失败"))?;
+        let w = u32::try_from(CGImage::width(Some(&image))).map_err(|_| overflow())?;
+        let h = u32::try_from(CGImage::height(Some(&image))).map_err(|_| overflow())?;
+        check_dims(w, h, limits)?;
+        let samples = render_rgba16(&image, w, h)?;
+        let icc = CGImage::color_space(Some(&image))
+            .filter(|space| CGColorSpace::model(Some(space)) == CGColorSpaceModel::RGB)
+            .and_then(|space| copy_icc_profile(&space));
+        Ok(BitmapDecodeOutput {
+            width: w,
+            height: h,
+            samples,
+            icc,
+        })
+    }
+
+    /// V3-05/1.3：生成有界缩略图（供浏览）。复用 `ImageIO` 的缩略图选项，输出
+    /// RGBA16 样本，由上层编码为 PNG。尺寸受 `THUMBNAIL_MAX_EDGE` 约束。
+    ///
+    /// # Errors
+    ///
+    /// 源建立失败、主项越界或缩略图渲染失败时返回带阶段的错误。
+    #[expect(
+        unsafe_code,
+        reason = "CGImageSource 缩略图与位图渲染是 Apple 框架接缝"
+    )]
+    // SAFETY: options/source 刚建立；渲染缓冲由本函数独占。
+    pub fn thumbnail_rgba16(
+        &self,
+        bytes: &[u8],
+        max_edge: u32,
+    ) -> Result<(u32, u32, Vec<u16>), IoError> {
+        let source = open_source(bytes)?;
+        let count = unsafe { source.count() };
+        if count == 0 {
+            return Err(corrupt("ImageIO 未识别出任何图像项"));
+        }
+        let primary = unsafe { source.primary_image_index() };
+        if primary >= count {
+            return Err(corrupt("主项索引越界"));
+        }
+        let options = bounded_thumbnail_options(max_edge)?;
+        let image: CFRetained<CGImage> =
+            (unsafe { source.thumbnail_at_index(primary, Some(&options)) })
+                .ok_or_else(|| corrupt("缩略图建立失败"))?;
+        let w = u32::try_from(CGImage::width(Some(&image))).map_err(|_| overflow())?;
+        let h = u32::try_from(CGImage::height(Some(&image))).map_err(|_| overflow())?;
+        let samples = render_rgba16(&image, w, h)?;
+        Ok((w, h, samples))
+    }
+}
+
+/// 按给定最长边构造 `ImageIO` 缩略图选项（与探测用的 32px 选项分开）。
+#[expect(unsafe_code, reason = "CF 回调结构与 CFRetained 原始指针接缝")]
+#[allow(clippy::borrow_as_ptr, reason = "CF 回调结构必须按引用传入静态常量")]
+fn bounded_thumbnail_options(max_edge: u32) -> Result<CFRetained<CFMutableDictionary>, IoError> {
+    let dict = unsafe {
+        CFMutableDictionary::new(
+            None,
+            2,
+            core::ptr::from_ref(&objc2_core_foundation::kCFTypeDictionaryKeyCallBacks),
+            core::ptr::from_ref(&objc2_core_foundation::kCFTypeDictionaryValueCallBacks),
+        )
+    }
+    .ok_or_else(|| corrupt("缩略图选项字典建立失败"))?;
+    let size = i32::try_from(max_edge).unwrap_or(256);
+    let number = unsafe {
+        CFNumber::new(
+            None,
+            CFNumberType::IntType,
+            core::ptr::from_ref(&size).cast::<c_void>(),
+        )
+    }
+    .ok_or_else(|| corrupt("缩略图尺寸数值建立失败"))?;
+    let Some(truth) = (unsafe { objc2_core_foundation::kCFBooleanTrue }) else {
+        return Err(corrupt("kCFBooleanTrue 不可用"));
+    };
+    unsafe {
+        CFMutableDictionary::set_value(
+            Some(&dict),
+            core::ptr::from_ref(kCGImageSourceThumbnailMaxPixelSize).cast::<c_void>(),
+            core::ptr::from_ref(&*number).cast::<c_void>(),
+        );
+        CFMutableDictionary::set_value(
+            Some(&dict),
+            core::ptr::from_ref(kCGImageSourceCreateThumbnailFromImageAlways).cast::<c_void>(),
+            core::ptr::from_ref(truth).cast::<c_void>(),
+        );
+    }
+    Ok(dict)
 }
 
 #[expect(unsafe_code, reason = "CGImageSource::with_data 是 Apple 框架接缝")]
@@ -257,6 +422,8 @@ fn dict_number(dict: &objc2_core_foundation::CFDictionary, key: &'static CFStrin
 }
 
 /// 把主项渲染成 RGBA16，色彩空间用主图自身的：码值与存储样本一致，转换交给规范化层。
+/// 16-bit 上下文在 macOS 只接受预乘 alpha（`kCGImageAlphaPremultipliedLast`）；
+/// 透明边缘的 RGB 由 CoreGraphics 预乘给出，与 HEIC 静态主项同一约定。
 #[expect(unsafe_code, reason = "位图上下文与裸缓冲是 Apple 框架接缝")]
 // SAFETY: buffer 恰好覆盖 row_bytes × h；format 与跨距声明一致；渲染同步完成后不再写缓冲。
 fn render_rgba16(image: &CGImage, w: u32, h: u32) -> Result<Vec<u16>, IoError> {

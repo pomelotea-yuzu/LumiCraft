@@ -14,8 +14,12 @@ use crate::tiff::{
 pub enum Container {
     Png,
     Jpeg,
+    /// RIFF/WebP 容器，静态单帧（V3-05/1.2）。动画序列另作拒绝。
+    WebP,
     /// ISO BMFF 容器，且静态主项判据已核对（C25）。
     Heic,
+    /// ISO BMFF 的 AVIF 静态主图（V3-05/1.2）。`avis` 序列不在此列。
+    Avif,
     /// TIFF 容器，且 `Make` 指向已知相机厂商 → 按 RAW 处理。
     Raw(RawFlavor),
     /// TIFF 容器但不是已知厂商 RAW。
@@ -134,6 +138,90 @@ fn verify_cr3(bytes: &[u8]) -> bool {
     false
 }
 
+/// RIFF/WebP 静态单帧判据（V3-05/1.3）。只按内容结构判定：
+/// `RIFF` + 声明长度自洽 + `WEBP` + 首帧为 `VP8 `/`VP8L`/`VP8X`，且不含动画 chunk
+/// （`ANIM`/`ANMF`）。有界遍历 chunk 头，越界/矛盾一律按"不是静态 WebP"处理。
+#[must_use]
+fn verify_webp(bytes: &[u8]) -> bool {
+    const MAX_CHUNKS: usize = 32;
+    if bytes.len() < 16 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    // RIFF size 是从偏移 8 起（含 fourcc 与 chunk 数据）的字节数；允许末尾 1 字节填充。
+    let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let riff_end = match usize::try_from(declared)
+        .ok()
+        .and_then(|n| n.checked_add(8))
+    {
+        Some(end) if end <= bytes.len() => end,
+        _ => return false,
+    };
+    let mut off = 12usize;
+    let mut saw_frame = false;
+    for _ in 0..MAX_CHUNKS {
+        if off + 8 > riff_end {
+            break;
+        }
+        let kind = [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]];
+        let size = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        // 动画序列明确拒绝：静态读片链不处理时间轴。
+        if kind == *b"ANIM" || kind == *b"ANMF" {
+            return false;
+        }
+        let payload_end = match usize::try_from(size)
+            .ok()
+            .and_then(|n| off.checked_add(8).and_then(|s| s.checked_add(n)))
+        {
+            Some(end) if end <= riff_end => end,
+            _ => return false,
+        };
+        if kind == *b"VP8 " || kind == *b"VP8L" || kind == *b"VP8X" {
+            saw_frame = true;
+        }
+        // chunk 按偶数字节对齐。
+        off = payload_end + (size as usize & 1);
+    }
+    saw_frame
+}
+
+/// AVIF 静态主图判据（V3-05/1.2）：ftyp 的 major/compatible brand 含 `avif`，
+/// 且不含 `avis`（序列）或 CR3 的 `crx`。CR3 已在调用前分流，这里只识别静态主图。
+#[must_use]
+fn is_avif_still(bytes: &[u8]) -> bool {
+    let Some(size) = bytes
+        .get(0..4)
+        .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    else {
+        return false;
+    };
+    if size < 16 || bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let Ok(ftyp_end) = usize::try_from(size) else {
+        return false;
+    };
+    if ftyp_end > bytes.len() {
+        return false;
+    }
+    // major brand（8..12）与 compatible brands（16..ftyp_end，4 字节步进）。
+    // `avis` 序列品牌一旦出现即拒绝；`avif` 静态品牌才接纳。
+    let mut has_avif = false;
+    for brand in bytes[8..ftyp_end].as_chunks::<4>().0 {
+        if brand == b"avis" {
+            return false;
+        }
+        if brand == b"avif" {
+            has_avif = true;
+        }
+    }
+    has_avif
+}
+
 /// RAF（富士 RAW）判据：固定文件头 `FUJIFILMCCD-RAW ` + 版本字节，且长度足够容纳头。
 /// 数据区边界由 Apple 适配器在显影时核验，这里只做内容分流、不把坏文件伪装成可编辑。
 #[must_use]
@@ -142,11 +230,25 @@ fn verify_raf(bytes: &[u8]) -> bool {
 }
 
 /// 只读前若干字节即可定类的"魔数"表。
+#[allow(
+    clippy::too_many_lines,
+    reason = "内容分流逐类核对容器结构，顺序即正确性"
+)]
 #[must_use]
 pub fn probe(bytes: &[u8]) -> Probe {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Probe {
             container: Container::Png,
+            meta: None,
+            heic: None,
+            tiff_image: None,
+        };
+    }
+    // RIFF/WebP：V3-05/1.2。后缀不参与，按 RIFF size 自洽 + WEBP fourcc + 静态单帧
+    // chunk（VP8 / VP8L / VP8X 且无 ANIM/ANMF）识别；动画序列明确不当静态输入。
+    if verify_webp(bytes) {
+        return Probe {
+            container: Container::WebP,
             meta: None,
             heic: None,
             tiff_image: None,
@@ -180,6 +282,16 @@ pub fn probe(bytes: &[u8]) -> Probe {
                 if verify_cr3(bytes) {
                     return Probe {
                         container: Container::Raw(RawFlavor::CanonCr3),
+                        meta: None,
+                        heic: None,
+                        tiff_image: None,
+                    };
+                }
+                // V3-05/1.2：avif 静态主图独立分流，先于 HEIC 验证。CR3 已在上方拦走。
+                // `avis` 序列品牌不当静态输入（由 is_avif_still 判定）。
+                if is_avif_still(bytes) {
+                    return Probe {
+                        container: Container::Avif,
                         meta: None,
                         heic: None,
                         tiff_image: None,
@@ -323,7 +435,9 @@ pub fn extension_matches(path_ext: &str, container: Container) -> bool {
     match container {
         Container::Png => e == "png",
         Container::Jpeg => e == "jpg" || e == "jpeg",
+        Container::WebP => e == "webp",
         Container::Heic => e == "heic" || e == "heif",
+        Container::Avif => e == "avif",
         Container::Raw(_) => matches!(
             e.as_str(),
             "nef" | "cr2" | "cr3" | "arw" | "raf" | "orf" | "rw2" | "dng" | "nrw"
@@ -530,17 +644,50 @@ mod tests {
             Container::Unknown
         );
         assert_eq!(probe(&[0x00; 8]).container, Container::Unknown);
-        // C25：ftyp 盒会被认出 ISO BMFF 容器，但 avif 品牌不满足静态 HEIC 判据，
-        // 结论是"不接纳"而不是"未知"——上层据此明确拒绝而不是瞎猜
+        // C25：ftyp 盒会被认出 ISO BMFF 容器，avif 品牌曾落到 HEIC/Unsupported；
+        // V3-05/1.2 起 avif 独立分流为 Container::Avif（静态主图）。
         let mut f = b"\x00\x00\x00\x18ftypavif".to_vec();
         f.resize(32, 0);
         let p = probe(&f);
-        assert_eq!(p.container, Container::Heic);
-        assert!(
-            matches!(p.heic, Some(HeicVerdict::Unsupported(_))),
-            "avif 必须报不支持而不是静态主项: {:?}",
-            p.heic
-        );
+        assert_eq!(p.container, Container::Avif);
+        assert!(p.heic.is_none());
+    }
+
+    /// V3-05/1.2：RIFF/WebP 静态单帧按内容识别；动画序列拒绝。
+    #[test]
+    fn v305_webp_static_routes_and_animation_rejected() {
+        // 合法静态 WebP：RIFF size 覆盖 'WEBP'+VP8L chunk。
+        let frame = b"VP8L\x04\x00\x00\x00abcd";
+        let mut v = b"RIFF".to_vec();
+        v.extend_from_slice(&((4 + frame.len()) as u32).to_le_bytes());
+        v.extend_from_slice(b"WEBP");
+        v.extend_from_slice(frame);
+        assert_eq!(probe(&v).container, Container::WebP);
+
+        // 动画 WebP：VP8X（10 字节 payload）+ ANIM chunk → 不作为静态输入。
+        let mut body = b"WEBP".to_vec();
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 10]); // VP8X flags（bit1=ANIM 置位也可，靠 ANIM chunk 判定）
+        body.extend_from_slice(b"ANIM");
+        body.extend_from_slice(&6u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 6]);
+        let mut anim = b"RIFF".to_vec();
+        anim.extend_from_slice(&((body.len()) as u32).to_le_bytes());
+        anim.extend_from_slice(&body);
+        assert_ne!(probe(&anim).container, Container::WebP);
+    }
+
+    /// V3-05/1.2：avif 静态品牌分流为 Avif；avis 序列品牌不接纳。
+    #[test]
+    fn v305_avif_still_routes_and_sequence_rejected() {
+        let mut still = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1".to_vec();
+        still.resize(32, 0);
+        assert_eq!(probe(&still).container, Container::Avif);
+
+        let mut seq = b"\x00\x00\x00\x18ftypavis\x00\x00\x00\x00avismif1".to_vec();
+        seq.resize(32, 0);
+        assert_ne!(probe(&seq).container, Container::Avif);
     }
 
     #[test]

@@ -11,12 +11,53 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use crate::error::{IoError, IoErrorCode, Stage};
-use crate::probe::probe;
+use crate::probe::{Container, probe};
+use crate::verify::VerifiedBytes;
 
 /// 浏览小图的最长边，与 C09 D5 的判据一致。
 pub const THUMBNAIL_MAX_EDGE: u32 = 256;
 /// 小图解码前的输入长度上限：挡住异常大文件，不让浏览任务吃满内存。
 const THUMBNAIL_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// V3-05/1.3：从已核对字节生成 PNG 小图。WebP/AVIF 走 Apple 位图适配层
+/// （image crate 未启用这两种格式；且与正式读片共用同一份字节），其余沿用路径解码。
+///
+/// # Errors
+///
+/// 格式不支持、解码超出限制或编码失败时返回对应的 IO 稳定码。
+pub fn thumbnail_png_from_verified(
+    verified: &VerifiedBytes,
+    path: &Path,
+) -> Result<Vec<u8>, IoError> {
+    let container = probe(verified.bytes()).container;
+    if matches!(container, Container::WebP | Container::Avif) {
+        return thumbnail_bitmap_apple(verified);
+    }
+    let _ = container;
+    thumbnail_png(path)
+}
+
+/// WebP/AVIF 浏览小图：ImageIO 生成有界缩略图 → RGBA16 → PNG。
+#[cfg(target_os = "macos")]
+fn thumbnail_bitmap_apple(verified: &VerifiedBytes) -> Result<Vec<u8>, IoError> {
+    use image::{ImageBuffer, Rgba};
+
+    let (w, h, samples) = crate::heic_apple::AppleBitmapReader
+        .thumbnail_rgba16(verified.bytes(), THUMBNAIL_MAX_EDGE)?;
+    let image: ImageBuffer<Rgba<u16>, Vec<u16>> = ImageBuffer::from_raw(w, h, samples)
+        .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
+    let mut encoded = Cursor::new(Vec::new());
+    image
+        .write_to(&mut encoded, ImageFormat::Png)
+        .map_err(|_| IoError::new(Stage::Encode, IoErrorCode::EncodeFailed))?;
+    Ok(encoded.into_inner())
+}
+
+/// 非 macOS 不编译 Apple 适配层：明确报不支持，前端改用占位。
+#[cfg(not(target_os = "macos"))]
+fn thumbnail_bitmap_apple(_verified: &VerifiedBytes) -> Result<Vec<u8>, IoError> {
+    Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat))
+}
 
 /// 从普通图原片生成 PNG 小图。RAW 在读入前就被拒，调用方改用文件名占位。
 ///

@@ -572,8 +572,8 @@ impl EditorService {
             (entry.path.clone(), entry.expected_binding.clone())
         };
         // C27 D2/R13：项目成员缩略图按预期身份核对实际源，失败项不展示替代图。
+        let max_bytes = self.budget.config().max_source_bytes;
         if let Some(expected) = expected {
-            let max_bytes = self.budget.config().max_source_bytes;
             let yes = || true;
             match verify::verify_source(&path, None, Some(&expected), max_bytes, &yes) {
                 verify::Verification::Verified(_) => {}
@@ -581,7 +581,10 @@ impl EditorService {
                 _ => return Err(ServiceError::Fault("source.identity_mismatch")),
             }
         }
-        let bytes = lumicraft_io::thumbnail_png(&path)?;
+        // V3-05/1.3：缩略图消费本轮已核对字节；WebP/AVIF 由 IO 层分流到 Apple 适配层。
+        let input = ReadOnlyInput::open(&path, max_bytes).map_err(ServiceError::Io)?;
+        let verified = VerifiedBytes::establish(input);
+        let bytes = lumicraft_io::thumbnail_png_from_verified(&verified, &path)?;
         let lease = self.budget.try_acquire(
             BudgetKind::IpcCopy,
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),

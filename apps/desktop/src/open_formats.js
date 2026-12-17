@@ -5,6 +5,7 @@
 export const PHOTO_OPEN_EXTENSIONS = Object.freeze([
   "png", "jpg", "jpeg", "heic", "heif",
   "tif", "tiff",
+  "webp", "avif",
   "nef", "cr2", "cr3", "arw", "raf", "orf", "rw2", "dng", "nrw",
 ]);
 

@@ -167,6 +167,8 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
             ((w, h), verdict, p.meta.as_ref().and_then(|m| m.orientation))
         }
         Container::Raw(_) => return inspect_raw(&p, bytes, limits),
+        // V3-05/1.3：WebP/AVIF 静态主图经通用 Apple 位图适配层探测。
+        Container::WebP | Container::Avif => return inspect_bitmap(&p, bytes, limits),
         Container::Heic => {
             // 探测结论在路由前先落地：结构损坏与不支持主项在此分流（C25-04）
             let verdict = p.heic.as_ref().expect("HEIC 探测必带结论");
@@ -268,6 +270,93 @@ fn inspect_heic(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoE
         versions: versions(),
         input_profile: None,
     })
+}
+
+/// WebP/AVIF 的源结论（V3-05/1.3）：尺寸与方向取自 Apple 位图适配层的同一主项，
+/// 色彩解释按容器分别判定：
+/// - WebP：只认文件内的 ICCP chunk；没有声明就按「假定 sRGB」，不把平台补出的
+///   sRGB 色彩空间冒充文件声明（R4）。
+/// - AVIF：nclx 声明由平台解析为可核实的 ICC，按 ICC 转换；拿不到按不支持拒绝。
+fn inspect_bitmap(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoError> {
+    let info = crate::heic_apple::AppleBitmapReader.probe(bytes.bytes(), limits)?;
+    let color = match p.container {
+        Container::WebP => match webp_icc(bytes.bytes()) {
+            Some(icc) => crate::declarations::classify_profile(icc).to_label(),
+            None => ColorLabel::AssumedSrgb,
+        },
+        Container::Avif => match &info.icc {
+            Some(icc) => crate::declarations::classify_profile(icc).to_label(),
+            None => ColorLabel::Unsupported {
+                reason: "AVIF 没有可核实的色彩声明（nclx/ICC）",
+            },
+        },
+        _ => unreachable!("inspect_bitmap 只处理 WebP/AVIF"),
+    };
+    let state = match info.orientation {
+        None => OrientationState::Missing,
+        Some(v) => match Orientation::from_exif(v) {
+            Ok(o) => OrientationState::Declared(o),
+            Err(_) => OrientationState::Illegal(v),
+        },
+    };
+    let (sw, sh) = info.native_size;
+    check_dims(sw, sh, limits)?;
+    let effective = match state {
+        OrientationState::Declared(o) => o.oriented_size(sw, sh),
+        _ => (sw, sh),
+    };
+    Ok(SourceRef {
+        identity: bytes.identity(),
+        container: p.container,
+        byte_len: bytes.len() as u64,
+        stored_size: (sw, sh),
+        effective_size: effective,
+        orientation: state,
+        orientation_applied_by: AppliedBy::Pending,
+        color,
+        raw: None,
+        versions: versions(),
+        input_profile: None,
+    })
+}
+
+/// 从 WebP 的 RIFF chunk 链里取 ICCP payload（原始 ICC 字节）。没有则返回 `None`。
+/// 有界遍历，chunk 越界即停（探测阶段已核对过 RIFF 结构）。
+fn webp_icc(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let riff_end = usize::try_from(declared)
+        .ok()
+        .and_then(|n| n.checked_add(8))
+        .map_or(bytes.len(), |end| end.min(bytes.len()));
+    let mut off = 12usize;
+    for _ in 0..32 {
+        if off + 8 > riff_end {
+            break;
+        }
+        let kind = [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]];
+        let size = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        let payload = off + 8;
+        let end = usize::try_from(size)
+            .ok()
+            .and_then(|n| payload.checked_add(n))
+            .is_some_and(|e| e <= riff_end);
+        if !end {
+            break;
+        }
+        if kind == *b"ICCP" {
+            return bytes.get(payload..payload + size as usize);
+        }
+        off = payload + size as usize + (size as usize & 1);
+    }
+    None
 }
 
 /// TIFF 的源结论来自 IFD0 结构（C25 T04、D2）。
@@ -572,6 +661,14 @@ fn decode_to_rgba16(bytes: &[u8], container: Container) -> Result<(u32, u32, Vec
                 "HEIC 必须经读片适配层，不能按普通图解码",
             ));
         }
+        // WebP/AVIF 同样走 Apple 位图适配层：统一非预乘样本与方向语义。
+        Container::WebP | Container::Avif => {
+            return Err(IoError::with_note(
+                Stage::Decode,
+                IoErrorCode::UnsupportedFormat,
+                "WebP/AVIF 必须经读片适配层，不能按普通图解码",
+            ));
+        }
         Container::Unknown => {
             return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat));
         }
@@ -631,6 +728,10 @@ fn profile_for_decode(
 /// # Errors
 ///
 /// 与 [`normalize`] 相同。
+#[allow(
+    clippy::too_many_lines,
+    reason = "解码分派按容器逐类核对尺寸、色彩与方向，顺序即正确性"
+)]
 pub fn normalize_with(
     source: &SourceRef,
     bytes: &VerifiedBytes,
@@ -676,6 +777,36 @@ pub fn normalize_with(
                         Stage::Decode,
                         IoErrorCode::UnsupportedColor,
                         "声明为 ICC 但主项没有可转换的 profile",
+                    ));
+                };
+                Some(RgbProfile::parse(icc)?)
+            }
+            _ => None,
+        };
+        (out.width, out.height, out.samples, profile)
+    } else if matches!(source.container, Container::WebP | Container::Avif) {
+        // V3-05/1.3：WebP/AVIF 经通用适配层解码（非预乘样本）。
+        let out = crate::heic_apple::AppleBitmapReader.decode(bytes.bytes(), limits)?;
+        if (out.width, out.height) != source.stored_size {
+            return Err(IoError::with_note(
+                Stage::Decode,
+                IoErrorCode::Corrupt,
+                "解码尺寸与探测尺寸不符",
+            ));
+        }
+        let profile = match &source.color {
+            ColorLabel::Icc { .. } => {
+                // WebP 的 ICC 来自文件 ICCP；AVIF 的来自适配层（nclx 解析结果）。
+                let icc = if source.container == Container::WebP {
+                    webp_icc(bytes.bytes())
+                } else {
+                    out.icc.as_deref()
+                };
+                let Some(icc) = icc else {
+                    return Err(IoError::with_note(
+                        Stage::Decode,
+                        IoErrorCode::UnsupportedColor,
+                        "声明为 ICC 但没有可转换的 profile",
                     ));
                 };
                 Some(RgbProfile::parse(icc)?)
