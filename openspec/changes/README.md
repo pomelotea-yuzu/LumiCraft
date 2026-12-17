@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（无。V3-03 已归档，下一 Change 待提案。）
+- [V3-04 · RAW 显影与细节](2026-12-17-develop-raw-photos-and-refine-detail/proposal.md) · 提案，尚未实施。按文件核实 Apple 基础显影，在 100% 下检查降噪、锐化与镜头校正，按版本续修和出片。[设计](2026-12-17-develop-raw-photos-and-refine-detail/design.md) · [任务](2026-12-17-develop-raw-photos-and-refine-detail/tasks.md) · [增量规范](2026-12-17-develop-raw-photos-and-refine-detail/specs/raw-development/spec.md) · [审阅](2026-12-17-develop-raw-photos-and-refine-detail/review.md)
 
 ## 已归档
 
