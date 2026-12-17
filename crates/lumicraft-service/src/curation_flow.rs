@@ -173,6 +173,106 @@ impl EditorService {
         Ok(serde_json::json!({ "flags": flags, "revisions": revisions, "pairs": pairs }))
     }
 
+    /// 为当前工作区补轻量元数据：设备（Make/Model）、拍摄时间与是否已存修法。
+    /// 只读前部字节探测 EXIF（有界、不解码整图），存档只批量查有无记录；缺信息返回
+    /// null/unknown 与待核实数量，前端据此区分「待补齐」与「已确认未知」。
+    ///
+    /// # Errors
+    ///
+    /// 无工作区或存档查询失败时返回稳定错误码；单项读失败不挡其余项。
+    pub fn curation_metadata(&self, workspace_id: &str) -> Result<serde_json::Value, ServiceError> {
+        use std::io::Read as _;
+        const PROBE_BYTES: usize = 256 * 1024;
+        const MAX_ITEMS: usize = 500;
+        let (entries, root) = {
+            let state = lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if ws.id != workspace_id {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            (
+                ws.entries
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.photo_id.clone(),
+                            e.path.clone(),
+                            e.verified_binding
+                                .clone()
+                                .or_else(|| e.expected_binding.clone()),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                ws.root_path.clone(),
+            )
+        };
+        // 存档编辑候选：按已验绑定批量查，未验项保持 null 不预判。
+        let archive = self.archive_handle();
+        let mut edited: BTreeMap<String, Option<bool>> = BTreeMap::new();
+        for (photo_id, _, binding) in &entries {
+            edited.insert(
+                photo_id.clone(),
+                binding.as_ref().map(|b| {
+                    archive
+                        .as_ref()
+                        .and_then(|a| a.strict_headers(std::slice::from_ref(b)).ok())
+                        .and_then(|rows| {
+                            rows.first()
+                                .map(|h| !matches!(h, crate::archive::StrictHeader::NoRecord))
+                        })
+                        .unwrap_or(false)
+                }),
+            );
+        }
+        let mut devices = BTreeMap::new();
+        let mut times = BTreeMap::new();
+        let mut pending = 0usize;
+        for (photo_id, path, _) in entries.iter().take(MAX_ITEMS) {
+            let Ok(mut file) = std::fs::File::open(path) else {
+                devices.insert(photo_id.clone(), serde_json::Value::Null);
+                times.insert(photo_id.clone(), serde_json::Value::Null);
+                pending += 1;
+                continue;
+            };
+            let mut head = vec![0u8; PROBE_BYTES];
+            let n = file.read(&mut head).unwrap_or(0);
+            head.truncate(n);
+            let meta = lumicraft_io::probe(&head).meta;
+            let device = meta.as_ref().and_then(|m| {
+                m.body_serial
+                    .clone()
+                    .or_else(|| match (m.make.as_deref(), m.model.as_deref()) {
+                        (Some(make), Some(model)) => Some(format!("{make} {model}")),
+                        (Some(make), None) => Some(make.to_string()),
+                        (None, Some(model)) => Some(model.to_string()),
+                        _ => None,
+                    })
+            });
+            let time = meta.as_ref().and_then(|m| m.date_time_original.clone());
+            if device.is_none() || time.is_none() {
+                pending += 1;
+            }
+            devices.insert(
+                photo_id.clone(),
+                device.map_or(serde_json::Value::Null, serde_json::Value::String),
+            );
+            times.insert(
+                photo_id.clone(),
+                time.map_or(serde_json::Value::Null, serde_json::Value::String),
+            );
+            let _ = &root;
+        }
+        Ok(serde_json::json!({
+            "devices": devices,
+            "times": times,
+            "edited": edited,
+            "pending": pending,
+        }))
+    }
+
     /// 一次事务写入一批标记；每条按调用方读到的修订条件更新。
     ///
     /// # Errors

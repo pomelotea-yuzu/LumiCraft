@@ -246,3 +246,15 @@ pub fn prod_photo_set_member_edit(
         .photo_set_member_edit(&req.set_id, &req.member_id)
         .map_err(|e| state.fail(e))
 }
+
+/// 为选片清单补轻量元数据（设备/时间/编辑状态）。
+#[tauri::command]
+pub fn prod_curation_metadata(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .curation_metadata(&workspace_id)
+        .map_err(|e| state.fail(e))
+}

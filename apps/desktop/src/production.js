@@ -579,6 +579,10 @@ function curationEntriesProjection() {
   if (!ws?.workspaceId) return [];
   const pairView = state.browsePairs;
   const flagBySha = state.curationMarks.flags ?? {};
+  const meta = state.curationMeta ?? {};
+  const deviceOf = (id) => meta.devices?.[id] ?? null;
+  const timeOf = (id) => meta.times?.[id] ?? null;
+  const editedOf = (id) => meta.edited?.[id] ?? null;
   const entries = [];
   for (const e of ws.entries) {
     // 合并卡片成员只保留锚点，与被合并成员分离判断。
@@ -592,18 +596,18 @@ function curationEntriesProjection() {
           return {
             name: member?.name ?? id,
             format: formatOfName(member?.name),
-            device: null, // 设备待探测，null = 待补齐
-            edited: null,
-            time: null,
+            device: deviceOf(id),
+            edited: editedOf(id),
+            time: timeOf(id),
             primary: id === pair.rawId,
           };
         })
       : [{
           name: e.name,
           format: formatOfName(e.name),
-          device: null,
-          edited: null,
-          time: null,
+          device: deviceOf(e.photoId),
+          edited: editedOf(e.photoId),
+          time: timeOf(e.photoId),
           primary: true,
         }];
     entries.push({
@@ -612,9 +616,9 @@ function curationEntriesProjection() {
       flag: flagBySha[e.photoId] ?? MARK.none,
       members,
       format: formatOfName(e.name),
-      device: null,
-      edited: null,
-      time: null,
+      device: deviceOf(e.photoId),
+      edited: editedOf(e.photoId),
+      time: timeOf(e.photoId),
       pairId: pair ? `${pair.rawId}|${pair.jpegId}` : null,
       pairRawId: pair?.rawId ?? null,
       pairJpegId: pair?.jpegId ?? null,
@@ -1164,6 +1168,7 @@ const state = {
   curationQuery: createCurationQuery(),
   curationResult: { visible: [], resultRevision: "" },
   curationMarks: createMarkState(),
+  curationMeta: { devices: {}, times: {}, edited: {}, pending: 0 },
   multiCompare: createCompareState([]),
   photoSet: createSetState(null),
   // UI03 D3：当前接管键盘的最上层（网格／同步窗／导出窗）；为空时背景照常。
@@ -4889,6 +4894,19 @@ async function loadCurationMarks() {
     refreshCurationQuery();
   } catch {
     // 标记读取失败只留空投影，不挡浏览。
+  }
+  // 轻量元数据按需补：设备/拍摄时间从 EXIF 前部探测，编辑状态查存档。
+  try {
+    const meta = await invoke("prod_curation_metadata", { workspaceId: ws.workspaceId });
+    state.curationMeta = {
+      devices: meta?.devices ?? {},
+      times: meta?.times ?? {},
+      edited: meta?.edited ?? {},
+      pending: meta?.pending ?? 0,
+    };
+    refreshCurationQuery();
+  } catch {
+    // 元数据补齐失败保留 null/unknown 投影，不误判为未编辑。
   }
 }
 

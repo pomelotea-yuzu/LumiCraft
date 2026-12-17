@@ -640,6 +640,7 @@ pub fn run() {
             production::culling::prod_culling_page_ack,
             production::culling::prod_culling_capabilities,
             production::curation::prod_curation_marks,
+            production::curation::prod_curation_metadata,
             production::curation::prod_curation_apply_marks,
             production::curation::prod_curation_undo_marks,
             production::curation::prod_photo_set_create,
