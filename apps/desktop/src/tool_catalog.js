@@ -79,7 +79,7 @@ export function toolEntries() {
   return [
     { key: "tool.crop", label: "裁剪", aliases: ["裁切", "旋转", "构图"], scope: "global", kind: "tool", tool: "crop" },
     { key: "tool.local", label: "局部", aliases: ["选区", "渐变", "笔刷"], scope: "local", kind: "tool", tool: "gradient" },
-    { key: "tool.repair", label: "修补", aliases: ["点修", "修复"], scope: "global", kind: "tool", tool: "repair" },
+    { key: "tool.repair", label: "修复", aliases: ["修补", "点修", "修复画笔", "仿制图章", "区域修补"], scope: "global", kind: "tool", tool: "repair" },
     { key: "tool.style", label: "风格", aliases: ["预设", "胶片", "lut", "镜头虚化"], scope: "global", kind: "tool", tool: "style" },
     { key: "tool.colorInfo", label: "文件与色彩", aliases: ["色彩", "色域", "配置", "icc"], scope: "global", kind: "tool", tool: "colorInfo" },
     // V3-04：显影面板的基础项作为独立查找入口，与「额外降噪/锐化」全局滑杆同名不同类，

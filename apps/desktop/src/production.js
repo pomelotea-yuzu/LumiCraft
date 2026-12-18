@@ -96,6 +96,7 @@ import {
   anchorCenter,
   circleShape,
   clampBrushRadius,
+  clampStrength,
   gestureBaseline,
   lassoShape,
   makeSegment,
@@ -2338,6 +2339,8 @@ function status(text) {
 }
 
 const current = () => state.draft ?? state.doc;
+/** 当前文档的取样修复项（纯函数模块的无参调用不会自动取当前文档）。 */
+const currentSampledItems = () => segmentItems(current());
 
 /** typed JSON 的参数值形如 {"f32": 1.5}；这里只取数值，不做第二套默认值规则。 */
 function paramNumber(value) {
@@ -3521,7 +3524,7 @@ async function applySampledStrength(value) {
     syncRepairPanel(current());
     return;
   }
-  const items = segmentItems();
+  const items = currentSampledItems();
   const next = { ...selected, strength };
   replaceItemMut(items, next);
   await commitSampledSegment(makeSegment(items));
@@ -3537,7 +3540,7 @@ function replaceItemMut(items, item) {
 async function toggleSelectedSampled() {
   const selected = selectedSampledItem();
   if (!selected || selected.entry === "legacy") return;
-  const items = segmentItems();
+  const items = currentSampledItems();
   toggleItem(items, selected.id, selected.enabled === false);
   await commitSampledSegment(makeSegment(items));
 }
@@ -3546,7 +3549,7 @@ async function toggleSelectedSampled() {
 async function deleteSelectedSampled() {
   const selected = selectedSampledItem();
   if (!selected) return;
-  const items = segmentItems();
+  const items = currentSampledItems();
   removeItem(items, selected.id);
   await commitSampledSegment(items.length ? makeSegment(items) : null);
 }
@@ -5043,7 +5046,7 @@ canvas.addEventListener("pointerdown", async (event) => {
         // V3-12：取样修复按整段提交，松手时确认一次修订。
         await ensureGesture();
         drag.sent = true;
-        const items = segmentItems();
+        const items = currentSampledItems();
         items.push({ entry: "sampled", ...drag.repair });
         await applyPatches([segmentPatch(makeSegment(items))], { commit: true });
         state.sampledRepair.selectedId = drag.repair.id;
