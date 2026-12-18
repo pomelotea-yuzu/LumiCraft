@@ -850,6 +850,8 @@
   <div id="export-dialog" hidden>
     <div class="dlg-card export-card">
       <p class="dlg-title">导出照片</p>
+      <div class="export-grid">
+      <div class="export-settings">
       <div class="dlg-formats" role="radiogroup" aria-label="导出范围">
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-current" value="current" checked /> 当前</span><em>1 张</em></label>
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-selected" value="selected" /> 所选</span><em id="export-scope-selected-count">0 张</em></label>
@@ -884,6 +886,8 @@
         <label><input type="checkbox" id="export-privacy-iso" /> ISO</label>
         <label><input type="checkbox" id="export-privacy-focal" /> 焦距</label>
       </fieldset>
+      </div><!-- /.export-settings -->
+      <div class="export-review">
       <!-- V3-03/4.1：当前一张的 sRGB SDR 成片预览（不写真文件、不模拟 JPEG 压缩） -->
       <div id="export-preview" hidden aria-label="成片预览">
         <div class="export-preview-head"><strong>成片预览</strong><span id="export-preview-meta">sRGB · SDR</span></div>
@@ -893,6 +897,8 @@
       <p class="dlg-note" id="export-note"></p>
       <div id="export-manifest" hidden aria-label="逐图确认清单"></div>
       <p class="dlg-note" id="export-location" hidden aria-label="所选位置"></p>
+      </div><!-- /.export-review -->
+      </div><!-- /.export-grid -->
       <div class="dlg-actions">
         <button id="export-cancel">取消</button>
         <button id="export-pick-dir">选择文件夹…</button>
