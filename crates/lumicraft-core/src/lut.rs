@@ -176,6 +176,13 @@ impl LocalLutRef {
         self
     }
 
+    /// V3-11/R4：清掉蒙版范围，回到整图作用（跨照片同步/预设只携带全图 LUT）。
+    #[must_use]
+    pub fn with_no_mask(mut self) -> Self {
+        self.mask_id = None;
+        self
+    }
+
     /// 校验摘要格式、解释与强度范围。
     ///
     /// # Errors

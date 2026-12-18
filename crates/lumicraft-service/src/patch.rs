@@ -51,10 +51,14 @@ pub enum LutPatchSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LutPatch {
-    /// 设置确切引用与强度；零强度保留引用但不生效。
+    /// 设置确切引用与强度；零强度保留引用但不生效。作用范围固定为整图
+    /// （跨照片同步/预设只携带全图 LUT，见审阅 R4）。
     Set(lumicraft_core::LocalLutRef),
-    /// 明确移除目标槽。
+    /// 明确移除目标槽（含其蒙版范围引用）。
     Reset,
+    /// V3-11/R4：源的蒙版 LUT 跨照片不适用——跳过该项，保留目标原槽与范围。
+    /// 与「未选」不同：这是显式选择 LUT 后得到的"不适用"结论，供预检展示。
+    Skip,
 }
 
 /// 同步／预设的胶片选择：按稳定键逐项选中，空集合表示整项未选。
@@ -385,16 +389,17 @@ pub fn select_film_keys(keys: &[String]) -> Result<Vec<&'static str>, PatchError
 
 /// 按显式选择投影 LUT 分支：`Unselected` 不写；`FromSource` 取确认槽，源没有则
 /// 编码为 `Reset`；`Reset` 明确移除。零强度也保留引用，不在这里改强度。
+/// V3-11/R4：源的 LUT 绑定了蒙版时编码为 `Skip`——蒙版 LUT 不能跨照片复用，
+/// 保留目标原槽；全图 LUT 仍可同步（作用范围固定整图）。
 #[must_use]
 pub fn capture_lut(confirmed: &EditDocument, selection: LutPatchSelection) -> Option<LutPatch> {
     match selection {
         LutPatchSelection::Unselected => None,
-        LutPatchSelection::FromSource => Some(
-            confirmed
-                .local_lut
-                .clone()
-                .map_or(LutPatch::Reset, LutPatch::Set),
-        ),
+        LutPatchSelection::FromSource => Some(match confirmed.local_lut.as_ref() {
+            None => LutPatch::Reset,
+            Some(reference) if reference.mask_id.is_some() => LutPatch::Skip,
+            Some(reference) => LutPatch::Set(reference.clone()),
+        }),
         LutPatchSelection::Reset => Some(LutPatch::Reset),
     }
 }
@@ -501,9 +506,12 @@ pub fn apply(
                 reference.validate().map_err(|_| PatchError::InvalidValue {
                     key: LUT_PATCH_KEY.to_string(),
                 })?;
-                after = after.with_local_lut(Some(reference.clone()));
+                // R4：跨照片同步/预设只携带全图 LUT，强制清掉范围引用。
+                let full = reference.clone().with_no_mask();
+                after = after.with_local_lut(Some(full));
             }
             LutPatch::Reset => after = after.with_local_lut(None),
+            LutPatch::Skip => {} // 不适用：保留目标原槽与范围。
         }
     }
     if let Some(film) = &patch.film {

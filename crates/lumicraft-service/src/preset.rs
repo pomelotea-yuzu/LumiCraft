@@ -79,6 +79,7 @@ pub fn patch_fingerprint(patch: &AdjustmentPatch) -> String {
     match &patch.local_lut {
         None => feed(b"lut:none"),
         Some(crate::patch::LutPatch::Reset) => feed(b"lut:reset"),
+        Some(crate::patch::LutPatch::Skip) => feed(b"lut:skip"),
         Some(crate::patch::LutPatch::Set(reference)) => {
             feed(b"lut:set:");
             feed(reference.content_sha256.as_bytes());

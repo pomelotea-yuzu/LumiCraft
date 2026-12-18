@@ -181,15 +181,22 @@ pub fn merge_effective(
                         key: crate::patch::LUT_PATCH_KEY.to_string(),
                     })?;
             }
-            crate::patch::LutPatch::Reset => {}
+            crate::patch::LutPatch::Reset | crate::patch::LutPatch::Skip => {}
         }
-        out.local_lut = match lut {
-            crate::patch::LutPatch::Set(reference) => Some(reference.clone()),
-            crate::patch::LutPatch::Reset => None,
-        };
+        // V3-11/R4：Skip 保留目标原槽与范围（蒙版 LUT 跨照片不适用），其余按原子语义。
+        match lut {
+            crate::patch::LutPatch::Set(reference) => {
+                out.local_lut = Some(reference.clone().with_no_mask());
+            }
+            crate::patch::LutPatch::Reset => out.local_lut = None,
+            crate::patch::LutPatch::Skip => {} // 保留 out.local_lut 原值。
+        }
         effects.push(EffectRow {
             key: crate::patch::LUT_PATCH_KEY.to_string(),
-            kind: EffectKind::Changed,
+            kind: match lut {
+                crate::patch::LutPatch::Skip => EffectKind::SkippedPaused,
+                _ => EffectKind::Changed,
+            },
             group: None,
         });
     }
