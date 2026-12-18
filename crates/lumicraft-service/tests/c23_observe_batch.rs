@@ -79,6 +79,8 @@ fn batch_claim_and_publish_pair_by_identity_with_monotonic_absolute_time() {
         target_dir: out.clone(),
         target_file: None,
         manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
     };
     let batch = match service.export_begin(&req).unwrap() {
         BatchStart::Accepted(batch) => batch,

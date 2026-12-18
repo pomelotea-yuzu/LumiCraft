@@ -314,6 +314,52 @@ pub fn prod_export_retry(
         .map_or(serde_json::Value::Null, |b| b.wire()))
 }
 
+/// V3-10：手动继续一条未完成队列，只重派未完成项；返回新批次 ID 供任务面板跟踪。
+#[tauri::command]
+pub fn prod_export_continue(
+    app: AppHandle,
+    state: State<'_, ProdState>,
+    batch_id: String,
+) -> Result<serde_json::Value, String> {
+    let id = state
+        .service
+        .export_continue(&batch_id)
+        .map_err(|e| state.fail(e))?;
+    let service = Arc::clone(&state.service);
+    let log_dir = state.log_dir.clone();
+    std::thread::Builder::new()
+        .name(format!("prod-export-continue-{id}"))
+        .spawn(move || {
+            let result = service.export_drive(id);
+            let status = if result.is_ok() { "done" } else { "failed" };
+            let _ = append_line(
+                &log_dir,
+                "production.jsonl",
+                &json!({
+                    "event": "export_continue", "batchId": id, "from": batch_id,
+                    "status": status,
+                })
+                .to_string(),
+            );
+            let _ = app.emit(
+                "prod-export-batch",
+                json!({ "batchId": id, "status": status }),
+            );
+        })
+        .map_err(|_| state.fail(ServiceError::Busy("batch.thread")))?;
+    Ok(json!({ "batchId": id }))
+}
+
+/// V3-10：重开后列出未完成的导出队列，每项带冻结身份与可续跑状态（只读）。
+#[tauri::command]
+pub fn prod_export_unfinished(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let queues = state
+        .service
+        .export_unfinished()
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "queues": queues }))
+}
+
 /// C32 D4：列出并只读核对未闭环的发布尝试。首次进入出片结果区即调用，不依赖旧批次；
 /// 记录不可用时明确返回 `available=false`，不伪装成空结果。
 #[tauri::command]

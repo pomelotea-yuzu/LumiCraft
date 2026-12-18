@@ -33,6 +33,8 @@ impl EditorService {
         reason = "串行驱动按领取/执行/落定/重试四段展开"
     )]
     pub fn export_drive(&self, id: u64) -> Result<ExportBatch, ServiceError> {
+        // V3-10：接纳后先把冻结元数据入档；写档失败不影响出片主流程。
+        self.export_queue_persist_active(id);
         let mut queue: VecDeque<String> = {
             let slot = lock(&self.batch)?;
             let active = slot

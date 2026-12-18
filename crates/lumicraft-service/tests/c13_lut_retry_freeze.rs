@@ -87,6 +87,8 @@ fn request(service: &EditorService, out: &Path) -> BatchExportRequest {
         target_dir: out.to_path_buf(),
         target_file: None,
         manifest_id: None,
+        naming: None,
+        privacy: None,
     }
 }
 

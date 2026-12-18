@@ -186,6 +186,8 @@ impl Fixture {
             target_dir: out.to_path_buf(),
             target_file: None,
             manifest_id: Some(manifest_id),
+            naming: None,
+            privacy: None,
         }
     }
 

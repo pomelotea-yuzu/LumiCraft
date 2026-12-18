@@ -331,6 +331,12 @@ fn whitelist() -> BTreeMap<&'static str, TableShape> {
             "rel_path",
         ]),
     );
+    // V3-10：同步撤销凭据与可继续导出队列。
+    m.insert("sync_undo", shape(&["batch_id", "payload", "created_at"]));
+    m.insert(
+        "export_queue",
+        shape(&["batch_id", "payload", "state", "created_at", "updated_at"]),
+    );
     m
 }
 
@@ -504,7 +510,9 @@ mod tests {
                  CREATE INDEX photo_set_member_order ON photo_set_member (set_id, ordinal);
                  CREATE INDEX photo_set_member_path ON photo_set_member (path_bytes);
                  CREATE INDEX photo_set_member_variant ON photo_set_member (set_id, variant_id);
-                 CREATE TABLE style_meta (kind TEXT NOT NULL, resource_id TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, display_name TEXT NOT NULL DEFAULT '', source_note TEXT NOT NULL DEFAULT '', import_report TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (kind, resource_id));"
+                 CREATE TABLE style_meta (kind TEXT NOT NULL, resource_id TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, display_name TEXT NOT NULL DEFAULT '', source_note TEXT NOT NULL DEFAULT '', import_report TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (kind, resource_id));
+                 CREATE TABLE sync_undo (batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE export_queue (batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);"
             )
             .unwrap();
             conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)

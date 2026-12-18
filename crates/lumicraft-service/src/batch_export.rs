@@ -24,15 +24,32 @@ pub(super) use crate::export_manifest::{digest_bounded, strict_scope_ids};
 use crate::workspace::{MAX_GROUP_ITEMS, Workspace, WorkspaceEntry};
 use crate::{EditorService, ImagingSnapshot, SourceRef};
 
-/// 输出尺寸。只有两档：原尺寸与长边最多 2048。
+/// 输出尺寸。原尺寸、长边 2048 快选，以及 V3-10 可设的最大长边。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OutputSize {
     Original,
     Fit2048,
+    /// 最大长边（像素）。保持比例且不放大；范围在 [`OutputSize::normalize`] 约束。
+    MaxLongEdge(u32),
 }
 
 impl OutputSize {
+    /// 最大长边的合法下限与上限。低于下限等同 2048 快选，高于上限拒绝。
+    pub const MIN_LONG_EDGE: u32 = 64;
+    pub const MAX_LONG_EDGE: u32 = 16_384;
+
+    /// 归一化非法值：越界时回落到 2048 快选（提交前由预检另行说明）。
+    #[must_use]
+    pub const fn normalize(self) -> Self {
+        match self {
+            Self::MaxLongEdge(edge) if edge < Self::MIN_LONG_EDGE || edge > Self::MAX_LONG_EDGE => {
+                Self::Fit2048
+            }
+            other => other,
+        }
+    }
+
     /// 后端唯一接受的目标规格。
     #[must_use]
     pub const fn render_target(self) -> RenderTarget {
@@ -42,14 +59,28 @@ impl OutputSize {
                 width: 2048,
                 height: 2048,
             },
+            Self::MaxLongEdge(edge) => RenderTarget::Fit {
+                width: edge,
+                height: edge,
+            },
         }
     }
 
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Original => "original",
             Self::Fit2048 => "fit2048",
+            Self::MaxLongEdge(_) => "maxLongEdge",
+        }
+    }
+
+    /// 给 Wire 与持久化的稳定规格串，含具体长边值。
+    #[must_use]
+    pub fn spec_string(self) -> String {
+        match self {
+            Self::MaxLongEdge(edge) => format!("maxLongEdge:{edge}"),
+            other => other.as_str().to_string(),
         }
     }
 }
@@ -65,6 +96,38 @@ pub enum ExportScope {
     All,
     /// C22 D3：显式「导出星标」。只按服务侧本组星标有序集合展开，不收客户端 ID。
     Stars,
+}
+
+/// V3-10 命名规则：原文件名（可加前后缀）或按清单顺序连续编号。序号在预检按清单位置
+/// 生成、提交时冻结，跳过或重试不重新编号。只产出目标目录内的单个文件名。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "mode")]
+pub enum NamingSpec {
+    /// 原文件名，附可选前后缀。
+    Original {
+        #[serde(default)]
+        prefix: String,
+        #[serde(default)]
+        suffix: String,
+    },
+    /// 连续编号：前缀 + 序号 + 后缀（序号从 `start` 起，宽度补零）。
+    Sequence {
+        #[serde(default)]
+        prefix: String,
+        #[serde(default)]
+        suffix: String,
+        #[serde(default = "default_start")]
+        start: u64,
+        #[serde(default = "default_digits")]
+        digits: u8,
+    },
+}
+
+fn default_start() -> u64 {
+    1
+}
+fn default_digits() -> u8 {
+    3
 }
 
 /// 一次导出的接纳请求。路径只来自服务侧清单，前端只给 ID 与目标目录。
@@ -124,6 +187,12 @@ pub struct BatchExportRequest {
     /// FIX05：所选／整组必须带已展示的一次性清单 ID；当前范围不用。
     #[serde(default)]
     pub manifest_id: Option<u64>,
+    /// V3-10：命名规则；缺省沿用原文件名（兼容旧调用）。
+    #[serde(default)]
+    pub naming: Option<NamingSpec>,
+    /// V3-10：隐私策略；缺省为移除全部来源元数据。
+    #[serde(default)]
+    pub privacy: Option<crate::export_privacy::PrivacySpec>,
 }
 
 /// 冻结后的单项票；所有字段在接纳后不再变化。
@@ -476,6 +545,76 @@ pub(super) fn allocate_names(entries: &[WorkspaceEntry], extension: &str) -> Vec
         .collect()
 }
 
+/// V3-10：按命名规则生成整批文件名。序号按清单位置生成、提交时冻结；跳过或重试
+/// 不重新编号。结果只含目标目录内的单个文件名，扩展名由格式决定。
+pub(super) fn allocate_named(
+    entries: &[WorkspaceEntry],
+    extension: &str,
+    naming: Option<&NamingSpec>,
+) -> Vec<String> {
+    let default_names = allocate_names(entries, extension);
+    let Some(spec) = naming else {
+        return default_names;
+    };
+    let mut used = std::collections::BTreeSet::new();
+    match spec {
+        NamingSpec::Original { prefix, suffix } => default_names
+            .into_iter()
+            .map(|name| {
+                let stem = name
+                    .strip_suffix(&format!(".{extension}"))
+                    .unwrap_or(&name)
+                    .to_string();
+                let stem = format!("{prefix}{stem}{suffix}");
+                let stem = safe_stem(&stem);
+                let candidate = format!("{stem}.{extension}");
+                // 前后缀后若重名，加可见序号避开；保留自然名优先者。
+                if used.insert(candidate.clone()) {
+                    candidate
+                } else {
+                    let mut n = 2;
+                    loop {
+                        let alt = format!("{stem}-{n}.{extension}");
+                        if used.insert(alt.clone()) {
+                            break alt;
+                        }
+                        n += 1;
+                    }
+                }
+            })
+            .collect(),
+        NamingSpec::Sequence {
+            prefix,
+            suffix,
+            start,
+            digits,
+        } => {
+            let width = (*digits).clamp(1, 8) as usize;
+            entries
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    let ordinal = start.saturating_add(index as u64);
+                    let stem = safe_stem(&format!("{prefix}{ordinal:0width$}{suffix}"));
+                    let candidate = format!("{stem}.{extension}");
+                    if used.insert(candidate.clone()) {
+                        candidate
+                    } else {
+                        let mut n = 2;
+                        loop {
+                            let alt = format!("{stem}-{n}.{extension}");
+                            if used.insert(alt.clone()) {
+                                break alt;
+                            }
+                            n += 1;
+                        }
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn failed_ticket(
     entry: &WorkspaceEntry,
@@ -696,6 +835,57 @@ mod tests {
         assert!(retryable(&disk));
         let encode = ServiceError::Io(IoError::new(Stage::Encode, IoErrorCode::EncodeFailed));
         assert!(!retryable(&encode));
+    }
+
+    #[test]
+    fn v310_sequence_naming_freezes_ordinal_and_supports_padding() {
+        let entries = vec![
+            entry("1", "a.png"),
+            entry("2", "b.jpg"),
+            entry("3", "c.png"),
+        ];
+        let spec = NamingSpec::Sequence {
+            prefix: "trip_".into(),
+            suffix: "_s".into(),
+            start: 5,
+            digits: 3,
+        };
+        let names = allocate_named(&entries, "png", Some(&spec));
+        assert_eq!(
+            names,
+            vec!["trip_005_s.png", "trip_006_s.png", "trip_007_s.png"]
+        );
+    }
+
+    #[test]
+    fn v310_original_naming_adds_prefix_suffix_and_keeps_extension() {
+        let entries = vec![entry("1", "a.png"), entry("2", "b.jpg")];
+        let spec = NamingSpec::Original {
+            prefix: "x-".into(),
+            suffix: "-edit".into(),
+        };
+        let names = allocate_named(&entries, "png", Some(&spec));
+        assert_eq!(names, vec!["x-a-edit.png", "x-b-edit.png"]);
+    }
+
+    #[test]
+    fn v310_max_long_edge_normalizes_out_of_range() {
+        assert_eq!(OutputSize::MaxLongEdge(0).normalize(), OutputSize::Fit2048);
+        assert_eq!(
+            OutputSize::MaxLongEdge(99_999).normalize(),
+            OutputSize::Fit2048
+        );
+        assert_eq!(
+            OutputSize::MaxLongEdge(2048).normalize(),
+            OutputSize::MaxLongEdge(2048)
+        );
+        assert_eq!(
+            OutputSize::MaxLongEdge(2048).render_target(),
+            RenderTarget::Fit {
+                width: 2048,
+                height: 2048
+            }
+        );
     }
 
     #[test]

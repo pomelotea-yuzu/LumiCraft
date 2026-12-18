@@ -82,3 +82,38 @@ test("旧批查询迟到不覆盖当前批，焦点与保存状态不被抢占",
     globalThis.clearTimeout = originalClear;
   }
 });
+
+test("V3-10 同步完成显示撤销本批，未完成导出队列可读列出", async () => {
+  const doc = fakeDom();
+  const invoke = async (cmd) => {
+    if (cmd === "prod_sync_undo") return { batchId: "sync-7", undone: 2 };
+    if (cmd === "prod_export_unfinished") {
+      return {
+        queues: [{ batchId: "export-3", items: [
+          { state: "published" }, { state: "failed" }, { state: "notRun" },
+        ] }],
+      };
+    }
+    return {};
+  };
+  let statusText = "";
+  const controller = createTaskController({
+    document: doc, invoke, status(t) { statusText = t; }, fail() {},
+  });
+  // 同步完成批次：撤销按钮可见。
+  controller.show({ kind: "sync", batch: {
+    batchId: 7, done: true, stopped: false,
+    items: [{ photoId: "a", status: "saved" }],
+  }, generation: controller.generation() });
+  assert.equal(doc.node("task-undo").hidden, false);
+  assert.equal(doc.node("task-stop").hidden, true);
+  doc.node("task-undo").fire("click");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(statusText.includes("撤销同步批次"), "撤销本批有明确反馈");
+
+  // 未完成队列：列出未完成项数。
+  await controller.loadUnfinished();
+  assert.equal(doc.node("task-unfinished").hidden, false);
+  assert.ok(doc.node("task-unfinished").children[0].children[0].textContent.includes("未完成 2 项"));
+});

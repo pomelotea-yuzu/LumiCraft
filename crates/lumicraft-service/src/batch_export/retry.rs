@@ -467,6 +467,8 @@ impl EditorService {
         }
         let result = active.batch;
         drop(slot);
+        // V3-10：把每项终态写回持久队列；尽力而为，不改变出片结果。
+        self.export_queue_settle_active(&result);
         if result.items.len() > 1 {
             self.reclaim_delivery_residency();
         }

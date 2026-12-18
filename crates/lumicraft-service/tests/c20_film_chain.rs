@@ -126,6 +126,8 @@ fn sync_req(service: &EditorService, targets: Vec<String>, film_keys: Vec<String
         target_variants: Vec::new(),
         lut: LutPatchSelection::default(),
         film: FilmPatchSelection { keys: film_keys },
+        light_color_keys: Vec::new(),
+        segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
     }
 }
 

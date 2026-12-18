@@ -403,6 +403,8 @@ fn official_single_and_retired_manifest_keep_original_warp() {
         target_dir: blocked.clone(),
         target_file: None,
         manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
     };
     let BatchStart::Accepted(batch) = service.export_begin(&request).unwrap() else {
         panic!("清单批项未接纳");

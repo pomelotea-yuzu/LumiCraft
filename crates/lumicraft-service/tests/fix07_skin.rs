@@ -258,6 +258,8 @@ fn batch_export_accepts_absent_variant_identity_from_first_save() {
         target_dir: out,
         target_file: None,
         manifest_id: None,
+        naming: None,
+        privacy: None,
     };
     let accepted = match service.export_begin(&request).unwrap() {
         BatchStart::Accepted(batch) => batch,

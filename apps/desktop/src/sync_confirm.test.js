@@ -92,6 +92,8 @@ test("formal request binds selected variant with exact token and excludes no-rec
   });
   assert.equal(req.targetVariants[0].bindingSha256, "c".repeat(64));
   assert.deepEqual(req.sourceConfirmation, captureSyncSource(context));
+  assert.deepEqual(req.film, { keys: [] });
+  assert.deepEqual(req.lightColorKeys, []);
 
   // 无档目标：显式 noRecord，不带方案头。
   const noRecordRows = [
@@ -106,4 +108,43 @@ test("formal request binds selected variant with exact token and excludes no-rec
     buildFormalSyncRequest(base, { ...captureSyncSource(context), bindingSha256: "" }, presented.rows, {}, ["k"]),
     null,
   );
+});
+
+test("formal request splits light-color keys from scalar and film keys", () => {
+  const base = {
+    workspaceId: "w1",
+    sourcePhotoId: "p1",
+    targetIds: ["p2"],
+  };
+  const rows = [
+    { photoId: "p2", status: "noRecord", bindingSha256: "c".repeat(64), variants: [] },
+  ];
+  const req = buildFormalSyncRequest(
+    base,
+    captureSyncSource(context),
+    rows,
+    {},
+    ["tone.contrast", "light.band.red", "light.group.curves", "style.film_grain"],
+  );
+  assert.deepEqual(req.keys, ["tone.contrast"]);
+  assert.deepEqual(req.lightColorKeys, ["light.band.red", "light.group.curves"]);
+  assert.deepEqual(req.film, { keys: ["style.film_grain"] });
+});
+
+test("formal request carries segment sync options and allows segments-only sync", () => {
+  const base = { workspaceId: "w1", sourcePhotoId: "p1", targetIds: ["p2"] };
+  const rows = [
+    { photoId: "p2", status: "noRecord", bindingSha256: "c".repeat(64), variants: [] },
+  ];
+  const req = buildFormalSyncRequest(
+    base,
+    captureSyncSource(context),
+    rows,
+    {},
+    [],
+    { rawDevelop: true, geometry: false },
+  );
+  assert.ok(req, "只勾段同步也应成请求");
+  assert.deepEqual(req.keys, []);
+  assert.deepEqual(req.segments, { rawDevelop: true, geometry: false });
 });

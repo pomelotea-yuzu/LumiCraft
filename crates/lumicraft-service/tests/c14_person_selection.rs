@@ -520,6 +520,8 @@ fn presets_and_sync_never_carry_person_region() {
             target_variants: Vec::new(),
             lut: LutPatchSelection::Unselected,
             film: lumicraft_service::patch::FilmPatchSelection::default(),
+            light_color_keys: Vec::new(),
+            segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
         })
         .unwrap();
     service.sync_drive(job.id).unwrap();
@@ -703,6 +705,8 @@ fn compatible_single_and_batch_freeze_person_and_lut_together() {
         target_dir: out.clone(),
         target_file: None,
         manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
     };
     let accepted = match service.export_begin(&request).unwrap() {
         BatchStart::Accepted(batch) => batch,
@@ -797,6 +801,8 @@ fn batch_rejects_item_with_missing_person_object_but_keeps_valid_item() {
         target_dir: out.clone(),
         target_file: None,
         manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
     };
     let accepted = match service.export_begin(&request).unwrap() {
         BatchStart::Accepted(batch) => batch,

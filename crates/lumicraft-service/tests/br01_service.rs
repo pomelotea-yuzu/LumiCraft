@@ -153,6 +153,8 @@ fn frozen_fit2048_png_is_the_accepted_snapshot_not_a_later_draft() {
         target_dir: out.clone(),
         target_file: None,
         manifest_id: None,
+        naming: None,
+        privacy: None,
     };
     let BatchStart::Accepted(batch) = service.export_begin(&req).unwrap() else {
         panic!("导出应被接纳");

@@ -105,6 +105,12 @@ pub use curation::{
     PhotoSetMemberRecord, PhotoSetRecord,
 };
 
+mod batch_ops;
+pub(crate) use batch_ops::{BATCH_OPS_SCHEMA_SQL, QueueState};
+pub use batch_ops::{
+    ExportQueueRecord, QueueItem, QueueItemState, SyncUndoRecord, UndoAction, UndoEntry,
+};
+
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///
 /// 路径是**已解析符号链接后的绝对路径**的原生字节，不用有损显示字符串：同一个文件从
@@ -632,6 +638,9 @@ impl Archive {
         // V3-09：风格目录元数据表幂等补齐；新库与升级库都走到这里。
         conn.execute_batch(style_catalog::STYLE_META_SCHEMA_SQL)
             .map_err(|_| ArchiveError::Init("ensure_style_meta"))?;
+        // V3-10：同步撤销与导出队列表幂等补齐；已是当前版本、跳过迁移的库也走到这里。
+        conn.execute_batch(BATCH_OPS_SCHEMA_SQL)
+            .map_err(|_| ArchiveError::Init("ensure_batch_ops"))?;
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|_| ArchiveError::Init("journal_mode"))?;

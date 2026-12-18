@@ -74,6 +74,8 @@ fn export_current(service: &EditorService, out: &Path) {
         target_dir: out.to_path_buf(),
         target_file: None,
         manifest_id: None,
+        naming: None,
+        privacy: None,
     };
     let BatchStart::Accepted(batch) = service.export_begin(&req).unwrap() else {
         panic!("导出应被接纳");

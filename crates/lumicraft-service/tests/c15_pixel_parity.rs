@@ -233,6 +233,8 @@ fn skin_region_frame_matches_frozen_png_at_same_revision() {
         target_dir: out.clone(),
         target_file: Some(target.clone()),
         manifest_id: None,
+        naming: None,
+        privacy: None,
     };
     let BatchStart::Accepted(batch) = service.export_begin(&request).unwrap() else {
         panic!("不该忙");

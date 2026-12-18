@@ -563,6 +563,8 @@ fn batch_freezes_skin_protection_a_after_switching_to_b_with_same_params() {
         target_dir: out.clone(),
         target_file: None,
         manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
     };
     let accepted = match service.export_begin(&request).unwrap() {
         BatchStart::Accepted(batch) => batch,

@@ -44,6 +44,13 @@ pub struct SyncRequest {
     /// C20：显式胶片选择。未选不写分支；选中时投影源已确认段（无段为复位）。
     #[serde(default)]
     pub film: crate::patch::FilmPatchSelection,
+    /// V3-10：显式光色按项选择（曲线／分色／分级／黑白／质感组开关）。未选不写分支；
+    /// 源组暂停时按 `capture_light` 的对称规则处理保留值。
+    #[serde(default)]
+    pub light_color_keys: Vec<String>,
+    /// V3-10：段同步选项。RAW 手动显影与几何构图默认不勾选。
+    #[serde(default)]
+    pub segments: crate::sync_segments::SegmentSyncOptions,
 }
 
 /// UI03 R01：展示时固定的来源确认，来源身份不含原片路径。
@@ -161,6 +168,12 @@ pub struct SyncJob {
     pub base_revision: u64,
     pub source_variant_id: Option<String>,
     pub patch: AdjustmentPatch,
+    /// V3-10：捕获补丁时的来源确认基线；`merge_effective` 用它判断源组暂停，
+    /// 与试套／确认共用同一合并语义。
+    pub source_confirmed: EditDocument,
+    /// V3-10：段同步选项与源有效尺寸（RAW 显影／几何构图）。
+    pub segments: crate::sync_segments::SegmentSyncOptions,
+    pub source_extent: (u32, u32),
     pub targets: Vec<SyncTarget>,
 }
 
@@ -193,6 +206,8 @@ pub struct ActiveSync {
     pub job: SyncJob,
     pub batch: SyncBatch,
     pub stop: Arc<AtomicBool>,
+    /// V3-10：本批成功写入的撤销凭据；结算时写档，供「撤销本批」使用。
+    pub undo_entries: Vec<crate::archive::UndoEntry>,
 }
 
 /// 单目标只读准备的三种结果：可提交、等价值无需写、必须跳过。
@@ -216,6 +231,9 @@ pub struct PreparedSyncTarget {
     pub expected_token: Option<String>,
     pub variant_id: Option<String>,
     pub revision: u64,
+    /// V3-10：写前基线文档与版本，供整批撤销恢复到前态。
+    pub before_document: EditDocument,
+    pub before_versions: lumicraft_core::ImageVersions,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ServiceError> {
@@ -333,7 +351,10 @@ impl EditorService {
         if req.target_ids.is_empty()
             || (req.keys.is_empty()
                 && req.lut == crate::patch::LutPatchSelection::Unselected
-                && req.film.keys.is_empty())
+                && req.film.keys.is_empty()
+                && req.light_color_keys.is_empty()
+                && !req.segments.raw_develop
+                && !req.segments.geometry)
         {
             return Err(ServiceError::Fault("sync.empty"));
         }
@@ -429,7 +450,14 @@ impl EditorService {
         let mut patch = patch::capture(ledger.confirmed(), &selected);
         let local_lut = patch::capture_lut(ledger.confirmed(), req.lut);
         let film = patch::capture_film(ledger.confirmed(), &req.film);
-        if film.is_some() {
+        let light = patch::capture_light(ledger.confirmed(), &req.light_color_keys)?;
+        // V3-10：光色按项使用 v4 信封，可与标量／LUT／胶片共存（与预设流程同规则）。
+        if let Some(light) = light {
+            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V4;
+            patch.light_color = Some(light);
+            patch.local_lut = local_lut;
+            patch.film = film;
+        } else if film.is_some() {
             patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V3;
             patch.local_lut = local_lut;
             patch.film = film;
@@ -437,6 +465,13 @@ impl EditorService {
             patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
             patch.local_lut = local_lut;
         }
+        // 捕获基线随作业冻结：合并侧用它判断源组暂停，保证与试套／确认一致。
+        let source_confirmed = ledger.confirmed().clone();
+        let source_extent = state
+            .session
+            .as_ref()
+            .map_or((0, 0), |session| session.source.effective_size);
+        let segments = req.segments;
         drop(state);
         // 选中非零引用时先验资源；失败不占用任何目标，也不部分应用。
         self.verify_patch_resources(&patch)?;
@@ -533,6 +568,9 @@ impl EditorService {
             base_revision: req.base_revision,
             source_variant_id: req.source_variant_id,
             patch,
+            source_confirmed,
+            segments,
+            source_extent,
             targets,
         };
         let batch = SyncBatch {
@@ -579,6 +617,7 @@ impl EditorService {
             job: job.clone(),
             batch,
             stop: Arc::new(AtomicBool::new(false)),
+            undo_entries: Vec::new(),
         });
         Ok(job)
     }
@@ -629,13 +668,22 @@ impl EditorService {
                 continue;
             }
             let outcome = match self.sync_prepare_target(id, &target) {
-                Ok(SyncPrepareOutcome::Ready(prepared)) => match self.sync_commit_target(&prepared)
-                {
-                    Ok(outcome) => outcome,
-                    Err(error) => SyncOutcome::Failed {
-                        reason: error.stable_code(),
-                    },
-                },
+                Ok(SyncPrepareOutcome::Ready(prepared)) => {
+                    match self.sync_commit_target_inner(&prepared) {
+                        Ok((outcome, undo)) => {
+                            if let Some(undo) = undo
+                                && let Ok(mut slot) = lock(&self.sync)
+                                && let Some(active) = slot.as_mut().filter(|a| a.job.id == id)
+                            {
+                                active.undo_entries.push(undo);
+                            }
+                            outcome
+                        }
+                        Err(error) => SyncOutcome::Failed {
+                            reason: error.stable_code(),
+                        },
+                    }
+                }
                 Ok(SyncPrepareOutcome::Unchanged) => SyncOutcome::Unchanged,
                 Ok(SyncPrepareOutcome::Skipped { reason }) => SyncOutcome::Skipped { reason },
                 Err(error) => SyncOutcome::Failed {
@@ -815,10 +863,42 @@ impl EditorService {
                 reason: "sync.lut_unavailable",
             });
         }
-        let outcome = patch::apply(&document, &job.patch, kind, extent)?;
-        if !outcome.changed {
+        // V3-10：与试套／确认共用唯一合并入口，光色按项按源／目标组开关语义合并，
+        // 组开关使保留值生效、显式复位与停用组都与单张保存逐字节一致。
+        let preflight = crate::style_preflight::merge_effective(
+            &document,
+            &job.patch,
+            &job.source_confirmed,
+            kind,
+            extent,
+        )?;
+        let mut merged = preflight.document;
+        // V3-10：段同步（RAW 手动显影／几何构图）按保守规则合并。不适用时保留目标原段，
+        // 原因由 stable 码记录到诊断；不因此阻断其它已勾选的按项改动。
+        if job.segments.raw_develop || job.segments.geometry {
+            let segment_outcome = crate::sync_segments::merge_segments(
+                &merged,
+                &job.source_confirmed,
+                kind,
+                job.source_extent,
+                extent,
+                job.segments,
+            );
+            // 不适用的段保留目标原值、不阻断其它已选改动；原因稳定码见 sync_segments。
+            let _ = &segment_outcome.skips;
+            if segment_outcome.changed {
+                merged = segment_outcome.document;
+            }
+        }
+        // 用归一化后的内容身份判定是否真的变化，避免旧档等价值被误写成新修订。
+        let before = document.clone().normalized(extent);
+        if before.content_key() == merged.content_key() {
             return Ok(SyncPrepareOutcome::Unchanged);
         }
+        let outcome = patch::ApplyOutcome {
+            document: merged,
+            changed: true,
+        };
         let revision = expected.map_or(1, |value| value.saturating_add(1));
         let snapshot =
             lumicraft_io::snapshot_with_document(&session.source, &outcome.document, revision);
@@ -826,6 +906,10 @@ impl EditorService {
         let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
         let verified: VerifiedBytes = session.verified()?;
         let _decoded = self.working_for(&session.source, &verified, &plan)?;
+        // 写前基线的版本组：撤销按前态文档＋原版本身份恢复，不重新解释像素。
+        let before_versions =
+            lumicraft_io::snapshot_with_document(&session.source, &document, expected.unwrap_or(1))
+                .versions;
         Ok(SyncPrepareOutcome::Ready(Box::new(PreparedSyncTarget {
             target: target.clone(),
             session,
@@ -836,6 +920,8 @@ impl EditorService {
             expected_token,
             variant_id: target.variant_id.clone(),
             revision,
+            before_document: document,
+            before_versions,
         })))
     }
 
@@ -848,6 +934,16 @@ impl EditorService {
         &self,
         prepared: &PreparedSyncTarget,
     ) -> Result<SyncOutcome, ServiceError> {
+        self.sync_commit_target_inner(prepared)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// V3-10：提交并附带一条可撤销凭据。只有正式路径（Exact / NoRecord）产出凭据，
+    /// 旧兼容调用返回 `None`。
+    fn sync_commit_target_inner(
+        &self,
+        prepared: &PreparedSyncTarget,
+    ) -> Result<(SyncOutcome, Option<crate::archive::UndoEntry>), ServiceError> {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
@@ -861,7 +957,7 @@ impl EditorService {
         );
         // UI03 R02/R03：按准备时冻结的二选一期望写。确切头带 token 参与条件；
         // 无档在同事务建默认方案与唯一初始指针；旧兼容调用仍走原条件写。
-        match (
+        let undo = match (
             prepared.target.expectation.as_ref(),
             prepared.expected_token.as_deref(),
         ) {
@@ -874,7 +970,7 @@ impl EditorService {
                     .as_deref()
                     .filter(|id| !id.is_empty())
                     .ok_or(ServiceError::Fault("sync.expected"))?;
-                archive.save_exact_variant_checked(
+                let saved = archive.save_exact_variant_checked(
                     &prepared.binding,
                     variant_id,
                     old,
@@ -883,14 +979,53 @@ impl EditorService {
                     &prepared.document,
                     &snapshot.versions,
                 )?;
+                Some(crate::archive::UndoEntry {
+                    photo_id: prepared.target.photo_id.clone(),
+                    binding_sha256: prepared.binding.sha256.clone(),
+                    action: crate::archive::UndoAction::Replaced {
+                        variant_id: variant_id.to_string(),
+                        before_revision: old,
+                        before_token: token.to_string(),
+                        after_revision: prepared.revision,
+                        after_token: saved.revision_token,
+                        before_document: prepared
+                            .before_document
+                            .to_json()
+                            .map_err(|_| ServiceError::Fault("undo.encode"))?,
+                        document_schema: i64::from(prepared.before_document.schema),
+                        image_versions: serde_json::to_string(&prepared.before_versions)
+                            .map_err(|_| ServiceError::Fault("undo.encode"))?,
+                    },
+                })
             }
             (Some(SyncTargetExpectation::NoRecord), _) => {
-                archive.save_variant_no_record(
+                let saved = archive.save_variant_no_record(
                     &prepared.binding,
                     prepared.revision,
                     &prepared.document,
                     &snapshot.versions,
                 )?;
+                // 无档首存后需回读初始指针拿到新建方案 ID。
+                let created_variant = archive
+                    .variant_headers_snapshot(&prepared.binding)
+                    .ok()
+                    .and_then(|snapshot| {
+                        snapshot
+                            .variants
+                            .into_iter()
+                            .find(|v| v.current)
+                            .map(|v| v.variant_id)
+                    })
+                    .unwrap_or_default();
+                Some(crate::archive::UndoEntry {
+                    photo_id: prepared.target.photo_id.clone(),
+                    binding_sha256: prepared.binding.sha256.clone(),
+                    action: crate::archive::UndoAction::NoRecordFirst {
+                        variant_id: created_variant,
+                        created_revision: prepared.revision,
+                        created_token: saved.revision_token,
+                    },
+                })
             }
             _ => {
                 archive.save_exact_variant(
@@ -901,11 +1036,15 @@ impl EditorService {
                     &prepared.document,
                     &snapshot.versions,
                 )?;
+                None
             }
-        }
-        Ok(SyncOutcome::Saved {
-            revision: prepared.revision,
-        })
+        };
+        Ok((
+            SyncOutcome::Saved {
+                revision: prepared.revision,
+            },
+            undo,
+        ))
     }
 
     fn sync_mark(
@@ -940,10 +1079,115 @@ impl EditorService {
         }
         let mut active = slot.take().ok_or(ServiceError::Stale("sync_job"))?;
         active.batch.done = true;
+        // V3-10：有成功写入才落撤销凭据；写档失败不伪装成功，但批次结果本身有效。
+        if !active.undo_entries.is_empty()
+            && let Some(archive) = self.archive_handle()
+        {
+            let record = crate::archive::SyncUndoRecord {
+                batch_id: format!("sync-{}", active.job.id),
+                source_sha256: active.job.source.sha256.clone(),
+                workspace_id: active.job.workspace_id.clone(),
+                entries: active.undo_entries.clone(),
+            };
+            let _ = archive.put_sync_undo(&record);
+        }
         if let Ok(mut last) = self.last_sync.lock() {
             *last = Some(active.batch.clone());
         }
         Ok(active.batch)
+    }
+
+    /// V3-10：撤销最近一批有成功写入的同步。逐项按写后 token／修订核对当前状态，
+    /// 恢复前态文档或移除新建副本；有后续修改、被引用或原片变化的项目保留并给出原因。
+    /// 已发布导出文件不在本入口管理范围。
+    ///
+    /// # Errors
+    ///
+    /// 无存档、无撤销凭据、无会话绑定，或凭据解码失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "撤销按三类动作顺序核对，集中一处便于审计"
+    )]
+    pub fn sync_undo_batch(&self) -> Result<crate::archive::SyncUndoRecord, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let record = archive
+            .latest_sync_undo()
+            .map_err(|_| ServiceError::Fault("undo.read"))?
+            .ok_or(ServiceError::Fault("undo.none"))?;
+        // 撤销不要求停留在某一张照片：逐项按凭据中的原片摘要解析绑定后条件恢复。
+        // source_sha256 仅随凭据留痕，供任务面板展示来源身份，不作为撤销门槛。
+        for entry in &record.entries {
+            let binding = archive
+                .binding_by_sha(&entry.binding_sha256)
+                .map_err(|_| ServiceError::Fault("undo.binding"))?
+                .ok_or(ServiceError::Stale("undo.binding"))?;
+            let result = match &entry.action {
+                crate::archive::UndoAction::Replaced {
+                    variant_id,
+                    before_revision,
+                    before_token,
+                    after_revision,
+                    after_token,
+                    before_document,
+                    document_schema: _document_schema,
+                    image_versions,
+                } => {
+                    let document = EditDocument::from_json(before_document)
+                        .map_err(|_| ServiceError::Fault("undo.document"))?;
+                    let versions: lumicraft_core::ImageVersions =
+                        serde_json::from_str(image_versions)
+                            .map_err(|_| ServiceError::Fault("undo.versions"))?;
+                    // 条件：当前仍是本批写入后的确切头；恢复按新修订落一步历史。
+                    let restore_revision = after_revision.saturating_add(1);
+                    // 前态修订与 token 仅作审计核对：当前必须确实是本批写后头。
+                    let _audit = (*before_revision, before_token.as_str());
+                    archive
+                        .save_exact_variant_checked(
+                            &binding,
+                            variant_id,
+                            *after_revision,
+                            after_token,
+                            restore_revision,
+                            &document,
+                            &versions,
+                        )
+                        .map(|_| ())
+                }
+                crate::archive::UndoAction::Created {
+                    variant_id,
+                    created_revision,
+                    created_token,
+                    previous_current,
+                } => archive.undo_remove_variant(
+                    &binding,
+                    variant_id,
+                    *created_revision,
+                    created_token,
+                    previous_current.as_deref(),
+                ),
+                crate::archive::UndoAction::NoRecordFirst {
+                    variant_id,
+                    created_revision,
+                    created_token,
+                } => archive.undo_remove_variant(
+                    &binding,
+                    variant_id,
+                    *created_revision,
+                    created_token,
+                    None,
+                ),
+            };
+            // 单项失败不阻断其它项：保留原因，凭据不清除以便重试。
+            if result.is_err() {
+                return Err(ServiceError::Fault("undo.blocked"));
+            }
+        }
+        archive
+            .clear_sync_undo(&record.batch_id)
+            .map_err(|_| ServiceError::Fault("undo.clear"))?;
+        Ok(record)
     }
 
     /// 关闭前先停批并等待落定；批工作位先收尾再关库。

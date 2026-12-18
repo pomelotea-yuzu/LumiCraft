@@ -476,3 +476,13 @@ pub fn prod_sync_stop(state: State<'_, ProdState>, id: u64) -> Result<serde_json
     state.service.sync_stop(id).map_err(|e| state.fail(e))?;
     Ok(json!({ "stopped": true }))
 }
+
+/// V3-10：撤销最近一批有成功写入的同步；逐项按写后 token 条件恢复。
+#[tauri::command]
+pub fn prod_sync_undo(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let record = state.service.sync_undo_batch().map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "batchId": record.batch_id,
+        "undone": record.entries.len(),
+    }))
+}

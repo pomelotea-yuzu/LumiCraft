@@ -145,6 +145,8 @@ fn c22_03_star_manifest_binds_generation_and_scope_kind() {
         target_dir: dir.join("out"),
         target_file: None,
         manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
     };
     std::fs::create_dir_all(&req.target_dir).unwrap();
     match service.export_begin(&req) {
@@ -252,6 +254,8 @@ fn c22_05_stop_choice_does_not_treat_a_held_worker_as_settled() {
             target_dir: target_dir.clone(),
             target_file: None,
             manifest_id: Some(manifest.manifest_id),
+            naming: None,
+            privacy: None,
         })
         .unwrap()
     else {

@@ -6323,7 +6323,11 @@ document.getElementById("c10-confirm").addEventListener("click", () => {
 });
 
 async function runSync(req, targetCount) {
-  const hasKeys = (req?.keys ?? []).length > 0 || (req?.film?.keys ?? []).length > 0;
+  const hasSegments = req?.segments?.rawDevelop === true || req?.segments?.geometry === true;
+  const hasKeys = (req?.keys ?? []).length > 0
+    || (req?.film?.keys ?? []).length > 0
+    || (req?.lightColorKeys ?? []).length > 0
+    || hasSegments;
   if (!req || !hasKeys) {
     status("未勾选调整项，未启动同步");
     return;

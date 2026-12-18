@@ -236,6 +236,8 @@ fn c26_02_variants_are_independent_and_late_commands_are_refused() {
         target_dir: export_out,
         target_file: None,
         manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
     };
     let lumicraft_service::batch_export::BatchStart::Accepted(batch) =
         service.export_begin(&export).unwrap()
@@ -286,6 +288,8 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         target_variants: Vec::new(),
         film: lumicraft_service::patch::FilmPatchSelection::default(),
         lut: lumicraft_service::LutPatchSelection::default(),
+        light_color_keys: Vec::new(),
+        segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
     };
     // 展示后目标修订推进：仍按原预期条件写入，冲突不覆盖。
     request.target_variants.push(SyncTargetChoice {
@@ -320,6 +324,8 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         target_dir: out.clone(),
         target_file: None,
         manifest_id: None,
+        naming: None,
+        privacy: None,
     };
     assert_eq!(
         service.export_begin(&export).unwrap_err().stable_code(),

@@ -2,10 +2,10 @@
 use super::{
     ActiveBatch, Arc, AtomicBool, BatchExportRequest, BatchItem, BatchItemState, BatchStart,
     EditDocument, EditorService, ExportBatch, ExportScope, ExportTicket, FrozenArchive,
-    ImagingSnapshot, Lookup, MAX_TICKET_METADATA_BYTES, Ordering, PathBuf, PreparedItem,
-    PreparedSource, ServiceError, SourceBinding, StrictFrozenRow, StrictHeader, StrictRequest,
-    WorkspaceEntry, allocate_names, digest_bounded, failed_ticket, lock, resolve_scope,
-    snapshot_json_len, strict_scope_ids, verify_current_identity, warp_metadata_len,
+    ImagingSnapshot, Lookup, MAX_TICKET_METADATA_BYTES, Ordering, OutputSize, PathBuf,
+    PreparedItem, PreparedSource, ServiceError, SourceBinding, StrictFrozenRow, StrictHeader,
+    StrictRequest, WorkspaceEntry, allocate_named, digest_bounded, failed_ticket, lock,
+    resolve_scope, snapshot_json_len, strict_scope_ids, verify_current_identity, warp_metadata_len,
 };
 #[cfg(test)]
 use crate::export_probe::ExportProbePoint;
@@ -18,6 +18,12 @@ impl EditorService {
     /// 无会话、无存档、令牌过期、范围为空或越组、目录非法、已有批次在跑。
     #[allow(clippy::too_many_lines)]
     pub fn export_begin(&self, req: &BatchExportRequest) -> Result<BatchStart, ServiceError> {
+        // V3-10：非法长边在提交前说明，不用回落到别的规格冒充成功。
+        if let OutputSize::MaxLongEdge(edge) = req.size
+            && !(OutputSize::MIN_LONG_EDGE..=OutputSize::MAX_LONG_EDGE).contains(&edge)
+        {
+            return Err(ServiceError::Fault("export.size.invalid"));
+        }
         // C22 D4/R18：退出意图先赢则拒绝新票；与装批短仲裁共用同一状态。
         self.require_exit_admission()?;
         if !matches!(req.scope, ExportScope::Current) {
@@ -114,7 +120,7 @@ impl EditorService {
         let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
         let frozen: FrozenArchive = archive.frozen_rows(&paths)?;
 
-        let names = allocate_names(&entries, req.format.extension());
+        let names = allocate_named(&entries, req.format.extension(), req.naming.as_ref());
         let mut metadata = 0usize;
         let mut tickets = Vec::with_capacity(entries.len());
         for (entry, file_name) in entries.iter().zip(names) {
@@ -619,7 +625,7 @@ impl EditorService {
         #[cfg(test)]
         self.probe_wait(ExportProbePoint::ManifestFrozenBeforeInstall);
         let mut frozen_iter = frozen.into_iter();
-        let names = allocate_names(&entries, req.format.extension());
+        let names = allocate_named(&entries, req.format.extension(), req.naming.as_ref());
         let mut metadata = 0usize;
         let mut tickets = Vec::with_capacity(entries.len());
         for (index, (entry, file_name)) in entries.iter().zip(names).enumerate() {

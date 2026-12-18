@@ -479,7 +479,7 @@ impl EditorService {
                 self.write_export_bands(frozen.format, &source, band, &mut staged, faults)?;
                 receipt
             }
-            OutputSize::Fit2048 => {
+            OutputSize::Fit2048 | OutputSize::MaxLongEdge(_) => {
                 let active_warp = plan.recipe().has_effective_warp();
                 let lens_stages = SourceStages::of(&plan, &working.image)
                     .map(|stages| stages.with_cancel(&stop_now));

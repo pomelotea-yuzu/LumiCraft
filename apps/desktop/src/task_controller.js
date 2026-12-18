@@ -6,6 +6,8 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
   const panel = doc.getElementById("task-panel");
   const rowsEl = doc.getElementById("task-rows");
   const stopBtn = doc.getElementById("task-stop");
+  const undoBtn = doc.getElementById("task-undo");
+  const unfinishedEl = doc.getElementById("task-unfinished");
   const openBtn = doc.getElementById("task-open");
   const closeBtn = doc.getElementById("task-close");
   const names = new Map();
@@ -50,6 +52,8 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
       rowsEl.append(line);
     }
     stopBtn.hidden = !projected.stoppable;
+    // V3-10：同步批次完成后提供「撤销本批」；导出批次的续跑由「未完成队列」承载。
+    undoBtn.hidden = !(kind === "sync" && batch?.done === true);
   }
 
   /** 单个失败行换目录重试：固定原批/原图/原失败尝试，只提交所选行。 */
@@ -86,9 +90,46 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     timer = setTimeout(tick, 200);
   }
 
+  /** V3-10：重开后列出未完成导出队列，逐批显示可续跑状态（只读）。 */
+  async function loadUnfinished() {
+    if (!unfinishedEl) return;
+    const result = await invoke("prod_export_unfinished");
+    const queues = result?.queues ?? [];
+    unfinishedEl.replaceChildren();
+    unfinishedEl.hidden = queues.length === 0;
+    for (const queue of queues) {
+      const line = doc.createElement("div");
+      line.className = "task-row";
+      const name = doc.createElement("span");
+      name.className = "task-name";
+      const done = queue.items.filter((item) => item.state === "published").length;
+      name.textContent = `${queue.batchId}：未完成 ${queue.items.length - done} 项`;
+      line.append(name);
+      const resume = doc.createElement("button");
+      resume.textContent = "继续导出";
+      resume.addEventListener("click", () => {
+        invoke("prod_export_continue", { batchId: queue.batchId })
+          .then((result) => {
+            status(`已继续导出批次 #${result?.batchId ?? ""}`);
+            return loadUnfinished();
+          })
+          .catch(reportError);
+      });
+      line.append(resume);
+      unfinishedEl.append(line);
+    }
+  }
+
+  undoBtn.addEventListener("click", () => {
+    invoke("prod_sync_undo")
+      .then((result) => status(`已撤销同步批次 ${result?.batchId ?? ""}（${result?.undone ?? 0} 项）`))
+      .catch(reportError);
+  });
+
   openBtn.addEventListener("click", () => {
     panel.hidden = false;
     openBtn.focus();
+    void loadUnfinished().catch(reportError);
   });
   closeBtn.addEventListener("click", () => {
     panel.hidden = true;
@@ -106,6 +147,7 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     rememberName,
     generation: () => generation,
     current: () => current,
+    loadUnfinished,
     reportError,
   };
 }

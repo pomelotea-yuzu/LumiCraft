@@ -150,6 +150,8 @@ fn raw_brush_region_matches_frozen_png_across_tiles() {
         target_dir: out.clone(),
         target_file: Some(target.clone()),
         manifest_id: None,
+        naming: None,
+        privacy: None,
     };
     let BatchStart::Accepted(batch) = service.export_begin(&req).unwrap() else {
         panic!("busy")

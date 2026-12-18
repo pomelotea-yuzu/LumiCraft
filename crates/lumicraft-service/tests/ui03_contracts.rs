@@ -111,6 +111,8 @@ fn formal_sync(
         }],
         lut: lumicraft_service::LutPatchSelection::default(),
         film: lumicraft_service::patch::FilmPatchSelection::default(),
+        light_color_keys: Vec::new(),
+        segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
     }
 }
 
@@ -317,6 +319,8 @@ fn r05_current_export_requires_exact_current_identity() {
         target_dir: out.clone(),
         target_file: None,
         manifest_id: None,
+        naming: None,
+        privacy: None,
     };
 
     // 错当前图：声称 B 是当前，实际当前是 A。
@@ -409,6 +413,8 @@ fn r07_terminal_retry_keeps_other_rows() {
         target_dir: out.clone(),
         target_file: None,
         manifest_id: Some(manifest.manifest_id),
+        naming: None,
+        privacy: None,
     };
     let batch = match service.export_begin(&req).unwrap() {
         BatchStart::Accepted(b) => b,

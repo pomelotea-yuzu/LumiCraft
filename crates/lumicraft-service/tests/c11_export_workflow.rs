@@ -87,6 +87,8 @@ fn request(
         target_dir: target_dir.to_path_buf(),
         target_file: None,
         manifest_id,
+        naming: None,
+        privacy: None,
     }
 }
 

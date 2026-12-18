@@ -49,11 +49,23 @@ export function presentTargets(precheck, selectedChoice) {
  * 构造正式同步请求：来源完整确认 + 逐目标二选一期望（确切头或显式无档）。
  * 不可用／缺绑定时不返回请求（调用方禁用确认）。
  */
-export function buildFormalSyncRequest(base, source, targetRows, choices, keys) {
-  if (!source?.bindingSha256 || !keys?.length || !targetRows?.length) return null;
-  // C20：胶片选择键投影为类型化 film 分支，C05 标量键仍走原 keys。
+export function buildFormalSyncRequest(
+  base,
+  source,
+  targetRows,
+  choices,
+  keys,
+  segments = {},
+) {
+  const hasSegments = segments?.rawDevelop === true || segments?.geometry === true;
+  if (!source?.bindingSha256 || (!keys?.length && !hasSegments) || !targetRows?.length) return null;
+  // C20：胶片选择键投影为类型化 film 分支；V3-10 光色键投影为 lightColorKeys；
+  // C05 标量键仍走原 keys。三者互斥，避免同一键被合并两次。
   const filmKeys = keys.filter((key) => String(key).startsWith("style.film_"));
-  const scalarKeys = keys.filter((key) => !String(key).startsWith("style.film_"));
+  const lightKeys = keys.filter((key) => String(key).startsWith("light."));
+  const scalarKeys = keys.filter(
+    (key) => !String(key).startsWith("style.film_") && !String(key).startsWith("light."),
+  );
   const targetVariants = [];
   for (const row of targetRows) {
     if (row.status === "unavailable" || !row.bindingSha256) return null;
@@ -81,5 +93,10 @@ export function buildFormalSyncRequest(base, source, targetRows, choices, keys) 
     targetVariants,
     keys: scalarKeys,
     film: { keys: filmKeys },
+    lightColorKeys: lightKeys,
+    segments: {
+      rawDevelop: segments?.rawDevelop === true,
+      geometry: segments?.geometry === true,
+    },
   };
 }

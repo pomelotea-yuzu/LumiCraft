@@ -223,6 +223,8 @@ fn frozen_fit_request(service: &EditorService, target_dir: PathBuf) -> BatchExpo
         target_dir,
         target_file: None,
         manifest_id: None,
+        naming: None,
+        privacy: None,
     }
 }
 

@@ -312,6 +312,8 @@ fn export_request(service: &EditorService, dir: &Path, scope: ExportScope) -> Ba
         target_dir: dir.to_path_buf(),
         target_file: None,
         manifest_id,
+        naming: None,
+        privacy: None,
     }
 }
 

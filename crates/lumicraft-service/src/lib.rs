@@ -45,8 +45,12 @@ mod export_exec;
 /// C22 D4 · 默认关闭的领取前真机验证接缝。
 pub mod export_gate;
 pub mod export_manifest;
+/// V3-10 · 导出隐私白名单投影。
+pub mod export_privacy;
 #[cfg(test)]
 mod export_probe;
+/// V3-10 · 可继续导出队列的服务层。
+pub mod export_queue;
 pub mod external;
 pub mod faults;
 /// C20 · 胶片效果的会话编辑入口（草稿／确认／撤销）。
@@ -86,6 +90,8 @@ pub mod skin;
 mod style_catalog_service;
 mod style_preflight;
 pub mod sync;
+/// V3-10 · RAW 显影与几何构图段的按项同步。
+pub mod sync_segments;
 pub mod trace;
 pub mod trial;
 mod variant_flow;

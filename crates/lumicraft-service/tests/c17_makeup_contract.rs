@@ -243,6 +243,8 @@ fn current_batch_freezes_active_makeup_without_reading_live_slot() {
         target_dir: out.clone(),
         target_file: None,
         manifest_id: None,
+        naming: None,
+        privacy: None,
     };
     let BatchStart::Accepted(batch) = service.export_begin(&req).unwrap() else {
         panic!("带活跃美妆的当前图必须接纳");
