@@ -178,6 +178,34 @@ export function createManualMaskPanel({
       );
     },
 
+    /** 设置组件的组合运算（add/subtract/intersect）。 */
+    setComponentBlend(maskId, componentId, blend) {
+      return apply(
+        updateMask(segment(), maskId, (m) => {
+          const component = (m.components ?? []).find((c) => c.id === componentId);
+          if (component) component.blend = blend;
+          return m;
+        }),
+      );
+    },
+
+    /** 反选单个组件。 */
+    invertComponent(maskId, componentId) {
+      return apply(
+        updateMask(segment(), maskId, (m) => {
+          const component = (m.components ?? []).find((c) => c.id === componentId);
+          if (component) component.inverted = !component.inverted;
+          return m;
+        }),
+      );
+    },
+
+    /** 调整笔刷半径（含快捷键 [ ] 调用），钳在 [1, 512]。 */
+    nudgeBrushSize(delta) {
+      state.brush.radius = Math.max(1, Math.min(512, state.brush.radius + delta));
+      return state.brush.radius;
+    },
+
     /** 面板列表视图模型（供 DOM 渲染）。 */
     viewModel() {
       const seg = segment();

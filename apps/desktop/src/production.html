@@ -573,6 +573,15 @@
               <button id="range-cancel" type="button" disabled>取消</button>
             </div>
             <p class="tool-hint" id="range-hint" hidden></p>
+            <div class="tool-row" id="mask-brush-row">
+              <label>笔刷半径 <output id="mask-brush-size">12</output>
+                <input id="mask-brush-radius" type="range" min="1" max="512" step="1" value="12" aria-label="蒙版笔刷半径" />
+              </label>
+              <select id="mask-brush-presets" aria-label="画笔预设"><option value="">预设…</option></select>
+              <button id="mask-brush-save" type="button">保存预设</button>
+              <button id="mask-brush-delete" type="button">删除预设</button>
+            </div>
+            <p class="tool-hint">按 [ ] 调整笔刷大小；空格临时平移。</p>
           </fieldset>
           <div id="region-list" role="listbox" aria-label="局部选区"></div>
           <div class="tool-row" id="region-actions">

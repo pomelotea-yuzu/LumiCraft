@@ -1690,6 +1690,11 @@ const maskPanelEl = {
   rangeConfirm: document.getElementById("range-confirm"),
   rangeCancel: document.getElementById("range-cancel"),
   rangeHint: document.getElementById("range-hint"),
+  brushRadius: document.getElementById("mask-brush-radius"),
+  brushSize: document.getElementById("mask-brush-size"),
+  presets: document.getElementById("mask-brush-presets"),
+  presetSave: document.getElementById("mask-brush-save"),
+  presetDelete: document.getElementById("mask-brush-delete"),
 };
 
 const maskPanel = createManualMaskPanel({
@@ -1737,6 +1742,48 @@ function renderMaskPanel() {
       renderMaskPanel();
     });
     row.append(label);
+    // V3-11：选中蒙版展开组件列表（启停/组合/反选/删除）。
+    if (mask.selected && mask.components.length) {
+      const box = document.createElement("div");
+      box.className = "mask-components";
+      for (const comp of mask.components) {
+        const line = document.createElement("div");
+        line.className = "mask-component";
+        line.dataset.componentId = String(comp.id);
+        const info = document.createElement("span");
+        info.textContent = `#${comp.id} ${comp.kind} · ${comp.blend}${comp.inverted ? " · 反选" : ""}${comp.enabled ? "" : " · 停用"}`;
+        line.append(info);
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.textContent = comp.enabled ? "停用" : "启用";
+        toggle.addEventListener("click", () => {
+          void maskPanel.toggleComponent(mask.id, comp.id).then(renderMaskPanel);
+        });
+        const blend = document.createElement("button");
+        blend.type = "button";
+        blend.textContent = "组合";
+        blend.title = "切换添加/减去/相交";
+        blend.addEventListener("click", () => {
+          const next = comp.blend === "add" ? "subtract" : comp.blend === "subtract" ? "intersect" : "add";
+          void maskPanel.setComponentBlend(mask.id, comp.id, next).then(renderMaskPanel);
+        });
+        const invert = document.createElement("button");
+        invert.type = "button";
+        invert.textContent = "反选";
+        invert.addEventListener("click", () => {
+          void maskPanel.invertComponent(mask.id, comp.id).then(renderMaskPanel);
+        });
+        const del = document.createElement("button");
+        del.type = "button";
+        del.textContent = "删除";
+        del.addEventListener("click", () => {
+          void maskPanel.deleteComponent(mask.id, comp.id).then(renderMaskPanel);
+        });
+        line.append(toggle, blend, invert, del);
+        box.append(line);
+      }
+      row.append(box);
+    }
     maskPanelEl.list.append(row);
   }
   const selected = vm.masks.find((m) => m.selected);
@@ -1816,6 +1863,55 @@ maskPanelEl.rangeCancel?.addEventListener("click", () => {
   if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = true;
   if (maskPanelEl.rangeHint) maskPanelEl.rangeHint.hidden = true;
 });
+
+// V3-11：蒙版笔刷预设与半径快捷键。预设存本机，不进照片历史。
+function syncBrushUI() {
+  const radius = maskPanel.state.brush.radius;
+  if (maskPanelEl.brushRadius) maskPanelEl.brushRadius.value = String(radius);
+  if (maskPanelEl.brushSize) maskPanelEl.brushSize.textContent = String(radius);
+  if (maskPanelEl.presets) {
+    const current = maskPanelEl.presets.value;
+    maskPanelEl.presets.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "预设…";
+    maskPanelEl.presets.append(placeholder);
+    for (const preset of maskPanel.presets()) {
+      const option = document.createElement("option");
+      option.value = preset.name;
+      option.textContent = preset.name;
+      maskPanelEl.presets.append(option);
+    }
+    if (current) maskPanelEl.presets.value = current;
+  }
+}
+maskPanelEl.brushRadius?.addEventListener("input", () => {
+  maskPanel.setBrush({ radius: Math.max(1, Number(maskPanelEl.brushRadius.value)) });
+  syncBrushUI();
+});
+maskPanelEl.presets?.addEventListener("change", () => {
+  const name = maskPanelEl.presets?.value;
+  if (name) { maskPanel.loadPreset(name); syncBrushUI(); }
+});
+maskPanelEl.presetSave?.addEventListener("click", () => {
+  const name = window.prompt("预设名称", `笔刷 ${maskPanel.state.brush.radius}`);
+  if (name) { maskPanel.savePreset(name); syncBrushUI(); }
+});
+maskPanelEl.presetDelete?.addEventListener("click", () => {
+  const name = maskPanelEl.presets?.value;
+  if (name) { maskPanel.deletePreset(name); syncBrushUI(); }
+});
+window.addEventListener("keydown", (event) => {
+  const tag = event.target?.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || event.target?.isContentEditable;
+  if (typing || state.compare || state.tool !== "gradient") return;
+  if (event.key === "[" || event.key === "]") {
+    maskPanel.nudgeBrushSize(event.key === "[" ? -1 : 1);
+    syncBrushUI();
+    event.preventDefault();
+  }
+});
+syncBrushUI();
 
 function renderLayers() {
   if (!layersEl.list) return;

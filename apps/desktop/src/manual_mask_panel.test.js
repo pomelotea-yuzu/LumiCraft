@@ -204,6 +204,24 @@ test("cancel range clears candidate without writing", async () => {
   assert.equal(h.stats().applied, 0, "取消候选不写段");
 });
 
+test("component blend/invert and brush size nudge", async () => {
+  const h = harness({
+    version: 1,
+    masks: [{
+      id: 1, name: "天空", enabled: true, inverted: false,
+      edge: { inset: 0, smooth: 0, feather: 0 }, refine: [], params: {},
+      components: [{ id: 1, enabled: true, blend: "add", inverted: false, geometry: { kind: "linear" } }],
+    }],
+  });
+  await h.panel.setComponentBlend(1, 1, "subtract");
+  assert.equal(h.panel.masks()[0].components[0].blend, "subtract");
+  await h.panel.invertComponent(1, 1);
+  assert.equal(h.panel.masks()[0].components[0].inverted, true);
+  const before = h.panel.state.brush.radius;
+  assert.equal(h.panel.nudgeBrushSize(2), before + 2);
+  assert.equal(h.panel.nudgeBrushSize(-999), 1, "笔刷半径下限为 1");
+});
+
 test("brush presets persist through storage", () => {
   const store = storage();
   const h = harness();
