@@ -205,6 +205,8 @@ pub struct ExportTicket {
     pub variant_id: Option<String>,
     pub revision_token: Option<String>,
     pub snapshot: ImagingSnapshot,
+    /// V3-11/R1：接纳时冻结的确认文档；续跑按它重建同一配方，不读当前工作区新修订。
+    pub frozen_document: Option<lumicraft_core::EditDocument>,
     /// 已绑定输入：接纳后不再回读候选位置，随票共享租约。
     pub inputs: Vec<Arc<BoundInput>>,
     /// 接纳时冻结的 LUT 持有者；派工与重试只认票内绑定。
@@ -367,6 +369,8 @@ pub struct RetiredTicket {
     pub variant_id: Option<String>,
     pub revision_token: Option<String>,
     pub snapshot: ImagingSnapshot,
+    /// V3-11/R1：退役时保留接纳冻结的文档，重试与续跑按原配方而非当前修订。
+    pub frozen_document: Option<lumicraft_core::EditDocument>,
     pub skin: Option<crate::archive::SkinAttachment>,
     pub skin_slot: Option<lumicraft_core::SkinSlot>,
     pub warp_slot: Option<lumicraft_core::WarpSlot>,
@@ -635,6 +639,7 @@ pub(super) fn failed_ticket(
         variant_id: None,
         revision_token: None,
         snapshot: crate::placeholder_export_snapshot(),
+        frozen_document: None,
         inputs: Vec::new(),
         local_lut: None,
         person: None,

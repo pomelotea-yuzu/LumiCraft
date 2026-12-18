@@ -110,6 +110,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 无存档、队列不存在、原片失联、范围与当前工作区不符或无可用项。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "续跑按队列行逐项核验冻结身份后重建票，集中一处便于审计"
+    )]
     pub fn export_continue(&self, batch_id: &str) -> Result<u64, ServiceError> {
         use crate::batch_export::{BatchExportRequest, BatchStart, ExportScope};
         use crate::export::OutputFormat;
@@ -140,6 +144,23 @@ impl EditorService {
         if pending_ids.is_empty() {
             return Err(ServiceError::Fault("queue.empty"));
         }
+        // V3-11/R1：续跑的变体身份取自队列行冻结值，不取当前工作区。
+        // 排队后改过蒙版保存 ⇒ 当前 state 的 revision_token 已变 ⇒ 接纳校验
+        // 会因冻结 token 与当前不符而 Stale("variant")，该项受阻而不会用新覆盖出片。
+        // 同一批按当前照片对应的冻结行取；无对应行时取任一未完成冻结行。
+        let frozen_identity = record
+            .items
+            .iter()
+            .find(|item| {
+                pending_ids.first().is_some_and(|id| *id == item.photo_id)
+                    && item.revision_token.is_some()
+            })
+            .or_else(|| {
+                record
+                    .items
+                    .iter()
+                    .find(|item| item.revision_token.is_some())
+            });
         // 短锁内取出标量身份后立刻释放；后续清单准备与接纳都会再锁 state，
         // 持锁跨越它们会自锁死。
         let (workspace_id, activation, current, base_revision, variant_id, revision_token) = {
@@ -164,8 +185,8 @@ impl EditorService {
                     .ledger
                     .as_ref()
                     .map_or(0, crate::gesture::EditLedger::revision),
-                state.variant.as_ref().map(|v| v.variant_id.clone()),
-                state.variant.as_ref().map(|v| v.revision_token.clone()),
+                frozen_identity.and_then(|item| item.variant_id.clone()),
+                frozen_identity.and_then(|item| item.revision_token.clone()),
             )
         };
         let intent = self.batch_seq.fetch_add(1, Ordering::SeqCst);
@@ -255,6 +276,10 @@ impl EditorService {
                     size: ticket.size.spec_string(),
                     imaging_engine: ticket.snapshot.versions.engine.clone(),
                     dependency_digest: ticket.plan_id.clone(),
+                    frozen_document: ticket
+                        .frozen_document
+                        .as_ref()
+                        .and_then(|document| document.to_json().ok()),
                     ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
                     state: QueueItemState::Pending,
                     bytes: None,

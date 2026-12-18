@@ -103,6 +103,9 @@ pub struct QueueItem {
     /// 成像引擎版本与依赖摘要，无法还原时单项受阻。
     pub imaging_engine: String,
     pub dependency_digest: String,
+    /// V3-11/R1：接纳时冻结的确认文档 JSON；续跑按它重建原配方，不读当前新修订。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_document: Option<String>,
     /// 接纳时的序号，重试与跳过都不重新编号。
     pub ordinal: u32,
     pub state: QueueItemState,
@@ -546,6 +549,7 @@ mod tests {
                 size: "fit2048".into(),
                 imaging_engine: "0.17.0".into(),
                 dependency_digest: "e".repeat(64),
+                frozen_document: None,
                 ordinal: 1,
                 state: QueueItemState::NeedsReconcile,
                 bytes: None,

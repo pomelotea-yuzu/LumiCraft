@@ -135,6 +135,7 @@ impl EditorService {
                 skin_slot,
                 warp_slot,
                 makeup_slot,
+                frozen_document,
             ) = if is_current {
                 (
                     current_snapshot.clone(),
@@ -145,6 +146,7 @@ impl EditorService {
                     current_skin_slot.clone(),
                     current_warp_slot.clone(),
                     current_makeup_slot.clone(),
+                    None,
                 )
             } else if entry.failure.is_some() {
                 tickets.push(failed_ticket(
@@ -184,6 +186,7 @@ impl EditorService {
                             item.document.skin.clone(),
                             item.document.warp.clone(),
                             item.document.makeup.clone(),
+                            Some(item.document),
                         )
                     }
                     Err(reason) => {
@@ -320,6 +323,7 @@ impl EditorService {
                 variant_id,
                 revision_token,
                 snapshot,
+                frozen_document,
                 inputs,
                 local_lut,
                 person,
@@ -820,6 +824,7 @@ impl EditorService {
                 variant_id: prepared.variant_id,
                 revision_token: prepared.revision_token,
                 snapshot,
+                frozen_document: Some(prepared.document.clone()),
                 inputs,
                 local_lut,
                 person,
