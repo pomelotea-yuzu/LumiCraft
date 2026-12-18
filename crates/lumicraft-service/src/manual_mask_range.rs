@@ -296,6 +296,20 @@ impl EditorService {
     }
 }
 
+/// 从快照解析并转成执行侧范围绑定；供预览、出片接纳、重试与续跑共用，
+/// 保证所有路径按同一组对象编身份（审阅 R3）。
+///
+/// # Errors
+/// 档库不可用、对象缺失／损坏或绑定不符。
+pub(crate) fn resolve_range_bindings(
+    service: &EditorService,
+    snapshot: &lumicraft_core::ImagingSnapshot,
+    source_size: (u32, u32),
+) -> Result<Vec<lumicraft_core::RangeBinding>, ServiceError> {
+    let objects = resolve_range_attachments(service, snapshot, source_size)?;
+    Ok(objects.iter().map(lumicraft_core::range_binding).collect())
+}
+
 /// 从确切快照解析手动蒙版引用的固定范围附件；坏对象 fail closed。
 ///
 /// # Errors

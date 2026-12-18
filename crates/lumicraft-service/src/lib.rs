@@ -1742,6 +1742,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 没有快照、传入的不是已提交值、目标格式不受支持或计划编译失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "接纳按冻结依赖逐项解析并一次装配，集中便于审计"
+    )]
     pub fn submit_export(&self, spec: ExportSpec) -> Result<ExportStart, ServiceError> {
         // 接纳点一次性取会话与确认快照：分两次从可变状态读，换图正好插在中间就会把 A 的
         // 内容绑到 B 的重验路径上（设计 §1）。
@@ -1805,7 +1809,13 @@ impl EditorService {
         )?;
         // C21：接纳点核对并冻结确认深度；坏档/缺件明确拒绝，不产出降级成片。
         let lens = self.resolve_lens_attachment(&snapshot)?;
-        let plan = RenderPlan::compile_with_lens_blur(
+        // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同身份。
+        let ranges = crate::manual_mask_range::resolve_range_bindings(
+            self,
+            &snapshot,
+            session.source.effective_size,
+        )?;
+        let plan = RenderPlan::compile_with_ranges(
             &snapshot,
             RenderTarget::Full,
             &[],
@@ -1817,6 +1827,7 @@ impl EditorService {
             auto_bindings,
             composition.as_ref().map(|attachment| &attachment.binding),
             lens.as_ref().map(|attachment| &attachment.ops),
+            &ranges,
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -1837,6 +1848,8 @@ impl EditorService {
                 gate.bind_composition(task.id, composition.clone());
                 // C21：深度附件同时挂到 gate 内的在办票与返回给调用方的副本。
                 gate.bind_lens(task.id, lens.clone());
+                // V3-11：范围绑定随票移交，执行端不回查活态方案。
+                gate.bind_ranges(task.id, ranges.clone());
                 task.person = person;
                 task.skin = skin;
                 task.makeup = makeup;
@@ -1844,6 +1857,7 @@ impl EditorService {
                 task.auto = auto;
                 task.composition = composition;
                 task.lens = lens;
+                task.ranges = ranges;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),

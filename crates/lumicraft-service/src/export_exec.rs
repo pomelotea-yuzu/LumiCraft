@@ -213,7 +213,8 @@ impl EditorService {
             .as_ref()
             .map_or(&[][..], |attachment| attachment.bindings.as_slice());
         // C19：接纳与执行用同一编译契约；合成附件只从原票取，不回查档库／活态定位。
-        let plan = RenderPlan::compile_with_lens_blur(
+        // V3-11：范围绑定随票移交，与接纳端同身份（R3）。
+        let plan = RenderPlan::compile_with_ranges(
             &task.spec.snapshot,
             RenderTarget::Full,
             &[],
@@ -227,6 +228,7 @@ impl EditorService {
                 .as_ref()
                 .map(|attachment| &attachment.binding),
             task.lens.as_ref().map(|attachment| &attachment.ops),
+            &task.ranges,
         )?;
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
@@ -429,7 +431,14 @@ impl EditorService {
             .auto
             .as_ref()
             .map_or(&[][..], |attachment| attachment.bindings.as_slice());
-        let plan = RenderPlan::compile_with_lens_blur(
+        // V3-11：固定范围对象随冻结票解析；坏对象 fail closed，与接纳端同身份（R3）。
+        let ranges = crate::manual_mask_range::resolve_range_bindings(
+            self,
+            &frozen.snapshot,
+            frozen.source.effective_size,
+        )
+        .map_err(|_| ServiceError::Fault("range.frozen"))?;
+        let plan = RenderPlan::compile_with_ranges(
             &frozen.snapshot,
             target,
             &frozen.inputs,
@@ -441,6 +450,7 @@ impl EditorService {
             auto_bindings,
             frozen.composition.as_ref().map(|a| &a.binding),
             frozen.lens.as_ref().map(|attachment| &attachment.ops),
+            &ranges,
         )?;
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));

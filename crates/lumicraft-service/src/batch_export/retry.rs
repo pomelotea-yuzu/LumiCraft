@@ -275,6 +275,12 @@ impl EditorService {
         )?;
         // C21：终态重试从原票快照重取确认深度；缺件/不等价在此拒绝，不读活态方案。
         let retry_lens = self.resolve_lens_attachment(&original.0.snapshot)?;
+        // V3-11：固定范围对象随冻结票解析；坏对象 fail closed，与接纳端同身份。
+        let retry_ranges = crate::manual_mask_range::resolve_range_bindings(
+            self,
+            &original.0.snapshot,
+            original.0.source.effective_size,
+        )?;
         let retry_plan = crate::person::compile_plan_with_deps(
             &original.0.snapshot,
             retry_target,
@@ -287,6 +293,7 @@ impl EditorService {
             retry_auto.as_ref(),
             retry_composition.as_ref().map(|a| &a.binding),
             retry_lens.as_ref().map(|a| &a.ops),
+            &retry_ranges,
         )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));

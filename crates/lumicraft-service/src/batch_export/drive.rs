@@ -201,6 +201,12 @@ impl EditorService {
         if ticket.prepare_failure.is_some() {
             return None;
         }
+        let ranges = crate::manual_mask_range::resolve_range_bindings(
+            self,
+            &ticket.snapshot,
+            ticket.source.effective_size,
+        )
+        .ok()?;
         let plan = crate::person::compile_plan_with_deps(
             &ticket.snapshot,
             ticket.size.render_target(),
@@ -213,6 +219,7 @@ impl EditorService {
             ticket.auto.as_ref(),
             ticket.composition.as_ref().map(|a| &a.binding),
             ticket.lens.as_ref().map(|a| &a.ops),
+            &ranges,
         )
         .ok()?;
         (plan.plan_id == ticket.plan_id).then(|| {

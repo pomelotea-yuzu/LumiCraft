@@ -291,6 +291,18 @@ impl EditorService {
                     continue;
                 }
             };
+            // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同身份。
+            let ranges = match crate::manual_mask_range::resolve_range_bindings(
+                self,
+                &snapshot,
+                source.effective_size,
+            ) {
+                Ok(ranges) => ranges,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -303,6 +315,7 @@ impl EditorService {
                 auto.as_ref(),
                 composition.as_ref().map(|attachment| &attachment.binding),
                 lens.as_ref().map(|attachment| &attachment.ops),
+                &ranges,
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -796,6 +809,18 @@ impl EditorService {
                     continue;
                 }
             };
+            // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同身份。
+            let ranges = match crate::manual_mask_range::resolve_range_bindings(
+                self,
+                &snapshot,
+                prepared.source.effective_size,
+            ) {
+                Ok(ranges) => ranges,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -808,6 +833,7 @@ impl EditorService {
                 auto.as_ref(),
                 composition.as_ref().map(|attachment| &attachment.binding),
                 lens.as_ref().map(|attachment| &attachment.ops),
+                &ranges,
             ) {
                 Ok(plan) => plan,
                 Err(error) => {

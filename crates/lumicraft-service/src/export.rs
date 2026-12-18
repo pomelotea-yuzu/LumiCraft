@@ -79,6 +79,8 @@ pub struct ExportTask {
     pub composition: Option<crate::compositing::CompositionAttachment>,
     /// C21：入场时冻结的确认深度附件；执行与重试只认票内附件，不回查档库。
     pub lens: Option<crate::lens::LensAttachment>,
+    /// V3-11：入场时冻结的固定范围对象；执行只认票内绑定，与接纳端同身份。
+    pub ranges: Vec<lumicraft_core::RangeBinding>,
 }
 
 // 任务票只在接纳时构造一次；Box 化只会给 C04 的调用点增加解引用噪声。
@@ -172,6 +174,7 @@ impl ExportGate {
             auto: None,
             composition: None,
             lens: None,
+            ranges: Vec::new(),
         };
         self.in_flight = Some(task.clone());
         ExportStart::Accepted(task)
@@ -183,6 +186,15 @@ impl ExportGate {
             && task.id == id
         {
             task.person = person;
+        }
+    }
+
+    /// V3-11：由服务在计划编译后挂上固定范围对象；只按任务 ID 匹配。
+    pub fn bind_ranges(&mut self, id: u64, ranges: Vec<lumicraft_core::RangeBinding>) {
+        if let Some(task) = self.in_flight.as_mut()
+            && task.id == id
+        {
+            task.ranges = ranges;
         }
     }
 

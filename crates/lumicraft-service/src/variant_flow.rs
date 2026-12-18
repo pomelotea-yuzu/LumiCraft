@@ -402,6 +402,10 @@ impl EditorService {
     }
 
     /// 兼容单张出票：只用调用方此前确认的归属，缺凭据或过期请求不回读实时值补齐。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "接纳按冻结依赖逐项解析并一次装配，集中便于审计"
+    )]
     pub fn submit_export_checked(
         &self,
         spec: ExportSpec,
@@ -473,6 +477,12 @@ impl EditorService {
             person.as_ref(),
         )?;
         let auto = crate::auto_mask::resolve_auto_attachments(self, &snapshot)?;
+        // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同身份。
+        let ranges = crate::manual_mask_range::resolve_range_bindings(
+            self,
+            &snapshot,
+            session.source.effective_size,
+        )?;
         let plan = crate::person::compile_plan_with_deps(
             &snapshot,
             RenderTarget::Full,
@@ -485,6 +495,7 @@ impl EditorService {
             auto.as_ref(),
             None,
             None,
+            &ranges,
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
@@ -500,11 +511,13 @@ impl EditorService {
                 gate.bind_skin(task.id, skin.clone());
                 gate.bind_warp(task.id, warp.clone());
                 gate.bind_auto(task.id, auto.clone());
+                gate.bind_ranges(task.id, ranges.clone());
                 task.person = person;
                 task.skin = skin;
                 task.warp = warp;
                 task.makeup = None;
                 task.auto = auto;
+                task.ranges = ranges;
                 Ok(ExportStart::Accepted(task))
             }
             ExportStart::Busy => Ok(ExportStart::Busy),

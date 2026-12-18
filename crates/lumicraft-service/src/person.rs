@@ -524,11 +524,12 @@ pub(crate) fn resolve_person_attachment(
     Ok(Some(PersonAttachment { binding, lease }))
 }
 
-/// 所有正式目标共用的一条配方编译窄入口：只在确切附件存在时装配人物。
+/// 所有正式目标共用的一条配方编译窄入口：只在确切附件存在时装配人物，
+/// 并装配固定范围对象绑定（V3-11）。出片与预览必须用同一组范围绑定编身份。
 ///
 /// # Errors
 ///
-/// 目标几何、外部绑定、LUT 或人物附件与快照不符。
+/// 目标几何、外部绑定、LUT、人物附件或固定范围对象与快照不符。
 #[allow(clippy::too_many_arguments, reason = "正式计划必须一次冻结全部依赖")]
 pub(crate) fn compile_plan_with_deps(
     snapshot: &ImagingSnapshot,
@@ -542,23 +543,9 @@ pub(crate) fn compile_plan_with_deps(
     autos: Option<&crate::auto_mask::AutoAttachment>,
     composition: Option<&crate::compositing::CompositionBinding>,
     lens: Option<&lumicraft_core::LensOps>,
+    ranges: &[lumicraft_core::RangeBinding],
 ) -> Result<RenderPlan, ServiceError> {
-    if let Some(lens) = lens {
-        return Ok(RenderPlan::compile_with_lens_blur(
-            snapshot,
-            target,
-            inputs,
-            person.map(|attachment| &attachment.binding),
-            lut,
-            skin,
-            warp,
-            makeup,
-            autos.map_or(&[][..], |attachment| attachment.bindings.as_slice()),
-            composition,
-            Some(lens),
-        )?);
-    }
-    Ok(RenderPlan::compile_with_composition(
+    Ok(RenderPlan::compile_with_ranges(
         snapshot,
         target,
         inputs,
@@ -569,6 +556,8 @@ pub(crate) fn compile_plan_with_deps(
         makeup,
         autos.map_or(&[][..], |attachment| attachment.bindings.as_slice()),
         composition,
+        lens,
+        ranges,
     )?)
 }
 
