@@ -73,3 +73,6 @@ apps/desktop/bin/
 # macOS 候选包图标（由 scripts/build-candidate.sh 从 icon.png 生成）
 apps/desktop/src-tauri/icons/icon.icns
 apps/desktop/src-tauri/icons/icon.iconset/
+
+# WorkBuddy 会话临时元数据（语音/会话记录，非项目文件）
+*.miora
