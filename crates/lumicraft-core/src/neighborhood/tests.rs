@@ -393,6 +393,7 @@ fn process_whole(image: &WorkingImage, ops: NeighborhoodOps) -> Vec<[f32; 4]> {
         &SourceStages {
             ops,
             repair: None,
+            sampled: None,
             cancel: None,
 
             skin: None,
@@ -472,6 +473,7 @@ fn a_cancelled_source_stage_stops_before_producing_pixels() {
             ..Default::default()
         },
         repair: None,
+        sampled: None,
         cancel: Some(&cancel),
 
         skin: None,
@@ -766,6 +768,7 @@ fn neighborhood_edges_match_independent_truncated_sums_with_alpha() {
             &SourceStages {
                 ops,
                 repair: None,
+                sampled: None,
                 cancel: None,
 
                 skin: None,

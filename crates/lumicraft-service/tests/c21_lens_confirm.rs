@@ -241,6 +241,7 @@ fn confirmed_depth_resolves_to_lens_plan_step() {
         frame_extras: None,
         light_color: None,
         manual_masks: None,
+        sampled_repairs: None,
         source: lumicraft_core::SourceIdentity::new("aa"),
         source_kind: lumicraft_core::SourceKind::Ordinary,
         params: lumicraft_core::ParamSet::default(),

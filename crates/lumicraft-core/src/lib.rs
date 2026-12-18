@@ -40,6 +40,7 @@ pub mod pipeline;
 pub mod plan;
 pub mod raw_develop;
 pub mod repair;
+pub mod sampled_repair;
 pub mod skin;
 pub mod tiles;
 pub mod tone_ops;
@@ -206,6 +207,12 @@ pub use raw_develop::{
 pub use repair::{
     DEFAULT_REPAIR_RADIUS, MAX_REPAIR_RADIUS, MAX_REPAIR_SPOTS, MIN_REPAIR_RADIUS, RepairSpot,
     RepairSpotId, canonical_spots, validate_spots,
+};
+pub use sampled_repair::{
+    CoverageRefine, Protection, RepairEntry, RepairKind, RepairShape,
+    SAMPLED_REPAIR_DOCUMENT_SCHEMA_VERSION, SAMPLED_REPAIR_ENGINE_VERSION,
+    SAMPLED_REPAIR_OPERATOR_VERSION, SAMPLED_REPAIR_SEGMENT_VERSION, SampledRepair,
+    SampledRepairId, SampledRepairResolver, SampledRepairSegment, SourceMode,
 };
 pub use skin::{
     SKIN_COVERAGE_RESULT_TYPE, SKIN_HALO, SKIN_MAPPING_VERSION, SKIN_MASK_SCHEMA_VERSION,

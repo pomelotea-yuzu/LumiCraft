@@ -719,7 +719,13 @@
           </div>
         </fieldset>
           <div id="repair-controls" class="tool-group" hidden>
-            <legend>修补 · 点</legend>
+            <legend>修复</legend>
+            <div id="repair-tools" class="tool-row" role="tablist" aria-label="修复工具">
+              <button type="button" data-repair-tool="point" aria-pressed="true">点修</button>
+              <button type="button" data-repair-tool="brush" aria-pressed="false">修复画笔</button>
+              <button type="button" data-repair-tool="clone" aria-pressed="false">仿制图章</button>
+              <button type="button" data-repair-tool="area" aria-pressed="false">区域修补</button>
+            </div>
             <div class="tool-row">
               <label>半径
                 <input id="repair-radius" type="range" min="3" max="64" step="1" value="12"
@@ -727,10 +733,26 @@
                 <output id="repair-radius-out">12</output>
               </label>
             </div>
+            <div class="tool-row">
+              <label>强度
+                <input id="sampled-strength" type="range" min="0" max="100" step="1" value="100"
+                       aria-label="强度" />
+                <output id="sampled-strength-out">100%</output>
+              </label>
+            </div>
+            <div class="tool-row">
+              <button id="sampled-source-btn" type="button">指定取样</button>
+              <button id="sampled-relocate-btn" type="button">重新查找</button>
+              <button id="sampled-protect-btn" type="button" aria-pressed="false">绘制保护</button>
+              <button id="sampled-markers-btn" type="button" aria-pressed="false">隐藏标记</button>
+            </div>
             <p class="tool-hint" id="repair-hint">在画面上点击瑕疵落点；点已有标记可选中并拖动。</p>
             <div id="repair-list" role="listbox" aria-label="修补点"></div>
+            <div id="sampled-list" role="listbox" aria-label="修复列表"></div>
             <div class="tool-row">
               <button id="repair-delete" disabled>删除选中点</button>
+              <button id="sampled-toggle-btn" type="button" disabled>暂停／恢复</button>
+              <button id="sampled-delete-btn" type="button" disabled>删除选中修复</button>
             </div>
           </div>
       </div>

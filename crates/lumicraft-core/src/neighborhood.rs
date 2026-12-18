@@ -271,6 +271,8 @@ pub struct SourceStages<'a> {
     pub ops: NeighborhoodOps,
     /// 修补决策表；`None` 表示无修补。
     pub repair: Option<RepairResolver<'a>>,
+    /// V3-12：取样修复求值表；`None` 表示无新修复段。与 `repair` 共用源阶段。
+    pub sampled: Option<crate::sampled_repair::SampledRepairResolver<'a>>,
     /// C15：已核对的确认皮肤输入；只在活跃精修存在时装配。
     pub skin: Option<&'a crate::SkinBinding>,
     /// C17：已核对的美妆输入；只在两项强度非零时装配。
@@ -284,6 +286,7 @@ impl core::fmt::Debug for SourceStages<'_> {
         f.debug_struct("SourceStages")
             .field("ops", &self.ops)
             .field("repair", &self.repair.is_some())
+            .field("sampled", &self.sampled.is_some())
             .field("skin", &self.skin.is_some())
             .field("makeup", &self.makeup.is_some())
             .field("cancel", &self.cancel.is_some())
@@ -316,9 +319,29 @@ impl<'a> SourceStages<'a> {
         let spots = config.repair_spots();
         let skin = config.skin();
         let makeup = config.makeup();
-        if ops.is_identity() && spots.is_empty() && skin.is_none() && makeup.is_none() {
+        let sampled = config.sampled_repairs();
+        let has_sampled = sampled.is_some_and(|seg| {
+            seg.items
+                .iter()
+                .any(crate::sampled_repair::RepairEntry::is_effective)
+        });
+        if ops.is_identity()
+            && spots.is_empty()
+            && !has_sampled
+            && skin.is_none()
+            && makeup.is_none()
+        {
             return None;
         }
+        let sampled_resolver = if has_sampled {
+            Some(crate::sampled_repair::SampledRepairResolver::new(
+                input,
+                sampled,
+                config.range_bindings(),
+            ))
+        } else {
+            None
+        };
         Some(Self {
             ops,
             repair: if spots.is_empty() {
@@ -326,6 +349,7 @@ impl<'a> SourceStages<'a> {
             } else {
                 Some(RepairResolver::new(input, spots))
             },
+            sampled: sampled_resolver,
             skin,
             makeup,
             cancel: None,
@@ -336,6 +360,10 @@ impl<'a> SourceStages<'a> {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_some_and(|check| check())
+            || self
+                .sampled
+                .as_ref()
+                .is_some_and(crate::sampled_repair::SampledRepairResolver::is_cancelled)
     }
 
     /// 接上中止检查：源块之间与修补候选之间都可停手。
@@ -347,6 +375,10 @@ impl<'a> SourceStages<'a> {
         self.cancel = Some(cancel);
         self.repair = self
             .repair
+            .take()
+            .map(|resolver| resolver.with_cancel(cancel));
+        self.sampled = self
+            .sampled
             .take()
             .map(|resolver| resolver.with_cancel(cancel));
         self
@@ -400,6 +432,11 @@ fn process_core_dyn(
     // 修补先于降噪与质感：它的输出是后续阶段看到的那份像素。
     if let Some(repair) = &stages.repair {
         apply_repair_stage(image, &mut current, input_rect, repair, &apply_point);
+    }
+    // V3-12：取样修复与旧圆点共用源阶段。兼容项（在段内）由求值器内的原
+    // RepairResolver 处理；两种表示按各自文档互斥，不会在同一文档里累加。
+    if let Some(sampled) = &stages.sampled {
+        apply_sampled_repair_stage(&mut current, input_rect, sampled, &apply_point);
     }
     for (index, stage) in stage_list(ops).into_iter().enumerate() {
         // 本阶段只交付「核心 + 余下半径」，其窗口恰好落在上一步的有效区内
@@ -480,6 +517,26 @@ fn apply_repair_stage(
                     rgb[channel] = rgb[channel] * (1.0 - weight) + donor[channel] * weight;
                 }
             }
+            buffer.set(x, y, finish(rgb, original[3]));
+        }
+    }
+}
+
+/// V3-12 取样修复阶段：按列表顺序合成，单项从修复前画面取样。
+/// 与 [`apply_repair_stage`] 共用"供体直读工作图、跨块可见"的语义，目标 alpha 不动。
+fn apply_sampled_repair_stage(
+    buffer: &mut BlockBuffer,
+    rect: PixelRegion,
+    resolver: &crate::sampled_repair::SampledRepairResolver<'_>,
+    apply_point: &impl Fn(&mut [f32; 3]),
+) {
+    for y in rect.y..rect.y + rect.height {
+        for x in rect.x..rect.x + rect.width {
+            if !resolver.footprint_intersects(x, y) {
+                continue;
+            }
+            let original = buffer.get(x, y);
+            let rgb = resolver.color_at(x, y, [original[0], original[1], original[2]], apply_point);
             buffer.set(x, y, finish(rgb, original[3]));
         }
     }
@@ -658,6 +715,9 @@ fn post_c08_pixel(
             .repair
             .as_ref()
             .map(|resolver| RepairResolver::new(image, resolver.spots())),
+        // C15 祛瑕点读取的是 C08 前框的同一份输入；取样修复（V3-12）也在 C08 阶段，
+        // 但这里只需上游点算子与邻域，避免把修复结果当作祛瑕供体再处理一次。
+        sampled: None,
         cancel: None,
         skin: None,
         makeup: None,

@@ -470,6 +470,7 @@ fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
         local_regions: Vec::new(),
 
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),
@@ -536,6 +537,7 @@ fn crop_outside_the_working_image_is_refused() {
         local_regions: Vec::new(),
 
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),
@@ -569,6 +571,7 @@ fn local_gain_follows_source_coordinates_and_leaves_alpha_alone() {
         local_regions: vec![region(g)],
 
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),
@@ -606,6 +609,7 @@ fn migrated_single_gradient_matches_the_independent_legacy_reference() {
         local_regions: vec![crate::migrate_gradient(Some(old)).remove(0)],
 
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),
@@ -651,6 +655,7 @@ fn crop_does_not_move_the_gradient_field() {
         local_regions: vec![region(g)],
 
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),
@@ -673,6 +678,7 @@ fn crop_does_not_move_the_gradient_field() {
         local_regions: vec![region(g)],
 
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),
@@ -711,6 +717,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
         local_regions: Vec::new(),
 
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),
@@ -750,6 +757,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
             local_regions: Vec::new(),
 
             repair_spots: Vec::new(),
+            sampled_repairs: None,
             analysis: None,
             auto_masks: Vec::new(),
             composition: None,
@@ -793,6 +801,7 @@ fn uniform_field_with_gain_stays_exact_after_scaling() {
             local_regions: vec![region(g)],
 
             repair_spots: Vec::new(),
+            sampled_repairs: None,
             analysis: None,
             auto_masks: Vec::new(),
             composition: None,
@@ -861,6 +870,7 @@ fn budget_is_checked_against_the_cropped_extent() {
         local_regions: Vec::new(),
 
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),
@@ -899,6 +909,7 @@ fn wb_snapshot(ev: f32, temperature: f32, tint: f32) -> crate::ImagingSnapshot {
     crate::ImagingSnapshot {
         frame_extras: None,
         manual_masks: None,
+        sampled_repairs: None,
         light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
@@ -1050,6 +1061,7 @@ fn fit_matches_independent_linear_area_reference_with_alpha_and_gradient() {
             local_regions: vec![region(gradient)],
 
             repair_spots: Vec::new(),
+            sampled_repairs: None,
             analysis: None,
             auto_masks: Vec::new(),
             composition: None,
@@ -1162,6 +1174,7 @@ fn detail_snapshot(pairs: &[(&str, f32)]) -> crate::ImagingSnapshot {
     crate::ImagingSnapshot {
         frame_extras: None,
         manual_masks: None,
+        sampled_repairs: None,
         light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
@@ -1725,6 +1738,7 @@ fn fit_with_detail_keeps_opaque_alpha_on_the_r85_geometry() {
                 ..Default::default()
             },
             repair: None,
+            sampled: None,
             cancel: None,
 
             skin: None,
@@ -1769,6 +1783,7 @@ fn fit_with_identity_detail_equals_plain_fit() {
         &SourceStages {
             ops: crate::neighborhood::NeighborhoodOps::default(),
             repair: None,
+            sampled: None,
             cancel: None,
 
             skin: None,
@@ -1828,6 +1843,7 @@ fn rotated_fit_with_detail_keeps_opaque_alpha() {
                 ..Default::default()
             },
             repair: None,
+            sampled: None,
             cancel: None,
 
             skin: None,
@@ -2386,6 +2402,7 @@ fn v303_scaled_target_translates_cropped_region_to_source() {
         crop: Some(crop),
         local_regions: Vec::new(),
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),
@@ -2529,4 +2546,69 @@ fn v37_horizontal_flip_mirrors_content() {
     let right = out.pixel(w - 5, 10).unwrap();
     assert!(left[2] > 0.9 && left[0] < 0.1, "左侧应翻成蓝: {left:?}");
     assert!(right[0] > 0.9 && right[2] < 0.1, "右侧应翻成红: {right:?}");
+}
+
+#[test]
+fn v312_single_sampled_repair_bypasses_zero_copy_fast_path() {
+    use crate::{
+        CoverageRefine, GradientEnd, RepairEntry, RepairKind, RepairShape,
+        SAMPLED_REPAIR_OPERATOR_VERSION, SAMPLED_REPAIR_SEGMENT_VERSION, SampledRepair,
+        SampledRepairSegment, SourceMode,
+    };
+    // 左半亮、右半暗；在左侧放一处仿制，来源取右侧。若落进零拷贝快路，
+    // 目标像素会原样保留 0.9；正确执行则应接近来源 0.2。
+    let (w, h) = (40u32, 40u32);
+    let mut src = crate::WorkingImage::zeros(w, h).unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            let v = if x < 20 { 0.9 } else { 0.2 };
+            src.set_pixel(x, y, [v, v, v, 1.0]);
+        }
+    }
+    let repair = SampledRepair {
+        id: 1,
+        kind: RepairKind::Clone,
+        enabled: true,
+        strength: 1.0,
+        algorithm_version: SAMPLED_REPAIR_OPERATOR_VERSION,
+        target: RepairShape::Circle {
+            center: GradientEnd { x: 10.5, y: 20.5 },
+            radius: 5.0,
+            feather: 0.0,
+        },
+        target_refine: CoverageRefine::default(),
+        protection: None,
+        target_anchor: GradientEnd { x: 10.5, y: 20.5 },
+        source_anchor: GradientEnd { x: 30.5, y: 20.5 },
+        source_mode: SourceMode::Manual,
+        range_refs: Vec::new(),
+    };
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.sampled_repairs = Some(SampledRepairSegment {
+        version: SAMPLED_REPAIR_SEGMENT_VERSION,
+        items: vec![RepairEntry::Sampled(repair)],
+    });
+    // 计划必须含修复步骤。
+    let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    assert!(
+        plan.snapshot
+            .steps()
+            .iter()
+            .any(|s| matches!(s, crate::PlanStep::SampledRepairs)),
+        "单一生效修复必须生成修复步骤"
+    );
+    // 工作内存预算必须包含源阶段额度（非空）。
+    assert!(
+        crate::warp_source_stage_bytes(&plan).unwrap() > 0,
+        "修复必须启用源块工作内存预算"
+    );
+    let out = execute_plan(&plan, &src, ALL).unwrap();
+    let center = out.pixel(10, 20).unwrap();
+    assert!(
+        (center[0] - 0.2).abs() < 1e-5,
+        "目标应被来源替换（快路未跳过修复），实得 {center:?}"
+    );
+    // 足迹外逐点不变
+    let outside = out.pixel(17, 20).unwrap();
+    assert!((outside[0] - 0.9).abs() < 1e-6, "足迹外不得改动");
 }

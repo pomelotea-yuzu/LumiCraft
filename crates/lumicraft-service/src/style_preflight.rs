@@ -607,4 +607,46 @@ mod tests {
                 .any(|e| e.kind == EffectKind::InactiveByMono)
         );
     }
+
+    #[test]
+    fn v312_sync_preset_merge_keeps_target_sampled_repairs() {
+        use lumicraft_core::{
+            GradientEnd, RepairKind, RepairShape, SAMPLED_REPAIR_OPERATOR_VERSION,
+            SAMPLED_REPAIR_SEGMENT_VERSION, SampledRepair, SampledRepairSegment, SourceMode,
+        };
+        let target = EditDocument::baseline().with_sampled_repairs(Some(SampledRepairSegment {
+            version: SAMPLED_REPAIR_SEGMENT_VERSION,
+            items: vec![lumicraft_core::RepairEntry::Sampled(SampledRepair {
+                id: 3,
+                kind: RepairKind::Point,
+                enabled: true,
+                strength: 1.0,
+                algorithm_version: SAMPLED_REPAIR_OPERATOR_VERSION,
+                target: RepairShape::Circle {
+                    center: GradientEnd { x: 10.5, y: 10.5 },
+                    radius: 8.0,
+                    feather: 0.4,
+                },
+                target_refine: lumicraft_core::CoverageRefine::default(),
+                protection: None,
+                target_anchor: GradientEnd { x: 10.5, y: 10.5 },
+                source_anchor: GradientEnd { x: 30.5, y: 10.5 },
+                source_mode: SourceMode::Manual,
+                range_refs: Vec::new(),
+            })],
+        }));
+        let patch = AdjustmentPatch::v1(
+            [(
+                "tone.contrast".to_string(),
+                PatchValue::Set(lumicraft_core::ParamValue::F32(1.0)),
+            )]
+            .into(),
+        );
+        let outcome =
+            merge_effective(&target, &patch, &target, SourceKind::Ordinary, (100, 100)).unwrap();
+        assert_eq!(
+            outcome.document.sampled_repairs, target.sampled_repairs,
+            "同步/预设不得复制或清除本张照片的取样修复"
+        );
+    }
 }

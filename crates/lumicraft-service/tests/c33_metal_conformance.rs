@@ -401,6 +401,7 @@ fn composed_lens_uses_the_same_pre_film_placement_for_every_target() {
         frame_extras: None,
         light_color: None,
         manual_masks: None,
+        sampled_repairs: None,
         source: SourceIdentity::new("c33-placed-r03"),
         source_kind: SourceKind::Ordinary,
         params: lumicraft_core::ParamSet::default(),

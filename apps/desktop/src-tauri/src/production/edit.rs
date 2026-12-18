@@ -555,6 +555,21 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
             };
             EditPatch::ManualMasks(segment)
         }
+        "sampledRepairs" => {
+            // V3-12：取样修复段整体替换；clear/缺省 → 移除整段。严格校验在账本应用时做。
+            let segment = if clear {
+                None
+            } else {
+                let text = req
+                    .segment_json
+                    .ok_or("sampledRepairs patch needs segmentJson")?;
+                Some(
+                    serde_json::from_str::<lumicraft_core::SampledRepairSegment>(&text)
+                        .map_err(|_| "sampledRepairs bad segment")?,
+                )
+            };
+            EditPatch::SampledRepairs(segment)
+        }
         _ => return Err("unknown_patch_kind"),
     })
 }

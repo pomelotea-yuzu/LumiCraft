@@ -507,6 +507,7 @@ impl ImageRecipe {
             manual_masks: snapshot.manual_masks.clone(),
             local_regions: snapshot.local_regions.clone(),
             repair_spots: snapshot.repair_spots.clone(),
+            sampled_repairs: snapshot.sampled_repairs.clone(),
             analysis: analysis.cloned(),
             person: person_binding,
             composite: composite_binding,
@@ -650,6 +651,10 @@ impl ImageRecipe {
 
     pub(crate) fn repair_spots(&self) -> &[crate::repair::RepairSpot] {
         &self.repair_spots
+    }
+
+    pub(crate) fn sampled_repairs(&self) -> Option<&crate::sampled_repair::SampledRepairSegment> {
+        self.sampled_repairs.as_ref()
     }
 
     pub(crate) const fn curves_ref(&self) -> Option<&crate::CurveOps> {

@@ -356,6 +356,25 @@ pub(crate) fn resolve_range_bindings(
     Ok(objects.iter().map(lumicraft_core::range_binding).collect())
 }
 
+/// V3-12：从一处修复形状里收集固定范围对象引用（目标或保护各自调用）。
+fn collect_shape_range_refs(shape: &lumicraft_core::RepairShape, wanted: &mut Vec<String>) {
+    use lumicraft_core::RepairShape;
+    if let RepairShape::Area { components, .. } = shape {
+        for component in components {
+            if !component.enabled {
+                continue;
+            }
+            match &component.geometry {
+                lumicraft_core::ComponentGeometry::ColorRange { object_id, .. }
+                | lumicraft_core::ComponentGeometry::LuminanceRange { object_id, .. } => {
+                    wanted.push(object_id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// 从确切快照解析手动蒙版引用的固定范围附件；坏对象 fail closed。
 ///
 /// # Errors
@@ -380,6 +399,21 @@ pub(crate) fn resolve_range_attachments(
                         wanted.push(object_id.clone());
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+    // V3-12：取样修复的目标与保护也引用固定范围；即使「局部」里已无原蒙版，
+    // 仍要按修复段内的引用收集对象，坏对象在求值器里 fail closed。
+    if let Some(segment) = snapshot.sampled_repairs.as_ref() {
+        for entry in &segment.items {
+            if let lumicraft_core::RepairEntry::Sampled(repair) = entry {
+                for reference in &repair.range_refs {
+                    wanted.push(reference.clone());
+                }
+                collect_shape_range_refs(&repair.target, &mut wanted);
+                if let Some(protection) = &repair.protection {
+                    collect_shape_range_refs(&protection.shape, &mut wanted);
                 }
             }
         }
@@ -411,4 +445,57 @@ pub(crate) fn resolve_range_attachments(
         }
     }
     Ok(bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumicraft_core::{BlendOp, ComponentGeometry, MaskComponent, RepairShape};
+
+    fn range_component(id: u32, object_id: &str) -> MaskComponent {
+        MaskComponent {
+            id,
+            enabled: true,
+            blend: BlendOp::Add,
+            inverted: false,
+            geometry: ComponentGeometry::ColorRange {
+                object_id: object_id.to_string(),
+                develop_prefix: "dev".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn v312_sampled_repair_shape_range_refs_are_collected() {
+        let shape = RepairShape::Area {
+            components: vec![
+                range_component(1, "target-range"),
+                MaskComponent {
+                    id: 2,
+                    enabled: false,
+                    ..range_component(2, "disabled-range")
+                },
+            ],
+            inverted: false,
+        };
+        let mut wanted = Vec::new();
+        collect_shape_range_refs(&shape, &mut wanted);
+        assert_eq!(wanted, vec!["target-range".to_string()]);
+        assert!(
+            !wanted.iter().any(|id| id == "disabled-range"),
+            "停用组件不收集"
+        );
+    }
+
+    #[test]
+    fn v312_non_area_shape_has_no_range_refs() {
+        let shape = RepairShape::Circle {
+            center: lumicraft_core::GradientEnd { x: 1.0, y: 1.0 },
+            radius: 4.0,
+            feather: 0.0,
+        };
+        let mut wanted = Vec::new();
+        collect_shape_range_refs(&shape, &mut wanted);
+        assert_eq!(wanted, Vec::<String>::new());
+    }
 }

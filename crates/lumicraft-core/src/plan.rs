@@ -113,6 +113,7 @@ impl ImageVersions {
                 | crate::FRAME_EXTRAS_ENGINE_VERSION
                 | crate::LIGHT_COLOR_ENGINE_VERSION
                 | crate::MANUAL_MASK_ENGINE_VERSION
+                | crate::SAMPLED_REPAIR_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -177,6 +178,9 @@ impl ImageVersions {
             crate::MANUAL_MASK_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::MANUAL_MASK_ENGINE_VERSION
             }
+            crate::SAMPLED_REPAIR_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::SAMPLED_REPAIR_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -188,7 +192,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.manual_masks.is_some() {
+            if document.sampled_repairs.is_some() {
+                crate::SAMPLED_REPAIR_ENGINE_VERSION.to_string()
+            } else if document.manual_masks.is_some() {
                 crate::MANUAL_MASK_ENGINE_VERSION.to_string()
             } else if document.light_color.is_some() {
                 crate::LIGHT_COLOR_ENGINE_VERSION.to_string()
@@ -288,6 +294,9 @@ pub struct ImagingSnapshot {
     /// V3-11：命名组合蒙版段。进成像身份与块键，不进显影键；中性段归一为缺段。
     /// 固定范围覆盖对象本体由服务按引用绑定，算子身份在下游追加。
     pub manual_masks: Option<crate::manual_mask::ManualMaskSegment>,
+    /// V3-12：取样修复段。进成像身份与块键，不进显影键；空段归一为缺段。
+    /// 固定范围覆盖对象本体由服务按引用绑定；所有项从修复前画面取样、按序合成。
+    pub sampled_repairs: Option<crate::sampled_repair::SampledRepairSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -420,6 +429,9 @@ pub enum PlanStep {
     SaturationAdjustment(SaturationAdjustment),
     /// 修补点：按源坐标足迹取样并柔和融合（C08）。在既有全图点算子之后、降噪之前。
     RepairSpots,
+    /// 取样修复（V3-12）：四种工具按列表顺序从修复前画面取样合成。与 [`Self::RepairSpots`]
+    /// 共用源阶段执行，位于同一位置（全图点算子之后、降噪之前）。
+    SampledRepairs,
     /// 降噪：固定小窗的保边平滑（C08）。在修补之后、去雾之前。
     Denoise { amount: f32 },
     /// 去雾：源块邻域，按局部暗通道均值压回雾幕。
@@ -496,6 +508,7 @@ impl PlanStep {
             Self::VibranceAdjustment(_) => "working.vibrance",
             Self::SaturationAdjustment(_) => "working.saturation",
             Self::RepairSpots => "working.repair",
+            Self::SampledRepairs => "working.sampled_repair",
             Self::Denoise { .. } => "working.denoise",
             Self::Dehaze { .. } => "working.dehaze",
             Self::Clarity { .. } => "working.clarity",
@@ -579,7 +592,9 @@ impl PlanStep {
             | Self::ContrastAdjustment(_)
             | Self::VibranceAdjustment(_)
             | Self::SaturationAdjustment(_) => ("none", FootprintKind::PerPixel, false, "block"),
-            Self::RepairSpots => ("none", FootprintKind::FiniteNeighborhood, true, "block"),
+            Self::RepairSpots | Self::SampledRepairs => {
+                ("none", FootprintKind::FiniteNeighborhood, true, "block")
+            }
             Self::Denoise { .. }
             | Self::Dehaze { .. }
             | Self::Clarity { .. }
@@ -774,6 +789,7 @@ impl ImagingSnapshot {
                 | crate::FRAME_EXTRAS_ENGINE_VERSION
                 | crate::LIGHT_COLOR_ENGINE_VERSION
                 | crate::MANUAL_MASK_ENGINE_VERSION
+                | crate::SAMPLED_REPAIR_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -866,6 +882,11 @@ impl ImagingSnapshot {
         // 改名、停用组件与中性参数不击穿缓存，但有效蒙版的几何/边缘/笔迹/范围对象计入。
         if let Some(segment) = self.manual_masks.as_ref() {
             parts.extend(segment.imaging_canonical());
+        }
+        // V3-12：取样修复段只把生效项计入成像身份；停用／零强度项不击穿缓存。
+        if let Some(segment) = self.sampled_repairs.as_ref() {
+            parts.push("sampled_repairs".to_string());
+            parts.push(segment.imaging_canonical());
         }
         parts.push("curves".to_string());
         parts.push(canonical_curves(&self.curves));
@@ -1047,6 +1068,13 @@ impl ImagingSnapshot {
         }
         if !self.repair_spots.is_empty() {
             steps.push(PlanStep::RepairSpots);
+        }
+        if self.sampled_repairs.as_ref().is_some_and(|seg| {
+            seg.items
+                .iter()
+                .any(crate::sampled_repair::RepairEntry::is_effective)
+        }) {
+            steps.push(PlanStep::SampledRepairs);
         }
         if let Some(detail) = self.neighborhood_ops() {
             if detail.denoise != 0.0 {
@@ -1428,6 +1456,8 @@ pub struct ImageRecipe {
     frame_extras: Option<crate::frame_extras::FrameExtras>,
     local_regions: Vec<LocalRegion>,
     repair_spots: Vec<crate::repair::RepairSpot>,
+    /// V3-12：取样修复段。执行侧据此编译求值器；空段时旧链不变。
+    sampled_repairs: Option<crate::sampled_repair::SampledRepairSegment>,
     /// BR03：仅在显式窄编译入口装配；正式入口恒为 `None`。
     analysis: Option<AnalysisBinding>,
     /// C14：已解析并核对的确认人物覆盖，仅随确切方案附件装配。

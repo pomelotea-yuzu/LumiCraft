@@ -42,6 +42,7 @@ fn snapshot_neutral() -> ImagingSnapshot {
         frame_extras: None,
         light_color: None,
         manual_masks: None,
+        sampled_repairs: None,
         source: SourceIdentity::new("c33-cpu-ref"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

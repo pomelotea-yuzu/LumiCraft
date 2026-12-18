@@ -67,7 +67,7 @@ const DONOR_DISTANCE_RATIOS: [f32; 3] = [3.0, 2.5, 2.2];
 const SQRT_HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// 环带采样方向：16 个固定角度，等角分布。
-const RING_DIRECTIONS: [[f32; 2]; 16] = [
+pub(crate) const RING_DIRECTIONS: [[f32; 2]; 16] = [
     [1.0, 0.0],
     [0.923_879_5, 0.382_683_4],
     [SQRT_HALF, SQRT_HALF],

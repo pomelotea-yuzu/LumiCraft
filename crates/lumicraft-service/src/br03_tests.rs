@@ -883,6 +883,7 @@ fn br03_01_rotated_fit_matches_independent_weighting_then_original_sampling() {
         crop: snapshot.crop,
         local_regions: Vec::new(),
         repair_spots: Vec::new(),
+        sampled_repairs: None,
         analysis: None,
         person: None,
         auto_masks: Vec::new(),

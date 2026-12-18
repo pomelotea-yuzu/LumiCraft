@@ -292,7 +292,16 @@ pub fn warp_source_window(
 /// 额度换算溢出。
 pub fn warp_source_stage_bytes(plan: &RenderPlan) -> Result<u64, ExecError> {
     let ops = plan.neighborhood_ops().unwrap_or_default();
-    let base = neighborhood::source_stage_scratch_bytes(ops, plan.repair_spots().len(), 0)?;
+    // V3-12：新修复段与旧修补点共用源阶段决策表额度，按两者的生效项合计。
+    let sampled_count = plan
+        .recipe()
+        .sampled_repairs()
+        .map_or(0, |seg| seg.items.len());
+    let base = neighborhood::source_stage_scratch_bytes(
+        ops,
+        plan.repair_spots().len() + sampled_count,
+        0,
+    )?;
     if plan.recipe().skin().is_none() {
         return Ok(base);
     }
@@ -339,6 +348,8 @@ pub struct Composition {
     pub monochrome: bool,
     /// 修补点（C08）；空表示无修补。
     pub repair_spots: Vec<RepairSpot>,
+    /// V3-12：取样修复段；空段表示无新修复。
+    pub sampled_repairs: Option<crate::sampled_repair::SampledRepairSegment>,
     /// BR03：显式带分析绑定编译时才有值；正式入口恒为 `None`。
     pub analysis: Option<AnalysisBinding>,
     /// C14：随确切方案解析的确认人物覆盖；无人物区时为 `None`。
@@ -377,6 +388,7 @@ impl Composition {
             range_bindings: config.range_bindings().to_vec(),
             monochrome: config.mono_ref().is_some(),
             repair_spots: config.repair_spots().to_vec(),
+            sampled_repairs: config.sampled_repairs().cloned(),
             analysis: config.analysis().cloned(),
             person: config.person().cloned(),
             auto_masks: config.auto_masks().to_vec(),

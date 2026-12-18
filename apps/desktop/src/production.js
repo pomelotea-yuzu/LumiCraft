@@ -89,8 +89,27 @@ import {
   spotPatch,
   spotRemovePatch,
 } from "./repair_tool.js";
+import {
+  TOOL_KINDS,
+  TOOL_LABELS,
+  allocateRepairId,
+  anchorCenter,
+  circleShape,
+  clampBrushRadius,
+  gestureBaseline,
+  lassoShape,
+  makeSegment,
+  newRepair,
+  removeItem,
+  repairLabel,
+  segmentItems,
+  segmentPatch,
+  singlePointStroke,
+  toggleItem,
+} from "./sampled_repair_tools.js";
 import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
+import { createSampledRepairQueue } from "./sampled_repair_queue.js";
 import { createSettleGuard } from "./gesture_settle.js";
 import { createSliderGesture } from "./slider_gesture.js";
 import { frameRejection } from "./frame_gate.js";
@@ -342,6 +361,14 @@ const repairRadiusOut = document.getElementById("repair-radius-out");
 const repairDeleteBtn = document.getElementById("repair-delete");
 const repairListEl = document.getElementById("repair-list");
 const repairHintEl = document.getElementById("repair-hint");
+// V3-12：四种取样修复工具控件。
+const repairToolsEl = document.getElementById("repair-tools");
+const sampledListEl = document.getElementById("sampled-list");
+const sampledStrengthEl = document.getElementById("sampled-strength");
+const sampledStrengthOut = document.getElementById("sampled-strength-out");
+const sampledToggleBtn = document.getElementById("sampled-toggle-btn");
+const sampledDeleteBtn = document.getElementById("sampled-delete-btn");
+const sampledMarkersBtn = document.getElementById("sampled-markers-btn");
 const regionToggleBtn = document.getElementById("region-toggle");
 const regionDeleteBtn = document.getElementById("region-delete");
 const regionResetBtn = document.getElementById("region-reset");
@@ -1330,6 +1357,8 @@ const state = {
   // C14：候选只在本代次有效；确认前不写文档，所有点选都经服务复核。
   person: { candidates: [], handle: null, status: "" },
   repair: { radius: DEFAULT_REPAIR_RADIUS, selectedId: null },
+  // V3-12：四种取样修复工具与当前工具/选中项。
+  sampledRepair: { tool: TOOL_KINDS.point, selectedId: null, radius: 12, strength: 1 },
   nextSpotId: 1,
   localDrag: null,
   editContext: 0,
@@ -3364,6 +3393,8 @@ function syncRepairPanel(doc) {
   repairHintEl.textContent = spot
     ? `已选 #${spot.id}：拖动标记可移点，右侧改半径，删除按钮移除该点。`
     : "在画面上点击瑕疵落点；点已有标记可选中并拖动。";
+  // V3-12：同步四种工具、取样修复列表与选中项控件。
+  syncSampledRepairPanel(target);
 }
 
 /** 半径改动：选中点改该点，否则改下一个点的默认值。 */
@@ -3403,6 +3434,162 @@ repairDeleteBtn.addEventListener("click", async () => {
     fail(error?.message || String(error));
   }
 });
+
+// ---------- V3-12 取样修复面板 ----------
+
+/** 当前选中的取样修复项。兼容项（legacy）也进列表，但不可换源。 */
+function selectedSampledItem(doc = current()) {
+  const items = segmentItems(doc);
+  return items.find((item) => Number(item.id) === Number(state.sampledRepair.selectedId)) ?? null;
+}
+
+/** 把整段经账本提交（一次手势一步）；`null` 表示移除整段。 */
+async function commitSampledSegment(segment) {
+  await applyPatches([segmentPatch(segment)], { commit: true });
+  state.sampledRepair.selectedId = null;
+  syncRepairPanel(current());
+}
+
+/** 同步四种工具按钮、修复列表与选中项控件。 */
+function syncSampledRepairPanel(doc) {
+  const items = segmentItems(doc ?? current());
+  const sr = state.sampledRepair;
+  if (!items.some((item) => Number(item.id) === Number(sr.selectedId))) {
+    sr.selectedId = items.length ? Number(items[0].id) : null;
+  }
+  if (repairToolsEl) {
+    for (const btn of repairToolsEl.querySelectorAll("[data-repair-tool]")) {
+      btn.setAttribute("aria-pressed", btn.dataset.repairTool === sr.tool ? "true" : "false");
+    }
+  }
+  if (sampledListEl) {
+    sampledListEl.replaceChildren(
+      ...items.map((item, index) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = repairLabel(item, index);
+        button.dataset.active = Number(item.id) === Number(sr.selectedId) ? "1" : "0";
+        button.addEventListener("click", () => {
+          sr.selectedId = Number(item.id);
+          syncRepairPanel(current());
+        });
+        return button;
+      }),
+    );
+  }
+  const selected = selectedSampledItem(doc ?? current());
+  const editable = Boolean(selected && selected.entry !== "legacy" && !state.compare && !state.serviceFrozen);
+  if (sampledStrengthEl && document.activeElement !== sampledStrengthEl) {
+    sampledStrengthEl.value = String(Math.round(clampStrength(selected?.strength ?? sr.strength) * 100));
+  }
+  if (sampledStrengthOut) {
+    sampledStrengthOut.textContent = `${Math.round(clampStrength(selected?.strength ?? sr.strength) * 100)}%`;
+  }
+  if (sampledToggleBtn) sampledToggleBtn.disabled = !editable;
+  if (sampledDeleteBtn) sampledDeleteBtn.disabled = !editable;
+  if (sampledStrengthEl) sampledStrengthEl.disabled = !editable;
+}
+
+/** 选中工具：只改界面状态，不修改照片；更新提示语。 */
+function selectRepairTool(kind) {
+  if (!TOOL_KINDS[kind]) return;
+  state.sampledRepair.tool = kind;
+  const hints = {
+    point: "在瑕疵上点一下：默认就近选源，可先指定来源。",
+    brush: "沿杂线绘制：一笔共用一个取样偏移，松手确认。",
+    clone: "先指定取样点（或按住 Option 点取），再绘制；下一笔沿用偏移。",
+    area: "套索圈选或从「局部」借蒙版，拖动副轮廓取样后应用。",
+  };
+  if (repairHintEl) repairHintEl.textContent = hints[kind];
+  syncRepairPanel(current());
+}
+
+if (repairToolsEl) {
+  repairToolsEl.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-repair-tool]");
+    if (btn) selectRepairTool(btn.dataset.repairTool);
+  });
+}
+
+/** 强度改动：选中项改该项强度，否则改下一处的默认值。 */
+async function applySampledStrength(value) {
+  const strength = clampStrength(Number(value) / 100);
+  const sr = state.sampledRepair;
+  sr.strength = strength;
+  const selected = selectedSampledItem();
+  if (!selected || selected.entry === "legacy") {
+    syncRepairPanel(current());
+    return;
+  }
+  const items = segmentItems();
+  const next = { ...selected, strength };
+  replaceItemMut(items, next);
+  await commitSampledSegment(makeSegment(items));
+}
+
+/** 就地替换（复用纯函数语义，但避免再导入 replaceItem 的不可变约定）。 */
+function replaceItemMut(items, item) {
+  const index = items.findIndex((entry) => Number(entry?.id) === Number(item.id));
+  if (index >= 0) items[index] = item;
+}
+
+/** 暂停／恢复选中修复。 */
+async function toggleSelectedSampled() {
+  const selected = selectedSampledItem();
+  if (!selected || selected.entry === "legacy") return;
+  const items = segmentItems();
+  toggleItem(items, selected.id, selected.enabled === false);
+  await commitSampledSegment(makeSegment(items));
+}
+
+/** 删除选中修复。 */
+async function deleteSelectedSampled() {
+  const selected = selectedSampledItem();
+  if (!selected) return;
+  const items = segmentItems();
+  removeItem(items, selected.id);
+  await commitSampledSegment(items.length ? makeSegment(items) : null);
+}
+
+if (sampledStrengthEl) {
+  sampledStrengthEl.addEventListener("input", () => {
+    if (sampledStrengthOut) sampledStrengthOut.textContent = `${sampledStrengthEl.value}%`;
+  });
+  sampledStrengthEl.addEventListener("change", async () => {
+    try {
+      await applySampledStrength(Number(sampledStrengthEl.value));
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  });
+}
+if (sampledToggleBtn) {
+  sampledToggleBtn.addEventListener("click", async () => {
+    try {
+      await toggleSelectedSampled();
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  });
+}
+if (sampledMarkersBtn) {
+  sampledMarkersBtn.addEventListener("click", () => {
+    const hidden = !state.sampledRepair.markersHidden;
+    state.sampledRepair.markersHidden = hidden;
+    sampledMarkersBtn.setAttribute("aria-pressed", hidden ? "true" : "false");
+    sampledMarkersBtn.textContent = hidden ? "显示标记" : "隐藏标记";
+    drawOverlay();
+  });
+}
+if (sampledDeleteBtn) {
+  sampledDeleteBtn.addEventListener("click", async () => {
+    try {
+      await deleteSelectedSampled();
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  });
+}
 
 let localParamControls = null;
 
@@ -4162,6 +4349,9 @@ function drawOverlay() {
     localTool: state.localTool,
     levelLine: state.levelLine,
     repair: state.repair,
+    sampledRepairs: segmentItems(current()),
+    sampledSelectedId: state.sampledRepair.selectedId,
+    markersHidden: state.sampledRepair.markersHidden ?? false,
     person: state.person,
     liquifyHover: state.liquifyHover,
     gesture: state.gesture,
@@ -4408,6 +4598,42 @@ async function repairDown(event) {
   if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
     status("修补换算失败：画面映射未就绪或形变映射失配");
     return null;
+  }
+  // V3-12：选中取样修复工具时，落点新建一处取样修复（与旧圆点互斥的表示）。
+  const tool = state.sampledRepair.tool;
+  if (tool && TOOL_KINDS[tool]) {
+    const items = segmentItems(current());
+    const id = allocateRepairId(items, state.nextSpotId);
+    state.nextSpotId = id;
+    const center = anchorCenter(point);
+    const radius = clampBrushRadius(state.sampledRepair.radius);
+    // 形状必须与工具类型匹配（否则服务严格校验拒绝）。
+    let shape;
+    if (tool === TOOL_KINDS.brush || tool === TOOL_KINDS.clone) {
+      shape = { kind: "brush", strokes: [singlePointStroke(center, radius)] };
+    } else if (tool === TOOL_KINDS.area) {
+      // 区域套索在收齐路径后补写；这里先放一个三点最小套索作草稿。
+      shape = lassoShape([
+        { x: center.x - radius, y: center.y - radius },
+        { x: center.x + radius, y: center.y - radius },
+        { x: center.x, y: center.y + radius },
+      ]);
+    } else {
+      shape = circleShape(center, radius);
+    }
+    // 默认来源：从目标平移一段距离（自动找源会在服务求值器里进一步择优）。
+    const source = { x: center.x + 24, y: center.y };
+    const repair = newRepair({
+      id,
+      kind: tool,
+      target: shape,
+      targetAnchor: center,
+      sourceAnchor: source,
+      auto: tool !== TOOL_KINDS.clone,
+      strength: state.sampledRepair.strength,
+    });
+    state.sampledRepair.selectedId = id;
+    return { mode: "sampledNew", repair, sent: false };
   }
   const spots = repairSpots(current());
   const hit = hitSpot(spots, point, repairHitTolerance());
@@ -4813,6 +5039,15 @@ canvas.addEventListener("pointerdown", async (event) => {
         await ensureGesture();
         drag.sent = true;
         await applyPatches([spotPatch(drag.spot)]);
+      } else if (drag.mode === "sampledNew") {
+        // V3-12：取样修复按整段提交，松手时确认一次修订。
+        await ensureGesture();
+        drag.sent = true;
+        const items = segmentItems();
+        items.push({ entry: "sampled", ...drag.repair });
+        await applyPatches([segmentPatch(makeSegment(items))], { commit: true });
+        state.sampledRepair.selectedId = drag.repair.id;
+        syncRepairPanel(current());
       }
     }
   } catch (error) {

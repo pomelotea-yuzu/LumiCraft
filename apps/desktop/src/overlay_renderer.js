@@ -105,7 +105,60 @@ function drawOverlay() {
   else if (view.tool === "gradient" && view.localTool === "makeup") drawMakeupOverlay();
   else if (view.tool === "gradient" && view.localTool === "skin") drawSkinSpots();
   else if (view.tool === "gradient") drawRegionOverlay(doc);
-  if (view.tool === "repair") drawRepairOverlay(doc);
+  if (view.tool === "repair") {
+    drawRepairOverlay(doc);
+    drawSampledRepairOverlay();
+  }
+}
+
+/**
+ * V3-12：取样修复标记——目标实线、取样源同形虚线+连线、保护斜纹。
+ * 隐藏辅助标记后完全不画；标记不进成片也不进导出。只画选中项及其余项的目标轮廓。
+ */
+function drawSampledRepairOverlay() {
+  const m = view.mapping;
+  if (!m || view.compare || view.markersHidden) return;
+  const items = view.sampledRepairs ?? [];
+  if (!items.length) return;
+  const scale = (m.scale || 1) * (m.backing || 1);
+  for (const item of items) {
+    if (item.entry === "legacy") continue;
+    const selected = Number(item.id) === Number(view.sampledSelectedId);
+    const target = item.target_anchor;
+    const source = item.source_anchor;
+    if (!target || !source) continue;
+    const t = composedToDevice(m, overlayPoint(warpMarkPoint(target)));
+    const s = composedToDevice(m, overlayPoint(warpMarkPoint(source)));
+    const color = selected ? "#f2c14e" : "rgba(78,168,242,0.85)";
+    // 目标实线圆
+    ctx.strokeStyle = color;
+    ctx.lineWidth = selected ? 2.5 : 1.5;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, 8 * scale, 0, Math.PI * 2);
+    ctx.stroke();
+    // 取样源虚线圆 + 连线
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, 8 * scale, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(t.x, t.y);
+    ctx.lineTo(s.x, s.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // 保护斜纹：用短斜线示意（保护区形状由服务精确求值，这里只作定位提示）
+    if (item.protection) {
+      ctx.strokeStyle = selected ? "rgba(242,193,78,0.9)" : "rgba(235,120,120,0.8)";
+      ctx.lineWidth = 1;
+      for (let i = -8; i <= 8; i += 4) {
+        ctx.beginPath();
+        ctx.moveTo(t.x + i * scale - 3, t.y + 10 * scale);
+        ctx.lineTo(t.x + i * scale + 3, t.y + 4 * scale);
+        ctx.stroke();
+      }
+    }
+  }
 }
 
 /** C14：把已检测的候选覆盖框投到画布；只画覆盖层，不进照片帧。 */

@@ -194,6 +194,14 @@ pub enum DocumentError {
     RepairNotFinite,
     /// 修补点中心越出源边界。
     RepairOutOfBounds,
+    /// V3-12：取样修复段版本未知。
+    SampledRepairVersion,
+    /// V3-12：取样修复项数超过单图上限。
+    SampledRepairCount,
+    /// V3-12：取样修复参数、坐标或范围越界。
+    SampledRepairRange,
+    /// V3-12：修复工具类型与形状不匹配。
+    SampledRepairShape,
     /// 四分之一转次数越出 0…3。
     QuarterTurnsOutOfRange,
     /// 细转角度越出 ±45.0°。
@@ -266,6 +274,10 @@ impl fmt::Display for DocumentError {
             Self::RepairRadius => write!(f, "repair.radius"),
             Self::RepairNotFinite => write!(f, "repair.not_finite"),
             Self::RepairOutOfBounds => write!(f, "repair.out_of_bounds"),
+            Self::SampledRepairVersion => write!(f, "sampled_repair.version"),
+            Self::SampledRepairCount => write!(f, "sampled_repair.count"),
+            Self::SampledRepairRange => write!(f, "sampled_repair.range"),
+            Self::SampledRepairShape => write!(f, "sampled_repair.shape"),
             Self::QuarterTurnsOutOfRange => write!(f, "geometry.quarter_turns"),
             Self::FineAngleOutOfRange => write!(f, "geometry.fine_angle"),
             Self::CropRequiredForAngle => write!(f, "geometry.crop_required"),
@@ -965,6 +977,10 @@ pub struct EditDocument {
     /// 旧档逐字节不变。带合法段时写 schema v17。段内容进内容与成像身份，不进显影键。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_masks: Option<crate::manual_mask::ManualMaskSegment>,
+    /// V3-12：取样修复段。兼容项按原顺序收容旧 `repair_spots`；空段归一为缺段。
+    /// 带合法段时写 schema v18。段内容进内容与成像身份，不进显影键。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_repairs: Option<crate::sampled_repair::SampledRepairSegment>,
 }
 
 impl Default for EditDocument {
@@ -990,6 +1006,7 @@ impl Default for EditDocument {
             frame_extras: None,
             light_color: None,
             manual_masks: None,
+            sampled_repairs: None,
         }
     }
 }
@@ -1025,6 +1042,7 @@ impl EditDocument {
             && self.raw_develop.is_none()
             && self.light_color.is_none()
             && self.manual_masks.is_none()
+            && self.sampled_repairs.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1140,12 +1158,41 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含手动蒙版段 v17，含全局光色段 v16，含构图扩展段 v15，
-    /// 含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
+    /// V3-12：设置取样修复段并同步 schema。空段归一为缺段，回落版本。
+    ///
+    /// 首次写入非空段时，把现有旧圆点按原顺序收进段首作为兼容项并清空旧数组，
+    /// 使两份列表不会同时含数据（设计 §2）。兼容项保留原圆点数据，仍用原算法。
+    #[must_use]
+    pub fn with_sampled_repairs(
+        mut self,
+        segment: Option<crate::sampled_repair::SampledRepairSegment>,
+    ) -> Self {
+        let mut segment = segment.filter(|seg| !seg.is_empty());
+        if let (Some(seg), false) = (segment.as_mut(), self.repair_spots.is_empty()) {
+            let legacy: Vec<crate::sampled_repair::RepairEntry> = self
+                .repair_spots
+                .iter()
+                .copied()
+                .map(crate::sampled_repair::RepairEntry::Legacy)
+                .collect();
+            let mut items = legacy;
+            items.extend(std::mem::take(&mut seg.items));
+            seg.items = items;
+            self.repair_spots.clear();
+        }
+        self.sampled_repairs = segment;
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含取样修复段 v18，含手动蒙版段 v17，含全局光色段 v16，
+    /// 含构图扩展段 v15，含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.manual_masks.is_some() {
+        if self.sampled_repairs.is_some() {
+            crate::SAMPLED_REPAIR_DOCUMENT_SCHEMA_VERSION
+        } else if self.manual_masks.is_some() {
             crate::MANUAL_MASK_DOCUMENT_SCHEMA_VERSION
         } else if self.light_color.is_some() {
             crate::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION
@@ -1320,6 +1367,13 @@ impl EditDocument {
         )?;
         validate_regions(&self.local_regions, extent, source)?;
         validate_spots(&self.repair_spots, extent)?;
+        // V3-12：新段与旧圆点数组不得同时含数据（设计 §2）。
+        if self.sampled_repairs_both_lists() {
+            return Err(DocumentError::SampledRepairCount);
+        }
+        if let Some(segment) = &self.sampled_repairs {
+            segment.validate()?;
+        }
         self.curves.validate()?;
         self.color_mix.validate()?;
         Ok(())
@@ -1407,6 +1461,15 @@ impl EditDocument {
             }
             self.schema = self.effective_schema();
         }
+        // V3-12：空段归一为缺段并回落 schema。
+        if self
+            .sampled_repairs
+            .as_ref()
+            .is_some_and(crate::sampled_repair::SampledRepairSegment::is_empty)
+        {
+            self.sampled_repairs = None;
+            self.schema = self.effective_schema();
+        }
         if self
             .global
             .iter()
@@ -1447,6 +1510,18 @@ impl EditDocument {
             && normalized.light_color.is_none()
             // V3-11：非空的命名蒙版段是一次实际局部编辑。
             && normalized.manual_masks.is_none()
+            // V3-12：非空的取样修复段是一次实际编辑。
+            && normalized.sampled_repairs.is_none()
+    }
+
+    /// 新段与旧圆点数组是否同时含数据：两份列表不得同时非空（设计 §2）。
+    #[must_use]
+    pub fn sampled_repairs_both_lists(&self) -> bool {
+        !self.repair_spots.is_empty()
+            && self
+                .sampled_repairs
+                .as_ref()
+                .is_some_and(|seg| !seg.is_empty())
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -1526,6 +1601,11 @@ impl EditDocument {
         // V3-11：手动蒙版段内容身份含名称、停用组件与全部参数。
         if let Some(segment) = self.manual_masks.as_ref() {
             parts.extend(segment.canonical());
+        }
+        // V3-12：取样修复段内容身份含顺序、ID、锚点、覆盖、强度与引用。
+        if let Some(segment) = self.sampled_repairs.as_ref() {
+            parts.push("sampled_repairs".to_string());
+            parts.push(segment.canonical());
         }
         parts
     }
@@ -1717,6 +1797,7 @@ impl C06Document {
             frame_extras: None,
             light_color: None,
             manual_masks: None,
+            sampled_repairs: None,
         }
     }
 }
@@ -1801,6 +1882,7 @@ impl PreviousDocument {
             frame_extras: None,
             light_color: None,
             manual_masks: None,
+            sampled_repairs: None,
         }
     }
 }

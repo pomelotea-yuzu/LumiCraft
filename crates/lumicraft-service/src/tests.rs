@@ -786,6 +786,7 @@ mod c31_tiled_tests {
             frame_extras: None,
             light_color: None,
             manual_masks: None,
+            sampled_repairs: None,
             source: lumicraft_core::SourceIdentity::new("c".repeat(64)),
             source_kind: lumicraft_core::SourceKind::Ordinary,
             params: Default::default(),
