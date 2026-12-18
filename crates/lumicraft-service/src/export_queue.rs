@@ -126,6 +126,15 @@ impl EditorService {
             .export_queue(batch_id)
             .map_err(|_| ServiceError::Fault("queue.read"))?
             .ok_or(ServiceError::Fault("queue.none"))?;
+        // V3-11/R1：冻结文档存在时**必须**按原修订重建，绝不回落到当前工作区新修订。
+        // 至少一行可重建就装批出片；全部不可重建则明确受阻（fail closed），队列保留待续。
+        if record
+            .items
+            .iter()
+            .any(|item| item.frozen_document.is_some())
+        {
+            return self.export_continue_frozen(&record);
+        }
         // 只重派未完成项；已发布项不重复输出。
         let pending_ids: Vec<String> = record
             .items
@@ -231,6 +240,229 @@ impl EditorService {
         }
     }
 
+    /// 从队列行的冻结文档重建同修订票。
+    ///
+    /// 按冻结的源摘要探源、用冻结确认文档构造快照，从档库解析全部不可变附件，
+    /// 以原 `plan_id` 核验等价后返回票。任一步失败都返回错误，调用方保留该行待续，
+    /// 绝不用当前工作区的新修订顶替（审阅 R1 / 设计 §5）。
+    ///
+    /// # Errors
+    /// 无档库、源失联/变化、冻结文档非法、附件缺失/损坏或计划身份不等价。
+    #[allow(
+        clippy::too_many_lines,
+        clippy::needless_continue,
+        clippy::single_match_else,
+        reason = "按冻结依赖逐项解析并一次核验，集中便于审计"
+    )]
+    fn rebuild_frozen_ticket(
+        &self,
+        record: &ExportQueueRecord,
+        item: &QueueItem,
+    ) -> Result<crate::batch_export::ExportTicket, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        // 按冻结摘要反解规范路径；摘要对应多路径时（如相同夹具多张），用当前工作区
+        // 按 photo_id 定位路径，但**仍以冻结摘要核对字节**，绝不因路径一致就放松身份。
+        let binding = match archive
+            .binding_by_sha(&item.binding_sha256)
+            .map_err(|_| ServiceError::Fault("queue.binding"))?
+        {
+            Some(binding) => binding,
+            None => {
+                let ws = self
+                    .workspace_snapshot()
+                    .ok_or(ServiceError::Fault("queue.workspace"))?;
+                let entry = ws
+                    .find(&item.photo_id)
+                    .ok_or(ServiceError::Stale("queue.source_missing"))?;
+                SourceBinding::new(entry.path.clone(), item.binding_sha256.clone())
+            }
+        };
+        let prepared = self.prepare_source_expected(&binding.canonical_path, Some(&binding))?;
+        let document_json = item
+            .frozen_document
+            .as_deref()
+            .ok_or(ServiceError::Stale("queue.no_frozen_document"))?;
+        let document = lumicraft_core::EditDocument::from_json(document_json)
+            .map_err(|_| ServiceError::Fault("queue.document"))?;
+        document.validate(prepared.info.effective_size, prepared.info.source_kind)?;
+        // revision 不进成像身份；用冻结 token 对应的修订（取不到用 0，仅作版本标记）。
+        let frozen_revision = archive
+            .stored_revision(&binding)
+            .map_err(|_| ServiceError::Fault("queue.revision"))?
+            .unwrap_or(0);
+        let snapshot = lumicraft_io::snapshot_with_document(
+            &prepared.session.source,
+            &document,
+            frozen_revision,
+        );
+        let snapshot = self.capture_external(&snapshot);
+        let inputs = self.prepare_external(&snapshot.external_refs)?;
+        let local_lut = self.prepare_local_lut(&snapshot)?;
+        let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let skin = if document.skin.is_some() {
+            crate::skin::resolve_skin_attachment(
+                self,
+                &snapshot,
+                document.skin.as_ref(),
+                person.as_ref(),
+            )?
+        } else {
+            None
+        };
+        let warp = crate::warp::resolve_warp_attachment(
+            self,
+            &snapshot,
+            document.warp.as_ref(),
+            person.as_ref(),
+        )?;
+        let makeup = if document.makeup.is_some() {
+            crate::makeup::resolve_makeup_attachment(
+                self,
+                &snapshot,
+                document.makeup.as_ref(),
+                person.as_ref(),
+            )?
+        } else {
+            None
+        };
+        let auto = crate::auto_mask::resolve_auto_attachments(self, &snapshot)?;
+        let auto_bindings = auto
+            .as_ref()
+            .map_or(&[][..], |attachment| attachment.bindings.as_slice());
+        let composition = self.resolve_composition_binding(
+            &snapshot,
+            auto_bindings,
+            prepared.info.effective_size,
+        )?;
+        let lens = self.resolve_lens_attachment(&snapshot)?;
+        let ranges = crate::manual_mask_range::resolve_range_bindings(
+            self,
+            &snapshot,
+            prepared.info.effective_size,
+        )?;
+        let target = parse_size(&item.size).render_target();
+        let plan = crate::person::compile_plan_with_deps(
+            &snapshot,
+            target,
+            &inputs,
+            local_lut.as_ref(),
+            person.as_ref(),
+            skin.as_ref().map(|attachment| &attachment.binding),
+            warp.as_ref().map(|attachment| &attachment.binding),
+            makeup.as_ref().map(|attachment| &attachment.binding),
+            auto.as_ref(),
+            composition.as_ref().map(|a| &a.binding),
+            lens.as_ref().map(|a| &a.ops),
+            &ranges,
+        )?;
+        if plan.plan_id != item.dependency_digest {
+            return Err(ServiceError::Stale("queue.plan"));
+        }
+        let privacy = crate::export_privacy::PrivacySpec::from_keys(
+            item.frozen_privacy.as_deref().unwrap_or(&[]),
+        );
+        let warp_slot = document.warp.clone();
+        let makeup_slot = document.makeup.clone();
+        Ok(crate::batch_export::ExportTicket {
+            photo_id: item.photo_id.clone(),
+            path: binding.canonical_path.clone(),
+            source: prepared.session.source.clone(),
+            binding,
+            variant_id: item.variant_id.clone(),
+            revision_token: item.revision_token.clone(),
+            snapshot,
+            frozen_document: Some(document),
+            inputs,
+            local_lut,
+            person,
+            skin,
+            warp,
+            makeup,
+            auto,
+            composition,
+            lens,
+            warp_slot,
+            makeup_slot,
+            format: match record.format.as_str() {
+                "png" => crate::OutputFormat::Png,
+                _ => crate::OutputFormat::Jpeg,
+            },
+            size: parse_size(&item.size),
+            plan_id: plan.plan_id,
+            file_name: item.file_name.clone(),
+            target: record.target_dir.join(&item.file_name),
+            prepare_failure: None,
+            privacy,
+        })
+    }
+
+    /// 按冻结文档重建同修订批次并装批位；至少一行可重建才成功。
+    ///
+    /// 不可重建的行不进新批次、原队列保留待续；成功装批的批次由调用方驱动。
+    fn export_continue_frozen(&self, record: &ExportQueueRecord) -> Result<u64, ServiceError> {
+        use crate::batch_export::{
+            ActiveBatch, BatchItem, BatchItemState, ExportBatch, ExportTicket,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pending = |item: &QueueItem| {
+            matches!(
+                item.state,
+                QueueItemState::Pending
+                    | QueueItemState::Failed
+                    | QueueItemState::NotRun
+                    | QueueItemState::NeedsReconcile
+            )
+        };
+        let mut tickets: Vec<ExportTicket> = Vec::new();
+        for item in record.items.iter().filter(|item| pending(item)) {
+            // 该行不可复现则跳过（保留队列），其他项照常续跑。
+            if let Ok(ticket) = self.rebuild_frozen_ticket(record, item) {
+                tickets.push(ticket);
+            }
+        }
+        if tickets.is_empty() {
+            return Err(ServiceError::Fault("queue.frozen_none"));
+        }
+        let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
+        let format = match record.format.as_str() {
+            "png" => crate::OutputFormat::Png,
+            _ => crate::OutputFormat::Jpeg,
+        };
+        let size = parse_size(&record.size);
+        let batch = ExportBatch {
+            id,
+            items: tickets
+                .iter()
+                .map(|ticket| BatchItem {
+                    photo_id: ticket.photo_id.clone(),
+                    state: BatchItemState::Pending,
+                })
+                .collect(),
+            done: false,
+            stopped: false,
+            format,
+            size,
+        };
+        let mut slot = crate::batch_export::lock(&self.batch)?;
+        if slot.is_some() {
+            return Err(ServiceError::Busy("batch"));
+        }
+        *slot = Some(ActiveBatch {
+            id,
+            batch,
+            tickets,
+            stop: std::sync::Arc::new(AtomicBool::new(false)),
+            current_cancel: std::sync::Arc::new(AtomicBool::new(false)),
+            attempts: std::collections::HashMap::new(),
+            retry: None,
+            retained_tickets: Vec::new(),
+        });
+        Ok(id)
+    }
+
     /// 按冻结项的原片摘要解析绑定，并读取该原片当前档库身份，供续跑前核对。
     #[must_use]
     pub fn export_queue_binding_ready(&self, item: &QueueItem) -> bool {
@@ -280,6 +512,14 @@ impl EditorService {
                         .frozen_document
                         .as_ref()
                         .and_then(|document| document.to_json().ok()),
+                    frozen_privacy: Some(
+                        ticket
+                            .privacy
+                            .keep
+                            .iter()
+                            .map(|tag| tag.as_str().to_string())
+                            .collect(),
+                    ),
                     ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
                     state: QueueItemState::Pending,
                     bytes: None,

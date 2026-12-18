@@ -22,7 +22,7 @@ use lumicraft_core::{
 };
 use lumicraft_service::batch_export::{BatchExportRequest, BatchStart, ExportScope, OutputSize};
 use lumicraft_service::export_manifest::ExportManifestRequest;
-use lumicraft_service::{EditorService, OutputFormat, ServiceError};
+use lumicraft_service::{EditorService, OutputFormat};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -109,9 +109,10 @@ fn request(s: &EditorService, out: &Path) -> BatchExportRequest {
     }
 }
 
-/// 排队后改蒙版保存 → 重开续跑必须受阻，不能拿新修订出片。
+/// 排队后改蒙版保存 → 重开续跑按冻结修订重建票出片，不拿新修订（审阅 R1）。
+/// 冻结文档存在且可重建时必须成功；不可复现的行才受阻保留。
 #[test]
-fn continue_is_blocked_after_mask_edit_since_queue_revision() {
+fn continue_rebuilds_frozen_revision_after_mask_edit() {
     let dir = temp_dir("stale");
     let out = dir.join("out");
     std::fs::create_dir_all(&out).unwrap();
@@ -140,15 +141,23 @@ fn continue_is_blocked_after_mask_edit_since_queue_revision() {
         s.close_archive().unwrap();
     }
 
-    // 重开续跑：冻结 token 与当前修订不符 → Stale，不能用新覆盖出片。
+    // 重开续跑：冻结文档可重建 ⇒ 成功装批（按旧修订出片，不读当前新修订）。
     let s = service(&dir);
     let qid = s.export_unfinished().unwrap()[0].batch_id.clone();
     let result = s.export_continue(&qid);
-    assert!(
-        matches!(result, Err(ServiceError::Stale(_))),
-        "改蒙版后续跑应受阻: {result:?}"
-    );
-    // 队列仍保留待续。
-    assert_eq!(s.export_unfinished().unwrap().len(), 1);
+    assert!(result.is_ok(), "冻结文档可重建时续跑应成功: {result:?}");
+    let new_id = result.unwrap();
+    let done = s.export_drive(new_id).unwrap();
+    let published = done
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.state,
+                lumicraft_service::batch_export::BatchItemState::Published { .. }
+            )
+        })
+        .count();
+    assert_eq!(published, 1, "冻结续跑应发布一张成片");
     s.close_archive().unwrap();
 }
