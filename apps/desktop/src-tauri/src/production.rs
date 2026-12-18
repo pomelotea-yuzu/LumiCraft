@@ -552,6 +552,28 @@ pub fn prod_document(state: State<'_, ProdState>) -> Option<serde_json::Value> {
     state.service.document().map(|d| document_json(&d))
 }
 
+/// 当前草稿文档（V3-11）：面板段替换写的是草稿，画布绘制据此定位目标蒙版。
+/// 只读投影，不写编辑、不进存档。
+#[tauri::command]
+pub fn prod_draft_document(state: State<'_, ProdState>) -> Option<serde_json::Value> {
+    state.service.draft_document().map(|d| document_json(&d))
+}
+
+/// 提交当前隐式草稿（V3-11）：进入画布绘制前把面板建立的蒙版段落为确认基线，
+/// 否则隐式手势仍占用账本，画布的显式手势补丁会被 `service.gesture.owned` 拒绝。
+#[tauri::command]
+pub fn prod_commit_draft(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let before = state.service.revision();
+    match state.service.commit() {
+        Ok(snapshot) => Ok(json!({
+            "revision": snapshot.revision,
+            "changed": before.is_none_or(|r| r != snapshot.revision),
+            "document": document_json(&state.service.document().unwrap_or_default()),
+        })),
+        Err(e) => Err(state.fail(e)),
+    }
+}
+
 /// 保存失败后重试同一版。
 #[tauri::command]
 pub fn prod_save_retry(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {

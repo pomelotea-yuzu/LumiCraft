@@ -157,6 +157,12 @@ import {
   stackToWire,
 } from "./layers_controller.js";
 import { createManualMaskPanel } from "./manual_mask_panel.js";
+import {
+  regionViewFromComponent,
+  findComponent,
+  applyRegionToSegment,
+  maskPatch,
+} from "./mask_draw.js";
 import { acceptsEdgeStroke, strokeFrameFromPaint } from "./layer_transform.js";
 
 // FIX08/R03：修边落笔守卫。只有已绘制、未叠层变换、同激活同修订的 c18-tool 帧可接源落点。
@@ -1308,6 +1314,12 @@ const state = {
   selectedRegionId: null,
   nextRegionId: 1,
   brush: { radius: 40, feather: 0.5, erase: false },
+  // V3-11：画布绘制目标。为 null 时画布写旧局部区；为蒙版 ID 时写该蒙版的组件
+  // （regionPatch 在提交边界翻译成 manualMasks 整段补丁，走同一手势账本）。
+  maskDrawTarget: null,
+  // V3-11：命名蒙版段的权威前端镜像。面板段替换与画布绘制共用，避免服务隐式草稿
+  // 被切工具/无效化取消后丢失对象；每次提交仍由服务按整段严格校验（不绕过门禁）。
+  manualMaskSegment: null,
   // C14：候选只在本代次有效；确认前不写文档，所有点选都经服务复核。
   person: { candidates: [], handle: null, status: "" },
   repair: { radius: DEFAULT_REPAIR_RADIUS, selectedId: null },
@@ -1685,6 +1697,7 @@ const maskPanelEl = {
   delete: document.getElementById("mask-delete"),
   toggle: document.getElementById("mask-toggle"),
   invert: document.getElementById("mask-invert"),
+  draw: document.getElementById("mask-draw"),
   rangeColor: document.getElementById("range-sample-color"),
   rangeLuma: document.getElementById("range-sample-luma"),
   rangeConfirm: document.getElementById("range-confirm"),
@@ -1698,7 +1711,11 @@ const maskPanelEl = {
 };
 
 const maskPanel = createManualMaskPanel({
-  document: () => state.doc,
+  document: () => {
+    const doc = current();
+    // 绘制模式下以权威镜像为准，保证新建/绘制的组件在列表可见。
+    return state.manualMaskSegment ? { ...doc, manual_masks: state.manualMaskSegment } : doc;
+  },
   segmentFromDocument: (doc) => doc?.manual_masks ?? null,
   setSegment: async (segment) => {
     const ctx = readEditorContext();
@@ -1707,10 +1724,13 @@ const maskPanel = createManualMaskPanel({
         segmentJson: segment && Object.keys(segment).length ? JSON.stringify(segment) : null,
         activation: ctx.activationId,
       });
-      // 段替换是草稿意图；确认走右下「应用/提交」。刷新文档投影后可立即预览。
-      const refreshed = await invoke("prod_document").catch(() => null);
+      // 权威镜像：段替换成功后立即记录，画布绘制据此定位/追加组件。
+      state.manualMaskSegment = segment ? structuredClone(segment) : null;
+      // 段替换是草稿意图；确认走右下「应用/提交」。刷新草稿投影后可立即预览，
+      // 且画布绘制要从同一份草稿定位目标蒙版（prod_document 只读已确认段，不含新草稿）。
+      const refreshed = await invoke("prod_draft_document").catch(() => null);
       if (refreshed && ctx.activationId === state.activationId) {
-        state.doc = refreshed;
+        state.draft = refreshed;
       }
       return true;
     } catch (error) {
@@ -1739,6 +1759,8 @@ function renderMaskPanel() {
     label.textContent = mask.label;
     label.addEventListener("click", () => {
       maskPanel.selectMask(mask.id);
+      // 绘制模式开启时，选中蒙版即切换绘制目标。
+      if (state.maskDrawTarget != null) state.maskDrawTarget = mask.id;
       renderMaskPanel();
     });
     row.append(label);
@@ -1793,6 +1815,7 @@ function renderMaskPanel() {
   for (const btn of document.querySelectorAll("[data-overlay]")) {
     btn.dataset.active = btn.dataset.overlay === vm.overlay ? "1" : "0";
   }
+  syncMaskDrawButton();
 }
 
 maskPanelEl.newMask?.addEventListener("click", () => {
@@ -1804,7 +1827,16 @@ maskPanelEl.duplicate?.addEventListener("click", () => {
 });
 maskPanelEl.delete?.addEventListener("click", () => {
   const id = maskPanel.state.selectedMaskId;
-  if (id != null) void maskPanel.deleteMask(id).then(renderMaskPanel);
+  if (id != null) {
+    void maskPanel.deleteMask(id).then(() => {
+      if (state.maskDrawTarget === id) {
+        state.maskDrawTarget = null;
+        state.selectedRegionId = null;
+        syncMaskDrawButton();
+      }
+      renderMaskPanel();
+    });
+  }
 });
 maskPanelEl.toggle?.addEventListener("click", () => {
   const id = maskPanel.state.selectedMaskId;
@@ -1813,6 +1845,53 @@ maskPanelEl.toggle?.addEventListener("click", () => {
 maskPanelEl.invert?.addEventListener("click", () => {
   const id = maskPanel.state.selectedMaskId;
   if (id != null) void maskPanel.invertMask(id).then(renderMaskPanel);
+});
+
+/**
+ * V3-11：切换「在选中蒙版上绘制」。开启需先有选中蒙版；开启后画布线性/径向/画笔
+ * 手势的 regionPatch 被翻译成该蒙版的组件补丁（走手势账本，一笔一撤销）。
+ * 关闭回到旧局部区。删除蒙版时若它是绘制目标则一并关闭。
+ */
+function syncMaskDrawButton() {
+  if (!maskPanelEl.draw) return;
+  const on = state.maskDrawTarget != null;
+  maskPanelEl.draw.setAttribute("aria-pressed", on ? "true" : "false");
+  maskPanelEl.draw.textContent = on ? "退出蒙版绘制" : "在选中蒙版上绘制";
+}
+maskPanelEl.draw?.addEventListener("click", async () => {
+  if (state.maskDrawTarget != null) {
+    state.maskDrawTarget = null;
+    state.selectedRegionId = null;
+  } else {
+    const id = maskPanel.state.selectedMaskId;
+    if (id == null) {
+      status("请先新建或选中一个蒙版");
+      return;
+    }
+    // 面板建蒙版是隐式草稿；先提交成确认基线，否则画布显式手势被 gesture.owned 拒绝。
+    try {
+      const out = await invoke("prod_commit_draft");
+      if (out?.document) {
+        state.doc = out.document;
+        state.draft = null;
+        state.revision = out.revision ?? state.revision;
+      }
+    } catch (error) {
+      fail(error?.message || String(error));
+      return;
+    }
+    state.maskDrawTarget = id;
+    state.selectedRegionId = null;
+    // 进入蒙版绘制时确保切到局部工具，画布手势才接管。
+    if (state.tool !== "gradient") {
+      state.tool = "gradient";
+      await invalidateContext();
+    }
+  }
+  syncMaskDrawButton();
+  renderMaskPanel();
+  drawOverlay();
+  status(state.maskDrawTarget != null ? "蒙版绘制：画布绘制写入选中蒙版" : "已退出蒙版绘制，回到局部选区");
 });
 for (const btn of document.querySelectorAll("[data-overlay]")) {
   btn.addEventListener("click", () => {
@@ -2124,10 +2203,54 @@ function localRegions(doc) {
   return doc?.local_regions ?? [];
 }
 
+/**
+ * V3-11：蒙版绘制目标里所有组件的 region 视图（供手势命中/覆盖层复用旧局部区逻辑）。
+ * 没有目标蒙版时返回 null，调用方继续走既有 local_regions。
+ */
+function maskDrawRegions(doc) {
+  if (state.maskDrawTarget == null) return null;
+  // 优先用前端权威镜像（服务隐式草稿可能被切工具取消）；文档投影仅作兜底。
+  const seg = state.manualMaskSegment ?? (doc ?? current())?.manual_masks;
+  const mask = (seg?.masks ?? []).find((m) => m.id === state.maskDrawTarget);
+  if (!mask) return null;
+  return (mask.components ?? []).map(regionViewFromComponent).filter(Boolean);
+}
+
+/** 当前绘制目标下的 region 集合：蒙版模式取组件，否则取旧局部区。 */
+function drawRegions(doc) {
+  return maskDrawRegions(doc) ?? localRegions(doc);
+}
+
 function selectedRegion(doc) {
   // 参数滑杆与停用/删除按钮都不带文档调用：缺省读当前候选
   const target = doc ?? current();
-  return localRegions(target).find((region) => region.id === state.selectedRegionId) ?? null;
+  return drawRegions(target).find((region) => region.id === state.selectedRegionId) ?? null;
+}
+
+/**
+ * V3-11：把一个画布 region 补丁翻译成提交补丁。
+ * 有蒙版绘制目标时读当前段、把几何写进目标蒙版组件，发 manualMasks 整段补丁；
+ * 否则原样返回 localRegion 补丁（旧链不变）。
+ */
+function commitRegionPatch(region) {
+  if (state.maskDrawTarget == null) return regionPatch(region);
+  const base = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
+  const applied = applyRegionToSegment(base, state.maskDrawTarget, region, region.id);
+  if (!applied) return null;
+  // 每次提交同步镜像：后续 pointermove 基于最新组件追加/更新，松手整段一致。
+  state.manualMaskSegment = applied.segment;
+  return maskPatch(applied.segment);
+}
+
+/** 为当前绘制目标分配组件/选区 ID：蒙版目标用段内组件 ID，否则用旧局部区 ID。 */
+function drawRegionId(doc) {
+  if (state.maskDrawTarget != null) {
+    const seg = state.manualMaskSegment ?? doc?.manual_masks;
+    const mask = (seg?.masks ?? []).find((m) => m.id === state.maskDrawTarget);
+    const id = (mask?.components ?? []).reduce((max, c) => Math.max(max, c.id), 0) + 1;
+    return id;
+  }
+  return newLocalRegionId();
 }
 
 /** 滑杆填充与「已修改」标记只是显示派生：按控件当前值算，不参与参数反算。 */
@@ -3268,7 +3391,7 @@ radialFeatherEl.addEventListener("change", async () => {
   try {
     await applyPatches(
       [
-        regionPatch({
+        commitRegionPatch({
           ...region,
           geometry: { ...region.geometry, feather: Number(radialFeatherEl.value) },
         }),
@@ -3775,6 +3898,11 @@ async function sendBatch(patches) {
     });
     await refreshStatus();
   } catch (error) {
+    fix02("candidate", {
+      intent: gesture.intent, seq, phase: "rejected",
+      kinds: patches.map((p) => p.kind).join(","),
+      error: String(error?.message || error).replace(/[\r\n]/g, " ").slice(0, 120),
+    });
     // 首批非法由 Rust 作废该意图：不留草稿，下一次输入重新登记
     if (seq === 1) {
       state.gesture = null;
@@ -4117,7 +4245,7 @@ function brushDown(event, point, region) {
       drag.stroke.erase = state.brush.erase && drag.base.some((stroke) => !stroke.erase);
     }
   } else {
-    drag.regionId = newLocalRegionId();
+    drag.regionId = drawRegionId(current());
     state.selectedRegionId = drag.regionId;
     drag.stroke.erase = false;
   }
@@ -4133,7 +4261,7 @@ function brushPatch(drag) {
         strokes: [...drag.base, autoStroke(drag.stroke, drag.autoInverted)],
       }
     : { kind: "brush", strokes: [...drag.base, drag.stroke] };
-  return regionPatch({
+  return commitRegionPatch({
     id: drag.regionId,
     enabled: drag.enabled,
     geometry,
@@ -4202,40 +4330,40 @@ async function localMove(event, drag) {
   if (drag.mode === "linearNew") {
     drag.end = point;
     if (!gradientUsable(drag.start, drag.end, state.size)) return;
-    drag.regionId = newLocalRegionId();
+    drag.regionId = drawRegionId(current());
     state.selectedRegionId = drag.regionId;
     drag.mode = "linearEnd";
     drag.which = "end";
     drag.sent = true;
     await applyPatches([
-      regionPatch({ id: drag.regionId, enabled: true, geometry: { kind: "linear", start: drag.start, end: drag.end }, params: {} }),
+      commitRegionPatch({ id: drag.regionId, enabled: true, geometry: { kind: "linear", start: drag.start, end: drag.end }, params: {} }),
     ]);
     return;
   }
   if (drag.mode === "linearEnd") {
-    const region = localRegions(current()).find((r) => r.id === drag.regionId);
+    const region = drawRegions(current()).find((r) => r.id === drag.regionId);
     if (!region || region.geometry?.kind !== "linear") return;
     const g = region.geometry;
     const start = drag.which === "start" ? point : g.start;
     const end = drag.which === "end" ? point : g.end;
     if (!gradientUsable(start, end, state.size)) return;
     drag.sent = true;
-    await applyPatches([regionPatch({ ...region, geometry: { kind: "linear", start, end } })]);
+    await applyPatches([commitRegionPatch({ ...region, geometry: { kind: "linear", start, end } })]);
     return;
   }
   if (drag.mode === "radialNew") {
     const geometry = radialFromDrag(drag.center, point, state.size, drag.feather);
     if (geometry.radius_x <= 1 && geometry.radius_y <= 1) return;
     if (!drag.regionId) {
-      drag.regionId = newLocalRegionId();
+      drag.regionId = drawRegionId(current());
       state.selectedRegionId = drag.regionId;
     }
     drag.sent = true;
-    await applyPatches([regionPatch({ id: drag.regionId, enabled: true, geometry, params: {} })]);
+    await applyPatches([commitRegionPatch({ id: drag.regionId, enabled: true, geometry, params: {} })]);
     return;
   }
   if (drag.mode === "radialAxis") {
-    const region = localRegions(current()).find((r) => r.id === drag.regionId);
+    const region = drawRegions(current()).find((r) => r.id === drag.regionId);
     if (!region || region.geometry?.kind !== "radial") return;
     const g = region.geometry;
     const geometry =
@@ -4243,11 +4371,11 @@ async function localMove(event, drag) {
         ? { ...g, radius_x: Math.max(1, Math.min(state.size.width, Math.abs(point.x - g.center.x))) }
         : { ...g, radius_y: Math.max(1, Math.min(state.size.height, Math.abs(point.y - g.center.y))) };
     drag.sent = true;
-    await applyPatches([regionPatch({ ...region, geometry })]);
+    await applyPatches([commitRegionPatch({ ...region, geometry })]);
     return;
   }
   if (drag.mode === "radialMove") {
-    const region = localRegions(current()).find((r) => r.id === drag.regionId);
+    const region = drawRegions(current()).find((r) => r.id === drag.regionId);
     if (!region || region.geometry?.kind !== "radial") return;
     const g = region.geometry;
     const center = clampSourcePoint(
@@ -4255,7 +4383,7 @@ async function localMove(event, drag) {
       state.size,
     );
     drag.sent = true;
-    await applyPatches([regionPatch({ ...region, geometry: { ...g, center } })]);
+    await applyPatches([commitRegionPatch({ ...region, geometry: { ...g, center } })]);
     return;
   }
   if (drag.mode === "brush") {
@@ -5692,6 +5820,9 @@ async function adoptOpenInfo(info, path) {
       exitLevelMode();
     }
     state.doc = info.document ?? { global: {}, crop: null, local_regions: [], repair_spots: [] };
+    // V3-11：打开新照片时以已确认文档重置蒙版段镜像与绘制目标。
+    state.manualMaskSegment = state.doc.manual_masks ? structuredClone(state.doc.manual_masks) : null;
+    state.maskDrawTarget = null;
     state.selectedRegionId = null;
     state.nextRegionId = allocateRegionId(localRegions(state.doc), 0);
     state.localDrag = null;

@@ -815,6 +815,8 @@ pub fn run() {
             production::edit::prod_edit_status,
             production::edit::prod_edit_context_bump,
             production::prod_document,
+            production::prod_draft_document,
+            production::prod_commit_draft,
             production::prod_save_retry,
             production::prod_save_retry_local,
             production::exit::prod_exit_begin,

@@ -82,6 +82,10 @@ pub struct PatchReq {
     /// 缺省且 clear=true 表示移除段。
     #[serde(default)]
     pub light_color: Option<serde_json::Value>,
+    /// V3-11 `kind = "manualMasks"`：命名蒙版段整体替换（ManualMaskSegment 的 JSON 文本）。
+    /// 缺省且 clear=true 表示移除段；坏 JSON 明确拒绝。
+    #[serde(default)]
+    pub segment_json: Option<String>,
 }
 
 /// 选区几何的线上形态：`kind` 决定读哪些字段。
@@ -535,6 +539,21 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                 }
             };
             EditPatch::InputProfile(profile)
+        }
+        "manualMasks" => {
+            // V3-11：命名蒙版段整体替换；clear/缺省 → 移除整段。严格校验在账本应用时做。
+            let segment = if clear {
+                None
+            } else {
+                let text = req
+                    .segment_json
+                    .ok_or("manualMasks patch needs segmentJson")?;
+                Some(
+                    serde_json::from_str::<lumicraft_core::ManualMaskSegment>(&text)
+                        .map_err(|_| "manualMasks bad segment")?,
+                )
+            };
+            EditPatch::ManualMasks(segment)
         }
         _ => return Err("unknown_patch_kind"),
     })
@@ -1057,6 +1076,7 @@ mod v303_tests {
             stroke_index: None,
             profile: profile.map(str::to_string),
             light_color: None,
+            segment_json: None,
         }
     }
 
@@ -1084,5 +1104,29 @@ mod v303_tests {
             EditPatch::InputProfile(None)
         );
         assert!(to_patch(profile_req(Some("adobergb"), false)).is_err());
+    }
+
+    /// V3-11：`manualMasks` 补丁 wire：整段 JSON 解析、clear 移除、坏 JSON 拒绝。
+    #[test]
+    fn v311_manual_masks_patch_wire() {
+        let seg: PatchReq = serde_json::from_value(json!({
+            "kind": "manualMasks",
+            "segmentJson": "{\"version\":1,\"masks\":[]}"
+        }))
+        .unwrap();
+        match to_patch(seg).unwrap() {
+            EditPatch::ManualMasks(Some(segment)) => assert!(segment.masks.is_empty()),
+            other => panic!("expected Some segment, got {other:?}"),
+        }
+        let clear: PatchReq = serde_json::from_value(json!({
+            "kind": "manualMasks", "clear": true
+        }))
+        .unwrap();
+        assert_eq!(to_patch(clear).unwrap(), EditPatch::ManualMasks(None));
+        let bad: PatchReq = serde_json::from_value(json!({
+            "kind": "manualMasks", "segmentJson": "not-json"
+        }))
+        .unwrap();
+        assert_eq!(to_patch(bad), Err("manualMasks bad segment"));
     }
 }
