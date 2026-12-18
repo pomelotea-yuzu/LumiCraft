@@ -462,6 +462,8 @@ fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
     };
     let composition = Composition {
         frame_extras: None,
+        manual_masks: None,
+        monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(crop),
         local_regions: Vec::new(),
@@ -520,6 +522,8 @@ fn crop_outside_the_working_image_is_refused() {
     let src = asymmetric(8, 6);
     let composition = Composition {
         frame_extras: None,
+        manual_masks: None,
+        monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 6,
@@ -555,6 +559,8 @@ fn local_gain_follows_source_coordinates_and_leaves_alpha_alone() {
     let g = grad(2.0, 0.0, 6.0, 0.0, 1.5);
     let composition = Composition {
         frame_extras: None,
+        manual_masks: None,
+        monochrome: false,
         framing: Framing::NEUTRAL,
         crop: None,
         local_regions: vec![region(g)],
@@ -589,6 +595,8 @@ fn migrated_single_gradient_matches_the_independent_legacy_reference() {
     let old = grad(3.5, 2.0, 30.0, 18.0, -1.25);
     let composition = Composition {
         frame_extras: None,
+        manual_masks: None,
+        monochrome: false,
         framing: Framing::NEUTRAL,
         crop: None,
         local_regions: vec![crate::migrate_gradient(Some(old)).remove(0)],
@@ -626,6 +634,8 @@ fn crop_does_not_move_the_gradient_field() {
     let g = grad(0.0, 0.0, 12.0, 0.0, 1.0);
     let small = Composition {
         frame_extras: None,
+        manual_masks: None,
+        monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 4,
@@ -645,6 +655,8 @@ fn crop_does_not_move_the_gradient_field() {
     };
     let big = Composition {
         frame_extras: None,
+        manual_masks: None,
+        monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 2,
@@ -680,6 +692,8 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
     let src = asymmetric(60, 40);
     let composition = Composition {
         frame_extras: None,
+        manual_masks: None,
+        monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 10,
@@ -716,6 +730,8 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
         &src,
         &Composition {
             frame_extras: None,
+            manual_masks: None,
+            monochrome: false,
             framing: Framing::NEUTRAL,
             crop: Some(CropRect {
                 x: 10,
@@ -761,6 +777,8 @@ fn uniform_field_with_gain_stays_exact_after_scaling() {
         &src,
         &Composition {
             frame_extras: None,
+            manual_masks: None,
+            monochrome: false,
             framing: Framing::NEUTRAL,
             crop: None,
             local_regions: vec![region(g)],
@@ -821,6 +839,8 @@ fn budget_is_checked_against_the_cropped_extent() {
     let src = asymmetric(40, 40);
     let composition = Composition {
         frame_extras: None,
+        manual_masks: None,
+        monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
             x: 0,
@@ -868,6 +888,7 @@ fn wb_snapshot(ev: f32, temperature: f32, tint: f32) -> crate::ImagingSnapshot {
     }
     crate::ImagingSnapshot {
         frame_extras: None,
+        manual_masks: None,
         light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
@@ -1011,6 +1032,8 @@ fn fit_matches_independent_linear_area_reference_with_alpha_and_gradient() {
         &src,
         &Composition {
             frame_extras: None,
+            manual_masks: None,
+            monochrome: false,
             framing: Framing::NEUTRAL,
             crop: None,
             local_regions: vec![region(gradient)],
@@ -1127,6 +1150,7 @@ fn detail_snapshot(pairs: &[(&str, f32)]) -> crate::ImagingSnapshot {
     }
     crate::ImagingSnapshot {
         frame_extras: None,
+        manual_masks: None,
         light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
@@ -2344,6 +2368,8 @@ fn v303_scaled_target_translates_cropped_region_to_source() {
     };
     let composition = Composition {
         frame_extras: None,
+        manual_masks: None,
+        monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(crop),
         local_regions: Vec::new(),

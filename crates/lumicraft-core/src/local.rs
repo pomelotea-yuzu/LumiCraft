@@ -844,6 +844,10 @@ pub struct LocalOps {
     regions: Vec<CompiledRegion>,
     /// BR03 测试消费者：一份已核对的规范蒙版作为额外局部曝光权重来源。
     analysis: Option<AnalysisBinding>,
+    /// V3-11：命名手动蒙版求值器；空表不改变任何像素。
+    masks: crate::manual_mask::CompiledMasks,
+    /// V3-11：全局黑白开关；开启时旁路局部颜色项，明暗仍生效。
+    monochrome: bool,
 }
 
 fn compile_region(
@@ -926,6 +930,8 @@ impl LocalOps {
         Self {
             regions: compiled,
             analysis: None,
+            masks: crate::manual_mask::CompiledMasks::default(),
+            monochrome: false,
         }
     }
 
@@ -949,6 +955,8 @@ impl LocalOps {
         Ok(Self {
             regions: compiled,
             analysis: None,
+            masks: crate::manual_mask::CompiledMasks::default(),
+            monochrome: false,
         })
     }
 
@@ -992,6 +1000,8 @@ impl LocalOps {
         let mut ops = Self {
             regions: compiled,
             analysis: None,
+            masks: crate::manual_mask::CompiledMasks::default(),
+            monochrome: false,
         };
         if let Some(binding) = analysis {
             binding.check_source_size(extent)?;
@@ -1010,6 +1020,47 @@ impl LocalOps {
     #[must_use]
     pub const fn has_analysis(&self) -> bool {
         self.analysis.is_some()
+    }
+
+    /// V3-11：装配命名手动蒙版求值器。空表不改变像素；`monochrome` 旁路局部颜色项。
+    #[must_use]
+    pub fn with_masks(
+        mut self,
+        masks: crate::manual_mask::CompiledMasks,
+        monochrome: bool,
+    ) -> Self {
+        self.masks = masks;
+        self.monochrome = monochrome;
+        self
+    }
+
+    /// V3-11：手动蒙版是否装配了有效贡献（旧区路径不受影响）。
+    #[must_use]
+    pub fn has_manual_masks(&self) -> bool {
+        !self.masks.is_empty()
+    }
+
+    /// V3-11：把手动蒙版的明暗指数与颜色乘子**增量**作用到线性 RGB。
+    ///
+    /// 调用点在施加旧的局部增益**之后**调用它；因此此处只算手动蒙版自身的贡献，
+    /// 旧的 `gain_at_pixel` 路径逐位不变（旧档逐字节兼容，R6 回归）。高光/阴影响应
+    /// 用本步骤入口亮度；全局黑白开启时旁路局部颜色项。`rgb` 原地修改，alpha 不变。
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "像素索引远小于 2^24，u32→f32 精确"
+    )]
+    pub fn apply_manual_masks(&self, px: u32, py: u32, rgb: &mut [f32; 3]) {
+        if self.masks.is_empty() {
+            return;
+        }
+        let x = px as f32 + 0.5;
+        let y = py as f32 + 0.5;
+        let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let (exponent, color) = self.masks.local_at(x, y, luma, self.monochrome);
+        let gain = (2.0f32).powf(exponent);
+        rgb[0] *= color[0] * gain;
+        rgb[1] *= color[1] * gain;
+        rgb[2] *= color[2] * gain;
     }
 
     /// 源坐标点上的总指数；`rgb` 是**本步骤入口**的线性 RGB。

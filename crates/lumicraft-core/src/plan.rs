@@ -112,6 +112,7 @@ impl ImageVersions {
                 | crate::RAW_DEVELOP_ENGINE_VERSION
                 | crate::FRAME_EXTRAS_ENGINE_VERSION
                 | crate::LIGHT_COLOR_ENGINE_VERSION
+                | crate::MANUAL_MASK_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -173,6 +174,9 @@ impl ImageVersions {
             crate::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::LIGHT_COLOR_ENGINE_VERSION
             }
+            crate::MANUAL_MASK_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::MANUAL_MASK_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -184,7 +188,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.light_color.is_some() {
+            if document.manual_masks.is_some() {
+                crate::MANUAL_MASK_ENGINE_VERSION.to_string()
+            } else if document.light_color.is_some() {
                 crate::LIGHT_COLOR_ENGINE_VERSION.to_string()
             } else if document.frame_extras.is_some() {
                 crate::FRAME_EXTRAS_ENGINE_VERSION.to_string()
@@ -279,6 +285,9 @@ pub struct ImagingSnapshot {
     /// V3-08：全局光色段。进成像身份，不进显影键；停用组保留值不进成像身份。
     /// 中性段归一为缺段；缺段按原有曲线／八色域／全局参数行为。
     pub light_color: Option<crate::light_color::LightColorSegment>,
+    /// V3-11：命名组合蒙版段。进成像身份与块键，不进显影键；中性段归一为缺段。
+    /// 固定范围覆盖对象本体由服务按引用绑定，算子身份在下游追加。
+    pub manual_masks: Option<crate::manual_mask::ManualMaskSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -764,6 +773,7 @@ impl ImagingSnapshot {
                 | crate::RAW_DEVELOP_ENGINE_VERSION
                 | crate::FRAME_EXTRAS_ENGINE_VERSION
                 | crate::LIGHT_COLOR_ENGINE_VERSION
+                | crate::MANUAL_MASK_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -790,6 +800,7 @@ impl ImagingSnapshot {
     pub fn canonical_without_local(&self) -> Vec<String> {
         let mut snapshot = self.clone();
         snapshot.local_regions.clear();
+        snapshot.manual_masks = None;
         snapshot.canonical()
     }
 
@@ -849,6 +860,11 @@ impl ImagingSnapshot {
         }
         // V3-08：光色段只把实际生效的部分计入成像身份；停用组保留值不击穿缓存。
         if let Some(segment) = self.light_color.as_ref() {
+            parts.extend(segment.imaging_canonical());
+        }
+        // V3-11：手动蒙版段只把实际生效的部分计入成像身份（审阅 R3）；
+        // 改名、停用组件与中性参数不击穿缓存，但有效蒙版的几何/边缘/笔迹/范围对象计入。
+        if let Some(segment) = self.manual_masks.as_ref() {
             parts.extend(segment.imaging_canonical());
         }
         parts.push("curves".to_string());
@@ -1397,6 +1413,8 @@ pub struct ImageRecipe {
     neighborhood: Option<crate::neighborhood::NeighborhoodOps>,
     curves: Option<crate::CurveOps>,
     mix: Option<crate::ColorMixOps>,
+    /// V3-11：命名蒙版段。执行侧据此编译 CompiledMasks；缺段时旧链不变。
+    manual_masks: Option<crate::manual_mask::ManualMaskSegment>,
     /// V3-08：从光色段派生的运行时算子；全中性或组停用时为 `None`。
     luma_curve: Option<crate::LumaCurveOps>,
     split: Option<crate::SplitOps>,

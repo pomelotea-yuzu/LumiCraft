@@ -421,6 +421,7 @@ impl ImageRecipe {
             framing: snapshot.framing,
             crop: snapshot.crop,
             frame_extras: snapshot.frame_extras.clone(),
+            manual_masks: snapshot.manual_masks.clone(),
             local_regions: snapshot.local_regions.clone(),
             repair_spots: snapshot.repair_spots.clone(),
             analysis: analysis.cloned(),
@@ -464,8 +465,30 @@ impl ImageRecipe {
         };
         let lut = lut.ok_or(PlanError::Lut(LutError::MissingBinding))?;
         lut.matches(reference).map_err(PlanError::Lut)?;
-        let binding = LocalLutBinding::new(lut.clone(), reference.strength_percent)
+        let mut binding = LocalLutBinding::new(lut.clone(), reference.strength_percent)
             .map_err(PlanError::Lut)?;
+        // V3-11：LUT 绑定蒙版时，编译蒙版求值器并按稳定 ID 找索引，混合量按权重缩放。
+        // 固定范围对象由窄编译入口绑定；此处空表时范围组件按 broken 旁路（fail closed）。
+        if let Some(mask_id) = reference.mask_id {
+            let segment = snapshot
+                .manual_masks
+                .as_ref()
+                .ok_or(PlanError::Lut(LutError::MissingBinding))?;
+            let mask_index = segment
+                .masks
+                .iter()
+                .position(|mask| mask.id == mask_id)
+                .ok_or(PlanError::Lut(LutError::MissingBinding))?;
+            if !segment.masks[mask_index].enabled || !segment.masks[mask_index].has_source() {
+                return Err(PlanError::Lut(LutError::MissingBinding));
+            }
+            let masks = crate::CompiledMasks::compile(Some(segment), &[]);
+            binding = binding.with_scope(crate::lut::LutScope {
+                masks,
+                mask_index,
+                mask_id,
+            });
+        }
         let after = steps.iter().rposition(|step| {
             matches!(step, PlanStep::Curves | PlanStep::Composite) || {
                 #[cfg(test)]
@@ -535,6 +558,10 @@ impl ImageRecipe {
 
     pub(crate) fn local_regions(&self) -> &[LocalRegion] {
         &self.local_regions
+    }
+
+    pub(crate) fn manual_masks(&self) -> Option<&crate::manual_mask::ManualMaskSegment> {
+        self.manual_masks.as_ref()
     }
 
     pub(crate) fn repair_spots(&self) -> &[crate::repair::RepairSpot] {

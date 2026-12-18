@@ -629,6 +629,31 @@ pub fn prod_set_params(
     Ok(json!({ "draft": "set" }))
 }
 
+/// V3-11：设置命名蒙版段。`segmentJson` 是 ManualMaskSegment 的 JSON；
+/// 传 `null` 或空串表示移除整段。段由「局部」面板构造，命名/启停/删除/复制同走此入口。
+#[tauri::command]
+pub fn prod_set_manual_masks(
+    state: State<'_, ProdState>,
+    segment_json: Option<String>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
+    let segment = match segment_json.as_deref() {
+        None | Some("") | Some("null") => None,
+        Some(text) => Some(
+            serde_json::from_str::<lumicraft_core::ManualMaskSegment>(text)
+                .map_err(|e| format!("manual_mask.json: {e}"))?,
+        ),
+    };
+    state
+        .service
+        .set_manual_masks(segment)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "draft": "manual_masks" }))
+}
+
 /// 6.1：确认快照。导出只接受这里交出去的已提交值。
 #[tauri::command]
 pub fn prod_commit(

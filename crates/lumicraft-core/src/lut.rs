@@ -142,6 +142,10 @@ pub struct LocalLutRef {
     pub interpretation: String,
     /// 混合强度，百分比整数 `0..=100`。
     pub strength_percent: u8,
+    /// V3-11：作用范围。None 为整张照片；Some 为同版本手动蒙版的稳定 ID，
+    /// LUT 混合量 = 强度 × 该蒙版最终权重。缺省沿用旧档的整图语义。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_id: Option<crate::manual_mask::MaskId>,
 }
 
 impl LocalLutRef {
@@ -159,9 +163,17 @@ impl LocalLutRef {
             content_sha256: content_sha256.into(),
             interpretation: interpretation.into(),
             strength_percent,
+            mask_id: None,
         };
         reference.validate()?;
         Ok(reference)
+    }
+
+    /// V3-11：把整图 LUT 槽限定到同版本的一个手动蒙版。绑定靠稳定 ID。
+    #[must_use]
+    pub fn with_mask(mut self, mask_id: crate::manual_mask::MaskId) -> Self {
+        self.mask_id = Some(mask_id);
+        self
     }
 
     /// 校验摘要格式、解释与强度范围。
@@ -199,6 +211,10 @@ impl LocalLutRef {
             self.interpretation.clone(),
             "strength".to_string(),
             self.strength_percent.to_string(),
+            // V3-11：作用范围进内容身份（改名/换表/同强度换范围都可区分）。
+            "scope".to_string(),
+            self.mask_id
+                .map_or_else(|| "full".to_string(), |id| format!("mask:{id}")),
         ]
     }
 }
@@ -304,15 +320,33 @@ impl PartialEq for VerifiedLut {
     }
 }
 
-/// 一次已核对的单 LUT 步骤：表 + 强度。
+/// LUT 的作用范围：整张照片，或同版本一个手动蒙版按最终权重混合。
+#[derive(Debug, Clone)]
+pub struct LutScope {
+    pub(crate) masks: crate::manual_mask::CompiledMasks,
+    pub(crate) mask_index: usize,
+    pub(crate) mask_id: crate::manual_mask::MaskId,
+}
+
+impl PartialEq for LutScope {
+    fn eq(&self, other: &Self) -> bool {
+        // 范围身份只看蒙版 ID 与实际参与求值的蒙版内容；求值器含运行时绑定，
+        // 其身份已由 CompiledMasks 的段内容在配方身份里表达。
+        self.mask_id == other.mask_id && self.mask_index == other.mask_index
+    }
+}
+
+/// 一次已核对的单 LUT 步骤：表 + 强度 + 作用范围。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalLutBinding {
     lut: VerifiedLut,
     strength_percent: u8,
+    /// V3-11：None 为整图（旧语义）；Some 为按蒙版权重混合。
+    scope: Option<LutScope>,
 }
 
 impl LocalLutBinding {
-    /// 构造步骤绑定。零强度不编步骤，因此这里直接拒绝。
+    /// 构造步骤绑定（整图作用范围）。零强度不编步骤，因此这里直接拒绝。
     ///
     /// # Errors
     ///
@@ -324,7 +358,15 @@ impl LocalLutBinding {
         Ok(Self {
             lut,
             strength_percent,
+            scope: None,
         })
+    }
+
+    /// V3-11：把 LUT 步骤限定到一个手动蒙版。混合量 = 强度 × 该蒙版最终权重。
+    #[must_use]
+    pub fn with_scope(mut self, scope: LutScope) -> Self {
+        self.scope = Some(scope);
+        self
     }
 
     /// 已核验的表持有者。
@@ -352,17 +394,61 @@ impl LocalLutBinding {
             self.lut.content_sha256().to_string(),
             "strength".to_string(),
             self.strength_percent.to_string(),
+            // V3-11：作用范围进成像身份（同表同强度换范围也算变更）。
+            "scope".to_string(),
+            self.scope.as_ref().map_or_else(
+                || "full".to_string(),
+                |scope| format!("mask:{}", scope.mask_id),
+            ),
         ]
     }
 
-    /// 在共享接缝上施加单 LUT：编码 → 三线性查表 → 解码 → 线性域混合。
-    ///
-    /// alpha 不变；输出不做钳位，可表示的扩展表输出原样保留。
+    /// 整图施加单 LUT（旧语义，逐字节不变）。
     ///
     /// # Errors
     ///
     /// 输入、查表、解码或混合出现非有限值时返回对应分类。
     pub fn apply(&self, rgb: &mut [f32; 3]) -> Result<(), LutError> {
+        self.apply_with_weight(rgb, 1.0)
+    }
+
+    /// V3-11：在源网格 S 的像素中心施加单 LUT。绑定蒙版时混合量按该蒙版最终权重缩放；
+    /// 权重 ≤0 时完全旁路（可跳过读表），蒙版损坏（broken）时整步旁路。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::apply`]。
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "像素索引远小于 2^24，u32→f32 精确"
+    )]
+    pub fn apply_at(&self, rgb: &mut [f32; 3], sx: u32, sy: u32) -> Result<(), LutError> {
+        let weight = match &self.scope {
+            None => 1.0,
+            Some(scope) => {
+                if scope.masks.is_empty()
+                    || scope
+                        .masks
+                        .iter()
+                        .nth(scope.mask_index)
+                        .is_some_and(crate::manual_mask::CompiledMask::is_broken)
+                {
+                    return Ok(());
+                }
+                scope
+                    .masks
+                    .weight_at(scope.mask_index, sx as f32 + 0.5, sy as f32 + 0.5)
+                    .clamp(0.0, 1.0)
+            }
+        };
+        if weight <= 0.0 {
+            return Ok(());
+        }
+        self.apply_with_weight(rgb, weight)
+    }
+
+    /// 在共享接缝上施加单 LUT：编码 → 三线性查表 → 解码 → 线性域混合。
+    fn apply_with_weight(&self, rgb: &mut [f32; 3], weight: f32) -> Result<(), LutError> {
         if rgb.iter().any(|value| !value.is_finite()) {
             return Err(LutError::NonFiniteInput);
         }
@@ -372,7 +458,7 @@ impl LocalLutBinding {
         }
         // V3-09：默认 sRGB 解释走原路径（逐字节不变）；新解释由 interpretation 区分。
         match self.lut.interpretation() {
-            LUT_INTERPRETATION_SRGB_LINEAR => self.apply_in(rgb, |v| *v, |c| *c),
+            LUT_INTERPRETATION_SRGB_LINEAR => self.apply_in(rgb, |v| *v, |c| *c, weight),
             LUT_INTERPRETATION_P3_SRGB => {
                 // 工作线性 sRGB → P3 线性 → sRGB 曲线编码 → 查表；回程反向。
                 self.apply_in(
@@ -393,19 +479,27 @@ impl LocalLutBinding {
                         ];
                         apply_matrix(&p3, &P3_TO_SRGB)
                     },
+                    weight,
                 )
             }
-            _ => self.apply_in(rgb, default_encode, default_decode),
+            _ => self.apply_in(rgb, default_encode, default_decode, weight),
         }
     }
 
     /// 按给定的「工作线性 → 查表码值」与「查表码值 → 工作线性」函数施加单槽。
-    fn apply_in<E, D>(&self, rgb: &mut [f32; 3], encode: E, decode: D) -> Result<(), LutError>
+    fn apply_in<E, D>(
+        &self,
+        rgb: &mut [f32; 3],
+        encode: E,
+        decode: D,
+        weight: f32,
+    ) -> Result<(), LutError>
     where
         E: Fn(&[f32; 3]) -> [f32; 3],
         D: Fn(&[f32; 3]) -> [f32; 3],
     {
-        let mix = f32::from(self.strength_percent) / 100.0;
+        // V3-11：混合量 = 强度 × 作用范围权重（整图为 1）。
+        let mix = (f32::from(self.strength_percent) / 100.0) * weight;
         let encoded = encode(rgb);
         let looked = self.lut.cube().sample(encoded);
         if looked.iter().any(|value| !value.is_finite()) {
@@ -747,5 +841,95 @@ mod tests {
             step.apply(&mut rgb).unwrap();
             assert_eq!(rgb, [1.4, 0.5, 0.9], "{interp}");
         }
+    }
+
+    /// 红通道置零的 LUT：G/B 恒等，R=0。这样混合后 R 直接反映混合量。
+    fn zero_red_cube(size: u32) -> Arc<LutCube> {
+        let mut samples = Vec::new();
+        let last = f32::from(u16::try_from(size - 1).unwrap());
+        for b in 0..size {
+            for g in 0..size {
+                for _ in 0..size {
+                    samples.push(0.0f32);
+                    samples.push(f32::from(u16::try_from(g).unwrap()) / last);
+                    samples.push(f32::from(u16::try_from(b).unwrap()) / last);
+                }
+            }
+        }
+        Arc::new(LutCube::new(size, Arc::from(samples)).unwrap())
+    }
+
+    fn scoped_binding(strength: u8) -> LocalLutBinding {
+        use crate::manual_mask::{
+            BlendOp, CompiledMasks, ComponentGeometry, EdgeAdjust, ManualMask, ManualMaskSegment,
+            MaskComponent,
+        };
+        use crate::param::ParamSet;
+        let component = MaskComponent {
+            id: 1,
+            enabled: true,
+            blend: BlendOp::Add,
+            inverted: false,
+            geometry: ComponentGeometry::Linear {
+                start: crate::GradientEnd { x: 0.0, y: 0.0 },
+                end: crate::GradientEnd { x: 10.0, y: 0.0 },
+            },
+        };
+        let mask = ManualMask {
+            id: 7,
+            name: "m".into(),
+            enabled: true,
+            components: vec![component],
+            edge: EdgeAdjust::NEUTRAL,
+            refine: Vec::new(),
+            inverted: false,
+            params: ParamSet::new(),
+        };
+        let segment = ManualMaskSegment::new(vec![mask]);
+        let masks = CompiledMasks::compile(Some(&segment), &[]);
+        let lut =
+            VerifiedLut::new(zero_red_cube(3), digest(), LOCAL_LUT_INTERPRETATION, None).unwrap();
+        LocalLutBinding::new(lut, strength)
+            .unwrap()
+            .with_scope(super::LutScope {
+                masks,
+                mask_index: 0,
+                mask_id: 7,
+            })
+    }
+
+    #[test]
+    fn scoped_lut_blends_by_mask_weight() {
+        let step = scoped_binding(100);
+        // 线性渐变 start=(0,0) end=(10,0)，像素中心 x+0.5：起点权重≈0.05，
+        // 中点≈0.55，终点≈1.05→截断 1。红通道置零 LUT 生效越多，R 越接近 0。
+        let mut at_start = [0.8f32, 0.5, 0.5];
+        step.apply_at(&mut at_start, 0, 0).unwrap();
+        let mut at_mid = [0.8f32, 0.5, 0.5];
+        step.apply_at(&mut at_mid, 5, 0).unwrap();
+        let mut at_end = [0.8f32, 0.5, 0.5];
+        step.apply_at(&mut at_end, 10, 0).unwrap();
+        assert!(
+            at_start[0] > at_mid[0] && at_mid[0] > at_end[0],
+            "权重越大 R 越低: {} > {} > {}",
+            at_start[0],
+            at_mid[0],
+            at_end[0]
+        );
+        assert!(at_end[0] < 1e-4, "满覆盖 R 置零: {}", at_end[0]);
+        assert!(at_start[0] > 0.6, "低覆盖几乎保留原值: {}", at_start[0]);
+    }
+
+    #[test]
+    fn scoped_lut_keeps_gb_and_records_scope_in_identity() {
+        let step = scoped_binding(100);
+        let full = step.canonical();
+        assert!(full.iter().any(|s| s == "scope"));
+        assert!(full.iter().any(|s| s == "mask:7"));
+        // 满覆盖只改 R，G/B 恒等（zero_red_cube 的定义）。
+        let mut rgb = [0.3f32, 0.5, 0.7];
+        step.apply_at(&mut rgb, 10, 0).unwrap();
+        assert!((rgb[1] - 0.5).abs() < 1e-5);
+        assert!((rgb[2] - 0.7).abs() < 1e-5);
     }
 }

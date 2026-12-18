@@ -785,6 +785,7 @@ mod c31_tiled_tests {
         ImagingSnapshot {
             frame_extras: None,
             light_color: None,
+            manual_masks: None,
             source: lumicraft_core::SourceIdentity::new("c".repeat(64)),
             source_kind: lumicraft_core::SourceKind::Ordinary,
             params: Default::default(),

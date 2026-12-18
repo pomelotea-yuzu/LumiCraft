@@ -383,6 +383,7 @@ fn json_roundtrips_typed_and_rejects_unknown_shapes() {
     let doc = EditDocument {
         frame_extras: None,
         light_color: None,
+        manual_masks: None,
         global: doc_with_global("exposure.ev", 1.5).global,
         crop: Some(CropRect {
             x: 4,

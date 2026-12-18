@@ -190,6 +190,7 @@ pub fn render_reference_thumbnail(
     let snapshot = lumicraft_core::ImagingSnapshot {
         frame_extras: None,
         light_color: None,
+        manual_masks: None,
         source: SourceIdentity::new("ui02-reference"),
         source_kind: SourceKind::Ordinary,
         params: outcome.document.global,

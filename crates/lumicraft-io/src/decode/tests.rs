@@ -677,6 +677,7 @@ fn v304_raw_develop_segment_flows_from_snapshot_to_backend_spec() {
     let snap = lumicraft_core::ImagingSnapshot {
         frame_extras: None,
         light_color: None,
+        manual_masks: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: lumicraft_core::SourceKind::Raw,
         params: ParamSet::new(),

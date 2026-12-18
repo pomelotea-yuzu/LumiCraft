@@ -70,6 +70,7 @@ fn fixture() -> ImagingSnapshot {
     ImagingSnapshot {
         frame_extras: None,
         light_color: None,
+        manual_masks: None,
         source: SourceIdentity::new("b".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params,

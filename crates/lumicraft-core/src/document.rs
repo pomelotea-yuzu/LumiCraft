@@ -232,6 +232,8 @@ pub enum DocumentError {
     FrameExtras,
     /// V3-08：光色段不合法（未知版本、分级／分色／黑白权重越界、明度曲线非法）。
     LightColor,
+    /// V3-11：手动蒙版段不合法（未知版本、重复 ID、几何越界、参数越界）。
+    ManualMask,
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -283,6 +285,7 @@ impl fmt::Display for DocumentError {
             Self::RawDevelopNotApplicable => f.write_str("raw_develop.not_applicable"),
             Self::FrameExtras => f.write_str("frame_extras.invalid"),
             Self::LightColor => f.write_str("light_color.invalid"),
+            Self::ManualMask => f.write_str("manual_mask.invalid"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -958,6 +961,10 @@ pub struct EditDocument {
     /// 段内容进内容与成像身份，不进显影键；停用组保留的值不进成像身份（审阅 R5）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light_color: Option<crate::light_color::LightColorSegment>,
+    /// V3-11：命名组合蒙版段。中性段归一为缺段；缺段按旧 `local_regions` 行为，
+    /// 旧档逐字节不变。带合法段时写 schema v17。段内容进内容与成像身份，不进显影键。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_masks: Option<crate::manual_mask::ManualMaskSegment>,
 }
 
 impl Default for EditDocument {
@@ -982,6 +989,7 @@ impl Default for EditDocument {
             raw_develop: None,
             frame_extras: None,
             light_color: None,
+            manual_masks: None,
         }
     }
 }
@@ -1016,6 +1024,7 @@ impl EditDocument {
             && self.input_profile.is_none()
             && self.raw_develop.is_none()
             && self.light_color.is_none()
+            && self.manual_masks.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1120,12 +1129,25 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含全局光色段 v16，含构图扩展段 v15，
+    /// V3-11：设置命名蒙版段并同步 schema。空段归一为缺段，回落版本。
+    #[must_use]
+    pub fn with_manual_masks(
+        mut self,
+        segment: Option<crate::manual_mask::ManualMaskSegment>,
+    ) -> Self {
+        self.manual_masks = segment.filter(|seg| !seg.is_empty());
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含手动蒙版段 v17，含全局光色段 v16，含构图扩展段 v15，
     /// 含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.light_color.is_some() {
+        if self.manual_masks.is_some() {
+            crate::MANUAL_MASK_DOCUMENT_SCHEMA_VERSION
+        } else if self.light_color.is_some() {
             crate::LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION
         } else if self.frame_extras.is_some() {
             crate::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION
@@ -1184,6 +1206,10 @@ impl EditDocument {
     /// # Errors
     ///
     /// 见 [`DocumentError`]。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "按固定顺序逐段校验，拆开反而丢掉错误优先级"
+    )]
     pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), DocumentError> {
         if self.schema != self.effective_schema() {
             return Err(DocumentError::UnsupportedSchema(self.schema));
@@ -1277,6 +1303,12 @@ impl EditDocument {
         if let Some(segment) = self.light_color.as_ref() {
             segment.validate().map_err(|_| DocumentError::LightColor)?;
         }
+        // V3-11：手动蒙版段先严格校验（版本/字段/范围/引用），再进入成像。
+        if let Some(segment) = self.manual_masks.as_ref() {
+            segment
+                .validate(extent, source)
+                .map_err(|_| DocumentError::ManualMask)?;
+        }
         // 构图几何一次判完：非零细转缺框、裁框越出 G、或越出有效源四边形；
         // 带扩展段时四边形是叠加变换后的有效画面，空白策略也在这里判（审阅 R1/S1）。
         // 零细转且无扩展段时 G 就是四分之一转后的整数网格，边界比较保持整数。
@@ -1353,6 +1385,28 @@ impl EditDocument {
                 .collect();
             region.params.remove_many(&keys);
         }
+        // V3-11：蒙版段移除默认参数，空段归一为缺段并回落 schema。
+        if self.manual_masks.is_some() {
+            if let Some(segment) = self.manual_masks.as_mut() {
+                for mask in &mut segment.masks {
+                    let keys: Vec<String> = mask
+                        .params
+                        .iter()
+                        .filter(|(key, value)| is_default_value(key, value))
+                        .map(|(key, _)| key.to_string())
+                        .collect();
+                    mask.params.remove_many(&keys);
+                }
+            }
+            if self
+                .manual_masks
+                .as_ref()
+                .is_some_and(crate::manual_mask::ManualMaskSegment::is_empty)
+            {
+                self.manual_masks = None;
+            }
+            self.schema = self.effective_schema();
+        }
         if self
             .global
             .iter()
@@ -1391,6 +1445,8 @@ impl EditDocument {
             && normalized.frame_extras.is_none()
             // V3-08：非中性光色段是一次实际光色修改。
             && normalized.light_color.is_none()
+            // V3-11：非空的命名蒙版段是一次实际局部编辑。
+            && normalized.manual_masks.is_none()
     }
 
     fn global_defaults_are_untouched(&self) -> bool {
@@ -1465,6 +1521,10 @@ impl EditDocument {
         }
         // V3-08：光色段内容身份包含停用组保留的值与开关（审阅 R5）。
         if let Some(segment) = self.light_color.as_ref() {
+            parts.extend(segment.canonical());
+        }
+        // V3-11：手动蒙版段内容身份含名称、停用组件与全部参数。
+        if let Some(segment) = self.manual_masks.as_ref() {
             parts.extend(segment.canonical());
         }
         parts
@@ -1656,6 +1716,7 @@ impl C06Document {
             raw_develop: None,
             frame_extras: None,
             light_color: None,
+            manual_masks: None,
         }
     }
 }
@@ -1739,6 +1800,7 @@ impl PreviousDocument {
             raw_develop: None,
             frame_extras: None,
             light_color: None,
+            manual_masks: None,
         }
     }
 }

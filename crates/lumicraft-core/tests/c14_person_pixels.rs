@@ -155,6 +155,7 @@ fn person_local_exposure_consumes_lut_output_and_not_the_reverse() {
     let base = ImagingSnapshot {
         frame_extras: None,
         light_color: None,
+        manual_masks: None,
         source: SourceIdentity::new(source_hex.clone()),
         source_kind: SourceKind::Ordinary,
         params: Default::default(),
@@ -299,6 +300,7 @@ fn person_binding_changes_imaging_identity_but_not_develop_key() {
     let base = ImagingSnapshot {
         frame_extras: None,
         light_color: None,
+        manual_masks: None,
         source: SourceIdentity::new(source_hex.clone()),
         source_kind: SourceKind::Ordinary,
         params: Default::default(),

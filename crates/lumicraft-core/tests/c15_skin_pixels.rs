@@ -22,6 +22,7 @@ fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
         frame_extras: None,
         light_color: None,
+        manual_masks: None,
         source: SourceIdentity::new("c".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

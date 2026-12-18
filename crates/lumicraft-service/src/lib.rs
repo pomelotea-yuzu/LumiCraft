@@ -1169,6 +1169,24 @@ impl EditorService {
         Ok(())
     }
 
+    /// V3-11：设置命名蒙版段（命名、启停、删除、复制与组件编辑由调用方构造整段提交）。
+    /// 段的版本/几何/参数在账本落地前严格校验，中性段归一为缺段。
+    ///
+    /// # Errors
+    ///
+    /// 无会话、坏段（未知版本/重复 ID/几何越界/参数越界）或账本拒绝时返回对应错误。
+    pub fn set_manual_masks(
+        &self,
+        segment: Option<lumicraft_core::ManualMaskSegment>,
+    ) -> Result<(), ServiceError> {
+        self.invalidate_trial();
+        let mut state = lock(&self.state)?;
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        let draft = ledger.apply_implicit(&[EditPatch::ManualMasks(segment)])?;
+        state.draft = draft.global.clone();
+        Ok(())
+    }
+
     /// V3-04：设置 RAW 显影段的手动覆盖（基础恢复/降噪/锐化 + 镜头/暗角/紫边）。
     ///
     /// 逐片初值由服务从当前会话的解码器回读后锁定，前端只提交覆盖意图：

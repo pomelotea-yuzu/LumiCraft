@@ -48,6 +48,7 @@ fn snapshot(params: &Value) -> ImagingSnapshot {
     ImagingSnapshot {
         frame_extras: None,
         light_color: None,
+        manual_masks: None,
         repair_spots: Vec::new(),
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,

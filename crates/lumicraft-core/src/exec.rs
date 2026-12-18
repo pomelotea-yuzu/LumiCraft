@@ -201,7 +201,8 @@ impl<'a> SampleStage<'a> {
             rgb[2] = rgba[2];
         }
         if let Some(binding) = self.local_lut {
-            binding.apply(rgb).map_err(ExecError::Lut)?;
+            // V3-11：按源像素中心取蒙版权重，整图 LUT 的 apply_at 等价于 apply。
+            binding.apply_at(rgb, sx, sy).map_err(ExecError::Lut)?;
         }
         #[cfg(test)]
         if let Some(gain) = self.probe {
@@ -330,6 +331,10 @@ pub struct Composition {
     pub frame_extras: Option<crate::frame_extras::FrameExtras>,
     /// 局部选区；空表示无局部调整。
     pub local_regions: Vec<LocalRegion>,
+    /// V3-11：命名蒙版段；执行侧据此编译 CompiledMasks，缺段时旧链不变。
+    pub manual_masks: Option<crate::manual_mask::ManualMaskSegment>,
+    /// V3-11：全局黑白开关；开启时旁路局部色温/色调/饱和度（保留值），明暗仍生效。
+    pub monochrome: bool,
     /// 修补点（C08）；空表示无修补。
     pub repair_spots: Vec<RepairSpot>,
     /// BR03：显式带分析绑定编译时才有值；正式入口恒为 `None`。
@@ -366,6 +371,8 @@ impl Composition {
             crop: config.crop(),
             frame_extras: config.frame_extras().cloned(),
             local_regions: config.local_regions().to_vec(),
+            manual_masks: config.manual_masks().cloned(),
+            monochrome: config.mono_ref().is_some(),
             repair_spots: config.repair_spots().to_vec(),
             analysis: config.analysis().cloned(),
             person: config.person().cloned(),
@@ -386,6 +393,10 @@ impl Composition {
             && self.person.is_none()
             && self.auto_masks.is_empty()
             && !self.local_regions.iter().any(LocalRegion::is_effective)
+            && self
+                .manual_masks
+                .as_ref()
+                .is_none_or(crate::manual_mask::ManualMaskSegment::is_empty)
     }
 
     /// 按源尺寸派生构图几何；缺裁框时按"看完整 G"处理（构图工具视图）。
@@ -1528,6 +1539,10 @@ fn execute_with_units(
     let bounds = (input.width(), input.height());
     // 局部算子编译一次：索引按源足迹建，预览与导出、各目标共用同一份权重。
     // 带分析绑定时先核对实际工作图尺寸，不符就拒绝，不把结果改挂到新键上。
+    let manual = crate::manual_mask::CompiledMasks::compile(
+        composition.manual_masks.as_ref(),
+        &[], // 固定范围对象绑定由窄编译入口注入；本轮空表时范围组件按 broken 旁路。
+    );
     let local = if composition.person.is_some() || !composition.auto_masks.is_empty() {
         LocalOps::compile_with_all(
             &composition.local_regions,
@@ -1547,7 +1562,8 @@ fn execute_with_units(
             composition.analysis.as_ref(),
         )
         .map_err(ExecError::Analysis)?
-    };
+    }
+    .with_masks(manual, composition.monochrome);
     // C16：形变对象在 plan 编译入口已校验，这里重编译只为拿到查询场；
     // 失败只可能是内部不一致，明确报错而不是静默丢掉形变。
     let warp = stage
@@ -1777,6 +1793,18 @@ fn take_window(
             dst[0] = rgb[0] * gain;
             dst[1] = rgb[1] * gain;
             dst[2] = rgb[2] * gain;
+            // V3-11：手动蒙版增量叠加（旧区路径逐位不变）。
+            if local.has_manual_masks() {
+                let mut final_rgb = [dst[0], dst[1], dst[2]];
+                local.apply_manual_masks(
+                    u32::try_from(sx).unwrap_or(u32::MAX),
+                    u32::try_from(sy).unwrap_or(u32::MAX),
+                    &mut final_rgb,
+                );
+                dst[0] = final_rgb[0];
+                dst[1] = final_rgb[1];
+                dst[2] = final_rgb[2];
+            }
             dst[3] = s[3];
         }
     }
@@ -2382,6 +2410,13 @@ fn take_window_detail(
                     px[1] *= gain;
                     px[2] *= gain;
                 }
+                if local.has_manual_masks() {
+                    let mut rgb = [px[0], px[1], px[2]];
+                    local.apply_manual_masks(sx, sy, &mut rgb);
+                    px[0] = rgb[0];
+                    px[1] = rgb[1];
+                    px[2] = rgb[2];
+                }
                 let dst = dst_base + (sx - region.x) as usize * SAMPLES_PER_PIXEL;
                 out[dst..dst + SAMPLES_PER_PIXEL].copy_from_slice(&px);
             }
@@ -2512,6 +2547,9 @@ fn accumulate_band(
                     } else {
                         f64::from(local.gain_at_pixel(abs_x as u32, abs_y as u32, rgb))
                     };
+                    if local.has_manual_masks() {
+                        local.apply_manual_masks(abs_x as u32, abs_y as u32, &mut rgb);
+                    }
                     let alpha = f64::from(s[3]);
                     cell[0] += f64::from(rgb[0]) * gain * alpha * w;
                     cell[1] += f64::from(rgb[1]) * gain * alpha * w;
@@ -2592,6 +2630,13 @@ fn scale_window_detail(
                     } else {
                         f64::from(local.gain_at_pixel(x, y, [px[0], px[1], px[2]]))
                     };
+                    if local.has_manual_masks() {
+                        let mut rgb = [px[0], px[1], px[2]];
+                        local.apply_manual_masks(x, y, &mut rgb);
+                        px[0] = rgb[0];
+                        px[1] = rgb[1];
+                        px[2] = rgb[2];
+                    }
                     let alpha = f64::from(px[3]);
                     for (band_row, wy) in row_of.targets(rel_y) {
                         for (ox, wx) in col_of.targets(rel_x) {

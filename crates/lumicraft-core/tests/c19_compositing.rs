@@ -180,6 +180,7 @@ fn identity_includes_stack_excludes_locator() {
         let mut s = ImagingSnapshot {
             frame_extras: None,
             light_color: None,
+            manual_masks: None,
             source: SourceIdentity::new("aa"),
             source_kind: SourceKind::Ordinary,
             params: Default::default(),
