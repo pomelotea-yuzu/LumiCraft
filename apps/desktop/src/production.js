@@ -3,27 +3,16 @@
 import { invoke } from "./vendor/@tauri-apps/api/core.js";
 import { listen } from "./vendor/@tauri-apps/api/event.js";
 import { createLeaveRequests, createSaveStatus } from "./save_status.js";
-import { createBackupController, IMPACT_NOTICE } from "./backup_controller.js";
-import { createHistoryController, validPointName } from "./history_controller.js";
-import { defaultCompareSides, resolveCompareSides, swapCompareSides } from "./compare_sides.js";
-import {
-  canUseBefore,
-  clampFraction,
-  createSplitCompareState,
-  fractionFromPointer,
-  setTemporary,
-  splitRegions,
-} from "./split_compare.js";
+import { bindBackupDialogs } from "./backup_dialog_controller.js";
+import { createVersionWorkspace } from "./version_workspace.js";
+import { createComparisonController } from "./comparison_controller.js";
 import {
   clampRegion,
-  compareTarget,
   composedSize,
   composedToSource,
-  frameMapping,
   gradientUsable,
   gradientWeight,
   pointerToComposed,
-  previewTarget,
   savePending,
   historyEnabled,
 } from "./region.js";
@@ -38,16 +27,7 @@ import {
   createSampleGuard,
   splitCandidate,
 } from "./sampling.js";
-import {
-  emptyPrefs,
-  loadPrefs,
-  toggleFavorite,
-  pushRecent,
-  adjustedKeys,
-  bindShortcut,
-  clearShortcut,
-  toolForShortcut,
-} from "./tool_prefs.js";
+
 import {
   withGradingAxis,
   withGradingField,
@@ -108,38 +88,30 @@ import {
   singlePointStroke,
   toggleItem,
 } from "./sampled_repair_tools.js";
-import { discGesture } from "./disc.js";
 import { createPatchQueue } from "./patch_queue.js";
 import { createSampledRepairQueue } from "./sampled_repair_queue.js";
 import { createSettleGuard } from "./gesture_settle.js";
 import { createSliderGesture } from "./slider_gesture.js";
-import { frameRejection } from "./frame_gate.js";
+import { createCanvasPreview } from "./canvas_preview.js";
 import {
   fitZoom as computeFitZoom,
-  regionForZoom,
   panAfterZoom,
   pointerAnchor,
   clampZoom,
 } from "./zoom_view.js";
 import {
   initialLayout, enterFocus, exitFocus, togglePanel, toggleStrip, applyNarrowRules,
+  NARROW_WIDTH, VERY_NARROW_WIDTH,
 } from "./focus_layout.js";
-import {
-  buildCatalog, toolEntries, searchCatalog, locateResult, hasBothScopesFor,
-} from "./tool_catalog.js";
+import { createToolFinder } from "./tool_finder.js";
 import {
   SRGB as DISPLAY_SRGB,
-  chooseDisplayTarget,
   createDisplayMode,
-  probeDisplayP3,
 } from "./display_mode.js";
-import { withFrameAck, withPreviewDeadline } from "./frame_ack.js";
-import { gridInitialFocus, topLayerKey } from "./focus_scope.js";
-import {
-  buildFormalSyncRequest,
-  captureSyncSource,
-  presentTargets,
-} from "./sync_confirm.js";
+import { createDialogLayers } from "./dialog_layers.js";
+import { bindDesktopShell } from "./desktop_shell.js";
+import { createToolNavigation } from "./tool_navigation.js";
+import { createAdjustmentActions } from "./adjustment_actions.js";
 import { acceptsResult, projectBatch, projectSync } from "./task_panel.js";
 import { photoDialogFilter } from "./open_formats.js";
 import { sourcePathAfterOpen, createOpenSequence } from "./session_open.js";
@@ -152,16 +124,10 @@ import {
   markCurrent,
   markFailed,
   selectedCountLabel,
-  selectedPhotoIds,
   setView as setWorkspaceView,
   stepPhotoId,
   clearSelection,
 } from "./workspace_ui.js";
-import {
-  createItemSelection,
-  orderedTargets,
-  outcomeSummary,
-} from "./c10_ui.js";
 import { createExportController } from "./export_controller.js";
 import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
@@ -193,11 +159,7 @@ function edgeStrokeAllowed() {
   return acceptsEdgeStroke(frame, identity);
 }
 import { createLeaveController } from "./leave_controller.js";
-import {
-  projectListModel,
-  relocationModel,
-  reconnectListModel,
-} from "./project_controller.js";
+import { bindProjectDialogs } from "./project_dialogs.js";
 import {
   adoptExitIntent,
   canChoose,
@@ -207,78 +169,12 @@ import {
 import { createTaskController } from "./task_controller.js";
 import { createOverlayRenderer } from "./overlay_renderer.js";
 import { createWorkspaceView } from "./workspace_view.js";
-import { createPairView, resolveEditTarget, directJpegFor } from "./pairing_view.js";
+import { createPairView, resolveEditTarget } from "./pairing_view.js";
 // V3-06 · 筛选、标记、比较、组图
-import {
-  activeConditions,
-  clearConditions,
-  createCurationQuery,
-  matchedMembers,
-  removeCondition,
-  runCurationQuery,
-  toggleFacet,
-} from "./curation_query.js";
-import {
-  MARK,
-  MARK_LABEL,
-  adoptBatch,
-  adoptUndo,
-  collectBatchTargets,
-  createMarkState,
-  flagOf,
-  freezeBatch,
-  nextFlag,
-  rejectBatch,
-  sourceSignature,
-} from "./mark_controller.js";
-import {
-  applyFraming,
-  closeCompare,
-  createCompareState,
-  setActiveSlot,
-  setLinked,
-  stepCandidate,
-  toggleReference,
-} from "./curation_compare.js";
-import {
-  addMember,
-  createSetState,
-  moveMember,
-  pageCount,
-  removeMember,
-  setLayout,
-  setMemberVariant,
-  stepPage,
-  wireMembers,
-} from "./curation_set.js";
-import { createCurationPanel } from "./curation_panel.js";
-import { createPhotoSetDialog } from "./photo_set_dialog.js";
-import {
-  adoptAuthorized,
-  adoptPage,
-  adoptStart,
-  adoptStatus,
-  anyCheck,
-  checksFromFlags,
-  toggleIgnored,
-  createCullingState,
-  defaultCullingScope,
-  hideSuggestions,
-  markStarted,
-  markStopped,
-} from "./culling_controller.js";
-import { createCullingView } from "./culling_view.js";
-import { buildReviewCandidates, faceBoxOverlay } from "./culling_review.js";
-import {
-  READINESS_TEXT, SOURCE_TEXT, filterCapabilities,
-  offlineSummary, sizeText, versionText, formatModelBytes,
-} from "./local_models_view.js";
+import { createCurationWorkspace } from "./curation_workspace.js";
+import { createModelDialogController } from "./model_dialog_controller.js";
 import {
   createFrameProbe,
-  decodeFrame as decodeFrameBuffer,
-  frameDigest as digestFrame,
-  recordFrontend as recordFrontendEvent,
-  resizeSurfaces as resizeFrameSurfaces,
 } from "./frame_delivery.js";
 import {
   canChooseInputProfile,
@@ -329,9 +225,6 @@ window.addEventListener("unhandledrejection", (event) => {
   const el = document.getElementById("error");
   if (el) el.textContent = `启动拒绝：${String(event.reason?.message ?? event.reason)}`;
 });
-// V3-03/3.4：主画布上下文随送显目标色域创建；P3 帧必须用 display-p3 上下文绘制。
-// 默认 sRGB；只有探测到可靠 P3 才重建为广色域上下文。
-let ctx = canvas.getContext("2d", { alpha: false, colorSpace: DISPLAY_SRGB });
 const overlay = document.getElementById("overlay");
 const octx = overlay.getContext("2d");
 const statusEl = document.getElementById("status");
@@ -381,6 +274,7 @@ const regionToggleBtn = document.getElementById("region-toggle");
 const regionDeleteBtn = document.getElementById("region-delete");
 const regionResetBtn = document.getElementById("region-reset");
 const panelEl = document.getElementById("panel");
+const panelBody = document.getElementById("panel-body");
 const stageWrap = document.getElementById("stage-wrap");
 const saveChip = document.getElementById("save-chip");
 const saveRetryBtn = document.getElementById("save-retry");
@@ -405,173 +299,42 @@ const mixFold = document.getElementById("mix-fold");
 const lightColorSlot = document.getElementById("light-color-slot");
 const lightColorFold = document.getElementById("light-color-fold");
 const histogramCanvas = document.getElementById("histogram-canvas");
+const histogramPlot = document.getElementById("histogram-plot");
 const histogramNote = document.getElementById("histogram-note");
 const histogramToggle = document.getElementById("histogram-toggle");
 const endpointToggle = document.getElementById("endpoint-toggle");
-const exportTaskText = document.getElementById("export-task-text");
-const themeBtn = document.getElementById("theme");
 const workspaceBarEl = document.getElementById("workspace-bar");
 const stripEl = document.getElementById("strip-slot");
 const gridEl = document.getElementById("grid-view");
 const gridSlotEl = document.getElementById("grid-slot");
 const selectedCountEl = document.getElementById("selected-count");
 const gridCountEl = document.getElementById("grid-count");
-const syncOpenBtn = document.getElementById("sync-open");
-const syncStopBtn = document.getElementById("sync-stop");
-const presetNameEl = document.getElementById("c10-name");
-const presetTrialName = document.getElementById("preset-trial-name");
-const c10DialogEl = document.getElementById("c10-dialog");
-const c10TitleEl = document.getElementById("c10-title");
-const c10NoteEl = document.getElementById("c10-note");
-const c10ItemsEl = document.getElementById("c10-items");
-
-// ---- 外观：亮／暗两套配色只换一组 CSS 变量；选择记在本机，不进编辑存档 ----
-const THEME_KEY = "lumicraft.theme";
-
-function applyTheme(theme) {
-  const next = theme === "dark" ? "dark" : "light";
-  document.body.dataset.theme = next;
-  themeBtn.textContent = next === "dark" ? "暗色" : "亮色";
-}
-
-function storedTheme() {
-  try {
-    return localStorage.getItem(THEME_KEY);
-  } catch {
-    return null;
-  }
-}
-
-themeBtn.addEventListener("click", () => {
-  const next = document.body.dataset.theme === "dark" ? "light" : "dark";
-  applyTheme(next);
-  try {
-    localStorage.setItem(THEME_KEY, next);
-  } catch {
-    // 存储不可用时只影响下一次启动的默认值
-  }
+const toolNavigation = createToolNavigation({
+  document,
+  readLocalTool: () => state.localTool,
+  confirmCrop: () => resolveCropBeforeLocate(),
+  expandPanel: () => {
+    if (state.layout.focus) state.layout = exitFocus(state.layout);
+    if (state.layout.panelCollapsed) state.layout = togglePanel(state.layout);
+    applyLayout();
+  },
+  setTool: (tool) => setTool(tool),
+  setLocalTool: (tool) => selectLocalTool(tool),
+  setPanelMode: (mode) => styleController.setPanelMode(mode),
+  fail: (error) => fail(error?.message || String(error)),
 });
-
-// UI05/3.1：八类工具分类高亮。四个基础工具由 data-tool-tab 映射到真实 setTool，
-// 另四类由 data-tool-action 映射到既有面板模式/局部子工具。高亮只表达当前入口，
-// 不改编辑语义、不写任何参数值。setTool 只负责基础四类的高亮，新四类由点击时
-// 的 setActiveToolAction 单独维护，避免光色(tool=view)与显影(也落在 view)同亮。
-function syncToolTabActive(tool) {
-  for (const btn of document.querySelectorAll("#tool-tabs button[data-tool-tab]")) {
-    btn.dataset.active = btn.dataset.toolTab === tool ? "1" : "0";
-  }
-  // 基础工具被激活时，清掉新四类的高亮（它们不是当前工具态）。
-  for (const btn of document.querySelectorAll("#tool-tabs button[data-tool-action]")) {
-    btn.dataset.active = "0";
-  }
-}
-function setActiveToolAction(action) {
-  for (const btn of document.querySelectorAll("#tool-tabs button")) {
-    const id = btn.dataset.toolAction ?? btn.dataset.toolTab;
-    btn.dataset.active = id === action ? "1" : "0";
-  }
-}
-
-// V3-03/1.2：顶栏布局接线集中在此函数，脚本末尾统一调用（确保 DOM 与初始态就绪）。
-function wireTopbarLayout() {
-  const wrap = document.getElementById("file-menu-wrap");
-  const btn = document.getElementById("file-menu-btn");
-  const menu = document.getElementById("file-menu");
-  if (wrap && btn && menu) {
-    const setOpen = (open) => {
-      wrap.classList.toggle("open", open);
-      btn.setAttribute("aria-expanded", open ? "true" : "false");
-    };
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      setOpen(!wrap.classList.contains("open"));
-    });
-    for (const item of menu.querySelectorAll("button")) {
-      item.addEventListener("click", () => setOpen(false));
-    }
-    btn.addEventListener("blur", () => {
-      window.setTimeout(() => {
-        if (!wrap.contains(document.activeElement)) setOpen(false);
-      }, 120);
-    });
-  }
-  // 顶栏「选片」复用画面下沿已有的 grid-open 逻辑，避免两套状态。
-  const topGrid = document.getElementById("grid-open-top");
-  const gridBtn = document.getElementById("grid-open");
-  topGrid?.addEventListener("click", () => {
-    if (gridBtn && !gridBtn.disabled) gridBtn.click();
-  });
-  // UI05/2.1：工作区导航同样复用已有入口，不引入第二套工作区状态。
-  document.getElementById("ws-cull")?.addEventListener("click", () => {
-    if (gridBtn && !gridBtn.disabled) gridBtn.click();
-  });
-  document.getElementById("ws-edit")?.addEventListener("click", () => {
-    document.getElementById("grid-back")?.click();
-  });
-  // UI05/3.1：新增四类工具入口——复用既有面板模式与局部子工具，不新拆控制器。
-  for (const btn of document.querySelectorAll("#tool-tabs button[data-tool-action]")) {
-    btn.addEventListener("click", () => {
-      const action = btn.dataset.toolAction;
-      // 入口高亮即时反馈，不依赖后端成功；映射动作异步跟进。
-      setActiveToolAction(action);
-      if (action === "style" || action === "layers") {
-        try { styleController.setPanelMode(action); }
-        catch (error) { fail(error?.message || String(error)); }
-      } else if (action === "develop") {
-        void setTool("view").then(() => {
-          document.getElementById("panel-mode-adjust")?.click();
-          document.getElementById("raw-develop-box")?.scrollIntoView?.({ block: "center" });
-          setActiveToolAction("develop");
-        }).catch((error) => fail(error?.message || String(error)));
-      } else if (action === "portrait") {
-        void setTool("gradient").then(() => {
-          document.querySelector('[data-local-tool="skin"]')?.click();
-          setActiveToolAction("portrait");
-        }).catch((error) => fail(error?.message || String(error)));
-      }
-    });
-  }
-  // V3-05/3.3：临时查看配对 JPEG 的相机直出（不改编辑来源）。
-  document.getElementById("view-direct")?.addEventListener("click", () => {
-    void viewDirectJpeg();
-  });
-
-  // V3-03/1.3：常驻 dock——曲线/混色快捷入口，切到调整模式并展开对应折叠面板。
-  const dockTo = (id) => {
-    styleController.setPanelMode("adjust");
-    const fold = document.getElementById(id);
-    if (!fold) return;
-    fold.open = true;
-    fold.scrollIntoView?.({ block: "nearest" });
-  };
-  document.getElementById("dock-curve")?.addEventListener("click", () => dockTo("curve-fold"));
-  document.getElementById("dock-mix")?.addEventListener("click", () => dockTo("mix-fold"));
-}
-
-applyTheme(storedTheme() ?? "light");
+const { select: selectToolCategory, show: setActiveToolAction } = toolNavigation;
 
 /** 没接会话前不可用的控件：空白态整批禁用，只留「打开照片…」（UI01-01）。 */
 const photoControls = [
   "compare", "undo", "redo", "export-open",
-  "tool-view", "tool-crop", "tool-local", "tool-repair", "view-fit", "view-100",
+  "tool-view", "tool-crop", "tool-local", "tool-repair", "tool-develop", "tool-portrait",
+  "tool-style", "tool-layers", "view-fit", "view-100",
 ].map((id) => document.getElementById(id));
 
-/** UI03 D3：登记最上层键盘接管层，返回关闭用的焦点回收目标。 */
-function openTopLayer(el, initial) {
-  if (state.topLayer && state.topLayer !== el) return;
-  state.topLayer = el;
-  state.topLayerReturn = document.activeElement;
-  document.body.dataset.modal = "1";
-  if (initial) requestAnimationFrame(() => initial.focus?.());
-}
-
-function closeTopLayer() {
-  const back = state.topLayerReturn;
-  state.topLayer = null;
-  state.topLayerReturn = null;
-  delete document.body.dataset.modal;
-  if (back?.isConnected && !back.disabled) back.focus();
-}
+const dialogs = createDialogLayers(document, () =>
+  document.getElementById(state.gridOpen ? "ws-cull" : "ws-edit"));
+const { open: openTopLayer, close: closeTopLayer } = dialogs;
 
 const workspaceView = createWorkspaceView({
   document,
@@ -582,939 +345,28 @@ const workspaceView = createWorkspaceView({
   readSourceId: () => state.sourceId,
   readBrowseMode: () => state.browseMode,
   readPairView: () => state.browsePairs,
-  readGridEntries: () => state.curationResult?.visible ?? [],
-  readCardSelection: (id) => state.selectedPairCards.has(id),
-  onCardSelection: (id, checked) => {
-    if (checked) state.selectedPairCards.add(id);
-    else state.selectedPairCards.delete(id);
-    // 其他批量工具仍使用已有的合并卡片锚点。
-    updateMarkBar();
-  },
-  onPairToggle: (id, open) => {
-    if (open) state.expandedPairs.add(id);
-    else state.expandedPairs.delete(id);
-    refreshCurationQuery({ redraw: true });
-  },
-  onClearSelection: () => state.selectedPairCards.clear(),
-  onGridFilter: (starredOnly) => {
-    state.curationQuery = { ...state.curationQuery, starredOnly };
-    refreshCurationQuery({ redraw: true });
-  },
+  readGridEntries: () => curation.entries,
+  readCardSelection: (id) => curation.hasSelection(id),
+  onCardSelection: (id, checked) => curation.select(id, checked),
+  onPairToggle: (id, open) => curation.expandPair(id, open),
+  onClearSelection: () => curation.clearSelection(),
+  onGridFilter: (starredOnly) => curation.filterStarred(starredOnly),
   onWorkspaceChange: (next) => {
     const changed = next?.workspaceId !== state.workspaceState?.workspaceId;
+    if (changed) curation.reset();
     state.workspaceState = next;
-    // 换组整体失效旧检查；同组内的星标/勾选变化不碰建议。
-    if (changed) {
-      state.selectedPairCards.clear();
-      state.expandedPairs.clear();
-      cullingReset();
-    }
-
-    if (state.gridOpen) refreshCurationQuery();
+    if (state.gridOpen) curation.refresh();
   },
   onGridChange: (on) => setGridOpen(on),
   onActivate: (id) => activateGroupPhoto(id),
   // V3-05/3.3：明确指定 JPEG 单独进修图（走同一离页守门的激活路径）。
   onChooseJpeg: (id) => activateGroupPhoto(id),
   onStar: (id, starred) => { void toggleWorkspaceStar(id, starred); },
-  onCompareView: (leftId, rightId) => { void openPhotoCompare(leftId, rightId); },
+  onCompareView: (leftId, rightId) => { void comparison.openPhotoCompare(leftId, rightId); },
   onCompareCancel: () => { /* 选取模式自身已退出，状态在 view 内 */ },
   openTopLayer,
   closeTopLayer,
 });
-
-// C28 · 辅助选片：纯状态 + 薄 DOM 投影。所有 invoke 都带工作区身份与意图，
-// 建议按原意图、视图与结果版本接纳；不重建网格、不改星标/勾选/筛选。
-const cullingView = createCullingView({
-  document,
-  readWorkspace: () => ({ ...state.workspaceState, starred: state.workspaceState.stars }),
-  readResultIds: (id) => {
-    const entry = state.curationResult?.visible?.find((entry) => entry.photoId === id);
-    return entry ? matchedMembers(entry, state.curationQuery).map((member) => member.photoId) : [];
-  },
-  readFilter: () => (document.getElementById("grid-filter")?.getAttribute("aria-pressed") === "true" ? "starred" : "all"),
-  onOpen: () => {
-    refreshCullingScopeNote();
-    state.culling = { ...state.culling, visible: true };
-    cullingView.sync(state.culling);
-    void cullingFetchVisible(true);
-  },
-  onStart: () => { void cullingRun(false); },
-  onStop: () => { void cullingStop(); },
-  onRefresh: () => { void cullingRun(true); },
-  onRetry: () => { void cullingRun(true, true); },
-  onHide: () => {
-    state.culling = hideSuggestions(state.culling);
-    cullingView.sync(state.culling);
-  },
-
-  onScope: (scope) => {
-    state.cullingScope = scope;
-    refreshCullingScopeNote();
-  },
-  onReview: (photoId, item) => { void reviewFromSuggestion(photoId, item); },
-  onModels: () => openModelDialog(),
-  onToggleIgnore: (photoId, suggestion) => {
-    state.culling = toggleIgnored(state.culling, photoId, suggestion);
-    cullingView.project(state.culling);
-  },
-});
-
-/**
- * V3-13/3.5：从相似提示进入复核。候选来自该照片的直接命中，按浏览顺序，
- * 跳过被筛选隐藏的对端；无候选时走单张只读大图；不借用也不改写网格勾选。
- */
-async function reviewFromSuggestion(photoId, item) {
-  const plan = buildReviewCandidates(photoId, item, cullingResultIds());
-  state.cullingReviewAnchor = photoId;
-  clearCompareFrames();
-  const candidates = [photoId, ...plan.candidates];
-  state.multiCompare = { ...createCompareState(candidates, Math.min(4, candidates.length)),
-    reference: 0, reviewRun: state.culling.runId };
-  curationPanel.setCompareVisible(true);
-  renderMultiCompare();
-  document.getElementById("multi-compare-close").focus({ preventScroll: true });
-  const hiddenNote = plan.hiddenCount ? ` · ${plan.hiddenCount} 个候选已被筛选隐藏` : "";
-  status(plan.single ? `单张复核${hiddenNote}` : `从相似提示比较 ${plan.candidates.length + 1} 张${hiddenNote}`);
-}
-
-/** V3-13/2.1：按当前查询与勾选刷新辅助选片范围说明（只读投影）。 */
-function refreshCullingScopeNote() {
-  const ws = state.workspaceState;
-  if (!ws?.workspaceId) return;
-  const scope = state.cullingScope ?? defaultCullingScope(ws.selected.length + state.selectedPairCards.size);
-  const info = currentCullingScope(scope);
-  cullingView.setScope(scope, info);
-}
-
-function currentCullingScope(scope) {
-  const entries = state.curationResult?.visible ?? [];
-  const selected = new Set(state.workspaceState?.selected ?? []);
-  const pairCards = state.selectedPairCards;
-  const all = [];
-  const chosen = [];
-  const visible = new Set();
-  for (const entry of entries) {
-    const matches = matchedMembers(entry, state.curationQuery);
-    const preferred = matches.find((member) => member.format === "jpeg") ?? matches[0];
-    if (!preferred) continue;
-    all.push(preferred.photoId);
-    const sides = matches.filter((member) => selected.has(member.photoId));
-    if (sides.length) chosen.push(...sides.map((member) => member.photoId));
-    if (pairCards.has(entry.photoId) && entry.members.length > 1 && sides.length === 0) {
-      chosen.push(preferred.photoId);
-    }
-    for (const member of matches) visible.add(member.photoId);
-    if (pairCards.has(entry.photoId) && entry.members.length > 1) visible.add(entry.photoId);
-  }
-  const memberIds = [...new Set(scope === "selected" ? chosen : all)];
-  return { memberIds, count: memberIds.length, selectedCount: chosen.length, resultCount: all.length,
-    hiddenSelectedCount: [...selected].filter((id) => !visible.has(id)).length };
-}
-
-function cullingResultIds() {
-  return (state.curationResult?.visible ?? []).flatMap((entry) =>
-    matchedMembers(entry, state.curationQuery).map((member) => member.photoId));
-}
-
-function cullingReset() {
-  if (state.culling.runId !== null) taskController.dropAux("culling", state.culling.runId);
-  if (state.multiCompare.open) exitMultiCompare();
-  state.cullingRequest = null;
-  state.culling = createCullingState();
-  state.cullingScope = null;
-  cullingView.setActive(false);
-  cullingView.sync(state.culling);
-  cullingView.setScope(null, null);
-}
-
-// 网格重建（打星/筛选/切图）后把建议重新投影到新卡片；不改焦点、滚动或网格状态。
-if (cullingView.el?.gridSlot && typeof MutationObserver !== "undefined") {
-  let reprojecting = false;
-  new MutationObserver(() => {
-    if (reprojecting) return;
-    reprojecting = true;
-    queueMicrotask(() => {
-      cullingView.project(state.culling);
-      injectMarkButtons();
-      reprojecting = false;
-    });
-  }).observe(cullingView.el.gridSlot, { childList: true });
-}
-
-/** V3-06/1.3：给每张卡片注入四态标记按钮（薄 DOM 层，不改组图视图的状态）。 */
-function injectMarkButtons() {
-  if (!state.gridOpen) return;
-  const slot = document.getElementById("grid-slot");
-  if (!slot) return;
-  for (const card of slot.querySelectorAll("[data-photo-card]")) {
-    const id = card.dataset.photoCard;
-    const flag = flagOf(state.curationMarks, id);
-    let mark = card.querySelector(".photo-mark");
-    if (!mark) {
-      mark = document.createElement("button");
-      mark.type = "button";
-      mark.className = "photo-mark";
-      mark.dataset.markPhoto = id;
-      mark.addEventListener("click", (event) => {
-        event.stopPropagation();
-        void markOnePhoto(id);
-      });
-      (card.querySelector(".photo-card-actions") ?? card).append(mark);
-    }
-    mark.dataset.flag = String(flag);
-    mark.textContent = MARK_LABEL[flag] ?? "标记";
-    mark.setAttribute("aria-label", `标记：当前 ${MARK_LABEL[flag] ?? "未标记"}，点击切换`);
-    card.dataset.flag = String(flag);
-  }
-}
-
-/** 单张四态标记：photo_id 交给服务解析绑定，保证与批量/撤回同事务同语义。 */
-async function markOnePhoto(photoId, flag, seen = null) {
-  const ws = state.workspaceState;
-  if (!ws?.workspaceId) return;
-  const current = flagOf(state.curationMarks, photoId);
-  const next = flag ?? nextFlag(current);
-  const entry = curationEntriesProjection().find((e) => e.photoId === photoId || e.members.some((m) => m.photoId === photoId));
-  const confirmed = confirmedPairFor(photoId);
-  const item = confirmed
-    ? { kind: "pair", pairId: confirmed.pairId, expectedRevision: confirmed.revision ?? 0, flag: next }
-    : entry?.pairId
-      ? { kind: "confirmPair", rawId: entry.pairRawId ?? photoId, jpegId: entry.pairJpegId ?? photoId, flag: next }
-      : { kind: "file", photoId, expectedRevision: entry?.revision ?? 0, flag: next };
-  const sig = sourceSignature({ sourceId: ws.workspaceId, queryKey: state.curationResult.resultRevision, focusId: ws.currentId });
-  const frozen = freezeBatch(state.curationMarks, {
-    scope: ws.workspaceId,
-    targets: [item],
-    signature: sig,
-    advanceTo: stepPhotoId(ws, 1),
-  });
-  state.curationMarks = frozen.state;
-  const intent = frozen.intent;
-  try {
-    await invoke("prod_curation_apply_marks", { req: { ...frozen.request, seen } });
-    const flags = { [photoId]: next };
-    if (entry?.pairJpegId) flags[entry.pairJpegId] = next;
-    if (entry?.pairRawId) flags[entry.pairRawId] = next;
-    const adopted = adoptBatch(state.curationMarks, intent, { applied: 1 }, {
-      signature: sig,
-      flags,
-      revisions: { [photoId]: (entry?.revision ?? 0) + 1 },
-    });
-    state.curationMarks = { ...adopted.state, canUndo: true };
-    refreshCurationQuery();
-    injectMarkButtons();
-    if (state.multiCompare.open) renderMultiCompare();
-    void loadCurationMarks();
-  } catch (error) {
-    state.curationMarks = rejectBatch(state.curationMarks, intent);
-    fail(`${error?.message || error}：标记未保存`);
-  }
-}
-
-/** 已确认配对：服务返回 pairs（按 rawId），两侧 photoId 都能查到。 */
-function confirmedPairFor(photoId) {
-  const pairs = state.curationMarks.confirmedPairs ?? [];
-  return pairs.find((p) => p.rawId === photoId || p.jpegId === photoId) ?? null;
-}
-
-// ---- V3-06 · 筛选、标记、多图比较、组图 ----
-
-/** 把工作区条目投影成查询模块需要的轻量字段（含 V3-05 配对合并与已存标记）。 */
-function curationEntriesProjection() {
-  const ws = state.workspaceState;
-  if (!ws?.workspaceId) return [];
-  const pairView = state.browsePairs;
-  const stars = new Set(ws.stars ?? []);
-  const byId = new Map(ws.entries.map((entry) => [entry.photoId, entry]));
-  const flagBySha = state.curationMarks.flags ?? {};
-  const meta = state.curationMeta ?? {};
-  const deviceOf = (id) => meta.devices?.[id] ?? null;
-  const timeOf = (id) => meta.times?.[id] ?? null;
-  const editedOf = (id) => meta.edited?.[id] ?? null;
-  const entries = [];
-  for (const e of ws.entries) {
-    const anchor = pairView?.anchorOf?.get(e.photoId);
-    const explicitSide = state.expandedPairs.has(anchor);
-    if (!explicitSide && anchor && anchor !== e.photoId) continue;
-    const pair = pairView?.byAnchor?.get(anchor) ?? confirmedPairFor(e.photoId);
-    const memberIds = !explicitSide && pair ? [pair.rawId, pair.jpegId] : [e.photoId];
-    const members = memberIds.filter((id) => byId.has(id)).map((id) => ({
-      photoId: id, name: byId.get(id).name, format: formatOfName(byId.get(id).name),
-      device: deviceOf(id), edited: editedOf(id), time: timeOf(id), starred: stars.has(id),
-      primary: !pair || id === pair.rawId,
-    }));
-    entries.push({
-      photoId: e.photoId,
-      name: e.name,
-      explicitSide,
-      flag: flagBySha[e.photoId] ?? MARK.none,
-      members,
-      format: formatOfName(e.name),
-      device: deviceOf(e.photoId),
-      edited: editedOf(e.photoId),
-      time: timeOf(e.photoId),
-      pairId: pair ? `${pair.rawId}|${pair.jpegId}` : null,
-      pairRawId: pair?.rawId ?? null,
-      pairJpegId: pair?.jpegId ?? null,
-      revision: state.curationMarks.revisions?.[e.photoId] ?? 0,
-      failed: e.failed,
-    });
-  }
-  return entries;
-}
-
-function formatOfName(name = "") {
-  const ext = String(name).split(".").pop()?.toLowerCase();
-  if (["nef", "cr3", "cr2", "arw", "raf", "dng", "orf", "rw2"].includes(ext)) return "raw";
-  return ext === "jpg" ? "jpeg" : ext ?? "";
-}
-
-/** 重新执行查询并把结果Revision投影到网格：隐藏不在结果中的卡片。 */
-function refreshCurationQuery({ redraw = true } = {}) {
-  const previous = state.curationResult?.resultRevision;
-  state.curationResult = runCurationQuery(curationEntriesProjection(), state.curationQuery);
-  document.getElementById("culling-empty").hidden = state.curationResult.visible.length !== 0;
-  if (state.gridOpen && redraw && previous !== state.curationResult.resultRevision) {
-    const focusId = document.activeElement?.closest("[data-photo-card]")?.dataset.photoCard;
-    workspaceView.render();
-    if (focusId) document.querySelector(`#grid-slot [data-open-photo="${CSS.escape(focusId)}"]`)?.focus({ preventScroll: true });
-    void workspaceView.refreshThumbs();
-  }
-  if (previous !== state.curationResult.resultRevision && cullingView.shown) void cullingFetchVisible();
-  curationPanel.renderConditions(
-    activeConditions(state.curationQuery),
-    (cond) => {
-      state.curationQuery = removeCondition(state.curationQuery, cond);
-      refreshCurationQuery();
-    },
-  );
-  updateMarkBar();
-}
-
-function updateMarkBar() {
-  const checked = [...new Set([...(state.workspaceState?.selected ?? []), ...state.selectedPairCards])];
-  const { targets, hidden } = collectBatchTargets(
-    checked,
-    curationEntriesProjection(),
-    state.curationResult.visible.map((e) => e.photoId),
-  );
-  curationPanel.renderMarkBar({
-    selectedCount: checked.length,
-    resultCount: state.curationResult.visible.length,
-    hiddenCount: hidden.length,
-    canUndo: state.curationMarks.pending === null && state.curationMarks.canUndo === true,
-  });
-  // V3-13/2.1：筛选/勾选变化后同步辅助选片范围说明（仅面板可见时）。
-  if (cullingView.shown) refreshCullingScopeNote();
-  return { targets, hidden };
-}
-
-const curationPanel = createCurationPanel({
-  document,
-  invoke,
-  readWorkspace: () => state.workspaceState,
-  readGridOpen: () => state.gridOpen,
-  onQueryChange: (change) => {
-    if (change.clear) state.curationQuery = clearConditions(state.curationQuery);
-    else if (change.toggle) {
-      state.curationQuery = toggleFacet(state.curationQuery, change.toggle.dimension, change.toggle.value);
-    } else if (change.toggleSort) {
-      state.curationQuery = { ...state.curationQuery, sort: state.curationQuery.sort === "name" ? "time" : "name" };
-      curationPanel.el.sort.textContent = `排序：${state.curationQuery.sort === "name" ? "名称" : "拍摄时间"}`;
-    } else if (change.reverse !== undefined) {
-      state.curationQuery = { ...state.curationQuery, reverse: change.reverse };
-    } else if (change.search !== undefined) {
-      state.curationQuery = { ...state.curationQuery, search: change.search };
-    }
-    refreshCurationQuery();
-  },
-  onMarkBatch: (flag) => { void batchMark(flag); },
-  onUndoMarks: () => { void undoMarks(); },
-  onEnterCompare: () => { void enterMultiCompare(); },
-  onExitCompare: () => { void exitMultiCompare(); },
-  onCompareFraming: (op) => { void applyCompareFraming(op); },
-  onNotice: (text) => status(text),
-});
-
-const photoSetDialog = createPhotoSetDialog({
-  document,
-  openTopLayer,
-  closeTopLayer,
-  onList: () => { void refreshPhotoSetList(); },
-  onCreate: (name) => { void createPhotoSet(name); },
-  onOpen: (arg) => { void handlePhotoSetOpen(arg); },
-  onSave: (op) => { void handlePhotoSetSave(op); },
-  onDelete: () => { void deleteCurrentPhotoSet(); },
-  onEditMember: (memberId) => { void editSetMember(memberId); },
-  onNotice: (text) => status(text),
-});
-
-/** 冻结并提交一批四态标记；来源签名未变才接纳回执与自动前进。 */
-async function batchMark(flag) {
-  const ws = state.workspaceState;
-  if (!ws?.workspaceId) return;
-  const wsId = ws.workspaceId;
-  const { targets } = updateMarkBar();
-  if (!targets.length) {
-    status("请先在结果中勾选照片");
-    return;
-  }
-  const entries = curationEntriesProjection();
-  const items = [];
-  const flags = {};
-  const revisions = {};
-  for (const t of targets) {
-    const entry = entries.find((e) => e.photoId === t.photoId);
-    const newFlag = flag ?? nextFlag(flagOf(state.curationMarks, t.photoId));
-    const confirmed = confirmedPairFor(t.photoId);
-    if (confirmed) {
-      items.push({ kind: "pair", pairId: confirmed.pairId, expectedRevision: confirmed.revision ?? 0, flag: newFlag });
-    } else if (entry?.pairId) {
-      items.push({ kind: "confirmPair", rawId: entry.pairRawId, jpegId: entry.pairJpegId, flag: newFlag });
-    } else {
-      items.push({ kind: "file", photoId: t.photoId, expectedRevision: t.expectedRevision, flag: newFlag });
-    }
-    flags[t.photoId] = newFlag;
-    if (entry?.pairJpegId) flags[entry.pairJpegId] = newFlag;
-    if (entry?.pairRawId) flags[entry.pairRawId] = newFlag;
-    revisions[t.photoId] = (t.expectedRevision ?? 0) + 1;
-  }
-  const sig = sourceSignature({ sourceId: wsId, queryKey: state.curationResult.resultRevision, focusId: ws.currentId });
-  const frozen = freezeBatch(state.curationMarks, {
-    scope: wsId,
-    targets: items,
-    signature: sig,
-    advanceTo: null,
-  });
-  state.curationMarks = frozen.state;
-  const intent = frozen.intent;
-  try {
-    await invoke("prod_curation_apply_marks", { req: frozen.request });
-    const adopted = adoptBatch(state.curationMarks, intent, { applied: items.length }, {
-      signature: sig,
-      flags,
-      revisions,
-    });
-    state.curationMarks = { ...adopted.state, canUndo: true };
-    refreshCurationQuery();
-    status(`已标记 ${items.length} 张`);
-  } catch (error) {
-    state.curationMarks = rejectBatch(state.curationMarks, intent);
-    fail(`${error?.message || error}：标记未保存`);
-  }
-}
-
-async function undoMarks() {
-  const ws = state.workspaceState;
-  if (!ws?.workspaceId) return;
-  try {
-    const out = await invoke("prod_curation_undo_marks", { scope: ws.workspaceId });
-    // 撤回后端按 undo 记录恢复；前端重新拉取权威标记投影。
-    const marks = await invoke("prod_curation_marks", { workspaceId: ws.workspaceId });
-    if (state.workspaceState?.workspaceId !== ws.workspaceId) return;
-    state.curationMarks = { ...adoptUndo(state.curationMarks, out?.undone === true, marks?.flags ?? {}), canUndo: false };
-    state.curationMarks.revisions = marks?.revisions ?? {};
-    state.curationMarks.confirmedPairs = marks?.pairs ?? [];
-    refreshCurationQuery();
-    if (state.multiCompare.open) renderMultiCompare();
-    status(out?.undone ? "已撤回上次改标" : "没有可撤回的改标");
-  } catch (error) {
-    fail(`${error?.message || error}：撤回失败`);
-  }
-}
-
-/** 从勾选照片进入多图比较（纯浏览，不建编辑会话）。 */
-async function enterMultiCompare() {
-  const selected = [...new Set([...(state.workspaceState?.selected ?? []), ...state.selectedPairCards])];
-  if (selected.length < 2) {
-    status("请勾选至少两张照片再进入比较");
-    return;
-  }
-  const ordered = curationEntriesProjection()
-    .filter((e) => selected.includes(e.photoId))
-    .map((e) => e.photoId);
-  clearCompareFrames();
-  state.cullingReviewAnchor = null;
-  state.multiCompare = createCompareState(ordered, Math.min(4, Math.max(2, ordered.length)));
-  curationPanel.setCompareVisible(true);
-  renderMultiCompare();
-  document.getElementById("multi-compare-close").focus({ preventScroll: true });
-  status(`已比较 ${ordered.length} 张 · 固定参考后可换候选`);
-}
-
-const compareFrames = new Map();
-const comparePending = new Map();
-let compareEpoch = 0;
-
-function clearCompareFrames() {
-  compareEpoch += 1;
-  for (const frame of compareFrames.values()) if (frame.url) URL.revokeObjectURL(frame.url);
-  compareFrames.clear();
-  comparePending.clear();
-}
-
-function renderMultiCompare() {
-  const names = (id) => state.workspaceState?.entries?.find((e) => e.photoId === id)?.name ?? id;
-  const sourceOf = (id) => formatOfName(names(id)) === "raw" ? "初始 RAW 显影" : "未编辑原片";
-  curationPanel.renderCompare(state.multiCompare, {
-    nameOf: names,
-    sourceOf,
-    frameOf: (id) => compareFrames.get(id) ?? null,
-    flagOf: (id) => MARK_LABEL[flagOf(state.curationMarks, id)] ?? "未标记",
-    boxOf: (id) => state.multiCompare.framings[id]?.mode === "zoom" ? null
-      : faceBoxOverlay(state.culling?.suggestions?.[id]),
-    onToggleReference: (i) => { state.multiCompare = toggleReference(state.multiCompare, i); renderMultiCompare(); },
-    onRotate: (i, dir) => {
-      state.multiCompare = stepCandidate(setActiveSlot(state.multiCompare, i), dir);
-      renderMultiCompare();
-    },
-    onActivate: (i) => { state.multiCompare = setActiveSlot(state.multiCompare, i); renderMultiCompare(); },
-    onMark: (id) => markComparedPhoto(id),
-    onRetry: (id) => { compareFrames.delete(id); renderMultiCompare(); },
-    onPan: (i, cx, cy) => {
-      state.multiCompare = applyFraming(setActiveSlot(state.multiCompare, i), { cx, cy });
-      renderMultiCompare();
-    },
-  });
-  loadCompareFrames();
-}
-
-function markComparedPhoto(id, flag) {
-  const frame = compareFrames.get(id);
-  if (!frame?.sha) return;
-  void markOnePhoto(id, flag, [id, frame.sha]);
-}
-
-async function loadCompareFrames() {
-  const ws = state.workspaceState;
-  if (!ws?.workspaceId || !state.multiCompare.open) return;
-  const epoch = compareEpoch;
-  const stateNow = state.multiCompare;
-  const slots = new Set(stateNow.slots.filter(Boolean));
-  for (const [id, frame] of compareFrames) {
-    if (slots.has(id)) continue;
-    if (frame.url) URL.revokeObjectURL(frame.url);
-    compareFrames.delete(id);
-  }
-  // 同一时刻只准备一格，前台可继续选择或关闭。换格后的旧图不会回填。
-  if (comparePending.size > 0) return;
-  const active = stateNow.slots[stateNow.active];
-  const ordered = [...new Set([active, ...slots].filter(Boolean))];
-  for (const id of ordered) {
-    const framing = stateNow.framings[id];
-    const dpr = window.devicePixelRatio || 1;
-    const slotIndex = stateNow.slots.indexOf(id);
-    const box = document.querySelector(`[data-compare-slot="${slotIndex}"] .compare-slot-image`);
-    const region = framing?.mode === "zoom" ? [framing.cx, framing.cy,
-      Math.max(1, (box?.clientWidth || 560) * dpr), Math.max(1, (box?.clientHeight || 320) * dpr)] : null;
-    const key = JSON.stringify(region);
-    if (compareFrames.get(id)?.key === key) continue;
-    comparePending.set(id, epoch);
-    const current = () => epoch === compareEpoch && state.multiCompare.open
-      && state.workspaceState?.workspaceId === ws.workspaceId
-      && state.workspaceState?.bindingGeneration === ws.bindingGeneration
-      && state.multiCompare.slots.includes(id) && state.multiCompare.framings[id] === framing;
-    try {
-      const bytes = await invoke("prod_culling_review", { req: {
-        workspaceId: ws.workspaceId, bindingGeneration: ws.bindingGeneration,
-        runId: stateNow.reviewRun ?? null, photoId: id, region,
-      } });
-      if (!current()) return;
-      const data = new Uint8Array(bytes);
-      const sha = new TextDecoder().decode(data.subarray(0, 64));
-      const old = compareFrames.get(id)?.url;
-      if (old) URL.revokeObjectURL(old);
-      compareFrames.set(id, { key, sha, original: region !== null,
-        url: URL.createObjectURL(new Blob([data.subarray(64)], { type: "image/png" })) });
-    } catch (error) {
-      if (current()) {
-        const old = compareFrames.get(id)?.url;
-        if (old) URL.revokeObjectURL(old);
-        compareFrames.set(id, { key, error: error?.message ?? String(error) });
-        void cullingFetchVisible();
-      }
-    } finally {
-      if (comparePending.get(id) === epoch) comparePending.delete(id);
-      if (epoch === compareEpoch && state.multiCompare.open) renderMultiCompare();
-    }
-    return;
-  }
-}
-
-function exitMultiCompare() {
-  const anchor = state.cullingReviewAnchor;
-  clearCompareFrames();
-  state.multiCompare = closeCompare(state.multiCompare);
-  state.cullingReviewAnchor = null;
-  curationPanel.setCompareVisible(false);
-  if (anchor) {
-    const pair = state.browsePairs?.anchorOf?.get(anchor);
-    const id = state.expandedPairs.has(pair) ? anchor : pair ?? anchor;
-    const target = document.querySelector(`#grid-slot [data-open-photo="${CSS.escape(id)}"]`);
-    (target ?? cullingView.el.open)?.focus({ preventScroll: true });
-  }
-}
-
-async function applyCompareFraming(op) {
-  if (op.linked !== undefined) {
-    state.multiCompare = setLinked(state.multiCompare, op.linked);
-  } else if (op.mode === "fit") {
-    state.multiCompare = applyFraming(state.multiCompare, { cx: 0.5, cy: 0.5, scale: 1 });
-  } else if (op.mode === "original") {
-    const face = state.culling.suggestions[state.multiCompare.slots[state.multiCompare.active]]?.suggestions
-      ?.find((suggestion) => suggestion.faceBox)?.faceBox;
-    const center = face ? { cx: face[0] + face[2] / 2, cy: 1 - face[1] - face[3] / 2 } : {};
-    state.multiCompare = applyFraming(state.multiCompare, { ...center, scale: 2 });
-  }
-  renderMultiCompare();
-}
-
-document.getElementById("grid-view")?.addEventListener("keydown", (event) => {
-  if (state.multiCompare.open && event.key === "Escape") {
-    event.preventDefault();
-    event.stopPropagation();
-    exitMultiCompare();
-    return;
-  }
-  if (!state.multiCompare.open || event.isComposing || event.metaKey || event.ctrlKey || event.altKey
-      || event.target?.matches("input, textarea, select, [contenteditable]")) return;
-  const flags = { "0": MARK.none, "1": MARK.picked, "2": MARK.selected, x: MARK.rejected };
-  const flag = flags[event.key.toLowerCase()];
-  if (flag === undefined) return;
-  event.preventDefault();
-  event.stopPropagation();
-  markComparedPhoto(state.multiCompare.slots[state.multiCompare.active], flag);
-});
-
-// ---- 命名组图弹窗 ----
-
-async function refreshPhotoSetList() {
-  try {
-    const payload = await invoke("prod_photo_set_list");
-    photoSetDialog.renderList(payload?.sets ?? []);
-    photoSetDialog.openList();
-  } catch (error) {
-    fail(`${error?.message || error}：组图列表未加载`);
-  }
-}
-
-async function createPhotoSet(name) {
-  const selected = state.workspaceState?.selected ?? [];
-  if (!selected.length) {
-    photoSetDialog.setListNote("请先勾选照片再新建组图");
-    return;
-  }
-  const entries = curationEntriesProjection().filter((e) => selected.includes(e.photoId));
-  const members = entries.map((e) => ({
-    memberId: e.photoId,
-    path: pathForPhoto(e.photoId),
-    sha256: e.sha ?? "",
-    displayName: e.name,
-    variantId: "",
-  }));
-  try {
-    await invoke("prod_photo_set_create", {
-      req: { displayName: name, layout: { perPage: 9, aspectMode: "original", targetRatio: "1:1" }, members },
-    });
-    photoSetDialog.setListNote(`已新建组图 ${name}`);
-    await refreshPhotoSetList();
-  } catch (error) {
-    photoSetDialog.setListNote(`${error?.message || error}`);
-  }
-}
-
-async function handlePhotoSetOpen(arg) {
-  if (arg.step !== undefined) {
-    state.photoSet = stepPage(state.photoSet, arg.step);
-    renderPhotoSetEdit();
-    return;
-  }
-  if (!arg.setId) return;
-  try {
-    const detail = await invoke("prod_photo_set_detail", { setId: arg.setId });
-    state.photoSet = createSetState(detail);
-    photoSetDialog.openEdit();
-    renderPhotoSetEdit();
-  } catch (error) {
-    photoSetDialog.setListNote(`${error?.message || error}：组图未打开`);
-  }
-}
-
-function renderPhotoSetEdit() {
-  photoSetDialog.renderEdit(state.photoSet, {
-    onSetVariant: (memberId) => {
-      // 版本选择当前固定为原片（空 variantId）；切版本走精修入口另建后再选。
-      state.photoSet = setMemberVariant(state.photoSet, memberId, "");
-      renderPhotoSetEdit();
-    },
-    onMove: (index, delta) => {
-      const target = index + delta;
-      if (target < 0 || target >= state.photoSet.members.length) return;
-      state.photoSet = moveMember(state.photoSet, index, target);
-      renderPhotoSetEdit();
-    },
-    onRemove: (memberId) => {
-      state.photoSet = removeMember(state.photoSet, memberId);
-      renderPhotoSetEdit();
-    },
-    onAdd: () => {},
-    onEditMember: (memberId) => { void editSetMember(memberId); },
-  });
-}
-
-/** 从组图成员进入精修：先由服务核对绑定与版本，失败保留当前视图。 */
-async function editSetMember(memberId) {
-  try {
-    const info = await invoke("prod_photo_set_member_edit", {
-      req: { setId: state.photoSet.setId, memberId },
-    });
-    state.photoSet = focusMember(state.photoSet, memberId);
-    photoSetDialog.closeEdit();
-    // 返回位置记在组图状态；按成员的确切文件激活（复用单文件打开入口）。
-    state.photoSetReturn = { setId: state.photoSet.setId, memberId };
-    const opened = await invoke("prod_open", { path: info.path });
-    await adoptOpenInfo(opened, info.path);
-    if (info.variantId) {
-      await invoke("prod_variant_switch", {
-        req: {
-          workspaceId: state.workspaceState?.workspaceId ?? "",
-          photoId: opened?.currentPhotoId ?? "",
-          activationId: state.activationId,
-          variantId: info.variantId,
-        },
-      }).catch(() => { status("引用的版本暂不可用，已按原片起点打开"); });
-    }
-    status(`已进入组图成员精修${info.verified ? "" : "（原片未核验，按路径打开）"}`);
-  } catch (error) {
-    photoSetDialog.setEditNote(`${error?.message || error}：无法进入该成员，当前位置未变`);
-  }
-}
-
-async function handlePhotoSetSave(op) {
-  if (op.name) state.photoSet = { ...state.photoSet, displayName: op.name };
-  if (op.perPage !== undefined) state.photoSet = setLayout(state.photoSet, { perPage: op.perPage });
-  if (op.cycleAspect) {
-    const nextMode = state.photoSet.aspectMode === "original" ? "target" : "original";
-    state.photoSet = setLayout(state.photoSet, { aspectMode: nextMode });
-  }
-  renderPhotoSetEdit();
-  try {
-    await invoke("prod_photo_set_rewrite", {
-      req: {
-        setId: state.photoSet.setId,
-        expectedRevision: state.photoSet.revision,
-        displayName: state.photoSet.displayName,
-        layout: {
-          perPage: state.photoSet.perPage,
-          aspectMode: state.photoSet.aspectMode,
-          targetRatio: state.photoSet.targetRatio,
-        },
-        lastMemberId: state.photoSet.lastMemberId,
-        members: wireMembers(state.photoSet),
-      },
-    });
-    state.photoSet = { ...state.photoSet, revision: state.photoSet.revision + 1 };
-    photoSetDialog.setEditNote("已保存");
-  } catch (error) {
-    photoSetDialog.setEditNote(`${error?.message || error}：保存失败，保留上次结构`);
-  }
-}
-
-async function deleteCurrentPhotoSet() {
-  if (!state.photoSet.setId) return;
-  try {
-    await invoke("prod_photo_set_delete", {
-      req: { setId: state.photoSet.setId, expectedRevision: state.photoSet.revision },
-    });
-    photoSetDialog.closeEdit();
-    await refreshPhotoSetList();
-  } catch (error) {
-    photoSetDialog.setEditNote(`${error?.message || error}：删除失败`);
-  }
-}
-
-// ---- end V3-06 ----
-
-const cullingTerminal = (phase) => ["settled", "cancelled", "failed"].includes(phase);
-
-async function cullingPollLoop(runId) {
-  while (state.culling.runId === runId) {
-    let progress;
-    try {
-      progress = await invoke("prod_culling_status");
-    } catch (error) {
-      if (state.culling.runId === runId) fail(`无法刷新辅助选片进度。 ${error?.message ?? String(error)}`);
-      return;
-    }
-    if (state.culling.runId !== runId || progress?.runId !== runId) return;
-    const previous = state.culling.resultRevision;
-    state.culling = adoptStatus(state.culling, progress);
-    cullingView.sync(state.culling);
-    const running = !cullingTerminal(progress.phase);
-    const label = progress.phase === "settled" ? "检查完成" : progress.phase === "cancelled" ? "已停止"
-      : progress.phase === "stopping" ? "正在停止" : progress.phase === "matching" ? "正在匹配相似照片" : "检查中";
-    taskController.showAux("culling", runId, {
-      label: `${label} · ${progress.checked ?? 0}/${progress.total ?? 0}${progress.failedCount ? ` · ${progress.failedCount} 项待重试` : ""}`,
-      stoppable: running && progress.phase !== "stopping",
-      retryable: !running && progress.failedCount > 0,
-    }, {
-      view: () => {
-        if (!state.gridOpen) setGridOpen(true);
-        cullingView.setActive(true);
-        state.culling = { ...state.culling, visible: true };
-        refreshCullingScopeNote();
-        void cullingFetchVisible(true);
-      },
-      stop: () => { void cullingStop(); },
-      retry: () => { void cullingRun(true, true); },
-    });
-    if (progress.hasResult && (previous !== progress.resultRevision || !running)) void cullingFetchVisible();
-    if (!running) return;
-    await new Promise((resolve) => setTimeout(resolve, 300));
-  }
-}
-
-let cullingLoading = false;
-let cullingNeedsRefresh = false;
-
-async function cullingFetchVisible(revalidate = false) {
-  if (!state.culling.visible || !state.gridOpen || !cullingView.shown || state.culling.runId === null) return;
-  if (cullingLoading) {
-    cullingNeedsRefresh = true;
-    return;
-  }
-  cullingLoading = true;
-  const runId = state.culling.runId;
-  const queryRevision = state.curationResult?.resultRevision;
-  const hiddenAt = state.culling.hiddenAt;
-  const current = () => state.culling.runId === runId && state.culling.visible && state.gridOpen
-    && cullingView.shown && state.culling.hiddenAt === hiddenAt
-    && state.curationResult?.resultRevision === queryRevision;
-  try {
-    if (revalidate && cullingTerminal(state.culling.status?.phase)) {
-      const visibleIds = [...document.querySelectorAll("#grid-slot [data-photo-card]")].filter((card) => {
-        const box = card.getBoundingClientRect();
-        return box.bottom > 0 && box.top < innerHeight;
-      }).flatMap((card) => {
-        const entry = state.curationResult?.visible?.find((item) => item.photoId === card.dataset.photoCard);
-        return entry ? matchedMembers(entry, state.curationQuery).map((member) => member.photoId) : [];
-      });
-      await invoke("prod_culling_revalidate", { runId, visibleIds });
-      if (!current()) return;
-    }
-    const req = { runId, viewEpoch: 0, resultRevision: 0 };
-    const view = await invoke("prod_culling_view", { req });
-    if (!current() || !view || view.stale) return;
-    const granted = await invoke("prod_culling_authorize", { req: view });
-    if (!current() || !granted?.authorized) return;
-    state.culling = adoptAuthorized({
-      ...state.culling, view, projectionOpen: false, pageToken: null,
-      suggestions: {}, resultRevision: view.resultRevision,
-    }, granted);
-    const visibleIds = cullingResultIds();
-    let offset = 0;
-    while (current()) {
-      const page = await invoke("prod_culling_page_visible", {
-        req: { ...view, visibleIds, offset },
-      });
-      if (!page || page.stale) break;
-      if (current()) state.culling = adoptPage(state.culling, page);
-      await invoke("prod_culling_page_ack", { req: { pageToken: page.pageToken } });
-      if (page.last || !page.items?.length) break;
-      offset += page.items.length;
-    }
-    if (current()) cullingView.project(state.culling);
-  } catch (error) {
-    if (current()) fail(`建议读取失败。 ${error?.message ?? String(error)}`);
-  } finally {
-    cullingLoading = false;
-    if (cullingNeedsRefresh) {
-      cullingNeedsRefresh = false;
-      void cullingFetchVisible();
-    }
-  }
-}
-
-/** V3-13/3.4：读取面板勾选的检查项（只读 DOM，不改状态）。 */
-function readCullingChecks() {
-  const flags = {};
-  for (const el of document.querySelectorAll(".culling-check")) {
-    flags[el.dataset.check] = el.checked;
-  }
-  return checksFromFlags(flags);
-}
-
-async function cullingRun(refresh, retryFailed = false) {
-  const ws = state.workspaceState;
-  if (!ws?.workspaceId || state.culling.starting) return;
-  let request = state.cullingRequest;
-  if (!retryFailed) {
-    const scope = currentCullingScope(state.cullingScope ?? defaultCullingScope(ws.selected.length + state.selectedPairCards.size));
-    if (scope.count === 0) {
-      fail("没有可检查的照片，请调整筛选或勾选范围");
-      return;
-    }
-    const checks = readCullingChecks();
-    if (!anyCheck(checks)) {
-      fail("请至少选择一项检查");
-      return;
-    }
-    request = { workspaceId: ws.workspaceId, bindingGeneration: ws.bindingGeneration ?? 0,
-      memberIds: scope.memberIds, checks };
-  }
-  if (!request || request.workspaceId !== ws.workspaceId
-      || request.bindingGeneration !== (ws.bindingGeneration ?? 0)) return;
-  const oldRun = state.culling.runId;
-  const queryRevision = state.curationResult?.resultRevision;
-  const attempt = {};
-  state.culling = { ...state.culling, starting: attempt };
-  cullingView.sync(state.culling);
-  try {
-    const { intent } = await invoke("prod_culling_alloc_intent");
-    if (state.culling.starting !== attempt || ws.workspaceId !== state.workspaceState?.workspaceId) return;
-    if (!retryFailed && (queryRevision !== state.curationResult?.resultRevision
-      || request.memberIds.join() !== currentCullingScope(state.cullingScope ?? defaultCullingScope(state.workspaceState.selected.length + state.selectedPairCards.size)).memberIds.join())) {
-      fail("检查范围已变化，请核对后重新开始");
-      return;
-    }
-    state.culling = markStarted(state.culling, intent);
-    const { closed_eyes: closedEyes, ...options } = request.checks;
-    const receipt = await invoke("prod_culling_start", {
-      req: { ...request, checks: { ...options, closedEyes }, intent, refresh, retryFailed },
-    });
-    const adopted = adoptStart(state.culling, intent, receipt);
-    if (adopted === state.culling) return;
-    state.culling = { ...adopted, visible: cullingView.shown && state.culling.visible };
-    state.cullingRequest = request;
-    if (oldRun !== null) taskController.dropAux("culling", oldRun);
-    void cullingPollLoop(receipt.runId);
-  } catch (error) {
-    if (state.culling.starting === attempt) fail(`辅助选片未启动。 ${error?.message ?? String(error)}`);
-  } finally {
-    if (state.culling.starting === attempt) {
-      state.culling = { ...state.culling, starting: null };
-      cullingView.sync(state.culling);
-    }
-  }
-}
-
-async function cullingStop() {
-  const intent = state.culling.activeIntent;
-  const running = state.culling.runId !== null;
-  state.culling = { ...state.culling, starting: null };
-  if (intent === null) {
-    cullingView.sync(state.culling);
-    return;
-  }
-  if (!running) state.culling = markStopped(state.culling, intent);
-  try {
-    await invoke("prod_culling_cancel", { intent });
-  } catch (error) {
-    fail(`无法停止检查。 ${error?.message ?? String(error)}`);
-  }
-  cullingView.sync(state.culling);
-}
 
 function syncProjectSaveButton() {
   const btn = document.getElementById("project-save");
@@ -1546,20 +398,9 @@ function setBlank(on) {
 function showFileName(path) {
   const name = String(path).split("/").pop() || String(path);
   fileTitleEl.textContent = name;
+  fileTitleEl.title = name;
   fileNameEl.hidden = false;
   document.title = `${name} – LumiCraft`;
-}
-
-// V3-08：工具偏好的本机持久化（失败时退回内存状态，不影响编辑）。
-const TOOL_PREFS_KEY = "lumicraft.toolPrefs.v1";
-function safeReadPrefs() {
-  try {
-    const text = localStorage.getItem(TOOL_PREFS_KEY);
-    return text ? JSON.parse(text) : null;
-  } catch { return null; }
-}
-function saveToolPrefs() {
-  try { localStorage.setItem(TOOL_PREFS_KEY, JSON.stringify(state.toolPrefs)); } catch { /* 存储不可用时仅保留内存态 */ }
 }
 
 const state = {
@@ -1578,38 +419,15 @@ const state = {
   browseScanGeneration: 0,
   // V3-05/3.1：浏览清单的配对合并视图（只读投影，不改清单/勾选/编辑来源）。
   browsePairs: createPairView({ pairs: [] }, []),
-  // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
-  culling: createCullingState(),
-  cullingPoll: null,
-  // V3-13/2.1：辅助选片范围（selected/result），null 表示按勾选情况取默认。
-  cullingScope: null,
-  cullingRequest: null,
-  selectedPairCards: new Set(),
-  expandedPairs: new Set(),
-  // V3-13/3.5：从提示进入比较前的锚点，退出后按原位置返回。
-  cullingReviewAnchor: null,
-  // V3-06：选片查询 / 标记 / 多图比较 / 组图
-  curationQuery: createCurationQuery(),
-  curationResult: { visible: [], resultRevision: "" },
-  curationMarks: createMarkState(),
-  curationMeta: { devices: {}, times: {}, edited: {}, pending: 0 },
-  multiCompare: createCompareState([]),
-  photoSet: createSetState(null),
   // UI03 D3：当前接管键盘的最上层（网格／同步窗／导出窗）；为空时背景照常。
-  topLayer: null,
-  topLayerReturn: null,
   // 原片所在目录：另存为面板的默认落点
   sourceDir: null,
   sourcePath: null,
   sourceLabel: null,
   // C26：当前方案与不可复用修订身份。发令前固定，迟到回执不匹配即丢弃。
   variant: null,
-  compareSession: null,
-  compareIntent: [0, 0],
   // C22 D2：双照片比较——独立会话、左右照片身份、视窗模式与两侧 O 尺寸。
-  photoCompare: null,
   // V3-03/2.2：同图分割对照——基准、分界线、临时查看；独立会话不改历史。
-  split: createSplitCompareState(),
   size: { width: 0, height: 0 },
   doc: { global: {}, crop: null, local_regions: [], repair_spots: [] },
   draft: null,
@@ -1623,7 +441,6 @@ const state = {
   colorMixPanel: null,
   lightColorControls: null,
   // V3-08：工具偏好（本机 localStorage），不进照片历史。
-  toolPrefs: loadPrefs(safeReadPrefs()),
   // V3-08：取样模式与防乱序守卫。sampleMode ∈ {null, "curve", "split"}；
   // 取样只写查看状态（标记/候选），不进历史。
   sampleMode: null,
@@ -1698,12 +515,6 @@ const state = {
   pendingPointer: null,
   // 离页意图：none / switch / close。Rust 侧 CloseRequested 是关闭的权威判据，
   // 这里只负责把"被拦下"呈现出来并驱动重试／放弃后的下一步。
-  // C10：按项选择、同步批次留在页面；试用与风格的专属状态归 style_controller。
-  c10Candidates: null,
-  c10Selection: null,
-  c10Confirm: null,
-  syncJobId: null,
-  syncPoll: null,
   // FIX07 D4：默认关闭的本机帧取证配置；只有环境门打开时才非 null。
 };
 
@@ -1847,6 +658,17 @@ listen("prod-exit", (event) => {
 
 // 冻结在预览发令处、按帧 key 关联；成功绘制并取证后立刻删除，不留第二份像素。
 const frameProbe = createFrameProbe(invoke);
+const {
+  requestPreview, requestPreviewFinal, publishViewport, resizeSurfaces, displayReqFields,
+  refreshDisplayEnvironment, frameDigest, photoLayerTransformed,
+} = createCanvasPreview({
+  document, canvas, overlay, state, invoke, frameProbe, showHistogram, drawOverlay,
+  syncFitZoom: (output, viewport) => {
+    state.zoom = computeFitZoom(output, viewport);
+    syncViewTabs();
+  },
+  scheduleViewportRefresh, fix02, fail, clearError,
+});
 invoke("prod_fix07_probe_config")
   .then((config) => frameProbe.configure(config))
   .catch(() => {});
@@ -1897,20 +719,23 @@ const exportController = createExportController({
   fail: (message) => fail(message),
   onDialogOpen: (dialog) => {
     const initial = dialog.querySelector('#export-scope-current') ?? dialog.querySelector('button, input');
-    openTopLayer(dialog, initial);
-    setTimeout(() => initial?.focus?.(), 0);
+    openTopLayer(dialog, initial, () => exportController.closeDialog());
   },
   onDialogClose: () => {
-    if (state.topLayer === document.getElementById("export-dialog")) closeTopLayer();
+    closeTopLayer(document.getElementById("export-dialog"));
   },
   onBatchRefresh: (batch) => {
     if (!batch) return;
     // UI03 D4：接纳时固定批次的 ID→可读名称映射，供切图后回看仍按名可辨。
     for (const item of batch.items ?? []) {
-      if (item.fileName) taskController.rememberName(item.photoId, item.fileName);
+      const sourceName = state.workspaceState.entries.find((entry) => entry.photoId === item.photoId)?.name;
+      const currentName = item.photoId === state.currentPhotoId ? fileTitleEl.textContent : "";
+      taskController.rememberName(item.photoId, sourceName || currentName || item.fileName);
     }
     taskController.show({ kind: "export", batch, generation: taskController.generation() });
   },
+  onReconcile: taskController.renderEmpty,
+  onBatchFailure: taskController.noticeBatchFailure,
 });
 
 // V3-09：预设与 LUT 两类试套共用单调意图序列，防止较新操作被旧回执覆盖。
@@ -2747,15 +1572,22 @@ function syncSliderVisuals() {
     input.style.setProperty("--fill-from", `${Math.min(zero, position)}%`);
     input.style.setProperty("--fill-to", `${Math.max(zero, position)}%`);
     const row = input.closest(".param-row, .mix-row, #local-row");
-    if (row) row.dataset.modified = value === 0 ? "0" : "1";
+    if (row) {
+      const baseline = Number(input.dataset.defaultValue ?? 0);
+      const step = Number(input.step);
+      // WebKit 有时将正中格序列化成微小的非零数，半个步长内仍是同一格。
+      const changed = Math.abs(value - baseline) >= (step > 0 ? step / 2 : 1e-9);
+      row.dataset.modified = changed ? "1" : "0";
+    }
   }
 }
 
 /** 「前／后」是开关态：文案与按下态一起回显。 */
 function syncCompareButton() {
   const button = document.getElementById("compare");
-  button.textContent = state.compare ? "看「后」" : "看「前」";
+  button.textContent = state.compare ? "看编辑后" : "看原图";
   button.dataset.active = state.compare ? "1" : "0";
+  button.setAttribute("aria-pressed", String(state.compare));
 }
 
 function syncControlsFrom(doc) {
@@ -2764,7 +1596,7 @@ function syncControlsFrom(doc) {
     const values = {};
     for (const group of state.panelModel.groups) {
       for (const item of group.items) {
-        values[item.key] = paramNumber(global[item.key]);
+        values[item.key] = global[item.key] == null ? item.default : paramNumber(global[item.key]);
       }
     }
     state.panel.setValues(values);
@@ -2808,18 +1640,18 @@ async function setTool(tool) {
   exitLevelMode();
   state.lastFrameSeq = 0;
   stageWrap.dataset.tool = tool;
-  syncToolTabActive(tool);
   const home = document.getElementById("panel-home");
   const toolPane = document.getElementById("panel-tool");
   const inTool = tool !== "view";
   // 只在离开全图栏时记位置；专用栏始终从顶部进入，返回同一调整子模式再接续。
-  if (previous === "view" && inTool) state.panelScrollTop = panelEl.scrollTop;
+  if (previous === "view" && inTool) state.panelScrollTop = panelBody.scrollTop;
   home.hidden = inTool;
+  document.getElementById("panel-develop").hidden = true;
   toolPane.hidden = !inTool;
   cropControlsEl.hidden = tool !== "crop";
   localControlsEl.hidden = tool !== "gradient";
   repairControlsEl.hidden = tool !== "repair";
-  panelEl.scrollTop = !inTool ? state.panelScrollTop : 0;
+  panelBody.scrollTop = !inTool ? state.panelScrollTop : 0;
   // 焦点：已有可见导航焦点不抢；被隐藏的「返回调整」交还给顶栏「调整」。
   const hiddenActive = active && active !== document.body
     && (active.hidden || active.closest?.("[hidden]"));
@@ -2860,7 +1692,9 @@ async function setView(view) {
 
 function syncViewTabs() {
   for (const btn of document.querySelectorAll("[data-view-tab]")) {
-    btn.dataset.active = btn.dataset.viewTab === state.view ? "1" : "0";
+    const active = btn.dataset.viewTab === state.view;
+    btn.dataset.active = active ? "1" : "0";
+    btn.setAttribute("aria-pressed", String(active));
   }
   const zoomEl = document.getElementById("zoom-input");
   if (zoomEl && document.activeElement !== zoomEl) {
@@ -2902,12 +1736,15 @@ function applyLayout() {
   document.body.dataset.stripCollapsed = l.stripCollapsed ? "1" : "0";
   const panelExpand = document.getElementById("panel-expand");
   const stripExpand = document.getElementById("strip-expand");
-  if (panelExpand) panelExpand.hidden = !l.panelCollapsed;
-  if (stripExpand) stripExpand.hidden = !l.stripCollapsed || !state.workspaceState;
+  panelExpand.title = l.panelCollapsed ? "展开调整" : "收起调整";
+  panelExpand.setAttribute("aria-label", panelExpand.title);
+  panelExpand.setAttribute("aria-expanded", String(!l.panelCollapsed));
+  stripExpand.hidden = !isGroup(state.workspaceState);
+  stripExpand.textContent = l.stripCollapsed ? "展开照片带" : "收起照片带";
+  stripExpand.setAttribute("aria-expanded", String(!l.stripCollapsed));
   const focusBtn = document.getElementById("focus-toggle");
   if (focusBtn) {
     focusBtn.setAttribute("aria-pressed", l.focus ? "true" : "false");
-    focusBtn.textContent = l.focus ? "退出专注" : "专注";
     // aria-label 必须与可见文字同步，否则 AX 读到的还是旧标签（可访问性 + 自动化契约）。
     focusBtn.setAttribute("aria-label", l.focus ? "退出专注" : "专注查看");
     focusBtn.title = l.focus ? "退出专注查看" : "专注查看（隐藏面板，保留退出入口）";
@@ -2921,162 +1758,40 @@ function toggleFocus() {
     : enterFocus(state.layout);
   applyLayout();
   status(wasFocus ? "已退出专注查看" : "专注查看：按「退出专注」或点顶栏返回");
-  // 画布尺寸可能因侧栏收放变化，重取帧（保留 pan/zoom 查看中心）。
-  void requestPreview();
+  scheduleViewportRefresh();
+}
+
+let viewportRefresh = 0;
+function scheduleViewportRefresh() {
+  cancelAnimationFrame(viewportRefresh);
+  viewportRefresh = requestAnimationFrame(() => {
+    refreshDisplayEnvironment();
+    if (comparison.comparing) {
+      void comparison.refreshCompareFrames().catch(() => {});
+    } else if (!state.gridOpen) {
+      void requestPreview().catch((error) => fail(error?.message || String(error)));
+      if (comparison.splitActive) void comparison.refreshSplitFrames().catch(() => {});
+    }
+  });
 }
 
 function onLayoutResize() {
-  const next = applyNarrowRules(state.layout, window.innerWidth);
+  const width = window.innerWidth;
+  const previous = previousWindowWidth;
+  previousWindowWidth = width;
+  if (state.layout.focus) return;
+  const crossedStrip = (previous < NARROW_WIDTH) !== (width < NARROW_WIDTH);
+  const crossedPanel = (previous < VERY_NARROW_WIDTH) !== (width < VERY_NARROW_WIDTH);
+  const next = {
+    ...state.layout,
+    stripCollapsed: crossedStrip ? width < NARROW_WIDTH : state.layout.stripCollapsed,
+    panelCollapsed: crossedPanel ? width < VERY_NARROW_WIDTH : state.layout.panelCollapsed,
+  };
   if (next.panelCollapsed !== state.layout.panelCollapsed
       || next.stripCollapsed !== state.layout.stripCollapsed) {
     state.layout = next;
     applyLayout();
-    void requestPreview();
   }
-}
-
-// ---- V3-03/1.3：⌘K 工具查找 ----
-let findCatalog = null;
-let findResults = [];
-let findIndex = 0;
-
-function ensureFindCatalog() {
-  if (findCatalog) return findCatalog;
-  const model = state.panelModel ?? null;
-  findCatalog = [...buildCatalog(model), ...toolEntries()];
-  return findCatalog;
-}
-
-function openFind() {
-  const dialog = document.getElementById("find-dialog");
-  const input = document.getElementById("find-input");
-  if (!dialog || !input) return;
-  dialog.hidden = false;
-  document.body.dataset.modal = "1";
-  ensureFindCatalog();
-  input.value = "";
-  renderFindResults("");
-  input.focus();
-}
-
-function closeFind() {
-  const dialog = document.getElementById("find-dialog");
-  if (!dialog) return;
-  dialog.hidden = true;
-  document.body.dataset.modal = "0";
-  document.getElementById("find-input")?.blur();
-}
-
-/** V3-08：配置工具定位快捷键。系统保留键与已占用组合拒绝，保留既有命令。 */
-function configureToolShortcut(toolId) {
-  const reserved = ["⌘K", "⌘Z", "⌘⇧Z", "⌘Y", "⌘S", "⌘O", "⌘P", "⌘0", "⌘1", "⌘2"];
-  const currentCombo = state.toolPrefs.shortcuts[toolId];
-  const occupied = Object.entries(state.toolPrefs.shortcuts)
-    .filter(([id]) => id !== toolId)
-    .map(([, combo]) => combo);
-  const hint = currentCombo
-    ? `当前：${currentCombo}。输入新组合，或输入「清除」解除绑定。`
-    : "输入快捷键组合（如 ⌥1）。保留 ⌘K / 撤销等系统命令。";
-  const answer = window.prompt?.(`${toolId} 定位快捷键\n${hint}`, currentCombo ?? "");
-  if (answer === null) return;
-  const text = String(answer).trim();
-  if (text === "清除" || text === "") {
-    state.toolPrefs = clearShortcut(state.toolPrefs, toolId);
-    saveToolPrefs();
-    status("已清除该工具快捷键");
-    renderFindResults(document.getElementById("find-input")?.value ?? "");
-    return;
-  }
-  const result = bindShortcut(state.toolPrefs, toolId, text, [...reserved, ...occupied]);
-  if (!result.ok) {
-    status(result.reason === "conflict" ? "组合已被占用或属系统命令，请先解除" : "快捷键无效");
-    return;
-  }
-  state.toolPrefs = result.prefs;
-  saveToolPrefs();
-  status(`已绑定 ${text}`);
-  renderFindResults(document.getElementById("find-input")?.value ?? "");
-}
-
-function renderFindResults(query) {
-  const list = document.getElementById("find-results");
-  if (!list) return;
-  findResults = searchCatalog(ensureFindCatalog(), query);
-  findIndex = 0;
-  list.replaceChildren();
-  // V3-08：已调整从当前确认文档推导（只展示，不改文档）。默认值取面板规格。
-  const specDefaults = new Map(
-    (state.panelModel?.groups ?? []).flatMap((g) => g.items).map((it) => [it.key, it.default ?? 0]),
-  );
-  const adjusted = new Set(adjustedKeys(current(), (key, value) =>
-    Number(value) === Number(specDefaults.get(key) ?? 0),
-  ).map((e) => e.key));
-  for (let i = 0; i < findResults.length; i += 1) {
-    const entry = findResults[i];
-    const row = document.createElement("button");
-    row.type = "button";
-    // 保留 button 原生可访问语义（Android/WebView 下 role=option 会被读成 StaticText），
-    // 用 aria-selected 表达选中态，listbox 语义由容器承担。
-    row.setAttribute("aria-selected", i === 0 ? "true" : "false");
-    row.dataset.findIndex = String(i);
-    row.dataset.active = i === 0 ? "1" : "0";
-    const scope = entry.scope === "local" ? "局部" : "全局";
-    const toolId = entry.key;
-    const isFav = state.toolPrefs.favorites.includes(toolId);
-    const shortcut = state.toolPrefs.shortcuts[toolId] ? ` [${state.toolPrefs.shortcuts[toolId]}]` : "";
-    const adjustedMark = adjusted.has(entry.key) ? " · 已调整" : "";
-    row.textContent = `${isFav ? "★ " : ""}${entry.label} · ${scope}${entry.groupTitle ? ` · ${entry.groupTitle}` : ""}${adjustedMark}${shortcut}`;
-    row.addEventListener("click", () => {
-      // 真实操作才推进最近；查询/悬停不写入。
-      state.toolPrefs = pushRecent(state.toolPrefs, toolId);
-      saveToolPrefs();
-      selectFindResult(i);
-    });
-    // 常用固定按钮（独立小按钮，冒泡阻止，不触发定位）。
-    const star = document.createElement("span");
-    star.className = "find-fav";
-    star.textContent = isFav ? "★" : "☆";
-    star.setAttribute("role", "button");
-    star.setAttribute("aria-label", isFav ? "取消常用" : "固定为常用");
-    star.addEventListener("click", (e) => {
-      e.stopPropagation();
-      state.toolPrefs = toggleFavorite(state.toolPrefs, toolId);
-      saveToolPrefs();
-      renderFindResults(query);
-    });
-    // 快捷键配置：只给光色类工具开放，冲突请用户先解除已有绑定。
-    if (toolId.startsWith("light.") || entry.group === "light") {
-      const keyBtn = document.createElement("span");
-      keyBtn.className = "find-key";
-      keyBtn.textContent = "⌨";
-      keyBtn.setAttribute("role", "button");
-      keyBtn.setAttribute("aria-label", state.toolPrefs.shortcuts[toolId] ? "修改快捷键" : "设置快捷键");
-      keyBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        configureToolShortcut(toolId);
-      });
-      row.appendChild(keyBtn);
-    }
-    list.appendChild(row);
-  }
-  if (!findResults.length) {
-    const empty = document.createElement("p");
-    empty.className = "find-empty";
-    empty.textContent = "没有匹配的工具";
-    list.appendChild(empty);
-  }
-}
-
-function moveFindSelection(delta) {
-  if (!findResults.length) return;
-  findIndex = (findIndex + delta + findResults.length) % findResults.length;
-  const list = document.getElementById("find-results");
-  list?.querySelectorAll("[data-find-index]").forEach((el) => {
-    const active = Number(el.dataset.findIndex) === findIndex;
-    el.dataset.active = active ? "1" : "0";
-    el.setAttribute("aria-selected", active ? "true" : "false");
-  });
-  list?.children[findIndex]?.scrollIntoView?.({ block: "nearest" });
 }
 
 /**
@@ -3091,6 +1806,7 @@ function resolveCropBeforeLocate() {
     const discard = document.getElementById("crop-leave-discard");
     const stay = document.getElementById("crop-leave-stay");
     const settle = (decision) => {
+      dialog?.removeEventListener("cancel", onCancel);
       dialog?.close();
       finish?.removeEventListener("click", onFinish);
       discard?.removeEventListener("click", onDiscard);
@@ -3106,6 +1822,8 @@ function resolveCropBeforeLocate() {
       settle(true);
     };
     const onStay = () => settle(false);
+    const onCancel = (event) => { event.preventDefault(); settle(false); };
+    dialog?.addEventListener("cancel", onCancel);
     finish?.addEventListener("click", onFinish);
     discard?.addEventListener("click", onDiscard);
     stay?.addEventListener("click", onStay);
@@ -3115,81 +1833,38 @@ function resolveCropBeforeLocate() {
 }
 
 /** 选中结果：只展开/滚动/聚焦控件，不应用任何效果（design 1.3）。 */
-async function selectFindResult(index) {
-  const entry = findResults[index];
-  if (!entry) return;
-  const loc = locateResult(entry);
-  if (!loc) return;
-  closeFind();
-  if (!(await resolveCropBeforeLocate())) return;
+async function locateTool(loc) {
   if (loc.kind === "tool") {
     if (loc.tool === "colorInfo") {
       document.getElementById("color-info-open")?.click();
-    } else if (loc.tool === "style") {
-      document.getElementById("panel-mode-style")?.click();
     } else if (loc.tool === "lightColor") {
-      // V3-08：展开「分级与黑白」折叠组，滚动聚焦（只定位不写值）。
-      void setTool("view").then(() => {
-        document.getElementById("panel-mode-adjust")?.click();
-        if (lightColorFold) lightColorFold.open = true;
-        requestAnimationFrame(() => {
-          const target = loc.key?.startsWith?.("light.mono")
-            ? document.getElementById("lc-mono-switch")
-            : lightColorSlot?.querySelector("input:not([disabled])");
-          lightColorFold?.scrollIntoView?.({ block: "center" });
-          target?.focus?.({ preventScroll: true });
-        });
-      });
+      if (!(await selectToolCategory("view"))) return;
+      lightColorFold.open = true;
+      lightColorFold.scrollIntoView({ block: "center" });
+      const target = loc.key?.startsWith("light.mono")
+        ? document.getElementById("lc-mono-switch")
+        : lightColorSlot.querySelector("input:not([disabled])");
+      target?.focus({ preventScroll: true });
     } else if (loc.tool === "rawDevelop") {
-      // V3-04：切回调整模式、展开右栏，滚动到显影面板（只定位不写值）。
-      void setTool("view").then(() => {
-        document.getElementById("panel-mode-adjust")?.click();
-        if (state.layout.panelCollapsed) {
-          state.layout = togglePanel(state.layout);
-          applyLayout();
-        }
-        requestAnimationFrame(() => {
-          const box = document.getElementById("raw-develop-box");
-          box?.scrollIntoView?.({ block: "center" });
-          box?.querySelector("input:not([disabled])")?.focus?.({ preventScroll: true });
-        });
-      });
+      if (await selectToolCategory("develop")) document.getElementById("tool-develop").focus();
     } else {
-      void setTool(loc.tool);
+      await selectToolCategory(loc.tool);
     }
     return;
   }
-  // 滑杆/圆盘：确保在调整模式、必要时退出工具页，再按作用域定位控件（只定位不写值）。
-  // V3-08/R1：局部项走局部面板与 [data-local-param]，不被同名全局控件截获。
-  void setTool("view").then(() => {
-    document.getElementById("panel-mode-adjust")?.click();
-    if (state.layout.panelCollapsed) {
-      state.layout = togglePanel(state.layout);
-      applyLayout();
-    }
-    const panel = document.getElementById("panel");
-    if (!panel) return;
-    let target;
-    if (loc.scope === "local") {
-      // 局部曝光需要已有选区；没有就进入局部工具并展示选择入口，不写任何值。
-      if (!selectedRegion()) {
-        document.querySelector('[data-local-tool="gradient"]')?.click();
-        requestAnimationFrame(() => {
-          localParamsEl?.scrollIntoView?.({ block: "center" });
-        });
-        status("先建立一个局部选区，再调整局部参数");
-        return;
-      }
-      target = panel.querySelector(`[data-local-param="${loc.key}"]`);
-    } else {
-      target = panel.querySelector(`[data-param="${loc.key}"]`)
-        ?? (loc.axis ? panel.querySelector(`[data-disc]`) : null);
-    }
-    requestAnimationFrame(() => {
-      target?.scrollIntoView?.({ block: "center" });
-      target?.focus?.({ preventScroll: true });
-    });
-  });
+  const local = loc.scope === "local";
+  if (!(await selectToolCategory(local ? "gradient" : "view"))) return;
+  if (local && !selectedRegion()) {
+    document.getElementById("mask-new").focus();
+    status("先建立一个局部选区，再调整局部参数");
+    return;
+  }
+  const target = local ? panelEl.querySelector(`[data-local-param="${loc.key}"]`)
+    : panelEl.querySelector(`input[data-param="${loc.key}"]`);
+  const fold = target?.closest("details");
+  if (fold) fold.open = true;
+  target?.scrollIntoView({ block: "center" });
+  target?.focus({ preventScroll: true });
 }
 
 /** 构图工具条：角度值始终从候选文档回读（不另存一份）；可用性由锁与工具态共同决定。 */
@@ -3961,17 +2636,17 @@ function buildLocalParams() {
   });
 }
 
+async function selectLocalTool(tool) {
+  if (state.localTool === tool) return;
+  state.localTool = tool;
+  await invalidateContext();
+  syncLocalPanel(current());
+  drawOverlay();
+  await requestPreview();
+}
 for (const btn of document.querySelectorAll("[data-local-tool]")) {
   btn.addEventListener("click", () => {
-    if (state.localTool === btn.dataset.localTool) return;
-    state.localTool = btn.dataset.localTool;
-    invalidateContext()
-      .then(() => {
-        syncLocalPanel(current());
-        drawOverlay();
-        return requestPreview();
-      })
-      .catch((error) => fail(error?.message || String(error)));
+    selectLocalTool(btn.dataset.localTool).catch((error) => fail(error?.message || String(error)));
   });
 }
 
@@ -4111,379 +2786,6 @@ async function maybeAutoBackup() {
   } finally {
     autoBackupInFlight = false;
   }
-}
-
-function resizeSurfaces() {
-  return resizeFrameSurfaces(canvas, overlay, window.devicePixelRatio || 1);
-}
-
-function decodeFrame(buf) {
-  return decodeFrameBuffer(buf, canvas);
-}
-
-/** V3-03/3.4：发起取帧时固定的送显目标与显示代次（主画布与比较帧共用）。 */
-function displayReqFields() {
-  const snap = state.displayMode.snapshot();
-  return { displayTarget: snap.target, displayGeneration: snap.generation };
-}
-
-/**
- * V3-03/3.4：窗口环境变化时用可控事件补测显示链路。
- * 像素比例变化（换到不同缩放的屏幕 / 系统改分辨率）视作环境变化，强制推进代次；
- * 仅窗口尺寸变化不推进代次（那只是取景变化，交给正常的重新取帧）。
- * 无广色域屏时 probe 判不可用 → 回退 sRGB，画面与旧行为一致。
- */
-let lastDevicePixelRatio = window.devicePixelRatio || 1;
-function refreshDisplayEnvironment() {
-  const dpr = window.devicePixelRatio || 1;
-  const scaleChanged = dpr !== lastDevicePixelRatio;
-  const probe = probeDisplayP3(() => document.createElement("canvas"));
-  const target = chooseDisplayTarget(probe);
-  const changed = state.displayMode.onEnvironmentChange(target, scaleChanged);
-  lastDevicePixelRatio = dpr;
-  if (!changed) return;
-  // 环境代次推进后旧帧一律作废，按新目标/代次重取主图与各比较视图。
-  ensureCanvasColorSpace(state.displayMode.target);
-  requestPreview().catch(() => {});
-  refreshCompareFrames().catch(() => {});
-  if (state.split.active) refreshSplitFrames().catch(() => {});
-}
-
-/** 按送显目标确保主画布上下文色域匹配；返回是否重建过。 */
-function ensureCanvasColorSpace(target) {
-  const wanted = target === "display-p3" ? "display-p3" : DISPLAY_SRGB;
-  if (ctx && ctx.canvas === canvas && ctx.getContextAttributes?.().colorSpace === wanted) {
-    return false;
-  }
-  ctx = canvas.getContext("2d", { alpha: false, colorSpace: wanted });
-  return true;
-}
-
-function frameDigest() {
-  return digestFrame(canvas, ctx);
-}
-
-async function recordFrontend(event, sourceId, seq, micros, detail) {
-  await recordFrontendEvent(invoke, event, sourceId, seq, micros, detail);
-}
-
-/** 当前视图的目标模式与网格：适窗／100%／看「前」／整图工具视图。 */
-function currentViewport() {
-  const vp = resizeSurfaces();
-  return {
-    width: vp.width,
-    height: vp.height,
-    dprMilli: vp.dprMilli,
-    panX: Math.round(state.pan.x),
-    panY: Math.round(state.pan.y),
-  };
-}
-
-function viewportKey(viewport) {
-  return [
-    viewport.width,
-    viewport.height,
-    viewport.dprMilli,
-    viewport.panX,
-    viewport.panY,
-    state.view,
-    state.tool,
-  ].join("|");
-}
-
-/** 先发布视口，再允许预览取票；只有最新意图的回执会写进状态。 */
-async function publishViewport() {
-  const intent = ++state.viewIntent;
-  const ack = await invoke("prod_viewport_publish", {
-    req: { intent, viewport: currentViewport(), activation: state.activationId },
-  });
-  if (intent < state.viewIntent) return state.publishedView;
-  state.publishedView = ack;
-  state.viewGeneration = ack.generation;
-  return ack;
-}
-
-async function ensurePublishedView() {
-  const viewport = currentViewport();
-  if (state.publishedView && viewportKey(state.publishedView.viewport) === viewportKey(viewport)) {
-    return state.publishedView;
-  }
-  return publishViewport();
-}
-
-// FIX08/R03：确认栈的照片层是否叠了非中性变换。是则合成帧的坐标不是源坐标，
-// 修边落笔必须用未叠层变换的 edge-tool 帧（否则旧合成帧不接笔）。
-function photoLayerTransformed() {
-  const stack = state.doc?.composition;
-  if (!stack?.enabled) return false;
-  const photo = (stack.layers ?? []).find((layer) => contentKind(layer) === "photo");
-  const t = photo?.transform;
-  if (!t) return false;
-  return t.center_x_permille !== 500 || t.center_y_permille !== 500 || t.scale_percent !== 100;
-}
-
-function targetPlan(vp, report) {
-  // 三种观察配方各自的几何由服务算好：构图工具看 G，其余看成片 O。
-  // V3-07「检查成片」在草稿的裁后画面上用适窗/100%，返回继续改框。
-  const inCropView = state.tool === "crop" && !state.compare && !state.checkingFinal;
-  const composition = inCropView
-    ? report.cropView
-    : state.compare
-      ? report.before
-      : report.after;
-  const output = outputSize(composition);
-  if (state.compare) {
-    // 「前」只是观察配方，取景仍按已确认视图（compareTarget）：100% 继续用同一块
-    // 裁片与平移；整图工具视图是未确认构图，切「前」退回成片 Fit。
-    if (compareTarget({ tool: state.tool, view: state.view }) === "fit") {
-      return { mode: "fit", observe: "before", composition, grid: output, origin: { x: 0, y: 0 } };
-    }
-    const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
-    return {
-      mode: "full100",
-      observe: "before",
-      composition,
-      grid: { width: region.width, height: region.height },
-      origin: { x: region.x, y: region.y },
-    };
-  }
-  if (state.tool === "crop" && !state.checkingFinal) {
-    // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G
-    return { mode: "cropview", observe: "after", composition, grid: visibleGrid(composition, "cropview"), origin: { x: 0, y: 0 } };
-  }
-  if (state.view === "full100") {
-    const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
-    return {
-      mode: "full100",
-      observe: "after",
-      composition,
-      grid: { width: region.width, height: region.height },
-      origin: { x: region.x, y: region.y },
-    };
-  }
-  if (state.view === "custom") {
-    // V3-03/2.1：成片坐标的可见矩形按倍率取样，缩放到画布物理尺寸。
-    // pan 是成片左上角；region 是取样矩形，grid 是输出物理尺寸（预览目标）。
-    const region = regionForZoom(output, vp, state.pan, state.zoom);
-    state.pan.x = region.x;
-    state.pan.y = region.y;
-    return {
-      mode: "scaled",
-      observe: "after",
-      composition,
-      // grid 用成片取样矩形：frameMapping 的 scale=画布物理/成片=倍率，命中测试才对齐。
-      grid: { width: region.width, height: region.height },
-      origin: { x: region.x, y: region.y },
-      region: { width: region.width, height: region.height },
-    };
-  }
-  // FIX08/R03：从变换过的合成层返回修边时，取未叠层变换的工具帧，落笔才落在正确 S 坐标。
-  const edgeTool = state.tool === "gradient"
-    && (state.localTool === "brush" || isAutoKind(state.localTool))
-    && photoLayerTransformed();
-  if (edgeTool) {
-    return { mode: "fit", observe: "edge-tool", composition, grid: output, origin: { x: 0, y: 0 } };
-  }
-  return { mode: "fit", observe: "after", composition, grid: output, origin: { x: 0, y: 0 } };
-}
-
-// FIX02：一在途一待办的槽由前端持有。在途记成 Promise，确认帧才能等它收尾后再取新票。
-let previewInFlight = null;
-let previewQueued = false;
-
-async function requestPreview() {
-  if (!state.sourceId) return;
-  // 一次只让一帧在飞：拖动时后到的请求只替换待办，不在指针事件里等待
-  if (previewInFlight) {
-    previewQueued = true;
-    return;
-  }
-  previewInFlight = (async () => {
-    try {
-      do {
-        previewQueued = false;
-        await withPreviewDeadline(once, () => {
-          // V3-01 / R2：超时不再直接隔离实例。后台排队／慢计算时帧包还没交给
-          // 传输层，服务端 probe 只对已登记且确已到期的帧仲裁；普通慢帧可重试恢复。
-          void invoke("prod_frame_probe", {}).catch(() => {});
-        });
-      } while (previewQueued);
-    } finally {
-      previewInFlight = null;
-    }
-  })();
-  return previewInFlight;
-
-  async function once(deadline) {
-    const published = await ensurePublishedView();
-    if (deadline.expired) return;
-    const seq = ++state.seq;
-    const requestedSource = state.sourceId;
-    const requestedActivation = state.activationId;
-    const requestedContext = state.editContext;
-    const requestedRevision = state.revision;
-    const requestedTool = state.tool;
-    const requestedLocalTool = state.localTool;
-    const requestedView = published.generation;
-    const vp = resizeSurfaces();
-    // 先有同代尺寸再取片：这份回执既是 100% 钳制与覆盖层映射的依据，
-    // 也是帧是否属于"这次规划"的判据（旧回执直接被服务拒绝）。
-    const report = await invoke("prod_geometry", { activation: state.activationId });
-    if (deadline.expired) return;
-    if (!report.after) throw new Error("构图回执缺失");
-    state.geometryReport = report;
-    state.editGeneration = report.editGeneration ?? state.editGeneration;
-    const plan = targetPlan(vp, report);
-    const req = {
-      seq,
-      viewGeneration: published.generation,
-      viewport: published.viewport,
-      compositionId: plan.composition.compositionId,
-      editGeneration: report.editGeneration,
-      activation: state.activationId,
-      mode: plan.mode,
-      observe: plan.observe,
-      x: plan.origin.x,
-      y: plan.origin.y,
-      // Fit／观察配方的目标尺寸是画布设备像素，不是源尺寸：把 grid 当目标送过去，
-      // 大图会按原始分辨率出帧，回来又被"帧比画布大"拒掉，画面永远空白（2026-12-03 真 GUI 复跑发现）。
-      ...previewTarget(plan.mode, plan.grid, vp),
-      // V3-03/2.1：scaled 档额外带成片取样矩形尺寸（width/height 已是输出物理像素）。
-      ...(plan.region
-        ? { regionWidth: plan.region.width, regionHeight: plan.region.height }
-        : {}),
-      ...displayReqFields(),
-    };
-    const requestedDisplay = { ...displayReqFields() };
-    const tSent = performance.now();
-    fix02("preview", {
-      intent: state.gesture?.intent ?? 0, seq, phase: "sent",
-      generation: report.editGeneration, mode: plan.mode,
-    });
-    try {
-      // 外层截止不终止原始 invoke；晚来的响应仍按原 key ACK，但不进入绘制。
-      const key = `preview:${req.seq}`;
-      deadline.trackFrame(key);
-      frameProbe.freeze(key, req, plan, {
-        sourceId: state.sourceId,
-        photoId: state.currentPhotoId,
-        activationId: state.activationId,
-        variantId: state.variant?.variantId ?? null,
-        revisionToken: state.variant?.revisionToken ?? null,
-        revision: state.revision,
-        imagingId: state.imagingId,
-        nonDraft: !state.draft,
-      });
-      const buf = await withFrameAck(
-        invoke("prod_preview", { req }),
-        (ackKey) => invoke("prod_frame_ack", { key: ackKey }),
-        key,
-      );
-      if (deadline.expired) return;
-      if (requestedActivation !== state.activationId) throw new Error("帧属于旧激活");
-      const tBytes = performance.now();
-      const { meta, imageData } = decodeFrame(buf);
-      const rejection = frameRejection(
-        meta,
-        {
-          sourceId: state.sourceId,
-          viewGeneration: state.viewGeneration,
-          editGeneration: state.editGeneration,
-          compositionId: plan.composition.compositionId,
-          displayGeneration: requestedDisplay.displayGeneration,
-          colorSpace: requestedDisplay.displayTarget,
-        },
-        state.lastFrameSeq,
-      );
-      if (rejection === "stale_display") throw new Error("帧来自旧显示环境（换屏/色域已变）");
-      if (rejection === "wrong_color_space") throw new Error("帧色域与发起目标不符");
-      if (rejection === "not_accepted") throw new Error("帧被服务状态机丢弃");
-      if (rejection === "wrong_source") throw new Error("帧属于另一张照片");
-      if (rejection === "stale_view") throw new Error("帧来自过期视图");
-      if (rejection === "stale_edit") throw new Error("帧来自过期快照");
-      if (rejection === "stale_seq") throw new Error("帧序号倒退");
-      if (rejection === "stale_composition") throw new Error("帧来自旧构图（尺寸与映射已作废）");
-      if (rejection === "unsupported_version") throw new Error("帧协议版本不受支持");
-      if (rejection === "missing_composition") throw new Error("帧缺少构图回执");
-
-      // V3-03/3.4：按接纳帧的色域确保画布上下文匹配，再绘制。P3 帧落 display-p3 上下文，
-      // 由系统做最后一次屏幕适配；sRGB 回退落 sRGB 上下文。覆盖层坐标系不变。
-      ensureCanvasColorSpace(meta.colorSpace);
-      ctx.fillStyle = "#000";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
-      state.frame = { width: meta.width, height: meta.height };
-      state.composition = plan.composition;
-      state.compositionMode = plan.mode;
-      state.mapping = frameMapping({
-        canvas: { width: canvas.width, height: canvas.height },
-        frame: state.frame,
-        grid: plan.grid,
-        origin: plan.origin,
-        backing: vp.width / (canvas.clientWidth || 1),
-      });
-      state.paintedEdit = {
-        activation: requestedActivation, context: requestedContext, revision: requestedRevision,
-        tool: requestedTool, localTool: requestedLocalTool, view: requestedView,
-        generation: meta.editGeneration ?? report.editGeneration, mode: plan.mode,
-        observe: plan.observe, mapping: state.mapping, composition: state.composition,
-        grid: plan.grid, origin: plan.origin, width: canvas.width, height: canvas.height,
-        // FIX08/R03：帧自证身份，修边落笔据此守卫（kind/层变换以帧为准，不用-plan 推断）。
-        frameKind: meta.kind, frameActivation: meta.activation, frameRevision: meta.revision,
-        hasLayerTransform: meta.hasLayerTransform, drawn: true,
-      };
-      drawOverlay();
-      const tDrawn = performance.now();
-      state.lastFrameSeq = meta.seq;
-      // V3-08：直方图随帧到达，按双开关与对照状态绘制。
-      state.lastHistogram = meta.histogram ?? null;
-      showHistogram(meta);
-      await frameProbe.capture(key, meta, imageData);
-      fix02("draw", {
-        intent: state.gesture?.intent ?? 0, seq: meta.seq,
-        phase: state.gesture ? "candidate" : "confirmed",
-        generation: meta.editGeneration ?? report.editGeneration,
-        planId: meta.planId, revision: requestedRevision, viewGeneration: meta.viewGeneration,
-        digest: frameDigest(), bytesMs: Math.round(tBytes - tSent), paintMs: Math.round(tDrawn - tBytes),
-      });
-      clearError();
-      // 帧尺寸、序号与耗时只写 production.jsonl（ipc/draw 行），不占用户状态区
-      // 请求形状与帧尺寸写进同一条 ipc 行：100% 切「前」是否仍取同一块裁片，
-      // 只有落盘的取景＋观察＋尺寸＋原点说得住，事后截图说不清（B04）。
-      await recordFrontend(
-        "ipc",
-        state.sourceId,
-        seq,
-        Math.round(tBytes - tSent),
-        `bytes ${req.mode}+${req.observe} ${req.width}x${req.height}@${req.x},${req.y} frame ${meta.width}x${meta.height}`,
-      );
-      await recordFrontend("draw", state.sourceId, seq, Math.round(tDrawn - tBytes), "putImageData");
-    } catch (error) {
-      if (deadline.expired) return;
-      fix02("preview", {
-        intent: state.gesture?.intent ?? 0, seq, phase: "error",
-        generation: state.editGeneration, reason: String(error?.message || error).slice(0, 80),
-      });
-      // 迟到错误不得覆盖当前正常画面
-      if (
-        requestedSource === state.sourceId &&
-        requestedView === state.viewGeneration &&
-        seq > state.lastFrameSeq
-      ) {
-        fail(error?.message || String(error));
-      }
-    }
-  }
-}
-
-/**
- * 确认／取消后的终帧：先等旧在途收尾，再发一张新票。
- * 否则终帧请求会被 previewQueued 合并进旧帧，旧帧回来时身份已过期，画面停在候选上。
- */
-async function requestPreviewFinal() {
-  if (!state.sourceId) return;
-  while (previewInFlight) await previewInFlight.catch(() => {});
-  await requestPreview();
 }
 
 // ---- 手势：显式意图 + 补丁序号；一次拖动 = 一个修订 ----
@@ -4717,7 +3019,7 @@ function pointerSource(event) {
  * 工具锚点必须回投到 S。返回当帧身份供核心查询核对，否则 null 走恒等。
  */
 function toolWarpIdentity() {
-  if (state.compare || state.compareSession || state.draft) return null;
+  if (state.compare || comparison.comparing || state.draft) return null;
   if (state.compositionMode === "cropview") return null;
   if (!warpActive(current()?.warp)) return null;
   return { activation: state.activationId, revision: state.revision };
@@ -5095,7 +3397,7 @@ function matchesLiquifyPaint(paint) {
     && paint.observe === "after" && paint.tool === state.tool && paint.localTool === "liquify"
     && state.tool === "gradient" && state.localTool === "liquify"
     && paint.width === canvas.width && paint.height === canvas.height
-    && !state.compare && !state.compareSession && !state.serviceFrozen;
+    && !state.compare && !comparison.comparing && !state.serviceFrozen;
 }
 
 function liquifyPoint(event, paint) {
@@ -5566,36 +3868,16 @@ canvas.addEventListener("pointercancel", async () => {
 // UI03 D3/T03：最上层（网格／同步窗／导出窗）独占 Tab/Esc 与背景编辑键。
 // 捕获阶段先于画布手势、滑杆和全局撤销处理器，确保被盖住的操作收不到同一次按键。
 window.addEventListener("keydown", (event) => {
-  const top = topLayerKey(state.topLayer, document, event);
-  if (!top) return;
-  if (top.kind === "focus") {
+  if (event.isComposing || event.keyCode === 229 || document.querySelector("dialog[open]")) return;
+  if (dialogs.handleKey(event)) return;
+  if (state.gridOpen && event.key === "Escape") {
+    if (curation.comparing) curation.exitCompare();
+    else if (workspaceView.isCompareSelecting()) workspaceView.cancelCompareSelection();
+    else if (!state.browseMode) setGridOpen(false);
+    else return;
     event.preventDefault();
     event.stopPropagation();
-    if (top.node) top.node.focus();
     return;
-  }
-  if (top.kind === "escape") {
-    event.preventDefault();
-    event.stopPropagation();
-    // C22 R03：比较查看层 Esc 只退一层回网格，不连网格一起收起、不切图。
-    if (state.photoCompare && state.topLayer === variantPair) {
-      closePhotoCompare().catch((e) => fail(e?.message || String(e)));
-    } else if (state.topLayer === gridEl && workspaceView.isCompareSelecting?.()) {
-      workspaceView.cancelCompareSelection?.();
-    } else if (state.topLayer === gridEl) setGridOpen(false);
-    else if (state.topLayer === c10DialogEl) {
-      c10DialogEl.hidden = true;
-      state.c10Confirm = null;
-      closeTopLayer();
-    } else if (state.topLayer === document.getElementById("export-dialog")) {
-      exportController.closeDialog();
-    }
-    return;
-  }
-  // swallow：Tab/Esc 之外的键若来自最上层之外，一律吞掉，背景撤销/手势不触发。
-  if (!state.topLayer.contains(event.target)) {
-    event.preventDefault();
-    event.stopPropagation();
   }
 }, true);
 
@@ -5611,6 +3893,8 @@ window.addEventListener("keydown", async (event) => {
 let spaceHeld = false;
 let handDrag = null;
 window.addEventListener("keydown", (event) => {
+  if (event.isComposing || event.keyCode === 229 || dialogs.active || state.gridOpen
+      || document.querySelector("dialog[open]")) return;
   const tag = event.target?.tagName;
   const typing = tag === "INPUT" || tag === "TEXTAREA" || event.target?.isContentEditable;
   if (event.code === "Space" && !typing && !state.compare) {
@@ -5777,24 +4061,21 @@ async function patchLightColor(mutator, { commit = false } = {}) {
 
 /** V3-08：帧自带直方图统计；对照期间暂停，双开关独立控制显示。 */
 function showHistogram(meta) {
-  if (!histogramCanvas) return;
-  const paused = Boolean(state.compare || state.historyOn);
-  const stats = paused ? null : meta?.histogram;
-  const showHist = histogramToggle?.checked && !endpointToggle?.checked;
-  const showEndpoints = endpointToggle?.checked;
-  if (paused) {
-    histogramNote.textContent = "对照期间统计暂停";
-    drawHistogramView(histogramCanvas, null);
-    return;
-  }
+  const stats = meta?.histogram;
+  const showHist = histogramToggle.checked;
+  const showEndpoints = endpointToggle.checked;
+  histogramPlot.hidden = !showHist;
+  histogramNote.hidden = !showHist && !showEndpoints;
+  const dark = document.body.dataset.theme === "dark";
   if (!stats) {
     histogramNote.textContent = "统计更新中…";
+    if (showHist) drawHistogramView(histogramCanvas, null, { dark });
     return;
   }
-  const label = state.view === "fit" ? "成片取景 · 近似" : "当前视口";
-  histogramNote.textContent = endpointText(stats, label);
-  // 直方图与端点提示各自独立；端点开关开启时仍绘制直方图底图，并叠加端点文字说明。
-  drawHistogramView(histogramCanvas, showHist || showEndpoints ? stats : null);
+  const framing = state.view === "fit" ? "适窗近似" : "当前视口";
+  const label = state.compare ? `原图 · ${framing}` : framing;
+  histogramNote.textContent = showEndpoints ? endpointText(stats, label) : `${label} · 工作图 sRGB SDR`;
+  if (showHist) drawHistogramView(histogramCanvas, stats, { dark, endpoints: showEndpoints });
 }
 
 // 双开关切换时立即重绘最近一帧的统计，不必等下一帧。
@@ -5824,7 +4105,6 @@ async function refreshPanel() {
           .catch((error) => fail(error?.message || String(error)));
       },
       onInvalid: (key, message) => status(message),
-      onDisc: (disc, face) => bindDisc(disc, face),
     });
     state.curveEditor = createCurveEditor(document, {
       onChange: (points, { commit }) => {
@@ -5901,7 +4181,7 @@ async function refreshPanel() {
       // 手势由 sendBatch → ensureGesture 在首笔补丁时自动开始，这里只做松手确认。
       onGestureEnd: () => finishGesture().catch((error) => fail(error?.message || String(error))),
     });
-    // 挂载点固定：全图滑块与圆盘进 adjust-slot，曲线与颜色混合在各自的折叠组里
+    // 挂载点固定：全图滑块进 adjust-slot，曲线与颜色混合在各自的折叠组里
     // （D2：初次默认收起；折起的控件不接收焦点）。重新开图只替换内容，不重建折叠结构。
     buildLocalParams();
     adjustSlot.replaceChildren(state.panel.root);
@@ -5928,87 +4208,7 @@ async function resetParam(key) {
   await applyPatches([{ kind: "global", key, value: 0 }], { commit: true });
 }
 
-/** 圆盘：一次拖动＝一个手势；两轴总是发完整目标，不动的那轴保持精确起值。 */
-function bindDisc(disc, face) {
-  let drag = null;
-  const specsOf = () => {
-    const items = state.panelModel?.groups.flatMap((group) => group.items) ?? [];
-    return {
-      xItem: items.find((item) => item.key === disc.x.key),
-      yItem: items.find((item) => item.key === disc.y.key),
-    };
-  };
-  const centerOf = () => {
-    const rect = face.getBoundingClientRect();
-    return {
-      radius: Math.max(rect.width, 1) / 2,
-      origin: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
-    };
-  };
-  face.style.touchAction = "none";
-  face.addEventListener("pointerdown", (event) => {
-    if (state.compare || !state.sourceId) return;
-    const { radius, origin } = centerOf();
-    const doc = current();
-    drag = {
-      pointerId: event.pointerId,
-      radius,
-      start: { x: event.clientX - origin.x, y: event.clientY - origin.y },
-      startValues: {
-        x: paramNumber(doc.global?.[disc.x.key]),
-        y: paramNumber(doc.global?.[disc.y.key]),
-      },
-    };
-    face.setPointerCapture?.(event.pointerId);
-    event.preventDefault();
-  });
-  face.addEventListener("pointermove", async (event) => {
-    if (!drag || event.pointerId !== drag.pointerId) return;
-    const { radius, origin } = centerOf();
-    const { xItem, yItem } = specsOf();
-    if (!xItem || !yItem) return;
-    const target = discGesture({
-      startValues: drag.startValues,
-      start: drag.start,
-      current: { x: event.clientX - origin.x, y: event.clientY - origin.y },
-      radius,
-      xSpec: xItem,
-      ySpec: yItem,
-    });
-    try {
-      await applyPatches([
-        { kind: "global", key: disc.x.key, value: target.x },
-        { kind: "global", key: disc.y.key, value: target.y },
-      ]);
-    } catch (error) {
-      fail(error?.message || String(error));
-    }
-  });
-  const finish = async (event) => {
-    if (!drag) return;
-    drag = null;
-    face.releasePointerCapture?.(event.pointerId);
-    try {
-      await finishGesture();
-    } catch (error) {
-      fail(error?.message || String(error));
-    }
-  };
-  face.addEventListener("pointerup", finish);
-  const abort = async (event) => {
-    if (!drag) return;
-    drag = null;
-    if (event?.pointerId !== undefined) face.releasePointerCapture?.(event.pointerId);
-    try { await cancelGesture(); } catch (error) { fail(error?.message || String(error)); }
-  };
-  face.addEventListener("pointercancel", abort);
-  face.addEventListener("lostpointercapture", abort);
-  // 窗口失焦时捕获会丢失，pointercancel 可能不到；应用级失焦一律整笔作废。
-  window.addEventListener("blur", abort);
-}
-
-// ---- 按钮与切换 ----
-// UI01 D3：默认界面没有「确认快照」按钮。滑块、圆盘与画布松手统一走 patchQueue.finish()
+// UI01 D3：默认界面没有「确认快照」按钮。滑块与画布松手统一走 patchQueue.finish()
 // 的收尾（冲刷最新候选后至多确认一次）；数字输入与按钮仍走各自原有的提交路径。
 
 async function doUndo() {
@@ -6068,15 +4268,8 @@ document.getElementById("redo").addEventListener("click", doRedo);
 
 // 窄窗下撤销／重做仍可键盘操作：⌘Z / ⇧⌘Z（D2）。折起的控件不接收焦点，这里在窗口层接。
 window.addEventListener("keydown", (event) => {
-  // V3-03/1.3：⌘K 查找工具（在任何界面层都可调用，除中文输入法组字）。
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-    if (event.isComposing || event.keyCode === 229) return;
-    event.preventDefault();
-    openFind();
-    return;
-  }
   // UI03 D3：确认窗／网格打开时，全局快捷键不得穿透到被盖住的编辑。
-  if (state.topLayer) return;
+  if (dialogs.active || state.gridOpen) return;
   // V3-03/2.1：⌘0 适窗、⌘1 100%（design「用 ⌘0/⌘1」）。
   if ((event.metaKey || event.ctrlKey) && (event.key === "0" || event.key === "1")) {
     const tag = event.target?.tagName;
@@ -6138,15 +4331,7 @@ document.getElementById("compare").addEventListener("click", async () => {
   }
 });
 
-// 工具页签：调整 / 裁剪 / 局部。切到工具态换右栏容器内容，不改编辑语义（D3）。
-for (const btn of document.querySelectorAll("[data-tool-tab]")) {
-  btn.addEventListener("click", () => {
-    // 入口高亮即时反馈，不依赖 setTool 的后端往返成功。
-    setActiveToolAction(btn.dataset.toolTab);
-    setTool(btn.dataset.toolTab).catch((error) => fail(error?.message || String(error)));
-  });
-}
-toolBackBtn.addEventListener("click", () => setTool("view").catch((error) => fail(error?.message || String(error))));
+toolBackBtn.addEventListener("click", () => selectToolCategory("view").catch((error) => fail(error?.message || String(error))));
 saveRetryBtn.addEventListener("click", async () => {
   if (await saveStatus.retry()) {
     status("已重新提交保存");
@@ -6189,24 +4374,18 @@ document.getElementById("focus-toggle")?.addEventListener("click", toggleFocus);
 document.getElementById("panel-expand")?.addEventListener("click", () => {
   state.layout = togglePanel(state.layout);
   applyLayout();
-  void requestPreview();
+  scheduleViewportRefresh();
 });
 document.getElementById("strip-expand")?.addEventListener("click", () => {
   state.layout = toggleStrip(state.layout);
   applyLayout();
+  scheduleViewportRefresh();
 });
-
-// V3-03/1.3：⌘K 查找对话框交互。
-document.getElementById("tool-find")?.addEventListener("click", openFind);
-document.getElementById("find-input")?.addEventListener("input", (event) => {
-  renderFindResults(event.currentTarget.value);
-});
-document.getElementById("find-input")?.addEventListener("keydown", (event) => {
-  if (event.isComposing || event.keyCode === 229) return; // 中文输入法组字不触发画布快捷键
-  if (event.key === "ArrowDown") { event.preventDefault(); moveFindSelection(1); }
-  else if (event.key === "ArrowUp") { event.preventDefault(); moveFindSelection(-1); }
-  else if (event.key === "Enter") { event.preventDefault(); selectFindResult(findIndex); }
-  else if (event.key === "Escape") { event.preventDefault(); closeFind(); }
+document.getElementById("curation-toggle").addEventListener("click", (event) => {
+  const open = gridEl.dataset.filters !== "1";
+  gridEl.dataset.filters = open ? "1" : "0";
+  event.currentTarget.setAttribute("aria-expanded", String(open));
+  if (open) document.getElementById("curation-search").focus();
 });
 
 // V3-03/3.1：「文件与色彩」详情浮层 + 无声明 JPEG 的输入配置入口。
@@ -6450,6 +4629,8 @@ async function openPath(path) {
 
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
+    const previousWorkspaceId = state.workspaceState?.workspaceId;
+    if (state.gridOpen) gridScrollTop = gridSlotEl.scrollTop;
     // V3-05/2.1：一旦正式激活某张，就退出纯浏览态（进入修图会话）。
     state.browseMode = false;
     // 新激活的失败凭据与新激活无关：先作废旧投影与旧查询。
@@ -6478,6 +4659,8 @@ async function adoptOpenInfo(info, path) {
     state.lastFrameSeq = 0;
     // 切图即作废旧几何与旧映射：新图的第一帧必须先拿到自己的尺寸
     state.geometryReport = null;
+    state.lastHistogram = null;
+    showHistogram(null);
     state.composition = null;
     state.compositionMode = "fit";
     state.mapping = null;
@@ -6488,11 +4671,9 @@ async function adoptOpenInfo(info, path) {
     patchQueue.discard();
     state.draft = null;
     state.taskId = null;
-    exportController.clearTaskState();
     state.compare = false;
     // C22：换组/激活使旧比较会话作废（不在此发命令，服务侧按激活代次拒绝旧帧）。
-    state.photoCompare = null;
-    variantPair.dataset.open = "0";
+    comparison.reset();
     state.serviceFrozen = false;
     state.historyOn = { undo: false, redo: false };
     syncCompareButton();
@@ -6501,7 +4682,7 @@ async function adoptOpenInfo(info, path) {
     if (state.tool !== "view") {
       state.tool = "view";
       stageWrap.dataset.tool = "view";
-      syncToolTabActive("view");
+      setActiveToolAction("view");
       document.getElementById("panel-home").hidden = false;
       document.getElementById("panel-tool").hidden = true;
       cropControlsEl.hidden = true;
@@ -6509,6 +4690,11 @@ async function adoptOpenInfo(info, path) {
       repairControlsEl.hidden = true;
       exitLevelMode();
     }
+    styleController.setPanelMode("adjust");
+    document.getElementById("panel-home").hidden = false;
+    document.getElementById("panel-develop").hidden = true;
+    document.getElementById("panel-dock").hidden = false;
+    setActiveToolAction("view");
     state.doc = info.document ?? { global: {}, crop: null, local_regions: [], repair_spots: [] };
     // V3-11：打开新照片时以已确认文档重置蒙版段镜像与绘制目标。
     state.manualMaskSegment = state.doc.manual_masks ? structuredClone(state.doc.manual_masks) : null;
@@ -6528,12 +4714,9 @@ async function adoptOpenInfo(info, path) {
     rawDevelopController?.syncFromContext();
     closeColorInfo();
     await refreshPanel();
-    await refreshVariantBar();
+    await versions.refreshVariantBar();
     // V3-02：换图/切版后作废旧历史回包，关掉上一张图的历史浮层。
-    historyController.invalidate();
-    historyPanel.hidden = true;
-    historyOpenBtn.setAttribute("aria-pressed", "false");
-    void refreshHistory();
+    versions.resetHistory();
     buildLocalParams();
     syncControlsFrom(state.doc);
     // C21：冷开/换图接回存档后，镜头面板要按恢复的确认段重绘（否则谎报未启用）。
@@ -6554,93 +4737,61 @@ async function adoptOpenInfo(info, path) {
     const next = adoptActivation(state.workspaceState, info);
     if (next.workspaceId !== state.workspaceState.workspaceId
       || next.bindingGeneration !== state.workspaceState.bindingGeneration) {
-      cullingReset();
-      state.selectedPairCards.clear();
-      state.expandedPairs.clear();
+      curation.reset();
       state.browsePairs = createPairView({ pairs: [] }, next.entries);
     }
     state.workspaceState = next;
     syncProjectSaveButton();
     state.gridOpen = false;
-    setCurationBarsVisible(false);
-    workspaceView.reset();
+    syncWorkspaceNavigation();
+    curation.setVisible(false);
+    if (next.workspaceId !== previousWorkspaceId) {
+      gridScrollTop = 0;
+      workspaceView.reset();
+    }
     workspaceView.render();
     await requestPreview();
     void workspaceView.refreshThumbs();
-    syncViewDirectButton();
+    comparison.syncViewDirectButton();
+}
+
+let gridScrollTop = 0;
+let previousWindowWidth = window.innerWidth;
+function syncWorkspaceNavigation() {
+  document.getElementById("ws-cull").setAttribute("aria-pressed", String(state.gridOpen));
+  document.getElementById("ws-edit").setAttribute("aria-pressed", String(!state.gridOpen && Boolean(state.sourceId)));
+  applyLayout();
+}
+
+function returnToEditor() {
+  if (curation.comparing) curation.exitCompare();
+  if (!state.browseMode) {
+    setGridOpen(false);
+    return;
+  }
+  const candidate = curation.entries.find((entry) => !entry.failed);
+  if (candidate) void activateGroupPhoto(candidate.photoId);
 }
 
 function setGridOpen(on) {
   if (!isGroup(state.workspaceState)) return;
+  if (state.gridOpen === on) return;
+  if (!on) gridScrollTop = gridSlotEl.scrollTop;
   state.gridOpen = on;
-  // UI05/2.1：工作区导航与网格状态同步，指向同一份 gridOpen，不另立状态。
-  const wsCull = document.getElementById("ws-cull");
-  const wsEdit = document.getElementById("ws-edit");
-  if (wsCull && wsEdit) {
-    wsCull.setAttribute("aria-selected", on ? "true" : "false");
-    wsEdit.setAttribute("aria-selected", on ? "false" : "true");
-  }
+  syncWorkspaceNavigation();
   state.workspaceState = setWorkspaceView(state.workspaceState, on ? "grid" : "strip");
-  workspaceView.setGridEnabled(on);
-  workspaceView.reset();
   workspaceView.render();
   void workspaceView.refreshThumbs();
   // V3-06：网格打开时显示查询/标记条，并加载已存标记与初始结果。
-  setCurationBarsVisible(on);
+  curation.setVisible(on);
   if (on) {
-    refreshCurationQuery();
-    void loadCurationMarks();
-    const initial = gridInitialFocus(workspaceView.gridEl, state.workspaceState.currentId, document);
-    openTopLayer(workspaceView.gridEl, initial);
-  } else if (state.topLayer === workspaceView.gridEl) {
-    closeTopLayer();
-  }
-}
-
-function setCurationBarsVisible(on) {
-  for (const id of ["curation-bar", "mark-bar"]) {
-    const bar = document.getElementById(id);
-    if (bar) bar.hidden = !on;
-  }
-  if (!on) {
-    curationPanel.setCompareVisible(false);
-    state.culling = hideSuggestions(state.culling);
-  } else if (cullingView.shown) {
-    state.culling = { ...state.culling, visible: true };
-    void cullingFetchVisible();
-  }
-}
-
-/** 从存档加载当前工作区已存标记（纯投影，不读像素）。 */
-async function loadCurationMarks() {
-  const ws = state.workspaceState;
-  if (!ws?.workspaceId || !state.browseMode) return;
-  try {
-    const payload = await invoke("prod_curation_marks", { workspaceId: ws.workspaceId });
-    if (state.workspaceState?.workspaceId !== ws.workspaceId) return;
-    state.curationMarks = {
-      ...state.curationMarks,
-      flags: payload?.flags ?? {},
-      revisions: payload?.revisions ?? {},
-      confirmedPairs: payload?.pairs ?? [],
-    };
-    refreshCurationQuery();
-  } catch {
-    // 标记读取失败只留空投影，不挡浏览。
-  }
-  // 轻量元数据按需补：设备/拍摄时间从 EXIF 前部探测，编辑状态查存档。
-  try {
-    const meta = await invoke("prod_curation_metadata", { workspaceId: ws.workspaceId });
-    if (state.workspaceState?.workspaceId !== ws.workspaceId) return;
-    state.curationMeta = {
-      devices: meta?.devices ?? {},
-      times: meta?.times ?? {},
-      edited: meta?.edited ?? {},
-      pending: meta?.pending ?? 0,
-    };
-    refreshCurationQuery();
-  } catch {
-    // 元数据补齐失败保留 null/unknown 投影，不误判为未编辑。
+    curation.refresh();
+    void curation.loadMarks();
+    gridSlotEl.scrollTop = gridScrollTop;
+    void curation.refreshSets();
+  } else {
+    document.getElementById("ws-edit").focus();
+    scheduleViewportRefresh();
   }
 }
 
@@ -6793,11 +4944,7 @@ async function openBrowse(paths, source) {
   state.browseMode = true;
   state.browseScanGeneration = info.scanGeneration ?? 0;
   state.workspaceState = createWorkspaceState(info.workspace);
-  state.selectedPairCards.clear();
-  state.expandedPairs.clear();
-  cullingReset();
-  state.curationMarks = createMarkState();
-  state.curationMeta = { devices: {}, times: {}, edited: {}, pending: 0 };
+  curation.reset();
   // V3-05/3.1：取配对建议并按合并视图投影（失败只退化为不合并，不挡浏览）。
   try {
     const pairInfo = await invoke("prod_browse_pairs", { workspaceId: info.workspace.workspaceId });
@@ -6812,18 +4959,25 @@ async function openBrowse(paths, source) {
   state.currentPhotoId = null;
   state.workspaceExportId = info.workspace?.workspaceId ?? "";
   state.gridOpen = true;
+  gridScrollTop = 0;
   setBlank(true);
   workspaceView.reset();
   workspaceView.render();
   workspaceView.setGridEnabled(false);
   // V3-06：浏览入口直接进入网格，显示查询/标记条并加载初始结果与已存标记。
-  setCurationBarsVisible(true);
-  refreshCurationQuery();
-  void loadCurationMarks();
-  (document.getElementById("ws-cull") ?? document.getElementById("grid-open-top"))?.focus?.();
-  openTopLayer(workspaceView.gridEl);
+  curation.setVisible(true);
+  curation.refresh();
+  void curation.loadMarks();
+  syncWorkspaceNavigation();
+  const sourceName = paths.length === 1 && source === "directory"
+    ? String(paths[0]).split("/").filter(Boolean).pop() : "所打开的照片";
+  const gridSource = document.getElementById("grid-source");
+  gridSource.textContent = sourceName;
+  gridSource.title = sourceName;
+  document.getElementById("ws-cull").focus();
+  void curation.refreshSets();
   status(`选片：${info.fileCount ?? info.workspace?.entries?.length ?? 0} 张照片`);
-  syncViewDirectButton();
+  comparison.syncViewDirectButton();
   if (source === "directory" && paths.length === 1) {
     recordRecent(paths[0], "folder", String(paths[0]).split("/").filter(Boolean).pop());
   }
@@ -6944,316 +5098,16 @@ async function keepCurrentSession(note) {
   }, leaveController.reportError);
 }
 
-// ---- C27 项目与原片重连 ----
-const projectEls = {
-  dialog: document.getElementById("project-dialog"),
-  list: document.getElementById("project-list"),
-  note: document.getElementById("project-note"),
-  nameDialog: document.getElementById("project-name-dialog"),
-  nameInput: document.getElementById("project-name-input"),
-  nameNote: document.getElementById("project-name-note"),
-  relocateDialog: document.getElementById("project-relocate-dialog"),
-  relocateRows: document.getElementById("project-relocate-rows"),
-  relocateNote: document.getElementById("project-relocate-note"),
-  reconnectDialog: document.getElementById("reconnect-dialog"),
-  reconnectList: document.getElementById("reconnect-list"),
-  reconnectNote: document.getElementById("reconnect-note"),
-  saveBtn: document.getElementById("project-save"),
-};
-let pendingRelocation = null;
-let pendingReconnectSha = null;
-
-function projectDialogOpen(el, initial) {
-  el.hidden = false;
-  openTopLayer(el, initial ?? el.querySelector("button, input"));
-}
-function projectDialogClose(el) {
-  el.hidden = true;
-  if (state.topLayer === el) closeTopLayer();
-}
-
-async function showProjectList() {
-  try {
-    const payload = await invoke("prod_project_list");
-    const rows = projectListModel(payload);
-    projectEls.list.replaceChildren();
-    if (!rows.length) {
-      const empty = document.createElement("p");
-      empty.className = "dlg-note";
-      empty.textContent = "还没有项目。可把当前组另存为项目。";
-      projectEls.list.append(empty);
-    }
-    for (const p of rows) {
-      const card = document.createElement("div");
-      card.className = "project-card";
-      card.setAttribute("role", "listitem");
-      const label = document.createElement("span");
-      label.setAttribute("aria-label", `项目 ${p.displayName}`);
-      label.textContent = `${p.displayName} · ${p.memberCount} 张`;
-      const open = document.createElement("button");
-      open.textContent = "打开";
-      open.setAttribute("aria-label", `打开项目 ${p.displayName}`);
-      open.addEventListener("click", () => void openProjectById(p.projectId));
-      card.append(label, open);
-      if (p.hasRoot) {
-        const locate = document.createElement("button");
-        locate.textContent = "定位项目文件夹…";
-        locate.setAttribute("aria-label", `定位项目文件夹 ${p.displayName}`);
-        locate.addEventListener("click", () => void beginRelocation(p.projectId));
-        card.append(locate);
-      }
-      projectEls.list.append(card);
-    }
-    projectEls.note.textContent = rows.length ? `共 ${rows.length} 个项目` : "";
-    projectDialogOpen(projectEls.dialog);
-  } catch (error) {
-    fail(`${error?.message || error}：项目列表未加载`);
-  }
-}
-
-async function openProjectById(projectId) {
-  if (!(await leaveController.mayLeave("switch", () => openProjectById(projectId)))) {
-    status("已留在当前照片：请先处理未保存的编辑");
-    return;
-  }
-  try {
-    projectDialogClose(projectEls.dialog);
-    const info = await invoke("prod_project_open", { projectId });
-    state.sourcePath = info.sourceDir && info.fileName
-      ? `${info.sourceDir}/${info.fileName}` : "";
-    await adoptOpenInfo(info, state.sourcePath);
-    status(`已打开项目 ${info.workspace?.projectId ?? ""}`);
-  } catch (error) {
-    fail(`${error?.message || error}：项目未打开`);
-    await keepCurrentSession();
-  }
-}
-
-async function showSaveProject() {
-  if (!state.workspaceState?.workspaceId || state.workspaceState.projectId) {
-    status("当前没有可另存的临时组");
-    return;
-  }
-  try {
-    const name = await invoke("prod_project_default_name");
-    projectEls.nameInput.value = name || "";
-  } catch {
-    projectEls.nameInput.value = "";
-  }
-  projectEls.nameNote.textContent = "";
-  projectDialogClose(projectEls.dialog);
-  projectDialogOpen(projectEls.nameDialog, projectEls.nameInput);
-}
-
-async function confirmSaveProject() {
-  const name = projectEls.nameInput.value.trim();
-  if (!name) {
-    projectEls.nameNote.textContent = "名称不能为空";
-    return;
-  }
-  try {
-    const receipt = await invoke("prod_project_save", { displayName: name });
-    projectDialogClose(projectEls.nameDialog);
-    state.workspaceState = adoptActivation(state.workspaceState, receipt);
-    projectEls.saveBtn.hidden = true;
-    status(`已保存项目 ${receipt.displayName}`);
-  } catch (error) {
-    projectEls.nameNote.textContent = `${error?.message || error}`;
-  }
-}
-
-async function beginRelocation(projectId) {
-  try {
-    const chosen = await invoke("plugin:dialog|open", { options: { multiple: false, directory: true } });
-    if (!chosen) return;
-    const root = Array.isArray(chosen) ? chosen[0] : chosen;
-    const plan = await invoke("prod_project_relocate_plan", { projectId, newRoot: root });
-    pendingRelocation = { projectId, root, ...relocationModel(plan) };
-    projectEls.relocateRows.replaceChildren();
-    for (const row of pendingRelocation.rows) {
-      const line = document.createElement("div");
-      line.className = "relocate-row";
-      line.setAttribute("role", "listitem");
-      const text = document.createElement("span");
-      text.textContent = `${row.displayName}：${row.outcome === "match" ? "可重连" : (row.outcome === "mismatch" ? "内容不符" : "未匹配")}`;
-      line.append(text);
-      if (row.outcome !== "match") {
-        const locateOne = document.createElement("button");
-        locateOne.textContent = "定位原片…";
-        locateOne.setAttribute("aria-label", `定位原片 ${row.displayName}`);
-        locateOne.addEventListener("click", () => void beginMemberRelocation(projectId, row.memberId));
-        line.append(locateOne);
-      }
-      projectEls.relocateRows.append(line);
-    }
-    projectEls.relocateNote.textContent = `${pendingRelocation.matchedIds.length} 张可重连`;
-    projectDialogClose(projectEls.dialog);
-    projectDialogOpen(projectEls.relocateDialog);
-  } catch (error) {
-    fail(`${error?.message || error}：定位预检失败`);
-  }
-}
-
-async function confirmRelocation() {
-  if (!pendingRelocation) return;
-  try {
-    await invoke("prod_project_relocate_commit", {
-      projectId: pendingRelocation.projectId,
-      newRoot: pendingRelocation.root,
-      memberIds: pendingRelocation.matchedIds,
-    });
-    projectEls.relocateNote.textContent = "定位已保存，可打开项目";
-  } catch (error) {
-    fail(`${error?.message || error}：定位未保存`);
-  }
-}
-
-async function beginMemberRelocation(projectId, memberId) {
-  try {
-    const chosen = await invoke("plugin:dialog|open", {
-      options: { multiple: false, filters: photoDialogFilter() },
-    });
-    if (!chosen) return;
-    const path = Array.isArray(chosen) ? chosen[0] : chosen;
-    await invoke("prod_project_relocate_member", { projectId, memberId, newPath: path });
-    projectEls.relocateNote.textContent = "单张定位已保存";
-  } catch (error) {
-    fail(`${error?.message || error}：单张定位失败`);
-  }
-}
-
-async function showReconnect() {
-  try {
-    const payload = await invoke("prod_project_known_sources", { limit: 50, offset: 0, nameContains: null });
-    const rows = reconnectListModel(payload);
-    projectEls.reconnectList.replaceChildren();
-    if (!rows.length) {
-      const empty = document.createElement("p");
-      empty.className = "dlg-note";
-      empty.textContent = "本机没有可重连的旧编辑记录";
-      projectEls.reconnectList.append(empty);
-    }
-    for (const s of rows) {
-      const card = document.createElement("div");
-      card.className = "project-card";
-      card.setAttribute("role", "listitem");
-      const label = document.createElement("span");
-      label.setAttribute("aria-label", `旧记录 ${s.fileName}`);
-      label.textContent = `${s.fileName} · ${s.oldLocation}`;
-      const pick = document.createElement("button");
-      pick.textContent = "重连此原片…";
-      pick.setAttribute("aria-label", `重连 ${s.fileName}`);
-      pick.addEventListener("click", () => void reconnectPicked(s));
-      card.append(label, pick);
-      projectEls.reconnectList.append(card);
-    }
-    projectEls.reconnectNote.textContent = "";
-    projectDialogOpen(projectEls.reconnectDialog);
-  } catch (error) {
-    fail(`${error?.message || error}：旧记录未加载`);
-  }
-}
-
-async function reconnectPicked(source) {
-  try {
-    const chosen = await invoke("plugin:dialog|open", {
-      options: { multiple: false, filters: photoDialogFilter() },
-    });
-    if (!chosen) return;
-    const newPath = Array.isArray(chosen) ? chosen[0] : chosen;
-    const oldPath = source.oldLocation && source.fileName
-      ? `${source.oldLocation}/${source.fileName}` : source.fileName;
-    await invoke("prod_project_reconnect", {
-      oldSha256: source.sha256,
-      oldPath,
-      newPath,
-    });
-    pendingReconnectSha = source.sha256;
-    projectEls.reconnectNote.textContent = "已核验并重连，正在打开…";
-    projectDialogClose(projectEls.reconnectDialog);
-    const info = await invoke("prod_project_open_source", { path: newPath });
-    state.sourcePath = newPath;
-    await adoptOpenInfo(info, newPath);
-    status("已重连原片（未创建项目）");
-  } catch (error) {
-    fail(`${error?.message || error}：重连失败`);
-  }
-}
-
-/** V3-02：异常退出后从档库列出最近一次完整保存，选一项按规范路径重开。 */
-async function showRecentSaved() {
-  const dialog = document.getElementById("recent-dialog");
-  const list = document.getElementById("recent-list");
-  const note = document.getElementById("recent-note");
-  note.textContent = "";
-  try {
-    const entries = await invoke("prod_recent_saved");
-    list.replaceChildren();
-    if (!Array.isArray(entries) || !entries.length) {
-      const empty = document.createElement("p");
-      empty.textContent = "本机还没有已保存的编辑";
-      list.append(empty);
-    } else {
-      for (const entry of entries) {
-        const card = document.createElement("div");
-        const label = document.createElement("span");
-        const when = entry.updatedAt
-          ? new Date(entry.updatedAt * 1000).toLocaleString()
-          : "时间未知";
-        label.textContent = `${entry.fileName} · ${entry.variantName || "默认"} · 修订 ${entry.revision} · ${when}`;
-        const open = document.createElement("button");
-        open.textContent = "继续";
-        open.setAttribute("aria-label", `打开 ${entry.fileName}`);
-        open.addEventListener("click", () => void continueRecent(entry));
-        card.append(label, open);
-        list.append(card);
-      }
-    }
-    projectDialogOpen(dialog);
-  } catch (error) {
-    fail(`${error?.message || error}：读取最近保存失败`);
-  }
-}
-
-async function continueRecent(entry) {
-  const dialog = document.getElementById("recent-dialog");
-  if (!entry.sourcePath) {
-    document.getElementById("recent-note").textContent = "该记录没有可用的原片路径，请用「重连原片」定位";
-    return;
-  }
-  try {
-    const info = await invoke("prod_open", { path: entry.sourcePath });
-    state.sourcePath = entry.sourcePath;
-    await adoptOpenInfo(info, entry.sourcePath);
-    projectDialogClose(dialog);
-    status(`已从最近保存继续：${entry.fileName}`);
-  } catch (error) {
-    document.getElementById("recent-note").textContent =
-      `原片可能已离线，请用「重连原片」定位：${error?.message || error}`;
-  }
-}
-
-document.getElementById("save-copy").addEventListener("click", () => void saveEditCopy());
-async function saveEditCopy() {
-  try {
-    const hint = await invoke("prod_boot_hint").catch(() => ({}));
-    let chosen = hint?.lceditSave;
-    if (!chosen) {
-      chosen = await invoke("plugin:dialog|save", {
-        options: {
-          title: "另存编辑副本",
-          defaultPath: "edit-copy.lcedit",
-          filters: [{ name: "LumiCraft 编辑副本", extensions: ["lcedit"] }],
-        },
-      }).catch(() => null);
-    }
-    if (!chosen) return;
-    const summary = await invoke("prod_edit_copy_save", { path: chosen });
-    status(`已另存编辑副本：${summary.sourceFileName}（副本不含历史与原片本体）`);
-  } catch (error) {
-    fail(`${error?.message || error}：另存副本失败，原编辑仍在`);
-  }
-}
+bindProjectDialogs({
+  document, invoke, openTopLayer, closeTopLayer, status, fail, keepCurrentSession,
+  readWorkspace: () => state.workspaceState,
+  mayLeave: (kind, resume) => leaveController.mayLeave(kind, resume),
+  adoptOpened: async (info, path) => {
+    state.sourcePath = path;
+    await adoptOpenInfo(info, path);
+  },
+  adoptProject: (receipt) => { state.workspaceState = adoptActivation(state.workspaceState, receipt); },
+});
 
 document.getElementById("open").addEventListener("click", pickAndOpen);
 document.getElementById("blank-open").addEventListener("click", pickAndOpen);
@@ -7261,46 +5115,12 @@ document.getElementById("open-group").addEventListener("click", () => pickGroup(
 document.getElementById("open-folder").addEventListener("click", () => pickGroup(true));
 document.getElementById("blank-open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
-document.getElementById("project-open").addEventListener("click", () => void showProjectList());
-document.getElementById("blank-project-open").addEventListener("click", () => void showProjectList());
-// V3-06：命名组图入口（在选片网格工具条）。
-document.getElementById("photo-set-open")?.addEventListener("click", () => void refreshPhotoSetList());
-document.getElementById("blank-reconnect").addEventListener("click", () => void showReconnect());
-document.getElementById("blank-recent").addEventListener("click", () => void showRecentSaved());
-document.getElementById("recent-cancel").addEventListener("click", () => {
-  projectDialogClose(document.getElementById("recent-dialog"));
-});
-projectEls.saveBtn.addEventListener("click", () => void showSaveProject());
-projectEls.nameInput.addEventListener("input", () => { projectEls.nameNote.textContent = ""; });
-document.getElementById("project-name-cancel").addEventListener("click", () => projectDialogClose(projectEls.nameDialog));
-document.getElementById("project-name-confirm").addEventListener("click", () => void confirmSaveProject());
-document.getElementById("project-dialog-close").addEventListener("click", () => projectDialogClose(projectEls.dialog));
-document.getElementById("project-save-here").addEventListener("click", () => void showSaveProject());
-document.getElementById("project-relocate-cancel").addEventListener("click", () => {
-  projectDialogClose(projectEls.relocateDialog);
-  pendingRelocation = null;
-});
-document.getElementById("project-relocate-confirm").addEventListener("click", () => void confirmRelocation());
-document.getElementById("project-relocate-open").addEventListener("click", () => {
-  if (pendingRelocation) void openProjectById(pendingRelocation.projectId);
-});
-document.getElementById("reconnect-cancel").addEventListener("click", () => projectDialogClose(projectEls.reconnectDialog));
 
 exportController.bindButtons();
 
 
 // 外部自动化按「窗口内容区原点 + 视口内中心」换算屏幕点；只报矩形，不报像素。
 function geometrySnapshot() {
-  const discs = [];
-  for (const face of document.querySelectorAll("[data-testid^='disc-face-']")) {
-    const rect = face.getBoundingClientRect();
-    discs.push({
-      id: face.dataset.testid.slice("disc-face-".length),
-      cx: rect.left + rect.width / 2,
-      cy: rect.top + rect.height / 2,
-      radius: rect.width / 2,
-    });
-  }
   const cv = canvas.getBoundingClientRect();
   return {
     screenX: window.screenX,
@@ -7309,7 +5129,7 @@ function geometrySnapshot() {
     innerWidth: window.innerWidth,
     innerHeight: window.innerHeight,
     // UI04：右栏共享滚动容器的当前位置，供既有几何诊断核对进出专用栏的接续。
-    panelScrollTop: panelEl.scrollTop,
+    panelScrollTop: panelBody.scrollTop,
     panelMode: styleController.mode,
     panelTools: {
       tool: state.tool,
@@ -7340,7 +5160,6 @@ function geometrySnapshot() {
       : null,
     frame: state.frame,
     region: state.region,
-    discs,
   };
 }
 
@@ -7362,1063 +5181,37 @@ exportController.bindEvents();
 // 窗口关闭的权威处理在 Rust 的 `CloseRequested`（apps/desktop/src-tauri/src/production.rs）。
 // 这里不再挂 `beforeunload`：它拦不住 Tauri 销毁窗口，反而会把会话留在冻结态。
 
-// ---- C10：按项同步与「我的预设」----
-// 两个入口共用同一套 C05 项选择器；组件只发选择结果，语义与校验都在服务里。
-async function c10Candidates() {
-  if (!state.c10Candidates) state.c10Candidates = await invoke("prod_preset_candidates");
-  return state.c10Candidates;
-}
-
-function openItemDialog({ title, note, items, keys, onConfirm }) {
-  state.c10Confirm = onConfirm;
-  const picked = createItemSelection(items);
-  if (keys?.length) picked.set(keys);
-  state.c10Selection = picked;
-  c10TitleEl.textContent = title;
-  c10NoteEl.textContent = note;
-  const current = picked.keys();
-  c10ItemsEl.replaceChildren(...items.map((item) => {
-    const label = document.createElement("label");
-    const box = document.createElement("input");
-    box.type = "checkbox";
-    box.dataset.key = item.key;
-    box.checked = current.includes(item.key);
-    box.addEventListener("change", () => picked.toggle(item.key));
-    label.append(box, document.createTextNode(item.label));
-    return label;
-  }));
-  const syncPanel = document.getElementById("sync-targets");
-  if (syncPanel) syncPanel.hidden = true;
-  document.getElementById("c10-confirm").disabled = false;
-  c10DialogEl.hidden = false;
-  // UI03 D3：确认窗初始焦点在始终可用的「取消」，加载完成不抢焦点。
-  openTopLayer(c10DialogEl, document.getElementById("c10-cancel"));
-  clearError();
-}
-
-document.getElementById("c10-cancel").addEventListener("click", () => {
-  c10DialogEl.hidden = true;
-  state.c10Confirm = null;
-  if (state.topLayer === c10DialogEl) closeTopLayer();
-});
-document.getElementById("c10-confirm").addEventListener("click", () => {
-  const confirm = state.c10Confirm;
-  const keys = state.c10Selection?.keys() ?? [];
-  c10DialogEl.hidden = true;
-  state.c10Confirm = null;
-  if (state.topLayer === c10DialogEl) closeTopLayer();
-  confirm?.(keys);
+const { c10Candidates, openItemDialog } = createAdjustmentActions({
+  document, invoke, openTopLayer, closeTopLayer, taskController, readEditorContext,
+  refreshPresets: () => styleController.refreshPresets(), fail, status, clearError,
 });
 
-async function runSync(req, targetCount) {
-  const hasSegments = req?.segments?.rawDevelop === true || req?.segments?.geometry === true;
-  const hasKeys = (req?.keys ?? []).length > 0
-    || (req?.film?.keys ?? []).length > 0
-    || (req?.lightColorKeys ?? []).length > 0
-    || hasSegments;
-  if (!req || !hasKeys) {
-    status("未勾选调整项，未启动同步");
-    return;
-  }
-  const out = await invoke("prod_sync_begin", { req });
-  const targetIds = req.targetIds ?? [];
-  state.syncJobId = out.id;
-  syncStopBtn.hidden = false;
-  status(`同步已接纳 ${targetIds.length} 张 / ${(req.keys ?? []).length} 项，正在运行…`);
-  clearError();
-  pollSync(out.id);
-}
+const versions = createVersionWorkspace({
+  document, invoke, openTopLayer, closeTopLayer, status, fail, clearError,
+  readContext: () => ({
+    sourcePath: state.sourcePath, variant: state.variant, activationId: state.activationId,
+    workspace: state.workspaceState, workspaceExportId: state.workspaceExportId, photoId: state.currentPhotoId,
+  }),
+  adoptOpened: adoptOpenInfo,
+  onViewChange: scheduleViewportRefresh,
+});
+const { adoptVariantReceipt } = versions;
 
-function pollSync(id) {
-  clearTimeout(state.syncPoll);
-  const tick = async () => {
-    try {
-      const batch = await invoke("prod_sync_status", { id });
-      if (!batch) return;
-      taskController.show({ kind: "sync", batch, generation: taskController.generation() });
-      if (!batch.done) {
-        state.syncPoll = setTimeout(tick, 250);
-        return;
-      }
-      syncStopBtn.hidden = true;
-      state.syncJobId = null;
-      const tally = outcomeSummary(batch);
-      status(`同步完成：已保存 ${tally.saved}、无变化 ${tally.unchanged}、跳过 ${tally.skipped}、失败 ${tally.failed}、未执行 ${tally.notRun}`);
-      const failures = batch.items
-        .filter((item) => item.outcome.kind === "failed")
-        .map((item) => `${item.photoId}: ${item.outcome.reason}`);
-      if (failures.length) fail(failures.join("；"));
-    } catch (error) {
-      syncStopBtn.hidden = true;
-      fail(error?.message || String(error));
-    }
-  };
-  state.syncPoll = setTimeout(tick, 250);
-}
-
-/** UI03 D2/T06：把预查结果渲染成可核对的逐目标方案行。 */
-function renderSyncTargets(panel, presented) {
-  panel.hidden = false;
-  panel.replaceChildren();
-  const source = captureSyncSource(readEditorContext());
-  const head = document.createElement("p");
-  head.className = "sync-source";
-  head.textContent = `来源：${state.workspaceState.entries.find((e) => e.photoId === source.sourcePhotoId)?.name ?? source.sourcePhotoId}（${source.noRecord ? "默认方案（未首存）" : source.variantId}）`;
-  panel.append(head);
-  for (const row of presented.rows) {
-    const line = document.createElement("div");
-    line.className = "sync-target-row";
-    line.dataset.photo = row.photoId;
-    const label = document.createElement("span");
-    label.textContent = `${row.name}：`;
-    line.append(label);
-    if (row.status === "unavailable" || !row.bindingSha256) {
-      const reason = document.createElement("em");
-      reason.className = "sync-unavailable";
-      reason.textContent = `不可用（${row.reason ?? "archive.unavailable"}）`;
-      line.append(reason);
-    } else if (!row.variants.length) {
-      const badge = document.createElement("span");
-      badge.textContent = "默认方案（无存档）";
-      line.append(badge);
-    } else {
-      const select = document.createElement("select");
-      select.dataset.syncVariant = row.photoId;
-      select.setAttribute("aria-label", `${row.name} 的目标方案`);
-      for (const v of row.variants) {
-        const option = document.createElement("option");
-        option.value = v.variantId;
-        option.textContent = `${v.name || "默认方案"} · 第 ${v.revision} 版${v.current ? "（当前）" : ""}`;
-        select.append(option);
-      }
-      select.value = row.chosen ?? row.variants[0].variantId;
-      select.addEventListener("change", () => {
-        if (!state.syncPrecheck || !state.syncContext) return;
-        const choices = collectSyncChoices(panel);
-        state.syncPresented = presentTargets(state.syncPrecheck, choices);
-        refreshSyncConfirm();
-      });
-      line.append(select);
-    }
-    panel.append(line);
-  }
-}
-
-function collectSyncChoices(panel) {
-  const choices = {};
-  for (const select of panel.querySelectorAll("[data-sync-variant]")) {
-    choices[select.dataset.syncVariant] = select.value;
-  }
-  return choices;
-}
-
-function refreshSyncConfirm() {
-  const ok = Boolean(state.syncPresented?.confirmable);
-  document.getElementById("c10-confirm").disabled = !ok;
-}
-
-syncOpenBtn.addEventListener("click", () => {
-  try {
-    const group = state.workspaceState;
-    const targets = orderedTargets(group, group.currentId, selectedPhotoIds(group));
-    if (!targets.length) throw new Error("请先勾选其它照片（同步不含当前照片）");
-    const context = readEditorContext();
-    Promise.all([
-      c10Candidates(),
-      invoke("prod_sync_precheck", {
-        req: { workspaceId: group.workspaceId, targetIds: targets },
-      }),
-    ]).then(([{ items, filmItems }, precheck]) => {
-      state.syncContext = context;
-      state.syncPrecheck = precheck;
-      state.syncPresented = presentTargets(precheck, null);
-      openItemDialog({
-        title: "按项同步到所选",
-        note: `来源：当前照片；目标：${targets.length} 张已勾选照片。未勾选的项目保持各自原值。`,
-        items: [...items, ...(filmItems || [])],
-        keys: [],
-        onConfirm: (keys) => {
-          const panel = document.getElementById("sync-targets");
-          const choices = collectSyncChoices(panel);
-          const req = buildFormalSyncRequest(
-            {
-              workspaceId: group.workspaceId,
-              sourcePhotoId: group.currentId,
-              activationId: context.activationId,
-              editContext: context.editContext,
-              baseRevision: context.revision,
-              sourceVariantId: context.variant?.variantId ?? null,
-              targetIds: targets,
-            },
-            captureSyncSource(context),
-            state.syncPresented.rows,
-            choices,
-            keys,
-          );
-          runSync(req, targets.length).catch((error) => fail(error?.message || String(error)));
-        },
-      });
-      renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented);
-      refreshSyncConfirm();
-    }).catch((error) => fail(error?.message || String(error)));
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
+const comparison = createComparisonController({
+  document, window, invoke, openTopLayer, closeTopLayer, displayReqFields,
+  activateGroupPhoto, adoptVariantReceipt, status, fail, clearError, fix02,
+  readContext: () => ({
+    view: state.view, region: state.region, variant: state.variant, workspace: state.workspaceState,
+    pairs: state.browsePairs, photoId: state.currentPhotoId, sourceId: state.sourceId,
+  }),
+  readHistory: versions.readHistory,
+  returnFromCompare: () => { if (state.gridOpen) workspaceView.returnFromCompareView(); },
+  onViewChange: scheduleViewportRefresh,
 });
 
-syncStopBtn.addEventListener("click", () => {
-  if (state.syncJobId == null) return;
-  invoke("prod_sync_stop", { id: state.syncJobId })
-    .then(() => status("已请求停止剩余目标；已保存项保留"))
-    .catch((error) => fail(error?.message || String(error)));
-});
-
-document.getElementById("preset-save").addEventListener("click", () => {
-  const name = presetNameEl.value.trim();
-  if (!name) {
-    fail("请填写预设名称（1–64 字）");
-    return;
-  }
-  c10Candidates().then(({ items, filmItems }) => {
-    // C20-R11：胶片三项与基础项共用同一选择表；选中的胶片键由服务投影为类型化补丁。
-    const allItems = [...items, ...(filmItems || [])];
-    openItemDialog({
-      title: "按项命名保存",
-      note: `预设「${name}」只保存当前照片已确认的所选项目，不写照片修订。`,
-      items: allItems,
-      keys: [],
-      onConfirm: (keys) => {
-        const filmKeys = keys.filter((key) => String(key).startsWith("style.film_"));
-        const scalarKeys = keys.filter((key) => !String(key).startsWith("style.film_"));
-        invoke("prod_preset_save", {
-          req: {
-            name,
-            keys: scalarKeys,
-            film: { keys: filmKeys },
-            activation: state.activationId,
-            editContext: state.editContext,
-          },
-        }).then((out) => {
-          presetNameEl.value = "";
-          status(`已保存预设「${out.name}」`);
-          return styleController.refreshPresets();
-        }).catch((error) => fail(error?.message || String(error)));
-      },
-    });
-  }).catch((error) => fail(error?.message || String(error)));
-});
-
-// ---- C26：方案条、另存、切换与并排比较 ----
-const variantBar = document.getElementById("variant-bar");
-const variantSelect = document.getElementById("variant-select");
-const variantPair = document.getElementById("variant-pair");
-
-async function refreshVariantBar() {
-  if (!state.sourcePath || !state.variant) {
-    variantBar.hidden = true;
-    return;
-  }
-  variantBar.hidden = false;
-  const out = await invoke("prod_variant_list").catch(() => null);
-  const options = out?.variants ?? [];
-  variantSelect.replaceChildren(...options.map((entry) => {
-    const option = document.createElement("option");
-    option.value = entry.variantId;
-    option.textContent = entry.name || "默认方案";
-    return option;
-  }));
-  if (state.variant?.variantId) variantSelect.value = state.variant.variantId;
-}
-
-// ---- V3-02：版本与历史浮层 ----
-const historyPanel = document.getElementById("history-panel");
-const historyOpenBtn = document.getElementById("history-open");
-const historySavePoints = document.getElementById("history-save-points");
-const historySteps = document.getElementById("history-steps");
-const historyPointName = document.getElementById("history-point-name");
-
-const historyController = createHistoryController({
-  view: () => invoke("prod_history_view"),
-  createPoint: (name) => invoke("prod_save_point_create", { name }),
-  deletePoint: (pointId) => invoke("prod_save_point_delete", { pointId }),
-  gotoStep: (stepId) => invoke("prod_history_goto", { stepId }),
-  fail: (message) => fail(message),
-  matches: (view) => !view || !view.activationId || view.activationId === state.activationId,
-});
-
-function renderHistory(view) {
-  if (!view) return;
-  historySavePoints.replaceChildren(
-    ...view.savePoints.map((point) => {
-      const row = document.createElement("div");
-      row.className = "history-row";
-      const label = document.createElement("span");
-      label.className = "history-label";
-      label.textContent = point.name;
-      label.title = point.name;
-      const jump = document.createElement("button");
-      jump.textContent = "回到此步";
-      jump.addEventListener("click", () => {
-        historyController.gotoStep(point.stepId).then((r) => {
-          status(r.ok ? `已回到保存点「${point.name}」` : `无法回到该步：${r.reason}`);
-          if (r.ok) adoptVariantReceipt().catch((e) => fail(e?.message || String(e)));
-        });
-      });
-      const del = document.createElement("button");
-      del.textContent = "删除";
-      del.title = "删除保存点（不改历史步骤）";
-      del.addEventListener("click", () => {
-        historyController.deletePoint(point.pointId).then((r) => {
-          status(r.ok ? "已删除保存点" : `删除失败：${r.reason}`);
-          if (r.ok) renderHistory(historyController.state());
-        });
-      });
-      row.append(label, jump, del);
-      return row;
-    }),
-  );
-  if (!historySavePoints.childElementCount) {
-    const empty = document.createElement("span");
-    empty.className = "dlg-note";
-    empty.textContent = "还没有保存点。输入名称可固定当前这一步。";
-    historySavePoints.append(empty);
-  }
-  const steps = [...view.redo].reverse().concat(view.undo.slice().reverse(), view.current ? [view.current] : []);
-  historySteps.replaceChildren(
-    ...steps.map((step) => {
-      const row = document.createElement("div");
-      row.className = `history-row${step.current ? " is-current" : ""}`;
-      const label = document.createElement("span");
-      label.className = "history-label";
-      // V3-03/1.4：可辨认步骤优先显示动作名；无法识别时回退到步骤与版本，不补造。
-      label.textContent = step.actionLabel
-        ? `${step.actionLabel} · r${step.revision}`
-        : `r${step.revision} · ${step.stepId}`;
-      label.title = step.actionLabel ? `${step.actionLabel}（r${step.revision} · ${step.stepId}）` : label.textContent;
-      const jump = document.createElement("button");
-      jump.textContent = "回到此步";
-      jump.disabled = !!step.current;
-      jump.addEventListener("click", () => {
-        historyController.gotoStep(step.stepId).then((r) => {
-          status(r.ok ? `已回到步骤 ${step.stepId}` : `无法回到该步：${r.reason}`);
-          if (r.ok) adoptVariantReceipt().catch((e) => fail(e?.message || String(e)));
-        });
-      });
-      row.append(label, jump);
-      return row;
-    }),
-  );
-}
-
-async function refreshHistory() {
-  if (historyPanel.hidden) return;
-  const view = await historyController.refresh();
-  renderHistory(view);
-}
-
-function toggleHistoryPanel() {
-  const open = historyPanel.hidden;
-  historyPanel.hidden = !open;
-  historyOpenBtn.setAttribute("aria-pressed", open ? "true" : "false");
-  if (open) refreshHistory().catch((e) => fail(e?.message || String(e)));
-}
-
-document.getElementById("history-close").addEventListener("click", toggleHistoryPanel);
-historyOpenBtn.addEventListener("click", toggleHistoryPanel);
-document.getElementById("history-point-add").addEventListener("click", () => {
-  const name = historyPointName.value;
-  if (!validPointName(name)) {
-    status("保存点名称需为 1–64 字且不含换行");
-    return;
-  }
-  historyController.createPoint(name).then((r) => {
-    if (r.ok) {
-      historyPointName.value = "";
-      status("已建立保存点");
-      // 控制器已刷新投影，但 DOM 列表由 renderHistory 渲染，必须同步重画。
-      renderHistory(historyController.state());
-    } else {
-      status(`建立保存点失败：${r.reason}`);
-    }
-  });
-});
-historyPointName.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter") return;
-  event.preventDefault();
-  document.getElementById("history-point-add").click();
-});
-
-async function adoptVariantReceipt() {
-  if (!state.sourcePath) return;
-  // 不能走 prod_open：那会把组图激活换成单图，丢失照片栏与导出清单。
-  const info = await invoke("prod_variant_receipt", { path: state.sourcePath });
-  await adoptOpenInfo(info, state.sourcePath);
-  void refreshHistory();
-}
-
-async function switchVariant() {
-  const target = variantSelect.value;
-  if (!target || target === state.variant?.variantId) return;
-  const req = {
-    workspaceId: state.workspaceState.workspaceId || state.workspaceExportId,
-    photoId: state.currentPhotoId,
-    activationId: state.activationId,
-    variantId: state.variant?.variantId ?? null,
-    targetVariantId: target,
-    abandon: false,
-  };
-  try {
-    await invoke("prod_variant_switch", { req });
-    await adoptVariantReceipt();
-    status(`已切到方案「${variantSelect.selectedOptions[0]?.textContent ?? target}」`);
-  } catch (error) {
-    fail(error?.message || String(error));
-    await refreshVariantBar();
-  }
-}
-
-const variantNameDialog = document.getElementById("variant-name-dialog");
-const variantNameInput = document.getElementById("variant-name-input");
-
-function openVariantSaveAsDialog() {
-  if (!state.variant) return;
-  variantNameInput.value = `${state.variant.name || "默认方案"} 副本`;
-  variantNameDialog.hidden = false;
-  variantNameInput.focus();
-  variantNameInput.select();
-  clearError();
-}
-
-async function saveVariantAs() {
-  const name = variantNameInput.value.trim();
-  variantNameDialog.hidden = true;
-  if (!name || !state.variant) return;
-  const req = {
-    workspaceId: state.workspaceState.workspaceId || state.workspaceExportId,
-    photoId: state.currentPhotoId,
-    activationId: state.activationId,
-    variantId: state.variant.variantId,
-    name,
-    abandon: false,
-  };
-  try {
-    await invoke("prod_variant_save_as", { req });
-    await adoptVariantReceipt();
-    status(`已另存方案「${name}」`);
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-}
-
-// 并排比较帧：4B LE 元数据长度 + JSON + 紧凑 RGBA8，元数据自带会话／侧别／意图。
-// 与画布帧同布局，但归属字段不同，版本独立；绘制前必须逐项复核本次开场归属。
-function decodeCompareFrame(buf, expected) {
-  const view = new DataView(buf);
-  if (buf.byteLength < 4) throw new Error("frame_truncated_header");
-  const metaLen = view.getUint32(0, true);
-  if (metaLen === 0 || metaLen > 64 * 1024 || 4 + metaLen >= buf.byteLength) {
-    throw new Error("frame_meta_size");
-  }
-  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, metaLen)));
-  if (meta.version !== 1) throw new Error("frame_version");
-  // V3-03/3.3：比较帧也携带目标色彩空间；srgb/display-p3 都合法，未知拒收。
-  if (meta.colorSpace !== "srgb" && meta.colorSpace !== "display-p3") {
-    throw new Error("frame_color_space");
-  }
-  if (!meta.width || !meta.height) throw new Error("frame_dimension");
-  // 归属门禁：会话、侧别、意图都必须是发起时捕获的同一份，拒绝旧帧与串侧帧。
-  if (meta.sessionId !== expected.sessionId) throw new Error("compare_stale_session");
-  if (meta.side !== expected.side) throw new Error("compare_wrong_side");
-  if (meta.intent !== expected.intent) throw new Error("compare_stale_intent");
-  // V3-03/3.4：换屏后旧环境的比较帧即使会话/侧别/意图都对也要丢弃。
-  if ((meta.displayGeneration ?? 0) !== (expected.displayGeneration ?? 0)) {
-    throw new Error("compare_stale_display");
-  }
-  const need = meta.width * meta.height * 4;
-  if (meta.width > expected.maxWidth || meta.height > expected.maxHeight) {
-    throw new Error("frame_exceeds_canvas");
-  }
-  if (buf.byteLength !== 4 + metaLen + need) throw new Error("frame_pixel_length");
-  const rgba = new Uint8ClampedArray(buf, 4 + metaLen, need);
-  return { meta, imageData: new ImageData(rgba, meta.width, meta.height) };
-}
-
-function drawCompareSide(side, canvas, bytes, expected) {
-  const { meta, imageData } = decodeCompareFrame(bytes, expected);
-  const ratio = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  canvas.width = Math.max(1, Math.round(rect.width * ratio));
-  canvas.height = Math.max(1, Math.round(rect.height * ratio));
-  // V3-03/3.4：按帧自带色域建上下文，避免把 P3 像素画进 sRGB 画布被改色。
-  const ctx = canvas.getContext("2d", { colorSpace: meta.colorSpace });
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  // 1:1 对设备像素：帧物理尺寸即画布物理尺寸，居中放置仅处理边框取整。
-  ctx.putImageData(
-    imageData,
-    Math.round((canvas.width - meta.width) / 2),
-    Math.round((canvas.height - meta.height) / 2),
-  );
-  // Not an ACK or a render request: the actual pixels passed putImageData.
-  fix02("compare-draw", {
-    sessionId: meta.sessionId, side: meta.side, intent: meta.intent, planId: meta.planId,
-  });
-}
-
-async function refreshCompareFrames() {
-  const sessionId = state.compareSession;
-  if (!sessionId) return;
-  const mode = state.view === "full100" ? "full100" : "fit";
-  for (const side of [0, 1]) {
-    const canvas = document.getElementById(side === 0 ? "variant-left-canvas" : "variant-right-canvas");
-    const rect = canvas.getBoundingClientRect();
-    const intent = ++state.compareIntent[side];
-    const width = Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1)));
-    const height = Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1)));
-    const requestedDisplay = displayReqFields();
-    try {
-      // C31/T08：并排帧与画布帧共用收包即确认接缝，按会话/侧别/意图归还 IPC 租约。
-      const bytes = await withFrameAck(
-        invoke("prod_variant_compare_frame", {
-          req: {
-            sessionId,
-            side,
-            intent,
-            mode,
-            width,
-            height,
-            x: state.region?.x ?? 0,
-            y: state.region?.y ?? 0,
-            ...requestedDisplay,
-          },
-        }),
-        (key) => invoke("prod_frame_ack", { key }),
-        `compare:${sessionId}:${side}:${intent}`,
-      );
-      // IPC 成功后再复核：比较会话未被退出／替换，仍可交付本侧帧。
-      if (state.compareSession !== sessionId) continue;
-      drawCompareSide(side, canvas, bytes, {
-        sessionId,
-        side,
-        intent,
-        maxWidth: width,
-        maxHeight: height,
-        displayGeneration: requestedDisplay.displayGeneration,
-      });
-    } catch (error) {
-      status(error?.message || String(error));
-    }
-  }
-}
-
-/** 用方案列表填充比较两侧下拉；名称缺失时退回 ID。 */
-function populateCompareSelects(variants, sides) {
-  const left = document.getElementById("compare-left");
-  const right = document.getElementById("compare-right");
-  const fill = (select, selected) => {
-    select.replaceChildren();
-    for (const v of variants) {
-      const option = document.createElement("option");
-      option.value = v.variantId;
-      option.textContent = v.name || v.variantId;
-      option.selected = v.variantId === selected;
-      select.appendChild(option);
-    }
-  };
-  fill(left, sides.left);
-  fill(right, sides.right);
-}
-
-/** 换侧：交换状态下两侧并重开比较会话。 */
-async function swapVariantCompare() {
-  if (!state.compareSession) return;
-  const swapped = swapCompareSides({ left: state.compareLeft, right: state.compareRight });
-  state.compareLeft = swapped.left;
-  state.compareRight = swapped.right;
-  await invoke("prod_variant_compare_close", { sessionId: state.compareSession }).catch(() => false);
-  state.compareSession = null;
-  await openVariantCompare();
-}
-
-async function openVariantCompare() {
-  if (!state.variant) return;
-  if (state.compareSession) {
-    await invoke("prod_variant_compare_close", { sessionId: state.compareSession }).catch(() => false);
-    state.compareSession = null;
-  }
-  const out = await invoke("prod_variant_list").catch(() => null);
-  const variants = out?.variants ?? [];
-  const chosen = resolveCompareSides(state.compareLeft, state.compareRight);
-  if (variants.length < 2 && !chosen) {
-    status("还没有第二套方案：先「另存方案」再比较");
-    return;
-  }
-  // 首次打开或选侧失效时，用纯逻辑给出默认两侧并填充下拉。
-  const fallback = defaultCompareSides(variants, state.variant.variantId);
-  const sides = chosen ?? resolveCompareSides(fallback.left, fallback.right);
-  if (!sides) {
-    status("还没有第二套方案：先「另存方案」再比较");
-    return;
-  }
-  state.compareLeft = sides.left;
-  state.compareRight = sides.right;
-  populateCompareSelects(variants, sides);
-  try {
-    const open = await invoke("prod_variant_compare_open", {
-      leftVariantId: sides.left,
-      rightVariantId: sides.right,
-    });
-    state.compareSession = open.sessionId;
-    state.compareIntent = [0, 0];
-    document.getElementById("variant-left-name").textContent = open.left.name || "方案";
-    document.getElementById("variant-right-name").textContent = open.right.name || "方案";
-    variantPair.dataset.open = "1";
-    document.getElementById("variant-compare").setAttribute("aria-pressed", "true");
-    await refreshCompareFrames();
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-}
-
-async function closeVariantCompare() {
-  if (!state.compareSession) return;
-  await invoke("prod_variant_compare_close", { sessionId: state.compareSession }).catch(() => false);
-  state.compareSession = null;
-  variantPair.dataset.open = "0";
-  document.getElementById("variant-compare").setAttribute("aria-pressed", "false");
-}
-
-async function continueVariantCompare(side) {
-  if (!state.compareSession) return;
-  try {
-    await invoke("prod_variant_compare_continue", { sessionId: state.compareSession, side });
-    await closeVariantCompare();
-    await adoptVariantReceipt();
-    status(`已切到第 ${side + 1} 侧方案续修`);
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-}
-
-// ---- C22 D2/D3：同组两张不同照片的并排比较 ----
-/** 双照片取帧：复用比较帧协议与收包 ACK，左右独立意图，逐侧核会话/侧别/意图。 */
-async function refreshPhotoCompareFrames() {
-  const pc = state.photoCompare;
-  if (!pc) return;
-  const mode = pc.view === "full100" ? "full100" : "fit";
-  for (const side of [0, 1]) {
-    const canvas = document.getElementById(side === 0 ? "variant-left-canvas" : "variant-right-canvas");
-    const rect = canvas.getBoundingClientRect();
-    const intent = ++state.compareIntent[side];
-    const width = Math.max(1, Math.round(rect.width * (window.devicePixelRatio || 1)));
-    const height = Math.max(1, Math.round(rect.height * (window.devicePixelRatio || 1)));
-    const info = side === 0 ? pc.left : pc.right;
-    if (info.reason) continue; // 不可用侧不取帧、不用对侧或旧帧替代。
-    const requestedDisplay = displayReqFields();
-    try {
-      const bytes = await withFrameAck(
-        invoke("prod_variant_compare_frame", {
-          req: {
-            sessionId: pc.sessionId, side, intent, mode, width, height,
-            x: pc.origin[side].x, y: pc.origin[side].y,
-            ...requestedDisplay,
-          },
-        }),
-        (key) => invoke("prod_frame_ack", { key }),
-        `compare:${pc.sessionId}:${side}:${intent}`,
-      );
-      if (state.photoCompare !== pc || pc.sessionId !== state.photoCompare.sessionId) continue;
-      drawCompareSide(side, canvas, bytes, {
-        sessionId: pc.sessionId, side, intent, maxWidth: width, maxHeight: height,
-        displayGeneration: requestedDisplay.displayGeneration,
-      });
-    } catch (error) {
-      // 单侧失败只标该侧，不遮掉另一侧；状态行说明原因。
-      status(`${info.fileName || "一侧"}：${error?.message || error}`);
-    }
-  }
-}
-
-async function openPhotoCompare(leftId, rightId) {
-  const ws = state.workspaceState;
-  if (!ws?.workspaceId) return;
-  if (state.compareSession) await closeVariantCompare();
-  await closePhotoCompare();
-  try {
-    const open = await invoke("prod_photo_compare_open", {
-      workspaceId: ws.workspaceId, leftPhotoId: leftId, rightPhotoId: rightId,
-    });
-    if (!open.installed) {
-      status("两张照片都不可用，无法比较");
-      return;
-    }
-    state.photoCompare = {
-      sessionId: open.sessionId,
-      workspaceId: ws.workspaceId,
-      left: open.left, right: open.right,
-      leftId, rightId,
-      view: "fit",
-      origin: [{ x: 0, y: 0 }, { x: 0, y: 0 }],
-    };
-    state.compareIntent = [0, 0];
-    document.getElementById("variant-left-name").textContent =
-      `${open.left.fileName || "左"}${open.left.reason ? `（${open.left.reason}）` : ""}`;
-    document.getElementById("variant-right-name").textContent =
-      `${open.right.fileName || "右"}${open.right.reason ? `（${open.right.reason}）` : ""}`;
-    variantPair.dataset.open = "1";
-    // C22 R03：比较查看层先退掉网格的最上层占用，再独占键盘；Esc 只退比较这一层。
-    if (state.topLayer === workspaceView.gridEl) closeTopLayer();
-    openTopLayer(variantPair, document.getElementById("variant-choose-left"));
-    await refreshPhotoCompareFrames();
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-}
-
-async function closePhotoCompare() {
-  const pc = state.photoCompare;
-  if (!pc) return;
-  await invoke("prod_variant_compare_close", { sessionId: pc.sessionId }).catch(() => false);
-  state.photoCompare = null;
-  variantPair.dataset.open = "0";
-  // 直出查看禁用过「续修」按钮，退出后恢复默认可用态（下一次比较会重设）。
-  const chooseRight = document.getElementById("variant-choose-right");
-  if (chooseRight) {
-    chooseRight.disabled = false;
-    chooseRight.removeAttribute("title");
-  }
-  if (state.topLayer === variantPair) closeTopLayer();
-  // 查看层关闭只回网格并聚焦「双图比较」，不切图。
-  workspaceView.returnFromCompareView?.();
-}
-
-/**
- * V3-05/3.3：临时查看配对 JPEG 的相机直出。复用比较会话（只读、退出恢复取景、
- * 迟到帧按代次隔离），右侧标「相机直出」并禁用续修，确保不切换编辑文件。
- */
-async function viewDirectJpeg() {
-  const jpegId = directJpegFor(state.browsePairs, state.currentPhotoId);
-  const rawId = state.currentPhotoId;
-  if (!jpegId || !rawId) {
-    status("当前照片没有可查看的配对直出");
-    return;
-  }
-  await openPhotoCompare(rawId, jpegId);
-  if (!state.photoCompare) return;
-  state.photoCompare.directView = true;
-  const rightName = document.getElementById("variant-right-name");
-  if (rightName) rightName.textContent = `${rightName.textContent}（相机直出 · 未修改）`;
-  // 直出侧禁止续修：查看只换画面，不把编辑文件切到 JPEG。
-  const chooseRight = document.getElementById("variant-choose-right");
-  if (chooseRight) {
-    chooseRight.disabled = true;
-    chooseRight.title = "查看直出不会切换编辑文件";
-  }
-  status("正在查看相机直出 · 编辑仍在 RAW，按 Esc 返回");
-}
-
-/** 更新「看直出」按钮：仅当正在修某个合并对的 RAW 时可用。 */
-function syncViewDirectButton() {
-  const btn = document.getElementById("view-direct");
-  if (!btn) return;
-  const available = Boolean(directJpegFor(state.browsePairs, state.currentPhotoId)) && Boolean(state.sourceId);
-  btn.hidden = !available;
-  btn.disabled = !available;
-}
-
-async function switchPhotoCompareView() {
-  const pc = state.photoCompare;
-  if (!pc) return;
-  pc.view = pc.view === "fit" ? "full100" : "fit";
-  status(pc.view === "full100" ? "100%：按本侧原尺寸查看" : "适窗");
-  await refreshPhotoCompareFrames();
-}
-
-/** 续修某侧：消费该会话冻结的组与确切照片身份，走正常切图守门；身份过期不改当前图。 */
-async function continuePhotoCompare(side) {
-  const pc = state.photoCompare;
-  if (!pc) return;
-  const info = side === 0 ? pc.left : pc.right;
-  const photoId = side === 0 ? pc.leftId : pc.rightId;
-  if (info.reason || !photoId) {
-    status("该侧不可用，不能续修");
-    return;
-  }
-  const ws = state.workspaceState;
-  if (ws?.workspaceId !== pc.workspaceId && pc.workspaceId) {
-    status("比较来源组已变化，请重新打开比较");
-    return;
-  }
-  try {
-    await closePhotoCompare();
-    await activateGroupPhoto(photoId);
-    status(`已切到 ${info.fileName || photoId} 续修`);
-  } catch (error) {
-    status(`续修失败：${error?.message || error}`);
-  }
-}
-
-variantSelect.addEventListener("change", () => { switchVariant().catch((e) => fail(e?.message || String(e))); });
-document.getElementById("variant-save-as").addEventListener("click", openVariantSaveAsDialog);
-document.getElementById("variant-name-cancel").addEventListener("click", () => {
-  variantNameDialog.hidden = true;
-});
-document.getElementById("variant-name-confirm").addEventListener("click", () => {
-  saveVariantAs().catch((e) => fail(e?.message || String(e)));
-});
-variantNameInput.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter") return;
-  event.preventDefault();
-  saveVariantAs().catch((e) => fail(e?.message || String(e)));
-});
-document.getElementById("variant-compare").addEventListener("click", () => {
-  if (state.compareSession) {
-    closeVariantCompare().catch((e) => fail(e?.message || String(e)));
-  } else {
-    openVariantCompare().catch((e) => fail(e?.message || String(e)));
-  }
-});
-
-// ---- V3-03/2.2：同图分割对照（当前 vs 原图/修改前）----
-const splitEl = document.getElementById("split-compare");
-const splitCanvas = document.getElementById("split-canvas");
-const splitDivider = document.getElementById("split-divider");
-const splitStatusEl = document.getElementById("split-status");
-const splitBaseCanvas = document.getElementById("split-base-canvas");
-const splitCurrentCanvas = document.getElementById("split-current-canvas");
-let splitFrames = [null, null]; // 两侧解码后的 ImageData，仅显示用
-
-/** 打开/切换分割对照：先关掉并排比较避免抢帧会话，再开 self 会话。 */
-async function openSplitCompare(base) {
-  if (base === "before") {
-    const view = state.historyState ?? await historyController.refresh().catch(() => null);
-    if (!canUseBefore(view)) {
-      status("没有上一步可对照；先做一次调整再试「修改前」");
-      return;
-    }
-  }
-  if (state.compareSession) await closeVariantCompare().catch(() => false);
-  if (state.split.sessionId) await invoke("prod_variant_compare_close", { sessionId: state.split.sessionId }).catch(() => false);
-  try {
-    const open = await invoke("prod_self_compare_open", { base });
-    state.split = { ...createSplitCompareState(base), active: true, sessionId: open.sessionId };
-    splitEl.hidden = false;
-    splitEl.dataset.open = "1";
-    document.getElementById("split-compare-open").setAttribute("aria-pressed", "true");
-    syncSplitBaseButtons();
-    splitStatusEl.textContent = `${open.left.name} ←→ ${open.right.name}`;
-    await refreshSplitFrames();
-  } catch (error) {
-    fail(error?.message || String(error));
-  }
-}
-
-function syncSplitBaseButtons() {
-  for (const [id, base] of [["split-base-original", "original"], ["split-base-before", "before"]]) {
-    const btn = document.getElementById(id);
-    const on = state.split.base === base;
-    btn.dataset.active = on ? "1" : "0";
-    btn.setAttribute("aria-pressed", on ? "true" : "false");
-  }
-}
-
-/** 取两侧帧并按分界线合成。拖线/临时查看只重合成，不重新取帧、不记步骤。 */
-async function refreshSplitFrames() {
-  const sid = state.split.sessionId;
-  if (!sid) return;
-  const mode = state.view === "full100" ? "full100" : "fit";
-  const rect = splitCanvas.getBoundingClientRect();
-  const ratio = window.devicePixelRatio || 1;
-  const width = Math.max(1, Math.round(rect.width * ratio));
-  const height = Math.max(1, Math.round(rect.height * ratio));
-  for (const side of [0, 1]) {
-    const intent = (state.split.intents ??= [0, 0]);
-    const seq = ++intent[side];
-    const requestedDisplay = displayReqFields();
-    try {
-      const bytes = await withFrameAck(
-        invoke("prod_variant_compare_frame", {
-          req: { sessionId: sid, side, intent: seq, mode, width, height,
-            x: state.region?.x ?? 0, y: state.region?.y ?? 0, ...requestedDisplay },
-        }),
-        (key) => invoke("prod_frame_ack", { key }),
-        `selfcompare:${sid}:${side}:${seq}`,
-      );
-      if (state.split.sessionId !== sid) continue; // 迟到帧丢弃，不覆盖新会话
-      const { imageData } = decodeCompareFrame(bytes, {
-        sessionId: sid, side, intent: seq, maxWidth: width, maxHeight: height,
-        displayGeneration: requestedDisplay.displayGeneration,
-      });
-      splitFrames[side] = imageData;
-    } catch (error) {
-      status(error?.message || String(error));
-    }
-  }
-  compositeSplit();
-}
-
-/** 按 splitRegions 把两侧帧裁切合成到显示画布；分界只影响合成区。 */
-function compositeSplit() {
-  if (!splitEl || splitEl.hidden) return;
-  const ratio = window.devicePixelRatio || 1;
-  const rect = splitCanvas.getBoundingClientRect();
-  const w = Math.max(1, Math.round(rect.width * ratio));
-  const h = Math.max(1, Math.round(rect.height * ratio));
-  if (splitCanvas.width !== w || splitCanvas.height !== h) {
-    splitCanvas.width = w; splitCanvas.height = h;
-  }
-  // V3-03/3.4：分割对照两侧同取景同送显目标，按当前目标色域建上下文。
-  const splitColorSpace = state.displayMode.target;
-  const ctx = splitCanvas.getContext("2d", { colorSpace: splitColorSpace });
-  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, w, h);
-  const regions = splitRegions(state.split);
-  // 两侧同图同取景，帧尺寸一致；各自铺满画布，用 clip 只显示分界线一侧。
-  for (const [side, src, region] of [[0, splitFrames[0], regions.base], [1, splitFrames[1], regions.current]]) {
-    if (!src) continue;
-    const off = side === 0 ? splitBaseCanvas : splitCurrentCanvas;
-    if (off.width !== src.width || off.height !== src.height) { off.width = src.width; off.height = src.height; }
-    off.getContext("2d", { colorSpace: splitColorSpace }).putImageData(src, 0, 0);
-    const x0 = Math.round(region[0] * w);
-    const x1 = Math.round(region[1] * w);
-    const cw = x1 - x0;
-    if (cw <= 0) continue;
-    // 帧等比缩放、居中（与 decodeCompareFrame 的 meta 尺寸一致），再裁切到区域。
-    const scale = Math.min(w / src.width, h / src.height);
-    const dw = src.width * scale;
-    const dh = src.height * scale;
-    const dx = Math.round((w - dw) / 2);
-    const dy = Math.round((h - dh) / 2);
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(x0, 0, cw, h);
-    ctx.clip();
-    ctx.drawImage(off, dx, dy, dw, dh);
-    ctx.restore();
-  }
-  const f = state.split.temporary ? (state.split.tempSide === "base" ? 1 : 0) : clampFraction(state.split.fraction);
-  splitDivider.style.left = `${f * 100}%`;
-  splitDivider.setAttribute("aria-valuenow", String(Math.round(f * 100)));
-  splitDivider.hidden = state.split.temporary;
-}
-
-async function closeSplitCompare() {
-  if (!state.split.sessionId) return;
-  await invoke("prod_variant_compare_close", { sessionId: state.split.sessionId }).catch(() => false);
-  state.split.sessionId = null;
-  state.split.active = false;
-  state.split.temporary = false;
-  splitFrames = [null, null];
-  splitEl.hidden = true;
-  splitEl.dataset.open = "0";
-  document.getElementById("split-compare-open").setAttribute("aria-pressed", "false");
-}
-
-// 分界线拖动：只改 fraction 与合成，不取新帧、不记步骤。
-function setSplitFractionFromX(clientX) {
-  const rect = splitCanvas.getBoundingClientRect();
-  state.split = { ...state.split, ...fractionFromPointer(state.split, clientX, rect.left, rect.width) };
-  compositeSplit();
-}
-splitDivider.addEventListener("pointerdown", (e) => {
-  splitDivider.setPointerCapture?.(e.pointerId);
-  setSplitFractionFromX(e.clientX);
-});
-splitDivider.addEventListener("pointermove", (e) => {
-  if (e.buttons) setSplitFractionFromX(e.clientX);
-});
-splitDivider.addEventListener("keydown", (e) => {
-  const step = e.shiftKey ? 0.1 : 0.02;
-  if (e.key === "ArrowLeft") { state.split = { ...state.split, fraction: clampFraction(state.split.fraction - step) }; compositeSplit(); e.preventDefault(); }
-  if (e.key === "ArrowRight") { state.split = { ...state.split, fraction: clampFraction(state.split.fraction + step) }; compositeSplit(); e.preventDefault(); }
-});
-
-document.getElementById("split-compare-open").addEventListener("click", () => {
-  if (state.split.active) {
-    closeSplitCompare().catch((e) => fail(e?.message || String(e)));
-  } else {
-    openSplitCompare(state.split.base).catch((e) => fail(e?.message || String(e)));
-  }
-});
-document.getElementById("split-close").addEventListener("click", () => {
-  closeSplitCompare().catch((e) => fail(e?.message || String(e)));
-});
-for (const [id, base] of [["split-base-original", "original"], ["split-base-before", "before"]]) {
-  document.getElementById(id).addEventListener("click", () => {
-    state.split = { ...state.split, base };
-    syncSplitBaseButtons();
-    if (state.split.active) openSplitCompare(base).catch((e) => fail(e?.message || String(e)));
-  });
-}
-// 按住 \ 临时查看当前侧，松开恢复；失焦也退出临时查看（不退出整个对照）。
-function splitTemp(on) {
-  if (!state.split.active) return;
-  state.split = setTemporary(state.split, on ? "current" : null);
-  compositeSplit();
-}
-window.addEventListener("keydown", (e) => {
-  if (state.split.active && (e.key === "\\" || e.code === "Backslash") && !e.repeat) {
-    e.preventDefault(); splitTemp(true);
-  }
-  // V3-08：工具定位快捷键。输入框/输入法/模态/画布手势优先，不抢占。
-  if (e.isComposing || e.keyCode === 229 || e.repeat || state.gesture) return;
-  const tag = document.activeElement?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-  if (document.getElementById("find-dialog")?.hidden === false) return;
-  if (!e.metaKey && !e.altKey) return;
-  const combo = `${e.metaKey ? "⌘" : ""}${e.altKey ? "⌥" : ""}${e.shiftKey ? "⇧" : ""}${e.key.toUpperCase()}`;
-  const toolId = toolForShortcut(state.toolPrefs, combo);
-  if (!toolId) return;
-  e.preventDefault();
-  // 定位到该工具：复用查找结果定位（按 key 找到目录项）。
-  const catalog = ensureFindCatalog();
-  const index = catalog.findIndex((entry) => entry.key === toolId);
-  if (index >= 0) {
-    findResults = [catalog[index]];
-    selectFindResult(0);
-    state.toolPrefs = pushRecent(state.toolPrefs, toolId);
-    saveToolPrefs();
-  }
-});
-window.addEventListener("keyup", (e) => {
-  if ((e.key === "\\" || e.code === "Backslash")) splitTemp(false);
-});
-window.addEventListener("blur", () => splitTemp(false));
-document.getElementById("variant-choose-left").addEventListener("click", () => {
-  if (state.photoCompare) continuePhotoCompare(0).catch((e) => fail(e?.message || String(e)));
-  else continueVariantCompare(0).catch((e) => fail(e?.message || String(e)));
-});
-document.getElementById("variant-choose-right").addEventListener("click", () => {
-  if (state.photoCompare) continuePhotoCompare(1).catch((e) => fail(e?.message || String(e)));
-  else continueVariantCompare(1).catch((e) => fail(e?.message || String(e)));
-});
-document.getElementById("compare-left").addEventListener("change", (e) => {
-  state.compareLeft = e.target.value;
-  if (state.compareSession && !state.photoCompare) {
-    openVariantCompare().catch((e) => fail(e?.message || String(e)));
-  }
-});
-document.getElementById("compare-right").addEventListener("change", (e) => {
-  state.compareRight = e.target.value;
-  if (state.compareSession && !state.photoCompare) {
-    openVariantCompare().catch((e) => fail(e?.message || String(e)));
-  }
-});
-document.getElementById("compare-swap").addEventListener("click", () => {
-  if (state.photoCompare) return;
-  swapVariantCompare().catch((e) => fail(e?.message || String(e)));
-});
-document.getElementById("compare-view-mode").addEventListener("click", () => {
-  if (state.photoCompare) switchPhotoCompareView().catch((e) => fail(e?.message || String(e)));
-  else status("同图方案比较：适窗与 100% 随主视图");
-});
-document.getElementById("compare-close").addEventListener("click", () => {
-  if (state.photoCompare) closePhotoCompare().catch((e) => fail(e?.message || String(e)));
-  else closeVariantCompare().catch((e) => fail(e?.message || String(e)));
-});
 window.addEventListener("resize", () => {
-  refreshDisplayEnvironment();
   onLayoutResize();
-  refreshCompareFrames().catch(() => {});
-  if (state.split.active) refreshSplitFrames().catch(() => {});
+  scheduleViewportRefresh();
 });
 
 lutPanel.bind();
@@ -8525,155 +5318,7 @@ if (layersEl.addImage) {
   };
 }
 
-// ---- C29 备份与恢复对话框接线 ---------------------------------------------------
-const backupEls = {
-  menu: document.getElementById("backup-dialog"),
-  confirm: document.getElementById("backup-confirm-dialog"),
-  note: document.getElementById("backup-note"),
-  create: document.getElementById("backup-create"),
-  restore: document.getElementById("backup-restore"),
-  close: document.getElementById("backup-dialog-close"),
-  meta: document.getElementById("backup-confirm-meta"),
-  impact: document.getElementById("backup-confirm-impact"),
-  confirmNote: document.getElementById("backup-confirm-note"),
-  confirmCancel: document.getElementById("backup-confirm-cancel"),
-  confirmApply: document.getElementById("backup-confirm-apply"),
-};
-
-async function restartAfterRestore() {
-  // 恢复成功后档库位已切换、写入线程已停；必须退出应用，下次从新档库继续。
-  try {
-    const begin = await invoke("prod_exit_begin", { kind: "app" });
-    const generation = begin?.generation;
-    if (!generation) return;
-    const verdict = await invoke("prod_exit_final", { generation, finalClose: true });
-    if (verdict?.status === "finalizing") await invoke("prod_exit_perform", { generation });
-  } catch {
-    status("恢复已完成，请手动退出并重新打开应用");
-  }
-}
-
-const backupController = createBackupController({
-  pickSavePath: async () => {
-    // T11 真 GUI：预置路径绕过自动化不可达的原生面板；仍走同一 prod_backup_create。
-    const hint = await invoke("prod_boot_hint").catch(() => ({}));
-    if (hint?.c29BackupSave) return hint.c29BackupSave;
-    const defaultName = await invoke("prod_backup_default_name").catch(() => ({}));
-    const chosen = await invoke("plugin:dialog|save", {
-      options: {
-        title: "创建备份",
-        defaultPath: defaultName?.name || "lumicraft-backup.lcbackup",
-        filters: [{ name: "LumiCraft 备份", extensions: ["lcbackup"] }],
-      },
-    }).catch(() => null);
-    return typeof chosen === "string" ? chosen : null;
-  },
-  pickBackupPath: async () => {
-    const hint = await invoke("prod_boot_hint").catch(() => ({}));
-    if (hint?.c29BackupOpen) return hint.c29BackupOpen;
-    const chosen = await invoke("plugin:dialog|open", {
-      options: {
-        title: "选择备份文件",
-        multiple: false,
-        filters: [{ name: "LumiCraft 备份", extensions: ["lcbackup"] }],
-      },
-    }).catch(() => null);
-    if (!chosen) return null;
-    return Array.isArray(chosen) ? chosen[0] : chosen;
-  },
-  create: (path) => invoke("prod_backup_create", { path }),
-  precheck: (path) => invoke("prod_backup_precheck", { path }),
-  confirm: (ticket, digest) => invoke("prod_backup_confirm", { ticket, digest }),
-  cancel: () => void invoke("prod_backup_cancel").catch(() => {}),
-  onRestartRequired: () => void restartAfterRestore(),
-});
-
-function backupMenuOpen() {
-  backupEls.note.textContent = "";
-  backupEls.menu.hidden = false;
-  openTopLayer(backupEls.menu, backupEls.create);
-}
-function backupMenuClose() {
-  backupEls.menu.hidden = true;
-  if (state.topLayer === backupEls.menu) closeTopLayer();
-}
-function backupConfirmOpen(summary) {
-  const date = new Date(summary.createdAt * 1000);
-  backupEls.meta.textContent = `备份时间：${Number.isNaN(date.getTime()) ? "未知" : date.toLocaleString()} · 项目 ${summary.projectCount} 个 · 方案 ${summary.variantCount} 个`;
-  backupEls.impact.textContent = summary.notice || IMPACT_NOTICE;
-  backupEls.confirmNote.textContent = "";
-  backupEls.confirm.hidden = false;
-  openTopLayer(backupEls.confirm, backupEls.confirmCancel);
-}
-function backupConfirmClose() {
-  backupEls.confirm.hidden = true;
-  if (state.topLayer === backupEls.confirm) closeTopLayer();
-}
-
-document.getElementById("backup-open")?.addEventListener("click", () => backupMenuOpen());
-document.getElementById("blank-backup-open")?.addEventListener("click", () => backupMenuOpen());
-backupEls.close?.addEventListener("click", () => backupMenuClose());
-backupEls.create?.addEventListener("click", async () => {
-  try {
-    const r = await backupController.createBackup();
-    if (r.ok) backupEls.note.textContent = `备份已创建：${r.summary?.path || "已保存"}`;
-  } catch (error) {
-    backupEls.note.textContent = error?.message || String(error);
-  }
-});
-backupEls.restore?.addEventListener("click", async () => {
-  try {
-    const r = await backupController.beginRestore();
-    if (r.ok) {
-      backupMenuClose();
-      backupConfirmOpen(r.summary);
-    }
-  } catch (error) {
-    backupEls.note.textContent = error?.message || String(error);
-  }
-});
-document.getElementById("backup-import-copy")?.addEventListener("click", () => void importEditCopy());
-async function importEditCopy() {
-  try {
-    const hint = await invoke("prod_boot_hint").catch(() => ({}));
-    let chosen = hint?.lceditOpen;
-    if (!chosen) {
-      chosen = await invoke("plugin:dialog|open", {
-        options: {
-          title: "选择编辑副本",
-          filters: [{ name: "LumiCraft 编辑副本", extensions: ["lcedit"] }],
-        },
-      }).catch(() => null);
-    }
-    if (!chosen) return;
-    const path = Array.isArray(chosen) ? chosen[0] : chosen;
-    const summary = await invoke("prod_edit_copy_inspect", { path });
-    // 自动化走预置名称，普通用户用输入框；两者都进同一 prod_edit_copy_import。
-    const presetName = hint?.lceditName;
-    const name = presetName || window.prompt("导入为新版本的名称", `副本 ${summary.sourceFileName}`);
-    if (!name || !name.trim()) return;
-    const result = await invoke("prod_edit_copy_import", { path, name: name.trim() });
-    backupMenuClose();
-    await adoptVariantReceipt();
-    status(`已导入为新版本：${result.variant?.name || name}`);
-  } catch (error) {
-    backupEls.note.textContent = `${error?.message || error}：导入失败，来源保留`;
-  }
-}
-backupEls.confirmCancel?.addEventListener("click", () => {
-  backupController.cancel();
-  backupConfirmClose();
-});
-backupEls.confirmApply?.addEventListener("click", async () => {
-  backupEls.confirmApply.disabled = true;
-  try {
-    const r = await backupController.confirmRestore();
-    if (!r.ok) backupEls.confirmNote.textContent = `无法恢复：${r.reason}`;
-  } catch (error) {
-    backupEls.confirmNote.textContent = error?.message || String(error);
-    backupEls.confirmApply.disabled = false;
-  }
-});
+bindBackupDialogs({ document, invoke, openTopLayer, closeTopLayer, status, adoptVariantReceipt });
 
 resizeSurfaces();
 // V3-03/1.2：按启动窗口宽度应用收纳规则并落布局状态。
@@ -8681,289 +5326,55 @@ state.layout = applyNarrowRules(state.layout, window.innerWidth);
 applyLayout();
 // V3-03/3.4：启动时探测一次送显能力；首帧即按正确目标/代次出帧（无 P3 时仍 sRGB）。
 refreshDisplayEnvironment();
-window.addEventListener("resize", () => requestPreview());
+new ResizeObserver(scheduleViewportRefresh).observe(canvas);
 
 // 空白态启动；dev 证据（原型跳转、诊断）只在 LUMICRAFT_DEV=1 时出现（UI01 D1）。
 setBlank(true);
+syncWorkspaceNavigation();
+setActiveToolAction("view");
 // V3-03/1.2：顶栏文件菜单与选片入口接线（在所有初始态之后绑定，确保不被覆盖）。
-wireTopbarLayout();
+bindDesktopShell(document, {
+  onSelectCulling: () => {
+    if (isGroup(state.workspaceState)) setGridOpen(true);
+    else document.getElementById("open-folder").click();
+  },
+  onSelectEditor: () => { if (state.gridOpen) returnToEditor(); },
+  onThemeChange: () => {
+    showHistogram({ histogram: state.lastHistogram });
+    scheduleViewportRefresh();
+  },
+  onDirectJpeg: comparison.viewDirectJpeg,
+});
+toolNavigation.bind();
+createToolFinder({
+  document, openTopLayer, closeTopLayer, locateTool, status, fail,
+  readPanelModel: () => state.panelModel,
+  readDocument: current,
+  canLocate: () => Boolean(state.sourceId) && !state.gridOpen && !dialogs.active
+    && !state.gesture && !document.querySelector("dialog[open]"),
+});
 
 // 只作测试：真 GUI 取证用 `LUMICRAFT_AUTOOPEN` 指定原片，走与面板完全相同的 `prod_open`
-// ---- V3-13 · 本机模型页 ----
-const modelDialog = {
-  root: document.getElementById("model-dialog"),
-  list: document.getElementById("model-list"),
-  note: document.getElementById("model-note"),
-  search: document.getElementById("model-search"),
-  ready: document.getElementById("model-filter-ready"),
-  missing: document.getElementById("model-filter-missing"),
-};
-let modelCaps = [];
-let modelDownload = null;
-let modelTaskWatch = null;
-let modelDialogOpener = null;
-const modelTaskNote = document.getElementById("model-task-note");
-const modelDownloadControls = document.getElementById("model-downloads");
-const modelPrepareButton = document.getElementById("model-sky-prepare");
-const modelImportButton = document.getElementById("model-sky-import");
-const modelRemoveButton = document.getElementById("model-sky-remove");
-
-async function refreshModelCatalog() {
-  if (!modelDialog.root || modelDialog.root.hidden) return;
-  try {
-    const result = await invoke("prod_local_model_catalog");
-    modelCaps = result?.capabilities ?? [];
-    modelDownload = result?.download ?? null;
-    renderModelList();
-    renderModelActions(result?.task);
-    if (result?.task && modelRunning(result.task) && modelTaskWatch !== result.task.id) {
-      void watchModelTask(result.task);
-    }
-  } catch (error) {
-    if (modelDialog.note) modelDialog.note.textContent = `能力目录读取失败：${error?.message || error}`;
-  }
-}
-
-function renderModelList() {
-  if (!modelDialog.list) return;
-  const only = modelDialog.ready?.getAttribute("aria-pressed") === "true" ? "ready"
-    : modelDialog.missing?.getAttribute("aria-pressed") === "true" ? "missing" : null;
-  const shown = filterCapabilities(modelCaps, modelDialog.search?.value ?? "", only);
-  modelDialog.list.replaceChildren();
-  const descriptions = {
-    "model.vision.unsupported": "当前系统不支持闭眼检测。",
-    "model.sky.bundled_missing": "准备天空模型后可离线识别。",
-    "model.sky.load": "无法加载随包天空模型，可尝试重新准备。",
-    "model.depth.bundled_missing": "此版本的应用未附带深度模型。",
-    "model.depth.load": "当前系统无法加载随包深度模型。",
-  };
-  for (const cap of shown) {
-    const row = document.createElement("div");
-    row.className = "model-row";
-    row.setAttribute("role", "listitem");
-    const title = document.createElement("span");
-    title.className = "model-purpose";
-    title.textContent = cap.purpose.replace(/^选片 · /, "");
-    const badge = document.createElement("span");
-    badge.className = "model-badge";
-    badge.dataset.state = cap.readiness;
-    badge.textContent = READINESS_TEXT[cap.readiness] ?? cap.readiness;
-    row.append(title, badge);
-    const detail = document.createElement("span");
-    detail.className = "model-detail";
-    const details = [SOURCE_TEXT[cap.source]];
-
-    if (cap.version) {
-      row.title = `实际版本 ${versionText(cap)}`;
-      if (cap.source === "downloadable" || cap.source === "bundled") details.push(`版本 ${versionText(cap)}`);
-    }
-    if (cap.bytesOnDisk > 0) details.push(sizeText(cap));
-    if (descriptions[cap.reason]) details.push(descriptions[cap.reason]);
-    detail.textContent = details.filter(Boolean).join(" · ");
-    row.append(detail);
-    if (cap.id === "mask.sky") row.append(modelDownloadControls);
-    modelDialog.list.append(row);
-  }
-  if (!shown.length) {
-    const empty = document.createElement("p");
-    empty.className = "model-detail";
-    empty.textContent = "没有符合条件的能力。";
-    modelDialog.list.append(empty);
-  }
-  const summary = offlineSummary(modelCaps);
-  if (modelDialog.note) {
-    const cullingReady = offlineSummary(modelCaps.filter((cap) => cap.id.startsWith("culling."))).allReady;
-    const missing = summary.missing ? ` · ${summary.missing} 项待准备` : "";
-    modelDialog.note.textContent = cullingReady ? `选片能力可离线使用${missing}` : `${summary.ready} 项已就绪${missing}`;
-  }
-}
-
-function openModelDialog() {
-  if (!modelDialog.root) return;
-  if (modelDialog.root.hidden) modelDialogOpener = document.activeElement;
-  modelDialog.root.hidden = false;
-  modelDialog.search?.focus();
-  void refreshModelCatalog();
-}
-function closeModelDialog() {
-  if (modelDialog.root) modelDialog.root.hidden = true;
-  modelDialogOpener?.focus();
-}
-
-document.getElementById("model-open")?.addEventListener("click", openModelDialog);
-document.getElementById("model-dialog-close")?.addEventListener("click", closeModelDialog);
-
-const MODEL_PHASE = {
-  queued: "正在准备天空模型",
-  downloading: "正在读取天空模型",
-  verifying: "正在核验天空模型",
-  compiling: "正在编译并试算天空模型",
-  ready: "天空模型已就绪，可离线使用",
-  cancelled: "已停止准备天空模型",
-  failed: "天空模型准备失败",
-};
-
-function modelErrorText(error) {
-  const code = String(error ?? "");
-  if (code.includes("model.download")) return "天空模型准备失败。无法连接下载源，可重试或从本机安装。";
-  if (code.includes("model.remove.in_use")) return "模型仍在识别，完成后可以移除。";
-  if (code.includes("model.import") || code.includes("model.install.digest") || code.includes("model.install.size")) {
-    return "模型包不完整或版本不匹配，请选择登记版本的完整文件夹。";
-  }
-  if (code.includes("model.compile")) return "系统无法编译或运行这个模型，请重试或使用现有版本。";
-  return "模型操作未完成，请检查本机空间后重试。";
-}
-
-function modelRunning(task) {
-  return ["queued", "downloading", "verifying", "compiling"].includes(task?.phase);
-}
-
-function renderModelActions(task) {
-  const res = modelDownload;
-  const source = document.getElementById("model-sky-source");
-  source.textContent = res?.canPrepare
-    ? `下载 ${formatModelBytes(res.downloadBytes)} · ${res.source} · ${res.license}`
-    : "";
-  modelDownloadControls.hidden = !res?.canPrepare && !res?.installedVersion && !modelRunning(task);
-  for (const button of [modelPrepareButton, modelImportButton]) {
-    button.hidden = !res?.canPrepare;
-    button.disabled = modelRunning(task);
-  }
-  modelPrepareButton.textContent = res?.isUpdate ? "更新天空模型…" : "备齐离线资源…";
-  modelRemoveButton.hidden = !res?.installedVersion;
-  modelRemoveButton.disabled = modelRunning(task);
-  const message = task && (task.cancelled && modelRunning(task) ? "正在停止天空模型准备" : MODEL_PHASE[task.phase]);
-  modelTaskNote.textContent = task?.phase === "failed" ? modelErrorText(task.reason) : message ?? "";
-}
-
-async function watchModelTask(initial, packagePath = null) {
-  modelTaskWatch = initial.id;
-  let task = initial;
-  while (task?.id === modelTaskWatch) {
-    renderModelActions(task);
-    const running = modelRunning(task);
-    taskController.showAux("model", "sky-seg-small", {
-      label: task.cancelled && running ? "正在停止" : MODEL_PHASE[task.phase],
-      stoppable: running && !task.cancelled,
-      retryable: ["failed", "cancelled"].includes(task.phase),
-    }, {
-      view: openModelDialog,
-      stop: () => invoke("prod_local_model_stop", { id: task.id }).catch(fail),
-      retry: () => { void prepareSkyModel(packagePath); },
-    });
-    if (!running) {
-      modelTaskWatch = null;
-      if (task.phase === "ready") {
-        autoController.cancel("sky");
-        syncAutoPanel();
-      }
-      await refreshModelCatalog();
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    try {
-      task = await invoke("prod_local_model_status");
-    } catch (error) {
-      modelTaskWatch = null;
-      fail(error?.message ?? String(error));
-      return;
-    }
-  }
-}
-
-async function confirmModelChange(title, message) {
-  const result = await invoke("plugin:dialog|message", { title, message, buttons: "OkCancel" });
-  return result === "Ok";
-}
-
-async function prepareSkyModel(packagePath = null) {
-  const res = modelDownload;
-  if (!res?.canPrepare) return;
-  if (packagePath === null) {
-    const message = `下载「选择天空」模型 ${res.version}？来源 ${res.source}。下载量 ${formatModelBytes(res.downloadBytes)}，安装时还需空间存放编译产物。`;
-    try {
-      if (!await confirmModelChange("准备离线资源", message)) return;
-    } catch (error) {
-      fail(error?.message ?? String(error));
-      return;
-    }
-  }
-  modelPrepareButton.disabled = true;
-  modelImportButton.disabled = true;
-  try {
-    const task = await invoke("prod_local_model_prepare", {
-      resourceId: res.resourceId, version: res.version, package: packagePath,
-    });
-    if (modelTaskWatch !== task.id) void watchModelTask(task, packagePath);
-  } catch (error) {
-    renderModelActions(null);
-    modelTaskNote.textContent = modelErrorText(error?.message ?? error);
-  }
-}
-
-async function importSkyModel() {
-  try {
-    const path = await invoke("plugin:dialog|open", {
-      options: {
-        title: "选择已下载的 SkySegSmall.mlpackage 或其所在文件夹",
-        directory: true, multiple: false,
-      },
-    });
-    if (typeof path === "string") await prepareSkyModel(path);
-  } catch (error) {
-    fail(error?.message ?? String(error));
-  }
-}
-
-async function removeSkyModel() {
-  const res = modelDownload;
-  if (!res?.installedVersion) return;
-  const footprint = modelCaps.find((cap) => cap.id === "mask.sky");
-  const effect = res.fallback ? "之后将使用随包模型。" : "之后需重新准备模型才能识别新的天空选区。";
-  const message = `移除天空模型 ${res.installedVersion}？占用 ${sizeText(footprint)}。${effect}已应用的选区仍可使用。`;
-  try {
-    if (!await confirmModelChange("移除下载副本", message)) return;
-    await invoke("prod_local_model_remove", { resourceId: res.resourceId, version: res.installedVersion });
-    autoController.cancel("sky");
-    syncAutoPanel();
-    await refreshModelCatalog();
-  } catch (error) {
-    modelTaskNote.textContent = modelErrorText(error?.message ?? error);
-  }
-}
-
-modelPrepareButton?.addEventListener("click", () => { void prepareSkyModel(); });
-modelImportButton?.addEventListener("click", () => { void importSkyModel(); });
-modelRemoveButton?.addEventListener("click", () => { void removeSkyModel(); });
-modelDialog.root?.addEventListener("keydown", (event) => {
-  if (event.key === "Tab") {
-    const controls = [...modelDialog.root.querySelectorAll("button:not(:disabled), input:not(:disabled)")]
-      .filter((element) => !element.closest("[hidden]"));
-    const first = controls[0];
-    const last = controls.at(-1);
-    const wrap = event.shiftKey ? document.activeElement === first : document.activeElement === last;
-    if (wrap) {
-      event.preventDefault();
-      (event.shiftKey ? last : first)?.focus();
-    }
-  }
-  if (event.key === "Escape") {
-    event.stopPropagation();
-    closeModelDialog();
-  }
+const modelDialogController = createModelDialogController({
+  document, invoke, openTopLayer, closeTopLayer, taskController, fail,
+  onSkyChanged: () => { autoController.cancel("sky"); syncAutoPanel(); },
 });
-modelDialog.search?.addEventListener("input", renderModelList);
-modelDialog.ready?.addEventListener("click", () => {
-  const on = modelDialog.ready.getAttribute("aria-pressed") !== "true";
-  modelDialog.ready.setAttribute("aria-pressed", on ? "true" : "false");
-  modelDialog.missing?.setAttribute("aria-pressed", "false");
-  renderModelList();
-});
-modelDialog.missing?.addEventListener("click", () => {
-  const on = modelDialog.missing.getAttribute("aria-pressed") !== "true";
-  modelDialog.missing.setAttribute("aria-pressed", on ? "true" : "false");
-  modelDialog.ready?.setAttribute("aria-pressed", "false");
-  renderModelList();
+
+const curation = createCurationWorkspace({
+  document, window, invoke, openTopLayer, closeTopLayer, setGridOpen, status, fail,
+  readWorkspace: () => state.workspaceState,
+  readPairs: () => state.browsePairs,
+  readGridOpen: () => state.gridOpen,
+  readBrowseMode: () => state.browseMode,
+  readActivation: () => state.activationId,
+  view: () => workspaceView,
+  tasks: () => taskController,
+  openModels: modelDialogController.open,
+  adoptOpened: async (info, path) => {
+    state.sourcePath = path;
+    await adoptOpenInfo(info, path);
+  },
+  adoptVariantReceipt,
 });
 
 // 流程（不绕过任何校验）。系统文件面板对 CGEvent 键盘不可达，自动化不能靠它选图。

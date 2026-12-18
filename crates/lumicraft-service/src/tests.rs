@@ -1562,9 +1562,6 @@ fn v3_01_preview_resource_failure_keeps_edit_then_retries() {
 #[test]
 fn v303_export_preview_uses_confirmed_document_and_output_sizes() {
     let (_d, service) = open_service(&[180, 90, 40, 255]);
-    // 导出预览需要已发布的视图几何；用固定 intent 发布一次。
-    service.publish_viewport(1, viewport()).unwrap();
-
     // 长边 2048 档：源是 2×2，Fit 不放大，输出保持源尺寸且为 sRGB8 四通道。
     let fit = service.export_preview(false).unwrap();
     assert_eq!((fit.width, fit.height), (2, 2));
@@ -1578,6 +1575,17 @@ fn v303_export_preview_uses_confirmed_document_and_output_sizes() {
 
     // 两档都产出有效像素；尺寸由成片计划决定（Full 按成片网格，Fit 不放大源）。
     assert!(!fit.rgba.is_empty() && !full.rgba.is_empty());
+
+    // 成片预览完成后主画布仍接纳自己的下一张帧票。
+    service.publish_viewport(1, viewport()).unwrap();
+    let PreviewDecision::Start(task) = service
+        .request_preview(1, viewport(), RenderTarget::Full)
+        .unwrap()
+    else {
+        panic!("成片预览不能占用主画布取帧");
+    };
+    let frame = service.execute_preview(&task).unwrap();
+    assert_eq!(frame.pixels.rgba, full.rgba);
 }
 
 #[test]

@@ -27,6 +27,8 @@ export function createExportController({
   onDialogOpen,
   onDialogClose,
   onBatchRefresh,
+  onReconcile,
+  onBatchFailure,
 }) {
   const el = {
     dialog: doc.getElementById("export-dialog"),
@@ -35,6 +37,7 @@ export function createExportController({
     pickDir: doc.getElementById("export-pick-dir"),
     task: doc.getElementById("export-task"),
     taskText: doc.getElementById("export-task-text"),
+    progress: doc.getElementById("export-task-progress"),
     start: doc.getElementById("export-start"),
     preview: doc.getElementById("export-preview"),
     previewCanvas: doc.getElementById("export-preview-canvas"),
@@ -51,6 +54,8 @@ export function createExportController({
   let preparingIntent = 0;
   let pickIntent = 0;
   let currentBatch = null;
+  let progressTimer = null;
+  let hideProgress = null;
   let submitting = false;
   let buttonsBound = false;
   let eventsBound = false;
@@ -145,6 +150,7 @@ export function createExportController({
   }
 
   function retireIntent() {
+    previewToken += 1;
     const previous = pendingExport;
     manifest = null;
     pendingExport = null;
@@ -189,34 +195,46 @@ export function createExportController({
       el.preview.hidden = true;
       return;
     }
-    const originalSize = radioValue("export-size", "original") === "original";
+    const { size } = exportOptions();
+    const maxLongEdge = typeof size === "object" ? size.maxLongEdge : null;
+    el.preview.hidden = false;
+    el.previewCanvas.hidden = true;
+    el.previewMeta.textContent = "";
+    el.previewNote.textContent = "正在生成成片预览…";
+    if (maxLongEdge !== null && (!Number.isInteger(maxLongEdge) || maxLongEdge < 64 || maxLongEdge > 16384)) {
+      el.previewNote.textContent = "最大长边须为 64–16384 像素的整数。";
+      return;
+    }
     try {
-      const res = await invoke("prod_export_preview", { originalSize });
+      const bytes = await invoke("prod_export_preview", { originalSize: size === "original", maxLongEdge });
       if (token !== previewToken || el.dialog.hidden) return; // 迟到/已关：丢弃
-      const bytes = new Uint8Array(res.png);
       const blob = new Blob([bytes], { type: "image/png" });
       const url = URL.createObjectURL(blob);
       const img = new Image();
       img.onload = () => {
-        if (token !== previewToken) return;
+        URL.revokeObjectURL(url);
+        if (token !== previewToken || el.dialog.hidden) return;
         const ctx = el.previewCanvas.getContext("2d");
         el.previewCanvas.width = img.naturalWidth;
         el.previewCanvas.height = img.naturalHeight;
         ctx.clearRect(0, 0, img.naturalWidth, img.naturalHeight);
         ctx.drawImage(img, 0, 0);
-        URL.revokeObjectURL(url);
+        el.previewCanvas.hidden = false;
+        el.previewMeta.textContent = `sRGB · SDR · ${img.naturalWidth} × ${img.naturalHeight}`;
+        el.previewNote.textContent = pendingExport?.format === "jpeg" ? "预览不含 JPEG 压缩效果" : "";
       };
-      img.onerror = () => URL.revokeObjectURL(url);
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        if (token === previewToken) el.previewNote.textContent = "无法显示成片预览。";
+      };
       img.src = url;
-      const space = res.colorSpace === "display-p3" ? "Display P3" : "sRGB";
-      el.previewMeta.textContent = `${space} · SDR · ${res.width}×${res.height}`;
-      el.previewNote.textContent = res.note || "";
-      el.preview.hidden = false;
     } catch (error) {
       if (token === previewToken) {
         // 预览失败不阻断导出确认（R3）：只在本区说明原因。
         el.preview.hidden = false;
-        el.previewNote.textContent = `预览不可用：${error?.message || error}`;
+        el.previewNote.textContent = String(error?.message || error).includes("unconfirmed")
+          ? "请先确认正在进行的调整，再打开导出。"
+          : "成片预览未能生成，可重新打开导出重试。";
       }
     }
   }
@@ -282,36 +300,39 @@ export function createExportController({
 
   async function refreshBatch(batchId) {
     const batch = await invoke("prod_export_status", batchId == null ? {} : { batchId });
-    currentBatch = batch || null;
-    renderBatchResult(currentBatch);
-    onBatchRefresh?.(currentBatch);
-    // C32：与批次结果并列的发布核对，旧批不存在也能显示。失败不遮断批次渲染。
-    void refreshReconcile().catch(() => {});
-    return currentBatch;
+    if (!batch || (currentBatch && batch.batchId < currentBatch.batchId)) return currentBatch;
+    if (currentBatch?.batchId === batch.batchId && currentBatch.done && !batch.done) return currentBatch;
+    adoptBatch(batch);
+    if (batch.done) void refreshReconcile().catch(() => {});
+    return batch;
   }
 
-  function renderBatchResult(batch) {
-    const resultEl = doc.getElementById("export-result");
-    if (!resultEl) return;
-    const summary = summarizeBatch(batch);
-    if (!batch || !summary.total) {
-      resultEl.hidden = true;
-      resultEl.textContent = "";
+  function adoptBatch(batch) {
+    if (currentBatch && batch.batchId < currentBatch.batchId) return;
+    currentBatch = batch;
+    onBatchRefresh?.(batch);
+    const { total, published, failed, done } = summarizeBatch(batch);
+    const completed = batch.items.filter((item) => !["pending", "running"].includes(item.status)).length;
+    clearTimeout(progressTimer);
+    clearTimeout(hideProgress);
+    if (el.progress) {
+      el.progress.max = Math.max(1, total);
+      el.progress.value = completed;
+      el.progress.hidden = done;
+    }
+    if (!done) {
+      exportTaskState(`导出中 · ${completed} / ${total}`);
+      progressTimer = setTimeout(() => {
+        refreshBatch(batch.batchId).catch((error) => fail(error?.message || String(error)));
+      }, 450);
       return;
     }
-    resultEl.hidden = false;
-    const lines = [];
-    for (const item of batch.items ?? []) {
-      const label = item.photoId;
-      const reason = item.reason ? `（${item.reason}）` : "";
-      lines.push(`${label}：${item.status}${reason}`);
+    if (total > 0 && published === total) {
+      exportTaskState(`已导出 ${published} 张`);
+      hideProgress = setTimeout(() => exportTaskState(""), 4000);
+    } else {
+      exportTaskState(failed ? `导出有 ${failed} 项失败` : `已导出 ${published} / ${total} · 查看任务`);
     }
-    const textEl = doc.getElementById("export-result-text") ?? resultEl;
-    textEl.textContent = `批次 #${batch.batchId}：成功 ${summary.published}/${summary.total}${summary.failed ? `，失败 ${summary.failed}` : ""}${batch.done ? "（已终态）" : ""}\n${lines.join("\n")}`;
-    const stopBtn = doc.getElementById("export-batch-stop");
-    if (stopBtn) stopBtn.hidden = Boolean(batch.done);
-    const retryBtn = doc.getElementById("export-batch-retry");
-    if (retryBtn) retryBtn.hidden = summary.failed === 0;
   }
 
   // C32 D4：发布核对区。首次/刷新时只读核对未闭环项；有在途发布者只显示"正在落定"，
@@ -338,6 +359,7 @@ export function createExportController({
   async function refreshReconcile() {
     const result = await invoke("prod_publish_reconcile");
     renderReconcile(result);
+    onReconcile?.();
     return result;
   }
 
@@ -420,10 +442,7 @@ export function createExportController({
         return;
       }
       const batch = await invoke("prod_export_begin", { req: base });
-      currentBatch = batch;
-      renderBatchResult(batch);
-      onBatchRefresh?.(batch);
-      exportTaskState(`正在导出批次 #${batch.batchId}…`);
+      adoptBatch(batch);
       status(`导出${formatScope(scope)} ${batch.items.length} 张 → ${captured.chosenDir}`);
       clearError();
       el.dialog.hidden = true;
@@ -440,35 +459,6 @@ export function createExportController({
     }
   }
 
-  async function cancelTask() {
-    if (!currentBatch) return;
-    const result = await invoke("prod_export_stop", { batchId: currentBatch.batchId });
-    exportTaskState(`已请求停止批次 #${currentBatch.batchId}`);
-    status(`停止请求 #${currentBatch.batchId}: ${result}`);
-  }
-
-  async function stopBatch() {
-    if (!currentBatch) return;
-    await invoke("prod_export_stop", { batchId: currentBatch.batchId });
-    await refreshBatch(currentBatch.batchId);
-  }
-
-  async function retryFailed() {
-    if (!currentBatch) return;
-    const failed = (currentBatch.items ?? []).find((item) => item.status === "failed" && item.reason?.startsWith("io.publish"));
-    if (!failed) return;
-    const chosen = await invoke("plugin:dialog|open", {
-      options: { title: "为失败项选择替代文件夹", directory: true, multiple: false },
-    });
-    if (!chosen) return;
-    await invoke("prod_export_retry", {
-      batchId: currentBatch.batchId,
-      photoId: failed.photoId,
-      targetDir: chosen,
-    });
-    await refreshBatch(currentBatch.batchId);
-  }
-
   /** UI03 D3：取消当前草案并关面板；迟到的选址／清单回执不得复活。 */
   function closeDialog() {
     retireIntent();
@@ -478,16 +468,12 @@ export function createExportController({
     doc.getElementById("export-open")?.focus?.();
   }
 
-  /** 换图只清活动提示，批次与取消入口不动。 */
-  function clearTaskState() {
-    exportTaskState("");
-  }
-
   function bindButtons() {
     if (buttonsBound) return;
     buttonsBound = true;
     doc.getElementById("export-open").addEventListener("click", openExportDialog);
-    doc.getElementById("export-cancel").addEventListener("click", () => closeDialog());
+    doc.getElementById("export-cancel").addEventListener("click", closeDialog);
+    doc.getElementById("export-dismiss")?.addEventListener("click", closeDialog);
     bindRadio("export-scope", () => {
       // UI03 D3：改范围才重取清单，但同一面板保留已选目录。
       const keepDir = pendingExport?.chosenDir ?? null;
@@ -505,6 +491,9 @@ export function createExportController({
       if (pendingExport) {
         pendingExport.format = radioValue("export-format", "png");
         updateNote();
+        if (!el.previewCanvas?.hidden && el.previewNote) {
+          el.previewNote.textContent = pendingExport.format === "jpeg" ? "预览不含 JPEG 压缩效果" : "";
+        }
       }
     });
     bindRadio("export-size", () => {
@@ -512,20 +501,16 @@ export function createExportController({
       // V3-03/4.1：切换原尺寸/2048 后重新取预览，旧帧由 previewToken 作废。
       void refreshPreview(radioValue("export-scope", "current"));
     });
+    doc.getElementById("export-max-edge")?.addEventListener("change", () => {
+      if (!pendingExport) return;
+      updateNote();
+      void refreshPreview(pendingExport.scope);
+    });
     el.pickDir?.addEventListener("click", () => {
       pickDirectory().catch((error) => fail(error?.message || String(error)));
     });
     el.start.addEventListener("click", () => {
       submitExport().catch((error) => fail(error?.message || String(error)));
-    });
-    doc.getElementById("export-task-cancel").addEventListener("click", () => {
-      cancelTask().catch((error) => fail(error?.message || String(error)));
-    });
-    doc.getElementById("export-batch-stop")?.addEventListener("click", () => {
-      stopBatch().catch((error) => fail(error?.message || String(error)));
-    });
-    doc.getElementById("export-batch-retry")?.addEventListener("click", () => {
-      retryFailed().catch((error) => fail(error?.message || String(error)));
     });
     el.reconcileRun?.addEventListener("click", () => {
       refreshReconcile().catch((error) => fail(error?.message || String(error)));
@@ -536,19 +521,17 @@ export function createExportController({
     if (eventsBound) return;
     eventsBound = true;
     listen("prod-export-batch", (event) => {
-      const d = event.payload;
-      if (d.status === "done") {
-        exportTaskState("");
-        status(`导出批次 #${d.batchId} 完成`);
-      } else if (d.status === "failed") {
-        exportTaskState(`导出批次 #${d.batchId} 失败`);
-        fail(`导出批次 #${d.batchId} 失败：${d.detail}`);
-      } else {
-        exportTaskState(`导出批次 #${d.batchId} 已接纳`);
+      const update = event.payload;
+      if (update.batch && update.status === "accepted") adoptBatch(update.batch);
+      if (update.status === "failed") {
+        if (currentBatch && update.batchId < currentBatch.batchId) return;
+        exportTaskState("导出失败 · 查看任务");
+        fail("导出未完成，请打开任务查看详情。");
+        clearTimeout(progressTimer);
+        onBatchFailure?.(update.batchId);
+        return;
       }
-      if (d.batchId != null) {
-        void refreshBatch(d.batchId);
-      }
+      if (update.batchId != null) void refreshBatch(update.batchId).catch((error) => fail(error?.message || String(error)));
     });
 
     listen("prod-export", (event) => {
@@ -566,7 +549,6 @@ export function createExportController({
   return {
     bindButtons,
     bindEvents,
-    clearTaskState,
     closeDialog,
     pickDirectory,
     openExportDialog,

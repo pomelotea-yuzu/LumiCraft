@@ -1,0 +1,248 @@
+import { createHistoryController, validPointName } from "./history_controller.js";
+
+export function createVersionWorkspace({
+  document, invoke, openTopLayer, closeTopLayer, readContext, adoptOpened,
+  onViewChange, status, fail, clearError,
+}) {
+  // ---- C26：方案条、另存、切换与并排比较 ----
+  const variantBar = document.getElementById("variant-bar");
+  const variantSelect = document.getElementById("variant-select");
+
+  async function refreshVariantBar() {
+    const actions = document.getElementById("variant-actions");
+    if (!readContext().sourcePath || !readContext().variant) {
+      variantBar.hidden = true;
+      actions.hidden = true;
+      return;
+    }
+    variantBar.hidden = false;
+    actions.hidden = false;
+    const activation = readContext().activationId;
+    const out = await invoke("prod_variant_list").catch(() => null);
+    if (activation !== readContext().activationId) return;
+    const options = out?.variants?.length ? out.variants : [readContext().variant];
+    variantSelect.replaceChildren(...options.map((entry) => {
+      const option = document.createElement("option");
+      option.value = entry.variantId;
+      option.textContent = entry.name || "默认方案";
+      return option;
+    }));
+    if (readContext().variant?.variantId) variantSelect.value = readContext().variant.variantId;
+  }
+
+  // ---- V3-02：版本与历史浮层 ----
+  const historyPanel = document.getElementById("history-panel");
+  const historyOpenBtn = document.getElementById("history-open");
+  const historySavePoints = document.getElementById("history-save-points");
+  const historySteps = document.getElementById("history-steps");
+  const historyPointName = document.getElementById("history-point-name");
+
+  const historyController = createHistoryController({
+    view: () => invoke("prod_history_view"),
+    createPoint: (name) => invoke("prod_save_point_create", { name }),
+    deletePoint: (pointId) => invoke("prod_save_point_delete", { pointId }),
+    gotoStep: (stepId) => invoke("prod_history_goto", { stepId }),
+    fail: (message) => fail(message),
+    matches: (view) => !view || !view.activationId || view.activationId === readContext().activationId,
+  });
+
+  function renderHistory(view) {
+    if (!view) return;
+    historySavePoints.replaceChildren(
+      ...view.savePoints.map((point) => {
+        const row = document.createElement("div");
+        row.className = "history-row";
+        const label = document.createElement("span");
+        label.className = "history-label";
+        label.textContent = point.name;
+        label.title = point.name;
+        const jump = document.createElement("button");
+        jump.textContent = "回到此步";
+        jump.addEventListener("click", () => {
+          historyController.gotoStep(point.stepId).then((r) => {
+            status(r.ok ? `已回到保存点「${point.name}」` : `无法回到该步：${r.reason}`);
+            if (r.ok) adoptVariantReceipt().catch((e) => fail(e?.message || String(e)));
+          });
+        });
+        const del = document.createElement("button");
+        del.textContent = "删除";
+        del.title = "删除保存点（不改历史步骤）";
+        del.addEventListener("click", () => {
+          historyController.deletePoint(point.pointId).then((r) => {
+            status(r.ok ? "已删除保存点" : `删除失败：${r.reason}`);
+            if (r.ok) renderHistory(historyController.state());
+          });
+        });
+        row.append(label, jump, del);
+        return row;
+      }),
+    );
+    if (!historySavePoints.childElementCount) {
+      const empty = document.createElement("span");
+      empty.className = "dlg-note";
+      empty.textContent = "还没有保存点。输入名称可固定当前这一步。";
+      historySavePoints.append(empty);
+    }
+    const steps = [...view.redo].reverse().concat(view.undo.slice().reverse(), view.current ? [view.current] : []);
+    historySteps.replaceChildren(
+      ...steps.map((step) => {
+        const row = document.createElement("div");
+        row.className = `history-row${step.current ? " is-current" : ""}`;
+        const label = document.createElement("span");
+        label.className = "history-label";
+        // V3-03/1.4：可辨认步骤优先显示动作名；无法识别时回退到步骤与版本，不补造。
+        label.textContent = step.actionLabel
+          ? `${step.actionLabel} · r${step.revision}`
+          : `r${step.revision} · ${step.stepId}`;
+        label.title = step.actionLabel ? `${step.actionLabel}（r${step.revision} · ${step.stepId}）` : label.textContent;
+        const jump = document.createElement("button");
+        jump.textContent = "回到此步";
+        jump.disabled = !!step.current;
+        jump.addEventListener("click", () => {
+          historyController.gotoStep(step.stepId).then((r) => {
+            status(r.ok ? `已回到步骤 ${step.stepId}` : `无法回到该步：${r.reason}`);
+            if (r.ok) adoptVariantReceipt().catch((e) => fail(e?.message || String(e)));
+          });
+        });
+        row.append(label, jump);
+        return row;
+      }),
+    );
+  }
+
+  async function refreshHistory() {
+    if (historyPanel.hidden) return;
+    const view = await historyController.refresh();
+    renderHistory(view);
+  }
+
+  function toggleHistoryPanel() {
+    const open = historyPanel.hidden;
+    historyPanel.hidden = !open;
+    historyOpenBtn.setAttribute("aria-pressed", open ? "true" : "false");
+    if (open) {
+      document.getElementById("history-close").focus();
+      refreshHistory().catch((e) => fail(e?.message || String(e)));
+    } else {
+      historyOpenBtn.focus();
+    }
+    onViewChange();
+  }
+
+  document.getElementById("history-close").addEventListener("click", toggleHistoryPanel);
+  historyOpenBtn.addEventListener("click", toggleHistoryPanel);
+  document.getElementById("history-point-add").addEventListener("click", () => {
+    const name = historyPointName.value;
+    if (!validPointName(name)) {
+      status("保存点名称需为 1–64 字且不含换行");
+      return;
+    }
+    historyController.createPoint(name).then((r) => {
+      if (r.ok) {
+        historyPointName.value = "";
+        status("已建立保存点");
+        // 控制器已刷新投影，但 DOM 列表由 renderHistory 渲染，必须同步重画。
+        renderHistory(historyController.state());
+      } else {
+        status(`建立保存点失败：${r.reason}`);
+      }
+    });
+  });
+  historyPointName.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    document.getElementById("history-point-add").click();
+  });
+
+  async function adoptVariantReceipt() {
+    const path = readContext().sourcePath;
+    if (!path) return;
+    // 不能走 prod_open：那会把组图激活换成单图，丢失照片栏与导出清单。
+    const info = await invoke("prod_variant_receipt", { path });
+    await adoptOpened(info, path);
+  }
+
+  async function switchVariant() {
+    const target = variantSelect.value;
+    if (!target || target === readContext().variant?.variantId) return;
+    const req = {
+      workspaceId: readContext().workspace.workspaceId || readContext().workspaceExportId,
+      photoId: readContext().photoId,
+      activationId: readContext().activationId,
+      variantId: readContext().variant?.variantId ?? null,
+      targetVariantId: target,
+      abandon: false,
+    };
+    try {
+      await invoke("prod_variant_switch", { req });
+      await adoptVariantReceipt();
+      status(`已切到方案「${variantSelect.selectedOptions[0]?.textContent ?? target}」`);
+    } catch (error) {
+      fail(error?.message || String(error));
+      await refreshVariantBar();
+    }
+  }
+
+  const variantNameDialog = document.getElementById("variant-name-dialog");
+  const variantNameInput = document.getElementById("variant-name-input");
+
+  function openVariantSaveAsDialog() {
+    if (!readContext().variant) return;
+    variantNameInput.value = `${readContext().variant.name || "默认方案"} 副本`;
+    variantNameDialog.hidden = false;
+    openTopLayer(variantNameDialog, variantNameInput, closeVariantSaveAsDialog);
+    variantNameInput.select();
+    clearError();
+  }
+
+  function closeVariantSaveAsDialog() {
+    variantNameDialog.hidden = true;
+    closeTopLayer(variantNameDialog);
+  }
+
+  async function saveVariantAs() {
+    const name = variantNameInput.value.trim();
+    closeVariantSaveAsDialog();
+    if (!name || !readContext().variant) return;
+    const req = {
+      workspaceId: readContext().workspace.workspaceId || readContext().workspaceExportId,
+      photoId: readContext().photoId,
+      activationId: readContext().activationId,
+      variantId: readContext().variant.variantId,
+      name,
+      abandon: false,
+    };
+    try {
+      await invoke("prod_variant_save_as", { req });
+      await adoptVariantReceipt();
+      status(`已另存方案「${name}」`);
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  }
+
+  variantSelect.addEventListener("change", () => { switchVariant().catch((e) => fail(e?.message || String(e))); });
+  document.getElementById("variant-save-as").addEventListener("click", openVariantSaveAsDialog);
+  document.getElementById("variant-name-cancel").addEventListener("click", closeVariantSaveAsDialog);
+  document.getElementById("variant-name-confirm").addEventListener("click", () => {
+    saveVariantAs().catch((e) => fail(e?.message || String(e)));
+  });
+  variantNameInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    saveVariantAs().catch((e) => fail(e?.message || String(e)));
+  });
+
+  function resetHistory() {
+    historyController.invalidate();
+    historyPanel.hidden = true;
+    historyOpenBtn.setAttribute("aria-pressed", "false");
+  }
+
+  return {
+    refreshVariantBar,
+    adoptVariantReceipt,
+    resetHistory,
+    readHistory: () => historyController.refresh().catch(() => null),
+  };
+}

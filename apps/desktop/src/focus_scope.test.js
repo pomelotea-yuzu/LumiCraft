@@ -54,6 +54,27 @@ test("top layer tab cycles forward and backward within visible controls", () => 
   assert.equal(isInsideTop(a, top), true);
 });
 
+test("collapsed options expose the summary while omitting their fields from Tab", () => {
+  const top = node("div");
+  const summary = node("summary");
+  const field = node("input");
+  const cancel = node("button");
+  const details = node("details", {
+    open: false,
+    querySelector: (sel) => sel === ":scope > summary" ? summary : null,
+  });
+  details.add(summary);
+  details.add(field);
+  top.add(details);
+  top.add(cancel);
+  top.querySelectorAll = () => [summary, field, cancel];
+  const doc = { activeElement: summary };
+  assert.equal(cycleFocus(top, doc, summary, false), cancel);
+  assert.equal(cycleFocus(top, doc, cancel, true), summary);
+  details.open = true;
+  assert.equal(cycleFocus(top, doc, summary, false), field);
+});
+
 test("top layer consumes tab/escape and swallows background keys", () => {
   const a = node("button", { id: "a" });
   const top = node("div");

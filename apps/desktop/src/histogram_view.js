@@ -19,16 +19,18 @@ export function hasSamples(stats) {
  * 绘制亮度与 RGB 叠加直方图。colors 用半透明叠加，先亮度后 RGB。
  * 端外（below/above）在两侧画实心窄条区分。
  */
-export function drawHistogram(canvas, stats) {
+export function drawHistogram(canvas, stats, { dark = false, endpoints = true } = {}) {
   const ctx = canvas?.getContext?.("2d");
   if (!ctx) return;
   const width = canvas.width;
   const height = canvas.height;
   ctx.clearRect(0, 0, width, height);
   if (!hasSamples(stats)) {
-    ctx.fillStyle = "#888";
-    ctx.font = "12px sans-serif";
-    ctx.fillText("无有效样本", 8, height / 2);
+    ctx.fillStyle = dark ? "#b2b2b2" : "#585858";
+    ctx.font = "22px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("无有效样本", width / 2, height / 2);
     return;
   }
   const luma = normalizedBins(stats, "luma");
@@ -37,10 +39,14 @@ export function drawHistogram(canvas, stats) {
   const blue = normalizedBins(stats, "blue");
   const barWidth = width / Math.max(luma.length, 1);
 
-  // 亮度底图。
-  ctx.fillStyle = "rgba(220,220,220,0.55)";
+  ctx.fillStyle = dark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.12)";
+  for (const fraction of [0.25, 0.5, 0.75]) {
+    ctx.fillRect(Math.round(width * fraction), 0, 1, height);
+  }
+  // 柱高采用平方根刻度，让强峰旁边的弱分布也可读。
+  ctx.fillStyle = dark ? "rgba(232,232,232,0.3)" : "rgba(55,55,55,0.36)";
   luma.forEach((value, i) => {
-    const h = value * height;
+    const h = Math.sqrt(value) * height;
     ctx.fillRect(i * barWidth, height - h, Math.ceil(barWidth), h);
   });
   // RGB 三通道叠加。
@@ -52,21 +58,22 @@ export function drawHistogram(canvas, stats) {
   for (const layer of layers) {
     ctx.fillStyle = layer.color;
     layer.bins.forEach((value, i) => {
-      const h = value * height;
+      const h = Math.sqrt(value) * height;
       ctx.fillRect(i * barWidth, height - h, Math.ceil(barWidth), h);
     });
   }
   // 端外窄条：左=below，右=above，用醒目色区分正常箱。
+  if (!endpoints) return;
   const below = stats.luma?.below ?? 0;
   const above = stats.luma?.above ?? 0;
-  const total = stats.sample_weight || 1;
+  const marker = Math.max(2, Math.round(width * 0.008));
   if (below > 0) {
     ctx.fillStyle = "rgba(255,200,0,0.9)";
-    ctx.fillRect(0, 0, Math.max(2, (below / total) * width * 4), height);
+    ctx.fillRect(0, 0, marker, height);
   }
   if (above > 0) {
     ctx.fillStyle = "rgba(255,80,80,0.9)";
-    ctx.fillRect(width - Math.max(2, (above / total) * width * 4), 0, Math.max(2, (above / total) * width * 4), height);
+    ctx.fillRect(width - marker, 0, marker, height);
   }
 }
 

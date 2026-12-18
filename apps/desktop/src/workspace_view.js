@@ -205,14 +205,17 @@ export function createWorkspaceView({
     const label = doc.createElement("span");
     label.className = "photo-name";
     label.textContent = entry.name;
-    open.append(box, label);
+    const meta = doc.createElement("span");
+    meta.className = "photo-meta";
+    meta.append(label);
+    open.append(box, meta);
     // V3-05/3.1：合并卡片标注双格式与文件数（默认修 RAW，点卡片即激活 RAW 锚点）。
     if (pairGroup) {
       const flag = doc.createElement("span");
       flag.className = "pair-flag";
-      flag.textContent = "RAW + JPEG · 2 文件";
+      flag.textContent = "RAW + JPEG";
       flag.setAttribute("aria-label", "同一次拍摄的 RAW 与 JPEG，默认修 RAW");
-      open.append(flag);
+      meta.append(flag);
       // V3-05/3.3：明确指定 JPEG 单独进修图（不改 RAW 的版本/历史）。
       const jpegBtn = doc.createElement("button");
       jpegBtn.type = "button";
@@ -316,7 +319,6 @@ export function createWorkspaceView({
 
   function setGridEnabled(on) {
     for (const control of photoControls) control.disabled = on || doc.body.dataset.blank === "1";
-    doc.getElementById("export-open").disabled = on;
   }
 
   for (const container of [el.strip, el.gridSlot]) {

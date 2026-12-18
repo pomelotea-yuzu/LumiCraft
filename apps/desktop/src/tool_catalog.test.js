@@ -30,12 +30,12 @@ const model = {
   ],
 };
 
-test("目录把全局、圆盘、局部汇成一份，保留作用域", () => {
+test("目录把全局和局部汇成一份，保留作用域", () => {
   const c = buildCatalog(model);
-  assert.ok(c.length >= 6);
+  assert.equal(c.length, 4);
+  assert.equal(c.filter((entry) => entry.scope === "global" && entry.key === "exposure.ev").length, 1);
   assert.ok(c.some((e) => e.key === "exposure.ev" && e.scope === "global" && e.kind === "slider"));
   assert.ok(c.some((e) => e.key === "exposure.ev" && e.scope === "local"));
-  assert.ok(c.some((e) => e.key === "color.temperature" && e.kind === "disc" && e.axis === "x"));
   assert.equal(buildCatalog(null).length, 0);
 });
 

@@ -27,7 +27,7 @@ export function projectBatch(batch, { kind, nameOf = () => null, generation = 0 
     kind,
     batchId: batch.batchId,
     photoId: item.photoId,
-    name: nameOf(item.photoId) ?? item.photoId,
+    name: nameOf(item.photoId) ?? item.fileName ?? "照片",
     status: item.status,
     label: statusLabel(item),
     reason: item.reason ?? null,

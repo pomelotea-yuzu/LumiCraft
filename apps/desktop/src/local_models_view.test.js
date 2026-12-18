@@ -15,7 +15,7 @@ test("V3-13 用途查找与就绪筛选", () => {
   assert.equal(filterCapabilities(caps, "天空", null).length, 1);
   assert.equal(filterCapabilities(caps, "选片", null).length, 0);
   assert.equal(filterCapabilities(caps, "", "ready").length, 1);
-  assert.equal(filterCapabilities(caps, "", "missing").length, 1);
+  assert.deepEqual(filterCapabilities(caps, "", "missing").map((cap) => cap.id), ["culling.eye", "mask.sky"]);
 });
 
 test("V3-13 系统项未披露版本与体积，不臆造", () => {

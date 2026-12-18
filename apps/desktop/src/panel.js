@@ -1,10 +1,9 @@
 // C05 右栏：只消费 Rust 返回的规格建控件。
 // 范围、步长、单位、源适用性都不在这里另写；本模块只负责分组、显示格式和可访问性。
-import { markerPosition } from "./disc.js";
 import { formatForInput, parseInput, validateInput, stepValue, displayText } from "./numeric_input.js";
 
 export function panelModel(spec) {
-  if (!spec || !Array.isArray(spec.groups) || !Array.isArray(spec.discs)) {
+  if (!spec || !Array.isArray(spec.groups)) {
     throw new Error("检测到无效的面板规格");
   }
   const groups = spec.groups.map((group) => ({
@@ -22,20 +21,6 @@ export function panelModel(spec) {
       applicable: item.applicable !== false,
     })),
   }));
-  const discs = spec.discs.map((disc) => ({
-    id: String(disc.id),
-    title: String(disc.title ?? ""),
-    x: {
-      key: String(disc.x.key),
-      negative: String(disc.x.negative ?? ""),
-      positive: String(disc.x.positive ?? ""),
-    },
-    y: {
-      key: String(disc.y.key),
-      negative: String(disc.y.negative ?? ""),
-      positive: String(disc.y.positive ?? ""),
-    },
-  }));
   // 局部作用域（C07）：三项白名单按同一份规格透传，前端不另抄值域。
   const local = (spec.local ?? []).map((item) => ({
     key: String(item.key),
@@ -45,7 +30,7 @@ export function panelModel(spec) {
     step: Number(item.step),
     unit: item.unit === "ev" ? "ev" : "offset",
   }));
-  return { sourceKind: String(spec.sourceKind ?? "unknown"), groups, discs, local };
+  return { sourceKind: String(spec.sourceKind ?? "unknown"), groups, local };
 }
 
 export function itemOf(model, key) {
@@ -77,66 +62,11 @@ export function createPanel(doc, model, handlers = {}) {
   const inputs = new Map();
   const outputs = new Map();
   const numbers = new Map();
-  const discs = new Map();
-  const discSections = new Map();
-
-  const groupOf = (key) =>
-    model.groups.find((group) => group.items.some((item) => item.key === key))?.id ?? null;
-
-  // 圆盘先建好，再插进 x 轴参数所属分组的图例之后（滑块上方）——C05 规范：圆盘与
-  // 对应滑块同组，圆盘在上。质感组没有圆盘。
-  for (const disc of model.discs) {
-    const section = make(doc, "section", "disc");
-    section.dataset.disc = disc.id;
-    section.dataset.testid = `disc-${disc.id}`;
-    const title = make(doc, "h4", "disc-title");
-    title.textContent = disc.title;
-    const xItem = itemOf(model, disc.x.key);
-    const yItem = itemOf(model, disc.y.key);
-    const body = make(doc, "div", "disc-body");
-    const face = make(doc, "div", "disc-face");
-    face.dataset.testid = `disc-face-${disc.id}`;
-    face.setAttribute("role", "slider");
-    face.setAttribute("aria-label", `${disc.title}圆盘`);
-    face.setAttribute("aria-valuetext", `${disc.x.key} 0；${disc.y.key} 0`);
-    // 四边方向标：上=正向 y、下=负向 y，与标记投影（y 向上为正）一致
-    for (const [edge, text] of [
-      ["left", disc.x.negative],
-      ["right", disc.x.positive],
-      ["top", disc.y.positive],
-      ["bottom", disc.y.negative],
-    ]) {
-      const label = make(doc, "span", "disc-edge");
-      label.dataset.edge = edge;
-      label.textContent = text;
-      face.appendChild(label);
-    }
-    const marker = make(doc, "div", "disc-marker");
-    face.appendChild(marker);
-    const readout = make(doc, "div", "disc-readout");
-    const rowOf = (axis, item, suffix) => {
-      const row = make(doc, "div", "disc-readout-row");
-      const name = make(doc, "span", "disc-readout-name");
-      name.textContent = item?.label ?? axis.key;
-      const out = doc.createElement("output");
-      out.dataset.discAxis = `${disc.id}-${suffix}`;
-      out.textContent = item ? formatValue(item, 0) : "0";
-      row.appendChild(name);
-      row.appendChild(out);
-      readout.appendChild(row);
-      return out;
-    };
-    const xOut = rowOf(disc.x, xItem, "x");
-    const yOut = rowOf(disc.y, yItem, "y");
-    body.appendChild(face);
-    body.appendChild(readout);
-    section.appendChild(title);
-    section.appendChild(body);
-    discSections.set(disc.id, { section, groupId: groupOf(disc.x.key) });
-    discs.set(disc.id, { face, marker, xOut, yOut, xItem, yItem });
-    handlers.onDisc?.(disc, face);
-  }
-
+  const resets = new Map();
+  const details = make(doc, "details", "fold adjust-advanced");
+  const summary = make(doc, "summary");
+  summary.textContent = "质感与画质";
+  details.appendChild(summary);
   for (const group of model.groups) {
     const fieldset = make(doc, "fieldset", "panel-group");
     fieldset.dataset.group = group.id;
@@ -144,10 +74,6 @@ export function createPanel(doc, model, handlers = {}) {
     const legend = make(doc, "legend");
     legend.textContent = group.title;
     fieldset.appendChild(legend);
-    for (const disc of model.discs) {
-      const placed = discSections.get(disc.id);
-      if (placed.groupId === group.id) fieldset.appendChild(placed.section);
-    }
     for (const item of group.items) {
       const row = make(doc, "label", "param-row");
       row.dataset.param = item.key;
@@ -160,13 +86,14 @@ export function createPanel(doc, model, handlers = {}) {
       input.min = String(item.min);
       input.max = String(item.max);
       input.step = String(item.step);
-      input.value = "0";
+      input.value = String(item.default);
       input.dataset.param = item.key;
+      input.dataset.defaultValue = String(item.default);
       input.setAttribute("aria-label", item.label);
       input.disabled = !item.applicable;
       const output = doc.createElement("output");
       output.dataset.out = item.key;
-      output.textContent = formatValue(item, 0);
+      output.textContent = formatValue(item, item.default);
       // V3-03/1.3：数值输入框（点击 output 显示），回车确认一次、Esc 取消、方向键微调。
       // 解析/越界判定只走 numeric_input 纯逻辑；本模块不替用户钳值提交。
       const number = doc.createElement("input");
@@ -238,7 +165,9 @@ export function createPanel(doc, model, handlers = {}) {
       reset.type = "button";
       reset.textContent = "↺";
       reset.dataset.reset = item.key;
-      reset.setAttribute("aria-label", `${item.label}复位`);
+      reset.disabled = !item.applicable;
+      reset.title = `${item.label}复位`;
+      reset.setAttribute("aria-label", reset.title);
       reset.addEventListener("click", () => handlers.onReset?.(item.key));
 
       row.appendChild(name);
@@ -249,15 +178,19 @@ export function createPanel(doc, model, handlers = {}) {
       inputs.set(item.key, input);
       outputs.set(item.key, output);
       numbers.set(item.key, number);
+      resets.set(item.key, reset);
       handlers.onBind?.(input, item, output);
     }
-    root.appendChild(fieldset);
+    // 光色规格的质感和画质组仍使用各自的标题、顺序和参数。
+    const advanced = group.id === "4" || group.id === "5";
+    (advanced ? details : root).appendChild(fieldset);
   }
+  if (details.children.length > 1) root.appendChild(details);
 
   function setValues(values) {
     for (const group of model.groups) {
       for (const item of group.items) {
-        const value = Number(values?.[item.key] ?? 0);
+        const value = Number(values?.[item.key] ?? item.default);
         inputs.get(item.key).value = String(value);
         outputs.get(item.key).textContent = formatValue(item, value);
         // 数值框未编辑时同步读数，编辑中不覆盖用户的输入。
@@ -268,32 +201,19 @@ export function createPanel(doc, model, handlers = {}) {
         }
       }
     }
-    for (const disc of model.discs) {
-      const { marker, xOut, yOut, xItem, yItem } = discs.get(disc.id);
-      const xValue = Number(values?.[xItem.key] ?? 0);
-      const yValue = Number(values?.[yItem.key] ?? 0);
-      xOut.textContent = formatValue(xItem, xValue);
-      yOut.textContent = formatValue(yItem, yValue);
-      // 标记只是文档派生状态：从候选／确认值回填，不参与参数反算
-      const position = markerPosition(xValue, xItem, yValue, yItem);
-      marker.style.left = `${50 + position.x * 46}%`;
-      marker.style.top = `${50 - position.y * 46}%`;
-      // 读数同步到可访问名称：外部（AX）只读这里，不能只在创建时写一次
-      discs.get(disc.id).face.setAttribute(
-        "aria-valuetext",
-        `${disc.x.key} ${xOut.textContent}；${disc.y.key} ${yOut.textContent}`,
-      );
-    }
+
   }
 
   function setDisabled(flag) {
     for (const group of model.groups) {
       for (const item of group.items) {
-        inputs.get(item.key).disabled = Boolean(flag) || !item.applicable;
-        numbers.get(item.key).disabled = Boolean(flag) || !item.applicable;
+        const disabled = Boolean(flag) || !item.applicable;
+        inputs.get(item.key).disabled = disabled;
+        numbers.get(item.key).disabled = disabled;
+        resets.get(item.key).disabled = disabled;
       }
     }
   }
 
-  return { root, model, inputs, outputs, numbers, discs, setValues, setDisabled };
+  return { root, model, inputs, outputs, numbers, setValues, setDisabled };
 }

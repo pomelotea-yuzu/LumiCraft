@@ -3,7 +3,7 @@
 // 背景撤销、画布手势与编辑键不绕过。可被 node:test 直接复跑，不碰 DOM。
 
 /** 可见且可聚焦的控件选择器。disabled 与 hidden 祖先由调用方过滤。 */
-const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), details > summary:first-of-type, [tabindex]:not([tabindex="-1"])';
 
 /** 判断元素是否位于 top 容器内且实际可见（逐级 hidden 检查）。 */
 export function isInsideTop(el, top) {
@@ -22,6 +22,10 @@ export function focusables(top, doc) {
   return Array.from(top.querySelectorAll(FOCUSABLE)).filter((el) => {
     for (let node = el; node && node !== top.parentElement; node = node.parentElement) {
       if (node.hidden || node.getAttribute?.("aria-hidden") === "true") return false;
+      if (node.tagName === "DETAILS" && !node.open) {
+        const summary = node.querySelector(":scope > summary");
+        if (!summary?.contains(el)) return false;
+      }
     }
     return Boolean(root);
   });

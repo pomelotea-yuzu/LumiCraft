@@ -24,9 +24,9 @@ const ALIASES = {
 
 /**
  * 从面板规格建目录。model 形状见 panel.js::panelModel：
- * { groups:[{id,title,items:[{key,label,...}]}], discs:[...], local:[{key,label,...}] }
+ * { groups:[{id,title,items:[{key,label,...}]}], local:[{key,label,...}] }
  * 每项结果：{ key, label, aliases, group, scope, kind }
- * scope: "global" | "local"；kind: "slider" | "disc" | "tool"
+ * scope: "global" | "local"；kind: "slider" | "tool"
  */
 export function buildCatalog(model) {
   const entries = [];
@@ -41,22 +41,6 @@ export function buildCatalog(model) {
         groupTitle: group.title ?? "",
         scope: "global",
         kind: "slider",
-      });
-    }
-  }
-  for (const disc of model.discs ?? []) {
-    for (const axis of ["x", "y"]) {
-      const spec = disc[axis];
-      if (!spec?.key) continue;
-      entries.push({
-        key: spec.key,
-        label: spec.label ?? spec.key,
-        aliases: ALIASES[spec.key] ?? [],
-        group: disc.id,
-        groupTitle: disc.title ?? "",
-        scope: "global",
-        kind: "disc",
-        axis,
       });
     }
   }
@@ -122,7 +106,6 @@ export function locateResult(entry) {
     group: entry.group,
     groupTitle: entry.groupTitle ?? "",
     kind: entry.kind,
-    ...(entry.axis ? { axis: entry.axis } : {}),
     ...(entry.tool ? { tool: entry.tool } : {}),
   };
 }

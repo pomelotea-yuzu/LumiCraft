@@ -634,8 +634,6 @@ pub struct EditorService {
     model_runtime: Mutex<local_models_flow::ModelRuntime>,
     /// C32 D4：发布尝试键的进程内单调源，与时间组合成跨重启不复用键。
     publish_seq: AtomicU64,
-    /// V3-03/4.1：导出预览专用 seq 源，高位段与主画布预览序号隔离。
-    export_preview_seq: AtomicU64,
     /// FIX03 隔离测试接线：出片相位握手。产品构建没有安装者。
     #[cfg(test)]
     export_probe: Mutex<export_probe::ExportProbeSlot>,
@@ -765,7 +763,6 @@ impl EditorService {
             warp_provider: Mutex::new(None),
             composition_provider: Mutex::new(None),
             publish_seq: AtomicU64::new(1),
-            export_preview_seq: AtomicU64::new(1),
             #[cfg(test)]
             export_probe: Mutex::new(export_probe::ExportProbeSlot::default()),
             #[cfg(debug_assertions)]

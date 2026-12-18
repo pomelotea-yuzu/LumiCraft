@@ -191,7 +191,7 @@ test("当前范围沿用原请求形状且不准备清单", async () => {
   assert.equal(req.activationId, 7);
   assert.equal(req.manifestId, undefined);
   assert.equal(h.controller.batch.batchId, 99);
-  assert.match(h.elements.get("export-result-text").textContent, /批次 #99/);
+  assert.match(h.elements.get("export-task-text").textContent, /导出中|已导出/);
 });
 
 test("所选范围展示清单并提交同一份逐图身份", async () => {
@@ -328,5 +328,5 @@ test("批次事件触发状态刷新，停止与重试后查询具体批次", ()
   const statusCall = h.calls.find((call) => call.command === "prod_export_status");
   assert.ok(statusCall, "批次事件必须刷新对应批次");
   assert.equal(statusCall.args.batchId, 42);
-  assert.equal(h.elements.get("export-task").dataset.open, "0");
+  assert.notEqual(h.elements.get("export-task").dataset.open, "1");
 });

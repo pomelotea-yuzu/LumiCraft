@@ -378,22 +378,28 @@ pub fn prod_publish_reconcile(state: State<'_, ProdState>) -> Result<serde_json:
 ///
 /// 有未确认草稿时服务返回 `export_preview_unconfirmed`，调用方应先确认再预览。
 #[tauri::command]
-pub fn prod_export_preview(
+pub async fn prod_export_preview(
     state: State<'_, ProdState>,
     original_size: bool,
-) -> Result<serde_json::Value, String> {
-    let pixels = state
-        .service
-        .export_preview(original_size)
-        .map_err(|e| state.fail(e))?;
-    let width = pixels.width;
-    let height = pixels.height;
-    let png = lumicraft_io::encode_png(&pixels).map_err(|e| state.fail(e.into()))?;
-    Ok(serde_json::json!({
-        "png": png,
-        "width": width,
-        "height": height,
-        "colorSpace": "srgb",
-        "note": "预览未模拟 JPEG 压缩",
-    }))
+    max_long_edge: Option<u32>,
+) -> Result<tauri::ipc::Response, String> {
+    use lumicraft_service::batch_export::OutputSize;
+    let size = max_long_edge.map_or(
+        if original_size {
+            OutputSize::Original
+        } else {
+            OutputSize::Fit2048
+        },
+        OutputSize::MaxLongEdge,
+    );
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let pixels = service.export_preview_for_size(size)?;
+        Ok(tauri::ipc::Response::new(lumicraft_io::encode_png(
+            &pixels,
+        )?))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| state.fail(error))
 }

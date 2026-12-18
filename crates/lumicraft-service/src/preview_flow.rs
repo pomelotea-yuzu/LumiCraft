@@ -12,7 +12,6 @@ use super::{
     to_display_p3_8, to_srgb8,
 };
 use crate::{lens::LensTrace, trace::TraceContext};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 impl EditorService {
@@ -64,58 +63,102 @@ impl EditorService {
         crate::frame::encode_leased(meta, rgba, &self.budget)
     }
 
-    /// V3-03/4.1：导出目标预览——取当前确认文档按成片目标（原尺寸或长边 2048）
-    /// 离屏渲染成固定 sRGB SDR 的 8-bit 像素，不写真文件、不改主画布帧代次。
-    ///
-    /// 复用 [`Self::execute_preview`] 的成像管线：预览与成片共用同一浮点配方，
-    /// 只是末端固定 sRGB 变换（即使编辑画布在 P3 模式）。用独立的高位 seq 段避免
-    /// 与主画布预览的序号空间冲突；渲染完即释放像素租约。
+    /// 按确认文档渲染成片预览，沿用成片配方与 sRGB 变换。
     ///
     /// # Errors
     ///
-    /// 没有会话、成片目标非法、计划／预算／解码失败。
+    /// 没有会话、存在未确认草稿，或来源、绑定和渲染不可用。
     pub fn export_preview(&self, original_size: bool) -> Result<lumicraft_io::Srgb8, ServiceError> {
-        let (generation, viewport) = {
+        use crate::batch_export::OutputSize;
+        self.export_preview_for_size(if original_size {
+            OutputSize::Original
+        } else {
+            OutputSize::Fit2048
+        })
+    }
+
+    /// 单张成片预览使用自己的渲染工作位，主画布序号和视口可以独立前进。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、存在未确认草稿，或来源、绑定和渲染不可用。
+    pub fn export_preview_for_size(
+        &self,
+        size: crate::batch_export::OutputSize,
+    ) -> Result<lumicraft_io::Srgb8, ServiceError> {
+        let (session, document, revision) = {
             let state = lock(&self.state)?;
-            state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-            // R2：导出预览只反映已确认文档；有未提交草稿时先确认，不拿草稿冒充成片。
             if ledger.has_draft() {
                 return Err(ServiceError::Fault("export_preview_unconfirmed"));
             }
-            let viewport = state
-                .published_viewport
-                .ok_or(ServiceError::Fault("no_viewport"))?;
-            (state.view_generation, viewport)
+            (session, ledger.confirmed().clone(), ledger.revision())
         };
-        // 高位 seq 段 + 单调递增：导出预览不与主画布预览共用序号，多次调用也不撞号。
-        let seq = u64::MAX - 1_000_000 + self.export_preview_seq.fetch_add(1, Ordering::SeqCst);
-        let published = PublishedView {
-            intent: 0,
-            generation,
-            viewport,
-        };
-        let target = if original_size {
-            RenderTarget::Full
-        } else {
-            RenderTarget::Fit {
-                width: 2048,
-                height: 2048,
-            }
-        };
-        // 导出预览不能抢占主画布在途票：有在途时明确拒绝，调用方可重试。
-        if lock(&self.preview)?.has_in_flight() {
-            return Err(ServiceError::Busy("preview"));
-        }
-        let task =
-            match self.request_preview_published(seq, published, target, Observation::After)? {
-                PreviewDecision::Start(task) | PreviewDecision::Queue(task) => task,
-            };
-        let frame = self.execute_preview(&task)?;
-        // 立即结算并归还 gate 的票与像素租约；导出预览的高位 seq 不会被主画布认作新帧。
-        let pixels = frame.pixels.clone();
-        let _ = self.complete_preview(frame.token, Ok(frame));
-        Ok(pixels)
+        let _permit = self.admit_task(
+            TaskClass::Interactive,
+            "export-preview",
+            Vec::new(),
+            TaskPriority::Normal,
+            Duration::from_secs(2),
+        )?;
+        let snapshot = self.capture_external(&lumicraft_io::snapshot_with_document(
+            &session.source,
+            &document,
+            revision,
+        ));
+        let inputs = self.prepare_external(&snapshot.external_refs)?;
+        let lut = self.prepare_local_lut(&snapshot)?;
+        let person = crate::person::resolve_person_attachment(self, &snapshot)?;
+        let skin = crate::skin::resolve_skin_attachment(
+            self,
+            &snapshot,
+            document.skin.as_ref(),
+            person.as_ref(),
+        )?;
+        let warp = crate::warp::resolve_warp_attachment(
+            self,
+            &snapshot,
+            document.warp.as_ref(),
+            person.as_ref(),
+        )?;
+        let makeup = crate::makeup::resolve_makeup_attachment(
+            self,
+            &snapshot,
+            document.makeup.as_ref(),
+            person.as_ref(),
+        )?;
+        let auto = crate::auto_mask::resolve_auto_attachments(self, &snapshot)?;
+        let lens = self.resolve_lens_attachment(&snapshot)?;
+        let ranges = crate::manual_mask_range::resolve_range_bindings(
+            self,
+            &snapshot,
+            session.source.effective_size,
+        )?;
+        let rendered = self.render(
+            &session.source,
+            &session.verified()?,
+            &snapshot,
+            size.normalize().render_target(),
+            "",
+            &inputs,
+            None,
+            None,
+            lut.as_ref(),
+            person.as_ref().map(|attachment| &attachment.binding),
+            skin.as_ref().map(|attachment| &attachment.binding),
+            warp.as_ref().map(|attachment| &attachment.binding),
+            makeup.as_ref().map(|attachment| &attachment.binding),
+            auto.as_ref(),
+            lens.as_ref(),
+            &ranges,
+        )?;
+        let frame_bytes =
+            u64::from(rendered.image.width()) * u64::from(rendered.image.height()) * 4;
+        let _rgba = self
+            .budget
+            .try_acquire(BudgetKind::PreviewFrame, frame_bytes)?;
+        Ok(to_srgb8(&rendered.image, lumicraft_io::AlphaHandling::Keep))
     }
 
     /// 按已发布视图登记一次预览请求：预览本身**不写视图**。

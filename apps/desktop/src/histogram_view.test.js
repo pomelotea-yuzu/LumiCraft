@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizedBins, hasSamples, endpointText } from "./histogram_view.js";
+import { drawHistogram, normalizedBins, hasSamples, endpointText } from "./histogram_view.js";
 
 function stats(overrides = {}) {
   return {
@@ -37,4 +37,19 @@ test("端点文本带口径与计数", () => {
   assert.match(text, /工作图 sRGB SDR 参考/);
   assert.match(text, /超白 1/);
   assert.match(text, /纯黑 1/);
+});
+
+test("平方根刻度保留小箱，端外提示不会覆盖分布", () => {
+  const rectangles = [];
+  const canvas = {
+    width: 200,
+    height: 100,
+    getContext: () => ({ clearRect() {}, fillRect: (...rect) => rectangles.push(rect) }),
+  };
+  drawHistogram(canvas, stats({
+    luma: { bins: [1, 100], below: 3, above: 3 },
+    red: { bins: [0, 0] },
+  }));
+  assert.deepEqual(rectangles[3], [0, 90, 100, 10]);
+  assert.deepEqual(rectangles.slice(-2), [[0, 0, 2, 100], [198, 0, 2, 100]]);
 });

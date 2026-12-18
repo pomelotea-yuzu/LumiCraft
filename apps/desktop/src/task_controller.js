@@ -11,6 +11,13 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
   const openBtn = doc.getElementById("task-open");
   const closeBtn = doc.getElementById("task-close");
   const auxEl = doc.getElementById("task-aux");
+  const batchEl = doc.getElementById("task-batch");
+  const batchTitle = doc.getElementById("task-batch-title");
+  const batchStatus = doc.getElementById("task-batch-status");
+  const batchProgress = doc.getElementById("task-batch-progress");
+  const emptyEl = doc.getElementById("task-empty");
+  const progressButton = doc.getElementById("export-task");
+  const reconcileEl = doc.getElementById("export-reconcile");
   const auxRows = new Map();
   const names = new Map();
   let current = null;
@@ -21,7 +28,20 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
   const reportError = (error) => fail(error?.message || String(error));
 
   function rememberName(photoId, fileName) {
-    if (fileName) names.set(photoId, fileName.replace(/\.[^.]+$/, ""));
+    if (fileName) names.set(photoId, fileName);
+  }
+
+  function renderEmpty() {
+    emptyEl.hidden = Boolean(current || auxRows.size || !unfinishedEl.hidden || !reconcileEl.hidden);
+  }
+
+  function noticeBatchFailure(batchId) {
+    if (current?.kind !== "export" || current.batchId !== batchId) return;
+    stopBtn.hidden = true;
+    batchProgress.hidden = true;
+    batchEl.dataset.phase = "attention";
+    batchStatus.textContent = "导出中断，请查看未完成队列。";
+    void loadUnfinished().catch(reportError);
   }
 
   /** UI03 D4：把一批权威回执投影到固定任务区；后台刷新不移动焦点。 */
@@ -36,15 +56,41 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
       generation: seen,
       projected,
     };
-    panel.hidden = false;
+    batchEl.hidden = false;
+    batchTitle.textContent = kind === "sync" ? "同步调整" : "导出照片";
+    const waiting = projected.rows.filter((row) => row.status === "running" || row.status === "pending").length;
+    const processed = projected.rows.length - waiting;
+    const failed = projected.rows.filter((row) => row.status === "failed").length;
+    const stopped = projected.rows.filter((row) => row.status === "cancelled" || row.status === "notRun").length;
+    const complete = projected.rows.filter((row) => row.status === "published" || row.status === "saved").length;
+    const unit = kind === "sync" ? "已保存" : "已导出";
+    batchStatus.textContent = projected.done
+      ? `${unit} ${complete} 张${failed ? ` · ${failed} 张失败` : ""}${stopped ? ` · ${stopped} 张未执行` : ""}`
+      : `已处理 ${processed} / ${projected.rows.length}`;
+    batchEl.dataset.phase = projected.done
+      ? (failed || stopped ? "attention" : "done")
+      : "running";
+    batchProgress.hidden = projected.done;
+    batchProgress.max = Math.max(1, projected.rows.length);
+    batchProgress.value = processed;
+    if (projected.done && !panel.hidden) void loadUnfinished().catch(reportError);
+    renderEmpty();
     rowsEl.replaceChildren();
     for (const row of projected.rows) {
       const line = doc.createElement("div");
       line.className = "task-row";
+      line.dataset.status = row.status;
+      line.setAttribute?.("role", "listitem");
       const name = doc.createElement("span");
       name.className = "task-name";
-      name.textContent = `${row.name}：${row.label}`;
-      line.append(name);
+      name.textContent = row.name;
+      name.title = row.name;
+      const badge = doc.createElement("span");
+      badge.className = "task-status";
+      badge.textContent = row.status === "published" ? "已导出"
+        : row.status === "failed" ? "失败" : row.label;
+      if (row.reason) badge.title = row.reason;
+      line.append(name, badge);
       if (row.retryable) {
         const retry = doc.createElement("button");
         retry.textContent = "换目录重试";
@@ -88,6 +134,7 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
       if (!acceptsResult(batch, { batchId, generation: seen })) return;
       show({ kind: "export", batch, generation: seen });
       if (!batch.done) timer = setTimeout(tick, 300);
+      else void loadUnfinished().catch(reportError);
     };
     timer = setTimeout(tick, 200);
   }
@@ -99,6 +146,7 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     const queues = result?.queues ?? [];
     unfinishedEl.replaceChildren();
     unfinishedEl.hidden = queues.length === 0;
+    renderEmpty();
     for (const queue of queues) {
       const line = doc.createElement("div");
       line.className = "task-row";
@@ -113,6 +161,11 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
         invoke("prod_export_continue", { batchId: queue.batchId })
           .then((result) => {
             status(`已继续导出批次 #${result?.batchId ?? ""}`);
+            const id = result?.batchId;
+            if (id != null) {
+              show({ kind: "export", batch: { batchId: id, done: false, items: [] }, generation });
+              refreshAfterRetry(id, generation);
+            }
             return loadUnfinished();
           })
           .catch(reportError);
@@ -128,14 +181,20 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
       .catch(reportError);
   });
 
-  openBtn.addEventListener("click", () => {
-    panel.hidden = false;
-    openBtn.focus();
-    void loadUnfinished().catch(reportError);
-  });
-  closeBtn.addEventListener("click", () => {
-    panel.hidden = true;
-    openBtn.focus();
+  function setOpen(open) {
+    panel.hidden = !open;
+    openBtn.setAttribute?.("aria-expanded", String(open));
+    (open ? closeBtn : openBtn).focus();
+    if (open) void loadUnfinished().catch(reportError);
+  }
+  openBtn.addEventListener("click", () => setOpen(panel.hidden));
+  progressButton?.addEventListener("click", () => setOpen(true));
+  closeBtn.addEventListener("click", () => setOpen(false));
+  panel.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !event.isComposing) {
+      event.stopPropagation();
+      setOpen(false);
+    }
   });
   stopBtn.addEventListener("click", () => {
     if (!current || current.kind === "sync") return;
@@ -201,6 +260,7 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
       }
     }
     auxEl.hidden = auxRows.size === 0;
+    renderEmpty();
   }
 
   return {
@@ -211,6 +271,8 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     generation: () => generation,
     current: () => current,
     loadUnfinished,
+    renderEmpty,
+    noticeBatchFailure,
     reportError,
   };
 }

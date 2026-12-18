@@ -66,11 +66,13 @@ export function createCurationPanel({
     for (const b of el.facets) b.setAttribute("aria-pressed", "false");
     if (el.search) el.search.value = "";
     onQueryChange?.({ clear: true });
+    el.search?.focus();
   });
 
   /** 渲染活动条件 chips（逐项可移除）。 */
   function renderConditions(conditions, onRemove) {
     if (!el.conditions) return;
+    if (el.clear) el.clear.disabled = conditions.length === 0;
     el.conditions.replaceChildren();
     for (const cond of conditions) {
       const chip = doc.createElement("button");

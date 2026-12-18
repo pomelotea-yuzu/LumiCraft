@@ -231,23 +231,6 @@ const PANEL_LABELS: [(&str, &str); 14] = [
 /// 画质两项的中文名（C08）：独立于基础十四项，不进 `C05_KEYS`。
 const QUALITY_LABELS: [(&str, &str); 2] = [("detail.sharpen", "锐化"), ("detail.denoise", "降噪")];
 
-/// 三个圆盘：横轴、纵轴各两项（设计 §2）。
-struct DiscSpec {
-    id: &'static str,
-    title: &'static str,
-    x_key: &'static str,
-    x_negative: &'static str,
-    x_positive: &'static str,
-    y_key: &'static str,
-    y_negative: &'static str,
-    y_positive: &'static str,
-}
-
-// UI05/3.1：移除三个双轴圆盘。六个参数（色温/曝光/高光/阴影/自然饱和度/对比度）
-// 仍在 PANEL_GROUPS 中以独立滑杆+数值呈现，旧版本已有值直接显示。保留空规格让
-// 协议字段稳定（前端 panelModel 要求 discs 为数组），不下发任何圆盘 UI。
-const PANEL_DISCS: [DiscSpec; 0] = [];
-
 fn label_of(key: &str) -> &'static str {
     PANEL_LABELS
         .iter()
@@ -256,7 +239,7 @@ fn label_of(key: &str) -> &'static str {
         .map_or("", |(_, label)| *label)
 }
 
-/// 右栏规格：分组、滑块、圆盘与源适用性全部由 Rust 定义，前端只消费。
+/// 右栏参数的分组、值域、单位和适用来源由服务提供。
 fn panel_specs(source: SourceKind) -> serde_json::Value {
     use lumicraft_core::{Applicability, ParamUnit};
     let mut groups = Vec::new();
@@ -286,26 +269,6 @@ fn panel_specs(source: SourceKind) -> serde_json::Value {
         }
         groups.push(json!({"id": id, "title": title, "items": items}));
     }
-    let discs: Vec<serde_json::Value> = PANEL_DISCS
-        .iter()
-        .map(|disc| {
-            json!({
-                "id": disc.id,
-                "title": disc.title,
-                "x": {
-                    "key": disc.x_key,
-                    "negative": disc.x_negative,
-                    "positive": disc.x_positive,
-                },
-                "y": {
-                    "key": disc.y_key,
-                    "negative": disc.y_negative,
-                    "positive": disc.y_positive,
-                },
-            })
-        })
-        .collect();
-    // 局部作用域只开放三项；前端按实际作用域取控件规格，不另抄一份值域。
     let local: Vec<serde_json::Value> = lumicraft_core::LOCAL_PARAM_KEYS
         .iter()
         .map(|key| {
@@ -326,7 +289,7 @@ fn panel_specs(source: SourceKind) -> serde_json::Value {
             SourceKind::Raw => "raw",
         },
         "groups": groups,
-        "discs": discs,
+        "discs": [],
         "local": local,
         "lightColor": light_color_spec(),
     })

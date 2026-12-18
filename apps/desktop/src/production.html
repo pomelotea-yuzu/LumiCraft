@@ -3,7 +3,6 @@
 <head>
   <meta charset="utf-8" />
   <title>LumiCraft</title>
-  <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="production.css" />
 </head>
 <body data-theme="light">
@@ -12,40 +11,32 @@
       <!-- V3-03/1.2：品牌标识 + 文件菜单（原型布局） -->
       <span class="brand" aria-hidden="true"><span class="brand-mark">✦</span><span class="brand-name">lumi<span>craft</span></span></span>
       <div class="file-menu-wrap" id="file-menu-wrap">
-        <button id="file-menu-btn" class="tb-btn-file" type="button" aria-expanded="false">文件 <span class="caret">▾</span></button>
-        <div class="menu" id="file-menu" role="menu">
-          <button id="open" role="menuitem">打开照片…</button>
-          <button id="open-group" role="menuitem">打开多张…</button>
-          <button id="open-folder" role="menuitem">打开文件夹…</button>
-          <button id="project-open" role="menuitem" title="打开本机已存项目">打开项目…</button>
-          <button id="project-save" role="menuitem" title="把当前组另存为项目" hidden>保存为项目…</button>
+        <button id="file-menu-btn" class="tb-btn-file" type="button" aria-controls="file-menu" aria-expanded="false">文件 <span class="caret">▾</span></button>
+        <div class="menu" id="file-menu">
+          <button id="open">打开照片…</button>
+          <button id="open-group">打开多张…</button>
+          <button id="open-folder">打开文件夹…</button>
+          <button id="project-open" title="打开本机已存项目">打开项目…</button>
+          <button id="project-save" title="把当前组另存为项目" hidden>保存为项目…</button>
+          <button id="backup-open">备份与恢复…</button>
+          <button id="model-open">本机模型…</button>
+          <button id="theme">切换暗色</button>
         </div>
       </div>
-      <!-- 备份与恢复保持常驻可达（design 1.2：备份入口仍可用），不依赖菜单展开。 -->
-      <button id="backup-open" class="tb-btn-file" title="备份或恢复本机已保存的编辑">备份与恢复…</button>
-      <!-- V3-13/1.6：本机模型常驻入口，无照片也能查看离线能力。 -->
-      <button id="model-open" class="tb-btn-file" title="查看本机模型用途、来源、版本与离线状态">本机模型…</button>
-      <span id="file-name" hidden><span class="saved-dot" id="file-saved-dot"></span><span id="file-title"></span></span>
     </div>
-    <!-- UI05/2.1：中间改为工作区导航（选片/修图），复用既有 grid-open-top 与 grid-back 入口 -->
-    <nav id="workspace-nav" role="tablist" aria-label="工作区">
-      <button id="ws-cull" type="button" role="tab" aria-selected="false" title="打开选片网格">选片</button>
-      <button id="ws-edit" type="button" role="tab" aria-selected="true" title="回到修图大图">修图</button>
+    <!-- 工作区切换 -->
+    <nav id="workspace-nav" role="group" aria-label="工作区">
+      <button id="ws-cull" type="button" aria-pressed="false" title="打开选片网格">选片</button>
+      <button id="ws-edit" type="button" aria-pressed="true" title="回到修图">修图</button>
     </nav>
     <div class="tb-group tb-right">
-      <button id="compare" data-active="0" title="看原图（前）">前</button>
-      <button id="view-direct" hidden title="临时查看配对 JPEG 的相机直出（不改变编辑文件）" aria-label="看直出">看直出</button>
-      <button id="undo" title="⌘Z" aria-label="撤销">撤销</button>
-      <button id="redo" title="⇧⌘Z" aria-label="重做">重做</button>
-      <button id="grid-open-top" title="打开选片网格" aria-label="选片" hidden>选片</button>
-      <button id="task-open" title="查看当前或最近的同步／导出任务" aria-label="任务">任务<span class="badge" id="task-badge" hidden></span></button>
-      <button id="tool-find" title="查找工具（⌘K）" aria-label="查找工具">查找</button>
-      <button id="focus-toggle" aria-pressed="false" title="专注查看（隐藏面板，保留退出入口）" aria-label="专注查看">专注</button>
-      <button id="theme" title="切换亮色／暗色外观">暗色</button>
-      <button id="export-open" class="primary-cta" aria-label="导出…">导出 <span class="caret">▾</span></button>
+      <button id="undo" title="撤销（⌘Z）" aria-label="撤销" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3 3 6l3 3M3 6h6a3.5 3.5 0 0 1 0 7H6"/></svg></button>
+      <button id="redo" title="重做（⇧⌘Z）" aria-label="重做" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3 3 3-3 3m3-3H7a3.5 3.5 0 0 0 0 7h3"/></svg></button>
+      <button id="task-open" title="后台任务" aria-label="任务" aria-controls="task-panel" aria-expanded="false" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4h8M6 8h8M6 12h8M2 4h.1M2 8h.1M2 12h.1"/></svg><span class="badge" id="task-badge" hidden></span></button>
+      <button id="export-open" class="primary-cta" aria-label="导出…">导出</button>
     </div>
   </header>
-  <!-- V3-02：版本与历史浮层，列出保存点与近期步骤并可回到某步 -->
+  <main>
   <section id="history-panel" hidden aria-label="版本与历史">
     <header>
       <strong>版本与历史</strong>
@@ -64,7 +55,6 @@
       <div id="history-steps" role="list"></div>
     </div>
   </section>
-  <main>
     <section id="variant-pair" data-open="0" aria-label="并排比较">
       <div id="compare-toolbar">
         <label>左 <select id="compare-left" aria-label="比较左侧方案"></select></label>
@@ -77,21 +67,31 @@
       <section><header><strong id="variant-right-name">—</strong><button id="variant-choose-right">用这侧续修</button></header><canvas id="variant-right-canvas"></canvas></section>
     </section>
     <section id="stage-wrap" data-tool="view">
+      <div id="stage-header">
+        <span id="file-name" hidden><span class="saved-dot" id="file-saved-dot"></span><span id="file-title"></span></span>
+        <div id="variant-bar" hidden>
+          <select id="variant-select" aria-label="当前原片的方案"></select>
+          <button id="history-open" aria-pressed="false" title="查看命名版本、保存点与近期历史">版本与历史</button>
+        </div>
+        <div class="stage-header-actions">
+          <button id="compare" data-active="0" title="查看原图">看原图</button>
+          <button id="view-direct" hidden title="临时查看配对 JPEG 的相机直出" aria-label="看直出">看直出</button>
+          <details class="action-menu" id="variant-actions" hidden>
+            <summary>对照与版本 <span aria-hidden="true">▾</span></summary>
+            <div>
+              <button id="split-compare-open" aria-pressed="false">分割对照</button>
+              <button id="variant-compare" aria-pressed="false">并排比较</button>
+              <button id="variant-save-as">另存方案…</button>
+            </div>
+          </details>
+          <button id="focus-toggle" title="专注查看" aria-pressed="false" aria-label="专注查看" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="enter-focus" d="M6 2H2v4m8-4h4v4M2 10v4h4m8-4v4h-4"/><path class="exit-focus" d="M1 6h5V1m4 0v5h5M1 10h5v5m4 0v-5h5"/></svg></button>
+          <button id="panel-expand" class="icon-button" aria-controls="panel" aria-expanded="true" aria-label="收起调整" title="收起调整"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M10 3v10"/><path class="panel-chevron" d="m5 6 2 2-2 2"/></svg></button>
+        </div>
+      </div>
       <div id="stage-main">
       <div id="stage">
         <canvas id="view-canvas"></canvas>
         <canvas id="overlay"></canvas>
-        <!-- V3-03/1.2：方案条改为画面左上浮动 pill（原型 variant-pill），id 与绑定不变 -->
-        <div id="variant-bar" class="float-pill variant-pill" hidden>
-          <select id="variant-select" aria-label="当前原片的方案"></select>
-          <span class="pill-div"></span>
-          <button id="variant-save-as">另存方案…</button>
-          <span class="pill-div"></span>
-          <button id="variant-compare" aria-pressed="false">并排比较</button>
-          <button id="history-open" aria-pressed="false" title="查看命名版本、保存点与近期历史">版本与历史</button>
-          <span class="pill-div"></span>
-          <button id="split-compare-open" aria-pressed="false" title="同图分割对照：原图／修改前 与当前拖线比较">分割对照</button>
-        </div>
         <!-- V3-03/2.2：同图分割对照——左基准右当前，可拖动分界线；按住 \ 临时查看单侧 -->
         <div id="split-compare" data-open="0" aria-label="分割对照" hidden>
           <div id="split-toolbar">
@@ -110,12 +110,14 @@
           <canvas id="split-current-canvas" hidden></canvas>
         </div>
         <div id="blank" hidden>
-          <p class="blank-title">打开一张照片开始编辑</p>
-          <button id="blank-open">打开照片…</button>
+          <h1 class="blank-title">打开照片开始工作</h1>
+          <div class="blank-primary">
+            <button id="blank-open">打开照片…</button>
+            <button id="blank-open-folder">打开文件夹…</button>
+          </div>
           <div class="blank-group">
             <button id="blank-open-group">打开多张…</button>
-            <button id="blank-open-folder">打开文件夹…</button>
-            <button id="blank-project-open">项目…</button>
+            <button id="blank-project-open">打开项目…</button>
             <button id="blank-reconnect">重连原片…</button>
             <button id="blank-recent">最近保存…</button>
             <button id="blank-backup-open">备份与恢复…</button>
@@ -124,20 +126,8 @@
             <div class="recent-open-head">最近使用 <button id="recent-open-clear-hint" hidden>移除选中</button></div>
             <div id="recent-open-items"></div>
           </div>
-          <p class="blank-hint">支持 JPEG、PNG、HEIC、TIFF、WebP、AVIF 与实测通过的 RAW</p>
+          <p class="blank-hint">支持 JPEG、PNG、HEIC、TIFF、WebP、AVIF 和常见 RAW 格式</p>
         </div>
-        <!-- V3-03/1.2+2.1：画面上浮动条（原型 zoom pill），− / 标签 / ＋ 接真实适窗/100% 切换 -->
-        <div id="view-toggle" class="float-pill zoom-pill">
-          <button id="view-out" aria-label="缩小视图" title="适窗">−</button>
-          <button id="view-fit" data-view-tab="fit" data-active="1" aria-label="适窗视图">适窗</button>
-          <input id="zoom-input" class="zoom-input" type="text" inputmode="decimal" aria-label="缩放倍率" title="输入倍率，回车确认" value="100%" />
-          <button id="view-100" data-view-tab="full100" aria-label="100% 视图">100%</button>
-          <button id="view-in" aria-label="放大视图" title="放大">＋</button>
-          <button id="color-info-open" title="查看文件声明与实际色彩解释" aria-label="文件与色彩">文件与色彩</button>
-        </div>
-        <!-- V3-03/1.2：收起后的文字入口——右栏/照片带收起时仍可展开 -->
-        <button id="panel-expand" class="edge-entry" aria-label="展开调整栏" hidden>展开调整</button>
-        <button id="strip-expand" class="edge-entry strip-entry" aria-label="展开照片带" hidden>展开照片带</button>
         <div id="color-info-panel" role="dialog" aria-label="文件与色彩" hidden>
           <div class="color-info-head">
             <strong>文件与色彩</strong>
@@ -172,50 +162,83 @@
         </div>
       </section>
       </div>
+      <div id="stage-footer">
+        <button id="strip-expand" aria-controls="workspace-bar" aria-expanded="true" hidden>收起照片带</button>
+        <div id="view-toggle" aria-label="画布视图">
+          <div class="zoom-control" role="group" aria-label="缩放">
+            <button id="view-fit" data-view-tab="fit" data-active="1" aria-pressed="true" aria-label="适窗视图">适窗</button>
+            <button id="view-100" data-view-tab="full100" aria-pressed="false" aria-label="100% 视图" title="实际像素（100%）">1:1</button>
+            <span class="zoom-divider" aria-hidden="true"></span>
+            <button id="view-out" title="缩小" aria-label="缩小视图" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
+            <input id="zoom-input" class="zoom-input" type="text" inputmode="decimal" aria-label="缩放倍率" title="输入倍率，回车确认" />
+            <button id="view-in" title="放大" aria-label="放大视图" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M8 3v10"/></svg></button>
+          </div>
+          <button id="color-info-open" title="查看文件声明与实际色彩解释" aria-label="文件与色彩">文件与色彩</button>
+        </div>
+      </div>
       <!-- C09 组图工作区：照片条与网格共用同一组卡片状态 -->
       <div id="workspace-bar" hidden>
-        <button id="photo-prev" title="上一张">‹</button>
+        <button id="photo-prev" aria-label="上一张" title="上一张" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button>
         <div id="strip-slot" role="list" aria-label="星标照片栏"></div>
-        <button id="photo-next" title="下一张">›</button>
+        <button id="photo-next" aria-label="下一张" title="下一张" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg></button>
         <span id="selected-count">已选 0 张</span>
         <button id="sync-open" title="把当前照片的所选调整同步到勾选照片">同步…</button>
         <button id="sync-stop" hidden>停止剩余</button>
         <button id="selected-clear">清空</button>
         <button id="grid-open" aria-label="展开选图">展开选图</button>
       </div>
+    </section>
       <div id="grid-view" hidden>
         <div class="grid-head">
-          <div class="culling-workspace-title"><strong>选片</strong><span id="grid-count">已选 0 张</span></div>
-          <button id="grid-filter" aria-pressed="false">只看星标</button>
-          <button id="grid-density" aria-label="网格密度">9 张/屏</button>
-          <button id="grid-compare" aria-pressed="false">双图比较</button>
-          <button id="multi-compare" aria-pressed="false" title="多选照片进入并排比较">多图比较</button>
-          <button id="culling-open" aria-pressed="false" title="按当前组图给出可忽略的选片建议">辅助选片</button>
-          <button id="photo-set-open" title="命名组图：保存顺序与版本">组图…</button>
-          <button id="grid-back">返回大图</button>
+          <div class="culling-workspace-title"><strong id="grid-source">选片</strong><span id="grid-count">已选 0 张</span></div>
+          <div class="grid-head-actions">
+            <button id="curation-toggle" aria-controls="curation-bar" aria-expanded="false">来源与筛选</button>
+            <div class="grid-action-group" role="group" aria-label="网格显示">
+              <button id="grid-filter" aria-pressed="false">只看星标</button>
+              <button id="grid-density" aria-label="网格密度">9 张/屏</button>
+            </div>
+            <div class="grid-action-group" role="group" aria-label="照片比较">
+              <button id="grid-compare" aria-pressed="false">双图比较</button>
+              <button id="multi-compare" aria-pressed="false" title="多选照片进入并排比较">多图比较</button>
+            </div>
+            <button id="culling-open" aria-pressed="false" title="按当前组图给出可忽略的选片建议">辅助选片</button>
+            <button id="grid-back">返回大图</button>
+          </div>
         </div>
         <!-- V3-06/1.1：查找、组合筛选、排序与标记条 -->
-        <div id="curation-bar" hidden>
+        <aside id="curation-bar" aria-label="来源与筛选" hidden>
+          <div class="curation-filter-head">
+            <strong>筛选</strong>
+            <button id="curation-clear" aria-label="清除筛选" disabled>清除</button>
+          </div>
           <input id="curation-search" type="search" placeholder="按文件名查找" aria-label="按文件名查找" />
           <span class="curation-facets" role="group" aria-label="标记筛选">
+            <span aria-hidden="true">标记</span>
             <button class="curation-facet" data-facet="flags" data-value="1" aria-pressed="false">初选</button>
             <button class="curation-facet" data-facet="flags" data-value="2" aria-pressed="false">精选</button>
             <button class="curation-facet" data-facet="flags" data-value="3" aria-pressed="false">淘汰</button>
           </span>
           <span class="curation-facets" role="group" aria-label="编辑状态筛选">
+            <span aria-hidden="true">编辑状态</span>
             <button class="curation-facet" data-facet="edited" data-value="edited" aria-pressed="false">已修</button>
             <button class="curation-facet" data-facet="edited" data-value="unedited" aria-pressed="false">未修</button>
           </span>
           <span class="curation-facets" role="group" aria-label="格式筛选">
+            <span aria-hidden="true">文件格式</span>
             <button class="curation-facet" data-facet="formats" data-value="raw" aria-pressed="false">RAW</button>
             <button class="curation-facet" data-facet="formats" data-value="jpeg" aria-pressed="false">JPEG</button>
             <button class="curation-facet" data-facet="formats" data-value="heic" aria-pressed="false">HEIC</button>
           </span>
-          <button id="curation-sort" title="切换按名称/拍摄时间排序">排序：名称</button>
-          <button id="curation-reverse" aria-pressed="false" title="反向排序">⇅</button>
+          <div class="curation-sort-controls" role="group" aria-label="排序">
+            <button id="curation-sort" title="切换按名称/拍摄时间排序">排序：名称</button>
+            <button id="curation-reverse" class="icon-button" aria-pressed="false" aria-label="反向排序" title="反向排序"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 13V3L2 6m3-3 3 3m3-3v10l-3-3m3 3 3-3"/></svg></button>
+          </div>
           <span id="curation-conditions" aria-live="polite"></span>
-          <button id="curation-clear">清除筛选</button>
-        </div>
+          <div class="curation-sets">
+            <button id="photo-set-open">命名组图…</button>
+            <div id="photo-set-sidebar" role="list" aria-label="已保存的组图"></div>
+          </div>
+        </aside>
         <!-- V3-06/1.3：批量标记与撤回 -->
         <div id="mark-bar" hidden aria-live="polite">
           <span id="mark-notice">勾选照片后批量标记</span>
@@ -279,23 +302,24 @@
         <p id="culling-empty" hidden>没有符合当前筛选条件的照片。</p>
         <div id="grid-slot" role="list" aria-label="照片网格"></div>
       </div>
-    </section>
     <aside id="panel" aria-label="调整" hidden>
       <!-- UI05/3.1：八类工具分类入口。id/data-tool-tab 保留原四个，新增四类映射既有
            面板模式与局部子工具，不新拆控制器、不写值，只切换当前工具与作用对象。 -->
-      <div id="tool-tabs" role="tablist" aria-label="工具分类">
-        <button id="tool-view" data-tool-tab="view" data-active="1"><span class="ti">◐</span>光色</button>
-        <button id="tool-develop" data-tool-action="develop"><span class="ti">◑</span>显影</button>
-        <button id="tool-crop" data-tool-tab="crop"><span class="ti">▣</span>构图</button>
-        <button id="tool-local" data-tool-tab="gradient"><span class="ti">◗</span>局部</button>
-        <button id="tool-portrait" data-tool-action="portrait"><span class="ti">☺</span>人像</button>
-        <button id="tool-repair" data-tool-tab="repair"><span class="ti">✚</span>修复</button>
-        <button id="tool-style" data-tool-action="style"><span class="ti">✦</span>风格</button>
-        <button id="tool-layers" data-tool-action="layers"><span class="ti">▤</span>图层</button>
+      <div id="tool-tabs" role="group" aria-label="工具分类">
+        <button id="tool-view" data-label="光色" data-tool-tab="view" data-active="1"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3 5h12M3 9h12M3 13h12M7 3v4M12 7v4M6 11v4"/></svg>光色</button>
+        <button id="tool-develop" data-label="显影" data-tool-action="develop"><svg viewBox="0 0 18 18" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="m4.5 12 3.5-4 2.5 3 2-2.5 2 3.5"/></svg>显影</button>
+        <button id="tool-crop" data-label="构图" data-tool-tab="crop"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M5 2v10a1 1 0 0 0 1 1h10M2 5h10a1 1 0 0 1 1 1v10"/></svg>构图</button>
+        <button id="tool-local" data-label="局部" data-tool-tab="gradient"><svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="6" stroke-dasharray="2 2"/><circle cx="9" cy="9" r="1.5"/></svg>局部</button>
+        <button id="tool-portrait" data-label="人像" data-tool-action="portrait"><svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="6" r="3"/><path d="M3.5 15.5a5.5 5.5 0 0 1 11 0"/></svg>人像</button>
+        <button id="tool-repair" data-label="修复" data-tool-tab="repair"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="m4 11 7-7a2.1 2.1 0 0 1 3 3l-7 7a2.1 2.1 0 0 1-3-3Zm3-3 3 3M3 4h3M4.5 2.5v3"/></svg>修复</button>
+        <button id="tool-style" data-label="风格" data-tool-action="style"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="m9 2 1.5 4.5L15 8l-4.5 1.5L9 14l-1.5-4.5L3 8l4.5-1.5L9 2Zm5 10v4m-2-2h4"/></svg>风格</button>
+        <button id="tool-layers" data-label="图层" data-tool-action="layers"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="m9 2 6.5 4L9 10 2.5 6 9 2ZM2.5 9.2 9 13l6.5-3.8M2.5 12.4 9 16l6.5-3.6"/></svg>图层</button>
       </div>
       <div id="panel-body">
+      <button id="tool-find" type="button" aria-label="查找工具">查找工具 <kbd>⌘K</kbd></button>
+      <h2 id="panel-title">光色</h2>
       <div id="panel-home">
-        <div id="panel-mode-tabs" role="tablist" aria-label="右栏模式">
+        <div id="panel-mode-tabs" hidden>
           <button id="panel-mode-adjust" data-active="1">调整</button>
           <button id="panel-mode-style">风格</button>
           <button id="panel-mode-layers">图层</button>
@@ -305,7 +329,7 @@
             <legend>照片合成</legend>
             <div class="tool-row">
               <label><input id="layers-enabled" type="checkbox" /> 启用合成栈</label>
-              <button id="layers-diagnose" type="button">诊断素材</button>
+              <button id="layers-diagnose" type="button">检查素材</button>
             </div>
             <div class="tool-row">
               <button id="layers-template-photo-card" type="button">试用「照片卡片」</button>
@@ -321,13 +345,17 @@
           </fieldset>
         </div>
         <div id="panel-adjust">
-          <fieldset class="tool-group" id="histogram-box">
-            <legend>明暗分布</legend>
-            <canvas id="histogram-canvas" width="240" height="80" aria-label="亮度与 RGB 直方图"></canvas>
+          <section id="histogram-box" aria-label="直方图与端点">
+            <div class="histogram-head">
+              <label><input id="histogram-toggle" type="checkbox" checked aria-label="显示直方图" />直方图</label>
+              <label><input id="endpoint-toggle" type="checkbox" aria-label="显示黑白端点提示" />黑白端点</label>
+            </div>
+            <div id="histogram-plot">
+              <canvas id="histogram-canvas" width="560" height="144" aria-label="亮度与 RGB 直方图，按平方根刻度显示"></canvas>
+              <div class="histogram-scale"><span>阴影</span><span title="柱高按归一化计数的平方根显示">平方根刻度</span><span>高光</span></div>
+            </div>
             <p id="histogram-note" class="tool-hint">工作图 sRGB SDR 参考</p>
-            <label class="param-row"><input id="histogram-toggle" type="checkbox" checked aria-label="显示直方图" /><span class="param-name">直方图</span></label>
-            <label class="param-row"><input id="endpoint-toggle" type="checkbox" aria-label="显示黑白端点提示" /><span class="param-name">高光／阴影端点</span></label>
-          </fieldset>
+          </section>
           <div id="adjust-slot"></div>
           <details class="fold" id="curve-fold">
             <summary>曲线</summary>
@@ -395,6 +423,54 @@
             </div>
             <p id="lut-hint" class="tool-hint" hidden></p>
           </fieldset>
+          <fieldset id="film-box" class="tool-group">
+            <legend>胶片效果</legend>
+            <p id="film-trial-hint" class="tool-hint" hidden>试用 LUT／预设时先「应用」或「取消」，再调胶片效果。</p>
+            <div class="tool-row film-row" data-film="texture">
+              <label><input id="film-texture-on" class="film-on" type="checkbox" /> 胶片质感</label>
+              <input id="film-texture" class="film-strength" type="range" min="0" max="100" step="1" value="35" aria-label="胶片质感强度" />
+              <output id="film-texture-out">35</output>
+              <button id="film-texture-reset" class="film-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="tool-row film-row" data-film="grain">
+              <label><input id="film-grain-on" class="film-on" type="checkbox" /> 颗粒</label>
+              <input id="film-grain" class="film-strength" type="range" min="0" max="100" step="1" value="25" aria-label="颗粒强度" />
+              <output id="film-grain-out">25</output>
+              <button id="film-grain-reset" class="film-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="tool-row film-row" data-film="glow">
+              <label><input id="film-glow-on" class="film-on" type="checkbox" /> 辉光</label>
+              <input id="film-glow" class="film-strength" type="range" min="0" max="100" step="1" value="30" aria-label="辉光强度" />
+              <output id="film-glow-out">30</output>
+              <button id="film-glow-reset" class="film-reset" type="button" disabled>复位</button>
+            </div>
+            <p id="film-status" class="tool-hint" hidden></p>
+          </fieldset>
+          <fieldset id="lens-box" class="tool-group">
+            <legend>镜头虚化</legend>
+            <p id="lens-hint" class="tool-hint" hidden></p>
+            <div class="tool-row">
+              <button id="lens-estimate" type="button">估计深度</button>
+              <button id="lens-confirm" type="button" disabled>应用焦点</button>
+              <button id="lens-cancel" type="button" disabled>取消</button>
+            </div>
+            <div class="tool-row">
+              <label><input id="lens-on" type="checkbox" /> 启用虚化</label>
+              <input id="lens-strength" type="range" min="0" max="100" step="1" value="50" aria-label="虚化强度" />
+              <output id="lens-output">50</output>
+            </div>
+            <p id="lens-status" class="tool-hint" hidden></p>
+          </fieldset>
+          <div id="preset-trial-bar" hidden>
+            <span id="preset-trial-name">试用中</span>
+            <button id="preset-trial-switch">换项</button>
+            <button id="preset-trial-cancel">取消</button>
+            <button id="preset-apply">应用</button>
+          </div>
+        </div>
+      </div>
+      <div id="panel-develop" hidden>
+        <p id="develop-unavailable" class="tool-hint">这张照片没有 RAW 显影参数。锐化和降噪可在光色中调整。</p>
           <fieldset id="raw-develop-box" class="tool-group" hidden>
             <legend>显影</legend>
             <p class="develop-meta">显影来源 <span id="raw-develop-decoder"></span></p>
@@ -455,51 +531,6 @@
               <p class="tool-hint develop-limit" hidden></p>
             </div>
           </fieldset>
-          <fieldset id="film-box" class="tool-group">
-            <legend>胶片效果</legend>
-            <p id="film-trial-hint" class="tool-hint" hidden>试用 LUT／预设时先「应用」或「取消」，再调胶片效果。</p>
-            <div class="tool-row film-row" data-film="texture">
-              <label><input id="film-texture-on" class="film-on" type="checkbox" /> 胶片质感</label>
-              <input id="film-texture" class="film-strength" type="range" min="0" max="100" step="1" value="35" aria-label="胶片质感强度" />
-              <output id="film-texture-out">35</output>
-              <button id="film-texture-reset" class="film-reset" type="button" disabled>复位</button>
-            </div>
-            <div class="tool-row film-row" data-film="grain">
-              <label><input id="film-grain-on" class="film-on" type="checkbox" /> 颗粒</label>
-              <input id="film-grain" class="film-strength" type="range" min="0" max="100" step="1" value="25" aria-label="颗粒强度" />
-              <output id="film-grain-out">25</output>
-              <button id="film-grain-reset" class="film-reset" type="button" disabled>复位</button>
-            </div>
-            <div class="tool-row film-row" data-film="glow">
-              <label><input id="film-glow-on" class="film-on" type="checkbox" /> 辉光</label>
-              <input id="film-glow" class="film-strength" type="range" min="0" max="100" step="1" value="30" aria-label="辉光强度" />
-              <output id="film-glow-out">30</output>
-              <button id="film-glow-reset" class="film-reset" type="button" disabled>复位</button>
-            </div>
-            <p id="film-status" class="tool-hint" hidden></p>
-          </fieldset>
-          <fieldset id="lens-box" class="tool-group">
-            <legend>镜头虚化</legend>
-            <p id="lens-hint" class="tool-hint" hidden></p>
-            <div class="tool-row">
-              <button id="lens-estimate" type="button">估计深度</button>
-              <button id="lens-confirm" type="button" disabled>应用焦点</button>
-              <button id="lens-cancel" type="button" disabled>取消</button>
-            </div>
-            <div class="tool-row">
-              <label><input id="lens-on" type="checkbox" /> 启用虚化</label>
-              <input id="lens-strength" type="range" min="0" max="100" step="1" value="50" aria-label="虚化强度" />
-              <output id="lens-output">50</output>
-            </div>
-            <p id="lens-status" class="tool-hint" hidden></p>
-          </fieldset>
-          <div id="preset-trial-bar" hidden>
-            <span id="preset-trial-name">试用中</span>
-            <button id="preset-trial-switch">换项</button>
-            <button id="preset-trial-cancel">取消</button>
-            <button id="preset-apply">应用</button>
-          </div>
-        </div>
       </div>
       <div id="panel-tool" hidden>
         <button id="tool-back">← 返回调整</button>
@@ -826,10 +857,10 @@
     <span id="status">尚未打开照片</span>
     <span class="spacer"></span>
     <span id="error"></span>
-    <span id="export-task" data-open="0">
-      <span id="export-task-text"></span>
-      <button id="export-task-cancel">取消导出</button>
-    </span>
+    <button id="export-task" type="button" class="export-progress" data-open="0" aria-controls="task-panel">
+      <span id="export-task-text" role="status"></span>
+      <progress id="export-task-progress" aria-label="后台导出进度" hidden></progress>
+    </button>
     <button id="refresh" data-dev hidden>诊断</button>
     <span id="leave" data-open="0">
       <span id="leave-text">有编辑尚未保存</span>
@@ -847,34 +878,40 @@
     <div id="diag" data-dev hidden></div>
   </footer>
   <!-- C11 导出对话框：同一面板确认范围、格式、尺寸与目的地 -->
-  <div id="export-dialog" hidden>
+  <div id="export-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="导出照片" hidden>
     <div class="dlg-card export-card">
-      <p class="dlg-title">导出照片</p>
+      <header class="export-heading"><h2 class="dlg-title">导出照片</h2><button id="export-dismiss" type="button" class="icon-button" aria-label="关闭导出" title="关闭导出"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M4 12l8-8"/></svg></button></header>
       <div class="export-grid">
       <div class="export-settings">
-      <div class="dlg-formats" role="radiogroup" aria-label="导出范围">
+      <fieldset class="export-section dlg-formats" aria-label="导出范围">
+        <legend>范围</legend>
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-current" value="current" checked /> 当前</span><em>1 张</em></label>
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-selected" value="selected" /> 所选</span><em id="export-scope-selected-count">0 张</em></label>
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-all" value="all" /> 整组</span><em id="export-scope-all-count">0 张</em></label>
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-stars" value="stars" /> 导出星标</span><em id="export-scope-stars-count">0 张</em></label>
-      </div>
-      <div class="dlg-formats" role="radiogroup" aria-label="导出格式">
+      </fieldset>
+      <fieldset class="export-section dlg-formats" aria-label="导出格式">
+        <legend>格式</legend>
         <label class="fmt"><span><input type="radio" name="export-format" value="png" checked /> PNG</span><em>无损</em></label>
         <label class="fmt"><span><input type="radio" name="export-format" value="jpeg" /> JPEG</span><em>有损</em></label>
-      </div>
-      <div class="dlg-formats" role="radiogroup" aria-label="导出尺寸">
+      </fieldset>
+      <fieldset class="export-section dlg-formats" aria-label="导出尺寸">
+        <legend>尺寸</legend>
         <label class="fmt"><span><input type="radio" name="export-size" value="original" checked /> 原尺寸</span><em>不缩</em></label>
         <label class="fmt"><span><input type="radio" name="export-size" value="fit2048" /> 长边 2048</span><em>等比</em></label>
-      </div>
+      </fieldset>
+      <details class="fold export-advanced">
+      <summary>高级设置</summary>
       <!-- V3-10：可设最大长边、命名编号与隐私白名单 -->
       <div class="dlg-row">
         <label for="export-max-edge">最大长边</label>
-        <input type="number" id="export-max-edge" min="64" max="16384" step="1" placeholder="留空用所选档位" />
+        <input type="number" id="export-max-edge" min="64" max="16384" step="1" placeholder="自动" />
       </div>
-      <div class="dlg-formats" role="radiogroup" aria-label="命名方式">
+      <fieldset class="export-section dlg-formats" aria-label="命名方式">
+        <legend>命名</legend>
         <label class="fmt"><span><input type="radio" name="export-naming" value="original" checked /> 原文件名</span><em>加前后缀</em></label>
         <label class="fmt"><span><input type="radio" name="export-naming" value="sequence" /> 连续编号</span><em>按清单顺序</em></label>
-      </div>
+      </fieldset>
       <div class="dlg-row">
         <label for="export-naming-prefix">前缀</label>
         <input type="text" id="export-naming-prefix" placeholder="可留空" />
@@ -886,49 +923,58 @@
         <label><input type="checkbox" id="export-privacy-iso" /> ISO</label>
         <label><input type="checkbox" id="export-privacy-focal" /> 焦距</label>
       </fieldset>
+      </details>
       </div><!-- /.export-settings -->
       <div class="export-review">
       <!-- V3-03/4.1：当前一张的 sRGB SDR 成片预览（不写真文件、不模拟 JPEG 压缩） -->
       <div id="export-preview" hidden aria-label="成片预览">
         <div class="export-preview-head"><strong>成片预览</strong><span id="export-preview-meta">sRGB · SDR</span></div>
-        <canvas id="export-preview-canvas" aria-label="成片预览画面"></canvas>
+        <div class="export-canvas"><canvas id="export-preview-canvas" hidden aria-label="成片预览画面"></canvas></div>
         <p id="export-preview-note" class="dlg-note"></p>
       </div>
       <p class="dlg-note" id="export-note"></p>
       <div id="export-manifest" hidden aria-label="逐图确认清单"></div>
-      <p class="dlg-note" id="export-location" hidden aria-label="所选位置"></p>
       </div><!-- /.export-review -->
       </div><!-- /.export-grid -->
       <div class="dlg-actions">
+        <p class="dlg-note" id="export-location" hidden aria-label="所选位置"></p>
         <button id="export-cancel">取消</button>
         <button id="export-pick-dir">选择文件夹…</button>
         <button id="export-start" disabled>导出</button>
       </div>
     </div>
   </div>
-  <div id="export-result" hidden>
-    <span id="export-result-text"></span>
-    <button id="export-batch-stop" hidden>停止余项</button>
-    <button id="export-batch-retry" hidden>替代目录重试</button>
-  </div>
-  <!-- UI03 D4：固定的非模态任务入口结果区；后台刷新不抢焦点。 -->
-  <div id="task-panel" hidden aria-label="任务结果">
-    <div id="task-aux" aria-label="辅助任务（检查与下载）"></div>
-    <div id="task-rows"></div>
-    <div class="task-actions">
-      <button id="task-close">收起</button>
-      <button id="task-stop" hidden>停止余项</button>
-      <button id="task-undo" hidden>撤销本批</button>
+  <section id="task-panel" hidden aria-label="后台任务">
+    <header class="task-header">
+      <h2 class="task-panel-title">后台任务</h2>
+      <button id="task-close" type="button" class="icon-button" aria-label="收起任务" title="收起任务">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M4 12l8-8"/></svg>
+      </button>
+    </header>
+    <div class="task-content">
+      <p id="task-empty" class="dlg-note">暂无后台任务</p>
+      <section id="task-batch" hidden aria-label="当前或最近的批次">
+        <div class="task-batch-head">
+          <div>
+            <strong id="task-batch-title"></strong>
+            <p id="task-batch-status" class="dlg-note" role="status"></p>
+          </div>
+          <button id="task-stop" hidden>停止剩余</button>
+          <button id="task-undo" hidden>撤销本批</button>
+        </div>
+        <progress id="task-batch-progress" aria-label="批次已处理进度" hidden></progress>
+        <div id="task-rows" role="list" aria-label="批次明细"></div>
+      </section>
+      <div id="task-aux" aria-label="辅助任务（检查与下载）"></div>
+      <div id="task-unfinished" hidden aria-label="未完成导出队列"></div>
+      <div id="export-reconcile" hidden>
+        <div id="export-reconcile-text" class="dlg-note"></div>
+        <button id="export-reconcile-run" hidden>核对并补回执</button>
+      </div>
     </div>
-    <div id="task-unfinished" hidden aria-label="未完成导出队列"></div>
-  </div>
-  <!-- C32 发布核对：无旧批也能显示未闭环的发布尝试 -->
-  <div id="export-reconcile" hidden>
-    <span id="export-reconcile-text"></span>
-    <button id="export-reconcile-run" hidden>核对并补回执</button>
-  </div>
+  </section>
   <!-- C26 方案另存：命名后走 prod_variant_save_as -->
-  <div id="variant-name-dialog" hidden>
+  <div id="variant-name-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="另存方案" hidden>
     <div class="dlg-card">
       <p class="dlg-title">另存方案</p>
       <label>名称
@@ -941,7 +987,7 @@
     </div>
   </div>
   <!-- C10 共用项选择器：同步、命名保存与试用换项都走这一处 -->
-  <div id="c10-dialog" hidden>
+  <div id="c10-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="选择调整项" hidden>
     <div class="dlg-card">
       <p class="dlg-title" id="c10-title">选择调整项</p>
       <p class="dlg-note" id="c10-note"></p>
@@ -954,7 +1000,7 @@
     </div>
   </div>
   <!-- C27 项目列表：本机项目只读列表，打开／定位／保存 -->
-  <div id="photo-set-dialog" hidden>
+  <div id="photo-set-dialog" class="dialog-shell" hidden>
     <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-title">
       <p class="dlg-title" id="photo-set-title">命名组图</p>
       <div id="photo-set-list" role="list" aria-label="组图列表"></div>
@@ -968,7 +1014,7 @@
       </div>
     </div>
   </div>
-  <div id="photo-set-edit-dialog" hidden>
+  <div id="photo-set-edit-dialog" class="dialog-shell" hidden>
     <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-edit-title">
       <p class="dlg-title" id="photo-set-edit-title">编排组图</p>
       <div class="dlg-row">
@@ -994,19 +1040,19 @@
       </div>
     </div>
   </div>
-  <div id="project-dialog" hidden>
+  <div id="project-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="本机项目" hidden>
     <div class="dlg-card">
       <p class="dlg-title">本机项目</p>
       <div id="project-list" role="list" aria-label="项目列表"></div>
       <p class="dlg-note" id="project-note"></p>
       <div class="dlg-actions">
-        <button id="project-dialog-close">关闭</button>
+        <button id="project-dialog-close" data-dialog-cancel>关闭</button>
         <button id="project-save-here">保存当前组为项目…</button>
       </div>
     </div>
   </div>
   <!-- C27 项目命名 -->
-  <div id="project-name-dialog" hidden>
+  <div id="project-name-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="保存为项目" hidden>
     <div class="dlg-card">
       <p class="dlg-title">保存为项目</p>
       <label>名称
@@ -1014,48 +1060,48 @@
       </label>
       <p class="dlg-note" id="project-name-note"></p>
       <div class="dlg-actions">
-        <button id="project-name-cancel">取消</button>
+        <button id="project-name-cancel" data-dialog-cancel>取消</button>
         <button id="project-name-confirm">保存</button>
       </div>
     </div>
   </div>
   <!-- C27 目录重定位结果 -->
-  <div id="project-relocate-dialog" hidden>
+  <div id="project-relocate-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="定位项目文件夹" hidden>
     <div class="dlg-card">
       <p class="dlg-title" id="project-relocate-title">项目文件夹定位结果</p>
       <div id="project-relocate-rows" role="list" aria-label="定位匹配结果"></div>
       <p class="dlg-note" id="project-relocate-note"></p>
       <div class="dlg-actions">
-        <button id="project-relocate-cancel">取消</button>
+        <button id="project-relocate-cancel" data-dialog-cancel>取消</button>
         <button id="project-relocate-confirm">确认定位</button>
         <button id="project-relocate-open">打开项目</button>
       </div>
     </div>
   </div>
   <!-- C27 无项目旧档重连：选旧身份 → 原生选新文件 -->
-  <div id="reconnect-dialog" hidden>
+  <div id="reconnect-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="重连原片" hidden>
     <div class="dlg-card">
       <p class="dlg-title">重连原片</p>
       <div id="reconnect-list" role="list" aria-label="已存编辑的原片"></div>
       <p class="dlg-note" id="reconnect-note"></p>
       <div class="dlg-actions">
-        <button id="reconnect-cancel">取消</button>
+        <button id="reconnect-cancel" data-dialog-cancel>取消</button>
       </div>
     </div>
   </div>
   <!-- V3-02 最近保存：异常退出后辨认从哪一步继续 -->
-  <div id="recent-dialog" hidden>
+  <div id="recent-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="最近保存" hidden>
     <div class="dlg-card">
       <p class="dlg-title">最近保存</p>
       <p class="dlg-note">列出本机实际写入过的修订；未保存的修改不在此列。</p>
       <div id="recent-list" role="list" aria-label="最近保存的版本"></div>
       <p class="dlg-note" id="recent-note"></p>
       <div class="dlg-actions">
-        <button id="recent-cancel">关闭</button>
+        <button id="recent-cancel" data-dialog-cancel>关闭</button>
       </div>
     </div>
   </div>
-  <div id="model-dialog" hidden>
+  <div id="model-dialog" class="dialog-shell" hidden>
     <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="model-dialog-title">
       <header class="model-header">
         <div>
@@ -1083,7 +1129,7 @@
     </div>
   </div>
   <!-- C29 备份与恢复：共用入口，含创建备份、候选摘要与整库覆盖确认 -->
-  <div id="backup-dialog" hidden>
+  <div id="backup-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="备份与恢复" hidden>
     <div class="dlg-card">
       <p class="dlg-title">备份与恢复</p>
       <p class="dlg-note">备份只保存本机已保存的编辑档库，不包含原片与私有素材本体。</p>
@@ -1097,7 +1143,7 @@
     </div>
   </div>
   <!-- C29 恢复候选摘要与一次性确认 -->
-  <div id="backup-confirm-dialog" hidden>
+  <div id="backup-confirm-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="确认恢复" hidden>
     <div class="dlg-card">
       <p class="dlg-title">从备份恢复</p>
       <p class="dlg-note" id="backup-confirm-meta"></p>
@@ -1110,7 +1156,7 @@
     </div>
   </div>
   <!-- V3-03/1.3：⌘K 工具查找——选结果只定位控件，不应用效果 -->
-  <div id="find-dialog" hidden role="dialog" aria-label="查找工具">
+  <div id="find-dialog" class="dialog-shell" hidden role="dialog" aria-modal="true" aria-label="查找工具">
     <div class="dlg-card find-card">
       <p class="dlg-title">查找工具</p>
       <input id="find-input" type="search" placeholder="输入中文名或别名，如「曝光」「色温」" aria-label="查找工具" autocomplete="off" />

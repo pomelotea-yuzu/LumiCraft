@@ -39,11 +39,11 @@ export function createPhotoSetDialog({
 
   function openDialog(dialog, initial) {
     dialog.hidden = false;
-    openTopLayer(dialog, initial ?? dialog.querySelector("button, input"));
+    openTopLayer(dialog, initial ?? dialog.querySelector("button, input"), () => closeDialog(dialog));
   }
   function closeDialog(dialog) {
     dialog.hidden = true;
-    closeTopLayer();
+    closeTopLayer(dialog);
   }
 
   el.close?.addEventListener("click", () => closeDialog(el.dialog));
