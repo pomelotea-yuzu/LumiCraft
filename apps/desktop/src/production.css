@@ -591,10 +591,37 @@
     /* V3-05/3.1：双格式合并卡片的来源标注 */
     .pair-flag { display: block; max-width: 100%; margin-top: 2px; color: var(--gold-text); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .pair-choose-jpeg { display: block; width: 100%; margin-top: 3px; padding: 2px 4px; font-size: 10px; color: var(--gold-text); background: var(--raised); border: 1px solid var(--line); border-radius: 3px; cursor: pointer; }
+    /* UI05/2.2：选片=左侧来源/筛选栏 + 主区网格。筛选条绝对定位到左侧，
+       主区元素右移让位；控件 id 与绑定全保留，data-review 复核态收起左栏。 */
     #grid-view {
       position: absolute; inset: 40px 0 26px var(--panel-w, 0px); z-index: 4;
       background: var(--bg); display: flex; flex-direction: column; padding: 10px 14px;
     }
+    #grid-view > #curation-bar {
+      position: absolute; left: 14px; top: 46px; bottom: 10px; width: 200px; z-index: 1;
+      flex-direction: column; flex-wrap: nowrap; align-items: stretch;
+      margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px;
+      background: var(--surface);
+    }
+    /* 左栏标题：来源与筛选 */
+    #grid-view > #curation-bar::before {
+      content: "来源与筛选"; display: block; font-size: 12px; font-weight: 600;
+      color: var(--gold-text); padding-bottom: 6px; margin-bottom: 4px;
+      border-bottom: 1px solid var(--line);
+    }
+    #curation-bar .curation-facets, #curation-bar #curation-search,
+    #curation-bar #curation-sort, #curation-bar #curation-reverse,
+    #curation-bar #curation-conditions, #curation-bar #curation-clear {
+      width: 100%; flex: none; box-sizing: border-box;
+    }
+    #curation-bar .curation-facets { flex-wrap: wrap; }
+    /* 主区（网格/标记条/辅助选片/复核）右移，给左栏让位 */
+    #grid-view > #mark-bar, #grid-view > #culling-bar,
+    #grid-view > #multi-compare-view, #grid-view > #grid-compare-bar,
+    #grid-view > #culling-empty, #grid-view > #grid-slot { margin-left: 214px; }
+    /* 复核态：比较视图占满，左栏与主区让位取消 */
+    #grid-view[data-review] > #curation-bar { display: none !important; }
+    #grid-view[data-review] > #multi-compare-view { margin-left: 0; }
     .grid-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 12px; }
     /* C22：9/16 两档一屏密度，按内容区可用宽度均分，超出部分仍可滚动。 */
     #grid-slot { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; overflow: auto; align-content: start; }
@@ -1062,6 +1089,10 @@
 #grid-slot .pair-choose-jpeg { width: auto; margin: 0; }
 #culling-empty { color: var(--muted); padding: 16px 0; }
 @media (max-width: 750px) {
+  #grid-view > #curation-bar { width: 156px; padding: 8px; }
+  #grid-view > #mark-bar, #grid-view > #culling-bar,
+  #grid-view > #multi-compare-view, #grid-view > #grid-compare-bar,
+  #grid-view > #culling-empty, #grid-view > #grid-slot { margin-left: 170px; }
   #grid-slot, #grid-slot[data-density="16"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #grid-slot .photo-card .thumb-box { height: clamp(90px, 24cqw, 180px); }
   .compare-toolbar { justify-content: end; }
