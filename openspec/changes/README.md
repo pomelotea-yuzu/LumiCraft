@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（无）
+- [V3-11 · 手动选区与局部调整](2026-12-18-build-manual-masks-and-local-adjustments/proposal.md) · 提案已审阅。手动选区与固定范围、蒙版组合和修边、局部光色与单 LUT 作用范围。
 
 ## 已归档
 
