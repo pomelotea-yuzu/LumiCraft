@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-10 · 批量同步与导出队列](2026-12-18-sync-adjustments-and-queue-exports/proposal.md) · 待实施。按已核对的文件、版本和调整项同步，可整批撤销。JPEG／PNG 依确认顺序后台出片，支持停止、重试与重启后手动继续。
+（无）
 
 ## 已归档
+
+- [V3-10 · 批量同步与导出队列](archive/2026-12-18-sync-adjustments-and-queue-exports/proposal.md) · 已交付。从选片、筛选结果或命名组图按参考版本逐项同步光色/胶片/LUT/RAW 手动显影/构图，冲突默认跳过可替换或另建版本，写入后可整批撤销；JPEG/PNG 按确认清单与命名编号后台出片，可停止、仅重试未完成项，重开后列出未完成队列并手动继续。行为规范合入 [批量同步调整](../specs/batch-adjustment-sync/spec.md) 与 [可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量门禁绿（354 node + Rust + clippy + fmt + hygiene）；服务层集成测试覆盖同步撤销与队列重开续跑，真机 GUI 逐项走查与 EXIF 写回回读未交付，如实标注见[任务](archive/2026-12-18-sync-adjustments-and-queue-exports/tasks.md)。
 
 - [V3-09 · 个人预设与 LUT](archive/2026-12-17-import-personal-presets-and-luts/proposal.md) · 已交付。导入 Lightroom 显影预设（`.lrtemplate`／可识别的 `.xmp`，文件级拒绝逐片 XMP、禁 DTD）和 3D `.cube`，从风格目录在当前照片试套、按项应用或另存个人预设；预检与确认共用同一合并结果、两类试套共用单调意图序列，LUT 可比较 sRGB/P3 与线性输入解释、强度 0 有效，失联以标注的无 LUT 配方打开并按摘要重连。行为规范合入 [个人预设与 LUT](../specs/personal-styles/spec.md)。全量门禁绿，真机 9/10（文件对话框 AX 受限如实标注），限制见[交接](archive/2026-12-17-import-personal-presets-and-luts/HANDOFF.md)。
 
