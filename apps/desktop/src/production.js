@@ -156,6 +156,7 @@ import {
   stackFromWire,
   stackToWire,
 } from "./layers_controller.js";
+import { createManualMaskPanel } from "./manual_mask_panel.js";
 import { acceptsEdgeStroke, strokeFrameFromPaint } from "./layer_transform.js";
 
 // FIX08/R03：修边落笔守卫。只有已绘制、未叠层变换、同激活同修订的 c18-tool 帧可接源落点。
@@ -1675,6 +1676,97 @@ const layerController = createLayersController({
   },
 });
 
+// V3-11 · 手动蒙版右栏面板：段替换走 prod_set_manual_masks，覆盖模式是纯面板状态。
+const maskPanelEl = {
+  box: document.getElementById("manual-mask-box"),
+  list: document.getElementById("mask-list"),
+  newMask: document.getElementById("mask-new"),
+  duplicate: document.getElementById("mask-duplicate"),
+  delete: document.getElementById("mask-delete"),
+  toggle: document.getElementById("mask-toggle"),
+  invert: document.getElementById("mask-invert"),
+};
+
+const maskPanel = createManualMaskPanel({
+  document: () => state.doc,
+  segmentFromDocument: (doc) => doc?.manual_masks ?? null,
+  setSegment: async (segment) => {
+    const ctx = readEditorContext();
+    try {
+      await invoke("prod_set_manual_masks", {
+        segmentJson: segment && Object.keys(segment).length ? JSON.stringify(segment) : null,
+        activation: ctx.activationId,
+      });
+      // 段替换是草稿意图；确认走右下「应用/提交」。刷新文档投影后可立即预览。
+      const refreshed = await invoke("prod_document").catch(() => null);
+      if (refreshed && ctx.activationId === state.activationId) {
+        state.doc = refreshed;
+      }
+      return true;
+    } catch (error) {
+      status(error?.message || String(error));
+      return false;
+    }
+  },
+  requestPreview: () => requestPreview(),
+  storage: typeof localStorage !== "undefined" ? localStorage : null,
+});
+
+function renderMaskPanel() {
+  if (!maskPanelEl.list) return;
+  const vm = maskPanel.viewModel();
+  maskPanelEl.list.replaceChildren();
+  for (const mask of vm.masks) {
+    const row = document.createElement("div");
+    row.className = "mask-row";
+    row.dataset.maskId = String(mask.id);
+    row.dataset.active = mask.selected ? "1" : "0";
+    const label = document.createElement("button");
+    label.type = "button";
+    label.className = "mask-select";
+    label.textContent = mask.label;
+    label.addEventListener("click", () => {
+      maskPanel.selectMask(mask.id);
+      renderMaskPanel();
+    });
+    row.append(label);
+    maskPanelEl.list.append(row);
+  }
+  const selected = vm.masks.find((m) => m.selected);
+  for (const el of [maskPanelEl.duplicate, maskPanelEl.delete, maskPanelEl.toggle, maskPanelEl.invert]) {
+    if (el) el.disabled = !selected;
+  }
+  for (const btn of document.querySelectorAll("[data-overlay]")) {
+    btn.dataset.active = btn.dataset.overlay === vm.overlay ? "1" : "0";
+  }
+}
+
+maskPanelEl.newMask?.addEventListener("click", () => {
+  void maskPanel.newMask().then(renderMaskPanel);
+});
+maskPanelEl.duplicate?.addEventListener("click", () => {
+  const id = maskPanel.state.selectedMaskId;
+  if (id != null) void maskPanel.duplicate(id).then(renderMaskPanel);
+});
+maskPanelEl.delete?.addEventListener("click", () => {
+  const id = maskPanel.state.selectedMaskId;
+  if (id != null) void maskPanel.deleteMask(id).then(renderMaskPanel);
+});
+maskPanelEl.toggle?.addEventListener("click", () => {
+  const id = maskPanel.state.selectedMaskId;
+  if (id != null) void maskPanel.toggleMask(id).then(renderMaskPanel);
+});
+maskPanelEl.invert?.addEventListener("click", () => {
+  const id = maskPanel.state.selectedMaskId;
+  if (id != null) void maskPanel.invertMask(id).then(renderMaskPanel);
+});
+for (const btn of document.querySelectorAll("[data-overlay]")) {
+  btn.addEventListener("click", () => {
+    maskPanel.setOverlay(btn.dataset.overlay);
+    renderMaskPanel();
+  });
+}
+
 function renderLayers() {
   if (!layersEl.list) return;
   const stack = state.doc?.composition ? stackFromWire(state.doc.composition) : null;
@@ -2612,6 +2704,8 @@ function selectRegion(id) {
 /** 右栏：选区列表、当前区数值与三个局部参数；全部从候选文档回读。 */
 function syncLocalPanel(doc) {
   const target = doc ?? current();
+  // V3-11：手动蒙版列表随文档刷新（面板状态与段替换分离）。
+  if (typeof renderMaskPanel === "function") renderMaskPanel();
   const regions = localRegions(target);
   if (!regions.some((region) => region.id === state.selectedRegionId)) {
     state.selectedRegionId = regions.length ? regions[0].id : null;

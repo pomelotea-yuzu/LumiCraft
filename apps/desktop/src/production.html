@@ -550,6 +550,23 @@
             <button data-local-tool="liquify">手动液化</button>
           </div>
           <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
+          <fieldset id="manual-mask-box" class="tool-group">
+            <legend>命名蒙版</legend>
+            <div class="tool-row">
+              <button id="mask-new" type="button">新建蒙版</button>
+              <button id="mask-duplicate" type="button" disabled>复制</button>
+              <button id="mask-delete" type="button" disabled>删除</button>
+              <button id="mask-toggle" type="button" disabled>启停</button>
+              <button id="mask-invert" type="button" disabled>反选</button>
+            </div>
+            <div id="mask-list" role="listbox" aria-label="命名蒙版"></div>
+            <div class="tool-row">
+              <span>覆盖</span>
+              <button data-overlay="color" data-active="1" type="button">彩色</button>
+              <button data-overlay="grayscale" type="button">黑白</button>
+              <button data-overlay="hidden" type="button">隐藏</button>
+            </div>
+          </fieldset>
           <div id="region-list" role="listbox" aria-label="局部选区"></div>
           <div class="tool-row" id="region-actions">
             <button id="region-toggle" disabled>停用</button>

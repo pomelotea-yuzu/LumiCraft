@@ -1,0 +1,226 @@
+// V3-11 · 手动蒙版右栏面板的 DOM 状态与操作接线。只发意图与整段补丁，不承载像素。
+// 段构造用 manual_mask_tools.js 的纯函数；覆盖显示模式与选中蒙版是纯面板状态。
+
+import {
+  emptySegment,
+  segmentIsEmpty,
+  maskLabel,
+  componentKindLabel,
+  blendLabel,
+  DEFAULT_BRUSH,
+  loadBrushPresets,
+  saveBrushPresets,
+  upsertPreset,
+  removePreset,
+  duplicateMask,
+  removeMask,
+  updateMask,
+} from "./manual_mask_tools.js";
+
+export const OVERLAY_MODES = Object.freeze(["color", "grayscale", "hidden"]);
+export const OVERLAY_LABELS = Object.freeze({
+  color: "彩色叠加",
+  grayscale: "黑白蒙版",
+  hidden: "隐藏覆盖",
+});
+
+/** 覆盖模式的规范值：非法值回落到彩色叠加。 */
+export function normalizeOverlay(mode) {
+  return mode === "grayscale" || mode === "hidden" ? mode : "color";
+}
+
+/** 面板状态：选中蒙版、覆盖模式、当前工具、画笔预设。 */
+export function createPanelState() {
+  return {
+    selectedMaskId: null,
+    overlay: "color",
+    localTool: "linear",
+    brush: { ...DEFAULT_BRUSH },
+  };
+}
+
+/** 选中蒙版后工具查找定位的目标；无蒙版时回到「新建蒙版」。 */
+export function locateTarget(selectedMaskId, masks) {
+  if (selectedMaskId == null) return "new-mask";
+  const mask = (masks ?? []).find((m) => m.id === selectedMaskId);
+  return mask ? `mask:${mask.id}` : "new-mask";
+}
+
+/**
+ * 创建面板控制器。
+ * @param opts.document 当前文档（函数）
+ * @param opts.segmentFromDocument 从文档读段（函数）
+ * @param opts.setSegment 提交整段（函数，返回 Promise<boolean>）
+ * @param opts.requestPreview 提交后刷新预览（函数）
+ * @param opts.storage 预设存储（localStorage 或测试替身，可空）
+ */
+export function createManualMaskPanel({
+  document,
+  segmentFromDocument,
+  setSegment,
+  requestPreview,
+  storage,
+}) {
+  const state = createPanelState();
+  let presets = loadBrushPresets(storage);
+
+  const segment = () => segmentFromDocument(document()) ?? emptySegment();
+  const masks = () => segment().masks ?? [];
+
+  async function apply(next) {
+    const ok = await setSegment(next);
+    if (ok) requestPreview?.();
+    return ok;
+  }
+
+  return {
+    state,
+    segment,
+    masks,
+
+    /** 选中一个蒙版（仅面板状态，不写文档）。 */
+    selectMask(maskId) {
+      state.selectedMaskId = maskId ?? null;
+    },
+
+    /** 设置覆盖显示模式（仅影响面板绘制，不进文档）。 */
+    setOverlay(mode) {
+      state.overlay = normalizeOverlay(mode);
+    },
+
+    /** 设置当前局部工具（仅面板状态）。 */
+    setTool(tool) {
+      state.localTool = tool || "linear";
+    },
+
+    /** 新建蒙版（纯段构造 + 提交），返回选中 ID。 */
+    async newMask(name) {
+      const seg = segment();
+      const id = (seg.masks ?? []).reduce((max, m) => Math.max(max, m.id), 0) + 1;
+      const mask = {
+        id,
+        name: name || `蒙版 ${id}`,
+        enabled: true,
+        components: [],
+        edge: { inset: 0, smooth: 0, feather: 0 },
+        refine: [],
+        inverted: false,
+        params: {},
+      };
+      const ok = await apply({ version: seg.version ?? 1, masks: [...(seg.masks ?? []), mask] });
+      if (ok) state.selectedMaskId = id;
+      return ok ? id : null;
+    },
+
+    /** 复制蒙版。 */
+    duplicate(maskId) {
+      return apply(duplicateMask(segment(), maskId));
+    },
+
+    /** 删除蒙版；若删的是选中项则清空选中。 */
+    async deleteMask(maskId) {
+      const ok = await apply(removeMask(segment(), maskId));
+      if (ok && state.selectedMaskId === maskId) state.selectedMaskId = null;
+      return ok;
+    },
+
+    /** 启停蒙版。 */
+    toggleMask(maskId) {
+      return apply(
+        updateMask(segment(), maskId, (m) => {
+          m.enabled = m.enabled === false;
+          return m;
+        }),
+      );
+    },
+
+    /** 重命名蒙版。 */
+    renameMask(maskId, name) {
+      return apply(
+        updateMask(segment(), maskId, (m) => {
+          m.name = name;
+          return m;
+        }),
+      );
+    },
+
+    /** 整蒙版反选。 */
+    invertMask(maskId) {
+      return apply(
+        updateMask(segment(), maskId, (m) => {
+          m.inverted = !m.inverted;
+          return m;
+        }),
+      );
+    },
+
+    /** 启停组件。 */
+    toggleComponent(maskId, componentId) {
+      return apply(
+        updateMask(segment(), maskId, (m) => {
+          const c = (m.components ?? []).find((x) => x.id === componentId);
+          if (c) c.enabled = c.enabled === false;
+          return m;
+        }),
+      );
+    },
+
+    /** 删除组件。 */
+    deleteComponent(maskId, componentId) {
+      return apply(
+        updateMask(segment(), maskId, (m) => {
+          m.components = (m.components ?? []).filter((c) => c.id !== componentId);
+          return m;
+        }),
+      );
+    },
+
+    /** 面板列表视图模型（供 DOM 渲染）。 */
+    viewModel() {
+      const seg = segment();
+      return {
+        masks: (seg.masks ?? []).map((m, i) => ({
+          id: m.id,
+          name: m.name,
+          label: maskLabel(m, i),
+          enabled: m.enabled !== false,
+          selected: m.id === state.selectedMaskId,
+          components: (m.components ?? []).map((c) => ({
+            id: c.id,
+            enabled: c.enabled !== false,
+            kind: componentKindLabel(c.geometry?.kind),
+            blend: blendLabel(c.blend),
+            inverted: Boolean(c.inverted),
+          })),
+        })),
+        overlay: state.overlay,
+        overlayLabel: OVERLAY_LABELS[state.overlay],
+        tool: state.localTool,
+        locate: locateTarget(state.selectedMaskId, seg.masks),
+      };
+    },
+
+    // ---- 画笔预设（本机偏好） ----
+    presets() {
+      return presets.slice();
+    },
+    setBrush(settings) {
+      state.brush = { ...state.brush, ...settings };
+    },
+    savePreset(name) {
+      presets = upsertPreset(presets, name, state.brush);
+      saveBrushPresets(presets, storage);
+      return presets.slice();
+    },
+    loadPreset(name) {
+      const found = presets.find((p) => p.name === name);
+      if (found) state.brush = { ...DEFAULT_BRUSH, ...found };
+      return state.brush;
+    },
+    deletePreset(name) {
+      presets = removePreset(presets, name);
+      saveBrushPresets(presets, storage);
+      return presets.slice();
+    },
+  };
+}
