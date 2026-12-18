@@ -16,6 +16,8 @@
 
 2026-12-18 · [V3-10 · 批量同步与导出队列](../../openspec/changes/archive/2026-12-18-sync-adjustments-and-queue-exports/proposal.md)已交付并归档：按参考版本逐项同步光色/胶片/LUT/RAW 手动显影/构图（冲突默认跳过可替换或另建版本，几何保守兼容），写入后可整批撤销；JPEG/PNG 按确认清单与命名编号后台出片，队列持久化到档库，重开后列出未完成并手动继续。EXIF 四项白名单写回与回读、几何异尺寸比例换算与 G 网格映射、发布全文件摘要均已接通；全量 check.sh 绿（356 node + Rust + clippy + fmt + hygiene），真机入口 11/11；剩余受限项如实标注见[任务](../../openspec/changes/archive/2026-12-18-sync-adjustments-and-queue-exports/tasks.md)。
 
+2026-12-18 · [V3-11 · 手动选区与局部调整](../../openspec/changes/archive/2026-12-18-build-manual-masks-and-local-adjustments/proposal.md)已交付并归档：在「局部」新建命名蒙版，用套索、画笔、线性/径向渐变及颜色/亮度范围建立组成区，组合/反选/羽化/补擦并用彩色/黑白/隐藏覆盖检查；局部六项光色与单 LUT 范围按蒙版权重混合；固定范围覆盖按源身份校验、改显影后续用；排队改蒙版重开按冻结修订出片。全量 check.sh 绿（395 node + Rust + clippy + fmt + hygiene）；真机入口 8/8、画布绘制 13/13、覆盖显示 6/6、范围候选 8/8、RAW 全流程 7/7（真 ARW 绘制→导出可解码）。画笔压感按设备可用性未提供，见[任务](../../openspec/changes/archive/2026-12-18-build-manual-masks-and-local-adjustments/tasks.md)。
+
 [V3-01 复盘](#61-先解决修图卡顿) · [后续候选](#62-后续候选) · [依赖与调整](#63-依赖与调整) · [20 个模块对照](#64-功能覆盖) · [返回前五块](../product/v3-positioning.md#规划进度)
 
 ## 6.1 先解决修图卡顿

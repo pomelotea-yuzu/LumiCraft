@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-11 · 手动选区与局部调整](2026-12-18-build-manual-masks-and-local-adjustments/proposal.md) · 提案已审阅。手动选区与固定范围、蒙版组合和修边、局部光色与单 LUT 作用范围。
+（无）
 
 ## 已归档
+
+- [V3-11 · 手动选区与局部调整](archive/2026-12-18-build-manual-masks-and-local-adjustments/proposal.md) · 已交付。在「局部」新建并命名蒙版，用套索、画笔、线性/径向渐变、颜色/亮度范围建立可独立组合的组成区，以彩色叠加/黑白/隐藏覆盖检查软边，羽化、内缩、外扩、平滑与人工补擦；蒙版内改六项局部光色、单 LUT 可限定到蒙版；固定范围覆盖按源身份校验、改显影后仍可续用；排队后改蒙版重开按冻结修订出片。行为规范合入 [手动蒙版与局部调整](../specs/manual-masks-and-local-adjustments/spec.md)，并增补 [批量同步调整](../specs/batch-adjustment-sync/spec.md) 与 [个人预设与 LUT](../specs/personal-styles/spec.md)。全量门禁绿（395 node + Rust + clippy + fmt + hygiene）；真机：入口 8/8、画布绘制 13/13、覆盖显示 6/6、范围候选 8/8、RAW 全流程 7/7（真 ARW 绘制→导出 9504×6336 可解码）。压感按设备可用性未提供，详见[任务](archive/2026-12-18-build-manual-masks-and-local-adjustments/tasks.md)。
 
 - [V3-10 · 批量同步与导出队列](archive/2026-12-18-sync-adjustments-and-queue-exports/proposal.md) · 已交付。从选片、筛选结果或命名组图按参考版本逐项同步光色/胶片/LUT/RAW 手动显影/构图，冲突默认跳过可替换或另建版本，写入后可整批撤销；JPEG/PNG 按确认清单与命名编号后台出片，可停止、仅重试未完成项，重开后列出未完成队列并手动继续。行为规范合入 [批量同步调整](../specs/batch-adjustment-sync/spec.md) 与 [可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量门禁绿（356 node + Rust + clippy + fmt + hygiene）；EXIF 四项白名单写回与回读已接通，几何异尺寸比例换算与 G 网格映射已实现，发布用全文件摘要；真机入口 11/11，剩余受限项如实标注见[任务](archive/2026-12-18-sync-adjustments-and-queue-exports/tasks.md)。
 
