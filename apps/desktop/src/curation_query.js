@@ -23,6 +23,7 @@ export function createCurationQuery(init = {}) {
     edited: init.edited ?? [], // [] | ["edited"] | ["unedited"] | 两者
     sort: init.sort ?? "name",
     reverse: init.reverse ?? false,
+    starredOnly: init.starredOnly ?? false,
   };
 }
 
@@ -30,63 +31,26 @@ function normText(value) {
   return String(value ?? "").toLocaleLowerCase();
 }
 
-/**
- * 一条成员是否命中查询。合并卡片的成员判定交给调用方：传入的 entry 需带
- * `members`（[{photoId, name, format, device, edited, flag, time, primary}]）与顶层共享字段。
- * - 单文件：members 缺省时用 entry 顶层字段。
- * - 合并卡片：某维度只要有一个成员命中即算该维度命中；标记按共享 flag（顶层）。
- */
-function entryMatches(entry, query) {
-  const members = Array.isArray(entry.members) && entry.members.length
-    ? entry.members
-    : [entry];
-  // 文件名查找：任一成员名含片段（忽略大小写）。
+export function matchedMembers(entry, query) {
+  if (query.flags.length && !query.flags.includes(entry.flag ?? 0)) return [];
+  const members = entry.members?.length ? entry.members : [entry];
   const needle = normText(query.search).trim();
-  if (needle && !members.some((m) => normText(m.name).includes(needle))) return false;
-
-  // 标记：按共享标记（顶层 flag），避免同一拍摄项两文件各算一次。
-  if (query.flags.length) {
-    const shared = entry.flag ?? 0;
-    if (!query.flags.includes(shared)) return false;
-  }
-  // 格式：同维度并集，任一成员命中。
-  if (query.formats.length && !members.some((m) => query.formats.includes(normText(m.format)))) {
-    return false;
-  }
-  // 设备：只有"已确认未知/null"才参与；未读（pending）按不可判定处理，单独计入 unknown。
-  if (query.devices.length) {
-    const hit = members.some((m) => query.devices.includes(normText(m.device)));
-    if (!hit) return false;
-  }
-  // 编辑状态：edited / unedited。待核实（edited === null）不判为未编辑。
-  if (query.edited.length) {
-    const hit = members.some((m) => {
-      if (m.edited === null || m.edited === undefined) return false;
-      return query.edited.includes(m.edited ? "edited" : "unedited");
-    });
-    if (!hit) return false;
-  }
-  return true;
+  return members.filter((member) => {
+    if (query.starredOnly && !member.starred) return false;
+    if (needle && !normText(member.name).includes(needle)) return false;
+    if (query.formats.length && !query.formats.includes(normText(member.format))) return false;
+    if (query.devices.length && !query.devices.includes(normText(member.device))) return false;
+    if (query.edited.length) {
+      if (member.edited == null) return false;
+      if (!query.edited.includes(member.edited ? "edited" : "unedited")) return false;
+    }
+    return true;
+  });
 }
 
-/** 排序键：合并卡片按唯一命中成员，多成员命中用 primary 成员。 */
 function sortAnchor(entry, query) {
-  const members = Array.isArray(entry.members) && entry.members.length
-    ? entry.members
-    : [entry];
-  const candidates = members.filter((m) => entryMatches({ ...entry, members: [m], flag: entry.flag }, {
-    ...query,
-    // 排序锚点只看文件名查找，其余维度已由 entryMatches 确认整卡命中。
-    flags: [], formats: [], devices: [], edited: [],
-  }));
-  let anchor = null;
-  if (candidates.length === 1) anchor = candidates[0];
-  else if (candidates.length > 1) {
-    anchor = members.find((m) => m.primary) ?? candidates[0];
-  } else {
-    anchor = members.find((m) => m.primary) ?? members[0];
-  }
-  return anchor ?? entry;
+  const matches = matchedMembers(entry, query);
+  return matches.find((member) => member.primary) ?? matches[0] ?? entry;
 }
 
 function compareText(a, b) {
@@ -95,8 +59,8 @@ function compareText(a, b) {
   return la < lb ? -1 : la > lb ? 1 : 0;
 }
 
-function timeValue(entry) {
-  const t = sortAnchor(entry, createCurationQuery());
+function timeValue(entry, query) {
+  const t = sortAnchor(entry, query);
   // 时间缺失置末尾：返回 null 由比较函数处理。
   const raw = t.time;
   return raw === null || raw === undefined || raw === "" ? null : String(raw);
@@ -107,13 +71,13 @@ function timeValue(entry) {
  * 结果修订 = 查询序列化 + 成员身份/排序字段指纹；调用方用它作废旧页。
  */
 export function runCurationQuery(entries, query) {
-  const visible = (entries ?? []).filter((e) => entryMatches(e, query));
+  const visible = (entries ?? []).filter((e) => matchedMembers(e, query).length > 0);
   const sortKey = query.sort === "time" ? "time" : "name";
   visible.sort((a, b) => {
     let cmp;
     if (sortKey === "time") {
-      const ta = timeValue(a);
-      const tb = timeValue(b);
+      const ta = timeValue(a, query);
+      const tb = timeValue(b, query);
       if (ta === null && tb === null) cmp = 0;
       else if (ta === null) cmp = 1; // 缺失时间末尾（不受 reverse 影响）
       else if (tb === null) cmp = -1;
@@ -124,14 +88,15 @@ export function runCurationQuery(entries, query) {
     // 同值用稳定成员键定序；时间缺失项不随 reverse 翻转到前面。
     if (cmp === 0) {
       cmp = compareText(a.photoId ?? a.id ?? "", b.photoId ?? b.id ?? "");
-    } else if (query.reverse && !(sortKey === "time" && (timeValue(a) === null || timeValue(b) === null))) {
+    } else if (query.reverse && !(sortKey === "time" && (timeValue(a, query) === null || timeValue(b, query) === null))) {
       cmp = -cmp;
     }
     return cmp;
   });
   const identity = visible.map((e) => {
     const a = sortAnchor(e, query);
-    return `${e.photoId ?? e.id}:${normText(a.name)}:${a.time ?? ""}`;
+    const matches = matchedMembers(e, query).map((m) => m.photoId ?? m.name);
+    return `${e.photoId ?? e.id}:${normText(a.name)}:${a.time ?? ""}:${matches.join(",")}`;
   });
   return {
     visible,
@@ -149,6 +114,7 @@ export function revisionOf(query, identity) {
     [...query.edited].sort().join(","),
     query.sort,
     query.reverse ? "1" : "0",
+    query.starredOnly ? "1" : "0",
   ].join("|");
   let hash = 2166136261;
   const text = `${q}#${identity.join(";")}`;

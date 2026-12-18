@@ -52,10 +52,12 @@ static NSURL *lc_sky_model_url(void) {
         }
     }
     if (url == NULL && [bundle bundleIdentifier] == NULL) {
-        // 独立探针与测试宿主没有主包标识：只认显式注入的已编译资源路径。
         NSString *path = [[NSProcessInfo processInfo].environment objectForKey:@"LUMICRAFT_C18_SKY_MODEL"];
-        if (path != nil) {
-            return [NSURL fileURLWithPath:path];
+        if (path != nil) return [NSURL fileURLWithPath:path];
+        NSURL *near = [[[bundle executableURL] URLByDeletingLastPathComponent]
+            URLByAppendingPathComponent:@"resources/SkySegSmall.mlmodelc"];
+        if (near != nil && [[NSFileManager defaultManager] fileExistsAtPath:[near path]]) {
+            url = near;
         }
     }
     return url;
@@ -120,14 +122,36 @@ static int32_t lc_sky_fail(int32_t code, const char *where) {
     return code;
 }
 
-int32_t lc_sky_segment(const uint8_t *rgba, uint32_t width, uint32_t height,
+static NSURL *lc_sky_file_url(const char *path) {
+    if (path == NULL) return lc_sky_model_url();
+    return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+}
+
+static BOOL lc_sky_shape(MLModel *model) {
+    MLImageConstraint *input = model.modelDescription.inputDescriptionsByName[@"image"].imageConstraint;
+    MLImageConstraint *output = model.modelDescription.outputDescriptionsByName[@"sky"].imageConstraint;
+    return input != nil && output != nil && input.pixelsWide == LC_SKY_EDGE
+        && input.pixelsHigh == LC_SKY_EDGE && output.pixelsWide == LC_SKY_EDGE
+        && output.pixelsHigh == LC_SKY_EDGE
+        && output.pixelFormatType == kCVPixelFormatType_OneComponent16Half;
+}
+
+int32_t lc_sky_probe(const char *path) {
+    @autoreleasepool {
+        NSURL *url = lc_sky_file_url(path);
+        if (url == nil) return 1;
+        return lc_sky_shape([MLModel modelWithContentsOfURL:url error:nil]) ? 0 : 2;
+    }
+}
+
+int32_t lc_sky_segment(const char *path, const uint8_t *rgba, uint32_t width, uint32_t height,
                        lc_sky_mask_cb callback, void *ctx) {
     if (callback == NULL || rgba == NULL || width == 0 || height == 0) { return lc_sky_fail(3, "args"); }
-    NSURL *url = lc_sky_model_url();
+    NSURL *url = lc_sky_file_url(path);
     if (url == NULL) { return lc_sky_fail(1, "resource"); }
     NSError *error = nil;
     MLModel *model = [MLModel modelWithContentsOfURL:url error:&error];
-    if (model == NULL) { return lc_sky_fail(1, "model"); }
+    if (!lc_sky_shape(model)) { return lc_sky_fail(1, "model"); }
     CVPixelBufferRef input = lc_sky_rgba_buffer(rgba, width, height);
     if (input == NULL) { return lc_sky_fail(3, "input-buffer"); }
     MLDictionaryFeatureProvider *features =
@@ -175,4 +199,30 @@ int32_t lc_sky_segment(const uint8_t *rgba, uint32_t width, uint32_t height,
     callback(0, LC_SKY_EDGE, LC_SKY_EDGE, samples, ctx);
     free(samples);
     return 0;
+}
+
+static void lc_sky_smoke_result(uint32_t instance, uint32_t width, uint32_t height,
+                                const float *samples, void *context) {
+    (void)instance;
+    (void)width;
+    (void)height;
+    (void)samples;
+    (void)context;
+}
+
+int32_t lc_sky_install_model(const char *package_path, const char *output_path) {
+    @autoreleasepool {
+        NSError *error = nil;
+        NSURL *package = lc_sky_file_url(package_path);
+        NSURL *output = lc_sky_file_url(output_path);
+        NSURL *compiled = [MLModel compileModelAtURL:package error:&error];
+        if (compiled == nil) return lc_sky_fail(1, "compile");
+        NSFileManager *files = [NSFileManager defaultManager];
+        BOOL copied = [files copyItemAtURL:compiled toURL:output error:&error];
+        [files removeItemAtURL:compiled error:nil];
+        if (!copied) return lc_sky_fail(2, "copy-compiled");
+        const uint8_t pixels[] = { 116, 164, 206, 255, 130, 140, 110, 255,
+                                   70,  84,  65, 255,  46,  62,  35, 255 };
+        return lc_sky_segment(output_path, pixels, 2, 2, lc_sky_smoke_result, NULL);
+    }
 }

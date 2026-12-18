@@ -12,13 +12,13 @@ function fitFraming() {
  */
 export function createCompareState(candidates = [], slotCount = 2) {
   const list = dedup(candidates);
-  const count = Math.max(2, Math.min(4, slotCount));
+  const count = Math.max(1, Math.min(4, slotCount));
   const slots = new Array(count).fill(null);
   for (let i = 0; i < count && i < list.length; i += 1) slots[i] = list[i];
   const framings = {};
   for (const id of list) framings[id] = fitFraming();
   return {
-    open: list.length >= 2,
+    open: list.length >= Math.min(count, 2),
     candidates: list,
     slotCount: count,
     slots,

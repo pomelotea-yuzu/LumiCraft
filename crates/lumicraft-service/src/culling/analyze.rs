@@ -17,7 +17,7 @@ use super::eyes::FaceEyes;
 use super::rules::{
     BlurConfig, CheckOptions, EyeObservation, ItemState, OverexposureConfig, Proxy,
     SimilarityConfig, SimilarityFeature, Suggestion, judge_blur, judge_closed_eyes,
-    judge_closed_eyes_faces, judge_overexposure, judge_similarities, similarity_feature_with_meta,
+    judge_closed_eyes_faces, judge_overexposure, similarity_feature_with_meta,
 };
 use super::state::{ItemWire, item_wire};
 
@@ -70,7 +70,7 @@ pub struct MemberEyes {
 }
 
 /// V3-13/3.1：分析单张（不含相似匹配），供逐张读取后立即发布 blur/overexposure/闭眼结果。
-/// 相似状态先标 Completed 且无建议，待特征齐全后由 `analyze_group` 或匹配步骤补齐。
+/// 相似项待特征齐全后由匹配步骤补齐。
 #[must_use]
 pub fn analyze_member(
     member: &AnalysisMember,
@@ -80,10 +80,23 @@ pub fn analyze_member(
 ) -> ItemWire {
     let member = std::slice::from_ref(member);
     let eyes = std::slice::from_ref(eyes);
-    analyze_group_with(member, eyes, rules, options, &|| false)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| item_wire(String::new(), Vec::new(), Vec::new()))
+    let mut item = analyze_group_with(
+        member,
+        eyes,
+        rules,
+        CheckOptions {
+            similar: false,
+            ..options
+        },
+        &|| false,
+    )
+    .pop()
+    .unwrap_or_else(|| item_wire(member[0].photo_id.clone(), Vec::new(), Vec::new()));
+    if options.similar {
+        item.states
+            .push(("similar".into(), ItemState::Pending.as_str().into()));
+    }
+    item
 }
 
 /// 分析一组照片，返回与输入同序的逐照片投影。
@@ -114,7 +127,7 @@ pub fn analyze_group_with(
     cancel: &impl Fn() -> bool,
 ) -> Vec<ItemWire> {
     // 相似项先逐对核实算好（不传递闭包），未启用相似时跳过，不产生特征与 Vision 无关开销。
-    let sims = if options.similar {
+    let (sims, informative) = if options.similar {
         let feats: Vec<SimilarityFeature> = members
             .iter()
             .map(|m| {
@@ -126,9 +139,16 @@ pub fn analyze_group_with(
                 )
             })
             .collect();
-        judge_similarities(&feats, rules.similarity)
+        let informative = feats
+            .iter()
+            .map(|feature| feature.informative)
+            .collect::<Vec<_>>();
+        (
+            super::rules::match_similarities(&feats, rules.similarity, &|_, _| false, cancel),
+            informative,
+        )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let mut out: Vec<ItemWire> = Vec::with_capacity(members.len());
@@ -182,7 +202,12 @@ pub fn analyze_group_with(
             if let Some(candidates) = sims.get(i) {
                 suggestions.extend(candidates.iter().cloned());
             }
-            states.push((ItemState::Completed, "similar"));
+            let state = if informative[i] {
+                ItemState::Completed
+            } else {
+                ItemState::Undecidable
+            };
+            states.push((state, "similar"));
         }
 
         if options.closed_eyes {
@@ -207,7 +232,7 @@ pub fn analyze_group_with(
                         });
                     }
                     states.push((
-                        if undecidable > 0 {
+                        if undecidable > 0 || e.raw_face_count as usize > e.faces.len() {
                             ItemState::Undecidable
                         } else {
                             ItemState::Completed

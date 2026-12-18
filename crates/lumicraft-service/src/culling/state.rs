@@ -83,6 +83,17 @@ pub struct SuggestionWire {
     pub face_box: Option<[f64; 4]>,
 }
 
+impl From<Suggestion> for SuggestionWire {
+    fn from(s: Suggestion) -> Self {
+        Self {
+            kind: s.kind.as_str().to_string(),
+            reason: s.reason.to_string(),
+            counterpart: s.counterpart,
+            face_box: s.face_box,
+        }
+    }
+}
+
 /// 一张照片的检查投影。状态二元组为 (类别, 状态)。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +158,7 @@ struct Run {
     phase: &'static str,
     checked: u32,
     group_unavailable: Vec<&'static str>,
+    checks: CheckOptions,
     /// 已撤销（旧 run 没有票资格）。
     superseded: bool,
 }
@@ -204,16 +216,13 @@ impl CullingStateMachine {
             return false;
         }
         self.cancelled_high = intent;
-        // 撤销水位推进本身就算生效：即便此刻还没有 run，也能挡住旧 Start 晚到。
         if let Some(run) = self.active.as_mut()
-            && run.intent <= intent
+            && run.intent == intent
+            && !matches!(run.phase, "settled" | "failed")
         {
             run.superseded = true;
-            run.phase = "cancelled";
+            run.phase = "stopping";
         }
-        // 撤销后关闭投影门与在途页，旧结果不再可展示。
-        self.projection = None;
-        self.in_flight_page = None;
         true
     }
 
@@ -229,7 +238,7 @@ impl CullingStateMachine {
                 run_id: *run_id,
                 intent: intent.intent,
                 already_running: true,
-                checks: intent.checks,
+                checks: self.active.as_ref()?.checks,
                 retry_failed: intent.retry_failed,
             });
         }
@@ -239,7 +248,18 @@ impl CullingStateMachine {
         {
             return None;
         }
-        // 重查或新启动都撤掉旧 run 的发布资格。
+        if intent.retry_failed
+            && self.active.as_ref().is_none_or(|run| {
+                run.group != intent.group
+                    || run.checks != intent.checks
+                    || !matches!(run.phase, "settled" | "cancelled" | "failed")
+            })
+        {
+            return None;
+        }
+        // 重试的轻量复用由执行器持有，投影只归属新任务。
+        self.settled = None;
+        self.accepted.clear();
         let run_id = self.next_run;
         self.next_run = self.next_run.wrapping_add(1);
         self.active = Some(Run {
@@ -249,6 +269,7 @@ impl CullingStateMachine {
             phase: "queued",
             checked: 0,
             group_unavailable: Vec::new(),
+            checks: intent.checks,
             superseded: false,
         });
         self.accepted.insert(intent.intent, run_id);
@@ -269,7 +290,27 @@ impl CullingStateMachine {
     pub fn run_is_current(&self, run_id: RunId) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|r| r.run_id == run_id && !r.superseded && r.intent > self.cancelled_high)
+            .is_some_and(|r| r.run_id == run_id && !r.superseded)
+    }
+
+    pub(crate) fn cancelled(&mut self, run_id: RunId) {
+        if let Some(run) = &mut self.active
+            && run.run_id == run_id
+            && run.phase == "stopping"
+        {
+            run.phase = "cancelled";
+            if let Some(settled) = &mut self.settled {
+                for item in &mut settled.items {
+                    for (_, state) in &mut item.states {
+                        if state == "pending" {
+                            *state = "cancelled".into();
+                        }
+                    }
+                }
+                settled.revision += 1;
+            }
+            self.suspend_display();
+        }
     }
 
     /// 更新小摘要阶段与计数。只对当前 run 生效，迟到回包不能覆盖新状态。
@@ -408,27 +449,34 @@ impl CullingStateMachine {
                 .collect(),
             result_revision: self.settled.as_ref().map_or(0, |s| s.revision),
             has_result: self.settled.is_some(),
-            failed_count: self.settled.as_ref().map_or(0, |s| {
-                s.items
-                    .iter()
-                    .filter(|item| {
-                        item.states
-                            .iter()
-                            .any(|(_, state)| matches!(state.as_str(), "failed" | "unavailable"))
-                    })
-                    .count() as u32
-            }),
+            failed_count: if matches!(run.phase, "cancelled" | "failed") {
+                (run.group.photo_ids.len() as u32)
+                    .saturating_sub(run.checked)
+                    .max(1)
+            } else {
+                self.settled.as_ref().map_or(0, |s| {
+                    s.items
+                        .iter()
+                        .filter(|item| {
+                            item.states.iter().any(|(_, state)| {
+                                matches!(state.as_str(), "failed" | "unavailable")
+                            })
+                        })
+                        .count() as u32
+                })
+            },
         })
     }
 
     /// 恢复可见时先关投影门，返回应登记的新视图。
     #[must_use]
     pub fn begin_view(&mut self, run_id: RunId) -> Option<CullingView> {
-        self.projection = None;
         let run = self.active.as_ref()?;
-        if run.run_id != run_id || run.superseded {
+        if run.run_id != run_id {
             return None;
         }
+        self.projection = None;
+        self.in_flight_page = None;
         let view = CullingView {
             run_id,
             view_epoch: self.next_view,
@@ -441,7 +489,12 @@ impl CullingStateMachine {
     /// 复验完成登记：只有权威 run 仍当前、视图未过期、结果版本一致才打开投影门。
     /// 迟到的 V1 不能填 V2。返回是否打开。
     pub fn authorize_view(&mut self, view: &CullingView, current_revision: ResultRevision) -> bool {
-        if !self.run_is_current(view.run_id) {
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|run| run.run_id != view.run_id)
+            || view.view_epoch.wrapping_add(1) != self.next_view
+        {
             return false;
         }
         let settled_revision = self.settled.as_ref().map_or(0, |s| s.revision);
@@ -515,19 +568,21 @@ impl CullingStateMachine {
         }
         let settled = self.settled.as_ref()?;
         // 按 ids（本轮浏览顺序）逐项取，而不是按 settled 存储顺序过滤。
-        let visible: Vec<ItemWire> = ids
+        let by_id: HashMap<_, _> = settled
+            .items
             .iter()
-            .filter_map(|id| {
-                settled
-                    .items
-                    .iter()
-                    .find(|item| item.photo_id == *id)
-                    .cloned()
-            })
+            .map(|item| (item.photo_id.as_str(), item))
+            .collect();
+        let visible: Vec<&ItemWire> = ids
+            .iter()
+            .filter_map(|id| by_id.get(id.as_str()).copied())
             .collect();
         let start = offset.min(visible.len());
         let end = (start + page_size).min(visible.len());
-        let items = visible[start..end].to_vec();
+        let items = visible[start..end]
+            .iter()
+            .map(|item| (*item).clone())
+            .collect();
         let token = self.next_page;
         self.next_page = self.next_page.wrapping_add(1);
         self.in_flight_page = Some((token, view.view_epoch));
@@ -574,7 +629,10 @@ impl CullingStateMachine {
     pub fn reset_workspace(&mut self) {
         *self = Self {
             next_intent: self.next_intent,
-            cancelled_high: self.cancelled_high,
+            next_run: self.next_run,
+            next_view: self.next_view,
+            next_page: self.next_page,
+            cancelled_high: self.next_intent.saturating_sub(1).max(self.cancelled_high),
             ..Self::default()
         };
     }
@@ -589,15 +647,7 @@ pub fn item_wire(
 ) -> ItemWire {
     ItemWire {
         photo_id,
-        suggestions: suggestions
-            .into_iter()
-            .map(|s| SuggestionWire {
-                kind: s.kind.as_str().to_string(),
-                reason: s.reason.to_string(),
-                counterpart: s.counterpart,
-                face_box: s.face_box,
-            })
-            .collect(),
+        suggestions: suggestions.into_iter().map(Into::into).collect(),
         states: states
             .into_iter()
             .map(|(state, category)| (category.to_string(), state.as_str().to_string()))

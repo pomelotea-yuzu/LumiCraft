@@ -1,49 +1,32 @@
-//! V3-13/1.3-1.4 · 模型下载、核验、编译试算、安装切换与移除的编排。
-//!
-//! 纯逻辑（清单/摘要/路径校验）在 [`crate::local_models`]；本模块负责 IO 编排：
-//! 下载到临时目录 → 逐文件核验 → Core ML 编译试算 → 原子切换生效记录 → 回收旧版。
-//! 下载只按清单固定 revision 与资源 ID/版本，HTTP 源仅 https，不带照片/EXIF/分析结果。
-//! 编译与下载失败只丢弃本次临时内容，原版继续用。
+//! 下载已登记的 Core ML 包，逐文件验收后安装到本机版本目录。
 
-#![allow(clippy::doc_markdown, reason = "协议字段与命令名是稳定串")]
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::error::ServiceError;
-use crate::local_models::{ResourceManifest, verify_downloaded_files};
+use crate::local_models::{ResourceManifest, validate_download_source, verify_downloaded_files};
 
-/// Core ML 编译试算钩子：接收暂存目录，成功返回 `()`。真机用 swift，测试注入假实现。
 type CompileHook<'a> = dyn Fn(&Path) -> Result<(), ServiceError> + 'a;
+pub(crate) const SKY_PACKAGE: &str = "SkySegSmall.mlpackage";
+pub(crate) const SKY_COMPILED: &str = "SkySegSmall.mlmodelc";
+pub(crate) const VERIFIED: &str = "verified";
 
-/// 一次安装的阶段进度（供任务面板显示）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InstallPhase {
-    Downloading,
-    Verifying,
-    Compiling,
-    Publishing,
-    Done,
-}
-
-/// 下载器接缝：给定 URL 与资源标识，返回逐文件的字节。
-/// 真机实现用系统 curl；测试注入假字节，不联网。
 pub trait ModelFetcher: Send {
-    /// 拉取清单里的所有文件；键是清单相对路径。
-    ///
     /// # Errors
-    /// 网络失败、超时或任一文件下载失败时返回稳定错误码。
+    /// 会在取消、文件不可读或网络失败时返回错误。
     fn fetch(
         &mut self,
         base_url: &str,
         manifest: &ResourceManifest,
-        cancel: &dyn Fn() -> bool,
+        still_current: &dyn Fn() -> bool,
     ) -> Result<BTreeMap<String, Vec<u8>>, ServiceError>;
 }
 
-/// 用系统 curl 走 HTTPS 下载（支持系统代理），只拿清单登记的文件。
-/// 每个文件 curl 到临时路径再读回字节；核对长度与摘要在调用方完成。
 pub struct CurlFetcher;
 
 impl ModelFetcher for CurlFetcher {
@@ -51,82 +34,213 @@ impl ModelFetcher for CurlFetcher {
         &mut self,
         base_url: &str,
         manifest: &ResourceManifest,
-        cancel: &dyn Fn() -> bool,
+        still_current: &dyn Fn() -> bool,
     ) -> Result<BTreeMap<String, Vec<u8>>, ServiceError> {
-        let mut out = BTreeMap::new();
-        for spec in &manifest.files {
-            if !cancel() {
-                return Err(ServiceError::Cancelled("model.download"));
-            }
-            let url = format!(
-                "{}/{}/{}",
-                base_url.trim_end_matches('/'),
-                manifest.version,
-                spec.relative_path
-            );
-            let tmp = temp_path(&format!("dl-{}-{}", manifest.resource_id, out.len()));
-            let status = Command::new("curl")
-                .args([
-                    "--fail",
-                    "--location",
-                    "--silent",
-                    "--show-error",
-                    "--max-time",
-                    "120",
-                    "--retry",
-                    "2",
-                    "--output",
-                ])
-                .arg(&tmp)
-                .arg(&url)
-                .status()
-                .map_err(|_| ServiceError::Fault("model.download.spawn"))?;
-            if !status.success() {
-                let _ = fs::remove_file(&tmp);
-                return Err(ServiceError::Fault("model.download.http"));
-            }
-            let bytes = fs::read(&tmp).map_err(|_| ServiceError::Fault("model.download.read"))?;
-            let _ = fs::remove_file(&tmp);
-            out.insert(spec.relative_path.clone(), bytes);
-        }
-        Ok(out)
+        let temp = TempDir::new(&std::env::temp_dir())?;
+        let target = temp.0.join("download");
+        manifest
+            .files
+            .iter()
+            .map(|spec| {
+                // base_url 已包含发布修订，应用版本只用于本机生效记录。
+                let url = format!("{}/{}", base_url.trim_end_matches('/'), spec.relative_path);
+                fetch_file(&url, &target, spec.size, still_current)?;
+                let bytes = read_bounded(&target, spec.size)?;
+                Ok((spec.relative_path.clone(), bytes))
+            })
+            .collect()
     }
 }
 
-fn temp_path(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    std::env::temp_dir().join(format!("lumicraft-model-{tag}-{nanos}"))
+pub(crate) struct LocalPackageFetcher(pub PathBuf);
+
+impl ModelFetcher for LocalPackageFetcher {
+    fn fetch(
+        &mut self,
+        _base_url: &str,
+        manifest: &ResourceManifest,
+        still_current: &dyn Fn() -> bool,
+    ) -> Result<BTreeMap<String, Vec<u8>>, ServiceError> {
+        let mut root = self
+            .0
+            .canonicalize()
+            .map_err(|_| ServiceError::Fault("model.import.package"))?;
+        if root.join(SKY_PACKAGE).is_dir() {
+            root = root
+                .join(SKY_PACKAGE)
+                .canonicalize()
+                .map_err(|_| ServiceError::Fault("model.import.package"))?;
+        }
+        manifest
+            .files
+            .iter()
+            .map(|spec| {
+                check_current(still_current)?;
+                let relative = spec
+                    .relative_path
+                    .strip_prefix("SkySegSmall.mlpackage/")
+                    .ok_or(ServiceError::Fault("model.import.package"))?;
+                let path = root.join(relative);
+                if path.canonicalize().ok().as_ref() != Some(&path) {
+                    return Err(ServiceError::Fault("model.import.package"));
+                }
+                Ok((spec.relative_path.clone(), read_bounded(&path, spec.size)?))
+            })
+            .collect()
+    }
 }
 
-/// 下载并核验一个资源，返回逐文件字节与合计大小。
-/// 摘要不符、长度不符、缺文件都拒绝整批，不允许部分安装。
-///
+fn read_bounded(path: &Path, size: u64) -> Result<Vec<u8>, ServiceError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| ServiceError::Fault("model.install.read"))?;
+    if !meta.is_file() || meta.len() != size {
+        return Err(ServiceError::Fault("model.install.size"));
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(size.saturating_add(1)).read_to_end(&mut data))
+        .map_err(|_| ServiceError::Fault("model.install.read"))?;
+    Ok(data)
+}
+
+fn allowed_url(url: &str) -> bool {
+    let Some((host, _path)) = url.strip_prefix("https://").and_then(|u| u.split_once('/')) else {
+        return false;
+    };
+    matches!(
+        host,
+        "huggingface.co"
+            | "cas-bridge.xethub.hf.co"
+            | "cdn-lfs.huggingface.co"
+            | "cdn-lfs-us-1.hf.co"
+            | "cdn-lfs-eu-1.hf.co"
+            | "cdn-lfs.hf.co"
+    ) && !url.chars().any(char::is_control)
+}
+
+fn fetch_file(
+    url: &str,
+    target: &Path,
+    max_bytes: u64,
+    still_current: &dyn Fn() -> bool,
+) -> Result<(), ServiceError> {
+    let mut url = url.to_string();
+    let reply = target.with_extension("status");
+    for _ in 0..6 {
+        check_current(still_current)?;
+        if !allowed_url(&url) {
+            return Err(ServiceError::Fault("model.download.host"));
+        }
+        let response =
+            fs::File::create(&reply).map_err(|_| ServiceError::Fault("model.download.write"))?;
+        let mut child = Command::new("/usr/bin/curl")
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "15",
+                "--speed-limit",
+                "1",
+                "--speed-time",
+                "30",
+                "--max-filesize",
+            ])
+            .arg(max_bytes.to_string())
+            .args(["--write-out", "%{http_code}\n%{redirect_url}", "--output"])
+            .arg(target)
+            .arg(&url)
+            .stdout(Stdio::from(response))
+            .spawn()
+            .map_err(|_| ServiceError::Fault("model.download.spawn"))?;
+        loop {
+            if !still_current() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ServiceError::Cancelled("model.download"));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return Err(ServiceError::Fault("model.download.http")),
+                Ok(None) => std::thread::sleep(Duration::from_millis(75)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ServiceError::Fault("model.download.http"));
+                }
+            }
+        }
+        let status =
+            fs::read_to_string(&reply).map_err(|_| ServiceError::Fault("model.download.http"))?;
+        let (code, redirect) = status
+            .split_once('\n')
+            .ok_or(ServiceError::Fault("model.download.http"))?;
+        match code {
+            "200" => return Ok(()),
+            "301" | "302" | "303" | "307" | "308" => url = redirect.to_string(),
+            _ => return Err(ServiceError::Fault("model.download.http")),
+        }
+    }
+    Err(ServiceError::Fault("model.download.redirect"))
+}
+
+pub(crate) fn check_current(current: &dyn Fn() -> bool) -> Result<(), ServiceError> {
+    if current() {
+        Ok(())
+    } else {
+        Err(ServiceError::Cancelled("model.prepare"))
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(parent: &Path) -> Result<Self, ServiceError> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tag = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(
+            ".lumicraft-model-{}-{now}-{tag}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).map_err(|_| ServiceError::Fault("model.install.mkdir"))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// # Errors
-/// 清单非法、下载失败、取消或摘要不符时返回稳定错误码。
+/// 拒绝非登记文件、长度或摘要错误，以及取消和读取失败。
 pub fn download_and_verify<F: ModelFetcher>(
     fetcher: &mut F,
     base_url: &str,
     manifest: &ResourceManifest,
-    cancel: &dyn Fn() -> bool,
+    still_current: &dyn Fn() -> bool,
 ) -> Result<(BTreeMap<String, Vec<u8>>, u64), ServiceError> {
-    manifest.validate()?;
-    let files = fetcher.fetch(base_url, manifest, cancel)?;
+    validate_download_source(manifest, base_url)?;
+    check_current(still_current)?;
+    let files = fetcher.fetch(base_url, manifest, still_current)?;
+    check_current(still_current)?;
     let total = verify_downloaded_files(manifest, &files)?;
     Ok((files, total))
 }
 
-/// 把已核验字节写入应用支持目录下的临时安装目录，再原子发布为生效版本。
-/// 发布通过写元数据文件 + 目录改名完成；中途失败只清理临时目录，原版不动。
-///
-/// `root` 是调用方给定的应用支持目录（不接收界面传入的安装路径）。
-/// `compile` 传 Some 时在发布前对编译产物做一次试算钩子（真机用 swift/Core ML）；
-/// 测试传 None 跳过。返回最终版本目录。
-///
+pub(crate) fn versions_dir(root: &Path, manifest: &ResourceManifest) -> PathBuf {
+    root.join("models").join(&manifest.resource_id)
+}
+
 /// # Errors
-/// 写盘失败、编译试算失败或发布失败时返回稳定错误码，并清理本次临时内容。
+/// 暂存、编译或发布失败时保留上次成功的版本。
 pub fn install_verified(
     root: &Path,
     manifest: &ResourceManifest,
@@ -135,64 +249,66 @@ pub fn install_verified(
 ) -> Result<PathBuf, ServiceError> {
     manifest.validate()?;
     verify_downloaded_files(manifest, files)?;
-    let stage = temp_path(&format!("stage-{}", manifest.resource_id));
-    let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|_| ServiceError::Fault("model.install.mkdir"))?;
-    let result = (|| -> Result<PathBuf, ServiceError> {
-        for (rel, bytes) in files {
-            let dest = stage.join(rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|_| ServiceError::Fault("model.install.mkdir"))?;
-            }
-            fs::write(&dest, bytes).map_err(|_| ServiceError::Fault("model.install.write"))?;
+    let versions = versions_dir(root, manifest);
+    fs::create_dir_all(&versions).map_err(|_| ServiceError::Fault("model.install.mkdir"))?;
+    let stage = TempDir::new(&versions)?;
+    for (rel, bytes) in files {
+        let dest = stage.0.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|_| ServiceError::Fault("model.install.mkdir"))?;
         }
-        if let Some(hook) = compile {
-            hook(&stage)?;
-        }
-        let versions = root.join("models").join(&manifest.resource_id);
-        fs::create_dir_all(&versions).map_err(|_| ServiceError::Fault("model.install.mkdir"))?;
-        let final_dir = versions.join(&manifest.version);
-        let marker = versions.join(format!("{}.verified", manifest.version));
-        if final_dir.exists() {
-            // 同版本已存在且已核验：视为幂等成功，不重复发布。
-            if marker.exists() {
-                return Ok(final_dir);
-            }
-        }
-        let _ = fs::remove_dir_all(&final_dir);
-        fs::rename(&stage, &final_dir).map_err(|_| ServiceError::Fault("model.install.publish"))?;
-        fs::write(&marker, manifest.version.as_bytes())
-            .map_err(|_| ServiceError::Fault("model.install.marker"))?;
-        Ok(final_dir)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&stage);
+        fs::write(&dest, bytes).map_err(|_| ServiceError::Fault("model.install.write"))?;
     }
-    result
+    if let Some(hook) = compile {
+        hook(&stage.0)?;
+    }
+    let final_dir = versions.join(&manifest.version);
+    if final_dir.join(VERIFIED).is_file() && compile.is_none() {
+        return Ok(final_dir);
+    }
+    // 暂存目录与安装目录同卷。核验记录与编译产物一同发布。
+    let marker = stage.0.join(VERIFIED);
+    fs::File::create(&marker)
+        .and_then(|mut f| {
+            f.write_all(manifest.version.as_bytes())?;
+            f.sync_all()
+        })
+        .map_err(|_| ServiceError::Fault("model.install.marker"))?;
+    // 不覆盖就绪版本。损坏版本由用户明确移除后重试。
+    fs::rename(&stage.0, &final_dir).map_err(|_| ServiceError::Fault("model.install.publish"))?;
+    Ok(final_dir)
 }
 
-/// 移除一个已安装版本（只回收该版本目录与标记），返回是否实际删除。
-/// 调用前须由 `remove_decision` 确认未被任务占用；本函数不检查占用。
-///
+pub(crate) fn write_active(versions: &Path, version: &str) -> Result<(), ServiceError> {
+    let stage = TempDir::new(versions)?;
+    let record = stage.0.join("active");
+    fs::File::create(&record)
+        .and_then(|mut f| {
+            f.write_all(version.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| fs::rename(record, versions.join("active")))
+        .map_err(|_| ServiceError::Fault("model.install.activate"))
+}
+
 /// # Errors
-/// 删除失败返回稳定错误码，调用方保留实际占用并提供重试。
+/// 目录回收失败时报告错误，保留可重试入口。
 pub fn remove_installed(
     root: &Path,
     resource_id: &str,
     version: &str,
 ) -> Result<bool, ServiceError> {
-    let versions = root.join("models").join(resource_id);
-    let dir = versions.join(version);
-    let marker = versions.join(format!("{version}.verified"));
-    if !dir.exists() && !marker.exists() {
-        return Ok(false);
+    if !crate::local_models::safe_segment(resource_id)
+        || !crate::local_models::safe_segment(version)
+    {
+        return Err(ServiceError::Fault("model.remove.version"));
     }
-    fs::remove_dir_all(&dir).map_err(|_| ServiceError::Fault("model.remove.dir"))?;
-    if marker.exists() {
-        fs::remove_file(&marker).map_err(|_| ServiceError::Fault("model.remove.marker"))?;
+    let path = root.join("models").join(resource_id).join(version);
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(ServiceError::Fault("model.remove.dir")),
     }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -269,7 +385,7 @@ mod tests {
         let installed = install_verified(&root, &m, &files, Some(&hook)).unwrap();
         assert!(installed.exists(), "发布目录存在");
         assert!(
-            root.join("models/sky-seg-small/v1.verified").exists(),
+            root.join("models/sky-seg-small/v1/verified").exists(),
             "有核验标记"
         );
         assert!(compiled.get(), "发布前试算钩子被调用");

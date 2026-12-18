@@ -54,6 +54,13 @@ static NSURL *lc_depth_model_url(void) {
         }
     }
     if (url == NULL && [bundle bundleIdentifier] == NULL) {
+        NSURL *near = [[[bundle executableURL] URLByDeletingLastPathComponent]
+            URLByAppendingPathComponent:@"resources/DepthSmall.mlmodelc"];
+        if (near != nil && [[NSFileManager defaultManager] fileExistsAtPath:[near path]]) {
+            url = near;
+        }
+    }
+    if (url == NULL && [bundle bundleIdentifier] == NULL) {
         // 独立探针与测试宿主没有主包标识：只认显式注入的已编译资源路径。
         NSString *path = [[NSProcessInfo processInfo].environment objectForKey:@"LUMICRAFT_C21_DEPTH_MODEL"];
         if (path != nil) {
@@ -61,6 +68,20 @@ static NSURL *lc_depth_model_url(void) {
         }
     }
     return url;
+}
+
+int32_t lc_depth_probe(void) {
+    @autoreleasepool {
+        NSURL *url = lc_depth_model_url();
+        if (url == nil) return 1;
+        MLModel *model = [MLModel modelWithContentsOfURL:url error:nil];
+        MLImageConstraint *input = model.modelDescription.inputDescriptionsByName[@"image"].imageConstraint;
+        MLImageConstraint *output = model.modelDescription.outputDescriptionsByName[@"depth"].imageConstraint;
+        return input != nil && output != nil && input.pixelsWide == LC_DEPTH_W
+            && input.pixelsHigh == LC_DEPTH_H && output.pixelsWide == LC_DEPTH_W
+            && output.pixelsHigh == LC_DEPTH_H
+            && output.pixelFormatType == kCVPixelFormatType_OneComponent16Half ? 0 : 2;
+    }
 }
 
 int32_t lc_depth_capabilities(char *version_out, size_t cap) {

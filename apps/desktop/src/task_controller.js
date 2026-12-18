@@ -163,6 +163,9 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
 
   function renderAux() {
     if (!auxEl) return;
+    const focused = doc.activeElement;
+    const row = focused?.closest?.(".task-aux-row");
+    const restore = row ? [row.dataset.taskKind, row.dataset.taskId, focused.textContent] : null;
     auxEl.replaceChildren();
     for (const { kind, taskId, info, controls } of auxRows.values()) {
       const line = doc.createElement("div");
@@ -192,6 +195,10 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
         line.append(retry);
       }
       auxEl.append(line);
+      if (restore?.[0] === kind && restore[1] === String(taskId)) {
+        const button = Array.from(line.querySelectorAll("button")).find((btn) => btn.textContent === restore[2]);
+        button?.focus({ preventScroll: true });
+      }
     }
     auxEl.hidden = auxRows.size === 0;
   }

@@ -247,3 +247,71 @@ fn workspace_change_resets_check_entirely() {
     start(&service, &ws2, 0, i2, false);
     assert!(service.culling_status().is_some());
 }
+
+#[test]
+fn v313_one_to_one_review_and_mark_reject_a_replaced_source() {
+    use lumicraft_service::archive::SharedFlag;
+    use lumicraft_service::curation_flow::{MarkRequest, MarkRequestItem};
+
+    let root = dir("v313-original");
+    let first = root.join("first.png");
+    let other = root.join("other.png");
+    write_png(&first, 29);
+    write_png(&other, 31);
+    let service = service_with_group(&root, &[first.clone(), other]);
+    let group = service.workspace_snapshot().unwrap();
+    let id = group.entries[0].photo_id.clone();
+    start(
+        &service,
+        &group.id,
+        group.binding_generation,
+        service.culling_alloc_intent(),
+        false,
+    );
+    let run = service.culling_status().unwrap().run_id;
+    let activation = service.activation_id();
+    let (pixels, binding) = service
+        .culling_review_frame(
+            &group.id,
+            group.binding_generation,
+            Some(run),
+            &id,
+            Some([0.5, 0.5, 10.0, 7.0]),
+        )
+        .unwrap();
+    let decoded = image::load_from_memory(&pixels).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (10, 7));
+    assert_eq!(activation, service.activation_id());
+
+    write_png(&first, 77);
+    assert!(
+        service
+            .curation_apply_marks_seen(
+                &MarkRequest {
+                    scope: group.id.clone(),
+                    items: vec![MarkRequestItem::File {
+                        photo_id: id.clone(),
+                        expected_revision: 0,
+                        flag: SharedFlag::Selected,
+                    }],
+                },
+                Some((&id, &binding.sha256))
+            )
+            .is_err()
+    );
+    assert!(
+        service
+            .culling_review_frame(&group.id, group.binding_generation, Some(run), &id, None)
+            .is_err()
+    );
+    let view = service.culling_begin_view(run).unwrap();
+    assert!(service.culling_authorize_view(&view));
+    let page = service.culling_page(&view, 64).unwrap();
+    let photo = page
+        .items
+        .iter()
+        .find(|photo| photo.photo_id == id)
+        .unwrap();
+    assert_eq!(photo.suggestions, []);
+    assert!(photo.states.iter().any(|(_, value)| value == "unavailable"));
+}

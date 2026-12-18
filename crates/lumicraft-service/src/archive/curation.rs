@@ -161,7 +161,30 @@ impl Archive {
         .map_err(|_| ArchiveError::Write("mark_load"))
     }
 
-    /// 批量读取一组绑定的独立文件标记，按摘要索引；用于清单只读投影。
+    /// # Errors
+    /// 读取已有标记及配对的文件定位失败时返回错误。
+    pub fn curation_known_paths(
+        &self,
+    ) -> Result<std::collections::HashSet<std::path::PathBuf>, ArchiveError> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT path_bytes FROM photo_mark UNION SELECT raw_path FROM pair_group UNION SELECT jpeg_path FROM pair_group",
+        ).map_err(|_| ArchiveError::Write("curation_paths"))?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|_| ArchiveError::Write("curation_paths"))?;
+        paths
+            .map(|path| {
+                path.map(|path| path_from_bytes(&path))
+                    .map_err(|_| ArchiveError::Write("curation_paths"))
+            })
+            .collect()
+    }
+
+    /// 读取已核验文件的选片标记。
+    ///
+    /// # Errors
+    /// 无法读取档库时返回错误。
     pub fn load_marks(
         &self,
         bindings: &[SourceBinding],

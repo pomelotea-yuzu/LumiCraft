@@ -43,11 +43,12 @@ export function buildReviewCandidates(referenceId, item, visibleIds) {
  * 无命中返回 null。
  */
 export function faceBoxOverlay(item) {
-  const hit = (item?.suggestions ?? []).find(
-    (s) => s.kind === "maybe_eyes_closed" && Array.isArray(s.face_box) && s.face_box.length === 4,
-  );
+  const hit = (item?.suggestions ?? []).find((s) => {
+    const box = s.faceBox ?? s.face_box;
+    return s.kind === "maybe_eyes_closed" && Array.isArray(box) && box.length === 4;
+  });
   if (!hit) return null;
-  const [x, y, w, h] = hit.face_box;
+  const [x, y, w, h] = hit.faceBox ?? hit.face_box;
   const pct = (v) => `${(v * 100).toFixed(2)}%`;
   return {
     left: pct(x),

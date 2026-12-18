@@ -95,6 +95,18 @@ struct NativeFaceEyes {
 
 const MAX_FACES: u32 = 8;
 
+#[cfg(target_os = "macos")]
+fn scaled_eye(mut eye: EyeObservation, face: &NativeFaceEyes, proxy: &Proxy) -> EyeObservation {
+    let long_edge = f64::from(proxy.width.max(proxy.height));
+    let sx = f64::from(face.bbox[2]) * f64::from(proxy.width) / long_edge;
+    let sy = f64::from(face.bbox[3]) * f64::from(proxy.height) / long_edge;
+    for (x, y) in &mut eye.contour {
+        *x *= sx;
+        *y *= sy;
+    }
+    eye
+}
+
 /// 系统 Vision 眼部供应者：锁定 revision 3 + 76 点 constellation。
 #[derive(Debug, Clone, Copy)]
 pub struct VisionEyeProvider;
@@ -204,8 +216,8 @@ impl VisionEyeProvider {
                         f64::from(f.bbox[2]),
                         f64::from(f.bbox[3]),
                     ],
-                    left: (f.left_precision != 0).then(|| conv(&f.left)),
-                    right: (f.right_precision != 0).then(|| conv(&f.right)),
+                    left: (f.left_precision != 0).then(|| scaled_eye(conv(&f.left), f, proxy)),
+                    right: (f.right_precision != 0).then(|| scaled_eye(conv(&f.right), f, proxy)),
                 })
                 .collect();
             // 首脸用于单脸门兼容；多脸时 left/right 仍只给首脸，逐脸判断走 faces。

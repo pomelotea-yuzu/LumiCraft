@@ -82,8 +82,8 @@ impl ResourceManifest {
     /// # Errors
     /// 返回稳定错误码，界面按码显示"清单不可用"。
     pub fn validate(&self) -> Result<(), ServiceError> {
-        if self.resource_id.is_empty()
-            || self.version.is_empty()
+        if !safe_segment(&self.resource_id)
+            || !safe_segment(&self.version)
             || self.directory_id.is_empty()
             || self.license.is_empty()
         {
@@ -97,9 +97,8 @@ impl ResourceManifest {
             let p = &f.relative_path;
             if p.is_empty()
                 || p.starts_with('/')
-                || p.contains('\\')
-                || p.split('/')
-                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                || p.split('/').any(|seg| !safe_segment(seg))
+                || f.size == 0
             {
                 return Err(ServiceError::Fault("model.manifest.path"));
             }
@@ -150,11 +149,12 @@ pub fn validate_download_source(
     ))
 }
 
-fn safe_segment(s: &str) -> bool {
+pub(crate) fn safe_segment(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        && s != "."
         && !s.contains("..")
 }
 
@@ -215,16 +215,22 @@ pub fn catalog_manifest(resource_id: &str) -> Option<(ResourceManifest, &'static
                 compatibility: "macOS 13+".into(),
                 files: vec![
                     ManifestFile {
+                        relative_path: "SkySegSmall.mlpackage/Manifest.json".into(),
+                        size: 617,
+                        sha256: "2ef47fc3ea776f1f11b8870284fe15974e6d8be96515d071851df0d407791677"
+                            .into(),
+                    },
+                    ManifestFile {
                         relative_path: "SkySegSmall.mlpackage/Data/com.apple.CoreML/model.mlmodel"
                             .into(),
-                        size: 0, // 发布前由审核流程核准固定字节数；0 表示清单未完整登记。
+                        size: 256_359,
                         sha256: "f12a39fe104d0a5d2285820d322d9697de5a5011ee355132cbc01822e9d1a06f"
                             .into(),
                     },
                     ManifestFile {
                         relative_path:
                             "SkySegSmall.mlpackage/Data/com.apple.CoreML/weights/weight.bin".into(),
-                        size: 0,
+                        size: 2_268_608,
                         sha256: "5df3feebcc15a77480fabb9896b96036e5acc38dc043af414f09dc5b1d296efb"
                             .into(),
                     },
@@ -242,7 +248,7 @@ pub fn builtin_catalog(vision_available: bool, bundled_sky: bool) -> Vec<Capabil
     vec![
         Capability {
             id: "culling.similarity",
-            purpose: "相似与连拍提示",
+            purpose: "选片 · 相似与连拍提示",
             source: CapabilitySource::Builtin,
             readiness: Readiness::Ready,
             version: Some(RULES_VERSION.to_string()),
@@ -251,7 +257,7 @@ pub fn builtin_catalog(vision_available: bool, bundled_sky: bool) -> Vec<Capabil
         },
         Capability {
             id: "culling.clarity",
-            purpose: "清晰度检查",
+            purpose: "选片 · 清晰度检查",
             source: CapabilitySource::Builtin,
             readiness: Readiness::Ready,
             version: Some(RULES_VERSION.to_string()),
@@ -260,7 +266,7 @@ pub fn builtin_catalog(vision_available: bool, bundled_sky: bool) -> Vec<Capabil
         },
         Capability {
             id: "culling.overexposure",
-            purpose: "过曝提醒",
+            purpose: "选片 · 过曝提醒",
             source: CapabilitySource::Builtin,
             readiness: Readiness::Ready,
             version: Some(RULES_VERSION.to_string()),
@@ -269,7 +275,7 @@ pub fn builtin_catalog(vision_available: bool, bundled_sky: bool) -> Vec<Capabil
         },
         Capability {
             id: "culling.eye",
-            purpose: "闭眼提示（系统 Vision）",
+            purpose: "选片 · 闭眼提示（系统 Vision）",
             source: CapabilitySource::System,
             readiness: if vision_available {
                 Readiness::Ready

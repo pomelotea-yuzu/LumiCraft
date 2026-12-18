@@ -18,7 +18,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::collections::HashMap;
 
-use super::analyze::{AnalysisMember, MemberEyes};
+use super::rules::SimilarityFeature;
+use super::state::ItemWire;
+use crate::archive::SourceBinding;
+
+#[derive(Clone, Debug)]
+pub(crate) struct CheckedPhoto {
+    pub item: ItemWire,
+    pub feature: Option<SimilarityFeature>,
+    pub binding: SourceBinding,
+}
 use super::eyes::VisionEyeProvider;
 #[cfg(test)]
 use super::rules::CheckOptions;
@@ -64,7 +73,7 @@ pub struct CullingRuntime {
     eye_available: bool,
     /// V3-13/3.2：上一轮成功成员的代理与眼部观测，供精细重试复用，不重复解码。
     /// 只在同工作区、同检查项下复用；换组/换项清空。
-    reuse: HashMap<String, (AnalysisMember, MemberEyes)>,
+    reuse: HashMap<String, CheckedPhoto>,
 }
 
 impl Default for CullingRuntime {
@@ -99,43 +108,42 @@ impl CullingRuntime {
             Arc::clone(self.active_cancel.as_ref().unwrap_or(&self.cancel))
         } else {
             let c = CheckCancel::new();
-            self.active_cancel = Some(Arc::clone(&c));
+            if let Some(old) = self.active_cancel.replace(Arc::clone(&c)) {
+                old.cancel();
+            }
             self.pending_views.clear();
             c
         };
         Some((accepted, cancel))
     }
 
-    /// V3-13/3.2：取上轮成功项的特征快照供重试复用（按 photo_id 索引）。
-    #[must_use]
-    pub fn snapshot_reuse(&self) -> HashMap<String, (AnalysisMember, MemberEyes)> {
-        self.reuse.clone()
+    pub(crate) fn cached(&self, photo_id: &str) -> Option<CheckedPhoto> {
+        self.reuse.get(photo_id).cloned()
     }
 
-    /// V3-13/3.2：保存本轮成功项的特征供后续重试复用；失败项不入缓存。
-    pub fn store_reuse(
-        &mut self,
-        members: &[AnalysisMember],
-        eyes: &[MemberEyes],
-        items: &[super::state::ItemWire],
-    ) {
-        let mut next = HashMap::new();
-        for ((member, eye), item) in members.iter().zip(eyes.iter()).zip(items.iter()) {
-            let ok = item.states.iter().all(|(_, s)| s != "failed");
-            if ok {
-                next.insert(member.photo_id.clone(), (member.clone(), eye.clone()));
-            }
+    pub(crate) fn remember(&mut self, run_id: RunId, photo: CheckedPhoto) {
+        if self.machine.run_is_current(run_id) {
+            self.reuse.insert(photo.item.photo_id.clone(), photo);
         }
-        self.reuse = next;
     }
 
-    /// 按原意图停止：推进状态机水位并置位取消信号（不泛指当前 run）。
+    /// 按原意图通知当前作业停止。
     pub fn stop(&mut self, intent: IntentId) -> bool {
         let changed = self.machine.cancel(intent);
-        if changed && let Some(c) = self.active_cancel.as_ref() {
+        if changed
+            && self
+                .machine
+                .status()
+                .is_some_and(|s| s.intent == intent && s.phase == "stopping")
+            && let Some(c) = self.active_cancel.as_ref()
+        {
             c.cancel();
         }
         changed
+    }
+
+    pub(crate) fn cancelled(&mut self, run_id: RunId) {
+        self.machine.cancelled(run_id);
     }
 
     /// 更新小摘要（只有当前 run 生效）。
@@ -167,6 +175,7 @@ impl CullingRuntime {
 
     /// 成员失效：撤成员及所有以它为对端的建议。
     pub fn invalidate_member(&mut self, photo_id: &str) -> bool {
+        self.reuse.remove(photo_id);
         self.machine.invalidate_member(photo_id)
     }
 
@@ -179,8 +188,7 @@ impl CullingRuntime {
     /// 一次可见性登记：先关投影门，返回待复验的视图（含权威结果版本）。
     pub fn begin_view(&mut self, run_id: RunId) -> Option<CullingView> {
         let view = self.machine.begin_view(run_id)?;
-        self.pending_views
-            .retain(|v| v.view_epoch != view.view_epoch);
+        self.pending_views.clear();
         self.pending_views.push(view.clone());
         Some(view)
     }
@@ -188,6 +196,9 @@ impl CullingRuntime {
     /// 复验回执：绑定视图与结果版本，按当前权威状态打开投影门。
     #[allow(clippy::too_many_arguments)]
     pub fn authorize_view(&mut self, view: &CullingView) -> bool {
+        if !self.pending_views.contains(view) {
+            return false;
+        }
         let current = self.machine.status().map_or(0, |s| s.result_revision);
         let ok = self.machine.authorize_view(view, current);
         if ok {
@@ -238,7 +249,10 @@ impl CullingRuntime {
     /// 工作区更换整体失效。
     pub fn reset_workspace(&mut self) {
         self.machine.reset_workspace();
-        self.active_cancel = None;
+        if let Some(old) = self.active_cancel.take() {
+            old.cancel();
+        }
+        self.reuse.clear();
         self.pending_views.clear();
     }
 
@@ -335,72 +349,26 @@ mod tests {
     }
 
     #[test]
-    fn reuse_cache_keeps_only_success_and_is_cleared_without_retry() {
-        // V3-13/3.2：只缓存成功项；重试保留，普通新一轮清空。
-        use super::super::analyze::AnalysisMember;
-        use super::super::rules::Proxy;
-        use crate::culling::state::ItemWire;
+    fn replacing_or_resetting_a_run_cancels_only_its_worker() {
         let mut rt = CullingRuntime::default();
-        let member = |id: &str| AnalysisMember {
-            photo_id: id.into(),
-            proxy: Proxy {
-                width: 1,
-                height: 1,
-                rgba: vec![0, 0, 0, 0],
-            },
-            capture_time: None,
-            device: None,
+        let request = |intent| CullingIntent {
+            intent,
+            group: group(),
+            refresh: false,
+            checks: CheckOptions::default(),
+            retry_failed: false,
         };
-        let no_eyes = || MemberEyes {
-            raw_face_count: 0,
-            face_confidence: 0.0,
-            left: None,
-            right: None,
-            faces: Vec::new(),
-            unavailable: Some("culling.eye.unavailable"),
-        };
-        let members = vec![member("a"), member("b")];
-        let eyes = vec![no_eyes(), no_eyes()];
-        let items = vec![
-            ItemWire {
-                photo_id: "a".into(),
-                suggestions: vec![],
-                states: vec![("all".into(), "completed".into())],
-            },
-            ItemWire {
-                photo_id: "b".into(),
-                suggestions: vec![],
-                states: vec![("all".into(), "failed".into())],
-            },
-        ];
-        rt.store_reuse(&members, &eyes, &items);
-        let snap = rt.snapshot_reuse();
-        assert!(snap.contains_key("a"), "成功项被缓存");
-        assert!(!snap.contains_key("b"), "失败项不入缓存");
-
-        // retry 意图保留缓存。
-        let i = rt.alloc_intent();
-        let _ = rt
-            .accept(CullingIntent {
-                intent: i,
-                group: group(),
-                refresh: true,
-                checks: CheckOptions::default(),
-                retry_failed: true,
-            })
-            .unwrap();
-        assert!(rt.snapshot_reuse().contains_key("a"));
-        // 非 retry 新一轮清空。
-        let i2 = rt.alloc_intent();
-        let _ = rt
-            .accept(CullingIntent {
-                intent: i2,
-                group: group(),
-                refresh: false,
-                checks: CheckOptions::default(),
-                retry_failed: false,
-            })
-            .unwrap();
-        assert!(rt.snapshot_reuse().is_empty());
+        let first = rt.alloc_intent();
+        let (_, first_worker) = rt.accept(request(first)).unwrap();
+        let second = rt.alloc_intent();
+        let (accepted, second_worker) = rt.accept(request(second)).unwrap();
+        assert!(first_worker.is_cancelled());
+        rt.stop(first);
+        assert!(!second_worker.is_cancelled());
+        rt.reset_workspace();
+        assert!(second_worker.is_cancelled());
+        let next = rt.alloc_intent();
+        let (receipt, _) = rt.accept(request(next)).unwrap();
+        assert_ne!(accepted.run_id, receipt.run_id);
     }
 }

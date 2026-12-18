@@ -132,3 +132,15 @@ test("conditions can be listed, toggled, removed and cleared", () => {
   q = clearConditions(q);
   assert.deepEqual(q, { ...createCurationQuery(), search: "", flags: [], formats: [], devices: [], edited: [] });
 });
+
+test("all file filters and stars must match the same file of a pair", () => {
+  const pair = entry("raw", "a.NEF", {
+    members: [
+      entry("raw", "a.NEF", { format: "raw", edited: false, starred: false }),
+      entry("jpeg", "a.JPG", { format: "jpeg", edited: true, starred: true }),
+    ],
+  });
+  assert.equal(runCurationQuery([pair], createCurationQuery({ formats: ["raw"], edited: ["edited"] })).visible.length, 0);
+  assert.equal(runCurationQuery([pair], createCurationQuery({ formats: ["raw"], starredOnly: true })).visible.length, 0);
+  assert.equal(runCurationQuery([pair], createCurationQuery({ formats: ["jpeg"], starredOnly: true })).visible.length, 1);
+});

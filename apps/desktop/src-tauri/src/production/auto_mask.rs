@@ -17,6 +17,7 @@ pub struct AutoConfirmReq {
     pub replace: bool,
     #[serde(default)]
     pub activation: Option<u64>,
+    pub candidate_id: String,
 }
 
 #[tauri::command]
@@ -41,7 +42,7 @@ pub fn prod_auto_confirm(
         .map_err(|e| state.fail(e))?;
     let confirmed = state
         .service
-        .confirm_auto(req.kind, req.replace)
+        .confirm_seen_auto(req.kind, req.replace, &req.candidate_id)
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(confirmed).map_err(|e| e.to_string())
 }
@@ -56,14 +57,17 @@ pub fn prod_auto_status(state: State<'_, ProdState>) -> Result<serde_json::Value
 }
 
 #[tauri::command]
-pub fn prod_auto_capabilities() -> serde_json::Value {
+pub fn prod_auto_capabilities(state: State<'_, ProdState>) -> serde_json::Value {
     use lumicraft_service::auto_mask::VisionAutoProvider;
     let subject = lumicraft_core::AutoRegionKind::Subject;
-    let sky = lumicraft_core::AutoRegionKind::Sky;
+    let catalog = state.service.local_model_catalog();
+    let sky = catalog["capabilities"]
+        .as_array()
+        .and_then(|caps| caps.iter().find(|c| c["id"] == "mask.sky"));
     json!({
         "subjectAvailable": VisionAutoProvider::available(subject),
         "subjectProvider": VisionAutoProvider::version(subject),
-        "skyAvailable": VisionAutoProvider::available(sky),
-        "skyProvider": VisionAutoProvider::version(sky),
+        "skyAvailable": sky.is_some_and(|s| s["readiness"] == "ready"),
+        "skyProvider": sky.map(|s| &s["version"]),
     })
 }

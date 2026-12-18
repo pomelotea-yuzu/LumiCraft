@@ -16,6 +16,7 @@ pub struct MarkItemReq {
     raw_id: String,
     #[serde(default)]
     jpeg_id: String,
+    #[serde(default)]
     expected_revision: u64,
     flag: u8,
 }
@@ -25,6 +26,7 @@ pub struct MarkItemReq {
 pub struct MarkBatchReq {
     scope: String,
     items: Vec<MarkItemReq>,
+    seen: Option<(String, String)>,
 }
 
 fn decode_flag(flag: u8) -> Result<SharedFlag, String> {
@@ -39,19 +41,20 @@ fn decode_flag(flag: u8) -> Result<SharedFlag, String> {
 
 /// 读取当前工作区每条成员的标记与修订（按摘要索引）。
 #[tauri::command]
-pub fn prod_curation_marks(
+pub async fn prod_curation_marks(
     state: State<'_, ProdState>,
     workspace_id: String,
 ) -> Result<serde_json::Value, String> {
-    state
-        .service
-        .curation_marks(&workspace_id)
+    let service = Arc::clone(&state.service);
+    tauri::async_runtime::spawn_blocking(move || service.curation_marks(&workspace_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| state.fail(e))
 }
 
 /// 一次事务写入一批标记（普通文件 + 配对共享 + 确认配对）。
 #[tauri::command]
-pub fn prod_curation_apply_marks(
+pub async fn prod_curation_apply_marks(
     state: State<'_, ProdState>,
     req: MarkBatchReq,
 ) -> Result<serde_json::Value, String> {
@@ -78,13 +81,21 @@ pub fn prod_curation_apply_marks(
         };
         items.push(parsed);
     }
-    state
-        .service
-        .curation_apply_marks(&MarkRequest {
-            scope: req.scope,
-            items,
-        })
-        .map_err(|e| state.fail(e))
+    let service = Arc::clone(&state.service);
+    let seen = req.seen;
+    tauri::async_runtime::spawn_blocking(move || {
+        let seen = seen.as_ref().map(|(id, sha)| (id.as_str(), sha.as_str()));
+        service.curation_apply_marks_seen(
+            &MarkRequest {
+                scope: req.scope,
+                items,
+            },
+            seen,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| state.fail(e))
 }
 
 /// 撤回某来源最近一次成功改标。
@@ -249,12 +260,13 @@ pub fn prod_photo_set_member_edit(
 
 /// 为选片清单补轻量元数据（设备/时间/编辑状态）。
 #[tauri::command]
-pub fn prod_curation_metadata(
+pub async fn prod_curation_metadata(
     state: State<'_, ProdState>,
     workspace_id: String,
 ) -> Result<serde_json::Value, String> {
-    state
-        .service
-        .curation_metadata(&workspace_id)
+    let service = Arc::clone(&state.service);
+    tauri::async_runtime::spawn_blocking(move || service.curation_metadata(&workspace_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| state.fail(e))
 }

@@ -27,6 +27,12 @@ export function createWorkspaceView({
   readSourceId,
   readBrowseMode,
   readPairView,
+  readGridEntries,
+  readCardSelection,
+  onCardSelection,
+  onPairToggle,
+  onGridFilter,
+  onClearSelection,
   onWorkspaceChange,
   onGridChange,
   onActivate,
@@ -92,6 +98,7 @@ export function createWorkspaceView({
       const stars = new Set(starredPhotoIds(group));
       return group.entries.filter((e) => stars.has(e.photoId));
     }
+    if (readGridEntries) return readGridEntries();
     if (gridFilter === "starred") {
       const stars = new Set(starredPhotoIds(group));
       return group.entries.filter((e) => stars.has(e.photoId) && merged(e));
@@ -111,7 +118,13 @@ export function createWorkspaceView({
     const group = readWorkspace();
     if (!isGroup(group) || !group.workspaceId) return;
     const ticket = ++generation;
-    const ids = visiblePhotoIds().slice(0, 32);
+    const ids = readGridOpen()
+      ? [...el.gridSlot.querySelectorAll("[data-photo-card]")].filter((card) => {
+        const img = card.getBoundingClientRect();
+        const grid = el.gridSlot.getBoundingClientRect();
+        return img.top < grid.bottom + 120 && img.bottom > grid.top - 120;
+      }).map((card) => card.dataset.photoCard).slice(0, 32)
+      : visiblePhotoIds().slice(0, 32);
     for (const photoId of ids) {
       if (ticket !== generation) return;
       if (thumbCache.has(photoId)) continue;
@@ -125,7 +138,12 @@ export function createWorkspaceView({
         thumbCache.set(photoId, url);
         updateThumb(photoId, url);
       } catch {
-        // 缩略图失败只留占位，不影响开图与编辑。
+        const cards = doc.querySelectorAll(`[data-photo-card="${CSS.escape(photoId)}"] .thumb-placeholder`);
+        const entry = group.entries.find((item) => item.photoId === photoId);
+        const isRaw = /\.(nef|cr[23]|arw|raf|dng|orf|rw2|nrw)$/i.test(entry?.name ?? "");
+        for (const placeholder of cards) {
+          placeholder.textContent = isRaw ? "RAW · 暂无缩略图" : "预览不可用";
+        }
       }
     }
   }
@@ -145,7 +163,9 @@ export function createWorkspaceView({
   function makePhotoCard(entry) {
     const group = readWorkspace();
     const pairView = readPairView?.();
-    const pairGroup = pairView?.byAnchor?.get(entry.photoId);
+    const pairGroup = readGridOpen() && !entry.explicitSide ? pairView?.byAnchor?.get(entry.photoId) : null;
+    const checked = pairGroup ? (readCardSelection?.(entry.photoId) ?? group.selected.includes(entry.photoId))
+      : group.selected.includes(entry.photoId);
     // 合并卡片：修 RAW 或修其配对 JPEG 时都算「当前」，便于找回所选成员。
     const isCurrent = entry.photoId === group.currentId
       || Boolean(pairGroup && pairGroup.jpegId === group.currentId);
@@ -153,7 +173,7 @@ export function createWorkspaceView({
     card.className = "photo-card";
     card.dataset.photoCard = entry.photoId;
     card.dataset.current = isCurrent ? "1" : "0";
-    card.dataset.selected = group.selected.includes(entry.photoId) ? "1" : "0";
+    card.dataset.selected = checked ? "1" : "0";
     card.dataset.starred = starredPhotoIds(group).includes(entry.photoId) ? "1" : "0";
     card.dataset.failed = entry.failed ? "1" : "0";
     const compareSide = compareSel.active ? sideOf(compareSel, entry.photoId) : null;
@@ -220,11 +240,27 @@ export function createWorkspaceView({
     const check = doc.createElement("input");
     check.type = "checkbox";
     check.className = "photo-select";
-    check.checked = group.selected.includes(entry.photoId);
+    check.checked = checked;
+    if (pairGroup && readCardSelection) check.dataset.selectPair = "1";
     check.dataset.selectPhoto = entry.photoId;
     check.setAttribute("aria-label", `选择 ${entry.name}`);
     card.append(open, star, check);
-    if (card._jpegBtn) card.append(card._jpegBtn);
+    const actions = doc.createElement("div");
+    actions.className = "photo-card-actions";
+    if (card._jpegBtn) actions.append(card._jpegBtn);
+    const fold = pairGroup ?? (entry.explicitSide ? pairView?.byAnchor?.get(pairView.anchorOf.get(entry.photoId)) : null);
+    if (fold && onPairToggle) {
+      const button = doc.createElement("button");
+      button.type = "button";
+      button.className = "pair-toggle";
+      button.textContent = pairGroup ? "展开配对" : "收起配对";
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onPairToggle(fold.anchorId, Boolean(pairGroup));
+      });
+      actions.append(button);
+    }
+    card.append(actions);
     return card;
   }
 
@@ -318,10 +354,21 @@ export function createWorkspaceView({
     container.addEventListener("change", (event) => {
       const check = event.target.closest("[data-select-photo]");
       if (!check) return;
-      onWorkspaceChange(toggleSelection(readWorkspace(), check.dataset.selectPhoto));
+      if (check.dataset.selectPair) {
+        onCardSelection?.(check.dataset.selectPhoto, check.checked);
+      } else {
+        onWorkspaceChange(toggleSelection(readWorkspace(), check.dataset.selectPhoto));
+      }
+      const id = check.dataset.selectPhoto;
       render();
+      container.querySelector(`[data-select-photo="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
     });
   }
+  let scrollTimer;
+  el.gridSlot.addEventListener("scroll", () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => { void refreshThumbs(); }, 120);
+  }, { passive: true });
   el.prev.addEventListener("click", () => {
     const next = stepPhotoId(readWorkspace(), -1);
     if (next) onActivate(next);
@@ -332,6 +379,7 @@ export function createWorkspaceView({
   });
   // C22 R01：清空勾选在网格工具区常驻，不依赖照片条是否有星标。
   el.selectedClear.addEventListener("click", () => {
+    onClearSelection?.();
     onWorkspaceChange(clearSelection(readWorkspace()));
     render();
   });
@@ -339,6 +387,7 @@ export function createWorkspaceView({
   el.gridBack.addEventListener("click", () => onGridChange(false));
   el.gridFilter.addEventListener("click", () => {
     gridFilter = gridFilter === "starred" ? "all" : "starred";
+    onGridFilter?.(gridFilter === "starred");
     render();
     // 焦点跟随可见卡片；筛选后当前图不可见时落在筛选控件本身。
     const focusTarget = gridInitialFocus(el.gridSlot, readWorkspace().currentId, doc) ?? el.gridFilter;

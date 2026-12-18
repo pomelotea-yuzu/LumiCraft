@@ -115,13 +115,20 @@ export function createAutoMaskController({ invoke, applyPatches, current, status
     state.busy = true;
     try {
       const confirmed = await invoke("prod_auto_confirm", {
-        req: { kind: state.kind, replace },
+        req: { kind: state.kind, replace, candidateId: candidate().candidate_id },
       });
       state.candidates[state.kind] = null;
       status(`已${replace ? "替换" : "应用"}选区，修订 ${confirmed.revision}。`);
       return confirmed;
     } catch (error) {
-      status(MESSAGES[error?.message] ?? error?.message ?? String(error));
+      const code = error?.message ?? String(error);
+      if (code.includes("auto.model_changed") || code.includes("auto.candidates")) {
+        state.candidates[state.kind] = null;
+        state.reasons[state.kind] = "候选已失效，请重新识别。";
+        status(message());
+      } else {
+        status(MESSAGES[code] ?? code);
+      }
       return null;
     } finally {
       state.busy = false;

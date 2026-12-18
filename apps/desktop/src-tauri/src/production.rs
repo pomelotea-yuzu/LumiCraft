@@ -113,6 +113,7 @@ impl ProdState {
 
     /// `setup` 阶段注入应用数据目录。
     pub fn set_data_dir(&self, dir: PathBuf) {
+        self.service.set_model_root(dir.clone());
         if let Ok(mut slot) = self.data_dir.lock() {
             *slot = Some(dir);
         }

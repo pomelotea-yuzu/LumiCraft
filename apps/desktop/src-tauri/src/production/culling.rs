@@ -178,6 +178,20 @@ pub fn prod_culling_page_visible(
     }
 }
 
+#[tauri::command]
+pub async fn prod_culling_revalidate(
+    state: State<'_, ProdState>,
+    run_id: u64,
+    visible_ids: Vec<String>,
+) -> Result<bool, String> {
+    let service = Arc::clone(&state.service);
+    tauri::async_runtime::spawn_blocking(move || {
+        service.culling_revalidate_visible(run_id, &visible_ids)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// 按原票 ACK 一页（采用或丢弃都已实际收取）。
 #[tauri::command]
 pub fn prod_culling_page_ack(state: State<'_, ProdState>, req: CullingAckReq) -> serde_json::Value {
@@ -193,43 +207,47 @@ pub fn prod_culling_capabilities(_state: State<'_, ProdState>) -> serde_json::Va
 
 // ---- V3-13 · 本机模型 ----
 
-/// 本机能力目录：内置/Vision/随包按实际探测，只读、不联网、不需照片。
+/// 本机能力目录不联网，模型加载探测放在后台。
 #[tauri::command]
-pub fn prod_local_model_catalog(state: State<'_, ProdState>) -> serde_json::Value {
-    state.service.local_model_catalog()
-}
-
-/// 按用途与就绪状态筛选能力（模型页查找）。
-#[tauri::command]
-pub fn prod_local_model_filter(
+pub async fn prod_local_model_catalog(
     state: State<'_, ProdState>,
-    query: String,
-    only: Option<String>,
-) -> serde_json::Value {
-    state.service.local_model_filter(&query, only.as_deref())
+) -> Result<serde_json::Value, String> {
+    let service = Arc::clone(&state.service);
+    tauri::async_runtime::spawn_blocking(move || service.local_model_catalog())
+        .await
+        .map_err(|e| e.to_string())
 }
 
-/// 当前生效的资源版本（工具与状态页共用）。
+/// 启动或复用一次已明确发起的模型准备。
 #[tauri::command]
-pub fn prod_local_model_active(
-    state: State<'_, ProdState>,
-    resource_id: String,
-) -> serde_json::Value {
-    json!({ "version": state.service.model_active_version(&resource_id) })
-}
-
-/// 备齐一个已审核资源：只传资源 ID 与版本，下载源与安装路径由服务决定。
-#[tauri::command]
-pub fn prod_local_model_prepare(
+pub async fn prod_local_model_prepare(
     state: State<'_, ProdState>,
     resource_id: String,
     version: String,
+    package: Option<PathBuf>,
 ) -> Result<serde_json::Value, String> {
-    state
-        .service
-        .model_prepare(&resource_id, &version)
-        .map_err(|e| state.fail(e))?;
-    Ok(json!({ "resourceId": resource_id, "version": version, "ready": true }))
+    let service = Arc::clone(&state.service);
+    let (task, start) =
+        tauri::async_runtime::spawn_blocking(move || service.model_begin(&resource_id, &version))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| state.fail(e))?;
+    if start {
+        let service = Arc::clone(&state.service);
+        let id = task.id;
+        tauri::async_runtime::spawn_blocking(move || service.model_execute(id, package));
+    }
+    Ok(json!(task))
+}
+
+#[tauri::command]
+pub fn prod_local_model_status(state: State<'_, ProdState>) -> serde_json::Value {
+    json!(state.service.model_task())
+}
+
+#[tauri::command]
+pub fn prod_local_model_stop(state: State<'_, ProdState>, id: u64) {
+    state.service.model_stop(id);
 }
 
 /// 移除一个下载副本（占用中拒绝，返回原因）。
@@ -238,11 +256,44 @@ pub fn prod_local_model_remove(
     state: State<'_, ProdState>,
     resource_id: String,
     version: String,
-    in_use: bool,
 ) -> Result<serde_json::Value, String> {
     state
         .service
-        .model_remove(&resource_id, &version, in_use)
+        .model_remove(&resource_id, &version)
         .map_err(|e| state.fail(e))?;
     Ok(json!({ "resourceId": resource_id, "version": version, "removed": true }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CullingReviewReq {
+    workspace_id: String,
+    binding_generation: u64,
+    run_id: Option<u64>,
+    photo_id: String,
+    region: Option<[f64; 4]>,
+}
+
+#[tauri::command]
+pub async fn prod_culling_review(
+    state: State<'_, ProdState>,
+    req: CullingReviewReq,
+) -> Result<tauri::ipc::Response, String> {
+    let service = Arc::clone(&state.service);
+    let (mut png, binding) = tauri::async_runtime::spawn_blocking(move || {
+        service.culling_review_frame(
+            &req.workspace_id,
+            req.binding_generation,
+            req.run_id,
+            &req.photo_id,
+            req.region,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| state.fail(e))?;
+    // 摘要是所读 PNG 前的固定长度 ASCII 字段，不回传私有路径。
+    let mut reply = binding.sha256.into_bytes();
+    reply.append(&mut png);
+    Ok(tauri::ipc::Response::new(reply))
 }

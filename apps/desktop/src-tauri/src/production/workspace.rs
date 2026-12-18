@@ -150,13 +150,14 @@ pub fn prod_browse_page(
 
 /// V3-05/3.1：按当前浏览清单计算自动配对建议（只读，不改会话、不写存档）。
 #[tauri::command]
-pub fn prod_browse_pairs(
+pub async fn prod_browse_pairs(
     state: State<'_, ProdState>,
     workspace_id: String,
 ) -> Result<serde_json::Value, String> {
-    state
-        .service
-        .browse_pair_suggestions(&workspace_id)
+    let service = Arc::clone(&state.service);
+    tauri::async_runtime::spawn_blocking(move || service.browse_pair_suggestions(&workspace_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| state.fail(e))
 }
 

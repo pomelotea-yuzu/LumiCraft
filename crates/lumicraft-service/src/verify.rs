@@ -75,7 +75,7 @@ pub fn verify_source(
     max_bytes: u64,
     still_current: &impl Fn() -> bool,
 ) -> Verification {
-    verify_core(path, root, expected, max_bytes, still_current).0
+    verify_core(path, root, expected, max_bytes, still_current, false).0
 }
 
 /// V3-13/2.2：核验并**返回同一份已核验字节**，供调用方直接解码。
@@ -91,7 +91,7 @@ pub fn verify_source_with_bytes(
     max_bytes: u64,
     still_current: &impl Fn() -> bool,
 ) -> (Verification, Vec<u8>) {
-    verify_core(path, root, expected, max_bytes, still_current)
+    verify_core(path, root, expected, max_bytes, still_current, true)
 }
 
 #[allow(clippy::type_complexity, reason = "核验结论与字节是同一操作的两个产物")]
@@ -101,6 +101,7 @@ fn verify_core(
     expected: Option<&SourceBinding>,
     max_bytes: u64,
     still_current: &impl Fn() -> bool,
+    keep_bytes: bool,
 ) -> (Verification, Vec<u8>) {
     if !still_current() {
         return (
@@ -162,7 +163,9 @@ fn verify_core(
             }
         };
         hasher.update(&buffer[..read]);
-        bytes.extend_from_slice(&buffer[..read]);
+        if keep_bytes {
+            bytes.extend_from_slice(&buffer[..read]);
+        }
     }
     // 读取期间文件被追长：以实际读到的字节为准，但超过累计上限已在上一步拒绝。
     let _ = declared;

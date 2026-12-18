@@ -74,6 +74,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn lc_sky_capabilities(version_out: *mut c_char, cap: usize) -> i32;
     fn lc_sky_segment(
+        model_path: *const c_char,
         rgba: *const u8,
         width: c_uint,
         height: c_uint,
@@ -217,11 +218,24 @@ impl AutoProvider for VisionAutoProvider {
         Self::sky_version()
     }
 
-    #[allow(unsafe_code, reason = "平台桥接只在受界缓冲上调用")]
     fn segment(&self, proxy: &ProxyImage, kind: AutoRegionKind) -> Result<RawAuto, ServiceError> {
-        if !Self::available(kind) {
+        Self::segment_at(proxy, kind, None)
+    }
+}
+
+impl VisionAutoProvider {
+    #[allow(unsafe_code, reason = "平台桥接只在受界缓冲上调用")]
+    fn segment_at(
+        proxy: &ProxyImage,
+        kind: AutoRegionKind,
+        path: Option<&std::path::Path>,
+    ) -> Result<RawAuto, ServiceError> {
+        if path.is_none() && !Self::available(kind) {
             return Err(ServiceError::Fault("auto.provider_unavailable"));
         }
+        let path = path
+            .map(crate::local_models_flow::native_path)
+            .transpose()?;
         let mut samples: Vec<f32> = Vec::new();
         let (width, height, code) = unsafe {
             match kind {
@@ -243,6 +257,7 @@ impl AutoProvider for VisionAutoProvider {
                 }
                 AutoRegionKind::Sky => {
                     let code = lc_sky_segment(
+                        path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
                         proxy.rgba.as_ptr(),
                         proxy.width,
                         proxy.height,
@@ -317,6 +332,7 @@ pub struct AutoCandidateWire {
     pub kind: AutoRegionKind,
     pub provider: String,
     pub key: String,
+    pub candidate_id: String,
     pub x0: u32,
     pub y0: u32,
     pub x1: u32,
@@ -351,6 +367,7 @@ pub(crate) struct AutoCandidate {
     pub(crate) key: AnalysisRequestKey,
     pub(crate) raw: RawAuto,
     pub(crate) coverage: CoverageMap,
+    model_generation: Option<u64>,
     pub(crate) _leases: Vec<Arc<BudgetLease>>,
 }
 
@@ -400,12 +417,22 @@ fn preview_grid(coverage: &CoverageMap) -> Vec<u8> {
     out
 }
 
+fn candidate_identity(candidate: &AutoCandidate) -> String {
+    format!(
+        "{}:{}:{}",
+        candidate.ticket.activation,
+        candidate.ticket.generation,
+        candidate.key.identity()
+    )
+}
+
 fn candidate_wire(candidate: &AutoCandidate) -> AutoCandidateWire {
     let rect = candidate.raw.rect;
     AutoCandidateWire {
         kind: candidate.raw.kind,
         provider: candidate.key.provider_version.clone(),
         key: candidate.key.identity(),
+        candidate_id: candidate_identity(candidate),
         x0: rect.x0,
         y0: rect.y0,
         x1: rect.x1,
@@ -439,8 +466,8 @@ fn failure_wire(
 fn request_key(
     service: &EditorService,
     kind: AutoRegionKind,
+    version: &str,
 ) -> Result<(AnalysisRequestKey, AnalysisDecision, Arc<crate::Session>), ServiceError> {
-    let version = provider_version(service, kind);
     let mut state = lock(&service.state)?;
     let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
     let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
@@ -455,7 +482,7 @@ fn request_key(
         upstream.source.as_hex(),
         &upstream.develop_key(),
         session.source.effective_size,
-        &version,
+        version,
     );
     key.result_type = kind.result_type().to_string();
     let activation = state.activation_id;
@@ -478,11 +505,29 @@ impl EditorService {
     ///
     /// # Errors
     /// 无会话、预算不足或代次失效；供应者的三种业务状态走 wire 的 `reason`。
+    #[allow(clippy::too_many_lines, reason = "明确分开接纳、识别与提交三个阶段")]
     pub fn request_auto_candidates(
         &self,
         kind: AutoRegionKind,
     ) -> Result<AutoDetectionWire, ServiceError> {
-        let (key, decision, session) = request_key(self, kind)?;
+        let injected = lock(&self.auto_provider)?.is_some();
+        let model = if kind == AutoRegionKind::Sky && !injected {
+            Some(self.sky_resource()?)
+        } else {
+            None
+        };
+        let version = model.as_ref().map_or_else(
+            || provider_version(self, kind),
+            |model| {
+                format!(
+                    "{}/{}:{}",
+                    VisionAutoProvider::sky_version(),
+                    model.version,
+                    model.generation
+                )
+            },
+        );
+        let (key, decision, session) = request_key(self, kind, &version)?;
         let ticket = match decision {
             AnalysisDecision::Ready(ticket) => {
                 let slot = lock(&self.auto_slot)?;
@@ -521,12 +566,23 @@ impl EditorService {
             }
         };
         let version = key.provider_version.clone();
-        let outcome = self.prepare_auto_work(&session, &ticket, &key, kind);
+        let outcome = self.prepare_auto_work(&session, &ticket, &key, kind, model.as_deref());
         match outcome {
             Ok(candidate) => {
                 let accepted = {
                     let mut state = lock(&self.state)?;
-                    let accepted = state.analysis.finish(&ticket, Ok(()));
+                    let models = self.lock_models()?;
+                    let current = candidate
+                        .model_generation
+                        .is_none_or(|g| g == models.generation());
+                    let accepted = state.analysis.finish(
+                        &ticket,
+                        if current {
+                            Ok(())
+                        } else {
+                            Err("auto.model_changed".into())
+                        },
+                    ) && current;
                     if accepted {
                         lock(&self.auto_slot)?.candidate = Some(candidate);
                     }
@@ -565,6 +621,7 @@ impl EditorService {
         ticket: &SlotTicket,
         key: &AnalysisRequestKey,
         kind: AutoRegionKind,
+        model: Option<&crate::local_models_flow::SkyResource>,
     ) -> Result<AutoCandidate, ServiceError> {
         let snapshot = self.snapshot_of_confirmed()?;
         let plan = RenderPlan::compile(&snapshot.upstream_only(), RenderTarget::Full)?;
@@ -589,7 +646,9 @@ impl EditorService {
         let proxy_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, proxy_bytes)?);
         let raw = match self.auto_provider.lock().ok().and_then(|p| p.clone()) {
             Some(provider) => provider.segment(&proxy, kind),
-            None => VisionAutoProvider.segment(&proxy, kind),
+            None => {
+                VisionAutoProvider::segment_at(&proxy, kind, model.and_then(|m| m.path.as_deref()))
+            }
         }?;
         let result_bytes = u64::from(raw.width)
             .checked_mul(u64::from(raw.height))
@@ -621,6 +680,7 @@ impl EditorService {
             key: key.clone(),
             raw: RawAuto { rect, ..raw },
             coverage,
+            model_generation: model.map(|m| m.generation),
             _leases: vec![proxy_lease, result_lease],
         })
     }
@@ -638,6 +698,27 @@ impl EditorService {
         kind: AutoRegionKind,
         replace: bool,
     ) -> Result<AutoConfirmWire, ServiceError> {
+        self.confirm_auto_candidate(kind, replace, None)
+    }
+
+    /// # Errors
+    /// 所见候选、输入或生效资源已变化时拒绝确认。
+    pub fn confirm_seen_auto(
+        &self,
+        kind: AutoRegionKind,
+        replace: bool,
+        seen: &str,
+    ) -> Result<AutoConfirmWire, ServiceError> {
+        self.confirm_auto_candidate(kind, replace, Some(seen))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn confirm_auto_candidate(
+        &self,
+        kind: AutoRegionKind,
+        replace: bool,
+        seen: Option<&str>,
+    ) -> Result<AutoConfirmWire, ServiceError> {
         use std::time::{SystemTime, UNIX_EPOCH};
         static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -649,6 +730,7 @@ impl EditorService {
                 .as_ref()
                 .filter(|candidate| {
                     candidate.raw.kind == kind
+                        && seen.is_none_or(|seen| seen == candidate_identity(candidate))
                         && candidate.ticket.activation == state.activation_id
                         && candidate.ticket.generation == state.analysis.generation
                         && state.analysis.key.as_ref() == Some(&candidate.key)
@@ -685,6 +767,11 @@ impl EditorService {
             )
             .upstream_only();
             upstream.validate_params()?;
+            let provider = if candidate.model_generation.is_some() {
+                candidate.key.provider_version.clone()
+            } else {
+                provider_version(self, kind)
+            };
             let mut key = analysis::canonical_request(
                 upstream.source.as_hex(),
                 &upstream.develop_key(),
@@ -694,7 +781,7 @@ impl EditorService {
                     .ok_or(ServiceError::NoSession)?
                     .source
                     .effective_size,
-                &provider_version(self, kind),
+                &provider,
             );
             key.result_type = kind.result_type().to_string();
             (
@@ -796,7 +883,14 @@ impl EditorService {
         let stored = StoredAutoMask::new(reference, &candidate.coverage);
         let saved = {
             let mut state = lock(&self.state)?;
-            let slot = lock(&self.auto_slot)?;
+            let models = self.lock_models()?;
+            let mut slot = lock(&self.auto_slot)?;
+            if candidate
+                .model_generation
+                .is_some_and(|g| g != models.generation())
+            {
+                return Err(ServiceError::Stale("auto.model_changed"));
+            }
             if state.activation_id != candidate.ticket.activation
                 || state.binding.as_ref() != Some(&binding)
                 || state.variant.as_ref().map_or("", |v| v.variant_id.as_str()) != variant_id
@@ -849,13 +943,13 @@ impl EditorService {
                 variant.variant_id.clone_from(&variant_id);
                 variant.revision_token.clone_from(&saved.revision_token);
             }
+            slot.candidate = None;
             drop(slot);
             state.committed = Some(snapshot);
             self.queue.attach(binding, Some(saved.revision), variant_id);
             self.analysis_invalidate_locked(&mut state);
             saved
         };
-        lock(&self.auto_slot)?.candidate = None;
         self.sync_preview_generations();
         Ok(AutoConfirmWire {
             object_id,

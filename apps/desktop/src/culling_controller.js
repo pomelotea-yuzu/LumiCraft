@@ -14,7 +14,8 @@ export const REASON_TEXT = {
   group_pair_burst_like: "疑似连拍，画面相近",
   "group_pair.burst_like": "疑似连拍，画面相近",
   single_face_both_eyes_aperture_low: "单人双眼可能闭合",
-  "single_face.both_eyes.aperture_low": "单人双眼可能闭合",
+  "single_face.both_eyes.aperture_low": "双眼可能闭合",
+  "face.both_eyes.aperture_low": "双眼可能闭合",
 };
 
 /** 单项状态文案：只有 completed 才可称"未发现该类建议"。 */
@@ -54,7 +55,9 @@ export function createCullingState() {
 
 /** 一条提示的稳定键：照片 + 类别 + 对端（相似项区分具体对端）。 */
 export function suggestionKey(photoId, s) {
-  return `${photoId}|${s?.kind ?? ""}|${s?.counterpart ?? ""}`;
+  const face = s?.faceBox ?? s?.face_box;
+  const key = `${photoId}|${s?.kind ?? ""}|${s?.counterpart ?? ""}`;
+  return face ? `${key}|${face.join(",")}` : key;
 }
 
 /** 忽略/恢复一条提示（纯状态，不写档库、不占撤回记录）。 */
@@ -152,7 +155,9 @@ export function hideSuggestions(state) {
 /** 复验回执：绑定同一 run 与结果版本才打开投影门。 */
 export function adoptAuthorized(state, result) {
   if (!state.view || !result || result.authorized !== true) return state;
-  const stale = result.stale === true || result.resultRevision !== state.view.resultRevision;
+  const stale = result.stale === true || result.resultRevision !== state.view.resultRevision
+    || (result.runId != null && result.runId !== state.view.runId)
+    || (result.viewEpoch != null && result.viewEpoch !== state.view.viewEpoch);
   return { ...state, projectionOpen: !stale };
 }
 
@@ -239,13 +244,14 @@ export function reasonFor(item, group, filter) {
   let hiddenHint = false;
   for (const s of item.suggestions || []) {
     const text = REASON_TEXT[s.reason] || s.reason || "";
-    if (s.face_box && s.kind === "maybe_eyes_closed") {
+    const faceBox = s.faceBox ?? s.face_box;
+    if (faceBox && s.kind === "maybe_eyes_closed") {
       // V3-13/2.5：脸框相对位置（原点左下）译成可读方位，复核时定位该脸。
-      const [x, y, w, h] = s.face_box;
+      const [x, y, w, h] = faceBox;
       const cx = x + w / 2;
       const horiz = cx < 0.34 ? "左" : cx > 0.66 ? "右" : "中";
       const cy = y + h / 2;
-      const vert = cy > 0.62 ? "下" : cy < 0.38 ? "上" : "中";
+      const vert = cy > 0.62 ? "上" : cy < 0.38 ? "下" : "中";
       parts.push(`${text}（${vert}${horiz}部的脸）`);
       continue;
     }

@@ -26,7 +26,7 @@ use objc2_core_graphics::{CGColorSpace, CGColorSpaceModel, CGContext, CGImage, C
 use objc2_image_io::{
     CGImageSource, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
     kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
-    kCGImageSourceThumbnailMaxPixelSize,
+    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
 };
 
 use crate::decode::Limits;
@@ -223,15 +223,22 @@ impl AppleBitmapReader {
     /// # Errors
     ///
     /// 源建立失败、主项越界或缩略图渲染失败时返回带阶段的错误。
-    #[expect(
-        unsafe_code,
-        reason = "CGImageSource 缩略图与位图渲染是 Apple 框架接缝"
-    )]
-    // SAFETY: options/source 刚建立；渲染缓冲由本函数独占。
     pub fn thumbnail_rgba16(
         &self,
         bytes: &[u8],
         max_edge: u32,
+    ) -> Result<(u32, u32, Vec<u16>), IoError> {
+        let _ = self;
+        Self::browse_thumbnail_rgba16(bytes, max_edge, false)
+    }
+
+    /// # Errors
+    /// 没有可用的小图时返回有阶段的读取错误。
+    #[allow(unsafe_code, reason = "ImageIO 缩略图与位图转换")]
+    pub(crate) fn browse_thumbnail_rgba16(
+        bytes: &[u8],
+        max_edge: u32,
+        embedded_only: bool,
     ) -> Result<(u32, u32, Vec<u16>), IoError> {
         let source = open_source(bytes)?;
         let count = unsafe { source.count() };
@@ -242,7 +249,7 @@ impl AppleBitmapReader {
         if primary >= count {
             return Err(corrupt("主项索引越界"));
         }
-        let options = bounded_thumbnail_options(max_edge)?;
+        let options = bounded_thumbnail_options(max_edge, embedded_only)?;
         let image: CFRetained<CGImage> =
             (unsafe { source.thumbnail_at_index(primary, Some(&options)) })
                 .ok_or_else(|| corrupt("缩略图建立失败"))?;
@@ -256,7 +263,10 @@ impl AppleBitmapReader {
 /// 按给定最长边构造 `ImageIO` 缩略图选项（与探测用的 32px 选项分开）。
 #[expect(unsafe_code, reason = "CF 回调结构与 CFRetained 原始指针接缝")]
 #[allow(clippy::borrow_as_ptr, reason = "CF 回调结构必须按引用传入静态常量")]
-fn bounded_thumbnail_options(max_edge: u32) -> Result<CFRetained<CFMutableDictionary>, IoError> {
+fn bounded_thumbnail_options(
+    max_edge: u32,
+    embedded_only: bool,
+) -> Result<CFRetained<CFMutableDictionary>, IoError> {
     let dict = unsafe {
         CFMutableDictionary::new(
             None,
@@ -286,9 +296,16 @@ fn bounded_thumbnail_options(max_edge: u32) -> Result<CFRetained<CFMutableDictio
         );
         CFMutableDictionary::set_value(
             Some(&dict),
-            core::ptr::from_ref(kCGImageSourceCreateThumbnailFromImageAlways).cast::<c_void>(),
+            core::ptr::from_ref(kCGImageSourceCreateThumbnailWithTransform).cast::<c_void>(),
             core::ptr::from_ref(truth).cast::<c_void>(),
         );
+        if !embedded_only {
+            CFMutableDictionary::set_value(
+                Some(&dict),
+                core::ptr::from_ref(kCGImageSourceCreateThumbnailFromImageAlways).cast::<c_void>(),
+                core::ptr::from_ref(truth).cast::<c_void>(),
+            );
+        }
     }
     Ok(dict)
 }

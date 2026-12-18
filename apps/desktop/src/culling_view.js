@@ -8,11 +8,13 @@ export function createCullingView({
   document: doc,
   readWorkspace,
   readFilter,
+  readResultIds,
+  onOpen,
   onStart,
+  onRetry,
   onStop,
   onRefresh,
   onHide,
-  onVisible,
   onScope,
   onReview,
   onModels,
@@ -22,6 +24,8 @@ export function createCullingView({
     open: doc.getElementById("culling-open"),
     bar: doc.getElementById("culling-bar"),
     progress: doc.getElementById("culling-progress"),
+    start: doc.getElementById("culling-start"),
+    retry: doc.getElementById("culling-retry"),
     refresh: doc.getElementById("culling-refresh"),
     stop: doc.getElementById("culling-stop"),
     hide: doc.getElementById("culling-hide"),
@@ -32,13 +36,24 @@ export function createCullingView({
     models: doc.getElementById("culling-models"),
   };
   let shown = false;
+  const countChecks = () => Array.from(el.bar?.querySelectorAll(".culling-check") ?? []).some((input) => input.checked);
+  let scopeCount = 0;
+
+  function updateStartAvailability() {
+    const canStart = scopeCount > 0 && countChecks();
+    for (const button of [el.start, el.refresh]) {
+      if (button) button.disabled = !canStart;
+    }
+  }
+
+  el.bar?.addEventListener("change", updateStartAvailability);
 
   function badgeFor(photoId, item, state) {
     if (!item) return null;
     const group = readWorkspace();
     const filter = readFilter?.() || "all";
-    const info = reasonFor(item, group, filter);
-    const kinds = (item.suggestions || []).map((s) => REASON_TEXT[s.reason] || s.kind);
+    const suggestions = (item.suggestions ?? []).filter((suggestion) => !isIgnored(state, photoId, suggestion));
+    const info = reasonFor({ ...item, suggestions }, group, filter);
     const undecidable = (item.states || []).filter(([, s]) =>
       s === "undecidable" || s === "unavailable" || s === "failed");
     const stateText = undecidable.map(([, s]) => STATE_TEXT[s] || s).join("、");
@@ -52,7 +67,10 @@ export function createCullingView({
     const toggle = doc.createElement("button");
     toggle.type = "button";
     toggle.className = "culling-badge-toggle";
-    const label = kinds.length ? `选片建议 ${kinds.length}` : "已检查";
+    const first = suggestions[0]?.kind;
+    const title = { similar: "相似照片", maybe_eyes_closed: "可能闭眼", maybe_blurry: "细节偏弱", maybe_overexposed: "可能过曝" };
+    const label = first ? `${title[first] ?? "选片建议"}${suggestions.length > 1 ? ` +${suggestions.length - 1}` : ""}`
+      : stateText ? "检查受限" : item.states.some(([, value]) => value === "pending") ? "等待匹配" : "已检查";
     toggle.textContent = label;
     toggle.setAttribute("aria-label", reasonText ? `${label}：${reasonText}` : label);
     toggle.setAttribute("aria-expanded", "false");
@@ -60,6 +78,7 @@ export function createCullingView({
     panel.className = "culling-reason";
     panel.hidden = true;
     // V3-13/3.4：逐条提示可忽略/恢复，仅当前会话有效，不占改标撤回记录。
+    if (stateText) panel.append(doc.createTextNode(stateText));
     for (const s of item.suggestions || []) {
       const ignored = isIgnored(state, photoId, s);
       const row = doc.createElement("span");
@@ -78,6 +97,9 @@ export function createCullingView({
         btn.addEventListener("click", (event) => {
           event.stopPropagation();
           onToggleIgnore(photoId, s);
+          const next = el.gridSlot.querySelector(`[data-culling-for="${CSS.escape(photoId)}"] .culling-badge-toggle`);
+          next?.click();
+          next?.focus();
         });
         row.append(btn);
       }
@@ -90,15 +112,15 @@ export function createCullingView({
     });
     wrap.append(toggle, panel);
     // V3-13/3.5：相似建议可从提示直接进入比较（固定本格为参考，候选为对端清单）。
-    if (onReview && (item.suggestions || []).some((s) => s.kind === "similar")) {
+    if (onReview && suggestions.length) {
       const review = doc.createElement("button");
       review.type = "button";
       review.className = "culling-badge-review";
-      review.textContent = "比较";
-      review.setAttribute("aria-label", `从 ${photoId} 的相似建议进入比较`);
+      review.textContent = suggestions.some((s) => s.kind === "similar") ? "比较" : "复核";
+      review.setAttribute("aria-label", `复核 ${group?.entries?.find((e) => e.photoId === photoId)?.name ?? photoId}`);
       review.addEventListener("click", (event) => {
         event.stopPropagation();
-        onReview(photoId, item);
+        onReview(photoId, { ...item, suggestions });
       });
       wrap.append(review);
     }
@@ -112,9 +134,11 @@ export function createCullingView({
     for (const old of el.gridSlot.querySelectorAll(".culling-badge")) old.remove();
     if (!state.visible) return;
     for (const card of el.gridSlot.querySelectorAll("[data-photo-card]")) {
-      const id = card.dataset.photoCard;
-      const badge = badgeFor(id, state.suggestions?.[id], state);
-      if (badge) card.append(badge);
+      const ids = readResultIds?.(card.dataset.photoCard) ?? [card.dataset.photoCard];
+      for (const id of ids) {
+        const badge = badgeFor(id, state.suggestions?.[id], state);
+        if (badge) (card.querySelector(".photo-card-actions") ?? card).prepend(badge);
+      }
     }
   }
 
@@ -122,7 +146,13 @@ export function createCullingView({
     if (!el.bar) return;
     const s = state.status || {};
     const phase = s.phase || "idle";
-    if (phase === "idle") {
+    if (state.starting) {
+      el.progress.textContent = "正在提交检查";
+    } else if (phase === "matching") {
+      el.progress.textContent = "正在匹配相似照片";
+    } else if (phase === "stopping") {
+      el.progress.textContent = "正在停止";
+    } else if (phase === "idle") {
       el.progress.textContent = "准备检查…";
     } else if (phase === "settled") {
       el.progress.textContent = `检查完成 · ${s.checked ?? 0}/${s.total ?? 0}`;
@@ -131,19 +161,13 @@ export function createCullingView({
     } else {
       el.progress.textContent = `检查中 · ${s.checked ?? 0}/${s.total ?? 0}`;
     }
-    el.refresh.hidden = !(phase === "settled" || phase === "cancelled");
-    el.stop.hidden = !(phase !== "settled" && phase !== "cancelled" && phase !== "idle");
-    el.hide.hidden = !state.visible;
-    if (Array.isArray(s.groupUnavailable) && s.groupUnavailable.length) {
-      el.progress.textContent += " · 部分能力不可用";
-    }
-    // V3-13/3.2：失败/不可用项单列，重查按钮兼作重试未完成入口。
-    if (typeof s.failedCount === "number" && s.failedCount > 0) {
-      el.progress.textContent += ` · ${s.failedCount} 项待重试`;
-      if (el.refresh) el.refresh.textContent = "重试未完成";
-    } else if (el.refresh) {
-      el.refresh.textContent = "重查";
-    }
+    const done = ["settled", "cancelled", "failed"].includes(phase);
+    el.start.hidden = phase !== "idle" || Boolean(state.starting);
+    el.refresh.hidden = !done || Boolean(state.starting);
+    el.stop.hidden = !state.starting && (done || phase === "idle" || phase === "stopping");
+    el.retry.hidden = !done || !s.failedCount || Boolean(state.starting);
+    el.hide.hidden = !state.visible || !s.hasResult;
+    if (s.failedCount) el.progress.textContent += ` · ${s.failedCount} 项待重试`;
   }
 
   function setActive(on) {
@@ -161,7 +185,9 @@ export function createCullingView({
       el.scopeResult.setAttribute("aria-pressed", scope === "result" ? "true" : "false");
     }
     if (!el.scopeNote || !info) return;
-    const parts = [`本次检查 ${info.count} 张（勾选 ${info.selectedCount}／结果 ${info.resultCount}）`];
+    scopeCount = info.count;
+    updateStartAvailability();
+    const parts = [info.count ? `本次检查 ${info.count} 张` : "没有可检查的照片"];
     if (info.hiddenSelectedCount) parts.push(`${info.hiddenSelectedCount} 张勾选已被筛掉，不纳入`);
     el.scopeNote.textContent = parts.join("；");
   }
@@ -170,7 +196,7 @@ export function createCullingView({
     el.open.addEventListener("click", () => {
       if (!shown) {
         setActive(true);
-        onStart?.();
+        onOpen?.();
       } else {
         setActive(false);
         project({ visible: false });
@@ -178,6 +204,8 @@ export function createCullingView({
       }
     });
   }
+  el.start?.addEventListener("click", () => onStart?.());
+  el.retry?.addEventListener("click", () => onRetry?.());
   if (el.stop) el.stop.addEventListener("click", () => onStop?.());
   if (el.refresh) el.refresh.addEventListener("click", () => onRefresh?.());
   if (el.models) el.models.addEventListener("click", () => onModels?.());
@@ -204,10 +232,7 @@ export function createCullingView({
   // 每次网格重绘后由 production.js 调 sync；只在可见时重新挂徽标。
   function sync(state) {
     setProgress(state);
-    if (state.visible) {
-      onVisible?.(state);
-    }
-    project(state);
+    if (!state.visible) project(state);
   }
 
   return { sync, setActive, project, setScope, get shown() { return shown; }, el };

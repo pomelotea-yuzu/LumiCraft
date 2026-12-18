@@ -549,7 +549,6 @@ impl EditorService {
     ) -> Result<serde_json::Value, ServiceError> {
         use std::io::Read as _;
         const PAIR_PROBE_BYTES: usize = 256 * 1024;
-        const PAIR_MAX_ITEMS: usize = 500;
         let group = lock(&self.state)?
             .workspace
             .clone()
@@ -559,7 +558,7 @@ impl EditorService {
         }
         let root = group.root_path.as_deref();
         let mut candidates: Vec<crate::pairing::PairCandidate> = Vec::new();
-        for entry in group.entries.iter().take(PAIR_MAX_ITEMS) {
+        for entry in &group.entries {
             if entry.failure.is_some() {
                 continue;
             }

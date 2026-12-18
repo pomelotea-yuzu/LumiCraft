@@ -109,6 +109,7 @@ pub enum ItemState {
     Failed,
     /// 已停止，未检查。
     Cancelled,
+    Pending,
 }
 
 impl ItemState {
@@ -120,6 +121,7 @@ impl ItemState {
             Self::Unavailable => "unavailable",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Pending => "pending",
         }
     }
 }
@@ -675,39 +677,91 @@ pub fn judge_similarities(
     features: &[SimilarityFeature],
     cfg: SimilarityConfig,
 ) -> Vec<Vec<Suggestion>> {
-    // 指纹分桶：梯度哈希按高位分段，时间邻近用秒差作次级索引。两者都只是候选收窄，
-    // 真正是否相似仍由下面逐对 feature_distance 决定，因此不牺牲召回的正确性口径。
-    let buckets: Vec<u16> = features
-        .iter()
-        .map(|f| (f.gradient_hash >> 48) as u16)
-        .collect();
+    match_similarities(features, cfg, &|_, _| false, &|| false)
+}
+
+#[allow(clippy::too_many_lines, reason = "匹配索引与逐对判据在同一作用域使用")]
+pub(crate) fn match_similarities(
+    features: &[SimilarityFeature],
+    cfg: SimilarityConfig,
+    same_capture: &impl Fn(&str, &str) -> bool,
+    cancelled: &impl Fn() -> bool,
+) -> Vec<Vec<Suggestion>> {
+    // 使用指纹与同机拍摄时间寻找候选，每个候选再按画面距离核实。
+    const NEIGHBORS: usize = 40;
+    let mut buckets = std::collections::HashMap::<(u8, u16), Vec<usize>>::new();
+    let mut by_device = std::collections::HashMap::<&str, Vec<(i64, usize)>>::new();
     let times: Vec<Option<i64>> = features
         .iter()
         .map(|f| f.capture_time.as_deref().and_then(capture_time_seconds))
         .collect();
 
-    let mut out: Vec<Vec<Suggestion>> = vec![Vec::new(); features.len()];
+    for (i, feature) in features.iter().enumerate() {
+        if cancelled() {
+            return Vec::new();
+        }
+        if !feature.informative {
+            continue;
+        }
+        for part in 0..4 {
+            let value = (feature.gradient_hash >> (part * 16)) as u16;
+            buckets.entry((part, value)).or_default().push(i);
+        }
+        if let (Some(device), Some(time)) = (feature.device.as_deref(), times[i]) {
+            by_device.entry(device).or_default().push((time, i));
+        }
+    }
+    for dated in by_device.values_mut() {
+        dated.sort_unstable();
+    }
+    let mut out = vec![Vec::new(); features.len()];
     for (i, a) in features.iter().enumerate() {
         if !a.informative {
             continue;
         }
-        // 逐对核实：候选先按指纹桶或时间邻近收窄；桶不一致但时间邻近的仍进入核实，
-        // 保证跨时间同画面与缺时间的纯画面匹配都不漏。
-        let mut hits: Vec<(usize, f64, bool)> = Vec::new(); // (j, 距离, 疑似连拍)
-        for (j, b) in features.iter().enumerate() {
-            if i == j || !b.informative {
+        if cancelled() {
+            return Vec::new();
+        }
+        // 每个桶只取当前照片附近的一段。在小范围内直接比较所有照片，避免漏掉常见的短连拍。
+        let mut candidates = std::collections::BTreeSet::new();
+        if features.len() <= 2 * NEIGHBORS {
+            candidates.extend(0..features.len());
+        } else {
+            for part in 0..4 {
+                let value = (a.gradient_hash >> (part * 16)) as u16;
+                if let Some(group) = buckets.get(&(part, value)) {
+                    let pos = group.partition_point(|&index| index < i);
+                    let end = (pos + NEIGHBORS + 1).min(group.len());
+                    candidates.extend(group[pos.saturating_sub(NEIGHBORS)..end].iter().copied());
+                }
+            }
+            if let (Some(time), Some(device), Some(window)) =
+                (times[i], a.device.as_deref(), cfg.burst_window_secs)
+                && let Some(dated) = by_device.get(device)
+            {
+                let pos = dated.partition_point(|&pair| pair < (time, i));
+                let end = (pos + NEIGHBORS + 1).min(dated.len());
+                candidates.extend(
+                    dated[pos.saturating_sub(NEIGHBORS)..end]
+                        .iter()
+                        .filter(|(other, _)| (time - other).abs() <= window)
+                        .map(|(_, j)| *j),
+                );
+            }
+        }
+        let mut hits = Vec::new();
+        for j in candidates {
+            if cancelled() {
+                return Vec::new();
+            }
+            let b = &features[j];
+            if i == j || !b.informative || same_capture(&a.photo_id, &b.photo_id) {
                 continue;
             }
-            let bucket_near = buckets[i] == buckets[j];
             let time_near = match (times[i], times[j]) {
                 (Some(ta), Some(tb)) => cfg.burst_window_secs.is_some_and(|w| (ta - tb).abs() <= w),
                 _ => false,
             };
-            // 信息不足时两者都无：仍逐对核实（原实现行为），不因索引收窄丢失候选。
-            if !bucket_near && !time_near && times[i].is_some() && times[j].is_some() {
-                // 两边都有可靠时间且不邻近、指纹桶也不同：跳过以限工作量。
-                continue;
-            }
             let d = feature_distance(a, b);
             if d > cfg.max_distance {
                 continue;
@@ -726,6 +780,7 @@ pub fn judge_similarities(
                 .then_with(|| x.0.cmp(&y.0))
         });
         hits.truncate(cfg.max_candidates.max(1));
+        hits.sort_unstable_by_key(|hit| hit.0);
         out[i] = hits
             .into_iter()
             .map(|(j, _, burst)| Suggestion {

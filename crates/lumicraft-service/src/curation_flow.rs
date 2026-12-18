@@ -88,20 +88,6 @@ pub enum MarkRequestItem {
 }
 
 impl EditorService {
-    /// 按 photo_id 解析工作区成员已验源绑定（无绑定返回 None）。
-    fn binding_for_photo(&self, photo_id: &str) -> Result<Option<SourceBinding>, ServiceError> {
-        let state = lock(&self.state)?;
-        Ok(state
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.find(photo_id))
-            .and_then(|e| {
-                e.verified_binding
-                    .clone()
-                    .or_else(|| e.expected_binding.clone())
-            }))
-    }
-
     /// V3-13/R2：为"从未进修图"的工作区成员补验源绑定。
     ///
     /// 纯浏览成员尚无 verified/expected binding，直接改标会失败。这里按成员路径在同一
@@ -112,10 +98,7 @@ impl EditorService {
     ///
     /// 无工作区、成员不存在、核验不符/缺失/不可用时返回稳定错误码。
     fn ensure_binding_for_photo(&self, photo_id: &str) -> Result<SourceBinding, ServiceError> {
-        if let Some(b) = self.binding_for_photo(photo_id)? {
-            return Ok(b);
-        }
-        let (path, root) = {
+        let (path, root, expected, scope, generation) = {
             let state = lock(&self.state)?;
             let ws = state
                 .workspace
@@ -124,12 +107,26 @@ impl EditorService {
             let entry = ws
                 .find(photo_id)
                 .ok_or(ServiceError::Fault("curation.photo"))?;
-            (entry.path.clone(), ws.root_path.clone())
+            (
+                entry.path.clone(),
+                ws.root_path.clone(),
+                entry
+                    .verified_binding
+                    .clone()
+                    .or_else(|| entry.expected_binding.clone()),
+                ws.id.clone(),
+                ws.binding_generation,
+            )
         };
         let yes = || true;
         let max_bytes = self.budget.config().max_source_bytes;
-        let verification =
-            crate::verify::verify_source(&path, root.as_deref(), None, max_bytes, &yes);
+        let verification = crate::verify::verify_source(
+            &path,
+            root.as_deref(),
+            expected.as_ref(),
+            max_bytes,
+            &yes,
+        );
         let binding = match verification {
             Verification::Verified(b) | Verification::Unverified(b) => b,
             Verification::Missing => return Err(ServiceError::Fault("source.missing")),
@@ -139,9 +136,12 @@ impl EditorService {
         // 写回成员，后续切图/改标复用，不重复读摘要。
         {
             let mut state = lock(&self.state)?;
-            if let Some(ws) = state.workspace.as_mut() {
-                ws.record_verified_binding(photo_id, binding.clone());
-            }
+            let ws = state
+                .workspace
+                .as_mut()
+                .filter(|w| w.id == scope && w.binding_generation == generation)
+                .ok_or(ServiceError::Stale("workspace"))?;
+            ws.record_verified_binding(photo_id, binding.clone());
         }
         Ok(binding)
     }
@@ -156,7 +156,7 @@ impl EditorService {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("curation.archive"))?;
-        let entries: Vec<(String, Option<SourceBinding>)> = {
+        let workspace = {
             let state = lock(&self.state)?;
             let ws = state
                 .workspace
@@ -165,25 +165,33 @@ impl EditorService {
             if ws.id != workspace_id {
                 return Err(ServiceError::Stale("workspace"));
             }
-            ws.entries
-                .iter()
-                .map(|e| {
-                    (
-                        e.photo_id.clone(),
-                        e.verified_binding
-                            .clone()
-                            .or_else(|| e.expected_binding.clone()),
-                    )
-                })
-                .collect()
+            ws.clone()
         };
-        let bindings: Vec<SourceBinding> = entries.iter().filter_map(|(_, b)| b.clone()).collect();
-        let marks = archive
-            .load_marks(&bindings)
-            .map_err(ServiceError::Archive)?;
+        let paths = archive.curation_known_paths()?;
+        let mut entries = Vec::with_capacity(workspace.entries.len());
+        for entry in &workspace.entries {
+            let mut binding = entry
+                .verified_binding
+                .clone()
+                .or_else(|| entry.expected_binding.clone());
+            if binding.is_none()
+                && paths.contains(&entry.path)
+                && let Ok(found) = self.ensure_binding_for_photo(&entry.photo_id)
+            {
+                binding = Some(found);
+            }
+            entries.push((entry.photo_id.clone(), binding));
+        }
         let mut flags = BTreeMap::new();
         let mut revisions = BTreeMap::new();
         let mut pairs = Vec::new();
+        let ids_by_binding: BTreeMap<_, _> = entries
+            .iter()
+            .filter_map(|(id, b)| {
+                b.as_ref()
+                    .map(|b| ((b.canonical_path.as_path(), b.sha256.as_str()), id))
+            })
+            .collect();
         for (photo_id, binding) in &entries {
             let Some(binding) = binding else {
                 flags.insert(photo_id.clone(), 0u8);
@@ -193,25 +201,25 @@ impl EditorService {
             let pair = archive
                 .load_pair_by_sha(&binding.sha256)
                 .map_err(ServiceError::Archive)?;
-            if let Some(pair) = pair {
+            if let Some(pair) = pair.filter(|pair| &pair.raw == binding || &pair.jpeg == binding) {
                 let code = flag_code(pair.shared_flag);
                 flags.insert(photo_id.clone(), code);
                 revisions.insert(photo_id.clone(), pair.revision);
-                if pair.raw.sha256 == binding.sha256 {
+                if &pair.raw == binding {
                     pairs.push(serde_json::json!({
                         "pairId": pair.pair_id,
                         "rawId": photo_id,
+                        "jpegId": ids_by_binding.get(&(pair.jpeg.canonical_path.as_path(), pair.jpeg.sha256.as_str())),
                         "sharedFlag": code,
                         "revision": pair.revision,
                     }));
                 }
             } else {
-                let flag = marks
-                    .get(&binding.sha256)
-                    .copied()
-                    .unwrap_or(SharedFlag::None);
                 let record = archive.load_mark(binding).map_err(ServiceError::Archive)?;
-                flags.insert(photo_id.clone(), flag_code(flag));
+                flags.insert(
+                    photo_id.clone(),
+                    record.as_ref().map_or(0, |r| flag_code(r.flag)),
+                );
                 revisions.insert(photo_id.clone(), record.map_or(0, |r| r.revision));
             }
         }
@@ -228,7 +236,6 @@ impl EditorService {
     pub fn curation_metadata(&self, workspace_id: &str) -> Result<serde_json::Value, ServiceError> {
         use std::io::Read as _;
         const PROBE_BYTES: usize = 256 * 1024;
-        const MAX_ITEMS: usize = 500;
         let (entries, root) = {
             let state = lock(&self.state)?;
             let ws = state
@@ -275,7 +282,7 @@ impl EditorService {
         let mut devices = BTreeMap::new();
         let mut times = BTreeMap::new();
         let mut pending = 0usize;
-        for (photo_id, path, _) in entries.iter().take(MAX_ITEMS) {
+        for (photo_id, path, _) in &entries {
             let Ok(mut file) = std::fs::File::open(path) else {
                 devices.insert(photo_id.clone(), serde_json::Value::Null);
                 times.insert(photo_id.clone(), serde_json::Value::Null);
@@ -327,9 +334,52 @@ impl EditorService {
         &self,
         req: &MarkRequest,
     ) -> Result<serde_json::Value, ServiceError> {
+        self.curation_apply_marks_seen(req, None)
+    }
+
+    /// # Errors
+    /// 复核后来源内容被替换时拒绝改标。
+    pub fn curation_apply_marks_seen(
+        &self,
+        req: &MarkRequest,
+        seen: Option<(&str, &str)>,
+    ) -> Result<serde_json::Value, ServiceError> {
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("curation.archive"))?;
+        if let Some((id, sha)) = seen {
+            let workspace = self
+                .workspace_snapshot()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if workspace.id != req.scope {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            let entry = workspace
+                .find(id)
+                .ok_or(ServiceError::Stale("curation.photo"))?;
+            let expected = SourceBinding::new(entry.path.clone(), sha);
+            if !matches!(
+                crate::verify::verify_source(
+                    &entry.path,
+                    workspace.root_path.as_deref(),
+                    Some(&expected),
+                    self.budget.config().max_source_bytes,
+                    &|| true
+                ),
+                Verification::Verified(_)
+            ) {
+                return Err(ServiceError::Stale("source.mismatch"));
+            }
+            let mut state = lock(&self.state)?;
+            let current = state
+                .workspace
+                .as_mut()
+                .filter(|w| {
+                    w.id == workspace.id && w.binding_generation == workspace.binding_generation
+                })
+                .ok_or(ServiceError::Stale("workspace"))?;
+            current.record_verified_binding(id, expected);
+        }
         let mut items = Vec::with_capacity(req.items.len());
         for item in &req.items {
             match item {

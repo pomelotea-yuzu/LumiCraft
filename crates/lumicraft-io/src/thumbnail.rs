@@ -4,7 +4,7 @@
 //! 浏览小图只需要辨认原片，按有效 EXIF 方向校正一次即可，且不得触发 RAW 显影。
 
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::Path;
 
 use image::metadata::Orientation;
@@ -30,20 +30,31 @@ pub fn thumbnail_png_from_verified(
     path: &Path,
 ) -> Result<Vec<u8>, IoError> {
     let container = probe(verified.bytes()).container;
-    if matches!(container, Container::WebP | Container::Avif) {
-        return thumbnail_bitmap_apple(verified);
+    if container.is_raw()
+        || matches!(
+            container,
+            Container::WebP | Container::Avif | Container::Heic
+        )
+    {
+        return thumbnail_bitmap_apple(verified, container.is_raw());
     }
-    let _ = container;
-    thumbnail_png(path)
+    let _ = path;
+    thumbnail_from_buf(verified.bytes())
 }
 
 /// WebP/AVIF 浏览小图：ImageIO 生成有界缩略图 → RGBA16 → PNG。
 #[cfg(target_os = "macos")]
-fn thumbnail_bitmap_apple(verified: &VerifiedBytes) -> Result<Vec<u8>, IoError> {
+fn thumbnail_bitmap_apple(
+    verified: &VerifiedBytes,
+    embedded_only: bool,
+) -> Result<Vec<u8>, IoError> {
     use image::{ImageBuffer, Rgba};
 
-    let (w, h, samples) = crate::heic_apple::AppleBitmapReader
-        .thumbnail_rgba16(verified.bytes(), THUMBNAIL_MAX_EDGE)?;
+    let (w, h, samples) = crate::heic_apple::AppleBitmapReader::browse_thumbnail_rgba16(
+        verified.bytes(),
+        THUMBNAIL_MAX_EDGE,
+        embedded_only,
+    )?;
     let image: ImageBuffer<Rgba<u16>, Vec<u16>> = ImageBuffer::from_raw(w, h, samples)
         .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?;
     let mut encoded = Cursor::new(Vec::new());
@@ -55,7 +66,10 @@ fn thumbnail_bitmap_apple(verified: &VerifiedBytes) -> Result<Vec<u8>, IoError> 
 
 /// 非 macOS 不编译 Apple 适配层：明确报不支持，前端改用占位。
 #[cfg(not(target_os = "macos"))]
-fn thumbnail_bitmap_apple(_verified: &VerifiedBytes) -> Result<Vec<u8>, IoError> {
+fn thumbnail_bitmap_apple(
+    _verified: &VerifiedBytes,
+    _embedded_only: bool,
+) -> Result<Vec<u8>, IoError> {
     Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat))
 }
 
@@ -72,16 +86,15 @@ pub fn thumbnail_png(path: &Path) -> Result<Vec<u8>, IoError> {
     if declared > THUMBNAIL_MAX_INPUT_BYTES {
         return Err(IoError::new(Stage::Decode, IoErrorCode::MemoryBudget));
     }
-    let mut head = vec![0u8; 64 * 1024];
-    if let Ok(mut file) = File::open(path) {
-        let read = file.read(&mut head).unwrap_or(0);
-        head.truncate(read);
-        if probe(&head).container.is_raw() {
-            return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat));
-        }
+    let verified = crate::input::ReadOnlyInput::open(path, THUMBNAIL_MAX_INPUT_BYTES)?;
+    thumbnail_from_buf(verified.bytes())
+}
+
+fn thumbnail_from_buf(bytes: &[u8]) -> Result<Vec<u8>, IoError> {
+    if probe(bytes).container.is_raw() {
+        return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat));
     }
-    let mut decoder = ImageReader::open(path)
-        .map_err(|_| IoError::new(Stage::Open, IoErrorCode::NotFound))?
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat))?
         .into_decoder()

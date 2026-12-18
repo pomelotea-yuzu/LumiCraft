@@ -186,7 +186,7 @@
       </div>
       <div id="grid-view" hidden>
         <div class="grid-head">
-          <span>组图 · <span id="grid-count">已选 0 张</span></span>
+          <div class="culling-workspace-title"><strong>选片</strong><span id="grid-count">已选 0 张</span></div>
           <button id="grid-filter" aria-pressed="false">只看星标</button>
           <button id="grid-density" aria-label="网格密度">9 张/屏</button>
           <button id="grid-compare" aria-pressed="false">双图比较</button>
@@ -226,38 +226,59 @@
           <button id="mark-undo" disabled>撤回上次改标</button>
         </div>
         <!-- V3-06/2.1：多图比较面板 -->
-        <div id="multi-compare-bar" hidden aria-live="polite">
-          <span id="multi-compare-status">从勾选照片进入比较</span>
-          <button id="multi-compare-link" aria-pressed="false">联动</button>
-          <button id="multi-compare-fit">适窗</button>
-          <button id="multi-compare-original">100%</button>
-          <button id="multi-compare-close">退出比较</button>
-        </div>
-        <div id="multi-compare-slots" hidden role="list" aria-label="并排比较"></div>
-        <div id="culling-bar" hidden aria-live="polite">
-          <span id="culling-progress">准备检查…</span>
-          <span id="culling-scope" role="group" aria-label="检查范围">
-            <button id="culling-scope-selected" aria-pressed="false">本次勾选</button>
-            <button id="culling-scope-result" aria-pressed="true">当前结果</button>
-          </span>
-          <span id="culling-scope-note" aria-live="polite"></span>
-          <span id="culling-checks" role="group" aria-label="检查项目">
-            <label><input type="checkbox" class="culling-check" data-check="blur" checked /> 清晰</label>
-            <label><input type="checkbox" class="culling-check" data-check="overexposure" checked /> 过曝</label>
-            <label><input type="checkbox" class="culling-check" data-check="similar" checked /> 相似</label>
-            <label><input type="checkbox" class="culling-check" data-check="closed_eyes" checked /> 闭眼</label>
-          </span>
-          <button id="culling-refresh" hidden>重查</button>
-          <button id="culling-stop" hidden>停止</button>
-          <button id="culling-hide" hidden>隐藏建议</button>
-          <button id="culling-models">本机模型</button>
-        </div>
+        <section id="multi-compare-view" aria-label="照片复核" hidden>
+          <div id="multi-compare-bar" aria-live="polite">
+            <span id="multi-compare-status"></span>
+            <div class="compare-toolbar">
+              <button id="multi-compare-link" aria-pressed="false">联动</button>
+              <button id="multi-compare-fit">适窗</button>
+              <button id="multi-compare-original">100%</button>
+              <button id="multi-compare-undo" disabled>撤回上次改标</button>
+              <button id="multi-compare-close">退出比较</button>
+            </div>
+          </div>
+          <div id="multi-compare-slots" role="list" aria-label="并排比较"></div>
+        </section>
+        <section id="culling-bar" aria-label="辅助选片设置" hidden>
+          <header class="culling-header">
+            <strong>辅助选片</strong>
+            <span id="culling-progress" role="status"></span>
+            <button id="culling-hide">隐藏建议</button>
+            <button id="culling-models">本机模型</button>
+          </header>
+          <div class="culling-settings">
+            <div class="culling-field">
+              <span class="culling-label">检查范围</span>
+              <div id="culling-scope" role="group" aria-label="检查范围">
+                <button id="culling-scope-selected" aria-pressed="false">本次勾选</button>
+                <button id="culling-scope-result" aria-pressed="true">当前结果</button>
+              </div>
+              <span id="culling-scope-note" class="culling-note"></span>
+            </div>
+            <div class="culling-field">
+              <span class="culling-label">检查项目</span>
+              <div id="culling-checks" role="group" aria-label="检查项目">
+                <label><input type="checkbox" class="culling-check" data-check="similar" checked /> 相似</label>
+                <label><input type="checkbox" class="culling-check" data-check="blur" checked /> 清晰度</label>
+                <label><input type="checkbox" class="culling-check" data-check="closed_eyes" checked /> 闭眼</label>
+                <label><input type="checkbox" class="culling-check" data-check="overexposure" checked /> 过曝</label>
+              </div>
+            </div>
+            <div class="culling-actions">
+              <button id="culling-start">开始检查</button>
+              <button id="culling-refresh" hidden>重查</button>
+              <button id="culling-retry" hidden>重试未完成</button>
+              <button id="culling-stop" hidden>停止</button>
+            </div>
+          </div>
+        </section>
         <div id="grid-compare-bar" hidden aria-live="polite">
           <span id="grid-compare-status">请选择两张不同照片</span>
           <button id="grid-compare-view" disabled>查看比较</button>
           <button id="grid-compare-cancel">取消</button>
         </div>
-        <div id="grid-slot" role="list" aria-label="组图网格"></div>
+        <p id="culling-empty" hidden>没有符合当前筛选条件的照片。</p>
+        <div id="grid-slot" role="list" aria-label="照片网格"></div>
       </div>
     </section>
     <aside id="panel" aria-label="调整" hidden>
@@ -1015,28 +1036,30 @@
       </div>
     </div>
   </div>
-  <!-- V3-13/1.6：本机模型与离线能力。只读目录 + 按用途查找 + 筛选状态。 -->
   <div id="model-dialog" hidden>
     <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="model-dialog-title">
-      <p class="dlg-title" id="model-dialog-title">本机模型</p>
-      <p class="dlg-note">查看用途、来源、版本、占用与离线状态；系统项由系统管理，应用不提供同版下载或移除。</p>
-      <div class="dlg-actions">
-        <input id="model-search" type="search" placeholder="按用途查找（如 选片、天空）" aria-label="按用途查找模型" />
-        <button id="model-filter-ready" aria-pressed="false">只看已就绪</button>
-        <button id="model-filter-missing" aria-pressed="false">只看缺失</button>
-      </div>
-      <div id="model-list" role="list" aria-live="polite"></div>
-      <!-- V3-13/1.3：可选下载项；清单未核准时服务明确拒绝，不冒充下载成功。 -->
-      <div id="model-downloads" aria-live="polite">
-        <div class="model-download-row">
-          <span>选择天空模型（可选，MIT）</span>
-          <button id="model-sky-prepare">备齐离线资源</button>
-          <button id="model-sky-remove">移除下载副本</button>
+      <header class="model-header">
+        <div>
+          <h2 id="model-dialog-title">本机模型</h2>
+          <p class="dlg-note" id="model-note"></p>
         </div>
+        <button id="model-dialog-close" type="button">关闭</button>
+      </header>
+      <div class="model-filters">
+        <input id="model-search" type="search" placeholder="按用途查找" aria-label="按用途查找模型" />
+        <button id="model-filter-ready" aria-pressed="false">已就绪</button>
+        <button id="model-filter-missing" aria-pressed="false">待准备</button>
       </div>
-      <p class="dlg-note" id="model-note"></p>
-      <div class="dlg-actions">
-        <button id="model-dialog-close">关闭</button>
+      <div id="model-list" role="list">
+        <div id="model-downloads" class="model-download-row" hidden>
+          <span id="model-sky-source"></span>
+          <div class="model-actions">
+            <button id="model-sky-prepare" hidden>备齐离线资源…</button>
+            <button id="model-sky-import" hidden>从本机安装…</button>
+            <button id="model-sky-remove" hidden>移除下载副本</button>
+          </div>
+          <p id="model-task-note" class="model-reason" role="status"></p>
+        </div>
       </div>
     </div>
   </div>

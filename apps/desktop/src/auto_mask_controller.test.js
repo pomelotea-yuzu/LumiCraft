@@ -52,7 +52,7 @@ test("候选只在显式应用后进入文档；失败状态可区分", async ()
     invoke: async (name, args) => {
       calls.push([name, args]);
       if (name === "prod_auto_detect") {
-        return { candidates: [{ preview: new Array(4096).fill(0), coverage: 0.7 }], reason: "" };
+        return { candidates: [{ candidate_id: "candidate-1", preview: new Array(4096).fill(0), coverage: 0.7 }], reason: "" };
       }
       doc = {
         local_regions: [{
@@ -72,7 +72,7 @@ test("候选只在显式应用后进入文档；失败状态可区分", async ()
   assert.deepEqual(doc.local_regions, [], "查看候选不写文档");
   assert.match(controller.message(), /未应用候选/);
   await controller.apply(false);
-  assert.deepEqual(calls[1], ["prod_auto_confirm", { req: { kind: "subject", replace: false } }]);
+  assert.deepEqual(calls[1], ["prod_auto_confirm", { req: { kind: "subject", replace: false, candidateId: "candidate-1" } }]);
   assert.equal(doc.local_regions.length, 1);
   controller.cancel("subject");
   assert.equal(controller.candidate(), null);

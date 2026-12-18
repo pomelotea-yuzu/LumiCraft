@@ -155,7 +155,6 @@ import {
   selectedPhotoIds,
   setView as setWorkspaceView,
   stepPhotoId,
-  toggleSelection,
   clearSelection,
 } from "./workspace_ui.js";
 import {
@@ -214,6 +213,7 @@ import {
   activeConditions,
   clearConditions,
   createCurationQuery,
+  matchedMembers,
   removeCondition,
   runCurationQuery,
   toggleFacet,
@@ -258,12 +258,9 @@ import {
   adoptPage,
   adoptStart,
   adoptStatus,
-  allocateIntent,
   anyCheck,
-  beginView,
   checksFromFlags,
   toggleIgnored,
-  computeCullingScope,
   createCullingState,
   defaultCullingScope,
   hideSuggestions,
@@ -271,10 +268,10 @@ import {
   markStopped,
 } from "./culling_controller.js";
 import { createCullingView } from "./culling_view.js";
-import { buildReviewCandidates, faceBoxOverlay, reviewSlots } from "./culling_review.js";
+import { buildReviewCandidates, faceBoxOverlay } from "./culling_review.js";
 import {
-  READINESS_TEXT, SOURCE_TEXT, filterCapabilities, isSystemManaged,
-  offlineSummary, sizeText, versionText,
+  READINESS_TEXT, SOURCE_TEXT, filterCapabilities,
+  offlineSummary, sizeText, versionText, formatModelBytes,
 } from "./local_models_view.js";
 import {
   createFrameProbe,
@@ -535,11 +532,35 @@ const workspaceView = createWorkspaceView({
   readSourceId: () => state.sourceId,
   readBrowseMode: () => state.browseMode,
   readPairView: () => state.browsePairs,
+  readGridEntries: () => state.curationResult?.visible ?? [],
+  readCardSelection: (id) => state.selectedPairCards.has(id),
+  onCardSelection: (id, checked) => {
+    if (checked) state.selectedPairCards.add(id);
+    else state.selectedPairCards.delete(id);
+    // 其他批量工具仍使用已有的合并卡片锚点。
+    updateMarkBar();
+  },
+  onPairToggle: (id, open) => {
+    if (open) state.expandedPairs.add(id);
+    else state.expandedPairs.delete(id);
+    refreshCurationQuery({ redraw: true });
+  },
+  onClearSelection: () => state.selectedPairCards.clear(),
+  onGridFilter: (starredOnly) => {
+    state.curationQuery = { ...state.curationQuery, starredOnly };
+    refreshCurationQuery({ redraw: true });
+  },
   onWorkspaceChange: (next) => {
     const changed = next?.workspaceId !== state.workspaceState?.workspaceId;
     state.workspaceState = next;
     // 换组整体失效旧检查；同组内的星标/勾选变化不碰建议。
-    if (changed) cullingReset();
+    if (changed) {
+      state.selectedPairCards.clear();
+      state.expandedPairs.clear();
+      cullingReset();
+    }
+
+    if (state.gridOpen) refreshCurationQuery();
   },
   onGridChange: (on) => setGridOpen(on),
   onActivate: (id) => activateGroupPhoto(id),
@@ -557,22 +578,26 @@ const workspaceView = createWorkspaceView({
 const cullingView = createCullingView({
   document,
   readWorkspace: () => ({ ...state.workspaceState, starred: state.workspaceState.stars }),
-  readFilter: () => (document.getElementById("grid-filter")?.getAttribute("aria-pressed") === "true" ? "starred" : "all"),
-  onStart: () => {
-    // V3-13/2.1：首次打开按"有勾选默认勾选，否则默认结果"定范围。
-    if (state.cullingScope == null) {
-      state.cullingScope = defaultCullingScope((state.workspaceState?.selected ?? []).length);
-    }
-    refreshCullingScopeNote();
-    void cullingRun(false);
+  readResultIds: (id) => {
+    const entry = state.curationResult?.visible?.find((entry) => entry.photoId === id);
+    return entry ? matchedMembers(entry, state.curationQuery).map((member) => member.photoId) : [];
   },
+  readFilter: () => (document.getElementById("grid-filter")?.getAttribute("aria-pressed") === "true" ? "starred" : "all"),
+  onOpen: () => {
+    refreshCullingScopeNote();
+    state.culling = { ...state.culling, visible: true };
+    cullingView.sync(state.culling);
+    void cullingFetchVisible(true);
+  },
+  onStart: () => { void cullingRun(false); },
   onStop: () => { void cullingStop(); },
   onRefresh: () => { void cullingRun(true); },
+  onRetry: () => { void cullingRun(true, true); },
   onHide: () => {
     state.culling = hideSuggestions(state.culling);
     cullingView.sync(state.culling);
   },
-  onVisible: (s) => { void cullingRefreshVisible(s); },
+
   onScope: (scope) => {
     state.cullingScope = scope;
     refreshCullingScopeNote();
@@ -590,33 +615,62 @@ const cullingView = createCullingView({
  * 跳过被筛选隐藏的对端；无候选时走单张只读大图；不借用也不改写网格勾选。
  */
 async function reviewFromSuggestion(photoId, item) {
-  const visibleIds = (state.curationResult?.visible ?? []).map((e) => e.photoId);
-  const plan = buildReviewCandidates(photoId, item, visibleIds);
+  const plan = buildReviewCandidates(photoId, item, cullingResultIds());
   state.cullingReviewAnchor = photoId;
-  if (plan.single) {
-    status("没有可比较的对象，已定位到当前照片放大复核");
-    await activateGroupPhoto(photoId);
-    return;
-  }
-  const slots = reviewSlots(plan, Math.min(4, Math.max(2, plan.candidates.length + 1)));
-  state.multiCompare = createCompareState(slots, slots.length);
+  clearCompareFrames();
+  const candidates = [photoId, ...plan.candidates];
+  state.multiCompare = { ...createCompareState(candidates, Math.min(4, candidates.length)),
+    reference: 0, reviewRun: state.culling.runId };
   curationPanel.setCompareVisible(true);
   renderMultiCompare();
+  document.getElementById("multi-compare-close").focus({ preventScroll: true });
   const hiddenNote = plan.hiddenCount ? ` · ${plan.hiddenCount} 个候选已被筛选隐藏` : "";
-  status(`从相似提示比较 ${plan.candidates.length + 1} 张${hiddenNote}`);
+  status(plan.single ? `单张复核${hiddenNote}` : `从相似提示比较 ${plan.candidates.length + 1} 张${hiddenNote}`);
 }
 
 /** V3-13/2.1：按当前查询与勾选刷新辅助选片范围说明（只读投影）。 */
 function refreshCullingScopeNote() {
   const ws = state.workspaceState;
   if (!ws?.workspaceId) return;
-  const visibleIds = (state.curationResult?.visible ?? []).map((e) => e.photoId);
-  const scope = state.cullingScope ?? defaultCullingScope((ws.selected ?? []).length);
-  const info = computeCullingScope(visibleIds, ws.selected ?? [], scope);
+  const scope = state.cullingScope ?? defaultCullingScope(ws.selected.length + state.selectedPairCards.size);
+  const info = currentCullingScope(scope);
   cullingView.setScope(scope, info);
 }
 
+function currentCullingScope(scope) {
+  const entries = state.curationResult?.visible ?? [];
+  const selected = new Set(state.workspaceState?.selected ?? []);
+  const pairCards = state.selectedPairCards;
+  const all = [];
+  const chosen = [];
+  const visible = new Set();
+  for (const entry of entries) {
+    const matches = matchedMembers(entry, state.curationQuery);
+    const preferred = matches.find((member) => member.format === "jpeg") ?? matches[0];
+    if (!preferred) continue;
+    all.push(preferred.photoId);
+    const sides = matches.filter((member) => selected.has(member.photoId));
+    if (sides.length) chosen.push(...sides.map((member) => member.photoId));
+    if (pairCards.has(entry.photoId) && entry.members.length > 1 && sides.length === 0) {
+      chosen.push(preferred.photoId);
+    }
+    for (const member of matches) visible.add(member.photoId);
+    if (pairCards.has(entry.photoId) && entry.members.length > 1) visible.add(entry.photoId);
+  }
+  const memberIds = [...new Set(scope === "selected" ? chosen : all)];
+  return { memberIds, count: memberIds.length, selectedCount: chosen.length, resultCount: all.length,
+    hiddenSelectedCount: [...selected].filter((id) => !visible.has(id)).length };
+}
+
+function cullingResultIds() {
+  return (state.curationResult?.visible ?? []).flatMap((entry) =>
+    matchedMembers(entry, state.curationQuery).map((member) => member.photoId));
+}
+
 function cullingReset() {
+  if (state.culling.runId !== null) taskController.dropAux("culling", state.culling.runId);
+  if (state.multiCompare.open) exitMultiCompare();
+  state.cullingRequest = null;
   state.culling = createCullingState();
   state.cullingScope = null;
   cullingView.setActive(false);
@@ -656,7 +710,7 @@ function injectMarkButtons() {
         event.stopPropagation();
         void markOnePhoto(id);
       });
-      card.append(mark);
+      (card.querySelector(".photo-card-actions") ?? card).append(mark);
     }
     mark.dataset.flag = String(flag);
     mark.textContent = MARK_LABEL[flag] ?? "标记";
@@ -666,12 +720,12 @@ function injectMarkButtons() {
 }
 
 /** 单张四态标记：photo_id 交给服务解析绑定，保证与批量/撤回同事务同语义。 */
-async function markOnePhoto(photoId) {
+async function markOnePhoto(photoId, flag, seen = null) {
   const ws = state.workspaceState;
   if (!ws?.workspaceId) return;
   const current = flagOf(state.curationMarks, photoId);
-  const next = nextFlag(current);
-  const entry = curationEntriesProjection().find((e) => e.photoId === photoId);
+  const next = flag ?? nextFlag(current);
+  const entry = curationEntriesProjection().find((e) => e.photoId === photoId || e.members.some((m) => m.photoId === photoId));
   const confirmed = confirmedPairFor(photoId);
   const item = confirmed
     ? { kind: "pair", pairId: confirmed.pairId, expectedRevision: confirmed.revision ?? 0, flag: next }
@@ -688,7 +742,7 @@ async function markOnePhoto(photoId) {
   state.curationMarks = frozen.state;
   const intent = frozen.intent;
   try {
-    await invoke("prod_curation_apply_marks", { req: frozen.request });
+    await invoke("prod_curation_apply_marks", { req: { ...frozen.request, seen } });
     const flags = { [photoId]: next };
     if (entry?.pairJpegId) flags[entry.pairJpegId] = next;
     if (entry?.pairRawId) flags[entry.pairRawId] = next;
@@ -697,9 +751,11 @@ async function markOnePhoto(photoId) {
       flags,
       revisions: { [photoId]: (entry?.revision ?? 0) + 1 },
     });
-    state.curationMarks = adopted.state;
+    state.curationMarks = { ...adopted.state, canUndo: true };
     refreshCurationQuery();
     injectMarkButtons();
+    if (state.multiCompare.open) renderMultiCompare();
+    void loadCurationMarks();
   } catch (error) {
     state.curationMarks = rejectBatch(state.curationMarks, intent);
     fail(`${error?.message || error}：标记未保存`);
@@ -719,6 +775,8 @@ function curationEntriesProjection() {
   const ws = state.workspaceState;
   if (!ws?.workspaceId) return [];
   const pairView = state.browsePairs;
+  const stars = new Set(ws.stars ?? []);
+  const byId = new Map(ws.entries.map((entry) => [entry.photoId, entry]));
   const flagBySha = state.curationMarks.flags ?? {};
   const meta = state.curationMeta ?? {};
   const deviceOf = (id) => meta.devices?.[id] ?? null;
@@ -726,34 +784,20 @@ function curationEntriesProjection() {
   const editedOf = (id) => meta.edited?.[id] ?? null;
   const entries = [];
   for (const e of ws.entries) {
-    // 合并卡片成员只保留锚点，与被合并成员分离判断。
-    if (pairView?.anchorOf?.has(e.photoId) && pairView.byAnchor?.get(e.photoId)?.anchorId !== e.photoId) {
-      continue;
-    }
-    const pair = pairView?.byAnchor?.get(e.photoId) ?? confirmedPairFor(e.photoId);
-    const members = pair
-      ? [pair.rawId, pair.jpegId].map((id) => {
-          const member = ws.entries.find((x) => x.photoId === id);
-          return {
-            name: member?.name ?? id,
-            format: formatOfName(member?.name),
-            device: deviceOf(id),
-            edited: editedOf(id),
-            time: timeOf(id),
-            primary: id === pair.rawId,
-          };
-        })
-      : [{
-          name: e.name,
-          format: formatOfName(e.name),
-          device: deviceOf(e.photoId),
-          edited: editedOf(e.photoId),
-          time: timeOf(e.photoId),
-          primary: true,
-        }];
+    const anchor = pairView?.anchorOf?.get(e.photoId);
+    const explicitSide = state.expandedPairs.has(anchor);
+    if (!explicitSide && anchor && anchor !== e.photoId) continue;
+    const pair = pairView?.byAnchor?.get(anchor) ?? confirmedPairFor(e.photoId);
+    const memberIds = !explicitSide && pair ? [pair.rawId, pair.jpegId] : [e.photoId];
+    const members = memberIds.filter((id) => byId.has(id)).map((id) => ({
+      photoId: id, name: byId.get(id).name, format: formatOfName(byId.get(id).name),
+      device: deviceOf(id), edited: editedOf(id), time: timeOf(id), starred: stars.has(id),
+      primary: !pair || id === pair.rawId,
+    }));
     entries.push({
       photoId: e.photoId,
       name: e.name,
+      explicitSide,
       flag: flagBySha[e.photoId] ?? MARK.none,
       members,
       format: formatOfName(e.name),
@@ -773,19 +817,21 @@ function curationEntriesProjection() {
 function formatOfName(name = "") {
   const ext = String(name).split(".").pop()?.toLowerCase();
   if (["nef", "cr3", "cr2", "arw", "raf", "dng", "orf", "rw2"].includes(ext)) return "raw";
-  return ext ?? "";
+  return ext === "jpg" ? "jpeg" : ext ?? "";
 }
 
 /** 重新执行查询并把结果Revision投影到网格：隐藏不在结果中的卡片。 */
-function refreshCurationQuery() {
-  const entries = curationEntriesProjection();
-  state.curationResult = runCurationQuery(entries, state.curationQuery);
-  const visibleIds = new Set(state.curationResult.visible.map((e) => e.photoId));
-  const cards = document.querySelectorAll("#grid-slot [data-photo-card]");
-  for (const card of cards) {
-    const id = card.dataset.photoCard;
-    card.hidden = visibleIds.size && !visibleIds.has(id);
+function refreshCurationQuery({ redraw = true } = {}) {
+  const previous = state.curationResult?.resultRevision;
+  state.curationResult = runCurationQuery(curationEntriesProjection(), state.curationQuery);
+  document.getElementById("culling-empty").hidden = state.curationResult.visible.length !== 0;
+  if (state.gridOpen && redraw && previous !== state.curationResult.resultRevision) {
+    const focusId = document.activeElement?.closest("[data-photo-card]")?.dataset.photoCard;
+    workspaceView.render();
+    if (focusId) document.querySelector(`#grid-slot [data-open-photo="${CSS.escape(focusId)}"]`)?.focus({ preventScroll: true });
+    void workspaceView.refreshThumbs();
   }
+  if (previous !== state.curationResult.resultRevision && cullingView.shown) void cullingFetchVisible();
   curationPanel.renderConditions(
     activeConditions(state.curationQuery),
     (cond) => {
@@ -797,7 +843,7 @@ function refreshCurationQuery() {
 }
 
 function updateMarkBar() {
-  const checked = state.workspaceState?.selected ?? [];
+  const checked = [...new Set([...(state.workspaceState?.selected ?? []), ...state.selectedPairCards])];
   const { targets, hidden } = collectBatchTargets(
     checked,
     curationEntriesProjection(),
@@ -807,7 +853,7 @@ function updateMarkBar() {
     selectedCount: checked.length,
     resultCount: state.curationResult.visible.length,
     hiddenCount: hidden.length,
-    canUndo: Boolean(state.curationMarks.pending === null && state.curationMarks.lastUndone !== undefined),
+    canUndo: state.curationMarks.pending === null && state.curationMarks.canUndo === true,
   });
   // V3-13/2.1：筛选/勾选变化后同步辅助选片范围说明（仅面板可见时）。
   if (cullingView.shown) refreshCullingScopeNote();
@@ -900,7 +946,7 @@ async function batchMark(flag) {
       flags,
       revisions,
     });
-    state.curationMarks = adopted.state;
+    state.curationMarks = { ...adopted.state, canUndo: true };
     refreshCurationQuery();
     status(`已标记 ${items.length} 张`);
   } catch (error) {
@@ -916,10 +962,12 @@ async function undoMarks() {
     const out = await invoke("prod_curation_undo_marks", { scope: ws.workspaceId });
     // 撤回后端按 undo 记录恢复；前端重新拉取权威标记投影。
     const marks = await invoke("prod_curation_marks", { workspaceId: ws.workspaceId });
-    state.curationMarks = adoptUndo(state.curationMarks, out?.undone === true, marks?.flags ?? {});
+    if (state.workspaceState?.workspaceId !== ws.workspaceId) return;
+    state.curationMarks = { ...adoptUndo(state.curationMarks, out?.undone === true, marks?.flags ?? {}), canUndo: false };
     state.curationMarks.revisions = marks?.revisions ?? {};
     state.curationMarks.confirmedPairs = marks?.pairs ?? [];
     refreshCurationQuery();
+    if (state.multiCompare.open) renderMultiCompare();
     status(out?.undone ? "已撤回上次改标" : "没有可撤回的改标");
   } catch (error) {
     fail(`${error?.message || error}：撤回失败`);
@@ -928,7 +976,7 @@ async function undoMarks() {
 
 /** 从勾选照片进入多图比较（纯浏览，不建编辑会话）。 */
 async function enterMultiCompare() {
-  const selected = state.workspaceState?.selected ?? [];
+  const selected = [...new Set([...(state.workspaceState?.selected ?? []), ...state.selectedPairCards])];
   if (selected.length < 2) {
     status("请勾选至少两张照片再进入比较");
     return;
@@ -936,52 +984,126 @@ async function enterMultiCompare() {
   const ordered = curationEntriesProjection()
     .filter((e) => selected.includes(e.photoId))
     .map((e) => e.photoId);
+  clearCompareFrames();
+  state.cullingReviewAnchor = null;
   state.multiCompare = createCompareState(ordered, Math.min(4, Math.max(2, ordered.length)));
   curationPanel.setCompareVisible(true);
   renderMultiCompare();
+  document.getElementById("multi-compare-close").focus({ preventScroll: true });
   status(`已比较 ${ordered.length} 张 · 固定参考后可换候选`);
 }
 
-const compareThumbCache = new Map();
+const compareFrames = new Map();
+const comparePending = new Map();
+let compareEpoch = 0;
+
+function clearCompareFrames() {
+  compareEpoch += 1;
+  for (const frame of compareFrames.values()) if (frame.url) URL.revokeObjectURL(frame.url);
+  compareFrames.clear();
+  comparePending.clear();
+}
 
 function renderMultiCompare() {
   const names = (id) => state.workspaceState?.entries?.find((e) => e.photoId === id)?.name ?? id;
-  const sourceOf = (id) => {
-    const pair = state.browsePairs?.byAnchor?.get(id);
-    return pair ? "RAW+JPEG" : formatOfName(names(id)).toUpperCase();
-  };
+  const sourceOf = (id) => formatOfName(names(id)) === "raw" ? "初始 RAW 显影" : "未编辑原片";
   curationPanel.renderCompare(state.multiCompare, {
     nameOf: names,
     sourceOf,
-    thumbOf: (id) => compareThumbCache.get(id) ?? null,
-    // V3-13/2.5：闭眼命中脸框按建议投影叠加到对应格。
-    boxOf: (id) => faceBoxOverlay(state.culling?.suggestions?.[id]),
+    frameOf: (id) => compareFrames.get(id) ?? null,
+    flagOf: (id) => MARK_LABEL[flagOf(state.curationMarks, id)] ?? "未标记",
+    boxOf: (id) => state.multiCompare.framings[id]?.mode === "zoom" ? null
+      : faceBoxOverlay(state.culling?.suggestions?.[id]),
     onToggleReference: (i) => { state.multiCompare = toggleReference(state.multiCompare, i); renderMultiCompare(); },
-    onRotate: (i, dir) => { state.multiCompare = stepCandidate(state.multiCompare, dir); renderMultiCompare(); loadCompareThumbs(); },
+    onRotate: (i, dir) => {
+      state.multiCompare = stepCandidate(setActiveSlot(state.multiCompare, i), dir);
+      renderMultiCompare();
+    },
     onActivate: (i) => { state.multiCompare = setActiveSlot(state.multiCompare, i); renderMultiCompare(); },
+    onMark: (id) => markComparedPhoto(id),
+    onRetry: (id) => { compareFrames.delete(id); renderMultiCompare(); },
+    onPan: (i, cx, cy) => {
+      state.multiCompare = applyFraming(setActiveSlot(state.multiCompare, i), { cx, cy });
+      renderMultiCompare();
+    },
   });
-  loadCompareThumbs();
+  loadCompareFrames();
 }
 
-/** 为比较格按需加载轻量缩略图（失败只留占位，不影响其余格）。 */
-function loadCompareThumbs() {
+function markComparedPhoto(id, flag) {
+  const frame = compareFrames.get(id);
+  if (!frame?.sha) return;
+  void markOnePhoto(id, flag, [id, frame.sha]);
+}
+
+async function loadCompareFrames() {
   const ws = state.workspaceState;
-  if (!ws?.workspaceId) return;
-  const ids = state.multiCompare.slots.filter((id) => id && !compareThumbCache.has(id));
-  for (const id of ids) {
-    invoke("prod_workspace_thumbnail", { workspaceId: ws.workspaceId, photoId: id })
-      .then((bytes) => {
-        compareThumbCache.set(id, URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/png" })));
-        if (state.multiCompare.open) renderMultiCompare();
-      })
-      .catch(() => {});
+  if (!ws?.workspaceId || !state.multiCompare.open) return;
+  const epoch = compareEpoch;
+  const stateNow = state.multiCompare;
+  const slots = new Set(stateNow.slots.filter(Boolean));
+  for (const [id, frame] of compareFrames) {
+    if (slots.has(id)) continue;
+    if (frame.url) URL.revokeObjectURL(frame.url);
+    compareFrames.delete(id);
+  }
+  // 同一时刻只准备一格，前台可继续选择或关闭。换格后的旧图不会回填。
+  if (comparePending.size > 0) return;
+  const active = stateNow.slots[stateNow.active];
+  const ordered = [...new Set([active, ...slots].filter(Boolean))];
+  for (const id of ordered) {
+    const framing = stateNow.framings[id];
+    const dpr = window.devicePixelRatio || 1;
+    const slotIndex = stateNow.slots.indexOf(id);
+    const box = document.querySelector(`[data-compare-slot="${slotIndex}"] .compare-slot-image`);
+    const region = framing?.mode === "zoom" ? [framing.cx, framing.cy,
+      Math.max(1, (box?.clientWidth || 560) * dpr), Math.max(1, (box?.clientHeight || 320) * dpr)] : null;
+    const key = JSON.stringify(region);
+    if (compareFrames.get(id)?.key === key) continue;
+    comparePending.set(id, epoch);
+    const current = () => epoch === compareEpoch && state.multiCompare.open
+      && state.workspaceState?.workspaceId === ws.workspaceId
+      && state.workspaceState?.bindingGeneration === ws.bindingGeneration
+      && state.multiCompare.slots.includes(id) && state.multiCompare.framings[id] === framing;
+    try {
+      const bytes = await invoke("prod_culling_review", { req: {
+        workspaceId: ws.workspaceId, bindingGeneration: ws.bindingGeneration,
+        runId: stateNow.reviewRun ?? null, photoId: id, region,
+      } });
+      if (!current()) return;
+      const data = new Uint8Array(bytes);
+      const sha = new TextDecoder().decode(data.subarray(0, 64));
+      const old = compareFrames.get(id)?.url;
+      if (old) URL.revokeObjectURL(old);
+      compareFrames.set(id, { key, sha, original: region !== null,
+        url: URL.createObjectURL(new Blob([data.subarray(64)], { type: "image/png" })) });
+    } catch (error) {
+      if (current()) {
+        const old = compareFrames.get(id)?.url;
+        if (old) URL.revokeObjectURL(old);
+        compareFrames.set(id, { key, error: error?.message ?? String(error) });
+        void cullingFetchVisible();
+      }
+    } finally {
+      if (comparePending.get(id) === epoch) comparePending.delete(id);
+      if (epoch === compareEpoch && state.multiCompare.open) renderMultiCompare();
+    }
+    return;
   }
 }
 
 function exitMultiCompare() {
+  const anchor = state.cullingReviewAnchor;
+  clearCompareFrames();
   state.multiCompare = closeCompare(state.multiCompare);
+  state.cullingReviewAnchor = null;
   curationPanel.setCompareVisible(false);
-  workspaceView.render();
+  if (anchor) {
+    const pair = state.browsePairs?.anchorOf?.get(anchor);
+    const id = state.expandedPairs.has(pair) ? anchor : pair ?? anchor;
+    const target = document.querySelector(`#grid-slot [data-open-photo="${CSS.escape(id)}"]`);
+    (target ?? cullingView.el.open)?.focus({ preventScroll: true });
+  }
 }
 
 async function applyCompareFraming(op) {
@@ -990,10 +1112,30 @@ async function applyCompareFraming(op) {
   } else if (op.mode === "fit") {
     state.multiCompare = applyFraming(state.multiCompare, { cx: 0.5, cy: 0.5, scale: 1 });
   } else if (op.mode === "original") {
-    state.multiCompare = applyFraming(state.multiCompare, { scale: 2, mode: "zoom" });
+    const face = state.culling.suggestions[state.multiCompare.slots[state.multiCompare.active]]?.suggestions
+      ?.find((suggestion) => suggestion.faceBox)?.faceBox;
+    const center = face ? { cx: face[0] + face[2] / 2, cy: 1 - face[1] - face[3] / 2 } : {};
+    state.multiCompare = applyFraming(state.multiCompare, { ...center, scale: 2 });
   }
   renderMultiCompare();
 }
+
+document.getElementById("grid-view")?.addEventListener("keydown", (event) => {
+  if (state.multiCompare.open && event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    exitMultiCompare();
+    return;
+  }
+  if (!state.multiCompare.open || event.isComposing || event.metaKey || event.ctrlKey || event.altKey
+      || event.target?.matches("input, textarea, select, [contenteditable]")) return;
+  const flags = { "0": MARK.none, "1": MARK.picked, "2": MARK.selected, x: MARK.rejected };
+  const flag = flags[event.key.toLowerCase()];
+  if (flag === undefined) return;
+  event.preventDefault();
+  event.stopPropagation();
+  markComparedPhoto(state.multiCompare.slots[state.multiCompare.active], flag);
+});
 
 // ---- 命名组图弹窗 ----
 
@@ -1144,99 +1286,104 @@ async function deleteCurrentPhotoSet() {
 
 // ---- end V3-06 ----
 
+const cullingTerminal = (phase) => ["settled", "cancelled", "failed"].includes(phase);
+
 async function cullingPollLoop(runId) {
-  // 普通轮询只取小摘要；落定后复用视图复验一次取页，不多次复制整组。
-  for (let i = 0; i < 120; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    if (state.culling.runId !== runId) return;
-    let status;
+  while (state.culling.runId === runId) {
+    let progress;
     try {
-      status = await invoke("prod_culling_status");
-    } catch {
+      progress = await invoke("prod_culling_status");
+    } catch (error) {
+      if (state.culling.runId === runId) fail(`无法刷新辅助选片进度。 ${error?.message ?? String(error)}`);
       return;
     }
-    if (!status || status.idle || status.runId !== runId) return;
-    state.culling = adoptStatus(state.culling, status);
+    if (state.culling.runId !== runId || progress?.runId !== runId) return;
+    const previous = state.culling.resultRevision;
+    state.culling = adoptStatus(state.culling, progress);
     cullingView.sync(state.culling);
-    // V3-13/3.6：检查进入共用任务面板的辅助行，按原请求查看/停止/重试，不抢焦点。
-    const running = status.phase !== "settled" && status.phase !== "cancelled";
-    taskController.showAux(
-      "culling",
-      status.runId,
-      {
-        label: `检查中 ${status.checked ?? 0}/${status.total ?? 0}${status.failedCount ? ` · ${status.failedCount} 项待重试` : ""}`,
-        stoppable: running,
-        retryable: status.phase === "settled" && status.failedCount > 0,
+    const running = !cullingTerminal(progress.phase);
+    const label = progress.phase === "settled" ? "检查完成" : progress.phase === "cancelled" ? "已停止"
+      : progress.phase === "stopping" ? "正在停止" : progress.phase === "matching" ? "正在匹配相似照片" : "检查中";
+    taskController.showAux("culling", runId, {
+      label: `${label} · ${progress.checked ?? 0}/${progress.total ?? 0}${progress.failedCount ? ` · ${progress.failedCount} 项待重试` : ""}`,
+      stoppable: running && progress.phase !== "stopping",
+      retryable: !running && progress.failedCount > 0,
+    }, {
+      view: () => {
+        if (!state.gridOpen) setGridOpen(true);
+        cullingView.setActive(true);
+        state.culling = { ...state.culling, visible: true };
+        refreshCullingScopeNote();
+        void cullingFetchVisible(true);
       },
-      {
-        view: () => { cullingView.setActive(true); cullingView.sync(state.culling); },
-        stop: () => { void cullingStop(); },
-        retry: () => { void cullingRun(true, true); },
-      },
-    );
-    if (status.phase === "settled" || status.phase === "cancelled") {
-      await cullingFetchVisible();
-      return;
-    }
+      stop: () => { void cullingStop(); },
+      retry: () => { void cullingRun(true, true); },
+    });
+    if (progress.hasResult && (previous !== progress.resultRevision || !running)) void cullingFetchVisible();
+    if (!running) return;
+    await new Promise((resolve) => setTimeout(resolve, 300));
   }
 }
 
-async function cullingFetchVisible() {
-  const s = state.culling;
-  // 落定后必须主动登记视图：visible/view 都由 beginView 设置，不能用它们当入口门。
-  if (s.runId === null) return;
-  let view = s.view;
-  if (!view) {
-    state.culling = beginView(s);
-    view = state.culling.view;
+let cullingLoading = false;
+let cullingNeedsRefresh = false;
+
+async function cullingFetchVisible(revalidate = false) {
+  if (!state.culling.visible || !state.gridOpen || !cullingView.shown || state.culling.runId === null) return;
+  if (cullingLoading) {
+    cullingNeedsRefresh = true;
+    return;
   }
-  if (!view) return;
+  cullingLoading = true;
+  const runId = state.culling.runId;
+  const queryRevision = state.curationResult?.resultRevision;
+  const hiddenAt = state.culling.hiddenAt;
+  const current = () => state.culling.runId === runId && state.culling.visible && state.gridOpen
+    && cullingView.shown && state.culling.hiddenAt === hiddenAt
+    && state.curationResult?.resultRevision === queryRevision;
   try {
-    const granted = await invoke("prod_culling_view", {
-      req: {
-        runId: view.runId,
-        viewEpoch: view.viewEpoch,
-        resultRevision: view.resultRevision,
-      },
-    });
-    if (!granted || granted.stale) return;
-    const authorized = await invoke("prod_culling_authorize", {
-      req: {
-        runId: granted.runId,
-        viewEpoch: granted.viewEpoch,
-        resultRevision: granted.resultRevision,
-      },
-    });
-    state.culling = adoptAuthorized(state.culling, authorized);
-    if (!state.culling.projectionOpen) return;
-    // V3-13/3.3：按当前可见成员分批取页，逐页 ACK 归还单页票，直到末页。
-    // 慢任务/末页/隐藏再开都按同一 view 版本接纳，旧页 token 不覆盖新结果。
-    const visibleIds = (state.curationResult?.visible ?? []).map((e) => e.photoId);
+    if (revalidate && cullingTerminal(state.culling.status?.phase)) {
+      const visibleIds = [...document.querySelectorAll("#grid-slot [data-photo-card]")].filter((card) => {
+        const box = card.getBoundingClientRect();
+        return box.bottom > 0 && box.top < innerHeight;
+      }).flatMap((card) => {
+        const entry = state.curationResult?.visible?.find((item) => item.photoId === card.dataset.photoCard);
+        return entry ? matchedMembers(entry, state.curationQuery).map((member) => member.photoId) : [];
+      });
+      await invoke("prod_culling_revalidate", { runId, visibleIds });
+      if (!current()) return;
+    }
+    const req = { runId, viewEpoch: 0, resultRevision: 0 };
+    const view = await invoke("prod_culling_view", { req });
+    if (!current() || !view || view.stale) return;
+    const granted = await invoke("prod_culling_authorize", { req: view });
+    if (!current() || !granted?.authorized) return;
+    state.culling = adoptAuthorized({
+      ...state.culling, view, projectionOpen: false, pageToken: null,
+      suggestions: {}, resultRevision: view.resultRevision,
+    }, granted);
+    const visibleIds = cullingResultIds();
     let offset = 0;
-    for (let guard = 0; guard < 64; guard += 1) {
+    while (current()) {
       const page = await invoke("prod_culling_page_visible", {
-        req: {
-          runId: granted.runId,
-          viewEpoch: granted.viewEpoch,
-          resultRevision: granted.resultRevision,
-          visibleIds,
-          offset,
-        },
+        req: { ...view, visibleIds, offset },
       });
       if (!page || page.stale) break;
-      state.culling = adoptPage(state.culling, page);
-      await invoke("prod_culling_page_ack", { req: { pageToken: page.pageToken } }).catch(() => {});
+      if (current()) state.culling = adoptPage(state.culling, page);
+      await invoke("prod_culling_page_ack", { req: { pageToken: page.pageToken } });
       if (page.last || !page.items?.length) break;
       offset += page.items.length;
     }
-    cullingView.project(state.culling);
-  } catch {
-    // 建议失败不影响手动工作流。
+    if (current()) cullingView.project(state.culling);
+  } catch (error) {
+    if (current()) fail(`建议读取失败。 ${error?.message ?? String(error)}`);
+  } finally {
+    cullingLoading = false;
+    if (cullingNeedsRefresh) {
+      cullingNeedsRefresh = false;
+      void cullingFetchVisible();
+    }
   }
-}
-
-async function cullingRefreshVisible(_s) {
-  await cullingFetchVisible();
 }
 
 /** V3-13/3.4：读取面板勾选的检查项（只读 DOM，不改状态）。 */
@@ -1250,64 +1397,75 @@ function readCullingChecks() {
 
 async function cullingRun(refresh, retryFailed = false) {
   const ws = state.workspaceState;
-  if (!ws?.workspaceId) return;
-  // V3-13/2.1：范围来自当前有序查询结果，按所选 scope 与勾选取交集。
-  const visibleIds = (state.curationResult?.visible ?? []).map((e) => e.photoId);
-  const scope = computeCullingScope(
-    visibleIds,
-    ws.selected ?? [],
-    state.cullingScope ?? defaultCullingScope((ws.selected ?? []).length),
-  );
-  if (!scope.count) {
-    fail("没有可检查的照片：当前筛选结果与勾选没有交集");
-    return;
+  if (!ws?.workspaceId || state.culling.starting) return;
+  let request = state.cullingRequest;
+  if (!retryFailed) {
+    const scope = currentCullingScope(state.cullingScope ?? defaultCullingScope(ws.selected.length + state.selectedPairCards.size));
+    if (scope.count === 0) {
+      fail("没有可检查的照片，请调整筛选或勾选范围");
+      return;
+    }
+    const checks = readCullingChecks();
+    if (!anyCheck(checks)) {
+      fail("请至少选择一项检查");
+      return;
+    }
+    request = { workspaceId: ws.workspaceId, bindingGeneration: ws.bindingGeneration ?? 0,
+      memberIds: scope.memberIds, checks };
   }
-  // V3-13/3.4：按用户选中的项目发起，未选闭眼不请求 Vision。
-  const checks = readCullingChecks();
-  if (!anyCheck(checks)) {
-    fail("请至少选择一项检查");
-    return;
-  }
-  const allocated = allocateIntent(state.culling);
-  state.culling = allocated.state;
-  const intent = allocated.intent;
-  state.culling = markStarted(state.culling, intent);
+  if (!request || request.workspaceId !== ws.workspaceId
+      || request.bindingGeneration !== (ws.bindingGeneration ?? 0)) return;
+  const oldRun = state.culling.runId;
+  const queryRevision = state.curationResult?.resultRevision;
+  const attempt = {};
+  state.culling = { ...state.culling, starting: attempt };
+  cullingView.sync(state.culling);
   try {
+    const { intent } = await invoke("prod_culling_alloc_intent");
+    if (state.culling.starting !== attempt || ws.workspaceId !== state.workspaceState?.workspaceId) return;
+    if (!retryFailed && (queryRevision !== state.curationResult?.resultRevision
+      || request.memberIds.join() !== currentCullingScope(state.cullingScope ?? defaultCullingScope(state.workspaceState.selected.length + state.selectedPairCards.size)).memberIds.join())) {
+      fail("检查范围已变化，请核对后重新开始");
+      return;
+    }
+    state.culling = markStarted(state.culling, intent);
+    const { closed_eyes: closedEyes, ...options } = request.checks;
     const receipt = await invoke("prod_culling_start", {
-      req: {
-        workspaceId: ws.workspaceId,
-        bindingGeneration: ws.bindingGeneration ?? 0,
-        intent,
-        refresh,
-        memberIds: scope.memberIds,
-        checks,
-        retryFailed,
-      },
+      req: { ...request, checks: { ...options, closedEyes }, intent, refresh, retryFailed },
     });
-    state.culling = adoptStart(state.culling, intent, receipt);
-    cullingView.sync(state.culling);
+    const adopted = adoptStart(state.culling, intent, receipt);
+    if (adopted === state.culling) return;
+    state.culling = { ...adopted, visible: cullingView.shown && state.culling.visible };
+    state.cullingRequest = request;
+    if (oldRun !== null) taskController.dropAux("culling", oldRun);
     void cullingPollLoop(receipt.runId);
   } catch (error) {
-    state.culling = markStopped(state.culling, intent);
-    cullingView.sync(state.culling);
-    fail(`${error?.message || error}：辅助选片未启动`);
+    if (state.culling.starting === attempt) fail(`辅助选片未启动。 ${error?.message ?? String(error)}`);
+  } finally {
+    if (state.culling.starting === attempt) {
+      state.culling = { ...state.culling, starting: null };
+      cullingView.sync(state.culling);
+    }
   }
 }
 
 async function cullingStop() {
   const intent = state.culling.activeIntent;
-  if (intent === null) return;
-  state.culling = markStopped(state.culling, intent);
+  const running = state.culling.runId !== null;
+  state.culling = { ...state.culling, starting: null };
+  if (intent === null) {
+    cullingView.sync(state.culling);
+    return;
+  }
+  if (!running) state.culling = markStopped(state.culling, intent);
   try {
     await invoke("prod_culling_cancel", { intent });
-  } catch {
-    // 停止失败只提示，不改建议投影的权威状态。
+  } catch (error) {
+    fail(`无法停止检查。 ${error?.message ?? String(error)}`);
   }
   cullingView.sync(state.culling);
 }
 
-/** 空白态与照片态的唯一开关；打开成功与否不改变当前照片身份。 */
-/** C27：仅临时组可另存为项目；已挂项目或单图不显示该入口。 */
 function syncProjectSaveButton() {
   const btn = document.getElementById("project-save");
   if (!btn) return;
@@ -1318,28 +1476,26 @@ function syncProjectSaveButton() {
 function setBlank(on) {
   blankEl.hidden = !on;
   document.body.dataset.blank = on ? "1" : "0";
-  // V3-05/4.1：回到空白态时刷新「最近使用」入口。
   if (on) void refreshRecentList();
   syncProjectSaveButton();
   for (const el of photoControls) el.disabled = on;
-  for (const id of ["open-group", "open-folder", "grid-open", "selected-clear", "sync-open", "preset-save", "preset-apply", "style-browse-open", "style-trial-all", "style-apply"]) {
+  for (const id of ["grid-open", "selected-clear", "sync-open", "preset-save", "preset-apply",
+    "style-browse-open", "style-trial-all", "style-apply"]) {
     const el = document.getElementById(id);
     if (el) el.disabled = on;
   }
   fileNameEl.hidden = on;
   if (on) {
-    if (fileTitleEl) fileTitleEl.textContent = "";
+    fileTitleEl.textContent = "";
     document.title = "LumiCraft";
     workspaceBarEl.hidden = true;
     gridEl.hidden = true;
   }
 }
 
-/** 开图成功才更新照片身份：文件名徽标与窗口标题都用原片 basename。 */
 function showFileName(path) {
   const name = String(path).split("/").pop() || String(path);
-  if (fileTitleEl) fileTitleEl.textContent = name;
-  else fileNameEl.textContent = name;
+  fileTitleEl.textContent = name;
   fileNameEl.hidden = false;
   document.title = `${name} – LumiCraft`;
 }
@@ -1377,6 +1533,9 @@ const state = {
   cullingPoll: null,
   // V3-13/2.1：辅助选片范围（selected/result），null 表示按勾选情况取默认。
   cullingScope: null,
+  cullingRequest: null,
+  selectedPairCards: new Set(),
+  expandedPairs: new Set(),
   // V3-13/3.5：从提示进入比较前的锚点，退出后按原位置返回。
   cullingReviewAnchor: null,
   // V3-06：选片查询 / 标记 / 多图比较 / 组图
@@ -6342,9 +6501,18 @@ async function adoptOpenInfo(info, path) {
     clearError();
     // UI03 D1/T02：同组激活（切图／切方案／另存）保留仍属该组的勾选；
     // 成功换组或回到单图才整体重置。
-    state.workspaceState = adoptActivation(state.workspaceState, info);
+    const next = adoptActivation(state.workspaceState, info);
+    if (next.workspaceId !== state.workspaceState.workspaceId
+      || next.bindingGeneration !== state.workspaceState.bindingGeneration) {
+      cullingReset();
+      state.selectedPairCards.clear();
+      state.expandedPairs.clear();
+      state.browsePairs = createPairView({ pairs: [] }, next.entries);
+    }
+    state.workspaceState = next;
     syncProjectSaveButton();
     state.gridOpen = false;
+    setCurationBarsVisible(false);
     workspaceView.reset();
     workspaceView.render();
     await requestPreview();
@@ -6379,6 +6547,10 @@ function setCurationBarsVisible(on) {
   }
   if (!on) {
     curationPanel.setCompareVisible(false);
+    state.culling = hideSuggestions(state.culling);
+  } else if (cullingView.shown) {
+    state.culling = { ...state.culling, visible: true };
+    void cullingFetchVisible();
   }
 }
 
@@ -6388,6 +6560,7 @@ async function loadCurationMarks() {
   if (!ws?.workspaceId || !state.browseMode) return;
   try {
     const payload = await invoke("prod_curation_marks", { workspaceId: ws.workspaceId });
+    if (state.workspaceState?.workspaceId !== ws.workspaceId) return;
     state.curationMarks = {
       ...state.curationMarks,
       flags: payload?.flags ?? {},
@@ -6401,6 +6574,7 @@ async function loadCurationMarks() {
   // 轻量元数据按需补：设备/拍摄时间从 EXIF 前部探测，编辑状态查存档。
   try {
     const meta = await invoke("prod_curation_metadata", { workspaceId: ws.workspaceId });
+    if (state.workspaceState?.workspaceId !== ws.workspaceId) return;
     state.curationMeta = {
       devices: meta?.devices ?? {},
       times: meta?.times ?? {},
@@ -6562,6 +6736,11 @@ async function openBrowse(paths, source) {
   state.browseMode = true;
   state.browseScanGeneration = info.scanGeneration ?? 0;
   state.workspaceState = createWorkspaceState(info.workspace);
+  state.selectedPairCards.clear();
+  state.expandedPairs.clear();
+  cullingReset();
+  state.curationMarks = createMarkState();
+  state.curationMeta = { devices: {}, times: {}, edited: {}, pending: 0 };
   // V3-05/3.1：取配对建议并按合并视图投影（失败只退化为不合并，不挡浏览）。
   try {
     const pairInfo = await invoke("prod_browse_pairs", { workspaceId: info.workspace.workspaceId });
@@ -8463,13 +8642,26 @@ const modelDialog = {
   missing: document.getElementById("model-filter-missing"),
 };
 let modelCaps = [];
+let modelDownload = null;
+let modelTaskWatch = null;
+let modelDialogOpener = null;
+const modelTaskNote = document.getElementById("model-task-note");
+const modelDownloadControls = document.getElementById("model-downloads");
+const modelPrepareButton = document.getElementById("model-sky-prepare");
+const modelImportButton = document.getElementById("model-sky-import");
+const modelRemoveButton = document.getElementById("model-sky-remove");
 
 async function refreshModelCatalog() {
   if (!modelDialog.root || modelDialog.root.hidden) return;
   try {
     const result = await invoke("prod_local_model_catalog");
     modelCaps = result?.capabilities ?? [];
+    modelDownload = result?.download ?? null;
     renderModelList();
+    renderModelActions(result?.task);
+    if (result?.task && modelRunning(result.task) && modelTaskWatch !== result.task.id) {
+      void watchModelTask(result.task);
+    }
   } catch (error) {
     if (modelDialog.note) modelDialog.note.textContent = `能力目录读取失败：${error?.message || error}`;
   }
@@ -8481,79 +8673,228 @@ function renderModelList() {
     : modelDialog.missing?.getAttribute("aria-pressed") === "true" ? "missing" : null;
   const shown = filterCapabilities(modelCaps, modelDialog.search?.value ?? "", only);
   modelDialog.list.replaceChildren();
+  const descriptions = {
+    "model.vision.unsupported": "当前系统不支持闭眼检测。",
+    "model.sky.bundled_missing": "准备天空模型后可离线识别。",
+    "model.sky.load": "无法加载随包天空模型，可尝试重新准备。",
+    "model.depth.bundled_missing": "此版本的应用未附带深度模型。",
+    "model.depth.load": "当前系统无法加载随包深度模型。",
+  };
   for (const cap of shown) {
     const row = document.createElement("div");
     row.className = "model-row";
     row.setAttribute("role", "listitem");
     const title = document.createElement("span");
     title.className = "model-purpose";
-    title.textContent = `${cap.purpose} · ${READINESS_TEXT[cap.readiness] ?? cap.readiness}`;
+    title.textContent = cap.purpose.replace(/^选片 · /, "");
+    const badge = document.createElement("span");
+    badge.className = "model-badge";
+    badge.dataset.state = cap.readiness;
+    badge.textContent = READINESS_TEXT[cap.readiness] ?? cap.readiness;
+    row.append(title, badge);
     const detail = document.createElement("span");
     detail.className = "model-detail";
-    const managed = isSystemManaged(cap) ? "（系统管理）" : "";
-    detail.textContent = `${SOURCE_TEXT[cap.source] ?? cap.source}${managed} · 版本 ${versionText(cap)} · 占用 ${sizeText(cap)}`;
-    row.append(title, detail);
-    if (cap.reason) {
-      const why = document.createElement("span");
-      why.className = "model-reason";
-      why.textContent = cap.reason;
-      row.append(why);
+    const details = [SOURCE_TEXT[cap.source]];
+
+    if (cap.version) {
+      row.title = `实际版本 ${versionText(cap)}`;
+      if (cap.source === "downloadable" || cap.source === "bundled") details.push(`版本 ${versionText(cap)}`);
     }
+    if (cap.bytesOnDisk > 0) details.push(sizeText(cap));
+    if (descriptions[cap.reason]) details.push(descriptions[cap.reason]);
+    detail.textContent = details.filter(Boolean).join(" · ");
+    row.append(detail);
+    if (cap.id === "mask.sky") row.append(modelDownloadControls);
     modelDialog.list.append(row);
+  }
+  if (!shown.length) {
+    const empty = document.createElement("p");
+    empty.className = "model-detail";
+    empty.textContent = "没有符合条件的能力。";
+    modelDialog.list.append(empty);
   }
   const summary = offlineSummary(modelCaps);
   if (modelDialog.note) {
-    modelDialog.note.textContent = `就绪 ${summary.ready} 项 · 缺失/待核验 ${summary.missing} 项 · 受限 ${summary.limited} 项${summary.allReady ? " · 选片能力可离线使用" : ""}`;
+    const cullingReady = offlineSummary(modelCaps.filter((cap) => cap.id.startsWith("culling."))).allReady;
+    const missing = summary.missing ? ` · ${summary.missing} 项待准备` : "";
+    modelDialog.note.textContent = cullingReady ? `选片能力可离线使用${missing}` : `${summary.ready} 项已就绪${missing}`;
   }
 }
 
 function openModelDialog() {
   if (!modelDialog.root) return;
+  if (modelDialog.root.hidden) modelDialogOpener = document.activeElement;
   modelDialog.root.hidden = false;
+  modelDialog.search?.focus();
   void refreshModelCatalog();
 }
 function closeModelDialog() {
   if (modelDialog.root) modelDialog.root.hidden = true;
+  modelDialogOpener?.focus();
 }
 
 document.getElementById("model-open")?.addEventListener("click", openModelDialog);
 document.getElementById("model-dialog-close")?.addEventListener("click", closeModelDialog);
 
-/** V3-13/1.3：备齐/移除可选下载项；清单未核准或服务失败时如实显示原因。 */
-async function prepareSkyModel() {
-  try {
-    const result = await invoke("prod_local_model_prepare", {
-      resourceId: "sky-seg-small",
-      version: "2026-12-18",
+const MODEL_PHASE = {
+  queued: "正在准备天空模型",
+  downloading: "正在读取天空模型",
+  verifying: "正在核验天空模型",
+  compiling: "正在编译并试算天空模型",
+  ready: "天空模型已就绪，可离线使用",
+  cancelled: "已停止准备天空模型",
+  failed: "天空模型准备失败",
+};
+
+function modelErrorText(error) {
+  const code = String(error ?? "");
+  if (code.includes("model.download")) return "天空模型准备失败。无法连接下载源，可重试或从本机安装。";
+  if (code.includes("model.remove.in_use")) return "模型仍在识别，完成后可以移除。";
+  if (code.includes("model.import") || code.includes("model.install.digest") || code.includes("model.install.size")) {
+    return "模型包不完整或版本不匹配，请选择登记版本的完整文件夹。";
+  }
+  if (code.includes("model.compile")) return "系统无法编译或运行这个模型，请重试或使用现有版本。";
+  return "模型操作未完成，请检查本机空间后重试。";
+}
+
+function modelRunning(task) {
+  return ["queued", "downloading", "verifying", "compiling"].includes(task?.phase);
+}
+
+function renderModelActions(task) {
+  const res = modelDownload;
+  const source = document.getElementById("model-sky-source");
+  source.textContent = res?.canPrepare
+    ? `下载 ${formatModelBytes(res.downloadBytes)} · ${res.source} · ${res.license}`
+    : "";
+  modelDownloadControls.hidden = !res?.canPrepare && !res?.installedVersion && !modelRunning(task);
+  for (const button of [modelPrepareButton, modelImportButton]) {
+    button.hidden = !res?.canPrepare;
+    button.disabled = modelRunning(task);
+  }
+  modelPrepareButton.textContent = res?.isUpdate ? "更新天空模型…" : "备齐离线资源…";
+  modelRemoveButton.hidden = !res?.installedVersion;
+  modelRemoveButton.disabled = modelRunning(task);
+  const message = task && (task.cancelled && modelRunning(task) ? "正在停止天空模型准备" : MODEL_PHASE[task.phase]);
+  modelTaskNote.textContent = task?.phase === "failed" ? modelErrorText(task.reason) : message ?? "";
+}
+
+async function watchModelTask(initial, packagePath = null) {
+  modelTaskWatch = initial.id;
+  let task = initial;
+  while (task?.id === modelTaskWatch) {
+    renderModelActions(task);
+    const running = modelRunning(task);
+    taskController.showAux("model", "sky-seg-small", {
+      label: task.cancelled && running ? "正在停止" : MODEL_PHASE[task.phase],
+      stoppable: running && !task.cancelled,
+      retryable: ["failed", "cancelled"].includes(task.phase),
+    }, {
+      view: openModelDialog,
+      stop: () => invoke("prod_local_model_stop", { id: task.id }).catch(fail),
+      retry: () => { void prepareSkyModel(packagePath); },
     });
-    status(`已备齐天空模型 ${result?.version ?? ""}`);
-    await refreshModelCatalog();
-  } catch (error) {
-    const msg = String(error?.message || error);
-    // 如实说明：清单未核准或网络不可达时不冒充成功。
-    if (modelDialog.note) {
-      modelDialog.note.textContent = `备齐失败：${msg}。模型未变更，可稍后重试。`;
+    if (!running) {
+      modelTaskWatch = null;
+      if (task.phase === "ready") {
+        autoController.cancel("sky");
+        syncAutoPanel();
+      }
+      await refreshModelCatalog();
+      return;
     }
-    fail(`备齐失败：${msg}`);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    try {
+      task = await invoke("prod_local_model_status");
+    } catch (error) {
+      modelTaskWatch = null;
+      fail(error?.message ?? String(error));
+      return;
+    }
+  }
+}
+
+async function confirmModelChange(title, message) {
+  const result = await invoke("plugin:dialog|message", { title, message, buttons: "OkCancel" });
+  return result === "Ok";
+}
+
+async function prepareSkyModel(packagePath = null) {
+  const res = modelDownload;
+  if (!res?.canPrepare) return;
+  if (packagePath === null) {
+    const message = `下载「选择天空」模型 ${res.version}？来源 ${res.source}。下载量 ${formatModelBytes(res.downloadBytes)}，安装时还需空间存放编译产物。`;
+    try {
+      if (!await confirmModelChange("准备离线资源", message)) return;
+    } catch (error) {
+      fail(error?.message ?? String(error));
+      return;
+    }
+  }
+  modelPrepareButton.disabled = true;
+  modelImportButton.disabled = true;
+  try {
+    const task = await invoke("prod_local_model_prepare", {
+      resourceId: res.resourceId, version: res.version, package: packagePath,
+    });
+    if (modelTaskWatch !== task.id) void watchModelTask(task, packagePath);
+  } catch (error) {
+    renderModelActions(null);
+    modelTaskNote.textContent = modelErrorText(error?.message ?? error);
+  }
+}
+
+async function importSkyModel() {
+  try {
+    const path = await invoke("plugin:dialog|open", {
+      options: {
+        title: "选择已下载的 SkySegSmall.mlpackage 或其所在文件夹",
+        directory: true, multiple: false,
+      },
+    });
+    if (typeof path === "string") await prepareSkyModel(path);
+  } catch (error) {
+    fail(error?.message ?? String(error));
   }
 }
 
 async function removeSkyModel() {
+  const res = modelDownload;
+  if (!res?.installedVersion) return;
+  const footprint = modelCaps.find((cap) => cap.id === "mask.sky");
+  const effect = res.fallback ? "之后将使用随包模型。" : "之后需重新准备模型才能识别新的天空选区。";
+  const message = `移除天空模型 ${res.installedVersion}？占用 ${sizeText(footprint)}。${effect}已应用的选区仍可使用。`;
   try {
-    await invoke("prod_local_model_remove", {
-      resourceId: "sky-seg-small",
-      version: "2026-12-18",
-      inUse: false,
-    });
-    status("已移除天空模型下载副本");
+    if (!await confirmModelChange("移除下载副本", message)) return;
+    await invoke("prod_local_model_remove", { resourceId: res.resourceId, version: res.installedVersion });
+    autoController.cancel("sky");
+    syncAutoPanel();
     await refreshModelCatalog();
   } catch (error) {
-    fail(`移除失败：${error?.message || error}`);
+    modelTaskNote.textContent = modelErrorText(error?.message ?? error);
   }
 }
 
-document.getElementById("model-sky-prepare")?.addEventListener("click", () => { void prepareSkyModel(); });
-document.getElementById("model-sky-remove")?.addEventListener("click", () => { void removeSkyModel(); });
+modelPrepareButton?.addEventListener("click", () => { void prepareSkyModel(); });
+modelImportButton?.addEventListener("click", () => { void importSkyModel(); });
+modelRemoveButton?.addEventListener("click", () => { void removeSkyModel(); });
+modelDialog.root?.addEventListener("keydown", (event) => {
+  if (event.key === "Tab") {
+    const controls = [...modelDialog.root.querySelectorAll("button:not(:disabled), input:not(:disabled)")]
+      .filter((element) => !element.closest("[hidden]"));
+    const first = controls[0];
+    const last = controls.at(-1);
+    const wrap = event.shiftKey ? document.activeElement === first : document.activeElement === last;
+    if (wrap) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    }
+  }
+  if (event.key === "Escape") {
+    event.stopPropagation();
+    closeModelDialog();
+  }
+});
 modelDialog.search?.addEventListener("input", renderModelList);
 modelDialog.ready?.addEventListener("click", () => {
   const on = modelDialog.ready.getAttribute("aria-pressed") !== "true";

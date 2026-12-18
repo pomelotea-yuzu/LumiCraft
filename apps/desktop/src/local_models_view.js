@@ -25,9 +25,13 @@ export function isSystemManaged(cap) {
 
 /** 占用文案：未披露显示原因，不显示 0 冒充。 */
 export function sizeText(cap) {
-  if (cap?.bytes_on_disk === null || cap?.bytes_on_disk === undefined) return "由系统管理，未披露";
-  if (cap.bytes_on_disk === 0) return "随程序提供";
-  const n = cap.bytes_on_disk;
+  const n = cap?.bytesOnDisk ?? cap?.bytes_on_disk;
+  if (n == null) return cap?.source === "system" ? "由系统管理，未披露" : "未统计";
+  if (n === 0) return "随程序提供";
+  return formatModelBytes(n);
+}
+
+export function formatModelBytes(n) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
@@ -46,7 +50,8 @@ export function filterCapabilities(caps, query, only) {
   const list = Array.isArray(caps) ? caps : [];
   const q = String(query ?? "").trim().toLocaleLowerCase();
   return list.filter((c) => {
-    if (only && c.readiness !== only) return false;
+    if (only === "missing" && !["missing", "pending_verify", "incompatible"].includes(c.readiness)) return false;
+    if (only && only !== "missing" && c.readiness !== only) return false;
     if (!q) return true;
     return String(c.purpose ?? "").toLocaleLowerCase().includes(q)
       || String(c.id ?? "").toLocaleLowerCase().includes(q);

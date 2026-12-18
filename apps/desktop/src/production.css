@@ -851,44 +851,53 @@
       width: 440px; max-height: 80vh; overflow: auto;
     }
 
-/* C28 · 辅助选片建议徽标：贴卡片底部，理由面板展开时浮在卡片上方，不挤开缩略图。 */
-.culling-badge { position: absolute; left: 2px; right: 2px; bottom: 2px; z-index: 2; }
-.culling-badge-toggle {
-  max-width: 100%; height: 15px; padding: 0 4px; border: 1px solid var(--accent);
-  border-radius: 3px; background: var(--surface); color: var(--accent);
-  font-size: 9px; line-height: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+/* 辅助选片与模型管理 */
+#culling-bar {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 9px;
+  padding: 11px 13px; margin: 2px 0 12px; font-size: 12px;
 }
+.culling-header { display: flex; gap: 8px; align-items: center; margin-bottom: 9px; }
+.culling-header strong { font-size: 13px; }
+#culling-progress { flex: 1; color: var(--muted); }
+.culling-settings { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; }
+.culling-field { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.culling-label, .culling-note { color: var(--muted); font-size: 11px; }
+#culling-scope, #culling-checks, .culling-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+#culling-checks { gap: 10px; }
+#culling-checks label { display: inline-flex; gap: 3px; align-items: center; white-space: nowrap; }
+.culling-actions { margin-left: auto; }
+#culling-start, #model-sky-prepare { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+#culling-start:disabled { opacity: .5; }
+#culling-scope button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.culling-badge { position: relative; display: flex; gap: 4px; align-items: center; max-width: 100%; }
+.culling-badge-toggle { color: var(--accent); white-space: nowrap; }
 .culling-reason {
-  position: absolute; left: 0; bottom: 18px; z-index: 3; min-width: 150px; max-width: 260px;
-  padding: 5px 7px; border: 1px solid var(--line); border-radius: 4px;
-  background: var(--bg); color: var(--text); font-size: 11px; line-height: 1.4; box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  position: absolute; left: 0; bottom: calc(100% + 6px); z-index: 5; width: min(242px, 62vw);
+  max-height: min(230px, 42vh); overflow: auto;
+  padding: 9px 10px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--surface); color: var(--text); font-size: 12px; line-height: 1.45; box-shadow: var(--shadow-lg);
 }
-.culling-state { color: var(--muted); }
-.culling-badge-review {
-  height: 15px; padding: 0 4px; border: 1px solid var(--line); border-radius: 3px;
-  background: var(--bg); color: var(--text); font-size: 9px; cursor: pointer;
-}
-#culling-scope { display: inline-flex; gap: 2px; }
-#culling-scope button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-#culling-scope-note { color: var(--muted); }
-#culling-checks { display: inline-flex; gap: 8px; align-items: center; }
-#culling-checks label { display: inline-flex; gap: 2px; align-items: center; }
-.culling-suggestion-row { display: flex; gap: 6px; align-items: center; justify-content: space-between; }
-.culling-ignore { font-size: 10px; padding: 0 4px; cursor: pointer; }
-
-/* V3-13 · 本机模型页 */
-#model-dialog { display: none; position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.5); }
-#model-dialog:not([hidden]) { display: flex; align-items: center; justify-content: center; }
-#model-dialog[hidden] { display: none !important; }
-#model-dialog .dlg-card { width: 520px; max-height: 82vh; overflow: auto; }
-#model-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
-.model-row { display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 4px; }
-.model-purpose { font-size: 12px; font-weight: 600; color: var(--text); }
-.model-detail { font-size: 11px; color: var(--muted); }
-.model-reason { font-size: 10px; color: var(--muted); }
-#model-search { flex: 1 1 200px; min-width: 140px; }
-#model-downloads { margin: 8px 0; }
-.model-download-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11px; }
+.culling-suggestion-row { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; padding-block: 2px; }
+.culling-ignore { flex: none; }
+#model-dialog { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; background: rgba(0,0,0,.42); }
+#model-dialog[hidden], #model-downloads[hidden], #culling-bar[hidden] { display: none; }
+#model-dialog .dlg-card { width: min(590px, calc(100vw - 32px)); box-sizing: border-box; gap: 12px; }
+.model-header, .model-filters, .model-actions { display: flex; align-items: center; gap: 8px; }
+.model-header { justify-content: space-between; }
+.model-header h2 { font-size: 17px; margin: 0 0 4px; }
+#model-note { margin: 0; color: var(--muted); font-size: 12px; }
+.model-filters { flex-wrap: wrap; }
+#model-search { flex: 1 1 190px; min-width: 120px; }
+#model-list { min-height: 0; overflow: auto; padding-right: 3px; }
+.model-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; padding: 10px 2px; border-bottom: 1px solid var(--line); }
+.model-purpose { font-size: 13px; font-weight: 600; }
+.model-detail, .model-reason, #model-sky-source { grid-column: 1 / -1; font-size: 11px; color: var(--muted); line-height: 1.4; }
+.model-badge { font-size: 11px; padding: 2px 7px; border-radius: 10px; color: var(--muted); background: var(--raised); white-space: nowrap; }
+.model-badge[data-state="ready"] { color: var(--accent); background: var(--accent-soft); }
+.model-download-row { grid-column: 1 / -1; display: grid; gap: 7px; padding-top: 3px; }
+.model-actions { flex-wrap: wrap; }
+#model-task-note { margin: 0; }
+#model-task-note:empty, #model-sky-source:empty { display: none; }
 
 /* V3-06 · 选片查询/标记/多图比较/组图 */
 #curation-bar, #mark-bar, #multi-compare-bar {
@@ -914,17 +923,24 @@
 .photo-card[data-flag="1"] .photo-mark { color: #7a8b6f; }
 .photo-card[data-flag="2"] .photo-mark { color: var(--accent); font-weight: 600; }
 .photo-card[data-flag="3"] .photo-mark { color: var(--danger); }
+#multi-compare-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#multi-compare-view[hidden] { display: none; }
+#grid-view[data-review] > :not(#multi-compare-view) { display: none !important; }
+#multi-compare-bar { justify-content: space-between; flex: none; }
+.compare-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 #multi-compare-slots {
-  display: flex; flex-wrap: wrap; gap: 8px; min-height: 200px; padding: 8px 0;
+  flex: 1; min-height: 0; display: grid; gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr);
 }
+#multi-compare-slots[data-slots="1"] { grid-template-columns: minmax(0, 1fr); }
 .compare-slot {
-  flex: 1 1 200px; min-width: 160px; min-height: 180px; padding: 6px;
-  border: 1px solid var(--line); border-radius: 4px; display: flex; flex-direction: column; gap: 4px;
+  min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto;
+  padding: 6px; gap: 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface);
 }
 .compare-slot[data-active="1"] { border-color: var(--accent); }
-.compare-slot[data-reference="1"] { outline: 2px solid var(--accent-soft); }
-.compare-slot-label { font-weight: 600; text-align: left; }
-.compare-slot-source { color: var(--muted); font-size: 11px; }
+.compare-photo-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.compare-slot-label { max-width: 100%; font-weight: 600; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+.compare-slot-source { color: var(--muted); font-size: 11px; margin-right: auto; }
 .compare-slot-ref[aria-pressed="true"] { color: var(--accent); }
 #photo-set-dialog .dlg-card, #photo-set-edit-dialog .dlg-card { width: 460px; max-height: 82vh; overflow: auto; }
 .photo-set-card, .photo-set-member {
@@ -934,10 +950,10 @@
 .photo-set-card span, .photo-set-member span { flex: 1 1 auto; }
 #photo-set-page { color: var(--muted); font-size: 12px; padding: 4px 0; }
 .compare-slot-image {
-  flex: 1 1 auto; min-height: 120px; display: flex; align-items: center; justify-content: center;
-  background: var(--bg-2, #000); border-radius: 3px; overflow: hidden; position: relative;
+  min-height: 0; min-width: 0; display: flex; align-items: center; justify-content: center;
+  background: var(--inset); border-radius: 3px; overflow: hidden; position: relative;
 }
-.compare-slot-image img { width: 100%; height: 100%; object-fit: contain; }
+.compare-slot-image img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .compare-slot-image .thumb-placeholder { color: var(--muted); font-size: 11px; }
 /* V3-13/2.5：闭眼命中脸框叠加（Vision 原点左下已在纯逻辑换算到显示原点左上）。 */
 .compare-face-box {
@@ -948,3 +964,59 @@
 #curation-bar[hidden], #mark-bar[hidden], #multi-compare-bar[hidden], #multi-compare-slots[hidden],
 #photo-set-dialog[hidden], #photo-set-edit-dialog[hidden],
 .photo-card[hidden], .compare-slot[hidden] { display: none !important; }
+
+/* The stage sizes the image, and the face marker shares the rendered image bounds. */
+.compare-photo { position: relative; display: block; max-width: 100%; max-height: 100%; }
+.compare-slot-image .compare-original { object-fit: none; max-width: none; max-height: none; }
+.culling-workspace-title { display: flex; gap: 9px; align-items: baseline; margin-right: auto; }
+.culling-workspace-title strong { font-size: 17px; }
+.grid-head { flex-wrap: wrap; justify-content: flex-start; gap: 6px; }
+#grid-slot {
+  min-height: 0; flex: 1; align-items: start; padding: 2px;
+  grid-auto-rows: max-content;
+}
+#grid-slot .photo-card { padding: 6px; font-size: 12px; border-radius: 8px; }
+#grid-slot { container-type: inline-size; }
+#grid-slot .photo-card .photo-open {
+  display: flex; flex-direction: column; align-items: stretch; align-self: stretch;
+  width: 100%; height: auto; flex: none;
+}
+#grid-slot .photo-card .thumb-box {
+  position: relative; display: block; align-self: stretch; flex-shrink: 0;
+  width: 100%; min-width: 100%; height: clamp(112px, 18cqw, 210px);
+  border-radius: 5px; background: var(--inset);
+}
+#grid-slot[data-density="16"] .photo-card .thumb-box { height: clamp(96px, 14cqw, 168px); }
+#grid-slot .photo-card img { position: absolute; inset: 0; display: block; object-fit: contain; }
+#grid-slot .thumb-placeholder { position: absolute; inset: 0; display: grid; place-items: center; }
+#grid-slot .photo-name { margin: 5px 2px 3px; text-align: center; line-height: 1.35; }
+#curation-search, #model-search {
+  appearance: none; height: 27px; padding: 0 9px; border: 1px solid var(--line);
+  border-radius: 6px; color: var(--text); background: var(--raised);
+}
+#grid-slot .photo-star, #grid-slot .photo-select { top: 11px; width: 20px; height: 20px; }
+#grid-slot .photo-star { left: 11px; }
+#grid-slot .photo-select { right: 11px; }
+.photo-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+#grid-slot .photo-card-actions button { height: 23px; padding: 0 7px; font-size: 11px; }
+#grid-slot .photo-mark { position: static; margin-left: auto; }
+#grid-slot .pair-choose-jpeg { width: auto; margin: 0; }
+#culling-empty { color: var(--muted); padding: 16px 0; }
+@media (max-width: 750px) {
+  #grid-slot, #grid-slot[data-density="16"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #grid-slot .photo-card .thumb-box { height: clamp(90px, 24cqw, 180px); }
+  .compare-toolbar { justify-content: end; }
+}
+#culling-bar .culling-header, #model-dialog .model-header {
+  background: transparent; color: var(--text); padding: 0;
+}
+#culling-bar .culling-header { flex-wrap: nowrap; }
+#culling-bar .culling-header > * { flex-shrink: 0; }
+#culling-bar #culling-progress { flex: 1 1 auto; }
+
+
+#grid-slot .photo-mark, .culling-badge-toggle, .culling-badge-review {
+  border: 1px solid var(--line); border-radius: 6px; background: var(--raised);
+}
+#grid-slot .culling-badge-toggle { background: var(--accent-soft); border-color: transparent; }
+.model-filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
