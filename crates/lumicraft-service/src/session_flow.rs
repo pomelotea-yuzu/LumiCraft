@@ -282,6 +282,13 @@ impl EditorService {
             let _settled = self.queue.settle(REOPEN_DRAIN_TIMEOUT);
         }
         let mut state = lock(&self.state)?;
+        // V3-13/R1：激活前就判断来源是否变化。同一来源进修图不丢检查，只收起展示；
+        // 换组/重连（身份或绑定代次变化）才整体失效旧轮。必须在 move workspace 之前算。
+        let same_source = state.workspace.as_ref().is_some_and(|w| {
+            w.id == workspace.id
+                && w.binding_generation == workspace.binding_generation
+                && w.root_path == workspace.root_path
+        });
         state.session = Some(session);
         state.draft = ledger.candidate().global.clone();
         state.committed = None;
@@ -301,9 +308,14 @@ impl EditorService {
         self.analysis_invalidate_locked(&mut state);
         let persisted = state_persisted(&note);
         drop(state);
-        // C28：换组/换项目整体失效旧检查（原工作区的结果、视图与取消水位不跨组）。
+        // V3-13/R1：同一来源进修图再返回仍可查看原检查；换组/重连才整体失效旧轮。
+        // 同来源仅关闭投影门，等待返回时重新复验。
         if let Ok(mut runtime) = self.culling.lock() {
-            runtime.reset_workspace();
+            if same_source {
+                runtime.suspend_for_display();
+            } else {
+                runtime.reset_workspace();
+            }
         }
         self.reset_trial_on_activation();
         self.leave_granted.store(false, Ordering::SeqCst);

@@ -10,6 +10,9 @@ pub struct CullingStartReq {
     pub intent: u64,
     #[serde(default)]
     pub refresh: bool,
+    /// V3-13/2.1：按当前查询的有序成员 ID 冻结范围；空表示整个工作区。
+    #[serde(default)]
+    pub member_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +27,19 @@ pub struct CullingViewReq {
 #[serde(rename_all = "camelCase")]
 pub struct CullingAckReq {
     pub page_token: u64,
+}
+
+/// V3-13/3.3：按可见成员取页的请求。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CullingPageVisibleReq {
+    pub run_id: u64,
+    pub view_epoch: u64,
+    pub result_revision: u64,
+    #[serde(default)]
+    pub visible_ids: Vec<String>,
+    #[serde(default)]
+    pub offset: usize,
 }
 
 /// 分配一个作用域明确的意图号（WebView 在发出 Start/重查前调用）。
@@ -45,6 +61,7 @@ pub async fn prod_culling_start(
         binding_generation: req.binding_generation,
         intent: req.intent,
         refresh: req.refresh,
+        member_ids: req.member_ids,
     };
     let (accepted, group, cancel) = state
         .service
@@ -130,6 +147,27 @@ pub fn prod_culling_page(state: State<'_, ProdState>, req: CullingViewReq) -> se
     }
 }
 
+/// V3-13/3.3：按当前可见成员 ID 分批取页（跳过被筛选隐藏的成员）。
+#[tauri::command]
+pub fn prod_culling_page_visible(
+    state: State<'_, ProdState>,
+    req: CullingPageVisibleReq,
+) -> serde_json::Value {
+    use lumicraft_service::culling::state::CullingView as ServiceView;
+    let view = ServiceView {
+        run_id: req.run_id,
+        view_epoch: req.view_epoch,
+        result_revision: req.result_revision,
+    };
+    match state
+        .service
+        .culling_page_visible(&view, &req.visible_ids, req.offset, 32)
+    {
+        Some(page) => serde_json::to_value(&page).unwrap_or_else(|_| json!({})),
+        None => json!({ "stale": true }),
+    }
+}
+
 /// 按原票 ACK 一页（采用或丢弃都已实际收取）。
 #[tauri::command]
 pub fn prod_culling_page_ack(state: State<'_, ProdState>, req: CullingAckReq) -> serde_json::Value {
@@ -141,4 +179,31 @@ pub fn prod_culling_page_ack(state: State<'_, ProdState>, req: CullingAckReq) ->
 pub fn prod_culling_capabilities(_state: State<'_, ProdState>) -> serde_json::Value {
     // 与视图无关；从服务读同一份能力口径。
     _state.service.culling_capabilities()
+}
+
+// ---- V3-13 · 本机模型 ----
+
+/// 本机能力目录：内置/Vision/随包按实际探测，只读、不联网、不需照片。
+#[tauri::command]
+pub fn prod_local_model_catalog(state: State<'_, ProdState>) -> serde_json::Value {
+    state.service.local_model_catalog()
+}
+
+/// 按用途与就绪状态筛选能力（模型页查找）。
+#[tauri::command]
+pub fn prod_local_model_filter(
+    state: State<'_, ProdState>,
+    query: String,
+    only: Option<String>,
+) -> serde_json::Value {
+    state.service.local_model_filter(&query, only.as_deref())
+}
+
+/// 当前生效的资源版本（工具与状态页共用）。
+#[tauri::command]
+pub fn prod_local_model_active(
+    state: State<'_, ProdState>,
+    resource_id: String,
+) -> serde_json::Value {
+    json!({ "version": state.service.model_active_version(&resource_id) })
 }

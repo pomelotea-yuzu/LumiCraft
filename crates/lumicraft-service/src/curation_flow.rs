@@ -19,6 +19,7 @@ use crate::archive::{
 };
 use crate::error::ServiceError;
 use crate::lock;
+use crate::verify::Verification;
 
 use crate::EditorService;
 
@@ -99,6 +100,50 @@ impl EditorService {
                     .clone()
                     .or_else(|| e.expected_binding.clone())
             }))
+    }
+
+    /// V3-13/R2：为"从未进修图"的工作区成员补验源绑定。
+    ///
+    /// 纯浏览成员尚无 verified/expected binding，直接改标会失败。这里按成员路径在同一
+    /// 来源根内现场核验摘要、建立绑定并写回成员条目（与正式验源同一类型），随后走原有
+    /// 改标事务。核验失败的成员返回错误，保留已保存标记，绝不用无绑定身份写标。
+    ///
+    /// # Errors
+    ///
+    /// 无工作区、成员不存在、核验不符/缺失/不可用时返回稳定错误码。
+    fn ensure_binding_for_photo(&self, photo_id: &str) -> Result<SourceBinding, ServiceError> {
+        if let Some(b) = self.binding_for_photo(photo_id)? {
+            return Ok(b);
+        }
+        let (path, root) = {
+            let state = lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            let entry = ws
+                .find(photo_id)
+                .ok_or(ServiceError::Fault("curation.photo"))?;
+            (entry.path.clone(), ws.root_path.clone())
+        };
+        let yes = || true;
+        let max_bytes = self.budget.config().max_source_bytes;
+        let verification =
+            crate::verify::verify_source(&path, root.as_deref(), None, max_bytes, &yes);
+        let binding = match verification {
+            Verification::Verified(b) | Verification::Unverified(b) => b,
+            Verification::Missing => return Err(ServiceError::Fault("source.missing")),
+            Verification::Mismatch => return Err(ServiceError::Stale("source.mismatch")),
+            Verification::Retryable(e) => return Err(e),
+        };
+        // 写回成员，后续切图/改标复用，不重复读摘要。
+        {
+            let mut state = lock(&self.state)?;
+            if let Some(ws) = state.workspace.as_mut() {
+                ws.record_verified_binding(photo_id, binding.clone());
+            }
+        }
+        Ok(binding)
     }
 
     /// 读取当前工作区每条成员的标记与修订，按 photo_id 索引。只为可见清单服务，不读原片像素。
@@ -293,9 +338,8 @@ impl EditorService {
                     expected_revision,
                     flag,
                 } => {
-                    let binding = self
-                        .binding_for_photo(photo_id)?
-                        .ok_or(ServiceError::Fault("curation.binding"))?;
+                    // V3-13/R2：纯浏览成员现场补验绑定，未在比较格看过原片的也能改标。
+                    let binding = self.ensure_binding_for_photo(photo_id)?;
                     items.push(MarkItem {
                         entity: MarkEntity::File {
                             binding,
@@ -320,12 +364,8 @@ impl EditorService {
                     jpeg_id,
                     flag,
                 } => {
-                    let raw = self
-                        .binding_for_photo(raw_id)?
-                        .ok_or(ServiceError::Fault("curation.binding"))?;
-                    let jpeg = self
-                        .binding_for_photo(jpeg_id)?
-                        .ok_or(ServiceError::Fault("curation.binding"))?;
+                    let raw = self.ensure_binding_for_photo(raw_id)?;
+                    let jpeg = self.ensure_binding_for_photo(jpeg_id)?;
                     items.push(MarkItem {
                         entity: MarkEntity::ConfirmPair {
                             pair_id: new_pair_id(),

@@ -65,6 +65,12 @@ mod frame_flow;
 pub mod frame_ledger;
 pub mod gesture;
 mod history_flow;
+/// V3-13 · 本机模型与离线能力的纯逻辑核心。
+pub mod local_models;
+/// V3-13 · 本机模型能力目录与候选身份的服务编排。
+pub mod local_models_flow;
+/// V3-13/R4 · 资源生效代次与候选身份绑定。
+pub mod model_state;
 pub use history_flow::{HistoryEntry, HistoryView};
 pub mod ledger;
 pub mod lens;
@@ -623,6 +629,8 @@ pub struct EditorService {
     compare: Mutex<Option<compare_flow::CompareState>>,
     /// C28 辅助选片运行时：只读检查的状态门、意图水位与取消信号；与编辑状态分离。
     culling: Mutex<culling::CullingRuntime>,
+    /// V3-13/R4：模型生效代次与未确认候选身份。
+    model_state: Mutex<model_state::ModelState>,
     /// C32 D4：发布尝试键的进程内单调源，与时间组合成跨重启不复用键。
     publish_seq: AtomicU64,
     /// V3-03/4.1：导出预览专用 seq 源，高位段与主画布预览序号隔离。
@@ -738,6 +746,7 @@ impl EditorService {
             external_allocations: Arc::new(AtomicU64::new(0)),
             compare: Mutex::new(None),
             culling: Mutex::new(culling::CullingRuntime::default()),
+            model_state: Mutex::new(model_state::ModelState::default()),
             #[cfg(test)]
             analysis_provider: Mutex::new(None),
             person_slot: Mutex::new(person::PersonSlot::default()),
