@@ -814,6 +814,21 @@ impl CompiledMasks {
         self.masks.iter().all(|m| m.broken || !m.has_any_source())
     }
 
+    /// 显示用：所有有效蒙版在 S 浮点坐标上的最终叠加覆盖（各蒙版权重相加后钳到 0..1）。
+    /// 只走与成像同一份 [`CompiledMask::weight_at`] 求值器，不引入第二套覆盖语义；
+    /// 供「黑白蒙版／彩色叠加」检查软边，绝不参与成像或导出。
+    #[must_use]
+    pub fn final_weight_at(&self, x: f32, y: f32) -> f32 {
+        let mut total = 0.0f32;
+        for mask in &self.masks {
+            if mask.broken || !mask.has_any_source() {
+                continue;
+            }
+            total += mask.weight_at(x, y, &self.ranges);
+        }
+        total.clamp(0.0, 1.0)
+    }
+
     /// 有效蒙版数（未被旁路且有来源）。
     #[must_use]
     pub fn effective_count(&self) -> usize {

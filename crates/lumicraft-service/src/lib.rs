@@ -74,6 +74,7 @@ mod lut_trial;
 pub mod makeup;
 /// V3-11 · 固定颜色／亮度范围候选、确认与附件解析。
 pub mod manual_mask_range;
+pub mod mask_overlay;
 /// V3-05/3.1 · RAW + JPEG 自动配对规则。
 pub mod pairing;
 pub mod patch;

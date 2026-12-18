@@ -561,6 +561,25 @@ pub fn prod_draft_document(state: State<'_, ProdState>) -> Option<serde_json::Va
 
 /// 提交当前隐式草稿（V3-11）：进入画布绘制前把面板建立的蒙版段落为确认基线，
 /// 否则隐式手势仍占用账本，画布的显式手势补丁会被 `service.gesture.owned` 拒绝。
+/// 生成命名蒙版的最终覆盖权重预览（V3-11 黑白/彩色覆盖显示）。
+/// 返回紧凑 RGBA 与网格尺寸；与成像共用 CompiledMasks 求值器。
+#[tauri::command]
+pub fn prod_mask_overlay(
+    state: State<'_, ProdState>,
+    mode: Option<String>,
+    mask_index: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    let overlay = state
+        .service
+        .mask_overlay(mode.as_deref().unwrap_or("gray"), mask_index)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "rgba": overlay.rgba,
+        "width": overlay.width,
+        "height": overlay.height,
+    }))
+}
+
 #[tauri::command]
 pub fn prod_commit_draft(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
     let before = state.service.revision();

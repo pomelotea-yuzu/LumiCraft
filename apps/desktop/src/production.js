@@ -163,6 +163,7 @@ import {
   applyRegionToSegment,
   maskPatch,
 } from "./mask_draw.js";
+import { drawMaskOverlay } from "./mask_overlay_view.js";
 import { acceptsEdgeStroke, strokeFrameFromPaint } from "./layer_transform.js";
 
 // FIX08/R03：修边落笔守卫。只有已绘制、未叠层变换、同激活同修订的 c18-tool 帧可接源落点。
@@ -1320,6 +1321,9 @@ const state = {
   // V3-11：命名蒙版段的权威前端镜像。面板段替换与画布绘制共用，避免服务隐式草稿
   // 被切工具/无效化取消后丢失对象；每次提交仍由服务按整段严格校验（不绕过门禁）。
   manualMaskSegment: null,
+  // V3-11：蒙版权重覆盖预览（服务求值），随覆盖模式/蒙版段变化刷新。
+  maskOverlay: null,
+  maskOverlaySeq: 0,
   // C14：候选只在本代次有效；确认前不写文档，所有点选都经服务复核。
   person: { candidates: [], handle: null, status: "" },
   repair: { radius: DEFAULT_REPAIR_RADIUS, selectedId: null },
@@ -1726,6 +1730,7 @@ const maskPanel = createManualMaskPanel({
       });
       // 权威镜像：段替换成功后立即记录，画布绘制据此定位/追加组件。
       state.manualMaskSegment = segment ? structuredClone(segment) : null;
+      void refreshMaskOverlay();
       // 段替换是草稿意图；确认走右下「应用/提交」。刷新草稿投影后可立即预览，
       // 且画布绘制要从同一份草稿定位目标蒙版（prod_document 只读已确认段，不含新草稿）。
       const refreshed = await invoke("prod_draft_document").catch(() => null);
@@ -1743,6 +1748,33 @@ const maskPanel = createManualMaskPanel({
   invoke,
   readContext: readEditorContext,
 });
+
+/**
+ * V3-11：从服务取蒙版权重覆盖预览（共享 CompiledMasks 求值器），贴到画布覆盖层。
+ * 隐藏模式或没有源/会话时清空。请求序号守卫丢弃迟到回包。
+ */
+async function refreshMaskOverlay() {
+  const mode = maskPanel.state.overlay;
+  if (mode === "hidden" || !state.sourceId) {
+    state.maskOverlay = null;
+    drawOverlay();
+    return;
+  }
+  const seq = ++state.maskOverlaySeq;
+  try {
+    const out = await invoke("prod_mask_overlay", {
+      mode: mode === "grayscale" ? "gray" : "color",
+      maskIndex: state.maskDrawTarget != null
+        ? (state.manualMaskSegment?.masks ?? []).findIndex((m) => m.id === state.maskDrawTarget)
+        : null,
+    });
+    if (seq !== state.maskOverlaySeq) return;
+    state.maskOverlay = out && out.width ? out : null;
+    drawOverlay();
+  } catch {
+    if (seq === state.maskOverlaySeq) { state.maskOverlay = null; drawOverlay(); }
+  }
+}
 
 function renderMaskPanel() {
   if (!maskPanelEl.list) return;
@@ -1897,6 +1929,7 @@ for (const btn of document.querySelectorAll("[data-overlay]")) {
   btn.addEventListener("click", () => {
     maskPanel.setOverlay(btn.dataset.overlay);
     renderMaskPanel();
+    void refreshMaskOverlay();
   });
 }
 
@@ -2171,6 +2204,20 @@ function fix02(event, fields = {}) {
 const overlayRenderer = createOverlayRenderer({
   canvas: overlay,
   ctx: octx,
+  drawMaskOverlay: (ctx, overlay, mode) => {
+    // 权重网格是源图的等比缩略网格；先把网格像素坐标放大回源像素 S，
+    // 再用与手柄一致的 S→可见→设备映射贴到画布。
+    if (!state.mapping || !state.size?.width || !state.size?.height) return false;
+    const mapPoint = (p) => {
+      const source = {
+        x: p.x / overlay.width * state.size.width,
+        y: p.y / overlay.height * state.size.height,
+      };
+      const visible = overlayPoint(source);
+      return composedToDevice(state.mapping, visible);
+    };
+    return drawMaskOverlay(ctx, overlay, mapPoint, mode);
+  },
   geometrySourceToVisible,
   selectedRegion,
   repairSpots,
@@ -2239,6 +2286,7 @@ function commitRegionPatch(region) {
   if (!applied) return null;
   // 每次提交同步镜像：后续 pointermove 基于最新组件追加/更新，松手整段一致。
   state.manualMaskSegment = applied.segment;
+  void refreshMaskOverlay();
   return maskPatch(applied.segment);
 }
 
@@ -4050,6 +4098,8 @@ function drawOverlay() {
     fix02Pending: fix02OverlayPending,
     fix02LastInputT,
     doc: current(),
+    maskOverlay: state.maskOverlay,
+    maskOverlayMode: maskPanel.state.overlay,
     sampleMark: state.sampleMark,
     makeupOverlay: makeupController.overlay(),
     skinSpots: skinController.spots(),

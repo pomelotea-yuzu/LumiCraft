@@ -9,6 +9,7 @@ export function createOverlayRenderer({
   radialHandles,
   warpMarkPoint,
   fix02,
+  drawMaskOverlay,
 }) {
   let view = {};
 
@@ -21,6 +22,8 @@ function composedToDevice(mapping, point) {
 
 function drawOverlay() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  // V3-11：蒙版权重覆盖（服务求值；在特定工具下由页面提供回调），画在手柄之下。
+  if (view.maskOverlay && drawMaskOverlay) drawMaskOverlay(ctx, view.maskOverlay, view.maskOverlayMode);
   if (view.gesture && view.fix02Pending > 0) {
     fix02("overlay", {
       intent: view.gesture.intent, coveredT: view.fix02LastInputT,
