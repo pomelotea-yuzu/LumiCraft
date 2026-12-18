@@ -1324,6 +1324,9 @@ const state = {
   // V3-11：蒙版权重覆盖预览（服务求值），随覆盖模式/蒙版段变化刷新。
   maskOverlay: null,
   maskOverlaySeq: 0,
+  // V3-11：范围候选覆盖预览（对照用），随候选生成/取消刷新。
+  rangeCandidateOverlay: null,
+  rangeKind: null,
   // C14：候选只在本代次有效；确认前不写文档，所有点选都经服务复核。
   person: { candidates: [], handle: null, status: "" },
   repair: { radius: DEFAULT_REPAIR_RADIUS, selectedId: null },
@@ -1707,6 +1710,9 @@ const maskPanelEl = {
   rangeConfirm: document.getElementById("range-confirm"),
   rangeCancel: document.getElementById("range-cancel"),
   rangeHint: document.getElementById("range-hint"),
+  hueWidth: document.getElementById("range-hue-width"),
+  softness: document.getElementById("range-softness"),
+  recompute: document.getElementById("range-recompute"),
   brushRadius: document.getElementById("mask-brush-radius"),
   brushSize: document.getElementById("mask-brush-size"),
   presets: document.getElementById("mask-brush-presets"),
@@ -1942,30 +1948,79 @@ async function requestRange(kind) {
     status("请先选择或新建蒙版");
     return;
   }
+  const hueWidth = Number(maskPanelEl.hueWidth?.value) || 30;
+  const softness = Number(maskPanelEl.softness?.value) || 10;
   const rule = kind === "luminance"
     ? { kind: "luminance", low: 0.2, high: 0.8, soft_low: 0.1, soft_high: 0.1 }
-    : { kind: "color", sample_rgb: [0.5, 0.5, 0.5], hue_width: 30, softness: 10, chroma_gate: true };
+    : { kind: "color", sample_rgb: [0.5, 0.5, 0.5], hue_width: hueWidth, softness, chroma_gate: true };
+  state.rangeKind = kind;
   const cand = await maskPanel.requestRange(rule);
   if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = !cand;
   if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = !cand;
+  if (maskPanelEl.recompute) maskPanelEl.recompute.disabled = !cand;
   if (maskPanelEl.rangeHint) {
     maskPanelEl.rangeHint.hidden = !cand;
     maskPanelEl.rangeHint.textContent = cand
       ? (cand.near_gray_sample ? "样本接近灰色：建议改用亮度范围或换取样点。" : `候选已生成（${cand.width}×${cand.height}），可应用或取消。`)
       : "候选生成失败，请重试。";
   }
+  // 取候选覆盖预览贴到画布，与「原覆盖」对照（权重由服务共享求值器生成）。
+  await refreshRangeCandidateOverlay();
+}
+
+/** 取范围候选覆盖预览；rect 是源像素矩形，供画布按 S→设备映射。 */
+async function refreshRangeCandidateOverlay() {
+  try {
+    const out = await invoke("prod_range_candidate_preview");
+    state.rangeCandidateOverlay = out && out.width ? out : null;
+    drawOverlay();
+  } catch {
+    state.rangeCandidateOverlay = null;
+    drawOverlay();
+  }
 }
 
 maskPanelEl.rangeColor?.addEventListener("click", () => { void requestRange("color"); });
 maskPanelEl.rangeLuma?.addEventListener("click", () => { void requestRange("luminance"); });
+// 改阈值先作废当前候选（不应用），再由「重算」用新阈值生成。
+for (const el of [maskPanelEl.hueWidth, maskPanelEl.softness]) {
+  el?.addEventListener("input", () => {
+    maskPanel.cancelRange();
+    state.rangeCandidateOverlay = null;
+    if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = true;
+    if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = true;
+    if (maskPanelEl.recompute) maskPanelEl.recompute.disabled = true;
+    if (maskPanelEl.rangeHint) { maskPanelEl.rangeHint.hidden = true; }
+    drawOverlay();
+  });
+}
+maskPanelEl.recompute?.addEventListener("click", () => {
+  if (state.rangeKind) void requestRange(state.rangeKind);
+});
 maskPanelEl.rangeConfirm?.addEventListener("click", () => {
   const maskId = maskPanel.state.selectedMaskId;
   if (maskId == null) return;
-  void maskPanel.confirmRange(maskId).then((id) => {
+  void maskPanel.confirmRange(maskId).then(async (id) => {
     if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = true;
     if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = true;
+    if (maskPanelEl.recompute) maskPanelEl.recompute.disabled = true;
     if (maskPanelEl.rangeHint) maskPanelEl.rangeHint.hidden = true;
+    state.rangeCandidateOverlay = null;
+    // 「应用候选」是离散编辑：段替换落在草稿后提交成确认基线，落档存档。
+    if (id) {
+      try {
+        const out = await invoke("prod_commit_draft");
+        if (out?.document) {
+          state.doc = out.document;
+          state.draft = null;
+          state.revision = out.revision ?? state.revision;
+          state.manualMaskSegment = out.document.manual_masks
+            ? structuredClone(out.document.manual_masks) : state.manualMaskSegment;
+        }
+      } catch { /* 提交失败由状态栏呈现，段仍在草稿 */ }
+    }
     if (id) status(`范围已应用：${id}`);
+    drawOverlay();
     renderMaskPanel();
   });
 });
@@ -1973,7 +2028,10 @@ maskPanelEl.rangeCancel?.addEventListener("click", () => {
   maskPanel.cancelRange();
   if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = true;
   if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = true;
+  if (maskPanelEl.recompute) maskPanelEl.recompute.disabled = true;
   if (maskPanelEl.rangeHint) maskPanelEl.rangeHint.hidden = true;
+  state.rangeCandidateOverlay = null;
+  drawOverlay();
 });
 
 // V3-11：蒙版笔刷预设与半径快捷键。预设存本机，不进照片历史。
@@ -2217,6 +2275,18 @@ const overlayRenderer = createOverlayRenderer({
       return composedToDevice(state.mapping, visible);
     };
     return drawMaskOverlay(ctx, overlay, mapPoint, mode);
+  },
+  drawRangeCandidateOverlay: (ctx, overlay) => {
+    if (!state.mapping || !overlay.width) return false;
+    // 候选网格覆盖源矩形 rect：网格 (0,0)→(x0,y0)，(w,h)→(x1,y1)。
+    const mapPoint = (p) => {
+      const source = {
+        x: overlay.rect[0] + p.x / overlay.width * (overlay.rect[2] - overlay.rect[0]),
+        y: overlay.rect[1] + p.y / overlay.height * (overlay.rect[3] - overlay.rect[1]),
+      };
+      return composedToDevice(state.mapping, overlayPoint(source));
+    };
+    return drawMaskOverlay(ctx, overlay, mapPoint, "color");
   },
   geometrySourceToVisible,
   selectedRegion,
@@ -4100,6 +4170,7 @@ function drawOverlay() {
     doc: current(),
     maskOverlay: state.maskOverlay,
     maskOverlayMode: maskPanel.state.overlay,
+    rangeCandidateOverlay: state.rangeCandidateOverlay,
     sampleMark: state.sampleMark,
     makeupOverlay: makeupController.overlay(),
     skinSpots: skinController.spots(),

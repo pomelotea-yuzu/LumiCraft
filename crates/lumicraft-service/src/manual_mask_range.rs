@@ -108,7 +108,53 @@ pub(crate) struct RangeCandidate {
     pub activation: u64,
 }
 
+/// 范围候选覆盖预览：RGBA 网格 + 覆盖矩形（源像素），供画布对照。
+#[derive(Debug, Clone)]
+pub struct RangeCandidatePreview {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub rect_x0: u32,
+    pub rect_y0: u32,
+    pub rect_x1: u32,
+    pub rect_y1: u32,
+}
+
 impl EditorService {
+    /// 读取当前范围候选的覆盖权重作预览（青色=权重）。不写编辑、不进存档。
+    /// 无候选时返回空预览（width=0），前端据此清空。
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "覆盖权重已钳到 0..1，乘 255 后 cast 安全"
+    )]
+    pub fn range_candidate_preview(&self) -> Option<RangeCandidatePreview> {
+        let slot = crate::batch_export::lock(&self.range_slot).ok()?;
+        let candidate = slot.as_ref()?;
+        let cov = &candidate.coverage;
+        let (width, height) = (cov.width(), cov.height());
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let rect = cov.rect();
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for &weight in cov.samples() {
+            let w = weight.clamp(0.0, 1.0);
+            let a = (w * 255.0).round() as u8;
+            rgba.extend_from_slice(&[0, 200, 235, a]);
+        }
+        Some(RangeCandidatePreview {
+            rgba,
+            width,
+            height,
+            rect_x0: rect.x0,
+            rect_y0: rect.y0,
+            rect_x1: rect.x1,
+            rect_y1: rect.y1,
+        })
+    }
+
     /// 从当前显影底图按规则生成范围候选；不写编辑、不进存档。
     ///
     /// # Errors

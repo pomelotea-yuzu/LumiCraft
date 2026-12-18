@@ -818,6 +818,7 @@ pub fn run() {
             production::prod_draft_document,
             production::prod_commit_draft,
             production::prod_mask_overlay,
+            production::prod_range_candidate_preview,
             production::prod_save_retry,
             production::prod_save_retry_local,
             production::exit::prod_exit_begin,

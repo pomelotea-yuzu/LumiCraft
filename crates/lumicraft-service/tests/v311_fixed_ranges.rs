@@ -158,3 +158,40 @@ fn confirm_without_candidate_is_stale() {
         "无候选时确认应受阻: {result:?}"
     );
 }
+
+/// 候选覆盖预览：生成候选后可读回 RGBA 网格，确认消费后清空；无候选返回 None。
+#[test]
+fn candidate_preview_readable_then_cleared() {
+    let dir = temp_dir("preview");
+    let src = dir.join("photo.png");
+    png(&src);
+    let service = EditorService::new();
+    service.attach_archive(&dir.join("workspace")).unwrap();
+    service.open(&src).unwrap();
+
+    assert!(
+        service.range_candidate_preview().is_none(),
+        "无候选时无预览"
+    );
+    let _ = service
+        .request_range_candidate(RangeRuleWire::Color {
+            sample_rgb: [0.1, 0.2, 0.9],
+            hue_width: 30.0,
+            softness: 10.0,
+            chroma_gate: true,
+        })
+        .unwrap();
+    let preview = service.range_candidate_preview().expect("候选应有预览");
+    assert!(preview.width > 0 && preview.height > 0);
+    assert_eq!(
+        preview.rgba.len(),
+        (preview.width * preview.height) as usize * 4
+    );
+    assert!(preview.rect_x1 > preview.rect_x0 && preview.rect_y1 > preview.rect_y0);
+
+    let _ = service.confirm_range_candidate().unwrap();
+    assert!(
+        service.range_candidate_preview().is_none(),
+        "确认后候选槽清空，预览也应清空"
+    );
+}

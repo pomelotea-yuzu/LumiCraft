@@ -22,7 +22,7 @@
 ## 2. 范围、光色和 LUT
 
 - [x] 2.1 从显影工作图实现颜色、亮度取样和固定覆盖对象。`manual_mask_range.rs`（core）：ColorRangeRule/LuminanceRangeRule 取样纯函数（环形色相距离+色度闸门+近灰抑制、线性亮度区间+高光保留、排除全透明）+ RangeObjectRef/Binding 契约（R2 不含显影键）；`archive/range_object.rs` 档库对象表（五处 schema 接入）；服务 request/confirm/resolve；计划/执行注入；9 core + 1 档库 + 2 集成测。（f66c390）
-- [ ] 2.2 接通范围的后台生成、候选对照、确认和重算。**后端与按钮接线已完成**（f66c390、132eeb8）：命令 + 服务候选生成/确认、右栏取样/应用/取消按钮、面板控制器 10 测。**剩余**：候选覆盖预览 canvas（需服务返回权重预览帧，共享 CompiledMasks 求值器，避免预览/导出分歧）、「原覆盖」对照切换、改阈值与主动「重算」的候选失效接线。
+- [x] 2.2 接通范围的后台生成、候选对照、确认和重算。服务 `range_candidate_preview` 从候选 CoverageMap 生成 RGBA 覆盖预览（共享求值器），Tauri `prod_range_candidate_preview` + 前端仿射贴图「原覆盖」对照；右栏取样/应用/取消按钮 + 色相宽/软过渡阈值 + 重算按钮，改阈值先作废候选、重算用新阈值再生；「应用候选」提交草稿落档。1 服务集成测（候选预览可读/确认后清空）+ 真机 `v3_11_range_ui.py` 8/8（生成/重算/应用，档库读回 luminance_range 组件）。
 - [x] 2.3 接通六项局部光色到共享内核与面板。曝光/高光/阴影沿用旧指数响应，色温/色调/饱和度按 V3-08 同向同单位算子在局部明暗后处理；`CompiledMasks::local_at` 统一求值，exec 四条路径（1:1/邻域/适窗/视口）增量叠加，旧区路径逐位不变；全局黑白旁路局部颜色项。
 - [x] 2.4 贯通单 LUT 槽的范围选择、试套、替换、撤销和失联恢复。`LocalLutRef.mask_id` 作用范围（缺省整图兼容旧档），`LocalLutBinding::apply_at` 按蒙版最终权重混合、零覆盖旁路、坏蒙版旁路；成像身份记录范围；2 个核心单测。**范围选择 UI 与删除被绑定蒙版的确认对话框尚未接线**。
 - [x] 2.5 更新同步、粘贴和保存个人参数预设的 LUT 适用性。`LutPatch::Skip` 三态：蒙版 LUT 跨照片不适用（跳过并保留目标槽与范围）、显式复位清目标、全图 LUT 强制整图范围；capture_lut/apply/preset 指纹/style_preflight 三处接入；前端 captureLutPatch 范围预告。5 个集成测试验证三态与范围变更是真实变更（`v311_lut_scope_patch.rs`）。

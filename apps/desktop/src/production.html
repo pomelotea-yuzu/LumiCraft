@@ -576,6 +576,11 @@
               <button id="range-confirm" type="button" disabled>应用候选</button>
               <button id="range-cancel" type="button" disabled>取消</button>
             </div>
+            <div class="tool-row" id="range-threshold-row">
+              <label>色相宽 <input id="range-hue-width" type="number" min="1" max="180" step="1" value="30" aria-label="色相宽度" /></label>
+              <label>软过渡 <input id="range-softness" type="number" min="0" max="90" step="1" value="10" aria-label="软过渡" /></label>
+              <button id="range-recompute" type="button" disabled>重算</button>
+            </div>
             <p class="tool-hint" id="range-hint" hidden></p>
             <div class="tool-row" id="mask-brush-row">
               <label>笔刷半径 <output id="mask-brush-size">12</output>

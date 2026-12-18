@@ -561,6 +561,21 @@ pub fn prod_draft_document(state: State<'_, ProdState>) -> Option<serde_json::Va
 
 /// 提交当前隐式草稿（V3-11）：进入画布绘制前把面板建立的蒙版段落为确认基线，
 /// 否则隐式手势仍占用账本，画布的显式手势补丁会被 `service.gesture.owned` 拒绝。
+/// 读取当前范围候选的覆盖预览（V3-11 候选覆盖对照）。只读，不写编辑、不进存档。
+#[tauri::command]
+pub fn prod_range_candidate_preview(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let preview = state.service.range_candidate_preview();
+    Ok(match preview {
+        Some(p) => json!({
+            "rgba": p.rgba, "width": p.width, "height": p.height,
+            "rect": [p.rect_x0, p.rect_y0, p.rect_x1, p.rect_y1],
+        }),
+        None => json!({ "rgba": [], "width": 0, "height": 0, "rect": [0, 0, 0, 0] }),
+    })
+}
+
 /// 生成命名蒙版的最终覆盖权重预览（V3-11 黑白/彩色覆盖显示）。
 /// 返回紧凑 RGBA 与网格尺寸；与成像共用 CompiledMasks 求值器。
 #[tauri::command]

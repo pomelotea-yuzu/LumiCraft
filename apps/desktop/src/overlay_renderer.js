@@ -10,6 +10,7 @@ export function createOverlayRenderer({
   warpMarkPoint,
   fix02,
   drawMaskOverlay,
+  drawRangeCandidateOverlay,
 }) {
   let view = {};
 
@@ -24,6 +25,10 @@ function drawOverlay() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   // V3-11：蒙版权重覆盖（服务求值；在特定工具下由页面提供回调），画在手柄之下。
   if (view.maskOverlay && drawMaskOverlay) drawMaskOverlay(ctx, view.maskOverlay, view.maskOverlayMode);
+  // V3-11：范围候选覆盖预览（对照用），画在蒙版覆盖之上、手柄之下。
+  if (view.rangeCandidateOverlay && drawRangeCandidateOverlay) {
+    drawRangeCandidateOverlay(ctx, view.rangeCandidateOverlay);
+  }
   if (view.gesture && view.fix02Pending > 0) {
     fix02("overlay", {
       intent: view.gesture.intent, coveredT: view.fix02LastInputT,
