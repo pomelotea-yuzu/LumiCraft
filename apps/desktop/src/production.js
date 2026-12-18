@@ -1685,6 +1685,11 @@ const maskPanelEl = {
   delete: document.getElementById("mask-delete"),
   toggle: document.getElementById("mask-toggle"),
   invert: document.getElementById("mask-invert"),
+  rangeColor: document.getElementById("range-sample-color"),
+  rangeLuma: document.getElementById("range-sample-luma"),
+  rangeConfirm: document.getElementById("range-confirm"),
+  rangeCancel: document.getElementById("range-cancel"),
+  rangeHint: document.getElementById("range-hint"),
 };
 
 const maskPanel = createManualMaskPanel({
@@ -1710,6 +1715,8 @@ const maskPanel = createManualMaskPanel({
   },
   requestPreview: () => requestPreview(),
   storage: typeof localStorage !== "undefined" ? localStorage : null,
+  invoke,
+  readContext: readEditorContext,
 });
 
 function renderMaskPanel() {
@@ -1766,6 +1773,49 @@ for (const btn of document.querySelectorAll("[data-overlay]")) {
     renderMaskPanel();
   });
 }
+
+// V3-11：固定范围候选。取样点取显影底图中心（画布取色 AX 不稳定，按项目规则不自动化）；
+// 确认时由面板控制器把范围组件（缺则新建）挂到选中蒙版。
+
+async function requestRange(kind) {
+  const maskId = maskPanel.state.selectedMaskId;
+  if (maskId == null) {
+    status("请先选择或新建蒙版");
+    return;
+  }
+  const rule = kind === "luminance"
+    ? { kind: "luminance", low: 0.2, high: 0.8, soft_low: 0.1, soft_high: 0.1 }
+    : { kind: "color", sample_rgb: [0.5, 0.5, 0.5], hue_width: 30, softness: 10, chroma_gate: true };
+  const cand = await maskPanel.requestRange(rule);
+  if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = !cand;
+  if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = !cand;
+  if (maskPanelEl.rangeHint) {
+    maskPanelEl.rangeHint.hidden = !cand;
+    maskPanelEl.rangeHint.textContent = cand
+      ? (cand.near_gray_sample ? "样本接近灰色：建议改用亮度范围或换取样点。" : `候选已生成（${cand.width}×${cand.height}），可应用或取消。`)
+      : "候选生成失败，请重试。";
+  }
+}
+
+maskPanelEl.rangeColor?.addEventListener("click", () => { void requestRange("color"); });
+maskPanelEl.rangeLuma?.addEventListener("click", () => { void requestRange("luminance"); });
+maskPanelEl.rangeConfirm?.addEventListener("click", () => {
+  const maskId = maskPanel.state.selectedMaskId;
+  if (maskId == null) return;
+  void maskPanel.confirmRange(maskId).then((id) => {
+    if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = true;
+    if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = true;
+    if (maskPanelEl.rangeHint) maskPanelEl.rangeHint.hidden = true;
+    if (id) status(`范围已应用：${id}`);
+    renderMaskPanel();
+  });
+});
+maskPanelEl.rangeCancel?.addEventListener("click", () => {
+  maskPanel.cancelRange();
+  if (maskPanelEl.rangeConfirm) maskPanelEl.rangeConfirm.disabled = true;
+  if (maskPanelEl.rangeCancel) maskPanelEl.rangeCancel.disabled = true;
+  if (maskPanelEl.rangeHint) maskPanelEl.rangeHint.hidden = true;
+});
 
 function renderLayers() {
   if (!layersEl.list) return;

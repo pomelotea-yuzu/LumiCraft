@@ -119,6 +119,91 @@ test("component operations and overlay are panel state", async () => {
   assert.equal(h.panel.masks()[0].components.length, 1);
 });
 
+test("range candidate request/confirm attaches object id to selected component", async () => {
+  let doc = {
+    manual_masks: {
+      version: 1,
+      masks: [{
+        id: 1, name: "天空", enabled: true, inverted: false,
+        edge: { inset: 0, smooth: 0, feather: 0 }, refine: [], params: {},
+        components: [{ id: 1, enabled: true, blend: "add", inverted: false, geometry: { kind: "color_range", object_id: "", develop_prefix: "" } }],
+      }],
+    },
+  };
+  const panel = createManualMaskPanel({
+    document: () => doc,
+    segmentFromDocument: (d) => d?.manual_masks ?? null,
+    setSegment: async (seg) => { doc = { manual_masks: structuredClone(seg) }; return true; },
+    requestPreview: () => {},
+    storage: storage(),
+    readContext: () => ({ activationId: 7 }),
+    invoke: async (name) => {
+      if (name === "prod_request_range_candidate") {
+        return { kind: "color", content_id: "c1", develop_prefix: "dev", width: 16, height: 16, rect: { x0: 0, y0: 0, x1: 16, y1: 16 }, near_gray_sample: false };
+      }
+      if (name === "prod_confirm_range_candidate") {
+        return { object_id: "range-1", develop_prefix: "dev", content_id: "c1" };
+      }
+      return null;
+    },
+  });
+  const cand = await panel.requestRange({ kind: "color", sample_rgb: [0.1, 0.2, 0.9], hue_width: 30, softness: 10, chroma_gate: true });
+  assert.equal(cand.content_id, "c1");
+  assert.equal(panel.candidate().content_id, "c1");
+  const id = await panel.confirmRange(1);
+  assert.equal(id, "range-1");
+  const geometry = doc.manual_masks.masks[0].components[0].geometry;
+  assert.equal(geometry.object_id, "range-1");
+  assert.equal(geometry.develop_prefix, "dev");
+  assert.equal(panel.candidate(), null, "确认后清空候选");
+});
+
+test("confirm range creates a component when none exists", async () => {
+  let doc = {
+    manual_masks: {
+      version: 1,
+      masks: [{
+        id: 1, name: "天空", enabled: true, inverted: false,
+        edge: { inset: 0, smooth: 0, feather: 0 }, refine: [], params: {}, components: [],
+      }],
+    },
+  };
+  const panel = createManualMaskPanel({
+    document: () => doc,
+    segmentFromDocument: (d) => d?.manual_masks ?? null,
+    setSegment: async (seg) => { doc = { manual_masks: structuredClone(seg) }; return true; },
+    storage: storage(),
+    invoke: async (name) => {
+      if (name === "prod_request_range_candidate") return { kind: "luminance", develop_prefix: "dev", content_id: "c3" };
+      if (name === "prod_confirm_range_candidate") return { object_id: "range-2", develop_prefix: "dev", content_id: "c3" };
+      return null;
+    },
+  });
+  await panel.requestRange({ kind: "luminance", low: 0, high: 1, soft_low: 0.1, soft_high: 0.1 });
+  const id = await panel.confirmRange(1);
+  assert.equal(id, "range-2");
+  const components = doc.manual_masks.masks[0].components;
+  assert.equal(components.length, 1, "缺组件时应新建");
+  assert.equal(components[0].geometry.kind, "luminance_range");
+  assert.equal(components[0].geometry.object_id, "range-2");
+});
+
+test("cancel range clears candidate without writing", async () => {
+  const h = harness();
+  const panel = createManualMaskPanel({
+    document: () => h.stats().doc,
+    segmentFromDocument: (d) => d?.manual_masks ?? null,
+    setSegment: async () => true,
+    storage: storage(),
+    invoke: async () => ({ kind: "luminance", content_id: "c2", develop_prefix: "dev" }),
+  });
+  await panel.requestRange({ kind: "luminance", low: 0, high: 1, soft_low: 0.1, soft_high: 0.1 });
+  assert.ok(panel.candidate());
+  panel.cancelRange();
+  assert.equal(panel.candidate(), null);
+  assert.equal(h.stats().applied, 0, "取消候选不写段");
+});
+
 test("brush presets persist through storage", () => {
   const store = storage();
   const h = harness();

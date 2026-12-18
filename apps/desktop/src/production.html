@@ -566,6 +566,13 @@
               <button data-overlay="grayscale" type="button">黑白</button>
               <button data-overlay="hidden" type="button">隐藏</button>
             </div>
+            <div class="tool-row" id="range-candidate-row">
+              <button id="range-sample-color" type="button">颜色范围</button>
+              <button id="range-sample-luma" type="button">亮度范围</button>
+              <button id="range-confirm" type="button" disabled>应用候选</button>
+              <button id="range-cancel" type="button" disabled>取消</button>
+            </div>
+            <p class="tool-hint" id="range-hint" hidden></p>
           </fieldset>
           <div id="region-list" role="listbox" aria-label="局部选区"></div>
           <div class="tool-row" id="region-actions">

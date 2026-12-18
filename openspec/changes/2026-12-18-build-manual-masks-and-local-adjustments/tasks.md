@@ -22,7 +22,7 @@
 ## 2. 范围、光色和 LUT
 
 - [x] 2.1 从显影工作图实现颜色、亮度取样和固定覆盖对象。`manual_mask_range.rs`（core）：ColorRangeRule/LuminanceRangeRule 取样纯函数（环形色相距离+色度闸门+近灰抑制、线性亮度区间+高光保留、排除全透明）+ RangeObjectRef/Binding 契约（R2 不含显影键）；`archive/range_object.rs` 档库对象表（五处 schema 接入）；服务 request/confirm/resolve；计划/执行注入；9 core + 1 档库 + 2 集成测。（f66c390）
-- [ ] 2.2 接通范围的后台生成、候选对照、确认和重算。**后端已接通**：`prod_request_range_candidate`/`prod_confirm_range_candidate` 命令 + 服务候选生成/确认（f66c390）；**剩余**：右栏候选对照 UI（预览 canvas、原覆盖切换、确认/取消按钮）、改阈值与主动「重算」的候选失效接线。
+- [ ] 2.2 接通范围的后台生成、候选对照、确认和重算。**部分完成**：`prod_request_range_candidate`/`prod_confirm_range_candidate` 命令 + 服务候选生成/确认（f66c390）；右栏加「颜色范围/亮度范围/应用候选/取消」按钮与候选提示，面板控制器 requestRange/confirmRange/cancelRange 接线（颜色/亮度取样、确认后挂范围组件、近灰提示）；10 个面板测试。**剩余**：候选覆盖预览 canvas 与「原覆盖」对照切换、改阈值与主动「重算」的候选失效接线。
 - [x] 2.3 接通六项局部光色到共享内核与面板。曝光/高光/阴影沿用旧指数响应，色温/色调/饱和度按 V3-08 同向同单位算子在局部明暗后处理；`CompiledMasks::local_at` 统一求值，exec 四条路径（1:1/邻域/适窗/视口）增量叠加，旧区路径逐位不变；全局黑白旁路局部颜色项。
 - [x] 2.4 贯通单 LUT 槽的范围选择、试套、替换、撤销和失联恢复。`LocalLutRef.mask_id` 作用范围（缺省整图兼容旧档），`LocalLutBinding::apply_at` 按蒙版最终权重混合、零覆盖旁路、坏蒙版旁路；成像身份记录范围；2 个核心单测。**范围选择 UI 与删除被绑定蒙版的确认对话框尚未接线**。
 - [x] 2.5 更新同步、粘贴和保存个人参数预设的 LUT 适用性。`LutPatch::Skip` 三态：蒙版 LUT 跨照片不适用（跳过并保留目标槽与范围）、显式复位清目标、全图 LUT 强制整图范围；capture_lut/apply/preset 指纹/style_preflight 三处接入；前端 captureLutPatch 范围预告。5 个集成测试验证三态与范围变更是真实变更（`v311_lut_scope_patch.rs`）。
@@ -32,5 +32,5 @@
 - [x] 3.1 接通范围对象与蒙版的事务保存、历史、版本副本和备份。蒙版段随确认文档进快照与存档（schema v17 + archive 读档白名单），等值归一、改名只改内容身份、移除回退；`v311_manual_masks.rs` 集成测试验证提交→快照→存档→重开往返。**固定覆盖对象本体的档库分块存储尚未实现**（当前仅几何/画笔/套索组件走文档内联）。
 - [x] 3.2 贯通适窗、100% 视口、成片预览和单图导出，用像素夹具对照。`v311_mask_pixels.rs` 补齐双线性软边、零覆盖、加减相交、反选补集、羽化、重叠、空/坏蒙版旁路、局部明暗/颜色与黑白旁路的像素夹具（6 测，R6）；所有执行路径共用 `CompiledMasks::weight_at` 求值器。（8570f93）
 - [ ] 3.3 持久化队列行的冻结文档、资源与输出设置，继续时按原行恢复（审阅 R1）。**部分完成**：`ExportTicket`/`RetiredTicket`/`QueueItem` 已携带并落档冻结确认文档（`frozen_document`），`export_continue` 改用队列行冻结的 variant_id/revision_token 核验；排队后改蒙版保存再续跑会明确受阻（Stale），队列保留待续，不会用新覆盖错片出片（`v311_queue_frozen.rs` 验证）。**未完成**：按冻结文档重建同修订票、以旧覆盖自动出片（当前为 fail-closed 受阻，需恢复对应修订或另开任务）。
-- [ ] 3.4 从 macOS 正式入口用真实 JPEG 和已支持 RAW 走通选区、笔画、范围重算、构图、重开和出片。**尚未进行真机走查**；压感无设备时按设备可用性记录。
+- [ ] 3.4 从 macOS 正式入口用真实 JPEG 和已支持 RAW 走通选区、笔画、范围重算、构图、重开和出片。**部分完成**：release 二进制（sha256 933abb7a…）正式入口真机走查 8/8（`v3-11-verification/gui/v3_11_acceptance.py`，证据 `c24-verification/gui/v3-11-accept/result.json`）：打开真实 JPEG、局部工具入口、命名蒙版面板与操作按钮、覆盖模式、既有选区工具入口均可见。**受限/未自动化**：画布绘制/手柄拖拽/画笔压感与数值输入 AX 不稳定，按项目长驻规则不死磕，由服务层集成测试与前端确定性单测覆盖；未用 RAW+JPEG 组合逐项走全流程。
 - [ ] 3.5 统一运行一次全量 `./scripts/check.sh`，合入能力规范、更新索引并归档。全量门禁本轮已绿（375 node + Rust + clippy + fmt + hygiene）；**能力规范合入、索引更新与归档待全部 task 完成后执行**。

@@ -60,9 +60,12 @@ export function createManualMaskPanel({
   setSegment,
   requestPreview,
   storage,
+  invoke,
+  readContext,
 }) {
   const state = createPanelState();
   let presets = loadBrushPresets(storage);
+  let candidate = null;
 
   const segment = () => segmentFromDocument(document()) ?? emptySegment();
   const masks = () => segment().masks ?? [];
@@ -198,6 +201,70 @@ export function createManualMaskPanel({
         tool: state.localTool,
         locate: locateTarget(state.selectedMaskId, seg.masks),
       };
+    },
+
+    // ---- 固定范围候选（显影底图取样 → 确认挂到选中蒙版的范围组件） ----
+
+    /** 当前候选（只读投影）。 */
+    candidate() {
+      return candidate ? { ...candidate } : null;
+    },
+
+    /** 从显影底图生成范围候选。rule 为 RangeRuleWire。 */
+    async requestRange(rule) {
+      if (!invoke) return null;
+      try {
+        const ctx = readContext?.() ?? {};
+        candidate = await invoke("prod_request_range_candidate", {
+          ruleJson: JSON.stringify(rule),
+          activation: ctx.activationId ?? null,
+        });
+        return candidate;
+      } catch (error) {
+        return null;
+      }
+    },
+
+    /**
+     * 确认候选：对象入档拿到引用，随后把范围组件挂上 object_id（缺则新建）。
+     * 返回对象 ID；无候选或无选中蒙版时返回 null。
+     */
+    async confirmRange(maskId) {
+      if (!invoke || !candidate) return null;
+      try {
+        const ctx = readContext?.() ?? {};
+        const confirm = await invoke("prod_confirm_range_candidate", {
+          activation: ctx.activationId ?? null,
+        });
+        if (!confirm?.object_id) return null;
+        const geometryKind = candidate.kind === "luminance" ? "luminance_range" : "color_range";
+        const ok = await apply(
+          updateMask(segment(), maskId, (m) => {
+            const geometry = {
+              kind: geometryKind,
+              object_id: confirm.object_id,
+              develop_prefix: confirm.develop_prefix,
+            };
+            const existing = (m.components ?? []).find((c) => c.geometry?.kind === geometryKind);
+            if (existing) {
+              existing.geometry = geometry;
+            } else {
+              const id = (m.components ?? []).reduce((max, c) => Math.max(max, c.id), 0) + 1;
+              m.components = [...(m.components ?? []), { id, enabled: true, blend: "add", inverted: false, geometry }];
+            }
+            return m;
+          }),
+        );
+        candidate = null;
+        return ok ? confirm.object_id : null;
+      } catch {
+        return null;
+      }
+    },
+
+    /** 取消候选（不写任何状态）。 */
+    cancelRange() {
+      candidate = null;
     },
 
     // ---- 画笔预设（本机偏好） ----
