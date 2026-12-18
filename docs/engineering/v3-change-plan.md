@@ -14,7 +14,7 @@
 
 2026-12-17 · [V3-08 · 光色工具与查找](../../openspec/changes/archive/2026-12-17-complete-light-and-color-tools/proposal.md)已交付并归档：同一「光色」面板查看亮度/RGB 直方图与黑白端点、调明度/RGB 曲线、八色域与可取样自定义分色、四区分级与黑白混色；组开关保留值且停用值不进成像身份，全局调色默认无肤色保护。新增光色段 schema v16 / engine 0.17.0，帧协议升 v4 携带直方图；工具查找按作用域定位、裁剪草稿三选决策、常用/最近/已调整与快捷键偏好。全量 check.sh 绿（Rust workspace + clippy + fmt + 351 node）。真机入口 7/7（4 项自动通过 + 3 项如实标注人工/受限：折叠组落在窗口视口外无法 AX 展开、数值框与画布取色 AX 取证受限），由核心/配方/前端单测覆盖，见[任务](../../openspec/changes/archive/2026-12-17-complete-light-and-color-tools/tasks.md)。
 
-2026-12-18 · [V3-10 · 批量同步与导出队列](../../openspec/changes/archive/2026-12-18-sync-adjustments-and-queue-exports/proposal.md)已交付并归档：按参考版本逐项同步光色/胶片/LUT/RAW 手动显影/构图（冲突默认跳过可替换或另建版本，几何保守兼容），写入后可整批撤销；JPEG/PNG 按确认清单与命名编号后台出片，队列持久化到档库，重开后列出未完成并手动继续。全量 check.sh 绿（354 node + Rust + clippy + fmt + hygiene）。真机 GUI 逐项走查、EXIF 写回回读与发布断点矩阵未逐项真机注入，如实标注见[任务](../../openspec/changes/archive/2026-12-18-sync-adjustments-and-queue-exports/tasks.md)。
+2026-12-18 · [V3-10 · 批量同步与导出队列](../../openspec/changes/archive/2026-12-18-sync-adjustments-and-queue-exports/proposal.md)已交付并归档：按参考版本逐项同步光色/胶片/LUT/RAW 手动显影/构图（冲突默认跳过可替换或另建版本，几何保守兼容），写入后可整批撤销；JPEG/PNG 按确认清单与命名编号后台出片，队列持久化到档库，重开后列出未完成并手动继续。EXIF 四项白名单写回与回读、几何异尺寸比例换算与 G 网格映射、发布全文件摘要均已接通；全量 check.sh 绿（356 node + Rust + clippy + fmt + hygiene），真机入口 11/11；剩余受限项如实标注见[任务](../../openspec/changes/archive/2026-12-18-sync-adjustments-and-queue-exports/tasks.md)。
 
 [V3-01 复盘](#61-先解决修图卡顿) · [后续候选](#62-后续候选) · [依赖与调整](#63-依赖与调整) · [20 个模块对照](#64-功能覆盖) · [返回前五块](../product/v3-positioning.md#规划进度)
 
