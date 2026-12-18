@@ -95,6 +95,94 @@ int32_t lc_vision_eye_observe(const uint8_t *rgba, uint32_t width, uint32_t heig
     return 1;
 }
 
+// V3-13/2.5 · 多脸眼部观测：每脸给脸框、置信度与左右眼各 6 点（脸框相对归一化）。
+// 脸框归一化坐标原点左下，与 normalizedPoints 同一坐标系，供 Rust 换到图像坐标定位。
+#define LC_MAX_FACES 8
+typedef struct {
+    float left[LC_EYE_POINTS][2];
+    float right[LC_EYE_POINTS][2];
+    uint8_t left_precision;
+    uint8_t right_precision;
+    float face_confidence;
+    float box[4]; // x, y, width, height（归一化，原点左下）
+} lc_face_eyes;
+
+// 返回码同 lc_vision_eye_observe：0 成功（含无脸），1 能力不可用，2 处理失败，3 形状非法。
+// face_count 输出实际写入 face_eyes 的脸数（上限 LC_MAX_FACES），raw_face_count 是筛选前原始计数。
+int32_t lc_vision_eye_observe_faces(const uint8_t *rgba, uint32_t width, uint32_t height,
+                                    lc_face_eyes *face_eyes, uint32_t cap,
+                                    uint32_t *face_count, uint32_t *raw_face_count) {
+    if (face_eyes == NULL || face_count == NULL || raw_face_count == NULL) return 3;
+    *face_count = 0;
+    *raw_face_count = 0;
+    if (rgba == NULL || width == 0 || height == 0) return 3;
+    if (@available(macOS 13.0, *)) {
+        Class face_class = NSClassFromString(@"VNDetectFaceLandmarksRequest");
+        if (face_class == Nil) return 1;
+        if (![face_class revision:3 supportsConstellation:VNRequestFaceLandmarksConstellation76Points]) {
+            return 1;
+        }
+        @autoreleasepool {
+            CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+            CGContextRef context = CGBitmapContextCreate(
+                (void *)rgba, width, height, 8, (size_t)width * 4, space,
+                kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+            CGColorSpaceRelease(space);
+            if (context == NULL) return 3;
+            CGImageRef image = CGBitmapContextCreateImage(context);
+            CGContextRelease(context);
+            if (image == NULL) return 3;
+            VNImageRequestHandler *handler =
+                [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+            CGImageRelease(image);
+            VNDetectFaceLandmarksRequest *request = [[face_class alloc] init];
+            request.revision = 3;
+            request.constellation = VNRequestFaceLandmarksConstellation76Points;
+            NSError *error = nil;
+            if (![handler performRequests:@[ request ] error:&error]) return 2;
+
+            NSArray<VNFaceObservation *> *faces = request.results ?: @[];
+            *raw_face_count = (uint32_t)faces.count;
+            uint32_t written = 0;
+            for (VNFaceObservation *face in faces) {
+                if (written >= cap || written >= LC_MAX_FACES) break;
+                lc_face_eyes *dst = &face_eyes[written];
+                dst->face_confidence = face.confidence;
+                CGRect b = face.boundingBox;
+                dst->box[0] = (float)b.origin.x;
+                dst->box[1] = (float)b.origin.y;
+                dst->box[2] = (float)b.size.width;
+                dst->box[3] = (float)b.size.height;
+                dst->left_precision = 0;
+                dst->right_precision = 0;
+                VNFaceLandmarks2D *lm = face.landmarks;
+                if (lm != nil) {
+                    VNFaceLandmarkRegion2D *eyes[2] = { lm.leftEye, lm.rightEye };
+                    for (int side = 0; side < 2; side++) {
+                        VNFaceLandmarkRegion2D *r = eyes[side];
+                        if (r == nil || r.pointCount != LC_EYE_POINTS) continue;
+                        const CGPoint *pts = r.normalizedPoints;
+                        if (pts == NULL) continue;
+                        float (*dest)[2] = (side == 0) ? dst->left : dst->right;
+                        for (int k = 0; k < LC_EYE_POINTS; k++) {
+                            dest[k][0] = (float)pts[k].x;
+                            dest[k][1] = (float)pts[k].y;
+                        }
+                        NSArray<NSNumber *> *prec = r.precisionEstimatesPerPoint;
+                        uint8_t ok = (prec != nil && prec.count == LC_EYE_POINTS) ? 1 : 0;
+                        if (side == 0) dst->left_precision = ok;
+                        else dst->right_precision = ok;
+                    }
+                }
+                written += 1;
+            }
+            *face_count = written;
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // 能力查询：锁定组合 rev3/76 是否可用，返回实际 revision 与 constellation。
 int32_t lc_vision_eye_capabilities(int32_t *revision, int32_t *constellation) {
     if (revision != NULL) *revision = 0;

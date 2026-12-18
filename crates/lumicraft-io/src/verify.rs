@@ -164,6 +164,28 @@ mod tests {
     }
 
     #[test]
+    fn from_digest_reuses_buffer_and_rejects_changed_bytes() {
+        // V3-13/2.2：已核验字节直接构造输入，摘要一致才通过，避免按路径重开。
+        let session = ReadOnlyInput::open(
+            &{
+                let dir = tmpdir("digest");
+                let f = dir.join("e.png");
+                std::fs::write(&f, [PNG, b"data"].concat()).unwrap();
+                f
+            },
+            1 << 20,
+        )
+        .unwrap();
+        let expected = session.identity().as_hex();
+        let again = ReadOnlyInput::from_digest([PNG, b"data"].concat(), &expected).unwrap();
+        assert_eq!(again.identity(), session.identity());
+        assert_eq!(again.bytes(), [PNG, b"data"].concat());
+        // 摘要不符拒绝；空字节拒绝。
+        assert!(ReadOnlyInput::from_digest([PNG, b"evil"].concat(), &expected).is_err());
+        assert!(ReadOnlyInput::from_digest(Vec::new(), &expected).is_err());
+    }
+
+    #[test]
     fn path_swap_after_verification_cannot_be_reread() {
         // 校验之后再换路径内容：后续消费只能用已核对的字节
         let dir = tmpdir("late");

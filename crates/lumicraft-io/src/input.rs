@@ -129,6 +129,39 @@ impl ReadOnlyInput {
         })
     }
 
+    /// 从**已核验字节**构造输入（V3-13/2.2）。
+    ///
+    /// 核验层已在同一单句柄上读过字节并算出摘要；这里直接用那份字节重算身份并与
+    /// `expected_sha_hex` 核对，一致才构造。调用方因此无需"核验后再按路径重开"，
+    /// 消除同名替换的 TOCTOU 窗口。空字节返回 `Corrupt`。
+    ///
+    /// # Errors
+    ///
+    /// 空字节报 [`IoErrorCode::Corrupt`]；摘要与 `expected_sha_hex` 不符报
+    /// [`IoErrorCode::SourceChanged`]（阶段 [`Stage::Identity`]）。
+    pub fn from_digest(bytes: Vec<u8>, expected_sha_hex: &str) -> Result<Self, IoError> {
+        if bytes.is_empty() {
+            return Err(IoError::new(Stage::Open, IoErrorCode::Corrupt));
+        }
+        let digest = Sha256::digest(&bytes);
+        let computed: String = digest.iter().fold(String::with_capacity(64), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        if !computed.eq_ignore_ascii_case(expected_sha_hex) {
+            return Err(IoError::with_note(
+                Stage::Identity,
+                IoErrorCode::SourceChanged,
+                "核验字节摘要与预期不一致",
+            ));
+        }
+        Ok(Self {
+            identity: ContentIdentity(digest.into()),
+            bytes,
+        })
+    }
+
     /// 从**已打开的句柄**读入受限字节（C31/T07）。
     ///
     /// 调用方先在同一个句柄上取得长度上界并**租好额度**，再把句柄交进来；

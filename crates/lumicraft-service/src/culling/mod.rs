@@ -13,13 +13,14 @@ pub mod source;
 pub mod state;
 
 pub use analyze::{AnalysisMember, MemberEyes, RuleSet, analyze_group, member_eyes_from_vision};
-pub use eyes::{EyeProvider, VisionEyeProvider};
+pub use eyes::{EyeProvider, EyeVision, FaceEyes, VisionEyeProvider};
 pub use flow::{CheckCancel, CullingRuntime};
 pub use proxy::{MAX_PROXY_EDGE, proxy_extent, proxy_from_srgb8};
 pub use rules::{
-    BlurConfig, EyeObservation, ItemState, OverexposureConfig, Proxy, SimilarityConfig,
-    SimilarityFeature, Suggestion, SuggestionKind, feature_distance, judge_blur, judge_closed_eyes,
-    judge_overexposure, judge_similarities, similarity_feature,
+    BlurConfig, EyeObservation, FaceEyeHit, ItemState, OverexposureConfig, Proxy, SimilarityConfig,
+    SimilarityFeature, Suggestion, SuggestionKind, capture_time_seconds, feature_distance,
+    judge_blur, judge_closed_eyes, judge_closed_eyes_faces, judge_overexposure, judge_similarities,
+    similarity_feature, similarity_feature_with_meta,
 };
 pub use source::{SourceTicket, SourceVerification};
 pub use state::{

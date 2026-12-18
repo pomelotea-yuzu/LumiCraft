@@ -58,6 +58,7 @@ fn start(service: &EditorService, ws_id: &str, generation: u64, intent: u64, ref
             binding_generation: generation,
             intent,
             refresh,
+            member_ids: Vec::new(),
         })
         .unwrap();
 }
@@ -133,6 +134,7 @@ fn stop_before_start_blocks_late_start_and_refresh_revokes_old_ticket() {
                 binding_generation: 0,
                 intent: stopped_intent,
                 refresh: false,
+                member_ids: Vec::new(),
             })
             .is_err()
     );
@@ -151,12 +153,65 @@ fn stop_before_start_blocks_late_start_and_refresh_revokes_old_ticket() {
             binding_generation: 0,
             intent: i2,
             refresh: true,
+            member_ids: Vec::new(),
         })
         .unwrap();
     assert_ne!(accepted.run_id, s1.run_id);
     // 旧 run 的视图不能再取页或授权。
     assert!(service.culling_page(&v1, 32).is_none());
     assert!(!service.culling_authorize_view(&v1));
+}
+
+#[test]
+fn member_ids_freeze_scope_filtered_ordered_and_reject_foreign() {
+    // V3-13/2.1：指定成员时按工作区清单过滤、去重、保序；跨来源 ID 拒绝。
+    let root = dir("scope");
+    let a = root.join("a.png");
+    let b = root.join("b.png");
+    let c = root.join("c.png");
+    write_png(&a, 10);
+    write_png(&b, 40);
+    write_png(&c, 80);
+    let service = service_with_group(&root, &[a, b, c]);
+    let ws = workspace_id(&service);
+    let ids: Vec<String> = service
+        .workspace_snapshot()
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.photo_id.clone())
+        .collect();
+    assert_eq!(ids.len(), 3);
+
+    // 按浏览顺序取子集且重复项去重：范围应为 2 张（b、a）。
+    let subset = vec![ids[1].clone(), ids[0].clone(), ids[1].clone()];
+    let i1 = service.culling_alloc_intent();
+    let accepted = service
+        .culling_start(&CullingStart {
+            workspace_id: ws.clone(),
+            binding_generation: 0,
+            intent: i1,
+            refresh: false,
+            member_ids: subset,
+        })
+        .unwrap();
+    let status = service.culling_status().unwrap();
+    assert_eq!(status.total, 2, "去重后只检查 2 张");
+    assert_eq!(status.run_id, accepted.run_id);
+
+    // 换一组新一轮，带跨来源 ID：拒绝，且不污染当前状态。
+    let i2 = service.culling_alloc_intent();
+    assert!(
+        service
+            .culling_start(&CullingStart {
+                workspace_id: ws.clone(),
+                binding_generation: 0,
+                intent: i2,
+                refresh: true,
+                member_ids: vec![ids[0].clone(), "foreign-photo".into()],
+            })
+            .is_err()
+    );
 }
 
 #[test]

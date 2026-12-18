@@ -19,7 +19,7 @@ use crate::culling::Proxy;
 use crate::culling::analyze::{
     AnalysisMember, MemberEyes, RuleSet, analyze_group, member_eyes_from_vision,
 };
-use crate::culling::eyes::{EyeProvider, VisionEyeProvider};
+use crate::culling::eyes::VisionEyeProvider;
 use crate::culling::flow::CheckCancel;
 use crate::culling::proxy::proxy_from_srgb8;
 use crate::culling::source::{SourceTicket, classify_ticket};
@@ -32,7 +32,7 @@ use crate::lock;
 use crate::{EditorService, TaskClass, TaskPriority};
 
 use crate::archive::SourceBinding;
-use crate::verify::{Verification, verify_source};
+use crate::verify::{Verification, verify_source_with_bytes};
 
 /// start 请求（命令层传入；不含路径与成员列表）。
 #[derive(Debug, Clone)]
@@ -41,6 +41,9 @@ pub struct CullingStart {
     pub binding_generation: u64,
     pub intent: IntentId,
     pub refresh: bool,
+    /// V3-13/2.1：按当前查询的有序成员 ID 冻结范围。空表示沿用整个工作区（旧入口兼容）。
+    /// 服务按工作区清单过滤、去重、保序，拒绝不属于本工作区的 ID。
+    pub member_ids: Vec<String>,
 }
 
 impl EditorService {
@@ -80,6 +83,8 @@ impl EditorService {
         req: &CullingStart,
     ) -> Result<(CullingAccepted, FrozenGroup, Arc<CheckCancel>), ServiceError> {
         // 冻结范围：一次性从工作区取有序 photo_id 快照，之后切图/筛选/星标不改它。
+        // V3-13/2.1：若给定 member_ids，按工作区清单过滤、去重、保序；跨来源/不存在的
+        // ID 直接拒绝（不静默丢），空清单沿用整个工作区（旧入口兼容）。
         let group = {
             let state = lock(&self.state)?;
             let ws = state
@@ -92,12 +97,35 @@ impl EditorService {
             if ws.binding_generation != req.binding_generation {
                 return Err(ServiceError::Stale("workspace.binding"));
             }
+            let known: std::collections::HashSet<&str> =
+                ws.entries.iter().map(|e| e.photo_id.as_str()).collect();
+            let photo_ids = if req.member_ids.is_empty() {
+                ws.entries
+                    .iter()
+                    .map(|e| e.photo_id.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                let mut seen = std::collections::HashSet::new();
+                let mut ids = Vec::with_capacity(req.member_ids.len());
+                for id in &req.member_ids {
+                    if !known.contains(id.as_str()) {
+                        return Err(ServiceError::Stale("culling.member.foreign"));
+                    }
+                    if seen.insert(id.as_str()) {
+                        ids.push(id.clone());
+                    }
+                }
+                ids
+            };
             FrozenGroup {
                 workspace_id: ws.id.clone(),
                 binding_generation: ws.binding_generation,
-                photo_ids: ws.entries.iter().map(|e| e.photo_id.clone()).collect(),
+                photo_ids,
             }
         };
+        if group.photo_ids.is_empty() {
+            return Err(ServiceError::Fault("culling.scope.empty"));
+        }
         let (accepted, cancel) = {
             let mut rt = lock(&self.culling)?;
             rt.accept(CullingIntent {
@@ -153,7 +181,7 @@ impl EditorService {
                 }
                 let outcome =
                     self.read_one_for_culling(photo_id, max_bytes, &limits, &still_current);
-                if let Ok((srgb, _ticket)) = outcome {
+                if let Ok((srgb, _ticket, capture_time, device)) = outcome {
                     let proxy = proxy_from_srgb8(&srgb);
                     // 眼部观测：能力不可用只停该项。
                     let member_eyes = if eye_available {
@@ -162,13 +190,14 @@ impl EditorService {
                             height: proxy.height,
                             rgba: proxy.rgba.clone(),
                         };
-                        match VisionEyeProvider.observe(&p) {
+                        match VisionEyeProvider.observe_faces(&p) {
                             Ok(v) => member_eyes_from_vision(v),
                             Err(_) => MemberEyes {
                                 raw_face_count: 0,
                                 face_confidence: 0.0,
                                 left: None,
                                 right: None,
+                                faces: Vec::new(),
                                 unavailable: Some("culling.eye.observe_failed"),
                             },
                         }
@@ -178,14 +207,30 @@ impl EditorService {
                             face_confidence: 0.0,
                             left: None,
                             right: None,
+                            faces: Vec::new(),
                             unavailable: Some("culling.eye.unavailable"),
                         }
                     };
                     // 源票已在读取时收敛（未核验项不为它建基准）。
-                    members.push(AnalysisMember {
+                    let member = AnalysisMember {
                         photo_id: photo_id.clone(),
                         proxy,
-                    });
+                        capture_time,
+                        device,
+                    };
+                    // V3-13/3.1：逐张读取后立即判定 blur/过曝/闭眼并增量发布，
+                    // 相似建议待特征齐全后在匹配阶段补齐。迟到 run 不写入。
+                    let one = crate::culling::analyze::analyze_member(
+                        &member,
+                        &member_eyes,
+                        RuleSet::default(),
+                    );
+                    if still_current() {
+                        let _ = self.culling.lock().map(|mut rt| {
+                            rt.settle_incremental(run_id, one);
+                        });
+                    }
+                    members.push(member);
                     eyes.push(member_eyes);
                 } else {
                     // 单项读失败不影响其余项：留一个空成员占位，状态标 failed。
@@ -196,12 +241,15 @@ impl EditorService {
                             height: 1,
                             rgba: vec![0, 0, 0, 0],
                         },
+                        capture_time: None,
+                        device: None,
                     });
                     eyes.push(MemberEyes {
                         raw_face_count: 0,
                         face_confidence: 0.0,
                         left: None,
                         right: None,
+                        faces: Vec::new(),
                         unavailable: Some("source.read_failed"),
                     });
                 }
@@ -251,7 +299,8 @@ impl EditorService {
         Ok(accepted)
     }
 
-    /// 读一名成员并生成 SDR 成品；返回源票供调用方决定是否建立 C28 基准。
+    /// 读一名成员并生成 SDR 成品与拍摄元数据；返回源票供调用方决定是否建立 C28 基准。
+    /// V3-13/2.2：核验与解码消费同一份缓冲，不再按路径重开。
     #[allow(clippy::too_many_arguments)]
     fn read_one_for_culling(
         &self,
@@ -259,7 +308,15 @@ impl EditorService {
         max_bytes: u64,
         limits: &lumicraft_io::Limits,
         still_current: &impl Fn() -> bool,
-    ) -> Result<(lumicraft_io::Srgb8, SourceTicket), ServiceError> {
+    ) -> Result<
+        (
+            lumicraft_io::Srgb8,
+            SourceTicket,
+            Option<String>,
+            Option<String>,
+        ),
+        ServiceError,
+    > {
         let (path, ticket, expected) = {
             let state = lock(&self.state)?;
             let ws = state
@@ -284,7 +341,7 @@ impl EditorService {
             let state = lock(&self.state)?;
             state.workspace.as_ref().and_then(|ws| ws.root_path.clone())
         };
-        let verification = verify_source(
+        let (verification, raw_bytes) = verify_source_with_bytes(
             &path,
             root.as_deref(),
             expected.as_ref(),
@@ -305,10 +362,22 @@ impl EditorService {
         {
             return Err(ServiceError::Stale("source.mismatch"));
         }
-        // 解码只消费本轮核验的同一缓冲，不按路径重开。
-        let bytes =
-            lumicraft_io::ReadOnlyInput::open(&path, max_bytes).map_err(ServiceError::Io)?;
-        let verified = lumicraft_io::VerifiedBytes::establish(bytes);
+        // V3-13/2.2：同一缓冲既做 EXIF 探测也做解码，绝不按路径重开。
+        let meta = lumicraft_io::probe(&raw_bytes).meta;
+        let capture_time = meta.as_ref().and_then(|m| m.date_time_original.clone());
+        let device = meta.as_ref().and_then(|m| {
+            m.body_serial
+                .clone()
+                .or_else(|| match (m.make.as_deref(), m.model.as_deref()) {
+                    (Some(make), Some(model)) => Some(format!("{make} {model}")),
+                    (Some(make), None) => Some(make.to_string()),
+                    (None, Some(model)) => Some(model.to_string()),
+                    _ => None,
+                })
+        });
+        let input = lumicraft_io::ReadOnlyInput::from_digest(raw_bytes, &binding.sha256)
+            .map_err(ServiceError::Io)?;
+        let verified = lumicraft_io::VerifiedBytes::establish(input);
         let source = lumicraft_io::inspect(&verified, limits).map_err(ServiceError::Io)?;
         let exposure = lumicraft_io::exposure_plan(&source, 0.0).map_err(ServiceError::Io)?;
         let axes = lumicraft_io::RawAxes {
@@ -319,7 +388,7 @@ impl EditorService {
         let working = lumicraft_io::working_with_axes(&source, &verified, limits, &exposure, axes)
             .map_err(ServiceError::Io)?;
         let srgb = lumicraft_io::to_srgb8(&working, AlphaHandling::FlattenOnLinearWhite);
-        Ok((srgb, ticket))
+        Ok((srgb, ticket, capture_time, device))
     }
 
     /// 恢复可见：先关投影门，登记一个待复验视图（权威版本从状态取）。
@@ -340,6 +409,21 @@ impl EditorService {
     #[must_use]
     pub fn culling_page(&self, view: &CullingView, page_size: usize) -> Option<CullingPage> {
         self.culling.lock().ok()?.take_page(view, page_size.min(32))
+    }
+
+    /// V3-13/3.3：按当前可见成员 ID 分批取页。只返回仍可见且有结果的成员。
+    #[must_use]
+    pub fn culling_page_visible(
+        &self,
+        view: &CullingView,
+        visible_ids: &[String],
+        offset: usize,
+        page_size: usize,
+    ) -> Option<CullingPage> {
+        self.culling
+            .lock()
+            .ok()?
+            .take_page_for_ids(view, visible_ids, offset, page_size.min(32))
     }
 
     /// 按原票 ACK 页租约。

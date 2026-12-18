@@ -123,6 +123,11 @@ impl CullingRuntime {
         self.machine.settle(run_id, items)
     }
 
+    /// V3-13/3.1：增量落定单张有效结果。
+    pub fn settle_incremental(&mut self, run_id: RunId, item: super::state::ItemWire) -> bool {
+        self.machine.settle_incremental(run_id, item)
+    }
+
     /// 成员失效：撤成员及所有以它为对端的建议。
     pub fn invalidate_member(&mut self, photo_id: &str) -> bool {
         self.machine.invalidate_member(photo_id)
@@ -160,6 +165,17 @@ impl CullingRuntime {
         self.machine.take_page(view, page_size)
     }
 
+    /// V3-13/3.3：按可见成员 ID 分批取页。
+    pub fn take_page_for_ids(
+        &mut self,
+        view: &CullingView,
+        ids: &[String],
+        offset: usize,
+        page_size: usize,
+    ) -> Option<CullingPage> {
+        self.machine.take_page_for_ids(view, ids, offset, page_size)
+    }
+
     /// ACK 页租约。
     pub fn ack_page(&mut self, token: u64) -> bool {
         self.machine.ack_page(token)
@@ -173,6 +189,13 @@ impl CullingRuntime {
             self.pending_views.clear();
         }
         ok
+    }
+
+    /// V3-13/R1：同来源进修图只收起展示，不撤销活动轮、结果版本或取消水位。
+    /// 关闭投影门与在途页，返回时前端需重新 begin_view 复验。
+    pub fn suspend_for_display(&mut self) {
+        self.machine.suspend_display();
+        self.pending_views.clear();
     }
 
     /// 工作区更换整体失效。

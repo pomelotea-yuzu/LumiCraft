@@ -40,6 +40,7 @@ fn formal_entry_quality_table_closed_eye_category() {
             binding_generation: ws.binding_generation,
             intent,
             refresh: false,
+            member_ids: Vec::new(),
         })
         .unwrap();
 

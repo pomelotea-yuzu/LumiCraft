@@ -12,6 +12,16 @@
 use super::rules::{EyeObservation, Proxy};
 use crate::error::ServiceError;
 
+/// 一张脸的眼部观测与脸框（V3-13/2.5）。坐标是脸框相对量，Vision 原点左下。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceEyes {
+    pub confidence: f64,
+    /// 脸框 [x, y, w, h]，脸框相对归一化，原点左下。
+    pub box_rect: [f64; 4],
+    pub left: Option<EyeObservation>,
+    pub right: Option<EyeObservation>,
+}
+
 /// 眼部观测输出：原始脸计数用于单脸门（眼部筛选之前）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct EyeVision {
@@ -19,6 +29,8 @@ pub struct EyeVision {
     pub face_confidence: f64,
     pub left: Option<EyeObservation>,
     pub right: Option<EyeObservation>,
+    /// V3-13/2.5：逐脸观测（合照多人），脸框供复核定位；空表示未提供/旧桥。
+    pub faces: Vec<FaceEyes>,
     /// 实际使用的供应者版本（含 revision／constellation／解释版本）。
     pub version: String,
 }
@@ -58,7 +70,30 @@ unsafe extern "C" {
         raw_face_count: *mut u32,
     ) -> i32;
     fn lc_vision_eye_capabilities(revision: *mut i32, constellation: *mut i32) -> i32;
+    fn lc_vision_eye_observe_faces(
+        rgba: *const u8,
+        width: u32,
+        height: u32,
+        faces: *mut NativeFaceEyes,
+        cap: u32,
+        face_count: *mut u32,
+        raw_face_count: *mut u32,
+    ) -> i32;
 }
+
+/// V3-13/2.5：多脸眼部 ABI，与 ObjC `lc_face_eyes` 布局一致（LC_MAX_FACES=8）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct NativeFaceEyes {
+    left: [[f32; 2]; 6],
+    right: [[f32; 2]; 6],
+    left_precision: u8,
+    right_precision: u8,
+    face_confidence: f32,
+    bbox: [f32; 4],
+}
+
+const MAX_FACES: u32 = 8;
 
 /// 系统 Vision 眼部供应者：锁定 revision 3 + 76 点 constellation。
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +131,103 @@ impl VisionEyeProvider {
     #[must_use]
     pub fn available() -> bool {
         Self::version().is_some()
+    }
+
+    /// V3-13/2.5：多脸观测。优先走多脸桥；平台不支持时回退到单脸 `observe`，
+    /// 保证旧系统与旧桥仍可用。返回逐脸的眼部数据与脸框。
+    ///
+    /// # Errors
+    /// 能力不可用、代理形状非法或平台失败时返回稳定错误码。
+    pub fn observe_faces(&self, proxy: &Proxy) -> Result<EyeVision, ServiceError> {
+        let version = Self::version().ok_or(ServiceError::Fault("culling.eye.unavailable"))?;
+        let expected = u64::from(proxy.width)
+            .checked_mul(u64::from(proxy.height))
+            .and_then(|n| n.checked_mul(4));
+        if proxy.width == 0 || proxy.height == 0 || expected != u64::try_from(proxy.rgba.len()).ok()
+        {
+            return Err(ServiceError::Fault("culling.eye.proxy_shape"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut native = vec![
+                NativeFaceEyes {
+                    left: [[0.0; 2]; 6],
+                    right: [[0.0; 2]; 6],
+                    left_precision: 0,
+                    right_precision: 0,
+                    face_confidence: 0.0,
+                    bbox: [0.0; 4],
+                };
+                MAX_FACES as usize
+            ];
+            let mut face_count = 0u32;
+            let mut raw_face_count = 0u32;
+            #[allow(unsafe_code)]
+            let code = unsafe {
+                lc_vision_eye_observe_faces(
+                    proxy.rgba.as_ptr(),
+                    proxy.width,
+                    proxy.height,
+                    native.as_mut_ptr(),
+                    MAX_FACES,
+                    std::ptr::from_mut(&mut face_count),
+                    std::ptr::from_mut(&mut raw_face_count),
+                )
+            };
+            match code {
+                0 => {}
+                1 => return Err(ServiceError::Fault("culling.eye.unavailable")),
+                3 => return Err(ServiceError::Fault("culling.eye.proxy_shape")),
+                _ => return Err(ServiceError::Fault("culling.eye.observe_failed")),
+            }
+            let conv = |pts: &[[f32; 2]; 6]| -> EyeObservation {
+                EyeObservation {
+                    contour: [
+                        (f64::from(pts[0][0]), f64::from(pts[0][1])),
+                        (f64::from(pts[1][0]), f64::from(pts[1][1])),
+                        (f64::from(pts[2][0]), f64::from(pts[2][1])),
+                        (f64::from(pts[3][0]), f64::from(pts[3][1])),
+                        (f64::from(pts[4][0]), f64::from(pts[4][1])),
+                        (f64::from(pts[5][0]), f64::from(pts[5][1])),
+                    ],
+                    precision_available: true,
+                }
+            };
+            let count = (face_count as usize).min(native.len());
+            let faces = native[..count]
+                .iter()
+                .map(|f| FaceEyes {
+                    confidence: f64::from(f.face_confidence),
+                    box_rect: [
+                        f64::from(f.bbox[0]),
+                        f64::from(f.bbox[1]),
+                        f64::from(f.bbox[2]),
+                        f64::from(f.bbox[3]),
+                    ],
+                    left: (f.left_precision != 0).then(|| conv(&f.left)),
+                    right: (f.right_precision != 0).then(|| conv(&f.right)),
+                })
+                .collect();
+            // 首脸用于单脸门兼容；多脸时 left/right 仍只给首脸，逐脸判断走 faces。
+            let first = native.first().filter(|_| raw_face_count == 1);
+            Ok(EyeVision {
+                raw_face_count,
+                face_confidence: first.map_or(0.0, |f| f64::from(f.face_confidence)),
+                left: first
+                    .filter(|f| f.left_precision != 0)
+                    .map(|f| conv(&f.left)),
+                right: first
+                    .filter(|f| f.right_precision != 0)
+                    .map(|f| conv(&f.right)),
+                faces,
+                version,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (version, expected);
+            Err(ServiceError::Fault("culling.eye.unavailable"))
+        }
     }
 }
 
@@ -166,6 +298,7 @@ impl EyeProvider for VisionEyeProvider {
                 face_confidence: f64::from(native.face_confidence),
                 left,
                 right,
+                faces: Vec::new(),
                 version,
             })
         }

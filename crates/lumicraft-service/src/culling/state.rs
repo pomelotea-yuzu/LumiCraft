@@ -64,6 +64,8 @@ pub struct CullingStatus {
     pub group_unavailable: Vec<String>,
     pub result_revision: ResultRevision,
     pub has_result: bool,
+    /// V3-13/3.2：本轮失败/不可用的项数，供「重试未完成」判断与说明；0 表示无失败项。
+    pub failed_count: u32,
 }
 
 /// 一条建议的线上投影（只含稳定码与对端 photo_id）。
@@ -73,6 +75,8 @@ pub struct SuggestionWire {
     pub kind: String,
     pub reason: String,
     pub counterpart: Option<String>,
+    /// V3-13/2.5：闭眼命中的脸框 [x, y, w, h]，供复核定位；无位置为空。
+    pub face_box: Option<[f64; 4]>,
 }
 
 /// 一张照片的检查投影。状态二元组为 (类别, 状态)。
@@ -304,6 +308,44 @@ impl CullingStateMachine {
         true
     }
 
+    /// V3-13/3.1：增量落定单张结果。已存在同 photo_id 则替换，否则追加；推进结果版本。
+    /// 只有当前 run 可落定，迟到 run 无效。用于逐张发布有效结果，前端可在任务进行中看到提示。
+    pub fn settle_incremental(&mut self, run_id: RunId, item: ItemWire) -> bool {
+        if !self.run_is_current(run_id) {
+            return false;
+        }
+        let group = self.active.as_ref().map_or_else(
+            || FrozenGroup {
+                workspace_id: String::new(),
+                binding_generation: 0,
+                photo_ids: Vec::new(),
+            },
+            |r| r.group.clone(),
+        );
+        let revision = self.next_revision();
+        let mut settled = self.settled.take().unwrap_or(Settled {
+            revision,
+            group,
+            items: Vec::new(),
+            invalidated: HashSet::new(),
+        });
+        if let Some(existing) = settled
+            .items
+            .iter_mut()
+            .find(|x| x.photo_id == item.photo_id)
+        {
+            *existing = item;
+        } else {
+            settled.items.push(item);
+        }
+        settled.revision = revision;
+        self.settled = Some(settled);
+        // 增量发布关闭当前投影门与在途页，视图需重新复验以看到新版本。
+        self.projection = None;
+        self.in_flight_page = None;
+        true
+    }
+
     fn next_revision(&mut self) -> ResultRevision {
         self.settled.as_ref().map_or(1, |s| s.revision + 1)
     }
@@ -354,6 +396,16 @@ impl CullingStateMachine {
                 .collect(),
             result_revision: self.settled.as_ref().map_or(0, |s| s.revision),
             has_result: self.settled.is_some(),
+            failed_count: self.settled.as_ref().map_or(0, |s| {
+                s.items
+                    .iter()
+                    .filter(|item| {
+                        item.states
+                            .iter()
+                            .any(|(_, state)| matches!(state.as_str(), "failed" | "unavailable"))
+                    })
+                    .count() as u32
+            }),
         })
     }
 
@@ -388,8 +440,19 @@ impl CullingStateMachine {
         true
     }
 
-    /// 按有效视图取一页（每页最多 `page_size`，单页在途）。
+    /// 按有效视图取第一页（兼容旧调用）。
     pub fn take_page(&mut self, view: &CullingView, page_size: usize) -> Option<CullingPage> {
+        self.take_page_from(view, page_size, 0)
+    }
+
+    /// V3-13/3.3：按可见成员偏移分批取页。单页在途与投影门约束不变；
+    /// offset 超出结果数返回空页且 `last=true`。结果修订推进后视图绑定失效，旧偏移不覆盖新结果。
+    pub fn take_page_from(
+        &mut self,
+        view: &CullingView,
+        page_size: usize,
+        offset: usize,
+    ) -> Option<CullingPage> {
         // 必须是当前投影门、同一视图、未过期的版本。
         let gate = self.projection.as_ref()?;
         if gate.run_id != view.run_id
@@ -402,7 +465,7 @@ impl CullingStateMachine {
             return None; // 单页在途
         }
         let settled = self.settled.as_ref()?;
-        let start = 0usize; // 视图每次复验后从第一页重新取，避免跳过失效后的新结果。
+        let start = offset.min(settled.items.len());
         let end = (start + page_size).min(settled.items.len());
         let items = settled.items[start..end].to_vec();
         let token = self.next_page;
@@ -418,6 +481,54 @@ impl CullingStateMachine {
         })
     }
 
+    /// V3-13/3.3：按可见成员 ID 列表取一页（分批，单页在途）。
+    /// 只返回当前结果中存在于 `ids` 的条目，顺序遵循 `ids`（本轮浏览顺序）；
+    /// 被筛选隐藏的成员自然不进入。版本/视图门与偏移取页一致。
+    pub fn take_page_for_ids(
+        &mut self,
+        view: &CullingView,
+        ids: &[String],
+        offset: usize,
+        page_size: usize,
+    ) -> Option<CullingPage> {
+        let gate = self.projection.as_ref()?;
+        if gate.run_id != view.run_id
+            || gate.view_epoch != view.view_epoch
+            || gate.result_revision != view.result_revision
+        {
+            return None;
+        }
+        if self.in_flight_page.is_some() {
+            return None;
+        }
+        let settled = self.settled.as_ref()?;
+        // 按 ids（本轮浏览顺序）逐项取，而不是按 settled 存储顺序过滤。
+        let visible: Vec<ItemWire> = ids
+            .iter()
+            .filter_map(|id| {
+                settled
+                    .items
+                    .iter()
+                    .find(|item| item.photo_id == *id)
+                    .cloned()
+            })
+            .collect();
+        let start = offset.min(visible.len());
+        let end = (start + page_size).min(visible.len());
+        let items = visible[start..end].to_vec();
+        let token = self.next_page;
+        self.next_page = self.next_page.wrapping_add(1);
+        self.in_flight_page = Some((token, view.view_epoch));
+        Some(CullingPage {
+            run_id: view.run_id,
+            view_epoch: view.view_epoch,
+            result_revision: settled.revision,
+            page_token: token,
+            last: end >= visible.len(),
+            items,
+        })
+    }
+
     /// 按原票 ACK 一页（无论采用还是丢弃，实际收取后都归还单页在途）。
     pub fn ack_page(&mut self, token: u64) -> bool {
         if self.in_flight_page.is_some_and(|(t, _)| t == token) {
@@ -426,6 +537,13 @@ impl CullingStateMachine {
         } else {
             false
         }
+    }
+
+    /// V3-13/R1：同来源进修图只收起展示。关闭投影门与在途页，但保留活动 run、
+    /// 结果修订、已接受意图与取消水位，返回时可用同一 run 重新复验展示。
+    pub fn suspend_display(&mut self) {
+        self.projection = None;
+        self.in_flight_page = None;
     }
 
     /// 显式停止（无更多意图跟进时清空活动 run）。
@@ -465,6 +583,7 @@ pub fn item_wire(
                 kind: s.kind.as_str().to_string(),
                 reason: s.reason.to_string(),
                 counterpart: s.counterpart,
+                face_box: s.face_box,
             })
             .collect(),
         states: states
@@ -618,6 +737,56 @@ mod tests {
     }
 
     #[test]
+    fn incremental_settle_publishes_partial_and_counts_failed() {
+        // V3-13/3.1/3.2：逐张增量落定推进版本，失败项计入待重试数。
+        let mut m = CullingStateMachine::default();
+        let intent = m.alloc_intent();
+        let run = m
+            .accept(CullingIntent {
+                intent,
+                group: group("w1"),
+                refresh: false,
+            })
+            .unwrap()
+            .run_id;
+        let mut ok = item("a");
+        ok.states = vec![("all".into(), "completed".into())];
+        let mut bad = item("b");
+        bad.states = vec![("all".into(), "failed".into())];
+        assert!(m.settle_incremental(run, ok));
+        assert_eq!(m.status().unwrap().result_revision, 1);
+        assert!(m.settle_incremental(run, bad));
+        assert_eq!(m.status().unwrap().result_revision, 2);
+        let status = m.status().unwrap();
+        assert_eq!(status.failed_count, 1);
+        assert!(status.has_result);
+        // 迟到 run 不能增量落定。
+        assert!(!m.settle_incremental(run + 9, item("x")));
+    }
+
+    #[test]
+    fn page_for_ids_respects_visible_order_and_offset() {
+        // V3-13/3.3：按可见成员 ID 分批取页，隐藏项不进入，偏移翻页按可见顺序。
+        let mut m = CullingStateMachine::default();
+        let (_, v) = settle_view(&mut m); // items: a, b
+        let ids = vec!["b".to_string(), "a".to_string()]; // 当前可见顺序反转
+        let p1 = m.take_page_for_ids(&v, &ids, 0, 1).unwrap();
+        assert_eq!(p1.items[0].photo_id, "b");
+        assert!(!p1.last);
+        assert!(m.ack_page(p1.page_token));
+        let p2 = m.take_page_for_ids(&v, &ids, 1, 1).unwrap();
+        assert_eq!(p2.items[0].photo_id, "a");
+        assert!(p2.last);
+        assert!(m.ack_page(p2.page_token));
+
+        // 隐藏项 a 后，可见只剩 b，偏移 1 越界返回空且 last。
+        let only_b = vec!["b".to_string()];
+        let empty = m.take_page_for_ids(&v, &only_b, 1, 1).unwrap();
+        assert_eq!(empty.items, Vec::new());
+        assert!(empty.last);
+    }
+
+    #[test]
     fn single_page_in_flight_and_ack_by_token() {
         let mut m = CullingStateMachine::default();
         let (_, v) = settle_view(&mut m);
@@ -627,6 +796,28 @@ mod tests {
         assert!(!m.ack_page(p1.page_token), "重复 ACK 不改变");
         let p2 = m.take_page(&v, 1).unwrap();
         assert_ne!(p2.page_token, p1.page_token);
+    }
+
+    #[test]
+    fn suspend_display_keeps_run_and_result_for_return() {
+        // V3-13/R1：同来源进修图只收起展示，返回可用同一 run 重新复验。
+        let mut m = CullingStateMachine::default();
+        let (run, v1) = settle_view(&mut m);
+        let page = m.take_page(&v1, 8).unwrap();
+        assert!(m.ack_page(page.page_token));
+
+        m.suspend_display();
+        let status = m.status().unwrap();
+        assert_eq!(status.run_id, run);
+        assert!(status.has_result, "进修图不丢结果");
+        assert!(m.run_is_current(run), "活动轮仍在");
+        // 收起期间旧投影门关闭。
+        assert!(m.take_page(&v1, 8).is_none());
+        // 返回重新 begin_view：同一 run、同一结果版本可复验取页。
+        let v2 = m.begin_view(run).unwrap();
+        assert_eq!(v2.result_revision, v1.result_revision);
+        assert!(m.authorize_view(&v2, v2.result_revision));
+        assert_eq!(m.take_page(&v2, 8).unwrap().items.len(), 2);
     }
 
     #[test]
