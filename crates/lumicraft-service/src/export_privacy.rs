@@ -43,7 +43,7 @@ impl PhotoTag {
 }
 
 /// 隐私策略：默认移除全部；可显式选择保留白名单中的若干项。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacySpec {
     /// 保留的拍摄参数；空集合表示移除全部来源元数据。

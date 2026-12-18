@@ -1341,6 +1341,7 @@ mod c31_tiled_tests {
             format: OutputFormat::Png,
             size: OutputSize::Original,
             target: d.join("frozen-out.png"),
+            privacy: crate::export_privacy::PrivacySpec::default(),
         };
 
         // 预热：先在票的源上渲染一次（制造工作图与块缓存暖态）。

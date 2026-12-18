@@ -364,7 +364,23 @@ impl<W: Write> PngRowWriter<W> {
     /// # Errors
     ///
     /// 尺寸为 0 或写头失败。
-    pub fn new(mut writer: W, width: u32, height: u32, opaque: bool) -> Result<Self, IoError> {
+    pub fn new(writer: W, width: u32, height: u32, opaque: bool) -> Result<Self, IoError> {
+        Self::new_with_exif(writer, width, height, opaque, None)
+    }
+
+    /// V3-10：带可选最小 EXIF（TIFF 字节）的构造器。eXIf 块写在 IHDR 之后、
+    /// 颜色块之前；`None` 时字节与 [`Self::new`] 完全一致。
+    ///
+    /// # Errors
+    ///
+    /// 尺寸为 0 或写头失败。
+    pub fn new_with_exif(
+        mut writer: W,
+        width: u32,
+        height: u32,
+        opaque: bool,
+        exif_tiff: Option<&[u8]>,
+    ) -> Result<Self, IoError> {
         if width == 0 || height == 0 {
             return Err(encode_failed("输出尺寸为 0"));
         }
@@ -379,8 +395,11 @@ impl<W: Write> PngRowWriter<W> {
         ihdr.push(8);
         ihdr.push(if opaque { 2 } else { 6 });
         ihdr.extend_from_slice(&[0, 0, 0]);
+        write_chunk_to(&mut writer, *b"IHDR", &ihdr).map_err(|e| sink_io_error(&e))?;
+        if let Some(tiff) = exif_tiff {
+            write_chunk_to(&mut writer, *b"eXIf", tiff).map_err(|e| sink_io_error(&e))?;
+        }
         for (kind, data) in [
-            (*b"IHDR", &ihdr[..]),
             (*b"sRGB", &[1u8][..]),
             (*b"gAMA", &45_454u32.to_be_bytes()[..]),
             (*b"cHRM", &srgb_chrm()[..]),

@@ -233,6 +233,8 @@ pub struct ExportTicket {
     pub target: PathBuf,
     /// 准备失败原因（稳定码）。有值的项不会被派工，重试也不可用。
     pub prepare_failure: Option<String>,
+    /// V3-10：接纳时冻结的导出隐私白名单；执行时只保留其中列出的拍摄参数。
+    pub privacy: crate::export_privacy::PrivacySpec,
 }
 
 /// 一项的终态。
@@ -376,6 +378,8 @@ pub struct RetiredTicket {
     pub file_name: String,
     pub target: PathBuf,
     pub attempt: u64,
+    /// V3-10：续跑/重试时保留接纳时的隐私白名单。
+    pub privacy: crate::export_privacy::PrivacySpec,
 }
 
 #[derive(Debug)]
@@ -648,6 +652,7 @@ pub(super) fn failed_ticket(
         file_name,
         target: PathBuf::new(),
         prepare_failure: Some(reason),
+        privacy: req.privacy.clone().unwrap_or_default(),
     }
 }
 

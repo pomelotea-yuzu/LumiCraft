@@ -138,6 +138,7 @@ fn unsettled_intent_survives_reopen_and_is_read_only() {
         staging_name: "pending.stage".into(),
         digest_hex: digest,
         bytes: std::fs::metadata(&target).unwrap().len(),
+        digest_kind: lumicraft_io::publish_journal::DigestKind::Limited,
     };
     journal.mark_in_flight(&intent.key).unwrap();
     journal.begin(&intent).unwrap();
@@ -313,4 +314,84 @@ fn crash_after_link_reopen_reconciles_to_published() {
     let again = reopened.reconcile_publishes().unwrap();
     assert!(again.is_empty(), "结案后无未闭环项");
     reopened.close_archive().unwrap();
+}
+
+#[test]
+fn v310_full_digest_detects_same_size_tail_change() {
+    // 构造一个大于限长窗口（1 MiB）的文件，只在尾部之外改动一个字节，
+    // 限长摘要看不出差异，全摘要必须能识别。
+    let root = temp_dir("tail");
+    let target = root.join("out.bin");
+    let mut bytes = vec![0x11u8; 1024 * 1024 + 64];
+    std::fs::write(&target, &bytes).unwrap();
+    let limited = PublishJournal::digest_of(&target).unwrap();
+    let full = lumicraft_io::publish_journal::digest_of_kind(
+        &target,
+        lumicraft_io::publish_journal::DigestKind::Full,
+    )
+    .unwrap();
+    assert_ne!(limited, full, "本夹具两种摘要应不同");
+
+    // 改动只在 VERIFY_LIMIT 之后：长度不变、限长摘要不变。
+    bytes[1024 * 1024 + 32] = 0x22;
+    std::fs::write(&target, &bytes).unwrap();
+    assert_eq!(
+        PublishJournal::digest_of(&target).unwrap(),
+        limited,
+        "限长摘要看不到尾部变化"
+    );
+    assert_ne!(
+        lumicraft_io::publish_journal::digest_of_kind(
+            &target,
+            lumicraft_io::publish_journal::DigestKind::Full,
+        )
+        .unwrap(),
+        full,
+        "全摘要应识别尾部变化"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v310_full_digest_intent_roundtrip_and_verify() {
+    let root = temp_dir("verify-full");
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&ws).unwrap();
+    let journal = service.publish_journal().unwrap();
+
+    let target = ws.join("published.png");
+    let bytes = {
+        let mut out = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(32, 24)
+            .write_to(&mut out, ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    };
+    std::fs::write(&target, &bytes).unwrap();
+    let digest = lumicraft_io::publish_journal::digest_of_kind(
+        &target,
+        lumicraft_io::publish_journal::DigestKind::Full,
+    )
+    .unwrap();
+    let intent = PublishIntent {
+        key: service.next_publish_key(),
+        target: target.clone(),
+        staging_name: "published.stage".into(),
+        digest_hex: digest,
+        bytes: bytes.len() as u64,
+        digest_kind: lumicraft_io::publish_journal::DigestKind::Full,
+    };
+    journal.begin(&intent).unwrap();
+    assert!(journal.verify_target(&intent), "原文应可核对");
+
+    // 同大小但内容变化：全摘要核对失败。
+    let mut modified = bytes.clone();
+    let last = modified.len() - 1;
+    modified[last] ^= 0xFF;
+    std::fs::write(&target, &modified).unwrap();
+    assert!(!journal.verify_target(&intent), "同大小改动应被全摘要拒绝");
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

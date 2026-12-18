@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createWorkspaceState } from "./workspace_ui.js";
 import {
+  buildExportOptions,
   buildExportRequest,
   buildManifestExportRequest,
+  resolveExportSize,
   buildManifestRequest,
   canSubmitExport,
   confirmButtonLabel,
@@ -253,4 +255,39 @@ test("C22-03 星标代次变化使旧面板与旧清单过期", () => {
   assert.equal(manifestStale(manifest, fresh, "stars"), true, "旧代次清单不得提交");
   manifest.starGeneration = 3;
   assert.equal(manifestStale(manifest, fresh, "stars"), false);
+});
+
+test("V3-10 export options carry naming, privacy whitelist and long edge", () => {
+  const read = {
+    radio: () => "sequence",
+    value: (id) => (id === "export-naming-prefix" ? "trip_" : "2400"),
+    checked: (id) => id === "export-privacy-shutter" || id === "export-privacy-iso",
+  };
+  const options = buildExportOptions(read);
+  assert.deepEqual(options.privacy, { keep: ["shutter", "iso"] });
+  assert.deepEqual(options.naming, {
+    mode: "sequence",
+    prefix: "trip_",
+    suffix: "",
+    start: 1,
+    digits: 3,
+  });
+  assert.deepEqual(resolveExportSize("original", "2400"), { maxLongEdge: 2400 });
+  assert.equal(resolveExportSize("original", ""), "original");
+  assert.equal(resolveExportSize("fit2048", "abc"), "fit2048");
+});
+
+test("V3-10 option-free builders stay compatible (default strip-all)", () => {
+  const captured = {
+    workspaceId: "w1",
+    currentId: "p1",
+    session: 5,
+    baseRevision: 2,
+    variant: null,
+    selected: [],
+    entries: [{ photoId: "p1" }],
+  };
+  const req = buildExportRequest(captured, "current", "png", "original", "/tmp/out");
+  assert.equal(req.privacy, undefined);
+  assert.equal(req.naming, undefined);
 });

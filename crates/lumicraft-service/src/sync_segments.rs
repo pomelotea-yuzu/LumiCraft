@@ -50,6 +50,113 @@ pub struct SegmentSyncOutcome {
     pub skips: Vec<SegmentSkip>,
 }
 
+/// 按参考构图把源裁框映射到目标网格。返回 `None` 表示网格不相容或校验失败。
+///
+/// 步骤：方向一致 + 高等比换算（四舍五入）落在目标高 → 用参考构图算源/目标 G →
+/// 四边按 G 相对位置映射取整 → 用同一构图校验裁框在目标 G 内合法。
+enum GeometryMap {
+    /// 网格相容，裁框按相对位置映射后的结果（`None` 表示源本就无裁框）。
+    Compatible(Option<lumicraft_core::CropRect>),
+    /// 网格不相容或校验失败。
+    Incompatible,
+}
+
+fn map_geometry(
+    source: &EditDocument,
+    source_extent: (u32, u32),
+    target_extent: (u32, u32),
+) -> GeometryMap {
+    use lumicraft_core::{Extent, FrameGeometry};
+
+    let (sw, sh) = source_extent;
+    let (tw, th) = target_extent;
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return GeometryMap::Incompatible;
+    }
+    let direction = |w: u32, h: u32| -> u8 {
+        if w > h {
+            1
+        } else if h > w {
+            2
+        } else {
+            0
+        }
+    };
+    if direction(sw, sh) != direction(tw, th) {
+        return GeometryMap::Incompatible;
+    }
+    // 高等比换算：round(sh * tw / sw) 须等于目标高。
+    let scaled = (u64::from(sh) * u64::from(tw) + u64::from(sw / 2)) / u64::from(sw);
+    if scaled != u64::from(th) {
+        return GeometryMap::Incompatible;
+    }
+    // 用参考构图（源 framing + frame_extras）计算两张图的裁框网格 G。
+    let Some(src_geom) = FrameGeometry::grid_of_extras(
+        Extent::new(sw, sh),
+        source.framing,
+        source.frame_extras.clone(),
+    )
+    .ok() else {
+        return GeometryMap::Incompatible;
+    };
+    let Some(dst_geom) = FrameGeometry::grid_of_extras(
+        Extent::new(tw, th),
+        source.framing,
+        source.frame_extras.clone(),
+    )
+    .ok() else {
+        return GeometryMap::Incompatible;
+    };
+    let src_grid = src_geom.grid();
+    let dst_grid = dst_geom.grid();
+    let Some(crop) = source.crop else {
+        // 源没有裁框：整组构图（旋转/变换/空白策略）仍可直接复制。
+        return GeometryMap::Compatible(None);
+    };
+    // 四边按 G 的相对位置映射：左/右比例乘目标宽、上/下比例乘目标高，四舍五入。
+    let map = |value: u32, span: u32, target_span: u32| -> u32 {
+        if span == 0 {
+            return 0;
+        }
+        let scaled =
+            (u64::from(value) * u64::from(target_span) + u64::from(span / 2)) / u64::from(span);
+        u32::try_from(scaled.min(u64::from(target_span))).unwrap_or(target_span)
+    };
+    let x = map(crop.x, src_grid.width, dst_grid.width);
+    let y = map(crop.y, src_grid.height, dst_grid.height);
+    let right = map(
+        crop.x.saturating_add(crop.width),
+        src_grid.width,
+        dst_grid.width,
+    );
+    let bottom = map(
+        crop.y.saturating_add(crop.height),
+        src_grid.height,
+        dst_grid.height,
+    );
+    let mapped = lumicraft_core::CropRect {
+        x,
+        y,
+        width: right.saturating_sub(x),
+        height: bottom.saturating_sub(y),
+    };
+    if mapped.width == 0 || mapped.height == 0 {
+        return GeometryMap::Incompatible;
+    }
+    // 用同一构图校验裁框在目标 G 内合法（有效区与空白策略一致）。
+    let Some(checked) = FrameGeometry::new_extras(
+        Extent::new(tw, th),
+        source.framing,
+        Some(mapped),
+        source.frame_extras.clone(),
+    )
+    .ok() else {
+        return GeometryMap::Incompatible;
+    };
+    let _ = checked;
+    GeometryMap::Compatible(Some(mapped))
+}
+
 /// 把源段的手动项与构图合并到目标候选。两个 extent 都是按文件方向校正后的有效尺寸。
 #[must_use]
 pub fn merge_segments(
@@ -95,30 +202,19 @@ pub fn merge_segments(
         if !source_geometry_nonneutral {
             skips.push(SegmentSkip::GeometryNeutral);
         } else {
-            // 保守网格兼容（设计 §2、审阅 R3）：按文件方向校正后的未裁网格，
-            // 横／竖／方三类方向须一致，且源网格高等比换算到目标宽度后须精确落在
-            // 目标高度（不放大、不产生半像素）。满足才把 framing/crop/frame_extras
-            // 作为一组复制；任一条不满足，保留目标整套构图并列原因。
-            let (sw, sh) = source_extent;
-            let (tw, th) = target_extent;
-            let kind_of = |w: u32, h: u32| {
-                if w > h {
-                    1u8
-                } else if h > w {
-                    2u8
-                } else {
-                    0u8
+            // 网格兼容与裁框映射（设计 §2、审阅 R3）：
+            // 1) 按文件方向校正后的未裁网格，横/竖/方三类方向须一致；
+            // 2) 源高按目标宽等比换算并四舍五入，须等于目标高（半像素容差内）；
+            // 3) 用同一构图（源的 framing + frame_extras）算两张图的裁框网格 G，
+            //    源裁框四边按 G 的相对位置映射到目标 G，取整后用同一构图校验有效区。
+            // 任一条不满足，保留目标整套构图并列出原因。
+            match map_geometry(source, source_extent, target_extent) {
+                GeometryMap::Compatible(candidate) => {
+                    out.framing = source.framing;
+                    out.frame_extras = source.frame_extras.clone();
+                    out.crop = candidate;
                 }
-            };
-            let direction_ok = kind_of(sw, sh) == kind_of(tw, th);
-            let scaled_height = (u64::from(sh) * u64::from(tw)).checked_div(u64::from(sw));
-            let scale_ok = scaled_height == Some(u64::from(th));
-            if direction_ok && scale_ok && sw != 0 {
-                out.framing = source.framing;
-                out.crop = source.crop;
-                out.frame_extras = source.frame_extras.clone();
-            } else {
-                skips.push(SegmentSkip::GridMismatch);
+                GeometryMap::Incompatible => skips.push(SegmentSkip::GridMismatch),
             }
         }
     }
@@ -244,5 +340,70 @@ mod tests {
         );
         assert!(outcome.changed);
         assert_eq!(outcome.document.framing.angle_tenths, 30);
+    }
+    #[test]
+    fn geometry_maps_crop_by_relative_position_across_sizes() {
+        use lumicraft_core::CropRect;
+        let mut source = EditDocument::baseline();
+        source.crop = Some(CropRect {
+            x: 100,
+            y: 50,
+            width: 200,
+            height: 100,
+        });
+        let target = EditDocument::baseline();
+        // 源 400x200 → 目标 800x400，同比例；裁框应按相对位置翻倍。
+        let outcome = merge_segments(
+            &target,
+            &source,
+            SourceKind::Ordinary,
+            (400, 200),
+            (800, 400),
+            SegmentSyncOptions {
+                raw_develop: false,
+                geometry: true,
+            },
+        );
+        assert!(outcome.changed);
+        assert_eq!(
+            outcome.document.crop,
+            Some(CropRect {
+                x: 200,
+                y: 100,
+                width: 400,
+                height: 200,
+            })
+        );
+    }
+
+    #[test]
+    fn geometry_rejects_mismatched_direction() {
+        use lumicraft_core::CropRect;
+        let mut source = EditDocument::baseline();
+        source.framing = Framing {
+            quarter_turns: 0,
+            angle_tenths: 10,
+        };
+        source.crop = Some(CropRect {
+            x: 10,
+            y: 10,
+            width: 80,
+            height: 80,
+        });
+        let target = EditDocument::baseline();
+        // 源横、目标竖：方向不一致，保留目标。
+        let outcome = merge_segments(
+            &target,
+            &source,
+            SourceKind::Ordinary,
+            (400, 200),
+            (200, 400),
+            SegmentSyncOptions {
+                raw_develop: false,
+                geometry: true,
+            },
+        );
+        assert!(!outcome.changed);
+        assert!(outcome.skips.contains(&SegmentSkip::GridMismatch));
     }
 }

@@ -25,6 +25,30 @@ const SETTLE_SUFFIX: &str = ".settled";
 /// 摘要最多读取这么多元数据之后的字节，避免把整个私有成片读进内存。
 const VERIFY_LIMIT: u64 = 1024 * 1024;
 
+/// 摘要口径。旧记录只有限长摘要；V3-10 队列用全文件摘要，能识别只在尾部变化的同大小成片。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestKind {
+    Limited,
+    Full,
+}
+
+impl DigestKind {
+    fn as_code(self) -> &'static str {
+        match self {
+            Self::Limited => "limited",
+            Self::Full => "full",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "limited" => Some(Self::Limited),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 fn io_error(code: IoErrorCode) -> IoError {
     IoError::new(Stage::Publish, code)
 }
@@ -42,6 +66,8 @@ pub struct PublishIntent {
     pub digest_hex: String,
     /// 成片字节数。
     pub bytes: u64,
+    /// 摘要口径：旧记录为 `Limited`，V3-10 导出队列为 `Full`。
+    pub digest_kind: DigestKind,
 }
 
 /// 发布终态。
@@ -288,9 +314,12 @@ impl PublishJournal {
         if meta.len() != intent.bytes {
             return false;
         }
-        let digest = match limited_digest(target) {
-            Ok(digest) => digest,
-            Err(_) => return false,
+        let digest = match intent.digest_kind {
+            DigestKind::Limited => limited_digest(target),
+            DigestKind::Full => full_digest(target),
+        };
+        let Ok(digest) = digest else {
+            return false;
         };
         digest == intent.digest_hex
     }
@@ -342,6 +371,41 @@ fn limited_digest(path: &Path) -> Result<String, IoError> {
     Ok(hex_encode(&hash.finalize()))
 }
 
+/// V3-10：流式全文件 SHA-256。只按固定缓冲读，不把整张成片驻留内存；
+/// 能识别同大小但尾部字节不同的文件。
+///
+/// # Errors
+///
+/// 文件不可读或读取失败。
+fn full_digest(path: &Path) -> Result<String, IoError> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path).map_err(|_| io_error(IoErrorCode::DiskWriteFailed))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hash = Sha256::new();
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|_| io_error(IoErrorCode::DiskWriteFailed))?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buf[..read]);
+    }
+    Ok(hex_encode(&hash.finalize()))
+}
+
+/// 按指定口径对成片做摘要，供构造发布意图。
+///
+/// # Errors
+///
+/// 文件不可读或读取失败。
+pub fn digest_of_kind(path: &Path, kind: DigestKind) -> Result<String, IoError> {
+    match kind {
+        DigestKind::Limited => limited_digest(path),
+        DigestKind::Full => full_digest(path),
+    }
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -359,26 +423,38 @@ fn encode_intent(intent: &PublishIntent) -> Result<String, IoError> {
         return Err(io_error(IoErrorCode::InvalidValue));
     }
     Ok(format!(
-        "{}\t{}\t{}\t{}\t{}\n",
-        intent.key, target, intent.staging_name, intent.digest_hex, intent.bytes
+        "{}\t{}\t{}\t{}\t{}\t{}\n",
+        intent.key,
+        target,
+        intent.staging_name,
+        intent.digest_hex,
+        intent.bytes,
+        intent.digest_kind.as_code()
     ))
 }
 
 fn decode_intent(text: &str) -> Result<PublishIntent, IoError> {
     let line = text.trim_end_matches('\n');
     let parts: Vec<&str> = line.split('\t').collect();
-    if parts.len() != 5 {
+    // 5 段是旧格式（限长摘要）；6 段是 V3-10 全摘要格式。两者都读得出。
+    if parts.len() != 5 && parts.len() != 6 {
         return Err(io_error(IoErrorCode::InvalidValue));
     }
     let bytes = parts[4]
         .parse::<u64>()
         .map_err(|_| io_error(IoErrorCode::InvalidValue))?;
+    let digest_kind = if parts.len() == 6 {
+        DigestKind::parse(parts[5]).ok_or_else(|| io_error(IoErrorCode::InvalidValue))?
+    } else {
+        DigestKind::Limited
+    };
     Ok(PublishIntent {
         key: parts[0].to_string(),
         target: PathBuf::from(parts[1]),
         staging_name: parts[2].to_string(),
         digest_hex: parts[3].to_string(),
         bytes,
+        digest_kind,
     })
 }
 
@@ -423,6 +499,7 @@ mod tests {
             staging_name: format!("{key}.png"),
             digest_hex: digest(bytes),
             bytes: bytes.len() as u64,
+            digest_kind: DigestKind::Full,
         }
     }
 

@@ -4140,6 +4140,8 @@ pub struct FrozenExport {
     pub format: OutputFormat,
     pub size: OutputSize,
     pub target: PathBuf,
+    /// V3-10：接纳时冻结的隐私白名单；执行时按它注入最小 EXIF。
+    pub privacy: export_privacy::PrivacySpec,
 }
 
 /// 准备失败项的票占位源与快照：只满足类型约束，永不被派工。

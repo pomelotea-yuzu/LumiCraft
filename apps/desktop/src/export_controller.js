@@ -2,6 +2,7 @@
 // pendingExport / manifest / 意图号只属于本控制器；页面只提供只读上下文快照。
 // 原生选址期间的迟到回执先核对原意图，才能碰 UI 或发命令。
 import {
+  buildExportOptions,
   buildExportRequest,
   buildManifestExportRequest,
   buildManifestRequest,
@@ -57,6 +58,19 @@ export function createExportController({
   function radioValue(name, fallback) {
     const node = doc.querySelector(`input[name="${name}"]:checked`);
     return node?.value ?? fallback;
+  }
+
+  /** V3-10：从面板控件读取命名/隐私/长边规格。 */
+  function exportOptions() {
+    const read = {
+      radio: (name) => radioValue(name),
+      value: (id) => doc.getElementById(id)?.value ?? "",
+      checked: (id) => doc.getElementById(id)?.checked === true,
+    };
+    const options = buildExportOptions(read);
+    const size = radioValue("export-size", "original");
+    const edge = read.value("export-max-edge");
+    return { options, size: edge.trim() ? { maxLongEdge: Number(edge) } : size };
   }
 
   function bindRadio(name, handler) {
@@ -397,9 +411,10 @@ export function createExportController({
     refreshStart();
     try {
       // 发令前固定不可变摘要；响应按发令意图与批次 ID 归属。
+      const { options, size } = exportOptions();
       const base = scope === "current"
-        ? buildExportRequest(captured, "current", captured.format, radioValue("export-size", "original"), captured.chosenDir)
-        : buildManifestExportRequest(manifest, captured.format, radioValue("export-size", "original"), captured.chosenDir);
+        ? buildExportRequest(captured, "current", captured.format, size, captured.chosenDir, options)
+        : buildManifestExportRequest(manifest, captured.format, size, captured.chosenDir, options);
       if (!base) {
         fail("service.fault.export.empty");
         return;

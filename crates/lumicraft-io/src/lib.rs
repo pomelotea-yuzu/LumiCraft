@@ -10,6 +10,8 @@ pub mod declarations;
 pub mod decode;
 pub mod develop_preset;
 pub mod error;
+/// V3-10 · 导出 EXIF 四字段白名单提取与最小注入。
+pub mod exif;
 pub mod heif;
 pub mod icc;
 pub mod input;

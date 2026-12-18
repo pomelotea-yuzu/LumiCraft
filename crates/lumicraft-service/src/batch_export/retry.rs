@@ -62,6 +62,7 @@ impl EditorService {
                             file_name: ticket.file_name.clone(),
                             target: ticket.target.clone(),
                             attempt: active.attempts.get(&ticket.photo_id).copied().unwrap_or(0),
+                            privacy: ticket.privacy.clone(),
                         })
                         .collect();
                     // UI03 R07/R08：启动失败也保留同批其他有效原票，不因回滚丢失。
@@ -357,6 +358,7 @@ impl EditorService {
             file_name: constraint.file_name,
             target,
             prepare_failure: None,
+            privacy: constraint.privacy.clone(),
         };
         // 不再 retain：整批行都留下，只把所点行恢复到 Pending。
         if let Some(item) = batch.items.iter_mut().find(|i| i.photo_id == photo_id) {
@@ -445,6 +447,7 @@ impl EditorService {
                 file_name: ticket.file_name.clone(),
                 target: ticket.target.clone(),
                 attempt: active.attempts.get(&ticket.photo_id).copied().unwrap_or(0),
+                privacy: ticket.privacy.clone(),
             })
             .collect();
         // UI03 R07：退役重试只重派所点项；同批其他项的有效原票一并带回终态，
@@ -501,6 +504,7 @@ impl EditorService {
                 format: ticket.format,
                 size: ticket.size,
                 target: ticket.target.clone(),
+                privacy: ticket.privacy.clone(),
             },
             cancel,
             || {

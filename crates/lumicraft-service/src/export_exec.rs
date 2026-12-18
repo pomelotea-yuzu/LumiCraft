@@ -8,9 +8,9 @@ use super::export_probe::ExportProbePoint;
 use super::{
     Arc, AtomicBool, BudgetKind, EditorService, ExportResult, ExportTask, FaultPoint, FrozenExport,
     LensSharedFrame, Ordering, OutcomeJournal, OutputFormat, OutputSize, PublishIntent,
-    PublishJournal, PublishSettlement, RenderPlan, RenderTarget, SAMPLES, ServiceError,
-    SourceStages, Staged, TaskClass, TaskPriority, TerminalState, TraceContext,
-    band_from_lens_frame, execute_full_band_with_stages, lock, same_file, to_srgb8,
+    PublishSettlement, RenderPlan, RenderTarget, SAMPLES, ServiceError, SourceStages, Staged,
+    TaskClass, TaskPriority, TerminalState, TraceContext, band_from_lens_frame,
+    execute_full_band_with_stages, lock, same_file, to_srgb8,
 };
 use crate::ResourceBudget;
 use crate::lens::{LensReceipt, LensResultWork, LensTrace, LensWork};
@@ -104,7 +104,11 @@ impl EditorService {
 
         // 有存档才记录；诊断路径（无存档）沿用原发布，但不冒充已记录。
         if let Some(journal) = &journal {
-            let digest = PublishJournal::digest_of(staged.temp_path())?;
+            // V3-10：全文件摘要，能识别同大小但尾部被改动的成片；旧记录按 Limited 读。
+            let digest = lumicraft_io::publish_journal::digest_of_kind(
+                staged.temp_path(),
+                lumicraft_io::publish_journal::DigestKind::Full,
+            )?;
             let bytes = std::fs::metadata(staged.temp_path())
                 .map_err(|_| ServiceError::Fault("publish_metadata"))?
                 .len();
@@ -114,6 +118,7 @@ impl EditorService {
                 staging_name,
                 digest_hex: digest,
                 bytes,
+                digest_kind: lumicraft_io::publish_journal::DigestKind::Full,
             };
             journal.mark_in_flight(&key)?;
             journal.begin(&intent)?;
@@ -299,6 +304,7 @@ impl EditorService {
             (width, height, rows),
             &mut target_file,
             faults,
+            None,
         );
         let _written = match written {
             Ok(bytes) => bytes,
@@ -387,6 +393,35 @@ impl EditorService {
         // C31/T07：冻结票执行同样走单一句柄限读接缝，租约覆盖工作图解码期。
         let (verified, _verify_lease) =
             self.reopen_verified(&frozen.path, frozen.source.identity)?;
+        // V3-10：从冻结原片按白名单提取四项拍摄参数；默认（空白名单）不注入。
+        let exif_kept: Option<lumicraft_io::exif::ShootingMeta> = {
+            let whitelist = lumicraft_io::exif::ExifWhitelist {
+                shutter: frozen
+                    .privacy
+                    .keep
+                    .contains(&crate::export_privacy::PhotoTag::Shutter),
+                aperture: frozen
+                    .privacy
+                    .keep
+                    .contains(&crate::export_privacy::PhotoTag::Aperture),
+                iso: frozen
+                    .privacy
+                    .keep
+                    .contains(&crate::export_privacy::PhotoTag::Iso),
+                focal_length: frozen
+                    .privacy
+                    .keep
+                    .contains(&crate::export_privacy::PhotoTag::FocalLength),
+            };
+            if frozen.privacy.keep.is_empty() {
+                None
+            } else {
+                let source_meta =
+                    lumicraft_io::exif::shooting_meta(verified.bytes()).unwrap_or_default();
+                let kept = whitelist.apply(&source_meta);
+                (!kept.is_empty()).then_some(kept)
+            }
+        };
         let target = frozen.size.render_target();
         // C19-R01：冻结票必须同时移交 C18 本地消费者与 C19 裁切消费者所需附件；
         // 接纳与执行用同一编译契约，执行端不补查档库或活态定位。
@@ -476,7 +511,14 @@ impl EditorService {
                         stages: source_stages.as_ref(),
                     }
                 };
-                self.write_export_bands(frozen.format, &source, band, &mut staged, faults)?;
+                self.write_export_bands(
+                    frozen.format,
+                    &source,
+                    band,
+                    &mut staged,
+                    faults,
+                    exif_kept.as_ref(),
+                )?;
                 receipt
             }
             OutputSize::Fit2048 | OutputSize::MaxLongEdge(_) => {
@@ -512,6 +554,7 @@ impl EditorService {
                         (full.0, full.1, rows),
                         &mut staged,
                         faults,
+                        exif_kept.as_ref(),
                     )?;
                     receipt
                 } else {
@@ -850,14 +893,15 @@ impl EditorService {
         size: (u32, u32, u32),
         target_file: &mut Staged,
         faults: Faults,
+        exif: Option<&lumicraft_io::exif::ShootingMeta>,
     ) -> Result<u64, ServiceError> {
         #[cfg(test)]
         if matches!(source, ExportBands::Lens { .. }) {
             self.probe_wait(ExportProbePoint::LensBeforeEncode);
         }
         match format {
-            OutputFormat::Png => self.write_png_export(source, size, target_file, faults),
-            OutputFormat::Jpeg => self.write_jpeg_export(source, size, target_file, faults),
+            OutputFormat::Png => self.write_png_export(source, size, target_file, faults, exif),
+            OutputFormat::Jpeg => self.write_jpeg_export(source, size, target_file, faults, exif),
         }
     }
 
@@ -893,10 +937,18 @@ impl EditorService {
         size: (u32, u32, u32),
         opaque: bool,
         writer: &mut dyn std::io::Write,
+        exif: Option<&lumicraft_io::exif::ShootingMeta>,
     ) -> Result<(), ServiceError> {
         let (width, height, band) = size;
         source.check_size(width, height)?;
-        let mut png = lumicraft_io::PngRowWriter::new(writer, width, height, opaque)?;
+        let tiff = exif.map(lumicraft_io::exif::build_exif_tiff);
+        let mut png = lumicraft_io::PngRowWriter::new_with_exif(
+            writer,
+            width,
+            height,
+            opaque,
+            tiff.as_deref(),
+        )?;
         let channels = png.channels();
         let mut row = Vec::new();
         let mut y = 0u32;
@@ -930,6 +982,7 @@ impl EditorService {
         size: (u32, u32, u32),
         target_file: &mut Staged,
         faults: lumicraft_io::Faults,
+        exif: Option<&lumicraft_io::exif::ShootingMeta>,
     ) -> Result<u64, ServiceError> {
         let opaque = match source {
             ExportBands::Source { plan, image, .. } => Self::frame_is_opaque(plan, image),
@@ -940,7 +993,7 @@ impl EditorService {
             .try_acquire(BudgetKind::Encode, lumicraft_io::PNG_STREAM_BYTES)?;
         let mut failure: Option<ServiceError> = None;
         let result = target_file.write_with(&faults, |writer| {
-            match Self::stream_png(source, size, opaque, writer) {
+            match Self::stream_png(source, size, opaque, writer, exif) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     failure = Some(error);
@@ -963,6 +1016,7 @@ impl EditorService {
         size: (u32, u32, u32),
         target_file: &mut Staged,
         faults: lumicraft_io::Faults,
+        exif: Option<&lumicraft_io::exif::ShootingMeta>,
     ) -> Result<u64, ServiceError> {
         let (width, height, _) = size;
         let rgb_bytes = u64::from(width)
@@ -973,6 +1027,13 @@ impl EditorService {
         let rgb = Self::frame_rgb8(source, size)?;
         let encoded = lumicraft_io::encode_jpeg_rgb(width, height, &rgb)?;
         drop(rgb);
+        // V3-10：按冻结白名单注入最小 EXIF；None 时字节与既有输出逐字节一致。
+        let encoded = if let Some(meta) = exif {
+            lumicraft_io::exif::inject_jpeg_exif(&encoded, meta)
+                .map_err(|_| ServiceError::Fault("export.exif"))?
+        } else {
+            encoded
+        };
         let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
         let _encoded_lease = self.budget.try_acquire(BudgetKind::Encode, encoded_len)?;
         target_file.write(&encoded, &faults)?;

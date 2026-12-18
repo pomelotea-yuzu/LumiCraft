@@ -337,6 +337,7 @@ impl EditorService {
                 file_name,
                 target: target_path,
                 prepare_failure: None,
+                privacy: req.privacy.clone().unwrap_or_default(),
             });
         }
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
@@ -836,6 +837,7 @@ impl EditorService {
                 file_name,
                 target: target_path,
                 prepare_failure: None,
+                privacy: req.privacy.clone().unwrap_or_default(),
             });
         }
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);

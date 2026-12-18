@@ -76,8 +76,40 @@ export function canSubmitExport(captured, state, chosen) {
   return typeof chosen === "string" && chosen.length > 0;
 }
 
+/**
+ * V3-10：从导出面板的可选控件构造命名与隐私规格。纯函数，便于单测。
+ * `read` 提供 `radio(name)` / `value(id)` / `checked(id)` 三种读取。
+ * 尺寸可由长边输入覆盖 `fit2048`；非法长边交服务端在提交前说明。
+ */
+export function buildExportOptions(read) {
+  const keep = [];
+  for (const [id, tag] of [
+    ["export-privacy-shutter", "shutter"],
+    ["export-privacy-aperture", "aperture"],
+    ["export-privacy-iso", "iso"],
+    ["export-privacy-focal", "focalLength"],
+  ]) {
+    if (read.checked?.(id)) keep.push(tag);
+  }
+  const namingMode = read.radio?.("export-naming") ?? "original";
+  const prefix = read.value?.("export-naming-prefix") ?? "";
+  const naming = namingMode === "sequence"
+    ? { mode: "sequence", prefix, suffix: "", start: 1, digits: 3 }
+    : { mode: "original", prefix, suffix: "" };
+  return { naming, privacy: { keep } };
+}
+
+/** V3-10：长边输入优先于固定档位；空值保留原 size。 */
+export function resolveExportSize(size, maxEdgeInput) {
+  const text = String(maxEdgeInput ?? "").trim();
+  if (!text) return size;
+  const edge = Number(text);
+  if (!Number.isInteger(edge) || edge <= 0) return size;
+  return { maxLongEdge: edge };
+}
+
 /** 构造服务请求：只传 ID 与目录，不传源路径。scope 用 serde 的内部标签形状。 */
-export function buildExportRequest(captured, scope, format, size, directory) {
+export function buildExportRequest(captured, scope, format, size, directory, options) {
   const ids = scopeIds(captured, scope);
   if (!ids.length) return null;
   const req = {
@@ -102,6 +134,8 @@ export function buildExportRequest(captured, scope, format, size, directory) {
     format,
     size,
     targetDir: directory,
+    ...(options?.naming ? { naming: options.naming } : {}),
+    ...(options?.privacy ? { privacy: options.privacy } : {}),
   };
   // 服务端 ExportScope 是 #[serde(tag = "scope")] 内部标签枚举：字段本身必须是对象。
   if (scope === "selected") {
@@ -149,7 +183,7 @@ export function manifestStale(manifest, captured, scope) {
 }
 
 /** 正式接纳只补目录；其余字段全部来自已展示的清单。 */
-export function buildManifestExportRequest(manifest, format, size, directory) {
+export function buildManifestExportRequest(manifest, format, size, directory, options) {
   const rows = manifest?.rows ?? [];
   const selectedIds = rows.map((row) => row.photoId);
   const scope = manifest.scope.scope === "selected"
@@ -172,6 +206,8 @@ export function buildManifestExportRequest(manifest, format, size, directory) {
     size,
     targetDir: directory,
     scope,
+    ...(options?.naming ? { naming: options.naming } : {}),
+    ...(options?.privacy ? { privacy: options.privacy } : {}),
   };
 }
 

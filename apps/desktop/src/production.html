@@ -747,6 +747,26 @@
         <label class="fmt"><span><input type="radio" name="export-size" value="original" checked /> 原尺寸</span><em>不缩</em></label>
         <label class="fmt"><span><input type="radio" name="export-size" value="fit2048" /> 长边 2048</span><em>等比</em></label>
       </div>
+      <!-- V3-10：可设最大长边、命名编号与隐私白名单 -->
+      <div class="dlg-row">
+        <label for="export-max-edge">最大长边</label>
+        <input type="number" id="export-max-edge" min="64" max="16384" step="1" placeholder="留空用所选档位" />
+      </div>
+      <div class="dlg-formats" role="radiogroup" aria-label="命名方式">
+        <label class="fmt"><span><input type="radio" name="export-naming" value="original" checked /> 原文件名</span><em>加前后缀</em></label>
+        <label class="fmt"><span><input type="radio" name="export-naming" value="sequence" /> 连续编号</span><em>按清单顺序</em></label>
+      </div>
+      <div class="dlg-row">
+        <label for="export-naming-prefix">前缀</label>
+        <input type="text" id="export-naming-prefix" placeholder="可留空" />
+      </div>
+      <fieldset class="dlg-formats" aria-label="保留拍摄参数">
+        <legend>元数据（默认移除全部）</legend>
+        <label><input type="checkbox" id="export-privacy-shutter" /> 快门</label>
+        <label><input type="checkbox" id="export-privacy-aperture" /> 光圈</label>
+        <label><input type="checkbox" id="export-privacy-iso" /> ISO</label>
+        <label><input type="checkbox" id="export-privacy-focal" /> 焦距</label>
+      </fieldset>
       <!-- V3-03/4.1：当前一张的 sRGB SDR 成片预览（不写真文件、不模拟 JPEG 压缩） -->
       <div id="export-preview" hidden aria-label="成片预览">
         <div class="export-preview-head"><strong>成片预览</strong><span id="export-preview-meta">sRGB · SDR</span></div>
