@@ -7,14 +7,19 @@ import {
   adoptStatus,
   allocateIntent,
   beginView,
+  anyCheck,
   checkedClean,
+  checksFromFlags,
   computeCullingScope,
   createCullingState,
   defaultCullingScope,
   hideSuggestions,
+  isIgnored,
   markStarted,
   markStopped,
   reasonFor,
+  suggestionKey,
+  toggleIgnored,
 } from "./culling_controller.js";
 
 const startFlow = () => {
@@ -105,6 +110,31 @@ test("V3-13 范围按查询顺序取交集，排除被筛掉的勾选且不自�
   assert.equal(none.count, 0);
   assert.equal(defaultCullingScope(0), "result");
   assert.equal(defaultCullingScope(3), "selected");
+});
+
+test("V3-13 逐项开关与提示忽略/恢复", () => {
+  const checks = checksFromFlags({ blur: true, closed_eyes: true });
+  assert.deepEqual(checks, { blur: true, overexposure: false, similar: false, closed_eyes: true });
+  assert.equal(anyCheck(checks), true);
+  assert.equal(anyCheck(checksFromFlags({})), false);
+
+  const s = { kind: "similar", counterpart: "b" };
+  let st = createCullingState();
+  assert.equal(suggestionKey("a", s), "a|similar|b");
+  assert.equal(isIgnored(st, "a", s), false);
+  st = toggleIgnored(st, "a", s);
+  assert.equal(isIgnored(st, "a", s), true);
+  // 不同对端/不同照片互不影响。
+  assert.equal(isIgnored(st, "a", { kind: "similar", counterpart: "c" }), false);
+  assert.equal(isIgnored(st, "b", s), false);
+  st = toggleIgnored(st, "a", s);
+  assert.equal(isIgnored(st, "a", s), false);
+  // 新一轮重置忽略集合（先登记活动意图再回票）。
+  st = toggleIgnored(st, "a", s);
+  assert.equal(isIgnored(st, "a", s), true);
+  const started = markStarted(st, 9);
+  const restarted = adoptStart(started, 9, { runId: 2, intent: 9 });
+  assert.equal(isIgnored(restarted, "a", s), false);
 });
 
 test("V3-13 点分与下划线原因码都能取到文案", async () => {

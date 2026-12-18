@@ -2,7 +2,7 @@
 // 只在既有卡片上挂建议摘要；星标、勾选、打开与比较按钮保持原样可达。
 // 长理由用 <details> 折叠但可用键盘读取；相似理由显示稳定组内序号。
 
-import { REASON_TEXT, STATE_TEXT, reasonFor } from "./culling_controller.js";
+import { REASON_TEXT, STATE_TEXT, isIgnored, reasonFor } from "./culling_controller.js";
 
 export function createCullingView({
   document: doc,
@@ -16,6 +16,7 @@ export function createCullingView({
   onScope,
   onReview,
   onModels,
+  onToggleIgnore,
 }) {
   const el = {
     open: doc.getElementById("culling-open"),
@@ -32,7 +33,7 @@ export function createCullingView({
   };
   let shown = false;
 
-  function badgeFor(photoId, item) {
+  function badgeFor(photoId, item, state) {
     if (!item) return null;
     const group = readWorkspace();
     const filter = readFilter?.() || "all";
@@ -58,7 +59,30 @@ export function createCullingView({
     const panel = doc.createElement("span");
     panel.className = "culling-reason";
     panel.hidden = true;
-    if (reasonText) panel.textContent = reasonText;
+    // V3-13/3.4：逐条提示可忽略/恢复，仅当前会话有效，不占改标撤回记录。
+    for (const s of item.suggestions || []) {
+      const ignored = isIgnored(state, photoId, s);
+      const row = doc.createElement("span");
+      row.className = "culling-suggestion-row";
+      const text = doc.createElement("span");
+      text.textContent = ignored
+        ? `${REASON_TEXT[s.reason] || s.kind}（已忽略）`
+        : REASON_TEXT[s.reason] || s.kind;
+      row.append(text);
+      if (onToggleIgnore) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = "culling-ignore";
+        btn.textContent = ignored ? "恢复" : "忽略";
+        btn.setAttribute("aria-label", `${ignored ? "恢复" : "忽略"}提示：${REASON_TEXT[s.reason] || s.kind}`);
+        btn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          onToggleIgnore(photoId, s);
+        });
+        row.append(btn);
+      }
+      panel.append(row);
+    }
     toggle.addEventListener("click", (event) => {
       event.stopPropagation(); // 点徽标不冒泡成「打开这张」
       panel.hidden = !panel.hidden;
@@ -89,7 +113,7 @@ export function createCullingView({
     if (!state.visible) return;
     for (const card of el.gridSlot.querySelectorAll("[data-photo-card]")) {
       const id = card.dataset.photoCard;
-      const badge = badgeFor(id, state.suggestions?.[id]);
+      const badge = badgeFor(id, state.suggestions?.[id], state);
       if (badge) card.append(badge);
     }
   }

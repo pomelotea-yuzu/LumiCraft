@@ -871,6 +871,10 @@
 #culling-scope { display: inline-flex; gap: 2px; }
 #culling-scope button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 #culling-scope-note { color: var(--muted); }
+#culling-checks { display: inline-flex; gap: 8px; align-items: center; }
+#culling-checks label { display: inline-flex; gap: 2px; align-items: center; }
+.culling-suggestion-row { display: flex; gap: 6px; align-items: center; justify-content: space-between; }
+.culling-ignore { font-size: 10px; padding: 0 4px; cursor: pointer; }
 
 /* V3-13 · 本机模型页 */
 #model-dialog { display: none; position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.5); }
@@ -883,6 +887,8 @@
 .model-detail { font-size: 11px; color: var(--muted); }
 .model-reason { font-size: 10px; color: var(--muted); }
 #model-search { flex: 1 1 200px; min-width: 140px; }
+#model-downloads { margin: 8px 0; }
+.model-download-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11px; }
 
 /* V3-06 · 选片查询/标记/多图比较/组图 */
 #curation-bar, #mark-bar, #multi-compare-bar {
@@ -929,10 +935,15 @@
 #photo-set-page { color: var(--muted); font-size: 12px; padding: 4px 0; }
 .compare-slot-image {
   flex: 1 1 auto; min-height: 120px; display: flex; align-items: center; justify-content: center;
-  background: var(--bg-2, #000); border-radius: 3px; overflow: hidden;
+  background: var(--bg-2, #000); border-radius: 3px; overflow: hidden; position: relative;
 }
 .compare-slot-image img { width: 100%; height: 100%; object-fit: contain; }
 .compare-slot-image .thumb-placeholder { color: var(--muted); font-size: 11px; }
+/* V3-13/2.5：闭眼命中脸框叠加（Vision 原点左下已在纯逻辑换算到显示原点左上）。 */
+.compare-face-box {
+  position: absolute; box-sizing: border-box; border: 2px solid #e04b4b;
+  background: rgba(224, 75, 75, 0.12); border-radius: 2px; pointer-events: none;
+}
 /* hidden 属性必须覆盖 flex 布局（UA 的 [hidden]{display:none} 会被 display:flex 盖掉）。 */
 #curation-bar[hidden], #mark-bar[hidden], #multi-compare-bar[hidden], #multi-compare-slots[hidden],
 #photo-set-dialog[hidden], #photo-set-edit-dialog[hidden],

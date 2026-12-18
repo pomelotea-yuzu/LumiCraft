@@ -241,6 +241,12 @@
             <button id="culling-scope-result" aria-pressed="true">当前结果</button>
           </span>
           <span id="culling-scope-note" aria-live="polite"></span>
+          <span id="culling-checks" role="group" aria-label="检查项目">
+            <label><input type="checkbox" class="culling-check" data-check="blur" checked /> 清晰</label>
+            <label><input type="checkbox" class="culling-check" data-check="overexposure" checked /> 过曝</label>
+            <label><input type="checkbox" class="culling-check" data-check="similar" checked /> 相似</label>
+            <label><input type="checkbox" class="culling-check" data-check="closed_eyes" checked /> 闭眼</label>
+          </span>
           <button id="culling-refresh" hidden>重查</button>
           <button id="culling-stop" hidden>停止</button>
           <button id="culling-hide" hidden>隐藏建议</button>
@@ -1020,6 +1026,14 @@
         <button id="model-filter-missing" aria-pressed="false">只看缺失</button>
       </div>
       <div id="model-list" role="list" aria-live="polite"></div>
+      <!-- V3-13/1.3：可选下载项；清单未核准时服务明确拒绝，不冒充下载成功。 -->
+      <div id="model-downloads" aria-live="polite">
+        <div class="model-download-row">
+          <span>选择天空模型（可选，MIT）</span>
+          <button id="model-sky-prepare">备齐离线资源</button>
+          <button id="model-sky-remove">移除下载副本</button>
+        </div>
+      </div>
       <p class="dlg-note" id="model-note"></p>
       <div class="dlg-actions">
         <button id="model-dialog-close">关闭</button>

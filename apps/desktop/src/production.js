@@ -259,7 +259,10 @@ import {
   adoptStart,
   adoptStatus,
   allocateIntent,
+  anyCheck,
   beginView,
+  checksFromFlags,
+  toggleIgnored,
   computeCullingScope,
   createCullingState,
   defaultCullingScope,
@@ -268,7 +271,7 @@ import {
   markStopped,
 } from "./culling_controller.js";
 import { createCullingView } from "./culling_view.js";
-import { buildReviewCandidates, reviewSlots } from "./culling_review.js";
+import { buildReviewCandidates, faceBoxOverlay, reviewSlots } from "./culling_review.js";
 import {
   READINESS_TEXT, SOURCE_TEXT, filterCapabilities, isSystemManaged,
   offlineSummary, sizeText, versionText,
@@ -576,6 +579,10 @@ const cullingView = createCullingView({
   },
   onReview: (photoId, item) => { void reviewFromSuggestion(photoId, item); },
   onModels: () => openModelDialog(),
+  onToggleIgnore: (photoId, suggestion) => {
+    state.culling = toggleIgnored(state.culling, photoId, suggestion);
+    cullingView.project(state.culling);
+  },
 });
 
 /**
@@ -947,6 +954,8 @@ function renderMultiCompare() {
     nameOf: names,
     sourceOf,
     thumbOf: (id) => compareThumbCache.get(id) ?? null,
+    // V3-13/2.5：闭眼命中脸框按建议投影叠加到对应格。
+    boxOf: (id) => faceBoxOverlay(state.culling?.suggestions?.[id]),
     onToggleReference: (i) => { state.multiCompare = toggleReference(state.multiCompare, i); renderMultiCompare(); },
     onRotate: (i, dir) => { state.multiCompare = stepCandidate(state.multiCompare, dir); renderMultiCompare(); loadCompareThumbs(); },
     onActivate: (i) => { state.multiCompare = setActiveSlot(state.multiCompare, i); renderMultiCompare(); },
@@ -1162,7 +1171,7 @@ async function cullingPollLoop(runId) {
       {
         view: () => { cullingView.setActive(true); cullingView.sync(state.culling); },
         stop: () => { void cullingStop(); },
-        retry: () => { void cullingRun(true); },
+        retry: () => { void cullingRun(true, true); },
       },
     );
     if (status.phase === "settled" || status.phase === "cancelled") {
@@ -1230,7 +1239,16 @@ async function cullingRefreshVisible(_s) {
   await cullingFetchVisible();
 }
 
-async function cullingRun(refresh) {
+/** V3-13/3.4：读取面板勾选的检查项（只读 DOM，不改状态）。 */
+function readCullingChecks() {
+  const flags = {};
+  for (const el of document.querySelectorAll(".culling-check")) {
+    flags[el.dataset.check] = el.checked;
+  }
+  return checksFromFlags(flags);
+}
+
+async function cullingRun(refresh, retryFailed = false) {
   const ws = state.workspaceState;
   if (!ws?.workspaceId) return;
   // V3-13/2.1：范围来自当前有序查询结果，按所选 scope 与勾选取交集。
@@ -1242,6 +1260,12 @@ async function cullingRun(refresh) {
   );
   if (!scope.count) {
     fail("没有可检查的照片：当前筛选结果与勾选没有交集");
+    return;
+  }
+  // V3-13/3.4：按用户选中的项目发起，未选闭眼不请求 Vision。
+  const checks = readCullingChecks();
+  if (!anyCheck(checks)) {
+    fail("请至少选择一项检查");
     return;
   }
   const allocated = allocateIntent(state.culling);
@@ -1256,6 +1280,8 @@ async function cullingRun(refresh) {
         intent,
         refresh,
         memberIds: scope.memberIds,
+        checks,
+        retryFailed,
       },
     });
     state.culling = adoptStart(state.culling, intent, receipt);
@@ -8492,6 +8518,42 @@ function closeModelDialog() {
 
 document.getElementById("model-open")?.addEventListener("click", openModelDialog);
 document.getElementById("model-dialog-close")?.addEventListener("click", closeModelDialog);
+
+/** V3-13/1.3：备齐/移除可选下载项；清单未核准或服务失败时如实显示原因。 */
+async function prepareSkyModel() {
+  try {
+    const result = await invoke("prod_local_model_prepare", {
+      resourceId: "sky-seg-small",
+      version: "2026-12-18",
+    });
+    status(`已备齐天空模型 ${result?.version ?? ""}`);
+    await refreshModelCatalog();
+  } catch (error) {
+    const msg = String(error?.message || error);
+    // 如实说明：清单未核准或网络不可达时不冒充成功。
+    if (modelDialog.note) {
+      modelDialog.note.textContent = `备齐失败：${msg}。模型未变更，可稍后重试。`;
+    }
+    fail(`备齐失败：${msg}`);
+  }
+}
+
+async function removeSkyModel() {
+  try {
+    await invoke("prod_local_model_remove", {
+      resourceId: "sky-seg-small",
+      version: "2026-12-18",
+      inUse: false,
+    });
+    status("已移除天空模型下载副本");
+    await refreshModelCatalog();
+  } catch (error) {
+    fail(`移除失败：${error?.message || error}`);
+  }
+}
+
+document.getElementById("model-sky-prepare")?.addEventListener("click", () => { void prepareSkyModel(); });
+document.getElementById("model-sky-remove")?.addEventListener("click", () => { void removeSkyModel(); });
 modelDialog.search?.addEventListener("input", renderModelList);
 modelDialog.ready?.addEventListener("click", () => {
   const on = modelDialog.ready.getAttribute("aria-pressed") !== "true";

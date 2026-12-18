@@ -128,7 +128,7 @@ export function createCurationPanel({
   }
 
   /** 渲染比较格：每格可设为参考、换候选、显示来源/版本。 */
-  function renderCompare(state, { nameOf, sourceOf, onToggleReference, onRotate, onActivate, thumbOf }) {
+  function renderCompare(state, { nameOf, sourceOf, onToggleReference, onRotate, onActivate, thumbOf, boxOf }) {
     if (!el.multiSlots) return;
     el.multiSlots.replaceChildren();
     state.slots.forEach((id, index) => {
@@ -151,6 +151,20 @@ export function createCurationPanel({
         ph.className = "thumb-placeholder";
         ph.textContent = id ? "载入中…" : "空位";
         box.append(ph);
+      }
+      // V3-13/2.5：闭眼命中脸框叠加到该格画面，按比例定位到对应脸。
+      if (typeof boxOf === "function") {
+        const boxStyle = boxOf(id);
+        if (boxStyle) {
+          const marker = doc.createElement("span");
+          marker.className = "compare-face-box";
+          marker.setAttribute("aria-label", "可能闭眼的脸部位置");
+          marker.style.left = boxStyle.left;
+          marker.style.top = boxStyle.top;
+          marker.style.width = boxStyle.width;
+          marker.style.height = boxStyle.height;
+          box.append(marker);
+        }
       }
       slot.append(box);
       const label = doc.createElement("button");

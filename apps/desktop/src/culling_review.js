@@ -38,6 +38,26 @@ export function buildReviewCandidates(referenceId, item, visibleIds) {
 }
 
 /**
+ * V3-13/2.5：从一张照片的建议里取闭眼命中的脸部框，供复核叠加定位。
+ * 返回 CSS 百分比样式 { left, top, width, height }；Vision 原点左下换算到显示原点左上。
+ * 无命中返回 null。
+ */
+export function faceBoxOverlay(item) {
+  const hit = (item?.suggestions ?? []).find(
+    (s) => s.kind === "maybe_eyes_closed" && Array.isArray(s.face_box) && s.face_box.length === 4,
+  );
+  if (!hit) return null;
+  const [x, y, w, h] = hit.face_box;
+  const pct = (v) => `${(v * 100).toFixed(2)}%`;
+  return {
+    left: pct(x),
+    top: pct(1 - y - h), // Vision 原点左下 → 显示原点左上
+    width: pct(w),
+    height: pct(h),
+  };
+}
+
+/**
  * 比较格槽位：参考固定在第 0 格，候选按序填入，最多 slots 格。
  * 候选不足时留空；不借用网格勾选。
  */

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildReviewCandidates, reviewSlots } from "./culling_review.js";
+import { buildReviewCandidates, faceBoxOverlay, reviewSlots } from "./culling_review.js";
 
 test("V3-13 相似候选按浏览顺序，排除隐藏对端但不改筛选", () => {
   const item = {
@@ -23,6 +23,23 @@ test("V3-13 没有可比较对象时转单张复核", () => {
   assert.equal(plan.single, true);
   assert.deepEqual(plan.candidates, []);
   assert.equal(plan.hiddenCount, 1);
+});
+
+test("V3-13 脸部框从 Vision 左下原点换算到显示左上原点", () => {
+  const item = {
+    suggestions: [{
+      kind: "maybe_eyes_closed",
+      reason: "face.both_eyes.aperture_low",
+      face_box: [0.2, 0.3, 0.4, 0.5], // x,y,w,h（原点左下）
+    }],
+  };
+  const box = faceBoxOverlay(item);
+  assert.equal(box.left, "20.00%");
+  assert.equal(box.top, "20.00%"); // 1 - 0.3 - 0.5 = 0.2
+  assert.equal(box.width, "40.00%");
+  assert.equal(box.height, "50.00%");
+  assert.equal(faceBoxOverlay({ suggestions: [] }), null);
+  assert.equal(faceBoxOverlay({ suggestions: [{ kind: "similar", face_box: [1, 2, 3, 4] }] }), null);
 });
 
 test("V3-13 比较槽位固定参考在首位，候选按序", () => {

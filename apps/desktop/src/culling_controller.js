@@ -47,7 +47,27 @@ export function createCullingState() {
     hiddenAt: null,
     // 同步取页序列，避免重复回执
     pageToken: null,
+    // V3-13/3.4：本轮已忽略的提示键（仅会话内，不占改标撤回，翻页保留）。
+    ignored: {},
   };
+}
+
+/** 一条提示的稳定键：照片 + 类别 + 对端（相似项区分具体对端）。 */
+export function suggestionKey(photoId, s) {
+  return `${photoId}|${s?.kind ?? ""}|${s?.counterpart ?? ""}`;
+}
+
+/** 忽略/恢复一条提示（纯状态，不写档库、不占撤回记录）。 */
+export function toggleIgnored(state, photoId, suggestion) {
+  const key = suggestionKey(photoId, suggestion);
+  const ignored = { ...state.ignored };
+  if (ignored[key]) delete ignored[key];
+  else ignored[key] = true;
+  return { ...state, ignored };
+}
+
+export function isIgnored(state, photoId, suggestion) {
+  return Boolean(state.ignored?.[suggestionKey(photoId, suggestion)]);
 }
 
 /** 在发出 Start/重查前分配意图号（回票前即可撤销）。 */
@@ -71,6 +91,7 @@ export function adoptStart(state, intent, receipt) {
     view: null,
     pageToken: null,
     visible: false,
+    ignored: {},
   };
 }
 
@@ -189,6 +210,22 @@ export function computeCullingScope(visibleIds, selectedIds, scope) {
  */
 export function defaultCullingScope(selectedCount) {
   return selectedCount > 0 ? "selected" : "result";
+}
+
+/** V3-13/3.4：把一组勾选的项目码转成服务 checks 结构（纯逻辑，可单测）。 */
+export function checksFromFlags(flags) {
+  const on = (k) => Boolean(flags?.[k]);
+  return {
+    blur: on("blur"),
+    overexposure: on("overexposure"),
+    similar: on("similar"),
+    closed_eyes: on("closed_eyes"),
+  };
+}
+
+/** 是否至少启用一项检查。 */
+export function anyCheck(checks) {
+  return Boolean(checks && (checks.blur || checks.overexposure || checks.similar || checks.closed_eyes));
 }
 
 /**
