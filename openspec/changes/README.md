@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（空）
+- [V3-13 · 本机模型与辅助选片](2026-12-18-manage-local-models-and-assist-photo-culling/proposal.md) · 提案。提前备齐离线资源，从当前筛选结果或勾选项按需检查相似画面、清晰度和闭眼情况，直接并排复核，保留手动标记与顺序。[设计](2026-12-18-manage-local-models-and-assist-photo-culling/design.md) · [任务](2026-12-18-manage-local-models-and-assist-photo-culling/tasks.md) · [审阅](2026-12-18-manage-local-models-and-assist-photo-culling/review.md)
 
 ## 已归档
 
