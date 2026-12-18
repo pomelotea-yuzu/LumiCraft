@@ -692,7 +692,7 @@ fn canonical_f32(v: f32) -> u32 {
 }
 
 /// 求值时要绑定的固定范围覆盖对象。服务层从档库加载并校验后传入。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RangeBinding {
     pub object_id: String,
     pub coverage: CoverageMap,

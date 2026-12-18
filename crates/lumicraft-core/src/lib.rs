@@ -31,6 +31,7 @@ pub mod local;
 pub mod lut;
 pub mod makeup;
 pub mod manual_mask;
+pub mod manual_mask_range;
 pub mod mix;
 pub mod neighborhood;
 pub mod op;
@@ -170,11 +171,16 @@ pub use makeup::{
     mix_pixel as makeup_mix_pixel, weight_at_pixel as makeup_weight_at_pixel, working_luma,
 };
 pub use manual_mask::{
-    BlendOp, CompiledMask, CompiledMasks, ComponentGeometry, EdgeAdjust,
+    BlendOp, CompiledMask, CompiledMasks, ComponentGeometry, ComponentId, EdgeAdjust,
     MANUAL_MASK_DOCUMENT_SCHEMA_VERSION, MANUAL_MASK_ENGINE_VERSION, MANUAL_MASK_OPERATOR_VERSION,
     MANUAL_MASK_PARAM_KEYS, MANUAL_MASK_SEGMENT_VERSION, MAX_MANUAL_MASKS, MAX_MASK_COMPONENTS,
     MAX_MASK_NAME_LEN, ManualMask, ManualMaskError, ManualMaskSegment, MaskComponent, MaskId,
     RangeBinding,
+};
+pub use manual_mask_range::{
+    COLOR_RANGE_RULE_VERSION, ColorRangeRule, LUMINANCE_RANGE_RULE_VERSION, LuminanceRangeRule,
+    RANGE_GEOMETRY_VERSION, RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectBinding,
+    RangeObjectRef, build_range_coverage, color_coverage, luminance_coverage, range_binding,
 };
 pub use mix::ColorMixOps;
 pub use neighborhood::{NeighborhoodOps, SourceStages, source_stage_scratch_bytes};

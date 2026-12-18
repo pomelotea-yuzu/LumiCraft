@@ -463,6 +463,7 @@ fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
     let composition = Composition {
         frame_extras: None,
         manual_masks: None,
+        range_bindings: Vec::new(),
         monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(crop),
@@ -523,6 +524,7 @@ fn crop_outside_the_working_image_is_refused() {
     let composition = Composition {
         frame_extras: None,
         manual_masks: None,
+        range_bindings: Vec::new(),
         monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
@@ -560,6 +562,7 @@ fn local_gain_follows_source_coordinates_and_leaves_alpha_alone() {
     let composition = Composition {
         frame_extras: None,
         manual_masks: None,
+        range_bindings: Vec::new(),
         monochrome: false,
         framing: Framing::NEUTRAL,
         crop: None,
@@ -596,6 +599,7 @@ fn migrated_single_gradient_matches_the_independent_legacy_reference() {
     let composition = Composition {
         frame_extras: None,
         manual_masks: None,
+        range_bindings: Vec::new(),
         monochrome: false,
         framing: Framing::NEUTRAL,
         crop: None,
@@ -635,6 +639,7 @@ fn crop_does_not_move_the_gradient_field() {
     let small = Composition {
         frame_extras: None,
         manual_masks: None,
+        range_bindings: Vec::new(),
         monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
@@ -656,6 +661,7 @@ fn crop_does_not_move_the_gradient_field() {
     let big = Composition {
         frame_extras: None,
         manual_masks: None,
+        range_bindings: Vec::new(),
         monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
@@ -693,6 +699,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
     let composition = Composition {
         frame_extras: None,
         manual_masks: None,
+        range_bindings: Vec::new(),
         monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
@@ -731,6 +738,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
         &Composition {
             frame_extras: None,
             manual_masks: None,
+            range_bindings: Vec::new(),
             monochrome: false,
             framing: Framing::NEUTRAL,
             crop: Some(CropRect {
@@ -778,6 +786,7 @@ fn uniform_field_with_gain_stays_exact_after_scaling() {
         &Composition {
             frame_extras: None,
             manual_masks: None,
+            range_bindings: Vec::new(),
             monochrome: false,
             framing: Framing::NEUTRAL,
             crop: None,
@@ -840,6 +849,7 @@ fn budget_is_checked_against_the_cropped_extent() {
     let composition = Composition {
         frame_extras: None,
         manual_masks: None,
+        range_bindings: Vec::new(),
         monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(CropRect {
@@ -1033,6 +1043,7 @@ fn fit_matches_independent_linear_area_reference_with_alpha_and_gradient() {
         &Composition {
             frame_extras: None,
             manual_masks: None,
+            range_bindings: Vec::new(),
             monochrome: false,
             framing: Framing::NEUTRAL,
             crop: None,
@@ -2369,6 +2380,7 @@ fn v303_scaled_target_translates_cropped_region_to_source() {
     let composition = Composition {
         frame_extras: None,
         manual_masks: None,
+        range_bindings: Vec::new(),
         monochrome: false,
         framing: Framing::NEUTRAL,
         crop: Some(crop),

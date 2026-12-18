@@ -79,6 +79,10 @@ mod auto_mask;
 pub(crate) use auto_mask::AUTO_SCHEMA_SQL;
 pub use auto_mask::StoredAutoMask;
 
+mod range_object;
+pub(crate) use range_object::RANGE_SCHEMA_SQL;
+pub use range_object::StoredRangeObject;
+
 mod lens_depth;
 pub(crate) use lens_depth::DEPTH_SCHEMA_SQL;
 pub use lens_depth::StoredDepthObject;
@@ -641,6 +645,9 @@ impl Archive {
         // V3-10：同步撤销与导出队列表幂等补齐；已是当前版本、跳过迁移的库也走到这里。
         conn.execute_batch(BATCH_OPS_SCHEMA_SQL)
             .map_err(|_| ArchiveError::Init("ensure_batch_ops"))?;
+        // V3-11：固定范围对象表幂等补齐；新库与升级库都走到这里。
+        conn.execute_batch(RANGE_SCHEMA_SQL)
+            .map_err(|_| ArchiveError::Init("ensure_range_object"))?;
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|_| ArchiveError::Init("journal_mode"))?;

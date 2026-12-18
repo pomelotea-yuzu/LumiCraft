@@ -1,0 +1,354 @@
+//! V3-11 · 固定颜色／亮度范围的服务层：从显影底图生成候选、确认入档、解析附件。
+//!
+//! 普通图在全局曝光前取样、RAW 用当前有效显影（设计 §3 / 审阅 R2）：本模块用
+//! `upstream_only` 的显影工作图取样，与显示色域、全局创意调色、其它局部效果和 LUT 解耦。
+//! 确认后的对象按源指纹／S 尺寸／几何解释／对象版本／内容校验，不含显影键。
+
+use std::sync::Arc;
+
+use lumicraft_core::{
+    AnalysisRequestKey, ColorRangeRule, CoverageRect, LuminanceRangeRule, RangeKind,
+    RangeObjectBinding, RangeObjectRef,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::EditorService;
+use crate::analysis::canonical_request;
+use crate::archive::StoredRangeObject;
+use crate::error::ServiceError;
+
+/// 范围选择规则的序列化形式；前端传规则，服务按类型求值。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RangeRuleWire {
+    Color {
+        sample_rgb: [f32; 3],
+        hue_width: f32,
+        softness: f32,
+        chroma_gate: bool,
+    },
+    Luminance {
+        low: f32,
+        high: f32,
+        soft_low: f32,
+        soft_high: f32,
+    },
+}
+
+impl RangeRuleWire {
+    fn kind(&self) -> RangeKind {
+        match self {
+            Self::Color { .. } => RangeKind::Color,
+            Self::Luminance { .. } => RangeKind::Luminance,
+        }
+    }
+
+    /// 规则内容摘要串，进入候选请求键的 provider 字段以便过期候选失效。
+    fn signature(&self) -> String {
+        match self {
+            Self::Color {
+                sample_rgb,
+                hue_width,
+                softness,
+                chroma_gate,
+            } => format!(
+                "color:{},{},{},{},{},{}",
+                sample_rgb[0].to_bits(),
+                sample_rgb[1].to_bits(),
+                sample_rgb[2].to_bits(),
+                hue_width.to_bits(),
+                softness.to_bits(),
+                u8::from(*chroma_gate)
+            ),
+            Self::Luminance {
+                low,
+                high,
+                soft_low,
+                soft_high,
+            } => format!(
+                "luma:{},{},{},{}",
+                low.to_bits(),
+                high.to_bits(),
+                soft_low.to_bits(),
+                soft_high.to_bits()
+            ),
+        }
+    }
+}
+
+/// 生成候选的遥测回执，供右栏展示与原覆盖对照。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RangeCandidateWire {
+    pub kind: RangeKind,
+    /// 生成时的显影前缀（追溯用，不进已确认对象校验）。
+    pub develop_prefix: String,
+    pub width: u32,
+    pub height: u32,
+    pub rect: CoverageRect,
+    /// 候选内容摘要，确认时按它核对，防止确认到另一份候选。
+    pub content_id: String,
+    /// 近灰样本提示：改用亮度或换取样点。
+    pub near_gray_sample: bool,
+}
+
+/// 确认回执：调用方据此把范围组件挂到蒙版并走正常提交。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RangeConfirmWire {
+    pub object_id: String,
+    pub develop_prefix: String,
+    pub content_id: String,
+}
+
+/// 生成候选后暂存在服务内的样本；确认消费后由调用方清掉槽。
+#[derive(Debug, Clone)]
+pub(crate) struct RangeCandidate {
+    pub key: AnalysisRequestKey,
+    pub wire: RangeCandidateWire,
+    pub coverage: lumicraft_core::CoverageMap,
+    pub activation: u64,
+}
+
+impl EditorService {
+    /// 从当前显影底图按规则生成范围候选；不写编辑、不进存档。
+    ///
+    /// # Errors
+    /// 无会话、预算不足或候选代次失效。
+    #[allow(
+        clippy::too_many_lines,
+        clippy::needless_pass_by_value,
+        reason = "取样按规则展开、逐类型求值与候选封装集中一处，规则只读不消费"
+    )]
+    pub fn request_range_candidate(
+        &self,
+        rule: RangeRuleWire,
+    ) -> Result<RangeCandidateWire, ServiceError> {
+        let session = {
+            let state = crate::batch_export::lock(&self.state)?;
+            Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?)
+        };
+        let snapshot = self.snapshot_of_confirmed()?;
+        let upstream = snapshot.upstream_only();
+        upstream.validate_params()?;
+        let mut key = canonical_request(
+            upstream.source.as_hex(),
+            &upstream.develop_key(),
+            session.source.effective_size,
+            &format!("manual-range-{}", rule.signature()),
+        );
+        key.result_type = rule.kind().result_type().to_string();
+        let plan =
+            lumicraft_core::RenderPlan::compile(&upstream, lumicraft_core::RenderTarget::Full)?;
+        if plan.develop_key() != key.develop_key {
+            return Err(ServiceError::Stale("range.develop"));
+        }
+        let bytes = session.verified()?;
+        let working = self.working_for(&session.source, &bytes, &plan)?;
+        let size = (working.image.width(), working.image.height());
+        if size != key.source_size {
+            return Err(ServiceError::Stale("range.source_size"));
+        }
+        let samples = match &rule {
+            RangeRuleWire::Color {
+                sample_rgb,
+                hue_width,
+                softness,
+                chroma_gate,
+            } => {
+                let spec = ColorRangeRule {
+                    sample_rgb: *sample_rgb,
+                    hue_width: *hue_width,
+                    softness: *softness,
+                    chroma_gate: *chroma_gate,
+                };
+                lumicraft_core::color_coverage(&spec, &working.image)
+            }
+            RangeRuleWire::Luminance {
+                low,
+                high,
+                soft_low,
+                soft_high,
+            } => {
+                let spec = LuminanceRangeRule {
+                    low: *low,
+                    high: *high,
+                    soft_low: *soft_low,
+                    soft_high: *soft_high,
+                };
+                lumicraft_core::luminance_coverage(&spec, &working.image)
+            }
+        };
+        let rect = CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: size.0,
+            y1: size.1,
+        };
+        let coverage = lumicraft_core::build_range_coverage(
+            &RangeObjectRef {
+                object_id: String::new(),
+                kind: rule.kind(),
+                schema: lumicraft_core::RANGE_OBJECT_SCHEMA_VERSION,
+                source_hex: key.source_hex.clone(),
+                source_size: size,
+                rect,
+                width: size.0,
+                height: size.1,
+                content_id: String::new(),
+                geometry_interpretation: lumicraft_core::RANGE_GEOMETRY_VERSION,
+                object_version: lumicraft_core::COLOR_RANGE_RULE_VERSION,
+            },
+            size.0,
+            size.1,
+            samples.into(),
+        )
+        .map_err(|_| ServiceError::Fault("range.coverage"))?;
+        let near_gray = matches!(
+            &rule,
+            RangeRuleWire::Color { sample_rgb, .. }
+                if ColorRangeRule {
+                    sample_rgb: *sample_rgb,
+                    hue_width: 30.0,
+                    softness: 10.0,
+                    chroma_gate: true,
+                }
+                .sample_near_gray()
+        );
+        let wire = RangeCandidateWire {
+            kind: rule.kind(),
+            develop_prefix: key.develop_key.clone(),
+            width: size.0,
+            height: size.1,
+            rect,
+            content_id: coverage.content_id().to_string(),
+            near_gray_sample: near_gray,
+        };
+        let activation = {
+            let state = crate::batch_export::lock(&self.state)?;
+            state.activation_id
+        };
+        *crate::batch_export::lock(&self.range_slot)? = Some(RangeCandidate {
+            key,
+            wire: wire.clone(),
+            coverage,
+            activation,
+        });
+        Ok(wire)
+    }
+
+    /// 确认当前候选：把不可变覆盖对象写入档库，返回引用身份供调用方挂到蒙版组件。
+    ///
+    /// 返回 `(object_id, develop_prefix, content_id)`：调用方用它们构造
+    /// `ComponentGeometry::ColorRange/LuminanceRange` 并经 `set_manual_masks` 提交，
+    /// 或经批量同步复用。取消或候选过期均不写任何状态；对象按内容寻址，重复写失败。
+    ///
+    /// # Errors
+    /// 无候选、候选代次失效、无会话、无档库或档库写失败。
+    pub fn confirm_range_candidate(&self) -> Result<RangeConfirmWire, ServiceError> {
+        use std::sync::atomic::Ordering;
+
+        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let candidate = crate::batch_export::lock(&self.range_slot)?
+            .take()
+            .ok_or(ServiceError::Stale("range.candidate"))?;
+        let activation = {
+            let state = crate::batch_export::lock(&self.state)?;
+            if state.session.is_none() {
+                return Err(ServiceError::NoSession);
+            }
+            state.activation_id
+        };
+        if candidate.activation != activation {
+            return Err(ServiceError::Stale("range.candidate_context"));
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let object_id = format!(
+            "range-{nanos:016x}-{}",
+            OBJECT_SEQ.fetch_add(1, Ordering::SeqCst)
+        );
+        let reference = RangeObjectRef {
+            object_id: object_id.clone(),
+            kind: candidate.wire.kind,
+            schema: lumicraft_core::RANGE_OBJECT_SCHEMA_VERSION,
+            source_hex: candidate.key.source_hex.clone(),
+            source_size: candidate.key.source_size,
+            rect: candidate.wire.rect,
+            width: candidate.wire.width,
+            height: candidate.wire.height,
+            content_id: candidate.coverage.content_id().to_string(),
+            geometry_interpretation: lumicraft_core::RANGE_GEOMETRY_VERSION,
+            object_version: lumicraft_core::COLOR_RANGE_RULE_VERSION,
+        };
+        let stored = StoredRangeObject::new(reference, &candidate.coverage);
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        archive
+            .put_range_object(&stored)
+            .map_err(|_| ServiceError::Fault("range.persist"))?;
+        Ok(RangeConfirmWire {
+            object_id,
+            develop_prefix: candidate.wire.develop_prefix,
+            content_id: candidate.coverage.content_id().to_string(),
+        })
+    }
+}
+
+/// 从确切快照解析手动蒙版引用的固定范围附件；坏对象 fail closed。
+///
+/// # Errors
+/// 档库不可用、对象缺失／损坏或源身份／尺寸／几何／版本／内容不符。
+pub(crate) fn resolve_range_attachments(
+    service: &EditorService,
+    snapshot: &lumicraft_core::ImagingSnapshot,
+    source_size: (u32, u32),
+) -> Result<Vec<RangeObjectBinding>, ServiceError> {
+    use lumicraft_core::ComponentGeometry;
+
+    let mut wanted = Vec::new();
+    if let Some(segment) = snapshot.manual_masks.as_ref() {
+        for mask in &segment.masks {
+            for component in &mask.components {
+                if !component.enabled || !component.geometry.is_effective() {
+                    continue;
+                }
+                match &component.geometry {
+                    ComponentGeometry::ColorRange { object_id, .. }
+                    | ComponentGeometry::LuminanceRange { object_id, .. } => {
+                        wanted.push(object_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let archive = service
+        .archive_handle()
+        .ok_or(ServiceError::Fault("archive.detached"))?;
+    let mut bindings = Vec::new();
+    for object_id in wanted {
+        let stored = archive
+            .load_range_object(&object_id)?
+            .ok_or(ServiceError::Fault("range.mask_missing"))?;
+        if stored.reference.source_hex != snapshot.source.as_hex()
+            || stored.reference.source_size != source_size
+        {
+            return Err(ServiceError::Fault("range.mask_binding"));
+        }
+        let binding = stored
+            .binding()
+            .map_err(|_| ServiceError::Fault("range.mask_mismatch"))?;
+        if !bindings
+            .iter()
+            .any(|used: &RangeObjectBinding| used.object_id() == binding.object_id())
+        {
+            bindings.push(binding);
+        }
+    }
+    Ok(bindings)
+}

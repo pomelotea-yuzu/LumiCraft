@@ -21,6 +21,11 @@ impl ImageRecipe {
         clippy::too_many_arguments,
         reason = "一次按既有顺序逐项解释并校验全部绑定，拆开反而会丢掉错误优先级与配对"
     )]
+    /// 既有 12 参入口：不装配固定范围对象，转发到 [`Self::of_with_ranges`] 的空表。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "既有编译入口签名不变，仅转发空范围表"
+    )]
     fn of(
         snapshot: &ImagingSnapshot,
         inputs: &[Arc<BoundInput>],
@@ -32,6 +37,44 @@ impl ImageRecipe {
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
         auto_masks: &[crate::AutoMaskBinding],
+        composition: Option<&crate::CompositionBinding>,
+        lens: Option<&crate::LensOps>,
+    ) -> Result<Self, PlanError> {
+        Self::of_with_ranges(
+            snapshot,
+            inputs,
+            analysis,
+            person,
+            composite,
+            local_lut,
+            skin,
+            warp,
+            makeup,
+            auto_masks,
+            &[],
+            composition,
+            lens,
+        )
+    }
+
+    /// 装配固定范围对象的新入口；实际消费的对象由窄编译入口核对后传入。
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "一次按既有顺序逐项解释并校验全部绑定，拆开反而会丢掉错误优先级与配对"
+    )]
+    fn of_with_ranges(
+        snapshot: &ImagingSnapshot,
+        inputs: &[Arc<BoundInput>],
+        analysis: Option<&AnalysisBinding>,
+        person: Option<&PersonMaskBinding>,
+        composite: Option<(&CompositeBinding, &AnalysisRequestKey)>,
+        local_lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+        auto_masks: &[crate::AutoMaskBinding],
+        ranges: &[crate::manual_mask::RangeBinding],
         composition: Option<&crate::CompositionBinding>,
         lens: Option<&crate::LensOps>,
     ) -> Result<Self, PlanError> {
@@ -126,6 +169,38 @@ impl ImageRecipe {
                     used.kind() == binding.kind() && used.object_id() == binding.object_id()
                 }) {
                     auto_bindings.push(binding.clone());
+                }
+            }
+        }
+        // V3-11：手动蒙版引用的固定范围对象必须各自解析到同 ID 的已核对绑定。
+        // 范围对象按源身份/尺寸/几何/版本/内容校验（审阅 R2），不含显影键；
+        // 调用方（窄编译入口）已做这些校验，这里只核对 ID 覆盖完整与去重。
+        let mut range_bindings: Vec<crate::manual_mask::RangeBinding> = Vec::new();
+        if let Some(segment) = snapshot.manual_masks.as_ref() {
+            let wanted: Vec<&str> = segment
+                .masks
+                .iter()
+                .flat_map(|mask| mask.components.iter())
+                .filter(|c| c.enabled && c.geometry.is_effective())
+                .filter_map(|c| match &c.geometry {
+                    crate::manual_mask::ComponentGeometry::ColorRange { object_id, .. }
+                    | crate::manual_mask::ComponentGeometry::LuminanceRange { object_id, .. } => {
+                        Some(object_id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for object_id in wanted {
+                let binding = ranges
+                    .iter()
+                    .find(|r| r.object_id == object_id)
+                    .ok_or(AnalysisError::MissingRangeObject)
+                    .map_err(PlanError::Analysis)?;
+                if !range_bindings
+                    .iter()
+                    .any(|used| used.object_id == object_id)
+                {
+                    range_bindings.push(binding.clone());
                 }
             }
         }
@@ -317,6 +392,10 @@ impl ImageRecipe {
         for binding in &auto_bindings {
             extend_auto_canonical(&mut canonical, binding);
         }
+        // V3-11/R3：实际消费的固定范围对象内容进成像身份；LUT 前底图仍可复用。
+        for binding in &range_bindings {
+            canonical.extend(crate::manual_mask_range::range_canonical(binding));
+        }
         if let Some(binding) = composite_binding.as_ref() {
             extend_composite_canonical(&mut canonical, binding);
         }
@@ -341,6 +420,10 @@ impl ImageRecipe {
         }
         if let Some(binding) = skin_binding.as_ref() {
             extend_skin_canonical(&mut canonical_no_local, binding);
+        }
+        // V3-11/R3：范围对象内容进块键全局部分（它是基础形状，非局部笔画）。
+        for binding in &range_bindings {
+            canonical_no_local.extend(crate::manual_mask_range::range_canonical(binding));
         }
         // 形变全量值留在成像/票身份；准确块键由 W→M(W)→S 的局部有序贡献构成。
         if let Some(binding) = composite_binding.as_ref() {
@@ -432,6 +515,7 @@ impl ImageRecipe {
             warp: warp_binding,
             makeup: makeup_binding,
             auto_masks: auto_bindings,
+            range_bindings,
             composition: composition_binding,
             film: film_ops,
             lens: lens.cloned(),
@@ -641,6 +725,12 @@ impl ImageRecipe {
     #[must_use]
     pub fn auto_masks(&self) -> &[crate::AutoMaskBinding] {
         &self.auto_masks
+    }
+
+    /// V3-11：随确切方案装配的固定范围对象绑定；供执行侧注入蒙版求值器。
+    #[must_use]
+    pub fn range_bindings(&self) -> &[crate::manual_mask::RangeBinding] {
+        &self.range_bindings
     }
 
     /// C19：随确切方案装配的已核对合成绑定；未启用或空栈时为 `None`。
@@ -1078,6 +1168,48 @@ impl ImageRecipe {
             warp,
             makeup,
             auto_masks,
+            composition,
+            lens,
+        )?;
+        super::RenderPlan::for_target(recipe, snapshot, target)
+    }
+
+    /// V3-11 窄编译入口：在 C21 全套绑定之上装配已核对的固定范围对象。
+    /// 服务对象已按源身份／尺寸／几何解释／版本／内容校验；缺对象时 `of_with_ranges`
+    /// 明确失败，不把范围静默当空（审阅 R2／R3）。
+    ///
+    /// # Errors
+    /// 同 [`Self::compile_with_lens_blur`]，外加缺范围对象。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_ranges(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+        auto_masks: &[crate::AutoMaskBinding],
+        composition: Option<&crate::CompositionBinding>,
+        lens: Option<&crate::LensOps>,
+        ranges: &[crate::manual_mask::RangeBinding],
+    ) -> Result<super::RenderPlan, PlanError> {
+        let recipe = Self::of_with_ranges(
+            snapshot,
+            inputs,
+            None,
+            person,
+            None,
+            lut,
+            skin,
+            warp,
+            makeup,
+            auto_masks,
+            ranges,
             composition,
             lens,
         )?;

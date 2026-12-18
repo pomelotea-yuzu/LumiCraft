@@ -199,6 +199,25 @@ fn whitelist() -> BTreeMap<&'static str, TableShape> {
         ]),
     );
     m.insert(
+        "range_object",
+        shape(&[
+            "object_id",
+            "kind",
+            "schema",
+            "source_hex",
+            "source_w",
+            "source_h",
+            "rect",
+            "width",
+            "height",
+            "content_id",
+            "geometry_interpretation",
+            "object_version",
+            "samples",
+            "created_at",
+        ]),
+    );
+    m.insert(
         "depth_object",
         shape(&[
             "object_id",
@@ -372,6 +391,7 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
         "warp_object_source",
         "makeup_mask_source",
         "auto_mask_source",
+        "range_object_source",
         "depth_object_source",
         "project_member_order",
         "project_member_path",
@@ -488,6 +508,8 @@ mod tests {
                  CREATE INDEX makeup_mask_source ON makeup_mask (source_hex, develop_key);
                  CREATE TABLE auto_mask (object_id TEXT PRIMARY KEY, kind TEXT NOT NULL, schema INTEGER NOT NULL, source_hex TEXT NOT NULL, develop_key TEXT NOT NULL, source_w INTEGER NOT NULL, source_h INTEGER NOT NULL, rect TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, content_id TEXT NOT NULL, mapping_version INTEGER NOT NULL, result_version INTEGER NOT NULL, provider_version TEXT NOT NULL, os_version TEXT NOT NULL, samples BLOB NOT NULL, created_at INTEGER NOT NULL);
                  CREATE INDEX auto_mask_source ON auto_mask (source_hex, develop_key, kind);
+                 CREATE TABLE range_object (object_id TEXT PRIMARY KEY, kind TEXT NOT NULL, schema INTEGER NOT NULL, source_hex TEXT NOT NULL, source_w INTEGER NOT NULL, source_h INTEGER NOT NULL, rect TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, content_id TEXT NOT NULL, geometry_interpretation INTEGER NOT NULL, object_version INTEGER NOT NULL, samples BLOB NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE INDEX range_object_source ON range_object (source_hex);
                  CREATE TABLE depth_object (object_id TEXT PRIMARY KEY, version INTEGER NOT NULL, interpretation INTEGER NOT NULL, model_signature TEXT NOT NULL, source_hex TEXT NOT NULL, develop_key TEXT NOT NULL, source_w INTEGER NOT NULL, source_h INTEGER NOT NULL, rect TEXT NOT NULL, content_hex TEXT NOT NULL, cells INTEGER NOT NULL, raster BLOB NOT NULL, created_at INTEGER NOT NULL);
                  CREATE INDEX depth_object_source ON depth_object (source_hex, develop_key);
                  CREATE TABLE project (project_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, root_path BLOB, last_member_id TEXT, binding_generation INTEGER NOT NULL DEFAULT 1, state_generation INTEGER NOT NULL DEFAULT 1, opened_at INTEGER NOT NULL);

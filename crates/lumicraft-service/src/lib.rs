@@ -72,6 +72,8 @@ pub mod lens_metal;
 pub mod lut;
 mod lut_trial;
 pub mod makeup;
+/// V3-11 · 固定颜色／亮度范围候选、确认与附件解析。
+pub mod manual_mask_range;
 /// V3-05/3.1 · RAW + JPEG 自动配对规则。
 pub mod pairing;
 pub mod patch;
@@ -598,6 +600,8 @@ pub struct EditorService {
     skin_provider: Mutex<Option<Arc<dyn skin::SkinProvider>>>,
     /// C18 当前代次的主体／天空候选集；确认提交后才转成档库中的不可变对象。
     auto_slot: Mutex<auto_mask::AutoSlot>,
+    /// V3-11 当前代次的固定范围候选；确认提交后才转成档库中的不可变对象。
+    range_slot: Mutex<Option<manual_mask_range::RangeCandidate>>,
     /// C18 隔离测试接线：产品路径只使用系统 Vision 与随包模型。
     auto_provider: Mutex<Option<Arc<dyn auto_mask::AutoProvider>>>,
     /// C21 当前代次的深度候选；确认提交后才转成档库中的不可变对象。
@@ -740,6 +744,7 @@ impl EditorService {
             skin_slot: Mutex::new(skin::SkinSlotState::default()),
             skin_provider: Mutex::new(None),
             auto_slot: Mutex::new(auto_mask::AutoSlot::default()),
+            range_slot: Mutex::new(None),
             auto_provider: Mutex::new(None),
             depth_slot: Mutex::new(depth::DepthSlot::default()),
             depth_provider: Mutex::new(None),
@@ -1925,6 +1930,7 @@ impl EditorService {
         makeup: Option<&lumicraft_core::MakeupBinding>,
         auto: Option<&auto_mask::AutoAttachment>,
         lens: Option<&lens::LensAttachment>,
+        ranges: &[lumicraft_core::RangeBinding],
     ) -> Result<RenderedWork, ServiceError> {
         self.render_with(
             source,
@@ -1942,6 +1948,7 @@ impl EditorService {
             makeup,
             auto,
             lens,
+            ranges,
             &mut None,
         )
     }
@@ -1966,6 +1973,7 @@ impl EditorService {
         makeup: Option<&lumicraft_core::MakeupBinding>,
         auto: Option<&auto_mask::AutoAttachment>,
         lens: Option<&lens::LensAttachment>,
+        ranges: &[lumicraft_core::RangeBinding],
         lease: &mut Option<&mut LeaseSource<'_>>,
     ) -> Result<RenderedWork, ServiceError> {
         // C19：合成绑定只从这份快照（已冻结的方案内容）解析，主体消费者复用同一次
@@ -1973,7 +1981,23 @@ impl EditorService {
         let auto_bindings = auto.map_or(&[][..], |attachment| attachment.bindings.as_slice());
         let composition =
             self.resolve_composition_binding(snapshot, auto_bindings, source.effective_size)?;
-        let plan = if let Some(lens) = lens {
+        // V3-11：有固定范围对象时用含范围的最宽入口，与接纳端同一份绑定编身份（R3）。
+        let plan = if !ranges.is_empty() {
+            RenderPlan::compile_with_ranges(
+                snapshot,
+                target,
+                inputs,
+                person,
+                local_lut,
+                skin,
+                warp,
+                makeup,
+                auto_bindings,
+                None,
+                lens.map(|attachment| &attachment.ops),
+                ranges,
+            )?
+        } else if let Some(lens) = lens {
             // C21：有确认深度附件时用含镜头虚化的最宽入口；与请求端同一份绑定编身份。
             RenderPlan::compile_with_lens_blur(
                 snapshot,

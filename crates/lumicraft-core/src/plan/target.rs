@@ -230,6 +230,45 @@ impl RenderPlan {
         )
     }
 
+    /// V3-11 正式目标计划入口：固定范围对象与人物／LUT／皮肤／形变／美妆／合成／深度
+    /// 共用同一配方；缺对象在 `ImageRecipe::compile_with_ranges` 明确失败。
+    ///
+    /// # Errors
+    /// 同 [`Self::compile_with_lens_blur`]，外加缺范围对象。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_ranges(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+        autos: &[crate::AutoMaskBinding],
+        composition: Option<&crate::CompositionBinding>,
+        lens: Option<&crate::LensOps>,
+        ranges: &[crate::manual_mask::RangeBinding],
+    ) -> Result<Self, PlanError> {
+        ImageRecipe::compile_with_ranges(
+            snapshot,
+            target,
+            inputs,
+            person,
+            lut,
+            skin,
+            warp,
+            makeup,
+            autos,
+            composition,
+            lens,
+            ranges,
+        )
+    }
+
     /// 带已核对分析结果的窄编译入口。core 只认规范蒙版，不认识供应者、服务代次或
     /// 激活号；期望键由调用方按实际消费快照导出，交来的结果必须与它逐字段相等。
     ///

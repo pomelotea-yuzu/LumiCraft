@@ -654,6 +654,42 @@ pub fn prod_set_manual_masks(
     Ok(json!({ "draft": "manual_masks" }))
 }
 
+/// V3-11：从显影底图按规则生成颜色／亮度范围候选。只读，不写编辑、不进存档。
+#[tauri::command]
+pub fn prod_request_range_candidate(
+    state: State<'_, ProdState>,
+    rule_json: String,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
+    let rule =
+        serde_json::from_str::<lumicraft_service::manual_mask_range::RangeRuleWire>(&rule_json)
+            .map_err(|e| format!("range.rule: {e}"))?;
+    let wire = state
+        .service
+        .request_range_candidate(rule)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| format!("range.wire: {e}"))
+}
+
+/// V3-11：确认当前范围候选，把覆盖对象写入档库并返回引用身份。
+#[tauri::command]
+pub fn prod_confirm_range_candidate(
+    state: State<'_, ProdState>,
+    activation: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .confirm_range_candidate()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| format!("range.confirm: {e}"))
+}
+
 /// 6.1：确认快照。导出只接受这里交出去的已提交值。
 #[tauri::command]
 pub fn prod_commit(

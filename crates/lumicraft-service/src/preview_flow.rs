@@ -196,7 +196,17 @@ impl EditorService {
         let auto = crate::auto_mask::resolve_auto_attachments(self, &snapshot)?;
         // C21：深度附件随确切方案从档库解析；与执行端共用同一份绑定编 plan_id。
         let lens = self.resolve_lens_attachment(&snapshot)?;
-        let plan = RenderPlan::compile_with_lens_blur(
+        // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同一份绑定编身份。
+        let range_objects = crate::manual_mask_range::resolve_range_attachments(
+            self,
+            &snapshot,
+            session.source.effective_size,
+        )?;
+        let range_bindings: Vec<lumicraft_core::RangeBinding> = range_objects
+            .iter()
+            .map(lumicraft_core::range_binding)
+            .collect();
+        let plan = RenderPlan::compile_with_ranges(
             &snapshot,
             target,
             &inputs,
@@ -209,6 +219,7 @@ impl EditorService {
                 .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
             None,
             lens.as_ref().map(|attachment| &attachment.ops),
+            &range_bindings,
         )?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
@@ -230,6 +241,7 @@ impl EditorService {
         gate.bind_person(seq, person.as_ref());
         gate.bind_warp(seq, warp.as_ref());
         gate.bind_auto(seq, auto.as_ref());
+        gate.bind_range(seq, &range_bindings);
         gate.bind_lens(seq, lens.as_ref());
         // 返回挂完附件的票副本；只挂在 gate 内会让执行端缺绑定重编出不同计划。
         let bound = gate
@@ -432,7 +444,17 @@ impl EditorService {
         let auto = crate::auto_mask::resolve_auto_attachments(self, &snapshot)?;
         // C21：深度附件随确切方案从档库解析；与执行端共用同一份绑定编 plan_id。
         let lens = self.resolve_lens_attachment(&snapshot)?;
-        let plan = RenderPlan::compile_with_lens_blur(
+        // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同一份绑定编身份。
+        let range_objects = crate::manual_mask_range::resolve_range_attachments(
+            self,
+            &snapshot,
+            session.source.effective_size,
+        )?;
+        let range_bindings: Vec<lumicraft_core::RangeBinding> = range_objects
+            .iter()
+            .map(lumicraft_core::range_binding)
+            .collect();
+        let plan = RenderPlan::compile_with_ranges(
             &snapshot,
             target,
             &inputs,
@@ -445,6 +467,7 @@ impl EditorService {
                 .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
             None,
             lens.as_ref().map(|attachment| &attachment.ops),
+            &range_bindings,
         )?;
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
@@ -466,6 +489,7 @@ impl EditorService {
         gate.bind_person(seq, person.as_ref());
         gate.bind_warp(seq, warp.as_ref());
         gate.bind_auto(seq, auto.as_ref());
+        gate.bind_range(seq, &range_bindings);
         gate.bind_lens(seq, lens.as_ref());
         // 返回挂完附件的票副本；只挂在 gate 内会让执行端缺绑定重编出不同计划。
         let bound = gate
@@ -564,6 +588,7 @@ impl EditorService {
                 task.makeup.as_ref().map(|attachment| &attachment.binding),
                 task.auto.as_ref(),
                 task.lens.as_ref(),
+                &task.ranges,
             )
         });
         let delivered = delivered?;

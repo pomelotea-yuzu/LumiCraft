@@ -333,6 +333,8 @@ pub struct Composition {
     pub local_regions: Vec<LocalRegion>,
     /// V3-11：命名蒙版段；执行侧据此编译 CompiledMasks，缺段时旧链不变。
     pub manual_masks: Option<crate::manual_mask::ManualMaskSegment>,
+    /// V3-11：随确切方案装配的固定范围对象；缺对象时对应范围组件按 broken 旁路。
+    pub range_bindings: Vec<crate::manual_mask::RangeBinding>,
     /// V3-11：全局黑白开关；开启时旁路局部色温/色调/饱和度（保留值），明暗仍生效。
     pub monochrome: bool,
     /// 修补点（C08）；空表示无修补。
@@ -372,6 +374,7 @@ impl Composition {
             frame_extras: config.frame_extras().cloned(),
             local_regions: config.local_regions().to_vec(),
             manual_masks: config.manual_masks().cloned(),
+            range_bindings: config.range_bindings().to_vec(),
             monochrome: config.mono_ref().is_some(),
             repair_spots: config.repair_spots().to_vec(),
             analysis: config.analysis().cloned(),
@@ -1541,7 +1544,7 @@ fn execute_with_units(
     // 带分析绑定时先核对实际工作图尺寸，不符就拒绝，不把结果改挂到新键上。
     let manual = crate::manual_mask::CompiledMasks::compile(
         composition.manual_masks.as_ref(),
-        &[], // 固定范围对象绑定由窄编译入口注入；本轮空表时范围组件按 broken 旁路。
+        &composition.range_bindings,
     );
     let local = if composition.person.is_some() || !composition.auto_masks.is_empty() {
         LocalOps::compile_with_all(

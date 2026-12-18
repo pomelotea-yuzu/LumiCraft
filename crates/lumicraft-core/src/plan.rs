@@ -1444,6 +1444,9 @@ pub struct ImageRecipe {
     makeup: Option<crate::MakeupBinding>,
     /// C18：已核对的主体／天空覆盖；停用或中性区不在其中。
     auto_masks: Vec<crate::AutoMaskBinding>,
+    /// V3-11：已核对的固定颜色／亮度范围对象，供手动蒙版求值器注入；
+    /// 仅被实际引用（局部光色或 LUT 范围）的对象才在此装配。
+    range_bindings: Vec<crate::manual_mask::RangeBinding>,
     /// C19：已核对的合成绑定；停用或空栈时为 `None`，旧路径不变。
     composition: Option<crate::CompositionBinding>,
     /// C20：从快照胶片段派生的可执行算子（含颗粒种子）；无有效分量时 `None`。

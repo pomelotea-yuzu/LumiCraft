@@ -123,6 +123,10 @@ pub enum AnalysisError {
     MissingAutoObject,
     /// 自动覆盖对象的类型、绑定、尺寸或内容与文档引用不符。
     AutoMaskMismatch,
+    /// 文档引用了确认的手动范围对象，但本次执行没有解析到对应附件。
+    MissingRangeObject,
+    /// 手动范围对象的源身份、尺寸、几何解释、版本或内容与文档引用不符。
+    RangeObjectMismatch,
 }
 
 impl core::fmt::Display for AnalysisError {
@@ -146,6 +150,8 @@ impl core::fmt::Display for AnalysisError {
             Self::MakeupMaskMismatch => "confirmed makeup object mismatch",
             Self::MissingAutoObject => "missing confirmed auto object",
             Self::AutoMaskMismatch => "confirmed auto object mismatch",
+            Self::MissingRangeObject => "missing confirmed range object",
+            Self::RangeObjectMismatch => "confirmed range object mismatch",
         };
         f.write_str(text)
     }

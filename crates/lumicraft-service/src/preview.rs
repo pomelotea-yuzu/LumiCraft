@@ -92,6 +92,8 @@ pub struct PreviewTask {
     pub warp: Option<crate::warp::WarpAttachment>,
     /// C18：随票持有的主体／天空覆盖；执行侧只认这里的附件。
     pub auto: Option<crate::auto_mask::AutoAttachment>,
+    /// V3-11：随票持有的固定范围对象绑定；执行侧据此注入蒙版求值器。
+    pub ranges: Vec<lumicraft_core::RangeBinding>,
     /// C21：随票持有的确认深度附件；执行侧只认这里的附件。
     pub lens: Option<crate::lens::LensAttachment>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
@@ -107,7 +109,7 @@ impl PreviewTask {
     #[doc(hidden)]
     #[must_use]
     pub fn imaging_identity_for_evidence(&self) -> Option<String> {
-        let plan = lumicraft_core::RenderPlan::compile_with_auto_masks(
+        let plan = lumicraft_core::RenderPlan::compile_with_ranges(
             &self.snapshot,
             self.target,
             &self.inputs,
@@ -119,6 +121,9 @@ impl PreviewTask {
             self.auto
                 .as_ref()
                 .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+            None,
+            None,
+            &self.ranges,
         )
         .ok()?;
         (plan.plan_id == self.plan_id).then_some(plan.imaging_id)
@@ -429,6 +434,7 @@ impl PreviewGate {
             analysis_binding,
             person,
             auto: None,
+            ranges: Vec::new(),
             lens: None,
             display_target: crate::frame::DisplayTarget::Srgb,
             display_generation: 0,
@@ -439,6 +445,21 @@ impl PreviewGate {
         } else {
             self.pending = Some(task.clone());
             Ok(PreviewDecision::Queue(task))
+        }
+    }
+
+    /// V3-11：给刚入队的预览票挂上固定范围对象绑定。只按序号匹配。
+    pub fn bind_range(&mut self, seq: u64, ranges: &[lumicraft_core::RangeBinding]) {
+        let attach = |task: &mut PreviewTask| {
+            if task.seq == seq {
+                task.ranges = ranges.to_vec();
+            }
+        };
+        if let Some(task) = self.in_flight.as_mut() {
+            attach(task);
+        }
+        if let Some(task) = self.pending.as_mut() {
+            attach(task);
         }
     }
 

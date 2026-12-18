@@ -891,6 +891,7 @@ impl EditorService {
                 view.makeup.as_ref().map(|attachment| &attachment.binding),
                 view.auto.as_ref(),
                 view.lens.as_ref(),
+                &[],
             )
         });
         let delivered = delivered.map_err(|error| match error {
