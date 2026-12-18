@@ -260,12 +260,19 @@ import {
   adoptStatus,
   allocateIntent,
   beginView,
+  computeCullingScope,
   createCullingState,
+  defaultCullingScope,
   hideSuggestions,
   markStarted,
   markStopped,
 } from "./culling_controller.js";
 import { createCullingView } from "./culling_view.js";
+import { buildReviewCandidates, reviewSlots } from "./culling_review.js";
+import {
+  READINESS_TEXT, SOURCE_TEXT, filterCapabilities, isSystemManaged,
+  offlineSummary, sizeText, versionText,
+} from "./local_models_view.js";
 import {
   createFrameProbe,
   decodeFrame as decodeFrameBuffer,
@@ -548,7 +555,14 @@ const cullingView = createCullingView({
   document,
   readWorkspace: () => ({ ...state.workspaceState, starred: state.workspaceState.stars }),
   readFilter: () => (document.getElementById("grid-filter")?.getAttribute("aria-pressed") === "true" ? "starred" : "all"),
-  onStart: () => { void cullingRun(false); },
+  onStart: () => {
+    // V3-13/2.1：首次打开按"有勾选默认勾选，否则默认结果"定范围。
+    if (state.cullingScope == null) {
+      state.cullingScope = defaultCullingScope((state.workspaceState?.selected ?? []).length);
+    }
+    refreshCullingScopeNote();
+    void cullingRun(false);
+  },
   onStop: () => { void cullingStop(); },
   onRefresh: () => { void cullingRun(true); },
   onHide: () => {
@@ -556,12 +570,51 @@ const cullingView = createCullingView({
     cullingView.sync(state.culling);
   },
   onVisible: (s) => { void cullingRefreshVisible(s); },
+  onScope: (scope) => {
+    state.cullingScope = scope;
+    refreshCullingScopeNote();
+  },
+  onReview: (photoId, item) => { void reviewFromSuggestion(photoId, item); },
+  onModels: () => openModelDialog(),
 });
+
+/**
+ * V3-13/3.5：从相似提示进入复核。候选来自该照片的直接命中，按浏览顺序，
+ * 跳过被筛选隐藏的对端；无候选时走单张只读大图；不借用也不改写网格勾选。
+ */
+async function reviewFromSuggestion(photoId, item) {
+  const visibleIds = (state.curationResult?.visible ?? []).map((e) => e.photoId);
+  const plan = buildReviewCandidates(photoId, item, visibleIds);
+  state.cullingReviewAnchor = photoId;
+  if (plan.single) {
+    status("没有可比较的对象，已定位到当前照片放大复核");
+    await activateGroupPhoto(photoId);
+    return;
+  }
+  const slots = reviewSlots(plan, Math.min(4, Math.max(2, plan.candidates.length + 1)));
+  state.multiCompare = createCompareState(slots, slots.length);
+  curationPanel.setCompareVisible(true);
+  renderMultiCompare();
+  const hiddenNote = plan.hiddenCount ? ` · ${plan.hiddenCount} 个候选已被筛选隐藏` : "";
+  status(`从相似提示比较 ${plan.candidates.length + 1} 张${hiddenNote}`);
+}
+
+/** V3-13/2.1：按当前查询与勾选刷新辅助选片范围说明（只读投影）。 */
+function refreshCullingScopeNote() {
+  const ws = state.workspaceState;
+  if (!ws?.workspaceId) return;
+  const visibleIds = (state.curationResult?.visible ?? []).map((e) => e.photoId);
+  const scope = state.cullingScope ?? defaultCullingScope((ws.selected ?? []).length);
+  const info = computeCullingScope(visibleIds, ws.selected ?? [], scope);
+  cullingView.setScope(scope, info);
+}
 
 function cullingReset() {
   state.culling = createCullingState();
+  state.cullingScope = null;
   cullingView.setActive(false);
   cullingView.sync(state.culling);
+  cullingView.setScope(null, null);
 }
 
 // 网格重建（打星/筛选/切图）后把建议重新投影到新卡片；不改焦点、滚动或网格状态。
@@ -749,6 +802,8 @@ function updateMarkBar() {
     hiddenCount: hidden.length,
     canUndo: Boolean(state.curationMarks.pending === null && state.curationMarks.lastUndone !== undefined),
   });
+  // V3-13/2.1：筛选/勾选变化后同步辅助选片范围说明（仅面板可见时）。
+  if (cullingView.shown) refreshCullingScopeNote();
   return { targets, hidden };
 }
 
@@ -1094,6 +1149,22 @@ async function cullingPollLoop(runId) {
     if (!status || status.idle || status.runId !== runId) return;
     state.culling = adoptStatus(state.culling, status);
     cullingView.sync(state.culling);
+    // V3-13/3.6：检查进入共用任务面板的辅助行，按原请求查看/停止/重试，不抢焦点。
+    const running = status.phase !== "settled" && status.phase !== "cancelled";
+    taskController.showAux(
+      "culling",
+      status.runId,
+      {
+        label: `检查中 ${status.checked ?? 0}/${status.total ?? 0}${status.failedCount ? ` · ${status.failedCount} 项待重试` : ""}`,
+        stoppable: running,
+        retryable: status.phase === "settled" && status.failedCount > 0,
+      },
+      {
+        view: () => { cullingView.setActive(true); cullingView.sync(state.culling); },
+        stop: () => { void cullingStop(); },
+        retry: () => { void cullingRun(true); },
+      },
+    );
     if (status.phase === "settled" || status.phase === "cancelled") {
       await cullingFetchVisible();
       return;
@@ -1129,16 +1200,25 @@ async function cullingFetchVisible() {
     });
     state.culling = adoptAuthorized(state.culling, authorized);
     if (!state.culling.projectionOpen) return;
-    const page = await invoke("prod_culling_page", {
-      req: {
-        runId: granted.runId,
-        viewEpoch: granted.viewEpoch,
-        resultRevision: granted.resultRevision,
-      },
-    });
-    if (page && !page.stale) {
+    // V3-13/3.3：按当前可见成员分批取页，逐页 ACK 归还单页票，直到末页。
+    // 慢任务/末页/隐藏再开都按同一 view 版本接纳，旧页 token 不覆盖新结果。
+    const visibleIds = (state.curationResult?.visible ?? []).map((e) => e.photoId);
+    let offset = 0;
+    for (let guard = 0; guard < 64; guard += 1) {
+      const page = await invoke("prod_culling_page_visible", {
+        req: {
+          runId: granted.runId,
+          viewEpoch: granted.viewEpoch,
+          resultRevision: granted.resultRevision,
+          visibleIds,
+          offset,
+        },
+      });
+      if (!page || page.stale) break;
       state.culling = adoptPage(state.culling, page);
       await invoke("prod_culling_page_ack", { req: { pageToken: page.pageToken } }).catch(() => {});
+      if (page.last || !page.items?.length) break;
+      offset += page.items.length;
     }
     cullingView.project(state.culling);
   } catch {
@@ -1153,6 +1233,17 @@ async function cullingRefreshVisible(_s) {
 async function cullingRun(refresh) {
   const ws = state.workspaceState;
   if (!ws?.workspaceId) return;
+  // V3-13/2.1：范围来自当前有序查询结果，按所选 scope 与勾选取交集。
+  const visibleIds = (state.curationResult?.visible ?? []).map((e) => e.photoId);
+  const scope = computeCullingScope(
+    visibleIds,
+    ws.selected ?? [],
+    state.cullingScope ?? defaultCullingScope((ws.selected ?? []).length),
+  );
+  if (!scope.count) {
+    fail("没有可检查的照片：当前筛选结果与勾选没有交集");
+    return;
+  }
   const allocated = allocateIntent(state.culling);
   state.culling = allocated.state;
   const intent = allocated.intent;
@@ -1164,6 +1255,7 @@ async function cullingRun(refresh) {
         bindingGeneration: ws.bindingGeneration ?? 0,
         intent,
         refresh,
+        memberIds: scope.memberIds,
       },
     });
     state.culling = adoptStart(state.culling, intent, receipt);
@@ -1257,6 +1349,10 @@ const state = {
   // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
   culling: createCullingState(),
   cullingPoll: null,
+  // V3-13/2.1：辅助选片范围（selected/result），null 表示按勾选情况取默认。
+  cullingScope: null,
+  // V3-13/3.5：从提示进入比较前的锚点，退出后按原位置返回。
+  cullingReviewAnchor: null,
   // V3-06：选片查询 / 标记 / 多图比较 / 组图
   curationQuery: createCurationQuery(),
   curationResult: { visible: [], resultRevision: "" },
@@ -8331,6 +8427,85 @@ setBlank(true);
 wireTopbarLayout();
 
 // 只作测试：真 GUI 取证用 `LUMICRAFT_AUTOOPEN` 指定原片，走与面板完全相同的 `prod_open`
+// ---- V3-13 · 本机模型页 ----
+const modelDialog = {
+  root: document.getElementById("model-dialog"),
+  list: document.getElementById("model-list"),
+  note: document.getElementById("model-note"),
+  search: document.getElementById("model-search"),
+  ready: document.getElementById("model-filter-ready"),
+  missing: document.getElementById("model-filter-missing"),
+};
+let modelCaps = [];
+
+async function refreshModelCatalog() {
+  if (!modelDialog.root || modelDialog.root.hidden) return;
+  try {
+    const result = await invoke("prod_local_model_catalog");
+    modelCaps = result?.capabilities ?? [];
+    renderModelList();
+  } catch (error) {
+    if (modelDialog.note) modelDialog.note.textContent = `能力目录读取失败：${error?.message || error}`;
+  }
+}
+
+function renderModelList() {
+  if (!modelDialog.list) return;
+  const only = modelDialog.ready?.getAttribute("aria-pressed") === "true" ? "ready"
+    : modelDialog.missing?.getAttribute("aria-pressed") === "true" ? "missing" : null;
+  const shown = filterCapabilities(modelCaps, modelDialog.search?.value ?? "", only);
+  modelDialog.list.replaceChildren();
+  for (const cap of shown) {
+    const row = document.createElement("div");
+    row.className = "model-row";
+    row.setAttribute("role", "listitem");
+    const title = document.createElement("span");
+    title.className = "model-purpose";
+    title.textContent = `${cap.purpose} · ${READINESS_TEXT[cap.readiness] ?? cap.readiness}`;
+    const detail = document.createElement("span");
+    detail.className = "model-detail";
+    const managed = isSystemManaged(cap) ? "（系统管理）" : "";
+    detail.textContent = `${SOURCE_TEXT[cap.source] ?? cap.source}${managed} · 版本 ${versionText(cap)} · 占用 ${sizeText(cap)}`;
+    row.append(title, detail);
+    if (cap.reason) {
+      const why = document.createElement("span");
+      why.className = "model-reason";
+      why.textContent = cap.reason;
+      row.append(why);
+    }
+    modelDialog.list.append(row);
+  }
+  const summary = offlineSummary(modelCaps);
+  if (modelDialog.note) {
+    modelDialog.note.textContent = `就绪 ${summary.ready} 项 · 缺失/待核验 ${summary.missing} 项 · 受限 ${summary.limited} 项${summary.allReady ? " · 选片能力可离线使用" : ""}`;
+  }
+}
+
+function openModelDialog() {
+  if (!modelDialog.root) return;
+  modelDialog.root.hidden = false;
+  void refreshModelCatalog();
+}
+function closeModelDialog() {
+  if (modelDialog.root) modelDialog.root.hidden = true;
+}
+
+document.getElementById("model-open")?.addEventListener("click", openModelDialog);
+document.getElementById("model-dialog-close")?.addEventListener("click", closeModelDialog);
+modelDialog.search?.addEventListener("input", renderModelList);
+modelDialog.ready?.addEventListener("click", () => {
+  const on = modelDialog.ready.getAttribute("aria-pressed") !== "true";
+  modelDialog.ready.setAttribute("aria-pressed", on ? "true" : "false");
+  modelDialog.missing?.setAttribute("aria-pressed", "false");
+  renderModelList();
+});
+modelDialog.missing?.addEventListener("click", () => {
+  const on = modelDialog.missing.getAttribute("aria-pressed") !== "true";
+  modelDialog.missing.setAttribute("aria-pressed", on ? "true" : "false");
+  modelDialog.ready?.setAttribute("aria-pressed", "false");
+  renderModelList();
+});
+
 // 流程（不绕过任何校验）。系统文件面板对 CGEvent 键盘不可达，自动化不能靠它选图。
 const boot = await invoke("prod_boot_hint").catch(() => ({}));
 if (boot?.dev) document.body.dataset.dev = "1";

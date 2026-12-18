@@ -864,6 +864,25 @@
   background: var(--bg); color: var(--text); font-size: 11px; line-height: 1.4; box-shadow: 0 2px 8px rgba(0,0,0,.25);
 }
 .culling-state { color: var(--muted); }
+.culling-badge-review {
+  height: 15px; padding: 0 4px; border: 1px solid var(--line); border-radius: 3px;
+  background: var(--bg); color: var(--text); font-size: 9px; cursor: pointer;
+}
+#culling-scope { display: inline-flex; gap: 2px; }
+#culling-scope button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+#culling-scope-note { color: var(--muted); }
+
+/* V3-13 · 本机模型页 */
+#model-dialog { display: none; position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.5); }
+#model-dialog:not([hidden]) { display: flex; align-items: center; justify-content: center; }
+#model-dialog[hidden] { display: none !important; }
+#model-dialog .dlg-card { width: 520px; max-height: 82vh; overflow: auto; }
+#model-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.model-row { display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 4px; }
+.model-purpose { font-size: 12px; font-weight: 600; color: var(--text); }
+.model-detail { font-size: 11px; color: var(--muted); }
+.model-reason { font-size: 10px; color: var(--muted); }
+#model-search { flex: 1 1 200px; min-width: 140px; }
 
 /* V3-06 · 选片查询/标记/多图比较/组图 */
 #curation-bar, #mark-bar, #multi-compare-bar {

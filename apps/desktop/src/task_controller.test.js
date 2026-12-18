@@ -28,6 +28,37 @@ function fakeDom() {
   };
 }
 
+test("V3-13 辅助任务行按 kind+id 路由，不与批次互串", () => {
+  const doc = fakeDom();
+  const ctrl = createTaskController({ document: doc, invoke: async () => ({}), status() {}, fail() {} });
+  let cullStop = 0;
+  let modelRetry = 0;
+  ctrl.showAux("culling", 7, { label: "检查中 2/5", stoppable: true }, {
+    view() {}, stop() { cullStop += 1; },
+  });
+  ctrl.showAux("model", "sky-v1", { label: "下载中", retryable: true }, {
+    view() {}, retry() { modelRetry += 1; },
+  });
+  const aux = doc.node("task-aux");
+  assert.equal(aux.children.length, 2);
+  assert.equal(aux.children[0].dataset.taskKind, "culling");
+  assert.equal(aux.children[1].dataset.taskKind, "model");
+  // 停止按钮只触发对应任务。
+  const cullStopBtn = aux.children[0].children.find((c) => c.textContent === "停止");
+  const modelRetryBtn = aux.children[1].children.find((c) => c.textContent === "重试");
+  cullStopBtn.fire("click");
+  modelRetryBtn.fire("click");
+  assert.equal(cullStop, 1);
+  assert.equal(modelRetry, 1);
+  // 同一 key 更新不新增行。
+  ctrl.showAux("culling", 7, { label: "完成", stoppable: false }, { view() {} });
+  assert.equal(aux.children.length, 2);
+  assert.match(aux.children[0].children[0].textContent, /完成/);
+  // 移除后消失。
+  ctrl.dropAux("model", "sky-v1");
+  assert.equal(aux.children.length, 1);
+});
+
 test("旧批查询迟到不覆盖当前批，焦点与保存状态不被抢占", async () => {
   const timers = [];
   const originalSet = globalThis.setTimeout;

@@ -8,7 +8,9 @@ import {
   allocateIntent,
   beginView,
   checkedClean,
+  computeCullingScope,
   createCullingState,
+  defaultCullingScope,
   hideSuggestions,
   markStarted,
   markStopped,
@@ -82,6 +84,35 @@ test("C28-02 同名对端用稳定序号，筛选隐藏时提示且不改筛选"
   const starred = reasonFor(item, group, "starred");
   assert.equal(starred.hiddenHint, true);
   assert.match(starred.text, /切回「全部」/);
+});
+
+test("V3-13 范围按查询顺序取交集，排除被筛掉的勾选且不自动扩大", () => {
+  const visible = ["b", "d", "a"]; // 查询后的有序结果
+  const selected = ["d", "x", "a"]; // x 被筛掉
+  const picked = computeCullingScope(visible, selected, "selected");
+  assert.deepEqual(picked.memberIds, ["d", "a"], "按浏览顺序，排除被筛掉的 x");
+  assert.equal(picked.count, 2);
+  assert.equal(picked.hiddenSelectedCount, 1);
+  assert.equal(picked.resultCount, 3);
+  assert.equal(picked.selectedCount, 3);
+
+  const result = computeCullingScope(visible, selected, "result");
+  assert.deepEqual(result.memberIds, ["b", "d", "a"]);
+
+  // 勾选全被筛掉：保持空，不自动扩大到结果。
+  const none = computeCullingScope(visible, ["x", "y"], "selected");
+  assert.deepEqual(none.memberIds, []);
+  assert.equal(none.count, 0);
+  assert.equal(defaultCullingScope(0), "result");
+  assert.equal(defaultCullingScope(3), "selected");
+});
+
+test("V3-13 点分与下划线原因码都能取到文案", async () => {
+  const { REASON_TEXT } = await import("./culling_controller.js");
+  assert.ok(REASON_TEXT["group_pair.low_distance"]);
+  assert.ok(REASON_TEXT["group_pair.burst_like"]);
+  assert.ok(REASON_TEXT["textured_blocks.detail_weak"]);
+  assert.ok(REASON_TEXT.single_face_both_eyes_aperture_low);
 });
 
 test("C28-03 只有完成且无建议才称未发现，未判/失败不算通过", () => {

@@ -13,6 +13,9 @@ export function createCullingView({
   onRefresh,
   onHide,
   onVisible,
+  onScope,
+  onReview,
+  onModels,
 }) {
   const el = {
     open: doc.getElementById("culling-open"),
@@ -22,6 +25,10 @@ export function createCullingView({
     stop: doc.getElementById("culling-stop"),
     hide: doc.getElementById("culling-hide"),
     gridSlot: doc.getElementById("grid-slot"),
+    scopeSelected: doc.getElementById("culling-scope-selected"),
+    scopeResult: doc.getElementById("culling-scope-result"),
+    scopeNote: doc.getElementById("culling-scope-note"),
+    models: doc.getElementById("culling-models"),
   };
   let shown = false;
 
@@ -58,6 +65,19 @@ export function createCullingView({
       toggle.setAttribute("aria-expanded", panel.hidden ? "false" : "true");
     });
     wrap.append(toggle, panel);
+    // V3-13/3.5：相似建议可从提示直接进入比较（固定本格为参考，候选为对端清单）。
+    if (onReview && (item.suggestions || []).some((s) => s.kind === "similar")) {
+      const review = doc.createElement("button");
+      review.type = "button";
+      review.className = "culling-badge-review";
+      review.textContent = "比较";
+      review.setAttribute("aria-label", `从 ${photoId} 的相似建议进入比较`);
+      review.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onReview(photoId, item);
+      });
+      wrap.append(review);
+    }
     return wrap;
   }
 
@@ -93,12 +113,33 @@ export function createCullingView({
     if (Array.isArray(s.groupUnavailable) && s.groupUnavailable.length) {
       el.progress.textContent += " · 部分能力不可用";
     }
+    // V3-13/3.2：失败/不可用项单列，重查按钮兼作重试未完成入口。
+    if (typeof s.failedCount === "number" && s.failedCount > 0) {
+      el.progress.textContent += ` · ${s.failedCount} 项待重试`;
+      if (el.refresh) el.refresh.textContent = "重试未完成";
+    } else if (el.refresh) {
+      el.refresh.textContent = "重查";
+    }
   }
 
   function setActive(on) {
     if (el.open) el.open.setAttribute("aria-pressed", on ? "true" : "false");
     if (el.bar) el.bar.hidden = !on;
     shown = on;
+  }
+
+  /** V3-13/2.1：投影范围按钮与说明（勾选/结果/隐藏数量，只读不改筛选）。 */
+  function setScope(scope, info) {
+    if (el.scopeSelected) {
+      el.scopeSelected.setAttribute("aria-pressed", scope === "selected" ? "true" : "false");
+    }
+    if (el.scopeResult) {
+      el.scopeResult.setAttribute("aria-pressed", scope === "result" ? "true" : "false");
+    }
+    if (!el.scopeNote || !info) return;
+    const parts = [`本次检查 ${info.count} 张（勾选 ${info.selectedCount}／结果 ${info.resultCount}）`];
+    if (info.hiddenSelectedCount) parts.push(`${info.hiddenSelectedCount} 张勾选已被筛掉，不纳入`);
+    el.scopeNote.textContent = parts.join("；");
   }
 
   if (el.open) {
@@ -115,6 +156,21 @@ export function createCullingView({
   }
   if (el.stop) el.stop.addEventListener("click", () => onStop?.());
   if (el.refresh) el.refresh.addEventListener("click", () => onRefresh?.());
+  if (el.models) el.models.addEventListener("click", () => onModels?.());
+  if (el.scopeSelected) {
+    el.scopeSelected.addEventListener("click", () => {
+      el.scopeSelected.setAttribute("aria-pressed", "true");
+      el.scopeResult?.setAttribute("aria-pressed", "false");
+      onScope?.("selected");
+    });
+  }
+  if (el.scopeResult) {
+    el.scopeResult.addEventListener("click", () => {
+      el.scopeResult.setAttribute("aria-pressed", "true");
+      el.scopeSelected?.setAttribute("aria-pressed", "false");
+      onScope?.("result");
+    });
+  }
   if (el.hide) {
     el.hide.addEventListener("click", () => {
       project({ visible: false });
@@ -130,5 +186,5 @@ export function createCullingView({
     project(state);
   }
 
-  return { sync, setActive, project, get shown() { return shown; }, el };
+  return { sync, setActive, project, setScope, get shown() { return shown; }, el };
 }

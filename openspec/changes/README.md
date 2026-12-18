@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-13 · 本机模型与辅助选片](2026-12-18-manage-local-models-and-assist-photo-culling/proposal.md) · 提案。提前备齐离线资源，从当前筛选结果或勾选项按需检查相似画面、清晰度和闭眼情况，直接并排复核，保留手动标记与顺序。[设计](2026-12-18-manage-local-models-and-assist-photo-culling/design.md) · [任务](2026-12-18-manage-local-models-and-assist-photo-culling/tasks.md) · [审阅](2026-12-18-manage-local-models-and-assist-photo-culling/review.md)
+（空）
 
 ## 已归档
+
+- [V3-13 · 本机模型与辅助选片](archive/2026-12-18-manage-local-models-and-assist-photo-culling/proposal.md) · 已交付主体能力。从当前筛选结果或勾选项按明确范围发起辅助选片，按拍摄时间邻近与画面指纹逐对核实相似、检查清晰度与过曝，Vision 逐脸判断闭眼并回传脸框位置；提示可直接固定参考并排复核、按浏览顺序轮换候选，无候选转单张大图；同来源进修图不丢检查、纯浏览成员可在比较格改标。全新本机模型管理层：按用途查看内置/系统/随包/下载的就绪状态与版本，HTTPS 清单校验、逐文件摘要核验、下载源安全约束、版本生效代次与候选身份绑定（换版保护旧确认）；能力目录页与共用任务面板辅助行。行为规范合入 [本机模型与离线准备](../specs/local-model-management/spec.md)，并增补 [文件夹选片与双格式照片](../specs/folder-photo-workspace/spec.md)。全量门禁绿（415 node + Rust + clippy + fmt + hygiene）；相似性、透明掩码、验源同缓冲、范围过滤、逐脸判定、分页、候选身份与任务路由均单测/服务集成覆盖。真实限制：模型二进制实际下载与 Core ML 编译切换（沙箱网络不可达，授权与清单已核实）、逐项开关与单条忽略恢复、失败项精细重试、脸部框图形叠加、真机 GUI 全流程——如实标注，详见[任务](archive/2026-12-18-manage-local-models-and-assist-photo-culling/tasks.md)。
 
 - [V3-12 · 取样修复与消除](archive/2026-12-18-add-sampled-repair-and-removal/proposal.md) · 已交付核心能力。在「修复」用点修、修复画笔、仿制图章和区域修补共用本机取样清理瑕疵；每处可换源、限定目标与保护、检查与撤回，按列表顺序从修复前画面合成，旧圆点按原算法兼容，随版本保存与冻结出片。行为规范合入 [取样修复与消除](../specs/sampled-repair/spec.md)，并增补 [批量同步调整](../specs/batch-adjustment-sync/spec.md)。全量门禁绿（412 node + Rust + clippy + fmt + hygiene）；核心求值像素夹具 8 项、服务往返 2 项、快路绕行与同步排除均覆盖。真机 GUI 15/15（合成夹具 + 真实 JPEG，四工具落点/形状/锚点/存档/启停/删除/隐藏标记/重开续编/真照片落点，见 `artifacts/v3-12-verification/gui/gui-report.json`，走查中发现并修复两处前端缺陷）。未覆盖：RAW 全流程、连续笔迹/区域套索/锚点拖动的逐帧取证、慢路径定量实测——由单测与服务集成覆盖并如实标注，详见[任务](archive/2026-12-18-add-sampled-repair-and-removal/tasks.md)。
 

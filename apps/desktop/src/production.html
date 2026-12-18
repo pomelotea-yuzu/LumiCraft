@@ -23,6 +23,8 @@
       </div>
       <!-- 备份与恢复保持常驻可达（design 1.2：备份入口仍可用），不依赖菜单展开。 -->
       <button id="backup-open" class="tb-btn-file" title="备份或恢复本机已保存的编辑">备份与恢复…</button>
+      <!-- V3-13/1.6：本机模型常驻入口，无照片也能查看离线能力。 -->
+      <button id="model-open" class="tb-btn-file" title="查看本机模型用途、来源、版本与离线状态">本机模型…</button>
       <span id="file-name" hidden><span class="saved-dot" id="file-saved-dot"></span><span id="file-title"></span></span>
     </div>
     <div id="tool-tabs" role="tablist" aria-label="工具">
@@ -205,6 +207,11 @@
             <button class="curation-facet" data-facet="edited" data-value="edited" aria-pressed="false">已修</button>
             <button class="curation-facet" data-facet="edited" data-value="unedited" aria-pressed="false">未修</button>
           </span>
+          <span class="curation-facets" role="group" aria-label="格式筛选">
+            <button class="curation-facet" data-facet="formats" data-value="raw" aria-pressed="false">RAW</button>
+            <button class="curation-facet" data-facet="formats" data-value="jpeg" aria-pressed="false">JPEG</button>
+            <button class="curation-facet" data-facet="formats" data-value="heic" aria-pressed="false">HEIC</button>
+          </span>
           <button id="curation-sort" title="切换按名称/拍摄时间排序">排序：名称</button>
           <button id="curation-reverse" aria-pressed="false" title="反向排序">⇅</button>
           <span id="curation-conditions" aria-live="polite"></span>
@@ -229,9 +236,15 @@
         <div id="multi-compare-slots" hidden role="list" aria-label="并排比较"></div>
         <div id="culling-bar" hidden aria-live="polite">
           <span id="culling-progress">准备检查…</span>
+          <span id="culling-scope" role="group" aria-label="检查范围">
+            <button id="culling-scope-selected" aria-pressed="false">本次勾选</button>
+            <button id="culling-scope-result" aria-pressed="true">当前结果</button>
+          </span>
+          <span id="culling-scope-note" aria-live="polite"></span>
           <button id="culling-refresh" hidden>重查</button>
           <button id="culling-stop" hidden>停止</button>
           <button id="culling-hide" hidden>隐藏建议</button>
+          <button id="culling-models">本机模型</button>
         </div>
         <div id="grid-compare-bar" hidden aria-live="polite">
           <span id="grid-compare-status">请选择两张不同照片</span>
@@ -854,6 +867,7 @@
   </div>
   <!-- UI03 D4：固定的非模态任务入口结果区；后台刷新不抢焦点。 -->
   <div id="task-panel" hidden aria-label="任务结果">
+    <div id="task-aux" aria-label="辅助任务（检查与下载）"></div>
     <div id="task-rows"></div>
     <div class="task-actions">
       <button id="task-close">收起</button>
@@ -992,6 +1006,23 @@
       <p class="dlg-note" id="recent-note"></p>
       <div class="dlg-actions">
         <button id="recent-cancel">关闭</button>
+      </div>
+    </div>
+  </div>
+  <!-- V3-13/1.6：本机模型与离线能力。只读目录 + 按用途查找 + 筛选状态。 -->
+  <div id="model-dialog" hidden>
+    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="model-dialog-title">
+      <p class="dlg-title" id="model-dialog-title">本机模型</p>
+      <p class="dlg-note">查看用途、来源、版本、占用与离线状态；系统项由系统管理，应用不提供同版下载或移除。</p>
+      <div class="dlg-actions">
+        <input id="model-search" type="search" placeholder="按用途查找（如 选片、天空）" aria-label="按用途查找模型" />
+        <button id="model-filter-ready" aria-pressed="false">只看已就绪</button>
+        <button id="model-filter-missing" aria-pressed="false">只看缺失</button>
+      </div>
+      <div id="model-list" role="list" aria-live="polite"></div>
+      <p class="dlg-note" id="model-note"></p>
+      <div class="dlg-actions">
+        <button id="model-dialog-close">关闭</button>
       </div>
     </div>
   </div>

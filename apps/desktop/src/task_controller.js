@@ -10,6 +10,8 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
   const unfinishedEl = doc.getElementById("task-unfinished");
   const openBtn = doc.getElementById("task-open");
   const closeBtn = doc.getElementById("task-close");
+  const auxEl = doc.getElementById("task-aux");
+  const auxRows = new Map();
   const names = new Map();
   let current = null;
   let generation = 0;
@@ -142,8 +144,62 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
       .catch(reportError);
   });
 
+  /**
+   * V3-13/3.6：辅助任务行（辅助选片检查、模型下载）按 kind + taskId 路由，
+   * 与同步/导出批次互不串用。重复同一 key 只更新该行；关闭面板不停止后台任务，
+   * 完成不抢焦点。controls 可给 { label, stop, retry, view } 回调。
+   */
+  function showAux(kind, taskId, info, controls = {}) {
+    if (!auxEl) return;
+    const key = `${kind}:${taskId}`;
+    auxRows.set(key, { kind, taskId, info, controls });
+    renderAux();
+  }
+
+  function dropAux(kind, taskId) {
+    auxRows.delete(`${kind}:${taskId}`);
+    renderAux();
+  }
+
+  function renderAux() {
+    if (!auxEl) return;
+    auxEl.replaceChildren();
+    for (const { kind, taskId, info, controls } of auxRows.values()) {
+      const line = doc.createElement("div");
+      line.className = "task-row task-aux-row";
+      line.dataset.taskKind = kind;
+      line.dataset.taskId = String(taskId);
+      const name = doc.createElement("span");
+      name.className = "task-name";
+      name.textContent = `${kind === "culling" ? "辅助选片" : kind === "model" ? "模型" : kind}：${info?.label ?? info ?? ""}`;
+      line.append(name);
+      if (typeof controls.view === "function") {
+        const view = doc.createElement("button");
+        view.textContent = "查看";
+        view.addEventListener("click", () => controls.view());
+        line.append(view);
+      }
+      if (typeof controls.stop === "function" && info?.stoppable) {
+        const stop = doc.createElement("button");
+        stop.textContent = "停止";
+        stop.addEventListener("click", () => controls.stop());
+        line.append(stop);
+      }
+      if (typeof controls.retry === "function" && info?.retryable) {
+        const retry = doc.createElement("button");
+        retry.textContent = "重试";
+        retry.addEventListener("click", () => controls.retry());
+        line.append(retry);
+      }
+      auxEl.append(line);
+    }
+    auxEl.hidden = auxRows.size === 0;
+  }
+
   return {
     show,
+    showAux,
+    dropAux,
     rememberName,
     generation: () => generation,
     current: () => current,
