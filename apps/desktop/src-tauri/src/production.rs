@@ -243,38 +243,10 @@ struct DiscSpec {
     y_positive: &'static str,
 }
 
-const PANEL_DISCS: [DiscSpec; 3] = [
-    DiscSpec {
-        id: "tone",
-        title: "明暗与冷暖",
-        x_key: "color.temperature",
-        x_negative: "冷",
-        x_positive: "暖",
-        y_key: "exposure.ev",
-        y_negative: "暗",
-        y_positive: "亮",
-    },
-    DiscSpec {
-        id: "contrast",
-        title: "高光与阴影",
-        x_key: "tone.shadows",
-        x_negative: "压暗",
-        x_positive: "提亮",
-        y_key: "tone.highlights",
-        y_negative: "压暗",
-        y_positive: "提亮",
-    },
-    DiscSpec {
-        id: "saturation",
-        title: "反差与浓淡",
-        x_key: "color.vibrance",
-        x_negative: "淡",
-        x_positive: "浓",
-        y_key: "tone.contrast",
-        y_negative: "柔",
-        y_positive: "强",
-    },
-];
+// UI05/3.1：移除三个双轴圆盘。六个参数（色温/曝光/高光/阴影/自然饱和度/对比度）
+// 仍在 PANEL_GROUPS 中以独立滑杆+数值呈现，旧版本已有值直接显示。保留空规格让
+// 协议字段稳定（前端 panelModel 要求 discs 为数组），不下发任何圆盘 UI。
+const PANEL_DISCS: [DiscSpec; 0] = [];
 
 fn label_of(key: &str) -> &'static str {
     PANEL_LABELS

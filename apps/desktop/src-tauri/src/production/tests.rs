@@ -29,7 +29,7 @@ fn archive_attach_failure_is_visible_not_silent() {
 }
 
 #[test]
-fn panel_specs_generate_four_four_three_three_and_three_discs_for_both_sources() {
+fn panel_specs_generate_four_four_three_three_and_no_discs_for_both_sources() {
     for source in [SourceKind::Ordinary, SourceKind::Raw] {
         let spec = panel_specs(source);
         let groups = spec["groups"].as_array().expect("groups");
@@ -85,14 +85,22 @@ fn panel_specs_generate_four_four_three_three_and_three_discs_for_both_sources()
             );
             assert_eq!(item["applicable"], true, "{key} 两类源都适用");
         }
+        // UI05/3.1：圆盘已移除，六个参数仍在上面的 groups 滑杆中。
         let discs = spec["discs"].as_array().expect("discs");
-        assert_eq!(discs.len(), 3, "{source:?} 必须有三个圆盘");
-        assert_eq!(discs[0]["x"]["key"], "color.temperature");
-        assert_eq!(discs[0]["y"]["key"], "exposure.ev");
-        assert_eq!(discs[1]["x"]["key"], "tone.shadows");
-        assert_eq!(discs[1]["y"]["key"], "tone.highlights");
-        assert_eq!(discs[2]["x"]["key"], "color.vibrance");
-        assert_eq!(discs[2]["y"]["key"], "tone.contrast");
+        assert!(discs.is_empty(), "{source:?} 不得下发任何圆盘");
+        for key in [
+            "color.temperature",
+            "exposure.ev",
+            "tone.highlights",
+            "tone.shadows",
+            "color.vibrance",
+            "tone.contrast",
+        ] {
+            assert!(
+                keys.iter().any(|k| k == key),
+                "{key} 必须仍作为独立滑杆存在"
+            );
+        }
         assert_eq!(
             spec["sourceKind"],
             match source {

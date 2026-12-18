@@ -452,6 +452,26 @@ themeBtn.addEventListener("click", () => {
   }
 });
 
+// UI05/3.1：八类工具分类高亮。四个基础工具由 data-tool-tab 映射到真实 setTool，
+// 另四类由 data-tool-action 映射到既有面板模式/局部子工具。高亮只表达当前入口，
+// 不改编辑语义、不写任何参数值。setTool 只负责基础四类的高亮，新四类由点击时
+// 的 setActiveToolAction 单独维护，避免光色(tool=view)与显影(也落在 view)同亮。
+function syncToolTabActive(tool) {
+  for (const btn of document.querySelectorAll("#tool-tabs button[data-tool-tab]")) {
+    btn.dataset.active = btn.dataset.toolTab === tool ? "1" : "0";
+  }
+  // 基础工具被激活时，清掉新四类的高亮（它们不是当前工具态）。
+  for (const btn of document.querySelectorAll("#tool-tabs button[data-tool-action]")) {
+    btn.dataset.active = "0";
+  }
+}
+function setActiveToolAction(action) {
+  for (const btn of document.querySelectorAll("#tool-tabs button")) {
+    const id = btn.dataset.toolAction ?? btn.dataset.toolTab;
+    btn.dataset.active = id === action ? "1" : "0";
+  }
+}
+
 // V3-03/1.2：顶栏布局接线集中在此函数，脚本末尾统一调用（确保 DOM 与初始态就绪）。
 function wireTopbarLayout() {
   const wrap = document.getElementById("file-menu-wrap");
@@ -481,6 +501,36 @@ function wireTopbarLayout() {
   topGrid?.addEventListener("click", () => {
     if (gridBtn && !gridBtn.disabled) gridBtn.click();
   });
+  // UI05/2.1：工作区导航同样复用已有入口，不引入第二套工作区状态。
+  document.getElementById("ws-cull")?.addEventListener("click", () => {
+    if (gridBtn && !gridBtn.disabled) gridBtn.click();
+  });
+  document.getElementById("ws-edit")?.addEventListener("click", () => {
+    document.getElementById("grid-back")?.click();
+  });
+  // UI05/3.1：新增四类工具入口——复用既有面板模式与局部子工具，不新拆控制器。
+  for (const btn of document.querySelectorAll("#tool-tabs button[data-tool-action]")) {
+    btn.addEventListener("click", () => {
+      const action = btn.dataset.toolAction;
+      // 入口高亮即时反馈，不依赖后端成功；映射动作异步跟进。
+      setActiveToolAction(action);
+      if (action === "style" || action === "layers") {
+        try { styleController.setPanelMode(action); }
+        catch (error) { fail(error?.message || String(error)); }
+      } else if (action === "develop") {
+        void setTool("view").then(() => {
+          document.getElementById("panel-mode-adjust")?.click();
+          document.getElementById("raw-develop-box")?.scrollIntoView?.({ block: "center" });
+          setActiveToolAction("develop");
+        }).catch((error) => fail(error?.message || String(error)));
+      } else if (action === "portrait") {
+        void setTool("gradient").then(() => {
+          document.querySelector('[data-local-tool="skin"]')?.click();
+          setActiveToolAction("portrait");
+        }).catch((error) => fail(error?.message || String(error)));
+      }
+    });
+  }
   // V3-05/3.3：临时查看配对 JPEG 的相机直出（不改编辑来源）。
   document.getElementById("view-direct")?.addEventListener("click", () => {
     void viewDirectJpeg();
@@ -2758,9 +2808,7 @@ async function setTool(tool) {
   exitLevelMode();
   state.lastFrameSeq = 0;
   stageWrap.dataset.tool = tool;
-  for (const btn of document.querySelectorAll("[data-tool-tab]")) {
-    btn.dataset.active = btn.dataset.toolTab === tool ? "1" : "0";
-  }
+  syncToolTabActive(tool);
   const home = document.getElementById("panel-home");
   const toolPane = document.getElementById("panel-tool");
   const inTool = tool !== "view";
@@ -6092,7 +6140,11 @@ document.getElementById("compare").addEventListener("click", async () => {
 
 // 工具页签：调整 / 裁剪 / 局部。切到工具态换右栏容器内容，不改编辑语义（D3）。
 for (const btn of document.querySelectorAll("[data-tool-tab]")) {
-  btn.addEventListener("click", () => setTool(btn.dataset.toolTab).catch((error) => fail(error?.message || String(error))));
+  btn.addEventListener("click", () => {
+    // 入口高亮即时反馈，不依赖 setTool 的后端往返成功。
+    setActiveToolAction(btn.dataset.toolTab);
+    setTool(btn.dataset.toolTab).catch((error) => fail(error?.message || String(error)));
+  });
 }
 toolBackBtn.addEventListener("click", () => setTool("view").catch((error) => fail(error?.message || String(error))));
 saveRetryBtn.addEventListener("click", async () => {
@@ -6449,9 +6501,7 @@ async function adoptOpenInfo(info, path) {
     if (state.tool !== "view") {
       state.tool = "view";
       stageWrap.dataset.tool = "view";
-      for (const btn of document.querySelectorAll("[data-tool-tab]")) {
-        btn.dataset.active = btn.dataset.toolTab === "view" ? "1" : "0";
-      }
+      syncToolTabActive("view");
       document.getElementById("panel-home").hidden = false;
       document.getElementById("panel-tool").hidden = true;
       cropControlsEl.hidden = true;
@@ -6523,6 +6573,13 @@ async function adoptOpenInfo(info, path) {
 function setGridOpen(on) {
   if (!isGroup(state.workspaceState)) return;
   state.gridOpen = on;
+  // UI05/2.1：工作区导航与网格状态同步，指向同一份 gridOpen，不另立状态。
+  const wsCull = document.getElementById("ws-cull");
+  const wsEdit = document.getElementById("ws-edit");
+  if (wsCull && wsEdit) {
+    wsCull.setAttribute("aria-selected", on ? "true" : "false");
+    wsEdit.setAttribute("aria-selected", on ? "false" : "true");
+  }
   state.workspaceState = setWorkspaceView(state.workspaceState, on ? "grid" : "strip");
   workspaceView.setGridEnabled(on);
   workspaceView.reset();
@@ -6763,7 +6820,7 @@ async function openBrowse(paths, source) {
   setCurationBarsVisible(true);
   refreshCurationQuery();
   void loadCurationMarks();
-  document.getElementById("grid-open-top")?.focus?.();
+  (document.getElementById("ws-cull") ?? document.getElementById("grid-open-top"))?.focus?.();
   openTopLayer(workspaceView.gridEl);
   status(`选片：${info.fileCount ?? info.workspace?.entries?.length ?? 0} 张照片`);
   syncViewDirectButton();

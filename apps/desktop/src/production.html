@@ -27,18 +27,17 @@
       <button id="model-open" class="tb-btn-file" title="查看本机模型用途、来源、版本与离线状态">本机模型…</button>
       <span id="file-name" hidden><span class="saved-dot" id="file-saved-dot"></span><span id="file-title"></span></span>
     </div>
-    <div id="tool-tabs" role="tablist" aria-label="工具">
-      <button id="tool-view" data-tool-tab="view" data-active="1">调整</button>
-      <button id="tool-crop" data-tool-tab="crop">裁剪</button>
-      <button id="tool-local" data-tool-tab="gradient">局部</button>
-      <button id="tool-repair" data-tool-tab="repair">修复</button>
-    </div>
+    <!-- UI05/2.1：中间改为工作区导航（选片/修图），复用既有 grid-open-top 与 grid-back 入口 -->
+    <nav id="workspace-nav" role="tablist" aria-label="工作区">
+      <button id="ws-cull" type="button" role="tab" aria-selected="false" title="打开选片网格">选片</button>
+      <button id="ws-edit" type="button" role="tab" aria-selected="true" title="回到修图大图">修图</button>
+    </nav>
     <div class="tb-group tb-right">
       <button id="compare" data-active="0" title="看原图（前）">前</button>
       <button id="view-direct" hidden title="临时查看配对 JPEG 的相机直出（不改变编辑文件）" aria-label="看直出">看直出</button>
       <button id="undo" title="⌘Z" aria-label="撤销">撤销</button>
       <button id="redo" title="⇧⌘Z" aria-label="重做">重做</button>
-      <button id="grid-open-top" title="打开选片网格" aria-label="选片">选片</button>
+      <button id="grid-open-top" title="打开选片网格" aria-label="选片" hidden>选片</button>
       <button id="task-open" title="查看当前或最近的同步／导出任务" aria-label="任务">任务<span class="badge" id="task-badge" hidden></span></button>
       <button id="tool-find" title="查找工具（⌘K）" aria-label="查找工具">查找</button>
       <button id="focus-toggle" aria-pressed="false" title="专注查看（隐藏面板，保留退出入口）" aria-label="专注查看">专注</button>
@@ -282,6 +281,18 @@
       </div>
     </section>
     <aside id="panel" aria-label="调整" hidden>
+      <!-- UI05/3.1：八类工具分类入口。id/data-tool-tab 保留原四个，新增四类映射既有
+           面板模式与局部子工具，不新拆控制器、不写值，只切换当前工具与作用对象。 -->
+      <div id="tool-tabs" role="tablist" aria-label="工具分类">
+        <button id="tool-view" data-tool-tab="view" data-active="1"><span class="ti">◐</span>光色</button>
+        <button id="tool-develop" data-tool-action="develop"><span class="ti">◑</span>显影</button>
+        <button id="tool-crop" data-tool-tab="crop"><span class="ti">▣</span>构图</button>
+        <button id="tool-local" data-tool-tab="gradient"><span class="ti">◗</span>局部</button>
+        <button id="tool-portrait" data-tool-action="portrait"><span class="ti">☺</span>人像</button>
+        <button id="tool-repair" data-tool-tab="repair"><span class="ti">✚</span>修复</button>
+        <button id="tool-style" data-tool-action="style"><span class="ti">✦</span>风格</button>
+        <button id="tool-layers" data-tool-action="layers"><span class="ti">▤</span>图层</button>
+      </div>
       <div id="panel-home">
         <div id="panel-mode-tabs" role="tablist" aria-label="右栏模式">
           <button id="panel-mode-adjust" data-active="1">调整</button>
@@ -835,7 +846,7 @@
   </footer>
   <!-- C11 导出对话框：同一面板确认范围、格式、尺寸与目的地 -->
   <div id="export-dialog" hidden>
-    <div class="dlg-card">
+    <div class="dlg-card export-card">
       <p class="dlg-title">导出照片</p>
       <div class="dlg-formats" role="radiogroup" aria-label="导出范围">
         <label class="fmt"><span><input type="radio" name="export-scope" id="export-scope-current" value="current" checked /> 当前</span><em>1 张</em></label>
