@@ -643,6 +643,8 @@ pub fn run() {
             production::culling::prod_local_model_catalog,
             production::culling::prod_local_model_filter,
             production::culling::prod_local_model_active,
+            production::culling::prod_local_model_prepare,
+            production::culling::prod_local_model_remove,
             production::curation::prod_curation_marks,
             production::curation::prod_curation_metadata,
             production::curation::prod_curation_apply_marks,

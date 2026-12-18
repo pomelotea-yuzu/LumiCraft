@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::rules::{ItemState, Suggestion};
+use super::rules::{CheckOptions, ItemState, Suggestion};
 
 /// 意图号：WebView 在 invoke 前分配，单调递增，跨撤销不复用。
 pub type IntentId = u64;
@@ -49,6 +49,10 @@ pub struct CullingIntent {
     pub group: FrozenGroup,
     /// true 表示对同一活动 run 的重查；false 为全新启动。
     pub refresh: bool,
+    /// V3-13/3.4：本次启用的检查项，冻结进 run。
+    pub checks: CheckOptions,
+    /// V3-13/3.2：true 表示只补上轮失败/未完成项并复用成功项特征。
+    pub retry_failed: bool,
 }
 
 /// 活动 run 的运行状态（小摘要，可高频轮询）。
@@ -118,6 +122,10 @@ pub struct CullingAccepted {
     pub run_id: RunId,
     pub intent: IntentId,
     pub already_running: bool,
+    /// V3-13/3.4：本轮冻结的检查项开关，交给执行层门控规则与 Vision 请求。
+    pub checks: CheckOptions,
+    /// V3-13/3.2：是否只补失败项并复用上轮特征。
+    pub retry_failed: bool,
 }
 
 /// 内部一条落定结果。
@@ -221,6 +229,8 @@ impl CullingStateMachine {
                 run_id: *run_id,
                 intent: intent.intent,
                 already_running: true,
+                checks: intent.checks,
+                retry_failed: intent.retry_failed,
             });
         }
         // 迟到启动：意图小于当前活动 run 的意图，不能取代新组。
@@ -249,6 +259,8 @@ impl CullingStateMachine {
             run_id,
             intent: intent.intent,
             already_running: false,
+            checks: intent.checks,
+            retry_failed: intent.retry_failed,
         })
     }
 
@@ -621,6 +633,8 @@ mod tests {
                 intent,
                 group: group("w1"),
                 refresh: false,
+                checks: CheckOptions::default(),
+                retry_failed: false,
             })
             .unwrap();
         let run = accepted.run_id;
@@ -639,6 +653,8 @@ mod tests {
             intent,
             group: group("w1"),
             refresh: false,
+            checks: CheckOptions::default(),
+            retry_failed: false,
         });
         assert!(accepted.is_none(), "撤销的意图晚到不得启动");
         assert!(m.status().is_none());
@@ -653,6 +669,8 @@ mod tests {
                 intent: i,
                 group: group("w1"),
                 refresh: false,
+                checks: CheckOptions::default(),
+                retry_failed: false,
             })
             .unwrap();
         let a2 = m
@@ -660,6 +678,8 @@ mod tests {
                 intent: i,
                 group: group("w2"),
                 refresh: false,
+                checks: CheckOptions::default(),
+                retry_failed: false,
             })
             .unwrap();
         // 同一意图幂等返回同一票（run/intent 相同），只有 already_running 标记不同。
@@ -682,6 +702,8 @@ mod tests {
                 intent: i2,
                 group: group("w1"),
                 refresh: true,
+                checks: CheckOptions::default(),
+                retry_failed: false,
             })
             .unwrap();
         assert_eq!(a2.run_id, 2);
@@ -702,6 +724,8 @@ mod tests {
                 intent: i,
                 group: group("w1"),
                 refresh: false,
+                checks: CheckOptions::default(),
+                retry_failed: false,
             })
             .unwrap();
         m.update_progress(a.run_id, "reading", 1, 2, vec![]);
@@ -746,6 +770,8 @@ mod tests {
                 intent,
                 group: group("w1"),
                 refresh: false,
+                checks: CheckOptions::default(),
+                retry_failed: false,
             })
             .unwrap()
             .run_id;

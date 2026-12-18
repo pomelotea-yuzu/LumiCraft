@@ -200,6 +200,42 @@ fn digest_matches(bytes: &[u8], expected_hex: &str) -> bool {
     out.eq_ignore_ascii_case(expected_hex)
 }
 
+/// 审核过的可下载资源清单目录。界面只按资源 ID 与版本取，不接受下载地址或安装路径。
+/// 首个条目来自已核实 MIT 授权的 `twistlabs/fotometis-sky` 固定修订。
+#[must_use]
+pub fn catalog_manifest(resource_id: &str) -> Option<(ResourceManifest, &'static str)> {
+    match resource_id {
+        "sky-seg-small" => Some((
+            ResourceManifest {
+                resource_id: "sky-seg-small".into(),
+                version: "2026-12-18".into(),
+                directory_id: "app-catalog".into(),
+                license: "MIT".into(),
+                attribution: "U2-Net sky seg (MIT) + Core ML conversion (MIT)".into(),
+                compatibility: "macOS 13+".into(),
+                files: vec![
+                    ManifestFile {
+                        relative_path: "SkySegSmall.mlpackage/Data/com.apple.CoreML/model.mlmodel"
+                            .into(),
+                        size: 0, // 发布前由审核流程核准固定字节数；0 表示清单未完整登记。
+                        sha256: "f12a39fe104d0a5d2285820d322d9697de5a5011ee355132cbc01822e9d1a06f"
+                            .into(),
+                    },
+                    ManifestFile {
+                        relative_path:
+                            "SkySegSmall.mlpackage/Data/com.apple.CoreML/weights/weight.bin".into(),
+                        size: 0,
+                        sha256: "5df3feebcc15a77480fabb9896b96036e5acc38dc043af414f09dc5b1d296efb"
+                            .into(),
+                    },
+                ],
+            },
+            "https://huggingface.co/twistlabs/fotometis-sky/resolve/97dfe50bf3fe4dc02badea287512afaf4ce857c2",
+        )),
+        _ => None,
+    }
+}
+
 /// 内置/系统能力目录。随程序提供或由系统管理，不单独安装/移除同版。
 #[must_use]
 pub fn builtin_catalog(vision_available: bool, bundled_sky: bool) -> Vec<Capability> {

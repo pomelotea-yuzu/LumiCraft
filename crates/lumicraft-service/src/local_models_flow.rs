@@ -4,9 +4,18 @@
 //! 候选身份走 [`crate::model_state`]。真正的下载、编译与生效文件切换由更高层编排，
 //! 且必须先用 [`crate::local_models`] 核验清单与字节。这里不含路径与照片信息外泄。
 
+use std::path::PathBuf;
+use std::process::Command;
+
 use crate::EditorService;
 use crate::culling::eyes::VisionEyeProvider;
-use crate::local_models::{Capability, builtin_catalog, filter_capabilities};
+use crate::error::ServiceError;
+use crate::local_models::{
+    Capability, builtin_catalog, catalog_manifest, filter_capabilities, remove_decision,
+};
+use crate::local_models_install::{
+    CurlFetcher, download_and_verify, install_verified, remove_installed,
+};
 use crate::lock;
 use crate::model_state::{CandidateConfirm, PendingCandidate};
 
@@ -100,5 +109,110 @@ impl EditorService {
     #[must_use]
     pub fn model_invalidate_generation(&self, generation: u64) -> usize {
         lock(&self.model_state).map_or(0, |mut st| st.invalidate_pending_for_generation(generation))
+    }
+
+    /// 应用支持目录（模型安装与创作数据分离）。只在此目录下安装，界面不传安装路径。
+    fn app_support_dir() -> PathBuf {
+        std::env::var("LUMICRAFT_MODEL_ROOT").map_or_else(
+            |_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                PathBuf::from(home).join("Library/Application Support/LumiCraft")
+            },
+            PathBuf::from,
+        )
+    }
+
+    /// 备齐一个已审核资源：按内置清单下载、逐文件核验、Core ML 编译试算、原子安装并激活。
+    /// 界面只传资源 ID 与版本；下载源与安装路径都由服务决定，不带照片信息。
+    ///
+    /// # Errors
+    /// 资源未登记、清单未完整核准（缺字节数）、网络/摘要/编译/安装失败时返回稳定错误码；
+    /// 任一失败都不改变当前生效版本。
+    pub fn model_prepare(&self, resource_id: &str, version: &str) -> Result<(), ServiceError> {
+        let (manifest, base_url) =
+            catalog_manifest(resource_id).ok_or(ServiceError::Fault("model.catalog.unknown"))?;
+        if manifest.version != version {
+            return Err(ServiceError::Stale("model.catalog.version"));
+        }
+        // 清单必须登记每个文件的字节数，否则不能核对内容，明确拒绝而非做假安装。
+        if manifest.files.iter().any(|f| f.size == 0) {
+            return Err(ServiceError::Fault("model.catalog.incomplete"));
+        }
+        let yes = || true;
+        let mut fetcher = CurlFetcher;
+        let (files, _) = download_and_verify(&mut fetcher, base_url, &manifest, &yes)?;
+        let root = Self::app_support_dir();
+        // 真机编译试算：调用 swift 编译 .mlpackage 并校验输入输出，与 build_sky_model.sh 同口径。
+        let compiled = install_verified(&root, &manifest, &files, Some(&Self::compile_probe));
+        match compiled {
+            Ok(_) => {
+                let _ = self.model_activate(resource_id, version);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Core ML 编译与试算钩子：在暂存目录内编译并核对输入输出结构。
+    /// 沙箱无 swift/模型时由上层清单检查与下载阶段先行失败，不会走到这里。
+    fn compile_probe(stage: &std::path::Path) -> Result<(), ServiceError> {
+        let package = stage.join("SkySegSmall.mlpackage");
+        if !package.exists() {
+            return Err(ServiceError::Fault("model.compile.missing_source"));
+        }
+        let status = Command::new("swift")
+            .arg("-e")
+            .arg(
+                "import CoreML; import Foundation; \
+                 let a = CommandLine.arguments; \
+                 let c = try MLModel.compileModel(at: URL(fileURLWithPath: a[1])); \
+                 let m = try MLModel(contentsOf: c); \
+                 guard m.modelDescription.inputDescriptionsByName[\"image\"] != nil, \
+                       m.modelDescription.outputDescriptionsByName[\"sky\"] != nil else { \
+                     throw NSError(domain: \"lc.model\", code: 2) \
+                 }",
+            )
+            .arg(package)
+            .status()
+            .map_err(|_| ServiceError::Fault("model.compile.spawn"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(ServiceError::Fault("model.compile.probe"))
+        }
+    }
+
+    /// 移除一个下载副本：先判占用与回退，再回收。正在使用时拒绝且不删文件。
+    ///
+    /// # Errors
+    /// 仍被任务占用、无此版本或回收失败时返回稳定错误码。
+    pub fn model_remove(
+        &self,
+        resource_id: &str,
+        version: &str,
+        in_use: bool,
+    ) -> Result<(), ServiceError> {
+        let bundled = self.model_active_version(resource_id);
+        let decision = remove_decision(in_use, bundled.as_deref());
+        if !decision.allowed {
+            return Err(ServiceError::Fault(
+                decision.reason.unwrap_or("model.remove.denied"),
+            ));
+        }
+        let root = Self::app_support_dir();
+        if remove_installed(&root, resource_id, version)? {
+            let _ = self.model_invalidate_by_version(version);
+        }
+        Ok(())
+    }
+
+    /// 按版本失效相关候选（移除/换版后要求重新识别）。
+    fn model_invalidate_by_version(&self, _version: &str) -> usize {
+        // 生效代次失效由 activate 处理；移除时清掉全部未确认候选更安全。
+        lock(&self.model_state).map_or(0, |mut st| {
+            let before = st.present_count();
+            st.clear_pending();
+            before
+        })
     }
 }

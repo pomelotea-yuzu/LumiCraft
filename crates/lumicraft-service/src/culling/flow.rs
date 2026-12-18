@@ -16,7 +16,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use std::collections::HashMap;
+
+use super::analyze::{AnalysisMember, MemberEyes};
 use super::eyes::VisionEyeProvider;
+#[cfg(test)]
+use super::rules::CheckOptions;
 use super::state::{
     CullingAccepted, CullingIntent, CullingPage, CullingStateMachine, CullingStatus, CullingView,
     IntentId, RunId,
@@ -57,6 +62,9 @@ pub struct CullingRuntime {
     pending_views: Vec<CullingView>,
     /// 是否已有眼部能力（组级不可用原因在 status 里体现）。
     eye_available: bool,
+    /// V3-13/3.2：上一轮成功成员的代理与眼部观测，供精细重试复用，不重复解码。
+    /// 只在同工作区、同检查项下复用；换组/换项清空。
+    reuse: HashMap<String, (AnalysisMember, MemberEyes)>,
 }
 
 impl Default for CullingRuntime {
@@ -67,6 +75,7 @@ impl Default for CullingRuntime {
             active_cancel: None,
             pending_views: Vec::new(),
             eye_available: VisionEyeProvider::available(),
+            reuse: HashMap::new(),
         }
     }
 }
@@ -80,7 +89,12 @@ impl CullingRuntime {
 
     /// 接受一个启动/重查意图并冻结范围；返回票与本次 run 的取消句柄。
     pub fn accept(&mut self, intent: CullingIntent) -> Option<(CullingAccepted, Arc<CheckCancel>)> {
+        let retry_failed = intent.retry_failed;
         let accepted = self.machine.accept(intent)?;
+        // V3-13/3.2：非重试的新一轮清空复用缓存；重试保留上轮成功项特征。
+        if !accepted.already_running && !retry_failed {
+            self.reuse.clear();
+        }
         let cancel = if accepted.already_running {
             Arc::clone(self.active_cancel.as_ref().unwrap_or(&self.cancel))
         } else {
@@ -90,6 +104,29 @@ impl CullingRuntime {
             c
         };
         Some((accepted, cancel))
+    }
+
+    /// V3-13/3.2：取上轮成功项的特征快照供重试复用（按 photo_id 索引）。
+    #[must_use]
+    pub fn snapshot_reuse(&self) -> HashMap<String, (AnalysisMember, MemberEyes)> {
+        self.reuse.clone()
+    }
+
+    /// V3-13/3.2：保存本轮成功项的特征供后续重试复用；失败项不入缓存。
+    pub fn store_reuse(
+        &mut self,
+        members: &[AnalysisMember],
+        eyes: &[MemberEyes],
+        items: &[super::state::ItemWire],
+    ) {
+        let mut next = HashMap::new();
+        for ((member, eye), item) in members.iter().zip(eyes.iter()).zip(items.iter()) {
+            let ok = item.states.iter().all(|(_, s)| s != "failed");
+            if ok {
+                next.insert(member.photo_id.clone(), (member.clone(), eye.clone()));
+            }
+        }
+        self.reuse = next;
     }
 
     /// 按原意图停止：推进状态机水位并置位取消信号（不泛指当前 run）。
@@ -235,7 +272,9 @@ mod tests {
             rt.accept(CullingIntent {
                 intent: i,
                 group: group(),
-                refresh: false
+                refresh: false,
+                checks: CheckOptions::default(),
+                retry_failed: false,
             })
             .is_none()
         );
@@ -246,6 +285,8 @@ mod tests {
                 intent: i2,
                 group: group(),
                 refresh: false,
+                checks: CheckOptions::default(),
+                retry_failed: false,
             })
             .unwrap();
         assert!(!cancel.is_cancelled());
@@ -263,6 +304,8 @@ mod tests {
                 intent: i,
                 group: group(),
                 refresh: false,
+                checks: CheckOptions::default(),
+                retry_failed: false,
             })
             .unwrap();
         rt.progress(a.run_id, "reading", 1, 2);
@@ -289,5 +332,75 @@ mod tests {
         // 失效后旧视图不能取页。
         rt.invalidate_member("b");
         assert!(rt.take_page(&v, 1).is_none());
+    }
+
+    #[test]
+    fn reuse_cache_keeps_only_success_and_is_cleared_without_retry() {
+        // V3-13/3.2：只缓存成功项；重试保留，普通新一轮清空。
+        use super::super::analyze::AnalysisMember;
+        use super::super::rules::Proxy;
+        use crate::culling::state::ItemWire;
+        let mut rt = CullingRuntime::default();
+        let member = |id: &str| AnalysisMember {
+            photo_id: id.into(),
+            proxy: Proxy {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 0],
+            },
+            capture_time: None,
+            device: None,
+        };
+        let no_eyes = || MemberEyes {
+            raw_face_count: 0,
+            face_confidence: 0.0,
+            left: None,
+            right: None,
+            faces: Vec::new(),
+            unavailable: Some("culling.eye.unavailable"),
+        };
+        let members = vec![member("a"), member("b")];
+        let eyes = vec![no_eyes(), no_eyes()];
+        let items = vec![
+            ItemWire {
+                photo_id: "a".into(),
+                suggestions: vec![],
+                states: vec![("all".into(), "completed".into())],
+            },
+            ItemWire {
+                photo_id: "b".into(),
+                suggestions: vec![],
+                states: vec![("all".into(), "failed".into())],
+            },
+        ];
+        rt.store_reuse(&members, &eyes, &items);
+        let snap = rt.snapshot_reuse();
+        assert!(snap.contains_key("a"), "成功项被缓存");
+        assert!(!snap.contains_key("b"), "失败项不入缓存");
+
+        // retry 意图保留缓存。
+        let i = rt.alloc_intent();
+        let _ = rt
+            .accept(CullingIntent {
+                intent: i,
+                group: group(),
+                refresh: true,
+                checks: CheckOptions::default(),
+                retry_failed: true,
+            })
+            .unwrap();
+        assert!(rt.snapshot_reuse().contains_key("a"));
+        // 非 retry 新一轮清空。
+        let i2 = rt.alloc_intent();
+        let _ = rt
+            .accept(CullingIntent {
+                intent: i2,
+                group: group(),
+                refresh: false,
+                checks: CheckOptions::default(),
+                retry_failed: false,
+            })
+            .unwrap();
+        assert!(rt.snapshot_reuse().is_empty());
     }
 }

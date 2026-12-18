@@ -13,6 +13,12 @@ pub struct CullingStartReq {
     /// V3-13/2.1：按当前查询的有序成员 ID 冻结范围；空表示整个工作区。
     #[serde(default)]
     pub member_ids: Vec<String>,
+    /// V3-13/3.4：本次启用的检查项；缺省全开。
+    #[serde(default)]
+    pub checks: lumicraft_service::culling::rules::CheckOptions,
+    /// V3-13/3.2：只补失败项并复用上轮特征。
+    #[serde(default)]
+    pub retry_failed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +68,8 @@ pub async fn prod_culling_start(
         intent: req.intent,
         refresh: req.refresh,
         member_ids: req.member_ids,
+        checks: req.checks,
+        retry_failed: req.retry_failed,
     };
     let (accepted, group, cancel) = state
         .service
@@ -71,8 +79,10 @@ pub async fn prod_culling_start(
         // 后台作业：不阻塞回票；取消状态由共享句柄携带，停止命令随时可置位。
         let service = Arc::clone(&state.service);
         let run_id = accepted.run_id;
+        let checks = accepted.checks;
+        let retry_failed = accepted.retry_failed;
         tauri::async_runtime::spawn_blocking(move || {
-            service.culling_execute(run_id, &group, &cancel);
+            service.culling_execute(run_id, &group, &cancel, checks, retry_failed);
         });
     }
     serde_json::to_value(serde_json::json!({
@@ -206,4 +216,33 @@ pub fn prod_local_model_active(
     resource_id: String,
 ) -> serde_json::Value {
     json!({ "version": state.service.model_active_version(&resource_id) })
+}
+
+/// 备齐一个已审核资源：只传资源 ID 与版本，下载源与安装路径由服务决定。
+#[tauri::command]
+pub fn prod_local_model_prepare(
+    state: State<'_, ProdState>,
+    resource_id: String,
+    version: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .model_prepare(&resource_id, &version)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "resourceId": resource_id, "version": version, "ready": true }))
+}
+
+/// 移除一个下载副本（占用中拒绝，返回原因）。
+#[tauri::command]
+pub fn prod_local_model_remove(
+    state: State<'_, ProdState>,
+    resource_id: String,
+    version: String,
+    in_use: bool,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .model_remove(&resource_id, &version, in_use)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "resourceId": resource_id, "version": version, "removed": true }))
 }

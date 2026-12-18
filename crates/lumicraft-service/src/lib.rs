@@ -69,6 +69,8 @@ mod history_flow;
 pub mod local_models;
 /// V3-13 · 本机模型能力目录与候选身份的服务编排。
 pub mod local_models_flow;
+/// V3-13 · 模型下载、核验、编译试算、安装切换与移除编排。
+pub mod local_models_install;
 /// V3-13/R4 · 资源生效代次与候选身份绑定。
 pub mod model_state;
 pub use history_flow::{HistoryEntry, HistoryView};

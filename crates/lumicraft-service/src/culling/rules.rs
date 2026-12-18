@@ -61,6 +61,40 @@ impl SuggestionKind {
     }
 }
 
+/// V3-13/3.4：本次要检查的项目开关。未选的项不跑规则、不请求能力（尤其闭眼不请求 Vision），
+/// 结果里也不产生该类别的状态，前端据此只显示用户选过的项目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "四个检查项开关是协议的一部分"
+)]
+pub struct CheckOptions {
+    pub blur: bool,
+    pub overexposure: bool,
+    pub similar: bool,
+    pub closed_eyes: bool,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        Self {
+            blur: true,
+            overexposure: true,
+            similar: true,
+            closed_eyes: true,
+        }
+    }
+}
+
+impl CheckOptions {
+    /// 是否至少启用一项（全关时服务拒绝启动并说明原因）。
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.blur || self.overexposure || self.similar || self.closed_eyes
+    }
+}
+
 /// 单项检查状态。只有 `Completed` 且无建议才可称"未发现该类建议"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

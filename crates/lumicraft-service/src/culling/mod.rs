@@ -17,10 +17,10 @@ pub use eyes::{EyeProvider, EyeVision, FaceEyes, VisionEyeProvider};
 pub use flow::{CheckCancel, CullingRuntime};
 pub use proxy::{MAX_PROXY_EDGE, proxy_extent, proxy_from_srgb8};
 pub use rules::{
-    BlurConfig, EyeObservation, FaceEyeHit, ItemState, OverexposureConfig, Proxy, SimilarityConfig,
-    SimilarityFeature, Suggestion, SuggestionKind, capture_time_seconds, feature_distance,
-    judge_blur, judge_closed_eyes, judge_closed_eyes_faces, judge_overexposure, judge_similarities,
-    similarity_feature, similarity_feature_with_meta,
+    BlurConfig, CheckOptions, EyeObservation, FaceEyeHit, ItemState, OverexposureConfig, Proxy,
+    SimilarityConfig, SimilarityFeature, Suggestion, SuggestionKind, capture_time_seconds,
+    feature_distance, judge_blur, judge_closed_eyes, judge_closed_eyes_faces, judge_overexposure,
+    judge_similarities, similarity_feature, similarity_feature_with_meta,
 };
 pub use source::{SourceTicket, SourceVerification};
 pub use state::{

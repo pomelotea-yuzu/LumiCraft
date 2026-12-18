@@ -15,9 +15,8 @@ use std::time::Duration;
 
 use lumicraft_io::AlphaHandling;
 
-use crate::culling::Proxy;
 use crate::culling::analyze::{
-    AnalysisMember, MemberEyes, RuleSet, analyze_group, member_eyes_from_vision,
+    AnalysisMember, MemberEyes, RuleSet, analyze_group_with, member_eyes_from_vision,
 };
 use crate::culling::eyes::VisionEyeProvider;
 use crate::culling::flow::CheckCancel;
@@ -27,6 +26,7 @@ use crate::culling::state::{
     CullingAccepted, CullingIntent, CullingPage, CullingStatus, CullingView, FrozenGroup, IntentId,
     ItemWire, RunId,
 };
+use crate::culling::{CheckOptions, Proxy};
 use crate::error::ServiceError;
 use crate::lock;
 use crate::{EditorService, TaskClass, TaskPriority};
@@ -44,6 +44,10 @@ pub struct CullingStart {
     /// V3-13/2.1：按当前查询的有序成员 ID 冻结范围。空表示沿用整个工作区（旧入口兼容）。
     /// 服务按工作区清单过滤、去重、保序，拒绝不属于本工作区的 ID。
     pub member_ids: Vec<String>,
+    /// V3-13/3.4：本次要检查的项目开关；全关时拒绝启动。
+    pub checks: CheckOptions,
+    /// V3-13/3.2：只补失败项并复用上轮成功项特征；false 为全量检查。
+    pub retry_failed: bool,
 }
 
 impl EditorService {
@@ -82,6 +86,10 @@ impl EditorService {
         &self,
         req: &CullingStart,
     ) -> Result<(CullingAccepted, FrozenGroup, Arc<CheckCancel>), ServiceError> {
+        // V3-13/3.4：没有任何启用项时不启动，避免空跑与误报"未发现"。
+        if !req.checks.any() {
+            return Err(ServiceError::Fault("culling.checks.empty"));
+        }
         // 冻结范围：一次性从工作区取有序 photo_id 快照，之后切图/筛选/星标不改它。
         // V3-13/2.1：若给定 member_ids，按工作区清单过滤、去重、保序；跨来源/不存在的
         // ID 直接拒绝（不静默丢），空清单沿用整个工作区（旧入口兼容）。
@@ -132,6 +140,8 @@ impl EditorService {
                 intent: req.intent,
                 group: group.clone(),
                 refresh: req.refresh,
+                checks: req.checks,
+                retry_failed: req.retry_failed,
             })
             .ok_or(ServiceError::Stale("culling.intent"))?
         };
@@ -144,11 +154,27 @@ impl EditorService {
         clippy::too_many_lines,
         reason = "逐张读取/观测/规则/落定在同一函数内保持取消与租约顺序"
     )]
-    pub fn culling_execute(&self, run_id: RunId, group: &FrozenGroup, cancel: &CheckCancel) {
+    pub fn culling_execute(
+        &self,
+        run_id: RunId,
+        group: &FrozenGroup,
+        cancel: &CheckCancel,
+        checks: CheckOptions,
+        retry_failed: bool,
+    ) {
         let total = group.photo_ids.len() as u32;
-        // 组级能力：闭眼供应者不可用时只停闭眼项，其他三类照常。
-        let eye_available = VisionEyeProvider::available();
+        // V3-13/3.4：未选闭眼时不请求 Vision；选中但供应者不可用时只停闭眼项。
+        let eye_available = checks.closed_eyes && VisionEyeProvider::available();
         let still_current = || !cancel.is_cancelled();
+        // V3-13/3.2：重试只补失败项，其余复用上轮有效特征，不重复读盘/解码。
+        let reuse = if retry_failed {
+            self.culling.lock().map_or_else(
+                |_| std::collections::HashMap::default(),
+                |rt| rt.snapshot_reuse(),
+            )
+        } else {
+            std::collections::HashMap::default()
+        };
 
         // C32：分析类工作位准入。demand 不预留字节：源/代理/解码按既有分项计费。
         let admit_key = format!("culling:{run_id}");
@@ -178,6 +204,26 @@ impl EditorService {
             for (index, photo_id) in group.photo_ids.iter().enumerate() {
                 if !still_current() {
                     break;
+                }
+                // V3-13/3.2：重试时成功项直接复用缓存，不重读盘也不重新请求 Vision。
+                if retry_failed && let Some((cached_member, cached_eyes)) = reuse.get(photo_id) {
+                    let one = crate::culling::analyze::analyze_member(
+                        cached_member,
+                        cached_eyes,
+                        RuleSet::default(),
+                        checks,
+                    );
+                    if still_current() {
+                        let _ = self.culling.lock().map(|mut rt| {
+                            rt.settle_incremental(run_id, one);
+                        });
+                    }
+                    members.push(cached_member.clone());
+                    eyes.push(cached_eyes.clone());
+                    let _ = self.culling.lock().map(|mut rt| {
+                        rt.progress(run_id, "reading", index as u32 + 1, total);
+                    });
+                    continue;
                 }
                 let outcome =
                     self.read_one_for_culling(photo_id, max_bytes, &limits, &still_current);
@@ -224,6 +270,7 @@ impl EditorService {
                         &member,
                         &member_eyes,
                         RuleSet::default(),
+                        checks,
                     );
                     if still_current() {
                         let _ = self.culling.lock().map(|mut rt| {
@@ -262,7 +309,7 @@ impl EditorService {
         // 规则分析（含相似配对），取消在每个成员开始前查。
         let is_cancelled = || cancel.is_cancelled();
         let items: Vec<ItemWire> =
-            analyze_group(&members, &eyes, RuleSet::default(), &is_cancelled);
+            analyze_group_with(&members, &eyes, RuleSet::default(), checks, &is_cancelled);
         // 读取失败项覆盖为 failed（只影响该项）。
         let items: Vec<ItemWire> = items
             .into_iter()
@@ -279,6 +326,8 @@ impl EditorService {
         if let Ok(mut rt) = self.culling.lock()
             && still_current()
         {
+            // V3-13/3.2：先存成功项特征，再落定结果（settle 会消费 items）。
+            rt.store_reuse(&members, &eyes, &items);
             rt.settle(run_id, items);
         }
         // 不 finish：落定的 run 仍须能被 status/view/page 查询；显式停止、
@@ -294,7 +343,13 @@ impl EditorService {
     pub fn culling_start(&self, req: &CullingStart) -> Result<CullingAccepted, ServiceError> {
         let (accepted, group, cancel) = self.culling_accept(req)?;
         if !accepted.already_running {
-            self.culling_execute(accepted.run_id, &group, &cancel);
+            self.culling_execute(
+                accepted.run_id,
+                &group,
+                &cancel,
+                accepted.checks,
+                accepted.retry_failed,
+            );
         }
         Ok(accepted)
     }

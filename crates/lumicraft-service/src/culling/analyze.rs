@@ -15,9 +15,9 @@
 #![allow(clippy::doc_markdown, reason = "分析编排的计数换算在范围内")]
 use super::eyes::FaceEyes;
 use super::rules::{
-    BlurConfig, EyeObservation, ItemState, OverexposureConfig, Proxy, SimilarityConfig,
-    SimilarityFeature, Suggestion, judge_blur, judge_closed_eyes, judge_closed_eyes_faces,
-    judge_overexposure, judge_similarities, similarity_feature_with_meta,
+    BlurConfig, CheckOptions, EyeObservation, ItemState, OverexposureConfig, Proxy,
+    SimilarityConfig, SimilarityFeature, Suggestion, judge_blur, judge_closed_eyes,
+    judge_closed_eyes_faces, judge_overexposure, judge_similarities, similarity_feature_with_meta,
 };
 use super::state::{ItemWire, item_wire};
 
@@ -72,10 +72,15 @@ pub struct MemberEyes {
 /// V3-13/3.1：分析单张（不含相似匹配），供逐张读取后立即发布 blur/overexposure/闭眼结果。
 /// 相似状态先标 Completed 且无建议，待特征齐全后由 `analyze_group` 或匹配步骤补齐。
 #[must_use]
-pub fn analyze_member(member: &AnalysisMember, eyes: &MemberEyes, rules: RuleSet) -> ItemWire {
+pub fn analyze_member(
+    member: &AnalysisMember,
+    eyes: &MemberEyes,
+    rules: RuleSet,
+    options: CheckOptions,
+) -> ItemWire {
     let member = std::slice::from_ref(member);
     let eyes = std::slice::from_ref(eyes);
-    analyze_group(member, eyes, rules, &|| false)
+    analyze_group_with(member, eyes, rules, options, &|| false)
         .into_iter()
         .next()
         .unwrap_or_else(|| item_wire(String::new(), Vec::new(), Vec::new()))
@@ -92,112 +97,140 @@ pub fn analyze_group(
     rules: RuleSet,
     cancel: &impl Fn() -> bool,
 ) -> Vec<ItemWire> {
-    // 相似项先逐对核实算好（不传递闭包），后面按索引挂到每个成员。
-    let feats: Vec<SimilarityFeature> = members
-        .iter()
-        .map(|m| {
-            similarity_feature_with_meta(
-                &m.photo_id,
-                &m.proxy,
-                m.capture_time.clone(),
-                m.device.clone(),
-            )
-        })
-        .collect();
-    let sims = judge_similarities(&feats, rules.similarity);
+    analyze_group_with(members, eyes, rules, CheckOptions::default(), cancel)
+}
+
+/// V3-13/3.4：按项目开关逐项分析。未启用的类别不跑规则、不进状态/建议。
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "四类规则的开关门控与终态集中在一处保持语义一致"
+)]
+pub fn analyze_group_with(
+    members: &[AnalysisMember],
+    eyes: &[MemberEyes],
+    rules: RuleSet,
+    options: CheckOptions,
+    cancel: &impl Fn() -> bool,
+) -> Vec<ItemWire> {
+    // 相似项先逐对核实算好（不传递闭包），未启用相似时跳过，不产生特征与 Vision 无关开销。
+    let sims = if options.similar {
+        let feats: Vec<SimilarityFeature> = members
+            .iter()
+            .map(|m| {
+                similarity_feature_with_meta(
+                    &m.photo_id,
+                    &m.proxy,
+                    m.capture_time.clone(),
+                    m.device.clone(),
+                )
+            })
+            .collect();
+        judge_similarities(&feats, rules.similarity)
+    } else {
+        Vec::new()
+    };
 
     let mut out: Vec<ItemWire> = Vec::with_capacity(members.len());
     for (i, member) in members.iter().enumerate() {
         if cancel() {
-            // 已停止：这一项及之后都标 cancelled，不产生新建议。
-            out.push(item_wire(
-                member.photo_id.clone(),
-                Vec::new(),
-                vec![
-                    (ItemState::Cancelled, "blur"),
-                    (ItemState::Cancelled, "overexposure"),
-                    (ItemState::Cancelled, "similar"),
-                    (ItemState::Cancelled, "closed_eyes"),
-                ],
-            ));
+            // 已停止：只对启用项标 cancelled，不产生新建议。
+            let mut states = Vec::new();
+            if options.blur {
+                states.push((ItemState::Cancelled, "blur"));
+            }
+            if options.overexposure {
+                states.push((ItemState::Cancelled, "overexposure"));
+            }
+            if options.similar {
+                states.push((ItemState::Cancelled, "similar"));
+            }
+            if options.closed_eyes {
+                states.push((ItemState::Cancelled, "closed_eyes"));
+            }
+            out.push(item_wire(member.photo_id.clone(), Vec::new(), states));
             continue;
         }
 
         let mut suggestions: Vec<Suggestion> = Vec::new();
         let mut states: Vec<(ItemState, &'static str)> = Vec::new();
 
-        // V3-13/2.4：每项恰好一个终态。原实现在 Err 追加不可判后又无条件 push Completed，
-        // 同一类别出现两个状态，前端无法区分"已查无建议"与"证据不足"。
-        // 模糊：低纹理为不可判，不把空白背景当拍糊。
-        match judge_blur(&member.proxy, rules.blur) {
-            Ok(Some(s)) => {
-                suggestions.push(s);
-                states.push((ItemState::Completed, "blur"));
-            }
-            Ok(None) => states.push((ItemState::Completed, "blur")),
-            Err(st) => states.push((st, "blur")),
-        }
-
-        // 过曝：证据不足为不可判。
-        match judge_overexposure(&member.proxy, rules.overexposure) {
-            Ok(Some(s)) => {
-                suggestions.push(s);
-                states.push((ItemState::Completed, "overexposure"));
-            }
-            Ok(None) => states.push((ItemState::Completed, "overexposure")),
-            Err(st) => states.push((st, "overexposure")),
-        }
-
-        // 相似：挂本成员的全部直接命中供轮换（按本轮浏览顺序，取消时为空）。
-        if let Some(candidates) = sims.get(i) {
-            suggestions.extend(candidates.iter().cloned());
-        }
-        states.push((ItemState::Completed, "similar"));
-
-        // 闭眼：单人门与眼部可判在 judge 内完成；不可用/不可判落到对应成员。
-        // ok(含命中/未发现) 才可称 Completed，Err 只保留不可判状态。
-        match eyes.get(i) {
-            None => states.push((ItemState::Unavailable, "closed_eyes")),
-            Some(e) if e.unavailable.is_some() => {
-                states.push((ItemState::Unavailable, "closed_eyes"));
-            }
-            Some(e) if !e.faces.is_empty() => {
-                // V3-13/2.5：逐脸判断，命中带脸框位置；未判脸数单列说明，不把整张断言为闭眼/全员睁眼。
-                let (hits, undecidable) =
-                    judge_closed_eyes_faces(&e.faces, rules.eye_axis_min, rules.eye_close_ratio);
-                for hit in hits {
-                    suggestions.push(Suggestion {
-                        kind: super::rules::SuggestionKind::MaybeEyesClosed,
-                        reason: hit.reason,
-                        counterpart: None,
-                        face_box: Some(hit.box_rect),
-                    });
+        // 每项恰好一个终态；未启用的类别完全不出现。
+        if options.blur {
+            match judge_blur(&member.proxy, rules.blur) {
+                Ok(Some(s)) => {
+                    suggestions.push(s);
+                    states.push((ItemState::Completed, "blur"));
                 }
-                // 恰好一个终态：还有未判脸时标 undecidable（即使部分脸已命中），否则 completed。
-                states.push((
-                    if undecidable > 0 {
-                        ItemState::Undecidable
-                    } else {
-                        ItemState::Completed
-                    },
-                    "closed_eyes",
-                ));
+                Ok(None) => states.push((ItemState::Completed, "blur")),
+                Err(st) => states.push((st, "blur")),
             }
-            Some(e) => {
-                match judge_closed_eyes(
-                    e.raw_face_count as usize,
-                    e.left.as_ref(),
-                    e.right.as_ref(),
-                    e.face_confidence,
-                    rules.eye_axis_min,
-                    rules.eye_close_ratio,
-                ) {
-                    Ok(Some(s)) => {
-                        suggestions.push(s);
-                        states.push((ItemState::Completed, "closed_eyes"));
+        }
+
+        if options.overexposure {
+            match judge_overexposure(&member.proxy, rules.overexposure) {
+                Ok(Some(s)) => {
+                    suggestions.push(s);
+                    states.push((ItemState::Completed, "overexposure"));
+                }
+                Ok(None) => states.push((ItemState::Completed, "overexposure")),
+                Err(st) => states.push((st, "overexposure")),
+            }
+        }
+
+        if options.similar {
+            if let Some(candidates) = sims.get(i) {
+                suggestions.extend(candidates.iter().cloned());
+            }
+            states.push((ItemState::Completed, "similar"));
+        }
+
+        if options.closed_eyes {
+            // 闭眼：只有启用该项才在此判定（未启用时服务侧也不请求 Vision）。
+            match eyes.get(i) {
+                None => states.push((ItemState::Unavailable, "closed_eyes")),
+                Some(e) if e.unavailable.is_some() => {
+                    states.push((ItemState::Unavailable, "closed_eyes"));
+                }
+                Some(e) if !e.faces.is_empty() => {
+                    let (hits, undecidable) = judge_closed_eyes_faces(
+                        &e.faces,
+                        rules.eye_axis_min,
+                        rules.eye_close_ratio,
+                    );
+                    for hit in hits {
+                        suggestions.push(Suggestion {
+                            kind: super::rules::SuggestionKind::MaybeEyesClosed,
+                            reason: hit.reason,
+                            counterpart: None,
+                            face_box: Some(hit.box_rect),
+                        });
                     }
-                    Ok(None) => states.push((ItemState::Completed, "closed_eyes")),
-                    Err(st) => states.push((st, "closed_eyes")),
+                    states.push((
+                        if undecidable > 0 {
+                            ItemState::Undecidable
+                        } else {
+                            ItemState::Completed
+                        },
+                        "closed_eyes",
+                    ));
+                }
+                Some(e) => {
+                    match judge_closed_eyes(
+                        e.raw_face_count as usize,
+                        e.left.as_ref(),
+                        e.right.as_ref(),
+                        e.face_confidence,
+                        rules.eye_axis_min,
+                        rules.eye_close_ratio,
+                    ) {
+                        Ok(Some(s)) => {
+                            suggestions.push(s);
+                            states.push((ItemState::Completed, "closed_eyes"));
+                        }
+                        Ok(None) => states.push((ItemState::Completed, "closed_eyes")),
+                        Err(st) => states.push((st, "closed_eyes")),
+                    }
                 }
             }
         }
@@ -298,6 +331,30 @@ mod tests {
                 .suggestions
                 .iter()
                 .any(|s| s.counterpart.as_deref() == Some("b"))
+        );
+    }
+
+    #[test]
+    fn disabled_checks_are_not_run_or_reported() {
+        // V3-13/3.4：关闭的类别既不跑规则也不进状态/建议。
+        let members = vec![member("a", 64, 64, |x, y| {
+            let v = ((x * 37 + y * 91) % 200) as u8;
+            [v, v, v, 255]
+        })];
+        let opts = CheckOptions {
+            blur: true,
+            overexposure: false,
+            similar: false,
+            closed_eyes: false,
+        };
+        let wires = analyze_group_with(&members, &no_eyes(1), RuleSet::default(), opts, &|| false);
+        let cats: Vec<&str> = wires[0].states.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(cats, vec!["blur"], "只报告启用的 blur");
+        assert!(
+            wires[0]
+                .suggestions
+                .iter()
+                .all(|s| s.kind.as_str() == "maybe_blurry")
         );
     }
 

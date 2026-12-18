@@ -119,6 +119,17 @@ impl ModelState {
     pub fn consume(&mut self, photo_id: &str) {
         self.pending.remove(photo_id);
     }
+
+    /// 当前未确认候选数。
+    #[must_use]
+    pub fn present_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// 清空全部未确认候选（移除资源后要求全部重新识别）。
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
 }
 
 #[cfg(test)]

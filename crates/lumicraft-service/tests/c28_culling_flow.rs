@@ -59,6 +59,8 @@ fn start(service: &EditorService, ws_id: &str, generation: u64, intent: u64, ref
             intent,
             refresh,
             member_ids: Vec::new(),
+            checks: lumicraft_service::culling::rules::CheckOptions::default(),
+            retry_failed: false,
         })
         .unwrap();
 }
@@ -135,6 +137,8 @@ fn stop_before_start_blocks_late_start_and_refresh_revokes_old_ticket() {
                 intent: stopped_intent,
                 refresh: false,
                 member_ids: Vec::new(),
+                checks: lumicraft_service::culling::rules::CheckOptions::default(),
+                retry_failed: false,
             })
             .is_err()
     );
@@ -154,6 +158,8 @@ fn stop_before_start_blocks_late_start_and_refresh_revokes_old_ticket() {
             intent: i2,
             refresh: true,
             member_ids: Vec::new(),
+            checks: lumicraft_service::culling::rules::CheckOptions::default(),
+            retry_failed: false,
         })
         .unwrap();
     assert_ne!(accepted.run_id, s1.run_id);
@@ -193,6 +199,8 @@ fn member_ids_freeze_scope_filtered_ordered_and_reject_foreign() {
             intent: i1,
             refresh: false,
             member_ids: subset,
+            checks: lumicraft_service::culling::rules::CheckOptions::default(),
+            retry_failed: false,
         })
         .unwrap();
     let status = service.culling_status().unwrap();
@@ -209,6 +217,8 @@ fn member_ids_freeze_scope_filtered_ordered_and_reject_foreign() {
                 intent: i2,
                 refresh: true,
                 member_ids: vec![ids[0].clone(), "foreign-photo".into()],
+                checks: lumicraft_service::culling::rules::CheckOptions::default(),
+                retry_failed: false,
             })
             .is_err()
     );

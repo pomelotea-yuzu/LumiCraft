@@ -41,6 +41,8 @@ fn formal_entry_quality_table_closed_eye_category() {
             intent,
             refresh: false,
             member_ids: Vec::new(),
+            checks: lumicraft_service::culling::rules::CheckOptions::default(),
+            retry_failed: false,
         })
         .unwrap();
 
