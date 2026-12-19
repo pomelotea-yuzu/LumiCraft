@@ -415,7 +415,7 @@ impl EditorService {
         revision: u64,
         revision_token: &str,
     ) -> Result<ExportStart, ServiceError> {
-        let (session, snapshot, skin_slot, warp_slot) = {
+        let (session, snapshot, skin_slot, warp_slot, confirmed_document) = {
             let state = lock(&self.state)?;
             let current = state
                 .binding
@@ -457,6 +457,7 @@ impl EditorService {
                 snapshot,
                 ledger.confirmed().skin.clone(),
                 ledger.confirmed().warp.clone(),
+                ledger.confirmed().clone(),
             )
         };
         if same_file(&spec.target, &session.path) {
@@ -496,6 +497,7 @@ impl EditorService {
             None,
             None,
             &ranges,
+            Some(&confirmed_document),
         )?;
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(

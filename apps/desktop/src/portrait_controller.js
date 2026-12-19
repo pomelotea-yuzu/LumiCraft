@@ -333,7 +333,9 @@ export function createPortraitController({
     else { quickDraft = null; void cancelDragGesture(); }
   }
 
-  syncFromDocument();
+  // 构造期不读 context：页面的 current() 在控制器装配之后才声明（TDZ）。
+  // 面板首次 setVisible(true) 时再 syncFromDocument。
+  syncSliders();
   return {
     setVisible,
     syncFromDocument,

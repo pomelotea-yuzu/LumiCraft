@@ -11,7 +11,7 @@
     reason = "显示用网格取样：源尺寸/网格比例有界，权重钳到 0..1，cast 安全"
 )]
 
-use lumicraft_core::{BrushStroke, EditDocument, PortraitEntry, PortraitSegment};
+use lumicraft_core::{BrushStroke, EditDocument, PortraitEntry, PortraitPatch, PortraitSegment};
 
 use crate::archive::StoredRangeObject;
 use crate::manual_mask_range::RangeConfirmWire;
@@ -23,6 +23,32 @@ fn new_entry_id() -> String {
 }
 
 impl EditorService {
+    /// 3.1：把逐人强度补丁写到目标条目的校验后副本（不提交）。
+    ///
+    /// 目标条目必须已由调用方在目标照片上重新选人确认；本函数只写强度，
+    /// 目标自己的 ID、人物、范围、保护、笔迹与修复引用原样保留。
+    ///
+    /// # Errors
+    /// 目标条目不存在或补丁为空。
+    pub fn apply_portrait_patch_to(
+        &self,
+        segment: &PortraitSegment,
+        entry_id: &str,
+        patch: &PortraitPatch,
+    ) -> Result<PortraitSegment, ServiceError> {
+        if patch.is_empty() {
+            return Err(ServiceError::Fault("portrait.patch_empty"));
+        }
+        let mut next = segment.clone();
+        let entry = next
+            .find_mut(entry_id)
+            .ok_or(ServiceError::Fault("portrait.entry_missing"))?;
+        patch.apply_to(entry);
+        next.validate()
+            .map_err(|_| ServiceError::Fault("portrait.patch_invalid"))?;
+        Ok(next)
+    }
+
     /// 2.7：开一次连续拖动手势。拖动中只更新草稿，松手才推进一个修订。
     ///
     /// # Errors

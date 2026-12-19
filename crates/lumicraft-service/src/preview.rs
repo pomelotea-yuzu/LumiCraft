@@ -637,6 +637,7 @@ mod tests {
             light_color: None,
             manual_masks: None,
             sampled_repairs: None,
+            portrait: None,
             source: lumicraft_core::SourceIdentity::new("0".repeat(64)),
             source_kind: lumicraft_core::SourceKind::Ordinary,
             params: lumicraft_core::ParamSet::new(),

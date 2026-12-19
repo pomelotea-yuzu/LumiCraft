@@ -294,6 +294,7 @@ impl EditorService {
             retry_composition.as_ref().map(|a| &a.binding),
             retry_lens.as_ref().map(|a| &a.ops),
             &retry_ranges,
+            original.0.frozen_document.as_ref(),
         )?;
         if retry_plan.plan_id != original.0.plan_id {
             return Err(ServiceError::Stale("plan"));

@@ -314,6 +314,8 @@ pub struct ImagingSnapshot {
     /// V3-12：取样修复段。进成像身份与块键，不进显影键；空段归一为缺段。
     /// 固定范围覆盖对象本体由服务按引用绑定；所有项从修复前画面取样、按序合成。
     pub sampled_repairs: Option<crate::sampled_repair::SampledRepairSegment>,
+    /// V3-15：按人精修段。范围对象本体由服务按引用绑定；预览与出片共用同一绑定。
+    pub portrait: Option<crate::PortraitSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -832,6 +834,17 @@ impl ImagingSnapshot {
                     {
                         add(&mut ids, &cover.object_id);
                     }
+                }
+            }
+        }
+        // V3-15：逐人精修的皮肤/保护范围对象须随快照解析（生效条目才需要）。
+        if let Some(segment) = &self.portrait {
+            for entry in segment.entries.iter().filter(|entry| entry.is_effective()) {
+                for id in [&entry.skin_object_id, &entry.protection_object_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    add(&mut ids, id);
                 }
             }
         }

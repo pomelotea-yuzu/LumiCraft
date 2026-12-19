@@ -211,8 +211,9 @@ pub use plan::{
 pub use portrait::{
     BoundPortraitEntry, EffectGroup, LightParams, MAX_PORTRAIT_ENTRIES,
     PORTRAIT_DOCUMENT_SCHEMA_VERSION, PORTRAIT_ENGINE_VERSION, PORTRAIT_OPERATOR_VERSION,
-    PORTRAIT_SEGMENT_VERSION, PortraitBinding, PortraitEntry, PortraitSegment, TextureParams,
-    ToneParams, extend_portrait_canonical, mix_pixel as portrait_mix_pixel,
+    PORTRAIT_SEGMENT_VERSION, PortraitBinding, PortraitEntry, PortraitPatch, PortraitSegment,
+    TextureParams, ToneParams, binding_from_document_ranges, binding_from_segment_ranges,
+    extend_portrait_canonical, mix_pixel as portrait_mix_pixel,
     working_luma as portrait_working_luma,
 };
 pub use raw_develop::{

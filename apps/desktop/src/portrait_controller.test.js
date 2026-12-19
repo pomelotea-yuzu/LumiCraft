@@ -87,7 +87,8 @@ function mockUi(segment) {
 
 test("滑杆拖动走草稿、松手提交末值一步", async () => {
   const segment = { version: 1, entries: [emptyEntry("e1", "p1")] };
-  const { doc, calls, revision } = mockUi(segment);
+  const { controller, doc, calls, revision } = mockUi(segment);
+  controller.setVisible(true); // 真实用法：面板可见时才从文档同步条目
   doc.getElementById("portrait-smooth").value = "0.8";
   doc.getElementById("portrait-smooth").fire("input");
   await new Promise((r) => setTimeout(r, 0));

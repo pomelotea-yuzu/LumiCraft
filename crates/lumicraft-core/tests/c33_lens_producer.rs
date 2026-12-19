@@ -26,6 +26,7 @@ fn snapshot() -> ImagingSnapshot {
         light_color: None,
         manual_masks: None,
         sampled_repairs: None,
+        portrait: None,
         source: SourceIdentity::new("c33-producer"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

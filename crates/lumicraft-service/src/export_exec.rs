@@ -214,22 +214,48 @@ impl EditorService {
             .map_or(&[][..], |attachment| attachment.bindings.as_slice());
         // C19：接纳与执行用同一编译契约；合成附件只从原票取，不回查档库／活态定位。
         // V3-11：范围绑定随票移交，与接纳端同身份（R3）。
-        let plan = RenderPlan::compile_with_ranges(
-            &task.spec.snapshot,
-            RenderTarget::Full,
-            &[],
-            task.person.as_ref().map(|attachment| &attachment.binding),
-            task.local_lut.as_ref(),
-            task.skin.as_ref().map(|attachment| &attachment.binding),
-            task.warp.as_ref().map(|attachment| &attachment.binding),
-            task.makeup.as_ref().map(|attachment| &attachment.binding),
-            auto_bindings,
-            task.composition
-                .as_ref()
-                .map(|attachment| &attachment.binding),
-            task.lens.as_ref().map(|attachment| &attachment.ops),
+        // V3-15：逐人精修从票内冻结快照 + 冻结范围重建，与接纳端同一份绑定。
+        let portrait = lumicraft_core::binding_from_segment_ranges(
+            task.spec.snapshot.portrait.as_ref(),
             &task.ranges,
-        )?;
+        )
+        .map_err(|_| ServiceError::Fault("portrait.range_missing"))?;
+        let plan = if portrait.is_some() {
+            RenderPlan::compile_with_portrait(
+                &task.spec.snapshot,
+                RenderTarget::Full,
+                &[],
+                task.person.as_ref().map(|attachment| &attachment.binding),
+                task.local_lut.as_ref(),
+                task.skin.as_ref().map(|attachment| &attachment.binding),
+                task.warp.as_ref().map(|attachment| &attachment.binding),
+                task.makeup.as_ref().map(|attachment| &attachment.binding),
+                portrait.as_ref(),
+                auto_bindings,
+                task.composition
+                    .as_ref()
+                    .map(|attachment| &attachment.binding),
+                task.lens.as_ref().map(|attachment| &attachment.ops),
+                &task.ranges,
+            )?
+        } else {
+            RenderPlan::compile_with_ranges(
+                &task.spec.snapshot,
+                RenderTarget::Full,
+                &[],
+                task.person.as_ref().map(|attachment| &attachment.binding),
+                task.local_lut.as_ref(),
+                task.skin.as_ref().map(|attachment| &attachment.binding),
+                task.warp.as_ref().map(|attachment| &attachment.binding),
+                task.makeup.as_ref().map(|attachment| &attachment.binding),
+                auto_bindings,
+                task.composition
+                    .as_ref()
+                    .map(|attachment| &attachment.binding),
+                task.lens.as_ref().map(|attachment| &attachment.ops),
+                &task.ranges,
+            )?
+        };
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
@@ -438,20 +464,42 @@ impl EditorService {
             frozen.source.effective_size,
         )
         .map_err(|_| ServiceError::Fault("range.frozen"))?;
-        let plan = RenderPlan::compile_with_ranges(
-            &frozen.snapshot,
-            target,
-            &frozen.inputs,
-            frozen.person.as_ref().map(|attachment| &attachment.binding),
-            frozen.local_lut.as_ref(),
-            frozen.skin.as_ref().map(|attachment| &attachment.binding),
-            frozen.warp.as_ref().map(|attachment| &attachment.binding),
-            frozen.makeup.as_ref().map(|attachment| &attachment.binding),
-            auto_bindings,
-            frozen.composition.as_ref().map(|a| &a.binding),
-            frozen.lens.as_ref().map(|attachment| &attachment.ops),
-            &ranges,
-        )?;
+        // V3-15：冻结票内快照带按人段 + 冻结范围，重建同一份绑定。
+        let portrait =
+            lumicraft_core::binding_from_segment_ranges(frozen.snapshot.portrait.as_ref(), &ranges)
+                .map_err(|_| ServiceError::Fault("portrait.range_missing"))?;
+        let plan = if portrait.is_some() {
+            RenderPlan::compile_with_portrait(
+                &frozen.snapshot,
+                target,
+                &frozen.inputs,
+                frozen.person.as_ref().map(|attachment| &attachment.binding),
+                frozen.local_lut.as_ref(),
+                frozen.skin.as_ref().map(|attachment| &attachment.binding),
+                frozen.warp.as_ref().map(|attachment| &attachment.binding),
+                frozen.makeup.as_ref().map(|attachment| &attachment.binding),
+                portrait.as_ref(),
+                auto_bindings,
+                frozen.composition.as_ref().map(|a| &a.binding),
+                frozen.lens.as_ref().map(|attachment| &attachment.ops),
+                &ranges,
+            )?
+        } else {
+            RenderPlan::compile_with_ranges(
+                &frozen.snapshot,
+                target,
+                &frozen.inputs,
+                frozen.person.as_ref().map(|attachment| &attachment.binding),
+                frozen.local_lut.as_ref(),
+                frozen.skin.as_ref().map(|attachment| &attachment.binding),
+                frozen.warp.as_ref().map(|attachment| &attachment.binding),
+                frozen.makeup.as_ref().map(|attachment| &attachment.binding),
+                auto_bindings,
+                frozen.composition.as_ref().map(|a| &a.binding),
+                frozen.lens.as_ref().map(|attachment| &attachment.ops),
+                &ranges,
+            )?
+        };
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
         }

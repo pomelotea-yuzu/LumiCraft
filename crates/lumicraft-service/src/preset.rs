@@ -193,6 +193,7 @@ pub fn render_reference_thumbnail(
         light_color: None,
         manual_masks: None,
         sampled_repairs: None,
+        portrait: None,
         source: SourceIdentity::new("ui02-reference"),
         source_kind: SourceKind::Ordinary,
         params: outcome.document.global,
@@ -311,6 +312,7 @@ mod tests {
             local_lut: None,
             film: None,
             light_color: None,
+            portrait: None,
         };
         let first = patch_fingerprint(&patch);
         patch.entries.insert(

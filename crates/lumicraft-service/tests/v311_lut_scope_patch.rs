@@ -29,6 +29,7 @@ fn patch_with(lut: Option<LutPatch>) -> AdjustmentPatch {
         local_lut: lut,
         film: None,
         light_color: None,
+        portrait: None,
     }
 }
 

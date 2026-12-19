@@ -565,21 +565,47 @@ pub(crate) fn compile_plan_with_deps(
     composition: Option<&crate::compositing::CompositionBinding>,
     lens: Option<&lumicraft_core::LensOps>,
     ranges: &[lumicraft_core::RangeBinding],
+    portrait_doc: Option<&lumicraft_core::EditDocument>,
 ) -> Result<RenderPlan, ServiceError> {
-    Ok(RenderPlan::compile_with_ranges(
-        snapshot,
-        target,
-        inputs,
-        person.map(|attachment| &attachment.binding),
-        lut,
-        skin,
-        warp,
-        makeup,
-        autos.map_or(&[][..], |attachment| attachment.bindings.as_slice()),
-        composition,
-        lens,
-        ranges,
-    )?)
+    // V3-15：逐人精修绑定从冻结文档 + 冻结范围纯构造，出片与重开续跑共用同一解释。
+    let portrait = portrait_doc
+        .map(|doc| lumicraft_core::binding_from_document_ranges(doc, ranges))
+        .transpose()
+        .map_err(|_| ServiceError::Fault("portrait.range_missing"))?
+        .flatten();
+    let autos_slice = autos.map_or(&[][..], |attachment| attachment.bindings.as_slice());
+    if portrait.is_some() {
+        Ok(RenderPlan::compile_with_portrait(
+            snapshot,
+            target,
+            inputs,
+            person.map(|attachment| &attachment.binding),
+            lut,
+            skin,
+            warp,
+            makeup,
+            portrait.as_ref(),
+            autos_slice,
+            composition,
+            lens,
+            ranges,
+        )?)
+    } else {
+        Ok(RenderPlan::compile_with_ranges(
+            snapshot,
+            target,
+            inputs,
+            person.map(|attachment| &attachment.binding),
+            lut,
+            skin,
+            warp,
+            makeup,
+            autos_slice,
+            composition,
+            lens,
+            ranges,
+        )?)
+    }
 }
 
 fn candidate_wire(set: &CandidateSet) -> Vec<PersonCandidateWire> {

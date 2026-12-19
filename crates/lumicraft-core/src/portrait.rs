@@ -425,6 +425,56 @@ impl PortraitSegment {
     }
 }
 
+/// 3.3：从文档段与已冻结的范围对象纯构造成像绑定（不读档库、不依赖当前编辑状态）。
+///
+/// 出片接纳时已把 `snapshot.range_object_ids()` 指向的范围对象冻结进票；执行时只凭
+/// 冻结文档 + 冻结范围重建同一份绑定，故改参数/重开后队列仍按接纳时的解释出片。
+///
+/// # Errors
+/// 生效条目缺范围对象或覆盖样点非法时返回错误。
+pub fn binding_from_document_ranges(
+    doc: &crate::EditDocument,
+    ranges: &[crate::manual_mask::RangeBinding],
+) -> Result<Option<PortraitBinding>, AnalysisError> {
+    binding_from_segment_ranges(doc.portrait.as_ref(), ranges)
+}
+
+/// [`binding_from_document_ranges`] 的段级形式：票内冻结快照只带段，不带整份文档。
+///
+/// # Errors
+/// 生效条目缺范围对象或覆盖样点非法时返回错误。
+pub fn binding_from_segment_ranges(
+    segment: Option<&PortraitSegment>,
+    ranges: &[crate::manual_mask::RangeBinding],
+) -> Result<Option<PortraitBinding>, AnalysisError> {
+    let Some(segment) = segment else {
+        return Ok(None);
+    };
+    let find = |id: &str| -> Option<crate::CoverageMap> {
+        ranges
+            .iter()
+            .find(|binding| binding.object_id == id)
+            .map(|binding| binding.coverage.clone())
+    };
+    let mut bound = Vec::new();
+    for entry in &segment.entries {
+        if !entry.is_effective() {
+            continue;
+        }
+        let skin = entry
+            .skin_object_id
+            .as_deref()
+            .and_then(find)
+            .ok_or(AnalysisError::MissingRangeObject)?;
+        let protection = entry.protection_object_id.as_deref().and_then(find);
+        bound.push(BoundPortraitEntry::new(entry.clone(), skin, protection)?);
+    }
+    if bound.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PortraitBinding::new(bound)))
+}
+
 // ---------- 成像绑定与求值 ----------
 // 与 C15/C17 同构：档库里不可变的覆盖对象由服务按引用解析，编译入口核对源/显影/人物后
 // 装成绑定；求值只消费绑定，不接触平台对象、视口或文档。预览与导出共用这里的算子。
@@ -603,6 +653,68 @@ pub fn mix_pixel(binding: &PortraitBinding, px: &mut [f32; 4], x: u32, y: u32) {
     }
 }
 
+// ---------- 逐版本同步的显式强度补丁（3.1） ----------
+// 只携带三组有效强度；不含稳定 ID、人物 ID、范围、补擦、保护、瑕疵点与取样引用。
+// 目标行须重新选人并核对部位，apply_to 只写强度，其余 photo-scope 编辑原样保留。
+
+/// 一个只含强度的可跨图补丁。`None` 表示该组不选（保留目标原值）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortraitPatch {
+    pub texture: Option<TextureParams>,
+    pub tone: Option<ToneParams>,
+    pub light: Option<LightParams>,
+}
+
+impl PortraitPatch {
+    /// 从参考条目只抽取显式勾选的组的强度；身份与范围一律不进补丁。
+    #[must_use]
+    pub fn capture(entry: &PortraitEntry, texture: bool, tone: bool, light: bool) -> Self {
+        Self {
+            texture: texture.then_some(entry.texture),
+            tone: tone.then_some(entry.tone),
+            light: light.then_some(entry.light),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.texture.is_none() && self.tone.is_none() && self.light.is_none()
+    }
+
+    /// 把选中组的强度写到目标条目；目标条目自己的 ID、人物、范围、保护、笔迹、点全部保留。
+    pub fn apply_to(&self, target: &mut PortraitEntry) {
+        if let Some(texture) = self.texture {
+            target.texture = texture;
+        }
+        if let Some(tone) = self.tone {
+            target.tone = tone;
+        }
+        if let Some(light) = self.light {
+            target.light = light;
+        }
+    }
+
+    /// 补丁内容身份：只含选中组的强度，供同步预检与确认凭据冻结。
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        let mut parts = vec!["portrait_patch".to_string()];
+        if let Some(texture) = self.texture {
+            parts.push("texture".to_string());
+            parts.extend(texture.canonical());
+        }
+        if let Some(tone) = self.tone {
+            parts.push("tone".to_string());
+            parts.extend(tone.canonical());
+        }
+        if let Some(light) = self.light {
+            parts.push("light".to_string());
+            parts.extend(light.canonical());
+        }
+        parts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -769,5 +881,39 @@ mod tests {
         disabled.enabled = false;
         let bd = bound_with(disabled, None);
         assert_eq!(bn.identity(), bd.identity(), "停用条目与全中性条目身份一致");
+    }
+
+    #[test]
+    fn sync_patch_carries_only_selected_intensity() {
+        let mut reference = entry("src-entry", "src-person");
+        reference.tone = ToneParams {
+            reduce_red: 0.7,
+            ..ToneParams::identity()
+        };
+        reference.skin_object_id = Some("src-skin-object".to_string());
+        reference.protection_object_id = Some("src-protect-object".to_string());
+        let patch = PortraitPatch::capture(&reference, false, true, false);
+        assert!(patch.texture.is_none() && patch.light.is_none());
+        // 补丁里没有源身份、范围或保护的字节。
+        let canonical = patch.canonical().join(";");
+        assert!(!canonical.contains("src-entry"));
+        assert!(!canonical.contains("src-person"));
+        assert!(!canonical.contains("src-skin-object"));
+        assert!(!canonical.contains("src-protect-object"));
+
+        // 应用到目标条目：只改选中组，目标自己的身份/范围/保护/笔迹保留。
+        let mut target = entry("dst-entry", "dst-person");
+        target.skin_object_id = Some("dst-skin-object".to_string());
+        target.protection_object_id = Some("dst-protect-object".to_string());
+        patch.apply_to(&mut target);
+        assert_eq!(target.tone.reduce_red, 0.7);
+        assert_eq!(target.texture.smooth, 0.4, "未选组保留目标原值");
+        assert_eq!(target.entry_id, "dst-entry");
+        assert_eq!(target.person_object_id, "dst-person");
+        assert_eq!(target.skin_object_id.as_deref(), Some("dst-skin-object"));
+        assert_eq!(
+            target.protection_object_id.as_deref(),
+            Some("dst-protect-object")
+        );
     }
 }

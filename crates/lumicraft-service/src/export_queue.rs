@@ -359,6 +359,7 @@ impl EditorService {
             composition.as_ref().map(|a| &a.binding),
             lens.as_ref().map(|a| &a.ops),
             &ranges,
+            Some(&document),
         )?;
         if plan.plan_id != item.dependency_digest {
             return Err(ServiceError::Stale("queue.plan"));

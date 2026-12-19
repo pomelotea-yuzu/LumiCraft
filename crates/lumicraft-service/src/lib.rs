@@ -1789,7 +1789,7 @@ impl EditorService {
     pub fn submit_export(&self, spec: ExportSpec) -> Result<ExportStart, ServiceError> {
         // 接纳点一次性取会话与确认快照：分两次从可变状态读，换图正好插在中间就会把 A 的
         // 内容绑到 B 的重验路径上（设计 §1）。
-        let (session, snapshot, skin_slot, warp_slot, makeup_slot) = {
+        let (session, snapshot, skin_slot, warp_slot, makeup_slot, portrait_doc) = {
             let state = lock(&self.state)?;
             // C20-R04：坏段冷开的诊断基线不能走兼容单张出片。
             if matches!(state.archive_note, Some(ArchiveNote::Incompatible(_))) {
@@ -1815,6 +1815,7 @@ impl EditorService {
                 document.skin.clone(),
                 document.warp.clone(),
                 document.makeup.clone(),
+                document.clone(),
             )
         };
         if spec.snapshot != snapshot {
@@ -1855,20 +1856,41 @@ impl EditorService {
             &snapshot,
             session.source.effective_size,
         )?;
-        let plan = RenderPlan::compile_with_ranges(
-            &snapshot,
-            RenderTarget::Full,
-            &[],
-            person.as_ref().map(|attachment| &attachment.binding),
-            local_lut.as_ref(),
-            skin.as_ref().map(|attachment| &attachment.binding),
-            warp.as_ref().map(|attachment| &attachment.binding),
-            makeup.as_ref().map(|attachment| &attachment.binding),
-            auto_bindings,
-            composition.as_ref().map(|attachment| &attachment.binding),
-            lens.as_ref().map(|attachment| &attachment.ops),
-            &ranges,
-        )?;
+        // V3-15：逐人精修绑定随确切方案冻结；缺范围对象 fail closed，与执行端同身份。
+        let portrait = lumicraft_core::binding_from_document_ranges(&portrait_doc, &ranges)
+            .map_err(|_| ServiceError::Fault("portrait.range_missing"))?;
+        let plan = if portrait.is_some() {
+            RenderPlan::compile_with_portrait(
+                &snapshot,
+                RenderTarget::Full,
+                &[],
+                person.as_ref().map(|attachment| &attachment.binding),
+                local_lut.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
+                portrait.as_ref(),
+                auto_bindings,
+                composition.as_ref().map(|attachment| &attachment.binding),
+                lens.as_ref().map(|attachment| &attachment.ops),
+                &ranges,
+            )?
+        } else {
+            RenderPlan::compile_with_ranges(
+                &snapshot,
+                RenderTarget::Full,
+                &[],
+                person.as_ref().map(|attachment| &attachment.binding),
+                local_lut.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
+                auto_bindings,
+                composition.as_ref().map(|attachment| &attachment.binding),
+                lens.as_ref().map(|attachment| &attachment.ops),
+                &ranges,
+            )?
+        };
         let mut gate = lock(&self.export)?;
         match gate.submit_with_lut(
             spec,

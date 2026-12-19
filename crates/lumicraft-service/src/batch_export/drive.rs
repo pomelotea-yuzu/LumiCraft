@@ -220,6 +220,7 @@ impl EditorService {
             ticket.composition.as_ref().map(|a| &a.binding),
             ticket.lens.as_ref().map(|a| &a.ops),
             &ranges,
+            ticket.frozen_document.as_ref(),
         )
         .ok()?;
         (plan.plan_id == ticket.plan_id).then(|| {

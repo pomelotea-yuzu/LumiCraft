@@ -21,6 +21,8 @@ pub const PATCH_FORMAT_VERSION_V2: u32 = 2;
 pub const PATCH_FORMAT_VERSION_V3: u32 = 3;
 /// V3-09 按项补丁版本：在 v3 之上加入有类型的光色按项分支。
 pub const PATCH_FORMAT_VERSION_V4: u32 = 4;
+/// V3-15：按人精修强度补丁版本；可与其它分支共存。
+pub const PATCH_FORMAT_VERSION_V5: u32 = 5;
 /// 本地 LUT 原子补丁项的保留键；不走 C05 标量白名单。
 pub const LUT_PATCH_KEY: &str = "style.local_lut";
 
@@ -90,6 +92,9 @@ pub struct AdjustmentPatch {
     /// V3-09 v4：有类型的光色按项分支，未选子结构保留目标原值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light_color: Option<lumicraft_core::LightColorPatchParts>,
+    /// V3-15 v5：按人精修强度分支，只含三组有效值，不含人物/范围/保护/取样身份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<lumicraft_core::PortraitPatch>,
 }
 
 impl AdjustmentPatch {
@@ -102,6 +107,7 @@ impl AdjustmentPatch {
             local_lut: None,
             film: None,
             light_color: None,
+            portrait: None,
         }
     }
 
@@ -114,6 +120,20 @@ impl AdjustmentPatch {
             local_lut: None,
             film: None,
             light_color: Some(light_color),
+            portrait: None,
+        }
+    }
+
+    /// v5 信封构造器：带按人精修强度分支，可与其它分支共存。
+    #[must_use]
+    pub fn v5(portrait: lumicraft_core::PortraitPatch) -> Self {
+        Self {
+            format_version: PATCH_FORMAT_VERSION_V5,
+            entries: BTreeMap::new(),
+            local_lut: None,
+            film: None,
+            light_color: None,
+            portrait: Some(portrait),
         }
     }
 
@@ -126,6 +146,7 @@ impl AdjustmentPatch {
             local_lut: None,
             film: None,
             light_color: None,
+            portrait: None,
         }
     }
 
@@ -138,6 +159,7 @@ impl AdjustmentPatch {
             local_lut,
             film: None,
             light_color: None,
+            portrait: None,
         }
     }
 
@@ -154,6 +176,7 @@ impl AdjustmentPatch {
             local_lut,
             film,
             light_color: None,
+            portrait: None,
         }
     }
 }
@@ -416,6 +439,7 @@ pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
         && patch.format_version != PATCH_FORMAT_VERSION_V2
         && patch.format_version != PATCH_FORMAT_VERSION_V3
         && patch.format_version != PATCH_FORMAT_VERSION_V4
+        && patch.format_version != PATCH_FORMAT_VERSION_V5
     {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
     }
@@ -432,6 +456,7 @@ pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
             && patch.film.is_none()
             && patch.local_lut.is_none())
         || (patch.format_version == PATCH_FORMAT_VERSION_V4 && patch.light_color.is_none())
+        || (patch.format_version == PATCH_FORMAT_VERSION_V5 && patch.portrait.is_none())
     {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
     }
@@ -439,6 +464,14 @@ pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
         && patch.local_lut.is_none()
         && patch.film.is_none()
         && patch.light_color.is_none()
+        && patch.portrait.is_none()
+    {
+        return Err(PatchError::EmptySelection);
+    }
+    if patch
+        .portrait
+        .as_ref()
+        .is_some_and(lumicraft_core::PortraitPatch::is_empty)
     {
         return Err(PatchError::EmptySelection);
     }
@@ -645,6 +678,7 @@ mod tests {
             local_lut: None,
             film: None,
             light_color: None,
+            portrait: None,
         };
         let target = doc(&[("tone.contrast", 0.0)]);
         let outcome = apply(&target, &patch, SourceKind::Ordinary, (100, 100)).unwrap();
@@ -662,6 +696,7 @@ mod tests {
                 local_lut: None,
                 film: None,
                 light_color: None,
+                portrait: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -669,6 +704,7 @@ mod tests {
                 local_lut: None,
                 film: None,
                 light_color: None,
+                portrait: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -676,6 +712,7 @@ mod tests {
                 local_lut: None,
                 film: None,
                 light_color: None,
+                portrait: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -683,6 +720,7 @@ mod tests {
                 local_lut: None,
                 film: None,
                 light_color: None,
+                portrait: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -694,6 +732,7 @@ mod tests {
                 local_lut: None,
                 film: None,
                 light_color: None,
+                portrait: None,
             },
         ];
         for case in cases {
@@ -719,6 +758,7 @@ mod tests {
             local_lut: None,
             film: None,
             light_color: None,
+            portrait: None,
         };
         let text = to_json(&patch).unwrap();
         let back = from_json(&text).unwrap();

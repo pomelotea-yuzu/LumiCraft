@@ -35,6 +35,7 @@ fn snapshot(doc: &EditDocument) -> ImagingSnapshot {
         light_color: None,
         manual_masks: None,
         sampled_repairs: None,
+        portrait: None,
         source: SourceIdentity::new(source_hex()),
         source_kind: SourceKind::Ordinary,
         params: doc.global.clone(),

@@ -49,6 +49,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
         light_color: None,
         manual_masks: None,
         sampled_repairs: None,
+        portrait: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: kind,
         params: params(pairs, kind),

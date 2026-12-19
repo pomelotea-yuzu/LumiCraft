@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-15 · 人像肤质、肤色与光影](2026-12-19-refine-portrait-skin-and-light/proposal.md) · 逐人精修、主动应用的快速精修、光色肤色保护与逐张核对的人像参数同步。
+（无）
 
 ## 已归档
+
+- [V3-15 · 人像肤质、肤色与光影](archive/2026-12-19-refine-portrait-skin-and-light/proposal.md) · 逐人确认皮肤与子区范围，分别调节肤质/肤色/光影并单项停用复位；供体足迹越界 fail closed，快速精修需主动确认，连续拖动松手落一步。新增文档段按稳定条目 ID 存版本，旧精修槽兼容；强度可逐版本同步但不带人物/范围身份，照片专属肤色保护不跨图。核心求值、服务往返、同步隔离、备份恢复与冻结出片已取证；真机 GUI 自动化受 WebView 控件 AX 可见性限制，保留截图与脚本供肉眼验收，详见[交接](archive/2026-12-19-refine-portrait-skin-and-light/HANDOFF.md)与[任务](archive/2026-12-19-refine-portrait-skin-and-light/tasks.md)。
 
 - [FIX09 · 自动蒙版与批量同步修复](archive/2026-12-19-fix-automatic-masks-and-batch-sync/proposal.md) · 补上逐图预览、冲突替换和另建版本。同批重试需再确认，重开后可撤销最近有写入的一批。修复自动选区、保护与修复借用的成像依赖。已接通采用前覆盖对照、纯浏览参考、多版本目标及跨图取点，验证了 JPEG 与 RAW 上的蒙版效果。已执行的测试和仍待补齐的场景见[原任务](archive/2026-12-19-fix-automatic-masks-and-batch-sync/tasks.md)。
 

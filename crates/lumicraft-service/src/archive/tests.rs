@@ -199,6 +199,7 @@ fn test_patch() -> crate::patch::AdjustmentPatch {
         local_lut: None,
         film: None,
         light_color: None,
+        portrait: None,
     }
 }
 

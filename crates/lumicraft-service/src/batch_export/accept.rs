@@ -316,6 +316,7 @@ impl EditorService {
                 composition.as_ref().map(|attachment| &attachment.binding),
                 lens.as_ref().map(|attachment| &attachment.ops),
                 &ranges,
+                frozen_document.as_ref(),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -834,6 +835,7 @@ impl EditorService {
                 composition.as_ref().map(|attachment| &attachment.binding),
                 lens.as_ref().map(|attachment| &attachment.ops),
                 &ranges,
+                Some(&prepared.document),
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
