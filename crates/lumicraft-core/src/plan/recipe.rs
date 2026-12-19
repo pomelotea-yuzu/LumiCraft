@@ -261,6 +261,11 @@ impl ImageRecipe {
         let portrait_binding = portrait
             .filter(|binding| binding.entries().iter().any(|b| b.entry().is_effective()))
             .cloned();
+        // V3-16：从快照按人段各条目的 features 与已核对范围自派生五官/头发/妆容绑定。
+        // 生效项缺对象即 fail closed；无 features 段时返回 None，既有路径零影响。
+        let features_binding =
+            crate::binding_from_portrait_features(snapshot.portrait.as_ref(), &range_bindings)
+                .map_err(PlanError::Analysis)?;
         // 复合绑定在曲线后、混色前插入唯一一个类型化步骤；校验请求键与内容自洽。
         let composite_binding = match composite {
             Some((binding, expected)) => {
@@ -347,6 +352,27 @@ impl ImageRecipe {
                 .map_or(0, |index| index + 1);
             steps.insert(at, PlanStep::PortraitRefinement);
         }
+        if features_binding.is_some() {
+            // V3-16：紧随 V3-15 精修之后、曲线／LUT 之前；与源阶段同一锚点。
+            let at = steps
+                .iter()
+                .rposition(|step| {
+                    matches!(
+                        step,
+                        PlanStep::SkinRefinement
+                            | PlanStep::Makeup
+                            | PlanStep::PortraitRefinement
+                            | PlanStep::RepairSpots
+                            | PlanStep::Denoise { .. }
+                            | PlanStep::Dehaze { .. }
+                            | PlanStep::Clarity { .. }
+                            | PlanStep::Texture { .. }
+                            | PlanStep::Sharpen { .. }
+                    )
+                })
+                .map_or(0, |index| index + 1);
+            steps.insert(at, PlanStep::FeatureRefinement);
+        }
         if composite_binding.is_some() {
             Self::insert_composite_step(&mut steps);
         }
@@ -417,6 +443,9 @@ impl ImageRecipe {
         }
         if let Some(binding) = portrait_binding.as_ref() {
             extend_portrait_canonical(&mut canonical, binding);
+        }
+        if let Some(binding) = features_binding.as_ref() {
+            crate::extend_features_canonical(&mut canonical, binding);
         }
         if let Some(binding) = warp_binding.as_ref() {
             extend_warp_canonical(&mut canonical, binding);
@@ -551,6 +580,7 @@ impl ImageRecipe {
             warp: warp_binding,
             makeup: makeup_binding,
             portrait: portrait_binding,
+            features: features_binding,
             auto_masks: auto_bindings,
             range_bindings,
             skin_protection,
@@ -760,6 +790,11 @@ impl ImageRecipe {
     /// V3-15：已核对的逐人精修输入；无生效条目时恒为 `None`。
     pub(crate) const fn portrait(&self) -> Option<&crate::PortraitBinding> {
         self.portrait.as_ref()
+    }
+
+    /// V3-16：已派生的五官/头发/妆容输入；无生效部位时恒为 `None`。
+    pub(crate) const fn features(&self) -> Option<&crate::FeatureBinding> {
+        self.features.as_ref()
     }
 
     /// 准确绑定的生效形变会使输出 taps 不再由原裁框的透明度决定。

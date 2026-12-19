@@ -279,6 +279,8 @@ pub struct SourceStages<'a> {
     pub makeup: Option<&'a crate::MakeupBinding>,
     /// V3-15：已核对的逐人精修输入；只在有生效条目时装配。
     pub portrait: Option<&'a crate::PortraitBinding>,
+    /// V3-16：已核对的五官/头发/妆容输入；只在有生效部位时装配。
+    pub features: Option<&'a crate::FeatureBinding>,
     /// 执行期的中止检查：在源块之间与修补候选之间被查询。
     pub cancel: Option<&'a dyn Fn() -> bool>,
 }
@@ -292,6 +294,7 @@ impl core::fmt::Debug for SourceStages<'_> {
             .field("skin", &self.skin.is_some())
             .field("makeup", &self.makeup.is_some())
             .field("portrait", &self.portrait.is_some())
+            .field("features", &self.features.is_some())
             .field("cancel", &self.cancel.is_some())
             .finish()
     }
@@ -323,6 +326,7 @@ impl<'a> SourceStages<'a> {
         let skin = config.skin();
         let makeup = config.makeup();
         let portrait = config.portrait();
+        let features = config.features();
         let sampled = config.sampled_repairs();
         let has_sampled = sampled.is_some_and(|seg| {
             seg.items
@@ -335,6 +339,7 @@ impl<'a> SourceStages<'a> {
             && skin.is_none()
             && makeup.is_none()
             && portrait.is_none()
+            && features.is_none()
         {
             return None;
         }
@@ -358,6 +363,7 @@ impl<'a> SourceStages<'a> {
             skin,
             makeup,
             portrait,
+            features,
             cancel: None,
         })
     }
@@ -411,6 +417,10 @@ pub fn process_core(
     process_core_dyn(image, core, stages, &apply_point)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "源块按固定顺序跑全部活跃阶段，拆开会打乱依赖次序"
+)]
 fn process_core_dyn(
     image: &WorkingImage,
     core: PixelRegion,
@@ -430,20 +440,37 @@ fn process_core_dyn(
         0
     };
     let portrait_halo = if stages.portrait.is_some_and(|binding| {
-        binding
-            .entries()
-            .iter()
-            .any(|bound| bound.entry().texture_enabled && !bound.entry().texture.is_neutral())
+        binding.entries().iter().any(|bound| {
+            let entry = bound.entry();
+            entry.enabled && entry.texture_enabled && !entry.texture.is_neutral()
+        })
     }) {
         crate::SKIN_HALO
     } else {
         0
     };
-    let smooth_halo = skin_halo.max(portrait_halo);
+    // V3-16：虹膜细节与唇纹在有效邻域取细节残差，与肤质同源扩大边缘（审阅 R5）。
+    let features_halo = if stages.features.is_some_and(|binding| {
+        binding.items().iter().any(|item| {
+            matches!(
+                item.params,
+                crate::FeatureValues::Eye(crate::EyeParams { iris_detail, .. }) if iris_detail > 0.0
+            ) || matches!(
+                item.params,
+                crate::FeatureValues::Lip(crate::LipParams { wrinkle, .. }) if wrinkle.abs() > 0.0
+            )
+        })
+    }) {
+        crate::SKIN_HALO
+    } else {
+        0
+    };
+    let smooth_halo = skin_halo.max(portrait_halo).max(features_halo);
     let halo = ops
         .total_halo()
         .saturating_add(skin_halo)
-        .saturating_add(portrait_halo);
+        .saturating_add(portrait_halo)
+        .saturating_add(features_halo);
     let bounds = (image.width(), image.height());
     let input_rect = padded_region(core, halo, bounds);
     let mut current = BlockBuffer::load(image, input_rect, &apply_point);
@@ -490,6 +517,10 @@ fn process_core_dyn(
             portrait,
             apply_point,
         );
+    }
+    // V3-16：五官/头发/新妆容在 V3-15 肤质光影之后、旧妆容之前（设计 §3）。
+    if let Some(features) = stages.features {
+        apply_features_stage(&mut current, current_rect, core, features);
     }
     if let Some(makeup) = stages.makeup {
         for y in core.y..core.y + core.height {
@@ -839,6 +870,128 @@ fn apply_portrait_stage(
     }
 }
 
+/// V3-16 五官/头发/妆容阶段。
+///
+/// 虹膜细节与唇纹的"细节残差"必须在完成前序肤质/肤色/光影的像素上取局部参考：
+/// 先用积分表在有效邻域算亮度均值，再对绑定内的对应部位按残差做受限增强或柔化。
+/// 邻域窗口在 [`process_core_dyn`] 里由 `features_halo` 向上游累计，保证局部取景与
+/// 整图在同一源区域读到相同的前序像素，块边界不出现缝（审阅 R5）。
+/// 其余部位（眼白、牙、发、妆容）是逐像素算子，直接走 [`crate::features_mix_pixel`]。
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "细节残差为有界增益，坐标来自已校验的 S 网格"
+)]
+fn apply_features_stage(
+    buffer: &mut BlockBuffer,
+    rect: PixelRegion,
+    core: PixelRegion,
+    binding: &crate::FeatureBinding,
+) {
+    let width = rect.width as usize;
+    let height = rect.height as usize;
+    let stride = width + 1;
+    // 只对需要残差的部位建积分表，避免无谓开销。
+    let detail_items: Vec<&crate::BoundFeature> = binding
+        .items()
+        .iter()
+        .filter(|item| {
+            matches!(item.params, crate::FeatureValues::Eye(crate::EyeParams { iris_detail, .. }) if iris_detail > 0.0)
+                || matches!(item.params, crate::FeatureValues::Lip(crate::LipParams { wrinkle, .. }) if wrinkle.abs() > 0.0)
+        })
+        .collect();
+    if !detail_items.is_empty() {
+        let mut sum = vec![0.0f64; stride * (height + 1)];
+        let mut weight_sum = vec![0.0f64; stride * (height + 1)];
+        for row in 0..height {
+            for col in 0..width {
+                let x = rect.x + col as u32;
+                let y = rect.y + row as u32;
+                let px = buffer.get(x, y);
+                // 细节参考只看有有效前序像素的位置；权重在此统一为 1（残差是局部纹理量）。
+                let valid = if px[3] > 0.0 { 1.0 } else { 0.0 };
+                let value = if px[3] > 0.0 {
+                    f64::from(luma(px))
+                } else {
+                    0.0
+                };
+                sum[(row + 1) * stride + col + 1] =
+                    value + sum[row * stride + col + 1] + sum[(row + 1) * stride + col]
+                        - sum[row * stride + col];
+                weight_sum[(row + 1) * stride + col + 1] =
+                    valid + weight_sum[row * stride + col + 1] + weight_sum[row * stride + col]
+                        - weight_sum[row * stride + col];
+            }
+        }
+        let mean_at = |x: u32, y: u32, radius: u32| -> Option<f64> {
+            let col = x.checked_sub(rect.x)? as usize;
+            let row = y.checked_sub(rect.y)? as usize;
+            if col >= width || row >= height {
+                return None;
+            }
+            let r = radius as usize;
+            let x0 = col.saturating_sub(r);
+            let y0 = row.saturating_sub(r);
+            let x1 = (col + r + 1).min(width);
+            let y1 = (row + r + 1).min(height);
+            let total = sum[y1 * stride + x1] - sum[y0 * stride + x1] - sum[y1 * stride + x0]
+                + sum[y0 * stride + x0];
+            let weight = weight_sum[y1 * stride + x1]
+                - weight_sum[y0 * stride + x1]
+                - weight_sum[y1 * stride + x0]
+                + weight_sum[y0 * stride + x0];
+            if weight <= 1e-6 {
+                None
+            } else {
+                Some(total / weight)
+            }
+        };
+        for item in &detail_items {
+            let strength = match item.params {
+                crate::FeatureValues::Eye(crate::EyeParams { iris_detail, .. }) => iris_detail,
+                crate::FeatureValues::Lip(crate::LipParams { wrinkle, .. }) => wrinkle,
+                _ => 0.0,
+            };
+            if strength.abs() <= 0.0 {
+                continue;
+            }
+            for y in core.y..core.y + core.height {
+                for x in core.x..core.x + core.width {
+                    let w = item.weight_at_pixel(x, y);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let Some(mean) = mean_at(x, y, crate::SKIN_SMOOTH_RADIUS) else {
+                        continue;
+                    };
+                    let px = buffer.get(x, y);
+                    if px[3] <= 0.0 {
+                        continue;
+                    }
+                    let luma_now = f64::from(luma(px));
+                    // 细节残差 = 当前亮度 − 邻域均值；正增强、负柔化，均受限。
+                    let delta = ((luma_now - mean) * f64::from(strength) * f64::from(w)) as f32;
+                    let delta = delta.clamp(-0.06, 0.06);
+                    let mut rgb = [px[0], px[1], px[2]];
+                    for channel in &mut rgb {
+                        *channel = (*channel + delta).max(0.0);
+                    }
+                    buffer.set(x, y, [rgb[0], rgb[1], rgb[2], px[3]]);
+                }
+            }
+        }
+    }
+    // 逐像素算子：眼白、牙、发、妆容；细节部位在残差之后也走一次（其余参数为零时无操作）。
+    for y in core.y..core.y + core.height {
+        for x in core.x..core.x + core.width {
+            let mut px = buffer.get(x, y);
+            crate::features_mix_pixel(binding, &mut px, x, y);
+            buffer.set(x, y, px);
+        }
+    }
+}
+
 /// 取「C08 后、C15 前」的一枚像素：用小核心重跑同一套点算子与源阶段，
 /// 不物化整张中间图；供祛瑕点按原票读取安全供体。
 fn post_c08_pixel(
@@ -861,6 +1014,7 @@ fn post_c08_pixel(
         skin: None,
         makeup: None,
         portrait: None,
+        features: None,
     };
     let core = PixelRegion {
         x,

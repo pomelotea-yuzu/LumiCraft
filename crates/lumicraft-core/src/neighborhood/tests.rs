@@ -399,6 +399,7 @@ fn process_whole(image: &WorkingImage, ops: NeighborhoodOps) -> Vec<[f32; 4]> {
             skin: None,
             makeup: None,
             portrait: None,
+            features: None,
         },
         |_, _, _| {},
     )
@@ -480,6 +481,7 @@ fn a_cancelled_source_stage_stops_before_producing_pixels() {
         skin: None,
         makeup: None,
         portrait: None,
+        features: None,
     };
     let error = process_core(&image, core, &stages, |_, _, _| {}).unwrap_err();
     assert!(matches!(error, ExecError::Cancelled), "块之间必须可中止");
@@ -780,6 +782,7 @@ fn neighborhood_edges_match_independent_truncated_sums_with_alpha() {
                 skin: None,
                 makeup: None,
                 portrait: None,
+                features: None,
             },
             |_, _, _| {},
         )

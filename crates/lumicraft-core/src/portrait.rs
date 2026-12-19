@@ -216,6 +216,9 @@ pub struct PortraitEntry {
     /// 1.2 接：本人保护范围对象。空表示无保护。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_object_id: Option<String>,
+    /// V3-16：五官细节、头发与妆容段。可选、带解释版本；缺省即无本次编辑。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<crate::portrait_features::PortraitFeatures>,
 }
 
 impl PortraitEntry {
@@ -235,13 +238,27 @@ impl PortraitEntry {
             restore_strokes: Vec::new(),
             skin_object_id: None,
             protection_object_id: None,
+            features: None,
         }
     }
 
     /// 是否对画面有贡献：总开关与至少一组开关都在、且该组参数非中性。
-    /// 本任务尚未接范围对象，成像在 2.x 才真正求值；中性判定先只看开关与参数。
+    /// V3-16 的五官/头发/妆容段独立贡献；即使三组肤质参数全中性也算生效。
     #[must_use]
     pub fn is_effective(&self) -> bool {
+        self.enabled
+            && (((self.texture_enabled && !self.texture.is_neutral())
+                || (self.tone_enabled && !self.tone.is_neutral())
+                || (self.light_enabled && !self.light.is_neutral()))
+                || self
+                    .features
+                    .as_ref()
+                    .is_some_and(crate::portrait_features::PortraitFeatures::is_effective))
+    }
+
+    /// V3-15 三组（肤质/肤色/光影）是否生效，不含 V3-16 新段。
+    #[must_use]
+    pub fn skin_is_effective(&self) -> bool {
         self.enabled
             && ((self.texture_enabled && !self.texture.is_neutral())
                 || (self.tone_enabled && !self.tone.is_neutral())
@@ -277,6 +294,9 @@ impl PortraitEntry {
         }
         parts.push(self.skin_object_id.clone().unwrap_or_default());
         parts.push(self.protection_object_id.clone().unwrap_or_default());
+        if let Some(features) = &self.features {
+            parts.extend(features.canonical());
+        }
         parts
     }
 
@@ -306,8 +326,13 @@ impl PortraitEntry {
             parts.push("light".to_string());
             parts.extend(self.light.canonical());
         }
-        parts.push(self.skin_object_id.clone().unwrap_or_default());
-        parts.push(self.protection_object_id.clone().unwrap_or_default());
+        if self.skin_is_effective() {
+            parts.push(self.skin_object_id.clone().unwrap_or_default());
+            parts.push(self.protection_object_id.clone().unwrap_or_default());
+        }
+        if let Some(features) = &self.features {
+            parts.extend(features.imaging_canonical());
+        }
         parts
     }
 }
@@ -375,6 +400,9 @@ impl PortraitSegment {
             entry.texture.validate()?;
             entry.tone.validate()?;
             entry.light.validate()?;
+            if let Some(features) = &entry.features {
+                features.validate()?;
+            }
             for stroke in &entry.restore_strokes {
                 if stroke.points.len() > MAX_PORTRAIT_STROKE_POINTS
                     || !stroke.radius.is_finite()
@@ -458,7 +486,8 @@ pub fn binding_from_segment_ranges(
     };
     let mut bound = Vec::new();
     for entry in &segment.entries {
-        if !entry.is_effective() {
+        // V3-16：只有 V3-15 三组生效的条目才进 PortraitBinding；纯 V3-16 条目走 FeatureBinding。
+        if !entry.skin_is_effective() {
             continue;
         }
         let skin = entry
@@ -559,7 +588,7 @@ impl PortraitBinding {
         ];
         for bound in &self.entries {
             let entry = bound.entry();
-            if !entry.is_effective() {
+            if !entry.skin_is_effective() {
                 continue;
             }
             parts.extend(entry.imaging_canonical());
@@ -605,7 +634,7 @@ pub fn mix_pixel(binding: &PortraitBinding, px: &mut [f32; 4], x: u32, y: u32) {
     }
     for bound in binding.entries() {
         let entry = bound.entry();
-        if !entry.is_effective() {
+        if !entry.skin_is_effective() {
             continue;
         }
         let weight = bound.weight_at_pixel(x, y);
@@ -735,6 +764,7 @@ mod tests {
             restore_strokes: Vec::new(),
             skin_object_id: None,
             protection_object_id: None,
+            features: None,
         }
     }
 

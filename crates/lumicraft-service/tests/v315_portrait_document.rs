@@ -67,6 +67,7 @@ fn entry(id: &str, person: &str) -> PortraitEntry {
         restore_strokes: Vec::new(),
         skin_object_id: None,
         protection_object_id: None,
+        features: None,
     }
 }
 

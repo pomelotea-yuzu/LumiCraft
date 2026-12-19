@@ -467,6 +467,8 @@ pub enum PlanStep {
     Makeup,
     /// V3-15：逐人肤质→肤色→光影按稳定顺序合成，固定在 C17 美妆之后、曲线／LUT 之前。
     PortraitRefinement,
+    /// V3-16：逐人五官→头发→妆容按稳定顺序合成，固定在 V3-15 精修之后、曲线／LUT 之前。
+    FeatureRefinement,
     /// C16：离散 W 网格上的逆形变取样（先手动、后自动），在源网格算子之后、
     /// 构图取样之前。无生效形变时不出现。
     GeometricWarp,
@@ -538,6 +540,7 @@ impl PlanStep {
             Self::SkinRefinement => "working.skin_refinement",
             Self::Makeup => "working.makeup",
             Self::PortraitRefinement => "working.portrait_refinement",
+            Self::FeatureRefinement => "working.feature_refinement",
             Self::GeometricWarp => "working.geometric_warp",
             Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
@@ -631,6 +634,12 @@ impl PlanStep {
             Self::Makeup => ("makeup.coverage", FootprintKind::PerPixel, false, "block"),
             Self::PortraitRefinement => (
                 "portrait.skin+protection",
+                FootprintKind::FiniteNeighborhood,
+                true,
+                "block",
+            ),
+            Self::FeatureRefinement => (
+                "features.range+protection",
                 FootprintKind::FiniteNeighborhood,
                 true,
                 "block",
@@ -839,12 +848,27 @@ impl ImagingSnapshot {
         }
         // V3-15：逐人精修的皮肤/保护范围对象须随快照解析（生效条目才需要）。
         if let Some(segment) = &self.portrait {
-            for entry in segment.entries.iter().filter(|entry| entry.is_effective()) {
+            for entry in segment
+                .entries
+                .iter()
+                .filter(|entry| entry.skin_is_effective())
+            {
                 for id in [&entry.skin_object_id, &entry.protection_object_id]
                     .into_iter()
                     .flatten()
                 {
                     add(&mut ids, id);
+                }
+            }
+            // V3-16：五官/头发/妆容各部位的范围/保护对象随快照解析。
+            for entry in &segment.entries {
+                if let Some(features) = &entry.features {
+                    if !features.is_effective() {
+                        continue;
+                    }
+                    for id in features.range_object_ids() {
+                        add(&mut ids, id);
+                    }
                 }
             }
         }
@@ -909,6 +933,7 @@ impl ImagingSnapshot {
                 | crate::SAMPLED_REPAIR_ENGINE_VERSION
                 | crate::AUTO_SELECT_ENGINE_VERSION
                 | crate::PORTRAIT_ENGINE_VERSION
+                | crate::FEATURES_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1593,6 +1618,8 @@ pub struct ImageRecipe {
     makeup: Option<crate::MakeupBinding>,
     /// V3-15：已核对的逐人精修绑定；无生效条目时不装配、不追加身份。
     portrait: Option<crate::PortraitBinding>,
+    /// V3-16：从快照 features 段与已核对范围自派生的五官/头发/妆容绑定。
+    features: Option<crate::FeatureBinding>,
     /// C18：已核对的主体／天空覆盖；停用或中性区不在其中。
     auto_masks: Vec<crate::AutoMaskBinding>,
     /// V3-11：已核对的固定颜色／亮度范围对象，供手动蒙版求值器注入；

@@ -41,6 +41,7 @@ pub mod param;
 pub mod pipeline;
 pub mod plan;
 pub mod portrait;
+pub mod portrait_features;
 pub mod raw_develop;
 pub mod repair;
 pub mod sampled_repair;
@@ -217,6 +218,14 @@ pub use portrait::{
     TextureParams, ToneParams, binding_from_document_ranges, binding_from_segment_ranges,
     extend_portrait_canonical, mix_pixel as portrait_mix_pixel,
     working_luma as portrait_working_luma,
+};
+pub use portrait_features::{
+    BoundFeature, BoundItem, CanonicalParams, CosmeticFeatures, CosmeticParams, CosmeticPart,
+    EyeParams, EyeSide, FEATURES_DOCUMENT_SCHEMA_VERSION, FEATURES_ENGINE_VERSION,
+    FEATURES_OPERATOR_VERSION, FEATURES_SEGMENT_VERSION, FacialFeatures, FeatureBinding,
+    FeatureItem, FeatureValues, HairFeatures, HairParams, LipParams, PortraitFeatures, RangeRefs,
+    TeethParams, binding_from_features_ranges, binding_from_portrait_features,
+    extend_features_canonical, mix_pixel as features_mix_pixel,
 };
 pub use raw_develop::{
     LensCorrectionState, LensManuals, RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION,

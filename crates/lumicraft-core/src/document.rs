@@ -1208,8 +1208,15 @@ impl EditDocument {
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V3-15：含按人精修段派生到 v20，为当前最高版本。
-        if self.portrait.is_some() {
+        // V3-16：按人段内任一条目带五官/头发/妆容段派生到 v21，为当前最高版本。
+        if self
+            .portrait
+            .as_ref()
+            .is_some_and(|segment| segment.entries.iter().any(|entry| entry.features.is_some()))
+        {
+            crate::FEATURES_DOCUMENT_SCHEMA_VERSION
+        // V3-15：含按人精修段派生到 v20。
+        } else if self.portrait.is_some() {
             crate::PORTRAIT_DOCUMENT_SCHEMA_VERSION
         // V3-14：含自动选区的手动蒙版段派生到 v19，高于取样修复 v18。
         } else if self
