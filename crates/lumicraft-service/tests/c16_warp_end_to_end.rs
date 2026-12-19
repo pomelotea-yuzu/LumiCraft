@@ -1278,6 +1278,9 @@ fn warp_candidate_reuses_provider_for_post_edits_but_not_for_real_input_change()
         "post-edit re-request must reuse ready candidate without provider call"
     );
     assert_eq!(reused.candidates.len(), 1, "same candidate wire returned");
+    // 上面的构图 draft_commit 会入队异步草稿保存；confirm_warp 要求保存队列已排空，
+    // CI 并行负载下若不先落盘会偶发 Busy("warp.confirm_save")。先排空再确认。
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
     // 确认后再只换供应者版本：已确认对象不失效（成功对照），不重推理。
     service.confirm_warp(true, [0.0; 5], Vec::new()).unwrap();
     let _ = service.flush_saves(std::time::Duration::from_secs(2));
