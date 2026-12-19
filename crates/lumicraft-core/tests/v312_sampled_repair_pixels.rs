@@ -62,6 +62,7 @@ fn point_repair(
         protection: None,
         boundary: None,
         protection_cover: None,
+        donor_cover: None,
         target_anchor: GradientEnd { x: cx, y: cy },
         source_anchor: GradientEnd { x: sx, y: sy },
         source_mode: SourceMode::Manual,

@@ -1625,6 +1625,7 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::MANUAL_MASK_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::SAMPLED_REPAIR_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::AUTO_SELECT_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::PORTRAIT_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

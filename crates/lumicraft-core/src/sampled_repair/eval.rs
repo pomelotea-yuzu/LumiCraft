@@ -294,6 +294,45 @@ fn sample_b_pixel(
     Some(rgb)
 }
 
+/// V3-15：核对双线性取样的全部有效供体像素是否落在确认供体范围内。
+/// 与 [`sample_b_bilinear`] 用同一组坐标和权重；权重为零的邻居不贡献，不要求覆盖。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "坐标由有限查询点钳制，负坐标先判无效"
+)]
+#[must_use]
+fn donor_footprint_valid(index: usize, center: GradientEnd, ranges: &RangeLookup<'_>) -> bool {
+    if index == usize::MAX {
+        return false;
+    }
+    let fx = center.x - 0.5;
+    let fy = center.y - 0.5;
+    if !fx.is_finite() || !fy.is_finite() || fx < 0.0 || fy < 0.0 {
+        return false;
+    }
+    let x0 = fx.floor();
+    let y0 = fy.floor();
+    let (x0, y0) = (x0 as u32, y0 as u32);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    for (dx, dy, w) in [
+        (0u32, 0u32, (1.0 - tx) * (1.0 - ty)),
+        (1, 0, tx * (1.0 - ty)),
+        (0, 1, (1.0 - tx) * ty),
+        (1, 1, tx * ty),
+    ] {
+        if w <= 0.0 {
+            continue;
+        }
+        // 覆盖图按源像素中心取权重（+0.5）；任一有贡献的源像素在范围外即失败。
+        if ranges.coverage_at(index, (x0 + dx) as f32 + 0.5, (y0 + dy) as f32 + 0.5) <= 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// 在 B 上按像素中心双线性取样，按 alpha 归一，保留目标 alpha。
 ///
 /// 返回 `(rgb, valid_weight)`；`valid_weight` 为有效贡献的归一和，越界或全透明时为 0。
@@ -365,6 +404,8 @@ struct CompiledRepair {
     /// V3-14：人物边界上限 P′ 与最终保护覆盖在 ranges 中的索引；缺对象整项旁路。
     boundary: Option<usize>,
     protection_cover: Option<usize>,
+    /// V3-15：人像供体范围索引；有值时全部取样足迹必须落在覆盖内。
+    donor_cover: Option<usize>,
     target_anchor: GradientEnd,
     source_anchor: GradientEnd,
     /// 边界光色补偿量（线性 RGB，已限幅）；仿制不用。
@@ -574,6 +615,13 @@ fn apply_sampled(
         x: px + (repair.source_anchor.x - repair.target_anchor.x),
         y: py + (repair.source_anchor.y - repair.target_anchor.y),
     };
+    // V3-15（审阅 R1）：人像修复的全部有效供体足迹必须落在确认供体范围内。
+    // 双线性权重 > 0 的 2×2 源像素逐点核对，任一点越界（眼镜/邻人/保护区）即整项旁路。
+    if let Some(index) = repair.donor_cover
+        && !donor_footprint_valid(index, query, &resolver.ranges)
+    {
+        return;
+    }
     let (mut donor, valid) = sample_b_bilinear(resolver.image, query, apply_point);
     if valid <= 0.0 {
         return;
@@ -610,6 +658,18 @@ fn compile_repair(
     };
     let boundary = resolve_cover(&repair.boundary);
     let protection_cover = resolve_cover(&repair.protection_cover);
+    // V3-15：人像供体范围；缺对象整项旁路（fail closed，不用原锚点碰运气）。
+    let donor_cover = if repair.donor_cover.is_some() {
+        match resolve_cover(&repair.donor_cover) {
+            Some(index) if index != usize::MAX => Some(index),
+            _ => {
+                complete = false;
+                Some(usize::MAX)
+            }
+        }
+    } else {
+        None
+    };
     let source_anchor = if repair.source_mode == SourceMode::Auto {
         find_source(image, repair, ranges).unwrap_or(repair.source_anchor)
     } else {
@@ -629,6 +689,7 @@ fn compile_repair(
         protection: repair.protection.clone(),
         boundary,
         protection_cover,
+        donor_cover,
         target_anchor: repair.target_anchor,
         source_anchor,
         delta,
@@ -943,6 +1004,78 @@ mod tests {
         }
     }
 
+    /// 供体范围：除一个像素（眼镜/邻人占位）为 0 外，其余全覆盖。
+    fn holed_binding(object_id: &str, hole: (u32, u32)) -> RangeBinding {
+        let reference = crate::manual_mask_range::RangeObjectRef {
+            object_id: object_id.to_string(),
+            kind: crate::manual_mask_range::RangeKind::Auto(
+                crate::manual_mask_range::AutoSelectKind::Body,
+            ),
+            schema: crate::RANGE_OBJECT_SCHEMA_VERSION,
+            source_hex: "ab".to_string(),
+            source_size: (40, 40),
+            rect: crate::analysis::CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: 40,
+                y1: 40,
+            },
+            width: 40,
+            height: 40,
+            content_id: String::new(),
+            geometry_interpretation: crate::RANGE_GEOMETRY_VERSION,
+            object_version: crate::AUTO_REGION_RULE_VERSION,
+        };
+        let mut samples = vec![1.0; 40 * 40];
+        samples[hole.1 as usize * 40 + hole.0 as usize] = 0.0;
+        let coverage =
+            crate::manual_mask_range::build_range_coverage(&reference, 40, 40, samples.into())
+                .unwrap();
+        RangeBinding {
+            object_id: object_id.to_string(),
+            coverage,
+        }
+    }
+
+    /// 审阅 R1：供体锚点在覆盖内，但双线性足迹跨到被排除像素时整项旁路。
+    #[test]
+    fn donor_footprint_crossing_exclusion_is_blocked() {
+        let image = flat(40, 40, 0.0);
+        let mut repair = area_repair(None, None);
+        repair.donor_cover = Some(AutoCoverRef {
+            object_id: "donor".to_string(),
+            develop_prefix: "dev".to_string(),
+        });
+        // 源锚点设为 36.0 → 目标 (20,20) 的查询中心 36.0,21.0，双线性源像素
+        // (35,20)(36,20)(35,21)(36,21) 各占 0.25。令 (36,21) 为被排除像素。
+        repair.source_anchor = GradientEnd { x: 36.0, y: 21.0 };
+        let bindings = vec![holed_binding("donor", (36, 21))];
+        let resolver = SampledRepairResolver::new(&image, Some(&segment_of(repair)), &bindings);
+        assert!(!resolver.is_empty(), "供体对象齐全时不应整项旁路");
+        let apply = identity();
+        // 目标中心 (20,20) 权重为 1，来源色 0；若供体越界被拦，输出维持目标色 1。
+        let out = resolver.color_at(20, 20, [1.0, 1.0, 1.0], &apply);
+        assert_eq!(out, [1.0, 1.0, 1.0], "足迹跨出供体范围必须整项旁路");
+    }
+
+    /// 供体足迹全在覆盖内时正常混色（防止约束过严把合法修复也挡掉）。
+    #[test]
+    fn donor_footprint_inside_coverage_blends() {
+        let image = flat(40, 40, 0.0);
+        let mut repair = area_repair(None, None);
+        repair.donor_cover = Some(AutoCoverRef {
+            object_id: "donor".to_string(),
+            develop_prefix: "dev".to_string(),
+        });
+        // 空洞放在远离取样足迹的位置。
+        repair.source_anchor = GradientEnd { x: 36.0, y: 21.0 };
+        let bindings = vec![holed_binding("donor", (5, 5))];
+        let resolver = SampledRepairResolver::new(&image, Some(&segment_of(repair)), &bindings);
+        let apply = identity();
+        let out = resolver.color_at(20, 20, [1.0, 1.0, 1.0], &apply);
+        assert!(out[0] < 1.0, "足迹全在覆盖内应正常混入来源色");
+    }
+
     fn area_repair(boundary: Option<&str>, cover: Option<&str>) -> SampledRepair {
         let cover_ref = |id: &str| AutoCoverRef {
             object_id: id.to_string(),
@@ -963,6 +1096,7 @@ mod tests {
             protection: None,
             boundary: boundary.map(cover_ref),
             protection_cover: cover.map(cover_ref),
+            donor_cover: None,
             target_anchor: GradientEnd { x: 20.5, y: 20.5 },
             source_anchor: GradientEnd { x: 35.5, y: 20.5 },
             source_mode: SourceMode::Manual,

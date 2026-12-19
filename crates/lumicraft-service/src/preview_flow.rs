@@ -156,6 +156,12 @@ impl EditorService {
         .iter()
         .map(lumicraft_core::range_binding)
         .collect();
+        // V3-15：逐人精修绑定由当前文档 + 源身份解析；缺生效对象即 fail closed。
+        let portrait = self.resolve_portrait_binding(
+            document,
+            &session.source.identity.as_hex(),
+            session.source.effective_size,
+        )?;
         let rendered = self.render(
             &session.source,
             &session.verified()?,
@@ -170,6 +176,7 @@ impl EditorService {
             skin.as_ref().map(|attachment| &attachment.binding),
             warp.as_ref().map(|attachment| &attachment.binding),
             makeup.as_ref().map(|attachment| &attachment.binding),
+            portrait.as_ref(),
             auto.as_ref(),
             lens.as_ref(),
             &ranges,
@@ -650,6 +657,7 @@ impl EditorService {
                 task.skin.as_ref().map(|attachment| &attachment.binding),
                 task.warp.as_ref().map(|attachment| &attachment.binding),
                 task.makeup.as_ref().map(|attachment| &attachment.binding),
+                None,
                 task.auto.as_ref(),
                 task.lens.as_ref(),
                 &task.ranges,

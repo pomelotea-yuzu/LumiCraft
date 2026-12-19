@@ -45,6 +45,8 @@ pub(crate) mod lens;
 pub(crate) mod lut;
 pub(crate) mod makeup;
 pub(crate) mod person;
+/// V3-15 · 按人精修命令。
+pub(crate) mod portrait;
 pub(crate) mod presets;
 pub(crate) mod preview;
 /// C27 · 持久项目与原片重连命令。

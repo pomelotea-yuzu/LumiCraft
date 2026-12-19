@@ -56,6 +56,7 @@ fn point(id: u32, x: f32, y: f32) -> SampledRepair {
         protection: None,
         boundary: None,
         protection_cover: None,
+        donor_cover: None,
         target_anchor: GradientEnd { x, y },
         source_anchor: GradientEnd { x: x + 12.0, y },
         source_mode: SourceMode::Manual,

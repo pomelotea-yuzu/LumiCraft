@@ -5,8 +5,8 @@ use super::{
     LightAdjustments, LocalLutBinding, LocalRegion, LutError, PersonMaskBinding, PlanError,
     PlanStep, RenderTarget, SUPPORTED_INTERPRETATIONS, SampleTable, SaturationAdjustment,
     VerifiedLut, VibranceAdjustment, digest, extend_canonical, extend_composite_canonical,
-    extend_makeup_canonical, extend_person_canonical, extend_skin_canonical, extend_warp_canonical,
-    ordinary_white_balance_gains,
+    extend_makeup_canonical, extend_person_canonical, extend_portrait_canonical,
+    extend_skin_canonical, extend_warp_canonical, ordinary_white_balance_gains,
 };
 use crate::auto_mask::extend_auto_canonical;
 
@@ -50,6 +50,7 @@ impl ImageRecipe {
             skin,
             warp,
             makeup,
+            None,
             auto_masks,
             &[],
             composition,
@@ -73,6 +74,7 @@ impl ImageRecipe {
         skin: Option<&crate::SkinBinding>,
         warp: Option<&crate::WarpBinding>,
         makeup: Option<&crate::MakeupBinding>,
+        portrait: Option<&crate::PortraitBinding>,
         auto_masks: &[crate::AutoMaskBinding],
         ranges: &[crate::manual_mask::RangeBinding],
         composition: Option<&crate::CompositionBinding>,
@@ -241,6 +243,11 @@ impl ImageRecipe {
                 Ok(binding.clone())
             })
             .transpose()?;
+        // V3-15：逐人精修绑定自洽；无生效条目时不装配、不追加身份。
+        // 条目的范围对象由服务按引用解析并核对源/显影，这里只收已核对的绑定。
+        let portrait_binding = portrait
+            .filter(|binding| binding.entries().iter().any(|b| b.entry().is_effective()))
+            .cloned();
         // 复合绑定在曲线后、混色前插入唯一一个类型化步骤；校验请求键与内容自洽。
         let composite_binding = match composite {
             Some((binding, expected)) => {
@@ -306,6 +313,26 @@ impl ImageRecipe {
                 })
                 .map_or(0, |index| index + 1);
             steps.insert(at, PlanStep::Makeup);
+        }
+        if portrait_binding.is_some() {
+            // V3-15：与皮肤/美妆同锚点，在美妆之后、曲线／LUT 之前。
+            let at = steps
+                .iter()
+                .rposition(|step| {
+                    matches!(
+                        step,
+                        PlanStep::RepairSpots
+                            | PlanStep::Denoise { .. }
+                            | PlanStep::Dehaze { .. }
+                            | PlanStep::Clarity { .. }
+                            | PlanStep::Texture { .. }
+                            | PlanStep::Sharpen { .. }
+                            | PlanStep::SkinRefinement
+                            | PlanStep::Makeup
+                    )
+                })
+                .map_or(0, |index| index + 1);
+            steps.insert(at, PlanStep::PortraitRefinement);
         }
         if composite_binding.is_some() {
             Self::insert_composite_step(&mut steps);
@@ -375,6 +402,9 @@ impl ImageRecipe {
         if let Some(binding) = makeup_binding.as_ref() {
             extend_makeup_canonical(&mut canonical, binding);
         }
+        if let Some(binding) = portrait_binding.as_ref() {
+            extend_portrait_canonical(&mut canonical, binding);
+        }
         if let Some(binding) = warp_binding.as_ref() {
             extend_warp_canonical(&mut canonical, binding);
         }
@@ -409,6 +439,9 @@ impl ImageRecipe {
         }
         if let Some(binding) = skin_binding.as_ref() {
             extend_skin_canonical(&mut canonical_no_local, binding);
+        }
+        if let Some(binding) = portrait_binding.as_ref() {
+            extend_portrait_canonical(&mut canonical_no_local, binding);
         }
         // V3-11/R3：范围对象内容进块键全局部分（它是基础形状，非局部笔画）。
         for binding in &range_bindings {
@@ -504,6 +537,7 @@ impl ImageRecipe {
             skin: skin_binding,
             warp: warp_binding,
             makeup: makeup_binding,
+            portrait: portrait_binding,
             auto_masks: auto_bindings,
             range_bindings,
             composition: composition_binding,
@@ -707,6 +741,11 @@ impl ImageRecipe {
     /// C17：已核对的美妆输入；全中性时恒为 `None`。
     pub(crate) const fn makeup(&self) -> Option<&crate::MakeupBinding> {
         self.makeup.as_ref()
+    }
+
+    /// V3-15：已核对的逐人精修输入；无生效条目时恒为 `None`。
+    pub(crate) const fn portrait(&self) -> Option<&crate::PortraitBinding> {
+        self.portrait.as_ref()
     }
 
     /// 准确绑定的生效形变会使输出 taps 不再由原裁框的透明度决定。
@@ -1202,6 +1241,50 @@ impl ImageRecipe {
             skin,
             warp,
             makeup,
+            None,
+            auto_masks,
+            ranges,
+            composition,
+            lens,
+        )?;
+        super::RenderPlan::for_target(recipe, snapshot, target)
+    }
+
+    /// V3-15 窄编译入口：在 C21 全套绑定之上装配已核对的逐人精修绑定。
+    /// 服务对象已按源身份／显影／人物与范围对象校验；缺席或损坏都 fail closed。
+    ///
+    /// # Errors
+    /// 同 [`Self::compile_with_lens_blur`]，外加逐人绑定不合法。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "正式编译入口必须一次冻结全部绑定"
+    )]
+    pub fn compile_with_portrait(
+        snapshot: &ImagingSnapshot,
+        target: RenderTarget,
+        inputs: &[Arc<BoundInput>],
+        person: Option<&PersonMaskBinding>,
+        lut: Option<&VerifiedLut>,
+        skin: Option<&crate::SkinBinding>,
+        warp: Option<&crate::WarpBinding>,
+        makeup: Option<&crate::MakeupBinding>,
+        portrait: Option<&crate::PortraitBinding>,
+        auto_masks: &[crate::AutoMaskBinding],
+        composition: Option<&crate::CompositionBinding>,
+        lens: Option<&crate::LensOps>,
+        ranges: &[crate::manual_mask::RangeBinding],
+    ) -> Result<super::RenderPlan, PlanError> {
+        let recipe = Self::of_with_ranges(
+            snapshot,
+            inputs,
+            None,
+            person,
+            None,
+            lut,
+            skin,
+            warp,
+            makeup,
+            portrait,
             auto_masks,
             ranges,
             composition,

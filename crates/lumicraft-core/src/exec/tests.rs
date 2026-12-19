@@ -1743,6 +1743,7 @@ fn fit_with_detail_keeps_opaque_alpha_on_the_r85_geometry() {
 
             skin: None,
             makeup: None,
+            portrait: None,
         },
     )
     .unwrap();
@@ -1788,6 +1789,7 @@ fn fit_with_identity_detail_equals_plain_fit() {
 
             skin: None,
             makeup: None,
+            portrait: None,
         },
     )
     .unwrap();
@@ -1848,6 +1850,7 @@ fn rotated_fit_with_detail_keeps_opaque_alpha() {
 
             skin: None,
             makeup: None,
+            portrait: None,
         }),
         ALL,
         None,
@@ -2580,6 +2583,7 @@ fn v312_single_sampled_repair_bypasses_zero_copy_fast_path() {
         protection: None,
         boundary: None,
         protection_cover: None,
+        donor_cover: None,
         target_anchor: GradientEnd { x: 10.5, y: 20.5 },
         source_anchor: GradientEnd { x: 30.5, y: 20.5 },
         source_mode: SourceMode::Manual,

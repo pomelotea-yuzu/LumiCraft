@@ -184,6 +184,10 @@ pub struct SampledRepair {
     /// V3-14：最终保护覆盖引用；整项作用之后乘 `1−protection`，全保护处原样。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_cover: Option<AutoCoverRef>,
+    /// V3-15：人像修复的可用供体范围。全部有贡献的取样像素（含双线性足迹）都必须
+    /// 落在本覆盖内，否则整项旁路（fail closed）；普通取样条目为 `None`，保留原行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donor_cover: Option<AutoCoverRef>,
     /// 目标锚点 `t`（源坐标，像素中心口径）。
     pub target_anchor: GradientEnd,
     /// 取样锚点 `s`（源坐标，像素中心口径）。自动与手动都存确定坐标。
@@ -372,6 +376,10 @@ fn canonical_entry(entry: &RepairEntry) -> String {
             if let Some(cover) = &repair.protection_cover {
                 let _ = write!(text, "pc:{}:{};", repair.id, cover.object_id);
             }
+            // V3-15：人像供体范围随内容身份区分。
+            if let Some(cover) = &repair.donor_cover {
+                let _ = write!(text, "dc:{}:{};", repair.id, cover.object_id);
+            }
             for reference in &repair.range_refs {
                 let _ = write!(text, "ref:{}:{};", repair.id, reference);
             }
@@ -398,10 +406,14 @@ fn validate_repair(repair: &SampledRepair) -> Result<(), DocumentError> {
         validate_shape(&protection.shape)?;
         validate_refine(&protection.refine)?;
     }
-    // V3-14：边界与最终保护覆盖引用须带非空对象 ID，否则 fail closed。
-    for cover in [&repair.boundary, &repair.protection_cover]
-        .into_iter()
-        .flatten()
+    // V3-14/15：边界、保护与人像供体覆盖引用须带非空对象 ID，否则 fail closed。
+    for cover in [
+        &repair.boundary,
+        &repair.protection_cover,
+        &repair.donor_cover,
+    ]
+    .into_iter()
+    .flatten()
     {
         if !cover.is_effective() {
             return Err(DocumentError::SampledRepairRange);
@@ -641,6 +653,7 @@ mod tests {
             protection: None,
             boundary: None,
             protection_cover: None,
+            donor_cover: None,
             target_anchor: GradientEnd { x, y },
             source_anchor: GradientEnd { x: x + 24.0, y },
             source_mode: SourceMode::Auto,

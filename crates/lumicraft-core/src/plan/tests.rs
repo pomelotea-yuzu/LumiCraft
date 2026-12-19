@@ -1398,6 +1398,7 @@ fn repair_only_range_dependencies_use_the_same_recipe_as_masks() {
             protection: None,
             boundary: cover("borrowed"),
             protection_cover: cover("glasses"),
+            donor_cover: None,
             target_anchor: GradientEnd { x: 3.0, y: 3.0 },
             source_anchor: GradientEnd { x: 8.0, y: 3.0 },
             source_mode: SourceMode::Manual,

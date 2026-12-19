@@ -242,6 +242,8 @@ pub enum DocumentError {
     LightColor,
     /// V3-11：手动蒙版段不合法（未知版本、重复 ID、几何越界、参数越界）。
     ManualMask,
+    /// V3-15：按人精修段不合法（未知版本、重复稳定 ID、空人物引用、参数或笔迹越界）。
+    Portrait,
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -298,6 +300,7 @@ impl fmt::Display for DocumentError {
             Self::FrameExtras => f.write_str("frame_extras.invalid"),
             Self::LightColor => f.write_str("light_color.invalid"),
             Self::ManualMask => f.write_str("manual_mask.invalid"),
+            Self::Portrait => f.write_str("portrait.invalid"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -981,6 +984,10 @@ pub struct EditDocument {
     /// 带合法段时写 schema v18。段内容进内容与成像身份，不进显影键。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_repairs: Option<crate::sampled_repair::SampledRepairSegment>,
+    /// V3-15：按人精修段。空段归一为缺段；带合法段时写 schema v20。
+    /// 段内容进内容与成像身份，不进显影键；旧精修槽 `skin` 原位保留、互不影响。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<crate::portrait::PortraitSegment>,
 }
 
 impl Default for EditDocument {
@@ -1007,6 +1014,7 @@ impl Default for EditDocument {
             light_color: None,
             manual_masks: None,
             sampled_repairs: None,
+            portrait: None,
         }
     }
 }
@@ -1043,6 +1051,7 @@ impl EditDocument {
             && self.light_color.is_none()
             && self.manual_masks.is_none()
             && self.sampled_repairs.is_none()
+            && self.portrait.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1185,13 +1194,25 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含取样修复段 v18，含手动蒙版段 v17，含全局光色段 v16，
+    /// V3-15：整体替换按人精修段；`None` 表示移除（回到旧精修槽行为）。
+    /// 空段归一为缺段，schema 随之回落。段内校验由调用方在写入前完成。
+    #[must_use]
+    pub fn with_portrait(mut self, segment: Option<crate::portrait::PortraitSegment>) -> Self {
+        self.portrait = segment.filter(|seg| !seg.is_empty());
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含按人精修段 v20，含自动选区 v19，含取样修复段 v18，含手动蒙版段 v17，含全局光色段 v16，
     /// 含构图扩展段 v15，含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
+        // V3-15：含按人精修段派生到 v20，为当前最高版本。
+        if self.portrait.is_some() {
+            crate::PORTRAIT_DOCUMENT_SCHEMA_VERSION
         // V3-14：含自动选区的手动蒙版段派生到 v19，高于取样修复 v18。
-        if self
+        } else if self
             .manual_masks
             .as_ref()
             .is_some_and(crate::manual_mask::ManualMaskSegment::has_auto_select)
@@ -1381,6 +1402,21 @@ impl EditDocument {
         if let Some(segment) = &self.sampled_repairs {
             segment.validate()?;
         }
+        // V3-15：按人精修段严格校验（版本/条目数/稳定 ID/人物引用/参数/笔迹）。
+        if let Some(segment) = &self.portrait {
+            segment.validate().map_err(|_| DocumentError::Portrait)?;
+            // 旧精修槽与新条目在"同一人物"上不能共生效：归属无法分开时先撤下旧槽（设计 §5）。
+            // 不同人物允许共存；覆盖互斥的细粒度判定在服务层按对象核对。
+            if let Some(old) = self.skin.as_ref()
+                && !old.person_object_id.is_empty()
+                && segment
+                    .entries
+                    .iter()
+                    .any(|entry| entry.person_object_id == old.person_object_id)
+            {
+                return Err(DocumentError::Portrait);
+            }
+        }
         self.curves.validate()?;
         self.color_mix.validate()?;
         Ok(())
@@ -1477,6 +1513,15 @@ impl EditDocument {
             self.sampled_repairs = None;
             self.schema = self.effective_schema();
         }
+        // V3-15：空按人段归一为缺段并回落 schema。
+        if self
+            .portrait
+            .as_ref()
+            .is_some_and(crate::portrait::PortraitSegment::is_empty)
+        {
+            self.portrait = None;
+            self.schema = self.effective_schema();
+        }
         if self
             .global
             .iter()
@@ -1519,6 +1564,8 @@ impl EditDocument {
             && normalized.manual_masks.is_none()
             // V3-12：非空的取样修复段是一次实际编辑。
             && normalized.sampled_repairs.is_none()
+            // V3-15：非空的按人精修段是一次实际编辑。
+            && normalized.portrait.is_none()
     }
 
     /// 新段与旧圆点数组是否同时含数据：两份列表不得同时非空（设计 §2）。
@@ -1612,6 +1659,11 @@ impl EditDocument {
         // V3-12：取样修复段内容身份含顺序、ID、锚点、覆盖、强度与引用。
         if let Some(segment) = self.sampled_repairs.as_ref() {
             parts.push("sampled_repairs".to_string());
+            parts.push(segment.canonical());
+        }
+        // V3-15：按人精修段内容身份含停用条目与保留值。
+        if let Some(segment) = self.portrait.as_ref() {
+            parts.push("portrait".to_string());
             parts.push(segment.canonical());
         }
         parts
@@ -1805,6 +1857,7 @@ impl C06Document {
             light_color: None,
             manual_masks: None,
             sampled_repairs: None,
+            portrait: None,
         }
     }
 }
@@ -1890,6 +1943,7 @@ impl PreviousDocument {
             light_color: None,
             manual_masks: None,
             sampled_repairs: None,
+            portrait: None,
         }
     }
 }

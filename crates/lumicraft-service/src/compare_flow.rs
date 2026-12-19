@@ -889,6 +889,7 @@ impl EditorService {
                 view.skin.as_ref().map(|attachment| &attachment.binding),
                 view.warp.as_ref().map(|attachment| &attachment.binding),
                 view.makeup.as_ref().map(|attachment| &attachment.binding),
+                None,
                 view.auto.as_ref(),
                 view.lens.as_ref(),
                 &[],

@@ -277,6 +277,8 @@ pub struct SourceStages<'a> {
     pub skin: Option<&'a crate::SkinBinding>,
     /// C17：已核对的美妆输入；只在两项强度非零时装配。
     pub makeup: Option<&'a crate::MakeupBinding>,
+    /// V3-15：已核对的逐人精修输入；只在有生效条目时装配。
+    pub portrait: Option<&'a crate::PortraitBinding>,
     /// 执行期的中止检查：在源块之间与修补候选之间被查询。
     pub cancel: Option<&'a dyn Fn() -> bool>,
 }
@@ -289,6 +291,7 @@ impl core::fmt::Debug for SourceStages<'_> {
             .field("sampled", &self.sampled.is_some())
             .field("skin", &self.skin.is_some())
             .field("makeup", &self.makeup.is_some())
+            .field("portrait", &self.portrait.is_some())
             .field("cancel", &self.cancel.is_some())
             .finish()
     }
@@ -319,6 +322,7 @@ impl<'a> SourceStages<'a> {
         let spots = config.repair_spots();
         let skin = config.skin();
         let makeup = config.makeup();
+        let portrait = config.portrait();
         let sampled = config.sampled_repairs();
         let has_sampled = sampled.is_some_and(|seg| {
             seg.items
@@ -330,6 +334,7 @@ impl<'a> SourceStages<'a> {
             && !has_sampled
             && skin.is_none()
             && makeup.is_none()
+            && portrait.is_none()
         {
             return None;
         }
@@ -352,6 +357,7 @@ impl<'a> SourceStages<'a> {
             sampled: sampled_resolver,
             skin,
             makeup,
+            portrait,
             cancel: None,
         })
     }
@@ -417,13 +423,27 @@ fn process_core_dyn(
     }
     let ops = stages.ops;
     let radii = ops.radii();
-    // C15：柔肤的小／大半径还要额外读到前序块；不为区域请求物化整图。
+    // C15/V3-15：柔肤与逐人肤质的小／大半径还要额外读到前序块；不为区域请求物化整图。
     let skin_halo = if stages.skin.is_some() {
         crate::SKIN_HALO
     } else {
         0
     };
-    let halo = ops.total_halo().saturating_add(skin_halo);
+    let portrait_halo = if stages.portrait.is_some_and(|binding| {
+        binding
+            .entries()
+            .iter()
+            .any(|bound| bound.entry().texture_enabled && !bound.entry().texture.is_neutral())
+    }) {
+        crate::SKIN_HALO
+    } else {
+        0
+    };
+    let smooth_halo = skin_halo.max(portrait_halo);
+    let halo = ops
+        .total_halo()
+        .saturating_add(skin_halo)
+        .saturating_add(portrait_halo);
     let bounds = (image.width(), image.height());
     let input_rect = padded_region(core, halo, bounds);
     let mut current = BlockBuffer::load(image, input_rect, &apply_point);
@@ -440,11 +460,11 @@ fn process_core_dyn(
     }
     for (index, stage) in stage_list(ops).into_iter().enumerate() {
         // 本阶段只交付「核心 + 余下半径」，其窗口恰好落在上一步的有效区内
-        let out_rect = if skin_halo == 0 {
+        let out_rect = if smooth_halo == 0 {
             stage_input_region(core, &radii, index + 1, bounds)
         } else {
             let remaining: u32 = radii[index + 1..].iter().sum();
-            padded_region(core, remaining.saturating_add(skin_halo), bounds)
+            padded_region(core, remaining.saturating_add(smooth_halo), bounds)
         };
         apply_stage(&current, current_rect, out_rect, stage, &mut scratch)?;
         std::mem::swap(&mut current, &mut scratch);
@@ -458,6 +478,16 @@ fn process_core_dyn(
             core,
             skin,
             stages,
+            apply_point,
+        );
+    }
+    if let Some(portrait) = stages.portrait {
+        apply_portrait_stage(
+            image,
+            &mut current,
+            current_rect,
+            core,
+            portrait,
             apply_point,
         );
     }
@@ -700,6 +730,115 @@ fn apply_skin_stage(
     }
 }
 
+/// V3-15 逐人精修阶段：肤质（保纹理平滑 + 恢复）、肤色、光影按固定顺序合成。
+/// 同一人按皮肤×(1−保护) 的有效权重作用；软重叠按条目稳定顺序逐人叠加。
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "坐标与半径来自已校验的 S 网格，权重与增益按设计公式求值"
+)]
+fn apply_portrait_stage(
+    image: &WorkingImage,
+    buffer: &mut BlockBuffer,
+    rect: PixelRegion,
+    core: PixelRegion,
+    binding: &crate::PortraitBinding,
+    apply_point: &dyn Fn(&mut [f32; 3]),
+) {
+    let _ = (image, apply_point); // 恢复笔迹在 2.1 的绑定阶段已烘焙进覆盖；此处只求值。
+    // 1) 肤质：对每个有平滑的条目做双尺度积分表，压低斑驳、保留细纹理残差。
+    let width = rect.width as usize;
+    let height = rect.height as usize;
+    for bound in binding.entries() {
+        let entry = bound.entry();
+        if !entry.enabled || !entry.texture_enabled || entry.texture.is_neutral() {
+            continue;
+        }
+        let smooth = entry.texture.smooth;
+        let stride = width + 1;
+        let mut sum = vec![0.0f64; stride * (height + 1)];
+        let mut weight_sum = vec![0.0f64; stride * (height + 1)];
+        for row in 0..height {
+            for col in 0..width {
+                let x = rect.x + col as u32;
+                let y = rect.y + row as u32;
+                let weight = bound.weight_at_pixel(x, y);
+                let px = buffer.get(x, y);
+                let value = if px[3] > 0.0 {
+                    f64::from(luma(px)) * f64::from(weight)
+                } else {
+                    0.0
+                };
+                sum[(row + 1) * stride + col + 1] =
+                    value + sum[row * stride + col + 1] + sum[(row + 1) * stride + col]
+                        - sum[row * stride + col];
+                weight_sum[(row + 1) * stride + col + 1] = f64::from(weight)
+                    + weight_sum[row * stride + col + 1]
+                    + weight_sum[row * stride + col]
+                    - weight_sum[row * stride + col];
+            }
+        }
+        let mean_with = |x: u32, y: u32, radius: u32| -> Option<f64> {
+            let col = x.checked_sub(rect.x)? as usize;
+            let row = y.checked_sub(rect.y)? as usize;
+            if col >= width || row >= height {
+                return None;
+            }
+            let r = radius as usize;
+            let x0 = col.saturating_sub(r);
+            let y0 = row.saturating_sub(r);
+            let x1 = (col + r + 1).min(width);
+            let y1 = (row + r + 1).min(height);
+            let total = sum[y1 * stride + x1] - sum[y0 * stride + x1] - sum[y1 * stride + x0]
+                + sum[y0 * stride + x0];
+            let weight = weight_sum[y1 * stride + x1]
+                - weight_sum[y0 * stride + x1]
+                - weight_sum[y1 * stride + x0]
+                + weight_sum[y0 * stride + x0];
+            if weight <= 1e-6 {
+                None
+            } else {
+                Some(total / weight)
+            }
+        };
+        for y in core.y..core.y + core.height {
+            for x in core.x..core.x + core.width {
+                let weight = bound.weight_at_pixel(x, y);
+                if weight <= 0.0 {
+                    continue;
+                }
+                let px = buffer.get(x, y);
+                if px[3] <= 0.0 {
+                    continue;
+                }
+                if let (Some(small), Some(large)) = (
+                    mean_with(x, y, 2),
+                    mean_with(x, y, crate::SKIN_SMOOTH_RADIUS),
+                ) {
+                    let delta = ((large - small) * f64::from(smooth) * f64::from(weight)) as f32;
+                    let delta = delta.clamp(-0.02, 0.02);
+                    let mut rgb = [px[0], px[1], px[2]];
+                    for channel in &mut rgb {
+                        *channel = (*channel + delta).max(0.0);
+                    }
+                    buffer.set(x, y, [rgb[0], rgb[1], rgb[2], px[3]]);
+                }
+            }
+        }
+    }
+    // 2) 肤色 + 光影：逐人按稳定顺序在已有像素上合成；恢复/保护/范围外的像素保持原样。
+    for y in core.y..core.y + core.height {
+        for x in core.x..core.x + core.width {
+            let mut px = buffer.get(x, y);
+            crate::portrait_mix_pixel(binding, &mut px, x, y);
+            buffer.set(x, y, px);
+        }
+    }
+}
+
 /// 取「C08 后、C15 前」的一枚像素：用小核心重跑同一套点算子与源阶段，
 /// 不物化整张中间图；供祛瑕点按原票读取安全供体。
 fn post_c08_pixel(
@@ -721,6 +860,7 @@ fn post_c08_pixel(
         cancel: None,
         skin: None,
         makeup: None,
+        portrait: None,
     };
     let core = PixelRegion {
         x,

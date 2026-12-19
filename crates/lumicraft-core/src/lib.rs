@@ -39,6 +39,7 @@ pub mod op;
 pub mod param;
 pub mod pipeline;
 pub mod plan;
+pub mod portrait;
 pub mod raw_develop;
 pub mod repair;
 pub mod sampled_repair;
@@ -206,6 +207,13 @@ pub use plan::{
     OP_CONTRACT_VERSION, PlanError, PlanStep, RenderPlan, RenderTarget, ResolveError,
     SourceIdentity, StepContract, TargetDescription, TargetError, digest,
     ordinary_white_balance_gains,
+};
+pub use portrait::{
+    BoundPortraitEntry, EffectGroup, LightParams, MAX_PORTRAIT_ENTRIES,
+    PORTRAIT_DOCUMENT_SCHEMA_VERSION, PORTRAIT_ENGINE_VERSION, PORTRAIT_OPERATOR_VERSION,
+    PORTRAIT_SEGMENT_VERSION, PortraitBinding, PortraitEntry, PortraitSegment, TextureParams,
+    ToneParams, extend_portrait_canonical, mix_pixel as portrait_mix_pixel,
+    working_luma as portrait_working_luma,
 };
 pub use raw_develop::{
     LensCorrectionState, LensManuals, RAW_DEVELOP_DOCUMENT_SCHEMA_VERSION,

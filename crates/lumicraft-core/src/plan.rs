@@ -29,6 +29,7 @@ use crate::local::LocalRegion;
 use crate::lut::{LocalLutBinding, LocalLutRef, LutError, VerifiedLut};
 use crate::makeup::extend_makeup_canonical;
 use crate::param::{ParamSet, ParamValue, SourceKind};
+use crate::portrait::extend_portrait_canonical;
 use crate::skin::extend_skin_canonical;
 use crate::warp::extend_warp_canonical;
 
@@ -115,6 +116,7 @@ impl ImageVersions {
                 | crate::MANUAL_MASK_ENGINE_VERSION
                 | crate::SAMPLED_REPAIR_ENGINE_VERSION
                 | crate::AUTO_SELECT_ENGINE_VERSION
+                | crate::PORTRAIT_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -185,6 +187,9 @@ impl ImageVersions {
             crate::AUTO_SELECT_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::AUTO_SELECT_ENGINE_VERSION
             }
+            crate::PORTRAIT_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::PORTRAIT_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -196,7 +201,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document
+            if document.portrait.is_some() {
+                crate::PORTRAIT_ENGINE_VERSION.to_string()
+            } else if document
                 .manual_masks
                 .as_ref()
                 .is_some_and(crate::manual_mask::ManualMaskSegment::has_auto_select)
@@ -456,6 +463,8 @@ pub enum PlanStep {
     SkinRefinement,
     /// C17：源网格上的唇色→腮红限域上色，固定在 C15 肤质之后、曲线／LUT 之前。
     Makeup,
+    /// V3-15：逐人肤质→肤色→光影按稳定顺序合成，固定在 C17 美妆之后、曲线／LUT 之前。
+    PortraitRefinement,
     /// C16：离散 W 网格上的逆形变取样（先手动、后自动），在源网格算子之后、
     /// 构图取样之前。无生效形变时不出现。
     GeometricWarp,
@@ -526,6 +535,7 @@ impl PlanStep {
             Self::Sharpen { .. } => "working.sharpen",
             Self::SkinRefinement => "working.skin_refinement",
             Self::Makeup => "working.makeup",
+            Self::PortraitRefinement => "working.portrait_refinement",
             Self::GeometricWarp => "working.geometric_warp",
             Self::LocalAdjustments => "working.local_adjustments",
             Self::Curves => "working.curves",
@@ -617,6 +627,12 @@ impl PlanStep {
                 "block",
             ),
             Self::Makeup => ("makeup.coverage", FootprintKind::PerPixel, false, "block"),
+            Self::PortraitRefinement => (
+                "portrait.skin+protection",
+                FootprintKind::FiniteNeighborhood,
+                true,
+                "block",
+            ),
             Self::GeometricWarp => (
                 "warp.object",
                 FootprintKind::FiniteNeighborhood,
@@ -865,6 +881,7 @@ impl ImagingSnapshot {
                 | crate::MANUAL_MASK_ENGINE_VERSION
                 | crate::SAMPLED_REPAIR_ENGINE_VERSION
                 | crate::AUTO_SELECT_ENGINE_VERSION
+                | crate::PORTRAIT_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1547,6 +1564,8 @@ pub struct ImageRecipe {
     warp: Option<crate::WarpBinding>,
     /// C17：已核对的美妆覆盖与两项强度；全中性时不装配、不追加身份。
     makeup: Option<crate::MakeupBinding>,
+    /// V3-15：已核对的逐人精修绑定；无生效条目时不装配、不追加身份。
+    portrait: Option<crate::PortraitBinding>,
     /// C18：已核对的主体／天空覆盖；停用或中性区不在其中。
     auto_masks: Vec<crate::AutoMaskBinding>,
     /// V3-11：已核对的固定颜色／亮度范围对象，供手动蒙版求值器注入；

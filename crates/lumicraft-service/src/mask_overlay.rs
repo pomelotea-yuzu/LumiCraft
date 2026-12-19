@@ -432,7 +432,7 @@ fn cover_samples(
     samples
 }
 
-fn transparent_overlay() -> MaskOverlay {
+pub(crate) fn transparent_overlay() -> MaskOverlay {
     MaskOverlay {
         rgba: Vec::new(),
         width: 0,

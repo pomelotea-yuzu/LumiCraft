@@ -124,6 +124,10 @@ pub enum EditPatch {
     /// 都由前端按稳定 ID 构造整段提交。段内版本/几何/参数在落地前严格校验，空段归一为缺段。
     /// 一次手势的末值就是本补丁携带的整段；迟到回执按手势令牌与基线修订拒绝。
     SampledRepairs(Option<lumicraft_core::SampledRepairSegment>),
+    /// V3-15：按人精修段整体替换；`None` 表示移除。新建、换人、开关、单项复位与微调
+    /// 都由前端按稳定条目 ID 构造整段提交。段内版本/稳定 ID/人物引用/参数在落地前严格
+    /// 校验，空段归一为缺段。一次手势的末值就是本补丁携带的整段，走同一撤销/重做账本。
+    Portrait(Option<lumicraft_core::PortraitSegment>),
     /// 当前手势的最新一笔目标；索引固定为起笔前笔迹数，更新草稿不累加。
     Liquify {
         index: usize,
@@ -1499,6 +1503,15 @@ fn apply_patch(
                 segment.validate().map_err(LedgerError::Document)?;
             }
             next = next.with_sampled_repairs(segment.clone());
+        }
+        EditPatch::Portrait(segment) => {
+            // V3-15：严格校验在归一之前；坏段（未知版本/重复 ID/空人物/越界参数）不落地。
+            if let Some(segment) = segment.as_ref() {
+                segment
+                    .validate()
+                    .map_err(|_| LedgerError::Document(DocumentError::Portrait))?;
+            }
+            next = next.with_portrait(segment.clone());
         }
         EditPatch::Liquify { index, stroke } => {
             let mut slot = doc

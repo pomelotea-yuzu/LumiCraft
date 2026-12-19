@@ -89,6 +89,7 @@ pub mod pairing;
 pub mod patch;
 pub mod person;
 pub mod person_parts;
+pub mod portrait;
 pub mod preset;
 pub mod preset_convert;
 mod preset_flow;
@@ -1981,6 +1982,7 @@ impl EditorService {
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
         makeup: Option<&lumicraft_core::MakeupBinding>,
+        portrait: Option<&lumicraft_core::PortraitBinding>,
         auto: Option<&auto_mask::AutoAttachment>,
         lens: Option<&lens::LensAttachment>,
         ranges: &[lumicraft_core::RangeBinding],
@@ -1999,6 +2001,7 @@ impl EditorService {
             skin,
             warp,
             makeup,
+            portrait,
             auto,
             lens,
             ranges,
@@ -2024,6 +2027,7 @@ impl EditorService {
         skin: Option<&lumicraft_core::SkinBinding>,
         warp: Option<&lumicraft_core::WarpBinding>,
         makeup: Option<&lumicraft_core::MakeupBinding>,
+        portrait: Option<&lumicraft_core::PortraitBinding>,
         auto: Option<&auto_mask::AutoAttachment>,
         lens: Option<&lens::LensAttachment>,
         ranges: &[lumicraft_core::RangeBinding],
@@ -2034,8 +2038,25 @@ impl EditorService {
         let auto_bindings = auto.map_or(&[][..], |attachment| attachment.bindings.as_slice());
         let composition =
             self.resolve_composition_binding(snapshot, auto_bindings, source.effective_size)?;
-        // V3-11：有固定范围对象时用含范围的最宽入口，与接纳端同一份绑定编身份（R3）。
-        let plan = if !ranges.is_empty() {
+        // V3-15：有逐人精修绑定时用含 portrait 的最宽入口；与接纳端同一份绑定编身份。
+        let plan = if portrait.is_some() {
+            RenderPlan::compile_with_portrait(
+                snapshot,
+                target,
+                inputs,
+                person,
+                local_lut,
+                skin,
+                warp,
+                makeup,
+                portrait,
+                auto_bindings,
+                composition.as_ref().map(|attachment| &attachment.binding),
+                lens.map(|attachment| &attachment.ops),
+                ranges,
+            )?
+        } else if !ranges.is_empty() {
+            // V3-11：有固定范围对象时用含范围的最宽入口，与接纳端同一份绑定编身份（R3）。
             RenderPlan::compile_with_ranges(
                 snapshot,
                 target,
