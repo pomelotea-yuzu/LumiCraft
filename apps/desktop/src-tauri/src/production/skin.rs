@@ -40,6 +40,19 @@ pub fn prod_skin_detect(state: State<'_, ProdState>) -> Result<serde_json::Value
     serde_json::to_value(detection).map_err(|e| e.to_string())
 }
 
+/// V3-14/2.6：按指定人物对象 ID 求皮肤候选（逐人分区用）。
+#[tauri::command]
+pub fn prod_skin_detect_for(
+    state: State<'_, ProdState>,
+    person_id: String,
+) -> Result<serde_json::Value, String> {
+    let detection = state
+        .service
+        .request_skin_candidates_for(&person_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(detection).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn prod_skin_confirm(
     state: State<'_, ProdState>,

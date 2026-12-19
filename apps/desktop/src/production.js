@@ -81,6 +81,7 @@ import {
   lassoShape,
   makeSegment,
   newRepair,
+  borrowMaskRange,
   removeItem,
   repairLabel,
   segmentItems,
@@ -142,7 +143,7 @@ import {
   stackToWire,
 } from "./layers_controller.js";
 import { createManualMaskPanel } from "./manual_mask_panel.js";
-import { setMaskParam, maskParam, addRefineStroke } from "./manual_mask_tools.js";
+import { setMaskParam, maskParam, addRefineStroke, automaticComponent, createMask, allocateMaskId } from "./manual_mask_tools.js";
 import {
   regionViewFromComponent,
   findComponent,
@@ -238,6 +239,9 @@ const personDetectEl = document.getElementById("person-detect");
 const personApplyEl = document.getElementById("person-apply");
 const personCandidatesEl = document.getElementById("person-candidates");
 const personStatusEl = document.getElementById("person-status");
+// V3-14/2.6：逐人分区——部位选择与建蒙版。
+const personPartEl = document.getElementById("person-part");
+const personBuildMaskEl = document.getElementById("person-build-mask");
 const autoControlsEl = document.getElementById("auto-controls");
 // V3-14/2.2：点选物体面板。
 const objectControlsEl = document.getElementById("object-controls");
@@ -255,6 +259,7 @@ const autoStatusEl = document.getElementById("auto-status");
 const localParamsEl = document.getElementById("local-params");
 // V3-14/3.1：蒙版专用六项光色容器，与旧选区三项分开。
 const maskParamsEl = document.getElementById("mask-params");
+const maskSharedEl = document.getElementById("mask-shared");
 const localHintEl = document.getElementById("local-hint");
 const radialControlsEl = document.getElementById("radial-controls");
 const radialFeatherEl = document.getElementById("radial-feather");
@@ -271,6 +276,7 @@ const repairRadiusOut = document.getElementById("repair-radius-out");
 const repairDeleteBtn = document.getElementById("repair-delete");
 const repairListEl = document.getElementById("repair-list");
 const repairHintEl = document.getElementById("repair-hint");
+const sampledBorrowBtn = document.getElementById("sampled-borrow-btn");
 // V3-12：四种取样修复工具控件。
 const repairToolsEl = document.getElementById("repair-tools");
 const sampledListEl = document.getElementById("sampled-list");
@@ -2271,17 +2277,31 @@ function syncLocalPanel(doc) {
 
 function syncPersonPanel() {
   const locked = state.compare || state.serviceFrozen;
-  const candidate = state.person.candidates[0] ?? null;
+  const candidates = state.person.candidates ?? [];
+  const selected = state.person.selected ?? 0;
+  const candidate = candidates[selected] ?? null;
   personDetectEl.disabled = locked;
-  personApplyEl.disabled = locked || !candidate;
-  if (!candidate) {
+  personApplyEl.disabled = locked || candidates.length !== 1;
+  if (!candidates.length) {
     personCandidatesEl.replaceChildren();
   } else {
-    const row = document.createElement("div");
-    row.className = "person-candidate";
-    row.textContent = `已找到单人覆盖 · ${Math.round(candidate.coverage * 100)}%`;
-    personCandidatesEl.replaceChildren(row);
+    // V3-14/2.6：多人候选逐个列出，点选其一作为逐人分区目标。
+    personCandidatesEl.replaceChildren(
+      ...candidates.map((c, index) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "person-candidate";
+        row.dataset.active = index === selected ? "1" : "0";
+        row.textContent = `人物 ${index + 1} · ${Math.round(c.coverage * 100)}%`;
+        row.addEventListener("click", () => {
+          state.person.selected = index;
+          syncPersonPanel();
+        });
+        return row;
+      }),
+    );
   }
+  if (personBuildMaskEl) personBuildMaskEl.disabled = locked || !candidate;
   personStatusEl.textContent =
     state.person.status || "检测在设备上离线进行；查看覆盖后点「应用」才会改动照片。";
 }
@@ -2296,10 +2316,13 @@ async function detectPerson() {
     const candidates = detected?.candidates ?? [];
     state.person = {
       candidates,
+      selected: 0,
       handle: candidates.length === 1 ? candidates[0].handle : null,
       status: candidates.length === 1
-        ? "已找到唯一人物覆盖；查看后点「应用」。"
-        : "没有可确认的单人覆盖；手工局部工具仍可使用。",
+        ? "已找到唯一人物覆盖；查看后点「应用」，或选部位建独立蒙版。"
+        : candidates.length > 1
+          ? `检出 ${candidates.length} 人；点选一人后选部位建独立蒙版。`
+          : "没有可确认的人物覆盖；手工局部工具仍可使用。",
     };
     syncPersonPanel();
     drawOverlay();
@@ -2312,7 +2335,7 @@ async function detectPerson() {
       "person.invalid_mask": "人物覆盖不可用；请换一张更清晰的单人照或重试。",
       "person.provider_unavailable": "当前系统不支持离线人物检测；手工局部工具仍可用。",
     };
-    state.person = { candidates: [], handle: null, status: messages[code] ?? code };
+    state.person = { candidates: [], selected: 0, handle: null, status: messages[code] ?? code };
     syncPersonPanel();
   } finally {
     if (activation === state.activationId) personDetectEl.disabled = state.compare || state.serviceFrozen;
@@ -2351,6 +2374,60 @@ async function applyPerson() {
     syncPersonPanel();
   }
 }
+
+/**
+ * V3-14/2.6：为选中人物按部位建独立命名蒙版。
+ * 服务写出 auto_* 范围对象（只含引用），前端挂 automaticComponent 到新蒙版并提交。
+ */
+async function buildPersonMask() {
+  const index = state.person.selected ?? 0;
+  const candidate = state.person.candidates?.[index];
+  const part = personPartEl?.value ?? "person";
+  if (!candidate) return;
+  personBuildMaskEl.disabled = true;
+  try {
+    let confirmed;
+    if (part === "person") {
+      confirmed = await invoke("prod_person_range", { req: { handle: candidate.handle } });
+    } else if (part === "skin") {
+      // 先确认该人成 auto_person 对象，拿到稳定 person object_id 再求皮肤。
+      const personRef = await invoke("prod_person_range", { req: { handle: candidate.handle } });
+      await invoke("prod_skin_detect_for", { personId: personRef.object_id });
+      confirmed = await invoke("prod_skin_range", { req: {} });
+    } else {
+      // 面部/头发/身体：脸观测自动映射到 S（2.5），按人物候选索引派生。
+      confirmed = await invoke("prod_person_part_range", { part, personIndex: index });
+    }
+    if (!confirmed?.object_id) throw new Error("没有生成范围对象");
+
+    // 构造新蒙版 + automatic 组件，挂到段（只存引用与规则，不复制轮廓）。
+    const seg = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
+    const maskId = allocateMaskId(seg.masks, 0);
+    const mask = createMask(maskId, `人物 ${index + 1} · ${part}`);
+    mask.components = [automaticComponent(1, confirmed.object_id, confirmed.develop_prefix ?? "", part, {
+      personId: `person-${index + 1}`,
+    })];
+    const next = { ...seg, masks: [...(seg.masks ?? []), mask] };
+    const ctx = readEditorContext();
+    await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(next), activation: ctx.activationId });
+    state.manualMaskSegment = next;
+    maskPanel.selectMask(maskId);
+    state.maskDrawTarget = maskId;
+    renderMaskPanel();
+    status(`已为人物 ${index + 1} 建立「${part}」蒙版。`);
+    refreshMaskOverlay();
+    requestPreview();
+  } catch (error) {
+    status(error?.message ?? String(error));
+  } finally {
+    personBuildMaskEl.disabled = false;
+    syncPersonPanel();
+  }
+}
+
+personBuildMaskEl?.addEventListener("click", () => {
+  buildPersonMask().catch((error) => status(error?.message ?? String(error)));
+});
 
 const autoController = createAutoMaskController({
   invoke,
@@ -2561,6 +2638,11 @@ function syncSampledRepairPanel(doc) {
   if (!items.some((item) => Number(item.id) === Number(sr.selectedId))) {
     sr.selectedId = items.length ? Number(items[0].id) : null;
   }
+  // V3-14/3.4：借用按钮仅在选中修复项且有选中蒙版时可用。
+  if (sampledBorrowBtn) {
+    sampledBorrowBtn.disabled = !sr.selectedId || maskPanel.state.selectedMaskId == null
+      || state.compare || state.serviceFrozen;
+  }
   if (repairToolsEl) {
     for (const btn of repairToolsEl.querySelectorAll("[data-repair-tool]")) {
       btn.setAttribute("aria-pressed", btn.dataset.repairTool === sr.tool ? "true" : "false");
@@ -2685,6 +2767,34 @@ if (sampledMarkersBtn) {
     drawOverlay();
   });
 }
+// V3-14/3.4：从选中命名蒙版借用范围到当前修复项（复制引用，不改原蒙版）。
+if (sampledBorrowBtn) {
+  sampledBorrowBtn.addEventListener("click", async () => {
+    const repairId = state.sampledRepair.selectedId;
+    const maskId = maskPanel.state.selectedMaskId;
+    if (repairId == null || maskId == null) {
+      status("先选中一处修复和一个命名蒙版");
+      return;
+    }
+    const seg = state.manualMaskSegment ?? current()?.manual_masks;
+    const mask = (seg?.masks ?? []).find((m) => m.id === maskId);
+    const items = currentSampledItems();
+    const index = items.findIndex((item) => item.id === repairId);
+    if (!mask || index < 0) {
+      status("修复项或蒙版已不存在");
+      return;
+    }
+    const borrowed = borrowMaskRange(items[index], mask);
+    const next = items.slice();
+    next[index] = borrowed;
+    try {
+      await commitSampledSegment(makeSegment(next));
+      status(`已从蒙版「${mask.name}」借用范围到修复项。`);
+    } catch (error) {
+      fail(error?.message ?? String(error));
+    }
+  });
+}
 if (sampledDeleteBtn) {
   sampledDeleteBtn.addEventListener("click", async () => {
     try {
@@ -2747,7 +2857,16 @@ function maskParamPatch(key, value) {
   const maskId = paramMaskId();
   if (maskId == null) return null;
   const seg = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
-  const next = setMaskParam(seg, maskId, key, value);
+  // V3-14/3.1：共同调节——一次补丁把同名参数写到所有启用蒙版，一笔可撤销；
+  // 之后仍可单独选中某个蒙版调自己的参数（撤销共同调节回到各自原值）。
+  let next = seg;
+  if (maskSharedEl?.checked) {
+    for (const mask of seg.masks ?? []) {
+      if (mask.enabled !== false) next = setMaskParam(next, mask.id, key, value);
+    }
+  } else {
+    next = setMaskParam(seg, maskId, key, value);
+  }
   state.manualMaskSegment = next;
   void refreshMaskOverlay();
   return maskPatch(next);
@@ -2799,13 +2918,27 @@ function syncMaskParams() {
   const maskId = paramMaskId();
   const mask = (seg?.masks ?? []).find((m) => m.id === maskId) ?? null;
   const locked = state.compare || state.serviceFrozen;
+  const shared = Boolean(maskSharedEl?.checked);
+  const enabledMasks = shared ? (seg?.masks ?? []).filter((m) => m.enabled !== false) : [];
   for (const control of maskParamControls) {
     const value = maskParam(mask, control.spec.key);
-    if (document.activeElement !== control.input) control.input.value = String(value);
-    control.out.textContent = Number(value).toFixed(2);
+    // 混合值：共同调节下各蒙版同名参数不同，显示"混合"而非任一值。
+    let mixed = false;
+    if (shared && enabledMasks.length > 1) {
+      const first = maskParam(enabledMasks[0], control.spec.key);
+      mixed = enabledMasks.some((m) => maskParam(m, control.spec.key) !== first);
+    }
+    if (mixed) {
+      control.out.textContent = "混合";
+    } else {
+      if (document.activeElement !== control.input) control.input.value = String(value);
+      control.out.textContent = Number(value).toFixed(2);
+    }
     control.input.disabled = locked || !mask;
   }
 }
+
+maskSharedEl?.addEventListener("change", () => syncMaskParams());
 
 async function selectLocalTool(tool) {
   if (state.localTool === tool) return;

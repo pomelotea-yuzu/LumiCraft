@@ -213,7 +213,10 @@ impl crate::EditorService {
         use std::sync::atomic::Ordering;
         static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-        if !matches!(part, AutoSelectKind::Hair | AutoSelectKind::Body) {
+        if !matches!(
+            part,
+            AutoSelectKind::Hair | AutoSelectKind::Body | AutoSelectKind::Face
+        ) {
             return Err(ServiceError::Fault("person_part.unsupported"));
         }
         // 1) 当前代次该人的 S 覆盖（候选槽，未确认也能派生；确认由对象写入承担）。
@@ -284,6 +287,17 @@ impl crate::EditorService {
         let samples = match part {
             AutoSelectKind::Hair => hair_seed_grow(&proxy, weight, face_box, 0.18),
             AutoSelectKind::Body => body_below_neck(&proxy, weight, face_box, 0.5),
+            AutoSelectKind::Face => {
+                // V3-14/2.5：脸观测（归一化代理坐标）映射到 S 像素框，椭圆软覆盖。
+                let (fx, fy, fw, fh) = face_box;
+                let box_s = lumicraft_core::FaceBox {
+                    x0: fx * sw,
+                    y0: (1.0 - fy - fh) * sh,
+                    x1: (fx + fw) * sw,
+                    y1: (1.0 - fy) * sh,
+                };
+                lumicraft_core::face_oval_samples(&box_s, pw, ph, 0.35)
+            }
             _ => unreachable!(),
         };
         if samples.iter().all(|&v| v <= 0.0) {

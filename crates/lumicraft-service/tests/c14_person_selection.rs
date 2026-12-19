@@ -948,14 +948,25 @@ fn real_person_part_ranges() {
     service.attach_archive(&root.join("workspace")).unwrap();
     service.open_group(&[PathBuf::from(sample)]).unwrap();
     service.request_person_candidates().unwrap();
+    let face = service
+        .confirm_person_part_range(lumicraft_core::AutoSelectKind::Face, 0)
+        .unwrap();
     let hair = service
         .confirm_person_part_range(lumicraft_core::AutoSelectKind::Hair, 0)
         .unwrap();
     let body = service
         .confirm_person_part_range(lumicraft_core::AutoSelectKind::Body, 0)
         .unwrap();
+    assert!(
+        face.object_id.starts_with("auto-face-"),
+        "脸观测自动映射到 S"
+    );
     assert!(hair.object_id.starts_with("auto-hair-"));
     assert!(body.object_id.starts_with("auto-body-"));
+    assert_ne!(face.object_id, hair.object_id);
     assert_ne!(hair.object_id, body.object_id);
-    println!("hair={} body={}", hair.object_id, body.object_id);
+    println!(
+        "face={} hair={} body={}",
+        face.object_id, hair.object_id, body.object_id
+    );
 }

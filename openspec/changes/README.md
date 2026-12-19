@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-14 · 自动选区与人物分区](2026-12-18-select-objects-and-people/proposal.md) · 在命名蒙版中选择主体、背景、天空、物体、深度或人物部位，保留人工修边与保护，批量同步时逐张重新匹配。
+（无）
 
 ## 已归档
+
+- [V3-14 · 自动选区与人物分区](archive/2026-12-18-select-objects-and-people/proposal.md) · 在命名蒙版中选择主体、背景、天空、物体、深度或人物部位，保留人工修边与保护，批量同步时逐张重新匹配。行为规范合入 [自动选区与人物分区](../specs/automatic-masks-and-person-parts/spec.md) 与 [批量同步调整](../specs/batch-adjustment-sync/spec.md)。全量门禁绿（422 node + Rust + clippy + fmt + hygiene）。本机真机服务路径全部跑通：前景 2 实例/2 脸、多人候选与整人/面部/皮肤/头发/身体范围对象、点选物体全链路、脸 S 映射、六项光色 GUI 7/7、目标重新识别建蒙版。剩余为真机 GUI 逐项走查与真实多人合照素材（本机库全单人，合成拼图仅验管线），如实标注见[任务](archive/2026-12-18-select-objects-and-people/tasks.md)。
 
 - [UI05 后续 · 桌面控件细化](archive/2026-12-18-polish-desktop-controls/proposal.md) · 平整光色滑块、直方图刻度和统一缩放条，选片左侧滤镜与顶部按钮分组，窄窗导出先呈现基础设置，任务完成后显示结果。验证明暗、RAW 筛选与配对及真实出片，其余按钮走查记录于 [review.md](archive/2026-12-18-polish-desktop-controls/review.md)。
 

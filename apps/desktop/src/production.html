@@ -645,6 +645,9 @@
             </div>
             <div id="mask-list" role="listbox" aria-label="命名蒙版"></div>
             <div id="mask-params" aria-label="蒙版局部光色"></div>
+            <div class="tool-row" id="mask-shared-row">
+              <label><input type="checkbox" id="mask-shared" /> 共同调节全部蒙版</label>
+            </div>
             <div class="tool-row">
               <button id="mask-draw" type="button" aria-pressed="false">在选中蒙版上绘制</button>
               <button id="mask-refine" type="button" aria-pressed="false">补擦模式</button>
@@ -693,6 +696,19 @@
               <button id="person-apply" type="button" disabled>应用选择</button>
             </div>
             <div id="person-candidates" role="listbox" aria-label="人物候选"></div>
+            <!-- V3-14/2.6：逐人分区——选中人物后按部位建独立命名蒙版 -->
+            <div class="tool-row" id="person-part-row">
+              <label>部位
+                <select id="person-part" aria-label="人物部位">
+                  <option value="person">整人</option>
+                  <option value="face">面部</option>
+                  <option value="skin">皮肤</option>
+                  <option value="hair">头发</option>
+                  <option value="body">身体</option>
+                </select>
+              </label>
+              <button id="person-build-mask" type="button" disabled>建蒙版</button>
+            </div>
             <p class="tool-hint" id="person-status">检测在设备上离线进行，浏览候选不会改动照片。</p>
           </div>
           <div id="auto-controls" hidden>
@@ -841,6 +857,8 @@
               <button id="sampled-relocate-btn" type="button">重新查找</button>
               <button id="sampled-protect-btn" type="button" aria-pressed="false">绘制保护</button>
               <button id="sampled-markers-btn" type="button" aria-pressed="false">隐藏标记</button>
+              <!-- V3-14/3.4：从命名蒙版借用范围到当前修复项 -->
+              <button id="sampled-borrow-btn" type="button" disabled>借用蒙版范围</button>
             </div>
             <p class="tool-hint" id="repair-hint">在画面上点击瑕疵落点；点已有标记可选中并拖动。</p>
             <div id="repair-list" role="listbox" aria-label="修补点"></div>

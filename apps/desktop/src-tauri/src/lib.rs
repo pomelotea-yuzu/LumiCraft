@@ -731,6 +731,7 @@ pub fn run() {
             production::composition::prod_composition_import,
             production::skin::prod_skin_detect,
             production::skin::prod_skin_confirm,
+            production::skin::prod_skin_detect_for,
             production::skin::prod_skin_range,
             production::skin::prod_skin_edit,
             production::skin::prod_skin_disable,

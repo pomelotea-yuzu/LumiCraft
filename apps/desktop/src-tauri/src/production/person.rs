@@ -71,6 +71,7 @@ pub fn prod_person_part_range(
     person_index: usize,
 ) -> Result<serde_json::Value, String> {
     let selection = match part.as_str() {
+        "face" => lumicraft_core::AutoSelectKind::Face,
         "hair" => lumicraft_core::AutoSelectKind::Hair,
         "body" => lumicraft_core::AutoSelectKind::Body,
         _ => return Err(state.fail(ServiceError::Fault("person_part.unsupported"))),

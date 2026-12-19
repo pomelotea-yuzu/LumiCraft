@@ -643,6 +643,20 @@ impl EditorService {
         model: Option<&crate::local_models_flow::SkyResource>,
     ) -> Result<AutoCandidate, ServiceError> {
         let snapshot = self.snapshot_of_confirmed()?;
+        self.recognize_auto_work(session, &snapshot, ticket, key, kind, model)
+    }
+
+    /// V3-14/4.2：在给定会话与快照上按意图识别覆盖（与调用方的当前会话解耦）。
+    /// 同步预检用它对**目标照片的显影输入与取景**重新识别，不复用参考轮廓。
+    pub(crate) fn recognize_auto_work(
+        &self,
+        session: &Arc<crate::Session>,
+        snapshot: &lumicraft_core::ImagingSnapshot,
+        ticket: &SlotTicket,
+        key: &AnalysisRequestKey,
+        kind: AutoRegionKind,
+        model: Option<&crate::local_models_flow::SkyResource>,
+    ) -> Result<AutoCandidate, ServiceError> {
         let plan = RenderPlan::compile(&snapshot.upstream_only(), RenderTarget::Full)?;
         if plan.develop_key() != key.develop_key {
             return Err(ServiceError::Stale("auto.develop"));

@@ -224,7 +224,7 @@ pub enum SyncPrepareOutcome {
 }
 
 /// 单目标只读准备结果：未碰会话、账本或保存队列。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreparedSyncTarget {
     pub target: SyncTarget,
     pub session: Arc<Session>,
@@ -485,7 +485,15 @@ impl EditorService {
         let segments = req.segments;
         drop(state);
         // 选中非零引用时先验资源；失败不占用任何目标，也不部分应用。
-        self.verify_patch_resources(&patch)?;
+        // V3-14/4.1：只选蒙版时 patch 为空（无 LUT/胶片/光色可调），
+        // 空 patch 没有资源可验，跳过 validate 的 EmptySelection（蒙版意图另行冻结）。
+        let patch_has_content = !patch.entries.is_empty()
+            || patch.local_lut.is_some()
+            || patch.film.is_some()
+            || patch.light_color.is_some();
+        if patch_has_content {
+            self.verify_patch_resources(&patch)?;
+        }
 
         if !self.archive_attached() {
             return Err(ServiceError::Fault("archive.detached"));
@@ -908,21 +916,32 @@ impl EditorService {
         };
         // C13 D3：先结构校验，再按每个目标核对显式选中的非零 LUT；失联只跳过本目标，
         // 不部分覆盖同一目标的其它字段，也不影响其它目标。
-        if self.verify_patch_resources(&job.patch).is_err() {
+        // V3-14/4.1：只选蒙版时 patch 为空，无资源可验，跳过空 patch 校验。
+        let job_patch_has_content = !job.patch.entries.is_empty()
+            || job.patch.local_lut.is_some()
+            || job.patch.film.is_some()
+            || job.patch.light_color.is_some();
+        if job_patch_has_content && self.verify_patch_resources(&job.patch).is_err() {
             return Ok(SyncPrepareOutcome::Skipped {
                 reason: "sync.lut_unavailable",
             });
         }
         // V3-10：与试套／确认共用唯一合并入口，光色按项按源／目标组开关语义合并，
         // 组开关使保留值生效、显式复位与停用组都与单张保存逐字节一致。
-        let preflight = crate::style_preflight::merge_effective(
-            &document,
-            &job.patch,
-            &job.source_confirmed,
-            kind,
-            extent,
-        )?;
-        let mut merged = preflight.document;
+        // V3-14/4.1：只选蒙版时 patch 为空，无全局调整可合并，保留目标文档原样；
+        // 蒙版变化由提交阶段的重新识别/套参数承担。
+        let mut merged = if job_patch_has_content {
+            crate::style_preflight::merge_effective(
+                &document,
+                &job.patch,
+                &job.source_confirmed,
+                kind,
+                extent,
+            )?
+            .document
+        } else {
+            document.clone()
+        };
         // V3-10：段同步（RAW 手动显影／几何构图）按保守规则合并。不适用时保留目标原段，
         // 原因由 stable 码记录到诊断；不因此阻断其它已勾选的按项改动。
         if job.segments.raw_develop || job.segments.geometry {
@@ -941,8 +960,10 @@ impl EditorService {
             }
         }
         // 用归一化后的内容身份判定是否真的变化，避免旧档等价值被误写成新修订。
+        // V3-14/4.1：有蒙版同步意图时在提交阶段才识别/套参数，不能在此判 Unchanged
+        // 而跳过整个目标（否则蒙版同步永远不执行）。
         let before = document.clone().normalized(extent);
-        if before.content_key() == merged.content_key() {
+        if before.content_key() == merged.content_key() && job.mask_intents.is_empty() {
             return Ok(SyncPrepareOutcome::Unchanged);
         }
         let outcome = patch::ApplyOutcome {
@@ -992,6 +1013,169 @@ impl EditorService {
     /// 旧兼容调用返回 `None`。
     /// V3-14/4.3：把冻结的参考蒙版意图套用到目标文档的同类自动蒙版。
     /// 只写参数/边缘/反选，目标 `object_id`/修边/保护不动；无同类蒙版时该意图不写入。
+    /// V3-14/4.2/4.3：在目标照片上按参考意图重新识别并建蒙版。
+    ///
+    /// 只在目标**没有同类自动蒙版**时跑识别（有同类则只套参数，见 `with_synced_mask_params`）。
+    /// 当前支持主体/背景/天空（统一前景/天空识别器）；点选物体、深度、人物及部位需在目标上
+    /// 由用户重新点选/归属，不自动凭空建蒙版，结果按 `Skipped` 原因单列。
+    ///
+    /// # Errors
+    /// 识别器不可用、显影输入不符或写档失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "逐意图识别/写对象/建蒙版按序展开，不拆散写入语义"
+    )]
+    fn sync_recognize_and_attach(
+        &self,
+        prepared: &PreparedSyncTarget,
+        intents: &[lumicraft_core::sync_masks::MaskIntent],
+    ) -> Result<lumicraft_core::EditDocument, ServiceError> {
+        use crate::analysis::AnalysisTicket;
+        use lumicraft_core::{
+            AutoRegionKind, AutoSelectKind, BlendOp, ComponentGeometry, MaskComponent,
+        };
+
+        let mut document = prepared.document.clone();
+        let mut segment = document.manual_masks.clone().unwrap_or_default();
+        for intent in intents {
+            // 已有同类 → 交给套参数路径，这里不重复识别。
+            let has_same = segment.masks.iter().any(|m| {
+                m.enabled
+                    && m.components.iter().any(|c| {
+                        c.enabled
+                            && matches!(
+                                &c.geometry,
+                                lumicraft_core::ComponentGeometry::Automatic { selection, .. }
+                                    if intent.components.iter().any(|ci| matches!(
+                                        ci,
+                                        lumicraft_core::sync_masks::ComponentIntent::Automatic(ai)
+                                            if ai.selection == *selection
+                                    ))
+                            )
+                    })
+            });
+            if has_same {
+                continue;
+            }
+            let selection = intent.components.iter().find_map(|ci| match ci {
+                lumicraft_core::sync_masks::ComponentIntent::Automatic(ai) => Some(ai.selection),
+                lumicraft_core::sync_masks::ComponentIntent::Incompatible { .. } => None,
+            });
+            let Some(selection) = selection else {
+                continue; // 混合手绘区整张不适用。
+            };
+            let kind = match selection {
+                AutoSelectKind::Subject | AutoSelectKind::Background => AutoRegionKind::Subject,
+                AutoSelectKind::Sky => AutoRegionKind::Sky,
+                // 其它种类需在目标上手动重建，不自动造空蒙版。
+                _ => continue,
+            };
+            let version = format!("sync-auto:{}", kind.as_str());
+            let mut key = crate::analysis::canonical_request(
+                &prepared.session.source.identity.as_hex(),
+                &lumicraft_io::snapshot_with_document(
+                    &prepared.session.source,
+                    &prepared.document,
+                    prepared.revision,
+                )
+                .develop_key(),
+                prepared.session.source.effective_size,
+                &version,
+            );
+            key.result_type = kind.result_type().to_string();
+            // ticket 只随候选携带，不参与写路径校验；用确定值避免读活动锁。
+            let ticket = AnalysisTicket {
+                activation: 0,
+                generation: 0,
+                key: key.clone(),
+            };
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &prepared.session.source,
+                &document,
+                prepared.revision,
+            );
+            let candidate =
+                self.recognize_auto_work(&prepared.session, &snapshot, &ticket, &key, kind, None)?;
+            // 写范围对象。
+            let object_id = format!(
+                "auto-sync-{}-{}",
+                kind.as_str(),
+                candidate.coverage.content_id()
+            );
+            // 按候选自己的键/矩形构造引用，重算内容摘要（与 confirm_auto 路径同口径），
+            // 否则 binding() 校验不通过。
+            let mut reference = lumicraft_core::RangeObjectRef {
+                object_id: object_id.clone(),
+                kind: lumicraft_core::RangeKind::Auto(selection),
+                schema: lumicraft_core::RANGE_OBJECT_SCHEMA_VERSION,
+                source_hex: candidate.key.source_hex.clone(),
+                source_size: candidate.key.source_size,
+                rect: candidate.coverage.rect(),
+                width: candidate.coverage.width(),
+                height: candidate.coverage.height(),
+                content_id: String::new(),
+                geometry_interpretation: lumicraft_core::RANGE_GEOMETRY_VERSION,
+                object_version: lumicraft_core::AUTO_REGION_RULE_VERSION,
+            };
+            let samples: Vec<f32> = candidate.coverage.samples().to_vec();
+            let built = lumicraft_core::build_range_coverage(
+                &reference,
+                reference.width,
+                reference.height,
+                samples.clone().into(),
+            )
+            .map_err(|_| ServiceError::Fault("sync.mask_coverage"))?;
+            reference.content_id = built.content_id().to_string();
+            let stored = crate::archive::StoredRangeObject {
+                reference: reference.clone(),
+                samples: samples.into(),
+            };
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            archive.put_range_object(&stored).map_err(|error| {
+                if std::env::var("LUMICRAFT_SYNC_MASK_DEBUG").as_deref() == Ok("1") {
+                    eprintln!("sync-mask: put object failed: {error:?}");
+                }
+                ServiceError::Fault("sync.mask_object_persist")
+            })?;
+            // 新建蒙版挂 automatic 组件（只存引用与规则，不复制轮廓）。
+            let mask_id = segment.masks.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+            let comp_id = 1;
+            let mut mask = lumicraft_core::ManualMask {
+                id: mask_id,
+                name: intent.name.clone(),
+                enabled: intent.enabled,
+                components: vec![MaskComponent {
+                    id: comp_id,
+                    enabled: true,
+                    blend: BlendOp::Add,
+                    inverted: false,
+                    geometry: ComponentGeometry::Automatic {
+                        object_id: object_id.clone(),
+                        develop_prefix: key.develop_key.clone(),
+                        selection,
+                        person_id: String::new(),
+                        rule: String::new(),
+                        rule_version: 1,
+                    },
+                }],
+                edge: intent.edge,
+                refine: Vec::new(),
+                inverted: intent.inverted,
+                params: intent.params.clone(),
+                boundary: None,
+                protection: None,
+            };
+            let _ = &mut mask;
+            segment.masks.push(mask);
+        }
+        document.manual_masks = Some(segment);
+        // 新增自动组成区后文档 schema 需派生到能解释它的版本（v19）。
+        document.schema = document.effective_schema();
+        Ok(document)
+    }
+
     fn with_synced_mask_params(&self, prepared: &PreparedSyncTarget) -> EditDocument {
         let intents = {
             let Ok(slot) = lock(&self.sync) else {
@@ -1018,13 +1202,40 @@ impl EditorService {
         document
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "写事务按复核/条件写/凭据三段展开，不拆散原子顺序"
+    )]
     fn sync_commit_target_inner(
         &self,
         prepared: &PreparedSyncTarget,
     ) -> Result<(SyncOutcome, Option<crate::archive::UndoEntry>), ServiceError> {
-        // V3-14/4.3：把参考蒙版的意图参数套用到目标已有同类自动蒙版（只写参数/边缘/反选，
-        // 保留目标 object_id/修边/保护；目标无同类时保持原段，不凭空造空蒙版）。
-        let document = self.with_synced_mask_params(prepared);
+        // V3-14/4.2/4.3：目标无同类蒙版时按参考意图在目标上重新识别并建蒙版；
+        // 有同类时只套参数（保留目标 object_id/修边/保护）。识别不可用不阻断本行其它改动。
+        let intents = {
+            lock(&self.sync)
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|a| a.job.mask_intents.clone()))
+                .unwrap_or_default()
+        };
+        let recognized = if intents.is_empty() {
+            prepared.document.clone()
+        } else {
+            match self.sync_recognize_and_attach(prepared, &intents) {
+                Ok(doc) => doc,
+                Err(error) => {
+                    if std::env::var("LUMICRAFT_SYNC_MASK_DEBUG").as_deref() == Ok("1") {
+                        eprintln!("sync-mask: recognize failed: {}", error.stable_code());
+                    }
+                    prepared.document.clone()
+                }
+            }
+        };
+        // 套参数到已存在的同类蒙版（识别新建的蒙版已带意图参数，无需再套）。
+        let document = self.with_synced_mask_params(&PreparedSyncTarget {
+            document: recognized,
+            ..prepared.clone()
+        });
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
