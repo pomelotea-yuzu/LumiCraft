@@ -843,9 +843,11 @@
                 <label>部位 <select id="v316-part" aria-label="选择部位">
                   <option value="">（未建档，先在「人物」确认范围）</option>
                 </select></label>
+                <button id="v316-suggest" type="button">识别候选</button>
                 <button id="v316-overlay" type="button">查看覆盖</button>
                 <button id="v316-diagnose" type="button">检查依赖</button>
               </div>
+              <div id="v316-candidates" role="listbox" aria-label="五官妆容候选，勾选后建档"></div>
               <div class="tool-row">
                 <label>提亮/不透明度 <input id="v316-primary" type="range" min="-1" max="1" step="0.05" value="0" /><output id="v316-primary-out">0.00</output></label>
                 <label>减偏/色相 <input id="v316-secondary" type="range" min="-1" max="1" step="0.05" value="0" /><output id="v316-secondary-out">0.00</output></label>

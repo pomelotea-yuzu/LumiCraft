@@ -34,7 +34,7 @@ pub struct ViewportSignature {
 ///   只作为覆盖层，用户才能在原图范围内把框拖回去。
 /// - [`Observation::EdgeTool`]：FIX08/R03 修边工具帧——保留全局/局部/调色与裁剪几何，
 ///   但**不叠合成层变换**，画面回到未变换的 O 网格；修边笔迹据此落在正确 S 坐标。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Observation {
     #[default]
     After,
@@ -51,11 +51,29 @@ pub enum Observation {
     FeatureHairBefore,
     FeatureCosmeticBefore,
     FeatureAllBefore,
+    /// V3-16/R3 · 只旁路指定稳定条目 ID 的对应组，其余人物同名效果保留。
+    FeatureFacialBeforeId(String),
+    FeatureHairBeforeId(String),
+    FeatureCosmeticBeforeId(String),
+    FeatureAllBeforeId(String),
+}
+
+impl Observation {
+    /// 五官/头发/妆容三组对照的逐人物形式：用稳定条目 ID 构造，避免旁路其他人。
+    #[must_use]
+    pub fn feature_before(group: &str, entry_id: &str) -> Self {
+        match group {
+            "facial" => Self::FeatureFacialBeforeId(entry_id.to_string()),
+            "hair" => Self::FeatureHairBeforeId(entry_id.to_string()),
+            "cosmetic" => Self::FeatureCosmeticBeforeId(entry_id.to_string()),
+            _ => Self::FeatureAllBeforeId(entry_id.to_string()),
+        }
+    }
 }
 
 impl Observation {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::After => "after",
             Self::Before => "before",
@@ -65,10 +83,10 @@ impl Observation {
             Self::PortraitToneBefore => "portrait:tone",
             Self::PortraitLightBefore => "portrait:light",
             Self::PortraitAllBefore => "portrait:all",
-            Self::FeatureFacialBefore => "features:facial",
-            Self::FeatureHairBefore => "features:hair",
-            Self::FeatureCosmeticBefore => "features:cosmetic",
-            Self::FeatureAllBefore => "features:all",
+            Self::FeatureFacialBefore | Self::FeatureFacialBeforeId(_) => "features:facial",
+            Self::FeatureHairBefore | Self::FeatureHairBeforeId(_) => "features:hair",
+            Self::FeatureCosmeticBefore | Self::FeatureCosmeticBeforeId(_) => "features:cosmetic",
+            Self::FeatureAllBefore | Self::FeatureAllBeforeId(_) => "features:all",
         }
     }
 }

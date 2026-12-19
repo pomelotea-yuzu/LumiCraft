@@ -147,6 +147,8 @@ export function createPortraitFeaturesController({
   const el = {
     panel: doc.getElementById("v316-controls"),
     part: doc.getElementById("v316-part"),
+    suggest: doc.getElementById("v316-suggest"),
+    candidates: doc.getElementById("v316-candidates"),
     overlay: doc.getElementById("v316-overlay"),
     diagnose: doc.getElementById("v316-diagnose"),
     primary: doc.getElementById("v316-primary"),
@@ -174,6 +176,7 @@ export function createPortraitFeaturesController({
   let gesture = null;
   let pendingDraft = Promise.resolve();
   let busy = false;
+  let suggestWire = null;
 
   function currentEntry() {
     return segment?.entries?.find((e) => e.entry_id === entryId) ?? null;
@@ -228,7 +231,7 @@ export function createPortraitFeaturesController({
       [el.compareAll, "all"],
     ]) {
       if (!button) continue;
-      const on = (readCompare?.() ?? "") === group;
+      const on = (readCompare?.() ?? "").split("@")[0] === group;
       button.dataset.active = on ? "1" : "0";
       button.setAttribute?.("aria-pressed", String(on));
     }
@@ -239,6 +242,8 @@ export function createPortraitFeaturesController({
     const next = clone(ctx.portraitSegment ?? null);
     const selected = readSelectedId?.() ?? null;
     segment = next;
+    suggestWire = null;
+    renderCandidates();
     if (selected && next?.entries?.some((e) => e.entry_id === selected)) {
       entryId = selected;
     } else if (next?.entries?.length) {
@@ -324,6 +329,27 @@ export function createPortraitFeaturesController({
     if (!next || busy) return;
     busy = true;
     try {
+      // 3.2：新旧唇妆/腮红重叠时先提示，同意后把旧项归零与采用新项合成一步。
+      if (["lipstick", "blush"].includes(label)) {
+        const conflict = await invoke("prod_feature_makeup_conflict", {
+          req: { entryId, label },
+        });
+        if (conflict?.conflict) {
+          const part = label === "lipstick" ? "旧唇色" : "旧腮红";
+          const agreed = doc.defaultView?.confirm
+            ? doc.defaultView.confirm(`${part}与新部位重叠，采用新项会把${part}归零（可整步撤销）。继续？`)
+            : true;
+          if (!agreed) return;
+          const out = await invoke("prod_feature_adopt_makeup", {
+            req: { label, segment: next, activation: readContext().activationId },
+          });
+          if (applyRevision?.(out, readContext().activationId) === false) return;
+          status(note);
+          requestPreview?.();
+          syncFromDocument();
+          return;
+        }
+      }
       const out = await invoke("prod_portrait_apply", {
         req: { segment: next, activation: readContext().activationId },
       });
@@ -339,8 +365,81 @@ export function createPortraitFeaturesController({
   }
 
   function toggleCompare(group) {
-    setCompare?.(nextCompare(readCompare?.() ?? "", group));
+    const current = readCompare?.() ?? "";
+    // 当前组（同人物）再点取消；带当前稳定条目 ID， avoids 旁路其他人。
+    const currentGroup = current.split("@")[0];
+    const next = currentGroup === group ? "" : `${group}@${entryId}`;
+    setCompare?.(next);
     syncSliders();
+  }
+
+  function renderCandidates() {
+    if (!el.candidates) return;
+    if (!suggestWire || !suggestWire.candidates?.length) {
+      el.candidates.replaceChildren();
+      return;
+    }
+    const rows = suggestWire.candidates.map((c) => {
+      const row = doc.createElement("div");
+      const name = PARTS.find((p) => p.label === c.label)?.name ?? c.label;
+      const reliable = c.reliability >= 0.6 && !c.reason;
+      const text = doc.createElement("span");
+      text.textContent = `${name} ${c.x0},${c.y0}–${c.x1},${c.y1}${reliable ? "" : `（不可靠：${c.reason || "低置信"}）`}`;
+      row.appendChild(text);
+      if (reliable) {
+        const adopt = doc.createElement("button");
+        adopt.type = "button";
+        adopt.textContent = "采用";
+        adopt.addEventListener("click", () => { void adoptCandidate(c); });
+        row.appendChild(adopt);
+      }
+      return row;
+    });
+    el.candidates.replaceChildren(...rows);
+  }
+
+  async function suggest() {
+    if (!entryId || busy) return;
+    const activation = readContext().activationId;
+    try {
+      const wire = await invoke("prod_feature_suggest", { req: { entryId, activation } });
+      if (activation !== readContext().activationId || wire?.entry_id !== entryId) return;
+      suggestWire = wire;
+      renderCandidates();
+      status(wire.candidates?.length ? "候选已就绪，逐处采用后建档" : "未获得可靠候选，可手绘");
+    } catch (error) {
+      fail(error?.message || String(error));
+    }
+  }
+
+  /// 采用候选：用矩形中心与半径走既有手绘覆盖命令生成范围对象，再绑定到部位。
+  async function adoptCandidate(candidate) {
+    if (!entryId || busy) return;
+    const cx = (candidate.x0 + candidate.x1) / 2;
+    const cy = (candidate.y0 + candidate.y1) / 2;
+    const radius = Math.max(2, Math.round(Math.max(candidate.x1 - candidate.x0, candidate.y1 - candidate.y0) / 2));
+    busy = true;
+    try {
+      const covered = await invoke("prod_portrait_paint_cover", {
+        req: {
+          strokes: [{ erase: false, radius, feather: 0.25, paths: [[{ x: cx, y: cy }]] }],
+          protection: false,
+          activation: readContext().activationId,
+        },
+      });
+      const out = await invoke("prod_feature_bind_range", {
+        req: { entryId, personObjectId: "", label: candidate.label, objectId: covered.object_id, protection: false, activation: readContext().activationId },
+      });
+      status(`已采用${PARTS.find((p) => p.label === candidate.label)?.name ?? candidate.label}候选`);
+      suggestWire = null;
+      renderCandidates();
+      syncFromDocument();
+      void out;
+    } catch (error) {
+      fail(error?.message || String(error));
+    } finally {
+      busy = false;
+    }
   }
 
   async function showOverlay() {
@@ -405,6 +504,7 @@ export function createPortraitFeaturesController({
       item.params = neutral;
     }, "该项已复位");
   });
+  el.suggest?.addEventListener("click", () => { void suggest(); });
   el.overlay?.addEventListener("click", () => { void showOverlay(); });
   el.diagnose?.addEventListener("click", () => { void diagnose(); });
   el.stray?.addEventListener("click", () => openRepairTool?.());
@@ -419,6 +519,9 @@ export function createPortraitFeaturesController({
     if (visible) {
       syncFromDocument();
       if (readCompare?.()) setCompare?.("");
+    } else {
+      suggestWire = null;
+      renderCandidates();
     }
   }
 

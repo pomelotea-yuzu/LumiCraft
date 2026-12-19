@@ -313,3 +313,76 @@ pub fn prod_feature_diagnostics(state: State<'_, ProdState>) -> Result<serde_jso
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(wire).map_err(|e| e.to_string())
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureConflictReq {
+    pub entry_id: String,
+    pub label: String,
+}
+
+/// V3-16：检测新唇妆/腮红与旧妆容槽的重叠（只提示）。
+#[tauri::command]
+pub fn prod_feature_makeup_conflict(
+    state: State<'_, ProdState>,
+    req: FeatureConflictReq,
+) -> Result<serde_json::Value, String> {
+    let wire = state
+        .service
+        .makeup_conflict(&req.entry_id, &req.label)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureAdoptReq {
+    pub label: String,
+    pub segment: lumicraft_core::PortraitSegment,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V3-16：旧项归零与采用新项合成一步，整步可撤销。
+#[tauri::command]
+pub fn prod_feature_adopt_makeup(
+    state: State<'_, ProdState>,
+    req: FeatureAdoptReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let outcome = state
+        .service
+        .adopt_with_old_makeup_reset(&req.label, req.segment)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "revision": outcome.revision(),
+        "changed": outcome.changed(),
+        "document": document_json(outcome_document(&outcome)),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureSuggestReq {
+    pub entry_id: String,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V3-16：按当前人物派生五官/妆容候选（只提示，不落档）。
+#[tauri::command]
+pub fn prod_feature_suggest(
+    state: State<'_, ProdState>,
+    req: FeatureSuggestReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .suggest_feature_candidates(&req.entry_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}

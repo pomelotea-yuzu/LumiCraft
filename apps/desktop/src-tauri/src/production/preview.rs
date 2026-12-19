@@ -377,15 +377,15 @@ pub fn prod_geometry(
         .map_err(|e| state.fail(e))?;
     let after = state
         .service
-        .composition(Observation::After)
+        .composition(&Observation::After)
         .map_err(|e| state.fail(e))?;
     let before = state
         .service
-        .composition(Observation::Before)
+        .composition(&Observation::Before)
         .map_err(|e| state.fail(e))?;
     let crop_view = state
         .service
-        .composition(Observation::CropTool)
+        .composition(&Observation::CropTool)
         .map_err(|e| state.fail(e))?;
     Ok(json!({
         "editGeneration": after.edit_generation,
@@ -516,10 +516,27 @@ fn prod_preview_blocking(
         _ if req.observe == "portrait:light" => Observation::PortraitLightBefore,
         _ if req.observe == "portrait:all" => Observation::PortraitAllBefore,
         // V3-16 · 五官/头发/妆容三组前后对照（临时旁路，不改档库）。
-        _ if req.observe == "features:facial" => Observation::FeatureFacialBefore,
-        _ if req.observe == "features:hair" => Observation::FeatureHairBefore,
-        _ if req.observe == "features:cosmetic" => Observation::FeatureCosmeticBefore,
-        _ if req.observe == "features:all" => Observation::FeatureAllBefore,
+        // `features:<group>@<entryId>` 只旁路当前人物；无 @ 后缀沿用全局旁路。
+        _ if req.observe.starts_with("features:") => {
+            let (group, target) = req
+                .observe
+                .trim_start_matches("features:")
+                .split_once('@')
+                .map_or(
+                    (req.observe.trim_start_matches("features:"), ""),
+                    |(g, id)| (g, id),
+                );
+            if target.is_empty() {
+                match group {
+                    "facial" => Observation::FeatureFacialBefore,
+                    "hair" => Observation::FeatureHairBefore,
+                    "cosmetic" => Observation::FeatureCosmeticBefore,
+                    _ => Observation::FeatureAllBefore,
+                }
+            } else {
+                Observation::feature_before(group, target)
+            }
+        }
         _ => Observation::After,
     };
     // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，
@@ -528,7 +545,7 @@ fn prod_preview_blocking(
         req.seq,
         published,
         target,
-        observation,
+        observation.clone(),
         &req.composition_id,
         req.edit_generation,
     )? {
@@ -604,7 +621,7 @@ fn prod_preview_blocking(
         lumicraft_service::CompositionWire::of(
             &geometry,
             task.identity.edit_generation,
-            observation,
+            &observation,
         )
     })
     .map_err(ServiceError::Document)?;

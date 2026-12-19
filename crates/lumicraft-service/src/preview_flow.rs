@@ -195,6 +195,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 没有会话；所引用的代次／视口已被更新的发布取代（`stale_context`）。
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "公开预览 API 保持按值传入观察配方，兼容既有调用方"
+    )]
     pub fn request_preview_published(
         &self,
         seq: u64,
@@ -215,7 +219,7 @@ impl EditorService {
                 || ledger.candidate().clone(),
                 |trial| trial.document.clone(),
             );
-            let observed = observed_document(&candidate, observation);
+            let observed = observed_document(&candidate, &observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
             (
@@ -383,7 +387,7 @@ impl EditorService {
     /// # Errors
     ///
     /// 没有会话，或文档里的构图角／裁框不能组成合法几何。
-    pub fn composition(&self, observation: Observation) -> Result<CompositionWire, ServiceError> {
+    pub fn composition(&self, observation: &Observation) -> Result<CompositionWire, ServiceError> {
         let (source, document, generation) = {
             let state = lock(&self.state)?;
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
@@ -474,6 +478,10 @@ impl EditorService {
     /// # Errors
     ///
     /// 见 [`Self::request_preview`]。
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "公开预览 API 保持按值传入观察配方，兼容既有调用方"
+    )]
     pub fn request_preview_observed(
         &self,
         seq: u64,
@@ -489,7 +497,7 @@ impl EditorService {
                 || ledger.candidate().clone(),
                 |trial| trial.document.clone(),
             );
-            let observed = observed_document(&candidate, observation);
+            let observed = observed_document(&candidate, &observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
             (
@@ -642,7 +650,7 @@ impl EditorService {
         composition_id: &str,
         edit_generation: u64,
     ) -> Result<PreviewDecision, ServiceError> {
-        let current = self.composition(observation)?;
+        let current = self.composition(&observation)?;
         if current.composition_id != composition_id || current.edit_generation != edit_generation {
             return Err(ServiceError::Stale("composition"));
         }

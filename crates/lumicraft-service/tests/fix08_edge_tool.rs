@@ -76,8 +76,8 @@ fn r03_edge_tool_observation_is_distinct_and_reaches_geometry() {
     service.commit().unwrap();
 
     // 观察配方字符串贯通到构图回执：after / edge-tool 是两份不同观察。
-    let after = service.composition(Observation::After).unwrap();
-    let tool = service.composition(Observation::EdgeTool).unwrap();
+    let after = service.composition(&Observation::After).unwrap();
+    let tool = service.composition(&Observation::EdgeTool).unwrap();
     assert_eq!(after.observation, "after");
     assert_eq!(tool.observation, "edge-tool");
     assert_eq!(Observation::EdgeTool.as_str(), "edge-tool");

@@ -34,7 +34,7 @@ fn raw_brush_region_matches_frozen_png_across_tiles() {
     let opened = service.open(Path::new(&raw)).unwrap();
     assert_eq!(opened.source_kind, lumicraft_core::SourceKind::Raw);
     assert_eq!(opened.effective_size, (5568, 3712), "固定验收构图与块索引");
-    let geo = service.composition(Observation::After).unwrap();
+    let geo = service.composition(&Observation::After).unwrap();
     assert_eq!(geo.source, geo.output, "no crop or rotate in this probe");
     let seam_x = (geo.output.width / 2 / 256) * 256;
     let center_y = geo.output.height / 2;

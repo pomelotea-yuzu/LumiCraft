@@ -142,11 +142,11 @@ impl CompositionWire {
         let extent = Extent::new(source.0, source.1);
         let geometry =
             FrameGeometry::grid_of(extent, Framing::NEUTRAL).expect("零构图角与非零尺寸必然合法");
-        Self::of(&geometry, edit_generation, Observation::After)
+        Self::of(&geometry, edit_generation, &Observation::After)
     }
 
     #[must_use]
-    pub fn of(geometry: &FrameGeometry, edit_generation: u64, observation: Observation) -> Self {
+    pub fn of(geometry: &FrameGeometry, edit_generation: u64, observation: &Observation) -> Self {
         let quad = geometry.quad().map(|point| [point.x, point.y]);
         Self {
             edit_generation,

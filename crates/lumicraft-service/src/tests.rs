@@ -239,7 +239,7 @@ fn composition_reports_rotated_grid_and_the_crop_per_observation() {
         )
         .unwrap();
     service.draft_commit(token).unwrap();
-    let after = service.composition(Observation::After).unwrap();
+    let after = service.composition(&Observation::After).unwrap();
     assert_eq!((after.source.width, after.source.height), (2, 2));
     assert_eq!((after.grid.width, after.grid.height), (2, 2));
     assert_eq!((after.output.width, after.output.height), (2, 2));
@@ -268,8 +268,8 @@ fn composition_reports_rotated_grid_and_the_crop_per_observation() {
         .unwrap();
     service.draft_commit(token).unwrap();
 
-    let after = service.composition(Observation::After).unwrap();
-    let crop_view = service.composition(Observation::CropTool).unwrap();
+    let after = service.composition(&Observation::After).unwrap();
+    let crop_view = service.composition(&Observation::CropTool).unwrap();
     assert_eq!(
         (after.output.width, after.output.height),
         (crop.width, crop.height),
@@ -286,7 +286,7 @@ fn composition_reports_rotated_grid_and_the_crop_per_observation() {
         "不同几何必须有不同的构图身份"
     );
     // 「前」保留构图：几何与「后」一致，只有颜色与局部不同
-    let before = service.composition(Observation::Before).unwrap();
+    let before = service.composition(&Observation::Before).unwrap();
     assert_eq!(before.composition_id, after.composition_id);
     assert_eq!(before.edit_generation, after.edit_generation);
     // 四角是源四边形在 G 里的位置，顺时针且有限
@@ -300,7 +300,7 @@ fn composition_reports_rotated_grid_and_the_crop_per_observation() {
 fn preview_with_a_stale_composition_is_refused_before_it_renders() {
     let (d, service) = open_service(&[64, 96, 128, 255]);
     let published = service.publish_viewport(1, viewport()).unwrap();
-    let geometry = service.composition(Observation::After).unwrap();
+    let geometry = service.composition(&Observation::After).unwrap();
     let target = RenderTarget::Fit {
         width: 4,
         height: 4,
@@ -341,7 +341,7 @@ fn preview_with_a_stale_composition_is_refused_before_it_renders() {
         Err(ServiceError::Stale("composition"))
     );
     // 取到新几何后可以开跑
-    let fresh = service.composition(Observation::After).unwrap();
+    let fresh = service.composition(&Observation::After).unwrap();
     // 上一张票仍在飞，新请求进待处理槽也算接纳
     assert!(matches!(
         service.request_preview_composed(
@@ -361,13 +361,13 @@ fn preview_with_a_stale_composition_is_refused_before_it_renders() {
 fn switching_source_invalidates_the_previous_geometry() {
     let (d, service) = open_service(&[64, 96, 128, 255]);
     let published = service.publish_viewport(1, viewport()).unwrap();
-    let old = service.composition(Observation::After).unwrap();
+    let old = service.composition(&Observation::After).unwrap();
     // 另开一张不同尺寸的图：构图身份与编辑代次都不再属于旧文档
     let other = d.join("other.png");
     let pixels: Vec<[u8; 4]> = (0..12).map(|i| [i * 10, 20, 30, 255]).collect();
     std::fs::write(&other, png_rgba(4, 3, &pixels)).unwrap();
     service.open(&other).unwrap();
-    let fresh = service.composition(Observation::After).unwrap();
+    let fresh = service.composition(&Observation::After).unwrap();
     assert_ne!(fresh.composition_id, old.composition_id);
     assert_eq!(
         service.request_preview_composed(

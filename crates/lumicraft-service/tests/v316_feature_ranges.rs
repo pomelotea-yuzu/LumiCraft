@@ -319,3 +319,78 @@ fn cross_photo_patch_leaves_target_features_untouched() {
     assert_eq!(eye.range_object_id.as_deref(), Some("dst-range"));
     assert_eq!(dst.tone.reduce_red, 0.0);
 }
+
+#[test]
+fn adopt_with_old_makeup_reset_is_single_undoable_step() {
+    use lumicraft_core::{MakeupParams, MakeupSlot};
+
+    let root = dir("makeup-conflict");
+    let (service, _) = fixture_service(&root);
+
+    // 旧妆容槽：唇色生效。
+    let old = MakeupSlot {
+        object_id: "old-makeup-object".to_string(),
+        provider_version: "probe".to_string(),
+        person_range_id: "p-alice-range".to_string(),
+        interpretation: 1,
+        lip_available: true,
+        blush_available: false,
+        params: MakeupParams {
+            lip: 0.6,
+            blush: 0.0,
+        },
+    };
+    service.apply_makeup_slot(old).unwrap();
+    assert_eq!(
+        service
+            .document()
+            .unwrap()
+            .makeup
+            .as_ref()
+            .unwrap()
+            .params
+            .lip,
+        0.6
+    );
+
+    // 新段：只有一条带唇妆的条目占位（参数中性即可，这里验证原子提交）。
+    let segment = lumicraft_core::PortraitSegment {
+        version: 1,
+        entries: vec![lumicraft_core::PortraitEntry::new(
+            "e1".to_string(),
+            "p-alice".to_string(),
+        )],
+    };
+    let outcome = service
+        .adopt_with_old_makeup_reset("lipstick", segment)
+        .unwrap();
+    assert!(outcome.changed());
+    let doc = service.document().unwrap();
+    assert_eq!(doc.makeup.as_ref().unwrap().params.lip, 0.0, "旧唇色归零");
+    assert!(
+        doc.portrait.as_ref().unwrap().find("e1").is_some(),
+        "新段已写入"
+    );
+
+    // 撤销整步：旧唇色恢复，新段移除。
+    service.undo().unwrap();
+    let undone = service.document().unwrap();
+    assert_eq!(
+        undone.makeup.as_ref().unwrap().params.lip,
+        0.6,
+        "撤销整步恢复旧值"
+    );
+    assert!(undone.portrait.is_none(), "撤销整步移除新段");
+}
+
+#[test]
+fn overlap_fraction_via_service_pure_fn() {
+    // 纯函数已在 lib 内测；这里确认导出可见。
+    let overlap = lumicraft_service::portrait_features::overlap_fraction(
+        (8, 8),
+        (16, 16),
+        |x, y| if x < 8.0 && y < 8.0 { 1.0 } else { 0.0 },
+        |x, y| if x < 8.0 && y < 8.0 { 1.0 } else { 0.0 },
+    );
+    assert_eq!(overlap, 1.0);
+}

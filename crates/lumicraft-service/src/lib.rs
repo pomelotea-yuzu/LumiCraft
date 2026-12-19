@@ -1041,6 +1041,10 @@ impl EditorService {
     /// 不清掉仍对应确认态的分析。编译和执行在锁外，按既有帧门复核接纳代次。
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "测试入口保持按值传入观察配方，兼容既有调用方"
+    )]
     pub(crate) fn consume_analysis_for_test(
         &self,
         ticket: &AnalysisTicket,
@@ -1066,7 +1070,7 @@ impl EditorService {
                 || ledger.candidate().clone(),
                 |trial| trial.document.clone(),
             );
-            let observed = observed_document(&candidate, observation);
+            let observed = observed_document(&candidate, &observation);
             let snapshot =
                 lumicraft_io::snapshot_with_document(&session.source, &observed, ledger.revision());
             (
@@ -4331,7 +4335,7 @@ const REOPEN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const LEAVE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 观察配方对应的文档投影。只读，不写回账本。
-fn observed_document(candidate: &EditDocument, observation: Observation) -> EditDocument {
+fn observed_document(candidate: &EditDocument, observation: &Observation) -> EditDocument {
     match observation {
         Observation::After => candidate.clone(),
         Observation::Before => EditDocument {
@@ -4364,7 +4368,7 @@ fn observed_document(candidate: &EditDocument, observation: Observation) -> Edit
             let mut observed = candidate.clone();
             if let Some(segment) = observed.portrait.as_mut() {
                 for entry in &mut segment.entries {
-                    match observation {
+                    match &observation {
                         Observation::PortraitTextureBefore => entry.texture_enabled = false,
                         Observation::PortraitToneBefore => entry.tone_enabled = false,
                         Observation::PortraitLightBefore => entry.light_enabled = false,
@@ -4380,18 +4384,39 @@ fn observed_document(candidate: &EditDocument, observation: Observation) -> Edit
         Observation::FeatureFacialBefore
         | Observation::FeatureHairBefore
         | Observation::FeatureCosmeticBefore
-        | Observation::FeatureAllBefore => {
+        | Observation::FeatureAllBefore
+        | Observation::FeatureFacialBeforeId(_)
+        | Observation::FeatureHairBeforeId(_)
+        | Observation::FeatureCosmeticBeforeId(_)
+        | Observation::FeatureAllBeforeId(_) => {
             let mut observed = candidate.clone();
+            // 逐人物形式只作用于指定稳定条目；另一人的同名效果保持可见（R3）。
+            let target_id = match &observation {
+                Observation::FeatureFacialBeforeId(id)
+                | Observation::FeatureHairBeforeId(id)
+                | Observation::FeatureCosmeticBeforeId(id)
+                | Observation::FeatureAllBeforeId(id) => Some(id.as_str()),
+                _ => None,
+            };
             if let Some(segment) = observed.portrait.as_mut() {
                 for entry in &mut segment.entries {
+                    if target_id.is_some_and(|id| entry.entry_id != id) {
+                        continue;
+                    }
                     let Some(features) = entry.features.as_mut() else {
                         continue;
                     };
-                    match observation {
-                        Observation::FeatureFacialBefore => features.facial_enabled = false,
-                        Observation::FeatureHairBefore => features.hair_enabled = false,
-                        Observation::FeatureCosmeticBefore => features.cosmetic_enabled = false,
-                        Observation::FeatureAllBefore => {
+                    match &observation {
+                        Observation::FeatureFacialBefore
+                        | Observation::FeatureFacialBeforeId(_) => features.facial_enabled = false,
+                        Observation::FeatureHairBefore | Observation::FeatureHairBeforeId(_) => {
+                            features.hair_enabled = false;
+                        }
+                        Observation::FeatureCosmeticBefore
+                        | Observation::FeatureCosmeticBeforeId(_) => {
+                            features.cosmetic_enabled = false;
+                        }
+                        Observation::FeatureAllBefore | Observation::FeatureAllBeforeId(_) => {
                             features.facial_enabled = false;
                             features.hair_enabled = false;
                             features.cosmetic_enabled = false;
@@ -4402,6 +4427,116 @@ fn observed_document(candidate: &EditDocument, observation: Observation) -> Edit
             }
             observed
         }
+    }
+}
+
+#[cfg(test)]
+mod feature_observe_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use lumicraft_core::{
+        CosmeticParams, EyeParams, FeatureItem, HairParams, PortraitEntry, PortraitFeatures,
+        PortraitSegment,
+    };
+
+    fn person(entry_id: &str) -> PortraitEntry {
+        let mut entry = PortraitEntry::new(entry_id.to_string(), format!("p-{entry_id}"));
+        // 三组都生效：五官（左眼）+ 头发 + 妆容（唇妆）。
+        let mut features = PortraitFeatures::default();
+        features.facial.left_eye = Some(FeatureItem {
+            item_id: format!("{entry_id}-eye"),
+            enabled: true,
+            range_object_id: Some(format!("{entry_id}-eye-range")),
+            protection_object_id: None,
+            params: EyeParams {
+                whiten: 0.5,
+                ..EyeParams::identity()
+            },
+        });
+        features.hair.hair = Some(FeatureItem {
+            item_id: format!("{entry_id}-hair"),
+            enabled: true,
+            range_object_id: Some(format!("{entry_id}-hair-range")),
+            protection_object_id: None,
+            params: HairParams {
+                tint: 0.4,
+                ..HairParams::identity()
+            },
+        });
+        features.cosmetic.lipstick = Some(FeatureItem {
+            item_id: format!("{entry_id}-lip"),
+            enabled: true,
+            range_object_id: Some(format!("{entry_id}-lip-range")),
+            protection_object_id: None,
+            params: CosmeticParams {
+                color: [1.2, 0.6, 0.7],
+                opacity: 0.6,
+            },
+        });
+        entry.features = Some(features);
+        entry
+    }
+
+    fn doc() -> EditDocument {
+        EditDocument::default().with_portrait(Some(PortraitSegment {
+            version: 1,
+            entries: vec![person("alice"), person("bob")],
+        }))
+    }
+
+    fn groups(e: &PortraitEntry) -> (bool, bool, bool) {
+        let f = e.features.as_ref().unwrap();
+        (f.facial_enabled, f.hair_enabled, f.cosmetic_enabled)
+    }
+
+    #[test]
+    fn feature_compare_bypasses_only_target_person() {
+        let observed =
+            observed_document(&doc(), &Observation::FeatureFacialBeforeId("alice".into()));
+        let seg = observed.portrait.as_ref().unwrap();
+        let alice = seg.find("alice").unwrap();
+        let bob = seg.find("bob").unwrap();
+        assert_eq!(
+            groups(alice),
+            (false, true, true),
+            "目标人物的五官组被旁路，其他组保留"
+        );
+        assert_eq!(groups(bob), (true, true, true), "另一人的同名效果保留");
+    }
+
+    #[test]
+    fn feature_compare_all_bypasses_all_three_groups_of_target() {
+        let observed = observed_document(&doc(), &Observation::FeatureAllBeforeId("bob".into()));
+        let seg = observed.portrait.as_ref().unwrap();
+        assert_eq!(groups(seg.find("bob").unwrap()), (false, false, false));
+        assert_eq!(groups(seg.find("alice").unwrap()), (true, true, true));
+    }
+
+    #[test]
+    fn feature_compare_does_not_touch_v315_skin_groups() {
+        let observed =
+            observed_document(&doc(), &Observation::FeatureFacialBeforeId("alice".into()));
+        let alice = observed.portrait.as_ref().unwrap().find("alice").unwrap();
+        assert!(
+            alice.texture_enabled && alice.tone_enabled && alice.light_enabled,
+            "V3-15 三组不受 V3-16 对照影响"
+        );
+    }
+
+    #[test]
+    fn feature_before_constructs_id_variant_and_roundtrips_label() {
+        let obs = Observation::feature_before("hair", "alice");
+        assert_eq!(obs, Observation::FeatureHairBeforeId("alice".to_string()));
+        assert_eq!(obs.as_str(), "features:hair");
+    }
+
+    #[test]
+    fn global_feature_compare_still_bypasses_everyone() {
+        let observed = observed_document(&doc(), &Observation::FeatureCosmeticBefore);
+        let seg = observed.portrait.as_ref().unwrap();
+        assert_eq!(groups(seg.find("alice").unwrap()), (true, true, false));
+        assert_eq!(groups(seg.find("bob").unwrap()), (true, true, false));
     }
 }
 

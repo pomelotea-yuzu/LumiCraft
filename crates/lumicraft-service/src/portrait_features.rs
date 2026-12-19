@@ -40,6 +40,173 @@ pub struct FeatureBindWire {
     pub changed: bool,
 }
 
+/// 一处五官/妆容候选：只提示，用户采用后才建档。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct FeatureCandidateWire {
+    /// 部位标签（`left_eye`/`right_eye`/`brow`/`eyeshadow`/`blush`/`lips`/`hair`）。
+    pub label: String,
+    /// 源坐标外接矩形（像素中心口径）。
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    /// 可靠度 0…1；低于阈值标不可靠，只提示不自动采用。
+    pub reliability: f32,
+    /// 不可靠原因码：空串=可靠；`few_points`/`overflow`/`occluded`/`no_seed`。
+    pub reason: String,
+}
+
+/// 候选结果：绑定条目、源、修订、激活；切人/切图/改基础后前端据此丢弃迟到候选。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct FeatureSuggestWire {
+    pub entry_id: String,
+    pub person_object_id: String,
+    pub source_hex: String,
+    pub revision: u64,
+    pub activation: u64,
+    pub candidates: Vec<FeatureCandidateWire>,
+}
+
+/// 新旧妆容冲突检测结果。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct MakeupConflictWire {
+    pub entry_id: String,
+    /// 部位标签（lipstick/blush 才与旧槽相关）。
+    pub label: String,
+    /// 旧槽对应项（lip/blush）。
+    pub old_part: String,
+    /// 重叠比例 0…1；超过阈值建议归零旧项。
+    pub overlap: f32,
+    /// 是否建议合并提交（旧项生效且重叠超阈值）。
+    pub conflict: bool,
+}
+
+/// 新旧妆容冲突阈值：新覆盖过半像素与旧项重叠即建议归零旧项。
+const MAKEUP_OVERLAP_THRESHOLD: f32 = 0.35;
+
+/// 一个脸框归一化点（y 向上）；与本机 Vision 桥的关键点同口径。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LandmarkPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// 从某部位的地标点集派生代理像素外接矩形。
+///
+/// `face=(x,y,w,h)` 是代理归一化脸框（y 向下），点坐标是脸框内归一化且 y 向上；
+/// 转代理像素时 y 翻转。`pad` 是相对部位宽高的外扩比例。点数不足返回 `None`（不可靠，不猜）。
+///
+/// # Errors
+/// 无（纯几何）；调用方按 `None` 标原因。
+#[must_use]
+pub fn derive_part_rect(
+    face: (f32, f32, f32, f32),
+    points: &[LandmarkPoint],
+    proxy: (u32, u32),
+    pad: f32,
+) -> Option<(u32, u32, u32, u32)> {
+    if points.len() < 2 {
+        return None;
+    }
+    let (fx, fy, fw, fh) = face;
+    if fw <= 0.0 || fh <= 0.0 || proxy.0 == 0 || proxy.1 == 0 {
+        return None;
+    }
+    let mut xs = Vec::with_capacity(points.len());
+    let mut ys = Vec::with_capacity(points.len());
+    for p in points {
+        // 脸框内归一化 → 代理像素；y 向上翻转为左上原点的向下坐标。
+        let px = (fx + p.x * fw) * proxy.0 as f32;
+        let py = (fy + (1.0 - p.y) * fh) * proxy.1 as f32;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        xs.push(px);
+        ys.push(py);
+    }
+    let (min_x, max_x) = (
+        xs.iter().copied().fold(f32::INFINITY, f32::min),
+        xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+    );
+    let (min_y, max_y) = (
+        ys.iter().copied().fold(f32::INFINITY, f32::min),
+        ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+    );
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let pad_x = span_x * pad;
+    let pad_y = span_y * pad;
+    let clamp = |v: f32, hi: u32| -> u32 { (v.round().max(0.0) as u32).min(hi) };
+    let x0 = clamp(min_x - pad_x, proxy.0);
+    let y0 = clamp(min_y - pad_y, proxy.1);
+    let x1 = clamp(max_x + pad_x, proxy.0).max(x0 + 1);
+    let y1 = clamp(max_y + pad_y, proxy.1).max(y0 + 1);
+    Some((x0, y0, x1.min(proxy.0), y1.min(proxy.1)))
+}
+
+/// 新旧妆容覆盖的重叠比例：按公共网格采样，统计两者权重都过半的像素占新覆盖像素的比例。
+///
+/// 用于判断新旧唇妆/腮红是否可核对为互斥。比例越高越可能是同一部位重复上色；
+/// 低于阈值可安全共存。`new_weight`/`old_weight` 接收源坐标。
+#[must_use]
+pub fn overlap_fraction<N, O>(
+    grid: (u32, u32),
+    source: (u32, u32),
+    new_weight: N,
+    old_weight: O,
+) -> f32
+where
+    N: Fn(f32, f32) -> f32,
+    O: Fn(f32, f32) -> f32,
+{
+    let (gw, gh) = grid;
+    if gw == 0 || gh == 0 || source.0 == 0 || source.1 == 0 {
+        return 0.0;
+    }
+    let mut new_pixels = 0u32;
+    let mut overlap = 0u32;
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let x = (gx as f32 + 0.5) / gw as f32 * source.0 as f32;
+            let y = (gy as f32 + 0.5) / gh as f32 * source.1 as f32;
+            if new_weight(x, y) >= 0.5 {
+                new_pixels += 1;
+                if old_weight(x, y) >= 0.5 {
+                    overlap += 1;
+                }
+            }
+        }
+    }
+    if new_pixels == 0 {
+        0.0
+    } else {
+        overlap as f32 / new_pixels as f32
+    }
+}
+
+/// 代理像素矩形回投源坐标（像素中心口径）。
+#[must_use]
+pub fn proxy_rect_to_source(
+    rect: (u32, u32, u32, u32),
+    proxy: (u32, u32),
+    source: (u32, u32),
+) -> (u32, u32, u32, u32) {
+    let sx = source.0 as f32 / proxy.0 as f32;
+    let sy = source.1 as f32 / proxy.1 as f32;
+    (
+        (rect.0 as f32 * sx).round() as u32,
+        (rect.1 as f32 * sy).round() as u32,
+        (rect.2 as f32 * sx).round() as u32,
+        (rect.3 as f32 * sy).round() as u32,
+    )
+}
+
 /// 部位族标签常量。
 pub mod labels {
     pub const LEFT_EYE: &str = "left_eye";
@@ -54,6 +221,211 @@ pub mod labels {
 }
 
 impl EditorService {
+    /// 1.2 / 1.3：按当前人物派生五官/妆容/头发候选（只提示，不落档）。
+    ///
+    /// 复用本机语义地标与人物归属：归属明确才派生；多脸歧义、地标溢出或部位点不足时
+    /// 该部位标不可靠，交手绘补足。牙齿按设计以手绘为交付路径，不出自动候选。
+    /// 结果绑定条目、源、基础修订与激活；切人/切图/改基础后前端据此丢弃迟到候选。
+    ///
+    /// # Errors
+    /// 条目不存在、无会话、观察器不可用或解码失败。
+    #[allow(clippy::too_many_lines)]
+    pub fn suggest_feature_candidates(
+        &self,
+        entry_id: &str,
+    ) -> Result<FeatureSuggestWire, ServiceError> {
+        let (doc, source_hex, source_size) = self.features_doc_and_source()?;
+        let (revision, activation) = {
+            let state = crate::lock(&self.state)?;
+            (
+                state
+                    .ledger
+                    .as_ref()
+                    .map_or(0, crate::gesture::EditLedger::revision),
+                state.activation_id,
+            )
+        };
+        let entry = doc
+            .portrait
+            .as_ref()
+            .and_then(|seg| seg.find(entry_id))
+            .ok_or(ServiceError::Fault("features.entry_missing"))?;
+        let person_object_id = entry.person_object_id.clone();
+
+        // 上游显影代理（与皮肤候选同源），避免越修越检出。
+        let session = {
+            let state = crate::lock(&self.state)?;
+            std::sync::Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?)
+        };
+        let snapshot = lumicraft_io::snapshot_with_document(&session.source, &doc, revision);
+        let plan = lumicraft_core::RenderPlan::compile(
+            &snapshot.upstream_only(),
+            lumicraft_core::RenderTarget::Full,
+        )?;
+        let bytes = session.verified()?;
+        let working = self.working_for(&session.source, &bytes, &plan)?;
+        let srgb = lumicraft_io::to_srgb8(
+            &working.image,
+            lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
+        );
+        let proxy = crate::person::downscale(&srgb);
+        let all = crate::skin::observe_all_faces(&proxy)?;
+
+        // 人物归属：单人直接用；多人按 C14 人物覆盖归属，歧义则不猜。
+        let face = if all.faces.len() == 1 {
+            Some(&all.faces[0])
+        } else {
+            let archive = self.archive_handle();
+            let person_coverage = archive.as_ref().and_then(|archive| {
+                let stored = archive.load_person_mask(&person_object_id).ok()??;
+                let key = lumicraft_core::AnalysisRequestKey {
+                    source_hex: stored.reference.source_hex.clone(),
+                    develop_key: stored.reference.develop_key.clone(),
+                    source_size: stored.reference.source_size,
+                    result_type: lumicraft_core::PERSON_COVERAGE_RESULT_TYPE.to_string(),
+                    provider_version: stored.reference.provider_version.clone(),
+                    spec_version: lumicraft_core::ANALYSIS_SPEC_VERSION,
+                };
+                lumicraft_core::CoverageMap::new(
+                    key,
+                    stored.reference.width,
+                    stored.reference.height,
+                    stored.reference.rect,
+                    stored.samples.clone(),
+                )
+                .ok()
+            });
+            let weight = |x: f32, y: f32| -> f32 {
+                person_coverage.as_ref().map_or(0.0, |coverage| {
+                    coverage.weight_at(x * source_size.0 as f32, y * source_size.1 as f32)
+                })
+            };
+            crate::skin::skin_face_for_person(&all.faces, weight)
+        };
+        let Some(face) = face else {
+            return Ok(FeatureSuggestWire {
+                entry_id: entry_id.to_string(),
+                person_object_id,
+                source_hex,
+                revision,
+                activation,
+                candidates: Vec::new(),
+            });
+        };
+
+        let proxy_size = (proxy.width, proxy.height);
+        let rect_face = (face.rect.x, face.rect.y, face.rect.width, face.rect.height);
+        let mut candidates = Vec::new();
+        let mut emit =
+            |label: &str, part: crate::skin::LandmarkPart, pad: f32, reason_empty: &str| {
+                let pts: Vec<LandmarkPoint> = face
+                    .points
+                    .iter()
+                    .filter(|p| p.part == part)
+                    .map(|p| LandmarkPoint { x: p.x, y: p.y })
+                    .collect();
+                if pts.len() < 2 {
+                    candidates.push(FeatureCandidateWire {
+                        label: label.to_string(),
+                        x0: 0,
+                        y0: 0,
+                        x1: 0,
+                        y1: 0,
+                        reliability: 0.0,
+                        reason: reason_empty.to_string(),
+                    });
+                    return;
+                }
+                let reliability = if all.overflow { 0.4 } else { 0.9 };
+                if let Some(rect) = derive_part_rect(rect_face, &pts, proxy_size, pad) {
+                    let source_rect = proxy_rect_to_source(rect, proxy_size, source_size);
+                    candidates.push(FeatureCandidateWire {
+                        label: label.to_string(),
+                        x0: source_rect.0,
+                        y0: source_rect.1,
+                        x1: source_rect.2,
+                        y1: source_rect.3,
+                        reliability,
+                        reason: if all.overflow {
+                            "overflow".to_string()
+                        } else {
+                            String::new()
+                        },
+                    });
+                }
+            };
+        emit(
+            labels::LEFT_EYE,
+            crate::skin::LandmarkPart::LeftEye,
+            0.35,
+            "few_points",
+        );
+        emit(
+            labels::RIGHT_EYE,
+            crate::skin::LandmarkPart::RightEye,
+            0.35,
+            "few_points",
+        );
+        emit(
+            labels::BROW,
+            crate::skin::LandmarkPart::LeftEyebrow,
+            0.30,
+            "few_points",
+        );
+        emit(
+            labels::EYESHADOW,
+            crate::skin::LandmarkPart::LeftEye,
+            0.60,
+            "few_points",
+        );
+        emit(
+            labels::LIPS,
+            crate::skin::LandmarkPart::OuterLips,
+            0.25,
+            "few_points",
+        );
+        emit(
+            labels::BLUSH,
+            crate::skin::LandmarkPart::LeftEyebrow,
+            0.90,
+            "few_points",
+        );
+
+        // 头发候选：脸框上方的带状区域（与 hair_seed_grow 种子带同口径）。
+        // 自动覆盖可较粗，细发丝与间隙由手绘/补擦补足（设计 §2）。
+        let hair_top = (face.rect.y - face.rect.height * 0.55).max(0.0);
+        let hair_bottom = (face.rect.y + face.rect.height * 0.12).min(1.0);
+        let hair_px = (
+            ((face.rect.x - face.rect.width * 0.12).max(0.0) * proxy_size.0 as f32).round() as u32,
+            (hair_top * proxy_size.1 as f32).round() as u32,
+            ((face.rect.x + face.rect.width * 1.12).min(1.0) * proxy_size.0 as f32).round() as u32,
+            (hair_bottom * proxy_size.1 as f32).round() as u32,
+        );
+        let hair_source = proxy_rect_to_source(hair_px, proxy_size, source_size);
+        candidates.push(FeatureCandidateWire {
+            label: labels::HAIR.to_string(),
+            x0: hair_source.0,
+            y0: hair_source.1,
+            x1: hair_source.2,
+            y1: hair_source.3,
+            reliability: if all.overflow { 0.4 } else { 0.7 },
+            reason: if all.overflow {
+                "overflow".to_string()
+            } else {
+                String::new()
+            },
+        });
+
+        Ok(FeatureSuggestWire {
+            entry_id: entry_id.to_string(),
+            person_object_id,
+            source_hex,
+            revision,
+            activation,
+            candidates,
+        })
+    }
+
     /// 从草稿文档与源身份取当前按人段与源信息。
     fn features_doc_and_source(&self) -> Result<(EditDocument, String, (u32, u32)), ServiceError> {
         let state = crate::lock(&self.state)?;
@@ -233,6 +605,110 @@ impl EditorService {
             }
         }
         Ok(out)
+    }
+
+    /// 3.2：检测新唇妆/腮红部位与旧妆容槽的重叠。
+    ///
+    /// 只在旧槽对应项生效且新部位范围已确认时检测；重叠比例超阈值建议归零旧项。
+    /// 其他部位返回 `conflict=false`。结果只提示，不写档库。
+    ///
+    /// # Errors
+    /// 条目不存在、部位标签非法、范围对象缺失/损坏或来源不符。
+    pub fn makeup_conflict(
+        &self,
+        entry_id: &str,
+        label: &str,
+    ) -> Result<MakeupConflictWire, ServiceError> {
+        let old_part = match label {
+            labels::LIPSTICK => "lip",
+            labels::BLUSH => "blush",
+            _ => {
+                return Ok(MakeupConflictWire {
+                    entry_id: entry_id.to_string(),
+                    label: label.to_string(),
+                    old_part: String::new(),
+                    overlap: 0.0,
+                    conflict: false,
+                });
+            }
+        };
+        let (doc, source_hex, source_size) = self.features_doc_and_source()?;
+        let entry = doc
+            .portrait
+            .as_ref()
+            .and_then(|seg| seg.find(entry_id))
+            .ok_or(ServiceError::Fault("features.entry_missing"))?;
+        let old_slot = doc.makeup.clone();
+        let old_active = old_slot.as_ref().is_some_and(|slot| match old_part {
+            "lip" => slot.lip_available && slot.params.lip > 0.0,
+            _ => slot.blush_available && slot.params.blush > 0.0,
+        });
+        let new_range = item_range(entry, label, false);
+        let (Some(old_slot), Some(new_range)) = (old_slot, new_range) else {
+            return Ok(MakeupConflictWire {
+                entry_id: entry_id.to_string(),
+                label: label.to_string(),
+                old_part: old_part.to_string(),
+                overlap: 0.0,
+                conflict: false,
+            });
+        };
+        let (new_cov, _) = self.load_feature_cover(new_range, &source_hex, source_size)?;
+        let (old_cov, _) =
+            self.load_feature_cover(&old_slot.object_id, &source_hex, source_size)?;
+        let overlap = overlap_fraction(
+            (new_cov.width().max(64), new_cov.height().max(64)),
+            source_size,
+            |x, y| new_cov.weight_at(x, y),
+            |x, y| old_cov.weight_at(x, y),
+        );
+        Ok(MakeupConflictWire {
+            entry_id: entry_id.to_string(),
+            label: label.to_string(),
+            old_part: old_part.to_string(),
+            overlap,
+            conflict: old_active && overlap >= MAKEUP_OVERLAP_THRESHOLD,
+        })
+    }
+
+    /// 3.2 / S1：用户同意后把旧项归零与采用新项合成一步，整步可撤销。
+    ///
+    /// `new_segment` 是已含新部位参数与范围的完整按人段；`label` 决定旧槽哪一项归零。
+    /// 两步在同一账本批次落地：撤销整步同时恢复旧值。
+    ///
+    /// # Errors
+    /// 旧槽不存在、部位标签非法、段不合法或档库冻结。
+    pub fn adopt_with_old_makeup_reset(
+        &self,
+        label: &str,
+        new_segment: PortraitSegment,
+    ) -> Result<crate::CommitOutcome, ServiceError> {
+        let old_part = match label {
+            labels::LIPSTICK => "lip",
+            labels::BLUSH => "blush",
+            _ => return Err(ServiceError::Fault("features.makeup_part_invalid")),
+        };
+        let doc = self.document().ok_or(ServiceError::NoSession)?;
+        let mut slot = doc
+            .makeup
+            .clone()
+            .ok_or(ServiceError::Fault("features.makeup_slot_missing"))?;
+        match old_part {
+            "lip" => slot.params.lip = 0.0,
+            _ => slot.params.blush = 0.0,
+        }
+        slot.params
+            .validate()
+            .map_err(|_| ServiceError::Fault("features.makeup_params"))?;
+        let token = self.begin_gesture()?;
+        self.draft_apply(
+            token,
+            &[
+                crate::gesture::EditPatch::Makeup(Some(slot)),
+                crate::gesture::EditPatch::Portrait(Some(new_segment)),
+            ],
+        )?;
+        self.draft_commit(token)
     }
 }
 
@@ -463,4 +939,88 @@ fn features_effective_parts(features: &lumicraft_core::PortraitFeatures) -> Vec<
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn derive_part_rect_maps_landmarks_with_y_flip() {
+        // 脸框在代理左上 (0.2,0.2)，宽 0.6 高 0.6；代理 100×100。
+        // 左眼点集两点：框内归一化 (0.25,0.5),(0.45,0.5)，y 向上 → 代理 y=0.5。
+        let rect = derive_part_rect(
+            (0.2, 0.2, 0.6, 0.6),
+            &[
+                LandmarkPoint { x: 0.25, y: 0.5 },
+                LandmarkPoint { x: 0.45, y: 0.5 },
+            ],
+            (100, 100),
+            0.0,
+        )
+        .unwrap();
+        // x = (0.2+0.25*0.6)*100=35 到 (0.2+0.45*0.6)*100=47
+        assert_eq!(rect.0, 35);
+        assert_eq!(rect.2, 47);
+        // y = (0.2+(1-0.5)*0.6)*100 = 50
+        assert_eq!(rect.1, 50);
+        assert_eq!(rect.3, 51);
+    }
+
+    #[test]
+    fn derive_part_rect_rejects_too_few_points() {
+        let rect = derive_part_rect(
+            (0.0, 0.0, 1.0, 1.0),
+            &[LandmarkPoint { x: 0.5, y: 0.5 }],
+            (64, 64),
+            0.1,
+        );
+        assert!(rect.is_none(), "单点不足以定外接矩形，标不可靠");
+    }
+
+    #[test]
+    fn derive_part_rect_padding_within_bounds() {
+        let rect = derive_part_rect(
+            (0.0, 0.0, 1.0, 1.0),
+            &[
+                LandmarkPoint { x: 0.0, y: 0.0 },
+                LandmarkPoint { x: 1.0, y: 1.0 },
+            ],
+            (64, 64),
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(rect.0, 0);
+        assert_eq!(rect.1, 0);
+        assert_eq!(rect.2, 64);
+        assert_eq!(rect.3, 64);
+    }
+
+    #[test]
+    fn proxy_rect_to_source_scales() {
+        // 代理 32×32 → 源 640×480（20× / 15×）。
+        let rect = proxy_rect_to_source((4, 6, 8, 10), (32, 32), (640, 480));
+        assert_eq!(rect, (80, 90, 160, 150));
+    }
+
+    #[test]
+    fn overlap_fraction_detects_full_partial_and_none() {
+        // 新覆盖中心 4×4 区域，源 8×8。
+        let new = |x: f32, y: f32| {
+            if (2.0..6.0).contains(&x) && (2.0..6.0).contains(&y) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let old_full = |_: f32, _: f32| 1.0;
+        let old_none = |_: f32, _: f32| 0.0;
+        let old_half = |x: f32, _: f32| if x >= 4.0 { 1.0 } else { 0.0 };
+        assert_eq!(overlap_fraction((16, 16), (8, 8), new, old_full), 1.0);
+        assert_eq!(overlap_fraction((16, 16), (8, 8), new, old_none), 0.0);
+        let half = overlap_fraction((16, 16), (8, 8), new, old_half);
+        assert!(half > 0.45 && half < 0.55, "半重叠应约 0.5: {half}");
+    }
 }
