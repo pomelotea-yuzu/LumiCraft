@@ -18,7 +18,7 @@ use lumicraft_core::{
     SampledRepairResolver, SampledRepairSegment, SourceMode, WorkingImage,
 };
 
-fn identity(_: &mut [f32; 3]) {}
+fn identity(_: &mut [f32; 3], _: u32, _: u32) {}
 
 fn flat(w: u32, h: u32, value: f32) -> WorkingImage {
     let mut image = WorkingImage::zeros(w, h).unwrap();

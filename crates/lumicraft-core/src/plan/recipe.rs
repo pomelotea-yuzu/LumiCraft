@@ -192,6 +192,19 @@ impl ImageRecipe {
                 range_bindings.push(binding.clone());
             }
         }
+        // V3-15：肤色保护覆盖从已解析的 range_bindings 按光色段引用取；缺对象为 None
+        // （待设置/停用不阻碍调色；生效依赖失联由服务在接纳端 fail closed）。
+        let skin_protection = snapshot
+            .light_color
+            .as_ref()
+            .and_then(|segment| segment.skin_protection.as_ref())
+            .filter(|protection| protection.enabled)
+            .and_then(|protection| {
+                range_bindings
+                    .iter()
+                    .find(|binding| binding.object_id == protection.range_object_id)
+                    .map(|binding| binding.coverage.clone())
+            });
         // C15：槽中期望的人物对象必须与方案一致；皮肤附件不能自证绑定。
         // 总关或全中性且无点时，不查皮肤对象、不追加身份。
         let skin_binding = skin
@@ -540,6 +553,7 @@ impl ImageRecipe {
             portrait: portrait_binding,
             auto_masks: auto_bindings,
             range_bindings,
+            skin_protection,
             composition: composition_binding,
             film: film_ops,
             lens: lens.cloned(),
@@ -764,6 +778,11 @@ impl ImageRecipe {
     #[must_use]
     pub fn range_bindings(&self) -> &[crate::manual_mask::RangeBinding] {
         &self.range_bindings
+    }
+
+    /// V3-15：已核对的肤色保护覆盖；缺对象时为 `None`（待设置/停用不阻碍调色）。
+    pub(crate) const fn skin_protection(&self) -> Option<&crate::CoverageMap> {
+        self.skin_protection.as_ref()
     }
 
     /// C19：随确切方案装配的已核对合成绑定；未启用或空栈时为 `None`。

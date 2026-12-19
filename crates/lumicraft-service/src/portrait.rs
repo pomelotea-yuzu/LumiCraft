@@ -16,13 +16,54 @@ use lumicraft_core::{BrushStroke, EditDocument, PortraitEntry, PortraitSegment};
 use crate::archive::StoredRangeObject;
 use crate::manual_mask_range::RangeConfirmWire;
 use crate::mask_overlay::{MaskOverlay, coverage_overlay};
-use crate::{CommitOutcome, EditorService, ServiceError};
+use crate::{CommitOutcome, EditorService, GestureToken, ServiceError};
 
 fn new_entry_id() -> String {
     crate::archive::new_id("portrait-")
 }
 
 impl EditorService {
+    /// 2.7：开一次连续拖动手势。拖动中只更新草稿，松手才推进一个修订。
+    ///
+    /// # Errors
+    /// 无会话或冻结。
+    pub fn begin_portrait_gesture(&self) -> Result<GestureToken, ServiceError> {
+        self.begin_gesture()
+    }
+
+    /// 拖动中把完整按人段写进草稿，不改变确认修订；迟到草稿按令牌隔离。
+    ///
+    /// # Errors
+    /// 令牌失效或段不合法。
+    pub fn draft_portrait(
+        &self,
+        token: GestureToken,
+        segment: PortraitSegment,
+    ) -> Result<(), ServiceError> {
+        self.draft_apply(token, &[crate::gesture::EditPatch::Portrait(Some(segment))])?;
+        Ok(())
+    }
+
+    /// 松手提交末值；同值不改变修订。切人/切图后旧令牌的提交按账本失效。
+    ///
+    /// # Errors
+    /// 令牌失效、段不合法或保存失败。
+    pub fn commit_portrait_gesture(
+        &self,
+        token: GestureToken,
+    ) -> Result<CommitOutcome, ServiceError> {
+        self.draft_commit(token)
+    }
+
+    /// 取消未提交的手势：迟到回执与切方案都不写修订。
+    ///
+    /// # Errors
+    /// 令牌不属于当前会话或账本已冻结。
+    pub fn cancel_portrait_gesture(&self, token: GestureToken) -> Result<(), ServiceError> {
+        self.draft_cancel(token)?;
+        Ok(())
+    }
+
     /// 整体替换按人精修段；`None` 表示移除（回到旧精修槽行为）。
     ///
     /// 段内严格校验在补丁落地前完成，空段归一为缺段。一次调用即一笔历史，
@@ -96,6 +137,36 @@ impl EditorService {
             return Ok(None);
         }
         Ok(Some(lumicraft_core::PortraitBinding::new(bound)))
+    }
+
+    /// 2.6：设置光色肤色保护。`range_object_id` 为空且 `enabled` 为 false 表示关闭；
+    /// 启用但范围为空是"待设置"（不阻碍普通调色，需另行绑定范围对象）。
+    ///
+    /// # Errors
+    /// 光色段不合法、令牌失效或档库冻结。
+    pub fn set_skin_protection(
+        &self,
+        enabled: bool,
+        range_object_id: String,
+    ) -> Result<CommitOutcome, ServiceError> {
+        let doc = self.document().ok_or(ServiceError::NoSession)?;
+        let mut segment = doc
+            .light_color
+            .clone()
+            .unwrap_or_else(lumicraft_core::LightColorSegment::default);
+        segment.skin_protection = Some(lumicraft_core::SkinProtection {
+            enabled,
+            range_object_id,
+        });
+        segment
+            .validate()
+            .map_err(|_| ServiceError::Fault("light_color.skin_protection"))?;
+        let token = self.begin_gesture()?;
+        self.draft_apply(
+            token,
+            &[crate::gesture::EditPatch::LightColor(Some(segment))],
+        )?;
+        self.draft_commit(token)
     }
 
     /// 当前草稿文档与源身份（hex + 尺寸），供范围绑定核对。

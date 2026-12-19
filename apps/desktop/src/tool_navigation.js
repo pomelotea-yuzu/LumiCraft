@@ -1,5 +1,5 @@
 const homeModes = new Set(["style", "layers"]);
-const portraitTools = new Set(["person", "skin", "makeup", "warp", "liquify"]);
+const portraitTools = new Set(["person", "skin", "portrait", "makeup", "warp", "liquify"]);
 
 export function createToolNavigation({
   document: doc, readLocalTool, confirmCrop, expandPanel, setTool, setLocalTool, setPanelMode, fail,

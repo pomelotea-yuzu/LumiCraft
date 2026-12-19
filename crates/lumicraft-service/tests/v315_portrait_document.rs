@@ -187,3 +187,50 @@ fn bad_segment_is_rejected_before_writing() {
     // 没有写入任何按人段。
     assert!(service.document().unwrap().portrait.is_none());
 }
+
+#[test]
+fn gesture_draft_is_invisible_until_commit_and_cancel_discards() {
+    let root = dir("gesture");
+    let (service, _) = fixture_service(&root);
+    let segment = PortraitSegment {
+        version: 1,
+        entries: vec![entry("e1", "p1")],
+    };
+    service.apply_portrait(Some(segment.clone())).unwrap();
+    let rev_before = service.document().unwrap().portrait.clone().unwrap();
+
+    // 开手势，拖动中反复草稿：确认文档不前进。
+    let token = service.begin_portrait_gesture().unwrap();
+    let mut dragged = segment.clone();
+    dragged.find_mut("e1").unwrap().texture.smooth = 0.7;
+    service.draft_portrait(token, dragged.clone()).unwrap();
+    let mid = service.document().unwrap().portrait.clone().unwrap();
+    assert_eq!(
+        mid.find("e1").unwrap().texture.smooth,
+        0.4,
+        "草稿不得改确认文档"
+    );
+
+    // 末值提交：一次推进一个修订。
+    let mut final_drag = dragged.clone();
+    final_drag.find_mut("e1").unwrap().texture.smooth = 0.9;
+    service.draft_portrait(token, final_drag).unwrap();
+    let outcome = service.commit_portrait_gesture(token).unwrap();
+    assert!(outcome.changed());
+    let after = service.document().unwrap().portrait.clone().unwrap();
+    assert_eq!(after.find("e1").unwrap().texture.smooth, 0.9, "末值应生效");
+    assert_ne!(rev_before, after);
+
+    // 取消的手势：草稿被丢弃，确认文档不变。
+    let token2 = service.begin_portrait_gesture().unwrap();
+    let mut cancelled = after.clone();
+    cancelled.find_mut("e1").unwrap().texture.smooth = 0.1;
+    service.draft_portrait(token2, cancelled).unwrap();
+    service.cancel_portrait_gesture(token2).unwrap();
+    let unchanged = service.document().unwrap().portrait.clone().unwrap();
+    assert_eq!(unchanged, after, "取消后确认文档不变");
+    assert!(
+        service.commit_portrait_gesture(token2).is_err(),
+        "取消后令牌失效"
+    );
+}

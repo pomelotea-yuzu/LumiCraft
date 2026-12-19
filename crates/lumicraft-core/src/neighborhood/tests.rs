@@ -400,7 +400,7 @@ fn process_whole(image: &WorkingImage, ops: NeighborhoodOps) -> Vec<[f32; 4]> {
             makeup: None,
             portrait: None,
         },
-        |_| {},
+        |_, _, _| {},
     )
     .unwrap()
 }
@@ -481,7 +481,7 @@ fn a_cancelled_source_stage_stops_before_producing_pixels() {
         makeup: None,
         portrait: None,
     };
-    let error = process_core(&image, core, &stages, |_| {}).unwrap_err();
+    let error = process_core(&image, core, &stages, |_, _, _| {}).unwrap_err();
     assert!(matches!(error, ExecError::Cancelled), "块之间必须可中止");
 
     // 候选之间同样可中止：被叫停时该点按"无供体"旁路。
@@ -492,7 +492,11 @@ fn a_cancelled_source_stage_stops_before_producing_pixels() {
     };
     let resolver = crate::repair::RepairResolver::new(&image, &[spot]).with_cancel(&cancel);
     assert!(resolver.is_cancelled());
-    assert_eq!(resolver.decision(&spot, &|_| {}), None, "停手时不得评分");
+    assert_eq!(
+        resolver.decision(&spot, &|_, _, _| {}),
+        None,
+        "停手时不得评分"
+    );
 }
 
 /// 决策表在一次执行内复用：同一份配置下反复查询拿到同一份供体。
@@ -505,8 +509,8 @@ fn the_decision_table_is_shared_across_blocks_and_bands() {
         radius: 6,
     };
     let resolver = crate::repair::RepairResolver::new(&image, &[spot]);
-    let first = resolver.decision(&spot, &|_| {});
-    let second = resolver.decision(&spot, &|_| {});
+    let first = resolver.decision(&spot, &|_, _, _| {});
+    let second = resolver.decision(&spot, &|_, _, _| {});
     assert_eq!(first, second, "同一执行内决策必须一致");
 }
 
@@ -777,7 +781,7 @@ fn neighborhood_edges_match_independent_truncated_sums_with_alpha() {
                 makeup: None,
                 portrait: None,
             },
-            |_| {},
+            |_, _, _| {},
         )
         .unwrap();
         for row in 0..core.height {

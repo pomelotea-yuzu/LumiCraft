@@ -154,3 +154,41 @@ fn missing_range_object_blocks_preview_fail_closed() {
     let preview = service.export_preview(false);
     assert!(preview.is_err(), "生效条目缺范围对象必须 fail closed");
 }
+
+#[test]
+fn skin_protection_dampens_saturation_in_full_coverage() {
+    let root = dir("protect");
+    let (service, _) = fixture_service(&root);
+    let base = service.export_preview(false).unwrap();
+    let base_rgba = base.rgba.clone();
+
+    // 无保护时提高饱和度的效果。
+    service
+        .set_param("color.saturation", lumicraft_core::ParamValue::F32(1.0))
+        .unwrap();
+    service.commit().unwrap();
+    let saturated = service.export_preview(false).unwrap();
+    let sat_diff = pixel_diff(&base_rgba, &saturated.rgba);
+    assert!(sat_diff > 0, "提高饱和度必须改变像素");
+
+    // 绑定全幅保护范围并启用：受保护区域应回到接近基线的浓淡。
+    let cover = service
+        .paint_portrait_cover(&[full_stroke()], true)
+        .unwrap();
+    service
+        .set_skin_protection(true, cover.object_id.clone())
+        .unwrap();
+    let protected = service.export_preview(false).unwrap();
+    let protected_diff = pixel_diff(&base_rgba, &protected.rgba);
+    assert!(
+        protected_diff < sat_diff,
+        "全保护应减弱饱和度变化（无保护差异 {sat_diff}，保护后 {protected_diff}）"
+    );
+
+    // 关闭保护后回到未保护的浓淡效果。
+    service
+        .set_skin_protection(false, cover.object_id.clone())
+        .unwrap();
+    let restored = service.export_preview(false).unwrap();
+    assert_eq!(restored.rgba, saturated.rgba, "关闭保护后恢复原浓淡效果");
+}

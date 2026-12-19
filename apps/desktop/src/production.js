@@ -192,6 +192,7 @@ import {
   paintCandidatePreview,
 } from "./auto_mask_controller.js";
 import { createSkinController } from "./skin_controller.js";
+import { createPortraitController } from "./portrait_controller.js";
 import { createMakeupController } from "./makeup_controller.js";
 import { createWarpController } from "./warp_controller.js";
 import { createWarpProjector, warpActive } from "./warp_projection.js";
@@ -726,6 +727,7 @@ const readEditorContext = () => ({
   workspaceState: state.workspaceState,
   sessionToken: state.sessionToken,
   skinSlot: current()?.skin ?? null,
+  portraitSegment: current()?.portrait ?? null,
   makeupSlot: current()?.makeup ?? null,
   filmStyle: current()?.film_style ?? null,
   developInfo: state.developInfo ?? null,
@@ -1503,6 +1505,28 @@ const skinController = createSkinController({
     if (state.activationId !== activation || out.revision < state.revision) return false;
     // 精修确认与槽编辑都回传同一修订的权威文档。仅回填修订号会让
     // 下一次 setVisible/syncFromDocument 用旧文档把已确认的槽清空。
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    state.doc = out.document;
+    state.draft = null;
+    void refreshVariantIdentity();
+    syncControlsFrom(state.doc);
+    return true;
+  },
+  requestPreview: () => requestPreview(),
+  refreshStatus: () => refreshStatus(),
+  drawOverlay: () => scheduleOverlay(),
+});
+
+const portraitController = createPortraitController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  status: (text) => status(text),
+  clearError: () => clearError(),
+  fail: (message) => fail(message),
+  applyRevision: (out, activation) => {
+    if (state.activationId !== activation || out.revision < state.revision) return false;
     state.revision = out.revision;
     state.editGeneration = out.renderGeneration;
     state.doc = out.document;
@@ -2312,6 +2336,7 @@ function syncLocalPanel(doc) {
   }
   syncAutoPanel();
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
+  portraitController.setVisible(state.tool === "gradient" && state.localTool === "portrait");
   makeupController.setVisible(state.tool === "gradient" && state.localTool === "makeup");
   refreshDepthBandPanel();
   const warpMode = state.tool === "gradient" && ["warp", "liquify"].includes(state.localTool)
@@ -2339,6 +2364,7 @@ function syncLocalPanel(doc) {
     subject: "本机离线选主体。已有区时只查看或修边；重新识别后需明确「替换」。",
     sky: "本机离线选可见天空。可用「反选」把调整转到补集，再在画布加减修边。",
     skin: "先识别皮肤并显式应用；画布点击落祛瑕点，拖动移动，Alt+点击删除。",
+    portrait: "选中一人后分别调整肤质、肤色与光影；快速精修需明确采用。",
   };
   localHintEl.textContent = hints[state.localTool];
   syncPersonPanel();

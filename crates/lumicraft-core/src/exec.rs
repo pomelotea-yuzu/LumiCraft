@@ -9,7 +9,7 @@
 //! 缩放是工作空间里的盒式面积平均，且对**预乘样本**求值后再还原（选型 §1）——
 //! 直接平均非预乘 RGB 会让透明像素把颜色"白送"进边缘。
 
-use crate::analysis::{AnalysisBinding, AnalysisError, PersonMaskBinding};
+use crate::analysis::{AnalysisBinding, AnalysisError, CoverageMap, PersonMaskBinding};
 use crate::composite::CompositeBinding;
 use crate::curve::CurveOps;
 use crate::document::{CropRect, Framing};
@@ -58,7 +58,12 @@ impl PointOps {
         })
     }
 
-    fn apply(&self, rgb: &mut [f32; 3]) {
+    /// V3-15：点算子。`protection` 为肤色保护权重 0…1。
+    ///
+    /// 白平衡/光调/反差照常施加；自然饱和度与饱和度按现有顺序求完**联合输出**后，
+    /// 再一次性按权重混回这两步之前的值：全保护保留浓淡前，零保护保留联合输出，
+    /// 软边在两者之间过渡。混合只碰浓淡，不跳过其他步骤（审阅 R4）。
+    fn apply_with_protection(&self, rgb: &mut [f32; 3], protection: f32) {
         if let Some(wb) = self.white_balance {
             rgb[0] *= wb[0];
             rgb[1] *= wb[1];
@@ -76,11 +81,21 @@ impl PointOps {
             rgb[1] *= gain;
             rgb[2] *= gain;
         }
+        if self.vibrance.is_none() && self.saturation.is_none() {
+            return;
+        }
+        let before = if protection > 0.0 { Some(*rgb) } else { None };
         if let Some(vibrance) = self.vibrance {
             scale_around(luma(rgb), rgb, vibrance.gain_at(*rgb));
         }
         if let Some(saturation) = self.saturation {
             scale_around(luma(rgb), rgb, saturation.gain());
+        }
+        if let Some(before) = before {
+            let w = protection.clamp(0.0, 1.0);
+            for channel in 0..3 {
+                rgb[channel] = before[channel] * w + rgb[channel] * (1.0 - w);
+            }
         }
     }
 }
@@ -107,6 +122,8 @@ struct SampleStage<'a> {
     local_lut: Option<&'a LocalLutBinding>,
     /// C16：已核对的形变对象；未启用或全中性时为 `None`。
     warp: Option<&'a crate::WarpBinding>,
+    /// V3-15：肤色保护覆盖（已核对）；只减弱自然饱和度与饱和度的联合输出。
+    skin_protection: Option<&'a CoverageMap>,
     #[cfg(test)]
     probe: Option<f32>,
 }
@@ -124,6 +141,7 @@ impl<'a> SampleStage<'a> {
         composite: None,
         local_lut: None,
         warp: None,
+        skin_protection: None,
         #[cfg(test)]
         probe: None,
     };
@@ -144,6 +162,7 @@ impl<'a> SampleStage<'a> {
             composite: config.composite(),
             local_lut: config.local_lut(),
             warp: config.warp(),
+            skin_protection: config.skin_protection(),
             #[cfg(test)]
             probe: config.probe(),
         }
@@ -161,6 +180,7 @@ impl<'a> SampleStage<'a> {
             && self.composite.is_none()
             && self.local_lut.is_none()
             && self.warp.is_none()
+            && self.skin_protection.is_none()
             && {
                 #[cfg(test)]
                 {
@@ -173,11 +193,13 @@ impl<'a> SampleStage<'a> {
             }
     }
 
-    /// 质感之前：点和白平衡/光调/浓淡。
-    fn apply_point(&self, rgb: &mut [f32; 3]) {
-        if let Some(point) = self.point {
-            point.apply(rgb);
-        }
+    /// 主图像素：带肤色保护的完整点算子。按源像素中心取保护权重。
+    fn apply_point_protected(&self, rgb: &mut [f32; 3], sx: u32, sy: u32) {
+        let Some(point) = self.point else { return };
+        let weight = self
+            .skin_protection
+            .map_or(0.0, |coverage| coverage.weight_at_pixel(sx, sy));
+        point.apply_with_protection(rgb, weight);
     }
 
     /// 质感之后、局部增益之前：曲线 → 复合 → 单 LUT → 测试专用色彩步骤 → 外部表 → 颜色混合。
@@ -1511,6 +1533,7 @@ fn execute_composed_with_gain(
             composite: None,
             local_lut: None,
             warp: None,
+            skin_protection: None,
             #[cfg(test)]
             probe: None,
         },
@@ -1792,7 +1815,11 @@ fn take_window(
             let sx = region.x as usize + col;
             let s = &src[col * SAMPLES_PER_PIXEL..col * SAMPLES_PER_PIXEL + SAMPLES_PER_PIXEL];
             let mut rgb = [s[0], s[1], s[2]];
-            stage.apply_point(&mut rgb);
+            stage.apply_point_protected(
+                &mut rgb,
+                u32::try_from(sx).unwrap_or(u32::MAX),
+                u32::try_from(sy).unwrap_or(u32::MAX),
+            );
             stage.apply_color(
                 &mut rgb,
                 u32::try_from(sx).unwrap_or(u32::MAX),
@@ -2406,7 +2433,7 @@ fn take_window_detail(
         .map_err(|_| ExecError::Overflow)?;
     let mut out = vec![0f32; stride * region.height as usize];
     let bounds = (input.width(), input.height());
-    let apply_point = |rgb: &mut [f32; 3]| stage.apply_point(rgb);
+    let apply_point = |rgb: &mut [f32; 3], x: u32, y: u32| stage.apply_point_protected(rgb, x, y);
     for core in neighborhood::block_cores(bounds) {
         let x0 = core.x.max(region.x);
         let y0 = core.y.max(region.y);
@@ -2553,7 +2580,11 @@ fn accumulate_band(
                     let w = ay * ax;
                     // 非预乘 → 点算子 → 曲线 → 颜色混合 → 预乘后平均；局部增益作用在线性工作 RGB，alpha 不变
                     let mut rgb = [s[0], s[1], s[2]];
-                    stage.apply_point(&mut rgb);
+                    stage.apply_point_protected(
+                        &mut rgb,
+                        u32::try_from(abs_x).unwrap_or(u32::MAX),
+                        u32::try_from(abs_y).unwrap_or(u32::MAX),
+                    );
                     stage.apply_color(
                         &mut rgb,
                         u32::try_from(abs_x).unwrap_or(u32::MAX),
@@ -2611,7 +2642,7 @@ fn scale_window_detail(
     let col_spans = spans(window.width, ow);
     let col_of = ScatterMap::build(&col_spans, 0);
     let bounds = (input.width(), input.height());
-    let apply_point = |rgb: &mut [f32; 3]| stage.apply_point(rgb);
+    let apply_point = |rgb: &mut [f32; 3], x: u32, y: u32| stage.apply_point_protected(rgb, x, y);
     let band = fit_band_rows(ow, oh)?;
     let mut start = 0u32;
     while start < oh {
@@ -2799,6 +2830,68 @@ impl ScatterMap {
 
 mod sampling;
 pub(crate) use sampling::*;
+
+#[cfg(test)]
+mod protection_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn saturation_point() -> PointOps {
+        PointOps {
+            saturation: Some(SaturationAdjustment { saturation: 0.5 }),
+            ..PointOps::default()
+        }
+    }
+
+    #[test]
+    fn full_protection_keeps_pre_saturation_value() {
+        let mut rgb = [0.6, 0.3, 0.2];
+        let before = rgb;
+        let point = saturation_point();
+        point.apply_with_protection(&mut rgb, 1.0);
+        assert_eq!(rgb, before, "全保护保留浓淡前的值");
+    }
+
+    #[test]
+    fn zero_protection_keeps_joint_saturation_output() {
+        let mut protected = [0.6, 0.3, 0.2];
+        let mut plain = [0.6, 0.3, 0.2];
+        let point = saturation_point();
+        point.apply_with_protection(&mut protected, 0.0);
+        point.apply_with_protection(&mut plain, 0.0);
+        assert_eq!(protected, plain);
+        assert_ne!(protected, [0.6, 0.3, 0.2], "零保护应改变色度");
+    }
+
+    #[test]
+    fn soft_protection_interpolates_between_the_two() {
+        let base = [0.6, 0.3, 0.2];
+        let point = saturation_point();
+        let mut full = base;
+        point.apply_with_protection(&mut full, 1.0);
+        let mut none = base;
+        point.apply_with_protection(&mut none, 0.0);
+        let mut half = base;
+        point.apply_with_protection(&mut half, 0.5);
+        for channel in 0..3 {
+            let expected = full[channel].midpoint(none[channel]);
+            assert!((half[channel] - expected).abs() < 1e-6, "软边应线性过渡");
+        }
+    }
+
+    #[test]
+    fn protection_does_not_skip_white_balance() {
+        let point = PointOps {
+            white_balance: Some([1.1, 1.0, 0.9]),
+            saturation: Some(SaturationAdjustment { saturation: 0.5 }),
+            ..PointOps::default()
+        };
+        let mut rgb = [0.6, 0.3, 0.2];
+        point.apply_with_protection(&mut rgb, 1.0);
+        assert!((rgb[0] - 0.6 * 1.1).abs() < 1e-6, "白平衡仍生效");
+    }
+}
 
 #[cfg(test)]
 mod tests;

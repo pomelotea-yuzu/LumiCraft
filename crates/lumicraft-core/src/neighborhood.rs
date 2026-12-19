@@ -406,7 +406,7 @@ pub fn process_core(
     image: &WorkingImage,
     core: PixelRegion,
     stages: &SourceStages<'_>,
-    apply_point: impl Fn(&mut [f32; 3]),
+    apply_point: impl Fn(&mut [f32; 3], u32, u32),
 ) -> Result<Vec<[f32; 4]>, ExecError> {
     process_core_dyn(image, core, stages, &apply_point)
 }
@@ -415,7 +415,7 @@ fn process_core_dyn(
     image: &WorkingImage,
     core: PixelRegion,
     stages: &SourceStages<'_>,
-    apply_point: &dyn Fn(&mut [f32; 3]),
+    apply_point: &dyn Fn(&mut [f32; 3], u32, u32),
 ) -> Result<Vec<[f32; 4]>, ExecError> {
     // 块之间可中止：被要求停手时不产出半块像素。
     if stages.is_cancelled() {
@@ -522,7 +522,7 @@ fn apply_repair_stage(
     buffer: &mut BlockBuffer,
     rect: PixelRegion,
     resolver: &RepairResolver<'_>,
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) {
     for y in rect.y..rect.y + rect.height {
         for x in rect.x..rect.x + rect.width {
@@ -558,7 +558,7 @@ fn apply_sampled_repair_stage(
     buffer: &mut BlockBuffer,
     rect: PixelRegion,
     resolver: &crate::sampled_repair::SampledRepairResolver<'_>,
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) {
     for y in rect.y..rect.y + rect.height {
         for x in rect.x..rect.x + rect.width {
@@ -590,7 +590,7 @@ fn apply_skin_stage(
     core: PixelRegion,
     binding: &crate::SkinBinding,
     stages: &SourceStages<'_>,
-    apply_point: &dyn Fn(&mut [f32; 3]),
+    apply_point: &dyn Fn(&mut [f32; 3], u32, u32),
 ) {
     let params = binding.params();
     // 1) 限域点祛瑕：同一不可变输入上按冻结的供体坐标取色，按稳定 ID 顺序叠加。
@@ -746,7 +746,7 @@ fn apply_portrait_stage(
     rect: PixelRegion,
     core: PixelRegion,
     binding: &crate::PortraitBinding,
-    apply_point: &dyn Fn(&mut [f32; 3]),
+    apply_point: &dyn Fn(&mut [f32; 3], u32, u32),
 ) {
     let _ = (image, apply_point); // 恢复笔迹在 2.1 的绑定阶段已烘焙进覆盖；此处只求值。
     // 1) 肤质：对每个有平滑的条目做双尺度积分表，压低斑驳、保留细纹理残差。
@@ -846,7 +846,7 @@ fn post_c08_pixel(
     x: u32,
     y: u32,
     stages: &SourceStages<'_>,
-    apply_point: &dyn Fn(&mut [f32; 3]),
+    apply_point: &dyn Fn(&mut [f32; 3], u32, u32),
 ) -> Option<[f32; 4]> {
     let upstream = SourceStages {
         ops: stages.ops,
@@ -937,7 +937,11 @@ struct BlockBuffer {
 }
 
 impl BlockBuffer {
-    fn load(image: &WorkingImage, rect: PixelRegion, point: &impl Fn(&mut [f32; 3])) -> Self {
+    fn load(
+        image: &WorkingImage,
+        rect: PixelRegion,
+        point: &impl Fn(&mut [f32; 3], u32, u32),
+    ) -> Self {
         let mut pixels = Vec::with_capacity(area(rect));
         for y in rect.y..rect.y + rect.height {
             for x in rect.x..rect.x + rect.width {
@@ -946,7 +950,7 @@ impl BlockBuffer {
                 if source[3] == 0.0 {
                     rgb = [0.0; 3];
                 } else {
-                    point(&mut rgb);
+                    point(&mut rgb, x, y);
                 }
                 pixels.push([rgb[0], rgb[1], rgb[2], source[3]]);
             }

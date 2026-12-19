@@ -822,14 +822,28 @@ impl ImagingSnapshot {
                     if let Some(protection) = &repair.protection {
                         shape(&mut ids, &protection.shape);
                     }
-                    for cover in [&repair.boundary, &repair.protection_cover]
-                        .into_iter()
-                        .flatten()
+                    for cover in [
+                        &repair.boundary,
+                        &repair.protection_cover,
+                        &repair.donor_cover,
+                    ]
+                    .into_iter()
+                    .flatten()
                     {
                         add(&mut ids, &cover.object_id);
                     }
                 }
             }
+        }
+        // V3-15：启用的肤色保护范围对象须随快照解析。
+        if let Some(protection) = self
+            .light_color
+            .as_ref()
+            .and_then(|segment| segment.skin_protection.as_ref())
+            && protection.enabled
+            && !protection.range_object_id.is_empty()
+        {
+            add(&mut ids, &protection.range_object_id);
         }
         ids
     }
@@ -1571,6 +1585,8 @@ pub struct ImageRecipe {
     /// V3-11：已核对的固定颜色／亮度范围对象，供手动蒙版求值器注入；
     /// 仅被实际引用（局部光色或 LUT 范围）的对象才在此装配。
     range_bindings: Vec<crate::manual_mask::RangeBinding>,
+    /// V3-15：肤色保护覆盖（从 `range_bindings` 按光色段引用解析）；缺对象为 `None`。
+    skin_protection: Option<crate::CoverageMap>,
     /// C19：已核对的合成绑定；停用或空栈时为 `None`，旧路径不变。
     composition: Option<crate::CompositionBinding>,
     /// C20：从快照胶片段派生的可执行算子（含颗粒种子）；无有效分量时 `None`。

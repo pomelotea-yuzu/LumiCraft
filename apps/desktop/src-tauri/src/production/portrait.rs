@@ -37,6 +37,75 @@ pub struct PortraitPaintReq {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PortraitGestureReq {
+    pub token: lumicraft_service::GestureToken,
+    pub segment: PortraitSegment,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitTokenReq {
+    pub token: lumicraft_service::GestureToken,
+}
+
+#[tauri::command]
+pub fn prod_portrait_gesture_begin(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let token = state
+        .service
+        .begin_portrait_gesture()
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "token": token }))
+}
+
+#[tauri::command]
+pub fn prod_portrait_gesture_draft(
+    state: State<'_, ProdState>,
+    req: PortraitGestureReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    state
+        .service
+        .draft_portrait(req.token, req.segment)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "draft": "portrait" }))
+}
+
+#[tauri::command]
+pub fn prod_portrait_gesture_commit(
+    state: State<'_, ProdState>,
+    req: PortraitTokenReq,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .service
+        .commit_portrait_gesture(req.token)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "revision": outcome.revision(),
+        "changed": outcome.changed(),
+        "document": document_json(outcome_document(&outcome)),
+    }))
+}
+
+#[tauri::command]
+pub fn prod_portrait_gesture_cancel(
+    state: State<'_, ProdState>,
+    req: PortraitTokenReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .cancel_portrait_gesture(req.token)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "cancelled": true }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PortraitOverlayReq {
     pub entry_id: String,
     #[serde(default)]
@@ -106,6 +175,36 @@ pub fn prod_portrait_paint_cover(
         .paint_portrait_cover(&req.strokes, req.protection)
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(confirmed).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkinProtectionReq {
+    pub enabled: bool,
+    #[serde(default)]
+    pub range_object_id: String,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V3-15/2.6：设置或关闭光色肤色保护。
+#[tauri::command]
+pub fn prod_skin_protection_set(
+    state: State<'_, ProdState>,
+    req: SkinProtectionReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let outcome = state
+        .service
+        .set_skin_protection(req.enabled, req.range_object_id)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "revision": outcome.revision(),
+        "changed": outcome.changed(),
+        "document": document_json(outcome_document(&outcome)),
+    }))
 }
 
 #[tauri::command]

@@ -231,7 +231,7 @@ impl<'a> RepairResolver<'a> {
     pub fn decision(
         &self,
         spot: &RepairSpot,
-        apply_point: &impl Fn(&mut [f32; 3]),
+        apply_point: &impl Fn(&mut [f32; 3], u32, u32),
     ) -> Option<RepairDecision> {
         if let Some(cached) = self.cache.borrow().get(&spot.id) {
             return *cached;
@@ -300,7 +300,7 @@ pub fn repair_weight(spot: &RepairSpot, x: f32, y: f32) -> f32 {
 pub fn decide_spot(
     image: &WorkingImage,
     spot: &RepairSpot,
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) -> Option<RepairDecision> {
     let r = spot.radius as f32;
     let mut best: Option<(f32, RepairDecision)> = None;
@@ -343,7 +343,7 @@ fn score_candidate(
     spot: &RepairSpot,
     donor: GradientEnd,
     radius: f32,
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) -> Option<(f32, [f32; 3])> {
     // 足迹外加至多 1 源像素的对比环。
     let ring_radius = radius + 1.0;
@@ -394,7 +394,7 @@ fn score_candidate(
 fn sample_centre(
     image: &WorkingImage,
     center: GradientEnd,
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) -> Option<[f32; 3]> {
     let x = center.x.floor();
     let y = center.y.floor();
@@ -410,7 +410,7 @@ fn sample_centre(
         return None;
     }
     let mut rgb = [px[0], px[1], px[2]];
-    apply_point(&mut rgb);
+    apply_point(&mut rgb, x, y);
     Some(rgb)
 }
 
@@ -426,7 +426,7 @@ fn sample_ring(
     center: GradientEnd,
     radius: f32,
     direction: [f32; 2],
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) -> Option<[f32; 3]> {
     let x = (center.x + direction[0] * radius).floor();
     let y = (center.y + direction[1] * radius).floor();
@@ -442,7 +442,7 @@ fn sample_ring(
         return None;
     }
     let mut rgb = [px[0], px[1], px[2]];
-    apply_point(&mut rgb);
+    apply_point(&mut rgb, x, y);
     Some(rgb)
 }
 
@@ -461,7 +461,7 @@ pub fn donor_color(
     decision: &RepairDecision,
     x: u32,
     y: u32,
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) -> Option<[f32; 3]> {
     // 目标像素中心相对修补中心的偏移，平移到供体中心。
     let dx = (x as f32 + 0.5) - spot.center.x;
@@ -480,7 +480,7 @@ pub fn donor_color(
         return None;
     }
     let mut rgb = [px[0], px[1], px[2]];
-    apply_point(&mut rgb);
+    apply_point(&mut rgb, sx, sy);
     Some([
         rgb[0] + decision.delta[0],
         rgb[1] + decision.delta[1],
@@ -667,10 +667,11 @@ mod tests {
                     if weight <= 0.0 {
                         continue;
                     }
-                    let Some(decision) = resolver.decision(spot, &|_| {}) else {
+                    let Some(decision) = resolver.decision(spot, &|_, _, _| {}) else {
                         continue;
                     };
-                    let Some(donor) = donor_color(image, spot, &decision, x, y, &|_| {}) else {
+                    let Some(donor) = donor_color(image, spot, &decision, x, y, &|_, _, _| {})
+                    else {
                         continue;
                     };
                     for channel in 0..3 {
@@ -764,8 +765,8 @@ mod tests {
         let first = spot(1, 45.5, 60.5, 10);
         let second = spot(2, 55.5, 60.5, 10);
         let resolver = RepairResolver::new(&image, &[first, second]);
-        let donor_first = resolver.decision(&first, &|_| {}).unwrap();
-        let donor_second = resolver.decision(&second, &|_| {}).unwrap();
+        let donor_first = resolver.decision(&first, &|_, _, _| {}).unwrap();
+        let donor_second = resolver.decision(&second, &|_, _, _| {}).unwrap();
         let sample = |decision: &super::RepairDecision| {
             image
                 .pixel(decision.donor.x as u32, decision.donor.y as u32)
@@ -794,8 +795,8 @@ mod tests {
         let image = dotted_field(60, 60, (30, 30));
         let resolver = RepairResolver::new(&image, &[spot(1, 30.5, 30.5, 8)]);
         let spot = spot(1, 30.5, 30.5, 8);
-        let first = resolver.decision(&spot, &|_| {});
-        let second = resolver.decision(&spot, &|_| {});
+        let first = resolver.decision(&spot, &|_, _, _| {});
+        let second = resolver.decision(&spot, &|_, _, _| {});
         assert_eq!(first, second, "同一执行内的决策必须复用");
     }
 }

@@ -425,6 +425,19 @@ pub struct LightColorSegment {
     pub grading: Option<ColorGrading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monochrome: Option<MonochromeMix>,
+    /// V3-15：独立肤色保护。只减弱自然饱和度与饱和度的联合效果，其他调整照常。
+    /// 照片专属，不进预设/跨片粘贴/同步。范围对象本体在档库，这里只存引用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_protection: Option<SkinProtection>,
+}
+
+/// V3-15：光色肤色保护设置。启用且范围对象可核对时才生效。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkinProtection {
+    pub enabled: bool,
+    /// 已确认的皮肤保护范围对象 ID；空表示尚未设置（待设置，不阻碍普通调色）。
+    pub range_object_id: String,
 }
 
 impl Default for LightColorSegment {
@@ -436,6 +449,7 @@ impl Default for LightColorSegment {
             split: None,
             grading: None,
             monochrome: None,
+            skin_protection: None,
         }
     }
 }
@@ -471,6 +485,11 @@ impl LightColorSegment {
                 .monochrome
                 .as_ref()
                 .is_none_or(MonochromeMix::is_neutral)
+            // V3-15：启用的肤色保护是照片专属设置，即使浓淡全中性也不是空段。
+            && self
+                .skin_protection
+                .as_ref()
+                .is_none_or(|protection| !protection.enabled)
     }
 
     /// 把等价写法归一：单位明度曲线与中性子段落回缺字段。调用方据此回落 schema。

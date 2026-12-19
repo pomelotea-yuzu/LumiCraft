@@ -157,7 +157,7 @@ pub use light_color::{
     GradeBand, HUE_SHIFT_MAX_DEG, LIGHT_COLOR_DOCUMENT_SCHEMA_VERSION, LIGHT_COLOR_ENGINE_VERSION,
     LIGHT_COLOR_OPERATOR_VERSION, LIGHT_COLOR_SEGMENT_VERSION, LightColorError,
     LightColorGroupKind, LightColorGroups, LightColorSegment, MIX_DEFAULT_MILLI, MIX_MAX_MILLI,
-    MIX_MIN_MILLI, MonochromeMix, SPLIT_SOFTNESS_MAX_DEG, SPLIT_WIDTH_MAX_DEG,
+    MIX_MIN_MILLI, MonochromeMix, SPLIT_SOFTNESS_MAX_DEG, SPLIT_WIDTH_MAX_DEG, SkinProtection,
 };
 pub use light_color_patch::{LightColorPatchParts, keys as light_color_keys};
 pub use local::{

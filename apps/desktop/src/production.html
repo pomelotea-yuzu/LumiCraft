@@ -632,6 +632,7 @@
             <button data-local-tool="depth">深度区间</button>
             <button data-local-tool="sky">选择天空</button>
             <button data-local-tool="skin">肤质</button>
+            <button data-local-tool="portrait">逐人精修</button>
             <button data-local-tool="makeup">美妆</button>
             <button data-local-tool="warp">自动几何</button>
             <button data-local-tool="liquify">手动液化</button>
@@ -797,6 +798,33 @@
             </div>
             <div id="skin-spots" role="listbox" aria-label="祛瑕点"></div>
             <p class="tool-hint" id="skin-status">先确认人物范围，再离线识别皮肤；候选不会改动照片。</p>
+          </div>
+          <div id="portrait-controls" hidden>
+            <div id="portrait-entries" role="listbox" aria-label="逐人精修条目"></div>
+            <div class="tool-row">
+              <button id="portrait-toggle" type="button">停用</button>
+              <button id="portrait-quick" type="button">快速精修</button>
+              <button id="portrait-quick-apply" type="button" disabled>采用草稿</button>
+              <button id="portrait-quick-cancel" type="button" disabled>取消草稿</button>
+            </div>
+            <div class="tool-row">
+              <label>柔肤 <input id="portrait-smooth" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-smooth-out">0.00</output></label>
+              <label>均匀 <input id="portrait-even" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-even-out">0.00</output></label>
+              <label>减红 <input id="portrait-red" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-red-out">0.00</output></label>
+              <label>冷暖 <input id="portrait-warm" type="range" min="-1" max="1" step="0.05" value="0" /><output id="portrait-warm-out">0.00</output></label>
+            </div>
+            <div class="tool-row">
+              <label>脸颈 <input id="portrait-neck" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-neck-out">0.00</output></label>
+              <label>眼下 <input id="portrait-under-eye" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-under-eye-out">0.00</output></label>
+              <label>油光 <input id="portrait-shine" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-shine-out">0.00</output></label>
+              <label>明暗 <input id="portrait-detail" type="range" min="0" max="1" step="0.05" value="0" /><output id="portrait-detail-out">0.00</output></label>
+            </div>
+            <div class="tool-row">
+              <button id="portrait-reset-texture" type="button">复位肤质</button>
+              <button id="portrait-reset-tone" type="button">复位肤色</button>
+              <button id="portrait-reset-light" type="button">复位光影</button>
+            </div>
+            <p class="tool-hint" id="portrait-status">在「人物」确认范围后，用逐人精修分别调整肤质、肤色与光影。快速精修需明确采用。</p>
           </div>
           <div id="makeup-controls" hidden>
             <div class="tool-row">

@@ -283,14 +283,14 @@ fn sample_b_pixel(
     image: &WorkingImage,
     x: u32,
     y: u32,
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) -> Option<[f32; 3]> {
     let px = image.pixel(x, y)?;
     if px[3] == 0.0 {
         return None;
     }
     let mut rgb = [px[0], px[1], px[2]];
-    apply_point(&mut rgb);
+    apply_point(&mut rgb, x, y);
     Some(rgb)
 }
 
@@ -345,7 +345,7 @@ fn donor_footprint_valid(index: usize, center: GradientEnd, ranges: &RangeLookup
 fn sample_b_bilinear(
     image: &WorkingImage,
     center: GradientEnd,
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) -> ([f32; 3], f32) {
     let fx = center.x - 0.5;
     let fy = center.y - 0.5;
@@ -526,7 +526,7 @@ impl<'a> SampledRepairResolver<'a> {
         x: u32,
         y: u32,
         current: [f32; 3],
-        apply_point: &impl Fn(&mut [f32; 3]),
+        apply_point: &impl Fn(&mut [f32; 3], u32, u32),
     ) -> [f32; 3] {
         if self.is_cancelled() {
             return current;
@@ -576,7 +576,7 @@ fn apply_sampled(
     px: f32,
     py: f32,
     rgb: &mut [f32; 3],
-    apply_point: &impl Fn(&mut [f32; 3]),
+    apply_point: &impl Fn(&mut [f32; 3], u32, u32),
 ) {
     if !repair.enabled || !repair.complete || repair.strength <= 0.0 {
         return;
@@ -902,8 +902,8 @@ mod tests {
     use crate::work::WorkingImage;
     use crate::{AutoCoverRef, SAMPLED_REPAIR_OPERATOR_VERSION};
 
-    fn identity() -> fn(&mut [f32; 3]) {
-        |_: &mut [f32; 3]| {}
+    fn identity() -> fn(&mut [f32; 3], u32, u32) {
+        |_: &mut [f32; 3], _: u32, _: u32| {}
     }
 
     fn flat(w: u32, h: u32, value: f32) -> WorkingImage {
