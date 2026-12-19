@@ -90,6 +90,7 @@ pub mod patch;
 pub mod person;
 pub mod person_parts;
 pub mod portrait;
+pub mod portrait_features;
 pub mod preset;
 pub mod preset_convert;
 mod preset_flow;
@@ -4368,6 +4369,33 @@ fn observed_document(candidate: &EditDocument, observation: Observation) -> Edit
                         Observation::PortraitToneBefore => entry.tone_enabled = false,
                         Observation::PortraitLightBefore => entry.light_enabled = false,
                         Observation::PortraitAllBefore => entry.enabled = false,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            observed
+        }
+        // V3-16 · 五官/头发/妆容三组对照：只旁路 features 段对应组，保留 V3-15 精修、
+        // 其余组与其他效果。组开关关保留参数，不写档库、不进历史。
+        Observation::FeatureFacialBefore
+        | Observation::FeatureHairBefore
+        | Observation::FeatureCosmeticBefore
+        | Observation::FeatureAllBefore => {
+            let mut observed = candidate.clone();
+            if let Some(segment) = observed.portrait.as_mut() {
+                for entry in &mut segment.entries {
+                    let Some(features) = entry.features.as_mut() else {
+                        continue;
+                    };
+                    match observation {
+                        Observation::FeatureFacialBefore => features.facial_enabled = false,
+                        Observation::FeatureHairBefore => features.hair_enabled = false,
+                        Observation::FeatureCosmeticBefore => features.cosmetic_enabled = false,
+                        Observation::FeatureAllBefore => {
+                            features.facial_enabled = false;
+                            features.hair_enabled = false;
+                            features.cosmetic_enabled = false;
+                        }
                         _ => unreachable!(),
                     }
                 }

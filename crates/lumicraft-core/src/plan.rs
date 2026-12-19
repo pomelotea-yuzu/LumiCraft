@@ -117,6 +117,7 @@ impl ImageVersions {
                 | crate::SAMPLED_REPAIR_ENGINE_VERSION
                 | crate::AUTO_SELECT_ENGINE_VERSION
                 | crate::PORTRAIT_ENGINE_VERSION
+                | crate::FEATURES_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -190,6 +191,9 @@ impl ImageVersions {
             crate::PORTRAIT_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::PORTRAIT_ENGINE_VERSION
             }
+            crate::FEATURES_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::FEATURES_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -201,7 +205,13 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.portrait.is_some() {
+            if document
+                .portrait
+                .as_ref()
+                .is_some_and(|seg| seg.entries.iter().any(|entry| entry.features.is_some()))
+            {
+                crate::FEATURES_ENGINE_VERSION.to_string()
+            } else if document.portrait.is_some() {
                 crate::PORTRAIT_ENGINE_VERSION.to_string()
             } else if document
                 .manual_masks

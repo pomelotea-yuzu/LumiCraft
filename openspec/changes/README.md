@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-16 · 五官细节、头发与妆容](2026-12-19-refine-portrait-features-hair-and-makeup/proposal.md) · 按人和部位确认覆盖，独立处理左右眼、唇纹、牙齿、头发及妆容。支持手绘和保护，以及按版本续修和出片。
+无。
 
 ## 已归档
+
+- [V3-16 · 五官细节、头发与妆容](archive/2026-12-19-refine-portrait-features-hair-and-makeup/proposal.md) · 按人和部位确认覆盖，独立处理左右眼、唇纹、牙齿、头发及妆容。支持手绘和保护，以及按版本续修和出片。新增段按稳定项 ID 存版本，默认旁路、未确认范围待设置不影响出片，已确认依赖失联时整项受阻；核心求值、绑定、同步隔离、备份恢复与 fail-closed 已取证。自动候选派生与真机 GUI 逐项走查未在本轮完成，如实标注见[交接](archive/2026-12-19-refine-portrait-features-hair-and-makeup/HANDOFF.md)与[任务](archive/2026-12-19-refine-portrait-features-hair-and-makeup/tasks.md)。
 
 - [V3-15 · 人像肤质、肤色与光影](archive/2026-12-19-refine-portrait-skin-and-light/proposal.md) · 逐人确认皮肤与子区范围，分别调节肤质/肤色/光影并单项停用复位；供体足迹越界 fail closed，快速精修需主动确认，连续拖动松手落一步。新增文档段按稳定条目 ID 存版本，旧精修槽兼容；强度可逐版本同步但不带人物/范围身份，照片专属肤色保护不跨图。核心求值、服务往返、同步隔离、备份恢复与冻结出片已取证；真机 GUI 自动化受 WebView 控件 AX 可见性限制，保留截图与脚本供肉眼验收，详见[交接](archive/2026-12-19-refine-portrait-skin-and-light/HANDOFF.md)与[任务](archive/2026-12-19-refine-portrait-skin-and-light/tasks.md)。
 

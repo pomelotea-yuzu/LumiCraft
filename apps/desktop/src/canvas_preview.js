@@ -149,6 +149,15 @@ export function createCanvasPreview({
         origin: { x: region.x, y: region.y },
       };
     }
+    // V3-16 · 五官/头发/妆容三组前后对照：沿当前视图几何，observe 换成 features 旁路配方。
+    if (state.featureCompare) {
+      const observe = `features:${state.featureCompare}`;
+      if (state.view === "full100") {
+        const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
+        return { mode: "full100", observe, composition, grid: { width: region.width, height: region.height }, origin: { x: region.x, y: region.y } };
+      }
+      return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
+    }
     // V3-15 补齐 · 人像单项/整人前后对照：沿用当前视图几何，只把 observe 换成
     // 临时旁路配方；composition 仍取 after（人像以外的全局/局部/调色照常）。
     if (state.portraitCompare) {

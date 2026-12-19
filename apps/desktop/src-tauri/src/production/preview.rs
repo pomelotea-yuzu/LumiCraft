@@ -515,6 +515,11 @@ fn prod_preview_blocking(
         _ if req.observe == "portrait:tone" => Observation::PortraitToneBefore,
         _ if req.observe == "portrait:light" => Observation::PortraitLightBefore,
         _ if req.observe == "portrait:all" => Observation::PortraitAllBefore,
+        // V3-16 · 五官/头发/妆容三组前后对照（临时旁路，不改档库）。
+        _ if req.observe == "features:facial" => Observation::FeatureFacialBefore,
+        _ if req.observe == "features:hair" => Observation::FeatureHairBefore,
+        _ if req.observe == "features:cosmetic" => Observation::FeatureCosmeticBefore,
+        _ if req.observe == "features:all" => Observation::FeatureAllBefore,
         _ => Observation::After,
     };
     // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，

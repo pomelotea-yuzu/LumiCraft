@@ -242,3 +242,74 @@ pub fn prod_portrait_blemish_suggest(
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(wire).map_err(|e| e.to_string())
 }
+
+// ---------- V3-16 · 五官细节、头发与妆容 ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureBindReq {
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub person_object_id: String,
+    pub label: String,
+    pub object_id: String,
+    #[serde(default)]
+    pub protection: bool,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V3-16：手绘人物首部位建档，或把范围绑定到已有条目的指定部位。
+#[tauri::command]
+pub fn prod_feature_bind_range(
+    state: State<'_, ProdState>,
+    req: FeatureBindReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .bind_feature_range(
+            &req.entry_id,
+            &req.person_object_id,
+            &req.label,
+            &req.object_id,
+            req.protection,
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureOverlayReq {
+    pub entry_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// V3-16：渲染某条某部位的覆盖。
+#[tauri::command]
+pub fn prod_feature_overlay(
+    state: State<'_, ProdState>,
+    req: FeatureOverlayReq,
+) -> Result<serde_json::Value, String> {
+    let overlay = state
+        .service
+        .feature_overlay(&req.entry_id, &req.label, &req.mode)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(overlay).map_err(|e| e.to_string())
+}
+
+/// V3-16：部位依赖诊断（待设置 / 正常 / 成片受阻）。
+#[tauri::command]
+pub fn prod_feature_diagnostics(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let wire = state
+        .service
+        .feature_diagnostics()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}

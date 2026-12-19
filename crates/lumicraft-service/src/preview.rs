@@ -46,6 +46,11 @@ pub enum Observation {
     PortraitToneBefore,
     PortraitLightBefore,
     PortraitAllBefore,
+    /// V3-16 · 五官/头发/妆容三组前后对照：临时旁路对应组，不改档库、不进历史。
+    FeatureFacialBefore,
+    FeatureHairBefore,
+    FeatureCosmeticBefore,
+    FeatureAllBefore,
 }
 
 impl Observation {
@@ -60,6 +65,10 @@ impl Observation {
             Self::PortraitToneBefore => "portrait:tone",
             Self::PortraitLightBefore => "portrait:light",
             Self::PortraitAllBefore => "portrait:all",
+            Self::FeatureFacialBefore => "features:facial",
+            Self::FeatureHairBefore => "features:hair",
+            Self::FeatureCosmeticBefore => "features:cosmetic",
+            Self::FeatureAllBefore => "features:all",
         }
     }
 }

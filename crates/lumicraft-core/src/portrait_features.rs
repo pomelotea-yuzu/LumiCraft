@@ -908,7 +908,16 @@ pub fn binding_from_features_ranges(
         if range.samples().is_empty() {
             return Err(AnalysisError::RangeObjectMismatch);
         }
-        let protection = item.protection_id().and_then(find);
+        // 已确认的保护对象缺失也必须 fail closed（设计 §5），不能静默当无保护。
+        let protection = item
+            .protection_id()
+            .map(|id| find(id).ok_or(AnalysisError::MissingRangeObject))
+            .transpose()?;
+        if let Some(protection) = &protection
+            && protection.samples().is_empty()
+        {
+            return Err(AnalysisError::RangeObjectMismatch);
+        }
         items.push(BoundFeature {
             label: label.to_string(),
             item_id: item.item_id().to_string(),
@@ -1282,7 +1291,7 @@ mod tests {
                     range_object_id: Some(range_id.to_string()),
                     protection_object_id: protection.map(str::to_string),
                     params: p,
-                })
+                });
             }
             FeatureValues::Lip(p) => {
                 f.facial.lips = Some(FeatureItem {
@@ -1291,7 +1300,7 @@ mod tests {
                     range_object_id: Some(range_id.to_string()),
                     protection_object_id: protection.map(str::to_string),
                     params: p,
-                })
+                });
             }
             _ => {}
         }
@@ -1342,6 +1351,18 @@ mod tests {
         let before = px;
         mix_pixel(&binding, &mut px, 8, 8);
         assert_eq!(px, before, "全保护位置必须精确旁路");
+    }
+
+    #[test]
+    fn missing_confirmed_protection_fails_closed() {
+        let mut f = PortraitFeatures::default();
+        let mut item = eye();
+        item.range_object_id = Some("confirmed-range".to_string());
+        item.protection_object_id = Some("lost-protection".to_string());
+        f.facial.left_eye = Some(item);
+        // 范围存在但保护对象缺失 → 整项不可求值（成片受阻）。
+        let ranges = [coverage("confirmed-range", 1.0)];
+        assert!(binding_from_features_ranges(Some(&f), &ranges).is_err());
     }
 
     #[test]

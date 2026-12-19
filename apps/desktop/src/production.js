@@ -193,6 +193,7 @@ import {
 } from "./auto_mask_controller.js";
 import { createSkinController } from "./skin_controller.js";
 import { createPortraitController } from "./portrait_controller.js";
+import { createPortraitFeaturesController } from "./portrait_features_controller.js";
 import { createMakeupController } from "./makeup_controller.js";
 import { createWarpController } from "./warp_controller.js";
 import { createWarpProjector, warpActive } from "./warp_projection.js";
@@ -523,6 +524,7 @@ const state = {
   // V3-15 补齐 · 人像单项/整人前后对照：空=不旁路；否则 texture/tone/light/all。
   // 只是送显观察配方，不改档库、不进历史；切工具/离面板时清空。
   portraitCompare: "",
+  featureCompare: "",
   // 服务侧离页冻结的权威回显：取消离页只解这一成因，不顺手解开「前」。
   serviceFrozen: false,
   tool: "view",
@@ -1555,6 +1557,33 @@ const portraitController = createPortraitController({
   setFull100: () => { void setView("full100"); },
 });
 
+// V3-16 · 五官/头发/妆容控制器：复用 V3-15 整段手势与 revision 结算。
+const portraitFeaturesController = createPortraitFeaturesController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  status: (text) => status(text),
+  fail: (message) => fail(message),
+  applyRevision: (out, activation) => {
+    if (state.activationId !== activation || out.revision < state.revision) return false;
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    state.doc = out.document;
+    state.draft = null;
+    void refreshVariantIdentity();
+    syncControlsFrom(state.doc);
+    return true;
+  },
+  requestPreview: () => requestPreview(),
+  readCompare: () => state.featureCompare ?? "",
+  setCompare: (group) => {
+    state.featureCompare = group;
+    void requestPreview();
+  },
+  readSelectedId: () => portraitController.selectedId(),
+  openRepairTool: () => { void setTool("repair"); },
+});
+
 const makeupController = createMakeupController({
   document,
   invoke,
@@ -2352,6 +2381,7 @@ function syncLocalPanel(doc) {
   syncAutoPanel();
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
   portraitController.setVisible(state.tool === "gradient" && state.localTool === "portrait");
+  portraitFeaturesController.setVisible(state.tool === "gradient" && state.localTool === "portrait");
   makeupController.setVisible(state.tool === "gradient" && state.localTool === "makeup");
   refreshDepthBandPanel();
   const warpMode = state.tool === "gradient" && ["warp", "liquify"].includes(state.localTool)
