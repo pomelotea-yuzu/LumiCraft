@@ -536,6 +536,36 @@ pub fn prod_range_candidate_preview(
 /// 生成命名蒙版的最终覆盖权重预览（V3-11 黑白/彩色覆盖显示）。
 /// 返回紧凑 RGBA 与网格尺寸；与成像共用 CompiledMasks 求值器。
 #[tauri::command]
+pub fn prod_paint_mask_protection(
+    state: State<'_, ProdState>,
+    mask_id: u32,
+    stroke: lumicraft_core::BrushStroke,
+    activation: u64,
+) -> Result<serde_json::Value, String> {
+    let object = state
+        .service
+        .paint_mask_protection(mask_id, &stroke, activation)
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(object).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn prod_freeze_mask_for_repair(
+    state: State<'_, ProdState>,
+    mask_id: u32,
+    activation: u64,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(activation))
+        .map_err(|error| state.fail(error))?;
+    let object = state
+        .service
+        .freeze_mask_for_repair(mask_id)
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(object).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub fn prod_mask_overlay(
     state: State<'_, ProdState>,
     mode: Option<String>,

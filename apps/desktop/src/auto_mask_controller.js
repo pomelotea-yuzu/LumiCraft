@@ -154,14 +154,20 @@ export function createAutoMaskController({ invoke, applyPatches, current, status
   }
 
   // V3-14/2.2：点选物体。候选只存所见 key + 实例摘要，落点由画布映射后传入。
-  const object = { detection: null, hit: null, busy: false };
+  const object = { detection: null, hit: null, overlay: null, busy: false };
+  let objectGeneration = 0;
+  let hitGeneration = 0;
 
   async function detectObjects() {
     if (object.busy) return null;
+    const generation = ++objectGeneration;
+    object.overlay = null;
     object.busy = true;
     status("正在本机分离前景实例…");
     try {
-      object.detection = await invoke("prod_auto_object_detect");
+      const detection = await invoke("prod_auto_object_detect");
+      if (generation !== objectGeneration) return null;
+      object.detection = detection;
       object.hit = null;
       status(
         object.detection?.instances?.length
@@ -170,27 +176,37 @@ export function createAutoMaskController({ invoke, applyPatches, current, status
       );
       return object.detection;
     } catch (error) {
+      if (generation !== objectGeneration) return null;
       object.detection = null;
       object.hit = null;
       status(error?.message ?? String(error));
       return null;
     } finally {
-      object.busy = false;
+      if (generation === objectGeneration) object.busy = false;
     }
   }
 
   /** 在所见候选上按 S 坐标落点命中；重复点同一处循环改选。 */
   async function hitObject(x, y) {
     if (!object.detection?.key) return null;
+    const generation = objectGeneration;
+    const pick = ++hitGeneration;
     try {
       const hit = await invoke("prod_auto_object_hit", {
         req: { x, y, current: object.hit, seen: object.detection.key },
       });
+      if (generation !== objectGeneration || pick !== hitGeneration) return null;
       object.hit = hit;
+      object.overlay = null;
       status(hit == null ? "只命中背景，换一处点或手绘细分。" : `已选中第 ${hit + 1} 件。`);
+      if (hit != null) {
+        const overlay = await invoke("prod_auto_object_overlay", { req: { hit, seen: object.detection.key } });
+        if (generation !== objectGeneration || pick !== hitGeneration) return null;
+        object.overlay = overlay;
+      }
       return hit;
     } catch (error) {
-      status(error?.message ?? String(error));
+      if (generation === objectGeneration) status(error?.message ?? String(error));
       return null;
     }
   }
@@ -198,23 +214,29 @@ export function createAutoMaskController({ invoke, applyPatches, current, status
   /** 确认命中实例成 auto_object 范围对象，返回引用供挂到命名蒙版。 */
   async function confirmObject() {
     if (!object.detection?.key || object.hit == null) return null;
+    const generation = objectGeneration;
     try {
       const confirmed = await invoke("prod_auto_object_confirm", {
         req: { hit: object.hit, seen: object.detection.key },
       });
+      if (generation !== objectGeneration) return null;
       status("已应用所选物体。");
       object.detection = null;
       object.hit = null;
+      object.overlay = null;
       return confirmed;
     } catch (error) {
-      status(error?.message ?? String(error));
+      if (generation === objectGeneration) status(error?.message ?? String(error));
       return null;
     }
   }
 
   function cancelObjects() {
+    ++objectGeneration;
+    object.busy = false;
     object.detection = null;
     object.hit = null;
+    object.overlay = null;
     status("已放弃点选候选。");
   }
 

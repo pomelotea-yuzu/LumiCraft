@@ -11,7 +11,7 @@
 | [第三块 · UI 与交互](#第三块-ui-与交互) | ✅ 以新版 V3 可交互原型为设计基准 |
 | [第四块 · 画质与算法](#第四块-画质与算法) | ✅ 已明确 [RAW 显影起点](#41-raw-显影起点)、[基础画质](#42-显影与细节恢复)，[其余 15 项](#第四块画质取舍)按建议纳入规划 |
 | [第五块 · 性能与技术架构](#第五块-性能与技术架构) | ✅ [13 项规划决定](#第五块性能与架构取舍)已明确，性能目标和画布选型待实测 |
-| [第六块 · Change 规划](../engineering/v3-change-plan.md) | V3-01 至 14、UI05 及 [FIX09 · 自动蒙版与批量同步修复](../../openspec/changes/archive/2026-12-19-fix-automatic-masks-and-batch-sync/proposal.md)已归档。下一阶段进入 V3-15，15–27 保持草案（同步另建版本决策仍挂账） |
+| [第六块 · Change 规划](../engineering/v3-change-plan.md) | V3-01 至 14、UI05 及 [FIX09 · 自动蒙版与批量同步修复](../../openspec/changes/archive/2026-12-19-fix-automatic-masks-and-batch-sync/proposal.md)已归档。同步另建版本、纯选片参考、同文件多版本目标与同批重试已接通，验证范围见 FIX09 任务。15–27 保持草案 |
 
 后续按模块一次列齐待讨论的问题，确认后更新对应模块和进度。具体设计留到对应 Change。实际进度见[活动提案](../../openspec/changes/README.md#活动提案)。
 

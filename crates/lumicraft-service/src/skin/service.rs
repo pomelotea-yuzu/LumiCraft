@@ -9,8 +9,8 @@ use super::{
 use crate::archive::StoredRangeObject;
 use crate::manual_mask_range::RangeConfirmWire;
 use lumicraft_core::{
-    AUTO_REGION_RULE_VERSION, AutoSelectKind, CoverageRect, RANGE_GEOMETRY_VERSION,
-    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef,
+    AUTO_REGION_RULE_VERSION, AutoSelectKind, RANGE_GEOMETRY_VERSION, RANGE_OBJECT_SCHEMA_VERSION,
+    RangeKind, RangeObjectRef,
 };
 
 impl EditorService {
@@ -72,42 +72,6 @@ impl EditorService {
         Ok((id, attachment))
     }
 
-    /// V3-14/2.6：按对象 ID 取当前快照中已确认、启用的人物覆盖附件。
-    /// 合照有多个 person 区时按 ID 精确取一个，不要求唯一。
-    fn confirmed_person_object_by_id(
-        &self,
-        object_id: &str,
-    ) -> Result<crate::person::PersonAttachment, ServiceError> {
-        let state = lock(&self.state)?;
-        let document = state
-            .ledger
-            .as_ref()
-            .ok_or(ServiceError::NoSession)?
-            .confirmed();
-        let enabled = document.local_regions.iter().any(|region| {
-            matches!(&region.geometry, lumicraft_core::RegionGeometry::Person { object_id: id, .. }
-                if region.enabled && id == object_id)
-        });
-        if !enabled {
-            return Err(ServiceError::Fault("skin.person_missing"));
-        }
-        let snapshot = lumicraft_io::snapshot_with_document(
-            &state
-                .session
-                .as_ref()
-                .ok_or(ServiceError::NoSession)?
-                .source,
-            document,
-            state
-                .ledger
-                .as_ref()
-                .ok_or(ServiceError::NoSession)?
-                .revision(),
-        );
-        drop(state);
-        crate::person::resolve_person_attachment_by_id(self, &snapshot, object_id)
-    }
-
     /// 按需为当前方案求一个皮肤候选。只走 C32 分析工作位，不提交编辑。
     ///
     /// # Errors
@@ -115,7 +79,11 @@ impl EditorService {
     /// 没有确认人物、平台不可用、多脸／归属失败、保护不足、预算或代次失效。
     pub fn request_skin_candidates(&self) -> Result<SkinDetectionWire, ServiceError> {
         let (person_id, person) = self.confirmed_person_object()?;
-        self.request_skin_candidates_with(&person_id, &person)
+        self.request_skin_candidates_with(
+            &person_id,
+            person.binding.reference().content_id.as_str(),
+            person.binding.coverage(),
+        )
     }
 
     /// V3-14/2.6：为指定人物对象求皮肤候选，供合照中逐人分区使用。
@@ -127,23 +95,59 @@ impl EditorService {
         &self,
         person_id: &str,
     ) -> Result<SkinDetectionWire, ServiceError> {
-        let person = self.confirmed_person_object_by_id(person_id)?;
-        self.request_skin_candidates_with(person_id, &person)
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        if let Some(stored) = archive.load_range_object(person_id)? {
+            if stored.reference.kind != RangeKind::Auto(AutoSelectKind::Person) {
+                return Err(ServiceError::Fault("skin.person_missing"));
+            }
+            let lease = self.budget.try_acquire(
+                BudgetKind::External,
+                (stored.samples.len() as u64).saturating_mul(4),
+            )?;
+            let binding = stored
+                .binding()
+                .map_err(|_| ServiceError::Fault("skin.person_missing"))?;
+            let result = self.request_skin_candidates_with(
+                person_id,
+                &stored.reference.content_id,
+                binding.coverage(),
+            );
+            drop(lease);
+            return result;
+        }
+        let snapshot = {
+            let state = lock(&self.state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let document = ledger.confirmed();
+            if !document.local_regions.iter().any(|region| region.enabled
+                && matches!(&region.geometry, lumicraft_core::RegionGeometry::Person { object_id, .. }
+                    if object_id == person_id))
+            {
+                return Err(ServiceError::Fault("skin.person_missing"));
+            }
+            lumicraft_io::snapshot_with_document(&session.source, document, ledger.revision())
+        };
+        let person = crate::person::resolve_person_attachment_by_id(self, &snapshot, person_id)?;
+        self.request_skin_candidates_with(
+            person_id,
+            &person.binding.reference().content_id,
+            person.binding.coverage(),
+        )
     }
 
     fn request_skin_candidates_with(
         &self,
         person_id: &str,
-        person: &crate::person::PersonAttachment,
+        content_id: &str,
+        person: &CoverageMap,
     ) -> Result<SkinDetectionWire, ServiceError> {
         let base_version = self
             .skin_provider()
             .map_or_else(VisionSkinProvider::version, |provider| provider.version());
-        let provider_version = format!(
-            "{base_version}|person={}|content={}",
-            person_id,
-            person.binding.reference().content_id.clone()
-        );
+        let provider_version = format!("{base_version}|person={person_id}|content={content_id}");
         let (key, decision, session) = {
             let version = provider_version.clone();
             let mut state = lock(&self.state)?;
@@ -160,6 +164,11 @@ impl EditorService {
             );
             let upstream = snapshot.upstream_only();
             upstream.validate_params()?;
+            if person.request().source_hex != upstream.source.as_hex()
+                || person.request().source_size != session.source.effective_size
+            {
+                return Err(ServiceError::Stale("skin.person_source"));
+            }
             let mut key = crate::analysis::canonical_request(
                 upstream.source.as_hex(),
                 &upstream.develop_key(),
@@ -256,6 +265,18 @@ impl EditorService {
         &self,
         person: Option<usize>,
     ) -> Result<RangeConfirmWire, ServiceError> {
+        self.confirm_skin_range_seen(person, None)
+    }
+
+    /// Confirm the skin range seen by the caller in the current analysis.
+    ///
+    /// # Errors
+    /// The candidate is stale, the coverage is invalid, or the archive write failed.
+    pub fn confirm_skin_range_seen(
+        &self,
+        person: Option<usize>,
+        seen: Option<&str>,
+    ) -> Result<RangeConfirmWire, ServiceError> {
         use std::sync::atomic::Ordering;
         static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -268,6 +289,7 @@ impl EditorService {
                 .filter(|set| {
                     set.ticket.generation == state.analysis.generation
                         && set.ticket.activation == state.activation_id
+                        && seen.is_none_or(|key| key == set.key.identity())
                 })
                 .ok_or(ServiceError::Stale("skin.candidates"))?;
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
@@ -287,17 +309,7 @@ impl EditorService {
             (set.raw.clone(), set.key.clone(), snapshot.develop_key())
         };
         let source_size = key.source_size;
-        // 代理栅格回投到 S 全幅：样点保持代理分辨率，rect 为源全幅。
-        let rect = crate::person::map_rect(
-            CoverageRect {
-                x0: 0,
-                y0: 0,
-                x1: raw.width,
-                y1: raw.height,
-            },
-            (raw.width, raw.height),
-            source_size,
-        );
+        let rect = raw.rect;
         if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
             return Err(ServiceError::Fault("skin_range.outside_source"));
         }
@@ -348,11 +360,22 @@ impl EditorService {
         })
     }
 
+    pub(crate) fn analyze_skin_proxy(
+        &self,
+        proxy: &crate::person::ProxyImage,
+        person: &CoverageMap,
+    ) -> Result<RawSkin, ServiceError> {
+        match self.skin_provider() {
+            Some(provider) => provider.analyze(proxy, person),
+            None => VisionSkinProvider.analyze(proxy, person),
+        }
+    }
+
     fn prepare_skin_work(
         &self,
         session: &Arc<crate::Session>,
         ticket: &SlotTicket,
-        person: &crate::person::PersonAttachment,
+        person: &CoverageMap,
     ) -> Result<(RawSkin, Vec<Arc<BudgetLease>>), ServiceError> {
         let snapshot = {
             let state = lock(&self.state)?;
@@ -387,10 +410,7 @@ impl EditorService {
         // （≤ 1 字节/代理像素），在供应者分配前预付，且与候选同寿。
         let post_bytes = (proxy_bytes / 4).max(64);
         let post_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, post_bytes)?);
-        let raw = match self.skin_provider() {
-            Some(provider) => provider.analyze(&proxy, person.binding.coverage())?,
-            None => VisionSkinProvider.analyze(&proxy, person.binding.coverage())?,
-        };
+        let raw = self.analyze_skin_proxy(&proxy, person)?;
         let rect = crate::person::map_rect(raw.rect, (proxy.width, proxy.height), size);
         if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
             drop(proxy_lease);

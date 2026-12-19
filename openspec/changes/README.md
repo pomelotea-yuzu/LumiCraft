@@ -8,7 +8,7 @@
 
 ## 已归档
 
-- [FIX09 · 自动蒙版与批量同步修复](archive/2026-12-19-fix-automatic-masks-and-batch-sync/proposal.md) · V3-14 之后、V3-15 之前。修复蒙版成像与出片、逐人部位定位、自动选区挂蒙版、新建蒙版确认时序、同步冲突默认跳过、同批重试与跨重启撤销；承接 V3-14 的同批重试挂账（另建版本决策仍挂账）。行为规范合入 [手动蒙版与局部调整](../specs/manual-masks-and-local-adjustments/spec.md)、[自动选区与人物分区](../specs/automatic-masks-and-person-parts/spec.md)、[个人预设与 LUT](../specs/personal-styles/spec.md)、[取样修复](../specs/sampled-repair/spec.md)、[批量同步调整](../specs/batch-adjustment-sync/spec.md)与[可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量门禁绿（429 node + Rust + clippy + fmt + hygiene），关键回归见 [任务](archive/2026-12-19-fix-automatic-masks-and-batch-sync/tasks.md)。交付构建真机 GUI 逐项与真实多人合照/RAW 走查本轮未实跑，如实标注。
+- [FIX09 · 自动蒙版与批量同步修复](archive/2026-12-19-fix-automatic-masks-and-batch-sync/proposal.md) · 补上逐图预览、冲突替换和另建版本。同批重试需再确认，重开后可撤销最近有写入的一批。修复自动选区、保护与修复借用的成像依赖。已接通采用前覆盖对照、纯浏览参考、多版本目标及跨图取点，验证了 JPEG 与 RAW 上的蒙版效果。已执行的测试和仍待补齐的场景见[原任务](archive/2026-12-19-fix-automatic-masks-and-batch-sync/tasks.md)。
 
 - [V3-14 · 自动选区与人物分区](archive/2026-12-18-select-objects-and-people/proposal.md) · 在命名蒙版中选择主体、背景、天空、物体、深度或人物部位，保留人工修边与保护，批量同步时逐张重新匹配。行为规范合入 [自动选区与人物分区](../specs/automatic-masks-and-person-parts/spec.md) 与 [批量同步调整](../specs/batch-adjustment-sync/spec.md)。归档时的验证见[原任务](archive/2026-12-18-select-objects-and-people/tasks.md)。归档后复查发现的成像、人物定位与同步问题由 FIX09 跟进。
 

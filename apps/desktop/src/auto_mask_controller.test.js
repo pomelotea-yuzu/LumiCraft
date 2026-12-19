@@ -88,6 +88,7 @@ test("V3-14/2.2 点选物体：请求→命中→确认按所见 key 回传，�
         return { key: "seen-1", instances: [{ id: 1, coverageId: "c1", fraction: 0.9 }] };
       }
       if (cmd === "prod_auto_object_hit") return 0;
+      if (cmd === "prod_auto_object_overlay") return { width: 1, height: 1, rgba: [0, 190, 230, 240] };
       if (cmd === "prod_auto_object_confirm") return { objectId: "auto-object-1" };
       return null;
     },
@@ -101,6 +102,7 @@ test("V3-14/2.2 点选物体：请求→命中→确认按所见 key 回传，�
   assert.equal(controller.object.hit, null);
   const hit = await controller.hitObject(120, 340);
   assert.equal(hit, 0);
+  assert.equal(controller.object.overlay.rgba.at(-1), 240);
   assert.deepEqual(calls.find((c) => c[0] === "prod_auto_object_hit")[1], {
     req: { x: 120, y: 340, current: null, seen: "seen-1" },
   });
@@ -117,4 +119,20 @@ test("V3-14/2.2 点选物体：请求→命中→确认按所见 key 回传，�
   controller.cancelObjects();
   assert.equal(controller.object.detection, null);
   assert.equal(controller.object.hit, null);
+});
+
+test("点选取消后在途结果不恢复旧候选", async () => {
+  let finish;
+  const controller = createAutoMaskController({
+    invoke: () => new Promise((resolve) => { finish = resolve; }),
+    current: () => ({}),
+    status() {},
+    applyPatches() {},
+  });
+  const pending = controller.detectObjects();
+  controller.cancelObjects();
+  finish({ key: "old", instances: [{}] });
+  assert.equal(await pending, null);
+  assert.equal(controller.object.detection, null);
+  assert.equal(controller.object.busy, false);
 });

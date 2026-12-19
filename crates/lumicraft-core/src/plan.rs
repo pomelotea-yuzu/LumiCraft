@@ -754,6 +754,70 @@ fn develop_param_keys(kind: SourceKind) -> &'static [&'static str] {
 }
 
 impl ImagingSnapshot {
+    /// Fixed coverage used by enabled masks and sampled repairs, in first-use order.
+    #[must_use]
+    pub fn range_object_ids(&self) -> Vec<&str> {
+        use crate::manual_mask::{ComponentGeometry, MaskComponent};
+        use crate::sampled_repair::{RepairEntry, RepairShape};
+        fn add<'a>(ids: &mut Vec<&'a str>, id: &'a str) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        fn components<'a>(ids: &mut Vec<&'a str>, list: &'a [MaskComponent]) {
+            for item in list
+                .iter()
+                .filter(|item| item.enabled && item.geometry.is_effective())
+            {
+                match &item.geometry {
+                    ComponentGeometry::ColorRange { object_id, .. }
+                    | ComponentGeometry::LuminanceRange { object_id, .. }
+                    | ComponentGeometry::Automatic { object_id, .. } => add(ids, object_id),
+                    _ => {}
+                }
+            }
+        }
+        fn shape<'a>(ids: &mut Vec<&'a str>, shape: &'a RepairShape) {
+            if let RepairShape::Area {
+                components: parts, ..
+            } = shape
+            {
+                components(ids, parts);
+            }
+        }
+        let mut ids = Vec::new();
+        if let Some(segment) = &self.manual_masks {
+            for mask in segment.masks.iter().filter(|mask| mask.enabled) {
+                components(&mut ids, &mask.components);
+                for cover in [&mask.boundary, &mask.protection].into_iter().flatten() {
+                    add(&mut ids, &cover.object_id);
+                }
+            }
+        }
+        if let Some(segment) = &self.sampled_repairs {
+            for entry in &segment.items {
+                if let RepairEntry::Sampled(repair) = entry
+                    && entry.is_effective()
+                {
+                    for id in &repair.range_refs {
+                        add(&mut ids, id);
+                    }
+                    shape(&mut ids, &repair.target);
+                    if let Some(protection) = &repair.protection {
+                        shape(&mut ids, &protection.shape);
+                    }
+                    for cover in [&repair.boundary, &repair.protection_cover]
+                        .into_iter()
+                        .flatten()
+                    {
+                        add(&mut ids, &cover.object_id);
+                    }
+                }
+            }
+        }
+        ids
+    }
+
     /// 从快照一次性取出上游带值输入，避免 I/O 与缓存各从参数表推导一遍。
     #[must_use]
     pub fn develop_inputs(&self) -> DevelopInputs {

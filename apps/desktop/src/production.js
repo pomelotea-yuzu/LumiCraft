@@ -81,7 +81,6 @@ import {
   lassoShape,
   makeSegment,
   newRepair,
-  borrowMaskRange,
   removeItem,
   repairLabel,
   segmentItems,
@@ -145,6 +144,7 @@ import {
 import { createManualMaskPanel } from "./manual_mask_panel.js";
 import { setMaskParam, maskParam, addRefineStroke, automaticComponent, createMask, allocateMaskId, attachAutoMask } from "./manual_mask_tools.js";
 import { createDepthBandController } from "./depth_band_controller.js";
+import { depthBandUsable, depthRangeRequest } from "./depth_band_ui.js";
 import { createMaskCompareController } from "./mask_compare_controller.js";
 import {
   regionViewFromComponent,
@@ -257,6 +257,10 @@ const depthBandHintEl = document.getElementById("depth-band-hint");
 const depthBandEstimateEl = document.getElementById("depth-band-estimate");
 const depthBandApplyEl = document.getElementById("depth-band-apply");
 const depthBandCancelEl = document.getElementById("depth-band-cancel");
+const depthBandRestoreEl = document.getElementById("depth-band-restore");
+const depthBandRuleEl = document.getElementById("depth-band-rule");
+const depthBandActionEl = document.getElementById("depth-band-action");
+const depthBandInputs = [...(depthBandRuleEl?.querySelectorAll("[data-depth-rule]") ?? [])];
 // V3-14/3.3：双覆盖对照浮层。
 const maskCompareOpenEl = document.getElementById("mask-compare-open");
 const maskCompareDialogEl = document.getElementById("mask-compare-dialog");
@@ -276,6 +280,7 @@ const localParamsEl = document.getElementById("local-params");
 // V3-14/3.1：蒙版专用六项光色容器，与旧选区三项分开。
 const maskParamsEl = document.getElementById("mask-params");
 const maskSharedEl = document.getElementById("mask-shared");
+const linkedMaskIds = new Set();
 const localHintEl = document.getElementById("local-hint");
 const radialControlsEl = document.getElementById("radial-controls");
 const radialFeatherEl = document.getElementById("radial-feather");
@@ -524,6 +529,7 @@ const state = {
   brush: { radius: 40, feather: 0.5, erase: false },
   // V3-14/3.3：补擦模式——画笔写入选中蒙版的 refine 而非组件几何。
   refineMode: false,
+  paintProtection: false,
   // V3-11：画布绘制目标。为 null 时画布写旧局部区；为蒙版 ID 时写该蒙版的组件
   // （regionPatch 在提交边界翻译成 manualMasks 整段补丁，走同一手势账本）。
   maskDrawTarget: null,
@@ -732,15 +738,23 @@ const readEditorContext = () => ({
 // FIX07：首存后服务侧才按档库回填方案 ID／修订令牌；开图与每次确认后都从
 // 权威状态刷新，避免出片票带着开图时的空身份被判 stale.variant。
 async function refreshVariantIdentity() {
+  const activation = state.activationId;
   try {
     const identity = await invoke("prod_variant_identity");
-    if (identity?.variantId) state.variant = identity;
+    if (activation === state.activationId && identity?.variantId) state.variant = identity;
   } catch {
     // 无会话时保留既有身份，下一次确认会再取。
   }
 }
 
-const taskController = createTaskController({ document, invoke, status, fail });
+const taskController = createTaskController({
+  document, invoke, status, fail,
+  onSyncUndo: async () => {
+    if (!state.currentPhotoId) return;
+    const info = await invoke("prod_workspace_activate", { photoId: state.currentPhotoId });
+    await adoptOpenInfo(info, state.sourcePath);
+  },
+});
 
 const exportController = createExportController({
   document,
@@ -983,24 +997,25 @@ const maskPanel = createManualMaskPanel({
  */
 async function refreshMaskOverlay() {
   const mode = maskPanel.state.overlay;
+  const seq = ++state.maskOverlaySeq;
+  const activation = state.activationId;
   if (mode === "hidden" || !state.sourceId) {
     state.maskOverlay = null;
     drawOverlay();
     return;
   }
-  const seq = ++state.maskOverlaySeq;
   try {
+    const maskIndex = (state.manualMaskSegment ?? current()?.manual_masks)?.masks
+      .findIndex((mask) => mask.id === maskPanel.state.selectedMaskId) ?? -1;
     const out = await invoke("prod_mask_overlay", {
       mode: mode === "grayscale" ? "gray" : "color",
-      maskIndex: state.maskDrawTarget != null
-        ? (state.manualMaskSegment?.masks ?? []).findIndex((m) => m.id === state.maskDrawTarget)
-        : null,
+      maskIndex: maskIndex >= 0 ? maskIndex : null,
     });
-    if (seq !== state.maskOverlaySeq) return;
+    if (seq !== state.maskOverlaySeq || activation !== state.activationId) return;
     state.maskOverlay = out && out.width ? out : null;
     drawOverlay();
   } catch {
-    if (seq === state.maskOverlaySeq) { state.maskOverlay = null; drawOverlay(); }
+    if (seq === state.maskOverlaySeq && activation === state.activationId) { state.maskOverlay = null; drawOverlay(); }
   }
 }
 
@@ -1022,8 +1037,20 @@ function renderMaskPanel() {
       // 绘制模式开启时，选中蒙版即切换绘制目标。
       if (state.maskDrawTarget != null) state.maskDrawTarget = mask.id;
       renderMaskPanel();
+      refreshDepthBandPanel();
+      void refreshMaskOverlay();
     });
     row.append(label);
+    const link = document.createElement("input");
+    link.type = "checkbox";
+    link.checked = linkedMaskIds.has(mask.id);
+    link.setAttribute("aria-label", `共同调节 ${mask.label}`);
+    link.addEventListener("change", () => {
+      if (link.checked) linkedMaskIds.add(mask.id);
+      else linkedMaskIds.delete(mask.id);
+      syncMaskParams();
+    });
+    row.append(link);
     // V3-11：选中蒙版展开组件列表（启停/组合/反选/删除）。
     if (mask.selected && mask.components.length) {
       const box = document.createElement("div");
@@ -1068,6 +1095,9 @@ function renderMaskPanel() {
     }
     maskPanelEl.list.append(row);
   }
+  for (const id of linkedMaskIds) {
+    if (!vm.masks.some((mask) => mask.id === id)) linkedMaskIds.delete(id);
+  }
   const selected = vm.masks.find((m) => m.selected);
   for (const el of [maskPanelEl.duplicate, maskPanelEl.delete, maskPanelEl.toggle, maskPanelEl.invert]) {
     if (el) el.disabled = !selected;
@@ -1077,7 +1107,16 @@ function renderMaskPanel() {
   // V3-14/3.3：边界/保护按钮仅在选中含自动组成区的蒙版时可用。
   const hasAutoRef = Boolean(currentAutoRef());
   if (maskPanelEl.boundary) maskPanelEl.boundary.disabled = !hasAutoRef;
-  if (maskPanelEl.protection) maskPanelEl.protection.disabled = !hasAutoRef;
+  if (maskPanelEl.protection) {
+    maskPanelEl.protection.disabled = !selected;
+    maskPanelEl.protection.setAttribute("aria-pressed", String(state.paintProtection));
+  }
+  const clearProtection = document.getElementById("mask-clear-protection");
+  if (clearProtection) {
+    const mask = state.manualMaskSegment?.masks.find((mask) => mask.id === selected?.id)
+      ?? current()?.manual_masks?.masks.find((mask) => mask.id === selected?.id);
+    clearProtection.disabled = !mask?.protection;
+  }
   for (const btn of document.querySelectorAll("[data-overlay]")) {
     btn.dataset.active = btn.dataset.overlay === vm.overlay ? "1" : "0";
   }
@@ -1153,16 +1192,38 @@ maskPanelEl.boundary?.addEventListener("click", () => {
   if (id == null || !ref) { status("先选中含自动组成区的蒙版"); return; }
   void maskPanel.setBoundary(id, ref).then(renderMaskPanel);
 });
-maskPanelEl.protection?.addEventListener("click", () => {
+maskPanelEl.protection?.addEventListener("click", async () => {
   const id = maskPanel.state.selectedMaskId;
-  const ref = currentAutoRef();
-  if (id == null || !ref) { status("先选中含自动组成区的蒙版"); return; }
-  void maskPanel.setProtection(id, ref).then(renderMaskPanel);
+  if (id == null) return;
+  if (state.paintProtection) {
+    state.paintProtection = false;
+    renderMaskPanel();
+    return;
+  }
+  try {
+    await commitNewMaskBaseline();
+    state.maskDrawTarget = id;
+    await selectLocalTool("brush");
+    state.paintProtection = true;
+    renderMaskPanel();
+    status("在画布涂画保护范围。使用画笔擦除可移除部分保护。");
+  } catch (error) {
+    fail(error?.message ?? String(error));
+  }
+});
+document.getElementById("mask-clear-protection")?.addEventListener("click", async () => {
+  const id = maskPanel.state.selectedMaskId;
+  if (id == null) return;
+  if (await maskPanel.setProtection(id, null)) {
+    await commitNewMaskBaseline();
+    renderMaskPanel();
+  }
 });
 maskPanelEl.draw?.addEventListener("click", async () => {
   if (state.maskDrawTarget != null) {
     state.maskDrawTarget = null;
     state.refineMode = false;
+    state.paintProtection = false;
     state.selectedRegionId = null;
   } else {
     const id = maskPanel.state.selectedMaskId;
@@ -1926,7 +1987,7 @@ async function locateTool(loc) {
     } else if (loc.tool === "rawDevelop") {
       if (await selectToolCategory("develop")) document.getElementById("tool-develop").focus();
     } else {
-      await selectToolCategory(loc.tool);
+      await selectToolCategory(loc.tool, loc.localTool);
     }
     return;
   }
@@ -2294,13 +2355,18 @@ function syncLocalPanel(doc) {
 
 // ---- C14 人物候选：检测、点选与确认只走服务，不上传蒙版样点 ----
 
+let personDetection = null;
+let personMaskBuild = null;
+
 function syncPersonPanel() {
   const locked = state.compare || state.serviceFrozen;
+  const detecting = personDetection?.activation === state.activationId;
+  const building = personMaskBuild?.activation === state.activationId;
   const candidates = state.person.candidates ?? [];
   const selected = state.person.selected ?? 0;
   const candidate = candidates[selected] ?? null;
-  personDetectEl.disabled = locked;
-  personApplyEl.disabled = locked || candidates.length !== 1;
+  personDetectEl.disabled = locked || detecting || building;
+  personApplyEl.disabled = locked || detecting || building || candidates.length !== 1;
   if (!candidates.length) {
     personCandidatesEl.replaceChildren();
   } else {
@@ -2312,30 +2378,45 @@ function syncPersonPanel() {
         row.className = "person-candidate";
         row.dataset.active = index === selected ? "1" : "0";
         row.textContent = `人物 ${index + 1} · ${Math.round(c.coverage * 100)}%`;
-        row.addEventListener("click", () => {
-          state.person.selected = index;
-          syncPersonPanel();
-        });
+        row.setAttribute("aria-pressed", String(index === selected));
+        row.disabled = detecting || building;
+        row.addEventListener("click", () => selectPersonCandidate(index));
         return row;
       }),
     );
   }
-  if (personBuildMaskEl) personBuildMaskEl.disabled = locked || !candidate;
+  if (personBuildMaskEl) personBuildMaskEl.disabled = locked || detecting || building || !candidate;
   personStatusEl.textContent =
     state.person.status || "检测在设备上离线进行；查看覆盖后点「应用」才会改动照片。";
 }
 
-async function detectPerson() {
+function selectPersonCandidate(index) {
+  if (personDetection?.activation === state.activationId || personMaskBuild?.activation === state.activationId) return;
+  if (!state.person.candidates?.[index]) return;
+  state.person.selected = index;
+  syncPersonPanel();
+  drawOverlay();
+}
+
+async function detectPerson(previous = null) {
   const activation = state.activationId;
-  personDetectEl.disabled = true;
+  const revision = state.revision;
+  const request = { activation };
+  personDetection = request;
+  const isCurrent = () => personDetection === request && activation === state.activationId && revision === state.revision;
+  syncPersonPanel();
   personStatusEl.textContent = "正在本机检测人物候选…";
   try {
     const detected = await invoke("prod_person_detect", { activation });
-    if (activation !== state.activationId) return;
+    if (!isCurrent()) return;
     const candidates = detected?.candidates ?? [];
+    const unchanged = previous ? candidates.findIndex((candidate) =>
+      ["x0", "y0", "x1", "y1", "coverage"].every((key) => candidate[key] === previous[key])) : -1;
     state.person = {
       candidates,
-      selected: 0,
+      key: detected.key,
+      revision,
+      selected: unchanged >= 0 ? unchanged : 0,
       handle: candidates.length === 1 ? candidates[0].handle : null,
       status: candidates.length === 1
         ? "已找到唯一人物覆盖；查看后点「应用」，或选部位建独立蒙版。"
@@ -2346,7 +2427,7 @@ async function detectPerson() {
     syncPersonPanel();
     drawOverlay();
   } catch (error) {
-    if (activation !== state.activationId) return;
+    if (!isCurrent()) return;
     const code = String(error?.message ?? error ?? "");
     const messages = {
       "person.no_person": "没有检出人物；可用手工局部工具。",
@@ -2357,7 +2438,10 @@ async function detectPerson() {
     state.person = { candidates: [], selected: 0, handle: null, status: messages[code] ?? code };
     syncPersonPanel();
   } finally {
-    if (activation === state.activationId) personDetectEl.disabled = state.compare || state.serviceFrozen;
+    if (personDetection === request) {
+      personDetection = null;
+      if (activation === state.activationId) syncPersonPanel();
+    }
   }
 }
 
@@ -2399,24 +2483,40 @@ async function applyPerson() {
  * 服务写出 auto_* 范围对象（只含引用），前端挂 automaticComponent 到新蒙版并提交。
  */
 async function buildPersonMask() {
+  if (personDetection?.activation === state.activationId || personMaskBuild?.activation === state.activationId) return;
   const index = state.person.selected ?? 0;
   const candidate = state.person.candidates?.[index];
   const part = personPartEl?.value ?? "person";
   if (!candidate) return;
-  personBuildMaskEl.disabled = true;
+  const activation = state.activationId;
+  const pick = state.person;
+  if (pick.revision !== state.revision) {
+    await detectPerson(candidate);
+    status("人物候选已刷新，请核对后建蒙版。");
+    return;
+  }
+  const build = { activation };
+  personMaskBuild = build;
+  const stillSelected = () => state.activationId === activation
+    && state.person === pick && (state.person.selected ?? 0) === index && personPartEl?.value === part;
+  syncPersonPanel();
   try {
     let confirmed;
     if (part === "person") {
-      confirmed = await invoke("prod_person_range", { req: { handle: candidate.handle } });
+      confirmed = await invoke("prod_person_range", { req: { handle: candidate.handle, activation }, seen: pick.key });
     } else if (part === "skin") {
       // 先确认该人成 auto_person 对象，拿到稳定 person object_id 再求皮肤。
-      const personRef = await invoke("prod_person_range", { req: { handle: candidate.handle } });
-      await invoke("prod_skin_detect_for", { personId: personRef.object_id });
-      confirmed = await invoke("prod_skin_range", { req: {} });
+      const personRef = await invoke("prod_person_range", { req: { handle: candidate.handle, activation }, seen: pick.key });
+      if (!stillSelected()) return;
+      const skin = await invoke("prod_skin_detect_for", { personId: personRef.object_id });
+      if (!stillSelected()) return;
+      if (!skin?.key || !skin.candidates?.length) throw new Error(skin?.reason || "没有找到皮肤范围");
+      confirmed = await invoke("prod_skin_range", { req: { activation }, seen: skin.key });
     } else {
       // 面部/头发/身体：脸观测自动映射到 S（2.5），按人物候选索引派生。
-      confirmed = await invoke("prod_person_part_range", { part, personIndex: index });
+      confirmed = await invoke("prod_person_part_range", { part, personIndex: index, activation, seen: pick.key });
     }
+    if (!stillSelected()) return;
     if (!confirmed?.object_id) throw new Error("没有生成范围对象");
 
     // 构造新蒙版 + automatic 组件，挂到段（只存引用与规则，不复制轮廓）。
@@ -2431,17 +2531,22 @@ async function buildPersonMask() {
     await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(attached.segment), activation: ctx.activationId });
     state.manualMaskSegment = attached.segment;
     await commitNewMaskBaseline();
+    if (!stillSelected()) return;
     maskPanel.selectMask(attached.maskId);
     state.maskDrawTarget = attached.maskId;
     renderMaskPanel();
     status(`已为人物 ${index + 1} 建立「${part}」蒙版。`);
     refreshMaskOverlay();
     requestPreview();
+    // 提交会使服务的人物候选代次失效。刷新同图候选后才能继续选下一人。
+    if (state.tool === "gradient" && state.localTool === "person") await detectPerson(candidate);
   } catch (error) {
-    status(error?.message ?? String(error));
+    if (stillSelected()) status(error?.message ?? String(error));
   } finally {
-    personBuildMaskEl.disabled = false;
-    syncPersonPanel();
+    if (personMaskBuild === build) {
+      personMaskBuild = null;
+      if (activation === state.activationId) syncPersonPanel();
+    }
   }
 }
 
@@ -2461,9 +2566,53 @@ function refreshDepthBandPanel() {
   const active = state.tool === "gradient" && state.localTool === "depth";
   if (depthBandBoxEl) depthBandBoxEl.hidden = !active;
   if (!active) return;
+  const rule = depthBandController.rule();
+  const target = depthMaskTarget();
+  const locked = state.compare || state.serviceFrozen || depthBandController.state.busy;
   if (depthBandHintEl) depthBandHintEl.textContent = depthBandController.hint();
-  if (depthBandApplyEl) depthBandApplyEl.disabled = !depthBandController.rule();
-  if (depthBandCancelEl) depthBandCancelEl.disabled = !depthBandController.state.candidate;
+  if (depthBandRuleEl) depthBandRuleEl.hidden = !rule;
+  if (depthBandEstimateEl) depthBandEstimateEl.disabled = locked;
+  if (depthBandApplyEl) depthBandApplyEl.disabled = locked || !depthBandUsable(rule) || !target;
+  const stored = storedDepthRule();
+  depthBandRestoreEl.hidden = !stored;
+  depthBandRestoreEl.disabled = locked || !depthBandController.state.candidate;
+  if (depthBandCancelEl) depthBandCancelEl.disabled = !depthBandController.state.busy && !depthBandController.state.candidate;
+  if (rule) {
+    for (const input of depthBandInputs) {
+      const value = rule[input.dataset.depthRule];
+      input.value = String(value);
+      input.nextElementSibling.value = value.toFixed(2);
+      input.disabled = locked;
+    }
+    depthBandActionEl.disabled = locked;
+    if (!target) depthBandHintEl.textContent = "先在命名蒙版列表选择可用的目标；重算要求有一个深度组成区。";
+    else if (!depthBandUsable(rule)) depthBandHintEl.textContent = "请拉开远端和近端的距离。";
+  }
+}
+
+function depthMaskTarget() {
+  const action = depthBandActionEl?.value ?? "new";
+  if (action === "new") return { action };
+  const targetMaskId = maskPanel.state.selectedMaskId;
+  const segment = state.manualMaskSegment ?? current()?.manual_masks;
+  const mask = segment?.masks.find((item) => item.id === targetMaskId);
+  if (!mask) return null;
+  if (action !== "replace") return { action, targetMaskId, blend: action };
+  const components = mask.components.filter((item) => item.geometry?.selection === "depth");
+  return components.length === 1 ? { action, targetMaskId, replaceComponentId: components[0].id } : null;
+}
+
+function storedDepthRule() {
+  const segment = state.manualMaskSegment ?? current()?.manual_masks;
+  const mask = segment?.masks.find((item) => item.id === maskPanel.state.selectedMaskId);
+  const depths = mask?.components.filter((item) => item.geometry?.selection === "depth");
+  if (depths?.length !== 1) return null;
+  try {
+    const rule = JSON.parse(depths[0].geometry.rule);
+    return depthBandUsable(rule) ? rule : null;
+  } catch {
+    return null;
+  }
 }
 
 const depthBandController = createDepthBandController({
@@ -2476,13 +2625,48 @@ const depthBandController = createDepthBandController({
 depthBandEstimateEl?.addEventListener("click", () => {
   void depthBandController.estimate().catch((error) => fail(error?.message ?? String(error)));
 });
-depthBandApplyEl?.addEventListener("click", () => {
-  void depthBandController.confirm().then(async (confirmed) => {
-    if (!confirmed?.object_id) return;
-    // FIX09 T04：深度确认此前只写范围对象、不挂蒙版（audit 的 masks=None），
-    // 与人物/物体路径一致地建一张「深度区间」蒙版并选中，随后才能拖参数/擦除。
-    const seg = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
-    const attached = attachAutoMask(seg, confirmed, { name: "深度区间", selection: "depth" });
+depthBandActionEl?.addEventListener("change", refreshDepthBandPanel);
+depthBandRestoreEl.addEventListener("click", () => {
+  depthBandActionEl.value = "replace";
+  depthBandController.restore(storedDepthRule());
+});
+for (const input of depthBandInputs) {
+  input.addEventListener("input", () => depthBandController.setRuleValue(input.dataset.depthRule, input.valueAsNumber));
+}
+let reviewingDepth = false;
+depthBandApplyEl?.addEventListener("click", async () => {
+  if (reviewingDepth) return;
+  const activation = state.activationId;
+  const revision = state.revision;
+  const target = depthMaskTarget();
+  const rule = depthBandController.rule();
+  const seen = depthBandController.state.candidate?.key;
+  if (!target || !depthBandUsable(rule) || !seen) return;
+  reviewingDepth = true;
+  depthBandApplyEl.disabled = true;
+  try {
+    const segmentNow = () => state.manualMaskSegment ?? current()?.manual_masks;
+    const baseline = segmentNow();
+    const seg = baseline ?? { version: 1, masks: [] };
+    const { low, high, soft_low, soft_high } = rule;
+    const options = { ...target, name: "深度区间", selection: "depth", rule: JSON.stringify({ low, high, soft_low, soft_high }) };
+    const preview = attachAutoMask(seg, { object_id: "preview-auto-range" }, options);
+    if (!preview) throw new Error("无法生成深度覆盖");
+    const stillCurrent = () => activation === state.activationId && revision === state.revision
+      && depthBandActionEl.value === target.action && baseline === segmentNow()
+      && state.tool === "gradient" && state.localTool === "depth"
+      && (target.targetMaskId == null || target.targetMaskId === maskPanel.state.selectedMaskId);
+    const mask = preview.segment.masks.find((entry) => entry.id === preview.maskId);
+    const pair = await invoke("prod_auto_depth_preview", {
+      req: depthRangeRequest(rule, seen), mask, activation, revision,
+    });
+    if (!stillCurrent() || depthBandController.rule() !== rule || !(await reviewAutoCoverage(pair))
+        || !stillCurrent() || depthBandController.rule() !== rule) return;
+    const confirmed = await depthBandController.confirm();
+    if (!confirmed?.object_id || activation !== state.activationId || revision !== state.revision
+        || state.tool !== "gradient" || state.localTool !== "depth"
+        || (target.targetMaskId != null && target.targetMaskId !== maskPanel.state.selectedMaskId)) return;
+    const attached = attachAutoMask(seg, confirmed, options);
     if (!attached) throw new Error("没有生成深度范围");
     const ctx = readEditorContext();
     await invoke("prod_set_manual_masks", {
@@ -2497,8 +2681,13 @@ depthBandApplyEl?.addEventListener("click", () => {
     refreshMaskOverlay();
     requestPreview();
     syncLocalPanel(current());
-    status("已建立「深度区间」蒙版。");
-  }).catch((error) => fail(error?.message ?? String(error)));
+    status(target.action === "new" ? "已建立「深度区间」蒙版。" : "已将深度区间应用到所选蒙版。");
+  } catch (error) {
+    fail(error?.message ?? String(error));
+  } finally {
+    reviewingDepth = false;
+    refreshDepthBandPanel();
+  }
 });
 depthBandCancelEl?.addEventListener("click", () => {
   void depthBandController.cancel().catch((error) => fail(error?.message ?? String(error)));
@@ -2507,6 +2696,10 @@ depthBandCancelEl?.addEventListener("click", () => {
 // V3-14/3.3：双覆盖对照。两个小 canvas 直接按服务网格尺寸画 RGBA，不仿射到原画布。
 function drawCompareOverlay(slot, out) {
   const canvas = slot === 0 ? maskCompareLeftCanvas : maskCompareRightCanvas;
+  drawCoverageCanvas(canvas, out);
+}
+
+function drawCoverageCanvas(canvas, out) {
   if (!canvas) return;
   const data = imageDataFromOverlay(canvas.getContext("2d"), out);
   canvas.width = data?.width ?? 1;
@@ -2514,6 +2707,28 @@ function drawCompareOverlay(slot, out) {
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (data) ctx.putImageData(data, 0, 0);
+}
+
+const autoCoverageDialog = document.getElementById("auto-coverage-dialog");
+const autoCoverageAdopt = document.getElementById("auto-coverage-adopt");
+const autoCoverageClose = document.getElementById("auto-coverage-close");
+
+function reviewAutoCoverage(pair) {
+  drawCoverageCanvas(document.getElementById("auto-coverage-before"), pair.before);
+  drawCoverageCanvas(document.getElementById("auto-coverage-after"), pair.after);
+  return new Promise((resolve) => {
+    const finish = (adopt) => {
+      autoCoverageAdopt.onclick = null;
+      autoCoverageClose.onclick = null;
+      autoCoverageDialog.hidden = true;
+      closeTopLayer(autoCoverageDialog);
+      resolve(adopt);
+    };
+    autoCoverageClose.onclick = () => finish(false);
+    autoCoverageAdopt.onclick = () => finish(true);
+    autoCoverageDialog.hidden = false;
+    openTopLayer(autoCoverageDialog, autoCoverageClose, () => finish(false));
+  });
 }
 
 function renderCompareOptions(controller) {
@@ -2570,8 +2785,12 @@ async function refreshAutoStatus(kind) {
   }
 }
 
+function namedAutoKind() {
+  return state.localTool === "background" ? "subject" : state.localTool;
+}
+
 async function detectAuto() {
-  const kind = state.localTool;
+  const kind = namedAutoKind();
   if (!isAutoKind(kind)) return;
   autoController.setKind(kind);
   status(`${kind === "subject" ? "主体" : "天空"}识别在本机进行…`);
@@ -2580,7 +2799,11 @@ async function detectAuto() {
 }
 
 async function applyAuto(replace) {
-  const confirmed = await autoController.apply(replace);
+  if (!replace) {
+    await applyNamedAuto();
+    return;
+  }
+  const confirmed = await autoController.apply(true);
   if (!confirmed) return;
   state.revision = confirmed.revision;
   state.doc = await invoke("prod_document");
@@ -2591,20 +2814,72 @@ async function applyAuto(replace) {
   requestPreview();
 }
 
+async function applyNamedAuto() {
+  const selection = state.localTool;
+  const activation = state.activationId;
+  const revision = state.revision;
+  const candidate = autoController.candidate();
+  if (!candidate) return;
+  const action = document.getElementById("auto-mask-action").value;
+  const targetMaskId = action === "new" ? null : maskPanel.state.selectedMaskId;
+  const currentSegment = () => state.manualMaskSegment ?? current()?.manual_masks;
+  const baseline = currentSegment();
+  const segment = baseline ?? { version: 1, masks: [] };
+  const target = segment.masks.find((mask) => mask.id === targetMaskId);
+  if (action !== "new" && !target) throw new Error("请先选中一张蒙版");
+  const matching = target?.components.filter((component) => component.geometry?.selection === selection) ?? [];
+  if (action === "replace" && matching.length !== 1) throw new Error("所选蒙版需有一个同类组成区才能重算");
+  const options = {
+    name: ({ subject: "主体", background: "背景", sky: "天空" })[selection],
+    selection, targetMaskId, blend: action === "subtract" || action === "intersect" ? action : "add",
+    replaceComponentId: action === "replace" ? matching[0].id : undefined,
+  };
+  const stillCurrent = () => activation === state.activationId && revision === state.revision
+    && state.tool === "gradient" && selection === state.localTool && baseline === currentSegment()
+    && autoController.candidate() === candidate
+    && action === document.getElementById("auto-mask-action").value
+    && (targetMaskId == null || targetMaskId === maskPanel.state.selectedMaskId);
+  const preview = attachAutoMask(segment, { object_id: "preview-auto-range" }, options);
+  if (!preview) throw new Error("无法生成候选覆盖");
+  const mask = preview.segment.masks.find((item) => item.id === preview.maskId);
+  const pair = await invoke("prod_auto_range_preview", {
+    req: { selection, candidateId: candidate.candidate_id, activation, revision, mask },
+  });
+  if (!stillCurrent() || !(await reviewAutoCoverage(pair)) || !stillCurrent()) return;
+  const confirmed = await invoke("prod_auto_range_confirm", {
+    selection, candidateId: candidate.candidate_id, activation,
+  });
+  if (!stillCurrent()) return;
+  const attached = attachAutoMask(segment, confirmed, options);
+  if (!attached) throw new Error("无法应用候选范围");
+  await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(attached.segment), activation });
+  if (activation !== state.activationId) return;
+  state.manualMaskSegment = attached.segment;
+  await commitNewMaskBaseline();
+  maskPanel.selectMask(attached.maskId);
+  state.maskDrawTarget = attached.maskId;
+  await autoController.cancel();
+  syncLocalPanel(current());
+  refreshMaskOverlay();
+  requestPreview();
+}
+
 function syncAutoPanel() {
-  const visible = state.tool === "gradient" && isAutoKind(state.localTool);
+  const visible = state.tool === "gradient" && isAutoKind(namedAutoKind());
   autoControlsEl.hidden = !visible;
   if (!visible) return;
-  const kind = state.localTool;
+  const kind = namedAutoKind();
   autoController.setKind(kind);
   const candidate = autoController.candidate();
   const existing = autoController.existingRegion();
   const locked = state.compare || state.serviceFrozen;
   autoDetectEl.disabled = locked;
-  autoDetectEl.textContent = kind === "subject" ? "识别主体" : "识别天空";
-  autoApplyEl.disabled = locked || !candidate || Boolean(existing);
+  autoDetectEl.textContent = state.localTool === "background" ? "识别背景" : kind === "subject" ? "识别主体" : "识别天空";
+  autoApplyEl.disabled = locked || !candidate || autoController.state.busy;
+  autoReplaceEl.hidden = state.localTool === "background" || !existing;
   autoReplaceEl.disabled = locked || !candidate || !existing;
   autoCancelEl.disabled = locked || !candidate;
+  autoInvertEl.hidden = state.localTool === "background" || !existing;
   autoInvertEl.disabled = locked || !existing;
   paintCandidatePreview(autoPreviewEl, candidate);
   autoStatusEl.textContent = autoController.message();
@@ -2613,7 +2888,16 @@ function syncAutoPanel() {
 }
 
 autoDetectEl.addEventListener("click", () => detectAuto().catch((error) => fail(error?.message || String(error))));
-autoApplyEl.addEventListener("click", () => applyAuto(false).catch((error) => fail(error?.message || String(error))));
+autoApplyEl.addEventListener("click", async () => {
+  autoApplyEl.disabled = true;
+  try {
+    await applyAuto(false);
+  } catch (error) {
+    fail(error?.message || String(error));
+  } finally {
+    syncAutoPanel();
+  }
+});
 autoReplaceEl.addEventListener("click", () => applyAuto(true).catch((error) => fail(error?.message || String(error))));
 autoCancelEl.addEventListener("click", () => { autoController.cancel().finally(syncAutoPanel); });
 autoInvertEl.addEventListener("click", () => autoController.invert()
@@ -2657,7 +2941,7 @@ objectCancelEl?.addEventListener("click", () => {
   syncLocalPanel(current());
 });
 
-personDetectEl.addEventListener("click", detectPerson);
+personDetectEl.addEventListener("click", () => { void detectPerson(); });
 personApplyEl.addEventListener("click", applyPerson);
 
 // ---- C08 修补工具：标记、选中、半径与删除；几何一律存 S 坐标 ----
@@ -2918,10 +3202,17 @@ if (sampledBorrowBtn) {
       status("修复项或蒙版已不存在");
       return;
     }
-    const borrowed = borrowMaskRange(items[index], mask);
-    const next = items.slice();
-    next[index] = borrowed;
+    const activation = state.activationId;
     try {
+      const reference = await invoke("prod_freeze_mask_for_repair", { maskId, activation });
+      if (activation !== state.activationId || repairId !== state.sampledRepair.selectedId) return;
+      const cover = { object_id: reference.object_id, develop_prefix: reference.develop_prefix };
+      const property = document.getElementById("sampled-borrow-mode")?.value === "protection"
+        ? "protection_cover" : "boundary";
+      const next = currentSampledItems();
+      const activeIndex = next.findIndex((item) => item.id === repairId);
+      if (activeIndex < 0) return;
+      next[activeIndex] = { ...next[activeIndex], [property]: cover };
       await commitSampledSegment(makeSegment(next));
       status(`已从蒙版「${mask.name}」借用范围到修复项。`);
     } catch (error) {
@@ -2994,10 +3285,9 @@ function maskParamPatch(key, value) {
   // V3-14/3.1：共同调节——一次补丁把同名参数写到所有启用蒙版，一笔可撤销；
   // 之后仍可单独选中某个蒙版调自己的参数（撤销共同调节回到各自原值）。
   let next = seg;
-  if (maskSharedEl?.checked) {
-    for (const mask of seg.masks ?? []) {
-      if (mask.enabled !== false) next = setMaskParam(next, mask.id, key, value);
-    }
+  const linked = (seg.masks ?? []).filter((mask) => mask.enabled !== false && linkedMaskIds.has(mask.id));
+  if (maskSharedEl?.checked && linked.length) {
+    for (const mask of linked) next = setMaskParam(next, mask.id, key, value);
   } else {
     next = setMaskParam(seg, maskId, key, value);
   }
@@ -3053,7 +3343,7 @@ function syncMaskParams() {
   const mask = (seg?.masks ?? []).find((m) => m.id === maskId) ?? null;
   const locked = state.compare || state.serviceFrozen;
   const shared = Boolean(maskSharedEl?.checked);
-  const enabledMasks = shared ? (seg?.masks ?? []).filter((m) => m.enabled !== false) : [];
+  const enabledMasks = shared ? (seg?.masks ?? []).filter((m) => m.enabled !== false && linkedMaskIds.has(m.id)) : [];
   for (const control of maskParamControls) {
     const value = maskParam(mask, control.spec.key);
     // 混合值：共同调节下各蒙版同名参数不同，显示"混合"而非任一值。
@@ -3077,6 +3367,7 @@ maskSharedEl?.addEventListener("change", () => syncMaskParams());
 async function selectLocalTool(tool) {
   if (state.localTool === tool) return;
   state.localTool = tool;
+  if (tool !== "brush") state.paintProtection = false;
   await invalidateContext();
   syncLocalPanel(current());
   drawOverlay();
@@ -3087,7 +3378,7 @@ async function selectLocalTool(tool) {
     autoController.cancelObjects();
   }
   // V3-14/2.4：离开深度区间工具时放弃未确认候选，避免旧 seen 留到下次。
-  if (tool !== "depth" && depthBandController.state.candidate) {
+  if (tool !== "depth" && (depthBandController.state.candidate || depthBandController.state.busy)) {
     void depthBandController.cancel();
   }
   await requestPreview();
@@ -3317,14 +3608,17 @@ const openSequence = createOpenSequence();
  * 与「进入绘制模式」「应用范围候选」两处的提交口径一致。
  */
 async function commitNewMaskBaseline() {
+  const activation = state.activationId;
   const out = await invoke("prod_commit_draft");
+  if (activation !== state.activationId) return null;
   if (out?.document) {
     state.doc = out.document;
     state.draft = null;
     state.revision = out.revision ?? state.revision;
-    if (out.document.manual_masks) {
-      state.manualMaskSegment = structuredClone(out.document.manual_masks);
-    }
+    state.manualMaskSegment = structuredClone(out.document.manual_masks ?? null);
+    await refreshVariantIdentity();
+    saveStatus.invalidate("confirmation");
+    await refreshStatus();
   }
   return out;
 }
@@ -3458,14 +3752,19 @@ function drawOverlay() {
     fix02Pending: fix02OverlayPending,
     fix02LastInputT,
     doc: current(),
-    maskOverlay: state.maskOverlay,
-    maskOverlayMode: maskPanel.state.overlay,
+    maskOverlay: objectCoverageOnCanvas() ?? state.maskOverlay,
+    maskOverlayMode: objectCoverageOnCanvas() ? "color" : maskPanel.state.overlay,
     rangeCandidateOverlay: state.rangeCandidateOverlay,
     sampleMark: state.sampleMark,
     makeupOverlay: makeupController.overlay(),
     skinSpots: skinController.spots(),
     skinActive: skinController.activeSpot(),
   });
+}
+
+function objectCoverageOnCanvas() {
+  if (state.tool === "gradient" && state.localTool === "object") return autoController.object.overlay;
+  return null;
 }
 
 // ---- 画布指针：裁剪框与渐变端点 ----
@@ -3659,6 +3958,12 @@ function brushDown(event, point, region) {
     drag.regionId = drawRegionId(current());
     state.selectedRegionId = drag.regionId;
     drag.stroke.erase = false;
+  }
+  if ((state.paintProtection || state.refineMode) && state.maskDrawTarget != null) {
+    drag.stroke.erase = state.brush.erase;
+  }
+  if (state.paintProtection && state.maskDrawTarget != null) {
+    drag.protection = { id: state.maskDrawTarget, activation: state.activationId, context: state.editContext };
   }
   return drag;
 }
@@ -3860,8 +4165,10 @@ async function localMove(event, drag) {
       }
       drag.stroke.paths.at(-1).push(point);
     }
-    drag.sent = true;
-    await applyPatches([brushPatch(drag)]);
+    if (!drag.protection) {
+      drag.sent = true;
+      await applyPatches([brushPatch(drag)]);
+    }
   }
 }
 
@@ -4095,6 +4402,16 @@ canvas.addEventListener("pointerdown", async (event) => {
         sent: false,
       };
       await ensureGesture();
+    } else if (state.tool === "gradient" && state.localTool === "person" && state.person.candidates?.length) {
+      const person = state.person;
+      const activation = state.activationId;
+      const source = await toolSource(event);
+      if (!source || activation !== state.activationId || person !== state.person
+          || state.tool !== "gradient" || state.localTool !== "person") return;
+      const hits = person.candidates.flatMap((candidate, index) =>
+        source.x >= candidate.x0 && source.x <= candidate.x1
+        && source.y >= candidate.y0 && source.y <= candidate.y1 ? [index] : []);
+      if (hits.length) selectPersonCandidate(hits[(hits.indexOf(person.selected) + 1) % hits.length]);
     } else if (state.tool === "gradient" && state.localTool === "object") {
       // V3-14/2.2：点选物体——把已绘制帧的落点回投到 S，在所见实例上命中；
       // 重复点同一处循环改选，只命中背景不改选。不写历史，确认时才建对象。
@@ -4102,6 +4419,7 @@ canvas.addEventListener("pointerdown", async (event) => {
       const source = await toolSource(event);
       if (!source) return;
       await autoController.hitObject(source.x, source.y);
+      syncLocalPanel(current());
       drawOverlay();
     } else if (state.tool === "gradient" && state.localTool === "depth") {
       // V3-14/2.4：把画面落点回投到 S、归一后按所见候选采样深度，取近/远两点。
@@ -4150,6 +4468,7 @@ canvas.addEventListener("pointerdown", async (event) => {
             : linearDown(event, point, region);
       if (!drag) return;
       state.pendingPointer = drag;
+      if (drag.protection) return;
       await ensureGesture();
       // 点按即成一笔：画笔先发首个点的候选，松手时整笔确认
       if (drag.mode === "brush") {
@@ -4274,6 +4593,23 @@ canvas.addEventListener("pointermove", async (event) => {
 async function endPointerDrag() {
   const drag = state.pendingPointer;
   state.pendingPointer = null;
+  if (drag?.protection) {
+    const { id, activation, context } = drag.protection;
+    const live = () => state.activationId === activation && state.editContext === context && state.maskDrawTarget === id;
+    try {
+      const cover = await invoke("prod_paint_mask_protection", { maskId: id, activation, stroke: drag.stroke });
+      if (!live()) return;
+      if (await maskPanel.setProtection(id, cover)) {
+        await commitNewMaskBaseline();
+        renderMaskPanel();
+        refreshMaskOverlay();
+        requestPreview();
+      }
+    } catch (error) {
+      if (live()) fail(error?.message ?? String(error));
+    }
+    return;
+  }
   if (drag?.kind === "crop") {
     // FIX07-03：松手末态无效，或手势期间上下文已先失效，整手作废；
     // 不把中途合法草稿当作本次确认（审阅 E01），也不回显旧意图。
@@ -5195,6 +5531,8 @@ async function adoptOpenInfo(info, path) {
     state.maskDrawTarget = null;
     // V3-14/3.1：换图清空蒙版选中，避免旧蒙版 ID 落到新照片的参数写入。
     maskPanel.selectMask(null);
+    linkedMaskIds.clear();
+    state.paintProtection = false;
     syncMaskParams();
     state.selectedRegionId = null;
     state.nextRegionId = allocateRegionId(localRegions(state.doc), 0);
@@ -5679,8 +6017,8 @@ exportController.bindEvents();
 // 窗口关闭的权威处理在 Rust 的 `CloseRequested`（apps/desktop/src-tauri/src/production.rs）。
 // 这里不再挂 `beforeunload`：它拦不住 Tauri 销毁窗口，反而会把会话留在冻结态。
 
-const { c10Candidates, openItemDialog } = createAdjustmentActions({
-  document, invoke, openTopLayer, closeTopLayer, taskController, readEditorContext,
+const { c10Candidates, openItemDialog, openNamedSetSync } = createAdjustmentActions({
+  document, invoke, openTopLayer, closeTopLayer, taskController, readEditorContext, refreshVariantIdentity,
   refreshPresets: () => styleController.refreshPresets(), fail, status, clearError,
 });
 
@@ -5868,6 +6206,7 @@ const curation = createCurationWorkspace({
   view: () => workspaceView,
   tasks: () => taskController,
   openModels: modelDialogController.open,
+  openNamedSetSync,
   adoptOpened: async (info, path) => {
     state.sourcePath = path;
     await adoptOpenInfo(info, path);

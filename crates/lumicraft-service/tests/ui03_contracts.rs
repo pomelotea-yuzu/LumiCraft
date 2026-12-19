@@ -75,6 +75,7 @@ fn source_confirmation(service: &EditorService, source: &str) -> SyncSourceConfi
         .as_ref()
         .is_none_or(|v| v.variant_id.is_empty() || v.revision_token.is_empty());
     SyncSourceConfirmation {
+        saved_reference: false,
         source_photo_id: source.to_string(),
         binding_sha256: sha_of(service),
         activation_id: service.activation_id(),

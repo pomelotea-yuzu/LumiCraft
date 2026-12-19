@@ -1357,3 +1357,55 @@ fn v3_07_neutral_frame_extras_normalizes_away() {
     assert!(normalized.frame_extras.is_none());
     assert_eq!(normalized.schema, crate::DOCUMENT_SCHEMA_VERSION);
 }
+
+#[test]
+fn repair_only_range_dependencies_use_the_same_recipe_as_masks() {
+    use crate::{
+        AutoCoverRef, BlendOp, ComponentGeometry, CoverageRefine, GradientEnd, MaskComponent,
+        RepairEntry, RepairKind, RepairShape, SAMPLED_REPAIR_OPERATOR_VERSION, SampledRepair,
+        SampledRepairSegment, SourceMode,
+    };
+    let component = |id, object_id: &str, enabled| MaskComponent {
+        id,
+        enabled,
+        blend: BlendOp::Add,
+        inverted: false,
+        geometry: ComponentGeometry::ColorRange {
+            object_id: object_id.into(),
+            develop_prefix: "dev".into(),
+        },
+    };
+    let cover = |id: &str| {
+        Some(AutoCoverRef {
+            object_id: id.into(),
+            develop_prefix: "dev".into(),
+        })
+    };
+    let mut snapshot = snapshot(SourceKind::Ordinary, &[]);
+    snapshot.sampled_repairs = Some(SampledRepairSegment {
+        version: crate::SAMPLED_REPAIR_SEGMENT_VERSION,
+        items: vec![RepairEntry::Sampled(SampledRepair {
+            id: 1,
+            kind: RepairKind::Area,
+            enabled: true,
+            strength: 1.0,
+            algorithm_version: SAMPLED_REPAIR_OPERATOR_VERSION,
+            target: RepairShape::Area {
+                components: vec![component(1, "shape", true), component(2, "disabled", false)],
+                inverted: false,
+            },
+            target_refine: CoverageRefine::default(),
+            protection: None,
+            boundary: cover("borrowed"),
+            protection_cover: cover("glasses"),
+            target_anchor: GradientEnd { x: 3.0, y: 3.0 },
+            source_anchor: GradientEnd { x: 8.0, y: 3.0 },
+            source_mode: SourceMode::Manual,
+            range_refs: vec!["borrowed".into()],
+        })],
+    });
+    assert_eq!(
+        snapshot.range_object_ids(),
+        vec!["borrowed", "shape", "glasses"]
+    );
+}

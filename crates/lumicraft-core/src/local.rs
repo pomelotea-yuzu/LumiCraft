@@ -1056,11 +1056,17 @@ impl LocalOps {
         let x = px as f32 + 0.5;
         let y = py as f32 + 0.5;
         let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-        let (exponent, color) = self.masks.local_at(x, y, luma, self.monochrome);
+        let (exponent, color, chroma) = self.masks.local_effect_at(x, y, luma, self.monochrome);
         let gain = (2.0f32).powf(exponent);
         rgb[0] *= color[0] * gain;
         rgb[1] *= color[1] * gain;
         rgb[2] *= color[2] * gain;
+        if chroma.to_bits() != 1.0_f32.to_bits() {
+            let light = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            for channel in rgb {
+                *channel = light + (*channel - light) * chroma;
+            }
+        }
     }
 
     /// 源坐标点上的总指数；`rgb` 是**本步骤入口**的线性 RGB。

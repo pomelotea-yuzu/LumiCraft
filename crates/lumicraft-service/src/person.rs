@@ -342,7 +342,10 @@ fn provider_version(service: &EditorService) -> String {
     synthetic_provider(service).map_or_else(VisionProvider::version, |provider| provider.version())
 }
 
-fn segment(service: &EditorService, proxy: &ProxyImage) -> Result<Vec<RawCandidate>, ServiceError> {
+pub(crate) fn segment(
+    service: &EditorService,
+    proxy: &ProxyImage,
+) -> Result<Vec<RawCandidate>, ServiceError> {
     match synthetic_provider(service) {
         Some(provider) => provider.segment(proxy, MAX_CANDIDATES),
         None => VisionProvider.segment(proxy, MAX_CANDIDATES),
@@ -796,6 +799,18 @@ impl EditorService {
     /// # Errors
     /// handle 非法、候选代次失效、无会话/档库或写失败。
     pub fn confirm_person_range(&self, handle: &str) -> Result<RangeConfirmWire, ServiceError> {
+        self.confirm_person_range_seen(handle, None)
+    }
+
+    /// Confirm the person from the exact displayed candidate set.
+    ///
+    /// # Errors
+    /// The candidate is stale or cannot be saved.
+    pub fn confirm_person_range_seen(
+        &self,
+        handle: &str,
+        seen: Option<&str>,
+    ) -> Result<RangeConfirmWire, ServiceError> {
         use std::time::{SystemTime, UNIX_EPOCH};
         static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -814,6 +829,7 @@ impl EditorService {
                 .filter(|set| {
                     set.ticket.generation == state.analysis.generation
                         && set.ticket.activation == state.activation_id
+                        && seen.is_none_or(|seen| seen == set.key.identity())
                 })
                 .ok_or(ServiceError::Stale("person.candidates"))?;
             let candidate = set
@@ -1079,7 +1095,7 @@ impl EditorService {
 
     /// V3-14 · 供脸↔人归属读取当前代次的人物覆盖（按候选序号）。
     /// 只暴露只读覆盖引用，不改槽、不进存档；代次/激活失效时返回空集避免误归属。
-    pub(crate) fn current_person_coverages(&self) -> Vec<Arc<CoverageMap>> {
+    pub(crate) fn current_person_coverages(&self, seen: Option<&str>) -> Vec<Arc<CoverageMap>> {
         let Ok(state) = lock(&self.state) else {
             return Vec::new();
         };
@@ -1091,6 +1107,7 @@ impl EditorService {
         };
         if set.ticket.activation != state.activation_id
             || set.ticket.generation != state.analysis.generation
+            || seen.is_some_and(|key| key != set.key.identity())
         {
             return Vec::new();
         }

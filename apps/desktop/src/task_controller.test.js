@@ -116,8 +116,11 @@ test("旧批查询迟到不覆盖当前批，焦点与保存状态不被抢占",
 
 test("V3-10 同步完成显示撤销本批，未完成导出队列可读列出", async () => {
   const doc = fakeDom();
-  const invoke = async (cmd) => {
-    if (cmd === "prod_sync_undo") return { batchId: "sync-7", undone: 2 };
+  const invoke = async (cmd, args) => {
+    if (cmd === "prod_sync_undo") {
+      assert.deepEqual(args, { batchId: "sync-7" });
+      return { batchId: "sync-7", undone: 2 };
+    }
     if (cmd === "prod_export_unfinished") {
       return {
         queues: [{ batchId: "export-3", items: [
@@ -133,8 +136,8 @@ test("V3-10 同步完成显示撤销本批，未完成导出队列可读列出",
   });
   // 同步完成批次：撤销按钮可见。
   controller.show({ kind: "sync", batch: {
-    batchId: 7, done: true, stopped: false,
-    items: [{ photoId: "a", status: "saved" }],
+    id: 7, undoBatchId: "sync-7", done: true, stopped: false,
+    items: [{ photoId: "a", outcome: { kind: "saved" } }],
   }, generation: controller.generation() });
   assert.equal(doc.node("task-undo").hidden, false);
   assert.equal(doc.node("task-stop").hidden, true);
@@ -151,30 +154,23 @@ test("V3-10 同步完成显示撤销本批，未完成导出队列可读列出",
   assert.ok(doc.node("task-unfinished").children[0].children[0].textContent.includes("未完成 2 项"));
 });
 
-test("FIX09/7.2 同步批次有失败行时显示重试未完成并调用命令", async () => {
+test("FIX09/7.2 重试按钮按批次打开待确认预览", () => {
   const doc = fakeDom();
-  let retryCalls = 0;
-  let statusText = "";
-  const invoke = async (cmd) => {
-    if (cmd === "prod_sync_retry") { retryCalls += 1; return { batchId: 9, saved: 1 }; }
-    if (cmd === "prod_export_unfinished") return { queues: [] };
-    return {};
-  };
   const controller = createTaskController({
-    document: doc, invoke, status(t) { statusText = t; }, fail() {},
+    document: doc, invoke: async () => ({ queues: [] }), status() {}, fail() {},
   });
+  let reviewed;
+  controller.setSyncRetry((id) => { reviewed = id; });
   controller.show({ kind: "sync", batch: {
-    batchId: 9, done: true, stopped: false,
+    id: 9, undoBatchId: "sync-9", done: true, stopped: false,
     items: [
       { photoId: "a", outcome: { kind: "saved" } },
-      { photoId: "b", outcome: { kind: "failed", reason: "write_failed" } },
+      { photoId: "b", outcome: { kind: "skipped", reason: "sync.target_stale" } },
     ],
   }, generation: controller.generation() });
   const retryBtn = doc.node("task-retry-sync");
-  assert.equal(retryBtn.hidden, false, "有失败行应显示重试未完成");
+  assert.equal(retryBtn.hidden, false);
   retryBtn.fire("click");
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(retryCalls, 1, "点击应调用 prod_sync_retry");
-  assert.ok(statusText.includes("重试"), "重试有明确反馈");
+  assert.equal(reviewed, 9);
+  assert.equal(controller.current().batchId, 9);
 });

@@ -474,16 +474,7 @@ impl EditorService {
             .and_then(|n| n.checked_mul(4))
             .ok_or(ServiceError::Budget("depth_proxy_overflow"))?;
         let proxy_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, proxy_bytes)?);
-        let raw = {
-            let guard = self
-                .depth_provider
-                .lock()
-                .map_err(|_| ServiceError::Fault("lock.depth_provider"))?;
-            match guard.as_ref() {
-                Some(provider) => provider.estimate(&proxy),
-                None => CoreMlDepthProvider.estimate(&proxy),
-            }
-        }?;
+        let raw = self.estimate_depth_proxy(&proxy)?;
         let result_bytes = u64::from(raw.width)
             .checked_mul(u64::from(raw.height))
             .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64))
@@ -500,6 +491,20 @@ impl EditorService {
             proxy_rgba,
             _leases: vec![proxy_lease, result_lease],
         })
+    }
+
+    pub(crate) fn estimate_depth_proxy(
+        &self,
+        proxy: &ProxyImage,
+    ) -> Result<RawDepth, ServiceError> {
+        let guard = self
+            .depth_provider
+            .lock()
+            .map_err(|_| ServiceError::Fault("lock.depth_provider"))?;
+        match guard.as_ref() {
+            Some(provider) => provider.estimate(proxy),
+            None => CoreMlDepthProvider.estimate(proxy),
+        }
     }
 
     /// 在候选深度上点焦并确认：一次事务把深度对象与方案修订原子落库。
@@ -752,9 +757,32 @@ impl EditorService {
         rule: DepthBandRule,
         seen: Option<&str>,
     ) -> Result<RangeConfirmWire, ServiceError> {
-        use std::sync::atomic::Ordering;
-        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let (stored, develop_prefix) =
+            self.prepare_depth_range(rule, seen, crate::archive::new_id("auto-depth-"))?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        archive
+            .put_range_object(&stored)
+            .map_err(|_| ServiceError::Fault("depth_range.persist"))?;
+        {
+            let mut state = lock(&self.state)?;
+            lock(&self.depth_slot)?.candidate = None;
+            self.analysis_invalidate_locked(&mut state);
+        }
+        Ok(RangeConfirmWire {
+            object_id: stored.reference.object_id,
+            develop_prefix,
+            content_id: stored.reference.content_id,
+        })
+    }
 
+    pub(crate) fn prepare_depth_range(
+        &self,
+        rule: DepthBandRule,
+        seen: Option<&str>,
+        object_id: String,
+    ) -> Result<(StoredRangeObject, String), ServiceError> {
         if !rule.is_usable() {
             return Err(ServiceError::Fault("depth_range.bad_rule"));
         }
@@ -779,18 +807,7 @@ impl EditorService {
                 .cloned()
                 .ok_or(ServiceError::Stale("depth_range.candidates"))?
         };
-        let raw = &candidate.raw;
-        let valid_samples: Vec<f32> = raw
-            .depth
-            .iter()
-            .zip(raw.valid.iter())
-            .filter(|(_, valid)| **valid)
-            .map(|(depth, _)| *depth)
-            .collect();
-        if !depth_is_distinguishable(&valid_samples) {
-            return Err(ServiceError::Fault("depth_range.flat"));
-        }
-        // 把有效带 raw.rect 映射到源 S 全幅；带内逐格按区间规则求权重，带外/无效为 0。
+        let (band_w, band_h, samples) = depth_band_samples(&candidate.raw, rule)?;
         let source_size = candidate.key.source_size;
         let rect = CoverageRect {
             x0: 0,
@@ -798,31 +815,8 @@ impl EditorService {
             x1: source_size.0,
             y1: source_size.1,
         };
-        let band_w = raw.rect.width().max(1);
-        let band_h = raw.rect.height().max(1);
-        let mut samples: Vec<f32> = Vec::with_capacity((band_w * band_h) as usize);
-        for by in 0..band_h {
-            for bx in 0..band_w {
-                let gx = raw.rect.x0 + bx;
-                let gy = raw.rect.y0 + by;
-                let index = (gy as usize) * (raw.width as usize) + (gx as usize);
-                let weight = if gx >= raw.rect.x1
-                    || gy >= raw.rect.y1
-                    || index >= raw.depth.len()
-                    || !raw.valid[index]
-                {
-                    0.0
-                } else {
-                    rule.weight(raw.depth[index])
-                };
-                samples.push(weight);
-            }
-        }
-        if samples.iter().all(|&v| v <= 0.0) {
-            return Err(ServiceError::Fault("depth_range.empty"));
-        }
         let mut reference = RangeObjectRef {
-            object_id: String::new(),
+            object_id,
             kind: RangeKind::Auto(AutoSelectKind::Depth),
             schema: RANGE_OBJECT_SCHEMA_VERSION,
             source_hex: candidate.key.source_hex.clone(),
@@ -842,35 +836,13 @@ impl EditorService {
         )
         .map_err(|_| ServiceError::Fault("depth_range.coverage"))?;
         reference.content_id = coverage.content_id().to_string();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        reference.object_id = format!(
-            "auto-depth-{nanos:016x}-{}",
-            OBJECT_SEQ.fetch_add(1, Ordering::SeqCst)
-        );
-        let stored = StoredRangeObject {
-            reference: reference.clone(),
-            samples: samples.into(),
-        };
-        let archive = self
-            .archive_handle()
-            .ok_or(ServiceError::Fault("archive.detached"))?;
-        archive
-            .put_range_object(&stored)
-            .map_err(|_| ServiceError::Fault("depth_range.persist"))?;
-        // 确认即消费：放行下一次识别。
-        {
-            let mut state = lock(&self.state)?;
-            lock(&self.depth_slot)?.candidate = None;
-            self.analysis_invalidate_locked(&mut state);
-        }
-        Ok(RangeConfirmWire {
-            object_id: reference.object_id,
-            develop_prefix: candidate.key.develop_key.clone(),
-            content_id: reference.content_id,
-        })
+        Ok((
+            StoredRangeObject {
+                reference,
+                samples: samples.into(),
+            },
+            candidate.key.develop_key.clone(),
+        ))
     }
 
     /// 丢弃当前未确认的深度候选（取消、切图、切方案或输入变化时调用）。
@@ -911,11 +883,59 @@ impl EditorService {
     }
 }
 
+/// Sample the adopted band on the model's valid strip.
+pub(crate) fn depth_band_samples(
+    raw: &RawDepth,
+    rule: DepthBandRule,
+) -> Result<(u32, u32, Vec<f32>), ServiceError> {
+    if !rule.is_usable() {
+        return Err(ServiceError::Fault("depth_range.bad_rule"));
+    }
+    let valid_samples: Vec<f32> = raw
+        .depth
+        .iter()
+        .zip(raw.valid.iter())
+        .filter(|(_, valid)| **valid)
+        .map(|(depth, _)| *depth)
+        .collect();
+    if !depth_is_distinguishable(&valid_samples) {
+        return Err(ServiceError::Fault("depth_range.flat"));
+    }
+    let band_w = raw.rect.width().max(1);
+    let band_h = raw.rect.height().max(1);
+    let mut samples: Vec<f32> = Vec::with_capacity((band_w * band_h) as usize);
+    for by in 0..band_h {
+        for bx in 0..band_w {
+            let gx = raw.rect.x0 + bx;
+            let gy = raw.rect.y0 + by;
+            let index = (gy as usize) * (raw.width as usize) + (gx as usize);
+            let weight = if gx >= raw.rect.x1
+                || gy >= raw.rect.y1
+                || index >= raw.depth.len()
+                || !raw.valid[index]
+            {
+                0.0
+            } else {
+                rule.weight(raw.depth[index])
+            };
+            samples.push(weight);
+        }
+    }
+    if samples.iter().all(|&v| v <= 0.0) {
+        return Err(ServiceError::Fault("depth_range.empty"));
+    }
+    Ok((band_w, band_h, samples))
+}
+
 /// 焦点处焦深：从候选有效邻域取中值；落在无效域则拒绝（不可点焦）。
 ///
 /// 焦点是方向校正 S 的归一化坐标，深度只在 `rect` 有效带内（等比缩放 + 铺边）；
 /// 先换到带内格坐标再取邻域，否则竖图两侧会采样到铺边、且整体按整格错位。
-fn sample_focus_depth(raw: &RawDepth, focus_x: f32, focus_y: f32) -> Result<f32, ServiceError> {
+pub(crate) fn sample_focus_depth(
+    raw: &RawDepth,
+    focus_x: f32,
+    focus_y: f32,
+) -> Result<f32, ServiceError> {
     let rect = raw.rect;
     let band_w = (rect.x1 - rect.x0) as f32;
     let band_h = (rect.y1 - rect.y0) as f32;

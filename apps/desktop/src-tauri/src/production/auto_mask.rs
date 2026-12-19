@@ -48,6 +48,51 @@ pub fn prod_auto_confirm(
 }
 
 #[tauri::command]
+pub fn prod_auto_range_confirm(
+    state: State<'_, ProdState>,
+    selection: lumicraft_core::AutoSelectKind,
+    candidate_id: String,
+    activation: u64,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(Some(activation))
+        .map_err(|error| state.fail(error))?;
+    let confirmed = state
+        .service
+        .confirm_auto_range_candidate(selection, Some(&candidate_id))
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(confirmed).map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRangePreviewReq {
+    selection: lumicraft_core::AutoSelectKind,
+    candidate_id: String,
+    mask: lumicraft_core::ManualMask,
+    activation: u64,
+    revision: u64,
+}
+
+#[tauri::command]
+pub fn prod_auto_range_preview(
+    state: State<'_, ProdState>,
+    req: AutoRangePreviewReq,
+) -> Result<serde_json::Value, String> {
+    let pair = state
+        .service
+        .preview_auto_mask_composition(
+            req.selection,
+            &req.candidate_id,
+            req.mask,
+            req.activation,
+            req.revision,
+        )
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(pair).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub fn prod_auto_cancel(state: State<'_, ProdState>) -> Result<bool, String> {
     state
         .service
@@ -93,17 +138,37 @@ pub fn prod_auto_depth_range(
     state: State<'_, ProdState>,
     req: AutoDepthRangeReq,
 ) -> Result<serde_json::Value, String> {
-    let rule = lumicraft_core::DepthBandRule {
-        low: req.low,
-        high: req.high,
-        soft_low: req.soft_low,
-        soft_high: req.soft_high,
-    };
     let confirmed = state
         .service
-        .confirm_depth_range_candidate(rule, Some(&req.seen))
+        .confirm_depth_range_candidate(req.rule(), Some(&req.seen))
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(confirmed).map_err(|e| e.to_string())
+}
+
+impl AutoDepthRangeReq {
+    const fn rule(&self) -> lumicraft_core::DepthBandRule {
+        lumicraft_core::DepthBandRule {
+            low: self.low,
+            high: self.high,
+            soft_low: self.soft_low,
+            soft_high: self.soft_high,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn prod_auto_depth_preview(
+    state: State<'_, ProdState>,
+    req: AutoDepthRangeReq,
+    mask: lumicraft_core::ManualMask,
+    activation: u64,
+    revision: u64,
+) -> Result<serde_json::Value, String> {
+    let pair = state
+        .service
+        .preview_depth_mask_composition(req.rule(), &req.seen, mask, activation, revision)
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(pair).map_err(|error| error.to_string())
 }
 
 /// V3-14 · 2.6：把归属后的脸框确认成自动面部范围覆盖对象。
@@ -174,6 +239,18 @@ pub fn prod_auto_object_hit(
 pub struct ObjectConfirmReq {
     pub hit: usize,
     pub seen: String,
+}
+
+#[tauri::command]
+pub fn prod_auto_object_overlay(
+    state: State<'_, ProdState>,
+    req: ObjectConfirmReq,
+) -> Result<serde_json::Value, String> {
+    let overlay = state
+        .service
+        .object_overlay(req.hit, &req.seen)
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(overlay).map_err(|error| error.to_string())
 }
 
 /// V3-14/2.2：把命中实例确认成 `auto_object` 范围对象。

@@ -41,6 +41,22 @@ test("V3-14/2.4 取点不足或候选失效时不确认", async () => {
   assert.ok(!calls.some((x) => x.name === "prod_auto_depth_range"));
 });
 
+test("深度端点和两端过渡可独立修改，确认保留四个值", async () => {
+  const { c, calls } = harness();
+  await c.estimate();
+  await c.pick(0.9, 0.5);
+  await c.pick(0.2, 0.5);
+  c.setRuleValue("low", 0.25);
+  c.setRuleValue("high", 0.8);
+  c.setRuleValue("soft_low", 0.02);
+  c.setRuleValue("soft_high", 0.15);
+  c.setRuleValue("high", 0.2);
+  await c.confirm();
+  assert.deepEqual(calls.find((call) => call.name === "prod_auto_depth_range").args.req, {
+    low: 0.25, high: 0.8, softLow: 0.02, softHigh: 0.15, seen: "depth-key-1",
+  });
+});
+
 test("V3-14/2.4 第三次取点从近端重来，取消清空候选", async () => {
   const { c, calls } = harness();
   await c.estimate();
@@ -74,4 +90,20 @@ test("V3-14/2.4 采样失败原因展示且不记录取点", async () => {
   assert.equal(await c.pick(0.5, 0.5), false, "采样失败不接取点");
   assert.equal(c.state.near, null);
   assert.match(c.hint(), /depth\.focus_invalid/);
+});
+
+test("取消时在途的深度估计回包不会恢复候选", async () => {
+  let resolveEstimate;
+  const controller = createDepthBandController({
+    activation: () => 7,
+    invoke: (command) => command === "prod_lens_estimate"
+      ? new Promise((resolve) => { resolveEstimate = resolve; })
+      : Promise.resolve(),
+  });
+  const estimate = controller.estimate();
+  await controller.cancel();
+  resolveEstimate({ key: "late", p02: 0.1, p98: 0.9 });
+  assert.equal(await estimate, null);
+  assert.equal(controller.state.candidate, null);
+  assert.equal(controller.state.busy, false);
 });

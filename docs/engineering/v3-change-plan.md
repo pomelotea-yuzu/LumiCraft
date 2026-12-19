@@ -61,13 +61,9 @@
 
 **范围依据。** [20 个功能模块](../product/v3-positioning.md#功能总览)、[新版原型](../product/v3-positioning.md#第三块-ui-与交互)、[画质取舍](../product/v3-positioning.md#第四块画质取舍)和[性能与架构取舍](../product/v3-positioning.md#第五块性能与架构取舍)沿用前五块。单张 HDR 在本轮，打印和多帧摄影合成继续[按需储备](../product/v3-positioning.md#按需储备)。
 
-### FIX09 已归档 · 剩余挂账
+### FIX09 续做
 
-2026-12-19 · [FIX09 · 自动蒙版与批量同步修复](../../openspec/changes/archive/2026-12-19-fix-automatic-masks-and-batch-sync/proposal.md)已完成并归档（全量门禁绿）。承接 V3-14 的 4.5 同批重试已接通；归档后复现的蒙版成像、逐人分区、独立保护、编辑确认和跨批撤销问题已修复。
-
-仍挂账一项架构级能力：**同步另建版本逐目标决策**（V3-14 原 4.3 / FIX09 6.3）。`MaskDecision::NewVersion` 枚举与 `plan_mask_sync` 纯函数已存在，但 per-mask 决策未贯穿预检→请求→写。V3-14 曾给 `MaskIntent` 加目标 ID 被判破坏「跨图只传语义、不传身份/轮廓」设计红线而回退；正确做法是在预检/请求层按目标本地蒙版 ID 绑定决策（不改 MaskIntent），并补 `save_variant` 新 ID 分支与撤销。留待后续独立 Change，不冒充通过。详见 [FIX09 任务](../../openspec/changes/archive/2026-12-19-fix-automatic-masks-and-batch-sync/tasks.md)剩余项。
-
-下一阶段进入 V3-15，后续主线编号不变。
+2026-12-19 · [FIX09](../../openspec/changes/archive/2026-12-19-fix-automatic-masks-and-batch-sync/proposal.md)续做已接通 V3-14 的另建版本及同批重试。同步按逐版本预览确认，支持纯选片读取已存参考以及按目标重新选人和取点。另建版本保留原当前版本和组图引用，重开可撤销最近有写入的一批。其余完成范围和仍待验证的操作见 [FIX09 任务](../../openspec/changes/archive/2026-12-19-fix-automatic-masks-and-batch-sync/tasks.md)。
 
 ### 阶段一 单张修图
 

@@ -228,7 +228,7 @@ export function addRefineStroke(segment, maskId, stroke) {
   if (!stroke || !Array.isArray(stroke.paths) || stroke.paths.length === 0) return segment;
   return updateMask(segment, maskId, (mask) => {
     const refine = [...(mask.refine ?? [])];
-    if (refine.length === 0 && stroke.erase === true) return mask;
+    if (refine.length === 0 && stroke.erase === true && !mask.components.some((component) => component.enabled)) return mask;
     refine.push({
       erase: Boolean(stroke.erase),
       radius: Number(stroke.radius) || 1,
@@ -401,13 +401,30 @@ export function lutScopeImpact(patch, targetLut, masks) {
  * 只存 object_id/develop_prefix/selection 引用，不复制轮廓；人像与点选物体共用同一入口。
  * 不改传入段，调用方负责提交与选中。
  */
-export function attachAutoMask(segment, confirmed, { name, selection, personId = "" } = {}) {
+export function attachAutoMask(segment, confirmed, { name, selection, personId = "", targetMaskId, replaceComponentId, blend = "add", rule = "" } = {}) {
   if (!confirmed?.object_id || !selection) return null;
   const seg = segment?.masks ? segment : emptySegment();
+  const target = seg.masks.find((mask) => mask.id === targetMaskId);
+  if (targetMaskId != null && !target) return null;
+  if (target) {
+    const existing = target.components.find((component) => component.id === replaceComponentId);
+    if (replaceComponentId != null && !existing) return null;
+    const id = existing?.id ?? Math.max(0, ...target.components.map((component) => component.id)) + 1;
+    const component = automaticComponent(id, confirmed.object_id, confirmed.develop_prefix ?? "", selection, { personId, rule });
+    const next = updateMask(seg, target.id, (mask) => {
+      if (existing) {
+        mask.components = mask.components.map((item) => item.id === id ? { ...item, geometry: component.geometry } : item);
+      } else {
+        mask.components.push({ ...component, blend });
+      }
+      return mask;
+    });
+    return { segment: next, maskId: target.id };
+  }
   const maskId = allocateMaskId(seg.masks, 0);
   const mask = createMask(maskId, name || `自动选区 ${maskId}`);
   mask.components = [automaticComponent(1, confirmed.object_id, confirmed.develop_prefix ?? "", selection, {
-    personId,
+    personId, rule,
   })];
   return {
     segment: { ...seg, masks: [...(seg.masks ?? []), mask] },

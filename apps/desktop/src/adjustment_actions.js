@@ -12,7 +12,7 @@ import {
 import { selectedPhotoIds } from "./workspace_ui.js";
 
 export function createAdjustmentActions({
-  document, invoke, openTopLayer, closeTopLayer, taskController, readEditorContext,
+  document, invoke, openTopLayer, closeTopLayer, taskController, readEditorContext, refreshVariantIdentity,
   refreshPresets, fail, status, clearError,
 }) {
   const syncOpenBtn = document.getElementById("sync-open");
@@ -22,6 +22,9 @@ export function createAdjustmentActions({
   const c10TitleEl = document.getElementById("c10-title");
   const c10NoteEl = document.getElementById("c10-note");
   const c10ItemsEl = document.getElementById("c10-items");
+  const confirmBtn = document.getElementById("c10-confirm");
+  const previewEl = document.getElementById("sync-preview");
+  const previewMessage = document.getElementById("sync-preview-message");
 
   const state = {
     c10Candidates: null,
@@ -32,6 +35,7 @@ export function createAdjustmentActions({
     syncPrecheck: null,
     syncPresented: null,
     syncMasks: [],
+    reviewSync: null,
   };
 
   // ---- C10：按项同步与「我的预设」----
@@ -42,6 +46,7 @@ export function createAdjustmentActions({
   }
 
   function openItemDialog({ title, note, items, keys, onConfirm }) {
+    resetSyncReview();
     state.c10Confirm = onConfirm;
     const picked = createItemSelection(items);
     if (keys?.length) picked.set(keys);
@@ -55,7 +60,10 @@ export function createAdjustmentActions({
       box.type = "checkbox";
       box.dataset.key = item.key;
       box.checked = current.includes(item.key);
-      box.addEventListener("change", () => picked.toggle(item.key));
+      box.addEventListener("change", () => {
+        picked.toggle(item.key);
+        if (state.reviewSync) invalidateSyncReview(true);
+      });
       label.append(box, document.createTextNode(item.label));
       return label;
     }));
@@ -63,7 +71,8 @@ export function createAdjustmentActions({
     if (syncPanel) syncPanel.hidden = true;
     const maskPanel = document.getElementById("sync-masks");
     if (maskPanel) maskPanel.hidden = true;
-    document.getElementById("c10-confirm").disabled = false;
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = "确认";
     c10DialogEl.hidden = false;
     // UI03 D3：确认窗初始焦点在始终可用的「取消」，加载完成不抢焦点。
     const cancel = document.getElementById("c10-cancel");
@@ -71,49 +80,286 @@ export function createAdjustmentActions({
     clearError();
   }
 
-  document.getElementById("c10-cancel").addEventListener("click", () => {
+  function discardSyncPreview(preview) {
+    if (preview) void invoke("prod_sync_discard_preview", { token: preview.token }).catch(() => {});
+  }
+
+  function resetSyncReview() {
+    discardSyncPreview(state.reviewSync?.preview);
+    state.reviewSync = null;
+    previewEl.replaceChildren();
+    previewEl.hidden = true;
+    previewMessage.textContent = "";
+    previewMessage.hidden = true;
+  }
+
+  function closeItemDialog() {
+    const returnToSet = state.reviewSync?.onClose;
+    resetSyncReview();
     c10DialogEl.hidden = true;
     state.c10Confirm = null;
     closeTopLayer(c10DialogEl);
-  });
-  document.getElementById("c10-confirm").addEventListener("click", () => {
-    const confirm = state.c10Confirm;
+    returnToSet?.();
+  }
+
+  document.getElementById("c10-cancel").addEventListener("click", closeItemDialog);
+  confirmBtn.addEventListener("click", () => {
     const keys = state.c10Selection?.keys() ?? [];
-    c10DialogEl.hidden = true;
-    state.c10Confirm = null;
-    closeTopLayer(c10DialogEl);
+    if (state.reviewSync) {
+      void reviewOrStartSync(keys);
+      return;
+    }
+    const confirm = state.c10Confirm;
+    closeItemDialog();
     confirm?.(keys);
   });
 
-  async function runSync(req) {
-    const hasSegments = req?.segments?.rawDevelop === true || req?.segments?.geometry === true;
-    const maskCount = (req?.autoMaskIds ?? []).length;
-    const hasKeys = (req?.keys ?? []).length > 0
-      || (req?.film?.keys ?? []).length > 0
-      || (req?.lightColorKeys ?? []).length > 0
-      || hasSegments;
-    // V3-14/4.1：仅勾选自动蒙版也是有效同步意图，空调整项不能把它挡在外面。
-    if (!req || (!hasKeys && maskCount === 0)) {
-      status("未勾选调整项或自动蒙版，未启动同步");
+  function invalidateSyncReview(resetChoices) {
+    const review = state.reviewSync;
+    if (!review) return;
+    if (resetChoices) {
+      review.choices.clear();
+      previewEl.replaceChildren();
+      previewEl.hidden = true;
+    }
+    review.generation += 1;
+    review.loading = false;
+    discardSyncPreview(review.preview);
+    review.preview = null;
+    previewMessage.textContent = "请预览当前选择。";
+    refreshSyncConfirm();
+  }
+
+  const reasons = {
+    "sync.mask_skipped": "未应用蒙版",
+    "sync.mask_excluded": "已排除",
+    "sync.mask_conflict": "目标已有同类蒙版，默认跳过",
+    "sync.mask_needs_target_selection": "需要在目标照片上选定范围",
+    "sync.mask_needs_refine": "参考蒙版有人工修正，需在目标重新确认",
+    "sync.mask_mixed_components": "含不可同步的组成区",
+    "sync.mask_capacity": "目标蒙版已达上限",
+    "sync.target_stale": "目标版本已变化，请重新打开同步",
+    "sync.target_changed": "原片已变化，请重新打开同步",
+    "sync.target_active_version": "此版本正在编辑。关闭编辑后可重新同步。",
+    "sync.mask_no_result": "没有识别到可靠范围",
+    "sync.mask_pick_background": "该点没有命中范围，请换一个位置",
+    "sync.mask_pick_ambiguous": "该点落在多个人重叠处，请选一处独立可见的位置",
+    "depth_range.bad_rule": "两点深度太接近，请换一组远近点",
+    "sync.copy_mask_unavailable": "新版本所需范围未能生成，此目标暂不写入",
+  };
+  const labels = { add: "新增", skipped: "跳过", replace: "替换指定蒙版", newVersion: "另建版本", failed: "识别失败" };
+  const reasonLabel = (reason) => reasons[reason] ?? reasons[reason?.replace(/^service\.(?:fault|stale)\./, "")] ?? reason;
+
+  function maskChoice(review, row, mask) {
+    const key = `${row.rowId}:${mask.sourceMaskId}`;
+    return {
+      value: () => review.choices.get(key) ?? {
+        rowId: row.rowId, photoId: row.photoId, sourceMaskId: mask.sourceMaskId, action: "default", picks: [],
+      },
+      set(next) {
+        if (next.action === "default" && !next.picks?.length) review.choices.delete(key);
+        else review.choices.set(key, next);
+        invalidateSyncReview(false);
+        discardImages();
+      },
+    };
+  }
+
+  function targetSelection(row, mask, choice) {
+    const section = document.createElement("div");
+    section.className = "sync-target-picks";
+    const names = { person: "人物", face: "面部", hair: "头发", body: "身体", skin: "皮肤", object: "物体", depth: "深度区间" };
+    const pickedPerson = new Set(["person", "face", "hair", "body", "skin"]);
+    mask.needs.forEach((need) => {
+      const label = document.createElement("p");
+      const frame = document.createElement("div");
+      frame.className = "sync-pick-frame";
+      const image = document.createElement("img");
+      image.alt = `在目标照片上选择${names[need.selection]}`;
+      image.src = `data:image/png;base64,${row.selectionPng}`;
+      image.draggable = false;
+      const clear = document.createElement("button");
+      clear.type = "button";
+      clear.textContent = "清除取点";
+      const draw = () => {
+        const points = choice.value().picks?.find((pick) => pick.component === need.component)?.points ?? [];
+        const name = `组成区 ${need.component + 1} · ${names[need.selection]}`;
+        label.textContent = points.length === need.points
+          ? `${name} · 已取点，可重新预览`
+          : need.points === 2 ? `${name} · 请点选${points.length ? "远端" : "近端"}`
+            : `${name} · 请点击目标照片中的${pickedPerson.has(need.selection) ? "本人" : "物体"}`;
+        frame.replaceChildren(image, ...points.map(([x, y], index) => {
+          const marker = document.createElement("span");
+          marker.textContent = String(index + 1);
+          marker.style.left = `${x * 100}%`;
+          marker.style.top = `${y * 100}%`;
+          return marker;
+        }));
+        clear.disabled = !points.length;
+      };
+      const setPoints = (points) => {
+        const previous = choice.value();
+        const picks = (previous.picks ?? []).filter((pick) => pick.component !== need.component);
+        if (points.length) picks.push({ component: need.component, points });
+        choice.set({ ...previous, picks });
+        draw();
+      };
+      image.addEventListener("click", (event) => {
+        if (choice.value().action === "skip") return;
+        const { width, height, left, top } = image.getBoundingClientRect();
+        const point = [(event.clientX - left) / width, (event.clientY - top) / height];
+        if (point.some((value) => !(value >= 0 && value < 1))) return;
+        const previous = choice.value().picks?.find((pick) => pick.component === need.component)?.points ?? [];
+        setPoints(previous.length === need.points ? [point] : [...previous, point]);
+      });
+      clear.addEventListener("click", () => setPoints([]));
+      draw();
+      section.append(label, frame, clear);
+    });
+    return section;
+  }
+
+  function renderSyncPreview(preview, review) {
+    previewEl.replaceChildren();
+    previewEl.hidden = false;
+    for (const row of preview.rows) {
+      const target = state.syncPresented?.rows.find((entry) => entry.photoId === row.photoId);
+      const card = document.createElement("section");
+      card.className = "sync-preview-row";
+      const heading = document.createElement("h3");
+      const version = target?.variants.find((entry) => entry.variantId === row.variantId);
+      heading.textContent = target
+        ? [target.name, version?.name].filter(Boolean).join(" · ")
+        : taskController.nameOf(row.photoId, row.variantId);
+      card.append(heading);
+      const result = document.createElement("p");
+      result.textContent = row.reason ? reasonLabel(row.reason) : row.newVersion ? "保存到同步副本"
+        : row.changed ? "应用到所选版本" : "没有可写入的变化";
+      card.append(result);
+      if (row.beforePng && row.afterPng) {
+        const comparison = document.createElement("div");
+        comparison.className = "sync-preview-pair";
+        for (const [caption, data] of [["修改前", row.beforePng], ["应用后", row.afterPng]]) {
+          const figure = document.createElement("figure");
+          const image = document.createElement("img");
+          image.src = `data:image/png;base64,${data}`;
+          image.alt = `${heading.textContent} ${caption}`;
+          const text = document.createElement("figcaption");
+          text.textContent = caption;
+          figure.append(image, text);
+          comparison.append(figure);
+        }
+        card.append(comparison);
+      }
+      for (const mask of row.masks) {
+        const choice = maskChoice(review, row, mask);
+        const line = document.createElement("div");
+        const label = document.createElement("span");
+        label.textContent = `${mask.name} · ${labels[mask.action] ?? mask.action}${mask.reason ? `（${reasonLabel(mask.reason)}）` : ""}`;
+        line.append(label);
+        if (mask.replacements.length || mask.canCreateVersion || mask.action === "add" || mask.needs?.length) {
+          const select = document.createElement("select");
+          select.setAttribute("aria-label", `${heading.textContent} · ${mask.name}的处理方式`);
+          const options = [
+            ["default", "默认决定"],
+            ["skip", "跳过"],
+            ...mask.replacements.map((item) => [`replace-${item.id}`, `替换 ${item.name}`]),
+          ];
+          if (mask.canCreateVersion) options.push(["newVersion", "另建版本"]);
+          for (const [value, caption] of options) {
+            const option = document.createElement("option");
+            option.value = value;
+            option.textContent = caption;
+            select.append(option);
+          }
+          const selected = choice.value();
+          select.value = selected?.action === "replace" ? `replace-${selected.targetMaskId}`
+            : (selected.action !== "default" ? selected.action : null) ?? (mask.targetMaskId != null ? `replace-${mask.targetMaskId}`
+              : mask.action === "newVersion" ? "newVersion" : "default");
+          select.addEventListener("change", () => {
+            const action = select.value;
+            choice.set({
+              ...choice.value(),
+              ...(action.startsWith("replace-")
+                ? { action: "replace", targetMaskId: Number(action.slice(8)) }
+                : { action }),
+            });
+          });
+          line.append(select);
+        }
+        if (mask.needs?.length && row.selectionPng) line.append(targetSelection(row, mask, choice));
+        if (mask.coveragePng) {
+          const image = document.createElement("img");
+          image.className = "sync-pick-result";
+          image.alt = `${mask.name} 应用后的最终覆盖`;
+          image.src = `data:image/png;base64,${mask.coveragePng}`;
+          line.append(image);
+        }
+        card.append(line);
+      }
+      previewEl.append(card);
+    }
+  }
+
+  function discardImages() {
+    for (const pair of previewEl.querySelectorAll(".sync-preview-pair, .sync-pick-result")) pair.remove();
+  }
+
+  async function reviewOrStartSync(keys) {
+    const review = state.reviewSync;
+    if (!review || review.loading) return;
+    if (!review.preview?.rows.some((row) => row.changed)) {
+      const req = review.retryId == null ? review.request(keys) : null;
+      if (!req && review.retryId == null) return;
+      const generation = ++review.generation;
+      review.loading = true;
+      previewMessage.textContent = "正在准备目标预览…";
+      refreshSyncConfirm();
+      try {
+        const choices = [...review.choices.values()];
+        const preview = review.retryId == null
+          ? await invoke("prod_sync_preview", { req, choices })
+          : await invoke("prod_sync_retry_preview", { id: review.retryId, choices });
+        if (state.reviewSync !== review || generation !== review.generation) {
+          discardSyncPreview(preview);
+          return;
+        }
+        review.preview = preview;
+        renderSyncPreview(preview, review);
+        previewEl.scrollIntoView({ block: "start" });
+        const waiting = preview.rows.some((row) => row.masks.some((mask) => mask.needs?.length && !mask.coveragePng));
+        previewMessage.textContent = waiting ? "需要重选的范围可在对应目标照片上取点，再预览当前选择。"
+          : preview.rows.some((row) => row.changed)
+          ? "检查修改前后和蒙版决定，再应用同步。"
+          : "当前选择没有可写入的变化。";
+      } catch (error) {
+        if (state.reviewSync === review && generation === review.generation) {
+          previewMessage.textContent = error?.message || String(error);
+        }
+      } finally {
+        if (state.reviewSync === review && generation === review.generation) {
+          review.loading = false;
+          refreshSyncConfirm();
+        }
+      }
       return;
     }
-    const out = await invoke("prod_sync_begin", { req });
-    const targetIds = req.targetIds ?? [];
-    state.syncJobId = out.id;
-    syncStopBtn.hidden = false;
-    status(`同步已接纳 ${targetIds.length} 张 / ${(req.keys ?? []).length} 项 / ${maskCount} 个蒙版，正在运行…`);
-    clearError();
-    // V3-14/4.2：拿一次只读蒙版决策预览（不改档、不影响同步主流程）；失败仅记状态。
-    if (maskCount > 0) {
-      invoke("prod_sync_mask_preview", { id: out.id })
-        .then((decisions) => {
-          if (Array.isArray(decisions) && decisions.length) {
-            status(`蒙版同步预览：${decisions.length} 项已按目标核对`);
-          }
-        })
-        .catch(() => { /* 预览失败不阻断同步 */ });
+    review.loading = true;
+    refreshSyncConfirm();
+    try {
+      const out = await invoke("prod_sync_begin", { token: review.preview.token });
+      if (state.reviewSync === review) closeItemDialog();
+      state.syncJobId = out.id;
+      syncStopBtn.hidden = false;
+      status("正在同步已确认的结果…");
+      clearError();
+      pollSync(out.id);
+    } catch (error) {
+      if (state.reviewSync === review) {
+        invalidateSyncReview(false);
+        previewMessage.textContent = error?.message || String(error);
+      }
     }
-    pollSync(out.id);
   }
 
   function pollSync(id) {
@@ -144,13 +390,12 @@ export function createAdjustmentActions({
   }
 
   /** UI03 D2/T06：把预查结果渲染成可核对的逐目标方案行。 */
-  function renderSyncTargets(panel, presented) {
+  function renderSyncTargets(panel, presented, source, variantName, group) {
     panel.hidden = false;
     panel.replaceChildren();
-    const source = captureSyncSource(readEditorContext());
     const head = document.createElement("p");
     head.className = "sync-source";
-    head.textContent = `来源：${readEditorContext().workspaceState.entries.find((e) => e.photoId === source.sourcePhotoId)?.name ?? source.sourcePhotoId}（${source.noRecord ? "默认方案（未首存）" : source.variantId}）`;
+    head.textContent = `来源：${group.entries.find((e) => e.photoId === source.sourcePhotoId)?.name ?? source.sourcePhotoId}（${source.noRecord ? "默认方案（未首存）" : variantName || source.variantId}）`;
     panel.append(head);
     for (const row of presented.rows) {
       const line = document.createElement("div");
@@ -164,37 +409,56 @@ export function createAdjustmentActions({
         reason.className = "sync-unavailable";
         reason.textContent = `不可用（${row.reason ?? "archive.unavailable"}）`;
         line.append(reason);
-      } else if (!row.variants.length) {
-        const badge = document.createElement("span");
-        badge.textContent = "默认方案（无存档）";
-        line.append(badge);
-      } else {
-        const select = document.createElement("select");
-        select.dataset.syncVariant = row.photoId;
-        select.setAttribute("aria-label", `${row.name} 的目标方案`);
-        for (const v of row.variants) {
-          const option = document.createElement("option");
-          option.value = v.variantId;
-          option.textContent = `${v.name || "默认方案"} · 第 ${v.revision} 版${v.current ? "（当前）" : ""}`;
-          select.append(option);
+        if (!row.chosenIds.length) {
+          const excluded = document.createElement("input");
+          excluded.type = "checkbox";
+          excluded.hidden = true;
+          excluded.dataset.syncVariant = row.photoId;
+          line.append(excluded);
         }
-        select.value = row.chosen ?? row.variants[0].variantId;
-        select.addEventListener("change", () => {
-          if (!state.syncPrecheck) return;
-          const choices = collectSyncChoices(panel);
-          state.syncPresented = presentTargets(state.syncPrecheck, choices);
-          refreshSyncConfirm();
+      } else if (!row.variants.length) {
+        const item = document.createElement("label");
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = "";
+        box.setAttribute("aria-label", `${row.name} · 默认方案（无存档）`);
+        box.dataset.syncVariant = row.photoId;
+        box.checked = row.chosenIds.includes(null);
+        box.addEventListener("change", () => {
+          state.syncPresented = presentTargets(state.syncPrecheck, collectSyncChoices(panel), source);
+          invalidateSyncReview(true);
         });
-        line.append(select);
+        item.append(box, document.createTextNode("默认方案（无存档）"));
+        line.append(item);
+      } else {
+        const versions = document.createElement("div");
+        versions.className = "sync-target-versions";
+        for (const v of row.variants) {
+          const item = document.createElement("label");
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          box.setAttribute("aria-label", `${row.name} · ${v.name || "默认方案"}`);
+          box.dataset.syncVariant = row.photoId;
+          box.value = v.variantId;
+          box.checked = row.chosenIds.includes(v.variantId);
+          box.addEventListener("change", () => {
+            state.syncPresented = presentTargets(state.syncPrecheck, collectSyncChoices(panel), source);
+            invalidateSyncReview(true);
+          });
+          item.append(box, document.createTextNode(`${v.name || "默认方案"} · 第 ${v.revision} 版${v.current ? "（当前）" : ""}`));
+          versions.append(item);
+        }
+        line.append(versions);
       }
       panel.append(line);
     }
   }
 
   function collectSyncChoices(panel) {
-    const choices = {};
-    for (const select of panel.querySelectorAll("[data-sync-variant]")) {
-      choices[select.dataset.syncVariant] = select.value;
+    const choices = Object.create(null);
+    for (const box of panel.querySelectorAll("[data-sync-variant]")) {
+      const selected = choices[box.dataset.syncVariant] ??= [];
+      if (box.checked) selected.push(box.value || null);
     }
     return choices;
   }
@@ -220,7 +484,9 @@ export function createAdjustmentActions({
       const box = document.createElement("input");
       box.type = "checkbox";
       box.dataset.syncMask = String(mask.id);
+      box.setAttribute("aria-label", `同步蒙版 ${mask.name}`);
       box.checked = false;
+      box.addEventListener("change", () => invalidateSyncReview(true));
       const detail = [
         mask.kinds.join("+"),
         mask.refined ? "已修边" : null,
@@ -241,63 +507,207 @@ export function createAdjustmentActions({
   }
 
   function refreshSyncConfirm() {
-    const ok = Boolean(state.syncPresented?.confirmable);
-    document.getElementById("c10-confirm").disabled = !ok;
+    const review = state.reviewSync;
+    if (!review) return;
+    const selected = (state.c10Selection?.keys() ?? []).length > 0
+      || collectSyncMaskIds(document.getElementById("sync-masks")).length > 0;
+    const canReview = review.retryId != null || (state.syncPresented?.confirmable && selected);
+    confirmBtn.disabled = review.loading || !canReview
+      || Boolean(review.preview && !review.preview.rows.some((row) => row.changed));
+    confirmBtn.textContent = review.preview?.rows.some((row) => row.changed) ? "应用同步" : "预览同步";
   }
 
-  syncOpenBtn.addEventListener("click", () => {
+  function chooseSavedSyncReference(group) {
+    const dialog = document.getElementById("sync-reference-dialog");
+    const photo = document.getElementById("sync-reference-photo");
+    const version = document.getElementById("sync-reference-version");
+    const note = document.getElementById("sync-reference-note");
+    const cancel = document.getElementById("sync-reference-close");
+    const next = document.getElementById("sync-reference-next");
+    const option = (value, text) => {
+      const el = document.createElement("option");
+      el.value = value;
+      el.textContent = text;
+      return el;
+    };
+    photo.replaceChildren(option("", "请选择"), ...group.entries.map((entry) => option(entry.photoId, entry.name)));
+    version.replaceChildren();
+    version.disabled = next.disabled = true;
+    note.textContent = "可选择已保存的任一版本。浏览和确认都保持当前选片页面。";
+    return new Promise((resolve) => {
+      let generation = 0;
+      let row = null;
+      const finish = (choice) => {
+        generation++;
+        photo.onchange = version.onchange = cancel.onclick = next.onclick = null;
+        dialog.hidden = true;
+        closeTopLayer(dialog);
+        resolve(choice);
+      };
+      cancel.onclick = () => finish(null);
+      photo.onchange = async () => {
+        const seq = ++generation;
+        row = null;
+        version.replaceChildren();
+        version.disabled = next.disabled = true;
+        if (!photo.value) {
+          note.textContent = "请选择参考照片。";
+          return;
+        }
+        note.textContent = "正在读取已保存版本…";
+        try {
+          const precheck = await invoke("prod_sync_precheck", {
+            req: { workspaceId: group.workspaceId, targetIds: [photo.value] },
+          });
+          if (seq !== generation) return;
+          row = precheck.rows[0];
+          if (!row?.variants.length || !row.bindingSha256) {
+            note.textContent = "这张照片没有可用的已保存版本。";
+            return;
+          }
+          version.replaceChildren(...row.variants.map((entry) =>
+            option(entry.variantId, `${entry.name || "默认方案"} · 第 ${entry.revision} 版`)));
+          const preferred = row.variants.find((entry) => entry.variantId === row.preferredVariantId);
+          version.value = preferred?.variantId ?? row.currentVariantId ?? row.variants[0].variantId;
+          version.disabled = next.disabled = false;
+          note.textContent = "请选择用作同步参考的版本。";
+        } catch (error) {
+          if (seq === generation) note.textContent = error?.message ?? String(error);
+        }
+      };
+      next.onclick = async () => {
+        const variant = row?.variants.find((entry) => entry.variantId === version.value);
+        if (!variant) return;
+        const seq = ++generation;
+        next.disabled = version.disabled = photo.disabled = true;
+        const source = {
+          sourcePhotoId: row.photoId, bindingSha256: row.bindingSha256, savedReference: true,
+          noRecord: false, variantId: variant.variantId, revision: variant.revision,
+          revisionToken: variant.revisionToken, activationId: 0, editContext: 0,
+        };
+        note.textContent = "正在读取参考方案…";
+        try {
+          const saved = await invoke("prod_sync_saved_source", { workspaceId: group.workspaceId, reference: source });
+          if (seq !== generation) return;
+          finish({
+            source: { ...source, activationId: saved.activationId },
+            candidates: saved.candidates, document: saved.document, name: variant.name,
+          });
+        } catch (error) {
+          if (seq === generation) {
+            note.textContent = error?.message ?? String(error);
+            next.disabled = version.disabled = photo.disabled = false;
+          }
+        }
+      };
+      photo.disabled = false;
+      dialog.hidden = false;
+      openTopLayer(dialog, photo, () => finish(null));
+    });
+  }
+
+  let syncDialogOpening = false;
+  async function openSyncDialog(namedSet = null, returnToSet) {
+    if (syncDialogOpening || state.reviewSync) {
+      returnToSet?.();
+      return;
+    }
+    syncDialogOpening = true;
     try {
-      const group = readEditorContext().workspaceState;
-      const targets = orderedTargets(group, group.currentId, selectedPhotoIds(group));
-      if (!targets.length) throw new Error("请先勾选其它照片（同步不含当前照片）");
       const context = readEditorContext();
-      Promise.all([
-        c10Candidates(),
-        invoke("prod_sync_precheck", {
-          req: { workspaceId: group.workspaceId, targetIds: targets },
-        }),
-      ]).then(([{ items, filmItems }, precheck]) => {
-        state.syncPrecheck = precheck;
-        state.syncPresented = presentTargets(precheck, null);
-        // V3-14/4.1：来源文档里的自动蒙版作为可同步候选，默认不勾选。
-        state.syncMasks = syncMaskCandidates(state.syncPrecheck?.sourceDocument ?? context.document);
-        openItemDialog({
-          title: "按项同步到所选",
-          note: `来源：当前照片；目标：${targets.length} 张已勾选照片。未勾选的项目保持各自原值。`,
-          items: [...items, ...(filmItems || [])],
-          keys: [],
-          onConfirm: (keys) => {
-            const targetPanel = document.getElementById("sync-targets");
-            const maskPanel = document.getElementById("sync-masks");
-            const choices = collectSyncChoices(targetPanel);
-            const maskIds = state.syncMasks.length ? collectSyncMaskIds(maskPanel) : [];
-            const req = buildFormalSyncRequest(
-              {
-                workspaceId: group.workspaceId,
-                sourcePhotoId: group.currentId,
-                activationId: context.activationId,
-                editContext: context.editContext,
-                baseRevision: context.revision,
-                sourceVariantId: context.variant?.variantId ?? null,
-                targetIds: targets,
-              },
-              captureSyncSource(context),
-              state.syncPresented.rows,
-              choices,
-              keys,
-              {},
-              maskIds,
-            );
-            runSync(req).catch((error) => fail(error?.message || String(error)));
-          },
-        });
-        renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented);
-        renderSyncMasks(document.getElementById("sync-masks"), state.syncMasks);
-        refreshSyncConfirm();
-      }).catch((error) => fail(error?.message || String(error)));
+      const group = namedSet
+        ? await invoke("prod_sync_photo_set", { setId: namedSet.setId, revision: namedSet.revision })
+        : context.workspaceState;
+      const targets = namedSet ? group.entries.map((entry) => entry.photoId)
+        : orderedTargets(group, null, selectedPhotoIds(group));
+      if (!targets.length) throw new Error("请先勾选目标照片");
+      let reference;
+      if (!namedSet && context.sourceId && group.currentId) {
+        await refreshVariantIdentity();
+        const confirmed = readEditorContext();
+        if (confirmed.workspaceState.workspaceId !== group.workspaceId || confirmed.currentPhotoId !== group.currentId) return;
+        reference = {
+          source: captureSyncSource(confirmed), candidates: await c10Candidates(),
+          document: confirmed.document, name: confirmed.variant?.name,
+        };
+      } else {
+        reference = await chooseSavedSyncReference(group);
+        if (!reference) return;
+      }
+      const { source, candidates: { items, filmItems, lightItems }, document: sourceDocument } = reference;
+      const precheck = await invoke("prod_sync_precheck", {
+        req: { workspaceId: group.workspaceId, targetIds: targets },
+      });
+      if (!namedSet && readEditorContext().workspaceState.workspaceId !== group.workspaceId) return;
+      state.syncPrecheck = precheck;
+      for (const target of precheck.rows) {
+        taskController.rememberName(target.photoId, target.name);
+        for (const version of target.variants) taskController.rememberVersionName(version.variantId, version.name);
+      }
+      const initial = namedSet ? Object.fromEntries(targets.map((id) => [id, []])) : null;
+      state.syncPresented = presentTargets(precheck, initial, source);
+      if (!state.syncPresented.rows.length) throw new Error("勾选的照片没有其它可同步版本");
+      state.syncMasks = syncMaskCandidates(sourceDocument);
+      openItemDialog({
+        title: "按项同步到所选",
+        note: namedSet ? "勾选此组图中的目标版本和要同步的调整。组图成员和版本引用会保留。"
+          : "核对参考和目标版本。未勾选的调整保持各版本原值。",
+        items: [...items, ...(filmItems || []), ...(lightItems || [])],
+        keys: [],
+      });
+      state.reviewSync = {
+        generation: 0, loading: false, preview: null, choices: new Map(),
+        request: (keys) => {
+          const targetPanel = document.getElementById("sync-targets");
+          const maskPanel = document.getElementById("sync-masks");
+          return buildFormalSyncRequest(
+            {
+              workspaceId: group.workspaceId,
+              sourcePhotoId: source.sourcePhotoId,
+              activationId: source.activationId,
+              editContext: source.editContext,
+              baseRevision: source.revision,
+              sourceVariantId: source.variantId,
+              targetIds: targets,
+            },
+            source,
+            state.syncPresented.rows,
+            collectSyncChoices(targetPanel),
+            keys,
+            {},
+            collectSyncMaskIds(maskPanel),
+          );
+        },
+      };
+      previewMessage.hidden = false;
+      previewMessage.textContent = "选择要同步的调整和蒙版。";
+      renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented, source, reference.name, group);
+      renderSyncMasks(document.getElementById("sync-masks"), state.syncMasks);
+      refreshSyncConfirm();
+      state.reviewSync.onClose = returnToSet;
+      returnToSet = null;
     } catch (error) {
       fail(error?.message || String(error));
+    } finally {
+      syncDialogOpening = false;
+      returnToSet?.();
     }
+  }
+
+  syncOpenBtn.addEventListener("click", () => { void openSyncDialog(); });
+  document.getElementById("grid-sync-open")?.addEventListener("click", () => { void openSyncDialog(); });
+
+  taskController.setSyncRetry((id) => {
+    state.syncPresented = null;
+    openItemDialog({
+      title: "重试同步未完成项",
+      note: "沿用原批次的参考调整。按当前目标确认预览后，只应用未完成的项目。",
+      items: [],
+      keys: [],
+    });
+    state.reviewSync = { retryId: id, generation: 0, loading: false, preview: null, choices: new Map() };
+    previewMessage.hidden = false;
+    void reviewOrStartSync([]);
   });
 
   syncStopBtn.addEventListener("click", () => {
@@ -343,5 +753,5 @@ export function createAdjustmentActions({
     }).catch((error) => fail(error?.message || String(error)));
   });
 
-  return { c10Candidates, openItemDialog };
+  return { c10Candidates, openItemDialog, openNamedSetSync: openSyncDialog };
 }

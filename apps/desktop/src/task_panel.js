@@ -27,7 +27,7 @@ export function projectBatch(batch, { kind, nameOf = () => null, generation = 0 
     kind,
     batchId: batch.batchId,
     photoId: item.photoId,
-    name: nameOf(item.photoId) ?? item.fileName ?? "照片",
+    name: nameOf(item.photoId, item.variantId) ?? item.fileName ?? "照片",
     status: item.status,
     label: statusLabel(item),
     reason: item.reason ?? null,
@@ -64,7 +64,8 @@ export function projectSync(batch, opts = {}) {
       ...batch,
       items: (batch.items ?? []).map((item) => ({
         photoId: item.photoId,
-        status: item.outcome?.kind,
+        variantId: item.variantId,
+        status: !batch.done && item.outcome?.kind === "notRun" ? "pending" : item.outcome?.kind,
         reason: item.outcome?.reason,
       })),
       batchId: batch.id,

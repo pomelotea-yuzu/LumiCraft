@@ -115,6 +115,7 @@ fn skin_edit_json(state: &ProdState, outcome: &CommitOutcome) -> serde_json::Val
 #[tauri::command]
 pub fn prod_skin_range(
     state: State<'_, ProdState>,
+    seen: String,
     req: SkinToggleReq,
 ) -> Result<serde_json::Value, String> {
     state
@@ -122,7 +123,7 @@ pub fn prod_skin_range(
         .map_err(|e| state.fail(e))?;
     let confirmed = state
         .service
-        .confirm_skin_range(None)
+        .confirm_skin_range_seen(None, Some(&seen))
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(confirmed).map_err(|e| e.to_string())
 }

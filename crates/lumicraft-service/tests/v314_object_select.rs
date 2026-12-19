@@ -61,6 +61,14 @@ fn real_object_pick_and_confirm() {
         }
     }
     let (px, py, hit) = found.expect("前景覆盖内应能扫到命中点");
+    let overlay = service.object_overlay(hit, &detection.key).unwrap();
+    assert_eq!(
+        overlay.rgba.len(),
+        (overlay.width * overlay.height * 4) as usize
+    );
+    let (pixels, _) = overlay.rgba.as_chunks::<4>();
+    assert!(pixels.iter().any(|pixel| pixel[3] >= 128));
+    assert!(pixels.iter().any(|pixel| pixel[3] == 0));
     let confirmed = service.confirm_object(hit, &detection.key).unwrap();
     assert!(confirmed.object_id.starts_with("auto-object-"));
     println!(

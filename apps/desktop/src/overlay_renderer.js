@@ -166,11 +166,11 @@ function drawPersonCandidates() {
   const m = view.mapping;
   const person = view.person;
   if (!m || !view.composition || !person) return;
-  for (const candidate of person.candidates ?? []) {
+  for (const [index, candidate] of (person.candidates ?? []).entries()) {
     const a = composedToDevice(m, overlayPoint({ x: candidate.x0, y: candidate.y0 }));
     const b = composedToDevice(m, overlayPoint({ x: candidate.x1, y: candidate.y1 }));
-    ctx.strokeStyle = candidate.handle === person.handle ? "#f2c14e" : "#7ad7ff";
-    ctx.lineWidth = candidate.handle === person.handle ? 3 : 1;
+    ctx.strokeStyle = index === person.selected ? "#f2c14e" : "#7ad7ff";
+    ctx.lineWidth = index === person.selected ? 3 : 1;
     ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
   }
 }

@@ -2,12 +2,13 @@
 // 只持有当前批、代次与轮询；照片、编辑与保存状态仍由页面拥有。
 import { acceptsResult, projectBatch, projectSync } from "./task_panel.js";
 
-export function createTaskController({ document: doc, invoke, status, fail }) {
+export function createTaskController({ document: doc, invoke, status, fail, onSyncUndo }) {
   const panel = doc.getElementById("task-panel");
   const rowsEl = doc.getElementById("task-rows");
   const stopBtn = doc.getElementById("task-stop");
   const retrySyncBtn = doc.getElementById("task-retry-sync");
   const undoBtn = doc.getElementById("task-undo");
+  const recentUndoBtn = doc.getElementById("task-recent-sync-undo");
   const unfinishedEl = doc.getElementById("task-unfinished");
   const openBtn = doc.getElementById("task-open");
   const closeBtn = doc.getElementById("task-close");
@@ -21,15 +22,21 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
   const reconcileEl = doc.getElementById("export-reconcile");
   const auxRows = new Map();
   const names = new Map();
+  const versionNames = new Map();
   let current = null;
   let generation = 0;
   let retryIntent = 0;
   let timer = null;
+  let openSyncRetry;
 
   const reportError = (error) => fail(error?.message || String(error));
 
   function rememberName(photoId, fileName) {
     if (fileName) names.set(photoId, fileName);
+  }
+
+  function rememberVersionName(variantId, label) {
+    if (variantId && label) versionNames.set(variantId, label);
   }
 
   function renderEmpty() {
@@ -49,13 +56,15 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
   function show(spec) {
     const { kind, batch, generation: seen } = spec;
     const projected = kind === "sync"
-      ? projectSync(batch, { nameOf: (id) => names.get(id), generation: seen })
+      ? projectSync(batch, { nameOf: (id, version) =>
+        [names.get(id), versionNames.get(version)].filter(Boolean).join(" · ") || null, generation: seen })
       : projectBatch(batch, { kind, nameOf: (id) => names.get(id), generation: seen });
     current = {
       kind,
       batchId: projected.batchId ?? batch?.id ?? batch?.batchId,
       generation: seen,
       projected,
+      undoBatchId: kind === "sync" ? batch?.undoBatchId : null,
     };
     batchEl.hidden = false;
     batchTitle.textContent = kind === "sync" ? "同步调整" : "导出照片";
@@ -65,8 +74,9 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     const stopped = projected.rows.filter((row) => row.status === "cancelled" || row.status === "notRun").length;
     const complete = projected.rows.filter((row) => row.status === "published" || row.status === "saved").length;
     const unit = kind === "sync" ? "已保存" : "已导出";
+    const counter = kind === "sync" ? "项" : "张";
     batchStatus.textContent = projected.done
-      ? `${unit} ${complete} 张${failed ? ` · ${failed} 张失败` : ""}${stopped ? ` · ${stopped} 张未执行` : ""}`
+      ? `${unit} ${complete} ${counter}${failed ? ` · ${failed} ${counter}失败` : ""}${stopped ? ` · ${stopped} ${counter}未执行` : ""}`
       : `已处理 ${processed} / ${projected.rows.length}`;
     batchEl.dataset.phase = projected.done
       ? (failed || stopped ? "attention" : "done")
@@ -102,11 +112,13 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     }
     stopBtn.hidden = !projected.stoppable;
     // V3-10：同步批次完成后提供「撤销本批」；导出批次的续跑由「未完成队列」承载。
-    undoBtn.hidden = !(kind === "sync" && batch?.done === true);
+    undoBtn.hidden = !(kind === "sync" && batch?.done === true && complete && current.undoBatchId);
+    if (recentUndoBtn && !undoBtn.hidden) recentUndoBtn.hidden = true;
     // FIX09 T07：同步批次有失败/未执行行时提供「重试未完成」。
     retrySyncBtn.hidden = !(
       kind === "sync" && batch?.done === true
-      && projected.rows.some((row) => row.status === "failed" || row.status === "notRun")
+      && projected.rows.some((row) => row.status === "failed" || row.status === "notRun"
+        || (row.status === "skipped" && row.reason === "sync.target_stale"))
     );
   }
 
@@ -181,25 +193,46 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     }
   }
 
-  undoBtn.addEventListener("click", () => {
-    invoke("prod_sync_undo")
-      .then((result) => status(`已撤销同步批次 ${result?.batchId ?? ""}（${result?.undone ?? 0} 项）`))
-      .catch(reportError);
-  });
+  let recentUndoId = null;
+  async function refreshRecentSyncUndo() {
+    recentUndoId = await invoke("prod_sync_pending_undo");
+    if (recentUndoBtn) recentUndoBtn.hidden = !recentUndoId || !undoBtn.hidden;
+  }
+
+  async function undoSync(batchId, button) {
+    if (!batchId || button.disabled) return;
+    button.disabled = true;
+    try {
+      const result = await invoke("prod_sync_undo", { batchId });
+      if (result.reloadedActive) await onSyncUndo?.();
+      const blocked = result.blocked ?? [];
+      const namesOfBlocked = blocked.map((id) => names.get(id) ?? id);
+      status(`已撤销同步批次（${result.undone} 项）${blocked.length ? `，${blocked.length} 项受阻` : ""}`);
+      if (blocked.length) fail(`保留受阻的照片：${namesOfBlocked.join("、")}`);
+      if (!blocked.length && current?.undoBatchId === batchId) undoBtn.hidden = true;
+      if (current?.undoBatchId === batchId) retrySyncBtn.hidden = true;
+      if (recentUndoBtn) await refreshRecentSyncUndo();
+    } catch (error) {
+      reportError(error);
+    } finally {
+      button.disabled = false;
+    }
+  }
+  undoBtn.addEventListener("click", () => undoSync(current?.undoBatchId, undoBtn));
+  recentUndoBtn?.addEventListener("click", () => undoSync(recentUndoId, recentUndoBtn));
 
   retrySyncBtn.addEventListener("click", () => {
-    retrySyncBtn.disabled = true;
-    invoke("prod_sync_retry")
-      .then((result) => status(`已重试同步未完成项（保存 ${result?.saved ?? 0} 张）`))
-      .catch(reportError)
-      .finally(() => { retrySyncBtn.disabled = false; });
+    if (current?.kind === "sync") openSyncRetry?.(current.batchId);
   });
 
   function setOpen(open) {
     panel.hidden = !open;
     openBtn.setAttribute?.("aria-expanded", String(open));
     (open ? closeBtn : openBtn).focus();
-    if (open) void loadUnfinished().catch(reportError);
+    if (open) {
+      void loadUnfinished().catch(reportError);
+      if (recentUndoBtn) void refreshRecentSyncUndo().catch(reportError);
+    }
   }
   openBtn.addEventListener("click", () => setOpen(panel.hidden));
   progressButton?.addEventListener("click", () => setOpen(true));
@@ -211,8 +244,11 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     }
   });
   stopBtn.addEventListener("click", () => {
-    if (!current || current.kind === "sync") return;
-    invoke("prod_export_stop", { batchId: current.batchId })
+    if (!current) return;
+    const batch = current;
+    const stop = batch.kind === "sync" ? invoke("prod_sync_stop", { id: batch.batchId })
+      : invoke("prod_export_stop", { batchId: batch.batchId });
+    stop
       .then(() => status(`已请求停止批次 #${current.batchId}`))
       .catch(reportError);
   });
@@ -282,11 +318,16 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     showAux,
     dropAux,
     rememberName,
+    rememberVersionName,
     generation: () => generation,
     current: () => current,
     loadUnfinished,
     renderEmpty,
     noticeBatchFailure,
     reportError,
+    setSyncRetry(handler) { openSyncRetry = handler; },
+    nameOf(photoId, variantId) {
+      return [names.get(photoId) ?? photoId, versionNames.get(variantId)].filter(Boolean).join(" · ");
+    },
   };
 }

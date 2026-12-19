@@ -3,15 +3,16 @@
 //! 三道门不可交换：**先接纳并占用目标，再只读准备与源复核，最后在事务内核对精确旧修订提交**。
 //! 全程不激活目标、不分配活跃代次、不挂到当前 `SaveQueue`；批次只占用目标，其它照片照常编辑。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lumicraft_core::{EditDocument, RenderPlan, RenderTarget, SourceKind};
-use lumicraft_io::{SourceRef, VerifiedBytes};
+use lumicraft_io::SourceRef;
 
-use crate::archive::{Lookup, SourceBinding};
+use crate::archive::{Lookup, SourceBinding, SyncWrite};
 use crate::error::ServiceError;
 use crate::patch::{self, AdjustmentPatch};
 use crate::workspace::MAX_GROUP_ITEMS;
@@ -67,6 +68,9 @@ pub struct SyncSourceConfirmation {
     /// 合法首存前的空身份分支；与已确认身份二选一。
     #[serde(default)]
     pub no_record: bool,
+    /// A read-only saved reference chosen from the workspace catalog.
+    #[serde(default)]
+    pub saved_reference: bool,
     #[serde(default)]
     pub variant_id: Option<String>,
     #[serde(default)]
@@ -101,6 +105,9 @@ pub struct SyncPrecheckRow {
     /// 当前指针方案 ID（不回退别的方案）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_variant_id: Option<String>,
+    /// Existing version reference in a named set, when one was specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preferred_variant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -108,6 +115,12 @@ pub struct SyncPrecheckRow {
 pub struct SyncPrecheck {
     pub workspace_id: String,
     pub rows: Vec<SyncPrecheckRow>,
+}
+
+struct FrozenReference {
+    binding: SourceBinding,
+    extent: (u32, u32),
+    document: EditDocument,
 }
 
 /// 确认清单中的一项。二选一：
@@ -134,7 +147,11 @@ pub struct SyncTargetChoice {
 
 /// 展示时固定的目标期望。严格二选一，缺参不能充当通配。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
 pub enum SyncTargetExpectation {
     /// 确切方案头：修订数字与不可复用标识都必须匹配。
     Exact {
@@ -146,9 +163,17 @@ pub enum SyncTargetExpectation {
     NoRecord,
 }
 
+mod mask_plan;
+mod target_pick;
+
+use mask_plan::FrozenSyncRow;
+pub(crate) use mask_plan::PendingSyncPreview;
+pub use mask_plan::{SyncMaskChoice, SyncPreview};
+
 /// 接纳后冻结的目标：清单顺序去重、排除源。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyncTarget {
+    row_id: usize,
     pub photo_id: String,
     pub path: PathBuf,
     pub variant_id: Option<String>,
@@ -163,6 +188,7 @@ pub struct SyncTarget {
 #[derive(Debug, Clone)]
 pub struct SyncJob {
     pub id: u64,
+    pub batch_id: String,
     pub workspace_id: String,
     pub source_photo_id: String,
     pub source: SourceBinding,
@@ -177,9 +203,12 @@ pub struct SyncJob {
     /// V3-10：段同步选项与源有效尺寸（RAW 显影／几何构图）。
     pub segments: crate::sync_segments::SegmentSyncOptions,
     /// V3-14/4.1：从参考冻结的蒙版同步意图（只含种类/规则版本/参数，不含轮廓）。
-    pub mask_intents: Vec<lumicraft_core::sync_masks::MaskIntent>,
+    mask_intents: BTreeMap<u32, lumicraft_core::sync_masks::MaskIntent>,
+    mask_choices: Vec<SyncMaskChoice>,
+    frozen_rows: Option<Arc<BTreeMap<usize, FrozenSyncRow>>>,
     pub source_extent: (u32, u32),
     pub targets: Vec<SyncTarget>,
+    undo_predecessor: Option<String>,
 }
 
 /// 单项结果。四种成功／跳过状态互不冒充。
@@ -194,13 +223,16 @@ pub enum SyncOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncItem {
+    pub row_id: usize,
     pub photo_id: String,
+    pub variant_id: Option<String>,
     pub outcome: SyncOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncBatch {
     pub id: u64,
+    pub batch_id: String,
     pub items: Vec<SyncItem>,
     pub done: bool,
     pub stopped: bool,
@@ -211,8 +243,7 @@ pub struct ActiveSync {
     pub job: SyncJob,
     pub batch: SyncBatch,
     pub stop: Arc<AtomicBool>,
-    /// V3-10：本批成功写入的撤销凭据；结算时写档，供「撤销本批」使用。
-    pub undo_entries: Vec<crate::archive::UndoEntry>,
+    retry_targets: Option<Vec<SyncTarget>>,
 }
 
 /// 单目标只读准备的三种结果：可提交、等价值无需写、必须跳过。
@@ -239,6 +270,7 @@ pub struct PreparedSyncTarget {
     /// V3-10：写前基线文档与版本，供整批撤销恢复到前态。
     pub before_document: EditDocument,
     pub before_versions: lumicraft_core::ImageVersions,
+    job: SyncJob,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ServiceError> {
@@ -246,6 +278,73 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ServiceErro
 }
 
 impl EditorService {
+    /// Project the exact saved named set into the sync dialog without changing the active workspace.
+    ///
+    /// # Errors
+    /// The named set is missing or has changed since it was opened.
+    pub fn sync_photo_set_workspace(
+        &self,
+        set_id: &str,
+        revision: u64,
+    ) -> Result<serde_json::Value, ServiceError> {
+        Ok(self
+            .sync_scope(&format!("set-sync:{set_id}:{revision}"))?
+            .0
+            .wire())
+    }
+
+    fn sync_scope(
+        &self,
+        id: &str,
+    ) -> Result<(crate::workspace::Workspace, BTreeMap<String, String>), ServiceError> {
+        let Some(key) = id.strip_prefix("set-sync:") else {
+            let group = self
+                .workspace_snapshot()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            if group.id != id {
+                return Err(ServiceError::Stale("workspace"));
+            }
+            return Ok((group, BTreeMap::new()));
+        };
+        let (set_id, revision) = key
+            .rsplit_once(':')
+            .ok_or(ServiceError::Stale("sync.photo_set"))?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let set = archive
+            .load_photo_set(set_id)?
+            .filter(|set| revision.parse::<u64>().ok() == Some(set.revision))
+            .ok_or(ServiceError::Stale("sync.photo_set"))?;
+        let mut versions = BTreeMap::new();
+        let entries = set
+            .members
+            .into_iter()
+            .map(|member| {
+                let path = member.path.canonicalize().unwrap_or(member.path);
+                if !member.variant_id.is_empty() {
+                    versions.insert(member.member_id.clone(), member.variant_id);
+                }
+                crate::workspace::WorkspaceEntry {
+                    photo_id: member.member_id,
+                    name: member.display_name,
+                    expected_binding: member
+                        .expected_sha256
+                        .map(|sha| SourceBinding::new(path.clone(), sha)),
+                    path,
+                    failure: None,
+                    verified_binding: None,
+                    member_id: None,
+                    rel_path: member.rel_path,
+                }
+            })
+            .collect();
+        Ok((
+            crate::workspace::Workspace::temporary(id.into(), entries, None),
+            versions,
+        ))
+    }
+
     /// 是否还有未落定的同步批次；与激活门共用判定。
     #[must_use]
     pub fn sync_busy(&self) -> bool {
@@ -276,7 +375,9 @@ impl EditorService {
     pub fn sync_begin(&self, req: SyncRequest) -> Result<SyncJob, ServiceError> {
         // 与 open/open_group/activate 共用接纳门：批未落定时禁止换组。
         self.begin_switch()?;
-        let result = self.sync_begin_inner(req);
+        let result = self.sync_job(&req, true);
+        let confirmation = req.source_confirmation;
+        let result = result.and_then(|job| self.install_sync(job, confirmation.as_ref()));
         self.switching.store(false, Ordering::SeqCst);
         result
     }
@@ -289,16 +390,7 @@ impl EditorService {
     ///
     /// 无工作区、预查目标为空、组不匹配、原片不可用或存档不可读。
     pub fn sync_precheck(&self, req: &SyncPrecheckRequest) -> Result<SyncPrecheck, ServiceError> {
-        let group = {
-            let state = lock(&self.state)?;
-            state
-                .workspace
-                .clone()
-                .ok_or(ServiceError::Fault("workspace.none"))?
-        };
-        if group.id != req.workspace_id {
-            return Err(ServiceError::Stale("workspace"));
-        }
+        let (group, versions) = self.sync_scope(&req.workspace_id)?;
         if req.target_ids.is_empty() {
             return Err(ServiceError::Fault("sync.precheck_empty"));
         }
@@ -312,9 +404,39 @@ impl EditorService {
                 .find(photo_id)
                 .ok_or(ServiceError::Fault("sync.target_shape"))?;
             let always = || true;
-            let (canonical, sha) =
-                crate::export_manifest::digest_bounded(&entry.path, max_bytes, &always)?;
+            let Ok((canonical, sha)) =
+                crate::export_manifest::digest_bounded(&entry.path, max_bytes, &always)
+            else {
+                rows.push(SyncPrecheckRow {
+                    photo_id: photo_id.clone(),
+                    name: entry.name.clone(),
+                    binding_sha256: None,
+                    status: "unavailable",
+                    reason: Some("source.unavailable"),
+                    variants: Vec::new(),
+                    current_variant_id: None,
+                    preferred_variant_id: None,
+                });
+                continue;
+            };
             let binding = SourceBinding::new(canonical, sha.clone());
+            if entry
+                .expected_binding
+                .as_ref()
+                .is_some_and(|expected| expected.sha256 != sha)
+            {
+                rows.push(SyncPrecheckRow {
+                    photo_id: photo_id.clone(),
+                    name: entry.name.clone(),
+                    binding_sha256: None,
+                    status: "unavailable",
+                    reason: Some("source.changed"),
+                    variants: Vec::new(),
+                    current_variant_id: None,
+                    preferred_variant_id: None,
+                });
+                continue;
+            }
             let snapshot = archive.variant_headers_snapshot(&binding)?;
             let (status, reason) = match snapshot.status {
                 crate::HeaderStatus::Ready => ("ready", snapshot.reason),
@@ -337,6 +459,7 @@ impl EditorService {
                 reason,
                 variants: snapshot.variants,
                 current_variant_id,
+                preferred_variant_id: versions.get(photo_id).cloned(),
             });
         }
         Ok(SyncPrecheck {
@@ -349,7 +472,7 @@ impl EditorService {
         clippy::too_many_lines,
         reason = "同步接纳的归属与清单核对集中在同一临界区"
     )]
-    fn sync_begin_inner(&self, req: SyncRequest) -> Result<SyncJob, ServiceError> {
+    fn sync_job(&self, req: &SyncRequest, drain: bool) -> Result<SyncJob, ServiceError> {
         if self.sync_busy() {
             return Err(ServiceError::Busy("sync.batch"));
         }
@@ -364,12 +487,132 @@ impl EditorService {
         {
             return Err(ServiceError::Fault("sync.empty"));
         }
+        let (group, _) = self.sync_scope(&req.workspace_id)?;
+        let FrozenReference {
+            binding: source_binding,
+            extent: source_extent,
+            document: source_confirmed,
+        } = if let Some(source) = req
+            .source_confirmation
+            .as_ref()
+            .filter(|source| source.saved_reference)
+        {
+            if source.source_photo_id != req.source_photo_id
+                || source.activation_id != req.activation_id
+                || source.revision != Some(req.base_revision)
+                || source.variant_id != req.source_variant_id
+            {
+                return Err(ServiceError::Stale("sync.source"));
+            }
+            self.load_saved_sync_reference(&group, source, Some(req.activation_id))?
+        } else {
+            self.active_sync_source(req, &group)?
+        };
+        // C20：胶片/LUT 用独立选择键，不进 C05 标量白名单；无效标量键整单拒绝，
+        // 不再把选择错误吞成「无标量项」。
+        let scalar_keys: Vec<String> = req
+            .keys
+            .iter()
+            .filter(|key| {
+                key.as_str() != crate::patch::LUT_PATCH_KEY
+                    && !lumicraft_core::FILM_SELECT_KEYS.contains(&key.as_str())
+            })
+            .cloned()
+            .collect();
+        let selected = if scalar_keys.is_empty() {
+            Vec::new()
+        } else {
+            patch::select_keys(&scalar_keys)?
+        };
+        // C20：非法／重复的胶片选择整单拒绝，不吞坏项。
+        patch::select_film_keys(&req.film.keys)?;
+        // V3-14/4.1：从参考冻结选中的蒙版意图（只含种类/规则版本/参数，不传轮廓/笔迹）。
+        let mask_intents: BTreeMap<_, _> = source_confirmed
+            .manual_masks
+            .iter()
+            .flat_map(|segment| &segment.masks)
+            .filter(|mask| mask.enabled && req.auto_mask_ids.contains(&mask.id))
+            .map(|mask| {
+                (
+                    mask.id,
+                    lumicraft_core::sync_masks::extract_mask_intent(mask),
+                )
+            })
+            .collect();
+        if mask_intents.len() != req.auto_mask_ids.len() {
+            return Err(ServiceError::Stale("sync.mask_selection"));
+        }
+        let mut patch = patch::capture(&source_confirmed, &selected);
+        let local_lut = patch::capture_lut(&source_confirmed, req.lut);
+        let film = patch::capture_film(&source_confirmed, &req.film);
+        let light = patch::capture_light(&source_confirmed, &req.light_color_keys)?;
+        // V3-10：光色按项使用 v4 信封，可与标量／LUT／胶片共存（与预设流程同规则）。
+        if let Some(light) = light {
+            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V4;
+            patch.light_color = Some(light);
+            patch.local_lut = local_lut;
+            patch.film = film;
+        } else if film.is_some() {
+            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V3;
+            patch.local_lut = local_lut;
+            patch.film = film;
+        } else if local_lut.is_some() {
+            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
+            patch.local_lut = local_lut;
+        }
+        let segments = req.segments;
+        // 选中非零引用时先验资源；失败不占用任何目标，也不部分应用。
+        // V3-14/4.1：只选蒙版时 patch 为空（无 LUT/胶片/光色可调），
+        // 空 patch 没有资源可验，跳过 validate 的 EmptySelection（蒙版意图另行冻结）。
+        let patch_has_content = !patch.entries.is_empty()
+            || patch.local_lut.is_some()
+            || patch.film.is_some()
+            || patch.light_color.is_some();
+        if patch_has_content {
+            self.verify_patch_resources(&patch)?;
+        }
+
+        if !self.archive_attached() {
+            return Err(ServiceError::Fault("archive.detached"));
+        }
+        // 普通保存必须真实排空：不能用 `attach` 清掉在途元数据当作完成。
+        if drain {
+            self.drain_ordinary_writes()?;
+        }
+
+        let targets = sync_target_rows(req, &group)?;
+        if targets.is_empty() {
+            return Err(ServiceError::Fault("sync.empty"));
+        }
+        Ok(SyncJob {
+            id: self.sync_seq.fetch_add(1, Ordering::SeqCst),
+            batch_id: crate::archive::new_id("sync-"),
+            workspace_id: req.workspace_id.clone(),
+            source_photo_id: req.source_photo_id.clone(),
+            source: source_binding,
+            activation_id: req.activation_id,
+            edit_context: req.edit_context,
+            base_revision: req.base_revision,
+            source_variant_id: req.source_variant_id.clone(),
+            patch,
+            source_confirmed,
+            segments,
+            mask_intents,
+            mask_choices: Vec::new(),
+            frozen_rows: None,
+            source_extent,
+            targets,
+            undo_predecessor: None,
+        })
+    }
+
+    fn active_sync_source(
+        &self,
+        req: &SyncRequest,
+        group: &crate::workspace::Workspace,
+    ) -> Result<FrozenReference, ServiceError> {
         let state = lock(&self.state)?;
-        let group = state
-            .workspace
-            .clone()
-            .ok_or(ServiceError::Fault("workspace.none"))?;
-        if group.id != req.workspace_id {
+        if state.workspace.as_ref().map(|workspace| &workspace.id) != Some(&group.id) {
             return Err(ServiceError::Stale("workspace"));
         }
         if state.activation_id != req.activation_id {
@@ -428,218 +671,173 @@ impl EditorService {
         ) {
             return Err(ServiceError::Stale("variant"));
         }
-        if ledger.is_frozen() || ledger.edit_context() != req.edit_context {
+        if ledger.is_frozen() || ledger.has_draft() || ledger.edit_context() != req.edit_context {
             return Err(ServiceError::Stale("edit_context"));
         }
         if ledger.revision() != req.base_revision {
             return Err(ServiceError::Stale("revision"));
         }
-        let source_session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
-        // C20：胶片/LUT 用独立选择键，不进 C05 标量白名单；无效标量键整单拒绝，
-        // 不再把选择错误吞成「无标量项」。
-        let scalar_keys: Vec<String> = req
-            .keys
-            .iter()
-            .filter(|key| {
-                key.as_str() != crate::patch::LUT_PATCH_KEY
-                    && !lumicraft_core::FILM_SELECT_KEYS.contains(&key.as_str())
-            })
-            .cloned()
-            .collect();
-        let selected = if scalar_keys.is_empty() {
-            Vec::new()
-        } else {
-            patch::select_keys(&scalar_keys)?
-        };
-        // C20：非法／重复的胶片选择整单拒绝，不吞坏项。
-        patch::select_film_keys(&req.film.keys)?;
-        // V3-14/4.1：从参考冻结选中的蒙版意图（只含种类/规则版本/参数，不传轮廓/笔迹）。
-        let mask_intents = lumicraft_core::sync_masks::extract_selected_intents(
-            ledger.confirmed().manual_masks.as_ref(),
-            &req.auto_mask_ids,
-        );
-        let mut patch = patch::capture(ledger.confirmed(), &selected);
-        let local_lut = patch::capture_lut(ledger.confirmed(), req.lut);
-        let film = patch::capture_film(ledger.confirmed(), &req.film);
-        let light = patch::capture_light(ledger.confirmed(), &req.light_color_keys)?;
-        // V3-10：光色按项使用 v4 信封，可与标量／LUT／胶片共存（与预设流程同规则）。
-        if let Some(light) = light {
-            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V4;
-            patch.light_color = Some(light);
-            patch.local_lut = local_lut;
-            patch.film = film;
-        } else if film.is_some() {
-            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V3;
-            patch.local_lut = local_lut;
-            patch.film = film;
-        } else if local_lut.is_some() {
-            patch.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
-            patch.local_lut = local_lut;
-        }
-        // 捕获基线随作业冻结：合并侧用它判断源组暂停，保证与试套／确认一致。
-        let source_confirmed = ledger.confirmed().clone();
-        let source_extent = state
+        let extent = state
             .session
             .as_ref()
-            .map_or((0, 0), |session| session.source.effective_size);
-        let segments = req.segments;
-        drop(state);
-        // 选中非零引用时先验资源；失败不占用任何目标，也不部分应用。
-        // V3-14/4.1：只选蒙版时 patch 为空（无 LUT/胶片/光色可调），
-        // 空 patch 没有资源可验，跳过 validate 的 EmptySelection（蒙版意图另行冻结）。
-        let patch_has_content = !patch.entries.is_empty()
-            || patch.local_lut.is_some()
-            || patch.film.is_some()
-            || patch.light_color.is_some();
-        if patch_has_content {
-            self.verify_patch_resources(&patch)?;
-        }
+            .ok_or(ServiceError::NoSession)?
+            .source
+            .effective_size;
+        Ok(FrozenReference {
+            binding: source_binding,
+            extent,
+            document: ledger.confirmed().clone(),
+        })
+    }
 
-        if !self.archive_attached() {
-            return Err(ServiceError::Fault("archive.detached"));
-        }
-        // 普通保存必须真实排空：不能用 `attach` 清掉在途元数据当作完成。
-        self.drain_ordinary_writes()?;
+    /// Read the exact saved reference without activating a photo or changing its version pointer.
+    ///
+    /// # Errors
+    /// The reference no longer belongs to this workspace, original, or revision.
+    pub fn sync_saved_source(
+        &self,
+        workspace_id: &str,
+        reference: &SyncSourceConfirmation,
+    ) -> Result<(u64, EditDocument), ServiceError> {
+        let activation = self.activation_id();
+        let (group, _) = self.sync_scope(workspace_id)?;
+        let source = self.load_saved_sync_reference(&group, reference, Some(activation))?;
+        Ok((activation, source.document))
+    }
 
-        // UI03 R02：正式面板给出 source_confirmation 时，目标必须严格一图一行，
-        // 完整覆盖确认目标；夹带源、越组、重项或缺项整单拒绝。
-        let formal = req.source_confirmation.is_some();
-        if formal {
-            let mut seen = std::collections::BTreeSet::new();
-            for choice in &req.target_variants {
-                if choice.photo_id == req.source_photo_id || !seen.insert(choice.photo_id.as_str())
-                {
-                    return Err(ServiceError::Fault("sync.target_shape"));
-                }
-                if group.find(&choice.photo_id).is_none() {
-                    return Err(ServiceError::Fault("sync.target_shape"));
-                }
-                // 方案头二选一：确切身份或缺省数据缺一不可，不能靠空值当通配。
-                match choice.expectation.as_ref() {
-                    Some(SyncTargetExpectation::Exact {
-                        variant_id,
-                        revision,
-                        revision_token,
-                    }) => {
-                        if variant_id.is_empty() || *revision == 0 || revision_token.is_empty() {
-                            return Err(ServiceError::Fault("sync.target_shape"));
-                        }
-                    }
-                    Some(SyncTargetExpectation::NoRecord) | None => {}
-                }
-            }
-            if seen.len() != req.target_ids.len()
-                || req.target_ids.iter().any(|id| !seen.contains(id.as_str()))
-            {
-                return Err(ServiceError::Fault("sync.target_shape"));
-            }
+    fn load_saved_sync_reference(
+        &self,
+        group: &crate::workspace::Workspace,
+        reference: &SyncSourceConfirmation,
+        activation: Option<u64>,
+    ) -> Result<FrozenReference, ServiceError> {
+        if reference.no_record || !reference.saved_reference {
+            return Err(ServiceError::Fault("sync.source_unsaved"));
         }
-        let mut targets = Vec::new();
-        for entry in &group.entries {
-            if req.target_ids.contains(&entry.photo_id) && entry.photo_id != req.source_photo_id {
-                if targets.len() >= MAX_GROUP_ITEMS {
-                    return Err(ServiceError::Fault("workspace.limit"));
-                }
-                let choice = req
-                    .target_variants
-                    .iter()
-                    .find(|choice| choice.photo_id == entry.photo_id);
-                // 正式路径的每行都带期望（含显式 NoRecord）；兼容路径沿用旧字段。
-                let expectation = if formal {
-                    choice.and_then(|c| c.expectation.clone()).or_else(|| {
-                        choice.and_then(|c| c.expected_revision).map(|rev| {
-                            SyncTargetExpectation::Exact {
-                                variant_id: choice
-                                    .and_then(|c| c.variant_id.clone())
-                                    .unwrap_or_default(),
-                                revision: rev,
-                                revision_token: String::new(),
-                            }
-                        })
-                    })
-                } else {
-                    None
-                };
-                targets.push(SyncTarget {
-                    photo_id: entry.photo_id.clone(),
-                    path: entry.path.clone(),
-                    variant_id: choice.and_then(|choice| choice.variant_id.clone()),
-                    expected_revision: choice.and_then(|choice| choice.expected_revision),
-                    expectation,
-                    expected_sha256: choice.and_then(|c| c.binding_sha256.clone()),
-                });
-            }
+        let entry = group
+            .find(&reference.source_photo_id)
+            .ok_or(ServiceError::Stale("sync.source"))?;
+        let id = reference
+            .variant_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or(ServiceError::Fault("sync.source_unsaved"))?;
+        let prepared = self.prepare_source(&entry.path)?;
+        if prepared.binding.sha256 != reference.binding_sha256
+            || entry
+                .expected_binding
+                .as_ref()
+                .is_some_and(|expected| expected.sha256 != prepared.binding.sha256)
+        {
+            return Err(ServiceError::Stale("sync.source"));
         }
-        if targets.is_empty() {
-            return Err(ServiceError::Fault("sync.empty"));
-        }
-        let id = self.sync_seq.fetch_add(1, Ordering::SeqCst);
-        // UI03 R01：装批重验要用的来源标识先留下，避免随 job 移动。
-        let source_id_for_recheck = req.source_photo_id.clone();
-        let source_sha_for_recheck = source_binding.sha256.clone();
-        let job = SyncJob {
-            id,
-            workspace_id: req.workspace_id,
-            source_photo_id: req.source_photo_id,
-            source: source_binding,
-            activation_id: req.activation_id,
-            edit_context: req.edit_context,
-            base_revision: req.base_revision,
-            source_variant_id: req.source_variant_id,
-            patch,
-            source_confirmed,
-            segments,
-            mask_intents,
-            source_extent,
-            targets,
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let source = &prepared.session.source;
+        let extent = source.effective_size;
+        let Lookup::Matched(record) = archive.lookup_variant(
+            &prepared.binding,
+            Some(id),
+            source.source_kind(),
+            extent,
+            true,
+        )?
+        else {
+            return Err(ServiceError::Stale("sync.source"));
         };
-        let batch = SyncBatch {
-            id,
-            items: job
-                .targets
-                .iter()
-                .map(|target| SyncItem {
-                    photo_id: target.photo_id.clone(),
-                    outcome: SyncOutcome::NotRun,
-                })
-                .collect(),
-            done: false,
-            stopped: false,
-        };
+        if record.variant_id != id
+            || Some(record.revision) != reference.revision
+            || Some(record.revision_token.as_str()) != reference.revision_token.as_deref()
+        {
+            return Err(ServiceError::Stale("sync.source"));
+        }
+        if activation.is_some_and(|id| id != self.activation_id())
+            || self.sync_scope(&group.id)?.0 != *group
+        {
+            return Err(ServiceError::Stale("sync.source"));
+        }
+        Ok(FrozenReference {
+            binding: prepared.binding,
+            extent,
+            document: record.document,
+        })
+    }
+
+    fn install_sync(
+        &self,
+        mut job: SyncJob,
+        confirm: Option<&SyncSourceConfirmation>,
+    ) -> Result<SyncJob, ServiceError> {
         let mut slot = lock(&self.sync)?;
         if slot.is_some() {
             return Err(ServiceError::Busy("sync.batch"));
         }
-        // UI03 R01：装批位前的最后一次重验在短锁内完成（资源校验与普通写排空
-        // 都不持状态锁）；此后执行只消费冻结的补丁，不再读实时来源。
-        if req.source_confirmation.is_some() {
-            let state = lock(&self.state)?;
-            let still_current = state.workspace.as_ref().and_then(|g| g.current.as_deref())
-                == Some(source_id_for_recheck.as_str())
-                && state.activation_id == req.activation_id
-                && state
-                    .binding
-                    .as_ref()
-                    .is_some_and(|b| b.sha256 == source_sha_for_recheck)
-                && state
-                    .ledger
-                    .as_ref()
-                    .is_some_and(|l| !l.is_frozen() && l.revision() == req.base_revision);
-            if !still_current {
-                return Err(ServiceError::Stale("sync.source"));
-            }
+        if confirm.is_some() {
+            self.check_sync_reference(&job, confirm)?;
         }
-        if let Ok(mut last) = self.last_sync.lock() {
-            *last = None;
-        }
-        let _ = source_session;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        job.undo_predecessor = archive.latest_sync_undo()?.map(|record| record.batch_id);
+        *lock(&self.last_sync)? = None;
+        *lock(&self.last_sync_job)? = None;
         *slot = Some(ActiveSync {
+            batch: new_sync_batch(&job),
             job: job.clone(),
-            batch,
             stop: Arc::new(AtomicBool::new(false)),
-            undo_entries: Vec::new(),
+            retry_targets: None,
         });
         Ok(job)
+    }
+
+    fn check_sync_reference(
+        &self,
+        job: &SyncJob,
+        confirm: Option<&SyncSourceConfirmation>,
+    ) -> Result<(), ServiceError> {
+        if let Some(source) = confirm.filter(|source| source.saved_reference) {
+            let (group, _) = self.sync_scope(&job.workspace_id)?;
+            let reference =
+                self.load_saved_sync_reference(&group, source, Some(job.activation_id))?;
+            if reference.binding != job.source {
+                return Err(ServiceError::Stale("sync.source"));
+            }
+            return Ok(());
+        }
+        let state = lock(&self.state)?;
+        let current = state.workspace.as_ref().is_some_and(|group| {
+            group.id == job.workspace_id
+                && group.current.as_deref() == Some(job.source_photo_id.as_str())
+        });
+        let matches_variant = confirm.is_none_or(|confirm| {
+            if confirm.no_record {
+                state
+                    .variant
+                    .as_ref()
+                    .is_none_or(|v| v.variant_id.is_empty() && v.revision_token.is_empty())
+            } else {
+                state.variant.as_ref().is_some_and(|v| {
+                    Some(v.variant_id.as_str()) == confirm.variant_id.as_deref()
+                        && Some(v.revision_token.as_str()) == confirm.revision_token.as_deref()
+                })
+            }
+        });
+        if current
+            && matches_variant
+            && state.activation_id == job.activation_id
+            && state.binding.as_ref() == Some(&job.source)
+            && state.ledger.as_ref().is_some_and(|ledger| {
+                !ledger.is_frozen()
+                    && !ledger.has_draft()
+                    && ledger.revision() == job.base_revision
+                    && ledger.edit_context() == job.edit_context
+            })
+        {
+            Ok(())
+        } else {
+            Err(ServiceError::Stale("sync.source"))
+        }
     }
 
     /// 在后台工作位串行跑完一批；同一时刻只有一批。
@@ -672,7 +870,11 @@ impl EditorService {
             if active.job.id != id {
                 return Err(ServiceError::Stale("sync_job"));
             }
-            active.job.targets.clone()
+            active
+                .retry_targets
+                .as_ref()
+                .unwrap_or(&active.job.targets)
+                .clone()
         };
         for target in targets {
             let stop = {
@@ -684,48 +886,32 @@ impl EditorService {
                 return Err(ServiceError::Stale("sync_job"));
             };
             if stop.load(Ordering::SeqCst) {
-                self.sync_mark(id, &target.photo_id, SyncOutcome::NotRun, true)?;
+                self.sync_mark(id, target.row_id, SyncOutcome::NotRun, true)?;
                 continue;
             }
-            let outcome = match self.sync_prepare_target(id, &target) {
-                Ok(SyncPrepareOutcome::Ready(prepared)) => {
-                    match self.sync_commit_target_inner(&prepared) {
-                        Ok((outcome, undo)) => {
-                            if let Some(undo) = undo {
-                                // R3：凭据逐行落档，不待批末；中途停止／崩溃重开后仍可一次撤销。
-                                // push 后释放 sync 锁再写档，避免持锁调用档库。
-                                let persisted = lock(&self.sync).ok().and_then(|mut slot| {
-                                    let active = slot.as_mut().filter(|a| a.job.id == id)?;
-                                    active.undo_entries.push(undo);
-                                    Some((
-                                        active.undo_entries.clone(),
-                                        active.job.source.sha256.clone(),
-                                        active.job.workspace_id.clone(),
-                                    ))
-                                });
-                                if let Some((entries, sha, workspace)) = persisted {
-                                    self.persist_sync_undo_entries(
-                                        &format!("sync-{id}"),
-                                        &sha,
-                                        &workspace,
-                                        &entries,
-                                    );
-                                }
-                            }
-                            outcome
-                        }
-                        Err(error) => SyncOutcome::Failed {
-                            reason: error.stable_code(),
-                        },
-                    }
-                }
-                Ok(SyncPrepareOutcome::Unchanged) => SyncOutcome::Unchanged,
-                Ok(SyncPrepareOutcome::Skipped { reason }) => SyncOutcome::Skipped { reason },
-                Err(error) => SyncOutcome::Failed {
-                    reason: error.stable_code(),
-                },
+            let frozen_outcome = {
+                let slot = lock(&self.sync)?;
+                slot.as_ref()
+                    .and_then(|active| active.job.frozen_rows.as_ref())
+                    .and_then(|rows| rows.get(&target.row_id))
+                    .and_then(|row| match row {
+                        FrozenSyncRow::Unavailable(outcome) => Some(outcome.clone()),
+                        FrozenSyncRow::Candidate(_) => None,
+                    })
             };
-            self.sync_mark(id, &target.photo_id, outcome, false)?;
+            let outcome = if let Some(outcome) = frozen_outcome {
+                outcome
+            } else {
+                match self.sync_prepare_target(id, &target) {
+                    Ok(SyncPrepareOutcome::Ready(prepared)) => self
+                        .sync_commit_target_inner(&prepared)
+                        .unwrap_or_else(|error| sync_failed(&error)),
+                    Ok(SyncPrepareOutcome::Unchanged) => SyncOutcome::Unchanged,
+                    Ok(SyncPrepareOutcome::Skipped { reason }) => SyncOutcome::Skipped { reason },
+                    Err(error) => sync_failed(&error),
+                }
+            };
+            self.sync_mark(id, target.row_id, outcome, false)?;
         }
         self.sync_finish(id)
     }
@@ -737,62 +923,119 @@ impl EditorService {
     /// # Errors
     /// 最近没有已结算的同步批次、无可重试行或作业接纳失败。
     pub fn sync_retry_unfinished(&self) -> Result<SyncBatch, ServiceError> {
-        let (job, failed_ids) = {
-            let last_job = lock(&self.last_sync_job)?
-                .clone()
-                .ok_or(ServiceError::Fault("retry.no_job"))?;
-            let batch = lock(&self.last_sync)?
-                .clone()
-                .ok_or(ServiceError::Fault("retry.no_batch"))?;
-            let failed: Vec<String> = batch
-                .items
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item.outcome,
-                        SyncOutcome::Failed { .. } | SyncOutcome::NotRun
-                    )
-                })
-                .map(|item| item.photo_id.clone())
-                .collect();
-            if failed.is_empty() {
-                return Err(ServiceError::Fault("retry.none"));
-            }
-            (last_job, failed)
-        };
-        // 只保留失败行，重新接纳为新作业（沿用冻结的参考/选项/凭据字段）。
-        let mut retry_job = job.clone();
-        retry_job
-            .targets
-            .retain(|target| failed_ids.contains(&target.photo_id));
-        retry_job.id = self.sync_seq.fetch_add(1, Ordering::SeqCst);
-        let batch = SyncBatch {
-            id: retry_job.id,
-            items: retry_job
-                .targets
-                .iter()
-                .map(|target| SyncItem {
-                    photo_id: target.photo_id.clone(),
-                    outcome: SyncOutcome::NotRun,
-                })
-                .collect(),
-            done: false,
-            stopped: false,
-        };
-        let retry_id = retry_job.id;
-        {
-            let mut slot = lock(&self.sync)?;
-            if slot.is_some() {
-                return Err(ServiceError::Busy("sync.batch"));
-            }
-            *slot = Some(ActiveSync {
-                job: retry_job,
-                batch,
-                stop: Arc::new(AtomicBool::new(false)),
-                undo_entries: Vec::new(),
-            });
+        let id = lock(&self.last_sync)?
+            .as_ref()
+            .map(|batch| batch.id)
+            .ok_or(ServiceError::Fault("retry.no_batch"))?;
+        self.sync_retry_batch(id)
+    }
+
+    /// 在当前批次内重试仍有效的冻结行。
+    ///
+    /// # Errors
+    /// 批次过期、已撤销或没有可重试行。
+    pub fn sync_retry_batch(&self, id: u64) -> Result<SyncBatch, ServiceError> {
+        self.begin_switch()?;
+        let prepared = self.install_sync_retry(id);
+        self.switching.store(false, Ordering::SeqCst);
+        self.sync_drive(prepared?)
+    }
+
+    fn retry_baseline(
+        &self,
+        id: u64,
+    ) -> Result<(SyncJob, SyncBatch, Vec<SyncTarget>), ServiceError> {
+        if self.sync_busy() {
+            return Err(ServiceError::Busy("sync.batch"));
         }
-        self.sync_drive(retry_id)
+        let batch = lock(&self.last_sync)?
+            .clone()
+            .filter(|batch| batch.id == id)
+            .ok_or(ServiceError::Stale("retry.batch"))?;
+        let job = lock(&self.last_sync_job)?
+            .clone()
+            .filter(|job| job.id == id)
+            .ok_or(ServiceError::Stale("retry.batch"))?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        self.sync_scope(&job.workspace_id)
+            .map_err(|_| ServiceError::Stale("retry.batch"))?;
+        Self::check_sync_retry_receipt(&job, &batch, &archive)?;
+        let targets: Vec<_> = job
+            .targets
+            .iter()
+            .zip(&batch.items)
+            .filter(|(_, item)| {
+                matches!(
+                    item.outcome,
+                    SyncOutcome::Failed { .. }
+                        | SyncOutcome::NotRun
+                        | SyncOutcome::Skipped {
+                            reason: "sync.target_stale"
+                        }
+                )
+            })
+            .map(|(target, _)| target.clone())
+            .collect();
+        if targets.is_empty() {
+            return Err(ServiceError::Fault("retry.none"));
+        }
+        Ok((job, batch, targets))
+    }
+
+    fn install_sync_retry(&self, id: u64) -> Result<u64, ServiceError> {
+        let (mut job, batch, targets) = self.retry_baseline(id)?;
+        job.id = self.sync_seq.fetch_add(1, Ordering::SeqCst);
+        self.install_reviewed_retry(job, batch, targets)
+    }
+
+    fn install_reviewed_retry(
+        &self,
+        job: SyncJob,
+        mut batch: SyncBatch,
+        targets: Vec<SyncTarget>,
+    ) -> Result<u64, ServiceError> {
+        let mut slot = lock(&self.sync)?;
+        if slot.is_some() {
+            return Err(ServiceError::Busy("sync.batch"));
+        }
+        batch.id = job.id;
+        batch.done = false;
+        batch.stopped = false;
+        let id = job.id;
+        *slot = Some(ActiveSync {
+            job,
+            batch,
+            stop: Arc::new(AtomicBool::new(false)),
+            retry_targets: Some(targets),
+        });
+        Ok(id)
+    }
+
+    fn check_sync_retry_receipt(
+        job: &SyncJob,
+        batch: &SyncBatch,
+        archive: &crate::archive::Archive,
+    ) -> Result<(), ServiceError> {
+        let saved_count = batch
+            .items
+            .iter()
+            .filter(|item| matches!(item.outcome, SyncOutcome::Saved { .. }))
+            .count();
+        let latest = archive.latest_sync_undo()?;
+        let accepted = if saved_count == 0 {
+            latest.as_ref().map(|record| &record.batch_id) == job.undo_predecessor.as_ref()
+        } else {
+            latest.as_ref().is_some_and(|record| {
+                record.batch_id == job.batch_id && record.entries.len() == saved_count
+            })
+        };
+        if accepted {
+            Ok(())
+        } else {
+            Err(ServiceError::Stale("retry.batch"))
+        }
     }
 
     /// 请求停止剩余目标；已提交项不回滚。
@@ -827,29 +1070,6 @@ impl EditorService {
             .and_then(|slot| slot.as_ref().filter(|batch| batch.id == id).cloned())
     }
 
-    /// V3-14/4.2：预览当前同步作业里选中蒙版的可同步性与默认决策（只读，不改档）。
-    /// 只给意图与决策，不返回参考轮廓/笔迹/人物编号；目标是否已有同类蒙版由
-    /// `sync_prepare_target` 在准备阶段按目标文档核对，这里只报告参考侧是否适用。
-    ///
-    /// # Errors
-    /// 作业编号不存在。
-    pub fn sync_mask_preview(
-        &self,
-        id: u64,
-    ) -> Result<Vec<lumicraft_core::sync_masks::MaskDecision>, ServiceError> {
-        let active = lock(&self.sync)?;
-        let active = active
-            .as_ref()
-            .filter(|a| a.job.id == id)
-            .ok_or(ServiceError::Stale("sync_job"))?;
-        Ok(active
-            .job
-            .mask_intents
-            .iter()
-            .map(|intent| lumicraft_core::sync_masks::plan_mask_sync(intent, false, false, false))
-            .collect())
-    }
-
     /// 单目标只读准备：源读取／正式解码／只读查档／补丁合并，不碰会话与保存队列。
     ///
     /// `Skipped` 表示原片已替换或坏档：跳过，不套默认基线；`Unchanged` 是
@@ -867,7 +1087,7 @@ impl EditorService {
         id: u64,
         target: &SyncTarget,
     ) -> Result<SyncPrepareOutcome, ServiceError> {
-        let (job, archive) = {
+        let job = {
             let slot = lock(&self.sync)?;
             let active = slot
                 .as_ref()
@@ -876,15 +1096,56 @@ impl EditorService {
             if !active.job.targets.contains(target) {
                 return Err(ServiceError::Stale("sync_target"));
             }
-            (
-                active.job.clone(),
-                self.archive_handle()
-                    .ok_or(ServiceError::Fault("archive.detached"))?,
-            )
+            active.job.clone()
         };
+        if let Some(FrozenSyncRow::Unavailable(outcome)) = job
+            .frozen_rows
+            .as_ref()
+            .and_then(|rows| rows.get(&target.row_id))
+        {
+            return match outcome {
+                SyncOutcome::Skipped { reason } => Ok(SyncPrepareOutcome::Skipped { reason }),
+                SyncOutcome::Unchanged => Ok(SyncPrepareOutcome::Unchanged),
+                SyncOutcome::Failed { .. } | SyncOutcome::Saved { .. } | SyncOutcome::NotRun => {
+                    Ok(SyncPrepareOutcome::Skipped {
+                        reason: "sync.preview_unavailable",
+                    })
+                }
+            };
+        }
+        self.prepare_sync_target(&job, target)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_sync_target(
+        &self,
+        job: &SyncJob,
+        target: &SyncTarget,
+    ) -> Result<SyncPrepareOutcome, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
         let prepared = self.prepare_source(&target.path)?;
-        let session = prepared.session;
+        let mut session = prepared.session;
         let binding = prepared.binding;
+        if job.workspace_id.starts_with("set-sync:") && {
+            let state = lock(&self.state)?;
+            state.binding.as_ref() == Some(&binding)
+                && state
+                    .variant
+                    .as_ref()
+                    .filter(|entry| !entry.variant_id.is_empty())
+                    .map(|entry| &entry.variant_id)
+                    == target.variant_id.as_ref()
+                && state
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|group| group.current.is_some())
+        } {
+            return Ok(SyncPrepareOutcome::Skipped {
+                reason: "sync.target_active_version",
+            });
+        }
         // UI03 R02：展示时核对过原片摘要，准备时重验；摘要变了就不是同一目标。
         if target
             .expected_sha256
@@ -898,7 +1159,7 @@ impl EditorService {
         let kind: SourceKind = session.source.source_kind();
         let extent = session.source.effective_size;
         // 展示过的预期就是写入时的预期：准备阶段不查当前头、不刷新这个值。
-        let (document, expected, expected_token) = match target.expectation.as_ref() {
+        let (document, expected, expected_token, versions) = match target.expectation.as_ref() {
             Some(SyncTargetExpectation::Exact {
                 variant_id,
                 revision,
@@ -927,13 +1188,14 @@ impl EditorService {
                     record.document,
                     Some(record.revision),
                     Some(revision_token.clone()),
+                    Some(record.image_versions),
                 )
             }
             Some(SyncTargetExpectation::NoRecord) => {
                 // R03：确认无档必须是同路径两表都无记录；Lookup::Clean 正是该结论，
                 // 后来的建档或歧义都按冲突跳过，绝不吞进"无档"。
                 match archive.lookup_variant(&binding, None, kind, extent, true)? {
-                    Lookup::Clean => (EditDocument::baseline(), None, None),
+                    Lookup::Clean => (EditDocument::baseline(), None, None, None),
                     _ => {
                         return Ok(SyncPrepareOutcome::Skipped {
                             reason: "sync.target_stale",
@@ -976,7 +1238,7 @@ impl EditorService {
                         }
                     }
                 };
-                (result.0, result.1, None)
+                (result.0, result.1, None, None)
             }
         };
         // C13 D3：先结构校验，再按每个目标核对显式选中的非零 LUT；失联只跳过本目标，
@@ -1010,7 +1272,7 @@ impl EditorService {
         // V3-10：段同步（RAW 手动显影／几何构图）按保守规则合并。不适用时保留目标原段，
         // 原因由 stable 码记录到诊断；不因此阻断其它已勾选的按项改动。
         if job.segments.raw_develop || job.segments.geometry {
-            let segment_outcome = crate::sync_segments::merge_segments(
+            let mut segment_outcome = crate::sync_segments::merge_segments(
                 &merged,
                 &job.source_confirmed,
                 kind,
@@ -1021,6 +1283,21 @@ impl EditorService {
             // 不适用的段保留目标原值、不阻断其它已选改动；原因稳定码见 sync_segments。
             let _ = &segment_outcome.skips;
             if segment_outcome.changed {
+                let has_positioned_edits =
+                    merged.manual_masks.as_ref().is_some_and(|m| !m.is_empty())
+                        || merged.sampled_repairs.is_some()
+                        || !merged.local_regions.is_empty()
+                        || !merged.repair_spots.is_empty()
+                        || merged.warp.is_some();
+                if has_positioned_edits {
+                    let before_lens = merged
+                        .raw_develop
+                        .as_ref()
+                        .and_then(|raw| raw.lens.distortion_correction);
+                    if let Some(raw) = &mut segment_outcome.document.raw_develop {
+                        raw.lens.distortion_correction = before_lens;
+                    }
+                }
                 merged = segment_outcome.document;
             }
         }
@@ -1031,33 +1308,35 @@ impl EditorService {
         if before.content_key() == merged.content_key() && job.mask_intents.is_empty() {
             return Ok(SyncPrepareOutcome::Unchanged);
         }
-        let outcome = patch::ApplyOutcome {
-            document: merged,
-            changed: true,
-        };
-        let revision = expected.map_or(1, |value| value.saturating_add(1));
-        let snapshot =
-            lumicraft_io::snapshot_with_document(&session.source, &outcome.document, revision);
-        snapshot.validate_params()?;
-        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
-        let verified: VerifiedBytes = session.verified()?;
-        let _decoded = self.working_for(&session.source, &verified, &plan)?;
-        // 写前基线的版本组：撤销按前态文档＋原版本身份恢复，不重新解释像素。
-        let before_versions =
+        let revision = expected
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(ServiceError::Fault("sync.revision"))?;
+        Arc::get_mut(&mut session)
+            .ok_or(ServiceError::Fault("sync.session_shared"))?
+            .set_input_profile(merged.input_profile);
+        merged.validate(extent, kind)?;
+        let before_versions = versions.unwrap_or_else(|| {
             lumicraft_io::snapshot_with_document(&session.source, &document, expected.unwrap_or(1))
-                .versions;
+                .versions
+        });
+        let variant_id = match target.expectation.as_ref() {
+            Some(SyncTargetExpectation::Exact { variant_id, .. }) => Some(variant_id.clone()),
+            _ => target.variant_id.clone(),
+        };
         Ok(SyncPrepareOutcome::Ready(Box::new(PreparedSyncTarget {
             target: target.clone(),
             session,
             info: prepared.info,
             binding,
-            document: outcome.document,
+            document: merged,
             expected,
             expected_token,
-            variant_id: target.variant_id.clone(),
+            variant_id,
             revision,
             before_document: document,
             before_versions,
+            job: job.clone(),
         })))
     }
 
@@ -1071,343 +1350,81 @@ impl EditorService {
         prepared: &PreparedSyncTarget,
     ) -> Result<SyncOutcome, ServiceError> {
         self.sync_commit_target_inner(prepared)
-            .map(|(outcome, _)| outcome)
     }
 
-    /// V3-10：提交并附带一条可撤销凭据。只有正式路径（Exact / NoRecord）产出凭据，
-    /// 旧兼容调用返回 `None`。
-    /// V3-14/4.3：把冻结的参考蒙版意图套用到目标文档的同类自动蒙版。
-    /// 只写参数/边缘/反选，目标 `object_id`/修边/保护不动；无同类蒙版时该意图不写入。
-    /// V3-14/4.2/4.3：在目标照片上按参考意图重新识别并建蒙版。
-    ///
-    /// 只在目标**没有同类自动蒙版**时跑识别（有同类则只套参数，见 `with_synced_mask_params`）。
-    /// 当前支持主体/背景/天空（统一前景/天空识别器）；点选物体、深度、人物及部位需在目标上
-    /// 由用户重新点选/归属，不自动凭空建蒙版，结果按 `Skipped` 原因单列。
-    ///
-    /// # Errors
-    /// 识别器不可用、显影输入不符或写档失败。
-    #[allow(
-        clippy::too_many_lines,
-        reason = "逐意图识别/写对象/建蒙版按序展开，不拆散写入语义"
-    )]
-    fn sync_recognize_and_attach(
-        &self,
-        prepared: &PreparedSyncTarget,
-        intents: &[lumicraft_core::sync_masks::MaskIntent],
-    ) -> Result<lumicraft_core::EditDocument, ServiceError> {
-        use crate::analysis::AnalysisTicket;
-        use lumicraft_core::{
-            AutoRegionKind, AutoSelectKind, BlendOp, ComponentGeometry, MaskComponent,
-        };
-
-        let mut document = prepared.document.clone();
-        let mut segment = document.manual_masks.clone().unwrap_or_default();
-        for intent in intents {
-            // 已有同类 → 交给套参数路径，这里不重复识别。
-            let has_same = segment.masks.iter().any(|m| {
-                m.enabled
-                    && m.components.iter().any(|c| {
-                        c.enabled
-                            && matches!(
-                                &c.geometry,
-                                lumicraft_core::ComponentGeometry::Automatic { selection, .. }
-                                    if intent.components.iter().any(|ci| matches!(
-                                        ci,
-                                        lumicraft_core::sync_masks::ComponentIntent::Automatic(ai)
-                                            if ai.selection == *selection
-                                    ))
-                            )
-                    })
-            });
-            if has_same {
-                continue;
-            }
-            let selection = intent.components.iter().find_map(|ci| match ci {
-                lumicraft_core::sync_masks::ComponentIntent::Automatic(ai) => Some(ai.selection),
-                lumicraft_core::sync_masks::ComponentIntent::Incompatible { .. } => None,
-            });
-            let Some(selection) = selection else {
-                continue; // 混合手绘区整张不适用。
-            };
-            let kind = match selection {
-                AutoSelectKind::Subject | AutoSelectKind::Background => AutoRegionKind::Subject,
-                AutoSelectKind::Sky => AutoRegionKind::Sky,
-                // 其它种类需在目标上手动重建，不自动造空蒙版。
-                _ => continue,
-            };
-            let version = format!("sync-auto:{}", kind.as_str());
-            let mut key = crate::analysis::canonical_request(
-                &prepared.session.source.identity.as_hex(),
-                &lumicraft_io::snapshot_with_document(
-                    &prepared.session.source,
-                    &prepared.document,
-                    prepared.revision,
-                )
-                .develop_key(),
-                prepared.session.source.effective_size,
-                &version,
-            );
-            key.result_type = kind.result_type().to_string();
-            // ticket 只随候选携带，不参与写路径校验；用确定值避免读活动锁。
-            let ticket = AnalysisTicket {
-                activation: 0,
-                generation: 0,
-                key: key.clone(),
-            };
-            let snapshot = lumicraft_io::snapshot_with_document(
-                &prepared.session.source,
-                &document,
-                prepared.revision,
-            );
-            let candidate =
-                self.recognize_auto_work(&prepared.session, &snapshot, &ticket, &key, kind, None)?;
-            // 写范围对象。
-            let object_id = format!(
-                "auto-sync-{}-{}",
-                kind.as_str(),
-                candidate.coverage.content_id()
-            );
-            // 按候选自己的键/矩形构造引用，重算内容摘要（与 confirm_auto 路径同口径），
-            // 否则 binding() 校验不通过。
-            let mut reference = lumicraft_core::RangeObjectRef {
-                object_id: object_id.clone(),
-                kind: lumicraft_core::RangeKind::Auto(selection),
-                schema: lumicraft_core::RANGE_OBJECT_SCHEMA_VERSION,
-                source_hex: candidate.key.source_hex.clone(),
-                source_size: candidate.key.source_size,
-                rect: candidate.coverage.rect(),
-                width: candidate.coverage.width(),
-                height: candidate.coverage.height(),
-                content_id: String::new(),
-                geometry_interpretation: lumicraft_core::RANGE_GEOMETRY_VERSION,
-                object_version: lumicraft_core::AUTO_REGION_RULE_VERSION,
-            };
-            let samples: Vec<f32> = candidate.coverage.samples().to_vec();
-            let built = lumicraft_core::build_range_coverage(
-                &reference,
-                reference.width,
-                reference.height,
-                samples.clone().into(),
-            )
-            .map_err(|_| ServiceError::Fault("sync.mask_coverage"))?;
-            reference.content_id = built.content_id().to_string();
-            let stored = crate::archive::StoredRangeObject {
-                reference: reference.clone(),
-                samples: samples.into(),
-            };
-            let archive = self
-                .archive_handle()
-                .ok_or(ServiceError::Fault("archive.detached"))?;
-            archive.put_range_object(&stored).map_err(|error| {
-                if std::env::var("LUMICRAFT_SYNC_MASK_DEBUG").as_deref() == Ok("1") {
-                    eprintln!("sync-mask: put object failed: {error:?}");
-                }
-                ServiceError::Fault("sync.mask_object_persist")
-            })?;
-            // 新建蒙版挂 automatic 组件（只存引用与规则，不复制轮廓）。
-            let mask_id = segment.masks.iter().map(|m| m.id).max().unwrap_or(0) + 1;
-            let comp_id = 1;
-            let mut mask = lumicraft_core::ManualMask {
-                id: mask_id,
-                name: intent.name.clone(),
-                enabled: intent.enabled,
-                components: vec![MaskComponent {
-                    id: comp_id,
-                    enabled: true,
-                    blend: BlendOp::Add,
-                    inverted: false,
-                    geometry: ComponentGeometry::Automatic {
-                        object_id: object_id.clone(),
-                        develop_prefix: key.develop_key.clone(),
-                        selection,
-                        person_id: String::new(),
-                        rule: String::new(),
-                        rule_version: 1,
-                    },
-                }],
-                edge: intent.edge,
-                refine: Vec::new(),
-                inverted: intent.inverted,
-                params: intent.params.clone(),
-                boundary: None,
-                protection: None,
-            };
-            let _ = &mut mask;
-            segment.masks.push(mask);
-        }
-        document.manual_masks = Some(segment);
-        // 新增自动组成区后文档 schema 需派生到能解释它的版本（v19）。
-        document.schema = document.effective_schema();
-        Ok(document)
-    }
-
-    fn with_synced_mask_params(&self, prepared: &PreparedSyncTarget) -> EditDocument {
-        let intents = {
-            let Ok(slot) = lock(&self.sync) else {
-                return prepared.document.clone();
-            };
-            let Some(active) = slot.as_ref() else {
-                return prepared.document.clone();
-            };
-            active.job.mask_intents.clone()
-        };
-        if intents.is_empty() {
-            return prepared.document.clone();
-        }
-        let mut document = prepared.document.clone();
-        let mut segment = document.manual_masks.clone().unwrap_or_default();
-        let mut changed = false;
-        for intent in &intents {
-            changed |=
-                lumicraft_core::sync_masks::apply_mask_params_to_segment(&mut segment, intent);
-        }
-        if changed {
-            document.manual_masks = Some(segment);
-        }
-        document
-    }
-
-    #[allow(
-        clippy::too_many_lines,
-        reason = "写事务按复核/条件写/凭据三段展开，不拆散原子顺序"
-    )]
     fn sync_commit_target_inner(
         &self,
         prepared: &PreparedSyncTarget,
-    ) -> Result<(SyncOutcome, Option<crate::archive::UndoEntry>), ServiceError> {
-        // V3-14/4.2/4.3：目标无同类蒙版时按参考意图在目标上重新识别并建蒙版；
-        // 有同类时只套参数（保留目标 object_id/修边/保护）。识别不可用不阻断本行其它改动。
-        let intents = {
-            lock(&self.sync)
-                .ok()
-                .and_then(|slot| slot.as_ref().map(|a| a.job.mask_intents.clone()))
-                .unwrap_or_default()
-        };
-        let recognized = if intents.is_empty() {
-            prepared.document.clone()
-        } else {
-            match self.sync_recognize_and_attach(prepared, &intents) {
-                Ok(doc) => doc,
-                Err(error) => {
-                    if std::env::var("LUMICRAFT_SYNC_MASK_DEBUG").as_deref() == Ok("1") {
-                        eprintln!("sync-mask: recognize failed: {}", error.stable_code());
-                    }
-                    prepared.document.clone()
-                }
+    ) -> Result<SyncOutcome, ServiceError> {
+        let job = &prepared.job;
+        let computed;
+        let candidate = if let Some(rows) = &job.frozen_rows {
+            match rows.get(&prepared.target.row_id) {
+                Some(FrozenSyncRow::Candidate(candidate)) => candidate,
+                Some(FrozenSyncRow::Unavailable(outcome)) => return Ok(outcome.clone()),
+                None => return Err(ServiceError::Stale("sync.preview")),
             }
+        } else {
+            computed = self.plan_sync_masks(prepared, &[])?;
+            &computed
         };
-        // 套参数到已存在的同类蒙版（识别新建的蒙版已带意图参数，无需再套）。
-        let document = self.with_synced_mask_params(&PreparedSyncTarget {
-            document: recognized,
-            ..prepared.clone()
-        });
+        let document = &candidate.document;
+        if let Some(outcome) = candidate.no_changes(prepared) {
+            return Ok(outcome);
+        }
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
         let identity = prepared.session.source.identity;
-        // C31/T07：提交前复核原片走单一句柄限读接缝（仅核验，租约随函数结束归还）。
-        let (_verified, _verify_lease) = self.reopen_verified(&prepared.session.path, identity)?;
+        let (_verified, _lease) = self.reopen_verified(&prepared.session.path, identity)?;
         let snapshot = lumicraft_io::snapshot_with_document(
             &prepared.session.source,
-            &document,
+            document,
             prepared.revision,
         );
-        // UI03 R02/R03：按准备时冻结的二选一期望写。确切头带 token 参与条件；
-        // 无档在同事务建默认方案与唯一初始指针；旧兼容调用仍走原条件写。
-        let undo = match (
-            prepared.target.expectation.as_ref(),
-            prepared.expected_token.as_deref(),
-        ) {
-            (Some(SyncTargetExpectation::Exact { .. }), Some(token)) => {
-                let old = prepared
-                    .expected
-                    .ok_or(ServiceError::Fault("sync.expected"))?;
-                let variant_id = prepared
-                    .variant_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .ok_or(ServiceError::Fault("sync.expected"))?;
-                let saved = archive.save_exact_variant_checked(
-                    &prepared.binding,
-                    variant_id,
-                    old,
-                    token,
-                    prepared.revision,
-                    &document,
-                    &snapshot.versions,
-                )?;
-                Some(crate::archive::UndoEntry {
-                    photo_id: prepared.target.photo_id.clone(),
-                    binding_sha256: prepared.binding.sha256.clone(),
-                    action: crate::archive::UndoAction::Replaced {
-                        variant_id: variant_id.to_string(),
-                        before_revision: old,
-                        before_token: token.to_string(),
-                        after_revision: prepared.revision,
-                        after_token: saved.revision_token,
-                        before_document: prepared
-                            .before_document
-                            .to_json()
-                            .map_err(|_| ServiceError::Fault("undo.encode"))?,
-                        document_schema: i64::from(prepared.before_document.schema),
-                        image_versions: serde_json::to_string(&prepared.before_versions)
-                            .map_err(|_| ServiceError::Fault("undo.encode"))?,
-                    },
-                })
-            }
-            (Some(SyncTargetExpectation::NoRecord), _) => {
-                let saved = archive.save_variant_no_record(
-                    &prepared.binding,
-                    prepared.revision,
-                    &document,
-                    &snapshot.versions,
-                )?;
-                // 无档首存后需回读初始指针拿到新建方案 ID。
-                let created_variant = archive
-                    .variant_headers_snapshot(&prepared.binding)
-                    .ok()
-                    .and_then(|snapshot| {
-                        snapshot
-                            .variants
-                            .into_iter()
-                            .find(|v| v.current)
-                            .map(|v| v.variant_id)
-                    })
-                    .unwrap_or_default();
-                Some(crate::archive::UndoEntry {
-                    photo_id: prepared.target.photo_id.clone(),
-                    binding_sha256: prepared.binding.sha256.clone(),
-                    action: crate::archive::UndoAction::NoRecordFirst {
-                        variant_id: created_variant,
-                        created_revision: prepared.revision,
-                        created_token: saved.revision_token,
-                    },
-                })
-            }
-            _ => {
-                archive.save_exact_variant(
-                    &prepared.binding,
-                    prepared.variant_id.as_deref(),
-                    prepared.expected,
-                    prepared.revision,
-                    &document,
-                    &snapshot.versions,
-                )?;
-                None
-            }
-        };
-        Ok((
-            SyncOutcome::Saved {
-                revision: prepared.revision,
-            },
-            undo,
-        ))
+        let plan = RenderPlan::compile(&snapshot.upstream_only(), RenderTarget::Full)?;
+        let _decoded = self.working_for(
+            &prepared.session.source,
+            &prepared.session.verified()?,
+            &plan,
+        )?;
+        let exact = prepared
+            .variant_id
+            .as_deref()
+            .zip(prepared.expected)
+            .zip(prepared.expected_token.as_deref())
+            .map(|((id, revision), token)| (id, revision, token));
+        let saved = archive.commit_sync_row(&SyncWrite {
+            batch_id: &job.batch_id,
+            source_sha256: &job.source.sha256,
+            workspace_id: &job.workspace_id,
+            photo_id: &prepared.target.photo_id,
+            row_id: prepared.target.row_id,
+            binding: &prepared.binding,
+            exact,
+            no_record: matches!(
+                prepared.target.expectation,
+                Some(SyncTargetExpectation::NoRecord)
+            ),
+            new_version: candidate.new_version,
+            legacy_variant: prepared.variant_id.as_deref(),
+            legacy_revision: prepared.expected,
+            revision: prepared.revision,
+            document,
+            versions: &snapshot.versions,
+            before: &prepared.before_document,
+            before_versions: &prepared.before_versions,
+            objects: &candidate.objects,
+        })?;
+        Ok(SyncOutcome::Saved {
+            revision: saved.revision,
+        })
     }
 
     fn sync_mark(
         &self,
         id: u64,
-        photo_id: &str,
+        row_id: usize,
         outcome: SyncOutcome,
         stopped: bool,
     ) -> Result<(), ServiceError> {
@@ -1415,42 +1432,13 @@ impl EditorService {
         let Some(active) = slot.as_mut().filter(|a| a.job.id == id) else {
             return Err(ServiceError::Stale("sync_job"));
         };
-        if let Some(item) = active
-            .batch
-            .items
-            .iter_mut()
-            .find(|i| i.photo_id == photo_id)
-        {
+        if let Some(item) = active.batch.items.get_mut(row_id) {
             item.outcome = outcome;
         }
         if stopped {
             active.batch.stopped = true;
         }
         Ok(())
-    }
-
-    /// 把累积的撤销凭据按同一批次写档（同 `batch_id` 幂等覆盖）。
-    /// V3-14/4.5（审阅 R3）：每行成功即调用，批末再兜底一次；写档失败不伪装成功。
-    fn persist_sync_undo_entries(
-        &self,
-        batch_id: &str,
-        source_sha256: &str,
-        workspace_id: &str,
-        entries: &[crate::archive::UndoEntry],
-    ) {
-        if entries.is_empty() {
-            return;
-        }
-        if let Some(archive) = self.archive_handle() {
-            let record = crate::archive::SyncUndoRecord {
-                batch_id: batch_id.to_string(),
-                seq: 0, // 档库在 put_sync_undo 内分配单调序号。
-                source_sha256: source_sha256.to_string(),
-                workspace_id: workspace_id.to_string(),
-                entries: entries.to_vec(),
-            };
-            let _ = archive.put_sync_undo(&record);
-        }
     }
 
     fn sync_finish(&self, id: u64) -> Result<SyncBatch, ServiceError> {
@@ -1460,19 +1448,29 @@ impl EditorService {
         }
         let mut active = slot.take().ok_or(ServiceError::Stale("sync_job"))?;
         active.batch.done = true;
-        // 逐行已写档；这里兜底覆盖一次，保证凭据与最终累积一致。
-        self.persist_sync_undo_entries(
-            &format!("sync-{id}"),
-            &active.job.source.sha256,
-            &active.job.workspace_id,
-            &active.undo_entries,
-        );
         if let Ok(mut last) = self.last_sync.lock() {
             *last = Some(active.batch.clone());
         }
         // FIX09 T07：保留冻结作业供「重试未完成」复用同一参考与选项。
         if let Ok(mut last_job) = self.last_sync_job.lock() {
-            *last_job = Some(active.job.clone());
+            let mut job = active.job;
+            if let Some(rows) = job.frozen_rows.take() {
+                let mut rows = Arc::try_unwrap(rows).unwrap_or_default();
+                rows.retain(|id, _| {
+                    active.batch.items.get(*id).is_some_and(|item| {
+                        matches!(
+                            item.outcome,
+                            SyncOutcome::Failed { .. }
+                                | SyncOutcome::NotRun
+                                | SyncOutcome::Skipped {
+                                    reason: "sync.target_stale"
+                                }
+                        )
+                    })
+                });
+                job.frozen_rows = Some(Arc::new(rows));
+            }
+            *last_job = Some(job);
         }
         Ok(active.batch)
     }
@@ -1484,97 +1482,122 @@ impl EditorService {
     /// # Errors
     ///
     /// 无存档、无撤销凭据、无会话绑定，或凭据解码失败。
-    #[allow(
-        clippy::too_many_lines,
-        reason = "撤销按三类动作顺序核对，集中一处便于审计"
-    )]
     pub fn sync_undo_batch(&self) -> Result<crate::archive::SyncUndoRecord, ServiceError> {
+        let (record, blocked) = self.sync_undo_checked(None)?;
+        if blocked.is_empty() {
+            Ok(record)
+        } else {
+            Err(ServiceError::Fault("undo.partial"))
+        }
+    }
+
+    /// 撤销面板正在显示的批次，返回本次恢复的行和仍受阻的行。
+    ///
+    /// # Errors
+    /// 批次已变、档库不可用或已有同步运行。
+    pub fn sync_undo_checked(
+        &self,
+        batch_id: Option<&str>,
+    ) -> Result<(crate::archive::SyncUndoRecord, Vec<String>), ServiceError> {
+        self.begin_switch()?;
+        let result = self.sync_undo_checked_inner(batch_id);
+        self.switching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn sync_undo_checked_inner(
+        &self,
+        batch_id: Option<&str>,
+    ) -> Result<(crate::archive::SyncUndoRecord, Vec<String>), ServiceError> {
+        self.drain_ordinary_writes()?;
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
-        let record = archive
-            .latest_sync_undo()
-            .map_err(|_| ServiceError::Fault("undo.read"))?
+        let mut record = archive
+            .latest_sync_undo()?
+            .filter(|record| !record.entries.is_empty())
             .ok_or(ServiceError::Fault("undo.none"))?;
-        // 撤销不要求停留在某一张照片：逐项按凭据中的原片摘要解析绑定后条件恢复。
-        // source_sha256 仅随凭据留痕，供任务面板展示来源身份，不作为撤销门槛。
-        // FIX09 T07：单项失败不能提前 return 阻断其余行——续行仍按凭据恢复；
-        // 失败行保留在凭据中供后续重试，凭据只在整批都成功时清除。
-        let mut failed = 0usize;
-        for entry in &record.entries {
-            let Ok(Some(binding)) = archive.binding_by_sha(&entry.binding_sha256) else {
-                failed += 1;
-                continue;
-            };
-            let result = match &entry.action {
-                crate::archive::UndoAction::Replaced {
-                    variant_id,
-                    before_revision,
-                    before_token,
-                    after_revision,
-                    after_token,
-                    before_document,
-                    document_schema: _document_schema,
-                    image_versions,
-                } => {
-                    let document = EditDocument::from_json(before_document)
-                        .map_err(|_| ServiceError::Fault("undo.document"))?;
-                    let versions: lumicraft_core::ImageVersions =
-                        serde_json::from_str(image_versions)
-                            .map_err(|_| ServiceError::Fault("undo.versions"))?;
-                    // 条件：当前仍是本批写入后的确切头；恢复按新修订落一步历史。
-                    let restore_revision = after_revision.saturating_add(1);
-                    // 前态修订与 token 仅作审计核对：当前必须确实是本批写后头。
-                    let _audit = (*before_revision, before_token.as_str());
-                    archive
-                        .save_exact_variant_checked(
-                            &binding,
-                            variant_id,
-                            *after_revision,
-                            after_token,
-                            restore_revision,
-                            &document,
-                            &versions,
-                        )
-                        .map(|_| ())
+        if batch_id.is_some_and(|id| id != record.batch_id) {
+            return Err(ServiceError::Stale("undo.batch"));
+        }
+        if lock(&self.last_sync_job)?
+            .as_ref()
+            .is_some_and(|job| job.batch_id == record.batch_id)
+        {
+            *lock(&self.last_sync_job)? = None;
+        }
+        let mut blocked = Vec::new();
+        let mut active_restored = None;
+        record.entries.retain(|entry| {
+            let restored = (|| {
+                let binding = archive
+                    .sync_undo_binding(entry)?
+                    .ok_or(ServiceError::Stale("undo.binding"))?;
+                let (variant, _, _) = entry.action.written_head();
+                let active_group = {
+                    let state = lock(&self.state)?;
+                    if state.binding.as_ref() == Some(&binding)
+                        && state
+                            .variant
+                            .as_ref()
+                            .is_some_and(|current| current.variant_id == variant)
+                    {
+                        if matches!(entry.action, crate::archive::UndoAction::Created { .. })
+                            || state
+                                .ledger
+                                .as_ref()
+                                .is_some_and(|ledger| ledger.has_draft() || ledger.is_frozen())
+                        {
+                            return Err(ServiceError::Busy("undo.active_edit"));
+                        }
+                        Some(state.workspace.clone())
+                    } else {
+                        None
+                    }
+                };
+                let (path, digest) = crate::export_manifest::digest_bounded(
+                    &binding.canonical_path,
+                    self.budget.config().max_source_bytes,
+                    &|| true,
+                )?;
+                if path != binding.canonical_path || digest != binding.sha256 {
+                    return Err(ServiceError::Stale("undo.binding"));
                 }
-                crate::archive::UndoAction::Created {
-                    variant_id,
-                    created_revision,
-                    created_token,
-                    previous_current,
-                } => archive.undo_remove_variant(
-                    &binding,
-                    variant_id,
-                    *created_revision,
-                    created_token,
-                    previous_current.as_deref(),
-                ),
-                crate::archive::UndoAction::NoRecordFirst {
-                    variant_id,
-                    created_revision,
-                    created_token,
-                } => archive.undo_remove_variant(
-                    &binding,
-                    variant_id,
-                    *created_revision,
-                    created_token,
-                    None,
-                ),
-            };
-            // 单项失败记录并继续其余行；凭据保留以便对受阻行重试。
-            if result.is_err() {
-                failed += 1;
+                archive.restore_sync_row(&record.batch_id, &binding, entry)?;
+                if let Some(group) = active_group {
+                    active_restored = Some((binding, group));
+                }
+                Ok::<_, ServiceError>(())
+            })();
+            if restored.is_err() {
+                blocked.push(entry.photo_id.clone());
             }
+            restored.is_ok()
+        });
+        if let Some((binding, group)) = active_restored {
+            let prepared = self.prepare_variant_with_expected(
+                &binding.canonical_path,
+                false,
+                None,
+                Some(&binding),
+            )?;
+            self.accept(prepared, group)?;
         }
-        if failed > 0 {
-            // 能恢复的行已恢复；受阻行保留在凭据中，返回明确的部分受阻状态。
-            return Err(ServiceError::Fault("undo.partial"));
-        }
-        archive
-            .clear_sync_undo(&record.batch_id)
-            .map_err(|_| ServiceError::Fault("undo.clear"))?;
-        Ok(record)
+        Ok((record, blocked))
+    }
+
+    /// 最近一次仍有待撤销写入的批次，供重开后的任务面板定位。
+    ///
+    /// # Errors
+    /// 档库不可用。
+    pub fn sync_pending_undo(&self) -> Result<Option<String>, ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        Ok(archive
+            .latest_sync_undo()?
+            .filter(|record| !record.entries.is_empty())
+            .map(|record| record.batch_id))
     }
 
     /// 关闭前先停批并等待落定；批工作位先收尾再关库。
@@ -1597,6 +1620,117 @@ impl EditorService {
 }
 
 /// 让 `PreparedSyncTarget` 的会话身份可被诊断读取（不含像素）。
+fn sync_target_rows(
+    req: &SyncRequest,
+    group: &crate::workspace::Workspace,
+) -> Result<Vec<SyncTarget>, ServiceError> {
+    let make_target = |row_id,
+                       entry: &crate::workspace::WorkspaceEntry,
+                       choice: Option<&SyncTargetChoice>| {
+        SyncTarget {
+            row_id,
+            photo_id: entry.photo_id.clone(),
+            path: entry.path.clone(),
+            variant_id: choice.and_then(|choice| match &choice.expectation {
+                Some(SyncTargetExpectation::Exact { variant_id, .. }) => Some(variant_id.clone()),
+                _ => choice.variant_id.clone(),
+            }),
+            expected_revision: choice.and_then(|choice| choice.expected_revision),
+            expectation: choice.and_then(|choice| choice.expectation.clone()),
+            expected_sha256: entry
+                .expected_binding
+                .as_ref()
+                .map(|binding| binding.sha256.clone())
+                .or_else(|| choice.and_then(|choice| choice.binding_sha256.clone())),
+        }
+    };
+    let Some(source) = req.source_confirmation.as_ref() else {
+        return Ok(group
+            .entries
+            .iter()
+            .filter(|entry| {
+                req.target_ids.contains(&entry.photo_id) && entry.photo_id != req.source_photo_id
+            })
+            .enumerate()
+            .map(|(row_id, entry)| {
+                make_target(
+                    row_id,
+                    entry,
+                    req.target_variants
+                        .iter()
+                        .find(|choice| choice.photo_id == entry.photo_id),
+                )
+            })
+            .collect());
+    };
+    if req.target_variants.len() > MAX_GROUP_ITEMS {
+        return Err(ServiceError::Fault("workspace.limit"));
+    }
+    let ids: std::collections::BTreeSet<_> = req.target_ids.iter().map(String::as_str).collect();
+    let mut covered = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut targets = Vec::new();
+    for (row_id, choice) in req.target_variants.iter().enumerate() {
+        let entry = group
+            .find(&choice.photo_id)
+            .ok_or(ServiceError::Fault("sync.target_shape"))?;
+        let variant = match choice.expectation.as_ref() {
+            Some(SyncTargetExpectation::Exact {
+                variant_id,
+                revision,
+                revision_token,
+            }) if !variant_id.is_empty() && *revision > 0 && !revision_token.is_empty() => {
+                Some(variant_id.as_str())
+            }
+            Some(SyncTargetExpectation::Exact { .. }) => {
+                return Err(ServiceError::Fault("sync.target_shape"));
+            }
+            _ => None,
+        };
+        if !ids.contains(entry.photo_id.as_str())
+            || (entry.photo_id == req.source_photo_id
+                && (variant.is_none() || source.variant_id.as_deref() == variant))
+            || (source.binding_sha256 == choice.binding_sha256.as_deref().unwrap_or_default()
+                && variant.is_some()
+                && source.variant_id.as_deref() == variant)
+            || !seen.insert((&entry.path, variant))
+        {
+            return Err(ServiceError::Fault("sync.target_shape"));
+        }
+        covered.insert(entry.photo_id.as_str());
+        targets.push(make_target(row_id, entry, Some(choice)));
+    }
+    if ids != covered || ids.len() != req.target_ids.len() {
+        return Err(ServiceError::Fault("sync.target_shape"));
+    }
+    Ok(targets)
+}
+
+fn new_sync_batch(job: &SyncJob) -> SyncBatch {
+    SyncBatch {
+        id: job.id,
+        batch_id: job.batch_id.clone(),
+        items: job
+            .targets
+            .iter()
+            .map(|target| SyncItem {
+                row_id: target.row_id,
+                photo_id: target.photo_id.clone(),
+                variant_id: target.variant_id.clone(),
+                outcome: SyncOutcome::NotRun,
+            })
+            .collect(),
+        done: false,
+        stopped: false,
+    }
+}
+
+fn sync_failed(error: &ServiceError) -> SyncOutcome {
+    SyncOutcome::Failed {
+        reason: error.stable_code(),
+    }
+}
+
 impl PreparedSyncTarget {
     #[must_use]
     pub fn source(&self) -> &SourceRef {

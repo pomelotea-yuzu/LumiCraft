@@ -52,13 +52,14 @@ pub fn prod_person_confirm(
 pub fn prod_person_range(
     state: State<'_, ProdState>,
     req: PersonConfirmReq,
+    seen: String,
 ) -> Result<serde_json::Value, String> {
     state
         .guard_activation(req.activation)
         .map_err(|e| state.fail(e))?;
     let confirmed = state
         .service
-        .confirm_person_range(&req.handle)
+        .confirm_person_range_seen(&req.handle, Some(&seen))
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(confirmed).map_err(|e| e.to_string())
 }
@@ -69,7 +70,12 @@ pub fn prod_person_part_range(
     state: State<'_, ProdState>,
     part: String,
     person_index: usize,
+    activation: Option<u64>,
+    seen: String,
 ) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(activation)
+        .map_err(|error| state.fail(error))?;
     let selection = match part.as_str() {
         "face" => lumicraft_core::AutoSelectKind::Face,
         "hair" => lumicraft_core::AutoSelectKind::Hair,
@@ -78,7 +84,7 @@ pub fn prod_person_part_range(
     };
     let confirmed = state
         .service
-        .confirm_person_part_range(selection, person_index)
+        .confirm_person_part_range_seen(selection, person_index, Some(&seen))
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(confirmed).map_err(|e| e.to_string())
 }

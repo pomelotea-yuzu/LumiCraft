@@ -1002,18 +1002,37 @@ impl EditorService {
     ///
     /// # Errors
     /// 无候选、候选代次失效、无档库或档库写失败。
-    #[allow(
-        clippy::too_many_lines,
-        reason = "确认按取候选、重建引用、校验、写库四段展开"
-    )]
     pub fn confirm_auto_range_candidate(
         &self,
         selection: AutoSelectKind,
         seen: Option<&str>,
     ) -> Result<RangeConfirmWire, ServiceError> {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let (stored, develop_prefix) =
+            self.prepare_auto_range(selection, seen, crate::archive::new_id("auto-range-"))?;
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        archive
+            .put_range_object(&stored)
+            .map_err(|_| ServiceError::Fault("auto_range.persist"))?;
+        {
+            let mut state = lock(&self.state)?;
+            lock(&self.auto_slot)?.candidate = None;
+            self.analysis_invalidate_locked(&mut state);
+        }
+        Ok(RangeConfirmWire {
+            object_id: stored.reference.object_id,
+            develop_prefix,
+            content_id: stored.reference.content_id,
+        })
+    }
 
+    pub(crate) fn prepare_auto_range(
+        &self,
+        selection: AutoSelectKind,
+        seen: Option<&str>,
+        object_id: String,
+    ) -> Result<(StoredRangeObject, String), ServiceError> {
         let kind = match selection {
             AutoSelectKind::Subject | AutoSelectKind::Background => AutoRegionKind::Subject,
             AutoSelectKind::Sky => AutoRegionKind::Sky,
@@ -1034,9 +1053,6 @@ impl EditorService {
                 .cloned()
                 .ok_or(ServiceError::Stale("auto_range.candidates"))?
         };
-        let archive = self
-            .archive_handle()
-            .ok_or(ServiceError::Fault("archive.detached"))?;
         let current_generation = self.lock_models().map_or(0, |models| models.generation());
         if candidate
             .model_generation
@@ -1063,7 +1079,7 @@ impl EditorService {
             candidate.coverage.samples().to_vec()
         };
         let mut reference = RangeObjectRef {
-            object_id: String::new(),
+            object_id,
             kind: RangeKind::Auto(selection),
             schema: RANGE_OBJECT_SCHEMA_VERSION,
             source_hex: candidate.key.source_hex.clone(),
@@ -1084,33 +1100,13 @@ impl EditorService {
         )
         .map_err(|_| ServiceError::Fault("auto_range.coverage"))?;
         reference.content_id = coverage.content_id().to_string();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        reference.object_id = format!(
-            "auto-range-{nanos:016x}-{}",
-            OBJECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        );
-        let stored = StoredRangeObject {
-            reference: reference.clone(),
-            samples: samples.into(),
-        };
-        archive
-            .put_range_object(&stored)
-            .map_err(|_| ServiceError::Fault("auto_range.persist"))?;
-        // 确认即消费：对象已入档、凭据已返回给调用方，清候选槽并放行 analysis，
-        // 使下一次识别可开始；挂载失败重试用已返回的 object_id，不依赖候选槽。
-        {
-            let mut state = lock(&self.state)?;
-            lock(&self.auto_slot)?.candidate = None;
-            self.analysis_invalidate_locked(&mut state);
-        }
-        Ok(RangeConfirmWire {
-            object_id: reference.object_id,
-            develop_prefix: candidate.key.develop_key.clone(),
-            content_id: reference.content_id,
-        })
+        Ok((
+            StoredRangeObject {
+                reference,
+                samples: samples.into(),
+            },
+            candidate.key.develop_key.clone(),
+        ))
     }
 }
 

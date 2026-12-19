@@ -16,6 +16,8 @@ use serde::Serialize;
 pub struct AutomaticIntent {
     pub selection: AutoSelectKind,
     pub rule_version: u32,
+    pub blend: crate::manual_mask::BlendOp,
+    pub inverted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -45,9 +47,11 @@ impl MaskIntent {
     /// 整张蒙版是否可同步：所有启用组件都是自动组成区才可。
     #[must_use]
     pub fn applicable(&self) -> bool {
-        self.components
-            .iter()
-            .all(|c| matches!(c, ComponentIntent::Automatic(_)))
+        !self.components.is_empty()
+            && self
+                .components
+                .iter()
+                .all(|c| matches!(c, ComponentIntent::Automatic(_)))
     }
 }
 
@@ -66,6 +70,8 @@ pub fn extract_mask_intent(mask: &ManualMask) -> MaskIntent {
             } => ComponentIntent::Automatic(AutomaticIntent {
                 selection: *selection,
                 rule_version: *rule_version,
+                blend: c.blend,
+                inverted: c.inverted,
             }),
             ComponentGeometry::Linear { .. } => ComponentIntent::Incompatible { reason: "linear" },
             ComponentGeometry::Radial { .. } => ComponentIntent::Incompatible { reason: "radial" },

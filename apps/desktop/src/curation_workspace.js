@@ -62,7 +62,7 @@ import { stepPhotoId } from "./workspace_ui.js";
 export function createCurationWorkspace({
   document, window, invoke, openTopLayer, closeTopLayer, readWorkspace,
   readPairs, readGridOpen, readBrowseMode, readActivation, view, tasks,
-  setGridOpen, openModels, adoptOpened, adoptVariantReceipt, status, fail,
+  setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, status, fail,
 }) {
   const state = {
     // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
@@ -412,6 +412,15 @@ export function createCurationWorkspace({
     onOpen: (arg) => { void handlePhotoSetOpen(arg); },
     onSave: (op) => { void handlePhotoSetSave(op); },
     onDelete: () => { void deleteCurrentPhotoSet(); },
+    onSync: () => {
+      const { setId, revision } = state.photoSet;
+      if (!setId) return;
+      photoSetDialog.closeEdit();
+      photoSetDialog.closeList();
+      void openNamedSetSync({ setId, revision }, () => {
+        photoSetDialog.openEdit();
+      });
+    },
     onEditMember: (memberId) => { void editSetMember(memberId); },
     onNotice: (text) => status(text),
   });
@@ -678,22 +687,17 @@ export function createCurationWorkspace({
   }
 
   async function createPhotoSet(name) {
-    const selected = readWorkspace()?.selected ?? [];
+    const workspace = readWorkspace();
+    const selected = workspace?.selected ?? [];
     if (!selected.length) {
       photoSetDialog.setListNote("请先勾选照片再新建组图");
       return;
     }
-    const entries = curationEntriesProjection().filter((e) => selected.includes(e.photoId));
-    const members = entries.map((e) => ({
-      memberId: e.photoId,
-      path: readWorkspace()?.entries.find((entry) => entry.photoId === e.photoId)?.path,
-      sha256: e.sha ?? "",
-      displayName: e.name,
-      variantId: "",
-    }));
+    const photoIds = workspace.entries.filter((entry) => selected.includes(entry.photoId)).map((entry) => entry.photoId);
     try {
       await invoke("prod_photo_set_create", {
-        req: { displayName: name, layout: { perPage: 9, aspectMode: "original", targetRatio: "1:1" }, members },
+        req: { workspaceId: workspace.workspaceId, displayName: name,
+          layout: { perPage: 9, aspectMode: "original", targetRatio: "1:1" }, photoIds },
       });
       photoSetDialog.setListNote(`已新建组图 ${name}`);
       await refreshPhotoSetList();

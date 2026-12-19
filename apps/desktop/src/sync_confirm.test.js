@@ -131,6 +131,24 @@ test("formal request splits light-color keys from scalar and film keys", () => {
   assert.deepEqual(req.film, { keys: ["style.film_grain"] });
 });
 
+test("同一照片可同步多个确切版本，参考版本自身不会出现在目标里", () => {
+  const reference = { ...captureSyncSource(context), sourcePhotoId: "a", variantId: "a1" };
+  const precheck = { rows: ["a", "b"].map((photoId) => ({
+    photoId, status: "ready", bindingSha256: "e".repeat(64),
+    variants: [1, 2].map((revision) => ({
+      variantId: photoId + revision, revision, revisionToken: `token-${photoId}-${revision}`,
+      current: revision === 1,
+    })),
+  })) };
+  const selected = { a: ["a2"], b: ["b1", "b2"] };
+  const targets = presentTargets(precheck, selected, reference);
+  assert.deepEqual(targets.rows[0].variants.map((item) => item.variantId), ["a2"]);
+  const request = buildFormalSyncRequest({}, reference, targets.rows, selected, ["tone.contrast"]);
+  assert.deepEqual(request.targetIds, ["a", "b"]);
+  assert.deepEqual(request.targetVariants.map((item) => item.expectation.variantId), ["a2", "b1", "b2"]);
+  assert.equal(buildFormalSyncRequest({}, reference, targets.rows, { ...selected, a: ["a1"] }, ["tone.contrast"]), null);
+});
+
 test("formal request carries segment sync options and allows segments-only sync", () => {
   const base = { workspaceId: "w1", sourcePhotoId: "p1", targetIds: ["p2"] };
   const rows = [

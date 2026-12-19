@@ -224,6 +224,76 @@ fn document_schema_versions(
 }
 
 #[test]
+fn recompute_previews_final_inverted_coverage_without_saving() {
+    let root = dir("recompute-comparison");
+    let service = service(&root);
+    service
+        .request_auto_candidates(AutoRegionKind::Subject)
+        .unwrap();
+    let first = service
+        .confirm_auto_range_candidate(AutoSelectKind::Subject, None)
+        .unwrap();
+    let mut original = automatic_segment(
+        &first.object_id,
+        &first.develop_prefix,
+        AutoSelectKind::Subject,
+    );
+    original.masks[0].inverted = true;
+    service.set_manual_masks(Some(original)).unwrap();
+    service.commit().unwrap();
+    let revision = service.revision().unwrap();
+    service
+        .set_auto_provider_for_test(Arc::new(SyntheticAuto {
+            version: "synthetic-auto-2".into(),
+            subject_value: 0.55,
+        }))
+        .unwrap();
+    let detected = service
+        .request_auto_candidates(AutoRegionKind::Subject)
+        .unwrap();
+    let seen = &detected.candidates[0].candidate_id;
+    let mut proposed = service.document().unwrap().manual_masks.unwrap();
+    if let ComponentGeometry::Automatic { object_id, .. } =
+        &mut proposed.masks[0].components[0].geometry
+    {
+        "preview-auto-range".clone_into(object_id);
+    }
+    let comparison = service
+        .preview_auto_mask_composition(
+            AutoSelectKind::Subject,
+            seen,
+            proposed.masks[0].clone(),
+            service.activation_id(),
+            revision,
+        )
+        .unwrap();
+    assert_eq!(service.revision(), Some(revision));
+    assert_eq!(
+        comparison.before.rgba,
+        service.mask_overlay("gray", Some(0)).unwrap().rgba
+    );
+    assert_ne!(comparison.before.rgba, comparison.after.rgba);
+    let adopted = service
+        .confirm_auto_range_candidate(AutoSelectKind::Subject, Some(seen))
+        .unwrap();
+    if let ComponentGeometry::Automatic {
+        object_id,
+        develop_prefix,
+        ..
+    } = &mut proposed.masks[0].components[0].geometry
+    {
+        *object_id = adopted.object_id;
+        *develop_prefix = adopted.develop_prefix;
+    }
+    service.set_manual_masks(Some(proposed)).unwrap();
+    service.commit().unwrap();
+    assert_eq!(
+        comparison.after.rgba,
+        service.mask_overlay("gray", Some(0)).unwrap().rgba
+    );
+}
+
+#[test]
 fn stale_seen_candidate_cannot_be_confirmed() {
     let root = dir("stale-seen");
     let service = service(&root);

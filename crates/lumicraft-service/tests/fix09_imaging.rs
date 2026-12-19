@@ -483,3 +483,122 @@ fn scoped_lut_uses_auto_mask_weight() {
         "停用蒙版时绑定它的 LUT 应完全旁路"
     );
 }
+
+#[test]
+fn only_local_saturation_changes_color_in_covered_pixels() {
+    let (root, service) = start();
+    let neutral = export_png(&service, &root.join("neutral.png"));
+    let mut mask = auto_mask(&service, &photo_id(&service, 0), 0.0);
+    let key = &lumicraft_core::spec_for_str("color.saturation")
+        .unwrap()
+        .key;
+    mask.masks[0]
+        .params
+        .insert(
+            key,
+            ParamValue::F32(-1.0),
+            lumicraft_core::SourceKind::Ordinary,
+        )
+        .unwrap();
+    store(&service, mask);
+    let reduced = export_png(&service, &root.join("reduced.png"));
+    assert!(changed(&neutral, &reduced) > 0);
+    assert!(
+        changed(&neutral, &reduced) < 64 * 48,
+        "uncovered pixels remain equal"
+    );
+    drop(service);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn protection_paint_and_frozen_repair_range_follow_final_weights() {
+    let (root, service) = start();
+    let mut segment = auto_mask(&service, &photo_id(&service, 0), 1.0);
+    store(&service, segment.clone());
+    let read_weight = |id: &str, x, y| {
+        service
+            .archive()
+            .unwrap()
+            .load_range_object(id)
+            .unwrap()
+            .unwrap()
+            .binding()
+            .unwrap()
+            .coverage()
+            .weight_at(x, y)
+    };
+    let stroke = lumicraft_core::BrushStroke {
+        erase: false,
+        radius: 4.0,
+        feather: 0.0,
+        paths: vec![vec![lumicraft_core::GradientEnd { x: 9.5, y: 9.5 }]],
+    };
+    let protection = service
+        .paint_mask_protection(1, &stroke, service.activation_id())
+        .unwrap()
+        .unwrap();
+    assert!(read_weight(&protection.object_id, 9.5, 9.5) > 0.99);
+    assert!(read_weight(&protection.object_id, 20.5, 20.5) < 0.01);
+    let unprotected = export_png(&service, &root.join("unprotected.png"));
+    segment.masks[0].protection = Some(lumicraft_core::AutoCoverRef {
+        object_id: protection.object_id.clone(),
+        develop_prefix: protection.develop_prefix,
+    });
+    store(&service, segment.clone());
+    let protected = export_png(&service, &root.join("protected.png"));
+    let index = (9 * 64 + 9) * 4;
+    assert_ne!(&protected[index..index + 3], &unprotected[index..index + 3]);
+    let unaffected = (20 * 64 + 20) * 4;
+    assert_eq!(
+        &protected[unaffected..unaffected + 3],
+        &unprotected[unaffected..unaffected + 3]
+    );
+    let borrowed = service.freeze_mask_for_repair(1).unwrap();
+    assert!(read_weight(&borrowed.object_id, 9.5, 9.5) < 0.01);
+    assert!(read_weight(&borrowed.object_id, 20.5, 20.5) > 0.5);
+    let erased = service
+        .paint_mask_protection(
+            1,
+            &lumicraft_core::BrushStroke {
+                erase: true,
+                ..stroke
+            },
+            service.activation_id(),
+        )
+        .unwrap();
+    assert_eq!(erased, None);
+    segment.masks[0].protection = None;
+    store(&service, segment);
+    assert!(
+        read_weight(&borrowed.object_id, 9.5, 9.5) < 0.01,
+        "borrowed result is independent"
+    );
+    drop(service);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+#[ignore = "requires an authorized local RAW sample and the native decoder"]
+fn real_raw_mask_reaches_original_png() {
+    let path = PathBuf::from(std::env::var_os("LUMICRAFT_FIX09_RAW_SAMPLE").unwrap());
+    let root = dir("real-raw");
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    let info = service.open(&path).unwrap();
+    service.commit().unwrap();
+    let before = service.export_preview(true).unwrap();
+    let mut segment = linear_mask(1.0);
+    let lumicraft_core::ComponentGeometry::Linear { end, .. } =
+        &mut segment.masks[0].components[0].geometry
+    else {
+        panic!("expected a linear gradient")
+    };
+    end.x = (info.effective_size.0 / 2) as f32;
+    store(&service, segment);
+    let edited = export_png(&service, &root.join("real-raw.png"));
+    assert_eq!(edited.len(), before.rgba.len());
+    assert!(changed(&before.rgba, &edited) > 0);
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

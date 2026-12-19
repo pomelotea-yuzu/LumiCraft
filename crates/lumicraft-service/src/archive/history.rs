@@ -21,7 +21,9 @@
 use rusqlite::{OptionalExtension, params};
 
 use super::{Archive, ArchiveError, Connection, SourceBinding};
-use lumicraft_core::{DOCUMENT_SCHEMA_VERSION, EditDocument, ImageVersions};
+#[cfg(test)]
+use lumicraft_core::DOCUMENT_SCHEMA_VERSION;
+use lumicraft_core::{EditDocument, ImageVersions};
 
 /// 历史表最初随 `user_version=11` 建立，新库直建仍走同一 SQL，幂等可重复执行。
 pub(crate) const HISTORY_SCHEMA_SQL: &str = "
@@ -163,6 +165,73 @@ impl Archive {
         Ok(())
     }
 
+    /// 在同步事务里追加一步，保留原有保存点和可用撤销历史。
+    pub(super) fn append_sync_history_in(
+        tx: &rusqlite::Transaction<'_>,
+        binding: &SourceBinding,
+        variant_id: &str,
+        saved: &super::VariantSave,
+        document: &EditDocument,
+        versions: &ImageVersions,
+        before: Option<(&EditDocument, &ImageVersions, u64)>,
+    ) -> Result<(), ArchiveError> {
+        let history = Self::load_history_in(tx, binding, variant_id)?;
+        let mut steps = Vec::new();
+        let floor: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(CAST(substr(step_id, 2) AS INTEGER)), -1) + 1
+             FROM edit_step WHERE variant_id = ?1",
+                params![variant_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("sync_history_step"))?;
+        let floor = u64::try_from(floor).map_err(|_| ArchiveError::Rejected)?;
+        let (mut undo, next) = if let Some(history) = history {
+            let mut undo = history.position.undo;
+            undo.push(history.current.step_id);
+            (undo, history.position.next_step.max(floor))
+        } else if let Some((document, versions, revision)) = before {
+            let id = format!("s{floor}");
+            steps.push(HistoryStepRecord {
+                step_id: id.clone(),
+                revision,
+                document: document.clone(),
+                versions: versions.clone(),
+                content_key: document.content_key(),
+            });
+            (
+                vec![id],
+                floor.checked_add(1).ok_or(ArchiveError::Rejected)?,
+            )
+        } else {
+            (Vec::new(), floor)
+        };
+        let overflow = undo.len().saturating_sub(crate::gesture::MAX_UNDO_HISTORY);
+        undo.drain(..overflow);
+        let step_id = format!("s{next}");
+        steps.push(HistoryStepRecord {
+            step_id: step_id.clone(),
+            revision: saved.revision,
+            document: document.clone(),
+            versions: versions.clone(),
+            content_key: document.content_key(),
+        });
+        Self::write_history_in(
+            tx,
+            binding,
+            variant_id,
+            saved.revision,
+            &saved.revision_token,
+            &steps,
+            &HistoryPosition {
+                current_step_id: step_id,
+                undo,
+                redo: Vec::new(),
+                next_step: next.checked_add(1).ok_or(ArchiveError::Rejected)?,
+            },
+        )
+    }
+
     /// 读回指定方案的完整历史。位置缺失或任一步骤无法解释时返回 `Ok(None)`，
     /// 调用方据此只保留当前文档，不伪造撤销／重做栈。
     pub(crate) fn load_history(
@@ -244,16 +313,17 @@ impl Archive {
             .map_err(|_| ArchiveError::Write("history_step_read"))?;
         drop(statement);
         for (step_id, revision, schema, versions_json, json, content_key) in collected {
-            if schema != i64::from(DOCUMENT_SCHEMA_VERSION) {
-                // 只接受当前文档版本的历史步骤；旧版步骤按无法解释整段处理。
-                return Ok(None);
-            }
             let Ok(document) = EditDocument::from_json(&json) else {
                 return Ok(None);
             };
             let Ok(versions) = serde_json::from_str::<ImageVersions>(&versions_json) else {
                 return Ok(None);
             };
+            if i64::from(document.schema) != schema
+                || !versions.accepts_document_schema(document.schema)
+            {
+                return Ok(None);
+            }
             rows.insert(
                 step_id.clone(),
                 HistoryStepRecord {
@@ -332,16 +402,17 @@ impl Archive {
         let Some((revision, schema, versions_json, json, content_key)) = row else {
             return Ok(None);
         };
-        if schema != i64::from(DOCUMENT_SCHEMA_VERSION) {
-            return Ok(None);
-        }
         let Ok(document) = EditDocument::from_json(&json) else {
             return Ok(None);
         };
         let Ok(versions) = serde_json::from_str::<ImageVersions>(&versions_json) else {
             return Ok(None);
         };
-        let _ = versions;
+        if i64::from(document.schema) != schema
+            || !versions.accepts_document_schema(document.schema)
+        {
+            return Ok(None);
+        }
         Ok(Some(HistoryStepRecord {
             step_id: step_id.to_string(),
             revision: revision as u64,
@@ -519,10 +590,6 @@ impl Archive {
             drop(tx);
             return Ok(());
         };
-        if schema != i64::from(DOCUMENT_SCHEMA_VERSION) {
-            drop(tx);
-            return Ok(());
-        }
         let Ok(document) = EditDocument::from_json(&json) else {
             drop(tx);
             return Ok(());
@@ -531,6 +598,11 @@ impl Archive {
             drop(tx);
             return Ok(());
         };
+        if i64::from(document.schema) != schema
+            || !versions.accepts_document_schema(document.schema)
+        {
+            return Ok(());
+        }
         let now = super::now_seconds();
         let content_key = document.content_key();
         tx.execute(
@@ -557,7 +629,6 @@ impl Archive {
             params![variant_id, revision, token, now],
         )
         .map_err(|_| ArchiveError::Write("history_init_position"))?;
-        let _ = versions;
         tx.commit()
             .map_err(|_| ArchiveError::Write("history_init_commit"))
     }

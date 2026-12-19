@@ -87,6 +87,10 @@ pub fn prod_preset_candidates(state: State<'_, ProdState>) -> Result<serde_json:
         .service
         .document()
         .ok_or_else(|| state.fail(ServiceError::NoSession))?;
+    Ok(preset_candidates_for(&document))
+}
+
+fn preset_candidates_for(document: &lumicraft_core::EditDocument) -> serde_json::Value {
     let items: Vec<serde_json::Value> = lumicraft_core::C05_KEYS
         .iter()
         .map(|key| {
@@ -144,12 +148,12 @@ pub fn prod_preset_candidates(state: State<'_, ProdState>) -> Result<serde_json:
             })
         })
         .collect();
-    Ok(json!({
+    json!({
         "formatVersion": lumicraft_service::PATCH_FORMAT_VERSION_V4,
         "items": items,
         "filmItems": film_items,
         "lightItems": light_items,
-    }))
+    })
 }
 
 fn light_label(key: &str) -> &'static str {
@@ -409,14 +413,17 @@ fn sync_batch_json(batch: &lumicraft_service::SyncBatch) -> serde_json::Value {
         SyncOutcome::Unchanged => json!({ "kind": "unchanged" }),
         SyncOutcome::Skipped { reason } => json!({ "kind": "skipped", "reason": reason }),
         SyncOutcome::Failed { reason } => json!({ "kind": "failed", "reason": reason }),
-        SyncOutcome::NotRun => json!({ "kind": "not_run" }),
+        SyncOutcome::NotRun => json!({ "kind": "notRun" }),
     };
     json!({
         "id": batch.id,
+        "undoBatchId": batch.batch_id,
         "done": batch.done,
         "stopped": batch.stopped,
         "items": batch.items.iter().map(|item| json!({
             "photoId": item.photo_id,
+            "rowId": item.row_id,
+            "variantId": item.variant_id,
             "outcome": outcome(item),
         })).collect::<Vec<_>>(),
     })
@@ -436,40 +443,78 @@ pub fn prod_sync_precheck(
         .map_err(|_| state.fail(ServiceError::Fault("sync.precheck.wire")))
 }
 
-/// V3-14/4.2：只读预览选中蒙版的可同步性与默认决策。
+/// 先按目标准备只读效果预览，确认时只消费用户已看的结果。
 #[tauri::command]
-pub fn prod_sync_mask_preview(
+pub async fn prod_sync_preview(
     state: State<'_, ProdState>,
-    id: u64,
-) -> Result<serde_json::Value, String> {
-    let decisions = state
-        .service
-        .sync_mask_preview(id)
-        .map_err(|e| state.fail(e))?;
-    serde_json::to_value(decisions).map_err(|e| e.to_string())
+    req: SyncRequest,
+    choices: Vec<lumicraft_service::sync::SyncMaskChoice>,
+) -> Result<lumicraft_service::sync::SyncPreview, String> {
+    if req.source_confirmation.is_none()
+        || req.target_variants.iter().any(|row| {
+            row.expectation.is_none() || row.binding_sha256.as_deref().is_none_or(str::is_empty)
+        })
+    {
+        return Err(state.fail(ServiceError::Fault("sync.target_shape")));
+    }
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.sync_preview(&req, &choices))
+        .await
+        .map_err(|_| state.fail(ServiceError::Fault("sync.preview_worker")))?
+        .map_err(|error| state.fail(error))
 }
 
-/// C10：确认后接纳一次按项同步，并在后台工作位串行运行。
+#[tauri::command]
+pub async fn prod_sync_saved_source(
+    state: State<'_, ProdState>,
+    workspace_id: String,
+    reference: lumicraft_service::sync::SyncSourceConfirmation,
+) -> Result<serde_json::Value, String> {
+    let service = state.service.clone();
+    let (activation, document) = tauri::async_runtime::spawn_blocking(move || {
+        service.sync_saved_source(&workspace_id, &reference)
+    })
+    .await
+    .map_err(|_| state.fail(ServiceError::Fault("sync.source_worker")))?
+    .map_err(|error| state.fail(error))?;
+    Ok(json!({
+        "activationId": activation,
+        "document": document_json(&document),
+        "candidates": preset_candidates_for(&document),
+    }))
+}
+
+#[tauri::command]
+pub fn prod_sync_photo_set(
+    state: State<'_, ProdState>,
+    set_id: String,
+    revision: u64,
+) -> Result<serde_json::Value, String> {
+    state
+        .service
+        .sync_photo_set_workspace(&set_id, revision)
+        .map_err(|error| state.fail(error))
+}
+
+#[tauri::command]
+pub fn prod_sync_discard_preview(state: State<'_, ProdState>, token: u64) {
+    state.service.sync_discard_preview(token);
+}
+
 #[tauri::command]
 pub fn prod_sync_begin(
     state: State<'_, ProdState>,
-    req: SyncRequest,
+    token: u64,
 ) -> Result<serde_json::Value, String> {
-    let job = state.service.sync_begin(req).map_err(|e| state.fail(e))?;
-    let targets: Vec<serde_json::Value> = job
-        .targets
-        .iter()
-        .map(|target| json!({ "photoId": target.photo_id }))
-        .collect();
-    let id = job.id;
-    state.service.sync_start(id).map_err(|e| state.fail(e))?;
-    Ok(json!({
-        "id": id,
-        "targets": targets,
-        "activationId": job.activation_id,
-        "editContext": job.edit_context,
-        "keys": job.patch.entries.keys().collect::<Vec<_>>(),
-    }))
+    let job = state
+        .service
+        .sync_begin_preview(token)
+        .map_err(|e| state.fail(e))?;
+    state
+        .service
+        .sync_start(job.id)
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({ "id": job.id }))
 }
 
 /// C10：读批次回执；已结算或编号不符返回 `null`。
@@ -490,26 +535,38 @@ pub fn prod_sync_stop(state: State<'_, ProdState>, id: u64) -> Result<serde_json
     Ok(json!({ "stopped": true }))
 }
 
-/// V3-10：撤销最近一批有成功写入的同步；逐项按写后 token 条件恢复。
 #[tauri::command]
-pub fn prod_sync_undo(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
-    let record = state.service.sync_undo_batch().map_err(|e| state.fail(e))?;
-    Ok(json!({
-        "batchId": record.batch_id,
-        "undone": record.entries.len(),
-    }))
+pub fn prod_sync_pending_undo(state: State<'_, ProdState>) -> Result<Option<String>, String> {
+    state.service.sync_pending_undo().map_err(|e| state.fail(e))
 }
 
-/// FIX09 T07：重试最近一批同步的未完成行（失败/未执行），沿用同一冻结参考。
 #[tauri::command]
-pub fn prod_sync_retry(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
-    let batch = state
-        .service
-        .sync_retry_unfinished()
-        .map_err(|e| state.fail(e))?;
-    Ok(json!({
-        "batchId": batch.id,
-        "done": batch.done,
-        "saved": batch.items.iter().filter(|i| matches!(i.outcome, lumicraft_service::SyncOutcome::Saved { .. })).count(),
-    }))
+pub async fn prod_sync_undo(
+    state: State<'_, ProdState>,
+    batch_id: String,
+) -> Result<serde_json::Value, String> {
+    let service = state.service.clone();
+    let activation = service.activation_id();
+    let (record, blocked) =
+        tauri::async_runtime::spawn_blocking(move || service.sync_undo_checked(Some(&batch_id)))
+            .await
+            .map_err(|_| state.fail(ServiceError::Fault("sync.undo_worker")))?
+            .map_err(|e| state.fail(e))?;
+    Ok(
+        json!({ "batchId": record.batch_id, "undone": record.entries.len(), "blocked": blocked,
+            "reloadedActive": state.service.activation_id() != activation }),
+    )
+}
+
+#[tauri::command]
+pub async fn prod_sync_retry_preview(
+    state: State<'_, ProdState>,
+    id: u64,
+    choices: Vec<lumicraft_service::sync::SyncMaskChoice>,
+) -> Result<lumicraft_service::sync::SyncPreview, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.sync_retry_preview(id, &choices))
+        .await
+        .map_err(|_| state.fail(ServiceError::Fault("sync.retry_worker")))?
+        .map_err(|error| state.fail(error))
 }

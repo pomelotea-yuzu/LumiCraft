@@ -180,40 +180,14 @@ impl ImageRecipe {
         // 范围对象；此时不强制 wanted 的绑定，否则含自动蒙版的快照在这类入口上会误报
         // MissingRangeObject。正式入口由 service 的 resolve_range_attachments 保证
         // 「有引用但缺对象」先报错，不会以空表进入，fail-closed 不受影响。
-        if !ranges.is_empty()
-            && let Some(segment) = snapshot.manual_masks.as_ref()
-        {
-            let wanted: Vec<&str> = segment
-                .masks
-                .iter()
-                // FIX09 T01：停用蒙版的引用不参与依赖核对，坏引用不能阻断无关出片。
-                .filter(|mask| mask.enabled)
-                .flat_map(|mask| mask.components.iter())
-                .filter(|c| c.enabled && c.geometry.is_effective())
-                .filter_map(|c| match &c.geometry {
-                    crate::manual_mask::ComponentGeometry::ColorRange { object_id, .. }
-                    | crate::manual_mask::ComponentGeometry::LuminanceRange { object_id, .. }
-                    // FIX09 T01：自动选区也是固定范围对象，service 侧已解析出绑定，
-                    // 配方收集必须纳入，否则 compile_mask 找不到 object_id 把整张蒙版判 broken，
-                    // 局部曝光被旁路（ticket=1 / recipe=0）。
-                    | crate::manual_mask::ComponentGeometry::Automatic { object_id, .. } => {
-                        Some(object_id.as_str())
-                    }
-                    _ => None,
-                })
-                .collect();
-            for object_id in wanted {
+        if !ranges.is_empty() {
+            for object_id in snapshot.range_object_ids() {
                 let binding = ranges
                     .iter()
-                    .find(|r| r.object_id == object_id)
+                    .find(|range| range.object_id == object_id)
                     .ok_or(AnalysisError::MissingRangeObject)
                     .map_err(PlanError::Analysis)?;
-                if !range_bindings
-                    .iter()
-                    .any(|used| used.object_id == object_id)
-                {
-                    range_bindings.push(binding.clone());
-                }
+                range_bindings.push(binding.clone());
             }
         }
         // C15：槽中期望的人物对象必须与方案一致；皮肤附件不能自证绑定。

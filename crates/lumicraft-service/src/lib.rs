@@ -579,6 +579,8 @@ pub struct EditorService {
     /// FIX09 T07：最近一批的冻结作业，供「重试未完成」按同一参考与选项重跑失败行。
     last_sync_job: Mutex<Option<crate::sync::SyncJob>>,
     sync_seq: AtomicU64,
+    sync_preview: Mutex<Option<sync::PendingSyncPreview>>,
+    sync_preview_intent: AtomicU64,
     /// 试用令牌只增不复用。
     trial_seq: AtomicU64,
     /// UI02 参考小图的在途 IPC 租约：前端明确归还才释放。
@@ -742,6 +744,8 @@ impl EditorService {
             last_sync: Mutex::new(None),
             last_sync_job: Mutex::new(None),
             sync_seq: AtomicU64::new(1),
+            sync_preview: Mutex::new(None),
+            sync_preview_intent: AtomicU64::new(0),
             trial_seq: AtomicU64::new(1),
             preset_thumbs: Mutex::new(std::collections::HashMap::new()),
             preset_thumb_seq: AtomicU64::new(1),

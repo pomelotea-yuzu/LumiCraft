@@ -74,6 +74,7 @@ fn source_confirmation(service: &EditorService, source: &str) -> SyncSourceConfi
         .as_ref()
         .is_none_or(|v| v.variant_id.is_empty() || v.revision_token.is_empty());
     SyncSourceConfirmation {
+        saved_reference: false,
         source_photo_id: source.to_string(),
         binding_sha256: sha_of(service),
         activation_id: service.activation_id(),
@@ -345,5 +346,409 @@ fn undo_removes_no_record_first_save() {
     assert_eq!(undone.entries.len(), 1);
     service.activate_photo(&b).unwrap();
     assert_eq!(contrast_of(&service), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn checked_group_request(service: &EditorService, source: &str, targets: &[String]) -> SyncRequest {
+    let mut request = formal_sync(service, source, &targets[0], None, None, None);
+    request.target_ids = targets.to_vec();
+    let precheck = service
+        .sync_precheck(&SyncPrecheckRequest {
+            workspace_id: request.workspace_id.clone(),
+            target_ids: targets.to_vec(),
+        })
+        .unwrap();
+    request.target_variants = precheck
+        .rows
+        .into_iter()
+        .map(|row| {
+            let head = row.variants.into_iter().find(|variant| variant.current);
+            SyncTargetChoice {
+                photo_id: row.photo_id,
+                variant_id: head.as_ref().map(|variant| variant.variant_id.clone()),
+                expected_revision: None,
+                expectation: Some(head.map_or(SyncTargetExpectation::NoRecord, |variant| {
+                    SyncTargetExpectation::Exact {
+                        variant_id: variant.variant_id,
+                        revision: variant.revision,
+                        revision_token: variant.revision_token,
+                    }
+                })),
+                binding_sha256: row.binding_sha256,
+            }
+        })
+        .collect();
+    request
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn browse_saved_reference_keeps_multiple_target_versions_and_undo_rows_separate() {
+    let dir = temp_dir("browse-versions");
+    std::fs::write(dir.join("a.png"), png(30)).unwrap();
+    std::fs::write(dir.join("b.png"), png(60)).unwrap();
+    {
+        let service = group(&dir);
+        for (index, value) in [(0, 0.75), (1, 0.2)] {
+            let photo = photo_id(&service, index);
+            service.activate_photo(&photo).unwrap();
+            commit_value(&service, "tone.contrast", value);
+            assert!(matches!(
+                service.flush_saves(std::time::Duration::from_secs(2)),
+                lumicraft_service::SaveState::Saved { .. }
+            ));
+            service
+                .variant_save_as(lumicraft_service::VariantRequest {
+                    workspace_id: service.workspace_snapshot().unwrap().id,
+                    photo_id: photo,
+                    activation_id: service.activation_id(),
+                    variant_id: service.variant_info().map(|entry| entry.variant_id),
+                    name: Some("另一个版本".into()),
+                    abandon: false,
+                    target_variant_id: None,
+                })
+                .unwrap();
+            commit_value(&service, "tone.contrast", -value);
+            assert!(matches!(
+                service.flush_saves(std::time::Duration::from_secs(2)),
+                lumicraft_service::SaveState::Saved { .. }
+            ));
+        }
+        service.close_archive().unwrap();
+    }
+    let service = EditorService::new();
+    service.attach_archive(&dir.join("workspace")).unwrap();
+    service
+        .accept_browse(
+            std::slice::from_ref(&dir),
+            lumicraft_service::workspace::OpenSource::Directory,
+        )
+        .unwrap();
+    let group = service.workspace_snapshot().unwrap();
+    let [a, b] = [photo_id(&service, 0), photo_id(&service, 1)];
+    let precheck = service
+        .sync_precheck(&SyncPrecheckRequest {
+            workspace_id: group.id.clone(),
+            target_ids: vec![a.clone(), b.clone()],
+        })
+        .unwrap();
+    let reference = precheck.rows[0]
+        .variants
+        .iter()
+        .find(|entry| !entry.current)
+        .unwrap();
+    let confirmation = SyncSourceConfirmation {
+        saved_reference: true,
+        source_photo_id: a.clone(),
+        binding_sha256: precheck.rows[0].binding_sha256.clone().unwrap(),
+        activation_id: service.activation_id(),
+        edit_context: 0,
+        no_record: false,
+        variant_id: Some(reference.variant_id.clone()),
+        revision: Some(reference.revision),
+        revision_token: Some(reference.revision_token.clone()),
+    };
+    let contrast = &lumicraft_core::spec_for_str("tone.contrast").unwrap().key;
+    let (activation, doc) = service.sync_saved_source(&group.id, &confirmation).unwrap();
+    assert_eq!(
+        doc.global.get(contrast).and_then(ParamValue::as_f32),
+        Some(0.75)
+    );
+    let choices: Vec<_> = precheck
+        .rows
+        .iter()
+        .flat_map(|row| {
+            row.variants
+                .iter()
+                .filter(|head| head.variant_id != reference.variant_id)
+                .map(|head| SyncTargetChoice {
+                    photo_id: row.photo_id.clone(),
+                    variant_id: Some(head.variant_id.clone()),
+                    expected_revision: None,
+                    expectation: Some(SyncTargetExpectation::Exact {
+                        variant_id: head.variant_id.clone(),
+                        revision: head.revision,
+                        revision_token: head.revision_token.clone(),
+                    }),
+                    binding_sha256: row.binding_sha256.clone(),
+                })
+        })
+        .collect();
+    let request = SyncRequest {
+        workspace_id: group.id.clone(),
+        source_photo_id: a.clone(),
+        activation_id: activation,
+        edit_context: 0,
+        base_revision: reference.revision,
+        target_ids: vec![a, b],
+        keys: vec!["tone.contrast".into()],
+        source_variant_id: confirmation.variant_id.clone(),
+        source_confirmation: Some(confirmation),
+        target_variants: choices,
+        lut: lumicraft_service::LutPatchSelection::default(),
+        film: lumicraft_service::patch::FilmPatchSelection::default(),
+        light_color_keys: Vec::new(),
+        segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
+        auto_mask_ids: Vec::new(),
+    };
+    let mut duplicated = request.clone();
+    duplicated
+        .target_variants
+        .push(request.target_variants[2].clone());
+    assert!(service.sync_preview(&duplicated, &[]).is_err());
+    let preview = service.sync_preview(&request, &[]).unwrap();
+    assert_eq!(preview.rows.len(), 3);
+    let job = service.sync_begin_preview(preview.token).unwrap();
+    let result = service.sync_drive(job.id).unwrap();
+    assert_eq!(result.items.len(), 3);
+    assert!(
+        result
+            .items
+            .iter()
+            .all(|item| matches!(item.outcome, SyncOutcome::Saved { .. }))
+    );
+    assert!(service.open_info().is_none());
+    assert!(service.workspace_snapshot().unwrap().current.is_none());
+    let (undo, blocked) = service.sync_undo_checked(Some(&job.batch_id)).unwrap();
+    assert_eq!(blocked, [] as [String; 0]);
+    assert_eq!(undo.entries.len(), 3);
+    let current = service
+        .sync_precheck(&SyncPrecheckRequest {
+            workspace_id: group.id,
+            target_ids: request.target_ids.clone(),
+        })
+        .unwrap();
+    for (before, after) in precheck.rows.iter().zip(current.rows) {
+        assert_eq!(before.current_variant_id, after.current_variant_id);
+        assert_eq!(before.variants.len(), after.variants.len());
+    }
+    check_named_set(&service, &dir, &precheck, request);
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_named_set(
+    service: &EditorService,
+    dir: &Path,
+    precheck: &lumicraft_service::sync::SyncPrecheck,
+    mut request: SyncRequest,
+) {
+    let members: Vec<_> = precheck
+        .rows
+        .iter()
+        .map(|row| {
+            let variant = row.variants.iter().find(|entry| !entry.current).unwrap();
+            serde_json::json!({
+                "memberId": row.photo_id,
+                "path": dir.join(&row.name),
+                "displayName": row.name,
+                "sha256": row.binding_sha256,
+                "variantId": variant.variant_id,
+            })
+        })
+        .collect();
+    let layout = lumicraft_service::archive::PhotoSetLayout::default();
+    let created = service
+        .create_photo_set("验收组图", &layout, &members)
+        .unwrap();
+    let set_id = created["setId"].as_str().unwrap();
+    let group = service.sync_photo_set_workspace(set_id, 1).unwrap();
+    let before_set = service.photo_set_detail(set_id).unwrap();
+    request.workspace_id = group["workspaceId"].as_str().unwrap().to_string();
+    let headers = service
+        .sync_precheck(&SyncPrecheckRequest {
+            workspace_id: request.workspace_id.clone(),
+            target_ids: vec![precheck.rows[1].photo_id.clone()],
+        })
+        .unwrap();
+    let head = headers.rows[0]
+        .variants
+        .iter()
+        .find(|entry| Some(&entry.variant_id) == headers.rows[0].preferred_variant_id.as_ref())
+        .unwrap();
+    request.target_ids = vec![precheck.rows[1].photo_id.clone()];
+    request.target_variants = vec![SyncTargetChoice {
+        photo_id: precheck.rows[1].photo_id.clone(),
+        variant_id: Some(head.variant_id.clone()),
+        expected_revision: None,
+        expectation: Some(SyncTargetExpectation::Exact {
+            variant_id: head.variant_id.clone(),
+            revision: head.revision,
+            revision_token: head.revision_token.clone(),
+        }),
+        binding_sha256: headers.rows[0].binding_sha256.clone(),
+    }];
+    let before_workspace = service.workspace_snapshot().unwrap();
+    let preview = service.sync_preview(&request, &[]).unwrap();
+    let job = service.sync_begin_preview(preview.token).unwrap();
+    assert!(matches!(
+        service.sync_drive(job.id).unwrap().items[0].outcome,
+        SyncOutcome::Saved { .. }
+    ));
+    assert_eq!(service.workspace_snapshot().unwrap(), before_workspace);
+    assert_eq!(service.photo_set_detail(set_id).unwrap(), before_set);
+
+    // A regrouped set invalidates screenshots and decisions captured against its earlier members.
+    let preview = service.sync_preview(&request, &[]).unwrap();
+    service
+        .rewrite_photo_set(set_id, 1, "更名后的组图", &layout, None, &members)
+        .unwrap();
+    assert!(service.sync_begin_preview(preview.token).is_err());
+}
+
+#[test]
+fn stale_row_requires_review_then_retries_in_same_batch_for_identical_files() {
+    let dir = temp_dir("retry-identical");
+    std::fs::write(dir.join("a.png"), png(20)).unwrap();
+    for name in ["b.png", "c.png"] {
+        std::fs::write(dir.join(name), png(60)).unwrap();
+    }
+    let service = group(&dir);
+    let [a, b, c] = [
+        photo_id(&service, 0),
+        photo_id(&service, 1),
+        photo_id(&service, 2),
+    ];
+    for (target, value) in [(&b, 0.1), (&c, 0.2), (&a, 0.8)] {
+        service.activate_photo(target).unwrap();
+        commit_value(&service, "tone.contrast", value);
+        let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    }
+    let request = checked_group_request(&service, &a, &[b.clone(), c.clone()]);
+    let preview = service.sync_preview(&request, &[]).unwrap();
+    let job = service.sync_begin_preview(preview.token).unwrap();
+    let archive = service.archive().unwrap();
+    let c_path = dir.join("c.png").canonicalize().unwrap();
+    let target = &request.target_variants[1];
+    let c_binding = lumicraft_service::archive::SourceBinding::new(
+        c_path,
+        target.binding_sha256.clone().unwrap(),
+    );
+    let c_variant = target.variant_id.as_deref().unwrap();
+    let record = archive
+        .lookup_variant(
+            &c_binding,
+            Some(c_variant),
+            lumicraft_core::SourceKind::Ordinary,
+            (8, 8),
+            true,
+        )
+        .unwrap();
+    let lumicraft_service::archive::Lookup::Matched(mut record) = record else {
+        panic!("no target");
+    };
+    let contrast = &lumicraft_core::spec_for_str("tone.contrast").unwrap().key;
+    record
+        .document
+        .global
+        .insert(
+            contrast,
+            ParamValue::F32(0.3),
+            lumicraft_core::SourceKind::Ordinary,
+        )
+        .unwrap();
+    archive
+        .save_exact_variant_checked(
+            &c_binding,
+            c_variant,
+            record.revision,
+            &record.revision_token,
+            record.revision + 1,
+            &record.document,
+            &record.image_versions,
+        )
+        .unwrap();
+    let first = service.sync_drive(job.id).unwrap();
+    assert!(matches!(first.items[0].outcome, SyncOutcome::Saved { .. }));
+    assert_eq!(
+        first.items[1].outcome,
+        SyncOutcome::Skipped {
+            reason: "sync.target_stale"
+        }
+    );
+    let retry = service.sync_retry_preview(first.id, &[]).unwrap();
+    let reviewed = serde_json::to_value(&retry).unwrap();
+    assert_eq!(reviewed["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(reviewed["rows"][0]["photoId"], c);
+    let retry_job = service.sync_begin_preview(retry.token).unwrap();
+    let completed = service.sync_drive(retry_job.id).unwrap();
+    assert_eq!(completed.batch_id, first.batch_id);
+    assert_eq!(completed.items[0], first.items[0]);
+    assert!(matches!(
+        completed.items[1].outcome,
+        SyncOutcome::Saved { .. }
+    ));
+    drop(archive);
+    service.close_archive().unwrap();
+    drop(service);
+
+    let service = group(&dir);
+    assert_eq!(
+        service.sync_pending_undo().unwrap(),
+        Some(first.batch_id.clone())
+    );
+    let (record, blocked) = service.sync_undo_checked(Some(&first.batch_id)).unwrap();
+    assert_eq!(blocked, Vec::<String>::new());
+    assert_eq!(record.entries.len(), 2);
+    assert_eq!(service.sync_pending_undo().unwrap(), None);
+    for (target, value) in [(photo_id(&service, 1), 0.1), (photo_id(&service, 2), 0.3)] {
+        service.activate_photo(&target).unwrap();
+        assert_eq!(contrast_of(&service), Some(value));
+    }
+    service.close_archive().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn undo_receipt_failure_rolls_back_target_and_reviewed_retry_uses_same_batch() {
+    let dir = temp_dir("receipt-failure");
+    for (name, color) in [("a.png", 20), ("b.png", 60)] {
+        std::fs::write(dir.join(name), png(color)).unwrap();
+    }
+    let service = group(&dir);
+    let a = photo_id(&service, 0);
+    let b = photo_id(&service, 1);
+    service.activate_photo(&a).unwrap();
+    commit_value(&service, "tone.contrast", 0.8);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    let request = checked_group_request(&service, &a, std::slice::from_ref(&b));
+    let preview = service.sync_preview(&request, &[]).unwrap();
+    let job = service.sync_begin_preview(preview.token).unwrap();
+    let archive = service.archive().unwrap();
+    let db = rusqlite::Connection::open(archive.db_path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER receipt_failure BEFORE INSERT ON sync_undo
+        BEGIN SELECT RAISE(ABORT, 'test undo failure'); END;",
+    )
+    .unwrap();
+    let failed = service.sync_drive(job.id).unwrap();
+    assert!(matches!(
+        failed.items[0].outcome,
+        SyncOutcome::Failed { .. }
+    ));
+    assert_eq!(
+        archive.record_count().unwrap(),
+        1,
+        "target and history rolled back"
+    );
+    assert_eq!(service.sync_pending_undo().unwrap(), None);
+
+    db.execute_batch("DROP TRIGGER receipt_failure").unwrap();
+    let retry = service.sync_retry_preview(failed.id, &[]).unwrap();
+    let job = service.sync_begin_preview(retry.token).unwrap();
+    let completed = service.sync_drive(job.id).unwrap();
+    assert_eq!(completed.batch_id, failed.batch_id);
+    assert!(matches!(
+        completed.items[0].outcome,
+        SyncOutcome::Saved { .. }
+    ));
+    assert_eq!(archive.record_count().unwrap(), 2);
+    assert_eq!(
+        service.sync_pending_undo().unwrap(),
+        Some(completed.batch_id)
+    );
+    drop(db);
+    drop(archive);
+    service.close_archive().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

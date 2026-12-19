@@ -356,44 +356,6 @@ pub(crate) fn resolve_range_bindings(
     Ok(objects.iter().map(lumicraft_core::range_binding).collect())
 }
 
-/// V3-12：从一处修复形状里收集固定范围对象引用（目标或保护各自调用）。
-fn collect_shape_range_refs(shape: &lumicraft_core::RepairShape, wanted: &mut Vec<String>) {
-    use lumicraft_core::RepairShape;
-    if let RepairShape::Area { components, .. } = shape {
-        for component in components {
-            if !component.enabled {
-                continue;
-            }
-            match &component.geometry {
-                lumicraft_core::ComponentGeometry::ColorRange { object_id, .. }
-                | lumicraft_core::ComponentGeometry::LuminanceRange { object_id, .. }
-                | lumicraft_core::ComponentGeometry::Automatic { object_id, .. } => {
-                    wanted.push(object_id.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// V3-14：从一处取样修复收集全部固定范围对象引用：借用的范围、目标/保护形状、
-/// 人物边界上限与最终保护覆盖。边界/保护缺失会让求值器把整项旁路，故一并收集。
-fn collect_repair_range_refs(repair: &lumicraft_core::SampledRepair, wanted: &mut Vec<String>) {
-    for reference in &repair.range_refs {
-        wanted.push(reference.clone());
-    }
-    collect_shape_range_refs(&repair.target, wanted);
-    if let Some(protection) = &repair.protection {
-        collect_shape_range_refs(&protection.shape, wanted);
-    }
-    if let Some(boundary) = &repair.boundary {
-        wanted.push(boundary.object_id.clone());
-    }
-    if let Some(cover) = &repair.protection_cover {
-        wanted.push(cover.object_id.clone());
-    }
-}
-
 /// 从确切快照解析手动蒙版引用的固定范围附件；坏对象 fail closed。
 ///
 /// # Errors
@@ -403,49 +365,16 @@ pub(crate) fn resolve_range_attachments(
     snapshot: &lumicraft_core::ImagingSnapshot,
     source_size: (u32, u32),
 ) -> Result<Vec<RangeObjectBinding>, ServiceError> {
-    use lumicraft_core::ComponentGeometry;
+    resolve_range_attachments_with(service, snapshot, source_size, &[])
+}
 
-    let mut wanted = Vec::new();
-    if let Some(segment) = snapshot.manual_masks.as_ref() {
-        for mask in &segment.masks {
-            // FIX09 T01：停用蒙版的引用随编辑保存，但不能参与依赖解析——否则一个
-            // 停用项的坏引用会让无关出片与覆盖预览整体失败（设计 §2）。重新启用时
-            // 这条路径会重新收集并核对。
-            if !mask.enabled {
-                continue;
-            }
-            for component in &mask.components {
-                if !component.enabled || !component.geometry.is_effective() {
-                    continue;
-                }
-                match &component.geometry {
-                    ComponentGeometry::ColorRange { object_id, .. }
-                    | ComponentGeometry::LuminanceRange { object_id, .. }
-                    | ComponentGeometry::Automatic { object_id, .. } => {
-                        wanted.push(object_id.clone());
-                    }
-                    _ => {}
-                }
-            }
-            // V3-14：人物边界上限与最终保护覆盖也是不可变范围对象，须随快照解析，
-            // 否则求值器找不到绑定会把整张蒙版旁路（fail closed）。
-            if let Some(boundary) = &mask.boundary {
-                wanted.push(boundary.object_id.clone());
-            }
-            if let Some(protection) = &mask.protection {
-                wanted.push(protection.object_id.clone());
-            }
-        }
-    }
-    // V3-12：取样修复的目标与保护也引用固定范围；即使「局部」里已无原蒙版，
-    // 仍要按修复段内的引用收集对象，坏对象在求值器里 fail closed。
-    if let Some(segment) = snapshot.sampled_repairs.as_ref() {
-        for entry in &segment.items {
-            if let lumicraft_core::RepairEntry::Sampled(repair) = entry {
-                collect_repair_range_refs(repair, &mut wanted);
-            }
-        }
-    }
+pub(crate) fn resolve_range_attachments_with(
+    service: &EditorService,
+    snapshot: &lumicraft_core::ImagingSnapshot,
+    source_size: (u32, u32),
+    staged: &[StoredRangeObject],
+) -> Result<Vec<RangeObjectBinding>, ServiceError> {
+    let wanted = snapshot.range_object_ids();
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
@@ -454,9 +383,16 @@ pub(crate) fn resolve_range_attachments(
         .ok_or(ServiceError::Fault("archive.detached"))?;
     let mut bindings = Vec::new();
     for object_id in wanted {
-        let stored = archive
-            .load_range_object(&object_id)?
-            .ok_or(ServiceError::Fault("range.mask_missing"))?;
+        let stored = if let Some(stored) = staged
+            .iter()
+            .find(|row| row.reference.object_id == object_id)
+        {
+            stored.clone()
+        } else {
+            archive
+                .load_range_object(object_id)?
+                .ok_or(ServiceError::Fault("range.mask_missing"))?
+        };
         if stored.reference.source_hex != snapshot.source.as_hex()
             || stored.reference.source_size != source_size
         {
@@ -473,96 +409,4 @@ pub(crate) fn resolve_range_attachments(
         }
     }
     Ok(bindings)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lumicraft_core::{BlendOp, ComponentGeometry, MaskComponent, RepairShape};
-
-    fn range_component(id: u32, object_id: &str) -> MaskComponent {
-        MaskComponent {
-            id,
-            enabled: true,
-            blend: BlendOp::Add,
-            inverted: false,
-            geometry: ComponentGeometry::ColorRange {
-                object_id: object_id.to_string(),
-                develop_prefix: "dev".to_string(),
-            },
-        }
-    }
-
-    #[test]
-    fn v312_sampled_repair_shape_range_refs_are_collected() {
-        let shape = RepairShape::Area {
-            components: vec![
-                range_component(1, "target-range"),
-                MaskComponent {
-                    id: 2,
-                    enabled: false,
-                    ..range_component(2, "disabled-range")
-                },
-            ],
-            inverted: false,
-        };
-        let mut wanted = Vec::new();
-        collect_shape_range_refs(&shape, &mut wanted);
-        assert_eq!(wanted, vec!["target-range".to_string()]);
-        assert!(
-            !wanted.iter().any(|id| id == "disabled-range"),
-            "停用组件不收集"
-        );
-    }
-
-    #[test]
-    fn v314_repair_boundary_and_protection_cover_refs_are_collected() {
-        use lumicraft_core::{
-            AutoCoverRef, GradientEnd, RepairKind, SAMPLED_REPAIR_OPERATOR_VERSION, SampledRepair,
-            SourceMode,
-        };
-        let repair = SampledRepair {
-            id: 1,
-            kind: RepairKind::Point,
-            enabled: true,
-            strength: 1.0,
-            algorithm_version: SAMPLED_REPAIR_OPERATOR_VERSION,
-            target: RepairShape::Circle {
-                center: GradientEnd { x: 4.0, y: 4.0 },
-                radius: 3.0,
-                feather: 0.0,
-            },
-            target_refine: lumicraft_core::CoverageRefine::default(),
-            protection: None,
-            boundary: Some(AutoCoverRef {
-                object_id: "person-boundary".to_string(),
-                develop_prefix: "dev".to_string(),
-            }),
-            protection_cover: Some(AutoCoverRef {
-                object_id: "glass-protection".to_string(),
-                develop_prefix: "dev".to_string(),
-            }),
-            target_anchor: GradientEnd { x: 4.0, y: 4.0 },
-            source_anchor: GradientEnd { x: 9.0, y: 4.0 },
-            source_mode: SourceMode::Manual,
-            range_refs: vec!["borrowed-range".to_string()],
-        };
-        let mut wanted = Vec::new();
-        collect_repair_range_refs(&repair, &mut wanted);
-        assert!(wanted.iter().any(|id| id == "person-boundary"));
-        assert!(wanted.iter().any(|id| id == "glass-protection"));
-        assert!(wanted.iter().any(|id| id == "borrowed-range"));
-    }
-
-    #[test]
-    fn v312_non_area_shape_has_no_range_refs() {
-        let shape = RepairShape::Circle {
-            center: lumicraft_core::GradientEnd { x: 1.0, y: 1.0 },
-            radius: 4.0,
-            feather: 0.0,
-        };
-        let mut wanted = Vec::new();
-        collect_shape_range_refs(&shape, &mut wanted);
-        assert_eq!(wanted, Vec::<String>::new());
-    }
 }

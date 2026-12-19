@@ -460,24 +460,48 @@ impl crate::EditorService {
     /// # Errors
     /// 无候选、代次失效、所见 key 不符、命中序号越界或写档失败。
     pub fn confirm_object(&self, hit: usize, seen: &str) -> Result<RangeConfirmWire, ServiceError> {
-        let instance = {
-            let state = crate::lock(&self.state)?;
-            let slot = crate::lock(&self.object_slot)?;
-            let set = slot
-                .candidate
-                .as_ref()
-                .filter(|set| {
-                    set.ticket.activation == state.activation_id
-                        && set.ticket.generation == state.analysis.generation
-                        && set.key.identity() == seen
-                })
-                .ok_or(ServiceError::Stale("object.candidates"))?;
-            set.instances
-                .get(hit)
-                .cloned()
-                .ok_or(ServiceError::Fault("object.bad_hit"))?
-        };
+        let (instance, _) = self.seen_object(hit, seen)?;
         self.confirm_object_range(&instance)
+    }
+
+    /// Show the actual selected instance coverage without confirming it.
+    ///
+    /// # Errors
+    /// The instance is missing or the candidate set no longer belongs to this activation.
+    pub fn object_overlay(
+        &self,
+        hit: usize,
+        seen: &str,
+    ) -> Result<crate::mask_overlay::MaskOverlay, ServiceError> {
+        let (instance, size) = self.seen_object(hit, seen)?;
+        Ok(crate::mask_overlay::coverage_overlay(
+            size,
+            "color",
+            |x, y| instance.coverage.weight_at(x, y),
+        ))
+    }
+
+    fn seen_object(
+        &self,
+        hit: usize,
+        seen: &str,
+    ) -> Result<(ObjectInstance, (u32, u32)), ServiceError> {
+        let state = crate::lock(&self.state)?;
+        let slot = crate::lock(&self.object_slot)?;
+        let set = slot
+            .candidate
+            .as_ref()
+            .filter(|set| {
+                set.ticket.activation == state.activation_id
+                    && set.ticket.generation == state.analysis.generation
+                    && set.key.identity() == seen
+            })
+            .ok_or(ServiceError::Stale("object.candidates"))?;
+        set.instances
+            .get(hit)
+            .cloned()
+            .map(|instance| (instance, set.key.source_size))
+            .ok_or(ServiceError::Fault("object.bad_hit"))
     }
 
     /// 把命中实例的覆盖写成 `auto_object` 范围对象。

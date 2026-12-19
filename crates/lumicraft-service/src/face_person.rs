@@ -121,7 +121,7 @@ impl crate::EditorService {
         &self,
         observations: &[FaceObservation],
     ) -> FacePersonAssignment {
-        let people = self.current_person_coverages();
+        let people = self.current_person_coverages(None);
         let weight = person_weight_fn(&people);
         assign_faces_to_people(observations, people.len(), weight)
     }

@@ -145,22 +145,31 @@ impl From<LayoutReq> for PhotoSetLayout {
 #[serde(rename_all = "camelCase")]
 pub struct CreateSetReq {
     display_name: String,
+    workspace_id: String,
     #[serde(default)]
     layout: Option<LayoutReq>,
-    members: Vec<serde_json::Value>,
+    photo_ids: Vec<String>,
 }
 
 /// 新建命名组图。
 #[tauri::command]
-pub fn prod_photo_set_create(
+pub async fn prod_photo_set_create(
     state: State<'_, ProdState>,
     req: CreateSetReq,
 ) -> Result<serde_json::Value, String> {
     let layout = req.layout.map_or_else(PhotoSetLayout::default, Into::into);
-    state
-        .service
-        .create_photo_set(&req.display_name, &layout, &req.members)
-        .map_err(|e| state.fail(e))
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        service.create_photo_set_from_workspace(
+            &req.workspace_id,
+            &req.display_name,
+            &layout,
+            &req.photo_ids,
+        )
+    })
+    .await
+    .map_err(|_| state.fail(ServiceError::Fault("photo_set.worker")))?
+    .map_err(|e| state.fail(e))
 }
 
 /// 只读组图列表。

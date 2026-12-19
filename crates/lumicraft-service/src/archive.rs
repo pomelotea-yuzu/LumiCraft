@@ -110,10 +110,11 @@ pub use curation::{
 };
 
 mod batch_ops;
-pub(crate) use batch_ops::{BATCH_OPS_SCHEMA_SQL, QueueState};
+pub(crate) use batch_ops::{BATCH_OPS_SCHEMA_SQL, QueueState, SyncWrite};
 pub use batch_ops::{
     ExportQueueRecord, QueueItem, QueueItemState, SyncUndoRecord, UndoAction, UndoEntry,
 };
+pub(crate) use variants::new_id;
 
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
 ///

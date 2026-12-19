@@ -297,6 +297,9 @@ impl EditorService {
             &document,
             frozen_revision,
         );
+        if snapshot.versions.engine != item.imaging_engine {
+            return Err(ServiceError::Stale("queue.imaging_engine"));
+        }
         let snapshot = self.capture_external(&snapshot);
         let inputs = self.prepare_external(&snapshot.external_refs)?;
         let local_lut = self.prepare_local_lut(&snapshot)?;

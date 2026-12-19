@@ -448,6 +448,48 @@ impl EditorService {
 
     // ---- 命名组图 ----
 
+    /// Create a named set from browser photo IDs using verified source bindings.
+    ///
+    /// # Errors
+    /// The workspace changed, a selected photo cannot be verified, or the set could not be saved.
+    pub fn create_photo_set_from_workspace(
+        &self,
+        workspace_id: &str,
+        display_name: &str,
+        layout: &PhotoSetLayout,
+        photo_ids: &[String],
+    ) -> Result<serde_json::Value, ServiceError> {
+        let workspace = self
+            .workspace_snapshot()
+            .filter(|group| group.id == workspace_id)
+            .ok_or(ServiceError::Stale("workspace"))?;
+        let candidates = self.sync_precheck(&crate::SyncPrecheckRequest {
+            workspace_id: workspace_id.to_owned(),
+            target_ids: photo_ids.to_vec(),
+        })?;
+        let mut members = Vec::with_capacity(photo_ids.len());
+        for row in candidates.rows {
+            let entry = workspace
+                .find(&row.photo_id)
+                .ok_or(ServiceError::Stale("workspace"))?;
+            let path = entry
+                .path
+                .to_str()
+                .ok_or(ServiceError::Fault("photo_set.path"))?;
+            let sha = row
+                .binding_sha256
+                .filter(|_| row.status != "unavailable")
+                .ok_or(ServiceError::Stale("photo_set.source"))?;
+            members.push(serde_json::json!({
+                "memberId": row.photo_id, "path": path, "displayName": row.name, "sha256": sha,
+            }));
+        }
+        if self.workspace_snapshot().as_ref() != Some(&workspace) {
+            return Err(ServiceError::Stale("workspace"));
+        }
+        self.create_photo_set(display_name, layout, &members)
+    }
+
     /// 新建命名组图。成员由调用方给出明确文件绑定与版本引用。
     ///
     /// # Errors

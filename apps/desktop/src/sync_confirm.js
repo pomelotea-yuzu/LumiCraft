@@ -24,25 +24,31 @@ export function captureSyncSource(context) {
  * 把一份预查行投影成展示行：状态、可选方案、默认选择。
  * 不可用行保留原因；无档明确标默认基线；多方案默认当前指针方案。
  */
-export function presentTargets(precheck, selectedChoice) {
-  const rows = (precheck?.rows ?? []).map((row) => {
-    const variants = row.variants ?? [];
-    const chosen = selectedChoice?.[row.photoId]
-      ?? variants.find((v) => v.current)?.variantId
+export function presentTargets(precheck, selectedChoice, source) {
+  const rows = (precheck?.rows ?? []).flatMap((row) => {
+    const isSource = row.photoId === source?.sourcePhotoId;
+    const variants = (row.variants ?? []).filter((v) => !isSource || v.variantId !== source.variantId);
+    if (isSource && !variants.length) return [];
+    const preferred = variants.find((v) => v.variantId === row.preferredVariantId);
+    const defaultId = isSource ? null : preferred?.variantId ?? variants.find((v) => v.current)?.variantId
       ?? variants[0]?.variantId
       ?? null;
-    return {
+    const selected = selectedChoice?.[row.photoId] ?? [defaultId];
+    const chosenIds = Array.isArray(selected) ? selected : [selected];
+    return [{
       photoId: row.photoId,
       name: row.name,
       status: row.status,
       bindingSha256: row.bindingSha256 ?? null,
       reason: row.reason ?? null,
       variants,
-      chosen,
-    };
+      chosen: chosenIds[0] ?? null,
+      chosenIds: isSource && chosenIds[0] == null ? [] : chosenIds,
+    }];
   });
-  const unavailable = rows.filter((row) => row.status === "unavailable" || !row.bindingSha256);
-  return { rows, unavailable, confirmable: rows.length > 0 && unavailable.length === 0 };
+  const unavailable = rows.filter((row) => row.chosenIds.length && (row.status === "unavailable" || !row.bindingSha256));
+  const selected = rows.some((row) => row.chosenIds.length);
+  return { rows, unavailable, confirmable: selected && unavailable.length === 0 };
 }
 
 /**
@@ -72,10 +78,18 @@ export function buildFormalSyncRequest(
   );
   const targetVariants = [];
   for (const row of targetRows) {
+    const variants = row.variants ?? [];
+    const selected = choices?.[row.photoId] ?? row.chosenIds ?? row.chosen
+      ?? variants.find((v) => v.current)?.variantId ?? variants[0]?.variantId;
+    const targetIds = Array.isArray(selected) ? selected : [selected ?? null];
+    if (!targetIds.length) continue;
     if (row.status === "unavailable" || !row.bindingSha256) return null;
-    const chosenId = choices?.[row.photoId] ?? row.chosen;
-    const variant = (row.variants ?? []).find((v) => v.variantId === chosenId);
-    const expectation = variant
+    for (const variantId of new Set(targetIds)) {
+      const variant = variants.find((v) => v.variantId === variantId);
+      if (variants.length && (!variant?.revisionToken
+          || (row.photoId === source.sourcePhotoId && variantId === source.variantId))) return null;
+      if (!variants.length && row.photoId === source.sourcePhotoId) return null;
+      const expectation = variant
       ? {
           kind: "exact",
           variantId: variant.variantId,
@@ -83,16 +97,19 @@ export function buildFormalSyncRequest(
           revisionToken: variant.revisionToken,
         }
       : { kind: "noRecord" };
-    targetVariants.push({
-      photoId: row.photoId,
-      variantId: variant?.variantId ?? null,
-      expectedRevision: variant ? Number(variant.revision) : null,
-      expectation,
-      bindingSha256: row.bindingSha256,
-    });
+      targetVariants.push({
+        photoId: row.photoId,
+        variantId: variant?.variantId ?? null,
+        expectedRevision: variant ? Number(variant.revision) : null,
+        expectation,
+        bindingSha256: row.bindingSha256,
+      });
+    }
   }
+  if (!targetVariants.length) return null;
   return {
     ...base,
+    targetIds: [...new Set(targetVariants.map((row) => row.photoId))],
     sourceConfirmation: source,
     targetVariants,
     keys: scalarKeys,

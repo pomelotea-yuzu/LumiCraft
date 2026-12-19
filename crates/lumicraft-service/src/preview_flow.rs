@@ -95,6 +95,23 @@ impl EditorService {
             }
             (session, ledger.confirmed().clone(), ledger.revision())
         };
+        self.render_document_preview(
+            &session,
+            &document,
+            revision,
+            size.normalize().render_target(),
+            &[],
+        )
+    }
+
+    pub(crate) fn render_document_preview(
+        &self,
+        session: &crate::Session,
+        document: &lumicraft_core::EditDocument,
+        revision: u64,
+        target: RenderTarget,
+        staged: &[crate::archive::StoredRangeObject],
+    ) -> Result<lumicraft_io::Srgb8, ServiceError> {
         let _permit = self.admit_task(
             TaskClass::Interactive,
             "export-preview",
@@ -104,7 +121,7 @@ impl EditorService {
         )?;
         let snapshot = self.capture_external(&lumicraft_io::snapshot_with_document(
             &session.source,
-            &document,
+            document,
             revision,
         ));
         let inputs = self.prepare_external(&snapshot.external_refs)?;
@@ -130,16 +147,20 @@ impl EditorService {
         )?;
         let auto = crate::auto_mask::resolve_auto_attachments(self, &snapshot)?;
         let lens = self.resolve_lens_attachment(&snapshot)?;
-        let ranges = crate::manual_mask_range::resolve_range_bindings(
+        let ranges: Vec<_> = crate::manual_mask_range::resolve_range_attachments_with(
             self,
             &snapshot,
             session.source.effective_size,
-        )?;
+            staged,
+        )?
+        .iter()
+        .map(lumicraft_core::range_binding)
+        .collect();
         let rendered = self.render(
             &session.source,
             &session.verified()?,
             &snapshot,
-            size.normalize().render_target(),
+            target,
             "",
             &inputs,
             None,

@@ -650,6 +650,9 @@ impl ManualMaskSegment {
                 continue;
             }
             out.push(format!("m:{}:inv{}", mask.id, u8::from(mask.inverted)));
+            if mask.param("color.saturation") != 0.0 {
+                out.push("local_saturation:2".to_string());
+            }
             if !mask.edge.is_neutral() {
                 out.push(format!(
                     "e:{},{},{}",
@@ -1001,8 +1004,20 @@ impl CompiledMasks {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn local_at(&self, x: f32, y: f32, luma: f32, monochrome: bool) -> (f32, [f32; 3]) {
+        let (exponent, color, _) = self.local_effect_at(x, y, luma, monochrome);
+        (exponent, color)
+    }
+
+    pub(crate) fn local_effect_at(
+        &self,
+        x: f32,
+        y: f32,
+        luma: f32,
+        monochrome: bool,
+    ) -> (f32, [f32; 3], f32) {
         let mut exponent = 0.0f32;
-        let mut color = [1.0f32, 1.0, 1.0];
+        let mut color = [1.0f32; 3];
+        let mut chroma = 1.0f32;
         for mask in &self.masks {
             if mask.broken || !mask.has_any_source() {
                 continue;
@@ -1035,12 +1050,9 @@ impl CompiledMasks {
             color[0] *= 1.0 + 0.10 * warm.max(0.0) + 0.05 * tint.max(0.0);
             color[1] *= 1.0 + 0.02 * tint.min(0.0);
             color[2] *= 1.0 + 0.10 * cool.max(0.0) + 0.05 * tint.min(0.0).abs();
-            let lum = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
-            for channel in &mut color {
-                *channel = lum + (*channel - lum) * (1.0 + saturation);
-            }
+            chroma *= 1.0 + saturation;
         }
-        (exponent, color)
+        (exponent, color, chroma)
     }
 }
 

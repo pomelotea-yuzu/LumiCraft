@@ -90,7 +90,7 @@
       </div>
       <div id="stage-main">
       <div id="stage">
-        <canvas id="view-canvas"></canvas>
+        <canvas id="view-canvas" aria-label="照片画布"></canvas>
         <canvas id="overlay"></canvas>
         <!-- V3-03/2.2：同图分割对照——左基准右当前，可拖动分界线；按住 \ 临时查看单侧 -->
         <div id="split-compare" data-open="0" aria-label="分割对照" hidden>
@@ -202,6 +202,7 @@
               <button id="multi-compare" aria-pressed="false" title="多选照片进入并排比较">多图比较</button>
             </div>
             <button id="culling-open" aria-pressed="false" title="按当前组图给出可忽略的选片建议">辅助选片</button>
+            <button id="grid-sync-open" type="button">同步所选…</button>
             <button id="grid-back">返回大图</button>
           </div>
         </div>
@@ -446,16 +447,6 @@
             </div>
             <p id="film-status" class="tool-hint" hidden></p>
           </fieldset>
-          <fieldset id="depth-band-box" class="tool-group" hidden>
-            <legend>深度区间选区</legend>
-            <p class="tool-hint" id="depth-band-hint"></p>
-            <div class="tool-row">
-              <button id="depth-band-estimate" type="button">估计深度</button>
-              <button id="depth-band-apply" type="button" disabled>应用区间</button>
-              <button id="depth-band-cancel" type="button" disabled>取消</button>
-            </div>
-            <p class="tool-hint">估计后在画面取近端、远端各一点；第三次从近端重取。</p>
-          </fieldset>
           <fieldset id="lens-box" class="tool-group">
             <legend>镜头虚化</legend>
             <p id="lens-hint" class="tool-hint" hidden></p>
@@ -636,6 +627,7 @@
             <button data-local-tool="brush">画笔</button>
             <button data-local-tool="person">人物</button>
             <button data-local-tool="subject">选择主体</button>
+            <button data-local-tool="background">选择背景</button>
             <button data-local-tool="object">点选物体</button>
             <button data-local-tool="depth">深度区间</button>
             <button data-local-tool="sky">选择天空</button>
@@ -645,6 +637,32 @@
             <button data-local-tool="liquify">手动液化</button>
           </div>
           <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
+          <fieldset id="depth-band-box" class="tool-group" hidden>
+            <legend>深度区间选区</legend>
+            <p class="tool-hint" id="depth-band-hint"></p>
+            <div id="depth-band-rule" hidden>
+              <label>远端 <input type="range" min="0" max="1" step="0.001" data-depth-rule="low"><output></output></label>
+              <label>近端 <input type="range" min="0" max="1" step="0.001" data-depth-rule="high"><output></output></label>
+              <label>远端过渡 <input type="range" min="0" max="0.5" step="0.01" data-depth-rule="soft_low"><output></output></label>
+              <label>近端过渡 <input type="range" min="0" max="0.5" step="0.01" data-depth-rule="soft_high"><output></output></label>
+              <label>应用到
+                <select id="depth-band-action">
+                  <option value="new">新建蒙版</option>
+                  <option value="add">添加到所选蒙版</option>
+                  <option value="subtract">从所选蒙版减去</option>
+                  <option value="intersect">与所选蒙版相交</option>
+                  <option value="replace">重算所选深度组成区</option>
+                </select>
+              </label>
+            </div>
+            <div class="tool-row">
+              <button id="depth-band-estimate" type="button">估计深度</button>
+              <button id="depth-band-restore" type="button" hidden>载入所选区间</button>
+              <button id="depth-band-apply" type="button" disabled>预览区间</button>
+              <button id="depth-band-cancel" type="button" disabled>取消</button>
+            </div>
+            <p class="tool-hint">估计后在画面取近端、远端各一点；第三次从近端重取。</p>
+          </fieldset>
           <fieldset id="manual-mask-box" class="tool-group">
             <legend>命名蒙版</legend>
             <div class="tool-row">
@@ -657,13 +675,14 @@
             <div id="mask-list" role="listbox" aria-label="命名蒙版"></div>
             <div id="mask-params" aria-label="蒙版局部光色"></div>
             <div class="tool-row" id="mask-shared-row">
-              <label><input type="checkbox" id="mask-shared" /> 共同调节全部蒙版</label>
+              <label><input type="checkbox" id="mask-shared" /> 共同调节已勾选蒙版</label>
             </div>
             <div class="tool-row">
               <button id="mask-draw" type="button" aria-pressed="false">在选中蒙版上绘制</button>
               <button id="mask-refine" type="button" aria-pressed="false">补擦模式</button>
               <button id="mask-boundary" type="button" disabled>设人物边界</button>
-              <button id="mask-protection" type="button" disabled>设保护覆盖</button>
+              <button id="mask-protection" type="button" disabled>绘制保护</button>
+              <button id="mask-clear-protection" type="button" disabled>清除保护</button>
               <span class="tool-hint" id="mask-draw-hint">开启后，画布的线性/径向/画笔绘制写入选中蒙版</span>
             </div>
             <div class="tool-row">
@@ -728,7 +747,14 @@
           <div id="auto-controls" hidden>
             <div class="tool-row">
               <button id="auto-detect" type="button">本机识别</button>
-              <button id="auto-apply" type="button" disabled>应用选区</button>
+              <button id="auto-apply" type="button" disabled>预览选区</button>
+              <select id="auto-mask-action" aria-label="自动选区的应用方式">
+                <option value="new">新建蒙版</option>
+                <option value="add">加入所选蒙版</option>
+                <option value="subtract">从所选蒙版减去</option>
+                <option value="intersect">与所选蒙版相交</option>
+                <option value="replace">重算所选蒙版的同类范围</option>
+              </select>
               <button id="auto-replace" type="button" disabled>替换选区</button>
               <button id="auto-cancel" type="button" disabled>取消候选</button>
               <button id="auto-invert" type="button" disabled>反选</button>
@@ -872,6 +898,10 @@
               <button id="sampled-protect-btn" type="button" aria-pressed="false">绘制保护</button>
               <button id="sampled-markers-btn" type="button" aria-pressed="false">隐藏标记</button>
               <!-- V3-14/3.4：从命名蒙版借用范围到当前修复项 -->
+              <select id="sampled-borrow-mode" aria-label="蒙版借用方式">
+                <option value="target">限定修复目标</option>
+                <option value="protection">保护所选范围</option>
+              </select>
               <button id="sampled-borrow-btn" type="button" disabled>借用蒙版范围</button>
             </div>
             <p class="tool-hint" id="repair-hint">在画面上点击瑕疵落点；点已有标记可选中并拖动。</p>
@@ -923,8 +953,8 @@
     <div id="diag" data-dev hidden></div>
   </footer>
   <!-- C11 导出对话框：同一面板确认范围、格式、尺寸与目的地 -->
-  <div id="export-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="导出照片" hidden>
-    <div class="dlg-card export-card">
+  <div id="export-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card export-card" role="dialog" aria-label="导出照片">
       <header class="export-heading"><h2 class="dlg-title">导出照片</h2><button id="export-dismiss" type="button" class="icon-button" aria-label="关闭导出" title="关闭导出"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M4 12l8-8"/></svg></button></header>
       <div class="export-grid">
       <div class="export-settings">
@@ -1012,6 +1042,7 @@
         <div id="task-rows" role="list" aria-label="批次明细"></div>
       </section>
       <div id="task-aux" aria-label="辅助任务（检查与下载）"></div>
+      <button id="task-recent-sync-undo" type="button" hidden>撤销最近同步</button>
       <div id="task-unfinished" hidden aria-label="未完成导出队列"></div>
       <div id="export-reconcile" hidden>
         <div id="export-reconcile-text" class="dlg-note"></div>
@@ -1045,13 +1076,43 @@
       <div class="dlg-actions"><button id="mask-compare-close">关闭</button></div>
     </div>
   </div>
-  <div id="c10-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="选择调整项" hidden>
-    <div class="dlg-card">
+  <div id="auto-coverage-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-labelledby="auto-coverage-title">
+      <p class="dlg-title" id="auto-coverage-title">应用前查看覆盖</p>
+      <p class="dlg-note">白色表示满覆盖，黑色表示未覆盖。确认后保存右侧结果。</p>
+      <div class="mask-compare-grid">
+        <div><p>当前覆盖</p><canvas id="auto-coverage-before" aria-label="当前覆盖"></canvas></div>
+        <div><p>应用后的覆盖</p><canvas id="auto-coverage-after" aria-label="应用后的覆盖"></canvas></div>
+      </div>
+      <div class="dlg-actions">
+        <button id="auto-coverage-close" type="button">返回</button>
+        <button id="auto-coverage-adopt" type="button">应用选区</button>
+      </div>
+    </div>
+  </div>
+  <div id="sync-reference-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-labelledby="sync-reference-title">
+      <p class="dlg-title" id="sync-reference-title">选择同步参考</p>
+      <div class="tool-row">
+        <label>参考照片 <select id="sync-reference-photo"></select></label>
+        <label>参考版本 <select id="sync-reference-version"></select></label>
+      </div>
+      <p class="dlg-note" id="sync-reference-note" role="status"></p>
+      <div class="dlg-actions">
+        <button id="sync-reference-close" type="button">取消</button>
+        <button id="sync-reference-next" type="button" disabled>继续选同步项目</button>
+      </div>
+    </div>
+  </div>
+  <div id="c10-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-labelledby="c10-title">
       <p class="dlg-title" id="c10-title">选择调整项</p>
       <p class="dlg-note" id="c10-note"></p>
       <div id="sync-targets" hidden aria-label="同步目标确认"></div>
       <div id="sync-masks" hidden aria-label="同步自动蒙版"></div>
       <div id="c10-items"></div>
+      <p id="sync-preview-message" class="dlg-note" role="status" hidden></p>
+      <div id="sync-preview" aria-label="逐张同步预览" hidden></div>
       <div class="dlg-actions">
         <button id="c10-cancel">取消</button>
         <button id="c10-confirm">确认</button>
@@ -1074,7 +1135,7 @@
     </div>
   </div>
   <div id="photo-set-edit-dialog" class="dialog-shell" hidden>
-    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="photo-set-edit-title">
+    <div class="dlg-card" role="dialog" aria-labelledby="photo-set-edit-title">
       <p class="dlg-title" id="photo-set-edit-title">编排组图</p>
       <div class="dlg-row">
         <label>名称 <input id="photo-set-edit-name" maxlength="64" aria-label="组图名称" /></label>
@@ -1094,6 +1155,7 @@
         <button id="photo-set-edit-prev">上一页</button>
         <button id="photo-set-edit-next">下一页</button>
         <button id="photo-set-save">保存</button>
+        <button id="photo-set-sync" type="button">同步组图…</button>
         <button id="photo-set-delete">删除组图</button>
         <button id="photo-set-edit-close">返回</button>
       </div>

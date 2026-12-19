@@ -240,6 +240,79 @@ pub(crate) fn face_part_samples(
     ))
 }
 
+/// Derive an individual part from the same proxy and selected person used by the editor.
+pub(crate) fn person_part_coverage(
+    proxy: &ProxyImage,
+    person: &lumicraft_core::CoverageMap,
+    part: AutoSelectKind,
+) -> Result<(Vec<f32>, CoverageRect, u32, u32), ServiceError> {
+    let source_size = person.request().source_size;
+    // 3) 脸归属：按该人 S 覆盖在代理坐标取权重，选出归属该人的脸。
+    let sw = source_size.0.max(1) as f32;
+    let sh = source_size.1.max(1) as f32;
+    let (pw, ph) = (proxy.width, proxy.height);
+    let weight = |px: u32, py: u32| -> f32 {
+        person.weight_at(
+            px as f32 / pw.max(1) as f32 * sw,
+            py as f32 / ph.max(1) as f32 * sh,
+        )
+    };
+    let faces = observe_all_faces(proxy)?;
+    let face = skin_face_for_person(&faces.faces, |x, y| {
+        weight(
+            (x * pw as f32).round().max(0.0) as u32,
+            (y * ph as f32).round().max(0.0) as u32,
+        )
+    })
+    .ok_or(ServiceError::Fault("person_part.face_unresolved"))?;
+    let face_box = (face.rect.x, face.rect.y, face.rect.width, face.rect.height);
+
+    // 4) 派生部位覆盖（代理网格），全空则拒绝。
+    // FIX09 T03：面部必须在**脸框局部网格**上生成椭圆，rect 回投到 S 的实际脸框；
+    // 此前把整幅 S 脸框喂给按网格跨度映射的 face_oval_samples，再把整幅当 rect，
+    // 椭圆覆盖占据整幅、两人的脸中心都落在画面中心 → 完全重合。
+    // 头发/身体仍用整幅代理网格（其函数按代理坐标取位）。
+    let (mut samples, sample_rect, sample_w, sample_h) = match part {
+        AutoSelectKind::Hair => (
+            hair_seed_grow(proxy, weight, face_box, 0.18),
+            CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: source_size.0,
+                y1: source_size.1,
+            },
+            pw,
+            ph,
+        ),
+        AutoSelectKind::Body => (
+            body_below_neck(proxy, weight, face_box, 0.5),
+            CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: source_size.0,
+                y1: source_size.1,
+            },
+            pw,
+            ph,
+        ),
+        AutoSelectKind::Face => face_part_samples(face_box, pw, ph, source_size)?,
+        _ => return Err(ServiceError::Fault("person_part.unsupported")),
+    };
+    for (index, sample) in samples.iter_mut().enumerate() {
+        let x = index % sample_w as usize;
+        let y = index / sample_w as usize;
+        let sx =
+            sample_rect.x0 as f32 + (x as f32 + 0.5) / sample_w as f32 * sample_rect.width() as f32;
+        let sy = sample_rect.y0 as f32
+            + (y as f32 + 0.5) / sample_h as f32 * sample_rect.height() as f32;
+        *sample = sample.min(person.weight_at(sx, sy));
+    }
+    if samples.iter().all(|&v| v <= 0.0) {
+        return Err(ServiceError::Fault("person_part.empty"));
+    }
+    Ok((samples, sample_rect, sample_w, sample_h))
+}
+
 impl crate::EditorService {
     /// V3-14/2.6：把当前代次第 `person_index` 个人的头发/身体范围写成独立范围对象。
     ///
@@ -257,6 +330,20 @@ impl crate::EditorService {
         part: AutoSelectKind,
         person_index: usize,
     ) -> Result<RangeConfirmWire, ServiceError> {
+        self.confirm_person_part_range_seen(part, person_index, None)
+    }
+
+    /// Derive a part from the displayed person candidate set.
+    ///
+    /// # Errors
+    /// The person changed or the chosen part could not be found.
+    #[allow(clippy::too_many_lines)]
+    pub fn confirm_person_part_range_seen(
+        &self,
+        part: AutoSelectKind,
+        person_index: usize,
+        seen: Option<&str>,
+    ) -> Result<RangeConfirmWire, ServiceError> {
         use std::sync::atomic::Ordering;
         static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -268,7 +355,7 @@ impl crate::EditorService {
         }
         // 1) 当前代次该人的 S 覆盖（候选槽，未确认也能派生；确认由对象写入承担）。
         let person = self
-            .current_person_coverages()
+            .current_person_coverages(seen)
             .get(person_index)
             .cloned()
             .ok_or(ServiceError::Fault("person_part.no_person"))?;
@@ -310,60 +397,8 @@ impl crate::EditorService {
             (proxy, snapshot.develop_key(), lease)
         };
 
-        // 3) 脸归属：按该人 S 覆盖在代理坐标取权重，选出归属该人的脸。
-        let sw = source_size.0.max(1) as f32;
-        let sh = source_size.1.max(1) as f32;
-        let (pw, ph) = (proxy.width, proxy.height);
-        let weight = |px: u32, py: u32| -> f32 {
-            person.weight_at(
-                px as f32 / pw.max(1) as f32 * sw,
-                py as f32 / ph.max(1) as f32 * sh,
-            )
-        };
-        let faces = observe_all_faces(&proxy)?;
-        let face = skin_face_for_person(&faces.faces, |x, y| {
-            weight(
-                (x * pw as f32).round().max(0.0) as u32,
-                (y * ph as f32).round().max(0.0) as u32,
-            )
-        })
-        .ok_or(ServiceError::Fault("person_part.face_unresolved"))?;
-        let face_box = (face.rect.x, face.rect.y, face.rect.width, face.rect.height);
-
-        // 4) 派生部位覆盖（代理网格），全空则拒绝。
-        // FIX09 T03：面部必须在**脸框局部网格**上生成椭圆，rect 回投到 S 的实际脸框；
-        // 此前把整幅 S 脸框喂给按网格跨度映射的 face_oval_samples，再把整幅当 rect，
-        // 椭圆覆盖占据整幅、两人的脸中心都落在画面中心 → 完全重合。
-        // 头发/身体仍用整幅代理网格（其函数按代理坐标取位）。
-        let (samples, sample_rect, sample_w, sample_h) = match part {
-            AutoSelectKind::Hair => (
-                hair_seed_grow(&proxy, weight, face_box, 0.18),
-                CoverageRect {
-                    x0: 0,
-                    y0: 0,
-                    x1: pw,
-                    y1: ph,
-                },
-                pw,
-                ph,
-            ),
-            AutoSelectKind::Body => (
-                body_below_neck(&proxy, weight, face_box, 0.5),
-                CoverageRect {
-                    x0: 0,
-                    y0: 0,
-                    x1: pw,
-                    y1: ph,
-                },
-                pw,
-                ph,
-            ),
-            AutoSelectKind::Face => face_part_samples(face_box, pw, ph, source_size)?,
-            _ => unreachable!(),
-        };
-        if samples.iter().all(|&v| v <= 0.0) {
-            return Err(ServiceError::Fault("person_part.empty"));
-        }
+        let (samples, sample_rect, sample_w, sample_h) =
+            person_part_coverage(&proxy, &person, part)?;
         let result_bytes = (samples.len() as u64)
             .checked_mul(std::mem::size_of::<f32>() as u64)
             .ok_or(ServiceError::Budget("person_part_result_overflow"))?;
