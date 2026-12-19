@@ -395,3 +395,22 @@ export function lutScopeImpact(patch, targetLut, masks) {
   const before = targetLut ? lutScopeLabel(targetLut, masks) : "无 LUT";
   return `作用范围：${before} → 整张照片`;
 }
+
+/**
+ * V3-14/2.2：把服务确认出的 auto_* 范围对象挂到一张新命名蒙版，返回新段与新 ID。
+ * 只存 object_id/develop_prefix/selection 引用，不复制轮廓；人像与点选物体共用同一入口。
+ * 不改传入段，调用方负责提交与选中。
+ */
+export function attachAutoMask(segment, confirmed, { name, selection, personId = "" } = {}) {
+  if (!confirmed?.object_id || !selection) return null;
+  const seg = segment?.masks ? segment : emptySegment();
+  const maskId = allocateMaskId(seg.masks, 0);
+  const mask = createMask(maskId, name || `自动选区 ${maskId}`);
+  mask.components = [automaticComponent(1, confirmed.object_id, confirmed.develop_prefix ?? "", selection, {
+    personId,
+  })];
+  return {
+    segment: { ...seg, masks: [...(seg.masks ?? []), mask] },
+    maskId,
+  };
+}

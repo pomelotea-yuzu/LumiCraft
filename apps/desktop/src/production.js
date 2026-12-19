@@ -143,14 +143,16 @@ import {
   stackToWire,
 } from "./layers_controller.js";
 import { createManualMaskPanel } from "./manual_mask_panel.js";
-import { setMaskParam, maskParam, addRefineStroke, automaticComponent, createMask, allocateMaskId } from "./manual_mask_tools.js";
+import { setMaskParam, maskParam, addRefineStroke, automaticComponent, createMask, allocateMaskId, attachAutoMask } from "./manual_mask_tools.js";
+import { createDepthBandController } from "./depth_band_controller.js";
+import { createMaskCompareController } from "./mask_compare_controller.js";
 import {
   regionViewFromComponent,
   findComponent,
   applyRegionToSegment,
   maskPatch,
 } from "./mask_draw.js";
-import { drawMaskOverlay } from "./mask_overlay_view.js";
+import { drawMaskOverlay, imageDataFromOverlay } from "./mask_overlay_view.js";
 import { acceptsEdgeStroke, strokeFrameFromPaint } from "./layer_transform.js";
 
 // FIX08/R03：修边落笔守卫。只有已绘制、未叠层变换、同激活同修订的 c18-tool 帧可接源落点。
@@ -249,6 +251,20 @@ const objectDetectEl = document.getElementById("object-detect");
 const objectApplyEl = document.getElementById("object-apply");
 const objectCancelEl = document.getElementById("object-cancel");
 const objectStatusEl = document.getElementById("object-status");
+// V3-14/2.4：深度区间面板。
+const depthBandBoxEl = document.getElementById("depth-band-box");
+const depthBandHintEl = document.getElementById("depth-band-hint");
+const depthBandEstimateEl = document.getElementById("depth-band-estimate");
+const depthBandApplyEl = document.getElementById("depth-band-apply");
+const depthBandCancelEl = document.getElementById("depth-band-cancel");
+// V3-14/3.3：双覆盖对照浮层。
+const maskCompareOpenEl = document.getElementById("mask-compare-open");
+const maskCompareDialogEl = document.getElementById("mask-compare-dialog");
+const maskCompareLeftEl = document.getElementById("mask-compare-left");
+const maskCompareRightEl = document.getElementById("mask-compare-right");
+const maskCompareLeftCanvas = document.getElementById("mask-compare-left-canvas");
+const maskCompareRightCanvas = document.getElementById("mask-compare-right-canvas");
+const maskCompareStatusEl = document.getElementById("mask-compare-status");
 const autoDetectEl = document.getElementById("auto-detect");
 const autoApplyEl = document.getElementById("auto-apply");
 const autoReplaceEl = document.getElementById("auto-replace");
@@ -1056,6 +1072,8 @@ function renderMaskPanel() {
   for (const el of [maskPanelEl.duplicate, maskPanelEl.delete, maskPanelEl.toggle, maskPanelEl.invert]) {
     if (el) el.disabled = !selected;
   }
+  // V3-14/3.3：至少两个蒙版才可打开覆盖对照。
+  if (maskCompareOpenEl) maskCompareOpenEl.disabled = (vm.masks?.length ?? 0) < 2;
   // V3-14/3.3：边界/保护按钮仅在选中含自动组成区的蒙版时可用。
   const hasAutoRef = Boolean(currentAutoRef());
   if (maskPanelEl.boundary) maskPanelEl.boundary.disabled = !hasAutoRef;
@@ -2234,6 +2252,7 @@ function syncLocalPanel(doc) {
   syncAutoPanel();
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
   makeupController.setVisible(state.tool === "gradient" && state.localTool === "makeup");
+  refreshDepthBandPanel();
   const warpMode = state.tool === "gradient" && ["warp", "liquify"].includes(state.localTool)
     ? state.localTool : null;
   warpController.setMode(warpMode);
@@ -2402,17 +2421,17 @@ async function buildPersonMask() {
 
     // 构造新蒙版 + automatic 组件，挂到段（只存引用与规则，不复制轮廓）。
     const seg = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
-    const maskId = allocateMaskId(seg.masks, 0);
-    const mask = createMask(maskId, `人物 ${index + 1} · ${part}`);
-    mask.components = [automaticComponent(1, confirmed.object_id, confirmed.develop_prefix ?? "", part, {
+    const attached = attachAutoMask(seg, confirmed, {
+      name: `人物 ${index + 1} · ${part}`,
+      selection: part,
       personId: `person-${index + 1}`,
-    })];
-    const next = { ...seg, masks: [...(seg.masks ?? []), mask] };
+    });
+    if (!attached) throw new Error("没有生成范围对象");
     const ctx = readEditorContext();
-    await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(next), activation: ctx.activationId });
-    state.manualMaskSegment = next;
-    maskPanel.selectMask(maskId);
-    state.maskDrawTarget = maskId;
+    await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(attached.segment), activation: ctx.activationId });
+    state.manualMaskSegment = attached.segment;
+    maskPanel.selectMask(attached.maskId);
+    state.maskDrawTarget = attached.maskId;
     renderMaskPanel();
     status(`已为人物 ${index + 1} 建立「${part}」蒙版。`);
     refreshMaskOverlay();
@@ -2434,6 +2453,96 @@ const autoController = createAutoMaskController({
   current,
   status: (text) => status(text),
   applyPatches: (patches, options) => applyPatches(patches, options),
+});
+
+// V3-14/2.4：深度区间选择。刷新函数在此处定义，controller 回调引用它。
+function refreshDepthBandPanel() {
+  const active = state.tool === "gradient" && state.localTool === "depth";
+  if (depthBandBoxEl) depthBandBoxEl.hidden = !active;
+  if (!active) return;
+  if (depthBandHintEl) depthBandHintEl.textContent = depthBandController.hint();
+  if (depthBandApplyEl) depthBandApplyEl.disabled = !depthBandController.rule();
+  if (depthBandCancelEl) depthBandCancelEl.disabled = !depthBandController.state.candidate;
+}
+
+const depthBandController = createDepthBandController({
+  invoke,
+  activation: () => readEditorContext().activationId,
+  status: (text) => status(text),
+  refresh: () => refreshDepthBandPanel(),
+});
+
+depthBandEstimateEl?.addEventListener("click", () => {
+  void depthBandController.estimate().catch((error) => fail(error?.message ?? String(error)));
+});
+depthBandApplyEl?.addEventListener("click", () => {
+  void depthBandController.confirm().then((confirmed) => {
+    if (confirmed) {
+      state.doc = null;
+      return invoke("prod_document").then((doc) => {
+        state.doc = doc;
+        state.draft = null;
+        refreshMaskOverlay();
+        requestPreview();
+        syncLocalPanel(current());
+      });
+    }
+  }).catch((error) => fail(error?.message ?? String(error)));
+});
+depthBandCancelEl?.addEventListener("click", () => {
+  void depthBandController.cancel().catch((error) => fail(error?.message ?? String(error)));
+});
+
+// V3-14/3.3：双覆盖对照。两个小 canvas 直接按服务网格尺寸画 RGBA，不仿射到原画布。
+function drawCompareOverlay(slot, out) {
+  const canvas = slot === 0 ? maskCompareLeftCanvas : maskCompareRightCanvas;
+  if (!canvas) return;
+  const data = imageDataFromOverlay(canvas.getContext("2d"), out);
+  canvas.width = data?.width ?? 1;
+  canvas.height = data?.height ?? 1;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (data) ctx.putImageData(data, 0, 0);
+}
+
+function renderCompareOptions(controller) {
+  const fill = (select, chosen) => {
+    if (!select) return;
+    select.replaceChildren(...controller.state.options.map((m) => {
+      const opt = document.createElement("option");
+      opt.value = String(m.id);
+      opt.textContent = m.name;
+      return opt;
+    }));
+    if (chosen != null) select.value = String(chosen);
+  };
+  fill(maskCompareLeftEl, controller.state.left);
+  fill(maskCompareRightEl, controller.state.right);
+}
+
+const maskCompareController = createMaskCompareController({
+  invoke,
+  document,
+  getMasks: () => state.manualMaskSegment?.masks ?? current()?.manual_masks?.masks ?? [],
+  onOverlay: (slot, out) => drawCompareOverlay(slot, out),
+  onStatus: (text) => { if (maskCompareStatusEl) maskCompareStatusEl.textContent = text; },
+  onOpen: (vm) => {
+    renderCompareOptions(maskCompareController);
+    if (maskCompareStatusEl) maskCompareStatusEl.textContent = "";
+    maskCompareDialogEl.hidden = false;
+    openTopLayer(maskCompareDialogEl, maskCompareLeftEl, () => maskCompareClose());
+  },
+  onClose: () => { maskCompareDialogEl.hidden = true; closeTopLayer(maskCompareDialogEl); },
+});
+
+function maskCompareClose() { maskCompareController.close(); }
+maskCompareOpenEl?.addEventListener("click", () => maskCompareController.open());
+document.getElementById("mask-compare-close")?.addEventListener("click", maskCompareClose);
+maskCompareLeftEl?.addEventListener("change", () => {
+  maskCompareController.setSlot(0, Number(maskCompareLeftEl.value));
+});
+maskCompareRightEl?.addEventListener("change", () => {
+  maskCompareController.setSlot(1, Number(maskCompareRightEl.value));
 });
 
 async function refreshAutoStatus(kind) {
@@ -2504,19 +2613,32 @@ autoInvertEl.addEventListener("click", () => autoController.invert()
 objectDetectEl?.addEventListener("click", () => {
   void autoController.detectObjects().finally(() => syncLocalPanel(current()));
 });
+/**
+ * V3-14/2.2：确认点选物体后把 auto_object 范围对象挂到新命名蒙版
+ * （与 buildPersonMask 共用 attachAutoMask，只存引用不复制轮廓）。
+ */
+async function buildObjectMask() {
+  const confirmed = await autoController.confirmObject();
+  if (!confirmed?.object_id) return;
+  const seg = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
+  const attached = attachAutoMask(seg, confirmed, { name: "点选物体", selection: "object" });
+  if (!attached) return;
+  const ctx = readEditorContext();
+  await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(attached.segment), activation: ctx.activationId });
+  state.manualMaskSegment = attached.segment;
+  maskPanel.selectMask(attached.maskId);
+  state.maskDrawTarget = attached.maskId;
+  renderMaskPanel();
+  status("已为点选物体建立命名蒙版。");
+  refreshMaskOverlay();
+  requestPreview();
+}
+
 objectApplyEl?.addEventListener("click", () => {
-  void autoController.confirmObject().then((confirmed) => {
-    if (!confirmed) return;
-    return refreshVariantIdentity().then(() => {
-      state.doc = null;
-      return invoke("prod_document").then((doc) => {
-        state.doc = doc;
-        state.draft = null;
-        syncLocalPanel(current());
-        requestPreview();
-      });
-    });
-  }).catch((error) => fail(error?.message || String(error)));
+  void refreshVariantIdentity()
+    .then(() => buildObjectMask())
+    .then(() => { syncLocalPanel(current()); })
+    .catch((error) => fail(error?.message || String(error)));
 });
 objectCancelEl?.addEventListener("click", () => {
   autoController.cancelObjects();
@@ -2951,6 +3073,10 @@ async function selectLocalTool(tool) {
     void autoController.detectObjects();
   } else {
     autoController.cancelObjects();
+  }
+  // V3-14/2.4：离开深度区间工具时放弃未确认候选，避免旧 seen 留到下次。
+  if (tool !== "depth" && depthBandController.state.candidate) {
+    void depthBandController.cancel();
   }
   await requestPreview();
 }
@@ -3946,6 +4072,16 @@ canvas.addEventListener("pointerdown", async (event) => {
       const source = await toolSource(event);
       if (!source) return;
       await autoController.hitObject(source.x, source.y);
+      drawOverlay();
+    } else if (state.tool === "gradient" && state.localTool === "depth") {
+      // V3-14/2.4：把画面落点回投到 S、归一后按所见候选采样深度，取近/远两点。
+      event.preventDefault();
+      const source = await toolSource(event);
+      if (!source || !state.size?.width || !state.size?.height) return;
+      const nx = source.x / state.size.width;
+      const ny = source.y / state.size.height;
+      if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+      await depthBandController.pick(nx, ny);
       drawOverlay();
     } else if (state.tool === "gradient" && state.localTool === "skin") {
       // FIX07：肤质点位先于通用局部选区分支；否则这个分支永不可达，

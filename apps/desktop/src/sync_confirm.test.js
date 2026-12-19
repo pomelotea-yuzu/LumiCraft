@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildFormalSyncRequest, captureSyncSource, presentTargets } from "./sync_confirm.js";
+import { buildFormalSyncRequest, captureSyncSource, presentTargets, syncMaskCandidates } from "./sync_confirm.js";
 
 const context = {
   currentId: "p1",
@@ -173,4 +173,39 @@ test("V3-14/4.1 只选蒙版也能成请求，且只传蒙版 ID 不含轮廓", 
   assert.deepEqual(req.segments, { rawDevelop: false, geometry: false });
   // 无蒙版、无键、无段 → 不成请求。
   assert.equal(buildFormalSyncRequest(base, captureSyncSource(context), rows, {}, [], {}, []), null);
+});
+
+test("V3-14/4.1 提取可同步蒙版候选：只含启用自动区，不返回轮廓/笔迹", () => {
+  const doc = { manual_masks: { version: 1, masks: [
+    { id: 7, name: "人物1·面部", enabled: true,
+      components: [{ id: 1, enabled: true, geometry: { kind: "automatic", selection: "face", object_id: "obj-9" } }],
+      refine: [{ brush: "x" }], params: { "exposure.ev": 1.2 } },
+    { id: 8, name: "手绘", enabled: true,
+      components: [{ id: 1, enabled: true, geometry: { kind: "drawn", points: [1, 2] } }] },
+    { id: 9, name: "停用", enabled: false,
+      components: [{ id: 1, enabled: true, geometry: { kind: "automatic", selection: "skin" } }] },
+    { id: 10, name: "自动+停用区", enabled: true,
+      components: [
+        { id: 1, enabled: true, geometry: { kind: "automatic", selection: "person" } },
+        { id: 2, enabled: false, geometry: { kind: "automatic", selection: "face" } },
+      ] },
+  ] } };
+  const list = syncMaskCandidates(doc);
+  assert.deepEqual(list.map((m) => m.id), [7, 10], "只列启用且有启用自动区的蒙版");
+  assert.equal(list[0].name, "人物1·面部");
+  assert.deepEqual(list[0].kinds, ["face"]);
+  assert.equal(list[0].refined, true, "有补擦笔迹应标记需重新修边");
+  assert.equal(list[0].params, 1);
+  assert.deepEqual(list[1].kinds, ["person"], "停用自动区不进入种类摘要");
+  // 不返回任何轮廓/点/笔迹/object_id/person_id。
+  const serialized = JSON.stringify(list);
+  for (const leak of ["obj-9", "points", "brush", "object_id", "component"]) {
+    assert.ok(!serialized.includes(leak), `候选不应含 ${leak}`);
+  }
+});
+
+test("V3-14/4.1 无蒙版段或空段返回空候选", () => {
+  assert.deepEqual(syncMaskCandidates(null), []);
+  assert.deepEqual(syncMaskCandidates({}), []);
+  assert.deepEqual(syncMaskCandidates({ manual_masks: { version: 1, masks: [] } }), []);
 });

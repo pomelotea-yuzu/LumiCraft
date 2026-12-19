@@ -2,6 +2,7 @@ import {
   buildFormalSyncRequest,
   captureSyncSource,
   presentTargets,
+  syncMaskCandidates,
 } from "./sync_confirm.js";
 import {
   createItemSelection,
@@ -30,6 +31,7 @@ export function createAdjustmentActions({
     syncPoll: null,
     syncPrecheck: null,
     syncPresented: null,
+    syncMasks: [],
   };
 
   // ---- C10：按项同步与「我的预设」----
@@ -59,6 +61,8 @@ export function createAdjustmentActions({
     }));
     const syncPanel = document.getElementById("sync-targets");
     if (syncPanel) syncPanel.hidden = true;
+    const maskPanel = document.getElementById("sync-masks");
+    if (maskPanel) maskPanel.hidden = true;
     document.getElementById("c10-confirm").disabled = false;
     c10DialogEl.hidden = false;
     // UI03 D3：确认窗初始焦点在始终可用的「取消」，加载完成不抢焦点。
@@ -83,20 +87,32 @@ export function createAdjustmentActions({
 
   async function runSync(req) {
     const hasSegments = req?.segments?.rawDevelop === true || req?.segments?.geometry === true;
+    const maskCount = (req?.autoMaskIds ?? []).length;
     const hasKeys = (req?.keys ?? []).length > 0
       || (req?.film?.keys ?? []).length > 0
       || (req?.lightColorKeys ?? []).length > 0
       || hasSegments;
-    if (!req || !hasKeys) {
-      status("未勾选调整项，未启动同步");
+    // V3-14/4.1：仅勾选自动蒙版也是有效同步意图，空调整项不能把它挡在外面。
+    if (!req || (!hasKeys && maskCount === 0)) {
+      status("未勾选调整项或自动蒙版，未启动同步");
       return;
     }
     const out = await invoke("prod_sync_begin", { req });
     const targetIds = req.targetIds ?? [];
     state.syncJobId = out.id;
     syncStopBtn.hidden = false;
-    status(`同步已接纳 ${targetIds.length} 张 / ${(req.keys ?? []).length} 项，正在运行…`);
+    status(`同步已接纳 ${targetIds.length} 张 / ${(req.keys ?? []).length} 项 / ${maskCount} 个蒙版，正在运行…`);
     clearError();
+    // V3-14/4.2：拿一次只读蒙版决策预览（不改档、不影响同步主流程）；失败仅记状态。
+    if (maskCount > 0) {
+      invoke("prod_sync_mask_preview", { id: out.id })
+        .then((decisions) => {
+          if (Array.isArray(decisions) && decisions.length) {
+            status(`蒙版同步预览：${decisions.length} 项已按目标核对`);
+          }
+        })
+        .catch(() => { /* 预览失败不阻断同步 */ });
+    }
     pollSync(out.id);
   }
 
@@ -183,6 +199,47 @@ export function createAdjustmentActions({
     return choices;
   }
 
+  /** V3-14/4.1：渲染默认不勾选的自动蒙版列表，只展示种类/修边/参数摘要。 */
+  function renderSyncMasks(panel, candidates) {
+    panel.hidden = false;
+    panel.replaceChildren();
+    if (!candidates.length) {
+      const hint = document.createElement("p");
+      hint.className = "sync-masks-hint";
+      hint.textContent = "来源照片没有可同步的自动蒙版";
+      panel.append(hint);
+      return;
+    }
+    const head = document.createElement("p");
+    head.className = "sync-masks-head";
+    head.textContent = "自动蒙版（默认不勾选，只传 ID 不复制轮廓）";
+    panel.append(head);
+    for (const mask of candidates) {
+      const line = document.createElement("label");
+      line.className = "sync-mask-row";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.dataset.syncMask = String(mask.id);
+      box.checked = false;
+      const detail = [
+        mask.kinds.join("+"),
+        mask.refined ? "已修边" : null,
+        mask.params ? `${mask.params} 项光色` : null,
+      ].filter(Boolean).join(" · ");
+      line.append(box, document.createTextNode(`${mask.name}${detail ? `（${detail}）` : ""}`));
+      panel.append(line);
+    }
+  }
+
+  /** 收集勾选的蒙版稳定 ID；未勾选时返回空数组。 */
+  function collectSyncMaskIds(panel) {
+    const ids = [];
+    for (const box of panel.querySelectorAll("[data-sync-mask]")) {
+      if (box.checked) ids.push(Number(box.dataset.syncMask));
+    }
+    return ids.filter((id) => Number.isFinite(id));
+  }
+
   function refreshSyncConfirm() {
     const ok = Boolean(state.syncPresented?.confirmable);
     document.getElementById("c10-confirm").disabled = !ok;
@@ -202,14 +259,18 @@ export function createAdjustmentActions({
       ]).then(([{ items, filmItems }, precheck]) => {
         state.syncPrecheck = precheck;
         state.syncPresented = presentTargets(precheck, null);
+        // V3-14/4.1：来源文档里的自动蒙版作为可同步候选，默认不勾选。
+        state.syncMasks = syncMaskCandidates(state.syncPrecheck?.sourceDocument ?? context.document);
         openItemDialog({
           title: "按项同步到所选",
           note: `来源：当前照片；目标：${targets.length} 张已勾选照片。未勾选的项目保持各自原值。`,
           items: [...items, ...(filmItems || [])],
           keys: [],
           onConfirm: (keys) => {
-            const panel = document.getElementById("sync-targets");
-            const choices = collectSyncChoices(panel);
+            const targetPanel = document.getElementById("sync-targets");
+            const maskPanel = document.getElementById("sync-masks");
+            const choices = collectSyncChoices(targetPanel);
+            const maskIds = state.syncMasks.length ? collectSyncMaskIds(maskPanel) : [];
             const req = buildFormalSyncRequest(
               {
                 workspaceId: group.workspaceId,
@@ -224,11 +285,14 @@ export function createAdjustmentActions({
               state.syncPresented.rows,
               choices,
               keys,
+              {},
+              maskIds,
             );
             runSync(req).catch((error) => fail(error?.message || String(error)));
           },
         });
         renderSyncTargets(document.getElementById("sync-targets"), state.syncPresented);
+        renderSyncMasks(document.getElementById("sync-masks"), state.syncMasks);
         refreshSyncConfirm();
       }).catch((error) => fail(error?.message || String(error)));
     } catch (error) {

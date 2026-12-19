@@ -652,6 +652,14 @@
     .sync-target-row { display: flex; gap: 6px; align-items: center; padding: 2px 0; }
     .sync-target-row select { max-width: 200px; }
     .sync-unavailable { color: var(--danger); }
+    /* V3-14/4.1：同步确认窗的自动蒙版勾选列表（默认隐藏、默认不勾选） */
+    #sync-masks[hidden] { display: none !important; }
+    .sync-masks-head, .sync-masks-hint { margin: 6px 0 2px; font-size: 11px; color: var(--muted); }
+    .sync-mask-row { display: flex; gap: 6px; align-items: center; padding: 2px 0; font-size: 12px; }
+    /* V3-14/3.3：双覆盖对照浮层 */
+    .mask-compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 8px 0; }
+    .mask-compare-grid > div { display: flex; flex-direction: column; gap: 4px; }
+    .mask-compare-grid canvas { width: 100%; height: 160px; object-fit: contain; border: 1px solid var(--line); background: #000; }
     /* 离页确认：固定在状态区上方，不遮挡画布操作 */
     #leave {
       position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%);

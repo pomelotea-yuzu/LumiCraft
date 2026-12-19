@@ -106,3 +106,32 @@ export function buildFormalSyncRequest(
     autoMaskIds: maskIds,
   };
 }
+
+/**
+ * V3-14/4.1：从参考文档提取可同步的自动蒙版候选，供确认窗渲染勾选列表。
+ * 只输出稳定 ID、名称、自动组成区种类与是否手工修边，不返回轮廓、点、笔迹或人物编号。
+ * 只有启用且含启用自动组成区的蒙版才列出；手绘/渐变等无自动区的蒙版由服务判不适用。
+ */
+export function syncMaskCandidates(document) {
+  const masks = document?.manual_masks?.masks ?? [];
+  if (!Array.isArray(masks)) return [];
+  const out = [];
+  for (const mask of masks) {
+    if (!mask?.enabled || !Array.isArray(mask.components)) continue;
+    const kinds = mask.components
+      .filter((c) => c?.enabled && c?.geometry?.kind === "automatic")
+      .map((c) => c.geometry.selection)
+      .filter((s) => typeof s === "string" && s.length > 0);
+    if (!kinds.length) continue;
+    const id = Number(mask.id);
+    if (!Number.isFinite(id)) continue;
+    out.push({
+      id,
+      name: mask.name || `蒙版 ${id}`,
+      kinds,
+      refined: (mask.refine?.length ?? 0) > 0 || Boolean(mask.boundary || mask.protection),
+      params: Object.keys(mask.params ?? {}).length,
+    });
+  }
+  return out;
+}

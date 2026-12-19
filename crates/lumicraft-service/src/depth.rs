@@ -881,6 +881,34 @@ impl EditorService {
         lock(&self.depth_slot)?.candidate = None;
         Ok(())
     }
+
+    /// V3-14/2.4：从当前所见深度候选在归一化坐标处采样相对逆深度，供远近取点。
+    /// 与 `confirm_depth` 共用 `sample_focus_depth` 与同一套激活/代次/所见核对；
+    /// 只读，不消费候选、不写档。落在无效域返回稳定错误码。
+    ///
+    /// # Errors
+    /// 坐标非有限、无候选、代次或所见不符、落在无效域。
+    pub fn sample_depth_point(&self, x: f32, y: f32, seen: &str) -> Result<f32, ServiceError> {
+        if !x.is_finite() || !y.is_finite() || !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y)
+        {
+            return Err(ServiceError::Fault("depth.point"));
+        }
+        let candidate = {
+            let state = lock(&self.state)?;
+            let slot = lock(&self.depth_slot)?;
+            slot.candidate
+                .as_ref()
+                .filter(|c| {
+                    c.ticket.activation == state.activation_id
+                        && c.ticket.generation == state.analysis.generation
+                        && state.analysis.key.as_ref() == Some(&c.key)
+                        && c.key.identity() == seen
+                })
+                .cloned()
+                .ok_or(ServiceError::Stale("depth.candidates"))?
+        };
+        sample_focus_depth(&candidate.raw, x, y)
+    }
 }
 
 /// 焦点处焦深：从候选有效邻域取中值；落在无效域则拒绝（不可点焦）。

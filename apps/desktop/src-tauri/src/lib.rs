@@ -717,6 +717,7 @@ pub fn run() {
             production::auto_mask::prod_auto_confirm,
             production::auto_mask::prod_auto_cancel,
             production::auto_mask::prod_auto_depth_range,
+            production::auto_mask::prod_depth_sample_point,
             production::auto_mask::prod_auto_face_range,
             production::auto_mask::prod_auto_object_detect,
             production::auto_mask::prod_auto_object_hit,

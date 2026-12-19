@@ -67,6 +67,27 @@ pub struct AutoDepthRangeReq {
     pub seen: String,
 }
 
+/// V3-14/2.4：在所见深度候选上按归一化坐标采样相对逆深度（远近取点用）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepthPointReq {
+    pub x: f32,
+    pub y: f32,
+    pub seen: String,
+}
+
+#[tauri::command]
+pub fn prod_depth_sample_point(
+    state: State<'_, ProdState>,
+    req: DepthPointReq,
+) -> Result<serde_json::Value, String> {
+    let depth = state
+        .service
+        .sample_depth_point(req.x, req.y, &req.seen)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(json!({ "depth": depth })).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn prod_auto_depth_range(
     state: State<'_, ProdState>,

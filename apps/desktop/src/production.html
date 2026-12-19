@@ -446,6 +446,16 @@
             </div>
             <p id="film-status" class="tool-hint" hidden></p>
           </fieldset>
+          <fieldset id="depth-band-box" class="tool-group" hidden>
+            <legend>深度区间选区</legend>
+            <p class="tool-hint" id="depth-band-hint"></p>
+            <div class="tool-row">
+              <button id="depth-band-estimate" type="button">估计深度</button>
+              <button id="depth-band-apply" type="button" disabled>应用区间</button>
+              <button id="depth-band-cancel" type="button" disabled>取消</button>
+            </div>
+            <p class="tool-hint">估计后在画面取近端、远端各一点；第三次从近端重取。</p>
+          </fieldset>
           <fieldset id="lens-box" class="tool-group">
             <legend>镜头虚化</legend>
             <p id="lens-hint" class="tool-hint" hidden></p>
@@ -627,6 +637,7 @@
             <button data-local-tool="person">人物</button>
             <button data-local-tool="subject">选择主体</button>
             <button data-local-tool="object">点选物体</button>
+            <button data-local-tool="depth">深度区间</button>
             <button data-local-tool="sky">选择天空</button>
             <button data-local-tool="skin">肤质</button>
             <button data-local-tool="makeup">美妆</button>
@@ -660,6 +671,9 @@
               <button data-overlay="color" data-active="1" type="button">彩色</button>
               <button data-overlay="grayscale" type="button">黑白</button>
               <button data-overlay="hidden" type="button">隐藏</button>
+            </div>
+            <div class="tool-row" id="mask-compare-row">
+              <button id="mask-compare-open" type="button" disabled>覆盖对照</button>
             </div>
             <div class="tool-row" id="range-candidate-row">
               <button id="range-sample-color" type="button">颜色范围</button>
@@ -1018,11 +1032,24 @@
     </div>
   </div>
   <!-- C10 共用项选择器：同步、命名保存与试用换项都走这一处 -->
+  <div id="mask-compare-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="覆盖对照" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">蒙版覆盖对照</p>
+      <p class="dlg-note">选择两个蒙版并排比较各自范围；只读，不改档。</p>
+      <div class="mask-compare-grid">
+        <div><select id="mask-compare-left" aria-label="左侧蒙版"></select><canvas id="mask-compare-left-canvas"></canvas></div>
+        <div><select id="mask-compare-right" aria-label="右侧蒙版"></select><canvas id="mask-compare-right-canvas"></canvas></div>
+      </div>
+      <p class="dlg-note" id="mask-compare-status"></p>
+      <div class="dlg-actions"><button id="mask-compare-close">关闭</button></div>
+    </div>
+  </div>
   <div id="c10-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="选择调整项" hidden>
     <div class="dlg-card">
       <p class="dlg-title" id="c10-title">选择调整项</p>
       <p class="dlg-note" id="c10-note"></p>
       <div id="sync-targets" hidden aria-label="同步目标确认"></div>
+      <div id="sync-masks" hidden aria-label="同步自动蒙版"></div>
       <div id="c10-items"></div>
       <div class="dlg-actions">
         <button id="c10-cancel">取消</button>

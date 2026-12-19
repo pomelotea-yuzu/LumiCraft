@@ -22,6 +22,7 @@ import {
   addRefineStroke,
   setMaskBoundary,
   setMaskProtection,
+  attachAutoMask,
   componentKindLabel,
   blendLabel,
   maskLabel,
@@ -238,4 +239,42 @@ test("V3-14/2.6 自动组成区组件只存引用与规则，带稳定人物标�
   const face = automaticComponent(4, "auto-face-1", "dev", "face");
   assert.equal(face.geometry.person_id, "");
   assert.equal(face.geometry.rule_version, 1);
+});
+
+test("V3-14/2.2 attachAutoMask 把确认的范围对象挂成命名蒙版，只存引用", () => {
+  const base = createMask(1, "已有");
+  base.components = [lassoComponent(1, [{ x: 1, y: 1 }, { x: 2, y: 2 }, { x: 1, y: 2 }])];
+  const seg = { version: 1, masks: [base] };
+  const confirmed = { object_id: "auto-object-7", develop_prefix: "dev-abc", content_id: "c" };
+  const out = attachAutoMask(seg, confirmed, { name: "点选物体", selection: "object" });
+  assert.equal(out.segment.masks.length, 2, "保留已有蒙版再追加");
+  assert.equal(seg.masks.length, 1, "不改传入段");
+  const mask = out.segment.masks[1];
+  assert.equal(mask.name, "点选物体");
+  assert.equal(mask.components.length, 1);
+  const g = mask.components[0].geometry;
+  assert.equal(g.kind, "automatic");
+  assert.equal(g.selection, "object");
+  assert.equal(g.object_id, "auto-object-7");
+  assert.equal(g.develop_prefix, "dev-abc");
+  // 不复制轮廓/内容摘要，只存引用。
+  const s = JSON.stringify(mask);
+  for (const leak of ["content_id", "coverage", "points", "rgba"]) {
+    assert.ok(!s.includes(leak), `不应含 ${leak}`);
+  }
+});
+
+test("V3-14/2.2 attachAutoMask 缺对象 ID 或 selection 返回 null", () => {
+  assert.equal(attachAutoMask(null, { object_id: "x" }, {}), null, "缺 selection");
+  assert.equal(attachAutoMask(null, {}, { selection: "object" }), null, "缺对象 ID");
+  assert.equal(attachAutoMask(null, null, { selection: "object" }), null, "缺确认对象");
+});
+
+test("V3-14/2.2 attachAutoMask 人物区带 person_id，ID 分配递增", () => {
+  const seg = { version: 1, masks: [createMask(3, "m3")] };
+  const out = attachAutoMask(seg, { object_id: "auto-face-1", develop_prefix: "" }, {
+    name: "人物 2 · face", selection: "face", personId: "person-2",
+  });
+  assert.ok(out.maskId > 3, "新 ID 避开已用 ID");
+  assert.equal(out.segment.masks[1].components[0].geometry.person_id, "person-2");
 });
