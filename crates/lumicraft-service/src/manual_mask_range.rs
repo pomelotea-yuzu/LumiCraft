@@ -408,6 +408,12 @@ pub(crate) fn resolve_range_attachments(
     let mut wanted = Vec::new();
     if let Some(segment) = snapshot.manual_masks.as_ref() {
         for mask in &segment.masks {
+            // FIX09 T01：停用蒙版的引用随编辑保存，但不能参与依赖解析——否则一个
+            // 停用项的坏引用会让无关出片与覆盖预览整体失败（设计 §2）。重新启用时
+            // 这条路径会重新收集并核对。
+            if !mask.enabled {
+                continue;
+            }
             for component in &mask.components {
                 if !component.enabled || !component.geometry.is_effective() {
                     continue;

@@ -1189,9 +1189,13 @@ fn distance_to_segment(px: f32, py: f32, a: GradientEnd, b: GradientEnd) -> f32 
 fn compile_mask(mask: &ManualMask, ranges: &[RangeBinding]) -> CompiledMask {
     let mut components = Vec::new();
     let mut broken = false;
+    // FIX09 T01：顶层蒙版开关此前未参与编译，停用的蒙版仍被 local_at 计入曝光，
+    // 适窗路径尤其明显。停用时不收集任何组成区来源，使 has_any_source() 为 false，
+    // 三条路径一致跳过其贡献；参数与绑定随编辑保留供重新启用。
+    let mask_enabled = mask.enabled;
     let mut has_base_source = false;
     for component in &mask.components {
-        if !component.enabled || !component.geometry.is_effective() {
+        if !mask_enabled || !component.enabled || !component.geometry.is_effective() {
             continue;
         }
         has_base_source = true;
@@ -1254,13 +1258,25 @@ fn compile_mask(mask: &ManualMask, ranges: &[RangeBinding]) -> CompiledMask {
             Some(usize::MAX)
         }
     };
-    let boundary = resolve_cover(&mask.boundary);
-    let protection = resolve_cover(&mask.protection);
+    let boundary = if mask_enabled {
+        resolve_cover(&mask.boundary)
+    } else {
+        None
+    };
+    let protection = if mask_enabled {
+        resolve_cover(&mask.protection)
+    } else {
+        None
+    };
     CompiledMask {
         id: mask.id,
         components,
         edge: mask.edge,
-        refine: mask.refine.clone(),
+        refine: if mask_enabled {
+            mask.refine.clone()
+        } else {
+            Vec::new()
+        },
         inverted: mask.inverted,
         params: mask.params.clone(),
         boundary,

@@ -2430,6 +2430,7 @@ async function buildPersonMask() {
     const ctx = readEditorContext();
     await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(attached.segment), activation: ctx.activationId });
     state.manualMaskSegment = attached.segment;
+    await commitNewMaskBaseline();
     maskPanel.selectMask(attached.maskId);
     state.maskDrawTarget = attached.maskId;
     renderMaskPanel();
@@ -2476,17 +2477,27 @@ depthBandEstimateEl?.addEventListener("click", () => {
   void depthBandController.estimate().catch((error) => fail(error?.message ?? String(error)));
 });
 depthBandApplyEl?.addEventListener("click", () => {
-  void depthBandController.confirm().then((confirmed) => {
-    if (confirmed) {
-      state.doc = null;
-      return invoke("prod_document").then((doc) => {
-        state.doc = doc;
-        state.draft = null;
-        refreshMaskOverlay();
-        requestPreview();
-        syncLocalPanel(current());
-      });
-    }
+  void depthBandController.confirm().then(async (confirmed) => {
+    if (!confirmed?.object_id) return;
+    // FIX09 T04：深度确认此前只写范围对象、不挂蒙版（audit 的 masks=None），
+    // 与人物/物体路径一致地建一张「深度区间」蒙版并选中，随后才能拖参数/擦除。
+    const seg = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
+    const attached = attachAutoMask(seg, confirmed, { name: "深度区间", selection: "depth" });
+    if (!attached) throw new Error("没有生成深度范围");
+    const ctx = readEditorContext();
+    await invoke("prod_set_manual_masks", {
+      segmentJson: JSON.stringify(attached.segment),
+      activation: ctx.activationId,
+    });
+    state.manualMaskSegment = attached.segment;
+    await commitNewMaskBaseline();
+    maskPanel.selectMask(attached.maskId);
+    state.maskDrawTarget = attached.maskId;
+    renderMaskPanel();
+    refreshMaskOverlay();
+    requestPreview();
+    syncLocalPanel(current());
+    status("已建立「深度区间」蒙版。");
   }).catch((error) => fail(error?.message ?? String(error)));
 });
 depthBandCancelEl?.addEventListener("click", () => {
@@ -2626,6 +2637,7 @@ async function buildObjectMask() {
   const ctx = readEditorContext();
   await invoke("prod_set_manual_masks", { segmentJson: JSON.stringify(attached.segment), activation: ctx.activationId });
   state.manualMaskSegment = attached.segment;
+  await commitNewMaskBaseline();
   maskPanel.selectMask(attached.maskId);
   state.maskDrawTarget = attached.maskId;
   renderMaskPanel();
@@ -3299,6 +3311,24 @@ const settleGuard = createSettleGuard();
 const openSequence = createOpenSequence();
 
 /** 最多一个在途补丁、一个可替换的待办目标；松手优先冲刷最新目标再确认。 */
+/**
+ * FIX09/5.1：新建蒙版（人物/物体/深度）后把隐式草稿提交成确认基线。
+ * 否则紧接着拖参数会被手势账本判 GestureOwned，切工具还会丢掉刚建的蒙版。
+ * 与「进入绘制模式」「应用范围候选」两处的提交口径一致。
+ */
+async function commitNewMaskBaseline() {
+  const out = await invoke("prod_commit_draft");
+  if (out?.document) {
+    state.doc = out.document;
+    state.draft = null;
+    state.revision = out.revision ?? state.revision;
+    if (out.document.manual_masks) {
+      state.manualMaskSegment = structuredClone(out.document.manual_masks);
+    }
+  }
+  return out;
+}
+
 function applyPatches(patches, options = {}) {
   fix02("candidate", {
     intent: state.gesture?.intent ?? state.intent, seq: state.patchSeq + 1,

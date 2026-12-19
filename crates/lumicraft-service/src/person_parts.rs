@@ -193,6 +193,53 @@ where
     out
 }
 
+/// FIX09 T03：把归一化代理坐标的脸框派生为面部范围对象所需的
+/// `(椭圆样点, S 回投矩形, 网格宽, 网格高)`。
+///
+/// 椭圆在**脸框局部网格**上生成（宽高取脸框在代理网格的像素跨度），`rect` 是该脸框
+/// 在 S 源图的真实位置；这样左右两人的脸各落回自己的位置，不因整幅网格映射而重合。
+///
+/// # Errors
+/// 脸框换算后落在源图之外。
+pub(crate) fn face_part_samples(
+    face_box: (f32, f32, f32, f32),
+    pw: u32,
+    ph: u32,
+    source_size: (u32, u32),
+) -> Result<(Vec<f32>, CoverageRect, u32, u32), ServiceError> {
+    let (fx, fy, fw, fh) = face_box;
+    let (sw, sh) = (source_size.0.max(1) as f32, source_size.1.max(1) as f32);
+    let box_s = lumicraft_core::FaceBox {
+        x0: fx * sw,
+        y0: (1.0 - fy - fh) * sh,
+        x1: (fx + fw) * sw,
+        y1: (1.0 - fy) * sh,
+    };
+    let gw = (fw * pw as f32).round().max(2.0) as u32;
+    let gh = (fh * ph as f32).round().max(2.0) as u32;
+    let local_box = lumicraft_core::FaceBox {
+        x0: 0.0,
+        y0: 0.0,
+        x1: gw as f32,
+        y1: gh as f32,
+    };
+    let rect = CoverageRect {
+        x0: box_s.x0.floor().max(0.0) as u32,
+        y0: box_s.y0.floor().max(0.0) as u32,
+        x1: (box_s.x1.ceil() as u32).min(source_size.0),
+        y1: (box_s.y1.ceil() as u32).min(source_size.1),
+    };
+    if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+        return Err(ServiceError::Fault("person_part.face_outside_source"));
+    }
+    Ok((
+        lumicraft_core::face_oval_samples(&local_box, gw, gh, 0.35),
+        rect,
+        gw,
+        gh,
+    ))
+}
+
 impl crate::EditorService {
     /// V3-14/2.6：把当前代次第 `person_index` 个人的头发/身体范围写成独立范围对象。
     ///
@@ -284,20 +331,34 @@ impl crate::EditorService {
         let face_box = (face.rect.x, face.rect.y, face.rect.width, face.rect.height);
 
         // 4) 派生部位覆盖（代理网格），全空则拒绝。
-        let samples = match part {
-            AutoSelectKind::Hair => hair_seed_grow(&proxy, weight, face_box, 0.18),
-            AutoSelectKind::Body => body_below_neck(&proxy, weight, face_box, 0.5),
-            AutoSelectKind::Face => {
-                // V3-14/2.5：脸观测（归一化代理坐标）映射到 S 像素框，椭圆软覆盖。
-                let (fx, fy, fw, fh) = face_box;
-                let box_s = lumicraft_core::FaceBox {
-                    x0: fx * sw,
-                    y0: (1.0 - fy - fh) * sh,
-                    x1: (fx + fw) * sw,
-                    y1: (1.0 - fy) * sh,
-                };
-                lumicraft_core::face_oval_samples(&box_s, pw, ph, 0.35)
-            }
+        // FIX09 T03：面部必须在**脸框局部网格**上生成椭圆，rect 回投到 S 的实际脸框；
+        // 此前把整幅 S 脸框喂给按网格跨度映射的 face_oval_samples，再把整幅当 rect，
+        // 椭圆覆盖占据整幅、两人的脸中心都落在画面中心 → 完全重合。
+        // 头发/身体仍用整幅代理网格（其函数按代理坐标取位）。
+        let (samples, sample_rect, sample_w, sample_h) = match part {
+            AutoSelectKind::Hair => (
+                hair_seed_grow(&proxy, weight, face_box, 0.18),
+                CoverageRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: pw,
+                    y1: ph,
+                },
+                pw,
+                ph,
+            ),
+            AutoSelectKind::Body => (
+                body_below_neck(&proxy, weight, face_box, 0.5),
+                CoverageRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: pw,
+                    y1: ph,
+                },
+                pw,
+                ph,
+            ),
+            AutoSelectKind::Face => face_part_samples(face_box, pw, ph, source_size)?,
             _ => unreachable!(),
         };
         if samples.iter().all(|&v| v <= 0.0) {
@@ -327,21 +388,20 @@ impl crate::EditorService {
             schema: RANGE_OBJECT_SCHEMA_VERSION,
             source_hex: person.request().source_hex.clone(),
             source_size,
-            rect: CoverageRect {
-                x0: 0,
-                y0: 0,
-                x1: pw,
-                y1: ph,
-            },
-            width: pw,
-            height: ph,
+            rect: sample_rect,
+            width: sample_w,
+            height: sample_h,
             content_id: String::new(),
             geometry_interpretation: RANGE_GEOMETRY_VERSION,
             object_version: AUTO_REGION_RULE_VERSION,
         };
-        let built =
-            lumicraft_core::build_range_coverage(&reference, pw, ph, samples.clone().into())
-                .map_err(|_| ServiceError::Fault("person_part.coverage"))?;
+        let built = lumicraft_core::build_range_coverage(
+            &reference,
+            sample_w,
+            sample_h,
+            samples.clone().into(),
+        )
+        .map_err(|_| ServiceError::Fault("person_part.coverage"))?;
         reference.content_id = built.content_id().to_string();
         let stored = StoredRangeObject {
             reference: reference.clone(),
@@ -371,6 +431,25 @@ mod tests {
             height: h,
             rgba: [color[0], color[1], color[2], color[3]].repeat((w * h) as usize),
         }
+    }
+
+    #[test]
+    fn face_part_samples_place_two_faces_at_distinct_positions() {
+        // 源 1400×900，代理 700×450；左人脸框在画面左侧、右人在右侧。
+        let source = (1400u32, 900u32);
+        let (pw, ph) = (700u32, 450u32);
+        let left = super::face_part_samples((0.05, 0.30, 0.12, 0.18), pw, ph, source).unwrap();
+        let right = super::face_part_samples((0.83, 0.30, 0.12, 0.18), pw, ph, source).unwrap();
+
+        let center = |r: &CoverageRect| ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
+        let (lx, ly) = center(&left.1);
+        let (rx, ry) = center(&right.1);
+        assert!(rx - lx > 900.0, "左右两人的脸框中心应明显分开");
+        assert!((ly - ry).abs() < 1.0, "两人脸框纵向应在同一高度");
+        // 椭圆填满各自的局部脸框网格（中心样点满覆盖），不再占整幅。
+        assert!(left.0[left.0.len() / 2] > 0.9, "左脸局部网格中心应满覆盖");
+        assert!(right.0[right.0.len() / 2] > 0.9, "右脸局部网格中心应满覆盖");
+        assert!(left.2 < pw && right.2 < pw, "面部网格应小于整幅代理网格");
     }
 
     #[test]

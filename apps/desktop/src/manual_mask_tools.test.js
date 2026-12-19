@@ -270,6 +270,21 @@ test("V3-14/2.2 attachAutoMask 缺对象 ID 或 selection 返回 null", () => {
   assert.equal(attachAutoMask(null, null, { selection: "object" }), null, "缺确认对象");
 });
 
+test("FIX09/4.2 attachAutoMask 把深度区间确认对象挂成命名蒙版", () => {
+  const confirmed = { object_id: "auto-depth-1", develop_prefix: "dev-d", content_id: "c" };
+  const out = attachAutoMask(null, confirmed, { name: "深度区间", selection: "depth" });
+  assert.ok(out, "深度对象应能挂蒙版");
+  const mask = out.segment.masks[0];
+  assert.equal(mask.name, "深度区间");
+  const g = mask.components[0].geometry;
+  assert.equal(g.kind, "automatic");
+  assert.equal(g.selection, "depth");
+  assert.equal(g.object_id, "auto-depth-1");
+  assert.equal(g.develop_prefix, "dev-d");
+  assert.equal(g.rule_version, 1, "深度对象解释版本非零");
+  assert.equal(g.person_id, "", "深度区不属于人物");
+});
+
 test("V3-14/2.2 attachAutoMask 人物区带 person_id，ID 分配递增", () => {
   const seg = { version: 1, masks: [createMask(3, "m3")] };
   const out = attachAutoMask(seg, { object_id: "auto-face-1", develop_prefix: "" }, {

@@ -180,11 +180,17 @@ impl ImageRecipe {
             let wanted: Vec<&str> = segment
                 .masks
                 .iter()
+                // FIX09 T01：停用蒙版的引用不参与依赖核对，坏引用不能阻断无关出片。
+                .filter(|mask| mask.enabled)
                 .flat_map(|mask| mask.components.iter())
                 .filter(|c| c.enabled && c.geometry.is_effective())
                 .filter_map(|c| match &c.geometry {
                     crate::manual_mask::ComponentGeometry::ColorRange { object_id, .. }
-                    | crate::manual_mask::ComponentGeometry::LuminanceRange { object_id, .. } => {
+                    | crate::manual_mask::ComponentGeometry::LuminanceRange { object_id, .. }
+                    // FIX09 T01：自动选区也是固定范围对象，service 侧已解析出绑定，
+                    // 配方收集必须纳入，否则 compile_mask 找不到 object_id 把整张蒙版判 broken，
+                    // 局部曝光被旁路（ticket=1 / recipe=0）。
+                    | crate::manual_mask::ComponentGeometry::Automatic { object_id, .. } => {
                         Some(object_id.as_str())
                     }
                     _ => None,
@@ -351,7 +357,10 @@ impl ImageRecipe {
             }
         }
         // 单 LUT 与复合同位：都落在曲线后、混色前；两者并存时复合在前。
-        let local_lut_binding = Self::local_lut_step(snapshot, local_lut, &mut steps)?;
+        // FIX09 T02：LUT scope 按蒙版权重混合，自动/固定范围蒙版必须用同一份已核对
+        // 绑定编译，不能用空表把范围组件判 broken（否则 scoped LUT 全旁路）。
+        let local_lut_binding =
+            Self::local_lut_step(snapshot, local_lut, &range_bindings, &mut steps)?;
         // C16：形变在源网格算子（含局部增益）之后、构图取样之前。它在 W 像素中心
         // 反查 q=A(M(w)) 一次取源值，所以必须排在所有 S 域逐像素算子之后。
         if warp_binding.is_some() {
@@ -543,6 +552,7 @@ impl ImageRecipe {
     fn local_lut_step(
         snapshot: &ImagingSnapshot,
         lut: Option<&VerifiedLut>,
+        ranges: &[crate::manual_mask::RangeBinding],
         steps: &mut Vec<PlanStep>,
     ) -> Result<Option<LocalLutBinding>, PlanError> {
         let Some(reference) = snapshot.local_lut.as_ref().filter(|r| r.is_effective()) else {
@@ -555,19 +565,18 @@ impl ImageRecipe {
         // V3-11：LUT 绑定蒙版时，编译蒙版求值器并按稳定 ID 找索引，混合量按权重缩放。
         // 固定范围对象由窄编译入口绑定；此处空表时范围组件按 broken 旁路（fail closed）。
         if let Some(mask_id) = reference.mask_id {
-            let segment = snapshot
-                .manual_masks
-                .as_ref()
-                .ok_or(PlanError::Lut(LutError::MissingBinding))?;
-            let mask_index = segment
-                .masks
-                .iter()
-                .position(|mask| mask.id == mask_id)
-                .ok_or(PlanError::Lut(LutError::MissingBinding))?;
+            // FIX09 T02：scope 蒙版缺失、停用或无来源时旁路整个 LUT（不扩成全图，
+            // 也不让无关出片失败）。停用/删除随编辑保存，重新启用会重新核对。
+            let Some(segment) = snapshot.manual_masks.as_ref() else {
+                return Ok(None);
+            };
+            let Some(mask_index) = segment.masks.iter().position(|mask| mask.id == mask_id) else {
+                return Ok(None);
+            };
             if !segment.masks[mask_index].enabled || !segment.masks[mask_index].has_source() {
-                return Err(PlanError::Lut(LutError::MissingBinding));
+                return Ok(None);
             }
-            let masks = crate::CompiledMasks::compile(Some(segment), &[]);
+            let masks = crate::CompiledMasks::compile(Some(segment), ranges);
             binding = binding.with_scope(crate::lut::LutScope {
                 masks,
                 mask_index,

@@ -1776,7 +1776,10 @@ fn take_window(
         }
         let dst_from = row * stride;
         let src = &input.as_slice()[src_start..src_end];
-        if local.is_empty() && stage.is_empty() {
+        // FIX09 T01：手动蒙版即使没有旧区/分析消费者也在 `local.masks` 里，
+        // `is_empty()` 只看 regions/analysis，不能据此走零拷贝快路，否则
+        // Full/Region 与单张导出会丢掉局部曝光（适窗走 scale_window 不受影响）。
+        if local.is_empty() && !local.has_manual_masks() && stage.is_empty() {
             out[dst_from..dst_from + stride].copy_from_slice(src);
             continue;
         }
