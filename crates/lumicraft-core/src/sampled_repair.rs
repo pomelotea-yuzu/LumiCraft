@@ -20,6 +20,7 @@ pub use eval::{RangeLookup, SampledRepairResolver};
 
 use crate::document::{DocumentError, GradientEnd};
 use crate::local::BrushStroke;
+pub use crate::manual_mask::AutoCoverRef;
 use crate::manual_mask::EdgeAdjust;
 use crate::repair::{RepairSpot, validate_spots};
 
@@ -176,6 +177,13 @@ pub struct SampledRepair {
     /// 保护范围；`None` 表示没有保护。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection: Option<Protection>,
+    /// V3-14：人物边界上限 P′ 的档库覆盖引用（借用自动蒙版时随范围复制）。
+    /// 求值时以 `min(W, P′)` 限定目标，避免软边重复衰减（审阅 R2）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<AutoCoverRef>,
+    /// V3-14：最终保护覆盖引用；整项作用之后乘 `1−protection`，全保护处原样。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_cover: Option<AutoCoverRef>,
     /// 目标锚点 `t`（源坐标，像素中心口径）。
     pub target_anchor: GradientEnd,
     /// 取样锚点 `s`（源坐标，像素中心口径）。自动与手动都存确定坐标。
@@ -190,6 +198,10 @@ pub struct SampledRepair {
 /// 段内一项：新修复或兼容的旧圆点。顺序即合成顺序。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "entry", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "修复项按值存于有序段，Legacy 圆点很小；拆 Box 会改动存档 schema 与全部构造点"
+)]
 pub enum RepairEntry {
     Sampled(SampledRepair),
     /// 旧圆点：保留原取样、羽化与合成规则，不参与新融合参数。
@@ -353,6 +365,13 @@ fn canonical_entry(entry: &RepairEntry) -> String {
                     SourceMode::Manual => "m",
                 },
             );
+            // V3-14：边界与最终保护覆盖随内容身份区分（对象变化须换成像身份）。
+            if let Some(cover) = &repair.boundary {
+                let _ = write!(text, "bd:{}:{};", repair.id, cover.object_id);
+            }
+            if let Some(cover) = &repair.protection_cover {
+                let _ = write!(text, "pc:{}:{};", repair.id, cover.object_id);
+            }
             for reference in &repair.range_refs {
                 let _ = write!(text, "ref:{}:{};", repair.id, reference);
             }
@@ -378,6 +397,15 @@ fn validate_repair(repair: &SampledRepair) -> Result<(), DocumentError> {
     if let Some(protection) = &repair.protection {
         validate_shape(&protection.shape)?;
         validate_refine(&protection.refine)?;
+    }
+    // V3-14：边界与最终保护覆盖引用须带非空对象 ID，否则 fail closed。
+    for cover in [&repair.boundary, &repair.protection_cover]
+        .into_iter()
+        .flatten()
+    {
+        if !cover.is_effective() {
+            return Err(DocumentError::SampledRepairRange);
+        }
     }
     // 类型与形状匹配：点修用圆，画笔／仿制用笔迹，区域用组合。
     let matches = match repair.kind {
@@ -463,7 +491,8 @@ fn validate_shape(shape: &RepairShape) -> Result<(), DocumentError> {
                         validate_strokes(strokes)?;
                     }
                     crate::manual_mask::ComponentGeometry::ColorRange { object_id, .. }
-                    | crate::manual_mask::ComponentGeometry::LuminanceRange { object_id, .. } => {
+                    | crate::manual_mask::ComponentGeometry::LuminanceRange { object_id, .. }
+                    | crate::manual_mask::ComponentGeometry::Automatic { object_id, .. } => {
                         if object_id.is_empty() {
                             return Err(DocumentError::SampledRepairRange);
                         }
@@ -610,6 +639,8 @@ mod tests {
             },
             target_refine: super::CoverageRefine::default(),
             protection: None,
+            boundary: None,
+            protection_cover: None,
             target_anchor: GradientEnd { x, y },
             source_anchor: GradientEnd { x: x + 24.0, y },
             source_mode: SourceMode::Auto,

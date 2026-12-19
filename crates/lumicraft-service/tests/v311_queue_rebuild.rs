@@ -92,6 +92,8 @@ fn segment(ev: f32) -> ManualMaskSegment {
         refine: Vec::new(),
         inverted: false,
         params: ParamSet::new(),
+        boundary: None,
+        protection: None,
     };
     let spec = lumicraft_core::param::spec_for_str("exposure.ev").unwrap();
     mask.params

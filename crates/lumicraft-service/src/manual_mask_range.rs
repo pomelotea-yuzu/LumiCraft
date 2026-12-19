@@ -366,12 +366,31 @@ fn collect_shape_range_refs(shape: &lumicraft_core::RepairShape, wanted: &mut Ve
             }
             match &component.geometry {
                 lumicraft_core::ComponentGeometry::ColorRange { object_id, .. }
-                | lumicraft_core::ComponentGeometry::LuminanceRange { object_id, .. } => {
+                | lumicraft_core::ComponentGeometry::LuminanceRange { object_id, .. }
+                | lumicraft_core::ComponentGeometry::Automatic { object_id, .. } => {
                     wanted.push(object_id.clone());
                 }
                 _ => {}
             }
         }
+    }
+}
+
+/// V3-14：从一处取样修复收集全部固定范围对象引用：借用的范围、目标/保护形状、
+/// 人物边界上限与最终保护覆盖。边界/保护缺失会让求值器把整项旁路，故一并收集。
+fn collect_repair_range_refs(repair: &lumicraft_core::SampledRepair, wanted: &mut Vec<String>) {
+    for reference in &repair.range_refs {
+        wanted.push(reference.clone());
+    }
+    collect_shape_range_refs(&repair.target, wanted);
+    if let Some(protection) = &repair.protection {
+        collect_shape_range_refs(&protection.shape, wanted);
+    }
+    if let Some(boundary) = &repair.boundary {
+        wanted.push(boundary.object_id.clone());
+    }
+    if let Some(cover) = &repair.protection_cover {
+        wanted.push(cover.object_id.clone());
     }
 }
 
@@ -395,11 +414,20 @@ pub(crate) fn resolve_range_attachments(
                 }
                 match &component.geometry {
                     ComponentGeometry::ColorRange { object_id, .. }
-                    | ComponentGeometry::LuminanceRange { object_id, .. } => {
+                    | ComponentGeometry::LuminanceRange { object_id, .. }
+                    | ComponentGeometry::Automatic { object_id, .. } => {
                         wanted.push(object_id.clone());
                     }
                     _ => {}
                 }
+            }
+            // V3-14：人物边界上限与最终保护覆盖也是不可变范围对象，须随快照解析，
+            // 否则求值器找不到绑定会把整张蒙版旁路（fail closed）。
+            if let Some(boundary) = &mask.boundary {
+                wanted.push(boundary.object_id.clone());
+            }
+            if let Some(protection) = &mask.protection {
+                wanted.push(protection.object_id.clone());
             }
         }
     }
@@ -408,13 +436,7 @@ pub(crate) fn resolve_range_attachments(
     if let Some(segment) = snapshot.sampled_repairs.as_ref() {
         for entry in &segment.items {
             if let lumicraft_core::RepairEntry::Sampled(repair) = entry {
-                for reference in &repair.range_refs {
-                    wanted.push(reference.clone());
-                }
-                collect_shape_range_refs(&repair.target, &mut wanted);
-                if let Some(protection) = &repair.protection {
-                    collect_shape_range_refs(&protection.shape, &mut wanted);
-                }
+                collect_repair_range_refs(repair, &mut wanted);
             }
         }
     }
@@ -485,6 +507,45 @@ mod tests {
             !wanted.iter().any(|id| id == "disabled-range"),
             "停用组件不收集"
         );
+    }
+
+    #[test]
+    fn v314_repair_boundary_and_protection_cover_refs_are_collected() {
+        use lumicraft_core::{
+            AutoCoverRef, GradientEnd, RepairKind, SAMPLED_REPAIR_OPERATOR_VERSION, SampledRepair,
+            SourceMode,
+        };
+        let repair = SampledRepair {
+            id: 1,
+            kind: RepairKind::Point,
+            enabled: true,
+            strength: 1.0,
+            algorithm_version: SAMPLED_REPAIR_OPERATOR_VERSION,
+            target: RepairShape::Circle {
+                center: GradientEnd { x: 4.0, y: 4.0 },
+                radius: 3.0,
+                feather: 0.0,
+            },
+            target_refine: lumicraft_core::CoverageRefine::default(),
+            protection: None,
+            boundary: Some(AutoCoverRef {
+                object_id: "person-boundary".to_string(),
+                develop_prefix: "dev".to_string(),
+            }),
+            protection_cover: Some(AutoCoverRef {
+                object_id: "glass-protection".to_string(),
+                develop_prefix: "dev".to_string(),
+            }),
+            target_anchor: GradientEnd { x: 4.0, y: 4.0 },
+            source_anchor: GradientEnd { x: 9.0, y: 4.0 },
+            source_mode: SourceMode::Manual,
+            range_refs: vec!["borrowed-range".to_string()],
+        };
+        let mut wanted = Vec::new();
+        collect_repair_range_refs(&repair, &mut wanted);
+        assert!(wanted.iter().any(|id| id == "person-boundary"));
+        assert!(wanted.iter().any(|id| id == "glass-protection"));
+        assert!(wanted.iter().any(|id| id == "borrowed-range"));
     }
 
     #[test]

@@ -629,6 +629,8 @@ mod tests {
                 },
                 target_refine: lumicraft_core::CoverageRefine::default(),
                 protection: None,
+                boundary: None,
+                protection_cover: None,
                 target_anchor: GradientEnd { x: 10.5, y: 10.5 },
                 source_anchor: GradientEnd { x: 30.5, y: 10.5 },
                 source_mode: SourceMode::Manual,

@@ -48,6 +48,75 @@ pub fn prod_auto_confirm(
 }
 
 #[tauri::command]
+pub fn prod_auto_cancel(state: State<'_, ProdState>) -> Result<bool, String> {
+    state
+        .service
+        .cancel_auto_analysis()
+        .map_err(|e| state.fail(e))
+}
+
+/// V3-14 · 2.4：把当前深度候选按相对逆深度区间确认成自动选区覆盖对象。
+/// `seen` 是 `prod_lens_estimate` 回执的 `key`，规则只描述本片远近区间与软过渡。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoDepthRangeReq {
+    pub low: f32,
+    pub high: f32,
+    pub soft_low: f32,
+    pub soft_high: f32,
+    pub seen: String,
+}
+
+#[tauri::command]
+pub fn prod_auto_depth_range(
+    state: State<'_, ProdState>,
+    req: AutoDepthRangeReq,
+) -> Result<serde_json::Value, String> {
+    let rule = lumicraft_core::DepthBandRule {
+        low: req.low,
+        high: req.high,
+        soft_low: req.soft_low,
+        soft_high: req.soft_high,
+    };
+    let confirmed = state
+        .service
+        .confirm_depth_range_candidate(rule, Some(&req.seen))
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(confirmed).map_err(|e| e.to_string())
+}
+
+/// V3-14 · 2.6：把归属后的脸框确认成自动面部范围覆盖对象。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceRangeReq {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    #[serde(default)]
+    pub person: Option<usize>,
+    pub feather: f32,
+}
+
+#[tauri::command]
+pub fn prod_auto_face_range(
+    state: State<'_, ProdState>,
+    req: FaceRangeReq,
+) -> Result<serde_json::Value, String> {
+    let face = lumicraft_core::FaceBox {
+        x0: req.x0,
+        y0: req.y0,
+        x1: req.x1,
+        y1: req.y1,
+    };
+    let confirmed = state
+        .service
+        .confirm_face_range(&face, req.person, req.feather)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(confirmed).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn prod_auto_status(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
     let status = state
         .service

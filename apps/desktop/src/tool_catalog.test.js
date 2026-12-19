@@ -99,3 +99,28 @@ test("V3-04 查找「降噪」区分基础显影与额外降噪", () => {
   assert.equal(extra.kind, "slider");
   assert.equal(basic.kind, "tool");
 });
+
+test("V3-14/3.1 命名蒙版六项独立 scope，与全局/旧选区同名项三者并存", () => {
+  const withMask = {
+    ...model,
+    maskParams: [
+      { key: "exposure.ev", label: "曝光", min: -5, max: 5, step: 0.05 },
+      { key: "tone.highlights", label: "高光", min: -1, max: 1, step: 0.01 },
+      { key: "tone.shadows", label: "阴影", min: -1, max: 1, step: 0.01 },
+      { key: "color.temperature", label: "色温", min: -1, max: 1, step: 0.01 },
+      { key: "color.tint", label: "色调", min: -1, max: 1, step: 0.01 },
+      { key: "color.saturation", label: "饱和度", min: -1, max: 1, step: 0.01 },
+    ],
+  };
+  const c = buildCatalog(withMask);
+  const scopes = hasBothScopesFor(searchCatalog(c, "曝光"), "exposure.ev");
+  assert.equal(scopes.global, true);
+  assert.equal(scopes.local, true);
+  const masks = c.filter((e) => e.scope === "mask");
+  assert.equal(masks.length, 6);
+  assert.equal(masks.find((e) => e.key === "exposure.ev").groupTitle, "蒙版");
+  const loc = locateResult(masks[0]);
+  assert.equal(loc.scope, "mask");
+  assert.equal(loc.kind, "slider");
+  assert.equal(Object.hasOwn(loc, "value"), false, "蒙版定位不携带参数值");
+});

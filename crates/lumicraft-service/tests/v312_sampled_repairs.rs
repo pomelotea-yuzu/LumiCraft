@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use image::{DynamicImage, ImageBuffer, Rgba};
 use lumicraft_core::{
-    CoverageRefine, EditDocument, GradientEnd, RepairEntry, RepairKind, RepairShape, RepairSpot,
-    SAMPLED_REPAIR_OPERATOR_VERSION, SAMPLED_REPAIR_SEGMENT_VERSION, SampledRepair,
+    AutoCoverRef, CoverageRefine, EditDocument, GradientEnd, RepairEntry, RepairKind, RepairShape,
+    RepairSpot, SAMPLED_REPAIR_OPERATOR_VERSION, SAMPLED_REPAIR_SEGMENT_VERSION, SampledRepair,
     SampledRepairSegment, SourceMode,
 };
 use lumicraft_service::{EditorService, SaveState};
@@ -54,6 +54,8 @@ fn point(id: u32, x: f32, y: f32) -> SampledRepair {
         },
         target_refine: CoverageRefine::default(),
         protection: None,
+        boundary: None,
+        protection_cover: None,
         target_anchor: GradientEnd { x, y },
         source_anchor: GradientEnd { x: x + 12.0, y },
         source_mode: SourceMode::Manual,
@@ -163,4 +165,74 @@ fn legacy_dots_are_folded_into_segment_in_order_on_first_new_edit() {
     assert!(matches!(seg.items[0], RepairEntry::Legacy(_)));
     assert!(matches!(seg.items[2], RepairEntry::Sampled(_)));
     assert!(seg.validate().is_ok(), "折叠后段必须通过校验");
+}
+
+#[test]
+fn v314_borrowed_range_refs_survive_archive_reopen_after_mask_removed() {
+    // 借用范围写进修复快照后，原蒙版段删除、保存、重开，修复的三类引用仍完整，
+    // 成像身份只由修复快照决定，不因蒙版被删而改变（3.4「独立重开」）。
+    let dir = temp_dir("borrow");
+    let src = dir.join("photo.png");
+    png(&src);
+    let ws = dir.join("workspace");
+
+    let mut borrowed = point(1, 10.5, 10.5);
+    borrowed.boundary = Some(AutoCoverRef {
+        object_id: "person-boundary".to_string(),
+        develop_prefix: "dev".to_string(),
+    });
+    borrowed.protection_cover = Some(AutoCoverRef {
+        object_id: "glass-protection".to_string(),
+        develop_prefix: "dev".to_string(),
+    });
+    borrowed.range_refs = vec!["borrowed-range".to_string()];
+
+    let (imaging, revision) = {
+        let service = EditorService::new();
+        service.attach_archive(&ws).unwrap();
+        service.open(&src).unwrap();
+        service
+            .set_sampled_repairs(Some(segment(vec![RepairEntry::Sampled(borrowed.clone())])))
+            .unwrap();
+        let snap = service.commit().unwrap();
+        // 建一个空蒙版段，再删除；模拟「原蒙版重算或删除」。
+        service.set_manual_masks(None).unwrap();
+        let after = service.commit().unwrap();
+        assert_eq!(
+            after.imaging_id(),
+            snap.imaging_id(),
+            "删除蒙版不应改变只靠修复快照的成像身份"
+        );
+        let saved = service.flush_saves(Duration::from_secs(30));
+        assert!(
+            matches!(saved, SaveState::Saved { .. }),
+            "应落盘: {saved:?}"
+        );
+        service.close_archive().unwrap();
+        (snap.imaging_id(), snap.revision)
+    };
+
+    {
+        let service = EditorService::new();
+        service.attach_archive(&ws).unwrap();
+        service.open(&src).unwrap();
+        let doc = service.document().unwrap();
+        let seg = doc.sampled_repairs.as_ref().expect("重开应保留修复段");
+        let RepairEntry::Sampled(repair) = &seg.items[0] else {
+            panic!("应为取样修复项");
+        };
+        assert_eq!(
+            repair.boundary.as_ref().unwrap().object_id,
+            "person-boundary"
+        );
+        assert_eq!(
+            repair.protection_cover.as_ref().unwrap().object_id,
+            "glass-protection"
+        );
+        assert_eq!(repair.range_refs, vec!["borrowed-range".to_string()]);
+        let reopened = service.commit().unwrap();
+        assert_eq!(reopened.imaging_id(), imaging, "借用快照重开成像身份一致");
+        assert_eq!(reopened.revision, revision, "重开修订号一致");
+        service.close_archive().unwrap();
+    }
 }

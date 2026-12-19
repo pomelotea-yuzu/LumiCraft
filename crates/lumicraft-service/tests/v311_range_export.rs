@@ -80,6 +80,8 @@ fn segment_with_range(object_id: &str, develop_prefix: &str, ev: f32) -> ManualM
         refine: Vec::new(),
         inverted: false,
         params: ParamSet::new(),
+        boundary: None,
+        protection: None,
     };
     let spec = lumicraft_core::param::spec_for_str("exposure.ev").unwrap();
     mask.params

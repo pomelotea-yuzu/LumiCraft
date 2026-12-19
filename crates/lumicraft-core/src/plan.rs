@@ -114,6 +114,7 @@ impl ImageVersions {
                 | crate::LIGHT_COLOR_ENGINE_VERSION
                 | crate::MANUAL_MASK_ENGINE_VERSION
                 | crate::SAMPLED_REPAIR_ENGINE_VERSION
+                | crate::AUTO_SELECT_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -181,6 +182,9 @@ impl ImageVersions {
             crate::SAMPLED_REPAIR_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::SAMPLED_REPAIR_ENGINE_VERSION
             }
+            crate::AUTO_SELECT_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::AUTO_SELECT_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -192,7 +196,13 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.sampled_repairs.is_some() {
+            if document
+                .manual_masks
+                .as_ref()
+                .is_some_and(crate::manual_mask::ManualMaskSegment::has_auto_select)
+            {
+                crate::AUTO_SELECT_ENGINE_VERSION.to_string()
+            } else if document.sampled_repairs.is_some() {
                 crate::SAMPLED_REPAIR_ENGINE_VERSION.to_string()
             } else if document.manual_masks.is_some() {
                 crate::MANUAL_MASK_ENGINE_VERSION.to_string()
@@ -790,6 +800,7 @@ impl ImagingSnapshot {
                 | crate::LIGHT_COLOR_ENGINE_VERSION
                 | crate::MANUAL_MASK_ENGINE_VERSION
                 | crate::SAMPLED_REPAIR_ENGINE_VERSION
+                | crate::AUTO_SELECT_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {

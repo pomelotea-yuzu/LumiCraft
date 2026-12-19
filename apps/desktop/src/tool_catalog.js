@@ -55,6 +55,18 @@ export function buildCatalog(model) {
       kind: "slider",
     });
   }
+  // V3-14/3.1：命名蒙版六项独立 scope，查找「曝光」等同名项时可与全局、旧选区区分。
+  for (const item of model.maskParams ?? []) {
+    entries.push({
+      key: item.key,
+      label: item.label ?? item.key,
+      aliases: ALIASES[item.key] ?? [],
+      group: "mask",
+      groupTitle: "蒙版",
+      scope: "mask",
+      kind: "slider",
+    });
+  }
   return entries;
 }
 

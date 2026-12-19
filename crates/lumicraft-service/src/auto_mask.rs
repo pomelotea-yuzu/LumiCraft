@@ -16,15 +16,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lumicraft_core::{
-    AnalysisRequestKey, AutoMaskBinding, AutoMaskRef, AutoRegionKind, AutoStroke, CoverageMap,
-    CoverageRect, LocalRegion, RegionGeometry, RenderPlan, RenderTarget,
+    AUTO_REGION_RULE_VERSION, AnalysisRequestKey, AutoMaskBinding, AutoMaskRef, AutoRegionKind,
+    AutoSelectKind, AutoStroke, CoverageMap, CoverageRect, LocalRegion, RANGE_GEOMETRY_VERSION,
+    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef, RegionGeometry, RenderPlan,
+    RenderTarget, background_weight,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{self, AnalysisDecision, AnalysisTicket as SlotTicket};
 use crate::archive::StoredAutoMask;
+use crate::archive::StoredRangeObject;
 use crate::budget::{BudgetKind, BudgetLease};
 use crate::error::ServiceError;
+use crate::manual_mask_range::RangeConfirmWire;
 use crate::person::{ProxyImage, downscale};
 use crate::{EditorService, TaskClass, TaskPriority, lock};
 
@@ -491,6 +495,21 @@ fn request_key(
 }
 
 impl EditorService {
+    /// V3-14 · 取消当前自动识别：清候选槽并推进分析代次，使任何迟到回执
+    /// 与所见候选都不能写入（设计 §4「取消/失败/过期」）。不修改文档、不入档。
+    /// 返回是否有候选被清掉；无会话时可安全调用。
+    ///
+    /// # Errors
+    ///
+    /// 服务状态锁不可用时返回错误。
+    pub fn cancel_auto_analysis(&self) -> Result<bool, ServiceError> {
+        let mut state = lock(&self.state)?;
+        let had = lock(&self.auto_slot)?.candidate.take().is_some();
+        // 推进代次：在途票退出时 finish 因 generation 不符被拒，迟到结果无法安装。
+        state.analysis.reset();
+        Ok(had)
+    }
+
     /// 隔离测试注入合成供应者；产品构建没有安装者。
     #[doc(hidden)]
     pub fn set_auto_provider_for_test(
@@ -955,6 +974,128 @@ impl EditorService {
             object_id,
             region_id,
             revision: saved.revision,
+        })
+    }
+
+    /// V3-14 · 把当前主体／天空候选确认成**自动选区覆盖对象**，供调用方挂到
+    /// `ComponentGeometry::Automatic`。与 [`Self::confirm_auto`] 的旧路径并存：
+    /// 旧路径写 `auto_mask` 表并挂 `local_regions`，本路径只写 `range_object` 表、
+    /// **不改文档**，返回引用供调用方经 `set_manual_masks` 一步挂载并提交。
+    ///
+    /// 若候选代次、激活、输入或生效模型已变（乱序回执），或所见标识不符，拒绝确认。
+    /// 成功即消费候选并放行下一次识别；调用方挂载失败可用已返回的 `object_id` 重试，
+    /// 不依赖候选槽。
+    ///
+    /// # Errors
+    /// 无候选、候选代次失效、无档库或档库写失败。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "确认按取候选、重建引用、校验、写库四段展开"
+    )]
+    pub fn confirm_auto_range_candidate(
+        &self,
+        selection: AutoSelectKind,
+        seen: Option<&str>,
+    ) -> Result<RangeConfirmWire, ServiceError> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+        let kind = match selection {
+            AutoSelectKind::Subject | AutoSelectKind::Background => AutoRegionKind::Subject,
+            AutoSelectKind::Sky => AutoRegionKind::Sky,
+            _ => return Err(ServiceError::Fault("auto_range.unsupported")),
+        };
+        let candidate = {
+            let state = lock(&self.state)?;
+            let slot = lock(&self.auto_slot)?;
+            slot.candidate
+                .as_ref()
+                .filter(|c| {
+                    c.raw.kind == kind
+                        && seen.is_none_or(|seen| seen == candidate_identity(c))
+                        && c.ticket.activation == state.activation_id
+                        && c.ticket.generation == state.analysis.generation
+                        && state.analysis.key.as_ref() == Some(&c.key)
+                })
+                .cloned()
+                .ok_or(ServiceError::Stale("auto_range.candidates"))?
+        };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let current_generation = self.lock_models().map_or(0, |models| models.generation());
+        if candidate
+            .model_generation
+            .is_some_and(|generation| generation != current_generation)
+        {
+            return Err(ServiceError::Stale("auto_range.model_changed"));
+        }
+        // 背景取有效画面内主体的软补集。主体候选只在确实检出前景时存在（供应者
+        // 无结果会返回 no_result），但仍需防住「主体几乎为空→补集成整张背景」：
+        // 检查主体覆盖的峰值与面积，不足则拒绝，不能把识别失败当成全图背景。
+        let samples: Vec<f32> = if selection == AutoSelectKind::Background {
+            let subject = candidate.coverage.samples();
+            let peak = subject.iter().copied().fold(0.0f32, f32::max);
+            let covered =
+                subject.iter().filter(|v| **v >= 0.5).count() as f32 / subject.len() as f32;
+            if peak < SKY_MIN_CONFIDENT || covered < SKY_MIN_AREA {
+                return Err(ServiceError::Fault("auto_range.no_subject"));
+            }
+            subject
+                .iter()
+                .map(|&value| background_weight(value, true))
+                .collect()
+        } else {
+            candidate.coverage.samples().to_vec()
+        };
+        let mut reference = RangeObjectRef {
+            object_id: String::new(),
+            kind: RangeKind::Auto(selection),
+            schema: RANGE_OBJECT_SCHEMA_VERSION,
+            source_hex: candidate.key.source_hex.clone(),
+            source_size: candidate.key.source_size,
+            rect: candidate.coverage.rect(),
+            width: candidate.coverage.width(),
+            height: candidate.coverage.height(),
+            content_id: String::new(),
+            geometry_interpretation: RANGE_GEOMETRY_VERSION,
+            object_version: AUTO_REGION_RULE_VERSION,
+        };
+        // 用候选样点、按新种类重建规范覆盖与内容摘要；读回时按同一引用校验，自洽。
+        let coverage = lumicraft_core::build_range_coverage(
+            &reference,
+            reference.width,
+            reference.height,
+            samples.clone().into(),
+        )
+        .map_err(|_| ServiceError::Fault("auto_range.coverage"))?;
+        reference.content_id = coverage.content_id().to_string();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        reference.object_id = format!(
+            "auto-range-{nanos:016x}-{}",
+            OBJECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        let stored = StoredRangeObject {
+            reference: reference.clone(),
+            samples: samples.into(),
+        };
+        archive
+            .put_range_object(&stored)
+            .map_err(|_| ServiceError::Fault("auto_range.persist"))?;
+        // 确认即消费：对象已入档、凭据已返回给调用方，清候选槽并放行 analysis，
+        // 使下一次识别可开始；挂载失败重试用已返回的 object_id，不依赖候选槽。
+        {
+            let mut state = lock(&self.state)?;
+            lock(&self.auto_slot)?.candidate = None;
+            self.analysis_invalidate_locked(&mut state);
+        }
+        Ok(RangeConfirmWire {
+            object_id: reference.object_id,
+            develop_prefix: candidate.key.develop_key.clone(),
+            content_id: reference.content_id,
         })
     }
 }

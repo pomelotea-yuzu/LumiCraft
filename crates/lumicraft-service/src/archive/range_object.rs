@@ -84,15 +84,37 @@ fn decode_samples(blob: &[u8]) -> Result<Arc<[f32]>, ArchiveError> {
 }
 
 impl Archive {
+    /// 写入前按读回规则核对对象自洽与限量（审阅 S1）：超限时拒绝写入而不是
+    /// 落一条读不回的对象。复用 `binding()` 一次覆盖引用/覆盖的几何、版本、
+    /// 内容摘要与样点合法性；超大栅格先按字节长度挡在分配之前。
+    fn validate_for_write(object: &StoredRangeObject) -> Result<(), ArchiveError> {
+        if object.reference.object_id.is_empty() || object.samples.is_empty() {
+            return Err(ArchiveError::Write("range_object_empty"));
+        }
+        let count = u64::from(object.reference.width)
+            .checked_mul(u64::from(object.reference.height))
+            .ok_or(ArchiveError::Write("range_object_overflow"))?;
+        if count > MAX_RANGE_SAMPLES as u64
+            || object.samples.len() != usize::try_from(count).unwrap_or(usize::MAX)
+        {
+            return Err(ArchiveError::Write("range_object_length"));
+        }
+        object
+            .binding()
+            .map_err(|_| ArchiveError::Write("range_object_invalid"))?;
+        Ok(())
+    }
+
     /// 在已有事务里插入确认对象；主键重复直接失败，不覆盖旧对象。
     ///
     /// # Errors
     ///
-    /// SQL 失败或对象已存在。
+    /// SQL 失败、对象不自洽/超限或对象已存在。
     pub(crate) fn insert_range_object_in(
         tx: &rusqlite::Transaction<'_>,
         object: &StoredRangeObject,
     ) -> Result<(), ArchiveError> {
+        Self::validate_for_write(object)?;
         let rect = serde_json::to_string(&object.reference.rect)
             .map_err(|_| ArchiveError::Write("range_object_rect"))?;
         let mut bytes = Vec::with_capacity(object.samples.len() * 4);
@@ -257,7 +279,10 @@ impl Archive {
         let kind = match kind_text.as_str() {
             "color" => RangeKind::Color,
             "luminance" => RangeKind::Luminance,
-            _ => return Err(ServiceError::Fault("range_object.kind")),
+            // V3-14：自动选区覆盖对象按种类解析；未知种类 fail closed。
+            text => lumicraft_core::AutoSelectKind::from_storage_kind(text)
+                .map(RangeKind::Auto)
+                .ok_or(ServiceError::Fault("range_object.kind"))?,
         };
         let (
             schema,

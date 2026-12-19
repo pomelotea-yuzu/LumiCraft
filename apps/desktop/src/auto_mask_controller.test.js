@@ -74,6 +74,7 @@ test("候选只在显式应用后进入文档；失败状态可区分", async ()
   await controller.apply(false);
   assert.deepEqual(calls[1], ["prod_auto_confirm", { req: { kind: "subject", replace: false, candidateId: "candidate-1" } }]);
   assert.equal(doc.local_regions.length, 1);
-  controller.cancel("subject");
+  await controller.cancel("subject");
   assert.equal(controller.candidate(), null);
+  assert.equal(calls.at(-1)[0], "prod_auto_cancel", "取消须通知服务端失效候选槽");
 });

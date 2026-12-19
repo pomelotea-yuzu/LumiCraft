@@ -1190,7 +1190,14 @@ impl EditDocument {
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        if self.sampled_repairs.is_some() {
+        // V3-14：含自动选区的手动蒙版段派生到 v19，高于取样修复 v18。
+        if self
+            .manual_masks
+            .as_ref()
+            .is_some_and(crate::manual_mask::ManualMaskSegment::has_auto_select)
+        {
+            crate::AUTO_SELECT_DOCUMENT_SCHEMA_VERSION
+        } else if self.sampled_repairs.is_some() {
             crate::SAMPLED_REPAIR_DOCUMENT_SCHEMA_VERSION
         } else if self.manual_masks.is_some() {
             crate::MANUAL_MASK_DOCUMENT_SCHEMA_VERSION

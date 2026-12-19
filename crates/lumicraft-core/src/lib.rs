@@ -8,6 +8,7 @@
 
 pub mod analysis;
 pub mod auto_mask;
+pub mod auto_select;
 pub mod backend;
 pub mod color;
 pub mod composite;
@@ -59,6 +60,11 @@ pub use auto_mask::{
     AUTO_MAPPING_VERSION, AUTO_MASK_SCHEMA_VERSION, AUTO_RESULT_VERSION, AutoMaskBinding,
     AutoMaskRef, AutoRegionKind, SKY_COVERAGE_RESULT_TYPE, SUBJECT_COVERAGE_RESULT_TYPE,
     build_coverage, extend_auto_canonical,
+};
+pub use auto_select::{
+    DEPTH_BAND_RULE_VERSION, DEPTH_MIN_SPREAD, DepthBandRule, FaceAttribution, FaceBox,
+    attribute_face_to_person, background_weight, depth_is_distinguishable, face_oval_samples,
+    hit_test_object, sky_soft_transition,
 };
 pub use backend::{Backend, EngineError, Frame};
 pub use color::{srgb_decode, srgb_encode};
@@ -172,16 +178,18 @@ pub use makeup::{
     mix_pixel as makeup_mix_pixel, weight_at_pixel as makeup_weight_at_pixel, working_luma,
 };
 pub use manual_mask::{
-    BlendOp, CompiledMask, CompiledMasks, ComponentGeometry, ComponentId, EdgeAdjust,
+    AUTO_SELECT_DOCUMENT_SCHEMA_VERSION, AUTO_SELECT_ENGINE_VERSION, AutoCoverRef, BlendOp,
+    CompiledMask, CompiledMasks, ComponentGeometry, ComponentId, EdgeAdjust,
     MANUAL_MASK_DOCUMENT_SCHEMA_VERSION, MANUAL_MASK_ENGINE_VERSION, MANUAL_MASK_OPERATOR_VERSION,
     MANUAL_MASK_PARAM_KEYS, MANUAL_MASK_SEGMENT_VERSION, MAX_MANUAL_MASKS, MAX_MASK_COMPONENTS,
     MAX_MASK_NAME_LEN, ManualMask, ManualMaskError, ManualMaskSegment, MaskComponent, MaskId,
     RangeBinding,
 };
 pub use manual_mask_range::{
-    COLOR_RANGE_RULE_VERSION, ColorRangeRule, LUMINANCE_RANGE_RULE_VERSION, LuminanceRangeRule,
-    RANGE_GEOMETRY_VERSION, RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectBinding,
-    RangeObjectRef, build_range_coverage, color_coverage, luminance_coverage, range_binding,
+    AUTO_REGION_RULE_VERSION, AutoSelectKind, COLOR_RANGE_RULE_VERSION, ColorRangeRule,
+    LUMINANCE_RANGE_RULE_VERSION, LuminanceRangeRule, RANGE_GEOMETRY_VERSION,
+    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectBinding, RangeObjectRef,
+    build_range_coverage, color_coverage, luminance_coverage, range_binding,
 };
 pub use mix::ColorMixOps;
 pub use neighborhood::{NeighborhoodOps, SourceStages, source_stage_scratch_bytes};

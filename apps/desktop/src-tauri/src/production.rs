@@ -283,6 +283,26 @@ fn panel_specs(source: SourceKind) -> serde_json::Value {
             })
         })
         .collect();
+    // V3-14/3.1：命名蒙版的六项局部光色规格。与旧选区三项（local）分开下发，
+    // 前端据此建独立控件，按蒙版 ID 读写；key/范围/单位仍出自 core 同一份规格。
+    let mask_params: Vec<serde_json::Value> = lumicraft_core::MANUAL_MASK_PARAM_KEYS
+        .iter()
+        .map(|key| {
+            let spec = lumicraft_core::spec_for_str(key).expect("蒙版参数 key 已注册");
+            let unit = match spec.unit {
+                ParamUnit::ExposureValue => "ev",
+                _ => "offset",
+            };
+            json!({
+                "key": key,
+                "label": label_of(key),
+                "min": spec.min,
+                "max": spec.max,
+                "step": spec.step,
+                "unit": unit,
+            })
+        })
+        .collect();
     json!({
         "sourceKind": match source {
             SourceKind::Ordinary => "ordinary",
@@ -291,6 +311,7 @@ fn panel_specs(source: SourceKind) -> serde_json::Value {
         "groups": groups,
         "discs": [],
         "local": local,
+        "maskParams": mask_params,
         "lightColor": light_color_spec(),
     })
 }

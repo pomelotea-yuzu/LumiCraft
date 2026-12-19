@@ -130,3 +130,32 @@ test("规格建出 14 个具名滑块，值/复位/禁用都生效", () => {
   panel.setDisabled(false);
   assert.equal(panel.inputs.get("detail.dehaze").disabled, false);
 });
+
+test("V3-14/3.1 蒙版六项与旧选区三项分开解析，值域/单位各自来自规格", () => {
+  const spec = specOf("ordinary");
+  spec.local = [
+    { key: "exposure.ev", label: "曝光", min: -5, max: 5, step: 0.05, unit: "ev" },
+    { key: "tone.highlights", label: "高光", min: -1, max: 1, step: 0.01, unit: "offset" },
+    { key: "tone.shadows", label: "阴影", min: -1, max: 1, step: 0.01, unit: "offset" },
+  ];
+  spec.maskParams = [
+    { key: "exposure.ev", label: "曝光", min: -5, max: 5, step: 0.05, unit: "ev" },
+    { key: "tone.highlights", label: "高光", min: -1, max: 1, step: 0.01, unit: "offset" },
+    { key: "tone.shadows", label: "阴影", min: -1, max: 1, step: 0.01, unit: "offset" },
+    { key: "color.temperature", label: "色温", min: -1, max: 1, step: 0.01, unit: "offset" },
+    { key: "color.tint", label: "色调", min: -1, max: 1, step: 0.01, unit: "offset" },
+    { key: "color.saturation", label: "饱和度", min: -1, max: 1, step: 0.01, unit: "offset" },
+  ];
+  const model = panelModel(spec);
+  assert.equal(model.local.length, 3);
+  assert.equal(model.maskParams.length, 6);
+  assert.deepEqual(
+    model.maskParams.map((item) => item.key),
+    ["exposure.ev", "tone.highlights", "tone.shadows", "color.temperature", "color.tint", "color.saturation"],
+  );
+  assert.equal(model.maskParams[0].unit, "ev");
+  assert.equal(model.maskParams[3].unit, "offset");
+  assert.equal(model.maskParams[3].min, -1);
+  // 没有该字段时保持空数组，旧规格不炸。
+  assert.deepEqual(panelModel(specOf("raw")).maskParams, []);
+});

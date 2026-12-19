@@ -6,6 +6,7 @@ import {
   acceptsResult,
   allocateRepairId,
   anchorCenter,
+  borrowMaskRange,
   changeSource,
   circleShape,
   clampStrength,
@@ -49,6 +50,58 @@ test("强度钳在 0…1", () => {
   assert.equal(clampStrength(1.5), 1);
   assert.equal(clampStrength(-2), 0);
   assert.equal(clampStrength(0.4), 0.4);
+});
+
+test("V3-14/3.4 借用蒙版范围写进修复快照，原蒙版改动不影响借用值", () => {
+  const repair = newRepair({
+    id: 1,
+    kind: "point",
+    target: { kind: "point", x: 10.5, y: 10.5 },
+    targetAnchor: { x: 10, y: 10 },
+    sourceAnchor: { x: 30, y: 10 },
+  });
+  const mask = {
+    components: [
+      { enabled: true, geometry: { kind: "automatic", object_id: "person", develop_prefix: "a" } },
+      { enabled: false, geometry: { kind: "automatic", object_id: "disabled", develop_prefix: "a" } },
+      { enabled: true, geometry: { kind: "linear" } },
+    ],
+    boundary: { object_id: "boundary", develop_prefix: "a" },
+    protection: { object_id: "protect", develop_prefix: "a" },
+  };
+  const borrowed = borrowMaskRange(repair, mask);
+  assert.deepEqual(borrowed.range_refs, ["person"]);
+  assert.deepEqual(borrowed.boundary, { object_id: "boundary", develop_prefix: "a" });
+  assert.deepEqual(borrowed.protection_cover, { object_id: "protect", develop_prefix: "a" });
+  // 原修复与蒙版不被就地改动。
+  assert.deepEqual(repair.range_refs, []);
+  assert.equal(repair.boundary, undefined);
+  // 改掉原蒙版的引用，借用的快照保持旧值（独立重开）。
+  mask.boundary.object_id = "changed";
+  mask.components[0].geometry.object_id = "changed";
+  assert.equal(borrowed.boundary.object_id, "boundary");
+  assert.deepEqual(borrowed.range_refs, ["person"]);
+});
+
+test("V3-14/3.4 newRepair 支持带借用引用与边界/保护，重复引用去重", () => {
+  const repair = newRepair({
+    id: 2,
+    kind: "point",
+    target: { kind: "point", x: 1, y: 1 },
+    targetAnchor: { x: 1, y: 1 },
+    sourceAnchor: { x: 2, y: 1 },
+    rangeRefs: ["auto-a", "auto-b"],
+    boundary: { object_id: "b", develop_prefix: "p" },
+    protectionCover: { object_id: "c", develop_prefix: "p" },
+  });
+  assert.deepEqual(repair.range_refs, ["auto-a", "auto-b"]);
+  assert.deepEqual(repair.boundary, { object_id: "b", develop_prefix: "p" });
+  assert.deepEqual(repair.protection_cover, { object_id: "c", develop_prefix: "p" });
+  const again = borrowMaskRange(repair, {
+    components: [{ enabled: true, geometry: { object_id: "auto-b" } }],
+  });
+  assert.deepEqual(again.range_refs, ["auto-a", "auto-b"], "重复引用去重");
+  assert.equal(again.boundary.object_id, "b", "无新边界时保留已借用值");
 });
 
 test("点修项构造带确定锚点与来源方式", () => {

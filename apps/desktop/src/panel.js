@@ -30,7 +30,16 @@ export function panelModel(spec) {
     step: Number(item.step),
     unit: item.unit === "ev" ? "ev" : "offset",
   }));
-  return { sourceKind: String(spec.sourceKind ?? "unknown"), groups, local };
+  // V3-14/3.1：命名蒙版六项，与旧选区三项分开，按蒙版 ID 读写。
+  const maskParams = (spec.maskParams ?? []).map((item) => ({
+    key: String(item.key),
+    label: String(item.label ?? ""),
+    min: Number(item.min),
+    max: Number(item.max),
+    step: Number(item.step),
+    unit: item.unit === "ev" ? "ev" : "offset",
+  }));
+  return { sourceKind: String(spec.sourceKind ?? "unknown"), groups, local, maskParams };
 }
 
 export function itemOf(model, key) {

@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::CoverageMap;
 use crate::document::GradientEnd;
 use crate::local::{BrushStroke, MAX_LOCAL_POINTS, MAX_LOCAL_STROKES};
+use crate::manual_mask_range::AutoSelectKind;
 use crate::param::{ParamSet, SourceKind, spec_for_str};
 
 /// V3-11 写出的存档 schema：带合法 `manual_masks` 段时写 v17。
@@ -38,6 +39,12 @@ pub const MANUAL_MASK_DOCUMENT_SCHEMA_VERSION: u32 = 17;
 /// V3-11 的存档引擎标签。只标"文档带手动蒙版段"；成像语义仍归一到基础版本，
 /// 新增算子的解释版本由段自身在成像身份里追加。
 pub const MANUAL_MASK_ENGINE_VERSION: &str = "0.18.0";
+/// V3-14 写出的存档 schema：手动蒙版段含自动组成区／人物边界／保护时写 v19。
+/// 旧程序只认 ≤18，遇到含新语义的文档明确拒绝，不按旧结构误读。
+pub const AUTO_SELECT_DOCUMENT_SCHEMA_VERSION: u32 = 19;
+/// V3-14 存档引擎标签：只标"文档含自动选区语义"；成像语义仍归一到基础版本，
+/// 覆盖内容与算子版本由段自身在成像身份里追加。
+pub const AUTO_SELECT_ENGINE_VERSION: &str = "0.20.0";
 /// 段版本。未知版本先校验后拒绝，不"尽力解释"。
 pub const MANUAL_MASK_SEGMENT_VERSION: u32 = 1;
 /// 新增算子的解释版本，进实际使用阶段的成像身份。
@@ -90,6 +97,12 @@ pub enum ManualMaskError {
     EdgeRange,
     MissingRangeObject,
     RangeSourceSize,
+    /// 人物／部位组成区缺少稳定人物标识。
+    MissingPersonId,
+    /// 自动组成区的规则解释版本为 0。
+    AutoRuleVersion,
+    /// 边界／保护引用为空对象 ID。
+    EmptyAutoCover,
 }
 
 impl core::fmt::Display for ManualMaskError {
@@ -114,6 +127,9 @@ impl core::fmt::Display for ManualMaskError {
             Self::EdgeRange => "manual_mask.edge_range",
             Self::MissingRangeObject => "manual_mask.missing_range_object",
             Self::RangeSourceSize => "manual_mask.range_source_size",
+            Self::MissingPersonId => "manual_mask.missing_person_id",
+            Self::AutoRuleVersion => "manual_mask.auto_rule_version",
+            Self::EmptyAutoCover => "manual_mask.empty_auto_cover",
         };
         f.write_str(code)
     }
@@ -172,6 +188,20 @@ pub enum ComponentGeometry {
         object_id: String,
         develop_prefix: String,
     },
+    /// V3-14 自动选区组成区：主体／背景／天空／点选／深度／人物及部位。
+    /// 覆盖本体是档库固定范围对象；这里只存稳定 ID、选择种类、必要的规则摘要、
+    /// 人物归属与生成依据。选区不重做识别，个人覆盖与部位由各识别器提供。
+    Automatic {
+        object_id: String,
+        develop_prefix: String,
+        selection: AutoSelectKind,
+        /// 本片内稳定的人物标识（人物／部位区必填，其它区为空）。
+        person_id: String,
+        /// 选择规则摘要（落点／深度区间／生成依据），仅用于内容身份与追溯。
+        rule: String,
+        /// 规则解释版本，语义变化时递增。
+        rule_version: u32,
+    },
 }
 
 impl ComponentGeometry {
@@ -184,6 +214,7 @@ impl ComponentGeometry {
             Self::Brush { .. } => "brush",
             Self::ColorRange { .. } => "color_range",
             Self::LuminanceRange { .. } => "luminance_range",
+            Self::Automatic { .. } => "automatic",
         }
     }
 
@@ -197,7 +228,24 @@ impl ComponentGeometry {
             Self::ColorRange { object_id, .. } | Self::LuminanceRange { object_id, .. } => {
                 !object_id.is_empty()
             }
+            Self::Automatic { object_id, .. } => !object_id.is_empty(),
         }
+    }
+}
+
+/// 对档库固定覆盖对象的引用（V3-14 人物边界上限与保护覆盖共用）。
+/// 覆盖本体在档库，文档只存稳定 ID 与生成时的显影前缀（追溯，不进读取校验）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoCoverRef {
+    pub object_id: String,
+    pub develop_prefix: String,
+}
+
+impl AutoCoverRef {
+    #[must_use]
+    pub fn is_effective(&self) -> bool {
+        !self.object_id.is_empty()
     }
 }
 
@@ -267,6 +315,13 @@ pub struct ManualMask {
     /// 局部六项参数。零值规范为缺席。
     #[serde(default)]
     pub params: ParamSet,
+    /// V3-14 人物边界上限 P′：自动人物/部位蒙版默认限定到本人。
+    /// 求值时取 `min(W, P′)`，不与部位权重相乘（审阅 R2：软边只衰减一次）。
+    #[serde(default)]
+    pub boundary: Option<AutoCoverRef>,
+    /// V3-14 最终保护覆盖：整蒙版反选之后乘 `1 − protection`，全保护处保持原样。
+    #[serde(default)]
+    pub protection: Option<AutoCoverRef>,
 }
 
 impl ManualMask {
@@ -300,6 +355,10 @@ impl ManualMask {
         self.enabled && self.has_source()
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "组成区校验按类型展开，自动选区与旧类型共用一处顺序校验"
+    )]
     fn validate_shape(
         &self,
         extent: (u32, u32),
@@ -385,6 +444,32 @@ impl ManualMask {
                         return Err(ManualMaskError::DevelopPrefix);
                     }
                 }
+                ComponentGeometry::Automatic {
+                    object_id,
+                    develop_prefix,
+                    selection,
+                    person_id,
+                    rule_version,
+                    ..
+                } => {
+                    if object_id.is_empty() {
+                        return Err(ManualMaskError::RangeObjectId);
+                    }
+                    if develop_prefix.is_empty() {
+                        return Err(ManualMaskError::DevelopPrefix);
+                    }
+                    if *rule_version == 0 {
+                        return Err(ManualMaskError::AutoRuleVersion);
+                    }
+                    if selection.is_person_part() && person_id.is_empty() {
+                        return Err(ManualMaskError::MissingPersonId);
+                    }
+                }
+            }
+        }
+        for cover in [&self.boundary, &self.protection].into_iter().flatten() {
+            if !cover.is_effective() {
+                return Err(ManualMaskError::EmptyAutoCover);
             }
         }
         validate_strokes(&self.refine)?;
@@ -457,6 +542,19 @@ impl ManualMaskSegment {
         self.masks.is_empty()
     }
 
+    /// 段是否含 V3-14 自动选区语义（自动组成区／人物边界／保护）。
+    /// 含任一项时文档须派生到 [`AUTO_SELECT_DOCUMENT_SCHEMA_VERSION`]。
+    #[must_use]
+    pub fn has_auto_select(&self) -> bool {
+        self.masks.iter().any(|mask| {
+            mask.boundary.is_some()
+                || mask.protection.is_some()
+                || mask.components.iter().any(|component| {
+                    matches!(component.geometry, ComponentGeometry::Automatic { .. })
+                })
+        })
+    }
+
     pub fn validate(&self, extent: (u32, u32), source: SourceKind) -> Result<(), ManualMaskError> {
         if self.version != MANUAL_MASK_SEGMENT_VERSION {
             return Err(ManualMaskError::SchemaVersion);
@@ -523,6 +621,18 @@ impl ManualMaskSegment {
             }
             for (key, value) in mask.params.iter() {
                 out.push(format!("p:{}={}", key, crate::plan::canonical_value(value)));
+            }
+            if let Some(boundary) = &mask.boundary {
+                out.push(format!(
+                    "bd:{}:{}",
+                    boundary.object_id, boundary.develop_prefix
+                ));
+            }
+            if let Some(protection) = &mask.protection {
+                out.push(format!(
+                    "pt:{}:{}",
+                    protection.object_id, protection.develop_prefix
+                ));
             }
         }
         out
@@ -595,10 +705,24 @@ impl ManualMaskSegment {
                     ComponentGeometry::LuminanceRange { object_id, .. } => {
                         out.push(format!("lr:{object_id}"));
                     }
+                    ComponentGeometry::Automatic {
+                        object_id,
+                        rule_version,
+                        ..
+                    } => {
+                        // 覆盖内容由 range_binding.canonical 提供；这里只写解释版本与对象 ID。
+                        out.push(format!("au:{object_id}:{rule_version}"));
+                    }
                 }
             }
             if !mask.refine.is_empty() {
                 canonical_strokes(&mut out, &mask.refine);
+            }
+            if let Some(boundary) = &mask.boundary {
+                out.push(format!("bd:{}", boundary.object_id));
+            }
+            if let Some(protection) = &mask.protection {
+                out.push(format!("pt:{}", protection.object_id));
             }
             for key in MANUAL_MASK_PARAM_KEYS {
                 let value = mask.param(key);
@@ -650,6 +774,19 @@ fn canonical_geometry(out: &mut Vec<String>, geometry: &ComponentGeometry) {
             develop_prefix,
         } => {
             out.push(format!("g:range:{object_id}:{develop_prefix}"));
+        }
+        ComponentGeometry::Automatic {
+            object_id,
+            develop_prefix,
+            selection,
+            person_id,
+            rule,
+            rule_version,
+        } => {
+            out.push(format!(
+                "g:auto:{object_id}:{develop_prefix}:{}:{person_id}:{rule}:{rule_version}",
+                selection.as_str()
+            ));
         }
     }
 }
@@ -735,6 +872,10 @@ pub struct CompiledMask {
     refine: Vec<BrushStroke>,
     inverted: bool,
     params: ParamSet,
+    /// 人物边界上限 P′ 在 ranges 中的索引；缺对象时整张蒙版旁路。
+    boundary: Option<usize>,
+    /// 最终保护覆盖在 ranges 中的索引；缺对象时整张蒙版旁路。
+    protection: Option<usize>,
     /// 有启用且有效的组成区（有效结果恰为零也算有来源，可反选得补集）。
     has_base_source: bool,
     /// 绑定缺失或校验失败时整张蒙版旁路；消费者（局部光色／LUT）一起旁路（审阅 R3）。
@@ -768,6 +909,8 @@ enum CompiledComponentGeometry {
     Brush(Vec<BrushStroke>),
     /// 固定覆盖对象：求值时从 CompiledMasks.ranges 按索引取值。
     Range(usize),
+    /// V3-14 自动选区覆盖：与 Range 同语义，仅种类不同（边界/保护在蒙版级另处理）。
+    Automatic(usize),
 }
 
 impl CompiledComponentGeometry {
@@ -782,7 +925,7 @@ impl CompiledComponentGeometry {
             } => crate::local::radial_weight(*center, *radius_x, *radius_y, *feather, x, y),
             Self::Lasso { points, feather } => lasso_weight(points, *feather, x, y),
             Self::Brush(strokes) => crate::local::compose_strokes(strokes, x, y),
-            Self::Range(index) => ranges
+            Self::Range(index) | Self::Automatic(index) => ranges
                 .get(*index)
                 .map_or(0.0, |coverage| coverage.weight_at(x, y)),
         }
@@ -931,11 +1074,22 @@ impl CompiledMask {
         let base = self.base_weight(x, y, ranges);
         let edged = self.apply_edge(base, x, y, ranges);
         let refined = crate::local::compose_strokes_from(edged, &self.refine, x, y);
-        let final_weight = refined.clamp(0.0, 1.0);
-        if self.inverted {
+        // V3-14：人物边界 P′ 用 min 而非相乘，避免半透明软边被重复衰减
+        // （审阅 R2：人物边缘与部位均为 0.5 时仍得 0.5）。
+        let limited = match self.boundary.and_then(|i| ranges.get(i)) {
+            Some(coverage) => refined.min(coverage.weight_at(x, y)),
+            None => refined,
+        };
+        let final_weight = limited.clamp(0.0, 1.0);
+        let weighed = if self.inverted {
             1.0 - final_weight
         } else {
             final_weight
+        };
+        // V3-14：最终保护在反选之后乘 (1−protection)，全保护处恒为 0。
+        match self.protection.and_then(|i| ranges.get(i)) {
+            Some(coverage) => weighed * (1.0 - coverage.weight_at(x, y)),
+            None => weighed,
         }
     }
 
@@ -1073,6 +1227,14 @@ fn compile_mask(mask: &ManualMask, ranges: &[RangeBinding]) -> CompiledMask {
                     CompiledComponentGeometry::Range(usize::MAX)
                 }
             }
+            ComponentGeometry::Automatic { object_id, .. } => {
+                if let Some(index) = ranges.iter().position(|r| r.object_id == *object_id) {
+                    CompiledComponentGeometry::Automatic(index)
+                } else {
+                    broken = true;
+                    CompiledComponentGeometry::Automatic(usize::MAX)
+                }
+            }
         };
         components.push(CompiledComponent {
             blend: component.blend,
@@ -1080,6 +1242,20 @@ fn compile_mask(mask: &ManualMask, ranges: &[RangeBinding]) -> CompiledMask {
             geometry,
         });
     }
+    let mut resolve_cover = |cover: &Option<AutoCoverRef>| -> Option<usize> {
+        let reference = cover.as_ref()?;
+        if let Some(index) = ranges
+            .iter()
+            .position(|r| r.object_id == reference.object_id)
+        {
+            Some(index)
+        } else {
+            broken = true;
+            Some(usize::MAX)
+        }
+    };
+    let boundary = resolve_cover(&mask.boundary);
+    let protection = resolve_cover(&mask.protection);
     CompiledMask {
         id: mask.id,
         components,
@@ -1087,6 +1263,8 @@ fn compile_mask(mask: &ManualMask, ranges: &[RangeBinding]) -> CompiledMask {
         refine: mask.refine.clone(),
         inverted: mask.inverted,
         params: mask.params.clone(),
+        boundary,
+        protection,
         has_base_source,
         broken,
     }
@@ -1095,6 +1273,7 @@ fn compile_mask(mask: &ManualMask, ranges: &[RangeBinding]) -> CompiledMask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manual_mask_range::RangeKind;
     use crate::param::{ParamValue, SourceKind};
 
     fn point(x: f32, y: f32) -> GradientEnd {
@@ -1124,6 +1303,8 @@ mod tests {
             refine: Vec::new(),
             inverted: false,
             params: ParamSet::new(),
+            boundary: None,
+            protection: None,
         }
     }
 
@@ -1320,5 +1501,185 @@ mod tests {
         let seg = ManualMaskSegment::new(vec![m]);
         let w_neutral = compiled(&seg).weight_at(0, 5.0, 0.0);
         assert!((w_neutral - 0.5).abs() < 1e-5);
+    }
+
+    fn coverage_binding(object_id: &str, samples: Vec<f32>) -> RangeBinding {
+        let reference = crate::manual_mask_range::RangeObjectRef {
+            object_id: object_id.to_string(),
+            kind: RangeKind::Auto(crate::manual_mask_range::AutoSelectKind::Hair),
+            schema: crate::RANGE_OBJECT_SCHEMA_VERSION,
+            source_hex: "ab".to_string(),
+            source_size: (2, 1),
+            rect: crate::analysis::CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 1,
+            },
+            width: 2,
+            height: 1,
+            content_id: String::new(),
+            geometry_interpretation: crate::RANGE_GEOMETRY_VERSION,
+            object_version: crate::AUTO_REGION_RULE_VERSION,
+        };
+        let coverage =
+            crate::manual_mask_range::build_range_coverage(&reference, 2, 1, samples.into())
+                .unwrap();
+        RangeBinding {
+            object_id: object_id.to_string(),
+            coverage,
+        }
+    }
+
+    fn automatic_component(object_id: &str, person_id: &str) -> MaskComponent {
+        MaskComponent {
+            id: 1,
+            enabled: true,
+            blend: BlendOp::Add,
+            inverted: false,
+            geometry: ComponentGeometry::Automatic {
+                object_id: object_id.to_string(),
+                develop_prefix: "dev".to_string(),
+                selection: crate::AutoSelectKind::Hair,
+                person_id: person_id.to_string(),
+                rule: "hair-v1".to_string(),
+                rule_version: crate::AUTO_REGION_RULE_VERSION,
+            },
+        }
+    }
+
+    #[test]
+    fn automatic_mask_reads_coverage_from_binding() {
+        // 自动区覆盖来自注入的 range binding；两处入口共用同一求值器。
+        let seg = ManualMaskSegment::new(vec![mask(1, vec![automatic_component("hair", "p1")])]);
+        let ranges = vec![coverage_binding("hair", vec![0.25, 0.75])];
+        let masks = CompiledMasks::compile(Some(&seg), &ranges);
+        // 源像素中心采样（0.5 与 1.5）对应两列样点。
+        assert_eq!(masks.weight_at(0, 0.5, 0.0), 0.25);
+        assert_eq!(masks.weight_at(0, 1.5, 0.0), 0.75);
+        // 显示用汇总走同一求值器。
+        assert_eq!(masks.final_weight_at(0.5, 0.0), 0.25);
+    }
+
+    #[test]
+    fn automatic_mask_missing_binding_bypasses_whole_mask() {
+        let seg = ManualMaskSegment::new(vec![mask(1, vec![automatic_component("hair", "p1")])]);
+        let masks = CompiledMasks::compile(Some(&seg), &[]);
+        assert!(masks.iter().next().unwrap().is_broken());
+        assert_eq!(masks.weight_at(0, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn boundary_uses_min_not_multiply_for_half_coverage() {
+        // 审阅 R2：人物边界与部位均为 0.5，未修边时结果仍为 0.5（min），不是 0.25。
+        let mut m = mask(1, vec![automatic_component("hair", "p1")]);
+        m.boundary = Some(AutoCoverRef {
+            object_id: "boundary".to_string(),
+            develop_prefix: "dev".to_string(),
+        });
+        let seg = ManualMaskSegment::new(vec![m]);
+        let ranges = vec![
+            coverage_binding("hair", vec![0.5, 0.5]),
+            coverage_binding("boundary", vec![0.5, 0.5]),
+        ];
+        let masks = CompiledMasks::compile(Some(&seg), &ranges);
+        assert_eq!(masks.weight_at(0, 0.0, 0.0), 0.5, "半覆盖软边只衰减一次");
+    }
+
+    #[test]
+    fn boundary_limits_outside_weight() {
+        let mut m = mask(1, vec![automatic_component("hair", "p1")]);
+        m.boundary = Some(AutoCoverRef {
+            object_id: "boundary".to_string(),
+            develop_prefix: "dev".to_string(),
+        });
+        let seg = ManualMaskSegment::new(vec![m]);
+        // 部位覆盖 0.9，人物边界 0.2 → min 得 0.2。
+        let ranges = vec![
+            coverage_binding("hair", vec![0.9, 0.9]),
+            coverage_binding("boundary", vec![0.2, 0.2]),
+        ];
+        let masks = CompiledMasks::compile(Some(&seg), &ranges);
+        assert_eq!(masks.weight_at(0, 0.0, 0.0), 0.2);
+    }
+
+    #[test]
+    fn protection_applies_after_invert_at_half() {
+        // spec：半透明发丝点反选后 0.5，一半保护 → 0.5*(1−0.5)=0.25。
+        let mut m = mask(1, vec![automatic_component("hair", "p1")]);
+        m.inverted = true;
+        m.protection = Some(AutoCoverRef {
+            object_id: "protect".to_string(),
+            develop_prefix: "dev".to_string(),
+        });
+        let seg = ManualMaskSegment::new(vec![m]);
+        let ranges = vec![
+            coverage_binding("hair", vec![0.5, 0.5]),
+            coverage_binding("protect", vec![0.5, 0.5]),
+        ];
+        let masks = CompiledMasks::compile(Some(&seg), &ranges);
+        assert_eq!(masks.weight_at(0, 0.0, 0.0), 0.25, "反选后保护相乘");
+    }
+
+    #[test]
+    fn full_protection_zeroes_weight() {
+        let mut m = mask(1, vec![automatic_component("hair", "p1")]);
+        m.protection = Some(AutoCoverRef {
+            object_id: "protect".to_string(),
+            develop_prefix: "dev".to_string(),
+        });
+        let seg = ManualMaskSegment::new(vec![m]);
+        let ranges = vec![
+            coverage_binding("hair", vec![0.9, 0.9]),
+            coverage_binding("protect", vec![1.0, 1.0]),
+        ];
+        let masks = CompiledMasks::compile(Some(&seg), &ranges);
+        assert_eq!(masks.weight_at(0, 0.0, 0.0), 0.0, "全保护处保持原样");
+    }
+
+    #[test]
+    fn missing_boundary_or_protection_bypasses_mask() {
+        let mut m = mask(1, vec![automatic_component("hair", "p1")]);
+        m.boundary = Some(AutoCoverRef {
+            object_id: "missing-boundary".to_string(),
+            develop_prefix: "dev".to_string(),
+        });
+        let seg = ManualMaskSegment::new(vec![m]);
+        let ranges = vec![coverage_binding("hair", vec![0.9, 0.9])];
+        let masks = CompiledMasks::compile(Some(&seg), &ranges);
+        assert!(masks.iter().next().unwrap().is_broken(), "坏边界整张旁路");
+    }
+
+    #[test]
+    fn automatic_component_requires_person_id() {
+        let component = automatic_component("hair", "");
+        let mut m = mask(1, vec![component]);
+        m.components[0].geometry = ComponentGeometry::Automatic {
+            object_id: "hair".to_string(),
+            develop_prefix: "dev".to_string(),
+            selection: crate::AutoSelectKind::Hair,
+            person_id: String::new(),
+            rule: "hair-v1".to_string(),
+            rule_version: crate::AUTO_REGION_RULE_VERSION,
+        };
+        assert_eq!(
+            m.validate_shape((100, 100), SourceKind::Ordinary),
+            Err(ManualMaskError::MissingPersonId)
+        );
+    }
+
+    #[test]
+    fn has_auto_select_detects_automatic_semantics() {
+        let manual = ManualMaskSegment::new(vec![mask(1, vec![linear_component(1)])]);
+        assert!(!manual.has_auto_select());
+        let automatic =
+            ManualMaskSegment::new(vec![mask(1, vec![automatic_component("hair", "p1")])]);
+        assert!(automatic.has_auto_select());
+        let mut with_boundary = ManualMaskSegment::new(vec![mask(1, vec![linear_component(1)])]);
+        with_boundary.masks[0].boundary = Some(AutoCoverRef {
+            object_id: "b".to_string(),
+            develop_prefix: "d".to_string(),
+        });
+        assert!(with_boundary.has_auto_select());
     }
 }

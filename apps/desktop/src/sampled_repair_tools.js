@@ -119,6 +119,9 @@ export function newRepair({
   sourceAnchor,
   auto = true,
   strength = 1,
+  rangeRefs = [],
+  boundary = null,
+  protectionCover = null,
 }) {
   if (!TOOL_KINDS[kind]) throw new Error("unknown repair kind");
   return {
@@ -133,8 +136,31 @@ export function newRepair({
     target_anchor: anchorCenter(targetAnchor),
     source_anchor: anchorCenter(sourceAnchor),
     source_mode: sourceMode(auto),
-    range_refs: [],
+    range_refs: [...rangeRefs],
+    ...(boundary ? { boundary } : {}),
+    ...(protectionCover ? { protection_cover: protectionCover } : {}),
   };
+}
+
+/**
+ * V3-14/3.4：从命名蒙版借用自动范围到一处取样修复（复制不可变对象引用，不复制笔迹）。
+ * 借来的范围、人物边界上限与最终保护覆盖写进修复快照，原蒙版之后重算或删除都不影响这里。
+ * 只取指向固定范围对象（object_id）的启用组件与 boundary/protection；无引用时保持原样。
+ */
+export function borrowMaskRange(repair, mask) {
+  if (!repair || !mask) return repair;
+  const refs = [];
+  for (const component of mask.components ?? []) {
+    if (component.enabled === false) continue;
+    const objectId = component.geometry?.object_id;
+    if (objectId) refs.push(objectId);
+  }
+  const copy = { ...repair, range_refs: [...new Set([...(repair.range_refs ?? []), ...refs])] };
+  const boundary = mask.boundary?.object_id ? { ...mask.boundary } : null;
+  const protection = mask.protection?.object_id ? { ...mask.protection } : null;
+  if (boundary) copy.boundary = boundary;
+  if (protection) copy.protection_cover = protection;
+  return copy;
 }
 
 /** 按 ID 替换一项（不改顺序）；找不到返回 false。 */

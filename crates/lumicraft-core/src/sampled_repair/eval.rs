@@ -87,6 +87,20 @@ impl<'a> RangeLookup<'a> {
             .find(|(id, _)| *id == object_id)
             .map_or(0.0, |(_, coverage)| coverage.weight_at(x, y))
     }
+
+    /// 按 `object_id` 取绑定序号；与 `weight` 同源，边界/保护覆盖据此在求值时取图。
+    #[must_use]
+    fn index_of(&self, object_id: &str) -> Option<usize> {
+        self.bindings.iter().position(|(id, _)| *id == object_id)
+    }
+
+    /// 按绑定序号取覆盖权重；序号来自 `index_of`，越界返回零（编译期已标旁路）。
+    #[must_use]
+    fn coverage_at(&self, index: usize, x: f32, y: f32) -> f32 {
+        self.bindings
+            .get(index)
+            .map_or(0.0, |(_, coverage)| coverage.weight_at(x, y))
+    }
 }
 
 fn component_weight(component: &MaskComponent, x: f32, y: f32, ranges: &RangeLookup<'_>) -> f32 {
@@ -107,7 +121,8 @@ fn component_weight(component: &MaskComponent, x: f32, y: f32, ranges: &RangeLoo
             crate::local::compose_strokes(strokes, x, y)
         }
         crate::manual_mask::ComponentGeometry::ColorRange { object_id, .. }
-        | crate::manual_mask::ComponentGeometry::LuminanceRange { object_id, .. } => {
+        | crate::manual_mask::ComponentGeometry::LuminanceRange { object_id, .. }
+        | crate::manual_mask::ComponentGeometry::Automatic { object_id, .. } => {
             ranges.weight(object_id, x, y)
         }
     };
@@ -347,6 +362,9 @@ struct CompiledRepair {
     target: RepairShape,
     target_refine: CoverageRefine,
     protection: Option<crate::sampled_repair::Protection>,
+    /// V3-14：人物边界上限 P′ 与最终保护覆盖在 ranges 中的索引；缺对象整项旁路。
+    boundary: Option<usize>,
+    protection_cover: Option<usize>,
     target_anchor: GradientEnd,
     source_anchor: GradientEnd,
     /// 边界光色补偿量（线性 RGB，已限幅）；仿制不用。
@@ -535,7 +553,19 @@ fn apply_sampled(
     let protection = repair.protection.as_ref().map_or(0.0, |p| {
         coverage_weight(&p.shape, &p.refine, px, py, &resolver.ranges)
     });
-    let weight = target * (1.0 - protection.clamp(0.0, 1.0)) * repair.strength;
+    // V3-14：人物边界 P′ 以 min 限定目标（审阅 R2：半覆盖 0.5 不衰减成 0.25），
+    // 最终保护覆盖在整项之后乘 (1−protection)，全保护处原样。
+    let limited = match repair.boundary {
+        Some(index) => target.min(resolver.ranges.coverage_at(index, px, py)),
+        None => target,
+    };
+    let cover = repair
+        .protection_cover
+        .map_or(0.0, |index| resolver.ranges.coverage_at(index, px, py));
+    let weight = limited
+        * (1.0 - protection.clamp(0.0, 1.0))
+        * (1.0 - cover.clamp(0.0, 1.0))
+        * repair.strength;
     if weight <= 0.0 {
         return;
     }
@@ -562,12 +592,24 @@ fn compile_repair(
     repair: &SampledRepair,
     ranges: &RangeLookup<'_>,
 ) -> CompiledRepair {
-    let complete = repair.range_refs.iter().all(|id| ranges.contains(id))
+    let mut complete = repair.range_refs.iter().all(|id| ranges.contains(id))
         && components_complete(&repair.target, ranges)
         && repair
             .protection
             .as_ref()
             .is_none_or(|p| components_complete(&p.shape, ranges));
+    // V3-14：边界与最终保护覆盖须能在 ranges 中按 object_id 找到；缺失整项旁路。
+    let mut resolve_cover = |cover: &Option<crate::sampled_repair::AutoCoverRef>| -> Option<usize> {
+        let reference = cover.as_ref()?;
+        if let Some(index) = ranges.index_of(&reference.object_id) {
+            Some(index)
+        } else {
+            complete = false;
+            Some(usize::MAX)
+        }
+    };
+    let boundary = resolve_cover(&repair.boundary);
+    let protection_cover = resolve_cover(&repair.protection_cover);
     let source_anchor = if repair.source_mode == SourceMode::Auto {
         find_source(image, repair, ranges).unwrap_or(repair.source_anchor)
     } else {
@@ -585,6 +627,8 @@ fn compile_repair(
         target: repair.target.clone(),
         target_refine: repair.target_refine.clone(),
         protection: repair.protection.clone(),
+        boundary,
+        protection_cover,
         target_anchor: repair.target_anchor,
         source_anchor,
         delta,
@@ -795,6 +839,7 @@ mod tests {
     use crate::document::GradientEnd;
     use crate::manual_mask::EdgeAdjust;
     use crate::work::WorkingImage;
+    use crate::{AutoCoverRef, SAMPLED_REPAIR_OPERATOR_VERSION};
 
     fn identity() -> fn(&mut [f32; 3]) {
         |_: &mut [f32; 3]| {}
@@ -864,5 +909,114 @@ mod tests {
         let apply = identity();
         let (_, valid) = sample_b_bilinear(&image, GradientEnd { x: 10.5, y: 10.5 }, &apply);
         assert_eq!(valid, 0.0);
+    }
+
+    /// 全幅常量覆盖绑定：便于在已知权重点核对边界/保护语义。
+    fn constant_binding(object_id: &str, value: f32) -> RangeBinding {
+        let reference = crate::manual_mask_range::RangeObjectRef {
+            object_id: object_id.to_string(),
+            kind: crate::manual_mask_range::RangeKind::Auto(
+                crate::manual_mask_range::AutoSelectKind::Body,
+            ),
+            schema: crate::RANGE_OBJECT_SCHEMA_VERSION,
+            source_hex: "ab".to_string(),
+            source_size: (40, 40),
+            rect: crate::analysis::CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: 40,
+                y1: 40,
+            },
+            width: 40,
+            height: 40,
+            content_id: String::new(),
+            geometry_interpretation: crate::RANGE_GEOMETRY_VERSION,
+            object_version: crate::AUTO_REGION_RULE_VERSION,
+        };
+        let samples = vec![value; 40 * 40];
+        let coverage =
+            crate::manual_mask_range::build_range_coverage(&reference, 40, 40, samples.into())
+                .unwrap();
+        RangeBinding {
+            object_id: object_id.to_string(),
+            coverage,
+        }
+    }
+
+    fn area_repair(boundary: Option<&str>, cover: Option<&str>) -> SampledRepair {
+        let cover_ref = |id: &str| AutoCoverRef {
+            object_id: id.to_string(),
+            develop_prefix: "dev".to_string(),
+        };
+        SampledRepair {
+            id: 1,
+            kind: RepairKind::Area,
+            enabled: true,
+            strength: 1.0,
+            algorithm_version: SAMPLED_REPAIR_OPERATOR_VERSION,
+            target: RepairShape::Circle {
+                center: GradientEnd { x: 20.5, y: 20.5 },
+                radius: 10.0,
+                feather: 0.0,
+            },
+            target_refine: CoverageRefine::default(),
+            protection: None,
+            boundary: boundary.map(cover_ref),
+            protection_cover: cover.map(cover_ref),
+            target_anchor: GradientEnd { x: 20.5, y: 20.5 },
+            source_anchor: GradientEnd { x: 35.5, y: 20.5 },
+            source_mode: SourceMode::Manual,
+            range_refs: Vec::new(),
+        }
+    }
+
+    /// 两处入口软边一致：人物边界 0.5 + 目标 1.0 时取 min 得 0.5，不是相乘得 0.5×0.5。
+    /// 用修复混入来源色（0.0）的比例反推权重：min 得 0.5 → 输出 0.5；相乘得 0.25 → 0.75。
+    #[test]
+    fn boundary_uses_min_not_multiply_for_half_coverage() {
+        let image = flat(40, 40, 0.0);
+        let repair = area_repair(Some("boundary"), None);
+        let bindings = vec![constant_binding("boundary", 0.5)];
+        let resolver = SampledRepairResolver::new(&image, Some(&segment_of(repair)), &bindings);
+        assert!(!resolver.is_empty(), "边界对象齐全时不应整项旁路");
+        let apply = identity();
+        // 中心点目标形状权重为 1，边界覆盖 0.5 → min 后 0.5；来源色 0.0，输出 1−0.5=0.5。
+        let out = resolver.color_at(20, 20, [1.0, 1.0, 1.0], &apply);
+        assert!(
+            (out[0] - 0.5).abs() < 1e-6,
+            "半覆盖边界应取 min 得权重 0.5，实际 {out:?}"
+        );
+    }
+
+    #[test]
+    fn protection_cover_zeroes_weight_at_full_protection() {
+        let image = flat(40, 40, 0.0);
+        let repair = area_repair(None, Some("protect"));
+        let bindings = vec![constant_binding("protect", 1.0)];
+        let resolver = SampledRepairResolver::new(&image, Some(&segment_of(repair)), &bindings);
+        let apply = identity();
+        let out = resolver.color_at(20, 20, [1.0, 1.0, 1.0], &apply);
+        assert!(
+            (out[0] - 1.0).abs() < 1e-6,
+            "全保护处应保持原样（权重 0），实际 {out:?}"
+        );
+    }
+
+    #[test]
+    fn missing_boundary_or_cover_bypasses_whole_repair() {
+        let image = flat(40, 40, 0.0);
+        let repair = area_repair(Some("missing"), None);
+        let bindings: Vec<RangeBinding> = Vec::new();
+        let resolver = SampledRepairResolver::new(&image, Some(&segment_of(repair)), &bindings);
+        let apply = identity();
+        let out = resolver.color_at(20, 20, [1.0, 1.0, 1.0], &apply);
+        assert!((out[0] - 1.0).abs() < 1e-6, "旁路不得改动像素");
+    }
+
+    fn segment_of(repair: SampledRepair) -> SampledRepairSegment {
+        SampledRepairSegment {
+            version: crate::SAMPLED_REPAIR_SEGMENT_VERSION,
+            items: vec![RepairEntry::Sampled(repair)],
+        }
     }
 }

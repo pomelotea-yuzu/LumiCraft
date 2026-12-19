@@ -60,6 +60,8 @@ fn point_repair(
         },
         target_refine: CoverageRefine::default(),
         protection: None,
+        boundary: None,
+        protection_cover: None,
         target_anchor: GradientEnd { x: cx, y: cy },
         source_anchor: GradientEnd { x: sx, y: sy },
         source_mode: SourceMode::Manual,

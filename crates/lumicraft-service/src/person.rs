@@ -22,8 +22,8 @@ use crate::archive::StoredPersonMask;
 use crate::budget::{BudgetKind, BudgetLease};
 use crate::{EditorService, ServiceError, TaskClass, TaskPriority, lock};
 
-/// 首版只支持单人照片；供应者不得返回第二个可确认候选。
-const MAX_CANDIDATES: u32 = 1;
+/// V3-14 · 逐人候选上限（有界，不随照片人数无限增长）；脸↔人归属与逐人分区在此上限内工作。
+const MAX_CANDIDATES: u32 = 8;
 const MAX_PROXY_EDGE: u32 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -728,10 +728,8 @@ impl EditorService {
             drop(proxy_lease);
             return Err(ServiceError::Fault("person.no_person"));
         }
-        if raw.len() > 1 {
-            drop(proxy_lease);
-            return Err(ServiceError::Fault("person.multiple_people"));
-        }
+        // V3-14 · 2.5：逐实例保留候选，多实例不再整体拒绝。旧调用（肤质/美妆）
+        // 仍按 handle 确认其中一人，不改其单人语义；脸归属与逐人分区另在后续接。
         let mut leases = vec![proxy_lease];
         let mut candidates = Vec::with_capacity(raw.len());
         for candidate in raw {
@@ -957,6 +955,29 @@ impl EditorService {
             region_id,
             revision: saved.revision,
         })
+    }
+
+    /// V3-14 · 供脸↔人归属读取当前代次的人物覆盖（按候选序号）。
+    /// 只暴露只读覆盖引用，不改槽、不进存档；代次/激活失效时返回空集避免误归属。
+    pub(crate) fn current_person_coverages(&self) -> Vec<Arc<CoverageMap>> {
+        let Ok(state) = lock(&self.state) else {
+            return Vec::new();
+        };
+        let Ok(slot) = lock(&self.person_slot) else {
+            return Vec::new();
+        };
+        let Some(set) = slot.candidates.as_ref() else {
+            return Vec::new();
+        };
+        if set.ticket.activation != state.activation_id
+            || set.ticket.generation != state.analysis.generation
+        {
+            return Vec::new();
+        }
+        set.candidates
+            .iter()
+            .map(|candidate| Arc::new(candidate.coverage.clone()))
+            .collect()
     }
 
     /// 供定向测试注入合成供应者；产品构建没有安装者。

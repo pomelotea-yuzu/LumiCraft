@@ -168,10 +168,10 @@ fn confirm_persists_typed_object_and_survives_reopen() {
 }
 
 #[test]
-fn single_person_scope_rejects_none_multiple_and_invalid() {
+fn single_person_scope_rejects_none_and_invalid() {
+    // V3-14 · 2.5：多实例不再整体拒绝，另有多人候选测试覆盖。
     let cases = [
         (DetectionMode::None, "person.no_person"),
-        (DetectionMode::Multiple, "person.multiple_people"),
         (DetectionMode::Invalid, "person.invalid_mask"),
     ];
     for (index, (mode, expected)) in cases.into_iter().enumerate() {
@@ -191,6 +191,39 @@ fn single_person_scope_rejects_none_multiple_and_invalid() {
             "拒绝分支不得留下可确认候选"
         );
     }
+}
+
+#[test]
+fn multiple_people_yield_distinct_candidates_and_confirm_by_handle() {
+    // 两人分站画面：各实例独立候选，用 handle 分别确认，落点/归属不与另一侧串。
+    let root = dir("multi");
+    let service = service_with_mode(&root, DetectionMode::Multiple);
+    let detection = service.request_person_candidates().unwrap();
+    assert_eq!(detection.candidates.len(), 2, "多实例应给出两个候选");
+    assert_ne!(
+        detection.candidates[0].handle, detection.candidates[1].handle,
+        "两人须有不同 handle"
+    );
+    // 确认其中一人只建一个区，另一人的候选仍在。
+    let first = service
+        .confirm_person(&detection.candidates[0].handle, 1.0)
+        .unwrap();
+    let document = service.document().unwrap();
+    assert_eq!(document.local_regions.len(), 1, "一次确认只建一个人物区");
+    assert!(first.object_id.starts_with("pm-"));
+    // 旧入口保持单人语义：重新识别后按 handle 可改选另一人（替换同一人区），
+    // 不整体拒绝多人。逐人独立命名蒙版由任务 2.6 在此候选基础上建立。
+    let again = service.request_person_candidates().unwrap();
+    assert_eq!(again.candidates.len(), 2);
+    let second = service
+        .confirm_person(&again.candidates[1].handle, 0.5)
+        .unwrap();
+    assert_ne!(second.object_id, first.object_id);
+    assert_eq!(
+        service.document().unwrap().local_regions.len(),
+        1,
+        "旧入口仍是单人区"
+    );
 }
 
 /// 本机真人样片探针；不入库、不默认运行。用 `LUMICRAFT_PERSON_SAMPLE` 指定单人照。

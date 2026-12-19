@@ -671,11 +671,26 @@ impl EditorService {
                 Ok(SyncPrepareOutcome::Ready(prepared)) => {
                     match self.sync_commit_target_inner(&prepared) {
                         Ok((outcome, undo)) => {
-                            if let Some(undo) = undo
-                                && let Ok(mut slot) = lock(&self.sync)
-                                && let Some(active) = slot.as_mut().filter(|a| a.job.id == id)
-                            {
-                                active.undo_entries.push(undo);
+                            if let Some(undo) = undo {
+                                // R3：凭据逐行落档，不待批末；中途停止／崩溃重开后仍可一次撤销。
+                                // push 后释放 sync 锁再写档，避免持锁调用档库。
+                                let persisted = lock(&self.sync).ok().and_then(|mut slot| {
+                                    let active = slot.as_mut().filter(|a| a.job.id == id)?;
+                                    active.undo_entries.push(undo);
+                                    Some((
+                                        active.undo_entries.clone(),
+                                        active.job.source.sha256.clone(),
+                                        active.job.workspace_id.clone(),
+                                    ))
+                                });
+                                if let Some((entries, sha, workspace)) = persisted {
+                                    self.persist_sync_undo_entries(
+                                        &format!("sync-{id}"),
+                                        &sha,
+                                        &workspace,
+                                        &entries,
+                                    );
+                                }
                             }
                             outcome
                         }
@@ -1072,6 +1087,29 @@ impl EditorService {
         Ok(())
     }
 
+    /// 把累积的撤销凭据按同一批次写档（同 `batch_id` 幂等覆盖）。
+    /// V3-14/4.5（审阅 R3）：每行成功即调用，批末再兜底一次；写档失败不伪装成功。
+    fn persist_sync_undo_entries(
+        &self,
+        batch_id: &str,
+        source_sha256: &str,
+        workspace_id: &str,
+        entries: &[crate::archive::UndoEntry],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(archive) = self.archive_handle() {
+            let record = crate::archive::SyncUndoRecord {
+                batch_id: batch_id.to_string(),
+                source_sha256: source_sha256.to_string(),
+                workspace_id: workspace_id.to_string(),
+                entries: entries.to_vec(),
+            };
+            let _ = archive.put_sync_undo(&record);
+        }
+    }
+
     fn sync_finish(&self, id: u64) -> Result<SyncBatch, ServiceError> {
         let mut slot = lock(&self.sync)?;
         if slot.as_ref().is_none_or(|a| a.job.id != id) {
@@ -1079,18 +1117,13 @@ impl EditorService {
         }
         let mut active = slot.take().ok_or(ServiceError::Stale("sync_job"))?;
         active.batch.done = true;
-        // V3-10：有成功写入才落撤销凭据；写档失败不伪装成功，但批次结果本身有效。
-        if !active.undo_entries.is_empty()
-            && let Some(archive) = self.archive_handle()
-        {
-            let record = crate::archive::SyncUndoRecord {
-                batch_id: format!("sync-{}", active.job.id),
-                source_sha256: active.job.source.sha256.clone(),
-                workspace_id: active.job.workspace_id.clone(),
-                entries: active.undo_entries.clone(),
-            };
-            let _ = archive.put_sync_undo(&record);
-        }
+        // 逐行已写档；这里兜底覆盖一次，保证凭据与最终累积一致。
+        self.persist_sync_undo_entries(
+            &format!("sync-{id}"),
+            &active.job.source.sha256,
+            &active.job.workspace_id,
+            &active.undo_entries,
+        );
         if let Ok(mut last) = self.last_sync.lock() {
             *last = Some(active.batch.clone());
         }

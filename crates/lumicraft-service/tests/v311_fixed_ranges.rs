@@ -63,6 +63,8 @@ fn range_segment(object_id: &str, develop_prefix: &str) -> ManualMaskSegment {
         refine: Vec::new(),
         inverted: false,
         params: ParamSet::new(),
+        boundary: None,
+        protection: None,
     }])
 }
 

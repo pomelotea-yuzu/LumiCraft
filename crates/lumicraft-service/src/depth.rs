@@ -19,14 +19,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lumicraft_core::{
-    ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageRect, DEPTH_OBJECT_VERSION, DepthObjectRef,
-    LENS_OPERATOR_VERSION, LensBlurSlot, RenderPlan, RenderTarget,
+    ANALYSIS_SPEC_VERSION, AUTO_REGION_RULE_VERSION, AnalysisRequestKey, AutoSelectKind,
+    CoverageRect, DEPTH_OBJECT_VERSION, DepthBandRule, DepthObjectRef, LENS_OPERATOR_VERSION,
+    LensBlurSlot, RANGE_GEOMETRY_VERSION, RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef,
+    RenderPlan, RenderTarget, depth_is_distinguishable,
 };
 use serde::Serialize;
 
 use crate::analysis::{self, AnalysisDecision, AnalysisTicket as SlotTicket};
+use crate::archive::StoredRangeObject;
 use crate::budget::{BudgetKind, BudgetLease};
 use crate::error::ServiceError;
+use crate::manual_mask_range::RangeConfirmWire;
 use crate::person::ProxyImage;
 use crate::{EditorService, TaskClass, TaskPriority, lock};
 
@@ -731,6 +735,142 @@ impl EditorService {
         let token = self.begin_gesture()?;
         self.draft_apply(token, &[crate::EditPatch::LensBlur(Some(slot))])?;
         self.draft_commit(token)
+    }
+
+    /// V3-14 · 2.4：把当前深度候选按相对逆深度区间确认成**自动选区覆盖对象**
+    /// （`auto_depth`），供调用方挂到 `ComponentGeometry::Automatic`，不改文档。
+    ///
+    /// 区间规则来自用户取样的远近两端与软过渡；只作用于本片相对逆深度，不写米数、
+    /// 不改镜头虚化。近常量输入或近乎全无效的结果拒绝，不能生成整张或空范围。
+    /// 深度栅格 `raw.rect`（等比适配后的有效带）映射回源 S 全幅；带外/无效格权重恒 0。
+    ///
+    /// # Errors
+    /// 候选过期、深度不可区分、区间规则无效、无档库或写失败。
+    #[allow(clippy::too_many_lines)]
+    pub fn confirm_depth_range_candidate(
+        &self,
+        rule: DepthBandRule,
+        seen: Option<&str>,
+    ) -> Result<RangeConfirmWire, ServiceError> {
+        use std::sync::atomic::Ordering;
+        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+        if !rule.is_usable() {
+            return Err(ServiceError::Fault("depth_range.bad_rule"));
+        }
+        // 所见候选、激活、代次与输入键四项权威核对（与 confirm_depth 同源）。
+        let candidate = {
+            let state = lock(&self.state)?;
+            let slot = lock(&self.depth_slot)?;
+            let live = state
+                .analysis
+                .key
+                .as_ref()
+                .ok_or(ServiceError::Stale("depth_range.candidates"))?;
+            slot.candidate
+                .as_ref()
+                .filter(|c| {
+                    c.ticket.activation == state.activation_id
+                        && c.ticket.generation == state.analysis.generation
+                        && state.analysis.key.as_ref() == Some(&c.key)
+                        && c.key == *live
+                        && seen.is_none_or(|seen| seen == c.key.identity())
+                })
+                .cloned()
+                .ok_or(ServiceError::Stale("depth_range.candidates"))?
+        };
+        let raw = &candidate.raw;
+        let valid_samples: Vec<f32> = raw
+            .depth
+            .iter()
+            .zip(raw.valid.iter())
+            .filter(|(_, valid)| **valid)
+            .map(|(depth, _)| *depth)
+            .collect();
+        if !depth_is_distinguishable(&valid_samples) {
+            return Err(ServiceError::Fault("depth_range.flat"));
+        }
+        // 把有效带 raw.rect 映射到源 S 全幅；带内逐格按区间规则求权重，带外/无效为 0。
+        let source_size = candidate.key.source_size;
+        let rect = CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: source_size.0,
+            y1: source_size.1,
+        };
+        let band_w = raw.rect.width().max(1);
+        let band_h = raw.rect.height().max(1);
+        let mut samples: Vec<f32> = Vec::with_capacity((band_w * band_h) as usize);
+        for by in 0..band_h {
+            for bx in 0..band_w {
+                let gx = raw.rect.x0 + bx;
+                let gy = raw.rect.y0 + by;
+                let index = (gy as usize) * (raw.width as usize) + (gx as usize);
+                let weight = if gx >= raw.rect.x1
+                    || gy >= raw.rect.y1
+                    || index >= raw.depth.len()
+                    || !raw.valid[index]
+                {
+                    0.0
+                } else {
+                    rule.weight(raw.depth[index])
+                };
+                samples.push(weight);
+            }
+        }
+        if samples.iter().all(|&v| v <= 0.0) {
+            return Err(ServiceError::Fault("depth_range.empty"));
+        }
+        let mut reference = RangeObjectRef {
+            object_id: String::new(),
+            kind: RangeKind::Auto(AutoSelectKind::Depth),
+            schema: RANGE_OBJECT_SCHEMA_VERSION,
+            source_hex: candidate.key.source_hex.clone(),
+            source_size,
+            rect,
+            width: band_w,
+            height: band_h,
+            content_id: String::new(),
+            geometry_interpretation: RANGE_GEOMETRY_VERSION,
+            object_version: AUTO_REGION_RULE_VERSION,
+        };
+        let coverage = lumicraft_core::build_range_coverage(
+            &reference,
+            reference.width,
+            reference.height,
+            samples.clone().into(),
+        )
+        .map_err(|_| ServiceError::Fault("depth_range.coverage"))?;
+        reference.content_id = coverage.content_id().to_string();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        reference.object_id = format!(
+            "auto-depth-{nanos:016x}-{}",
+            OBJECT_SEQ.fetch_add(1, Ordering::SeqCst)
+        );
+        let stored = StoredRangeObject {
+            reference: reference.clone(),
+            samples: samples.into(),
+        };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        archive
+            .put_range_object(&stored)
+            .map_err(|_| ServiceError::Fault("depth_range.persist"))?;
+        // 确认即消费：放行下一次识别。
+        {
+            let mut state = lock(&self.state)?;
+            lock(&self.depth_slot)?.candidate = None;
+            self.analysis_invalidate_locked(&mut state);
+        }
+        Ok(RangeConfirmWire {
+            object_id: reference.object_id,
+            develop_prefix: candidate.key.develop_key.clone(),
+            content_id: reference.content_id,
+        })
     }
 
     /// 丢弃当前未确认的深度候选（取消、切图、切方案或输入变化时调用）。

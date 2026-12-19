@@ -2578,6 +2578,8 @@ fn v312_single_sampled_repair_bypasses_zero_copy_fast_path() {
         },
         target_refine: CoverageRefine::default(),
         protection: None,
+        boundary: None,
+        protection_cover: None,
         target_anchor: GradientEnd { x: 10.5, y: 20.5 },
         source_anchor: GradientEnd { x: 30.5, y: 20.5 },
         source_mode: SourceMode::Manual,

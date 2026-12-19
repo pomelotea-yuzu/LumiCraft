@@ -93,6 +93,22 @@ test("mask params use typed values and neutral detection", () => {
   assert.equal(maskParamsNeutral(segment.masks[0]), false);
 });
 
+test("V3-14/3.1 按蒙版 ID 写参数只改目标蒙版，其他蒙版与旧选区不受影响", () => {
+  const segment = {
+    version: 1,
+    masks: [createMask(1, "甲"), createMask(2, "乙")],
+    local_regions: [{ id: 7, params: { "exposure.ev": 0.9 } }],
+  };
+  const next = setMaskParam(segment, 2, "exposure.ev", -0.4);
+  // 目标蒙版写入，值域内其他蒙版、旧选区同名参数都不变。
+  assert.equal(maskParam(next.masks[1], "exposure.ev"), -0.4);
+  assert.equal(maskParam(next.masks[0], "exposure.ev"), 0);
+  assert.equal(next.local_regions[0].params["exposure.ev"], 0.9);
+  // 原段不被就地改动（段替换走不可变更新）。
+  assert.equal(maskParam(segment.masks[1], "exposure.ev"), 0);
+  assert.equal(next.masks[0], segment.masks[0], "未改蒙版保持同一引用");
+});
+
 test("labels", () => {
   assert.equal(componentKindLabel("lasso"), "套索");
   assert.equal(blendLabel("intersect"), "相交");

@@ -63,6 +63,8 @@ fn linear_segment() -> ManualMaskSegment {
         refine: Vec::new(),
         inverted: false,
         params: ParamSet::new(),
+        boundary: None,
+        protection: None,
     };
     ManualMaskSegment::new(vec![mask])
 }

@@ -52,6 +52,7 @@ mod export_probe;
 /// V3-10 · 可继续导出队列的服务层。
 pub mod export_queue;
 pub mod external;
+pub mod face_person;
 pub mod faults;
 /// C20 · 胶片效果的会话编辑入口（草稿／确认／撤销）。
 pub mod film;
@@ -71,6 +72,7 @@ pub mod local_models;
 pub mod local_models_flow;
 /// V3-13 · 模型下载、核验、编译试算、安装切换与移除编排。
 pub mod local_models_install;
+pub mod object_select;
 /// V3-13/R4 · 资源生效代次与候选身份绑定。
 pub use history_flow::{HistoryEntry, HistoryView};
 pub mod ledger;
@@ -3134,7 +3136,7 @@ impl EditorService {
         self.archive_handle()
     }
 
-    fn archive_handle(&self) -> Option<Arc<Archive>> {
+    pub(crate) fn archive_handle(&self) -> Option<Arc<Archive>> {
         self.archive.lock().ok().and_then(|a| a.clone())
     }
 
@@ -4305,7 +4307,7 @@ fn session_label(source: &SourceRef) -> String {
     source.log_label()
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ServiceError> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ServiceError> {
     mutex.lock().map_err(|_| ServiceError::Fault("state_lock"))
 }
 

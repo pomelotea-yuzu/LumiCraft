@@ -106,7 +106,7 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
       row.setAttribute("aria-selected", i === 0 ? "true" : "false");
       row.dataset.findIndex = String(i);
       row.dataset.active = i === 0 ? "1" : "0";
-      const scope = entry.scope === "local" ? "局部" : "全局";
+      const scope = entry.scope === "local" ? "局部" : entry.scope === "mask" ? "蒙版" : "全局";
       const toolId = entry.key;
       const isFav = toolPrefs.favorites.includes(toolId);
       const shortcut = toolPrefs.shortcuts[toolId] ? ` [${toolPrefs.shortcuts[toolId]}]` : "";

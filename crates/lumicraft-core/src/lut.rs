@@ -891,6 +891,8 @@ mod tests {
             refine: Vec::new(),
             inverted: false,
             params: ParamSet::new(),
+            boundary: None,
+            protection: None,
         };
         let segment = ManualMaskSegment::new(vec![mask]);
         let masks = CompiledMasks::compile(Some(&segment), &[]);

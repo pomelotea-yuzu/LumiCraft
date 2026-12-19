@@ -34,6 +34,8 @@ pub const COLOR_RANGE_RULE_VERSION: u32 = 1;
 pub const LUMINANCE_RANGE_RULE_VERSION: u32 = 1;
 /// 固定范围对象的存档／解释规范版本。
 pub const RANGE_OBJECT_SCHEMA_VERSION: u32 = 1;
+/// 自动选区规则的解释版本；种类语义、落点换算或软过渡变化时必须递增。
+pub const AUTO_REGION_RULE_VERSION: u32 = 1;
 /// 源几何解释版本；方向校正或构图基线语义变化必须递增。
 pub const RANGE_GEOMETRY_VERSION: u32 = 1;
 
@@ -63,12 +65,108 @@ pub struct ColorRangeRule {
     pub chroma_gate: bool,
 }
 
+/// 自动选区种类（V3-14）。发布后不改名；语义变化走各自覆盖对象的规则版本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoSelectKind {
+    Subject,
+    Background,
+    Sky,
+    Object,
+    Depth,
+    Person,
+    Face,
+    Skin,
+    Hair,
+    Body,
+}
+
+impl AutoSelectKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Subject => "subject",
+            Self::Background => "background",
+            Self::Sky => "sky",
+            Self::Object => "object",
+            Self::Depth => "depth",
+            Self::Person => "person",
+            Self::Face => "face",
+            Self::Skin => "skin",
+            Self::Hair => "hair",
+            Self::Body => "body",
+        }
+    }
+
+    #[must_use]
+    pub const fn result_type(self) -> &'static str {
+        match self {
+            Self::Subject => "auto.subject.v1",
+            Self::Background => "auto.background.v1",
+            Self::Sky => "auto.sky.v1",
+            Self::Object => "auto.object.v1",
+            Self::Depth => "auto.depth.v1",
+            Self::Person => "auto.person.v1",
+            Self::Face => "auto.face.v1",
+            Self::Skin => "auto.skin.v1",
+            Self::Hair => "auto.hair.v1",
+            Self::Body => "auto.body.v1",
+        }
+    }
+
+    /// 是否属于人物/部位（需要稳定人物标识与本人边界上限）。
+    #[must_use]
+    pub const fn is_person_part(self) -> bool {
+        matches!(
+            self,
+            Self::Person | Self::Face | Self::Skin | Self::Hair | Self::Body
+        )
+    }
+
+    /// 档库 `kind` 列的稳定字符串。
+    #[must_use]
+    pub const fn storage_kind(self) -> &'static str {
+        match self {
+            Self::Subject => "auto_subject",
+            Self::Background => "auto_background",
+            Self::Sky => "auto_sky",
+            Self::Object => "auto_object",
+            Self::Depth => "auto_depth",
+            Self::Person => "auto_person",
+            Self::Face => "auto_face",
+            Self::Skin => "auto_skin",
+            Self::Hair => "auto_hair",
+            Self::Body => "auto_body",
+        }
+    }
+
+    /// 从档库 `kind` 字符串解析；非自动种类返回 `None`。
+    #[must_use]
+    pub fn from_storage_kind(text: &str) -> Option<Self> {
+        Some(match text {
+            "auto_subject" => Self::Subject,
+            "auto_background" => Self::Background,
+            "auto_sky" => Self::Sky,
+            "auto_object" => Self::Object,
+            "auto_depth" => Self::Depth,
+            "auto_person" => Self::Person,
+            "auto_face" => Self::Face,
+            "auto_skin" => Self::Skin,
+            "auto_hair" => Self::Hair,
+            "auto_body" => Self::Body,
+            _ => return None,
+        })
+    }
+}
+
 /// 固定范围对象类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RangeKind {
     Color,
     Luminance,
+    /// 自动选区覆盖（主体／背景／天空／点选／深度／人物及部位）。
+    Auto(AutoSelectKind),
 }
 
 impl RangeKind {
@@ -77,6 +175,7 @@ impl RangeKind {
         match self {
             Self::Color => "color",
             Self::Luminance => "luminance",
+            Self::Auto(kind) => kind.storage_kind(),
         }
     }
 
@@ -85,6 +184,15 @@ impl RangeKind {
         match self {
             Self::Color => "manual.color_range.v1",
             Self::Luminance => "manual.luminance_range.v1",
+            Self::Auto(kind) => kind.result_type(),
+        }
+    }
+
+    #[must_use]
+    pub const fn auto_kind(self) -> Option<AutoSelectKind> {
+        match self {
+            Self::Auto(kind) => Some(kind),
+            _ => None,
         }
     }
 }

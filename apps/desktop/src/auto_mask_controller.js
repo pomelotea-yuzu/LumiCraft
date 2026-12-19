@@ -135,10 +135,16 @@ export function createAutoMaskController({ invoke, applyPatches, current, status
     }
   }
 
-  function cancel(kind = state.kind) {
+  async function cancel(kind = state.kind) {
     state.candidates[kind] = null;
     state.reasons[kind] = "";
     status(message());
+    // 让服务端候选槽与代次一并失效：迟到回执/旧所见候选不能再写入。
+    try {
+      await invoke("prod_auto_cancel", {});
+    } catch {
+      // 本地已放弃候选；后端调用失败不影响 UI 状态（下次识别会重新取键）。
+    }
   }
 
   function setKind(kind) {

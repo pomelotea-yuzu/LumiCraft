@@ -65,6 +65,8 @@ fn segment(components: Vec<MaskComponent>, inverted: bool) -> ManualMaskSegment 
         refine: Vec::new(),
         inverted,
         params: ParamSet::new(),
+        boundary: None,
+        protection: None,
     }])
 }
 

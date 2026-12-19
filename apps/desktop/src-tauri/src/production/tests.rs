@@ -101,6 +101,38 @@ fn panel_specs_generate_four_four_three_three_and_no_discs_for_both_sources() {
                 "{key} 必须仍作为独立滑杆存在"
             );
         }
+        // V3-14/3.1：命名蒙版六项光色单独下发，key 顺序与 core 白名单一致，
+        // 与旧选区三项无关；名称、范围和单位仍由同一份规格派生。
+        let mask_params = spec["maskParams"].as_array().expect("maskParams");
+        let mask_keys: Vec<&str> = mask_params
+            .iter()
+            .map(|item| item["key"].as_str().expect("mask key"))
+            .collect();
+        assert_eq!(
+            mask_keys,
+            lumicraft_core::MANUAL_MASK_PARAM_KEYS.to_vec(),
+            "{source:?} 蒙版六项顺序与白名单一致"
+        );
+        for item in mask_params {
+            let key = item["key"].as_str().unwrap();
+            let core = lumicraft_core::spec_for_str(key).expect("已注册");
+            assert!(!item["label"].as_str().unwrap().is_empty(), "{key} 名称");
+            assert_eq!(
+                item["min"].as_f64().unwrap(),
+                f64::from(core.min),
+                "{key} min"
+            );
+            assert_eq!(
+                item["max"].as_f64().unwrap(),
+                f64::from(core.max),
+                "{key} max"
+            );
+            assert_eq!(
+                item["step"].as_f64().unwrap(),
+                f64::from(core.step),
+                "{key} step"
+            );
+        }
         assert_eq!(
             spec["sourceKind"],
             match source {

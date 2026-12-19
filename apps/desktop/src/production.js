@@ -142,6 +142,7 @@ import {
   stackToWire,
 } from "./layers_controller.js";
 import { createManualMaskPanel } from "./manual_mask_panel.js";
+import { setMaskParam, maskParam } from "./manual_mask_tools.js";
 import {
   regionViewFromComponent,
   findComponent,
@@ -246,6 +247,8 @@ const autoInvertEl = document.getElementById("auto-invert");
 const autoPreviewEl = document.getElementById("auto-preview");
 const autoStatusEl = document.getElementById("auto-status");
 const localParamsEl = document.getElementById("local-params");
+// V3-14/3.1：蒙版专用六项光色容器，与旧选区三项分开。
+const maskParamsEl = document.getElementById("mask-params");
 const localHintEl = document.getElementById("local-hint");
 const radialControlsEl = document.getElementById("radial-controls");
 const radialFeatherEl = document.getElementById("radial-feather");
@@ -1040,6 +1043,8 @@ function renderMaskPanel() {
     btn.dataset.active = btn.dataset.overlay === vm.overlay ? "1" : "0";
   }
   syncMaskDrawButton();
+  // V3-14/3.1：选中蒙版变化后回填六项光色，禁用态随选中项走。
+  syncMaskParams();
 }
 
 maskPanelEl.newMask?.addEventListener("click", () => {
@@ -1852,15 +1857,23 @@ async function locateTool(loc) {
     }
     return;
   }
+  // V3-14/3.1：蒙版参数与旧选区参数都在「局部」页，scope 决定定位到哪组控件。
+  const mask = loc.scope === "mask";
   const local = loc.scope === "local";
-  if (!(await selectToolCategory(local ? "gradient" : "view"))) return;
+  if (!(await selectToolCategory(local || mask ? "gradient" : "view"))) return;
   if (local && !selectedRegion()) {
     document.getElementById("mask-new").focus();
     status("先建立一个局部选区，再调整局部参数");
     return;
   }
-  const target = local ? panelEl.querySelector(`[data-local-param="${loc.key}"]`)
-    : panelEl.querySelector(`input[data-param="${loc.key}"]`);
+  if (mask && paramMaskId() == null) {
+    document.getElementById("mask-new").focus();
+    status("先选中一个命名蒙版，再调整蒙版光色");
+    return;
+  }
+  const target = mask ? document.querySelector(`[data-mask-param="${loc.key}"]`)
+    : local ? panelEl.querySelector(`[data-local-param="${loc.key}"]`)
+      : panelEl.querySelector(`input[data-param="${loc.key}"]`);
   const fold = target?.closest("details");
   if (fold) fold.open = true;
   target?.scrollIntoView({ block: "center" });
@@ -2344,7 +2357,7 @@ function syncAutoPanel() {
 autoDetectEl.addEventListener("click", () => detectAuto().catch((error) => fail(error?.message || String(error))));
 autoApplyEl.addEventListener("click", () => applyAuto(false).catch((error) => fail(error?.message || String(error))));
 autoReplaceEl.addEventListener("click", () => applyAuto(true).catch((error) => fail(error?.message || String(error))));
-autoCancelEl.addEventListener("click", () => { autoController.cancel(); syncAutoPanel(); });
+autoCancelEl.addEventListener("click", () => { autoController.cancel().finally(syncAutoPanel); });
 autoInvertEl.addEventListener("click", () => autoController.invert()
   .then(() => { syncLocalPanel(current()); requestPreview(); })
   .catch((error) => fail(error?.message || String(error))));
@@ -2634,6 +2647,80 @@ function buildLocalParams() {
     );
     return { spec, input, out };
   });
+}
+
+// V3-14/3.1：命名蒙版的六项局部光色控件。与旧选区三项分容器，按蒙版 ID 读写。
+// 写入走 maskPatch（手势账本，一笔一撤销），只用段构造纯函数，不在 DOM 里算成像。
+let maskParamControls = null;
+
+/** 当前参数目标：选中的蒙版 ID；没有则 null。与绘制目标独立，避免误改旧选区。 */
+function paramMaskId() {
+  return maskPanel.state.selectedMaskId ?? null;
+}
+
+/** 把蒙版段按选中蒙版改一项参数，包成可撤销补丁；无选中蒙版返回 null。 */
+function maskParamPatch(key, value) {
+  const maskId = paramMaskId();
+  if (maskId == null) return null;
+  const seg = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
+  const next = setMaskParam(seg, maskId, key, value);
+  state.manualMaskSegment = next;
+  void refreshMaskOverlay();
+  return maskPatch(next);
+}
+
+/** 从规格生成六项控件，一次生成、切换蒙版只回填数值。 */
+function buildMaskParams() {
+  if (!state.panelModel?.maskParams || maskParamControls || !maskParamsEl) return;
+  maskParamControls = state.panelModel.maskParams.map((spec) => {
+    const row = document.createElement("div");
+    row.className = "param-row";
+    // 查找按 scope=mask 定位到这里，与全局/旧选区同名控件区分。
+    row.dataset.maskParam = spec.key;
+    const name = document.createElement("span");
+    name.className = "param-name";
+    name.textContent = spec.label;
+    const input = document.createElement("input");
+    input.type = "range";
+    input.min = String(spec.min);
+    input.max = String(spec.max);
+    input.step = String(spec.step);
+    input.value = "0";
+    input.disabled = true;
+    // V3-14/3.1：可访问名称带「蒙版」前缀，AX 与查找都能与全局/旧选区同名控件区分。
+    input.setAttribute("aria-label", `蒙版${spec.label}`);
+    const out = document.createElement("output");
+    out.textContent = "0.00";
+    row.append(name, input, out);
+    maskParamsEl.append(row);
+    bindSlider(
+      input,
+      (value) => {
+        const patch = maskParamPatch(spec.key, Number(value));
+        if (!patch) throw new Error("先选中一个蒙版");
+        return patch;
+      },
+      out,
+      (value) => Number(value).toFixed(2),
+    );
+    return { spec, input, out };
+  });
+  syncMaskParams();
+}
+
+/** 选中蒙版变化后回填六项数值；没有蒙版或只读态时禁用。 */
+function syncMaskParams() {
+  if (!maskParamControls) return;
+  const seg = state.manualMaskSegment ?? current()?.manual_masks;
+  const maskId = paramMaskId();
+  const mask = (seg?.masks ?? []).find((m) => m.id === maskId) ?? null;
+  const locked = state.compare || state.serviceFrozen;
+  for (const control of maskParamControls) {
+    const value = maskParam(mask, control.spec.key);
+    if (document.activeElement !== control.input) control.input.value = String(value);
+    control.out.textContent = Number(value).toFixed(2);
+    control.input.disabled = locked || !mask;
+  }
 }
 
 async function selectLocalTool(tool) {
@@ -4184,6 +4271,7 @@ async function refreshPanel() {
     // 挂载点固定：全图滑块进 adjust-slot，曲线与颜色混合在各自的折叠组里
     // （D2：初次默认收起；折起的控件不接收焦点）。重新开图只替换内容，不重建折叠结构。
     buildLocalParams();
+    buildMaskParams();
     adjustSlot.replaceChildren(state.panel.root);
     curveSlot.replaceChildren(state.curveEditor.root);
     mixSlot.replaceChildren(state.colorMixPanel.root);
@@ -4699,6 +4787,9 @@ async function adoptOpenInfo(info, path) {
     // V3-11：打开新照片时以已确认文档重置蒙版段镜像与绘制目标。
     state.manualMaskSegment = state.doc.manual_masks ? structuredClone(state.doc.manual_masks) : null;
     state.maskDrawTarget = null;
+    // V3-14/3.1：换图清空蒙版选中，避免旧蒙版 ID 落到新照片的参数写入。
+    maskPanel.selectMask(null);
+    syncMaskParams();
     state.selectedRegionId = null;
     state.nextRegionId = allocateRegionId(localRegions(state.doc), 0);
     state.localDrag = null;
@@ -4718,6 +4809,7 @@ async function adoptOpenInfo(info, path) {
     // V3-02：换图/切版后作废旧历史回包，关掉上一张图的历史浮层。
     versions.resetHistory();
     buildLocalParams();
+    buildMaskParams();
     syncControlsFrom(state.doc);
     // C21：冷开/换图接回存档后，镜头面板要按恢复的确认段重绘（否则谎报未启用）。
     void lensController.refresh();
@@ -5357,7 +5449,7 @@ createToolFinder({
 // 只作测试：真 GUI 取证用 `LUMICRAFT_AUTOOPEN` 指定原片，走与面板完全相同的 `prod_open`
 const modelDialogController = createModelDialogController({
   document, invoke, openTopLayer, closeTopLayer, taskController, fail,
-  onSkyChanged: () => { autoController.cancel("sky"); syncAutoPanel(); },
+  onSkyChanged: () => { autoController.cancel("sky").finally(syncAutoPanel); },
 });
 
 const curation = createCurationWorkspace({
