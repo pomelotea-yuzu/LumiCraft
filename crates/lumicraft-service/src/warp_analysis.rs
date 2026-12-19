@@ -75,6 +75,7 @@ struct NativePoint {
 pub struct VisionWarpProvider;
 
 impl VisionWarpProvider {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut, unused_assignments))]
     #[must_use]
     pub fn version() -> String {
         let mut revision = 0u32;
@@ -88,6 +89,7 @@ impl VisionWarpProvider {
         format!("vision.warp.rev{revision}|body_pose.1")
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut, unused_variables))]
     #[must_use]
     pub fn available() -> bool {
         let mut revision = 0u32;

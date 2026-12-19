@@ -13,7 +13,9 @@
     reason = "代理尺寸与深度格定点编码由固定 518×392 边界钳制，集中在本模块"
 )]
 
-use std::ffi::{c_char, c_void};
+#[cfg(target_os = "macos")]
+use std::ffi::c_char;
+use std::ffi::c_void;
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -187,6 +189,14 @@ impl DepthProvider for CoreMlDepthProvider {
         Self::version()
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn estimate(&self, _proxy: &ProxyImage) -> Result<RawDepth, crate::error::ServiceError> {
+        Err(crate::error::ServiceError::Fault(
+            "depth.provider_unavailable",
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
     #[allow(unsafe_code, reason = "平台桥接只在受界的 518×392 缓冲上调用")]
     fn estimate(&self, proxy: &ProxyImage) -> Result<RawDepth, crate::error::ServiceError> {
         if !Self::available() {

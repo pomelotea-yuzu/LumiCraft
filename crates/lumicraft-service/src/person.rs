@@ -4,7 +4,9 @@
 //! 覆盖。Vision 对象不进文档、不进 IPC；候选集与 BR03 的代次仲裁共用一个
 //! 在途位，真正的确认覆盖由 [`crate::archive`] 有版本保存。
 
-use std::ffi::{c_char, c_uint, c_void};
+#[cfg(target_os = "macos")]
+use std::ffi::c_char;
+use std::ffi::{c_uint, c_void};
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
@@ -157,6 +159,10 @@ pub fn capabilities() -> (bool, String, u32) {
 }
 
 impl VisionProvider {
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(unused_mut, unused_assignments, unused_variables)
+    )]
     #[must_use]
     pub(crate) fn version() -> String {
         let mut buffer = [0u8; 256];
@@ -190,6 +196,7 @@ impl VisionProvider {
     }
 
     /// 可用性只做最小探针，不在导入时强加载旧系统缺失的类。
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut, unused_variables))]
     #[must_use]
     pub(crate) fn available() -> bool {
         let mut revision = 0u32;
@@ -244,6 +251,10 @@ impl PersonProvider for VisionProvider {
         Self::version()
     }
 
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(unused_mut, unused_variables, unreachable_code)
+    )]
     fn segment(
         &self,
         proxy: &ProxyImage,

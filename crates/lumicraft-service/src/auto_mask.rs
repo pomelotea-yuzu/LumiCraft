@@ -10,7 +10,9 @@
     reason = "预览网格固定 64×64，源尺寸与 BLOB 长度在读取前已限量核对"
 )]
 
-use std::ffi::{c_char, c_uint, c_void};
+#[cfg(target_os = "macos")]
+use std::ffi::c_char;
+use std::ffi::{c_uint, c_void};
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,9 +114,9 @@ impl VisionAutoProvider {
     #[must_use]
     pub fn subject_version() -> String {
         let mut buffer = [0u8; 256];
-        let mut revision = 0u32;
         #[cfg(target_os = "macos")]
         {
+            let mut revision = 0u32;
             #[allow(unsafe_code)]
             unsafe {
                 let _ = lc_foreground_capabilities(
@@ -228,6 +230,17 @@ impl AutoProvider for VisionAutoProvider {
 }
 
 impl VisionAutoProvider {
+    /// 非 macOS 无 Vision/CoreML 桥接，候选不可得；编译期也不引用平台符号。
+    #[cfg(not(target_os = "macos"))]
+    fn segment_at(
+        _proxy: &ProxyImage,
+        _kind: AutoRegionKind,
+        _path: Option<&std::path::Path>,
+    ) -> Result<RawAuto, ServiceError> {
+        Err(ServiceError::Fault("auto.provider_unavailable"))
+    }
+
+    #[cfg(target_os = "macos")]
     #[allow(unsafe_code, reason = "平台桥接只在受界缓冲上调用")]
     fn segment_at(
         proxy: &ProxyImage,

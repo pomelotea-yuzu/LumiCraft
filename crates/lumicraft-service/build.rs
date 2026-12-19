@@ -12,6 +12,8 @@ fn main() {
     println!("cargo:rerun-if-changed=depth_coreml_bridge.m");
     println!("cargo:rerun-if-changed=lens_metal_bridge.m");
     println!("cargo:rerun-if-changed=shaders/lc_lens_blur.metal");
+    // 自定义 cfg 必须对所有目标声明，否则非 macOS 上 rustc 报 unexpected cfg。
+    println!("cargo:rustc-check-cfg=cfg(lumicraft_has_metallib)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -65,7 +67,6 @@ fn main() {
     // `.metallib`（运行期 newLibraryWithData，不依赖现装工具）；无工具链（仅 CLT/CI）
     // 时保持源码内嵌、运行期建库的既有形态，不阻塞构建。两种形态由 cfg 区分，
     // 执行身份分别记 `mlib<长度>` / `src<长度>`，不进成像身份。
-    println!("cargo:rustc-check-cfg=cfg(lumicraft_has_metallib)");
     let metal_available = std::process::Command::new("xcrun")
         .args(["-f", "metal"])
         .output()

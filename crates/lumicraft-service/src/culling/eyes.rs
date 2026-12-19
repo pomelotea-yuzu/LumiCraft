@@ -112,6 +112,10 @@ fn scaled_eye(mut eye: EyeObservation, face: &NativeFaceEyes, proxy: &Proxy) -> 
 pub struct VisionEyeProvider;
 
 impl VisionEyeProvider {
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(unused_mut, unused_variables, unused_assignments, unreachable_code)
+    )]
     #[must_use]
     pub fn version() -> Option<String> {
         let mut revision = 0i32;
@@ -248,6 +252,7 @@ impl EyeProvider for VisionEyeProvider {
         Self::version()
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     fn observe(&self, proxy: &Proxy) -> Result<EyeVision, ServiceError> {
         let version = Self::version().ok_or(ServiceError::Fault("culling.eye.unavailable"))?;
         #[cfg(target_os = "macos")]

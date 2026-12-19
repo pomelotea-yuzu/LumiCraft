@@ -176,6 +176,7 @@ pub trait SkinProvider: Send + Sync + Debug {
 pub(crate) struct VisionSkinProvider;
 
 impl VisionSkinProvider {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut, unused_assignments))]
     pub(crate) fn version() -> String {
         let mut revision = 0u32;
         #[cfg(target_os = "macos")]
@@ -257,7 +258,9 @@ pub(crate) struct AllFacesObservation {
 /// 平台不可用、无人脸或桥接失败。
 #[allow(
     unused_assignments,
-    reason = "非 macOS 构建没有桥接返回码，截断标记保持默认值"
+    unused_variables,
+    unused_mut,
+    reason = "非 macOS 构建没有桥接返回码，截断/代理变量保持默认值"
 )]
 pub(crate) fn observe_all_faces(proxy: &ProxyImage) -> Result<AllFacesObservation, ServiceError> {
     if !VisionSkinProvider::available() {
