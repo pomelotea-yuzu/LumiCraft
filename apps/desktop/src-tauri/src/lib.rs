@@ -750,6 +750,7 @@ pub fn run() {
             production::portrait::prod_portrait_bind_range,
             production::portrait::prod_portrait_paint_cover,
             production::portrait::prod_portrait_overlay,
+            production::portrait::prod_portrait_blemish_suggest,
             production::portrait::prod_skin_protection_set,
             production::portrait::prod_portrait_gesture_begin,
             production::portrait::prod_portrait_gesture_draft,

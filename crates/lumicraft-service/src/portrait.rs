@@ -18,6 +18,33 @@ use crate::manual_mask_range::RangeConfirmWire;
 use crate::mask_overlay::{MaskOverlay, coverage_overlay};
 use crate::{CommitOutcome, EditorService, GestureToken, ServiceError};
 
+/// 一处瑕疵候选的前端读数：源坐标（像素中心口径）+ 建议半径 + 稳定 ID。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlemishCandidateWire {
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+    pub radius: u32,
+    pub score: f32,
+}
+
+/// 逐人瑕疵建议结果。绑定条目、源、基础修订与激活；切人/切图/改基础后前端据此丢弃迟到候选。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlemishSuggestWire {
+    pub entry_id: String,
+    pub person_object_id: String,
+    pub source_hex: String,
+    pub revision: u64,
+    pub activation: u64,
+    /// 候选只在皮肤覆盖内、保护外；随结果回传供勾选后锁定供体足迹。
+    pub skin_object_id: String,
+    /// 皮肤范围的显影前缀，用于构造 `donor_cover` 引用。
+    pub skin_develop_prefix: String,
+    pub candidates: Vec<BlemishCandidateWire>,
+}
+
 fn new_entry_id() -> String {
     crate::archive::new_id("portrait-")
 }
@@ -115,11 +142,11 @@ impl EditorService {
     /// 档库不可用、对象缺失损坏、来源不符或预算不足。
     pub fn resolve_portrait_binding(
         &self,
-        doc: &EditDocument,
+        segment: Option<&PortraitSegment>,
         source_hex: &str,
         source_size: (u32, u32),
     ) -> Result<Option<lumicraft_core::PortraitBinding>, ServiceError> {
-        let Some(segment) = doc.portrait.as_ref() else {
+        let Some(segment) = segment else {
             return Ok(None);
         };
         let archive = self
@@ -399,6 +426,139 @@ impl EditorService {
             object_id,
             develop_prefix: coverage.request().develop_key.clone(),
             content_id,
+        })
+    }
+
+    /// V3-15 补齐：为某条逐人条目建议瑕疵候选（只提示、不落档）。
+    ///
+    /// 在「修改前」的上游显影画面上、该条目已确认的皮肤覆盖内、保护覆盖外检测暗斑/色沉。
+    /// 结果绑定条目 ID、源、基础修订与激活代次；切人、切图、改基础后旧候选失效，
+    /// 前端按 `revision`/`activation`/`source_hex`/`entry_id` 丢弃迟到结果。
+    ///
+    /// 候选默认全部未勾选；勾选后才由前端把一处转成 V3-12 取样修复项，
+    /// 并带上本条目的皮肤范围作 `donor_cover`（供体足迹 fail closed）。
+    ///
+    /// # Errors
+    /// 条目不存在、未绑定皮肤范围、范围对象缺失/来源不符、无会话、预算不足或解码失败。
+    #[allow(clippy::too_many_lines)]
+    pub fn suggest_blemishes(&self, entry_id: &str) -> Result<BlemishSuggestWire, ServiceError> {
+        let (doc, source_hex, source_size) = self.portrait_doc_and_source()?;
+        let (revision, activation, session) = {
+            let state = crate::lock(&self.state)?;
+            let session = state
+                .session
+                .as_ref()
+                .ok_or(ServiceError::NoSession)?
+                .clone();
+            (
+                state
+                    .ledger
+                    .as_ref()
+                    .map_or(0, crate::gesture::EditLedger::revision),
+                state.activation_id,
+                session,
+            )
+        };
+        let entry = doc
+            .portrait
+            .as_ref()
+            .and_then(|seg| seg.find(entry_id))
+            .ok_or(ServiceError::Fault("portrait.entry_missing"))?;
+        let skin_id = entry
+            .skin_object_id
+            .clone()
+            .ok_or(ServiceError::Fault("portrait.range_missing"))?;
+
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let load_cover = |id: &str| -> Result<lumicraft_core::CoverageMap, ServiceError> {
+            let stored = archive
+                .load_range_object(id)?
+                .ok_or(ServiceError::Fault("portrait.range_missing"))?;
+            let binding = stored
+                .binding()
+                .map_err(|_| ServiceError::Fault("portrait.range_coverage"))?;
+            if binding.reference().source_size != source_size
+                || binding.reference().source_hex != source_hex
+            {
+                return Err(ServiceError::Fault("portrait.range_source"));
+            }
+            Ok(binding.coverage().clone())
+        };
+        let skin = load_cover(&skin_id)?;
+        let skin_develop_prefix = archive
+            .load_range_object(&skin_id)?
+            .and_then(|stored| stored.binding().ok())
+            .map(|binding| binding.coverage().request().develop_key.clone())
+            .unwrap_or_default();
+        let protection = entry
+            .protection_object_id
+            .as_deref()
+            .map(load_cover)
+            .transpose()?;
+
+        // 上游显影画面（不含人像精修），与皮肤候选同源，避免"越修越检出"。
+        let snapshot = lumicraft_io::snapshot_with_document(&session.source, &doc, revision);
+        let plan = lumicraft_core::RenderPlan::compile(
+            &snapshot.upstream_only(),
+            lumicraft_core::RenderTarget::Full,
+        )?;
+        let bytes = session.verified()?;
+        let working = self.working_for(&session.source, &bytes, &plan)?;
+        let srgb = lumicraft_io::to_srgb8(
+            &working.image,
+            lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
+        );
+        let proxy = crate::person::downscale(&srgb);
+
+        // 代理坐标 → 源坐标的归一化采样闭包（源覆盖用像素中心口径）。
+        let (pw, ph) = (proxy.width, proxy.height);
+        let (sw, sh) = source_size;
+        let skin_at = move |x: f32, y: f32| -> f32 {
+            let sx = (x / pw as f32) * sw as f32;
+            let sy = (y / ph as f32) * sh as f32;
+            skin.weight_at(sx, sy)
+        };
+        let protect_at = protection.map(|cov| {
+            move |x: f32, y: f32| -> f32 {
+                let sx = (x / pw as f32) * sw as f32;
+                let sy = (y / ph as f32) * sh as f32;
+                cov.weight_at(sx, sy)
+            }
+        });
+
+        let params = lumicraft_core::BlemishDetectParams::default();
+        let raw = lumicraft_core::detect_blemishes(
+            &proxy.rgba,
+            pw,
+            ph,
+            &skin_at,
+            protect_at.as_ref().map(|f| f as &dyn Fn(f32, f32) -> f32),
+            &params,
+        );
+        // 代理坐标回投到源坐标（像素中心口径）。
+        let candidates = raw
+            .into_iter()
+            .map(|c| BlemishCandidateWire {
+                id: c.id,
+                x: (c.x / pw as f32) * sw as f32,
+                y: (c.y / ph as f32) * sh as f32,
+                radius: ((c.radius as f32) * (sw as f32 / pw as f32))
+                    .round()
+                    .max(1.0) as u32,
+                score: c.score,
+            })
+            .collect();
+        Ok(BlemishSuggestWire {
+            entry_id: entry_id.to_string(),
+            person_object_id: entry.person_object_id.clone(),
+            source_hex,
+            revision,
+            activation,
+            skin_object_id: skin_id,
+            skin_develop_prefix,
+            candidates,
         })
     }
 }

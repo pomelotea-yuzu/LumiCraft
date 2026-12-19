@@ -1,6 +1,13 @@
 // V3-15 · 人像精修控制器：按稳定条目 ID 管理逐人肤质/肤色/光影与快速精修草稿。
 // 只持有候选段与草稿；共享修订与预览由页面负责。导入无 DOM/IPC 副作用。
 
+import {
+  acceptsSuggestion,
+  candidateLabel,
+  syncCandidateRepairs,
+} from "./blemish_candidates.js";
+import { makeSegment, segmentPatch } from "./sampled_repair_tools.js";
+
 export function cloneSegment(segment) {
   return segment ? JSON.parse(JSON.stringify(segment)) : null;
 }
@@ -40,6 +47,11 @@ export function draftQuickRefine(entry) {
   return draft;
 }
 
+/// 对照组切换：点同一组再点即取消；返回下一组（空串=不旁路）。
+export function nextCompareGroup(current, group) {
+  return current === group ? "" : group;
+}
+
 export function createPortraitController({
   document: doc,
   invoke,
@@ -51,6 +63,11 @@ export function createPortraitController({
   requestPreview,
   refreshStatus,
   drawOverlay,
+  applyPatches,
+  readSampledItems,
+  setPortraitCompare,
+  setFull100,
+  readPortraitCompare,
 }) {
   const el = {
     controls: doc.getElementById("portrait-controls"),
@@ -79,6 +96,14 @@ export function createPortraitController({
     resetTone: doc.getElementById("portrait-reset-tone"),
     resetLight: doc.getElementById("portrait-reset-light"),
     status: doc.getElementById("portrait-status"),
+    blemishDetect: doc.getElementById("portrait-blemish-detect"),
+    blemishStatus: doc.getElementById("portrait-blemish-status"),
+    blemishList: doc.getElementById("portrait-blemish-list"),
+    view100: doc.getElementById("portrait-view-100"),
+    compareTexture: doc.getElementById("portrait-compare-texture"),
+    compareTone: doc.getElementById("portrait-compare-tone"),
+    compareLight: doc.getElementById("portrait-compare-light"),
+    compareAll: doc.getElementById("portrait-compare-all"),
   };
 
   let segment = null;
@@ -88,6 +113,9 @@ export function createPortraitController({
   // 2.7：一次连续拖动的手势；草稿按令牌隔离，迟到回执/切人不写旧目标。
   let gesture = null;
   let pendingDraft = Promise.resolve();
+  // 瑕疵候选：绑定条目/源/修订/激活；切人切图后旧候选整批失效。
+  let blemishSuggest = null;
+  let blemishSelected = new Set();
 
   function context() {
     return readContext();
@@ -145,6 +173,7 @@ export function createPortraitController({
         button.addEventListener("click", () => {
           if (quickDraft) cancelQuick();
           void cancelDragGesture();
+          clearBlemishes();
           selectedId = entry.entry_id;
           syncEntryList();
           syncSliders();
@@ -168,8 +197,92 @@ export function createPortraitController({
       selectedId = null;
     }
     quickDraft = null;
+    clearBlemishes();
     syncEntryList();
     syncSliders();
+  }
+
+  function clearBlemishes() {
+    blemishSuggest = null;
+    blemishSelected = new Set();
+    if (el.blemishList) el.blemishList.replaceChildren();
+    if (el.blemishStatus) el.blemishStatus.textContent = "";
+  }
+
+  function blemishBinding() {
+    const ctx = context();
+    return {
+      entryId: selectedId,
+      sourceHex: ctx.sourceHex ?? "",
+      revision: ctx.revision ?? ctx.baselineRevision ?? 0,
+      activation: ctx.activationId,
+    };
+  }
+
+  function renderBlemishes() {
+    if (!el.blemishList) return;
+    if (!blemishSuggest) {
+      el.blemishList.replaceChildren();
+      return;
+    }
+    const rows = blemishSuggest.candidates.map((candidate, index) => {
+      const row = doc.createElement("label");
+      const check = doc.createElement("input");
+      check.type = "checkbox";
+      check.checked = blemishSelected.has(candidate.id);
+      check.addEventListener("change", () => {
+        if (check.checked) blemishSelected.add(candidate.id);
+        else blemishSelected.delete(candidate.id);
+        renderBlemishes();
+        void commitBlemishSelection();
+      });
+      row.appendChild(check);
+      const text = doc.createElement("span");
+      text.textContent = candidateLabel(candidate, index, blemishSelected.has(candidate.id));
+      row.appendChild(text);
+      return row;
+    });
+    el.blemishList.replaceChildren(...rows);
+    if (el.blemishStatus) {
+      el.blemishStatus.textContent = blemishSuggest.candidates.length
+        ? `检出 ${blemishSuggest.candidates.length} 处，默认未勾选`
+        : "未检出候选，可手动点修";
+    }
+  }
+
+  async function detectBlemishes() {
+    if (!selectedId || busy) return;
+    const activation = context().activationId;
+    try {
+      const wire = await invoke("prod_portrait_blemish_suggest", {
+        req: { entryId: selectedId, activation },
+      });
+      if (activation !== context().activationId || selectedId !== wire?.entry_id) return;
+      // 迟到判定：源、修订、激活、条目任一不符即丢弃。
+      if (
+        !acceptsSuggestion(wire, {
+          entryId: selectedId,
+          sourceHex: context().sourceHex ?? wire.source_hex,
+          revision: context().revision ?? context().baselineRevision ?? wire.revision,
+          activation,
+        })
+      ) {
+        return;
+      }
+      blemishSuggest = wire;
+      blemishSelected = new Set();
+      renderBlemishes();
+      status("瑕疵候选已就绪，逐处勾选后才会取样修复");
+    } catch (error) {
+      if (activation === context().activationId) fail(error?.message || String(error));
+    }
+  }
+
+  async function commitBlemishSelection() {
+    if (!blemishSuggest || !applyPatches || !readSampledItems) return;
+    const items = syncCandidateRepairs(readSampledItems(), blemishSuggest, blemishSelected);
+    await applyPatches([segmentPatch(makeSegment(items))], { commit: true });
+    requestPreview?.();
   }
 
   async function commit(next, note) {
@@ -325,12 +438,47 @@ export function createPortraitController({
   el.resetTexture?.addEventListener("click", () => resetGroup("texture"));
   el.resetTone?.addEventListener("click", () => resetGroup("tone"));
   el.resetLight?.addEventListener("click", () => resetGroup("light"));
+  el.blemishDetect?.addEventListener("click", () => { void detectBlemishes(); });
+
+  // 单项/整人前后对照：临时旁路对应组，不改档库、不进历史；原尺寸检查复用 100% 视图。
+  function toggleCompare(group) {
+    const next = nextCompareGroup(readPortraitCompare?.() ?? "", group);
+    setPortraitCompare?.(next);
+    syncCompareButtons();
+  }
+  function syncCompareButtons() {
+    const active = readPortraitCompare?.() ?? "";
+    const pairs = [
+      [el.compareTexture, "texture"],
+      [el.compareTone, "tone"],
+      [el.compareLight, "light"],
+      [el.compareAll, "all"],
+    ];
+    for (const [button, group] of pairs) {
+      if (!button) continue;
+      const on = active === group;
+      button.dataset.active = on ? "1" : "0";
+      button.setAttribute?.("aria-pressed", String(on));
+    }
+  }
+  el.view100?.addEventListener("click", () => setFull100?.());
+  el.compareTexture?.addEventListener("click", () => toggleCompare("texture"));
+  el.compareTone?.addEventListener("click", () => toggleCompare("tone"));
+  el.compareLight?.addEventListener("click", () => toggleCompare("light"));
+  el.compareAll?.addEventListener("click", () => toggleCompare("all"));
 
   function setVisible(visible) {
     if (!el.controls) return;
     el.controls.hidden = !visible;
-    if (visible) syncFromDocument();
-    else { quickDraft = null; void cancelDragGesture(); }
+    if (visible) {
+      syncFromDocument();
+      syncCompareButtons();
+    } else {
+      quickDraft = null;
+      clearBlemishes();
+      if (readPortraitCompare?.()) setPortraitCompare?.("");
+      void cancelDragGesture();
+    }
   }
 
   // 构造期不读 context：页面的 current() 在控制器装配之后才声明（TDZ）。

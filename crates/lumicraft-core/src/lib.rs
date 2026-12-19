@@ -10,6 +10,7 @@ pub mod analysis;
 pub mod auto_mask;
 pub mod auto_select;
 pub mod backend;
+pub mod blemish;
 pub mod color;
 pub mod composite;
 pub mod composition;
@@ -69,6 +70,7 @@ pub use auto_select::{
     hit_test_object, sky_soft_transition,
 };
 pub use backend::{Backend, EngineError, Frame};
+pub use blemish::{BlemishCandidate, BlemishDetectParams, detect_blemishes};
 pub use color::{srgb_decode, srgb_encode};
 pub use composite::{
     AuxImage, COMPOSITE_COVERAGE_RESULT_TYPE, COMPOSITE_MAX_BYTES, CompositeBinding,

@@ -156,9 +156,10 @@ impl EditorService {
         .iter()
         .map(lumicraft_core::range_binding)
         .collect();
-        // V3-15：逐人精修绑定由当前文档 + 源身份解析；缺生效对象即 fail closed。
+        // V3-15：逐人精修绑定从**观察文档**的段解析，单项/整人前后对照只旁路送显、
+        // 不改档库；缺生效对象即 fail closed。
         let portrait = self.resolve_portrait_binding(
-            document,
+            snapshot.portrait.as_ref(),
             &session.source.identity.as_hex(),
             session.source.effective_size,
         )?;
@@ -277,21 +278,46 @@ impl EditorService {
             .iter()
             .map(lumicraft_core::range_binding)
             .collect();
-        let plan = RenderPlan::compile_with_ranges(
-            &snapshot,
-            target,
-            &inputs,
-            person.as_ref().map(|attachment| &attachment.binding),
-            local_lut.as_ref(),
-            skin.as_ref().map(|attachment| &attachment.binding),
-            warp.as_ref().map(|attachment| &attachment.binding),
-            makeup.as_ref().map(|attachment| &attachment.binding),
-            auto.as_ref()
-                .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
-            None,
-            lens.as_ref().map(|attachment| &attachment.ops),
-            &range_bindings,
+        // V3-15：逐人精修绑定从观察文档的段解析；单项/整人对照在这里冻结旁路。
+        let portrait = self.resolve_portrait_binding(
+            snapshot.portrait.as_ref(),
+            &session.source.identity.as_hex(),
+            session.source.effective_size,
         )?;
+        let plan = if portrait.is_some() {
+            RenderPlan::compile_with_portrait(
+                &snapshot,
+                target,
+                &inputs,
+                person.as_ref().map(|attachment| &attachment.binding),
+                local_lut.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
+                portrait.as_ref(),
+                auto.as_ref()
+                    .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+                None,
+                lens.as_ref().map(|attachment| &attachment.ops),
+                &range_bindings,
+            )?
+        } else {
+            RenderPlan::compile_with_ranges(
+                &snapshot,
+                target,
+                &inputs,
+                person.as_ref().map(|attachment| &attachment.binding),
+                local_lut.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
+                auto.as_ref()
+                    .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+                None,
+                lens.as_ref().map(|attachment| &attachment.ops),
+                &range_bindings,
+            )?
+        };
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
         let decision = gate.request_with_lut(
@@ -313,6 +339,7 @@ impl EditorService {
         gate.bind_warp(seq, warp.as_ref());
         gate.bind_auto(seq, auto.as_ref());
         gate.bind_range(seq, &range_bindings);
+        gate.bind_portrait(seq, portrait.as_ref());
         gate.bind_lens(seq, lens.as_ref());
         // 返回挂完附件的票副本；只挂在 gate 内会让执行端缺绑定重编出不同计划。
         let bound = gate
@@ -525,21 +552,46 @@ impl EditorService {
             .iter()
             .map(lumicraft_core::range_binding)
             .collect();
-        let plan = RenderPlan::compile_with_ranges(
-            &snapshot,
-            target,
-            &inputs,
-            person.as_ref().map(|attachment| &attachment.binding),
-            local_lut.as_ref(),
-            skin.as_ref().map(|attachment| &attachment.binding),
-            warp.as_ref().map(|attachment| &attachment.binding),
-            makeup.as_ref().map(|attachment| &attachment.binding),
-            auto.as_ref()
-                .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
-            None,
-            lens.as_ref().map(|attachment| &attachment.ops),
-            &range_bindings,
+        // V3-15：逐人精修绑定从观察文档的段解析；单项/整人对照在这里冻结旁路。
+        let portrait = self.resolve_portrait_binding(
+            snapshot.portrait.as_ref(),
+            &session.source.identity.as_hex(),
+            session.source.effective_size,
         )?;
+        let plan = if portrait.is_some() {
+            RenderPlan::compile_with_portrait(
+                &snapshot,
+                target,
+                &inputs,
+                person.as_ref().map(|attachment| &attachment.binding),
+                local_lut.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
+                portrait.as_ref(),
+                auto.as_ref()
+                    .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+                None,
+                lens.as_ref().map(|attachment| &attachment.ops),
+                &range_bindings,
+            )?
+        } else {
+            RenderPlan::compile_with_ranges(
+                &snapshot,
+                target,
+                &inputs,
+                person.as_ref().map(|attachment| &attachment.binding),
+                local_lut.as_ref(),
+                skin.as_ref().map(|attachment| &attachment.binding),
+                warp.as_ref().map(|attachment| &attachment.binding),
+                makeup.as_ref().map(|attachment| &attachment.binding),
+                auto.as_ref()
+                    .map_or(&[][..], |attachment| attachment.bindings.as_slice()),
+                None,
+                lens.as_ref().map(|attachment| &attachment.ops),
+                &range_bindings,
+            )?
+        };
         let mut gate = lock(&self.preview)?;
         gate.observe(identity.clone());
         let decision = gate.request_with_lut(
@@ -561,6 +613,7 @@ impl EditorService {
         gate.bind_warp(seq, warp.as_ref());
         gate.bind_auto(seq, auto.as_ref());
         gate.bind_range(seq, &range_bindings);
+        gate.bind_portrait(seq, portrait.as_ref());
         gate.bind_lens(seq, lens.as_ref());
         // 返回挂完附件的票副本；只挂在 gate 内会让执行端缺绑定重编出不同计划。
         let bound = gate
@@ -657,7 +710,7 @@ impl EditorService {
                 task.skin.as_ref().map(|attachment| &attachment.binding),
                 task.warp.as_ref().map(|attachment| &attachment.binding),
                 task.makeup.as_ref().map(|attachment| &attachment.binding),
-                None,
+                task.portrait.as_ref(),
                 task.auto.as_ref(),
                 task.lens.as_ref(),
                 &task.ranges,

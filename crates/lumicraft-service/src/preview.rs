@@ -41,6 +41,11 @@ pub enum Observation {
     Before,
     CropTool,
     EdgeTool,
+    /// V3-15 补齐 · 人像单项/整人前后对照：临时旁路对应组，不改档库、不进历史。
+    PortraitTextureBefore,
+    PortraitToneBefore,
+    PortraitLightBefore,
+    PortraitAllBefore,
 }
 
 impl Observation {
@@ -51,6 +56,10 @@ impl Observation {
             Self::Before => "before",
             Self::CropTool => "crop-view",
             Self::EdgeTool => "edge-tool",
+            Self::PortraitTextureBefore => "portrait:texture",
+            Self::PortraitToneBefore => "portrait:tone",
+            Self::PortraitLightBefore => "portrait:light",
+            Self::PortraitAllBefore => "portrait:all",
         }
     }
 }
@@ -94,6 +103,8 @@ pub struct PreviewTask {
     pub auto: Option<crate::auto_mask::AutoAttachment>,
     /// V3-11：随票持有的固定范围对象绑定；执行侧据此注入蒙版求值器。
     pub ranges: Vec<lumicraft_core::RangeBinding>,
+    /// V3-15：随票持有的逐人精修绑定；单项/整人对照在请求时冻结对应旁路，执行侧只认这里。
+    pub portrait: Option<lumicraft_core::PortraitBinding>,
     /// C21：随票持有的确认深度附件；执行侧只认这里的附件。
     pub lens: Option<crate::lens::LensAttachment>,
     /// BR03：请求时冻结的规范蒙版；执行侧据此重建同一份带绑定计划。
@@ -429,6 +440,7 @@ impl PreviewGate {
             person,
             auto: None,
             ranges: Vec::new(),
+            portrait: None,
             lens: None,
             display_target: crate::frame::DisplayTarget::Srgb,
             display_generation: 0,
@@ -447,6 +459,21 @@ impl PreviewGate {
         let attach = |task: &mut PreviewTask| {
             if task.seq == seq {
                 task.ranges = ranges.to_vec();
+            }
+        };
+        if let Some(task) = self.in_flight.as_mut() {
+            attach(task);
+        }
+        if let Some(task) = self.pending.as_mut() {
+            attach(task);
+        }
+    }
+
+    /// V3-15：给刚入队的预览票挂上逐人精修绑定。只按序号匹配，不改其他冻结字段。
+    pub fn bind_portrait(&mut self, seq: u64, portrait: Option<&lumicraft_core::PortraitBinding>) {
+        let attach = |task: &mut PreviewTask| {
+            if task.seq == seq {
+                task.portrait = portrait.cloned();
             }
         };
         if let Some(task) = self.in_flight.as_mut() {

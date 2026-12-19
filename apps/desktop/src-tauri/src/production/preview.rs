@@ -510,6 +510,11 @@ fn prod_preview_blocking(
         // FIX08/R03：修边工具帧——保留编辑但不叠合成层变换，供源坐标落笔。
         _ if req.observe == "edge-tool" => Observation::EdgeTool,
         _ if req.observe == "before" => Observation::Before,
+        // V3-15 补齐 · 人像单项/整人前后对照（临时旁路，不改档库）。
+        _ if req.observe == "portrait:texture" => Observation::PortraitTextureBefore,
+        _ if req.observe == "portrait:tone" => Observation::PortraitToneBefore,
+        _ if req.observe == "portrait:light" => Observation::PortraitLightBefore,
+        _ if req.observe == "portrait:all" => Observation::PortraitAllBefore,
         _ => Observation::After,
     };
     // 先有同代尺寸再取片：请求带着它规划时用的构图身份与编辑代次，

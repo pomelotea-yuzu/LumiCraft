@@ -520,6 +520,9 @@ const state = {
   // UI04：共享滚动容器在进入专用栏前的位置；只记调整子模式，不记忆各专用栏。
   panelScrollTop: 0,
   compare: false,
+  // V3-15 补齐 · 人像单项/整人前后对照：空=不旁路；否则 texture/tone/light/all。
+  // 只是送显观察配方，不改档库、不进历史；切工具/离面板时清空。
+  portraitCompare: "",
   // 服务侧离页冻结的权威回显：取消离页只解这一成因，不顺手解开「前」。
   serviceFrozen: false,
   tool: "view",
@@ -736,6 +739,7 @@ const readEditorContext = () => ({
   makeupRect: state.makeupRect ?? null,
   doc: state.doc,
   sourceSize: state.size ?? null,
+  sourceHex: state.sourceId ?? "",
 });
 
 // FIX07：首存后服务侧才按档库回填方案 ID／修订令牌；开图与每次确认后都从
@@ -1539,6 +1543,16 @@ const portraitController = createPortraitController({
   requestPreview: () => requestPreview(),
   refreshStatus: () => refreshStatus(),
   drawOverlay: () => scheduleOverlay(),
+  // V3-15 补齐：瑕疵候选勾选后走既有取样段提交路径（不另开命令）。
+  applyPatches: (patches, options) => applyPatches(patches, options),
+  readSampledItems: () => segmentItems(current()),
+  // V3-15 补齐 · 人像单项/整人对照与 100% 检查（只改观察配方，不写档库）。
+  readPortraitCompare: () => state.portraitCompare ?? "",
+  setPortraitCompare: (group) => {
+    state.portraitCompare = group;
+    void requestPreview();
+  },
+  setFull100: () => { void setView("full100"); },
 });
 
 const makeupController = createMakeupController({

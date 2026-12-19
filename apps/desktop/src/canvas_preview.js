@@ -149,6 +149,20 @@ export function createCanvasPreview({
         origin: { x: region.x, y: region.y },
       };
     }
+    // V3-15 补齐 · 人像单项/整人前后对照：沿用当前视图几何，只把 observe 换成
+    // 临时旁路配方；composition 仍取 after（人像以外的全局/局部/调色照常）。
+    if (state.portraitCompare) {
+      const observe = `portrait:${state.portraitCompare}`;
+      if (state.view === "full100") {
+        const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
+        return {
+          mode: "full100", observe, composition,
+          grid: { width: region.width, height: region.height },
+          origin: { x: region.x, y: region.y },
+        };
+      }
+      return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
+    }
     if (state.tool === "crop" && !state.checkingFinal) {
       // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G
       return { mode: "cropview", observe: "after", composition, grid: visibleGrid(composition, "cropview"), origin: { x: 0, y: 0 } };

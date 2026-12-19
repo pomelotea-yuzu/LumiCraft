@@ -41,8 +41,16 @@
 - `batch-adjustment-sync` / `global-light-and-color` / `resumable-export-queue` 各追加一条 V3-15 Requirement。
 - `openspec/specs/README.md` 更新活动规范列表与三份规范的 V3-15 说明。
 
+## 后续补齐（2026-12-19 同日，HEAD d8b02cc）
+
+归档后按用户要求把三项遗留补齐，提交 `d8b02cc`；全量 `./scripts/check.sh` 重跑绿（466 node + Rust 全测 + clippy + fmt + hygiene）。
+
+- **瑕疵候选自动建议（2.4 补齐）**：core 新增 `blemish.rs` 确定性检测——皮肤覆盖内、保护外，按局部反差+颜色偏离提示暗斑/色沉，面积验证滤噪、NMS 限量、稳定坐标 ID。服务 `suggest_blemishes` 走上游显影代理、绑定条目/源/修订/激活，迟到候选整批丢弃。前端 `blemish_candidates.js` 逐处勾选转 V3-12 取样项并锁本人皮肤 `donor_cover`。测试：core 6 项、服务 4 项、node 6+ 项。
+- **原尺寸/单项对照控件（2.5 补齐）**：人像面板新增 `原尺寸检查` 与 `对照肤质/肤色/光影/整人` 按钮。`Observation` 增 4 个对照配方，`observed_document` 临时旁路对应组/整人，不改档库、不进历史。前端 `state.portraitCompare` 只改送显 observe。同组再点取消。
+- **交互预览逐人成像（实质 bug 修复）**：发现 `PreviewTask` 从未携带 `PortraitBinding`，交互预览（`request_preview_observed`）根本不显示逐人精修——此前只用 `export_preview` 测，漏了这条路径。已给 `PreviewTask` 加 `portrait` 字段、`PreviewSlot::bind_portrait`、两条请求路径冻结绑定、执行端 render 传入；plan_id 随之含 portrait 身份。
+
 ## 已知限制（如实标注）
 
-- **3.4 真机 GUI 逐项走查未完成**：当前会话 AX 树对本应用 WebView 内的工具分类按钮不可见（`AXButton` 空），坐标点击也未命中，按「卡住两三轮就找人」规则停止调试。核心功能由 40+ 定向测试、457 node 测试与 release 构建覆盖，非「未实现」。
-- **瑕疵候选自动建议**：本次接通手动点修与供体足迹约束，未实现从图像自动检测瑕疵并逐处建议候选的 UI 列表；设计中的候选取点仍可由用户在本人皮肤内手动落点完成。
-- **原尺寸/全图切换、单项前后对照的专属控件**：复用既有画布缩放与对照入口，未新增逐人专属的前后旁路按钮。
+- **3.4 真机 GUI 逐项走查部分完成**：release 构建成功，真机启动/打开样片/进入人像面板/新增控件全部渲染/按钮可点/无 JS 错误，证据见 `artifacts/v3-15-verification/gui/walkthrough-2026-12-19.md` 与截图。完整「选人→确认范围→建条目→采用→首次保存→重开→出片」需多步向导与原生保存对话框，AX 自动化在此卡住，按「卡住两三轮就找人」规则停止，请用户肉眼验收；服务层 40+ 集成测试已覆盖该链路，非「未实现」。
+- **多人合照样片**：素材缺口（非能力问题），单人样片已走通。
+- **瑕疵候选检测算法**：保守启发式（局部反差+颜色），不依赖 ML 模型；复杂肤色/光照下的召回由用户手动落点补足。

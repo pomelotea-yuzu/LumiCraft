@@ -4354,6 +4354,26 @@ fn observed_document(candidate: &EditDocument, observation: Observation) -> Edit
             composition: None,
             ..candidate.clone()
         },
+        // V3-15 补齐 · 人像单项/整人前后对照：只改送显文档，不改档库、不进历史。
+        // 用组开关旁路对应效果，参数值原样保留；其余人物、其他组与全局编辑照常。
+        Observation::PortraitTextureBefore
+        | Observation::PortraitToneBefore
+        | Observation::PortraitLightBefore
+        | Observation::PortraitAllBefore => {
+            let mut observed = candidate.clone();
+            if let Some(segment) = observed.portrait.as_mut() {
+                for entry in &mut segment.entries {
+                    match observation {
+                        Observation::PortraitTextureBefore => entry.texture_enabled = false,
+                        Observation::PortraitToneBefore => entry.tone_enabled = false,
+                        Observation::PortraitLightBefore => entry.light_enabled = false,
+                        Observation::PortraitAllBefore => entry.enabled = false,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            observed
+        }
     }
 }
 

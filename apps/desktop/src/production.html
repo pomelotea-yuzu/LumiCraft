@@ -824,7 +824,19 @@
               <button id="portrait-reset-tone" type="button">复位肤色</button>
               <button id="portrait-reset-light" type="button">复位光影</button>
             </div>
-            <p class="tool-hint" id="portrait-status">在「人物」确认范围后，用逐人精修分别调整肤质、肤色与光影。快速精修需明确采用。</p>
+            <div class="tool-row">
+              <button id="portrait-blemish-detect" type="button">检测瑕疵候选</button>
+              <span id="portrait-blemish-status" class="tool-hint"></span>
+            </div>
+            <div class="tool-row">
+              <button id="portrait-view-100" type="button">原尺寸检查</button>
+              <button id="portrait-compare-texture" type="button" aria-pressed="false">对照肤质</button>
+              <button id="portrait-compare-tone" type="button" aria-pressed="false">对照肤色</button>
+              <button id="portrait-compare-light" type="button" aria-pressed="false">对照光影</button>
+              <button id="portrait-compare-all" type="button" aria-pressed="false">对照整人</button>
+            </div>
+            <div id="portrait-blemish-list" role="listbox" aria-label="瑕疵候选，逐处勾选"></div>
+            <p class="tool-hint" id="portrait-status">在「人物」确认范围后，用逐人精修分别调整肤质、肤色与光影。快速精修需明确采用。瑕疵候选默认未勾选，勾选后才取样修复。</p>
           </div>
           <div id="makeup-controls" hidden>
             <div class="tool-row">

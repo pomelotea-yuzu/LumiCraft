@@ -218,3 +218,27 @@ pub fn prod_portrait_overlay(
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(overlay).map_err(|e| e.to_string())
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlemishSuggestReq {
+    pub entry_id: String,
+    #[serde(default)]
+    pub activation: Option<u64>,
+}
+
+/// V3-15 补齐 · 逐人瑕疵候选建议（只提示、不落档）。
+#[tauri::command]
+pub fn prod_portrait_blemish_suggest(
+    state: State<'_, ProdState>,
+    req: BlemishSuggestReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let wire = state
+        .service
+        .suggest_blemishes(&req.entry_id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(wire).map_err(|e| e.to_string())
+}
