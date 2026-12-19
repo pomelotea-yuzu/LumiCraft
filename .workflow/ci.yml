@@ -2,15 +2,11 @@
 #
 # 与 .github/workflows/ci.yml 共用 ./scripts/check.sh，判据不重复实现。
 #
-# 状态：未在 Gitee Go 实测。首次运行后请把结论补到本文件注释，未验证不得当通过。
+# 状态：Gitee Go 仅有 Linux 构建机，无法跑本项目依赖的 Vision/CoreML/Metal 桥接；
+# 完整 Rust 门禁（fmt/clippy/test/node）只在 macOS 的 GitHub Actions 跑。
+# 本流水线只做跨平台的仓库洁净度检查，避免 Linux 上因缺平台符号误报红灯。
 #
-# 两条经验沿用：
-#   1. 步骤插件对运行时版本的支持不可靠，真正的 Rust 版本由命令自行安装并打印校验；
-#   2. Gitee Go 的 commands 逐条执行、单条失败不短路，因此门禁必须用 && 串成一条命令，
-#      由最终退出码判败，避免"前面红了整体还绿"。
-#
-# 卡住排查：若页面长期「排队中」，先查 Gitee Go 额度与构建机；若「构建中」无日志，
-# 看 [1/4]–[4/4] 检查点。rustup 与 Cargo 索引走 USTC（rsproxy 在 Gitee 侧曾 504），门禁 20 分钟超时。
+# Gitee Go 的 commands 逐条执行、单条失败不短路，因此用 && 串成一条命令，由最终退出码判败。
 
 version: '1.0'
 name: ci-gates
@@ -33,23 +29,11 @@ stages:
     trigger: auto
     steps:
       - step: build@nodejs
-        name: check_gates
-        displayName: 'Rust 1.99.1 + 仓库门禁'
-        # 占位：本步骤只借用 Linux 运行环境，Node 版本不参与 Rust 构建
+        name: check_hygiene
+        displayName: '仓库洁净度（Rust 完整门禁见 macOS CI）'
         nodeVersion: 24.21.0
         commands:
           - >-
-            echo "[1/4] rustup-init" && date
-            && export RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static
-            && export RUSTUP_UPDATE_ROOT=https://mirrors.ustc.edu.cn/rust-static/rustup
-            && curl --connect-timeout 10 --max-time 120 --retry 3 --retry-delay 2 -sSf
-            https://mirrors.ustc.edu.cn/rust-static/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init
-            && chmod +x /tmp/rustup-init
-            && /tmp/rustup-init -y --profile minimal --default-toolchain 1.99.1 -c rustfmt -c clippy
-            && . "$HOME/.cargo/env"
-            && echo "[2/4] rust ready" && date && rustc --version && cargo --version
-            && echo "[3/4] cargo mirror + gates" && date
-            && mkdir -p "$HOME/.cargo"
-            && printf '%s\n' '[source.crates-io]' 'replace-with = "ustc-sparse"' '' '[source.ustc-sparse]' 'registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"' > "$HOME/.cargo/config.toml"
-            && timeout 1200 ./scripts/check.sh
-            && echo "[4/4] done" && date
+            echo "[1/2] hygiene" && date
+            && ./scripts/check.sh --hygiene
+            && echo "[2/2] done" && date
