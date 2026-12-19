@@ -499,3 +499,17 @@ pub fn prod_sync_undo(state: State<'_, ProdState>) -> Result<serde_json::Value, 
         "undone": record.entries.len(),
     }))
 }
+
+/// FIX09 T07：重试最近一批同步的未完成行（失败/未执行），沿用同一冻结参考。
+#[tauri::command]
+pub fn prod_sync_retry(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let batch = state
+        .service
+        .sync_retry_unfinished()
+        .map_err(|e| state.fail(e))?;
+    Ok(json!({
+        "batchId": batch.id,
+        "done": batch.done,
+        "saved": batch.items.iter().filter(|i| matches!(i.outcome, lumicraft_service::SyncOutcome::Saved { .. })).count(),
+    }))
+}

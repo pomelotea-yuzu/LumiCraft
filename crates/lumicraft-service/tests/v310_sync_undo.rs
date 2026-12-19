@@ -178,6 +178,138 @@ fn undo_restores_replaced_target_to_pre_state() {
 }
 
 #[test]
+fn undo_blocked_row_does_not_stop_other_rows() {
+    // FIX09 T07：两目标同步到 0.5；之后首行 B 被改到 0.7，撤销时 B 的条件头失效
+    // 应受阻，但次行 C 仍应恢复到 0.1。修复前首行失败直接 return，C 没被撤销。
+    let dir = temp_dir("partial");
+    for (name, color) in [("a.png", 20), ("b.png", 60), ("c.png", 100)] {
+        std::fs::write(dir.join(name), png(color)).unwrap();
+    }
+    let service = group(&dir);
+    let a = photo_id(&service, 0);
+    let b = photo_id(&service, 1);
+    let c = photo_id(&service, 2);
+    for t in [&b, &c] {
+        service.activate_photo(t).unwrap();
+        commit_value(&service, "tone.contrast", 0.1);
+        let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    }
+    service.activate_photo(&a).unwrap();
+    commit_value(&service, "tone.contrast", 0.5);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+
+    let mut req = formal_sync(&service, &a, &b, None, None, None);
+    req.target_ids = vec![b.clone(), c.clone()];
+    let pre = service
+        .sync_precheck(&SyncPrecheckRequest {
+            workspace_id: req.workspace_id.clone(),
+            target_ids: req.target_ids.clone(),
+        })
+        .unwrap();
+    req.target_variants = pre
+        .rows
+        .iter()
+        .map(|row| {
+            let h = row.variants.iter().find(|v| v.current).unwrap();
+            SyncTargetChoice {
+                photo_id: row.photo_id.clone(),
+                variant_id: Some(h.variant_id.clone()),
+                expected_revision: None,
+                expectation: Some(SyncTargetExpectation::Exact {
+                    variant_id: h.variant_id.clone(),
+                    revision: h.revision,
+                    revision_token: h.revision_token.clone(),
+                }),
+                binding_sha256: row.binding_sha256.clone(),
+            }
+        })
+        .collect();
+    let job = service.sync_begin(req).unwrap();
+    let batch = service.sync_drive(job.id).unwrap();
+    assert!(
+        batch
+            .items
+            .iter()
+            .all(|i| matches!(i.outcome, SyncOutcome::Saved { .. }))
+    );
+    assert_eq!(batch.items[0].photo_id, b);
+
+    // 篡改首行 B 到 0.7，让它的撤销条件头失效。
+    service.activate_photo(&b).unwrap();
+    commit_value(&service, "tone.contrast", 0.7);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+    service.close_archive().unwrap();
+    drop(service);
+
+    let service = group(&dir);
+    // 撤销整批：首行受阻返回 partial，但次行 C 必须已恢复到 0.1。
+    assert!(service.sync_undo_batch().is_err(), "首行受阻应报部分失败");
+    service.activate_photo(&c).unwrap();
+    assert_eq!(
+        contrast_of(&service),
+        Some(0.1),
+        "次行 C 应不受首行失败影响而被撤销"
+    );
+    service.activate_photo(&b).unwrap();
+    assert_eq!(
+        contrast_of(&service),
+        Some(0.7),
+        "受阻的 B 保留用户后来的修改"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn retry_unfinished_reruns_stopped_rows_from_frozen_job() {
+    // FIX09 T07：停止后所有行 NotRun，重开前的冻结作业应能重试未完成行，
+    // 沿用同一参考与选项；已成功行不补写。
+    let dir = temp_dir("retry");
+    for (name, color) in [("a.png", 20), ("b.png", 60)] {
+        std::fs::write(dir.join(name), png(color)).unwrap();
+    }
+    let service = group(&dir);
+    let a = photo_id(&service, 0);
+    let b = photo_id(&service, 1);
+
+    service.activate_photo(&b).unwrap();
+    let target_sha = sha_of(&service);
+    service.activate_photo(&a).unwrap();
+    commit_value(&service, "tone.contrast", 0.5);
+    let _ = service.flush_saves(std::time::Duration::from_secs(2));
+
+    let req = formal_sync(
+        &service,
+        &a,
+        &b,
+        Some(SyncTargetExpectation::NoRecord),
+        Some(target_sha),
+        None,
+    );
+    let job = service.sync_begin(req).unwrap();
+    // 接纳后立即停止：drive 时该行 NotRun，未写入。
+    service.sync_stop(job.id).unwrap();
+    let stopped = service.sync_drive(job.id).unwrap();
+    assert!(
+        stopped
+            .items
+            .iter()
+            .all(|i| matches!(i.outcome, SyncOutcome::NotRun))
+    );
+
+    // 重试未完成：应重跑该行并成功写入。
+    let retried = service.sync_retry_unfinished().unwrap();
+    assert!(
+        retried
+            .items
+            .iter()
+            .any(|i| matches!(i.outcome, SyncOutcome::Saved { .. }))
+    );
+    service.activate_photo(&b).unwrap();
+    assert_eq!(contrast_of(&service), Some(0.5), "重试后目标应拿到参考值");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn undo_removes_no_record_first_save() {
     let dir = temp_dir("norecord");
     for (name, color) in [("a.png", 20), ("b.png", 60)] {

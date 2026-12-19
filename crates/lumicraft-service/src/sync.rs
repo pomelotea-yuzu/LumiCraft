@@ -730,6 +730,71 @@ impl EditorService {
         self.sync_finish(id)
     }
 
+    /// FIX09 T07：重试最近一批未完成的行。沿用冻结作业的同一次参考与选项，
+    /// 只带回写失败、基线待复核与未执行行；已成功、无变化和主动跳过项不补写。
+    /// 新作业沿用同一批身份前缀，撤销入口仍归同一批。
+    ///
+    /// # Errors
+    /// 最近没有已结算的同步批次、无可重试行或作业接纳失败。
+    pub fn sync_retry_unfinished(&self) -> Result<SyncBatch, ServiceError> {
+        let (job, failed_ids) = {
+            let last_job = lock(&self.last_sync_job)?
+                .clone()
+                .ok_or(ServiceError::Fault("retry.no_job"))?;
+            let batch = lock(&self.last_sync)?
+                .clone()
+                .ok_or(ServiceError::Fault("retry.no_batch"))?;
+            let failed: Vec<String> = batch
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item.outcome,
+                        SyncOutcome::Failed { .. } | SyncOutcome::NotRun
+                    )
+                })
+                .map(|item| item.photo_id.clone())
+                .collect();
+            if failed.is_empty() {
+                return Err(ServiceError::Fault("retry.none"));
+            }
+            (last_job, failed)
+        };
+        // 只保留失败行，重新接纳为新作业（沿用冻结的参考/选项/凭据字段）。
+        let mut retry_job = job.clone();
+        retry_job
+            .targets
+            .retain(|target| failed_ids.contains(&target.photo_id));
+        retry_job.id = self.sync_seq.fetch_add(1, Ordering::SeqCst);
+        let batch = SyncBatch {
+            id: retry_job.id,
+            items: retry_job
+                .targets
+                .iter()
+                .map(|target| SyncItem {
+                    photo_id: target.photo_id.clone(),
+                    outcome: SyncOutcome::NotRun,
+                })
+                .collect(),
+            done: false,
+            stopped: false,
+        };
+        let retry_id = retry_job.id;
+        {
+            let mut slot = lock(&self.sync)?;
+            if slot.is_some() {
+                return Err(ServiceError::Busy("sync.batch"));
+            }
+            *slot = Some(ActiveSync {
+                job: retry_job,
+                batch,
+                stop: Arc::new(AtomicBool::new(false)),
+                undo_entries: Vec::new(),
+            });
+        }
+        self.sync_drive(retry_id)
+    }
+
     /// 请求停止剩余目标；已提交项不回滚。
     ///
     /// # Errors
@@ -1379,6 +1444,7 @@ impl EditorService {
         if let Some(archive) = self.archive_handle() {
             let record = crate::archive::SyncUndoRecord {
                 batch_id: batch_id.to_string(),
+                seq: 0, // 档库在 put_sync_undo 内分配单调序号。
                 source_sha256: source_sha256.to_string(),
                 workspace_id: workspace_id.to_string(),
                 entries: entries.to_vec(),
@@ -1404,6 +1470,10 @@ impl EditorService {
         if let Ok(mut last) = self.last_sync.lock() {
             *last = Some(active.batch.clone());
         }
+        // FIX09 T07：保留冻结作业供「重试未完成」复用同一参考与选项。
+        if let Ok(mut last_job) = self.last_sync_job.lock() {
+            *last_job = Some(active.job.clone());
+        }
         Ok(active.batch)
     }
 
@@ -1428,11 +1498,14 @@ impl EditorService {
             .ok_or(ServiceError::Fault("undo.none"))?;
         // 撤销不要求停留在某一张照片：逐项按凭据中的原片摘要解析绑定后条件恢复。
         // source_sha256 仅随凭据留痕，供任务面板展示来源身份，不作为撤销门槛。
+        // FIX09 T07：单项失败不能提前 return 阻断其余行——续行仍按凭据恢复；
+        // 失败行保留在凭据中供后续重试，凭据只在整批都成功时清除。
+        let mut failed = 0usize;
         for entry in &record.entries {
-            let binding = archive
-                .binding_by_sha(&entry.binding_sha256)
-                .map_err(|_| ServiceError::Fault("undo.binding"))?
-                .ok_or(ServiceError::Stale("undo.binding"))?;
+            let Ok(Some(binding)) = archive.binding_by_sha(&entry.binding_sha256) else {
+                failed += 1;
+                continue;
+            };
             let result = match &entry.action {
                 crate::archive::UndoAction::Replaced {
                     variant_id,
@@ -1489,10 +1562,14 @@ impl EditorService {
                     None,
                 ),
             };
-            // 单项失败不阻断其它项：保留原因，凭据不清除以便重试。
+            // 单项失败记录并继续其余行；凭据保留以便对受阻行重试。
             if result.is_err() {
-                return Err(ServiceError::Fault("undo.blocked"));
+                failed += 1;
             }
+        }
+        if failed > 0 {
+            // 能恢复的行已恢复；受阻行保留在凭据中，返回明确的部分受阻状态。
+            return Err(ServiceError::Fault("undo.partial"));
         }
         archive
             .clear_sync_undo(&record.batch_id)

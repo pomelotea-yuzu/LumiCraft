@@ -576,6 +576,8 @@ pub struct EditorService {
     sync: Mutex<Option<ActiveSync>>,
     /// 最近一批终态：让前端在占用释放后仍能读到真实结果。
     last_sync: Mutex<Option<crate::sync::SyncBatch>>,
+    /// FIX09 T07：最近一批的冻结作业，供「重试未完成」按同一参考与选项重跑失败行。
+    last_sync_job: Mutex<Option<crate::sync::SyncJob>>,
     sync_seq: AtomicU64,
     /// 试用令牌只增不复用。
     trial_seq: AtomicU64,
@@ -738,6 +740,7 @@ impl EditorService {
             switching: AtomicBool::new(false),
             sync: Mutex::new(None),
             last_sync: Mutex::new(None),
+            last_sync_job: Mutex::new(None),
             sync_seq: AtomicU64::new(1),
             trial_seq: AtomicU64::new(1),
             preset_thumbs: Mutex::new(std::collections::HashMap::new()),

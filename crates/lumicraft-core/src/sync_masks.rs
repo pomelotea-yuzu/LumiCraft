@@ -106,24 +106,36 @@ pub fn apply_mask_params_to_segment(segment: &mut ManualMaskSegment, intent: &Ma
     let Some(selection) = selection else {
         return false;
     };
+    // FIX09 T06：先按稳定 ID 收集同类目标蒙版（设计 §4.4）。恰好一张才套参数；
+    // 两张以上属冲突，默认跳过一张都不改——修复前会盲目把所有同类都覆盖成参考值。
+    let matching: Vec<u32> = segment
+        .masks
+        .iter()
+        .filter(|mask| {
+            mask.enabled
+                && mask.components.iter().any(|c| {
+                    c.enabled
+                        && matches!(
+                            &c.geometry,
+                            ComponentGeometry::Automatic { selection: s, .. } if *s == selection
+                        )
+                })
+        })
+        .map(|mask| mask.id)
+        .collect();
+    if matching.len() != 1 {
+        return false;
+    }
+    let target_id = matching[0];
     let mut applied = false;
     for mask in &mut segment.masks {
-        if !mask.enabled {
+        if mask.id != target_id {
             continue;
         }
-        let has_kind = mask.components.iter().any(|c| {
-            c.enabled
-                && matches!(
-                    &c.geometry,
-                    ComponentGeometry::Automatic { selection: s, .. } if *s == selection
-                )
-        });
-        if has_kind {
-            mask.params = intent.params.clone();
-            mask.edge = intent.edge;
-            mask.inverted = intent.inverted;
-            applied = true;
-        }
+        mask.params = intent.params.clone();
+        mask.edge = intent.edge;
+        mask.inverted = intent.inverted;
+        applied = true;
     }
     applied
 }
@@ -354,6 +366,48 @@ mod tests {
         // 无同类自动组件时不改段。
         let foreign = extract_mask_intent(&auto_mask(2, AutoSelectKind::Body));
         assert!(!apply_mask_params_to_segment(&mut seg, &foreign));
+    }
+
+    #[test]
+    fn conflicting_duplicate_masks_are_left_untouched_by_default() {
+        // FIX09 T06：目标有两张同类（sky）自动蒙版 = 冲突。默认跳过，一张都不改；
+        // 不能像修复前那样把两张的参数都覆盖成参考值。
+        let mut first = auto_mask(9, AutoSelectKind::Sky);
+        let mut second = auto_mask(10, AutoSelectKind::Sky);
+        // 目标各自保留不同的原参数。
+        let spec = spec_for_str("exposure.ev").unwrap();
+        first.params = ParamSet::new();
+        let _ = first
+            .params
+            .insert(&spec.key, ParamValue::F32(-1.0), SourceKind::Ordinary);
+        second.params = ParamSet::new();
+        let _ = second
+            .params
+            .insert(&spec.key, ParamValue::F32(0.25), SourceKind::Ordinary);
+
+        let intent = extract_mask_intent(&auto_mask(1, AutoSelectKind::Sky));
+        let mut seg = ManualMaskSegment {
+            version: crate::manual_mask::MANUAL_MASK_SEGMENT_VERSION,
+            masks: vec![first, second],
+        };
+        let applied = apply_mask_params_to_segment(&mut seg, &intent);
+        assert!(!applied, "同类蒙版冲突应默认跳过，不写入");
+        assert_eq!(seg.masks[0].param("exposure.ev"), -1.0, "第一张保持原参数");
+        assert_eq!(seg.masks[1].param("exposure.ev"), 0.25, "第二张保持原参数");
+    }
+
+    #[test]
+    fn single_same_kind_mask_still_receives_params() {
+        // 无冲突（只有一张同类）时仍套参数，保持既有行为。
+        let mut target = auto_mask(9, AutoSelectKind::Sky);
+        target.params = ParamSet::new();
+        let intent = extract_mask_intent(&auto_mask(1, AutoSelectKind::Sky));
+        let mut seg = ManualMaskSegment {
+            version: crate::manual_mask::MANUAL_MASK_SEGMENT_VERSION,
+            masks: vec![target],
+        };
+        assert!(apply_mask_params_to_segment(&mut seg, &intent));
+        assert_eq!(seg.masks[0].param("exposure.ev"), 0.5, "单张同类应套参数");
     }
 
     #[test]

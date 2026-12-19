@@ -695,6 +695,7 @@ pub fn run() {
             production::presets::prod_sync_status,
             production::presets::prod_sync_stop,
             production::presets::prod_sync_undo,
+            production::presets::prod_sync_retry,
             production::presets::prod_preset_trial,
             production::presets::prod_preset_trial_cancel,
             production::presets::prod_preset_apply,

@@ -176,7 +176,13 @@ impl ImageRecipe {
         // 范围对象按源身份/尺寸/几何/版本/内容校验（审阅 R2），不含显影键；
         // 调用方（窄编译入口）已做这些校验，这里只核对 ID 覆盖完整与去重。
         let mut range_bindings: Vec<crate::manual_mask::RangeBinding> = Vec::new();
-        if let Some(segment) = snapshot.manual_masks.as_ref() {
+        // FIX09 T06：无绑定编译入口（`of` 转发空表）用于显影/识别/准备解码，本就不解析
+        // 范围对象；此时不强制 wanted 的绑定，否则含自动蒙版的快照在这类入口上会误报
+        // MissingRangeObject。正式入口由 service 的 resolve_range_attachments 保证
+        // 「有引用但缺对象」先报错，不会以空表进入，fail-closed 不受影响。
+        if !ranges.is_empty()
+            && let Some(segment) = snapshot.manual_masks.as_ref()
+        {
             let wanted: Vec<&str> = segment
                 .masks
                 .iter()

@@ -81,6 +81,10 @@ pub enum UndoAction {
 #[serde(rename_all = "camelCase")]
 pub struct SyncUndoRecord {
     pub batch_id: String,
+    /// 跨重启单调递增的批次序号：最近一批按它判定，不用秒级时间或 `batch_id` 字符串排序。
+    /// 旧档缺省 0；新写入由档库在事务内分配当前最大 +1。
+    #[serde(default)]
+    pub seq: u64,
     /// 参考照片的内容摘要，重开后核对来源未变。
     pub source_sha256: String,
     pub workspace_id: String,
@@ -195,25 +199,43 @@ impl QueueState {
 
 impl super::Archive {
     /// 记录最近一批可撤销同步；新批覆盖旧批（撤销入口只对最近一批有效）。
+    /// 批次序号在档库内单调分配，跨重启不复用，不依赖同秒的时间戳或 `batch_id` 字典序。
     pub(crate) fn put_sync_undo(&self, record: &SyncUndoRecord) -> Result<(), ArchiveError> {
-        let payload =
-            serde_json::to_string(record).map_err(|_| ArchiveError::Write("undo_encode"))?;
         let conn = self.connection()?;
+        // 每次写入都取当前最大 seq +1。batch_id 是进程内作业号、重开会复用，同一
+        // id 也可能是「新批」而非「同批重试」；两种情况下它都是最近一次有写入的
+        // 操作，都该拿到最大 seq。同批重试再写一次也没问题——撤销仍指向同一 batch_id。
+        let max_seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(CAST(json_extract(payload, '$.seq') AS INTEGER)), 0)
+                 FROM sync_undo",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| ArchiveError::Write("undo_seq"))?;
+        let mut stored = record.clone();
+        stored.seq = u64::try_from(max_seq.max(0))
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let payload =
+            serde_json::to_string(&stored).map_err(|_| ArchiveError::Write("undo_encode"))?;
         conn.execute(
             "INSERT INTO sync_undo (batch_id, payload, created_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(batch_id) DO UPDATE SET payload = excluded.payload",
+             ON CONFLICT(batch_id) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at",
             params![record.batch_id, payload, super::now_seconds()],
         )
         .map_err(|_| ArchiveError::Write("undo_put"))?;
         Ok(())
     }
 
-    /// 读回最近一批可撤销同步。
+    /// 读回最近一批可撤销同步（按持久 seq，不按秒级时间/字符串排序）。
     pub(crate) fn latest_sync_undo(&self) -> Result<Option<SyncUndoRecord>, ArchiveError> {
         let conn = self.connection()?;
         let payload: Option<String> = conn
             .query_row(
-                "SELECT payload FROM sync_undo ORDER BY created_at DESC, batch_id DESC LIMIT 1",
+                "SELECT payload FROM sync_undo
+                 ORDER BY CAST(json_extract(payload, '$.seq') AS INTEGER) DESC, created_at DESC
+                 LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -494,6 +516,7 @@ mod tests {
     fn undo_record_roundtrip_preserves_each_action_kind() {
         let record = SyncUndoRecord {
             batch_id: "b-1".into(),
+            seq: 0,
             source_sha256: "a".repeat(64),
             workspace_id: "w-1".into(),
             entries: vec![
@@ -533,6 +556,57 @@ mod tests {
             back.entries[1].action,
             UndoAction::NoRecordFirst { .. }
         ));
+    }
+
+    #[test]
+    fn latest_undo_follows_monotonic_seq_not_batch_id_or_seconds() {
+        // 批次 id 是进程内作业号，重开后复用（sync-1、sync-2、sync-1）；
+        // 同秒写入时按 batch_id 字典序会错误地选 sync-2。seq 才代表真实先后。
+        let dir = std::env::temp_dir().join(format!(
+            "lc-fix09-undo-seq-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = |batch: &str, tag: &str| SyncUndoRecord {
+            batch_id: batch.into(),
+            seq: 0,
+            source_sha256: "a".repeat(64),
+            workspace_id: "w".into(),
+            entries: vec![UndoEntry {
+                photo_id: tag.into(),
+                binding_sha256: "b".repeat(64),
+                action: UndoAction::Replaced {
+                    variant_id: tag.into(),
+                    before_revision: 1,
+                    before_token: "t1".into(),
+                    after_revision: 2,
+                    after_token: "t2".into(),
+                    before_document: "{}".into(),
+                    document_schema: 16,
+                    image_versions: "{}".into(),
+                },
+            }],
+        };
+
+        {
+            let archive = super::super::Archive::open(&dir).unwrap();
+            archive.put_sync_undo(&record("sync-1", "first")).unwrap();
+            archive.put_sync_undo(&record("sync-2", "second")).unwrap();
+            // 第三批作业号又是 sync-1（重开后计数器复位），覆盖同 id 行。
+            archive.put_sync_undo(&record("sync-1", "third")).unwrap();
+        }
+        // 重开档库后读最近一批。
+        let archive = super::super::Archive::open(&dir).unwrap();
+        let latest = archive.latest_sync_undo().unwrap().unwrap();
+        assert_eq!(latest.batch_id, "sync-1", "最近一批应是最后写入的 sync-1");
+        assert_eq!(latest.entries[0].photo_id, "third", "应是第三批的条目");
+        assert_eq!(latest.seq, 3, "第三批拿到最大序号");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

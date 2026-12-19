@@ -6,6 +6,7 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
   const panel = doc.getElementById("task-panel");
   const rowsEl = doc.getElementById("task-rows");
   const stopBtn = doc.getElementById("task-stop");
+  const retrySyncBtn = doc.getElementById("task-retry-sync");
   const undoBtn = doc.getElementById("task-undo");
   const unfinishedEl = doc.getElementById("task-unfinished");
   const openBtn = doc.getElementById("task-open");
@@ -102,6 +103,11 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     stopBtn.hidden = !projected.stoppable;
     // V3-10：同步批次完成后提供「撤销本批」；导出批次的续跑由「未完成队列」承载。
     undoBtn.hidden = !(kind === "sync" && batch?.done === true);
+    // FIX09 T07：同步批次有失败/未执行行时提供「重试未完成」。
+    retrySyncBtn.hidden = !(
+      kind === "sync" && batch?.done === true
+      && projected.rows.some((row) => row.status === "failed" || row.status === "notRun")
+    );
   }
 
   /** 单个失败行换目录重试：固定原批/原图/原失败尝试，只提交所选行。 */
@@ -179,6 +185,14 @@ export function createTaskController({ document: doc, invoke, status, fail }) {
     invoke("prod_sync_undo")
       .then((result) => status(`已撤销同步批次 ${result?.batchId ?? ""}（${result?.undone ?? 0} 项）`))
       .catch(reportError);
+  });
+
+  retrySyncBtn.addEventListener("click", () => {
+    retrySyncBtn.disabled = true;
+    invoke("prod_sync_retry")
+      .then((result) => status(`已重试同步未完成项（保存 ${result?.saved ?? 0} 张）`))
+      .catch(reportError)
+      .finally(() => { retrySyncBtn.disabled = false; });
   });
 
   function setOpen(open) {
