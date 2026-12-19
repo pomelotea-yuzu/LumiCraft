@@ -191,6 +191,45 @@ export function maskParamsNeutral(mask) {
   return MASK_PARAM_KEYS.every((key) => maskParam(mask, key) === 0);
 }
 
+/**
+ * V3-14/3.3：给蒙版追加一笔人工补擦（加画/擦除），只改指定蒙版的 refine 数组。
+ * 笔画形态与 core::BrushStroke 对齐：{erase, radius, feather, paths}。
+ * 首笔必须加画——与 core 校验一致；擦除作为首笔时返回原段（拒绝）。
+ */
+export function addRefineStroke(segment, maskId, stroke) {
+  if (!stroke || !Array.isArray(stroke.paths) || stroke.paths.length === 0) return segment;
+  return updateMask(segment, maskId, (mask) => {
+    const refine = [...(mask.refine ?? [])];
+    if (refine.length === 0 && stroke.erase === true) return mask;
+    refine.push({
+      erase: Boolean(stroke.erase),
+      radius: Number(stroke.radius) || 1,
+      feather: Number(stroke.feather) || 0,
+      paths: stroke.paths.map((path) => path.map((p) => ({ ...p }))),
+    });
+    mask.refine = refine;
+    return mask;
+  });
+}
+
+/** V3-14/3.3：设置人物边界上限引用（P′，min(W,P′) 的 P′）。 */
+export function setMaskBoundary(segment, maskId, ref) {
+  return updateMask(segment, maskId, (mask) => {
+    if (ref?.object_id) mask.boundary = { object_id: ref.object_id, develop_prefix: ref.develop_prefix ?? "" };
+    else delete mask.boundary;
+    return mask;
+  });
+}
+
+/** V3-14/3.3：设置最终保护覆盖引用（全保护处保持原样）。 */
+export function setMaskProtection(segment, maskId, ref) {
+  return updateMask(segment, maskId, (mask) => {
+    if (ref?.object_id) mask.protection = { object_id: ref.object_id, develop_prefix: ref.develop_prefix ?? "" };
+    else delete mask.protection;
+    return mask;
+  });
+}
+
 /** 组件的中文名。 */
 export function componentKindLabel(kind) {
   return {

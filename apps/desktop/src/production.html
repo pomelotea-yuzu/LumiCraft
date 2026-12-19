@@ -626,6 +626,7 @@
             <button data-local-tool="brush">画笔</button>
             <button data-local-tool="person">人物</button>
             <button data-local-tool="subject">选择主体</button>
+            <button data-local-tool="object">点选物体</button>
             <button data-local-tool="sky">选择天空</button>
             <button data-local-tool="skin">肤质</button>
             <button data-local-tool="makeup">美妆</button>
@@ -646,6 +647,9 @@
             <div id="mask-params" aria-label="蒙版局部光色"></div>
             <div class="tool-row">
               <button id="mask-draw" type="button" aria-pressed="false">在选中蒙版上绘制</button>
+              <button id="mask-refine" type="button" aria-pressed="false">补擦模式</button>
+              <button id="mask-boundary" type="button" disabled>设人物边界</button>
+              <button id="mask-protection" type="button" disabled>设保护覆盖</button>
               <span class="tool-hint" id="mask-draw-hint">开启后，画布的线性/径向/画笔绘制写入选中蒙版</span>
             </div>
             <div class="tool-row">
@@ -701,6 +705,14 @@
             </div>
             <canvas id="auto-preview" width="128" height="128" aria-label="候选覆盖预览"></canvas>
             <p class="tool-hint" id="auto-status"></p>
+          </div>
+          <div id="object-controls" hidden>
+            <div class="tool-row">
+              <button id="object-detect" type="button">分离前景实例</button>
+              <button id="object-apply" type="button" disabled>应用所选物体</button>
+              <button id="object-cancel" type="button" disabled>取消点选</button>
+            </div>
+            <p class="tool-hint" id="object-status">在画面点选物体；重复点同一处可改选重叠的另一件。</p>
           </div>
           <div id="skin-controls" hidden>
             <div class="tool-row">

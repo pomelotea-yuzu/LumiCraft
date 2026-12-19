@@ -854,3 +854,48 @@ fn batch_rejects_item_with_missing_person_object_but_keeps_valid_item() {
     assert!(!out.join("a.png").exists());
     assert!(out.join("b.png").exists());
 }
+
+/// V3-14/2.5 本机多人样片探针：真实 Vision 前景分离在双人合照上给出多个实例候选，
+/// 分别确认后各自落点稳定。用 `LUMICRAFT_PERSON_MULTI_SAMPLE` 指定本地授权合照。
+#[test]
+#[ignore = "requires a local authorized multi-person photo"]
+fn real_vision_multi_person_probe() {
+    let sample = std::env::var_os("LUMICRAFT_PERSON_MULTI_SAMPLE")
+        .expect("set LUMICRAFT_PERSON_MULTI_SAMPLE to a local multi-person photo");
+    let root = dir("real-multi");
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(&[PathBuf::from(sample)]).unwrap();
+    let detection = service
+        .request_person_candidates()
+        .expect("real Vision must return foreground instances on a group photo");
+    assert!(
+        detection.candidates.len() >= 2,
+        "双人合照应有 >=2 个前景实例候选，实际 {}",
+        detection.candidates.len()
+    );
+    let handles: std::collections::HashSet<_> =
+        detection.candidates.iter().map(|c| &c.handle).collect();
+    assert_eq!(
+        handles.len(),
+        detection.candidates.len(),
+        "每个实例须有独立 handle"
+    );
+    // 分别确认两人，各自生成独立对象。
+    let first = service
+        .confirm_person(&detection.candidates[0].handle, 1.0)
+        .unwrap();
+    let again = service.request_person_candidates().unwrap();
+    assert!(again.candidates.len() >= 2, "确认一人后另一人候选仍在");
+    let second = service
+        .confirm_person(&again.candidates[1].handle, 0.5)
+        .unwrap();
+    assert_ne!(first.object_id, second.object_id, "两人须有不同覆盖对象");
+    println!(
+        "provider={} candidates={} first={} second={}",
+        detection.provider,
+        detection.candidates.len(),
+        first.object_id,
+        second.object_id
+    );
+}

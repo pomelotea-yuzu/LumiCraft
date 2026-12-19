@@ -1,5 +1,9 @@
 # V3-14 · 实施任务
 
+> **状态（2026-12-19）：撤销归档，继续做完。** 曾于 5ba99df 归档，但核对发现仍有真缺口（下节「真缺口清单」），归档为时过早；已移回活动提案。用户选「撤销归档继续做完再归档」。
+>
+> **真缺口清单（代码验证非漏写，是 15/16/17/21/22 的硬前置）**：2.2 点选物体前端 `prod_auto_object_*` 命令与落点映射未接；2.6 逐人皮肤/头发/身体栅格未生成（只做了面部范围）；3.2 帧映射交互、3.3 候选对照/补擦/保护笔画均未接；4.1 同步按蒙版勾选（`SegmentSyncOptions` 无 mask 字段）、4.2 逐张覆盖预览、4.3 冲突决策均未接；4.4 蒙版附件逐行写未接。其余项为部分完成（服务层有骨架、前端/真机缺）。
+>
 > 进度（归档前）：任务 1 全落地（自动组成区/人物部位引用/边界修正/保护的数据模型、版本派生、档库读写回 fail-closed、共同求值器 `min(W,P′)` 与反选后保护）；任务 2 的纯函数求值原语与可沙箱接线均完成（背景/主体/天空/深度/面部/点选/脸归属），真机 Vision 对单人照已验证；任务 3 的 3.1（蒙版六项光色绑定）与 3.4（借用快照）完成并有真机/服务证据；任务 4 的同步服务骨架完整、撤销凭据改为逐行写档。详见下方各项如实标注；未测项不冒充通过。
 >
 > 本机真机取证（2026-12-19，见 `artifacts/v3-14-verification/`）：① macOS Vision 前景分离/脸检测可用（`VNGenerateForegroundInstanceMaskRequest` 真实人像返回实例掩码；`VNDetectFaceLandmarks` 返回脸框与关键点）；② `c14::real_vision_single_person_probe` 与 `c15::real_skin_probe` 跑通真实 Vision→人物/皮肤对象入档→重开一致（provider=vision.instance.rev1 / vision.face.rev1）；③ `v3_14_mask_params.py` GUI 7/7：六项控件出现并写入档库。素材缺口：本机样片库均为单人照（最多 1 张脸、前景实例 1），**多人合照**无法取证，故 multi-person 分站与逐人分区的真机核对仍缺样本——非能力限制。
@@ -27,7 +31,8 @@
 - [ ] 2.2 从前景桥取得分离实例与并集，接通主体、背景和点选物体。验证重叠改选、未命中、无主体和透明边，失败不能得到全图背景。
   - 已完成：主体走现有前景并集；**背景**已接入自动组成区——`confirm_auto_range_candidate(Background)` 复用主体候选，按 `background_weight` 取软补集写 `auto_background` 范围对象；峰值/面积不足时拒绝（`auto_range.no_subject`），失败不得全图背景。新增 2 项服务测试（软补集 0.9→0.1、近空主体被拒）。
   - 本轮补齐：**点选物体**已接入——原生桥新增 `lc_vision_foreground_instances`（逐前景实例分别回调，与并集 `lc_vision_foreground` 独立，任一实例坏栅格整批失败）；core `hit_test_object`（落点覆盖 ≥0.5 才命中，重叠按权重降序+序号升序，重复点循环改选，只命中背景返回 None）；服务 `object_select.rs`：`request_foreground_instances`（macOS 桥调用）、`map_object_instances`（原始栅格回投 S、坏实例跳过）、`hit_instance`、`confirm_object_range`（写 `auto_object` 对象）。core 1 项 + 服务 4 项夹具（命中/改选/未命中/映射/坏实例跳过）。原生桥强制重编通过。
-  - 剩余：点选物体的请求槽/代次门与计算器 `prod_auto_object_*` 命令未接（服务已提供纯逻辑入口，前端点选落点映射属 3.x）；真实分离实例、重叠改选与透明边的真机 Vision 核对未做。
+  - 本轮补齐（撤销归档后）：服务层 `object_slot` + `request_object_candidates`（复用 analysis 代次门：同键复用/异键拒绝/切图换版本失效）、`hit_object`、`confirm_object`；tauri 命令 `prod_auto_object_detect/hit/confirm`；前端 `autoController` 的 `detectObjects/hitObject/confirmObject` + local-tools「点选物体」按钮 + `object-controls` 面板 + 画布落点经 `toolSource` 回投 S 命中。真机 `v314_object_select::real_object_pick_and_confirm`（合成双人合照）：前景分离 2 实例、落点命中、确认成 `auto-object-*`；前端 5 项测试覆盖请求→命中→确认按所见 key 回传与取消清状态。
+  - 剩余：透明边/重叠改选的真机质量核对仍限合成拼图（非真实合照成像）；复用到命名蒙版 `Automatic(Object)` 的 UI 入口（当前确认只生成范围对象，挂载沿用既有 set_manual_masks）。
 - [x] 2.3 将现有天空推理接入自动组成区。
   - 已完成：新增 `confirm_auto_range_candidate`（主体/天空候选→`range_object` 自动种类），挂到 `ComponentGeometry::Automatic` 后经正常提交落库；乱序/切图/`seen` 不符拒绝，成功即消费候选并放行下次识别。合成 provider 集成测试 3 项：天空确认→冷重开→成像身份一致、乱序 `seen` 拒绝、主体/天空分别对象。天际线软边在现有天空推理（固定阈值软过渡）中保留，纯函数 `sky_soft_transition` 有单测。
   - 剩余：真实模型/无天空/缺模型状态与真机天际线目视核对（沙箱用合成 provider，未用真机）。
@@ -42,7 +47,8 @@
 - [ ] 2.6 逐人生成面部、皮肤、头发和身体范围。用普通合照核对各部位，检查交叠发丝、眼镜与相邻人物。未判和手工补选分别记录。
   - 已完成：脸↔人归属纯函数 `attribute_face_to_person`——脸框 4×4 网格采样的平均人物覆盖与关键点多数落入须指向同一人，且分别过 0.5/0.6 阈值才自动关联，否则 `Ambiguous`（交叠/冲突留手工），无脸框/关键点/人物为 `Unresolved`；core 3 项夹具（唯一归属、跨边界歧义、信号冲突/空输入）。
   - 本轮补齐：**面部范围**已接入——core `face_oval_samples`（脸框内椭圆软覆盖、边缘 feather 衰减、无效框/零尺寸拒绝）；服务 `confirm_face_range(face, person, feather)` 写 `auto_face` 覆盖对象（挂 `Automatic(Face)`），脸框越界/无效拒绝；`prod_auto_face_range` 命令；core 1 项 + 服务 2 项夹具（满覆盖/软边/无效/越界）。
-  - 剩余：皮肤/头发/身体各部位的逐人栅格生成未接（皮肤需改写 skin.rs 单脸门按归属逐脸取样，头发需语义蒙版或种子区域生长，身体需姿态/颈肩）；眼镜、交叠发丝、邻人干扰与未判标记需真机合照验证。服务层已有 `boundary`/`protection_cover` 与逐人 handle 基础设施。
+  - 本轮补齐（撤销归档后，`9234661`）：`observe_all_faces` 重构原生脸桥——多脸不再整体拒绝（`skin.multiple_faces` 旧门移到单人入口），逐脸分组关键点；新增 `skin_face_for_person` 按人物覆盖归属对应脸（交叠/漏脸返回 None 不猜），`VisionSkinProvider::analyze` 改用它逐脸派生皮肤；`resolve_person_attachment_by_id` + `request_skin_candidates_for(person_id)` 支持按指定人物求皮肤。真机 `real_skin_on_one_person_in_group_photo`（合成双人合照）：确认一人后皮肤归属对应脸、返回可应用候选，第二张脸不再导致整体拒绝。
+  - 剩余：两人**分别**生成独立 `auto_skin` 蒙版（稳定人物 ID + 各自范围对象）尚未做——当前一次只对一个已确认人物求皮肤；头发（语义蒙版/种子生长）、身体（姿态/颈肩）逐人栅格未生成；眼镜/交叠发丝/邻人干扰的真机质量核对需真实合照（合成拼图仅验管线，不代表成像质量）。
 
 ## 3. 单张操作与输出
 
@@ -52,6 +58,8 @@
   - 剩余（真机/后续）：多人「共同调节一次、独立撤销」与缺部位/容量不足时可改选的真机交互尚未做（当前一次只选一个蒙版调一组参数）；预览叠加/撤销/重开目视核对与工具查找定位蒙版控件的真机 GUI 未走查（前端 node 已覆盖 scope=mask 定位逻辑）。
 - [ ] 3.2 将点选、修边和覆盖显示接到实际帧映射。以同一处细节核对适窗、100%、翻转透视、已有形变与恢复裁框，验证留白拒绝落笔。
 - [ ] 3.3 实现候选对照、补擦、人物边界修正、保护笔画和重新识别。验证取消不留空蒙版，重复确认只写一次，替换后保留修边且可单步撤销。
+  - 本轮补齐（撤销归档后）：前端纯函数 `addRefineStroke`（蒙版级补擦，首笔须加画与 core 校验一致）、`setMaskBoundary`/`setMaskProtection`（人物边界上限 P′ / 最终保护覆盖引用）；`maskPanel` 控制器 `addRefine/setBoundary/setMaskProtection` 方法；production.js 补擦模式（画布画笔经 `brushPatch` 写 `refine`，走 `maskPatch` 手势账本一笔一撤销）+「设人物边界/设保护覆盖」按钮（从当前蒙版自动组成区取 object_id）。前端测试 28 项覆盖纯函数隔离性与首笔擦除拒绝。
+  - 剩余：候选新旧对照的双覆盖显示（服务 `mask_overlay` 已有，UI 并排对照未接）；重新识别的"取消不留空蒙版/重复确认只写一次/替换保留修边"真机逐项核对；保护笔画从画布笔迹生成范围对象（当前从已有自动引用借用）。
 - [ ] 3.4 将自动范围接到取样修复的目标和保护快照。验证原蒙版重算或删除后，借用时的边界、保护和笔迹仍可独立重开。
   - 已完成（前序）：`SampledRepair` 带 `boundary`/`protection_cover`/`range_refs`（typed，内容身份含引用）；`collect_repair_range_refs` 收集三类引用，`resolve_range_attachments` 按快照解析、坏对象 fail closed；两处求值器同 `min(W,P′)×(1−cover)` 语义（1.3）。
   - 本轮补齐（沙箱，`31fedbc`）：前端 `newRepair` 支持可选 `rangeRefs`/`boundary`/`protectionCover`；新增 `borrowMaskRange(repair, mask)` 纯函数——复制启用自动组成区的 object_id + boundary + protection 引用进修复快照（重复去重、不改原修复/蒙版），原蒙版之后改动不污染已借用值；前端 2 项测试 + 服务往返测试 `v314_borrowed_range_refs_survive_archive_reopen_after_mask_removed`（建带三引用的修复→删蒙版段→保存→重开，引用完整、成像身份一致）。

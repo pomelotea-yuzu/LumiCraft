@@ -656,3 +656,35 @@ fn single_export_freezes_skin_attachment() {
     assert!(target.exists() && result.published == target);
     let _ = source;
 }
+
+/// V3-14/2.6 本机多人合照探针：确认其中一人后，皮肤请求按人物覆盖归属对应的脸，
+/// 不再因画面有第二张脸而整体拒绝。用 `LUMICRAFT_SKIN_MULTI_SAMPLE` 指定本地合照。
+#[test]
+#[ignore = "requires a local authorized multi-person photo"]
+fn real_skin_on_one_person_in_group_photo() {
+    let sample = std::env::var_os("LUMICRAFT_SKIN_MULTI_SAMPLE")
+        .expect("set LUMICRAFT_SKIN_MULTI_SAMPLE to a local group photo");
+    let root = dir("real-skin-multi");
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(&[PathBuf::from(sample)]).unwrap();
+    // 多人候选：真实 Vision 应给出 >=2 个实例。
+    let people = service.request_person_candidates().unwrap();
+    assert!(people.candidates.len() >= 2, "合照应有多个人物候选");
+    // 确认其中一人（左/右由 handle 顺序决定，关键是只确认一个）。
+    service
+        .confirm_person(&people.candidates[0].handle, 0.0)
+        .unwrap();
+    // 皮肤请求：画面仍有第二张脸，但应按人物覆盖归属到已确认那人的脸。
+    let skin = service.request_skin_candidates().unwrap();
+    assert!(
+        !skin.candidates.is_empty(),
+        "多人合照上确认一人后皮肤应可求，不再整体拒绝: {} / {}",
+        skin.reason,
+        skin.provider
+    );
+    println!(
+        "provider={} reason={} candidates={:?}",
+        skin.provider, skin.reason, skin.candidates
+    );
+}

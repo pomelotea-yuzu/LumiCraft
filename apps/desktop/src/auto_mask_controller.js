@@ -153,6 +153,71 @@ export function createAutoMaskController({ invoke, applyPatches, current, status
     status(message());
   }
 
+  // V3-14/2.2：点选物体。候选只存所见 key + 实例摘要，落点由画布映射后传入。
+  const object = { detection: null, hit: null, busy: false };
+
+  async function detectObjects() {
+    if (object.busy) return null;
+    object.busy = true;
+    status("正在本机分离前景实例…");
+    try {
+      object.detection = await invoke("prod_auto_object_detect");
+      object.hit = null;
+      status(
+        object.detection?.instances?.length
+          ? `分离出 ${object.detection.instances.length} 件物体，在画面上点选。`
+          : "没有可分出的物体，允许改点或手绘。",
+      );
+      return object.detection;
+    } catch (error) {
+      object.detection = null;
+      object.hit = null;
+      status(error?.message ?? String(error));
+      return null;
+    } finally {
+      object.busy = false;
+    }
+  }
+
+  /** 在所见候选上按 S 坐标落点命中；重复点同一处循环改选。 */
+  async function hitObject(x, y) {
+    if (!object.detection?.key) return null;
+    try {
+      const hit = await invoke("prod_auto_object_hit", {
+        req: { x, y, current: object.hit, seen: object.detection.key },
+      });
+      object.hit = hit;
+      status(hit == null ? "只命中背景，换一处点或手绘细分。" : `已选中第 ${hit + 1} 件。`);
+      return hit;
+    } catch (error) {
+      status(error?.message ?? String(error));
+      return null;
+    }
+  }
+
+  /** 确认命中实例成 auto_object 范围对象，返回引用供挂到命名蒙版。 */
+  async function confirmObject() {
+    if (!object.detection?.key || object.hit == null) return null;
+    try {
+      const confirmed = await invoke("prod_auto_object_confirm", {
+        req: { hit: object.hit, seen: object.detection.key },
+      });
+      status("已应用所选物体。");
+      object.detection = null;
+      object.hit = null;
+      return confirmed;
+    } catch (error) {
+      status(error?.message ?? String(error));
+      return null;
+    }
+  }
+
+  function cancelObjects() {
+    object.detection = null;
+    object.hit = null;
+    status("已放弃点选候选。");
+  }
+
   async function invert() {
     const region = existingRegion();
     if (!region) return null;
@@ -173,5 +238,11 @@ export function createAutoMaskController({ invoke, applyPatches, current, status
     candidate,
     existingRegion,
     message,
+    // V3-14/2.2 点选物体
+    object,
+    detectObjects,
+    hitObject,
+    confirmObject,
+    cancelObjects,
   };
 }

@@ -242,7 +242,24 @@ unsafe extern "C" fn collect_point(
     unused_assignments,
     reason = "非 macOS 构建没有桥接返回码，截断标记保持默认值"
 )]
-pub(crate) fn observe_landmarks(proxy: &ProxyImage) -> Result<LandmarkObservation, ServiceError> {
+/// 一次观测到的全部脸（代理归一化坐标），逐脸分组关键点。
+/// V3-14/2.6：多脸不再在此拒绝，交给逐人归属与逐脸取样处理。
+#[derive(Debug, Clone)]
+pub(crate) struct AllFacesObservation {
+    pub(crate) faces: Vec<FaceObservation>,
+    pub(crate) overflow: bool,
+    pub(crate) truncated: bool,
+}
+
+/// 从本机脸桥取出所有脸的框与关键点（不拒绝多脸）；无脸/坏结果 fail closed。
+///
+/// # Errors
+/// 平台不可用、无人脸或桥接失败。
+#[allow(
+    unused_assignments,
+    reason = "非 macOS 构建没有桥接返回码，截断标记保持默认值"
+)]
+pub(crate) fn observe_all_faces(proxy: &ProxyImage) -> Result<AllFacesObservation, ServiceError> {
     if !VisionSkinProvider::available() {
         return Err(ServiceError::Fault("skin.provider_unavailable"));
     }
@@ -294,24 +311,46 @@ pub(crate) fn observe_landmarks(proxy: &ProxyImage) -> Result<LandmarkObservatio
         let _ = (&mut faces, &mut count, &mut collector);
         return Err(ServiceError::Fault("skin.provider_unavailable"));
     }
-    if count > 1 {
+    let declared = (count as usize).min(MAX_FACES as usize);
+    let observed = faces[..declared]
+        .iter()
+        .enumerate()
+        .map(|(index, rect)| FaceObservation {
+            rect: *rect,
+            points: collector
+                .points
+                .iter()
+                .filter(|point| point.face as usize == index)
+                .copied()
+                .collect(),
+        })
+        .filter(|face| face.rect.width > 0.0 && face.rect.height > 0.0 && face.points.len() >= 24)
+        .collect();
+    Ok(AllFacesObservation {
+        faces: observed,
+        overflow: collector.overflow,
+        truncated,
+    })
+}
+
+/// 原始 Vision 观测（单人语义）；旧皮肤工具仍走单一可确认候选，多脸明确拒绝。
+///
+/// # Errors
+/// 平台不可用、无人脸、多脸或关键点不足。
+pub(crate) fn observe_landmarks(proxy: &ProxyImage) -> Result<LandmarkObservation, ServiceError> {
+    let all = observe_all_faces(proxy)?;
+    if all.faces.len() > 1 {
         return Err(ServiceError::Fault("skin.multiple_faces"));
     }
-    let face = FaceObservation {
-        rect: faces[0],
-        points: collector
-            .points
-            .into_iter()
-            .filter(|point| point.face == 0)
-            .collect(),
-    };
-    if face.rect.width <= 0.0 || face.rect.height <= 0.0 || face.points.len() < 24 {
-        return Err(ServiceError::Fault("skin.landmark_insufficient"));
-    }
+    let face = all
+        .faces
+        .into_iter()
+        .next()
+        .ok_or(ServiceError::Fault("skin.landmark_insufficient"))?;
     Ok(LandmarkObservation {
         face,
-        overflow: collector.overflow,
-        truncated_faces: truncated,
+        overflow: all.overflow,
+        truncated_faces: all.truncated,
     })
 }
 
@@ -321,8 +360,15 @@ impl SkinProvider for VisionSkinProvider {
     }
 
     fn analyze(&self, proxy: &ProxyImage, person: &CoverageMap) -> Result<RawSkin, ServiceError> {
-        let observed = observe_landmarks(proxy)?;
-        derive_skin(proxy, person, &observed.face)
+        // V3-14/2.6：合照上按人物覆盖归属对应的脸，只取该脸派生皮肤；
+        // 交叠/漏脸不猜（skin_face_for_person 返回 None）。单人照仍走同一路径。
+        let all = observe_all_faces(proxy)?;
+        let (sw, sh) = person.request().source_size;
+        let face = skin_face_for_person(&all.faces, |x, y| {
+            person.weight_at(x * sw as f32, y * sh as f32)
+        })
+        .ok_or(ServiceError::Fault("skin.face_unresolved"))?;
+        derive_skin(proxy, person, face)
     }
 }
 
@@ -841,6 +887,32 @@ pub(crate) fn skin_request_key(person: &AnalysisRequestKey, version: &str) -> An
         provider_version: version.to_string(),
         spec_version: ANALYSIS_SPEC_VERSION,
     }
+}
+
+/// V3-14/2.6：从多脸观测里选出归属某个人的脸。
+///
+/// 脸框中心（代理归一化坐标）经 `weight` 映射后落在该人覆盖内且权重过 0.5 才认领；
+/// 多张脸同时落入或没有人脸落入时返回 `None`（交叠/漏脸留手工，不按画面次序猜人）。
+#[must_use]
+pub(crate) fn skin_face_for_person<F>(
+    faces: &[FaceObservation],
+    weight: F,
+) -> Option<&FaceObservation>
+where
+    F: Fn(f32, f32) -> f32,
+{
+    let mut hit = None;
+    for face in faces {
+        let cx = face.rect.x + face.rect.width * 0.5;
+        let cy = face.rect.y + face.rect.height * 0.5;
+        if weight(cx, cy) >= 0.5 {
+            if hit.is_some() {
+                return None; // 多张脸落入同一人，交叠不猜
+            }
+            hit = Some(face);
+        }
+    }
+    hit
 }
 
 /// 构造规范覆盖对象时使用的结果版本，不随当前供应者系统版本变化。

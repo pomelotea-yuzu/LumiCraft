@@ -496,11 +496,26 @@ pub(crate) fn resolve_person_attachment(
     if object_ids.next().is_some() {
         return Err(ServiceError::Fault("person.multiple_regions"));
     }
+    resolve_person_attachment_by_id(service, snapshot, &object_id).map(Some)
+}
+
+/// V3-14/2.6：按指定人物对象 ID 解析其规范覆盖附件，供逐人部位（皮肤等）使用。
+///
+/// 与单人入口共用身份/版本/绑定校验，但不再要求文档里只有一个人物区；
+/// 调用方须保证 `object_id` 来自当前快照的启用人物区。
+///
+/// # Errors
+/// 档库不可用、对象缺失或源身份/版本/绑定不符。
+pub(crate) fn resolve_person_attachment_by_id(
+    service: &EditorService,
+    snapshot: &ImagingSnapshot,
+    object_id: &str,
+) -> Result<PersonAttachment, ServiceError> {
     let archive = service
         .archive_handle()
         .ok_or(ServiceError::Fault("archive.detached"))?;
     let stored = archive
-        .load_person_mask(&object_id)?
+        .load_person_mask(object_id)?
         .ok_or(ServiceError::Fault("person.mask_missing"))?;
     if stored.reference.schema != PERSON_MASK_SCHEMA_VERSION
         || stored.reference.mapping_version != PERSON_MAPPING_VERSION
@@ -521,7 +536,7 @@ pub(crate) fn resolve_person_attachment(
         .binding(&expected)
         .map_err(|_| ServiceError::Fault("person.mask_mismatch"))?;
     let lease = Arc::new(archive.person_binding_lease(&stored, &service.budget)?);
-    Ok(Some(PersonAttachment { binding, lease }))
+    Ok(PersonAttachment { binding, lease })
 }
 
 /// 所有正式目标共用的一条配方编译窄入口：只在确切附件存在时装配人物，

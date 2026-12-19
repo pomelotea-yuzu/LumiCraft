@@ -610,6 +610,8 @@ pub struct EditorService {
     skin_provider: Mutex<Option<Arc<dyn skin::SkinProvider>>>,
     /// C18 当前代次的主体／天空候选集；确认提交后才转成档库中的不可变对象。
     auto_slot: Mutex<auto_mask::AutoSlot>,
+    /// V3-14/2.2 当前代次的前景分离实例候选；命中确认后才转成档库对象。
+    object_slot: Mutex<object_select::ObjectSlot>,
     /// V3-11 当前代次的固定范围候选；确认提交后才转成档库中的不可变对象。
     range_slot: Mutex<Option<manual_mask_range::RangeCandidate>>,
     /// C18 隔离测试接线：产品路径只使用系统 Vision 与随包模型。
@@ -755,6 +757,7 @@ impl EditorService {
             skin_slot: Mutex::new(skin::SkinSlotState::default()),
             skin_provider: Mutex::new(None),
             auto_slot: Mutex::new(auto_mask::AutoSlot::default()),
+            object_slot: Mutex::new(object_select::ObjectSlot::default()),
             range_slot: Mutex::new(None),
             auto_provider: Mutex::new(None),
             depth_slot: Mutex::new(depth::DepthSlot::default()),

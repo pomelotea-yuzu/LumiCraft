@@ -116,6 +116,58 @@ pub fn prod_auto_face_range(
     serde_json::to_value(confirmed).map_err(|e| e.to_string())
 }
 
+/// V3-14/2.2：请求前景分离实例（只传意图，不上传像素）。
+#[tauri::command]
+pub fn prod_auto_object_detect(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let detection = state
+        .service
+        .request_object_candidates()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(detection).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectHitReq {
+    pub x: f32,
+    pub y: f32,
+    #[serde(default)]
+    pub current: Option<usize>,
+    pub seen: String,
+}
+
+/// V3-14/2.2：在所见候选上按落点命中实例（重复点同一处循环改选）。
+#[tauri::command]
+pub fn prod_auto_object_hit(
+    state: State<'_, ProdState>,
+    req: ObjectHitReq,
+) -> Result<Option<usize>, String> {
+    state
+        .service
+        .hit_object(req.x, req.y, req.current, &req.seen)
+        .map_err(|e| state.fail(e))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectConfirmReq {
+    pub hit: usize,
+    pub seen: String,
+}
+
+/// V3-14/2.2：把命中实例确认成 `auto_object` 范围对象。
+#[tauri::command]
+pub fn prod_auto_object_confirm(
+    state: State<'_, ProdState>,
+    req: ObjectConfirmReq,
+) -> Result<serde_json::Value, String> {
+    let confirmed = state
+        .service
+        .confirm_object(req.hit, &req.seen)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(confirmed).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn prod_auto_status(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
     let status = state

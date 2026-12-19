@@ -15,6 +15,9 @@ import {
   duplicateMask,
   removeMask,
   updateMask,
+  addRefineStroke,
+  setMaskBoundary,
+  setMaskProtection,
 } from "./manual_mask_tools.js";
 
 export const OVERLAY_MODES = Object.freeze(["color", "grayscale", "hidden"]);
@@ -155,6 +158,21 @@ export function createManualMaskPanel({
           return m;
         }),
       );
+    },
+
+    /** V3-14/3.3：追加一笔人工补擦（加画/擦除），只改指定蒙版。 */
+    addRefine(maskId, stroke) {
+      return apply(addRefineStroke(segment(), maskId, stroke));
+    },
+
+    /** V3-14/3.3：设置人物边界上限（P′）引用。 */
+    setBoundary(maskId, ref) {
+      return apply(setMaskBoundary(segment(), maskId, ref));
+    },
+
+    /** V3-14/3.3：设置最终保护覆盖（全保护处保持原样）。 */
+    setProtection(maskId, ref) {
+      return apply(setMaskProtection(segment(), maskId, ref));
     },
 
     /** 启停组件。 */

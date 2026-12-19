@@ -18,6 +18,9 @@ import {
   setMaskParam,
   maskParam,
   maskParamsNeutral,
+  addRefineStroke,
+  setMaskBoundary,
+  setMaskProtection,
   componentKindLabel,
   blendLabel,
   maskLabel,
@@ -186,4 +189,35 @@ test("lut scope impact text", () => {
   assert.match(lutScopeImpact({ kind: "skip" }, null, masks), /保持不变/);
   assert.match(lutScopeImpact({ kind: "reset" }, { mask_id: 3 }, masks), /清除 LUT 及其蒙版范围/);
   assert.match(lutScopeImpact({ kind: "set" }, { mask_id: 3 }, masks), /天空 → 整张照片/);
+});
+
+test("V3-14/3.3 补擦/边界/保护只改目标蒙版，首笔擦除被拒", () => {
+  const segment = { version: 1, masks: [createMask(1, "甲"), createMask(2, "乙")] };
+  const good = { erase: false, radius: 8, feather: 0.2, paths: [[{ x: 1, y: 2 }, { x: 3, y: 4 }]] };
+  let next = addRefineStroke(segment, 1, good);
+  assert.equal(next.masks[0].refine.length, 1);
+  assert.deepEqual(next.masks[0].refine[0].paths[0][0], { x: 1, y: 2 });
+  assert.equal(next.masks[1].refine.length, 0, "其他蒙版不受影响");
+  assert.equal(segment.masks[0].refine.length, 0, "原段不被就地改动");
+  // 首笔擦除拒绝（与 core 校验一致）。
+  const erase = { erase: true, radius: 8, feather: 0.2, paths: [[{ x: 1, y: 2 }]] };
+  assert.equal(addRefineStroke(segment, 1, erase).masks[0].refine.length, 0);
+  // 第二笔可擦除。
+  assert.equal(addRefineStroke(next, 1, erase).masks[0].refine.length, 2);
+  // 空笔画不改段。
+  assert.equal(addRefineStroke(segment, 1, { paths: [] }), segment);
+});
+
+test("V3-14/3.3 人物边界与保护覆盖按蒙版 ID 设置/清除", () => {
+  const segment = { version: 1, masks: [createMask(1, "甲"), createMask(2, "乙")] };
+  let next = setMaskBoundary(segment, 1, { object_id: "bd", develop_prefix: "dev" });
+  next = setMaskProtection(next, 1, { object_id: "prot", develop_prefix: "dev" });
+  assert.deepEqual(next.masks[0].boundary, { object_id: "bd", develop_prefix: "dev" });
+  assert.deepEqual(next.masks[0].protection, { object_id: "prot", develop_prefix: "dev" });
+  assert.equal(next.masks[1].boundary, undefined);
+  assert.equal(segment.masks[0].boundary, undefined, "原段不被就地改动");
+  next = setMaskBoundary(next, 1, null);
+  next = setMaskProtection(next, 1, null);
+  assert.equal(next.masks[0].boundary, undefined);
+  assert.equal(next.masks[0].protection, undefined);
 });

@@ -14,13 +14,52 @@
 use std::sync::Arc;
 
 use lumicraft_core::{
-    AUTO_REGION_RULE_VERSION, AutoSelectKind, CoverageMap, CoverageRect, RANGE_GEOMETRY_VERSION,
-    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef, hit_test_object,
+    AUTO_REGION_RULE_VERSION, AnalysisRequestKey, AutoSelectKind, CoverageMap, CoverageRect,
+    RANGE_GEOMETRY_VERSION, RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef,
+    hit_test_object,
 };
+use serde::Serialize;
 
+use crate::analysis::{AnalysisDecision, AnalysisTicket};
 use crate::archive::StoredRangeObject;
+use crate::budget::{BudgetKind, BudgetLease};
 use crate::error::ServiceError;
 use crate::manual_mask_range::RangeConfirmWire;
+
+/// 一处实例的展示投影：只传临时编号与覆盖摘要，不上传样点。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectInstanceWire {
+    pub id: u32,
+    pub coverage_id: String,
+    pub fraction: f32,
+}
+
+/// 请求回执：所见候选必须以 `key` 回传，确认时按代次核对。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectDetectionWire {
+    pub key: String,
+    pub instances: Vec<ObjectInstanceWire>,
+    pub provider: &'static str,
+}
+
+/// 当前代次的前景分离候选集。
+#[derive(Debug, Clone)]
+pub(crate) struct ObjectCandidateSet {
+    pub(crate) ticket: AnalysisTicket,
+    pub(crate) key: AnalysisRequestKey,
+    pub(crate) instances: Vec<ObjectInstance>,
+    pub(crate) _leases: Vec<Arc<BudgetLease>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ObjectSlot {
+    pub(crate) candidate: Option<ObjectCandidateSet>,
+}
+
+const OBJECT_RESULT_TYPE: &str = "auto.object.v1";
+const OBJECT_PROVIDER: &str = "vision.foreground.instances.v1";
 
 /// 一处前景分离实例的规范覆盖（已映射回 S 坐标）。
 #[derive(Debug, Clone)]
@@ -211,7 +250,236 @@ pub fn hit_instance(
     hit_test_object(&weights, current)
 }
 
+/// 把已映射的实例投影成只含 id/摘要的回执，不上传样点。
+fn object_wire(key: &AnalysisRequestKey, instances: &[ObjectInstance]) -> ObjectDetectionWire {
+    ObjectDetectionWire {
+        key: key.identity(),
+        instances: instances
+            .iter()
+            .map(|instance| ObjectInstanceWire {
+                id: instance.id,
+                coverage_id: instance.coverage.content_id().to_string(),
+                fraction: instance
+                    .coverage
+                    .samples()
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max),
+            })
+            .collect(),
+        provider: OBJECT_PROVIDER,
+    }
+}
+
 impl crate::EditorService {
+    /// V3-14/2.2：请求当前显影底图上的前景分离实例。
+    ///
+    /// 走与主体／天空一致的分析代次门：同键复用、异键在途拒绝、切图换版本后旧候选失效。
+    /// 只在本机 Vision 可用时产出；不读屏幕，不上传。
+    ///
+    /// # Errors
+    /// 无会话、平台不可用、预算不足、代次失效或桥返回失败。
+    pub fn request_object_candidates(&self) -> Result<ObjectDetectionWire, ServiceError> {
+        // 1) 生成与显影输入/尺寸/资源版本绑定的请求键。
+        let version = OBJECT_PROVIDER.to_string();
+        let (key, decision, session) = {
+            let mut state = crate::lock(&self.state)?;
+            let session = state
+                .session
+                .as_ref()
+                .ok_or(ServiceError::NoSession)?
+                .clone();
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &session.source,
+                ledger.confirmed(),
+                ledger.revision(),
+            );
+            let upstream = snapshot.upstream_only();
+            upstream.validate_params()?;
+            let mut key = crate::analysis::canonical_request(
+                upstream.source.as_hex(),
+                &upstream.develop_key(),
+                session.source.effective_size,
+                &version,
+            );
+            key.result_type = OBJECT_RESULT_TYPE.to_string();
+            let activation = state.activation_id;
+            let decision = state.analysis.request(key.clone(), activation);
+            (key, decision, session)
+        };
+        let ticket = match decision {
+            AnalysisDecision::Ready(ticket) => {
+                let slot = crate::lock(&self.object_slot)?;
+                let set = slot
+                    .candidate
+                    .as_ref()
+                    .filter(|set| set.ticket == ticket)
+                    .ok_or(ServiceError::Stale("object.candidates"))?;
+                return Ok(object_wire(&set.key, &set.instances));
+            }
+            AnalysisDecision::BusyTicket(_) | AnalysisDecision::Busy(_) => {
+                return Err(ServiceError::Busy("object.analysis"));
+            }
+            AnalysisDecision::Start(ticket) => ticket,
+        };
+        // 2) 有界工作位。
+        let admit_key = format!("object:{}", key.identity());
+        let _permit = match self.admit_task(
+            crate::TaskClass::Analysis,
+            admit_key,
+            Vec::new(),
+            crate::TaskPriority::Normal,
+            std::time::Duration::from_secs(2),
+        ) {
+            Ok(permit) => permit,
+            Err(error) => {
+                let _ = crate::lock(&self.state)?
+                    .analysis
+                    .finish(&ticket, Err(error.stable_code()));
+                return Err(error);
+            }
+        };
+        // 3) 显影底图 → 代理 → 前景桥 → 映射回 S。
+        let outcome = self.prepare_object_work(&session, &ticket, &key);
+        match outcome {
+            Ok((instances, leases)) => {
+                let accepted = {
+                    let mut state = crate::lock(&self.state)?;
+                    let accepted = state.analysis.finish(&ticket, Ok(()));
+                    if accepted {
+                        crate::lock(&self.object_slot)?.candidate = Some(ObjectCandidateSet {
+                            ticket: ticket.clone(),
+                            key: key.clone(),
+                            instances,
+                            _leases: leases,
+                        });
+                    }
+                    accepted
+                };
+                if !accepted {
+                    return Err(ServiceError::Stale("object.generation"));
+                }
+                let slot = crate::lock(&self.object_slot)?;
+                let set = slot
+                    .candidate
+                    .as_ref()
+                    .ok_or(ServiceError::Stale("object.candidates"))?;
+                Ok(object_wire(&set.key, &set.instances))
+            }
+            Err(error) => {
+                let reason = error.stable_code();
+                let _ = crate::lock(&self.state)?
+                    .analysis
+                    .finish(&ticket, Err(reason));
+                Err(error)
+            }
+        }
+    }
+
+    /// 构造代理并调用前景分离桥，返回已映射回 S 的实例与租约。
+    fn prepare_object_work(
+        &self,
+        session: &Arc<crate::Session>,
+        ticket: &AnalysisTicket,
+        key: &AnalysisRequestKey,
+    ) -> Result<(Vec<ObjectInstance>, Vec<Arc<BudgetLease>>), ServiceError> {
+        let snapshot = self.snapshot_of_confirmed()?;
+        let plan = lumicraft_core::RenderPlan::compile(
+            &snapshot.upstream_only(),
+            lumicraft_core::RenderTarget::Full,
+        )?;
+        if plan.develop_key() != key.develop_key {
+            return Err(ServiceError::Stale("object.develop"));
+        }
+        let bytes = session.verified()?;
+        let working = self.working_for(&session.source, &bytes, &plan)?;
+        let size = (working.image.width(), working.image.height());
+        if size != key.source_size {
+            return Err(ServiceError::Stale("object.source_size"));
+        }
+        let srgb = lumicraft_io::to_srgb8(
+            &working.image,
+            lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
+        );
+        let proxy = crate::person::downscale(&srgb);
+        let proxy_bytes = u64::from(proxy.width)
+            .checked_mul(u64::from(proxy.height))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(ServiceError::Budget("object_proxy_overflow"))?;
+        let proxy_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, proxy_bytes)?);
+        let raw = request_foreground_instances(&proxy)?;
+        let raw_bytes = raw
+            .iter()
+            .try_fold(0u64, |acc, inst| {
+                let bytes = u64::from(inst.width)
+                    .checked_mul(u64::from(inst.height))
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64))?;
+                acc.checked_add(bytes)
+            })
+            .ok_or(ServiceError::Budget("object_result_overflow"))?;
+        let result_lease = Arc::new(self.budget.try_acquire(BudgetKind::External, raw_bytes)?);
+        let instances = map_object_instances(&raw, (proxy.width, proxy.height), size, key);
+        let _ = ticket; // 代次由调用方的 analysis.finish 核对。
+        if instances.is_empty() {
+            return Err(ServiceError::Fault("object.no_instances"));
+        }
+        Ok((instances, vec![proxy_lease, result_lease]))
+    }
+
+    /// V3-14/2.2：对所见候选做落点命中。`seen` 必须是请求回执的 key。
+    ///
+    /// # Errors
+    /// 无候选、代次失效、所见 key 不符或落点无效。
+    pub fn hit_object(
+        &self,
+        x: f32,
+        y: f32,
+        current: Option<usize>,
+        seen: &str,
+    ) -> Result<Option<usize>, ServiceError> {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return Err(ServiceError::Fault("object.bad_point"));
+        }
+        let state = crate::lock(&self.state)?;
+        let slot = crate::lock(&self.object_slot)?;
+        let set = slot
+            .candidate
+            .as_ref()
+            .filter(|set| {
+                set.ticket.activation == state.activation_id
+                    && set.ticket.generation == state.analysis.generation
+                    && set.key.identity() == seen
+            })
+            .ok_or(ServiceError::Stale("object.candidates"))?;
+        Ok(hit_instance(&set.instances, x, y, current))
+    }
+
+    /// V3-14/2.2：把所见候选的命中实例确认成 `auto_object` 范围对象。
+    ///
+    /// # Errors
+    /// 无候选、代次失效、所见 key 不符、命中序号越界或写档失败。
+    pub fn confirm_object(&self, hit: usize, seen: &str) -> Result<RangeConfirmWire, ServiceError> {
+        let instance = {
+            let state = crate::lock(&self.state)?;
+            let slot = crate::lock(&self.object_slot)?;
+            let set = slot
+                .candidate
+                .as_ref()
+                .filter(|set| {
+                    set.ticket.activation == state.activation_id
+                        && set.ticket.generation == state.analysis.generation
+                        && set.key.identity() == seen
+                })
+                .ok_or(ServiceError::Stale("object.candidates"))?;
+            set.instances
+                .get(hit)
+                .cloned()
+                .ok_or(ServiceError::Fault("object.bad_hit"))?
+        };
+        self.confirm_object_range(&instance)
+    }
+
     /// 把命中实例的覆盖写成 `auto_object` 范围对象。
     ///
     /// `instance` 是命中实例（由 `hit_instance` 选出），其覆盖必须是已映射回 S 的规范覆盖。

@@ -142,7 +142,7 @@ import {
   stackToWire,
 } from "./layers_controller.js";
 import { createManualMaskPanel } from "./manual_mask_panel.js";
-import { setMaskParam, maskParam } from "./manual_mask_tools.js";
+import { setMaskParam, maskParam, addRefineStroke } from "./manual_mask_tools.js";
 import {
   regionViewFromComponent,
   findComponent,
@@ -239,6 +239,12 @@ const personApplyEl = document.getElementById("person-apply");
 const personCandidatesEl = document.getElementById("person-candidates");
 const personStatusEl = document.getElementById("person-status");
 const autoControlsEl = document.getElementById("auto-controls");
+// V3-14/2.2：点选物体面板。
+const objectControlsEl = document.getElementById("object-controls");
+const objectDetectEl = document.getElementById("object-detect");
+const objectApplyEl = document.getElementById("object-apply");
+const objectCancelEl = document.getElementById("object-cancel");
+const objectStatusEl = document.getElementById("object-status");
 const autoDetectEl = document.getElementById("auto-detect");
 const autoApplyEl = document.getElementById("auto-apply");
 const autoReplaceEl = document.getElementById("auto-replace");
@@ -494,6 +500,8 @@ const state = {
   selectedRegionId: null,
   nextRegionId: 1,
   brush: { radius: 40, feather: 0.5, erase: false },
+  // V3-14/3.3：补擦模式——画笔写入选中蒙版的 refine 而非组件几何。
+  refineMode: false,
   // V3-11：画布绘制目标。为 null 时画布写旧局部区；为蒙版 ID 时写该蒙版的组件
   // （regionPatch 在提交边界翻译成 manualMasks 整段补丁，走同一手势账本）。
   maskDrawTarget: null,
@@ -894,6 +902,9 @@ const maskPanelEl = {
   toggle: document.getElementById("mask-toggle"),
   invert: document.getElementById("mask-invert"),
   draw: document.getElementById("mask-draw"),
+  refine: document.getElementById("mask-refine"),
+  boundary: document.getElementById("mask-boundary"),
+  protection: document.getElementById("mask-protection"),
   rangeColor: document.getElementById("range-sample-color"),
   rangeLuma: document.getElementById("range-sample-luma"),
   rangeConfirm: document.getElementById("range-confirm"),
@@ -1039,6 +1050,10 @@ function renderMaskPanel() {
   for (const el of [maskPanelEl.duplicate, maskPanelEl.delete, maskPanelEl.toggle, maskPanelEl.invert]) {
     if (el) el.disabled = !selected;
   }
+  // V3-14/3.3：边界/保护按钮仅在选中含自动组成区的蒙版时可用。
+  const hasAutoRef = Boolean(currentAutoRef());
+  if (maskPanelEl.boundary) maskPanelEl.boundary.disabled = !hasAutoRef;
+  if (maskPanelEl.protection) maskPanelEl.protection.disabled = !hasAutoRef;
   for (const btn of document.querySelectorAll("[data-overlay]")) {
     btn.dataset.active = btn.dataset.overlay === vm.overlay ? "1" : "0";
   }
@@ -1086,10 +1101,44 @@ function syncMaskDrawButton() {
   const on = state.maskDrawTarget != null;
   maskPanelEl.draw.setAttribute("aria-pressed", on ? "true" : "false");
   maskPanelEl.draw.textContent = on ? "退出蒙版绘制" : "在选中蒙版上绘制";
+  if (maskPanelEl.refine) {
+    maskPanelEl.refine.setAttribute("aria-pressed", state.refineMode ? "true" : "false");
+    maskPanelEl.refine.disabled = !on;
+  }
 }
+maskPanelEl.refine?.addEventListener("click", () => {
+  if (state.maskDrawTarget == null) return;
+  state.refineMode = !state.refineMode;
+  syncMaskDrawButton();
+  status(state.refineMode
+    ? "补擦模式：画笔在选中蒙版上加画/擦除（首笔须加画）。"
+    : "已退出补擦模式：画笔写组件几何。");
+});
+
+/** V3-14/3.3：取当前蒙版已挂的首个自动范围引用，供边界/保护覆盖使用。 */
+function currentAutoRef() {
+  const seg = state.manualMaskSegment ?? current()?.manual_masks;
+  const mask = (seg?.masks ?? []).find((m) => m.id === maskPanel.state.selectedMaskId);
+  const comp = (mask?.components ?? []).find((c) => c.enabled !== false && c.geometry?.object_id);
+  return comp ? { object_id: comp.geometry.object_id, develop_prefix: comp.geometry.develop_prefix ?? "" } : null;
+}
+
+maskPanelEl.boundary?.addEventListener("click", () => {
+  const id = maskPanel.state.selectedMaskId;
+  const ref = currentAutoRef();
+  if (id == null || !ref) { status("先选中含自动组成区的蒙版"); return; }
+  void maskPanel.setBoundary(id, ref).then(renderMaskPanel);
+});
+maskPanelEl.protection?.addEventListener("click", () => {
+  const id = maskPanel.state.selectedMaskId;
+  const ref = currentAutoRef();
+  if (id == null || !ref) { status("先选中含自动组成区的蒙版"); return; }
+  void maskPanel.setProtection(id, ref).then(renderMaskPanel);
+});
 maskPanelEl.draw?.addEventListener("click", async () => {
   if (state.maskDrawTarget != null) {
     state.maskDrawTarget = null;
+    state.refineMode = false;
     state.selectedRegionId = null;
   } else {
     const id = maskPanel.state.selectedMaskId;
@@ -2164,6 +2213,18 @@ function syncLocalPanel(doc) {
   radialControlsEl.hidden = kind !== "radial";
   brushControlsEl.hidden = state.localTool !== "brush" && kind !== "brush";
   personControlsEl.hidden = state.localTool !== "person";
+  // V3-14/2.2：点选物体面板随工具显隐；按钮可用性随候选/命中状态走。
+  objectControlsEl.hidden = state.localTool !== "object";
+  if (objectControlsEl.hidden === false) {
+    const locked = state.compare || state.serviceFrozen;
+    const obj = autoController.object;
+    const hasDetection = Boolean(obj.detection);
+    objectApplyEl.disabled = locked || obj.hit == null;
+    objectCancelEl.disabled = locked || !hasDetection;
+    objectStatusEl.textContent = obj.detection
+      ? `分离出 ${obj.detection.instances.length} 件；已选 ${obj.hit == null ? "无" : `第 ${obj.hit + 1} 件`}。`
+      : "点「分离前景实例」后在画面点选；重复点同一处改选。";
+  }
   syncAutoPanel();
   skinController.setVisible(state.tool === "gradient" && state.localTool === "skin");
   makeupController.setVisible(state.tool === "gradient" && state.localTool === "makeup");
@@ -2361,6 +2422,29 @@ autoCancelEl.addEventListener("click", () => { autoController.cancel().finally(s
 autoInvertEl.addEventListener("click", () => autoController.invert()
   .then(() => { syncLocalPanel(current()); requestPreview(); })
   .catch((error) => fail(error?.message || String(error))));
+
+// V3-14/2.2 点选物体按钮。
+objectDetectEl?.addEventListener("click", () => {
+  void autoController.detectObjects().finally(() => syncLocalPanel(current()));
+});
+objectApplyEl?.addEventListener("click", () => {
+  void autoController.confirmObject().then((confirmed) => {
+    if (!confirmed) return;
+    return refreshVariantIdentity().then(() => {
+      state.doc = null;
+      return invoke("prod_document").then((doc) => {
+        state.doc = doc;
+        state.draft = null;
+        syncLocalPanel(current());
+        requestPreview();
+      });
+    });
+  }).catch((error) => fail(error?.message || String(error)));
+});
+objectCancelEl?.addEventListener("click", () => {
+  autoController.cancelObjects();
+  syncLocalPanel(current());
+});
 
 personDetectEl.addEventListener("click", detectPerson);
 personApplyEl.addEventListener("click", applyPerson);
@@ -2729,6 +2813,12 @@ async function selectLocalTool(tool) {
   await invalidateContext();
   syncLocalPanel(current());
   drawOverlay();
+  // V3-14/2.2：进入点选物体工具即请求前景分离实例（只传意图）。
+  if (tool === "object") {
+    void autoController.detectObjects();
+  } else {
+    autoController.cancelObjects();
+  }
   await requestPreview();
 }
 for (const btn of document.querySelectorAll("[data-local-tool]")) {
@@ -3285,6 +3375,15 @@ function brushDown(event, point, region) {
 }
 
 function brushPatch(drag) {
+  // V3-14/3.3：补擦模式——画布笔画写选中蒙版的 refine（蒙版级人工补擦），
+  // 与组件几何分开；走 maskPatch 手势账本，一笔一撤销。
+  if (state.refineMode && state.maskDrawTarget != null) {
+    const base = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
+    const next = addRefineStroke(base, state.maskDrawTarget, drag.stroke);
+    state.manualMaskSegment = next;
+    void refreshMaskOverlay();
+    return maskPatch(next);
+  }
   const geometry = drag.autoKind
     ? {
         kind: drag.autoKind,
@@ -3707,6 +3806,14 @@ canvas.addEventListener("pointerdown", async (event) => {
         sent: false,
       };
       await ensureGesture();
+    } else if (state.tool === "gradient" && state.localTool === "object") {
+      // V3-14/2.2：点选物体——把已绘制帧的落点回投到 S，在所见实例上命中；
+      // 重复点同一处循环改选，只命中背景不改选。不写历史，确认时才建对象。
+      event.preventDefault();
+      const source = await toolSource(event);
+      if (!source) return;
+      await autoController.hitObject(source.x, source.y);
+      drawOverlay();
     } else if (state.tool === "gradient" && state.localTool === "skin") {
       // FIX07：肤质点位先于通用局部选区分支；否则这个分支永不可达，
       // 100% 画布的落点/移点/半径手势都进不了 skinController。
