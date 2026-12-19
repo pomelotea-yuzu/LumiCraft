@@ -56,9 +56,13 @@ export function buildFormalSyncRequest(
   choices,
   keys,
   segments = {},
+  autoMaskIds = [],
 ) {
   const hasSegments = segments?.rawDevelop === true || segments?.geometry === true;
-  if (!source?.bindingSha256 || (!keys?.length && !hasSegments) || !targetRows?.length) return null;
+  // V3-14/4.1：只选蒙版也能走完同步（无标量键、无段选项时蒙版选择即为有效意图）。
+  const maskIds = (autoMaskIds ?? []).filter((id) => id != null).map(Number);
+  const hasMasks = maskIds.length > 0;
+  if (!source?.bindingSha256 || (!keys?.length && !hasSegments && !hasMasks) || !targetRows?.length) return null;
   // C20：胶片选择键投影为类型化 film 分支；V3-10 光色键投影为 lightColorKeys；
   // C05 标量键仍走原 keys。三者互斥，避免同一键被合并两次。
   const filmKeys = keys.filter((key) => String(key).startsWith("style.film_"));
@@ -98,5 +102,7 @@ export function buildFormalSyncRequest(
       rawDevelop: segments?.rawDevelop === true,
       geometry: segments?.geometry === true,
     },
+    // V3-14/4.1：只传选中的蒙版 ID（参考版本内的稳定 ID），不传轮廓/笔迹。
+    autoMaskIds: maskIds,
   };
 }

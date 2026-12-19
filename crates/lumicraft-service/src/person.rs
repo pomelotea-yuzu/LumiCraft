@@ -10,16 +10,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lumicraft_core::{
-    ANALYSIS_SPEC_VERSION, AnalysisRequestKey, CoverageMap, CoverageRect, ImagingSnapshot,
-    LocalRegion, PERSON_COVERAGE_RESULT_TYPE, PERSON_MAPPING_VERSION, PERSON_MASK_SCHEMA_VERSION,
-    PersonMaskBinding, PersonMaskRef, RegionGeometry, RenderPlan, RenderTarget,
+    ANALYSIS_SPEC_VERSION, AUTO_REGION_RULE_VERSION, AnalysisRequestKey, AutoSelectKind,
+    CoverageMap, CoverageRect, ImagingSnapshot, LocalRegion, PERSON_COVERAGE_RESULT_TYPE,
+    PERSON_MAPPING_VERSION, PERSON_MASK_SCHEMA_VERSION, PersonMaskBinding, PersonMaskRef,
+    RANGE_GEOMETRY_VERSION, RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef, RegionGeometry,
+    RenderPlan, RenderTarget,
 };
 use lumicraft_io::AlphaHandling;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{self, AnalysisDecision, AnalysisTicket as SlotTicket};
-use crate::archive::StoredPersonMask;
+use crate::archive::{StoredPersonMask, StoredRangeObject};
 use crate::budget::{BudgetKind, BudgetLease};
+use crate::manual_mask_range::RangeConfirmWire;
 use crate::{EditorService, ServiceError, TaskClass, TaskPriority, lock};
 
 /// V3-14 · 逐人候选上限（有界，不随照片人数无限增长）；脸↔人归属与逐人分区在此上限内工作。
@@ -784,6 +787,108 @@ impl EditorService {
 
     /// 用户明确选人后，把规范覆盖与方案引用在同一事务提交；提交失败不改内存头。
     ///
+    /// V3-14/2.6：把某个前景实例候选写成独立 `auto_person` 范围对象。
+    ///
+    /// 与旧 `confirm_person`（单人区、替换语义）不同，这里只写不可变范围对象，不碰
+    /// `local_regions`——多人各建一张命名蒙版时分别调用，稳定标识是写出的 `object_id`。
+    /// 候选 `handle` 只在本代有效，重开后需重新归属确认。
+    ///
+    /// # Errors
+    /// handle 非法、候选代次失效、无会话/档库或写失败。
+    pub fn confirm_person_range(&self, handle: &str) -> Result<RangeConfirmWire, ServiceError> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+        let index = handle
+            .strip_prefix("person-")
+            .and_then(|text| text.parse::<usize>().ok())
+            .ok_or(ServiceError::Fault("person.handle"))?
+            .checked_sub(1)
+            .ok_or(ServiceError::Fault("person.handle"))?;
+        let (candidate, key, develop_prefix) = {
+            let state = lock(&self.state)?;
+            let set = lock(&self.person_slot)?;
+            let set = set
+                .candidates
+                .as_ref()
+                .filter(|set| {
+                    set.ticket.generation == state.analysis.generation
+                        && set.ticket.activation == state.activation_id
+                })
+                .ok_or(ServiceError::Stale("person.candidates"))?;
+            let candidate = set
+                .candidates
+                .get(index)
+                .ok_or(ServiceError::Stale("person.candidate"))?
+                .clone();
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &session.source,
+                state
+                    .ledger
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .confirmed(),
+                state
+                    .ledger
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .revision(),
+            );
+            (candidate, set.key.clone(), snapshot.develop_key())
+        };
+        let coverage = &candidate.coverage;
+        let source_size = key.source_size;
+        let rect = coverage.rect();
+        if rect.x1 > source_size.0 || rect.y1 > source_size.1 {
+            return Err(ServiceError::Fault("person_range.outside_source"));
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let object_id = format!(
+            "auto-person-{nanos:016x}-{}",
+            OBJECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        let mut reference = RangeObjectRef {
+            object_id,
+            kind: RangeKind::Auto(AutoSelectKind::Person),
+            schema: RANGE_OBJECT_SCHEMA_VERSION,
+            source_hex: key.source_hex.clone(),
+            source_size,
+            rect,
+            width: coverage.width(),
+            height: coverage.height(),
+            content_id: String::new(),
+            geometry_interpretation: RANGE_GEOMETRY_VERSION,
+            object_version: AUTO_REGION_RULE_VERSION,
+        };
+        let built = lumicraft_core::build_range_coverage(
+            &reference,
+            coverage.width(),
+            coverage.height(),
+            coverage.samples().into(),
+        )
+        .map_err(|_| ServiceError::Fault("person_range.coverage"))?;
+        reference.content_id = built.content_id().to_string();
+        let stored = StoredRangeObject {
+            reference: reference.clone(),
+            samples: coverage.samples().into(),
+        };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        archive
+            .put_range_object(&stored)
+            .map_err(|_| ServiceError::Fault("person_range.persist"))?;
+        Ok(RangeConfirmWire {
+            object_id: reference.object_id,
+            develop_prefix,
+            content_id: reference.content_id,
+        })
+    }
+
     /// # Errors
     ///
     /// 候选代次失效、方案并发更新、档库条件写失败或参数不合法。

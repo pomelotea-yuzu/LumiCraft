@@ -4,6 +4,7 @@ import {
   allocateMaskId,
   allocateComponentId,
   createMask,
+  automaticComponent,
   emptySegment,
   segmentIsEmpty,
   maskHasSource,
@@ -220,4 +221,21 @@ test("V3-14/3.3 人物边界与保护覆盖按蒙版 ID 设置/清除", () => {
   next = setMaskProtection(next, 1, null);
   assert.equal(next.masks[0].boundary, undefined);
   assert.equal(next.masks[0].protection, undefined);
+});
+
+test("V3-14/2.6 自动组成区组件只存引用与规则，带稳定人物标识", () => {
+  const comp = automaticComponent(3, "auto-person-1", "dev", "person", {
+    personId: "p-1", rule: "instance-2", ruleVersion: 2,
+  });
+  assert.equal(comp.geometry.kind, "automatic");
+  assert.equal(comp.geometry.object_id, "auto-person-1");
+  assert.equal(comp.geometry.person_id, "p-1");
+  assert.equal(comp.geometry.selection, "person");
+  assert.equal(comp.geometry.rule_version, 2);
+  assert.equal(comp.blend, "add");
+  assert.equal(comp.enabled, true);
+  // 默认值：非人物区 person_id 为空串。
+  const face = automaticComponent(4, "auto-face-1", "dev", "face");
+  assert.equal(face.geometry.person_id, "");
+  assert.equal(face.geometry.rule_version, 1);
 });

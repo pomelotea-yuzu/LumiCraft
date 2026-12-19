@@ -688,3 +688,39 @@ fn real_skin_on_one_person_in_group_photo() {
         skin.provider, skin.reason, skin.candidates
     );
 }
+
+/// V3-14/2.6 本机合照：确认一人后把皮肤写成独立 `auto_skin` 范围对象。
+/// 两人并存需逐人蒙版机制（稳定人物 ID），当前单人路径先验证范围对象写入。
+#[test]
+#[ignore = "requires a local authorized multi-person photo"]
+fn real_skin_range_object_on_group_photo() {
+    let sample = std::env::var_os("LUMICRAFT_SKIN_MULTI_SAMPLE")
+        .expect("set LUMICRAFT_SKIN_MULTI_SAMPLE to a local group photo");
+    let root = dir("real-skin-range");
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(&[PathBuf::from(sample)]).unwrap();
+    let people = service.request_person_candidates().unwrap();
+    assert!(people.candidates.len() >= 2, "合照应有多人候选");
+    service
+        .confirm_person(&people.candidates[0].handle, 0.0)
+        .unwrap();
+    let person_id = service
+        .document()
+        .unwrap()
+        .local_regions
+        .iter()
+        .find_map(|r| match &r.geometry {
+            lumicraft_core::RegionGeometry::Person { object_id, .. } => Some(object_id.clone()),
+            _ => None,
+        })
+        .expect("确认后应有人物对象");
+    let detected = service.request_skin_candidates_for(&person_id).unwrap();
+    assert!(!detected.candidates.is_empty(), "皮肤应有候选");
+    let confirmed = service.confirm_skin_range(Some(0)).unwrap();
+    assert!(confirmed.object_id.starts_with("auto-skin-"));
+    println!(
+        "provider={} skin range object={}",
+        detected.provider, confirmed.object_id
+    );
+}

@@ -436,6 +436,19 @@ pub fn prod_sync_precheck(
         .map_err(|_| state.fail(ServiceError::Fault("sync.precheck.wire")))
 }
 
+/// V3-14/4.2：只读预览选中蒙版的可同步性与默认决策。
+#[tauri::command]
+pub fn prod_sync_mask_preview(
+    state: State<'_, ProdState>,
+    id: u64,
+) -> Result<serde_json::Value, String> {
+    let decisions = state
+        .service
+        .sync_mask_preview(id)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(decisions).map_err(|e| e.to_string())
+}
+
 /// C10：确认后接纳一次按项同步，并在后台工作位串行运行。
 #[tauri::command]
 pub fn prod_sync_begin(

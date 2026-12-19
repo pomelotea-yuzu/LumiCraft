@@ -47,6 +47,41 @@ pub fn prod_person_confirm(
     serde_json::to_value(confirmed).map_err(|e| e.to_string())
 }
 
+/// V3-14/2.6：把某个人物候选确认成独立 auto_person 范围对象（合照逐人蒙版用）。
+#[tauri::command]
+pub fn prod_person_range(
+    state: State<'_, ProdState>,
+    req: PersonConfirmReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let confirmed = state
+        .service
+        .confirm_person_range(&req.handle)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(confirmed).map_err(|e| e.to_string())
+}
+
+/// V3-14/2.6：按人物候选索引派生头发/身体范围对象。
+#[tauri::command]
+pub fn prod_person_part_range(
+    state: State<'_, ProdState>,
+    part: String,
+    person_index: usize,
+) -> Result<serde_json::Value, String> {
+    let selection = match part.as_str() {
+        "hair" => lumicraft_core::AutoSelectKind::Hair,
+        "body" => lumicraft_core::AutoSelectKind::Body,
+        _ => return Err(state.fail(ServiceError::Fault("person_part.unsupported"))),
+    };
+    let confirmed = state
+        .service
+        .confirm_person_part_range(selection, person_index)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(confirmed).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn prod_person_capabilities() -> serde_json::Value {
     let (available, provider, revision) = lumicraft_service::person::capabilities();

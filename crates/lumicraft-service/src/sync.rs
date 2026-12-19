@@ -51,6 +51,9 @@ pub struct SyncRequest {
     /// V3-10：段同步选项。RAW 手动显影与几何构图默认不勾选。
     #[serde(default)]
     pub segments: crate::sync_segments::SegmentSyncOptions,
+    /// V3-14/4.1：只勾选参考版本里选中的自动蒙版 ID；不传轮廓/笔迹/人物编号。
+    #[serde(default)]
+    pub auto_mask_ids: Vec<u32>,
 }
 
 /// UI03 R01：展示时固定的来源确认，来源身份不含原片路径。
@@ -173,6 +176,8 @@ pub struct SyncJob {
     pub source_confirmed: EditDocument,
     /// V3-10：段同步选项与源有效尺寸（RAW 显影／几何构图）。
     pub segments: crate::sync_segments::SegmentSyncOptions,
+    /// V3-14/4.1：从参考冻结的蒙版同步意图（只含种类/规则版本/参数，不含轮廓）。
+    pub mask_intents: Vec<lumicraft_core::sync_masks::MaskIntent>,
     pub source_extent: (u32, u32),
     pub targets: Vec<SyncTarget>,
 }
@@ -354,7 +359,8 @@ impl EditorService {
                 && req.film.keys.is_empty()
                 && req.light_color_keys.is_empty()
                 && !req.segments.raw_develop
-                && !req.segments.geometry)
+                && !req.segments.geometry
+                && req.auto_mask_ids.is_empty())
         {
             return Err(ServiceError::Fault("sync.empty"));
         }
@@ -447,6 +453,11 @@ impl EditorService {
         };
         // C20：非法／重复的胶片选择整单拒绝，不吞坏项。
         patch::select_film_keys(&req.film.keys)?;
+        // V3-14/4.1：从参考冻结选中的蒙版意图（只含种类/规则版本/参数，不传轮廓/笔迹）。
+        let mask_intents = lumicraft_core::sync_masks::extract_selected_intents(
+            ledger.confirmed().manual_masks.as_ref(),
+            &req.auto_mask_ids,
+        );
         let mut patch = patch::capture(ledger.confirmed(), &selected);
         let local_lut = patch::capture_lut(ledger.confirmed(), req.lut);
         let film = patch::capture_film(ledger.confirmed(), &req.film);
@@ -570,6 +581,7 @@ impl EditorService {
             patch,
             source_confirmed,
             segments,
+            mask_intents,
             source_extent,
             targets,
         };
@@ -740,6 +752,29 @@ impl EditorService {
         lock(&self.last_sync)
             .ok()
             .and_then(|slot| slot.as_ref().filter(|batch| batch.id == id).cloned())
+    }
+
+    /// V3-14/4.2：预览当前同步作业里选中蒙版的可同步性与默认决策（只读，不改档）。
+    /// 只给意图与决策，不返回参考轮廓/笔迹/人物编号；目标是否已有同类蒙版由
+    /// `sync_prepare_target` 在准备阶段按目标文档核对，这里只报告参考侧是否适用。
+    ///
+    /// # Errors
+    /// 作业编号不存在。
+    pub fn sync_mask_preview(
+        &self,
+        id: u64,
+    ) -> Result<Vec<lumicraft_core::sync_masks::MaskDecision>, ServiceError> {
+        let active = lock(&self.sync)?;
+        let active = active
+            .as_ref()
+            .filter(|a| a.job.id == id)
+            .ok_or(ServiceError::Stale("sync_job"))?;
+        Ok(active
+            .job
+            .mask_intents
+            .iter()
+            .map(|intent| lumicraft_core::sync_masks::plan_mask_sync(intent, false, false, false))
+            .collect())
     }
 
     /// 单目标只读准备：源读取／正式解码／只读查档／补丁合并，不碰会话与保存队列。
@@ -955,10 +990,41 @@ impl EditorService {
 
     /// V3-10：提交并附带一条可撤销凭据。只有正式路径（Exact / NoRecord）产出凭据，
     /// 旧兼容调用返回 `None`。
+    /// V3-14/4.3：把冻结的参考蒙版意图套用到目标文档的同类自动蒙版。
+    /// 只写参数/边缘/反选，目标 `object_id`/修边/保护不动；无同类蒙版时该意图不写入。
+    fn with_synced_mask_params(&self, prepared: &PreparedSyncTarget) -> EditDocument {
+        let intents = {
+            let Ok(slot) = lock(&self.sync) else {
+                return prepared.document.clone();
+            };
+            let Some(active) = slot.as_ref() else {
+                return prepared.document.clone();
+            };
+            active.job.mask_intents.clone()
+        };
+        if intents.is_empty() {
+            return prepared.document.clone();
+        }
+        let mut document = prepared.document.clone();
+        let mut segment = document.manual_masks.clone().unwrap_or_default();
+        let mut changed = false;
+        for intent in &intents {
+            changed |=
+                lumicraft_core::sync_masks::apply_mask_params_to_segment(&mut segment, intent);
+        }
+        if changed {
+            document.manual_masks = Some(segment);
+        }
+        document
+    }
+
     fn sync_commit_target_inner(
         &self,
         prepared: &PreparedSyncTarget,
     ) -> Result<(SyncOutcome, Option<crate::archive::UndoEntry>), ServiceError> {
+        // V3-14/4.3：把参考蒙版的意图参数套用到目标已有同类自动蒙版（只写参数/边缘/反选，
+        // 保留目标 object_id/修边/保护；目标无同类时保持原段，不凭空造空蒙版）。
+        let document = self.with_synced_mask_params(prepared);
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
@@ -967,7 +1033,7 @@ impl EditorService {
         let (_verified, _verify_lease) = self.reopen_verified(&prepared.session.path, identity)?;
         let snapshot = lumicraft_io::snapshot_with_document(
             &prepared.session.source,
-            &prepared.document,
+            &document,
             prepared.revision,
         );
         // UI03 R02/R03：按准备时冻结的二选一期望写。确切头带 token 参与条件；
@@ -991,7 +1057,7 @@ impl EditorService {
                     old,
                     token,
                     prepared.revision,
-                    &prepared.document,
+                    &document,
                     &snapshot.versions,
                 )?;
                 Some(crate::archive::UndoEntry {
@@ -1017,7 +1083,7 @@ impl EditorService {
                 let saved = archive.save_variant_no_record(
                     &prepared.binding,
                     prepared.revision,
-                    &prepared.document,
+                    &document,
                     &snapshot.versions,
                 )?;
                 // 无档首存后需回读初始指针拿到新建方案 ID。
@@ -1048,7 +1114,7 @@ impl EditorService {
                     prepared.variant_id.as_deref(),
                     prepared.expected,
                     prepared.revision,
-                    &prepared.document,
+                    &document,
                     &snapshot.versions,
                 )?;
                 None

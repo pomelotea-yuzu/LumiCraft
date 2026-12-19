@@ -555,6 +555,7 @@ fn presets_and_sync_never_carry_person_region() {
             film: lumicraft_service::patch::FilmPatchSelection::default(),
             light_color_keys: Vec::new(),
             segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
+            auto_mask_ids: Vec::new(),
         })
         .unwrap();
     service.sync_drive(job.id).unwrap();
@@ -898,4 +899,63 @@ fn real_vision_multi_person_probe() {
         first.object_id,
         second.object_id
     );
+}
+
+/// V3-14/2.6 本机多人合照：两人分别确认成独立 `auto_person` 范围对象（不替换）。
+#[test]
+#[ignore = "requires a local authorized multi-person photo"]
+fn real_two_person_ranges_are_independent() {
+    let sample = std::env::var_os("LUMICRAFT_PERSON_MULTI_SAMPLE")
+        .expect("set LUMICRAFT_PERSON_MULTI_SAMPLE to a local multi-person photo");
+    let root = dir("real-two-ranges");
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(&[PathBuf::from(sample)]).unwrap();
+    let detection = service.request_person_candidates().unwrap();
+    assert!(detection.candidates.len() >= 2, "合照应有多人候选");
+    let first = service
+        .confirm_person_range(&detection.candidates[0].handle)
+        .unwrap();
+    let second = service
+        .confirm_person_range(&detection.candidates[1].handle)
+        .unwrap();
+    assert_ne!(first.object_id, second.object_id, "两人须有不同范围对象");
+    assert!(first.object_id.starts_with("auto-person-"));
+    assert!(second.object_id.starts_with("auto-person-"));
+    // 旧单人区语义不动：文档里仍无 local_regions Person 区（范围对象在档库，未挂蒙版）。
+    let people_regions = service
+        .document()
+        .unwrap()
+        .local_regions
+        .iter()
+        .filter(|r| matches!(r.geometry, lumicraft_core::RegionGeometry::Person { .. }))
+        .count();
+    assert_eq!(people_regions, 0, "范围对象确认不应改旧单人区");
+    println!(
+        "provider={} first={} second={}",
+        detection.provider, first.object_id, second.object_id
+    );
+}
+
+/// V3-14/2.6 本机合照：从人物候选派生头发/身体范围，各写成独立 auto_* 对象。
+#[test]
+#[ignore = "requires a local authorized multi-person photo"]
+fn real_person_part_ranges() {
+    let sample = std::env::var_os("LUMICRAFT_PERSON_MULTI_SAMPLE")
+        .expect("set LUMICRAFT_PERSON_MULTI_SAMPLE to a local multi-person photo");
+    let root = dir("real-parts");
+    let service = EditorService::new();
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(&[PathBuf::from(sample)]).unwrap();
+    service.request_person_candidates().unwrap();
+    let hair = service
+        .confirm_person_part_range(lumicraft_core::AutoSelectKind::Hair, 0)
+        .unwrap();
+    let body = service
+        .confirm_person_part_range(lumicraft_core::AutoSelectKind::Body, 0)
+        .unwrap();
+    assert!(hair.object_id.starts_with("auto-hair-"));
+    assert!(body.object_id.starts_with("auto-body-"));
+    assert_ne!(hair.object_id, body.object_id);
+    println!("hair={} body={}", hair.object_id, body.object_id);
 }

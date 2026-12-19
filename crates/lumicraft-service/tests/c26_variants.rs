@@ -290,6 +290,7 @@ fn c26_03_sync_and_export_use_displayed_variant_identities() {
         lut: lumicraft_service::LutPatchSelection::default(),
         light_color_keys: Vec::new(),
         segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
+        auto_mask_ids: Vec::new(),
     };
     // 展示后目标修订推进：仍按原预期条件写入，冲突不覆盖。
     request.target_variants.push(SyncTargetChoice {

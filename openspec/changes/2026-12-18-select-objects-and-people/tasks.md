@@ -48,7 +48,11 @@
   - 已完成：脸↔人归属纯函数 `attribute_face_to_person`——脸框 4×4 网格采样的平均人物覆盖与关键点多数落入须指向同一人，且分别过 0.5/0.6 阈值才自动关联，否则 `Ambiguous`（交叠/冲突留手工），无脸框/关键点/人物为 `Unresolved`；core 3 项夹具（唯一归属、跨边界歧义、信号冲突/空输入）。
   - 本轮补齐：**面部范围**已接入——core `face_oval_samples`（脸框内椭圆软覆盖、边缘 feather 衰减、无效框/零尺寸拒绝）；服务 `confirm_face_range(face, person, feather)` 写 `auto_face` 覆盖对象（挂 `Automatic(Face)`），脸框越界/无效拒绝；`prod_auto_face_range` 命令；core 1 项 + 服务 2 项夹具（满覆盖/软边/无效/越界）。
   - 本轮补齐（撤销归档后，`9234661`）：`observe_all_faces` 重构原生脸桥——多脸不再整体拒绝（`skin.multiple_faces` 旧门移到单人入口），逐脸分组关键点；新增 `skin_face_for_person` 按人物覆盖归属对应脸（交叠/漏脸返回 None 不猜），`VisionSkinProvider::analyze` 改用它逐脸派生皮肤；`resolve_person_attachment_by_id` + `request_skin_candidates_for(person_id)` 支持按指定人物求皮肤。真机 `real_skin_on_one_person_in_group_photo`（合成双人合照）：确认一人后皮肤归属对应脸、返回可应用候选，第二张脸不再导致整体拒绝。
-  - 剩余：两人**分别**生成独立 `auto_skin` 蒙版（稳定人物 ID + 各自范围对象）尚未做——当前一次只对一个已确认人物求皮肤；头发（语义蒙版/种子生长）、身体（姿态/颈肩）逐人栅格未生成；眼镜/交叠发丝/邻人干扰的真机质量核对需真实合照（合成拼图仅验管线，不代表成像质量）。
+  - 本轮补齐：`confirm_skin_range(person)` 把当前皮肤候选写成独立 `auto_skin` range object（与 C15 单人 `SkinSlot` 分开，供逐人挂命名蒙版）；真机 `real_skin_range_object_on_group_photo` 验证合成合照上确认一人→写 `auto-skin-*` 对象。
+  - 本轮补齐（多人并存的正确路径）：`confirm_person_range(handle)` 把人物候选写成独立 `auto_person` range object（不碰 `local_regions`，旧单人区语义不动）；真机 `real_two_person_ranges_are_independent` 验证合成合照两人分别确认得两个不同 `auto-person-*` 对象；tauri `prod_person_range`/`prod_skin_range`；前端 `automaticComponent` 构造 `Automatic(Person/Face/Skin)` 组件挂命名蒙版（带 person_id 稳定标识、只存引用与规则不复制轮廓）。
+  - 本轮补齐：`person_parts.rs` 纯函数——`hair_seed_grow`（脸廓外头顶种子按颜色相似+人物覆盖连通生长，排除脸框，无种子返回空不猜）与 `body_below_neck`（颈肩线以下本人可见部分，含衣物，限定本人覆盖），2 项合成夹具测试；clippy 干净。
+  - 本轮补齐：`confirm_person_part_range(part, person_index)` 从人物候选覆盖重建显影代理、按脸归属派生头发/身体样本、写 `auto_hair`/`auto_body` 范围对象（真机 `real_person_part_ranges` 通过）；tauri `prod_person_part_range`。至此整人/面部/皮肤/头发/身体五类自动范围对象均可生成。
+  - 剩余：把 `auto_person`/`auto_skin`/`auto_hair`/`auto_body` 对象**挂到命名蒙版**的 UI 入口未接（前端 `automaticComponent` 构造已备，需在人像面板加"确认并建蒙版"按钮、逐人列表与部位切换）；眼镜/交叠发丝/邻人干扰的真机质量核对需真实合照（合成拼图仅验管线）。
 
 ## 3. 单张操作与输出
 
@@ -57,6 +61,8 @@
   - 真机已验证（`artifacts/v3-14-verification/gui/v3_14_mask_params.py`，7/7）：正式桌面入口打开 PNG→局部→新建蒙版→六项「蒙版*」滑杆全部出现且启用→拖动蒙版曝光→档库读回 `manual_masks.masks[0].params['exposure.ev']={'f32':1.45}`。坑：新建蒙版是隐式草稿，须先经绘制模式开关触发 `prod_commit_draft` 提交确认基线，否则显式参数补丁被手势账本拒绝；滑杆值用 AXIncrement 改、手柄处极小点击触发 settle（纯鼠标拖动 range 在本机 WebView 不稳定）。
   - 剩余（真机/后续）：多人「共同调节一次、独立撤销」与缺部位/容量不足时可改选的真机交互尚未做（当前一次只选一个蒙版调一组参数）；预览叠加/撤销/重开目视核对与工具查找定位蒙版控件的真机 GUI 未走查（前端 node 已覆盖 scope=mask 定位逻辑）。
 - [ ] 3.2 将点选、修边和覆盖显示接到实际帧映射。以同一处细节核对适窗、100%、翻转透视、已有形变与恢复裁框，验证留白拒绝落笔。
+  - 已完成（既有/本轮）：`region.js::frameMapping` 支持适窗 DPR/居中留白/100% 平移/本帧取片原点，`insideSource` 在多处拒绝留白落笔；`region.test.js` 20 项覆盖适窗/100%/DPR/留白/对照取景。本轮 2.2 点选物体与 3.3 补擦的画布落点统一经 `toolSource`（形变感知回投 S），真机探针 `v314_object_select::real_object_pick_and_confirm` 验证 S 落点命中。
+  - 剩余：适窗/100%/翻转透视/已有形变/恢复裁框下**同一处细节**的真机逐项目视核对；留白拒绝落笔的真机 GUI 取证（纯函数已覆盖）。属验证项，非新增功能。
 - [ ] 3.3 实现候选对照、补擦、人物边界修正、保护笔画和重新识别。验证取消不留空蒙版，重复确认只写一次，替换后保留修边且可单步撤销。
   - 本轮补齐（撤销归档后）：前端纯函数 `addRefineStroke`（蒙版级补擦，首笔须加画与 core 校验一致）、`setMaskBoundary`/`setMaskProtection`（人物边界上限 P′ / 最终保护覆盖引用）；`maskPanel` 控制器 `addRefine/setBoundary/setMaskProtection` 方法；production.js 补擦模式（画布画笔经 `brushPatch` 写 `refine`，走 `maskPatch` 手势账本一笔一撤销）+「设人物边界/设保护覆盖」按钮（从当前蒙版自动组成区取 object_id）。前端测试 28 项覆盖纯函数隔离性与首笔擦除拒绝。
   - 剩余：候选新旧对照的双覆盖显示（服务 `mask_overlay` 已有，UI 并排对照未接）；重新识别的"取消不留空蒙版/重复确认只写一次/替换保留修边"真机逐项核对；保护笔画从画布笔迹生成范围对象（当前从已有自动引用借用）。
@@ -71,8 +77,15 @@
 ## 4. 逐张同步
 
 - [ ] 4.1 在同步清单增加按蒙版勾选。从选片、组图和修图打开同一确认窗，支持只读参考版本与仅选蒙版。验证配对两侧、同文件不同版本、混合手绘区、参考保护和蒙版 LUT。
+  - 本轮补齐（`sync_masks.rs` 纯逻辑，3 项单测）：`extract_mask_intent`/`extract_segment_intents` 从参考蒙版提取**可同步意图**——只含自动组成区种类 + 规则解释版本 + 组合顺序 + 边缘 + 反选 + 六项光色，**明确不传** `object_id`/`person_id`/落点/规则串/笔迹（serde 断言验证）；混合手绘/渐变/颜色或亮度范围的蒙版整体标不适用，有补擦/边界/保护的标"需重新修边"；`plan_mask_sync` 决策 Add/SkipConflict/Replace/NewVersion/Inapplicable。
+  - 本轮补齐（撤销归档后）：前端 `buildFormalSyncRequest` 加 `autoMaskIds`（只选蒙版也能成请求、只传 ID 不传轮廓）；服务端 `SyncRequest.auto_mask_ids` + `SyncJob.mask_intents`（从参考冻结意图）、`sync_begin` 判空纳入蒙版、`sync_mask_preview` 只读预览 + tauri `prod_sync_mask_preview`；前端 6 项测试。
+  - 剩余（真缺口）：`sync_prepare_target`/`sync_commit_target_inner` 尚未消费 `mask_intents` 在目标上重新识别并写入蒙版段——当前只做到"意图提取 + 决策预览 + 请求接线"，**未写蒙版**。4.2 的逐张覆盖预览、4.3 的替换/另建版本写入未完成。
 - [ ] 4.2 基于目标拟采用的显影与取景逐张生成覆盖预览。支持改选人物、重新点选物体、调整深度、重画保护和排除项目。验证部分未判及换版后不会误用旧结果。
+  - 本轮补齐：`sync_mask_preview` 只读预览选中蒙版的可同步性与默认决策（Add/SkipConflict/Replace/NewVersion/Inapplicable）；`prod_sync_mask_preview` 命令。
+  - 剩余：逐张覆盖预览（在目标上重新识别生成覆盖权重）未做——当前预览只给意图决策，不显示目标覆盖；改选人物/重新点选物体/调整深度的真机交互未接。
 - [ ] 4.3 实现新增、冲突默认跳过、明确替换与另建版本。以目标已有修边和 LUT、容量不足、畸变冲突及无变化为例，核对预览与合并结果。
+  - 本轮补齐：core `apply_mask_params_to_segment`（按自动种类把参考的 params/edge/inverted 套用到目标同类蒙版，**保留目标 object_id/修边/boundary/protection**，4 项测试）；`sync_commit_target_inner` 经 `with_synced_mask_params` 在写入前应用，成像快照与成片用同一份 document。同步回归 16 项绿。
+  - 剩余：真新增（目标无同类时自动建蒙版）与另建版本决策的写入未做——当前只做"目标已有同类→套参数"，无同类时不凭空造空蒙版（符合 design 不传轮廓）；明确替换/另建版本的 UI 决策未接。
 - [ ] 4.4 按预检结果逐行有条件地提交附件、修订、历史及撤销凭据。验证参考变化须整批刷新，目标变化只影响该行，单行写失败能完整回滚。
   - 已完成（前序）：`sync_prepare_target` 只读准备、`sync_commit_target_inner` 二选一期望（Exact/NoRecord）条件写、单行失败标记 `Failed` 不阻断其余行；`v310_sync_undo`/`ui04_retry` 覆盖目标变化只影响该行与撤销。
   - 本轮补齐（`8f0f5c0`，审阅 R3）：撤销凭据由「批末 `sync_finish` 才写档」改为「每行成功即按同批 `batch_id` 幂等落档」（`persist_sync_undo_entries`，UPSERT 累积），批末保留兜底覆盖；中途停止/崩溃重开后已成功行的凭据已在档库，可一次撤销。同步撤销 2 项 + 重试 6 项回归绿。

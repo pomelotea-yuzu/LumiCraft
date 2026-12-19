@@ -6,6 +6,12 @@ use super::{
     SkinMaskRef, SkinParams, SkinProvider, SkinSlot, SkinSpot, SkinStroke, SlotTicket, TaskClass,
     TaskPriority, VisionSkinProvider, lock, result_version, skin_request_key,
 };
+use crate::archive::StoredRangeObject;
+use crate::manual_mask_range::RangeConfirmWire;
+use lumicraft_core::{
+    AUTO_REGION_RULE_VERSION, AutoSelectKind, CoverageRect, RANGE_GEOMETRY_VERSION,
+    RANGE_OBJECT_SCHEMA_VERSION, RangeKind, RangeObjectRef,
+};
 
 impl EditorService {
     /// 供隔离测试注入合成皮肤供应者；产品路径没有安装者。
@@ -237,6 +243,109 @@ impl EditorService {
                 })
             }
         }
+    }
+
+    /// V3-14/2.6：把当前所见皮肤候选确认成 `auto_skin` 范围对象（挂命名蒙版，逐人独立）。
+    ///
+    /// 与旧 `confirm_skin`（单槽 `SkinSlot`）不同，这里写不可变范围对象，供同一个
+    /// 合照里的多个人各建一张蒙版；`person` 由调用方挂蒙版时写入 `person_id`，不进覆盖本体。
+    ///
+    /// # Errors
+    /// 无候选、代次失效、无会话/档库或写失败。
+    pub fn confirm_skin_range(
+        &self,
+        person: Option<usize>,
+    ) -> Result<RangeConfirmWire, ServiceError> {
+        use std::sync::atomic::Ordering;
+        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+        let (raw, key, develop_prefix) = {
+            let state = lock(&self.state)?;
+            let slot = lock(&self.skin_slot)?;
+            let set = slot
+                .candidate
+                .as_ref()
+                .filter(|set| {
+                    set.ticket.generation == state.analysis.generation
+                        && set.ticket.activation == state.activation_id
+                })
+                .ok_or(ServiceError::Stale("skin.candidates"))?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &session.source,
+                state
+                    .ledger
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .confirmed(),
+                state
+                    .ledger
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .revision(),
+            );
+            (set.raw.clone(), set.key.clone(), snapshot.develop_key())
+        };
+        let source_size = key.source_size;
+        // 代理栅格回投到 S 全幅：样点保持代理分辨率，rect 为源全幅。
+        let rect = crate::person::map_rect(
+            CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: raw.width,
+                y1: raw.height,
+            },
+            (raw.width, raw.height),
+            source_size,
+        );
+        if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+            return Err(ServiceError::Fault("skin_range.outside_source"));
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let object_id = format!(
+            "auto-skin-{nanos:016x}-{}",
+            OBJECT_SEQ.fetch_add(1, Ordering::SeqCst)
+        );
+        let mut reference = RangeObjectRef {
+            object_id,
+            kind: RangeKind::Auto(AutoSelectKind::Skin),
+            schema: RANGE_OBJECT_SCHEMA_VERSION,
+            source_hex: key.source_hex.clone(),
+            source_size,
+            rect,
+            width: raw.width,
+            height: raw.height,
+            content_id: String::new(),
+            geometry_interpretation: RANGE_GEOMETRY_VERSION,
+            object_version: AUTO_REGION_RULE_VERSION,
+        };
+        let coverage = lumicraft_core::build_range_coverage(
+            &reference,
+            raw.width,
+            raw.height,
+            raw.samples.clone().into(),
+        )
+        .map_err(|_| ServiceError::Fault("skin_range.coverage"))?;
+        reference.content_id = coverage.content_id().to_string();
+        let stored = StoredRangeObject {
+            reference: reference.clone(),
+            samples: raw.samples.into(),
+        };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        archive
+            .put_range_object(&stored)
+            .map_err(|_| ServiceError::Fault("skin_range.persist"))?;
+        let _ = person; // 归属写进命名蒙版的 person_id，不进覆盖本体。
+        Ok(RangeConfirmWire {
+            object_id: reference.object_id,
+            develop_prefix,
+            content_id: reference.content_id,
+        })
     }
 
     fn prepare_skin_work(

@@ -113,6 +113,34 @@ export function radialComponent(id, center, radiusX, radiusY, feather = 0.5) {
   };
 }
 
+/**
+ * V3-14/2.6：新建一个自动组成区组件（挂已确认的 auto_* 范围对象）。
+ * `selection` 是 AutoSelectKind 的 snake_case，`personId` 是本片内稳定人物标识
+ * （人物/部位区必填，其余为空）；`rule` 是选择规则摘要，`ruleVersion` 是解释版本。
+ * 只存引用与规则，不复制轮廓/笔迹。
+ */
+export function automaticComponent(id, objectId, developPrefix, selection, {
+  personId = "",
+  rule = "",
+  ruleVersion = 1,
+} = {}) {
+  return {
+    id,
+    enabled: true,
+    blend: "add",
+    inverted: false,
+    geometry: {
+      kind: "automatic",
+      object_id: objectId,
+      develop_prefix: developPrefix ?? "",
+      selection,
+      person_id: personId,
+      rule,
+      rule_version: ruleVersion,
+    },
+  };
+}
+
 /** 新建一个套索组件。 */
 export function lassoComponent(id, points, feather = 0.5) {
   return {

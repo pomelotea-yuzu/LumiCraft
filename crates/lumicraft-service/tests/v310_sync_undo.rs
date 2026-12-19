@@ -115,6 +115,7 @@ fn formal_sync(
         film: lumicraft_service::patch::FilmPatchSelection::default(),
         light_color_keys: Vec::new(),
         segments: lumicraft_service::sync_segments::SegmentSyncOptions::default(),
+        auto_mask_ids: Vec::new(),
     }
 }
 

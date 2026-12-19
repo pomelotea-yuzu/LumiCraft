@@ -98,6 +98,22 @@ fn skin_edit_json(state: &ProdState, outcome: &CommitOutcome) -> serde_json::Val
     })
 }
 
+/// V3-14/2.6：把当前皮肤候选写成独立 auto_skin 范围对象（逐人蒙版用）。
+#[tauri::command]
+pub fn prod_skin_range(
+    state: State<'_, ProdState>,
+    req: SkinToggleReq,
+) -> Result<serde_json::Value, String> {
+    state
+        .guard_activation(req.activation)
+        .map_err(|e| state.fail(e))?;
+    let confirmed = state
+        .service
+        .confirm_skin_range(None)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(confirmed).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn prod_skin_capabilities() -> serde_json::Value {
     json!({

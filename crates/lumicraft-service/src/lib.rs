@@ -88,6 +88,7 @@ pub mod mask_overlay;
 pub mod pairing;
 pub mod patch;
 pub mod person;
+pub mod person_parts;
 pub mod preset;
 pub mod preset_convert;
 mod preset_flow;

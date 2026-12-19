@@ -43,6 +43,7 @@ pub mod raw_develop;
 pub mod repair;
 pub mod sampled_repair;
 pub mod skin;
+pub mod sync_masks;
 pub mod tiles;
 pub mod tone_ops;
 pub mod vignette_defringe;

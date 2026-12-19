@@ -148,3 +148,29 @@ test("formal request carries segment sync options and allows segments-only sync"
   assert.deepEqual(req.keys, []);
   assert.deepEqual(req.segments, { rawDevelop: true, geometry: false });
 });
+
+test("V3-14/4.1 只选蒙版也能成请求，且只传蒙版 ID 不含轮廓", () => {
+  const base = { workspaceId: "w1", sourcePhotoId: "p1", targetIds: ["p2"] };
+  const rows = [{
+    photoId: "p2",
+    name: "b",
+    status: "ready",
+    bindingSha256: "c".repeat(64),
+    variants: [{ variantId: "v2", revision: 1, revisionToken: "r2", current: true }],
+  }];
+  const req = buildFormalSyncRequest(
+    base,
+    captureSyncSource(context),
+    rows,
+    {},
+    [],
+    {},
+    [1, 3],
+  );
+  assert.ok(req, "只勾蒙版也应成请求");
+  assert.deepEqual(req.keys, []);
+  assert.deepEqual(req.autoMaskIds, [1, 3]);
+  assert.deepEqual(req.segments, { rawDevelop: false, geometry: false });
+  // 无蒙版、无键、无段 → 不成请求。
+  assert.equal(buildFormalSyncRequest(base, captureSyncSource(context), rows, {}, [], {}, []), null);
+});
