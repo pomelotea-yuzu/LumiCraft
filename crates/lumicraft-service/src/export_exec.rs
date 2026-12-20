@@ -135,12 +135,13 @@ fn write_full_export(
     use lumicraft_core::WorkingImage;
     let (width, height, band_rows) = size;
     source.check_size(width, height)?;
-    // 整帧工作缓冲按图幅保守申领，与其余导出互斥；低预算下拒绝分配而非超限。
+    // 整帧工作缓冲属工作内存（不是编码输出），按 Work 预算申领：真实大图 f32 RGBA
+    // 约 300 MiB，Encode 预算（默认 256 MiB）容不下。与已有工作图叠加仍在 Work 上限内。
     let full_bytes = u64::from(width)
         .checked_mul(u64::from(height))
         .and_then(|n| n.checked_mul(16))
         .ok_or(ServiceError::Budget("encode_overflow"))?;
-    let _full_lease = budget.try_acquire(BudgetKind::Encode, full_bytes)?;
+    let _full_lease = budget.try_acquire(BudgetKind::Work, full_bytes)?;
     let mut full =
         WorkingImage::zeros(width, height).map_err(|_| ServiceError::Budget("encode_overflow"))?;
     let band = band_rows.max(1);

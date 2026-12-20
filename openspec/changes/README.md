@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-18 · 六种格式与输出预览](2026-12-20-expand-sdr-export/proposal.md) · 在现有导出队列中补齐 TIFF、HEIC、WebP、AVIF，按目标尺寸和 SDR 色彩逐项预览，保存常用设置并按确认规格继续出片。
+无。
 
 ## 已归档
+
+- [V3-18 · 六种格式与输出预览](archive/2026-12-20-expand-sdr-export/proposal.md) · 导出队列补齐 TIFF、HEIC、WebP、AVIF 与 JPEG/PNG 共六种 SDR 成片，按目标色与背景量化预览，保存命名导出预设，按冻结格式续跑。真实 JPEG 六格式与真实 RAW 三格式从正式入口出片并独立解码核对；队列格式持久化与重开续跑、资源约束、隐私写入能力取证。输出锐化、水印接入执行与面板、目标通道限幅提示等未在本轮完成，如实标注见[任务](archive/2026-12-20-expand-sdr-export/tasks.md#诚实口径)。
 
 - [V3-17 · 液化、脸形与身形](archive/2026-12-20-refine-liquify-and-portrait-shaping/proposal.md) · 自由液化可冻结和局部恢复，脸形与身形按人、按部位微调。两组独立开关，蒙版、笔迹和修复随形变与构图对齐。新增段按稳定笔迹/人物/部位 ID 存版本，旧形变槽原位兼容；形变在构图前按同一映射求值、预览与出片共用配方。核心求值、事务、同步隔离、备份恢复与冻结出片已取证。Release 桌面版已复测 JPEG 和 RAW 液化、翻转续画、冻结恢复、双人选人及肢段标定、重开出片和 720 点窄窗。真实遮挡合照与快捷键的验证范围见[任务](archive/2026-12-20-refine-liquify-and-portrait-shaping/tasks.md#4-开发者走查与收尾)。
 
