@@ -51,6 +51,7 @@ fn snapshot(params: &Value) -> ImagingSnapshot {
         manual_masks: None,
         sampled_repairs: None,
         portrait: None,
+        refine: None,
         repair_spots: Vec::new(),
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,

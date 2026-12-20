@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-无。
+- [V3-17 · 液化、脸形与身形](2026-12-20-refine-liquify-and-portrait-shaping/proposal.md) · 自由液化可冻结和局部恢复，脸形与身形按人、按部位微调。两组独立开关，蒙版、笔迹和修复随形变与构图对齐。[设计](2026-12-20-refine-liquify-and-portrait-shaping/design.md) · [任务](2026-12-20-refine-liquify-and-portrait-shaping/tasks.md) · [审阅](2026-12-20-refine-liquify-and-portrait-shaping/review.md)
 
 ## 已归档
 

@@ -370,6 +370,7 @@ fn content_key_ignores_order_and_sign_of_zero_but_not_any_real_change() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "逐段往返与拒绝样例集中在同一测试里")]
 fn json_roundtrips_typed_and_rejects_unknown_shapes() {
     let mut color_mix = ColorMix::default();
     color_mix.set(
@@ -386,6 +387,7 @@ fn json_roundtrips_typed_and_rejects_unknown_shapes() {
         manual_masks: None,
         sampled_repairs: None,
         portrait: None,
+        refine: None,
         global: doc_with_global("exposure.ev", 1.5).global,
         crop: Some(CropRect {
             x: 4,

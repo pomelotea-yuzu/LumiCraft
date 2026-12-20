@@ -680,6 +680,7 @@ fn v304_raw_develop_segment_flows_from_snapshot_to_backend_spec() {
         manual_masks: None,
         sampled_repairs: None,
         portrait: None,
+        refine: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: lumicraft_core::SourceKind::Raw,
         params: ParamSet::new(),

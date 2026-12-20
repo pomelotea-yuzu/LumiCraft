@@ -118,6 +118,7 @@ impl ImageVersions {
                 | crate::AUTO_SELECT_ENGINE_VERSION
                 | crate::PORTRAIT_ENGINE_VERSION
                 | crate::FEATURES_ENGINE_VERSION
+                | crate::REFINE_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -194,6 +195,7 @@ impl ImageVersions {
             crate::FEATURES_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::FEATURES_ENGINE_VERSION
             }
+            crate::REFINE_DOCUMENT_SCHEMA_VERSION => self.engine == crate::REFINE_ENGINE_VERSION,
             _ => false,
         }
     }
@@ -205,7 +207,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document
+            if document.refine.is_some() {
+                crate::REFINE_ENGINE_VERSION.to_string()
+            } else if document
                 .portrait
                 .as_ref()
                 .is_some_and(|seg| seg.entries.iter().any(|entry| entry.features.is_some()))
@@ -326,6 +330,8 @@ pub struct ImagingSnapshot {
     pub sampled_repairs: Option<crate::sampled_repair::SampledRepairSegment>,
     /// V3-15：按人精修段。范围对象本体由服务按引用绑定；预览与出片共用同一绑定。
     pub portrait: Option<crate::PortraitSegment>,
+    /// V3-17：液化、脸形与身形段。只有生效组进成像身份，位移场在构图前求值。
+    pub refine: Option<crate::RefineSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -944,6 +950,7 @@ impl ImagingSnapshot {
                 | crate::AUTO_SELECT_ENGINE_VERSION
                 | crate::PORTRAIT_ENGINE_VERSION
                 | crate::FEATURES_ENGINE_VERSION
+                | crate::REFINE_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1041,6 +1048,12 @@ impl ImagingSnapshot {
         if let Some(segment) = self.sampled_repairs.as_ref() {
             parts.push("sampled_repairs".to_string());
             parts.push(segment.imaging_canonical());
+        }
+        // V3-17：形变段只把生效的两组计入成像身份；停用组与中性笔不击穿缓存。
+        if let Some(segment) = self.refine.as_ref()
+            && segment.is_effective()
+        {
+            parts.extend(segment.imaging_canonical());
         }
         parts.push("curves".to_string());
         parts.push(canonical_curves(&self.curves));
@@ -1630,6 +1643,8 @@ pub struct ImageRecipe {
     portrait: Option<crate::PortraitBinding>,
     /// V3-16：从快照 features 段与已核对范围自派生的五官/头发/妆容绑定。
     features: Option<crate::FeatureBinding>,
+    /// V3-17：从快照 refine 段派生的位移场；只有生效段装配，构图前求值。
+    refine: Option<crate::RefineSegment>,
     /// C18：已核对的主体／天空覆盖；停用或中性区不在其中。
     auto_masks: Vec<crate::AutoMaskBinding>,
     /// V3-11：已核对的固定颜色／亮度范围对象，供手动蒙版求值器注入；

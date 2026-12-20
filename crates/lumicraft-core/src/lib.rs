@@ -43,6 +43,8 @@ pub mod plan;
 pub mod portrait;
 pub mod portrait_features;
 pub mod raw_develop;
+pub mod refine;
+pub mod refine_field;
 pub mod repair;
 pub mod sampled_repair;
 pub mod skin;
@@ -232,6 +234,18 @@ pub use raw_develop::{
     RAW_DEVELOP_ENGINE_VERSION, RAW_DEVELOP_MAPPING_VERSION, RAW_DEVELOP_SEGMENT_VERSION,
     RAW_STRENGTH_MAX, RawBaseline, RawDevelopError, RawDevelopSegment, RawEffective, RawOverrides,
     WhiteBalanceBasis,
+};
+pub use refine::{
+    BodyPart, BodyPartKind, BodySide, BrushFootprint, FreezeStroke, LiquifyGroup, LiquifyKind,
+    LiquifyRestore, LiquifyStroke as RefineStroke, PartGeometry, PartParams,
+    REFINE_DOCUMENT_SCHEMA_VERSION, REFINE_ENGINE_VERSION, REFINE_ITERATION_EPSILON,
+    REFINE_LIPSCHITZ_LIMIT, REFINE_MAX_ENTRIES, REFINE_MAX_FREEZE_STROKES, REFINE_MAX_ITERATIONS,
+    REFINE_MAX_LIQUIFY_STROKES, REFINE_MAX_PARTS, REFINE_MAX_RESTORE_STROKES,
+    REFINE_MAX_STROKE_SEGMENTS, REFINE_OPERATOR_VERSION, REFINE_SEGMENT_VERSION, RefineProvenance,
+    RefineSegment, ShapingEntry, ShapingGroup,
+};
+pub use refine_field::{
+    DeformField, RefineField, RefineFieldError, RefineGroups, composed_forward, composed_inverse,
 };
 pub use repair::{
     DEFAULT_REPAIR_RADIUS, MAX_REPAIR_RADIUS, MAX_REPAIR_SPOTS, MIN_REPAIR_RADIUS, RepairSpot,

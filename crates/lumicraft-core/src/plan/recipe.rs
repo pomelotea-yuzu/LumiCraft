@@ -233,6 +233,18 @@ impl ImageRecipe {
                 Ok(binding.clone())
             })
             .transpose()?;
+        // V3-17：形变段自包含（范围对象由服务按引用绑定），这里只确认位移场可逆；
+        // 生效段才装配，停用或中性段不追加身份、不插入步骤。
+        let refine_binding = snapshot
+            .refine
+            .as_ref()
+            .filter(|seg| seg.is_effective())
+            .map(|seg| {
+                seg.compile()
+                    .map_err(|_| PlanError::Warp(crate::WarpError::NotInvertible))?;
+                Ok::<_, PlanError>(seg.clone())
+            })
+            .transpose()?;
         // C18 自动区身份按稳定区顺序追加；不进 canonical_no_local，块键另按读集取键。
         // C17：全中性槽不查覆盖对象、不追加身份；活跃槽必须与确切人物范围和显影
         // 前缀吻合，解释版本也必须与槽一致。覆盖内容自洽由 MakeupMask::new 完成。
@@ -409,7 +421,7 @@ impl ImageRecipe {
             Self::local_lut_step(snapshot, local_lut, &range_bindings, &mut steps)?;
         // C16：形变在源网格算子（含局部增益）之后、构图取样之前。它在 W 像素中心
         // 反查 q=A(M(w)) 一次取源值，所以必须排在所有 S 域逐像素算子之后。
-        if warp_binding.is_some() {
+        if warp_binding.is_some() || refine_binding.is_some() {
             let at = steps
                 .iter()
                 .position(|step| matches!(step, PlanStep::Framing))
@@ -581,6 +593,7 @@ impl ImageRecipe {
             makeup: makeup_binding,
             portrait: portrait_binding,
             features: features_binding,
+            refine: refine_binding,
             auto_masks: auto_bindings,
             range_bindings,
             skin_protection,
@@ -795,6 +808,18 @@ impl ImageRecipe {
     /// V3-16：已派生的五官/头发/妆容输入；无生效部位时恒为 `None`。
     pub(crate) const fn features(&self) -> Option<&crate::FeatureBinding> {
         self.features.as_ref()
+    }
+
+    /// V3-17：已派生的形变段；无生效组时恒为 `None`。
+    #[must_use]
+    pub const fn refine(&self) -> Option<&crate::RefineSegment> {
+        self.refine.as_ref()
+    }
+
+    /// 生效形变段会使输出 taps 不再由原裁框透明度决定。
+    #[must_use]
+    pub const fn has_effective_refine(&self) -> bool {
+        self.refine.is_some()
     }
 
     /// 准确绑定的生效形变会使输出 taps 不再由原裁框的透明度决定。

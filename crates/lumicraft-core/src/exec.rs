@@ -122,6 +122,8 @@ struct SampleStage<'a> {
     local_lut: Option<&'a LocalLutBinding>,
     /// C16：已核对的形变对象；未启用或全中性时为 `None`。
     warp: Option<&'a crate::WarpBinding>,
+    /// V3-17：已核对的形变段；无生效组时为 `None`。
+    refine: Option<&'a crate::RefineSegment>,
     /// V3-15：肤色保护覆盖（已核对）；只减弱自然饱和度与饱和度的联合输出。
     skin_protection: Option<&'a CoverageMap>,
     #[cfg(test)]
@@ -141,6 +143,7 @@ impl<'a> SampleStage<'a> {
         composite: None,
         local_lut: None,
         warp: None,
+        refine: None,
         skin_protection: None,
         #[cfg(test)]
         probe: None,
@@ -162,6 +165,7 @@ impl<'a> SampleStage<'a> {
             composite: config.composite(),
             local_lut: config.local_lut(),
             warp: config.warp(),
+            refine: config.refine(),
             skin_protection: config.skin_protection(),
             #[cfg(test)]
             probe: config.probe(),
@@ -180,6 +184,7 @@ impl<'a> SampleStage<'a> {
             && self.composite.is_none()
             && self.local_lut.is_none()
             && self.warp.is_none()
+            && self.refine.is_none()
             && self.skin_protection.is_none()
             && {
                 #[cfg(test)]
@@ -298,13 +303,15 @@ pub fn warp_source_window(
     source: Extent,
     output_region: PixelRegion,
 ) -> Result<Option<PixelRegion>, crate::DocumentError> {
-    let Some(binding) = plan.recipe().warp() else {
+    let field = crate::DeformField::new(plan.recipe().warp(), plan.recipe().refine())
+        .map_err(|_| crate::DocumentError::Warp(crate::WarpError::NotInvertible))?;
+    if !field.is_effective() {
         return Ok(None);
-    };
+    }
     let geometry = plan.geometry(source)?;
     Ok(
         crate::tiles::reprojection_window(&geometry, geometry.output_region_to_grid(output_region))
-            .map(|w| crate::warp::WarpRead::new(binding.object(), w).source_region(w, source)),
+            .map(|w| field.source_region(w, source)),
     )
 }
 
@@ -339,11 +346,11 @@ pub fn warp_source_stage_bytes(plan: &RenderPlan) -> Result<u64, ExecError> {
 fn reprojection_source(
     geometry: &FrameGeometry,
     grid: PixelRegion,
-    warp: Option<&crate::WarpField<'_>>,
+    warp: Option<&crate::DeformField<'_>>,
 ) -> Option<PixelRegion> {
     match warp {
         Some(field) => crate::tiles::reprojection_window(geometry, grid)
-            .map(|w| field.read_set(w).source_region(w, geometry.source())),
+            .map(|w| field.source_region(w, geometry.source())),
         None => geometry.source_footprint(grid),
     }
 }
@@ -1533,6 +1540,7 @@ fn execute_composed_with_gain(
             composite: None,
             local_lut: None,
             warp: None,
+            refine: None,
             skin_protection: None,
             #[cfg(test)]
             probe: None,
@@ -1602,12 +1610,15 @@ fn execute_with_units(
         .map_err(ExecError::Analysis)?
     }
     .with_masks(manual, composition.monochrome);
-    // C16：形变对象在 plan 编译入口已校验，这里重编译只为拿到查询场；
-    // 失败只可能是内部不一致，明确报错而不是静默丢掉形变。
-    let warp = stage
-        .warp
-        .map(|binding| binding.object().compile().map_err(ExecError::Warp))
-        .transpose()?;
+    // C16/V3-17：形变对象与形变段在 plan 编译入口已校验，这里重编译只为拿到查询场；
+    // 失败只可能是内部不一致，明确报错而不是静默丢掉形变。旧槽与新段合成一个反查场。
+    let deform = crate::DeformField::new(stage.warp, stage.refine)
+        .map_err(|_| ExecError::Warp(crate::WarpError::NotInvertible))?;
+    let warp = if deform.is_effective() {
+        Some(&deform)
+    } else {
+        None
+    };
     // 有构图角、构图扩展段或形变时走反投取样路径：S 上的算子先做完，再按 O/W 像素中心反查源点。
     // V3-07：非中性 frame_extras（翻转/透视/缩放/位移）必须走这条路径，不能落进 1:1 快路，
     // 否则变换被丢弃、空白区被当成原图内容。
@@ -1621,7 +1632,7 @@ fn execute_with_units(
             max_pixels,
             stage,
             stages,
-            warp.as_ref(),
+            warp,
             units,
         );
     }
@@ -1875,7 +1886,7 @@ fn execute_rotated(
     max_pixels: u64,
     stage: SampleStage<'_>,
     stages: Option<&SourceStages<'_>>,
-    warp: Option<&crate::WarpField<'_>>,
+    warp: Option<&crate::DeformField<'_>>,
     units: Option<Extent>,
 ) -> Result<WorkingImage, ExecError> {
     let geometry = composition.geometry((input.width(), input.height()))?;
@@ -2016,7 +2027,7 @@ fn sample_rotated(
     stage: SampleStage<'_>,
     stages: Option<&SourceStages<'_>>,
     max_pixels: u64,
-    warp: Option<&crate::WarpField<'_>>,
+    warp: Option<&crate::DeformField<'_>>,
 ) -> Result<WorkingImage, ExecError> {
     let stride = usize::try_from(u64::from(region.width) * SAMPLES_PER_PIXEL as u64)
         .map_err(|_| ExecError::Overflow)?;
@@ -2057,7 +2068,7 @@ fn reproject_pixel(
     source: (u32, u32),
     w: Point,
     quarter_only: bool,
-    warp: Option<&crate::WarpField<'_>>,
+    warp: Option<&crate::DeformField<'_>>,
 ) -> Result<[f32; SAMPLES_PER_PIXEL], ExecError> {
     let Some(field) = warp else {
         return Ok(if quarter_only {
@@ -2172,7 +2183,7 @@ fn fit_rotated(
     stage: SampleStage<'_>,
     stages: Option<&SourceStages<'_>>,
     max_pixels: u64,
-    warp: Option<&crate::WarpField<'_>>,
+    warp: Option<&crate::DeformField<'_>>,
     units: Option<Extent>,
 ) -> Result<WorkingImage, ExecError> {
     let (ow, oh) = out;
@@ -2307,8 +2318,11 @@ pub fn warp_fit_work(
     if !matches!(plan.target, RenderTarget::Fit { .. }) {
         return Err(ExecError::Geometry);
     }
-    let binding = plan.recipe().warp().ok_or(ExecError::Geometry)?;
-    let field = binding.object().compile().map_err(ExecError::Warp)?;
+    let field = crate::DeformField::new(plan.recipe().warp(), plan.recipe().refine())
+        .map_err(|_| ExecError::Warp(crate::WarpError::NotInvertible))?;
+    if !field.is_effective() {
+        return Err(ExecError::Geometry);
+    }
     let geo = plan.geometry(source).map_err(|_| ExecError::Geometry)?;
     let output = geo.output();
     let fit = plan

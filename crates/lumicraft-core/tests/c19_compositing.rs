@@ -183,6 +183,7 @@ fn identity_includes_stack_excludes_locator() {
             manual_masks: None,
             sampled_repairs: None,
             portrait: None,
+            refine: None,
             source: SourceIdentity::new("aa"),
             source_kind: SourceKind::Ordinary,
             params: Default::default(),

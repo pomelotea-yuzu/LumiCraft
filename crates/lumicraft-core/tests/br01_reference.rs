@@ -73,6 +73,7 @@ fn fixture() -> ImagingSnapshot {
         manual_masks: None,
         sampled_repairs: None,
         portrait: None,
+        refine: None,
         source: SourceIdentity::new("b".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params,

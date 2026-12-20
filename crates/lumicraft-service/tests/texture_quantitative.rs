@@ -95,6 +95,7 @@ fn snapshot(params: &[(&str, f64)]) -> ImagingSnapshot {
         manual_masks: None,
         sampled_repairs: None,
         portrait: None,
+        refine: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params: set,

@@ -20,6 +20,7 @@ fn snapshot() -> ImagingSnapshot {
         manual_masks: None,
         sampled_repairs: None,
         portrait: None,
+        refine: None,
         source: SourceIdentity::new("aa"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

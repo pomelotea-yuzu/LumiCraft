@@ -244,6 +244,8 @@ pub enum DocumentError {
     ManualMask,
     /// V3-15：按人精修段不合法（未知版本、重复稳定 ID、空人物引用、参数或笔迹越界）。
     Portrait,
+    /// V3-17：形变段不合法（未知版本、重复笔迹 ID、悬空恢复引用、部位或几何越界）。
+    Refine,
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -301,6 +303,7 @@ impl fmt::Display for DocumentError {
             Self::LightColor => f.write_str("light_color.invalid"),
             Self::ManualMask => f.write_str("manual_mask.invalid"),
             Self::Portrait => f.write_str("portrait.invalid"),
+            Self::Refine => f.write_str("refine.invalid"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -988,6 +991,10 @@ pub struct EditDocument {
     /// 段内容进内容与成像身份，不进显影键；旧精修槽 `skin` 原位保留、互不影响。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portrait: Option<crate::portrait::PortraitSegment>,
+    /// V3-17：液化、脸形与身形段。空段归一为缺段；带合法段时写 schema v22。
+    /// 两组形变与旧形变槽 `warp` 完全独立，段内容进内容与成像身份，不进显影键。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refine: Option<crate::refine::RefineSegment>,
 }
 
 impl Default for EditDocument {
@@ -1015,6 +1022,7 @@ impl Default for EditDocument {
             manual_masks: None,
             sampled_repairs: None,
             portrait: None,
+            refine: None,
         }
     }
 }
@@ -1203,13 +1211,25 @@ impl EditDocument {
         self
     }
 
+    /// V3-17：整体替换形变段；`None` 表示移除。空段归一为缺段，schema 随之回落。
+    /// 段内校验由调用方在写入前完成。
+    #[must_use]
+    pub fn with_refine(mut self, segment: Option<crate::refine::RefineSegment>) -> Self {
+        self.refine = segment.filter(|seg| !seg.is_empty());
+        self.schema = self.effective_schema();
+        self
+    }
+
     /// 这份文档实际应写的 schema：含按人精修段 v20，含自动选区 v19，含取样修复段 v18，含手动蒙版段 v17，含全局光色段 v16，
     /// 含构图扩展段 v15，含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V3-16：按人段内任一条目带五官/头发/妆容段派生到 v21，为当前最高版本。
-        if self
+        // V3-17：含形变段派生到 v22，为当前最高版本。
+        if self.refine.is_some() {
+            crate::REFINE_DOCUMENT_SCHEMA_VERSION
+        // V3-16：按人段内任一条目带五官/头发/妆容段派生到 v21。
+        } else if self
             .portrait
             .as_ref()
             .is_some_and(|segment| segment.entries.iter().any(|entry| entry.features.is_some()))
@@ -1424,6 +1444,10 @@ impl EditDocument {
                 return Err(DocumentError::Portrait);
             }
         }
+        // V3-17：形变段严格校验（版本/两组开关/笔迹引用/逐人部位/来源解释）。
+        if let Some(segment) = &self.refine {
+            segment.validate().map_err(|_| DocumentError::Refine)?;
+        }
         self.curves.validate()?;
         self.color_mix.validate()?;
         Ok(())
@@ -1438,6 +1462,10 @@ impl EditDocument {
     ///
     /// 不做这件事的话，同一份成像会因写法不同产生两个身份，缓存与存档都会出现无意义的分叉。
     #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "按固定顺序逐段归一，拆开反而丢掉段间次序"
+    )]
     pub fn normalized(mut self, extent: (u32, u32)) -> Self {
         self.framing = self.framing.normalized();
         // V3-07：中性扩展段归一为缺段，schema 随之回落；非中性段保留并按自身版本解释。
@@ -1527,6 +1555,15 @@ impl EditDocument {
             .is_some_and(crate::portrait::PortraitSegment::is_empty)
         {
             self.portrait = None;
+            self.schema = self.effective_schema();
+        }
+        // V3-17：空形变段归一为缺段并回落 schema。
+        if self
+            .refine
+            .as_ref()
+            .is_some_and(crate::refine::RefineSegment::is_empty)
+        {
+            self.refine = None;
             self.schema = self.effective_schema();
         }
         if self
@@ -1671,6 +1708,11 @@ impl EditDocument {
         // V3-15：按人精修段内容身份含停用条目与保留值。
         if let Some(segment) = self.portrait.as_ref() {
             parts.push("portrait".to_string());
+            parts.push(segment.canonical());
+        }
+        // V3-17：形变段内容身份含停用组、笔序与来源解释。
+        if let Some(segment) = self.refine.as_ref() {
+            parts.push("refine".to_string());
             parts.push(segment.canonical());
         }
         parts
@@ -1865,6 +1907,7 @@ impl C06Document {
             manual_masks: None,
             sampled_repairs: None,
             portrait: None,
+            refine: None,
         }
     }
 }
@@ -1951,6 +1994,7 @@ impl PreviousDocument {
             manual_masks: None,
             sampled_repairs: None,
             portrait: None,
+            refine: None,
         }
     }
 }
