@@ -33,6 +33,7 @@ fn ext(format: OutputFormat) -> &'static str {
     match format {
         OutputFormat::Png => "png",
         OutputFormat::Jpeg => "jpg",
+        other => panic!("旧回归只覆盖 PNG/JPEG: {other:?}"),
     }
 }
 
@@ -169,6 +170,7 @@ fn run_single(shape: &Path, format: OutputFormat) -> (String, PathBuf) {
             snapshot,
             format,
             target: out.clone(),
+            encode: None,
         })
         .expect("submit");
     let ExportStart::Accepted(task) = start else {
@@ -236,6 +238,7 @@ fn fix03_01_single_full_matches_independent_reference_in_both_formats() {
         match format {
             OutputFormat::Png => verify_png(&path, &reference),
             OutputFormat::Jpeg => verify_jpeg(&path, &reference),
+            other => panic!("旧回归只覆盖 PNG/JPEG: {other:?}"),
         }
     }
 }
@@ -268,6 +271,7 @@ fn fix03_01_frozen_original_and_fit2048_match_independent_reference() {
             match format {
                 OutputFormat::Png => verify_png(&path, &reference),
                 OutputFormat::Jpeg => verify_jpeg(&path, &reference),
+                other => panic!("旧回归只覆盖 PNG/JPEG: {other:?}"),
             }
         }
     }

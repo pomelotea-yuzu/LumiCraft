@@ -210,6 +210,7 @@ fn raw_export_matches_the_hundred_percent_tile_channel_for_channel() {
             snapshot: confirmed.clone(),
             format: OutputFormat::Png,
             target: out.clone(),
+            encode: None,
         })
         .expect("导出入场")
     {

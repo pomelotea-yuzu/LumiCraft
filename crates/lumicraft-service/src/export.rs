@@ -18,6 +18,11 @@ pub enum OutputFormat {
     /// 前端用 `jpeg`（与既有面板一致），也接受 `jpg`。
     #[serde(alias = "jpg")]
     Jpeg,
+    /// V3-18：四种新增成片格式。
+    Tiff,
+    Heic,
+    Webp,
+    Avif,
 }
 
 impl OutputFormat {
@@ -26,6 +31,10 @@ impl OutputFormat {
         match self {
             Self::Png => "png",
             Self::Jpeg => "jpeg",
+            Self::Tiff => "tiff",
+            Self::Heic => "heic",
+            Self::Webp => "webp",
+            Self::Avif => "avif",
         }
     }
 
@@ -34,14 +43,47 @@ impl OutputFormat {
         match self {
             Self::Png => "png",
             Self::Jpeg => "jpg",
+            Self::Tiff => "tiff",
+            Self::Heic => "heic",
+            Self::Webp => "webp",
+            Self::Avif => "avif",
         }
     }
 
     #[must_use]
     pub const fn alpha(self) -> AlphaHandling {
         match self {
-            Self::Png => AlphaHandling::Keep,
-            Self::Jpeg => AlphaHandling::FlattenOnLinearWhite,
+            // 可保留透明的容器默认保留；其余展平到线性白。
+            Self::Png | Self::Tiff | Self::Webp => AlphaHandling::Keep,
+            Self::Jpeg | Self::Heic | Self::Avif => AlphaHandling::FlattenOnLinearWhite,
+        }
+    }
+
+    /// 映射到 IO 层格式枚举，供统一编码分派与能力表使用（V3-18）。
+    #[must_use]
+    pub const fn encode_format(self) -> lumicraft_io::EncodeFormat {
+        use lumicraft_io::EncodeFormat as E;
+        match self {
+            Self::Png => E::Png,
+            Self::Jpeg => E::Jpeg,
+            Self::Tiff => E::Tiff,
+            Self::Heic => E::Heic,
+            Self::Webp => E::Webp,
+            Self::Avif => E::Avif,
+        }
+    }
+
+    /// 从 IO 层格式枚举还原（V3-18，供能力表驱动的面板回传）。
+    #[must_use]
+    pub const fn from_encode_format(value: lumicraft_io::EncodeFormat) -> Self {
+        use lumicraft_io::EncodeFormat as E;
+        match value {
+            E::Png => Self::Png,
+            E::Jpeg => Self::Jpeg,
+            E::Tiff => Self::Tiff,
+            E::Heic => Self::Heic,
+            E::Webp => Self::Webp,
+            E::Avif => Self::Avif,
         }
     }
 }
@@ -52,6 +94,8 @@ pub struct ExportSpec {
     pub snapshot: ImagingSnapshot,
     pub format: OutputFormat,
     pub target: PathBuf,
+    /// V3-18：冻结的编码规格。None 走经验证的默认（sRGB / 默认质量与压缩）。
+    pub encode: Option<lumicraft_io::EncodeSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -373,6 +417,7 @@ mod tests {
             snapshot: snapshot(),
             format: OutputFormat::Png,
             target: PathBuf::from("out.png"),
+            encode: None,
         }
     }
 

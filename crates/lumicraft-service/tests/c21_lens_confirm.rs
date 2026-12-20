@@ -312,6 +312,7 @@ fn confirmed_depth_exports_with_visible_difference_and_cold_reopen() {
             snapshot: snap0,
             format: OutputFormat::Png,
             target: base_target.clone(),
+            encode: None,
         })
         .unwrap();
     let ExportStart::Accepted(task0) = start else {
@@ -330,6 +331,7 @@ fn confirmed_depth_exports_with_visible_difference_and_cold_reopen() {
             snapshot: snap,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .unwrap();
     let ExportStart::Accepted(task) = start else {
@@ -372,6 +374,7 @@ fn confirmed_depth_exports_with_visible_difference_and_cold_reopen() {
             snapshot: snap2,
             format: OutputFormat::Png,
             target: target2.clone(),
+            encode: None,
         })
         .unwrap();
     let ExportStart::Accepted(task2) = start else {

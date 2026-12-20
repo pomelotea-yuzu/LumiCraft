@@ -204,6 +204,7 @@ fn export_png(service: &EditorService, target: &PathBuf) -> Vec<u8> {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .expect("export should be accepted")
     else {

@@ -16,6 +16,12 @@ import {
   summarizeBatch,
 } from "./export_ui.js";
 
+// V3-18：有损格式的成片预览尚未模拟压缩，明确提示（PNG/TIFF 无损，无提示）。
+const LOSSY_FORMATS = new Set(["jpeg", "heic", "webp", "avif"]);
+function lossyPreviewNote(format) {
+  return LOSSY_FORMATS.has(format) ? `预览不含 ${String(format).toUpperCase()} 压缩效果` : "";
+}
+
 export function createExportController({
   document: doc,
   invoke,
@@ -221,7 +227,7 @@ export function createExportController({
         ctx.drawImage(img, 0, 0);
         el.previewCanvas.hidden = false;
         el.previewMeta.textContent = `sRGB · SDR · ${img.naturalWidth} × ${img.naturalHeight}`;
-        el.previewNote.textContent = pendingExport?.format === "jpeg" ? "预览不含 JPEG 压缩效果" : "";
+        el.previewNote.textContent = lossyPreviewNote(pendingExport?.format);
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
@@ -492,7 +498,7 @@ export function createExportController({
         pendingExport.format = radioValue("export-format", "png");
         updateNote();
         if (!el.previewCanvas?.hidden && el.previewNote) {
-          el.previewNote.textContent = pendingExport.format === "jpeg" ? "预览不含 JPEG 压缩效果" : "";
+          el.previewNote.textContent = lossyPreviewNote(pendingExport.format);
         }
       }
     });

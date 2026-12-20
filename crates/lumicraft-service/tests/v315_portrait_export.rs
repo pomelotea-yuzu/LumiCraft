@@ -81,6 +81,7 @@ fn export_png(s: &EditorService, target: &Path) -> u64 {
             snapshot,
             format: OutputFormat::Png,
             target: target.to_path_buf(),
+            encode: None,
         })
         .expect("导出应被接纳");
     let ExportStart::Accepted(task) = start else {
@@ -122,6 +123,7 @@ fn missing_portrait_range_blocks_export_fail_closed() {
         snapshot: s.committed().unwrap(),
         format: OutputFormat::Png,
         target: target.to_path_buf(),
+        encode: None,
     });
     assert!(start.is_err(), "缺逐人范围对象必须阻止出片");
     assert!(!target.exists(), "不得产出降级成片");

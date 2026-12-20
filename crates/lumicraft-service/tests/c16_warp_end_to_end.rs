@@ -355,6 +355,7 @@ fn official_single_and_retired_manifest_keep_original_warp() {
                 snapshot,
                 format: OutputFormat::Png,
                 target: single_path.clone(),
+                encode: None,
             },
             &service.current_binding().unwrap(),
             service.activation_id(),
@@ -604,6 +605,7 @@ fn c16_actual_region_budget_selects_smaller_tiles_or_rejects_before_output() {
                 snapshot: svc.committed().unwrap(),
                 format: lumicraft_service::OutputFormat::Png,
                 target: path.clone(),
+                encode: None,
             })
             .unwrap()
         else {

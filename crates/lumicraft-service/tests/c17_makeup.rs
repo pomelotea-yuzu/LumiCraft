@@ -81,6 +81,7 @@ fn real_makeup_probe() {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .expect("出片接纳");
     let ExportStart::Accepted(task) = start else {
@@ -104,6 +105,7 @@ fn real_makeup_probe() {
             snapshot: neutral_snapshot,
             format: OutputFormat::Png,
             target: neutral_target.clone(),
+            encode: None,
         })
         .expect("中性出片接纳");
     let ExportStart::Accepted(task) = start else {

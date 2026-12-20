@@ -14,7 +14,8 @@ use crate::output::AlphaHandling;
 pub const OUTPUT_RULE_VERSION: &str = "v3-18-1";
 
 /// 六种成片格式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EncodeFormat {
     Png,
     Jpeg,
@@ -75,7 +76,7 @@ impl EncodeFormat {
 }
 
 /// 成片位深。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ColorDepth {
     Eight,
     Sixteen,
@@ -92,7 +93,8 @@ impl ColorDepth {
 }
 
 /// 目标色彩空间。本轮为内置 sRGB 与 Display P3。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum OutputColor {
     Srgb,
     DisplayP3,
@@ -109,7 +111,8 @@ impl OutputColor {
 }
 
 /// 没有 alpha 或选择不保留透明时的背景。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Background {
     /// 按线性白合成；JPEG 等无 alpha 容器必选。
     LinearWhite,
@@ -136,7 +139,8 @@ impl Background {
 }
 
 /// 归一化后的编码规格。所有字段在预检时按能力表校验，接纳后冻结。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EncodeSpec {
     pub format: EncodeFormat,
     pub depth: ColorDepth,

@@ -647,6 +647,7 @@ fn single_export_freezes_skin_attachment() {
         snapshot: service.committed().unwrap(),
         format: OutputFormat::Png,
         target: target.clone(),
+        encode: None,
     };
     let ExportStart::Accepted(task) = service.submit_export(spec).unwrap() else {
         panic!("不该忙");

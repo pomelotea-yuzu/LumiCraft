@@ -63,6 +63,7 @@ fn accept(service: &EditorService, snapshot: &ImagingSnapshot, target: &Path) ->
             snapshot: snapshot.clone(),
             format: OutputFormat::Png,
             target: target.to_path_buf(),
+            encode: None,
         })
         .expect("接纳应成功")
     {
@@ -106,6 +107,7 @@ fn accepted_a_survives_confirm_undo_switch_and_same_content_reopen() {
             snapshot: snapshot_a.clone(),
             format: OutputFormat::Png,
             target: dir.join("second.png"),
+            encode: None,
         }),
         Ok(ExportStart::Busy),
         "堵住期间第二项明确忙，不排无界队列"
@@ -180,6 +182,7 @@ fn stale_dialogs_and_source_aliases_are_rejected_at_acceptance() {
             snapshot: snapshot_a,
             format: OutputFormat::Png,
             target: dir.join("out.png"),
+            encode: None,
         })
         .unwrap_err();
     assert_eq!(
@@ -195,6 +198,7 @@ fn stale_dialogs_and_source_aliases_are_rejected_at_acceptance() {
             snapshot: snapshot_b.clone(),
             format: OutputFormat::Png,
             target: b.clone(),
+            encode: None,
         })
         .unwrap_err();
     assert_eq!(
@@ -257,6 +261,7 @@ fn source_and_target_errors_report_on_their_own_tickets() {
             snapshot,
             format: OutputFormat::Png,
             target: alias,
+            encode: None,
         })
         .unwrap_err();
     assert_eq!(

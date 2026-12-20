@@ -27,6 +27,19 @@ fn parse_size(spec: &str) -> crate::batch_export::OutputSize {
     }
 }
 
+/// 从冻结格式串还原格式（V3-18）。未知串沿用旧兼容回落 `jpeg`。
+fn parse_format(spec: &str) -> crate::OutputFormat {
+    use crate::OutputFormat as F;
+    match spec {
+        "png" => F::Png,
+        "tiff" | "tif" => F::Tiff,
+        "heic" => F::Heic,
+        "webp" => F::Webp,
+        "avif" => F::Avif,
+        _ => F::Jpeg,
+    }
+}
+
 impl EditorService {
     /// 结算后把每项终态写回队列，并标记批次结束（或停止以便续跑）。
     /// 发布/失败原因以稳定码记录，不携带用户数值。
@@ -116,7 +129,6 @@ impl EditorService {
     )]
     pub fn export_continue(&self, batch_id: &str) -> Result<u64, ServiceError> {
         use crate::batch_export::{BatchExportRequest, BatchStart, ExportScope};
-        use crate::export::OutputFormat;
         use crate::export_manifest::ExportManifestRequest;
 
         let archive = self
@@ -208,10 +220,7 @@ impl EditorService {
             },
             intent,
         })?;
-        let format = match record.format.as_str() {
-            "png" => OutputFormat::Png,
-            _ => OutputFormat::Jpeg,
-        };
+        let format = parse_format(&record.format);
         let size = parse_size(&record.size);
         let req = BatchExportRequest {
             workspace_id,
@@ -389,10 +398,7 @@ impl EditorService {
             lens,
             warp_slot,
             makeup_slot,
-            format: match record.format.as_str() {
-                "png" => crate::OutputFormat::Png,
-                _ => crate::OutputFormat::Jpeg,
-            },
+            format: parse_format(&record.format),
             size: parse_size(&item.size),
             plan_id: plan.plan_id,
             file_name: item.file_name.clone(),
@@ -431,10 +437,7 @@ impl EditorService {
             return Err(ServiceError::Fault("queue.frozen_none"));
         }
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
-        let format = match record.format.as_str() {
-            "png" => crate::OutputFormat::Png,
-            _ => crate::OutputFormat::Jpeg,
-        };
+        let format = parse_format(&record.format);
         let size = parse_size(&record.size);
         let batch = ExportBatch {
             id,

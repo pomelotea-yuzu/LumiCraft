@@ -185,6 +185,7 @@ fn export_png(service: &EditorService, target: &Path) -> Vec<u8> {
             snapshot,
             format: OutputFormat::Png,
             target: target.to_path_buf(),
+            encode: None,
         })
         .expect("导出入场");
     let ExportStart::Accepted(task) = start else {

@@ -263,6 +263,7 @@ fn main() {
                     OutputFormat::Jpeg
                 },
                 target: export_dir.join(format!("{name}.{ext}")),
+                encode: None,
             };
             let task = match service.submit_export(spec).expect("提交导出") {
                 ExportStart::Accepted(t) => t,
@@ -386,6 +387,7 @@ fn main() {
                 snapshot: snap,
                 format: OutputFormat::Png,
                 target: export_dir.join(format!("{name}.png")),
+                encode: None,
             })
             .expect("重叠提交")
         {

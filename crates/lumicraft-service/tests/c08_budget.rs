@@ -192,6 +192,7 @@ fn a_cancelled_export_returns_the_scratch_lease_and_leaves_no_temp_file() {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .expect("导出入场")
     {

@@ -156,6 +156,7 @@ fn the_exported_png_carries_the_same_repair_as_the_preview() {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .expect("导出入场")
     {

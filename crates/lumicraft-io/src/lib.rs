@@ -9,6 +9,8 @@
 pub mod declarations;
 pub mod decode;
 pub mod develop_preset;
+/// V3-18 · 六格式成片编码的统一分派入口。
+pub mod encode;
 pub mod error;
 /// V3-10 · 导出 EXIF 四字段白名单提取与最小注入。
 pub mod exif;
@@ -51,6 +53,7 @@ pub use decode::{
     normalize, normalize_with, snapshot_for, snapshot_with_document, working_with_axes,
     working_with_exposure,
 };
+pub use encode::encode_8bit;
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
 #[cfg(target_os = "macos")]
 pub use heic_apple::{

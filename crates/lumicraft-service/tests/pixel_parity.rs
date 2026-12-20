@@ -155,6 +155,7 @@ fn export_png(service: &EditorService, target: &Path) -> (Vec<u8>, String) {
             snapshot,
             format: OutputFormat::Png,
             target: target.to_path_buf(),
+            encode: None,
         })
         .expect("导出入场");
     let ExportStart::Accepted(task) = start else {
@@ -503,6 +504,7 @@ fn run_alpha_parity(record: &mut serde_json::Map<String, serde_json::Value>) {
         snapshot,
         format: OutputFormat::Png,
         target: work.join("should-not-exist.png"),
+        encode: None,
     }) {
         Err(e) => Some(e.stable_code()),
         Ok(ExportStart::Accepted(task)) => {

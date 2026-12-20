@@ -201,6 +201,7 @@ fn fine_rotation_export_matches_preview_and_uses_rgba() {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .unwrap()
     {
@@ -425,6 +426,7 @@ fn open_preview_commit_export_closed_loop() {
         snapshot,
         format: OutputFormat::Png,
         target: target.clone(),
+        encode: None,
     };
     let task = match service.submit_export(spec).unwrap() {
         ExportStart::Accepted(t) => t,
@@ -451,6 +453,7 @@ fn export_freezes_committed_snapshot_and_rejects_second() {
             snapshot: a.clone(),
             format: OutputFormat::Png,
             target: first.clone(),
+            encode: None,
         })
         .unwrap()
     {
@@ -462,6 +465,7 @@ fn export_freezes_committed_snapshot_and_rejects_second() {
             snapshot: a.clone(),
             format: OutputFormat::Png,
             target: d.join("b.png"),
+            encode: None,
         }),
         Ok(ExportStart::Busy)
     );
@@ -478,6 +482,7 @@ fn export_freezes_committed_snapshot_and_rejects_second() {
             snapshot: b,
             format: OutputFormat::Png,
             target: second.clone(),
+            encode: None,
         })
         .unwrap()
     {
@@ -507,6 +512,7 @@ fn export_reverifies_source_before_execution() {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .unwrap()
     {
@@ -660,6 +666,7 @@ fn file_faults_leave_no_output_and_next_task_succeeds() {
                 snapshot,
                 format: OutputFormat::Png,
                 target: target.clone(),
+                encode: None,
             })
             .unwrap()
         {
@@ -695,6 +702,7 @@ fn cancel_before_publish_removes_temp_and_late_cancel_is_too_late() {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .unwrap()
     {
@@ -724,6 +732,7 @@ fn cancel_before_publish_removes_temp_and_late_cancel_is_too_late() {
             snapshot,
             format: OutputFormat::Png,
             target: target2.clone(),
+            encode: None,
         })
         .unwrap()
     {

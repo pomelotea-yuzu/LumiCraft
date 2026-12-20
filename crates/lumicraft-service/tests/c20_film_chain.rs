@@ -89,6 +89,7 @@ fn export_png(service: &EditorService, target: &Path) -> RgbaImage {
             snapshot,
             format: OutputFormat::Png,
             target: target.to_path_buf(),
+            encode: None,
         })
         .expect("出片接纳");
     let ExportStart::Accepted(task) = start else {

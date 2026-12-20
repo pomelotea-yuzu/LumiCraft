@@ -243,6 +243,7 @@ fn c32_crash_child_export() {
         snapshot,
         format: OutputFormat::Png,
         target: out.join("crash.png"),
+        encode: None,
     };
     let ExportStart::Accepted(task) = service.submit_export(spec).unwrap() else {
         panic!("子进程导出应被接纳");

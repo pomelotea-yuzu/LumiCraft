@@ -683,6 +683,7 @@ fn compatible_single_and_batch_freeze_person_and_lut_together() {
         snapshot: service.committed().unwrap(),
         format: OutputFormat::Png,
         target: out.join("single.png"),
+        encode: None,
     };
     let start = service
         .submit_export_checked(

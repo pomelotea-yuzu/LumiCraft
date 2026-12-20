@@ -89,6 +89,7 @@ fn fix03_02_single_cancel_before_publish_leaves_no_file() {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .expect("submit")
     else {

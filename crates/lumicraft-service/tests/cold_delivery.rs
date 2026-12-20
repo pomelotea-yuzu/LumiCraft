@@ -175,6 +175,7 @@ fn check_cold_exports(
         let ext = match format {
             OutputFormat::Png => "png",
             OutputFormat::Jpeg => "jpg",
+            other => panic!("旧回归只覆盖 PNG/JPEG: {other:?}"),
         };
         let target = repo_root()
             .join("artifacts/c05-verification")
@@ -185,6 +186,7 @@ fn check_cold_exports(
                 snapshot: service.committed().unwrap(),
                 format,
                 target: target.clone(),
+                encode: None,
             })
             .unwrap();
         let ExportStart::Accepted(task) = start else {
@@ -245,6 +247,7 @@ fn check_cold_exports(
                         );
                     }
                 }
+                other => panic!("旧回归只覆盖 PNG/JPEG: {other:?}"),
             }
         }
         if matches!(format, OutputFormat::Jpeg) {

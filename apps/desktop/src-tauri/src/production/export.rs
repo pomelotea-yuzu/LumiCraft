@@ -47,6 +47,10 @@ pub(super) fn resolve_export_target(
         let accepted: &[&str] = match format {
             OutputFormat::Png => &["png"],
             OutputFormat::Jpeg => &["jpg", "jpeg"],
+            OutputFormat::Tiff => &["tiff", "tif"],
+            OutputFormat::Heic => &["heic"],
+            OutputFormat::Webp => &["webp"],
+            OutputFormat::Avif => &["avif"],
         };
         if !accepted.contains(&suffix.as_str()) {
             return Err(ServiceError::Fault("target_format_mismatch"));
@@ -91,7 +95,11 @@ pub fn prod_export(
     );
     let format = match req.format.as_str() {
         "png" => OutputFormat::Png,
-        "jpeg" => OutputFormat::Jpeg,
+        "jpeg" | "jpg" => OutputFormat::Jpeg,
+        "tiff" | "tif" => OutputFormat::Tiff,
+        "heic" => OutputFormat::Heic,
+        "webp" => OutputFormat::Webp,
+        "avif" => OutputFormat::Avif,
         _ => return Err(state.fail(ServiceError::Fault("unsupported_format"))),
     };
     let target =
@@ -106,6 +114,7 @@ pub fn prod_export(
                     .ok_or_else(|| state.fail(ServiceError::NotCommitted))?,
                 format,
                 target,
+                encode: None,
             },
             &expected,
             req.activation,

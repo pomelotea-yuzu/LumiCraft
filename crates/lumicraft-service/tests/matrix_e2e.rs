@@ -64,6 +64,7 @@ fn export(service: &EditorService, target: PathBuf) -> u64 {
             snapshot,
             format: OutputFormat::Png,
             target,
+            encode: None,
         })
         .expect("导出入场")
     {
@@ -337,6 +338,7 @@ fn v17_budget_and_busy_reject_then_resources_return() {
                 snapshot: normal.committed().unwrap(),
                 format: OutputFormat::Png,
                 target: d.join("two.png"),
+                encode: None,
             })
             .unwrap(),
         ExportStart::Busy
@@ -382,6 +384,7 @@ fn v18_existing_target_and_alias_are_never_overwritten() {
         snapshot: service.committed().expect("已提交快照"),
         format: OutputFormat::Png,
         target: alias,
+        encode: None,
     });
     assert!(
         matches!(accepted, Err(ServiceError::Fault("target_is_source"))),
@@ -407,6 +410,7 @@ fn v18b_source_alias_is_refused_at_acceptance() {
             snapshot: snapshot.clone(),
             format: OutputFormat::Png,
             target,
+            encode: None,
         })
     };
 

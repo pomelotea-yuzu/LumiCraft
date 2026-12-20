@@ -170,6 +170,7 @@ fn cropped_and_graduated_frame_matches_full_lossless_output_bit_for_bit() {
             snapshot: committed.clone(),
             format: OutputFormat::Png,
             target: out.clone(),
+            encode: None,
         })
         .unwrap()
     {
@@ -264,6 +265,7 @@ fn translucent_fixture_keeps_alpha_through_crop_and_local_gain() {
             snapshot,
             format: OutputFormat::Png,
             target: out.clone(),
+            encode: None,
         })
         .unwrap()
     else {
@@ -404,6 +406,7 @@ fn export_freezes_confirmed_revision_and_ignores_active_draft() {
             snapshot: frozen.clone(),
             format: OutputFormat::Png,
             target: out.clone(),
+            encode: None,
         })
         .unwrap()
     else {
@@ -439,6 +442,7 @@ fn export_freezes_confirmed_revision_and_ignores_active_draft() {
             snapshot: snapshot_now.clone(),
             format: OutputFormat::Png,
             target: second_out.clone(),
+            encode: None,
         })
         .unwrap()
     else {
@@ -455,6 +459,7 @@ fn export_freezes_confirmed_revision_and_ignores_active_draft() {
             snapshot: service.committed().unwrap(),
             format: OutputFormat::Png,
             target: out.clone(),
+            encode: None,
         })
         .unwrap()
     else {
@@ -677,6 +682,7 @@ fn radial_and_brush_regions_match_full_output_and_bypass_when_disabled() {
             snapshot: committed.clone(),
             format: OutputFormat::Png,
             target: out.clone(),
+            encode: None,
         })
         .unwrap()
     {

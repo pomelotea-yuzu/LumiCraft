@@ -231,6 +231,7 @@ fn observation_never_changes_export_content() {
             snapshot,
             format: OutputFormat::Png,
             target: out.clone(),
+            encode: None,
         })
         .unwrap()
     else {

@@ -566,6 +566,7 @@ fn single_export_ticket_freezes_auto_attachment_before_head_changes() {
         snapshot: service.committed().unwrap(),
         format: OutputFormat::Png,
         target: out.join("single.png"),
+        encode: None,
     };
     let start = service
         .submit_export_checked(

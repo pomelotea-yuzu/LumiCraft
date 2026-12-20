@@ -1925,6 +1925,7 @@ dependencies = [
  "objc2-core-image",
  "objc2-foundation",
  "objc2-image-io",
+ "serde",
  "serde_json",
  "sha2",
  "tiff",

@@ -330,3 +330,11 @@ test("批次事件触发状态刷新，停止与重试后查询具体批次", ()
   assert.equal(statusCall.args.batchId, 42);
   assert.notEqual(h.elements.get("export-task").dataset.open, "1");
 });
+
+test("V3-18 导出面板提供六种格式", () => {
+  const values = [...html.matchAll(/<input\b[^>]*name="export-format"[^>]*>/g)]
+    .map((m) => m[0].match(/value="([^"]+)"/)?.[1]);
+  for (const format of ["png", "jpeg", "tiff", "heic", "webp", "avif"]) {
+    assert.ok(values.includes(format), `导出格式应含 ${format}`);
+  }
+});

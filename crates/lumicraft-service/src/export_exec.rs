@@ -74,6 +74,88 @@ fn maybe_crash(point: &str) {
     }
 }
 
+/// V3-18：按冻结格式编码 8 位成片像素，走 IO 层唯一分派入口。
+///
+/// 现阶段的既有票沿用默认规格（sRGB、JPEG 质量 92、PNG zlib 6），与旧行为逐字节一致；
+/// 新格式（TIFF/HEIC/WebP/AVIF）由此接入。带规格的完整路径在后续接线任务中冻结。
+fn encode_frozen_fmt(
+    pixels: &lumicraft_io::Srgb8,
+    format: OutputFormat,
+    selected: Option<&lumicraft_io::EncodeSpec>,
+) -> Result<Vec<u8>, ServiceError> {
+    use lumicraft_io::{Background, ColorDepth, EncodeSpec, OutputColor};
+    let default_spec = || EncodeSpec {
+        format: format.encode_format(),
+        depth: ColorDepth::Eight,
+        color: OutputColor::Srgb,
+        background: if format.alpha() == lumicraft_io::AlphaHandling::Keep {
+            Background::KeepAlpha
+        } else {
+            Background::LinearWhite
+        },
+        quality: lumicraft_io::JPEG_QUALITY,
+        compression: lumicraft_io::PNG_ZLIB_LEVEL,
+    };
+    let spec = selected.copied().unwrap_or_else(default_spec);
+    lumicraft_io::encode_8bit(pixels, &spec).map_err(ServiceError::Io)
+}
+
+/// V3-18：新格式（TIFF/HEIC/AVIF/WebP）不支持分带写入，按成片像素格拼出整帧后一次编码。
+///
+/// 复用已有的逐带读取，保证与 PNG/JPEG 分带路径取同一像素相位与邻域；额外整帧缓冲由
+/// 调用方在整帧路径已申领的 Encode 预算覆盖，与其余导出互斥时按行说明限制。
+/// V3-18：按冻结规格把工作图量化到 8 位成片像素。色域与背景都取自规格，
+/// 未指定时沿用旧格式默认（sRGB + 格式 alpha 规则），保证旧票逐字节不变。
+fn quantize_8bit(
+    image: &lumicraft_core::WorkingImage,
+    format: OutputFormat,
+    selected: Option<&lumicraft_io::EncodeSpec>,
+) -> lumicraft_io::Srgb8 {
+    use lumicraft_io::OutputColor;
+    let alpha = selected.map_or_else(|| format.alpha(), |s| s.background.alpha());
+    match selected.map(|s| s.color) {
+        Some(OutputColor::DisplayP3) => lumicraft_io::to_display_p3_8(image, alpha),
+        _ => lumicraft_io::to_srgb8(image, alpha),
+    }
+}
+
+fn write_full_export(
+    format: OutputFormat,
+    selected: Option<&lumicraft_io::EncodeSpec>,
+    source: &ExportBands<'_>,
+    size: (u32, u32, u32),
+    target_file: &mut Staged,
+    faults: Faults,
+) -> Result<u64, ServiceError> {
+    use lumicraft_core::WorkingImage;
+    let (width, height, band_rows) = size;
+    source.check_size(width, height)?;
+    let mut full =
+        WorkingImage::zeros(width, height).map_err(|_| ServiceError::Budget("encode_overflow"))?;
+    let band = band_rows.max(1);
+    let mut y = 0u32;
+    while y < height {
+        let rows = band.min(height - y);
+        let strip = source.read(y, rows)?;
+        for by in 0..rows {
+            for bx in 0..width {
+                let px = strip
+                    .pixel(bx, by)
+                    .ok_or(ServiceError::Fault("band_pixel"))?;
+                if !full.set_pixel(bx, y + by, px) {
+                    return Err(ServiceError::Fault("full_pixel"));
+                }
+            }
+        }
+        y += rows;
+    }
+    let srgb = quantize_8bit(&full, format, selected);
+    let encoded = encode_frozen_fmt(&srgb, format, selected)?;
+    let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    target_file.write(&encoded, &faults)?;
+    Ok(len)
+}
+
 impl EditorService {
     /// C32 D4：带本机发布记录的暂存提交。发布前持久写意图并登记在途，链接后按实际
     /// 结果写终态；任何一步的记录不可用都不发布（不把未知当成成功）。
@@ -328,6 +410,7 @@ impl EditorService {
         };
         let written = self.write_export_bands(
             task.spec.format,
+            task.spec.encode.as_ref(),
             &source,
             (width, height, rows),
             &mut target_file,
@@ -571,6 +654,7 @@ impl EditorService {
                 };
                 self.write_export_bands(
                     frozen.format,
+                    None,
                     &source,
                     band,
                     &mut staged,
@@ -605,6 +689,7 @@ impl EditorService {
                     let rows = Self::band_rows(full.0);
                     self.write_export_bands(
                         frozen.format,
+                        None,
                         &ExportBands::Lens {
                             frame: &frame.frame,
                             opaque,
@@ -647,12 +732,9 @@ impl EditorService {
                     } else {
                         None
                     };
-                    let srgb = lumicraft_io::to_srgb8(&image.image, frozen.format.alpha());
+                    let srgb = quantize_8bit(&image.image, frozen.format, None);
                     drop(image);
-                    let encoded = match frozen.format {
-                        OutputFormat::Png => lumicraft_io::encode_png(&srgb)?,
-                        OutputFormat::Jpeg => lumicraft_io::encode_jpeg(&srgb)?,
-                    };
+                    let encoded = encode_frozen_fmt(&srgb, frozen.format, None)?;
                     let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
                     let _encode = self.budget.try_acquire(BudgetKind::Encode, len)?;
                     staged.write(&encoded, &faults)?;
@@ -944,9 +1026,14 @@ impl EditorService {
         true
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "V3-18 编码规格随冻结票参与分带写入，参数逐项显式传递避免隐藏状态"
+    )]
     fn write_export_bands(
         &self,
         format: OutputFormat,
+        selected: Option<&lumicraft_io::EncodeSpec>,
         source: &ExportBands<'_>,
         size: (u32, u32, u32),
         target_file: &mut Staged,
@@ -957,9 +1044,24 @@ impl EditorService {
         if matches!(source, ExportBands::Lens { .. }) {
             self.probe_wait(ExportProbePoint::LensBeforeEncode);
         }
+        // V3-18：sRGB 走既有分带快路；P3 走整帧以按目标色量化并写 iCCP/ICC 声明。
+        let p3 = selected.is_some_and(|s| s.color == lumicraft_io::OutputColor::DisplayP3);
         match format {
-            OutputFormat::Png => self.write_png_export(source, size, target_file, faults, exif),
-            OutputFormat::Jpeg => self.write_jpeg_export(source, size, target_file, faults, exif),
+            OutputFormat::Png if !p3 => {
+                self.write_png_export(source, size, target_file, faults, exif)
+            }
+            OutputFormat::Jpeg if !p3 => {
+                self.write_jpeg_export(source, size, target_file, faults, exif)
+            }
+            // V3-18：新格式无分带编码路径；P3 的 PNG/JPEG 也走整帧按目标色量化。
+            OutputFormat::Png
+            | OutputFormat::Jpeg
+            | OutputFormat::Tiff
+            | OutputFormat::Heic
+            | OutputFormat::Webp
+            | OutputFormat::Avif => {
+                write_full_export(format, selected, source, size, target_file, faults)
+            }
         }
     }
 

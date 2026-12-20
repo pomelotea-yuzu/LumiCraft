@@ -310,6 +310,7 @@ fn budget_rejection_explains_itself_without_touching_the_edit() {
             snapshot: tight.committed().expect("已提交快照"),
             format: OutputFormat::Png,
             target: out.clone(),
+            encode: None,
         })
         .expect("接纳应成功")
     {
@@ -380,6 +381,7 @@ fn export_failure_is_attributed_to_the_task_not_to_the_photo() {
             snapshot: service.committed().expect("已提交快照"),
             format: OutputFormat::Png,
             target: out.clone(),
+            encode: None,
         })
         .expect("接纳应成功")
     {
@@ -505,6 +507,7 @@ fn composition_and_both_colors_reject_and_cancel_without_leasing() {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .expect("导出入场")
     {
@@ -650,6 +653,7 @@ fn local_regions_reject_and_cancel_without_leasing() {
             snapshot,
             format: OutputFormat::Png,
             target: target.clone(),
+            encode: None,
         })
         .unwrap()
     {
