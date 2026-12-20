@@ -138,6 +138,9 @@ pub enum EditPatch {
     /// 位移场在落地前严格校验，空段归一为缺段。一次手势的末值就是本补丁携带的整段，
     /// 走同一撤销/重做账本。
     Refine(Option<lumicraft_core::RefineSegment>),
+    /// V3-19：HDR 高光意图。前端只提交 EV 与开关，冻结的输入解释由服务层从已确认
+    /// 段继承；仅在 HDR 版本上生效，非 HDR 源拒绝。合并后严格校验，走同一撤销账本。
+    Hdr(lumicraft_core::HdrPatchParts),
 }
 
 /// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
@@ -1462,6 +1465,19 @@ fn apply_patch(
                 .validate()
                 .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
             next = next.with_film_style(Some(style));
+        }
+        EditPatch::Hdr(parts) => {
+            // V3-19：HDR 段承载冻结的输入解释，只能从已确认段继承，绝不由前端回填。
+            // 非 HDR 源没有段可继承，明确拒绝；合并后越过 EV 范围也不落地。
+            let base = doc.hdr.as_ref().ok_or(DocumentError::Hdr(
+                lumicraft_core::HdrError::DependencyMissing,
+            ))?;
+            let segment = parts.clone().merge(base);
+            segment
+                .validate()
+                .map_err(DocumentError::Hdr)
+                .map_err(LedgerError::Document)?;
+            next = next.with_hdr(Some(segment));
         }
         EditPatch::LensBlur(slot) => {
             // 严格校验在归一之前；坏段即使全关也不落地。

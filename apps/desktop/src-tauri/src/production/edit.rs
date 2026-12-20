@@ -86,6 +86,10 @@ pub struct PatchReq {
     /// 缺省且 clear=true 表示移除段；坏 JSON 明确拒绝。
     #[serde(default)]
     pub segment_json: Option<String>,
+    /// V3-19 `kind = "hdr"`：HDR 高光意图（百分之一 EV 整数 + 开关）。
+    /// 不传解释/版本/受阻状态——由服务层从冻结段继承。
+    #[serde(default)]
+    pub highlight_ev: Option<i32>,
 }
 
 /// 选区几何的线上形态：`kind` 决定读哪些字段。
@@ -563,6 +567,16 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
                 Some(serde_json::from_str(&text).map_err(|_| "refine bad segment")?)
             };
             EditPatch::Refine(segment)
+        }
+        "hdr" => {
+            // V3-19：只接受高光意图；冻结的输入解释由服务层从已确认段继承。
+            if clear {
+                return Err("hdr patch cannot clear frozen interpretation");
+            }
+            EditPatch::Hdr(lumicraft_core::HdrPatchParts {
+                highlight_ev: req.highlight_ev,
+                enabled: req.enabled,
+            })
         }
         "sampledRepairs" => {
             // V3-12：取样修复段整体替换；clear/缺省 → 移除整段。严格校验在账本应用时做。
@@ -1101,6 +1115,7 @@ mod v303_tests {
             profile: profile.map(str::to_string),
             light_color: None,
             segment_json: None,
+            highlight_ev: None,
         }
     }
 

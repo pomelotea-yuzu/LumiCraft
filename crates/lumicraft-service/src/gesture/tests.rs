@@ -1684,3 +1684,69 @@ fn v308_light_color_patch_applies_and_rejects_bad_segment() {
     l.cancel(token).unwrap();
     assert!(l.confirmed().light_color.is_none());
 }
+
+#[test]
+fn hdr_patch_keeps_frozen_interpretation_and_rejects_bad_input() {
+    use lumicraft_core::{HdrBranch, HdrPatchParts, SdrBase};
+
+    // 带 HDR 冻结段的账本：非 HDR 源没有段，补丁必须拒绝。
+    let mut plain = ledger();
+    let token = plain.begin_gesture().unwrap();
+    assert!(
+        plain
+            .apply(
+                token,
+                &[EditPatch::Hdr(HdrPatchParts {
+                    highlight_ev: Some(50),
+                    enabled: None
+                })]
+            )
+            .is_err()
+    );
+    plain.cancel(token).unwrap();
+
+    let doc = EditDocument::baseline_for_hdr(HdrBranch::AppleGainMap, SdrBase::Verified);
+    let frozen = doc.hdr.clone().unwrap();
+    let mut l = EditLedger::new(doc, 0, SourceKind::Ordinary, EXTENT, 1);
+
+    // 高光意图合并：EV 落地，冻结解释/版本/开关原样保留。
+    let out = l
+        .apply_implicit(&[EditPatch::Hdr(HdrPatchParts {
+            highlight_ev: Some(125),
+            enabled: None,
+        })])
+        .unwrap();
+    let seg = out.hdr.as_ref().unwrap();
+    assert!((seg.highlight_ev - 1.25).abs() < 1e-6);
+    assert_eq!(seg.input, frozen.input);
+    assert_eq!(seg.version, frozen.version);
+    assert_eq!(seg.enabled, frozen.enabled);
+    assert_eq!(seg.blocked, frozen.blocked);
+    assert_eq!(out.schema, lumicraft_core::HDR_DOCUMENT_SCHEMA_VERSION);
+
+    // 越界 EV 在落地前被拒，已确认文档不变。
+    let token = l.begin_gesture().unwrap();
+    assert!(
+        l.apply(
+            token,
+            &[EditPatch::Hdr(HdrPatchParts {
+                highlight_ev: Some(9999),
+                enabled: None
+            })]
+        )
+        .is_err()
+    );
+    l.cancel(token).unwrap();
+    assert!((l.confirmed().hdr.as_ref().unwrap().highlight_ev - 0.0).abs() < 1e-6);
+
+    // 开关关闭保留 EV 与解释；纯开关改动走同一账本。
+    let off = l
+        .apply_implicit(&[EditPatch::Hdr(HdrPatchParts {
+            highlight_ev: None,
+            enabled: Some(false),
+        })])
+        .unwrap();
+    let seg = off.hdr.as_ref().unwrap();
+    assert!(!seg.enabled);
+    assert_eq!(seg.input, frozen.input);
+}

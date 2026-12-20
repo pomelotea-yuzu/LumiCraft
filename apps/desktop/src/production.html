@@ -346,6 +346,12 @@
           </fieldset>
         </div>
         <div id="panel-adjust">
+          <div id="hdr-view-bar" class="hdr-view-bar" hidden>
+            <span>查看</span>
+            <button id="hdr-view-sdr" type="button" aria-pressed="true" data-active="1">SDR</button>
+            <button id="hdr-view-hdr" type="button" aria-pressed="false">HDR</button>
+            <span id="hdr-view-note" class="tool-hint"></span>
+          </div>
           <section id="histogram-box" aria-label="直方图与端点">
             <div class="histogram-head">
               <label><input id="histogram-toggle" type="checkbox" checked aria-label="显示直方图" />直方图</label>
@@ -381,6 +387,10 @@
           <details class="fold" id="light-color-fold">
             <summary>分级与黑白</summary>
             <div id="light-color-slot"></div>
+          </details>
+          <details class="fold" id="hdr-fold" hidden>
+            <summary>HDR 高光</summary>
+            <div id="hdr-slot"></div>
           </details>
         </div>
         <div id="panel-style" hidden>

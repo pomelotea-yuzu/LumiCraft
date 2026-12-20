@@ -160,6 +160,43 @@ impl SdrBase {
     }
 }
 
+/// V3-19：HDR 高光补丁的意图部分。前端只提交高光 EV 与开关，
+/// 冻结的输入解释、版本与受阻状态由服务层从已确认段继承，绝不由前端回填。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HdrPatchParts {
+    /// 目标高光 EV；`Some` 才覆盖冻结段的值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_ev: Option<i32>,
+    /// 段开关；`Some` 才覆盖。复位走 `highlight_ev = Some(0)`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl HdrPatchParts {
+    /// 整数刻度到 EV：百分之一 EV（`150` → `1.5`），前端按同一口径构造。
+    pub const EV_SCALE: f32 = 100.0;
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.highlight_ev.is_none() && self.enabled.is_none()
+    }
+
+    /// 把意图合并进冻结段；未给出的字段保留原值，解释/版本/受阻状态原样不动。
+    /// 合并后的 EV 仍由 `HdrSegment::validate` 把关（越界不落地）。
+    #[must_use]
+    pub fn merge(self, base: &HdrSegment) -> HdrSegment {
+        let mut out = base.clone();
+        if let Some(ev) = self.highlight_ev {
+            out.highlight_ev = ev as f32 / Self::EV_SCALE;
+        }
+        if let Some(enabled) = self.enabled {
+            out.enabled = enabled;
+        }
+        out
+    }
+}
+
 /// 一个方案一个确认的 HDR 编辑段。空段（零高光、未启用）归一为缺段，旧文档缺段沿用原解释。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

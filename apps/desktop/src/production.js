@@ -19,6 +19,10 @@ import {
 import { createPanel, formatValue, panelModel } from "./panel.js";
 import { CHANNELS, createCurveEditor, isIdentity } from "./curve_editor.js";
 import { createLightColorControls } from "./light_color_controls.js";
+import { createHdrControls } from "./hdr_controls.js";
+import { highlightCentiEv, highlightPatch, resetPatch } from "./hdr_panel.js";
+import { createHdrView, VIEW_HDR, VIEW_SDR, VIEW_SIMULATED } from "./hdr_view.js";
+import { createEdrController } from "./edr_controller.js";
 import { drawHistogram as drawHistogramView, endpointText } from "./histogram_view.js";
 import {
   curveTick,
@@ -337,6 +341,12 @@ const curveFold = document.getElementById("curve-fold");
 const mixFold = document.getElementById("mix-fold");
 const lightColorSlot = document.getElementById("light-color-slot");
 const lightColorFold = document.getElementById("light-color-fold");
+const hdrSlot = document.getElementById("hdr-slot");
+const hdrFold = document.getElementById("hdr-fold");
+const hdrViewBar = document.getElementById("hdr-view-bar");
+const hdrViewSdr = document.getElementById("hdr-view-sdr");
+const hdrViewHdr = document.getElementById("hdr-view-hdr");
+const hdrViewNote = document.getElementById("hdr-view-note");
 const histogramCanvas = document.getElementById("histogram-canvas");
 const histogramPlot = document.getElementById("histogram-plot");
 const histogramNote = document.getElementById("histogram-note");
@@ -1846,6 +1856,16 @@ function syncControlsFrom(doc) {
   state.curveEditor?.setDocument(doc);
   state.colorMixPanel?.setDocument(doc);
   state.lightColorControls?.setDocument(doc);
+  state.hdrControls?.setDocument(doc);
+  // V3-19：HDR 折叠组与查看切换条只在 HDR 版本出现；非 HDR 源不暴露 HDR 入口。
+  const isHdrDoc = Boolean(doc?.hdr);
+  if (hdrFold) hdrFold.hidden = !isHdrDoc;
+  if (hdrViewBar) hdrViewBar.hidden = !isHdrDoc;
+  if (isHdrDoc) {
+    void syncHdrViewPresentation();
+  } else {
+    edrCtl.hide().catch(() => {});
+  }
   syncSliderVisuals();
   applyEditLock(doc);
   syncCropBar(doc);
@@ -5194,6 +5214,54 @@ function showHistogram(meta) {
 histogramToggle?.addEventListener("change", () => showHistogram({ histogram: state.lastHistogram }));
 endpointToggle?.addEventListener("change", () => showHistogram({ histogram: state.lastHistogram }));
 
+// V3-19/2.5：HDR/SDR 查看状态机 + 原生 EDR 呈现控制器。
+// 查看模式不属于编辑身份：切换只改呈现，不改参数、不产生修订。
+const hdrViewState = createHdrView(VIEW_SDR);
+const edrCtl = createEdrController({ invoke });
+const EDR_VIEW_LABEL = {
+  [VIEW_SDR]: "SDR 查看",
+  [VIEW_HDR]: "HDR · 原生 EDR",
+  [VIEW_SIMULATED]: "HDR · SDR 模拟（当前屏幕无 EDR）",
+};
+
+/** 把当前查看决策同步到原生层与按钮状态。显示能力先探测一次，再据此呈现。 */
+async function syncHdrViewPresentation() {
+  if (!state.doc?.hdr) {
+    edrCtl.hide().catch(() => {});
+    return;
+  }
+  const caps = await edrCtl.capabilities();
+  hdrViewState.onDisplayChange(caps.edrAvailable === true, Number(caps.currentHeadroom ?? caps.potentialHeadroom ?? 1));
+  const view = hdrViewState.view;
+  const isSdr = view === VIEW_SDR;
+  if (hdrViewSdr) {
+    hdrViewSdr.setAttribute("aria-pressed", String(isSdr));
+    if (isSdr) hdrViewSdr.dataset.active = "1"; else delete hdrViewSdr.dataset.active;
+  }
+  if (hdrViewHdr) {
+    const isHdr = view !== VIEW_SDR;
+    hdrViewHdr.setAttribute("aria-pressed", String(isHdr));
+    if (isHdr) hdrViewHdr.dataset.active = "1"; else delete hdrViewHdr.dataset.active;
+  }
+  if (hdrViewNote) hdrViewNote.textContent = EDR_VIEW_LABEL[view] ?? "";
+  const rect = canvas?.getBoundingClientRect?.();
+  await edrCtl.syncView(view, rect ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height } : null);
+}
+
+hdrViewSdr?.addEventListener("click", () => {
+  if (!state.doc?.hdr) return;
+  hdrViewState.select(VIEW_SDR);
+  syncHdrViewPresentation().catch((error) => fail(error?.message || String(error)));
+});
+hdrViewHdr?.addEventListener("click", () => {
+  if (!state.doc?.hdr) return;
+  hdrViewState.select(VIEW_HDR);
+  syncHdrViewPresentation().catch((error) => fail(error?.message || String(error)));
+});
+window.addEventListener("resize", () => {
+  if (state.doc?.hdr) syncHdrViewPresentation().catch(() => {});
+});
+
 async function refreshPanel() {
   try {
     const spec = await invoke("prod_panel_specs");
@@ -5293,6 +5361,21 @@ async function refreshPanel() {
       // 手势由 sendBatch → ensureGesture 在首笔补丁时自动开始，这里只做松手确认。
       onGestureEnd: () => finishGesture().catch((error) => fail(error?.message || String(error))),
     });
+    // V3-19：HDR 高光控件——只提交高光意图，冻结解释由服务层继承。
+    state.hdrControls = createHdrControls(document, {
+      onHighlight: (ev) => {
+        applyPatches([highlightPatch(ev)]).catch((error) => fail(error?.message || String(error)));
+      },
+      onReset: () => {
+        applyPatches([resetPatch()], { commit: true }).catch((error) => fail(error?.message || String(error)));
+      },
+      onEnabled: (enabled) => {
+        applyPatches([highlightPatch(highlightCentiEv(current()), enabled)], { commit: true })
+          .catch((error) => fail(error?.message || String(error)));
+      },
+      onGestureEnd: () => finishGesture().catch((error) => fail(error?.message || String(error))),
+      onGestureCancel: () => cancelGesture().catch((error) => fail(error?.message || String(error))),
+    });
     // 挂载点固定：全图滑块进 adjust-slot，曲线与颜色混合在各自的折叠组里
     // （D2：初次默认收起；折起的控件不接收焦点）。重新开图只替换内容，不重建折叠结构。
     buildLocalParams();
@@ -5301,9 +5384,12 @@ async function refreshPanel() {
     curveSlot.replaceChildren(state.curveEditor.root);
     mixSlot.replaceChildren(state.colorMixPanel.root);
     lightColorSlot.replaceChildren(state.lightColorControls.root);
+    if (hdrSlot) hdrSlot.replaceChildren(state.hdrControls.root);
     curveFold.open = false;
     mixFold.open = false;
     lightColorFold.open = false;
+    // V3-19：HDR 高光是 HDR 版本的核心操作，默认展开便于直接调节（SDR 源仍隐藏）。
+    if (hdrFold) hdrFold.open = Boolean(state.doc?.hdr);
     panelEl.hidden = false;
     syncControlsFrom(current());
   } catch (error) {
@@ -5313,6 +5399,8 @@ async function refreshPanel() {
     state.curveEditor = null;
     state.colorMixPanel = null;
     state.lightColorControls = null;
+    state.hdrControls = null;
+    if (hdrFold) hdrFold.hidden = true;
     fail(error?.message || String(error));
   }
 }

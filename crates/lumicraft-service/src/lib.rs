@@ -1842,6 +1842,22 @@ impl EditorService {
             // 挡不住用户把另存为指回原片（W06）。
             return Err(ServiceError::Fault("target_is_source"));
         }
+        // V3-19：HDR 目标必须来自带有效、未受阻 HDR 段的版本，且平台能编码。
+        // 与批量预检同一口径；这条单张兼容路径同样不放行 SDR 源冒充 HDR 成片。
+        if spec.format.is_hdr() {
+            let hdr = snapshot
+                .hdr
+                .as_ref()
+                .ok_or(ServiceError::Fault("export.hdr.not_hdr"))?;
+            if hdr.is_blocked() {
+                return Err(ServiceError::Fault("export.hdr.blocked"));
+            }
+            hdr.validate()
+                .map_err(|_| ServiceError::Fault("export.hdr.invalid"))?;
+            if !lumicraft_io::encoder_available(spec.format.encode_format()) {
+                return Err(ServiceError::Fault("export.hdr.unavailable"));
+            }
+        }
         let local_lut = self.prepare_local_lut(&snapshot)?;
         let person = person::resolve_person_attachment(self, &snapshot)?;
         let skin =
