@@ -14,6 +14,7 @@ pub mod blemish;
 pub mod color;
 pub mod composite;
 pub mod composition;
+pub mod creative_style;
 pub mod curve;
 pub mod document;
 pub mod exec;
@@ -89,6 +90,18 @@ pub use composition::{
     SCALE_MAX_PERCENT, SCALE_MIN_PERCENT, TEMPLATE_PHOTO_CARD, apply_subject_cutout_to_working,
     builtin_badge_content_id, builtin_badge_rgba, compose_stack_on_o_band, compose_stack_on_o_grid,
     expand_template, sample_layer_bilinear_premul, source_over, subject_cutout_alpha,
+};
+pub use creative_style::{
+    COLOR_DUOTONE_KEY, COLOR_FILM_TONE_KEY, COLOR_GRADIENT_KEY, COLOR_LUT_KEY, COLOR_MATCH_KEY,
+    COLOR_SELECTIVE_KEY, COLOR_SPLIT_TONE_KEY, CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION,
+    CREATIVE_STYLE_ENGINE_VERSION, CREATIVE_STYLE_OPERATOR_VERSION, CREATIVE_STYLE_SEGMENT_VERSION,
+    ColorEffect, ColorGrade, ColorOps, ColorSample, CreativeStyleError, CreativeStyleSegment,
+    DEFAULT_COLOR_ORDER, Duotone, EffectOps, EffectStack, FadeEffect, GlowExtension, GradientMap,
+    GrainSize, HueMap, HueRegion, LightLeak, LightShape, LightSpot, LocalLight, LuminanceMap,
+    LuminancePair, MatchAnalysis, MatchComponentSpec, ReferenceMatch, STYLE_STRENGTH_MAX,
+    STYLE_TICKS, SelectiveColor, SoftFocus, SplitTone, StyleComponent, StyleRange, StyleStop,
+    SuggestionAvailability, VignetteEffect, analyze_reference_match, sample_color,
+    working_luma_weight,
 };
 pub use curve::{CurveLut, CurveOps};
 pub use document::{

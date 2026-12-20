@@ -792,6 +792,7 @@ mod c31_tiled_tests {
 
     fn snapshot() -> ImagingSnapshot {
         ImagingSnapshot {
+            creative_style: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,
@@ -1669,6 +1670,7 @@ fn v304_position_bound_edits_detected() {
 
     // 修补点
     let doc = EditDocument {
+        creative_style: None,
         frame_extras: None,
         light_color: None,
         repair_spots: vec![lumicraft_core::RepairSpot::new(
@@ -1681,6 +1683,7 @@ fn v304_position_bound_edits_detected() {
 
     // 局部选区
     let doc = EditDocument {
+        creative_style: None,
         frame_extras: None,
         light_color: None,
         local_regions: vec![LocalRegion::linear(
@@ -1695,6 +1698,7 @@ fn v304_position_bound_edits_detected() {
 
     // 裁框
     let doc = EditDocument {
+        creative_style: None,
         frame_extras: None,
         light_color: None,
         crop: Some(lumicraft_core::CropRect {

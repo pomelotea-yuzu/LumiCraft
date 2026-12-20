@@ -31,6 +31,7 @@ fn style_on(strength: u8) -> FilmStyle {
 
 fn snapshot(doc: &EditDocument) -> ImagingSnapshot {
     ImagingSnapshot {
+        creative_style: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

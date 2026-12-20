@@ -414,6 +414,29 @@ impl ImageRecipe {
                 steps.push(PlanStep::FilmGrain);
             }
         }
+        // V3-20：构图后光效在 C20 胶片之后追加；柔焦/辉光为有限邻域。
+        // 指定皮肤覆盖是逐像素权重，由执行侧随像素传入；这里先装配无覆盖的算子。
+        let color_ops = snapshot
+            .creative_style
+            .as_ref()
+            .and_then(|seg| crate::ColorOps::from_segment(seg, 0.0));
+        let effect_ops = crate::EffectOps::from_stack(
+            snapshot
+                .creative_style
+                .as_ref()
+                .and_then(|seg| seg.effects.as_ref()),
+            film_ops.as_ref().and_then(|film| film.glow),
+            film_ops
+                .as_ref()
+                .and_then(|film| film.grain.map(|(u, _)| u)),
+            crate::grain_seed(snapshot.source.as_hex()),
+        );
+        if color_ops.is_some() {
+            steps.push(PlanStep::CreativeColor);
+        }
+        if effect_ops.is_some() {
+            steps.push(PlanStep::CreativeEffects);
+        }
         // 单 LUT 与复合同位：都落在曲线后、混色前；两者并存时复合在前。
         // FIX09 T02：LUT scope 按蒙版权重混合，自动/固定范围蒙版必须用同一份已核对
         // 绑定编译，不能用空表把范围组件判 broken（否则 scoped LUT 全旁路）。
@@ -603,6 +626,8 @@ impl ImageRecipe {
             skin_protection,
             composition: composition_binding,
             film: film_ops,
+            color_ops,
+            effect_ops,
             lens: lens.cloned(),
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
@@ -863,6 +888,18 @@ impl ImageRecipe {
     #[must_use]
     pub const fn film(&self) -> Option<&crate::FilmOps> {
         self.film.as_ref()
+    }
+
+    /// V3-20：源图调色算子；无有效分项时为 `None`。
+    #[must_use]
+    pub const fn color_ops(&self) -> Option<&crate::ColorOps> {
+        self.color_ops.as_ref()
+    }
+
+    /// V3-20：构图后光效算子；全关时为 `None`。
+    #[must_use]
+    pub const fn effect_ops(&self) -> Option<&crate::EffectOps> {
+        self.effect_ops.as_ref()
     }
 
     /// C21：随确切方案装配的镜头虚化算子；未生效时为 `None`。

@@ -20,6 +20,7 @@ use lumicraft_core::{ColorMix, CurveChannel, CurvePoint, Curves, ParamSet, ToneC
 
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
+        creative_style: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

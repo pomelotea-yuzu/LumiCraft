@@ -148,6 +148,7 @@ fn legacy_dots_are_folded_into_segment_in_order_on_first_new_edit() {
         radius: 8,
     };
     let doc = EditDocument {
+        creative_style: None,
         repair_spots: vec![spot_a, spot_b],
         ..EditDocument::baseline()
     };

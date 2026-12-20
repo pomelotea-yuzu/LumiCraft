@@ -45,6 +45,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
         SourceKind::Ordinary => None,
     };
     ImagingSnapshot {
+        creative_style: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -1332,6 +1333,7 @@ fn v3_07_frame_extras_version_labels_and_schema() {
     // 存档标签归一到基础语义：从本构建基础引擎换到新标签，显影键不变。
     let snap = snapshot(SourceKind::Ordinary, &[]);
     let base = ImagingSnapshot {
+        creative_style: None,
         versions: ImageVersions {
             engine: crate::ENGINE_VERSION.to_string(),
             ..snap.versions.clone()
@@ -1339,6 +1341,7 @@ fn v3_07_frame_extras_version_labels_and_schema() {
         ..snap.clone()
     };
     let tagged = ImagingSnapshot {
+        creative_style: None,
         versions: ImageVersions {
             engine: FRAME_EXTRAS_ENGINE_VERSION.to_string(),
             ..snap.versions.clone()
@@ -1352,6 +1355,7 @@ fn v3_07_frame_extras_version_labels_and_schema() {
 fn v3_07_neutral_frame_extras_normalizes_away() {
     use crate::frame_extras::FrameExtras;
     let doc = crate::EditDocument {
+        creative_style: None,
         frame_extras: Some(FrameExtras::default()),
         light_color: None,
         ..Default::default()

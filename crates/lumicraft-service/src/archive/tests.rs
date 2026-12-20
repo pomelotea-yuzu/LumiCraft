@@ -506,6 +506,7 @@ fn gradient_and_crop_survive_the_round_trip_bit_for_bit() {
         portrait: None,
         refine: None,
         hdr: None,
+        creative_style: None,
         schema: DOCUMENT_SCHEMA_VERSION,
         global: {
             let mut set = lumicraft_core::ParamSet::new();
@@ -1112,6 +1113,90 @@ fn v3_07_frame_extras_with_raw_develop_survives_round_trip() {
     assert_eq!(
         loaded.document_schema,
         lumicraft_core::FRAME_EXTRAS_DOCUMENT_SCHEMA_VERSION
+    );
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "分段构造夹具便于逐项设置参数"
+)]
+fn v3_20_creative_style_survives_round_trip() {
+    use lumicraft_core::{
+        ColorGrade, CreativeStyleSegment, Duotone, EffectStack, FadeEffect, GradientMap,
+        STYLE_TICKS, StyleComponent, StyleRange, StyleStop,
+    };
+    let d = dir("v320-creative-style");
+    let a = Archive::open(&d).unwrap();
+    let bind = binding("/tmp/v320.NEF", &"c3".repeat(32));
+    let mut doc = EditDocument::default();
+    let mut style = CreativeStyleSegment::default();
+    style.color = Some(ColorGrade {
+        gradient: Some(GradientMap {
+            component: StyleComponent {
+                enabled: true,
+                strength_percent: 65,
+            },
+            range: StyleRange::whole_image(),
+            stops: vec![
+                StyleStop {
+                    position: 0,
+                    color: [10, 20, 60],
+                },
+                StyleStop {
+                    position: STYLE_TICKS,
+                    color: [240, 120, 40],
+                },
+            ],
+        }),
+        duotone: Some(Duotone {
+            component: StyleComponent {
+                enabled: false,
+                strength_percent: 30,
+            },
+            range: StyleRange::whole_image(),
+            shadow: [20, 40, 90],
+            highlight: [230, 200, 150],
+            balance: 480,
+            transition: 620,
+        }),
+        ..ColorGrade::default()
+    });
+    style.effects = Some(EffectStack {
+        fade: Some(FadeEffect {
+            component: StyleComponent {
+                enabled: true,
+                strength_percent: 40,
+            },
+            range: StyleRange::whole_image(),
+        }),
+        ..EffectStack::default()
+    });
+    doc.creative_style = Some(style);
+    doc.schema = doc.effective_schema();
+    let stored_versions = versions().for_document(&doc);
+    assert_eq!(
+        stored_versions.engine,
+        lumicraft_core::CREATIVE_STYLE_ENGINE_VERSION
+    );
+    assert!(
+        stored_versions.accepts_document_schema(doc.schema),
+        "schema={} engine={}",
+        doc.schema,
+        stored_versions.engine
+    );
+    let key = doc.content_key();
+    a.save(&bind, 1, &doc, &stored_versions).unwrap();
+    let lookup_result = a.lookup(&bind, SourceKind::Raw, (1000, 1000)).unwrap();
+    let Lookup::Matched(loaded) = lookup_result else {
+        panic!("lookup failed: {lookup_result:?}")
+    };
+    assert_eq!(loaded.document.creative_style, doc.creative_style);
+    assert_eq!(loaded.document.content_key(), key, "创意风格段不得丢位");
+    assert_eq!(
+        loaded.document_schema,
+        lumicraft_core::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION
     );
     std::fs::remove_dir_all(&d).ok();
 }

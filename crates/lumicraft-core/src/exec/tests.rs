@@ -476,6 +476,7 @@ fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
         auto_masks: Vec::new(),
         composition: None,
         film: None,
+        effect_ops: None,
         lens: None,
     };
     let full = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
@@ -543,6 +544,7 @@ fn crop_outside_the_working_image_is_refused() {
         auto_masks: Vec::new(),
         composition: None,
         film: None,
+        effect_ops: None,
         lens: None,
     };
     assert!(matches!(
@@ -577,6 +579,7 @@ fn local_gain_follows_source_coordinates_and_leaves_alpha_alone() {
         auto_masks: Vec::new(),
         composition: None,
         film: None,
+        effect_ops: None,
         lens: None,
     };
     let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
@@ -615,6 +618,7 @@ fn migrated_single_gradient_matches_the_independent_legacy_reference() {
         auto_masks: Vec::new(),
         composition: None,
         film: None,
+        effect_ops: None,
         lens: None,
     };
     let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
@@ -661,6 +665,7 @@ fn crop_does_not_move_the_gradient_field() {
         auto_masks: Vec::new(),
         composition: None,
         film: None,
+        effect_ops: None,
         lens: None,
     };
     let big = Composition {
@@ -684,6 +689,7 @@ fn crop_does_not_move_the_gradient_field() {
         auto_masks: Vec::new(),
         composition: None,
         film: None,
+        effect_ops: None,
         lens: None,
     };
     let a = execute_composed(&src, &small, &RenderTarget::Full, ALL).unwrap();
@@ -723,6 +729,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
         auto_masks: Vec::new(),
         composition: None,
         film: None,
+        effect_ops: None,
         lens: None,
     };
     let fit = execute_composed(
@@ -762,6 +769,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
             auto_masks: Vec::new(),
             composition: None,
             film: None,
+            effect_ops: None,
             lens: None,
             person: None,
         },
@@ -806,6 +814,7 @@ fn uniform_field_with_gain_stays_exact_after_scaling() {
             auto_masks: Vec::new(),
             composition: None,
             film: None,
+            effect_ops: None,
             lens: None,
             person: None,
         },
@@ -876,6 +885,7 @@ fn budget_is_checked_against_the_cropped_extent() {
         auto_masks: Vec::new(),
         composition: None,
         film: None,
+        effect_ops: None,
         lens: None,
     };
     // 裁后只有 16 像素：按成片网格判预算，而不是按源 1600 像素
@@ -913,6 +923,7 @@ fn wb_snapshot(ev: f32, temperature: f32, tint: f32) -> crate::ImagingSnapshot {
         portrait: None,
         refine: None,
         hdr: None,
+        creative_style: None,
         light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
@@ -1069,6 +1080,7 @@ fn fit_matches_independent_linear_area_reference_with_alpha_and_gradient() {
             auto_masks: Vec::new(),
             composition: None,
             film: None,
+            effect_ops: None,
             lens: None,
             person: None,
         },
@@ -1181,6 +1193,7 @@ fn detail_snapshot(pairs: &[(&str, f32)]) -> crate::ImagingSnapshot {
         portrait: None,
         refine: None,
         hdr: None,
+        creative_style: None,
         light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
@@ -2420,6 +2433,7 @@ fn v303_scaled_target_translates_cropped_region_to_source() {
         auto_masks: Vec::new(),
         composition: None,
         film: None,
+        effect_ops: None,
         lens: None,
     };
     let full = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();

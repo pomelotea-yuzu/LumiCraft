@@ -49,6 +49,9 @@ pub const WARP_DOCUMENT_SCHEMA_VERSION: u32 = 8;
 pub const MAKEUP_DOCUMENT_SCHEMA_VERSION: u32 = 9;
 /// C18：文档含主体或天空自动区（含停用）时写 v10，无此类区沿用旧版本。
 pub const AUTO_MASK_DOCUMENT_SCHEMA_VERSION: u32 = 10;
+/// V3-20：文档含合法创意风格段时写 v24（当前最高，高于 HDR 的 v23）。
+pub const CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION: u32 =
+    crate::creative_style::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -248,6 +251,8 @@ pub enum DocumentError {
     Refine,
     /// V3-19：HDR 段不合法（未知段版本／输入规则、高光 EV 越界、分支非法）。
     Hdr(crate::HdrError),
+    /// V3-20：创意风格段不合法（未知版本、顺序非置换、强度/刻度/色相越界）。
+    CreativeStyle(crate::CreativeStyleError),
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -307,6 +312,7 @@ impl fmt::Display for DocumentError {
             Self::Portrait => f.write_str("portrait.invalid"),
             Self::Refine => f.write_str("refine.invalid"),
             Self::Hdr(error) => write!(f, "{error}"),
+            Self::CreativeStyle(error) => write!(f, "{error}"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -1003,6 +1009,11 @@ pub struct EditDocument {
     /// 旧文档缺段沿用原解释，跨照片预设、粘贴与同步排除本段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr: Option<crate::hdr::HdrSegment>,
+    /// V3-20：创意风格段（可换序调色、固定序光效与参考匹配映射）。带合法段写 schema v24。
+    /// 段内容进内容与成像身份，不进显影键；参考路径/像素/分析缓存/试用态不写入作品。
+    /// 原 `local_lut` 与 `film_style` 仍是各自槽的唯一来源，本段只存顺序、参数与扩展值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creative_style: Option<crate::creative_style::CreativeStyleSegment>,
 }
 
 impl Default for EditDocument {
@@ -1032,6 +1043,7 @@ impl Default for EditDocument {
             portrait: None,
             refine: None,
             hdr: None,
+            creative_style: None,
         }
     }
 }
@@ -1077,6 +1089,7 @@ impl EditDocument {
             && self.sampled_repairs.is_none()
             && self.portrait.is_none()
             && self.hdr.is_none()
+            && self.creative_style.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1245,14 +1258,26 @@ impl EditDocument {
         self
     }
 
+    /// V3-20：整体替换创意风格段；`None` 或初值归一为缺段，schema 随之回落。
+    /// 段内校验由调用方在写入前完成。
+    #[must_use]
+    pub fn with_creative_style(mut self, segment: Option<crate::CreativeStyleSegment>) -> Self {
+        self.creative_style = segment.and_then(crate::CreativeStyleSegment::normalized);
+        self.schema = self.effective_schema();
+        self
+    }
+
     /// 这份文档实际应写的 schema：含 HDR 段 v23（当前最高），含形变段 v22，含按人精修段 v20，
     /// 含自动选区 v19，含取样修复段 v18，含手动蒙版段 v17，含全局光色段 v16，
     /// 含构图扩展段 v15，含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V3-19：含 HDR 段派生到 v23，为当前最高版本。
-        if self.hdr.is_some() {
+        // V3-20：含创意风格段派生到 v24，为当前最高版本。
+        if self.creative_style.is_some() {
+            CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION
+        // V3-19：含 HDR 段派生到 v23。
+        } else if self.hdr.is_some() {
             crate::HDR_DOCUMENT_SCHEMA_VERSION
         // V3-17：含形变段派生到 v22。
         } else if self.refine.is_some() {
@@ -1355,6 +1380,10 @@ impl EditDocument {
         // V3-19：HDR 段先严格校验（版本/解释规则/EV）；失联是运行状态，不影响设置合法性。
         if let Some(seg) = self.hdr.as_ref() {
             seg.validate().map_err(DocumentError::Hdr)?;
+        }
+        // V3-20：创意风格段严格校验（版本/顺序/参数/几何）；均与 HDR 段兼容。
+        if let Some(seg) = self.creative_style.as_ref() {
+            seg.validate().map_err(DocumentError::CreativeStyle)?;
         }
         // C21：镜头虚化段先严格校验（版本/字段），再谈旁路；未知版本即使全关也拒绝。
         if let Some(slot) = self.lens_blur.as_ref() {
@@ -1752,6 +1781,10 @@ impl EditDocument {
         if let Some(segment) = self.hdr.as_ref() {
             parts.extend(segment.canonical());
         }
+        // V3-20：创意风格段内容身份含完整顺序、关闭/零值、匹配解释与保护引用。
+        if let Some(segment) = self.creative_style.as_ref() {
+            parts.extend(segment.canonical());
+        }
         parts
     }
 
@@ -1849,6 +1882,7 @@ impl LegacyDocument {
     #[must_use]
     pub fn into_current(self) -> EditDocument {
         EditDocument {
+            creative_style: None,
             frame_extras: None,
             light_color: None,
             schema: DOCUMENT_SCHEMA_VERSION,
@@ -1946,6 +1980,7 @@ impl C06Document {
             portrait: None,
             refine: None,
             hdr: None,
+            creative_style: None,
         }
     }
 }
@@ -2034,6 +2069,7 @@ impl PreviousDocument {
             portrait: None,
             refine: None,
             hdr: None,
+            creative_style: None,
         }
     }
 }

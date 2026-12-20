@@ -675,6 +675,7 @@ fn v304_raw_develop_segment_flows_from_snapshot_to_backend_spec() {
         ..RawOverrides::default()
     };
     let snap = lumicraft_core::ImagingSnapshot {
+        creative_style: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -742,6 +743,7 @@ fn v3_07_snapshot_with_document_carries_frame_extras() {
         ..FrameExtras::default()
     };
     let doc = lumicraft_core::EditDocument {
+        creative_style: None,
         frame_extras: Some(extras.clone()),
         light_color: None,
         ..Default::default()
@@ -782,6 +784,7 @@ fn v3_08_snapshot_with_document_carries_light_color() {
         ..LightColorSegment::default()
     };
     let doc = lumicraft_core::EditDocument {
+        creative_style: None,
         light_color: Some(segment.clone()),
         ..Default::default()
     };

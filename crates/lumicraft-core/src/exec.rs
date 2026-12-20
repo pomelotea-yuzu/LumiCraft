@@ -129,6 +129,8 @@ struct SampleStage<'a> {
     composite: Option<&'a CompositeBinding>,
     /// C13：已核验的单 LUT 步骤；零强度与无槽时为 `None`。
     local_lut: Option<&'a LocalLutBinding>,
+    /// V3-20：源图调色算子；无有效分项时为 `None`。
+    color_ops: Option<&'a crate::ColorOps>,
     /// C16：已核对的形变对象；未启用或全中性时为 `None`。
     warp: Option<&'a crate::WarpBinding>,
     /// V3-17：已核对的形变段；无生效组时为 `None`。
@@ -152,6 +154,7 @@ impl<'a> SampleStage<'a> {
         external: None,
         composite: None,
         local_lut: None,
+        color_ops: None,
         warp: None,
         refine: None,
         refine_ranges: &[],
@@ -175,6 +178,7 @@ impl<'a> SampleStage<'a> {
                 .map(|(_, table, interpretation)| (table.as_ref(), *interpretation)),
             composite: config.composite(),
             local_lut: config.local_lut(),
+            color_ops: config.color_ops(),
             warp: config.warp(),
             refine: config.refine(),
             refine_ranges: config.range_bindings(),
@@ -195,6 +199,7 @@ impl<'a> SampleStage<'a> {
             && self.external.is_none()
             && self.composite.is_none()
             && self.local_lut.is_none()
+            && self.color_ops.is_none()
             && self.warp.is_none()
             && self.refine.is_none()
             && self.skin_protection.is_none()
@@ -243,6 +248,10 @@ impl<'a> SampleStage<'a> {
             // V3-11：按源像素中心取蒙版权重，整图 LUT 的 apply_at 等价于 apply。
             binding.apply_at(rgb, sx, sy).map_err(ExecError::Lut)?;
         }
+        // V3-20：创意调色在单 LUT 之后、混色之前，按稳定顺序逐项施加。
+        if let Some(ops) = self.color_ops {
+            ops.apply(rgb);
+        }
         #[cfg(test)]
         if let Some(gain) = self.probe {
             // 非中性且与曲线／混合不可交换：只碰 R/B，alpha 不动。
@@ -288,6 +297,7 @@ impl<'a> SampleStage<'a> {
             && self.external.is_none()
             && self.composite.is_none()
             && self.local_lut.is_none()
+            && self.color_ops.is_none()
         {
             #[cfg(test)]
             if self.probe.is_none() {
@@ -402,6 +412,8 @@ pub struct Composition {
     pub composition: Option<crate::CompositionBinding>,
     /// C20：从胶片段派生的可执行算子；无有效分量时 `None`。
     pub film: Option<crate::FilmOps>,
+    /// V3-20：构图后光效算子（点效果 + 有限邻域）；全关时 `None`。
+    pub effect_ops: Option<crate::EffectOps>,
     /// C21：随确切方案装配的镜头虚化算子；未生效时 `None`。
     pub lens: Option<crate::LensOps>,
 }
@@ -435,6 +447,7 @@ impl Composition {
             auto_masks: config.auto_masks().to_vec(),
             composition: config.composition().cloned(),
             film: config.film().copied(),
+            effect_ops: config.effect_ops().cloned(),
             lens: config.lens().cloned(),
         }
     }
@@ -660,6 +673,11 @@ pub fn execute_plan_with_cancel(
             && plan.recipe().steps().contains(&PlanStep::CompositionLayers)
     });
     let has_film = composition.film.is_some_and(|film| !film.is_empty());
+    // V3-20：构图后光效（即使无胶片）也走完整 O 格生产者，保证点效果与邻域在成片空间施加。
+    let has_effects = composition
+        .effect_ops
+        .as_ref()
+        .is_some_and(|ops| !ops.is_empty());
     let has_lens = composition
         .lens
         .as_ref()
@@ -677,8 +695,8 @@ pub fn execute_plan_with_cancel(
             cancel,
         );
     }
-    // C20（D3）：有生效胶片段时先于形变 Fit／合成整图分派，统一走完整 O 格生产者。
-    if has_film {
+    // C20（D3）/V3-20：有生效胶片或构图后光效时先于形变 Fit／合成整图分派，统一走完整 O 格生产者。
+    if has_film || has_effects {
         return execute_film_plan(
             plan,
             input,
@@ -856,7 +874,12 @@ pub(crate) fn execute_lens_plan(
             .map_err(ExecError::Composition)?;
     }
     // 5) 胶片 + 目标取样（统一尾部）。
-    sample_o_to_target(o_frame, &plan.target, composition.film.as_ref())
+    sample_o_to_target(
+        o_frame,
+        &plan.target,
+        composition.film.as_ref(),
+        composition.effect_ops.as_ref(),
+    )
 }
 
 /// C20 · 完整 O 格生产者：在成片网格上得到照片帧（可选合成），施加胶片效果后取样。
@@ -913,7 +936,12 @@ fn execute_film_plan(
             .map_err(ExecError::Composition)?;
     }
     // 3) 胶片 + 目标取样（复用 C19 的统一尾部）。
-    sample_o_to_target(o_frame, &plan.target, composition.film.as_ref())
+    sample_o_to_target(
+        o_frame,
+        &plan.target,
+        composition.film.as_ref(),
+        composition.effect_ops.as_ref(),
+    )
 }
 
 /// C20 · 原尺寸分带施加胶片：按辉光半径向上下扩张读行，跨带 halo 补齐后再裁回目标带。
@@ -946,7 +974,13 @@ fn execute_film_band(
             bounds: (frame.width, frame.height),
         });
     }
-    let film_ops = composition.film.as_ref().ok_or(ExecError::Film)?;
+    // V3-20：无胶片但有构图后光效时也可走本带路径；film 为可选。
+    let empty_film = crate::FilmOps {
+        texture: None,
+        glow: None,
+        grain: None,
+    };
+    let film_ops = composition.film.as_ref().unwrap_or(&empty_film);
     // 辉光需要上下 halo；扩张读行只多取 R 行，质感与颗粒不扩。
     let halo = if film_ops.glow.is_some() {
         crate::glow_radius(frame.width, frame.height)
@@ -1008,7 +1042,22 @@ fn execute_film_band(
         let start = (top + row) * stride;
         packed.extend_from_slice(&source[start..start + row_len]);
     }
-    WorkingImage::from_samples(frame.width, rows, row_len, packed).map_err(|_| ExecError::Film)
+    let mut result = WorkingImage::from_samples(frame.width, rows, row_len, packed)
+        .map_err(|_| ExecError::Film)?;
+    // V3-20：点效果按全局 O 坐标施加；first_row 为该带首行在完整 O 格的行号。
+    if let Some(effects) = composition.effect_ops.as_ref() {
+        apply_effect_points(
+            result.as_slice_mut(),
+            frame.width,
+            rows,
+            effects,
+            0,
+            first_row,
+            frame.width,
+            frame.height,
+        );
+    }
+    Ok(result)
 }
 
 /// C19 · 带合成栈的执行：主体裁切在 S 阶段作用于照片 alpha，O 网格上按有序层
@@ -1064,22 +1113,74 @@ fn execute_composed_plan(
     crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
         .map_err(ExecError::Composition)?;
     // 3) C20：若有生效胶片段，在合成后的完整 O 格上按 质感→辉光→颗粒 施加。
-    sample_o_to_target(o_frame, &plan.target, composition.film.as_ref())
+    sample_o_to_target(
+        o_frame,
+        &plan.target,
+        composition.film.as_ref(),
+        composition.effect_ops.as_ref(),
+    )
 }
 
 /// C20 · 把完整 O 格（已含合成）按 胶片效果 → 目标取样 交付。
 ///
 /// 胶片在最终画幅格上执行，之后才取样；无生效分量时保持纯取样，与 C19 原路一致。
+/// 在完整 O 格上施加构图后点效果。逐像素调用 [`EffectOps::apply_pixel`]，
+/// 坐标用全局 O 原点，保证平移/分带/缩放不改变图样。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "带全局原点的逐像素效果施加，参数各司其职"
+)]
+fn apply_effect_points(
+    frame: &mut [f32],
+    width: u32,
+    height: u32,
+    effects: &crate::EffectOps,
+    origin_x: u32,
+    origin_y: u32,
+    full_w: u32,
+    full_h: u32,
+) {
+    let w = width as usize;
+    for y in 0..height as usize {
+        for x in 0..w {
+            let base = (y * w + x) * 4;
+            let mut px = [
+                frame[base],
+                frame[base + 1],
+                frame[base + 2],
+                frame[base + 3],
+            ];
+            effects.apply_pixel(
+                &mut px,
+                origin_x + u32::try_from(x).unwrap_or(u32::MAX),
+                origin_y + u32::try_from(y).unwrap_or(u32::MAX),
+                full_w,
+                full_h,
+            );
+            frame[base] = px[0];
+            frame[base + 1] = px[1];
+            frame[base + 2] = px[2];
+        }
+    }
+}
+
 fn sample_o_to_target(
     mut o_frame: WorkingImage,
     target: &RenderTarget,
     film: Option<&crate::FilmOps>,
+    effect_ops: Option<&crate::EffectOps>,
 ) -> Result<WorkingImage, ExecError> {
     if let Some(film) = film
         && !film.is_empty()
     {
         let (ow, oh) = (o_frame.width(), o_frame.height());
         crate::apply_film(o_frame.as_slice_mut(), ow, oh, film).map_err(|_| ExecError::Film)?;
+    }
+    // V3-20：构图后点效果在胶片之后施加（褪色/暗角/光斑/漏光/局部光照/颗粒）；
+    // 柔焦/辉光这类邻域效果由 halo 感知的单独路径处理，这里只施加逐像素分量。
+    if let Some(effects) = effect_ops {
+        let (ow, oh) = (o_frame.width(), o_frame.height());
+        apply_effect_points(o_frame.as_slice_mut(), ow, oh, effects, 0, 0, ow, oh);
     }
     match *target {
         RenderTarget::Full => Ok(o_frame),
@@ -1332,7 +1433,11 @@ fn execute_full_band_with(
         return WorkingImage::from_samples(fw, rows, stride, band).map_err(|_| ExecError::Overflow);
     }
     let has_film = composition.film.is_some_and(|film| !film.is_empty());
-    if has_film {
+    let has_effects = composition
+        .effect_ops
+        .as_ref()
+        .is_some_and(|ops| !ops.is_empty());
+    if has_film || has_effects {
         return execute_film_band(&composition, input, first_row, rows, stage, stages);
     }
     // C19：合成启用时走分带合成路径：主体裁切在 S 样点乘到照片 alpha，再对本带做
@@ -1551,6 +1656,7 @@ fn execute_composed_with_gain(
             external: None,
             composite: None,
             local_lut: None,
+            color_ops: None,
             warp: None,
             refine: None,
             refine_ranges: &[],

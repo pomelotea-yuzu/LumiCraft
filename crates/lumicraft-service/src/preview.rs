@@ -692,6 +692,7 @@ mod tests {
     /// 票据现在自带冻结的成像输入，测试里给一份最小快照。
     fn snap() -> lumicraft_core::ImagingSnapshot {
         lumicraft_core::ImagingSnapshot {
+            creative_style: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,

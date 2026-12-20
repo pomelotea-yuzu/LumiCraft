@@ -36,6 +36,7 @@ fn versions() -> ImageVersions {
 /// 一个含人物区（供形变绑定上游核对）的快照。
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
+        creative_style: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

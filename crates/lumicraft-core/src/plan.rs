@@ -130,9 +130,11 @@ impl ImageVersions {
                 | crate::REFINE_ENGINE_VERSION
                 | crate::PREVIOUS_REFINE_ENGINE_VERSION
                 | crate::HDR_ENGINE_VERSION
+                | crate::CREATIVE_STYLE_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && (!self.source_interpretation.contains(":hdr-")
-                || self.engine == crate::HDR_ENGINE_VERSION)
+                || self.engine == crate::HDR_ENGINE_VERSION
+                || self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
     }
@@ -213,6 +215,9 @@ impl ImageVersions {
                 crate::REFINE_ENGINE_VERSION | crate::PREVIOUS_REFINE_ENGINE_VERSION
             ),
             crate::HDR_DOCUMENT_SCHEMA_VERSION => self.engine == crate::HDR_ENGINE_VERSION,
+            crate::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -224,7 +229,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.hdr.is_some() {
+            if document.creative_style.is_some() {
+                crate::CREATIVE_STYLE_ENGINE_VERSION.to_string()
+            } else if document.hdr.is_some() {
                 crate::HDR_ENGINE_VERSION.to_string()
             } else if let Some(segment) = &document.refine {
                 if segment.version == 1 {
@@ -359,6 +366,9 @@ pub struct ImagingSnapshot {
     /// V3-19：HDR 段（冻结输入解释 + 高光）。生效高光进成像身份，不进显影键；
     /// 输入分支与规则进 `versions.source_interpretation`，从而影响底图缓存键。
     pub hdr: Option<crate::HdrSegment>,
+    /// V3-20：创意风格段（可换序调色、固定序光效与匹配映射）。生效分项进成像身份与块键，
+    /// 不进显影键；参考路径/像素/缓存/试用态不进快照。对象由服务按引用绑定。
+    pub creative_style: Option<crate::CreativeStyleSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -558,6 +568,12 @@ pub enum PlanStep {
     FilmGlow,
     /// C20：完整 O 格上的确定性颗粒（原片指纹 + O 坐标）。
     FilmGrain,
+    /// V3-20：源图调色（渐变/双色调/选择性/分区/胶片色调/参考匹配），按稳定顺序在
+    /// 单 LUT 之后、混色之前执行。每步为有界代理差值回写，逐像素。
+    CreativeColor,
+    /// V3-20：构图后光效（褪色/暗角/光斑/漏光/局部光照/柔焦/辉光/颗粒扩展），
+    /// 在 C20 胶片之后、取样输出之前。点效果逐像素，柔焦/辉光为有限邻域。
+    CreativeEffects,
     /// 测试专用：曲线之后、颜色混合之前的非中性色彩步骤。生产构建没有这个变体。
     #[cfg(test)]
     SyntheticProbe { gain: f32 },
@@ -606,6 +622,8 @@ impl PlanStep {
             Self::FilmTexture => "film.texture",
             Self::FilmGlow => "film.glow",
             Self::FilmGrain => "film.grain",
+            Self::CreativeColor => "creative.color",
+            Self::CreativeEffects => "creative.effects",
             #[cfg(test)]
             Self::SyntheticProbe { .. } => "test.synthetic_probe",
         }
@@ -653,6 +671,7 @@ pub struct StepContract {
 impl PlanStep {
     /// 本步骤的注册契约。阶段名沿用 `stage()`，保证诊断与执行同源。
     #[must_use]
+    #[allow(clippy::too_many_lines, reason = "逐步骤固定契约表，拆开反丢对应关系")]
     pub const fn contract(self) -> StepContract {
         let domain = "working.linear.rgba.f32";
         let (dependency, footprint, uses_temp, cancel) = match self {
@@ -733,6 +752,9 @@ impl PlanStep {
             Self::FilmTexture => ("none", FootprintKind::PerPixel, false, "block"),
             Self::FilmGlow => ("none", FootprintKind::FiniteNeighborhood, true, "block"),
             Self::FilmGrain => ("none", FootprintKind::PerPixel, false, "block"),
+            Self::CreativeColor => ("none", FootprintKind::PerPixel, false, "block"),
+            // V3-20：柔焦/辉光为有限邻域，需从后往前扩展邻域（设计 §5）。
+            Self::CreativeEffects => ("none", FootprintKind::FiniteNeighborhood, true, "block"),
             #[cfg(test)]
             Self::SyntheticProbe { .. } => ("none", FootprintKind::PerPixel, false, "block"),
         };
@@ -995,6 +1017,7 @@ impl ImagingSnapshot {
                 | crate::REFINE_ENGINE_VERSION
                 | crate::PREVIOUS_REFINE_ENGINE_VERSION
                 | crate::HDR_ENGINE_VERSION
+                | crate::CREATIVE_STYLE_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1104,6 +1127,12 @@ impl ImagingSnapshot {
         if let Some(segment) = self.hdr.as_ref() {
             parts.extend(segment.imaging_canonical_parts());
         }
+        // V3-20：创意风格段只把生效分项与完整有效顺序计入成像身份；关闭/零值不击穿。
+        if let Some(segment) = self.creative_style.as_ref()
+            && segment.is_effective()
+        {
+            parts.extend(segment.imaging_canonical());
+        }
         parts.push("curves".to_string());
         parts.push(canonical_curves(&self.curves));
         parts.push("color_mix".to_string());
@@ -1172,6 +1201,7 @@ impl ImagingSnapshot {
         snapshot.lens_blur = None;
         snapshot.light_color = None;
         snapshot.refine = None;
+        snapshot.creative_style = None;
         snapshot
     }
 
@@ -1716,6 +1746,10 @@ pub struct ImageRecipe {
     composition: Option<crate::CompositionBinding>,
     /// C20：从快照胶片段派生的可执行算子（含颗粒种子）；无有效分量时 `None`。
     pub(crate) film: Option<crate::FilmOps>,
+    /// V3-20：从快照创意风格段派生的源图调色算子；无有效分项时 `None`。
+    pub(crate) color_ops: Option<crate::ColorOps>,
+    /// V3-20：从创意风格段+胶片扩展派生的构图后光效算子；全关时 `None`。
+    pub(crate) effect_ops: Option<crate::EffectOps>,
     /// C21：随确切方案装配的镜头虚化算子（深度栅格 + 焦点/强度）；生效时才装配。
     pub(crate) lens: Option<crate::LensOps>,
     #[cfg(test)]
