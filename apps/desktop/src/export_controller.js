@@ -2,6 +2,14 @@
 // pendingExport / manifest / 意图号只属于本控制器；页面只提供只读上下文快照。
 // 原生选址期间的迟到回执先核对原意图，才能碰 UI 或发命令。
 import {
+  findExportPreset,
+  loadExportPresets,
+  removeExportPreset,
+  saveExportPresets,
+  upsertExportPreset,
+} from "./export_presets.js";
+import {
+  buildEncodeSpec,
   buildExportOptions,
   buildExportRequest,
   buildManifestExportRequest,
@@ -212,7 +220,8 @@ export function createExportController({
       return;
     }
     try {
-      const bytes = await invoke("prod_export_preview", { originalSize: size === "original", maxLongEdge });
+      const encode = buildEncodeSpec(pendingExport?.format ?? "png");
+      const bytes = await invoke("prod_export_preview", { originalSize: size === "original", maxLongEdge, encode });
       if (token !== previewToken || el.dialog.hidden) return; // 迟到/已关：丢弃
       const blob = new Blob([bytes], { type: "image/png" });
       const url = URL.createObjectURL(blob);
@@ -248,6 +257,7 @@ export function createExportController({
   function openExportDialog() {
     try {
       if (pendingExport) retireIntent();
+      refreshPresetList();
       const context = readExportContext();
       if (!context.sessionToken) throw new Error("service.session.none");
       const captured = openExportContext(context);
@@ -474,12 +484,120 @@ export function createExportController({
     doc.getElementById("export-open")?.focus?.();
   }
 
+  // V3-18/2.6：本机导出预设。持久化失败只影响跨会话保留，不影响本次出片。
+  function presetStorage() {
+    return doc.defaultView?.localStorage ?? null;
+  }
+
+  function refreshPresetList() {
+    const select = doc.getElementById("export-preset-list");
+    if (!select || typeof doc.createElement !== "function") return;
+    const presets = loadExportPresets(presetStorage());
+    const keep = select.value;
+    select.innerHTML = "";
+    const empty = doc.createElement("option");
+    empty.value = "";
+    empty.textContent = "未选择";
+    select.appendChild(empty);
+    for (const p of presets) {
+      const opt = doc.createElement("option");
+      opt.value = p.name;
+      opt.textContent = p.name;
+      select.appendChild(opt);
+    }
+    select.value = presets.some((p) => p.name === keep) ? keep : "";
+  }
+
+  function applyPreset() {
+    const name = doc.getElementById("export-preset-list")?.value ?? "";
+    const settings = findExportPreset(loadExportPresets(presetStorage()), name);
+    if (!settings) {
+      status("先选择一个导出预设");
+      return;
+    }
+    const setRadio = (group, value) => {
+      // 显式清同组：真实 radio 会自动互斥，桩与无障碍替身不一定，这里保证唯一选中。
+      for (const node of doc.querySelectorAll(`input[name="${group}"]`) ?? []) {
+        node.checked = node.value === value;
+      }
+    };
+    setRadio("export-format", settings.format);
+    setRadio("export-size", settings.size);
+    const edge = doc.getElementById("export-max-edge");
+    if (edge) edge.value = settings.maxEdge ?? "";
+    // 命名与隐私：按预设填回控件（无控件时忽略，不影响出片）。
+    const naming = settings.naming ?? {};
+    setRadio("export-naming", naming.mode ?? "original");
+    const prefix = doc.getElementById("export-naming-prefix");
+    if (prefix) prefix.value = naming.prefix ?? "";
+    for (const [id, tag] of [
+      ["export-privacy-shutter", "shutter"],
+      ["export-privacy-aperture", "aperture"],
+      ["export-privacy-iso", "iso"],
+      ["export-privacy-focal", "focalLength"],
+    ]) {
+      const node = doc.getElementById(id);
+      if (node) node.checked = (settings.privacyKeep ?? []).includes(tag);
+    }
+    if (pendingExport) pendingExport.format = settings.format ?? "png";
+    updateNote?.();
+    status(`已应用导出预设：${name}`);
+  }
+
+  function currentPresetSettings() {
+    const options = buildExportOptions({
+      radio: (name) => radioValue(name),
+      value: (id) => doc.getElementById(id)?.value ?? "",
+      checked: (id) => doc.getElementById(id)?.checked === true,
+    });
+    const size = radioValue("export-size", "original");
+    const edge = doc.getElementById("export-max-edge")?.value ?? "";
+    return {
+      format: radioValue("export-format", "png"),
+      size,
+      maxEdge: edge,
+      ...buildEncodeSpec(radioValue("export-format", "png")),
+      naming: options.naming,
+      privacyKeep: options.privacy?.keep ?? [],
+    };
+  }
+
+  function savePreset() {
+    const input = doc.getElementById("export-preset-name");
+    const name = (input?.value ?? "").trim() || doc.getElementById("export-preset-list")?.value || "";
+    if (!name) {
+      status("请先输入预设名");
+      return;
+    }
+    const presets = upsertExportPreset(loadExportPresets(presetStorage()), name, currentPresetSettings());
+    saveExportPresets(presets, presetStorage());
+    refreshPresetList();
+    const select = doc.getElementById("export-preset-list");
+    if (select) select.value = name;
+    status(`已保存导出预设：${name}`);
+  }
+
+  function deletePreset() {
+    const name = doc.getElementById("export-preset-list")?.value ?? "";
+    if (!name) {
+      status("先选择一个导出预设");
+      return;
+    }
+    const presets = removeExportPreset(loadExportPresets(presetStorage()), name);
+    saveExportPresets(presets, presetStorage());
+    refreshPresetList();
+    status(`已删除导出预设：${name}`);
+  }
+
   function bindButtons() {
     if (buttonsBound) return;
     buttonsBound = true;
     doc.getElementById("export-open").addEventListener("click", openExportDialog);
     doc.getElementById("export-cancel").addEventListener("click", closeDialog);
     doc.getElementById("export-dismiss")?.addEventListener("click", closeDialog);
+    doc.getElementById("export-preset-apply")?.addEventListener("click", applyPreset);
+    doc.getElementById("export-preset-save")?.addEventListener("click", savePreset);
+    doc.getElementById("export-preset-delete")?.addEventListener("click", deletePreset);
     bindRadio("export-scope", () => {
       // UI03 D3：改范围才重取清单，但同一面板保留已选目录。
       const keepDir = pendingExport?.chosenDir ?? null;

@@ -99,6 +99,19 @@ export function buildExportOptions(read) {
   return { naming, privacy: { keep } };
 }
 
+/** V3-18：按格式构造成片预览规格。色彩本轮固定 sRGB（面板无色彩选择前）。 */
+export function buildEncodeSpec(format) {
+  const keepAlpha = ["png", "tiff", "webp"].includes(format);
+  return {
+    format,
+    depth: "eight",
+    color: "srgb",
+    background: keepAlpha ? "keepAlpha" : "linearWhite",
+    quality: 92,
+    compression: 6,
+  };
+}
+
 /** V3-10：长边输入优先于固定档位；空值保留原 size。 */
 export function resolveExportSize(size, maxEdgeInput) {
   const text = String(maxEdgeInput ?? "").trim();

@@ -24,6 +24,13 @@ impl EditorService {
         {
             return Err(ServiceError::Fault("export.size.invalid"));
         }
+        // V3-18/2.3：格式不支持写回拍摄参数而用户要求保留时，明确拒绝，
+        // 不静默丢弃已勾选的隐私字段（审阅 R1「预检区分格式无法写入」）。
+        if req.privacy.as_ref().is_some_and(|p| !p.keep.is_empty())
+            && !lumicraft_io::capability(req.format.encode_format()).exif_write
+        {
+            return Err(ServiceError::Fault("export.privacy.unsupported"));
+        }
         // C22 D4/R18：退出意图先赢则拒绝新票；与装批短仲裁共用同一状态。
         self.require_exit_admission()?;
         if !matches!(req.scope, ExportScope::Current) {

@@ -77,6 +77,7 @@ impl EncodeFormat {
 
 /// 成片位深。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ColorDepth {
     Eight,
     Sixteen,
@@ -193,6 +194,8 @@ pub struct CodecCapability {
     pub quality: bool,
     /// 是否有损压缩之外的压缩级别可调（PNG）。
     pub compression: bool,
+    /// 是否支持写回四项拍摄参数白名单（本轮 JPEG/PNG 已验证，其余未接）。
+    pub exif_write: bool,
     /// 已知硬上限，0 表示平台相关、由预检另报。
     pub max_dimension: u32,
     /// 未开放能力或平台限制的说明，空串表示本轮无限制。
@@ -217,6 +220,7 @@ pub fn capability(format: EncodeFormat) -> CodecCapability {
             backgrounds: WHITE_ALPHA,
             quality: false,
             compression: true,
+            exif_write: true,
             max_dimension: 100_000,
             note: "",
         },
@@ -227,6 +231,7 @@ pub fn capability(format: EncodeFormat) -> CodecCapability {
             backgrounds: WHITE,
             quality: true,
             compression: false,
+            exif_write: true,
             max_dimension: 65_535,
             note: "",
         },
@@ -237,6 +242,7 @@ pub fn capability(format: EncodeFormat) -> CodecCapability {
             backgrounds: WHITE_ALPHA,
             quality: false,
             compression: false,
+            exif_write: false,
             max_dimension: 100_000,
             note: "单页分条无压缩 RGB(A)；复用旧 16 位三通道读入",
         },
@@ -247,6 +253,7 @@ pub fn capability(format: EncodeFormat) -> CodecCapability {
             backgrounds: WHITE,
             quality: true,
             compression: false,
+            exif_write: false,
             max_dimension: 8_192,
             note: "系统 Image I/O；Display P3 待独立回读证实",
         },
@@ -257,6 +264,7 @@ pub fn capability(format: EncodeFormat) -> CodecCapability {
             backgrounds: WHITE_ALPHA,
             quality: true,
             compression: false,
+            exif_write: false,
             max_dimension: 16_383,
             note: "系统只读，独立编码库写入；Display P3 待独立回读证实",
         },
@@ -267,6 +275,7 @@ pub fn capability(format: EncodeFormat) -> CodecCapability {
             backgrounds: WHITE,
             quality: true,
             compression: false,
+            exif_write: false,
             max_dimension: 8_192,
             note: "系统 Image I/O；Display P3 与透明待独立回读证实",
         },
@@ -588,5 +597,22 @@ mod tests {
             Err(SpecError::Overflow)
         );
         assert_eq!(check_dimension(EncodeFormat::Png, (50_000, 1)), Ok(()));
+    }
+    #[test]
+    fn v318_encode_spec_json_contract_matches_frontend() {
+        // 前端 buildEncodeSpec 用 camelCase 字段 + 小写枚举名，必须与 IO serde 一致。
+        let json = r#"{"format":"png","depth":"eight","color":"srgb","background":"keepAlpha","quality":92,"compression":6}"#;
+        let spec: EncodeSpec = serde_json::from_str(json).expect("解析前端规格");
+        assert_eq!(spec.format, EncodeFormat::Png);
+        assert_eq!(spec.depth, ColorDepth::Eight);
+        assert_eq!(spec.color, OutputColor::Srgb);
+        assert_eq!(spec.background, Background::KeepAlpha);
+        assert_eq!(spec.quality, 92);
+        assert_eq!(spec.compression, 6);
+        // P3 + 白底也要能往返。
+        let json2 = r#"{"format":"jpeg","depth":"eight","color":"displayP3","background":"linearWhite","quality":90,"compression":6}"#;
+        let spec2: EncodeSpec = serde_json::from_str(json2).expect("解析 P3 规格");
+        assert_eq!(spec2.color, OutputColor::DisplayP3);
+        assert_eq!(spec2.background, Background::LinearWhite);
     }
 }

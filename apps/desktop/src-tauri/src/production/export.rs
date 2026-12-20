@@ -391,6 +391,7 @@ pub async fn prod_export_preview(
     state: State<'_, ProdState>,
     original_size: bool,
     max_long_edge: Option<u32>,
+    encode: Option<lumicraft_io::EncodeSpec>,
 ) -> Result<tauri::ipc::Response, String> {
     use lumicraft_service::batch_export::OutputSize;
     let size = max_long_edge.map_or(
@@ -403,7 +404,11 @@ pub async fn prod_export_preview(
     );
     let service = state.service.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let pixels = service.export_preview_for_size(size)?;
+        // V3-18：按目标色与背景量化预览像素；编码仍是 PNG（浏览器无法直接显示成片容器）。
+        let pixels = match encode.as_ref() {
+            Some(spec) => service.export_preview_with_spec(size, spec)?,
+            None => service.export_preview_for_size(size)?,
+        };
         Ok(tauri::ipc::Response::new(lumicraft_io::encode_png(
             &pixels,
         )?))

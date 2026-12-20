@@ -101,6 +101,38 @@ impl EditorService {
             revision,
             size.normalize().render_target(),
             &[],
+            None,
+        )
+    }
+
+    /// V3-18：按成片目标色与背景生成预览像素（供面板查看所选行的实际色彩/透明规则）。
+    ///
+    /// 尺寸与成像走同一确认文档与成片配方；有损容器不模拟压缩，仅像素与色彩按目标量化。
+    ///
+    /// # Errors
+    ///
+    /// 没有会话、存在未确认草稿，或来源、绑定和渲染不可用。
+    pub fn export_preview_with_spec(
+        &self,
+        size: crate::batch_export::OutputSize,
+        spec: &lumicraft_io::EncodeSpec,
+    ) -> Result<lumicraft_io::Srgb8, ServiceError> {
+        let (session, document, revision) = {
+            let state = lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.has_draft() {
+                return Err(ServiceError::Fault("export_preview_unconfirmed"));
+            }
+            (session, ledger.confirmed().clone(), ledger.revision())
+        };
+        self.render_document_preview(
+            &session,
+            &document,
+            revision,
+            size.normalize().render_target(),
+            &[],
+            Some(spec),
         )
     }
 
@@ -111,6 +143,7 @@ impl EditorService {
         revision: u64,
         target: RenderTarget,
         staged: &[crate::archive::StoredRangeObject],
+        encode_spec: Option<&lumicraft_io::EncodeSpec>,
     ) -> Result<lumicraft_io::Srgb8, ServiceError> {
         let _permit = self.admit_task(
             TaskClass::Interactive,
@@ -187,7 +220,13 @@ impl EditorService {
         let _rgba = self
             .budget
             .try_acquire(BudgetKind::PreviewFrame, frame_bytes)?;
-        Ok(to_srgb8(&rendered.image, lumicraft_io::AlphaHandling::Keep))
+        // V3-18：成片预览按目标色与背景量化，与出片共用成像配方；未指定时沿用
+        // 旧的 sRGB + 保留透明（浏览器预览的既有行为逐字节不变）。
+        let alpha = encode_spec.map_or(lumicraft_io::AlphaHandling::Keep, |s| s.background.alpha());
+        Ok(match encode_spec.map(|s| s.color) {
+            Some(lumicraft_io::OutputColor::DisplayP3) => to_display_p3_8(&rendered.image, alpha),
+            _ => to_srgb8(&rendered.image, alpha),
+        })
     }
 
     /// 按已发布视图登记一次预览请求：预览本身**不写视图**。

@@ -119,6 +119,10 @@ fn quantize_8bit(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "V3-18 整帧路径显式接收预算与编码规格，避免隐藏状态"
+)]
 fn write_full_export(
     format: OutputFormat,
     selected: Option<&lumicraft_io::EncodeSpec>,
@@ -126,10 +130,17 @@ fn write_full_export(
     size: (u32, u32, u32),
     target_file: &mut Staged,
     faults: Faults,
+    budget: &crate::ResourceBudget,
 ) -> Result<u64, ServiceError> {
     use lumicraft_core::WorkingImage;
     let (width, height, band_rows) = size;
     source.check_size(width, height)?;
+    // 整帧工作缓冲按图幅保守申领，与其余导出互斥；低预算下拒绝分配而非超限。
+    let full_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|n| n.checked_mul(16))
+        .ok_or(ServiceError::Budget("encode_overflow"))?;
+    let _full_lease = budget.try_acquire(BudgetKind::Encode, full_bytes)?;
     let mut full =
         WorkingImage::zeros(width, height).map_err(|_| ServiceError::Budget("encode_overflow"))?;
     let band = band_rows.max(1);
@@ -152,6 +163,7 @@ fn write_full_export(
     let srgb = quantize_8bit(&full, format, selected);
     let encoded = encode_frozen_fmt(&srgb, format, selected)?;
     let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    let _encoded_lease = budget.try_acquire(BudgetKind::Encode, len)?;
     target_file.write(&encoded, &faults)?;
     Ok(len)
 }
@@ -1059,9 +1071,15 @@ impl EditorService {
             | OutputFormat::Tiff
             | OutputFormat::Heic
             | OutputFormat::Webp
-            | OutputFormat::Avif => {
-                write_full_export(format, selected, source, size, target_file, faults)
-            }
+            | OutputFormat::Avif => write_full_export(
+                format,
+                selected,
+                source,
+                size,
+                target_file,
+                faults,
+                &self.budget,
+            ),
         }
     }
 

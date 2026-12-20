@@ -67,6 +67,9 @@ function harness(reconcileItems = []) {
           this.counts[type] = (this.counts[type] ?? 0) + 1;
         },
         replaceChildren() { this.textContent = ""; },
+        appendChild() {},
+        innerHTML: "",
+        value: "",
         fire(type) { this.handlers[type]?.(); },
       });
     }
@@ -75,11 +78,23 @@ function harness(reconcileItems = []) {
   for (const match of html.matchAll(/id="([^"]+)"/g)) element(match[1]);
   const doc = {
     getElementById: element,
+    createElement(tag) {
+      return { tag, value: "", textContent: "", checked: false, appendChild() {} };
+    },
+    defaultView: {
+      localStorage: {
+        _map: new Map(),
+        getItem(k) { return this._map.get(k) ?? null; },
+        setItem(k, v) { this._map.set(k, v); },
+      },
+    },
     querySelector(selector) {
       const name = selector.match(/name="([^"]+)"/)?.[1];
       const group = radios.get(name);
       if (!group) return null;
-      return selector.includes(":checked") ? group.find((node) => node.checked) ?? null : group[0] ?? null;
+      if (selector.includes(":checked")) return group.find((node) => node.checked) ?? null;
+      const wanted = selector.match(/value="([^"]+)"/)?.[1];
+      return (wanted ? group.find((node) => node.value === wanted) : null) ?? group[0] ?? null;
     },
     querySelectorAll(selector) {
       const name = selector.match(/name="([^"]+)"/)?.[1];
@@ -337,4 +352,27 @@ test("V3-18 导出面板提供六种格式", () => {
   for (const format of ["png", "jpeg", "tiff", "heic", "webp", "avif"]) {
     assert.ok(values.includes(format), `导出格式应含 ${format}`);
   }
+});
+
+test("V3-18 导出预设保存后应用可恢复格式与尺寸", () => {
+  const h = harness();
+  h.controller.bindButtons();
+  h.controller.openExportDialog();
+  h.choose("export-format", "webp");
+  h.choose("export-size", "fit2048");
+  // 保存为命名预设。
+  h.elements.get("export-preset-name").value = "网页交付";
+  h.elements.get("export-preset-save").fire("click");
+  // 改到另一格式/尺寸，再应用预设恢复。
+  h.choose("export-format", "jpeg");
+  h.choose("export-size", "original");
+  h.elements.get("export-preset-list").value = "网页交付";
+  h.elements.get("export-preset-apply").fire("click");
+  const fmt = h.radios.get("export-format").find((n) => n.checked);
+  const size = h.radios.get("export-size").find((n) => n.checked);
+  assert.equal(fmt?.value, "webp", "应用预设应恢复格式");
+  assert.equal(size?.value, "fit2048", "应用预设应恢复尺寸");
+  // 删除后列表为空。
+  h.elements.get("export-preset-delete").fire("click");
+  assert.equal(h.elements.get("export-preset-list").value, "");
 });

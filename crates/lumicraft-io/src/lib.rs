@@ -33,6 +33,8 @@ pub mod tiff;
 /// V3-18 · 单页 TIFF 成片编码（8/16 位 RGB(A)）。
 pub mod tiff_encode;
 pub mod verify;
+/// V3-18 · 文字水印覆盖图与合成。
+pub mod watermark;
 /// V3-18 · WebP 成片编码（有损质量 + ICCP 色彩声明）。
 pub mod webp_encode;
 
@@ -94,6 +96,9 @@ pub use source::{
 pub use thumbnail::{THUMBNAIL_MAX_EDGE, thumbnail_png, thumbnail_png_from_verified};
 pub use tiff_encode::{encode_tiff_8, encode_tiff_16};
 pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
+pub use watermark::{
+    WatermarkCorner, WatermarkMask, WatermarkSpec, compose_watermark, render_watermark,
+};
 pub use webp_encode::encode_webp;
 
 /// 支持的输出格式。C03 的候选只有 JPEG／PNG，其余保留给后续切片。
