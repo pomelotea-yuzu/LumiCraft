@@ -181,7 +181,7 @@ pub fn prod_export_manifest(
 ) -> Result<serde_json::Value, String> {
     let manifest = state
         .service
-        .prepare_export_manifest(&req)
+        .prepare_desktop_export_manifest(&req)
         .map_err(|e| state.fail(e))?;
     serde_json::to_value(manifest).map_err(|_| state.fail(ServiceError::Fault("manifest.wire")))
 }
@@ -192,19 +192,86 @@ pub fn prod_export_manifest_cancel(state: State<'_, ProdState>, intent: u64) {
     state.service.cancel_export_manifest(intent);
 }
 
+#[tauri::command]
+pub async fn prod_export_preflight(
+    state: State<'_, ProdState>,
+    req: lumicraft_service::batch_export::BatchExportRequest,
+    output: lumicraft_service::export_finish::OutputOptions,
+    named_set: Option<lumicraft_service::export_preflight::NamedExportSet>,
+) -> Result<lumicraft_service::export_preflight::ExportReview, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        service.prepare_output_review(&req, &output, named_set.as_ref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| state.fail(error))
+}
+
+#[tauri::command]
+pub fn prod_export_capabilities() -> serde_json::Value {
+    serde_json::Value::Array(lumicraft_io::output_spec::capabilities().iter().map(|cap| {
+        json!({
+            "format": cap.format, "depths": cap.depths, "colors": cap.colors,
+            "backgrounds": cap.backgrounds, "quality": cap.quality, "compression": cap.compression,
+            "exif": cap.exif_write, "note": cap.note,
+            "available": lumicraft_io::output_spec::encoder_available(cap.format),
+        })
+    }).collect())
+}
+
+#[tauri::command]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each IPC field maps directly to the service row preview"
+)]
+pub async fn prod_export_row_preview(
+    state: State<'_, ProdState>,
+    manifest_id: Option<u64>,
+    photo_id: String,
+    revision: u64,
+    size: lumicraft_service::batch_export::OutputSize,
+    output: lumicraft_service::export_finish::OutputOptions,
+    named_set: Option<lumicraft_service::export_preflight::NamedExportSet>,
+    view: lumicraft_service::export_preflight::PreviewView,
+) -> Result<tauri::ipc::Response, String> {
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let preview = service.preview_output_row(
+            manifest_id,
+            &photo_id,
+            revision,
+            size,
+            &output,
+            view,
+            named_set.as_ref(),
+        )?;
+        let png = lumicraft_io::encode_png_with(&preview.pixels, preview.color, 3)?;
+        let mut packet = Vec::with_capacity(8 + png.len());
+        packet.extend(preview.dimensions.0.to_le_bytes());
+        packet.extend(preview.dimensions.1.to_le_bytes());
+        packet.extend(png);
+        Ok(tauri::ipc::Response::new(packet))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| state.fail(error))
+}
+
 /// C11：确认范围后接纳一批导出。前端只给 ID、格式、尺寸与目标目录，不接受源路径。
 #[tauri::command]
 pub fn prod_export_begin(
     app: AppHandle,
     state: State<'_, ProdState>,
     req: lumicraft_service::batch_export::BatchExportRequest,
+    preflight_id: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     use lumicraft_service::batch_export::BatchStart;
-    let batch = match state
-        .service
-        .export_begin(&req)
-        .map_err(|e| state.fail(e))?
-    {
+    let started = match preflight_id {
+        Some(id) => state.service.accept_output_review(&req, id),
+        None => state.service.export_begin(&req),
+    };
+    let batch = match started.map_err(|error| state.fail(error))? {
         BatchStart::Accepted(batch) => batch,
         BatchStart::Busy => return Err(state.fail(ServiceError::Busy("batch"))),
     };
@@ -283,7 +350,10 @@ pub fn prod_export_begin(
                 json!({ "batchId": id, "status": status, "detail": detail, "ms": ms }),
             );
         })
-        .map_err(|_| state.fail(ServiceError::Busy("batch.thread")))?;
+        .map_err(|_| {
+            state.service.release_unstarted_export(id);
+            state.fail(ServiceError::Busy("batch.thread"))
+        })?;
     Ok(wire)
 }
 
@@ -355,7 +425,10 @@ pub fn prod_export_continue(
                 json!({ "batchId": id, "status": status }),
             );
         })
-        .map_err(|_| state.fail(ServiceError::Busy("batch.thread")))?;
+        .map_err(|_| {
+            state.service.release_unstarted_export(id);
+            state.fail(ServiceError::Busy("batch.thread"))
+        })?;
     Ok(json!({ "batchId": id }))
 }
 

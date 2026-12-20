@@ -6489,6 +6489,7 @@ const curation = createCurationWorkspace({
   view: () => workspaceView,
   tasks: () => taskController,
   openModels: modelDialogController.open,
+  openNamedSetExport: (named, returnToSet) => exportController.openExportDialog(named, returnToSet),
   openNamedSetSync,
   adoptOpened: async (info, path) => {
     state.sourcePath = path;

@@ -20,7 +20,8 @@ use crate::Srgb8;
 use crate::error::{IoError, IoErrorCode, Stage};
 
 /// 水印角落。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum WatermarkCorner {
     TopLeft,
     TopRight,
@@ -29,7 +30,8 @@ pub enum WatermarkCorner {
 }
 
 /// 文字水印规格。相对大小是字号占成片短边的千分比（如 40 = 4%）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WatermarkSpec {
     pub text: String,
     pub corner: WatermarkCorner,
@@ -96,9 +98,18 @@ const GLYPHS: &[(char, [u8; 5])] = &[
     ('_', [0, 0, 0, 0, 7]),
 ];
 
-fn glyph(ch: char) -> Option<[u8; 5]> {
+pub(crate) fn glyph(ch: char) -> Option<[u8; 5]> {
     let up = ch.to_ascii_uppercase();
     GLYPHS.iter().find(|(c, _)| *c == up).map(|(_, g)| *g)
+}
+
+/// Freeze the compact glyph rows. Layout is calculated separately for each output size.
+#[must_use]
+pub fn freeze_glyphs(text: &str) -> Option<Vec<[u8; 5]>> {
+    if text.trim().is_empty() || text.len() > 96 {
+        return None;
+    }
+    text.chars().map(glyph).collect()
 }
 
 /// 按成片尺寸渲染水印覆盖图。

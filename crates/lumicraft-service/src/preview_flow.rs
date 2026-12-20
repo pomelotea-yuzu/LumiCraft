@@ -102,6 +102,7 @@ impl EditorService {
             size.normalize().render_target(),
             &[],
             None,
+            None,
         )
     }
 
@@ -133,9 +134,11 @@ impl EditorService {
             size.normalize().render_target(),
             &[],
             Some(spec),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_document_preview(
         &self,
         session: &crate::Session,
@@ -144,6 +147,7 @@ impl EditorService {
         target: RenderTarget,
         staged: &[crate::archive::StoredRangeObject],
         encode_spec: Option<&lumicraft_io::EncodeSpec>,
+        finish: Option<crate::export_preflight::PreviewFinish<'_>>,
     ) -> Result<lumicraft_io::Srgb8, ServiceError> {
         let _permit = self.admit_task(
             TaskClass::Interactive,
@@ -215,6 +219,19 @@ impl EditorService {
             lens.as_ref(),
             &ranges,
         )?;
+        if let (Some(finish), Some(spec)) = (finish, encode_spec) {
+            let _work = self.budget.try_acquire(
+                BudgetKind::Work,
+                u64::from(rendered.image.width()) * u64::from(rendered.image.height()) * 16,
+            )?;
+            let _frame = self.budget.try_acquire(
+                BudgetKind::PreviewFrame,
+                u64::from(rendered.image.width().min(1200))
+                    * u64::from(rendered.image.height().min(1200))
+                    * 4,
+            )?;
+            return crate::export_preflight::apply_preview_finish(rendered.image, &finish, *spec);
+        }
         let frame_bytes =
             u64::from(rendered.image.width()) * u64::from(rendered.image.height()) * 4;
         let _rgba = self

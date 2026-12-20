@@ -2,16 +2,16 @@
 //!
 //! Apple 对象与裸指针的接缝文件：出边界只交 Rust 自有字节，CG 对象与缓冲区指针都留在这里。
 //! 色空间由目标 ICC 构造，CGImage 的码值按该空间解释，Image I/O 写出的容器因此携带
-//! 可回读的色彩声明；质量用系统默认（本轮不开放质量字典，见能力表 note）。
+//! 可回读的色彩声明。正式输出将质量传给 Image I/O。
 //!
 //! 本机实测（macOS 27.2）：`public.heic` / `public.avif` 均可写并回读到 ICC 与像素。
 //! 能力表据此开放 8 位 sRGB；P3 与透明组合须另行独立回读证实后再开放。
 
 use core::ptr;
 
-use objc2_core_foundation::{CFData, CFMutableData, CFString};
+use objc2_core_foundation::{CFData, CFDictionary, CFMutableData, CFNumber, CFString, CFType};
 use objc2_core_graphics::{CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage};
-use objc2_image_io::CGImageDestination;
+use objc2_image_io::{CGImageDestination, kCGImageDestinationLossyCompressionQuality};
 
 use crate::error::{IoError, IoErrorCode, Stage};
 use crate::output::Srgb8;
@@ -27,6 +27,38 @@ fn icc_bytes(color: crate::OutputColor) -> Vec<u8> {
     }
 }
 
+pub(crate) fn can_encode(heic: bool) -> bool {
+    static HEIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static AVIF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *if heic { &HEIC } else { &AVIF }.get_or_init(|| {
+        let width = 32;
+        let pixels = Srgb8 {
+            width,
+            height: width,
+            rgba: [93, 145, 63, 255].repeat((width * width) as usize),
+            opaque: true,
+        };
+        let Ok(encoded) = encode_with_quality(&pixels, crate::OutputColor::Srgb, heic, Some(92))
+        else {
+            return false;
+        };
+        let limits = crate::Limits::default();
+        if heic {
+            crate::AppleHeicReader
+                .decode(&encoded, &limits)
+                .is_ok_and(|image| {
+                    (image.width, image.height) == (width, width) && image.icc.is_some()
+                })
+        } else {
+            crate::AppleBitmapReader
+                .decode(&encoded, &limits)
+                .is_ok_and(|image| {
+                    (image.width, image.height) == (width, width) && image.icc.is_some()
+                })
+        }
+    })
+}
+
 /// 用带 ICC 的色空间把 8 位 sRGB/P3 像素编码为 HEIC 或 AVIF 字节。
 ///
 /// `pixels` 必须是目标色空间的编码值（P3 像素由 `to_display_p3_8` 生成），alpha 已经
@@ -35,10 +67,6 @@ fn icc_bytes(color: crate::OutputColor) -> Vec<u8> {
 /// # Errors
 ///
 /// 尺寸非法、色空间/图像建立失败或系统编码器写不出时返回带阶段的错误。
-#[expect(
-    unsafe_code,
-    reason = "Image I/O 写入与 CGImage/CFData 构造是 Apple 框架接缝"
-)]
 // 新 SDK 把这两个稳定的构造标为 deprecated；替代 API 在 objc2 0.3 严格类型下需要
 // CFType 下转型，本机实测旧入口仍导出且行为一致，保留并局部放行。
 #[allow(deprecated)]
@@ -47,10 +75,24 @@ pub fn encode_heic_avif(
     color: crate::OutputColor,
     heic: bool,
 ) -> Result<Vec<u8>, IoError> {
+    encode_with_quality(pixels, color, heic, None)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "Image I/O FFI owns the wrapped data and options during encoding"
+)]
+#[allow(deprecated)]
+pub(crate) fn encode_with_quality(
+    pixels: &Srgb8,
+    color: crate::OutputColor,
+    heic: bool,
+    quality: Option<u8>,
+) -> Result<Vec<u8>, IoError> {
     if pixels.width == 0 || pixels.height == 0 {
         return Err(encode_failed("输出尺寸为 0"));
     }
-    let src = pixels.rgba.clone();
+    let src = &pixels.rgba;
     let row_bytes =
         usize::try_from(u64::from(pixels.width) * 4).map_err(|_| encode_failed("行长度溢出"))?;
 
@@ -59,7 +101,7 @@ pub fn encode_heic_avif(
     let icc_data = CFData::from_bytes(&icc);
     let space = CGColorSpace::with_icc_profile(Some(&icc_data))
         .ok_or_else(|| encode_failed("目标 ICC 建不出色空间"))?;
-    let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(&src)))
+    let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(src)))
         .ok_or_else(|| encode_failed("像素数据建不出 provider"))?;
 
     // SAFETY: src 恰为 width*height*4 字节；premultipliedLast + 8bpc + 32bpp 与行跨距一致；
@@ -90,8 +132,16 @@ pub fn encode_heic_avif(
     // SAFETY: out/type_str/image 均为有效 CF/CG 对象；count=1 与随后一次 add_image 相符。
     let dest = unsafe { CGImageDestination::with_data(&out, &type_str, 1, None) }
         .ok_or_else(|| encode_failed("编码器创建失败（主机不支持该格式）"))?;
-    // SAFETY: image 是有效 CGImage；properties=None 使用系统默认质量。
-    unsafe { dest.add_image(&image, None) };
+    let quality = quality.map(|value| CFNumber::new_f64(f64::from(value) / 100.0));
+    // SAFETY: The framework key is static, and the dictionary retains its key and number.
+    let properties = quality.as_ref().map(|number| unsafe {
+        CFDictionary::<CFString, CFType>::from_slices(
+            &[kCGImageDestinationLossyCompressionQuality],
+            &[CFNumber::as_ref(number)],
+        )
+    });
+    // SAFETY: image and properties remain valid until finalize completes.
+    unsafe { dest.add_image(&image, properties.as_deref().map(CFDictionary::as_opaque)) };
     // SAFETY: dest 有效且只添加了一张图；finalize 返回是否成功。
     if !unsafe { dest.finalize() } {
         return Err(encode_failed("编码器 finalize 失败"));

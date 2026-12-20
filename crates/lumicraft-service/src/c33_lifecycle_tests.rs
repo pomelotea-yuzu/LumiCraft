@@ -510,3 +510,61 @@ fn compare_void_during_render_leaves_no_pending_ack() {
     );
     assert!(!evidence.iter().any(|row| row.stage == "lens-accepted"));
 }
+
+#[test]
+fn v318_stop_full_frame_encoder_preserves_edit_and_cleans_staging() {
+    let root = dir("v318-stop");
+    let out = root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let photo = root.join("source.png");
+    fixture_png(&photo);
+    let service = Arc::new(EditorService::new());
+    service.attach_archive(&root.join("workspace")).unwrap();
+    service.open_group(&[photo]).unwrap();
+    let ws = service.workspace_snapshot().unwrap();
+    let req = BatchExportRequest {
+        workspace_id: ws.id,
+        current_photo_id: ws.current.unwrap(),
+        activation_id: service.activation_id(),
+        base_revision: service.revision().unwrap(),
+        variant_id: None,
+        base_revision_token: None,
+        current_confirmation: None,
+        target_variants: Vec::new(),
+        scope: ExportScope::Current,
+        format: OutputFormat::Tiff,
+        size: OutputSize::Original,
+        target_dir: out.clone(),
+        target_file: None,
+        manifest_id: None,
+        naming: None,
+        privacy: None,
+    };
+    let BatchStart::Accepted(batch) = service.export_begin(&req).unwrap() else {
+        panic!("TIFF batch must be accepted");
+    };
+    let probe = Arc::new(ExportProbe::new([ExportProbePoint::OutputBeforeFullEncode]));
+    service
+        .install_export_probe_for_test(Arc::clone(&probe))
+        .unwrap();
+    let id = batch.id;
+    let worker = {
+        let service = Arc::clone(&service);
+        thread::spawn(move || service.export_drive(id).unwrap())
+    };
+    assert!(probe.await_arrival(ExportProbePoint::OutputBeforeFullEncode));
+    service
+        .set_param("tone.contrast", crate::ParamValue::F32(0.1))
+        .unwrap();
+    service.commit().unwrap();
+    assert!(service.export_stop(id));
+    probe.release(ExportProbePoint::OutputBeforeFullEncode);
+    let done = worker.join().unwrap();
+    assert!(matches!(
+        done.items[0].state,
+        BatchItemState::Cancelled { .. }
+    ));
+    assert_eq!(std::fs::read_dir(out).unwrap().count(), 0);
+    assert_eq!(service.export_unfinished().unwrap().len(), 1);
+    assert_eq!(service.revision().unwrap(), req.base_revision + 1);
+}

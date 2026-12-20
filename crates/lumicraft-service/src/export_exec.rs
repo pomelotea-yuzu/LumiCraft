@@ -7,10 +7,10 @@
 use super::export_probe::ExportProbePoint;
 use super::{
     Arc, AtomicBool, BudgetKind, EditorService, ExportResult, ExportTask, FaultPoint, FrozenExport,
-    LensSharedFrame, Ordering, OutcomeJournal, OutputFormat, OutputSize, PublishIntent,
-    PublishSettlement, RenderPlan, RenderTarget, SAMPLES, ServiceError, SourceStages, Staged,
-    TaskClass, TaskPriority, TerminalState, TraceContext, band_from_lens_frame,
-    execute_full_band_with_stages, lock, same_file, to_srgb8,
+    LensSharedFrame, Ordering, OutcomeJournal, OutputFormat, PublishIntent, PublishSettlement,
+    RenderPlan, RenderTarget, SAMPLES, ServiceError, SourceStages, Staged, TaskClass, TaskPriority,
+    TerminalState, TraceContext, band_from_lens_frame, execute_full_band_with_stages, lock,
+    same_file,
 };
 use crate::ResourceBudget;
 use crate::lens::{LensReceipt, LensResultWork, LensTrace, LensWork};
@@ -33,6 +33,7 @@ enum ExportBands<'a> {
         image: &'a WorkingImage,
         stages: Option<&'a SourceStages<'a>>,
     },
+    Frame(&'a WorkingImage),
     Lens {
         frame: &'a LensSharedFrame,
         opaque: bool,
@@ -49,6 +50,36 @@ impl ExportBands<'_> {
         Ok(())
     }
 
+    fn finished(
+        &self,
+        y: u32,
+        rows: u32,
+        extent: (u32, u32),
+        output: Option<&crate::export_finish::FrozenOutput>,
+    ) -> Result<WorkingImage, ServiceError> {
+        let Some(output) = output else {
+            return self.read(y, rows);
+        };
+        let halo = u32::from(output.sharpen);
+        let first = y.saturating_sub(halo);
+        let end = (y + rows + halo).min(extent.1);
+        let mut image = self.read(first, end - first)?;
+        output.finish(&mut image, extent, first)?;
+        if first == y && end == y + rows {
+            return Ok(image);
+        }
+        Ok(lumicraft_core::execute(
+            &image,
+            &RenderTarget::Region(lumicraft_core::PixelRegion {
+                x: 0,
+                y: y - first,
+                width: extent.0,
+                height: rows,
+            }),
+            u64::MAX,
+        )?)
+    }
+
     fn read(&self, row: u32, rows: u32) -> Result<WorkingImage, ServiceError> {
         Ok(match self {
             Self::Source {
@@ -57,6 +88,16 @@ impl ExportBands<'_> {
                 stages,
             } => execute_full_band_with_stages(plan, image, row, rows, *stages)?,
             Self::Lens { frame, .. } => band_from_lens_frame(frame, row, rows)?,
+            Self::Frame(frame) => lumicraft_core::execute(
+                frame,
+                &RenderTarget::Region(lumicraft_core::PixelRegion {
+                    x: 0,
+                    y: row,
+                    width: frame.width(),
+                    height: rows,
+                }),
+                u64::MAX,
+            )?,
         })
     }
 }
@@ -106,7 +147,7 @@ fn encode_frozen_fmt(
 /// 调用方在整帧路径已申领的 Encode 预算覆盖，与其余导出互斥时按行说明限制。
 /// V3-18：按冻结规格把工作图量化到 8 位成片像素。色域与背景都取自规格，
 /// 未指定时沿用旧格式默认（sRGB + 格式 alpha 规则），保证旧票逐字节不变。
-fn quantize_8bit(
+pub(crate) fn quantize_8bit(
     image: &lumicraft_core::WorkingImage,
     format: OutputFormat,
     selected: Option<&lumicraft_io::EncodeSpec>,
@@ -116,6 +157,14 @@ fn quantize_8bit(
     match selected.map(|s| s.color) {
         Some(OutputColor::DisplayP3) => lumicraft_io::to_display_p3_8(image, alpha),
         _ => lumicraft_io::to_srgb8(image, alpha),
+    }
+}
+
+fn quantize_16bit(image: &WorkingImage, spec: lumicraft_io::EncodeSpec) -> lumicraft_io::Rgba16 {
+    let alpha = spec.background.alpha();
+    match spec.color {
+        lumicraft_io::OutputColor::Srgb => lumicraft_io::to_rgba16_srgb(image, alpha),
+        lumicraft_io::OutputColor::DisplayP3 => lumicraft_io::to_rgba16_p3(image, alpha),
     }
 }
 
@@ -130,9 +179,12 @@ fn write_full_export(
     size: (u32, u32, u32),
     target_file: &mut Staged,
     faults: Faults,
-    budget: &crate::ResourceBudget,
+    service: &EditorService,
+    output: Option<&crate::export_finish::FrozenOutput>,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<u64, ServiceError> {
     use lumicraft_core::WorkingImage;
+    let budget = &service.budget;
     let (width, height, band_rows) = size;
     source.check_size(width, height)?;
     // 整帧工作缓冲属工作内存（不是编码输出），按 Work 预算申领：真实大图 f32 RGBA
@@ -148,7 +200,10 @@ fn write_full_export(
     let mut y = 0u32;
     while y < height {
         let rows = band.min(height - y);
-        let strip = source.read(y, rows)?;
+        if cancel() {
+            return Err(ServiceError::Cancelled("export"));
+        }
+        let strip = source.finished(y, rows, (width, height), output)?;
         for by in 0..rows {
             for bx in 0..width {
                 let px = strip
@@ -161,8 +216,31 @@ fn write_full_export(
         }
         y += rows;
     }
-    let srgb = quantize_8bit(&full, format, selected);
-    let encoded = encode_frozen_fmt(&srgb, format, selected)?;
+    let sample_bytes =
+        if selected.is_some_and(|spec| spec.depth == lumicraft_io::ColorDepth::Sixteen) {
+            8
+        } else {
+            4
+        };
+    let _pixels = budget.try_acquire(
+        BudgetKind::Encode,
+        u64::from(width) * u64::from(height) * sample_bytes,
+    )?;
+    #[cfg(test)]
+    service.probe_wait(ExportProbePoint::OutputBeforeFullEncode);
+    if cancel() {
+        return Err(ServiceError::Cancelled("export"));
+    }
+    let encoded = if let Some(spec) = selected
+        && spec.depth == lumicraft_io::ColorDepth::Sixteen
+    {
+        lumicraft_io::encode_tiff_16(&quantize_16bit(&full, *spec), spec.color)?
+    } else {
+        encode_frozen_fmt(&quantize_8bit(&full, format, selected), format, selected)?
+    };
+    if cancel() {
+        return Err(ServiceError::Cancelled("export"));
+    }
     let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
     let _encoded_lease = budget.try_acquire(BudgetKind::Encode, len)?;
     target_file.write(&encoded, &faults)?;
@@ -183,9 +261,10 @@ impl EditorService {
         faults: Faults,
         outcome: &mut OutcomeJournal,
         cancel: &dyn Fn() -> bool,
+        attempt_key: Option<&str>,
     ) -> Result<u64, ServiceError> {
         let journal = self.publish_journal();
-        let key = self.next_publish_key();
+        let key = attempt_key.map_or_else(|| self.next_publish_key(), str::to_owned);
         let target = staged.target_path().to_path_buf();
         let staging_name = staged
             .temp_path()
@@ -429,6 +508,8 @@ impl EditorService {
             &mut target_file,
             faults,
             None,
+            None,
+            &cancel,
         );
         let _written = match written {
             Ok(bytes) => bytes,
@@ -449,8 +530,13 @@ impl EditorService {
             "publish",
             TraceContext::source(task.source.log_label()).with_task(task.id),
         );
-        let written =
-            self.publish_recorded(target_file, faults, &mut journal, &|| self.cancelled(task))?;
+        let written = self.publish_recorded(
+            target_file,
+            faults,
+            &mut journal,
+            &|| self.cancelled(task),
+            None,
+        )?;
         if let Some(receipt) = lens_receipt {
             receipt.delivered(self.trace(), "lens-published");
         }
@@ -546,7 +632,19 @@ impl EditorService {
                 (!kept.is_empty()).then_some(kept)
             }
         };
-        let target = frozen.size.render_target();
+        let (target, dimensions) =
+            frozen
+                .size
+                .resolve(&frozen.snapshot, &frozen.source, frozen.format)?;
+        if frozen.dimensions.is_some_and(|frozen| frozen != dimensions) {
+            return Err(ServiceError::Stale("export.dimensions"));
+        }
+        let output = frozen.output.as_deref();
+        let selected = output.map(|output| &output.encode);
+        if let Some(output) = output {
+            output.validate(frozen.format)?;
+            output.validate_extent(dimensions)?;
+        }
         // C19-R01：冻结票必须同时移交 C18 本地消费者与 C19 裁切消费者所需附件；
         // 接纳与执行用同一编译契约，执行端不补查档库或活态定位。
         let auto_bindings = frozen
@@ -604,13 +702,17 @@ impl EditorService {
         let identity = work_trace.enabled().then(ticket);
         crate::lens::check_frozen_backend(frozen.lens.as_ref())?;
         let (working, lens_work) = self.export_working(&frozen.source, &verified, &plan)?;
-        let full = Self::frame_size(&plan, &working.image)?;
+        let full =
+            lumicraft_core::target_extent(Self::frame_size(&plan, &working.image)?, &plan.target);
         if same_file(&frozen.target, &frozen.path) {
             return Err(ServiceError::Fault("target_is_source"));
         }
         let _slot = self.budget.try_acquire(BudgetKind::ExportSlot, 1)?;
         let faults = self.faults.file_fault();
-        let mut staged = Staged::stage(&frozen.target, "frozen")?;
+        let mut staged = Staged::stage(
+            &frozen.target,
+            frozen.journal_key.as_deref().unwrap_or("frozen"),
+        )?;
         let stop_now = || cancel.load(Ordering::SeqCst);
         let trace = self.lens_trace(
             TraceContext::source(frozen.source.log_label()).with_task(permit.id().get()),
@@ -620,124 +722,143 @@ impl EditorService {
             plan.target,
             || identity.clone().unwrap_or(Value::Null),
         );
-        let lens_receipt = match frozen.size {
-            OutputSize::Original => {
-                let (rows, warp_work) = if lens_work.is_some() {
-                    (Self::band_rows(full.0), None)
-                } else {
-                    self.choose_original_bands(&plan, &working.image, full)?
-                };
-                let band = (full.0, full.1, rows);
-                let source_stages = SourceStages::of(&plan, &working.image)
-                    .map(|stages| stages.with_cancel(&stop_now));
-                let _scratch = if warp_work.is_some() || lens_work.is_some() {
-                    None
-                } else {
-                    self.lease_source_scratch(
-                        &plan,
-                        source_stages.as_ref(),
-                        Self::band_temp_bytes(full.0)?,
-                    )?
-                };
-                // C33 T06：冻结票同样一次尝试只生产一次共享散景帧，各带裁行。
+        let lens_receipt = if target == RenderTarget::Full {
+            let (rows, warp_work) = if lens_work.is_some() {
+                (Self::band_rows(full.0), None)
+            } else {
+                self.choose_original_bands(&plan, &working.image, full)?
+            };
+            let band = (full.0, full.1, rows);
+            let source_stages =
+                SourceStages::of(&plan, &working.image).map(|stages| stages.with_cancel(&stop_now));
+            let _scratch = if warp_work.is_some() || lens_work.is_some() {
+                None
+            } else {
+                self.lease_source_scratch(
+                    &plan,
+                    source_stages.as_ref(),
+                    Self::band_temp_bytes(full.0)?,
+                )?
+            };
+            // C33 T06：冻结票同样一次尝试只生产一次共享散景帧，各带裁行。
+            let (lens_frame, receipt) = self.lens_frame_for(
+                &plan,
+                &working.image,
+                source_stages.as_ref(),
+                full,
+                trace,
+                lens_work,
+                &stop_now,
+            )?;
+            let source = if let Some(frame) = lens_frame.as_ref() {
+                let opaque = frozen.format == OutputFormat::Png
+                    && Self::frame_is_opaque(&plan, &working.image);
+                drop(source_stages);
+                drop(working);
+                ExportBands::Lens {
+                    frame: &frame.frame,
+                    opaque,
+                }
+            } else {
+                ExportBands::Source {
+                    plan: &plan,
+                    image: &working.image,
+                    stages: source_stages.as_ref(),
+                }
+            };
+            self.write_export_bands(
+                frozen.format,
+                selected,
+                &source,
+                band,
+                &mut staged,
+                faults,
+                exif_kept.as_ref(),
+                output,
+                &stop_now,
+            )?;
+            receipt
+        } else {
+            let active_warp = plan.recipe().has_effective_warp();
+            let lens_stages =
+                SourceStages::of(&plan, &working.image).map(|stages| stages.with_cancel(&stop_now));
+            if plan.has_lens() {
+                // C33 T06：限长边冻结出片先生产一次共享散景帧（形变作照片前缀、
+                // 含 Fit 目标取样），编码器只逐行取；不得直落 render_warp_fit 旧快路。
                 let (lens_frame, receipt) = self.lens_frame_for(
                     &plan,
                     &working.image,
-                    source_stages.as_ref(),
+                    lens_stages.as_ref(),
                     full,
                     trace,
                     lens_work,
                     &stop_now,
                 )?;
-                let source = if let Some(frame) = lens_frame.as_ref() {
-                    let opaque = frozen.format == OutputFormat::Png
-                        && Self::frame_is_opaque(&plan, &working.image);
-                    drop(source_stages);
-                    drop(working);
-                    ExportBands::Lens {
-                        frame: &frame.frame,
-                        opaque,
-                    }
-                } else {
-                    ExportBands::Source {
-                        plan: &plan,
-                        image: &working.image,
-                        stages: source_stages.as_ref(),
-                    }
-                };
+                let frame = lens_frame
+                    .as_ref()
+                    .ok_or(ServiceError::Fault("lens_frame_missing"))?;
+                let opaque = frozen.format == OutputFormat::Png
+                    && Self::frame_is_opaque(&plan, &working.image);
+                drop(lens_stages);
+                drop(working);
+                let rows = Self::band_rows(full.0);
                 self.write_export_bands(
                     frozen.format,
-                    None,
-                    &source,
-                    band,
+                    selected,
+                    &ExportBands::Lens {
+                        frame: &frame.frame,
+                        opaque,
+                    },
+                    (full.0, full.1, rows),
                     &mut staged,
                     faults,
                     exif_kept.as_ref(),
+                    output,
+                    &stop_now,
                 )?;
                 receipt
-            }
-            OutputSize::Fit2048 | OutputSize::MaxLongEdge(_) => {
-                let active_warp = plan.recipe().has_effective_warp();
-                let lens_stages = SourceStages::of(&plan, &working.image)
-                    .map(|stages| stages.with_cancel(&stop_now));
-                if plan.has_lens() {
-                    // C33 T06：限长边冻结出片先生产一次共享散景帧（形变作照片前缀、
-                    // 含 Fit 目标取样），编码器只逐行取；不得直落 render_warp_fit 旧快路。
-                    let (lens_frame, receipt) = self.lens_frame_for(
+            } else {
+                let use_warp_fit = active_warp && matches!(target, RenderTarget::Fit { .. });
+                let source_stages = if use_warp_fit { None } else { lens_stages };
+                let _scratch = if use_warp_fit {
+                    None
+                } else {
+                    self.lease_source_scratch(
                         &plan,
-                        &working.image,
-                        lens_stages.as_ref(),
-                        full,
-                        trace,
-                        lens_work,
-                        &stop_now,
-                    )?;
-                    let frame = lens_frame
-                        .as_ref()
-                        .ok_or(ServiceError::Fault("lens_frame_missing"))?;
-                    let opaque = frozen.format == OutputFormat::Png
-                        && Self::frame_is_opaque(&plan, &working.image);
-                    drop(lens_stages);
-                    drop(working);
-                    let rows = Self::band_rows(full.0);
+                        source_stages.as_ref(),
+                        lumicraft_core::target_temp_bytes(&plan.target, full)?,
+                    )?
+                };
+                let _placed_photo = self.lease_placed_photo(&plan, &working.image)?;
+                let image = if active_warp
+                    && !plan.placed_photo()
+                    && matches!(target, RenderTarget::Fit { .. })
+                {
+                    self.render_warp_fit(&plan, &working.image, Some(&stop_now))?
+                } else {
+                    crate::RenderedWork {
+                        image: lumicraft_core::execute_plan_with_stages(
+                            &plan,
+                            &working.image,
+                            self.budget.config().max_pixels,
+                            source_stages.as_ref(),
+                        )?,
+                        _lease: None,
+                    }
+                };
+                if output.is_some() {
                     self.write_export_bands(
                         frozen.format,
-                        None,
-                        &ExportBands::Lens {
-                            frame: &frame.frame,
-                            opaque,
-                        },
-                        (full.0, full.1, rows),
+                        selected,
+                        &ExportBands::Frame(&image.image),
+                        (full.0, full.1, Self::band_rows(full.0)),
                         &mut staged,
                         faults,
                         exif_kept.as_ref(),
+                        output,
+                        &stop_now,
                     )?;
-                    receipt
                 } else {
-                    let source_stages = if active_warp { None } else { lens_stages };
-                    let _scratch = if active_warp {
-                        None
-                    } else {
-                        self.lease_source_scratch(
-                            &plan,
-                            source_stages.as_ref(),
-                            lumicraft_core::target_temp_bytes(&plan.target, full)?,
-                        )?
-                    };
-                    let _placed_photo = self.lease_placed_photo(&plan, &working.image)?;
-                    let image = if active_warp && !plan.placed_photo() {
-                        self.render_warp_fit(&plan, &working.image, Some(&stop_now))?
-                    } else {
-                        crate::RenderedWork {
-                            image: lumicraft_core::execute_plan_with_stages(
-                                &plan,
-                                &working.image,
-                                self.budget.config().max_pixels,
-                                source_stages.as_ref(),
-                            )?,
-                            _lease: None,
-                        }
-                    };
                     let _srgb_lease = if active_warp {
                         let bytes =
                             u64::from(image.image.width()) * u64::from(image.image.height()) * 4;
@@ -750,11 +871,18 @@ impl EditorService {
                     let encoded = encode_frozen_fmt(&srgb, frozen.format, None)?;
                     let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
                     let _encode = self.budget.try_acquire(BudgetKind::Encode, len)?;
+                    let encoded = match (frozen.format, exif_kept.as_ref()) {
+                        (OutputFormat::Jpeg, Some(meta)) => {
+                            lumicraft_io::exif::inject_jpeg_exif(&encoded, meta)?
+                        }
+                        (OutputFormat::Png, Some(meta)) => {
+                            lumicraft_io::exif::inject_png_exif(&encoded, meta)?
+                        }
+                        _ => encoded,
+                    };
                     staged.write(&encoded, &faults)?;
-                    trace.map(|trace| {
-                        trace.finish(self.trace(), false, full, CapturedLensCore::None)
-                    })
                 }
+                trace.map(|trace| trace.finish(self.trace(), false, full, CapturedLensCore::None))
             }
         };
         work_trace.finish_work("export.formed_and_written", content_start, || {
@@ -771,9 +899,13 @@ impl EditorService {
             return Err(ServiceError::Cancelled("export"));
         }
         let mut journal = OutcomeJournal::new();
-        let bytes = self.publish_recorded(staged, faults, &mut journal, &|| {
-            cancel.load(Ordering::SeqCst)
-        })?;
+        let bytes = self.publish_recorded(
+            staged,
+            faults,
+            &mut journal,
+            &|| cancel.load(Ordering::SeqCst),
+            frozen.journal_key.as_deref(),
+        )?;
         if let Some(receipt) = lens_receipt {
             receipt.delivered(self.trace(), "lens-published");
         }
@@ -802,11 +934,12 @@ impl EditorService {
             source.effective_size.0,
             source.effective_size.1,
         ))?;
-        let rows = Self::band_rows(target.width).min(target.height);
+        let dimensions = lumicraft_core::target_extent((target.width, target.height), &plan.target);
+        let rows = Self::band_rows(dimensions.0).min(dimensions.1);
         // The row consumer temporarily owns an RGBAf32 strip, its RGBA8
         // conversion and one compact output row. PNG/JPEG stream memory other
         // than these strips remains on the existing Encode leases.
-        let strip = u64::from(target.width) * (20 * u64::from(rows) + 4);
+        let strip = u64::from(dimensions.0) * (20 * u64::from(rows) + 4);
         let (work, allowance) = self.prepare_lens_work(source, bytes, plan, strip)?;
         Ok((work, Some(allowance)))
     }
@@ -1052,35 +1185,53 @@ impl EditorService {
         target_file: &mut Staged,
         faults: Faults,
         exif: Option<&lumicraft_io::exif::ShootingMeta>,
+        output: Option<&crate::export_finish::FrozenOutput>,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<u64, ServiceError> {
         #[cfg(test)]
         if matches!(source, ExportBands::Lens { .. }) {
             self.probe_wait(ExportProbePoint::LensBeforeEncode);
         }
-        // V3-18：sRGB 走既有分带快路；P3 走整帧以按目标色量化并写 iCCP/ICC 声明。
-        let p3 = selected.is_some_and(|s| s.color == lumicraft_io::OutputColor::DisplayP3);
+        let _finish_lease = output
+            .map(|_| {
+                let bytes = u64::from(size.0) * (40 * (u64::from(size.2.min(size.1)) + 2) + 64);
+                self.budget.try_acquire(BudgetKind::Work, bytes)
+            })
+            .transpose()?;
         match format {
-            OutputFormat::Png if !p3 => {
-                self.write_png_export(source, size, target_file, faults, exif)
-            }
-            OutputFormat::Jpeg if !p3 => {
-                self.write_jpeg_export(source, size, target_file, faults, exif)
-            }
-            // V3-18：新格式无分带编码路径；P3 的 PNG/JPEG 也走整帧按目标色量化。
-            OutputFormat::Png
-            | OutputFormat::Jpeg
-            | OutputFormat::Tiff
-            | OutputFormat::Heic
-            | OutputFormat::Webp
-            | OutputFormat::Avif => write_full_export(
-                format,
-                selected,
+            OutputFormat::Png => self.write_png_export(
                 source,
                 size,
                 target_file,
                 faults,
-                &self.budget,
+                exif,
+                selected,
+                output,
+                cancel,
             ),
+            OutputFormat::Jpeg => self.write_jpeg_export(
+                source,
+                size,
+                target_file,
+                faults,
+                exif,
+                selected,
+                output,
+                cancel,
+            ),
+            OutputFormat::Tiff | OutputFormat::Heic | OutputFormat::Webp | OutputFormat::Avif => {
+                write_full_export(
+                    format,
+                    selected,
+                    source,
+                    size,
+                    target_file,
+                    faults,
+                    self,
+                    output,
+                    cancel,
+                )
+            }
         }
     }
 
@@ -1088,6 +1239,9 @@ impl EditorService {
     fn frame_rgb8(
         source: &ExportBands<'_>,
         size: (u32, u32, u32),
+        selected: Option<&lumicraft_io::EncodeSpec>,
+        output: Option<&crate::export_finish::FrozenOutput>,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, ServiceError> {
         let (width, height, band) = size;
         source.check_size(width, height)?;
@@ -1097,11 +1251,11 @@ impl EditorService {
         let mut y = 0u32;
         while y < height {
             let rows = band.min(height - y);
-            let band_image = source.read(y, rows)?;
-            let srgb = to_srgb8(
-                &band_image,
-                lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
-            );
+            if cancel() {
+                return Err(ServiceError::Cancelled("export"));
+            }
+            let band_image = source.finished(y, rows, (width, height), output)?;
+            let srgb = quantize_8bit(&band_image, OutputFormat::Jpeg, selected);
             for px in srgb.rgba.chunks(SAMPLES) {
                 rgb.extend_from_slice(&px[..3]);
             }
@@ -1111,43 +1265,68 @@ impl EditorService {
     }
 
     /// 分带把 Full 直接写成 PNG 流：不物化整幅 RGBA8、filtered 向量或整段 IDAT。
+    #[allow(clippy::too_many_arguments)]
     fn stream_png(
         source: &ExportBands<'_>,
         size: (u32, u32, u32),
         opaque: bool,
         writer: &mut dyn std::io::Write,
         exif: Option<&lumicraft_io::exif::ShootingMeta>,
+        selected: Option<&lumicraft_io::EncodeSpec>,
+        output: Option<&crate::export_finish::FrozenOutput>,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<(), ServiceError> {
+        use lumicraft_io::{ColorDepth, OutputColor};
         let (width, height, band) = size;
         source.check_size(width, height)?;
         let tiff = exif.map(lumicraft_io::exif::build_exif_tiff);
-        let mut png = lumicraft_io::PngRowWriter::new_with_exif(
+        let settings = selected.map_or(
+            (
+                ColorDepth::Eight,
+                OutputColor::Srgb,
+                lumicraft_io::PNG_ZLIB_LEVEL,
+            ),
+            |spec| (spec.depth, spec.color, spec.compression),
+        );
+        let mut png = lumicraft_io::PngRowWriter::with_spec(
             writer,
-            width,
-            height,
+            (width, height),
             opaque,
+            settings,
             tiff.as_deref(),
         )?;
         let channels = png.channels();
         let mut row = Vec::new();
         let mut y = 0u32;
+        let row_rgba = width as usize * 4;
         while y < height {
+            if cancel() {
+                return Err(ServiceError::Cancelled("export"));
+            }
             let rows = band.min(height - y);
-            let band_image = source.read(y, rows)?;
-            let srgb = to_srgb8(&band_image, lumicraft_io::AlphaHandling::Keep);
-            let row_rgba = usize::try_from(u64::from(width) * 4)
-                .map_err(|_| ServiceError::Budget("encode_overflow"))?;
-            for band_row in 0..rows {
-                let start = band_row as usize * row_rgba;
-                row.clear();
-                for px in srgb.rgba[start..start + row_rgba].chunks(SAMPLES) {
-                    if channels == 3 {
-                        row.extend_from_slice(&px[..3]);
-                    } else {
-                        row.extend_from_slice(px);
+            let image = source.finished(y, rows, (width, height), output)?;
+            if let Some(spec) = selected
+                && spec.depth == ColorDepth::Sixteen
+            {
+                let samples = quantize_16bit(&image, *spec);
+                for line in samples.rgba.chunks_exact(row_rgba) {
+                    row.clear();
+                    for pixel in line.as_chunks::<4>().0 {
+                        for sample in &pixel[..channels] {
+                            row.extend_from_slice(&sample.to_be_bytes());
+                        }
                     }
+                    png.write_row(&row)?;
                 }
-                png.write_row(&row)?;
+            } else {
+                let samples = quantize_8bit(&image, OutputFormat::Png, selected);
+                for line in samples.rgba.chunks_exact(row_rgba) {
+                    row.clear();
+                    for pixel in line.as_chunks::<4>().0 {
+                        row.extend_from_slice(&pixel[..channels]);
+                    }
+                    png.write_row(&row)?;
+                }
             }
             y += rows;
         }
@@ -1155,24 +1334,39 @@ impl EditorService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_png_export(
         &self,
         source: &ExportBands<'_>,
         size: (u32, u32, u32),
         target_file: &mut Staged,
-        faults: lumicraft_io::Faults,
+        faults: Faults,
         exif: Option<&lumicraft_io::exif::ShootingMeta>,
+        selected: Option<&lumicraft_io::EncodeSpec>,
+        output: Option<&crate::export_finish::FrozenOutput>,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<u64, ServiceError> {
-        let opaque = match source {
-            ExportBands::Source { plan, image, .. } => Self::frame_is_opaque(plan, image),
-            ExportBands::Lens { opaque, .. } => *opaque,
-        };
+        let opaque = selected
+            .is_some_and(|spec| spec.background == lumicraft_io::Background::LinearWhite)
+            || match source {
+                ExportBands::Source { plan, image, .. } => Self::frame_is_opaque(plan, image),
+                ExportBands::Lens { opaque, .. } => *opaque,
+                ExportBands::Frame(image) => {
+                    image.as_slice().chunks_exact(image.stride()).all(|line| {
+                        line[..image.width() as usize * 4]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|pixel| pixel[3] >= 1.0)
+                    })
+                }
+            };
         let _encode_lease = self
             .budget
             .try_acquire(BudgetKind::Encode, lumicraft_io::PNG_STREAM_BYTES)?;
-        let mut failure: Option<ServiceError> = None;
+        let mut failure = None;
         let result = target_file.write_with(&faults, |writer| {
-            match Self::stream_png(source, size, opaque, writer, exif) {
+            match Self::stream_png(source, size, opaque, writer, exif, selected, output, cancel) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     failure = Some(error);
@@ -1183,12 +1377,10 @@ impl EditorService {
                 }
             }
         });
-        match result {
-            Ok(bytes) => Ok(bytes),
-            Err(error) => Err(failure.unwrap_or_else(|| error.into())),
-        }
+        result.map_err(|error| failure.unwrap_or_else(|| error.into()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_jpeg_export(
         &self,
         source: &ExportBands<'_>,
@@ -1196,6 +1388,9 @@ impl EditorService {
         target_file: &mut Staged,
         faults: lumicraft_io::Faults,
         exif: Option<&lumicraft_io::exif::ShootingMeta>,
+        selected: Option<&lumicraft_io::EncodeSpec>,
+        output: Option<&crate::export_finish::FrozenOutput>,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<u64, ServiceError> {
         let (width, height, _) = size;
         let rgb_bytes = u64::from(width)
@@ -1203,8 +1398,20 @@ impl EditorService {
             .and_then(|pixels| pixels.checked_mul(3))
             .ok_or(ServiceError::Budget("encode_overflow"))?;
         let _rgb_lease = self.budget.try_acquire(BudgetKind::Encode, rgb_bytes)?;
-        let rgb = Self::frame_rgb8(source, size)?;
-        let encoded = lumicraft_io::encode_jpeg_rgb(width, height, &rgb)?;
+        let rgb = Self::frame_rgb8(source, size, selected, output, cancel)?;
+        let encoded = match selected {
+            Some(spec) => lumicraft_io::output::encode_jpeg_rgb_with(
+                width,
+                height,
+                &rgb,
+                spec.color,
+                spec.quality,
+            )?,
+            None => lumicraft_io::encode_jpeg_rgb(width, height, &rgb)?,
+        };
+        if cancel() {
+            return Err(ServiceError::Cancelled("export"));
+        }
         drop(rgb);
         // V3-10：按冻结白名单注入最小 EXIF；None 时字节与既有输出逐字节一致。
         let encoded = if let Some(meta) = exif {

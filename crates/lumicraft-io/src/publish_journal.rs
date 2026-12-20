@@ -233,6 +233,20 @@ impl PublishJournal {
             .map_err(|_| io_error(IoErrorCode::DiskWriteFailed))
     }
 
+    /// Read the intent by the attempt key stored on a durable export row.
+    ///
+    /// # Errors
+    ///
+    /// The intent exists but cannot be read or decoded.
+    pub fn intent(&self, key: &str) -> Result<Option<PublishIntent>, IoError> {
+        Self::validate_key(key)?;
+        match fs::read_to_string(self.intent_path(key)) {
+            Ok(text) => decode_intent(&text).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(io_error(IoErrorCode::InvalidValue)),
+        }
+    }
+
     /// 读一个尝试的持久终态；无终态返回 `None`。
     #[must_use]
     pub fn terminal(&self, key: &str) -> Option<PublishSettlement> {

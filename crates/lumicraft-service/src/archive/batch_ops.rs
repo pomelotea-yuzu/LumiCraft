@@ -120,6 +120,20 @@ pub struct QueueItem {
     /// V3-11/R1：接纳时冻结的隐私白名单 key；续跑按它重建输出设置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_privacy: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output: Option<crate::export_finish::FrozenOutput>,
+    #[serde(default)]
+    pub(crate) configured_output: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) journal_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) destination: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// 接纳时的序号，重试与跳过都不重新编号。
     pub ordinal: u32,
     pub state: QueueItemState,
@@ -944,6 +958,13 @@ mod tests {
                 dependency_digest: "e".repeat(64),
                 frozen_document: None,
                 frozen_privacy: None,
+                output: None,
+                configured_output: false,
+                dimensions: None,
+                journal_key: None,
+                destination: None,
+                source_path: None,
+                reason: None,
                 ordinal: 1,
                 state: QueueItemState::NeedsReconcile,
                 bytes: None,

@@ -12,32 +12,52 @@ use crate::EditorService;
 use crate::archive::{ExportQueueRecord, QueueItem, QueueItemState, QueueState, SourceBinding};
 use crate::error::ServiceError;
 
+pub(crate) struct ExportRowInput {
+    pub photo_id: String,
+    pub source: crate::SourceRef,
+    pub binding: SourceBinding,
+    pub variant_id: Option<String>,
+    pub revision_token: Option<String>,
+    pub document: lumicraft_core::EditDocument,
+    pub snapshot: lumicraft_core::ImagingSnapshot,
+}
+
+pub(crate) struct TicketOutput {
+    pub format: crate::OutputFormat,
+    pub size: crate::OutputSize,
+    pub target: std::path::PathBuf,
+    pub output: Option<std::sync::Arc<crate::export_finish::FrozenOutput>>,
+    pub privacy: crate::export_privacy::PrivacySpec,
+}
+
 /// 从冻结规格串还原尺寸；未知串回落到原尺寸（不放大、不臆造）。
-fn parse_size(spec: &str) -> crate::batch_export::OutputSize {
+fn parse_size(spec: &str) -> Result<crate::batch_export::OutputSize, ServiceError> {
     use crate::batch_export::OutputSize;
     if let Some(edge) = spec
         .strip_prefix("maxLongEdge:")
-        .and_then(|s| s.parse::<u32>().ok())
+        .and_then(|text| text.parse::<u32>().ok())
     {
-        return OutputSize::MaxLongEdge(edge).normalize();
+        return Ok(OutputSize::MaxLongEdge(edge).normalize());
     }
     match spec {
-        "fit2048" => OutputSize::Fit2048,
-        _ => OutputSize::Original,
+        "fit2048" => Ok(OutputSize::Fit2048),
+        "original" => Ok(OutputSize::Original),
+        _ => serde_json::from_str(spec).map_err(|_| ServiceError::Fault("queue.size")),
     }
 }
 
 /// 从冻结格式串还原格式（V3-18）。未知串沿用旧兼容回落 `jpeg`。
-fn parse_format(spec: &str) -> crate::OutputFormat {
+fn parse_format(spec: &str) -> Result<crate::OutputFormat, ServiceError> {
     use crate::OutputFormat as F;
-    match spec {
+    Ok(match spec {
         "png" => F::Png,
+        "jpeg" | "jpg" => F::Jpeg,
         "tiff" | "tif" => F::Tiff,
         "heic" => F::Heic,
         "webp" => F::Webp,
         "avif" => F::Avif,
-        _ => F::Jpeg,
-    }
+        _ => return Err(ServiceError::Fault("queue.format")),
+    })
 }
 
 impl EditorService {
@@ -66,8 +86,15 @@ impl EditorService {
                     S::Skipped { .. } => (QueueItemState::Skipped, None),
                     S::Pending | S::Running => (QueueItemState::Pending, None),
                 };
+                if item.state == QueueItemState::NeedsReconcile && state == QueueItemState::Failed {
+                    continue;
+                }
                 item.state = state;
                 item.bytes = bytes;
+                item.reason = match &batch_item.state {
+                    S::Failed { reason, .. } | S::Skipped { reason } => Some(reason.clone()),
+                    _ => None,
+                };
             }
         }
         // 还有未完成项（失败／未执行／待核对）时保留队列供续跑；全项终态才结束。
@@ -81,7 +108,7 @@ impl EditorService {
             )
         });
         let record = ExportQueueRecord {
-            batch_id: format!("export-{}", batch.id),
+            batch_id: frozen.batch_id,
             target_dir: frozen.target_dir,
             format: frozen.format,
             size: frozen.size,
@@ -131,10 +158,11 @@ impl EditorService {
         use crate::batch_export::{BatchExportRequest, BatchStart, ExportScope};
         use crate::export_manifest::ExportManifestRequest;
 
+        let _resume = crate::batch_export::lock(&self.queue_resume)?;
         let archive = self
             .archive_handle()
             .ok_or(ServiceError::Fault("archive.detached"))?;
-        let record = archive
+        let mut record = archive
             .export_queue(batch_id)
             .map_err(|_| ServiceError::Fault("queue.read"))?
             .ok_or(ServiceError::Fault("queue.none"))?;
@@ -145,7 +173,7 @@ impl EditorService {
             .iter()
             .any(|item| item.frozen_document.is_some())
         {
-            return self.export_continue_frozen(&record);
+            return self.export_continue_frozen(&mut record);
         }
         // 只重派未完成项；已发布项不重复输出。
         let pending_ids: Vec<String> = record
@@ -220,8 +248,8 @@ impl EditorService {
             },
             intent,
         })?;
-        let format = parse_format(&record.format);
-        let size = parse_size(&record.size);
+        let format = parse_format(&record.format)?;
+        let size = parse_size(&record.size)?;
         let req = BatchExportRequest {
             workspace_id,
             current_photo_id: current,
@@ -278,6 +306,12 @@ impl EditorService {
             .map_err(|_| ServiceError::Fault("queue.binding"))?
         {
             Some(binding) => binding,
+            None if item.source_path.is_some() => SourceBinding::new(
+                item.source_path
+                    .clone()
+                    .ok_or(ServiceError::Stale("queue.source_missing"))?,
+                item.binding_sha256.clone(),
+            ),
             None => {
                 let ws = self
                     .workspace_snapshot()
@@ -288,7 +322,7 @@ impl EditorService {
                 SourceBinding::new(entry.path.clone(), item.binding_sha256.clone())
             }
         };
-        let prepared = self.prepare_source_expected(&binding.canonical_path, Some(&binding))?;
+        let mut prepared = self.prepare_source_expected(&binding.canonical_path, Some(&binding))?;
         let document_json = item
             .frozen_document
             .as_deref()
@@ -296,7 +330,9 @@ impl EditorService {
         let document = lumicraft_core::EditDocument::from_json(document_json)
             .map_err(|_| ServiceError::Fault("queue.document"))?;
         document.validate(prepared.info.effective_size, prepared.info.source_kind)?;
-        // revision 不进成像身份；用冻结 token 对应的修订（取不到用 0，仅作版本标记）。
+        std::sync::Arc::get_mut(&mut prepared.session)
+            .ok_or(ServiceError::Fault("queue.source_shared"))?
+            .set_input_profile(document.input_profile);
         let frozen_revision = archive
             .stored_revision(&binding)
             .map_err(|_| ServiceError::Fault("queue.revision"))?
@@ -309,6 +345,71 @@ impl EditorService {
         if snapshot.versions.engine != item.imaging_engine {
             return Err(ServiceError::Stale("queue.imaging_engine"));
         }
+        let format = parse_format(&item.format)?;
+        let size = parse_size(&item.size)?;
+        if item.configured_output && item.output.is_none() {
+            return Err(ServiceError::Fault("queue.output_missing"));
+        }
+        let privacy = crate::export_privacy::PrivacySpec::from_keys(
+            item.frozen_privacy.as_deref().unwrap_or(&[]),
+        );
+        let constraints = TicketOutput {
+            format,
+            size,
+            privacy,
+            target: item
+                .destination
+                .clone()
+                .unwrap_or_else(|| record.target_dir.join(&item.file_name)),
+            output: item.output.clone().map(std::sync::Arc::new),
+        };
+        let ticket = self.compile_export_row(
+            ExportRowInput {
+                photo_id: item.photo_id.clone(),
+                source: prepared.session.source.clone(),
+                binding,
+                variant_id: item.variant_id.clone(),
+                revision_token: item.revision_token.clone(),
+                document,
+                snapshot,
+            },
+            constraints,
+        )?;
+        if item
+            .dimensions
+            .is_some_and(|saved| Some(saved) != ticket.dimensions)
+            || ticket.plan_id != item.dependency_digest
+        {
+            return Err(ServiceError::Stale("queue.plan"));
+        }
+        Ok(ticket)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "freeze all render attachments and compile their output plan together"
+    )]
+    pub(crate) fn compile_export_row(
+        &self,
+        row: ExportRowInput,
+        constraints: TicketOutput,
+    ) -> Result<crate::batch_export::ExportTicket, ServiceError> {
+        let ExportRowInput {
+            photo_id,
+            source,
+            binding,
+            variant_id,
+            revision_token,
+            document,
+            snapshot,
+        } = row;
+        let TicketOutput {
+            format,
+            size,
+            target: destination,
+            output,
+            privacy,
+        } = constraints;
         let snapshot = self.capture_external(&snapshot);
         let inputs = self.prepare_external(&snapshot.external_refs)?;
         let local_lut = self.prepare_local_lut(&snapshot)?;
@@ -343,18 +444,19 @@ impl EditorService {
         let auto_bindings = auto
             .as_ref()
             .map_or(&[][..], |attachment| attachment.bindings.as_slice());
-        let composition = self.resolve_composition_binding(
-            &snapshot,
-            auto_bindings,
-            prepared.info.effective_size,
-        )?;
+        let composition =
+            self.resolve_composition_binding(&snapshot, auto_bindings, source.effective_size)?;
         let lens = self.resolve_lens_attachment(&snapshot)?;
         let ranges = crate::manual_mask_range::resolve_range_bindings(
             self,
             &snapshot,
-            prepared.info.effective_size,
+            source.effective_size,
         )?;
-        let target = parse_size(&item.size).render_target();
+        let (target, dimensions) = size.resolve(&snapshot, &source, format)?;
+        if let Some(output) = &output {
+            output.validate(format)?;
+            output.validate_extent(dimensions)?;
+        }
         let plan = crate::person::compile_plan_with_deps(
             &snapshot,
             target,
@@ -370,21 +472,15 @@ impl EditorService {
             &ranges,
             Some(&document),
         )?;
-        if plan.plan_id != item.dependency_digest {
-            return Err(ServiceError::Stale("queue.plan"));
-        }
-        let privacy = crate::export_privacy::PrivacySpec::from_keys(
-            item.frozen_privacy.as_deref().unwrap_or(&[]),
-        );
         let warp_slot = document.warp.clone();
         let makeup_slot = document.makeup.clone();
         Ok(crate::batch_export::ExportTicket {
-            photo_id: item.photo_id.clone(),
+            photo_id,
             path: binding.canonical_path.clone(),
-            source: prepared.session.source.clone(),
+            source,
             binding,
-            variant_id: item.variant_id.clone(),
-            revision_token: item.revision_token.clone(),
+            variant_id,
+            revision_token,
             snapshot,
             frozen_document: Some(document),
             inputs,
@@ -398,25 +494,39 @@ impl EditorService {
             lens,
             warp_slot,
             makeup_slot,
-            format: parse_format(&record.format),
-            size: parse_size(&item.size),
+            format,
+            size,
             plan_id: plan.plan_id,
-            file_name: item.file_name.clone(),
-            target: record.target_dir.join(&item.file_name),
+            file_name: destination
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or(ServiceError::Fault("queue.file_name"))?
+                .into(),
+            target: destination,
             prepare_failure: None,
             privacy,
+            output,
+            dimensions: Some(dimensions),
+            journal_key: None,
         })
     }
 
     /// 按冻结文档重建同修订批次并装批位；至少一行可重建才成功。
     ///
     /// 不可重建的行不进新批次、原队列保留待续；成功装批的批次由调用方驱动。
-    fn export_continue_frozen(&self, record: &ExportQueueRecord) -> Result<u64, ServiceError> {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep durable row reconciliation and resume installation together"
+    )]
+    fn export_continue_frozen(&self, record: &mut ExportQueueRecord) -> Result<u64, ServiceError> {
         use crate::batch_export::{
             ActiveBatch, BatchItem, BatchItemState, ExportBatch, ExportTicket,
         };
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        if self.batch_busy() {
+            return Err(ServiceError::Busy("batch"));
+        }
         let pending = |item: &QueueItem| {
             matches!(
                 item.state,
@@ -426,26 +536,129 @@ impl EditorService {
                     | QueueItemState::NeedsReconcile
             )
         };
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let journal = self
+            .publish_journal()
+            .ok_or(ServiceError::Fault("publish_journal_unavailable"))?;
         let mut tickets: Vec<ExportTicket> = Vec::new();
-        for item in record.items.iter().filter(|item| pending(item)) {
-            // 该行不可复现则跳过（保留队列），其他项照常续跑。
-            if let Ok(ticket) = self.rebuild_frozen_ticket(record, item) {
-                tickets.push(ticket);
+        for index in 0..record.items.len() {
+            let item = &mut record.items[index];
+            if item.state == QueueItemState::Published {
+                if let Some(key) = &item.journal_key
+                    && journal
+                        .intent(key)?
+                        .is_none_or(|intent| !journal.verify_target(&intent))
+                {
+                    item.state = QueueItemState::NeedsReconcile;
+                    item.reason = Some("queue.published_changed".into());
+                }
+                continue;
+            }
+            if !pending(item) {
+                continue;
+            }
+            if let Some(key) = &item.journal_key {
+                match journal.intent(key) {
+                    Ok(Some(intent))
+                        if !matches!(
+                            journal.terminal(key),
+                            Some(lumicraft_io::PublishSettlement::NotPublished(_))
+                        ) && journal.verify_target(&intent) =>
+                    {
+                        let _ = journal.settle(key, &lumicraft_io::PublishSettlement::Published);
+                        if let Some(parent) = intent.target.parent() {
+                            let _ = lumicraft_io::publish::cleanup_task_temps(parent, key);
+                        }
+                        item.state = QueueItemState::Published;
+                        item.bytes = Some(intent.bytes);
+                        item.reason = None;
+                        continue;
+                    }
+                    Ok(None) if journal.terminal(key).is_none() => {}
+                    Ok(Some(intent))
+                        if journal.terminal(key)
+                            != Some(lumicraft_io::PublishSettlement::Published)
+                            && std::fs::symlink_metadata(&intent.target).is_err_and(|error| {
+                                error.kind() == std::io::ErrorKind::NotFound
+                            })
+                            && intent.target.parent().is_some_and(std::path::Path::is_dir) => {}
+                    Ok(_)
+                        if matches!(
+                            journal.terminal(key),
+                            Some(lumicraft_io::PublishSettlement::NotPublished(_))
+                        ) => {}
+                    _ => {
+                        item.state = QueueItemState::NeedsReconcile;
+                        item.reason = Some("queue.publish_needs_check".into());
+                        continue;
+                    }
+                }
+            } else if item.state == QueueItemState::NeedsReconcile {
+                continue;
+            }
+            if let Some(key) = &item.journal_key
+                && let Some(parent) = item
+                    .destination
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                && (!key.starts_with("pub-")
+                    || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || lumicraft_io::publish::cleanup_task_temps(parent, key).is_err())
+            {
+                item.state = QueueItemState::Failed;
+                item.reason = Some("queue.staging_cleanup".into());
+                continue;
+            }
+            let result = self.rebuild_frozen_ticket(record, &record.items[index]);
+            match result {
+                Ok(ticket) => tickets.push(ticket),
+                Err(error) => {
+                    record.items[index].state = QueueItemState::Failed;
+                    record.items[index].reason = Some(error.stable_code());
+                }
             }
         }
-        if tickets.is_empty() {
+        archive
+            .put_export_queue(record, QueueState::Stopped)
+            .map_err(|_| ServiceError::Fault("queue.settle"))?;
+        if tickets.is_empty()
+            && record.items.iter().any(pending)
+            && !record.items.iter().any(|row| row.configured_output)
+        {
             return Err(ServiceError::Fault("queue.frozen_none"));
         }
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
-        let format = parse_format(&record.format);
-        let size = parse_size(&record.size);
+        let format = parse_format(&record.format)?;
+        let size = parse_size(&record.size)?;
         let batch = ExportBatch {
             id,
-            items: tickets
+            items: record
+                .items
                 .iter()
-                .map(|ticket| BatchItem {
-                    photo_id: ticket.photo_id.clone(),
-                    state: BatchItemState::Pending,
+                .map(|row| BatchItem {
+                    photo_id: row.photo_id.clone(),
+                    state: match row.state {
+                        QueueItemState::Published => BatchItemState::Published {
+                            bytes: row.bytes.unwrap_or_default(),
+                            file_name: row.file_name.clone(),
+                        },
+                        QueueItemState::Skipped => BatchItemState::Skipped {
+                            reason: "queue.skipped".into(),
+                        },
+                        _ if tickets.iter().any(|ticket| ticket.photo_id == row.photo_id) => {
+                            BatchItemState::Pending
+                        }
+                        _ => BatchItemState::Failed {
+                            reason: row
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| "queue.frozen_none".into()),
+                            attempt: 0,
+                            retryable: false,
+                        },
+                    },
                 })
                 .collect(),
             done: false,
@@ -459,6 +672,7 @@ impl EditorService {
         }
         *slot = Some(ActiveBatch {
             id,
+            queue_id: Some(record.batch_id.clone()),
             batch,
             tickets,
             stop: std::sync::Arc::new(AtomicBool::new(false)),
@@ -481,89 +695,138 @@ impl EditorService {
             .is_ok_and(|binding: Option<SourceBinding>| binding.is_some())
     }
 
-    /// 从在办票构建队列项并落档；全程尽力而为——队列持久化失败不改变出片主流程。
-    /// 已发布项的字节数在结算时写回。
-    pub(crate) fn export_queue_persist_active(&self, batch_id: u64) {
-        let Some(archive) = self.archive_handle() else {
-            return;
-        };
-        let snapshot = {
-            let Ok(slot) = crate::batch_export::lock(&self.batch) else {
-                return;
-            };
-            let Some(active) = slot.as_ref().filter(|a| a.id == batch_id) else {
-                return;
-            };
-            let target_dir = active
-                .tickets
-                .first()
-                .and_then(|t| t.target.parent())
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default();
-            let items: Vec<QueueItem> = active
-                .tickets
-                .iter()
-                .enumerate()
-                .filter(|(_, ticket)| ticket.prepare_failure.is_none())
-                .map(|(ordinal, ticket)| QueueItem {
-                    photo_id: ticket.photo_id.clone(),
-                    binding_sha256: ticket.binding.sha256.clone(),
-                    variant_id: ticket.variant_id.clone(),
-                    revision_token: ticket.revision_token.clone(),
-                    file_name: ticket.file_name.clone(),
-                    format: ticket.format.as_str().to_string(),
-                    size: ticket.size.spec_string(),
-                    imaging_engine: ticket.snapshot.versions.engine.clone(),
-                    dependency_digest: ticket.plan_id.clone(),
-                    frozen_document: ticket
-                        .frozen_document
-                        .as_ref()
-                        .and_then(|document| document.to_json().ok()),
-                    frozen_privacy: Some(
-                        ticket
-                            .privacy
-                            .keep
-                            .iter()
-                            .map(|tag| tag.as_str().to_string())
-                            .collect(),
-                    ),
-                    ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
-                    state: QueueItemState::Pending,
-                    bytes: None,
-                })
-                .collect();
-            let format = active.batch.format;
-            let size = active.batch.size;
-            let stopped = active.batch.stopped;
-            (target_dir, format, size, items, stopped)
-        };
+    /// Freeze new queues before reporting acceptance. Resumed workers reuse their original ID.
+    pub(crate) fn persist_new_export(
+        &self,
+        active: &mut crate::batch_export::ActiveBatch,
+    ) -> Result<(), ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let batch_id = self.next_publish_key().replace("pub-", "export-");
+        let mut items = Vec::new();
+        let mut target_dir = std::path::PathBuf::new();
+        for (ordinal, ticket) in active
+            .tickets
+            .iter()
+            .enumerate()
+            .filter(|(_, ticket)| ticket.prepare_failure.is_none())
+        {
+            let file_name = ticket
+                .target
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or(ServiceError::Fault("queue.file_name"))?
+                .to_owned();
+            if items.is_empty() {
+                target_dir = ticket
+                    .target
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(""))
+                    .to_path_buf();
+            }
+            items.push(QueueItem {
+                photo_id: ticket.photo_id.clone(),
+                binding_sha256: ticket.binding.sha256.clone(),
+                variant_id: ticket.variant_id.clone(),
+                revision_token: ticket.revision_token.clone(),
+                file_name,
+                format: ticket.format.as_str().into(),
+                size: ticket.size.spec_string(),
+                imaging_engine: ticket.snapshot.versions.engine.clone(),
+                dependency_digest: ticket.plan_id.clone(),
+                frozen_document: ticket
+                    .frozen_document
+                    .as_ref()
+                    .map(lumicraft_core::EditDocument::to_json)
+                    .transpose()
+                    .map_err(|_| ServiceError::Fault("queue.document"))?,
+                frozen_privacy: Some(
+                    ticket
+                        .privacy
+                        .keep
+                        .iter()
+                        .map(|tag| tag.as_str().into())
+                        .collect(),
+                ),
+                ordinal: u32::try_from(ordinal)
+                    .map_err(|_| ServiceError::Budget("batch_metadata"))?,
+                output: ticket.output.as_deref().cloned(),
+                configured_output: ticket.output.is_some(),
+                dimensions: ticket.dimensions,
+                journal_key: None,
+                destination: Some(ticket.target.clone()),
+                source_path: Some(ticket.path.clone()),
+                reason: None,
+                state: QueueItemState::Pending,
+                bytes: None,
+            });
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
         let record = ExportQueueRecord {
-            batch_id: format!("export-{batch_id}"),
-            target_dir: snapshot.0,
-            format: snapshot.1.as_str().to_string(),
-            size: snapshot.2.spec_string(),
-            items: snapshot.3,
-            stopped: snapshot.4,
+            batch_id: batch_id.clone(),
+            target_dir,
+            items,
+            format: active.batch.format.as_str().into(),
+            size: active.batch.size.spec_string(),
+            stopped: false,
         };
-        let state = if snapshot.4 {
-            QueueState::Stopped
-        } else {
-            QueueState::Running
-        };
-        let _ = archive.put_export_queue(&record, state);
+        archive
+            .put_export_queue(&record, QueueState::Running)
+            .map_err(|_| ServiceError::Fault("queue.persist"))?;
+        active.queue_id = Some(batch_id);
+        Ok(())
     }
 
-    /// 结算时把终态写回队列；尽力而为，失败不改变出片结果。
-    pub(crate) fn export_queue_settle_active(&self, batch: &crate::batch_export::ExportBatch) {
-        let Some(archive) = self.archive_handle() else {
-            return;
-        };
-        let frozen = archive
-            .export_queue(&format!("export-{}", batch.id))
-            .ok()
-            .flatten();
-        if let Some(frozen) = frozen {
-            let _ = self.export_queue_settle(batch, frozen);
+    /// Release an admitted in-memory worker slot if the thread could not be started.
+    pub fn release_unstarted_export(&self, batch_id: u64) {
+        if let Ok(mut slot) = self.batch.lock()
+            && slot.as_ref().is_some_and(|batch| batch.id == batch_id)
+        {
+            *slot = None;
+        }
+    }
+
+    /// Bind an attempt key and the actual destination before the encoder can publish.
+    pub(crate) fn persist_export_attempt(
+        &self,
+        queue_id: &str,
+        ticket: &mut crate::batch_export::ExportTicket,
+    ) -> Result<(), ServiceError> {
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let mut record = archive
+            .export_queue(queue_id)
+            .map_err(|_| ServiceError::Fault("queue.read"))?
+            .ok_or(ServiceError::Fault("queue.none"))?;
+        let row = record
+            .items
+            .iter_mut()
+            .find(|row| row.photo_id == ticket.photo_id)
+            .ok_or(ServiceError::Fault("queue.row"))?;
+        let key = self.next_publish_key();
+        row.journal_key = Some(key.clone());
+        row.destination = Some(ticket.target.clone());
+        archive
+            .put_export_queue(&record, QueueState::Running)
+            .map_err(|_| ServiceError::Fault("queue.persist"))?;
+        ticket.journal_key = Some(key);
+        Ok(())
+    }
+
+    pub(crate) fn export_queue_settle_active(
+        &self,
+        batch: &crate::batch_export::ExportBatch,
+        queue_id: Option<&str>,
+    ) {
+        let Some(queue_id) = queue_id else { return };
+        if let Some(archive) = self.archive_handle()
+            && let Ok(Some(record)) = archive.export_queue(queue_id)
+        {
+            let _ = self.export_queue_settle(batch, record);
         }
     }
 }

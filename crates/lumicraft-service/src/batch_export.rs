@@ -25,13 +25,31 @@ use crate::workspace::{MAX_GROUP_ITEMS, Workspace, WorkspaceEntry};
 use crate::{EditorService, ImagingSnapshot, SourceRef};
 
 /// 输出尺寸。原尺寸、长边 2048 快选，以及 V3-10 可设的最大长边。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OutputSize {
     Original,
     Fit2048,
     /// 最大长边（像素）。保持比例且不放大；范围在 [`OutputSize::normalize`] 约束。
     MaxLongEdge(u32),
+    Custom(ResizeSpec),
+}
+
+/// Custom size request, resolved against the confirmed crop for each row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizeSpec {
+    pub mode: ResizeMode,
+    pub allow_upscale: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResizeMode {
+    LongEdge(u32),
+    ShortEdge(u32),
+    FitBox { width: u32, height: u32 },
+    ScalePermille(u32),
 }
 
 impl OutputSize {
@@ -54,7 +72,7 @@ impl OutputSize {
     #[must_use]
     pub const fn render_target(self) -> RenderTarget {
         match self {
-            Self::Original => RenderTarget::Full,
+            Self::Original | Self::Custom(_) => RenderTarget::Full,
             Self::Fit2048 => RenderTarget::Fit {
                 width: 2048,
                 height: 2048,
@@ -66,20 +84,85 @@ impl OutputSize {
         }
     }
 
+    /// Resolve crop geometry and the exact output pixel grid together.
+    pub(crate) fn resolve(
+        self,
+        snapshot: &ImagingSnapshot,
+        source: &crate::SourceRef,
+        format: OutputFormat,
+    ) -> Result<(RenderTarget, (u32, u32)), ServiceError> {
+        use lumicraft_core::{Extent, FrameGeometry, PixelRegion};
+        use lumicraft_io::SizeMode;
+        let (width, height) = source.effective_size;
+        let source_extent = Extent::new(width, height);
+        let geometry = if snapshot.crop.is_some() {
+            FrameGeometry::new_extras(
+                source_extent,
+                snapshot.framing,
+                snapshot.crop,
+                snapshot.frame_extras.clone(),
+            )?
+        } else {
+            FrameGeometry::grid_of_extras(
+                source_extent,
+                snapshot.framing,
+                snapshot.frame_extras.clone(),
+            )?
+        };
+        let crop = geometry.output();
+        let extent = (crop.width, crop.height);
+        let (target, dimensions) = if let Self::Custom(spec) = self {
+            let mode = match spec.mode {
+                ResizeMode::LongEdge(value) => SizeMode::MaxLongEdge(value),
+                ResizeMode::ShortEdge(value) => SizeMode::MaxShortEdge(value),
+                ResizeMode::FitBox { width, height } => SizeMode::FitBox { width, height },
+                ResizeMode::ScalePermille(value) => SizeMode::ScalePermille(value),
+            };
+            let dimensions = lumicraft_io::resolve_extent(extent, mode, spec.allow_upscale)
+                .map_err(|_| ServiceError::Fault("export.size.invalid"))?;
+            let target = if dimensions == extent {
+                RenderTarget::Full
+            } else {
+                RenderTarget::Scaled {
+                    region: PixelRegion {
+                        x: 0,
+                        y: 0,
+                        width: crop.width,
+                        height: crop.height,
+                    },
+                    width: dimensions.0,
+                    height: dimensions.1,
+                }
+            };
+            (target, dimensions)
+        } else {
+            let target = self.render_target();
+            (target, lumicraft_core::target_extent(extent, &target))
+        };
+        lumicraft_io::check_dimension(format.encode_format(), dimensions)
+            .map_err(|_| ServiceError::Fault("export.size.format_limit"))?;
+        Ok((target, dimensions))
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Original => "original",
             Self::Fit2048 => "fit2048",
             Self::MaxLongEdge(_) => "maxLongEdge",
+            Self::Custom(_) => "custom",
         }
     }
 
     /// 给 Wire 与持久化的稳定规格串，含具体长边值。
     #[must_use]
+    /// # Panics
+    ///
+    /// Custom sizing contains only serializable integers and booleans.
     pub fn spec_string(self) -> String {
         match self {
             Self::MaxLongEdge(edge) => format!("maxLongEdge:{edge}"),
+            Self::Custom(_) => serde_json::to_string(&self).expect("size contains only integers"),
             other => other.as_str().to_string(),
         }
     }
@@ -237,6 +320,9 @@ pub struct ExportTicket {
     pub prepare_failure: Option<String>,
     /// V3-10：接纳时冻结的导出隐私白名单；执行时只保留其中列出的拍摄参数。
     pub privacy: crate::export_privacy::PrivacySpec,
+    pub(crate) output: Option<Arc<crate::export_finish::FrozenOutput>>,
+    pub(crate) dimensions: Option<(u32, u32)>,
+    pub(crate) journal_key: Option<String>,
 }
 
 /// 一项的终态。
@@ -345,6 +431,7 @@ impl ExportBatch {
 #[derive(Debug)]
 pub struct ActiveBatch {
     pub id: u64,
+    pub(crate) queue_id: Option<String>,
     pub batch: ExportBatch,
     pub tickets: Vec<ExportTicket>,
     pub stop: Arc<AtomicBool>,
@@ -384,10 +471,14 @@ pub struct RetiredTicket {
     pub attempt: u64,
     /// V3-10：续跑/重试时保留接纳时的隐私白名单。
     pub privacy: crate::export_privacy::PrivacySpec,
+    pub(crate) output: Option<Arc<crate::export_finish::FrozenOutput>>,
+    pub(crate) dimensions: Option<(u32, u32)>,
+    pub(crate) journal_key: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct RetiredBatch {
+    pub(crate) queue_id: Option<String>,
     pub batch: ExportBatch,
     pub tickets: Vec<RetiredTicket>,
 }
@@ -624,7 +715,7 @@ pub(super) fn allocate_named(
 }
 
 #[allow(clippy::needless_pass_by_value)]
-pub(super) fn failed_ticket(
+pub(crate) fn failed_ticket(
     entry: &WorkspaceEntry,
     req: &BatchExportRequest,
     file_name: String,
@@ -658,6 +749,9 @@ pub(super) fn failed_ticket(
         target: PathBuf::new(),
         prepare_failure: Some(reason),
         privacy: req.privacy.clone().unwrap_or_default(),
+        output: None,
+        dimensions: None,
+        journal_key: None,
     }
 }
 

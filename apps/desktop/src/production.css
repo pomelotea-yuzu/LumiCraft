@@ -1354,6 +1354,12 @@
       max-width: none; max-height: none; margin: 0; object-fit: contain;
     }
     #export-preview-canvas[hidden] { display: none; }
+    #export-reviewed-plan { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #export-dialog .dlg-row { flex-wrap: wrap; }
+    #export-dialog .dlg-row[hidden], #export-dialog .fmt[hidden] { display: none; }
+    #export-dialog input[type="number"] { width: 78px; min-width: 0; }
+    #export-dialog input[type="checkbox"] { min-width: 0; min-height: 0; }
+    #export-dialog .export-review select { min-width: 0; max-width: 100%; }
     .export-preview-head { margin-bottom: 8px; }
     .export-card > .dlg-actions > button { height: 34px; padding-inline: 13px; }
     #export-location {

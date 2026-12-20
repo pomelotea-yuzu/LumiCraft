@@ -33,8 +33,6 @@ impl EditorService {
         reason = "串行驱动按领取/执行/落定/重试四段展开"
     )]
     pub fn export_drive(&self, id: u64) -> Result<ExportBatch, ServiceError> {
-        // V3-10：接纳后先把冻结元数据入档；写档失败不影响出片主流程。
-        self.export_queue_persist_active(id);
         let mut queue: VecDeque<String> = {
             let slot = lock(&self.batch)?;
             let active = slot
@@ -105,9 +103,14 @@ impl EditorService {
                 // 仅在本尝试尚未被停止时清零上一项遗留的取消位；清零在锁内完成，
                 // 之后到达的 stop 只置真、绝不被这里覆盖。
                 active.current_cancel.store(false, Ordering::SeqCst);
-                (ticket, Arc::clone(&active.current_cancel), attempt)
+                (
+                    ticket,
+                    Arc::clone(&active.current_cancel),
+                    attempt,
+                    active.queue_id.clone(),
+                )
             };
-            let (ticket, cancel, attempt) = claim;
+            let (mut ticket, cancel, attempt, queue_id) = claim;
             // C23 D3：逐项绝对时钟——领取/尝试已定，记一项 claim；同一 Rust 单调钟，
             // 与发布、终态按 batch/item/attempt/冻结修订配对，供首发布与项间间隔复算。
             self.observe_log().emit(
@@ -131,7 +134,10 @@ impl EditorService {
                 self.release_ticket_inputs(id, &photo_id);
                 continue;
             }
-            let result = self.execute_ticket(id, &ticket, attempt, &cancel);
+            let result = queue_id
+                .as_deref()
+                .map_or(Ok(()), |id| self.persist_export_attempt(id, &mut ticket))
+                .and_then(|()| self.execute_ticket(id, &ticket, attempt, &cancel));
             // C23 D3：实际发布/失败时刻（同一 Rust 单调钟），绑定批次/项/尝试/冻结修订；
             // `export_batch.done` 是整批终态，不能替代逐项实际发布。
             let observe_event = if result.is_ok() {
@@ -209,7 +215,11 @@ impl EditorService {
         .ok()?;
         let plan = crate::person::compile_plan_with_deps(
             &ticket.snapshot,
-            ticket.size.render_target(),
+            ticket
+                .size
+                .resolve(&ticket.snapshot, &ticket.source, ticket.format)
+                .ok()?
+                .0,
             &ticket.inputs,
             ticket.local_lut.as_ref(),
             ticket.person.as_ref(),

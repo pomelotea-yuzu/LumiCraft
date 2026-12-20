@@ -64,6 +64,9 @@ impl EditorService {
                             target: ticket.target.clone(),
                             attempt: active.attempts.get(&ticket.photo_id).copied().unwrap_or(0),
                             privacy: ticket.privacy.clone(),
+                            output: ticket.output.clone(),
+                            dimensions: ticket.dimensions,
+                            journal_key: ticket.journal_key.clone(),
                         })
                         .collect();
                     // UI03 R07/R08：启动失败也保留同批其他有效原票，不因回滚丢失。
@@ -76,6 +79,7 @@ impl EditorService {
                         }
                     }
                     *retired = Some(RetiredBatch {
+                        queue_id: active.queue_id.clone(),
                         batch,
                         tickets: rollback_tickets,
                     });
@@ -233,7 +237,11 @@ impl EditorService {
         let inputs = self.prepare_external(&original.0.snapshot.external_refs)?;
         // C30 D5：改变原回执或派工前，用重取的等价绑定重建同身份计划并核对。
         // 内容不等价 ⇒ 计划身份改变 ⇒ 保留原回执与可重试资格，不发布替代成片。
-        let retry_target = original.0.size.render_target();
+        let (retry_target, _) =
+            original
+                .0
+                .size
+                .resolve(&original.0.snapshot, &original.0.source, original.0.format)?;
         // 终态票不持有租约：按原快照引用重新准备，再用原计划身份核验等价输入。
         let retry_lut = self.prepare_local_lut(&original.0.snapshot)?;
         let retry_person = crate::person::resolve_person_attachment(self, &original.0.snapshot)?;
@@ -369,6 +377,9 @@ impl EditorService {
             target,
             prepare_failure: None,
             privacy: constraint.privacy.clone(),
+            output: constraint.output,
+            dimensions: constraint.dimensions,
+            journal_key: constraint.journal_key,
         };
         // 不再 retain：整批行都留下，只把所点行恢复到 Pending。
         if let Some(item) = batch.items.iter_mut().find(|i| i.photo_id == photo_id) {
@@ -384,6 +395,7 @@ impl EditorService {
         attempts.insert(photo_id.to_owned(), attempt);
         *slot = Some(ActiveBatch {
             id,
+            queue_id: retained.queue_id.clone(),
             batch,
             tickets: vec![ticket],
             stop: Arc::new(AtomicBool::new(false)),
@@ -459,6 +471,9 @@ impl EditorService {
                 target: ticket.target.clone(),
                 attempt: active.attempts.get(&ticket.photo_id).copied().unwrap_or(0),
                 privacy: ticket.privacy.clone(),
+                output: ticket.output.clone(),
+                dimensions: ticket.dimensions,
+                journal_key: ticket.journal_key.clone(),
             })
             .collect();
         // UI03 R07：退役重试只重派所点项；同批其他项的有效原票一并带回终态，
@@ -472,6 +487,7 @@ impl EditorService {
         active.tickets.clear();
         if let Ok(mut retired) = lock(&self.retired_batch) {
             *retired = Some(RetiredBatch {
+                queue_id: active.queue_id.clone(),
                 batch: active.batch.clone(),
                 tickets,
             });
@@ -482,7 +498,7 @@ impl EditorService {
         let result = active.batch;
         drop(slot);
         // V3-10：把每项终态写回持久队列；尽力而为，不改变出片结果。
-        self.export_queue_settle_active(&result);
+        self.export_queue_settle_active(&result, active.queue_id.as_deref());
         if result.items.len() > 1 {
             self.reclaim_delivery_residency();
         }
@@ -516,6 +532,9 @@ impl EditorService {
                 size: ticket.size,
                 target: ticket.target.clone(),
                 privacy: ticket.privacy.clone(),
+                output: ticket.output.clone(),
+                dimensions: ticket.dimensions,
+                journal_key: ticket.journal_key.clone(),
             },
             cancel,
             || {

@@ -42,9 +42,11 @@ pub mod error;
 pub mod exit_flow;
 pub mod export;
 mod export_exec;
+pub mod export_finish;
 /// C22 D4 · 默认关闭的领取前真机验证接缝。
 pub mod export_gate;
 pub mod export_manifest;
+pub mod export_preflight;
 /// V3-10 · 导出隐私白名单投影。
 pub mod export_privacy;
 #[cfg(test)]
@@ -553,6 +555,8 @@ pub struct EditorService {
     pub(crate) batch_seq: AtomicU64,
     /// FIX05 · 一次性确认清单、代次门与接纳核验位；不占批次工作位。
     manifest: Mutex<export_manifest::ManifestState>,
+    queue_resume: Mutex<()>,
+    output_review: Mutex<(u64, Option<export_preflight::PreparedExport>)>,
     /// C27 D4：绑定迁移代次与已失效的旧绑定集合。清单发布、装批与当前／单张入槽
     /// 在最终点核对代次与旧绑定，旧票只认原冻结定位。
     binding_generation: AtomicU64,
@@ -732,6 +736,8 @@ impl EditorService {
             last_batch: Mutex::new(None),
             batch_seq: AtomicU64::new(1),
             manifest: Mutex::new(export_manifest::ManifestState::default()),
+            queue_resume: Mutex::default(),
+            output_review: Mutex::default(),
             binding_generation: AtomicU64::new(1),
             invalidated_bindings: Mutex::new(std::collections::HashSet::new()),
             exit: Mutex::new(exit_flow::ExitState::default()),
@@ -4288,6 +4294,9 @@ pub struct FrozenExport {
     pub target: PathBuf,
     /// V3-10：接纳时冻结的隐私白名单；执行时按它注入最小 EXIF。
     pub privacy: export_privacy::PrivacySpec,
+    pub(crate) output: Option<Arc<export_finish::FrozenOutput>>,
+    pub(crate) dimensions: Option<(u32, u32)>,
+    pub(crate) journal_key: Option<String>,
 }
 
 /// 准备失败项的票占位源与快照：只满足类型约束，永不被派工。

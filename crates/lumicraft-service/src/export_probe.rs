@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub enum ExportProbePoint {
     /// C33：已生成共享散景帧，编码器尚未开始消费行。
     LensBeforeEncode,
+    OutputBeforeFullEncode,
     /// 旧单张写入完成、发布前取消检查之后。
     SingleBeforePublish,
     /// 冻结票最后一次取消检查之前。

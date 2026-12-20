@@ -5,6 +5,7 @@ import {
   findExportPreset,
   loadExportPresets,
   removeExportPreset,
+  renameExportPreset,
   saveExportPresets,
   upsertExportPreset,
 } from "./export_presets.js";
@@ -73,6 +74,18 @@ export function createExportController({
   let submitting = false;
   let buttonsBound = false;
   let eventsBound = false;
+  let capabilities = [];
+  let review = null;
+  let reviewIntent = 0;
+  let reviewTimer = null;
+  let previewRunning = false;
+  let nextPreview = null;
+  const control = (id) => doc.getElementById(id);
+  const value = (id, fallback = "") => control(id)?.value || fallback;
+  const checked = (id) => Boolean(control(id)?.checked);
+  const setValue = (id, next) => { if (control(id)) control(id).value = String(next ?? ""); };
+  const setChecked = (id, next) => { if (control(id)) control(id).checked = Boolean(next); };
+
 
   function radioValue(name, fallback) {
     const node = doc.querySelector(`input[name="${name}"]:checked`);
@@ -87,9 +100,133 @@ export function createExportController({
       checked: (id) => doc.getElementById(id)?.checked === true,
     };
     const options = buildExportOptions(read);
-    const size = radioValue("export-size", "original");
-    const edge = read.value("export-max-edge");
-    return { options, size: edge.trim() ? { maxLongEdge: Number(edge) } : size };
+    const sizeChoice = radioValue("export-size", "original");
+    const custom = value("export-custom-size");
+    const edge = Number(value("export-max-edge"));
+    let size = sizeChoice;
+    if (custom) {
+      const setting = custom === "fitBox" ? { width: edge, height: Number(value("export-size-height")) }
+        : custom === "scalePermille" ? Math.round(edge * 10) : edge;
+      size = { custom: { mode: { [custom]: setting }, allowUpscale: checked("export-upscale") } };
+    }
+    const format = pendingExport?.format ?? radioValue("export-format", "png");
+    const defaults = buildEncodeSpec(format);
+    const encode = {
+      ...defaults,
+      depth: value("export-depth", defaults.depth),
+      color: value("export-color", defaults.color),
+      background: value("export-background", defaults.background),
+      quality: Number(value("export-quality", defaults.quality)),
+      compression: Number(value("export-compression", defaults.compression)),
+    };
+    const text = value("export-watermark").trim();
+    const watermark = text ? {
+      text, corner: value("export-watermark-corner", "bottomRight"),
+      relativeSizePermille: Math.round(Number(value("export-watermark-size", 7)) * 10),
+      opacity: Math.round(Number(value("export-watermark-opacity", 70)) * 255 / 100),
+    } : null;
+    return { options, size, output: { encode, sharpen: checked("export-sharpen"), watermark } };
+  }
+
+  function syncOutputForm(changeFormat = false) {
+    const format = pendingExport?.format ?? radioValue("export-format", "png");
+    const cap = capabilities.find((item) => item.format === format);
+    const defaults = buildEncodeSpec(format);
+    for (const node of doc.querySelectorAll('input[name="export-format"]') ?? []) {
+      const supported = capabilities.find((item) => item.format === node.value);
+      node.disabled = supported?.available === false && node.value !== format;
+    }
+    const reset = [];
+    for (const [key, choices, text] of [
+      ["depth", cap?.depths, "位深"], ["color", cap?.colors, "色彩"], ["background", cap?.backgrounds, "背景"],
+    ]) {
+      const node = control(`export-${key}`);
+      if (!node) continue;
+      if (choices && !choices.includes(node.value) && changeFormat) {
+        node.value = choices.includes(defaults[key]) ? defaults[key] : choices[0];
+        reset.push(text);
+      }
+      if (!node.value) node.value = defaults[key];
+      for (const option of node.options ?? []) option.disabled = choices && !choices.includes(option.value);
+    }
+    if (control("export-quality")) control("export-quality").disabled = cap?.quality === false;
+    if (control("export-compression")) control("export-compression").disabled = cap?.compression === false;
+    if (control("export-format-note")) control("export-format-note").textContent = [
+      cap?.available === false ? "此主机无法编码该格式" : cap?.note,
+      reset.length ? `已按格式调整${reset.join("、")}` : "",
+    ].filter(Boolean).join("。");
+    if (control("export-custom-values")) control("export-custom-values").hidden = !value("export-custom-size");
+    if (control("export-size-height")) control("export-size-height").hidden = value("export-custom-size") !== "fitBox";
+    if (control("export-watermark-settings")) control("export-watermark-settings").hidden = !value("export-watermark").trim();
+    if (control("export-preview-region")) control("export-preview-region").hidden = !checked("export-preview-actual");
+  }
+
+  function exportRequest(captured, settings) {
+    if (captured.namedSet) {
+      return {
+        workspaceId: captured.workspaceId ?? "", currentPhotoId: captured.currentId ?? "",
+        activationId: 0, baseRevision: 0, scope: { scope: "all" },
+        format: captured.format, size: settings.size, targetDir: captured.chosenDir,
+        ...settings.options,
+      };
+    }
+    return captured.scope === "current"
+      ? buildExportRequest(captured, "current", captured.format, settings.size, captured.chosenDir, settings.options)
+      : manifest && buildManifestExportRequest(manifest, captured.format, settings.size, captured.chosenDir, settings.options);
+  }
+
+  function explainExport(reason) {
+    const labels = {
+      "export.target_exists": "同名文件已存在，已跳过",
+      "export.size.format_limit": "尺寸超出格式支持范围",
+      "export.size.invalid": "请输入有效尺寸",
+      "export.watermark.text": "水印支持英文字母、数字和常用 ASCII 标点",
+      "export.watermark.size": "成片太小，无法放下水印",
+      "export.watermark.invalid": "请检查水印大小与不透明度",
+      "export.output.combination": "当前格式不支持所选位深、色彩、背景或质量",
+      "export.codec.unavailable": "此主机无法编码该格式",
+      "export.privacy.unsupported": "当前格式无法保留拍摄参数，请更改元数据设置或选其他格式",
+      "target_directory": "目标文件夹不可用",
+      "export.review_changed": "清单已变化，请重新核对",
+    };
+    const text = String(reason ?? "");
+    return Object.entries(labels).find(([code]) => text.endsWith(code))?.[1] ?? text;
+  }
+
+  function refreshReview() {
+    const token = ++reviewIntent;
+    clearTimeout(reviewTimer);
+    review = null;
+    const box = control("export-reviewed-plan");
+    if (box) {
+      box.hidden = !pendingExport?.chosenDir;
+      box.textContent = box.hidden ? "" : "正在核对成片计划…";
+    }
+    refreshStart();
+    const captured = pendingExport;
+    if (!captured?.chosenDir || preparingIntent) return;
+    const settings = exportOptions();
+    const req = exportRequest(captured, settings);
+    if (!req) return;
+    reviewTimer = setTimeout(async () => {
+      try {
+        const result = await invoke("prod_export_preflight", { req, output: settings.output, namedSet: captured.namedSet });
+        if (token !== reviewIntent || captured !== pendingExport) return;
+        const valid = result.rows.filter((row) => !row.reason).length;
+        review = { ...result, req, valid };
+        if (box) {
+          box.hidden = false;
+          box.textContent = result.rows.map((row) =>
+            `${row.name} → ${row.fileName}${row.dimensions ? ` · ${row.dimensions.join(" × ")}` : ""}${row.reason ? ` · ${explainExport(row.reason)}` : ""}`,
+          ).join("\n");
+        }
+        updateNote();
+      } catch (error) {
+        if (token === reviewIntent && box) box.textContent = explainExport(error?.message ?? error);
+      } finally {
+        if (token === reviewIntent) refreshStart();
+      }
+    }, 70);
   }
 
   function bindRadio(name, handler) {
@@ -134,7 +271,10 @@ export function createExportController({
 
   function updateNote() {
     if (!pendingExport) return;
-    if (manifest) {
+    if (pendingExport.namedSet) {
+      el.note.textContent = `按组图顺序导出 ${pendingExport.members.length} 张`;
+      el.start.textContent = "导出";
+    } else if (manifest) {
       const summary = manifestSummary(manifest);
       const parts = [`范围 ${summary.range} 张`, `当前可处理 ${summary.processable} 张`];
       if (summary.mixed) parts.push(`不可用 ${summary.unavailable} 张`);
@@ -146,6 +286,11 @@ export function createExportController({
       el.note.textContent = `将导出${formatScope(pendingExport.scope)} ${ids.length} 张的已确认编辑（不含未确认草稿）`;
       el.start.textContent = "导出";
     }
+    if (review) {
+      el.start.textContent = `导出 ${review.valid} 张`;
+      const skipped = review.rows.length - review.valid;
+      if (skipped) el.note.textContent += `。将跳过 ${skipped} 项，原因见清单。`;
+    }
     refreshStart();
   }
 
@@ -156,21 +301,26 @@ export function createExportController({
       return;
     }
     const summary = manifest ? manifestSummary(manifest) : null;
-    const processable = summary ? summary.processable : scopeIds(pendingExport, pendingExport.scope).length;
+    const processable = pendingExport.members?.length ?? (summary ? summary.processable : scopeIds(pendingExport, pendingExport.scope).length);
     el.start.disabled = processable === 0
       || !pendingExport.chosenDir
+      || !review?.valid
       || preparingIntent !== 0
-      || (pendingExport.scope !== "current" && !manifest);
+      || (!pendingExport.namedSet && pendingExport.scope !== "current" && !manifest);
   }
 
   function retireIntent() {
     previewToken += 1;
+    reviewIntent += 1;
+    clearTimeout(reviewTimer);
+    review = null;
+    nextPreview = null;
     const previous = pendingExport;
     manifest = null;
     pendingExport = null;
     preparingIntent = 0;
     pickIntent += 1;
-    if (previous && previous.scope !== "current") {
+    if (previous && previous.scope !== "current" && !previous.namedSet) {
       void invoke("prod_export_manifest_cancel", { intent: previous.intent }).catch(() => {});
     }
   }
@@ -188,80 +338,134 @@ export function createExportController({
       }
       manifest = value;
       renderManifest(manifest);
+      updatePreviewRows();
+      void refreshPreview();
       updateNote();
     } catch (error) {
       if (intent === exportIntent) fail(error?.message || String(error));
     } finally {
       if (intent === exportIntent) {
         preparingIntent = 0;
-        refreshStart();
+        refreshReview();
       }
     }
   }
 
-  // V3-03/4.1：当前一张的成片预览。收到 PNG 字节后按 blob 画到画布；
-  // 更换尺寸/范围作废旧预览，只有 scope=current 才显示（批量走清单）。
   let previewToken = 0;
-  async function refreshPreview(scope) {
+
+  function updatePreviewRows() {
+    const select = control("export-preview-row");
+    if (!select) return;
+    const rows = pendingExport?.members?.map((member) => ({
+      photoId: member.memberId, name: member.displayName,
+      variantName: member.variantId ? "指定版本" : "原片",
+    })) ?? manifest?.rows.filter((row) => row.kind !== "unavailable") ?? [];
+    const selected = select.value;
+    select.replaceChildren();
+    for (const row of rows) {
+      const option = doc.createElement("option");
+      option.value = row.photoId;
+      option.textContent = row.variantName ? `${row.name} · ${row.variantName}` : row.name;
+      select.appendChild(option);
+    }
+    select.value = rows.find((row) => row.photoId === selected)?.photoId ?? rows[0]?.photoId ?? "";
+    select.hidden = !rows.length;
+  }
+
+  function refreshPreview() {
     const token = ++previewToken;
-    if (!el.preview) return;
-    if (scope !== "current") {
+    if (!el.preview || !pendingExport) return;
+    const photoId = pendingExport.scope === "current" ? pendingExport.currentId : value("export-preview-row");
+    if (!photoId) {
       el.preview.hidden = true;
       return;
     }
-    const { size } = exportOptions();
-    const maxLongEdge = typeof size === "object" ? size.maxLongEdge : null;
+    const actual = checked("export-preview-actual");
+    const density = doc.defaultView?.devicePixelRatio || 1;
+    const viewport = el.previewCanvas?.parentElement?.getBoundingClientRect?.();
+    const region = actual ? [
+      Math.max(0, Math.floor(Number(value("export-preview-x")) || 0)),
+      Math.max(0, Math.floor(Number(value("export-preview-y")) || 0)),
+      Math.max(1, Math.floor((viewport?.width || 320) * density)),
+      Math.max(1, Math.floor((viewport?.height || 220) * density)),
+    ] : null;
+    const { size, output } = exportOptions();
     el.preview.hidden = false;
-    el.previewCanvas.hidden = true;
-    el.previewMeta.textContent = "";
     el.previewNote.textContent = "正在生成成片预览…";
-    if (maxLongEdge !== null && (!Number.isInteger(maxLongEdge) || maxLongEdge < 64 || maxLongEdge > 16384)) {
-      el.previewNote.textContent = "最大长边须为 64–16384 像素的整数。";
-      return;
-    }
+    nextPreview = { token, actual, density, args: {
+      photoId, revision: pendingExport.baseRevision, manifestId: manifest?.manifestId,
+      size, output, namedSet: pendingExport.namedSet, view: { clip: checked("export-preview-clip"), region },
+    } };
+    if (!previewRunning) void runPreview();
+  }
+
+  async function runPreview() {
+    const request = nextPreview;
+    if (!request) return;
+    nextPreview = null;
+    previewRunning = true;
+    const current = () => request.token === previewToken && !el.dialog.hidden;
     try {
-      const encode = buildEncodeSpec(pendingExport?.format ?? "png");
-      const bytes = await invoke("prod_export_preview", { originalSize: size === "original", maxLongEdge, encode });
-      if (token !== previewToken || el.dialog.hidden) return; // 迟到/已关：丢弃
-      const blob = new Blob([bytes], { type: "image/png" });
+      const packet = new Uint8Array(await invoke("prod_export_row_preview", request.args));
+      if (!current()) return;
+      const header = new DataView(packet.buffer, packet.byteOffset, 8);
+      const width = header.getUint32(0, true);
+      const height = header.getUint32(4, true);
+      const blob = new Blob([packet.subarray(8)], { type: "image/png" });
       const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => {
-        URL.revokeObjectURL(url);
-        if (token !== previewToken || el.dialog.hidden) return;
-        const ctx = el.previewCanvas.getContext("2d");
-        el.previewCanvas.width = img.naturalWidth;
-        el.previewCanvas.height = img.naturalHeight;
-        ctx.clearRect(0, 0, img.naturalWidth, img.naturalHeight);
+      try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        if (!current()) return;
+        const p3 = request.args.output.encode.color === "displayP3";
+        const p3Screen = doc.defaultView?.matchMedia?.("(color-gamut: p3)").matches;
+        const canvas = el.previewCanvas;
+        // The first context fixes canvas gamut. Keep a separate canvas for the selected gamut when it changes.
+        const gamut = p3 && p3Screen ? "display-p3" : "srgb";
+        if (canvas.dataset.gamut && canvas.dataset.gamut !== gamut && canvas.cloneNode) {
+          const replacement = canvas.cloneNode(false);
+          canvas.replaceWith(replacement);
+          el.previewCanvas = replacement;
+        }
+        const surface = el.previewCanvas;
+        surface.dataset.gamut = gamut;
+        const ctx = surface.getContext("2d", { colorSpace: gamut });
+        surface.width = img.naturalWidth;
+        surface.height = img.naturalHeight;
+        surface.style.width = request.actual ? `${img.naturalWidth / request.density}px` : "";
+        surface.style.height = request.actual ? `${img.naturalHeight / request.density}px` : "";
         ctx.drawImage(img, 0, 0);
-        el.previewCanvas.hidden = false;
-        el.previewMeta.textContent = `sRGB · SDR · ${img.naturalWidth} × ${img.naturalHeight}`;
-        el.previewNote.textContent = lossyPreviewNote(pendingExport?.format);
-      };
-      img.onerror = () => {
+        surface.hidden = false;
+        el.previewMeta.textContent = `${p3 ? "Display P3" : "sRGB"} · SDR · ${width} × ${height}`;
+        el.previewNote.textContent = [
+          request.actual ? "100% 局部" : "适窗预览",
+          p3 && !p3Screen ? "当前屏幕按 sRGB 显示" : "",
+          lossyPreviewNote(request.args.output.encode.format),
+        ].filter(Boolean).join(" · ");
+      } finally {
         URL.revokeObjectURL(url);
-        if (token === previewToken) el.previewNote.textContent = "无法显示成片预览。";
-      };
-      img.src = url;
-    } catch (error) {
-      if (token === previewToken) {
-        // 预览失败不阻断导出确认（R3）：只在本区说明原因。
-        el.preview.hidden = false;
-        el.previewNote.textContent = String(error?.message || error).includes("unconfirmed")
-          ? "请先确认正在进行的调整，再打开导出。"
-          : "成片预览未能生成，可重新打开导出重试。";
       }
+    } catch (error) {
+      if (current()) {
+        el.previewNote.textContent = request.actual
+          ? "100% 局部无法生成，可关闭 100% 返回适窗。"
+          : `成片预览无法生成。 ${explainExport(error?.message ?? error)}`;
+      }
+    } finally {
+      previewRunning = false;
+      if (nextPreview) void runPreview();
     }
   }
 
-  function openExportDialog() {
+  function openExportDialog(named = null, returnToSet = null) {
     try {
       if (pendingExport) retireIntent();
       refreshPresetList();
       const context = readExportContext();
-      if (!context.sessionToken) throw new Error("service.session.none");
+      if (!named?.setId && !context.sessionToken) throw new Error("service.session.none");
       const captured = openExportContext(context);
-      const scope = radioValue("export-scope", "current");
+      const scope = named?.setId ? "all" : radioValue("export-scope", "current");
       const intent = exportIntent + 1;
       exportIntent = intent;
       pickIntent += 1;
@@ -273,6 +477,10 @@ export function createExportController({
         intent,
         // UI03 D3：新开面板不继承上次目录；关面板作废意图。
         chosenDir: null,
+        ...(named?.setId ? {
+          namedSet: { setId: named.setId, revision: named.revision },
+          members: named.members, returnToSet,
+        } : {}),
       };
       manifest = null;
       preparingIntent = 0;
@@ -282,15 +490,30 @@ export function createExportController({
         el.location.textContent = "";
       }
       renderManifest(null);
+      updatePreviewRows();
+      syncOutputForm();
+      void invoke("prod_export_capabilities").then((items) => {
+        capabilities = items ?? [];
+        if (intent === exportIntent) syncOutputForm();
+      }).catch(() => {});
+      const setLabel = control("export-named-set");
+      if (setLabel) {
+        setLabel.hidden = !pendingExport.namedSet;
+        setLabel.textContent = named?.displayName ?? "";
+      }
       const group = Boolean(captured.workspaceId);
       for (const item of ["current", "selected", "all", "stars"]) {
         const scopeEl = doc.getElementById(`export-scope-${item}`);
-        if (scopeEl) scopeEl.disabled = !group && item !== "current";
+        if (scopeEl) {
+          scopeEl.disabled = Boolean(pendingExport.namedSet) || (!group && item !== "current");
+          const label = scopeEl.closest?.("label");
+          if (label) label.hidden = Boolean(pendingExport.namedSet);
+        }
       }
       const count = scopeIds(captured, "selected").length;
       const selectedEl = doc.getElementById("export-scope-selected");
       const selectedCountEl = doc.getElementById("export-scope-selected-count");
-      if (selectedEl) selectedEl.disabled = count === 0;
+      if (selectedEl) selectedEl.disabled = Boolean(pendingExport.namedSet) || count === 0;
       if (selectedCountEl) selectedCountEl.textContent = `所选 ${count} 张`;
       const allCountEl = doc.getElementById("export-scope-all-count");
       if (allCountEl) allCountEl.textContent = `整组 ${captured.entries.length} 张`;
@@ -298,7 +521,7 @@ export function createExportController({
       const starsCount = scopeIds(captured, "stars").length;
       const starsEl = doc.getElementById("export-scope-stars");
       const starsCountEl = doc.getElementById("export-scope-stars-count");
-      if (starsEl) starsEl.disabled = starsCount === 0;
+      if (starsEl) starsEl.disabled = Boolean(pendingExport.namedSet) || starsCount === 0;
       if (starsCountEl) starsCountEl.textContent = `星标 ${starsCount} 张`;
       updateNote();
       refreshStart();
@@ -307,8 +530,8 @@ export function createExportController({
       clearError();
       // C32-03：没有旧批时也必须能查看和发起核对；打开面板即只读列一次未闭环项。
       void refreshReconcile().catch(() => {});
-      void refreshPreview(scope);
-      if (scope !== "current") void prepareManifest(intent, pendingExport, scope);
+      void refreshPreview();
+      if (!pendingExport.namedSet && scope !== "current") void prepareManifest(intent, pendingExport, scope);
     } catch (error) {
       fail(error?.message || String(error));
     }
@@ -414,7 +637,7 @@ export function createExportController({
       pick !== pickIntent ||
       intent !== exportIntent ||
       pendingExport !== captured ||
-      exportContextStale(captured, readExportContext())
+      (!captured.namedSet && exportContextStale(captured, readExportContext()))
     ) return;
     if (!chosen) {
       // 取消选址保留先前已选目录与面板；焦点回选址控件。
@@ -427,7 +650,7 @@ export function createExportController({
       el.location.hidden = false;
       el.location.textContent = `位置：${chosen}`;
     }
-    refreshStart();
+    refreshReview();
     el.pickDir?.focus?.();
     clearError();
   }
@@ -437,38 +660,34 @@ export function createExportController({
     const captured = pendingExport;
     if (!captured || submitting) return;
     const scope = captured.scope;
-    if (!captured.chosenDir || preparingIntent !== 0 || (scope !== "current" && !manifest)) {
+    if (!captured.chosenDir || preparingIntent !== 0 || !review?.valid) {
       status("请先选择文件夹并等待清单就绪");
       return;
     }
-    if (!canSubmitExport(captured, readExportContext(), captured.chosenDir)) {
+    if (!captured.namedSet && !canSubmitExport(captured, readExportContext(), captured.chosenDir)) {
       status("会话已变：请重新打开导出面板");
       return;
     }
     submitting = true;
     refreshStart();
     try {
-      // 发令前固定不可变摘要；响应按发令意图与批次 ID 归属。
-      const { options, size } = exportOptions();
-      const base = scope === "current"
-        ? buildExportRequest(captured, "current", captured.format, size, captured.chosenDir, options)
-        : buildManifestExportRequest(manifest, captured.format, size, captured.chosenDir, options);
-      if (!base) {
-        fail("service.fault.export.empty");
-        return;
-      }
-      const batch = await invoke("prod_export_begin", { req: base });
+      const batch = await invoke("prod_export_begin", { req: review.req, preflightId: review.id });
       adoptBatch(batch);
       status(`导出${formatScope(scope)} ${batch.items.length} 张 → ${captured.chosenDir}`);
       clearError();
       el.dialog.hidden = true;
       onDialogClose?.();
       pendingExport = null;
+      captured.returnToSet?.();
       manifest = null;
       renderManifest(null);
       pickIntent += 1;
     } catch (error) {
-      fail(error?.message || String(error));
+      if (String(error?.message ?? error).includes("stale")) {
+        if (!captured.namedSet && scope !== "current") void prepareManifest(captured.intent, captured, scope);
+        else refreshReview();
+      }
+      fail(explainExport(error?.message ?? error));
     } finally {
       submitting = false;
       refreshStart();
@@ -477,11 +696,13 @@ export function createExportController({
 
   /** UI03 D3：取消当前草案并关面板；迟到的选址／清单回执不得复活。 */
   function closeDialog() {
+    const returnToSet = pendingExport?.returnToSet;
     retireIntent();
     el.dialog.hidden = true;
     onDialogClose?.();
     status("已取消导出：未写任何文件");
-    doc.getElementById("export-open")?.focus?.();
+    if (returnToSet) returnToSet();
+    else doc.getElementById("export-open")?.focus?.();
   }
 
   // V3-18/2.6：本机导出预设。持久化失败只影响跨会话保留，不影响本次出片。
@@ -525,6 +746,16 @@ export function createExportController({
     setRadio("export-size", settings.size);
     const edge = doc.getElementById("export-max-edge");
     if (edge) edge.value = settings.maxEdge ?? "";
+    setValue("export-custom-size", settings.customSize ?? (settings.maxEdge ? "longEdge" : ""));
+    setValue("export-size-height", settings.height ?? 1080);
+    setChecked("export-upscale", settings.upscale);
+    for (const key of ["depth", "color", "background", "quality", "compression", "watermark"]) {
+      setValue(`export-${key}`, settings[key]);
+    }
+    setChecked("export-sharpen", settings.sharpen);
+    setValue("export-watermark-corner", settings.watermarkCorner ?? "bottomRight");
+    setValue("export-watermark-size", settings.watermarkSize ?? 7);
+    setValue("export-watermark-opacity", settings.watermarkOpacity ?? 70);
     // 命名与隐私：按预设填回控件（无控件时忽略，不影响出片）。
     const naming = settings.naming ?? {};
     setRadio("export-naming", naming.mode ?? "original");
@@ -540,7 +771,7 @@ export function createExportController({
       if (node) node.checked = (settings.privacyKeep ?? []).includes(tag);
     }
     if (pendingExport) pendingExport.format = settings.format ?? "png";
-    updateNote?.();
+    settingsChanged();
     status(`已应用导出预设：${name}`);
   }
 
@@ -555,8 +786,16 @@ export function createExportController({
     return {
       format: radioValue("export-format", "png"),
       size,
-      maxEdge: edge,
-      ...buildEncodeSpec(radioValue("export-format", "png")),
+      maxEdge: value("export-custom-size") ? edge : "",
+      ...exportOptions().output.encode,
+      customSize: value("export-custom-size"),
+      height: value("export-size-height"),
+      upscale: checked("export-upscale"),
+      sharpen: checked("export-sharpen"),
+      watermark: value("export-watermark"),
+      watermarkCorner: value("export-watermark-corner"),
+      watermarkSize: value("export-watermark-size"),
+      watermarkOpacity: value("export-watermark-opacity"),
       naming: options.naming,
       privacyKeep: options.privacy?.keep ?? [],
     };
@@ -589,6 +828,28 @@ export function createExportController({
     status(`已删除导出预设：${name}`);
   }
 
+  function renamePreset() {
+    const from = value("export-preset-list");
+    const name = value("export-preset-name").trim();
+    const presets = loadExportPresets(presetStorage());
+    const renamed = renameExportPreset(presets, from, name);
+    if (renamed === presets) {
+      status("请输入未使用的新预设名");
+      return;
+    }
+    saveExportPresets(renamed, presetStorage());
+    refreshPresetList();
+    setValue("export-preset-list", name);
+  }
+
+  function settingsChanged(changeFormat = false) {
+    if (!pendingExport) return;
+    syncOutputForm(changeFormat);
+    updateNote();
+    refreshReview();
+    void refreshPreview();
+  }
+
   function bindButtons() {
     if (buttonsBound) return;
     buttonsBound = true;
@@ -597,6 +858,7 @@ export function createExportController({
     doc.getElementById("export-dismiss")?.addEventListener("click", closeDialog);
     doc.getElementById("export-preset-apply")?.addEventListener("click", applyPreset);
     doc.getElementById("export-preset-save")?.addEventListener("click", savePreset);
+    control("export-preset-rename")?.addEventListener("click", renamePreset);
     doc.getElementById("export-preset-delete")?.addEventListener("click", deletePreset);
     bindRadio("export-scope", () => {
       // UI03 D3：改范围才重取清单，但同一面板保留已选目录。
@@ -608,28 +870,32 @@ export function createExportController({
           el.location.hidden = false;
           el.location.textContent = `位置：${keepDir}`;
         }
-        refreshStart();
+        refreshReview();
       }
     });
     bindRadio("export-format", () => {
-      if (pendingExport) {
-        pendingExport.format = radioValue("export-format", "png");
-        updateNote();
-        if (!el.previewCanvas?.hidden && el.previewNote) {
-          el.previewNote.textContent = lossyPreviewNote(pendingExport.format);
-        }
-      }
+      if (!pendingExport) return;
+      pendingExport.format = radioValue("export-format", "png");
+      settingsChanged(true);
     });
     bindRadio("export-size", () => {
-      if (pendingExport) updateNote();
-      // V3-03/4.1：切换原尺寸/2048 后重新取预览，旧帧由 previewToken 作废。
-      void refreshPreview(radioValue("export-scope", "current"));
+      setValue("export-custom-size", "");
+      settingsChanged();
     });
-    doc.getElementById("export-max-edge")?.addEventListener("change", () => {
-      if (!pendingExport) return;
-      updateNote();
-      void refreshPreview(pendingExport.scope);
-    });
+    bindRadio("export-naming", () => settingsChanged());
+    for (const id of [
+      "custom-size", "max-edge", "size-height", "upscale", "color", "depth", "background",
+      "quality", "compression", "sharpen", "watermark", "watermark-corner", "watermark-size",
+      "watermark-opacity", "naming-prefix", "privacy-shutter", "privacy-aperture", "privacy-iso", "privacy-focal",
+    ]) {
+      control(`export-${id}`)?.addEventListener("change", () => settingsChanged());
+    }
+    for (const id of ["preview-actual", "preview-clip", "preview-row", "preview-x", "preview-y"]) {
+      control(`export-${id}`)?.addEventListener("change", () => {
+        syncOutputForm();
+        void refreshPreview();
+      });
+    }
     el.pickDir?.addEventListener("click", () => {
       pickDirectory().catch((error) => fail(error?.message || String(error)));
     });
@@ -644,6 +910,7 @@ export function createExportController({
   function bindEvents() {
     if (eventsBound) return;
     eventsBound = true;
+    listen("prod-display-change", () => { if (pendingExport) void refreshPreview(); });
     listen("prod-export-batch", (event) => {
       const update = event.payload;
       if (update.batch && update.status === "accepted") adoptBatch(update.batch);

@@ -172,7 +172,16 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
       name.className = "task-name";
       const done = queue.items.filter((item) => item.state === "published").length;
       name.textContent = `${queue.batchId}：未完成 ${queue.items.length - done} 项`;
-      line.append(name);
+      name.title = queue.items.filter((item) => item.reason).map((item) =>
+        `${item.fileName} · ${item.reason}`).join("\n");
+      if (name.title) {
+        const detail = doc.createElement("span");
+        detail.className = "task-name";
+        detail.textContent = name.title.replaceAll("\n", "；");
+        line.append(name, detail);
+      } else {
+        line.append(name);
+      }
       const resume = doc.createElement("button");
       resume.textContent = "继续导出";
       resume.addEventListener("click", () => {
@@ -186,7 +195,10 @@ export function createTaskController({ document: doc, invoke, status, fail, onSy
             }
             return loadUnfinished();
           })
-          .catch(reportError);
+          .catch((error) => {
+            void loadUnfinished().catch(() => {});
+            reportError(error);
+          });
       });
       line.append(resume);
       unfinishedEl.append(line);

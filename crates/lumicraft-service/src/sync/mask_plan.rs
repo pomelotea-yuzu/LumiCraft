@@ -483,6 +483,7 @@ impl EditorService {
                 target,
                 &[],
                 None,
+                None,
             )?;
             let after = self.render_document_preview(
                 &prepared.session,
@@ -490,6 +491,7 @@ impl EditorService {
                 prepared.revision,
                 target,
                 &candidate.objects,
+                None,
                 None,
             )?;
             row.before_png = Some(encode_png(&before)?);

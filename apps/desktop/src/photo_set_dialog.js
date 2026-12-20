@@ -13,6 +13,7 @@ export function createPhotoSetDialog({
   onSave,
   onDelete,
   onSync,
+  onExport,
   onEditMember,
   onAddFromSelection,
   onNotice,
@@ -59,6 +60,7 @@ export function createPhotoSetDialog({
   });
   el.save?.addEventListener("click", () => onSave?.({ name: el.editName?.value.trim() ?? "" }));
   el.del?.addEventListener("click", () => onDelete?.());
+  doc.getElementById("photo-set-export")?.addEventListener("click", () => onExport?.());
   doc.getElementById("photo-set-sync")?.addEventListener("click", () => onSync?.());
   el.prev?.addEventListener("click", () => onOpen?.({ step: -1 }));
   el.next?.addEventListener("click", () => onOpen?.({ step: 1 }));

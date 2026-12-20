@@ -187,6 +187,26 @@ impl EditorService {
         &self,
         req: &ExportManifestRequest,
     ) -> Result<ExportManifest, ServiceError> {
+        self.prepare_export_manifest_mode(req, false)
+    }
+
+    /// Prepare a desktop export while preserving unreadable non-current rows.
+    ///
+    /// # Errors
+    ///
+    /// Stale context, unavailable current source or unavailable archive.
+    pub fn prepare_desktop_export_manifest(
+        &self,
+        req: &ExportManifestRequest,
+    ) -> Result<ExportManifest, ServiceError> {
+        self.prepare_export_manifest_mode(req, true)
+    }
+
+    fn prepare_export_manifest_mode(
+        &self,
+        req: &ExportManifestRequest,
+        keep_bad_rows: bool,
+    ) -> Result<ExportManifest, ServiceError> {
         {
             let mut state = lock(&self.manifest)?;
             if req.intent <= state.intent_high {
@@ -196,7 +216,7 @@ impl EditorService {
             state.preparing_intent = Some(req.intent);
             state.current = None;
         }
-        let result = self.prepare_manifest_inner(req);
+        let result = self.prepare_manifest_inner(req, keep_bad_rows);
         let mut state = lock(&self.manifest)?;
         if state.preparing_intent != Some(req.intent) {
             return Err(ServiceError::Stale("manifest.intent"));
@@ -215,6 +235,7 @@ impl EditorService {
     fn prepare_manifest_inner(
         &self,
         req: &ExportManifestRequest,
+        keep_bad_rows: bool,
     ) -> Result<(ExportManifest, Vec<Option<SourceBinding>>), ServiceError> {
         if matches!(req.scope, ExportScope::Current) {
             return Err(ServiceError::Fault("manifest.scope"));
@@ -270,7 +291,7 @@ impl EditorService {
         let max_bytes = self.budget.config().max_source_bytes;
         // C22 D3/R16：Stars 清单里准备时不可读的**非当前**原片保留原位与稳定原因，
         // 不生成源绑定、不成失败整单；其它范围沿用原严格失败策略。
-        let tolerate_unreadable = matches!(req.scope, ExportScope::Stars);
+        let tolerate_unreadable = keep_bad_rows || matches!(req.scope, ExportScope::Stars);
         let mut digests: Vec<Option<SourceBinding>> = Vec::with_capacity(entries.len());
         let mut unreadable: Vec<Option<&'static str>> = vec![None; entries.len()];
         for (index, entry) in entries.iter().enumerate() {

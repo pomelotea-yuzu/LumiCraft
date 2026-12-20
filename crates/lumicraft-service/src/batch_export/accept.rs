@@ -18,6 +18,16 @@ impl EditorService {
     /// 无会话、无存档、令牌过期、范围为空或越组、目录非法、已有批次在跑。
     #[allow(clippy::too_many_lines)]
     pub fn export_begin(&self, req: &BatchExportRequest) -> Result<BatchStart, ServiceError> {
+        self.export_begin_inner(req, None, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn export_begin_inner(
+        &self,
+        req: &BatchExportRequest,
+        output: Option<&Arc<crate::export_finish::FrozenOutput>>,
+        reviewed: Option<&[crate::export_preflight::ExportReviewRow]>,
+    ) -> Result<BatchStart, ServiceError> {
         // V3-10：非法长边在提交前说明，不用回落到别的规格冒充成功。
         if let OutputSize::MaxLongEdge(edge) = req.size
             && !(OutputSize::MIN_LONG_EDGE..=OutputSize::MAX_LONG_EDGE).contains(&edge)
@@ -49,7 +59,7 @@ impl EditorService {
                 return Err(ServiceError::Fault("target_directory"));
             }
             self.begin_manifest_verify()?;
-            let result = self.export_begin_with_manifest(req);
+            let result = self.export_begin_with_manifest(req, output, reviewed);
             self.end_manifest_verify();
             return result;
         }
@@ -224,7 +234,21 @@ impl EditorService {
                     continue;
                 }
             };
-            let target = req.size.render_target();
+            let (target, dimensions) = match req
+                .size
+                .resolve(&snapshot, &source, req.format)
+                .and_then(|(target, dimensions)| {
+                    if let Some(output) = output {
+                        output.validate_extent(dimensions)?;
+                    }
+                    Ok((target, dimensions))
+                }) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let person = match crate::person::resolve_person_attachment(self, &snapshot) {
                 Ok(person) => person,
                 Err(error) => {
@@ -363,8 +387,12 @@ impl EditorService {
                 target: target_path,
                 prepare_failure: None,
                 privacy: req.privacy.clone().unwrap_or_default(),
+                output: output.cloned(),
+                dimensions: Some(dimensions),
+                journal_key: None,
             });
         }
+        Self::verify_reviewed_tickets(reviewed, &mut tickets)?;
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
         let batch = ExportBatch {
             id,
@@ -387,19 +415,18 @@ impl EditorService {
             format: req.format,
             size: req.size,
         };
+        // Match the state → batch lock order used by manifest acceptance.
+        let state = lock(&self.state)?;
+        if req.current_confirmation.is_some() {
+            verify_current_identity(req, &group, &state)?;
+        }
         let mut slot = lock(&self.batch)?;
         if slot.is_some() {
             return Ok(BatchStart::Busy);
         }
-        // UI03 R05：装批位前的短锁重验——身份在冻结后失效则不立批。
-        if req.current_confirmation.is_some() {
-            let state = lock(&self.state)?;
-            if verify_current_identity(req, &group, &state).is_err() {
-                return Err(ServiceError::Stale("export.current"));
-            }
-        }
-        *slot = Some(ActiveBatch {
+        let mut active = ActiveBatch {
             id,
+            queue_id: None,
             batch: batch.clone(),
             tickets,
             stop: Arc::new(AtomicBool::new(false)),
@@ -407,7 +434,11 @@ impl EditorService {
             attempts: std::collections::HashMap::new(),
             retry: None,
             retained_tickets: Vec::new(),
-        });
+        };
+        self.persist_new_export(&mut active)?;
+        *slot = Some(active);
+        drop(slot);
+        drop(state);
         if let Ok(mut last) = self.last_batch.lock() {
             *last = None;
         }
@@ -420,6 +451,8 @@ impl EditorService {
     fn export_begin_with_manifest(
         &self,
         req: &BatchExportRequest,
+        output: Option<&Arc<crate::export_finish::FrozenOutput>>,
+        reviewed: Option<&[crate::export_preflight::ExportReviewRow]>,
     ) -> Result<BatchStart, ServiceError> {
         let wanted_id = req
             .manifest_id
@@ -743,7 +776,21 @@ impl EditorService {
                     continue;
                 }
             };
-            let target = req.size.render_target();
+            let (target, dimensions) = match req
+                .size
+                .resolve(&snapshot, &prepared.source, req.format)
+                .and_then(|(target, dimensions)| {
+                    if let Some(output) = output {
+                        output.validate_extent(dimensions)?;
+                    }
+                    Ok((target, dimensions))
+                }) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             let person = match crate::person::resolve_person_attachment(self, &snapshot) {
                 Ok(person) => person,
                 Err(error) => {
@@ -854,7 +901,10 @@ impl EditorService {
             tickets.push(ExportTicket {
                 photo_id: entry.photo_id.clone(),
                 path: entry.path.clone(),
-                source: prepared.source,
+                source: crate::SourceRef {
+                    input_profile: prepared.document.input_profile,
+                    ..prepared.source
+                },
                 binding: prepared.binding,
                 variant_id: prepared.variant_id,
                 revision_token: prepared.revision_token,
@@ -878,8 +928,12 @@ impl EditorService {
                 target: target_path,
                 prepare_failure: None,
                 privacy: req.privacy.clone().unwrap_or_default(),
+                output: output.cloned(),
+                dimensions: Some(dimensions),
+                journal_key: None,
             });
         }
+        Self::verify_reviewed_tickets(reviewed, &mut tickets)?;
         let id = self.batch_seq.fetch_add(1, Ordering::SeqCst);
         let batch = ExportBatch {
             id,
@@ -928,11 +982,9 @@ impl EditorService {
         {
             return Err(ServiceError::Stale("manifest.consumed"));
         }
-        manifest_state.current = None;
-        manifest_state.bindings.clear();
-        drop(manifest_state);
-        *slot = Some(ActiveBatch {
+        let mut active = ActiveBatch {
             id,
+            queue_id: None,
             batch: batch.clone(),
             tickets,
             stop: Arc::new(AtomicBool::new(false)),
@@ -940,13 +992,53 @@ impl EditorService {
             attempts: std::collections::HashMap::new(),
             retry: None,
             retained_tickets: Vec::new(),
-        });
+        };
+        self.persist_new_export(&mut active)?;
+        manifest_state.current = None;
+        manifest_state.bindings.clear();
+        drop(manifest_state);
+        *slot = Some(active);
         drop(slot);
         drop(state);
         if let Ok(mut last) = self.last_batch.lock() {
             *last = None;
         }
         Ok(BatchStart::Accepted(batch))
+    }
+
+    fn verify_reviewed_tickets(
+        reviewed: Option<&[crate::export_preflight::ExportReviewRow]>,
+        tickets: &mut [ExportTicket],
+    ) -> Result<(), ServiceError> {
+        let Some(reviewed) = reviewed else {
+            return Ok(());
+        };
+        if reviewed.len() != tickets.len() {
+            return Err(ServiceError::Stale("export.review"));
+        }
+        let mut valid = 0;
+        for (row, ticket) in reviewed.iter().zip(tickets) {
+            if row.photo_id != ticket.photo_id {
+                return Err(ServiceError::Stale("export.review"));
+            }
+            if let Some(reason) = &row.reason {
+                ticket.prepare_failure = Some(reason.clone());
+                continue;
+            }
+            if ticket.prepare_failure.is_some()
+                || row.dimensions != ticket.dimensions
+                || ticket.target.file_name().and_then(std::ffi::OsStr::to_str)
+                    != Some(&row.file_name)
+                || ticket.target.symlink_metadata().is_ok()
+            {
+                return Err(ServiceError::Stale("export.review_changed"));
+            }
+            valid += 1;
+        }
+        if valid == 0 {
+            return Err(ServiceError::Fault("export.empty"));
+        }
+        Ok(())
     }
 
     /// 只读准备一个非当前项：探源 → 精确匹配冻结行 → 迁读。

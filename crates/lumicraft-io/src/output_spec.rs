@@ -288,6 +288,24 @@ pub fn capabilities() -> [CodecCapability; 6] {
     std::array::from_fn(|i| capability(EncodeFormat::all()[i]))
 }
 
+/// System codecs are exposed only when a small SDR encode succeeds on this host.
+#[must_use]
+pub fn encoder_available(format: EncodeFormat) -> bool {
+    match format {
+        EncodeFormat::Heic | EncodeFormat::Avif => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::bitmap_encode_apple::can_encode(format == EncodeFormat::Heic)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        }
+        _ => true,
+    }
+}
+
 /// 按能力表校验一份编码规格。
 ///
 /// # Errors

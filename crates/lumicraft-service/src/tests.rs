@@ -1338,6 +1338,9 @@ mod c31_tiled_tests {
             (session.source.clone(), plan.plan_id)
         };
         let frozen = FrozenExport {
+            output: None,
+            dimensions: None,
+            journal_key: None,
             skin: None,
             warp: None,
             makeup: None,

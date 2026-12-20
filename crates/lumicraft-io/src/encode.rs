@@ -30,9 +30,19 @@ pub fn encode_8bit(pixels: &Srgb8, spec: &EncodeSpec) -> Result<Vec<u8>, IoError
         EncodeFormat::Webp => crate::encode_webp(pixels, spec.color, spec.quality),
         EncodeFormat::Tiff => crate::encode_tiff_8(pixels, spec.color),
         #[cfg(target_os = "macos")]
-        EncodeFormat::Heic => crate::encode_heic_avif(pixels, spec.color, true),
+        EncodeFormat::Heic => crate::bitmap_encode_apple::encode_with_quality(
+            pixels,
+            spec.color,
+            true,
+            Some(spec.quality),
+        ),
         #[cfg(target_os = "macos")]
-        EncodeFormat::Avif => crate::encode_heic_avif(pixels, spec.color, false),
+        EncodeFormat::Avif => crate::bitmap_encode_apple::encode_with_quality(
+            pixels,
+            spec.color,
+            false,
+            Some(spec.quality),
+        ),
         #[cfg(not(target_os = "macos"))]
         EncodeFormat::Heic | EncodeFormat::Avif => {
             Err(unsupported("HEIC/AVIF 编码需要 macOS Image I/O"))

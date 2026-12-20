@@ -134,6 +134,13 @@ function harness(reconcileItems = []) {
       if (command === "plugin:dialog|open") {
         return new Promise((resolve, reject) => dialogs.push({ resolve, reject }));
       }
+      if (command === "prod_export_capabilities") return [];
+      if (command === "prod_export_row_preview") return new Uint8Array();
+      if (command === "prod_export_preflight") {
+        return { id: 11, rows: args.req.targetVariants.map(({ photoId }) => ({
+          photoId, name: photoId, fileName: `${photoId}.png`, dimensions: [12, 8],
+        })) };
+      }
       if (command === "prod_export_begin") {
         return { batchId: 99, done: false, items: [{ photoId: "p1", status: "running" }] };
       }
@@ -163,6 +170,7 @@ async function pickAndSubmit(h, dir = "/out") {
   await dispatched();
   h.dialogs[h.dialogs.length - 1].resolve(dir);
   await picking;
+  await new Promise((resolve) => setTimeout(resolve, 85));
   const submitting = h.controller.submitExport();
   await submitting;
 }
@@ -176,6 +184,7 @@ async function dispatched() {
 function beginCall(h) {
   const call = h.calls.find((entry) => entry.command === "prod_export_begin");
   assert.ok(call, "必须提交 prod_export_begin");
+  assert.equal(call.args.preflightId, 11);
   return call.args.req;
 }
 
@@ -185,7 +194,7 @@ test("按钮与事件只注册一次，控件按真实 name 绑定", () => {
   h.controller.bindButtons();
   h.controller.bindEvents();
   h.controller.bindEvents();
-  assert.equal(h.listeners.size, 2);
+  assert.equal(h.listeners.size, 3);
   assert.equal(h.elements.get("export-open").counts.click, 1);
   assert.equal(h.elements.get("export-start").counts.click, 1);
   for (const name of RADIO_NAMES) {

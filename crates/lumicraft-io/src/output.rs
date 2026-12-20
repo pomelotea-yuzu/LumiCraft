@@ -230,7 +230,9 @@ fn encode_rgba16(
             enc[0] = encoded[0];
             enc[1] = encoded[1];
             enc[2] = encoded[2];
-            enc[3] = crate::icc::encode_u16(out_alpha);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let alpha_code = (out_alpha * 65535.0).round() as u16;
+            enc[3] = alpha_code;
             if enc[3] != 65535 {
                 opaque.store(false, Ordering::Relaxed);
             }
@@ -379,33 +381,35 @@ pub fn encode_png_with(
     ihdr.push(0); // filter method
     ihdr.push(0); // interlace: none
     write_chunk(&mut out, *b"IHDR", &ihdr);
-    match color {
-        OutputColor::Srgb => {
-            write_chunk(&mut out, *b"sRGB", &[1u8]); // 相对色度
-            write_chunk(&mut out, *b"gAMA", &45_454u32.to_be_bytes());
-            write_chunk(&mut out, *b"cHRM", &srgb_chrm());
-        }
-        OutputColor::DisplayP3 => {
-            // iCCP = profile name + NUL + 压缩方法(0) + zlib(profile)。
-            let profile = display_p3_profile();
-            let mut compressed =
-                ZlibEncoder::new(Vec::new(), Compression::new(u32::from(zlib_level)));
-            compressed
-                .write_all(&profile)
-                .map_err(|_| encode_failed("iCCP 压缩失败"))?;
-            let packed = compressed
-                .finish()
-                .map_err(|_| encode_failed("iCCP 收尾失败"))?;
-            let mut iccp = Vec::with_capacity(16 + packed.len());
-            iccp.extend_from_slice(b"Display P3\0");
-            iccp.push(0); // 压缩方法 0 = deflate
-            iccp.extend_from_slice(&packed);
-            write_chunk(&mut out, *b"iCCP", &iccp);
-        }
-    }
+    write_png_color(&mut out, color, zlib_level)?;
     write_chunk(&mut out, *b"IDAT", &idat);
     write_chunk(&mut out, *b"IEND", &[]);
     Ok(out)
+}
+
+fn write_png_color(writer: &mut impl Write, color: OutputColor, level: u8) -> Result<(), IoError> {
+    if color == OutputColor::Srgb {
+        for (kind, data) in [
+            (*b"sRGB", &[1u8][..]),
+            (*b"gAMA", &45_454u32.to_be_bytes()[..]),
+            (*b"cHRM", &srgb_chrm()[..]),
+        ] {
+            write_chunk_to(writer, kind, data).map_err(|e| sink_io_error(&e))?;
+        }
+    } else {
+        let mut compressed = ZlibEncoder::new(Vec::new(), Compression::new(u32::from(level)));
+        compressed
+            .write_all(&display_p3_profile())
+            .map_err(|_| encode_failed("iCCP 压缩失败"))?;
+        let mut iccp = b"Display P3\0\0".to_vec();
+        iccp.extend(
+            compressed
+                .finish()
+                .map_err(|_| encode_failed("iCCP 收尾失败"))?,
+        );
+        write_chunk_to(writer, *b"iCCP", &iccp).map_err(|e| sink_io_error(&e))?;
+    }
+    Ok(())
 }
 
 /// IDAT 分块大小：压缩流每积满一块就写成独立的 IDAT，不全量驻留。
@@ -422,6 +426,7 @@ pub struct PngRowWriter<W: Write> {
     width: u32,
     height: u32,
     channels: usize,
+    bytes_per_pixel: usize,
     prev: Vec<u8>,
     written_rows: u32,
     /// 底层写盘失败的独立标记：zlib 的 `write` 错误既可能来自压缩器，也可能来自
@@ -502,14 +507,35 @@ impl<W: Write> PngRowWriter<W> {
     ///
     /// 尺寸为 0 或写头失败。
     pub fn new_with_exif(
-        mut writer: W,
+        writer: W,
         width: u32,
         height: u32,
         opaque: bool,
         exif_tiff: Option<&[u8]>,
     ) -> Result<Self, IoError> {
-        if width == 0 || height == 0 {
-            return Err(encode_failed("输出尺寸为 0"));
+        Self::with_spec(
+            writer,
+            (width, height),
+            opaque,
+            (crate::ColorDepth::Eight, OutputColor::Srgb, PNG_ZLIB_LEVEL),
+            exif_tiff,
+        )
+    }
+
+    /// 写入按位深、目标色彩和压缩等级设定的流式 PNG。
+    ///
+    /// # Errors
+    ///
+    /// 规格非法或写头失败。
+    pub fn with_spec(
+        mut writer: W,
+        (width, height): (u32, u32),
+        opaque: bool,
+        (depth, color, level): (crate::ColorDepth, OutputColor, u8),
+        exif_tiff: Option<&[u8]>,
+    ) -> Result<Self, IoError> {
+        if width == 0 || height == 0 || level > 9 {
+            return Err(encode_failed("PNG 尺寸或压缩级别无效"));
         }
         let channels = if opaque { 3 } else { 4 };
         let io_failed = Arc::new(AtomicBool::new(false));
@@ -519,33 +545,29 @@ impl<W: Write> PngRowWriter<W> {
         let mut ihdr = Vec::with_capacity(13);
         ihdr.extend_from_slice(&width.to_be_bytes());
         ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.push(8);
+        ihdr.push(depth.bits());
         ihdr.push(if opaque { 2 } else { 6 });
         ihdr.extend_from_slice(&[0, 0, 0]);
         write_chunk_to(&mut writer, *b"IHDR", &ihdr).map_err(|e| sink_io_error(&e))?;
         if let Some(tiff) = exif_tiff {
             write_chunk_to(&mut writer, *b"eXIf", tiff).map_err(|e| sink_io_error(&e))?;
         }
-        for (kind, data) in [
-            (*b"sRGB", &[1u8][..]),
-            (*b"gAMA", &45_454u32.to_be_bytes()[..]),
-            (*b"cHRM", &srgb_chrm()[..]),
-        ] {
-            write_chunk_to(&mut writer, kind, data).map_err(|e| sink_io_error(&e))?;
-        }
+        write_png_color(&mut writer, color, level)?;
         let sink = IdatSink {
             inner: writer,
             buffer: Vec::with_capacity(IDAT_CHUNK_BYTES),
             io_failed: Arc::clone(&io_failed),
         };
-        let encoder = ZlibEncoder::new(sink, Compression::new(u32::from(PNG_ZLIB_LEVEL)));
-        let row = usize::try_from(u64::from(width) * channels as u64)
+        let encoder = ZlibEncoder::new(sink, Compression::new(u32::from(level)));
+        let bytes_per_pixel = channels * usize::from(depth.bits() / 8);
+        let row = usize::try_from(u64::from(width) * bytes_per_pixel as u64)
             .map_err(|_| encode_failed("行长度溢出"))?;
         Ok(Self {
             encoder: Some(encoder),
             width,
             height,
             channels,
+            bytes_per_pixel,
             prev: vec![0u8; row],
             written_rows: 0,
             io_failed,
@@ -563,7 +585,7 @@ impl<W: Write> PngRowWriter<W> {
     ///
     /// 行长度不符、行数超出或压缩流写失败。
     pub fn write_row(&mut self, row: &[u8]) -> Result<(), IoError> {
-        let expected = usize::try_from(u64::from(self.width) * self.channels as u64)
+        let expected = usize::try_from(u64::from(self.width) * self.bytes_per_pixel as u64)
             .map_err(|_| encode_failed("行长度溢出"))?;
         if row.len() != expected {
             return Err(encode_failed("行长度与尺寸不符"));
@@ -571,7 +593,7 @@ impl<W: Write> PngRowWriter<W> {
         if self.written_rows >= self.height {
             return Err(encode_failed("写入行数超出高度"));
         }
-        let (filter, filtered) = filter_row(row, &self.prev, self.channels);
+        let (filter, filtered) = filter_row(row, &self.prev, self.bytes_per_pixel);
         let encoder = self
             .encoder
             .as_mut()

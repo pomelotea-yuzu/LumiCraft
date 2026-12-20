@@ -62,7 +62,7 @@ import { stepPhotoId } from "./workspace_ui.js";
 export function createCurationWorkspace({
   document, window, invoke, openTopLayer, closeTopLayer, readWorkspace,
   readPairs, readGridOpen, readBrowseMode, readActivation, view, tasks,
-  setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, status, fail,
+  setGridOpen, openModels, adoptOpened, adoptVariantReceipt, openNamedSetSync, openNamedSetExport, status, fail,
 }) {
   const state = {
     // C28：辅助选片只读状态（建议、意图、视图版本），与编辑/出片状态分离。
@@ -420,6 +420,13 @@ export function createCurationWorkspace({
       void openNamedSetSync({ setId, revision }, () => {
         photoSetDialog.openEdit();
       });
+    },
+    onExport: () => {
+      const { setId, revision, displayName, members } = state.photoSet;
+      if (!setId) return;
+      photoSetDialog.closeEdit();
+      photoSetDialog.closeList();
+      openNamedSetExport({ setId, revision, displayName, members }, () => photoSetDialog.openEdit());
     },
     onEditMember: (memberId) => { void editSetMember(memberId); },
     onNotice: (text) => status(text),
