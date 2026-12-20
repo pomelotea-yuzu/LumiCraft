@@ -228,7 +228,9 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
         raw: None,
         versions: versions(),
         input_profile: None,
-        hdr: None,
+        hdr: (p.container == Container::Jpeg)
+            .then(|| probe_jpeg_hdr(bytes.bytes()))
+            .flatten(),
     })
 }
 
@@ -258,13 +260,34 @@ struct PlatformRaster {
 }
 
 #[cfg(target_os = "macos")]
+fn probe_jpeg_hdr(bytes: &[u8]) -> Option<crate::source::HdrDetection> {
+    crate::source::HdrDetection::select(
+        None,
+        false,
+        crate::heic_apple::jpeg_has_iso_gain_map(bytes),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_jpeg_hdr(_bytes: &[u8]) -> Option<crate::source::HdrDetection> {
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn probe_heic_platform(bytes: &[u8], limits: &Limits) -> Result<PlatformProbe, IoError> {
     let info = crate::heic_apple::AppleHeicReader.probe(bytes, limits)?;
-    let hdr = crate::source::HdrDetection::select(
+    let mut hdr = crate::source::HdrDetection::select(
         info.color_space_name.as_deref(),
         info.has_apple_gain_map,
         info.has_iso_gain_map,
     );
+    if let Some(info) = hdr.as_mut()
+        && info.branch != lumicraft_core::HdrBranch::PqMaster
+        && !crate::heic_apple::macos_at_least(14)
+    {
+        info.expandable = false;
+        info.reason = "此系统只能读取 SDR 基底".into();
+    }
     Ok(PlatformProbe {
         width: info.native_size.0,
         height: info.native_size.1,
@@ -899,20 +922,22 @@ fn normalize_hdr(
     let (cw, ch) = rotation.map_or((w, h), |orientation| orientation.oriented_size(w, h));
     let mut work = WorkingImage::with_limits(cw, ch, limits.max_pixels)
         .map_err(|_| IoError::new(Stage::Budget, IoErrorCode::MemoryBudget))?;
+    let stride = work.stride();
     let out = work.as_slice_mut();
-    match rotation {
-        Some(orientation) => {
-            for canonical_y in 0..ch {
-                for canonical_x in 0..cw {
-                    let (sx, sy) =
-                        orientation.canonical_to_stored(canonical_x, canonical_y, cw, ch);
-                    let src = (sy as usize * w as usize + sx as usize) * SAMPLES;
-                    let dst = (canonical_y as usize * cw as usize + canonical_x as usize) * SAMPLES;
-                    out[dst..dst + SAMPLES].copy_from_slice(&samples[src..src + SAMPLES]);
-                }
+    if let Some(orientation) = rotation {
+        for canonical_y in 0..ch {
+            for canonical_x in 0..cw {
+                let (sx, sy) = orientation.canonical_to_stored(canonical_x, canonical_y, cw, ch);
+                let src = (sy as usize * w as usize + sx as usize) * SAMPLES;
+                let dst = canonical_y as usize * stride + canonical_x as usize * SAMPLES;
+                out[dst..dst + SAMPLES].copy_from_slice(&samples[src..src + SAMPLES]);
             }
         }
-        None => out.copy_from_slice(&samples),
+    } else {
+        let row = cw as usize * SAMPLES;
+        for (output, input) in out.chunks_exact_mut(stride).zip(samples.chunks_exact(row)) {
+            output[..row].copy_from_slice(input);
+        }
     }
     drop(samples);
     work.normalize_fully_transparent();
@@ -940,7 +965,7 @@ pub fn normalize_with(
             "显式非法方向值",
         ));
     }
-    if !source.color.is_actionable() {
+    if !source.color.is_actionable() && !source.hdr.as_ref().is_some_and(|info| info.expandable) {
         return Err(IoError::with_note(
             Stage::Decode,
             IoErrorCode::UnsupportedColor,
@@ -954,7 +979,7 @@ pub fn normalize_with(
     // 超白与负通道原样保留，不走 SDR 的 RGBA16→ICC 转换。屏幕能力不参与这里。
     if source.is_hdr()
         && source.hdr.as_ref().is_some_and(|h| h.expandable)
-        && source.container == Container::Heic
+        && matches!(source.container, Container::Heic | Container::Jpeg)
     {
         return normalize_hdr(source, bytes, limits);
     }
@@ -1134,6 +1159,11 @@ pub fn snapshot_with_document(
     revision: u64,
 ) -> lumicraft_core::ImagingSnapshot {
     let mut snapshot = snapshot_for(source, document.global.clone(), revision);
+    let interpretation = source.interpretation_version();
+    snapshot.versions.source_interpretation = document.hdr.as_ref().map_or_else(
+        || interpretation.clone(),
+        |hdr| format!("{interpretation}:hdr-{}", hdr.input.canonical()),
+    );
     snapshot.crop = document.crop;
     snapshot.local_regions.clone_from(&document.local_regions);
     // C08：修补点几何与源网格同源，预览与导出共用同一份

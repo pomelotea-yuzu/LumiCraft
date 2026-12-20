@@ -43,6 +43,14 @@ impl EditorService {
         }
         // C22 D4/R18：退出意图先赢则拒绝新票；与装批短仲裁共用同一状态。
         self.require_exit_admission()?;
+        if req.format.is_hdr() {
+            if !matches!(req.scope, ExportScope::Current) {
+                return Err(ServiceError::Fault("export.hdr.single_only"));
+            }
+            if !lumicraft_io::encoder_available(req.format.encode_format()) {
+                return Err(ServiceError::Fault("export.hdr.unavailable"));
+            }
+        }
         if !matches!(req.scope, ExportScope::Current) {
             if req.manifest_id.is_none() {
                 // 保留旧范围的结构错误，但合法范围也不能靠裸请求放行。
@@ -80,6 +88,7 @@ impl EditorService {
             current_skin_slot,
             current_warp_slot,
             current_makeup_slot,
+            current_hdr_document,
         ) = {
             let state = lock(&self.state)?;
             let group = state
@@ -118,6 +127,11 @@ impl EditorService {
                 ledger.confirmed().skin.clone(),
                 ledger.confirmed().warp.clone(),
                 ledger.confirmed().makeup.clone(),
+                ledger
+                    .confirmed()
+                    .hdr
+                    .as_ref()
+                    .map(|_| ledger.confirmed().clone()),
             )
         };
         let ids = resolve_scope(&group, &req.current_photo_id, &req.scope)?;
@@ -163,7 +177,7 @@ impl EditorService {
                     current_skin_slot.clone(),
                     current_warp_slot.clone(),
                     current_makeup_slot.clone(),
-                    None,
+                    current_hdr_document.clone(),
                 )
             } else if entry.failure.is_some() {
                 tickets.push(failed_ticket(
@@ -212,6 +226,18 @@ impl EditorService {
                     }
                 }
             };
+            let hdr_problem = match snapshot.hdr.as_ref() {
+                Some(_) if !matches!(req.scope, ExportScope::Current) => {
+                    Some("export.hdr.single_only")
+                }
+                Some(hdr) if hdr.is_blocked() => Some("export.hdr.blocked"),
+                None if req.format.is_hdr() => Some("export.hdr.not_hdr"),
+                _ => None,
+            };
+            if let Some(reason) = hdr_problem {
+                tickets.push(failed_ticket(entry, req, file_name, reason.into()));
+                continue;
+            }
             // 引用从这份已确认快照取；绑定在接纳边界逐项完成，失败只留回执。
             let snapshot = self.capture_external(&snapshot);
             let inputs = match self.prepare_external(&snapshot.external_refs) {
@@ -755,6 +781,15 @@ impl EditorService {
                     continue;
                 }
             };
+            if snapshot.hdr.is_some() {
+                tickets.push(failed_ticket(
+                    entry,
+                    req,
+                    file_name,
+                    "export.hdr.single_only".into(),
+                ));
+                continue;
+            }
             let snapshot = self.capture_external(&snapshot);
             let inputs = match self.prepare_external(&snapshot.external_refs) {
                 Ok(inputs) => inputs,

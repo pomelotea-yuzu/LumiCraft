@@ -45,6 +45,8 @@ pub struct PreviewReq {
     /// V3-03/3.4：发起时固定的显示环境代次；换屏后旧代次的帧必须被前端拒收。
     #[serde(default)]
     pub display_generation: u64,
+    #[serde(default)]
+    pub edr_headroom: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -454,8 +456,17 @@ pub async fn prod_preview(
     .map_err(|_| ServiceError::Fault("preview.worker"))
     .and_then(|outcome| outcome);
 
-    outcome.map_err(|e| state.fail(e))
+    let (response, native) = outcome.map_err(|e| state.fail(e))?;
+    if let Some((seq, frame)) = native {
+        state.edr_frame.store(format!("preview:{seq}"), frame);
+    }
+    Ok(response)
 }
+
+type PreviewResponse = (
+    Response,
+    Option<(u64, lumicraft_service::edr_view::EdrPixels)>,
+);
 
 /// 预览的取票→执行→编码→封包（阻塞部分）。不含任何 `State<'_>` 借用；错误以
 /// `ServiceError` 返回，由 async 壳统一 `state.fail` 记录稳定码。
@@ -465,7 +476,7 @@ fn prod_preview_blocking(
     origin: &Instant,
     request_us: Option<u64>,
     req: PreviewReq,
-) -> Result<Response, ServiceError> {
+) -> Result<PreviewResponse, ServiceError> {
     // 预览不写视图：只认已经发布的那一份代次与几何。
     let viewport = viewport_of(&req.viewport);
     let published = lumicraft_service::PublishedView {
@@ -576,7 +587,7 @@ fn prod_preview_blocking(
         });
     }
     let started = Instant::now();
-    let outcome = service.execute_preview(&task);
+    let outcome = service.execute_preview_with_edr(&task, req.edr_headroom);
     // 无论成功失败都要把票交还状态机，否则一次失败会让后续请求永远排在待处理槽里。
     // 帧按值交还，从接纳事件里取回；不再克隆整帧。
     let completion = match outcome {
@@ -705,5 +716,8 @@ fn prod_preview_blocking(
         );
     }
     // `packet` 的 IpcCopy 租约活到本函数返回之后；字节移交给 Tauri。
-    Ok(Response::new(bytes))
+    Ok((
+        Response::new(bytes),
+        result.edr_pixels.map(|frame| (req.seq, frame)),
+    ))
 }

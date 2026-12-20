@@ -912,7 +912,7 @@ impl EditorService {
                 &ranges,
             )
         });
-        let delivered = delivered.map_err(|error| match error {
+        let mut delivered = delivered.map_err(|error| match error {
             ServiceError::Cancelled(_) if !self.compare_active(session_id) => {
                 ServiceError::Stale("compare_session")
             }
@@ -941,6 +941,13 @@ impl EditorService {
         } else {
             None
         };
+        if plan.snapshot.hdr.is_some() {
+            let color = match display_target {
+                DisplayTarget::DisplayP3 => lumicraft_io::OutputColor::DisplayP3,
+                DisplayTarget::Srgb => lumicraft_io::OutputColor::Srgb,
+            };
+            lumicraft_io::map_hdr_output(&mut delivered.image, lumicraft_io::HdrOutput::Sdr(color));
+        }
         let pixels = match display_target {
             DisplayTarget::DisplayP3 => to_display_p3_8(&delivered.image, AlphaHandling::Keep),
             DisplayTarget::Srgb => to_srgb8(&delivered.image, AlphaHandling::Keep),
@@ -1071,6 +1078,11 @@ fn original_compare_document(
     // V3-07：同构图原图对照保留构图扩展段，左右按同一取景对齐。
     d.frame_extras.clone_from(&confirmed.frame_extras);
     d.input_profile = confirmed.input_profile;
+    d.hdr = confirmed.hdr.as_ref().map(|hdr| {
+        let mut input = hdr.clone();
+        input.highlight_ev = 0.0;
+        input
+    });
     d.raw_develop =
         confirmed
             .raw_develop

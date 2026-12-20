@@ -3,8 +3,7 @@
 // 只接收调用方已求值好的扩展线性 RGBA16Float 帧（工作白 1.0，超白 >1）与视口矩形，
 // 在独立的 CAMetalLayer 上呈现；EDRMetadata 留空，由系统按显示 headroom 处理色彩。
 // Metal 设备/命令/纹理/视图都留在本适配层，不经 Tauri 搬线性图。
-// 失败如实返回稳定状态码，不静默退回 SDR；部署目标 13，wantsExtendedDynamicRangeContent
-// 在 13 即可设置，headroom 通过 NSScreen 潜在值读取（14+ 的当前值走 @available 门）。
+// 失败返回稳定状态码，由调用方保留 SDR 画面。潜在和实时 headroom 取自窗口所在的屏幕。
 
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
@@ -36,17 +35,18 @@ double lc_edr_potential_headroom(void) {
     return best;
 }
 
-/// 当前屏幕 EDR headroom。AppKit 只公开潜在值（maximumPotential…）；
-/// 设备实时 headroom 由系统按 CAMetalLayer 呈现自行调节，调用方以潜在值作上界，
-/// 与 Swift 状态机「headroom>1 才原生」判定一致。无效索引回退最大潜在值。
 double lc_edr_current_headroom(uint32_t screen_index) {
     NSArray<NSScreen *> *screens = [NSScreen screens];
-    if (screen_index >= [screens count]) return lc_edr_potential_headroom();
-    NSScreen *screen = [screens objectAtIndex:screen_index];
-    if (@available(macOS 10.15, *)) {
-        return [screen maximumPotentialExtendedDynamicRangeColorComponentValue];
-    }
-    return 1.0;
+    if (screen_index >= screens.count) return 1.0;
+    return screens[screen_index].maximumExtendedDynamicRangeColorComponentValue;
+}
+
+double lc_edr_window_headroom(void *handle, BOOL potential) {
+    NSWindow *window = (__bridge NSWindow *)handle;
+    NSScreen *screen = window.screen;
+    if (screen == nil) return 1.0;
+    return potential ? screen.maximumPotentialExtendedDynamicRangeColorComponentValue
+                     : screen.maximumExtendedDynamicRangeColorComponentValue;
 }
 
 // EDR 视图：NSView 承载 CAMetalLayer，全屏三角形采样一张 RGBA16Float 纹理。
@@ -54,16 +54,18 @@ double lc_edr_current_headroom(uint32_t screen_index) {
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
-@property (nonatomic, strong) id<MTLTexture> texture;
-@property (nonatomic, assign) NSUInteger texW;
-@property (nonatomic, assign) NSUInteger texH;
-@property (nonatomic, assign) BOOL hasFrame;
+@property (nonatomic, strong) id<MTLSamplerState> sampler;
+@property (nonatomic, strong) id<MTLCommandBuffer> pending;
 @end
 
 @implementation LCEdrView
 
-+ (Class)layerClass {
-    return [CAMetalLayer class];
+- (CALayer *)makeBackingLayer {
+    return [CAMetalLayer layer];
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+    return nil;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -76,13 +78,18 @@ double lc_edr_current_headroom(uint32_t screen_index) {
         CAMetalLayer *layer = (CAMetalLayer *)[self layer];
         layer.device = dev;
         layer.pixelFormat = MTLPixelFormatRGBA16Float;
-        layer.framebufferOnly = NO;
+        layer.framebufferOnly = YES;
+        layer.opaque = NO;
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+        layer.colorspace = space;
+        if (space != NULL) CGColorSpaceRelease(space);
         // 开启 EDR；EDRMetadata 留空交系统处理显示映射。
         if (@available(macOS 10.15, *)) {
             layer.wantsExtendedDynamicRangeContent = YES;
         }
         layer.contentsScale = [[NSScreen mainScreen] backingScaleFactor] ?: 1.0;
         self.queue = [dev newCommandQueue];
+        self.sampler = [dev newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
 
         // 内嵌 shader：顶点生成覆盖三角形的 3 个顶点，片元直接采样纹理。
         NSString *src = @"#include <metal_stdlib>\n"
@@ -112,44 +119,39 @@ double lc_edr_current_headroom(uint32_t screen_index) {
     return self;
 }
 
-- (void)uploadRGBA16Float:(const uint16_t *)bytes width:(NSUInteger)w height:(NSUInteger)h {
-    if (self.device == nil || self.pipeline == nil) return;
-    if (w == 0 || h == 0 || bytes == NULL) return;
+- (BOOL)uploadRGBA16Float:(const uint16_t *)bytes width:(NSUInteger)w height:(NSUInteger)h {
+    if (self.device == nil || self.pipeline == nil || self.window == nil) return NO;
+    if (w == 0 || h == 0 || bytes == NULL) return NO;
+    CAMetalLayer *layer = (CAMetalLayer *)self.layer;
+    if (self.pending != nil && self.pending.status < MTLCommandBufferStatusCompleted) return NO;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                   width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead;
-    td.storageMode = MTLStorageModeManaged;
+    td.storageMode = MTLStorageModeShared;
     id<MTLTexture> tex = [self.device newTextureWithDescriptor:td];
-    if (tex == nil) return;
-    NSUInteger bpr = w * 8;
-    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bytes bytesPerRow:bpr];
-    self.texture = tex;
-    self.texW = w;
-    self.texH = h;
-    self.hasFrame = YES;
-    [self draw];
-}
+    if (tex == nil) return NO;
+    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bytes bytesPerRow:w * 8];
 
-- (void)draw {
-    if (!self.hasFrame || self.pipeline == nil) return;
-    CAMetalLayer *layer = (CAMetalLayer *)[self layer];
+    self.hidden = NO;
     id<CAMetalDrawable> drawable = [layer nextDrawable];
-    if (drawable == nil) return;
+    if (drawable == nil) return NO;
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    rpd.colorAttachments[0].texture = [drawable texture];
+    rpd.colorAttachments[0].texture = drawable.texture;
     rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
     rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLCommandBuffer> cb = [self.queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (enc == nil) return NO;
     [enc setRenderPipelineState:self.pipeline];
-    [enc setFragmentTexture:self.texture atIndex:0];
-    id<MTLSamplerState> sampler = [self.device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
-    [enc setFragmentSamplerState:sampler atIndex:0];
+    [enc setFragmentTexture:tex atIndex:0];
+    [enc setFragmentSamplerState:self.sampler atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     [cb presentDrawable:drawable];
     [cb commit];
+    self.pending = cb;
+    return YES;
 }
 
 @end
@@ -158,19 +160,20 @@ double lc_edr_current_headroom(uint32_t screen_index) {
 void *lc_edr_view_create(double scale) {
     NSRect frame = NSMakeRect(0, 0, 64, 64);
     LCEdrView *view = [[LCEdrView alloc] initWithFrame:frame];
-    if (view == nil || view.device == nil) return NULL;
+    if (view == nil || view.pipeline == nil) return NULL;
     ((CAMetalLayer *)[view layer]).contentsScale = scale > 0 ? scale : 1.0;
-    return (__bridge void *)view;
+    view.hidden = YES;
+    return (__bridge_retained void *)view;
 }
 
 void lc_edr_view_destroy(void *handle) {
     if (handle == NULL) return;
-    LCEdrView *view = (__bridge LCEdrView *)handle;
-    [view removeFromSuperview];
-    view.texture = nil;
-    view.queue = nil;
-    view.pipeline = nil;
-    view.device = nil;
+    LCEdrView *view = (__bridge_transfer LCEdrView *)handle;
+    if ([NSThread isMainThread]) {
+        [view removeFromSuperview];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ [view removeFromSuperview]; });
+    }
 }
 
 /// 把 EDR 视图挂到宿主内容视图（Tauri WebView 的 ns_view）。
@@ -180,14 +183,20 @@ void lc_edr_view_attach(void *handle, void *host_view) {
     NSView *host = (__bridge NSView *)host_view;
     if ([view superview] == host) return;
     [view removeFromSuperview];
-    [host addSubview:view positioned:NSWindowBelow relativeTo:nil];
+    [host addSubview:view positioned:NSWindowAbove relativeTo:nil];
 }
 
-/// 放置视图矩形（宿主坐标，原点左下；由调用方换算）。
+/// 放置视图矩形（宿主视口左上为原点，单位为点）。
 void lc_edr_view_place(void *handle, double x, double y, double w, double h) {
     if (handle == NULL) return;
     LCEdrView *view = (__bridge LCEdrView *)handle;
-    [view setFrame:NSMakeRect(x, y, w, h)];
+    NSView *host = view.superview;
+    if (host == nil) return;
+    double top = host.isFlipped ? y : NSHeight(host.bounds) - y - h;
+    [view setFrame:NSMakeRect(x, top, w, h)];
+    CAMetalLayer *layer = (CAMetalLayer *)view.layer;
+    layer.contentsScale = view.window.backingScaleFactor;
+    layer.drawableSize = CGSizeMake(w * layer.contentsScale, h * layer.contentsScale);
 }
 
 void lc_edr_view_set_hidden(void *handle, BOOL hidden) {
@@ -200,6 +209,7 @@ int lc_edr_view_upload(void *handle, const uint16_t *samples, uint32_t w, uint32
     if (handle == NULL || samples == NULL) return LC_EDR_BAD_ARG;
     LCEdrView *view = (__bridge LCEdrView *)handle;
     if (view.device == nil || view.pipeline == nil) return LC_EDR_PIPELINE_FAIL;
-    [view uploadRGBA16Float:samples width:w height:h];
-    return LC_EDR_OK;
+    if ([view uploadRGBA16Float:samples width:w height:h]) return LC_EDR_OK;
+    [view setHidden:YES];
+    return LC_EDR_UPLOAD_FAIL;
 }

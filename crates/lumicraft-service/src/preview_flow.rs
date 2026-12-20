@@ -200,7 +200,7 @@ impl EditorService {
             &session.source.identity.as_hex(),
             session.source.effective_size,
         )?;
-        let rendered = self.render(
+        let mut rendered = self.render(
             &session.source,
             &session.verified()?,
             &snapshot,
@@ -219,7 +219,7 @@ impl EditorService {
             lens.as_ref(),
             &ranges,
         )?;
-        if let (Some(finish), Some(spec)) = (finish, encode_spec) {
+        if let (Some(mut finish), Some(spec)) = (finish, encode_spec) {
             let _work = self.budget.try_acquire(
                 BudgetKind::Work,
                 u64::from(rendered.image.width()) * u64::from(rendered.image.height()) * 16,
@@ -230,7 +230,13 @@ impl EditorService {
                     * u64::from(rendered.image.height().min(1200))
                     * 4,
             )?;
-            return crate::export_preflight::apply_preview_finish(rendered.image, &finish, *spec);
+            return crate::export_preflight::apply_preview_finish(
+                self,
+                rendered.image,
+                &mut finish,
+                *spec,
+                snapshot.hdr.is_some(),
+            );
         }
         let frame_bytes =
             u64::from(rendered.image.width()) * u64::from(rendered.image.height()) * 4;
@@ -240,6 +246,10 @@ impl EditorService {
         // V3-18：成片预览按目标色与背景量化，与出片共用成像配方；未指定时沿用
         // 旧的 sRGB + 保留透明（浏览器预览的既有行为逐字节不变）。
         let alpha = encode_spec.map_or(lumicraft_io::AlphaHandling::Keep, |s| s.background.alpha());
+        if snapshot.hdr.is_some() {
+            let target = encode_spec.map_or(lumicraft_io::OutputColor::Srgb, |spec| spec.color);
+            lumicraft_io::map_hdr_output(&mut rendered.image, lumicraft_io::HdrOutput::Sdr(target));
+        }
         Ok(match encode_spec.map(|s| s.color) {
             Some(lumicraft_io::OutputColor::DisplayP3) => to_display_p3_8(&rendered.image, alpha),
             _ => to_srgb8(&rendered.image, alpha),
@@ -719,6 +729,18 @@ impl EditorService {
     ///
     /// 上下文已变、计划身份不符、解码／执行／预算失败。
     pub fn execute_preview(&self, task: &PreviewTask) -> Result<PreviewFrame, ServiceError> {
+        self.execute_preview_with_edr(task, None)
+    }
+
+    /// Render and optionally retain native display pixels from the same float result.
+    ///
+    /// # Errors
+    /// Same as [`Self::execute_preview`]. A native frame that cannot fit falls back to SDR.
+    pub fn execute_preview_with_edr(
+        &self,
+        task: &PreviewTask,
+        headroom: Option<f32>,
+    ) -> Result<PreviewFrame, ServiceError> {
         let session = {
             let state = lock(&self.state)?;
             let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
@@ -780,7 +802,7 @@ impl EditorService {
                 &task.ranges,
             )
         });
-        let delivered = delivered?;
+        let mut delivered = delivered?;
         let lens_receipt = trace.map(|trace| {
             trace.finish(
                 self.trace(),
@@ -808,6 +830,18 @@ impl EditorService {
         // encode_rgba8 路径，只是 RGB 目标不同。sRGB 仍是默认/回退目标。
         let encode_ctx = TraceContext::source(task.identity.source_id.clone()).with_seq(task.seq);
         let encode_span = self.trace().timed("to_display", encode_ctx);
+        let edr_pixels = if task.snapshot.hdr.is_some() {
+            headroom.and_then(|headroom| self.edr_pixels(&delivered.image, headroom))
+        } else {
+            None
+        };
+        if task.snapshot.hdr.is_some() {
+            let color = match task.display_target {
+                crate::frame::DisplayTarget::DisplayP3 => lumicraft_io::OutputColor::DisplayP3,
+                crate::frame::DisplayTarget::Srgb => lumicraft_io::OutputColor::Srgb,
+            };
+            lumicraft_io::map_hdr_output(&mut delivered.image, lumicraft_io::HdrOutput::Sdr(color));
+        }
         let pixels = match task.display_target {
             crate::frame::DisplayTarget::DisplayP3 => {
                 to_display_p3_8(&delivered.image, lumicraft_io::AlphaHandling::Keep)
@@ -832,6 +866,7 @@ impl EditorService {
             display_target: task.display_target,
             display_generation: task.display_generation,
             histogram,
+            edr_pixels,
         })
     }
 

@@ -247,6 +247,8 @@ impl EditorService {
             identity,
             lut_recovery,
         } = prepared;
+        let save_initial_hdr =
+            matches!(note, ArchiveNote::Fresh) && ledger.confirmed().hdr.is_some();
         // 单图不显示照片栏，但仍需一份一项组供导出冻结确认快照；组图沿用传入的清单。
         let workspace = workspace.unwrap_or_else(|| {
             let group_no = self.workspace_seq.fetch_add(1, Ordering::SeqCst);
@@ -336,6 +338,9 @@ impl EditorService {
         }
         let snapshot = self.snapshot_of_confirmed()?;
         lock(&self.state)?.committed = Some(snapshot);
+        if save_initial_hdr {
+            self.enqueue_save();
+        }
         Ok(info)
     }
 
@@ -850,9 +855,9 @@ impl EditorService {
             }
             _ => EditDocument::baseline(),
         };
-        let baseline = || {
+        let baseline = |revision| {
             (
-                EditLedger::new(initial_doc.clone(), 0, kind, extent, activation),
+                EditLedger::new(initial_doc.clone(), revision, kind, extent, activation),
                 ArchiveNote::Detached,
                 false,
                 VariantIdentity {
@@ -863,7 +868,7 @@ impl EditorService {
             )
         };
         let Some(archive) = self.archive_handle() else {
-            let (ledger, _, _, identity) = baseline();
+            let (ledger, _, _, identity) = baseline(0);
             return (ledger, ArchiveNote::Detached, false, identity);
         };
         match archive.lookup_variant(binding, variant_id, kind, extent, false) {
@@ -914,11 +919,11 @@ impl EditorService {
                 )
             }
             Ok(Lookup::Clean) => {
-                let (ledger, _, _, identity) = baseline();
+                let (ledger, _, _, identity) = baseline(u64::from(initial_doc.hdr.is_some()));
                 (ledger, ArchiveNote::Fresh, false, identity)
             }
             Ok(Lookup::SourceChanged { other_revisions }) => {
-                let (ledger, _, _, identity) = baseline();
+                let (ledger, _, _, identity) = baseline(0);
                 (
                     ledger,
                     ArchiveNote::SourceChanged {
@@ -929,12 +934,12 @@ impl EditorService {
                 )
             }
             Ok(Lookup::Incompatible(reason)) => {
-                let (ledger, _, _, identity) = baseline();
+                let (ledger, _, _, identity) = baseline(0);
                 // 只返回封档决定：准备阶段不得改队列，接纳时再落实。
                 (ledger, ArchiveNote::Incompatible(reason), true, identity)
             }
             Err(_) => {
-                let (ledger, _, _, identity) = baseline();
+                let (ledger, _, _, identity) = baseline(0);
                 (ledger, ArchiveNote::Detached, true, identity)
             }
         }

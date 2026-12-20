@@ -274,7 +274,7 @@ impl SourceRef {
             Container::Unknown => "未知",
         }
         .to_string();
-        let declared = match &self.color {
+        let mut declared = match &self.color {
             ColorLabel::Icc { .. } => "嵌入 RGB ICC".to_string(),
             ColorLabel::DeclaredSrgb => "声明 sRGB".to_string(),
             ColorLabel::ExifSrgb => "EXIF 声明 sRGB".to_string(),
@@ -284,7 +284,7 @@ impl SourceRef {
             ColorLabel::Corrupt { reason } => format!("ICC 损坏：{reason}"),
             ColorLabel::RawNative => "RAW 原生（由显影解释）".to_string(),
         };
-        let effective = if self.container.is_raw() {
+        let mut effective = if self.container.is_raw() {
             "RAW 默认显影 → 线性工作图".to_string()
         } else {
             match self.input_profile {
@@ -296,6 +296,14 @@ impl SourceRef {
                 Some(InputProfile::DisplayP3) => "手动指定 Display P3".to_string(),
             }
         };
+        if let Some(info) = &self.hdr {
+            declared.clone_from(&info.declared);
+            effective = if info.expandable {
+                format!("{} → HDR 浮点工作图", info.branch.as_str())
+            } else {
+                info.reason.clone()
+            };
+        }
         // 位深：源信息里没有逐源可靠位深字段；RAW 有原生传感器数据但不在此推断位深。
         // 统一标"未知"，遵守 design「可确认的才写，未知项标未知」。
         let bit_depth = "未知".to_string();

@@ -83,7 +83,16 @@ pub struct ImageVersions {
 /// 后缀只允许这两种已知值，未知串一律拒绝，不"尽力解释"。
 #[must_use]
 pub fn is_supported_interpretation(v: &str) -> bool {
-    v == "1" || v == "1:srgb" || v == "1:p3"
+    matches!(v, "1" | "1:srgb" | "1:p3")
+        || matches!(
+            v,
+            "1:hdr-pq"
+                | "1:hdr-iso_gain_map"
+                | "1:hdr-apple_gain_map"
+                | "1:hdr-pq:1:none"
+                | "1:hdr-iso_gain_map:1:verified"
+                | "1:hdr-apple_gain_map:1:verified"
+        )
 }
 
 impl ImageVersions {
@@ -122,6 +131,8 @@ impl ImageVersions {
                 | crate::PREVIOUS_REFINE_ENGINE_VERSION
                 | crate::HDR_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
+            && (!self.source_interpretation.contains(":hdr-")
+                || self.engine == crate::HDR_ENGINE_VERSION)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
     }

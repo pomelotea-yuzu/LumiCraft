@@ -22,7 +22,6 @@ import { createLightColorControls } from "./light_color_controls.js";
 import { createHdrControls } from "./hdr_controls.js";
 import { highlightCentiEv, highlightPatch, resetPatch } from "./hdr_panel.js";
 import { createHdrView, VIEW_HDR, VIEW_SDR, VIEW_SIMULATED } from "./hdr_view.js";
-import { createEdrController } from "./edr_controller.js";
 import { drawHistogram as drawHistogramView, endpointText } from "./histogram_view.js";
 import {
   curveTick,
@@ -383,7 +382,15 @@ const photoControls = [
 
 const dialogs = createDialogLayers(document, () =>
   document.getElementById(state.gridOpen ? "ws-cull" : "ws-edit"));
-const { open: openTopLayer, close: closeTopLayer } = dialogs;
+function openTopLayer(...args) {
+  dialogs.open(...args);
+  if (nativeEdrActive || hdrProbing) void hideNativeHdr();
+  void syncHdrViewPresentation();
+}
+function closeTopLayer(...args) {
+  dialogs.close(...args);
+  void syncHdrViewPresentation();
+}
 
 const workspaceView = createWorkspaceView({
   document,
@@ -724,6 +731,12 @@ const {
     syncViewTabs();
   },
   scheduleViewportRefresh, fix02, fail, clearError,
+  nativeHeadroom: () => canvasHdrAllowed() && hdrViewState.view === VIEW_HDR ? hdrViewState.headroom : null,
+  presentNative: async (key, rect, headroom) => {
+    const result = await invoke("prod_edr_present", { key, rect, headroom }).catch(() => false);
+    nativeEdrActive = result && canvasHdrAllowed() && hdrViewState.selected === VIEW_HDR;
+    if (canvasHdrAllowed()) updateHdrLabel(nativeEdrActive ? VIEW_HDR : VIEW_SIMULATED);
+  },
 });
 invoke("prod_fix07_probe_config")
   .then((config) => frameProbe.configure(config))
@@ -1864,7 +1877,7 @@ function syncControlsFrom(doc) {
   if (isHdrDoc) {
     void syncHdrViewPresentation();
   } else {
-    edrCtl.hide().catch(() => {});
+    void hideNativeHdr();
   }
   syncSliderVisuals();
   applyEditLock(doc);
@@ -5217,35 +5230,61 @@ endpointToggle?.addEventListener("change", () => showHistogram({ histogram: stat
 // V3-19/2.5：HDR/SDR 查看状态机 + 原生 EDR 呈现控制器。
 // 查看模式不属于编辑身份：切换只改呈现，不改参数、不产生修订。
 const hdrViewState = createHdrView(VIEW_SDR);
-const edrCtl = createEdrController({ invoke });
 const EDR_VIEW_LABEL = {
   [VIEW_SDR]: "SDR 查看",
   [VIEW_HDR]: "HDR · 原生 EDR",
-  [VIEW_SIMULATED]: "HDR · SDR 模拟（当前屏幕无 EDR）",
+  [VIEW_SIMULATED]: "HDR · SDR 模拟",
 };
 
-/** 把当前查看决策同步到原生层与按钮状态。显示能力先探测一次，再据此呈现。 */
-async function syncHdrViewPresentation() {
-  if (!state.doc?.hdr) {
-    edrCtl.hide().catch(() => {});
-    return;
-  }
-  const caps = await edrCtl.capabilities();
-  hdrViewState.onDisplayChange(caps.edrAvailable === true, Number(caps.currentHeadroom ?? caps.potentialHeadroom ?? 1));
-  const view = hdrViewState.view;
-  const isSdr = view === VIEW_SDR;
-  if (hdrViewSdr) {
-    hdrViewSdr.setAttribute("aria-pressed", String(isSdr));
-    if (isSdr) hdrViewSdr.dataset.active = "1"; else delete hdrViewSdr.dataset.active;
-  }
-  if (hdrViewHdr) {
-    const isHdr = view !== VIEW_SDR;
-    hdrViewHdr.setAttribute("aria-pressed", String(isHdr));
-    if (isHdr) hdrViewHdr.dataset.active = "1"; else delete hdrViewHdr.dataset.active;
+let hdrPresentationIntent = 0;
+let hdrScreenPoll = null;
+let hdrProbing = false;
+let nativeEdrActive = false;
+function hideNativeHdr(keepProbe = false) {
+  nativeEdrActive = false;
+  return invoke("prod_edr_hide", { keepProbe }).catch(() => {});
+}
+
+function canvasHdrAllowed() {
+  return Boolean(state.doc?.hdr && !state.doc.hdr.blocked && !state.gridOpen
+    && !state.compare && !comparison.splitActive && !dialogs.active && canvas?.clientWidth);
+}
+
+function updateHdrLabel(view) {
+  const sdr = hdrViewState.selected === VIEW_SDR;
+  for (const [button, active] of [[hdrViewSdr, sdr], [hdrViewHdr, !sdr]]) {
+    if (!button) continue;
+    button.setAttribute("aria-pressed", String(active));
+    if (active) button.dataset.active = "1"; else delete button.dataset.active;
   }
   if (hdrViewNote) hdrViewNote.textContent = EDR_VIEW_LABEL[view] ?? "";
-  const rect = canvas?.getBoundingClientRect?.();
-  await edrCtl.syncView(view, rect ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height } : null);
+}
+
+async function syncHdrViewPresentation() {
+  const intent = ++hdrPresentationIntent;
+  if (!canvasHdrAllowed() || hdrViewState.selected !== VIEW_HDR) {
+    clearTimeout(hdrScreenPoll);
+    hdrScreenPoll = null;
+    if (!dialogs.active && (hdrProbing || nativeEdrActive)) await hideNativeHdr();
+    hdrProbing = false;
+    updateHdrLabel(hdrViewState.selected === VIEW_HDR ? VIEW_SIMULATED : VIEW_SDR);
+    return;
+  }
+  const caps = await invoke("prod_edr_capabilities", { probe: true }).catch(() => null);
+  if (intent !== hdrPresentationIntent || !canvasHdrAllowed() || hdrViewState.selected !== VIEW_HDR) return;
+  const previous = hdrViewState.snapshot();
+  hdrProbing = true;
+  const available = caps?.edrAvailable === true;
+  const headroom = Number(caps?.currentHeadroom ?? 1);
+  if (available !== previous.edrAvailable || Math.abs(headroom - previous.headroom) > 0.01) {
+    hdrViewState.onDisplayChange(available, headroom);
+    await hideNativeHdr(available);
+    if (intent !== hdrPresentationIntent) return;
+    void requestPreview();
+  }
+  updateHdrLabel(nativeEdrActive ? VIEW_HDR : VIEW_SIMULATED);
+  clearTimeout(hdrScreenPoll);
+  hdrScreenPoll = setTimeout(() => void syncHdrViewPresentation(), 650);
 }
 
 hdrViewSdr?.addEventListener("click", () => {
@@ -5914,6 +5953,11 @@ async function adoptOpenInfo(info, path) {
     state.sourceLabel = `${info.sourceKind} ${info.width}×${info.height}`;
     // V3-03/3.1：保存打开回执里的「文件与色彩」判定，供详情浮层渲染。
     state.colorInfo = info.colorInfo ?? null;
+    document.getElementById("variant-hdr-source").hidden = !info.hdrSource?.hdr || Boolean(state.doc.hdr);
+    document.getElementById("variant-sdr-base").hidden = !info.hdrSource?.sdr || (!state.doc.hdr && info.hdrSource?.hdr);
+    if (state.colorInfo && info.hdrSource?.sdr && !state.doc.hdr) {
+      state.colorInfo.effective = "SDR 基底 → 线性工作图";
+    }
     state.sourceKind = info.sourceKind ?? "ordinary";
     // V3-04：保存 RAW 显影能力回执，供「显影」面板按文件说明来源与受限项。
     state.developInfo = info.developInfo ?? null;
@@ -5986,6 +6030,7 @@ function setGridOpen(on) {
   if (!on) gridScrollTop = gridSlotEl.scrollTop;
   state.gridOpen = on;
   syncWorkspaceNavigation();
+  void syncHdrViewPresentation();
   state.workspaceState = setWorkspaceView(state.workspaceState, on ? "grid" : "strip");
   workspaceView.render();
   void workspaceView.refreshThumbs();
@@ -6413,7 +6458,10 @@ const comparison = createComparisonController({
   }),
   readHistory: versions.readHistory,
   returnFromCompare: () => { if (state.gridOpen) workspaceView.returnFromCompareView(); },
-  onViewChange: scheduleViewportRefresh,
+  onViewChange: () => {
+    void syncHdrViewPresentation();
+    scheduleViewportRefresh();
+  },
 });
 
 window.addEventListener("resize", () => {

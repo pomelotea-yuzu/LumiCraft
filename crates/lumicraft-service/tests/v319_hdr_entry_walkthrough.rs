@@ -33,6 +33,192 @@ fn service() -> EditorService {
 }
 
 #[test]
+#[ignore = "需要 macOS 15+ 和可用的 Core Image 图形环境"]
+fn iso_gain_maps_keep_superwhite_in_both_containers() {
+    let limits = lumicraft_io::Limits::default();
+    for ext in ["jpg", "heic"] {
+        let path = repo_root().join(format!("fixtures/v3-19/iso-staircase.{ext}"));
+        let input = lumicraft_io::ReadOnlyInput::open(&path, limits.max_source_bytes).unwrap();
+        let bytes = lumicraft_io::VerifiedBytes::establish(input);
+        let source = lumicraft_io::inspect(&bytes, &limits).unwrap();
+        assert_eq!(source.hdr.as_ref().unwrap().branch, HdrBranch::IsoGainMap);
+        let image = lumicraft_io::normalize_with(&source, &bytes, &limits).unwrap();
+        for (x, expected) in [(15, 0.25), (45, 1.15), (75, 2.0), (105, 3.5)] {
+            let actual = image.pixel(x, 33).unwrap()[0];
+            assert!((actual - expected).abs() < 0.12, "{ext} x={x}: {actual}");
+        }
+        let editor = service();
+        editor.open(&path).unwrap();
+        assert_eq!(
+            editor.committed().unwrap().hdr.unwrap().input.branch,
+            HdrBranch::IsoGainMap
+        );
+    }
+}
+
+#[test]
+#[ignore = "需要 macOS 15+ 和可用的 Core Image 图形环境"]
+fn same_source_hdr_and_sdr_versions_restore_their_own_interpretation() {
+    use lumicraft_service::VariantRequest;
+    let dir = std::env::temp_dir().join(format!("lc-v319-variants-{}", std::process::id()));
+    let path = repo_root().join("fixtures/v3-19/iso-staircase.jpg");
+    let editor = service();
+    editor.attach_archive(&dir).unwrap();
+    editor.open(&path).unwrap();
+    let _ = editor.flush_saves(Duration::from_secs(4));
+    let initial = editor.variant_info().unwrap();
+    assert!(
+        !initial.variant_id.is_empty(),
+        "HDR baseline must be saved on open"
+    );
+    let req = |name: &str, target_variant_id| {
+        let ws = editor.workspace_snapshot().unwrap();
+        VariantRequest {
+            workspace_id: ws.id,
+            photo_id: ws.current.unwrap(),
+            activation_id: editor.activation_id(),
+            variant_id: editor.variant_info().map(|variant| variant.variant_id),
+            name: Some(name.into()),
+            abandon: false,
+            target_variant_id,
+        }
+    };
+    let sdr = editor
+        .variant_from_hdr_source(req("SDR", None), false)
+        .unwrap();
+    assert!(editor.committed().unwrap().hdr.is_none());
+    let hdr = editor
+        .variant_from_hdr_source(req("HDR", None), true)
+        .unwrap();
+    assert!(editor.committed().unwrap().hdr.is_some());
+    editor
+        .variant_switch(req("", Some(sdr.variant.variant_id)))
+        .unwrap();
+    assert!(editor.committed().unwrap().hdr.is_none());
+    editor
+        .variant_switch(req("", Some(hdr.variant.variant_id)))
+        .unwrap();
+    assert!(editor.committed().unwrap().hdr.is_some());
+    drop(editor);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "需要 macOS 15+ 和可用的 Core Image 图形环境"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verify preview, durable acceptance and readback as one workflow"
+)]
+fn hdr_local_sdr_preview_matches_png_and_pq_queue_resumes() {
+    use lumicraft_io::{Background, ColorDepth, EncodeFormat, EncodeSpec, OutputColor};
+    use lumicraft_service::batch_export::{
+        BatchExportRequest, BatchStart, ExportScope, OutputSize,
+    };
+    use lumicraft_service::export_finish::OutputOptions;
+    use lumicraft_service::export_preflight::PreviewView;
+
+    let dir = std::env::temp_dir().join(format!("lc-v319-queue-{}", std::process::id()));
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let path = dir.join("staircase.heic");
+    std::fs::copy(repo_root().join("fixtures/v3-19/iso-staircase.heic"), &path).unwrap();
+    let editor = service();
+    editor.attach_archive(&dir.join("workspace")).unwrap();
+    editor.open(&path).unwrap();
+    let ws = editor.workspace_snapshot().unwrap();
+    let photo = ws.current.unwrap();
+    let mut request = BatchExportRequest {
+        workspace_id: ws.id,
+        current_photo_id: photo.clone(),
+        activation_id: editor.activation_id(),
+        base_revision: editor.revision().unwrap(),
+        variant_id: None,
+        base_revision_token: None,
+        current_confirmation: None,
+        target_variants: Vec::new(),
+        scope: ExportScope::Current,
+        format: OutputFormat::Png,
+        size: OutputSize::Original,
+        target_dir: out.clone(),
+        target_file: None,
+        manifest_id: None,
+        naming: None,
+        privacy: None,
+    };
+    let mut options = OutputOptions {
+        encode: EncodeSpec {
+            format: EncodeFormat::Png,
+            depth: ColorDepth::Eight,
+            color: OutputColor::Srgb,
+            background: Background::LinearWhite,
+            quality: 92,
+            compression: 6,
+        },
+        sharpen: false,
+        watermark: None,
+    };
+    let preview = editor
+        .preview_output_row(
+            None,
+            &photo,
+            request.base_revision,
+            request.size,
+            &options,
+            PreviewView {
+                region: Some([20, 20, 92, 22]),
+                ..PreviewView::default()
+            },
+            None,
+        )
+        .unwrap();
+    let accept = |request: &BatchExportRequest, options: &OutputOptions| {
+        let review = editor
+            .prepare_output_review(request, options, None)
+            .unwrap();
+        let review = serde_json::to_value(review).unwrap();
+        let id = review["id"].as_u64().unwrap();
+        let BatchStart::Accepted(batch) = editor.accept_output_review(request, id).unwrap() else {
+            panic!("{review}");
+        };
+        batch.id
+    };
+    let batch_id = accept(&request, &options);
+    editor.export_drive(batch_id).unwrap();
+    let png = image::open(out.join("staircase.png")).unwrap().into_rgba8();
+    let crop = image::imageops::crop_imm(&png, 20, 20, 92, 22).to_image();
+    assert_eq!(crop.as_raw(), &preview.pixels.rgba);
+    assert!(png.get_pixel(75, 33)[0] < png.get_pixel(105, 33)[0]);
+    assert!(png.get_pixel(105, 33)[0] < 255);
+
+    request.format = OutputFormat::Heif10;
+    options.encode.format = EncodeFormat::Heif10;
+    let hdr_id = accept(&request, &options);
+    editor.export_stop(hdr_id);
+    editor.export_drive(hdr_id).unwrap();
+    assert!(!out.join("staircase.heic").exists());
+    let queued = editor
+        .export_unfinished()
+        .unwrap()
+        .into_iter()
+        .find(|q| q.format == "heif10")
+        .unwrap();
+    editor.close_archive().unwrap();
+    drop(editor);
+    let reopened = service();
+    reopened.attach_archive(&dir.join("workspace")).unwrap();
+    let resume = reopened.export_continue(&queued.batch_id).unwrap();
+    reopened.export_drive(resume).unwrap();
+    let bytes = std::fs::read(out.join("staircase.heic")).unwrap();
+    let info = lumicraft_io::AppleHeicReader
+        .probe(&bytes, &lumicraft_io::Limits::default())
+        .unwrap();
+    assert_eq!(info.depth, Some(10));
+    assert_eq!(info.native_size, (120, 66));
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 #[ignore = "需要本机 HDR HEIC 样片（不入库）"]
 fn open_hdr_binds_frozen_interpretation_and_patch_changes_highlight() {
     let s = service();

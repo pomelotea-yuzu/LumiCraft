@@ -92,6 +92,7 @@ pub struct ProdState {
     clock_origin: Arc<Instant>,
     /// V3-19：原生 EDR 呈现视图句柄（按需创建，附着到主窗口内容视图）。
     pub edr_view: Mutex<Option<lumicraft_service::edr_view::EdrView>>,
+    pub edr_frame: edr::PendingFrame,
 }
 
 impl ProdState {
@@ -108,6 +109,7 @@ impl ProdState {
             last_error: Mutex::new(None),
             clock_origin,
             edr_view: Mutex::new(None),
+            edr_frame: edr::PendingFrame::default(),
         }
     }
 

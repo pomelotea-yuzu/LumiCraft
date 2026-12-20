@@ -200,6 +200,7 @@ pub struct PreviewFrame {
     pub display_generation: u64,
     /// V3-08：本帧工作图的直方图统计（有界采样）。辅助数据，缺失时前端显示待更新。
     pub histogram: Option<lumicraft_core::HistogramStats>,
+    pub edr_pixels: Option<crate::edr_view::EdrPixels>,
 }
 
 impl PartialEq for PreviewFrame {
@@ -759,6 +760,7 @@ mod tests {
             display_target: task.display_target,
             display_generation: task.display_generation,
             histogram: None,
+            edr_pixels: None,
         }
     }
 

@@ -26,7 +26,7 @@ import {
 } from "./export_ui.js";
 
 // V3-18：有损格式的成片预览尚未模拟压缩，明确提示（PNG/TIFF 无损，无提示）。
-const LOSSY_FORMATS = new Set(["jpeg", "heic", "webp", "avif"]);
+const LOSSY_FORMATS = new Set(["jpeg", "heic", "webp", "avif", "heif10"]);
 function lossyPreviewNote(format) {
   return LOSSY_FORMATS.has(format) ? `预览不含 ${String(format).toUpperCase()} 压缩效果` : "";
 }
@@ -80,6 +80,7 @@ export function createExportController({
   let reviewTimer = null;
   let previewRunning = false;
   let nextPreview = null;
+  let hdrPreviewTimer = null;
   const control = (id) => doc.getElementById(id);
   const value = (id, fallback = "") => control(id)?.value || fallback;
   const checked = (id) => Boolean(control(id)?.checked);
@@ -129,6 +130,16 @@ export function createExportController({
   }
 
   function syncOutputForm(changeFormat = false) {
+    const hdrEntry = control("export-format-hdr");
+    const hdrSource = pendingExport?.hdrSource && !pendingExport.namedSet && pendingExport.scope === "current";
+    if (hdrEntry) hdrEntry.hidden = !hdrSource;
+    if (!hdrSource && pendingExport?.format === "heif10") {
+      pendingExport.format = "png";
+      for (const node of doc.querySelectorAll('input[name="export-format"]')) {
+        node.checked = node.value === "png";
+      }
+      changeFormat = true;
+    }
     const format = pendingExport?.format ?? radioValue("export-format", "png");
     const cap = capabilities.find((item) => item.format === format);
     const defaults = buildEncodeSpec(format);
@@ -147,6 +158,7 @@ export function createExportController({
         reset.push(text);
       }
       if (!node.value) node.value = defaults[key];
+      node.disabled = format === "heif10";
       for (const option of node.options ?? []) option.disabled = choices && !choices.includes(option.value);
     }
     if (control("export-quality")) control("export-quality").disabled = cap?.quality === false;
@@ -185,6 +197,8 @@ export function createExportController({
       "export.watermark.invalid": "请检查水印大小与不透明度",
       "export.output.combination": "当前格式不支持所选位深、色彩、背景或质量",
       "export.codec.unavailable": "此主机无法编码该格式",
+      "export.hdr.single_only": "请从修图工作区单独导出此 HDR 版本",
+      "export.hdr.blocked": "此 HDR 版本的输入不可用",
       "export.privacy.unsupported": "当前格式无法保留拍摄参数，请更改元数据设置或选其他格式",
       "target_directory": "目标文件夹不可用",
       "export.review_changed": "清单已变化，请重新核对",
@@ -310,6 +324,8 @@ export function createExportController({
   }
 
   function retireIntent() {
+    clearTimeout(hdrPreviewTimer);
+    if (pendingExport?.format === "heif10") void invoke("prod_edr_hide", { keepProbe: false }).catch(() => {});
     previewToken += 1;
     reviewIntent += 1;
     clearTimeout(reviewTimer);
@@ -373,6 +389,7 @@ export function createExportController({
   }
 
   function refreshPreview() {
+    clearTimeout(hdrPreviewTimer);
     const token = ++previewToken;
     if (!el.preview || !pendingExport) return;
     const photoId = pendingExport.scope === "current" ? pendingExport.currentId : value("export-preview-row");
@@ -390,6 +407,9 @@ export function createExportController({
       Math.max(1, Math.floor((viewport?.height || 220) * density)),
     ] : null;
     const { size, output } = exportOptions();
+    if (pendingExport.hdrSource) {
+      void invoke("prod_edr_hide", { keepProbe: output.encode.format === "heif10" }).catch(() => {});
+    }
     el.preview.hidden = false;
     el.previewNote.textContent = "正在生成成片预览…";
     nextPreview = { token, actual, density, args: {
@@ -406,6 +426,16 @@ export function createExportController({
     previewRunning = true;
     const current = () => request.token === previewToken && !el.dialog.hidden;
     try {
+      const hdr = request.args.output.encode.format === "heif10";
+      const nativeKey = `export:${request.token}`;
+      let headroom = null;
+      if (hdr && !request.args.view.clip) {
+        const caps = await invoke("prod_edr_capabilities", { probe: true }).catch(() => null);
+        if (!current()) return;
+        if (caps?.currentHeadroom > 1) headroom = caps.currentHeadroom;
+      }
+      request.args.view.edrHeadroom = headroom;
+      request.args.nativeKey = nativeKey;
       const packet = new Uint8Array(await invoke("prod_export_row_preview", request.args));
       if (!current()) return;
       const header = new DataView(packet.buffer, packet.byteOffset, 8);
@@ -437,12 +467,35 @@ export function createExportController({
         surface.style.height = request.actual ? `${img.naturalHeight / request.density}px` : "";
         ctx.drawImage(img, 0, 0);
         surface.hidden = false;
-        el.previewMeta.textContent = `${p3 ? "Display P3" : "sRGB"} · SDR · ${width} × ${height}`;
+        let native = false;
+        if (headroom) {
+          const rect = surface.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0 && current()) {
+            native = await invoke("prod_edr_present", {
+              key: nativeKey, headroom,
+              rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+            }).catch(() => false);
+          }
+          if (!current()) return;
+        }
+        if (hdr && !native) void invoke("prod_edr_hide", { keepProbe: true }).catch(() => {});
+        el.previewMeta.textContent = `${hdr ? "HDR HEIC · BT.2020 PQ · 10 位" : `${p3 ? "Display P3" : "sRGB"} · SDR`} · ${width} × ${height}`;
         el.previewNote.textContent = [
           request.actual ? "100% 局部" : "适窗预览",
           p3 && !p3Screen ? "当前屏幕按 sRGB 显示" : "",
+          hdr ? (native ? "原生 EDR" : "HDR 成片 · SDR 模拟") : "",
           lossyPreviewNote(request.args.output.encode.format),
         ].filter(Boolean).join(" · ");
+        if (hdr && !request.args.view.clip) {
+          const onScreen = async () => {
+            if (!current()) return;
+            const caps = await invoke("prod_edr_capabilities", { probe: true }).catch(() => null);
+            if (!current()) return;
+            if (Math.abs((caps?.currentHeadroom ?? 1) - (headroom ?? 1)) > 0.01) refreshPreview();
+            else hdrPreviewTimer = setTimeout(onScreen, 650);
+          };
+          hdrPreviewTimer = setTimeout(onScreen, 650);
+        }
       } finally {
         URL.revokeObjectURL(url);
       }
@@ -471,6 +524,7 @@ export function createExportController({
       pickIntent += 1;
       pendingExport = {
         ...captured,
+        hdrSource: Boolean(context.doc?.hdr && !context.doc.hdr.blocked),
         sourceDir: context.sourceDir || null,
         format: radioValue("export-format", "png"),
         scope,
@@ -853,6 +907,11 @@ export function createExportController({
   function bindButtons() {
     if (buttonsBound) return;
     buttonsBound = true;
+    const refreshHdrLayout = () => {
+      if (pendingExport?.format === "heif10" && !el.dialog.hidden) refreshPreview();
+    };
+    el.dialog?.addEventListener?.("scroll", refreshHdrLayout, true);
+    doc.defaultView?.addEventListener?.("resize", refreshHdrLayout);
     doc.getElementById("export-open").addEventListener("click", openExportDialog);
     doc.getElementById("export-cancel").addEventListener("click", closeDialog);
     doc.getElementById("export-dismiss")?.addEventListener("click", closeDialog);

@@ -99,6 +99,7 @@ pub fn prod_export(
         "jpeg" | "jpg" => OutputFormat::Jpeg,
         "tiff" | "tif" => OutputFormat::Tiff,
         "heic" => OutputFormat::Heic,
+        "heif10" => OutputFormat::Heif10,
         "webp" => OutputFormat::Webp,
         "avif" => OutputFormat::Avif,
         _ => return Err(state.fail(ServiceError::Fault("unsupported_format"))),
@@ -236,9 +237,10 @@ pub async fn prod_export_row_preview(
     output: lumicraft_service::export_finish::OutputOptions,
     named_set: Option<lumicraft_service::export_preflight::NamedExportSet>,
     view: lumicraft_service::export_preflight::PreviewView,
+    native_key: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     let service = state.service.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let (packet, native) = tauri::async_runtime::spawn_blocking(move || {
         let preview = service.preview_output_row(
             manifest_id,
             &photo_id,
@@ -253,11 +255,15 @@ pub async fn prod_export_row_preview(
         packet.extend(preview.dimensions.0.to_le_bytes());
         packet.extend(preview.dimensions.1.to_le_bytes());
         packet.extend(png);
-        Ok(tauri::ipc::Response::new(packet))
+        Ok((packet, preview.edr_pixels))
     })
     .await
     .map_err(|error| error.to_string())?
-    .map_err(|error| state.fail(error))
+    .map_err(|error| state.fail(error))?;
+    if let (Some(key), Some(pixels)) = (native_key, native) {
+        state.edr_frame.store(key, pixels);
+    }
+    Ok(tauri::ipc::Response::new(packet))
 }
 
 /// C11：确认范围后接纳一批导出。前端只给 ID、格式、尺寸与目标目录，不接受源路径。

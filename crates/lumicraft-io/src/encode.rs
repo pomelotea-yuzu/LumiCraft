@@ -95,7 +95,16 @@ fn compact_rgba(working: &lumicraft_core::WorkingImage) -> Vec<f32> {
     let mut out = Vec::with_capacity(width * 4 * working.height() as usize);
     for y in 0..working.height() as usize {
         let row = &data[y * stride..y * stride + width * 4];
-        out.extend_from_slice(row);
+        for pixel in row.as_chunks::<4>().0 {
+            let alpha = pixel[3].clamp(0.0, 1.0);
+            let white = 1.0 - alpha;
+            out.extend([
+                pixel[0] * alpha + white,
+                pixel[1] * alpha + white,
+                pixel[2] * alpha + white,
+                1.0,
+            ]);
+        }
     }
     out
 }

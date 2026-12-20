@@ -56,6 +56,7 @@ pub struct ExportPreview {
     pub pixels: Srgb8,
     pub dimensions: (u32, u32),
     pub color: OutputColor,
+    pub edr_pixels: Option<crate::edr_view::EdrPixels>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -64,12 +65,14 @@ pub struct PreviewView {
     #[serde(default)]
     pub clip: bool,
     pub region: Option<[u32; 4]>,
+    pub edr_headroom: Option<f32>,
 }
 
 pub(crate) struct PreviewFinish<'a> {
     pub output: &'a FrozenOutput,
     pub view: PreviewView,
     pub extent: (u32, u32),
+    pub edr_pixels: &'a mut Option<crate::edr_view::EdrPixels>,
 }
 
 type NamedRowSource = (
@@ -182,6 +185,18 @@ impl EditorService {
                 let snapshot =
                     lumicraft_io::snapshot_with_document(session.source(), &document, revision);
                 // V3-19：HDR 目标要求该版本带有效 HDR 解释；受阻修订不能据旁路效果出片。
+                if document.hdr.is_some()
+                    && (set.is_some() || !matches!(req.scope, ExportScope::Current))
+                {
+                    return Err(ServiceError::Fault("export.hdr.single_only"));
+                }
+                if document
+                    .hdr
+                    .as_ref()
+                    .is_some_and(lumicraft_core::HdrSegment::is_blocked)
+                {
+                    return Err(ServiceError::Fault("export.hdr.blocked"));
+                }
                 if req.format.is_hdr() {
                     let hdr = document
                         .hdr
@@ -598,6 +613,11 @@ impl EditorService {
             self.export_row(manifest_id, photo_id, revision)?
         };
         let format = OutputFormat::from_encode_format(options.encode.format);
+        if format.is_hdr()
+            && (named_set.is_some() || manifest_id.is_some() || document.hdr.is_none())
+        {
+            return Err(ServiceError::Fault("export.hdr.single_only"));
+        }
         let output = FrozenOutput::freeze(options, format)?;
         let snapshot = lumicraft_io::snapshot_with_document(session.source(), &document, revision);
         let (exact, extent) = size.resolve(&snapshot, session.source(), format)?;
@@ -630,6 +650,7 @@ impl EditorService {
                 }
             }
         };
+        let mut edr_pixels = None;
         let pixels = self.render_document_preview(
             &session,
             &document,
@@ -641,23 +662,29 @@ impl EditorService {
                 output: &output,
                 view,
                 extent,
+                edr_pixels: &mut edr_pixels,
             }),
         )?;
         Ok(ExportPreview {
             pixels,
             dimensions: extent,
             color: output.encode.color,
+            edr_pixels,
         })
     }
 }
 
 pub(crate) fn apply_preview_finish(
+    service: &EditorService,
     mut image: lumicraft_core::WorkingImage,
-    finish: &PreviewFinish<'_>,
+    finish: &mut PreviewFinish<'_>,
     spec: EncodeSpec,
+    hdr: bool,
 ) -> Result<Srgb8, ServiceError> {
     let actual = (image.width(), image.height());
-    finish.output.finish(&mut image, actual, 0)?;
+    let format = OutputFormat::from_encode_format(spec.format);
+    let target = hdr.then(|| crate::export_finish::hdr_target(format, spec.color));
+    finish.output.finish(&mut image, actual, 0, target)?;
     if let Some([x, y, w, h]) = finish.view.region {
         let width = w.min(finish.extent.0).clamp(1, 1200);
         let height = h.min(finish.extent.1).clamp(1, 1200);
@@ -671,6 +698,15 @@ pub(crate) fn apply_preview_finish(
             }),
             1200 * 1200,
         )?;
+    }
+    if format.is_hdr() {
+        if !finish.view.clip {
+            *finish.edr_pixels = finish
+                .view
+                .edr_headroom
+                .and_then(|headroom| service.edr_pixels(&image, headroom));
+        }
+        lumicraft_io::map_hdr_output(&mut image, lumicraft_io::HdrOutput::Sdr(spec.color));
     }
     let mut result = crate::export_exec::quantize_8bit(
         &image,

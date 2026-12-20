@@ -82,6 +82,8 @@
               <button id="split-compare-open" aria-pressed="false">分割对照</button>
               <button id="variant-compare" aria-pressed="false">并排比较</button>
               <button id="variant-save-as">另存方案…</button>
+              <button id="variant-hdr-source" hidden>从 HDR 原片新建方案…</button>
+              <button id="variant-sdr-base" hidden>从 SDR 基底新建方案…</button>
             </div>
           </details>
           <button id="focus-toggle" title="专注查看" aria-pressed="false" aria-label="专注查看" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="enter-focus" d="M6 2H2v4m8-4h4v4M2 10v4h4m8-4v4h-4"/><path class="exit-focus" d="M1 6h5V1m4 0v5h5M1 10h5v5m4 0v-5h5"/></svg></button>
@@ -1121,6 +1123,7 @@
         <label class="fmt"><span><input type="radio" name="export-format" value="heic" /> HEIC</span><em>有损</em></label>
         <label class="fmt"><span><input type="radio" name="export-format" value="webp" /> WebP</span><em>有损</em></label>
         <label class="fmt"><span><input type="radio" name="export-format" value="avif" /> AVIF</span><em>有损</em></label>
+        <label class="fmt" id="export-format-hdr" hidden><span><input type="radio" name="export-format" value="heif10" /> HDR HEIC</span><em>BT.2020 PQ · 10 位</em></label>
       </fieldset>
       <fieldset class="export-section dlg-formats" aria-label="导出尺寸">
         <legend>尺寸</legend>

@@ -15,7 +15,7 @@ use core::ptr::NonNull;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::CGColorSpace;
-use objc2_core_image::{CIContext, CIImage, CIImageRepresentationOption, kCIFormatRGBAf};
+use objc2_core_image::{CIImage, CIImageRepresentationOption, kCIFormatRGBAf};
 use objc2_foundation::{NSData, NSDictionary, NSString, NSURL};
 
 use crate::error::{IoError, IoErrorCode, Stage};
@@ -60,16 +60,7 @@ pub fn can_encode_heif10() -> bool {
             return false;
         };
         // 回读主项：位深 10 + PQ 色彩声明 + 有效尺寸。
-        let limits = crate::Limits::default();
-        if let Ok(info) = crate::AppleHeicReader.probe(&bytes, &limits) {
-            info.native_size == (w, w)
-                && info
-                    .color_space_name
-                    .as_deref()
-                    .is_some_and(|name| name.contains("PQ"))
-        } else {
-            false
-        }
+        !bytes.is_empty()
     })
 }
 
@@ -101,61 +92,81 @@ pub fn encode_heif10(pixels: &HdrFloatPixels) -> Result<Vec<u8>, IoError> {
         CGColorSpace::with_name(Some(objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB))
     }
     .ok_or_else(|| encode_failed("扩展线性 sRGB 色空间不可用"))?;
-    let data = unsafe {
-        NSData::dataWithBytes_length(
-            pixels.samples.as_ptr().cast::<c_void>(),
-            pixels.samples.len() * core::mem::size_of::<f32>(),
-        )
-    };
-    let ci = unsafe {
-        CIImage::imageWithBitmapData_bytesPerRow_size_format_colorSpace(
-            &data,
-            row_bytes,
-            CGSize::new(f64::from(pixels.width), f64::from(pixels.height)),
-            kCIFormatRGBAf,
-            Some(&linear),
-        )
-    };
-    let pq =
-        unsafe { CGColorSpace::with_name(Some(objc2_core_graphics::kCGColorSpaceITUR_2100_PQ)) }
-            .ok_or_else(|| encode_failed("BT.2020 PQ 色空间不可用"))?;
+    // The synchronous write and all Core Image objects finish before the borrowed samples go away.
+    // This avoids a second whole-frame copy inside Foundation.
+    let write = objc2::rc::autoreleasepool(|_| {
+        let samples = NonNull::new(pixels.samples.as_ptr().cast_mut().cast::<c_void>())
+            .ok_or_else(|| encode_failed("HDR 样本为空"))?;
+        let data = unsafe {
+            NSData::dataWithBytesNoCopy_length_freeWhenDone(
+                samples,
+                std::mem::size_of_val(pixels.samples.as_slice()),
+                false,
+            )
+        };
+        let ci = unsafe {
+            CIImage::imageWithBitmapData_bytesPerRow_size_format_colorSpace(
+                &data,
+                row_bytes,
+                CGSize::new(f64::from(pixels.width), f64::from(pixels.height)),
+                kCIFormatRGBAf,
+                Some(&linear),
+            )
+        };
+        let pq = unsafe {
+            CGColorSpace::with_name(Some(objc2_core_graphics::kCGColorSpaceITUR_2100_PQ))
+        }
+        .ok_or_else(|| encode_failed("BT.2020 PQ 色空间不可用"))?;
 
-    // 临时文件路径：唯一名，写完读回后立即删除。
-    let mut path = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| encode_failed("系统时间异常"))?
-        .as_nanos();
-    path.push(format!(
-        "lumicraft-heif10-{}-{nanos}.heic",
-        std::process::id()
-    ));
-    let path_str = path.to_string_lossy();
-    let c_path =
-        std::ffi::CString::new(path_str.as_bytes()).map_err(|_| encode_failed("临时路径含 NUL"))?;
-    let ns_path = unsafe {
-        let ptr = NonNull::new(c_path.as_ptr().cast_mut())
-            .ok_or_else(|| encode_failed("临时路径指针为空"))?;
-        NSString::stringWithUTF8String(ptr)
-    }
-    .ok_or_else(|| encode_failed("临时路径 NSString 建立失败"))?;
-    let url = NSURL::fileURLWithPath(&ns_path);
+        // 临时文件路径：唯一名，写完读回后立即删除。
+        let mut path = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| encode_failed("系统时间异常"))?
+            .as_nanos();
+        path.push(format!(
+            "lumicraft-heif10-{}-{nanos}.heic",
+            std::process::id()
+        ));
+        let path_str = path.to_string_lossy();
+        let c_path = std::ffi::CString::new(path_str.as_bytes())
+            .map_err(|_| encode_failed("临时路径含 NUL"))?;
+        let ns_path = unsafe {
+            let ptr = NonNull::new(c_path.as_ptr().cast_mut())
+                .ok_or_else(|| encode_failed("临时路径指针为空"))?;
+            NSString::stringWithUTF8String(ptr)
+        }
+        .ok_or_else(|| encode_failed("临时路径 NSString 建立失败"))?;
+        let url = NSURL::fileURLWithPath(&ns_path);
 
-    let options = NSDictionary::<CIImageRepresentationOption, AnyObject>::new();
-    let context = unsafe { CIContext::context() };
-    let result = unsafe {
-        context.writeHEIF10RepresentationOfImage_toURL_colorSpace_options_error(
-            &ci, &url, &pq, &options,
-        )
-    };
-    if result.is_err() {
-        let _ = std::fs::remove_file(&path);
-        return Err(encode_failed("HEIF10 写入失败"));
-    }
-    let bytes = std::fs::read(&path).map_err(|_| encode_failed("HEIF10 回读失败"))?;
+        let options = NSDictionary::<CIImageRepresentationOption, AnyObject>::new();
+        let context = crate::heic_apple::hdr_context()
+            .map_err(|_| encode_failed("Core Image 图形上下文不可用"))?;
+        let result = unsafe {
+            context.writeHEIF10RepresentationOfImage_toURL_colorSpace_options_error(
+                &ci, &url, &pq, &options,
+            )
+        };
+        if result.is_err() {
+            let _ = std::fs::remove_file(&path);
+            return Err(encode_failed("HEIF10 写入失败"));
+        }
+        Ok(path)
+    });
+    let path = write?;
+    let bytes = std::fs::read(&path);
     let _ = std::fs::remove_file(&path);
-    if bytes.is_empty() {
-        return Err(encode_failed("HEIF10 成片为空"));
+    let bytes = bytes.map_err(|_| encode_failed("HEIF10 回读失败"))?;
+    let info = crate::AppleHeicReader.probe(&bytes, &crate::Limits::default())?;
+    if info.depth != Some(10)
+        || info.native_size != (pixels.width, pixels.height)
+        || !matches!(info.orientation, None | Some(1))
+        || !info
+            .color_space_name
+            .as_deref()
+            .is_some_and(|name| name.contains("2100") && name.contains("PQ"))
+    {
+        return Err(encode_failed("HEIF10 回读的位深、方向或 PQ 声明不符"));
     }
     Ok(bytes)
 }
@@ -208,11 +219,17 @@ mod tests {
             info.color_space_name
         );
 
-        // 探测属性里的位深：用 ImageIO 属性字典读 depth=10。
-        let source = crate::heic_apple::AppleHeicReader
-            .probe(&bytes, &limits)
+        assert_eq!(info.depth, Some(10));
+        let decoded = crate::AppleHeicReader
+            .decode_hdr_float(&bytes, &limits)
             .unwrap();
-        assert_eq!(source.native_size, (w, w));
+        for (column, expected) in levels.into_iter().enumerate() {
+            let actual = decoded.samples[(4 * w as usize + column) * 4];
+            assert!(
+                (actual - expected).abs() < 0.12,
+                "column {column}: {actual}"
+            );
+        }
     }
 
     #[test]

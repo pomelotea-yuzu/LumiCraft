@@ -455,11 +455,16 @@ pub fn edr_shoulder(y: f32, headroom: f32) -> f32 {
 /// 非有限输入整体归零，避免把 NaN 带进编码器。
 #[must_use]
 pub fn gamut_map(rgb: &[f32; 3], ceiling: f32) -> [f32; 3] {
-    if rgb.iter().any(|c| !c.is_finite()) {
+    gamut_map_at_luma(rgb, luma(rgb), ceiling)
+}
+
+/// Bound linear RGB around the supplied neutral luminance in the target gamut.
+#[must_use]
+pub fn gamut_map_at_luma(rgb: &[f32; 3], y: f32, ceiling: f32) -> [f32; 3] {
+    if !y.is_finite() || rgb.iter().any(|c| !c.is_finite()) {
         return [0.0; 3];
     }
     let ceiling = ceiling.max(0.0);
-    let y = luma(rgb);
     let neutral = y.clamp(0.0, ceiling);
     let mut t = 1.0_f32;
     for &c in rgb {

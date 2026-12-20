@@ -37,6 +37,7 @@ pub(crate) fn open_json(state: &ProdState, path: &Path) -> serde_json::Value {
         "width": state.service.open_info().map_or(0, |i| i.effective_size.0),
         "height": state.service.open_info().map_or(0, |i| i.effective_size.1),
         // V3-03/3.1：「文件与色彩」详情——声明/实际解释/位深/动态范围/工作空间。
+        "hdrSource": state.service.hdr_source_renditions().map(|(hdr, sdr)| json!({"hdr": hdr, "sdr": sdr})),
         "colorInfo": state.service.open_info().map(|i| json!({
             "container": i.color_info.container,
             "bitDepth": i.color_info.bit_depth,

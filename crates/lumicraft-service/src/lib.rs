@@ -838,7 +838,7 @@ impl EditorService {
         let samples = if source.source_kind() == lumicraft_core::SourceKind::Ordinary {
             u64::from(source.effective_size.0)
                 .checked_mul(u64::from(source.effective_size.1))
-                .and_then(|p| p.checked_mul(8))
+                .and_then(|p| p.checked_mul(if source.is_hdr() { 32 } else { 8 }))
                 .ok_or(ServiceError::Budget("work_overflow"))?
         } else {
             0
@@ -2786,6 +2786,8 @@ impl EditorService {
         plan: &RenderPlan,
         lease: &mut Option<&mut LeaseSource<'_>>,
     ) -> Result<Arc<CachedImage>, ServiceError> {
+        let interpreted = Self::source_for_hdr_plan(source, plan)?;
+        let source = interpreted.as_deref().unwrap_or(source);
         // 缓存的是**显影工作图**，按键只含实际影响它的上游项：改裁剪或改局部渐变
         // 都不该重跑 RAW 显影，而带局部效果的像素也绝不能被这个缓存复用出去。
         // 键与实际显影参数都从同一份编译配置取，避免诊断再解释一次快照。
@@ -2799,6 +2801,7 @@ impl EditorService {
         // V3-01/T01：普通图先尝试从曝光前底图派生（改 EV 只 clone + 一次增益）。
         // 只在普通图且派生彻底成功时走快路径；任何环节失败原样回退下面的解码路径。
         if source.source_kind() == lumicraft_core::SourceKind::Ordinary
+            && (!source.is_hdr() || plan.develop_inputs().exposure_ev != 0.0)
             && let Some(derived) = self.derive_ordinary_working(source, bytes, plan, &key)?
         {
             return Ok(derived);
@@ -2811,7 +2814,7 @@ impl EditorService {
             lumicraft_core::SourceKind::Ordinary => {
                 let bytes = u64::from(source.effective_size.0)
                     .checked_mul(u64::from(source.effective_size.1))
-                    .and_then(|pixels| pixels.checked_mul(8))
+                    .and_then(|pixels| pixels.checked_mul(if source.is_hdr() { 32 } else { 8 }))
                     .ok_or(ServiceError::Budget("work_overflow"))?;
                 Some(bytes)
             }
@@ -2860,6 +2863,11 @@ impl EditorService {
         {
             let mut base = lock(&self.base_cache)?;
             if base.get(base_key).is_none() {
+                if source.is_hdr() {
+                    return lock(&self.cache)?
+                        .get(base_key)
+                        .map_or(Ok(None), |image| Ok(Some(image)));
+                }
                 // 解码一份全尺寸 0 EV 线性图：与正式路径同一 working_with_axes，
                 // 普通图分支即纯 normalize，不含任何下游算子。
                 let zero = exposure_plan(source, 0.0)?;
@@ -3142,6 +3150,8 @@ impl EditorService {
         bytes: &VerifiedBytes,
         plan: &RenderPlan,
     ) -> Result<Arc<CachedImage>, ServiceError> {
+        let interpreted = Self::source_for_hdr_plan(source, plan)?;
+        let source = interpreted.as_deref().unwrap_or(source);
         let key = plan.develop_key();
         if let Some(hit) = lock(&self.cache)?.get(&key) {
             return Ok(hit);
@@ -3156,6 +3166,28 @@ impl EditorService {
             ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
         let work = grant.take(BudgetKind::Work, allocation)?;
         self.develop_with_lease(source, bytes, plan, work)
+    }
+
+    fn source_for_hdr_plan(
+        source: &SourceRef,
+        plan: &RenderPlan,
+    ) -> Result<Option<Box<SourceRef>>, ServiceError> {
+        match (&plan.snapshot.hdr, &source.hdr) {
+            (Some(hdr), Some(detected))
+                if !hdr.is_blocked()
+                    && detected.expandable
+                    && hdr.input.branch == detected.branch =>
+            {
+                Ok(None)
+            }
+            (Some(_), _) => Err(ServiceError::Fault("hdr.source_unavailable")),
+            (None, Some(_)) => {
+                let mut interpreted = Box::new(source.clone());
+                interpreted.hdr = None;
+                Ok(Some(interpreted))
+            }
+            (None, None) => Ok(None),
+        }
     }
 
     /// 接入本机存档目录（任务 1.3）。取得进程级排他锁后才打开数据库，

@@ -6,8 +6,8 @@
 #![allow(clippy::missing_errors_doc, clippy::needless_pass_by_value)]
 
 use super::{
-    ArchiveNote, EditLedger, EditorService, ExportSpec, ExportStart, Ordering, RenderTarget,
-    RevisionRecord, ServiceError, VariantEntry, VariantIdentity, lock, same_file,
+    ArchiveNote, EditLedger, EditorService, ExportSpec, ExportStart, Ordering, RenderPlan,
+    RenderTarget, RevisionRecord, ServiceError, VariantEntry, VariantIdentity, lock, same_file,
 };
 
 /// 方案操作请求。身份由调用方在首次 `await` 前固定，服务在变更临界区再次核对。
@@ -41,6 +41,15 @@ pub struct VariantSwitch {
 }
 
 impl EditorService {
+    #[must_use]
+    pub fn hdr_source_renditions(&self) -> Option<(bool, bool)> {
+        let state = self.state.lock().ok()?;
+        let input = state.session.as_ref()?.source.hdr.as_ref()?;
+        Some((
+            input.expandable,
+            input.sdr_base == lumicraft_core::SdrBase::Verified,
+        ))
+    }
     /// 当前方案身份；未建档时返回 `None`。
     #[must_use]
     pub fn variant_info(&self) -> Option<VariantEntry> {
@@ -173,6 +182,34 @@ impl EditorService {
         result
     }
 
+    /// Create a separate version starting from the source's HDR rendition or verified SDR base.
+    ///
+    /// # Errors
+    /// The requested rendition is unavailable, or the normal version transaction fails.
+    pub fn variant_from_hdr_source(
+        &self,
+        req: VariantRequest,
+        hdr: bool,
+    ) -> Result<VariantSwitch, ServiceError> {
+        let document = {
+            let state = lock(&self.state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let input = session
+                .source
+                .hdr
+                .as_ref()
+                .ok_or(ServiceError::Fault("hdr.source_unavailable"))?;
+            if hdr && input.expandable {
+                super::EditDocument::baseline_for_hdr(input.branch, input.sdr_base)
+            } else if !hdr && input.sdr_base == lumicraft_core::SdrBase::Verified {
+                super::EditDocument::baseline()
+            } else {
+                return Err(ServiceError::Fault("hdr.source_unavailable"));
+            }
+        };
+        self.variant_from_document(req, document)
+    }
+
     /// 以某个历史步骤的画面为起点另存命名版本。目标必须先按归属解析为完整文档，
     /// 再走与「另存为」相同的身份核对、原片准备与事务提交。
     ///
@@ -192,6 +229,10 @@ impl EditorService {
         result
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validate the selected origin before the variant transaction and activation"
+    )]
     fn variant_save_as_inner(
         &self,
         req: &VariantRequest,
@@ -248,16 +289,34 @@ impl EditorService {
             .ok_or(ServiceError::Fault("archive.detached"))?;
         self.gate_variant_write(&binding, &variant_id, req.abandon)?;
         // 原片可读、文档可解释、快照可编译都在指针变更前完成。
-        let mut prepared = self.prepare_variant(&binding.canonical_path, true, None)?;
+        let check_hdr_origin = origin.as_ref().is_some_and(|doc| doc.hdr.is_some())
+            || (origin.is_some() && self.hdr_source_renditions().is_some());
+        let mut prepared =
+            self.prepare_variant(&binding.canonical_path, !check_hdr_origin, None)?;
         let document = origin.unwrap_or_else(|| prepared.ledger.confirmed().clone());
         let extent = prepared.info.effective_size;
         let kind = prepared.info.source_kind;
+        if check_hdr_origin {
+            let snapshot =
+                lumicraft_io::snapshot_with_document(&prepared.session.source, &document, 1)
+                    .without_person_regions();
+            let plan = RenderPlan::compile(&snapshot, RenderTarget::Full)?;
+            self.working_for_variant_switch(
+                &prepared.session.source,
+                &prepared.session.verified()?,
+                &plan,
+            )?;
+        }
         // V3-04/2.6（R2）：把所选起点的文档/版本组在同一次创建事务里落盘，
         // 避免"内存是 A、存档行是 B"导致另建后立即重开跳回 B。
         let origin_json = document
             .to_json()
             .map_err(|_| ServiceError::Fault("variant.origin_document"))?;
-        let origin_versions = prepared.ledger.versions().clone().for_document(&document);
+        let origin_versions = if check_hdr_origin {
+            lumicraft_io::snapshot_with_document(&prepared.session.source, &document, 1).versions
+        } else {
+            prepared.ledger.versions().clone().for_document(&document)
+        };
         let origin_versions_json = serde_json::to_string(&origin_versions)
             .map_err(|_| ServiceError::Fault("variant.origin_versions"))?;
         let stored_origin = super::archive::StoredOrigin {

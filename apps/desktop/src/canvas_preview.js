@@ -13,7 +13,7 @@ import {
 
 export function createCanvasPreview({
   document: doc, canvas, overlay, state, invoke, frameProbe, showHistogram, syncFitZoom,
-  drawOverlay, scheduleViewportRefresh, fix02, fail, clearError,
+  drawOverlay, scheduleViewportRefresh, fix02, fail, clearError, nativeHeadroom, presentNative,
 }) {
   let ctx = canvas.getContext("2d", { alpha: false, colorSpace: DISPLAY_SRGB });
 
@@ -267,6 +267,7 @@ export function createCanvasPreview({
       state.geometryReport = report;
       state.editGeneration = report.editGeneration ?? state.editGeneration;
       const plan = targetPlan(vp, report);
+      const edrHeadroom = !state.compare && plan.observe === "after" ? nativeHeadroom?.() : null;
       const req = {
         seq,
         viewGeneration: published.generation,
@@ -286,6 +287,7 @@ export function createCanvasPreview({
           ? { regionWidth: plan.region.width, regionHeight: plan.region.height }
           : {}),
         ...displayReqFields(),
+        edrHeadroom,
       };
       const requestedDisplay = { ...displayReqFields() };
       const tSent = performance.now();
@@ -351,6 +353,16 @@ export function createCanvasPreview({
         ctx.fillStyle = doc.defaultView.getComputedStyle(doc.body).getPropertyValue("--canvas-bg").trim();
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.putImageData(imageData, Math.round((canvas.width - meta.width) / 2), Math.round((canvas.height - meta.height) / 2));
+        if (edrHeadroom && nativeHeadroom?.() === edrHeadroom) {
+          const rect = canvas.getBoundingClientRect();
+          const scale = rect.width / canvas.width;
+          await presentNative?.(key, {
+            x: rect.left + Math.round((canvas.width - meta.width) / 2) * scale,
+            y: rect.top + Math.round((canvas.height - meta.height) / 2) * scale,
+            width: meta.width * scale,
+            height: meta.height * scale,
+          }, edrHeadroom);
+        }
         state.frame = { width: meta.width, height: meta.height };
         if (plan.mode === "fit" && state.view === "fit") syncFitZoom(plan.grid, vp);
         state.composition = plan.composition;

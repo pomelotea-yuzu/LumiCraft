@@ -106,22 +106,78 @@ pub fn to_display_p3_8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
 /// 白底/白水印由调用方在映射后的目标线性空间以参考白 1.0 单独合成（R3）。
 #[must_use]
 pub fn to_sdr8_from_hdr(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
-    encode_rgba8(image, alpha, |rgb| {
-        let y = lumicraft_core::hdr_luma(&rgb);
-        let mapped_y = lumicraft_core::sdr_shoulder(y);
-        let scale = if y > 0.0 && (y - mapped_y).abs() > 1e-6 {
-            mapped_y / y
-        } else {
-            1.0
-        };
-        let scaled = [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale];
-        let bounded = lumicraft_core::gamut_map(&scaled, 1.0);
-        [
-            encode_u8(bounded[0]),
-            encode_u8(bounded[1]),
-            encode_u8(bounded[2]),
-        ]
-    })
+    let mut mapped = image.clone();
+    map_hdr_output(&mut mapped, HdrOutput::Sdr(crate::OutputColor::Srgb));
+    to_srgb8(&mapped, alpha)
+}
+
+/// The output transform preserves the extended linear sRGB buffer representation.
+/// It measures gamut limits in the actual destination primaries before compositing output white.
+#[derive(Clone, Copy)]
+pub enum HdrOutput {
+    Sdr(crate::OutputColor),
+    Pq,
+    Edr(f32),
+}
+
+pub fn map_hdr_output(image: &mut WorkingImage, target: HdrOutput) {
+    let width = image.width() as usize * 4;
+    let stride = image.stride();
+    for row in image.as_slice_mut().chunks_exact_mut(stride) {
+        for pixel in row[..width].as_chunks_mut::<4>().0 {
+            let rgb = [pixel[0], pixel[1], pixel[2]];
+            let mapped = map_hdr_pixel(rgb, target);
+            pixel[..3].copy_from_slice(&mapped);
+        }
+    }
+}
+
+fn map_hdr_pixel(rgb: [f32; 3], target: HdrOutput) -> [f32; 3] {
+    use lumicraft_core::{
+        edr_shoulder, gamut_map_at_luma, hdr_luma, pq_params, pq_shoulder, sdr_shoulder,
+    };
+    if rgb.iter().any(|value| !value.is_finite()) {
+        return [0.0; 3];
+    }
+    let y = hdr_luma(&rgb);
+    let (mapped, ceiling) = match target {
+        HdrOutput::Sdr(_) => (sdr_shoulder(y), 1.0),
+        HdrOutput::Pq => (pq_shoulder(y), pq_params().1),
+        HdrOutput::Edr(headroom) => (edr_shoulder(y, headroom), headroom),
+    };
+    let scale = if y > 0.0 { mapped / y } else { 1.0 };
+    let scaled = rgb.map(|value| value * scale);
+    let destination = match target {
+        HdrOutput::Sdr(crate::OutputColor::DisplayP3) => {
+            crate::icc::linear_srgb_to_linear_p3(scaled)
+        }
+        HdrOutput::Pq => [
+            0.627_404 * scaled[0] + 0.329_283 * scaled[1] + 0.043_313 * scaled[2],
+            0.069_097 * scaled[0] + 0.919_540 * scaled[1] + 0.011_363 * scaled[2],
+            0.016_391 * scaled[0] + 0.088_013 * scaled[1] + 0.895_596 * scaled[2],
+        ],
+        HdrOutput::Sdr(crate::OutputColor::Srgb) | HdrOutput::Edr(_) => {
+            return gamut_map_at_luma(&scaled, mapped, ceiling);
+        }
+    };
+    // A neutral is the same in both spaces. Derive the amount of chroma retained in the
+    // destination and apply it to the original linear RGB, avoiding a second gamut matrix.
+    let neutral = mapped.clamp(0.0, ceiling);
+    let bounded = gamut_map_at_luma(&destination, neutral, ceiling);
+    let axis = (0..3)
+        .max_by(|&a, &b| {
+            (destination[a] - neutral)
+                .abs()
+                .total_cmp(&(destination[b] - neutral).abs())
+        })
+        .expect("three components");
+    let delta = destination[axis] - neutral;
+    let chroma = if delta.abs() < 1e-6 {
+        1.0
+    } else {
+        (bounded[axis] - neutral) / delta
+    };
+    scaled.map(|value| neutral + chroma * (value - neutral))
 }
 
 /// 参数化 RGB 转换的 8-bit RGBA 编码：限幅只发生在 `encode_rgb` 内。

@@ -36,12 +36,14 @@ pub fn prod_variant_list(state: State<'_, ProdState>) -> Result<serde_json::Valu
 pub fn prod_variant_save_as(
     state: State<'_, ProdState>,
     req: VariantRequest,
+    source_hdr: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     state.ensure_archive();
-    let result = state
-        .service
-        .variant_save_as(req)
-        .map_err(|e| state.fail(e))?;
+    let result = match source_hdr {
+        Some(hdr) => state.service.variant_from_hdr_source(req, hdr),
+        None => state.service.variant_save_as(req),
+    }
+    .map_err(|e| state.fail(e))?;
     Ok(json!({
         "variant": result.variant,
         "activationId": result.activation_id,

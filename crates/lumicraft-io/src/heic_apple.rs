@@ -16,6 +16,7 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use objc2::ClassType;
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::{
@@ -27,11 +28,12 @@ use objc2_core_graphics::{
     CGImageComponentInfo,
 };
 use objc2_core_image::{CIContext, CIImage, kCIFormatRGBAf, kCIImageExpandToHDR};
+use objc2_foundation::NSData;
 use objc2_image_io::{
     CGImageSource, kCGImageAuxiliaryDataTypeHDRGainMap, kCGImageAuxiliaryDataTypeISOGainMap,
-    kCGImagePropertyOrientation, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
-    kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
-    kCGImageSourceThumbnailMaxPixelSize,
+    kCGImagePropertyDepth, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
+    kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
+    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
 };
 
 use crate::decode::Limits;
@@ -47,6 +49,7 @@ pub struct HeicProbeInfo {
     /// 未应用方向的存储尺寸。
     pub native_size: (u32, u32),
     pub orientation: Option<u16>,
+    pub depth: Option<i64>,
     /// 主项色彩空间的 ICC 字节；`None` ＝ 平台没有给出可核实的 ICC。
     pub icc: Option<Vec<u8>>,
     /// V3-19：主项色彩空间名称（诊断串，如 `kCGColorSpaceDisplayP3`）。
@@ -100,6 +103,25 @@ pub struct BitmapDecodeOutput {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AppleHeicReader;
 
+pub(crate) fn macos_at_least(major: isize) -> bool {
+    use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+    NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+        majorVersion: major,
+        minorVersion: 0,
+        patchVersion: 0,
+    })
+}
+
+pub(crate) fn hdr_context() -> Result<objc2::rc::Retained<CIContext>, IoError> {
+    #[expect(
+        unsafe_code,
+        reason = "Apple can return nil from this factory without a graphics session"
+    )]
+    let context: Option<objc2::rc::Retained<CIContext>> =
+        unsafe { msg_send![CIContext::class(), context] };
+    context.ok_or_else(|| corrupt("Core Image 图形上下文不可用"))
+}
+
 impl AppleHeicReader {
     /// 只读属性探测：不构造全像素缓冲。
     ///
@@ -126,13 +148,17 @@ impl AppleHeicReader {
         let has_apple_gain_map = has_auxiliary(&source, primary, unsafe {
             kCGImageAuxiliaryDataTypeHDRGainMap
         });
-        let has_iso_gain_map = has_auxiliary(&source, primary, unsafe {
-            kCGImageAuxiliaryDataTypeISOGainMap
-        });
+        let has_iso_gain_map = macos_at_least(15)
+            && has_auxiliary(&source, primary, unsafe {
+                kCGImageAuxiliaryDataTypeISOGainMap
+            });
+        let depth = unsafe { source.properties_at_index(primary, None) }
+            .and_then(|properties| dict_number(&properties, unsafe { kCGImagePropertyDepth }));
         Ok(HeicProbeInfo {
             primary_index: primary,
             native_size: dims,
             orientation,
+            depth,
             icc,
             color_space_name,
             has_apple_gain_map,
@@ -212,13 +238,17 @@ impl AppleHeicReader {
             return Err(corrupt("主项索引越界"));
         }
         // 展开选项：kCIImageExpandToHDR = true（toll-free bridged 的 CFDictionary）。
-        let options = hdr_expand_options()?;
-        let options_ref: &objc2_foundation::NSDictionary<
-            objc2_core_image::CIImageOption,
-            AnyObject,
-        > = unsafe { &*(core::ptr::from_ref(&*options).cast()) };
-        let ci = unsafe {
-            CIImage::imageWithCGImageSource_index_options(&source, primary, Some(options_ref))
+        let options = macos_at_least(14).then(hdr_expand_options).transpose()?;
+        let ci = if let Some(options) = &options {
+            let options_ref: &objc2_foundation::NSDictionary<
+                objc2_core_image::CIImageOption,
+                AnyObject,
+            > = unsafe { &*(core::ptr::from_ref(&**options).cast()) };
+            let data = NSData::with_bytes(bytes);
+            unsafe { CIImage::imageWithData_options(&data, Some(options_ref)) }
+                .ok_or_else(|| corrupt("HDR 文件无法展开"))?
+        } else {
+            unsafe { CIImage::imageWithCGImageSource_index_options(&source, primary, None) }
         };
         let extent = unsafe { ci.extent() };
         let w = u32::try_from(extent.size.width.round() as i64).map_err(|_| overflow())?;
@@ -227,7 +257,7 @@ impl AppleHeicReader {
             return Err(corrupt("展开后的 HDR 图尺寸为 0"));
         }
         check_dims(w, h, limits)?;
-        let context = unsafe { CIContext::context() };
+        let context = hdr_context()?;
         let linear = unsafe {
             CGColorSpace::with_name(Some(objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB))
         }
@@ -248,6 +278,18 @@ impl AppleHeicReader {
             samples,
         })
     }
+}
+
+/// Probe JPEG auxiliary images without using the HEIC primary-index API.
+#[expect(
+    unsafe_code,
+    reason = "Image I/O auxiliary type is an OS-gated framework static"
+)]
+pub(crate) fn jpeg_has_iso_gain_map(bytes: &[u8]) -> bool {
+    macos_at_least(15)
+        && open_source(bytes).is_ok_and(|source| {
+            has_auxiliary(&source, 0, unsafe { kCGImageAuxiliaryDataTypeISOGainMap })
+        })
 }
 
 /// V3-05/1.3：通用静态位图读片器（`WebP`/`AVIF`）。与 HEIC 共用同一套 `CGImageSource`

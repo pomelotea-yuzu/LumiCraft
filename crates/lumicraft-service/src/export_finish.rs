@@ -22,6 +22,8 @@ pub(crate) struct FrozenOutput {
     pub(crate) encode: EncodeSpec,
     pub(crate) sharpen: bool,
     watermark: Option<FrozenWatermark>,
+    #[serde(default)]
+    pub(crate) hdr_mapping: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,7 @@ impl FrozenOutput {
             encode: options.encode,
             sharpen: options.sharpen,
             watermark,
+            hdr_mapping: true,
         };
         output.validate(format)?;
         Ok(output)
@@ -103,14 +106,26 @@ impl FrozenOutput {
         image: &mut WorkingImage,
         full: (u32, u32),
         origin_y: u32,
+        hdr: Option<lumicraft_io::HdrOutput>,
     ) -> Result<(), ServiceError> {
         if self.sharpen {
             sharpen(image);
+        }
+        if let Some(target) = hdr {
+            lumicraft_io::map_hdr_output(image, target);
         }
         if let Some(mark) = &self.watermark {
             mark.apply(image, full, origin_y)?;
         }
         Ok(())
+    }
+}
+
+pub(crate) fn hdr_target(format: OutputFormat, color: OutputColor) -> lumicraft_io::HdrOutput {
+    if format.is_hdr() {
+        lumicraft_io::HdrOutput::Pq
+    } else {
+        lumicraft_io::HdrOutput::Sdr(color)
     }
 }
 

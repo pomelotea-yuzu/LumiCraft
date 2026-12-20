@@ -186,9 +186,13 @@ export function createVersionWorkspace({
   const variantNameDialog = document.getElementById("variant-name-dialog");
   const variantNameInput = document.getElementById("variant-name-input");
 
-  function openVariantSaveAsDialog() {
+  let sourceHdr = null;
+  function openVariantSaveAsDialog(rendition = null) {
     if (!readContext().variant) return;
-    variantNameInput.value = `${readContext().variant.name || "默认方案"} 副本`;
+    sourceHdr = rendition;
+    variantNameInput.value = rendition === null
+      ? `${readContext().variant.name || "默认方案"} 副本`
+      : (rendition ? "HDR 方案" : "SDR 基底方案");
     variantNameDialog.hidden = false;
     openTopLayer(variantNameDialog, variantNameInput, closeVariantSaveAsDialog);
     variantNameInput.select();
@@ -213,7 +217,7 @@ export function createVersionWorkspace({
       abandon: false,
     };
     try {
-      await invoke("prod_variant_save_as", { req });
+      await invoke("prod_variant_save_as", { req, ...(sourceHdr === null ? {} : { sourceHdr }) });
       await adoptVariantReceipt();
       status(`已另存方案「${name}」`);
     } catch (error) {
@@ -222,7 +226,9 @@ export function createVersionWorkspace({
   }
 
   variantSelect.addEventListener("change", () => { switchVariant().catch((e) => fail(e?.message || String(e))); });
-  document.getElementById("variant-save-as").addEventListener("click", openVariantSaveAsDialog);
+  document.getElementById("variant-save-as").addEventListener("click", () => openVariantSaveAsDialog());
+  document.getElementById("variant-hdr-source")?.addEventListener("click", () => openVariantSaveAsDialog(true));
+  document.getElementById("variant-sdr-base")?.addEventListener("click", () => openVariantSaveAsDialog(false));
   document.getElementById("variant-name-cancel").addEventListener("click", closeVariantSaveAsDialog);
   document.getElementById("variant-name-confirm").addEventListener("click", () => {
     saveVariantAs().catch((e) => fail(e?.message || String(e)));

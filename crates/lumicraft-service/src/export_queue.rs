@@ -22,6 +22,7 @@ pub(crate) struct ExportRowInput {
     pub snapshot: lumicraft_core::ImagingSnapshot,
 }
 
+#[derive(Clone)]
 pub(crate) struct TicketOutput {
     pub format: crate::OutputFormat,
     pub size: crate::OutputSize,
@@ -54,6 +55,7 @@ fn parse_format(spec: &str) -> Result<crate::OutputFormat, ServiceError> {
         "jpeg" | "jpg" => F::Jpeg,
         "tiff" | "tif" => F::Tiff,
         "heic" => F::Heic,
+        "heif10" => F::Heif10,
         "webp" => F::Webp,
         "avif" => F::Avif,
         _ => return Err(ServiceError::Fault("queue.format")),
@@ -363,6 +365,11 @@ impl EditorService {
                 .unwrap_or_else(|| record.target_dir.join(&item.file_name)),
             output: item.output.clone().map(std::sync::Arc::new),
         };
+        let legacy_hdr = document.hdr.is_some()
+            && item
+                .output
+                .as_ref()
+                .is_none_or(|output| !output.hdr_mapping);
         let ticket = self.compile_export_row(
             ExportRowInput {
                 photo_id: item.photo_id.clone(),
@@ -373,8 +380,32 @@ impl EditorService {
                 document,
                 snapshot,
             },
-            constraints,
+            constraints.clone(),
         )?;
+        let ticket = if legacy_hdr && ticket.plan_id != item.dependency_digest {
+            let mut legacy = ticket.snapshot.clone();
+            legacy.versions.source_interpretation = format!(
+                "{}{}",
+                ticket.source.interpretation_version(),
+                ticket.source.hdr_interpretation_suffix()
+            );
+            self.compile_export_row(
+                ExportRowInput {
+                    photo_id: item.photo_id.clone(),
+                    source: ticket.source,
+                    binding: ticket.binding,
+                    variant_id: item.variant_id.clone(),
+                    revision_token: item.revision_token.clone(),
+                    document: ticket
+                        .frozen_document
+                        .ok_or(ServiceError::Fault("queue.document"))?,
+                    snapshot: legacy,
+                },
+                constraints,
+            )?
+        } else {
+            ticket
+        };
         if item
             .dimensions
             .is_some_and(|saved| Some(saved) != ticket.dimensions)

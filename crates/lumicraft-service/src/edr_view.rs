@@ -20,6 +20,50 @@
 
 use lumicraft_core::WorkingImage;
 
+#[derive(Debug, Clone)]
+pub struct EdrPixels {
+    pub width: u32,
+    pub height: u32,
+    samples: std::sync::Arc<Vec<u16>>,
+    _lease: std::sync::Arc<crate::budget::BudgetLease>,
+}
+
+impl crate::EditorService {
+    pub(crate) fn edr_pixels(&self, image: &WorkingImage, headroom: f32) -> Option<EdrPixels> {
+        if !headroom.is_finite() || headroom <= 1.0 {
+            return None;
+        }
+        let (width, height) = (image.width(), image.height());
+        let count = u64::from(width).checked_mul(u64::from(height))?;
+        let lease = self
+            .budget
+            .try_acquire(crate::BudgetKind::PreviewFrame, count.checked_mul(8)?)
+            .ok()?;
+        let _work = self
+            .budget
+            .try_acquire(
+                crate::BudgetKind::Work,
+                (image.as_slice().len() as u64).checked_mul(4)?,
+            )
+            .ok()?;
+        let mut mapped = image.clone();
+        lumicraft_io::map_hdr_output(&mut mapped, lumicraft_io::HdrOutput::Edr(headroom));
+        let mut samples = Vec::with_capacity(usize::try_from(count.checked_mul(4)?).ok()?);
+        for row in mapped.as_slice().chunks_exact(mapped.stride()) {
+            for pixel in row[..width as usize * 4].as_chunks::<4>().0 {
+                let a = pixel[3].clamp(0.0, 1.0);
+                samples.extend([pixel[0] * a, pixel[1] * a, pixel[2] * a, a].map(to_half_bits));
+            }
+        }
+        Some(EdrPixels {
+            width,
+            height,
+            samples: std::sync::Arc::new(samples),
+            _lease: std::sync::Arc::new(lease),
+        })
+    }
+}
+
 /// 呈现状态稳定码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdrStatus {
@@ -35,6 +79,7 @@ pub enum EdrStatus {
 unsafe extern "C-unwind" {
     fn lc_edr_potential_headroom() -> f64;
     fn lc_edr_current_headroom(screen_index: u32) -> f64;
+    fn lc_edr_window_headroom(window: *mut core::ffi::c_void, potential: bool) -> f64;
     fn lc_edr_view_create(scale: f64) -> *mut core::ffi::c_void;
     fn lc_edr_view_destroy(handle: *mut core::ffi::c_void);
     fn lc_edr_view_attach(handle: *mut core::ffi::c_void, host_view: *mut core::ffi::c_void);
@@ -46,6 +91,20 @@ unsafe extern "C-unwind" {
         w: u32,
         h: u32,
     ) -> i32;
+}
+
+/// Read the actual or potential EDR capability of the calling window's current screen.
+#[must_use]
+pub fn window_headroom(window: *mut core::ffi::c_void, potential: bool) -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { lc_edr_window_headroom(window, potential) as f32 }.max(1.0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, potential);
+        1.0
+    }
 }
 
 /// 潜在 EDR headroom（屏幕支持的最大值）；无可用屏幕为 1。
@@ -99,6 +158,33 @@ impl core::fmt::Debug for EdrView {
 }
 
 impl EdrView {
+    /// Submit a prepared, budgeted frame to the native view.
+    ///
+    /// # Errors
+    /// The view cannot allocate or present a drawable.
+    pub fn present(&self, frame: &EdrPixels) -> Result<(), EdrStatus> {
+        #[cfg(target_os = "macos")]
+        {
+            let code = unsafe {
+                lc_edr_view_upload(
+                    self.handle,
+                    frame.samples.as_ptr(),
+                    frame.width,
+                    frame.height,
+                )
+            };
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(EdrStatus::UploadFailed)
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &frame.samples;
+            Err(EdrStatus::NoDevice)
+        }
+    }
     /// 创建视图；`scale` 为 backing scale factor（DPR）。平台不支持或设备失败返回 `None`。
     #[must_use]
     pub fn create(scale: f32) -> Option<Self> {
@@ -130,7 +216,7 @@ impl EdrView {
         }
     }
 
-    /// 放置视图矩形（宿主坐标，原点左下，物理像素）。
+    /// Place the view using top-left CSS points in the hosting window.
     pub fn place(&self, x: f32, y: f32, width: f32, height: f32) {
         #[cfg(target_os = "macos")]
         unsafe {

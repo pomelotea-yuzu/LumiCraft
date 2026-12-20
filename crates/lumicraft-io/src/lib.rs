@@ -75,10 +75,10 @@ pub use lut::{
     cube_sample_bytes, cube_sample_count,
 };
 pub use output::{
-    AlphaHandling, JPEG_QUALITY, PNG_STREAM_BYTES, PNG_ZLIB_LEVEL, PngRowWriter, Rgba16, Srgb8,
-    encode_alpha, encode_jpeg, encode_jpeg_rgb, encode_jpeg_rgb_with, encode_jpeg_with, encode_png,
-    encode_png_with, jpeg_settings, png_settings, to_display_p3_8, to_rgba16_p3, to_rgba16_srgb,
-    to_sdr8_from_hdr, to_srgb8,
+    AlphaHandling, HdrOutput, JPEG_QUALITY, PNG_STREAM_BYTES, PNG_ZLIB_LEVEL, PngRowWriter, Rgba16,
+    Srgb8, encode_alpha, encode_jpeg, encode_jpeg_rgb, encode_jpeg_rgb_with, encode_jpeg_with,
+    encode_png, encode_png_with, jpeg_settings, map_hdr_output, png_settings, to_display_p3_8,
+    to_rgba16_p3, to_rgba16_srgb, to_sdr8_from_hdr, to_srgb8,
 };
 pub use output_spec::{
     Background, CodecCapability, ColorDepth, EncodeFormat, EncodeSpec, OUTPUT_RULE_VERSION,

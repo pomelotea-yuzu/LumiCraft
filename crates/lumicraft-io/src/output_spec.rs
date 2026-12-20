@@ -298,7 +298,7 @@ pub fn capability(format: EncodeFormat) -> CodecCapability {
             depths: BW,
             colors: SRGB,
             backgrounds: WHITE,
-            quality: true,
+            quality: false,
             compression: false,
             exif_write: false,
             max_dimension: 8_192,

@@ -18,7 +18,7 @@
 
 2026-12-18 · [V3-11 · 手动选区与局部调整](../../openspec/changes/archive/2026-12-18-build-manual-masks-and-local-adjustments/proposal.md)已交付并归档：在「局部」新建命名蒙版，用套索、画笔、线性/径向渐变及颜色/亮度范围建立组成区，组合/反选/羽化/补擦并用彩色/黑白/隐藏覆盖检查；局部六项光色与单 LUT 范围按蒙版权重混合；固定范围覆盖按源身份校验、改显影后续用；排队改蒙版重开按冻结修订出片。全量 check.sh 绿（395 node + Rust + clippy + fmt + hygiene）；真机入口 8/8、画布绘制 13/13、覆盖显示 6/6、范围候选 8/8、RAW 全流程 7/7（真 ARW 绘制→导出可解码）。画笔压感按设备可用性未提供，见[任务](../../openspec/changes/archive/2026-12-18-build-manual-masks-and-local-adjustments/tasks.md)。
 
-2026-12-20 · [V3-19 · 单张 HDR](../../openspec/changes/archive/2026-12-20-deliver-single-photo-hdr/proposal.md)已交付并归档：PQ/Apple/ISO 增益图输入探测与 Core Image 浮点展开，按版本绑定输入解释（schema v23），HDR 高光进共享管线，SDR/PQ/EDR 共用软肩与同亮度色域收敛；原生 `CAMetalLayer`+`RGBA16Float` EDR 呈现，设备受限标注 SDR 模拟；10 位 BT.2020 PQ HEIC 与 HDR→SDR 成片接入第 7 种格式。真机样片解码（超白 max≈3.49/负通道 −0.026）、HEIF10 阶梯回读 8 级可区分、EDR 能力链（headroom 16.0、Metal 设备）已取证；全量 check.sh 绿（499 node + Rust + clippy + fmt + hygiene）。正常入口 GUI 逐项走查、ISO 增益图真机样片与 HDR 专项故障注入未覆盖，见[任务](../../openspec/changes/archive/2026-12-20-deliver-single-photo-hdr/tasks.md)。
+2026-12-20 · [V3-19 · 单张 HDR](../../openspec/changes/archive/2026-12-20-deliver-single-photo-hdr/proposal.md)已归档。补完应用单张 HDR 成片正常入口、原生浮点帧呈现和 SDR 模拟、按版本绑定 HDR／SDR 输入、成片映射及队列重开。真实 Apple 增益图桌面出片回读为 10 位 BT.2100 PQ，ISO 两种容器以编码阶梯取证。实屏 EDR 与物理换屏的验证边界见[任务](../../openspec/changes/archive/2026-12-20-deliver-single-photo-hdr/tasks.md#归档后补完与复测)。
 
 [V3-01 复盘](#61-先解决修图卡顿) · [后续候选](#62-后续候选) · [依赖与调整](#63-依赖与调整) · [20 个模块对照](#64-功能覆盖) · [返回前五块](../product/v3-positioning.md#规划进度)
 

@@ -53,6 +53,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
   "NSNull",
   "NSObject",
   "NSString",
+  "NSProcessInfo",
   # V3-19: HEIF10 写入到临时 NSURL。
   "NSURL",
 ] }

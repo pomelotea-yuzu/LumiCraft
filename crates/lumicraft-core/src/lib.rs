@@ -136,8 +136,8 @@ pub use hdr::{
     EDR_SHOULDER_FRACTION, HDR_DOCUMENT_SCHEMA_VERSION, HDR_ENGINE_VERSION, HDR_HIGHLIGHT_EV_MAX,
     HDR_HIGHLIGHT_EV_MIN, HDR_OPERATOR_VERSION, HDR_SEGMENT_VERSION, HdrBlocked, HdrBranch,
     HdrError, HdrHighlightOps, HdrInput, HdrPatchParts, HdrSegment, SdrBase, edr_params,
-    edr_shoulder, gamut_map, highlight_luma, luma as hdr_luma, pq_params, pq_shoulder,
-    sdr_shoulder, shoulder,
+    edr_shoulder, gamut_map, gamut_map_at_luma, highlight_luma, luma as hdr_luma, pq_params,
+    pq_shoulder, sdr_shoulder, shoulder,
 };
 pub use histogram::{
     BINS as HISTOGRAM_BINS, ChannelStats, HistogramStats, accumulate as accumulate_histogram,

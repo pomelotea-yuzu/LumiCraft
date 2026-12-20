@@ -40,6 +40,12 @@ enum ExportBands<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
+struct BandFinish<'a> {
+    output: Option<&'a crate::export_finish::FrozenOutput>,
+    hdr: Option<lumicraft_io::HdrOutput>,
+}
+
 impl ExportBands<'_> {
     fn check_size(&self, width: u32, height: u32) -> Result<(), ServiceError> {
         if let Self::Lens { frame, .. } = self
@@ -55,16 +61,20 @@ impl ExportBands<'_> {
         y: u32,
         rows: u32,
         extent: (u32, u32),
-        output: Option<&crate::export_finish::FrozenOutput>,
+        finish: BandFinish<'_>,
     ) -> Result<WorkingImage, ServiceError> {
-        let Some(output) = output else {
-            return self.read(y, rows);
+        let Some(output) = finish.output else {
+            let mut image = self.read(y, rows)?;
+            if let Some(target) = finish.hdr {
+                lumicraft_io::map_hdr_output(&mut image, target);
+            }
+            return Ok(image);
         };
         let halo = u32::from(output.sharpen);
         let first = y.saturating_sub(halo);
         let end = (y + rows + halo).min(extent.1);
         let mut image = self.read(first, end - first)?;
-        output.finish(&mut image, extent, first)?;
+        output.finish(&mut image, extent, first, finish.hdr)?;
         if first == y && end == y + rows {
             return Ok(image);
         }
@@ -180,7 +190,7 @@ fn write_full_export(
     target_file: &mut Staged,
     faults: Faults,
     service: &EditorService,
-    output: Option<&crate::export_finish::FrozenOutput>,
+    finish: BandFinish<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<u64, ServiceError> {
     use lumicraft_core::WorkingImage;
@@ -203,7 +213,7 @@ fn write_full_export(
         if cancel() {
             return Err(ServiceError::Cancelled("export"));
         }
-        let strip = source.finished(y, rows, (width, height), output)?;
+        let strip = source.finished(y, rows, (width, height), finish)?;
         for by in 0..rows {
             for bx in 0..width {
                 let px = strip
@@ -262,17 +272,24 @@ fn write_hdr_export(
     target_file: &mut Staged,
     faults: Faults,
     service: &EditorService,
-    output: Option<&crate::export_finish::FrozenOutput>,
+    finish: BandFinish<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<u64, ServiceError> {
     let budget = &service.budget;
     let (width, height, band_rows) = size;
     source.check_size(width, height)?;
-    let full_bytes = u64::from(width)
-        .checked_mul(u64::from(height))
-        .and_then(|n| n.checked_mul(16))
+    let pixels = u64::from(width) * u64::from(height);
+    let full_bytes = pixels
+        .checked_mul(16)
         .ok_or(ServiceError::Budget("encode_overflow"))?;
     let _full_lease = budget.try_acquire(BudgetKind::Work, full_bytes)?;
+    let _bridge_lease = budget.try_acquire(BudgetKind::Work, full_bytes)?;
+    let _encoder_lease = budget.try_acquire(
+        BudgetKind::Encode,
+        pixels
+            .checked_mul(4)
+            .ok_or(ServiceError::Budget("encode_overflow"))?,
+    )?;
     let mut full =
         WorkingImage::zeros(width, height).map_err(|_| ServiceError::Budget("encode_overflow"))?;
     let band = band_rows.max(1);
@@ -282,7 +299,7 @@ fn write_hdr_export(
         if cancel() {
             return Err(ServiceError::Cancelled("export"));
         }
-        let strip = source.finished(y, rows, (width, height), output)?;
+        let strip = source.finished(y, rows, (width, height), finish)?;
         for by in 0..rows {
             for bx in 0..width {
                 let px = strip
@@ -581,6 +598,7 @@ impl EditorService {
             faults,
             None,
             None,
+            task.spec.snapshot.hdr.is_some(),
             &cancel,
         );
         let _written = match written {
@@ -713,6 +731,7 @@ impl EditorService {
         }
         let output = frozen.output.as_deref();
         let selected = output.map(|output| &output.encode);
+        let map_hdr = frozen.snapshot.hdr.is_some() && output.is_some_and(|spec| spec.hdr_mapping);
         if let Some(output) = output {
             output.validate(frozen.format)?;
             output.validate_extent(dimensions)?;
@@ -847,6 +866,7 @@ impl EditorService {
                 faults,
                 exif_kept.as_ref(),
                 output,
+                map_hdr,
                 &stop_now,
             )?;
             receipt
@@ -886,6 +906,7 @@ impl EditorService {
                     faults,
                     exif_kept.as_ref(),
                     output,
+                    map_hdr,
                     &stop_now,
                 )?;
                 receipt
@@ -928,6 +949,7 @@ impl EditorService {
                         faults,
                         exif_kept.as_ref(),
                         output,
+                        map_hdr,
                         &stop_now,
                     )?;
                 } else {
@@ -1258,6 +1280,7 @@ impl EditorService {
         faults: Faults,
         exif: Option<&lumicraft_io::exif::ShootingMeta>,
         output: Option<&crate::export_finish::FrozenOutput>,
+        hdr: bool,
         cancel: &dyn Fn() -> bool,
     ) -> Result<u64, ServiceError> {
         #[cfg(test)]
@@ -1270,6 +1293,15 @@ impl EditorService {
                 self.budget.try_acquire(BudgetKind::Work, bytes)
             })
             .transpose()?;
+        let finish = BandFinish {
+            output,
+            hdr: hdr.then(|| {
+                crate::export_finish::hdr_target(
+                    format,
+                    selected.map_or(lumicraft_io::OutputColor::Srgb, |spec| spec.color),
+                )
+            }),
+        };
         match format {
             OutputFormat::Png => self.write_png_export(
                 source,
@@ -1278,7 +1310,7 @@ impl EditorService {
                 faults,
                 exif,
                 selected,
-                output,
+                finish,
                 cancel,
             ),
             OutputFormat::Jpeg => self.write_jpeg_export(
@@ -1288,7 +1320,7 @@ impl EditorService {
                 faults,
                 exif,
                 selected,
-                output,
+                finish,
                 cancel,
             ),
             OutputFormat::Tiff | OutputFormat::Heic | OutputFormat::Webp | OutputFormat::Avif => {
@@ -1300,7 +1332,7 @@ impl EditorService {
                     target_file,
                     faults,
                     self,
-                    output,
+                    finish,
                     cancel,
                 )
             }
@@ -1313,7 +1345,7 @@ impl EditorService {
                 target_file,
                 faults,
                 self,
-                output,
+                finish,
                 cancel,
             ),
         }
@@ -1324,7 +1356,7 @@ impl EditorService {
         source: &ExportBands<'_>,
         size: (u32, u32, u32),
         selected: Option<&lumicraft_io::EncodeSpec>,
-        output: Option<&crate::export_finish::FrozenOutput>,
+        finish: BandFinish<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, ServiceError> {
         let (width, height, band) = size;
@@ -1338,7 +1370,7 @@ impl EditorService {
             if cancel() {
                 return Err(ServiceError::Cancelled("export"));
             }
-            let band_image = source.finished(y, rows, (width, height), output)?;
+            let band_image = source.finished(y, rows, (width, height), finish)?;
             let srgb = quantize_8bit(&band_image, OutputFormat::Jpeg, selected);
             for px in srgb.rgba.chunks(SAMPLES) {
                 rgb.extend_from_slice(&px[..3]);
@@ -1357,7 +1389,7 @@ impl EditorService {
         writer: &mut dyn std::io::Write,
         exif: Option<&lumicraft_io::exif::ShootingMeta>,
         selected: Option<&lumicraft_io::EncodeSpec>,
-        output: Option<&crate::export_finish::FrozenOutput>,
+        finish: BandFinish<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), ServiceError> {
         use lumicraft_io::{ColorDepth, OutputColor};
@@ -1388,7 +1420,7 @@ impl EditorService {
                 return Err(ServiceError::Cancelled("export"));
             }
             let rows = band.min(height - y);
-            let image = source.finished(y, rows, (width, height), output)?;
+            let image = source.finished(y, rows, (width, height), finish)?;
             if let Some(spec) = selected
                 && spec.depth == ColorDepth::Sixteen
             {
@@ -1427,7 +1459,7 @@ impl EditorService {
         faults: Faults,
         exif: Option<&lumicraft_io::exif::ShootingMeta>,
         selected: Option<&lumicraft_io::EncodeSpec>,
-        output: Option<&crate::export_finish::FrozenOutput>,
+        finish: BandFinish<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<u64, ServiceError> {
         let opaque = selected
@@ -1450,7 +1482,7 @@ impl EditorService {
             .try_acquire(BudgetKind::Encode, lumicraft_io::PNG_STREAM_BYTES)?;
         let mut failure = None;
         let result = target_file.write_with(&faults, |writer| {
-            match Self::stream_png(source, size, opaque, writer, exif, selected, output, cancel) {
+            match Self::stream_png(source, size, opaque, writer, exif, selected, finish, cancel) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     failure = Some(error);
@@ -1473,7 +1505,7 @@ impl EditorService {
         faults: lumicraft_io::Faults,
         exif: Option<&lumicraft_io::exif::ShootingMeta>,
         selected: Option<&lumicraft_io::EncodeSpec>,
-        output: Option<&crate::export_finish::FrozenOutput>,
+        finish: BandFinish<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<u64, ServiceError> {
         let (width, height, _) = size;
@@ -1482,7 +1514,7 @@ impl EditorService {
             .and_then(|pixels| pixels.checked_mul(3))
             .ok_or(ServiceError::Budget("encode_overflow"))?;
         let _rgb_lease = self.budget.try_acquire(BudgetKind::Encode, rgb_bytes)?;
-        let rgb = Self::frame_rgb8(source, size, selected, output, cancel)?;
+        let rgb = Self::frame_rgb8(source, size, selected, finish, cancel)?;
         let encoded = match selected {
             Some(spec) => lumicraft_io::output::encode_jpeg_rgb_with(
                 width,
