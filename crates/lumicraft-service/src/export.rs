@@ -23,6 +23,8 @@ pub enum OutputFormat {
     Heic,
     Webp,
     Avif,
+    /// V3-19：10 位 BT.2020 PQ HEIC（单张 HDR 成片目标）。
+    Heif10,
 }
 
 impl OutputFormat {
@@ -35,6 +37,7 @@ impl OutputFormat {
             Self::Heic => "heic",
             Self::Webp => "webp",
             Self::Avif => "avif",
+            Self::Heif10 => "heif10",
         }
     }
 
@@ -44,7 +47,7 @@ impl OutputFormat {
             Self::Png => "png",
             Self::Jpeg => "jpg",
             Self::Tiff => "tiff",
-            Self::Heic => "heic",
+            Self::Heic | Self::Heif10 => "heic",
             Self::Webp => "webp",
             Self::Avif => "avif",
         }
@@ -53,10 +56,18 @@ impl OutputFormat {
     #[must_use]
     pub const fn alpha(self) -> AlphaHandling {
         match self {
-            // 可保留透明的容器默认保留；其余展平到线性白。
+            // 可保留透明的容器默认保留；其余展平到线性白（Heif10 首轮仅白底）。
             Self::Png | Self::Tiff | Self::Webp => AlphaHandling::Keep,
-            Self::Jpeg | Self::Heic | Self::Avif => AlphaHandling::FlattenOnLinearWhite,
+            Self::Jpeg | Self::Heic | Self::Avif | Self::Heif10 => {
+                AlphaHandling::FlattenOnLinearWhite
+            }
         }
+    }
+
+    /// 是否 HDR 成片目标（V3-19）。
+    #[must_use]
+    pub const fn is_hdr(self) -> bool {
+        matches!(self, Self::Heif10)
     }
 
     /// 映射到 IO 层格式枚举，供统一编码分派与能力表使用（V3-18）。
@@ -70,6 +81,7 @@ impl OutputFormat {
             Self::Heic => E::Heic,
             Self::Webp => E::Webp,
             Self::Avif => E::Avif,
+            Self::Heif10 => E::Heif10,
         }
     }
 
@@ -84,6 +96,7 @@ impl OutputFormat {
             E::Heic => Self::Heic,
             E::Webp => Self::Webp,
             E::Avif => Self::Avif,
+            E::Heif10 => Self::Heif10,
         }
     }
 }
@@ -462,5 +475,30 @@ mod tests {
             "发布后迟到取消永远太晚"
         );
         assert!(!gate.cancel_flag().load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod v319_hdr_format_tests {
+    use super::*;
+
+    #[test]
+    fn heif10_format_maps_and_is_hdr() {
+        assert_eq!(OutputFormat::Heif10.as_str(), "heif10");
+        assert_eq!(OutputFormat::Heif10.extension(), "heic");
+        assert!(OutputFormat::Heif10.is_hdr());
+        assert!(!OutputFormat::Heic.is_hdr());
+        assert_eq!(
+            OutputFormat::Heif10.encode_format(),
+            lumicraft_io::EncodeFormat::Heif10
+        );
+        assert_eq!(
+            OutputFormat::from_encode_format(lumicraft_io::EncodeFormat::Heif10),
+            OutputFormat::Heif10
+        );
+        assert_eq!(
+            OutputFormat::Heif10.alpha(),
+            lumicraft_io::AlphaHandling::FlattenOnLinearWhite
+        );
     }
 }

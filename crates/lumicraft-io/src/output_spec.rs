@@ -23,6 +23,8 @@ pub enum EncodeFormat {
     Heic,
     Webp,
     Avif,
+    /// V3-19：10 位 BT.2020 PQ HEIC（单张 HDR 成片目标）。
+    Heif10,
 }
 
 impl EncodeFormat {
@@ -36,6 +38,7 @@ impl EncodeFormat {
             Self::Heic => "heic",
             Self::Webp => "webp",
             Self::Avif => "avif",
+            Self::Heif10 => "heif10",
         }
     }
 
@@ -46,7 +49,8 @@ impl EncodeFormat {
             Self::Png => "png",
             Self::Jpeg => "jpg",
             Self::Tiff => "tiff",
-            Self::Heic => "heic",
+            // HDR HEIF10 是独立目标，扩展名仍用 .heic（容器相同）。
+            Self::Heic | Self::Heif10 => "heic",
             Self::Webp => "webp",
             Self::Avif => "avif",
         }
@@ -57,13 +61,16 @@ impl EncodeFormat {
     pub const fn alpha(self) -> AlphaHandling {
         match self {
             Self::Png | Self::Tiff | Self::Webp => AlphaHandling::Keep,
-            Self::Jpeg | Self::Heic | Self::Avif => AlphaHandling::FlattenOnLinearWhite,
+            // 首轮 HDR 成片仅白底、移除来源元数据（Heif10）。
+            Self::Jpeg | Self::Heic | Self::Avif | Self::Heif10 => {
+                AlphaHandling::FlattenOnLinearWhite
+            }
         }
     }
 
-    /// 六种格式，顺序稳定，供前端取表与遍历。
+    /// 格式全集，顺序稳定，供前端取表与遍历。前六种是 SDR，末位是 HDR。
     #[must_use]
-    pub const fn all() -> [Self; 6] {
+    pub const fn all() -> [Self; 7] {
         [
             Self::Png,
             Self::Jpeg,
@@ -71,7 +78,14 @@ impl EncodeFormat {
             Self::Heic,
             Self::Webp,
             Self::Avif,
+            Self::Heif10,
         ]
+    }
+
+    /// 是否 HDR 成片目标（首轮只有 HEIF10）。
+    #[must_use]
+    pub const fn is_hdr(self) -> bool {
+        matches!(self, Self::Heif10)
     }
 }
 
@@ -279,12 +293,23 @@ pub fn capability(format: EncodeFormat) -> CodecCapability {
             max_dimension: 8_192,
             note: "系统 Image I/O；Display P3 与透明待独立回读证实",
         },
+        EncodeFormat::Heif10 => CodecCapability {
+            format,
+            depths: BW,
+            colors: SRGB,
+            backgrounds: WHITE,
+            quality: true,
+            compression: false,
+            exif_write: false,
+            max_dimension: 8_192,
+            note: "10 位 BT.2020 PQ HEIC；工作白 203 cd/m²，峰值 1000 cd/m²；仅白底、移除来源元数据",
+        },
     }
 }
 
-/// 六种格式的能力表，顺序与 [`EncodeFormat::all`] 一致。
+/// 格式能力表，顺序与 [`EncodeFormat::all`] 一致（前六 SDR，末位 HDR）。
 #[must_use]
-pub fn capabilities() -> [CodecCapability; 6] {
+pub fn capabilities() -> [CodecCapability; 7] {
     std::array::from_fn(|i| capability(EncodeFormat::all()[i]))
 }
 
@@ -296,6 +321,17 @@ pub fn encoder_available(format: EncodeFormat) -> bool {
             #[cfg(target_os = "macos")]
             {
                 crate::bitmap_encode_apple::can_encode(format == EncodeFormat::Heic)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        }
+        // V3-19：HEIF10 只在小样往返成功时开放（能力门）。
+        EncodeFormat::Heif10 => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::can_encode_heif10()
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -434,14 +470,14 @@ mod tests {
     }
 
     #[test]
-    fn six_formats_stable_names_and_extensions() {
+    fn formats_stable_names_and_extensions() {
         assert_eq!(
             EncodeFormat::all().map(EncodeFormat::as_str),
-            ["png", "jpeg", "tiff", "heic", "webp", "avif"]
+            ["png", "jpeg", "tiff", "heic", "webp", "avif", "heif10"]
         );
         assert_eq!(
             EncodeFormat::all().map(EncodeFormat::extension),
-            ["png", "jpg", "tiff", "heic", "webp", "avif"]
+            ["png", "jpg", "tiff", "heic", "webp", "avif", "heic"]
         );
     }
 

@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-19 · 单张 HDR](2026-12-20-deliver-single-photo-hdr/proposal.md) · 从修图入口读取 PQ HEIC 与受支持的增益图照片，调节超白高光，按同一版本查看 HDR 和 SDR，并核对 HDR HEIC 或 SDR 成片。
+（当前无活动提案。）
 
 ## 已归档
+
+- [V3-19 · 单张 HDR](archive/2026-12-20-deliver-single-photo-hdr/proposal.md) · 从修图入口读取 PQ HEIC 与可展开的 Apple/ISO 增益图照片，按版本绑定输入解释，调节超白高光，同一版本切换 HDR/SDR 查看；原生 EDR 呈现（`CAMetalLayer`+`RGBA16Float`）在设备受限时标注 SDR 模拟，导出 10 位 BT.2020 PQ HEIC 或 SDR 成片。真机样片解码、HEIF10 阶梯回读与 EDR 能力链已取证，全量门禁绿；正常入口 GUI 逐项走查与 ISO 增益图真机样片未覆盖，如实标注见[任务](archive/2026-12-20-deliver-single-photo-hdr/tasks.md)。
 
 - [V3-18 · 六种格式与输出预览](archive/2026-12-20-expand-sdr-export/proposal.md) · 六种 SDR 成片按目标尺寸、色彩、背景、输出锐化和文字水印逐行预览，PNG 支持 16 位。导出前核对文件计划，接纳后按冻结规格和原队列逐行续跑。已补测透明 PNG、选片与命名组图出片的桌面流程、16 位 P3 回读及发布断点。其余验证范围见[任务](archive/2026-12-20-expand-sdr-export/tasks.md#归档后的补齐与复测)。
 

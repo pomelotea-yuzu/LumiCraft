@@ -51,6 +51,7 @@ pub(super) fn resolve_export_target(
             OutputFormat::Heic => &["heic"],
             OutputFormat::Webp => &["webp"],
             OutputFormat::Avif => &["avif"],
+            OutputFormat::Heif10 => &["heic"],
         };
         if !accepted.contains(&suffix.as_str()) {
             return Err(ServiceError::Fault("target_format_mismatch"));
@@ -215,6 +216,7 @@ pub fn prod_export_capabilities() -> serde_json::Value {
             "format": cap.format, "depths": cap.depths, "colors": cap.colors,
             "backgrounds": cap.backgrounds, "quality": cap.quality, "compression": cap.compression,
             "exif": cap.exif_write, "note": cap.note,
+            "hdr": cap.format.is_hdr(),
             "available": lumicraft_io::output_spec::encoder_available(cap.format),
         })
     }).collect())

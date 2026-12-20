@@ -247,6 +247,78 @@ fn write_full_export(
     Ok(len)
 }
 
+/// V3-19：HDR 成片（HEIF10）走扩展线性浮点编码，量化前不钳位。
+/// 白底/白水印在目标线性空间以参考白 1.0 合成（复用 `output.finish`）；
+/// 整帧工作缓冲按 Work 预算申领，与 SDR 的 `write_full_export` 同一份装配路径。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "与 SDR 的 write_full_export 同一份参数契约"
+)]
+fn write_hdr_export(
+    format: OutputFormat,
+    selected: Option<&lumicraft_io::EncodeSpec>,
+    source: &ExportBands<'_>,
+    size: (u32, u32, u32),
+    target_file: &mut Staged,
+    faults: Faults,
+    service: &EditorService,
+    output: Option<&crate::export_finish::FrozenOutput>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<u64, ServiceError> {
+    let budget = &service.budget;
+    let (width, height, band_rows) = size;
+    source.check_size(width, height)?;
+    let full_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|n| n.checked_mul(16))
+        .ok_or(ServiceError::Budget("encode_overflow"))?;
+    let _full_lease = budget.try_acquire(BudgetKind::Work, full_bytes)?;
+    let mut full =
+        WorkingImage::zeros(width, height).map_err(|_| ServiceError::Budget("encode_overflow"))?;
+    let band = band_rows.max(1);
+    let mut y = 0u32;
+    while y < height {
+        let rows = band.min(height - y);
+        if cancel() {
+            return Err(ServiceError::Cancelled("export"));
+        }
+        let strip = source.finished(y, rows, (width, height), output)?;
+        for by in 0..rows {
+            for bx in 0..width {
+                let px = strip
+                    .pixel(bx, by)
+                    .ok_or(ServiceError::Fault("band_pixel"))?;
+                if !full.set_pixel(bx, y + by, px) {
+                    return Err(ServiceError::Fault("full_pixel"));
+                }
+            }
+        }
+        y += rows;
+    }
+    if cancel() {
+        return Err(ServiceError::Cancelled("export"));
+    }
+    // HDR 目标强制白底（首轮仅白底、移除来源元数据）。
+    let hdr_spec = selected
+        .copied()
+        .unwrap_or_else(|| lumicraft_io::EncodeSpec {
+            format: format.encode_format(),
+            depth: lumicraft_io::ColorDepth::Eight,
+            color: lumicraft_io::OutputColor::Srgb,
+            background: lumicraft_io::Background::LinearWhite,
+            quality: 90,
+            compression: 0,
+        });
+    let encoded = lumicraft_io::encode_hdr(&full, &hdr_spec)?;
+    if cancel() {
+        return Err(ServiceError::Cancelled("export"));
+    }
+    let len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    let _encoded_lease = budget.try_acquire(BudgetKind::Encode, len)?;
+    target_file.write(&encoded, &faults)?;
+    Ok(len)
+}
+
 impl EditorService {
     /// C32 D4：带本机发布记录的暂存提交。发布前持久写意图并登记在途，链接后按实际
     /// 结果写终态；任何一步的记录不可用都不发布（不把未知当成成功）。
@@ -1232,6 +1304,18 @@ impl EditorService {
                     cancel,
                 )
             }
+            // V3-19：HDR 成片走扩展线性浮点编码，不经过 8 位量化。
+            OutputFormat::Heif10 => write_hdr_export(
+                format,
+                selected,
+                source,
+                size,
+                target_file,
+                faults,
+                self,
+                output,
+                cancel,
+            ),
         }
     }
 

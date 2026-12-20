@@ -103,7 +103,7 @@ fn all_six_formats_export_from_service_entry() {
                 let s = &signature(&out)[0..2];
                 assert!(s == b"II" || s == b"MM", "TIFF 头应小端或大端");
             }
-            OutputFormat::Heic | OutputFormat::Avif => {
+            OutputFormat::Heic | OutputFormat::Avif | OutputFormat::Heif10 => {
                 assert_eq!(&signature(&out)[4..8], b"ftyp", "ISO BMFF 容器签名");
             }
             OutputFormat::Webp => assert_eq!(&signature(&out)[0..4], b"RIFF"),

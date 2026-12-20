@@ -63,7 +63,9 @@ fn verify_container(path: &Path, format: OutputFormat) {
         OutputFormat::Png => assert_eq!(&sig(4)[1..4], b"PNG"),
         OutputFormat::Jpeg => assert_eq!(&sig(2)[0..2], &[0xFF, 0xD8]),
         OutputFormat::Tiff => assert!(sig(2) == b"II" || sig(2) == b"MM"),
-        OutputFormat::Heic | OutputFormat::Avif => assert_eq!(&sig(8)[4..8], b"ftyp"),
+        OutputFormat::Heic | OutputFormat::Avif | OutputFormat::Heif10 => {
+            assert_eq!(&sig(8)[4..8], b"ftyp");
+        }
         OutputFormat::Webp => assert_eq!(&sig(4)[0..4], b"RIFF"),
     }
     // 独立解码（image crate 对六种格式中 JPEG/PNG/TIFF/WebP 均可解；HEIC/AVIF 用容器签名）。

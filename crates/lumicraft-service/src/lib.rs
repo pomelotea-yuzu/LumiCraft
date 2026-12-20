@@ -77,6 +77,8 @@ pub mod local_models_install;
 pub mod object_select;
 /// V3-13/R4 · 资源生效代次与候选身份绑定。
 pub use history_flow::{HistoryEntry, HistoryView};
+/// V3-19 · 原生 EDR 呈现视图（CAMetalLayer + RGBA16Float）。
+pub mod edr_view;
 pub mod ledger;
 pub mod lens;
 pub mod lens_metal;

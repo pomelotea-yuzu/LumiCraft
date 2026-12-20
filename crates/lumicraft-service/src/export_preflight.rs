@@ -96,6 +96,15 @@ impl EditorService {
         options: &OutputOptions,
         named_set: Option<&NamedExportSet>,
     ) -> Result<ExportReview, ServiceError> {
+        // V3-19：HDR 成片只从修图工作区单张出片；选片/组图的多行清单不得提交 HDR。
+        if req.format.is_hdr() {
+            if named_set.is_some() || !matches!(req.scope, ExportScope::Current) {
+                return Err(ServiceError::Fault("export.hdr.single_only"));
+            }
+            if !lumicraft_io::encoder_available(req.format.encode_format()) {
+                return Err(ServiceError::Fault("export.hdr.unavailable"));
+            }
+        }
         let set = named_set.map(|named| self.export_set(named)).transpose()?;
         let entries = if let Some(set) = &set {
             set.members.iter().map(Self::set_workspace_entry).collect()
@@ -172,6 +181,18 @@ impl EditorService {
             .and_then(|(session, document, revision, token)| {
                 let snapshot =
                     lumicraft_io::snapshot_with_document(session.source(), &document, revision);
+                // V3-19：HDR 目标要求该版本带有效 HDR 解释；受阻修订不能据旁路效果出片。
+                if req.format.is_hdr() {
+                    let hdr = document
+                        .hdr
+                        .as_ref()
+                        .ok_or(ServiceError::Fault("export.hdr.not_hdr"))?;
+                    if hdr.is_blocked() {
+                        return Err(ServiceError::Fault("export.hdr.blocked"));
+                    }
+                    hdr.validate()
+                        .map_err(|_| ServiceError::Fault("export.hdr.invalid"))?;
+                }
                 let (_, dimensions) = req.size.resolve(&snapshot, session.source(), req.format)?;
                 output.validate_extent(dimensions)?;
                 self.check_export_dependencies(session.source(), &document, &snapshot)?;

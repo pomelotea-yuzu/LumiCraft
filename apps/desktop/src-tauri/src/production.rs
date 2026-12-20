@@ -31,6 +31,8 @@ pub(crate) mod culling;
 /// V3-06 · 选片标记与命名组图命令。
 pub(crate) mod curation;
 pub(crate) mod edit;
+/// V3-19 · 原生 EDR 呈现命令。
+pub(crate) mod edr;
 pub(crate) mod exit;
 pub(crate) mod export;
 /// C20 · 胶片效果命令。
@@ -88,6 +90,8 @@ pub struct ProdState {
     last_error: Mutex<Option<String>>,
     /// C12 同钟探针的零点：Rust 侧所有时间都从这里起算，不跨钟相减。
     clock_origin: Arc<Instant>,
+    /// V3-19：原生 EDR 呈现视图句柄（按需创建，附着到主窗口内容视图）。
+    pub edr_view: Mutex<Option<lumicraft_service::edr_view::EdrView>>,
 }
 
 impl ProdState {
@@ -103,6 +107,7 @@ impl ProdState {
             archive_error: Mutex::new(None),
             last_error: Mutex::new(None),
             clock_origin,
+            edr_view: Mutex::new(None),
         }
     }
 

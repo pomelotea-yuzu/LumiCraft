@@ -58,7 +58,7 @@ pub use decode::{
     normalize, normalize_with, snapshot_for, snapshot_with_document, working_with_axes,
     working_with_exposure,
 };
-pub use encode::encode_8bit;
+pub use encode::{encode_8bit, encode_hdr};
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
 #[cfg(target_os = "macos")]
 pub use heic_apple::{
@@ -82,8 +82,8 @@ pub use output::{
 };
 pub use output_spec::{
     Background, CodecCapability, ColorDepth, EncodeFormat, EncodeSpec, OUTPUT_RULE_VERSION,
-    OutputColor, SizeMode, SpecError, capabilities, capability, check_dimension, resolve_extent,
-    validate as validate_encode_spec,
+    OutputColor, SizeMode, SpecError, capabilities, capability, check_dimension, encoder_available,
+    resolve_extent, validate as validate_encode_spec,
 };
 pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
 pub use publish::{Faults, OutcomeJournal, Staged, TerminalState, cleanup_task_temps};
