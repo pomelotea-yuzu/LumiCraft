@@ -136,6 +136,9 @@ import { createLutPanel } from "./lut_panel.js";
 import { createStyleController } from "./style_controller.js";
 import { createSharedIntent } from "./style_intent.js";
 import { createFilmController } from "./film_controller.js";
+import { createCreativeStyleController } from "./creative_style_controller.js";
+import { createReferenceView } from "./reference_view.js";
+import { matchRows, selectionOf, anyAvailable } from "./match_panel.js";
 import { createRawDevelopController } from "./raw_develop_controller.js";
 import { createLensController } from "./lens_controller.js";
 import {
@@ -760,6 +763,7 @@ const readEditorContext = () => ({
   portraitSegment: (state.draft ?? state.doc)?.portrait ?? null,
   makeupSlot: (state.draft ?? state.doc)?.makeup ?? null,
   filmStyle: (state.draft ?? state.doc)?.film_style ?? null,
+  creativeStyle: (state.draft ?? state.doc)?.creative_style ?? null,
   developInfo: state.developInfo ?? null,
   document: state.draft ?? state.doc,
   makeupRect: state.makeupRect ?? null,
@@ -868,6 +872,98 @@ const filmController = createFilmController({
   refreshStatus: () => refreshStatus(),
   refreshPanel: () => refreshPanel(),
   requestPreview: () => requestPreview(),
+});
+
+const creativeStyleController = createCreativeStyleController({
+  document,
+  invoke,
+  readContext: readEditorContext,
+  isTrialActive: () => Boolean(styleController.trialToken) || lutPanel.trialActive,
+  status: (text) => status(text),
+  fail: (message) => fail(message),
+  applyRevision: (out) => {
+    state.doc = out.document;
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    syncControlsFrom(state.doc);
+    void refreshVariantIdentity();
+  },
+  refreshStatus: () => refreshStatus(),
+  refreshPanel: () => refreshPanel(),
+  requestPreview: () => requestPreview(),
+});
+
+// V3-20：参考图分栏视图（外部只读文件 + 取色）。
+// 取色赋色目标钩子：选中某个色标/染色区/光效颜色控件时由对应面板设置；未设置时色样仅显示。
+let applySampledColor = null;
+const referenceView = createReferenceView({
+  document,
+  invoke,
+  status: (text) => status(text),
+  fail: (message) => fail(message),
+  onColorSample: (sample) => {
+    if (typeof applySampledColor === "function") applySampledColor(sample);
+  },
+});
+
+// V3-20：参考匹配面板——分析后逐项勾选并采用。
+const matchEls = {
+  panel: document.getElementById("match-panel"),
+  run: document.getElementById("match-run"),
+  results: document.getElementById("match-results"),
+  adopt: document.getElementById("match-adopt"),
+  cancel: document.getElementById("match-cancel"),
+};
+let matchAnalysis = null;
+let matchState = [];
+function renderMatchRows() {
+  if (!matchEls.results) return;
+  const frag = document.createDocumentFragment();
+  for (const row of matchState) {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = row.checked;
+    box.disabled = !row.available;
+    box.dataset.matchKey = row.key;
+    box.addEventListener("change", () => {
+      row.checked = box.checked;
+      if (matchEls.adopt) matchEls.adopt.disabled = !anyAvailable(matchState) || !Object.values(selectionOf(matchState)).some(Boolean);
+    });
+    label.append(box, ` ${row.label}`);
+    if (row.reason) {
+      const hint = document.createElement("span");
+      hint.className = "tool-hint";
+      hint.textContent = ` ${row.reason}`;
+      label.append(hint);
+    }
+    frag.append(label);
+  }
+  matchEls.results.replaceChildren(frag);
+  if (matchEls.adopt) matchEls.adopt.disabled = !anyAvailable(matchState);
+}
+matchEls.run?.addEventListener("click", async () => {
+  if (!referenceView.sessionId) { status("请先放入参考图"); return; }
+  try {
+    matchAnalysis = await invoke("prod_reference_match_analyze", { req: { sessionId: referenceView.sessionId } });
+    matchState = matchRows(matchAnalysis);
+    if (matchEls.panel) matchEls.panel.hidden = false;
+    renderMatchRows();
+    status("匹配建议已生成，可逐项勾选后采用");
+  } catch (error) { fail(error?.message || String(error)); }
+});
+matchEls.adopt?.addEventListener("click", async () => {
+  if (!matchAnalysis) return;
+  try {
+    await creativeStyleController.adoptReferenceMatch(matchAnalysis, selectionOf(matchState));
+    if (matchEls.panel) matchEls.panel.hidden = true;
+    status("已采用参考匹配");
+  } catch (error) { fail(error?.message || String(error)); }
+});
+matchEls.cancel?.addEventListener("click", () => {
+  matchAnalysis = null;
+  matchState = [];
+  if (matchEls.panel) matchEls.panel.hidden = true;
 });
 
 // V3-04：显影面板（基础恢复/降噪/锐化 + 镜头/暗角/紫边）走专用命令，
@@ -1512,7 +1608,10 @@ const lutPanel = createLutPanel({
   invoke,
   sharedIntent: styleSharedIntent,
   readContext: readEditorContext,
-  beforeTrial: () => filmController.discardDraft(),
+  beforeTrial: () => Promise.all([
+    filmController.discardDraft(),
+    creativeStyleController.discardDraft(),
+  ]),
   status: (text) => status(text),
   clearError: () => clearError(),
   fail: (message) => fail(message),
@@ -1885,6 +1984,7 @@ function syncControlsFrom(doc) {
   syncLocalPanel(doc);
   syncRepairPanel(doc);
   filmController?.syncFromContext();
+  creativeStyleController?.syncFromContext();
   rawDevelopController?.syncFromContext();
   // FIX08：图层面板可见时随确认文档刷新（按 state.doc，不受草稿影响）。
   if (styleController?.mode === "layers" && typeof renderLayers === "function") renderLayers();
@@ -6479,6 +6579,9 @@ styleController.bindPanelButtons();
 styleController.bindInvalidation();
 filmController.bind();
 filmController.syncFromContext();
+creativeStyleController.bind();
+creativeStyleController.syncFromContext();
+referenceView.bind();
 rawDevelopController.bind();
 rawDevelopController.syncFromContext();
 lensController.bind();
@@ -6567,6 +6670,7 @@ if (layersEl.addImage) {
   const rawStart = styleController.startTrial.bind(styleController);
   styleController.startTrial = async (...args) => {
     await filmController.discardDraft();
+    await creativeStyleController.discardDraft();
     // C21：试用开始前丢弃未确认的深度候选，不把候选带进新上下文。
     await lensController.cancel();
     return rawStart(...args);

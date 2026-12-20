@@ -55,6 +55,25 @@
       <div id="history-steps" role="list"></div>
     </div>
   </section>
+    <section id="reference-pane" data-open="0" aria-label="参考图对照" hidden>
+      <div id="reference-toolbar">
+        <button id="reference-open" type="button">放入参考图…</button>
+        <button id="reference-close" type="button">移除参考</button>
+        <strong id="reference-name">—</strong>
+        <span id="reference-note" class="tool-hint" hidden></span>
+      </div>
+      <div id="reference-drop" class="reference-drop">
+        <canvas id="reference-canvas" aria-label="参考图（只读）"></canvas>
+        <p class="tool-hint">点击参考图取色；拖入本机照片替换。参考图只读，不进入编辑历史。</p>
+      </div>
+      <div id="match-panel" hidden>
+        <button id="match-run" type="button">匹配明暗、色调与饱和度…</button>
+        <div id="match-results"></div>
+        <button id="match-adopt" type="button" disabled>采用所选</button>
+        <button id="match-cancel" type="button">取消</button>
+      </div>
+      <p id="reference-status" class="tool-hint" hidden></p>
+    </section>
     <section id="variant-pair" data-open="0" aria-label="并排比较">
       <div id="compare-toolbar">
         <label>左 <select id="compare-left" aria-label="比较左侧方案"></select></label>
@@ -458,6 +477,100 @@
               <button id="film-glow-reset" class="film-reset" type="button" disabled>复位</button>
             </div>
             <p id="film-status" class="tool-hint" hidden></p>
+          </fieldset>
+          <fieldset id="creative-box" class="tool-group">
+            <legend>创意调色</legend>
+            <p id="creative-trial-hint" class="tool-hint" hidden>试用 LUT／预设时先「应用」或「取消」，再调创意风格。</p>
+            <div class="creative-row tool-row" data-creative="gradient">
+              <label><input class="creative-on" type="checkbox" /> 渐变映射</label>
+              <button class="creative-up" type="button" aria-label="渐变映射上移">↑</button>
+              <button class="creative-down" type="button" aria-label="渐变映射下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="渐变映射强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="duotone">
+              <label><input class="creative-on" type="checkbox" /> 双色调</label>
+              <button class="creative-up" type="button" aria-label="双色调上移">↑</button>
+              <button class="creative-down" type="button" aria-label="双色调下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="双色调强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="selective">
+              <label><input class="creative-on" type="checkbox" /> 选择性留色</label>
+              <button class="creative-up" type="button" aria-label="选择性留色上移">↑</button>
+              <button class="creative-down" type="button" aria-label="选择性留色下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="选择性留色强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="split_tone">
+              <label><input class="creative-on" type="checkbox" /> 分区染色</label>
+              <button class="creative-up" type="button" aria-label="分区染色上移">↑</button>
+              <button class="creative-down" type="button" aria-label="分区染色下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="分区染色强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="film_tone">
+              <label><input class="creative-on" type="checkbox" /> 胶片色调</label>
+              <button class="creative-up" type="button" aria-label="胶片色调上移">↑</button>
+              <button class="creative-down" type="button" aria-label="胶片色调下移">↓</button>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="胶片色调强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <legend>质感与光效</legend>
+            <div class="creative-row tool-row" data-creative="fade">
+              <label><input class="creative-on" type="checkbox" /> 褪色</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="褪色强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="vignette">
+              <label><input class="creative-on" type="checkbox" /> 暗角</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="暗角强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="spot">
+              <label><input class="creative-on" type="checkbox" /> 光斑</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="光斑强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="leak">
+              <label><input class="creative-on" type="checkbox" /> 漏光</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="漏光强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="local_light">
+              <label><input class="creative-on" type="checkbox" /> 局部光照</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="局部光照强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="soft_focus">
+              <label><input class="creative-on" type="checkbox" /> 柔焦</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="柔焦强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="glow_ext">
+              <label><input class="creative-on" type="checkbox" /> 辉光扩展</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="辉光扩展强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="creative-row tool-row" data-creative="grain_size">
+              <label><input class="creative-on" type="checkbox" /> 颗粒粗细</label>
+              <input class="creative-strength" type="range" min="0" max="100" step="1" value="0" aria-label="颗粒粗细强度" />
+              <output>0</output>
+              <button class="creative-reset" type="button" disabled>复位</button>
+            </div>
+            <p id="creative-status" class="tool-hint" hidden></p>
           </fieldset>
           <fieldset id="lens-box" class="tool-group">
             <legend>镜头虚化</legend>

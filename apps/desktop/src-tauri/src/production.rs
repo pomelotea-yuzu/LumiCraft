@@ -26,6 +26,8 @@ pub(crate) mod c32_trace;
 pub(crate) mod compare;
 /// C19 · 合成栈右栏命令。
 pub(crate) mod composition;
+/// V3-20 · 创意风格命令。
+pub(crate) mod creative_style;
 /// C28 · 离线辅助选片命令。
 pub(crate) mod culling;
 /// V3-06 · 选片标记与命名组图命令。
@@ -55,6 +57,8 @@ pub(crate) mod preview;
 pub(crate) mod project;
 /// V3-05 · 最近使用轻量列表。
 pub(crate) mod recent;
+/// V3-20 · 参考图命令。
+pub(crate) mod reference;
 /// V3-17 · 液化、脸形与身形命令。
 pub(crate) mod refine;
 pub(crate) mod skin;

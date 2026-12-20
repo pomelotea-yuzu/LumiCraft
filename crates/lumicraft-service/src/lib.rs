@@ -30,6 +30,8 @@ pub mod compositing;
 pub mod composition;
 /// C29/R10 · 私有合成图层的正式本机文件 provider。
 pub mod composition_asset;
+/// V3-20 · 创意风格的会话编辑入口（草稿／确认／撤销）。
+pub mod creative_style;
 /// C28 · 离线辅助选片：只读、按需的四类建议。
 pub mod culling;
 /// C28 · 辅助选片的服务编排（只读，不进编辑/出片状态）。
@@ -75,6 +77,8 @@ pub mod local_models_flow;
 /// V3-13 · 模型下载、核验、编译试算、安装切换与移除编排。
 pub mod local_models_install;
 pub mod object_select;
+/// V3-20 · 参考图会话（外部只读文件、取景与取色）。
+pub mod reference_flow;
 /// V3-13/R4 · 资源生效代次与候选身份绑定。
 pub use history_flow::{HistoryEntry, HistoryView};
 /// V3-19 · 原生 EDR 呈现视图（CAMetalLayer + RGBA16Float）。
@@ -648,6 +652,10 @@ pub struct EditorService {
     composition_provider: Mutex<Option<Arc<dyn compositing::CompositionAssetProvider>>>,
     /// C26 同图比较会话：只持有不可变快照与独立侧别意图。
     compare: Mutex<Option<compare_flow::CompareState>>,
+    /// V3-20 参考图会话：外部只读文件 + 基线快照 + 缓存线性帧；与编辑状态分离。
+    reference: Mutex<Option<reference_flow::ReferenceState>>,
+    /// V3-20 参考会话单调 id。
+    reference_seq: AtomicU64,
     /// C28 辅助选片运行时：只读检查的状态门、意图水位与取消信号；与编辑状态分离。
     culling: Mutex<culling::CullingRuntime>,
     /// V3-13/R4：模型生效代次与未确认候选身份。
@@ -769,6 +777,8 @@ impl EditorService {
             external: Mutex::new(None),
             external_allocations: Arc::new(AtomicU64::new(0)),
             compare: Mutex::new(None),
+            reference: Mutex::new(None),
+            reference_seq: AtomicU64::new(1),
             culling: Mutex::new(culling::CullingRuntime::default()),
             model_runtime: Mutex::new(local_models_flow::ModelRuntime::default()),
             #[cfg(test)]

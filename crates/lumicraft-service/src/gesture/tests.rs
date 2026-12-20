@@ -1750,3 +1750,70 @@ fn hdr_patch_keeps_frozen_interpretation_and_rejects_bad_input() {
     assert!(!seg.enabled);
     assert_eq!(seg.input, frozen.input);
 }
+
+#[test]
+fn creative_style_patch_applies_and_rejects_bad_segment() {
+    use lumicraft_core::{
+        ColorGrade, CreativeStyleSegment, EffectStack, FadeEffect, GradientMap, STYLE_TICKS,
+        StyleComponent, StyleRange, StyleStop,
+    };
+
+    let mut l = ledger();
+    let valid = CreativeStyleSegment {
+        color: Some(ColorGrade {
+            gradient: Some(GradientMap {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 70,
+                },
+                range: StyleRange::whole_image(),
+                stops: vec![
+                    StyleStop {
+                        position: 0,
+                        color: [0, 0, 0],
+                    },
+                    StyleStop {
+                        position: STYLE_TICKS,
+                        color: [255, 255, 255],
+                    },
+                ],
+            }),
+            ..ColorGrade::default()
+        }),
+        effects: Some(EffectStack {
+            fade: Some(FadeEffect {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 40,
+                },
+                range: StyleRange::whole_image(),
+            }),
+            ..EffectStack::default()
+        }),
+        ..CreativeStyleSegment::default()
+    };
+
+    let out = l
+        .apply_implicit(&[EditPatch::CreativeStyle(Some(Box::new(valid.clone())))])
+        .unwrap();
+    assert_eq!(out.creative_style, Some(valid.clone()));
+    assert_eq!(
+        out.schema,
+        lumicraft_core::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION
+    );
+
+    // 非法顺序在落地前被拒，确认文档不变。
+    let mut bad = valid.clone();
+    bad.color_order.pop();
+    let token = l.begin_gesture().unwrap();
+    assert!(
+        l.apply(token, &[EditPatch::CreativeStyle(Some(Box::new(bad)))])
+            .is_err()
+    );
+    l.cancel(token).unwrap();
+
+    // clear 移除整段回落到旧 schema。
+    let cleared = l.apply_implicit(&[EditPatch::CreativeStyle(None)]).unwrap();
+    assert!(cleared.creative_style.is_none());
+    assert_eq!(cleared.schema, lumicraft_core::DOCUMENT_SCHEMA_VERSION);
+}

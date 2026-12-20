@@ -141,6 +141,11 @@ pub enum EditPatch {
     /// V3-19：HDR 高光意图。前端只提交 EV 与开关，冻结的输入解释由服务层从已确认
     /// 段继承；仅在 HDR 版本上生效，非 HDR 源拒绝。合并后严格校验，走同一撤销账本。
     Hdr(lumicraft_core::HdrPatchParts),
+    /// V3-20：创意风格段整体替换；`None` 表示移除。调色换序、各分项覆盖、参考匹配采用、
+    /// 光效与胶片扩展都由前端按稳定效果键构造整段提交。段内版本/顺序/参数在落地前严格
+    /// 校验，空段归一为缺段。一次手势的末值就是本补丁携带的整段，走同一撤销/重做账本。
+    /// 整段较大，用 `Box` 避免撑大补丁枚举。
+    CreativeStyle(Option<Box<lumicraft_core::CreativeStyleSegment>>),
 }
 
 /// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
@@ -1478,6 +1483,15 @@ fn apply_patch(
                 .map_err(DocumentError::Hdr)
                 .map_err(LedgerError::Document)?;
             next = next.with_hdr(Some(segment));
+        }
+        EditPatch::CreativeStyle(segment) => {
+            // V3-20：先严格校验再归一；坏段（未知版本/非法顺序/越界）即使全关也不落地。
+            if let Some(segment) = segment.as_ref() {
+                segment
+                    .validate()
+                    .map_err(|e| LedgerError::Document(DocumentError::CreativeStyle(e)))?;
+            }
+            next = next.with_creative_style(segment.as_deref().cloned());
         }
         EditPatch::LensBlur(slot) => {
             // 严格校验在归一之前；坏段即使全关也不落地。
