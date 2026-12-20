@@ -42,6 +42,8 @@ objc2-core-image = { version = "0.3", default-features = false, features = [
   "CIRAWFilter",
   "objc2-core-foundation",
   "objc2-core-graphics",
+  # V3-19: CIImage 从 CGImageSource 创建并 expandToHDR（Apple 增益图/PQ 展开）。
+  "objc2-image-io",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
@@ -51,6 +53,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
   "NSNull",
   "NSObject",
   "NSString",
+  # V3-19: HEIF10 写入到临时 NSURL。
+  "NSURL",
 ] }
 
 [dev-dependencies]

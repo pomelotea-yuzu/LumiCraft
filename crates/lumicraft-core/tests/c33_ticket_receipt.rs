@@ -28,6 +28,7 @@ fn snapshot(lens: bool) -> ImagingSnapshot {
         sampled_repairs: None,
         portrait: None,
         refine: None,
+        hdr: None,
         source: SourceIdentity::new("c33-ticket"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

@@ -4320,6 +4320,7 @@ pub fn placeholder_export_source() -> SourceRef {
             codec_policy: "1".into(),
         },
         input_profile: None,
+        hdr: None,
     }
 }
 

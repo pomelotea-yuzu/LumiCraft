@@ -842,9 +842,17 @@ impl EditorService {
     ) -> (EditLedger, ArchiveNote, bool, VariantIdentity) {
         let extent = session.source.effective_size;
         let kind = session.source.source_kind();
+        // V3-19：无档首次打开时，把实际 HDR 输入解释绑定到初始版本；
+        // 首次未编辑即出片也取该分支。既有存档版本走原解释，不受这里影响。
+        let initial_doc = match &session.source.hdr {
+            Some(info) if info.expandable => {
+                EditDocument::baseline_for_hdr(info.branch, info.sdr_base)
+            }
+            _ => EditDocument::baseline(),
+        };
         let baseline = || {
             (
-                EditLedger::new(EditDocument::baseline(), 0, kind, extent, activation),
+                EditLedger::new(initial_doc.clone(), 0, kind, extent, activation),
                 ArchiveNote::Detached,
                 false,
                 VariantIdentity {

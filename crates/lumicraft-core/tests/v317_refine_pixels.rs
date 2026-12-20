@@ -42,6 +42,7 @@ fn snapshot(refine: Option<RefineSegment>) -> ImagingSnapshot {
         sampled_repairs: None,
         portrait: None,
         refine,
+        hdr: None,
         source: SourceIdentity::new("c17-fixture-source-hex-0000000000000000000000000000000"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

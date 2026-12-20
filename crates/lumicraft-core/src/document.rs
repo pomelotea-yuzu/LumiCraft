@@ -246,6 +246,8 @@ pub enum DocumentError {
     Portrait,
     /// V3-17：形变段不合法（未知版本、重复笔迹 ID、悬空恢复引用、部位或几何越界）。
     Refine,
+    /// V3-19：HDR 段不合法（未知段版本／输入规则、高光 EV 越界、分支非法）。
+    Hdr(crate::HdrError),
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -304,6 +306,7 @@ impl fmt::Display for DocumentError {
             Self::ManualMask => f.write_str("manual_mask.invalid"),
             Self::Portrait => f.write_str("portrait.invalid"),
             Self::Refine => f.write_str("refine.invalid"),
+            Self::Hdr(error) => write!(f, "{error}"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -995,6 +998,11 @@ pub struct EditDocument {
     /// 两组形变与旧形变槽 `warp` 完全独立，段内容进内容与成像身份，不进显影键。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refine: Option<crate::refine::RefineSegment>,
+    /// V3-19：单张 HDR 段（冻结输入解释 + HDR 高光）。带合法段时写 schema v23。
+    /// 段内容进内容与成像身份，不进显影键；查看模式／屏幕／亮度不属于编辑身份。
+    /// 旧文档缺段沿用原解释，跨照片预设、粘贴与同步排除本段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<crate::hdr::HdrSegment>,
 }
 
 impl Default for EditDocument {
@@ -1023,6 +1031,7 @@ impl Default for EditDocument {
             sampled_repairs: None,
             portrait: None,
             refine: None,
+            hdr: None,
         }
     }
 }
@@ -1033,6 +1042,13 @@ impl EditDocument {
     #[must_use]
     pub fn baseline() -> Self {
         Self::default()
+    }
+
+    /// V3-19：HDR 源首次打开的初始版本。把实际输入解释绑定到段上，
+    /// 先于任何确认编辑或可出片状态；初始解释随文档写出，首次未调整即出片也取该分支。
+    #[must_use]
+    pub fn baseline_for_hdr(branch: crate::HdrBranch, sdr_base: crate::SdrBase) -> Self {
+        Self::default().with_hdr(Some(crate::HdrSegment::initial(branch, sdr_base)))
     }
 
     #[must_use]
@@ -1060,6 +1076,7 @@ impl EditDocument {
             && self.manual_masks.is_none()
             && self.sampled_repairs.is_none()
             && self.portrait.is_none()
+            && self.hdr.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1220,13 +1237,25 @@ impl EditDocument {
         self
     }
 
-    /// 这份文档实际应写的 schema：含按人精修段 v20，含自动选区 v19，含取样修复段 v18，含手动蒙版段 v17，含全局光色段 v16，
+    /// V3-19：整体替换 HDR 段；`None` 表示移除。段内校验由调用方在写入前完成。
+    #[must_use]
+    pub fn with_hdr(mut self, segment: Option<crate::hdr::HdrSegment>) -> Self {
+        self.hdr = segment;
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 这份文档实际应写的 schema：含 HDR 段 v23（当前最高），含形变段 v22，含按人精修段 v20，
+    /// 含自动选区 v19，含取样修复段 v18，含手动蒙版段 v17，含全局光色段 v16，
     /// 含构图扩展段 v15，含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V3-17：含形变段派生到 v22，为当前最高版本。
-        if self.refine.is_some() {
+        // V3-19：含 HDR 段派生到 v23，为当前最高版本。
+        if self.hdr.is_some() {
+            crate::HDR_DOCUMENT_SCHEMA_VERSION
+        // V3-17：含形变段派生到 v22。
+        } else if self.refine.is_some() {
             crate::REFINE_DOCUMENT_SCHEMA_VERSION
         // V3-16：按人段内任一条目带五官/头发/妆容段派生到 v21。
         } else if self
@@ -1322,6 +1351,10 @@ impl EditDocument {
             if source != SourceKind::Raw {
                 return Err(DocumentError::RawDevelopNotApplicable);
             }
+        }
+        // V3-19：HDR 段先严格校验（版本/解释规则/EV）；失联是运行状态，不影响设置合法性。
+        if let Some(seg) = self.hdr.as_ref() {
+            seg.validate().map_err(DocumentError::Hdr)?;
         }
         // C21：镜头虚化段先严格校验（版本/字段），再谈旁路；未知版本即使全关也拒绝。
         if let Some(slot) = self.lens_blur.as_ref() {
@@ -1715,6 +1748,10 @@ impl EditDocument {
             parts.push("refine".to_string());
             parts.push(segment.canonical());
         }
+        // V3-19：HDR 段内容身份含冻结解释、高光保留值、开关与失联诊断。
+        if let Some(segment) = self.hdr.as_ref() {
+            parts.extend(segment.canonical());
+        }
         parts
     }
 
@@ -1908,6 +1945,7 @@ impl C06Document {
             sampled_repairs: None,
             portrait: None,
             refine: None,
+            hdr: None,
         }
     }
 }
@@ -1995,6 +2033,7 @@ impl PreviousDocument {
             sampled_repairs: None,
             portrait: None,
             refine: None,
+            hdr: None,
         }
     }
 }

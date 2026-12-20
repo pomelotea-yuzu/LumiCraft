@@ -22,11 +22,16 @@ use objc2_core_foundation::{
     CFData, CFMutableDictionary, CFNumber, CFNumberType, CFRetained, CFString, CGPoint, CGRect,
     CGSize,
 };
-use objc2_core_graphics::{CGColorSpace, CGColorSpaceModel, CGContext, CGImage, CGImageAlphaInfo};
+use objc2_core_graphics::{
+    CGColorSpace, CGColorSpaceModel, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGImageComponentInfo,
+};
+use objc2_core_image::{CIContext, CIImage, kCIFormatRGBAf, kCIImageExpandToHDR};
 use objc2_image_io::{
-    CGImageSource, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
-    kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
-    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
+    CGImageSource, kCGImageAuxiliaryDataTypeHDRGainMap, kCGImageAuxiliaryDataTypeISOGainMap,
+    kCGImagePropertyOrientation, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
+    kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
+    kCGImageSourceThumbnailMaxPixelSize,
 };
 
 use crate::decode::Limits;
@@ -44,6 +49,12 @@ pub struct HeicProbeInfo {
     pub orientation: Option<u16>,
     /// 主项色彩空间的 ICC 字节；`None` ＝ 平台没有给出可核实的 ICC。
     pub icc: Option<Vec<u8>>,
+    /// V3-19：主项色彩空间名称（诊断串，如 `kCGColorSpaceDisplayP3`）。
+    pub color_space_name: Option<String>,
+    /// V3-19：Apple HDR 增益图辅助项是否存在。
+    pub has_apple_gain_map: bool,
+    /// V3-19：ISO 增益图辅助项是否存在。
+    pub has_iso_gain_map: bool,
 }
 
 /// 主项解码结论：样本是**源色彩空间码值**，转换由规范化层完成。
@@ -55,6 +66,16 @@ pub struct HeicDecodeOutput {
     pub samples: Vec<u16>,
     /// 主项色彩空间的 ICC 字节（与探测时同一来源）。
     pub icc: Option<Vec<u8>>,
+}
+
+/// V3-19：HDR 展开后的浮点主图结论。样本是**扩展线性 sRGB** 的非预乘 f32 RGBA，
+/// 允许 `>1`（超白）与负通道（广色域转换副产物），alpha 独立。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HdrFloatOutput {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA f32，行 0 为顶行，四通道一串。
+    pub samples: Vec<f32>,
 }
 
 /// V3-05/1.3：通用静态位图探测结论（WebP/AVIF 复用 Apple 图像适配层）。
@@ -100,11 +121,22 @@ impl AppleHeicReader {
         let dims = read_dims(&source, primary)?;
         let orientation = read_orientation(&source, primary)?;
         let icc = read_icc_via_bounded_thumbnail(&source, primary)?;
+        // V3-19：只读属性判定增益图与主项色彩声明，不构造全像素缓冲。
+        let color_space_name = read_color_space_name(&source, primary);
+        let has_apple_gain_map = has_auxiliary(&source, primary, unsafe {
+            kCGImageAuxiliaryDataTypeHDRGainMap
+        });
+        let has_iso_gain_map = has_auxiliary(&source, primary, unsafe {
+            kCGImageAuxiliaryDataTypeISOGainMap
+        });
         Ok(HeicProbeInfo {
             primary_index: primary,
             native_size: dims,
             orientation,
             icc,
+            color_space_name,
+            has_apple_gain_map,
+            has_iso_gain_map,
         })
     }
 
@@ -142,6 +174,78 @@ impl AppleHeicReader {
             height: h,
             samples,
             icc,
+        })
+    }
+
+    /// V3-19：按系统 HDR 路径展开主项为扩展线性 sRGB 浮点图。
+    ///
+    /// 对 Apple/ISO 增益图与 PQ 主项都使用 `kCIImageExpandToHDR`：
+    /// 平台按文件参数展开增益图或解释 PQ，输出已归一到工作白；随后以
+    /// `kCIFormatRGBAf` + 扩展线性 sRGB 渲染，超白与负通道原样保留。
+    /// 屏幕能力**不参与**这里——送显压缩在呈现层另做。
+    ///
+    /// # Errors
+    /// 源/主项失败、色彩空间不可得、展开或浮点渲染失败时返回带阶段的错误。
+    #[expect(
+        unsafe_code,
+        reason = "Core Image / Core Graphics 展开与浮点渲染是 Apple 框架接缝"
+    )]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::borrow_as_ptr,
+        reason = "CGRect 的 f64 尺寸经 round 与范围校验后转 u32；toll-free 桥接按引用取指针"
+    )]
+    // SAFETY: 所有 CF/CI 对象在此函数内建立并独占；浮点缓冲尺寸由 w×h×4 严格核定。
+    pub fn decode_hdr_float(
+        &self,
+        bytes: &[u8],
+        limits: &Limits,
+    ) -> Result<HdrFloatOutput, IoError> {
+        let source = open_source(bytes)?;
+        let count = unsafe { source.count() };
+        if count == 0 {
+            return Err(corrupt("ImageIO 未识别出任何图像项"));
+        }
+        let primary = unsafe { source.primary_image_index() };
+        if primary >= count {
+            return Err(corrupt("主项索引越界"));
+        }
+        // 展开选项：kCIImageExpandToHDR = true（toll-free bridged 的 CFDictionary）。
+        let options = hdr_expand_options()?;
+        let options_ref: &objc2_foundation::NSDictionary<
+            objc2_core_image::CIImageOption,
+            AnyObject,
+        > = unsafe { &*(core::ptr::from_ref(&*options).cast()) };
+        let ci = unsafe {
+            CIImage::imageWithCGImageSource_index_options(&source, primary, Some(options_ref))
+        };
+        let extent = unsafe { ci.extent() };
+        let w = u32::try_from(extent.size.width.round() as i64).map_err(|_| overflow())?;
+        let h = u32::try_from(extent.size.height.round() as i64).map_err(|_| overflow())?;
+        if w == 0 || h == 0 {
+            return Err(corrupt("展开后的 HDR 图尺寸为 0"));
+        }
+        check_dims(w, h, limits)?;
+        let context = unsafe { CIContext::context() };
+        let linear = unsafe {
+            CGColorSpace::with_name(Some(objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB))
+        }
+        .ok_or_else(|| corrupt("扩展线性 sRGB 色彩空间不可用"))?;
+        let cg = unsafe {
+            context.createCGImage_fromRect_format_colorSpace(
+                &ci,
+                extent,
+                kCIFormatRGBAf,
+                Some(&linear),
+            )
+        }
+        .ok_or_else(|| corrupt("HDR 展开浮点渲染失败"))?;
+        let samples = render_rgba_f32(&cg, w, h)?;
+        Ok(HdrFloatOutput {
+            width: w,
+            height: h,
+            samples,
         })
     }
 }
@@ -367,6 +471,93 @@ fn read_icc_via_bounded_thumbnail(
         return Ok(None);
     }
     Ok(copy_icc_profile(&space))
+}
+
+/// V3-19：`kCIImageExpandToHDR` 置 `true` 的选项字典（toll-free bridged 的 `CFDictionary`）。
+#[expect(unsafe_code, reason = "CF 回调结构与 CFRetained 原始指针接缝")]
+#[allow(clippy::borrow_as_ptr, reason = "CF 回调结构必须按引用传入静态常量")]
+fn hdr_expand_options() -> Result<CFRetained<CFMutableDictionary>, IoError> {
+    let dict = unsafe {
+        CFMutableDictionary::new(
+            None,
+            1,
+            core::ptr::from_ref(&objc2_core_foundation::kCFTypeDictionaryKeyCallBacks),
+            core::ptr::from_ref(&objc2_core_foundation::kCFTypeDictionaryValueCallBacks),
+        )
+    }
+    .ok_or_else(|| corrupt("HDR 选项字典建立失败"))?;
+    let Some(truth) = (unsafe { objc2_core_foundation::kCFBooleanTrue }) else {
+        return Err(corrupt("kCFBooleanTrue 不可用"));
+    };
+    unsafe {
+        CFMutableDictionary::set_value(
+            Some(&dict),
+            core::ptr::from_ref(kCIImageExpandToHDR).cast::<c_void>(),
+            core::ptr::from_ref(truth).cast::<c_void>(),
+        );
+    }
+    Ok(dict)
+}
+
+/// V3-19：把浮点 `CGImage` 读成扩展线性 f32 RGBA（顶行优先，非预乘由工作图负责）。
+///
+/// 32-bit 浮点位图上下文以 `FloatComponents | PremultipliedLast | Order32Little`
+/// 读入，`kCIFormatRGBAf` 的 `CGImage` 每组件 32 位。
+#[expect(unsafe_code, reason = "浮点位图上下文与裸缓冲是 Apple 框架接缝")]
+// SAFETY: buffer 恰好覆盖 row_bytes × h；format 与跨距声明一致；渲染同步完成后不再写缓冲。
+fn render_rgba_f32(image: &CGImage, w: u32, h: u32) -> Result<Vec<f32>, IoError> {
+    let linear = unsafe {
+        CGColorSpace::with_name(Some(objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB))
+    }
+    .ok_or_else(|| corrupt("扩展线性 sRGB 色彩空间不可用"))?;
+    let row_bytes = usize::try_from(u64::from(w) * 16).map_err(|_| overflow())?;
+    let total = row_bytes
+        .checked_mul(usize::try_from(h).map_err(|_| overflow())?)
+        .ok_or_else(overflow)?;
+    let mut buffer: Vec<f32> = vec![0.0; total / 4];
+    let bitmap_info = objc2_core_graphics::CGBitmapInfo(
+        CGImageAlphaInfo::PremultipliedLast.0
+            | CGImageByteOrderInfo::Order32Little.0
+            | CGImageComponentInfo::Float.0,
+    );
+    let context = unsafe {
+        let ptr = CGBitmapContextCreate(
+            buffer.as_mut_ptr().cast::<c_void>(),
+            usize::try_from(w).map_err(|_| overflow())?,
+            usize::try_from(h).map_err(|_| overflow())?,
+            32,
+            row_bytes,
+            core::ptr::from_ref(&linear),
+            bitmap_info.0,
+        );
+        NonNull::new(ptr).map(|p| CFRetained::from_raw(p))
+    }
+    .ok_or_else(|| corrupt("浮点位图上下文建立失败"))?;
+    CGContext::draw_image(
+        Some(&context),
+        CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(f64::from(w), f64::from(h)),
+        ),
+        Some(image),
+    );
+    Ok(buffer)
+}
+
+/// V3-19：从有界小图读主项色彩空间名称（诊断串），不构造全像素缓冲。
+#[expect(unsafe_code, reason = "CGColorSpace 名称读取是 Apple 框架接缝")]
+fn read_color_space_name(source: &CGImageSource, index: usize) -> Option<String> {
+    let options = thumbnail_options().ok()?;
+    let image = unsafe { source.thumbnail_at_index(index, Some(&options)) }?;
+    let space = CGImage::color_space(Some(&image))?;
+    let name = CGColorSpace::name(Some(&space))?;
+    Some(name.to_string())
+}
+
+/// V3-19：只读判定某辅助项是否存在（增益图探测；不读取辅助项像素内容）。
+#[expect(unsafe_code, reason = "CGImageSource 辅助项属性读取是 Apple 框架接缝")]
+fn has_auxiliary(source: &CGImageSource, index: usize, kind: &'static CFString) -> bool {
+    unsafe { source.auxiliary_data_info_at_index(index, kind) }.is_some()
 }
 
 #[expect(
@@ -607,5 +798,63 @@ mod tests {
             .probe(b"not a heic at all", &Limits::default())
             .unwrap_err();
         assert_eq!(e.stage(), Stage::Decode);
+    }
+
+    #[test]
+    #[ignore = "需要本机许可 HDR HEIC 样片（不入库）"]
+    fn v319_probe_detects_apple_gain_map() {
+        let bytes = real_heic();
+        let info = AppleHeicReader
+            .probe(&bytes, &Limits::default())
+            .expect("探测失败");
+        assert!(info.has_apple_gain_map, "本机样片带 Apple HDR 增益图");
+        // 主项基底是 SDR（Display P3），增益图分支；不是 PQ 主项。
+        assert!(
+            info.color_space_name
+                .as_deref()
+                .is_some_and(|n| !n.contains("PQ")),
+            "基底应为 SDR 色彩空间: {:?}",
+            info.color_space_name
+        );
+        let detected = crate::source::HdrDetection::select(
+            info.color_space_name.as_deref(),
+            info.has_apple_gain_map,
+            info.has_iso_gain_map,
+        )
+        .expect("应探到 HDR 分支");
+        assert_eq!(detected.branch, lumicraft_core::HdrBranch::AppleGainMap);
+    }
+
+    #[test]
+    #[ignore = "需要本机许可 HDR HEIC 样片（不入库）"]
+    fn v319_hdr_float_decode_preserves_superwhite_and_negative_channels() {
+        let bytes = real_heic();
+        let limits = Limits::default();
+        let out = AppleHeicReader
+            .decode_hdr_float(&bytes, &limits)
+            .expect("HDR 展开失败");
+        assert_eq!((out.width, out.height), (4032, 3024));
+        assert_eq!(out.samples.len(), 4032 * 3024 * 4);
+        let mut max_v = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut over1 = 0usize;
+        let mut nan = 0usize;
+        for px in out.samples.as_chunks::<4>().0 {
+            for &v in &px[..3] {
+                if v.is_nan() {
+                    nan += 1;
+                    continue;
+                }
+                max_v = max_v.max(v);
+                min_v = min_v.min(v);
+                if v > 1.0 {
+                    over1 += 1;
+                }
+            }
+        }
+        assert_eq!(nan, 0, "不得有 NaN");
+        assert!(max_v > 1.0, "必须保留超白: max={max_v}");
+        assert!(over1 > 0, "应有可区分的超白样本");
+        assert!(min_v < 0.0, "广色域转换应保留负通道: min={min_v}");
     }
 }

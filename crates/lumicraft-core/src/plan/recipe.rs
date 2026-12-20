@@ -523,6 +523,10 @@ impl ImageRecipe {
             canonical_no_local,
             imaging_id,
             white_balance,
+            hdr_highlight: snapshot
+                .hdr
+                .as_ref()
+                .and_then(|seg| crate::HdrHighlightOps::from_ev(seg.effective_highlight_ev())),
             light: snapshot.light_adjustments(),
             contrast: snapshot.contrast_adjustment(),
             vibrance: snapshot.vibrance_adjustment(),
@@ -688,6 +692,10 @@ impl ImageRecipe {
 
     pub(crate) const fn white_balance(&self) -> Option<[f32; 3]> {
         self.white_balance
+    }
+    /// V3-19：从 HDR 段派生的高光算子；无段／关闭／零 EV 时为 `None`。
+    pub(crate) const fn hdr_highlight(&self) -> Option<crate::HdrHighlightOps> {
+        self.hdr_highlight
     }
     pub(crate) const fn light(&self) -> Option<LightAdjustments> {
         self.light

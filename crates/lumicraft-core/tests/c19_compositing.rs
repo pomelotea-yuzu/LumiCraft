@@ -184,6 +184,7 @@ fn identity_includes_stack_excludes_locator() {
             sampled_repairs: None,
             portrait: None,
             refine: None,
+            hdr: None,
             source: SourceIdentity::new("aa"),
             source_kind: SourceKind::Ordinary,
             params: Default::default(),

@@ -33,6 +33,7 @@ fn snapshot(framing: Framing) -> ImagingSnapshot {
         sampled_repairs: None,
         portrait: None,
         refine: None,
+        hdr: None,
         source: SourceIdentity::new("c".repeat(64)),
         source_kind: SourceKind::Ordinary,
         params: Default::default(),

@@ -120,6 +120,7 @@ impl ImageVersions {
                 | crate::FEATURES_ENGINE_VERSION
                 | crate::REFINE_ENGINE_VERSION
                 | crate::PREVIOUS_REFINE_ENGINE_VERSION
+                | crate::HDR_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -200,6 +201,7 @@ impl ImageVersions {
                 self.engine.as_str(),
                 crate::REFINE_ENGINE_VERSION | crate::PREVIOUS_REFINE_ENGINE_VERSION
             ),
+            crate::HDR_DOCUMENT_SCHEMA_VERSION => self.engine == crate::HDR_ENGINE_VERSION,
             _ => false,
         }
     }
@@ -211,7 +213,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if let Some(segment) = &document.refine {
+            if document.hdr.is_some() {
+                crate::HDR_ENGINE_VERSION.to_string()
+            } else if let Some(segment) = &document.refine {
                 if segment.version == 1 {
                     crate::PREVIOUS_REFINE_ENGINE_VERSION
                 } else {
@@ -341,6 +345,9 @@ pub struct ImagingSnapshot {
     pub portrait: Option<crate::PortraitSegment>,
     /// V3-17：液化、脸形与身形段。只有生效组进成像身份，位移场在构图前求值。
     pub refine: Option<crate::RefineSegment>,
+    /// V3-19：HDR 段（冻结输入解释 + 高光）。生效高光进成像身份，不进显影键；
+    /// 输入分支与规则进 `versions.source_interpretation`，从而影响底图缓存键。
+    pub hdr: Option<crate::HdrSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -463,6 +470,9 @@ pub enum PlanStep {
         temperature_offset: f32,
         tint_offset: f32,
     },
+    /// V3-19：HDR 高光。在曝光与白平衡之后、基础光色之前，只调整工作白以上的亮度。
+    /// 只对带有效 HDR 段的版本出现；零 EV 不生成此步。
+    HdrHighlight { ev: f32 },
     /// 五个光调：共用入口 Y 求和后一次乘到 RGB。
     LightAdjustments(LightAdjustments),
     /// 中灰反差：在光调之后按本步骤入口 `Y` 与 `.18` 的距离乘一次增益。
@@ -551,6 +561,7 @@ impl PlanStep {
             Self::DevelopRaw { .. } => "raw.develop",
             Self::WorkingLinearGain { .. } => "working.linear_gain",
             Self::OrdinaryWhiteBalance { .. } => "working.white_balance",
+            Self::HdrHighlight { .. } => "working.hdr_highlight",
             Self::LightAdjustments(_) => "working.light",
             Self::ContrastAdjustment(_) => "working.contrast",
             Self::VibranceAdjustment(_) => "working.vibrance",
@@ -638,6 +649,7 @@ impl PlanStep {
             Self::DevelopRaw { .. } => ("none", FootprintKind::Source, true, "atomic"),
             Self::WorkingLinearGain { .. }
             | Self::OrdinaryWhiteBalance { .. }
+            | Self::HdrHighlight { .. }
             | Self::LightAdjustments(_)
             | Self::ContrastAdjustment(_)
             | Self::VibranceAdjustment(_)
@@ -718,6 +730,7 @@ impl PlanStep {
             | Self::WorkingLinearGain { .. }
             | Self::OrdinaryWhiteBalance { .. } => "ordinary",
             Self::DevelopRaw { .. } => "raw",
+            // V3-19：HdrHighlight 及其余步骤两者皆可。
             _ => "both",
         };
         StepContract {
@@ -970,6 +983,7 @@ impl ImagingSnapshot {
                 | crate::FEATURES_ENGINE_VERSION
                 | crate::REFINE_ENGINE_VERSION
                 | crate::PREVIOUS_REFINE_ENGINE_VERSION
+                | crate::HDR_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1073,6 +1087,11 @@ impl ImagingSnapshot {
             && segment.is_effective()
         {
             parts.extend(segment.imaging_canonical());
+        }
+        // V3-19：HDR 段把冻结输入解释与生效高光计入成像身份；输入解释已经在
+        // `versions.source_interpretation` 里影响底图缓存键，这里补高光与开关。
+        if let Some(segment) = self.hdr.as_ref() {
+            parts.extend(segment.imaging_canonical_parts());
         }
         parts.push("curves".to_string());
         parts.push(canonical_curves(&self.curves));
@@ -1236,6 +1255,14 @@ impl ImagingSnapshot {
                 temperature_offset: upstream.temperature,
                 tint_offset: upstream.tint,
             }),
+        }
+        // V3-19：HDR 高光固定在曝光与白平衡之后、基础光色之前；零 EV 不生成此步。
+        if let Some(segment) = self.hdr.as_ref()
+            && let Some(ops) = crate::HdrHighlightOps::from_ev(segment.effective_highlight_ev())
+        {
+            steps.push(PlanStep::HdrHighlight {
+                ev: ops.ev_for_plan(),
+            });
         }
         let light = self.light_adjustments();
         if let Some(light) = light {
@@ -1621,6 +1648,8 @@ pub struct ImageRecipe {
     /// 由 `canonical` 得到的成像身份；跨目标恒定。
     imaging_id: String,
     white_balance: Option<[f32; 3]>,
+    /// V3-19：HDR 高光算子；无生效段或零 EV 时为 `None`。
+    hdr_highlight: Option<crate::HdrHighlightOps>,
     light: Option<LightAdjustments>,
     contrast: Option<ContrastAdjustment>,
     vibrance: Option<VibranceAdjustment>,

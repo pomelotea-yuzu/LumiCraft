@@ -96,6 +96,67 @@ pub struct RawInfo {
 /// 否则 I/O 与计划两侧会各自漂移。
 pub type VersionTags = lumicraft_core::ImageVersions;
 
+/// V3-19：HDR 输入探测结论（跨平台数据结构，平台侧只填结论）。
+///
+/// 只描述「按内容探到了什么 HDR 分支、能否展开」，不碰屏幕、不碰编码器。
+/// 普通 SDR 源为 `None`。首次自动选择顺序：PQ 主项 → ISO 增益图 → Apple 增益图。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HdrDetection {
+    /// 首选 HDR 分支。
+    pub branch: lumicraft_core::HdrBranch,
+    /// 该分支当前是否可展开（系统能力 + 辅助项完好）。
+    pub expandable: bool,
+    /// 有独立且已核实的 SDR 基底，可按 SDR 打开。
+    pub sdr_base: lumicraft_core::SdrBase,
+    /// 文件声明的色彩/传递函数（诊断串，如 `DisplayP3_PQ`）。
+    pub declared: String,
+    /// 探测受阻原因（诊断串），空表示无。
+    pub reason: String,
+}
+
+impl HdrDetection {
+    /// 按设计 §1 的优先级从探测到的能力里选分支：PQ 主项 → ISO 增益图 → Apple 增益图。
+    ///
+    /// 增益图分支的基底都可核实为 SDR（有独立基底），PQ 主项本身没有独立 SDR 基底。
+    /// `color_space_name` 是主项色彩空间诊断串；含 `PQ` 视为 PQ 声明。
+    #[must_use]
+    pub fn select(
+        color_space_name: Option<&str>,
+        has_apple_gain_map: bool,
+        has_iso_gain_map: bool,
+    ) -> Option<Self> {
+        let name = color_space_name.unwrap_or("");
+        if name.contains("PQ") {
+            return Some(Self {
+                branch: lumicraft_core::HdrBranch::PqMaster,
+                expandable: true,
+                sdr_base: lumicraft_core::SdrBase::None,
+                declared: name.to_string(),
+                reason: String::new(),
+            });
+        }
+        if has_iso_gain_map {
+            return Some(Self {
+                branch: lumicraft_core::HdrBranch::IsoGainMap,
+                expandable: true,
+                sdr_base: lumicraft_core::SdrBase::Verified,
+                declared: "iso_gain_map".to_string(),
+                reason: String::new(),
+            });
+        }
+        if has_apple_gain_map {
+            return Some(Self {
+                branch: lumicraft_core::HdrBranch::AppleGainMap,
+                expandable: true,
+                sdr_base: lumicraft_core::SdrBase::Verified,
+                declared: "apple_gain_map".to_string(),
+                reason: String::new(),
+            });
+        }
+        None
+    }
+}
+
 /// 已识别源的结构化结论。
 /// 「文件与色彩」详情的判定结论（V3-03/3.1）。
 ///
@@ -138,6 +199,8 @@ pub struct SourceRef {
     /// 不改文件声明 `color`，只在解码与缓存身份里覆盖解释。RAW／HEIC／带有效 ICC
     /// 的图忽略它。随文档保存，重开/切版按各自版本注入。
     pub input_profile: Option<InputProfile>,
+    /// V3-19：HDR 输入探测结论；普通 SDR 源为 `None`。
+    pub hdr: Option<HdrDetection>,
 }
 
 impl SourceRef {
@@ -174,6 +237,22 @@ impl SourceRef {
             None => base.clone(),
             Some(InputProfile::Srgb) => format!("{base}:srgb"),
             Some(InputProfile::DisplayP3) => format!("{base}:p3"),
+        }
+    }
+
+    /// V3-19：HDR 输入解释是否可用于该源。
+    #[must_use]
+    pub const fn is_hdr(&self) -> bool {
+        self.hdr.is_some()
+    }
+
+    /// V3-19：源解释策略版本串，HDR 分支与规则进入缓存键。
+    /// 与 [`Self::interpretation_version`] 叠加，保证 HDR 展开结果不与 SDR 底图复用。
+    #[must_use]
+    pub fn hdr_interpretation_suffix(&self) -> String {
+        match &self.hdr {
+            None => String::new(),
+            Some(info) => format!(":hdr-{}", info.branch.as_str()),
         }
     }
 
@@ -220,7 +299,12 @@ impl SourceRef {
         // 位深：源信息里没有逐源可靠位深字段；RAW 有原生传感器数据但不在此推断位深。
         // 统一标"未知"，遵守 design「可确认的才写，未知项标未知」。
         let bit_depth = "未知".to_string();
-        let dynamic_range = "SDR".to_string();
+        // V3-19：HDR 源按探测分支标注；增益图不可展开时标明受限，不冒充可编辑 HDR。
+        let dynamic_range = match &self.hdr {
+            None => "SDR".to_string(),
+            Some(info) if info.expandable => format!("HDR·{}", info.branch.as_str()),
+            Some(info) => format!("HDR·{}·受限", info.branch.as_str()),
+        };
         ColorInfo {
             container,
             bit_depth,
@@ -277,6 +361,7 @@ mod tests {
                 codec_policy: "1".into(),
             },
             input_profile: None,
+            hdr: None,
         }
     }
 
@@ -339,6 +424,25 @@ mod tests {
         );
         assert!(!label.contains('/'), "日志标识不得含路径: {label}");
     }
+
+    #[test]
+    fn v319_hdr_detection_priority_and_base() {
+        use lumicraft_core::{HdrBranch, SdrBase};
+        // 无 HDR 声明
+        assert!(HdrDetection::select(Some("kCGColorSpaceDisplayP3"), false, false).is_none());
+        // PQ 主项优先于增益图，且无独立 SDR 基底
+        let pq = HdrDetection::select(Some("kCGColorSpaceITUR_2100_PQ"), true, true).unwrap();
+        assert_eq!(pq.branch, HdrBranch::PqMaster);
+        assert_eq!(pq.sdr_base, SdrBase::None);
+        // ISO 优先于 Apple
+        let iso = HdrDetection::select(Some("kCGColorSpaceDisplayP3"), true, true).unwrap();
+        assert_eq!(iso.branch, HdrBranch::IsoGainMap);
+        assert_eq!(iso.sdr_base, SdrBase::Verified);
+        // 仅 Apple 增益图
+        let apple = HdrDetection::select(Some("kCGColorSpaceDisplayP3"), true, false).unwrap();
+        assert_eq!(apple.branch, HdrBranch::AppleGainMap);
+        assert_eq!(apple.sdr_base, SdrBase::Verified);
+    }
 }
 
 #[cfg(test)]
@@ -365,6 +469,7 @@ mod v303_color_info_tests {
                 codec_policy: "1".into(),
             },
             input_profile: profile,
+            hdr: None,
         }
     }
 

@@ -23,6 +23,7 @@ pub mod film;
 pub mod frame_extras;
 pub mod geometry;
 pub mod grid;
+pub mod hdr;
 pub mod histogram;
 pub mod lens_blur;
 pub mod lens_exec;
@@ -131,6 +132,12 @@ pub use geometry::{
     rotate_composition, rotate_crop_clockwise, rotate_crop_counterclockwise,
 };
 pub use grid::{Orientation, OrientationError, PixelRegion, RegionError};
+pub use hdr::{
+    EDR_SHOULDER_FRACTION, HDR_DOCUMENT_SCHEMA_VERSION, HDR_ENGINE_VERSION, HDR_HIGHLIGHT_EV_MAX,
+    HDR_HIGHLIGHT_EV_MIN, HDR_OPERATOR_VERSION, HDR_SEGMENT_VERSION, HdrBlocked, HdrBranch,
+    HdrError, HdrHighlightOps, HdrInput, HdrSegment, SdrBase, edr_params, edr_shoulder, gamut_map,
+    highlight_luma, luma as hdr_luma, pq_params, pq_shoulder, sdr_shoulder, shoulder,
+};
 pub use histogram::{
     BINS as HISTOGRAM_BINS, ChannelStats, HistogramStats, accumulate as accumulate_histogram,
     accumulate_with_limit as accumulate_histogram_with_limit,

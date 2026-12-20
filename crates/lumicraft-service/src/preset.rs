@@ -195,6 +195,7 @@ pub fn render_reference_thumbnail(
         sampled_repairs: None,
         portrait: None,
         refine: None,
+        hdr: None,
         source: SourceIdentity::new("ui02-reference"),
         source_kind: SourceKind::Ordinary,
         params: outcome.document.global,

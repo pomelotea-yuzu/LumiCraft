@@ -31,6 +31,8 @@ use crate::work::{SAMPLES_PER_PIXEL, WorkingImage};
 #[derive(Debug, Clone, Copy, Default)]
 struct PointOps {
     white_balance: Option<[f32; 3]>,
+    /// V3-19：HDR 高光，白平衡之后、基础光色之前施加。
+    hdr_highlight: Option<crate::HdrHighlightOps>,
     light: Option<LightAdjustments>,
     contrast: Option<ContrastAdjustment>,
     vibrance: Option<VibranceAdjustment>,
@@ -40,17 +42,20 @@ struct PointOps {
 impl PointOps {
     fn of(config: &ImagingConfig) -> Option<Self> {
         let white_balance = config.white_balance();
+        let hdr_highlight = config.hdr_highlight();
         let light = config.light();
         let contrast = config.contrast();
         let vibrance = config.vibrance();
         let saturation = config.saturation();
         (white_balance.is_some()
+            || hdr_highlight.is_some()
             || light.is_some()
             || contrast.is_some()
             || vibrance.is_some()
             || saturation.is_some())
         .then_some(Self {
             white_balance,
+            hdr_highlight,
             light,
             contrast,
             vibrance,
@@ -68,6 +73,10 @@ impl PointOps {
             rgb[0] *= wb[0];
             rgb[1] *= wb[1];
             rgb[2] *= wb[2];
+        }
+        // V3-19：HDR 高光在白平衡之后、基础光色之前；只动工作白以上的亮度。
+        if let Some(hdr) = self.hdr_highlight {
+            hdr.apply(rgb);
         }
         if let Some(light) = self.light {
             let gain = 2.0f32.powf(light.exponent_at(luma(rgb)));

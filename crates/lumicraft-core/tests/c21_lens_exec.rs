@@ -21,6 +21,7 @@ fn snapshot() -> ImagingSnapshot {
         sampled_repairs: None,
         portrait: None,
         refine: None,
+        hdr: None,
         source: SourceIdentity::new("aa"),
         source_kind: SourceKind::Ordinary,
         params: ParamSet::default(),

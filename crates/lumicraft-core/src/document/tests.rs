@@ -388,6 +388,7 @@ fn json_roundtrips_typed_and_rejects_unknown_shapes() {
         sampled_repairs: None,
         portrait: None,
         refine: None,
+        hdr: None,
         global: doc_with_global("exposure.ev", 1.5).global,
         crop: Some(CropRect {
             x: 4,

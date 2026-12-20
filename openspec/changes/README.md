@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-无。
+- [V3-19 · 单张 HDR](2026-12-20-deliver-single-photo-hdr/proposal.md) · 从修图入口读取 PQ HEIC 与受支持的增益图照片，调节超白高光，按同一版本查看 HDR 和 SDR，并核对 HDR HEIC 或 SDR 成片。
 
 ## 已归档
 

@@ -903,6 +903,7 @@ impl EditorService {
                 path: entry.path.clone(),
                 source: crate::SourceRef {
                     input_profile: prepared.document.input_profile,
+                    // V3-19：保留 prepared.source 的 HDR 探测结论，供组图逐行受阻判定。
                     ..prepared.source
                 },
                 binding: prepared.binding,

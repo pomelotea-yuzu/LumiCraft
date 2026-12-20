@@ -228,6 +228,7 @@ pub fn inspect(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoEr
         raw: None,
         versions: versions(),
         input_profile: None,
+        hdr: None,
     })
 }
 
@@ -244,6 +245,8 @@ struct PlatformProbe {
     height: u32,
     orientation: Option<u16>,
     icc: Option<Vec<u8>>,
+    /// V3-19：HDR 分支探测结论（跨平台类型）。
+    hdr: Option<crate::source::HdrDetection>,
 }
 
 #[derive(Debug, Clone)]
@@ -257,11 +260,17 @@ struct PlatformRaster {
 #[cfg(target_os = "macos")]
 fn probe_heic_platform(bytes: &[u8], limits: &Limits) -> Result<PlatformProbe, IoError> {
     let info = crate::heic_apple::AppleHeicReader.probe(bytes, limits)?;
+    let hdr = crate::source::HdrDetection::select(
+        info.color_space_name.as_deref(),
+        info.has_apple_gain_map,
+        info.has_iso_gain_map,
+    );
     Ok(PlatformProbe {
         width: info.native_size.0,
         height: info.native_size.1,
         orientation: info.orientation,
         icc: info.icc,
+        hdr,
     })
 }
 
@@ -282,6 +291,7 @@ fn probe_bitmap_platform(bytes: &[u8], limits: &Limits) -> Result<PlatformProbe,
         height: info.native_size.1,
         orientation: info.orientation,
         icc: info.icc,
+        hdr: None,
     })
 }
 
@@ -311,6 +321,29 @@ fn decode_heic_platform(_bytes: &[u8], _limits: &Limits) -> Result<PlatformRaste
         Stage::Decode,
         IoErrorCode::UnsupportedFormat,
         "HEIC 需 Apple 平台读片层，本平台不支持",
+    ))
+}
+
+/// V3-19：HDR 浮点展开的平台接缝。macOS 委托 Core Image expandToHDR，
+/// 其它平台返回不支持（不伪造 HDR 帧）。
+#[cfg(target_os = "macos")]
+fn decode_hdr_float_platform(
+    bytes: &[u8],
+    limits: &Limits,
+) -> Result<(u32, u32, Vec<f32>), IoError> {
+    let out = crate::heic_apple::AppleHeicReader.decode_hdr_float(bytes, limits)?;
+    Ok((out.width, out.height, out.samples))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn decode_hdr_float_platform(
+    _bytes: &[u8],
+    _limits: &Limits,
+) -> Result<(u32, u32, Vec<f32>), IoError> {
+    Err(IoError::with_note(
+        Stage::Decode,
+        IoErrorCode::UnsupportedFormat,
+        "HDR 展开需 Apple 平台，本平台不支持",
     ))
 }
 
@@ -372,6 +405,7 @@ fn inspect_heic(bytes: &VerifiedBytes, limits: &Limits) -> Result<SourceRef, IoE
         raw: None,
         versions: versions(),
         input_profile: None,
+        hdr: info.hdr,
     })
 }
 
@@ -420,6 +454,7 @@ fn inspect_bitmap(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<S
         raw: None,
         versions: versions(),
         input_profile: None,
+        hdr: None,
     })
 }
 
@@ -538,6 +573,7 @@ fn inspect_tiff(
         raw: None,
         versions: versions(),
         input_profile: None,
+        hdr: None,
     })
 }
 
@@ -591,6 +627,7 @@ fn inspect_raw(p: &Probe, bytes: &VerifiedBytes, limits: &Limits) -> Result<Sour
         }),
         versions: raw_versions(),
         input_profile: None,
+        hdr: None,
     })
 }
 
@@ -829,6 +866,59 @@ fn profile_for_decode(
     Ok(None)
 }
 
+/// V3-19：把 HDR 展开的扩展线性浮点样本规范化为工作图。
+///
+/// 展开结果已经是目标线性 sRGB 的工作白归一尺度，不再做 ICC 转换；
+/// 方向只应用一次（与 SDR 路径同一 `AppliedBy::Pending` 语义）。
+/// # Errors
+/// 展开失败、尺寸与探测不符、方向非法或超预算时报错。
+fn normalize_hdr(
+    source: &SourceRef,
+    bytes: &VerifiedBytes,
+    limits: &Limits,
+) -> Result<WorkingImage, IoError> {
+    if let OrientationState::Illegal(_) = source.orientation {
+        return Err(IoError::with_note(
+            Stage::Geometry,
+            IoErrorCode::InvalidOrientation,
+            "显式非法方向值",
+        ));
+    }
+    let (w, h, samples) = decode_hdr_float_platform(bytes.bytes(), limits)?;
+    if (w, h) != source.stored_size {
+        return Err(IoError::with_note(
+            Stage::Decode,
+            IoErrorCode::Corrupt,
+            "HDR 展开尺寸与探测尺寸不符",
+        ));
+    }
+    let rotation = match (source.orientation, source.orientation_applied_by) {
+        (OrientationState::Declared(o), AppliedBy::Pending) if o != Orientation::Normal => Some(o),
+        _ => None,
+    };
+    let (cw, ch) = rotation.map_or((w, h), |orientation| orientation.oriented_size(w, h));
+    let mut work = WorkingImage::with_limits(cw, ch, limits.max_pixels)
+        .map_err(|_| IoError::new(Stage::Budget, IoErrorCode::MemoryBudget))?;
+    let out = work.as_slice_mut();
+    match rotation {
+        Some(orientation) => {
+            for canonical_y in 0..ch {
+                for canonical_x in 0..cw {
+                    let (sx, sy) =
+                        orientation.canonical_to_stored(canonical_x, canonical_y, cw, ch);
+                    let src = (sy as usize * w as usize + sx as usize) * SAMPLES;
+                    let dst = (canonical_y as usize * cw as usize + canonical_x as usize) * SAMPLES;
+                    out[dst..dst + SAMPLES].copy_from_slice(&samples[src..src + SAMPLES]);
+                }
+            }
+        }
+        None => out.copy_from_slice(&samples),
+    }
+    drop(samples);
+    work.normalize_fully_transparent();
+    Ok(work)
+}
+
 /// [`normalize`] 的预算显式版：RAW 的 300 MiB 级工作缓冲必须按调用方上限收账（V17、5.5）。
 ///
 /// # Errors
@@ -859,6 +949,14 @@ pub fn normalize_with(
     }
     if source.container.is_raw() {
         return develop_raw_with(source, bytes, limits, RawSettings::default());
+    }
+    // V3-19：可展开的 HDR 源走系统展开路径，直接得到扩展线性工作图；
+    // 超白与负通道原样保留，不走 SDR 的 RGBA16→ICC 转换。屏幕能力不参与这里。
+    if source.is_hdr()
+        && source.hdr.as_ref().is_some_and(|h| h.expandable)
+        && source.container == Container::Heic
+    {
+        return normalize_hdr(source, bytes, limits);
     }
     if source.container == Container::Tiff
         && let Some(work) = striped_rgb16_tiff(source, bytes, limits)?
@@ -993,6 +1091,7 @@ pub fn snapshot_for(
         sampled_repairs: None,
         portrait: None,
         refine: None,
+        hdr: None,
         repair_spots: Vec::new(),
         source: lumicraft_core::SourceIdentity::new(source.identity.as_hex()),
         source_kind: source.source_kind(),
@@ -1011,7 +1110,12 @@ pub fn snapshot_for(
         versions: lumicraft_core::ImageVersions {
             engine: lumicraft_core::ENGINE_VERSION.to_string(),
             // V3-03/3.2：手动指定的输入配置进入解释版本，因而进入成像身份与底图缓存键。
-            source_interpretation: source.interpretation_version(),
+            // V3-19：HDR 分支后缀同样进入，保证展开结果与 SDR 底图互不复用缓存。
+            source_interpretation: format!(
+                "{}{}",
+                source.interpretation_version(),
+                source.hdr_interpretation_suffix()
+            ),
             raw_mapping: source.versions.raw_mapping.clone(),
             codec_policy: CODEC_POLICY_VERSION.to_string(),
         },
@@ -1050,6 +1154,8 @@ pub fn snapshot_with_document(
     snapshot.portrait.clone_from(&document.portrait);
     // V3-17：形变段随确认文档进快照；预览与导出共用同一份位移场配方。
     snapshot.refine.clone_from(&document.refine);
+    // V3-19：HDR 段随确认文档进快照；预览与导出共用同一份解释与高光配方。
+    snapshot.hdr.clone_from(&document.hdr);
     snapshot.curves = document.curves.clone();
     snapshot.color_mix = document.color_mix;
     // C13：本地 LUT 槽随确认文档一起进快照；资源本体由服务按引用另行绑定。

@@ -98,6 +98,32 @@ pub fn to_display_p3_8(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
     })
 }
 
+/// V3-19：HDR 版本转 SDR 成片。先按亮度软肩把超白压入 SDR，再在目标线性空间
+/// 收敛越界色，最后编码。普通 SDR 版本走 [`to_srgb8`]，逐字节不变。
+///
+/// 亮度软肩以工作图线性 `Y` 判定（与设计 §3 的 `K=0.75,H=1` 一致），
+/// 三通道按 `Y′/Y` 同比例缩放，保持色度；目标通道范围内 `gamut_map` 消除负通道。
+/// 白底/白水印由调用方在映射后的目标线性空间以参考白 1.0 单独合成（R3）。
+#[must_use]
+pub fn to_sdr8_from_hdr(image: &WorkingImage, alpha: AlphaHandling) -> Srgb8 {
+    encode_rgba8(image, alpha, |rgb| {
+        let y = lumicraft_core::hdr_luma(&rgb);
+        let mapped_y = lumicraft_core::sdr_shoulder(y);
+        let scale = if y > 0.0 && (y - mapped_y).abs() > 1e-6 {
+            mapped_y / y
+        } else {
+            1.0
+        };
+        let scaled = [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale];
+        let bounded = lumicraft_core::gamut_map(&scaled, 1.0);
+        [
+            encode_u8(bounded[0]),
+            encode_u8(bounded[1]),
+            encode_u8(bounded[2]),
+        ]
+    })
+}
+
 /// 参数化 RGB 转换的 8-bit RGBA 编码：限幅只发生在 `encode_rgb` 内。
 ///
 /// `to_srgb8` 与 `to_display_p3_8` 共用这一份实现，保证两目标的并行、padding 跳过、
@@ -1341,5 +1367,54 @@ mod v303_p3_frame_tests {
             off += 12 + len;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod v319_hdr_sdr_output_tests {
+    #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+
+    use super::*;
+
+    fn ramp() -> WorkingImage {
+        let mut img = WorkingImage::zeros(4, 1).unwrap();
+        let levels = [0.5f32, 1.0, 2.0, 4.0];
+        for (x, &v) in levels.iter().enumerate() {
+            img.set_pixel(x as u32, 0, [v, v, v, 1.0]);
+        }
+        img
+    }
+
+    fn red_at(p: &Srgb8, x: usize) -> u8 {
+        p.rgba[x * 4]
+    }
+
+    #[test]
+    fn hdr_to_sdr_compresses_superwhite_but_keeps_it_distinguishable() {
+        let img = ramp();
+        let out = to_sdr8_from_hdr(&img, AlphaHandling::Keep);
+        // 普通亮度段与工作白按原有 sRGB 编码
+        assert_eq!(
+            red_at(&out, 0),
+            red_at(&to_srgb8(&img, AlphaHandling::Keep), 0)
+        );
+        // 超白被压入 [0,1]，但仍单调递增可区分
+        assert!(
+            red_at(&out, 1) < 255,
+            "工作白经肩部不应满白: {}",
+            red_at(&out, 1)
+        );
+        assert!(red_at(&out, 2) > red_at(&out, 1));
+        assert!(red_at(&out, 3) > red_at(&out, 2));
+    }
+
+    #[test]
+    fn hdr_to_sdr_eliminates_negative_channels() {
+        let mut img = WorkingImage::zeros(1, 1).unwrap();
+        img.set_pixel(0, 0, [-0.3, 0.5, 0.8, 1.0]);
+        let out = to_sdr8_from_hdr(&img, AlphaHandling::Keep);
+        // 负通道被收敛到 0，不产生回绕的亮红
+        assert!(out.rgba[0] < 16, "负通道应为近黑: {}", out.rgba[0]);
+        assert!(out.rgba[1] > out.rgba[0]);
     }
 }

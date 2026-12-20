@@ -681,6 +681,7 @@ fn v304_raw_develop_segment_flows_from_snapshot_to_backend_spec() {
         sampled_repairs: None,
         portrait: None,
         refine: None,
+        hdr: None,
         source: SourceIdentity::new("a".repeat(64)),
         source_kind: lumicraft_core::SourceKind::Raw,
         params: ParamSet::new(),
@@ -730,6 +731,7 @@ fn v3_07_snapshot_with_document_carries_frame_extras() {
         raw: None,
         versions: versions(),
         input_profile: None,
+        hdr: None,
     };
     let extras = FrameExtras {
         flip_h: true,
@@ -767,6 +769,7 @@ fn v3_08_snapshot_with_document_carries_light_color() {
         raw: None,
         versions: versions(),
         input_profile: None,
+        hdr: None,
     };
     let mut grading = ColorGrading::default();
     grading.shadows.hue_shift = 20;
@@ -790,4 +793,44 @@ fn v3_08_snapshot_with_document_carries_light_color() {
     assert!(snap_plain.light_color.is_none());
     // 但成像身份必须区分光色。
     assert_ne!(snap.imaging_id(), snap_plain.imaging_id());
+}
+
+#[test]
+#[ignore = "需要本机许可 HDR HEIC 样片（不入库）"]
+fn v319_inspect_and_normalize_heic_full_hdr_path() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("repo root");
+    let bytes =
+        std::fs::read(root.join("datasets/heic-samples/IMG_1054.HEIC")).expect("本机 HDR 样片缺失");
+    let v = verified(bytes);
+    let src = inspect(&v, &Limits::default()).expect("inspect 失败");
+    assert!(src.is_hdr(), "应探为 HDR 源");
+    assert_eq!(
+        src.hdr.as_ref().unwrap().branch,
+        lumicraft_core::HdrBranch::AppleGainMap
+    );
+    // HDR 解释后缀进入快照解释版本，保证不与 SDR 底图复用缓存。
+    assert!(src.hdr_interpretation_suffix().contains("hdr-"));
+
+    let work = normalize(&src, &v).expect("HDR normalize 失败");
+    assert_eq!((work.width(), work.height()), src.effective_size);
+    let mut max_v = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    for &sample in work.as_slice() {
+        if sample.is_finite() {
+            max_v = max_v.max(sample);
+            min_v = min_v.min(sample);
+        }
+    }
+    assert!(max_v > 1.0, "工作图必须保留超白: {max_v}");
+    assert!(min_v < 0.0, "工作图必须保留负通道: {min_v}");
+
+    // 同一字节按 SDR 解释（清掉 hdr）应得到完全不同的底图：显影键必须不同。
+    let mut ordinary_source = src.clone();
+    ordinary_source.hdr = None;
+    let hdr_snapshot = snapshot_for(&src, lumicraft_core::ParamSet::default(), 1);
+    let sdr_snapshot = snapshot_for(&ordinary_source, lumicraft_core::ParamSet::default(), 1);
+    assert_ne!(hdr_snapshot.develop_key(), sdr_snapshot.develop_key());
 }

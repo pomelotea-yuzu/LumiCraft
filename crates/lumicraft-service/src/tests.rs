@@ -798,6 +798,7 @@ mod c31_tiled_tests {
             sampled_repairs: None,
             portrait: None,
             refine: None,
+            hdr: None,
             source: lumicraft_core::SourceIdentity::new("c".repeat(64)),
             source_kind: lumicraft_core::SourceKind::Ordinary,
             params: Default::default(),

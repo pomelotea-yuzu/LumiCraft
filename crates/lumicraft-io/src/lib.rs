@@ -43,6 +43,9 @@ pub mod webp_encode;
 pub mod bitmap_encode_apple;
 #[cfg(target_os = "macos")]
 pub mod heic_apple;
+#[cfg(target_os = "macos")]
+/// V3-19 · 10 位 BT.2020 PQ HEIC 成片写入。
+pub mod heif10_apple;
 
 #[cfg(target_os = "macos")]
 pub use bitmap_encode_apple::encode_heic_avif;
@@ -59,10 +62,12 @@ pub use encode::encode_8bit;
 pub use error::{IoError, IoErrorCode, Stage, classify_open_error};
 #[cfg(target_os = "macos")]
 pub use heic_apple::{
-    AppleBitmapReader, AppleHeicReader, BitmapDecodeOutput, BitmapProbeInfo, HeicDecodeOutput,
-    HeicProbeInfo,
+    AppleBitmapReader, AppleHeicReader, BitmapDecodeOutput, BitmapProbeInfo, HdrFloatOutput,
+    HeicDecodeOutput, HeicProbeInfo,
 };
 pub use heif::{HeicInfo, HeicVerdict};
+#[cfg(target_os = "macos")]
+pub use heif10_apple::{HdrFloatPixels, can_encode_heif10, encode_heif10};
 pub use icc::{RgbProfile, display_p3_profile, encode_u16};
 pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
 pub use lut::{
@@ -73,7 +78,7 @@ pub use output::{
     AlphaHandling, JPEG_QUALITY, PNG_STREAM_BYTES, PNG_ZLIB_LEVEL, PngRowWriter, Rgba16, Srgb8,
     encode_alpha, encode_jpeg, encode_jpeg_rgb, encode_jpeg_rgb_with, encode_jpeg_with, encode_png,
     encode_png_with, jpeg_settings, png_settings, to_display_p3_8, to_rgba16_p3, to_rgba16_srgb,
-    to_srgb8,
+    to_sdr8_from_hdr, to_srgb8,
 };
 pub use output_spec::{
     Background, CodecCapability, ColorDepth, EncodeFormat, EncodeSpec, OUTPUT_RULE_VERSION,
@@ -91,7 +96,8 @@ pub use raw::{
 pub use regress::Report as RegressionReport;
 pub use regress::Report;
 pub use source::{
-    AppliedBy, ColorInfo, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags,
+    AppliedBy, ColorInfo, ColorLabel, HdrDetection, OrientationState, RawInfo, SourceRef,
+    VersionTags,
 };
 pub use thumbnail::{THUMBNAIL_MAX_EDGE, thumbnail_png, thumbnail_png_from_verified};
 pub use tiff_encode::{encode_tiff_8, encode_tiff_16};
