@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（暂无。下一个 Change 待讨论后从[阶段三规划](../../docs/engineering/v3-change-plan.md#阶段三-局部与人像)中确定。）
+- [V3-18 · 六种格式与输出预览](2026-12-20-expand-sdr-export/proposal.md) · 在现有导出队列中补齐 TIFF、HEIC、WebP、AVIF，按目标尺寸和 SDR 色彩逐项预览，保存常用设置并按确认规格继续出片。
 
 ## 已归档
 

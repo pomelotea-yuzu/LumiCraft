@@ -16,6 +16,7 @@ sha2 = "0.11"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 tiff = { version = "0.11.3", default-features = false }
+webp = "0.3"
 
 # RAW 显影后端（D18）：Apple 框架只允许在 macOS 侧编译并链接。
 # 非 macOS 构建既不引入这些依赖，也不会看到任何 Apple 符号（任务 3.1）。
@@ -28,6 +29,8 @@ objc2-image-io = { version = "0.3", default-features = false, features = [
   "objc2-core-graphics",
   "CGImageSource",
   "CGImageProperties",
+  # V3-18: HEIC/AVIF 成片写入走 CGImageDestination（系统 Image I/O）。
+  "CGImageDestination",
 ] }
 objc2-core-image = { version = "0.3", default-features = false, features = [
   "std",

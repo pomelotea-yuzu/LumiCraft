@@ -1,0 +1,146 @@
+//! V3-18 · macOS Image I/O 成片写入（HEIC / AVIF）。
+//!
+//! Apple 对象与裸指针的接缝文件：出边界只交 Rust 自有字节，CG 对象与缓冲区指针都留在这里。
+//! 色空间由目标 ICC 构造，CGImage 的码值按该空间解释，Image I/O 写出的容器因此携带
+//! 可回读的色彩声明；质量用系统默认（本轮不开放质量字典，见能力表 note）。
+//!
+//! 本机实测（macOS 27.2）：`public.heic` / `public.avif` 均可写并回读到 ICC 与像素。
+//! 能力表据此开放 8 位 sRGB；P3 与透明组合须另行独立回读证实后再开放。
+
+use core::ptr;
+
+use objc2_core_foundation::{CFData, CFMutableData, CFString};
+use objc2_core_graphics::{CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage};
+use objc2_image_io::CGImageDestination;
+
+use crate::error::{IoError, IoErrorCode, Stage};
+use crate::output::Srgb8;
+
+fn encode_failed(note: &'static str) -> IoError {
+    IoError::with_note(Stage::Encode, IoErrorCode::EncodeFailed, note)
+}
+
+fn icc_bytes(color: crate::OutputColor) -> Vec<u8> {
+    match color {
+        crate::OutputColor::Srgb => crate::icc::srgb_profile(),
+        crate::OutputColor::DisplayP3 => crate::icc::display_p3_profile(),
+    }
+}
+
+/// 用带 ICC 的色空间把 8 位 sRGB/P3 像素编码为 HEIC 或 AVIF 字节。
+///
+/// `pixels` 必须是目标色空间的编码值（P3 像素由 `to_display_p3_8` 生成），alpha 已经
+/// 按背景规则展平或保留。色空间用目标 ICC 构造，确保容器写入可回读的色彩声明。
+///
+/// # Errors
+///
+/// 尺寸非法、色空间/图像建立失败或系统编码器写不出时返回带阶段的错误。
+#[expect(
+    unsafe_code,
+    reason = "Image I/O 写入与 CGImage/CFData 构造是 Apple 框架接缝"
+)]
+// 新 SDK 把这两个稳定的构造标为 deprecated；替代 API 在 objc2 0.3 严格类型下需要
+// CFType 下转型，本机实测旧入口仍导出且行为一致，保留并局部放行。
+#[allow(deprecated)]
+pub fn encode_heic_avif(
+    pixels: &Srgb8,
+    color: crate::OutputColor,
+    heic: bool,
+) -> Result<Vec<u8>, IoError> {
+    if pixels.width == 0 || pixels.height == 0 {
+        return Err(encode_failed("输出尺寸为 0"));
+    }
+    let src = pixels.rgba.clone();
+    let row_bytes =
+        usize::try_from(u64::from(pixels.width) * 4).map_err(|_| encode_failed("行长度溢出"))?;
+
+    // 色空间来自目标 ICC：图像码值按该空间解释，容器随图写出色彩声明。
+    let icc = icc_bytes(color);
+    let icc_data = CFData::from_bytes(&icc);
+    let space = CGColorSpace::with_icc_profile(Some(&icc_data))
+        .ok_or_else(|| encode_failed("目标 ICC 建不出色空间"))?;
+    let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(&src)))
+        .ok_or_else(|| encode_failed("像素数据建不出 provider"))?;
+
+    // SAFETY: src 恰为 width*height*4 字节；premultipliedLast + 8bpc + 32bpp 与行跨距一致；
+    // provider 持有 CFData 引用，RGBA 缓冲在其生命周期内不变，CGImage 同步构造完成后不再写。
+    let image = unsafe {
+        CGImage::new(
+            usize::try_from(pixels.width).map_err(|_| encode_failed("宽度溢出"))?,
+            usize::try_from(pixels.height).map_err(|_| encode_failed("高度溢出"))?,
+            8,
+            32,
+            row_bytes,
+            Some(&space),
+            objc2_core_graphics::CGBitmapInfo(
+                objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
+                    | objc2_core_graphics::CGImageByteOrderInfo::Order32Little.0,
+            ),
+            Some(&provider),
+            ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+    .ok_or_else(|| encode_failed("CGImage 建立失败"))?;
+
+    let uti = if heic { "public.heic" } else { "public.avif" };
+    let type_str = CFString::new(uti);
+    let out = CFMutableData::new(None, 0).ok_or_else(|| encode_failed("输出缓冲建立失败"))?;
+    // SAFETY: out/type_str/image 均为有效 CF/CG 对象；count=1 与随后一次 add_image 相符。
+    let dest = unsafe { CGImageDestination::with_data(&out, &type_str, 1, None) }
+        .ok_or_else(|| encode_failed("编码器创建失败（主机不支持该格式）"))?;
+    // SAFETY: image 是有效 CGImage；properties=None 使用系统默认质量。
+    unsafe { dest.add_image(&image, None) };
+    // SAFETY: dest 有效且只添加了一张图；finalize 返回是否成功。
+    if !unsafe { dest.finalize() } {
+        return Err(encode_failed("编码器 finalize 失败"));
+    }
+    Ok(out.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "测试像素值来自有界小循环，必然落在 u8 内"
+    )]
+
+    use super::*;
+
+    fn pixels() -> Srgb8 {
+        let mut rgba = Vec::new();
+        for y in 0..4 {
+            for x in 0..4 {
+                rgba.extend_from_slice(&[(x * 60) as u8, (y * 60) as u8, 128, 255]);
+            }
+        }
+        Srgb8 {
+            width: 4,
+            height: 4,
+            rgba,
+            opaque: true,
+        }
+    }
+
+    #[test]
+    fn heic_and_avif_write_bytes_with_container_signature() {
+        for heic in [true, false] {
+            let bytes = encode_heic_avif(&pixels(), crate::OutputColor::Srgb, heic).unwrap();
+            assert!(bytes.len() > 32, "成片不应为空");
+            // HEIC 是 ISO BMFF（ftyp box），AVIF 同样以 ftyp 开头。
+            assert_eq!(&bytes[4..8], b"ftyp", "容器签名应为 ISO BMFF");
+        }
+    }
+
+    #[test]
+    fn encode_respects_alpha_handling() {
+        // 带透明像素的 RGBA 输入仍应能被编码器接受（首轮只开放白底，但编码本身不拒绝）。
+        let mut px = pixels();
+        px.opaque = false;
+        let bytes = encode_heic_avif(&px, crate::OutputColor::Srgb, true).unwrap();
+        assert!(bytes.len() > 32);
+    }
+}

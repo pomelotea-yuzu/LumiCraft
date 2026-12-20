@@ -471,6 +471,31 @@ pub fn encode_u8(linear: f32) -> u8 {
     }
 }
 
+/// 线性值 → 16-bit 码值。与 `encode_u8` 同源，只把满量程从 255 换成 65535。
+///
+/// 供 TIFF／PNG 16 位成片直接从高精度工作结果量化，不借道已经截断的 8 位像素。
+#[must_use]
+pub fn encode_u16(linear: f32) -> u16 {
+    let scaled = (srgb_inverse(linear) * 65535.0 + 0.5)
+        .clamp(0.0, 65535.0)
+        .floor();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        scaled as u16
+    }
+}
+
+/// f32 → ICC s15Fixed16 的整数表示（不是 f32 的 IEEE 位模式）。
+fn s15fixed16(v: f32) -> i32 {
+    let scaled = (v * 65_536.0)
+        .round()
+        .clamp(-2_147_483_648.0, 2_147_483_647.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        scaled as i32
+    }
+}
+
 /// s15Fixed16 编码。数值先落到 `i32` 再拆字节——直接写浮点字节会得到完全不同的数。
 fn put_fixed15(out: &mut Vec<u8>, v: f64) {
     let scaled = (v * 65_536.0).round();
@@ -619,6 +644,69 @@ pub fn srgb_profile() -> Vec<u8> {
     out.extend_from_slice(&body);
     debug_assert_eq!(out.len(), total, "profile 头部声明尺寸与实际不一致");
     out
+}
+
+/// 自撰 Display P3 ICC profile（V3-18 输出目标）。
+///
+/// 只使用公开标准里的 Display P3 原色、D65 白点与 sRGB 形状 TRC 常数，不复制任何
+/// 第三方 profile 字节（红线：自研或明确可授权）。矩阵与内置 [`RgbProfile::display_p3`]
+/// 同源，`para` 曲线的五个参数与 sRGB TRC 一致，因而自家解析器与独立解码器读回的配置
+/// 都指向同一色彩空间。用于 PNG `iCCP`、JPEG/TIFF `ICC_PROFILE` 与 WebP `ICCP`。
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "profile 偏移与尺寸都在 usize 可表达范围内，写进 u32 字段时必然装得下"
+)]
+pub fn display_p3_profile() -> Vec<u8> {
+    let cols: [([u8; 4], [f32; 3]); 4] = [
+        (*b"rXYZ", [0.515_121, 0.241_196, -0.001_053]),
+        (*b"gXYZ", [0.291_977, 0.692_245, 0.041_885]),
+        (*b"bXYZ", [0.157_104, 0.066_574, 0.784_073]),
+        (*b"wtpt", [0.964_188, 1.0, 0.824_890]),
+    ];
+    let trcs: [[u8; 4]; 3] = [*b"rTRC", *b"gTRC", *b"bTRC"];
+    let mut sigs: Vec<[u8; 4]> = cols.iter().map(|c| c.0).collect();
+    sigs.extend(trcs);
+    let n = sigs.len();
+    let data_start = 128 + 4 + 12 * n;
+    let xyz_size = 20usize;
+    let para_size = 32usize;
+    let total = data_start + xyz_size * 4 + para_size * 3;
+    let mut d = vec![0u8; total];
+    d[0..4].copy_from_slice(&(total as u32).to_be_bytes());
+    d[8] = 4;
+    d[12..16].copy_from_slice(b"mntr");
+    d[16..20].copy_from_slice(b"RGB ");
+    d[20..24].copy_from_slice(b"XYZ ");
+    d[36..40].copy_from_slice(b"acsp");
+    d[128..132].copy_from_slice(&(n as u32).to_be_bytes());
+    let mut off = data_start;
+    for (i, sig) in sigs.iter().copied().enumerate() {
+        let is_xyz = sig.ends_with(b"XYZ") || sig == *b"wtpt";
+        let size = if is_xyz { xyz_size } else { para_size };
+        let base = 132 + i * 12;
+        d[base..base + 4].copy_from_slice(&sig);
+        d[base + 4..base + 8].copy_from_slice(&(off as u32).to_be_bytes());
+        d[base + 8..base + 12].copy_from_slice(&(size as u32).to_be_bytes());
+        if is_xyz {
+            d[off..off + 4].copy_from_slice(b"XYZ ");
+            let vals = cols.iter().find(|c| c.0 == sig).map_or([0.0; 3], |c| c.1);
+            for (j, v) in vals.iter().enumerate() {
+                d[off + 8 + j * 4..off + 12 + j * 4].copy_from_slice(&s15fixed16(*v).to_be_bytes());
+            }
+        } else {
+            d[off..off + 4].copy_from_slice(b"para");
+            d[off + 8..off + 10].copy_from_slice(&5u16.to_be_bytes());
+            // g, a, b, c, d：与 sRGB 分段曲线同一组参数
+            let params = [2.4_f32, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045];
+            for (j, v) in params.iter().enumerate() {
+                d[off + 12 + j * 4..off + 16 + j * 4]
+                    .copy_from_slice(&s15fixed16(*v).to_be_bytes());
+            }
+        }
+        off += size;
+    }
+    d
 }
 
 #[cfg(test)]
@@ -792,6 +880,48 @@ mod tests {
                     "码值 {src:?} 通道 {ch}: 内建 {b:?} vs 已发布 {a:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn v318_display_p3_profile_parses_and_matches_published() {
+        // V3-18 写出的 P3 profile 必须能被自家严格解析器收下，且与独立构造的
+        // 已发布常量逐码值等价；否则输出声明与解析解释会指向不同色彩空间。
+        let bytes = display_p3_profile();
+        assert_eq!(
+            bytes.len(),
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+        );
+        let produced = RgbProfile::parse(&bytes).expect("生产 P3 profile 应能解析");
+        let published = RgbProfile::parse(&p3_like_profile()).unwrap();
+        for src in [
+            [124u8, 240, 244],
+            [248, 244, 100],
+            [0, 0, 0],
+            [255, 255, 255],
+        ] {
+            let a = published.code8_to_linear_srgb(src);
+            let b = produced.code8_to_linear_srgb(src);
+            for ch in 0..3 {
+                assert!(
+                    (a[ch] - b[ch]).abs() < 2e-4,
+                    "码值 {src:?} 通道 {ch}: 生产 {b:?} vs 已发布 {a:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v318_encode_u16_matches_u8_at_full_scale() {
+        assert_eq!(encode_u16(0.0), 0);
+        assert_eq!(encode_u16(1.0), 65535);
+        assert_eq!(encode_u16(-1.0), 0);
+        assert_eq!(encode_u16(2.0), 65535);
+        // 16 位高字节与 8 位量化一致（半值取舍差异至多 1 个 8 位码值）。
+        for linear in [0.0, 0.003, 0.04, 0.18, 0.5, 0.9, 1.0] {
+            let hi = u16::from(encode_u8(linear));
+            let u16_hi = encode_u16(linear) / 257;
+            assert!(hi.abs_diff(u16_hi) <= 1, "linear={linear}");
         }
     }
 

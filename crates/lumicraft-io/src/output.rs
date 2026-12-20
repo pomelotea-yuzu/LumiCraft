@@ -18,8 +18,9 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use lumicraft_core::work::{SAMPLES_PER_PIXEL, WorkingImage};
 
+use crate::OutputColor;
 use crate::error::{IoError, IoErrorCode, Stage};
-use crate::icc::{encode_u8, srgb_profile};
+use crate::icc::{display_p3_profile, encode_u8, srgb_profile};
 
 /// 本切片固定的 JPEG 质量（选型 §6）。不做设置面板，值变了要评审并记进报告。
 pub const JPEG_QUALITY: u8 = 92;
@@ -183,6 +184,91 @@ fn encode_rgba8(
     }
 }
 
+/// 16-bit RGBA 成品像素。16 位成片直接从高精度工作图量化，不借道 8 位（V3-18）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rgba16 {
+    pub width: u32,
+    pub height: u32,
+    /// 紧凑 RGBA，每像素 4 个 u16（native 序，交给编码器转字节序）。
+    pub rgba: Vec<u16>,
+    /// 全部像素 alpha=65535。
+    pub opaque: bool,
+}
+
+/// 从扩展线性工作图生成 16-bit RGBA 像素，按目标色域选择量化曲线。
+///
+/// `encode_rgb` 接收线性目标色域分量并返回三通道 16 位码值；alpha 独立线性量化，
+/// 不套颜色曲线。alpha 处理与 [`encode_rgba8`] 逐项对应，保证 8/16 位同源。
+fn encode_rgba16(
+    image: &WorkingImage,
+    alpha_handling: AlphaHandling,
+    encode_rgb: impl Fn([f32; 3]) -> [u16; 3] + Sync,
+) -> Rgba16 {
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let row_samples = width * SAMPLES_PER_PIXEL;
+    let mut rgba = vec![0u16; row_samples * height];
+    let opaque = AtomicBool::new(true);
+    let data = image.as_slice();
+    let stride = image.stride();
+    for (y, chunk) in (0..height).zip(rgba.chunks_exact_mut(row_samples)) {
+        let row = &data[y * stride..y * stride + row_samples];
+        for (px, enc) in row
+            .chunks(SAMPLES_PER_PIXEL)
+            .zip(chunk.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = px[3].clamp(0.0, 1.0);
+            let flat = 1.0 - a;
+            let (red, green, blue, out_alpha) = match alpha_handling {
+                AlphaHandling::Keep if a == 0.0 => (0.0, 0.0, 0.0, 0.0),
+                AlphaHandling::Keep => (px[0], px[1], px[2], a),
+                AlphaHandling::FlattenOnLinearWhite => {
+                    (px[0] * a + flat, px[1] * a + flat, px[2] * a + flat, 1.0)
+                }
+            };
+            let encoded = encode_rgb([red, green, blue]);
+            enc[0] = encoded[0];
+            enc[1] = encoded[1];
+            enc[2] = encoded[2];
+            enc[3] = crate::icc::encode_u16(out_alpha);
+            if enc[3] != 65535 {
+                opaque.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    Rgba16 {
+        width: image.width(),
+        height: image.height(),
+        rgba,
+        opaque: opaque.load(Ordering::Relaxed),
+    }
+}
+
+/// 16-bit sRGB 成片像素（供 TIFF／PNG 16 位）。
+#[must_use]
+pub fn to_rgba16_srgb(image: &WorkingImage, alpha: AlphaHandling) -> Rgba16 {
+    encode_rgba16(image, alpha, |rgb| {
+        [
+            crate::icc::encode_u16(rgb[0]),
+            crate::icc::encode_u16(rgb[1]),
+            crate::icc::encode_u16(rgb[2]),
+        ]
+    })
+}
+
+/// 16-bit Display P3 成片像素：从高精度工作结果直接转换，不借道 sRGB8。
+#[must_use]
+pub fn to_rgba16_p3(image: &WorkingImage, alpha: AlphaHandling) -> Rgba16 {
+    encode_rgba16(image, alpha, |rgb| {
+        let p3 = crate::icc::linear_srgb_to_linear_p3(rgb);
+        [
+            crate::icc::encode_u16(p3[0]),
+            crate::icc::encode_u16(p3[1]),
+            crate::icc::encode_u16(p3[2]),
+        ]
+    })
+}
+
 /// PNG 的固定设置，供测试与报告核对（选型 §6）。
 #[must_use]
 pub fn png_settings() -> Vec<(&'static str, String)> {
@@ -215,6 +301,26 @@ pub fn jpeg_settings() -> Vec<(&'static str, String)> {
 ///
 /// 尺寸非法或压缩失败。
 pub fn encode_png(pixels: &Srgb8) -> Result<Vec<u8>, IoError> {
+    encode_png_with(pixels, OutputColor::Srgb, PNG_ZLIB_LEVEL)
+}
+
+/// 按目标色与压缩级别编码 8 位 PNG（V3-18）。
+///
+/// sRGB 沿用既有 `sRGB`/`gAMA`/`cHRM` 块；Display P3 写 `iCCP` 块（zlib 压缩的
+/// profile）。`pixels` 的码值须已按 `color` 编码（P3 用 [`to_display_p3_8`]）。
+/// 默认调用 [`encode_png`] 保持旧行为。
+///
+/// # Errors
+///
+/// 尺寸非法、压缩级别越界或压缩失败。
+pub fn encode_png_with(
+    pixels: &Srgb8,
+    color: OutputColor,
+    zlib_level: u8,
+) -> Result<Vec<u8>, IoError> {
+    if zlib_level > 9 {
+        return Err(encode_failed("PNG 压缩级别越界"));
+    }
     if pixels.width == 0 || pixels.height == 0 {
         return Err(IoError::with_note(
             Stage::Encode,
@@ -254,7 +360,7 @@ pub fn encode_png(pixels: &Srgb8) -> Result<Vec<u8>, IoError> {
         prev = line.to_vec();
     }
 
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(u32::from(PNG_ZLIB_LEVEL)));
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(u32::from(zlib_level)));
     encoder
         .write_all(&filtered)
         .map_err(|_| encode_failed("zlib 写入失败"))?;
@@ -273,9 +379,30 @@ pub fn encode_png(pixels: &Srgb8) -> Result<Vec<u8>, IoError> {
     ihdr.push(0); // filter method
     ihdr.push(0); // interlace: none
     write_chunk(&mut out, *b"IHDR", &ihdr);
-    write_chunk(&mut out, *b"sRGB", &[1u8]); // 相对色度
-    write_chunk(&mut out, *b"gAMA", &45_454u32.to_be_bytes()); // 1/2.2 的精确整数形式
-    write_chunk(&mut out, *b"cHRM", &srgb_chrm());
+    match color {
+        OutputColor::Srgb => {
+            write_chunk(&mut out, *b"sRGB", &[1u8]); // 相对色度
+            write_chunk(&mut out, *b"gAMA", &45_454u32.to_be_bytes());
+            write_chunk(&mut out, *b"cHRM", &srgb_chrm());
+        }
+        OutputColor::DisplayP3 => {
+            // iCCP = profile name + NUL + 压缩方法(0) + zlib(profile)。
+            let profile = display_p3_profile();
+            let mut compressed =
+                ZlibEncoder::new(Vec::new(), Compression::new(u32::from(zlib_level)));
+            compressed
+                .write_all(&profile)
+                .map_err(|_| encode_failed("iCCP 压缩失败"))?;
+            let packed = compressed
+                .finish()
+                .map_err(|_| encode_failed("iCCP 收尾失败"))?;
+            let mut iccp = Vec::with_capacity(16 + packed.len());
+            iccp.extend_from_slice(b"Display P3\0");
+            iccp.push(0); // 压缩方法 0 = deflate
+            iccp.extend_from_slice(&packed);
+            write_chunk(&mut out, *b"iCCP", &iccp);
+        }
+    }
     write_chunk(&mut out, *b"IDAT", &idat);
     write_chunk(&mut out, *b"IEND", &[]);
     Ok(out)
@@ -605,12 +732,47 @@ pub fn encode_jpeg(pixels: &Srgb8) -> Result<Vec<u8>, IoError> {
     encode_jpeg_rgb(pixels.width, pixels.height, &pixels.rgb())
 }
 
+/// 按目标色与质量编码 JPEG（V3-18）。
+///
+/// `pixels` 的码值必须已按 `color` 编码（P3 用 [`to_display_p3_8`] 生成）；本函数只按
+/// 目标色写对应的 APP2 ICC profile，并按 `quality`（0..=100）调质量。默认调用
+/// [`encode_jpeg`] 保持旧行为（sRGB、质量 [`JPEG_QUALITY`]）。
+///
+/// # Errors
+///
+/// 尺寸非法、缓冲长度不符或编码失败。
+pub fn encode_jpeg_with(
+    pixels: &Srgb8,
+    color: OutputColor,
+    quality: u8,
+) -> Result<Vec<u8>, IoError> {
+    encode_jpeg_rgb_with(pixels.width, pixels.height, &pixels.rgb(), color, quality)
+}
+
 /// 用已展平的紧凑 RGB8 直接编码 JPEG（生产导出按分带填这块缓冲，不再先建 RGBA8）。
 ///
 /// # Errors
 ///
 /// 尺寸非法、缓冲长度不符或编码失败。
 pub fn encode_jpeg_rgb(width: u32, height: u32, buffer: &[u8]) -> Result<Vec<u8>, IoError> {
+    encode_jpeg_rgb_with(width, height, buffer, OutputColor::Srgb, JPEG_QUALITY)
+}
+
+/// [`encode_jpeg_rgb`] 的目标色与质量参数化版本（V3-18）。
+///
+/// # Errors
+///
+/// 尺寸非法、缓冲长度不符、质量越界或编码失败。
+pub fn encode_jpeg_rgb_with(
+    width: u32,
+    height: u32,
+    buffer: &[u8],
+    color: OutputColor,
+    quality: u8,
+) -> Result<Vec<u8>, IoError> {
+    if quality > 100 {
+        return Err(encode_failed("JPEG 质量越界"));
+    }
     if width == 0 || height == 0 {
         return Err(IoError::with_note(
             Stage::Encode,
@@ -628,8 +790,7 @@ pub fn encode_jpeg_rgb(width: u32, height: u32, buffer: &[u8]) -> Result<Vec<u8>
         // JPEG 没有 alpha：进来的必须已经是展平后的缓冲
         let rgb = image::RgbImage::from_raw(width, height, buffer.to_vec())
             .ok_or_else(|| encode_failed("RGB 缓冲与尺寸不符"))?;
-        let mut encoder =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
         encoder
             .encode_image(&rgb)
             .map_err(|_| encode_failed("JPEG 编码失败"))?;
@@ -637,7 +798,10 @@ pub fn encode_jpeg_rgb(width: u32, height: u32, buffer: &[u8]) -> Result<Vec<u8>
     if out.len() < 4 || out[0..2] != [0xFF, 0xD8] {
         return Err(encode_failed("编码器没有产出 SOI"));
     }
-    let profile = srgb_profile();
+    let profile = match color {
+        OutputColor::Srgb => srgb_profile(),
+        OutputColor::DisplayP3 => display_p3_profile(),
+    };
     let mut segment = Vec::with_capacity(profile.len() + 16);
     segment.extend_from_slice(b"ICC_PROFILE\0");
     segment.push(1); // 段序号
@@ -1052,6 +1216,12 @@ mod v303_tests {
 
 #[cfg(test)]
 mod v303_p3_frame_tests {
+    #![allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "测试像素来自有界小循环，必然落在 u8 内"
+    )]
+
     use super::*;
 
     /// design 的判据：Display P3 目标下可辨的两个红阶，在 sRGB 送显变换后合并。
@@ -1081,5 +1251,73 @@ mod v303_p3_frame_tests {
         // sRGB 帧下两者都限幅到满红，合并
         assert_eq!(red(&srgb, 0), 255);
         assert_eq!(red(&srgb, 1), 255);
+    }
+
+    #[test]
+    fn v318_png_p3_writes_iccp_and_default_stays_srgb() {
+        let px = Srgb8 {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
+            opaque: true,
+        };
+        let srgb = encode_png(&px).unwrap();
+        let p3 = encode_png_with(&px, OutputColor::DisplayP3, 6).unwrap();
+        assert!(contains_chunk(&srgb, *b"sRGB"));
+        assert!(!contains_chunk(&srgb, *b"iCCP"));
+        assert!(contains_chunk(&p3, *b"iCCP"), "P3 应写 iCCP 块");
+        assert!(!contains_chunk(&p3, *b"sRGB"), "P3 不应再写 sRGB 块");
+        // 独立解码应成功。
+        let img = image::load_from_memory_with_format(&p3, image::ImageFormat::Png).unwrap();
+        assert_eq!((img.width(), img.height()), (2, 1));
+    }
+
+    #[test]
+    fn v318_jpeg_quality_changes_bytes_and_p3_uses_p3_profile() {
+        let px = Srgb8 {
+            width: 4,
+            height: 4,
+            rgba: (0..16)
+                .flat_map(|i| [(i * 15) as u8, (i * 7) as u8, 100, 255])
+                .collect(),
+            opaque: true,
+        };
+        let low = encode_jpeg_with(&px, OutputColor::Srgb, 30).unwrap();
+        let high = encode_jpeg_with(&px, OutputColor::Srgb, 95).unwrap();
+        assert_ne!(low, high, "质量应改变编码结果");
+        assert!(low.len() < high.len(), "低质量成片应更小");
+        let p3 = encode_jpeg_with(&px, OutputColor::DisplayP3, 90).unwrap();
+        assert_ne!(p3, high);
+        // 默认编码仍等于 sRGB + 默认质量。
+        assert_eq!(
+            encode_jpeg(&px).unwrap(),
+            encode_jpeg_with(&px, OutputColor::Srgb, JPEG_QUALITY).unwrap()
+        );
+    }
+
+    #[test]
+    fn v318_encode_levels_out_of_range_rejected() {
+        let px = Srgb8 {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+            opaque: true,
+        };
+        assert!(encode_png_with(&px, OutputColor::Srgb, 10).is_err());
+        assert!(encode_jpeg_with(&px, OutputColor::Srgb, 101).is_err());
+    }
+
+    fn contains_chunk(bytes: &[u8], kind: [u8; 4]) -> bool {
+        let mut off = 8usize;
+        while off + 8 <= bytes.len() {
+            let len =
+                u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    as usize;
+            if bytes[off + 4..off + 8] == kind {
+                return true;
+            }
+            off += 12 + len;
+        }
+        false
     }
 }

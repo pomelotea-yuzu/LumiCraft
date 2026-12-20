@@ -486,21 +486,24 @@ fn inspect_tiff(
     if info.compression != 1 {
         return Err(unsupported("仅支持无压缩 TIFF"));
     }
-    if info.samples_per_pixel != 3 {
-        return Err(unsupported("仅支持 3 通道 RGB，不猜通道语义"));
+    // V3-18：单页无压缩 RGB(A) 的 8/16 位成片必须能在应用内重开。
+    // 3 通道＝RGB，4 通道＝RGB + 非预乘 alpha（ExtraSamples 已在编码端写出）。
+    if !matches!(info.samples_per_pixel, 3 | 4) {
+        return Err(unsupported("仅支持 3/4 通道 RGB(A)，不猜通道语义"));
     }
     if info.planar_config != 1 {
         return Err(unsupported("仅支持 chunky 排布"));
     }
-    if info.bits_per_sample.len() != 3 {
+    if info.bits_per_sample.len() != usize::from(info.samples_per_pixel) {
         return Err(IoError::with_note(
             Stage::Decode,
             IoErrorCode::Corrupt,
             "BitsPerSample 数量与通道数不符",
         ));
     }
-    if info.bits_per_sample.iter().any(|b| *b != 16) {
-        return Err(unsupported("仅支持 16 位无符号样本；不降精度接入其他位深"));
+    let depth = info.bits_per_sample[0];
+    if !matches!(depth, 8 | 16) || info.bits_per_sample.iter().any(|b| *b != depth) {
+        return Err(unsupported("仅支持各通道一致的无符号 8/16 位样本"));
     }
     if let Some(fmt) = &info.sample_format
         && fmt.iter().any(|v| *v != 1)
@@ -1309,6 +1312,10 @@ fn profile_from_bytes(bytes: &[u8], container: Container) -> Result<RgbProfile, 
             }
             out
         }
+        // V3-18/1.4：单页 TIFF 成片的 ICC 在 tag 34675，parse_tiff_image 已解出。
+        Container::Tiff => crate::tiff::parse_tiff_image(bytes)
+            .and_then(|info| info.icc)
+            .ok_or_else(|| IoError::new(Stage::Decode, IoErrorCode::Corrupt))?,
         _ => return Err(IoError::new(Stage::Decode, IoErrorCode::UnsupportedFormat)),
     };
     RgbProfile::parse(&raw)

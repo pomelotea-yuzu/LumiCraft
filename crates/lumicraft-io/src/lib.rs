@@ -17,6 +17,8 @@ pub mod icc;
 pub mod input;
 pub mod lut;
 pub mod output;
+/// V3-18 · 输出规格、编码能力表与成片尺寸求解。
+pub mod output_spec;
 pub mod probe;
 pub mod publish;
 /// C32 · 跨重启可核对的本机发布记录。
@@ -26,11 +28,20 @@ pub mod regress;
 pub mod source;
 pub mod thumbnail;
 pub mod tiff;
+/// V3-18 · 单页 TIFF 成片编码（8/16 位 RGB(A)）。
+pub mod tiff_encode;
 pub mod verify;
+/// V3-18 · WebP 成片编码（有损质量 + ICCP 色彩声明）。
+pub mod webp_encode;
 
+#[cfg(target_os = "macos")]
+/// V3-18 · macOS Image I/O 成片写入（HEIC/AVIF）。
+pub mod bitmap_encode_apple;
 #[cfg(target_os = "macos")]
 pub mod heic_apple;
 
+#[cfg(target_os = "macos")]
+pub use bitmap_encode_apple::encode_heic_avif;
 pub use declarations::{
     ColorDeclaration, JpegDeclarations, PngDeclarations, jpeg_declarations, png_declarations,
     validate_icc,
@@ -47,16 +58,22 @@ pub use heic_apple::{
     HeicProbeInfo,
 };
 pub use heif::{HeicInfo, HeicVerdict};
-pub use icc::RgbProfile;
+pub use icc::{RgbProfile, display_p3_profile, encode_u16};
 pub use input::{ContentIdentity, DEFAULT_MAX_SOURCE_BYTES, ReadOnlyInput};
 pub use lut::{
     CUBE_MAX_FILE_BYTES, CUBE_MAX_LINE_BYTES, CubeError, CubeHeader, CubeLimits, CubeReader,
     cube_sample_bytes, cube_sample_count,
 };
 pub use output::{
-    AlphaHandling, JPEG_QUALITY, PNG_STREAM_BYTES, PNG_ZLIB_LEVEL, PngRowWriter, Srgb8,
-    encode_alpha, encode_jpeg, encode_jpeg_rgb, encode_png, jpeg_settings, png_settings,
-    to_display_p3_8, to_srgb8,
+    AlphaHandling, JPEG_QUALITY, PNG_STREAM_BYTES, PNG_ZLIB_LEVEL, PngRowWriter, Rgba16, Srgb8,
+    encode_alpha, encode_jpeg, encode_jpeg_rgb, encode_jpeg_rgb_with, encode_jpeg_with, encode_png,
+    encode_png_with, jpeg_settings, png_settings, to_display_p3_8, to_rgba16_p3, to_rgba16_srgb,
+    to_srgb8,
+};
+pub use output_spec::{
+    Background, CodecCapability, ColorDepth, EncodeFormat, EncodeSpec, OUTPUT_RULE_VERSION,
+    OutputColor, SizeMode, SpecError, capabilities, capability, check_dimension, resolve_extent,
+    validate as validate_encode_spec,
 };
 pub use probe::{Container, Probe, RawFlavor, extension_matches, probe};
 pub use publish::{Faults, OutcomeJournal, Staged, TerminalState, cleanup_task_temps};
@@ -72,7 +89,9 @@ pub use source::{
     AppliedBy, ColorInfo, ColorLabel, OrientationState, RawInfo, SourceRef, VersionTags,
 };
 pub use thumbnail::{THUMBNAIL_MAX_EDGE, thumbnail_png, thumbnail_png_from_verified};
+pub use tiff_encode::{encode_tiff_8, encode_tiff_16};
 pub use verify::{VerifiedBytes, reopen_and_verify, reuse_session};
+pub use webp_encode::encode_webp;
 
 /// 支持的输出格式。C03 的候选只有 JPEG／PNG，其余保留给后续切片。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
