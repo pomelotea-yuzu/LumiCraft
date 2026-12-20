@@ -41,6 +41,16 @@ pub struct RefinePartResetReq {
     pub activation: Option<u64>,
 }
 
+/// 形变部位依赖诊断：pending（待标定）、ok、missing（缺件受阻）。
+#[tauri::command]
+pub fn prod_refine_diagnostics(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    let rows = state
+        .service
+        .refine_diagnostics()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(rows).map_err(|e| e.to_string())
+}
+
 /// 按当前条目派生脸形与五官候选（只提示不落档）。
 #[tauri::command]
 pub fn prod_refine_suggest(

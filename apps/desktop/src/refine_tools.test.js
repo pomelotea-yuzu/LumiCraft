@@ -19,6 +19,7 @@ import {
   nextId,
   removeStroke,
   resetPart,
+  setPartAmount,
   setPartEnabled,
   setPartRestore,
 } from "./refine_tools.js";
@@ -111,6 +112,25 @@ test("part restore/reset preserve geometry and protection", () => {
   assert.equal(reset.restore, 0);
   assert.deepEqual(reset.geometry, part.geometry);
   assert.equal(reset.protect_object_id, "protect-1");
+});
+
+test("setPartAmount only changes amount, clamped, preserving geometry", () => {
+  let seg = addShapingEntry(emptySegment(), { entryId: "e1", personObjectId: "p1" }).segment;
+  const part = makePart({
+    partId: "jaw",
+    kind: "jaw",
+    geometry: { start: { x: 1, y: 1 }, end: { x: 3, y: 1 }, center: { x: 2, y: 1 }, boundary: 2 },
+    params: { amount: 0.2, axis: [0, 1], inner: 1, outer: 2 },
+    rangeObjectId: "r1",
+  });
+  part.protect_object_id = "protect-1";
+  seg.shaping.entries[0].parts.push(part);
+  const out = setPartAmount(seg, "e1", "jaw", 5);
+  assert.equal(out.shaping.entries[0].parts[0].params.amount, 1, "clamped to 1");
+  assert.equal(out.shaping.entries[0].parts[0].params.axis[1], 1, "axis preserved");
+  assert.deepEqual(out.shaping.entries[0].parts[0].geometry, part.geometry);
+  assert.equal(out.shaping.entries[0].parts[0].protect_object_id, "protect-1");
+  assert.equal(seg.shaping.entries[0].parts[0].params.amount, 0.2, "原段不变");
 });
 
 test("set part enabled does not create missing entries", () => {

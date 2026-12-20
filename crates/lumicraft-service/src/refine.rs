@@ -15,6 +15,17 @@ pub enum RefineProjectDirection {
     ToView,
 }
 
+/// 一项形变依赖状态：pending（待设置/停用，正常旁路）、ok、missing（缺件，受阻）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct RefineDependencyWire {
+    pub entry_id: String,
+    pub part_id: String,
+    pub status: String,
+    pub object_id: String,
+}
+
 impl EditorService {
     /// 确认后整体替换形变段；`None` 表示移除。严格校验在账本落地前完成。
     ///
@@ -117,6 +128,86 @@ impl EditorService {
     /// 会话缺失。
     pub fn refine_segment(&self) -> Result<Option<RefineSegment>, ServiceError> {
         Ok(self.document().and_then(|doc| doc.refine.clone()))
+    }
+
+    /// 报告每个生效部位的范围/保护/排除对象依赖状态。待设置项正常旁路，
+    /// 已确认对象缺件或损坏标 missing，供编辑标注与成片逐行阻塞共用。
+    ///
+    /// # Errors
+    /// 无会话或档库不可用。
+    pub fn refine_diagnostics(&self) -> Result<Vec<RefineDependencyWire>, ServiceError> {
+        let (doc, source_hex, source_size) = {
+            let state = crate::lock(&self.state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let doc = state
+                .ledger
+                .as_ref()
+                .and_then(|l| l.draft().or_else(|| Some(l.confirmed())))
+                .cloned()
+                .ok_or(ServiceError::NoSession)?;
+            (
+                doc,
+                session.source.identity.as_hex(),
+                session.source.effective_size,
+            )
+        };
+        let mut out = Vec::new();
+        let Some(segment) = doc.refine.as_ref() else {
+            return Ok(out);
+        };
+        let archive = self.archive_handle();
+        for entry in &segment.shaping.entries {
+            if !entry.enabled {
+                continue;
+            }
+            for part in &entry.parts {
+                // 待标定项（已标几何与非中性参数但缺范围）也要报 pending，便于 UI 提示。
+                let has_geometry_and_amount =
+                    part.enabled && part.geometry.is_some() && !part.params.is_neutral();
+                if !has_geometry_and_amount {
+                    continue;
+                }
+                let mut status = "ok".to_string();
+                let mut missing_id = String::new();
+                let range = part.range_object_id.as_deref();
+                if range.is_none() {
+                    status = "pending".to_string();
+                } else {
+                    for id in [
+                        range,
+                        part.protect_object_id.as_deref(),
+                        part.exclude_object_id.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let ok = archive.as_ref().is_some_and(|archive| {
+                            archive
+                                .load_range_object(id)
+                                .ok()
+                                .flatten()
+                                .and_then(|stored| stored.binding().ok())
+                                .is_some_and(|binding| {
+                                    binding.reference().source_hex == source_hex
+                                        && binding.reference().source_size == source_size
+                                })
+                        });
+                        if !ok {
+                            status = "missing".to_string();
+                            missing_id = id.to_string();
+                            break;
+                        }
+                    }
+                }
+                out.push(RefineDependencyWire {
+                    entry_id: entry.entry_id.clone(),
+                    part_id: part.part_id.clone(),
+                    status,
+                    object_id: missing_id,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// 在既有段上做一次可变修改并提交；无段时按空段建立。

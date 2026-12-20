@@ -19,7 +19,7 @@ use lumicraft_core::work::WorkingImage;
 use lumicraft_core::{
     BrushFootprint, ColorMix, Curves, Extent, Framing, ImageVersions, ImagingSnapshot, LiquifyKind,
     ParamSet, REFINE_ENGINE_VERSION, RefineSegment, RenderPlan, RenderTarget, SourceIdentity,
-    SourceKind, execute_plan, input_footprint_for,
+    SourceKind, execute_plan, execute_plan_with_cancel, input_footprint_for,
 };
 
 const W: u32 = 64;
@@ -204,6 +204,70 @@ fn footprint_expands_for_refine_displacement() {
         refined.source.width >= base.source.width && refined.source.height >= base.source.height,
         "refine must not shrink source footprint"
     );
+}
+
+#[test]
+fn fit_with_refine_is_cancellable() {
+    let image = synthetic_image();
+    // 带一个邻域算子使源阶段存在（模拟繁忙时的拖动预览），取消判据在块间检查。
+    let mut snap = snapshot(Some(effective_refine()));
+    let spec = lumicraft_core::spec_for_str("detail.sharpen").unwrap();
+    snap.params
+        .insert(
+            &spec.key,
+            lumicraft_core::ParamValue::F32(0.3),
+            SourceKind::Ordinary,
+        )
+        .unwrap();
+    let p = RenderPlan::compile_with_warp(
+        &snap,
+        RenderTarget::Fit {
+            width: 32,
+            height: 24,
+        },
+        &[],
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let stop = || true;
+    let stages = lumicraft_core::neighborhood::SourceStages::of(&p, &image)
+        .unwrap()
+        .with_cancel(&stop);
+    let cancelled = execute_plan_with_cancel(&p, &image, u64::MAX, Some(&stages), None);
+    assert!(matches!(
+        cancelled,
+        Err(lumicraft_core::ExecError::Cancelled)
+    ));
+    // 不取消时正常出帧。
+    let go = || false;
+    let stages_ok = lumicraft_core::neighborhood::SourceStages::of(&p, &image)
+        .unwrap()
+        .with_cancel(&go);
+    let ok = execute_plan_with_cancel(&p, &image, u64::MAX, Some(&stages_ok), None);
+    assert!(ok.is_ok());
+}
+
+#[test]
+fn local_refine_footprint_stays_bounded() {
+    let tile = PixelRegion {
+        x: 28,
+        y: 22,
+        width: 8,
+        height: 4,
+    };
+    let fp = input_footprint_for(
+        &plan(RenderTarget::Full, Some(effective_refine())),
+        Extent::new(W, H),
+        tile,
+        false,
+    )
+    .unwrap();
+    // 局部笔迹的足迹被位移上界外扩，但不至于覆盖整图。
+    assert!(fp.source.width <= W && fp.source.height <= H);
+    assert!(fp.source.width >= tile.width && fp.source.height >= tile.height);
 }
 
 #[test]

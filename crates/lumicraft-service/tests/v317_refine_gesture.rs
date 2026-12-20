@@ -202,6 +202,70 @@ fn projection_round_trip_and_stale_revision_rejected() {
 }
 
 #[test]
+fn diagnostics_report_pending_and_missing_range() {
+    let root = dir("diagnostics");
+    let (service, _) = fixture_service(&root);
+    let mut seg = RefineSegment::default();
+    seg.shaping.entries.push(lumicraft_core::ShapingEntry {
+        entry_id: "e1".to_string(),
+        person_object_id: "person-1".to_string(),
+        enabled: true,
+        parts: vec![
+            // 待标定：参数生效但无范围引用 → pending（正常旁路）。
+            lumicraft_core::BodyPart {
+                part_id: "pending-jaw".to_string(),
+                kind: lumicraft_core::BodyPartKind::Jaw,
+                side: lumicraft_core::BodySide::Center,
+                enabled: true,
+                geometry: Some(lumicraft_core::PartGeometry {
+                    start: Point::new(1.0, 1.0),
+                    end: Point::new(3.0, 1.0),
+                    center: Point::new(2.0, 1.0),
+                    boundary: 2.0,
+                }),
+                params: lumicraft_core::PartParams {
+                    amount: 0.5,
+                    ..lumicraft_core::PartParams::identity()
+                },
+                range_object_id: None,
+                protect_object_id: None,
+                exclude_object_id: None,
+                restore: 0.0,
+            },
+            // 已确认范围但对象缺件 → missing（成片受阻）。
+            lumicraft_core::BodyPart {
+                part_id: "missing-eye".to_string(),
+                kind: lumicraft_core::BodyPartKind::Eye,
+                side: lumicraft_core::BodySide::Left,
+                enabled: true,
+                geometry: Some(lumicraft_core::PartGeometry {
+                    start: Point::new(1.0, 1.0),
+                    end: Point::new(3.0, 1.0),
+                    center: Point::new(2.0, 1.0),
+                    boundary: 2.0,
+                }),
+                params: lumicraft_core::PartParams {
+                    amount: 0.5,
+                    ..lumicraft_core::PartParams::identity()
+                },
+                range_object_id: Some("does-not-exist".to_string()),
+                protect_object_id: None,
+                exclude_object_id: None,
+                restore: 0.0,
+            },
+        ],
+    });
+    service.apply_refine_segment(Some(seg)).unwrap();
+    let wire = service.refine_diagnostics().unwrap();
+    assert_eq!(wire.len(), 2);
+    let pending = wire.iter().find(|d| d.part_id == "pending-jaw").unwrap();
+    assert_eq!(pending.status, "pending");
+    let missing = wire.iter().find(|d| d.part_id == "missing-eye").unwrap();
+    assert_eq!(missing.status, "missing");
+    assert_eq!(missing.object_id, "does-not-exist");
+}
+
+#[test]
 fn cold_reopen_keeps_stable_ids() {
     let root = dir("reopen");
     let (service, source) = fixture_service(&root);

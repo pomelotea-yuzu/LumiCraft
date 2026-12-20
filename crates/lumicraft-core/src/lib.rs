@@ -102,9 +102,9 @@ pub use document::{
 };
 pub use exec::{
     Composition, ExecError, LensSharedFrame, band_from_lens_frame, execute, execute_composed,
-    execute_full_band, execute_full_band_with_stages, execute_plan, execute_plan_with_stages,
-    execute_warp_fit, produce_lens_shared_frame, target_extent, target_temp_bytes, warp_fit_work,
-    warp_source_stage_bytes, warp_source_window,
+    execute_full_band, execute_full_band_with_stages, execute_plan, execute_plan_with_cancel,
+    execute_plan_with_stages, execute_warp_fit, produce_lens_shared_frame, target_extent,
+    target_temp_bytes, warp_fit_work, warp_source_stage_bytes, warp_source_window,
 };
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
 pub use external::{

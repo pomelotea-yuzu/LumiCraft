@@ -160,6 +160,15 @@ export function setPartRestore(segment, entryId, partId, value) {
   return next;
 }
 
+/** 调部位位移量：只改 amount，保留侧别、几何、范围与保护。 */
+export function setPartAmount(segment, entryId, partId, amount) {
+  const next = cloneSegment(segment) ?? emptySegment();
+  const entry = next.shaping.entries.find((e) => e.entry_id === entryId);
+  const part = entry?.parts?.find((p) => p.part_id === partId);
+  if (part) part.params.amount = Math.max(-1, Math.min(1, amount));
+  return next;
+}
+
 /** 复位部位：参数归零、清除恢复，保留几何与保护。 */
 export function resetPart(segment, entryId, partId) {
   const next = cloneSegment(segment) ?? emptySegment();

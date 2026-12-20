@@ -609,6 +609,54 @@ mod tests {
     }
 
     #[test]
+    fn v317_sync_preset_merge_keeps_target_refine() {
+        use lumicraft_core::{BrushFootprint, LiquifyKind, Point, RefineSegment};
+        let mut target = EditDocument::baseline();
+        let mut seg = RefineSegment::default();
+        let brush = BrushFootprint {
+            center: Point::new(8.0, 8.0),
+            axis_u: [3.0, 0.0],
+            axis_v: [0.0, 3.0],
+        };
+        seg.liquify.strokes.push(lumicraft_core::RefineStroke {
+            id: "target-s1".to_string(),
+            kind: LiquifyKind::Push,
+            anchors: vec![Point::new(6.0, 8.0), Point::new(10.0, 8.0)],
+            deltas: vec![[0.5, 0.0]],
+            brushes: vec![brush.clone(), brush],
+            softness: 0.5,
+            strength: 1.0,
+            freeze_ref: 0,
+            disabled: false,
+        });
+        target = target.with_refine(Some(seg));
+
+        // 参考照片带自己的形变，但同步/预设只带标量；覆盖目标后目标形变仍在。
+        let source = EditDocument::baseline().with_refine(Some({
+            let mut s = RefineSegment::default();
+            s.liquify.strokes.push(lumicraft_core::RefineStroke {
+                id: "source-s1".to_string(),
+                ..target.refine.as_ref().unwrap().liquify.strokes[0].clone()
+            });
+            s
+        }));
+        let patch = AdjustmentPatch::v1(
+            [(
+                "exposure.ev".to_string(),
+                PatchValue::Set(lumicraft_core::ParamValue::F32(1.0)),
+            )]
+            .into(),
+        );
+        let outcome =
+            merge_effective(&target, &patch, &source, SourceKind::Ordinary, (100, 100)).unwrap();
+        let kept = outcome.document.refine.as_ref().unwrap();
+        assert_eq!(
+            kept.liquify.strokes[0].id, "target-s1",
+            "目标形变不被参考覆盖"
+        );
+    }
+
+    #[test]
     fn v312_sync_preset_merge_keeps_target_sampled_repairs() {
         use lumicraft_core::{
             GradientEnd, RepairKind, RepairShape, SAMPLED_REPAIR_OPERATOR_VERSION,

@@ -15,6 +15,7 @@ import {
   nextId,
   removeStroke,
   resetPart,
+  setPartAmount,
   setPartEnabled,
 } from "./refine_tools.js";
 
@@ -95,6 +96,27 @@ export function createRefineController({
     renderStrokes(seg);
     renderEntries(seg);
     renderParts(seg);
+    void refreshDiagnostics();
+  }
+
+  /** 依赖缺失的整项标受阻；迟到诊断按当前段校验后只标注，不改编辑。 */
+  async function refreshDiagnostics() {
+    if (!state.visible) return;
+    try {
+      const rows = await invoke("prod_refine_diagnostics");
+      const byPart = new Map((rows ?? []).map((r) => [`${r.entryId}/${r.partId}`, r]));
+      doc.querySelectorAll?.("[data-refine-part]").forEach((button) => {
+        const entry = state.selectedEntry;
+        const row = byPart.get(`${entry}/${button.dataset.refinePart}`);
+        if (row?.status === "missing") {
+          button.dataset.broken = "1";
+          button.title = `依赖缺失：${row.objectId}`;
+        } else {
+          delete button.dataset.broken;
+          button.title = row?.status === "pending" ? "待标定" : "";
+        }
+      });
+    } catch (_) { /* 诊断失败只影响标注，不改编辑 */ }
   }
 
   function renderStrokes(seg) {
@@ -143,6 +165,28 @@ export function createRefineController({
       row.dataset.refinePart = part.part_id;
       row.addEventListener?.("click", () => togglePart(part.part_id));
       el.parts.append?.(row);
+
+      // 位移量滑杆：input 只更新读数与草稿，change 时一次提交整段，走同一撤销账本。
+      const slider = doc.createElement?.("input");
+      if (slider) {
+        slider.type = "range";
+        slider.min = "-1";
+        slider.max = "1";
+        slider.step = "0.01";
+        slider.value = String(part.params?.amount ?? 0);
+        slider.dataset.refineAmount = part.part_id;
+        slider.disabled = !part.enabled || part.geometry == null;
+        slider.addEventListener?.("input", () => {
+          const amount = Number(slider.value);
+          state.draft = setPartAmount(segment(), state.selectedEntry, part.part_id, amount);
+        });
+        slider.addEventListener?.("change", () => {
+          const amount = Number(slider.value);
+          void commit(setPartAmount(segment(), state.selectedEntry, part.part_id, amount));
+        });
+        el.parts.append?.(slider);
+      }
+
       const reset = doc.createElement?.("button");
       if (reset) {
         reset.type = "button";

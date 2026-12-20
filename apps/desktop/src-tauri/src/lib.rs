@@ -791,6 +791,7 @@ pub fn run() {
             production::warp::prod_warp_project,
             production::refine::prod_refine_get,
             production::refine::prod_refine_suggest,
+            production::refine::prod_refine_diagnostics,
             production::refine::prod_refine_apply,
             production::refine::prod_refine_set_liquify,
             production::refine::prod_refine_set_shaping,
