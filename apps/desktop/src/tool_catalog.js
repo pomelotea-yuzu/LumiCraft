@@ -74,6 +74,9 @@ export function buildCatalog(model) {
 export function toolEntries() {
   return [
     { key: "tool.crop", label: "裁剪", aliases: ["裁切", "旋转", "构图"], scope: "global", kind: "tool", tool: "crop" },
+    // V3-17：自由液化在构图下，脸形与身形在人像下；两组分属不同分类，查找各定位到对应控件。
+    { key: "tool.liquify", label: "自由液化", aliases: ["液化", "推移", "膨胀", "收缩", "冻结", "恢复笔"], scope: "global", kind: "tool", tool: "liquify" },
+    { key: "tool.bodyShape", label: "脸形与身形", aliases: ["脸形", "身形", "瘦脸", "肩线", "腰身", "四肢", "五官微调"], scope: "global", kind: "tool", tool: "bodyShape" },
     { key: "tool.local", label: "局部", aliases: ["选区", "渐变", "笔刷"], scope: "local", kind: "tool", tool: "gradient" },
     ...[
       ["subject", "选择主体"], ["background", "选择背景"], ["sky", "选择天空"],

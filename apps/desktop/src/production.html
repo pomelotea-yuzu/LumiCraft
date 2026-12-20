@@ -636,6 +636,8 @@
             <button data-local-tool="makeup">美妆</button>
             <button data-local-tool="warp">自动几何</button>
             <button data-local-tool="liquify">手动液化</button>
+            <button data-local-tool="refineLiquify">自由液化</button>
+            <button data-local-tool="bodyShape">脸形与身形</button>
           </div>
           <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
           <fieldset id="depth-band-box" class="tool-group" hidden>
@@ -918,6 +920,56 @@
             </div>
             <div id="warp-strokes" role="listbox" aria-label="手推笔迹"></div>
             <p class="tool-hint">直接在已绘制的照片上拖动；松手确认整笔，无需人物分析。</p>
+            </div>
+          </div>
+          <!-- V3-17：自由液化与脸形身形。两组独立开关，工具查找定位到各自控件。 -->
+          <div id="refine-controls" class="tool-group" hidden>
+            <legend>液化与形变</legend>
+            <div class="tool-row" role="tablist" aria-label="形变工具">
+              <button type="button" id="refine-tab-liquify" data-refine-tab="liquify" aria-pressed="true">自由液化</button>
+              <button type="button" id="refine-tab-shaping" data-refine-tab="shaping" aria-pressed="false">脸形与身形</button>
+            </div>
+            <div id="refine-liquify" hidden>
+              <div class="tool-row">
+                <label class="check"><input id="refine-liquify-enabled" type="checkbox" checked /> 启用自由液化</label>
+              </div>
+              <div class="tool-row" role="tablist" aria-label="液化笔刷">
+                <button type="button" data-refine-brush="push" aria-pressed="true">推移</button>
+                <button type="button" data-refine-brush="inflate" aria-pressed="false">膨胀</button>
+                <button type="button" data-refine-brush="deflate" aria-pressed="false">收缩</button>
+                <button type="button" data-refine-brush="freeze" aria-pressed="false">冻结</button>
+                <button type="button" data-refine-brush="restore" aria-pressed="false">恢复</button>
+              </div>
+              <div class="tool-row">
+                <label>大小<input id="refine-size" type="range" min="1" max="200" step="1" value="40" /><output id="refine-size-out">40</output></label>
+                <label>强度<input id="refine-strength" type="range" min="0" max="1" step="0.05" value="0.5" /><output id="refine-strength-out">0.50</output></label>
+                <label>软硬<input id="refine-softness" type="range" min="0" max="1" step="0.05" value="0.5" /><output id="refine-softness-out">0.50</output></label>
+              </div>
+              <div class="tool-row">
+                <button id="refine-freeze-clear" type="button">清除冻结区</button>
+                <button id="refine-liquify-clear" type="button">清空本组笔迹</button>
+              </div>
+              <div id="refine-strokes" role="listbox" aria-label="液化笔迹"></div>
+              <p class="tool-hint" id="refine-liquify-hint">在照片上拖动落笔；冻结区保护后续笔迹，恢复笔减弱此前新增的位移。</p>
+            </div>
+            <div id="refine-shaping" hidden>
+              <div class="tool-row">
+                <label class="check"><input id="refine-shaping-enabled" type="checkbox" checked /> 启用人物形变</label>
+              </div>
+              <div id="refine-entries" role="listbox" aria-label="人物形变条目"></div>
+              <div class="tool-row">
+                <button id="refine-suggest" type="button">识别部位候选</button>
+                <button id="refine-add-entry" type="button">从候选选人</button>
+              </div>
+              <div id="refine-candidates" role="listbox" aria-label="可靠候选" hidden></div>
+              <div id="refine-part-sliders" hidden></div>
+              <div id="refine-parts" role="listbox" aria-label="部位微调"></div>
+              <p class="tool-hint" id="refine-shaping-hint">从人物候选、人物蒙版或手绘范围选人后标定部位；左右以人物自身为准。</p>
+            </div>
+            <div class="tool-row" id="refine-compare-row">
+              <span>临时对照</span>
+              <button type="button" data-refine-compare="liquify" aria-pressed="false">仅去液化</button>
+              <button type="button" data-refine-compare="shaping" aria-pressed="false">仅去形变</button>
             </div>
           </div>
           <div id="radial-controls" class="tool-row" hidden>

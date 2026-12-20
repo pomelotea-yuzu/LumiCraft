@@ -53,6 +53,8 @@ pub(crate) mod preview;
 pub(crate) mod project;
 /// V3-05 · 最近使用轻量列表。
 pub(crate) mod recent;
+/// V3-17 · 液化、脸形与身形命令。
+pub(crate) mod refine;
 pub(crate) mod skin;
 pub(crate) mod variant;
 pub(crate) mod warp;

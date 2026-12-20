@@ -196,6 +196,7 @@ import { createPortraitController } from "./portrait_controller.js";
 import { createPortraitFeaturesController } from "./portrait_features_controller.js";
 import { createMakeupController } from "./makeup_controller.js";
 import { createWarpController } from "./warp_controller.js";
+import { createRefineController } from "./refine_controller.js";
 import { createWarpProjector, warpActive } from "./warp_projection.js";
 
 // C16-02 · 当帧形变投影器：落点经 toSource 锚到 S，标记经 toWarp 投回画面 W。
@@ -1627,6 +1628,29 @@ const warpController = createWarpController({
   refreshStatus: () => refreshStatus(),
 });
 
+// V3-17：自由液化与脸形身形控制器，与旧 warp 控制器各自独立。
+const refineController = createRefineController({
+  document,
+  invoke,
+  status: (text) => status(text),
+  fail: (message) => fail(message),
+  applyRevision: (out, activation) => {
+    if (state.activationId !== activation || out.revision < state.revision) return false;
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    state.doc = out.document;
+    state.draft = null;
+    void refreshVariantIdentity();
+    syncControlsFrom(state.doc);
+    return true;
+  },
+  requestPreview: () => requestPreview(),
+  readActivation: () => state.activationId,
+  readRevision: () => state.revision,
+  readSegment: () => state.doc?.refine ?? null,
+  selectedCandidate: () => state.refinePerson ?? null,
+});
+
 // ---- FIX02 只观测探针：与成像共用一个单调时钟，fire-and-forget，不串行阻塞调度 ----
 // detail 只写身份、序号与计数，不写像素、路径；像素是否变化由下面的固定区摘要表达。
 let fix02LastInputT = 0;
@@ -2296,6 +2320,7 @@ async function invalidateContext() {
   if (state.cropDraft) await completeCropDraft();
   state.paintedEdit = null;
   state.warpStroke = null;
+  state.refineStroke = null;
   state.liquifyHover = null;
   // V3-08/R2：编辑/视图/对照身份变化，作废在途取样请求与未采用的候选。
   state.sampleGuard.reset();
@@ -2387,6 +2412,11 @@ function syncLocalPanel(doc) {
   const warpMode = state.tool === "gradient" && ["warp", "liquify"].includes(state.localTool)
     ? state.localTool : null;
   warpController.setMode(warpMode);
+  // V3-17：新自由液化与脸形身形各有独立入口；旧「手动液化」仍指向 warp 控制器。
+  const refineTool = state.localTool === "refineLiquify" ? "liquify"
+    : state.localTool === "bodyShape" ? "shaping" : null;
+  refineController.setVisible(!!refineTool);
+  if (refineTool) refineController.setTab(refineTool);
   for (const btn of document.querySelectorAll("[data-local-tool]")) {
     btn.dataset.active = btn.dataset.localTool === state.localTool ? "1" : "0";
   }
@@ -2589,6 +2619,8 @@ async function buildPersonMask() {
     }
     if (!stillSelected()) return;
     if (!confirmed?.object_id) throw new Error("没有生成范围对象");
+    // V3-17：已确认的人物范围供「脸形与身形」选人建档复用（同一人稳定 entry_id）。
+    state.refinePerson = { entryId: `person-${index + 1}`, personObjectId: confirmed.object_id };
 
     // 构造新蒙版 + automatic 组件，挂到段（只存引用与规则，不复制轮廓）。
     const seg = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
@@ -4266,6 +4298,30 @@ function liquifyPoint(event, paint) {
   return insideSource(w, state.size) ? { o, w } : null;
 }
 
+// V3-17：自由液化/脸形身形共用 liquifyPoint 的映射，只在工具与帧校验上区分。
+function matchesRefinePaint(paint) {
+  const tool = state.localTool === "refineLiquify" || state.localTool === "bodyShape";
+  return tool && paint && paint.activation === state.activationId && paint.context === state.editContext
+    && paint.revision === state.revision && paint.view === state.publishedView?.generation
+    && paint.observe === "after" && paint.tool === state.tool && paint.localTool === state.localTool
+    && state.tool === "gradient"
+    && paint.width === canvas.width && paint.height === canvas.height
+    && !state.compare && !comparison.comparing && !state.serviceFrozen;
+}
+
+function refinePoint(event, paint) {
+  if (!matchesRefinePaint(paint)) return null;
+  const rect = canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  if (x < 0 || y < 0 || x >= rect.width || y >= rect.height) return null;
+  const o = pointerToComposed(paint.mapping, rect, event.clientX, event.clientY);
+  if (o.x < paint.origin.x || o.y < paint.origin.y
+    || o.x >= paint.origin.x + paint.grid.width || o.y >= paint.origin.y + paint.grid.height) return null;
+  const w = visibleToSource(paint.composition, o, paint.mode);
+  return insideSource(w, state.size) ? { o, w } : null;
+}
+
 function queueLiquify(stroke) {
   return applyPatches([{
     kind: "liquify", strokeIndex: stroke.index,
@@ -4273,8 +4329,41 @@ function queueLiquify(stroke) {
   }]);
 }
 
+// V3-17：把所见画面的点回投到源网格 S 后落到形变段，按起笔基线保存推力。
+async function commitRefineStroke(stroke) {
+  const brush = refineController.brush();
+  let points = stroke.points.map((p) => [p.x, p.y]);
+  if (brush === "freeze") {
+    await refineController.drawFreeze(stroke.points.map((p) => ({ x: p.x, y: p.y })));
+    return;
+  }
+  if (points.length > 1) {
+    const out = await invoke("prod_refine_project", {
+      req: {
+        activation: state.activationId, revision: state.revision,
+        direction: "toSource", points,
+      },
+    });
+    points = out.points;
+  }
+  const mapped = points.map(([x, y]) => ({ x, y }));
+  if (brush === "push") {
+    refineController.beginStroke();
+    await refineController.commitStroke(mapped);
+  } else if (brush === "restore") {
+    const seg = state.doc?.refine ?? null;
+    const targets = (seg?.liquify?.strokes ?? []).map((s) => s.id);
+    await refineController.restoreAt(targets, mapped[0]);
+  } else {
+    // 膨胀/收缩：单点径向笔。
+    refineController.beginStroke();
+    await refineController.commitStroke(mapped.slice(0, 1));
+  }
+}
+
 async function abortLiquify(error) {
   state.warpStroke = null;
+  state.refineStroke = null;
   await cancelGesture();
   if (error) fail(error?.message || String(error));
 }
@@ -4524,6 +4613,19 @@ canvas.addEventListener("pointerdown", async (event) => {
         radius: Number(document.getElementById("warp-radius").value),
       };
       await ensureGesture();
+    } else if (state.tool === "gradient" && ["refineLiquify", "bodyShape"].includes(state.localTool)) {
+      // V3-17：新形变笔刷按下，映射固定在起笔帧；一个按下到松手合成一笔。
+      const paint = state.paintedEdit;
+      if (event.button !== 0 || !event.isPrimary || state.gesture || state.gesturePending
+        || !matchesRefinePaint(paint)) return;
+      const point = refinePoint(event, paint);
+      const strength = Number(document.getElementById("refine-strength").value);
+      if (!point || !(strength > 0)) return;
+      canvas.setPointerCapture(event.pointerId);
+      state.refineStroke = {
+        paint, pointerId: event.pointerId, points: [point.w],
+      };
+      await ensureGesture();
     } else if (state.tool === "gradient" && state.localTool === "warp") {
       return; // 自动工具只在右栏编辑，不落通用局部选区。
     } else if (state.tool === "gradient") {
@@ -4613,6 +4715,20 @@ canvas.addEventListener("pointermove", async (event) => {
       try { await queueLiquify(stroke); } catch (error) {
         if (state.warpStroke === stroke) await abortLiquify(error);
       }
+    }
+    return;
+  }
+  if (["refineLiquify", "bodyShape"].includes(state.localTool) && state.tool === "gradient") {
+    const stroke = state.refineStroke;
+    if (!stroke || stroke.pointerId !== event.pointerId) return;
+    const point = refinePoint(event, stroke.paint);
+    if (!point) return;
+    const last = stroke.points.at(-1);
+    if (Math.hypot(point.w.x - last.x, point.w.y - last.y) >= 2) {
+      if (stroke.points.length >= 512) return;
+      stroke.points.push(point.w);
+      state.liquifyHover = { ...composedToDevice(stroke.paint.mapping, point.o), radius: Number(document.getElementById("refine-size").value) };
+      scheduleOverlay();
     }
     return;
   }
@@ -4727,6 +4843,25 @@ canvas.addEventListener("pointerup", async (event) => {
     }
     return;
   }
+  if (state.refineStroke) {
+    const stroke = state.refineStroke;
+    state.refineStroke = null;
+    if (stroke.pointerId !== event.pointerId) return;
+    try {
+      const point = refinePoint(event, stroke.paint);
+      if (point && Math.hypot(point.w.x - stroke.points.at(-1).x, point.w.y - stroke.points.at(-1).y) >= 0.5) {
+        if (stroke.points.length < 512) stroke.points.push(point.w);
+      }
+      await state.gesturePending;
+      if (!matchesRefinePaint(stroke.paint)) { await cancelGesture(); return; }
+      await commitRefineStroke(stroke);
+      await finishGesture();
+    } catch (error) {
+      await cancelGesture();
+      fail(error?.message || String(error));
+    }
+    return;
+  }
   if (state.localTool === "skin" && skinController.onPointerUp()) return;
   if (state.levelLine) {
     const line = state.levelLine;
@@ -4754,7 +4889,7 @@ canvas.addEventListener("pointerleave", () => {
 });
 canvas.addEventListener("pointercancel", async () => {
   // 捕获丢失＝未完成的手势整笔作废并推进上下文，迟到回执不再呈现
-  const had = state.pendingPointer || state.warpStroke;
+  const had = state.pendingPointer || state.warpStroke || state.refineStroke;
   state.pendingPointer = null;
   if (state.levelLine) {
     state.levelLine = null;

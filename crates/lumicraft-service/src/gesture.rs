@@ -133,6 +133,11 @@ pub enum EditPatch {
         index: usize,
         stroke: lumicraft_core::LiquifyStroke,
     },
+    /// V3-17：形变段整体替换；`None` 表示移除。自由液化笔刷、冻结恢复、选人标定、
+    /// 脸形与身形各工具都由前端按稳定 ID 构造整段提交。段内版本、笔迹/部位引用与
+    /// 位移场在落地前严格校验，空段归一为缺段。一次手势的末值就是本补丁携带的整段，
+    /// 走同一撤销/重做账本。
+    Refine(Option<lumicraft_core::RefineSegment>),
 }
 
 /// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
@@ -1528,6 +1533,15 @@ fn apply_patch(
             if doc.warp.is_some() || !slot.strokes.is_empty() {
                 next = next.with_warp(Some(slot));
             }
+        }
+        EditPatch::Refine(segment) => {
+            // V3-17：严格校验在归一之前；坏段不落地，位移场可逆性由段自身校验。
+            if let Some(segment) = segment.as_ref() {
+                segment
+                    .validate()
+                    .map_err(|_| LedgerError::Document(DocumentError::Refine))?;
+            }
+            next = next.with_refine(segment.clone());
         }
     }
     Ok(next)

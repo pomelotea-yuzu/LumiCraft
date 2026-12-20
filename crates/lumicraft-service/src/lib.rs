@@ -97,6 +97,8 @@ mod preset_flow;
 pub mod preview;
 mod preview_flow;
 mod project_flow;
+pub mod refine;
+pub mod refine_candidates;
 pub mod save;
 /// C32 · 三类任务统一准入与生命周期。
 pub mod scheduler;
