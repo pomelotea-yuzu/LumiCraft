@@ -41,6 +41,8 @@ pub enum Observation {
     Before,
     CropTool,
     EdgeTool,
+    RefineLiquifyBefore,
+    RefineShapingBefore,
     /// V3-15 补齐 · 人像单项/整人前后对照：临时旁路对应组，不改档库、不进历史。
     PortraitTextureBefore,
     PortraitToneBefore,
@@ -79,6 +81,8 @@ impl Observation {
             Self::Before => "before",
             Self::CropTool => "crop-view",
             Self::EdgeTool => "edge-tool",
+            Self::RefineLiquifyBefore => "refine:liquify",
+            Self::RefineShapingBefore => "refine:shaping",
             Self::PortraitTextureBefore => "portrait:texture",
             Self::PortraitToneBefore => "portrait:tone",
             Self::PortraitLightBefore => "portrait:light",

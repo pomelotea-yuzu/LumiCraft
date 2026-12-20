@@ -535,8 +535,8 @@
       </div>
       <div id="panel-tool" hidden>
         <button id="tool-back">← 返回调整</button>
-        <dialog id="crop-leave-dialog">
-          <p>当前有未完成的构图草稿，离开前如何处理？</p>
+        <dialog id="crop-leave-dialog" aria-labelledby="crop-leave-title">
+          <p id="crop-leave-title">当前有未完成的构图草稿，离开前如何处理？</p>
           <div class="dlg-actions">
             <button id="crop-leave-finish" type="button">完成构图并继续</button>
             <button id="crop-leave-discard" type="button">放弃并继续</button>
@@ -545,6 +545,7 @@
         </dialog>
         <fieldset id="crop-controls" class="tool-group" hidden>
           <legend>裁剪构图</legend>
+          <div class="tool-row"><button type="button" data-shaping-tool="refineLiquify">自由液化</button></div>
           <div class="tool-row">
             <label>比例
               <select id="aspect">
@@ -636,8 +637,8 @@
             <button data-local-tool="makeup">美妆</button>
             <button data-local-tool="warp">自动几何</button>
             <button data-local-tool="liquify">手动液化</button>
-            <button data-local-tool="refineLiquify">自由液化</button>
-            <button data-local-tool="bodyShape">脸形与身形</button>
+            <button type="button" data-shaping-tool="refineLiquify">自由液化</button>
+            <button type="button" data-shaping-tool="bodyShape">脸形与身形</button>
           </div>
           <p class="tool-hint" id="local-hint">在画面上拖出一条渐变；已有选区时可拖动端点。</p>
           <fieldset id="depth-band-box" class="tool-group" hidden>
@@ -925,9 +926,8 @@
           <!-- V3-17：自由液化与脸形身形。两组独立开关，工具查找定位到各自控件。 -->
           <div id="refine-controls" class="tool-group" hidden>
             <legend>液化与形变</legend>
-            <div class="tool-row" role="tablist" aria-label="形变工具">
-              <button type="button" id="refine-tab-liquify" data-refine-tab="liquify" aria-pressed="true">自由液化</button>
-              <button type="button" id="refine-tab-shaping" data-refine-tab="shaping" aria-pressed="false">脸形与身形</button>
+            <div class="tool-row" id="refine-back-to-crop" hidden>
+              <button type="button" data-shaping-tool="crop">裁剪与几何</button>
             </div>
             <div id="refine-liquify" hidden>
               <div class="tool-row">
@@ -962,7 +962,6 @@
                 <button id="refine-add-entry" type="button">从候选选人</button>
               </div>
               <div id="refine-candidates" role="listbox" aria-label="可靠候选" hidden></div>
-              <div id="refine-part-sliders" hidden></div>
               <div id="refine-parts" role="listbox" aria-label="部位微调"></div>
               <p class="tool-hint" id="refine-shaping-hint">从人物候选、人物蒙版或手绘范围选人后标定部位；左右以人物自身为准。</p>
             </div>

@@ -54,8 +54,9 @@ function drawOverlay() {
   }
   const inCropView = view.tool === "crop";
   const doc = view.doc;
-  if (view.tool === "gradient" && view.localTool === "liquify") {
+  if (view.tool === "gradient" && ["liquify", "refineLiquify"].includes(view.localTool)) {
     const hover = view.liquifyHover;
+    if (view.localTool === "refineLiquify") drawFrozenArea(doc.refine?.liquify?.freeze ?? []);
     if (hover) {
       ctx.beginPath();
       ctx.strokeStyle = "#fff";
@@ -64,6 +65,10 @@ function drawOverlay() {
         hover.radius * (m.scaleY ?? m.scale), 0, 0, Math.PI * 2);
       ctx.stroke();
     }
+    return;
+  }
+  if (view.tool === "gradient" && view.localTool === "bodyShape") {
+    drawShapingGuide(view.refinePart);
     return;
   }
   if (view.tool === "gradient" && view.localTool === "warp") return;
@@ -109,6 +114,61 @@ function drawOverlay() {
     drawRepairOverlay(doc);
     drawSampledRepairOverlay();
   }
+}
+
+function drawFrozenArea(freezes) {
+  const m = view.mapping;
+  ctx.save();
+  ctx.strokeStyle = "rgba(89,190,255,0.45)";
+  ctx.fillStyle = ctx.strokeStyle;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (const freeze of freezes) {
+    const points = freeze.points.map((point) => composedToDevice(m, overlayPoint(point)));
+    if (!points.length) continue;
+    ctx.beginPath();
+    const radius = freeze.radius * m.scale;
+    if (points.length === 1) {
+      ctx.arc(points[0].x, points[0].y, radius, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.lineWidth = radius * 2;
+      ctx.moveTo(points[0].x, points[0].y);
+      for (const point of points.slice(1)) ctx.lineTo(point.x, point.y);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function drawShapingGuide(part) {
+  if (!part?.geometry) return;
+  const { start, end, center } = part.geometry;
+  const project = (point) => composedToDevice(view.mapping, overlayPoint(point));
+  const fixed = project(start);
+  const endPoint = project(end);
+  ctx.save();
+  ctx.strokeStyle = "#f2c14e";
+  ctx.fillStyle = "#f2c14e";
+  ctx.lineWidth = 1.5;
+  for (const radius of [part.params.inner, part.params.outer]) {
+    ctx.setLineDash(radius === part.params.outer ? [5, 4] : []);
+    ctx.beginPath();
+    for (let i = 0; i <= 48; i += 1) {
+      const angle = i * Math.PI / 24;
+      const point = project({ x: center.x + radius * Math.cos(angle), y: center.y + radius * Math.sin(angle) });
+      if (i === 0) ctx.moveTo(point.x, point.y);
+      else ctx.lineTo(point.x, point.y);
+    }
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(fixed.x, fixed.y);
+  ctx.lineTo(endPoint.x, endPoint.y);
+  ctx.stroke();
+  ctx.fillRect(fixed.x - 4, fixed.y - 4, 8, 8);
+  ctx.restore();
 }
 
 /**

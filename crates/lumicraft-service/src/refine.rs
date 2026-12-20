@@ -241,32 +241,49 @@ impl EditorService {
         {
             return Err(ServiceError::Fault("refine.project_point"));
         }
-        let segment = {
+        let (snapshot, size, warp_slot) = {
             let state = crate::lock(&self.state)?;
             let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
             let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
             if state.activation_id != activation || ledger.revision() != revision {
                 return Err(ServiceError::Stale("refine.project"));
             }
-            let _ = session; // 投影只用确认段，不读像素。
-            ledger.confirmed().refine.clone()
+            (
+                lumicraft_io::snapshot_with_document(&session.source, ledger.confirmed(), revision),
+                session.source.effective_size,
+                ledger.confirmed().warp.clone(),
+            )
         };
-        let Some(segment) = segment.filter(RefineSegment::is_effective) else {
-            return Ok(points.to_vec());
+        let person = if warp_slot
+            .as_ref()
+            .is_some_and(lumicraft_core::WarpSlot::uses_automatic)
+        {
+            crate::person::resolve_person_attachment(self, &snapshot)?
+        } else {
+            None
         };
-        let field = segment
-            .compile()
-            .map_err(|_| ServiceError::Fault("refine.field"))?;
+        let warp = crate::warp::resolve_warp_attachment(
+            self,
+            &snapshot,
+            warp_slot.as_ref(),
+            person.as_ref(),
+        )?;
+        let ranges = crate::manual_mask_range::resolve_range_bindings(self, &snapshot, size)?;
+        let field = lumicraft_core::DeformField::with_ranges(
+            warp.as_ref().map(|attachment| &attachment.binding),
+            snapshot.refine.as_ref(),
+            &ranges,
+        )
+        .map_err(|_| ServiceError::Fault("refine.field"))?;
         let projected = points
             .iter()
             .map(|&(x, y)| {
                 let point = Point::new(x, y);
                 let q = match direction {
-                    RefineProjectDirection::ToSource => field
-                        .inverse(point)
-                        .map_err(|_| ServiceError::Fault("refine.inverse"))?,
+                    RefineProjectDirection::ToSource => field.try_inverse(point),
                     RefineProjectDirection::ToView => field.forward(point),
-                };
+                }
+                .map_err(|_| ServiceError::Fault("refine.project_field"))?;
                 Ok((q.x, q.y))
             })
             .collect::<Result<Vec<_>, ServiceError>>()?;

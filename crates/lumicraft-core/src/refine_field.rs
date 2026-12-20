@@ -77,6 +77,8 @@ impl RefineGroups {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RefineField<'a> {
     segment: &'a RefineSegment,
+    ranges: &'a [crate::RangeBinding],
+    support: Option<([f64; 2], [f64; 2])>,
     bound: f64,
 }
 
@@ -86,7 +88,18 @@ impl RefineSegment {
     /// # Errors
     /// 解释版本不支持或两组叠加后不可逆时返回错误。
     pub fn compile(&self) -> Result<RefineField<'_>, RefineFieldError> {
-        if self.version != crate::refine::REFINE_SEGMENT_VERSION {
+        self.compile_with_ranges(&[])
+    }
+
+    /// 编译位移场并装配本次配方解析的范围。
+    ///
+    /// # Errors
+    /// 解释版本不支持或位移场不可逆。
+    pub fn compile_with_ranges<'a>(
+        &'a self,
+        ranges: &'a [crate::RangeBinding],
+    ) -> Result<RefineField<'a>, RefineFieldError> {
+        if !matches!(self.version, 1 | crate::refine::REFINE_SEGMENT_VERSION) {
             return Err(RefineFieldError::UnsupportedInterpretation);
         }
         let bound = self.lipschitz_bound();
@@ -95,8 +108,66 @@ impl RefineSegment {
         }
         Ok(RefineField {
             segment: self,
+            ranges,
+            support: self.support_bounds(),
             bound,
         })
+    }
+
+    fn support_bounds(&self) -> Option<([f64; 2], [f64; 2])> {
+        let mut bounds: Option<([f64; 2], [f64; 2])> = None;
+        let mut add = |point: Point, radius: f64| {
+            let low = [point.x - radius, point.y - radius];
+            let high = [point.x + radius, point.y + radius];
+            if let Some((min, max)) = &mut bounds {
+                for axis in 0..2 {
+                    min[axis] = min[axis].min(low[axis]);
+                    max[axis] = max[axis].max(high[axis]);
+                }
+            } else {
+                bounds = Some((low, high));
+            }
+        };
+        if self.liquify.enabled {
+            for stroke in self
+                .liquify
+                .strokes
+                .iter()
+                .filter(|stroke| stroke.is_effective())
+            {
+                let radius = stroke
+                    .brushes
+                    .iter()
+                    .map(|brush| {
+                        brush.axis_u[0]
+                            .hypot(brush.axis_u[1])
+                            .max(brush.axis_v[0].hypot(brush.axis_v[1]))
+                    })
+                    .fold(1.0, f64::max)
+                    * 2.0;
+                for anchor in &stroke.anchors {
+                    add(*anchor, radius);
+                }
+                for brush in &stroke.brushes {
+                    add(brush.center, radius);
+                }
+            }
+        }
+        if self.shaping.enabled {
+            for part in self
+                .shaping
+                .entries
+                .iter()
+                .filter(|entry| entry.enabled)
+                .flat_map(|entry| &entry.parts)
+                .filter(|part| part.is_effective())
+            {
+                if let Some(geometry) = &part.geometry {
+                    add(geometry.center, part.params.outer);
+                }
+            }
+        }
+        bounds
     }
 
     /// 两组位移的保守 Lipschitz 上界之和（含交叉项的粗糙放大）。
@@ -106,7 +177,7 @@ impl RefineSegment {
             .liquify
             .strokes
             .iter()
-            .filter(|s| s.is_effective())
+            .filter(|s| self.liquify.enabled && s.is_effective())
             .map(|s| {
                 // 每段位移峰值 |delta|·strength，衰减 smoothstep 斜率 1.5/半径。
                 s.deltas
@@ -126,7 +197,7 @@ impl RefineSegment {
             .shaping
             .entries
             .iter()
-            .filter(|e| e.enabled)
+            .filter(|e| self.shaping.enabled && e.enabled)
             .flat_map(|e| e.parts.iter())
             .filter(|p| p.is_effective())
             .map(|p| {
@@ -159,13 +230,25 @@ impl<'a> DeformField<'a> {
         warp: Option<&'a crate::WarpBinding>,
         refine: Option<&'a RefineSegment>,
     ) -> Result<Self, RefineFieldError> {
+        Self::with_ranges(warp, refine, &[])
+    }
+
+    /// 编译正式成像路径的形变与已确认范围。
+    ///
+    /// # Errors
+    /// 任一形变场编译失败。
+    pub fn with_ranges(
+        warp: Option<&'a crate::WarpBinding>,
+        refine: Option<&'a RefineSegment>,
+        ranges: &'a [crate::RangeBinding],
+    ) -> Result<Self, RefineFieldError> {
         let warp = warp
             .map(|b| b.object().compile())
             .transpose()
             .map_err(|_| RefineFieldError::UnsupportedInterpretation)?;
         let refine = refine
             .filter(|seg| seg.is_effective())
-            .map(RefineSegment::compile)
+            .map(|segment| segment.compile_with_ranges(ranges))
             .transpose()?;
         Ok(Self { warp, refine })
     }
@@ -179,10 +262,25 @@ impl<'a> DeformField<'a> {
     /// 构图前反查：先旧槽 `B(w)`，再新段 `T⁻¹(·)`。
     #[must_use]
     pub fn inverse(&self, w: Point) -> Point {
+        self.try_inverse(w).unwrap_or(w)
+    }
+
+    /// # Errors
+    /// 新段反查未收敛。
+    pub fn try_inverse(&self, w: Point) -> Result<Point, RefineFieldError> {
         let q = self.warp.as_ref().map_or(w, |field| field.inverse(w));
-        self.refine
-            .as_ref()
-            .map_or(q, |field| field.inverse(q).unwrap_or(q))
+        self.refine.as_ref().map_or(Ok(q), |field| field.inverse(q))
+    }
+
+    /// # Errors
+    /// 旧槽正向投影未收敛。
+    pub fn forward(&self, s: Point) -> Result<Point, RefineFieldError> {
+        let moved = self.refine.as_ref().map_or(s, |field| field.forward(s));
+        self.warp.as_ref().map_or(Ok(moved), |field| {
+            field
+                .forward(moved)
+                .map_err(|_| RefineFieldError::NoConvergence)
+        })
     }
 
     /// 位移上界（S 像素），供足迹外扩：两组分别取再相加。
@@ -282,6 +380,9 @@ impl RefineField<'_> {
     /// 按指定组开关在源点 `s` 处求位移。
     #[must_use]
     pub fn displacement_with(&self, s: Point, groups: RefineGroups) -> [f64; 2] {
+        if !self.contains(s) {
+            return [0.0, 0.0];
+        }
         let mut dx = 0.0;
         let mut dy = 0.0;
         if groups.liquify && self.segment.liquify.enabled {
@@ -309,7 +410,7 @@ impl RefineField<'_> {
             if !stroke.is_effective() {
                 continue;
             }
-            let restore = self.stroke_restore(&stroke.id);
+            let restore = self.stroke_restore(s, &stroke.id);
             if restore >= 1.0 {
                 continue;
             }
@@ -343,7 +444,13 @@ impl RefineField<'_> {
                                 -1.0
                             };
                             // 用 delta 的有符号长度作为径向幅度。
-                            let amp = delta[0].hypot(delta[1]) * sign;
+                            let radius = brush.axis_u[0].hypot(brush.axis_u[1]);
+                            let radial_weight = if self.segment.version == 1 {
+                                1.0
+                            } else {
+                                (len / radius).min(1.0)
+                            };
+                            let amp = delta[0].hypot(delta[1]) * sign * radial_weight;
                             dx += (rx / len) * amp * stroke.strength * weight * keep;
                             dy += (ry / len) * amp * stroke.strength * weight * keep;
                             0.0 // 径向已直接累加，跳过下方切向累加。
@@ -360,7 +467,7 @@ impl RefineField<'_> {
     }
 
     /// 某笔的合并恢复权重：多条恢复笔作用同一原笔时连乘衰减。
-    fn stroke_restore(&self, stroke_id: &str) -> f64 {
+    fn stroke_restore(&self, point: Point, stroke_id: &str) -> f64 {
         let mut keep = 1.0;
         for restore in &self.segment.liquify.restores {
             if restore.disabled {
@@ -368,7 +475,13 @@ impl RefineField<'_> {
             }
             for (target, weight) in restore.targets.iter().zip(&restore.weights) {
                 if target == stroke_id {
-                    keep *= 1.0 - weight;
+                    let center = restore.brush.center;
+                    let local = if self.segment.version == 1 {
+                        1.0
+                    } else {
+                        brush_weight(&restore.brush, 0.0, point, center, center)
+                    };
+                    keep *= 1.0 - weight * local;
                 }
             }
         }
@@ -381,9 +494,19 @@ impl RefineField<'_> {
             return 0.0;
         }
         let mut strongest: f64 = 0.0;
-        for freeze in &self.segment.liquify.freeze {
-            for pair in freeze.points.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
+        let freezes = if self.segment.version == 1 {
+            self.segment.liquify.freeze.as_slice()
+        } else {
+            self.segment.liquify.freeze_at(freeze_ref)
+        };
+        for freeze in freezes {
+            let segment_count = if self.segment.version == 1 {
+                freeze.points.len().saturating_sub(1)
+            } else {
+                freeze.points.len().saturating_sub(1).max(1)
+            };
+            for (index, &a) in freeze.points.iter().take(segment_count).enumerate() {
+                let b = freeze.points.get(index + 1).copied().unwrap_or(a);
                 let dist = point_segment_distance(s, a, b);
                 if dist < freeze.radius {
                     let t = 1.0 - dist / freeze.radius;
@@ -396,6 +519,7 @@ impl RefineField<'_> {
     }
 
     /// 人物形变位移：各部位沿局部轴按到中心距离衰减，再乘独立恢复权重。
+    #[allow(clippy::cast_possible_truncation, reason = "覆盖样点使用源格 f32 坐标")]
     fn shaping_displacement(&self, s: Point) -> (f64, f64) {
         let mut dx = 0.0;
         let mut dy = 0.0;
@@ -421,10 +545,43 @@ impl RefineField<'_> {
                 } else {
                     (part.params.outer - dist) / (part.params.outer - part.params.inner)
                 };
-                let amplitude =
-                    part.params.amount * part.params.inner * 0.5 * weight * (1.0 - part.restore);
-                dx += part.params.axis[0] * amplitude;
-                dy += part.params.axis[1] * amplitude;
+                let coverage = |id: &str| {
+                    self.ranges
+                        .iter()
+                        .find(|range| range.object_id == id)
+                        .map(|range| f64::from(range.coverage.weight_at(s.x as f32, s.y as f32)))
+                };
+                let mut effective = 1.0;
+                if self.segment.version >= 2 && !self.ranges.is_empty() {
+                    effective = part
+                        .range_object_id
+                        .as_deref()
+                        .and_then(coverage)
+                        .unwrap_or(0.0);
+                    for id in [
+                        part.protect_object_id.as_deref(),
+                        part.exclude_object_id.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        effective *= 1.0 - coverage(id).unwrap_or(1.0);
+                    }
+                }
+                let amplitude = part.params.amount
+                    * part.params.inner
+                    * 0.5
+                    * weight
+                    * (1.0 - part.restore)
+                    * effective;
+                let axis = part.params.axis;
+                let (axis, factor) = if self.segment.version < 2 {
+                    (axis, 1.0)
+                } else {
+                    shaping_direction(part, geometry, s)
+                };
+                dx += axis[0] * amplitude * factor;
+                dy += axis[1] * amplitude * factor;
             }
         }
         (dx, dy)
@@ -459,6 +616,9 @@ impl RefineField<'_> {
         target: Point,
         groups: RefineGroups,
     ) -> Result<Point, RefineFieldError> {
+        if self.segment.version >= 2 && !self.contains(target) {
+            return Ok(target);
+        }
         let mut s = target;
         for _ in 0..REFINE_MAX_ITERATIONS {
             let [dx, dy] = self.displacement_with(s, groups);
@@ -468,9 +628,16 @@ impl RefineField<'_> {
             if residual <= REFINE_ITERATION_EPSILON {
                 return Ok(next);
             }
-            s = next;
+            // 阻尼抑制笔刷软边斜率接近 1 时的来回振荡。
+            s = Point::new(s.x.midpoint(next.x), s.y.midpoint(next.y));
         }
         Err(RefineFieldError::NoConvergence)
+    }
+
+    fn contains(&self, point: Point) -> bool {
+        self.support.is_some_and(|(min, max)| {
+            (min[0]..=max[0]).contains(&point.x) && (min[1]..=max[1]).contains(&point.y)
+        })
     }
 
     /// 某点两组叠加是否使局部梯度超过安全界（冲突提示用）。
@@ -481,6 +648,39 @@ impl RefineField<'_> {
         // 两组在同一点朝同一方向且有显著位移时视为冲突。
         let dot = lx * sx + ly * sy;
         dot > 0.0 && lx.hypot(ly) > 0.2 && sx.hypot(sy) > 0.2
+    }
+}
+
+fn shaping_direction(
+    part: &crate::BodyPart,
+    geometry: &crate::PartGeometry,
+    point: Point,
+) -> ([f64; 2], f64) {
+    use crate::BodyPartKind;
+    let axis = part.params.axis;
+    let relative = [point.x - geometry.center.x, point.y - geometry.center.y];
+    let width_factor =
+        || ((relative[0] * axis[0] + relative[1] * axis[1]) / part.params.inner).clamp(-1.0, 1.0);
+    match part.kind {
+        BodyPartKind::Eye => {
+            let radius = relative[0].hypot(relative[1]).max(part.params.inner);
+            (relative.map(|component| component / radius), 1.0)
+        }
+        BodyPartKind::Nose | BodyPartKind::Mouth | BodyPartKind::Neck | BodyPartKind::Waist => {
+            (axis, width_factor())
+        }
+        BodyPartKind::Shoulder | BodyPartKind::UpperLimb | BodyPartKind::LowerLimb => {
+            let span = [
+                geometry.end.x - geometry.start.x,
+                geometry.end.y - geometry.start.y,
+            ];
+            let squared = span[0] * span[0] + span[1] * span[1];
+            let along = ((point.x - geometry.start.x) * span[0]
+                + (point.y - geometry.start.y) * span[1])
+                / squared.max(1.0);
+            (axis, along.clamp(0.0, 1.0))
+        }
+        _ => (axis, 1.0),
     }
 }
 
@@ -684,6 +884,52 @@ mod tests {
         let after = field_after.displacement(p)[0];
         assert!(before.abs() > 0.5);
         assert!(after.abs() < before.abs() * 0.01);
+    }
+
+    #[test]
+    fn local_restore_retains_unpainted_portion_and_legacy_stays_global() {
+        let mut segment = RefineSegment::default();
+        segment.liquify.strokes.push(push("s1", 50.0, 3.0));
+        let outside = Point::new(55.0, 50.0);
+        let before = segment.compile().unwrap().displacement(outside);
+        segment.liquify.restores.push(LiquifyRestore {
+            id: "r1".to_string(),
+            targets: vec!["s1".to_string()],
+            brush: BrushFootprint {
+                center: Point::new(50.0, 50.0),
+                axis_u: [2.0, 0.0],
+                axis_v: [0.0, 2.0],
+            },
+            weights: vec![1.0],
+            disabled: false,
+        });
+        let field = segment.compile().unwrap();
+        assert_eq!(field.displacement(Point::new(50.0, 50.0)), [0.0, 0.0]);
+        assert_eq!(field.displacement(outside), before);
+        segment.version = 1;
+        assert_eq!(segment.compile().unwrap().displacement(outside), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn retained_freeze_protects_only_its_existing_stroke_after_thaw() {
+        let mut segment = RefineSegment::default();
+        let mut protected = push("s1", 50.0, 2.0);
+        protected.freeze_ref = 1;
+        segment.liquify.strokes.push(protected);
+        segment.liquify.freeze_version = 2;
+        let point = Point::new(50.0, 50.0);
+        segment.liquify.frozen_versions.insert(
+            1,
+            vec![crate::FreezeStroke {
+                id: "f1".into(),
+                points: vec![point],
+                radius: 5.0,
+                strength: 1.0,
+            }],
+        );
+        assert_eq!(segment.compile().unwrap().displacement(point), [0.0, 0.0]);
+        segment.liquify.strokes.push(push("s2", 50.0, 2.0));
+        assert!(segment.compile().unwrap().displacement(point)[0] > 1.0);
     }
 
     #[test]

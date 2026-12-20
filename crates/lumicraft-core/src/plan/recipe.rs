@@ -825,7 +825,7 @@ impl ImageRecipe {
     /// 准确绑定的生效形变会使输出 taps 不再由原裁框的透明度决定。
     #[must_use]
     pub const fn has_effective_warp(&self) -> bool {
-        self.warp.is_some()
+        self.warp.is_some() || self.refine.is_some()
     }
 
     /// C18：随确切方案装配的主体／天空覆盖；未生效的区不在其中。

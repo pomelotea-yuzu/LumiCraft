@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-17 · 液化、脸形与身形](2026-12-20-refine-liquify-and-portrait-shaping/proposal.md) · 自由液化可冻结和局部恢复，脸形与身形按人、按部位微调。两组独立开关，蒙版、笔迹和修复随形变与构图对齐。[设计](2026-12-20-refine-liquify-and-portrait-shaping/design.md) · [任务](2026-12-20-refine-liquify-and-portrait-shaping/tasks.md) · [审阅](2026-12-20-refine-liquify-and-portrait-shaping/review.md)
+（暂无。下一个 Change 待讨论后从[阶段三规划](../../docs/engineering/v3-change-plan.md#阶段三-局部与人像)中确定。）
 
 ## 已归档
+
+- [V3-17 · 液化、脸形与身形](archive/2026-12-20-refine-liquify-and-portrait-shaping/proposal.md) · 自由液化可冻结和局部恢复，脸形与身形按人、按部位微调。两组独立开关，蒙版、笔迹和修复随形变与构图对齐。新增段按稳定笔迹/人物/部位 ID 存版本，旧形变槽原位兼容；形变在构图前按同一映射求值、预览与出片共用配方。核心求值、事务、同步隔离、备份恢复与冻结出片已取证。Release 桌面版已复测 JPEG 和 RAW 液化、翻转续画、冻结恢复、双人选人及肢段标定、重开出片和 720 点窄窗。真实遮挡合照与快捷键的验证范围见[任务](archive/2026-12-20-refine-liquify-and-portrait-shaping/tasks.md#4-开发者走查与收尾)。
 
 - [V3-16 · 五官细节、头发与妆容](archive/2026-12-19-refine-portrait-features-hair-and-makeup/proposal.md) · 按人和部位确认覆盖，独立处理左右眼、唇纹、牙齿、头发及妆容。支持手绘和保护，以及按版本续修和出片。新增段按稳定项 ID 存版本，默认旁路、未确认范围待设置不影响出片，已确认依赖失联时整项受阻；核心求值、绑定、同步隔离、备份恢复与 fail-closed 已取证。自动候选派生与真机 GUI 逐项走查未在本轮完成，如实标注见[交接](archive/2026-12-19-refine-portrait-features-hair-and-makeup/HANDOFF.md)与[任务](archive/2026-12-19-refine-portrait-features-hair-and-makeup/tasks.md)。
 

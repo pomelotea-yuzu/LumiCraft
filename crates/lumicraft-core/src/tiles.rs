@@ -288,9 +288,8 @@ pub fn input_footprint_for(
         });
     let in_grid = tile_in_grid(plan, source, &geometry, tile)?;
     let w = reprojection_window(&geometry, in_grid).unwrap_or_else(|| whole(source));
-    let footprint = plan.recipe().warp().map_or(w, |binding| {
-        crate::warp::WarpRead::new(binding.object(), w).source_region(w, source)
-    });
+    let footprint = crate::DeformField::new(plan.recipe().warp(), plan.recipe().refine())
+        .map_or_else(|_| whole(source), |field| field.source_region(w, source));
     // 带前序块时核心先按固定 S 块栅格对齐，再为其读取 halo。
     let aligned = if plan.recipe().has_effective_warp()
         && (plan.neighborhood_ops().is_some() || plan.recipe().skin().is_some())

@@ -823,8 +823,36 @@ impl EditorService {
             .map_or(&[][..], |attachment| attachment.bindings.as_slice());
         // C22 D2/R11：完整绑定编计划，合成/景深都在内；与 render 内部按同一快照
         // 解析出的绑定一致，避免有效合成时 plan_id 失配或漏掉确认的虚化。
-        let plan = if view.lens.is_some() || view.composition.is_some() {
-            RenderPlan::compile_with_lens_blur(
+        let ranges = crate::manual_mask_range::resolve_range_bindings(
+            self,
+            &view.snapshot,
+            session.source.effective_size,
+        )?;
+        let portrait = self.resolve_portrait_binding(
+            view.snapshot.portrait.as_ref(),
+            &session.source.identity.as_hex(),
+            session.source.effective_size,
+        )?;
+        let plan = if portrait.is_some() {
+            RenderPlan::compile_with_portrait(
+                &view.snapshot,
+                target,
+                &view.inputs,
+                view.person.as_ref().map(|attachment| &attachment.binding),
+                view.local_lut.as_ref(),
+                view.skin.as_ref().map(|attachment| &attachment.binding),
+                view.warp.as_ref().map(|attachment| &attachment.binding),
+                view.makeup.as_ref().map(|attachment| &attachment.binding),
+                portrait.as_ref(),
+                auto_bindings,
+                view.composition
+                    .as_ref()
+                    .map(|attachment| &attachment.binding),
+                view.lens.as_ref().map(|attachment| &attachment.ops),
+                &ranges,
+            )?
+        } else {
+            RenderPlan::compile_with_ranges(
                 &view.snapshot,
                 target,
                 &view.inputs,
@@ -838,18 +866,7 @@ impl EditorService {
                     .as_ref()
                     .map(|attachment| &attachment.binding),
                 view.lens.as_ref().map(|attachment| &attachment.ops),
-            )?
-        } else {
-            RenderPlan::compile_with_auto_masks(
-                &view.snapshot,
-                target,
-                &view.inputs,
-                view.person.as_ref().map(|attachment| &attachment.binding),
-                view.local_lut.as_ref(),
-                view.skin.as_ref().map(|attachment| &attachment.binding),
-                view.warp.as_ref().map(|attachment| &attachment.binding),
-                view.makeup.as_ref().map(|attachment| &attachment.binding),
-                auto_bindings,
+                &ranges,
             )?
         };
         let trace = self.lens_trace(
@@ -889,10 +906,10 @@ impl EditorService {
                 view.skin.as_ref().map(|attachment| &attachment.binding),
                 view.warp.as_ref().map(|attachment| &attachment.binding),
                 view.makeup.as_ref().map(|attachment| &attachment.binding),
-                None,
+                portrait.as_ref(),
                 view.auto.as_ref(),
                 view.lens.as_ref(),
-                &[],
+                &ranges,
             )
         });
         let delivered = delivered.map_err(|error| match error {

@@ -510,6 +510,8 @@ fn prod_preview_blocking(
         // FIX08/R03：修边工具帧——保留编辑但不叠合成层变换，供源坐标落笔。
         _ if req.observe == "edge-tool" => Observation::EdgeTool,
         _ if req.observe == "before" => Observation::Before,
+        _ if req.observe == "refine:liquify" => Observation::RefineLiquifyBefore,
+        _ if req.observe == "refine:shaping" => Observation::RefineShapingBefore,
         // V3-15 补齐 · 人像单项/整人前后对照（临时旁路，不改档库）。
         _ if req.observe == "portrait:texture" => Observation::PortraitTextureBefore,
         _ if req.observe == "portrait:tone" => Observation::PortraitToneBefore,
@@ -606,25 +608,27 @@ fn prod_preview_blocking(
         .open_info()
         .map(|i| i.effective_size)
         .unwrap_or((0, 0));
-    let composition = lumicraft_core::FrameGeometry::new(
-        lumicraft_core::Extent::new(extent.0, extent.1),
-        task.snapshot.framing,
-        task.snapshot.crop,
-    )
-    .or_else(|_| {
-        lumicraft_core::FrameGeometry::grid_of(
-            lumicraft_core::Extent::new(extent.0, extent.1),
+    let extent = lumicraft_core::Extent::new(extent.0, extent.1);
+    let extras = task.snapshot.frame_extras.clone();
+    let geometry = if task.snapshot.crop.is_some() {
+        lumicraft_core::FrameGeometry::new_extras(
+            extent,
             task.snapshot.framing,
+            task.snapshot.crop,
+            extras,
         )
-    })
-    .map(|geometry| {
-        lumicraft_service::CompositionWire::of(
-            &geometry,
-            task.identity.edit_generation,
-            &observation,
-        )
-    })
-    .map_err(ServiceError::Document)?;
+    } else {
+        lumicraft_core::FrameGeometry::grid_of_extras(extent, task.snapshot.framing, extras)
+    };
+    let composition = geometry
+        .map(|geometry| {
+            lumicraft_service::CompositionWire::of(
+                &geometry,
+                task.identity.edit_generation,
+                &observation,
+            )
+        })
+        .map_err(ServiceError::Document)?;
     // FIX08/R03：帧自证"是不是修边可接笔的工具帧"。只有 edge-tool 观察帧是工具帧；
     // 合成帧即便同修订也带 has_layer_transform（照片层非默认变换时），修边一律不接源落点。
     let is_tool = observation == Observation::EdgeTool;

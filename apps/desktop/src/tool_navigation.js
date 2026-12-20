@@ -1,5 +1,5 @@
 const homeModes = new Set(["style", "layers"]);
-const portraitTools = new Set(["person", "skin", "portrait", "makeup", "warp", "liquify"]);
+const portraitTools = new Set(["person", "skin", "portrait", "makeup", "warp", "liquify", "bodyShape"]);
 
 export function createToolNavigation({
   document: doc, readLocalTool, confirmCrop, expandPanel, setTool, setLocalTool, setPanelMode, fail,
@@ -22,7 +22,7 @@ export function createToolNavigation({
 
   function select(category, localTool) {
     pending = pending.catch(() => {}).then(async () => {
-      const target = category === "portrait" ? "gradient"
+      const target = category === "portrait" || localTool === "refineLiquify" ? "gradient"
         : homeModes.has(category) || category === "develop" ? "view" : category;
       if (target !== "crop" && !(await confirmCrop())) return false;
       expandPanel();
@@ -37,7 +37,7 @@ export function createToolNavigation({
         const current = readLocalTool();
         const portrait = portraitTools.has(current);
         const fallback = category === "portrait" ? "skin" : "linear";
-        await setLocalTool(localTool ?? (portrait === (category === "portrait") ? current : fallback));
+        await setLocalTool(localTool ?? (current !== "refineLiquify" && portrait === (category === "portrait") ? current : fallback));
       }
       show(category);
       get("panel-body").scrollTop = 0;
@@ -49,6 +49,13 @@ export function createToolNavigation({
   function bind() {
     for (const button of buttons) {
       button.addEventListener("click", () => select(categoryOf(button)).catch(fail));
+    }
+    for (const button of doc.querySelectorAll("[data-shaping-tool]")) {
+      button.addEventListener("click", () => {
+        const tool = button.dataset.shapingTool;
+        const category = tool === "bodyShape" ? "portrait" : "crop";
+        select(category, tool === "crop" ? undefined : tool).catch(fail);
+      });
     }
     for (const [shortcut, id] of [["dock-curve", "curve-fold"], ["dock-mix", "mix-fold"]]) {
       get(shortcut).addEventListener("click", () => {

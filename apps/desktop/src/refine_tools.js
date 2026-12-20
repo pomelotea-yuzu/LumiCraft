@@ -2,7 +2,7 @@
 // 按人/按部位启停与复位、分组对照。无 DOM/IPC 副作用，可单测；由控制器调用。
 
 export const EMPTY_SEGMENT = Object.freeze({
-  version: 1,
+  version: 2,
   liquify: { enabled: true, strokes: [], restores: [], freeze: [], freeze_version: 0 },
   shaping: { enabled: true, entries: [] },
 });
@@ -49,12 +49,21 @@ function brush(center, size, aspect = 1) {
  * 逐段推力 = 相邻锚点的位移向量；径向笔用 delta 的标量分量表示有符号扩缩量。
  * 空轨迹、零位移或零力度返回 null（不记历史）。
  */
-export function buildPushStroke({ id, points, size = 20, strength = 1, softness = 0.5, freezeRef = 0 }) {
+export function fitPushStrength(points, { size, strength, breaks = [] }) {
+  let length = 0;
+  for (let index = 1; index < points.length; index += 1) {
+    if (!breaks.includes(index)) length += Math.hypot(points[index].x - points[index - 1].x, points[index].y - points[index - 1].y);
+  }
+  return length > 0 ? Math.min(strength, size * 0.16 / length) : 0;
+}
+
+export function buildPushStroke({ id, points, size = 20, strength = 1, softness = 0.5, freezeRef = 0, breaks = [] }) {
   if (!Array.isArray(points) || points.length < 2) return null;
   const anchors = points.map((p) => ({ x: p.x, y: p.y }));
   const deltas = [];
   let moved = false;
   for (let i = 1; i < anchors.length; i += 1) {
+    if (breaks.includes(i)) { deltas.push([0, 0]); continue; }
     const dx = anchors[i].x - anchors[i - 1].x;
     const dy = anchors[i].y - anchors[i - 1].y;
     if (Math.abs(dx) > 1e-6 || Math.abs(dy) > 1e-6) moved = true;
@@ -79,13 +88,13 @@ export function buildRadialStroke({ id, point, kind, size = 20, strength = 1, so
   if (kind !== "inflate" && kind !== "deflate") return null;
   if (!point || strength <= 0) return null;
   const center = { x: point.x, y: point.y };
-  const amp = kind === "inflate" ? size * strength : -size * strength;
+  const amp = kind === "inflate" ? size * 0.18 : -size * 0.18;
   return {
     id,
     kind,
-    anchors: [center],
+    anchors: [center, center],
     deltas: [[amp, 0]],
-    brushes: [brush(center, size)],
+    brushes: [brush(center, size), brush(center, size)],
     softness,
     strength,
     freeze_ref: freezeRef,
@@ -104,8 +113,14 @@ export function draftStroke(segment, index, stroke) {
 /** 冻结/解冻：画一笔保护轮廓；clearFreeze 只清当前冻结区，不动已落笔的引用。 */
 export function applyFreeze(segment, stroke) {
   const next = cloneSegment(segment) ?? emptySegment();
-  next.liquify.freeze = stroke ? [stroke] : [];
-  if (stroke) next.liquify.freeze_version = (next.liquify.freeze_version ?? 0) + 1;
+  const group = next.liquify;
+  const version = group.freeze_version ?? 0;
+  if (group.freeze.length && group.strokes.some((item) => item.freeze_ref === version)) {
+    group.frozen_versions ??= {};
+    group.frozen_versions[version] = group.freeze;
+  }
+  group.freeze = stroke ? [...group.freeze, stroke] : [];
+  group.freeze_version = version + 1;
   return next;
 }
 
@@ -175,7 +190,7 @@ export function resetPart(segment, entryId, partId) {
   const entry = next.shaping.entries.find((e) => e.entry_id === entryId);
   const part = entry?.parts?.find((p) => p.part_id === partId);
   if (part) {
-    part.params = { amount: 0, axis: [1, 0], inner: 1, outer: 2 };
+    part.params.amount = 0;
     part.restore = 0;
   }
   return next;
@@ -259,7 +274,7 @@ export function adoptCandidate(segment, entryId, candidate) {
       inner: Math.max(1, geometry.boundary / 2),
       outer: Math.max(2, geometry.boundary * 2),
     },
-    range_object_id: null,
+    range_object_id: candidate.rangeObjectId ?? entry.person_object_id,
     protect_object_id: null,
     exclude_object_id: null,
     restore: 0,
@@ -269,7 +284,7 @@ export function adoptCandidate(segment, entryId, candidate) {
 
 /** 批量采用可靠候选；候选绑定条目/修订/激活一致性由调用方先核对。 */
 export function adoptReliable(segment, entryId, wire) {
-  if (!wire || wire.entry_id !== entryId) return cloneSegment(segment) ?? emptySegment();
+  if (!wire || (wire.entryId ?? wire.entry_id) !== entryId) return cloneSegment(segment) ?? emptySegment();
   let next = cloneSegment(segment) ?? emptySegment();
   for (const c of wire.candidates ?? []) {
     if (c.reliability > 0) next = adoptCandidate(next, entryId, c);

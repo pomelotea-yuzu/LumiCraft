@@ -119,6 +119,7 @@ impl ImageVersions {
                 | crate::PORTRAIT_ENGINE_VERSION
                 | crate::FEATURES_ENGINE_VERSION
                 | crate::REFINE_ENGINE_VERSION
+                | crate::PREVIOUS_REFINE_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
@@ -195,7 +196,10 @@ impl ImageVersions {
             crate::FEATURES_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::FEATURES_ENGINE_VERSION
             }
-            crate::REFINE_DOCUMENT_SCHEMA_VERSION => self.engine == crate::REFINE_ENGINE_VERSION,
+            crate::REFINE_DOCUMENT_SCHEMA_VERSION => matches!(
+                self.engine.as_str(),
+                crate::REFINE_ENGINE_VERSION | crate::PREVIOUS_REFINE_ENGINE_VERSION
+            ),
             _ => false,
         }
     }
@@ -207,8 +211,13 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.refine.is_some() {
-                crate::REFINE_ENGINE_VERSION.to_string()
+            if let Some(segment) = &document.refine {
+                if segment.version == 1 {
+                    crate::PREVIOUS_REFINE_ENGINE_VERSION
+                } else {
+                    crate::REFINE_ENGINE_VERSION
+                }
+                .to_string()
             } else if document
                 .portrait
                 .as_ref()
@@ -799,6 +808,10 @@ fn develop_param_keys(kind: SourceKind) -> &'static [&'static str] {
 impl ImagingSnapshot {
     /// Fixed coverage used by enabled masks and sampled repairs, in first-use order.
     #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "此处按算子顺序汇总整份快照的固定范围依赖"
+    )]
     pub fn range_object_ids(&self) -> Vec<&str> {
         use crate::manual_mask::{ComponentGeometry, MaskComponent};
         use crate::sampled_repair::{RepairEntry, RepairShape};
@@ -888,6 +901,11 @@ impl ImagingSnapshot {
                 }
             }
         }
+        if let Some(segment) = &self.refine {
+            for id in segment.range_object_ids() {
+                add(&mut ids, id);
+            }
+        }
         // V3-15：启用的肤色保护范围对象须随快照解析。
         if let Some(protection) = self
             .light_color
@@ -951,6 +969,7 @@ impl ImagingSnapshot {
                 | crate::PORTRAIT_ENGINE_VERSION
                 | crate::FEATURES_ENGINE_VERSION
                 | crate::REFINE_ENGINE_VERSION
+                | crate::PREVIOUS_REFINE_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1122,6 +1141,7 @@ impl ImagingSnapshot {
         snapshot.film_style = None;
         snapshot.lens_blur = None;
         snapshot.light_color = None;
+        snapshot.refine = None;
         snapshot
     }
 

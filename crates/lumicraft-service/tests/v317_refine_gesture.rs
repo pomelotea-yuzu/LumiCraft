@@ -91,7 +91,8 @@ fn two_strokes_freeze_restore_and_undo() {
 
     // 第二笔引用冻结版本 + 恢复笔作用于 s1。
     let mut seg2 = r1.clone();
-    let mut later = stroke("s2", 1.0);
+    // 留出两笔叠加的安全余量，使本例专门覆盖冻结、恢复与撤销。
+    let mut later = stroke("s2", 0.5);
     later.freeze_ref = 1;
     seg2.liquify.strokes.push(later);
     seg2.liquify.restores.push(LiquifyRestore {

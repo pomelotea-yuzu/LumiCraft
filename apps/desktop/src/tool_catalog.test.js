@@ -64,6 +64,14 @@ test("专用工具入口可搜（裁剪/局部/风格/色彩）", () => {
   assert.ok(searchCatalog(tools, "lut").some((e) => e.key === "tool.style"));
 });
 
+test("液化和身形的搜索结果定位到正常面板与对应工具", () => {
+  const tools = toolEntries();
+  const liquify = locateResult(searchCatalog(tools, "膨胀")[0]);
+  const shaping = locateResult(searchCatalog(tools, "肩线")[0]);
+  assert.deepEqual([liquify.tool, liquify.localTool], ["crop", "refineLiquify"]);
+  assert.deepEqual([shaping.tool, shaping.localTool], ["portrait", "bodyShape"]);
+});
+
 test("选中结果只返回定位描述：含作用域/分类/控件，不含任何补丁或值", () => {
   const c = buildCatalog(model);
   const globalExposure = searchCatalog(c, "曝光").find((e) => e.scope === "global");

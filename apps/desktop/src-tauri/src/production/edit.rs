@@ -555,6 +555,15 @@ pub(super) fn to_patch(req: PatchReq) -> Result<EditPatch, &'static str> {
             };
             EditPatch::ManualMasks(segment)
         }
+        "refine" => {
+            let segment = if clear {
+                None
+            } else {
+                let text = req.segment_json.ok_or("refine patch needs segmentJson")?;
+                Some(serde_json::from_str(&text).map_err(|_| "refine bad segment")?)
+            };
+            EditPatch::Refine(segment)
+        }
         "sampledRepairs" => {
             // V3-12：取样修复段整体替换；clear/缺省 → 移除整段。严格校验在账本应用时做。
             let segment = if clear {

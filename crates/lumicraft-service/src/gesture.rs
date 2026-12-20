@@ -1540,6 +1540,9 @@ fn apply_patch(
                 segment
                     .validate()
                     .map_err(|_| LedgerError::Document(DocumentError::Refine))?;
+                segment
+                    .compile()
+                    .map_err(|_| LedgerError::Document(DocumentError::Refine))?;
             }
             next = next.with_refine(segment.clone());
         }

@@ -23,11 +23,13 @@ use crate::plan::digest;
 /// 文档 schema：液化、脸形与身形段，高于五官段 v21。
 pub const REFINE_DOCUMENT_SCHEMA_VERSION: u32 = 22;
 /// 存档标签：标记文档含新形变段；成像引擎归一口径见 `imaging_engine()`。
-pub const REFINE_ENGINE_VERSION: &str = "0.23.0";
+pub const REFINE_ENGINE_VERSION: &str = "0.24.0";
+/// 初次交付时的存档标签，由段版本 1 复现其算子。
+pub const PREVIOUS_REFINE_ENGINE_VERSION: &str = "0.23.0";
 /// 段版本：字段语义变化必须递增。
-pub const REFINE_SEGMENT_VERSION: u32 = 1;
+pub const REFINE_SEGMENT_VERSION: u32 = 2;
 /// 逐部位算子版本；语义变化必须递增并推进 `imaging_engine()` 归一。
-pub const REFINE_OPERATOR_VERSION: u32 = 1;
+pub const REFINE_OPERATOR_VERSION: u32 = 2;
 
 /// 硬约束：自由液化笔迹上限（含恢复笔）。
 pub const REFINE_MAX_LIQUIFY_STROKES: usize = 64;
@@ -321,6 +323,9 @@ pub struct LiquifyGroup {
     /// 冻结版本：每次确认冻结编辑递增，笔迹引用它。
     #[serde(default)]
     pub freeze_version: u32,
+    /// 冻结编辑前仍被已确认笔迹引用的版本。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub frozen_versions: std::collections::BTreeMap<u32, Vec<FreezeStroke>>,
 }
 
 /// 新段各组的默认开关为开。
@@ -337,6 +342,7 @@ impl Default for LiquifyGroup {
             restores: Vec::new(),
             freeze: Vec::new(),
             freeze_version: 0,
+            frozen_versions: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -348,6 +354,7 @@ impl LiquifyGroup {
         if self.strokes.len() > REFINE_MAX_LIQUIFY_STROKES
             || self.restores.len() > REFINE_MAX_RESTORE_STROKES
             || self.freeze.len() > REFINE_MAX_FREEZE_STROKES
+            || self.frozen_versions.len() > REFINE_MAX_LIQUIFY_STROKES
         {
             return Err(AnalysisError::WeightOutOfRange);
         }
@@ -371,6 +378,17 @@ impl LiquifyGroup {
             }
             ids.push(&restore.id);
         }
+        for (&version, freezes) in &self.frozen_versions {
+            if version == 0
+                || version >= self.freeze_version
+                || freezes.len() > REFINE_MAX_FREEZE_STROKES
+            {
+                return Err(AnalysisError::WeightOutOfRange);
+            }
+            for freeze in freezes {
+                freeze.validate()?;
+            }
+        }
         for freeze in &self.freeze {
             freeze.validate()?;
             if ids.contains(&freeze.id.as_str()) {
@@ -379,6 +397,16 @@ impl LiquifyGroup {
             ids.push(&freeze.id);
         }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn freeze_at(&self, version: u32) -> &[FreezeStroke] {
+        if version == 0 {
+            return &[];
+        }
+        self.frozen_versions
+            .get(&version)
+            .map_or(self.freeze.as_slice(), Vec::as_slice)
     }
 
     /// 是否有实际生效的液化位移。
@@ -405,6 +433,12 @@ impl LiquifyGroup {
         }
         for freeze in &self.freeze {
             parts.extend(freeze.canonical());
+        }
+        for (&version, freezes) in &self.frozen_versions {
+            parts.push(format!("frozen:{version}"));
+            for freeze in freezes {
+                parts.extend(freeze.canonical());
+            }
         }
         parts
     }
@@ -828,12 +862,31 @@ impl RefineSegment {
         self.liquify.is_effective() || self.shaping.is_effective()
     }
 
+    /// 形变成像使用的固定范围。旧解释读取其自身保存的几何。
+    pub(crate) fn range_object_ids(&self) -> impl Iterator<Item = &str> {
+        self.shaping
+            .entries
+            .iter()
+            .filter(|entry| self.version >= 2 && self.shaping.enabled && entry.enabled)
+            .flat_map(|entry| &entry.parts)
+            .filter(|part| part.is_effective())
+            .flat_map(|part| {
+                [
+                    part.range_object_id.as_deref(),
+                    part.protect_object_id.as_deref(),
+                    part.exclude_object_id.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+            })
+    }
+
     /// 严格校验：版本、两组、来源解释。
     ///
     /// # Errors
     /// 版本不符、任一组或来源解释非法时返回权重错误。
     pub fn validate(&self) -> Result<(), AnalysisError> {
-        if self.version != REFINE_SEGMENT_VERSION {
+        if !matches!(self.version, 1 | REFINE_SEGMENT_VERSION) {
             return Err(AnalysisError::WeightOutOfRange);
         }
         self.liquify.validate()?;
@@ -859,10 +912,7 @@ impl RefineSegment {
     /// 成像身份：只取实际生效的两组；停用值与中性笔不贡献，避免击穿缓存。
     #[must_use]
     pub fn imaging_canonical(&self) -> Vec<String> {
-        let mut parts = vec![
-            "refine".to_string(),
-            format!("operator:{REFINE_OPERATOR_VERSION}"),
-        ];
+        let mut parts = vec!["refine".to_string(), format!("operator:{}", self.version)];
         if self.liquify.is_effective() {
             // 冻结版本影响每笔的作用判定，随生效组进入成像身份。
             parts.push("liquify".to_string());
@@ -870,6 +920,11 @@ impl RefineSegment {
             for stroke in &self.liquify.strokes {
                 if stroke.is_effective() {
                     parts.extend(stroke.canonical());
+                    if self.version >= 2 {
+                        for freeze in self.liquify.freeze_at(stroke.freeze_ref) {
+                            parts.extend(freeze.canonical());
+                        }
+                    }
                 }
             }
             for restore in &self.liquify.restores {

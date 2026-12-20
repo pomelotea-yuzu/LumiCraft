@@ -1179,7 +1179,9 @@
     .histogram-scale { padding: 4px 2px 0; color: var(--muted); font-size: 10px; }
     #histogram-note { margin: 5px 0 0; font-size: 10px; }
     #panel[data-category="portrait"] :is(#region-list, #region-actions, #local-params, [data-local-tool="linear"], [data-local-tool="radial"], [data-local-tool="brush"], [data-local-tool="subject"], [data-local-tool="sky"]),
-    #panel[data-category="gradient"] :is([data-local-tool="skin"], [data-local-tool="makeup"], [data-local-tool="warp"], [data-local-tool="liquify"]) { display: none; }
+    #panel[data-category="gradient"] :is([data-local-tool="skin"], [data-local-tool="makeup"], [data-local-tool="warp"], [data-local-tool="liquify"], [data-shaping-tool]),
+    #panel[data-category="crop"] #local-controls > :not(#refine-controls),
+    #panel[data-refine-tool="shaping"] #local-controls > :not(#local-tools, #refine-controls) { display: none; }
     #curation-bar button { min-height: 26px; }
     #grid-slot .photo-card {
       border-color: var(--line-soft); background: var(--gallery-card); box-shadow: none; padding: 5px;

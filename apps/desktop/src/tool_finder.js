@@ -92,9 +92,9 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
     const specDefaults = new Map(
       (readPanelModel()?.groups ?? []).flatMap((g) => g.items).map((it) => [it.key, it.default ?? 0]),
     );
-    const adjusted = new Set(adjustedKeys(readDocument(), (key, value) =>
+    const adjusted = new Map(adjustedKeys(readDocument(), (key, value) =>
       Number(value) === Number(specDefaults.get(key) ?? 0),
-    ).map((e) => e.key));
+    ).map((item) => [item.key, item.disabled]));
     for (let i = 0; i < findResults.length; i += 1) {
       const entry = findResults[i];
       const item = document.createElement("div");
@@ -110,7 +110,7 @@ export function createToolFinder({ document, openTopLayer, closeTopLayer, locate
       const toolId = entry.key;
       const isFav = toolPrefs.favorites.includes(toolId);
       const shortcut = toolPrefs.shortcuts[toolId] ? ` [${toolPrefs.shortcuts[toolId]}]` : "";
-      const adjustedMark = adjusted.has(entry.key) ? " · 已调整" : "";
+      const adjustedMark = !adjusted.has(entry.key) ? "" : adjusted.get(entry.key) ? " · 已停用" : " · 已调整";
       row.textContent = `${isFav ? "★ " : ""}${entry.label} · ${scope}${entry.groupTitle ? ` · ${entry.groupTitle}` : ""}${adjustedMark}${shortcut}`;
       row.addEventListener("click", () => {
         choose(findResults[i]);

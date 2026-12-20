@@ -1640,15 +1640,26 @@ const refineController = createRefineController({
     state.editGeneration = out.renderGeneration;
     state.doc = out.document;
     state.draft = null;
+    saveStatus.invalidate("confirmation");
     void refreshVariantIdentity();
+    void refreshStatus();
     syncControlsFrom(state.doc);
     return true;
   },
   requestPreview: () => requestPreview(),
+  applyDraft: (segment) => applyPatches([refinePatch(segment)]),
+  finishDraft: () => finishGesture(),
+  cancelDraft: () => cancelGesture(),
+  onCompare: (group) => { state.refineCompare = group; },
+  requestOverlay: () => scheduleOverlay(),
+  requestMarking: (candidate, entryId) => {
+    state.refineMarking = { candidate, entryId, points: [], activation: state.activationId, revision: state.revision };
+    status("在照片上依次点选部位的固定端和移动端，按 Esc 取消");
+  },
   readActivation: () => state.activationId,
   readRevision: () => state.revision,
   readSegment: () => state.doc?.refine ?? null,
-  selectedCandidate: () => state.refinePerson ?? null,
+  selectedCandidate: () => state.refinePerson?.activation === state.activationId ? state.refinePerson : null,
 });
 
 // ---- FIX02 只观测探针：与成像共用一个单调时钟，fire-and-forget，不串行阻塞调度 ----
@@ -2030,7 +2041,7 @@ function onLayoutResize() {
  * 返回 true 表示可以继续定位；"继续编辑"保留草稿与焦点并取消本次定位。
  */
 function resolveCropBeforeLocate() {
-  if (state.tool !== "crop" || !state.cropDraft) return Promise.resolve(true);
+  if (state.tool !== "crop" || !state.cropDraft || !cropDraftChanged(state.cropDraft)) return Promise.resolve(true);
   return new Promise((resolve) => {
     const dialog = document.getElementById("crop-leave-dialog");
     const finish = document.getElementById("crop-leave-finish");
@@ -2044,16 +2055,23 @@ function resolveCropBeforeLocate() {
       stay?.removeEventListener("click", onStay);
       resolve(decision);
     };
-    const onFinish = () => {
-      document.getElementById("crop-done")?.click();
-      settle(true);
+    let pending = false;
+    const applyAndLeave = async (action) => {
+      if (pending) return;
+      pending = true;
+      try {
+        exitLevelMode();
+        await action();
+        settle(true);
+      } catch (error) {
+        fail(error?.message || String(error));
+        settle(false);
+      }
     };
-    const onDiscard = () => {
-      document.getElementById("crop-cancel")?.click();
-      settle(true);
-    };
-    const onStay = () => settle(false);
-    const onCancel = (event) => { event.preventDefault(); settle(false); };
+    const onFinish = () => void applyAndLeave(completeCropDraft);
+    const onDiscard = () => void applyAndLeave(abandonCropDraft);
+    const onStay = () => { if (!pending) settle(false); };
+    const onCancel = (event) => { event.preventDefault(); onStay(); };
     dialog?.addEventListener("cancel", onCancel);
     finish?.addEventListener("click", onFinish);
     discard?.addEventListener("click", onDiscard);
@@ -2079,7 +2097,12 @@ async function locateTool(loc) {
     } else if (loc.tool === "rawDevelop") {
       if (await selectToolCategory("develop")) document.getElementById("tool-develop").focus();
     } else {
-      await selectToolCategory(loc.tool, loc.localTool);
+      if (await selectToolCategory(loc.tool, loc.localTool)) {
+        const target = loc.localTool === "refineLiquify" ? document.querySelector('[data-refine-brush="push"]')
+          : loc.localTool === "bodyShape" ? document.getElementById("refine-add-entry") : null;
+        target?.scrollIntoView({ block: "nearest" });
+        target?.focus({ preventScroll: true });
+      }
     }
     return;
   }
@@ -2321,6 +2344,8 @@ async function invalidateContext() {
   state.paintedEdit = null;
   state.warpStroke = null;
   state.refineStroke = null;
+  state.refineMarking = null;
+  refineController.cancelStroke();
   state.liquifyHover = null;
   // V3-08/R2：编辑/视图/对照身份变化，作废在途取样请求与未采用的候选。
   state.sampleGuard.reset();
@@ -2413,10 +2438,13 @@ function syncLocalPanel(doc) {
     ? state.localTool : null;
   warpController.setMode(warpMode);
   // V3-17：新自由液化与脸形身形各有独立入口；旧「手动液化」仍指向 warp 控制器。
-  const refineTool = state.localTool === "refineLiquify" ? "liquify"
-    : state.localTool === "bodyShape" ? "shaping" : null;
-  refineController.setVisible(!!refineTool);
+  const refineTool = state.tool !== "gradient" ? null
+    : state.localTool === "refineLiquify" ? "liquify"
+      : state.localTool === "bodyShape" ? "shaping" : null;
+  panelEl.dataset.refineTool = refineTool ?? "";
+  document.getElementById("refine-back-to-crop").hidden = refineTool !== "liquify";
   if (refineTool) refineController.setTab(refineTool);
+  refineController.setVisible(!!refineTool);
   for (const btn of document.querySelectorAll("[data-local-tool]")) {
     btn.dataset.active = btn.dataset.localTool === state.localTool ? "1" : "0";
   }
@@ -2441,7 +2469,7 @@ function syncLocalPanel(doc) {
     skin: "先识别皮肤并显式应用；画布点击落祛瑕点，拖动移动，Alt+点击删除。",
     portrait: "选中一人后分别调整肤质、肤色与光影；快速精修需明确采用。",
   };
-  localHintEl.textContent = hints[state.localTool];
+  localHintEl.textContent = hints[state.localTool] ?? "";
   syncPersonPanel();
   if (localParamControls) {
     for (const control of localParamControls) {
@@ -2620,7 +2648,7 @@ async function buildPersonMask() {
     if (!stillSelected()) return;
     if (!confirmed?.object_id) throw new Error("没有生成范围对象");
     // V3-17：已确认的人物范围供「脸形与身形」选人建档复用（同一人稳定 entry_id）。
-    state.refinePerson = { entryId: `person-${index + 1}`, personObjectId: confirmed.object_id };
+    if (part === "person") state.refinePerson = { activation, personObjectId: confirmed.object_id };
 
     // 构造新蒙版 + automatic 组件，挂到段（只存引用与规则，不复制轮廓）。
     const seg = state.manualMaskSegment ?? current()?.manual_masks ?? { version: 1, masks: [] };
@@ -3851,11 +3879,13 @@ function drawOverlay() {
     markersHidden: state.sampledRepair.markersHidden ?? false,
     person: state.person,
     liquifyHover: state.liquifyHover,
+    refinePart: refineController.selectedPart(),
     gesture: state.gesture,
     fix02Pending: fix02OverlayPending,
     fix02LastInputT,
     doc: current(),
-    maskOverlay: objectCoverageOnCanvas() ?? state.maskOverlay,
+    maskOverlay: ["refineLiquify", "bodyShape"].includes(state.localTool)
+      ? null : objectCoverageOnCanvas() ?? state.maskOverlay,
     maskOverlayMode: objectCoverageOnCanvas() ? "color" : maskPanel.state.overlay,
     rangeCandidateOverlay: state.rangeCandidateOverlay,
     sampleMark: state.sampleMark,
@@ -4329,36 +4359,34 @@ function queueLiquify(stroke) {
   }]);
 }
 
-// V3-17：把所见画面的点回投到源网格 S 后落到形变段，按起笔基线保存推力。
-async function commitRefineStroke(stroke) {
-  const brush = refineController.brush();
-  let points = stroke.points.map((p) => [p.x, p.y]);
-  if (brush === "freeze") {
-    await refineController.drawFreeze(stroke.points.map((p) => ({ x: p.x, y: p.y })));
-    return;
+function refinePatch(segment) {
+  return { kind: "refine", segmentJson: JSON.stringify(segment) };
+}
+
+// 用起笔帧的确认修订投影，画面草稿变化后仍沿用同一份基线。
+async function refineStrokeDraft(stroke) {
+  const sequence = ++stroke.sequence;
+  const { paint, brush, baseline, options } = stroke;
+  if (!matchesRefinePaint(paint)) return null;
+  const out = await invoke("prod_refine_project", {
+    req: {
+      activation: paint.activation, revision: paint.revision,
+      direction: "toSource", points: stroke.points.map((p) => [p.x, p.y]),
+    },
+  });
+  if (sequence !== stroke.sequence || !matchesRefinePaint(paint)) return null;
+  const mapped = out.points.map(([x, y]) => ({ x, y }));
+  if (brush === "freeze") return refineController.freezeDraft(mapped, baseline, options.size);
+  if (brush === "restore") {
+    const targets = baseline?.liquify?.strokes.map((item) => item.id) ?? [];
+    return refineController.restoreDraft(targets, mapped.at(-1), baseline, options.size, options.strength);
   }
-  if (points.length > 1) {
-    const out = await invoke("prod_refine_project", {
-      req: {
-        activation: state.activationId, revision: state.revision,
-        direction: "toSource", points,
-      },
-    });
-    points = out.points;
-  }
-  const mapped = points.map(([x, y]) => ({ x, y }));
-  if (brush === "push") {
-    refineController.beginStroke();
-    await refineController.commitStroke(mapped);
-  } else if (brush === "restore") {
-    const seg = state.doc?.refine ?? null;
-    const targets = (seg?.liquify?.strokes ?? []).map((s) => s.id);
-    await refineController.restoreAt(targets, mapped[0]);
-  } else {
-    // 膨胀/收缩：单点径向笔。
-    refineController.beginStroke();
-    await refineController.commitStroke(mapped.slice(0, 1));
-  }
+  return refineController.previewStroke(mapped, baseline, { ...options, breaks: stroke.breaks }, brush);
+}
+
+function queueRefineStroke(stroke) {
+  const updating = refineStrokeDraft(stroke);
+  return updating.then((draft) => draft && applyPatches([refinePatch(draft)]));
 }
 
 async function abortLiquify(error) {
@@ -4613,7 +4641,7 @@ canvas.addEventListener("pointerdown", async (event) => {
         radius: Number(document.getElementById("warp-radius").value),
       };
       await ensureGesture();
-    } else if (state.tool === "gradient" && ["refineLiquify", "bodyShape"].includes(state.localTool)) {
+    } else if (state.tool === "gradient" && state.localTool === "refineLiquify") {
       // V3-17：新形变笔刷按下，映射固定在起笔帧；一个按下到松手合成一笔。
       const paint = state.paintedEdit;
       if (event.button !== 0 || !event.isPrimary || state.gesture || state.gesturePending
@@ -4622,10 +4650,34 @@ canvas.addEventListener("pointerdown", async (event) => {
       const strength = Number(document.getElementById("refine-strength").value);
       if (!point || !(strength > 0)) return;
       canvas.setPointerCapture(event.pointerId);
+      refineController.beginStroke();
       state.refineStroke = {
-        paint, pointerId: event.pointerId, points: [point.w],
+        paint, pointerId: event.pointerId, points: [point.w], breaks: [], sequence: 0,
+        brush: refineController.brush(), baseline: state.doc?.refine ?? null,
+        options: refineController.brushOptions(),
       };
       await ensureGesture();
+    } else if (state.tool === "gradient" && state.localTool === "bodyShape") {
+      const marking = state.refineMarking;
+      const point = refinePoint(event, state.paintedEdit);
+      if (!marking || !point || event.button !== 0) return;
+      const out = await invoke("prod_refine_project", { req: {
+        activation: marking.activation, revision: marking.revision, direction: "toSource",
+        points: [[point.w.x, point.w.y]],
+      } });
+      if (state.refineMarking !== marking || marking.activation !== state.activationId
+          || marking.revision !== state.revision) return;
+      const [x, y] = out.points[0];
+      marking.points.push({ x, y });
+      if (marking.points.length === 1) {
+        status("已设置固定端，请点选移动端");
+        return;
+      }
+      state.refineMarking = null;
+      if (!(await refineController.markPart(marking.candidate, marking.entryId, marking.points))) {
+        status("未保存标定，请重新选择部位和两个端点");
+      }
+      return;
     } else if (state.tool === "gradient" && state.localTool === "warp") {
       return; // 自动工具只在右栏编辑，不落通用局部选区。
     } else if (state.tool === "gradient") {
@@ -4718,17 +4770,31 @@ canvas.addEventListener("pointermove", async (event) => {
     }
     return;
   }
-  if (["refineLiquify", "bodyShape"].includes(state.localTool) && state.tool === "gradient") {
+  if (state.localTool === "refineLiquify" && state.tool === "gradient") {
     const stroke = state.refineStroke;
+    const paint = stroke?.paint ?? state.paintedEdit;
+    const point = refinePoint(event, paint);
+    const radius = stroke?.options.size ?? refineController.brushOptions().size;
+    state.liquifyHover = point ? { ...composedToDevice(paint.mapping, point.o), radius } : null;
+    scheduleOverlay();
     if (!stroke || stroke.pointerId !== event.pointerId) return;
-    const point = refinePoint(event, stroke.paint);
-    if (!point) return;
+    if (!point) {
+      stroke.outside = true;
+      return;
+    }
     const last = stroke.points.at(-1);
-    if (Math.hypot(point.w.x - last.x, point.w.y - last.y) >= 2) {
-      if (stroke.points.length >= 512) return;
+    if (stroke.outside && ["freeze", "restore"].includes(stroke.brush)) return;
+    if ((stroke.outside || Math.hypot(point.w.x - last.x, point.w.y - last.y) >= 2) && stroke.points.length < 256) {
+      if (stroke.outside) {
+        stroke.breaks.push(stroke.points.length);
+        stroke.outside = false;
+      }
       stroke.points.push(point.w);
-      state.liquifyHover = { ...composedToDevice(stroke.paint.mapping, point.o), radius: Number(document.getElementById("refine-size").value) };
-      scheduleOverlay();
+      if (stroke.brush === "push") {
+        void queueRefineStroke(stroke).catch((error) => {
+          if (state.refineStroke === stroke) fail(error?.message || String(error));
+        });
+      }
     }
     return;
   }
@@ -4845,20 +4911,24 @@ canvas.addEventListener("pointerup", async (event) => {
   }
   if (state.refineStroke) {
     const stroke = state.refineStroke;
-    state.refineStroke = null;
     if (stroke.pointerId !== event.pointerId) return;
+    state.refineStroke = null;
     try {
       const point = refinePoint(event, stroke.paint);
-      if (point && Math.hypot(point.w.x - stroke.points.at(-1).x, point.w.y - stroke.points.at(-1).y) >= 0.5) {
-        if (stroke.points.length < 512) stroke.points.push(point.w);
+      if (!stroke.outside && point && Math.hypot(point.w.x - stroke.points.at(-1).x, point.w.y - stroke.points.at(-1).y) >= 0.5) {
+        if (stroke.points.length < 257) stroke.points.push(point.w);
       }
       await state.gesturePending;
       if (!matchesRefinePaint(stroke.paint)) { await cancelGesture(); return; }
-      await commitRefineStroke(stroke);
-      await finishGesture();
+      const draft = await refineStrokeDraft(stroke);
+      if (!draft) { await cancelGesture(); return; }
+      const final = applyPatches([refinePatch(draft)]);
+      await Promise.all([final, finishGesture()]);
     } catch (error) {
       await cancelGesture();
       fail(error?.message || String(error));
+    } finally {
+      refineController.cancelStroke();
     }
     return;
   }
@@ -4917,7 +4987,14 @@ window.addEventListener("keydown", (event) => {
 }, true);
 
 window.addEventListener("keydown", async (event) => {
-  if (event.key !== "Escape" || (!state.gesture && !state.gesturePending)) return;
+  if (event.key !== "Escape") return;
+  if (state.refineMarking) {
+    state.refineMarking = null;
+    status("已取消部位标定");
+    event.preventDefault();
+    return;
+  }
+  if (!state.gesture && !state.gesturePending) return;
   event.preventDefault();
   state.pendingPointer = null;
   await invalidateContext();

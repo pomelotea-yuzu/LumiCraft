@@ -124,6 +124,7 @@ struct SampleStage<'a> {
     warp: Option<&'a crate::WarpBinding>,
     /// V3-17：已核对的形变段；无生效组时为 `None`。
     refine: Option<&'a crate::RefineSegment>,
+    refine_ranges: &'a [crate::RangeBinding],
     /// V3-15：肤色保护覆盖（已核对）；只减弱自然饱和度与饱和度的联合输出。
     skin_protection: Option<&'a CoverageMap>,
     #[cfg(test)]
@@ -144,6 +145,7 @@ impl<'a> SampleStage<'a> {
         local_lut: None,
         warp: None,
         refine: None,
+        refine_ranges: &[],
         skin_protection: None,
         #[cfg(test)]
         probe: None,
@@ -166,6 +168,7 @@ impl<'a> SampleStage<'a> {
             local_lut: config.local_lut(),
             warp: config.warp(),
             refine: config.refine(),
+            refine_ranges: config.range_bindings(),
             skin_protection: config.skin_protection(),
             #[cfg(test)]
             probe: config.probe(),
@@ -1541,6 +1544,7 @@ fn execute_composed_with_gain(
             local_lut: None,
             warp: None,
             refine: None,
+            refine_ranges: &[],
             skin_protection: None,
             #[cfg(test)]
             probe: None,
@@ -1612,7 +1616,7 @@ fn execute_with_units(
     .with_masks(manual, composition.monochrome);
     // C16/V3-17：形变对象与形变段在 plan 编译入口已校验，这里重编译只为拿到查询场；
     // 失败只可能是内部不一致，明确报错而不是静默丢掉形变。旧槽与新段合成一个反查场。
-    let deform = crate::DeformField::new(stage.warp, stage.refine)
+    let deform = crate::DeformField::with_ranges(stage.warp, stage.refine, stage.refine_ranges)
         .map_err(|_| ExecError::Warp(crate::WarpError::NotInvertible))?;
     let warp = if deform.is_effective() {
         Some(&deform)
@@ -2081,7 +2085,9 @@ fn reproject_pixel(
         return Ok([0.0; SAMPLES_PER_PIXEL]);
     }
     let discrete_w = |center: Point| {
-        let q = field.inverse(center);
+        let q = field
+            .try_inverse(center)
+            .map_err(|_| ExecError::Warp(crate::WarpError::NoConvergence))?;
         if q == center {
             return read_source_tap(processed, footprint, center);
         }

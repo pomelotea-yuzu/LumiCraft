@@ -349,7 +349,8 @@ fn has_position_bound_edits(doc: &EditDocument) -> bool {
     !doc.repair_spots.is_empty()
         || !doc.local_regions.is_empty()
         || doc.crop.is_some()
-        || doc.warp.as_ref().is_some_and(|s| s.enabled)
+        || doc.warp.is_some()
+        || doc.refine.is_some()
         || doc.skin.is_some()
         || doc.makeup.is_some()
         || doc.composition.as_ref().is_some_and(|s| !s.is_empty())
@@ -2096,7 +2097,7 @@ impl EditorService {
                 warp,
                 makeup,
                 auto_bindings,
-                None,
+                composition.as_ref().map(|attachment| &attachment.binding),
                 lens.map(|attachment| &attachment.ops),
                 ranges,
             )?
@@ -4340,6 +4341,17 @@ const LEAVE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 fn observed_document(candidate: &EditDocument, observation: &Observation) -> EditDocument {
     match observation {
         Observation::After => candidate.clone(),
+        Observation::RefineLiquifyBefore | Observation::RefineShapingBefore => {
+            let mut observed = candidate.clone();
+            if let Some(segment) = observed.refine.as_mut() {
+                if *observation == Observation::RefineLiquifyBefore {
+                    segment.liquify.enabled = false;
+                } else {
+                    segment.shaping.enabled = false;
+                }
+            }
+            observed
+        }
         Observation::Before => EditDocument {
             // V3-07：同构图对照保留扩展段（设计 §3「保留同构图的原图分割对照」）；
             // 只清掉全局/局部/曲线/颜色混合，构图角、裁框与扩展段保持不变。

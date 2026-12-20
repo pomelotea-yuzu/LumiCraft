@@ -62,6 +62,13 @@ export function adjustedKeys(document, isDefault) {
       }
     }
   }
+  const refine = document?.refine;
+  if (refine?.liquify?.strokes?.length || refine?.liquify?.freeze?.length) {
+    out.push({ key: "tool.liquify", disabled: !refine.liquify.enabled });
+  }
+  if (refine?.shaping?.entries?.some((entry) => entry.parts.length)) {
+    out.push({ key: "tool.bodyShape", disabled: !refine.shaping.enabled });
+  }
   return out;
 }
 

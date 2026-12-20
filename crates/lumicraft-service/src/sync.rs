@@ -1288,7 +1288,8 @@ impl EditorService {
                         || merged.sampled_repairs.is_some()
                         || !merged.local_regions.is_empty()
                         || !merged.repair_spots.is_empty()
-                        || merged.warp.is_some();
+                        || merged.warp.is_some()
+                        || merged.refine.is_some();
                 if has_positioned_edits {
                     let before_lens = merged
                         .raw_develop

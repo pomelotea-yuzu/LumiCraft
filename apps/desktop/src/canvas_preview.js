@@ -176,11 +176,14 @@ export function createCanvasPreview({
       // 整图工具视图：显示当前全局与局部效果，但不应用裁剪；可见网格就是 G
       return { mode: "cropview", observe: "after", composition, grid: visibleGrid(composition, "cropview"), origin: { x: 0, y: 0 } };
     }
+    const refineCompare = state.tool === "gradient"
+      && ["bodyShape", "refineLiquify"].includes(state.localTool) && state.refineCompare;
+    const observe = refineCompare ? `refine:${refineCompare}` : "after";
     if (state.view === "full100") {
       const region = clampOutputRegion(composition, vp, state.pan.x, state.pan.y);
       return {
         mode: "full100",
-        observe: "after",
+        observe,
         composition,
         grid: { width: region.width, height: region.height },
         origin: { x: region.x, y: region.y },
@@ -194,7 +197,7 @@ export function createCanvasPreview({
       state.pan.y = region.y;
       return {
         mode: "scaled",
-        observe: "after",
+        observe,
         composition,
         // grid 用成片取样矩形：frameMapping 的 scale=画布物理/成片=倍率，命中测试才对齐。
         grid: { width: region.width, height: region.height },
@@ -209,7 +212,7 @@ export function createCanvasPreview({
     if (edgeTool) {
       return { mode: "fit", observe: "edge-tool", composition, grid: output, origin: { x: 0, y: 0 } };
     }
-    return { mode: "fit", observe: "after", composition, grid: output, origin: { x: 0, y: 0 } };
+    return { mode: "fit", observe, composition, grid: output, origin: { x: 0, y: 0 } };
   }
 
   // FIX02：一在途一待办的槽由前端持有。在途记成 Promise，确认帧才能等它收尾后再取新票。
@@ -405,6 +408,7 @@ export function createCanvasPreview({
         if (
           requestedSource === state.sourceId &&
           requestedView === state.viewGeneration &&
+          req.editGeneration === state.editGeneration &&
           seq > state.lastFrameSeq
         ) {
           fail(error?.message || String(error));

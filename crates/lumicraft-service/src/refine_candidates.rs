@@ -309,14 +309,19 @@ impl EditorService {
             lumicraft_io::AlphaHandling::FlattenOnLinearWhite,
         );
         let proxy = crate::person::downscale(&srgb);
-        let all = crate::skin::observe_all_faces(&proxy)?;
+        let all = crate::skin::observe_all_faces(&proxy).ok();
 
         // 人物归属：单人直接用；多人按人物覆盖归属，歧义则不猜。
-        let face = if all.faces.len() == 1 {
-            Some(&all.faces[0])
-        } else {
+        let face = all.as_ref().and_then(|all| {
             let archive = self.archive_handle();
             let person_coverage = archive.as_ref().and_then(|archive| {
+                if let Some(stored) = archive.load_range_object(&person_object_id).ok()? {
+                    let bound = stored.binding().ok()?;
+                    let reference = bound.reference();
+                    return (reference.source_hex == source_hex
+                        && reference.source_size == source_size)
+                        .then(|| bound.coverage().clone());
+                }
                 let stored = archive.load_person_mask(&person_object_id).ok()??;
                 let key = lumicraft_core::AnalysisRequestKey {
                     source_hex: stored.reference.source_hex.clone(),
@@ -340,8 +345,14 @@ impl EditorService {
                     coverage.weight_at(x * source_size.0 as f32, y * source_size.1 as f32)
                 })
             };
-            crate::skin::skin_face_for_person(&all.faces, weight)
-        };
+            if person_coverage.is_none() && all.faces.len() == 1 {
+                Some(&all.faces[0])
+            } else if all.truncated {
+                None
+            } else {
+                crate::skin::skin_face_for_person(&all.faces, weight)
+            }
+        });
 
         let proxy_size = (proxy.width, proxy.height);
         let mut candidates = Vec::new();
@@ -382,7 +393,11 @@ impl EditorService {
                     });
                     continue;
                 }
-                let reliability = if all.overflow { 0.4 } else { 0.9 };
+                let reliability = if all.as_ref().is_some_and(|all| all.overflow) {
+                    0.4
+                } else {
+                    0.9
+                };
                 let rect = derive_part_rect(rect_face, &pts, proxy_size, 0.25)
                     .map(|r| proxy_rect_to_source(r, proxy_size, source_size));
                 if let Some((x0, y0, x1, y1)) = rect {
