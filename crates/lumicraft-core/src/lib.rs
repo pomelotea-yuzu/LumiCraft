@@ -95,13 +95,13 @@ pub use creative_style::{
     COLOR_DUOTONE_KEY, COLOR_FILM_TONE_KEY, COLOR_GRADIENT_KEY, COLOR_LUT_KEY, COLOR_MATCH_KEY,
     COLOR_SELECTIVE_KEY, COLOR_SPLIT_TONE_KEY, CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION,
     CREATIVE_STYLE_ENGINE_VERSION, CREATIVE_STYLE_OPERATOR_VERSION, CREATIVE_STYLE_SEGMENT_VERSION,
-    ColorEffect, ColorGrade, ColorOps, ColorSample, CreativeStyleError, CreativeStyleSegment,
-    DEFAULT_COLOR_ORDER, Duotone, EffectOps, EffectStack, FadeEffect, GlowExtension, GradientMap,
-    GrainSize, HueMap, HueRegion, LightLeak, LightShape, LightSpot, LocalLight, LuminanceMap,
-    LuminancePair, MatchAnalysis, MatchComponentSpec, ReferenceMatch, STYLE_STRENGTH_MAX,
-    STYLE_TICKS, SelectiveColor, SoftFocus, SplitTone, StyleComponent, StyleRange, StyleStop,
-    SuggestionAvailability, VignetteEffect, analyze_reference_match, sample_color,
-    working_luma_weight,
+    CREATIVE_STYLE_SELECT_KEYS, ColorEffect, ColorGrade, ColorOps, ColorSample, CreativeStyleError,
+    CreativeStylePatch, CreativeStyleSegment, DEFAULT_COLOR_ORDER, Duotone, EffectOps, EffectStack,
+    FadeEffect, GlowExtension, GradientMap, GrainSize, HueMap, HueRegion, LightLeak, LightShape,
+    LightSpot, LocalLight, LuminanceMap, LuminancePair, MatchAnalysis, MatchComponentSpec,
+    ReferenceMatch, STYLE_STRENGTH_MAX, STYLE_TICKS, SelectiveColor, SoftFocus, SplitTone,
+    StyleComponent, StyleRange, StyleStop, SuggestionAvailability, VignetteEffect,
+    analyze_reference_match, sample_color, working_luma_weight,
 };
 pub use curve::{CurveLut, CurveOps};
 pub use document::{

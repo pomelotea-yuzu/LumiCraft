@@ -316,6 +316,7 @@ mod tests {
             film: None,
             light_color: None,
             portrait: None,
+            creative_style: None,
         };
         let first = patch_fingerprint(&patch);
         patch.entries.insert(

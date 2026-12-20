@@ -511,6 +511,7 @@ mod tests {
     fn scalar_default_marks_reset_and_missing_is_preserved() {
         let base = EditDocument::baseline();
         let patch = AdjustmentPatch {
+            creative_style: None,
             format_version: crate::patch::PATCH_FORMAT_VERSION,
             entries: [("tone.contrast".to_string(), PatchValue::UseDefault)].into(),
             ..AdjustmentPatch::default_for_v4()
@@ -536,6 +537,7 @@ mod tests {
             lightness: 3,
         });
         let patch = AdjustmentPatch {
+            creative_style: None,
             format_version: PATCH_FORMAT_VERSION_V4,
             light_color: Some(light),
             ..AdjustmentPatch::default_for_v4()
@@ -561,6 +563,7 @@ mod tests {
             ..LightColorGroups::default()
         });
         let patch = AdjustmentPatch {
+            creative_style: None,
             format_version: PATCH_FORMAT_VERSION_V4,
             light_color: Some(light),
             ..AdjustmentPatch::default_for_v4()
@@ -594,6 +597,7 @@ mod tests {
             ..ColorGrading::default()
         });
         let patch = AdjustmentPatch {
+            creative_style: None,
             format_version: PATCH_FORMAT_VERSION_V4,
             light_color: Some(light),
             ..AdjustmentPatch::default_for_v4()

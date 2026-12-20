@@ -952,6 +952,13 @@ impl ImagingSnapshot {
                 add(&mut ids, id);
             }
         }
+        // V3-20：创意风格生效分项的作用范围与皮肤保护对象须随快照解析；
+        // 停用项不进依赖，不挡出片（设计 §6 / 审阅 R4）。
+        if let Some(segment) = &self.creative_style {
+            for id in segment.range_object_ids() {
+                add(&mut ids, id);
+            }
+        }
         // V3-15：启用的肤色保护范围对象须随快照解析。
         if let Some(protection) = self
             .light_color

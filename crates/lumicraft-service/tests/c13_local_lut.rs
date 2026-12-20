@@ -252,6 +252,7 @@ fn patch_v2_only_accepts_explicit_lut_branch() {
         film: None,
         light_color: None,
         portrait: None,
+        creative_style: None,
     };
     assert_eq!(
         lumicraft_service::patch::validate(&bad),

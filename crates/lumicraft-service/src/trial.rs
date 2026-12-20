@@ -586,6 +586,7 @@ mod tests {
         let patch = match light {
             Some(parts) => AdjustmentPatch::v4(parts),
             None => AdjustmentPatch {
+                creative_style: None,
                 format_version: patch::PATCH_FORMAT_VERSION,
                 entries: [(
                     "tone.contrast".to_string(),

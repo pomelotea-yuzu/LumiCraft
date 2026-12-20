@@ -30,6 +30,7 @@ fn patch_with(lut: Option<LutPatch>) -> AdjustmentPatch {
         film: None,
         light_color: None,
         portrait: None,
+        creative_style: None,
     }
 }
 

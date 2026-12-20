@@ -90,6 +90,7 @@ impl EditorService {
             .filter(|key| {
                 key.as_str() != crate::patch::LUT_PATCH_KEY
                     && !lumicraft_core::FILM_SELECT_KEYS.contains(&key.as_str())
+                    && !lumicraft_core::CREATIVE_STYLE_SELECT_KEYS.contains(&key.as_str())
                     && !lumicraft_core::light_color_keys::ALL.contains(&key.as_str())
             })
             .cloned()
@@ -97,6 +98,11 @@ impl EditorService {
         let light_keys: Vec<String> = keys
             .iter()
             .filter(|key| lumicraft_core::light_color_keys::ALL.contains(&key.as_str()))
+            .cloned()
+            .collect();
+        let creative_keys: Vec<String> = keys
+            .iter()
+            .filter(|key| lumicraft_core::CREATIVE_STYLE_SELECT_KEYS.contains(&key.as_str()))
             .cloned()
             .collect();
         let selected = if scalar_keys.is_empty() {
@@ -109,6 +115,7 @@ impl EditorService {
         let local_lut = patch::capture_lut(ledger.confirmed(), lut);
         let film_patch = patch::capture_film(ledger.confirmed(), film);
         let light_patch = patch::capture_light(ledger.confirmed(), &light_keys)?;
+        let creative_patch = patch::capture_creative_style(ledger.confirmed(), &creative_keys);
         // V3-09：有光色项时进 v4 信封；其它分支可共存。
         if let Some(light) = light_patch {
             outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V4;
@@ -122,6 +129,11 @@ impl EditorService {
         } else if local_lut.is_some() {
             outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V2;
             outcome.local_lut = local_lut;
+        }
+        // V3-20：创意风格分支可与其它分支共存；有它时用最高 v6 信封。
+        if let Some(creative) = creative_patch {
+            outcome.format_version = crate::patch::PATCH_FORMAT_VERSION_V6;
+            outcome.creative_style = Some(creative);
         }
         drop(state);
         self.verify_patch_resources(&outcome)?;

@@ -23,6 +23,8 @@ pub const PATCH_FORMAT_VERSION_V3: u32 = 3;
 pub const PATCH_FORMAT_VERSION_V4: u32 = 4;
 /// V3-15：按人精修强度补丁版本；可与其它分支共存。
 pub const PATCH_FORMAT_VERSION_V5: u32 = 5;
+/// V3-20：创意风格按项复用补丁版本；可与其它分支共存。
+pub const PATCH_FORMAT_VERSION_V6: u32 = 6;
 /// 本地 LUT 原子补丁项的保留键；不走 C05 标量白名单。
 pub const LUT_PATCH_KEY: &str = "style.local_lut";
 
@@ -95,6 +97,9 @@ pub struct AdjustmentPatch {
     /// V3-15 v5：按人精修强度分支，只含三组有效值，不含人物/范围/保护/取样身份。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portrait: Option<lumicraft_core::PortraitPatch>,
+    /// V3-20：创意风格按项复用分支，未选保留目标原值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creative_style: Option<lumicraft_core::CreativeStylePatch>,
 }
 
 impl AdjustmentPatch {
@@ -108,6 +113,7 @@ impl AdjustmentPatch {
             film: None,
             light_color: None,
             portrait: None,
+            creative_style: None,
         }
     }
 
@@ -121,6 +127,7 @@ impl AdjustmentPatch {
             film: None,
             light_color: Some(light_color),
             portrait: None,
+            creative_style: None,
         }
     }
 
@@ -134,6 +141,7 @@ impl AdjustmentPatch {
             film: None,
             light_color: None,
             portrait: Some(portrait),
+            creative_style: None,
         }
     }
 
@@ -147,6 +155,7 @@ impl AdjustmentPatch {
             film: None,
             light_color: None,
             portrait: None,
+            creative_style: None,
         }
     }
 
@@ -160,6 +169,7 @@ impl AdjustmentPatch {
             film: None,
             light_color: None,
             portrait: None,
+            creative_style: None,
         }
     }
 
@@ -177,6 +187,21 @@ impl AdjustmentPatch {
             film,
             light_color: None,
             portrait: None,
+            creative_style: None,
+        }
+    }
+
+    /// v6 信封构造器：v5 之上带创意风格按项复用分支。
+    #[must_use]
+    pub fn v6(creative_style: lumicraft_core::CreativeStylePatch) -> Self {
+        Self {
+            format_version: PATCH_FORMAT_VERSION_V6,
+            entries: BTreeMap::new(),
+            local_lut: None,
+            film: None,
+            light_color: None,
+            portrait: None,
+            creative_style: Some(creative_style),
         }
     }
 }
@@ -427,6 +452,30 @@ pub fn capture_lut(confirmed: &EditDocument, selection: LutPatchSelection) -> Op
     }
 }
 
+/// 按显式选择投影创意风格分支：只写被选中的可复用项，绑定蒙版/皮肤与带位置的光效
+/// 由 core 的 `capture` 跳过，目标对应项原样保留。未选任何项返回 `None`。
+#[must_use]
+pub fn capture_creative_style(
+    confirmed: &EditDocument,
+    keys: &[String],
+) -> Option<lumicraft_core::CreativeStylePatch> {
+    lumicraft_core::CreativeStylePatch::capture(confirmed.creative_style.as_ref(), keys)
+}
+
+/// 预设目录与单条读取共用的版本白名单：v1…v6 都是允许保存的分支（设计 §6）。
+#[must_use]
+pub fn is_supported_preset_version(format: i64) -> bool {
+    matches!(
+        format,
+        f if f == i64::from(PATCH_FORMAT_VERSION)
+            || f == i64::from(PATCH_FORMAT_VERSION_V2)
+            || f == i64::from(PATCH_FORMAT_VERSION_V3)
+            || f == i64::from(PATCH_FORMAT_VERSION_V4)
+            || f == i64::from(PATCH_FORMAT_VERSION_V5)
+            || f == i64::from(PATCH_FORMAT_VERSION_V6)
+    )
+}
+
 /// 校验一个来自 IPC 或存档的补丁信封：版本、key 白名单、类型与数值范围。
 ///
 /// 这里只校验值本身；源类型适用性在 [`apply`] 按目标实际 `SourceKind` 再判一次。
@@ -440,6 +489,7 @@ pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
         && patch.format_version != PATCH_FORMAT_VERSION_V3
         && patch.format_version != PATCH_FORMAT_VERSION_V4
         && patch.format_version != PATCH_FORMAT_VERSION_V5
+        && patch.format_version != PATCH_FORMAT_VERSION_V6
     {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
     }
@@ -457,6 +507,7 @@ pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
             && patch.local_lut.is_none())
         || (patch.format_version == PATCH_FORMAT_VERSION_V4 && patch.light_color.is_none())
         || (patch.format_version == PATCH_FORMAT_VERSION_V5 && patch.portrait.is_none())
+        || (patch.format_version == PATCH_FORMAT_VERSION_V6 && patch.creative_style.is_none())
     {
         return Err(PatchError::UnsupportedVersion(patch.format_version));
     }
@@ -465,6 +516,7 @@ pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
         && patch.film.is_none()
         && patch.light_color.is_none()
         && patch.portrait.is_none()
+        && patch.creative_style.is_none()
     {
         return Err(PatchError::EmptySelection);
     }
@@ -472,6 +524,13 @@ pub fn validate(patch: &AdjustmentPatch) -> Result<(), PatchError> {
         .portrait
         .as_ref()
         .is_some_and(lumicraft_core::PortraitPatch::is_empty)
+    {
+        return Err(PatchError::EmptySelection);
+    }
+    if patch
+        .creative_style
+        .as_ref()
+        .is_some_and(lumicraft_core::CreativeStylePatch::is_empty)
     {
         return Err(PatchError::EmptySelection);
     }
@@ -554,6 +613,11 @@ pub fn apply(
             .unwrap_or_else(lumicraft_core::FilmStyle::initial);
         after = after.with_film_style(Some(film.merge(base)));
     }
+    if let Some(creative) = &patch.creative_style {
+        // 按项复用：只覆盖补丁携带的分项，目标顺序、蒙版绑定与位置光效原样保留。
+        let merged = creative.clone().merge(after.creative_style.clone());
+        after = after.with_creative_style(merged);
+    }
     for (key, value) in &patch.entries {
         let spec = spec_for_str(key).ok_or(PatchError::UnknownKey)?;
         let raw = match value {
@@ -607,7 +671,7 @@ pub fn confirmed_value(confirmed: &EditDocument, key: &str) -> Option<ParamValue
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::field_reassign_with_default)]
 
     use super::*;
     use lumicraft_core::{Domain, ParamKey};
@@ -679,6 +743,7 @@ mod tests {
             film: None,
             light_color: None,
             portrait: None,
+            creative_style: None,
         };
         let target = doc(&[("tone.contrast", 0.0)]);
         let outcome = apply(&target, &patch, SourceKind::Ordinary, (100, 100)).unwrap();
@@ -697,6 +762,7 @@ mod tests {
                 film: None,
                 light_color: None,
                 portrait: None,
+                creative_style: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -705,6 +771,7 @@ mod tests {
                 film: None,
                 light_color: None,
                 portrait: None,
+                creative_style: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -713,6 +780,7 @@ mod tests {
                 film: None,
                 light_color: None,
                 portrait: None,
+                creative_style: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -721,6 +789,7 @@ mod tests {
                 film: None,
                 light_color: None,
                 portrait: None,
+                creative_style: None,
             },
             AdjustmentPatch {
                 format_version: PATCH_FORMAT_VERSION,
@@ -733,6 +802,7 @@ mod tests {
                 film: None,
                 light_color: None,
                 portrait: None,
+                creative_style: None,
             },
         ];
         for case in cases {
@@ -759,10 +829,112 @@ mod tests {
             film: None,
             light_color: None,
             portrait: None,
+            creative_style: None,
         };
         let text = to_json(&patch).unwrap();
         let back = from_json(&text).unwrap();
         assert_eq!(back, patch);
         assert!(from_json(r#"{"format_version":1,"entries":{}}"#).is_err());
+    }
+
+    #[test]
+    fn v6_creative_style_patch_captures_reusable_items_and_applies() {
+        use lumicraft_core::{
+            ColorGrade, CreativeStyleSegment, Duotone, EffectStack, FadeEffect, GradientMap,
+            STYLE_TICKS, StyleComponent, StyleRange, StyleStop,
+        };
+        let mut source = EditDocument::baseline();
+        let mut seg = CreativeStyleSegment::default();
+        seg.color = Some(ColorGrade {
+            gradient: Some(GradientMap {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 55,
+                },
+                range: StyleRange::scoped("sky"), // 绑定蒙版：不可复用
+                stops: vec![
+                    StyleStop {
+                        position: 0,
+                        color: [0, 0, 0],
+                    },
+                    StyleStop {
+                        position: STYLE_TICKS,
+                        color: [255, 255, 255],
+                    },
+                ],
+            }),
+            duotone: Some(Duotone {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 60,
+                },
+                range: StyleRange::whole_image(),
+                shadow: [10, 20, 30],
+                highlight: [200, 200, 200],
+                balance: 500,
+                transition: 600,
+            }),
+            ..ColorGrade::default()
+        });
+        seg.effects = Some(EffectStack {
+            fade: Some(FadeEffect {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 40,
+                },
+                range: StyleRange::whole_image(),
+            }),
+            ..EffectStack::default()
+        });
+        source.creative_style = Some(seg);
+        let keys = [
+            "style.color.gradient".to_string(),
+            "style.color.duotone".to_string(),
+            "style.fx.fade".to_string(),
+        ];
+        let captured = capture_creative_style(&source, &keys).unwrap();
+        assert!(captured.gradient.is_none(), "绑定蒙版项不进补丁");
+        assert!(captured.duotone.is_some());
+        assert!(captured.fade.is_some());
+        let patch = AdjustmentPatch::v6(captured);
+        validate(&patch).unwrap();
+        // 往返序列化保持 v6
+        let back = from_json(&to_json(&patch).unwrap()).unwrap();
+        assert_eq!(back, patch);
+        // 应用到目标：全图项写入，目标原顺序与未选项保留。
+        let target = doc(&[]);
+        let outcome = apply(&target, &patch, SourceKind::Ordinary, (100, 100)).unwrap();
+        assert!(outcome.changed);
+        let applied = outcome.document.creative_style.unwrap();
+        assert_eq!(
+            applied
+                .color
+                .unwrap()
+                .duotone
+                .unwrap()
+                .component
+                .strength_percent,
+            60
+        );
+        assert_eq!(
+            applied
+                .effects
+                .unwrap()
+                .fade
+                .unwrap()
+                .component
+                .strength_percent,
+            40
+        );
+    }
+
+    #[test]
+    fn v6_requires_creative_style_branch() {
+        let patch = AdjustmentPatch {
+            creative_style: None,
+            format_version: PATCH_FORMAT_VERSION_V6,
+            ..AdjustmentPatch::default_for_v4()
+        };
+        assert!(validate(&patch).is_err(), "v6 必须有创意风格分支");
     }
 }

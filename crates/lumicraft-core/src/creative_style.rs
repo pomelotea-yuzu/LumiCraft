@@ -65,6 +65,23 @@ pub const DEFAULT_COLOR_ORDER: [&str; 7] = [
     COLOR_FILM_TONE_KEY,
 ];
 
+/// 预设/同步可选的创意风格键：可跨片复用的调色、匹配与无位置光效。
+/// 带蒙版/皮肤绑定或位置的光效虽可选，但 `capture` 会跳过并保留目标对应项。
+pub const CREATIVE_STYLE_SELECT_KEYS: [&str; 12] = [
+    COLOR_MATCH_KEY,
+    COLOR_GRADIENT_KEY,
+    COLOR_DUOTONE_KEY,
+    COLOR_SELECTIVE_KEY,
+    COLOR_SPLIT_TONE_KEY,
+    COLOR_FILM_TONE_KEY,
+    "style.fx.fade",
+    "style.fx.vignette",
+    "style.fx.spot",
+    "style.fx.leak",
+    "style.fx.softFocus",
+    "style.fx.glow",
+];
+
 /// 段级失败。存档校验、补丁合并与算子执行各用一处，便于上层映射稳定错误码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreativeStyleError {
@@ -709,6 +726,79 @@ impl CreativeStyleSegment {
     #[must_use]
     pub fn imaging_identity(&self) -> String {
         digest(&self.imaging_canonical())
+    }
+
+    /// 生效分项实际需要的固定范围对象 ID（供出片依赖核对）。只取启用且非零分项：
+    /// 停用的蒙版/皮肤保护不产生成像依赖，因而不挡出片（设计 §6 / 审阅 R4）。
+    #[must_use]
+    pub fn range_object_ids(&self) -> Vec<&str> {
+        fn effective_range(range: &StyleRange, effective: bool) -> Option<&str> {
+            (effective && !range.is_whole()).then_some(range.mask_id.as_str())
+        }
+        fn add<'a>(ids: &mut Vec<&'a str>, id: Option<&'a str>) {
+            if let Some(id) = id
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+        let Some(color) = self.color.as_ref() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<&str> = Vec::new();
+        if let Some(gradient) = &color.gradient {
+            add(
+                &mut ids,
+                effective_range(&gradient.range, gradient.component.is_effective()),
+            );
+        }
+        if let Some(duotone) = &color.duotone {
+            add(
+                &mut ids,
+                effective_range(&duotone.range, duotone.component.is_effective()),
+            );
+        }
+        if let Some(selective) = &color.selective {
+            add(
+                &mut ids,
+                effective_range(&selective.range, selective.component.is_effective()),
+            );
+        }
+        if let Some(split) = &color.split_tone {
+            add(
+                &mut ids,
+                effective_range(&split.range, split.component.is_effective()),
+            );
+        }
+        if let Some(tone) = &color.film_tone {
+            add(
+                &mut ids,
+                effective_range(&tone.range, tone.component.is_effective()),
+            );
+        }
+        if let Some(matching) = &color.reference_match {
+            for spec in [
+                matching.luminance.as_ref().map(|v| &v.spec),
+                matching.hue.as_ref().map(|v| &v.spec),
+                matching.saturation.as_ref().map(|v| &v.spec),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                add(
+                    &mut ids,
+                    effective_range(&spec.range, spec.component.is_effective()),
+                );
+            }
+            if matching.is_effective() {
+                add(
+                    &mut ids,
+                    (!matching.protect_skin_range_id.is_empty())
+                        .then_some(matching.protect_skin_range_id.as_str()),
+                );
+            }
+        }
+        ids
     }
 }
 
@@ -2372,6 +2462,201 @@ pub fn sample_color(
     })
 }
 
+// ── 跨片复用补丁（预设/粘贴/批量同步） ─────────────────────────────────────
+
+/// 可复用的创意风格子集。按稳定选择键捕获；不可跨片通用的项（绑定蒙版/皮肤、
+/// 带位置的光斑/漏光/局部光照）不进补丁，目标对应项原样保留（设计 §6）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreativeStylePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<GradientMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duotone: Option<Duotone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selective: Option<SelectiveColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_tone: Option<SplitTone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_tone: Option<SplitTone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_match: Option<ReferenceMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade: Option<FadeEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vignette: Option<VignetteEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_focus: Option<SoftFocus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow_ext: Option<GlowExtension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain_size: Option<GrainSize>,
+}
+
+impl CreativeStylePatch {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.gradient.is_none()
+            && self.duotone.is_none()
+            && self.selective.is_none()
+            && self.split_tone.is_none()
+            && self.film_tone.is_none()
+            && self.reference_match.is_none()
+            && self.fade.is_none()
+            && self.vignette.is_none()
+            && self.soft_focus.is_none()
+            && self.glow_ext.is_none()
+            && self.grain_size.is_none()
+    }
+
+    /// 从源段按选中键捕获可复用项。范围绑定与位置的项跳过（不进补丁）。
+    /// 全图调色的范围被强制清空（跨片不带照片专属蒙版）；匹配只复用已确认映射，
+    /// 不重新分析。居中暗角才可复用，带形状的暗角不在补丁内（这里只保留无位置者）。
+    #[must_use]
+    pub fn capture(segment: Option<&CreativeStyleSegment>, keys: &[String]) -> Option<Self> {
+        let segment = segment?;
+        let color = segment.color.as_ref();
+        let effects = segment.effects.as_ref();
+        let picked = |key: &str| keys.iter().any(|candidate| candidate == key);
+        let whole = |range: &StyleRange| range.is_whole();
+
+        let mut patch = Self {
+            gradient: None,
+            duotone: None,
+            selective: None,
+            split_tone: None,
+            film_tone: None,
+            reference_match: None,
+            fade: None,
+            vignette: None,
+            soft_focus: None,
+            glow_ext: None,
+            grain_size: None,
+        };
+        if let Some(gradient) = color.and_then(|c| c.gradient.as_ref())
+            && picked(COLOR_GRADIENT_KEY)
+            && whole(&gradient.range)
+        {
+            let mut g = gradient.clone();
+            g.range = StyleRange::whole_image();
+            patch.gradient = Some(g);
+        }
+        if let Some(duotone) = color.and_then(|c| c.duotone.as_ref())
+            && picked(COLOR_DUOTONE_KEY)
+            && whole(&duotone.range)
+        {
+            let mut d = duotone.clone();
+            d.range = StyleRange::whole_image();
+            patch.duotone = Some(d);
+        }
+        if let Some(selective) = color.and_then(|c| c.selective.as_ref())
+            && picked(COLOR_SELECTIVE_KEY)
+            && whole(&selective.range)
+        {
+            let mut s = selective.clone();
+            s.range = StyleRange::whole_image();
+            patch.selective = Some(s);
+        }
+        if let Some(split) = color.and_then(|c| c.split_tone.as_ref())
+            && picked(COLOR_SPLIT_TONE_KEY)
+            && whole(&split.range)
+        {
+            let mut s = split.clone();
+            s.range = StyleRange::whole_image();
+            patch.split_tone = Some(s);
+        }
+        if let Some(tone) = color.and_then(|c| c.film_tone.as_ref())
+            && picked(COLOR_FILM_TONE_KEY)
+            && whole(&tone.range)
+        {
+            let mut t = tone.clone();
+            t.range = StyleRange::whole_image();
+            patch.film_tone = Some(t);
+        }
+        if let Some(matching) = color.and_then(|c| c.reference_match.as_ref())
+            && picked(COLOR_MATCH_KEY)
+        {
+            patch.reference_match = Some(matching.clone());
+        }
+        if let Some(fade) = effects.and_then(|e| e.fade.as_ref())
+            && picked("style.fx.fade")
+            && whole(&fade.range)
+        {
+            let mut f = fade.clone();
+            f.range = StyleRange::whole_image();
+            patch.fade = Some(f);
+        }
+        // 暗角无位置，整图可复用；带位置的光斑/漏光/局部光照跳过。
+        if let Some(vignette) = effects.and_then(|e| e.vignette.as_ref())
+            && picked("style.fx.vignette")
+        {
+            patch.vignette = Some(*vignette);
+        }
+        if let Some(soft) = effects.and_then(|e| e.soft_focus.as_ref())
+            && picked("style.fx.softFocus")
+        {
+            patch.soft_focus = Some(*soft);
+        }
+        if let Some(glow) = effects.and_then(|e| e.glow_ext.as_ref())
+            && picked("style.fx.glow")
+        {
+            patch.glow_ext = Some(*glow);
+        }
+        if let Some(grain) = effects.and_then(|e| e.grain_size.as_ref())
+            && picked("style.fx.grain")
+        {
+            patch.grain_size = Some(*grain);
+        }
+        (!patch.is_empty()).then_some(patch)
+    }
+
+    /// 合并到目标段：只覆盖补丁携带的分项，其余（含不可复用的位置项与蒙版绑定）
+    /// 原样保留。目标顺序沿用自身顺序。
+    #[must_use]
+    pub fn merge(self, target: Option<CreativeStyleSegment>) -> Option<CreativeStyleSegment> {
+        if self.is_empty() {
+            return target;
+        }
+        let mut out = target.unwrap_or_default();
+        let color = out.color.get_or_insert_with(ColorGrade::default);
+        if let Some(gradient) = self.gradient {
+            color.gradient = Some(gradient);
+        }
+        if let Some(duotone) = self.duotone {
+            color.duotone = Some(duotone);
+        }
+        if let Some(selective) = self.selective {
+            color.selective = Some(selective);
+        }
+        if let Some(split_tone) = self.split_tone {
+            color.split_tone = Some(split_tone);
+        }
+        if let Some(film_tone) = self.film_tone {
+            color.film_tone = Some(film_tone);
+        }
+        if let Some(reference_match) = self.reference_match {
+            color.reference_match = Some(reference_match);
+        }
+        let effects = out.effects.get_or_insert_with(EffectStack::default);
+        if let Some(fade) = self.fade {
+            effects.fade = Some(fade);
+        }
+        if let Some(vignette) = self.vignette {
+            effects.vignette = Some(vignette);
+        }
+        if let Some(soft_focus) = self.soft_focus {
+            effects.soft_focus = Some(soft_focus);
+        }
+        if let Some(glow_ext) = self.glow_ext {
+            effects.glow_ext = Some(glow_ext);
+        }
+        if let Some(grain_size) = self.grain_size {
+            effects.grain_size = Some(grain_size);
+        }
+        out.normalized()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::float_cmp, clippy::uninlined_format_args)]
@@ -2819,6 +3104,202 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn range_deps_only_from_effective_items() {
+        let mut seg = CreativeStyleSegment::default();
+        let active = GradientMap {
+            component: StyleComponent {
+                enabled: true,
+                strength_percent: 50,
+            },
+            range: StyleRange::scoped("active-mask"),
+            stops: vec![
+                StyleStop {
+                    position: 0,
+                    color: [0, 0, 0],
+                },
+                StyleStop {
+                    position: STYLE_TICKS,
+                    color: [255, 255, 255],
+                },
+            ],
+        };
+        let disabled = Duotone {
+            component: StyleComponent {
+                enabled: false,
+                strength_percent: 30,
+            },
+            range: StyleRange::scoped("disabled-mask"),
+            shadow: [20, 40, 90],
+            highlight: [230, 200, 150],
+            balance: 500,
+            transition: 600,
+        };
+        seg.color = Some(ColorGrade {
+            gradient: Some(active),
+            duotone: Some(disabled),
+            ..ColorGrade::default()
+        });
+        let ids = seg.range_object_ids();
+        assert!(ids.contains(&"active-mask"), "生效项的范围进依赖");
+        assert!(!ids.contains(&"disabled-mask"), "停用项的范围不挡出片");
+    }
+
+    #[test]
+    fn patch_capture_skips_bound_and_positioned_items() {
+        let mut seg = CreativeStyleSegment::default();
+        let spec = MatchComponentSpec {
+            component: StyleComponent {
+                enabled: true,
+                strength_percent: 60,
+            },
+            range: StyleRange::whole_image(),
+            protection: STYLE_TICKS,
+        };
+        seg.color = Some(ColorGrade {
+            gradient: Some(GradientMap {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 50,
+                },
+                range: StyleRange::scoped("sky-mask"),
+                stops: vec![
+                    StyleStop {
+                        position: 0,
+                        color: [0, 0, 0],
+                    },
+                    StyleStop {
+                        position: STYLE_TICKS,
+                        color: [255, 255, 255],
+                    },
+                ],
+            }),
+            duotone: Some(Duotone {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 50,
+                },
+                range: StyleRange::whole_image(),
+                shadow: [10, 20, 30],
+                highlight: [200, 200, 200],
+                balance: 500,
+                transition: 600,
+            }),
+            reference_match: Some(ReferenceMatch {
+                interpretation: 1,
+                luminance: Some(LuminanceMap {
+                    spec,
+                    points: [
+                        LuminancePair {
+                            input: 100,
+                            output: 100,
+                        },
+                        LuminancePair {
+                            input: 500,
+                            output: 500,
+                        },
+                        LuminancePair {
+                            input: 900,
+                            output: 900,
+                        },
+                    ],
+                }),
+                hue: None,
+                saturation: None,
+                protect_neutral: false,
+                protect_skin_range_id: String::new(),
+            }),
+            ..ColorGrade::default()
+        });
+        seg.effects = Some(EffectStack {
+            spot: Some(LightSpot {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 50,
+                },
+                color: [255, 0, 0],
+                shape: LightShape::default(),
+            }),
+            fade: Some(FadeEffect {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 40,
+                },
+                range: StyleRange::whole_image(),
+            }),
+            ..EffectStack::default()
+        });
+        let keys = [
+            COLOR_GRADIENT_KEY.to_string(),
+            COLOR_DUOTONE_KEY.to_string(),
+            COLOR_MATCH_KEY.to_string(),
+            "style.fx.spot".to_string(),
+            "style.fx.fade".to_string(),
+        ];
+        let patch = CreativeStylePatch::capture(Some(&seg), &keys).unwrap();
+        assert!(patch.gradient.is_none(), "绑定蒙版的渐变不可复用");
+        assert!(patch.duotone.is_some(), "全图双色调可复用");
+        assert!(patch.fade.is_some(), "褪色可复用（带位置光斑不进补丁）");
+        assert!(patch.reference_match.is_some());
+    }
+
+    #[test]
+    fn patch_merge_preserves_target_unselected_items_and_order() {
+        let source = CreativeStylePatch {
+            duotone: Some(Duotone {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 70,
+                },
+                range: StyleRange::whole_image(),
+                shadow: [10, 20, 30],
+                highlight: [200, 200, 200],
+                balance: 500,
+                transition: 600,
+            }),
+            ..CreativeStylePatch {
+                gradient: None,
+                duotone: None,
+                selective: None,
+                split_tone: None,
+                film_tone: None,
+                reference_match: None,
+                fade: None,
+                vignette: None,
+                soft_focus: None,
+                glow_ext: None,
+                grain_size: None,
+            }
+        };
+        let mut target = CreativeStyleSegment::default();
+        target.color_order.swap(2, 3);
+        target.effects = Some(EffectStack {
+            spot: Some(LightSpot {
+                component: StyleComponent {
+                    enabled: true,
+                    strength_percent: 30,
+                },
+                color: [0, 0, 255],
+                shape: LightShape::default(),
+            }),
+            ..EffectStack::default()
+        });
+        let expected_order = target.color_order.clone();
+        let merged = source.merge(Some(target)).unwrap();
+        assert_eq!(merged.color_order, expected_order, "目标调色顺序保持");
+        assert_eq!(
+            merged
+                .color
+                .unwrap()
+                .duotone
+                .unwrap()
+                .component
+                .strength_percent,
+            70
+        );
+        assert!(merged.effects.unwrap().spot.is_some(), "目标带位置光斑保留");
     }
 
     #[test]

@@ -1340,12 +1340,7 @@ impl Archive {
             .into_iter()
             .map(|(id, name, format, text)| {
                 let structural = serde_json::from_str::<AdjustmentPatch>(&text);
-                let parsed = if structural.is_err()
-                    || (format != i64::from(patch::PATCH_FORMAT_VERSION)
-                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V2)
-                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V3)
-                        && format != i64::from(patch::PATCH_FORMAT_VERSION_V4))
-                {
+                let parsed = if structural.is_err() || !patch::is_supported_preset_version(format) {
                     Err(patch::PatchError::UnsupportedVersion(
                         u32::try_from(format).unwrap_or(u32::MAX),
                     ))
@@ -1418,10 +1413,8 @@ impl Archive {
         let Some((name, format, text)) = row else {
             return Err(ArchiveError::PresetCorrupt);
         };
-        if format != i64::from(patch::PATCH_FORMAT_VERSION)
-            && format != i64::from(patch::PATCH_FORMAT_VERSION_V2)
-            && format != i64::from(patch::PATCH_FORMAT_VERSION_V3)
-        {
+        // 目录与单条读取统一按允许保存的分支及版本校验（设计 §6）。
+        if !patch::is_supported_preset_version(format) {
             return Err(ArchiveError::PresetCorrupt);
         }
         let patch = patch::from_json(&text).map_err(|_| ArchiveError::PresetCorrupt)?;
