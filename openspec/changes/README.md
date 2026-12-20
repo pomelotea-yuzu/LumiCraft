@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（当前无活动提案。）
+- [V3-20 · 参考调色与创意风格](2026-12-20-match-reference-colors-and-apply-creative-styles/proposal.md) · 并排看参考图、取色，按需匹配明暗、色调和饱和度，调整创意调色顺序、胶片与光效。[设计](2026-12-20-match-reference-colors-and-apply-creative-styles/design.md) · [任务](2026-12-20-match-reference-colors-and-apply-creative-styles/tasks.md) · [审阅](2026-12-20-match-reference-colors-and-apply-creative-styles/review.md)
 
 ## 已归档
 
