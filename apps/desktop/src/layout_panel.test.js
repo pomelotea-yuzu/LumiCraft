@@ -34,7 +34,28 @@ function receipt(revision = 1) {
   };
 }
 
-function harness(handler) {
+function frameDoc(revision = 2) {
+  const doc = blankDoc();
+  doc.root.children.push({
+    node_id: 2,
+    name: "照片框 2",
+    kind: {
+      Frame: {
+        framing: { fit: "Fill", scale_percent: 100, center_x_permille: 500, center_y_permille: 500 },
+        border: {},
+        binding: null,
+        mask: null,
+      },
+    },
+    transform: { x: 0, y: 0, width: 320, height: 240, angle_millideg: 0, flip_h: false, flip_v: false },
+    visible: true,
+    locked: false,
+    children: [],
+  });
+  return { assetId: "w1", displayName: "作品", revision, document: doc, viewState: "" };
+}
+
+function harness(handler, readCuration) {
   const calls = [];
   const statuses = [];
   const errors = [];
@@ -45,6 +66,7 @@ function harness(handler) {
     },
     status: (s) => statuses.push(s),
     fail: (e) => errors.push(e),
+    readCuration: readCuration || (() => null),
   });
   return { panel, calls, statuses, errors };
 }
@@ -55,7 +77,7 @@ test("createBlank 调用命令并采纳回执", async () => {
   assert.equal(doc.canvasWidth, 1920);
   assert.equal(h.panel.state.assetId, "w1");
   assert.equal(h.calls[0].name, "prod_layout_create_blank");
-  assert.equal(h.calls[0].args.width, 1920);
+  assert.equal(h.calls[0].args.req.width, 1920);
 });
 
 test("commit 用期望修订，成功后推进", async () => {
@@ -66,8 +88,8 @@ test("commit 用期望修订，成功后推进", async () => {
   assert.equal(ok, true);
   assert.equal(h.panel.state.revision, 2);
   const commit = h.calls.find((c) => c.name === "prod_layout_commit");
-  assert.equal(commit.args.expectedRevision, 1);
-  assert.equal(commit.args.document.canvasWidth, 1280);
+  assert.equal(commit.args.req.expectedRevision, 1);
+  assert.equal(commit.args.req.document.canvasWidth, 1280);
 });
 
 test("commit 修订冲突作废且不推进", async () => {
@@ -112,8 +134,8 @@ test("saveTemplate 传留用清单并刷新列表", async () => {
   });
   assert.equal(result.templateId, "t9");
   const save = h.calls.find((c) => c.name === "prod_layout_save_template");
-  assert.deepEqual(save.args.keepNodes, [2]);
-  assert.deepEqual(save.args.keepManualOverrides, [[2, 1]]);
+  assert.deepEqual(save.args.req.keepNodes, [2]);
+  assert.deepEqual(save.args.req.keepManualOverrides, [[2, 1]]);
 });
 
 test("touchView 只更新视图状态不产生修订", async () => {
@@ -124,6 +146,183 @@ test("touchView 只更新视图状态不产生修订", async () => {
   assert.equal(h.panel.state.revision, 1);
   const touch = h.calls.find((c) => c.name === "prod_layout_touch_view");
   assert.equal(touch.args.viewState, "zoom:2");
+});
+
+test("assembleGlyphs 调用字形命令并回退字体提示", async () => {
+  const layout = { lineCount: 1, missingGlyphs: 0, fontsUsed: ["Helvetica", "PingFangSC"] };
+  const h = harness((name) => (name === "prod_layout_glyphs" ? layout : receipt()));
+  const result = await h.panel.assembleGlyphs({
+    lines: ["ISO 400"],
+    fontFamily: "Helvetica",
+    fontSize: 24,
+    maxWidth: 300,
+  });
+  assert.equal(result, layout);
+  const call = h.calls.find((c) => c.name === "prod_layout_glyphs");
+  assert.deepEqual(call.args.req.lines, ["ISO 400"]);
+  assert.equal(call.args.req.maxWidth, 300);
+});
+
+test("addTextLayer 缺字时不落文档", async () => {
+  const h = harness((name) =>
+    name === "prod_layout_glyphs"
+      ? { lineCount: 1, missingGlyphs: 2, fontsUsed: [] }
+      : name === "prod_layout_create_blank"
+        ? receipt()
+        : { revision: 2 },
+  );
+  await h.panel.createBlank(800, 600, "作品");
+  const result = await h.panel.addTextLayer({
+    text: "缺字文本",
+    fontFamily: "X",
+    fontSize: 24,
+    width: 640,
+    height: 80,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "missingGlyphs");
+  assert.equal(h.panel.state.document.root.children.length, 0, "不落文字层");
+});
+
+test("addTextLayer 无缺字时提交文字层", async () => {
+  const h = harness((name) =>
+    name === "prod_layout_glyphs"
+      ? { lineCount: 1, missingGlyphs: 0, fontsUsed: ["Helvetica"] }
+      : name === "prod_layout_create_blank"
+        ? receipt()
+        : { revision: 2 },
+  );
+  await h.panel.createBlank(800, 600, "作品");
+  const result = await h.panel.addTextLayer({
+    text: "ISO 400\nabc",
+    fontFamily: "Helvetica",
+    fontSize: 20,
+    width: 640,
+    height: 80,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(h.panel.state.revision, 2);
+  assert.equal(h.panel.state.document.root.children.length, 1);
+  const child = h.panel.state.document.root.children[0];
+  assert.equal(child.kind.Text.lines.length, 2);
+});
+
+test("editFrame 部分更新取景与变换并刷新到新修订", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return frameDoc(1);
+    if (name === "prod_layout_edit_frame") return { revision: 2 };
+    if (name === "prod_layout_open") return frameDoc(2);
+    return receipt();
+  });
+  await h.panel.createBlank(1000, 800, "作品");
+  const call = h.calls.find((c) => c.name === "prod_layout_edit_frame");
+  assert.equal(call, undefined);
+  const ok = await h.panel.editFrame(2, {
+    framing: { fit: "Adapt", center_x_permille: 300 },
+    transform: { x: 80 },
+  });
+  assert.equal(ok, true);
+  const edit = h.calls.find((c) => c.name === "prod_layout_edit_frame");
+  assert.equal(edit.args.req.nodeId, 2);
+  assert.equal(edit.args.req.expectedRevision, 1);
+  assert.deepEqual(edit.args.req.edit.transform, { x: 80 });
+  assert.equal(h.panel.state.revision, 2);
+});
+
+test("editFrame 无画框时拒绝且不发命令", async () => {
+  const h = harness((name) => (name === "prod_layout_create_blank" ? receipt() : { revision: 2 }));
+  await h.panel.createBlank(1000, 800, "作品");
+  const ok = await h.panel.editFrame(null, { transform: { x: 10 } });
+  assert.equal(ok, false);
+  assert.equal(h.calls.some((c) => c.name === "prod_layout_edit_frame"), false);
+  assert.equal(h.errors.length, 1);
+});
+
+test("replaceBinding 传 null 清空走同一命令", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return frameDoc(1);
+    if (name === "prod_layout_replace_binding") return { revision: 2 };
+    if (name === "prod_layout_open") return frameDoc(2);
+    return receipt();
+  });
+  await h.panel.createBlank(1000, 800, "作品");
+  const ok = await h.panel.replaceBinding(2, null, "撤销换片");
+  assert.equal(ok, true);
+  const call = h.calls.find((c) => c.name === "prod_layout_replace_binding");
+  assert.equal(call.args.req.binding, null);
+  assert.equal(call.args.req.name, "撤销换片");
+});
+
+test("placePending 按待放栏索引放入空框", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return frameDoc(1);
+    if (name === "prod_layout_place_pending") return { revision: 2 };
+    if (name === "prod_layout_open") return frameDoc(2);
+    return receipt();
+  });
+  await h.panel.createBlank(1000, 800, "作品");
+  const binding = { content_id: "cid-a", revision: 2, crop_width: 600, crop_height: 400 };
+  const ok = await h.panel.placePending(0, 2, binding, "放入甲");
+  assert.equal(ok, true);
+  const call = h.calls.find((c) => c.name === "prod_layout_place_pending");
+  assert.equal(call.args.req.pendingIndex, 0);
+  assert.equal(call.args.req.nodeId, 2);
+  assert.equal(call.args.req.binding.content_id, "cid-a");
+});
+
+test("placePendingByContent 按待放栏索引与服务解析命令放入画框", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return frameDoc(1);
+    if (name === "prod_layout_place_pending_by_content") return { revision: 2 };
+    if (name === "prod_layout_open") return frameDoc(2);
+    return receipt();
+  });
+  await h.panel.createBlank(1000, 800, "作品");
+  const ok = await h.panel.placePendingByContent(1, 2, "放入甲");
+  assert.equal(ok, true);
+  const call = h.calls.find((c) => c.name === "prod_layout_place_pending_by_content");
+  assert.equal(call.args.req.pendingIndex, 1);
+  assert.equal(call.args.req.nodeId, 2);
+  assert.equal(call.args.req.name, "放入甲");
+});
+
+test("bringFromCuration 按勾选顺序一次带入待放栏", async () => {
+  const view = {
+    entries: [
+      { photoId: "p1", contentId: "cid-a", revision: 2, name: "甲" },
+      { photoId: "p2", contentId: "cid-b", revision: 5, name: "乙" },
+      { photoId: "p3", contentId: "cid-c", revision: 1, name: "丙" },
+    ],
+    selectedIds: ["p2", "p1"],
+  };
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return frameDoc(1);
+    if (name === "prod_layout_add_pending_batch") return { revision: 2 };
+    if (name === "prod_layout_open") return frameDoc(2);
+    return receipt();
+  }, () => view);
+  await h.panel.createBlank(1000, 800, "作品");
+  const ok = await h.panel.bringFromCuration("组图带入");
+  assert.equal(ok, true);
+  const call = h.calls.find((c) => c.name === "prod_layout_add_pending_batch");
+  assert.equal(call.args.req.photos.length, 2);
+  // 按 entries 顺序（确认顺序）带入，不按勾选集合的无序顺序。
+  assert.deepEqual(call.args.req.photos.map((p) => p.contentId), ["cid-a", "cid-b"]);
+  assert.equal(call.args.req.photos[0].revision, 2);
+  assert.ok(h.statuses.some((s) => String(s).includes("带入 2 张")));
+});
+
+test("bringFromCuration 空范围或缺身份时拒绝且不发命令", async () => {
+  const h1 = harness((name) => (name === "prod_layout_create_blank" ? frameDoc(1) : { revision: 2 }), () => ({ entries: [] }));
+  await h1.panel.createBlank(1000, 800, "作品");
+  assert.equal(await h1.panel.bringFromCuration(), false);
+  assert.equal(h1.calls.some((c) => c.name === "prod_layout_add_pending_batch"), false);
+
+  const h2 = harness((name) => (name === "prod_layout_create_blank" ? frameDoc(1) : { revision: 2 }),
+    () => ({ entries: [{ photoId: "p1" }] }));
+  await h2.panel.createBlank(1000, 800, "作品");
+  assert.equal(await h2.panel.bringFromCuration(), false);
+  assert.equal(h2.calls.some((c) => c.name === "prod_layout_add_pending_batch"), false);
 });
 
 test("命令抛错被 fail 捕获不崩", async () => {

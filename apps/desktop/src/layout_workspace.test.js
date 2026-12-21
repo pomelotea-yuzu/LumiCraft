@@ -106,7 +106,7 @@ test("addEmptyFrame 分配稳定节点 ID 并可查找", () => {
   assert.equal(id2, 2);
   assert.equal(id3, 3);
   assert.equal(doc.root.children.length, 2);
-  assert.equal(findNode(doc, id3).nodeId, 3);
+  assert.equal(findNode(doc, id3).node_id, 3);
   assert.equal(findNode(doc, 999), null);
 });
 

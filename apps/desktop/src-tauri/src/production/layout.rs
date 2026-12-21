@@ -57,6 +57,7 @@ pub fn prod_layout_add_empty_frame(
     state: State<'_, ProdState>,
     req: LayoutEmptyFrameReq,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     let (revision, node_id) = state
         .service
         .layout_add_empty_frame(&req.asset_id, req.expected_revision, &req.name)
@@ -86,6 +87,7 @@ pub fn prod_layout_create_blank(
     state: State<'_, ProdState>,
     req: LayoutBlankReq,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     state
         .service
         .layout_create_blank(req.width, req.height, &req.name)
@@ -99,6 +101,7 @@ pub fn prod_layout_create_from_template(
     template_id: String,
     name: String,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     state
         .service
         .layout_create_from_template(&template_id, &name)
@@ -111,6 +114,7 @@ pub fn prod_layout_list(
     state: State<'_, ProdState>,
     kind: String,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     let kind = parse_kind(&kind)?;
     let entries = state.service.layout_list(kind).map_err(|e| state.fail(e))?;
     serde_json::to_value(entries).map_err(|_| "layout.serialize".to_string())
@@ -121,6 +125,7 @@ pub fn prod_layout_open(
     state: State<'_, ProdState>,
     asset_id: String,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     state
         .service
         .layout_open(&asset_id)
@@ -133,6 +138,7 @@ pub fn prod_layout_commit(
     state: State<'_, ProdState>,
     req: LayoutCommitReq,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     let document: lumicraft_core::LayoutDocument =
         serde_json::from_value(req.document).map_err(|_| "layout.document_invalid".to_string())?;
     let revision = state
@@ -153,6 +159,7 @@ pub fn prod_layout_add_frame(
     state: State<'_, ProdState>,
     req: LayoutAddFrameReq,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     let binding: lumicraft_core::PhotoBinding =
         serde_json::from_value(req.binding).map_err(|_| "layout.binding_invalid".to_string())?;
     let (revision, node_id) = state
@@ -167,11 +174,190 @@ pub fn prod_layout_add_pending(
     state: State<'_, ProdState>,
     req: LayoutAddPendingReq,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     let photo: lumicraft_core::PendingPhoto =
         serde_json::from_value(req.photo).map_err(|_| "layout.pending_invalid".to_string())?;
     let revision = state
         .service
         .layout_add_pending(&req.asset_id, req.expected_revision, photo, &req.name)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+/// 按内容身份从工作区解析待放栏条目并放入画框（冻结确切确认文档）。
+#[tauri::command]
+pub fn prod_layout_place_pending_by_content(
+    state: State<'_, ProdState>,
+    req: LayoutPlacePendingReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let revision = state
+        .service
+        .layout_place_pending_by_content(
+            &req.asset_id,
+            req.expected_revision,
+            req.pending_index,
+            req.node_id,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+/// 从工作区照片读 EXIF 生成题签字段回执（只读有界文件头）。
+#[tauri::command]
+pub fn prod_layout_caption_receipts(
+    state: State<'_, ProdState>,
+    photo_id: String,
+    generation: u64,
+) -> Result<serde_json::Value, String> {
+    let receipts = state
+        .service
+        .layout_caption_receipts(&photo_id, generation)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(receipts).map_err(|_| "layout.caption_serialize".to_string())
+}
+
+/// 当前工作区的「放入排版」候选（内容身份投影，不读像素）。
+#[tauri::command]
+pub fn prod_layout_curation_candidates(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let entries = state
+        .service
+        .layout_curation_candidates()
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::Value::Array(entries))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutAddPendingBatchReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub photos: Vec<serde_json::Value>,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_add_pending_batch(
+    state: State<'_, ProdState>,
+    req: LayoutAddPendingBatchReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let photos = req
+        .photos
+        .iter()
+        .map(|v| {
+            serde_json::from_value::<lumicraft_core::PendingPhoto>(v.clone())
+                .map_err(|_| "layout.pending_invalid".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let revision = state
+        .service
+        .layout_add_pending_batch(&req.asset_id, req.expected_revision, &photos, &req.name)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutEditFrameReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub node_id: u64,
+    /// 框内取景与框外变换的部分更新，合法性由 Core 校验。
+    pub edit: serde_json::Value,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_edit_frame(
+    state: State<'_, ProdState>,
+    req: LayoutEditFrameReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let edit: lumicraft_core::FrameEdit =
+        serde_json::from_value(req.edit).map_err(|_| "layout.edit_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_edit_frame(
+            &req.asset_id,
+            req.expected_revision,
+            req.node_id,
+            &edit,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutReplaceBindingReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub node_id: u64,
+    /// `null` 表示清空成占位；对象为冻结的照片绑定。
+    pub binding: Option<serde_json::Value>,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_replace_binding(
+    state: State<'_, ProdState>,
+    req: LayoutReplaceBindingReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let binding = req
+        .binding
+        .map(|v| {
+            serde_json::from_value::<lumicraft_core::PhotoBinding>(v)
+                .map_err(|_| "layout.binding_invalid".to_string())
+        })
+        .transpose()?;
+    let revision = state
+        .service
+        .layout_replace_binding(
+            &req.asset_id,
+            req.expected_revision,
+            req.node_id,
+            binding,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutPlacePendingReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub pending_index: usize,
+    pub node_id: u64,
+    pub binding: serde_json::Value,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_place_pending(
+    state: State<'_, ProdState>,
+    req: LayoutPlacePendingReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let binding: lumicraft_core::PhotoBinding =
+        serde_json::from_value(req.binding).map_err(|_| "layout.binding_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_place_pending(
+            &req.asset_id,
+            req.expected_revision,
+            req.pending_index,
+            req.node_id,
+            binding,
+            &req.name,
+        )
         .map_err(|e| state.fail(e))?;
     Ok(serde_json::json!({ "ok": true, "revision": revision }))
 }
@@ -197,6 +383,7 @@ pub fn prod_layout_save_template(
     state: State<'_, ProdState>,
     req: LayoutSaveTemplateReq,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     use lumicraft_core::TemplateSaveOptions;
     let fallback = req
         .fallback_background
@@ -242,11 +429,69 @@ pub fn prod_layout_touch_view(
     asset_id: String,
     view_state: String,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     state
         .service
         .layout_touch_view(&asset_id, &view_state)
         .map(|_| serde_json::json!({ "ok": true }))
         .map_err(|e| state.fail(e))
+}
+
+/// 文字装配：调用本机 Core Text 装配器，统一解析字形/回退/度量/换行。
+/// 二进制路径由 `LUMICRAFT_CORETEXT_BIN` 注入（与 dev_bin 同套路）；未配置时
+/// 返回稳定错误，桌面据此提示降级（缺字/替代字体）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutGlyphsReq {
+    pub lines: Vec<String>,
+    pub font_family: String,
+    pub font_size: u32,
+    pub max_width: u32,
+}
+
+#[tauri::command]
+pub fn prod_layout_glyphs(
+    state: State<'_, ProdState>,
+    req: LayoutGlyphsReq,
+) -> Result<serde_json::Value, String> {
+    use lumicraft_service::{CoreTextAssembler, GlyphAssembleRequest, ServiceError};
+    // 优先使用显式注入的二进制；否则找产品构建产物 bin/glyphs（npm run glyphs）。
+    let path = std::env::var_os("LUMICRAFT_CORETEXT_BIN")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let exe_dir = exe.parent()?;
+            // 打包布局：与可执行文件同级的 glyphs；dev 布局：向上找 apps/desktop/bin/glyphs。
+            let mut candidates = vec![exe_dir.join("glyphs")];
+            let mut dir = exe_dir;
+            for _ in 0..6 {
+                dir = dir.parent()?;
+                candidates.push(dir.join("apps/desktop/bin/glyphs"));
+            }
+            candidates.into_iter().find(|candidate| candidate.exists())
+        })
+        .ok_or_else(|| ServiceError::Fault("layout_glyphs.assembler_unavailable").stable_code())?;
+    let text = lumicraft_core::TextContent {
+        lines: req.lines,
+        font_family: req.font_family,
+        font_size: req.font_size,
+        ..lumicraft_core::TextContent::default()
+    };
+    let request = GlyphAssembleRequest::from_text(&text, req.max_width);
+    let assembler = CoreTextAssembler::new(path);
+    let layout = assembler
+        .assemble(&request, |binary, args| {
+            let output = std::process::Command::new(binary)
+                .args(args)
+                .output()
+                .map_err(|_| ServiceError::Fault("layout_glyphs.spawn"))?;
+            if !output.status.success() {
+                return Err(ServiceError::Fault("layout_glyphs.assembler_failed"));
+            }
+            Ok(output.stdout)
+        })
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(layout).map_err(|_| "layout_glyphs.serialize".to_string())
 }
 
 /// 题签预检：前端把已核验字段回执交给服务，按当前来源与代次冻结，返回可接纳状态。
@@ -284,6 +529,7 @@ pub fn prod_layout_delete(
     state: State<'_, ProdState>,
     asset_id: String,
 ) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
     state
         .service
         .layout_delete(&asset_id)

@@ -50,7 +50,27 @@
       <label>高 <input id="layout-height" type="number" value="1080" min="1" aria-label="画布高度"></label>
       <button id="layout-open" type="button" title="打开最近作品">打开作品</button>
       <button id="layout-add-frame" type="button" title="加入空照片框">加画框</button>
+      <button id="layout-bring" type="button" title="从当前选片/组图范围按确认顺序带入待放栏">从选片带入</button>
+      <button id="layout-add-text" type="button" title="加入文字（Core Text 装配）">加文字</button>
       <button id="layout-save-template" type="button" title="另存个人模板">另存模板</button>
+    </div>
+    <div class="layout-toolbar" id="layout-frame-tools">
+      <label>取景 <select id="layout-fit" aria-label="框内取景方式">
+        <option value="Fill">填充</option>
+        <option value="Adapt">适应</option>
+      </select></label>
+      <label>中心 X <input id="layout-center-x" type="number" value="500" min="0" max="1000" aria-label="取景中心 X"></label>
+      <label>中心 Y <input id="layout-center-y" type="number" value="500" min="0" max="1000" aria-label="取景中心 Y"></label>
+      <button id="layout-apply-framing" type="button" title="应用框内取景与框外位置">应用取景</button>
+      <button id="layout-bind-current" type="button" title="用当前修图确认的照片换片">换片</button>
+      <button id="layout-clear-binding" type="button" title="清空画框绑定（撤销换片）">清空绑定</button>
+      <span id="layout-frame-note" role="status" aria-live="polite"></span>
+    </div>
+    <div class="layout-toolbar" id="layout-text-tools">
+      <label>文字 <input id="layout-text-input" type="text" value="ISO 400" aria-label="文字内容" size="28"></label>
+      <label>字体 <input id="layout-text-font" type="text" value="system" aria-label="字体" size="14"></label>
+      <label>字号 <input id="layout-text-size" type="number" value="24" min="1" aria-label="字号"></label>
+      <span id="layout-font-note" role="status" aria-live="polite"></span>
     </div>
     <div class="layout-body">
       <aside id="layout-works" aria-label="作品与模板">
@@ -63,6 +83,8 @@
       <aside id="layout-props" aria-label="排版属性">
         <div class="layout-list-title">当前作品</div>
         <div id="layout-current">尚未新建或打开作品</div>
+        <div class="layout-list-title">待放栏（按确认顺序）</div>
+        <div id="layout-pending-list" role="list"></div>
       </aside>
     </div>
   </section>
@@ -164,6 +186,7 @@
           <div class="blank-primary">
             <button id="blank-open">打开照片…</button>
             <button id="blank-open-folder">打开文件夹…</button>
+            <button id="blank-new-layout" title="从空白画布开始排版">新建排版…</button>
           </div>
           <div class="blank-group">
             <button id="blank-open-group">打开多张…</button>

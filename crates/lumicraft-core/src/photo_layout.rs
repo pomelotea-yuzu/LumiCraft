@@ -90,6 +90,10 @@ pub enum LayoutDocumentError {
     Shape,
     /// 待放栏越界或引用非法。
     Pending,
+    /// 目标节点不存在或不是画框。
+    FrameNotFound,
+    /// 目标画框已有绑定，不能重复放入。
+    FrameOccupied,
 }
 
 impl core::fmt::Display for LayoutDocumentError {
@@ -112,6 +116,8 @@ impl core::fmt::Display for LayoutDocumentError {
             Self::Text => f.write_str("layout.text"),
             Self::Shape => f.write_str("layout.shape"),
             Self::Pending => f.write_str("layout.pending"),
+            Self::FrameNotFound => f.write_str("layout.frame_not_found"),
+            Self::FrameOccupied => f.write_str("layout.frame_occupied"),
         }
     }
 }

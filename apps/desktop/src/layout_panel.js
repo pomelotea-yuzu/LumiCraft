@@ -7,11 +7,13 @@ import {
   beginCommit,
   commitRequest,
   createLayoutState,
+  editDocument,
   nextIntent,
+  nextNodeId,
 } from "./layout_workspace.js";
 
 /** 建一个排版面板控制器。invoke(name, args) 返回服务命令结果。 */
-export function createLayoutPanel({ invoke, status = () => {}, fail = () => {} }) {
+export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, readCuration = () => null }) {
   const state = createLayoutState();
   let listCache = { work: [], template: [] };
 
@@ -30,9 +32,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {} }
     const intent = nextIntent(state);
     try {
       const receipt = await invoke("prod_layout_create_blank", {
-        width,
-        height,
-        name,
+        req: { width, height, name },
       });
       // layout_workspace 的 adoptOpen 由调用方按同一意图采纳；这里直接写入等价字段。
       adoptReceipt(intent, receipt);
@@ -90,7 +90,7 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {} }
     if (intent === null) return false;
     try {
       const req = commitRequest(state, name);
-      const receipt = await invoke("prod_layout_commit", req);
+      const receipt = await invoke("prod_layout_commit", { req });
       if (receipt && receipt.revision === state.revision + 1) {
         state.revision = receipt.revision;
         state.pending = null;
@@ -112,9 +112,11 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {} }
     if (!state.document || !state.assetId) return false;
     try {
       const receipt = await invoke("prod_layout_add_empty_frame", {
-        assetId: state.assetId,
-        expectedRevision: state.revision,
-        name: name || state.displayName,
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          name: name || state.displayName,
+        },
       });
       // 空框走整份文档提交路径更稳妥：这里仅刷新到新修订。
       if (receipt && receipt.revision === state.revision + 1) {
@@ -128,16 +130,199 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {} }
     }
   }
 
+  // 取第一个画框节点 ID（供取景/换片走查与单框模板套版）；无画框返回 null。
+  function firstFrameId() {
+    const walk = (node) => {
+      if (!node) return null;
+      if (node.kind && typeof node.kind === "object" && "Frame" in node.kind) {
+        return node.node_id ?? node.nodeId ?? null;
+      }
+      for (const child of node.children || []) {
+        const found = walk(child);
+        if (found !== null) return found;
+      }
+      return null;
+    };
+    return walk(state.document?.root);
+  }
+
+  // 一步编辑画框：framing（框内取景）与 transform（框外变换）分开的部分更新。
+  async function editFrame(nodeId, edit, name) {
+    if (!state.document || !state.assetId) return false;
+    const target = nodeId ?? firstFrameId();
+    if (target === null) {
+      fail("尚无画框可编辑");
+      return false;
+    }
+    try {
+      const receipt = await invoke("prod_layout_edit_frame", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          nodeId: target,
+          edit,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // 换片：把画框绑定整体替换；binding 传 null 表示清空成占位（可撤销）。
+  async function replaceBinding(nodeId, binding, name) {
+    if (!state.document || !state.assetId) return false;
+    const target = nodeId ?? firstFrameId();
+    if (target === null) {
+      fail("尚无画框可换片");
+      return false;
+    }
+    try {
+      const receipt = await invoke("prod_layout_replace_binding", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          nodeId: target,
+          binding,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // 组图套版：把待放栏第 pendingIndex 条放入空框，一步确认。
+  async function placePending(pendingIndex, nodeId, binding, name) {
+    if (!state.document || !state.assetId) return false;
+    const target = nodeId ?? firstFrameId();
+    if (target === null) {
+      fail("尚无画框可放入");
+      return false;
+    }
+    try {
+      const receipt = await invoke("prod_layout_place_pending", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          pendingIndex,
+          nodeId: target,
+          binding,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // 按内容身份从工作区解析待放栏条目的确切绑定并放入画框（一步确认）。
+  async function placePendingByContent(pendingIndex, nodeId, name) {
+    if (!state.document || !state.assetId) return false;
+    const target = nodeId ?? firstFrameId();
+    if (target === null) {
+      fail("尚无画框可放入");
+      return false;
+    }
+    try {
+      const receipt = await invoke("prod_layout_place_pending_by_content", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          pendingIndex,
+          nodeId: target,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // 从选片/组图范围带入待放栏：只写身份投影，一次修订；按确认顺序。
+  // readCuration() 返回 { entries, selectedIds }；未勾选时带入全部可见条目。
+  async function bringFromCuration(name) {
+    if (!state.document || !state.assetId) {
+      fail("先新建或打开一件排版作品");
+      return false;
+    }
+    const view = await readCuration();
+    if (!view || !Array.isArray(view.entries) || view.entries.length === 0) {
+      fail("选片范围为空，没有可放入的照片");
+      return false;
+    }
+    const selected = view.selectedIds ? new Set(view.selectedIds) : null;
+    const chosen = selected && selected.size > 0
+      ? view.entries.filter((e) => selected.has(e.photoId))
+      : view.entries;
+    // contentId 必须是内容摘要身份（换片核验依赖它），不能用工作区 photoId 兜底。
+    const photos = chosen.map((e) => ({
+      contentId: e.contentId ?? e.content_id ?? "",
+      variantId: e.variantId ?? e.variant_id ?? "",
+      revision: e.revision ?? 0,
+      displayName: e.displayName ?? e.display_name ?? e.name ?? "",
+    })).filter((p) => p.contentId);
+    if (photos.length === 0) {
+      fail("选片条目缺少内容身份，无法放入");
+      return false;
+    }
+    try {
+      const receipt = await invoke("prod_layout_add_pending_batch", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          photos,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        status(`已带入 ${photos.length} 张到待放栏`);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
   async function saveTemplate(name, options, workId) {
     try {
       const receipt = await invoke("prod_layout_save_template", {
-        workId: workId || state.assetId,
-        templateId: "",
-        name,
-        keepBadgeNodes: options?.keepBadgeNodes || [],
-        keepNodes: options?.keepNodes || [],
-        keepManualOverrides: options?.keepManualOverrides || [],
-        fallbackBackground: options?.fallbackBackground ?? null,
+        req: {
+          workId: workId || state.assetId,
+          templateId: "",
+          name,
+          keepBadgeNodes: options?.keepBadgeNodes || [],
+          keepNodes: options?.keepNodes || [],
+          keepManualOverrides: options?.keepManualOverrides || [],
+          fallbackBackground: options?.fallbackBackground ?? null,
+        },
       });
       status(`已另存模板「${name}」`);
       await refreshList("template");
@@ -161,6 +346,76 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {} }
     }
   }
 
+  // V3-23/2.3 · 文字装配：调 Core Text，返回布局记录；缺字/回退供 UI 提示。
+  async function assembleGlyphs({ lines, fontFamily, fontSize, maxWidth }) {
+    try {
+      const layout = await invoke("prod_layout_glyphs", {
+        req: {
+          lines,
+          fontFamily: fontFamily || "system",
+          fontSize: fontSize || 24,
+          maxWidth: maxWidth || 640,
+        },
+      });
+      return layout;
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
+  /** 给作品加一个文字层：先装配字形确认无缺字，再改文档并提交一步。 */
+  async function addTextLayer({ text, fontFamily, fontSize, x, y, width, height }) {
+    if (!state.document || !state.assetId) return null;
+    const lines = String(text || "").split("\n");
+    const layout = await assembleGlyphs({
+      lines,
+      fontFamily,
+      fontSize,
+      maxWidth: width || 640,
+    });
+    if (!layout) return null;
+    // 缺字/装配器不可用时先返回给 UI 提示，不直接落一个错题签。
+    if (layout.missingGlyphs > 0) return { ok: false, reason: "missingGlyphs", layout };
+    const nodeId = nextNodeId(state.document);
+    let committed = false;
+    editDocument(state, (doc) => {
+      doc.root.children.push({
+        node_id: nodeId,
+        name: `文字 ${nodeId}`,
+        // 与 Core serde 同形：snake_case 字段 + 大写枚举变体名。
+        kind: {
+          Text: {
+            lines,
+            font_family: fontFamily || "system",
+            font_weight: 400,
+            font_size: fontSize || 24,
+            letter_spacing_permille: 0,
+            line_height_permille: 1200,
+            color: { r: 1, g: 1, b: 1 },
+            align: "Left",
+            wrap: true,
+          },
+        },
+        transform: {
+          x: x || 0,
+          y: y || 0,
+          width: width || 640,
+          height: height || 80,
+          angle_millideg: 0,
+          flip_h: false,
+          flip_v: false,
+        },
+        visible: true,
+        locked: false,
+        children: [],
+      });
+      committed = true;
+    });
+    if (!committed || !(await commit(state.displayName))) return null;
+    return { ok: true, nodeId, layout };
+  }
+
   return {
     state,
     listCache: () => listCache,
@@ -170,7 +425,15 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {} }
     open,
     commit,
     addFrame,
+    firstFrameId,
+    editFrame,
+    replaceBinding,
+    placePending,
+    placePendingByContent,
+    bringFromCuration,
     saveTemplate,
     touchView,
+    assembleGlyphs,
+    addTextLayer,
   };
 }

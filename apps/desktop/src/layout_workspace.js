@@ -80,40 +80,45 @@ export function editDocument(state, mutate) {
   return next;
 }
 
+/** 读取节点 ID：同时兼容 Core serde 的 snake_case 与本地 camelCase。 */
+export function nodeIdOf(node) {
+  return node?.node_id ?? node?.nodeId ?? 0;
+}
+
 /** 下一个可用节点 ID（现有最大 + 1）。 */
 export function nextNodeId(document) {
   let max = LAYOUT_ROOT_ID;
   const walk = (node) => {
     if (!node) return;
-    max = Math.max(max, node.nodeId || 0);
+    max = Math.max(max, nodeIdOf(node));
     for (const child of node.children || []) walk(child);
   };
   walk(document?.root);
   return max + 1;
 }
 
-/** 在文档里追加一个空照片框（返回节点 ID）。 */
+/** 在文档里追加一个空照片框（返回节点 ID）。用 Core serde 同形（snake_case + 大写变体）。 */
 export function addEmptyFrame(document) {
   const nodeId = nextNodeId(document);
   document.root.children.push({
-    nodeId,
+    node_id: nodeId,
     name: `照片框 ${nodeId}`,
     kind: {
-      frame: {
-        framing: { fit: "Fill", scalePercent: 100, centerXPermille: 500, centerYPermille: 500 },
+      Frame: {
+        framing: { fit: "Fill", scale_percent: 100, center_x_permille: 500, center_y_permille: 500 },
         border: {
-          outerPadPermille: 0,
-          innerPadPermille: 0,
-          radiusPermille: 0,
-          strokePermille: 0,
-          strokeColor: { r: 0, g: 0, b: 0 },
+          outer_pad_permille: 0,
+          inner_pad_permille: 0,
+          radius_permille: 0,
+          stroke_permille: 0,
+          stroke_color: { r: 0, g: 0, b: 0 },
           shadow: null,
         },
         binding: null,
         mask: null,
       },
     },
-    transform: { x: 0, y: 0, width: 320, height: 240, angleMillideg: 0, flipH: false, flipV: false },
+    transform: { x: 0, y: 0, width: 320, height: 240, angle_millideg: 0, flip_h: false, flip_v: false },
     visible: true,
     locked: false,
     children: [],
@@ -125,7 +130,7 @@ export function addEmptyFrame(document) {
 export function findNode(document, nodeId) {
   const walk = (node) => {
     if (!node) return null;
-    if (node.nodeId === nodeId) return node;
+    if (nodeIdOf(node) === nodeId) return node;
     for (const child of node.children || []) {
       const found = walk(child);
       if (found) return found;

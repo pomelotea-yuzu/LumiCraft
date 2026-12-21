@@ -6,6 +6,7 @@
   "scripts": {
     "vendor": "node scripts/vendor.mjs",
     "rawdev": "mkdir -p bin && swiftc scripts/rawdev.swift -o bin/rawdev",
+    "glyphs": "mkdir -p bin && swiftc scripts/glyphs.swift -o bin/glyphs",
     "tauri": "tauri",
     "dev": "tauri dev",
     "build:release": "tauri build --no-bundle",

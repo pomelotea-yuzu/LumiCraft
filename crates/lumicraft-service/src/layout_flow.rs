@@ -10,6 +10,7 @@
 
 #![allow(clippy::too_many_lines)]
 
+use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumicraft_core::{
@@ -439,6 +440,360 @@ impl EditorService {
             )
             .map_err(|_| ServiceError::Stale("layout.stale_revision"))
     }
+
+    /// 按内容身份从工作区解析一条待放照片的确切绑定，放入画框（一步确认）。
+    ///
+    /// 走已验证的「按摘要反解来源 → 核验字节 → 冻结确认文档」路径：来源改版、删版、
+    /// 同名异图都不改变这份绑定。没有确认文档或来源失联时 fail closed，不编造绑定。
+    ///
+    /// # Errors
+    /// 作品不存在、待放栏越界、内容身份在工作区未验、来源失联、无确认文档、
+    /// 框已占用、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_place_pending_by_content(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        pending_index: usize,
+        node_id: u64,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        use crate::archive::Lookup;
+
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let content_id = record
+            .document
+            .pending
+            .get(pending_index)
+            .ok_or(ServiceError::Fault("layout.pending_index"))?
+            .content_id
+            .clone();
+
+        // 按内容身份在工作区定位条目（只认已验摘要，不凭文件名/路径猜）。
+        let (path, binding) = {
+            let state = crate::lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            let entry = ws
+                .entries
+                .iter()
+                .find(|e| {
+                    e.verified_binding
+                        .as_ref()
+                        .is_some_and(|b| b.sha256 == content_id)
+                })
+                .ok_or(ServiceError::Fault("layout.source_unverified"))?;
+            let verified = entry
+                .verified_binding
+                .as_ref()
+                .ok_or(ServiceError::Fault("layout.source_unverified"))?;
+            (entry.path.clone(), verified.clone())
+        };
+        let prepared = self.prepare_source_expected(&path, Some(&binding))?;
+        let extent = prepared.info.effective_size;
+        let kind = prepared.info.source_kind;
+
+        // 按冻结摘要取该来源的确切确认文档；无确认记录则不编造绑定。
+        let frozen = archive
+            .frozen_rows(std::slice::from_ref(&binding.canonical_path))
+            .map_err(|_| ServiceError::Fault("layout.archive"))?;
+        let Lookup::Matched(confirmed) =
+            crate::archive::Archive::lookup_frozen(&frozen, &binding, kind, extent)
+        else {
+            return Err(ServiceError::Fault("layout.no_confirmed_document"));
+        };
+        let document = confirmed.document;
+        document
+            .validate(extent, kind)
+            .map_err(|_| ServiceError::Fault("layout.confirmed_invalid"))?;
+        let (crop_width, crop_height) = effective_crop_size(&document, extent);
+        let imaging_deps = document.canonical_parts().join("|");
+        let revision = archive
+            .stored_revision(&binding)
+            .map_err(|_| ServiceError::Fault("layout.revision"))?
+            .unwrap_or(confirmed.revision);
+        let photo_binding = PhotoBinding {
+            content_id: binding.sha256.clone(),
+            variant_id: confirmed.variant_id,
+            revision,
+            crop_width,
+            crop_height,
+            input_interpretation: format!("{}:{}", extent.0, extent.1),
+            imaging_deps,
+        };
+
+        let mut doc = record.document;
+        lumicraft_core::place_pending(&mut doc, pending_index, node_id, photo_binding)
+            .map_err(|_| ServiceError::Fault("layout.place_pending"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &doc,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
+    /// 读工作区一张照片的文件头，按题签字段类别生成核验回执。
+    ///
+    /// 只读有界文件头，不解码像素；读不出/不在工作区时给出稳定原因，不猜值。
+    ///
+    /// # Errors
+    /// 无工作区或状态锁失败时返回稳定错误；具体字段读取失败体现在回执状态里。
+    pub fn layout_caption_receipts(
+        &self,
+        photo_id: &str,
+        generation: u64,
+    ) -> Result<Vec<crate::CaptionFieldReceipt>, ServiceError> {
+        use crate::{field_state_from_meta, identity_field_text};
+        use lumicraft_core::ExifFieldKind;
+
+        const HEAD: usize = 256 * 1024;
+        const KINDS: [ExifFieldKind; 7] = [
+            ExifFieldKind::Camera,
+            ExifFieldKind::Lens,
+            ExifFieldKind::FocalLength,
+            ExifFieldKind::Aperture,
+            ExifFieldKind::Shutter,
+            ExifFieldKind::Iso,
+            ExifFieldKind::Date,
+        ];
+
+        let content_id = {
+            let state = crate::lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            let entry = ws
+                .find(photo_id)
+                .ok_or(ServiceError::Fault("curation.photo"))?;
+            entry
+                .verified_binding
+                .as_ref()
+                .or(entry.expected_binding.as_ref())
+                .map_or(String::new(), |b| b.sha256.clone())
+        };
+        let content_id = if content_id.is_empty() {
+            return Err(ServiceError::Fault("layout.caption_unverified"));
+        } else {
+            content_id
+        };
+
+        let path = {
+            let state = crate::lock(&self.state)?;
+            let ws = state
+                .workspace
+                .as_ref()
+                .ok_or(ServiceError::Fault("workspace.none"))?;
+            let entry = ws
+                .find(photo_id)
+                .ok_or(ServiceError::Fault("curation.photo"))?;
+            entry.path.clone()
+        };
+        let head = std::fs::File::open(&path).ok().and_then(|mut f| {
+            let mut buf = vec![0u8; HEAD];
+            let n = f.read(&mut buf).unwrap_or(0);
+            buf.truncate(n);
+            (!buf.is_empty()).then_some(buf)
+        });
+        let probe = head.as_deref().map(lumicraft_io::probe);
+        let tiff = probe.as_ref().and_then(|p| p.meta.as_ref());
+        let shooting = head.as_deref().and_then(lumicraft_io::exif::shooting_meta);
+
+        Ok(KINDS
+            .into_iter()
+            .map(|kind| {
+                let state = if let Some(text) = identity_field_text(tiff, kind) {
+                    crate::AutoFieldState::Verified(text)
+                } else {
+                    field_state_from_meta(shooting.as_ref(), kind, None)
+                };
+                crate::CaptionFieldReceipt {
+                    frame_content_id: content_id.clone(),
+                    request_generation: generation,
+                    kind,
+                    state,
+                }
+            })
+            .collect())
+    }
+
+    /// 当前工作区的「放入排版」候选：按确认顺序，带内容身份与可用性。
+    ///
+    /// 内容身份取已验绑定的摘要；未验源不猜身份，标为不可用并给出稳定原因。
+    /// 不读像素、不取路径，只用于待放栏身份投影。
+    ///
+    /// # Errors
+    /// 无工作区或状态锁失败时返回稳定错误。
+    pub fn layout_curation_candidates(&self) -> Result<Vec<serde_json::Value>, ServiceError> {
+        let state = crate::lock(&self.state)?;
+        let ws = state
+            .workspace
+            .as_ref()
+            .ok_or(ServiceError::Fault("workspace.none"))?;
+        Ok(ws
+            .entries
+            .iter()
+            .map(|e| {
+                let binding = e.verified_binding.as_ref().or(e.expected_binding.as_ref());
+                let (content_id, usable, reason) = match binding {
+                    Some(b) if !b.sha256.is_empty() => {
+                        (b.sha256.clone(), true, serde_json::Value::Null)
+                    }
+                    _ => (
+                        String::new(),
+                        false,
+                        serde_json::Value::String("curation.unverified".to_string()),
+                    ),
+                };
+                serde_json::json!({
+                    "photoId": e.photo_id,
+                    "contentId": content_id,
+                    "variantId": "",
+                    "revision": 0,
+                    "displayName": e.name,
+                    "usable": usable,
+                    "reason": reason,
+                })
+            })
+            .collect())
+    }
+
+    /// 把一组照片身份投影按确认顺序写入待放栏（一次修订）。
+    ///
+    /// 组图／选片带入只记身份，不读像素；真正取景与换片在放入画框时按冻结来源完成。
+    ///
+    /// # Errors
+    /// 作品不存在、任一待放条目非法、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_add_pending_batch(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        photos: &[PendingPhoto],
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        document.pending.extend(photos.iter().cloned());
+        document
+            .validate()
+            .map_err(|_| ServiceError::Fault("layout.pending_invalid"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
+    /// 一步编辑画框：框内取景与框外变换分开部分更新，随后整文档校验并提交。
+    ///
+    /// # Errors
+    /// 作品不存在、节点非画框、参数越界、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_edit_frame(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        node_id: u64,
+        edit: &lumicraft_core::FrameEdit,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::edit_frame(&mut document, node_id, edit)
+            .map_err(|_| ServiceError::Fault("layout.frame_edit"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
+    /// 换片：把指定画框绑定整体替换（`None` 清空成占位），一步确认。
+    ///
+    /// # Errors
+    /// 作品不存在、节点非画框、绑定非法、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_replace_binding(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        node_id: u64,
+        binding: Option<PhotoBinding>,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::replace_frame_binding(&mut document, node_id, binding)
+            .map_err(|_| ServiceError::Fault("layout.replace_binding"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
+    /// 组图套版：把待放栏第 `pending_index` 条放入空框并从待放栏移除，一步确认。
+    ///
+    /// # Errors
+    /// 作品不存在、待放栏越界、框已占用、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_place_pending(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        pending_index: usize,
+        node_id: u64,
+        binding: PhotoBinding,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::place_pending(&mut document, pending_index, node_id, binding)
+            .map_err(|_| ServiceError::Fault("layout.place_pending"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
 }
 
 /// 裁后尺寸：有裁剪矩形时取矩形范围，否则用输入有效尺寸。
@@ -661,5 +1016,169 @@ mod tests {
         service.layout_delete("tpl").unwrap();
         let opened = service.layout_open(&work.asset_id).unwrap();
         assert_eq!(opened.document.frame_ids(), vec![2]);
+    }
+
+    #[test]
+    fn add_pending_batch_is_one_step_in_confirmed_order() {
+        let (_dir, service) = service_with_archive("pending-batch");
+        let created = service.layout_create_blank(1000, 800, "组图带入").unwrap();
+        let photos = vec![
+            PendingPhoto {
+                content_id: "cid-a".to_string(),
+                variant_id: String::new(),
+                revision: 2,
+                display_name: "甲".to_string(),
+            },
+            PendingPhoto {
+                content_id: "cid-b".to_string(),
+                variant_id: "v1".to_string(),
+                revision: 5,
+                display_name: "乙".to_string(),
+            },
+        ];
+        let rev2 = service
+            .layout_add_pending_batch(&created.asset_id, 1, &photos, "组图带入")
+            .unwrap();
+        assert_eq!(rev2, 2);
+        let opened = service.layout_open(&created.asset_id).unwrap();
+        assert_eq!(opened.revision, 2);
+        assert_eq!(opened.document.pending.len(), 2);
+        assert_eq!(opened.document.pending[0].content_id, "cid-a");
+        assert_eq!(opened.document.pending[1].variant_id, "v1");
+        // 迟到写按旧修订拒绝。
+        assert!(
+            service
+                .layout_add_pending_batch(&created.asset_id, 1, &photos, "迟到")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn edit_frame_and_replace_binding_are_confirmed_steps() {
+        let (_dir, service) = service_with_archive("frame-ops");
+        let created = service.layout_create_blank(1000, 800, "取景作品").unwrap();
+        let (rev2, node_id) = service
+            .layout_add_empty_frame(&created.asset_id, 1, "取景作品")
+            .unwrap();
+        assert_eq!(rev2, 2);
+
+        let edit = lumicraft_core::FrameEdit {
+            framing: Some(lumicraft_core::FrameFramingEdit {
+                fit: Some(lumicraft_core::FrameFit::Adapt),
+                center_x_permille: Some(300),
+                ..lumicraft_core::FrameFramingEdit::default()
+            }),
+            transform: Some(lumicraft_core::FrameTransformEdit {
+                x: Some(80),
+                ..lumicraft_core::FrameTransformEdit::default()
+            }),
+            ..lumicraft_core::FrameEdit::default()
+        };
+        let rev3 = service
+            .layout_edit_frame(&created.asset_id, 2, node_id, &edit, "取景作品")
+            .unwrap();
+        assert_eq!(rev3, 3);
+        // 迟到写按旧修订拒绝，不改变已提交的取景。
+        assert!(
+            service
+                .layout_edit_frame(&created.asset_id, 2, node_id, &edit, "迟到")
+                .is_err()
+        );
+        let opened = service.layout_open(&created.asset_id).unwrap();
+        assert_eq!(opened.revision, 3);
+        let frame = opened
+            .document
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == node_id)
+            .unwrap();
+        assert_eq!(frame.transform.x, 80);
+        match &frame.kind {
+            LayoutNodeKind::Frame { framing, .. } => {
+                assert_eq!(framing.fit, lumicraft_core::FrameFit::Adapt);
+                assert_eq!(framing.center_x_permille, 300);
+            }
+            _ => panic!(),
+        }
+
+        // 换片一步确认，随后清空成占位。
+        let rev4 = service
+            .layout_replace_binding(
+                &created.asset_id,
+                3,
+                node_id,
+                Some(sample_binding("cid-photo")),
+                "换片",
+            )
+            .unwrap();
+        assert_eq!(rev4, 4);
+        let rev5 = service
+            .layout_replace_binding(&created.asset_id, 4, node_id, None, "撤销换片")
+            .unwrap();
+        assert_eq!(rev5, 5);
+        let frame = service
+            .layout_open(&created.asset_id)
+            .unwrap()
+            .document
+            .root
+            .children[0]
+            .clone();
+        match frame.kind {
+            LayoutNodeKind::Frame { binding, .. } => assert!(binding.is_none()),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn place_pending_into_frame_is_one_step() {
+        let (_dir, service) = service_with_archive("place-pending");
+        let created = service.layout_create_blank(1000, 800, "组图套版").unwrap();
+        let (rev2, node_id) = service
+            .layout_add_empty_frame(&created.asset_id, 1, "组图套版")
+            .unwrap();
+        let pending = PendingPhoto {
+            content_id: "cid-a".to_string(),
+            variant_id: String::new(),
+            revision: 2,
+            display_name: "甲".to_string(),
+        };
+        let rev3 = service
+            .layout_add_pending(&created.asset_id, rev2, pending, "组图套版")
+            .unwrap();
+        assert_eq!(rev3, 3);
+
+        let rev4 = service
+            .layout_place_pending(
+                &created.asset_id,
+                rev3,
+                0,
+                node_id,
+                sample_binding("cid-a"),
+                "放入甲",
+            )
+            .unwrap();
+        assert_eq!(rev4, 4);
+        let opened = service.layout_open(&created.asset_id).unwrap();
+        assert_eq!(opened.document.pending.len(), 0);
+        match &opened.document.root.children[0].kind {
+            LayoutNodeKind::Frame {
+                binding: Some(b), ..
+            } => assert_eq!(b.content_id, "cid-a"),
+            _ => panic!(),
+        }
+        // 同一待放栏条目不能重复放入（框已占用）。
+        assert!(
+            service
+                .layout_place_pending(
+                    &created.asset_id,
+                    rev4,
+                    0,
+                    node_id,
+                    sample_binding("cid-a"),
+                    "重复"
+                )
+                .is_err()
+        );
     }
 }

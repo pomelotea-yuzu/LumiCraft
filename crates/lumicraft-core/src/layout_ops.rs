@@ -1,0 +1,345 @@
+//! V3-23 · 画框的一步编辑操作：框内取景、框外变换、换片、待放栏放入。
+//!
+//! 这里只做「按稳定节点 ID 定位画框 → 应用补丁 → 整文档校验」，不碰存档与会话。
+//! 所有操作都在调用方持有的文档副本上就地修改；校验失败时调用方不提交即可 fail closed。
+//! 取景与变换分开表达，保证框外拖动不会误改框内取景，反之亦然。
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    FrameFit, LayoutDocument, LayoutDocumentError, LayoutNode, LayoutNodeKind, PhotoBinding,
+};
+
+/// 框内取景的部分更新：只改显式给出的字段。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FrameFramingEdit {
+    pub fit: Option<FrameFit>,
+    pub scale_percent: Option<u16>,
+    pub center_x_permille: Option<u32>,
+    pub center_y_permille: Option<u32>,
+}
+
+/// 框外变换的部分更新：只改显式给出的字段。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FrameTransformEdit {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub angle_millideg: Option<i32>,
+    pub flip_h: Option<bool>,
+    pub flip_v: Option<bool>,
+}
+
+/// 一次画框编辑：取景、变换、可见/锁定各自独立可选。换片走 `replace_frame_binding`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FrameEdit {
+    pub framing: Option<FrameFramingEdit>,
+    pub transform: Option<FrameTransformEdit>,
+    pub visible: Option<bool>,
+    pub locked: Option<bool>,
+}
+
+/// 按节点 ID 定位画框并应用一次编辑，随后对整份文档校验。
+///
+/// 节点不存在或不是画框时返回错误；任一参数越界时整份文档校验失败，调用方应丢弃副本。
+///
+/// # Errors
+/// 节点不存在、非画框，或编辑后文档非法时返回稳定诊断码。
+pub fn edit_frame(
+    document: &mut LayoutDocument,
+    node_id: u64,
+    edit: &FrameEdit,
+) -> Result<(), LayoutDocumentError> {
+    let node =
+        find_frame_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    if let LayoutNodeKind::Frame { framing, .. } = &mut node.kind
+        && let Some(f) = &edit.framing
+    {
+        if let Some(v) = f.fit {
+            framing.fit = v;
+        }
+        if let Some(v) = f.scale_percent {
+            framing.scale_percent = v;
+        }
+        if let Some(v) = f.center_x_permille {
+            framing.center_x_permille = v;
+        }
+        if let Some(v) = f.center_y_permille {
+            framing.center_y_permille = v;
+        }
+    }
+    if let Some(t) = &edit.transform {
+        if let Some(v) = t.x {
+            node.transform.x = v;
+        }
+        if let Some(v) = t.y {
+            node.transform.y = v;
+        }
+        if let Some(v) = t.width {
+            node.transform.width = v;
+        }
+        if let Some(v) = t.height {
+            node.transform.height = v;
+        }
+        if let Some(v) = t.angle_millideg {
+            node.transform.angle_millideg = v;
+        }
+        if let Some(v) = t.flip_h {
+            node.transform.flip_h = v;
+        }
+        if let Some(v) = t.flip_v {
+            node.transform.flip_v = v;
+        }
+    }
+    if let Some(v) = edit.visible {
+        node.visible = v;
+    }
+    if let Some(v) = edit.locked {
+        node.locked = v;
+    }
+    document.validate()
+}
+
+/// 换片：把指定画框的绑定整体替换（`None` 表示清空成占位）。一次确认，整文档校验。
+///
+/// # Errors
+/// 节点不存在、非画框，或新绑定非法时返回稳定诊断码。
+pub fn replace_frame_binding(
+    document: &mut LayoutDocument,
+    node_id: u64,
+    binding: Option<PhotoBinding>,
+) -> Result<(), LayoutDocumentError> {
+    let node =
+        find_frame_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    if let LayoutNodeKind::Frame { binding: slot, .. } = &mut node.kind {
+        *slot = binding;
+    }
+    document.validate()
+}
+
+/// 组图套版：把待放栏第 `pending_index` 条按确认顺序放入空框，并从待放栏移除该条。
+///
+/// 只接受空框，避免覆盖已放好的照片；绑定由调用方从冻结来源解析后传入。
+///
+/// # Errors
+/// 待放栏越界、节点不存在、非画框、框已占用或文档非法时返回稳定诊断码。
+pub fn place_pending(
+    document: &mut LayoutDocument,
+    pending_index: usize,
+    node_id: u64,
+    binding: PhotoBinding,
+) -> Result<(), LayoutDocumentError> {
+    if pending_index >= document.pending.len() {
+        return Err(LayoutDocumentError::Pending);
+    }
+    let node =
+        find_frame_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    if let LayoutNodeKind::Frame { binding: slot, .. } = &mut node.kind {
+        if slot.is_some() {
+            return Err(LayoutDocumentError::FrameOccupied);
+        }
+        *slot = Some(binding);
+    }
+    document.pending.remove(pending_index);
+    document.validate()
+}
+
+fn find_frame_mut(node: &mut LayoutNode, target: u64) -> Option<&mut LayoutNode> {
+    if node.node_id == target {
+        return node.kind.is_frame().then_some(node);
+    }
+    for child in &mut node.children {
+        if let Some(found) = find_frame_mut(child, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FrameFraming;
+
+    fn frame_doc() -> LayoutDocument {
+        let mut doc = LayoutDocument::blank(1000, 800);
+        doc.root.children.push(LayoutNode {
+            node_id: 2,
+            name: "照片框 2".to_string(),
+            kind: LayoutNodeKind::Frame {
+                framing: FrameFraming::default(),
+                border: crate::FrameBorder::default(),
+                binding: None,
+                mask: None,
+            },
+            transform: crate::FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        doc
+    }
+
+    fn binding(cid: &str) -> PhotoBinding {
+        PhotoBinding {
+            content_id: cid.to_string(),
+            variant_id: String::new(),
+            revision: 3,
+            crop_width: 6000,
+            crop_height: 4000,
+            input_interpretation: "srgb".to_string(),
+            imaging_deps: "dep".to_string(),
+        }
+    }
+
+    fn framing_of(doc: &LayoutDocument) -> FrameFraming {
+        if let LayoutNodeKind::Frame { framing, .. } = &doc.root.children[0].kind {
+            *framing
+        } else {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn framing_edit_changes_only_requested_fields() {
+        let mut doc = frame_doc();
+        let edit = FrameEdit {
+            framing: Some(FrameFramingEdit {
+                fit: Some(FrameFit::Adapt),
+                center_x_permille: Some(320),
+                ..FrameFramingEdit::default()
+            }),
+            ..FrameEdit::default()
+        };
+        edit_frame(&mut doc, 2, &edit).unwrap();
+        let f = framing_of(&doc);
+        assert_eq!(f.fit, FrameFit::Adapt);
+        assert_eq!(f.center_x_permille, 320);
+        assert_eq!(f.center_y_permille, 500, "未给出的取景字段保持不变");
+        assert_eq!(f.scale_percent, 100);
+    }
+
+    #[test]
+    fn transform_edit_is_independent_of_framing() {
+        let mut doc = frame_doc();
+        let edit = FrameEdit {
+            transform: Some(FrameTransformEdit {
+                x: Some(120),
+                angle_millideg: Some(45000),
+                ..FrameTransformEdit::default()
+            }),
+            ..FrameEdit::default()
+        };
+        edit_frame(&mut doc, 2, &edit).unwrap();
+        assert_eq!(doc.root.children[0].transform.x, 120);
+        assert_eq!(doc.root.children[0].transform.angle_millideg, 45000);
+        assert_eq!(
+            framing_of(&doc),
+            FrameFraming::default(),
+            "框外变换不改框内取景"
+        );
+    }
+
+    #[test]
+    fn out_of_range_edit_is_rejected_without_commit() {
+        let mut doc = frame_doc();
+        let before = doc.identity();
+        let edit = FrameEdit {
+            framing: Some(FrameFramingEdit {
+                scale_percent: Some(900),
+                ..FrameFramingEdit::default()
+            }),
+            ..FrameEdit::default()
+        };
+        assert!(edit_frame(&mut doc, 2, &edit).is_err());
+        // 内存副本已被改坏，但 identity 变化证明校验确实拦下；调用方丢弃该副本即可。
+        assert_ne!(doc.identity(), before);
+    }
+
+    #[test]
+    fn missing_or_non_frame_node_is_rejected() {
+        let mut doc = frame_doc();
+        assert_eq!(
+            edit_frame(&mut doc, 99, &FrameEdit::default()),
+            Err(LayoutDocumentError::FrameNotFound)
+        );
+        assert_eq!(
+            replace_frame_binding(&mut doc, 1, Some(binding("abc"))),
+            Err(LayoutDocumentError::FrameNotFound)
+        );
+    }
+
+    #[test]
+    fn replace_binding_swaps_and_clears() {
+        let mut doc = frame_doc();
+        replace_frame_binding(&mut doc, 2, Some(binding("first"))).unwrap();
+        assert!(matches!(
+            &doc.root.children[0].kind,
+            LayoutNodeKind::Frame { binding: Some(b), .. } if b.content_id == "first"
+        ));
+        replace_frame_binding(&mut doc, 2, Some(binding("second"))).unwrap();
+        assert!(matches!(
+            &doc.root.children[0].kind,
+            LayoutNodeKind::Frame { binding: Some(b), .. } if b.content_id == "second"
+        ));
+        replace_frame_binding(&mut doc, 2, None).unwrap();
+        assert!(matches!(
+            &doc.root.children[0].kind,
+            LayoutNodeKind::Frame { binding: None, .. }
+        ));
+    }
+
+    #[test]
+    fn place_pending_consumes_entry_and_fills_empty_frame() {
+        let mut doc = frame_doc();
+        doc.pending.push(crate::PendingPhoto {
+            content_id: "cid-a".to_string(),
+            variant_id: String::new(),
+            revision: 3,
+            display_name: "甲".to_string(),
+        });
+        doc.pending.push(crate::PendingPhoto {
+            content_id: "cid-b".to_string(),
+            variant_id: String::new(),
+            revision: 5,
+            display_name: "乙".to_string(),
+        });
+        place_pending(&mut doc, 0, 2, binding("cid-a")).unwrap();
+        assert_eq!(doc.pending.len(), 1, "放入后该条从待放栏移除");
+        assert_eq!(doc.pending[0].content_id, "cid-b", "顺序保持");
+        assert!(matches!(
+            &doc.root.children[0].kind,
+            LayoutNodeKind::Frame { binding: Some(b), .. } if b.content_id == "cid-a"
+        ));
+    }
+
+    #[test]
+    fn place_pending_rejects_occupied_frame_and_bad_index() {
+        let mut doc = frame_doc();
+        doc.pending.push(crate::PendingPhoto {
+            content_id: "cid-a".to_string(),
+            variant_id: String::new(),
+            revision: 3,
+            display_name: "甲".to_string(),
+        });
+        place_pending(&mut doc, 0, 2, binding("cid-a")).unwrap();
+        doc.pending.push(crate::PendingPhoto {
+            content_id: "cid-b".to_string(),
+            variant_id: String::new(),
+            revision: 5,
+            display_name: "乙".to_string(),
+        });
+        assert_eq!(
+            place_pending(&mut doc, 0, 2, binding("cid-b")),
+            Err(LayoutDocumentError::FrameOccupied)
+        );
+        assert_eq!(
+            place_pending(&mut doc, 9, 2, binding("cid-b")),
+            Err(LayoutDocumentError::Pending)
+        );
+    }
+}

@@ -2034,7 +2034,18 @@ function status(text) {
 }
 
 // V3-23 · 排版面板。命令只收发版式意图与稳定 ID，迟到回执由状态机丢弃。
-const layoutPanel = createLayoutPanel({ invoke, status, fail });
+const layoutPanel = createLayoutPanel({
+  invoke, status, fail,
+  // 从当前工作区生成带内容身份的「放入排版」候选；无工作区时返回空。
+  readCuration: async () => {
+    try {
+      const entries = await invoke("prod_layout_curation_candidates");
+      return Array.isArray(entries) ? { entries } : { entries: [] };
+    } catch {
+      return { entries: [] };
+    }
+  },
+});
 const layoutPanelEl = document.getElementById("layout-panel");
 const layoutStatusEl = document.getElementById("layout-status");
 const layoutCurrentEl = document.getElementById("layout-current");
@@ -2047,6 +2058,31 @@ function layoutRenderCurrent() {
   layoutCurrentEl.textContent = s.assetId
     ? `${s.displayName || "未命名"} · 修订 ${s.revision}${s.dirty ? " · 有未提交改动" : ""}`
     : "尚未新建或打开作品";
+  // 待放栏逐行显示身份修订；点击按内容身份从工作区解析确切绑定后放入画框。
+  const list = document.getElementById("layout-pending-list");
+  if (!list) return;
+  list.replaceChildren();
+  const pending = s.document?.pending ?? [];
+  if (!pending.length) {
+    const empty = document.createElement("div");
+    empty.textContent = "（空）从选片带入照片后显示";
+    list.appendChild(empty);
+    return;
+  }
+  pending.forEach((p, idx) => {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.setAttribute("role", "listitem");
+    row.textContent = `${idx + 1}. ${p.display_name || p.content_id?.slice(0, 8) || "未命名"} · r${p.revision ?? 0}`;
+    row.title = "按内容身份解析确切确认文档后放入画框";
+    row.addEventListener("click", () => {
+      void layoutPanel.placePendingByContent(idx, null, "放入待放栏").then((ok) => {
+        layoutStatus(ok ? `已放入第 ${idx + 1} 条` : "放入失败：来源未验或无确认文档");
+        if (ok) layoutRenderCurrent();
+      });
+    });
+    list.appendChild(row);
+  });
 }
 function layoutRenderLists() {
   const build = (list, kind) => {
@@ -2107,10 +2143,81 @@ function wireLayoutPanel() {
       else layoutStatus("先新建或打开一件作品");
     });
   });
+  document.getElementById("layout-bring").addEventListener("click", () => {
+    void layoutPanel.bringFromCuration("组图带入").then((ok) => {
+      if (ok) layoutRenderCurrent();
+      else layoutStatus("带入失败：确认已打开选片范围且照片已验源");
+    });
+  });
+  document.getElementById("layout-add-text").addEventListener("click", () => {
+    const text = document.getElementById("layout-text-input").value || "文字";
+    const fontFamily = document.getElementById("layout-text-font").value || "system";
+    const fontSize = Math.max(1, Number(document.getElementById("layout-text-size").value) || 24);
+    const note = document.getElementById("layout-font-note");
+    void layoutPanel.addTextLayer({
+      text,
+      fontFamily,
+      fontSize,
+      x: 40,
+      y: 40,
+      width: 640,
+      height: 80,
+    }).then((result) => {
+      if (!result) {
+        note.textContent = "字形装配器未就绪：请先运行 npm run glyphs";
+        return;
+      }
+      if (result.ok === false) {
+        note.textContent = `缺字 ${result.layout.missingGlyphs} 个，请更换字体或检查回退`;
+        return;
+      }
+      note.textContent = result.layout.fontsUsed?.length
+        ? `使用字体：${result.layout.fontsUsed.join("、")}`
+        : "文字已加入";
+      layoutRenderCurrent();
+    });
+  });
   document.getElementById("layout-save-template").addEventListener("click", () => {
     const name = window.prompt("模板名称", "我的摄影边框");
     if (!name) return;
     void layoutPanel.saveTemplate(name).then(() => layoutRenderCurrent());
+  });
+  // 取景与换片：框内取景（fit/中心）、框外位置分开的部分更新；换片用当前确认修法冻结。
+  document.getElementById("layout-apply-framing").addEventListener("click", () => {
+    const fit = document.getElementById("layout-fit").value || "Fill";
+    const cx = Math.max(0, Math.min(1000, Number(document.getElementById("layout-center-x").value) || 500));
+    const cy = Math.max(0, Math.min(1000, Number(document.getElementById("layout-center-y").value) || 500));
+    const note = document.getElementById("layout-frame-note");
+    void layoutPanel.editFrame(null, {
+      framing: { fit, center_x_permille: cx, center_y_permille: cy },
+    }).then((ok) => {
+      note.textContent = ok ? "取景已应用" : "先新建或打开作品并加入画框";
+      if (ok) layoutRenderCurrent();
+    });
+  });
+  document.getElementById("layout-bind-current").addEventListener("click", () => {
+    const note = document.getElementById("layout-frame-note");
+    // 从当前修图确认修法冻结确切来源；无会话时给出可处理提示。
+    void invoke("prod_layout_freeze_current").then((binding) => {
+      if (!binding) {
+        note.textContent = "当前没有已确认的照片可换片";
+        return;
+      }
+      return layoutPanel.replaceBinding(null, binding, "换片").then((ok) => {
+        note.textContent = ok ? "已换片" : "换片未成功";
+        if (ok) layoutRenderCurrent();
+      });
+    }).catch((error) => {
+      note.textContent = "换片失败：请先在修图页确认一张照片";
+      fail(error);
+    });
+  });
+  document.getElementById("layout-clear-binding").addEventListener("click", () => {
+    const note = document.getElementById("layout-frame-note");
+    void layoutPanel.replaceBinding(null, null, "撤销换片").then((ok) => {
+      note.textContent = ok ? "已清空绑定（可撤销）" : "清空未成功";
+      if (ok) layoutRenderCurrent();
+    });
   });
   document.getElementById("layout-canvas").addEventListener("wheel", (event) => {
     if (!layoutPanel.state.assetId) return;
@@ -6743,6 +6850,16 @@ document.getElementById("open-group").addEventListener("click", () => pickGroup(
 document.getElementById("open-folder").addEventListener("click", () => pickGroup(true));
 document.getElementById("blank-open-group").addEventListener("click", () => pickGroup(false));
 document.getElementById("blank-open-folder").addEventListener("click", () => pickGroup(true));
+// V3-23/1.2：启动页新建排版——从空白画布直接进排版工作区，不依赖先打开照片。
+document.getElementById("blank-new-layout").addEventListener("click", () => {
+  openLayoutPanel();
+  void layoutPanel.createBlank(1920, 1080, `排版 ${new Date().toLocaleDateString()}`).then((doc) => {
+    if (doc) {
+      layoutRenderCurrent();
+      void layoutPanel.refreshList("work").then(layoutRenderLists);
+    }
+  });
+});
 
 exportController.bindButtons();
 

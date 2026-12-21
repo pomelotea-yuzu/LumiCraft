@@ -75,6 +75,7 @@ pub mod layout_assets;
 pub mod layout_caption;
 pub mod layout_export;
 mod layout_flow;
+pub mod layout_glyphs;
 pub mod layout_render;
 /// V3-13 · 本机模型与离线能力的纯逻辑核心。
 pub mod local_models;
@@ -209,12 +210,17 @@ pub use gesture::{
 pub use layout_assets::{LayoutAssetProvider, assemble_layout_inputs};
 pub use layout_caption::{
     AutoFieldState, CaptionFieldReceipt, CaptionPreflight, CaptionResolver, FrozenField,
-    FrozenFieldStatus, freeze_caption, render_caption_line, verified_cache_entry,
+    FrozenFieldStatus, field_state_from_meta, freeze_caption, identity_field_text,
+    receipt_from_meta, render_caption_line, verified_cache_entry,
 };
 pub use layout_export::{
     LayoutExportFormat, LayoutExportSpec, export_layout_bytes, matches_canvas_aspect,
 };
 pub use layout_flow::{LayoutOpen, new_layout_asset_id, pending_from_binding};
+pub use layout_glyphs::{
+    CoreTextAssembler, GlyphAssembleRequest, GlyphLayout, GlyphLine, GlyphPlacement,
+    GlyphRasterizer, layout_identity,
+};
 pub use layout_render::{FrozenLayoutAsset, FrozenLayoutRow, partition_rows, render_frozen_row};
 pub use ledger::{LedgerEvent, LedgerLog, LedgerPhase, OwnerKind as LedgerOwner};
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};

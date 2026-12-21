@@ -222,9 +222,202 @@ pub fn verified_cache_entry(state: &AutoFieldState) -> Option<String> {
     }
 }
 
+/// 把 io 读出的拍摄参数按字段类别格式化成核验状态。
+///
+/// 读取失败用 `read_failed` 稳定原因码区分；四项之外的类别（机身/镜头/日期）
+/// 不属于拍摄参数表，来源确实没有该标签，记为确认缺失。
+#[must_use]
+pub fn field_state_from_meta(
+    meta: Option<&lumicraft_io::exif::ShootingMeta>,
+    kind: ExifFieldKind,
+    read_failed: Option<&str>,
+) -> AutoFieldState {
+    if let Some(reason) = read_failed {
+        return AutoFieldState::ReadFailed(reason.to_string());
+    }
+    let Some(meta) = meta else {
+        return AutoFieldState::ConfirmedMissing;
+    };
+    let rational = |r: Option<&lumicraft_io::exif::Rational>| -> Option<String> {
+        r.map(|v| {
+            if v.denominator == 0 {
+                return format!("{}", v.numerator);
+            }
+            if v.numerator == 1 && v.denominator > 1 {
+                return format!("1/{}", v.denominator);
+            }
+            let value = f64::from(v.numerator) / f64::from(v.denominator);
+            format!("{value:.1}")
+        })
+    };
+    let value = match kind {
+        ExifFieldKind::Shutter => rational(meta.exposure_time.as_ref()).map(|v| format!("{v}s")),
+        ExifFieldKind::Aperture => rational(meta.f_number.as_ref()).map(|v| format!("f{v}")),
+        ExifFieldKind::FocalLength => {
+            rational(meta.focal_length.as_ref()).map(|v| format!("{v}mm"))
+        }
+        ExifFieldKind::Iso => meta.iso.map(|v| format!("ISO {v}")),
+        ExifFieldKind::Camera | ExifFieldKind::Lens | ExifFieldKind::Date => None,
+    };
+    value.map_or(AutoFieldState::ConfirmedMissing, AutoFieldState::Verified)
+}
+
+/// 从已读出的拍摄参数生成一条字段回执（来源身份 + 代次由调用方给定）。
+#[must_use]
+pub fn receipt_from_meta(
+    meta: Option<&lumicraft_io::exif::ShootingMeta>,
+    frame_content_id: &str,
+    generation: u64,
+    kind: ExifFieldKind,
+    read_failed: Option<&str>,
+) -> CaptionFieldReceipt {
+    CaptionFieldReceipt {
+        frame_content_id: frame_content_id.to_string(),
+        request_generation: generation,
+        kind,
+        state: field_state_from_meta(meta, kind, read_failed),
+    }
+}
+
+/// 从完整 TIFF 元数据解析机身/镜头/日期文本；缺标签返回 `None`（确认缺失）。
+#[must_use]
+pub fn identity_field_text(
+    meta: Option<&lumicraft_io::tiff::TiffMeta>,
+    kind: ExifFieldKind,
+) -> Option<String> {
+    let meta = meta?;
+    match kind {
+        ExifFieldKind::Camera => match (&meta.make, &meta.model) {
+            (Some(make), Some(model)) => Some(format!("{make} {model}")),
+            (Some(make), None) => Some(make.clone()),
+            (None, Some(model)) => Some(model.clone()),
+            (None, None) => None,
+        },
+        ExifFieldKind::Date => meta.date_time_original.clone(),
+        ExifFieldKind::Lens => meta.body_serial.clone(),
+        ExifFieldKind::FocalLength
+        | ExifFieldKind::Aperture
+        | ExifFieldKind::Shutter
+        | ExifFieldKind::Iso => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumicraft_io::exif::{Rational, ShootingMeta};
+
+    fn meta() -> ShootingMeta {
+        ShootingMeta {
+            exposure_time: Some(Rational {
+                numerator: 1,
+                denominator: 250,
+            }),
+            f_number: Some(Rational {
+                numerator: 28,
+                denominator: 10,
+            }),
+            iso: Some(400),
+            focal_length: Some(Rational {
+                numerator: 35,
+                denominator: 1,
+            }),
+        }
+    }
+
+    #[test]
+    fn shooting_meta_maps_to_verified_text() {
+        let m = meta();
+        assert_eq!(
+            field_state_from_meta(Some(&m), ExifFieldKind::Shutter, None),
+            AutoFieldState::Verified("1/250s".to_string())
+        );
+        assert_eq!(
+            field_state_from_meta(Some(&m), ExifFieldKind::Aperture, None),
+            AutoFieldState::Verified("f2.8".to_string())
+        );
+        assert_eq!(
+            field_state_from_meta(Some(&m), ExifFieldKind::Iso, None),
+            AutoFieldState::Verified("ISO 400".to_string())
+        );
+        assert_eq!(
+            field_state_from_meta(Some(&m), ExifFieldKind::FocalLength, None),
+            AutoFieldState::Verified("35.0mm".to_string())
+        );
+    }
+
+    #[test]
+    fn non_shooting_tags_and_missing_values_are_confirmed_missing() {
+        let m = meta();
+        assert_eq!(
+            field_state_from_meta(Some(&m), ExifFieldKind::Camera, None),
+            AutoFieldState::ConfirmedMissing
+        );
+        let empty = ShootingMeta {
+            iso: None,
+            ..ShootingMeta::default()
+        };
+        assert_eq!(
+            field_state_from_meta(Some(&empty), ExifFieldKind::Iso, None),
+            AutoFieldState::ConfirmedMissing
+        );
+        assert_eq!(
+            field_state_from_meta(None, ExifFieldKind::Shutter, None),
+            AutoFieldState::ConfirmedMissing
+        );
+    }
+
+    #[test]
+    fn read_failure_is_distinct_from_missing() {
+        assert_eq!(
+            field_state_from_meta(Some(&meta()), ExifFieldKind::Iso, Some("io.decode")),
+            AutoFieldState::ReadFailed("io.decode".to_string())
+        );
+        assert_eq!(
+            verified_cache_entry(&AutoFieldState::ReadFailed("io.decode".into())),
+            None,
+            "读失败不缓存，与确认缺失区分"
+        );
+    }
+
+    #[test]
+    fn identity_fields_from_tiff_meta() {
+        let m = lumicraft_io::tiff::TiffMeta {
+            make: Some("Apple".to_string()),
+            model: Some("iPhone 15 Pro".to_string()),
+            orientation: None,
+            color_space: None,
+            date_time_original: Some("2026:12:21 10:30:00".to_string()),
+            body_serial: Some("SN123".to_string()),
+        };
+        assert_eq!(
+            identity_field_text(Some(&m), ExifFieldKind::Camera),
+            Some("Apple iPhone 15 Pro".to_string())
+        );
+        assert_eq!(
+            identity_field_text(Some(&m), ExifFieldKind::Date),
+            Some("2026:12:21 10:30:00".to_string())
+        );
+        assert_eq!(
+            identity_field_text(Some(&m), ExifFieldKind::Lens),
+            Some("SN123".to_string())
+        );
+        assert_eq!(
+            identity_field_text(Some(&m), ExifFieldKind::Iso),
+            None,
+            "拍摄参数类不由 TIFF 身份字段提供"
+        );
+        assert_eq!(identity_field_text(None, ExifFieldKind::Camera), None);
+    }
+
+    #[test]
+    fn receipt_carries_source_identity_and_generation() {
+        let r = receipt_from_meta(Some(&meta()), "cid-a", 3, ExifFieldKind::Iso, None);
+        assert_eq!(r.frame_content_id, "cid-a");
+        assert_eq!(r.request_generation, 3);
+        assert_eq!(r.kind, ExifFieldKind::Iso);
+        assert_eq!(r.state, AutoFieldState::Verified("ISO 400".to_string()));
+    }
 
     fn caption() -> Caption {
         Caption {

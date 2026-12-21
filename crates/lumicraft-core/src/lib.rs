@@ -46,6 +46,7 @@ pub use layer_composition_ops::{
 };
 pub mod layout_batch;
 pub mod layout_eval;
+pub mod layout_ops;
 pub mod layout_template;
 pub mod lens_blur;
 pub mod lens_exec;
@@ -86,6 +87,10 @@ pub use layout_batch::{LayoutBatchDraft, LayoutBatchRow};
 pub use layout_eval::{
     LayoutInputs, LayoutMaskField, LayoutNodeAsset, compose_layout, layout_mask_key, shape_key,
     text_glyph_key,
+};
+pub use layout_ops::{
+    FrameEdit, FrameFramingEdit, FrameTransformEdit, edit_frame, place_pending,
+    replace_frame_binding,
 };
 pub use layout_template::{
     TemplateDerivation, TemplateSaveOptions, apply_template_slot, derive_template,
