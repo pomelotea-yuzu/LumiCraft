@@ -506,6 +506,71 @@ pub fn prod_layout_set_slice_order(
     Ok(serde_json::json!({ "ok": true, "revision": revision }))
 }
 
+// ---- V3-24 · 排版工作票 ----
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutAcceptTicketReq {
+    pub ticket: serde_json::Value,
+    pub available: Vec<String>,
+}
+
+#[tauri::command]
+pub fn prod_layout_accept_ticket(
+    state: State<'_, ProdState>,
+    req: LayoutAcceptTicketReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ticket: lumicraft_service::LayoutTicket =
+        serde_json::from_value(req.ticket).map_err(|_| "layout.ticket_invalid".to_string())?;
+    state
+        .service
+        .layout_accept_ticket(&ticket, &req.available)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "batchId": ticket.batch_id }))
+}
+
+#[tauri::command]
+pub fn prod_layout_tickets(state: State<'_, ProdState>) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let tickets = state
+        .service
+        .layout_unfinished_tickets()
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(tickets).map_err(|_| "layout.tickets_serialize".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutAdvanceTicketReq {
+    pub batch_id: String,
+    pub action: String,
+    pub row_id: Option<String>,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_advance_ticket(
+    state: State<'_, ProdState>,
+    req: LayoutAdvanceTicketReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let ticket = state
+        .service
+        .layout_advance_ticket(
+            &req.batch_id,
+            &req.action,
+            req.row_id.as_deref(),
+            req.bytes,
+            &req.reason,
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(ticket).map_err(|_| "layout.ticket_serialize".to_string())
+}
+
 /// 切片出片计划预检（只读）：返回目标尺寸、矩形、顺序与命名。
 #[tauri::command]
 pub fn prod_layout_slice_plan(

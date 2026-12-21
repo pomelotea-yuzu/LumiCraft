@@ -65,6 +65,14 @@ CREATE TABLE IF NOT EXISTS layout_position (
     revision INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS layout_ticket (
+    batch_id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS layout_ticket_state ON layout_ticket (state);
 ";
 
 /// 历史导航方向。
@@ -627,6 +635,77 @@ impl Archive {
         tx.commit()
             .map_err(|_| ArchiveError::Write("layout_nav_commit"))?;
         Ok(Some(step))
+    }
+
+    /// 接纳一张排版工作票（同一批次幂等覆盖，续跑只认冻结输入）。
+    pub fn put_layout_ticket(
+        &self,
+        ticket: &crate::layout_ticket::LayoutTicket,
+        state: &str,
+    ) -> Result<(), ArchiveError> {
+        let payload = serde_json::to_string(ticket)
+            .map_err(|_| ArchiveError::Write("layout_ticket_encode"))?;
+        let now = now();
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT INTO layout_ticket (batch_id, payload, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(batch_id) DO UPDATE SET
+                 payload = excluded.payload, state = excluded.state, updated_at = excluded.updated_at",
+            params![ticket.batch_id, payload, state, now],
+        )
+        .map(|_| ())
+        .map_err(|_| ArchiveError::Write("layout_ticket_put"))
+    }
+
+    /// 读取一张排版工作票。
+    pub fn load_layout_ticket(
+        &self,
+        batch_id: &str,
+    ) -> Result<Option<crate::layout_ticket::LayoutTicket>, ArchiveError> {
+        let conn = self.connection()?;
+        conn.query_row(
+            "SELECT payload FROM layout_ticket WHERE batch_id = ?1",
+            params![batch_id],
+            |row| {
+                let text: String = row.get(0)?;
+                serde_json::from_str(&text).map_err(|_| rusqlite::Error::InvalidQuery)
+            },
+        )
+        .optional()
+        .map_err(|_| ArchiveError::Write("layout_ticket_load"))
+    }
+
+    /// 列出未结算的排版工作票（重开续跑入口）。
+    pub fn unfinished_layout_tickets(
+        &self,
+    ) -> Result<Vec<crate::layout_ticket::LayoutTicket>, ArchiveError> {
+        let conn = self.connection()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT payload FROM layout_ticket WHERE state != 'finished'
+                 ORDER BY created_at ASC, batch_id ASC",
+            )
+            .map_err(|_| ArchiveError::Write("layout_ticket_list_prepare"))?;
+        let rows = statement
+            .query_map([], |row| {
+                let text: String = row.get(0)?;
+                serde_json::from_str(&text).map_err(|_| rusqlite::Error::InvalidQuery)
+            })
+            .map_err(|_| ArchiveError::Write("layout_ticket_list_query"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ArchiveError::Write("layout_ticket_list_row"))
+    }
+
+    /// 更新工作票状态。
+    pub fn set_layout_ticket_state(&self, batch_id: &str, state: &str) -> Result<(), ArchiveError> {
+        let conn = self.connection()?;
+        conn.execute(
+            "UPDATE layout_ticket SET state = ?2, updated_at = ?3 WHERE batch_id = ?1",
+            params![batch_id, state, now()],
+        )
+        .map(|_| ())
+        .map_err(|_| ArchiveError::Write("layout_ticket_state"))
     }
 
     /// 删除一份作品／模板及其历史；已发布的库外对象由上层保留，不在此清理。

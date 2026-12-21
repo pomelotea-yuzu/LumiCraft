@@ -400,6 +400,11 @@ fn whitelist() -> BTreeMap<&'static str, TableShape> {
             "updated_at",
         ]),
     );
+    // V3-24：排版工作票（冻结场景 + 稳定行状态）。
+    m.insert(
+        "layout_ticket",
+        shape(&["batch_id", "payload", "state", "created_at", "updated_at"]),
+    );
     m
 }
 
@@ -448,6 +453,7 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
         "photo_set_member_variant",
         "layout_asset_kind",
         "layout_step_order",
+        "layout_ticket_state",
     ]
     .into_iter()
     .collect();
@@ -585,7 +591,9 @@ mod tests {
                  CREATE INDEX layout_asset_kind ON layout_asset (kind);
                  CREATE TABLE layout_step (step_id TEXT NOT NULL, asset_id TEXT NOT NULL, ordinal INTEGER NOT NULL, revision INTEGER NOT NULL, document_schema INTEGER NOT NULL, engine TEXT NOT NULL, document TEXT NOT NULL, content_key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (asset_id, step_id));
                  CREATE INDEX layout_step_order ON layout_step (asset_id, ordinal);
-                 CREATE TABLE layout_position (asset_id TEXT PRIMARY KEY, current_step_id TEXT NOT NULL, undo_stack TEXT NOT NULL, redo_stack TEXT NOT NULL, next_step INTEGER NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);"
+                 CREATE TABLE layout_position (asset_id TEXT PRIMARY KEY, current_step_id TEXT NOT NULL, undo_stack TEXT NOT NULL, redo_stack TEXT NOT NULL, next_step INTEGER NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE layout_ticket (batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE INDEX layout_ticket_state ON layout_ticket (state);"
             )
             .unwrap();
             conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)

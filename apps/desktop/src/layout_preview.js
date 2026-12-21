@@ -91,3 +91,18 @@ export function useProxy(state) {
 export function pendingCount(state) {
   return state.pending.size;
 }
+
+/**
+ * V3-24 · 修订绑定的请求键：把作品 ID、修订与视图意图一起绑定进 key。
+ * 快速拖动/重开/切作品后，旧修订的回执即使 seq 相同也因 key 不同被丢弃。
+ */
+export function revisionBoundKey(assetId, revision, intent, suffix = "frame") {
+  return `${assetId}:r${revision}:i${intent}:${suffix}`;
+}
+
+/** 判断一个回执的 key 是否仍与当前作品/修订匹配（在 isCurrent 之外再核一次身份）。 */
+export function keyMatchesWork(state, receipt, expectedKey) {
+  const pending = state.pending.get(receipt?.seq);
+  if (!pending) return false;
+  return pending.key === expectedKey && receipt.key === expectedKey;
+}

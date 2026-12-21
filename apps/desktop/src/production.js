@@ -2060,6 +2060,7 @@ function layoutStatus(text) {
 }
 function layoutRenderCurrent() {
   const s = layoutPanel.state;
+  layoutRenderTickets();
   layoutCurrentEl.textContent = s.assetId
     ? `${s.displayName || "未命名"} · 修订 ${s.revision}${s.dirty ? " · 有未提交改动" : ""}`
     : "尚未新建或打开作品";
@@ -2152,6 +2153,51 @@ function showSlicePlan(plan) {
       ` ${line.ordinal}. [${line.row},${line.column}] ${line.width}×${line.height}px · ${line.fileName}`
     ));
     panel.appendChild(row);
+  });
+}
+
+// 展示未结算排版工作票：逐行状态与取消/续跑入口。
+function layoutRenderTickets() {
+  const list = document.getElementById("layout-ticket-list");
+  if (!list) return;
+  void layoutPanel.tickets().then((tickets) => {
+    list.replaceChildren();
+    if (!tickets.length) {
+      const empty = document.createElement("div");
+      empty.textContent = "（无未结算任务）";
+      list.appendChild(empty);
+      return;
+    }
+    for (const t of tickets) {
+      const box = document.createElement("div");
+      box.setAttribute("role", "listitem");
+      const head = document.createElement("div");
+      head.textContent = `${t.batchId} · 修订 ${t.frozenRevision}${t.stopped ? " · 已停止" : ""}`;
+      box.appendChild(head);
+      for (const row of t.rows || []) {
+        const line = document.createElement("div");
+        line.textContent = `  ${row.ordinal}. ${row.fileName} · ${row.state}${row.reason ? ` (${row.reason})` : ""}`;
+        box.appendChild(line);
+      }
+      const ops = document.createElement("div");
+      const resume = document.createElement("button");
+      resume.type = "button";
+      resume.textContent = "续跑";
+      resume.title = "只重试未完成项，已发布不动";
+      resume.addEventListener("click", () => {
+        void layoutPanel.advanceTicket(t.batchId, "resume").then(() => layoutRenderTickets());
+      });
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.textContent = "取消";
+      cancel.title = "取消未发布行，已发布文件不动";
+      cancel.addEventListener("click", () => {
+        void layoutPanel.advanceTicket(t.batchId, "cancel").then(() => layoutRenderTickets());
+      });
+      ops.append(resume, cancel);
+      box.appendChild(ops);
+      list.appendChild(box);
+    }
   });
 }
 

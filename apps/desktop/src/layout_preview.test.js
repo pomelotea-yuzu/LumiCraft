@@ -6,9 +6,11 @@ import {
   createLayoutPreview,
   invalidateOtherIntents,
   isCurrent,
+  keyMatchesWork,
   pendingCount,
   request,
   reset,
+  revisionBoundKey,
   useProxy,
   visibleThumbnails,
 } from "./layout_preview.js";
@@ -88,4 +90,25 @@ test("手势中使用代理分辨率，补清后按 pending 判断", () => {
   assert.equal(useProxy(state), true);
   adopt(state, { ...t });
   assert.equal(useProxy(state), false);
+});
+
+test("revisionBoundKey 绑定作品/修订/意图，切修订后回执被丢弃", () => {
+  const s = createLayoutPreview();
+  const key1 = revisionBoundKey("w1", 3, 1);
+  const t = request(s, { key: key1, intent: 1 });
+  // 切到新修订：新 key 不同，旧 key 的回执不匹配。
+  const key2 = revisionBoundKey("w1", 4, 1);
+  assert.notEqual(key1, key2);
+  assert.equal(keyMatchesWork(s, { seq: t.seq, key: key1 }, key2), false);
+  assert.equal(keyMatchesWork(s, { seq: t.seq, key: key1 }, key1), true);
+  assert.equal(adopt(s, { seq: t.seq, generation: t.generation, key: key1, kind: "frame" }), true);
+});
+
+test("代理与停手补清：手势中用代理，停手后新意图触发高分辨率补齐", () => {
+  const s = createLayoutPreview();
+  assert.equal(useProxy(s), false);
+  request(s, { key: "proxy", kind: "frame", intent: 1 });
+  assert.equal(useProxy(s), true, "有在途请求时用代理");
+  assert.equal(beginSettle(s, 1), true, "停手意图推进触发补清");
+  assert.equal(beginSettle(s, 1), false, "同一补清意图不重复");
 });

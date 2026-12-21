@@ -415,6 +415,47 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
+  // 接纳排版工作票：冻结场景 + 共享对象校验后落盘。
+  async function acceptTicket(ticket, available) {
+    try {
+      const receipt = await invoke("prod_layout_accept_ticket", { req: { ticket, available } });
+      return receipt?.ok === true;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // 列出未结算工作票（重开续跑入口）。
+  async function tickets() {
+    try {
+      const list = await invoke("prod_layout_tickets");
+      return Array.isArray(list) ? list : [];
+    } catch (error) {
+      fail(error);
+      return [];
+    }
+  }
+
+  // 推进工作票一行：start/publish/fail/cancel/resume。
+  async function advanceTicket(batchId, action, rowId, extra = {}) {
+    try {
+      const ticket = await invoke("prod_layout_advance_ticket", {
+        req: {
+          batchId,
+          action,
+          rowId: rowId ?? null,
+          bytes: extra.bytes || 0,
+          reason: extra.reason || "",
+        },
+      });
+      return ticket || null;
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
   // 调整切片出片顺序（一步确认）：order 为位置索引排列。
   async function setSliceOrder(order, name) {
     if (!state.document || !state.assetId) return false;
@@ -670,6 +711,9 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     bringFromCuration,
     saveTemplate,
     previewTemplate,
+    acceptTicket,
+    tickets,
+    advanceTicket,
     setSliceOrder,
     setSlices,
     slicePlan,

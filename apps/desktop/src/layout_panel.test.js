@@ -509,3 +509,29 @@ test("setSliceOrder 传排列并采纳回执", async () => {
   const call = h.calls.find((c) => c.name === "prod_layout_set_slice_order");
   assert.deepEqual(call.args.req.order, [3, 2, 1, 0]);
 });
+
+test("acceptTicket 校验共享对象后接纳", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_accept_ticket") return { ok: true, batchId: "b1" };
+    return [];
+  });
+  const ticket = { batchId: "b1", scene: {}, rows: [] };
+  assert.equal(await h.panel.acceptTicket(ticket, ["src", "obj"]), true);
+  const call = h.calls.find((c) => c.name === "prod_layout_accept_ticket");
+  assert.deepEqual(call.args.req.available, ["src", "obj"]);
+});
+
+test("tickets 与 advanceTicket 驱动续跑与取消", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_tickets") return [{ batchId: "b1", rows: [] }];
+    if (name === "prod_layout_advance_ticket") return { batchId: "b1", rows: [] };
+    return [];
+  });
+  const list = await h.panel.tickets();
+  assert.equal(list[0].batchId, "b1");
+  const t = await h.panel.advanceTicket("b1", "resume");
+  assert.equal(t.batchId, "b1");
+  const call = h.calls.find((c) => c.name === "prod_layout_advance_ticket");
+  assert.equal(call.args.req.action, "resume");
+  assert.equal(call.args.req.rowId, null);
+});

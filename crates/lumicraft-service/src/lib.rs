@@ -78,6 +78,8 @@ mod layout_flow;
 pub mod layout_glyphs;
 pub mod layout_render;
 pub mod layout_slice_plan;
+pub mod layout_ticket;
+pub mod layout_ticket_flow;
 /// V3-13 · 本机模型与离线能力的纯逻辑核心。
 pub mod local_models;
 /// V3-13 · 本机模型能力目录与候选身份的服务编排。
@@ -228,6 +230,15 @@ pub use layout_glyphs::{
 };
 pub use layout_render::{FrozenLayoutAsset, FrozenLayoutRow, partition_rows, render_frozen_row};
 pub use layout_slice_plan::{SlicePlan, SlicePlanError, SlicePlanRow, build_slice_plan};
+pub use layout_ticket::{
+    FrozenScene, LayoutTicket, LayoutTicketRow, RowState, begin_row, cancel_row, cancel_ticket,
+    fail_row, publish_row, retry_unfinished, scene_objects_verified,
+};
+pub use layout_ticket_flow::{
+    accept_layout_ticket, advance_row, cancel_all, cancel_one_row, finish_row, freeze_scene,
+    load_layout_ticket, mark_row_failed, new_layout_ticket_id, resume_ticket, start_row,
+    ticket_rows, unfinished_tickets,
+};
 pub use ledger::{LedgerEvent, LedgerLog, LedgerPhase, OwnerKind as LedgerOwner};
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
 pub use lut::LutImport;

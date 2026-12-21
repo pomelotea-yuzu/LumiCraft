@@ -641,6 +641,69 @@ impl EditorService {
             .map_err(|e| ServiceError::Fault(e.stable_code()))
     }
 
+    /// 接纳一张排版工作票：冻结场景、校验共享对象已落盘、持久化。
+    ///
+    /// # Errors
+    /// 对象未核验、票非法或写盘失败时返回稳定错误。
+    pub fn layout_accept_ticket(
+        &self,
+        ticket: &crate::layout_ticket::LayoutTicket,
+        available: &[String],
+    ) -> Result<(), ServiceError> {
+        let archive = self.layout_archive()?;
+        crate::layout_ticket_flow::accept_layout_ticket(&archive, ticket, available)
+    }
+
+    /// 载入一张排版工作票。
+    ///
+    /// # Errors
+    /// 票不存在或写盘损坏时返回稳定错误。
+    pub fn layout_load_ticket(
+        &self,
+        batch_id: &str,
+    ) -> Result<crate::layout_ticket::LayoutTicket, ServiceError> {
+        let archive = self.layout_archive()?;
+        crate::layout_ticket_flow::load_layout_ticket(&archive, batch_id)
+    }
+
+    /// 列出未结算的排版工作票（重开续跑入口）。
+    ///
+    /// # Errors
+    /// 存档查询失败时返回稳定错误。
+    pub fn layout_unfinished_tickets(
+        &self,
+    ) -> Result<Vec<crate::layout_ticket::LayoutTicket>, ServiceError> {
+        let archive = self.layout_archive()?;
+        crate::layout_ticket_flow::unfinished_tickets(&archive)
+    }
+
+    /// 推进工作票一行（start/publish/fail/cancel/resume 由 action 指定）。
+    ///
+    /// # Errors
+    /// 票不存在、状态非法或写盘失败时返回稳定错误。
+    pub fn layout_advance_ticket(
+        &self,
+        batch_id: &str,
+        action: &str,
+        row_id: Option<&str>,
+        bytes: u64,
+        reason: &str,
+    ) -> Result<crate::layout_ticket::LayoutTicket, ServiceError> {
+        use crate::layout_ticket_flow as flow;
+        let archive = self.layout_archive()?;
+        match action {
+            "start" => flow::start_row(&archive, batch_id, row_id.unwrap_or("")),
+            "publish" => flow::finish_row(&archive, batch_id, row_id.unwrap_or(""), bytes),
+            "fail" => flow::mark_row_failed(&archive, batch_id, row_id.unwrap_or(""), reason),
+            "cancel" => match row_id {
+                Some(id) => flow::cancel_one_row(&archive, batch_id, id),
+                None => flow::cancel_all(&archive, batch_id),
+            },
+            "resume" => flow::resume_ticket(&archive, batch_id),
+            _ => Err(ServiceError::Fault("layout_ticket.action")),
+        }
+    }
+
     /// 撤销或重做一步：在持久历史栈间移动当前步，返回恢复后的完整作品快照。
     ///
     /// 栈空时返回 `None`（调用方据此禁用按钮）；修订过期按迟到写拒绝。
