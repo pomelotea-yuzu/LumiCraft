@@ -414,6 +414,139 @@ impl EditorService {
             .map_err(|_| ServiceError::Stale("layout.stale_revision"))
     }
 
+    /// 列出来源框可用的覆盖对象候选（只读，不写盘）。
+    ///
+    /// 只返回档库里已按该来源确切内容身份确认保存的覆盖对象身份；这些对象绑定
+    /// 裁后照片坐标，可直接用于前景。未验/失联返回空列表。供「添加跨格主体」展示。
+    ///
+    /// # Errors
+    /// 作品不存在、框不存在或无工作区时返回稳定错误。
+    pub fn layout_foreground_candidates(
+        &self,
+        asset_id: &str,
+        frame_id: u64,
+    ) -> Result<Vec<serde_json::Value>, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let frame = record
+            .document
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == frame_id)
+            .ok_or(ServiceError::Fault("layout.frame_not_found"))?;
+        let lumicraft_core::LayoutNodeKind::Frame {
+            binding: Some(binding),
+            ..
+        } = &frame.kind
+        else {
+            return Err(ServiceError::Fault("layout.frame_unbound"));
+        };
+        let objects = archive
+            .list_auto_mask_refs(&binding.content_id)
+            .map_err(|_| ServiceError::Fault("layout.mask_list"))?;
+        Ok(objects
+            .into_iter()
+            .map(|(object_id, content_id, kind)| {
+                serde_json::json!({
+                    "objectId": object_id,
+                    "contentId": content_id,
+                    "kind": kind,
+                    "name": kind,
+                    "id": object_id,
+                })
+            })
+            .collect())
+    }
+
+    /// 从来源框采用命名蒙版生成跨格前景（一次确认）。
+    ///
+    /// 覆盖对象引用须经核验：`mask` 的 `object_id`/`content_id` 对应用户确认的已存覆盖，
+    /// 绑定裁后照片坐标；服务不凭文件名猜覆盖。
+    ///
+    /// # Errors
+    /// 作品不存在、源框非画框、绑定/覆盖非法、修订过期或写盘失败时返回稳定错误。
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_adopt_foreground(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        source_frame_id: u64,
+        binding: PhotoBinding,
+        mask: lumicraft_core::LayoutMaskRef,
+        shadow: Option<lumicraft_core::LayoutShadow>,
+        display_name: &str,
+    ) -> Result<(u64, u64), ServiceError> {
+        let archive = self.layout_archive()?;
+        // 覆盖对象引用须先核验：有 object_id 时必须是档库已确认对象且摘要一致；
+        // 否则拒绝，避免伪造引用进入作品。
+        if !mask.object_id.is_empty()
+            && !archive
+                .verify_auto_mask_identity(&mask.object_id, &mask.content_id)
+                .map_err(|_| ServiceError::Fault("layout.mask_verify"))?
+        {
+            return Err(ServiceError::Fault("layout.mask_unverified"));
+        }
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        let node_id = lumicraft_core::adopt_foreground(
+            &mut document,
+            source_frame_id,
+            binding,
+            mask,
+            shadow,
+            display_name,
+        )
+        .map_err(|_| ServiceError::Fault("layout.adopt_foreground"))?;
+        let revision = archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))?;
+        Ok((revision, node_id))
+    }
+
+    /// 独立编辑前景的外框变换（移动/缩放/旋转/翻转），一次确认。
+    ///
+    /// # Errors
+    /// 作品不存在、节点非前景、变换越界、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_edit_foreground(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        node_id: u64,
+        edit: &lumicraft_core::FrameTransformEdit,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::edit_foreground_transform(&mut document, node_id, edit)
+            .map_err(|_| ServiceError::Fault("layout.edit_foreground"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
     /// 撤销或重做一步：在持久历史栈间移动当前步，返回恢复后的完整作品快照。
     ///
     /// 栈空时返回 `None`（调用方据此禁用按钮）；修订过期按迟到写拒绝。
@@ -1301,6 +1434,94 @@ mod tests {
                     &[Some(sample_binding("ca")), None],
                     &[String::new(), String::new()],
                     "迟到",
+                )
+                .is_err()
+        );
+    }
+
+    fn insert_test_auto_mask(service: &EditorService, object_id: &str, content_id: &str) {
+        let archive = service.archive_handle().unwrap();
+        let conn = archive.test_connection();
+        let rect = serde_json::json!({"x":0,"y":0,"width":2,"height":2}).to_string();
+        conn.execute(
+            "INSERT INTO auto_mask (object_id, kind, schema, source_hex, develop_key, source_w, source_h, rect, width, height, content_id, mapping_version, result_version, provider_version, os_version, samples, created_at)
+             VALUES (?1, 'subject', 1, 'src', 'dk', 2, 2, ?2, 2, 2, ?3, 1, 1, 'p', 'os', X'0000803f0000803f0000803f0000803f', 0)",
+            rusqlite::params![object_id, rect, content_id],
+        ).unwrap();
+    }
+
+    #[test]
+    fn adopt_foreground_and_edit_is_independent_of_source() {
+        let (_dir, service) = service_with_archive("fg");
+        let created = service.layout_create_blank(1000, 800, "跨格作品").unwrap();
+        let (rev2, frame_id) = service
+            .layout_add_frame(&created.asset_id, 1, sample_binding("src"), "跨格作品")
+            .unwrap();
+        insert_test_auto_mask(&service, "obj-1", "mask-hash");
+        let mask = lumicraft_core::LayoutMaskRef {
+            object_id: "obj-1".to_string(),
+            content_id: "mask-hash".to_string(),
+            enabled: true,
+            inset: 0,
+            feather: 2,
+        };
+        let (rev3, fg_id) = service
+            .layout_adopt_foreground(
+                &created.asset_id,
+                rev2,
+                frame_id,
+                sample_binding("src"),
+                mask,
+                None,
+                "主体",
+            )
+            .unwrap();
+        assert_eq!(rev3, 3);
+        assert!(fg_id > frame_id);
+        let opened = service.layout_open(&created.asset_id).unwrap();
+        assert!(
+            opened
+                .document
+                .root
+                .children
+                .iter()
+                .any(|n| n.kind.is_foreground())
+        );
+
+        // 独立编辑前景变换，不改源框。
+        let src_x = opened.document.root.children[0].transform.x;
+        let rev4 = service
+            .layout_edit_foreground(
+                &created.asset_id,
+                rev3,
+                fg_id,
+                &lumicraft_core::FrameTransformEdit {
+                    x: Some(200),
+                    ..Default::default()
+                },
+                "移动主体",
+            )
+            .unwrap();
+        assert_eq!(rev4, 4);
+        let opened = service.layout_open(&created.asset_id).unwrap();
+        assert_eq!(opened.document.root.children[0].transform.x, src_x);
+        let fg = opened
+            .document
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == fg_id)
+            .unwrap();
+        assert_eq!(fg.transform.x, 200);
+        // 迟到写拒绝。
+        assert!(
+            service
+                .layout_edit_foreground(
+                    &created.asset_id,
+                    rev3,
+                    fg_id,
+                    &lumicraft_core::FrameTransformEdit::default(),
+                    "迟到"
                 )
                 .is_err()
         );

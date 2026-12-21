@@ -79,6 +79,44 @@ pub fn assemble_layout_inputs(
     })
 }
 
+/// 带覆盖场的素材装配：在基础装配之上核对并注入前景覆盖掩码。
+///
+/// 覆盖场由上层（已按覆盖对象与框坐标解析）提供，长度须与求值画布像素数一致；
+/// 这里只核对形状，不重新解释覆盖来源。节点 ID 必须对应文档中的前景节点。
+///
+/// # Errors
+/// 素材或覆盖场形状非法、节点 ID 与文档不符时返回稳定错误。
+pub fn assemble_layout_inputs_with_masks(
+    row: &FrozenLayoutRow,
+    provider: &dyn LayoutAssetProvider,
+    extra: &[LayoutNodeAsset],
+    mask_fields: &[LayoutMaskField],
+    target_pixels: usize,
+) -> Result<LayoutInputs, ServiceError> {
+    let mut inputs = assemble_layout_inputs(row, provider, extra)?;
+    let mut fg_nodes = Vec::new();
+    collect_foreground_ids(&row.document.root, &mut fg_nodes);
+    for field in mask_fields {
+        if field.coverage.len() != target_pixels {
+            return Err(ServiceError::Fault("layout_assets.mask_length"));
+        }
+        if !fg_nodes.contains(&field.node_id) {
+            return Err(ServiceError::Fault("layout_assets.mask_node"));
+        }
+        inputs.masks.push(field.clone());
+    }
+    Ok(inputs)
+}
+
+fn collect_foreground_ids(node: &lumicraft_core::LayoutNode, out: &mut Vec<u64>) {
+    if node.kind.is_foreground() {
+        out.push(node.node_id);
+    }
+    for child in &node.children {
+        collect_foreground_ids(child, out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +243,69 @@ mod tests {
                 .unwrap_err()
                 .stable_code(),
             "service.fault.layout_assets.mismatch"
+        );
+    }
+
+    #[test]
+    fn mask_fields_require_foreground_node_and_correct_length() {
+        let mut r = row("x", 2, 2);
+        // 加一个前景节点（源框 node 2）。
+        r.document.root.children.push(lumicraft_core::LayoutNode {
+            node_id: 10,
+            name: "前景".to_string(),
+            kind: lumicraft_core::LayoutNodeKind::Foreground(lumicraft_core::ForegroundContent {
+                source_frame_id: 2,
+                binding: None,
+                mask: lumicraft_core::LayoutMaskRef {
+                    object_id: "o".to_string(),
+                    content_id: "m".to_string(),
+                    enabled: true,
+                    inset: 0,
+                    feather: 0,
+                },
+                framing: lumicraft_core::FrameFraming::default(),
+                inner_pad_permille: 0,
+                shadow: None,
+            }),
+            transform: lumicraft_core::FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        let good = LayoutMaskField {
+            node_id: 10,
+            coverage: vec![0.5; 16],
+        };
+        let inputs = assemble_layout_inputs_with_masks(
+            &r,
+            &Provider { fail: false },
+            &[],
+            std::slice::from_ref(&good),
+            16,
+        )
+        .unwrap();
+        assert_eq!(inputs.masks.len(), 1);
+        // 长度不符拒绝。
+        let bad_len = LayoutMaskField {
+            node_id: 10,
+            coverage: vec![0.5; 4],
+        };
+        assert_eq!(
+            assemble_layout_inputs_with_masks(&r, &Provider { fail: false }, &[], &[bad_len], 16)
+                .unwrap_err()
+                .stable_code(),
+            "service.fault.layout_assets.mask_length"
+        );
+        // 非前景节点拒绝。
+        let bad_node = LayoutMaskField {
+            node_id: 2,
+            coverage: vec![0.5; 16],
+        };
+        assert_eq!(
+            assemble_layout_inputs_with_masks(&r, &Provider { fail: false }, &[], &[bad_node], 16)
+                .unwrap_err()
+                .stable_code(),
+            "service.fault.layout_assets.mask_node"
         );
     }
 

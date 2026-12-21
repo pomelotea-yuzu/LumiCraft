@@ -1540,6 +1540,12 @@ impl Archive {
             .lock()
             .map_err(|_| ArchiveError::Unavailable("connection_lock"))
     }
+
+    /// 仅供同 crate 测试夹具写入最小对象行；生产路径不暴露。
+    #[cfg(test)]
+    pub(crate) fn test_connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.connection().unwrap()
+    }
 }
 
 /// 把一条存档原始行解释成查档结论。激活查档与 C11 冻结视图共用这一条迁读路径，

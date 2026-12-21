@@ -226,6 +226,26 @@ fn compose_node(
                 scale_y,
             );
         }
+        LayoutNodeKind::Foreground(fg) => {
+            if binding_is_missing_fg(fg) {
+                return;
+            }
+            let Some(asset) = inputs.assets.iter().find(|a| a.node_id == node.node_id) else {
+                return;
+            };
+            let mask = inputs.masks.iter().find(|m| m.node_id == node.node_id);
+            draw_foreground(
+                out,
+                w,
+                h,
+                &node.transform,
+                fg,
+                asset,
+                mask,
+                scale_x,
+                scale_y,
+            );
+        }
         LayoutNodeKind::Text(_) | LayoutNodeKind::Shape(_) | LayoutNodeKind::Caption(_) => {
             // 文字/图形/题签的光栅结果由服务按目标分辨率装配为同名素材。
             let Some(asset) = inputs.assets.iter().find(|a| a.node_id == node.node_id) else {
@@ -234,6 +254,119 @@ fn compose_node(
             draw_raster(out, w, h, &node.transform, asset, scale_x, scale_y);
         }
     }
+}
+
+fn binding_is_missing_fg(fg: &crate::ForegroundContent) -> bool {
+    fg.binding.is_none()
+}
+
+/// 绘制跨格前景：共享源到画布映射（取景 + 内边距），解除框裁切与装饰，
+/// 用覆盖对象的逐像素 alpha 加权颜色，再在线性空间合成；投影沿主体轮廓。
+#[allow(clippy::too_many_arguments)]
+fn draw_foreground(
+    out: &mut [f32],
+    w: u32,
+    h: u32,
+    transform: &FrameTransform,
+    fg: &crate::ForegroundContent,
+    asset: &LayoutNodeAsset,
+    mask: Option<&LayoutMaskField>,
+    scale_x: f32,
+    scale_y: f32,
+) {
+    let left = transform.x as f32 * scale_x;
+    let top = transform.y as f32 * scale_y;
+    let fw = transform.width as f32 * scale_x;
+    let fh = transform.height as f32 * scale_y;
+    // 前景解除矩形/圆角裁切：映射取景只受内留白影响，不受外框圆角/描边影响。
+    let inner = (fg.inner_pad_permille as f32 / 1000.0) * fw.min(fh);
+    let x0 = (left + inner).round() as i32;
+    let y0 = (top + inner).round() as i32;
+    let x1 = (left + fw - inner).round() as i32;
+    let y1 = (top + fh - inner).round() as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    // 投影先用主体轮廓（覆盖 alpha）生成，落在主体之后。
+    if let Some(shadow) = fg.shadow.as_ref()
+        && shadow.density_percent > 0
+    {
+        let ox = shadow.offset_x_permille as f32 / 1000.0 * fw;
+        let oy = shadow.offset_y_permille as f32 / 1000.0 * fh;
+        let density = shadow.density_percent as f32 / 100.0;
+        let sc = [shadow.color.r, shadow.color.g, shadow.color.b, 1.0];
+        for py in y0.max(0)..y1.min(h as i32) {
+            for px in x0.max(0)..x1.min(w as i32) {
+                let u = (px as f32 + 0.5 - x0 as f32) / (x1 - x0) as f32;
+                let v = (py as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
+                let alpha = foreground_alpha(asset, mask, u, v, px, py, w, fg);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                // 采样偏移处的轮廓：从投影落点反推主体位置。
+                let sx = px - ox.round() as i32;
+                let sy = py - oy.round() as i32;
+                if sx < x0 || sx >= x1 || sy < y0 || sy >= y1 {
+                    continue;
+                }
+                let su = (sx as f32 + 0.5 - x0 as f32) / (x1 - x0) as f32;
+                let sv = (sy as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
+                let sa = foreground_alpha(asset, mask, su, sv, sx, sy, w, fg);
+                let a = sa * density;
+                if a > 0.0 {
+                    over(out, py as usize * w as usize + px as usize, sc, a);
+                }
+            }
+        }
+    }
+    // 主体：源透明度和覆盖 alpha 加权颜色，先预乘再重采样，避免隐藏色染到边缘。
+    for py in y0.max(0)..y1.min(h as i32) {
+        for px in x0.max(0)..x1.min(w as i32) {
+            let u = (px as f32 + 0.5 - x0 as f32) / (x1 - x0) as f32;
+            let v = (py as f32 + 0.5 - y0 as f32) / (y1 - y0) as f32;
+            let sample = sample_cover(
+                asset,
+                u,
+                v,
+                fg.framing.fit,
+                fg.framing.scale_percent,
+                fg.framing.center_x_permille,
+                fg.framing.center_y_permille,
+            );
+            let cov = foreground_alpha(asset, mask, u, v, px, py, w, fg);
+            let a = (sample[3] * cov).clamp(0.0, 1.0);
+            // source_over 内部按 alpha 预乘：这里只调制有效透明度，不重复乘颜色，
+            // 避免隐藏色（alpha=0 处的非零 RGB）在半透明边缘染出贡献。
+            let effective = [sample[0], sample[1], sample[2], a];
+            over(out, py as usize * w as usize + px as usize, effective, 1.0);
+        }
+    }
+}
+
+/// 前景覆盖 alpha：优先逐像素覆盖场，否则用源透明度；两者相乘。
+fn foreground_alpha(
+    asset: &LayoutNodeAsset,
+    mask: Option<&LayoutMaskField>,
+    u: f32,
+    v: f32,
+    px: i32,
+    py: i32,
+    w: u32,
+    fg: &crate::ForegroundContent,
+) -> f32 {
+    let src = sample_cover(
+        asset,
+        u,
+        v,
+        fg.framing.fit,
+        fg.framing.scale_percent,
+        fg.framing.center_x_permille,
+        fg.framing.center_y_permille,
+    )[3];
+    let cov = mask.map_or(1.0, |m| {
+        m.coverage[py as usize * w as usize + px as usize].clamp(0.0, 1.0)
+    });
+    src * cov
 }
 
 /// 绘制一个画框：框内取景 → 内轮廓裁切 → 边框描边/投影 → 外部变换放置。
@@ -656,5 +789,96 @@ mod tests {
         let text = TextContent::default();
         assert!(text_glyph_key(&text).starts_with("glyph:"));
         assert_eq!(shape_key(&ShapeContent::default()), "shape:rect");
+    }
+
+    #[test]
+    fn foreground_coverage_masks_alpha() {
+        use crate::{ForegroundContent, LayoutMaskRef};
+
+        let mut doc = LayoutDocument::blank(10, 10);
+        doc.root.children.push(LayoutNode {
+            node_id: 2,
+            name: "源框".to_string(),
+            kind: LayoutNodeKind::Frame {
+                framing: FrameFraming::default(),
+                border: FrameBorder::default(),
+                binding: Some(crate::PhotoBinding {
+                    content_id: "a".to_string(),
+                    variant_id: String::new(),
+                    revision: 1,
+                    crop_width: 10,
+                    crop_height: 10,
+                    input_interpretation: "10:10".to_string(),
+                    imaging_deps: "d".to_string(),
+                }),
+                mask: None,
+            },
+            transform: FrameTransform {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                ..FrameTransform::default()
+            },
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        doc.root.children.push(LayoutNode {
+            node_id: 10,
+            name: "前景".to_string(),
+            kind: LayoutNodeKind::Foreground(ForegroundContent {
+                source_frame_id: 2,
+                binding: Some(crate::PhotoBinding {
+                    content_id: "a".to_string(),
+                    variant_id: String::new(),
+                    revision: 1,
+                    crop_width: 10,
+                    crop_height: 10,
+                    input_interpretation: "10:10".to_string(),
+                    imaging_deps: "d".to_string(),
+                }),
+                mask: LayoutMaskRef {
+                    object_id: "o".to_string(),
+                    content_id: "m".to_string(),
+                    enabled: true,
+                    inset: 0,
+                    feather: 0,
+                },
+                framing: FrameFraming::default(),
+                inner_pad_permille: 0,
+                shadow: None,
+            }),
+            transform: FrameTransform {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                ..FrameTransform::default()
+            },
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        // 半透明覆盖场：左半 alpha=1、右半 alpha=0。
+        let mut coverage = vec![0.0; 100];
+        for y in 0..10 {
+            for x in 0..10 {
+                coverage[y * 10 + x] = if x < 5 { 1.0 } else { 0.0 };
+            }
+        }
+        let inputs = LayoutInputs {
+            assets: vec![solid_asset(10, 10, 10, [0.0, 1.0, 0.0, 1.0])],
+            masks: vec![LayoutMaskField {
+                node_id: 10,
+                coverage,
+            }],
+        };
+        let mut out = vec![0.0; 10 * 10 * SAMPLES];
+        compose_layout(&mut out, 10, 10, &doc, &inputs).unwrap();
+        let left = ((5 * 10 + 2) * SAMPLES) as usize;
+        let right = ((5 * 10 + 8) * SAMPLES) as usize;
+        assert!(out[left + 1] > 0.9, "覆盖内渲染出绿色");
+        assert_eq!(out[right + 3], 0.0, "覆盖外保持透明");
     }
 }

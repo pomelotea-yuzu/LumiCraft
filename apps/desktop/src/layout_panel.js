@@ -415,6 +415,67 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
+  // 列出来源框可用的命名蒙版候选。
+  async function foregroundCandidates(frameId) {
+    try {
+      return await invoke("prod_layout_foreground_candidates", { assetId: state.assetId, frameId });
+    } catch (error) {
+      fail(error);
+      return [];
+    }
+  }
+
+  // 从来源框 adopting 覆盖对象生成跨格前景（一步确认）。
+  // binding/mask/shadow 由调用方按确切来源修订与已核验覆盖对象组装。
+  async function adoptForeground(sourceFrameId, binding, mask, shadow, name) {
+    if (!state.document || !state.assetId) return null;
+    try {
+      const receipt = await invoke("prod_layout_adopt_foreground", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          sourceFrameId,
+          binding,
+          mask,
+          shadow: shadow ?? null,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return receipt;
+      }
+      return null;
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
+  // 独立编辑前景变换（移动/缩放/旋转），一步确认。
+  async function editForeground(nodeId, transform, name) {
+    if (!state.document || !state.assetId) return false;
+    try {
+      const receipt = await invoke("prod_layout_edit_foreground", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          nodeId,
+          edit: transform,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
   // 调整选中画框层序：一次重排形成一步历史。这里用本地可见顺序生成新的层序并提交。
   async function moveLayer(sourceId, orderedIds, name) {
     if (!state.document || !state.assetId || !orderedIds) return false;
@@ -546,6 +607,9 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     bringFromCuration,
     saveTemplate,
     previewTemplate,
+    foregroundCandidates,
+    adoptForeground,
+    editForeground,
     buildGrid,
     rearrange,
     moveLayer,

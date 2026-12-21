@@ -426,3 +426,44 @@ test("previewTemplate 不写盘，返回清理清单", async () => {
   assert.ok(call, "调用了预览命令");
   assert.equal(h.calls.some((c) => c.name === "prod_layout_save_template"), false, "预览不写盘");
 });
+
+test("adoptForeground 传确切绑定与覆盖引用并采纳回执", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_adopt_foreground") return { revision: 2, nodeId: 10 };
+    if (name === "prod_layout_open") return receipt(2);
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const binding = { content_id: "abc", variant_id: "", revision: 3 };
+  const mask = { object_id: "obj", content_id: "hash", enabled: true, inset: 0, feather: 0 };
+  const r = await h.panel.adoptForeground(2, binding, mask, null, "主体");
+  assert.equal(r.nodeId, 10);
+  const call = h.calls.find((c) => c.name === "prod_layout_adopt_foreground");
+  assert.equal(call.args.req.sourceFrameId, 2);
+  assert.deepEqual(call.args.req.mask, mask);
+});
+
+test("editForeground 传 transform 部分更新", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_edit_foreground") return { revision: 2 };
+    if (name === "prod_layout_open") return receipt(2);
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  assert.equal(await h.panel.editForeground(10, { x: 100 }), true);
+  const call = h.calls.find((c) => c.name === "prod_layout_edit_foreground");
+  assert.deepEqual(call.args.req.edit, { x: 100 });
+});
+
+test("foregroundCandidates 返回真实覆盖对象身份", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_foreground_candidates") return [{ objectId: "o1", contentId: "h1", kind: "subject" }];
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const list = await h.panel.foregroundCandidates(2);
+  assert.equal(list[0].objectId, "o1");
+});

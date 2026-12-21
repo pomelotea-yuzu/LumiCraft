@@ -93,6 +93,10 @@ pub fn derive_template(
         &mut cleared_auto_fields,
     );
 
+    // 前景来源框若被清理掉，前景也不保留，避免模板出现悬空引用。
+    let frame_ids = result.frame_ids();
+    prune_orphan_foregrounds(&mut result.root, &frame_ids, &mut removed_nodes);
+
     // 延展背景重映到占位：设置保持，但无照片时用底色；这里记录原意图由服务
     // 在套用时按新框照片重新求值。模板内不保留任何具体照片内容身份。
     if matches!(result.background, CanvasBackground::Extend { .. }) {
@@ -105,6 +109,22 @@ pub fn derive_template(
         removed_nodes,
         cleared_auto_fields,
         cleared_pending,
+    }
+}
+
+/// 移除来源框已不存在的前景节点。
+fn prune_orphan_foregrounds(node: &mut LayoutNode, frame_ids: &[u64], removed: &mut Vec<u64>) {
+    node.children.retain(|child| {
+        if let LayoutNodeKind::Foreground(fg) = &child.kind
+            && !frame_ids.contains(&fg.source_frame_id)
+        {
+            removed.push(child.node_id);
+            return false;
+        }
+        true
+    });
+    for child in &mut node.children {
+        prune_orphan_foregrounds(child, frame_ids, removed);
     }
 }
 
@@ -156,6 +176,14 @@ fn clean_children(
                         CaptionFieldValue::Hidden => {}
                     }
                 }
+            }
+            LayoutNodeKind::Foreground(fg) => {
+                // 前景是私人照片引用：模板一律清除绑定与覆盖对象本体，只保留
+                // 采用时的取景/内边距/投影参数作为可复用意图。
+                emptied.push(child.node_id);
+                fg.binding = None;
+                fg.mask.content_id.clear();
+                fg.mask.object_id.clear();
             }
             LayoutNodeKind::Text(_)
             | LayoutNodeKind::Shape(_)

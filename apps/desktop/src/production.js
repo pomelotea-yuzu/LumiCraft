@@ -2298,6 +2298,38 @@ function wireLayoutPanel() {
   };
   document.getElementById("layout-layer-up").addEventListener("click", () => moveLayer(1));
   document.getElementById("layout-layer-down").addEventListener("click", () => moveLayer(-1));
+  document.getElementById("layout-add-foreground").addEventListener("click", () => {
+    const note = document.getElementById("layout-grid-note");
+    if (!layoutSelectedFrame) { note.textContent = "先在画布选中一个已绑定照片的画框"; return; }
+    const doc = layoutPanel.state.document;
+    const frame = (doc?.root?.children || []).find((n) => (n.node_id ?? n.nodeId) === layoutSelectedFrame);
+    const kindObj = frame?.kind;
+    const binding = kindObj && typeof kindObj === "object" && kindObj.Frame ? kindObj.Frame.binding : null;
+    if (!binding) { note.textContent = "选中画框还没有绑定照片"; return; }
+    void layoutPanel.foregroundCandidates(layoutSelectedFrame).then((candidates) => {
+      if (!Array.isArray(candidates) || candidates.length === 0) {
+        note.textContent = "来源照片暂无可用命名蒙版：请回「局部」画选区后再添加";
+        return;
+      }
+      const names = candidates.map((c, i) => `${i + 1}. ${c.name || c.id}`).join("\n");
+      const pick = window.prompt(`选择要采用的蒙版（输入序号）：\n${names}`, "1");
+      const idx = (Number(pick) || 1) - 1;
+      const chosen = candidates[idx];
+      if (!chosen) { note.textContent = "未选择有效蒙版"; return; }
+      // 覆盖对象引用用档库已核验的真实对象身份（objectId/contentId），不自行拼造。
+      const mask = {
+        object_id: chosen.objectId,
+        content_id: chosen.contentId,
+        enabled: true,
+        inset: 0,
+        feather: 0,
+      };
+      void layoutPanel.adoptForeground(layoutSelectedFrame, binding, mask, null, `跨格主体 ${chosen.name || chosen.id}`).then((receipt) => {
+        note.textContent = receipt ? "已添加跨格主体" : "添加失败：来源或覆盖未核验";
+        if (receipt) layoutRenderCurrent();
+      });
+    });
+  });
   document.getElementById("layout-undo").addEventListener("click", () => {
     void layoutPanel.navigate("undo").then((ok) => {
       layoutStatus(ok ? "已撤销一步" : "没有可撤销的历史");

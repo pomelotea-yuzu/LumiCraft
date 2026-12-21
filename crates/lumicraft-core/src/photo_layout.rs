@@ -848,6 +848,67 @@ impl Caption {
     }
 }
 
+/// 跨格前景：从确切来源修订采用的命名蒙版，作为独立图层跨出原框。
+///
+/// 持有确切照片绑定与采用时的覆盖对象引用；保存采用时来源框的内边距、取景与
+/// 变换，使前景初次放置与源框对齐；之后可独立移动、缩放、旋转、调层序与投影。
+/// 换源框的照片不改变已采用的前景。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForegroundContent {
+    /// 来源画框节点 ID（采用时的源，仅溯源，不驱动后续更新）。
+    pub source_frame_id: u64,
+    /// 确切照片绑定；失联时预检拦下，求值不拿空素材顶替。
+    pub binding: Option<PhotoBinding>,
+    /// 采用的覆盖对象引用（命名蒙版/手绘蒙版，绑定裁后照片坐标）。
+    pub mask: LayoutMaskRef,
+    /// 采用时来源框的框内取景，供与源框共享同一源到画布映射。
+    pub framing: FrameFraming,
+    /// 采用时来源框的内留白（千分比），决定图像可见区。
+    pub inner_pad_permille: u16,
+    /// 轮廓投影（方向与软硬可调）。
+    pub shadow: Option<LayoutShadow>,
+}
+
+impl ForegroundContent {
+    fn validate(&self, frame_ids: &[u64]) -> Result<(), LayoutDocumentError> {
+        if !frame_ids.contains(&self.source_frame_id) {
+            return Err(LayoutDocumentError::PhotoBinding);
+        }
+        if self.inner_pad_permille > 500 {
+            return Err(LayoutDocumentError::Framing);
+        }
+        self.framing.validate()?;
+        self.mask.validate()?;
+        if let Some(binding) = self.binding.as_ref() {
+            binding.validate()?;
+        }
+        if let Some(shadow) = self.shadow.as_ref() {
+            shadow.validate()?;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        let mut parts = vec![
+            format!("fg:src:{}", self.source_frame_id),
+            format!("fg.ip:{}", self.inner_pad_permille),
+        ];
+        parts.extend(self.framing.canonical().split('/').map(str::to_string));
+        parts.extend(self.mask.canonical());
+        if let Some(binding) = self.binding.as_ref() {
+            parts.extend(binding.canonical());
+        } else {
+            parts.push("fg.binding:empty".to_string());
+        }
+        if let Some(shadow) = self.shadow.as_ref() {
+            parts.extend(shadow.canonical());
+        }
+        parts
+    }
+}
+
 /// 一个节点的内容类型。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -864,6 +925,8 @@ pub enum LayoutNodeKind {
         binding: Option<PhotoBinding>,
         mask: Option<LayoutMaskRef>,
     },
+    /// 跨格前景（独立图层，采用源框的命名蒙版）。
+    Foreground(ForegroundContent),
     /// 文字。
     Text(TextContent),
     /// 基础形状。
@@ -876,6 +939,11 @@ impl LayoutNodeKind {
     #[must_use]
     pub fn is_frame(&self) -> bool {
         matches!(self, Self::Frame { .. })
+    }
+
+    #[must_use]
+    pub fn is_foreground(&self) -> bool {
+        matches!(self, Self::Foreground(_))
     }
 }
 
@@ -918,7 +986,9 @@ impl LayoutNode {
                     return Err(LayoutDocumentError::RootKind);
                 }
             }
-            LayoutNodeKind::Group => {}
+            LayoutNodeKind::Group | LayoutNodeKind::Foreground(_) => {
+                // 前景来源框引用在整树遍历后统一核对（前景可能位于源框之前）。
+            }
             LayoutNodeKind::Frame {
                 framing,
                 border,
@@ -979,6 +1049,10 @@ impl LayoutNode {
                 if let Some(mask) = mask.as_ref() {
                     out.extend(mask.canonical());
                 }
+            }
+            LayoutNodeKind::Foreground(fg) => {
+                out.push("kind:foreground".to_string());
+                out.extend(fg.canonical());
             }
             LayoutNodeKind::Text(text) => out.extend(text.canonical()),
             LayoutNodeKind::Shape(shape) => out.extend(shape.canonical()),
@@ -1390,6 +1464,7 @@ impl LayoutDocument {
         }
         // 题签来源、画布延展背景都必须指向一个存在的画框；题签的字段在节点校验时已查。
         validate_caption_sources(&self.root, &frame_ids)?;
+        validate_foreground_sources(&self.root, &frame_ids)?;
         self.background.validate(&frame_ids)?;
         if let Some(slices) = self.slices.as_ref() {
             slices.validate()?;
@@ -1447,6 +1522,20 @@ impl LayoutDocument {
             Self::collect_frame_ids(child, out);
         }
     }
+}
+
+/// 递归核对树内所有前景的来源框存在、绑定/蒙版/投影合法。
+fn validate_foreground_sources(
+    node: &LayoutNode,
+    frame_ids: &[u64],
+) -> Result<(), LayoutDocumentError> {
+    if let LayoutNodeKind::Foreground(fg) = &node.kind {
+        fg.validate(frame_ids)?;
+    }
+    for child in &node.children {
+        validate_foreground_sources(child, frame_ids)?;
+    }
+    Ok(())
 }
 
 /// 递归核对树内所有题签的来源框是否存在。
@@ -1662,6 +1751,60 @@ mod tests {
         let json = serde_json::to_string(&field).unwrap();
         let back: CaptionField = serde_json::from_str(&json).unwrap();
         assert_eq!(back, field);
+    }
+
+    fn foreground_node(source_frame: u64, with_binding: bool) -> LayoutNode {
+        LayoutNode {
+            node_id: 10,
+            name: "跨格主体".to_string(),
+            kind: LayoutNodeKind::Foreground(ForegroundContent {
+                source_frame_id: source_frame,
+                binding: with_binding.then(|| binding("src")),
+                mask: LayoutMaskRef {
+                    object_id: "obj-1".to_string(),
+                    content_id: "mask-hash".to_string(),
+                    enabled: true,
+                    inset: 0,
+                    feather: 4,
+                },
+                framing: FrameFraming::default(),
+                inner_pad_permille: 20,
+                shadow: None,
+            }),
+            transform: FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn foreground_requires_existing_source_frame() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        doc.root.children.push(foreground_node(99, true));
+        assert_eq!(doc.validate(), Err(LayoutDocumentError::PhotoBinding));
+        doc.root.children.push(frame(99, Some(binding("src"))));
+        // 前景位于源框之前也应通过整树后核对。
+        assert!(doc.validate().is_ok(), "{:?}", doc.validate());
+    }
+
+    #[test]
+    fn foreground_is_part_of_identity() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        doc.root.children.push(frame(2, Some(binding("src"))));
+        let before = doc.identity();
+        doc.root.children.push(foreground_node(2, true));
+        assert_ne!(before, doc.identity(), "前景进成像身份");
+    }
+
+    #[test]
+    fn foreground_roundtrip_serde() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        doc.root.children.push(frame(2, Some(binding("src"))));
+        doc.root.children.push(foreground_node(2, true));
+        let json = serde_json::to_string(&doc).unwrap();
+        let back: LayoutDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, doc);
     }
 }
 

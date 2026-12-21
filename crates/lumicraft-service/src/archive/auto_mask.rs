@@ -137,6 +137,57 @@ impl Archive {
         Ok(())
     }
 
+    /// 列出给定来源已确认的覆盖对象身份（只读元数据，不解码 BLOB）。
+    ///
+    /// 供排版「添加跨格主体」列出可用命名蒙版；只返回对象身份与种类，不含样点。
+    ///
+    /// # Errors
+    /// SQL 准备、查询或行解码失败时返回稳定错误。
+    pub fn list_auto_mask_refs(
+        &self,
+        source_hex: &str,
+    ) -> Result<Vec<(String, String, String)>, ArchiveError> {
+        let conn = self.connection()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT object_id, content_id, kind FROM auto_mask
+                   WHERE source_hex = ?1 ORDER BY created_at DESC",
+            )
+            .map_err(|_| ArchiveError::Write("auto_mask_list_prepare"))?;
+        let rows = statement
+            .query_map(params![source_hex], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| ArchiveError::Write("auto_mask_list_query"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ArchiveError::Write("auto_mask_list_row"))
+    }
+
+    /// 核对覆盖对象身份是否存在且内容摘要一致（只读元数据，不解码 BLOB）。
+    ///
+    /// # Errors
+    /// SQL 查询失败时返回稳定错误。
+    pub fn verify_auto_mask_identity(
+        &self,
+        object_id: &str,
+        content_id: &str,
+    ) -> Result<bool, ArchiveError> {
+        let conn = self.connection()?;
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT content_id FROM auto_mask WHERE object_id = ?1",
+                params![object_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("auto_mask_verify"))?;
+        Ok(stored.is_some_and(|s| s.eq_ignore_ascii_case(content_id)))
+    }
+
     /// 先限量核对元数据与 BLOB 实长，再预留复制＋解码短峰，最后才复制样点。
     ///
     /// 返回的租约交给附件持有，直到最后一张票退出才归还。

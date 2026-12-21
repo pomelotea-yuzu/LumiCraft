@@ -93,15 +93,15 @@ pub use layout_grid::{
     GridBuildReport, GridSpec, build_grid, rearrange_frames, restore_empty_frame,
 };
 pub use layout_ops::{
-    FrameEdit, FrameFramingEdit, FrameTransformEdit, edit_frame, place_pending,
-    replace_frame_binding,
+    FrameEdit, FrameFramingEdit, FrameTransformEdit, adopt_foreground, edit_foreground_transform,
+    edit_frame, place_pending, replace_frame_binding,
 };
 pub use layout_template::{
     TemplateDerivation, TemplateSaveOptions, apply_template_slot, derive_template,
 };
 pub use photo_layout::{
-    CanvasBackground, Caption, CaptionField, CaptionFieldValue, ExifFieldKind, FrameBorder,
-    FrameFit, FrameFraming, FrameTransform, LAYOUT_DOCUMENT_SCHEMA_V1,
+    CanvasBackground, Caption, CaptionField, CaptionFieldValue, ExifFieldKind, ForegroundContent,
+    FrameBorder, FrameFit, FrameFraming, FrameTransform, LAYOUT_DOCUMENT_SCHEMA_V1,
     LAYOUT_DOCUMENT_SCHEMA_VERSION, LAYOUT_ENGINE_V1, LAYOUT_ENGINE_VERSION,
     LAYOUT_OPERATOR_VERSION, LAYOUT_TREE_VERSION, LayoutDocument, LayoutDocumentError,
     LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, LinearRgb, MAX_LAYOUT_NODES,

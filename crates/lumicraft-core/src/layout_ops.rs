@@ -7,7 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    FrameFit, LayoutDocument, LayoutDocumentError, LayoutNode, LayoutNodeKind, PhotoBinding,
+    ForegroundContent, FrameFit, LayoutDocument, LayoutDocumentError, LayoutMaskRef, LayoutNode,
+    LayoutNodeKind, LayoutShadow, PhotoBinding,
 };
 
 /// 框内取景的部分更新：只改显式给出的字段。
@@ -146,6 +147,120 @@ pub fn place_pending(
     }
     document.pending.remove(pending_index);
     document.validate()
+}
+
+/// 采用来源框的命名蒙版生成跨格前景：保存采用时源框的映射，初次放置与源框对齐。
+///
+/// `mask` 是绑定该来源修订裁后照片坐标的覆盖对象引用；`binding` 为确切照片绑定。
+/// 前景作为独立节点加入根，其变换取自源框当前变换（可随后独立移动/缩放/旋转）。
+///
+/// # Errors
+/// 源框不存在、非画框、绑定非法或文档校验失败时返回稳定诊断码。
+#[allow(clippy::too_many_arguments)]
+pub fn adopt_foreground(
+    document: &mut LayoutDocument,
+    source_frame_id: u64,
+    binding: PhotoBinding,
+    mask: LayoutMaskRef,
+    shadow: Option<LayoutShadow>,
+    display_name: &str,
+) -> Result<u64, LayoutDocumentError> {
+    let source = find_frame_mut(&mut document.root, source_frame_id)
+        .ok_or(LayoutDocumentError::FrameNotFound)?;
+    let (framing, inner_pad_permille, transform) = match &source.kind {
+        LayoutNodeKind::Frame {
+            framing, border, ..
+        } => (*framing, border.inner_pad_permille, source.transform),
+        _ => return Err(LayoutDocumentError::FrameNotFound),
+    };
+    let mut max_id = crate::ROOT_NODE_ID;
+    walk_max_id(&document.root, &mut max_id);
+    let node_id = max_id + 1;
+    document.root.children.push(LayoutNode {
+        node_id,
+        name: if display_name.is_empty() {
+            format!("跨格主体 {node_id}")
+        } else {
+            display_name.to_string()
+        },
+        kind: LayoutNodeKind::Foreground(ForegroundContent {
+            source_frame_id,
+            binding: Some(binding),
+            mask,
+            framing,
+            inner_pad_permille,
+            shadow,
+        }),
+        transform,
+        visible: true,
+        locked: false,
+        children: Vec::new(),
+    });
+    document.validate()?;
+    Ok(node_id)
+}
+
+/// 编辑前景节点的外框变换（移动/缩放/旋转/翻转），一步确认。
+///
+/// 与 `edit_frame` 分开：前景是独立图层，编辑它不改变来源框或框内取景。
+///
+/// # Errors
+/// 节点不存在、非前景、参数越界或文档校验失败时返回稳定诊断码。
+pub fn edit_foreground_transform(
+    document: &mut LayoutDocument,
+    node_id: u64,
+    edit: &FrameTransformEdit,
+) -> Result<(), LayoutDocumentError> {
+    let node =
+        find_node_mut(&mut document.root, node_id).ok_or(LayoutDocumentError::FrameNotFound)?;
+    if !node.kind.is_foreground() {
+        return Err(LayoutDocumentError::FrameNotFound);
+    }
+    apply_transform_edit(&mut node.transform, edit);
+    document.validate()
+}
+
+fn apply_transform_edit(t: &mut crate::FrameTransform, edit: &FrameTransformEdit) {
+    if let Some(v) = edit.x {
+        t.x = v;
+    }
+    if let Some(v) = edit.y {
+        t.y = v;
+    }
+    if let Some(v) = edit.width {
+        t.width = v;
+    }
+    if let Some(v) = edit.height {
+        t.height = v;
+    }
+    if let Some(v) = edit.angle_millideg {
+        t.angle_millideg = v;
+    }
+    if let Some(v) = edit.flip_h {
+        t.flip_h = v;
+    }
+    if let Some(v) = edit.flip_v {
+        t.flip_v = v;
+    }
+}
+
+fn find_node_mut(node: &mut LayoutNode, target: u64) -> Option<&mut LayoutNode> {
+    if node.node_id == target {
+        return Some(node);
+    }
+    for child in &mut node.children {
+        if let Some(found) = find_node_mut(child, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn walk_max_id(node: &LayoutNode, max: &mut u64) {
+    *max = (*max).max(node.node_id);
+    for child in &node.children {
+        walk_max_id(child, max);
+    }
 }
 
 fn find_frame_mut(node: &mut LayoutNode, target: u64) -> Option<&mut LayoutNode> {
@@ -344,6 +459,83 @@ mod tests {
         assert_eq!(
             place_pending(&mut doc, 9, 2, binding("cid-b")),
             Err(LayoutDocumentError::Pending)
+        );
+    }
+
+    #[test]
+    fn adopt_foreground_copies_source_mapping_and_is_independent() {
+        let mut doc = frame_doc();
+        // 给源框设置非默认取景与内边距。
+        if let LayoutNodeKind::Frame {
+            framing, border, ..
+        } = &mut doc.root.children[0].kind
+        {
+            *framing = FrameFraming {
+                fit: crate::FrameFit::Adapt,
+                scale_percent: 150,
+                center_x_permille: 300,
+                center_y_permille: 700,
+            };
+            border.inner_pad_permille = 30;
+        }
+        doc.root.children[0].transform.x = 50;
+        doc.root.children[0].transform.y = 60;
+        let mask = LayoutMaskRef {
+            object_id: "obj".to_string(),
+            content_id: "hash".to_string(),
+            enabled: true,
+            inset: 0,
+            feather: 2,
+        };
+        let fg_id =
+            adopt_foreground(&mut doc, 2, binding("src"), mask.clone(), None, "主体").unwrap();
+        assert!(fg_id > 2);
+        let fg = doc
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == fg_id)
+            .unwrap();
+        match &fg.kind {
+            LayoutNodeKind::Foreground(content) => {
+                assert_eq!(content.source_frame_id, 2);
+                assert_eq!(content.inner_pad_permille, 30);
+                assert_eq!(content.framing.scale_percent, 150);
+                assert_eq!(content.mask, mask);
+            }
+            _ => panic!("应为前景节点"),
+        }
+        // 初次放置与源框对齐；随后独立移动前景不改源框。
+        assert_eq!(fg.transform.x, 50);
+        let source_x = doc.root.children[0].transform.x;
+        edit_foreground_transform(
+            &mut doc,
+            fg_id,
+            &FrameTransformEdit {
+                x: Some(200),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            doc.root.children[0].transform.x, source_x,
+            "源框不受前景移动影响"
+        );
+    }
+
+    #[test]
+    fn adopt_foreground_rejects_missing_source() {
+        let mut doc = frame_doc();
+        let mask = LayoutMaskRef {
+            object_id: "obj".to_string(),
+            content_id: "hash".to_string(),
+            enabled: true,
+            inset: 0,
+            feather: 0,
+        };
+        assert_eq!(
+            adopt_foreground(&mut doc, 99, binding("src"), mask, None, ""),
+            Err(LayoutDocumentError::FrameNotFound)
         );
     }
 }

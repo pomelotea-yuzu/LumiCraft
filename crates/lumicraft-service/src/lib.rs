@@ -208,7 +208,9 @@ pub use gesture::{
     CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,
     MAX_UNDO_HISTORY, RevisionRecord,
 };
-pub use layout_assets::{LayoutAssetProvider, assemble_layout_inputs};
+pub use layout_assets::{
+    LayoutAssetProvider, assemble_layout_inputs, assemble_layout_inputs_with_masks,
+};
 pub use layout_caption::{
     AutoFieldState, CaptionFieldReceipt, CaptionPreflight, CaptionResolver, FrozenField,
     FrozenFieldStatus, field_state_from_meta, freeze_caption, identity_field_text,

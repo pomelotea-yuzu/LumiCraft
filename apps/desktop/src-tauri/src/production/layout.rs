@@ -451,6 +451,95 @@ pub fn prod_layout_freeze_current(
         .map_err(|e| state.fail(e))
 }
 
+/// 列出来源框可用的命名蒙版候选（只读）。
+#[tauri::command]
+pub fn prod_layout_foreground_candidates(
+    state: State<'_, ProdState>,
+    asset_id: String,
+    frame_id: u64,
+) -> Result<serde_json::Value, String> {
+    let candidates = state
+        .service
+        .layout_foreground_candidates(&asset_id, frame_id)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::Value::Array(candidates))
+}
+
+/// 从来源框采用命名蒙版生成跨格前景。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutAdoptForegroundReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub source_frame_id: u64,
+    pub binding: serde_json::Value,
+    pub mask: serde_json::Value,
+    pub shadow: Option<serde_json::Value>,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_adopt_foreground(
+    state: State<'_, ProdState>,
+    req: LayoutAdoptForegroundReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let binding: lumicraft_core::PhotoBinding =
+        serde_json::from_value(req.binding).map_err(|_| "layout.binding_invalid".to_string())?;
+    let mask: lumicraft_core::LayoutMaskRef =
+        serde_json::from_value(req.mask).map_err(|_| "layout.mask_invalid".to_string())?;
+    let shadow = req
+        .shadow
+        .as_ref()
+        .map(|v| serde_json::from_value::<lumicraft_core::LayoutShadow>(v.clone()))
+        .transpose()
+        .map_err(|_| "layout.shadow_invalid".to_string())?;
+    let (revision, node_id) = state
+        .service
+        .layout_adopt_foreground(
+            &req.asset_id,
+            req.expected_revision,
+            req.source_frame_id,
+            binding,
+            mask,
+            shadow,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision, "nodeId": node_id }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutEditForegroundReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub node_id: u64,
+    pub edit: serde_json::Value,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_edit_foreground(
+    state: State<'_, ProdState>,
+    req: LayoutEditForegroundReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let edit: lumicraft_core::FrameTransformEdit =
+        serde_json::from_value(req.edit).map_err(|_| "layout.edit_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_edit_foreground(
+            &req.asset_id,
+            req.expected_revision,
+            req.node_id,
+            &edit,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
 /// 首建网格：bindings 与待放栏逐项对应，reasons 为未核验/失联的稳定原因。
 #[tauri::command]
 pub fn prod_layout_build_grid(
