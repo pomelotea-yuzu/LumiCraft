@@ -179,6 +179,7 @@ fn identity_includes_stack_excludes_locator() {
     fn snap(stack: CompositionStack) -> ImagingSnapshot {
         let mut s = ImagingSnapshot {
             creative_style: None,
+            photo_blur: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,

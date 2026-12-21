@@ -186,6 +186,7 @@ fn composite_and_local_lut_share_one_recipe_and_missing_binding_is_rejected() {
 
     let mut snap = ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -347,6 +348,7 @@ fn one_recipe_executes_full_region_and_fit_with_independent_reference() {
     let lut = VerifiedLut::new(cube, DIGEST, LOCAL_LUT_INTERPRETATION, None).unwrap();
     let mut snap = lumicraft_core::ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -520,6 +522,7 @@ fn sub_8bit_pre_quantization_differences_survive_in_working_f32() {
 
     let make_snapshot = |reference: LocalLutRef| lumicraft_core::ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -590,6 +593,7 @@ fn finite_decode_overflow_fails_execution_without_a_frame() {
     .unwrap();
     let snapshot = lumicraft_core::ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -650,6 +654,7 @@ fn composite_and_lut_match_independent_samples_and_reject_wrong_bindings() {
     let h = 6u32;
     let snap = ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

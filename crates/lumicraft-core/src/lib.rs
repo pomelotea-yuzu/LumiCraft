@@ -40,6 +40,8 @@ pub mod mix;
 pub mod neighborhood;
 pub mod op;
 pub mod param;
+pub mod photo_blur;
+pub mod photo_blur_ops;
 pub mod pipeline;
 pub mod plan;
 pub mod portrait;
@@ -226,6 +228,17 @@ pub use param::{
     Applicability, C03_KEYS, C05_KEYS, DETAIL_KEYS, Domain, ParamError, ParamKey, ParamSet,
     ParamSpec, ParamType, ParamUnit, ParamValue, SourceKind, c03_specs, detail_specs, spec_for,
     spec_for_str, specs,
+};
+pub use photo_blur::{
+    BLUR_STRENGTH_MAX, BLUR_TICKS, BlurCoverage, BokehShape, CorrectionKind, CoverageMode,
+    DEFAULT_BLUR_STRENGTH, DEPTH_INTERPRETATION_V2, DEPTH_OBJECT_VERSION_V2, DepthObjectRefV2,
+    DepthOfFieldItem, DepthSource, DofCorrection, MAX_DOF_CORRECTIONS, MotionBlurItem, MotionMode,
+    PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION, PHOTO_BLUR_ENGINE_VERSION, PHOTO_BLUR_OPERATOR_VERSION,
+    PHOTO_BLUR_SEGMENT_VERSION, PhotoBlurError, PhotoBlurSegment, decode_depth_v2, encode_depth_v2,
+    in_unit,
+};
+pub use photo_blur_ops::{
+    DofFields, DofParams, MotionFields, MotionParams, apply_depth_of_field, apply_motion_blur,
 };
 pub use pipeline::{Effect, Pipeline, RenderCtx};
 pub use plan::{

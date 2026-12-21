@@ -40,6 +40,7 @@ const STRENGTH: u8 = 100;
 fn snapshot_neutral() -> ImagingSnapshot {
     ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

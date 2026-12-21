@@ -32,6 +32,7 @@ fn versions() -> ImageVersions {
 fn snapshot(hdr: Option<HdrSegment>) -> ImagingSnapshot {
     ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

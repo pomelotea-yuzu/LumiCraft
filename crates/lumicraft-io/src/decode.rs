@@ -1118,6 +1118,7 @@ pub fn snapshot_for(
         refine: None,
         hdr: None,
         creative_style: None,
+        photo_blur: None,
         repair_spots: Vec::new(),
         source: lumicraft_core::SourceIdentity::new(source.identity.as_hex()),
         source_kind: source.source_kind(),
@@ -1189,6 +1190,8 @@ pub fn snapshot_with_document(
     snapshot.hdr.clone_from(&document.hdr);
     // V3-20：创意风格段随确认文档进快照；预览与导出共用同一份顺序/参数/映射。
     snapshot.creative_style.clone_from(&document.creative_style);
+    // V3-21：景深与动态模糊段随确认文档进快照；预览与导出共用同一份配方。
+    snapshot.photo_blur.clone_from(&document.photo_blur);
     snapshot.curves = document.curves.clone();
     snapshot.color_mix = document.color_mix;
     // C13：本地 LUT 槽随确认文档一起进快照；资源本体由服务按引用另行绑定。

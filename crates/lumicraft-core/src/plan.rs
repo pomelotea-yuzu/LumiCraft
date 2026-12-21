@@ -131,10 +131,12 @@ impl ImageVersions {
                 | crate::PREVIOUS_REFINE_ENGINE_VERSION
                 | crate::HDR_ENGINE_VERSION
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
+                | crate::PHOTO_BLUR_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && (!self.source_interpretation.contains(":hdr-")
                 || self.engine == crate::HDR_ENGINE_VERSION
-                || self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION)
+                || self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION
+                || self.engine == crate::PHOTO_BLUR_ENGINE_VERSION)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
     }
@@ -218,6 +220,9 @@ impl ImageVersions {
             crate::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION
             }
+            crate::PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -229,7 +234,9 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.creative_style.is_some() {
+            if document.photo_blur.is_some() {
+                crate::PHOTO_BLUR_ENGINE_VERSION.to_string()
+            } else if document.creative_style.is_some() {
                 crate::CREATIVE_STYLE_ENGINE_VERSION.to_string()
             } else if document.hdr.is_some() {
                 crate::HDR_ENGINE_VERSION.to_string()
@@ -369,6 +376,9 @@ pub struct ImagingSnapshot {
     /// V3-20：创意风格段（可换序调色、固定序光效与匹配映射）。生效分项进成像身份与块键，
     /// 不进显影键；参考路径/像素/缓存/试用态不进快照。对象由服务按引用绑定。
     pub creative_style: Option<crate::CreativeStyleSegment>,
+    /// V3-21：景深与动态模糊段。生效子项进成像身份与块键，不进显影键；
+    /// 深度对象/范围/保护本体由服务按引用绑定，算子身份在下游追加。
+    pub photo_blur: Option<crate::PhotoBlurSegment>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -560,6 +570,12 @@ pub enum PlanStep {
     /// C21：完整照片格 P 上的镜头虚化（焦点/强度/深度遮挡）。在形变与构图之后、
     /// C19 照片层放置与合成之前、C20 整幅胶片之前。只在带深度绑定的窄编译入口出现。
     LensBlur,
+    /// V3-21：完整照片格 P 上的景深散景（前后景独立强度、圆形/六边形、遮挡取样）。
+    /// 在形变构图之后、照片层放置之前；自动来源依赖确认深度对象，手工来源无需深度。
+    DepthOfField,
+    /// V3-21：完整照片格 P 上的方向/径向动态模糊（长度、衰减、范围与保护）。
+    /// 紧随景深之后、照片层放置之前；不依赖深度。
+    MotionBlur,
     /// C19：O 网格上的有序层合成（预乘 source-over）。只在带合成绑定的窄编译入口出现。
     CompositionLayers,
     /// C20：完整 O 格上的胶片质感（影调曲线）。质感 → 辉光 → 颗粒，固定次序。
@@ -618,6 +634,8 @@ impl PlanStep {
             Self::Framing => "compose.framing",
             Self::Crop => "compose.crop",
             Self::LensBlur => "working.lens_blur",
+            Self::DepthOfField => "working.depth_of_field",
+            Self::MotionBlur => "working.motion_blur",
             Self::CompositionLayers => "compose.layers",
             Self::FilmTexture => "film.texture",
             Self::FilmGlow => "film.glow",
@@ -745,6 +763,15 @@ impl PlanStep {
                 true,
                 "block",
             ),
+            // V3-21：景深为 P 格有限邻域（自动来源依赖深度对象），动态模糊为
+            // 有限邻域拖影（无深度依赖），两者都不安全裁小。
+            Self::DepthOfField => (
+                "depth.object",
+                FootprintKind::FiniteNeighborhood,
+                true,
+                "block",
+            ),
+            Self::MotionBlur => ("none", FootprintKind::FiniteNeighborhood, true, "block"),
             Self::CompositionLayers => {
                 ("composition.layers", FootprintKind::External, true, "block")
             }
@@ -959,6 +986,13 @@ impl ImagingSnapshot {
                 add(&mut ids, id);
             }
         }
+        // V3-21：景深与动态模糊生效子项的作用范围与保护副本对象须随快照解析；
+        // 停用/零值不进依赖，深度对象由独立附件路径核验（设计 §5/§6）。
+        if let Some(segment) = &self.photo_blur {
+            for id in segment.range_object_ids() {
+                add(&mut ids, id);
+            }
+        }
         // V3-15：启用的肤色保护范围对象须随快照解析。
         if let Some(protection) = self
             .light_color
@@ -1025,6 +1059,7 @@ impl ImagingSnapshot {
                 | crate::PREVIOUS_REFINE_ENGINE_VERSION
                 | crate::HDR_ENGINE_VERSION
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
+                | crate::PHOTO_BLUR_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1140,6 +1175,12 @@ impl ImagingSnapshot {
         {
             parts.extend(segment.imaging_canonical());
         }
+        // V3-21：景深与动态模糊段只把生效子项计入成像身份；停用/零值不击穿缓存。
+        if let Some(segment) = self.photo_blur.as_ref()
+            && segment.is_effective()
+        {
+            parts.extend(segment.imaging_canonical());
+        }
         parts.push("curves".to_string());
         parts.push(canonical_curves(&self.curves));
         parts.push("color_mix".to_string());
@@ -1209,6 +1250,8 @@ impl ImagingSnapshot {
         snapshot.light_color = None;
         snapshot.refine = None;
         snapshot.creative_style = None;
+        // V3-21：景深与动态模糊是下游步骤，重估/显影分析时剔除。
+        snapshot.photo_blur = None;
         snapshot
     }
 
@@ -1422,6 +1465,24 @@ impl ImagingSnapshot {
         }
         if self.crop.is_some() {
             steps.push(PlanStep::Crop);
+        }
+        // V3-21：景深 → 动态模糊，紧随构图/裁剪之后（与 recipe 完整编译同序）。
+        // 只按生效子项生成；自动景深与旧镜头虚化由文档校验互斥，不在此重复。
+        if let Some(segment) = self.photo_blur.as_ref() {
+            if segment
+                .depth
+                .as_ref()
+                .is_some_and(crate::DepthOfFieldItem::is_effective)
+            {
+                steps.push(PlanStep::DepthOfField);
+            }
+            if segment
+                .motion
+                .as_ref()
+                .is_some_and(crate::MotionBlurItem::is_effective)
+            {
+                steps.push(PlanStep::MotionBlur);
+            }
         }
         steps
     }

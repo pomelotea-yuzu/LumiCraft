@@ -146,6 +146,11 @@ pub enum EditPatch {
     /// 校验，空段归一为缺段。一次手势的末值就是本补丁携带的整段，走同一撤销/重做账本。
     /// 整段较大，用 `Box` 避免撑大补丁枚举。
     CreativeStyle(Option<Box<lumicraft_core::CreativeStyleSegment>>),
+    /// V3-21：景深与动态模糊段整体替换；`None` 表示移除。点焦、区间、笔迹修正、
+    /// 动态模式与保护都由前端按稳定段结构构造整段提交。段内版本/坐标/笔迹在落地前
+    /// 严格校验，空段归一为缺段。一次手势的末值就是本补丁携带的整段，走同一撤销账本。
+    /// 整段较大，用 `Box` 避免撑大补丁枚举。
+    PhotoBlur(Option<Box<lumicraft_core::PhotoBlurSegment>>),
 }
 
 /// 一个不可变修订记录。存进历史后不再修改（历史里的旧值必须能原样回读）。
@@ -1500,6 +1505,24 @@ fn apply_patch(
                     .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
             }
             next = next.with_lens_blur(slot.clone());
+        }
+        EditPatch::PhotoBlur(segment) => {
+            // V3-21：先严格校验再归一；坏段（未知版本/越界坐标/非法笔迹）不落地。
+            if let Some(segment) = segment.as_ref() {
+                segment
+                    .validate()
+                    .map_err(|e| LedgerError::Document(DocumentError::PhotoBlur(e)))?;
+                // 自动景深与生效旧镜头虚化互斥：采用新景深时移除旧槽。
+                if segment.needs_depth()
+                    && next
+                        .lens_blur
+                        .as_ref()
+                        .is_some_and(lumicraft_core::LensBlurSlot::is_effective)
+                {
+                    next = next.with_lens_blur(None);
+                }
+            }
+            next = next.with_photo_blur(segment.as_deref().cloned());
         }
         EditPatch::InputProfile(profile) => {
             next = next.with_input_profile(*profile);

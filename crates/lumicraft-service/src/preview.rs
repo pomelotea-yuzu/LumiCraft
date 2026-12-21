@@ -693,6 +693,7 @@ mod tests {
     fn snap() -> lumicraft_core::ImagingSnapshot {
         lumicraft_core::ImagingSnapshot {
             creative_style: None,
+            photo_blur: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,

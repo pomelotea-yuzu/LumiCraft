@@ -392,6 +392,25 @@ impl ImageRecipe {
         if lens.is_some_and(crate::LensOps::is_effective) {
             steps.push(PlanStep::LensBlur);
         }
+        // V3-21：景深 → 动态模糊，紧随旧镜头虚化（新旧景深由文档校验互斥）之后、
+        // C19 照片层放置与合成之前。两项都开时按此固定顺序，动态模糊的全保护处
+        // 保留进入该步的景深结果。各自只按生效子项装配。
+        if let Some(segment) = snapshot.photo_blur.as_ref() {
+            if segment
+                .depth
+                .as_ref()
+                .is_some_and(crate::DepthOfFieldItem::is_effective)
+            {
+                steps.push(PlanStep::DepthOfField);
+            }
+            if segment
+                .motion
+                .as_ref()
+                .is_some_and(crate::MotionBlurItem::is_effective)
+            {
+                steps.push(PlanStep::MotionBlur);
+            }
+        }
         if composition_binding.is_some() {
             // O 网格合成：构图／裁剪之后，取样／输出之前。
             steps.push(PlanStep::CompositionLayers);

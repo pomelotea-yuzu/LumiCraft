@@ -1289,6 +1289,7 @@ mod region_invalidation_tests {
         let source = Extent::new(64, 64);
         let mut snap = ImagingSnapshot {
             creative_style: None,
+            photo_blur: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,
@@ -1391,6 +1392,7 @@ mod binding_in_key_tests {
     fn snap() -> crate::ImagingSnapshot {
         crate::ImagingSnapshot {
             creative_style: None,
+            photo_blur: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,

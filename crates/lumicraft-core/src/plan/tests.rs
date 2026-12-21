@@ -46,6 +46,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
     };
     ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -1334,6 +1335,7 @@ fn v3_07_frame_extras_version_labels_and_schema() {
     let snap = snapshot(SourceKind::Ordinary, &[]);
     let base = ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         versions: ImageVersions {
             engine: crate::ENGINE_VERSION.to_string(),
             ..snap.versions.clone()
@@ -1342,6 +1344,7 @@ fn v3_07_frame_extras_version_labels_and_schema() {
     };
     let tagged = ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         versions: ImageVersions {
             engine: FRAME_EXTRAS_ENGINE_VERSION.to_string(),
             ..snap.versions.clone()
@@ -1356,6 +1359,7 @@ fn v3_07_neutral_frame_extras_normalizes_away() {
     use crate::frame_extras::FrameExtras;
     let doc = crate::EditDocument {
         creative_style: None,
+        photo_blur: None,
         frame_extras: Some(FrameExtras::default()),
         light_color: None,
         ..Default::default()
@@ -1416,4 +1420,58 @@ fn repair_only_range_dependencies_use_the_same_recipe_as_masks() {
         snapshot.range_object_ids(),
         vec!["borrowed", "shape", "glasses"]
     );
+}
+
+#[test]
+fn v321_photo_blur_steps_only_when_effective_and_in_order() {
+    use crate::photo_blur::{DepthOfFieldItem, MotionBlurItem, MotionMode};
+    // 只有动态模糊（手工，无深度）也生成步骤，且不依赖深度对象。
+    let mut s = snapshot(SourceKind::Ordinary, &[]);
+    let mut motion = MotionBlurItem::initial();
+    motion.enabled = true;
+    motion.length = 200;
+    s.photo_blur = Some(crate::PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: None,
+        motion: Some(motion),
+    });
+    assert!(s.steps().contains(&PlanStep::MotionBlur));
+    assert!(!s.steps().contains(&PlanStep::DepthOfField));
+    assert!(
+        !s.photo_blur.as_ref().unwrap().needs_depth(),
+        "仅动态模糊不需要深度对象"
+    );
+
+    // 景深 + 动态模糊都开时，顺序为景深在前、动态模糊在后。
+    let mut dof = DepthOfFieldItem::manual_initial();
+    dof.enabled = true;
+    let mut motion = MotionBlurItem::initial();
+    motion.enabled = true;
+    motion.length = 200;
+    motion.mode = MotionMode::Radial;
+    s.photo_blur = Some(crate::PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: Some(dof),
+        motion: Some(motion),
+    });
+    let steps = s.steps();
+    let dof_pos = steps
+        .iter()
+        .position(|x| *x == PlanStep::DepthOfField)
+        .unwrap();
+    let motion_pos = steps
+        .iter()
+        .position(|x| *x == PlanStep::MotionBlur)
+        .unwrap();
+    assert!(dof_pos < motion_pos, "景深必须先于动态模糊");
+
+    // 停用子项不生成步骤。
+    let mut dof = DepthOfFieldItem::manual_initial();
+    dof.enabled = false;
+    s.photo_blur = Some(crate::PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: Some(dof),
+        motion: None,
+    });
+    assert!(!s.steps().contains(&PlanStep::DepthOfField));
 }

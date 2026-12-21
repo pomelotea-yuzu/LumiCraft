@@ -52,6 +52,9 @@ pub const AUTO_MASK_DOCUMENT_SCHEMA_VERSION: u32 = 10;
 /// V3-20：文档含合法创意风格段时写 v24（当前最高，高于 HDR 的 v23）。
 pub const CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION: u32 =
     crate::creative_style::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION;
+/// V3-21：景深与动态模糊段（当前最高 schema v25）。
+pub const PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION: u32 =
+    crate::photo_blur::PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -253,6 +256,8 @@ pub enum DocumentError {
     Hdr(crate::HdrError),
     /// V3-20：创意风格段不合法（未知版本、顺序非置换、强度/刻度/色相越界）。
     CreativeStyle(crate::CreativeStyleError),
+    /// V3-21：景深与动态模糊段不合法（未知版本、坐标/强度/笔迹越界、新旧景深冲突）。
+    PhotoBlur(crate::PhotoBlurError),
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -313,6 +318,7 @@ impl fmt::Display for DocumentError {
             Self::Refine => f.write_str("refine.invalid"),
             Self::Hdr(error) => write!(f, "{error}"),
             Self::CreativeStyle(error) => write!(f, "{error}"),
+            Self::PhotoBlur(error) => write!(f, "{error}"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -1014,6 +1020,11 @@ pub struct EditDocument {
     /// 原 `local_lut` 与 `film_style` 仍是各自槽的唯一来源，本段只存顺序、参数与扩展值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creative_style: Option<crate::creative_style::CreativeStyleSegment>,
+    /// V3-21：景深与动态模糊段。两项可单独启停，各自带作用范围与清晰保护。
+    /// 带合法段时写 schema v25（当前最高）。段内容进内容与成像身份，不进显影键。
+    /// 景深与旧 `lens_blur` 槽互斥：新版景深采用时移除旧槽，禁止重复求值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo_blur: Option<crate::PhotoBlurSegment>,
 }
 
 impl Default for EditDocument {
@@ -1044,6 +1055,7 @@ impl Default for EditDocument {
             refine: None,
             hdr: None,
             creative_style: None,
+            photo_blur: None,
         }
     }
 }
@@ -1090,6 +1102,7 @@ impl EditDocument {
             && self.portrait.is_none()
             && self.hdr.is_none()
             && self.creative_style.is_none()
+            && self.photo_blur.is_none()
     }
 
     /// 选中或清除本地 LUT 槽，并同步文档 schema 标签。
@@ -1267,14 +1280,26 @@ impl EditDocument {
         self
     }
 
+    /// V3-21：整体替换景深与动态模糊段；`None` 或空段归一为缺段，schema 随之回落。
+    /// 段内校验由调用方在写入前完成。
+    #[must_use]
+    pub fn with_photo_blur(mut self, segment: Option<crate::PhotoBlurSegment>) -> Self {
+        self.photo_blur = segment.filter(|seg| !seg.is_empty());
+        self.schema = self.effective_schema();
+        self
+    }
+
     /// 这份文档实际应写的 schema：含 HDR 段 v23（当前最高），含形变段 v22，含按人精修段 v20，
     /// 含自动选区 v19，含取样修复段 v18，含手动蒙版段 v17，含全局光色段 v16，
     /// 含构图扩展段 v15，含镜头虚化段 v13，含胶片段 v12，含合成栈 v11，含主体／天空自动区 v10，
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V3-20：含创意风格段派生到 v24，为当前最高版本。
-        if self.creative_style.is_some() {
+        // V3-21：含景深与动态模糊段派生到 v25，为当前最高版本。
+        if self.photo_blur.is_some() {
+            PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION
+        // V3-20：含创意风格段派生到 v24。
+        } else if self.creative_style.is_some() {
             CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION
         // V3-19：含 HDR 段派生到 v23。
         } else if self.hdr.is_some() {
@@ -1384,6 +1409,20 @@ impl EditDocument {
         // V3-20：创意风格段严格校验（版本/顺序/参数/几何）；均与 HDR 段兼容。
         if let Some(seg) = self.creative_style.as_ref() {
             seg.validate().map_err(DocumentError::CreativeStyle)?;
+        }
+        // V3-21：景深与动态模糊段严格校验；自动景深与旧镜头虚化槽互斥，禁止重复求值。
+        if let Some(seg) = self.photo_blur.as_ref() {
+            seg.validate().map_err(DocumentError::PhotoBlur)?;
+            if seg.needs_depth()
+                && self
+                    .lens_blur
+                    .as_ref()
+                    .is_some_and(crate::LensBlurSlot::is_effective)
+            {
+                return Err(DocumentError::PhotoBlur(
+                    crate::PhotoBlurError::DepthOfFieldConflict,
+                ));
+            }
         }
         // C21：镜头虚化段先严格校验（版本/字段），再谈旁路；未知版本即使全关也拒绝。
         if let Some(slot) = self.lens_blur.as_ref() {
@@ -1628,6 +1667,15 @@ impl EditDocument {
             self.refine = None;
             self.schema = self.effective_schema();
         }
+        // V3-21：空景深与动态模糊段归一为缺段并回落 schema。
+        if self
+            .photo_blur
+            .as_ref()
+            .is_some_and(crate::PhotoBlurSegment::is_empty)
+        {
+            self.photo_blur = None;
+            self.schema = self.effective_schema();
+        }
         if self
             .global
             .iter()
@@ -1672,6 +1720,8 @@ impl EditDocument {
             && normalized.sampled_repairs.is_none()
             // V3-15：非空的按人精修段是一次实际编辑。
             && normalized.portrait.is_none()
+            // V3-21：非空的景深与动态模糊段是一次实际编辑。
+            && normalized.photo_blur.is_none()
     }
 
     /// 新段与旧圆点数组是否同时含数据：两份列表不得同时非空（设计 §2）。
@@ -1783,6 +1833,10 @@ impl EditDocument {
         }
         // V3-20：创意风格段内容身份含完整顺序、关闭/零值、匹配解释与保护引用。
         if let Some(segment) = self.creative_style.as_ref() {
+            parts.extend(segment.canonical());
+        }
+        // V3-21：景深与动态模糊段内容身份含停用保留值、焦点、修正、范围与保护。
+        if let Some(segment) = self.photo_blur.as_ref() {
             parts.extend(segment.canonical());
         }
         parts
@@ -1981,6 +2035,7 @@ impl C06Document {
             refine: None,
             hdr: None,
             creative_style: None,
+            photo_blur: None,
         }
     }
 }
@@ -2070,6 +2125,7 @@ impl PreviousDocument {
             refine: None,
             hdr: None,
             creative_style: None,
+            photo_blur: None,
         }
     }
 }

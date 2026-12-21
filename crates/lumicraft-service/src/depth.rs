@@ -306,6 +306,27 @@ pub fn encode_raster(raw: &RawDepth, proxy_rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// V3-21 新解释的深度栅格编码：每格 u16 深度码 + u8 SDR 线性亮度引导。
+///
+/// 与旧 `encode_raster` 的关键差异：`0` 码仅表示无效（铺边或模型无结果），
+/// 有效的最远端（深度 0.0）写 `1` 码，最近端写 `65535`。有效性由 `raw.valid`
+/// 显式给出，不再把"深度等于 0"误当作无效。
+#[must_use]
+pub fn encode_raster_v2(raw: &RawDepth, proxy_rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.rect.width() as usize * raw.rect.height() as usize * 3);
+    for y in raw.rect.y0 as usize..raw.rect.y1 as usize {
+        for x in raw.rect.x0 as usize..raw.rect.x1 as usize {
+            let i = y * DEPTH_W as usize + x;
+            let valid = i < raw.valid.len() && raw.valid[i];
+            let code = lumicraft_core::encode_depth_v2(valid, raw.depth[i]);
+            let luma = linear_luma_at(proxy_rgba, i);
+            out.extend_from_slice(&code.to_le_bytes());
+            out.push(luma);
+        }
+    }
+    out
+}
+
 fn srgb_to_linear(c: u8) -> f32 {
     let v = f32::from(c) / 255.0;
     if v <= 0.04045 {
@@ -328,9 +349,22 @@ pub fn linear_luma_at(proxy_rgba: &[u8], index: usize) -> u8 {
     (y.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// 深度候选的用途。景深与局部深度选区共用一个候选槽，但各自只认自己的用途，
+/// 单靠分析键无法区分同图重试；取消/取样/提交都按用途过滤，互不误取消（设计 §2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthPurpose {
+    /// C21 旧镜头虚化。
+    LensBlur,
+    /// V3-21 景深。
+    DepthOfField,
+    /// V3-14 局部深度区间选区。
+    DepthBand,
+}
+
 /// 一次深度估计的候选票：只活在当前代次槽里，确认成功后才转成档库对象。
 #[derive(Debug, Clone)]
 pub(crate) struct DepthCandidate {
+    pub(crate) purpose: DepthPurpose,
     pub(crate) ticket: SlotTicket,
     pub(crate) key: AnalysisRequestKey,
     pub(crate) raw: RawDepth,
@@ -368,6 +402,15 @@ impl EditorService {
     /// # Errors
     /// 无会话、预算不足、代次失效或供应者不可用；业务三态由调用方读 `reason`。
     pub fn request_depth(&self) -> Result<DepthRequest, ServiceError> {
+        self.request_depth_for(DepthPurpose::LensBlur)
+    }
+
+    /// V3-21：按用途登记一次深度估计。景深与局部深度选区各持自己的用途令牌，
+    /// 共用分析槽但取消/提交只认本用途，互不误取消。
+    ///
+    /// # Errors
+    /// 同 [`Self::request_depth`]；用途不匹配时复用就绪候选会报陈旧。
+    pub fn request_depth_for(&self, purpose: DepthPurpose) -> Result<DepthRequest, ServiceError> {
         let (key, decision, session, provider_version) = {
             let version = self
                 .depth_provider
@@ -426,7 +469,7 @@ impl EditorService {
                 return Err(error);
             }
         };
-        let outcome = self.prepare_depth(&session, &ticket, &key, &provider_version);
+        let outcome = self.prepare_depth(&session, &ticket, &key, &provider_version, purpose);
         match outcome {
             Ok(candidate) => {
                 let accepted = {
@@ -458,6 +501,7 @@ impl EditorService {
         ticket: &SlotTicket,
         key: &AnalysisRequestKey,
         provider_version: &str,
+        purpose: DepthPurpose,
     ) -> Result<DepthCandidate, ServiceError> {
         let snapshot = self.snapshot_of_confirmed()?;
         let plan = RenderPlan::compile(&snapshot.upstream_only(), RenderTarget::Full)?;
@@ -494,6 +538,7 @@ impl EditorService {
                 .try_acquire(BudgetKind::External, result_bytes)?,
         );
         Ok(DepthCandidate {
+            purpose,
             ticket: ticket.clone(),
             key: key.clone(),
             raw,
@@ -864,6 +909,23 @@ impl EditorService {
         Ok(())
     }
 
+    /// V3-21：只取消指定用途的候选，另一个入口（景深 ↔ 局部深度选区）的候选不受影响。
+    /// 用途不匹配时保留原候选并返回 `false`，调用方据此决定是否提示。
+    ///
+    /// # Errors
+    /// 候选槽锁不可用时返回错误。
+    pub fn cancel_depth_candidate_for(&self, purpose: DepthPurpose) -> Result<bool, ServiceError> {
+        let mut slot = lock(&self.depth_slot)?;
+        let matched = slot
+            .candidate
+            .as_ref()
+            .is_some_and(|c| c.purpose == purpose);
+        if matched {
+            slot.candidate = None;
+        }
+        Ok(matched)
+    }
+
     /// V3-14/2.4：从当前所见深度候选在归一化坐标处采样相对逆深度，供远近取点。
     /// 与 `confirm_depth` 共用 `sample_focus_depth` 与同一套激活/代次/所见核对；
     /// 只读，不消费候选、不写档。落在无效域返回稳定错误码。
@@ -1093,5 +1155,41 @@ mod tests {
         assert_eq!(bytes.len(), 2 * 3);
         assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 0);
         assert_eq!(u16::from_le_bytes([bytes[3], bytes[4]]), 65535);
+    }
+
+    #[test]
+    fn encode_raster_v2_distinguishes_valid_far_from_invalid() {
+        let count = (DEPTH_W * DEPTH_H) as usize;
+        let mut depth = vec![0.5f32; count];
+        let mut valid = vec![true; count];
+        let rect = CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: 3,
+            y1: 1,
+        };
+        depth[0] = 0.0; // 有效最远端
+        depth[1] = 1.0; // 有效最近端
+        depth[2] = 0.7; // 无效格
+        valid[2] = false;
+        let raw = RawDepth {
+            depth,
+            valid,
+            width: DEPTH_W,
+            height: DEPTH_H,
+            rect,
+            p02: 0.0,
+            p98: 1.0,
+        };
+        let proxy = vec![0u8; (DEPTH_W * DEPTH_H * 4) as usize];
+        let bytes = encode_raster_v2(&raw, &proxy);
+        assert_eq!(bytes.len(), 3 * 3);
+        // 新解释：有效最远写 1，最近写 65535，无效写 0。
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), 1);
+        assert_eq!(u16::from_le_bytes([bytes[3], bytes[4]]), 65535);
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 0);
+        // 读回：最远端 0.0 可被解码，无效格为 None。
+        assert_eq!(lumicraft_core::decode_depth_v2(1), Some(0.0));
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 0);
     }
 }

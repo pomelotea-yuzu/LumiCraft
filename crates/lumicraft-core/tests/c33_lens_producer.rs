@@ -23,6 +23,7 @@ const BAND: u32 = 17; // 不整除 H：跨块边且末尾带更短。
 fn snapshot() -> ImagingSnapshot {
     ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

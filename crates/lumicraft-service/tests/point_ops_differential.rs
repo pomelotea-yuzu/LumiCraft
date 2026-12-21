@@ -226,6 +226,7 @@ fn snapshot(params: &[(&str, f64)]) -> ImagingSnapshot {
     }
     ImagingSnapshot {
         creative_style: None,
+        photo_blur: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
