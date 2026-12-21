@@ -2,7 +2,9 @@
 //!
 //! 从服务公开入口打开真实样片 → 建树（当前照片 + 纯色覆盖层）→ 提交 → 请求/执行 100% 预览，
 //! 验证帧被接纳且像素确实反映图层树。GUI 逐项肉眼走查仍按环境能力另行标注（见 tasks.md）。
-//! 真图样片：datasets/proto-photos/DSC_0055.JPG。
+//! 真图样片：datasets/proto-photos/DSC_0055.JPG（不入库）。
+//! 按仓库惯例标 `#[ignore]`：门禁不跑，本机用
+//! `cargo test -p lumicraft-service --test v322_real_photo_layer_tree -- --ignored` 定向取证。
 
 #![allow(
     clippy::unwrap_used,
@@ -116,6 +118,7 @@ fn capture(service: &EditorService, region: PixelRegion) -> lumicraft_io::Srgb8 
 }
 
 #[test]
+#[ignore = "需要本机真实样片 datasets/proto-photos/DSC_0055.JPG（不入库）；本机用 --ignored 定向运行"]
 fn real_jpeg_layer_tree_visible_through_preview() {
     let photo = repo_root().join("datasets/proto-photos/DSC_0055.JPG");
     assert!(photo.exists(), "缺少真实样片 {}", photo.display());
