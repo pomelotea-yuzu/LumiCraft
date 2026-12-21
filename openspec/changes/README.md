@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（暂无）
+- [V3-22 · 图层与背景合成](2026-12-21-compose-photo-layers-and-replace-backgrounds/proposal.md) · 在修图页放入照片版本，按层、组或整幅调整，修边换底并按需匹配光色。已完成[独立审阅与修订](2026-12-21-compose-photo-layers-and-replace-backgrounds/review.md)，待实施。
 
 ## 已归档
 
