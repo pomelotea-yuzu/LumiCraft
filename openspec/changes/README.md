@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-无。下一个 Change 待讨论。
+- [V3-21 · 景深与动态模糊](2026-12-21-refine-depth-of-field-and-motion-blur/proposal.md) · 查看深度并点焦，手工修正前后景、保护清晰区域。没有深度也能局部虚化，方向与径向拖影可独立调整。[设计](2026-12-21-refine-depth-of-field-and-motion-blur/design.md) · [任务](2026-12-21-refine-depth-of-field-and-motion-blur/tasks.md) · [审阅](2026-12-21-refine-depth-of-field-and-motion-blur/review.md)
 
 ## 已归档
 
