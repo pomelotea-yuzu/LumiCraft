@@ -531,6 +531,8 @@ impl EditorService {
                 .as_ref()
                 .map(|attachment| attachment.ops.clone()),
         );
+        // V3-22：用票内冻结的图层树绑定装配执行配方；续跑按行内树，不回查当前编辑。
+        let plan = plan.with_layer_tree(task.layer_tree.clone());
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
@@ -798,8 +800,9 @@ impl EditorService {
             )?
         };
         // V3-21：用冻结票内的自动景深深度装配执行配方（不改计划身份）。
-        let plan =
-            plan.with_photo_blur_depth(frozen.photo_blur_depth.as_ref().map(|a| a.ops.clone()));
+        let plan = plan
+            .with_photo_blur_depth(frozen.photo_blur_depth.as_ref().map(|a| a.ops.clone()))
+            .with_layer_tree(frozen.layer_tree.clone());
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
         }

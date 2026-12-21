@@ -1959,6 +1959,9 @@ impl EditorService {
                 gate.bind_lens(task.id, lens.clone());
                 // V3-21：自动景深深度随票移交，执行/重试不回查活态方案。
                 gate.bind_photo_blur_depth(task.id, photo_blur_depth.clone());
+                // V3-22：图层树执行绑定随票冻结，执行/重试/续跑按行内树，不回查当前编辑。
+                let layer_tree = self.resolve_export_layer_tree(&snapshot)?;
+                gate.bind_layer_tree(task.id, layer_tree.clone());
                 // V3-11：范围绑定随票移交，执行端不回查活态方案。
                 gate.bind_ranges(task.id, ranges.clone());
                 task.person = person;
@@ -1969,6 +1972,7 @@ impl EditorService {
                 task.composition = composition;
                 task.lens = lens;
                 task.photo_blur_depth = photo_blur_depth;
+                task.layer_tree = layer_tree;
                 task.ranges = ranges;
                 Ok(ExportStart::Accepted(task))
             }
@@ -2189,12 +2193,26 @@ impl EditorService {
             // C16：统一到 compile_with_warp（warp 可为 None），与正式接纳点同源。
             RenderPlan::compile_with_warp(snapshot, target, inputs, person, local_lut, None, warp)?
         };
+        // V3-22：图层树的逐像素场（素材/覆盖/供体色）按确切方案装配，与预览同源；
+        // 树本体已在快照身份里，这里只补字段，不改 plan_id。缺件/损坏 fail closed。
+        let mut tree_binding =
+            plan.recipe()
+                .layer_tree()
+                .map(|binding| lumicraft_core::LayerTreeBinding {
+                    tree: binding.tree.clone(),
+                    inputs: lumicraft_core::TreeInputs::default(),
+                });
+        let tree_inputs = self.resolve_layer_tree_inputs(snapshot)?;
+        if let Some(binding) = tree_binding.as_mut() {
+            binding.inputs = tree_inputs;
+        }
         // V3-21：把自动景深的确认深度栅格装进执行配方（身份已含 depth_ref，不改 plan_id）。
         let plan = plan.with_photo_blur_depth(
             photo_blur_depth
                 .as_ref()
                 .map(|attachment| attachment.ops.clone()),
         );
+        let plan = plan.with_layer_tree(tree_binding);
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
         }
@@ -4365,6 +4383,8 @@ pub struct FrozenExport {
     pub lens: Option<lens::LensAttachment>,
     /// V3-21：票内已冻结的自动景深 v2 深度附件；执行只认票内附件。
     pub photo_blur_depth: Option<lens::PhotoBlurDepthAttachment>,
+    /// V3-22：票内已冻结的图层树执行绑定；执行/续跑只认票内绑定，不回查活态方案。
+    pub layer_tree: Option<lumicraft_core::LayerTreeBinding>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

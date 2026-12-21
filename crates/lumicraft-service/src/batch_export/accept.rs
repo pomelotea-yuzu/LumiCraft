@@ -349,6 +349,7 @@ impl EditorService {
                 }
             };
             // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed，不派工。
+            let layer_tree = self.resolve_export_layer_tree(&snapshot)?;
             let photo_blur_depth = match self.resolve_photo_blur_depth(&snapshot) {
                 Ok(depth) => depth,
                 Err(error) => {
@@ -414,6 +415,7 @@ impl EditorService {
                 composition,
                 lens,
                 photo_blur_depth,
+                layer_tree,
                 makeup_slot: makeup_slot.clone(),
                 format: req.format,
                 size: req.size,
@@ -909,6 +911,7 @@ impl EditorService {
                 }
             };
             // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed，不派工。
+            let layer_tree = self.resolve_export_layer_tree(&snapshot)?;
             let photo_blur_depth = match self.resolve_photo_blur_depth(&snapshot) {
                 Ok(depth) => depth,
                 Err(error) => {
@@ -974,6 +977,7 @@ impl EditorService {
                 auto,
                 lens,
                 photo_blur_depth,
+                layer_tree,
                 makeup_slot: prepared.document.makeup,
                 format: req.format,
                 size: req.size,

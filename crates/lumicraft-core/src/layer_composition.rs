@@ -717,6 +717,24 @@ impl LayerComposition {
         Ok(())
     }
 
+    /// 树里是否有随畸变错位的定位编辑（照片实例上的蒙版或修复笔迹/变换）。
+    /// 同步白平衡/畸变时据此保留目标原畸变，避免源坐标覆盖错位。
+    #[must_use]
+    pub fn has_positioned_edits(&self) -> bool {
+        fn walk(node: &LayerNode) -> bool {
+            let here = matches!(node.kind, LayerKind::Repair(_))
+                || node
+                    .mask
+                    .as_ref()
+                    .is_some_and(|m| m.enabled && !m.object_id.is_empty())
+                || node.transform.angle_millideg != 0
+                || node.transform.flip_h
+                || node.transform.flip_v;
+            here || node.children.iter().any(walk)
+        }
+        self.enabled && walk(&self.root)
+    }
+
     /// 进配方身份的规范串。停用或空树不追加任何树身份。
     #[must_use]
     pub fn canonical(&self) -> Vec<String> {

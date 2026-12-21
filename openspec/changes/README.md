@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-22 · 图层与背景合成](2026-12-21-compose-photo-layers-and-replace-backgrounds/proposal.md) · 在修图页放入照片版本，按层、组或整幅调整，修边换底并按需匹配光色。已完成[独立审阅与修订](2026-12-21-compose-photo-layers-and-replace-backgrounds/review.md)，待实施。
+（无）
 
 ## 已归档
+
+- [V3-22 · 图层与背景合成](archive/2026-12-21-compose-photo-layers-and-replace-backgrounds/proposal.md) · 从修图页当前照片开始，放入本机照片、已保存版本、纯色与组，按层/组/整幅加调整与修复；选定主体后换底，深浅底修边、去边色、投影，按需本机匹配光色后采用。图层树作为文档可选段（schema v26 / engine 0.28.0）与旧平铺栈互斥，预览与出片共用同一求值、分带同源；跨片复用保留目标自己的图层。行为规范合入 [图层与背景合成](../specs/photo-layer-composition/spec.md)，并增补 [批量同步调整](../specs/batch-adjustment-sync/spec.md) 与 [可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量 check 绿（573 node + Rust + clippy + fmt + hygiene）；核心求值、服务装配、真实 JPEG 服务走查已取证。桌面 GUI 逐项肉眼走查受环境权限/遮挡限制、真机 RAW 全流程与逐像素皮肤/发丝交互未在本轮完成，如实标注见[任务](archive/2026-12-21-compose-photo-layers-and-replace-backgrounds/tasks.md)。
 
 - [V3-21 · 景深与动态模糊](archive/2026-12-21-refine-depth-of-field-and-motion-blur/proposal.md) · 查看深度并点焦，手工修正前后景、保护清晰区域。没有深度也能局部虚化，方向与径向拖影可独立调整。新段 schema v25 / engine 0.27.0，预览与出片逐字节同源。全量 check 绿（539 node + Rust + clippy + fmt + hygiene）。真机 GUI 逐项走查、按住对照（不增历史）、笔迹/保护画布交互与 Metal 专用算子未在本轮完成，如实标注见[任务](archive/2026-12-21-refine-depth-of-field-and-motion-blur/tasks.md)。
 

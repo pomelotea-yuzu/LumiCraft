@@ -1293,6 +1293,10 @@ impl EditorService {
                         // 仅全图方向拖影不受限（设计 §5.1）。
                         || merged.photo_blur.as_ref().is_some_and(
                             lumicraft_core::PhotoBlurSegment::has_positioned_edits,
+                        )
+                        // V3-22：图层树里的定位蒙版/修复/放置随畸变错位，保留目标原畸变。
+                        || merged.layer_composition.as_ref().is_some_and(
+                            lumicraft_core::LayerComposition::has_positioned_edits,
                         );
                 if has_positioned_edits {
                     let before_lens = merged

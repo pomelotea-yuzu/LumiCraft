@@ -9,7 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lumicraft_core::{
-    CompositionAssetRef, ImagingSnapshot, LayerKind, LayerNode, NodeAsset, PhotoSource, TreeInputs,
+    CompositionAssetRef, ImagingSnapshot, LayerKind, LayerNode, LayerTreeBinding, NodeAsset,
+    PhotoSource, TreeInputs,
 };
 
 use crate::EditorService;
@@ -22,6 +23,31 @@ impl EditorService {
     /// 每个 `ManagedImage` 节点按引用定位、解码、重算内容摘要并逐项核对，
     /// 合法则产出 `NodeAsset{node_id,width,height,samples}`；无树或树只含
     /// 当前照片/纯色时返回空素材表。
+    ///
+    /// # Errors
+    /// 出片接纳点：把快照里的图层树 + 已核验逐像素场冻成一份执行绑定。
+    /// 树本体进身份，场随票；缺件/损坏 fail closed。
+    ///
+    /// # Errors
+    /// 素材缺件、损坏、身份不符或预算不足时返回稳定错误。
+    pub(crate) fn resolve_export_layer_tree(
+        &self,
+        snapshot: &ImagingSnapshot,
+    ) -> Result<Option<LayerTreeBinding>, ServiceError> {
+        let Some(tree) = snapshot.layer_composition.as_ref() else {
+            return Ok(None);
+        };
+        if !tree.is_effective() {
+            return Ok(None);
+        }
+        let inputs = self.resolve_layer_tree_inputs(snapshot)?;
+        Ok(Some(LayerTreeBinding {
+            tree: tree.clone(),
+            inputs,
+        }))
+    }
+
+    /// 把快照图层树里的本机素材装配成求值场。
     ///
     /// # Errors
     /// 无会话、provider 不可用、素材缺件/损坏/身份不符、预算不足时返回稳定错误，
@@ -285,6 +311,56 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].node_id, 4);
         assert_eq!(out[0].samples, samples, "固定版本按引用核验回读");
+    }
+
+    #[test]
+    fn binding_carries_tree_and_inputs_without_changing_identity() {
+        use lumicraft_core::{ImageVersions, RenderPlan, RenderTarget, SourceIdentity, SourceKind};
+        let tree = tree_with_managed(None);
+        let mut snapshot = lumicraft_core::ImagingSnapshot {
+            frame_extras: None,
+            light_color: None,
+            manual_masks: None,
+            sampled_repairs: None,
+            portrait: None,
+            refine: None,
+            hdr: None,
+            creative_style: None,
+            photo_blur: None,
+            layer_composition: Some(tree.clone()),
+            source: SourceIdentity::new("a".repeat(64)),
+            source_kind: SourceKind::Ordinary,
+            params: lumicraft_core::ParamSet::new(),
+            crop: None,
+            local_regions: Vec::new(),
+            repair_spots: Vec::new(),
+            framing: lumicraft_core::Framing::NEUTRAL,
+            curves: lumicraft_core::Curves::default(),
+            color_mix: lumicraft_core::ColorMix::default(),
+            external_refs: Vec::new(),
+            local_lut: None,
+            composition: None,
+            film_style: None,
+            lens_blur: None,
+            raw_develop: None,
+            versions: ImageVersions {
+                engine: lumicraft_core::LAYER_COMPOSITION_ENGINE_VERSION.into(),
+                source_interpretation: "1".into(),
+                raw_mapping: None,
+                codec_policy: "2".into(),
+            },
+            revision: 1,
+        };
+        let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+        let before_id = plan.plan_id.clone();
+        let binding = lumicraft_core::LayerTreeBinding {
+            tree: tree.clone(),
+            inputs: lumicraft_core::TreeInputs::default(),
+        };
+        let with_tree = plan.with_layer_tree(Some(binding.clone()));
+        assert_eq!(with_tree.plan_id, before_id, "注入场不改计划身份");
+        assert_eq!(with_tree.recipe().layer_tree(), Some(&binding));
+        snapshot.layer_composition = None;
     }
 
     #[test]

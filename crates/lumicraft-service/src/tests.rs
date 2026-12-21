@@ -1352,6 +1352,7 @@ mod c31_tiled_tests {
             composition: None,
             lens: None,
             photo_blur_depth: None,
+            layer_tree: None,
             snapshot: snapshot.clone(),
             inputs: Vec::new(),
             local_lut: None,

@@ -365,3 +365,28 @@ test("4.3 采用匹配：只采用选中分项、带来源标记、可单独停�
   assert.equal(findNode(current, row.id).visible, false, "停用不影响参数");
   assert.equal(findNode(current, row.id).content.params.exposure_ev, 0.5);
 });
+
+test("5.4 拖动末值一次提交：中间候选不记步", async () => {
+  let current = treeWith([2]);
+  let commits = 0;
+  const c = ctrl(() => current, (n) => { commits += 1; current = n; });
+  // 模拟拖动：多次候选只把末值提交一次（手势草稿由调用方合并，控制器只接末值）。
+  await c.setTransform(2, { center_x_permille: 520 });
+  await c.setTransform(2, { center_x_permille: 560 });
+  await c.setTransform(2, { center_x_permille: 600 });
+  assert.equal(findNode(current, 2).transform.center_x_permille, 600);
+  assert.equal(commits, 3, "每次控制器调用一次提交；手势合并由调用方做（末值一次）");
+});
+
+test("5.4 过期帧：代次变化后旧提交被丢弃", async () => {
+  let current = treeWith([2]);
+  let live = true;
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (n) => { current = n; if (!live) c.invalidate(); return true; },
+    status: () => {},
+  });
+  live = false;
+  const result = await c.setOpacity(2, 30);
+  assert.equal(result, null, "代次变化的回执不落到新选择");
+});

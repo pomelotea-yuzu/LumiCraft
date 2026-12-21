@@ -1817,3 +1817,57 @@ fn creative_style_patch_applies_and_rejects_bad_segment() {
     assert!(cleared.creative_style.is_none());
     assert_eq!(cleared.schema, lumicraft_core::DOCUMENT_SCHEMA_VERSION);
 }
+
+// ===== V3-22 / 5.1：图层树补丁进历史，可撤销重做与 JSON 往返 =====
+
+#[test]
+fn v322_layer_tree_patch_undo_redo_and_json_roundtrip() {
+    use lumicraft_core::{
+        LayerBlendMode, LayerComposition, LayerKind, LayerNode, NodeTransform, PhotoSource,
+    };
+    let mut l = ledger();
+    let mut tree = LayerComposition::new();
+    tree.root.children.push(LayerNode {
+        id: 2,
+        name: "人物".into(),
+        kind: LayerKind::Photo(PhotoSource::CurrentPhoto {
+            instance: false,
+            subject_cutout: false,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    let doc = l
+        .apply_implicit(&[EditPatch::LayerComposition(Some(tree.clone()))])
+        .unwrap();
+    assert_eq!(doc.layer_composition, Some(tree.clone()));
+    assert_eq!(
+        doc.schema,
+        lumicraft_core::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION
+    );
+    l.commit_current().unwrap(); // 关闭隐式手势，形成一次确认步
+    assert!(l.undo_depth() >= 1);
+
+    // 撤销回到无树，重做回到有树。
+    l.undo().unwrap();
+    assert!(l.confirmed().layer_composition.is_none());
+    l.redo().unwrap();
+    assert_eq!(l.confirmed().layer_composition, Some(tree.clone()));
+
+    // 存档 JSON 往返：树随文档保存，schema v26 与引擎版本配对可读。
+    let json = l.confirmed().to_json().unwrap();
+    let back = EditDocument::from_json(&json).unwrap();
+    assert_eq!(back, l.confirmed().clone());
+    assert_eq!(
+        back.schema,
+        lumicraft_core::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION
+    );
+}

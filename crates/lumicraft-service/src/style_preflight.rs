@@ -705,3 +705,94 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod v322_tests {
+    use super::*;
+    use lumicraft_core::{
+        LayerBlendMode, LayerComposition, LayerKind, LayerNode, NodeTransform, PhotoSource,
+    };
+
+    fn tree_with_photo(name: &str) -> LayerComposition {
+        let mut tree = LayerComposition::new();
+        tree.root.children.push(LayerNode {
+            id: 2,
+            name: name.into(),
+            kind: LayerKind::Photo(PhotoSource::CurrentPhoto {
+                instance: false,
+                subject_cutout: false,
+            }),
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: Vec::new(),
+        });
+        tree
+    }
+
+    #[test]
+    fn v322_merge_keeps_target_tree_and_excludes_source_tree() {
+        let mut target =
+            EditDocument::baseline().with_layer_composition(Some(tree_with_photo("target")));
+        let source =
+            EditDocument::baseline().with_layer_composition(Some(tree_with_photo("source")));
+        // 同步只传曝光参数，不带树。
+        let patch = AdjustmentPatch::v1(
+            [(
+                "exposure.ev".to_string(),
+                PatchValue::Set(lumicraft_core::ParamValue::F32(0.5)),
+            )]
+            .into(),
+        );
+        let outcome =
+            merge_effective(&target, &patch, &source, SourceKind::Ordinary, (100, 100)).unwrap();
+        let kept = outcome.document.layer_composition.as_ref().unwrap();
+        assert_eq!(
+            kept.root.children[0].name, "target",
+            "目标图层树不被参考覆盖"
+        );
+        // 曝光仍可复用。
+        assert!(
+            outcome
+                .document
+                .global
+                .get(&lumicraft_core::ParamKey::new(
+                    lumicraft_core::Domain::Exposure,
+                    "ev"
+                ))
+                .is_some()
+        );
+        target
+            .global
+            .insert(
+                &lumicraft_core::ParamKey::new(lumicraft_core::Domain::Exposure, "ev"),
+                lumicraft_core::ParamValue::F32(0.5),
+                SourceKind::Ordinary,
+            )
+            .unwrap();
+        assert_eq!(outcome.document.global, target.global);
+    }
+
+    #[test]
+    fn v322_tree_positioned_edits_signal() {
+        assert!(!tree_with_photo("x").has_positioned_edits());
+        let mut with_mask = tree_with_photo("x");
+        with_mask.root.children[0].mask = Some(lumicraft_core::LayerMaskRef {
+            object_id: "o".into(),
+            content_id: "c".into(),
+            enabled: true,
+            inset: 0,
+            smooth: 0,
+            feather: 0,
+            defringe: false,
+            detached_transform: None,
+        });
+        assert!(with_mask.has_positioned_edits(), "定位蒙版随畸变错位");
+    }
+}
