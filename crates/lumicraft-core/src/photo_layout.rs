@@ -1272,7 +1272,7 @@ impl SliceSettings {
         (self.rows as usize).checked_mul(self.columns as usize)
     }
 
-    fn validate(&self) -> Result<(), LayoutDocumentError> {
+    pub(crate) fn validate(&self) -> Result<(), LayoutDocumentError> {
         if self.rows == 0
             || self.columns == 0
             || self.rows > MAX_SLICE_AXIS

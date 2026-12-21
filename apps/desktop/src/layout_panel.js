@@ -415,6 +415,69 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
+  // 调整切片出片顺序（一步确认）：order 为位置索引排列。
+  async function setSliceOrder(order, name) {
+    if (!state.document || !state.assetId) return false;
+    try {
+      const receipt = await invoke("prod_layout_set_slice_order", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          order,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // 写入切片设置（一步确认）。
+  async function setSlices(rows, columns, gutter, name) {
+    if (!state.document || !state.assetId) return false;
+    try {
+      const receipt = await invoke("prod_layout_set_slices", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          rows: rows || 3,
+          columns: columns || 3,
+          gutter: gutter || 0,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // 切片出片计划预检（只读）：返回目标尺寸、整数矩形、出片顺序与命名。
+  async function slicePlan(longEdge, baseName) {
+    if (!state.assetId) return null;
+    try {
+      return await invoke("prod_layout_slice_plan", {
+        assetId: state.assetId,
+        longEdge: longEdge || 1600,
+        baseName: baseName || "拼图",
+      });
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
   // 列出来源框可用的命名蒙版候选。
   async function foregroundCandidates(frameId) {
     try {
@@ -607,6 +670,9 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     bringFromCuration,
     saveTemplate,
     previewTemplate,
+    setSliceOrder,
+    setSlices,
+    slicePlan,
     foregroundCandidates,
     adoptForeground,
     editForeground,

@@ -547,6 +547,100 @@ impl EditorService {
             .map_err(|_| ServiceError::Stale("layout.stale_revision"))
     }
 
+    /// 写入切片设置（一步确认）：行列、等分切线与留隙，默认行优先顺序。
+    ///
+    /// # Errors
+    /// 作品不存在、切片几何非法、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_set_slices(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        rows: u32,
+        columns: u32,
+        gutter: u32,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        let mut settings = lumicraft_core::SliceSettings::grid(rows, columns);
+        settings.v_gutters.fill(gutter);
+        settings.h_gutters.fill(gutter);
+        document.slices = Some(settings);
+        document
+            .validate()
+            .map_err(|_| ServiceError::Fault("layout.slices_invalid"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
+    /// 调整切片出片顺序（一步确认）：`order` 必须是位置索引的一个排列。
+    ///
+    /// 只改出片顺序，不动几何；重开与续跑沿用保存的顺序。
+    ///
+    /// # Errors
+    /// 作品不存在、无切片设置、顺序非法、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_set_slice_order(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        order: &[u32],
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        let settings = document
+            .slices
+            .as_mut()
+            .ok_or(ServiceError::Fault("layout.no_slices"))?;
+        settings.order = order.to_vec();
+        document
+            .validate()
+            .map_err(|_| ServiceError::Fault("layout.slice_order"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
+    /// 生成作品的切片出片计划（只读预检，不写盘）。
+    ///
+    /// # Errors
+    /// 作品不存在、无切片设置或几何冲突时返回稳定错误。
+    pub fn layout_slice_plan(
+        &self,
+        asset_id: &str,
+        long_edge: u32,
+        base_name: &str,
+    ) -> Result<crate::layout_slice_plan::SlicePlan, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        crate::layout_slice_plan::build_slice_plan(&record.document, long_edge, base_name)
+            .map_err(|e| ServiceError::Fault(e.stable_code()))
+    }
+
     /// 撤销或重做一步：在持久历史栈间移动当前步，返回恢复后的完整作品快照。
     ///
     /// 栈空时返回 `None`（调用方据此禁用按钮）；修订过期按迟到写拒绝。
@@ -1523,6 +1617,37 @@ mod tests {
                     &lumicraft_core::FrameTransformEdit::default(),
                     "迟到"
                 )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn set_slices_and_order_are_confirmed_steps() {
+        let (_dir, service) = service_with_archive("sliceorder");
+        let created = service.layout_create_blank(1000, 800, "切片作品").unwrap();
+        let rev2 = service
+            .layout_set_slices(&created.asset_id, 1, 2, 2, 0, "切片作品")
+            .unwrap();
+        assert_eq!(rev2, 2);
+        let opened = service.layout_open(&created.asset_id).unwrap();
+        assert_eq!(opened.document.slices.as_ref().unwrap().rows, 2);
+        let rev3 = service
+            .layout_set_slice_order(&created.asset_id, rev2, &[3, 2, 1, 0], "调序")
+            .unwrap();
+        assert_eq!(rev3, 3);
+        let opened = service.layout_open(&created.asset_id).unwrap();
+        assert_eq!(
+            opened.document.slices.as_ref().unwrap().order,
+            vec![3, 2, 1, 0]
+        );
+        let plan = service
+            .layout_slice_plan(&created.asset_id, 1600, "p")
+            .unwrap();
+        assert_eq!(plan.lines[0].index, 3);
+        // 非法顺序（缺项）被拒。
+        assert!(
+            service
+                .layout_set_slice_order(&created.asset_id, rev3, &[0, 1, 2], "bad")
                 .is_err()
         );
     }

@@ -118,10 +118,7 @@ pub fn export_layout_bytes(
     if spec.quality == 0 || spec.quality > 100 {
         return Err(ServiceError::Fault("layout_export.quality"));
     }
-    let pixels = spec.width as usize * spec.height as usize;
-    let mut linear = vec![0.0_f32; pixels * 4];
-    compose_layout(&mut linear, spec.width, spec.height, doc, inputs)
-        .map_err(|e| ServiceError::Fault(e))?;
+    let linear = compose_scene_linear(doc, inputs, spec)?;
 
     let keep_alpha = spec.format == LayoutExportFormat::Png;
     let rgba = encode_scene(&linear, spec.width, spec.height, keep_alpha);
@@ -134,6 +131,79 @@ pub fn export_layout_bytes(
     match spec.format {
         LayoutExportFormat::Png => encode_png(&srgb).map_err(|e| ServiceError::Io(e)),
         LayoutExportFormat::Jpeg => encode_jpeg(&srgb).map_err(|e| ServiceError::Io(e)),
+    }
+}
+
+/// 把确认场景求成目标整幅尺寸的扩展线性 RGBA（预览、整幅编码、切片共用）。
+///
+/// 与 [`export_layout_bytes`] 用同一 [`compose_layout`] 求值器；调用方据此可先
+/// 缓存整幅结果，再逐片编码。
+///
+/// # Errors
+/// 尺寸为 0、素材/蒙版形状非法或求值失败时返回稳定错误。
+pub fn compose_scene_linear(
+    doc: &LayoutDocument,
+    inputs: &LayoutInputs,
+    spec: &LayoutExportSpec,
+) -> Result<Vec<f32>, ServiceError> {
+    if spec.width == 0 || spec.height == 0 {
+        return Err(ServiceError::Fault("layout_export.size"));
+    }
+    let pixels = spec.width as usize * spec.height as usize;
+    let mut linear = vec![0.0_f32; pixels * 4];
+    compose_layout(&mut linear, spec.width, spec.height, doc, inputs)
+        .map_err(ServiceError::Fault)?;
+    Ok(linear)
+}
+
+/// 从一次整幅场景求值结果中按矩形提取并编码一个切片。
+///
+/// `scene` 是目标整幅尺寸的扩展线性 RGBA（与整幅编码共用同一次求值），
+/// `rect` 来自 [`lumicraft_core::resolve_slice_rects`]。切片没有额外缩放。
+///
+/// # Errors
+/// 矩形越界、尺寸为 0 或编码失败时返回稳定错误。
+pub fn export_slice_bytes(
+    scene: &[f32],
+    scene_size: (u32, u32),
+    rect: &lumicraft_core::SliceRect,
+    format: LayoutExportFormat,
+    quality: u8,
+) -> Result<Vec<u8>, ServiceError> {
+    let (sw, sh) = scene_size;
+    if sw == 0 || sh == 0 || quality == 0 || quality > 100 {
+        return Err(ServiceError::Fault("layout_export.slice_spec"));
+    }
+    if rect.x >= sw
+        || rect.y >= sh
+        || rect.width == 0
+        || rect.height == 0
+        || rect.x.saturating_add(rect.width) > sw
+        || rect.y.saturating_add(rect.height) > sh
+    {
+        return Err(ServiceError::Fault("layout_export.slice_bounds"));
+    }
+    let pixels = rect.width as usize * rect.height as usize;
+    let mut extracted = Vec::with_capacity(pixels * 4);
+    for y in rect.y..rect.y + rect.height {
+        let row_start = (y as usize * sw as usize + rect.x as usize) * 4;
+        let row_end = row_start + rect.width as usize * 4;
+        if row_end > scene.len() {
+            return Err(ServiceError::Fault("layout_export.slice_bounds"));
+        }
+        extracted.extend_from_slice(&scene[row_start..row_end]);
+    }
+    let keep_alpha = format == LayoutExportFormat::Png;
+    let rgba = encode_scene(&extracted, rect.width, rect.height, keep_alpha);
+    let srgb = lumicraft_io::output::Srgb8 {
+        width: rect.width,
+        height: rect.height,
+        rgba,
+        opaque: !keep_alpha,
+    };
+    match format {
+        LayoutExportFormat::Png => encode_png(&srgb).map_err(ServiceError::Io),
+        LayoutExportFormat::Jpeg => encode_jpeg(&srgb).map_err(ServiceError::Io),
     }
 }
 
@@ -285,5 +355,73 @@ mod tests {
         assert!(matches_canvas_aspect(&doc, 1024, 1024));
         assert!(!matches_canvas_aspect(&doc, 8, 4));
         assert!(!matches_canvas_aspect(&doc, 0, 4));
+    }
+
+    #[test]
+    fn slices_reassemble_to_full_scene_and_jpeg_flatten() {
+        let (doc, inputs) = work();
+        let spec = LayoutExportSpec {
+            width: 4,
+            height: 4,
+            format: LayoutExportFormat::Png,
+            quality: 90,
+        };
+        let scene = compose_scene_linear(&doc, &inputs, &spec).unwrap();
+        let settings = lumicraft_core::SliceSettings::grid(2, 2);
+        let rects = lumicraft_core::resolve_slice_rects(&settings, (4, 4)).unwrap();
+        assert_eq!(rects.len(), 4);
+        // 每片编码 PNG 后回读，按格拼回；无留隙应严格等于整幅 PNG 的像素。
+        let mut mosaic = vec![0u8; 4 * 4 * 4];
+        for rect in &rects {
+            let bytes =
+                export_slice_bytes(&scene, (4, 4), rect, LayoutExportFormat::Png, 90).unwrap();
+            let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!((img.width(), img.height()), (rect.width, rect.height));
+            let rgba = img.as_raw();
+            for y in 0..rect.height as usize {
+                let dst = ((rect.y as usize + y) * 4 + rect.x as usize) * 4;
+                let src = y * rect.width as usize * 4;
+                mosaic[dst..dst + rect.width as usize * 4]
+                    .copy_from_slice(&rgba[src..src + rect.width as usize * 4]);
+            }
+        }
+        let full = export_layout_bytes(&doc, &inputs, &spec).unwrap();
+        let full_rgba = image::load_from_memory(&full)
+            .unwrap()
+            .to_rgba8()
+            .into_raw();
+        assert_eq!(mosaic, full_rgba, "无损切片拼回逐像素等于整幅");
+
+        // JPEG 切片：铺底在线性白，编码有效。
+        let jpeg =
+            export_slice_bytes(&scene, (4, 4), &rects[0], LayoutExportFormat::Jpeg, 92).unwrap();
+        assert_eq!(&jpeg[..2], b"\xff\xd8");
+    }
+
+    #[test]
+    fn slice_bounds_rejected() {
+        let (doc, inputs) = work();
+        let spec = LayoutExportSpec {
+            width: 4,
+            height: 4,
+            format: LayoutExportFormat::Png,
+            quality: 90,
+        };
+        let scene = compose_scene_linear(&doc, &inputs, &spec).unwrap();
+        let bad = lumicraft_core::SliceRect {
+            index: 0,
+            row: 0,
+            column: 0,
+            x: 3,
+            y: 3,
+            width: 2,
+            height: 2,
+        };
+        assert_eq!(
+            export_slice_bytes(&scene, (4, 4), &bad, LayoutExportFormat::Png, 90)
+                .unwrap_err()
+                .stable_code(),
+            "service.fault.layout_export.slice_bounds"
+        );
     }
 }

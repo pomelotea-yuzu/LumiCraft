@@ -467,3 +467,45 @@ test("foregroundCandidates 返回真实覆盖对象身份", async () => {
   const list = await h.panel.foregroundCandidates(2);
   assert.equal(list[0].objectId, "o1");
 });
+
+test("setSlices 写入行列留隙并采纳回执", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_set_slices") return { revision: 2 };
+    if (name === "prod_layout_open") return receipt(2);
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  assert.equal(await h.panel.setSlices(3, 4, 8), true);
+  const call = h.calls.find((c) => c.name === "prod_layout_set_slices");
+  assert.equal(call.args.req.rows, 3);
+  assert.equal(call.args.req.columns, 4);
+  assert.equal(call.args.req.gutter, 8);
+});
+
+test("slicePlan 返回尺寸与出片行", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_slice_plan") return { targetWidth: 1600, targetHeight: 1200, lines: [{ ordinal: 1, fileName: "拼图_1.png" }], jpegQuality: 92 };
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const plan = await h.panel.slicePlan(1600, "拼图");
+  assert.equal(plan.targetWidth, 1600);
+  assert.equal(plan.lines[0].fileName, "拼图_1.png");
+  const call = h.calls.find((c) => c.name === "prod_layout_slice_plan");
+  assert.equal(call.args.longEdge, 1600);
+});
+
+test("setSliceOrder 传排列并采纳回执", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_set_slice_order") return { revision: 2 };
+    if (name === "prod_layout_open") return receipt(2);
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  assert.equal(await h.panel.setSliceOrder([3, 2, 1, 0]), true);
+  const call = h.calls.find((c) => c.name === "prod_layout_set_slice_order");
+  assert.deepEqual(call.args.req.order, [3, 2, 1, 0]);
+});

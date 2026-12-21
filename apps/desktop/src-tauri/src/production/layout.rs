@@ -451,6 +451,76 @@ pub fn prod_layout_freeze_current(
         .map_err(|e| state.fail(e))
 }
 
+/// 写入切片设置（一步确认）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutSetSlicesReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub rows: u32,
+    pub columns: u32,
+    pub gutter: u32,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_set_slices(
+    state: State<'_, ProdState>,
+    req: LayoutSetSlicesReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let revision = state
+        .service
+        .layout_set_slices(
+            &req.asset_id,
+            req.expected_revision,
+            req.rows,
+            req.columns,
+            req.gutter,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+/// 调整切片出片顺序（一步确认）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutSetSliceOrderReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub order: Vec<u32>,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_set_slice_order(
+    state: State<'_, ProdState>,
+    req: LayoutSetSliceOrderReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let revision = state
+        .service
+        .layout_set_slice_order(&req.asset_id, req.expected_revision, &req.order, &req.name)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+/// 切片出片计划预检（只读）：返回目标尺寸、矩形、顺序与命名。
+#[tauri::command]
+pub fn prod_layout_slice_plan(
+    state: State<'_, ProdState>,
+    asset_id: String,
+    long_edge: u32,
+    base_name: String,
+) -> Result<serde_json::Value, String> {
+    let plan = state
+        .service
+        .layout_slice_plan(&asset_id, long_edge, &base_name)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(plan).map_err(|_| "layout.slice_plan".to_string())
+}
+
 /// 列出来源框可用的命名蒙版候选（只读）。
 #[tauri::command]
 pub fn prod_layout_foreground_candidates(

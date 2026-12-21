@@ -2108,6 +2108,53 @@ function layoutRenderCurrent() {
     list.appendChild(row);
   });
 }
+// 展示切片预检计划：逐行显示序号、网格位置、像素尺寸与文件名。
+function showSlicePlan(plan) {
+  let panel = document.getElementById("layout-slice-plan-list");
+  if (!panel) {
+    panel = document.createElement("div");
+    panel.id = "layout-slice-plan-list";
+    panel.setAttribute("role", "list");
+    document.getElementById("layout-slice-tools")?.after(panel);
+  }
+  if (!panel) return;
+  panel.replaceChildren();
+  const title = document.createElement("div");
+  title.textContent = `整幅 ${plan.targetWidth}×${plan.targetHeight} · 固定 JPEG 质量 ${plan.jpegQuality}`;
+  panel.appendChild(title);
+  const order = (plan.lines || []).map((l) => l.index);
+  const move = (pos, delta) => {
+    const to = pos + delta;
+    if (to < 0 || to >= order.length) return;
+    [order[pos], order[to]] = [order[to], order[pos]];
+    void layoutPanel.setSliceOrder(order.slice()).then((ok) => {
+      if (ok) {
+        layoutStatus("出片顺序已更新");
+        const edge = Math.max(1, Number(document.getElementById("layout-slice-edge").value) || 1600);
+        void layoutPanel.slicePlan(edge, "拼图").then(showSlicePlan);
+      }
+    });
+  };
+  (plan.lines || []).forEach((line, pos) => {
+    const row = document.createElement("div");
+    row.setAttribute("role", "listitem");
+    const up = document.createElement("button");
+    up.type = "button";
+    up.textContent = "↑";
+    up.title = "上移出片顺序";
+    up.addEventListener("click", () => move(pos, -1));
+    const down = document.createElement("button");
+    down.type = "button";
+    down.textContent = "↓";
+    down.title = "下移出片顺序";
+    down.addEventListener("click", () => move(pos, 1));
+    row.append(up, down, document.createTextNode(
+      ` ${line.ordinal}. [${line.row},${line.column}] ${line.width}×${line.height}px · ${line.fileName}`
+    ));
+    panel.appendChild(row);
+  });
+}
+
 function layoutRenderLists() {
   const build = (list, kind) => {
     list.replaceChildren();
@@ -2328,6 +2375,26 @@ function wireLayoutPanel() {
         note.textContent = receipt ? "已添加跨格主体" : "添加失败：来源或覆盖未核验";
         if (receipt) layoutRenderCurrent();
       });
+    });
+  });
+  document.getElementById("layout-slice-apply").addEventListener("click", () => {
+    const note = document.getElementById("layout-slice-note");
+    const rows = Math.max(1, Number(document.getElementById("layout-slice-rows").value) || 3);
+    const columns = Math.max(1, Number(document.getElementById("layout-slice-cols").value) || 3);
+    const gutter = Math.max(0, Number(document.getElementById("layout-slice-gutter").value) || 0);
+    void layoutPanel.setSlices(rows, columns, gutter).then((ok) => {
+      note.textContent = ok ? `已设置 ${rows}×${columns} 切片` : "设置失败：先打开作品";
+      if (ok) layoutRenderCurrent();
+    });
+  });
+  document.getElementById("layout-slice-plan").addEventListener("click", () => {
+    const note = document.getElementById("layout-slice-note");
+    const edge = Math.max(1, Number(document.getElementById("layout-slice-edge").value) || 1600);
+    void layoutPanel.slicePlan(edge, "拼图").then((plan) => {
+      if (!plan) { note.textContent = "预检失败：先设置切片"; return; }
+      const first = plan.lines?.[0];
+      note.textContent = `整幅 ${plan.targetWidth}×${plan.targetHeight}，${plan.lines?.length ?? 0} 片；首片 ${first?.width}×${first?.height} → ${first?.fileName}`;
+      showSlicePlan(plan);
     });
   });
   document.getElementById("layout-undo").addEventListener("click", () => {

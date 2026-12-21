@@ -77,6 +77,7 @@ pub mod layout_export;
 mod layout_flow;
 pub mod layout_glyphs;
 pub mod layout_render;
+pub mod layout_slice_plan;
 /// V3-13 · 本机模型与离线能力的纯逻辑核心。
 pub mod local_models;
 /// V3-13 · 本机模型能力目录与候选身份的服务编排。
@@ -217,7 +218,8 @@ pub use layout_caption::{
     receipt_from_meta, render_caption_line, verified_cache_entry,
 };
 pub use layout_export::{
-    LayoutExportFormat, LayoutExportSpec, export_layout_bytes, matches_canvas_aspect,
+    LayoutExportFormat, LayoutExportSpec, compose_scene_linear, export_layout_bytes,
+    export_slice_bytes, matches_canvas_aspect,
 };
 pub use layout_flow::{LayoutOpen, new_layout_asset_id, pending_from_binding};
 pub use layout_glyphs::{
@@ -225,6 +227,7 @@ pub use layout_glyphs::{
     GlyphRasterizer, layout_identity,
 };
 pub use layout_render::{FrozenLayoutAsset, FrozenLayoutRow, partition_rows, render_frozen_row};
+pub use layout_slice_plan::{SlicePlan, SlicePlanError, SlicePlanRow, build_slice_plan};
 pub use ledger::{LedgerEvent, LedgerLog, LedgerPhase, OwnerKind as LedgerOwner};
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
 pub use lut::LutImport;

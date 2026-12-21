@@ -48,6 +48,7 @@ pub mod layout_batch;
 pub mod layout_eval;
 pub mod layout_grid;
 pub mod layout_ops;
+pub mod layout_slice;
 pub mod layout_template;
 pub mod lens_blur;
 pub mod lens_exec;
@@ -95,6 +96,9 @@ pub use layout_grid::{
 pub use layout_ops::{
     FrameEdit, FrameFramingEdit, FrameTransformEdit, adopt_foreground, edit_foreground_transform,
     edit_frame, place_pending, replace_frame_binding,
+};
+pub use layout_slice::{
+    SliceConflict, SliceRect, order_slice_rects, resolve_slice_rects, resolve_target_size,
 };
 pub use layout_template::{
     TemplateDerivation, TemplateSaveOptions, apply_template_slot, derive_template,

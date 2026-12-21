@@ -68,6 +68,15 @@
       <button id="layout-add-foreground" type="button" title="从选中画框的命名蒙版生成跨格主体">添加跨格主体</button>
       <span id="layout-grid-note" role="status" aria-live="polite"></span>
     </div>
+    <div class="layout-toolbar" id="layout-slice-tools">
+      <label>切片 <input id="layout-slice-rows" type="number" value="3" min="1" max="64" aria-label="切片行数">×</label>
+      <input id="layout-slice-cols" type="number" value="3" min="1" max="64" aria-label="切片列数">
+      <label>留隙 <input id="layout-slice-gutter" type="number" value="0" min="0" aria-label="切片留隙"></label>
+      <label>长边 <input id="layout-slice-edge" type="number" value="1600" min="1" aria-label="整幅长边"></label>
+      <button id="layout-slice-apply" type="button" title="写入切片设置（一步历史）">设置切片</button>
+      <button id="layout-slice-plan" type="button" title="预检出片尺寸、顺序与命名">预检切片</button>
+      <span id="layout-slice-note" role="status" aria-live="polite"></span>
+    </div>
     <div class="layout-toolbar" id="layout-frame-tools">
       <label>取景 <select id="layout-fit" aria-label="框内取景方式">
         <option value="Fill">填充</option>
