@@ -255,6 +255,7 @@ fn baseline_is_unmodified_and_full_crop_normalizes_away() {
     let whole = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         crop: Some(CropRect::full(100, 50)),
@@ -324,6 +325,7 @@ fn content_key_ignores_order_and_sign_of_zero_but_not_any_real_change() {
     let g1 = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         local_regions: vec![LocalRegion::linear(
@@ -337,6 +339,7 @@ fn content_key_ignores_order_and_sign_of_zero_but_not_any_real_change() {
     let g2 = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         local_regions: vec![LocalRegion::linear(
@@ -354,6 +357,7 @@ fn content_key_ignores_order_and_sign_of_zero_but_not_any_real_change() {
     let c1 = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         crop: Some(CropRect {
@@ -367,6 +371,7 @@ fn content_key_ignores_order_and_sign_of_zero_but_not_any_real_change() {
     let c2 = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         crop: Some(CropRect {
@@ -402,6 +407,7 @@ fn json_roundtrips_typed_and_rejects_unknown_shapes() {
         hdr: None,
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         global: doc_with_global("exposure.ev", 1.5).global,
         crop: Some(CropRect {
             x: 4,
@@ -611,6 +617,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     let turned = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         framing: Framing {
@@ -629,6 +636,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     let too_wide = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         crop: Some(CropRect {
@@ -652,6 +660,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     let angled = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         framing: Framing {
@@ -668,6 +677,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     let outside_quad = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         crop: Some(CropRect {
@@ -685,6 +695,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     let angled_with_crop = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         crop: Some(CropRect {
@@ -702,6 +713,7 @@ fn crop_is_checked_against_the_quarter_turned_grid_and_needs_a_frame_when_angled
     let angled_empty = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         crop: Some(CropRect {
@@ -725,6 +737,7 @@ fn normalization_collapses_equivalent_compositions() {
     let four = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         framing: Framing {
@@ -743,6 +756,7 @@ fn normalization_collapses_equivalent_compositions() {
     let full_frame = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         framing: Framing {
@@ -763,6 +777,7 @@ fn normalization_collapses_equivalent_compositions() {
         EditDocument {
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
             frame_extras: None,
             light_color: None,
             framing: full_frame.framing,
@@ -775,6 +790,7 @@ fn normalization_collapses_equivalent_compositions() {
     let identity = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         curves: Curves {
@@ -926,6 +942,7 @@ fn new_slices_enter_identity_without_touching_other_slices() {
     let curve_doc = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         curves: Curves {
@@ -945,6 +962,7 @@ fn new_slices_enter_identity_without_touching_other_slices() {
     let mix_doc = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         color_mix: mix,
@@ -967,6 +985,7 @@ fn new_slices_enter_identity_without_touching_other_slices() {
         EditDocument {
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
             frame_extras: None,
             light_color: None,
             curves: curve_doc.curves.clone(),
@@ -1310,6 +1329,7 @@ fn v303_input_profile_enters_content_identity() {
     let srgb = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         input_profile: Some(InputProfile::Srgb),
@@ -1318,6 +1338,7 @@ fn v303_input_profile_enters_content_identity() {
     let p3 = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         input_profile: Some(InputProfile::DisplayP3),
@@ -1331,6 +1352,7 @@ fn v303_input_profile_enters_content_identity() {
     let srgb_again = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         input_profile: Some(InputProfile::Srgb),
@@ -1346,6 +1368,7 @@ fn v303_input_profile_is_orthogonal_to_schema() {
     let with_profile = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         input_profile: Some(InputProfile::DisplayP3),
@@ -1356,6 +1379,7 @@ fn v303_input_profile_is_orthogonal_to_schema() {
     let lens = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         lens_blur: Some(LensBlurSlot::initial()),
@@ -1365,6 +1389,7 @@ fn v303_input_profile_is_orthogonal_to_schema() {
     let lens_p3 = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         lens_blur: Some(LensBlurSlot::initial()),
@@ -1380,6 +1405,7 @@ fn v303_input_profile_roundtrips_and_absent_json_is_auto() {
     let p3 = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         input_profile: Some(InputProfile::DisplayP3),
@@ -1414,6 +1440,7 @@ fn v303_clearing_input_profile_restores_auto_identity() {
     let p3 = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         input_profile: Some(InputProfile::DisplayP3),
@@ -1422,6 +1449,7 @@ fn v303_clearing_input_profile_restores_auto_identity() {
     let restored = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         input_profile: None,

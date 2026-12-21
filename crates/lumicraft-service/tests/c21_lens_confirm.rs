@@ -240,6 +240,7 @@ fn confirmed_depth_resolves_to_lens_plan_step() {
     let snapshot = lumicraft_core::ImagingSnapshot {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

@@ -1624,6 +1624,7 @@ pub(crate) fn interpret_record_variant(
             | lumicraft_core::HDR_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION
             | lumicraft_core::PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION
+            | lumicraft_core::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION
     ) {
         return reject(IncompatibleReason::DocumentSchema);
     }

@@ -410,6 +410,8 @@ pub struct Composition {
     /// C19：随确切方案解析的合成绑定；未启用时 `None`，旧链完全不变。
     /// 持有克隆（素材样点走 `Arc`），使执行结构保持无生命周期参数。
     pub composition: Option<crate::CompositionBinding>,
+    /// V3-22：随确切方案派生的图层树执行绑定；树本体进身份，场由服务注入。
+    pub layer_tree: Option<crate::LayerTreeBinding>,
     /// C20：从胶片段派生的可执行算子；无有效分量时 `None`。
     pub film: Option<crate::FilmOps>,
     /// V3-20：构图后光效算子（点效果 + 有限邻域）；全关时 `None`。
@@ -452,6 +454,7 @@ impl Composition {
             person: config.person().cloned(),
             auto_masks: config.auto_masks().to_vec(),
             composition: config.composition().cloned(),
+            layer_tree: config.layer_tree().cloned(),
             film: config.film().copied(),
             effect_ops: config.effect_ops().cloned(),
             lens: config.lens().cloned(),
@@ -474,6 +477,53 @@ impl Composition {
                 .manual_masks
                 .as_ref()
                 .is_none_or(crate::manual_mask::ManualMaskSegment::is_empty)
+    }
+
+    /// 主体裁切：旧平铺栈的 C18 主体覆盖在 S 样点先乘照片 alpha。
+    /// V3-22 图层树的主体来自注入的蒙版场，不走这里；无旧绑定时原样返回输入。
+    fn subject_cut_input<'a>(
+        &self,
+        input: &'a WorkingImage,
+    ) -> Result<std::borrow::Cow<'a, WorkingImage>, ExecError> {
+        let Some(subject) = self
+            .composition
+            .as_ref()
+            .and_then(|binding| binding.subject.as_ref())
+        else {
+            return Ok(std::borrow::Cow::Borrowed(input));
+        };
+        let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
+        let pixels = input.width() as usize * input.height() as usize;
+        let samples = copy.as_slice_mut();
+        let width = input.width();
+        for index in 0..pixels {
+            let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
+            let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
+            samples[index * 4 + 3] = subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
+        }
+        Ok(std::borrow::Cow::Owned(copy))
+    }
+
+    /// 在 O 网格上合成：有生效图层树时走树求值（V3-22），否则沿用旧平铺栈。
+    /// 两条路径共享同一 O 网格与目标取样，预览与导出同源。
+    fn compose_on_o_grid(&self, frame: &mut [f32], ow: u32, oh: u32) -> Result<(), ExecError> {
+        if let Some(binding) = self.layer_tree.as_ref()
+            && binding.is_effective()
+        {
+            return crate::layer_composition_eval::compose_tree_on_o_grid(
+                frame,
+                ow,
+                oh,
+                &binding.tree,
+                &binding.inputs,
+            )
+            .map_err(ExecError::Composition);
+        }
+        if let Some(binding) = self.composition.as_ref() {
+            return crate::composition::compose_stack_on_o_grid(frame, ow, oh, binding)
+                .map_err(ExecError::Composition);
+        }
+        Ok(())
     }
 
     /// 按源尺寸派生构图几何；缺裁框时按"看完整 G"处理（构图工具视图）。
@@ -679,7 +729,10 @@ pub fn execute_plan_with_cancel(
         !binding.is_empty()
             && binding.stack.enabled
             && plan.recipe().steps().contains(&PlanStep::CompositionLayers)
-    });
+    }) || composition
+        .layer_tree
+        .as_ref()
+        .is_some_and(crate::LayerTreeBinding::is_effective);
     let has_film = composition.film.is_some_and(|film| !film.is_empty());
     // V3-20：构图后光效（即使无胶片）也走完整 O 格生产者，保证点效果与邻域在成片空间施加。
     let has_effects = composition
@@ -790,33 +843,8 @@ pub(crate) fn execute_lens_plan(
         .ok_or(ExecError::Composition("lens_object"))?;
     // 1) 完整 O 格照片帧（与胶片路径同源；主体裁切在 S 阶段先乘 alpha）。
     let mut o_frame = {
-        let cut_input;
-        let input = if has_composition {
-            let binding = composition
-                .composition
-                .as_ref()
-                .ok_or(ExecError::Composition("lens_object"))?;
-            if let Some(subject) = binding.subject.as_ref() {
-                cut_input = {
-                    let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
-                    let pixels = input.width() as usize * input.height() as usize;
-                    let samples = copy.as_slice_mut();
-                    let width = input.width();
-                    for index in 0..pixels {
-                        let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
-                        let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
-                        samples[index * 4 + 3] =
-                            subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
-                    }
-                    copy
-                };
-                &cut_input
-            } else {
-                input
-            }
-        } else {
-            input
-        };
+        let cut_input = composition.subject_cut_input(input)?;
+        let input = cut_input.as_ref();
         execute_with(
             input,
             composition,
@@ -887,12 +915,7 @@ pub(crate) fn execute_lens_plan(
     drop(guide_field);
     // 4) O 格合成（可选）。
     if has_composition {
-        let binding = composition
-            .composition
-            .as_ref()
-            .ok_or(ExecError::Composition("lens_object"))?;
-        crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
-            .map_err(ExecError::Composition)?;
+        composition.compose_on_o_grid(o_frame.as_slice_mut(), ow, oh)?;
     }
     // 5) 胶片 + 目标取样（统一尾部）。
     sample_o_to_target(
@@ -932,33 +955,8 @@ fn execute_photo_blur_plan(
         .ok_or(ExecError::Composition("photo_blur.ops"))?;
     // 1) 完整 O 格照片帧（与胶片/lens 路径同源，含主体裁切）。
     let mut o_frame = {
-        let cut_input;
-        let input = if has_composition {
-            let binding = composition
-                .composition
-                .as_ref()
-                .ok_or(ExecError::Composition("photo_blur.layers"))?;
-            if let Some(subject) = binding.subject.as_ref() {
-                cut_input = {
-                    let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
-                    let pixels = input.width() as usize * input.height() as usize;
-                    let samples = copy.as_slice_mut();
-                    let width = input.width();
-                    for index in 0..pixels {
-                        let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
-                        let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
-                        samples[index * 4 + 3] =
-                            subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
-                    }
-                    copy
-                };
-                &cut_input
-            } else {
-                input
-            }
-        } else {
-            input
-        };
+        let cut_input = composition.subject_cut_input(input)?;
+        let input = cut_input.as_ref();
         execute_with(
             input,
             composition,
@@ -1028,12 +1026,7 @@ fn execute_photo_blur_plan(
 
     // 4) O 格合成（可选）。
     if has_composition {
-        let binding = composition
-            .composition
-            .as_ref()
-            .ok_or(ExecError::Composition("photo_blur.layers"))?;
-        crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
-            .map_err(ExecError::Composition)?;
+        composition.compose_on_o_grid(o_frame.as_slice_mut(), ow, oh)?;
     }
     // 5) 胶片 + 目标取样（统一尾部，与 lens/film 路径同源）。
     sample_o_to_target(
@@ -1058,30 +1051,8 @@ fn execute_film_plan(
     has_composition: bool,
 ) -> Result<WorkingImage, ExecError> {
     // 1) 完整 O 格照片帧（Full 目标、无目标缩放）。主体裁切仍在 S 阶段先乘 alpha。
-    let cut_input;
-    let input = if has_composition {
-        let binding = composition.composition.as_ref().ok_or(ExecError::Film)?;
-        if let Some(subject) = binding.subject.as_ref() {
-            cut_input = {
-                let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
-                let pixels = input.width() as usize * input.height() as usize;
-                let samples = copy.as_slice_mut();
-                let width = input.width();
-                for index in 0..pixels {
-                    let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
-                    let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
-                    samples[index * 4 + 3] =
-                        subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
-                }
-                copy
-            };
-            &cut_input
-        } else {
-            input
-        }
-    } else {
-        input
-    };
+    let cut_input = composition.subject_cut_input(input)?;
+    let input = cut_input.as_ref();
     let mut o_frame = execute_with(
         input,
         composition,
@@ -1092,10 +1063,8 @@ fn execute_film_plan(
     )?;
     // 2) O 格合成（可选）。
     if has_composition {
-        let binding = composition.composition.as_ref().ok_or(ExecError::Film)?;
         let (ow, oh) = (o_frame.width(), o_frame.height());
-        crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
-            .map_err(ExecError::Composition)?;
+        composition.compose_on_o_grid(o_frame.as_slice_mut(), ow, oh)?;
     }
     // 3) 胶片 + 目标取样（复用 C19 的统一尾部）。
     sample_o_to_target(
@@ -1236,31 +1205,10 @@ fn execute_composed_plan(
     max_pixels: u64,
     stages: Option<&SourceStages<'_>>,
 ) -> Result<WorkingImage, ExecError> {
-    let binding = composition
-        .composition
-        .as_ref()
-        .ok_or(ExecError::Composition("composition.missing_binding"))?;
-    // 主体裁切：在 S 样点上把已确认覆盖乘到照片 alpha。颜色算子不改 alpha，
-    // 因此在源阶段先乘与"颜色计算后乘"逐像素等价；随后走与形变／构图相同的 taps
-    // 到 O，透明背景色不会被几何采样带入边缘。克隆工作图，绝不污染缓存条目。
-    let cut_input;
-    let input = if let Some(subject) = binding.subject.as_ref() {
-        cut_input = {
-            let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
-            let pixels = input.width() as usize * input.height() as usize;
-            let samples = copy.as_slice_mut();
-            let width = input.width();
-            for index in 0..pixels {
-                let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
-                let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
-                samples[index * 4 + 3] = subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
-            }
-            copy
-        };
-        &cut_input
-    } else {
-        input
-    };
+    // 主体裁切（仅旧平铺栈）：在 S 样点把已确认覆盖乘到照片 alpha，
+    // 颜色算子不改 alpha，故与"颜色计算后乘"逐像素等价。图层树的主体由注入场处理。
+    let cut_input = composition.subject_cut_input(input)?;
+    let input = cut_input.as_ref();
     // 1) 先在 O 网格得到照片帧（Full 目标 = 构图裁后的整幅，不做目标缩放）。
     let mut o_frame = execute_with(
         input,
@@ -1270,10 +1218,9 @@ fn execute_composed_plan(
         SampleStage::of(plan.config()),
         stages,
     )?;
-    // 2) O 网格上按栈顺序合成。
+    // 2) O 网格上合成：有生效图层树时走树求值，否则旧栈；两者同源。
     let (ow, oh) = (o_frame.width(), o_frame.height());
-    crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
-        .map_err(ExecError::Composition)?;
+    composition.compose_on_o_grid(o_frame.as_slice_mut(), ow, oh)?;
     // 3) C20：若有生效胶片段，在合成后的完整 O 格上按 质感→辉光→颗粒 施加。
     sample_o_to_target(
         o_frame,

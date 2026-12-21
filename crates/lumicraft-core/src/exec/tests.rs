@@ -475,6 +475,7 @@ fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
         person: None,
         auto_masks: Vec::new(),
         composition: None,
+        layer_tree: None,
         film: None,
         effect_ops: None,
         lens: None,
@@ -545,6 +546,7 @@ fn crop_outside_the_working_image_is_refused() {
         person: None,
         auto_masks: Vec::new(),
         composition: None,
+        layer_tree: None,
         film: None,
         effect_ops: None,
         lens: None,
@@ -582,6 +584,7 @@ fn local_gain_follows_source_coordinates_and_leaves_alpha_alone() {
         person: None,
         auto_masks: Vec::new(),
         composition: None,
+        layer_tree: None,
         film: None,
         effect_ops: None,
         lens: None,
@@ -623,6 +626,7 @@ fn migrated_single_gradient_matches_the_independent_legacy_reference() {
         person: None,
         auto_masks: Vec::new(),
         composition: None,
+        layer_tree: None,
         film: None,
         effect_ops: None,
         lens: None,
@@ -672,6 +676,7 @@ fn crop_does_not_move_the_gradient_field() {
         person: None,
         auto_masks: Vec::new(),
         composition: None,
+        layer_tree: None,
         film: None,
         effect_ops: None,
         lens: None,
@@ -698,6 +703,7 @@ fn crop_does_not_move_the_gradient_field() {
         person: None,
         auto_masks: Vec::new(),
         composition: None,
+        layer_tree: None,
         film: None,
         effect_ops: None,
         lens: None,
@@ -740,6 +746,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
         person: None,
         auto_masks: Vec::new(),
         composition: None,
+        layer_tree: None,
         film: None,
         effect_ops: None,
         lens: None,
@@ -782,6 +789,7 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
             analysis: None,
             auto_masks: Vec::new(),
             composition: None,
+            layer_tree: None,
             film: None,
             effect_ops: None,
             lens: None,
@@ -829,6 +837,7 @@ fn uniform_field_with_gain_stays_exact_after_scaling() {
             analysis: None,
             auto_masks: Vec::new(),
             composition: None,
+            layer_tree: None,
             film: None,
             effect_ops: None,
             lens: None,
@@ -902,6 +911,7 @@ fn budget_is_checked_against_the_cropped_extent() {
         person: None,
         auto_masks: Vec::new(),
         composition: None,
+        layer_tree: None,
         film: None,
         effect_ops: None,
         lens: None,
@@ -945,6 +955,7 @@ fn wb_snapshot(ev: f32, temperature: f32, tint: f32) -> crate::ImagingSnapshot {
         hdr: None,
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
@@ -1100,6 +1111,7 @@ fn fit_matches_independent_linear_area_reference_with_alpha_and_gradient() {
             analysis: None,
             auto_masks: Vec::new(),
             composition: None,
+            layer_tree: None,
             film: None,
             effect_ops: None,
             lens: None,
@@ -1218,6 +1230,7 @@ fn detail_snapshot(pairs: &[(&str, f32)]) -> crate::ImagingSnapshot {
         hdr: None,
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         light_color: None,
         source: crate::SourceIdentity::new("a".repeat(64)),
         source_kind: SourceKind::Ordinary,
@@ -2456,6 +2469,7 @@ fn v303_scaled_target_translates_cropped_region_to_source() {
         person: None,
         auto_masks: Vec::new(),
         composition: None,
+        layer_tree: None,
         film: None,
         effect_ops: None,
         lens: None,
@@ -2868,4 +2882,78 @@ fn v321_auto_dof_uses_attached_depth_field() {
     );
     let out = execute_plan(&plan, &src, ALL).unwrap();
     assert_eq!((out.width(), out.height()), (32, 24));
+}
+
+// ===== V3-22：图层树经正式配方→执行路径改变出片 =====
+
+#[test]
+fn v322_layer_tree_changes_executed_output() {
+    use crate::{
+        LayerBlendMode, LayerComposition, LayerKind, LayerNode, NodeTransform, PhotoSource,
+        SolidColor,
+    };
+
+    let base = detail_snapshot(&[]);
+    let mut with_tree = base.clone();
+    let mut tree = LayerComposition::new();
+    tree.root.children.push(LayerNode {
+        id: 2,
+        name: "人物".into(),
+        kind: LayerKind::Photo(PhotoSource::CurrentPhoto {
+            instance: false,
+            subject_cutout: false,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    tree.root.children.push(LayerNode {
+        id: 3,
+        name: "纯色".into(),
+        kind: LayerKind::Solid(SolidColor {
+            color: [0.0, 0.0, 0.0],
+            interpretation: 1,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    assert!(tree.validate().is_ok());
+    with_tree.layer_composition = Some(tree);
+    with_tree.versions.engine = crate::LAYER_COMPOSITION_ENGINE_VERSION.into();
+
+    let base_plan = RenderPlan::compile(&base, RenderTarget::Full).unwrap();
+    let tree_plan = RenderPlan::compile(&with_tree, RenderTarget::Full).unwrap();
+    assert_ne!(tree_plan.recipe().steps(), []);
+
+    // 一张中灰源图：无树时输出中灰；带纯色覆盖树时输出被压到近黑。
+    let src = solid(4, 4, [0.5, 0.5, 0.5, 1.0]);
+    let base_out = execute_plan(&base_plan, &src, ALL).unwrap();
+    let tree_out = execute_plan(&tree_plan, &src, ALL).unwrap();
+    assert!(
+        (px(&base_out, 0, 0)[0] - 0.5).abs() < 1e-4,
+        "无树={:?}",
+        px(&base_out, 0, 0)
+    );
+    assert!(
+        px(&tree_out, 0, 0)[0] < 0.01,
+        "带树={:?}",
+        px(&tree_out, 0, 0)
+    );
+    // 两种计划身份不同：树内容进成像身份。
+    assert_ne!(base_plan.imaging_id, tree_plan.imaging_id);
 }

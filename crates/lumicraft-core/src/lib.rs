@@ -26,6 +26,23 @@ pub mod geometry;
 pub mod grid;
 pub mod hdr;
 pub mod histogram;
+pub mod layer_composition;
+pub mod layer_composition_eval;
+pub mod layer_composition_ops;
+pub use layer_composition::{
+    AdjustmentParams, LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION, LAYER_COMPOSITION_ENGINE_VERSION,
+    LAYER_COMPOSITION_OPERATOR_VERSION, LAYER_COMPOSITION_SEGMENT_VERSION,
+    LAYER_COMPOSITION_TREE_VERSION, LayerBlendMode, LayerComposition, LayerCompositionError,
+    LayerKind, LayerMaskRef, LayerNode, MAX_LAYER_NODES, NodeTransform, PhotoSource, ROOT_NODE_ID,
+    RepairRef, ShadowParams, SnapshotRef, SolidColor,
+};
+pub use layer_composition_eval::{
+    LayerTreeBinding, NodeAsset, NodeField, NodeMask, TreeInputs, compose_tree_on_o_grid,
+};
+pub use layer_composition_ops::{
+    blend_channel, clip_writeback, effect_writeback, repair_accumulate, repair_processed_color,
+    source_over_rgba,
+};
 pub mod lens_blur;
 pub mod lens_exec;
 pub mod lens_metrics;

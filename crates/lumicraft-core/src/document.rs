@@ -52,9 +52,12 @@ pub const AUTO_MASK_DOCUMENT_SCHEMA_VERSION: u32 = 10;
 /// V3-20：文档含合法创意风格段时写 v24（当前最高，高于 HDR 的 v23）。
 pub const CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION: u32 =
     crate::creative_style::CREATIVE_STYLE_DOCUMENT_SCHEMA_VERSION;
-/// V3-21：景深与动态模糊段（当前最高 schema v25）。
+/// V3-21：景深与动态模糊段（schema v25）。
 pub const PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION: u32 =
     crate::photo_blur::PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION;
+/// V3-22：图层与背景合成树（当前最高 schema v26）。
+pub const LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION: u32 =
+    crate::layer_composition::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION;
 
 /// C07 的文档 schema：多选区局部调整，无修补点。读档时按当时的规则校验。
 pub const PREVIOUS_DOCUMENT_SCHEMA_VERSION: u32 = 3;
@@ -258,6 +261,10 @@ pub enum DocumentError {
     CreativeStyle(crate::CreativeStyleError),
     /// V3-21：景深与动态模糊段不合法（未知版本、坐标/强度/笔迹越界、新旧景深冲突）。
     PhotoBlur(crate::PhotoBlurError),
+    /// V3-22：图层合成树不合法（未知版本、重复 ID、关系/变换/参数越界、与旧栈冲突）。
+    LayerComposition(crate::LayerCompositionError),
+    /// V3-22：图层合成树与旧平铺合成栈同时非空有效。
+    CompositionConflict,
     /// 参数校验失败：沿用 C03 的细分分类，不在这儿再抄一份规则。
     Parameter(crate::ParamError),
     /// JSON 结构本身不合法（缺字段、类型错、未知字段）。
@@ -319,6 +326,8 @@ impl fmt::Display for DocumentError {
             Self::Hdr(error) => write!(f, "{error}"),
             Self::CreativeStyle(error) => write!(f, "{error}"),
             Self::PhotoBlur(error) => write!(f, "{error}"),
+            Self::LayerComposition(error) => write!(f, "{error}"),
+            Self::CompositionConflict => f.write_str("layer_composition.composition_conflict"),
             Self::Parameter(e) => write!(f, "{e}"),
             Self::Malformed => write!(f, "document.malformed"),
         }
@@ -1025,6 +1034,10 @@ pub struct EditDocument {
     /// 景深与旧 `lens_blur` 槽互斥：新版景深采用时移除旧槽，禁止重复求值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo_blur: Option<crate::PhotoBlurSegment>,
+    /// V3-22：图层与背景合成树。带合法且非空树时写 schema v26（当前最高）。
+    /// 段内容进内容与成像身份，不进显影键；与旧 `composition` 平铺栈互斥，不能同时非空有效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_composition: Option<crate::LayerComposition>,
 }
 
 impl Default for EditDocument {
@@ -1056,6 +1069,7 @@ impl Default for EditDocument {
             hdr: None,
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
         }
     }
 }
@@ -1143,6 +1157,15 @@ impl EditDocument {
     #[must_use]
     pub fn with_composition(mut self, stack: Option<crate::CompositionStack>) -> Self {
         self.composition = stack;
+        self.schema = self.effective_schema();
+        self
+    }
+
+    /// 选中或清除图层合成树，并同步文档 schema 标签。
+    /// 带非空有效树写 v26；空树或 `None` 归一为缺段。
+    #[must_use]
+    pub fn with_layer_composition(mut self, tree: Option<crate::LayerComposition>) -> Self {
+        self.layer_composition = tree.filter(crate::LayerComposition::is_effective);
         self.schema = self.effective_schema();
         self
     }
@@ -1295,8 +1318,15 @@ impl EditDocument {
     /// 含美妆槽 v9，含形变槽 v8，含精修槽 v7，含人物区 v6，有 LUT 槽 v5，其余 v4。
     #[must_use]
     pub fn effective_schema(&self) -> u32 {
-        // V3-21：含景深与动态模糊段派生到 v25，为当前最高版本。
-        if self.photo_blur.is_some() {
+        // V3-22：含非空图层合成树派生到 v26，为当前最高版本。
+        if self
+            .layer_composition
+            .as_ref()
+            .is_some_and(crate::LayerComposition::is_effective)
+        {
+            crate::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION
+        // V3-21：含景深与动态模糊段派生到 v25。
+        } else if self.photo_blur.is_some() {
             PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION
         // V3-20：含创意风格段派生到 v24。
         } else if self.creative_style.is_some() {
@@ -1422,6 +1452,18 @@ impl EditDocument {
                 return Err(DocumentError::PhotoBlur(
                     crate::PhotoBlurError::DepthOfFieldConflict,
                 ));
+            }
+        }
+        // V3-22：图层合成树严格校验；与旧平铺栈互斥，不能同时非空有效。
+        if let Some(tree) = self.layer_composition.as_ref() {
+            tree.validate().map_err(DocumentError::LayerComposition)?;
+            if tree.is_effective()
+                && self
+                    .composition
+                    .as_ref()
+                    .is_some_and(|stack| !stack.is_empty())
+            {
+                return Err(DocumentError::CompositionConflict);
             }
         }
         // C21：镜头虚化段先严格校验（版本/字段），再谈旁路；未知版本即使全关也拒绝。
@@ -1676,6 +1718,15 @@ impl EditDocument {
             self.photo_blur = None;
             self.schema = self.effective_schema();
         }
+        // V3-22：空或停用的图层合成树归一为缺段并回落 schema。
+        if self
+            .layer_composition
+            .as_ref()
+            .is_some_and(|tree| !tree.is_effective())
+        {
+            self.layer_composition = None;
+            self.schema = self.effective_schema();
+        }
         if self
             .global
             .iter()
@@ -1722,6 +1773,8 @@ impl EditDocument {
             && normalized.portrait.is_none()
             // V3-21：非空的景深与动态模糊段是一次实际编辑。
             && normalized.photo_blur.is_none()
+            // V3-22：非空的图层合成树是一次实际编辑。
+            && normalized.layer_composition.is_none()
     }
 
     /// 新段与旧圆点数组是否同时含数据：两份列表不得同时非空（设计 §2）。
@@ -1790,6 +1843,9 @@ impl EditDocument {
         }
         if let Some(stack) = self.composition.as_ref() {
             parts.extend(stack.canonical());
+        }
+        if let Some(tree) = self.layer_composition.as_ref() {
+            parts.extend(tree.canonical());
         }
         if let Some(style) = self.film_style.as_ref() {
             parts.extend(style.canonical());
@@ -2036,6 +2092,7 @@ impl C06Document {
             hdr: None,
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
         }
     }
 }
@@ -2126,6 +2183,7 @@ impl PreviousDocument {
             hdr: None,
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
         }
     }
 }

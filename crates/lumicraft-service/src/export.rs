@@ -396,6 +396,7 @@ mod tests {
         ImagingSnapshot {
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,

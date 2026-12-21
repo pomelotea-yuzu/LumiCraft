@@ -35,6 +35,7 @@ fn snapshot(style: Option<CreativeStyleSegment>) -> ImagingSnapshot {
     ImagingSnapshot {
         creative_style: style,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,

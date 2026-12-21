@@ -677,6 +677,7 @@ fn v304_raw_develop_segment_flows_from_snapshot_to_backend_spec() {
     let snap = lumicraft_core::ImagingSnapshot {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -746,6 +747,7 @@ fn v3_07_snapshot_with_document_carries_frame_extras() {
     let doc = lumicraft_core::EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: Some(extras.clone()),
         light_color: None,
         ..Default::default()
@@ -788,6 +790,7 @@ fn v3_08_snapshot_with_document_carries_light_color() {
     let doc = lumicraft_core::EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         light_color: Some(segment.clone()),
         ..Default::default()
     };
@@ -839,4 +842,52 @@ fn v319_inspect_and_normalize_heic_full_hdr_path() {
     let hdr_snapshot = snapshot_for(&src, lumicraft_core::ParamSet::default(), 1);
     let sdr_snapshot = snapshot_for(&ordinary_source, lumicraft_core::ParamSet::default(), 1);
     assert_ne!(hdr_snapshot.develop_key(), sdr_snapshot.develop_key());
+}
+
+#[test]
+fn v3_22_snapshot_with_document_carries_layer_composition() {
+    // 文档→快照是预览与导出的唯一入口，图层树必须随文档进来，
+    // 否则档库存了图层树但成像恒按单张照片，导出不会合成。
+    use lumicraft_core::{
+        LayerBlendMode, LayerComposition, LayerKind, LayerNode, NodeTransform, PhotoSource,
+    };
+    let source = crate::SourceRef {
+        identity: verified(b"v322-source".to_vec()).identity(),
+        container: crate::Container::Png,
+        byte_len: 0,
+        stored_size: (100, 50),
+        effective_size: (100, 50),
+        orientation: crate::OrientationState::Missing,
+        orientation_applied_by: crate::AppliedBy::Pending,
+        color: crate::ColorLabel::AssumedSrgb,
+        raw: None,
+        versions: versions(),
+        input_profile: None,
+        hdr: None,
+    };
+    let mut tree = LayerComposition::new();
+    tree.root.children.push(LayerNode {
+        id: 2,
+        name: "人物".into(),
+        kind: LayerKind::Photo(PhotoSource::CurrentPhoto {
+            instance: false,
+            subject_cutout: false,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    let doc = lumicraft_core::EditDocument::default().with_layer_composition(Some(tree.clone()));
+    let snap = snapshot_with_document(&source, &doc, 3);
+    assert_eq!(snap.layer_composition, Some(tree));
+    // 中性文档的快照不带树，旧路径不变。
+    let snap_plain = snapshot_with_document(&source, &lumicraft_core::EditDocument::default(), 3);
+    assert!(snap_plain.layer_composition.is_none());
 }

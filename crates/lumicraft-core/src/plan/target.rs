@@ -544,6 +544,20 @@ impl RenderPlan {
         self
     }
 
+    /// V3-22：把图层树的逐像素求值场（素材/覆盖/供体色）装配进执行配方。
+    ///
+    /// 树本体与节点内容身份已在快照派生时进入 [`Self::plan_id`]；这里只补执行所需的
+    /// 场数据，不改身份、不改步骤、不改目标。无树绑定时传 `None` 不改变计划。
+    #[must_use]
+    pub fn with_layer_tree(mut self, binding: Option<crate::LayerTreeBinding>) -> Self {
+        if let (Some(existing), Some(binding)) = (self.recipe.layer_tree.as_mut(), binding) {
+            // 服务装配的树须与快照派生的树一致，只补场数据，不接受替换树本体。
+            debug_assert_eq!(existing.tree, binding.tree);
+            existing.inputs = binding.inputs;
+        }
+        self
+    }
+
     /// Non-neutral visible photo-layer placement consumes an immutable O
     /// region. It cannot use a block computed for the unplaced photo.
     #[must_use]

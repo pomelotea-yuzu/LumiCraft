@@ -644,6 +644,14 @@ impl ImageRecipe {
             range_bindings,
             skin_protection,
             composition: composition_binding,
+            // V3-22：树本体从快照派生进配方与身份；逐像素场由服务在窄入口注入。
+            layer_tree: snapshot
+                .layer_composition
+                .clone()
+                .map(|tree| crate::LayerTreeBinding {
+                    tree,
+                    inputs: crate::TreeInputs::default(),
+                }),
             film: film_ops,
             color_ops,
             effect_ops,
@@ -908,6 +916,12 @@ impl ImageRecipe {
     #[must_use]
     pub fn composition(&self) -> Option<&crate::CompositionBinding> {
         self.composition.as_ref()
+    }
+
+    /// V3-22：随确切方案派生的图层树绑定；树本体进身份，场由服务注入后可读。
+    #[must_use]
+    pub fn layer_tree(&self) -> Option<&crate::LayerTreeBinding> {
+        self.layer_tree.as_ref()
     }
 
     /// C20：从胶片段派生的可执行算子；无有效分量时为 `None`。

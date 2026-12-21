@@ -1290,6 +1290,7 @@ mod region_invalidation_tests {
         let mut snap = ImagingSnapshot {
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,
@@ -1393,6 +1394,7 @@ mod binding_in_key_tests {
         crate::ImagingSnapshot {
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,

@@ -4453,6 +4453,7 @@ fn observed_document(candidate: &EditDocument, observation: &Observation) -> Edi
         Observation::CropTool => EditDocument {
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
             // V3-07：裁剪工具视图要看叠加变换后的画面与框外内容，保留扩展段、只去裁框。
             crop: None,
             ..candidate.clone()
@@ -4460,6 +4461,7 @@ fn observed_document(candidate: &EditDocument, observation: &Observation) -> Edi
         Observation::EdgeTool => EditDocument {
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
             // FIX08/R03：修边工具帧保留全局/局部/调色与裁剪几何，但不叠合成层变换；
             // 画面回到未变换的 O 网格，笔迹据此落在正确 S 坐标。只读投影，不写回账本。
             // V3-07：构图扩展段属于照片几何本身，保留以便笔迹落点对准变换后的内容。

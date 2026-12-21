@@ -132,11 +132,13 @@ impl ImageVersions {
                 | crate::HDR_ENGINE_VERSION
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
                 | crate::PHOTO_BLUR_ENGINE_VERSION
+                | crate::LAYER_COMPOSITION_ENGINE_VERSION
         ) && is_supported_interpretation(&self.source_interpretation)
             && (!self.source_interpretation.contains(":hdr-")
                 || self.engine == crate::HDR_ENGINE_VERSION
                 || self.engine == crate::CREATIVE_STYLE_ENGINE_VERSION
-                || self.engine == crate::PHOTO_BLUR_ENGINE_VERSION)
+                || self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
+                || self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION)
             && self.codec_policy == "2"
             && matches!(self.raw_mapping.as_deref(), None | Some("1"))
     }
@@ -223,6 +225,9 @@ impl ImageVersions {
             crate::PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION => {
                 self.engine == crate::PHOTO_BLUR_ENGINE_VERSION
             }
+            crate::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION => {
+                self.engine == crate::LAYER_COMPOSITION_ENGINE_VERSION
+            }
             _ => false,
         }
     }
@@ -234,7 +239,13 @@ impl ImageVersions {
     pub fn for_document(&self, document: &crate::EditDocument) -> Self {
         let mut versions = self.clone();
         versions.engine =
-            if document.photo_blur.is_some() {
+            if document
+                .layer_composition
+                .as_ref()
+                .is_some_and(crate::LayerComposition::is_effective)
+            {
+                crate::LAYER_COMPOSITION_ENGINE_VERSION.to_string()
+            } else if document.photo_blur.is_some() {
                 crate::PHOTO_BLUR_ENGINE_VERSION.to_string()
             } else if document.creative_style.is_some() {
                 crate::CREATIVE_STYLE_ENGINE_VERSION.to_string()
@@ -379,6 +390,9 @@ pub struct ImagingSnapshot {
     /// V3-21：景深与动态模糊段。生效子项进成像身份与块键，不进显影键；
     /// 深度对象/范围/保护本体由服务按引用绑定，算子身份在下游追加。
     pub photo_blur: Option<crate::PhotoBlurSegment>,
+    /// V3-22：图层合成树。生效树进成像身份与块键，不进显影键；
+    /// 素材与覆盖对象本体由服务按引用绑定，算子身份在下游追加。
+    pub layer_composition: Option<crate::LayerComposition>,
     pub versions: ImageVersions,
     /// 提交代次：只用于把在途任务与其输入对上（V14、5.3），
     /// **不进** [`ImagingSnapshot::imaging_id`]——同一组值换个代次不该改观感。
@@ -1060,6 +1074,7 @@ impl ImagingSnapshot {
                 | crate::HDR_ENGINE_VERSION
                 | crate::CREATIVE_STYLE_ENGINE_VERSION
                 | crate::PHOTO_BLUR_ENGINE_VERSION
+                | crate::LAYER_COMPOSITION_ENGINE_VERSION
         ) {
             crate::ENGINE_VERSION
         } else {
@@ -1192,6 +1207,10 @@ impl ImagingSnapshot {
         if let Some(stack) = self.composition.as_ref() {
             parts.extend(stack.canonical());
         }
+        // V3-22：图层合成树内容进成像身份（停用或空树不追加）；素材身份由窄编译入口另附。
+        if let Some(tree) = self.layer_composition.as_ref() {
+            parts.extend(tree.canonical());
+        }
         // C20：只有有效分量进成像身份；关闭或零值即使入档也不改变观感与身份。
         if let Some(style) = self.film_style.as_ref()
             && style.has_effective()
@@ -1245,6 +1264,7 @@ impl ImagingSnapshot {
         snapshot.local_lut = None;
         snapshot.external_refs.clear();
         snapshot.composition = None;
+        snapshot.layer_composition = None;
         snapshot.film_style = None;
         snapshot.lens_blur = None;
         snapshot.light_color = None;
@@ -1812,6 +1832,8 @@ pub struct ImageRecipe {
     skin_protection: Option<crate::CoverageMap>,
     /// C19：已核对的合成绑定；停用或空栈时为 `None`，旧路径不变。
     composition: Option<crate::CompositionBinding>,
+    /// V3-22：从快照图层树派生的执行绑定；树本体进身份，逐像素场由服务注入。
+    layer_tree: Option<crate::LayerTreeBinding>,
     /// C20：从快照胶片段派生的可执行算子（含颗粒种子）；无有效分量时 `None`。
     pub(crate) film: Option<crate::FilmOps>,
     /// V3-20：从快照创意风格段派生的源图调色算子；无有效分项时 `None`。

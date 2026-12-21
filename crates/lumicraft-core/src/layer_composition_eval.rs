@@ -1,0 +1,605 @@
+//! V3-22 · 图层树求值：把一棵树在 O 网格上求成扩展线性工作图。
+//!
+//! 分工：本模块只做「几何采样 + 混合 + 剪贴 + 效果写回」，全部数学来自
+//! [`crate::layer_composition_ops`]。逐像素的蒙版覆盖、修复供体色与覆盖、调整处理色
+//! 由服务按确切修订与已核验对象求值后，以场的形式传入；Core 不读文件、不调用模型。
+//!
+//! 语义（设计 §5）：
+//! - 组先在透明底上合成子层，再作为一个对象与外部混合；
+//! - 内容层的放置从自身中心出发：翻转、等比缩放、旋转、平移到父级，反向双线性取样；
+//! - 效果行（调整／修复）缩进在作用对象下，顺序作用，保持目标 alpha；
+//! - 剪贴层只在指定底层轮廓内生效，连续剪贴共享同一底层；
+//! - 预览与导出共用本求值器，不存在第二套成像算法。
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    clippy::items_after_statements,
+    reason = "O 网格坐标与千分比/毫度换算在安全域内；局部 Layer 类型紧邻使用处声明更清晰"
+)]
+
+use crate::layer_composition::{
+    LayerComposition, LayerKind, LayerNode, NodeTransform, PhotoSource,
+};
+
+/// 一份已装配的图层树绑定：树本体（进配方身份）+ 逐像素求值场（素材/覆盖/供体色）。
+/// 树内容身份已在节点的 `content_id` 里进入快照身份；注入的场只需与之一致，不改身份。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerTreeBinding {
+    pub tree: LayerComposition,
+    pub inputs: TreeInputs,
+}
+
+impl LayerTreeBinding {
+    #[must_use]
+    pub fn is_effective(&self) -> bool {
+        self.tree.is_effective()
+    }
+}
+use crate::layer_composition_ops::{blend_channel, clip_writeback, source_over_rgba};
+
+/// 一个节点的已解码素材（非预乘线性 RGBA）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeAsset {
+    pub node_id: u64,
+    pub width: u32,
+    pub height: u32,
+    /// 长度恰为 `width × height × 4`。
+    pub samples: Vec<f32>,
+}
+
+/// 一个效果行的逐像素求值场（由服务按引用求值后提供）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeField {
+    /// 效果节点 ID。
+    pub node_id: u64,
+    /// 逐像素有效覆盖 0…1（修复的 `w`，调整的 1 或 0），长度 = 像素数。
+    pub coverage: Vec<f32>,
+    /// 逐像素未加权处理色（修复的 `s = P/w`、调整的 `s`），长度 = 像素数。
+    pub processed: Vec<[f32; 3]>,
+}
+
+/// 一个内容节点蒙版的逐像素覆盖（由服务按覆盖对象求值后提供）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeMask {
+    pub node_id: u64,
+    /// 逐像素覆盖 0…1，长度 = 像素数。
+    pub coverage: Vec<f32>,
+}
+
+/// 求值输入：已解码素材、效果场与蒙版场。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TreeInputs {
+    pub assets: Vec<NodeAsset>,
+    pub fields: Vec<NodeField>,
+    pub masks: Vec<NodeMask>,
+}
+
+const SAMPLES: usize = 4;
+
+/// 在 O 网格上求值一棵树。`frame` 入参是当前照片已成像的工作图（非预乘线性 RGBA），
+/// 出参是整幅作品的合成结果；未启用或空树时原样保留。
+///
+/// # Errors
+///
+/// 帧长度与 O 尺寸不符、素材尺寸/长度非法、场长度与像素数不符时返回稳定错误码。
+pub fn compose_tree_on_o_grid(
+    frame: &mut [f32],
+    o_width: u32,
+    o_height: u32,
+    tree: &LayerComposition,
+    inputs: &TreeInputs,
+) -> Result<(), &'static str> {
+    if !tree.is_effective() {
+        return Ok(());
+    }
+    let pixels = o_width as usize * o_height as usize;
+    if o_width == 0 || o_height == 0 || frame.len() != pixels * SAMPLES {
+        return Err("layer_eval.frame_length");
+    }
+    validate_inputs(inputs, pixels)?;
+    let out = eval_children(&tree.root, o_width, o_height, frame, inputs)?;
+    frame.copy_from_slice(&out);
+    Ok(())
+}
+
+fn validate_inputs(inputs: &TreeInputs, pixels: usize) -> Result<(), &'static str> {
+    for asset in &inputs.assets {
+        if asset.width == 0
+            || asset.height == 0
+            || asset.samples.len() != asset.width as usize * asset.height as usize * SAMPLES
+        {
+            return Err("layer_eval.asset_shape");
+        }
+    }
+    for field in &inputs.fields {
+        if field.coverage.len() != pixels || field.processed.len() != pixels {
+            return Err("layer_eval.field_length");
+        }
+    }
+    for mask in &inputs.masks {
+        if mask.coverage.len() != pixels {
+            return Err("layer_eval.mask_length");
+        }
+    }
+    Ok(())
+}
+
+/// 递归求值一个父节点的内容子层：透明底合成，返回 O 网格非预乘 RGBA。
+fn eval_children(
+    parent: &LayerNode,
+    ow: u32,
+    oh: u32,
+    photo: &[f32],
+    inputs: &TreeInputs,
+) -> Result<Vec<f32>, &'static str> {
+    let pixels = ow as usize * oh as usize;
+    let mut acc = vec![0.0f32; pixels * SAMPLES];
+
+    // 第一遍：求每个可见内容层的 O 网格画面，顺序应用效果行与蒙版。
+    // 隐藏层保留一条全透明记录，使剪贴到它的层失去底层轮廓。
+    struct Layer {
+        id: u64,
+        buf: Vec<f32>,
+        opacity: u8,
+        blend: crate::layer_composition::LayerBlendMode,
+        clip_to: Option<u64>,
+    }
+    let mut layers: Vec<Layer> = Vec::new();
+    for child in &parent.children {
+        if child.kind.is_effect() {
+            continue;
+        }
+        let mut buf = if !child.visible || child.opacity == 0 {
+            vec![0.0f32; pixels * SAMPLES]
+        } else {
+            eval_content(child, ow, oh, photo, inputs)?
+        };
+        if !buf.is_empty() {
+            for effect in child.children.iter().filter(|n| n.kind.is_effect()) {
+                apply_effect(&mut buf, effect, ow, oh, inputs);
+            }
+            if let Some(mask) = inputs.masks.iter().find(|m| m.node_id == child.id) {
+                for (i, weight) in mask.coverage.iter().enumerate() {
+                    buf[i * SAMPLES + 3] *= weight.clamp(0.0, 1.0);
+                }
+            }
+        }
+        layers.push(Layer {
+            id: child.id,
+            buf,
+            opacity: child.opacity,
+            blend: child.blend,
+            clip_to: child.clip_to,
+        });
+    }
+
+    // 第二遍：剪贴层在底层自身颜色上按有效 alpha 插值到 F，保持底层轮廓；
+    // 剪贴层不再单独叠加，组合只按底层模式与有效 alpha 叠一次。
+    let mut consumed = vec![false; layers.len()];
+    for index in 0..layers.len() {
+        let Some(base_id) = layers[index].clip_to else {
+            continue;
+        };
+        let Some(base_index) = layers.iter().position(|layer| layer.id == base_id) else {
+            continue;
+        };
+        if base_index == index {
+            continue;
+        }
+        let opacity = f32::from(layers[index].opacity) / 100.0;
+        let mode = layers[index].blend;
+        for i in 0..pixels {
+            let w = layers[index].buf[i * SAMPLES + 3].clamp(0.0, 1.0) * opacity;
+            if w <= 0.0 {
+                continue;
+            }
+            for channel in 0..3 {
+                let bottom = layers[base_index].buf[i * SAMPLES + channel];
+                let clip_color = layers[index].buf[i * SAMPLES + channel];
+                layers[base_index].buf[i * SAMPLES + channel] =
+                    clip_writeback(bottom, clip_color, w, mode);
+            }
+            // 底层 alpha 不变：保持底层轮廓，连续剪贴不越剪越薄。
+        }
+        consumed[index] = true;
+    }
+
+    // 第三遍：未被剪贴消费的层按各自模式与不透明度叠到父累计缓冲。
+    for (index, layer) in layers.iter().enumerate() {
+        if consumed[index] || layer.buf.is_empty() {
+            continue;
+        }
+        let opacity = f32::from(layer.opacity) / 100.0;
+        for i in 0..pixels {
+            let src_alpha = layer.buf[i * SAMPLES + 3].clamp(0.0, 1.0) * opacity;
+            if src_alpha <= 0.0 {
+                continue;
+            }
+            let below = [acc[i * SAMPLES], acc[i * SAMPLES + 1], acc[i * SAMPLES + 2]];
+            let above = [
+                layer.buf[i * SAMPLES],
+                layer.buf[i * SAMPLES + 1],
+                layer.buf[i * SAMPLES + 2],
+            ];
+            let (rgb, a) =
+                source_over_rgba(below, acc[i * SAMPLES + 3], above, src_alpha, layer.blend);
+            acc[i * SAMPLES] = rgb[0];
+            acc[i * SAMPLES + 1] = rgb[1];
+            acc[i * SAMPLES + 2] = rgb[2];
+            acc[i * SAMPLES + 3] = a;
+        }
+    }
+    Ok(acc)
+}
+
+/// 求值单个内容节点为 O 网格非预乘 RGBA。纯色铺满；照片采样当前照片工作图；
+/// 图片采样已解码素材；组先透明底合成子层。
+fn eval_content(
+    node: &LayerNode,
+    ow: u32,
+    oh: u32,
+    photo: &[f32],
+    inputs: &TreeInputs,
+) -> Result<Vec<f32>, &'static str> {
+    match &node.kind {
+        LayerKind::Solid(color) => {
+            let mut buf = vec![0.0f32; ow as usize * oh as usize * SAMPLES];
+            for px in buf.as_chunks_mut::<SAMPLES>().0 {
+                px[0] = color.color[0];
+                px[1] = color.color[1];
+                px[2] = color.color[2];
+                px[3] = 1.0;
+            }
+            Ok(buf)
+        }
+        LayerKind::Photo(source) => match source {
+            PhotoSource::CurrentPhoto { .. } => {
+                let mut buf = vec![0.0f32; ow as usize * oh as usize * SAMPLES];
+                // 当前照片铺满 O，再按节点放置变换反向取样（含翻转/缩放/旋转）。
+                for y in 0..oh {
+                    for x in 0..ow {
+                        let (sx, sy) = inverse_place(x, y, ow, oh, ow, oh, &node.transform);
+                        let sample = bilinear(photo, ow, oh, sx, sy);
+                        let dst = ((y as usize * ow as usize) + x as usize) * SAMPLES;
+                        buf[dst..dst + SAMPLES].copy_from_slice(&sample);
+                    }
+                }
+                Ok(buf)
+            }
+            PhotoSource::ManagedImage { .. } | PhotoSource::VersionSnapshot { .. } => {
+                let asset = inputs
+                    .assets
+                    .iter()
+                    .find(|asset| asset.node_id == node.id)
+                    .ok_or("layer_eval.asset_missing")?;
+                Ok(sample_asset(asset, ow, oh, &node.transform))
+            }
+        },
+        LayerKind::Group => eval_children(node, ow, oh, photo, inputs),
+        // 效果行与根不会作为内容节点求值。
+        LayerKind::Root | LayerKind::Adjustment(_) | LayerKind::Repair(_) => Ok(Vec::new()),
+    }
+}
+
+/// 对一个内容层顺序应用其效果行：逐像素 `b + w·(F(b,s) − b)`，保持 alpha。
+fn apply_effect(buf: &mut [f32], effect: &LayerNode, ow: u32, oh: u32, inputs: &TreeInputs) {
+    let pixels = ow as usize * oh as usize;
+    let opacity = match &effect.kind {
+        LayerKind::Adjustment(_) | LayerKind::Repair(_) => f32::from(effect.opacity) / 100.0,
+        _ => 0.0,
+    };
+    if !effect.visible || opacity <= 0.0 {
+        return;
+    }
+    for field in inputs
+        .fields
+        .iter()
+        .filter(|field| field.node_id == effect.id)
+    {
+        for i in 0..pixels {
+            let w = field.coverage[i].clamp(0.0, 1.0) * opacity;
+            if w <= 0.0 {
+                continue;
+            }
+            let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
+            let s = field.processed[i];
+            for channel in 0..3 {
+                let mapped = blend_channel(b[channel], s[channel], effect.blend);
+                buf[i * SAMPLES + channel] = b[channel] + w * (mapped - b[channel]);
+            }
+        }
+    }
+}
+
+/// 从 O 网格输出坐标反查内容源坐标：中心平移 → 逆旋转 → 逆翻转 → 逆缩放。
+/// 内容先按 contain 等比铺到 O，再按 `scale_percent` 缩放。
+fn inverse_place(
+    ox: u32,
+    oy: u32,
+    ow: u32,
+    oh: u32,
+    sw: u32,
+    sh: u32,
+    t: &NodeTransform,
+) -> (f32, f32) {
+    let (owf, ohf, swf, shf) = (ow as f32, oh as f32, sw as f32, sh as f32);
+    let base = (owf / swf).min(ohf / shf);
+    let scale = base * f32::from(t.scale_percent) / 100.0;
+    let cx = t.center_x_permille as f32 / 1000.0 * owf;
+    let cy = t.center_y_permille as f32 / 1000.0 * ohf;
+    let dx = ox as f32 + 0.5 - cx;
+    let dy = oy as f32 + 0.5 - cy;
+    let angle = t.angle_millideg as f32 / 1000.0 * core::f32::consts::PI / 180.0;
+    let (sin, cos) = angle.sin_cos();
+    // 逆旋转（顺时针放置的反变换）。
+    let mut rx = dx * cos + dy * sin;
+    let mut ry = -dx * sin + dy * cos;
+    if t.flip_h {
+        rx = -rx;
+    }
+    if t.flip_v {
+        ry = -ry;
+    }
+    // 像素中心口径：源中心是 (sw−1)/2，与 composition.rs 的 −0.5 对齐一致。
+    let sx = (swf - 1.0) * 0.5 + rx / scale;
+    let sy = (shf - 1.0) * 0.5 + ry / scale;
+    (sx, sy)
+}
+
+/// 对一份素材按放置变换采样到 O 网格。
+fn sample_asset(asset: &NodeAsset, ow: u32, oh: u32, transform: &NodeTransform) -> Vec<f32> {
+    let mut buf = vec![0.0f32; ow as usize * oh as usize * SAMPLES];
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = inverse_place(x, y, ow, oh, asset.width, asset.height, transform);
+            let sample = bilinear(&asset.samples, asset.width, asset.height, sx, sy);
+            let dst = ((y as usize * ow as usize) + x as usize) * SAMPLES;
+            buf[dst..dst + SAMPLES].copy_from_slice(&sample);
+        }
+    }
+    buf
+}
+
+/// 双线性采样，先在预乘域插值再按有效 alpha 还原；越界返回透明黑。
+fn bilinear(samples: &[f32], w: u32, h: u32, x: f32, y: f32) -> [f32; 4] {
+    if !(0.0..=w.saturating_sub(1) as f32).contains(&x)
+        || !(0.0..=h.saturating_sub(1) as f32).contains(&y)
+    {
+        return [0.0; 4];
+    }
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let at = |px: u32, py: u32| -> [f32; 4] {
+        let i = (py as usize * w as usize + px as usize) * SAMPLES;
+        let a = samples[i + 3];
+        [samples[i] * a, samples[i + 1] * a, samples[i + 2] * a, a]
+    };
+    let p00 = at(x0, y0);
+    let p10 = at(x1, y0);
+    let p01 = at(x0, y1);
+    let p11 = at(x1, y1);
+    let mut out = [0.0; 4];
+    for c in 0..4 {
+        let top = p00[c] * (1.0 - fx) + p10[c] * fx;
+        let bottom = p01[c] * (1.0 - fx) + p11[c] * fx;
+        out[c] = top * (1.0 - fy) + bottom * fy;
+    }
+    if out[3] > 0.0 {
+        for c in 0..3 {
+            out[c] /= out[3];
+        }
+    } else {
+        out[0] = 0.0;
+        out[1] = 0.0;
+        out[2] = 0.0;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layer_composition::{LayerBlendMode, LayerKind, LayerNode, PhotoSource, SolidColor};
+
+    fn photo_tree(layers: Vec<LayerNode>) -> LayerComposition {
+        let mut tree = LayerComposition::new();
+        tree.root.children = layers;
+        tree
+    }
+
+    fn solid_node(id: u64, color: [f32; 3], opacity: u8) -> LayerNode {
+        LayerNode {
+            id,
+            name: format!("solid-{id}"),
+            kind: LayerKind::Solid(SolidColor {
+                color,
+                interpretation: 1,
+            }),
+            visible: true,
+            locked: false,
+            opacity,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: Vec::new(),
+        }
+    }
+
+    fn photo_node(id: u64) -> LayerNode {
+        LayerNode {
+            id,
+            name: format!("photo-{id}"),
+            kind: LayerKind::Photo(PhotoSource::CurrentPhoto {
+                instance: false,
+                subject_cutout: false,
+            }),
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn empty_tree_leaves_frame_untouched() {
+        let mut frame = vec![0.2, 0.3, 0.4, 1.0];
+        compose_tree_on_o_grid(
+            &mut frame,
+            1,
+            1,
+            &LayerComposition::new(),
+            &TreeInputs::default(),
+        )
+        .unwrap();
+        assert_eq!(frame, vec![0.2, 0.3, 0.4, 1.0]);
+    }
+
+    #[test]
+    fn solid_covers_photo() {
+        let tree = photo_tree(vec![photo_node(2), solid_node(3, [0.1, 0.2, 0.3], 100)]);
+        let mut frame = vec![0.9, 0.9, 0.9, 1.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &TreeInputs::default()).unwrap();
+        assert!((frame[0] - 0.1).abs() < 1e-5, "{frame:?}");
+        assert!((frame[1] - 0.2).abs() < 1e-5);
+        assert!((frame[2] - 0.3).abs() < 1e-5);
+        assert!((frame[3] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn half_opacity_solid_blends_with_photo() {
+        let tree = photo_tree(vec![photo_node(2), solid_node(3, [0.0, 0.0, 0.0], 50)]);
+        let mut frame = vec![0.8, 0.8, 0.8, 1.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &TreeInputs::default()).unwrap();
+        assert!((frame[0] - 0.4).abs() < 1e-5, "{frame:?}");
+    }
+
+    #[test]
+    fn group_opacity_does_not_leak_occluded_sibling() {
+        // 组内两片互相遮挡；组不透明度 50%，重叠处由上方片与组外背景混合，
+        // 不透出组内被遮挡的下方片。
+        let mut group = LayerNode {
+            id: 3,
+            name: "group".into(),
+            kind: LayerKind::Group,
+            visible: true,
+            locked: false,
+            opacity: 50,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: vec![
+                solid_node(4, [0.0, 0.0, 0.0], 100),
+                solid_node(5, [1.0, 1.0, 1.0], 50),
+            ],
+        };
+        // 当前照片作黑底；组内合成黑底上半透明白 → 0.5。
+        let tree = photo_tree(vec![photo_node(2), group.clone()]);
+        let mut frame = vec![0.0, 0.0, 0.0, 1.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &TreeInputs::default()).unwrap();
+        // 组内结果 0.5，组不透明度 50% 与组外黑底混合 → 0.25，不透出组内黑底之外的东西。
+        assert!((frame[0] - 0.25).abs() < 1e-5, "group={frame:?}");
+        group.opacity = 100;
+        let tree2 = photo_tree(vec![photo_node(2), group]);
+        let mut frame2 = vec![0.0, 0.0, 0.0, 1.0];
+        compose_tree_on_o_grid(&mut frame2, 1, 1, &tree2, &TreeInputs::default()).unwrap();
+        assert!((frame2[0] - 0.5).abs() < 1e-5, "group full={frame2:?}");
+    }
+
+    #[test]
+    fn clip_stays_within_bottom_contour() {
+        // 底层半透明 0.4，满覆盖纹理剪贴其上 → 只改变底层内部颜色，alpha 不变。
+        let bottom = solid_node(3, [0.2, 0.2, 0.2], 100);
+        // 用蒙版场把底层 alpha 调到 0.4。
+        let tree = photo_tree(vec![bottom, {
+            let mut clip = solid_node(4, [0.8, 0.8, 0.8], 100);
+            clip.clip_to = Some(3);
+            clip
+        }]);
+        let inputs = TreeInputs {
+            masks: vec![NodeMask {
+                node_id: 3,
+                coverage: vec![0.4],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut frame = vec![0.0, 0.0, 0.0, 0.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &inputs).unwrap();
+        // 底层 alpha 0.4，纹理被剪贴到 0.4；叠到透明底 → alpha 0.4，颜色接近纹理。
+        assert!((frame[3] - 0.4).abs() < 1e-5, "alpha={}", frame[3]);
+        assert!((frame[0] - 0.8).abs() < 1e-5, "rgb={frame:?}");
+    }
+
+    #[test]
+    fn effect_field_writes_back_without_alpha_change() {
+        let mut adjusted = photo_node(3);
+        adjusted.children.push(LayerNode {
+            id: 4,
+            name: "adjust".into(),
+            kind: LayerKind::Adjustment(crate::AdjustmentParams {
+                exposure_ev: 0.3,
+                ..crate::AdjustmentParams::default()
+            }),
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: Vec::new(),
+        });
+        let tree = photo_tree(vec![adjusted]);
+        let inputs = TreeInputs {
+            fields: vec![NodeField {
+                node_id: 4,
+                coverage: vec![0.5],
+                processed: vec![[1.0, 1.0, 1.0]],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut frame = vec![0.0, 0.0, 0.0, 1.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &inputs).unwrap();
+        // 正常模式：0 + 0.5·(1−0) = 0.5；alpha 不变。
+        assert!((frame[0] - 0.5).abs() < 1e-5, "rgb={frame:?}");
+        assert!((frame[3] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bad_field_length_rejected() {
+        let tree = photo_tree(vec![photo_node(2)]);
+        let inputs = TreeInputs {
+            fields: vec![NodeField {
+                node_id: 9,
+                coverage: vec![],
+                processed: vec![],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut frame = vec![0.0, 0.0, 0.0, 1.0];
+        assert_eq!(
+            compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &inputs),
+            Err("layer_eval.field_length")
+        );
+    }
+}

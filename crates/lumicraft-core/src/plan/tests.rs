@@ -47,6 +47,7 @@ fn snapshot(kind: SourceKind, pairs: &[(&str, f32)]) -> ImagingSnapshot {
     ImagingSnapshot {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
@@ -1336,6 +1337,7 @@ fn v3_07_frame_extras_version_labels_and_schema() {
     let base = ImagingSnapshot {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         versions: ImageVersions {
             engine: crate::ENGINE_VERSION.to_string(),
             ..snap.versions.clone()
@@ -1345,6 +1347,7 @@ fn v3_07_frame_extras_version_labels_and_schema() {
     let tagged = ImagingSnapshot {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         versions: ImageVersions {
             engine: FRAME_EXTRAS_ENGINE_VERSION.to_string(),
             ..snap.versions.clone()
@@ -1360,6 +1363,7 @@ fn v3_07_neutral_frame_extras_normalizes_away() {
     let doc = crate::EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: Some(FrameExtras::default()),
         light_color: None,
         ..Default::default()
@@ -1474,4 +1478,101 @@ fn v321_photo_blur_steps_only_when_effective_and_in_order() {
         motion: None,
     });
     assert!(!s.steps().contains(&PlanStep::DepthOfField));
+}
+
+// ===== V3-22：图层合成树版本组与成像身份 =====
+
+#[test]
+fn v322_layer_composition_version_group() {
+    let group = ImageVersions {
+        engine: crate::LAYER_COMPOSITION_ENGINE_VERSION.into(),
+        source_interpretation: "1".into(),
+        raw_mapping: None,
+        codec_policy: "2".into(),
+    };
+    assert!(group.is_supported_group());
+    assert!(group.accepts_document_schema(crate::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION));
+    // 旧 schema 不被新引擎接受，不混搭。
+    assert!(!group.accepts_document_schema(crate::PHOTO_BLUR_DOCUMENT_SCHEMA_VERSION));
+    // HDR 解释后缀配新引擎也可读（合成可含 HDR 素材）。
+    let hdr = ImageVersions {
+        source_interpretation: "1:hdr-pq".into(),
+        ..group.clone()
+    };
+    assert!(hdr.is_supported_group());
+}
+
+#[test]
+fn v322_layer_composition_engine_normalized_in_imaging_id() {
+    let mut base = snapshot(SourceKind::Ordinary, &[]);
+    base.versions.engine = crate::LAYER_COMPOSITION_ENGINE_VERSION.into();
+    let mut tree = crate::LayerComposition::new();
+    tree.root.children.push(crate::LayerNode {
+        id: 2,
+        name: "人物".into(),
+        kind: crate::LayerKind::Photo(crate::PhotoSource::CurrentPhoto {
+            instance: false,
+            subject_cutout: false,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: crate::LayerBlendMode::Normal,
+        transform: crate::NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    assert!(tree.validate().is_ok());
+    let with_tree = {
+        let mut s = base.clone();
+        s.layer_composition = Some(tree);
+        s
+    };
+    // 引擎标签归一到基础语义：只换标签、不带树 → 成像身份不变。
+    assert_eq!(base.imaging_id(), {
+        let mut plain = snapshot(SourceKind::Ordinary, &[]);
+        plain.versions.engine = crate::LAYER_COMPOSITION_ENGINE_VERSION.into();
+        plain.imaging_id()
+    });
+    // 带非空树 → 成像身份改变；停用树不改变。
+    assert_ne!(base.imaging_id(), with_tree.imaging_id());
+    let mut disabled = with_tree.clone();
+    disabled.layer_composition.as_mut().unwrap().enabled = false;
+    assert_eq!(base.imaging_id(), disabled.imaging_id());
+}
+
+#[test]
+fn v322_document_derives_schema_v26() {
+    use crate::EditDocument;
+    let mut tree = crate::LayerComposition::new();
+    tree.root.children.push(crate::LayerNode {
+        id: 2,
+        name: "照片".into(),
+        kind: crate::LayerKind::Photo(crate::PhotoSource::CurrentPhoto {
+            instance: false,
+            subject_cutout: false,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: crate::LayerBlendMode::Normal,
+        transform: crate::NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    let doc = EditDocument::default().with_layer_composition(Some(tree));
+    assert_eq!(
+        doc.effective_schema(),
+        crate::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION
+    );
+    assert_eq!(doc.schema, crate::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION);
+    let versions = versions().for_document(&doc);
+    assert!(versions.accepts_document_schema(doc.schema));
+    assert!(doc.validate((100, 100), SourceKind::Ordinary).is_ok());
 }

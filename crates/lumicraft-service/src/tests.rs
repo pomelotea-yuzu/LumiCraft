@@ -794,6 +794,7 @@ mod c31_tiled_tests {
         ImagingSnapshot {
             creative_style: None,
             photo_blur: None,
+            layer_composition: None,
             frame_extras: None,
             light_color: None,
             manual_masks: None,
@@ -1674,6 +1675,7 @@ fn v304_position_bound_edits_detected() {
     let doc = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         repair_spots: vec![lumicraft_core::RepairSpot::new(
@@ -1688,6 +1690,7 @@ fn v304_position_bound_edits_detected() {
     let doc = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         local_regions: vec![LocalRegion::linear(
@@ -1704,6 +1707,7 @@ fn v304_position_bound_edits_detected() {
     let doc = EditDocument {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         crop: Some(lumicraft_core::CropRect {

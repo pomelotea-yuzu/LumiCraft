@@ -299,6 +299,7 @@ fn auto_region_signature_tracks_inversion_and_stroke_polarity() {
     let snapshot = ImagingSnapshot {
         creative_style: None,
         photo_blur: None,
+        layer_composition: None,
         frame_extras: None,
         light_color: None,
         manual_masks: None,
