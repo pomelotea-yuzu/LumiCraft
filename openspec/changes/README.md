@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-（无）
+- [V3-23 · 排版、边框与个人模板](2026-12-21-build-photo-layouts-and-templates/proposal.md) · 从空白、照片、组图或模板进入排版，编辑画框、摄影边框、文字与拍摄信息，输出整幅或按组序逐张套版。已完成[独立审阅与修订](2026-12-21-build-photo-layouts-and-templates/review.md)，待实施。
 
 ## 已归档
 
