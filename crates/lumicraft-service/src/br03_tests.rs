@@ -891,6 +891,8 @@ fn br03_01_rotated_fit_matches_independent_weighting_then_original_sampling() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     let target = RenderTarget::Fit {
         width: viewport().width,

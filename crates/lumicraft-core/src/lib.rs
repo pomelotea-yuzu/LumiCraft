@@ -119,8 +119,9 @@ pub use document::{
 pub use exec::{
     Composition, ExecError, LensSharedFrame, band_from_lens_frame, execute, execute_composed,
     execute_full_band, execute_full_band_with_stages, execute_plan, execute_plan_with_cancel,
-    execute_plan_with_stages, execute_warp_fit, produce_lens_shared_frame, target_extent,
-    target_temp_bytes, warp_fit_work, warp_source_stage_bytes, warp_source_window,
+    execute_plan_with_stages, execute_warp_fit, produce_lens_shared_frame,
+    produce_photo_blur_shared_frame, target_extent, target_temp_bytes, warp_fit_work,
+    warp_source_stage_bytes, warp_source_window,
 };
 pub use exposure::{DoubleExposure, ExposureAudit, ExposurePlan, ExposureStep};
 pub use external::{
@@ -191,8 +192,8 @@ pub use light_color_patch::{LightColorPatchParts, keys as light_color_keys};
 pub use local::{
     AutoStroke, BrushStroke, LOCAL_ADJUSTMENT_KEYS, LocalOps, LocalRegion, MAX_BRUSH_RADIUS,
     MAX_LOCAL_POINTS, MAX_LOCAL_REGIONS, MAX_LOCAL_STROKES, MAX_STROKE_POINTS, MIN_BRUSH_RADIUS,
-    RegionGeometry, RegionId, SubjectCutout, compose_strokes, linear_weight, radial_weight,
-    validate_regions,
+    RegionGeometry, RegionId, SubjectCutout, compose_strokes, compose_strokes_from, linear_weight,
+    radial_weight, validate_regions,
 };
 pub use lut::{
     LOCAL_LUT_CANONICAL_TAG, LOCAL_LUT_CANONICAL_VERSION, LOCAL_LUT_INTERPRETATION,
@@ -238,7 +239,8 @@ pub use photo_blur::{
     in_unit,
 };
 pub use photo_blur_ops::{
-    DofFields, DofParams, MotionFields, MotionParams, apply_depth_of_field, apply_motion_blur,
+    DofFields, DofParams, MotionFields, MotionParams, PhotoBlurOps, apply_depth_of_field,
+    apply_motion_blur,
 };
 pub use pipeline::{Effect, Pipeline, RenderCtx};
 pub use plan::{

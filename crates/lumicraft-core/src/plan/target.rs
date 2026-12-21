@@ -524,6 +524,13 @@ impl RenderPlan {
             .is_some_and(crate::LensOps::is_effective)
     }
 
+    /// V3-21：是否有生效景深或动态模糊。与 `has_lens` 一样要求完整格共享帧生产者，
+    /// 导出分带据此在形变 Fit／块快路之前先生成一张完整 O 格帧再逐带取片。
+    #[must_use]
+    pub fn has_photo_blur(&self) -> bool {
+        self.recipe.photo_blur.is_some()
+    }
+
     /// Non-neutral visible photo-layer placement consumes an immutable O
     /// region. It cannot use a block computed for the unplaced photo.
     #[must_use]

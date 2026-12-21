@@ -416,6 +416,12 @@ pub struct Composition {
     pub effect_ops: Option<crate::EffectOps>,
     /// C21：随确切方案装配的镜头虚化算子；未生效时 `None`。
     pub lens: Option<crate::LensOps>,
+    /// V3-21：随确切方案派生的景深与动态模糊算子参数；无生效子项时 `None`。
+    /// 作用范围/保护覆盖对象由服务按引用求值成逐像素场，执行时一并传入。
+    pub photo_blur: Option<crate::PhotoBlurOps>,
+    /// V3-21：自动景深确认深度对象的栅格场（复用 `LensOps` 作为通用深度载体）。
+    /// 手工景深与仅动态模糊时为 `None`，不构造假深度。
+    pub photo_blur_depth: Option<crate::LensOps>,
 }
 
 impl Composition {
@@ -449,6 +455,8 @@ impl Composition {
             film: config.film().copied(),
             effect_ops: config.effect_ops().cloned(),
             lens: config.lens().cloned(),
+            photo_blur: config.photo_blur().cloned(),
+            photo_blur_depth: config.photo_blur_depth().cloned(),
         }
     }
 
@@ -695,6 +703,19 @@ pub fn execute_plan_with_cancel(
             cancel,
         );
     }
+    // V3-21：有生效景深或动态模糊时统一走完整 O 格生产者，两项在合成/胶片之前
+    // 顺序求值。新旧景深由文档校验互斥，这里 photo_blur 优先于旧 lens 分支之后。
+    if composition.photo_blur.is_some() {
+        return execute_photo_blur_plan(
+            plan,
+            input,
+            &composition,
+            max_pixels,
+            stages,
+            has_composition,
+            cancel,
+        );
+    }
     // C20（D3）/V3-20：有生效胶片或构图后光效时先于形变 Fit／合成整图分派，统一走完整 O 格生产者。
     if has_film || has_effects {
         return execute_film_plan(
@@ -874,6 +895,147 @@ pub(crate) fn execute_lens_plan(
             .map_err(ExecError::Composition)?;
     }
     // 5) 胶片 + 目标取样（统一尾部）。
+    sample_o_to_target(
+        o_frame,
+        &plan.target,
+        composition.film.as_ref(),
+        composition.effect_ops.as_ref(),
+    )
+}
+
+/// V3-21 · 完整 O 格生产者：景深 → 动态模糊 → 合成 → 胶片 → 目标取样。
+///
+/// 两份模糊都在照片层放置之前、完整照片格上顺序求值；手工景深与仅动态模糊不构造
+/// 假深度。自动景深用随方案绑定的深度栅格（复用 `photo_blur_depth`）。预览与导出
+/// 都消费这一个生产者，保证两项次序、尺度与透明语义只有一处。
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "与既有分派共用同源参数；两步求值+合成+尾部共用一个生产者，拆开反而破坏同源"
+)]
+fn execute_photo_blur_plan(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    composition: &Composition,
+    max_pixels: u64,
+    stages: Option<&SourceStages<'_>>,
+    has_composition: bool,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<WorkingImage, ExecError> {
+    let stopped = || cancel.is_some_and(|f| f());
+    if stopped() {
+        return Err(ExecError::Cancelled);
+    }
+    let ops = composition
+        .photo_blur
+        .as_ref()
+        .ok_or(ExecError::Composition("photo_blur.ops"))?;
+    // 1) 完整 O 格照片帧（与胶片/lens 路径同源，含主体裁切）。
+    let mut o_frame = {
+        let cut_input;
+        let input = if has_composition {
+            let binding = composition
+                .composition
+                .as_ref()
+                .ok_or(ExecError::Composition("photo_blur.layers"))?;
+            if let Some(subject) = binding.subject.as_ref() {
+                cut_input = {
+                    let mut copy = input.try_clone().map_err(|_| ExecError::Overflow)?;
+                    let pixels = input.width() as usize * input.height() as usize;
+                    let samples = copy.as_slice_mut();
+                    let width = input.width();
+                    for index in 0..pixels {
+                        let x = u32::try_from(index).unwrap_or(u32::MAX) % width;
+                        let y = u32::try_from(index).unwrap_or(u32::MAX) / width;
+                        samples[index * 4 + 3] =
+                            subject_cutout_mul(samples[index * 4 + 3], subject, x, y);
+                    }
+                    copy
+                };
+                &cut_input
+            } else {
+                input
+            }
+        } else {
+            input
+        };
+        execute_with(
+            input,
+            composition,
+            &RenderTarget::Full,
+            max_pixels,
+            SampleStage::of(plan.config()),
+            stages,
+        )?
+    };
+    let (ow, oh) = (o_frame.width(), o_frame.height());
+    if ow == 0 || oh == 0 {
+        return Err(ExecError::Composition("photo_blur.frame"));
+    }
+    let pixels = ow as usize * oh as usize;
+
+    // 2) 景深：自动来源时先把深度栅格采样到 O 格；手工来源用全 -1（保持清楚）。
+    if let Some(params) = ops.dof {
+        let mut depth = vec![-1.0f32; pixels];
+        if ops.needs_depth() {
+            let lens = composition
+                .photo_blur_depth
+                .as_ref()
+                .ok_or(ExecError::Composition("photo_blur.depth_missing"))?;
+            if !lens.is_effective() {
+                return Err(ExecError::Composition("photo_blur.depth_missing"));
+            }
+            for y in 0..oh as usize {
+                if y.is_multiple_of(64) && stopped() {
+                    return Err(ExecError::Cancelled);
+                }
+                for x in 0..ow as usize {
+                    let (gx, gy) = lens_grid_coord(lens, x, y, ow, oh);
+                    if let Some(d) = crate::sample_depth_grid(&lens.raster, lens.rect, gx, gy, 0.5)
+                    {
+                        depth[y * ow as usize + x] = d;
+                    }
+                }
+            }
+        }
+        let (weights, depth, range, protection) = ops.build_dof_fields(ow, oh, &depth);
+        let fields = crate::DofFields {
+            weights: &weights,
+            depth: &depth,
+            range: &range,
+            protection: &protection,
+        };
+        crate::apply_depth_of_field(o_frame.as_slice_mut(), ow, oh, &fields, &params)
+            .map_err(|_| ExecError::Composition("photo_blur.dof"))?;
+    }
+    if stopped() {
+        return Err(ExecError::Cancelled);
+    }
+
+    // 3) 动态模糊：范围/保护场按段求值，作用在全图或局部画入处。
+    if let Some(params) = ops.motion {
+        let (range, protection) = ops.build_motion_fields(ow, oh);
+        let fields = crate::MotionFields {
+            range: &range,
+            protection: &protection,
+        };
+        crate::apply_motion_blur(o_frame.as_slice_mut(), ow, oh, &fields, &params)
+            .map_err(|_| ExecError::Composition("photo_blur.motion"))?;
+    }
+    if stopped() {
+        return Err(ExecError::Cancelled);
+    }
+
+    // 4) O 格合成（可选）。
+    if has_composition {
+        let binding = composition
+            .composition
+            .as_ref()
+            .ok_or(ExecError::Composition("photo_blur.layers"))?;
+        crate::composition::compose_stack_on_o_grid(o_frame.as_slice_mut(), ow, oh, binding)
+            .map_err(ExecError::Composition)?;
+    }
+    // 5) 胶片 + 目标取样（统一尾部，与 lens/film 路径同源）。
     sample_o_to_target(
         o_frame,
         &plan.target,
@@ -1314,6 +1476,41 @@ pub fn produce_lens_shared_frame_with_cancel(
         .is_some_and(|b| !b.is_empty() && b.stack.enabled);
     crate::lens_metrics::produce_calls();
     let image = execute_lens_plan(
+        plan,
+        input,
+        &composition,
+        u64::MAX,
+        stages,
+        has_comp,
+        cancel,
+    )?;
+    Ok(LensSharedFrame { image })
+}
+
+/// V3-21 · 为一个生效景深/动态模糊方案生产一次完整 O 格成片帧。
+///
+/// 复用 [`LensSharedFrame`] 作为完整帧载体（与 lens 无关，只是"一次生产、逐带裁行"）。
+/// 导出循环先调它一次，再对返回帧逐带调 [`band_from_lens_frame`]，保证预览与出片
+/// 消费同一配方。
+///
+/// # Errors
+///
+/// 无生效模糊、尺寸非法、预算不足或后端执行失败。
+pub fn produce_photo_blur_shared_frame(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    stages: Option<&SourceStages<'_>>,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<LensSharedFrame, ExecError> {
+    let composition = Composition::of(plan);
+    if composition.photo_blur.is_none() {
+        return Err(ExecError::Composition("photo_blur_not_effective"));
+    }
+    let has_comp = composition
+        .composition
+        .as_ref()
+        .is_some_and(|b| !b.is_empty() && b.stack.enabled);
+    let image = execute_photo_blur_plan(
         plan,
         input,
         &composition,

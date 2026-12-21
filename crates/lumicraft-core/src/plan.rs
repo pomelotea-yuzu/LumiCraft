@@ -1820,6 +1820,10 @@ pub struct ImageRecipe {
     pub(crate) effect_ops: Option<crate::EffectOps>,
     /// C21：随确切方案装配的镜头虚化算子（深度栅格 + 焦点/强度）；生效时才装配。
     pub(crate) lens: Option<crate::LensOps>,
+    /// V3-21：从确认段派生的景深与动态模糊算子参数；无生效子项时 `None`。
+    pub(crate) photo_blur: Option<crate::PhotoBlurOps>,
+    /// V3-21：自动景深的确认深度栅格（复用 `LensOps` 载体）；手工/仅动态为 `None`。
+    pub(crate) photo_blur_depth: Option<crate::LensOps>,
     #[cfg(test)]
     probe: Option<f32>,
 }

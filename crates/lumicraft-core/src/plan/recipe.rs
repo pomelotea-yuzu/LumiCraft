@@ -648,6 +648,13 @@ impl ImageRecipe {
             color_ops,
             effect_ops,
             lens: lens.cloned(),
+            // V3-21：从确认段派生算子参数；不引入新绑定，覆盖对象由服务按引用求值。
+            photo_blur: snapshot
+                .photo_blur
+                .as_ref()
+                .and_then(crate::PhotoBlurOps::from_segment),
+            // 自动景深的深度栅格绑定在窄编译入口装配；此处默认无（手工/动态不构造假深度）。
+            photo_blur_depth: None,
             #[cfg(test)]
             probe: snapshot.synthetic_probe,
         })
@@ -925,6 +932,18 @@ impl ImageRecipe {
     #[must_use]
     pub const fn lens(&self) -> Option<&crate::LensOps> {
         self.lens.as_ref()
+    }
+
+    /// V3-21：从确认段派生的景深与动态模糊算子；无生效子项时为 `None`。
+    #[must_use]
+    pub const fn photo_blur(&self) -> Option<&crate::PhotoBlurOps> {
+        self.photo_blur.as_ref()
+    }
+
+    /// V3-21：自动景深的确认深度栅格；手工/仅动态时为 `None`。
+    #[must_use]
+    pub const fn photo_blur_depth(&self) -> Option<&crate::LensOps> {
+        self.photo_blur_depth.as_ref()
     }
 
     #[cfg(test)]

@@ -25,6 +25,12 @@ struct LeasedLensFrame {
     _grant: LensResultWork,
 }
 
+/// V3-21：是否需要完整 O 格共享帧（C21 散景或 V3-21 景深/动态模糊）。
+/// 两者都要求先一次生产完整成片帧，再逐带取行，保证预览/出片同源。
+fn needs_shared_frame(plan: &RenderPlan) -> bool {
+    plan.has_lens() || plan.has_photo_blur()
+}
+
 /// Encoding reads either lazily produced original rows or a fully materialized lens frame.
 /// The second variant cannot borrow the developed source or its source-stage auxiliaries.
 enum ExportBands<'a> {
@@ -874,8 +880,8 @@ impl EditorService {
             let active_warp = plan.recipe().has_effective_warp();
             let lens_stages =
                 SourceStages::of(&plan, &working.image).map(|stages| stages.with_cancel(&stop_now));
-            if plan.has_lens() {
-                // C33 T06：限长边冻结出片先生产一次共享散景帧（形变作照片前缀、
+            if needs_shared_frame(&plan) {
+                // C33 T06 / V3-21：限长边冻结出片先生产一次共享成片帧（形变作照片前缀、
                 // 含 Fit 目标取样），编码器只逐行取；不得直落 render_warp_fit 旧快路。
                 let (lens_frame, receipt) = self.lens_frame_for(
                     &plan,
@@ -1021,7 +1027,7 @@ impl EditorService {
         bytes: &crate::VerifiedBytes,
         plan: &RenderPlan,
     ) -> Result<(Arc<crate::CachedImage>, Option<LensWork>), ServiceError> {
-        if !plan.has_lens() {
+        if !needs_shared_frame(plan) {
             return Ok((self.working_for(source, bytes, plan)?, None));
         }
         let target = plan.output_extent(lumicraft_core::Extent::new(
@@ -1055,7 +1061,7 @@ impl EditorService {
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Option<LeasedLensFrame>, Option<LensReceipt>), ServiceError> {
         let Some(allowance) = allowance else {
-            if plan.has_lens() {
+            if needs_shared_frame(plan) {
                 return Err(ServiceError::Fault("lens.missing_work_grant"));
             }
             let receipt = trace
@@ -1064,12 +1070,22 @@ impl EditorService {
         };
         let ((frame, core), work) = allowance.execute(|| {
             let (frame, core) = LensTrace::capture(trace.as_ref(), || {
-                lumicraft_core::exec::produce_lens_shared_frame_with_cancel(
-                    plan,
-                    working,
-                    stages,
-                    Some(cancel),
-                )
+                if plan.has_photo_blur() {
+                    // V3-21：景深/动态模糊走完整格生产者，与预览同源；beat 不落旧 lens 后端。
+                    lumicraft_core::exec::produce_photo_blur_shared_frame(
+                        plan,
+                        working,
+                        stages,
+                        Some(cancel),
+                    )
+                } else {
+                    lumicraft_core::exec::produce_lens_shared_frame_with_cancel(
+                        plan,
+                        working,
+                        stages,
+                        Some(cancel),
+                    )
+                }
             });
             Ok::<_, ServiceError>((frame?, core))
         })?;
@@ -1126,7 +1142,7 @@ impl EditorService {
         let (width, height) = size;
         let start = Self::band_rows(width).min(height).max(1);
         let warp = plan.recipe().has_effective_warp();
-        let placed_bands = plan.placed_photo() && !plan.has_lens();
+        let placed_bands = plan.placed_photo() && !needs_shared_frame(plan);
         if !warp && !placed_bands {
             return Ok((start, None));
         }

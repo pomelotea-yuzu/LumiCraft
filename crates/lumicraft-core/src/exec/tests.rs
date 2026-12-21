@@ -478,6 +478,8 @@ fn crop_defines_the_composed_grid_and_region_maps_back_to_source() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     let full = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
     assert_eq!((full.width(), full.height()), (5, 4), "成片尺寸 = 裁剪宽高");
@@ -546,6 +548,8 @@ fn crop_outside_the_working_image_is_refused() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     assert!(matches!(
         execute_composed(&src, &composition, &RenderTarget::Full, ALL),
@@ -581,6 +585,8 @@ fn local_gain_follows_source_coordinates_and_leaves_alpha_alone() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
     for x in 0..10 {
@@ -620,6 +626,8 @@ fn migrated_single_gradient_matches_the_independent_legacy_reference() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     let out = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
     for y in 0..src.height() {
@@ -667,6 +675,8 @@ fn crop_does_not_move_the_gradient_field() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     let big = Composition {
         frame_extras: None,
@@ -691,6 +701,8 @@ fn crop_does_not_move_the_gradient_field() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     let a = execute_composed(&src, &small, &RenderTarget::Full, ALL).unwrap();
     let b = execute_composed(&src, &big, &RenderTarget::Full, ALL).unwrap();
@@ -731,6 +743,8 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     let fit = execute_composed(
         &src,
@@ -771,6 +785,8 @@ fn fit_resamples_the_cropped_frame_only_and_keeps_no_upscale_rule() {
             film: None,
             effect_ops: None,
             lens: None,
+            photo_blur: None,
+            photo_blur_depth: None,
             person: None,
         },
         &RenderTarget::Fit {
@@ -816,6 +832,8 @@ fn uniform_field_with_gain_stays_exact_after_scaling() {
             film: None,
             effect_ops: None,
             lens: None,
+            photo_blur: None,
+            photo_blur_depth: None,
             person: None,
         },
         &RenderTarget::Fit {
@@ -887,6 +905,8 @@ fn budget_is_checked_against_the_cropped_extent() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     // 裁后只有 16 像素：按成片网格判预算，而不是按源 1600 像素
     assert!(execute_composed(&src, &composition, &RenderTarget::Full, 16).is_ok());
@@ -1083,6 +1103,8 @@ fn fit_matches_independent_linear_area_reference_with_alpha_and_gradient() {
             film: None,
             effect_ops: None,
             lens: None,
+            photo_blur: None,
+            photo_blur_depth: None,
             person: None,
         },
         &RenderTarget::Fit {
@@ -2437,6 +2459,8 @@ fn v303_scaled_target_translates_cropped_region_to_source() {
         film: None,
         effect_ops: None,
         lens: None,
+        photo_blur: None,
+        photo_blur_depth: None,
     };
     let full = execute_composed(&src, &composition, &RenderTarget::Full, ALL).unwrap();
     let region = PixelRegion {
@@ -2642,4 +2666,118 @@ fn v312_single_sampled_repair_bypasses_zero_copy_fast_path() {
     // 足迹外逐点不变
     let outside = out.pixel(17, 20).unwrap();
     assert!((outside[0] - 0.9).abs() < 1e-6, "足迹外不得改动");
+}
+
+#[test]
+fn v321_motion_blur_executes_through_shared_plan_and_changes_pixels() {
+    use crate::photo_blur::{MotionBlurItem, PhotoBlurSegment};
+
+    // 一张中间有亮点的图，水平方向拖影应把亮点沿 X 拉开。
+    let (w, h) = (48u32, 24u32);
+    let mut src = solid(w, h, [0.02, 0.02, 0.02, 1.0]);
+    let cx = w / 2;
+    let cy = h / 2;
+    src.set_pixel(cx, cy, [1.0, 1.0, 1.0, 1.0]);
+    let before = src.as_slice().to_vec();
+
+    let mut motion = MotionBlurItem::initial();
+    motion.enabled = true;
+    motion.mode = crate::MotionMode::Directional;
+    motion.angle_degrees = 0.0;
+    motion.length = 600; // 短边的 60%
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.photo_blur = Some(PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: None,
+        motion: Some(motion),
+    });
+
+    let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    assert!(plan.recipe().steps().contains(&PlanStep::MotionBlur));
+    let out = execute_plan(&plan, &src, ALL).unwrap();
+
+    // 亮点被摊薄：中心变暗；水平邻域被点亮；竖直邻域基本不变。
+    let center = (cy as usize * w as usize + cx as usize) * 4;
+    let right = (cy as usize * w as usize + (cx + 4) as usize) * 4;
+    let above = ((cy - 4) as usize * w as usize + cx as usize) * 4;
+    assert!(out.as_slice()[center] < before[center], "亮点中心应被摊薄");
+    assert!(out.as_slice()[right] > 0.02, "水平方向应出现拖影");
+    assert!(
+        out.as_slice()[right] > out.as_slice()[above] * 3.0,
+        "水平拖影应明显强于竖直: right={} above={}",
+        out.as_slice()[right],
+        out.as_slice()[above]
+    );
+    // alpha 保持。
+    assert_eq!(out.as_slice()[center + 3], 1.0);
+}
+
+#[test]
+fn v321_no_depth_needed_for_manual_dof_and_motion_route() {
+    use crate::photo_blur::{DepthOfFieldItem, MotionBlurItem, PhotoBlurSegment};
+
+    let mut dof = DepthOfFieldItem::manual_initial();
+    dof.enabled = true;
+    dof.foreground_strength = 0;
+    dof.background_strength = 80;
+    let mut motion = MotionBlurItem::initial();
+    motion.enabled = true;
+    motion.length = 300;
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.photo_blur = Some(PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: Some(dof),
+        motion: Some(motion),
+    });
+    let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    assert!(plan.recipe().steps().contains(&PlanStep::DepthOfField));
+    assert!(plan.recipe().steps().contains(&PlanStep::MotionBlur));
+    assert!(!plan.recipe().photo_blur().unwrap().needs_depth());
+    // 手工景深 + 动态模糊无需深度对象即可执行。
+    let src = asymmetric(32, 24);
+    let out = execute_plan(&plan, &src, ALL).unwrap();
+    assert_eq!((out.width(), out.height()), (32, 24));
+}
+
+#[test]
+fn v321_shared_frame_matches_preview_for_export_same_source() {
+    // 预览（execute_plan Full）与导出共享帧（produce_photo_blur_shared_frame）
+    // 必须逐字节一致：同一配方、同一生产者、同一顺序。
+    use crate::photo_blur::{MotionBlurItem, PhotoBlurSegment};
+
+    let mut motion = MotionBlurItem::initial();
+    motion.enabled = true;
+    motion.angle_degrees = 30.0;
+    motion.length = 400;
+    motion.falloff = 300;
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.photo_blur = Some(PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: None,
+        motion: Some(motion),
+    });
+    let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    assert!(plan.has_photo_blur());
+    let src = asymmetric(40, 30);
+
+    let preview = execute_plan(&plan, &src, ALL).unwrap();
+    let shared = produce_photo_blur_shared_frame(&plan, &src, None, None).unwrap();
+    assert_eq!(shared.width(), preview.width());
+    assert_eq!(shared.height(), preview.height());
+    assert_eq!(
+        shared.as_slice(),
+        preview.as_slice(),
+        "导出共享帧须与预览逐字节一致"
+    );
+
+    // 逐带裁行也来自同一帧，拼接后与整帧一致。
+    let band = band_from_lens_frame(&shared, 5, 7).unwrap();
+    assert_eq!((band.width(), band.height()), (40, 7));
+    for y in 0..7 {
+        for x in 0..40 {
+            let a = band.pixel(x, y).unwrap();
+            let b = preview.pixel(x, y + 5).unwrap();
+            assert_eq!(a, b);
+        }
+    }
 }

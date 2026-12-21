@@ -22,12 +22,265 @@
     clippy::too_many_lines,
     clippy::missing_errors_doc,
     clippy::chunks_exact_to_as_chunks,
-    reason = "格点/半径/采样换算由有界 P 格钳制，热循环内不分配，集中在本模块"
+    clippy::struct_excessive_bools,
+    reason = "格点/半径/采样换算由有界 P 格钳制，热循环内不分配；快路判定布尔集中在本模块"
 )]
 
 use core::f32::consts::PI;
 
-use crate::photo_blur::{BokehShape, MotionMode, PhotoBlurError};
+use crate::photo_blur::{BokehShape, MotionMode, PhotoBlurError, PhotoBlurSegment};
+
+/// 自动景深在深度 `d` 处的基础 `(近侧, 远侧)` 虚化权重（设计 §3）。
+///
+/// 远端 `a=focus−far_width`、近端 `b=focus+near_width`（`a≤b`）；`d` 在区间内清晰，
+/// 近侧按 `d−b`、远侧按 `a−d` 从零平滑增长，`transition` 决定到达全量的深度差；
+/// `transition=0` 用明确内外判定。无有效深度（`d<0`）返回 `(0,0)` 保持清楚。
+#[must_use]
+pub fn auto_dof_weights(
+    d: f32,
+    focus: f32,
+    far_width: f32,
+    near_width: f32,
+    transition: f32,
+) -> (f32, f32) {
+    if d < 0.0 {
+        return (0.0, 0.0);
+    }
+    let a = focus - far_width;
+    let b = focus + near_width;
+    let near = if d <= b {
+        0.0
+    } else if transition <= 0.0 {
+        1.0
+    } else {
+        smoothstep01(0.0, transition, d - b)
+    };
+    let far = if d >= a {
+        0.0
+    } else if transition <= 0.0 {
+        1.0
+    } else {
+        smoothstep01(0.0, transition, a - d)
+    };
+    (near, far)
+}
+
+/// 从确认段派生的可执行算子参数（不含外部覆盖对象本体）。
+///
+/// 作用范围/保护若在段里引用了覆盖对象，由服务层按引用求值成逐像素场后传入；
+/// 本结构只携带段内参数与"是否全图无保护"的判定，供执行分派决定是否走直通快路。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhotoBlurOps {
+    /// 确认段的克隆，供执行层构造逐像素场（深度区间、笔迹、范围/保护）。
+    pub segment: PhotoBlurSegment,
+    pub dof: Option<DofParams>,
+    pub motion: Option<MotionParams>,
+    /// 景深是否自动来源（需要深度对象场）。
+    pub dof_needs_depth: bool,
+    /// 景深作用范围是否全图且无覆盖副本/补擦（可直接用常数场）。
+    pub dof_range_whole: bool,
+    pub dof_protection_whole: bool,
+    /// 动态模糊作用范围是否全图且无覆盖副本/补擦。
+    pub motion_range_whole: bool,
+    pub motion_protection_whole: bool,
+}
+
+impl PhotoBlurOps {
+    /// 从段派生算子参数；无生效子项时返回 `None`。
+    #[must_use]
+    pub fn from_segment(segment: &PhotoBlurSegment) -> Option<Self> {
+        let dof = segment.depth.as_ref().and_then(|d| {
+            if !d.is_effective() {
+                return None;
+            }
+            Some((
+                DofParams {
+                    bokeh_shape: d.bokeh_shape,
+                    foreground: f32::from(d.foreground_strength) / 100.0,
+                    background: f32::from(d.background_strength) / 100.0,
+                },
+                d.needs_depth(),
+                !d.range.is_constrained(),
+                !d.protection.is_constrained(),
+            ))
+        });
+        let motion = segment.motion.as_ref().and_then(|m| {
+            if !m.is_effective() {
+                return None;
+            }
+            Some((
+                MotionParams {
+                    mode: m.mode,
+                    angle_degrees: m.angle_degrees,
+                    center_x: m.center_x,
+                    center_y: m.center_y,
+                    length: f32::from(m.length) / crate::BLUR_TICKS as f32,
+                    falloff: f32::from(m.falloff) / crate::BLUR_TICKS as f32,
+                },
+                !m.range.is_constrained(),
+                !m.protection.is_constrained(),
+            ))
+        });
+        if dof.is_none() && motion.is_none() {
+            return None;
+        }
+        let (dof_params, dof_needs_depth, dof_range_whole, dof_protection_whole) = match dof {
+            Some(v) => (Some(v.0), v.1, v.2, v.3),
+            None => (None, false, true, true),
+        };
+        let (motion_params, motion_range_whole, motion_protection_whole) = match motion {
+            Some(v) => (Some(v.0), v.1, v.2),
+            None => (None, true, true),
+        };
+        Some(Self {
+            segment: segment.clone(),
+            dof: dof_params,
+            motion: motion_params,
+            dof_needs_depth,
+            dof_range_whole,
+            dof_protection_whole,
+            motion_range_whole,
+            motion_protection_whole,
+        })
+    }
+
+    /// 是否需要深度对象场（自动景深且生效）。
+    #[must_use]
+    pub const fn needs_depth(&self) -> bool {
+        self.dof_needs_depth
+    }
+
+    /// 构造景深四分量场（SoA）。
+    ///
+    /// `depth` 是与 O 格同尺寸的已采样深度场（`<0` 无效）。`weights` 每像素
+    /// `[auto_fg, auto_bg, manual_fg, manual_bg]`。自动分量由深度区间算基础权重；
+    /// 手工分量由有序修正笔迹按落笔顺序混合，坐标取归一化画面位置（首版 P=O）。
+    /// 作用范围与保护：全图时为常数 1 / 0；局部补擦按笔刷求值，无覆盖对象时成立。
+    #[must_use]
+    pub fn build_dof_fields(
+        &self,
+        width: u32,
+        height: u32,
+        depth: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        use crate::photo_blur::CorrectionKind;
+        let (w, h) = (width as usize, height as usize);
+        let pixels = w * h;
+        let mut weights = vec![0.0f32; pixels * 4];
+        let mut range = vec![1.0f32; pixels];
+        let mut protection = vec![0.0f32; pixels];
+        let Some(dof) = self.segment.depth.as_ref() else {
+            return (weights, depth.to_vec(), range, protection);
+        };
+        let auto = dof.source == crate::DepthSource::Auto;
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let nx = (x as f32 + 0.5) / width as f32;
+                let ny = (y as f32 + 0.5) / height as f32;
+                let base = if auto {
+                    auto_dof_weights(
+                        depth.get(i).copied().unwrap_or(-1.0),
+                        dof.focus_depth,
+                        dof.far_width,
+                        dof.near_width,
+                        dof.transition,
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                // 手工分量：从 (0,0) 起按序混合；擦除以当前基础判断为目标。
+                let mut manual = (0.0f32, 0.0f32);
+                for correction in &dof.corrections {
+                    let cover = crate::compose_strokes(
+                        std::slice::from_ref(&correction.stroke),
+                        nx * width as f32,
+                        ny * height as f32,
+                    );
+                    let erase_target = if correction.kind == CorrectionKind::Erase {
+                        base
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    manual = apply_correction(manual, cover, correction.kind, erase_target);
+                }
+                weights[i * 4] = base.0;
+                weights[i * 4 + 1] = base.1;
+                weights[i * 4 + 2] = manual.0;
+                weights[i * 4 + 3] = manual.1;
+                // 范围/保护的全图初值；局部补擦按笔刷求值（无覆盖对象时成立）。
+                if dof.range.mode == crate::CoverageMode::Local {
+                    let mut cover = 0.0f32;
+                    for stroke in &dof.range.refine.strokes {
+                        cover = crate::compose_strokes_from(
+                            cover,
+                            std::slice::from_ref(stroke),
+                            nx * width as f32,
+                            ny * height as f32,
+                        );
+                    }
+                    range[i] = cover;
+                }
+                if dof.protection.mode == crate::CoverageMode::Local {
+                    let mut cover = 0.0f32;
+                    for stroke in &dof.protection.refine.strokes {
+                        cover = crate::compose_strokes_from(
+                            cover,
+                            std::slice::from_ref(stroke),
+                            nx * width as f32,
+                            ny * height as f32,
+                        );
+                    }
+                    protection[i] = cover;
+                }
+            }
+        }
+        (weights, depth.to_vec(), range, protection)
+    }
+
+    /// 构造动态模糊范围/保护场；全图为常数 1/0，局部补擦按笔刷求值。
+    #[must_use]
+    pub fn build_motion_fields(&self, width: u32, height: u32) -> (Vec<f32>, Vec<f32>) {
+        let (w, h) = (width as usize, height as usize);
+        let mut range = vec![1.0f32; w * h];
+        let mut protection = vec![0.0f32; w * h];
+        let Some(motion) = self.segment.motion.as_ref() else {
+            return (range, protection);
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                if motion.range.mode == crate::CoverageMode::Local {
+                    let mut cover = 0.0f32;
+                    for stroke in &motion.range.refine.strokes {
+                        cover = crate::compose_strokes_from(
+                            cover,
+                            std::slice::from_ref(stroke),
+                            px,
+                            py,
+                        );
+                    }
+                    range[i] = cover;
+                }
+                if motion.protection.mode == crate::CoverageMode::Local {
+                    let mut cover = 0.0f32;
+                    for stroke in &motion.protection.refine.strokes {
+                        cover = crate::compose_strokes_from(
+                            cover,
+                            std::slice::from_ref(stroke),
+                            px,
+                            py,
+                        );
+                    }
+                    protection[i] = cover;
+                }
+            }
+        }
+        (range, protection)
+    }
+}
 
 /// 景深求值所需的逐像素场（SoA，长度均为 `w*h`，`weights` 为 `w*h*4`）。
 ///
@@ -676,6 +929,60 @@ mod tests {
         apply_motion_blur(&mut src, w as u32, h as u32, &fields, &params).unwrap();
         assert_eq!(src[ring * 4], before[ring * 4], "全保护处保留原值");
         assert_eq!(src[(cy * w + cx) * 4], 0.0, "径向中心保持原值");
+    }
+
+    #[test]
+    fn ops_from_segment_and_whole_range_fast_path() {
+        use crate::photo_blur::{DepthOfFieldItem, MotionBlurItem, PhotoBlurSegment};
+        // 空段无算子。
+        assert!(PhotoBlurOps::from_segment(&PhotoBlurSegment::default()).is_none());
+
+        // 手工景深 + 动态模糊，全图无保护 → 走常数场快路，无需深度。
+        let mut dof = DepthOfFieldItem::manual_initial();
+        dof.enabled = true;
+        let mut motion = MotionBlurItem::initial();
+        motion.enabled = true;
+        motion.length = 200;
+        let seg = PhotoBlurSegment {
+            version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+            depth: Some(dof),
+            motion: Some(motion),
+        };
+        let ops = PhotoBlurOps::from_segment(&seg).unwrap();
+        assert!(ops.dof.is_some());
+        assert!(ops.motion.is_some());
+        assert!(!ops.needs_depth());
+        assert!(ops.dof_range_whole && ops.dof_protection_whole);
+        assert!(ops.motion_range_whole && ops.motion_protection_whole);
+
+        // 自动景深需要深度场。
+        let mut dof = DepthOfFieldItem::manual_initial();
+        dof.enabled = true;
+        dof.source = crate::DepthSource::Auto;
+        dof.depth_ref = Some(crate::DepthObjectRefV2 {
+            object_id: "obj".into(),
+            version: crate::DEPTH_OBJECT_VERSION_V2,
+            interpretation: crate::DEPTH_INTERPRETATION_V2,
+            model_signature: "m".into(),
+            source_hex: "a".into(),
+            develop_key: "b".into(),
+            source_width: 8,
+            source_height: 8,
+            rect: crate::CoverageRect {
+                x0: 0,
+                y0: 0,
+                x1: 8,
+                y1: 8,
+            },
+            content_hex: "c".into(),
+        });
+        let seg = PhotoBlurSegment {
+            version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+            depth: Some(dof),
+            motion: None,
+        };
+        let ops = PhotoBlurOps::from_segment(&seg).unwrap();
+        assert!(ops.needs_depth());
     }
 
     #[test]
