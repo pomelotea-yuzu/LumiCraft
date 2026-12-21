@@ -356,6 +356,50 @@ fn whitelist() -> BTreeMap<&'static str, TableShape> {
         "export_queue",
         shape(&["batch_id", "payload", "state", "created_at", "updated_at"]),
     );
+    // V3-23：排版作品／模板与历史。
+    m.insert(
+        "layout_asset",
+        shape(&[
+            "asset_id",
+            "kind",
+            "display_name",
+            "revision",
+            "revision_token",
+            "document_schema",
+            "engine",
+            "document",
+            "content_key",
+            "view_state",
+            "created_at",
+            "updated_at",
+        ]),
+    );
+    m.insert(
+        "layout_step",
+        shape(&[
+            "step_id",
+            "asset_id",
+            "ordinal",
+            "revision",
+            "document_schema",
+            "engine",
+            "document",
+            "content_key",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "layout_position",
+        shape(&[
+            "asset_id",
+            "current_step_id",
+            "undo_stack",
+            "redo_stack",
+            "next_step",
+            "revision",
+            "updated_at",
+        ]),
+    );
     m
 }
 
@@ -402,6 +446,8 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
         "photo_set_member_order",
         "photo_set_member_path",
         "photo_set_member_variant",
+        "layout_asset_kind",
+        "layout_step_order",
     ]
     .into_iter()
     .collect();
@@ -534,7 +580,12 @@ mod tests {
                  CREATE INDEX photo_set_member_variant ON photo_set_member (set_id, variant_id);
                  CREATE TABLE style_meta (kind TEXT NOT NULL, resource_id TEXT NOT NULL, favorite INTEGER NOT NULL DEFAULT 0, display_name TEXT NOT NULL DEFAULT '', source_note TEXT NOT NULL DEFAULT '', import_report TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (kind, resource_id));
                  CREATE TABLE sync_undo (batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
-                 CREATE TABLE export_queue (batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);"
+                 CREATE TABLE export_queue (batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE layout_asset (asset_id TEXT PRIMARY KEY, kind TEXT NOT NULL, display_name TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), revision_token TEXT NOT NULL DEFAULT '', document_schema INTEGER NOT NULL, engine TEXT NOT NULL, document TEXT NOT NULL, content_key TEXT NOT NULL, view_state TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE INDEX layout_asset_kind ON layout_asset (kind);
+                 CREATE TABLE layout_step (step_id TEXT NOT NULL, asset_id TEXT NOT NULL, ordinal INTEGER NOT NULL, revision INTEGER NOT NULL, document_schema INTEGER NOT NULL, engine TEXT NOT NULL, document TEXT NOT NULL, content_key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (asset_id, step_id));
+                 CREATE INDEX layout_step_order ON layout_step (asset_id, ordinal);
+                 CREATE TABLE layout_position (asset_id TEXT PRIMARY KEY, current_step_id TEXT NOT NULL, undo_stack TEXT NOT NULL, redo_stack TEXT NOT NULL, next_step INTEGER NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);"
             )
             .unwrap();
             conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)

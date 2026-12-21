@@ -44,9 +44,10 @@ pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// → C17 加美妆覆盖表升到 8 → C18 加确认主体／天空表升到 9
 /// → C27 加项目与成员表升到 10 → V3-02 加历史步骤／位置／保存点表升到 11
 /// → V3-05 加配对关系／共享标记／解除记录表升到 12
-/// → V3-06 加普通文件标记／撤回与命名组图表升到 13。
+/// → V3-06 加普通文件标记／撤回与命名组图表升到 13
+/// → V3-23 加排版作品／模板／历史表升到 14。
 /// 档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 13;
+pub const ARCHIVE_USER_VERSION: i32 = 14;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
@@ -113,6 +114,13 @@ mod batch_ops;
 pub(crate) use batch_ops::{BATCH_OPS_SCHEMA_SQL, QueueState, SyncWrite};
 pub use batch_ops::{
     ExportQueueRecord, QueueItem, QueueItemState, SyncUndoRecord, UndoAction, UndoEntry,
+};
+
+mod layout;
+pub(crate) use layout::LAYOUT_SCHEMA_SQL;
+pub use layout::{
+    LayoutAssetEntry, LayoutAssetKind, LayoutAssetRecord, LayoutHistoryPosition,
+    LayoutHistorySnapshot, LayoutStepRecord,
 };
 pub(crate) use variants::new_id;
 
@@ -649,6 +657,9 @@ impl Archive {
         // V3-11：固定范围对象表幂等补齐；新库与升级库都走到这里。
         conn.execute_batch(RANGE_SCHEMA_SQL)
             .map_err(|_| ArchiveError::Init("ensure_range_object"))?;
+        // V3-23：排版作品／模板／历史表幂等补齐；新库与升级库都走到这里。
+        conn.execute_batch(LAYOUT_SCHEMA_SQL)
+            .map_err(|_| ArchiveError::Init("ensure_layout"))?;
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|_| ArchiveError::Init("journal_mode"))?;

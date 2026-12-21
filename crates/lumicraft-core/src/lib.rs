@@ -44,6 +44,7 @@ pub use layer_composition_ops::{
     blend_channel, clip_writeback, defringe_rgba, effect_writeback, repair_accumulate,
     repair_processed_color, shadow_layer, soften_rgba, source_over_rgba,
 };
+pub mod layout_eval;
 pub mod lens_blur;
 pub mod lens_exec;
 pub mod lens_metrics;
@@ -60,6 +61,7 @@ pub mod op;
 pub mod param;
 pub mod photo_blur;
 pub mod photo_blur_ops;
+pub mod photo_layout;
 pub mod pipeline;
 pub mod plan;
 pub mod portrait;
@@ -77,6 +79,18 @@ pub mod vignette_defringe;
 pub mod warp;
 pub mod warp_metrics;
 pub mod work;
+
+pub use layout_eval::{
+    LayoutInputs, LayoutMaskField, LayoutNodeAsset, compose_layout, layout_mask_key, shape_key,
+    text_glyph_key,
+};
+pub use photo_layout::{
+    CanvasBackground, Caption, CaptionField, CaptionFieldValue, ExifFieldKind, FrameBorder,
+    FrameFit, FrameFraming, FrameTransform, LAYOUT_DOCUMENT_SCHEMA_VERSION, LAYOUT_ENGINE_VERSION,
+    LAYOUT_OPERATOR_VERSION, LAYOUT_TREE_VERSION, LayoutDocument, LayoutDocumentError,
+    LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, LinearRgb, MAX_LAYOUT_NODES,
+    PendingPhoto, PhotoBinding, ShapeContent, ShapeKind, TextAlign, TextContent,
+};
 
 pub use analysis::{
     ANALYSIS_SPEC_VERSION, AnalysisBinding, AnalysisError, AnalysisRequestKey,

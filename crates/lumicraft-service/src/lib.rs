@@ -71,6 +71,7 @@ pub mod frame_ledger;
 pub mod gesture;
 mod history_flow;
 pub mod layer_tree;
+mod layout_flow;
 /// V3-13 · 本机模型与离线能力的纯逻辑核心。
 pub mod local_models;
 /// V3-13 · 本机模型能力目录与候选身份的服务编排。
@@ -175,6 +176,7 @@ use save::{SaveQueue, SaveWorker};
 pub use scheduler::{Permit as TaskPermit, Priority as TaskPriority, Scheduler, TaskClass, TaskId};
 use sync::ActiveSync;
 
+pub use archive::LayoutAssetKind;
 pub use archive::LutQuery;
 pub use archive::{
     HeaderStatus, IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, SourceBinding,
@@ -200,6 +202,7 @@ pub use gesture::{
     CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,
     MAX_UNDO_HISTORY, RevisionRecord,
 };
+pub use layout_flow::{LayoutOpen, new_layout_asset_id, pending_from_binding};
 pub use ledger::{LedgerEvent, LedgerLog, LedgerPhase, OwnerKind as LedgerOwner};
 pub use lumicraft_core::{CropRect, GradientEnd, ImageVersions, LinearGradient, ParamScope};
 pub use lut::LutImport;

@@ -45,6 +45,8 @@ pub(crate) mod folder_reconnect;
 /// V3-02 · 版本内历史与命名保存点命令。
 pub(crate) mod history;
 pub(crate) mod layer_tree;
+/// V3-23 · 排版工作区命令。
+pub(crate) mod layout;
 /// C21 · 镜头虚化命令。
 pub(crate) mod lens;
 pub(crate) mod lut;

@@ -8,8 +8,8 @@ use super::{
 };
 use crate::archive::{
     AUTO_SCHEMA_SQL, BATCH_OPS_SCHEMA_SQL, CURATION_SCHEMA_SQL, DEPTH_SCHEMA_SQL,
-    HISTORY_SCHEMA_SQL, PAIRING_SCHEMA_SQL, PROJECT_SCHEMA_SQL, RANGE_SCHEMA_SQL,
-    STYLE_META_SCHEMA_SQL,
+    HISTORY_SCHEMA_SQL, LAYOUT_SCHEMA_SQL, PAIRING_SCHEMA_SQL, PROJECT_SCHEMA_SQL,
+    RANGE_SCHEMA_SQL, STYLE_META_SCHEMA_SQL,
 };
 use lumicraft_core::DOCUMENT_SCHEMA_VERSION;
 
@@ -91,6 +91,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_batch_ops"))?;
     conn.execute_batch(RANGE_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_range_object"))?;
+    conn.execute_batch(LAYOUT_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_layout"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -141,6 +143,9 @@ pub(crate) fn migrate_to_current(
     // V3-11：升级路径幂等补齐固定范围对象表。
     conn.execute_batch(RANGE_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("migrate_range_object"))?;
+    // V3-23：升级路径幂等补齐排版作品／模板／历史表。
+    conn.execute_batch(LAYOUT_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("migrate_layout"))?;
     Ok(())
 }
 
