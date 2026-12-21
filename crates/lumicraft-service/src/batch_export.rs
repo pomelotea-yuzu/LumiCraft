@@ -308,6 +308,8 @@ pub struct ExportTicket {
     pub composition: Option<crate::compositing::CompositionAttachment>,
     /// C21：接纳时冻结的确认深度；在办持租，退役与重试只认票内绑定。
     pub lens: Option<crate::lens::LensAttachment>,
+    /// V3-21：接纳时冻结的自动景深 v2 深度；在办持租，重试只认票内绑定。
+    pub photo_blur_depth: Option<crate::lens::PhotoBlurDepthAttachment>,
     /// 原确认槽：仅有效形变／美妆保留，退役重取不读取活态方案。
     pub warp_slot: Option<lumicraft_core::WarpSlot>,
     pub makeup_slot: Option<lumicraft_core::MakeupSlot>,
@@ -740,6 +742,7 @@ pub(crate) fn failed_ticket(
         auto: None,
         composition: None,
         lens: None,
+        photo_blur_depth: None,
         warp_slot: None,
         makeup_slot: None,
         format: req.format,

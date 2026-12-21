@@ -1283,13 +1283,17 @@ impl EditorService {
             // 不适用的段保留目标原值、不阻断其它已选改动；原因稳定码见 sync_segments。
             let _ = &segment_outcome.skips;
             if segment_outcome.changed {
-                let has_positioned_edits =
-                    merged.manual_masks.as_ref().is_some_and(|m| !m.is_empty())
+                let has_positioned_edits = merged.manual_masks.as_ref().is_some_and(|m| !m.is_empty())
                         || merged.sampled_repairs.is_some()
                         || !merged.local_regions.is_empty()
                         || !merged.repair_spots.is_empty()
                         || merged.warp.is_some()
-                        || merged.refine.is_some();
+                        || merged.refine.is_some()
+                        // V3-21：自动景深/修正笔迹/局部范围/径向中心会随畸变错位；
+                        // 仅全图方向拖影不受限（设计 §5.1）。
+                        || merged.photo_blur.as_ref().is_some_and(
+                            lumicraft_core::PhotoBlurSegment::has_positioned_edits,
+                        );
                 if has_positioned_edits {
                     let before_lens = merged
                         .raw_develop

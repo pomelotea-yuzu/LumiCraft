@@ -31,6 +31,12 @@ pub struct PhotoBlurDepthAttachment {
     pub(crate) _lease: Arc<BudgetLease>,
 }
 
+impl PartialEq for PhotoBlurDepthAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        self.ops == other.ops
+    }
+}
+
 impl PartialEq for LensAttachment {
     fn eq(&self, other: &Self) -> bool {
         self.ops == other.ops && self.policy == other.policy

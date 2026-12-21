@@ -678,6 +678,27 @@ impl PhotoBlurSegment {
             .is_some_and(DepthOfFieldItem::needs_depth)
     }
 
+    /// 是否含会因镜头畸变校正改变而错位的定位编辑（设计 §5.1）。
+    ///
+    /// 自动景深（焦点/深度按源图 S 定位）、任何景深修正笔迹、局部作用范围/保护、
+    /// 以及径向动态模糊（中心按画幅定位）都算定位编辑。仅"全图方向拖影"没有
+    /// 位置身份，不受畸变变更限制。
+    #[must_use]
+    pub fn has_positioned_edits(&self) -> bool {
+        let depth_positioned = self.depth.as_ref().is_some_and(|depth| {
+            depth.source == DepthSource::Auto
+                || !depth.corrections.is_empty()
+                || depth.range.is_constrained()
+                || depth.protection.is_constrained()
+        });
+        let motion_positioned = self.motion.as_ref().is_some_and(|motion| {
+            motion.mode == MotionMode::Radial
+                || motion.range.is_constrained()
+                || motion.protection.is_constrained()
+        });
+        depth_positioned || motion_positioned
+    }
+
     /// 内容身份：含停用保留值，完整进档，改动产生新修订。
     #[must_use]
     pub fn canonical(&self) -> Vec<String> {
@@ -1053,5 +1074,47 @@ mod tests {
         let back: EditDocument = serde_json::from_str(&json).unwrap();
         assert!(back.creative_style.is_some());
         assert!(back.photo_blur.is_some());
+    }
+}
+
+// ── 设计 §5.1 的三种同步目标：定位编辑判定 ────────────────────────────────
+#[cfg(test)]
+mod positioned_tests {
+    use super::*;
+
+    #[test]
+    fn positioned_edits_distinguish_three_targets() {
+        // 丙：只有全图方向拖影——没有位置身份，不受畸变限制。
+        let mut motion = MotionBlurItem::initial();
+        motion.enabled = true;
+        motion.angle_degrees = 30.0;
+        motion.length = 300;
+        let seg = PhotoBlurSegment {
+            version: PHOTO_BLUR_SEGMENT_VERSION,
+            depth: None,
+            motion: Some(motion),
+        };
+        assert!(!seg.has_positioned_edits(), "全图方向拖影不受限");
+
+        // 甲：自动景深（有焦点/深度）算定位编辑。
+        let mut dof = DepthOfFieldItem::manual_initial();
+        dof.source = DepthSource::Auto;
+        let seg = PhotoBlurSegment {
+            version: PHOTO_BLUR_SEGMENT_VERSION,
+            depth: Some(dof),
+            motion: None,
+        };
+        assert!(seg.has_positioned_edits(), "自动景深受畸变限制");
+
+        // 乙：仅停用拖影内保留手画保护（局部范围）也算定位编辑。
+        let mut motion = MotionBlurItem::initial();
+        motion.enabled = false;
+        motion.range.mode = CoverageMode::Local;
+        let seg = PhotoBlurSegment {
+            version: PHOTO_BLUR_SEGMENT_VERSION,
+            depth: None,
+            motion: Some(motion),
+        };
+        assert!(seg.has_positioned_edits(), "停用手画范围仍须保护对齐");
     }
 }

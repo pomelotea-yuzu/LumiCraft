@@ -1893,6 +1893,8 @@ impl EditorService {
         )?;
         // C21：接纳点核对并冻结确认深度；坏档/缺件明确拒绝，不产出降级成片。
         let lens = self.resolve_lens_attachment(&snapshot)?;
+        // V3-21：自动景深的 v2 深度对象随票冻结；坏档/缺件 fail closed。
+        let photo_blur_depth = self.resolve_photo_blur_depth(&snapshot)?;
         // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同身份。
         let ranges = crate::manual_mask_range::resolve_range_bindings(
             self,
@@ -1953,6 +1955,8 @@ impl EditorService {
                 gate.bind_composition(task.id, composition.clone());
                 // C21：深度附件同时挂到 gate 内的在办票与返回给调用方的副本。
                 gate.bind_lens(task.id, lens.clone());
+                // V3-21：自动景深深度随票移交，执行/重试不回查活态方案。
+                gate.bind_photo_blur_depth(task.id, photo_blur_depth.clone());
                 // V3-11：范围绑定随票移交，执行端不回查活态方案。
                 gate.bind_ranges(task.id, ranges.clone());
                 task.person = person;
@@ -1962,6 +1966,7 @@ impl EditorService {
                 task.auto = auto;
                 task.composition = composition;
                 task.lens = lens;
+                task.photo_blur_depth = photo_blur_depth;
                 task.ranges = ranges;
                 Ok(ExportStart::Accepted(task))
             }
@@ -4356,6 +4361,8 @@ pub struct FrozenExport {
     pub composition: Option<compositing::CompositionAttachment>,
     /// C21：票内已冻结的确认深度附件；执行与重取只认票内附件，不回查档库。
     pub lens: Option<lens::LensAttachment>,
+    /// V3-21：票内已冻结的自动景深 v2 深度附件；执行只认票内附件。
+    pub photo_blur_depth: Option<lens::PhotoBlurDepthAttachment>,
     pub source: SourceRef,
     pub path: PathBuf,
     pub plan_id: String,

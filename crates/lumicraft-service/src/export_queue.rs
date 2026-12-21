@@ -478,6 +478,8 @@ impl EditorService {
         let composition =
             self.resolve_composition_binding(&snapshot, auto_bindings, source.effective_size)?;
         let lens = self.resolve_lens_attachment(&snapshot)?;
+        // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed。
+        let photo_blur_depth = self.resolve_photo_blur_depth(&snapshot)?;
         let ranges = crate::manual_mask_range::resolve_range_bindings(
             self,
             &snapshot,
@@ -523,6 +525,7 @@ impl EditorService {
             auto,
             composition,
             lens,
+            photo_blur_depth,
             warp_slot,
             makeup_slot,
             format,

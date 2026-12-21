@@ -136,6 +136,8 @@ pub struct ExportTask {
     pub composition: Option<crate::compositing::CompositionAttachment>,
     /// C21：入场时冻结的确认深度附件；执行与重试只认票内附件，不回查档库。
     pub lens: Option<crate::lens::LensAttachment>,
+    /// V3-21：入场时冻结的自动景深 v2 深度附件；执行与重试只认票内附件。
+    pub photo_blur_depth: Option<crate::lens::PhotoBlurDepthAttachment>,
     /// V3-11：入场时冻结的固定范围对象；执行只认票内绑定，与接纳端同身份。
     pub ranges: Vec<lumicraft_core::RangeBinding>,
 }
@@ -231,10 +233,24 @@ impl ExportGate {
             auto: None,
             composition: None,
             lens: None,
+            photo_blur_depth: None,
             ranges: Vec::new(),
         };
         self.in_flight = Some(task.clone());
         ExportStart::Accepted(task)
+    }
+
+    /// V3-21：由服务在计划编译后挂上自动景深的 v2 深度附件；只按任务 ID 匹配。
+    pub fn bind_photo_blur_depth(
+        &mut self,
+        id: u64,
+        depth: Option<crate::lens::PhotoBlurDepthAttachment>,
+    ) {
+        if let Some(task) = self.in_flight.as_mut()
+            && task.id == id
+        {
+            task.photo_blur_depth = depth;
+        }
     }
 
     /// 由服务在计划编译后挂上确认人物附件；只按任务 ID 匹配。

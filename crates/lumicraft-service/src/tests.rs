@@ -1350,6 +1350,7 @@ mod c31_tiled_tests {
             auto: None,
             composition: None,
             lens: None,
+            photo_blur_depth: None,
             snapshot: snapshot.clone(),
             inputs: Vec::new(),
             local_lut: None,

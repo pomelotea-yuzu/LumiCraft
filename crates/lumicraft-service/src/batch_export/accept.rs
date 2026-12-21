@@ -348,6 +348,14 @@ impl EditorService {
                     continue;
                 }
             };
+            // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed，不派工。
+            let photo_blur_depth = match self.resolve_photo_blur_depth(&snapshot) {
+                Ok(depth) => depth,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同身份。
             let ranges = match crate::manual_mask_range::resolve_range_bindings(
                 self,
@@ -405,6 +413,7 @@ impl EditorService {
                 auto,
                 composition,
                 lens,
+                photo_blur_depth,
                 makeup_slot: makeup_slot.clone(),
                 format: req.format,
                 size: req.size,
@@ -899,6 +908,14 @@ impl EditorService {
                     continue;
                 }
             };
+            // V3-21：自动景深 v2 深度随票冻结；坏档 fail closed，不派工。
+            let photo_blur_depth = match self.resolve_photo_blur_depth(&snapshot) {
+                Ok(depth) => depth,
+                Err(error) => {
+                    tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                    continue;
+                }
+            };
             // V3-11：固定范围对象随确切方案解析；坏对象 fail closed，与执行端同身份。
             let ranges = match crate::manual_mask_range::resolve_range_bindings(
                 self,
@@ -956,6 +973,7 @@ impl EditorService {
                 composition,
                 auto,
                 lens,
+                photo_blur_depth,
                 makeup_slot: prepared.document.makeup,
                 format: req.format,
                 size: req.size,

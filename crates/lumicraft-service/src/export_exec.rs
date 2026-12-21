@@ -525,6 +525,12 @@ impl EditorService {
                 &task.ranges,
             )?
         };
+        // V3-21：用票内冻结的自动景深深度装配执行配方（不改计划身份）。
+        let plan = plan.with_photo_blur_depth(
+            task.photo_blur_depth
+                .as_ref()
+                .map(|attachment| attachment.ops.clone()),
+        );
         if plan.plan_id != task.plan_id {
             return Err(ServiceError::Stale("plan"));
         }
@@ -791,6 +797,9 @@ impl EditorService {
                 &ranges,
             )?
         };
+        // V3-21：用冻结票内的自动景深深度装配执行配方（不改计划身份）。
+        let plan =
+            plan.with_photo_blur_depth(frozen.photo_blur_depth.as_ref().map(|a| a.ops.clone()));
         if plan.plan_id != frozen.plan_id {
             return Err(ServiceError::Stale("plan"));
         }

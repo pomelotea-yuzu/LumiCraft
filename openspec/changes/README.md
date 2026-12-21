@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-21 · 景深与动态模糊](2026-12-21-refine-depth-of-field-and-motion-blur/proposal.md) · 查看深度并点焦，手工修正前后景、保护清晰区域。没有深度也能局部虚化，方向与径向拖影可独立调整。[设计](2026-12-21-refine-depth-of-field-and-motion-blur/design.md) · [任务](2026-12-21-refine-depth-of-field-and-motion-blur/tasks.md) · [审阅](2026-12-21-refine-depth-of-field-and-motion-blur/review.md)
+（暂无）
 
 ## 已归档
+
+- [V3-21 · 景深与动态模糊](archive/2026-12-21-refine-depth-of-field-and-motion-blur/proposal.md) · 查看深度并点焦，手工修正前后景、保护清晰区域。没有深度也能局部虚化，方向与径向拖影可独立调整。新段 schema v25 / engine 0.27.0，预览与出片逐字节同源。全量 check 绿（539 node + Rust + clippy + fmt + hygiene）。真机 GUI 逐项走查、按住对照（不增历史）、笔迹/保护画布交互与 Metal 专用算子未在本轮完成，如实标注见[任务](archive/2026-12-21-refine-depth-of-field-and-motion-blur/tasks.md)。
 
 - [V3-20 · 参考调色与创意风格](archive/2026-12-20-match-reference-colors-and-apply-creative-styles/proposal.md) · 并排看只读参考图、取色，按需本机匹配明暗/色调/饱和度并逐项采用；补齐可换序调色（渐变映射/双色调/选择性留色/分区染色/胶片色调）与固定序光效（褪色/暗角/光斑/漏光/局部光照/柔焦/辉光/颗粒）。新段 schema v24 / engine 0.26.0，预览与出片同源；v6 按项补丁与预设/同步复用，生效范围纳入出片依赖。全量 check 绿（534 node + Rust + clippy + fmt + hygiene）；真机 GUI 走查、控件完整 DOM 接线、逐像素皮肤保护与故障注入未做，如实标注见[任务](archive/2026-12-20-match-reference-colors-and-apply-creative-styles/tasks.md#实际覆盖与限制如实标注)。
 - [V3-19 · 单张 HDR](archive/2026-12-20-deliver-single-photo-hdr/proposal.md) · 支持 PQ HEIC 和 Apple／ISO 增益图读取、按版本编辑超白高光与切换 HDR／SDR。桌面已走通 HDR HEIC 导出并独立确认 10 位 BT.2100 PQ；ISO JPEG／HEIC 阶梯、HDR 转 SDR 局部与 PNG 回读、重开续跑已核对。原生 EDR 帧已接入，实机桌面本次呈现 SDR 模拟。详见[任务](archive/2026-12-20-deliver-single-photo-hdr/tasks.md#归档后补完与复测)。

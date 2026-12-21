@@ -498,6 +498,8 @@ impl EditorService {
         let _composition =
             self.resolve_composition_binding(&snapshot, bindings, source.effective_size)?;
         let _lens = self.resolve_lens_attachment(&snapshot)?;
+        // V3-21：自动景深的 v2 深度对象须随预检解析；缺对象 fail closed 并标出受影响行。
+        let _photo_blur_depth = self.resolve_photo_blur_depth(&snapshot)?;
         let ranges = crate::manual_mask_range::resolve_range_bindings(
             self,
             &snapshot,

@@ -283,6 +283,8 @@ impl EditorService {
         )?;
         // C21：终态重试从原票快照重取确认深度；缺件/不等价在此拒绝，不读活态方案。
         let retry_lens = self.resolve_lens_attachment(&original.0.snapshot)?;
+        // V3-21：自动景深 v2 深度从原票快照重取；缺件/不等价在此拒绝。
+        let retry_photo_blur_depth = self.resolve_photo_blur_depth(&original.0.snapshot)?;
         // V3-11：固定范围对象随冻结票解析；坏对象 fail closed，与接纳端同身份。
         let retry_ranges = crate::manual_mask_range::resolve_range_bindings(
             self,
@@ -368,6 +370,7 @@ impl EditorService {
             auto: retry_auto,
             composition: retry_composition,
             lens: retry_lens,
+            photo_blur_depth: retry_photo_blur_depth,
             warp_slot: constraint.warp_slot,
             makeup_slot: constraint.makeup_slot,
             format: constraint.format,
@@ -525,6 +528,7 @@ impl EditorService {
                 auto: ticket.auto.clone(),
                 composition: ticket.composition.clone(),
                 lens: ticket.lens.clone(),
+                photo_blur_depth: ticket.photo_blur_depth.clone(),
                 source: ticket.source.clone(),
                 path: ticket.path.clone(),
                 plan_id: ticket.plan_id.clone(),
