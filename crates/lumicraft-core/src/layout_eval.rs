@@ -398,6 +398,14 @@ fn draw_frame(
     }
     let radius = (border.radius_permille as f32 / 1000.0) * fw.min(fh) / 2.0;
 
+    // 需要新解释的编辑（旋转/翻转）：按外框变换的逆映射采样，保留同一取景口径。
+    if transform.angle_millideg != 0 || transform.flip_h || transform.flip_v {
+        draw_frame_transformed(
+            out, w, h, transform, framing, border, asset, mask, scale_x, scale_y,
+        );
+        return;
+    }
+
     for py in y0.max(0)..y1.min(h as i32) {
         for px in x0.max(0)..x1.min(w as i32) {
             let idx = (py as usize * w as usize + px as usize) * SAMPLES;
@@ -438,6 +446,77 @@ fn draw_frame(
         draw_stroke(
             out, w, h, left, top, fw, fh, outer, radius, stroke_w, stroke,
         );
+    }
+}
+
+/// 带外框旋转/翻转的画框求值：把目标像素反投到框内坐标，再走同一取景采样。
+///
+/// 输入为设计像素画布坐标，围绕框中心做逆旋转与逆翻转；落在框外返回透明。
+#[allow(clippy::too_many_arguments)]
+fn draw_frame_transformed(
+    out: &mut [f32],
+    w: u32,
+    h: u32,
+    transform: &FrameTransform,
+    framing: &FrameFraming,
+    border: &FrameBorder,
+    asset: &LayoutNodeAsset,
+    mask: Option<&LayoutMaskField>,
+    scale_x: f32,
+    scale_y: f32,
+) {
+    let cx = (transform.x as f32 + transform.width as f32 / 2.0) * scale_x;
+    let cy = (transform.y as f32 + transform.height as f32 / 2.0) * scale_y;
+    let fw = transform.width as f32 * scale_x;
+    let fh = transform.height as f32 * scale_y;
+    let outer = (border.outer_pad_permille as f32 / 1000.0) * fw.min(fh);
+    let inner = (border.inner_pad_permille as f32 / 1000.0) * fw.min(fh);
+    let half_w = fw / 2.0 - outer - inner;
+    let half_h = fh / 2.0 - outer - inner;
+    if half_w <= 0.0 || half_h <= 0.0 {
+        return;
+    }
+    let rad = -(transform.angle_millideg as f32 / 1000.0) * std::f32::consts::PI / 180.0;
+    let (cos, sin) = (rad.cos(), rad.sin());
+    // 旋转后的包围盒。
+    let extent = (half_w * cos.abs() + half_h * sin.abs()).ceil() as i32;
+    let extent_y = (half_w * sin.abs() + half_h * cos.abs()).ceil() as i32;
+    let min_x = (cx - extent as f32).floor() as i32;
+    let max_x = (cx + extent as f32).ceil() as i32;
+    let min_y = (cy - extent_y as f32).floor() as i32;
+    let max_y = (cy + extent_y as f32).ceil() as i32;
+    for py in min_y.max(0)..max_y.min(h as i32) {
+        for px in min_x.max(0)..max_x.min(w as i32) {
+            let dx = px as f32 + 0.5 - cx;
+            let dy = py as f32 + 0.5 - cy;
+            // 逆旋转到框局部坐标。
+            let lx = dx * cos - dy * sin;
+            let ly = dx * sin + dy * cos;
+            let lx = if transform.flip_h { -lx } else { lx };
+            let ly = if transform.flip_v { -ly } else { ly };
+            if lx < -half_w || lx > half_w || ly < -half_h || ly > half_h {
+                continue;
+            }
+            let u = (lx + half_w) / (2.0 * half_w);
+            let v = (ly + half_h) / (2.0 * half_h);
+            let sample = sample_cover(
+                asset,
+                u,
+                v,
+                framing.fit,
+                framing.scale_percent,
+                framing.center_x_permille,
+                framing.center_y_permille,
+            );
+            let idx = (py as usize * w as usize + px as usize) * SAMPLES;
+            if let Some(mask) = mask {
+                let mut sample = sample;
+                sample[3] *= mask.coverage[idx / SAMPLES].clamp(0.0, 1.0);
+                over(out, py as usize * w as usize + px as usize, sample, 1.0);
+            } else {
+                over(out, py as usize * w as usize + px as usize, sample, 1.0);
+            }
+        }
     }
 }
 
@@ -782,6 +861,50 @@ mod tests {
             compose_layout(&mut out, 2, 2, &doc, &inputs),
             Err("layout_eval.asset_shape")
         );
+    }
+
+    #[test]
+    fn rotated_frame_samples_within_canvas() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        doc.root.children.push(LayoutNode {
+            node_id: 2,
+            name: "旋转框".to_string(),
+            kind: LayoutNodeKind::Frame {
+                framing: FrameFraming::default(),
+                border: FrameBorder::default(),
+                binding: Some(crate::PhotoBinding {
+                    content_id: "a".to_string(),
+                    variant_id: String::new(),
+                    revision: 1,
+                    crop_width: 40,
+                    crop_height: 40,
+                    input_interpretation: "40:40".to_string(),
+                    imaging_deps: "d".to_string(),
+                }),
+                mask: None,
+            },
+            transform: FrameTransform {
+                x: 25,
+                y: 25,
+                width: 50,
+                height: 50,
+                angle_millideg: 45000, // 45°
+                ..FrameTransform::default()
+            },
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        let inputs = LayoutInputs {
+            assets: vec![solid_asset(2, 40, 40, [0.0, 1.0, 0.0, 1.0])],
+            masks: Vec::new(),
+        };
+        let mut out = vec![0.0; 100 * 100 * SAMPLES];
+        compose_layout(&mut out, 100, 100, &doc, &inputs).unwrap();
+        // 旋转后中心仍在框中心，应渲染出照片；四角（画布角）保持透明。
+        let center = ((50 * 100 + 50) * SAMPLES) as usize;
+        assert!(out[center + 1] > 0.9, "旋转框中心渲染出照片");
+        assert_eq!(out[3], 0.0, "画布角保持透明");
     }
 
     #[test]

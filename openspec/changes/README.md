@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-24 · 拼图与跨格切片](2026-12-21-build-collages-and-slice-exports/proposal.md) · 在排版工作区创建规则网格、自由拼贴和跨格前景，按确认的边界与手动顺序导出整幅或 SDR 切片。
+（暂无活动提案）
 
 ## 已归档
+
+- [V3-24 · 拼图与跨格切片](archive/2026-12-21-build-collages-and-slice-exports/proposal.md) · 在排版工作区创建规则网格、自由拼贴和跨格前景，按确认的边界与手动顺序导出整幅或 SDR 切片。独立排版文档升 schema v2 / engine 0.30.0，兼容 V3-23 v1 原样读取；接通画布撤销重做、稳定待放项与网格、自由拼贴手势、跨格前景共享映射求值、整数切片几何与逐像素拼回、出片计划与手动调序、排版工作票冻结分派与续跑。行为规范合入 [摄影排版工作区](../specs/photo-layout-workspace/spec.md)、[个人模板与批量套版](../specs/photo-layout-templates/spec.md) 与 [可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量 check 绿（648 node + Rust + clippy + fmt + hygiene）；真机 GUI 全流程与真实照片端到端、Finder 拖放、分割线拖拽控件、来源局部往返按钮、字形栅格 BLOB 落盘与发布中断文件核对对话框未覆盖，如实标注见[任务](archive/2026-12-21-build-collages-and-slice-exports/tasks.md)。
 
 - [V3-23 · 排版、边框与个人模板](archive/2026-12-21-build-photo-layouts-and-templates/proposal.md) · 从空白、照片、组图或模板进入排版，编辑画框、摄影边框、文字与拍摄信息，输出整幅或按组序逐张套版。独立排版文档 schema v1 / engine 0.29.0，与照片编辑文档彼此独立。行为规范合入 [摄影排版工作区](../specs/photo-layout-workspace/spec.md)、[个人模板与批量套版](../specs/photo-layout-templates/spec.md)，并增补 [可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量 check 绿（含 623 node + Rust + clippy + fmt + hygiene）；文档/存档/求值/编码、画框一步编辑（取景与换片）、Core Text 字形真机装配、模板派生清理、行 ID 贯穿队列、EXIF 题签装配与工作区带入已取证，真机 GUI 冒烟走通新建/加框/加文字/取景/清空绑定主路径。Finder 拖放、画布命中区拖拽、缺字回退 UI、排版行进照片专用队列执行分派与真实素材逐项走查未接通，如实标注见[任务](archive/2026-12-21-build-photo-layouts-and-templates/tasks.md)。
 
