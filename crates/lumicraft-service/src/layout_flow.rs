@@ -360,6 +360,54 @@ impl EditorService {
         Ok((revision, node_id))
     }
 
+    /// 在作品里加入一个空照片框（供空白建版后手动加框/模板占位）。
+    ///
+    /// 空框只在编辑态提示，不入成片；绑定后可再取出景。
+    ///
+    /// # Errors
+    /// 作品修订过期、文档非法或写盘失败时返回稳定错误。
+    pub fn layout_add_empty_frame(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        display_name: &str,
+    ) -> Result<(u64, u64), ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        let node_id = next_node_id(&document);
+        document.root.children.push(LayoutNode {
+            node_id,
+            name: format!("照片框 {node_id}"),
+            kind: LayoutNodeKind::Frame {
+                framing: FrameFraming::default(),
+                border: lumicraft_core::FrameBorder::default(),
+                binding: None,
+                mask: None,
+            },
+            transform: FrameTransform::default(),
+            visible: true,
+            locked: false,
+            children: Vec::new(),
+        });
+        document
+            .validate()
+            .map_err(|_| ServiceError::Fault("layout.frame_invalid"))?;
+        let revision = archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))?;
+        Ok((revision, node_id))
+    }
+
     /// 把一条待放照片加入作品的待放栏（顺序 = 组图确认顺序或选片可见顺序）。
     ///
     /// # Errors
@@ -498,6 +546,28 @@ mod tests {
         assert_eq!(rev, 3);
         let opened = service.layout_open(&created.asset_id).unwrap();
         assert_eq!(opened.document.pending.len(), 1);
+    }
+
+    #[test]
+    fn add_empty_frame_then_bind() {
+        let (_dir, service) = service_with_archive("empty-frame");
+        let created = service.layout_create_blank(800, 600, "作品").unwrap();
+        let (rev, node) = service
+            .layout_add_empty_frame(&created.asset_id, 1, "作品")
+            .unwrap();
+        assert_eq!(rev, 2);
+        let opened = service.layout_open(&created.asset_id).unwrap();
+        let frame = opened.document.root.children[0].clone();
+        match &frame.kind {
+            LayoutNodeKind::Frame { binding, .. } => assert!(binding.is_none()),
+            _ => panic!(),
+        }
+        // 空框不入成片由 layout_eval 保证；随后可从正式来源填绑定。
+        let (rev2, node2) = service
+            .layout_add_frame(&created.asset_id, 2, sample_binding("src"), "作品")
+            .unwrap();
+        assert_eq!(rev2, 3);
+        assert_ne!(node, node2);
     }
 
     #[test]

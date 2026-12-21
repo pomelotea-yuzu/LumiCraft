@@ -397,6 +397,7 @@ impl EditorService {
             };
             tickets.push(ExportTicket {
                 photo_id: entry.photo_id.clone(),
+                row_id: None,
                 path: entry.path.clone(),
                 source,
                 binding,
@@ -437,6 +438,7 @@ impl EditorService {
                 .iter()
                 .map(|ticket| BatchItem {
                     photo_id: ticket.photo_id.clone(),
+                    row_id: ticket.row_id.clone(),
                     state: match &ticket.prepare_failure {
                         Some(reason) => BatchItemState::Failed {
                             reason: reason.clone(),
@@ -955,6 +957,7 @@ impl EditorService {
             let target_path = req.target_dir.join(&file_name);
             tickets.push(ExportTicket {
                 photo_id: entry.photo_id.clone(),
+                row_id: None,
                 path: entry.path.clone(),
                 source: crate::SourceRef {
                     input_profile: prepared.document.input_profile,
@@ -999,6 +1002,7 @@ impl EditorService {
                 .iter()
                 .map(|ticket| BatchItem {
                     photo_id: ticket.photo_id.clone(),
+                    row_id: ticket.row_id.clone(),
                     state: match &ticket.prepare_failure {
                         Some(reason) => BatchItemState::Failed {
                             reason: reason.clone(),

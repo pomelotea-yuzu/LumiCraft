@@ -747,6 +747,7 @@ pub fn run() {
             production::layout::prod_layout_commit,
             production::layout::prod_layout_add_frame,
             production::layout::prod_layout_add_pending,
+            production::layout::prod_layout_add_empty_frame,
             production::layout::prod_layout_freeze_current,
             production::layout::prod_layout_touch_view,
             production::layout::prod_layout_delete,

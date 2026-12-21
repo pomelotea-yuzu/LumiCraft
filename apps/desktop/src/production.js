@@ -191,6 +191,9 @@ import { createWorkspaceView } from "./workspace_view.js";
 import { createPairView, resolveEditTarget } from "./pairing_view.js";
 // V3-06 · 筛选、标记、比较、组图
 import { createCurationWorkspace } from "./curation_workspace.js";
+// V3-23 · 排版工作区
+import { createLayoutPanel } from "./layout_panel.js";
+import { serializeView } from "./layout_workspace.js";
 import { createModelDialogController } from "./model_dialog_controller.js";
 import {
   createFrameProbe,
@@ -2028,6 +2031,91 @@ function clearError() {
 
 function status(text) {
   statusEl.textContent = text;
+}
+
+// V3-23 · 排版面板。命令只收发版式意图与稳定 ID，迟到回执由状态机丢弃。
+const layoutPanel = createLayoutPanel({ invoke, status, fail });
+const layoutPanelEl = document.getElementById("layout-panel");
+const layoutStatusEl = document.getElementById("layout-status");
+const layoutCurrentEl = document.getElementById("layout-current");
+function layoutStatus(text) {
+  layoutStatusEl.textContent = text;
+  status(text);
+}
+function layoutRenderCurrent() {
+  const s = layoutPanel.state;
+  layoutCurrentEl.textContent = s.assetId
+    ? `${s.displayName || "未命名"} · 修订 ${s.revision}${s.dirty ? " · 有未提交改动" : ""}`
+    : "尚未新建或打开作品";
+}
+function layoutRenderLists() {
+  const build = (list, kind) => {
+    list.replaceChildren();
+    for (const entry of layoutPanel.listCache()[kind]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.setAttribute("role", "listitem");
+      btn.textContent = entry.displayName || entry.assetId;
+      btn.addEventListener("click", () => {
+        void layoutPanel.open(entry.assetId).then((doc) => {
+          if (doc) layoutRenderCurrent();
+        });
+      });
+      list.appendChild(btn);
+    }
+  };
+  build(document.getElementById("layout-work-list"), "work");
+  build(document.getElementById("layout-template-list"), "template");
+}
+
+function openLayoutPanel() {
+  layoutPanelEl.hidden = false;
+  document.body.dataset.layout = "1";
+  document.getElementById("ws-layout").setAttribute("aria-pressed", "true");
+  layoutRenderCurrent();
+  void layoutPanel.refreshList("work").then(layoutRenderLists);
+  void layoutPanel.refreshList("template").then(layoutRenderLists);
+}
+function closeLayoutPanel() {
+  layoutPanelEl.hidden = true;
+  delete document.body.dataset.layout;
+  document.getElementById("ws-layout").setAttribute("aria-pressed", "false");
+  document.getElementById("ws-edit").focus();
+}
+
+function wireLayoutPanel() {
+  document.getElementById("layout-close").addEventListener("click", closeLayoutPanel);
+  document.getElementById("layout-new").addEventListener("click", () => {
+    const width = Math.max(1, Number(document.getElementById("layout-width").value) || 1920);
+    const height = Math.max(1, Number(document.getElementById("layout-height").value) || 1080);
+    void layoutPanel.createBlank(width, height, `排版 ${new Date().toLocaleDateString()}`).then((doc) => {
+      if (doc) {
+        layoutRenderCurrent();
+        layoutStatus(`已新建 ${width}×${height} 画布`);
+        void layoutPanel.refreshList("work").then(layoutRenderLists);
+      }
+    });
+  });
+  document.getElementById("layout-open").addEventListener("click", () => {
+    const first = layoutPanel.listCache().work[0];
+    if (first) void layoutPanel.open(first.assetId).then((doc) => { if (doc) layoutRenderCurrent(); });
+    else layoutStatus("还没有排版作品，请先新建空白");
+  });
+  document.getElementById("layout-add-frame").addEventListener("click", () => {
+    void layoutPanel.addFrame().then((ok) => {
+      if (ok) layoutRenderCurrent();
+      else layoutStatus("先新建或打开一件作品");
+    });
+  });
+  document.getElementById("layout-save-template").addEventListener("click", () => {
+    const name = window.prompt("模板名称", "我的摄影边框");
+    if (!name) return;
+    void layoutPanel.saveTemplate(name).then(() => layoutRenderCurrent());
+  });
+  document.getElementById("layout-canvas").addEventListener("wheel", (event) => {
+    if (!layoutPanel.state.assetId) return;
+    void layoutPanel.touchView(serializeView(layoutPanel.state, { zoom: event.deltaY > 0 ? 1 : 2 }));
+  }, { passive: true });
 }
 
 const current = () => state.draft ?? state.doc;
@@ -7073,6 +7161,7 @@ bindDesktopShell(document, {
     else document.getElementById("open-folder").click();
   },
   onSelectEditor: () => { if (state.gridOpen) returnToEditor(); },
+  onSelectLayout: openLayoutPanel,
   onThemeChange: () => {
     showHistogram({ histogram: state.lastHistogram });
     scheduleViewportRefresh();
@@ -7080,6 +7169,7 @@ bindDesktopShell(document, {
   onDirectJpeg: comparison.viewDirectJpeg,
 });
 toolNavigation.bind();
+wireLayoutPanel();
 createToolFinder({
   document, openTopLayer, closeTopLayer, locateTool, status, fail,
   readPanelModel: () => state.panelModel,

@@ -31,7 +31,7 @@ impl EditorService {
                 if let Some(item) = batch
                     .items
                     .iter_mut()
-                    .find(|item| item.photo_id == photo_id)
+                    .find(|item| item.identity() == photo_id)
                 {
                     item.state = BatchItemState::Failed {
                         reason: error.stable_code(),
@@ -45,6 +45,7 @@ impl EditorService {
                         .iter()
                         .map(|ticket| RetiredTicket {
                             photo_id: ticket.photo_id.clone(),
+                            row_id: ticket.row_id.clone(),
                             path: ticket.path.clone(),
                             source: ticket.source.clone(),
                             binding: ticket.binding.clone(),
@@ -73,7 +74,7 @@ impl EditorService {
                     for retained in active.retained_tickets.iter().cloned() {
                         if !rollback_tickets
                             .iter()
-                            .any(|t| t.photo_id == retained.photo_id)
+                            .any(|t| t.identity() == retained.identity())
                         {
                             rollback_tickets.push(retained);
                         }
@@ -122,7 +123,7 @@ impl EditorService {
                 .batch
                 .items
                 .iter()
-                .find(|i| i.photo_id == photo_id)
+                .find(|i| i.identity() == photo_id)
                 .ok_or(ServiceError::Fault("batch.photo"))?;
             let BatchItemState::Failed {
                 retryable, attempt, ..
@@ -137,7 +138,7 @@ impl EditorService {
             let ticket = active
                 .tickets
                 .iter()
-                .find(|t| t.photo_id == photo_id && t.prepare_failure.is_none())
+                .find(|t| t.identity() == photo_id && t.prepare_failure.is_none())
                 .ok_or(ServiceError::Fault("batch.no_ticket"))?;
             crate::lens::check_frozen_backend(ticket.lens.as_ref())?;
             (ticket.path.clone(), ticket.source.clone(), *attempt)
@@ -159,7 +160,7 @@ impl EditorService {
             .batch
             .items
             .iter_mut()
-            .find(|i| i.photo_id == photo_id)
+            .find(|i| i.identity() == photo_id)
             .ok_or(ServiceError::Fault("batch.photo"))?;
         let BatchItemState::Failed {
             retryable,
@@ -177,7 +178,7 @@ impl EditorService {
             // 在办重试槽已被占用／尝试失配：拒绝且不改行。
             return Err(ServiceError::Fault("batch.not_retryable"));
         }
-        if let Some(ticket) = active.tickets.iter_mut().find(|t| t.photo_id == photo_id)
+        if let Some(ticket) = active.tickets.iter_mut().find(|t| t.identity() == photo_id)
             && let Some(dir) = target_dir
         {
             ticket.target = dir.join(&ticket.file_name);
@@ -208,7 +209,7 @@ impl EditorService {
                 .batch
                 .items
                 .iter()
-                .find(|i| i.photo_id == photo_id)
+                .find(|i| i.identity() == photo_id)
                 .ok_or(ServiceError::Fault("batch.photo"))?;
             let BatchItemState::Failed {
                 retryable, attempt, ..
@@ -222,7 +223,7 @@ impl EditorService {
             let ticket = retained
                 .tickets
                 .iter()
-                .find(|t| t.photo_id == photo_id)
+                .find(|t| t.identity() == photo_id)
                 .ok_or(ServiceError::Fault("batch.no_ticket"))?
                 .clone();
             (ticket, *attempt)
@@ -323,7 +324,7 @@ impl EditorService {
             .batch
             .items
             .iter()
-            .find(|i| i.photo_id == photo_id)
+            .find(|i| i.identity() == photo_id)
             .ok_or(ServiceError::Fault("batch.photo"))?;
         let BatchItemState::Failed {
             retryable,
@@ -344,7 +345,7 @@ impl EditorService {
         let retained_tickets: Vec<RetiredTicket> = retained
             .tickets
             .iter()
-            .filter(|t| t.photo_id != photo_id)
+            .filter(|t| t.identity() != photo_id)
             .cloned()
             .collect();
         let (constraint, attempt) = original;
@@ -354,6 +355,7 @@ impl EditorService {
         };
         let ticket = ExportTicket {
             photo_id: constraint.photo_id,
+            row_id: constraint.row_id,
             path: constraint.path,
             source: constraint.source,
             binding: constraint.binding,
@@ -386,7 +388,7 @@ impl EditorService {
             journal_key: constraint.journal_key,
         };
         // 不再 retain：整批行都留下，只把所点行恢复到 Pending。
-        if let Some(item) = batch.items.iter_mut().find(|i| i.photo_id == photo_id) {
+        if let Some(item) = batch.items.iter_mut().find(|i| i.identity() == photo_id) {
             item.state = BatchItemState::Pending;
         }
         batch.done = false;
@@ -427,7 +429,7 @@ impl EditorService {
                 .batch
                 .items
                 .iter_mut()
-                .find(|i| i.photo_id == photo_id)
+                .find(|i| i.identity() == photo_id)
         {
             item.state = state;
         }
@@ -437,7 +439,7 @@ impl EditorService {
     pub(super) fn release_ticket_inputs(&self, id: u64, photo_id: &str) {
         if let Ok(mut slot) = lock(&self.batch)
             && let Some(active) = slot.as_mut().filter(|a| a.id == id)
-            && let Some(ticket) = active.tickets.iter_mut().find(|t| t.photo_id == photo_id)
+            && let Some(ticket) = active.tickets.iter_mut().find(|t| t.identity() == photo_id)
         {
             ticket.inputs.clear();
         }
@@ -456,6 +458,7 @@ impl EditorService {
             .filter(|ticket| ticket.prepare_failure.is_none())
             .map(|ticket| RetiredTicket {
                 photo_id: ticket.photo_id.clone(),
+                row_id: ticket.row_id.clone(),
                 path: ticket.path.clone(),
                 source: ticket.source.clone(),
                 binding: ticket.binding.clone(),
@@ -483,7 +486,7 @@ impl EditorService {
         // UI03 R07：退役重试只重派所点项；同批其他项的有效原票一并带回终态，
         // 其结果与重试资格都不被这次单点重试抹掉。
         for retained in active.retained_tickets.drain(..) {
-            if !tickets.iter().any(|t| t.photo_id == retained.photo_id) {
+            if !tickets.iter().any(|t| t.identity() == retained.identity()) {
                 tickets.push(retained);
             }
         }

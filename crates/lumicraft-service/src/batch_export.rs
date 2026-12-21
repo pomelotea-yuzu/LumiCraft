@@ -282,6 +282,9 @@ pub struct BatchExportRequest {
 #[derive(Debug, Clone)]
 pub struct ExportTicket {
     pub photo_id: String,
+    /// 稳定行 ID（排版成片用）：贯穿派工/发布/结算/重试，与照片身份分离。
+    /// 旧照片队列为 `None`，此时 `identity()` 回退到 `photo_id`。
+    pub row_id: Option<String>,
     pub path: PathBuf,
     pub source: SourceRef,
     pub binding: SourceBinding,
@@ -329,6 +332,15 @@ pub struct ExportTicket {
     pub(crate) journal_key: Option<String>,
 }
 
+impl ExportTicket {
+    /// 出片全流程的稳定项键：排版成片用行 ID，旧照片队列回退到照片 ID。
+    /// 派工、事件回传、发布记录、结算与重试都以此为准；照片身份只用于来源核验。
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        self.row_id.as_deref().unwrap_or(&self.photo_id)
+    }
+}
+
 /// 一项的终态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchItemState {
@@ -355,7 +367,17 @@ pub enum BatchItemState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchItem {
     pub photo_id: String,
+    /// 稳定行 ID（排版成片）；旧照片队列为 None。
+    pub row_id: Option<String>,
     pub state: BatchItemState,
+}
+
+impl BatchItem {
+    /// 出片项稳定键：排版成片用行 ID，旧照片队列回退到照片 ID。
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        self.row_id.as_deref().unwrap_or(&self.photo_id)
+    }
 }
 
 /// 批次状态。按 ID 与照片 ID 可查询，切图／换组不丢。
@@ -410,6 +432,7 @@ impl ExportBatch {
                 };
                 serde_json::json!({
                     "photoId": item.photo_id,
+                    "rowId": item.row_id,
                     "status": status,
                     "reason": reason,
                     "fileName": file_name,
@@ -454,6 +477,8 @@ pub struct ActiveBatch {
 #[derive(Debug, Clone)]
 pub struct RetiredTicket {
     pub photo_id: String,
+    /// 稳定行 ID（排版成片）；旧照片队列为 None。
+    pub row_id: Option<String>,
     pub path: PathBuf,
     pub source: crate::SourceRef,
     pub binding: SourceBinding,
@@ -478,6 +503,14 @@ pub struct RetiredTicket {
     pub(crate) output: Option<Arc<crate::export_finish::FrozenOutput>>,
     pub(crate) dimensions: Option<(u32, u32)>,
     pub(crate) journal_key: Option<String>,
+}
+
+impl RetiredTicket {
+    /// 稳定项键：排版成片用行 ID，旧照片队列回退到照片 ID。
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        self.row_id.as_deref().unwrap_or(&self.photo_id)
+    }
 }
 
 #[derive(Debug)]
@@ -728,6 +761,7 @@ pub(crate) fn failed_ticket(
     let _ = req;
     ExportTicket {
         photo_id: entry.photo_id.clone(),
+        row_id: None,
         path: entry.path.clone(),
         source: crate::placeholder_export_source(),
         binding: SourceBinding::new(entry.path.clone(), "0".repeat(64)),
@@ -876,6 +910,31 @@ mod retry;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v323_row_id_separates_two_edits_of_same_photo() {
+        // 同一照片两个修法：photo_id 相同，row_id 不同 → 稳定项键必须独立。
+        let a = BatchItem {
+            photo_id: "p1".into(),
+            row_id: Some("row-a".into()),
+            state: BatchItemState::Pending,
+        };
+        let b = BatchItem {
+            photo_id: "p1".into(),
+            row_id: Some("row-b".into()),
+            state: BatchItemState::Pending,
+        };
+        assert_eq!(a.identity(), "row-a");
+        assert_eq!(b.identity(), "row-b");
+        assert_ne!(a.identity(), b.identity(), "两修法不串用状态");
+        // 旧照片队列（row_id=None）回退到 photo_id，行为不变。
+        let legacy = BatchItem {
+            photo_id: "p1".into(),
+            row_id: None,
+            state: BatchItemState::Pending,
+        };
+        assert_eq!(legacy.identity(), "p1");
+    }
 
     #[test]
     fn c33_metal_failures_split_retryable_from_config() {

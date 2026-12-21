@@ -14,6 +14,8 @@ use crate::error::ServiceError;
 
 pub(crate) struct ExportRowInput {
     pub photo_id: String,
+    /// 稳定行 ID（排版成片）；旧照片队列留空。
+    pub row_id: Option<String>,
     pub source: crate::SourceRef,
     pub binding: SourceBinding,
     pub variant_id: Option<String>,
@@ -79,7 +81,10 @@ impl EditorService {
             .ok_or(ServiceError::Fault("archive.detached"))?;
         let mut items = frozen.items;
         for batch_item in &batch.items {
-            if let Some(item) = items.iter_mut().find(|i| i.photo_id == batch_item.photo_id) {
+            if let Some(item) = items
+                .iter_mut()
+                .find(|i| i.identity() == batch_item.identity())
+            {
                 use crate::batch_export::BatchItemState as S;
                 let (state, bytes) = match &batch_item.state {
                     S::Published { bytes, .. } => (QueueItemState::Published, Some(*bytes)),
@@ -190,7 +195,7 @@ impl EditorService {
                         | QueueItemState::NeedsReconcile
                 )
             })
-            .map(|item| item.photo_id.clone())
+            .map(|item| item.identity().to_string())
             .collect();
         if pending_ids.is_empty() {
             return Err(ServiceError::Fault("queue.empty"));
@@ -203,7 +208,9 @@ impl EditorService {
             .items
             .iter()
             .find(|item| {
-                pending_ids.first().is_some_and(|id| *id == item.photo_id)
+                pending_ids
+                    .first()
+                    .is_some_and(|id| id.as_str() == item.identity())
                     && item.revision_token.is_some()
             })
             .or_else(|| {
@@ -373,6 +380,7 @@ impl EditorService {
         let ticket = self.compile_export_row(
             ExportRowInput {
                 photo_id: item.photo_id.clone(),
+                row_id: item.row_id.clone(),
                 source: prepared.session.source.clone(),
                 binding,
                 variant_id: item.variant_id.clone(),
@@ -392,6 +400,7 @@ impl EditorService {
             self.compile_export_row(
                 ExportRowInput {
                     photo_id: item.photo_id.clone(),
+                    row_id: item.row_id.clone(),
                     source: ticket.source,
                     binding: ticket.binding,
                     variant_id: item.variant_id.clone(),
@@ -427,6 +436,7 @@ impl EditorService {
     ) -> Result<crate::batch_export::ExportTicket, ServiceError> {
         let ExportRowInput {
             photo_id,
+            row_id: item_row_id,
             source,
             binding,
             variant_id,
@@ -510,6 +520,7 @@ impl EditorService {
         let makeup_slot = document.makeup.clone();
         Ok(crate::batch_export::ExportTicket {
             photo_id,
+            row_id: item_row_id,
             path: binding.canonical_path.clone(),
             source,
             binding,
@@ -675,6 +686,7 @@ impl EditorService {
                 .iter()
                 .map(|row| BatchItem {
                     photo_id: row.photo_id.clone(),
+                    row_id: row.row_id.clone(),
                     state: match row.state {
                         QueueItemState::Published => BatchItemState::Published {
                             bytes: row.bytes.unwrap_or_default(),
@@ -683,7 +695,10 @@ impl EditorService {
                         QueueItemState::Skipped => BatchItemState::Skipped {
                             reason: "queue.skipped".into(),
                         },
-                        _ if tickets.iter().any(|ticket| ticket.photo_id == row.photo_id) => {
+                        _ if tickets
+                            .iter()
+                            .any(|ticket| ticket.identity() == row.identity()) =>
+                        {
                             BatchItemState::Pending
                         }
                         _ => BatchItemState::Failed {
@@ -763,6 +778,7 @@ impl EditorService {
             }
             items.push(QueueItem {
                 photo_id: ticket.photo_id.clone(),
+                row_id: ticket.row_id.clone(),
                 binding_sha256: ticket.binding.sha256.clone(),
                 variant_id: ticket.variant_id.clone(),
                 revision_token: ticket.revision_token.clone(),
@@ -841,7 +857,7 @@ impl EditorService {
         let row = record
             .items
             .iter_mut()
-            .find(|row| row.photo_id == ticket.photo_id)
+            .find(|row| row.identity() == ticket.identity())
             .ok_or(ServiceError::Fault("queue.row"))?;
         let key = self.next_publish_key();
         row.journal_key = Some(key.clone());

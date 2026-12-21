@@ -44,11 +44,11 @@ impl EditorService {
                 .items
                 .iter()
                 .filter(|item| matches!(item.state, BatchItemState::Pending))
-                .map(|item| item.photo_id.clone())
+                .map(|item| item.identity().to_string())
                 .collect()
         };
         let mut claim_ordinal = 0_u32;
-        while let Some(photo_id) = queue.pop_front() {
+        while let Some(key) = queue.pop_front() {
             claim_ordinal += 1;
             // C22 D4/R06：默认关闭的领取前接缝；只调整真实工作者的时序，不持批锁、
             // 不模拟回执、超时自动放行。用于 T12 稳定取得受控退出时点。
@@ -64,7 +64,7 @@ impl EditorService {
                     .batch
                     .items
                     .iter_mut()
-                    .find(|item| item.photo_id == photo_id)
+                    .find(|item| item.identity() == key)
                 else {
                     continue;
                 };
@@ -74,7 +74,7 @@ impl EditorService {
                 let Some(ticket) = active
                     .tickets
                     .iter()
-                    .find(|ticket| ticket.photo_id == photo_id && ticket.prepare_failure.is_none())
+                    .find(|ticket| ticket.identity() == key && ticket.prepare_failure.is_none())
                     .cloned()
                 else {
                     item.state = BatchItemState::Failed {
@@ -96,7 +96,7 @@ impl EditorService {
                     active.batch.stopped = true;
                     continue;
                 }
-                let attempt = active.attempts.entry(photo_id.clone()).or_insert(0);
+                let attempt = active.attempts.entry(key.clone()).or_insert(0);
                 *attempt += 1;
                 let attempt = *attempt;
                 item.state = BatchItemState::Running;
@@ -116,7 +116,7 @@ impl EditorService {
             self.observe_log().emit(
                 "export.claim",
                 id,
-                &ticket.photo_id,
+                ticket.identity(),
                 attempt,
                 ticket.snapshot.revision,
             );
@@ -125,13 +125,8 @@ impl EditorService {
             #[cfg(test)]
             self.probe_wait(ExportProbePoint::TicketClaimedBeforeExecute);
             if cancel.load(Ordering::SeqCst) {
-                self.export_mark_attempt(
-                    id,
-                    &photo_id,
-                    attempt,
-                    BatchItemState::Cancelled { attempt },
-                );
-                self.release_ticket_inputs(id, &photo_id);
+                self.export_mark_attempt(id, &key, attempt, BatchItemState::Cancelled { attempt });
+                self.release_ticket_inputs(id, &key);
                 continue;
             }
             let result = queue_id
@@ -148,7 +143,7 @@ impl EditorService {
             self.observe_log().emit(
                 observe_event,
                 id,
-                &ticket.photo_id,
+                ticket.identity(),
                 attempt,
                 ticket.snapshot.revision,
             );
@@ -174,9 +169,9 @@ impl EditorService {
                 }
             };
             // 迟到回包按尝试号拒绝，不覆盖更新的重试结果。
-            self.export_mark_attempt(id, &photo_id, attempt, state);
+            self.export_mark_attempt(id, &key, attempt, state);
             if release {
-                self.release_ticket_inputs(id, &photo_id);
+                self.release_ticket_inputs(id, &key);
             }
             // 在办重试必须由同一驱动重新领取；只在这一轮队列里插队。
             #[cfg(test)]

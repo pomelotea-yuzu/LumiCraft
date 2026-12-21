@@ -103,6 +103,9 @@ pub struct SyncUndoRecord {
 #[serde(rename_all = "camelCase")]
 pub struct QueueItem {
     pub photo_id: String,
+    /// 稳定行 ID（排版成片）；旧照片队列缺省，续跑时回退到 `photo_id`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_id: Option<String>,
     /// 原片内容摘要；续跑前复核。
     pub binding_sha256: String,
     pub variant_id: Option<String>,
@@ -151,6 +154,14 @@ pub enum QueueItemState {
     Skipped,
     /// 需要用户核对：发布意图已写但终态不明，或成片被改动。
     NeedsReconcile,
+}
+
+impl QueueItem {
+    /// 稳定项键：排版成片用行 ID，旧照片队列回退到照片 ID。
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        self.row_id.as_deref().unwrap_or(&self.photo_id)
+    }
 }
 
 impl QueueItemState {
@@ -948,6 +959,7 @@ mod tests {
             size: "fit2048".into(),
             items: vec![QueueItem {
                 photo_id: "p1".into(),
+                row_id: None,
                 binding_sha256: "d".repeat(64),
                 variant_id: Some("v1".into()),
                 revision_token: Some("t1".into()),

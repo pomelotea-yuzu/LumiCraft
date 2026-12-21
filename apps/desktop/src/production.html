@@ -28,6 +28,7 @@
     <nav id="workspace-nav" role="group" aria-label="工作区">
       <button id="ws-cull" type="button" aria-pressed="false" title="打开选片网格">选片</button>
       <button id="ws-edit" type="button" aria-pressed="true" title="回到修图">修图</button>
+      <button id="ws-layout" type="button" aria-pressed="false" title="打开排版工作区">排版</button>
     </nav>
     <div class="tb-group tb-right">
       <button id="undo" title="撤销（⌘Z）" aria-label="撤销" class="icon-button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3 3 6l3 3M3 6h6a3.5 3.5 0 0 1 0 7H6"/></svg></button>
@@ -37,6 +38,34 @@
     </div>
   </header>
   <main>
+  <section id="layout-panel" hidden aria-label="排版工作区">
+    <header>
+      <strong>排版</strong>
+      <span id="layout-status" role="status" aria-live="polite"></span>
+      <button id="layout-close" aria-label="关闭排版工作区">关闭</button>
+    </header>
+    <div class="layout-toolbar">
+      <button id="layout-new" type="button" title="新建空白画布">新建空白</button>
+      <label>宽 <input id="layout-width" type="number" value="1920" min="1" aria-label="画布宽度"></label>
+      <label>高 <input id="layout-height" type="number" value="1080" min="1" aria-label="画布高度"></label>
+      <button id="layout-open" type="button" title="打开最近作品">打开作品</button>
+      <button id="layout-add-frame" type="button" title="加入空照片框">加画框</button>
+      <button id="layout-save-template" type="button" title="另存个人模板">另存模板</button>
+    </div>
+    <div class="layout-body">
+      <aside id="layout-works" aria-label="作品与模板">
+        <div class="layout-list-title">最近作品</div>
+        <div id="layout-work-list" role="list"></div>
+        <div class="layout-list-title">个人模板</div>
+        <div id="layout-template-list" role="list"></div>
+      </aside>
+      <div id="layout-canvas" aria-label="排版画布" tabindex="0"></div>
+      <aside id="layout-props" aria-label="排版属性">
+        <div class="layout-list-title">当前作品</div>
+        <div id="layout-current">尚未新建或打开作品</div>
+      </aside>
+    </div>
+  </section>
   <section id="history-panel" hidden aria-label="版本与历史">
     <header>
       <strong>版本与历史</strong>

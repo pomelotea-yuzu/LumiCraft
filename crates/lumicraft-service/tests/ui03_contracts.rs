@@ -505,6 +505,7 @@ fn wire_exposes_retryable_from_authoritative_state() {
         items: vec![
             BatchItem {
                 photo_id: "ok".into(),
+                row_id: None,
                 state: BatchItemState::Published {
                     file_name: "ok.png".into(),
                     bytes: 100,
@@ -512,6 +513,7 @@ fn wire_exposes_retryable_from_authoritative_state() {
             },
             BatchItem {
                 photo_id: "bad".into(),
+                row_id: None,
                 state: BatchItemState::Failed {
                     reason: "io.publish.enospc".into(),
                     retryable: true,

@@ -1,6 +1,6 @@
 const THEME_KEY = "lumicraft.theme";
 
-export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onThemeChange, onDirectJpeg }) {
+export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onSelectLayout, onThemeChange, onDirectJpeg }) {
   const get = (id) => doc.getElementById(id);
   const themeButton = get("theme");
   function applyTheme(theme) {
@@ -70,5 +70,6 @@ export function bindDesktopShell(doc, { onSelectCulling, onSelectEditor, onTheme
   });
   get("ws-cull").addEventListener("click", onSelectCulling);
   get("ws-edit").addEventListener("click", onSelectEditor);
+  get("ws-layout").addEventListener("click", onSelectLayout);
   get("view-direct").addEventListener("click", onDirectJpeg);
 }

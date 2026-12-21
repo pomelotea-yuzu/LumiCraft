@@ -1442,3 +1442,39 @@
 .sync-preview-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .sync-preview-pair figure { margin: 0; }
 .sync-preview-pair img { display: block; width: 100%; height: auto; border-radius: 4px; }
+
+/* V3-23 · 排版工作区。用 [hidden]{display:none!important} 防 display:flex 覆盖隐藏。 */
+#layout-panel { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+#layout-panel[hidden] { display: none !important; }
+#layout-panel > header {
+  display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+  background: var(--surface); border-bottom: 1px solid var(--line);
+}
+#layout-panel > header strong { font-size: 1em; }
+#layout-status { flex: 1; color: var(--muted, #b9a06a); font-size: 0.9em; }
+.layout-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 6px 12px; border-bottom: 1px solid var(--line);
+}
+.layout-toolbar label { display: inline-flex; align-items: center; gap: 4px; font-size: 0.9em; }
+.layout-toolbar input[type="number"] { width: 72px; }
+.layout-body { display: grid; grid-template-columns: 200px minmax(0, 1fr) 220px; gap: 8px; flex: 1; min-height: 0; padding: 8px; }
+.layout-body > aside {
+  overflow: auto; padding: 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
+}
+.layout-list-title { font-weight: 600; font-size: 0.85em; margin: 6px 0; color: var(--muted, #b9a06a); }
+#layout-work-list, #layout-template-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+#layout-work-list button, #layout-template-list button {
+  text-align: left; padding: 5px 7px; background: var(--surface-2, #2a2a2a);
+  border: 1px solid var(--line); border-radius: 4px; color: inherit; cursor: pointer;
+}
+#layout-canvas {
+  display: flex; align-items: center; justify-content: center; min-height: 0;
+  background: var(--canvas-bg); border: 1px solid var(--line); border-radius: 6px;
+  color: var(--muted, #b9a06a); font-size: 0.9em;
+}
+#layout-current { font-size: 0.9em; line-height: 1.5; }
+@media (max-width: 900px) {
+  .layout-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) auto; }
+}
+body[data-layout="1"] :is(#stage-wrap, #grid-view, #panel, #history-panel, #workspace-bar) { display: none; }

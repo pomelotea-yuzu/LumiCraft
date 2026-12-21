@@ -46,6 +46,26 @@ pub struct LayoutAddFrameReq {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LayoutEmptyFrameReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_add_empty_frame(
+    state: State<'_, ProdState>,
+    req: LayoutEmptyFrameReq,
+) -> Result<serde_json::Value, String> {
+    let (revision, node_id) = state
+        .service
+        .layout_add_empty_frame(&req.asset_id, req.expected_revision, &req.name)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision, "nodeId": node_id }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LayoutAddPendingReq {
     pub asset_id: String,
     pub expected_revision: u64,

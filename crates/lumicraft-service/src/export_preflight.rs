@@ -395,6 +395,7 @@ impl EditorService {
             let ticket = self.compile_export_row(
                 ExportRowInput {
                     photo_id: row.photo_id.clone(),
+                    row_id: None,
                     source: session.source().clone(),
                     binding,
                     variant_id: (!member.variant_id.is_empty()).then(|| member.variant_id.clone()),
@@ -432,6 +433,7 @@ impl EditorService {
                 .iter()
                 .map(|ticket| BatchItem {
                     photo_id: ticket.photo_id.clone(),
+                    row_id: ticket.row_id.clone(),
                     state: ticket.prepare_failure.as_ref().map_or(
                         BatchItemState::Pending,
                         |reason| BatchItemState::Failed {
