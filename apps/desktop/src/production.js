@@ -2182,6 +2182,73 @@ function wireLayoutPanel() {
     if (!name) return;
     void layoutPanel.saveTemplate(name).then(() => layoutRenderCurrent());
   });
+  document.getElementById("layout-build-grid").addEventListener("click", () => {
+    const note = document.getElementById("layout-grid-note");
+    const rows = Math.max(1, Number(document.getElementById("layout-grid-rows").value) || 3);
+    const columns = Math.max(1, Number(document.getElementById("layout-grid-cols").value) || 3);
+    const margin = Math.max(0, Number(document.getElementById("layout-grid-margin").value) || 0);
+    const gutter = Math.max(0, Number(document.getElementById("layout-grid-gutter").value) || 0);
+    void layoutPanel.buildGrid({ rows, columns, margin, gutter }).then((report) => {
+      if (!report) {
+        note.textContent = "先新建作品并从选片带入待放照片";
+        return;
+      }
+      const empty = Array.isArray(report.emptySlots) ? report.emptySlots.length : 0;
+      note.textContent = `已生成网格${empty ? `，${empty} 格留空待补` : ""}`;
+      layoutRenderCurrent();
+    });
+  });
+  document.getElementById("layout-rearrange").addEventListener("click", () => {
+    const note = document.getElementById("layout-grid-note");
+    const doc = layoutPanel.state.document;
+    if (!doc) { note.textContent = "先打开作品"; return; }
+    const rows = Math.max(1, Number(document.getElementById("layout-grid-rows").value) || 3);
+    const columns = Math.max(1, Number(document.getElementById("layout-grid-cols").value) || 3);
+    const margin = Math.max(0, Number(document.getElementById("layout-grid-margin").value) || 0);
+    const gutter = Math.max(0, Number(document.getElementById("layout-grid-gutter").value) || 0);
+    // 收集未锁定的照片框（按层序），按当前网格几何生成槽位。
+    const frames = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.kind && typeof node.kind === "object" && "Frame" in node.kind && !node.locked) {
+        frames.push(node.node_id ?? node.nodeId);
+      }
+      for (const child of node.children || []) walk(child);
+    };
+    walk(doc.root);
+    if (frames.length === 0) { note.textContent = "没有可重排的画框"; return; }
+    const iw = Math.max(0, (doc.canvasWidth ?? doc.canvas_width ?? 1920) - 2 * margin);
+    const ih = Math.max(0, (doc.canvasHeight ?? doc.canvas_height ?? 1080) - 2 * margin);
+    const aw = Math.max(0, iw - gutter * (columns - 1));
+    const ah = Math.max(0, ih - gutter * (rows - 1));
+    const cw = Math.floor(aw / columns);
+    const ch = Math.floor(ah / rows);
+    const slots = frames.map((_, i) => ({
+      x: margin + (i % columns) * (cw + gutter),
+      y: margin + Math.floor(i / columns) * (ch + gutter),
+      width: cw,
+      height: ch,
+      angle_millideg: 0,
+      flip_h: false,
+      flip_v: false,
+    }));
+    void layoutPanel.rearrange(frames, slots).then((ok) => {
+      note.textContent = ok ? `已重排 ${frames.length} 个画框` : "重排未成功";
+      if (ok) layoutRenderCurrent();
+    });
+  });
+  document.getElementById("layout-undo").addEventListener("click", () => {
+    void layoutPanel.navigate("undo").then((ok) => {
+      layoutStatus(ok ? "已撤销一步" : "没有可撤销的历史");
+      if (ok) layoutRenderCurrent();
+    });
+  });
+  document.getElementById("layout-redo").addEventListener("click", () => {
+    void layoutPanel.navigate("redo").then((ok) => {
+      layoutStatus(ok ? "已重做一步" : "没有可重做的历史");
+      if (ok) layoutRenderCurrent();
+    });
+  });
   // 取景与换片：框内取景（fit/中心）、框外位置分开的部分更新；换片用当前确认修法冻结。
   document.getElementById("layout-apply-framing").addEventListener("click", () => {
     const fit = document.getElementById("layout-fit").value || "Fill";

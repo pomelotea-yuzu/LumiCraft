@@ -120,7 +120,7 @@ mod layout;
 pub(crate) use layout::LAYOUT_SCHEMA_SQL;
 pub use layout::{
     LayoutAssetEntry, LayoutAssetKind, LayoutAssetRecord, LayoutHistoryPosition,
-    LayoutHistorySnapshot, LayoutStepRecord,
+    LayoutHistorySnapshot, LayoutNavigate, LayoutStepRecord,
 };
 pub(crate) use variants::new_id;
 

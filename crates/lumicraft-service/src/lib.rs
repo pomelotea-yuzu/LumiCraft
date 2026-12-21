@@ -182,6 +182,7 @@ pub use scheduler::{Permit as TaskPermit, Priority as TaskPriority, Scheduler, T
 use sync::ActiveSync;
 
 pub use archive::LayoutAssetKind;
+pub use archive::LayoutNavigate;
 pub use archive::LutQuery;
 pub use archive::{
     HeaderStatus, IncompatibleReason, PresetIssue, PresetListEntry, PresetRecord, SourceBinding,

@@ -334,3 +334,78 @@ test("命令抛错被 fail 捕获不崩", async () => {
   assert.equal(doc, null);
   assert.equal(h.errors.length, 1);
 });
+
+test("navigate 撤销采纳恢复的快照并推进修订", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_navigate") return receipt(2);
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const ok = await h.panel.navigate("undo");
+  assert.equal(ok, true);
+  assert.equal(h.panel.state.revision, 2);
+  const call = h.calls.find((c) => c.name === "prod_layout_navigate");
+  assert.equal(call.args.direction, "undo");
+  assert.equal(call.args.expectedRevision, 1);
+});
+
+test("navigate 栈空返回 null 时报告无历史且不改状态", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_navigate") return null;
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  assert.equal(await h.panel.navigate("redo"), false);
+  assert.equal(h.panel.state.revision, 1);
+});
+
+test("navigate 迟到回执按意图丢弃", async () => {
+  let first = true;
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_navigate") {
+      if (first) { first = false; return receipt(2); }
+      return receipt(3);
+    }
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const p = h.panel.navigate("undo");
+  // 在回执抵达前切走意图，模拟切作品/重开。
+  h.panel.state.intent += 1;
+  assert.equal(await p, false);
+  assert.equal(h.panel.state.revision, 1);
+});
+
+test("buildGrid 调用来源解析命令并采纳回执", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_build_grid_from_source") return { frameIds: [2, 3], emptySlots: [], overflow: 0 };
+    if (name === "prod_layout_open") return receipt(2);
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const report = await h.panel.buildGrid({ rows: 2, columns: 3, margin: 10, gutter: 5 });
+  assert.deepEqual(report.frameIds, [2, 3]);
+  const call = h.calls.find((c) => c.name === "prod_layout_build_grid_from_source");
+  assert.equal(call.args.req.rows, 2);
+  assert.equal(call.args.req.columns, 3);
+  assert.equal(call.args.req.expectedRevision, 1);
+});
+
+test("rearrange 传节点与槽位并在成功后刷新", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_rearrange") return { revision: 2 };
+    if (name === "prod_layout_open") return receipt(2);
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const slots = [{ x: 0, y: 0, width: 100, height: 100 }];
+  assert.equal(await h.panel.rearrange([2], slots), true);
+  const call = h.calls.find((c) => c.name === "prod_layout_rearrange");
+  assert.deepEqual(call.args.req.nodeIds, [2]);
+  assert.deepEqual(call.args.req.slotTransforms, slots);
+});

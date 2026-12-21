@@ -1,7 +1,7 @@
 // V3-23 · 排版工作区命令。只传版式意图与稳定 ID，不上传像素、不在桥层做成像计算。
 // 一次确认 = 一步修订；迟到写按修订拒绝，工作区切换/缩放只更新视图状态。
 use super::*;
-use lumicraft_service::{LayoutAssetKind, LayoutOpen};
+use lumicraft_service::{LayoutAssetKind, LayoutNavigate, LayoutOpen};
 use serde::Deserialize;
 
 fn layout_open_json(open: &LayoutOpen) -> serde_json::Value {
@@ -421,6 +421,142 @@ pub fn prod_layout_freeze_current(
         .layout_freeze_current_source()
         .map(|binding| serde_json::to_value(binding).unwrap_or_default())
         .map_err(|e| state.fail(e))
+}
+
+/// 首建网格：bindings 与待放栏逐项对应，reasons 为未核验/失联的稳定原因。
+#[tauri::command]
+pub fn prod_layout_build_grid(
+    state: State<'_, ProdState>,
+    req: LayoutBuildGridReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let spec: lumicraft_core::GridSpec =
+        serde_json::from_value(req.spec).map_err(|_| "layout.grid_spec_invalid".to_string())?;
+    let bindings = req
+        .bindings
+        .iter()
+        .map(|v| {
+            v.as_ref()
+                .map(|b| serde_json::from_value::<lumicraft_core::PhotoBinding>(b.clone()))
+                .transpose()
+                .map_err(|_| "layout.binding_invalid".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let report = state
+        .service
+        .layout_build_grid(
+            &req.asset_id,
+            req.expected_revision,
+            &spec,
+            &bindings,
+            &req.reasons,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(report).map_err(|_| "layout.grid_report".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBuildGridReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub spec: serde_json::Value,
+    /// 与待放栏逐项对应：对象为冻结绑定，null 表示未核验/失联。
+    pub bindings: Vec<Option<serde_json::Value>>,
+    pub reasons: Vec<String>,
+    pub name: String,
+}
+
+/// 从工作区解析待放栏来源并首建网格（UI 主路径）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBuildGridSourceReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub rows: u32,
+    pub columns: u32,
+    pub margin: u32,
+    pub gutter: u32,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_build_grid_from_source(
+    state: State<'_, ProdState>,
+    req: LayoutBuildGridSourceReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let spec = lumicraft_core::GridSpec {
+        rows: req.rows,
+        columns: req.columns,
+        margin: req.margin,
+        gutter: req.gutter,
+    };
+    let report = state
+        .service
+        .layout_build_grid_from_source(&req.asset_id, req.expected_revision, &spec, &req.name)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(report).map_err(|_| "layout.grid_report".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutRearrangeReq {
+    pub asset_id: String,
+    pub expected_revision: u64,
+    pub node_ids: Vec<u64>,
+    pub slot_transforms: Vec<serde_json::Value>,
+    pub name: String,
+}
+
+#[tauri::command]
+pub fn prod_layout_rearrange(
+    state: State<'_, ProdState>,
+    req: LayoutRearrangeReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let slots = req
+        .slot_transforms
+        .iter()
+        .map(|v| serde_json::from_value::<lumicraft_core::FrameTransform>(v.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "layout.transform_invalid".to_string())?;
+    let revision = state
+        .service
+        .layout_rearrange_frames(
+            &req.asset_id,
+            req.expected_revision,
+            &req.node_ids,
+            &slots,
+            &req.name,
+        )
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({ "ok": true, "revision": revision }))
+}
+
+/// 撤销／重做一步：direction 取 "undo" 或 "redo"。栈空时 data 为 null。
+#[tauri::command]
+pub fn prod_layout_navigate(
+    state: State<'_, ProdState>,
+    asset_id: String,
+    expected_revision: u64,
+    direction: String,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    let direction = match direction.as_str() {
+        "undo" => LayoutNavigate::Undo,
+        "redo" => LayoutNavigate::Redo,
+        _ => return Err("layout.navigate_direction".to_string()),
+    };
+    let result = state
+        .service
+        .layout_navigate_history(&asset_id, expected_revision, direction)
+        .map_err(|e| state.fail(e))?;
+    Ok(match result {
+        Some(open) => layout_open_json(&open),
+        None => serde_json::Value::Null,
+    })
 }
 
 #[tauri::command]

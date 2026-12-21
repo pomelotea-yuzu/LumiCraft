@@ -163,7 +163,7 @@ fn find_frame_mut(node: &mut LayoutNode, target: u64) -> Option<&mut LayoutNode>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FrameFraming;
+    use crate::{FrameFraming, PendingPhoto};
 
     fn frame_doc() -> LayoutDocument {
         let mut doc = LayoutDocument::blank(1000, 800);
@@ -301,12 +301,14 @@ mod tests {
             variant_id: String::new(),
             revision: 3,
             display_name: "甲".to_string(),
+            ..PendingPhoto::default()
         });
         doc.pending.push(crate::PendingPhoto {
             content_id: "cid-b".to_string(),
             variant_id: String::new(),
             revision: 5,
             display_name: "乙".to_string(),
+            ..PendingPhoto::default()
         });
         place_pending(&mut doc, 0, 2, binding("cid-a")).unwrap();
         assert_eq!(doc.pending.len(), 1, "放入后该条从待放栏移除");
@@ -325,6 +327,7 @@ mod tests {
             variant_id: String::new(),
             revision: 3,
             display_name: "甲".to_string(),
+            ..PendingPhoto::default()
         });
         place_pending(&mut doc, 0, 2, binding("cid-a")).unwrap();
         doc.pending.push(crate::PendingPhoto {
@@ -332,6 +335,7 @@ mod tests {
             variant_id: String::new(),
             revision: 5,
             display_name: "乙".to_string(),
+            ..PendingPhoto::default()
         });
         assert_eq!(
             place_pending(&mut doc, 0, 2, binding("cid-b")),

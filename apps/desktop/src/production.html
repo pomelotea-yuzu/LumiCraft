@@ -52,7 +52,18 @@
       <button id="layout-add-frame" type="button" title="加入空照片框">加画框</button>
       <button id="layout-bring" type="button" title="从当前选片/组图范围按确认顺序带入待放栏">从选片带入</button>
       <button id="layout-add-text" type="button" title="加入文字（Core Text 装配）">加文字</button>
+      <button id="layout-undo" type="button" title="撤销一步（⌘Z）">撤销</button>
+      <button id="layout-redo" type="button" title="重做一步（⇧⌘Z）">重做</button>
       <button id="layout-save-template" type="button" title="另存个人模板">另存模板</button>
+    </div>
+    <div class="layout-toolbar" id="layout-grid-tools">
+      <label>网格 <input id="layout-grid-rows" type="number" value="3" min="1" max="64" aria-label="网格行数" title="行数">×</label>
+      <input id="layout-grid-cols" type="number" value="3" min="1" max="64" aria-label="网格列数" title="列数">
+      <label>边距 <input id="layout-grid-margin" type="number" value="0" min="0" aria-label="画布边距"></label>
+      <label>间距 <input id="layout-grid-gutter" type="number" value="0" min="0" aria-label="格间距"></label>
+      <button id="layout-build-grid" type="button" title="用待放栏按确认顺序首建规则网格">生成网格</button>
+      <button id="layout-rearrange" type="button" title="按选中画框的中心位置重排落格">重排画框</button>
+      <span id="layout-grid-note" role="status" aria-live="polite"></span>
     </div>
     <div class="layout-toolbar" id="layout-frame-tools">
       <label>取景 <select id="layout-fit" aria-label="框内取景方式">

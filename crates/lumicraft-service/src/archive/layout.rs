@@ -67,6 +67,13 @@ CREATE TABLE IF NOT EXISTS layout_position (
 );
 ";
 
+/// 历史导航方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutNavigate {
+    Undo,
+    Redo,
+}
+
 /// 作品或模板类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum LayoutAssetKind {
@@ -147,13 +154,20 @@ fn now() -> i64 {
 }
 
 fn parse_document(text: &str, schema: i64, engine: &str) -> Result<LayoutDocument, ArchiveError> {
-    if schema != i64::from(lumicraft_core::LAYOUT_DOCUMENT_SCHEMA_VERSION)
-        || engine != lumicraft_core::LAYOUT_ENGINE_VERSION
-    {
+    // v2（V3-24）与 v1（V3-23）都按各自保存的解释读取；未知版本一律拒绝，不伪装空作品。
+    let known = (schema == i64::from(lumicraft_core::LAYOUT_DOCUMENT_SCHEMA_VERSION)
+        && engine == lumicraft_core::LAYOUT_ENGINE_VERSION)
+        || (schema == i64::from(lumicraft_core::LAYOUT_DOCUMENT_SCHEMA_V1)
+            && engine == lumicraft_core::LAYOUT_ENGINE_V1);
+    if !known {
         return Err(ArchiveError::Write("layout_version"));
     }
     let document: LayoutDocument =
         serde_json::from_str(text).map_err(|_| ArchiveError::Write("layout_document"))?;
+    // 文档正文内的 schema 须与记录的版本一致，防止串档。
+    if i64::from(document.schema) != schema {
+        return Err(ArchiveError::Write("layout_document_schema"));
+    }
     document
         .validate()
         .map_err(|_| ArchiveError::Write("layout_document_invalid"))?;
@@ -506,6 +520,115 @@ impl Archive {
         }))
     }
 
+    /// 在历史栈间移动当前步（撤销/重做），一笔事务更新位置与作品的当前文档。
+    ///
+    /// 撤销把当前步压入重做栈并从撤销栈取回上一步；重做相反。目标的文档与修订
+    /// 原样恢复到 `layout_asset`，不新建步骤、不改写历史内容。栈空时返回 `false`，
+    /// 不产生写入。条件写按位置修订校对，失配整笔退回。
+    pub fn navigate_layout_history(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        direction: LayoutNavigate,
+    ) -> Result<Option<LayoutStepRecord>, ArchiveError> {
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("layout_nav_begin"))?;
+        let pos: Option<(String, String, String, i64)> = tx
+            .query_row(
+                "SELECT current_step_id, undo_stack, redo_stack, revision
+                   FROM layout_position WHERE asset_id = ?1",
+                params![asset_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("layout_nav_pos"))?;
+        let Some((current, undo_json, redo_json, revision)) = pos else {
+            return Err(ArchiveError::Write("layout_nav_missing"));
+        };
+        if revision as u64 != expected_revision {
+            return Err(ArchiveError::Write("layout_nav_stale"));
+        }
+        let mut undo: Vec<String> = serde_json::from_str(&undo_json)
+            .map_err(|_| ArchiveError::Write("layout_nav_undo_parse"))?;
+        let mut redo: Vec<String> = serde_json::from_str(&redo_json)
+            .map_err(|_| ArchiveError::Write("layout_nav_redo_parse"))?;
+        let target = match direction {
+            LayoutNavigate::Undo => undo.pop(),
+            LayoutNavigate::Redo => redo.pop(),
+        };
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        match direction {
+            LayoutNavigate::Undo => redo.push(current.clone()),
+            LayoutNavigate::Redo => undo.push(current.clone()),
+        }
+        let load_step = |step_id: &str| -> Result<LayoutStepRecord, ArchiveError> {
+            tx.query_row(
+                "SELECT revision, document_schema, engine, document, content_key
+                   FROM layout_step WHERE asset_id = ?1 AND step_id = ?2",
+                params![asset_id, step_id],
+                |row| {
+                    let revision: i64 = row.get(0)?;
+                    let schema: i64 = row.get(1)?;
+                    let engine: String = row.get(2)?;
+                    let text: String = row.get(3)?;
+                    let document = parse_document(&text, schema, &engine)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    Ok(LayoutStepRecord {
+                        step_id: step_id.to_string(),
+                        revision: revision as u64,
+                        document,
+                        content_key: row.get(4)?,
+                    })
+                },
+            )
+            .map_err(|_| ArchiveError::Write("layout_nav_step"))
+        };
+        let step = load_step(&target)?;
+        let undo_json = serde_json::to_string(&undo)
+            .map_err(|_| ArchiveError::Write("layout_nav_undo_serialize"))?;
+        let redo_json = serde_json::to_string(&redo)
+            .map_err(|_| ArchiveError::Write("layout_nav_redo_serialize"))?;
+        let timestamp = now();
+        let text = serde_json::to_string(&step.document)
+            .map_err(|_| ArchiveError::Write("layout_nav_serialize"))?;
+        // 撤销/重做恢复到目标步的修订；作品当前文档随之对齐，视图状态保持。
+        tx.execute(
+            "UPDATE layout_asset SET
+                 revision = ?2, document = ?3, content_key = ?4, updated_at = ?5
+              WHERE asset_id = ?1",
+            params![
+                asset_id,
+                step.revision as i64,
+                text,
+                step.content_key,
+                timestamp,
+            ],
+        )
+        .map_err(|_| ArchiveError::Write("layout_nav_asset"))?;
+        tx.execute(
+            "UPDATE layout_position SET
+                 current_step_id = ?2, undo_stack = ?3, redo_stack = ?4,
+                 revision = ?5, updated_at = ?6
+              WHERE asset_id = ?1",
+            params![
+                asset_id,
+                target,
+                undo_json,
+                redo_json,
+                step.revision as i64,
+                timestamp,
+            ],
+        )
+        .map_err(|_| ArchiveError::Write("layout_nav_position"))?;
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("layout_nav_commit"))?;
+        Ok(Some(step))
+    }
+
     /// 删除一份作品／模板及其历史；已发布的库外对象由上层保留，不在此清理。
     pub fn delete_layout_asset(&self, asset_id: &str) -> Result<(), ArchiveError> {
         let mut conn = self.connection()?;
@@ -611,6 +734,73 @@ mod tests {
     }
 
     #[test]
+    fn navigation_moves_current_step_and_restores_document() {
+        let (_dir, archive) = temp_archive("nav");
+        let d1 = LayoutDocument::blank(100, 100);
+        archive
+            .create_layout_asset("w", LayoutAssetKind::Work, "作品", &d1, "")
+            .unwrap();
+        let mut d2 = d1.clone();
+        d2.canvas_width = 200;
+        archive.commit_layout_step("w", 1, "作品", &d2, "").unwrap();
+        let mut d3 = d2.clone();
+        d3.canvas_height = 300;
+        archive.commit_layout_step("w", 2, "作品", &d3, "").unwrap();
+        // 修订链：rev1(d1) → rev2(d2) → rev3(d3)，撤销栈 [s0,s1]，当前 s2。
+        let step = archive
+            .navigate_layout_history("w", 3, LayoutNavigate::Undo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(step.document.canvas_width, 200);
+        assert_eq!(step.document.canvas_height, 100, "回到 d2 的内容");
+        let loaded = archive.load_layout_asset("w").unwrap().unwrap();
+        assert_eq!(loaded.document, step.document);
+        assert_eq!(loaded.revision, 2, "修订随目标步恢复");
+        // 再撤销到 rev1。
+        let step = archive
+            .navigate_layout_history("w", 2, LayoutNavigate::Undo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(step.document.canvas_width, 100);
+        // 重做回 rev2。
+        let step = archive
+            .navigate_layout_history("w", 1, LayoutNavigate::Redo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(step.document.canvas_width, 200);
+        // 撤销栈空时返回 None，不写入。
+        archive
+            .navigate_layout_history("w", 2, LayoutNavigate::Undo)
+            .unwrap();
+        assert_eq!(
+            archive
+                .navigate_layout_history("w", 1, LayoutNavigate::Undo)
+                .unwrap()
+                .map(|s| s.revision),
+            None
+        );
+    }
+
+    #[test]
+    fn navigation_stale_revision_rejected() {
+        let (_dir, archive) = temp_archive("navstale");
+        let d = LayoutDocument::blank(100, 100);
+        archive
+            .create_layout_asset("w", LayoutAssetKind::Work, "作品", &d, "")
+            .unwrap();
+        let mut d2 = d.clone();
+        d2.canvas_width = 200;
+        archive.commit_layout_step("w", 1, "作品", &d2, "").unwrap();
+        assert!(
+            archive
+                .navigate_layout_history("w", 9, LayoutNavigate::Undo)
+                .is_err()
+        );
+        let loaded = archive.load_layout_asset("w").unwrap().unwrap();
+        assert_eq!(loaded.revision, 2, "失败不写入");
+    }
+
+    #[test]
     fn touch_view_state_does_not_change_revision() {
         let (_dir, archive) = temp_archive("view");
         let doc = LayoutDocument::blank(100, 100);
@@ -623,6 +813,75 @@ mod tests {
         let loaded = archive.load_layout_asset("w4").unwrap().unwrap();
         assert_eq!(loaded.revision, 1);
         assert_eq!(loaded.view_state, "viewport:2.0");
+    }
+
+    #[test]
+    fn v1_document_loads_with_defaults_and_v2_roundtrips() {
+        let (_dir, archive) = temp_archive("v1compat");
+        // 直接写一条 v1 记录（无 slices 字段，engine 0.29.0），模拟 V3-23 旧档。
+        let mut old = LayoutDocument::blank(800, 600);
+        old.schema = lumicraft_core::LAYOUT_DOCUMENT_SCHEMA_V1;
+        let old_text = serde_json::to_string(&old).unwrap();
+        let key = old.identity();
+        let ts = now();
+        {
+            let conn = archive.connection().unwrap();
+            conn.execute(
+                "INSERT INTO layout_asset (asset_id, kind, display_name, revision, revision_token,
+                     document_schema, engine, document, content_key, view_state, created_at, updated_at
+                 ) VALUES ('old', 'work', '旧作品', 1, 't', 1, '0.29.0', ?1, ?2, '', ?3, ?3)",
+                rusqlite::params![old_text, key, ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO layout_step (step_id, asset_id, ordinal, revision, document_schema, engine, document, content_key, created_at)
+                 VALUES ('s0', 'old', 0, 1, 1, '0.29.0', ?1, ?2, ?3)",
+                rusqlite::params![old_text, key, ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO layout_position (asset_id, current_step_id, undo_stack, redo_stack, next_step, revision, updated_at)
+                 VALUES ('old', 's0', '[]', '[]', 1, 1, ?1)",
+                rusqlite::params![ts],
+            ).unwrap();
+        }
+        let loaded = archive.load_layout_asset("old").unwrap().unwrap();
+        assert_eq!(
+            loaded.document.schema,
+            lumicraft_core::LAYOUT_DOCUMENT_SCHEMA_V1
+        );
+        assert!(loaded.document.slices.is_none(), "v1 文档缺省无切片设置");
+        let history = archive.load_layout_history("old").unwrap().unwrap();
+        assert_eq!(
+            history.current.document.schema,
+            lumicraft_core::LAYOUT_DOCUMENT_SCHEMA_V1
+        );
+
+        // 新版本记录带 slices，读写往返保持。
+        let mut v2 = LayoutDocument::blank(800, 600);
+        v2.slices = Some(lumicraft_core::SliceSettings::grid(3, 3));
+        archive
+            .create_layout_asset("new", LayoutAssetKind::Work, "新作品", &v2, "")
+            .unwrap();
+        let loaded2 = archive.load_layout_asset("new").unwrap().unwrap();
+        assert_eq!(loaded2.document.slices, v2.slices);
+    }
+
+    #[test]
+    fn unknown_version_is_rejected() {
+        let (_dir, archive) = temp_archive("badver");
+        let doc = LayoutDocument::blank(100, 100);
+        let text = serde_json::to_string(&doc).unwrap();
+        let key = doc.identity();
+        let ts = now();
+        {
+            let conn = archive.connection().unwrap();
+            conn.execute(
+                "INSERT INTO layout_asset (asset_id, kind, display_name, revision, revision_token,
+                     document_schema, engine, document, content_key, view_state, created_at, updated_at
+                 ) VALUES ('bad', 'work', 'x', 1, 't', 999, '9.9.9', ?1, ?2, '', ?3, ?3)",
+                rusqlite::params![text, key, ts],
+            ).unwrap();
+        }
+        assert!(archive.load_layout_asset("bad").is_err());
     }
 
     #[test]

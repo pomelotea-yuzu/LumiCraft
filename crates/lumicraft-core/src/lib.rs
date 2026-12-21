@@ -46,6 +46,7 @@ pub use layer_composition_ops::{
 };
 pub mod layout_batch;
 pub mod layout_eval;
+pub mod layout_grid;
 pub mod layout_ops;
 pub mod layout_template;
 pub mod lens_blur;
@@ -88,6 +89,9 @@ pub use layout_eval::{
     LayoutInputs, LayoutMaskField, LayoutNodeAsset, compose_layout, layout_mask_key, shape_key,
     text_glyph_key,
 };
+pub use layout_grid::{
+    GridBuildReport, GridSpec, build_grid, rearrange_frames, restore_empty_frame,
+};
 pub use layout_ops::{
     FrameEdit, FrameFramingEdit, FrameTransformEdit, edit_frame, place_pending,
     replace_frame_binding,
@@ -97,10 +101,12 @@ pub use layout_template::{
 };
 pub use photo_layout::{
     CanvasBackground, Caption, CaptionField, CaptionFieldValue, ExifFieldKind, FrameBorder,
-    FrameFit, FrameFraming, FrameTransform, LAYOUT_DOCUMENT_SCHEMA_VERSION, LAYOUT_ENGINE_VERSION,
+    FrameFit, FrameFraming, FrameTransform, LAYOUT_DOCUMENT_SCHEMA_V1,
+    LAYOUT_DOCUMENT_SCHEMA_VERSION, LAYOUT_ENGINE_V1, LAYOUT_ENGINE_VERSION,
     LAYOUT_OPERATOR_VERSION, LAYOUT_TREE_VERSION, LayoutDocument, LayoutDocumentError,
     LayoutMaskRef, LayoutNode, LayoutNodeKind, LayoutShadow, LinearRgb, MAX_LAYOUT_NODES,
-    PendingPhoto, PhotoBinding, ShapeContent, ShapeKind, TextAlign, TextContent,
+    MAX_SLICE_AXIS, MAX_SLICE_CELLS, PendingPhoto, PhotoBinding, ShapeContent, ShapeKind,
+    SliceCrop, SliceSettings, TextAlign, TextContent,
 };
 
 pub use analysis::{

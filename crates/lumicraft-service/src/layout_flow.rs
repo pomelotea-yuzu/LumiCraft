@@ -18,7 +18,9 @@ use lumicraft_core::{
     PhotoBinding, ROOT_NODE_ID,
 };
 
-use crate::archive::{LayoutAssetEntry, LayoutAssetKind, LayoutHistorySnapshot, SourceBinding};
+use crate::archive::{
+    LayoutAssetEntry, LayoutAssetKind, LayoutHistorySnapshot, LayoutNavigate, SourceBinding,
+};
 use crate::error::ServiceError;
 
 use crate::EditorService;
@@ -192,6 +194,260 @@ impl EditorService {
                 view_state,
             )
             .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
+    /// 首建网格：按行列/边距/间距把待放栏分格，未核验项留空框。
+    ///
+    /// `bindings` 与作品待放栏逐项对应；已核验且能解析确切修订的项给出 `Some`，
+    /// 未核验/失联给出 `None` 并在 `reasons` 标明稳定原因。一次确认，整文档校验。
+    ///
+    /// # Errors
+    /// 作品不存在、几何非法、待放栏与绑定不匹配、修订过期或写盘失败时返回稳定错误。
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_build_grid(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        spec: &lumicraft_core::GridSpec,
+        bindings: &[Option<PhotoBinding>],
+        reasons: &[String],
+        display_name: &str,
+    ) -> Result<lumicraft_core::GridBuildReport, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        let report = lumicraft_core::build_grid(&mut document, spec, bindings, reasons)
+            .map_err(|_| ServiceError::Fault("layout.build_grid"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))?;
+        Ok(report)
+    }
+
+    /// 从工作区解析待放栏每条的确切绑定并首建网格（一次确认）。
+    ///
+    /// 逐条按内容身份在工作区定位已验条目、取冻结确认文档，未验/失联的项记为
+    /// 留空并给出稳定原因；随后走 [`Self::layout_build_grid`] 的分格逻辑。
+    ///
+    /// # Errors
+    /// 作品不存在、几何非法、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_build_grid_from_source(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        spec: &lumicraft_core::GridSpec,
+        display_name: &str,
+    ) -> Result<lumicraft_core::GridBuildReport, ServiceError> {
+        let (bindings, reasons) = self.resolve_pending_bindings(asset_id)?;
+        self.layout_build_grid(
+            asset_id,
+            expected_revision,
+            spec,
+            &bindings,
+            &reasons,
+            display_name,
+        )
+    }
+
+    /// 逐条把作品待放栏解析为确切绑定：已验且能取到确认文档的给出 `Some`，
+    /// 未验/失联/无确认文档的给出 `None` 与稳定原因。返回与待放栏等长的两列。
+    fn resolve_pending_bindings(
+        &self,
+        asset_id: &str,
+    ) -> Result<(Vec<Option<PhotoBinding>>, Vec<String>), ServiceError> {
+        use crate::archive::Lookup;
+
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let pending = record.document.pending.clone();
+        let mut bindings = Vec::with_capacity(pending.len());
+        let mut reasons = Vec::with_capacity(pending.len());
+        for photo in &pending {
+            if !photo.verified {
+                bindings.push(None);
+                reasons.push(if photo.unavailable_reason.is_empty() {
+                    "pending.unverified".to_string()
+                } else {
+                    photo.unavailable_reason.clone()
+                });
+                continue;
+            }
+            let resolved = (|| -> Result<PhotoBinding, ServiceError> {
+                let (path, binding) = {
+                    let state = crate::lock(&self.state)?;
+                    let ws = state
+                        .workspace
+                        .as_ref()
+                        .ok_or(ServiceError::Fault("workspace.none"))?;
+                    let entry = ws
+                        .entries
+                        .iter()
+                        .find(|e| {
+                            e.verified_binding
+                                .as_ref()
+                                .is_some_and(|b| b.sha256 == photo.content_id)
+                        })
+                        .ok_or(ServiceError::Fault("layout.source_unverified"))?;
+                    let verified = entry
+                        .verified_binding
+                        .as_ref()
+                        .ok_or(ServiceError::Fault("layout.source_unverified"))?;
+                    (entry.path.clone(), verified.clone())
+                };
+                let prepared = self.prepare_source_expected(&path, Some(&binding))?;
+                let extent = prepared.info.effective_size;
+                let kind = prepared.info.source_kind;
+                let frozen = archive
+                    .frozen_rows(std::slice::from_ref(&binding.canonical_path))
+                    .map_err(|_| ServiceError::Fault("layout.archive"))?;
+                let Lookup::Matched(confirmed) =
+                    crate::archive::Archive::lookup_frozen(&frozen, &binding, kind, extent)
+                else {
+                    return Err(ServiceError::Fault("layout.no_confirmed_document"));
+                };
+                let document = confirmed.document;
+                document
+                    .validate(extent, kind)
+                    .map_err(|_| ServiceError::Fault("layout.confirmed_invalid"))?;
+                let (crop_width, crop_height) = effective_crop_size(&document, extent);
+                let imaging_deps = document.canonical_parts().join("|");
+                let revision = archive
+                    .stored_revision(&binding)
+                    .map_err(|_| ServiceError::Fault("layout.revision"))?
+                    .unwrap_or(confirmed.revision);
+                Ok(PhotoBinding {
+                    content_id: binding.sha256.clone(),
+                    variant_id: confirmed.variant_id,
+                    revision,
+                    crop_width,
+                    crop_height,
+                    input_interpretation: format!("{}:{}", extent.0, extent.1),
+                    imaging_deps,
+                })
+            })();
+            match resolved {
+                Ok(binding) => {
+                    bindings.push(Some(binding));
+                    reasons.push(String::new());
+                }
+                Err(e) => {
+                    bindings.push(None);
+                    reasons.push(e.stable_code());
+                }
+            }
+        }
+        Ok((bindings, reasons))
+    }
+
+    /// 重排选中画框：按中心纵坐标、横坐标、稳定层序依次落到给定槽位。
+    ///
+    /// # Errors
+    /// 作品不存在、目标非画框/锁定、槽位不匹配、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_rearrange_frames(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        node_ids: &[u64],
+        slot_transforms: &[lumicraft_core::FrameTransform],
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::rearrange_frames(&mut document, node_ids, slot_transforms)
+            .map_err(|_| ServiceError::Fault("layout.rearrange"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
+    /// 从空框恢复原绑定：按待放项稳定身份匹配，填回并消费待放项。
+    ///
+    /// # Errors
+    /// 作品不存在、待放项未找到、框已占用、修订过期或写盘失败时返回稳定错误。
+    pub fn layout_restore_empty_frame(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        frame_id: u64,
+        pending_identity: &str,
+        binding: PhotoBinding,
+        display_name: &str,
+    ) -> Result<u64, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let mut document = record.document;
+        lumicraft_core::restore_empty_frame(&mut document, frame_id, pending_identity, binding)
+            .map_err(|_| ServiceError::Fault("layout.restore_frame"))?;
+        archive
+            .commit_layout_step(
+                asset_id,
+                expected_revision,
+                display_name,
+                &document,
+                &record.view_state,
+            )
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))
+    }
+
+    /// 撤销或重做一步：在持久历史栈间移动当前步，返回恢复后的完整作品快照。
+    ///
+    /// 栈空时返回 `None`（调用方据此禁用按钮）；修订过期按迟到写拒绝。
+    ///
+    /// # Errors
+    /// 作品不存在、修订过期、历史损坏或写盘失败时返回稳定错误。
+    pub fn layout_navigate_history(
+        &self,
+        asset_id: &str,
+        expected_revision: u64,
+        direction: LayoutNavigate,
+    ) -> Result<Option<LayoutOpen>, ServiceError> {
+        let archive = self.layout_archive()?;
+        let record = archive
+            .load_layout_asset(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.open"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let step = archive
+            .navigate_layout_history(asset_id, expected_revision, direction)
+            .map_err(|_| ServiceError::Stale("layout.stale_revision"))?;
+        let Some(step) = step else {
+            return Ok(None);
+        };
+        let history = archive
+            .load_layout_history(asset_id)
+            .map_err(|_| ServiceError::Fault("layout.history"))?;
+        Ok(Some(LayoutOpen {
+            asset_id: record.asset_id,
+            display_name: record.display_name,
+            revision: step.revision,
+            document: step.document,
+            view_state: record.view_state,
+            history,
+        }))
     }
 
     /// 只更新视图状态（选择、视口），不产生修订与历史。
@@ -686,7 +942,21 @@ impl EditorService {
             .map_err(|_| ServiceError::Fault("layout.open"))?
             .ok_or(ServiceError::Fault("layout.missing"))?;
         let mut document = record.document;
-        document.pending.extend(photos.iter().cloned());
+        // 稳定待放项 ID：同一原片两修法（不同 variant/revision）各占一项；缺失时按
+        // 来源身份兜底生成。未验项保留原因，放置前须确认修订。
+        for photo in photos {
+            let mut item = photo.clone();
+            if item.item_id.is_empty() {
+                item.item_id = format!(
+                    "{}:{}:{}",
+                    item.source_photo_id, item.variant_id, item.revision
+                );
+                if item.item_id == "::0" {
+                    item.item_id.clone_from(&item.content_id);
+                }
+            }
+            document.pending.push(item);
+        }
         document
             .validate()
             .map_err(|_| ServiceError::Fault("layout.pending_invalid"))?;
@@ -812,6 +1082,7 @@ pub fn pending_from_binding(binding: &SourceBinding, revision: u64, name: &str) 
         variant_id: String::new(),
         revision,
         display_name: name.to_string(),
+        ..PendingPhoto::default()
     }
 }
 
@@ -926,6 +1197,92 @@ mod tests {
     }
 
     #[test]
+    fn navigate_history_undo_redo_returns_restored_work() {
+        let (_dir, service) = service_with_archive("nav");
+        let created = service.layout_create_blank(100, 100, "作品").unwrap();
+        let mut d2 = created.document.clone();
+        d2.canvas_width = 200;
+        let rev2 = service
+            .layout_commit_step(&created.asset_id, 1, "作品", &d2, "")
+            .unwrap();
+        let mut d3 = d2.clone();
+        d3.canvas_height = 300;
+        let rev3 = service
+            .layout_commit_step(&created.asset_id, rev2, "作品", &d3, "")
+            .unwrap();
+        assert_eq!(rev3, 3);
+
+        let undone = service
+            .layout_navigate_history(&created.asset_id, rev3, LayoutNavigate::Undo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(undone.revision, rev2);
+        assert_eq!(undone.document.canvas_width, 200);
+        assert_eq!(undone.document.canvas_height, 100);
+        let redone = service
+            .layout_navigate_history(&created.asset_id, rev2, LayoutNavigate::Redo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(redone.revision, rev3);
+        assert_eq!(redone.document.canvas_height, 300);
+        // 迟到写按旧修订拒绝。
+        assert!(
+            service
+                .layout_navigate_history(&created.asset_id, rev2, LayoutNavigate::Undo)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn build_grid_fills_verified_and_keeps_unverified_pending() {
+        let (_dir, service) = service_with_archive("grid");
+        let created = service.layout_create_blank(1000, 800, "网格作品").unwrap();
+        let photos = vec![
+            PendingPhoto::new("i-a", "ca", "", 2, "p-a", "甲"),
+            PendingPhoto::new("i-b", "cb", "", 3, "p-b", "乙"),
+        ];
+        let rev2 = service
+            .layout_add_pending_batch(&created.asset_id, 1, &photos, "网格作品")
+            .unwrap();
+        let spec = lumicraft_core::GridSpec {
+            rows: 1,
+            columns: 3,
+            margin: 10,
+            gutter: 5,
+        };
+        // b 的绑定为 None（来源失联）→ 留空框，a 填入第一格。
+        let report = service
+            .layout_build_grid(
+                &created.asset_id,
+                rev2,
+                &spec,
+                &[Some(sample_binding("ca")), None],
+                &[String::new(), "pending.unverified".to_string()],
+                "网格作品",
+            )
+            .unwrap();
+        assert_eq!(report.frame_ids.len(), 3);
+        assert_eq!(report.empty_slots, vec![1, 2], "失联格与多余格留空");
+        let opened = service.layout_open(&created.asset_id).unwrap();
+        assert_eq!(opened.document.pending.len(), 1);
+        assert_eq!(opened.document.pending[0].item_id, "i-b");
+        assert_eq!(opened.document.root.children.len(), 3);
+        // 迟到写被拒。
+        assert!(
+            service
+                .layout_build_grid(
+                    &created.asset_id,
+                    rev2,
+                    &spec,
+                    &[Some(sample_binding("ca")), None],
+                    &[String::new(), String::new()],
+                    "迟到",
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
     fn stale_revision_cannot_overwrite() {
         let (_dir, service) = service_with_archive("stale");
         let created = service.layout_create_blank(100, 100, "作品三").unwrap();
@@ -1028,12 +1385,14 @@ mod tests {
                 variant_id: String::new(),
                 revision: 2,
                 display_name: "甲".to_string(),
+                ..PendingPhoto::default()
             },
             PendingPhoto {
                 content_id: "cid-b".to_string(),
                 variant_id: "v1".to_string(),
                 revision: 5,
                 display_name: "乙".to_string(),
+                ..PendingPhoto::default()
             },
         ];
         let rev2 = service
@@ -1142,6 +1501,7 @@ mod tests {
             variant_id: String::new(),
             revision: 2,
             display_name: "甲".to_string(),
+            ..PendingPhoto::default()
         };
         let rev3 = service
             .layout_add_pending(&created.asset_id, rev2, pending, "组图套版")

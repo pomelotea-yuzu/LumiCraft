@@ -218,6 +218,7 @@ mod tests {
             variant_id: String::new(),
             revision: 1,
             display_name: "a.jpg".to_string(),
+            ..PendingPhoto::default()
         }
     }
 

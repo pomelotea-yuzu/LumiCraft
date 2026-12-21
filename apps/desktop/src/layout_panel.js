@@ -280,12 +280,24 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       ? view.entries.filter((e) => selected.has(e.photoId))
       : view.entries;
     // contentId 必须是内容摘要身份（换片核验依赖它），不能用工作区 photoId 兜底。
-    const photos = chosen.map((e) => ({
-      contentId: e.contentId ?? e.content_id ?? "",
-      variantId: e.variantId ?? e.variant_id ?? "",
-      revision: e.revision ?? 0,
-      displayName: e.displayName ?? e.display_name ?? e.name ?? "",
-    })).filter((p) => p.contentId);
+    // itemId/sourcePhotoId 冻结来源条目身份：同一原片两修法各占一项，换片后可找回。
+    const photos = chosen.map((e) => {
+      const contentId = e.contentId ?? e.content_id ?? "";
+      const variantId = e.variantId ?? e.variant_id ?? "";
+      const revision = e.revision ?? 0;
+      const sourcePhotoId = e.photoId ?? e.photo_id ?? "";
+      return {
+        contentId,
+        variantId,
+        revision,
+        displayName: e.displayName ?? e.display_name ?? e.name ?? "",
+        itemId: e.itemId ?? e.item_id ?? `${sourcePhotoId}:${variantId}:${revision}`,
+        sourcePhotoId,
+        sourceRevision: revision,
+        verified: e.usable === false ? false : true,
+        unavailableReason: e.usable === false ? (e.reason ?? "curation.unverified") : "",
+      };
+    }).filter((p) => p.contentId);
     if (photos.length === 0) {
       fail("选片条目缺少内容身份，无法放入");
       return false;
@@ -330,6 +342,77 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     } catch (error) {
       fail(error);
       return null;
+    }
+  }
+
+  // 首建规则网格：从工作区解析待放栏来源，按确认顺序分格。
+  async function buildGrid({ rows, columns, margin, gutter }, name) {
+    if (!state.document || !state.assetId) return null;
+    try {
+      const receipt = await invoke("prod_layout_build_grid_from_source", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          rows: rows || 3,
+          columns: columns || 3,
+          margin: margin || 0,
+          gutter: gutter || 0,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt) {
+        await open(state.assetId);
+        status(`已生成 ${rows || 3}×${columns || 3} 网格`);
+      }
+      return receipt;
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
+  // 重排选中画框：按中心位置落格。nodeIds 与 slotTransforms 一一对应。
+  async function rearrange(nodeIds, slotTransforms, name) {
+    if (!state.document || !state.assetId) return false;
+    try {
+      const receipt = await invoke("prod_layout_rearrange", {
+        req: {
+          assetId: state.assetId,
+          expectedRevision: state.revision,
+          nodeIds,
+          slotTransforms,
+          name: name || state.displayName,
+        },
+      });
+      if (receipt && receipt.revision === state.revision + 1) {
+        await open(state.assetId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      fail(error);
+      return false;
+    }
+  }
+
+  // 撤销／重做一步：服务返回恢复后的完整作品快照；栈空返回 false（按钮应禁用）。
+  async function navigate(direction, name) {
+    if (!state.document || !state.assetId) return false;
+    const intent = nextIntent(state);
+    try {
+      const receipt = await invoke("prod_layout_navigate", {
+        assetId: state.assetId,
+        expectedRevision: state.revision,
+        direction,
+      });
+      if (intent !== state.intent) return false; // 切作品/重开：丢弃迟到回执
+      if (!receipt) return false;
+      adoptReceipt(intent, receipt);
+      status(direction === "undo" ? "已撤销一步" : "已重做一步");
+      return true;
+    } catch (error) {
+      fail(error);
+      return false;
     }
   }
 
@@ -432,6 +515,9 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     placePendingByContent,
     bringFromCuration,
     saveTemplate,
+    buildGrid,
+    rearrange,
+    navigate,
     touchView,
     assembleGlyphs,
     addTextLayer,

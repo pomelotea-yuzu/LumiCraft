@@ -223,6 +223,7 @@ pub fn pending_from_candidate(cid: &str, variant: &str, revision: u64, name: &st
         variant_id: variant.to_string(),
         revision,
         display_name: name.to_string(),
+        ..PendingPhoto::default()
     }
 }
 

@@ -27,10 +27,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::plan::digest;
 
-/// V3-23 排版文档 schema。排版是独立文档，从 v1 起，不复用照片编辑的 v26。
-pub const LAYOUT_DOCUMENT_SCHEMA_VERSION: u32 = 1;
-/// V3-23 排版存档引擎标签（V3-22 为 0.28.0，本版递增）。
-pub const LAYOUT_ENGINE_VERSION: &str = "0.29.0";
+/// V3-24 排版文档 schema。排版是独立文档，从 v1 起，不复用照片编辑的 v26。
+///
+/// v2 增加切片设置、`PendingPhoto` 稳定项身份与前景节点；v1（V3-23）文档按原样
+/// 读取，缺省字段走 `Default`，成像解释保持 v1 语义。
+pub const LAYOUT_DOCUMENT_SCHEMA_VERSION: u32 = 2;
+/// V3-23 排版文档 schema：存档读取仍兼容，历史步骤按保存版本解释。
+pub const LAYOUT_DOCUMENT_SCHEMA_V1: u32 = 1;
+/// V3-24 排版存档引擎标签（V3-23 为 0.29.0，本版递增）。
+pub const LAYOUT_ENGINE_VERSION: &str = "0.30.0";
+/// V3-23 排版存档引擎标签，读取兼容。
+pub const LAYOUT_ENGINE_V1: &str = "0.29.0";
 /// 树结构版本；结构语义变化时递增，不复用旧解释。
 pub const LAYOUT_TREE_VERSION: u32 = 1;
 /// 排版算子语义版本：取景、边框、字距、混合语义变化时递增，进成像身份。
@@ -94,6 +101,8 @@ pub enum LayoutDocumentError {
     FrameNotFound,
     /// 目标画框已有绑定，不能重复放入。
     FrameOccupied,
+    /// 切片设置非法（行列、乘积、留隙、顺序或裁切框越界）。
+    Slice,
 }
 
 impl core::fmt::Display for LayoutDocumentError {
@@ -118,6 +127,7 @@ impl core::fmt::Display for LayoutDocumentError {
             Self::Pending => f.write_str("layout.pending"),
             Self::FrameNotFound => f.write_str("layout.frame_not_found"),
             Self::FrameOccupied => f.write_str("layout.frame_occupied"),
+            Self::Slice => f.write_str("layout.slice"),
         }
     }
 }
@@ -980,7 +990,11 @@ impl LayoutNode {
     }
 }
 
-/// 待放照片栏的一条：从组图／选片带入，按确认顺序显示实际文件与修订。
+/// 待放照片栏的一条：从实际选中范围或命名组图成员序列捕获，按确认顺序显示。
+///
+/// `item_id` 是独立稳定项 ID：同一原片的两个修法各占一项，换片后仍按该 ID 找回。
+/// `source_photo_id` 记录带入时的确切工作区条目身份，`source_revision` 冻结所选修订；
+/// 二者用于放置前核验。`verified` 为假表示只有摘要、原修订不可解析，放置前须确认。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingPhoto {
@@ -988,18 +1002,299 @@ pub struct PendingPhoto {
     pub variant_id: String,
     pub revision: u64,
     pub display_name: String,
+    /// V3-24 稳定待放项 ID；v1 文档缺省为空，读取时按内容身份兜底。
+    #[serde(default)]
+    pub item_id: String,
+    /// 带入时的来源工作区条目身份（核验用，缺省空表示旧档）。
+    #[serde(default)]
+    pub source_photo_id: String,
+    /// 带入时冻结的确切修订；0 表示未记录（旧档按 `revision` 解释）。
+    #[serde(default)]
+    pub source_revision: u64,
+    /// 是否已核验来源与确切修订；v1 文档缺省为真（旧档按已验处理）。
+    #[serde(default = "default_true")]
+    pub verified: bool,
+    /// 未核验/失联原因（稳定码，不携带用户数值）。
+    #[serde(default)]
+    pub unavailable_reason: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PendingPhoto {
+    fn default() -> Self {
+        Self {
+            content_id: String::new(),
+            variant_id: String::new(),
+            revision: 0,
+            display_name: String::new(),
+            item_id: String::new(),
+            source_photo_id: String::new(),
+            source_revision: 0,
+            verified: true,
+            unavailable_reason: String::new(),
+        }
+    }
 }
 
 impl PendingPhoto {
+    /// 从工作区条目构造一条已核验的待放项。
+    #[must_use]
+    pub fn new(
+        item_id: &str,
+        content_id: &str,
+        variant_id: &str,
+        revision: u64,
+        source_photo_id: &str,
+        display_name: &str,
+    ) -> Self {
+        Self {
+            content_id: content_id.to_string(),
+            variant_id: variant_id.to_string(),
+            revision,
+            display_name: display_name.to_string(),
+            item_id: item_id.to_string(),
+            source_photo_id: source_photo_id.to_string(),
+            source_revision: revision,
+            verified: true,
+            unavailable_reason: String::new(),
+        }
+    }
+
     fn validate(&self) -> Result<(), LayoutDocumentError> {
         if self.content_id.is_empty()
             || self.content_id.chars().count() > MAX_LABEL_CHARS
             || self.variant_id.chars().count() > MAX_LABEL_CHARS
             || self.display_name.chars().count() > MAX_LABEL_CHARS
+            || self.item_id.chars().count() > MAX_LABEL_CHARS
+            || self.source_photo_id.chars().count() > MAX_LABEL_CHARS
+            || self.unavailable_reason.chars().count() > MAX_LABEL_CHARS
         {
             return Err(LayoutDocumentError::Pending);
         }
         Ok(())
+    }
+
+    /// 稳定身份键：优先独立项 ID，旧档回退到内容身份 + 修订。
+    #[must_use]
+    pub fn identity_key(&self) -> String {
+        if self.item_id.is_empty() {
+            format!(
+                "{}:{}:{}",
+                self.content_id.to_ascii_lowercase(),
+                self.variant_id,
+                self.revision
+            )
+        } else {
+            self.item_id.clone()
+        }
+    }
+}
+
+/// 单批切片出片项上限；在生成矩形、缩略图与队列行前据此校验行列乘积。
+pub const MAX_SLICE_CELLS: usize = 256;
+/// 切片行列单边上限。
+pub const MAX_SLICE_AXIS: u32 = 64;
+/// 外沿裁切框与分割线的归一化坐标基准（千分比）。
+const SLICE_PERMILLE: u32 = 1000;
+
+/// 切片外沿裁切框：相对画布的归一化千分比矩形，参与出片的部分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceCrop {
+    pub left_permille: u32,
+    pub top_permille: u32,
+    pub right_permille: u32,
+    pub bottom_permille: u32,
+}
+
+impl Default for SliceCrop {
+    fn default() -> Self {
+        Self {
+            left_permille: 0,
+            top_permille: 0,
+            right_permille: SLICE_PERMILLE,
+            bottom_permille: SLICE_PERMILLE,
+        }
+    }
+}
+
+impl SliceCrop {
+    fn validate(&self) -> Result<(), LayoutDocumentError> {
+        if self.left_permille >= self.right_permille
+            || self.top_permille >= self.bottom_permille
+            || self.right_permille > SLICE_PERMILLE
+            || self.bottom_permille > SLICE_PERMILLE
+        {
+            return Err(LayoutDocumentError::Slice);
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        format!(
+            "crop:l:{}/t:{}/r:{}/b:{}",
+            self.left_permille, self.top_permille, self.right_permille, self.bottom_permille
+        )
+    }
+}
+
+/// 规则切片的几何与出片顺序。相对画布保存归一化坐标，端点按目标像素整数解析。
+///
+/// 首版为贯穿裁切框的直线分割：`v_cuts` 长度 = `columns - 1`、`h_cuts` 长度 =
+/// `rows - 1`；留隙数组与对应切线等长，正值从线两侧各去掉一半。`order` 是
+/// `0..rows*columns` 的一个排列（位置索引 = row * columns + column），默认行优先。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceSettings {
+    pub rows: u32,
+    pub columns: u32,
+    pub crop: SliceCrop,
+    /// 竖直切线（列间），相对裁切框宽度的归一化千分比，严格递增。
+    pub v_cuts_permille: Vec<u32>,
+    /// 水平切线（行间），相对裁切框高度的归一化千分比，严格递增。
+    pub h_cuts_permille: Vec<u32>,
+    /// 每条竖直切线的留隙（设计像素）。
+    pub v_gutters: Vec<u32>,
+    /// 每条水平切线的留隙（设计像素）。
+    pub h_gutters: Vec<u32>,
+    /// 出片顺序：位置索引排列。
+    pub order: Vec<u32>,
+}
+
+impl Default for SliceSettings {
+    fn default() -> Self {
+        Self::grid(3, 3)
+    }
+}
+
+impl SliceSettings {
+    /// 在整幅裁切框内构造等分网格，默认行优先顺序、零留隙。
+    #[must_use]
+    pub fn grid(rows: u32, columns: u32) -> Self {
+        let rows = rows.max(1);
+        let columns = columns.max(1);
+        let v_cuts = (1..columns).map(|i| i * SLICE_PERMILLE / columns).collect();
+        let h_cuts = (1..rows).map(|i| i * SLICE_PERMILLE / rows).collect();
+        let order = (0..rows * columns).collect();
+        Self {
+            rows,
+            columns,
+            crop: SliceCrop::default(),
+            v_cuts_permille: v_cuts,
+            h_cuts_permille: h_cuts,
+            v_gutters: vec![0; columns.saturating_sub(1) as usize],
+            h_gutters: vec![0; rows.saturating_sub(1) as usize],
+            order,
+        }
+    }
+
+    /// 行列乘积（带溢出检查）。
+    #[must_use]
+    pub fn cell_count(&self) -> Option<usize> {
+        (self.rows as usize).checked_mul(self.columns as usize)
+    }
+
+    fn validate(&self) -> Result<(), LayoutDocumentError> {
+        if self.rows == 0
+            || self.columns == 0
+            || self.rows > MAX_SLICE_AXIS
+            || self.columns > MAX_SLICE_AXIS
+            || self.cell_count().is_none_or(|n| n > MAX_SLICE_CELLS)
+        {
+            return Err(LayoutDocumentError::Slice);
+        }
+        self.crop.validate()?;
+        let v_count = self.columns.saturating_sub(1) as usize;
+        let h_count = self.rows.saturating_sub(1) as usize;
+        if self.v_cuts_permille.len() != v_count
+            || self.h_cuts_permille.len() != h_count
+            || self.v_gutters.len() != v_count
+            || self.h_gutters.len() != h_count
+        {
+            return Err(LayoutDocumentError::Slice);
+        }
+        let strictly_inside = |cuts: &[u32]| {
+            let mut prev = 0;
+            cuts.iter().all(|&c| {
+                let ok = c > prev && c < SLICE_PERMILLE;
+                prev = c;
+                ok
+            })
+        };
+        if !strictly_inside(&self.v_cuts_permille)
+            || !strictly_inside(&self.h_cuts_permille)
+            || self.v_gutters.iter().any(|&g| g > MAX_CANVAS_SIDE / 2)
+            || self.h_gutters.iter().any(|&g| g > MAX_CANVAS_SIDE / 2)
+        {
+            return Err(LayoutDocumentError::Slice);
+        }
+        // 顺序必须是 0..rows*columns 的一个排列。
+        let cells = self.cell_count().ok_or(LayoutDocumentError::Slice)?;
+        if self.order.len() != cells {
+            return Err(LayoutDocumentError::Slice);
+        }
+        let mut seen = vec![false; cells];
+        for &idx in &self.order {
+            let i = idx as usize;
+            if i >= cells || seen[i] {
+                return Err(LayoutDocumentError::Slice);
+            }
+            seen[i] = true;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn canonical(&self) -> Vec<String> {
+        let parts = vec![
+            format!("slice:r:{}/c:{}", self.rows, self.columns),
+            self.crop.canonical(),
+            format!(
+                "slice.vcuts:{}",
+                self.v_cuts_permille
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!(
+                "slice.hcuts:{}",
+                self.h_cuts_permille
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!(
+                "slice.vgut:{}",
+                self.v_gutters
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!(
+                "slice.hgut:{}",
+                self.h_gutters
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!(
+                "slice.order:{}",
+                self.order
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ];
+        parts
     }
 }
 
@@ -1020,6 +1315,9 @@ pub struct LayoutDocument {
     pub root: LayoutNode,
     /// 待放照片顺序。
     pub pending: Vec<PendingPhoto>,
+    /// 切片出片设置。V3-23 的 v1 文档没有该字段，读取时缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slices: Option<SliceSettings>,
 }
 
 impl Default for LayoutDocument {
@@ -1050,6 +1348,7 @@ impl LayoutDocument {
                 children: Vec::new(),
             },
             pending: Vec::new(),
+            slices: None,
         }
     }
 
@@ -1058,7 +1357,8 @@ impl LayoutDocument {
     /// # Errors
     /// 版本未知、节点非法、引用悬空或几何越界时返回稳定诊断码。
     pub fn validate(&self) -> Result<(), LayoutDocumentError> {
-        if self.schema != LAYOUT_DOCUMENT_SCHEMA_VERSION {
+        if self.schema != LAYOUT_DOCUMENT_SCHEMA_VERSION && self.schema != LAYOUT_DOCUMENT_SCHEMA_V1
+        {
             return Err(LayoutDocumentError::UnsupportedSchema(self.schema));
         }
         if self.tree_version != LAYOUT_TREE_VERSION {
@@ -1090,7 +1390,11 @@ impl LayoutDocument {
         }
         // 题签来源、画布延展背景都必须指向一个存在的画框；题签的字段在节点校验时已查。
         validate_caption_sources(&self.root, &frame_ids)?;
-        self.background.validate(&frame_ids)
+        self.background.validate(&frame_ids)?;
+        if let Some(slices) = self.slices.as_ref() {
+            slices.validate()?;
+        }
+        Ok(())
     }
 
     /// 进成像身份的规范串：画布、树内容与题签。视图状态（视口、选择、辅助线）不在其中。
@@ -1114,6 +1418,9 @@ impl LayoutDocument {
                 photo.revision,
                 photo.display_name
             ));
+        }
+        if let Some(slices) = self.slices.as_ref() {
+            parts.extend(slices.canonical());
         }
         parts
     }
@@ -1262,6 +1569,74 @@ mod tests {
             doc.validate(),
             Err(LayoutDocumentError::UnsupportedSchema(999))
         );
+    }
+
+    #[test]
+    fn v1_schema_document_is_accepted() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        doc.schema = LAYOUT_DOCUMENT_SCHEMA_V1;
+        assert!(doc.validate().is_ok(), "{:?}", doc.validate());
+    }
+
+    #[test]
+    fn default_grid_slices_are_valid() {
+        let mut doc = LayoutDocument::blank(1920, 1080);
+        doc.slices = Some(SliceSettings::grid(3, 3));
+        assert!(doc.validate().is_ok(), "{:?}", doc.validate());
+        let s = doc.slices.as_ref().unwrap();
+        assert_eq!(s.cell_count(), Some(9));
+        assert_eq!(s.v_cuts_permille, vec![333, 666]);
+        assert_eq!(s.order, (0..9).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn slice_settings_are_part_of_identity() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        let before = doc.identity();
+        doc.slices = Some(SliceSettings::grid(2, 2));
+        assert_ne!(before, doc.identity(), "切片设置进成像身份");
+    }
+
+    #[test]
+    fn slice_rejects_zero_axis_and_bad_product() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        // grid() 会把 0 夹到 1，这里直接构造零行以覆盖非法输入。
+        let mut zero = SliceSettings::grid(1, 1);
+        zero.rows = 0;
+        doc.slices = Some(zero);
+        assert_eq!(doc.validate(), Err(LayoutDocumentError::Slice));
+        // 超出单批项上限的行列乘积被拒（64×64 = 4096 > 256）。
+        doc.slices = Some(SliceSettings::grid(64, 64));
+        assert_eq!(doc.validate(), Err(LayoutDocumentError::Slice));
+    }
+
+    #[test]
+    fn slice_rejects_bad_order_and_cuts() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        let mut s = SliceSettings::grid(2, 2);
+        s.order = vec![0, 0, 2, 3]; // 重复索引
+        doc.slices = Some(s);
+        assert_eq!(doc.validate(), Err(LayoutDocumentError::Slice));
+        let mut s2 = SliceSettings::grid(2, 2);
+        s2.v_cuts_permille = vec![0]; // 不在 (0, 1000)
+        doc.slices = Some(s2);
+        assert_eq!(doc.validate(), Err(LayoutDocumentError::Slice));
+    }
+
+    #[test]
+    fn slice_roundtrip_serde_and_v1_missing_field() {
+        let mut doc = LayoutDocument::blank(100, 100);
+        doc.slices = Some(SliceSettings::grid(2, 3));
+        let json = serde_json::to_string(&doc).unwrap();
+        let back: LayoutDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, doc);
+        // v1 文档缺少 slices 字段，读取时缺省为 None；schema 也回到 v1。
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("slices");
+        value["schema"] = serde_json::json!(LAYOUT_DOCUMENT_SCHEMA_V1);
+        let legacy: LayoutDocument = serde_json::from_value(value).unwrap();
+        assert!(legacy.slices.is_none());
+        assert!(legacy.validate().is_ok());
     }
 
     #[test]
