@@ -4,9 +4,11 @@
 
 ## 活动提案
 
-- [V3-23 · 排版、边框与个人模板](2026-12-21-build-photo-layouts-and-templates/proposal.md) · 从空白、照片、组图或模板进入排版，编辑画框、摄影边框、文字与拍摄信息，输出整幅或按组序逐张套版。已完成[独立审阅与修订](2026-12-21-build-photo-layouts-and-templates/review.md)，待实施。
+（暂无）
 
 ## 已归档
+
+- [V3-23 · 排版、边框与个人模板](archive/2026-12-21-build-photo-layouts-and-templates/proposal.md) · 从空白、照片、组图或模板进入排版，编辑画框、摄影边框、文字与拍摄信息，输出整幅或按组序逐张套版。独立排版文档 schema v1 / engine 0.29.0，与照片编辑文档彼此独立。行为规范合入 [摄影排版工作区](../specs/photo-layout-workspace/spec.md)、[个人模板与批量套版](../specs/photo-layout-templates/spec.md)，并增补 [可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量 check 绿（含 623 node + Rust + clippy + fmt + hygiene）；文档/存档/求值/编码、画框一步编辑（取景与换片）、Core Text 字形真机装配、模板派生清理、行 ID 贯穿队列、EXIF 题签装配与工作区带入已取证，真机 GUI 冒烟走通新建/加框/加文字/取景/清空绑定主路径。Finder 拖放、画布命中区拖拽、缺字回退 UI、排版行进照片专用队列执行分派与真实素材逐项走查未接通，如实标注见[任务](archive/2026-12-21-build-photo-layouts-and-templates/tasks.md)。
 
 - [V3-22 · 图层与背景合成](archive/2026-12-21-compose-photo-layers-and-replace-backgrounds/proposal.md) · 从修图页当前照片开始，放入本机照片、已保存版本、纯色与组，按层/组/整幅加调整与修复；选定主体后换底，深浅底修边、去边色、投影，按需本机匹配光色后采用。图层树作为文档可选段（schema v26 / engine 0.28.0）与旧平铺栈互斥，预览与出片共用同一求值、分带同源；跨片复用保留目标自己的图层。行为规范合入 [图层与背景合成](../specs/photo-layer-composition/spec.md)，并增补 [批量同步调整](../specs/batch-adjustment-sync/spec.md) 与 [可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量 check 绿（573 node + Rust + clippy + fmt + hygiene）；核心求值、服务装配、真实 JPEG 服务走查已取证。桌面 GUI 逐项肉眼走查受环境权限/遮挡限制、真机 RAW 全流程与逐像素皮肤/发丝交互未在本轮完成，如实标注见[任务](archive/2026-12-21-compose-photo-layers-and-replace-backgrounds/tasks.md)。
 

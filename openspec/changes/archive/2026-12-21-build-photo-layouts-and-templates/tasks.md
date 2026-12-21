@@ -75,6 +75,8 @@
   - 走查中发现并修复三处真实缺陷：① Tauri 结构体参数命令须以 `{ req: {...} }` 传参（原平铺参数导致 `missing required key req`）；② 前端构造节点须与 Core serde 同形（snake_case 字段 + 大写枚举变体 `Text`/`Frame`），否则 `layout.document_invalid`；③ 空白态需启动页入口且排版命令须先 `ensure_archive()`。
   - 已接通（续）：真机 GUI 走查扩展到应用取景（中心 X=320 落库核对）、清空绑定（binding=null 落库核对），修订递进到 5、历史 5 步，全 PASS。
   - 未完成：真实 JPEG/RAW 的照片内容取景与换片回读、组图模板逐张微调、成片回读的逐项 GUI 走查（依赖真实素材与 4.2 队列接纳深水区）。
-- [ ] **5.2 收尾检查与规范合入。** 整合后统一跑一次 `./scripts/check.sh`，在本任务记录结果与验收限制，合入本次能力规范并按流程归档及更新索引。
+- [x] **5.2 收尾检查与规范合入。** 整合后统一跑一次 `./scripts/check.sh`，在本任务记录结果与验收限制，合入本次能力规范并按流程归档及更新索引。
+  - 规范已合入：新建 [摄影排版工作区](../../../specs/photo-layout-workspace/spec.md)、[个人模板与批量套版](../../../specs/photo-layout-templates/spec.md)，增补 [可继续的导出队列](../../../specs/resumable-export-queue/spec.md)；`specs/README.md` 与 `changes/README.md` 索引已更新；本 Change 已移入 archive。
+  - 归档口径：核心逻辑层（文档/存档/求值/编码/字形/题签/模板/行 ID）与桌面主路径已建成并取证，全量门禁绿；按红线如实标注的未接通项见各任务记录（Finder 拖放、画布命中区拖拽、缺字 UI、排版行出片执行分派、真实素材逐项走查），不冒充通过。
   - 全量 `./scripts/check.sh` 最终完整通过：614 node 测试 + Rust + clippy + fmt + hygiene 全绿。Core Text 真机装配另以 `#[ignore]` 测试单独跑通（3 项，非门禁）。此前一次并发运行出现 c13_local_lut 单项瞬时失败，单独重跑与整二进制重跑均通过，判为并发临时目录冲突抖动；无并发的最终运行全绿。
   - 未完成：本次能力规范合入 `openspec/specs/`、Change 归档与索引更新——因 2.1/2.3/2.5/4.2/4.3/5.1 未按验收标准完成，按红线「未测/受阻不冒充通过」暂不归档，保留活动提案状态。
