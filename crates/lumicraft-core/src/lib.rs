@@ -44,7 +44,9 @@ pub use layer_composition_ops::{
     blend_channel, clip_writeback, defringe_rgba, effect_writeback, repair_accumulate,
     repair_processed_color, shadow_layer, soften_rgba, source_over_rgba,
 };
+pub mod layout_batch;
 pub mod layout_eval;
+pub mod layout_template;
 pub mod lens_blur;
 pub mod lens_exec;
 pub mod lens_metrics;
@@ -80,9 +82,13 @@ pub mod warp;
 pub mod warp_metrics;
 pub mod work;
 
+pub use layout_batch::{LayoutBatchDraft, LayoutBatchRow};
 pub use layout_eval::{
     LayoutInputs, LayoutMaskField, LayoutNodeAsset, compose_layout, layout_mask_key, shape_key,
     text_glyph_key,
+};
+pub use layout_template::{
+    TemplateDerivation, TemplateSaveOptions, apply_template_slot, derive_template,
 };
 pub use photo_layout::{
     CanvasBackground, Caption, CaptionField, CaptionFieldValue, ExifFieldKind, FrameBorder,

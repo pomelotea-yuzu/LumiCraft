@@ -525,8 +525,10 @@ pub struct LayoutMaskRef {
 
 impl LayoutMaskRef {
     fn validate(&self) -> Result<(), LayoutDocumentError> {
-        if self.object_id.is_empty()
-            || self.content_id.is_empty()
+        // 模板里的布局蒙版是未填充意图：两侧 ID 同时为空合法（待套用时重建）。
+        let unfilled = self.object_id.is_empty() && self.content_id.is_empty();
+        let filled = !self.object_id.is_empty() && !self.content_id.is_empty();
+        if !unfilled && !filled
             || self.object_id.chars().count() > MAX_LABEL_CHARS
             || self.content_id.chars().count() > MAX_LABEL_CHARS
             || !(-512..=512).contains(&self.inset)
@@ -541,6 +543,12 @@ impl LayoutMaskRef {
     pub fn canonical(&self) -> Vec<String> {
         if !self.enabled {
             return vec!["lmask:off".to_string()];
+        }
+        if self.object_id.is_empty() && self.content_id.is_empty() {
+            return vec![format!(
+                "lmask:unfilled/i:{}/f:{}",
+                self.inset, self.feather
+            )];
         }
         vec![
             "lmask:on".to_string(),
@@ -723,7 +731,7 @@ impl ShapeContent {
 }
 
 /// 题签字段的可读类别。日期用 EXIF 拍摄日期语义，不猜时区。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ExifFieldKind {
     Camera,

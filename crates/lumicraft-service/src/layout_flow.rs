@@ -215,6 +215,64 @@ impl EditorService {
             .map_err(|_| ServiceError::Fault("layout.delete"))
     }
 
+    /// 从已保存的作品另存一份个人模板：清理照片绑定、待放栏、自动 EXIF 与
+    /// 照片专属蒙版，只留用户确认的版式、样式与留用内容。
+    ///
+    /// `template_id` 为空表示新建，非空表示替换同名模板的新修订（新建一份记录）。
+    ///
+    /// # Errors
+    /// 作品不存在、派生文档非法或存档失败时返回稳定错误。
+    pub fn layout_save_as_template(
+        &self,
+        work_id: &str,
+        template_id: &str,
+        display_name: &str,
+        options: &lumicraft_core::TemplateSaveOptions,
+    ) -> Result<(String, lumicraft_core::TemplateDerivation), ServiceError> {
+        let archive = self.layout_archive()?;
+        let work = archive
+            .load_layout_asset(work_id)
+            .map_err(|_| ServiceError::Fault("layout.work_load"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let derivation = lumicraft_core::derive_template(&work.document, options);
+        derivation
+            .document
+            .validate()
+            .map_err(|_| ServiceError::Fault("layout.template_invalid"))?;
+        let id = if template_id.is_empty() {
+            new_layout_asset_id()
+        } else {
+            template_id.to_string()
+        };
+        if template_id.is_empty() {
+            archive
+                .create_layout_asset(
+                    &id,
+                    LayoutAssetKind::Template,
+                    display_name,
+                    &derivation.document,
+                    "",
+                )
+                .map_err(|_| ServiceError::Fault("layout.template_create"))?;
+        } else {
+            // 替换已有模板：按当前修订追加一步，产生新修订而不覆盖历史。
+            let existing = archive
+                .load_layout_asset(&id)
+                .map_err(|_| ServiceError::Fault("layout.template_load"))?
+                .ok_or(ServiceError::Fault("layout.template_missing"))?;
+            archive
+                .commit_layout_step(
+                    &id,
+                    existing.revision,
+                    display_name,
+                    &derivation.document,
+                    &existing.view_state,
+                )
+                .map_err(|_| ServiceError::Fault("layout.template_replace"))?;
+        }
+        Ok((id, derivation))
+    }
+
     /// 从当前已确认修法冻结一份照片来源，供「放入排版」使用。
     ///
     /// 记录确切文件内容身份、方案/修订、裁后尺寸、输入解释与成像依赖；随后来源
@@ -455,6 +513,45 @@ mod tests {
         );
         let opened = service.layout_open(&created.asset_id).unwrap();
         assert_eq!(opened.document.canvas_height, 100);
+    }
+
+    #[test]
+    fn save_as_template_strips_private_data() {
+        let (_dir, service) = service_with_archive("save-template");
+        let work = service.layout_create_blank(800, 600, "带照片作品").unwrap();
+        let (rev, _node) = service
+            .layout_add_frame(&work.asset_id, 1, sample_binding("private"), "带照片作品")
+            .unwrap();
+        assert_eq!(rev, 2);
+        let (template_id, derivation) = service
+            .layout_save_as_template(
+                &work.asset_id,
+                "",
+                "我的边框",
+                &lumicraft_core::TemplateSaveOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(derivation.emptied_frames.len(), 1);
+        let tpl = service.layout_open(&template_id).unwrap();
+        assert_eq!(tpl.document.frame_ids().len(), 1);
+        assert!(
+            tpl.document
+                .frame_ids()
+                .contains(&derivation.emptied_frames[0])
+        );
+        // 模板中画框为空占位、无溯源路径、无待放栏。
+        let frame = tpl
+            .document
+            .root
+            .children
+            .iter()
+            .find(|n| n.node_id == derivation.emptied_frames[0])
+            .unwrap();
+        match &frame.kind {
+            LayoutNodeKind::Frame { binding, .. } => assert!(binding.is_none()),
+            _ => panic!(),
+        }
+        assert_eq!(tpl.document.pending.len(), 0);
     }
 
     #[test]

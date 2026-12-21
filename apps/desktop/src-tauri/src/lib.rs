@@ -750,6 +750,8 @@ pub fn run() {
             production::layout::prod_layout_freeze_current,
             production::layout::prod_layout_touch_view,
             production::layout::prod_layout_delete,
+            production::layout::prod_layout_save_template,
+            production::layout::prod_layout_caption_preflight,
             production::skin::prod_skin_detect,
             production::skin::prod_skin_confirm,
             production::skin::prod_skin_detect_for,

@@ -156,6 +156,55 @@ pub fn prod_layout_add_pending(
     Ok(serde_json::json!({ "ok": true, "revision": revision }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutSaveTemplateReq {
+    pub work_id: String,
+    #[serde(default)]
+    pub template_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub keep_badge_nodes: Vec<u64>,
+    #[serde(default)]
+    pub keep_nodes: Vec<u64>,
+    #[serde(default)]
+    pub keep_manual_overrides: Vec<(u64, usize)>,
+    pub fallback_background: Option<serde_json::Value>,
+}
+
+#[tauri::command]
+pub fn prod_layout_save_template(
+    state: State<'_, ProdState>,
+    req: LayoutSaveTemplateReq,
+) -> Result<serde_json::Value, String> {
+    use lumicraft_core::TemplateSaveOptions;
+    let fallback = req
+        .fallback_background
+        .as_ref()
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|_| "layout.background_invalid".to_string())?
+        .unwrap_or_default();
+    let options = TemplateSaveOptions {
+        keep_badge_nodes: req.keep_badge_nodes,
+        keep_nodes: req.keep_nodes,
+        keep_manual_overrides: req.keep_manual_overrides,
+        fallback_background: fallback,
+    };
+    let (template_id, derivation) = state
+        .service
+        .layout_save_as_template(&req.work_id, &req.template_id, &req.name, &options)
+        .map_err(|e| state.fail(e))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "templateId": template_id,
+        "emptiedFrames": derivation.emptied_frames,
+        "removedNodes": derivation.removed_nodes,
+        "clearedAutoFields": derivation.cleared_auto_fields,
+        "clearedPending": derivation.cleared_pending,
+    }))
+}
+
 #[tauri::command]
 pub fn prod_layout_freeze_current(
     state: State<'_, ProdState>,
@@ -178,6 +227,36 @@ pub fn prod_layout_touch_view(
         .layout_touch_view(&asset_id, &view_state)
         .map(|_| serde_json::json!({ "ok": true }))
         .map_err(|e| state.fail(e))
+}
+
+/// 题签预检：前端把已核验字段回执交给服务，按当前来源与代次冻结，返回可接纳状态。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutCaptionReq {
+    pub caption: serde_json::Value,
+    pub frame_content_id: String,
+    pub generation: u64,
+    pub receipts: Vec<serde_json::Value>,
+    pub missing_style: Option<String>,
+}
+
+#[tauri::command]
+pub fn prod_layout_caption_preflight(
+    _state: State<'_, ProdState>,
+    req: LayoutCaptionReq,
+) -> Result<serde_json::Value, String> {
+    use lumicraft_service::{CaptionFieldReceipt, CaptionResolver, freeze_caption};
+    let caption: lumicraft_core::Caption =
+        serde_json::from_value(req.caption).map_err(|_| "layout.caption_invalid".to_string())?;
+    let mut resolver = CaptionResolver::new(req.frame_content_id);
+    resolver.generation = req.generation;
+    for value in &req.receipts {
+        let receipt: CaptionFieldReceipt = serde_json::from_value(value.clone())
+            .map_err(|_| "layout.caption_receipt_invalid".to_string())?;
+        resolver.accept(receipt);
+    }
+    let pre = freeze_caption(&caption, &resolver, req.missing_style.as_deref());
+    serde_json::to_value(pre).map_err(|_| "layout.caption_serialize".to_string())
 }
 
 #[tauri::command]

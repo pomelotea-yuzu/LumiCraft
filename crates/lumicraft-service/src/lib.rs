@@ -71,6 +71,8 @@ pub mod frame_ledger;
 pub mod gesture;
 mod history_flow;
 pub mod layer_tree;
+pub mod layout_caption;
+pub mod layout_export;
 mod layout_flow;
 /// V3-13 · 本机模型与离线能力的纯逻辑核心。
 pub mod local_models;
@@ -201,6 +203,13 @@ pub use frame::{
 pub use gesture::{
     CommitOutcome, EditLedger, EditPatch, FreezeReason, GestureToken, LedgerError,
     MAX_UNDO_HISTORY, RevisionRecord,
+};
+pub use layout_caption::{
+    AutoFieldState, CaptionFieldReceipt, CaptionPreflight, CaptionResolver, FrozenField,
+    FrozenFieldStatus, freeze_caption, render_caption_line, verified_cache_entry,
+};
+pub use layout_export::{
+    LayoutExportFormat, LayoutExportSpec, export_layout_bytes, matches_canvas_aspect,
 };
 pub use layout_flow::{LayoutOpen, new_layout_asset_id, pending_from_binding};
 pub use ledger::{LedgerEvent, LedgerLog, LedgerPhase, OwnerKind as LedgerOwner};
