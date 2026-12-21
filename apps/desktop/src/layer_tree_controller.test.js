@@ -1,0 +1,278 @@
+// V3-22 · 图层树控制器的确定性测试：wire 转换、选择投影、结构编辑、
+// 复制换底隔离、剪贴/背景/修复关系校验、在途回执过期。
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  initialTree,
+  treeFromWire,
+  treeToWire,
+  nodeKind,
+  isEffect,
+  isContent,
+  flatRows,
+  allNodes,
+  findNode,
+  primaryPhoto,
+  validateTree,
+  createLayerTreeController,
+  ROOT_ID,
+} from "./layer_tree_controller.js";
+
+function treeWith(ids) {
+  const t = initialTree();
+  t.root.children = ids.map((id) => ({
+    id,
+    name: `n${id}`,
+    content: { kind: "photo", source: { CurrentPhoto: { instance: true, subject_cutout: false } } },
+    visible: true,
+    locked: false,
+    opacity: 100,
+    blend: "Normal",
+    children: [],
+  }));
+  return t;
+}
+
+test("wire 往返：外部标记枚举归一并可还原", () => {
+  const wire = {
+    version: 1,
+    enabled: true,
+    template: "",
+    root: {
+      id: 1,
+      name: "整幅作品",
+      kind: "Root",
+      visible: true,
+      opacity: 100,
+      transform: {},
+      children: [
+        {
+          id: 2,
+          name: "人物",
+          kind: { Photo: { CurrentPhoto: { instance: false, subject_cutout: true } } },
+          visible: true,
+          opacity: 100,
+          transform: {},
+          children: [],
+        },
+      ],
+    },
+  };
+  const inner = treeFromWire(wire);
+  assert.equal(nodeKind(inner.root), "root");
+  assert.equal(nodeKind(inner.root.children[0]), "photo");
+  const back = treeToWire(inner);
+  assert.equal(back.root.kind, "Root");
+  assert.ok(back.root.children[0].kind.Photo);
+  assert.equal(back.root.children[0].kind.Photo.CurrentPhoto.subject_cutout, true);
+});
+
+test("flatRows 反向展示且效果行缩进", () => {
+  const t = treeWith([2, 3]);
+  t.root.children[0].children.push({
+    id: 4,
+    name: "调整",
+    content: { kind: "adjustment", params: {} },
+    visible: true,
+    opacity: 100,
+    blend: "Normal",
+    children: [],
+  });
+  const rows = flatRows(t);
+  assert.deepEqual(rows.map((r) => [r.node.id, r.depth]), [[2, 0], [4, 1], [3, 0]]);
+  assert.ok(isEffect(rows[1].node));
+  assert.ok(isContent(rows[0].node));
+});
+
+test("primaryPhoto 找主节点不看实例", () => {
+  const t = treeWith([5, 6]);
+  t.root.children[0].content.source.CurrentPhoto.instance = false;
+  assert.equal(primaryPhoto(t).id, 5);
+});
+
+test("validateTree 拒绝剪贴不紧邻、悬空背景、修复非照片", () => {
+  const t = treeWith([2, 3, 4]);
+  t.root.children[2].clip_to = 2; // 隔了 3，非紧邻
+  assert.equal(validateTree(t), "layer_composition.clip_target");
+
+  const t2 = treeWith([2, 3]);
+  t2.root.children[0].background_for = 999;
+  assert.equal(validateTree(t2), "layer_composition.background_target");
+
+  const t3 = treeWith([2]);
+  t3.root.children.push({
+    id: 9,
+    name: "修复",
+    content: { kind: "repair", ref: { photo_id: 999 } },
+    visible: true,
+    opacity: 100,
+    blend: "Normal",
+    children: [],
+  });
+  assert.equal(validateTree(t3), "layer_composition.repair_target");
+});
+
+test("查看操作不写历史：选择/单看/折叠只改内存", () => {
+  let commits = 0;
+  const t = treeWith([2, 3]);
+  const c = createLayerTreeController({
+    currentTree: () => t,
+    applyTree: async () => { commits += 1; return true; },
+    status: () => {},
+  });
+  c.select(3, "mask");
+  c.setSolo(3);
+  c.toggleFold(3);
+  assert.equal(c.state.selected, 3);
+  assert.equal(c.state.target, "mask");
+  assert.equal(commits, 0, "查看操作不写历史");
+});
+
+test("rename/显隐/透明度：一次动作一次补丁", async () => {
+  let current = treeWith([2, 3]);
+  const patches = [];
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => { patches.push(next); current = next; return true; },
+    status: () => {},
+  });
+  await c.rename(2, "人物");
+  assert.equal(findNode(current, 2).name, "人物");
+  await c.setFlag(2, "locked", true);
+  assert.equal(findNode(current, 2).locked, true);
+  await c.setOpacity(3, 60);
+  assert.equal(findNode(current, 3).opacity, 60);
+  assert.equal(patches.length, 3);
+});
+
+test("duplicate 副本分配新 ID，原节点不变", async () => {
+  let current = treeWith([2, 3]);
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => { current = next; return true; },
+    status: () => {},
+  });
+  await c.duplicate(3);
+  assert.equal(current.root.children.length, 3);
+  const copy = current.root.children[2];
+  assert.notEqual(copy.id, 3, "副本拿到新 ID");
+  assert.ok(copy.id > 3);
+  assert.equal(findNode(current, 3).id, 3, "原节点不变");
+});
+
+test("duplicate 组副本重映内部剪贴到副本对应层", async () => {
+  let current = treeWith([2]);
+  const group = {
+    id: 10,
+    name: "组",
+    content: { kind: "group" },
+    visible: true, opacity: 100, blend: "Normal", children: [
+      { id: 11, name: "底", content: { kind: "photo", source: { CurrentPhoto: { instance: true, subject_cutout: false } } }, visible: true, opacity: 100, blend: "Normal", children: [] },
+      { id: 12, name: "纹理", content: { kind: "photo", source: { CurrentPhoto: { instance: true, subject_cutout: false } } }, visible: true, opacity: 100, blend: "Normal", clip_to: 11, children: [] },
+    ],
+  };
+  current.root.children.push(group);
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => { current = next; return true; },
+    status: () => {},
+  });
+  await c.duplicate(10);
+  const copy = current.root.children[2];
+  const copyClip = copy.children[1];
+  assert.notEqual(copyClip.id, 12);
+  assert.equal(copyClip.clip_to, copy.children[0].id, "副本剪贴指向副本内对应层");
+  assert.equal(findNode(current, 12).clip_to, 11, "原组剪贴不变");
+});
+
+test("duplicate 单独复制主体解除背景关联", async () => {
+  let current = treeWith([2]);
+  current.root.children[0].content = { kind: "photo", source: { CurrentPhoto: { instance: false, subject_cutout: false } } };
+  current.root.children.push({
+    id: 99, name: "背景", content: { kind: "solid", color: [0,0,0] },
+    visible: true, opacity: 100, blend: "Normal", children: [],
+  });
+  current.root.children[0].background_for = 99;
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => { current = next; return true; },
+    status: () => {},
+  });
+  await c.duplicate(2, { detachBackground: true });
+  assert.equal(findNode(current, 2).background_for, 99, "原主体关联不变");
+  const copy = current.root.children[1];
+  assert.notEqual(copy.id, 2);
+  assert.equal(copy.background_for, undefined, "副本解除关联");
+});
+
+test("group/ungroup 与在途回执过期", async () => {
+  let current = treeWith([2, 3]);
+  const c = createLayerTreeController({
+    currentTree: () => current,
+    applyTree: async (next) => { current = next; return true; },
+    status: () => {},
+  });
+  await c.group([2, 3]);
+  assert.equal(nodeKind(current.root.children[0]), "group");
+  assert.equal(current.root.children[0].children.length, 2);
+  await c.ungroup(current.root.children[0].id);
+  assert.equal(current.root.children.length, 2);
+
+  // 过期回执：applyTree 前代次变化 → 不落新代次。
+  let accepted = 0;
+  const c2 = createLayerTreeController({
+    currentTree: () => treeWith([2, 3]),
+    applyTree: async () => { c2.invalidate(); accepted += 1; return true; },
+    status: () => {},
+  });
+  const result = await c2.rename(2, "过期");
+  assert.equal(result, null, "代次变化的回执被丢弃");
+});
+
+function ctrl(get, set, msgs = []) {
+  return createLayerTreeController({
+    currentTree: get,
+    applyTree: async (next) => { set(next); return true; },
+    status: (m) => msgs.push(m),
+  });
+}
+
+test("2.2 主节点保护：删除被拒，隐藏允许", async () => {
+  let current = initialTree();
+  const msgs = [];
+  const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  assert.equal(c.isPrimary(2), true);
+  await c.remove(2);
+  assert.equal(current.root.children.length, 1, "主节点未被删除");
+  assert.ok(msgs.some((m) => m.includes("主节点")));
+  await c.setFlag(2, "visible", false);
+  assert.equal(findNode(current, 2).visible, false);
+});
+
+test("2.2 剪贴到紧邻下方、再次点击解除", async () => {
+  let current = treeWith([2, 3]);
+  const c = ctrl(() => current, (n) => { current = n; });
+  await c.setClip(3);
+  assert.equal(findNode(current, 3).clip_to, 2);
+  await c.setClip(3);
+  assert.equal(findNode(current, 3).clip_to, undefined);
+});
+
+test("2.2 锁定冲突：编组整体拒绝", async () => {
+  let current = treeWith([2, 3]);
+  current.root.children[0].locked = true;
+  const msgs = [];
+  const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  await c.group([2, 3]);
+  assert.equal(current.root.children.length, 2, "锁定对象参与，未编组");
+  assert.ok(msgs.some((m) => m.includes("锁定")));
+});
+
+test("2.2 指定背景关联", async () => {
+  let current = treeWith([2, 3]);
+  current.root.children[1].content = { kind: "solid", color: [0,0,0] };
+  const c = ctrl(() => current, (n) => { current = n; });
+  await c.setBackgroundFor(3, 2);
+  assert.equal(findNode(current, 3).background_for, 2);
+});

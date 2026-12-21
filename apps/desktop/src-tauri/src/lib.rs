@@ -739,6 +739,7 @@ pub fn run() {
             production::composition::prod_composition_relink,
             production::composition::prod_composition_set_stack,
             production::composition::prod_composition_import,
+            production::layer_tree::prod_layer_tree_set,
             production::skin::prod_skin_detect,
             production::skin::prod_skin_confirm,
             production::skin::prod_skin_detect_for,

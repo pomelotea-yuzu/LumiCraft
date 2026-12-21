@@ -414,6 +414,27 @@ impl EditorService {
         Ok(())
     }
 
+    /// 把一份图层合成树写入当前草稿（一次补丁 = 一次可撤销步）。
+    ///
+    /// 与所有编辑一样经账本草稿 → `commit()` 权威段落地并排队保存；`None` 移除树。
+    ///
+    /// # Errors
+    /// 树非法（含与旧平铺栈冲突）、无会话或账本冻结。
+    pub fn set_layer_composition(
+        &self,
+        tree: Option<lumicraft_core::LayerComposition>,
+    ) -> Result<(), ServiceError> {
+        if let Some(tree) = tree.as_ref() {
+            tree.validate()
+                .map_err(|_| ServiceError::Document(lumicraft_core::DocumentError::Malformed))?;
+        }
+        let mut state = lock(&self.state)?;
+        let ledger = state.ledger.as_mut().ok_or(ServiceError::NoSession)?;
+        let draft = ledger.apply_implicit(&[crate::gesture::EditPatch::LayerComposition(tree)])?;
+        state.draft = draft.global.clone();
+        Ok(())
+    }
+
     /// 只改目标素材层的本机定位（同身份重绑）；层身份、内容与其他层不动。
     ///
     /// 兼容入口供隔离测试／无档诊断使用（可能没有完整方案头凭据）。生产命令 MUST 走

@@ -148,6 +148,14 @@ import {
   stackFromWire,
   stackToWire,
 } from "./layers_controller.js";
+import {
+  createLayerTreeController,
+  treeFromWire,
+  treeToWire,
+  nodeKind,
+  flatRows,
+} from "./layer_tree_controller.js";
+import { maskWhite, maskBlack, setEdge } from "./layer_tree_mask.js";
 import { createManualMaskPanel } from "./manual_mask_panel.js";
 import { setMaskParam, maskParam, addRefineStroke, automaticComponent, createMask, allocateMaskId, attachAutoMask } from "./manual_mask_tools.js";
 import { createDepthBandController } from "./depth_band_controller.js";
@@ -1075,6 +1083,70 @@ const layerController = createLayersController({
   },
 });
 
+// V3-22 · 图层树右栏：树替换走 prod_layer_tree_set，查看操作只改内存不写历史。
+const layerTreeEl = {
+  enterRow: document.getElementById("layer-tree-enter-row"),
+  enter: document.getElementById("layer-tree-enter"),
+  box: document.getElementById("layer-tree-box"),
+  list: document.getElementById("layer-tree-list"),
+  props: document.getElementById("layer-tree-props"),
+  name: document.getElementById("layer-tree-name"),
+  opacity: document.getElementById("layer-tree-opacity"),
+  visible: document.getElementById("layer-tree-visible"),
+  locked: document.getElementById("layer-tree-locked"),
+  transform: document.getElementById("layer-tree-transform"),
+  cx: document.getElementById("layer-tree-cx"),
+  cy: document.getElementById("layer-tree-cy"),
+  scale: document.getElementById("layer-tree-scale"),
+  angle: document.getElementById("layer-tree-angle"),
+  flipH: document.getElementById("layer-tree-fliph"),
+  flipV: document.getElementById("layer-tree-flipv"),
+  maskBox: document.getElementById("layer-tree-mask"),
+  maskWhite: document.getElementById("layer-tree-mask-white"),
+  maskBlack: document.getElementById("layer-tree-mask-black"),
+  maskLink: document.getElementById("layer-tree-mask-link"),
+  maskInset: document.getElementById("layer-tree-mask-inset"),
+  maskFeather: document.getElementById("layer-tree-mask-feather"),
+  addPhoto: document.getElementById("layer-tree-add-photo"),
+  addSolid: document.getElementById("layer-tree-add-solid"),
+  addGroup: document.getElementById("layer-tree-add-group"),
+  duplicate: document.getElementById("layer-tree-duplicate"),
+  clip: document.getElementById("layer-tree-clip"),
+  background: document.getElementById("layer-tree-background"),
+  remove: document.getElementById("layer-tree-remove"),
+  group: document.getElementById("layer-tree-group"),
+  ungroup: document.getElementById("layer-tree-ungroup"),
+  status: document.getElementById("layer-tree-status"),
+};
+
+function layerTreeStatus(text) {
+  if (!layerTreeEl.status) return;
+  layerTreeEl.status.textContent = text || "";
+  layerTreeEl.status.hidden = !text;
+}
+
+const layerTreeController = createLayerTreeController({
+  currentTree: () => {
+    const raw = state.doc?.layer_composition ?? null;
+    return raw ? treeFromWire(raw) : null;
+  },
+  applyTree: async (next) => {
+    const ctx = readEditorContext();
+    const out = await invoke("prod_layer_tree_set", {
+      req: { tree: treeToWire(next), activation: ctx.activationId },
+    });
+    if (ctx.activationId !== state.activationId) return false;
+    if (out.document) state.doc = out.document;
+    state.revision = out.revision ?? state.revision;
+    state.editGeneration = out.renderGeneration ?? state.editGeneration;
+    void refreshVariantIdentity();
+    renderLayerTree();
+    await requestPreview();
+    return true;
+  },
+  status: (text) => layerTreeStatus(text),
+});
+
 // V3-11 · 手动蒙版右栏面板：段替换走 prod_set_manual_masks，覆盖模式是纯面板状态。
 const maskPanelEl = {
   box: document.getElementById("manual-mask-box"),
@@ -1555,7 +1627,64 @@ window.addEventListener("keydown", (event) => {
 });
 syncBrushUI();
 
+function renderLayerTree() {
+  if (!layerTreeEl.box) return;
+  const tree = state.doc?.layer_composition ? treeFromWire(state.doc.layer_composition) : null;
+  // 有树显示树面板、隐藏旧栈面板；无树显示旧栈面板，保证旧卡片行为不变。
+  layerTreeEl.box.hidden = !tree;
+  if (layerTreeEl.enterRow) layerTreeEl.enterRow.hidden = Boolean(tree);
+  const layersBox = document.getElementById("layers-box");
+  if (layersBox) layersBox.hidden = Boolean(tree);
+  if (!tree || !layerTreeEl.list) return;
+  layerTreeController.invalidate();
+  const selected = layerTreeController.state.selected;
+  layerTreeEl.list.replaceChildren();
+  for (const row of flatRows(tree)) {
+    const el = document.createElement("div");
+    el.className = "layer-row";
+    el.dataset.nodeId = String(row.node.id);
+    el.style.paddingLeft = `${row.depth * 12}px`;
+    el.setAttribute("role", "listitem");
+    if (row.node.id === selected) el.dataset.selected = "1";
+    const label = document.createElement("button");
+    label.type = "button";
+    label.textContent = row.node.name || `#${row.node.id}`;
+    label.addEventListener("click", () => {
+      layerTreeController.select(row.node.id);
+      renderLayerTree();
+    });
+    el.append(label);
+    const kind = document.createElement("span");
+    kind.textContent = nodeKind(row.node);
+    kind.className = "tool-hint";
+    el.append(kind);
+    layerTreeEl.list.append(el);
+  }
+  const sel = layerTreeController.selectedNode();
+  layerTreeEl.props.hidden = !sel || sel.id === 1;
+  if (sel && layerTreeEl.name) layerTreeEl.name.value = sel.name ?? "";
+  if (sel && layerTreeEl.opacity) layerTreeEl.opacity.value = String(sel.opacity ?? 100);
+  if (sel && layerTreeEl.visible) layerTreeEl.visible.checked = sel.visible !== false;
+  if (sel && layerTreeEl.locked) layerTreeEl.locked.checked = Boolean(sel.locked);
+  const canTransform = sel && nodeKind(sel) !== "solid" && sel.id !== 1;
+  if (layerTreeEl.transform) layerTreeEl.transform.hidden = !canTransform;
+  const canMask = sel && (nodeKind(sel) === "photo" || nodeKind(sel) === "group" || nodeKind(sel) === "solid");
+  if (layerTreeEl.maskBox) layerTreeEl.maskBox.hidden = !canMask;
+  if (canMask && layerTreeEl.maskInset) layerTreeEl.maskInset.value = String(sel.mask?.inset ?? 0);
+  if (canMask && layerTreeEl.maskFeather) layerTreeEl.maskFeather.value = String(sel.mask?.feather ?? 0);
+  if (canTransform && sel.transform) {
+    const t = sel.transform;
+    if (layerTreeEl.cx) layerTreeEl.cx.value = String(t.center_x_permille ?? 500);
+    if (layerTreeEl.cy) layerTreeEl.cy.value = String(t.center_y_permille ?? 500);
+    if (layerTreeEl.scale) layerTreeEl.scale.value = String(t.scale_percent ?? 100);
+    if (layerTreeEl.angle) layerTreeEl.angle.value = String((t.angle_millideg ?? 0) / 1000);
+    if (layerTreeEl.flipH) layerTreeEl.flipH.checked = Boolean(t.flip_h);
+    if (layerTreeEl.flipV) layerTreeEl.flipV.checked = Boolean(t.flip_v);
+  }
+}
+
 function renderLayers() {
+  renderLayerTree();
   if (!layersEl.list) return;
   const stack = state.doc?.composition ? stackFromWire(state.doc.composition) : null;
   const layers = stack?.layers ?? [];
@@ -6696,6 +6825,122 @@ if (layersEl.importBtn) {
 if (layersEl.addImage) {
   layersEl.addImage.addEventListener("click", () => {
     void layersPickFile({ kind: "add", layerId: 0 });
+  });
+}
+
+// V3-22 · 图层树右栏事件
+if (layerTreeEl.enter) {
+  layerTreeEl.enter.addEventListener("click", () => {
+    void layerTreeController.enter();
+  });
+}
+if (layerTreeEl.name) {
+  layerTreeEl.name.addEventListener("change", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.rename(sel.id, layerTreeEl.name.value);
+  });
+}
+if (layerTreeEl.opacity) {
+  layerTreeEl.opacity.addEventListener("change", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.setOpacity(sel.id, Number(layerTreeEl.opacity.value));
+  });
+}
+if (layerTreeEl.duplicate) {
+  layerTreeEl.duplicate.addEventListener("click", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.duplicate(sel.id);
+  });
+}
+if (layerTreeEl.visible) {
+  layerTreeEl.visible.addEventListener("change", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.setFlag(sel.id, "visible", layerTreeEl.visible.checked);
+  });
+}
+if (layerTreeEl.locked) {
+  layerTreeEl.locked.addEventListener("change", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.setFlag(sel.id, "locked", layerTreeEl.locked.checked);
+  });
+}
+for (const [el, key, conv] of [
+  [layerTreeEl.cx, "center_x_permille", Number],
+  [layerTreeEl.cy, "center_y_permille", Number],
+  [layerTreeEl.scale, "scale_percent", Number],
+  [layerTreeEl.angle, "angle_millideg", (v) => Math.round(Number(v) * 1000)],
+]) {
+  if (!el) continue;
+  el.addEventListener("change", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.setTransform(sel.id, { [key]: conv(el.value) });
+  });
+}
+for (const [el, key] of [[layerTreeEl.flipH, "flip_h"], [layerTreeEl.flipV, "flip_v"]]) {
+  if (!el) continue;
+  el.addEventListener("change", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.setTransform(sel.id, { [key]: el.checked });
+  });
+}
+for (const [el, factory] of [[layerTreeEl.maskWhite, maskWhite], [layerTreeEl.maskBlack, maskBlack]]) {
+  if (!el) continue;
+  el.addEventListener("click", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.setMask(sel.id, factory());
+  });
+}
+if (layerTreeEl.maskLink) {
+  layerTreeEl.maskLink.addEventListener("click", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.setMaskLinked(sel.id, !(sel.transform?.mask_linked !== false));
+  });
+}
+for (const [el, key] of [[layerTreeEl.maskInset, "inset"], [layerTreeEl.maskFeather, "feather"]]) {
+  if (!el) continue;
+  el.addEventListener("change", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.setMask(sel.id, setEdge(sel.mask, { [key]: Number(el.value) }));
+  });
+}
+if (layerTreeEl.clip) {
+  layerTreeEl.clip.addEventListener("click", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.setClip(sel.id);
+  });
+}
+if (layerTreeEl.background) {
+  layerTreeEl.background.addEventListener("click", () => {
+    const sel = layerTreeController.selectedNode();
+    // 指定选中层为下方主节点/照片的背景：这里取第一个主照片作主体。
+    const tree = layerTreeController.tree();
+    if (!sel || !tree) return;
+    function findPrimary(n) {
+      if (layerTreeController.isPrimary(n)) return n;
+      for (const c of n.children ?? []) { const hit = findPrimary(c); if (hit) return hit; }
+      return null;
+    }
+    const subject = findPrimary(tree.root);
+    if (subject && sel.id !== subject.id) void layerTreeController.setBackgroundFor(sel.id, subject.id);
+  });
+}
+if (layerTreeEl.remove) {
+  layerTreeEl.remove.addEventListener("click", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.remove(sel.id);
+  });
+}
+if (layerTreeEl.group) {
+  layerTreeEl.group.addEventListener("click", () => {
+    const rows = flatRows(layerTreeController.tree() ?? {});
+    const ids = rows.filter((r) => r.depth === 0).map((r) => r.node.id);
+    if (ids.length >= 2) void layerTreeController.group(ids);
+  });
+}
+if (layerTreeEl.ungroup) {
+  layerTreeEl.ungroup.addEventListener("click", () => {
+    const sel = layerTreeController.selectedNode();
+    if (sel) void layerTreeController.ungroup(sel.id);
   });
 }
 

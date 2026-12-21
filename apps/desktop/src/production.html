@@ -365,6 +365,48 @@
             </div>
             <p id="layers-status" class="tool-hint" hidden></p>
           </fieldset>
+          <div class="tool-row" id="layer-tree-enter-row" hidden>
+            <button id="layer-tree-enter" type="button">开始图层合成</button>
+          </div>
+          <fieldset id="layer-tree-box" class="tool-group" hidden>
+            <legend>图层树</legend>
+            <div class="tool-row">
+              <button id="layer-tree-add-photo" type="button">添加照片…</button>
+              <button id="layer-tree-add-solid" type="button">添加纯色</button>
+              <button id="layer-tree-add-group" type="button">新建组</button>
+            </div>
+            <div id="layer-tree-list" role="list"></div>
+            <div id="layer-tree-props" class="tool-row" hidden>
+              <label>名称 <input id="layer-tree-name" type="text" maxlength="128" /></label>
+              <label>不透明度 <input id="layer-tree-opacity" type="number" min="0" max="100" /></label>
+              <label><input id="layer-tree-visible" type="checkbox" /> 显示</label>
+              <label><input id="layer-tree-locked" type="checkbox" /> 锁定</label>
+            </div>
+            <div id="layer-tree-transform" class="tool-row" hidden>
+              <label>X <input id="layer-tree-cx" type="number" /></label>
+              <label>Y <input id="layer-tree-cy" type="number" /></label>
+              <label>缩放 <input id="layer-tree-scale" type="number" min="1" max="800" /></label>
+              <label>旋转° <input id="layer-tree-angle" type="number" step="0.1" /></label>
+              <label><input id="layer-tree-fliph" type="checkbox" /> 水平翻转</label>
+              <label><input id="layer-tree-flipv" type="checkbox" /> 垂直翻转</label>
+            </div>
+            <div id="layer-tree-mask" class="tool-row" hidden>
+              <button id="layer-tree-mask-white" type="button">白色蒙版</button>
+              <button id="layer-tree-mask-black" type="button">黑色蒙版</button>
+              <button id="layer-tree-mask-link" type="button">链接/解链</button>
+              <label>内缩 <input id="layer-tree-mask-inset" type="number" /></label>
+              <label>羽化 <input id="layer-tree-mask-feather" type="number" /></label>
+            </div>
+            <div class="tool-row">
+              <button id="layer-tree-duplicate" type="button">复制</button>
+              <button id="layer-tree-clip" type="button">剪贴到下方</button>
+              <button id="layer-tree-background" type="button">设为背景</button>
+              <button id="layer-tree-remove" type="button">删除</button>
+              <button id="layer-tree-group" type="button">编组</button>
+              <button id="layer-tree-ungroup" type="button">解组</button>
+            </div>
+            <p id="layer-tree-status" class="tool-hint" hidden></p>
+          </fieldset>
         </div>
         <div id="panel-adjust">
           <div id="hdr-view-bar" class="hdr-view-bar" hidden>

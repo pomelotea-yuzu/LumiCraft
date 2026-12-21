@@ -70,6 +70,7 @@ mod frame_flow;
 pub mod frame_ledger;
 pub mod gesture;
 mod history_flow;
+pub mod layer_tree;
 /// V3-13 · 本机模型与离线能力的纯逻辑核心。
 pub mod local_models;
 /// V3-13 · 本机模型能力目录与候选身份的服务编排。
@@ -79,6 +80,7 @@ pub mod local_models_install;
 pub mod object_select;
 /// V3-20 · 参考图会话（外部只读文件、取景与取色）。
 pub mod reference_flow;
+pub mod version_snapshot;
 /// V3-13/R4 · 资源生效代次与候选身份绑定。
 pub use history_flow::{HistoryEntry, HistoryView};
 /// V3-19 · 原生 EDR 呈现视图（CAMetalLayer + RGBA16Float）。

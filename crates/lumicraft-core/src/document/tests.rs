@@ -1619,3 +1619,173 @@ fn v308_disabled_group_value_survives_content_key_but_not_imaging() {
     assert_ne!(base.canonical(), with_value.canonical());
     assert_eq!(base.imaging_canonical(), with_value.imaging_canonical());
 }
+
+// ===== V3-22 / 1.1：图层树接入文档、版本组与快照、旧栈转换 =====
+
+fn v322_tree_with_photo() -> crate::LayerComposition {
+    use crate::{LayerBlendMode, LayerKind, LayerNode, NodeTransform, PhotoSource};
+    let mut tree = crate::LayerComposition::new();
+    tree.root.children.push(LayerNode {
+        id: 2,
+        name: "人物".into(),
+        kind: LayerKind::Photo(PhotoSource::CurrentPhoto {
+            instance: false,
+            subject_cutout: true,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    tree
+}
+
+#[test]
+fn v322_roundtrip_with_hdr_depth_and_tree() {
+    use crate::hdr::{HdrBranch, HdrInput, HdrSegment, SdrBase};
+    let mut doc = EditDocument::default().with_layer_composition(Some(v322_tree_with_photo()));
+    // 同时带 HDR 与景深段：schema 仍须派生到 v26（树优先）。
+    doc.hdr = Some(HdrSegment {
+        version: crate::hdr::HDR_SEGMENT_VERSION,
+        input: HdrInput::new(HdrBranch::PqMaster, 1, SdrBase::Verified),
+        highlight_ev: 0.5,
+        enabled: true,
+        blocked: None,
+    });
+    doc.photo_blur = Some(crate::PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: None,
+        motion: Some(crate::MotionBlurItem::initial()),
+    });
+    doc.schema = doc.effective_schema();
+    assert_eq!(doc.schema, crate::LAYER_COMPOSITION_DOCUMENT_SCHEMA_VERSION);
+
+    let json = doc.to_json().unwrap();
+    let back = EditDocument::from_json(&json).unwrap();
+    assert_eq!(back, doc, "HDR+景深+树三共存的文档须逐字节往返");
+    assert!(back.layer_composition.as_ref().unwrap().is_effective());
+    assert!(back.hdr.is_some());
+    assert!(back.photo_blur.is_some());
+    assert!(back.validate((100, 100), SourceKind::Raw).is_ok());
+}
+
+#[test]
+fn v322_illegal_relations_rejected() {
+    use crate::{LayerBlendMode, LayerKind, LayerMaskRef, LayerNode, NodeTransform, RepairRef};
+    // 背景关联指向不存在的主体。
+    let mut tree = v322_tree_with_photo();
+    tree.root.children[0].background_for = Some(999);
+    assert_eq!(
+        tree.validate(),
+        Err(crate::LayerCompositionError::BackgroundTarget)
+    );
+
+    // 修复层指向非照片节点。
+    let mut tree = v322_tree_with_photo();
+    tree.root.children.push(LayerNode {
+        id: 3,
+        name: "修复".into(),
+        kind: LayerKind::Repair(RepairRef {
+            photo_id: 999,
+            object_id: "r".into(),
+            content_id: "c".into(),
+            enabled: true,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    assert_eq!(
+        tree.validate(),
+        Err(crate::LayerCompositionError::RepairTarget)
+    );
+
+    // 蒙版引用缺对象身份。
+    let mut tree = v322_tree_with_photo();
+    tree.root.children[0].mask = Some(LayerMaskRef {
+        object_id: String::new(),
+        content_id: "c".into(),
+        enabled: true,
+        inset: 0,
+        smooth: 0,
+        feather: 0,
+        defringe: false,
+        detached_transform: None,
+    });
+    assert_eq!(tree.validate(), Err(crate::LayerCompositionError::MaskRef));
+
+    // 与旧平铺栈同时非空有效 → 文档校验拒绝。
+    let mut stack = crate::CompositionStack::new();
+    stack.layers.push(crate::CompositionLayer {
+        id: 1,
+        content: crate::LayerContent::Photo {
+            subject_cutout: false,
+        },
+        visible: true,
+        opacity: 100,
+        transform: crate::LayerTransform::default(),
+        background: false,
+    });
+    let doc = EditDocument::default()
+        .with_layer_composition(Some(v322_tree_with_photo()))
+        .with_composition(Some(stack));
+    assert_eq!(
+        doc.validate((100, 100), SourceKind::Ordinary),
+        Err(DocumentError::CompositionConflict)
+    );
+}
+
+#[test]
+fn v322_legacy_upgrade_and_undo_cutout_once() {
+    use crate::composition::{CompositionLayer, CompositionStack, LayerContent, LayerTransform};
+    let mut stack = CompositionStack::new();
+    stack.layers.push(CompositionLayer {
+        id: 1,
+        content: LayerContent::Photo {
+            subject_cutout: true,
+        },
+        visible: true,
+        opacity: 100,
+        transform: LayerTransform::default(),
+        background: false,
+    });
+    // 首次升级：旧栈转树，主体裁切标志只保留一次。
+    let tree = crate::LayerComposition::from_legacy_stack(&stack);
+    assert!(tree.validate().is_ok());
+    let cutouts = tree
+        .root
+        .children
+        .iter()
+        .filter(|n| {
+            matches!(
+                &n.kind,
+                crate::LayerKind::Photo(crate::PhotoSource::CurrentPhoto {
+                    subject_cutout: true,
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!(cutouts, 1, "主体裁切只保留一次，不能在图层阶段再乘一次");
+    // 撤销：回到旧栈仍可独立解释（空树不携带新身份）。
+    let undone = EditDocument::default().with_composition(Some(stack));
+    assert!(undone.layer_composition.is_none());
+    assert_eq!(
+        undone.effective_schema(),
+        crate::COMPOSITION_DOCUMENT_SCHEMA_VERSION
+    );
+    assert!(undone.validate((100, 100), SourceKind::Ordinary).is_ok());
+}
