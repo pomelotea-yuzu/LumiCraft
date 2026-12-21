@@ -293,6 +293,7 @@ export function createLayerTreeController({ currentTree, applyTree, status, capt
     folded: new Set(),
     busy: false,
     generation: 0,
+    draft: null, // 换底草稿：{subjectId, background:node, note}；取消不写历史
   };
 
   function tree() {
@@ -361,6 +362,164 @@ export function createLayerTreeController({ currentTree, applyTree, status, capt
     if (!node) return null;
     node.opacity = Math.max(0, Math.min(100, Math.round(value)));
     return commit(next, null);
+  }
+
+  /**
+   * 换底草稿：预览用；只替换指定主体的背景层，不碰其他内容层。
+   * 起点可为选主体/已有蒙版/手画，这里都归一为「主体 id + 新背景引用」。
+   */
+  function tryReplaceBackground(subjectId, backgroundNode) {
+    const current = tree();
+    if (!current) return null;
+    const subject = findNode(current, subjectId);
+    if (!subject || !isContent(subject)) {
+      status("请先选中主体内容层。");
+      return null;
+    }
+    // 锁定/冲突：主体或背景所在父级锁定则拒绝。
+    const loc = locateNode(current, subjectId);
+    if (loc?.parent?.locked || subject.locked) {
+      status("主体或所在组已锁定；请先解锁。");
+      return null;
+    }
+    state.draft = {
+      subjectId,
+      background: structuredClone(backgroundNode),
+      note: "换底草稿：取消不改作品，采用一次写入。",
+    };
+    status(state.draft.note);
+    return state.draft;
+  }
+
+  /** 取消草稿：不写历史，回到进入前。 */
+  function cancelDraft() {
+    state.draft = null;
+    status("已取消换底，作品未改动。");
+    return null;
+  }
+
+  /**
+   * 采用草稿：只替换该主体指定的背景层；没有指定背景则在主体正下方插入新背景。
+   * 一次写入整步提交，其他内容层不动。
+   */
+  function commitBackground() {
+    const draft = state.draft;
+    if (!draft) return null;
+    const next = structuredClone(tree());
+    const subject = findNode(next, draft.subjectId);
+    const loc = locateNode(next, draft.subjectId);
+    if (!subject || !loc) {
+      state.draft = null;
+      status("主体已变化，草稿作废。");
+      return null;
+    }
+    // 找已有的指定背景（background_for 指向主体）；只替换它，不猜测下层。
+    let replaced = false;
+    for (const node of allNodes(next)) {
+      if (node.background_for === draft.subjectId && isContent(node)) {
+        Object.assign(node, structuredClone(draft.background));
+        node.background_for = draft.subjectId; // 保持关联
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      const bg = structuredClone(draft.background);
+      bg.background_for = draft.subjectId;
+      loc.parent.children.splice(loc.index, 0, bg); // 主体正下方
+    }
+    state.draft = null;
+    return commit(next, "背景已替换，可一步撤销。");
+  }
+
+  /** 在选中对象（或整幅作品根）下添加调整层，作用对象由父节点隐含。 */
+  function addAdjustment(params) {
+    const next = structuredClone(tree());
+    const sel = state.selected ? findNode(next, state.selected) : null;
+    const parent = sel && !isEffect(sel) ? sel : next.root;
+    const node = {
+      id: nextId(next),
+      name: "调整",
+      content: { kind: "adjustment", params: params ?? {
+        exposure_ev: 0, highlights: 0, shadows: 0, temperature: 0, tint: 0, saturation: 0, soften_permille: 0,
+      } },
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blend: "Normal",
+      transform: { center_x_permille: 500, center_y_permille: 500, scale_percent: 100, angle_millideg: 0, flip_h: false, flip_v: false, mask_linked: true },
+      children: [],
+    };
+    parent.children.push(node);
+    return commit(next, "已添加调整层。");
+  }
+
+  /** 修复层只属于一张照片：在选中照片下建修复行，笔迹本体由取样工具写入档库对象。 */
+  function addRepair(photoId, objectId, contentId) {
+    const next = structuredClone(tree());
+    const photo = findNode(next, photoId);
+    if (!photo || nodeKind(photo) !== "photo") {
+      status("修复层只能加到一张照片上。");
+      return null;
+    }
+    const node = {
+      id: nextId(next),
+      name: "修复",
+      content: { kind: "repair", ref: { photo_id: photoId, object_id: objectId ?? "", content_id: contentId ?? "", enabled: true } },
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blend: "Normal",
+      transform: { center_x_permille: 500, center_y_permille: 500, scale_percent: 100, angle_millideg: 0, flip_h: false, flip_v: false, mask_linked: true },
+      children: [],
+    };
+    photo.children.push(node);
+    return commit(next, "已添加修复层；用点修/画笔/仿制/区域修补取样。");
+  }
+
+  /**
+   * 采用匹配光色：把服务算出的建议作为一行调整挂在主体下，单列一行、带来源标记，
+   * 可单独停用。只采用选中分项（由调用方按强度算好 exposure/temperature/tint）。
+   */
+  function adoptMatch(subjectId, suggestion, sourceMark) {
+    const next = structuredClone(tree());
+    const subject = findNode(next, subjectId);
+    if (!subject || nodeKind(subject) !== "photo") {
+      status("匹配只能采用到主体照片。");
+      return null;
+    }
+    const node = {
+      id: nextId(next),
+      name: `匹配光色${sourceMark ? ` · ${sourceMark}` : ""}`,
+      content: {
+        kind: "adjustment",
+        params: {
+          exposure_ev: suggestion.exposure_ev ?? 0,
+          highlights: 0, shadows: 0,
+          temperature: suggestion.temperature ?? 0,
+          tint: suggestion.tint ?? 0,
+          saturation: 0, soften_permille: 0,
+          match_source: sourceMark ?? "",
+        },
+      },
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blend: "Normal",
+      transform: { center_x_permille: 500, center_y_permille: 500, scale_percent: 100, angle_millideg: 0, flip_h: false, flip_v: false, mask_linked: true },
+      children: [],
+    };
+    subject.children.push(node);
+    return commit(next, "匹配已采用，可单独停用或撤销。");
+  }
+
+  /** 投影设置（关闭时传 enabled:false）。 */
+  function setShadow(id, shadow) {
+    const next = structuredClone(tree());
+    const node = findNode(next, id);
+    if (!node) return null;
+    node.shadow = shadow;
+    return commit(next, "投影已更新。");
   }
 
   /** 蒙版操作：设置/复制/边缘/链接，作为整树补丁提交。 */
@@ -572,8 +731,15 @@ export function createLayerTreeController({ currentTree, applyTree, status, capt
     setFlag,
     setOpacity,
     setTransform,
+    addAdjustment,
+    addRepair,
+    tryReplaceBackground,
+    cancelDraft,
+    commitBackground,
     setMask,
     setMaskLinked,
+    setShadow,
+    adoptMatch,
     duplicate,
     reorder,
     remove,

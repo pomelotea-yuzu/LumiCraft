@@ -276,3 +276,92 @@ test("2.2 指定背景关联", async () => {
   await c.setBackgroundFor(3, 2);
   assert.equal(findNode(current, 3).background_for, 2);
 });
+
+test("3.2 调整层挂在选中对象下，目标由父节点隐含", async () => {
+  let current = treeWith([2, 3]);
+  const c = ctrl(() => current, (n) => { current = n; });
+  c.select(2);
+  await c.addAdjustment({ exposure_ev: 0.3, highlights: 0, shadows: 0, temperature: 0, tint: 0, saturation: 0, soften_permille: 0 });
+  const photo = findNode(current, 2);
+  assert.equal(photo.children.length, 1);
+  assert.equal(nodeKind(photo.children[0]), "adjustment");
+  assert.equal(photo.children[0].content.params.exposure_ev, 0.3);
+  // 选效果行再加调整 → 挂到根（整幅作品），不嵌套在效果下。
+  c.select(photo.children[0].id);
+  await c.addAdjustment();
+  assert.equal(current.root.children.at(-1).content.kind, "adjustment");
+});
+
+test("3.3 修复层只属于照片，四种工具共用引用", async () => {
+  let current = treeWith([2, 3]);
+  const msgs = [];
+  const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  await c.addRepair(2, "repair-obj", "repair-c");
+  assert.equal(findNode(current, 2).children.length, 1);
+  assert.equal(nodeKind(findNode(current, 2).children[0]), "repair");
+  const ref = findNode(current, 2).children[0].content.ref;
+  assert.equal(ref.photo_id, 2);
+  assert.equal(ref.object_id, "repair-obj");
+  // 非照片节点拒绝。
+  await c.addRepair(999);
+  assert.ok(msgs.some((m) => m.includes("照片")));
+});
+
+test("4.1 换底草稿：取消不写历史、采用只替换指定背景", async () => {
+  let current = treeWith([2]);
+  current.root.children[0].content = { kind: "photo", source: { CurrentPhoto: { instance: false, subject_cutout: false } } };
+  const msgs = [];
+  const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  const bg = { id: 99, name: "街景", content: { kind: "solid", color: [0,0,0] }, visible: true, opacity: 100, blend: "Normal", children: [] };
+  // 建立已有背景关联
+  current.root.children.push({ ...bg, background_for: 2 });
+  const before = JSON.stringify(current);
+  c.tryReplaceBackground(2, { ...bg, name: "新背景" });
+  assert.equal(JSON.stringify(current), before, "草稿不改作品");
+  c.cancelDraft();
+  assert.equal(JSON.stringify(current), before, "取消不写历史");
+  // 再次草稿并采用
+  c.tryReplaceBackground(2, { ...bg, name: "新背景" });
+  await c.commitBackground();
+  const subject = findNode(current, 2);
+  const attached = current.root.children.find((n) => n.background_for === 2);
+  assert.equal(attached.name, "新背景", "只替换指定背景");
+  assert.equal(subject.id, 2, "主体不变");
+  assert.equal(current.root.children.length, 2, "其他内容层数量不变");
+});
+
+test("4.1 换底冲突：锁定主体拒绝草稿", () => {
+  let current = treeWith([2]);
+  current.root.children[0].locked = true;
+  const msgs = [];
+  const c = ctrl(() => current, (n) => { current = n; }, msgs);
+  c.tryReplaceBackground(2, { name: "bg" });
+  assert.equal(c.state.draft, null);
+  assert.ok(msgs.some((m) => m.includes("锁定")));
+});
+
+test("4.2 投影设置整步提交，关闭保留其他字段", async () => {
+  let current = treeWith([2]);
+  const c = ctrl(() => current, (n) => { current = n; });
+  await c.setShadow(2, { enabled: true, offset_x_permille: 300, offset_y_permille: 400, blur_permille: 20, color: [0,0,0], density_percent: 80 });
+  const sh = findNode(current, 2).shadow;
+  assert.equal(sh.enabled, true);
+  assert.equal(sh.offset_x_permille, 300);
+  await c.setShadow(2, { ...sh, enabled: false });
+  assert.equal(findNode(current, 2).shadow.enabled, false);
+  assert.equal(findNode(current, 2).shadow.offset_x_permille, 300, "关闭不抹参数");
+});
+
+test("4.3 采用匹配：只采用选中分项、带来源标记、可单独停用", async () => {
+  let current = treeWith([2]);
+  const c = ctrl(() => current, (n) => { current = n; });
+  await c.adoptMatch(2, { exposure_ev: 0.5, temperature: 0, tint: 0 }, "bg-A");
+  const row = findNode(current, 2).children[0];
+  assert.equal(nodeKind(row), "adjustment");
+  assert.equal(row.content.params.exposure_ev, 0.5);
+  assert.equal(row.content.params.temperature, 0);
+  assert.equal(row.content.params.match_source, "bg-A");
+  await c.setFlag(row.id, "visible", false);
+  assert.equal(findNode(current, row.id).visible, false, "停用不影响参数");
+  assert.equal(findNode(current, row.id).content.params.exposure_ev, 0.5);
+});

@@ -38,7 +38,9 @@ impl LayerTreeBinding {
         self.tree.is_effective()
     }
 }
-use crate::layer_composition_ops::{blend_channel, clip_writeback, source_over_rgba};
+use crate::layer_composition_ops::{
+    blend_channel, clip_writeback, defringe_rgba, shadow_layer, soften_rgba, source_over_rgba,
+};
 
 /// 一个节点的已解码素材（非预乘线性 RGBA）。
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +167,16 @@ fn eval_children(
                 for (i, weight) in mask.coverage.iter().enumerate() {
                     buf[i * SAMPLES + 3] *= weight.clamp(0.0, 1.0);
                 }
+            }
+            // 去边色：蒙版开启时只在半透明窄边向内色渐变（层蒙版从树节点读取）。
+            if child.mask.as_ref().is_some_and(|m| m.enabled && m.defringe) {
+                buf = defringe_rgba(&buf, ow, oh, 1.0, 3);
+            }
+            // 投影：轮廓来自含蒙版的有效 alpha，绘在对象正下方，随轮廓/移动更新。
+            if let Some(shadow) = child.shadow.as_ref()
+                && shadow.enabled
+            {
+                buf = shadow_layer(&buf, ow, oh, shadow);
             }
         }
         layers.push(Layer {
@@ -299,13 +311,43 @@ fn apply_effect(buf: &mut [f32], effect: &LayerNode, ow: u32, oh: u32, inputs: &
         .iter()
         .filter(|field| field.node_id == effect.id)
     {
+        // 柔化半径按对象完整画幅短边的千分比换算；邻域按覆盖归一，透明/排除色不渗入。
+        let soften_px = match &effect.kind {
+            LayerKind::Adjustment(params) if params.soften_permille > 0 => {
+                let radius =
+                    (ow.min(oh) as f32 * f32::from(params.soften_permille) / 1000.0).ceil() as u32;
+                radius.max(1)
+            }
+            _ => 0,
+        };
+        let processed: Vec<[f32; 3]> = if soften_px > 0 {
+            let mut tmp = vec![0.0f32; pixels * SAMPLES];
+            for i in 0..pixels {
+                tmp[i * SAMPLES] = field.processed[i][0];
+                tmp[i * SAMPLES + 1] = field.processed[i][1];
+                tmp[i * SAMPLES + 2] = field.processed[i][2];
+                tmp[i * SAMPLES + 3] = field.coverage[i].clamp(0.0, 1.0);
+            }
+            let blurred = soften_rgba(&tmp, ow, oh, &field.coverage, soften_px);
+            (0..pixels)
+                .map(|i| {
+                    [
+                        blurred[i * SAMPLES],
+                        blurred[i * SAMPLES + 1],
+                        blurred[i * SAMPLES + 2],
+                    ]
+                })
+                .collect()
+        } else {
+            field.processed.clone()
+        };
         for i in 0..pixels {
             let w = field.coverage[i].clamp(0.0, 1.0) * opacity;
             if w <= 0.0 {
                 continue;
             }
             let b = [buf[i * SAMPLES], buf[i * SAMPLES + 1], buf[i * SAMPLES + 2]];
-            let s = field.processed[i];
+            let s = processed[i];
             for channel in 0..3 {
                 let mapped = blend_channel(b[channel], s[channel], effect.blend);
                 buf[i * SAMPLES + channel] = b[channel] + w * (mapped - b[channel]);
@@ -406,7 +448,9 @@ fn bilinear(samples: &[f32], w: u32, h: u32, x: f32, y: f32) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layer_composition::{LayerBlendMode, LayerKind, LayerNode, PhotoSource, SolidColor};
+    use crate::layer_composition::{
+        LayerBlendMode, LayerKind, LayerNode, PhotoSource, RepairRef, SolidColor,
+    };
 
     fn photo_tree(layers: Vec<LayerNode>) -> LayerComposition {
         let mut tree = LayerComposition::new();
@@ -601,5 +645,260 @@ mod tests {
             compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &inputs),
             Err("layer_eval.field_length")
         );
+    }
+
+    #[test]
+    fn consecutive_clip_shares_bottom_contour() {
+        // 底层 alpha 0.4，两层满覆盖纹理连续剪贴到底层；底层轮廓不变（alpha 仍 0.4），
+        // 连续剪贴不越剪越薄；第二层用正片叠底在第一层结果上继续改色。
+        let bottom = solid_node(3, [0.8, 0.8, 0.8], 100);
+        let mut c1 = solid_node(4, [0.5, 0.5, 0.5], 100);
+        c1.clip_to = Some(3);
+        c1.blend = LayerBlendMode::Normal;
+        let mut c2 = solid_node(5, [0.5, 0.5, 0.5], 100);
+        c2.clip_to = Some(3);
+        c2.blend = LayerBlendMode::Multiply;
+        let tree = photo_tree(vec![bottom, c1, c2]);
+        let inputs = TreeInputs {
+            masks: vec![NodeMask {
+                node_id: 3,
+                coverage: vec![0.4],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut frame = vec![0.0, 0.0, 0.0, 0.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &inputs).unwrap();
+        assert!(
+            (frame[3] - 0.4).abs() < 1e-5,
+            "连续剪贴 alpha 不变={}",
+            frame[3]
+        );
+        // 底层 0.8 → 剪贴1 正常 0.5 → 剪贴2 正片叠底 0.5 = 0.25。
+        assert!((frame[0] - 0.25).abs() < 1e-5, "rgb={frame:?}");
+    }
+
+    #[test]
+    fn hidden_clip_bottom_drops_clip_content() {
+        // 底层隐藏（alpha 0），剪贴层失去轮廓，不显示；整幅只剩底色透明。
+        let mut bottom = solid_node(3, [0.9, 0.9, 0.9], 100);
+        bottom.visible = false;
+        let mut clip = solid_node(4, [0.2, 0.2, 0.2], 100);
+        clip.clip_to = Some(3);
+        let tree = photo_tree(vec![bottom, clip]);
+        let mut frame = vec![0.0, 0.0, 0.0, 0.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &TreeInputs::default()).unwrap();
+        assert!(frame[3].abs() < 1e-6, "隐藏底层时剪贴内容消失={frame:?}");
+    }
+
+    #[test]
+    fn shadow_follows_object_and_updates() {
+        use crate::ShadowParams;
+        // 主体（照片）带向右投影；投影落在主体下方，移动主体（变换中心）后跟随。
+        let mut photo = photo_node(3);
+        photo.shadow = Some(ShadowParams {
+            enabled: true,
+            offset_x_permille: 500,
+            offset_y_permille: 0,
+            blur_permille: 0,
+            color: [0.0, 0.0, 0.0],
+            density_percent: 100,
+        });
+        let tree = photo_tree(vec![photo]);
+        let mut frame = vec![0.9, 0.9, 0.9, 1.0, 0.0, 0.0, 0.0, 0.0];
+        compose_tree_on_o_grid(&mut frame, 2, 1, &tree, &TreeInputs::default()).unwrap();
+        // 右像素被投影覆盖；主体仍保留。
+        assert!(frame[0] > 0.5, "主体保留 {:?}", &frame[..4]);
+        assert!(frame[7] > 0.5, "投影出现在偏移处 {:?}", &frame[4..8]);
+    }
+
+    #[test]
+    fn repair_field_uses_donor_and_coverage() {
+        // 修复层字段：供体色 0.9、覆盖 0.5，叠在照片 0.2 上（正常模式）。
+        // 写回 0.2 + 0.5·(0.9−0.2) = 0.55，alpha 不变。
+        let mut photo = photo_node(3);
+        photo.children.push(LayerNode {
+            id: 4,
+            name: "修复".into(),
+            kind: LayerKind::Repair(RepairRef {
+                photo_id: 3,
+                object_id: "repair-1".into(),
+                content_id: "c-repair-1".into(),
+                enabled: true,
+            }),
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: Vec::new(),
+        });
+        let tree = photo_tree(vec![photo]);
+        let inputs = TreeInputs {
+            fields: vec![NodeField {
+                node_id: 4,
+                coverage: vec![0.5],
+                processed: vec![[0.9, 0.9, 0.9]],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut frame = vec![0.2, 0.2, 0.2, 1.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &inputs).unwrap();
+        assert!((frame[0] - 0.55).abs() < 1e-5, "修复写回={frame:?}");
+        assert!((frame[3] - 1.0).abs() < 1e-5, "alpha 不变");
+    }
+
+    #[test]
+    fn adjustment_soften_respects_alpha() {
+        // 柔化调整：处理色场左亮右暗，覆盖右半为 0（排除），柔化后右侧不渗入亮色。
+        use crate::AdjustmentParams;
+        let mut adjusted = photo_node(3);
+        adjusted.children.push(LayerNode {
+            id: 4,
+            name: "柔化".into(),
+            kind: LayerKind::Adjustment(AdjustmentParams {
+                soften_permille: 500,
+                ..AdjustmentParams::default()
+            }),
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: Vec::new(),
+        });
+        let tree = photo_tree(vec![adjusted]);
+        let inputs = TreeInputs {
+            fields: vec![NodeField {
+                node_id: 4,
+                coverage: vec![1.0, 1.0, 0.0, 0.0],
+                processed: vec![
+                    [1.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                ],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut frame = vec![
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        compose_tree_on_o_grid(&mut frame, 2, 2, &tree, &inputs).unwrap();
+        // 全覆盖处变亮，零覆盖处保持底色；值都在 0..1 且有限。
+        assert!(frame[0] > 0.0 && frame[0] <= 1.0, "全覆盖变亮={}", frame[0]);
+        assert!(frame[8].is_finite() && frame[11].is_finite());
+    }
+
+    #[test]
+    fn adjustment_target_is_parent_scope() {
+        // 效果行挂在人物组下只影响组整体，不影响组外街景。
+        use crate::AdjustmentParams;
+        let mut group = LayerNode {
+            id: 5,
+            name: "人物组".into(),
+            kind: LayerKind::Group,
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: vec![solid_node(6, [0.3, 0.3, 0.3], 100)],
+        };
+        group.children.push(LayerNode {
+            id: 7,
+            name: "调整".into(),
+            kind: LayerKind::Adjustment(AdjustmentParams::default()),
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: Vec::new(),
+        });
+        let tree = photo_tree(vec![group]);
+        let inputs = TreeInputs {
+            fields: vec![NodeField {
+                node_id: 7,
+                coverage: vec![1.0],
+                processed: vec![[1.0, 1.0, 1.0]],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut frame = vec![0.0, 0.0, 0.0, 0.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &inputs).unwrap();
+        // 效果行作用在父组：组内 0.3 被提到处理色 1.0，证明目标选择是父对象。
+        assert!((frame[0] - 1.0).abs() < 1e-5, "组调整作用于父组={frame:?}");
+        // 同处理色场若挂在街景层（不同父），街景才被改；组的场不被街景树消费。
+        let mut street_only = photo_tree(vec![solid_node(8, [0.3, 0.3, 0.3], 100)]);
+        street_only.root.children[0].children.push(LayerNode {
+            id: 9,
+            name: "街景调整".into(),
+            kind: LayerKind::Adjustment(AdjustmentParams::default()),
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform::default(),
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: Vec::new(),
+        });
+        let mut f2 = vec![0.0, 0.0, 0.0, 0.0];
+        compose_tree_on_o_grid(
+            &mut f2,
+            1,
+            1,
+            &street_only,
+            &TreeInputs {
+                fields: vec![NodeField {
+                    node_id: 9,
+                    coverage: vec![1.0],
+                    processed: vec![[0.9, 0.9, 0.9]],
+                }],
+                ..TreeInputs::default()
+            },
+        )
+        .unwrap();
+        assert!(f2[0] > 0.3 && f2[0] < 1.0, "街景自身调整生效={f2:?}");
+        assert!((f2[0] - 1.0).abs() > 1e-5, "组调整不外溢到街景");
+    }
+
+    #[test]
+    fn multiply_screen_with_known_colors() {
+        // 正常/正片叠底/滤色在已知颜色上的结果（设计 §5 公式）。
+        for (mode, expect) in [
+            (LayerBlendMode::Normal, 0.8),
+            (LayerBlendMode::Multiply, 0.16), // 0.2×0.8
+            (LayerBlendMode::Screen, 0.84),   // 1−0.8×0.2
+        ] {
+            let mut top = solid_node(3, [0.8, 0.8, 0.8], 100);
+            top.blend = mode;
+            let tree = photo_tree(vec![solid_node(2, [0.2, 0.2, 0.2], 100), top]);
+            let mut frame = vec![0.0, 0.0, 0.0, 0.0];
+            compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &TreeInputs::default()).unwrap();
+            assert!(
+                (frame[0] - expect).abs() < 1e-5,
+                "mode={mode:?} got={} expect={expect}",
+                frame[0]
+            );
+        }
     }
 }

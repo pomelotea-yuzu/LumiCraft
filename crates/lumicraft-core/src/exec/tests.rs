@@ -2957,3 +2957,70 @@ fn v322_layer_tree_changes_executed_output() {
     // 两种计划身份不同：树内容进成像身份。
     assert_ne!(base_plan.imaging_id, tree_plan.imaging_id);
 }
+
+// ===== V3-22 / 3.4：图层树分带与整幅同源 =====
+
+#[test]
+fn v322_tree_band_matches_full() {
+    use crate::{
+        LayerBlendMode, LayerComposition, LayerKind, LayerNode, NodeTransform, PhotoSource,
+        SolidColor,
+    };
+    let mut snapshot = detail_snapshot(&[]);
+    let mut tree = LayerComposition::new();
+    tree.root.children.push(LayerNode {
+        id: 2,
+        name: "照片".into(),
+        kind: LayerKind::Photo(PhotoSource::CurrentPhoto {
+            instance: false,
+            subject_cutout: false,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    tree.root.children.push(LayerNode {
+        id: 3,
+        name: "纯色".into(),
+        kind: LayerKind::Solid(SolidColor {
+            color: [0.3, 0.4, 0.5],
+            interpretation: 1,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 50,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    snapshot.layer_composition = Some(tree);
+    snapshot.versions.engine = crate::LAYER_COMPOSITION_ENGINE_VERSION.into();
+    let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    let src = solid(8, 8, [0.6, 0.6, 0.6, 1.0]);
+    let full = execute_plan(&plan, &src, ALL).unwrap();
+    for (first, rows) in [(0u32, 3u32), (2, 4), (5, 3)] {
+        let band = execute_full_band(&plan, &src, first, rows).unwrap();
+        assert_eq!((band.width(), band.height()), (8, rows));
+        for y in 0..rows {
+            for x in 0..8 {
+                assert_eq!(
+                    band.pixel(x, y).unwrap(),
+                    full.pixel(x, first + y).unwrap(),
+                    "带({first},{rows}) 与整幅({x},{}) 同源",
+                    first + y
+                );
+            }
+        }
+    }
+}

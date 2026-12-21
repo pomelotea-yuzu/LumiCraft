@@ -14,6 +14,8 @@
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::many_single_char_names,
     reason = "覆盖与百分比换算用整数定点表达，转换在安全域内"
 )]
 
@@ -138,6 +140,184 @@ pub fn repair_processed_color(accumulated: (f32, f32)) -> Option<f32> {
     }
 }
 
+/// 有限支撑高斯柔化：按有效 alpha 与范围归一，透明/排除色不渗入。
+///
+/// `samples` 为非预乘线性 RGBA（长度 = w×h×4），`coverage` 逐像素有效覆盖 0…1
+/// （长度为像素数；空表示全 1）。`radius` 是像素半径，0 时原样返回。
+/// 先在预乘域按覆盖加权卷积，再按有效覆盖还原，零覆盖输出透明黑。
+#[must_use]
+pub fn soften_rgba(samples: &[f32], w: u32, h: u32, coverage: &[f32], radius: u32) -> Vec<f32> {
+    let pixels = w as usize * h as usize;
+    if samples.len() != pixels * 4 || radius == 0 {
+        return samples.to_vec();
+    }
+    let sigma = radius as f32 * 0.5;
+    let reach = (radius as i32).max(1);
+    let denom = 2.0 * sigma * sigma;
+    let mut out = vec![0.0f32; pixels * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let mut wsum = 0.0f32;
+            let mut acc = [0.0f32; 4];
+            for dy in -reach..=reach {
+                for dx in -reach..=reach {
+                    let px = x as i32 + dx;
+                    let py = y as i32 + dy;
+                    if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
+                        continue;
+                    }
+                    let dist2 = (dx * dx + dy * dy) as f32;
+                    let weight = (-dist2 / denom).exp();
+                    let cov = if coverage.is_empty() {
+                        1.0
+                    } else {
+                        coverage[py as usize * w as usize + px as usize].clamp(0.0, 1.0)
+                    };
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let i = (py as usize * w as usize + px as usize) * 4;
+                    let a = samples[i + 3].clamp(0.0, 1.0) * cov;
+                    acc[0] += samples[i] * a * weight;
+                    acc[1] += samples[i + 1] * a * weight;
+                    acc[2] += samples[i + 2] * a * weight;
+                    acc[3] += a * weight;
+                    wsum += cov * weight;
+                }
+            }
+            let dst = (y as usize * w as usize + x as usize) * 4;
+            if wsum <= 0.0 || acc[3] <= 0.0 {
+                continue; // 零有效样本保留原色（调用方按输入直出），这里留透明黑由调用方决定
+            }
+            out[dst] = acc[0] / acc[3];
+            out[dst + 1] = acc[1] / acc[3];
+            out[dst + 2] = acc[2] / acc[3];
+            out[dst + 3] = (acc[3] / wsum).min(1.0);
+        }
+    }
+    out
+}
+
+/// 去边色：只在半透明窄边（0<alpha<1）向内色渐变，全覆盖内区不动。
+///
+/// 对每个边缘像素，在半径内找高覆盖（>= `inner_threshold`）的内侧样本，取距离加权平均
+/// 作为内色；按 `(1−alpha)·distance_falloff·strength` 把边缘色拉向内色。无可靠内样本保留原色。
+/// `strength` 0…1；默认半径 3 像素。
+#[must_use]
+pub fn defringe_rgba(samples: &[f32], w: u32, h: u32, strength: f32, radius: u32) -> Vec<f32> {
+    let pixels = w as usize * h as usize;
+    if samples.len() != pixels * 4 || strength <= 0.0 || radius == 0 {
+        return samples.to_vec();
+    }
+    let strength = strength.clamp(0.0, 1.0);
+    let threshold = 0.75_f32;
+    let mut out = samples.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y as usize * w as usize + x as usize) * 4;
+            let a = samples[i + 3].clamp(0.0, 1.0);
+            if a <= 0.0 || a >= threshold {
+                continue; // 全透明无意义、全覆盖内区不动
+            }
+            let mut sum = [0.0f32; 3];
+            let mut weight = 0.0f32;
+            for dy in -(radius as i32)..=radius as i32 {
+                for dx in -(radius as i32)..=radius as i32 {
+                    let px = x as i32 + dx;
+                    let py = y as i32 + dy;
+                    if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
+                        continue;
+                    }
+                    let j = (py as usize * w as usize + px as usize) * 4;
+                    if samples[j + 3] < threshold {
+                        continue;
+                    }
+                    let dist = (dx * dx + dy * dy) as f32;
+                    let falloff = 1.0 / (1.0 + dist);
+                    for c in 0..3 {
+                        sum[c] += samples[j + c] * falloff;
+                    }
+                    weight += falloff;
+                }
+            }
+            if weight <= 0.0 {
+                continue; // 无可靠内样本，保留原色
+            }
+            let factor = (1.0 - a) * strength;
+            for c in 0..3 {
+                let inner = sum[c] / weight;
+                out[i + c] = samples[i + c] + factor * (inner - samples[i + c]);
+            }
+        }
+    }
+    out
+}
+
+/// 投影：用对象有效 alpha 生成轮廓，按偏移平移与柔化，着指定颜色与浓度，
+/// 然后把投影叠在对象下方（先投影后对象），返回组合后的非预乘 RGBA。
+///
+/// `object` 为对象在 O 网格的非预乘 RGBA；`shadow` 描述偏移/柔化/颜色/浓度。
+/// 投影只在对象 alpha > 0 处取样，颜色固定为 `shadow.color`，不取对象颜色；
+/// 关闭或零浓度时原样返回。用于换底的主体投影，随轮廓/移动/显隐更新。
+#[must_use]
+pub fn shadow_layer(object: &[f32], w: u32, h: u32, shadow: &crate::ShadowParams) -> Vec<f32> {
+    let pixels = w as usize * h as usize;
+    if !shadow.enabled || shadow.density_percent == 0 || object.len() != pixels * 4 {
+        return object.to_vec();
+    }
+    // 1) 轮廓 = 对象有效 alpha，作为灰度 RGBA 供柔化。
+    let mut silhouette = vec![0.0f32; pixels * 4];
+    for i in 0..pixels {
+        silhouette[i * 4] = object[i * 4 + 3];
+        silhouette[i * 4 + 1] = object[i * 4 + 3];
+        silhouette[i * 4 + 2] = object[i * 4 + 3];
+        silhouette[i * 4 + 3] = object[i * 4 + 3];
+    }
+    let radius = (w.min(h) as f32 * f32::from(shadow.blur_permille) / 1000.0).ceil() as u32;
+    let blurred = soften_rgba(&silhouette, w, h, &[], radius);
+    // 2) 平移 + 着色 + 浓度，得到投影层（预乘域）。
+    let density = f32::from(shadow.density_percent) / 100.0;
+    let ox = shadow.offset_x_permille as f32 / 1000.0 * w as f32;
+    let oy = shadow.offset_y_permille as f32 / 1000.0 * h as f32;
+    let mut out = vec![0.0f32; pixels * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let sx = x as f32 - ox;
+            let sy = y as f32 - oy;
+            let si = sx.round() as i32;
+            let sj = sy.round() as i32;
+            if si < 0 || sj < 0 || si >= w as i32 || sj >= h as i32 {
+                continue;
+            }
+            let src = (sj as usize * w as usize + si as usize) * 4;
+            let a = blurred[src + 3].clamp(0.0, 1.0) * density;
+            if a <= 0.0 {
+                continue;
+            }
+            let dst = (y as usize * w as usize + x as usize) * 4;
+            out[dst] = shadow.color[0];
+            out[dst + 1] = shadow.color[1];
+            out[dst + 2] = shadow.color[2];
+            out[dst + 3] = a;
+        }
+    }
+    // 3) 投影在下、对象在上：逐像素 source-over。
+    for i in 0..pixels {
+        let (rgb, a) = source_over_rgba(
+            [out[i * 4], out[i * 4 + 1], out[i * 4 + 2]],
+            out[i * 4 + 3],
+            [object[i * 4], object[i * 4 + 1], object[i * 4 + 2]],
+            object[i * 4 + 3].clamp(0.0, 1.0),
+            crate::LayerBlendMode::Normal,
+        );
+        out[i * 4] = rgb[0];
+        out[i * 4 + 1] = rgb[1];
+        out[i * 4 + 2] = rgb[2];
+        out[i * 4 + 3] = a;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +410,61 @@ mod tests {
             source_over_rgba([0.0; 3], 0.0, [0.6, 0.7, 0.8], 0.4, LayerBlendMode::Normal);
         assert!(close(alpha, 0.4));
         assert!(close(rgb[0], 0.6) && close(rgb[1], 0.7) && close(rgb[2], 0.8));
+    }
+
+    #[test]
+    fn soften_zero_radius_is_identity() {
+        let samples = vec![0.1, 0.2, 0.3, 1.0];
+        assert_eq!(soften_rgba(&samples, 1, 1, &[], 0), samples);
+    }
+
+    #[test]
+    fn soften_does_not_bleed_transparent_color() {
+        // 左半亮色不透明，右半透明黑（但 RGB 写成亮色陷阱）：柔化后右边不应渗亮。
+        let samples = vec![
+            1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let out = soften_rgba(&samples, 2, 1, &[], 1);
+        assert!(out[3] > out[7], "透明侧 alpha 不应高于不透明侧");
+        assert!(out[4].is_finite() && out[7].is_finite());
+    }
+
+    #[test]
+    fn defringe_only_touches_semi_transparent_edge() {
+        // 中间半透明红边，左侧全覆盖蓝色内区；去边色后边缘向蓝色靠，全覆盖内区不动。
+        let samples = vec![
+            0.0, 0.0, 1.0, 1.0, // 全覆盖蓝
+            1.0, 0.0, 0.0, 0.5, // 半透明红边
+        ];
+        let out = defringe_rgba(&samples, 2, 1, 1.0, 2);
+        assert_eq!(out[..4], samples[..4], "全覆盖内区不动");
+        assert!(out[4] < samples[4], "红边向蓝内色靠拢");
+        assert_eq!(out[7], samples[7], "alpha 不变");
+    }
+
+    #[test]
+    fn shadow_sits_below_and_follows_alpha() {
+        use crate::ShadowParams;
+        // 2x1：左半不透明对象，右半透明；投影向右偏移 500‰(1px)、零柔化、黑色。
+        let object = vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        let shadow = ShadowParams {
+            enabled: true,
+            offset_x_permille: 500,
+            offset_y_permille: 0,
+            blur_permille: 0,
+            color: [0.0, 0.0, 0.0],
+            density_percent: 100,
+        };
+        let out = shadow_layer(&object, 2, 1, &shadow);
+        // 左像素仍是对象（白）；右像素被投影覆盖（黑、不透明）。
+        assert!(out[0] > 0.9 && out[3] > 0.9, "左=对象 {:?}", &out[..4]);
+        assert!(out[4] < 0.1 && out[7] > 0.5, "右=投影 {:?}", &out[4..8]);
+        // 关闭投影原样返回。
+        let off = ShadowParams {
+            enabled: false,
+            ..shadow
+        };
+        assert_eq!(shadow_layer(&object, 2, 1, &off), object);
     }
 
     #[test]

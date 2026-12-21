@@ -12,6 +12,7 @@ pub mod auto_select;
 pub mod backend;
 pub mod blemish;
 pub mod color;
+pub mod color_match;
 pub mod composite;
 pub mod composition;
 pub mod creative_style;
@@ -40,8 +41,8 @@ pub use layer_composition_eval::{
     LayerTreeBinding, NodeAsset, NodeField, NodeMask, TreeInputs, compose_tree_on_o_grid,
 };
 pub use layer_composition_ops::{
-    blend_channel, clip_writeback, effect_writeback, repair_accumulate, repair_processed_color,
-    source_over_rgba,
+    blend_channel, clip_writeback, defringe_rgba, effect_writeback, repair_accumulate,
+    repair_processed_color, shadow_layer, soften_rgba, source_over_rgba,
 };
 pub mod lens_blur;
 pub mod lens_exec;
@@ -96,6 +97,9 @@ pub use auto_select::{
 pub use backend::{Backend, EngineError, Frame};
 pub use blemish::{BlemishCandidate, BlemishDetectParams, detect_blemishes};
 pub use color::{srgb_decode, srgb_encode};
+pub use color_match::{
+    CHANNEL_GAIN_LIMIT, EV_LIMIT, MatchSamples, MatchSuggestion, apply_strength, estimate_match,
+};
 pub use composite::{
     AuxImage, COMPOSITE_COVERAGE_RESULT_TYPE, COMPOSITE_MAX_BYTES, CompositeBinding,
     CompositeError, LUT_MAX_SIZE, LUT_MIN_SIZE, LutCube, extend_composite_canonical,

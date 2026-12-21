@@ -1524,6 +1524,35 @@ pub fn execute_full_band_with_stages(
     )
 }
 
+/// V3-22 · 图层树分带回退：旋转边缘/远端取样/柔化/投影跨带无法可靠逐带界定读区，
+/// 按设计 §5 复用完整 O 格阶段求值，再按全局坐标裁出本带，保证与整幅同源、无拼缝。
+fn execute_tree_band(
+    plan: &RenderPlan,
+    input: &WorkingImage,
+    composition: &Composition,
+    first_row: u32,
+    rows: u32,
+    stages: Option<&SourceStages<'_>>,
+) -> Result<WorkingImage, ExecError> {
+    let full = execute_composed_plan(plan, input, composition, u64::MAX, stages)?;
+    let (fw, fh) = (full.width(), full.height());
+    if first_row >= fh || first_row.checked_add(rows).is_none_or(|end| end > fh) {
+        return Err(ExecError::RegionOutside {
+            region: PixelRegion {
+                x: 0,
+                y: first_row,
+                width: fw,
+                height: rows,
+            },
+            bounds: (fw, fh),
+        });
+    }
+    let stride = fw as usize * 4;
+    let start = first_row as usize * stride;
+    let band = full.as_slice()[start..start + rows as usize * stride].to_vec();
+    WorkingImage::from_samples(fw, rows, stride, band).map_err(|_| ExecError::Overflow)
+}
+
 fn execute_full_band_with(
     plan: &RenderPlan,
     stage: SampleStage<'_>,
@@ -1534,6 +1563,14 @@ fn execute_full_band_with(
 ) -> Result<WorkingImage, ExecError> {
     // C20：生效胶片段先于 C19 合成整图分派；分带消费同一 O 生产者。
     let composition = Composition::of(plan);
+    // V3-22：图层树跨带需完整阶段，走整图求值再裁带（下方 helper）。
+    if composition
+        .layer_tree
+        .as_ref()
+        .is_some_and(crate::LayerTreeBinding::is_effective)
+    {
+        return execute_tree_band(plan, input, &composition, first_row, rows, stages);
+    }
     // C21：生效镜头虚化先在完整 O 格上执行（P=O 语义），再按全局坐标裁本带。
     // 这是分带对虚化的语义正确回退（不物化跨带 halo 复用）；域内性能由 C21 域证据管。
     if composition

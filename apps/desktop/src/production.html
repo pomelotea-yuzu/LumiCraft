@@ -374,6 +374,18 @@
               <button id="layer-tree-add-photo" type="button">添加照片…</button>
               <button id="layer-tree-add-solid" type="button">添加纯色</button>
               <button id="layer-tree-add-group" type="button">新建组</button>
+              <button id="layer-tree-add-adjust" type="button">添加调整</button>
+              <button id="layer-tree-add-repair" type="button">添加修复</button>
+            </div>
+            <div id="layer-tree-bg" class="tool-row" hidden>
+              <button id="layer-tree-bg-try" type="button">试用换底</button>
+              <button id="layer-tree-bg-commit" type="button" disabled>采用</button>
+              <button id="layer-tree-bg-cancel" type="button" disabled>取消</button>
+            </div>
+            <div class="tool-row">
+              <label>匹配EV <input id="layer-tree-match-ev" type="number" step="0.1" /></label>
+              <label>温度 <input id="layer-tree-match-temp" type="number" step="0.05" /></label>
+              <button id="layer-tree-match-adopt" type="button">采用匹配</button>
             </div>
             <div id="layer-tree-list" role="list"></div>
             <div id="layer-tree-props" class="tool-row" hidden>
@@ -396,6 +408,14 @@
               <button id="layer-tree-mask-link" type="button">链接/解链</button>
               <label>内缩 <input id="layer-tree-mask-inset" type="number" /></label>
               <label>羽化 <input id="layer-tree-mask-feather" type="number" /></label>
+              <label>平滑 <input id="layer-tree-mask-smooth" type="number" /></label>
+              <label><input id="layer-tree-defringe" type="checkbox" /> 去边色</label>
+            </div>
+            <div class="tool-row">
+              <label><input id="layer-tree-shadow" type="checkbox" /> 投影</label>
+              <label>偏移X <input id="layer-tree-shadow-x" type="number" /></label>
+              <label>偏移Y <input id="layer-tree-shadow-y" type="number" /></label>
+              <label>柔化 <input id="layer-tree-shadow-blur" type="number" /></label>
             </div>
             <div class="tool-row">
               <button id="layer-tree-duplicate" type="button">复制</button>
