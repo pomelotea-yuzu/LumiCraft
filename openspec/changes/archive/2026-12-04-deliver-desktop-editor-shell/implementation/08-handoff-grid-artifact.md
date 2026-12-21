@@ -28,7 +28,7 @@ clarity = 0 时同视图干净。裁剪工具视图（同为 fit 渲染 + 棋盘
 「泛白的格子」。100%（1:1）视图 clarity ≠ 0 时**无**网格。
 
 **频谱证据**（窗口截图 → BMP → 残差自相关，脚本见
-[artifacts/ui01-verification/analyze_grid_spectrum.py](../artifacts/ui01-verification/analyze_grid_spectrum.py)）：
+[artifacts/ui01-verification/analyze_grid_spectrum.py](../../../../../artifacts/ui01-verification/analyze_grid_spectrum.py)）：
 
 | 帧 | 残差 rms（列/行） | 最强周期 |
 |---|---|---|

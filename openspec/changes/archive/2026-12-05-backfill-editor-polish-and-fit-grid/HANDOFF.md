@@ -38,6 +38,7 @@
   邻域 Fit 回归（直裁 + 90° 旋转）。
 - **untested**（不因归档改判）：颜色混合数值提交、单独键盘焦点实采；邻域／旋转叠加透明边界
   专项；真 RAW 清晰度正负的逐像素差分。
-- **本次未重跑**：历史门禁、实机与像素专项一律未复跑；`artifacts/ui01-verification/` 在本
-  工作区缺失，不声称复看过原始截图或日志。证据索引见
+- **本次未重跑**：历史门禁、实机与像素专项一律未复跑；`artifacts/ui01-verification/` 当时在本
+  工作区缺失，不声称复看过原始截图或日志（2026-12-21 补注：该目录已恢复至仓库根
+  `artifacts/ui01-verification/`，可查阅原始截图与日志；本次未复跑的结论不变）。证据索引见
   [implementation/verification.md](implementation/verification.md)。
