@@ -1471,8 +1471,12 @@
 #layout-canvas {
   display: flex; align-items: center; justify-content: center; min-height: 0;
   background: var(--canvas-bg); border: 1px solid var(--line); border-radius: 6px;
-  color: var(--muted, #b9a06a); font-size: 0.9em;
+  color: var(--muted, #b9a06a); font-size: 0.9em; overflow: auto;
 }
+.layout-canvas-surface { flex: 0 0 auto; background: var(--surface-2, #2a2a2a); }
+.layout-canvas-surface .layout-frame { outline: none; }
+.layout-canvas-surface .layout-frame.selected { border-color: #e8c877 !important; box-shadow: 0 0 0 2px rgba(232,200,119,0.35); }
+.layout-canvas-surface .layout-frame:focus-visible { outline: 2px solid #e8c877; outline-offset: 1px; }
 #layout-current { font-size: 0.9em; line-height: 1.5; }
 @media (max-width: 900px) {
   .layout-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) auto; }

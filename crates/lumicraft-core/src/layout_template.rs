@@ -44,7 +44,8 @@ impl Default for TemplateSaveOptions {
 }
 
 /// 另存模板的结果：清理后的文档与逐项清单（供确认面板展示）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TemplateDerivation {
     pub document: LayoutDocument,
     /// 被清空照片绑定的框节点 ID。
@@ -461,5 +462,20 @@ mod tests {
             derived.document.validate()
         );
         assert_eq!(derived.document.frame_ids().len(), 1);
+    }
+
+    #[test]
+    fn template_preserves_slice_geometry_and_order() {
+        let mut source = work();
+        let mut slices = crate::SliceSettings::grid(2, 3);
+        slices.order = vec![5, 4, 3, 2, 1, 0]; // 手动出片顺序
+        source.slices = Some(slices.clone());
+        let derived = derive_template(&source, &TemplateSaveOptions::default());
+        assert_eq!(
+            derived.document.slices,
+            Some(slices),
+            "切片几何与出片顺序随模板保留"
+        );
+        assert!(derived.document.validate().is_ok());
     }
 }

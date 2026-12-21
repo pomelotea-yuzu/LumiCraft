@@ -323,6 +323,26 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     }
   }
 
+  // 另存模板前预览清理结果（不写盘）：返回派生清单供确认面板展示。
+  async function previewTemplate(options, workId) {
+    try {
+      return await invoke("prod_layout_preview_template", {
+        req: {
+          workId: workId || state.assetId,
+          templateId: "",
+          name: state.displayName || "模板预览",
+          keepBadgeNodes: options?.keepBadgeNodes || [],
+          keepNodes: options?.keepNodes || [],
+          keepManualOverrides: options?.keepManualOverrides || [],
+          fallbackBackground: options?.fallbackBackground ?? null,
+        },
+      });
+    } catch (error) {
+      fail(error);
+      return null;
+    }
+  }
+
   async function saveTemplate(name, options, workId) {
     try {
       const receipt = await invoke("prod_layout_save_template", {
@@ -393,6 +413,16 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
       fail(error);
       return false;
     }
+  }
+
+  // 调整选中画框层序：一次重排形成一步历史。这里用本地可见顺序生成新的层序并提交。
+  async function moveLayer(sourceId, orderedIds, name) {
+    if (!state.document || !state.assetId || !orderedIds) return false;
+    editDocument(state, (doc) => {
+      const byId = new Map(doc.root.children.map((n) => [n.node_id ?? n.nodeId, n]));
+      doc.root.children = orderedIds.map((id) => byId.get(id)).filter(Boolean);
+    });
+    return commit(name || state.displayName);
   }
 
   // 撤销／重做一步：服务返回恢复后的完整作品快照；栈空返回 false（按钮应禁用）。
@@ -515,8 +545,10 @@ export function createLayoutPanel({ invoke, status = () => {}, fail = () => {}, 
     placePendingByContent,
     bringFromCuration,
     saveTemplate,
+    previewTemplate,
     buildGrid,
     rearrange,
+    moveLayer,
     navigate,
     touchView,
     assembleGlyphs,

@@ -530,6 +530,30 @@ impl EditorService {
         Ok((id, derivation))
     }
 
+    /// 预览另存模板的清理结果：不写盘，只返回派生文档与逐项清理清单。
+    ///
+    /// 供确认界面展示哪些照片/前景被清除、哪些布局与切片设置保留。
+    ///
+    /// # Errors
+    /// 作品不存在或派生文档非法时返回稳定错误。
+    pub fn layout_preview_template(
+        &self,
+        work_id: &str,
+        options: &lumicraft_core::TemplateSaveOptions,
+    ) -> Result<lumicraft_core::TemplateDerivation, ServiceError> {
+        let archive = self.layout_archive()?;
+        let work = archive
+            .load_layout_asset(work_id)
+            .map_err(|_| ServiceError::Fault("layout.work_load"))?
+            .ok_or(ServiceError::Fault("layout.missing"))?;
+        let derivation = lumicraft_core::derive_template(&work.document, options);
+        derivation
+            .document
+            .validate()
+            .map_err(|_| ServiceError::Fault("layout.template_invalid"))?;
+        Ok(derivation)
+    }
+
     /// 从当前已确认修法冻结一份照片来源，供「放入排版」使用。
     ///
     /// 记录确切文件内容身份、方案/修订、裁后尺寸、输入解释与成像依赖；随后来源

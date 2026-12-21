@@ -194,6 +194,9 @@ import { createCurationWorkspace } from "./curation_workspace.js";
 // V3-23 · 排版工作区
 import { createLayoutPanel } from "./layout_panel.js";
 import { serializeView } from "./layout_workspace.js";
+// V3-24 · 自由拼贴画布手势与视图
+import { reorderFrames as reorderLayoutFrames } from "./layout_canvas_gesture.js";
+import { renderCanvas } from "./layout_canvas_view.js";
 import { createModelDialogController } from "./model_dialog_controller.js";
 import {
   createFrameProbe,
@@ -2049,6 +2052,8 @@ const layoutPanel = createLayoutPanel({
 const layoutPanelEl = document.getElementById("layout-panel");
 const layoutStatusEl = document.getElementById("layout-status");
 const layoutCurrentEl = document.getElementById("layout-current");
+let layoutSelectedFrame = null;
+let layoutCanvasDisposer = null;
 function layoutStatus(text) {
   layoutStatusEl.textContent = text;
   status(text);
@@ -2058,6 +2063,25 @@ function layoutRenderCurrent() {
   layoutCurrentEl.textContent = s.assetId
     ? `${s.displayName || "未命名"} · 修订 ${s.revision}${s.dirty ? " · 有未提交改动" : ""}`
     : "尚未新建或打开作品";
+  // V3-24 · 画布：渲染画框并接拖动/缩放手势；一次手势一步历史。
+  const canvasEl = document.getElementById("layout-canvas");
+  if (canvasEl) {
+    layoutCanvasDisposer?.();
+    layoutCanvasDisposer = renderCanvas(canvasEl, s.document, {
+      selectedId: layoutSelectedFrame,
+      onSelect: (nodeId) => {
+        layoutSelectedFrame = nodeId;
+        const note = document.getElementById("layout-frame-note");
+        if (note) note.textContent = `已选画框 ${nodeId}`;
+      },
+      onCommit: (nodeId, transform) => {
+        void layoutPanel.editFrame(nodeId, { transform }).then((ok) => {
+          layoutStatus(ok ? `画框 ${nodeId} 已更新` : "变换提交失败");
+          if (ok) layoutRenderCurrent();
+        });
+      },
+    });
+  }
   // 待放栏逐行显示身份修订；点击按内容身份从工作区解析确切绑定后放入画框。
   const list = document.getElementById("layout-pending-list");
   if (!list) return;
@@ -2093,9 +2117,20 @@ function layoutRenderLists() {
       btn.setAttribute("role", "listitem");
       btn.textContent = entry.displayName || entry.assetId;
       btn.addEventListener("click", () => {
-        void layoutPanel.open(entry.assetId).then((doc) => {
-          if (doc) layoutRenderCurrent();
-        });
+        if (kind === "template") {
+          // 模板不直接编辑：从模板新建独立作品，再带入照片。
+          const name = `套用 ${entry.displayName || "模板"}`;
+          void layoutPanel.createFromTemplate(entry.assetId, name).then((doc) => {
+            if (doc) {
+              layoutStatus(`已从模板新建「${name}」`);
+              layoutRenderCurrent();
+            }
+          });
+        } else {
+          void layoutPanel.open(entry.assetId).then((doc) => {
+            if (doc) layoutRenderCurrent();
+          });
+        }
       });
       list.appendChild(btn);
     }
@@ -2180,7 +2215,16 @@ function wireLayoutPanel() {
   document.getElementById("layout-save-template").addEventListener("click", () => {
     const name = window.prompt("模板名称", "我的摄影边框");
     if (!name) return;
-    void layoutPanel.saveTemplate(name).then(() => layoutRenderCurrent());
+    // 先预览清理结果：展示被清除的私人引用与保留的布局/切片，用户确认后再写盘。
+    void layoutPanel.previewTemplate().then((preview) => {
+      if (!preview) { layoutStatus("模板清理预览失败"); return; }
+      const clearedFrames = preview.emptiedFrames?.length ?? 0;
+      const clearedPending = preview.clearedPending ?? 0;
+      const keptSlices = preview.document?.slices ? "保留切片几何与出片顺序" : "无切片设置";
+      const summary = `将清除 ${clearedFrames} 个照片绑定、${clearedPending} 条待放项；${keptSlices}。确认另存？`;
+      if (!window.confirm(summary)) return;
+      void layoutPanel.saveTemplate(name).then(() => layoutRenderCurrent());
+    });
   });
   document.getElementById("layout-build-grid").addEventListener("click", () => {
     const note = document.getElementById("layout-grid-note");
@@ -2237,6 +2281,23 @@ function wireLayoutPanel() {
       if (ok) layoutRenderCurrent();
     });
   });
+  const moveLayer = (targetOffset) => {
+    const note = document.getElementById("layout-grid-note");
+    if (!layoutSelectedFrame) { note.textContent = "先在画布上选中一个画框"; return; }
+    const doc = layoutPanel.state.document;
+    const ids = (doc?.root?.children || []).map((n) => n.node_id ?? n.nodeId);
+    const from = ids.indexOf(layoutSelectedFrame);
+    const to = from + targetOffset;
+    if (from < 0 || to < 0 || to >= ids.length) { note.textContent = "已到边界"; return; }
+    const reordered = reorderLayoutFrames(doc, layoutSelectedFrame, ids[to], targetOffset > 0 ? "after" : "before");
+    if (!reordered) { note.textContent = "锁定框不能移动"; return; }
+    void layoutPanel.moveLayer(layoutSelectedFrame, reordered).then((ok) => {
+      note.textContent = ok ? "层序已更新" : "层序提交失败";
+      if (ok) layoutRenderCurrent();
+    });
+  };
+  document.getElementById("layout-layer-up").addEventListener("click", () => moveLayer(1));
+  document.getElementById("layout-layer-down").addEventListener("click", () => moveLayer(-1));
   document.getElementById("layout-undo").addEventListener("click", () => {
     void layoutPanel.navigate("undo").then((ok) => {
       layoutStatus(ok ? "已撤销一步" : "没有可撤销的历史");
@@ -6068,6 +6129,15 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "z") return;
+  // V3-24：排版工作区激活时，⌘Z/⇧⌘Z 走排版持久历史，不穿透到修图。
+  if (document.body.dataset.layout === "1") {
+    event.preventDefault();
+    void layoutPanel.navigate(event.shiftKey ? "redo" : "undo").then((ok) => {
+      layoutStatus(ok ? (event.shiftKey ? "已重做一步" : "已撤销一步") : "没有可" + (event.shiftKey ? "重做" : "撤销") + "的历史");
+      if (ok) layoutRenderCurrent();
+    });
+    return;
+  }
   const enabled = state.historyOn ?? { undo: false, redo: false };
   if (event.shiftKey) {
     if (enabled.redo && !redoBtn.disabled) {

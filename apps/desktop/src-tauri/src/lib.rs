@@ -763,6 +763,7 @@ pub fn run() {
             production::layout::prod_layout_touch_view,
             production::layout::prod_layout_delete,
             production::layout::prod_layout_save_template,
+            production::layout::prod_layout_preview_template,
             production::layout::prod_layout_caption_preflight,
             production::layout::prod_layout_glyphs,
             production::skin::prod_skin_detect,

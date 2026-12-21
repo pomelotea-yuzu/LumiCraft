@@ -409,3 +409,20 @@ test("rearrange 传节点与槽位并在成功后刷新", async () => {
   assert.deepEqual(call.args.req.nodeIds, [2]);
   assert.deepEqual(call.args.req.slotTransforms, slots);
 });
+
+test("previewTemplate 不写盘，返回清理清单", async () => {
+  const h = harness((name) => {
+    if (name === "prod_layout_create_blank") return receipt(1);
+    if (name === "prod_layout_preview_template") {
+      return { emptiedFrames: [2], removedNodes: [], clearedAutoFields: 3, clearedPending: 2, document: { slices: { rows: 2, columns: 2 } } };
+    }
+    return [];
+  });
+  await h.panel.createBlank(1920, 1080, "作品");
+  const preview = await h.panel.previewTemplate();
+  assert.deepEqual(preview.emptiedFrames, [2]);
+  assert.equal(preview.clearedPending, 2);
+  const call = h.calls.find((c) => c.name === "prod_layout_preview_template");
+  assert.ok(call, "调用了预览命令");
+  assert.equal(h.calls.some((c) => c.name === "prod_layout_save_template"), false, "预览不写盘");
+});

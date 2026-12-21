@@ -412,6 +412,34 @@ pub fn prod_layout_save_template(
     }))
 }
 
+/// 另存模板前的清理预览（不写盘）：返回派生文档与逐项清理清单。
+#[tauri::command]
+pub fn prod_layout_preview_template(
+    state: State<'_, ProdState>,
+    req: LayoutSaveTemplateReq,
+) -> Result<serde_json::Value, String> {
+    state.ensure_archive();
+    use lumicraft_core::TemplateSaveOptions;
+    let fallback = req
+        .fallback_background
+        .as_ref()
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|_| "layout.background_invalid".to_string())?
+        .unwrap_or_default();
+    let options = TemplateSaveOptions {
+        keep_badge_nodes: req.keep_badge_nodes,
+        keep_nodes: req.keep_nodes,
+        keep_manual_overrides: req.keep_manual_overrides,
+        fallback_background: fallback,
+    };
+    let derivation = state
+        .service
+        .layout_preview_template(&req.work_id, &options)
+        .map_err(|e| state.fail(e))?;
+    serde_json::to_value(derivation).map_err(|_| "layout.template_preview".to_string())
+}
+
 #[tauri::command]
 pub fn prod_layout_freeze_current(
     state: State<'_, ProdState>,
