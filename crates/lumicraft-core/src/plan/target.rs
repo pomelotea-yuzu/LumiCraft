@@ -531,6 +531,19 @@ impl RenderPlan {
         self.recipe.photo_blur.is_some()
     }
 
+    /// V3-21：把自动景深的确认深度栅格装配进执行配方。
+    ///
+    /// 深度对象的内容身份已在段 `depth_ref.content_hex` 里进入 [`Self::plan_id`]，
+    /// 这里只补执行所需的栅格场，不改身份、不改步骤、不改目标。
+    /// 手工景深与仅动态模糊无需深度，传 `None` 时不改变计划。
+    #[must_use]
+    pub fn with_photo_blur_depth(mut self, depth: Option<crate::LensOps>) -> Self {
+        if depth.is_some() {
+            self.recipe.photo_blur_depth = depth;
+        }
+        self
+    }
+
     /// Non-neutral visible photo-layer placement consumes an immutable O
     /// region. It cannot use a block computed for the unplaced photo.
     #[must_use]

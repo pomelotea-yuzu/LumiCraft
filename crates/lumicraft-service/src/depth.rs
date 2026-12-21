@@ -361,6 +361,9 @@ pub enum DepthPurpose {
     DepthBand,
 }
 
+/// 确认深度对象 ID 的进程内单调序号（与时间戳拼接，避免同纳秒重名）。
+static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// 一次深度估计的候选票：只活在当前代次槽里，确认成功后才转成档库对象。
 #[derive(Debug, Clone)]
 pub(crate) struct DepthCandidate {
@@ -578,7 +581,6 @@ impl EditorService {
         strength_percent: u8,
         replace: bool,
     ) -> Result<DepthConfirm, ServiceError> {
-        static OBJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if !focus_x.is_finite()
             || !focus_y.is_finite()
             || !(0.0..1.0).contains(&focus_x)
@@ -732,6 +734,248 @@ impl EditorService {
             {
                 return Err(ServiceError::Busy("depth.confirm_save"));
             }
+            let saved = archive.save_lens_confirmation(
+                &binding,
+                (!variant_id.is_empty()).then_some(variant_id.as_str()),
+                expected.map(|_| revision),
+                revision + 1,
+                &confirmed,
+                &save_versions,
+                &stored,
+            )?;
+            let snapshot = lumicraft_io::snapshot_with_document(
+                &state
+                    .session
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .source,
+                &confirmed,
+                revision + 1,
+            );
+            snapshot.validate_params()?;
+            state
+                .ledger
+                .as_mut()
+                .ok_or(ServiceError::NoSession)?
+                .publish_exact(confirmed, saved.revision, revision)?;
+            state.revision = saved.revision;
+            if let Some(variant) = state.variant.as_mut() {
+                variant.variant_id.clone_from(&variant_id);
+                variant.revision_token.clone_from(&saved.revision_token);
+            }
+            drop(depth_slot);
+            state.committed = Some(snapshot);
+            self.queue.attach(binding, Some(saved.revision), variant_id);
+            self.analysis_invalidate_locked(&mut state);
+            saved
+        };
+        lock(&self.depth_slot)?.candidate = None;
+        self.sync_preview_generations();
+        Ok(DepthConfirm {
+            object_id,
+            revision: saved.revision,
+            focus_depth,
+        })
+    }
+
+    /// V3-21 · 景深自动深度的确认事务：把新解释（v2）深度对象与景深段原子落库。
+    ///
+    /// 与 `confirm_depth` 共用候选/代次/所见核对与档库事务；差异是深度栅格用
+    /// `encode_raster_v2`（有效标志，最远端不丢），方案写 `photo_blur.depth.depth_ref`，
+    /// 保留人工修正、范围、强度与保护（由调用方在 `base` 段里带入）。
+    ///
+    /// # Errors
+    /// 候选过期、焦点无效、深度用途不符、方案并发更新或档库写失败。
+    #[allow(clippy::too_many_lines)]
+    pub fn confirm_photo_blur_depth(
+        &self,
+        base: lumicraft_core::PhotoBlurSegment,
+        focus_x: f32,
+        focus_y: f32,
+    ) -> Result<DepthConfirm, ServiceError> {
+        use lumicraft_core::{DEPTH_INTERPRETATION_V2, DEPTH_OBJECT_VERSION_V2, DepthObjectRefV2};
+        if !focus_x.is_finite()
+            || !focus_y.is_finite()
+            || !(0.0..1.0).contains(&focus_x)
+            || !(0.0..1.0).contains(&focus_y)
+        {
+            return Err(ServiceError::Fault("depth.focus"));
+        }
+        let (candidate, live, revision, variant_id, document, versions, binding, archive, expected) = {
+            let state = lock(&self.state)?;
+            let slot = lock(&self.depth_slot)?;
+            let candidate = slot
+                .candidate
+                .as_ref()
+                .filter(|c| {
+                    c.purpose == DepthPurpose::DepthOfField
+                        && c.ticket.activation == state.activation_id
+                        && c.ticket.generation == state.analysis.generation
+                        && state.analysis.key.as_ref() == Some(&c.key)
+                })
+                .cloned()
+                .ok_or(ServiceError::Stale("depth.candidates"))?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.is_frozen() {
+                return Err(ServiceError::Stale("frozen"));
+            }
+            let variant_id = state
+                .variant
+                .as_ref()
+                .map_or_else(String::new, |v| v.variant_id.clone());
+            let binding = state
+                .binding
+                .clone()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let archive = self
+                .archive_handle()
+                .ok_or(ServiceError::Fault("archive.detached"))?;
+            let expected_token = archive.variant_revision_token(
+                &binding,
+                (!variant_id.is_empty()).then_some(variant_id.as_str()),
+            )?;
+            let upstream = lumicraft_io::snapshot_with_document(
+                &state
+                    .session
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .source,
+                ledger.confirmed(),
+                ledger.revision(),
+            )
+            .upstream_only();
+            (
+                candidate,
+                state
+                    .analysis
+                    .key
+                    .as_ref()
+                    .ok_or(ServiceError::NoSession)?
+                    .clone(),
+                ledger.revision(),
+                variant_id,
+                ledger.confirmed().clone(),
+                upstream.versions.clone(),
+                binding,
+                archive,
+                expected_token,
+            )
+        };
+        if candidate.key != live {
+            return Err(ServiceError::Stale("depth.input"));
+        }
+        let focus_depth = sample_focus_depth(&candidate.raw, focus_x, focus_y)?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let object_id = format!(
+            "depth-v2-{nanos:016x}-{}",
+            OBJECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        // 在 base 段上写入自动景深：焦点、焦深与确认深度对象引用；其余子项原样保留。
+        let mut confirmed = document.clone();
+        let mut photo = base;
+        let dof = photo
+            .depth
+            .as_mut()
+            .ok_or(ServiceError::Fault("depth.segment"))?;
+        dof.source = lumicraft_core::DepthSource::Auto;
+        dof.focus_x = focus_x;
+        dof.focus_y = focus_y;
+        dof.focus_depth = focus_depth;
+        dof.enabled = true;
+        dof.depth_ref = Some(DepthObjectRefV2 {
+            object_id: object_id.clone(),
+            version: DEPTH_OBJECT_VERSION_V2,
+            interpretation: DEPTH_INTERPRETATION_V2,
+            model_signature: candidate.provider_version.clone(),
+            source_hex: candidate.key.source_hex.clone(),
+            develop_key: candidate.key.develop_key.clone(),
+            source_width: DEPTH_W,
+            source_height: DEPTH_H,
+            rect: candidate.raw.rect,
+            content_hex: String::new(), // 下方按栅格内容填入
+        });
+        photo
+            .validate()
+            .map_err(|_| ServiceError::Fault("depth.segment"))?;
+        confirmed = confirmed.with_photo_blur(Some(photo));
+        // 采用新景深时移除生效旧镜头虚化槽，禁止新旧景深重复求值。
+        if confirmed
+            .lens_blur
+            .as_ref()
+            .is_some_and(lumicraft_core::LensBlurSlot::is_effective)
+        {
+            confirmed = confirmed.with_lens_blur(None);
+        }
+        let source_kind = lock(&self.state)?
+            .session
+            .as_ref()
+            .ok_or(ServiceError::NoSession)?
+            .source
+            .source_kind();
+        confirmed.validate(
+            (candidate.key.source_size.0, candidate.key.source_size.1),
+            source_kind,
+        )?;
+        let raster = encode_raster_v2(&candidate.raw, &candidate.proxy_rgba);
+        let content_hex = lumicraft_core::digest_bytes(&raster);
+        // 写回内容摘要到段（canonical 需要它，身份才完整）。
+        let mut photo = confirmed
+            .photo_blur
+            .clone()
+            .ok_or(ServiceError::Fault("depth.segment"))?;
+        let depth_ref = photo
+            .depth
+            .as_mut()
+            .and_then(|d| d.depth_ref.as_mut())
+            .ok_or(ServiceError::Fault("depth.segment"))?;
+        depth_ref.content_hex = content_hex;
+        photo
+            .validate()
+            .map_err(|_| ServiceError::Fault("depth.segment"))?;
+        confirmed = confirmed.with_photo_blur(Some(photo));
+        let stored = {
+            let reference_v2 = confirmed
+                .photo_blur
+                .as_ref()
+                .and_then(|p| p.depth.as_ref())
+                .and_then(|d| d.depth_ref.as_ref())
+                .ok_or(ServiceError::Fault("depth.segment"))?;
+            crate::archive::StoredDepthObject::new(reference_v2.to_stored_ref(), raster.into())
+                .map_err(|_| ServiceError::Fault("depth.object"))?
+        };
+
+        let saved = {
+            let mut state = lock(&self.state)?;
+            let depth_slot = lock(&self.depth_slot)?;
+            if state.activation_id != candidate.ticket.activation
+                || state.binding.as_ref() != Some(&binding)
+                || state.variant.as_ref().map_or("", |v| v.variant_id.as_str()) != variant_id
+                || !depth_slot.candidate.as_ref().is_some_and(|active| {
+                    active.purpose == DepthPurpose::DepthOfField
+                        && active.ticket == candidate.ticket
+                        && active.key == candidate.key
+                })
+                || state.analysis.key.as_ref() != Some(&live)
+            {
+                return Err(ServiceError::Stale("depth.confirm_context"));
+            }
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            if ledger.is_frozen()
+                || ledger.revision() != revision
+                || ledger.gesture_owned()
+                || ledger.confirmed() != &document
+            {
+                return Err(ServiceError::Stale("depth.confirm_revision"));
+            }
+            if !self.queue.settle(Duration::ZERO)
+                || self.queue.failed_for_binding(&binding, revision).is_some()
+            {
+                return Err(ServiceError::Busy("depth.confirm_save"));
+            }
+            let save_versions = versions.for_document(&confirmed);
             let saved = archive.save_lens_confirmation(
                 &binding,
                 (!variant_id.is_empty()).then_some(variant_id.as_str()),

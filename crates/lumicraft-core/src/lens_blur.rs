@@ -249,7 +249,7 @@ impl DepthObjectRef {
     ///
     /// 版本、尺寸或映射非法时返回对应 [`LensError`]。
     pub fn validate(&self) -> Result<(), LensError> {
-        if self.version != DEPTH_OBJECT_VERSION {
+        if self.version != DEPTH_OBJECT_VERSION && self.version != crate::DEPTH_OBJECT_VERSION_V2 {
             return Err(LensError::UnsupportedObjectVersion(self.version));
         }
         if self.source_width == 0

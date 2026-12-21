@@ -2781,3 +2781,91 @@ fn v321_shared_frame_matches_preview_for_export_same_source() {
         }
     }
 }
+
+#[test]
+fn v321_auto_dof_uses_attached_depth_field() {
+    use crate::photo_blur::{DepthObjectRefV2, DepthOfFieldItem, PhotoBlurSegment};
+    use std::sync::Arc;
+
+    // 自动景深段：引用一个 v2 深度对象；焦点 0.5，远侧清晰窄、背景强。
+    let mut dof = DepthOfFieldItem::manual_initial();
+    dof.enabled = true;
+    dof.source = crate::DepthSource::Auto;
+    dof.focus_depth = 0.5;
+    dof.far_width = 0.05;
+    dof.near_width = 0.05;
+    dof.transition = 0.0;
+    dof.foreground_strength = 0;
+    dof.background_strength = 90;
+    dof.depth_ref = Some(DepthObjectRefV2 {
+        object_id: "depth-v2-test".into(),
+        version: crate::DEPTH_OBJECT_VERSION_V2,
+        interpretation: crate::DEPTH_INTERPRETATION_V2,
+        model_signature: "m".into(),
+        source_hex: "a".into(),
+        develop_key: "b".into(),
+        source_width: 8,
+        source_height: 8,
+        rect: crate::CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: 8,
+            y1: 8,
+        },
+        content_hex: "c".into(),
+    });
+    let mut snapshot = wb_snapshot(0.0, 0.0, 0.0);
+    snapshot.photo_blur = Some(PhotoBlurSegment {
+        version: crate::PHOTO_BLUR_SEGMENT_VERSION,
+        depth: Some(dof),
+        motion: None,
+    });
+    let plan = RenderPlan::compile(&snapshot, RenderTarget::Full).unwrap();
+    assert!(plan.recipe().photo_blur().unwrap().needs_depth());
+
+    // 无深度附件时执行应 fail closed（不静默按无效果渲染）。
+    let src = asymmetric(32, 24);
+    assert!(
+        execute_plan(&plan, &src, ALL).is_err(),
+        "自动景深缺深度对象须受阻"
+    );
+
+    // 装上深度栅格（上半近景 0.9、下半远景 0.1）后可执行。
+    let (w, h) = (8u32, 8u32);
+    let mut raster = Vec::new();
+    for y in 0..h {
+        for _x in 0..w {
+            let d = if y < 4 { 0.9 } else { 0.1 };
+            let code = crate::encode_depth_v2(true, d);
+            raster.extend_from_slice(&code.to_le_bytes());
+            raster.push(128);
+        }
+    }
+    let depth_ops = crate::LensOps {
+        raster: Arc::from(raster),
+        rect: crate::CoverageRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        },
+        source_width: w,
+        source_height: h,
+        focus_x: 0.5,
+        focus_y: 0.5,
+        focus_depth: 0.5,
+        strength_percent: 100,
+        interpretation: crate::DEPTH_INTERPRETATION_V2,
+        content_identity: "c".into(),
+    };
+    let plan = plan.with_photo_blur_depth(Some(depth_ops));
+    assert_eq!(
+        plan.plan_id,
+        RenderPlan::compile(&snapshot, RenderTarget::Full)
+            .unwrap()
+            .plan_id,
+        "装深度不改计划身份"
+    );
+    let out = execute_plan(&plan, &src, ALL).unwrap();
+    assert_eq!((out.width(), out.height()), (32, 24));
+}

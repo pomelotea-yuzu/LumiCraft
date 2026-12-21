@@ -587,6 +587,76 @@
             </div>
             <p id="lens-status" class="tool-hint" hidden></p>
           </fieldset>
+          <fieldset id="dof-box" class="tool-group">
+            <legend>景深</legend>
+            <p id="dof-hint" class="tool-hint" hidden></p>
+            <div class="tool-row">
+              <label><input id="dof-on" type="checkbox" /> 启用景深</label>
+              <label><select id="dof-source" aria-label="景深来源">
+                <option value="manual">手工指定</option>
+                <option value="auto">估计深度</option>
+              </select></label>
+            </div>
+            <div class="tool-row">
+              <button id="dof-estimate" type="button" hidden>估计深度</button>
+              <button id="dof-cancel" type="button" hidden>取消</button>
+              <button id="dof-hold" type="button" disabled title="待接预览专用对照路径">按住看调整前</button>
+              <button class="dof-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="tool-row" id="dof-focus-row" hidden>
+              <span>焦点：请点选照片</span>
+            </div>
+            <div class="tool-row">
+              <label>远侧清晰 <input id="dof-far" type="range" min="0" max="100" step="1" value="15" /><output id="dof-far-out">15</output></label>
+            </div>
+            <div class="tool-row">
+              <label>近侧清晰 <input id="dof-near" type="range" min="0" max="100" step="1" value="15" /><output id="dof-near-out">15</output></label>
+            </div>
+            <div class="tool-row">
+              <label>过渡 <input id="dof-transition" type="range" min="0" max="100" step="1" value="10" /><output id="dof-transition-out">10</output></label>
+            </div>
+            <div class="tool-row">
+              <label>前景强度 <input id="dof-fg" type="range" min="0" max="100" step="1" value="50" /><output id="dof-fg-out">50</output></label>
+            </div>
+            <div class="tool-row">
+              <label>背景强度 <input id="dof-bg" type="range" min="0" max="100" step="1" value="50" /><output id="dof-bg-out">50</output></label>
+            </div>
+            <div class="tool-row">
+              <label><select id="dof-bokeh" aria-label="散景形状">
+                <option value="circle">圆形散景</option>
+                <option value="hexagon">六边形散景</option>
+              </select></label>
+            </div>
+            <p id="dof-status" class="tool-hint" hidden></p>
+          </fieldset>
+          <fieldset id="motion-box" class="tool-group">
+            <legend>动态模糊</legend>
+            <p id="motion-hint" class="tool-hint" hidden></p>
+            <div class="tool-row">
+              <label><input id="motion-on" type="checkbox" /> 启用动态模糊</label>
+              <label><select id="motion-mode" aria-label="动态模糊模式">
+                <option value="directional">方向</option>
+                <option value="radial">径向</option>
+              </select></label>
+            </div>
+            <div class="tool-row">
+              <button id="motion-hold" type="button" disabled title="待接预览专用对照路径">按住看调整前</button>
+              <button class="motion-reset" type="button" disabled>复位</button>
+            </div>
+            <div class="tool-row">
+              <label>角度 <input id="motion-angle" type="range" min="-180" max="180" step="1" value="0" /><output id="motion-angle-out">0</output></label>
+            </div>
+            <div class="tool-row" id="motion-center-row" hidden>
+              <span>径向中心：请拖动画布手柄</span>
+            </div>
+            <div class="tool-row">
+              <label>拖影长度 <input id="motion-length" type="range" min="0" max="100" step="1" value="0" /><output id="motion-length-out">0</output></label>
+            </div>
+            <div class="tool-row">
+              <label>衰减 <input id="motion-falloff" type="range" min="0" max="100" step="1" value="0" /><output id="motion-falloff-out">0</output></label>
+            </div>
+            <p id="motion-status" class="tool-hint" hidden></p>
+          </fieldset>
           <div id="preset-trial-bar" hidden>
             <span id="preset-trial-name">试用中</span>
             <button id="preset-trial-switch">换项</button>

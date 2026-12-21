@@ -132,3 +132,20 @@ test("V3-14/3.1 命名蒙版六项独立 scope，与全局/旧选区同名项三
   assert.equal(loc.kind, "slider");
   assert.equal(Object.hasOwn(loc, "value"), false, "蒙版定位不携带参数值");
 });
+
+test("V3-21 景深/散景/方向与径向模糊只定位控件不应用效果", () => {
+  const entries = toolEntries();
+  const dof = searchCatalog(entries, "散景");
+  assert.ok(dof.some((e) => e.key === "tool.depthOfField"), "散景应定位到景深");
+  const dir = searchCatalog(entries, "方向模糊");
+  assert.ok(dir.some((e) => e.key === "tool.motionBlur"), "方向模糊应定位到动态模糊");
+  const radial = searchCatalog(entries, "径向模糊");
+  assert.ok(radial.some((e) => e.key === "tool.motionBlur"), "径向模糊应定位到动态模糊");
+  const loc = locateResult(dir.find((e) => e.key === "tool.motionBlur"));
+  assert.equal(loc.tool, "style");
+  assert.equal(loc.control, "motion-box");
+  const dofLoc = locateResult(dof.find((e) => e.key === "tool.depthOfField"));
+  assert.equal(dofLoc.control, "dof-box");
+  // 定位描述不含参数值，查找本身不改变效果。
+  assert.equal(Object.hasOwn(loc, "value"), false);
+});

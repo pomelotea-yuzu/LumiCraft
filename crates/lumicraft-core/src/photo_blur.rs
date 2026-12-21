@@ -312,6 +312,24 @@ impl DepthObjectRefV2 {
             .and_then(|n| n.checked_mul(Self::BYTES_PER_CELL))
     }
 
+    /// 转成档库存储用的同构引用（字段一致，version/解释标记为 v2）。
+    /// 档库表按整数存版本，v1/v2 对象同表不同版本；读取按解释版本区分。
+    #[must_use]
+    pub fn to_stored_ref(&self) -> crate::DepthObjectRef {
+        crate::DepthObjectRef {
+            object_id: self.object_id.clone(),
+            version: DEPTH_OBJECT_VERSION_V2,
+            interpretation: self.interpretation,
+            model_signature: self.model_signature.clone(),
+            source_hex: self.source_hex.clone(),
+            develop_key: self.develop_key.clone(),
+            source_width: self.source_width,
+            source_height: self.source_height,
+            rect: self.rect,
+            content_hex: self.content_hex.clone(),
+        }
+    }
+
     #[must_use]
     pub fn canonical(&self) -> Vec<String> {
         vec![

@@ -141,6 +141,7 @@ import { createReferenceView } from "./reference_view.js";
 import { matchRows, selectionOf, anyAvailable } from "./match_panel.js";
 import { createRawDevelopController } from "./raw_develop_controller.js";
 import { createLensController } from "./lens_controller.js";
+import { createPhotoBlurController } from "./photo_blur_controller.js";
 import {
   createLayersController,
   contentKind,
@@ -1004,6 +1005,23 @@ const lensController = createLensController({
   refreshPanel: () => refreshPanel(),
   requestPreview: () => requestPreview(),
   fix02,
+});
+
+// V3-21 · 景深与动态模糊控制器：与胶片同样的试用互斥，段编辑走草稿链。
+const photoBlurController = createPhotoBlurController({
+  document,
+  invoke,
+  activation: () => readEditorContext()?.activation,
+  isTrialActive: () => Boolean(styleController.trialToken) || Boolean(lutPanel?.trialActive),
+  fail: (message) => fail(message),
+  applyRevision: (out) => {
+    state.doc = out.document;
+    state.revision = out.revision;
+    state.editGeneration = out.renderGeneration;
+    syncControlsFrom(state.doc);
+    void refreshVariantIdentity();
+  },
+  requestPreview: () => requestPreview(),
 });
 
 // FIX08 · 图层合成右栏：内部模型 ↔ 生产命令 wire 在此边界转换；无合成栈的照片不预写空档。
@@ -4686,6 +4704,19 @@ canvas.addEventListener("pointerdown", async (event) => {
       return;
     }
   }
+  // V3-21：景深自动来源时画布点选焦点、动态径向时拖中心；只在风格工具下接管。
+  const pbSegment = photoBlurController.segment;
+  if (state.tool === "style" && (pbSegment?.depth?.source === "auto" || pbSegment?.motion?.mode === "radial")) {
+    const point = pointerPoint(event);
+    const ow = Math.max(1, state.size.width);
+    const oh = Math.max(1, state.size.height);
+    if (pbSegment?.depth?.source === "auto" && photoBlurController.setFocusFromCanvas(point.x / ow, point.y / oh)) {
+      return;
+    }
+    if (pbSegment?.motion?.mode === "radial" && photoBlurController.setCenterFromCanvas(point.x / ow, point.y / oh)) {
+      return;
+    }
+  }
   try {
     if (state.levelling && state.tool === "crop") {
       // 拉水平：一条两点线，松手时交给 Rust 求角度，预览中只画线
@@ -5568,6 +5599,7 @@ async function doUndo() {
     syncControlsFrom(state.doc);
     // C21：撤销/重做换掉文档后，镜头面板的确认态必须跟着服务重读。
     void lensController.refresh();
+    void photoBlurController.refresh();
     saveStatus.invalidate("confirmation");
     void saveStatus.refresh();
     state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
@@ -5592,6 +5624,7 @@ async function doRedo() {
     syncControlsFrom(state.doc);
     // C21：撤销/重做换掉文档后，镜头面板的确认态必须跟着服务重读。
     void lensController.refresh();
+    void photoBlurController.refresh();
     saveStatus.invalidate("confirmation");
     void saveStatus.refresh();
     state.editGeneration = out.renderGeneration ?? state.editGeneration + 1;
@@ -6072,6 +6105,7 @@ async function adoptOpenInfo(info, path) {
     syncControlsFrom(state.doc);
     // C21：冷开/换图接回存档后，镜头面板要按恢复的确认段重绘（否则谎报未启用）。
     void lensController.refresh();
+    void photoBlurController.refresh();
     setBlank(false);
     showFileName(info.fileName ?? path);
     const noteText = archiveNoteText(info.archive);
@@ -6585,6 +6619,7 @@ referenceView.bind();
 rawDevelopController.bind();
 rawDevelopController.syncFromContext();
 lensController.bind();
+photoBlurController.bind();
 
 // FIX08 · 图层合成右栏事件
 if (layersEl.enabled) {

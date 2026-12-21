@@ -23,6 +23,14 @@ pub struct LensAttachment {
     pub(crate) _lease: Arc<BudgetLease>,
 }
 
+/// V3-21 · 自动景深的已冻结 v2 深度附件：核心算子 + 栅格字节租约。
+#[derive(Debug, Clone)]
+pub struct PhotoBlurDepthAttachment {
+    pub ops: LensOps,
+    #[allow(dead_code, reason = "租约只在持有期内生效，随执行持有者退出")]
+    pub(crate) _lease: Arc<BudgetLease>,
+}
+
 impl PartialEq for LensAttachment {
     fn eq(&self, other: &Self) -> bool {
         self.ops == other.ops && self.policy == other.policy
@@ -353,6 +361,69 @@ impl LensEnvelope {
 }
 
 impl EditorService {
+    /// V3-21 · 从档库按确认方案解析自动景深的 v2 深度对象为可执行算子。
+    ///
+    /// 自动景深生效且引用了对象时加载；手工景深/仅动态模糊/未生效时返回 `None`
+    /// （不构造假深度）。解释版本、来源与显影键按段引用逐项核对，坏行 fail closed。
+    ///
+    /// # Errors
+    /// 段坏、对象缺失/版本不符/绑定不符、预算不足或档库不可用。
+    pub fn resolve_photo_blur_depth(
+        &self,
+        snapshot: &ImagingSnapshot,
+    ) -> Result<Option<PhotoBlurDepthAttachment>, ServiceError> {
+        use lumicraft_core::{DEPTH_INTERPRETATION_V2, DEPTH_OBJECT_VERSION_V2};
+        let Some(segment) = snapshot.photo_blur.as_ref() else {
+            return Ok(None);
+        };
+        let Some(dof) = segment.depth.as_ref() else {
+            return Ok(None);
+        };
+        if !dof.needs_depth() {
+            return Ok(None);
+        }
+        let depth_ref = dof
+            .depth_ref
+            .as_ref()
+            .ok_or(ServiceError::Fault("depth.segment"))?;
+        if depth_ref.version != DEPTH_OBJECT_VERSION_V2
+            || depth_ref.interpretation != DEPTH_INTERPRETATION_V2
+        {
+            return Err(ServiceError::Fault("depth.object_version"));
+        }
+        let archive = self
+            .archive_handle()
+            .ok_or(ServiceError::Fault("archive.detached"))?;
+        let stored = archive
+            .load_depth_object(&depth_ref.object_id)?
+            .ok_or(ServiceError::Fault("depth.object_missing"))?;
+        if stored.reference.version != DEPTH_OBJECT_VERSION_V2
+            || stored.reference.interpretation != DEPTH_INTERPRETATION_V2
+            || stored.reference.source_hex != depth_ref.source_hex
+            || stored.reference.develop_key != depth_ref.develop_key
+            || stored.reference.content_hex != depth_ref.content_hex
+        {
+            return Err(ServiceError::Fault("depth.object_binding"));
+        }
+        let bytes = u64::try_from(stored.raster.len())
+            .map_err(|_| ServiceError::Budget("depth_raster_overflow"))?;
+        let lease = Arc::new(self.budget.try_acquire(BudgetKind::External, bytes)?);
+        let ops = LensOps {
+            raster: stored.raster,
+            rect: stored.reference.rect,
+            source_width: stored.reference.source_width,
+            source_height: stored.reference.source_height,
+            focus_x: dof.focus_x,
+            focus_y: dof.focus_y,
+            focus_depth: dof.focus_depth,
+            // 两侧强度由段参数经 PhotoBlurOps 施加；这里只提供深度场载体。
+            strength_percent: 100,
+            interpretation: depth_ref.interpretation,
+            content_identity: depth_ref.content_hex.clone(),
+        };
+        Ok(Some(PhotoBlurDepthAttachment { ops, _lease: lease }))
+    }
+
     /// Acquire all known lens Work bytes as one atomic reservation BEFORE
     /// decoding or producing a frame. Ordinary decode samples last only for
     /// decode, so the very same scratch allowance covers them and (later) the

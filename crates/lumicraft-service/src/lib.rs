@@ -97,6 +97,7 @@ pub mod pairing;
 pub mod patch;
 pub mod person;
 pub mod person_parts;
+pub mod photo_blur;
 pub mod portrait;
 pub mod portrait_features;
 pub mod preset;
@@ -2102,6 +2103,9 @@ impl EditorService {
         let auto_bindings = auto.map_or(&[][..], |attachment| attachment.bindings.as_slice());
         let composition =
             self.resolve_composition_binding(snapshot, auto_bindings, source.effective_size)?;
+        // V3-21：自动景深的确认 v2 深度对象随方案解析；手工/仅动态不构造假深度。
+        // 附件持有栅格租约到本次执行结束（函数作用域）。
+        let photo_blur_depth = self.resolve_photo_blur_depth(snapshot)?;
         // V3-15：有逐人精修绑定时用含 portrait 的最宽入口；与接纳端同一份绑定编身份。
         let plan = if portrait.is_some() {
             RenderPlan::compile_with_portrait(
@@ -2178,6 +2182,12 @@ impl EditorService {
             // C16：统一到 compile_with_warp（warp 可为 None），与正式接纳点同源。
             RenderPlan::compile_with_warp(snapshot, target, inputs, person, local_lut, None, warp)?
         };
+        // V3-21：把自动景深的确认深度栅格装进执行配方（身份已含 depth_ref，不改 plan_id）。
+        let plan = plan.with_photo_blur_depth(
+            photo_blur_depth
+                .as_ref()
+                .map(|attachment| attachment.ops.clone()),
+        );
         if !expected_plan.is_empty() && plan.plan_id != expected_plan {
             return Err(ServiceError::Stale("plan"));
         }

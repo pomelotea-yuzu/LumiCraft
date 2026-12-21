@@ -49,6 +49,8 @@ pub(crate) mod lens;
 pub(crate) mod lut;
 pub(crate) mod makeup;
 pub(crate) mod person;
+/// V3-21 · 景深与动态模糊命令。
+pub(crate) mod photo_blur;
 /// V3-15 · 按人精修命令。
 pub(crate) mod portrait;
 pub(crate) mod presets;
