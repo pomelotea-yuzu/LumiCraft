@@ -2104,7 +2104,7 @@ function layoutRenderCurrent() {
     row.textContent = `${idx + 1}. ${p.display_name || p.content_id?.slice(0, 8) || "未命名"} · r${p.revision ?? 0}`;
     row.title = "按内容身份解析确切确认文档后放入画框";
     row.addEventListener("click", () => {
-      void layoutPanel.placePendingByContent(idx, null, "放入待放栏").then((ok) => {
+      void layoutPanel.placePendingByContent(idx, null).then((ok) => {
         layoutStatus(ok ? `已放入第 ${idx + 1} 条` : "放入失败：来源未验或无确认文档");
         if (ok) layoutRenderCurrent();
       });
@@ -2285,7 +2285,7 @@ function wireLayoutPanel() {
     });
   });
   document.getElementById("layout-bring").addEventListener("click", () => {
-    void layoutPanel.bringFromCuration("组图带入").then((ok) => {
+    void layoutPanel.bringFromCuration().then((ok) => {
       if (ok) layoutRenderCurrent();
       else layoutStatus("带入失败：确认已打开选片范围且照片已验源");
     });
@@ -2430,7 +2430,7 @@ function wireLayoutPanel() {
         inset: 0,
         feather: 0,
       };
-      void layoutPanel.adoptForeground(layoutSelectedFrame, binding, mask, null, `跨格主体 ${chosen.name || chosen.id}`).then((receipt) => {
+      void layoutPanel.adoptForeground(layoutSelectedFrame, binding, mask, null).then((receipt) => {
         note.textContent = receipt ? "已添加跨格主体" : "添加失败：来源或覆盖未核验";
         if (receipt) layoutRenderCurrent();
       });
@@ -2521,7 +2521,7 @@ function wireLayoutPanel() {
         note.textContent = "当前没有已确认的照片可换片";
         return;
       }
-      return layoutPanel.replaceBinding(null, binding, "换片").then((ok) => {
+      return layoutPanel.replaceBinding(null, binding).then((ok) => {
         note.textContent = ok ? "已换片" : "换片未成功";
         if (ok) layoutRenderCurrent();
       });
@@ -2532,7 +2532,7 @@ function wireLayoutPanel() {
   });
   document.getElementById("layout-clear-binding").addEventListener("click", () => {
     const note = document.getElementById("layout-frame-note");
-    void layoutPanel.replaceBinding(null, null, "撤销换片").then((ok) => {
+    void layoutPanel.replaceBinding(null, null).then((ok) => {
       note.textContent = ok ? "已清空绑定（可撤销）" : "清空未成功";
       if (ok) layoutRenderCurrent();
     });
