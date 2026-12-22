@@ -116,6 +116,8 @@ pub fn prod_bundle_migration_confirm(
     batch_id: String,
     target_dir: String,
 ) -> Result<serde_json::Value, String> {
+    // 迁移核对/续跑以恢复后的档库为准：先按统一门槛接库。
+    state.ensure_archive();
     let outcome = state
         .service
         .bundle_migration_confirm(&queue_kind, &batch_id, Path::new(&target_dir))
