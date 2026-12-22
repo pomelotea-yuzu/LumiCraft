@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lumicraft_core::{
-    CompositionAssetRef, ImagingSnapshot, LayerKind, LayerNode, LayerTreeBinding, NodeAsset,
-    PhotoSource, TreeInputs,
+    CompositionAssetRef, Extent, FrameGeometry, ImagingSnapshot, LayerKind, LayerMaskRef,
+    LayerNode, LayerTreeBinding, NodeAsset, NodeMask, NodeTransform, PhotoSource, TreeInputs,
 };
 
 use crate::EditorService;
@@ -79,13 +79,279 @@ impl EditorService {
             .db_path()
             .parent()
             .ok_or(ServiceError::Fault("layer_tree.data_root"))?;
-        collect_assets(&tree.root, &provider, data_dir, &mut assets)?;
+        collect_assets(&tree.root, &provider, data_dir, Some(&archive), &mut assets)?;
+        // V3-25/2.2：装配图层蒙版的有效覆盖（白/黑内置与档库覆盖对象），并考虑节点与组变换。
+        let mut masks = Vec::new();
+        if tree_has_enabled_mask(&tree.root) {
+            let (source_size, source_hex) = {
+                let state = crate::lock(&self.state)?;
+                let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+                (
+                    session.source.effective_size,
+                    session.source.identity.as_hex(),
+                )
+            };
+            let geometry = snapshot.geometry(Extent::new(source_size.0, source_size.1))?;
+            let output = geometry.output();
+            let archive = self.archive_handle();
+            collect_masks(
+                &tree.root,
+                archive.as_deref(),
+                &source_hex,
+                source_size,
+                &geometry,
+                output.width,
+                output.height,
+                &mut masks,
+            );
+        }
         Ok(TreeInputs {
             assets,
             fields: Vec::new(),
-            masks: Vec::new(),
+            masks,
         })
     }
+}
+
+fn tree_has_enabled_mask(node: &LayerNode) -> bool {
+    node.mask.as_ref().is_some_and(|mask| {
+        mask.enabled && !mask.object_id.is_empty() && !mask.content_id.is_empty()
+    }) || node.children.iter().any(tree_has_enabled_mask)
+}
+
+/// 收集树内启用的蒙版覆盖；无法核对（缺件、来源不符、摘要不符）时不注入该蒙版，
+/// 由求值器按缺失处理：与 `background_for` 关联的背景不生效并保留原合成。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "蒙版装配一次传入树上下文与输出网格"
+)]
+fn collect_masks(
+    node: &LayerNode,
+    archive: Option<&crate::archive::Archive>,
+    source_hex: &str,
+    source_size: (u32, u32),
+    geometry: &FrameGeometry,
+    ow: u32,
+    oh: u32,
+    out: &mut Vec<NodeMask>,
+) {
+    if let Some(mask) = node
+        .mask
+        .as_ref()
+        .filter(|mask| mask.enabled && !mask.object_id.is_empty() && !mask.content_id.is_empty())
+        && let Some(coverage) = resolve_mask_coverage(
+            mask,
+            archive,
+            source_hex,
+            source_size,
+            geometry,
+            ow,
+            oh,
+            &node.transform,
+        )
+    {
+        out.push(NodeMask {
+            node_id: node.id,
+            coverage,
+        });
+    }
+    for child in &node.children {
+        collect_masks(
+            child,
+            archive,
+            source_hex,
+            source_size,
+            geometry,
+            ow,
+            oh,
+            out,
+        );
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "覆盖栅格坐标系换算在受限尺寸内，核半径有界"
+)]
+fn resolve_mask_coverage(
+    mask: &LayerMaskRef,
+    archive: Option<&crate::archive::Archive>,
+    source_hex: &str,
+    source_size: (u32, u32),
+    geometry: &FrameGeometry,
+    ow: u32,
+    oh: u32,
+    node_transform: &NodeTransform,
+) -> Option<Vec<f32>> {
+    let pixels = usize::try_from(u64::from(ow).checked_mul(u64::from(oh))?).ok()?;
+    if pixels == 0 {
+        return None;
+    }
+    let mut base = match (mask.object_id.as_str(), mask.content_id.as_str()) {
+        ("builtin:white", "builtin:white") => vec![1.0_f32; pixels],
+        ("builtin:black", "builtin:black") => vec![0.0_f32; pixels],
+        (object_id, content_id) => {
+            let archive = archive?;
+            let stored = archive.load_range_object(object_id).ok()??;
+            if stored.reference.content_id != content_id
+                || stored.reference.source_hex != source_hex
+                || stored.reference.source_size != source_size
+            {
+                return None;
+            }
+            let binding = stored.binding().ok()?;
+            let coverage = binding.coverage();
+            let mut base = Vec::with_capacity(pixels);
+            for y in 0..oh {
+                for x in 0..ow {
+                    let point = geometry.output_pixel_center_to_source(x, y);
+                    base.push(
+                        coverage
+                            .weight_at(point.x as f32, point.y as f32)
+                            .clamp(0.0, 1.0),
+                    );
+                }
+            }
+            base
+        }
+    };
+    if mask.smooth > 0 {
+        base = coverage_blur(&base, ow, oh, u32::from(mask.smooth));
+    }
+    if mask.feather > 0 {
+        base = coverage_blur(&base, ow, oh, u32::from(mask.feather));
+    }
+    let transform = if let Some(detached) = mask.detached_transform.as_deref() {
+        *detached
+    } else if node_transform.mask_linked {
+        *node_transform
+    } else {
+        NodeTransform::default()
+    };
+    if is_identity_transform(&transform) {
+        return Some(base);
+    }
+    let mut transformed = vec![0.0_f32; pixels];
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = inverse_place(x, y, ow, oh, ow, oh, &transform);
+            transformed[(y * ow + x) as usize] = sample_coverage(&base, ow, oh, sx, sy);
+        }
+    }
+    Some(transformed)
+}
+
+fn is_identity_transform(t: &NodeTransform) -> bool {
+    t.center_x_permille == 500
+        && t.center_y_permille == 500
+        && t.scale_percent == 100
+        && t.angle_millideg == 0
+        && !t.flip_h
+        && !t.flip_v
+}
+
+/// 与 Core 图层求值同一中心/缩放/旋转口径的输出坐标反查。
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "栅格坐标在受限尺寸内，f32 足够表示像素中心"
+)]
+fn inverse_place(
+    ox: u32,
+    oy: u32,
+    ow: u32,
+    oh: u32,
+    sw: u32,
+    sh: u32,
+    transform: &NodeTransform,
+) -> (f32, f32) {
+    let (owf, ohf, swf, shf) = (ow as f32, oh as f32, sw as f32, sh as f32);
+    let base = (owf / swf).min(ohf / shf);
+    let scale = base * f32::from(transform.scale_percent) / 100.0;
+    let cx = transform.center_x_permille as f32 / 1000.0 * owf;
+    let cy = transform.center_y_permille as f32 / 1000.0 * ohf;
+    let dx = ox as f32 + 0.5 - cx;
+    let dy = oy as f32 + 0.5 - cy;
+    let angle = transform.angle_millideg as f32 / 1000.0 * core::f32::consts::PI / 180.0;
+    let (sin, cos) = angle.sin_cos();
+    let mut rx = dx * cos + dy * sin;
+    let mut ry = -dx * sin + dy * cos;
+    if transform.flip_h {
+        rx = -rx;
+    }
+    if transform.flip_v {
+        ry = -ry;
+    }
+    (
+        (swf - 1.0) * 0.5 + rx / scale,
+        (shf - 1.0) * 0.5 + ry / scale,
+    )
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "覆盖采样坐标在栅格尺寸内，逐像素落点受边界判断约束"
+)]
+fn sample_coverage(base: &[f32], ow: u32, oh: u32, x: f32, y: f32) -> f32 {
+    if !(0.0..=ow.saturating_sub(1) as f32).contains(&x)
+        || !(0.0..=oh.saturating_sub(1) as f32).contains(&y)
+    {
+        return 0.0;
+    }
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(ow - 1);
+    let y1 = (y0 + 1).min(oh - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let at = |px: u32, py: u32| base[(py * ow + px) as usize];
+    (at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx) * (1.0 - fy)
+        + (at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx) * fy
+}
+
+/// 覆盖平滑/羽化：可分离均值核，越界按边缘钳制。
+#[allow(clippy::cast_precision_loss, reason = "覆盖栅格尺寸受限，半径有界")]
+fn coverage_blur(coverage: &[f32], ow: u32, oh: u32, radius: u32) -> Vec<f32> {
+    let (w, h) = (ow as usize, oh as usize);
+    let r = (radius as usize)
+        .min(w.saturating_sub(1) / 2)
+        .min(h.saturating_sub(1) / 2);
+    if r == 0 {
+        return coverage.to_vec();
+    }
+    let denom = (2 * r + 1) as f32;
+    let mut horizontal = vec![0.0_f32; coverage.len()];
+    for y in 0..h {
+        let row = y * w;
+        let mut sum = coverage[row] * (r as f32 + 1.0);
+        for i in 1..=r {
+            sum += coverage[row + i];
+        }
+        for x in 0..w {
+            horizontal[row + x] = sum / denom;
+            let remove = x.saturating_sub(r);
+            let add = (x + r + 1).min(w - 1);
+            sum += coverage[row + add] - coverage[row + remove];
+        }
+    }
+    let mut out = vec![0.0_f32; coverage.len()];
+    for x in 0..w {
+        let mut sum = horizontal[x] * (r as f32 + 1.0);
+        for i in 1..=r {
+            sum += horizontal[i * w + x];
+        }
+        for y in 0..h {
+            out[y * w + x] = sum / denom;
+            let remove = y.saturating_sub(r);
+            let add = (y + r + 1).min(h - 1);
+            sum += horizontal[add * w + x] - horizontal[remove * w + x];
+        }
+    }
+    out
 }
 
 /// 递归收集一棵树里的本机素材节点。
@@ -93,11 +359,12 @@ fn collect_assets(
     node: &LayerNode,
     provider: &Arc<dyn crate::compositing::CompositionAssetProvider>,
     data_dir: &Path,
+    archive: Option<&crate::archive::Archive>,
     out: &mut Vec<NodeAsset>,
 ) -> Result<(), ServiceError> {
     match &node.kind {
         LayerKind::Photo(PhotoSource::ManagedImage { asset }) => {
-            out.push(load_node_asset(node.id, asset, provider)?);
+            out.push(load_node_asset(node.id, asset, provider, archive)?);
         }
         LayerKind::Photo(PhotoSource::VersionSnapshot { snapshot }) => {
             // 固定版本快照是受管对象，按引用核验回读；缺件/损坏 fail closed。
@@ -108,7 +375,7 @@ fn collect_assets(
         _ => {}
     }
     for child in &node.children {
-        collect_assets(child, provider, data_dir, out)?;
+        collect_assets(child, provider, data_dir, archive, out)?;
     }
     Ok(())
 }
@@ -118,7 +385,11 @@ fn load_node_asset(
     node_id: u64,
     reference: &CompositionAssetRef,
     provider: &Arc<dyn crate::compositing::CompositionAssetProvider>,
+    archive: Option<&crate::archive::Archive>,
 ) -> Result<NodeAsset, ServiceError> {
+    if reference.builtin == lumicraft_core::GENERATIVE_LAYER_ASSET_BUILTIN {
+        return load_generative_layer_asset(node_id, reference, archive);
+    }
     let builtin = reference.builtin.as_str();
     let raw: RawLayerAsset = provider.load(
         u32::try_from(node_id).unwrap_or(u32::MAX),
@@ -143,6 +414,45 @@ fn load_node_asset(
         width: raw.width,
         height: raw.height,
         samples,
+    })
+}
+
+/// 受管生成图层素材：按 `locator` 指向的档库对象核验种类、尺寸与实际内容摘要。
+fn load_generative_layer_asset(
+    node_id: u64,
+    reference: &CompositionAssetRef,
+    archive: Option<&crate::archive::Archive>,
+) -> Result<NodeAsset, ServiceError> {
+    let archive = archive.ok_or(ServiceError::NoSession)?;
+    let stored = archive
+        .load_generative_object(&reference.locator)
+        .map_err(|_| ServiceError::External("composition.asset_corrupt".to_string()))?
+        .ok_or_else(|| ServiceError::External("composition.asset_missing".to_string()))?;
+    if stored.meta.kind != lumicraft_core::GENERATIVE_BACKGROUND_OBJECT_KIND
+        || stored.meta.width != reference.width
+        || stored.meta.height != reference.height
+        || reference.interpretation != lumicraft_core::COMPOSITION_INPUT_INTERPRETATION
+        || reference.operator_version != lumicraft_core::COMPOSITION_OPERATOR_VERSION
+    {
+        return Err(ServiceError::External(
+            lumicraft_core::ExternalError::ContentMismatch.to_string(),
+        ));
+    }
+    let digest = lumicraft_core::digest_bytes(&canonical_rgba_bytes(&stored.samples));
+    if !digest.eq_ignore_ascii_case(&reference.content_id) {
+        return Err(ServiceError::External(
+            lumicraft_core::ExternalError::ContentMismatch.to_string(),
+        ));
+    }
+    let expected = reference.width as usize * reference.height as usize * 4;
+    if stored.samples.len() != expected {
+        return Err(ServiceError::Fault("layer_tree.asset_shape"));
+    }
+    Ok(NodeAsset {
+        node_id,
+        width: reference.width,
+        height: reference.height,
+        samples: stored.samples,
     })
 }
 
@@ -238,7 +548,7 @@ mod tests {
         let raw = provider
             .load(3, &reference.content_id, "", &reference.locator)
             .unwrap();
-        let node_asset = load_node_asset(3, &reference, &provider).unwrap();
+        let node_asset = load_node_asset(3, &reference, &provider, None).unwrap();
         assert_eq!(node_asset.node_id, 3);
         assert_eq!((node_asset.width, node_asset.height), (2, 2));
         assert_eq!(node_asset.samples, raw.rgba.to_vec());
@@ -246,7 +556,7 @@ mod tests {
         let src2 = dir.join("tall.png");
         write_png(&src2, 1, 3, [10, 20, 30, 128]);
         let ref2 = provider.import_asset(&src2, "竖片").unwrap();
-        let asset2 = load_node_asset(4, &ref2, &provider).unwrap();
+        let asset2 = load_node_asset(4, &ref2, &provider, None).unwrap();
         assert_eq!((asset2.width, asset2.height), (1, 3));
         assert!(
             asset2.samples[3] > 0.0 && asset2.samples[3] < 1.0,
@@ -263,7 +573,7 @@ mod tests {
         // 同 locator、异内容：引用摘要被换掉，须身份不符拒绝。
         let mut forged = reference.clone();
         forged.content_id = "forged".into();
-        assert!(load_node_asset(3, &forged, &provider).is_err());
+        assert!(load_node_asset(3, &forged, &provider, None).is_err());
     }
 
     #[test]
@@ -307,7 +617,7 @@ mod tests {
             children: Vec::new(),
         });
         let mut out = Vec::new();
-        collect_assets(&tree.root, &provider, &dir, &mut out).unwrap();
+        collect_assets(&tree.root, &provider, &dir, None, &mut out).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].node_id, 4);
         assert_eq!(out[0].samples, samples, "固定版本按引用核验回读");

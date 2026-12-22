@@ -656,6 +656,8 @@ pub fn run() {
             production::generative::prod_generative_request_cancel,
             production::generative::prod_generative_request_query,
             production::generative::prod_generative_adopt_patch,
+            production::generative::prod_generative_adopt_background,
+            production::generative::prod_generative_candidate_image,
             production::generative::prod_generative_preview_image,
             production::generative::prod_generative_preview_mask,
             production::culling::prod_local_model_status,

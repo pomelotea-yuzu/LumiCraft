@@ -428,6 +428,12 @@ export function createLayerTreeController({ currentTree, applyTree, status, capt
       bg.background_for = draft.subjectId;
       loc.parent.children.splice(loc.index, 0, bg); // 主体正下方
     }
+    // 再次换底：主体下的旧匹配行默认停用，参数与来源保留，可单独重新启用。
+    for (const child of findNode(next, draft.subjectId)?.children ?? []) {
+      if (nodeKind(child) === "adjustment" && child.content?.params?.match_source) {
+        child.visible = false;
+      }
+    }
     state.draft = null;
     return commit(next, "背景已替换，可一步撤销。");
   }

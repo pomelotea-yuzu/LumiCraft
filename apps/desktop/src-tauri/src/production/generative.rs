@@ -249,6 +249,15 @@ pub fn prod_generative_adopt_patch(
     draft_json(&state, state.service.generative_adopt_patch(draft_id))
 }
 
+/// 采用当前背景候选：写入档库受管对象并作为背景层一步提交。
+#[tauri::command]
+pub fn prod_generative_adopt_background(
+    state: State<'_, ProdState>,
+    draft_id: u64,
+) -> Result<serde_json::Value, String> {
+    draft_json(&state, state.service.generative_adopt_background(draft_id))
+}
+
 /// 查询同一请求的结果，不重新提交生成。
 #[tauri::command]
 pub fn prod_generative_request_query(
@@ -256,6 +265,19 @@ pub fn prod_generative_request_query(
     draft_id: u64,
 ) -> Result<serde_json::Value, String> {
     draft_json(&state, state.service.generative_request_query(draft_id))
+}
+
+/// 已取回的候选图像 PNG（用于候选预览）。
+#[tauri::command]
+pub fn prod_generative_candidate_image(
+    state: State<'_, ProdState>,
+    draft_id: u64,
+) -> Result<Response, String> {
+    let bytes = state
+        .service
+        .generative_candidate_image(draft_id)
+        .map_err(|error| state.fail(error))?;
+    Ok(Response::new(bytes))
 }
 
 /// 实际编码发送用的图像 PNG。

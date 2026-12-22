@@ -340,6 +340,30 @@ test("4.1 换底冲突：锁定主体拒绝草稿", () => {
   assert.ok(msgs.some((m) => m.includes("锁定")));
 });
 
+test("4.1 换底停用旧匹配：取消保留原状态，采用后停用且保留来源", async () => {
+  let current = treeWith([2]);
+  current.root.children[0].children.push({
+    id: 9,
+    name: "匹配光色 · 旧底",
+    content: { kind: "adjustment", params: { exposure_ev: 0.5, match_source: "旧底" } },
+    visible: true,
+    opacity: 100,
+    blend: "Normal",
+    children: [],
+  });
+  const c = ctrl(() => current, (n) => { current = n; });
+  const bg = { id: 99, name: "新背景", content: { kind: "solid", color: [0, 0, 0] }, visible: true, opacity: 100, blend: "Normal", children: [] };
+  c.tryReplaceBackground(2, bg);
+  c.cancelDraft();
+  assert.equal(findNode(current, 9).visible, true, "取消换底恢复旧匹配状态");
+  c.tryReplaceBackground(2, bg);
+  await c.commitBackground();
+  const row = findNode(current, 9);
+  assert.equal(row.visible, false, "采用换底后旧匹配默认停用");
+  assert.equal(row.content.params.exposure_ev, 0.5, "旧匹配参数保留");
+  assert.equal(row.content.params.match_source, "旧底", "来源标记保留");
+});
+
 test("4.2 投影设置整步提交，关闭保留其他字段", async () => {
   let current = treeWith([2]);
   const c = ctrl(() => current, (n) => { current = n; });

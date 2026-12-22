@@ -39,6 +39,10 @@ pub const MAX_GENERATIVE_OBJECT_PIXELS: u64 = 64_000_000;
 /// 扩图允许的内侧接缝带上限与四侧增量上限。
 pub const MAX_GENERATIVE_INNER_SEAM: u32 = 512;
 pub const MAX_GENERATIVE_EXTEND: u32 = 16_384;
+/// 受管生成图层素材的来源标识：档库生成对象经图层树装配为图片层。
+pub const GENERATIVE_LAYER_ASSET_BUILTIN: &str = "lumicraft:generative-background";
+/// 生成式背景对象的档库种类标签。
+pub const GENERATIVE_BACKGROUND_OBJECT_KIND: &str = "background";
 
 /// 修边／校验失败原因，只作稳定诊断码，不携带用户数值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

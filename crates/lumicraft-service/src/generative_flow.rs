@@ -18,10 +18,13 @@ use crate::generative::{
     MAX_BLEND_RADIUS, OperationAvailability, PendingOutcome, SubmissionPhase, validate_api_key,
     validate_result_url,
 };
+use crate::generative_candidate::{cover_scale_percent, decode_background_candidate};
 use crate::generative_package::{DraftRuntime, LocalMaskData, PackageInput, prepare_send_package};
 use lumicraft_core::{
-    Extent, GenerativeBinding, GenerativePatchData, GenerativeSegment, ImagingSnapshot, RenderPlan,
-    RenderTarget,
+    COMPOSITION_INPUT_INTERPRETATION, COMPOSITION_OPERATOR_VERSION, CompositionAssetRef,
+    EditDocument, Extent, GENERATIVE_BACKGROUND_OBJECT_KIND, GENERATIVE_LAYER_ASSET_BUILTIN,
+    GenerativeBinding, GenerativePatchData, GenerativeSegment, ImagingSnapshot, LayerBlendMode,
+    LayerComposition, LayerKind, LayerNode, NodeTransform, PhotoSource, RenderPlan, RenderTarget,
 };
 use lumicraft_io::Srgb8;
 
@@ -176,6 +179,19 @@ pub struct GenerativeAdoptView {
     pub patch_id: String,
     pub object_id: String,
     pub content_id: String,
+    pub revision: u64,
+    pub description: String,
+}
+
+/// 采用生成背景后的回执：档库对象、背景层 ID、是否替换旧底与停用的旧匹配行。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativeBackgroundAdoptView {
+    pub object_id: String,
+    pub content_id: String,
+    pub background_node_id: u64,
+    pub replaced: bool,
+    pub disabled_matches: Vec<u64>,
     pub revision: u64,
     pub description: String,
 }
@@ -537,6 +553,9 @@ impl EditorService {
         let expand = input.expand.unwrap_or_default();
         let inner_seam = input.inner_seam.unwrap_or(0);
         let basis = placement_basis(&session, &document, work_size)?;
+        if input.operation == GenerativeOperation::Background {
+            validate_background_subject(&document, input.subject_node_id, true)?;
+        }
         let package = prepare_send_package(PackageInput {
             operation: input.operation,
             description: &input.description,
@@ -631,6 +650,43 @@ impl EditorService {
     /// 草稿过期或本操作没有发送蒙版。
     pub fn generative_draft_preview_mask(&self, draft_id: u64) -> Result<Vec<u8>, ServiceError> {
         self.generative_preview_bytes(draft_id, false)
+    }
+
+    /// 已取回的候选图像字节（PNG）；只在候选阶段可读。
+    ///
+    /// # Errors
+    ///
+    /// 草稿过期、尚未取回候选或候选不在当前草稿。
+    pub fn generative_candidate_image(&self, draft_id: u64) -> Result<Vec<u8>, ServiceError> {
+        self.settle_generative_outcomes();
+        let token = self.generative_state_token()?;
+        let mut runtime = crate::lock(&self.generative)?;
+        if !draft_matches(
+            runtime.draft.as_ref(),
+            draft_id,
+            &token,
+            runtime.confirm_epoch,
+        ) {
+            if runtime
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.id == draft_id)
+            {
+                runtime.draft = None;
+            }
+            return Err(ServiceError::Stale("generative_draft"));
+        }
+        let draft = runtime
+            .draft
+            .as_ref()
+            .ok_or(ServiceError::Stale("generative_draft"))?;
+        if !matches!(draft.submission, SubmissionPhase::Candidate { .. }) {
+            return Err(error("no_candidate"));
+        }
+        draft
+            .candidate_bytes
+            .clone()
+            .ok_or_else(|| error("no_candidate"))
     }
 
     fn generative_preview_bytes(
@@ -1187,6 +1243,176 @@ impl EditorService {
         })
     }
 
+    /// 把当前背景候选存入档库并作为受管背景层采用（一步历史）。
+    ///
+    /// 采用按既有主体与背景的关联插入或替换：只替换该主体指定的旧底，
+    /// 没有关联时放入主体（及其剪贴组合）正下方；主体下的旧匹配行默认停用。
+    ///
+    /// # Errors
+    ///
+    /// 草稿过期、无候选、主体或旧底/旧匹配被锁定、候选解码失败或保存被拒。
+    #[allow(clippy::too_many_lines)]
+    pub fn generative_adopt_background(
+        &self,
+        draft_id: u64,
+    ) -> Result<GenerativeBackgroundAdoptView, ServiceError> {
+        self.settle_generative_outcomes();
+        let token = self.generative_state_token()?;
+        let (package, candidate, request_id, description, subject_id) = {
+            let runtime = crate::lock(&self.generative)?;
+            if !draft_matches(
+                runtime.draft.as_ref(),
+                draft_id,
+                &token,
+                runtime.confirm_epoch,
+            ) {
+                drop(runtime);
+                let mut runtime = crate::lock(&self.generative)?;
+                if runtime
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.id == draft_id)
+                {
+                    runtime.draft = None;
+                }
+                return Err(ServiceError::Stale("generative_draft"));
+            }
+            let Some(draft) = runtime.draft.as_ref() else {
+                return Err(ServiceError::Stale("generative_draft"));
+            };
+            if draft.operation != GenerativeOperation::Background {
+                return Err(error("adopt_background_scope"));
+            }
+            if !matches!(draft.submission, SubmissionPhase::Candidate { .. }) {
+                return Err(error("no_candidate"));
+            }
+            let Some(candidate) = draft.candidate_bytes.clone() else {
+                return Err(error("no_candidate"));
+            };
+            let Some(subject_id) = draft.subject_node_id else {
+                return Err(error("background_subject"));
+            };
+            (
+                draft.package.clone(),
+                candidate,
+                draft.request_id.clone(),
+                draft.description.clone(),
+                subject_id,
+            )
+        };
+        let decoded = decode_background_candidate(&package, &candidate).map_err(error)?;
+        let document = self.document().ok_or(ServiceError::NoSession)?;
+        let tree = validate_background_subject(&document, Some(subject_id), true)?;
+        let (ow, oh) = package.original_size;
+        let scale_percent = cover_scale_percent(ow, oh, decoded.width, decoded.height);
+        let placeholder = CompositionAssetRef {
+            content_id: "pending".to_string(),
+            width: decoded.width,
+            height: decoded.height,
+            interpretation: COMPOSITION_INPUT_INTERPRETATION,
+            operator_version: COMPOSITION_OPERATOR_VERSION,
+            byte_sha256: decoded.bytes_sha256.clone(),
+            locator: "pending".to_string(),
+            builtin: GENERATIVE_LAYER_ASSET_BUILTIN.to_string(),
+        };
+        let mut plan = plan_background_tree(tree, subject_id, placeholder, scale_percent)?;
+
+        // 写入对象前复核一次草稿仍属于当前版本与确认代次，避免为过期草稿落库。
+        self.ensure_generative_draft_current(draft_id)?;
+        let asset_content_id = lumicraft_core::digest_bytes(
+            &crate::compositing::canonical_rgba_bytes(&decoded.samples),
+        );
+        let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
+        let meta = archive
+            .put_generative_object(
+                GENERATIVE_BACKGROUND_OBJECT_KIND,
+                decoded.width,
+                decoded.height,
+                &decoded.samples,
+                package.summary.provider,
+                package.summary.model,
+                &request_id,
+                "openai_c2pa_synthid",
+            )
+            .map_err(ServiceError::Archive)?;
+        let final_asset = CompositionAssetRef {
+            content_id: asset_content_id.clone(),
+            width: decoded.width,
+            height: decoded.height,
+            interpretation: COMPOSITION_INPUT_INTERPRETATION,
+            operator_version: COMPOSITION_OPERATOR_VERSION,
+            byte_sha256: decoded.bytes_sha256,
+            locator: meta.object_id.clone(),
+            builtin: GENERATIVE_LAYER_ASSET_BUILTIN.to_string(),
+        };
+        let node = find_layer_node_mut(&mut plan.tree.root, plan.background_node_id)
+            .ok_or_else(|| error("layer_tree_invalid"))?;
+        match &mut node.kind {
+            LayerKind::Photo(PhotoSource::ManagedImage { asset }) => *asset = final_asset,
+            _ => return Err(error("layer_tree_invalid")),
+        }
+        plan.tree
+            .validate()
+            .map_err(|_| error("layer_tree_invalid"))?;
+
+        let current = self.generative_state_token()?;
+        let mut runtime = crate::lock(&self.generative)?;
+        let epoch = runtime.confirm_epoch;
+        let valid = !current.has_draft
+            && runtime.draft.as_ref().is_some_and(|draft| {
+                draft.id == draft_id
+                    && draft.activation == current.activation
+                    && draft.variant_id == current.variant_id
+                    && draft.baseline_revision == current.revision
+                    && draft.epoch == epoch
+            });
+        if !valid {
+            if runtime
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.id == draft_id)
+            {
+                runtime.draft = None;
+            }
+            return Err(ServiceError::Stale("generative_draft"));
+        }
+        drop(runtime);
+        self.set_layer_composition(Some(plan.tree))?;
+        let snapshot = self.commit()?;
+        crate::lock(&self.generative)?.draft = None;
+        Ok(GenerativeBackgroundAdoptView {
+            object_id: meta.object_id,
+            content_id: asset_content_id,
+            background_node_id: plan.background_node_id,
+            replaced: plan.replaced,
+            disabled_matches: plan.disabled_matches,
+            revision: snapshot.revision,
+            description,
+        })
+    }
+
+    /// 校验草稿仍匹配当前状态；不匹配时清除旧草稿并返回过期。
+    fn ensure_generative_draft_current(&self, draft_id: u64) -> Result<(), ServiceError> {
+        let token = self.generative_state_token()?;
+        let mut runtime = crate::lock(&self.generative)?;
+        if draft_matches(
+            runtime.draft.as_ref(),
+            draft_id,
+            &token,
+            runtime.confirm_epoch,
+        ) {
+            return Ok(());
+        }
+        if runtime
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.id == draft_id)
+        {
+            runtime.draft = None;
+        }
+        Err(ServiceError::Stale("generative_draft"))
+    }
+
     /// 把后台完成回执按当前照片、版本、修订与阶段落定；不匹配者丢弃。
     fn settle_generative_outcomes(&self) {
         let Ok(token) = self.generative_state_token() else {
@@ -1279,4 +1505,261 @@ fn draft_matches(
                 && draft.baseline_revision == token.revision
                 && draft.epoch == epoch
         })
+}
+
+struct BackgroundTreePlan {
+    tree: LayerComposition,
+    background_node_id: u64,
+    replaced: bool,
+    disabled_matches: Vec<u64>,
+}
+
+fn default_photo_tree() -> LayerComposition {
+    let mut tree = LayerComposition::new();
+    tree.root.children.push(LayerNode {
+        id: 2,
+        name: "当前照片".to_string(),
+        kind: LayerKind::Photo(PhotoSource::CurrentPhoto {
+            instance: false,
+            subject_cutout: false,
+        }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform::default(),
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: None,
+        children: Vec::new(),
+    });
+    tree
+}
+
+fn layer_is_content(node: &LayerNode) -> bool {
+    matches!(
+        node.kind,
+        LayerKind::Group | LayerKind::Photo(_) | LayerKind::Solid(_)
+    )
+}
+
+fn tree_node_path(node: &LayerNode, id: u64) -> Option<Vec<usize>> {
+    if node.id == id {
+        return Some(Vec::new());
+    }
+    for (index, child) in node.children.iter().enumerate() {
+        if let Some(tail) = tree_node_path(child, id) {
+            let mut path = vec![index];
+            path.extend(tail);
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn tree_node_at<'a>(node: &'a LayerNode, path: &[usize]) -> &'a LayerNode {
+    let mut current = node;
+    for &index in path {
+        current = &current.children[index];
+    }
+    current
+}
+
+fn tree_node_at_mut<'a>(node: &'a mut LayerNode, path: &[usize]) -> &'a mut LayerNode {
+    let mut current = node;
+    for &index in path {
+        current = &mut current.children[index];
+    }
+    current
+}
+
+fn tree_path_locked(root: &LayerNode, path: &[usize]) -> bool {
+    if root.locked {
+        return true;
+    }
+    for depth in 1..=path.len() {
+        if tree_node_at(root, &path[..depth]).locked {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_layer_node_mut(node: &mut LayerNode, id: u64) -> Option<&mut LayerNode> {
+    if node.id == id {
+        return Some(node);
+    }
+    for child in &mut node.children {
+        if let Some(found) = find_layer_node_mut(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_background_for_path(node: &LayerNode, subject_id: u64) -> Option<Vec<usize>> {
+    fn walk(node: &LayerNode, subject_id: u64, prefix: &mut Vec<usize>) -> Option<Vec<usize>> {
+        for (index, child) in node.children.iter().enumerate() {
+            prefix.push(index);
+            if child.background_for == Some(subject_id) && layer_is_content(child) {
+                return Some(prefix.clone());
+            }
+            if let Some(found) = walk(child, subject_id, prefix) {
+                return Some(found);
+            }
+            prefix.pop();
+        }
+        None
+    }
+    walk(node, subject_id, &mut Vec::new())
+}
+
+fn max_layer_node_id(node: &LayerNode) -> u64 {
+    node.children
+        .iter()
+        .map(|child| max_layer_node_id(child).max(child.id))
+        .fold(node.id, u64::max)
+}
+
+fn effective_layer_tree(document: &EditDocument) -> Result<LayerComposition, ServiceError> {
+    let tree = document
+        .layer_composition
+        .clone()
+        .filter(|tree| !tree.root.children.is_empty())
+        .unwrap_or_else(default_photo_tree);
+    tree.validate().map_err(|_| error("layer_tree_invalid"))?;
+    Ok(tree)
+}
+
+fn validate_background_subject(
+    document: &EditDocument,
+    subject_id: Option<u64>,
+    check_locks: bool,
+) -> Result<LayerComposition, ServiceError> {
+    let tree = effective_layer_tree(document)?;
+    let id = subject_id.ok_or_else(|| error("background_subject"))?;
+    let path = tree_node_path(&tree.root, id)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| error("background_subject"))?;
+    if !layer_is_content(tree_node_at(&tree.root, &path)) {
+        return Err(error("background_subject"));
+    }
+    if check_locks && tree_path_locked(&tree.root, &path) {
+        return Err(error("subject_locked"));
+    }
+    Ok(tree)
+}
+
+fn background_layer_node(
+    id: u64,
+    subject_id: u64,
+    asset: CompositionAssetRef,
+    scale_percent: u16,
+) -> LayerNode {
+    LayerNode {
+        id,
+        name: "生成背景".to_string(),
+        kind: LayerKind::Photo(PhotoSource::ManagedImage { asset }),
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blend: LayerBlendMode::Normal,
+        transform: NodeTransform {
+            scale_percent,
+            ..NodeTransform::default()
+        },
+        mask: None,
+        shadow: None,
+        clip_to: None,
+        background_for: Some(subject_id),
+        children: Vec::new(),
+    }
+}
+
+fn plan_background_tree(
+    mut tree: LayerComposition,
+    subject_id: u64,
+    asset: CompositionAssetRef,
+    scale_percent: u16,
+) -> Result<BackgroundTreePlan, ServiceError> {
+    tree.validate().map_err(|_| error("layer_tree_invalid"))?;
+    let subject_path = tree_node_path(&tree.root, subject_id)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| error("background_subject"))?;
+    let subject = tree_node_at(&tree.root, &subject_path);
+    if !layer_is_content(subject) {
+        return Err(error("background_subject"));
+    }
+    if tree_path_locked(&tree.root, &subject_path) {
+        return Err(error("subject_locked"));
+    }
+    let existing_path = find_background_for_path(&tree.root, subject_id);
+    if let Some(path) = existing_path.as_ref() {
+        if subject_path.starts_with(path) {
+            return Err(error("background_relation"));
+        }
+        if tree_path_locked(&tree.root, path) {
+            return Err(error("background_locked"));
+        }
+    }
+    let mut disabled_matches = Vec::new();
+    for child in &subject.children {
+        if let LayerKind::Adjustment(params) = &child.kind
+            && !params.match_source.is_empty()
+        {
+            if child.locked {
+                return Err(error("match_locked"));
+            }
+            disabled_matches.push(child.id);
+        }
+    }
+    let (node_id, replaced) = match existing_path.as_ref() {
+        Some(path) => (tree_node_at(&tree.root, path).id, true),
+        None => (max_layer_node_id(&tree.root) + 1, false),
+    };
+    let new_node = background_layer_node(node_id, subject_id, asset, scale_percent);
+    if let Some(path) = existing_path {
+        *tree_node_at_mut(&mut tree.root, &path) = new_node;
+    } else {
+        let mut insert_path = subject_path;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !seen.insert(insert_path.clone()) {
+                return Err(error("layer_tree_invalid"));
+            }
+            let clip = tree_node_at(&tree.root, &insert_path).clip_to;
+            let Some(target) = clip else {
+                break;
+            };
+            if target == subject_id {
+                return Err(error("layer_tree_invalid"));
+            }
+            insert_path =
+                tree_node_path(&tree.root, target).ok_or_else(|| error("layer_tree_invalid"))?;
+        }
+        let parent_path = &insert_path[..insert_path.len() - 1];
+        let index = *insert_path
+            .last()
+            .ok_or_else(|| error("layer_tree_invalid"))?;
+        tree_node_at_mut(&mut tree.root, parent_path)
+            .children
+            .insert(index, new_node);
+    }
+    let subject_mut = find_layer_node_mut(&mut tree.root, subject_id)
+        .ok_or_else(|| error("background_subject"))?;
+    for child in &mut subject_mut.children {
+        if let LayerKind::Adjustment(_) = &child.kind
+            && disabled_matches.contains(&child.id)
+        {
+            child.visible = false;
+        }
+    }
+    tree.validate().map_err(|_| error("layer_tree_invalid"))?;
+    Ok(BackgroundTreePlan {
+        tree,
+        background_node_id: node_id,
+        replaced,
+        disabled_matches,
+    })
 }

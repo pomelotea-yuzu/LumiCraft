@@ -14,6 +14,78 @@ use lumicraft_core::GenerativeRect;
 use crate::generative::MAX_BLEND_RADIUS;
 use crate::generative_package::{LocalMaskData, PreparedSendPackage};
 
+/// 对齐后的背景候选：线性 sRGB 不透明 RGBA 样点与原图字节摘要。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedBackgroundCandidate {
+    pub width: u32,
+    pub height: u32,
+    pub samples: Vec<f32>,
+    pub bytes_sha256: String,
+}
+
+/// 解码纯文本背景候选；要求尺寸等于请求规格，输出线性 RGB 并把 alpha 固定为不透明。
+///
+/// # Errors
+///
+/// 候选不可解码、尺寸与请求不符时返回稳定原因码。
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "背景候选按请求尺寸解码，样点转换与像素索引受尺寸上限约束"
+)]
+pub fn decode_background_candidate(
+    package: &PreparedSendPackage,
+    candidate_bytes: &[u8],
+) -> Result<DecodedBackgroundCandidate, &'static str> {
+    let decoded = image::load_from_memory(candidate_bytes).map_err(|_| "candidate_decode")?;
+    let candidate = decoded.to_rgba8();
+    if (candidate.width(), candidate.height()) != package.request_size {
+        return Err("candidate_size");
+    }
+    let mut samples = Vec::with_capacity((candidate.width() * candidate.height() * 4) as usize);
+    for pixel in candidate.pixels() {
+        samples.push(srgb_to_linear(pixel[0]));
+        samples.push(srgb_to_linear(pixel[1]));
+        samples.push(srgb_to_linear(pixel[2]));
+        samples.push(1.0);
+    }
+    Ok(DecodedBackgroundCandidate {
+        width: candidate.width(),
+        height: candidate.height(),
+        samples,
+        bytes_sha256: hex_sha256(candidate_bytes),
+    })
+}
+
+/// 背景素材放到 O 画幅时按覆盖（而非留边）所需的整数缩放百分比。
+#[must_use]
+pub fn cover_scale_percent(ow: u32, oh: u32, sw: u32, sh: u32) -> u16 {
+    if ow == 0 || oh == 0 || sw == 0 || sh == 0 {
+        return 100;
+    }
+    let a = u128::from(ow) * u128::from(sh);
+    let b = u128::from(oh) * u128::from(sw);
+    let low = a.min(b);
+    if low == 0 {
+        return 100;
+    }
+    let high = a.max(b);
+    let pct = (high * 100).div_ceil(low);
+    u16::try_from(pct).unwrap_or(800).clamp(100, 800)
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// 对齐后的补片数据：O 网格矩形与 RGBA 线性直通样点（RGB 候选 + A 基础覆盖）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlignedPatch {
@@ -392,5 +464,45 @@ mod tests {
             align_patch_candidate(&pkg, b"not an image").unwrap_err(),
             "candidate_decode"
         );
+    }
+
+    #[test]
+    fn background_candidate_is_opaque_linear_and_request_sized() {
+        let o_size = (64, 64);
+        let region = SendRect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+        };
+        let target = mask(64, 64, (10, 10, 20, 20), 255);
+        let pkg = package(o_size, region, (8, 8), target, None, 2);
+        let candidate = solid_png(8, 8, [128, 64, 32, 0]);
+        let decoded = decode_background_candidate(&pkg, &candidate).unwrap();
+        assert_eq!((decoded.width, decoded.height), (8, 8));
+        assert_eq!(decoded.samples.len(), 8 * 8 * 4);
+        assert_eq!(decoded.bytes_sha256.len(), 64);
+        // alpha 固定不透明；RGB 转线性 sRGB。
+        assert!((decoded.samples[0] - srgb_to_linear(128)).abs() < 1e-6);
+        assert!((decoded.samples[1] - srgb_to_linear(64)).abs() < 1e-6);
+        assert_eq!(decoded.samples[3], 1.0);
+        let wrong = solid_png(4, 4, [1, 2, 3, 255]);
+        assert_eq!(
+            decode_background_candidate(&pkg, &wrong).unwrap_err(),
+            "candidate_size"
+        );
+        assert_eq!(
+            decode_background_candidate(&pkg, b"nope").unwrap_err(),
+            "candidate_decode"
+        );
+    }
+
+    #[test]
+    fn cover_scale_fills_without_letterboxing() {
+        assert_eq!(cover_scale_percent(160, 160, 1024, 1024), 100);
+        assert_eq!(cover_scale_percent(400, 300, 1536, 1024), 113);
+        assert_eq!(cover_scale_percent(160, 100, 1536, 1024), 107);
+        assert_eq!(cover_scale_percent(0, 100, 1024, 1024), 100);
+        assert_eq!(cover_scale_percent(100, 100, 1024, 1024), 100);
     }
 }

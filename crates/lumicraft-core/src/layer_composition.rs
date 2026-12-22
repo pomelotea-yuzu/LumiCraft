@@ -296,7 +296,7 @@ impl ShadowParams {
 }
 
 /// 调整层六项光色 + 柔化半径；零值表示该项不调。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdjustmentParams {
     pub exposure_ev: f32,
@@ -307,6 +307,9 @@ pub struct AdjustmentParams {
     pub saturation: f32,
     /// 柔化半径，按对象完整画幅短边的千分比。
     pub soften_permille: u16,
+    /// 匹配光色的来源标记；只作说明与换底联动，不参与成像身份。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub match_source: String,
 }
 
 impl AdjustmentParams {
@@ -320,6 +323,8 @@ impl AdjustmentParams {
             || !finite_unit(self.tint)
             || !finite_unit(self.saturation)
             || self.soften_permille > 1000
+            || self.match_source.chars().count() > MAX_LABEL_CHARS
+            || self.match_source.chars().any(char::is_control)
         {
             return Err(LayerCompositionError::Adjustment);
         }
@@ -361,6 +366,7 @@ impl Default for AdjustmentParams {
             tint: 0.0,
             saturation: 0.0,
             soften_permille: 0,
+            match_source: String::new(),
         }
     }
 }

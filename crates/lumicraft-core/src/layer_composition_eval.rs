@@ -130,6 +130,10 @@ fn validate_inputs(inputs: &TreeInputs, pixels: usize) -> Result<(), &'static st
 }
 
 /// 递归求值一个父节点的内容子层：透明底合成，返回 O 网格非预乘 RGBA。
+#[allow(
+    clippy::too_many_lines,
+    reason = "子层求值、受管背景关系与剪贴合成分步骤集中展开"
+)]
 fn eval_children(
     parent: &LayerNode,
     ow: u32,
@@ -142,19 +146,56 @@ fn eval_children(
 
     // 第一遍：求每个可见内容层的 O 网格画面，顺序应用效果行与蒙版。
     // 隐藏层保留一条全透明记录，使剪贴到它的层失去底层轮廓。
+    // V3-25/2.2：background_for 关联的受管背景只在主体有非空有效蒙版时参与合成；
+    // 空选、蒙版失联或覆盖全零时跳过该背景并保留主体原样，不把主体切空。
     struct Layer {
         id: u64,
         buf: Vec<f32>,
         opacity: u8,
         blend: crate::layer_composition::LayerBlendMode,
         clip_to: Option<u64>,
+        active_background: Option<u64>,
     }
+    let subject_mask_active = |subject_id: u64| -> bool {
+        let Some(subject) = parent
+            .children
+            .iter()
+            .find(|child| child.id == subject_id && child.kind.is_content())
+        else {
+            return false;
+        };
+        if !subject.mask.as_ref().is_some_and(|mask| mask.enabled) {
+            return false;
+        }
+        inputs.masks.iter().any(|mask| {
+            mask.node_id == subject_id
+                && mask.coverage.len() == pixels
+                && mask.coverage.iter().any(|weight| *weight > 0.0)
+        })
+    };
     let mut layers: Vec<Layer> = Vec::new();
     for child in &parent.children {
         if child.kind.is_effect() {
             continue;
         }
-        let mut buf = if !child.visible || child.opacity == 0 {
+        let is_managed_background = child.background_for.is_some();
+        let active_background = child.background_for.filter(|subject_id| {
+            parent
+                .children
+                .iter()
+                .any(|sibling| sibling.id == *subject_id && sibling.kind.is_content())
+                && subject_mask_active(*subject_id)
+        });
+        let has_any_background = parent
+            .children
+            .iter()
+            .any(|sibling| sibling.kind.is_content() && sibling.background_for == Some(child.id));
+        // 作为背景的主体若没有非空有效蒙版：关系未生效，保留其原有不透明/普通蒙版行为。
+        let suppress_subject_mask = has_any_background && !subject_mask_active(child.id);
+        let hidden = !child.visible
+            || child.opacity == 0
+            || (is_managed_background && active_background.is_none());
+        let mut buf = if hidden {
             vec![0.0f32; pixels * SAMPLES]
         } else {
             eval_content(child, ow, oh, photo, inputs)?
@@ -163,7 +204,9 @@ fn eval_children(
             for effect in child.children.iter().filter(|n| n.kind.is_effect()) {
                 apply_effect(&mut buf, effect, ow, oh, inputs);
             }
-            if let Some(mask) = inputs.masks.iter().find(|m| m.node_id == child.id) {
+            if !suppress_subject_mask
+                && let Some(mask) = inputs.masks.iter().find(|m| m.node_id == child.id)
+            {
                 for (i, weight) in mask.coverage.iter().enumerate() {
                     buf[i * SAMPLES + 3] *= weight.clamp(0.0, 1.0);
                 }
@@ -185,7 +228,25 @@ fn eval_children(
             opacity: child.opacity,
             blend: child.blend,
             clip_to: child.clip_to,
+            active_background: active_background.filter(|_| !hidden),
         });
+    }
+    // 生效的受管背景移到对应主体正下方：避免背景层位于主体上方遮住主体，
+    // 也保证只从主体裁出的透明区域露出背景。
+    let mut cursor = 0;
+    while cursor < layers.len() {
+        let Some(subject) = layers[cursor].active_background else {
+            cursor += 1;
+            continue;
+        };
+        let mut background = layers.remove(cursor);
+        background.active_background = None;
+        let insert_at = layers
+            .iter()
+            .position(|layer| layer.id == subject)
+            .unwrap_or(cursor.min(layers.len()));
+        layers.insert(insert_at, background);
+        cursor = insert_at + 1;
     }
 
     // 第二遍：剪贴层在底层自身颜色上按有效 alpha 插值到 F，保持底层轮廓；
@@ -290,7 +351,14 @@ fn eval_content(
                 Ok(sample_asset(asset, ow, oh, &node.transform))
             }
         },
-        LayerKind::Group => eval_children(node, ow, oh, photo, inputs),
+        LayerKind::Group => {
+            let buf = eval_children(node, ow, oh, photo, inputs)?;
+            if transform_is_identity(&node.transform) {
+                Ok(buf)
+            } else {
+                Ok(resample_o_grid(&buf, ow, oh, &node.transform))
+            }
+        }
         // 效果行与根不会作为内容节点求值。
         LayerKind::Root | LayerKind::Adjustment(_) | LayerKind::Repair(_) => Ok(Vec::new()),
     }
@@ -354,6 +422,30 @@ fn apply_effect(buf: &mut [f32], effect: &LayerNode, ow: u32, oh: u32, inputs: &
             }
         }
     }
+}
+
+/// 变换是否为单位放置（中心居中、100%、无旋转翻转）。
+fn transform_is_identity(t: &NodeTransform) -> bool {
+    t.center_x_permille == 500
+        && t.center_y_permille == 500
+        && t.scale_percent == 100
+        && t.angle_millideg == 0
+        && !t.flip_h
+        && !t.flip_v
+}
+
+/// 把组在本地 O 网格合成好的画面按组变换重采样到父级 O 网格。
+fn resample_o_grid(buf: &[f32], ow: u32, oh: u32, transform: &NodeTransform) -> Vec<f32> {
+    let mut out = vec![0.0f32; buf.len()];
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = inverse_place(x, y, ow, oh, ow, oh, transform);
+            let sample = bilinear(buf, ow, oh, sx, sy);
+            let dst = ((y as usize * ow as usize) + x as usize) * SAMPLES;
+            out[dst..dst + SAMPLES].copy_from_slice(&sample);
+        }
+    }
+    out
 }
 
 /// 从 O 网格输出坐标反查内容源坐标：中心平移 → 逆旋转 → 逆翻转 → 逆缩放。
@@ -900,5 +992,120 @@ mod tests {
                 frame[0]
             );
         }
+    }
+    fn masked_photo_node(id: u64) -> LayerNode {
+        let mut node = photo_node(id);
+        node.mask = Some(crate::LayerMaskRef {
+            object_id: "mask-1".to_string(),
+            content_id: "mask-content".to_string(),
+            enabled: true,
+            inset: 0,
+            smooth: 0,
+            feather: 0,
+            defringe: false,
+            detached_transform: None,
+        });
+        node
+    }
+
+    fn background_node(id: u64, subject: u64, color: [f32; 3]) -> LayerNode {
+        let mut node = solid_node(id, color, 100);
+        node.background_for = Some(subject);
+        node
+    }
+
+    #[test]
+    fn managed_background_sits_under_subject_cutout_and_skips_when_mask_missing() {
+        // 背景层写在主体之后（上方），生效时应移到主体正下方，仅从主体透明处露出。
+        let tree = photo_tree(vec![
+            masked_photo_node(2),
+            background_node(3, 2, [0.0, 0.0, 1.0]),
+        ]);
+        let inputs = TreeInputs {
+            masks: vec![NodeMask {
+                node_id: 2,
+                coverage: vec![0.25],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut frame = vec![0.8, 0.8, 0.8, 1.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &inputs).unwrap();
+        // 背景蓝 0.75 + 主体灰 0.25 → (0.2, 0.2, 0.95)，alpha 保持 1。
+        assert!((frame[0] - 0.2).abs() < 1e-5, "frame={frame:?}");
+        assert!((frame[2] - 0.95).abs() < 1e-5, "frame={frame:?}");
+        assert!((frame[3] - 1.0).abs() < 1e-5);
+
+        // 蒙版失联（无覆盖输入）：背景不参与，主体保持原样，不出现空缺。
+        let mut original = vec![0.8, 0.8, 0.8, 1.0];
+        compose_tree_on_o_grid(&mut original, 1, 1, &tree, &TreeInputs::default()).unwrap();
+        assert_eq!(original, vec![0.8, 0.8, 0.8, 1.0]);
+
+        // 空选（覆盖全零）：同样保留原合成，主体不被切空。
+        let empty = TreeInputs {
+            masks: vec![NodeMask {
+                node_id: 2,
+                coverage: vec![0.0],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut blank = vec![0.8, 0.8, 0.8, 1.0];
+        compose_tree_on_o_grid(&mut blank, 1, 1, &tree, &empty).unwrap();
+        assert_eq!(blank, vec![0.8, 0.8, 0.8, 1.0]);
+    }
+
+    #[test]
+    fn managed_background_uses_soft_mask_partial_coverage() {
+        let tree = photo_tree(vec![
+            background_node(3, 2, [0.0, 0.0, 1.0]),
+            masked_photo_node(2),
+        ]);
+        let inputs = TreeInputs {
+            masks: vec![NodeMask {
+                node_id: 2,
+                coverage: vec![0.5],
+            }],
+            ..TreeInputs::default()
+        };
+        let mut frame = vec![1.0, 1.0, 1.0, 1.0];
+        compose_tree_on_o_grid(&mut frame, 1, 1, &tree, &inputs).unwrap();
+        assert!((frame[0] - 0.5).abs() < 1e-5, "frame={frame:?}");
+        assert!((frame[2] - 1.0).abs() < 1e-5, "frame={frame:?}");
+    }
+
+    #[test]
+    fn group_transform_scales_and_moves_composite() {
+        let mut group = LayerNode {
+            id: 3,
+            name: "group".into(),
+            kind: LayerKind::Group,
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blend: LayerBlendMode::Normal,
+            transform: NodeTransform {
+                center_x_permille: 500,
+                center_y_permille: 500,
+                scale_percent: 50,
+                angle_millideg: 0,
+                flip_h: false,
+                flip_v: false,
+                mask_linked: true,
+            },
+            mask: None,
+            shadow: None,
+            clip_to: None,
+            background_for: None,
+            children: vec![solid_node(4, [1.0, 1.0, 1.0], 100)],
+        };
+        group.visible = true;
+        let tree = photo_tree(vec![photo_node(2), group]);
+        let mut frame = vec![0.0; 4 * 4 * 4];
+        for pixel in frame.as_chunks_mut::<4>().0 {
+            pixel[3] = 1.0;
+        }
+        compose_tree_on_o_grid(&mut frame, 4, 4, &tree, &TreeInputs::default()).unwrap();
+        let at = |x: usize, y: usize| frame[(y * 4 + x) * 4];
+        assert_eq!(at(0, 0), 0.0, "缩放后角落不应被组覆盖");
+        assert!(at(2, 2) > 0.9, "组中心应保留白色：{}", at(2, 2));
     }
 }
