@@ -5,7 +5,7 @@
 从 [V4 规划进度](product/v4-positioning.md#规划进度)继续。[57 项使用需求](product/v4-positioning.md#首轮清单)和 [52 项版本方向](product/v4-positioning.md#第一轮讨论)分别编号。当前讨论 [Change 规划草案](engineering/v4-change-plan.md)中的首包范围与交付顺序。
 
 - [界面走查与讨论](product/v4-ui-walkthrough.md)按九个使用场景整理反馈和建议，可按图号对照本机截图。
-- [问题与需求随记](engineering/v4-issues-and-requirements.md)保留 40 条记录的复现条件、源码位置和验证范围。[工程问题汇总](product/v4-positioning.md#工程问题)按影响归类。
+- [问题与需求随记](engineering/v4-issues-and-requirements.md)保留 47 条记录的复现条件、源码位置和验证范围。[工程问题汇总](product/v4-positioning.md#工程问题)按影响归类。
 
 ## V3 产品与调研
 
