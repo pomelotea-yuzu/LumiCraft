@@ -104,7 +104,8 @@ cat >"$OUT/tauri.candidate.json" <<JSON
       "$STAGE/resources/SkySegSmall.mlmodelc": "resources/SkySegSmall.mlmodelc",
       "$STAGE/resources/DepthSmall.mlmodelc": "resources/DepthSmall.mlmodelc",
       "$STAGE/resources/glyphs": "resources/glyphs"
-    }
+    },
+    "macOS": { "signingIdentity": "-" }
   }
 }
 JSON
