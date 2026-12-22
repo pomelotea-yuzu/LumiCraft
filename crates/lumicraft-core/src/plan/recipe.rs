@@ -659,6 +659,7 @@ impl ImageRecipe {
                 .map(|segment| crate::GenerativeBinding {
                     patches: vec![None; segment.patches.len()],
                     segment,
+                    expansion: None,
                 }),
             film: film_ops,
             color_ops,

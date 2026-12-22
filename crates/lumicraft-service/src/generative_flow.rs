@@ -15,16 +15,20 @@ use crate::generative::{
     GENERATIVE_MODELS, GENERATIVE_PROVIDER, GENERATIVE_SERVICE, GenerativeConfirmReceipt,
     GenerativeDraftInput, GenerativeDraftView, GenerativeOperation, GenerativePreferenceView,
     GenerativePricing, GenerativeQueryOutcome, GenerativeRequest, GenerativeTransport,
-    MAX_BLEND_RADIUS, OperationAvailability, PendingOutcome, SubmissionPhase, validate_api_key,
-    validate_result_url,
+    GenerativeTrimInput, MAX_BLEND_RADIUS, MAX_INNER_SEAM, OperationAvailability, PendingOutcome,
+    SubmissionPhase, validate_api_key, validate_result_url,
 };
-use crate::generative_candidate::{cover_scale_percent, decode_background_candidate};
+use crate::generative_candidate::{
+    align_expansion_candidate, cover_scale_percent, decode_background_candidate,
+};
 use crate::generative_package::{DraftRuntime, LocalMaskData, PackageInput, prepare_send_package};
 use lumicraft_core::{
     COMPOSITION_INPUT_INTERPRETATION, COMPOSITION_OPERATOR_VERSION, CompositionAssetRef,
-    EditDocument, Extent, GENERATIVE_BACKGROUND_OBJECT_KIND, GENERATIVE_LAYER_ASSET_BUILTIN,
-    GenerativeBinding, GenerativePatchData, GenerativeSegment, ImagingSnapshot, LayerBlendMode,
-    LayerComposition, LayerKind, LayerNode, NodeTransform, PhotoSource, RenderPlan, RenderTarget,
+    EditDocument, Extent, GENERATIVE_BACKGROUND_OBJECT_KIND, GENERATIVE_EXPANSION_OBJECT_KIND,
+    GENERATIVE_LAYER_ASSET_BUILTIN, GENERATIVE_OBJECT_INTERPRETATION, GenerativeBinding,
+    GenerativeExpansion, GenerativeOrigin, GenerativePatchData, GenerativeSegment, ImagingSnapshot,
+    LayerBlendMode, LayerComposition, LayerKind, LayerNode, NodeTransform, PhotoSource, RenderPlan,
+    RenderTarget,
 };
 use lumicraft_io::Srgb8;
 
@@ -170,6 +174,7 @@ fn status_view(draft: &DraftRuntime) -> DraftStatusView {
         error_code,
         candidate_ready: matches!(draft.submission, SubmissionPhase::Candidate { .. })
             && draft.candidate_bytes.is_some(),
+        candidate_revision: draft.candidate_revision,
     }
 }
 
@@ -192,6 +197,28 @@ pub struct GenerativeBackgroundAdoptView {
     pub background_node_id: u64,
     pub replaced: bool,
     pub disabled_matches: Vec<u64>,
+    pub revision: u64,
+    pub description: String,
+}
+
+/// 采用扩图后的回执：档库对象、最终画幅与原画面偏移、接缝与是否替换旧扩展。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativeExpansionAdoptView {
+    pub object_id: String,
+    pub content_id: String,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub final_width: u32,
+    pub final_height: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub inner_seam: u32,
+    pub replaced: bool,
     pub revision: u64,
     pub description: String,
 }
@@ -244,9 +271,37 @@ impl EditorService {
                 samples: stored.samples.into(),
             }));
         }
+        let expansion = if let Some(expansion) = segment
+            .expansion
+            .as_ref()
+            .filter(|expansion| expansion.enabled)
+        {
+            let (final_w, final_h) = expansion
+                .final_size()
+                .ok_or_else(|| error("expansion_size"))?;
+            let stored = archive
+                .load_generative_object(&expansion.object_id)
+                .map_err(|_| error("object_corrupt"))?
+                .ok_or_else(|| error("object_missing"))?;
+            if stored.meta.kind != GENERATIVE_EXPANSION_OBJECT_KIND
+                || stored.meta.width != final_w
+                || stored.meta.height != final_h
+                || stored.meta.content_id != expansion.content_id
+            {
+                return Err(error("object_mismatch"));
+            }
+            Some(GenerativePatchData {
+                width: stored.meta.width,
+                height: stored.meta.height,
+                samples: stored.samples.into(),
+            })
+        } else {
+            None
+        };
         Ok(Some(GenerativeBinding {
             segment: segment.clone(),
             patches,
+            expansion,
         }))
     }
 
@@ -521,9 +576,11 @@ impl EditorService {
                 let output = snapshot.geometry(extent)?.output();
                 ((output.width, output.height), None)
             } else {
+                // 局部补片与扩图请求都读取扩展前的 O 画面（已含当前补片）。
+                let pre_expansion = document_without_expansion(&document);
                 let rendered = self.render_document_preview(
                     &session,
-                    &document,
+                    &pre_expansion,
                     revision,
                     RenderTarget::Full,
                     &[],
@@ -594,6 +651,8 @@ impl EditorService {
             cancel: None,
             candidate_bytes: None,
             request_id: String::new(),
+            candidate_revision: 0,
+            edge_feather: 0,
         };
         let view = draft_view(&draft);
         runtime.draft = Some(draft);
@@ -765,6 +824,88 @@ impl EditorService {
         ) {
             draft.confirmation = None;
             draft.confirmed = false;
+        }
+        Ok(draft_view(draft))
+    }
+
+    /// 修边当前候选（不重新请求）：补片调整融合半径/边缘羽化，扩图调整内侧接缝。
+    /// 参数变化推进候选代次，使旧预览帧不能采用。
+    ///
+    /// # Errors
+    ///
+    /// 草稿过期、尚无候选、该操作不支持修边或参数越界。
+    pub fn generative_draft_trim(
+        &self,
+        draft_id: u64,
+        trim: GenerativeTrimInput,
+    ) -> Result<GenerativeDraftView, ServiceError> {
+        self.settle_generative_outcomes();
+        let token = self.generative_state_token()?;
+        let mut runtime = crate::lock(&self.generative)?;
+        if !draft_matches(
+            runtime.draft.as_ref(),
+            draft_id,
+            &token,
+            runtime.confirm_epoch,
+        ) {
+            if runtime
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.id == draft_id)
+            {
+                runtime.draft = None;
+            }
+            return Err(ServiceError::Stale("generative_draft"));
+        }
+        let Some(draft) = runtime.draft.as_mut() else {
+            return Err(ServiceError::Stale("generative_draft"));
+        };
+        if !matches!(draft.submission, SubmissionPhase::Candidate { .. }) {
+            return Err(error("no_candidate"));
+        }
+        let mut changed = false;
+        match draft.operation {
+            GenerativeOperation::Erase | GenerativeOperation::Replace => {
+                if trim.inner_seam.is_some() {
+                    return Err(error("trim_scope"));
+                }
+                if let Some(radius) = trim.blend_radius {
+                    if radius > MAX_BLEND_RADIUS {
+                        return Err(error("blend_radius_range"));
+                    }
+                    if draft.package.blend_radius != radius {
+                        draft.package.blend_radius = radius;
+                        changed = true;
+                    }
+                }
+                if let Some(feather) = trim.edge_feather {
+                    if feather > lumicraft_core::MAX_GENERATIVE_FEATHER {
+                        return Err(error("edge_feather_range"));
+                    }
+                    if draft.edge_feather != feather {
+                        draft.edge_feather = feather;
+                        changed = true;
+                    }
+                }
+            }
+            GenerativeOperation::Outpaint => {
+                if trim.blend_radius.is_some() || trim.edge_feather.is_some() {
+                    return Err(error("trim_scope"));
+                }
+                if let Some(seam) = trim.inner_seam {
+                    if seam > MAX_INNER_SEAM {
+                        return Err(error("inner_seam_range"));
+                    }
+                    if draft.package.inner_seam != seam {
+                        draft.package.inner_seam = seam;
+                        changed = true;
+                    }
+                }
+            }
+            GenerativeOperation::Background => return Err(error("trim_scope")),
+        }
+        if changed {
+            draft.candidate_revision = draft.candidate_revision.wrapping_add(1).max(1);
         }
         Ok(draft_view(draft))
     }
@@ -1114,9 +1255,41 @@ impl EditorService {
         &self,
         draft_id: u64,
     ) -> Result<GenerativeAdoptView, ServiceError> {
+        self.adopt_patch_internal(draft_id, None)
+    }
+
+    /// 同 [`Self::generative_adopt_patch`]，但要求候选代次等于实际呈现的帧代次；
+    /// 修边或重新生成后的旧帧不能采用。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::generative_adopt_patch`]；候选代次过期返回稳定过期错误。
+    pub fn generative_adopt_patch_checked(
+        &self,
+        draft_id: u64,
+        expected_candidate_revision: u64,
+    ) -> Result<GenerativeAdoptView, ServiceError> {
+        self.adopt_patch_internal(draft_id, Some(expected_candidate_revision))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn adopt_patch_internal(
+        &self,
+        draft_id: u64,
+        expected_candidate_revision: Option<u64>,
+    ) -> Result<GenerativeAdoptView, ServiceError> {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
-        let (package, candidate, basis, request_id, operation, description) = {
+        let (
+            package,
+            candidate,
+            basis,
+            request_id,
+            operation,
+            description,
+            edge_feather,
+            candidate_revision,
+        ) = {
             let runtime = crate::lock(&self.generative)?;
             if !draft_matches(
                 runtime.draft.as_ref(),
@@ -1147,6 +1320,11 @@ impl EditorService {
             if !matches!(draft.submission, SubmissionPhase::Candidate { .. }) {
                 return Err(error("no_candidate"));
             }
+            if let Some(expected) = expected_candidate_revision
+                && draft.candidate_revision != expected
+            {
+                return Err(ServiceError::Stale("generative_candidate"));
+            }
             let Some(candidate) = draft.candidate_bytes.clone() else {
                 return Err(error("no_candidate"));
             };
@@ -1157,6 +1335,8 @@ impl EditorService {
                 draft.request_id.clone(),
                 draft.operation,
                 draft.description.clone(),
+                draft.edge_feather,
+                draft.candidate_revision,
             )
         };
         let aligned = crate::generative_candidate::align_patch_candidate(&package, &candidate)
@@ -1184,6 +1364,7 @@ impl EditorService {
                     && draft.variant_id == current.variant_id
                     && draft.baseline_revision == current.revision
                     && draft.epoch == epoch
+                    && draft.candidate_revision == candidate_revision
             });
         if !valid {
             if runtime
@@ -1222,7 +1403,7 @@ impl EditorService {
             interpretation: lumicraft_core::GENERATIVE_OBJECT_INTERPRETATION,
             rect: aligned.rect,
             blend_radius: package.blend_radius,
-            edge_feather: 0,
+            edge_feather,
             basis,
             origin: lumicraft_core::GenerativeOrigin {
                 provider: package.summary.provider.to_string(),
@@ -1256,9 +1437,31 @@ impl EditorService {
         &self,
         draft_id: u64,
     ) -> Result<GenerativeBackgroundAdoptView, ServiceError> {
+        self.adopt_background_internal(draft_id, None)
+    }
+
+    /// 同 [`Self::generative_adopt_background`]，但核对实际呈现的候选代次。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::generative_adopt_background`]；候选代次过期返回稳定过期错误。
+    pub fn generative_adopt_background_checked(
+        &self,
+        draft_id: u64,
+        expected_candidate_revision: u64,
+    ) -> Result<GenerativeBackgroundAdoptView, ServiceError> {
+        self.adopt_background_internal(draft_id, Some(expected_candidate_revision))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn adopt_background_internal(
+        &self,
+        draft_id: u64,
+        expected_candidate_revision: Option<u64>,
+    ) -> Result<GenerativeBackgroundAdoptView, ServiceError> {
         self.settle_generative_outcomes();
         let token = self.generative_state_token()?;
-        let (package, candidate, request_id, description, subject_id) = {
+        let (package, candidate, request_id, description, subject_id, candidate_revision) = {
             let runtime = crate::lock(&self.generative)?;
             if !draft_matches(
                 runtime.draft.as_ref(),
@@ -1286,6 +1489,11 @@ impl EditorService {
             if !matches!(draft.submission, SubmissionPhase::Candidate { .. }) {
                 return Err(error("no_candidate"));
             }
+            if let Some(expected) = expected_candidate_revision
+                && draft.candidate_revision != expected
+            {
+                return Err(ServiceError::Stale("generative_candidate"));
+            }
             let Some(candidate) = draft.candidate_bytes.clone() else {
                 return Err(error("no_candidate"));
             };
@@ -1298,6 +1506,7 @@ impl EditorService {
                 draft.request_id.clone(),
                 draft.description.clone(),
                 subject_id,
+                draft.candidate_revision,
             )
         };
         let decoded = decode_background_candidate(&package, &candidate).map_err(error)?;
@@ -1365,6 +1574,7 @@ impl EditorService {
                     && draft.variant_id == current.variant_id
                     && draft.baseline_revision == current.revision
                     && draft.epoch == epoch
+                    && draft.candidate_revision == candidate_revision
             });
         if !valid {
             if runtime
@@ -1386,6 +1596,174 @@ impl EditorService {
             background_node_id: plan.background_node_id,
             replaced: plan.replaced,
             disabled_matches: plan.disabled_matches,
+            revision: snapshot.revision,
+            description,
+        })
+    }
+
+    /// 把当前扩图候选对齐到最终画幅、写入档库生成对象并采用为版本扩展（一步历史）。
+    ///
+    /// 首版每版本一项扩展；再次采用以新结果替换旧扩展。原画幅内默认零覆盖，
+    /// 只有新增区域与允许的内侧接缝参与融合。
+    ///
+    /// # Errors
+    ///
+    /// 草稿过期、无候选、候选解码/尺寸失败、对象写入失败或保存被拒。
+    #[allow(clippy::too_many_lines)]
+    pub fn generative_adopt_expansion(
+        &self,
+        draft_id: u64,
+    ) -> Result<GenerativeExpansionAdoptView, ServiceError> {
+        self.adopt_expansion_internal(draft_id, None)
+    }
+
+    /// 同 [`Self::generative_adopt_expansion`]，但核对实际呈现的候选代次。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::generative_adopt_expansion`]；候选代次过期返回稳定过期错误。
+    pub fn generative_adopt_expansion_checked(
+        &self,
+        draft_id: u64,
+        expected_candidate_revision: u64,
+    ) -> Result<GenerativeExpansionAdoptView, ServiceError> {
+        self.adopt_expansion_internal(draft_id, Some(expected_candidate_revision))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn adopt_expansion_internal(
+        &self,
+        draft_id: u64,
+        expected_candidate_revision: Option<u64>,
+    ) -> Result<GenerativeExpansionAdoptView, ServiceError> {
+        self.settle_generative_outcomes();
+        let token = self.generative_state_token()?;
+        let (package, candidate, basis, request_id, description, candidate_revision) = {
+            let runtime = crate::lock(&self.generative)?;
+            if !draft_matches(
+                runtime.draft.as_ref(),
+                draft_id,
+                &token,
+                runtime.confirm_epoch,
+            ) {
+                drop(runtime);
+                let mut runtime = crate::lock(&self.generative)?;
+                if runtime
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.id == draft_id)
+                {
+                    runtime.draft = None;
+                }
+                return Err(ServiceError::Stale("generative_draft"));
+            }
+            let Some(draft) = runtime.draft.as_ref() else {
+                return Err(ServiceError::Stale("generative_draft"));
+            };
+            if draft.operation != GenerativeOperation::Outpaint {
+                return Err(error("adopt_expansion_scope"));
+            }
+            if !matches!(draft.submission, SubmissionPhase::Candidate { .. }) {
+                return Err(error("no_candidate"));
+            }
+            if let Some(expected) = expected_candidate_revision
+                && draft.candidate_revision != expected
+            {
+                return Err(ServiceError::Stale("generative_candidate"));
+            }
+            let Some(candidate) = draft.candidate_bytes.clone() else {
+                return Err(error("no_candidate"));
+            };
+            (
+                draft.package.clone(),
+                candidate,
+                draft.basis.clone(),
+                draft.request_id.clone(),
+                draft.description.clone(),
+                draft.candidate_revision,
+            )
+        };
+        let aligned = align_expansion_candidate(&package, &candidate).map_err(error)?;
+        self.ensure_generative_draft_current(draft_id)?;
+        let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
+        let meta = archive
+            .put_generative_object(
+                GENERATIVE_EXPANSION_OBJECT_KIND,
+                aligned.width,
+                aligned.height,
+                &aligned.samples,
+                package.summary.provider,
+                package.summary.model,
+                &request_id,
+                "openai_c2pa_synthid",
+            )
+            .map_err(ServiceError::Archive)?;
+
+        let current = self.generative_state_token()?;
+        let mut runtime = crate::lock(&self.generative)?;
+        let epoch = runtime.confirm_epoch;
+        let valid = !current.has_draft
+            && runtime.draft.as_ref().is_some_and(|draft| {
+                draft.id == draft_id
+                    && draft.activation == current.activation
+                    && draft.variant_id == current.variant_id
+                    && draft.baseline_revision == current.revision
+                    && draft.epoch == epoch
+                    && draft.candidate_revision == candidate_revision
+            });
+        if !valid {
+            if runtime
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.id == draft_id)
+            {
+                runtime.draft = None;
+            }
+            return Err(ServiceError::Stale("generative_draft"));
+        }
+        drop(runtime);
+        let mut segment = self
+            .document()
+            .and_then(|document| document.generative)
+            .unwrap_or_default();
+        let replaced = segment.expansion.is_some();
+        let expand = package.expand;
+        segment.expansion = Some(GenerativeExpansion {
+            enabled: true,
+            object_id: meta.object_id.clone(),
+            content_id: meta.content_id.clone(),
+            interpretation: GENERATIVE_OBJECT_INTERPRETATION,
+            left: expand.left,
+            top: expand.top,
+            right: expand.right,
+            bottom: expand.bottom,
+            inner_seam: package.inner_seam,
+            basis,
+            origin: GenerativeOrigin {
+                provider: package.summary.provider.to_string(),
+                model: package.summary.model.to_string(),
+                request_id,
+            },
+        });
+        segment.validate().map_err(|_| error("segment_invalid"))?;
+        self.set_generative_segment(Some(segment))?;
+        let snapshot = self.commit()?;
+        crate::lock(&self.generative)?.draft = None;
+        Ok(GenerativeExpansionAdoptView {
+            object_id: meta.object_id,
+            content_id: meta.content_id,
+            original_width: package.original_size.0,
+            original_height: package.original_size.1,
+            final_width: aligned.width,
+            final_height: aligned.height,
+            offset_x: package.original_offset.0,
+            offset_y: package.original_offset.1,
+            left: expand.left,
+            top: expand.top,
+            right: expand.right,
+            bottom: expand.bottom,
+            inner_seam: package.inner_seam,
+            replaced,
             revision: snapshot.revision,
             description,
         })
@@ -1512,6 +1890,16 @@ struct BackgroundTreePlan {
     background_node_id: u64,
     replaced: bool,
     disabled_matches: Vec<u64>,
+}
+
+fn document_without_expansion(document: &EditDocument) -> EditDocument {
+    let mut copy = document.clone();
+    if let Some(segment) = copy.generative.as_mut()
+        && let Some(expansion) = segment.expansion.as_mut()
+    {
+        expansion.enabled = false;
+    }
+    copy
 }
 
 fn default_photo_tree() -> LayerComposition {

@@ -2306,7 +2306,7 @@ impl EditorService {
         let _span = self.trace.timed("execute", ctx);
         // C20（D3）：有生效胶片段时先于形变 Fit／整图块分派，统一走完整 O 格生产者。
         // execute_film_plan 内部以 Full 目标调 execute_with，天然覆盖构图/形变反投。
-        if plan.has_film() || plan.placed_photo() {
+        if plan.has_film() || plan.placed_photo() || plan.has_generative() {
             let stages = SourceStages::of(&plan, &working.image).map(|stages| match cancel {
                 Some(check) => stages.with_cancel(check),
                 None => stages,
@@ -2406,9 +2406,7 @@ impl EditorService {
         if !plan.placed_photo() {
             return Ok(None);
         }
-        let full = plan
-            .geometry(Extent::new(image.width(), image.height()))?
-            .output();
+        let full = plan.output_extent(Extent::new(image.width(), image.height()))?;
         let bytes = ResourceBudget::estimate_work_bytes(full.width, full.height)?;
         Ok(Some(self.budget.try_acquire(BudgetKind::Work, bytes)?))
     }
@@ -3004,6 +3002,9 @@ impl EditorService {
         let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
             return Ok(None);
         };
+        if plan.has_generative() {
+            return Ok(None);
+        }
         let pixels = u64::from(source.effective_size.0) * u64::from(source.effective_size.1);
         if source.source_kind() != lumicraft_core::SourceKind::Raw
             || pixels < BASE_CACHE_MIN_PIXELS
@@ -3090,6 +3091,9 @@ impl EditorService {
         let lumicraft_core::RenderTarget::Fit { width, height } = plan.target else {
             return Ok(None);
         };
+        if plan.has_generative() {
+            return Ok(None);
+        }
         let pure_exposure = plan.steps.iter().all(|s| {
             matches!(
                 s,

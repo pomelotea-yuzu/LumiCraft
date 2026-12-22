@@ -28,6 +28,7 @@ export function statusActions(view) {
     canQuery: Boolean(status.canQuery),
     canRetry: Boolean(status.canRetry),
     candidateReady: Boolean(status.candidateReady),
+    candidateRevision: Number(status.candidateRevision ?? 0),
   };
 }
 

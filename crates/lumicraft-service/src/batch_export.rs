@@ -110,7 +110,21 @@ impl OutputSize {
             )?
         };
         let crop = geometry.output();
-        let extent = (crop.width, crop.height);
+        // V3-25：生效画幅扩展改变成片尺寸；原画面仍按 O 映射，目标坐标基于最终画幅。
+        let extent = if let Some(expansion) = snapshot
+            .generative
+            .as_ref()
+            .and_then(|segment| segment.expansion.as_ref())
+            .filter(|expansion| expansion.enabled)
+        {
+            expansion
+                .output_extent((crop.width, crop.height))
+                .map_err(|error| {
+                    ServiceError::Document(lumicraft_core::DocumentError::Generative(error))
+                })?
+        } else {
+            (crop.width, crop.height)
+        };
         let (target, dimensions) = if let Self::Custom(spec) = self {
             let mode = match spec.mode {
                 ResizeMode::LongEdge(value) => SizeMode::MaxLongEdge(value),
@@ -127,8 +141,8 @@ impl OutputSize {
                     region: PixelRegion {
                         x: 0,
                         y: 0,
-                        width: crop.width,
-                        height: crop.height,
+                        width: extent.0,
+                        height: extent.1,
                     },
                     width: dimensions.0,
                     height: dimensions.1,

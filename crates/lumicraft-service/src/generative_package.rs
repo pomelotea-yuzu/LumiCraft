@@ -88,6 +88,10 @@ pub struct DraftRuntime {
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub candidate_bytes: Option<Vec<u8>>,
     pub request_id: String,
+    /// 候选/修边代次：每次新候选或修边递增，采用必须核对实际呈现的代次。
+    pub candidate_revision: u64,
+    /// 候选修边：补片边缘羽化半径（0 表示不羽化）。
+    pub edge_feather: u32,
 }
 
 impl DraftRuntime {
@@ -102,6 +106,7 @@ impl DraftRuntime {
             GenerativeSubmitOutcome::Ready(reply) => {
                 self.request_id.clone_from(&reply.request_id);
                 self.candidate_bytes = Some(reply.image_bytes);
+                self.candidate_revision = self.candidate_revision.wrapping_add(1).max(1);
                 self.submission = SubmissionPhase::Candidate {
                     request_id: reply.request_id,
                 };
@@ -134,6 +139,7 @@ impl DraftRuntime {
     pub(crate) fn apply_query_ready(&mut self, reply: GenerativeReply) {
         self.request_id.clone_from(&reply.request_id);
         self.candidate_bytes = Some(reply.image_bytes);
+        self.candidate_revision = self.candidate_revision.wrapping_add(1).max(1);
         self.submission = SubmissionPhase::Candidate {
             request_id: reply.request_id,
         };

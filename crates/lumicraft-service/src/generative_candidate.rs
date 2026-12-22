@@ -14,6 +14,96 @@ use lumicraft_core::GenerativeRect;
 use crate::generative::MAX_BLEND_RADIUS;
 use crate::generative_package::{LocalMaskData, PreparedSendPackage};
 
+/// 对齐后的扩图候选：最终画幅全幅 RGBA 线性样点（RGB 候选 + 本机覆盖），
+/// 新增区域覆盖为 1，原画幅默认覆盖为 0，内侧接缝按距边权重递减。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedExpansionCandidate {
+    pub width: u32,
+    pub height: u32,
+    pub samples: Vec<f32>,
+    pub bytes_sha256: String,
+}
+
+/// 解码扩图候选并按冻结的最终画幅、原画面偏移与内侧接缝生成本机覆盖。
+///
+/// # Errors
+///
+/// 候选不可解码、尺寸与请求不符或冻结画幅字段不一致时返回稳定原因码。
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "扩图候选按最终画幅解码，覆盖权重与像素索引受尺寸上限约束"
+)]
+pub fn align_expansion_candidate(
+    package: &PreparedSendPackage,
+    candidate_bytes: &[u8],
+) -> Result<DecodedExpansionCandidate, &'static str> {
+    let decoded = image::load_from_memory(candidate_bytes).map_err(|_| "candidate_decode")?;
+    let candidate = decoded.to_rgba8();
+    if (candidate.width(), candidate.height()) != package.request_size {
+        return Err("candidate_size");
+    }
+    let (final_w, final_h) = package.final_size;
+    let (original_w, original_h) = package.original_size;
+    let expand = package.expand;
+    if final_w == 0
+        || final_h == 0
+        || original_w == 0
+        || original_h == 0
+        || original_w
+            .checked_add(expand.left)
+            .and_then(|v| v.checked_add(expand.right))
+            != Some(final_w)
+        || original_h
+            .checked_add(expand.top)
+            .and_then(|v| v.checked_add(expand.bottom))
+            != Some(final_h)
+    {
+        return Err("expansion_scope");
+    }
+    let resized = if candidate.dimensions() == (final_w, final_h) {
+        candidate
+    } else {
+        imageops::resize(&candidate, final_w, final_h, FilterType::CatmullRom)
+    };
+    let inner = package.inner_seam;
+    let mut samples = Vec::with_capacity((final_w as usize) * (final_h as usize) * 4);
+    for y in 0..final_h {
+        for x in 0..final_w {
+            let pixel = resized.get_pixel(x, y);
+            let inside_x = x >= expand.left && x < expand.left + original_w;
+            let inside_y = y >= expand.top && y < expand.top + original_h;
+            let coverage = if inside_x && inside_y {
+                if inner == 0 {
+                    0.0
+                } else {
+                    let ox = x - expand.left;
+                    let oy = y - expand.top;
+                    let distance = ox.min(original_w - 1 - ox).min(oy.min(original_h - 1 - oy));
+                    if distance < inner {
+                        (inner - distance) as f32 / inner as f32
+                    } else {
+                        0.0
+                    }
+                }
+            } else {
+                1.0
+            };
+            samples.push(srgb_to_linear(pixel[0]));
+            samples.push(srgb_to_linear(pixel[1]));
+            samples.push(srgb_to_linear(pixel[2]));
+            samples.push(coverage);
+        }
+    }
+    Ok(DecodedExpansionCandidate {
+        width: final_w,
+        height: final_h,
+        samples,
+        bytes_sha256: hex_sha256(candidate_bytes),
+    })
+}
+
 /// 对齐后的背景候选：线性 sRGB 不透明 RGBA 样点与原图字节摘要。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedBackgroundCandidate {

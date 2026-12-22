@@ -5,7 +5,7 @@
 
 use super::*;
 
-use lumicraft_service::generative::{CredentialStore, GenerativeDraftInput};
+use lumicraft_service::generative::{CredentialStore, GenerativeDraftInput, GenerativeTrimInput};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
@@ -240,6 +240,16 @@ pub fn prod_generative_request_cancel(
     draft_json(&state, state.service.generative_request_cancel(draft_id))
 }
 
+/// 修边当前候选（不重新请求），推进候选代次使旧帧不能采用。
+#[tauri::command]
+pub fn prod_generative_draft_trim(
+    state: State<'_, ProdState>,
+    draft_id: u64,
+    trim: GenerativeTrimInput,
+) -> Result<serde_json::Value, String> {
+    draft_json(&state, state.service.generative_draft_trim(draft_id, trim))
+}
+
 /// 采用当前候选补片：写入档库不可变对象并提交一步历史。
 #[tauri::command]
 pub fn prod_generative_adopt_patch(
@@ -249,6 +259,21 @@ pub fn prod_generative_adopt_patch(
     draft_json(&state, state.service.generative_adopt_patch(draft_id))
 }
 
+/// 采用当前候选补片，并核对实际呈现的候选代次。
+#[tauri::command]
+pub fn prod_generative_adopt_patch_checked(
+    state: State<'_, ProdState>,
+    draft_id: u64,
+    expected_candidate_revision: u64,
+) -> Result<serde_json::Value, String> {
+    draft_json(
+        &state,
+        state
+            .service
+            .generative_adopt_patch_checked(draft_id, expected_candidate_revision),
+    )
+}
+
 /// 采用当前背景候选：写入档库受管对象并作为背景层一步提交。
 #[tauri::command]
 pub fn prod_generative_adopt_background(
@@ -256,6 +281,45 @@ pub fn prod_generative_adopt_background(
     draft_id: u64,
 ) -> Result<serde_json::Value, String> {
     draft_json(&state, state.service.generative_adopt_background(draft_id))
+}
+
+/// 采用当前背景候选，并核对实际呈现的候选代次。
+#[tauri::command]
+pub fn prod_generative_adopt_background_checked(
+    state: State<'_, ProdState>,
+    draft_id: u64,
+    expected_candidate_revision: u64,
+) -> Result<serde_json::Value, String> {
+    draft_json(
+        &state,
+        state
+            .service
+            .generative_adopt_background_checked(draft_id, expected_candidate_revision),
+    )
+}
+
+/// 采用当前扩图候选：写入档库生成对象并一步提交画幅扩展。
+#[tauri::command]
+pub fn prod_generative_adopt_expansion(
+    state: State<'_, ProdState>,
+    draft_id: u64,
+) -> Result<serde_json::Value, String> {
+    draft_json(&state, state.service.generative_adopt_expansion(draft_id))
+}
+
+/// 采用当前扩图候选，并核对实际呈现的候选代次。
+#[tauri::command]
+pub fn prod_generative_adopt_expansion_checked(
+    state: State<'_, ProdState>,
+    draft_id: u64,
+    expected_candidate_revision: u64,
+) -> Result<serde_json::Value, String> {
+    draft_json(
+        &state,
+        state
+            .service
+            .generative_adopt_expansion_checked(draft_id, expected_candidate_revision),
+    )
 }
 
 /// 查询同一请求的结果，不重新提交生成。

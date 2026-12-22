@@ -1267,6 +1267,10 @@ impl EditorService {
     /// 有构图角时一律按 RGBA 写出：旧的源网格轴对齐扫描不能证明 G 的区域完全不透明
     /// （细转的角落可能落在源四边形之外），零旋转才保留扫描与 RGB 快路（设计 §D4）。
     fn frame_is_opaque(plan: &RenderPlan, working: &lumicraft_core::WorkingImage) -> bool {
+        // V3-25：生成扩图可新增透明区域且补片保留 alpha，不能走原片不透明快路。
+        if plan.has_generative() {
+            return false;
+        }
         // C19-R02：合成栈（主体裁切／图层透明度／变换）可以产生透明，原片工作图
         // 不透明不能证明成片不透明；直接走 RGBA，不用原片快路、不再全图预扫。
         if plan

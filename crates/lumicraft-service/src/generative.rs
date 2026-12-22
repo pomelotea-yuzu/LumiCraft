@@ -286,6 +286,20 @@ pub struct DraftStatusView {
     pub note: String,
     pub error_code: Option<String>,
     pub candidate_ready: bool,
+    /// 当前候选/修边代次；采用时须带上实际呈现的代次。
+    pub candidate_revision: u64,
+}
+
+/// 候选修边输入：补片调整融合半径/边缘羽化，扩图调整内侧接缝带。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerativeTrimInput {
+    #[serde(default)]
+    pub blend_radius: Option<u32>,
+    #[serde(default)]
+    pub edge_feather: Option<u32>,
+    #[serde(default)]
+    pub inner_seam: Option<u32>,
 }
 
 /// 发往服务的一次生成请求（只在传输层使用；自定义 Debug 不打印密钥、描述或像素）。

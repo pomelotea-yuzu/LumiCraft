@@ -12,10 +12,10 @@
 use lumicraft_core::work::WorkingImage;
 use lumicraft_core::{
     GENERATIVE_ENGINE_VERSION, GENERATIVE_OBJECT_INTERPRETATION, GENERATIVE_OPERATOR_VERSION,
-    GENERATIVE_SEGMENT_VERSION, GenerativeBinding, GenerativeOrigin, GenerativePatch,
-    GenerativePatchData, GenerativePatchKind, GenerativeRect, GenerativeSegment, ImageVersions,
-    ImagingSnapshot, ParamSet, PlacementBasis, RenderPlan, RenderTarget, SourceIdentity,
-    SourceKind, execute_full_band, execute_plan,
+    GENERATIVE_SEGMENT_VERSION, GenerativeBinding, GenerativeExpansion, GenerativeOrigin,
+    GenerativePatch, GenerativePatchData, GenerativePatchKind, GenerativeRect, GenerativeSegment,
+    ImageVersions, ImagingSnapshot, ParamSet, PlacementBasis, RenderPlan, RenderTarget,
+    SourceIdentity, SourceKind, execute_full_band, execute_plan,
 };
 
 const W: u32 = 16;
@@ -135,6 +135,7 @@ fn red_binding() -> GenerativeBinding {
             height: patch.rect.height,
             samples: samples.into(),
         })],
+        expansion: None,
     }
 }
 
@@ -219,4 +220,91 @@ fn disabled_patch_needs_no_pixel_binding() {
     let out = execute_plan(&plan, &input_frame(), u64::MAX).unwrap();
     assert_eq!(out.as_slice(), input_frame().as_slice());
     let _ = GENERATIVE_OPERATOR_VERSION;
+}
+
+#[test]
+fn expansion_blends_after_patches_keeps_offset_and_matches_bands_and_fit() {
+    let patch_binding = red_binding();
+    let mut segment = segment();
+    segment.expansion = Some(GenerativeExpansion {
+        enabled: true,
+        object_id: "gen-exp-1".to_string(),
+        content_id: "content-exp-1".to_string(),
+        interpretation: GENERATIVE_OBJECT_INTERPRETATION,
+        left: 3,
+        top: 2,
+        right: 1,
+        bottom: 1,
+        inner_seam: 2,
+        basis: segment.patches[0].basis.clone(),
+        origin: segment.patches[0].origin.clone(),
+    });
+    segment.validate().unwrap();
+    let (final_w, final_h) = (W + 4, H + 3);
+    let mut samples = Vec::with_capacity((final_w * final_h * 4) as usize);
+    for fy in 0..final_h {
+        for fx in 0..final_w {
+            let inside = (3..3 + W).contains(&fx) && (2..2 + H).contains(&fy);
+            samples.extend_from_slice(&[0.1, 0.8, 0.2, if inside { 0.5 } else { 1.0 }]);
+        }
+    }
+    let binding = GenerativeBinding {
+        segment: segment.clone(),
+        patches: patch_binding.patches,
+        expansion: Some(GenerativePatchData {
+            width: final_w,
+            height: final_h,
+            samples: samples.into(),
+        }),
+    };
+    let mut snap = snapshot();
+    snap.generative = Some(segment);
+    let plan = RenderPlan::compile(&snap, RenderTarget::Full)
+        .unwrap()
+        .with_generative(Some(binding.clone()));
+    assert_eq!(
+        plan.output_extent(lumicraft_core::Extent::new(W, H))
+            .unwrap()
+            .width,
+        final_w
+    );
+    let full = execute_plan(&plan, &input_frame(), u64::MAX).unwrap();
+    assert_eq!((full.width(), full.height()), (final_w, final_h));
+
+    // 新增区域为扩展对象颜色与覆盖 alpha。
+    let new_pixel = full.as_slice()[0..4].to_vec();
+    assert!((new_pixel[0] - 0.1).abs() < 1e-5);
+    assert!((new_pixel[1] - 0.8).abs() < 1e-5);
+    assert_eq!(new_pixel[3], 1.0);
+    // 原画幅内先补片再按扩展覆盖混合：O(6,4) 位于最终帧 (9,6)，是补片红叠加扩展覆盖 0.5。
+    let o = ((6 * final_w + 9) * 4) as usize;
+    let merged = &full.as_slice()[o..o + 4];
+    assert!(
+        (merged[0] - 0.55).abs() < 1e-5,
+        "补片红与扩展绿混合: {merged:?}"
+    );
+    assert!((merged[1] - 0.4).abs() < 1e-5);
+    assert_eq!(merged[3], 1.0, "扩展保留原画幅 alpha");
+
+    // 分带与整幅逐值一致，含跨原/新画幅边界。
+    let first = execute_full_band(&plan, &input_frame(), 0, 5).unwrap();
+    let second = execute_full_band(&plan, &input_frame(), 5, final_h - 5).unwrap();
+    let mut joined = first.as_slice().to_vec();
+    joined.extend_from_slice(second.as_slice());
+    assert_eq!(joined, full.as_slice());
+    assert_eq!(first.width(), final_w);
+
+    // Fit 基于最终画幅取样。
+    let fit_plan = RenderPlan::compile(
+        &snap,
+        RenderTarget::Fit {
+            width: 10,
+            height: 6,
+        },
+    )
+    .unwrap()
+    .with_generative(Some(binding));
+    let fit = execute_plan(&fit_plan, &input_frame(), u64::MAX).unwrap();
+    let expected = lumicraft_core::target_extent((final_w, final_h), &fit_plan.target);
+    assert_eq!((fit.width(), fit.height()), expected);
 }

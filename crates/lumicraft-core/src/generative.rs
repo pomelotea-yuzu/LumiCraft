@@ -43,6 +43,8 @@ pub const MAX_GENERATIVE_EXTEND: u32 = 16_384;
 pub const GENERATIVE_LAYER_ASSET_BUILTIN: &str = "lumicraft:generative-background";
 /// 生成式背景对象的档库种类标签。
 pub const GENERATIVE_BACKGROUND_OBJECT_KIND: &str = "background";
+/// 生成式扩图对象的档库种类标签（全画幅线性 RGBA + 覆盖）。
+pub const GENERATIVE_EXPANSION_OBJECT_KIND: &str = "expansion";
 
 /// 修边／校验失败原因，只作稳定诊断码，不携带用户数值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +442,34 @@ impl GenerativeExpansion {
             .checked_add(self.bottom)?;
         Some((width, height))
     }
+
+    /// 对给定原画幅 O 求最终画幅；停用时返回原画幅，放置依据不符或超限拒绝。
+    ///
+    /// # Errors
+    ///
+    /// 放置依据的 O 尺寸与当前画面不符、加法溢出或超过对象像素上限。
+    pub fn output_extent(&self, base: (u32, u32)) -> Result<(u32, u32), GenerativeError> {
+        if !self.enabled {
+            return Ok(base);
+        }
+        if self.basis.o_width != base.0 || self.basis.o_height != base.1 {
+            return Err(GenerativeError::Basis);
+        }
+        let width = base
+            .0
+            .checked_add(self.left)
+            .and_then(|value| value.checked_add(self.right))
+            .ok_or(GenerativeError::ExpansionOverflow)?;
+        let height = base
+            .1
+            .checked_add(self.top)
+            .and_then(|value| value.checked_add(self.bottom))
+            .ok_or(GenerativeError::ExpansionOverflow)?;
+        if u64::from(width).saturating_mul(u64::from(height)) > MAX_GENERATIVE_OBJECT_PIXELS {
+            return Err(GenerativeError::ExpansionTooLarge);
+        }
+        Ok((width, height))
+    }
 }
 
 /// 版本化生成段：补片按采用顺序排列，外加至多一项画幅扩展。
@@ -564,13 +594,24 @@ pub struct GenerativeBinding {
     pub segment: GenerativeSegment,
     /// 与 `segment.patches` 一一对应；停用项可为 `None`。
     pub patches: Vec<Option<GenerativePatchData>>,
+    /// 生效扩展对象的全画幅像素与基础覆盖；未启用或无扩展时为 `None`。
+    pub expansion: Option<GenerativePatchData>,
 }
 
 impl GenerativeBinding {
-    /// 是否有生效补片；扩图由后续能力处理，不在此判定。
+    /// 是否有生效补片。
     #[must_use]
     pub fn has_patches(&self) -> bool {
         self.segment.patches.iter().any(|patch| patch.enabled)
+    }
+
+    /// 是否有生效的画幅扩展。
+    #[must_use]
+    pub fn has_expansion(&self) -> bool {
+        self.segment
+            .expansion
+            .as_ref()
+            .is_some_and(|expansion| expansion.enabled)
     }
 }
 
@@ -678,6 +719,96 @@ pub fn apply_patches(
         }
     }
     Ok(())
+}
+
+/// 在补片之后的 O 帧上执行画幅扩展：原画面按整数偏移放入新画布，扩展像素只在
+/// 新增区域与对象覆盖允许的内侧接缝参与融合；原画幅内透明留白保持透明。
+///
+/// 返回 `None` 表示没有生效扩展；否则返回最终画幅宽高与完整的最终帧。
+///
+/// # Errors
+///
+/// 扩展对象缺失或形状不符、原帧形状不符、放置依据不符或含非有限值。
+pub fn apply_expansion(
+    frame: &[f32],
+    width: u32,
+    height: u32,
+    binding: &GenerativeBinding,
+) -> Result<Option<(u32, u32, Vec<f32>)>, GenerativeError> {
+    let Some(expansion) = binding
+        .segment
+        .expansion
+        .as_ref()
+        .filter(|expansion| expansion.enabled)
+    else {
+        return Ok(None);
+    };
+    expansion.validate()?;
+    let (final_w, final_h) = expansion.output_extent((width, height))?;
+    let data = binding
+        .expansion
+        .as_ref()
+        .ok_or(GenerativeError::MissingBinding)?;
+    let expected_final = (final_w as usize)
+        .checked_mul(final_h as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(GenerativeError::ObjectShape)?;
+    if data.width != final_w || data.height != final_h || data.samples.len() != expected_final {
+        return Err(GenerativeError::ObjectShape);
+    }
+    let expected_base = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(GenerativeError::ObjectShape)?;
+    if frame.len() != expected_base {
+        return Err(GenerativeError::ObjectShape);
+    }
+    let mut out = vec![0.0_f32; expected_final];
+    let row_len = width as usize * 4;
+    let stride = final_w as usize * 4;
+    for y in 0..height {
+        let src = y as usize * row_len;
+        let dst = (y + expansion.top) as usize * stride + expansion.left as usize * 4;
+        out[dst..dst + row_len].copy_from_slice(&frame[src..src + row_len]);
+    }
+    let left = expansion.left;
+    let top = expansion.top;
+    for fy in 0..final_h {
+        for fx in 0..final_w {
+            let index = ((fy * final_w + fx) * 4) as usize;
+            let alpha = data.samples[index + 3];
+            if !alpha.is_finite() {
+                return Err(GenerativeError::NonFinite);
+            }
+            if alpha <= 0.0 {
+                continue;
+            }
+            let coverage = alpha.clamp(0.0, 1.0);
+            for channel in 0..3 {
+                if !data.samples[index + channel].is_finite() {
+                    return Err(GenerativeError::NonFinite);
+                }
+            }
+            let inside = fx >= left && fx < left + width && fy >= top && fy < top + height;
+            if inside {
+                // 原画幅内透明留白保持透明；其余像素按覆盖权重混入扩展颜色，保留原 alpha。
+                if out[index + 3] <= 0.0 {
+                    continue;
+                }
+                for channel in 0..3 {
+                    let generated = data.samples[index + channel];
+                    out[index + channel] =
+                        out[index + channel] * (1.0 - coverage) + generated * coverage;
+                }
+            } else {
+                for channel in 0..3 {
+                    out[index + channel] = data.samples[index + channel];
+                }
+                out[index + 3] = coverage;
+            }
+        }
+    }
+    Ok(Some((final_w, final_h, out)))
 }
 
 /// 覆盖度羽化：可分离均值核，只改覆盖不改候选像素。
@@ -801,6 +932,7 @@ mod tests {
                 height: patch.rect.height,
                 samples: samples.into(),
             })],
+            expansion: None,
         }
     }
 
@@ -890,6 +1022,7 @@ mod tests {
                 }),
                 Some(data),
             ],
+            expansion: None,
         };
         let mut img = frame(64, 48, [0.0, 0.0, 1.0, 1.0]);
         apply_patches(&mut img, 64, 48, &binding).unwrap();
@@ -932,6 +1065,7 @@ mod tests {
                 expansion: None,
             },
             patches: vec![None],
+            expansion: None,
         };
         let mut img = frame(64, 48, [0.2, 0.2, 0.2, 1.0]);
         apply_patches(&mut img, 64, 48, &binding).unwrap();
@@ -960,6 +1094,7 @@ mod tests {
                 expansion: None,
             },
             patches: vec![None],
+            expansion: None,
         };
         assert_eq!(
             apply_patches(&mut img, 64, 48, &missing).unwrap_err(),

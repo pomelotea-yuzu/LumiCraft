@@ -576,6 +576,7 @@ impl RenderPlan {
         if let (Some(existing), Some(binding)) = (self.recipe.generative.as_mut(), binding) {
             debug_assert_eq!(existing.segment, binding.segment);
             existing.patches = binding.patches;
+            existing.expansion = binding.expansion;
         }
         self
     }
@@ -628,13 +629,26 @@ impl RenderPlan {
         }
     }
 
-    /// 成片网格 O 的尺寸。构图角把宽高换掉时，这个值与源尺寸不同。
+    /// 成片网格 O 的尺寸；生效画幅扩展在 O 四周加上新增像素。构图角换宽高时，
+    /// 这个值同样与源尺寸不同。
     ///
     /// # Errors
     ///
-    /// 同 [`Self::geometry`]。
+    /// 同 [`Self::geometry`]；扩图放置依据的 O 尺寸不符或尺寸溢出也拒绝。
     pub fn output_extent(&self, source: Extent) -> Result<Extent, crate::DocumentError> {
-        Ok(self.geometry(source)?.output())
+        let base = self.geometry(source)?.output();
+        let Some(expansion) = self
+            .recipe
+            .generative()
+            .and_then(|binding| binding.segment.expansion.as_ref())
+            .filter(|expansion| expansion.enabled)
+        else {
+            return Ok(base);
+        };
+        let (width, height) = expansion
+            .output_extent((base.width, base.height))
+            .map_err(crate::DocumentError::Generative)?;
+        Ok(Extent::new(width, height))
     }
 
     /// 阶段名序列，供诊断与"只调一次"审计使用；直接取注册契约的阶段名。

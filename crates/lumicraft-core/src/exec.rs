@@ -768,11 +768,27 @@ fn execute_generative_plan(
         ))?;
     crate::generative::apply_patches(o_frame.as_slice_mut(), ow, oh, binding)
         .map_err(ExecError::Generative)?;
-    // V3-25：扩图在补片之后执行；此处在 2.4 接入最终画幅与新增区域合成。
-    if let Some(expansion) = binding.segment.expansion.as_ref()
-        && expansion.enabled
-    {
-        return Err(ExecError::Composition("generative_expansion_pending"));
+    // V3-25：扩图在补片之后执行，原画幅以整数偏移放入新画布。
+    if binding.has_expansion() {
+        if let Some(expansion) = binding.segment.expansion.as_ref()
+            && let Some((final_w, final_h)) = expansion.final_size()
+        {
+            let needed = u64::from(final_w).saturating_mul(u64::from(final_h));
+            if needed > max_pixels {
+                return Err(ExecError::OverBudget {
+                    needed_pixels: needed,
+                    limit: max_pixels,
+                });
+            }
+        }
+        if let Some((final_w, final_h, expanded)) =
+            crate::generative::apply_expansion(o_frame.as_slice(), ow, oh, binding)
+                .map_err(ExecError::Generative)?
+        {
+            let stride = final_w as usize * 4;
+            o_frame = WorkingImage::from_samples(final_w, final_h, stride, expanded)
+                .map_err(|_| ExecError::Overflow)?;
+        }
     }
     sample_o_to_target(o_frame, &plan.target, None, None)
 }

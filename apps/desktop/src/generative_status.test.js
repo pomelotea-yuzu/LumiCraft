@@ -17,7 +17,7 @@ test("phase labels cover all known phases", () => {
 });
 
 test("status actions expose phase, note and available operations", () => {
-  const actions = statusActions(view({ phase: "unknown", canQuery: true, canCancel: true, canRetry: true, requestId: "req-1", errorCode: "provider_timeout", note: "可能已受理并计费" }));
+  const actions = statusActions(view({ phase: "unknown", canQuery: true, canCancel: true, canRetry: true, requestId: "req-1", errorCode: "provider_timeout", note: "可能已受理并计费", candidateRevision: 3 }));
   assert.equal(actions.label, "接单状态未知");
   assert.equal(actions.requestId, "req-1");
   assert.equal(actions.errorCode, "provider_timeout");
@@ -25,6 +25,7 @@ test("status actions expose phase, note and available operations", () => {
   assert.equal(actions.canCancel, true);
   assert.equal(actions.canRetry, true);
   assert.equal(actions.candidateReady, false);
+  assert.equal(actions.candidateRevision, 3);
   assert.deepEqual(statusActions(null).phase, "prepared");
 });
 
