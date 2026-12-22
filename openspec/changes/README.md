@@ -4,11 +4,13 @@
 
 ## 活动提案
 
-- [V3-26 · 完整备份与资源迁移](2026-12-22-migrate-workspaces-and-share-resources/proposal.md) · 完整档库与素材跨目录恢复、个人资源分享、缓存和占用管理。
+当前没有活动的 V3 提案。
 
 ## 已归档
 
 - [V3-27 · 本机安装与整体验证](archive/2026-12-22-qualify-local-macos-delivery/proposal.md) · 当前 Apple Silicon Mac 的 DMG 已验证断网首开、v13→v15 升级、选片／修图／排版、跨位置恢复和冻结队列续跑。最终包连续四轮各实际出片 16 张。新增 [macOS 本机交付](../specs/local-macos-delivery/spec.md)，进阶工具及切片限制见[任务](archive/2026-12-22-qualify-local-macos-delivery/tasks.md)。
+
+- [V3-26 · 完整备份与资源迁移](archive/2026-12-22-migrate-workspaces-and-share-resources/proposal.md) · 已合入四份能力规范。V3-27 补测了携带原片恢复和确认新目标后的排版续跑。普通续跑仍可能写回旧目录，偏好恢复、资源分享等限制见[归档说明](archive/2026-12-22-migrate-workspaces-and-share-resources/tasks.md#归档说明)。
 
 - [V3-25 · 可选生成式处理](archive/2026-12-22-add-optional-generative-editing/proposal.md) · 选定 OpenAI GPT Image API 为唯一外部服务，完成逐次发送确认、补片/背景/扩图核心融合与最终画幅、候选修边与代次校验、档库不可变对象与备份迁移、空间关系失效停用确认，以及出片预检/冻结续跑；行为规范新增 [可选生成式处理](../specs/optional-generative-editing/spec.md)，并增补 [图层与背景合成](../specs/photo-layer-composition/spec.md) 与 [可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量 check 与定向测试覆盖核心/服务/档库/队列闭环；四项桌面入口接线（修复、换底、构图、候选复核/已调整返回）与真实 API 凭据走查待解决，未标记为可直接发布的桌面操作，如实标注见[任务](archive/2026-12-22-add-optional-generative-editing/tasks.md)。
 - [V3-24 · 拼图与跨格切片](archive/2026-12-21-build-collages-and-slice-exports/proposal.md) · 在排版工作区创建规则网格、自由拼贴和跨格前景，按确认的边界与手动顺序导出整幅或 SDR 切片。独立排版文档升 schema v2 / engine 0.30.0，兼容 V3-23 v1 原样读取；接通画布撤销重做、稳定待放项与网格、自由拼贴手势、跨格前景共享映射求值、整数切片几何与逐像素拼回、出片计划与手动调序、排版工作票冻结分派与续跑。行为规范合入 [摄影排版工作区](../specs/photo-layout-workspace/spec.md)、[个人模板与批量套版](../specs/photo-layout-templates/spec.md) 与 [可继续的导出队列](../specs/resumable-export-queue/spec.md)。全量 check 绿（648 node + Rust + clippy + fmt + hygiene）；真机 GUI 全流程与真实照片端到端、Finder 拖放、分割线拖拽控件、来源局部往返按钮、字形栅格 BLOB 落盘与发布中断文件核对对话框未覆盖，如实标注见[任务](archive/2026-12-21-build-collages-and-slice-exports/tasks.md)。

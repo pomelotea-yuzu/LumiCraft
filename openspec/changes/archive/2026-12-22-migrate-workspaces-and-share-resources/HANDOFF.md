@@ -1,6 +1,8 @@
 # V3-26 · 完整备份与资源迁移 · 交接
 
-日期：2026-12-22。状态：**核心逻辑、服务层入口、Tauri 命令与前端控制器完成；定向测试、clippy/fmt 与全量 `./scripts/check.sh` 全绿（`all gates: ok`，连续 3 次）；真机 GUI 逐项走查受环境权限限制未做**。期间暴露的 V3-25 出片接纳竞态已由 `d635c8c` 修复。本 Change 不改判其他 Change 的未测状态。
+2026-12-22 · 已归档。以下保留实施时的交接记录，后续补测与已知缺口见[归档说明](tasks.md#归档说明)。
+
+交接时的状态为**核心逻辑、服务层入口、Tauri 命令与前端控制器完成；定向测试、clippy/fmt 与全量 `./scripts/check.sh` 全绿（`all gates: ok`，连续 3 次）；真机 GUI 逐项走查受环境权限限制未做**。期间暴露的 V3-25 出片接纳竞态已由 `d635c8c` 修复。本 Change 不改判其他 Change 的未测状态。
 
 ## 交付内容
 
@@ -40,9 +42,9 @@
 - **分享完整 GUI 闭环**：派生/预检命令已注册，载荷源路径映射与目录写回的界面接线未做（纯逻辑与文件闭环有单测）。
 - **缓存与移除的真实接入**：`thumbnail_cache.rs`/`resource_removal.rs` 是决策内核，尚未接到选片缩略图生成路径与资源页删除按钮的实际调用。
 
-## 接手点
+## 交接时的接手点
 
 - 完整备份的**实际文件复制**由 `collect::plan` 给出 `copies`，`package::publish` 已实现写出；跨盘恢复的候选库需在 `bundle_confirm` 前先跑 `rebind::rebind_originals` 把携带原片落到用户选定 Finder 目录并重绑定——当前 `bundle_confirm` 直接复用了快照切换，重绑定步骤待 GUI 流程串联。
 - `provenance` 的 `files` 当前只登记载荷相对路径，跨卷 Finder 目录的绝对路径与实时摘要核对需在桌面接线时填入。
 - 偏好恢复的应用层：`preferences::from_json` + `apply_to` 已就绪，缺一个 `prod_bundle_restore_preferences` 命令把已验暂存偏好写入界面投影。
-- 规范增量（四份 spec）已随提案合入活动 Change 目录；归档到 `openspec/specs/` 前需按 V3 流程合入。
+- 归档时已将四份增量合入[能力规范](../../../specs/README.md)。
