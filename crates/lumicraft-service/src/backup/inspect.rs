@@ -53,6 +53,9 @@ fn check_budgets(conn: &Connection) -> Result<(), BackupError> {
         ("preset", "patch"),
         ("local_lut", "location"),
         ("warp_object", "object_json"),
+        ("generative_object", "provider"),
+        ("generative_object", "model"),
+        ("generative_object", "provenance"),
     ];
     for (table, column) in text_fields {
         let sql = format!("SELECT MAX(LENGTH({column})) FROM {table}");
@@ -71,6 +74,7 @@ fn check_budgets(conn: &Connection) -> Result<(), BackupError> {
         ("makeup_mask", "blush_samples"),
         ("auto_mask", "samples"),
         ("depth_object", "raster"),
+        ("generative_chunk", "data"),
     ];
     for (table, column) in blob_fields {
         let sql = format!("SELECT MAX(LENGTH({column})) FROM {table}");
@@ -279,7 +283,10 @@ mod tests {
              CREATE TABLE auto_mask (object_id TEXT, kind TEXT, schema INTEGER, source_hex TEXT, develop_key TEXT, source_w INTEGER, source_h INTEGER, rect TEXT, width INTEGER, height INTEGER, content_id TEXT, mapping_version INTEGER, result_version INTEGER, provider_version TEXT, os_version TEXT, samples BLOB, created_at INTEGER);
              CREATE TABLE depth_object (object_id TEXT, version INTEGER, interpretation INTEGER, model_signature TEXT, source_hex TEXT, develop_key TEXT, source_w INTEGER, source_h INTEGER, rect TEXT, content_hex TEXT, cells INTEGER, raster BLOB, created_at INTEGER);
              CREATE TABLE project (project_id TEXT, display_name TEXT, root_path BLOB, last_member_id TEXT, binding_generation INTEGER, state_generation INTEGER, opened_at INTEGER);
-             CREATE TABLE project_member (project_id TEXT, member_id TEXT, ordinal INTEGER, path_bytes BLOB, expected_sha256 TEXT, display_name TEXT, rel_path BLOB, starred INTEGER);",
+             CREATE TABLE project_member (project_id TEXT, member_id TEXT, ordinal INTEGER, path_bytes BLOB, expected_sha256 TEXT, display_name TEXT, rel_path BLOB, starred INTEGER);
+             CREATE TABLE generative_config (service TEXT, enabled INTEGER, model TEXT, updated_at INTEGER);
+             CREATE TABLE generative_object (object_id TEXT, kind TEXT, width INTEGER, height INTEGER, chunk_size INTEGER, chunks_x INTEGER, chunks_y INTEGER, pixel_format TEXT, content_id TEXT, provider TEXT, model TEXT, request_id TEXT, provenance TEXT, created_at INTEGER);
+             CREATE TABLE generative_chunk (object_id TEXT, chunk_x INTEGER, chunk_y INTEGER, codec TEXT, raw_len INTEGER, data BLOB);",
         )
         .unwrap();
         db

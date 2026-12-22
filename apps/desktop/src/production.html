@@ -20,6 +20,7 @@
           <button id="project-save" title="把当前组另存为项目" hidden>保存为项目…</button>
           <button id="backup-open">备份与恢复…</button>
           <button id="model-open">本机模型…</button>
+          <button id="generative-open">生成式处理…</button>
           <button id="theme">切换暗色</button>
         </div>
       </div>
@@ -1778,6 +1779,57 @@
           </div>
           <p id="model-task-note" class="model-reason" role="status"></p>
         </div>
+      </div>
+    </div>
+  </div>
+  <!-- V3-25 · 偏好 → 生成式处理：启停外部服务与钥匙串密钥 -->
+  <div id="generative-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card" role="dialog" aria-modal="true" aria-labelledby="generative-dialog-title">
+      <header class="model-header">
+        <div>
+          <h2 id="generative-dialog-title">生成式处理</h2>
+          <p class="dlg-note" id="generative-status"></p>
+        </div>
+        <button id="generative-dialog-close" type="button">关闭</button>
+      </header>
+      <p class="dlg-note">外部服务默认停用。启用并配置密钥后，可在修复、图层与构图入口主动发起生成；每次发送前都会确认范围、费用、留存与数据用途。常规修复、本机换底、裁剪与离线交付不受影响。</p>
+      <div class="dlg-actions">
+        <button id="generative-enabled" type="button" aria-pressed="false">启用外部服务</button>
+        <button id="generative-key-remove" type="button">移除密钥</button>
+      </div>
+      <div class="model-filters">
+        <input id="generative-key" type="password" autocomplete="off" placeholder="粘贴 OpenAI API 密钥" aria-label="OpenAI API 密钥" />
+        <button id="generative-key-save" type="button">保存密钥</button>
+      </div>
+      <div id="generative-ops" role="list" aria-label="逐操作可用状态"></div>
+      <div id="generative-info"></div>
+      <p class="dlg-note" id="generative-note" role="status"></p>
+    </div>
+  </div>
+  <!-- V3-25 · 发送确认：实际编码输入、位置、蒙版、描述、费用与数据规则 -->
+  <div id="generative-confirm-dialog" class="dialog-shell" hidden>
+    <div class="dlg-card gc-card" role="dialog" aria-modal="true" aria-labelledby="gc-title">
+      <header class="model-header">
+        <div>
+          <h2 id="gc-title">核对本次发送</h2>
+          <p class="dlg-note" id="gc-note" role="status"></p>
+        </div>
+      </header>
+      <div class="gc-previews">
+        <figure id="gc-image-wrap" hidden>
+          <figcaption>发送图像（实际编码）</figcaption>
+          <img id="gc-image" alt="实际发送的图像预览" />
+        </figure>
+        <figure id="gc-mask-wrap" hidden>
+          <figcaption>发送蒙版（透明处为生成区）</figcaption>
+          <img id="gc-mask" alt="实际发送的蒙版预览" />
+        </figure>
+      </div>
+      <div id="gc-meta"></div>
+      <div class="dlg-actions">
+        <button id="gc-cancel" type="button">取消</button>
+        <button id="gc-confirm" type="button">确认并发送</button>
+        <button id="gc-close" type="button">暂不发送</button>
       </div>
     </div>
   </div>

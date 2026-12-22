@@ -11,6 +11,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.23"
 fs2 = "0.4.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 lumicraft-core = { path = "../lumicraft-core" }

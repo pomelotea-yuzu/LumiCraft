@@ -42,6 +42,8 @@ pub(crate) mod film;
 pub(crate) mod fix07_probe;
 /// V3-05 · 文件夹浏览范围重连。
 pub(crate) mod folder_reconnect;
+/// V3-25 · 可选生成式处理偏好与钥匙串凭据。
+pub(crate) mod generative;
 /// V3-02 · 版本内历史与命名保存点命令。
 pub(crate) mod history;
 pub(crate) mod layer_tree;
@@ -108,6 +110,11 @@ impl ProdState {
     #[must_use]
     pub fn new(log_dir: PathBuf, export_dir: PathBuf) -> Self {
         let service = Arc::new(EditorService::new());
+        // 只在安装接口，不读取钥匙串、不联网；启动与开图保持静默。
+        service
+            .set_generative_credential_store(Arc::new(generative::KeychainCredentialStore::new()));
+        service
+            .set_generative_transport(Arc::new(lumicraft_service::CurlGenerativeTransport::new()));
         let clock_origin = Arc::new(service.observe_log().origin());
         Self {
             service,

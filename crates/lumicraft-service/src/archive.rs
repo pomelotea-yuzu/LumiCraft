@@ -45,9 +45,10 @@ pub const LOCK_FILE_NAME: &str = "workspace.lock";
 /// → C27 加项目与成员表升到 10 → V3-02 加历史步骤／位置／保存点表升到 11
 /// → V3-05 加配对关系／共享标记／解除记录表升到 12
 /// → V3-06 加普通文件标记／撤回与命名组图表升到 13
-/// → V3-23 加排版作品／模板／历史表升到 14。
+/// → V3-23 加排版作品／模板／历史表升到 14
+/// → V3-25 加生成式配置／不可变像素对象与分块表升到 15。
 /// 档库版本与文档版本彼此独立。
-pub const ARCHIVE_USER_VERSION: i32 = 14;
+pub const ARCHIVE_USER_VERSION: i32 = 15;
 /// C04 的库版本，只用于事务性升级判断。
 const PRESET_MIGRATION_FROM: i32 = 1;
 
@@ -122,6 +123,10 @@ pub use layout::{
     LayoutAssetEntry, LayoutAssetKind, LayoutAssetRecord, LayoutHistoryPosition,
     LayoutHistorySnapshot, LayoutNavigate, LayoutStepRecord,
 };
+
+mod generative;
+pub(crate) use generative::GENERATIVE_SCHEMA_SQL;
+pub use generative::GenerativeConfigRecord;
 pub(crate) use variants::new_id;
 
 /// 一次保存的绑定：打开时验证过的规范路径 + 内容摘要。
@@ -660,6 +665,9 @@ impl Archive {
         // V3-23：排版作品／模板／历史表幂等补齐；新库与升级库都走到这里。
         conn.execute_batch(LAYOUT_SCHEMA_SQL)
             .map_err(|_| ArchiveError::Init("ensure_layout"))?;
+        // V3-25：生成式配置与不可变像素对象表幂等补齐。
+        conn.execute_batch(GENERATIVE_SCHEMA_SQL)
+            .map_err(|_| ArchiveError::Init("ensure_generative"))?;
         // FULL：提交返回即落盘，"提交后强杀必须恢复完整 B" 靠这一条而不是运气。
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|_| ArchiveError::Init("journal_mode"))?;

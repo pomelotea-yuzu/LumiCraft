@@ -8,8 +8,8 @@ use super::{
 };
 use crate::archive::{
     AUTO_SCHEMA_SQL, BATCH_OPS_SCHEMA_SQL, CURATION_SCHEMA_SQL, DEPTH_SCHEMA_SQL,
-    HISTORY_SCHEMA_SQL, LAYOUT_SCHEMA_SQL, PAIRING_SCHEMA_SQL, PROJECT_SCHEMA_SQL,
-    RANGE_SCHEMA_SQL, STYLE_META_SCHEMA_SQL,
+    GENERATIVE_SCHEMA_SQL, HISTORY_SCHEMA_SQL, LAYOUT_SCHEMA_SQL, PAIRING_SCHEMA_SQL,
+    PROJECT_SCHEMA_SQL, RANGE_SCHEMA_SQL, STYLE_META_SCHEMA_SQL,
 };
 use lumicraft_core::DOCUMENT_SCHEMA_VERSION;
 
@@ -93,6 +93,8 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), ArchiveError> {
         .map_err(|_| ArchiveError::Init("create_range_object"))?;
     conn.execute_batch(LAYOUT_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("create_layout"))?;
+    conn.execute_batch(GENERATIVE_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("create_generative"))?;
     conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
         .map_err(|_| ArchiveError::Init("user_version"))
 }
@@ -134,6 +136,9 @@ pub(crate) fn migrate_to_current(
     if version < 13 {
         migrate_v12_to_v13(conn, data_dir, version)?;
     }
+    if version < 15 {
+        migrate_v14_to_v15(conn, data_dir, version)?;
+    }
     // V3-09：升级路径幂等补齐风格目录元数据表，使迁移候选通过备份结构校验。
     conn.execute_batch(STYLE_META_SCHEMA_SQL)
         .map_err(|_| ArchiveError::Init("migrate_style_meta"))?;
@@ -169,6 +174,30 @@ fn migrate_v12_to_v13(
         .map_err(|_| ArchiveError::Init("curation_migrate_version"))?;
     tx.commit()
         .map_err(|_| ArchiveError::Init("curation_migrate_commit"))
+}
+
+/// v13／v14 → v15：补齐排版表与生成式配置／不可变像素对象表，写终版号。
+/// 原库本身是 v12 及以上时先取得一致备份并读回校验；更早库已由前序链备份。
+fn migrate_v14_to_v15(
+    conn: &mut Connection,
+    data_dir: &Path,
+    version: i32,
+) -> Result<(), ArchiveError> {
+    if version >= 12 {
+        let backup = consistent_backup(conn, data_dir, version)?;
+        verify_backup(&backup, version)?;
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| ArchiveError::Init("generative_migrate_begin"))?;
+    tx.execute_batch(LAYOUT_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("generative_migrate_layout"))?;
+    tx.execute_batch(GENERATIVE_SCHEMA_SQL)
+        .map_err(|_| ArchiveError::Init("generative_migrate_schema"))?;
+    tx.pragma_update(None, "user_version", 15)
+        .map_err(|_| ArchiveError::Init("generative_migrate_version"))?;
+    tx.commit()
+        .map_err(|_| ArchiveError::Init("generative_migrate_commit"))
 }
 
 /// v8／v9 → v10：主体／天空表、深度表与项目表／索引**在同一事务**补齐后写终版号。

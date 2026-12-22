@@ -68,6 +68,12 @@ pub mod frame;
 mod frame_flow;
 /// C32 · 帧传输一次性登记与 ACK/到期原子仲裁。
 pub mod frame_ledger;
+pub mod generative;
+mod generative_flow;
+mod generative_net;
+mod generative_openai;
+mod generative_package;
+pub use generative_net::CurlGenerativeTransport;
 pub mod gesture;
 mod history_flow;
 pub mod layer_tree;
@@ -653,6 +659,8 @@ pub struct EditorService {
     /// C31/T08：整帧从未应答时隔离本实例的新帧接纳。只置位不复位：
     /// 租约不靠超时归还，旧进程退出后由系统回收，新实例从干净状态启动。
     frame_quarantined: AtomicBool,
+    /// V3-25 · 生成式处理运行时：凭据接口、传输与待确认代次；启动与开图不触发它。
+    generative: Arc<Mutex<generative::GenerativeRuntime>>,
     /// C13 本机 LUT 库：接入存档后建立，孤立诊断路径下为空。
     lut: Mutex<Option<Arc<lut::LutLibrary>>>,
     /// BR02 测试／C13 接线：外部输入提供者。产品构建没有安装者。
@@ -815,6 +823,7 @@ impl EditorService {
             frame_leases: Mutex::new(std::collections::HashMap::new()),
             frame_ledger: Mutex::new(frame_ledger::FrameAckLedger::new()),
             frame_quarantined: AtomicBool::new(false),
+            generative: Arc::new(Mutex::new(generative::GenerativeRuntime::default())),
             lut: Mutex::new(None),
             external: Mutex::new(None),
             external_allocations: Arc::new(AtomicU64::new(0)),

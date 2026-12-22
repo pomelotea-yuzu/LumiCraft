@@ -198,6 +198,8 @@ import { serializeView } from "./layout_workspace.js";
 import { reorderFrames as reorderLayoutFrames } from "./layout_canvas_gesture.js";
 import { renderCanvas } from "./layout_canvas_view.js";
 import { createModelDialogController } from "./model_dialog_controller.js";
+import { createGenerativePrefsController } from "./generative_prefs_controller.js";
+import { createGenerativeConfirmController } from "./generative_confirm_controller.js";
 import {
   createFrameProbe,
 } from "./frame_delivery.js";
@@ -7582,6 +7584,9 @@ const modelDialogController = createModelDialogController({
   document, invoke, openTopLayer, closeTopLayer, taskController, fail,
   onSkyChanged: () => { autoController.cancel("sky").finally(syncAutoPanel); },
 });
+
+createGenerativePrefsController({ document, invoke, openTopLayer, closeTopLayer, fail });
+const generativeConfirmController = createGenerativeConfirmController({ document, invoke, openTopLayer, closeTopLayer, fail });
 
 const curation = createCurationWorkspace({
   document, window, invoke, openTopLayer, closeTopLayer, setGridOpen, status, fail,

@@ -55,6 +55,8 @@ pub enum ServiceError {
     Cube(lumicraft_io::CubeError),
     /// C29 备份／恢复的阶段化失败（封装、结构、预算、切换或门位）。
     Backup(crate::backup::BackupError),
+    /// V3-25 生成式处理的配置、凭据与受限下载失败；只带稳定码。
+    Generative(String),
     /// 诊断注入点触发。
     Fault(&'static str),
 }
@@ -83,6 +85,7 @@ impl ServiceError {
             Self::Lut(e) => format!("service.lut.{e}"),
             Self::Cube(e) => format!("service.cube.{e}"),
             Self::Backup(e) => e.stable_code().to_string(),
+            Self::Generative(code) => format!("service.generative.{code}"),
             Self::Fault(what) => format!("service.fault.{what}"),
         }
     }

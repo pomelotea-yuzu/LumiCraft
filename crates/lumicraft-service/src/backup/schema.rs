@@ -405,6 +405,41 @@ fn whitelist() -> BTreeMap<&'static str, TableShape> {
         "layout_ticket",
         shape(&["batch_id", "payload", "state", "created_at", "updated_at"]),
     );
+    // V3-25：生成式配置与不可变像素对象／分块。
+    m.insert(
+        "generative_config",
+        shape(&["service", "enabled", "model", "updated_at"]),
+    );
+    m.insert(
+        "generative_object",
+        shape(&[
+            "object_id",
+            "kind",
+            "width",
+            "height",
+            "chunk_size",
+            "chunks_x",
+            "chunks_y",
+            "pixel_format",
+            "content_id",
+            "provider",
+            "model",
+            "request_id",
+            "provenance",
+            "created_at",
+        ]),
+    );
+    m.insert(
+        "generative_chunk",
+        shape(&[
+            "object_id",
+            "chunk_x",
+            "chunk_y",
+            "codec",
+            "raw_len",
+            "data",
+        ]),
+    );
     m
 }
 
@@ -593,7 +628,10 @@ mod tests {
                  CREATE INDEX layout_step_order ON layout_step (asset_id, ordinal);
                  CREATE TABLE layout_position (asset_id TEXT PRIMARY KEY, current_step_id TEXT NOT NULL, undo_stack TEXT NOT NULL, redo_stack TEXT NOT NULL, next_step INTEGER NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL);
                  CREATE TABLE layout_ticket (batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-                 CREATE INDEX layout_ticket_state ON layout_ticket (state);"
+                 CREATE INDEX layout_ticket_state ON layout_ticket (state);
+                 CREATE TABLE generative_config (service TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)), model TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE generative_object (object_id TEXT PRIMARY KEY, kind TEXT NOT NULL, width INTEGER NOT NULL CHECK (width > 0), height INTEGER NOT NULL CHECK (height > 0), chunk_size INTEGER NOT NULL CHECK (chunk_size > 0), chunks_x INTEGER NOT NULL CHECK (chunks_x > 0), chunks_y INTEGER NOT NULL CHECK (chunks_y > 0), pixel_format TEXT NOT NULL, content_id TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '', provenance TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+                 CREATE TABLE generative_chunk (object_id TEXT NOT NULL, chunk_x INTEGER NOT NULL, chunk_y INTEGER NOT NULL, codec TEXT NOT NULL, raw_len INTEGER NOT NULL CHECK (raw_len > 0), data BLOB NOT NULL, PRIMARY KEY (object_id, chunk_x, chunk_y));"
             )
             .unwrap();
             conn.pragma_update(None, "user_version", ARCHIVE_USER_VERSION)
