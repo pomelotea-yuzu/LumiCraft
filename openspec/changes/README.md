@@ -4,7 +4,7 @@
 
 ## 活动提案
 
-当前无活动提案。
+- [V3-26 · 完整备份与资源迁移](2026-12-22-migrate-workspaces-and-share-resources/proposal.md) · 完整档库与素材跨目录恢复、个人资源分享、缓存和占用管理。
 
 ## 已归档
 
