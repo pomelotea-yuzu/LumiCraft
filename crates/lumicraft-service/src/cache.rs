@@ -200,6 +200,21 @@ impl WorkCache {
         }
     }
 
+    pub(crate) fn evict_oldest_idle(&mut self) -> bool {
+        let Some(index) = self.lru.iter().position(|key| {
+            self.entries
+                .get(key)
+                .is_some_and(|entry| Arc::strong_count(&entry.shared) == 1)
+        }) else {
+            return false;
+        };
+        if let Some(key) = self.lru.remove(index) {
+            self.drop_entry(&key);
+            self.stats.evictions += 1;
+        }
+        true
+    }
+
     #[must_use]
     pub const fn stats(&self) -> CacheStats {
         self.stats

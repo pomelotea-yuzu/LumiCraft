@@ -2984,6 +2984,9 @@ impl EditorService {
             .checked_add(samples.unwrap_or(0))
             .ok_or(ServiceError::Budget("work_overflow"))?;
         let _ = lock(&self.cache)?.reserve(peak);
+        if lease.is_none() {
+            self.reclaim_work_for(peak)?;
+        }
         // C31/T07：预算不够时在分配之前就失败。工作图的租约从解码前一直持有，
         // 解码成功后把**同一租约**移交缓存条目（消除"预检 drop 后裸分配、到
         // insert 才补账"的窗口）。原生样本租约独立，转换结束即退。
@@ -3019,34 +3022,55 @@ impl EditorService {
         bytes: &VerifiedBytes,
         base_key: &str,
     ) -> Result<Option<Arc<CachedImage>>, ServiceError> {
-        {
-            let mut base = lock(&self.base_cache)?;
-            if base.get(base_key).is_none() {
-                if source.is_hdr() {
-                    return lock(&self.cache)?
-                        .get(base_key)
-                        .map_or(Ok(None), |image| Ok(Some(image)));
-                }
-                // 解码一份全尺寸 0 EV 线性图：与正式路径同一 working_with_axes，
-                // 普通图分支即纯 normalize，不含任何下游算子。
-                let zero = exposure_plan(source, 0.0)?;
-                let Ok(image) = working_with_axes(
-                    source,
-                    bytes,
-                    &limits_from(self.budget.config()),
-                    &zero,
-                    RawAxes::default(),
-                ) else {
-                    return Ok(None);
-                };
-                if base.insert(base_key, image).is_err() {
-                    return Ok(None);
-                }
-            }
+        if let Some(hit) = lock(&self.base_cache)?.get(base_key) {
+            return Ok(Some(hit));
         }
-        lock(&self.base_cache)?
-            .get(base_key)
-            .map_or(Ok(None), |v| Ok(Some(v)))
+        if source.is_hdr() {
+            return Ok(lock(&self.cache)?.get(base_key));
+        }
+        let peak = self.work_peak_bytes(source)?;
+        self.reclaim_work_for(peak)?;
+        let mut base = lock(&self.base_cache)?;
+        if let Some(hit) = base.get(base_key) {
+            return Ok(Some(hit));
+        }
+        // 与正式显影使用同一 0 EV 线性解释，样本与浮点输出均在分配前记账。
+        let zero = exposure_plan(source, 0.0)?;
+        let needed =
+            ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
+        let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
+            return Ok(None);
+        };
+        let Ok(_samples) = self.budget.try_acquire(BudgetKind::Work, peak - needed) else {
+            return Ok(None);
+        };
+        let Ok(image) = working_with_axes(
+            source,
+            bytes,
+            &limits_from(self.budget.config()),
+            &zero,
+            RawAxes::default(),
+        ) else {
+            return Ok(None);
+        };
+        base.insert_with_lease(base_key, image, lease).map(Some)
+    }
+
+    /// Make room for a cold decode or export band by retiring recomputable
+    /// cache entries only as needed. Live holders keep their leases.
+    fn reclaim_work_for(&self, bytes: u64) -> Result<(), ServiceError> {
+        let available = || self.budget.available(BudgetKind::Work);
+        for cache in [&self.base_cache, &self.fit_base_cache, &self.cache] {
+            if bytes <= available() {
+                return Ok(());
+            }
+            let mut cache = lock(cache)?;
+            while bytes > available() && cache.evict_oldest_idle() {}
+        }
+        if bytes > available() {
+            lock(&self.block_cache)?.clear();
+        }
+        Ok(())
     }
 
     /// V3-01/T02：RAW 适窗按视口出图。RAW 曝光参与显影，不能套 JPEG 的"底图+增益"；
@@ -3251,16 +3275,15 @@ impl EditorService {
             return Ok(None);
         };
 
-        // 取出底图 → clone → 施加一次增益 → 以 develop_key 入显影缓存。
-        let mut image = base.image.clone();
-        let ev = plan.develop_inputs().exposure_ev;
-        let exposure = exposure_plan(source, ev)?;
-        exposure.apply_working(&mut image);
         let needed =
             ResourceBudget::estimate_work_bytes(source.effective_size.0, source.effective_size.1)?;
         let Ok(lease) = self.budget.try_acquire(BudgetKind::Work, needed) else {
             return Ok(None);
         };
+        // 租约覆盖底图副本的分配与曝光应用。
+        let mut image = base.image.clone();
+        let exposure = exposure_plan(source, plan.develop_inputs().exposure_ev)?;
+        exposure.apply_working(&mut image);
         match lock(&self.cache)?.insert_with_lease(develop_key, image, lease) {
             Ok(shared) => Ok(Some(shared)),
             Err(_) => Ok(None),

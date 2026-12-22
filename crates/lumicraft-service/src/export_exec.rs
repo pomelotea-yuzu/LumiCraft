@@ -1324,6 +1324,7 @@ impl EditorService {
         let _finish_lease = output
             .map(|_| {
                 let bytes = u64::from(size.0) * (40 * (u64::from(size.2.min(size.1)) + 2) + 64);
+                self.reclaim_work_for(bytes)?;
                 self.budget.try_acquire(BudgetKind::Work, bytes)
             })
             .transpose()?;
