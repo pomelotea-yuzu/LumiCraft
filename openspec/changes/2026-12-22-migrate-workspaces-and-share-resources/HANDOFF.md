@@ -1,6 +1,6 @@
 # V3-26 · 完整备份与资源迁移 · 交接
 
-日期：2026-12-22。状态：**核心逻辑、服务层入口、Tauri 命令与前端控制器完成；定向测试与 clippy/fmt 全绿；全量 `./scripts/check.sh` 因 V3-25 基线既有测试失败未达全绿（已在该基线复现，与本 Change 无关）；真机 GUI 逐项走查受环境权限限制未做**。本 Change 不改判其他 Change 的未测状态。
+日期：2026-12-22。状态：**核心逻辑、服务层入口、Tauri 命令与前端控制器完成；定向测试、clippy/fmt 与全量 `./scripts/check.sh` 全绿（`all gates: ok`，连续 3 次）；真机 GUI 逐项走查受环境权限限制未做**。期间暴露的 V3-25 出片接纳竞态已由 `d635c8c` 修复。本 Change 不改判其他 Change 的未测状态。
 
 ## 交付内容
 
@@ -29,11 +29,12 @@
 - Rust 定向测试：V3-26 新增 9 个模块约 79 个测试全通过（`cargo test -p lumicraft-service --lib backup::bundle|resource_library|share_package|share_import|thumbnail_cache|resource_removal|share_flow`）。
 - 前端 Node：679 个全通过（含新增 `bundle_controller.test.js` 9、`share_controller.test.js` 6）。
 - clippy `--all-targets -D warnings`：`lumicraft-service`、`lumicraft-desktop-proto` 均干净；`cargo fmt --all` 干净。
-- 本地提交：`4f0abc7`（数据地基）、`2ddc7ce`（发布与恢复）、`00a5f2b`（资源与空间）及收尾提交；未 push、未打 tag。
+- 全量：`./scripts/check.sh` = `all gates: ok`（679 node + Rust + clippy + fmt + hygiene），连续 3 次通过。
+- 本地提交：`4f0abc7`（数据地基）、`2ddc7ce`（发布与恢复）、`00a5f2b`（资源与空间）、`8a151ae`（桌面接线交付）、`d635c8c`（V3-25 出片接纳竞态修复）；未 push、未打 tag。
 
 ## 支持边界与未测
 
-- **全量门禁未全绿**：`v325_export_freeze.rs::corrupted_generative_object_blocks_its_row_and_other_row_continues` 报 `Stale("manifest.current")`。已用独立 worktree 在改动前基线 `da8e4e9` 复现同一失败，属 V3-25 既有问题，本次不越界修改。其后的 node 测试阶段已单独全量跑过（679 全绿）。
+- **已修复的既有竞态**（非 V3-26 引入）：全量并行时 `v325_export_freeze.rs::corrupted_generative_object_blocks_its_row_and_other_row_continues` 偶发 `Stale("manifest.current")`，在改动前基线 `da8e4e9` 亦可复现。`d635c8c` 修复了 All 范围出片接纳的误判：当前方案 token 空时查档库严格表头，后台保存刚落盘的同修订记录被当作陈旧清单；现在同修订放行、异修订/不可用仍拒绝。修复后压力 10/10、全量连续 3 次绿。
 - **真机 GUI 未走查**：辅助功能授权／前台遮挡限制使原生文件面板与多步桌面交互无法稳定自动化。命令层与纯逻辑控制器测试覆盖核心判据；含原片跨盘恢复、RAW/JPEG 选片与组图、断网重开等需在有 GUI 权限环境人工验收。
 - **偏好恢复单命令入口**：控制器支持 `restorePreferences` 单独重试，尚未接独立 Tauri 命令；偏好随发布携带、随预检展示 `hasPreferences`，恢复应用层留待 GUI 接线。
 - **分享完整 GUI 闭环**：派生/预检命令已注册，载荷源路径映射与目录写回的界面接线未做（纯逻辑与文件闭环有单测）。

@@ -38,7 +38,7 @@
 - Tauri 命令编译：`lumicraft-desktop-proto` 全量编译通过，备份/完整备份/分享命令均已注册。
 
 **受限 / 未通过（如实标注）**
-- 全量 `./scripts/check.sh` 未达全绿：`cargo test` 阶段在 `v325_export_freeze.rs::corrupted_generative_object_blocks_its_row_and_other_row_continues` 失败（`Stale("manifest.current")`）。该失败已在**改动前的基线提交 `da8e4e9`** 用独立 worktree 复现，属 V3-25 既有问题，与 V3-26 改动无关，本次不越界修改。该阶段之后的 node 测试已单独全量跑过（679 全绿）。
+- 全量 `./scripts/check.sh` 已全绿（`all gates: ok`，连续 3 次）。期间的偶发失败 `v325_export_freeze.rs::corrupted_generative_object_blocks_its_row_and_other_row_continues`（`Stale("manifest.current")`）已由 `d635c8c` 修复：All 范围出片接纳在 token 空时查档库严格表头，后台保存刚落盘的同修订记录被误判为陈旧清单；改为同修订放行、异修订/不可用仍拒绝。该竞态在改动前基线 `da8e4e9` 也可复现，属既有问题，非 V3-26 引入。
 - 真机 GUI 逐项走查：本机辅助功能授权／前台遮挡限制导致原生文件面板与多步桌面交互无法稳定自动化，未做人工肉眼验收。命令层与纯逻辑控制器测试覆盖已替代核心判据；含原片的跨盘恢复、RAW/JPEG 选片与组图、断网重开等需在有 GUI 权限的环境人工走查。
 - 偏好恢复的单命令入口：控制器支持 `restorePreferences` 可单独重试，但尚未接入独立 Tauri 命令（当前偏好随 `bundle_publish` 携带、随预检展示 `hasPreferences`，恢复应用层留待 GUI 接线）。
 - 分享导出/导入的完整 GUI 闭环：派生与预检命令已注册，载荷源路径映射与目录写回的界面接线未做（纯逻辑与文件闭环有单测）。
