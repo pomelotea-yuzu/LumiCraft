@@ -357,3 +357,47 @@ fn freeze_rejects_unsupported_nodes_with_stable_reason() {
     );
     std::fs::remove_dir_all(&seeded.root).ok();
 }
+
+#[test]
+fn freeze_unedited_source_persists_baseline_and_exports() {
+    let root = temp_dir("baseline");
+    let group = root.join("group");
+    std::fs::create_dir_all(&group).unwrap();
+    let source = group.join("A-sample.png");
+    std::fs::write(&source, png(5)).unwrap();
+    let workspace = root.join("data/workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let service = EditorService::new();
+    service.attach_archive(&workspace).unwrap();
+    service
+        .open_group_with_source(&[source], OpenSource::Files)
+        .unwrap();
+    // 只打开、未编辑保存：冻结绑定前应先落一份确认基线。
+    let binding = service.layout_freeze_current_source().unwrap();
+    let created = service.layout_create_blank(160, 120, "基线").unwrap();
+    let (revision, frame_id) = service
+        .layout_add_frame(&created.asset_id, 1, binding, "基线")
+        .unwrap();
+    assert_eq!(revision, 2);
+    let out = root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let ticket = service
+        .layout_export_freeze(&created.asset_id, &out, 160, "png", "基线")
+        .unwrap();
+    let ticket = service.layout_export_run(&ticket.batch_id).unwrap();
+    assert_eq!(
+        ticket.rows[0].state,
+        RowState::Published,
+        "原因: {:?}",
+        ticket.rows[0].reason
+    );
+    let bytes = std::fs::read(out.join(&ticket.rows[0].file_name)).unwrap();
+    let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    assert_eq!(image.dimensions(), (160, 120));
+    assert!(
+        image.pixels().any(|p| p[3] == 255),
+        "未编辑来源冻结的基线也可渲染成片"
+    );
+    let _ = frame_id;
+    std::fs::remove_dir_all(&root).ok();
+}

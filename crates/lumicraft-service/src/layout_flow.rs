@@ -852,34 +852,55 @@ impl EditorService {
     /// # Errors
     /// 无会话、无已确认账本、无绑定或文档非法时返回稳定错误。
     pub fn layout_freeze_current_source(&self) -> Result<PhotoBinding, ServiceError> {
-        let state = crate::lock(&self.state)?;
-        let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
-        let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
-        let binding = state
-            .binding
-            .as_ref()
-            .ok_or(ServiceError::Fault("layout.no_binding"))?;
-        let document = ledger.confirmed();
-        document
-            .validate(session.source.effective_size, session.source.source_kind())
-            .map_err(|_| ServiceError::Fault("layout.source_document"))?;
-        let (crop_width, crop_height) =
-            effective_crop_size(document, session.source.effective_size);
+        let (source_binding, variant_id, document, revision, extent) = {
+            let state = crate::lock(&self.state)?;
+            let session = state.session.as_ref().ok_or(ServiceError::NoSession)?;
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            let source_binding = state
+                .binding
+                .as_ref()
+                .ok_or(ServiceError::Fault("layout.no_binding"))?
+                .clone();
+            let document = ledger.confirmed().clone();
+            document
+                .validate(session.source.effective_size, session.source.source_kind())
+                .map_err(|_| ServiceError::Fault("layout.source_document"))?;
+            (
+                source_binding,
+                state
+                    .variant
+                    .as_ref()
+                    .map(|v| v.variant_id.clone())
+                    .unwrap_or_default(),
+                document,
+                ledger.revision(),
+                session.source.effective_size,
+            )
+        };
+        // V3-27：入版前按源身份、方案与修订保存共享确认文档，并登记原片路径；
+        // 未编辑来源（修订 0）与随后删除/改版的来源都能按冻结绑定取回。
+        if let Some(archive) = self.archive_handle() {
+            archive
+                .ensure_source_binding(&source_binding)
+                .map_err(|_| ServiceError::Fault("layout.baseline_save"))?;
+            archive
+                .store_layout_confirmed_document(
+                    &source_binding.sha256,
+                    &variant_id,
+                    revision,
+                    &document,
+                )
+                .map_err(|_| ServiceError::Fault("layout.baseline_save"))?;
+        }
+        let (crop_width, crop_height) = effective_crop_size(&document, extent);
         let imaging_deps = lumicraft_core::plan::digest(&document.canonical_parts());
         Ok(PhotoBinding {
-            content_id: binding.sha256.clone(),
-            variant_id: state
-                .variant
-                .as_ref()
-                .map(|v| v.variant_id.clone())
-                .unwrap_or_default(),
-            revision: ledger.revision(),
+            content_id: source_binding.sha256.clone(),
+            variant_id,
+            revision,
             crop_width,
             crop_height,
-            input_interpretation: format!(
-                "{}:{}",
-                session.source.effective_size.0, session.source.effective_size.1
-            ),
+            input_interpretation: format!("{}:{}", extent.0, extent.1),
             imaging_deps,
         })
     }
@@ -1096,6 +1117,13 @@ impl EditorService {
             input_interpretation: format!("{}:{}", extent.0, extent.1),
             imaging_deps,
         };
+        // V3-27：放入画框时同样保存共享确认文档，后续来源改版也能按冻结修订取回。
+        let _ = archive.store_layout_confirmed_document(
+            &binding.sha256,
+            &photo_binding.variant_id,
+            photo_binding.revision,
+            &document,
+        );
 
         let mut doc = record.document;
         lumicraft_core::place_pending(&mut doc, pending_index, node_id, photo_binding)

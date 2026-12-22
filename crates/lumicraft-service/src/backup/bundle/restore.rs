@@ -377,6 +377,7 @@ mod tests {
              CREATE TABLE layout_step (step_id TEXT, asset_id TEXT, ordinal INTEGER, revision INTEGER, document_schema INTEGER, engine TEXT, document TEXT, content_key TEXT, created_at INTEGER);
              CREATE TABLE layout_position (asset_id TEXT, current_step_id TEXT, undo_stack TEXT, redo_stack TEXT, next_step INTEGER, revision INTEGER, updated_at INTEGER);
              CREATE TABLE layout_ticket (batch_id TEXT, payload TEXT, state TEXT, created_at INTEGER, updated_at INTEGER);
+             CREATE TABLE layout_confirmed_document (content_id TEXT, variant_id TEXT, revision INTEGER, document_schema INTEGER, document TEXT, created_at INTEGER);
              CREATE TABLE generative_config (service TEXT, enabled INTEGER, model TEXT, updated_at INTEGER);
              CREATE TABLE generative_object (object_id TEXT, kind TEXT, width INTEGER, height INTEGER, chunk_size INTEGER, chunks_x INTEGER, chunks_y INTEGER, pixel_format TEXT, content_id TEXT, provider TEXT, model TEXT, request_id TEXT, provenance TEXT, created_at INTEGER);
              CREATE TABLE generative_chunk (object_id TEXT, chunk_x INTEGER, chunk_y INTEGER, codec TEXT, raw_len INTEGER, data BLOB);

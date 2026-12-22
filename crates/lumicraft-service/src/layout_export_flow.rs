@@ -611,6 +611,13 @@ fn load_frozen_binding_document(
     kind: lumicraft_core::SourceKind,
     extent: (u32, u32),
 ) -> Result<lumicraft_core::EditDocument, ServiceError> {
+    // 优先读取入版时保存的共享确认文档（含未编辑基线，且不随来源改版/删版变化）。
+    if let Some(document) = archive
+        .load_layout_confirmed_document(&binding.content_id, &binding.variant_id, binding.revision)
+        .map_err(|_| ServiceError::Fault("layout_export.archive"))?
+    {
+        return Ok(document);
+    }
     let rows = archive
         .frozen_rows(std::slice::from_ref(&source.canonical_path))
         .map_err(|_| ServiceError::Fault("layout_export.archive"))?;

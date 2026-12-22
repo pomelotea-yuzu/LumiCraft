@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use super::{Archive, ArchiveError, now_seconds};
 
-use lumicraft_core::LayoutDocument;
+use lumicraft_core::{EditDocument, LayoutDocument};
 
 /// 三张表随 v14 建立，幂等可重复执行。
 pub(crate) const LAYOUT_SCHEMA_SQL: &str = "
@@ -73,6 +73,15 @@ CREATE TABLE IF NOT EXISTS layout_ticket (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS layout_ticket_state ON layout_ticket (state);
+CREATE TABLE IF NOT EXISTS layout_confirmed_document (
+    content_id TEXT NOT NULL,
+    variant_id TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL,
+    document_schema INTEGER NOT NULL,
+    document TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (content_id, variant_id, revision)
+);
 ";
 
 /// 历史导航方向。
@@ -706,6 +715,88 @@ impl Archive {
         )
         .map(|_| ())
         .map_err(|_| ArchiveError::Write("layout_ticket_state"))
+    }
+
+    /// V3-27：为排版冻结绑定保存共享确认文档（按源内容身份 + 方案 + 修订幂等覆盖）。
+    ///
+    /// # Errors
+    /// 文档无法编码或写盘失败。
+    pub fn store_layout_confirmed_document(
+        &self,
+        content_id: &str,
+        variant_id: &str,
+        revision: u64,
+        document: &EditDocument,
+    ) -> Result<(), ArchiveError> {
+        let json = document
+            .to_json()
+            .map_err(|_| ArchiveError::Write("layout_confirmed_encode"))?;
+        let revision_i64 = i64::try_from(revision)
+            .map_err(|_| ArchiveError::Write("layout_confirmed_revision"))?;
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO layout_confirmed_document
+                (content_id, variant_id, revision, document_schema, document, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                content_id,
+                variant_id,
+                revision_i64,
+                i64::from(document.schema),
+                json,
+                now(),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|_| ArchiveError::Write("layout_confirmed_store"))
+    }
+
+    /// V3-27：按源身份、方案与修订读取排版冻结绑定的确认文档；缺失或损坏返回错误。
+    ///
+    /// # Errors
+    /// SQL 失败或确认文档无法解析。
+    pub fn load_layout_confirmed_document(
+        &self,
+        content_id: &str,
+        variant_id: &str,
+        revision: u64,
+    ) -> Result<Option<EditDocument>, ArchiveError> {
+        let revision_i64 = i64::try_from(revision)
+            .map_err(|_| ArchiveError::Write("layout_confirmed_revision"))?;
+        let conn = self.connection()?;
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT document FROM layout_confirmed_document
+                  WHERE content_id = ?1 AND variant_id = ?2 AND revision = ?3",
+                params![content_id, variant_id, revision_i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ArchiveError::Write("layout_confirmed_load"))?;
+        match text {
+            None => Ok(None),
+            Some(json) => serde_json::from_str(&json)
+                .map(Some)
+                .map_err(|_| ArchiveError::Write("layout_confirmed_decode")),
+        }
+    }
+
+    /// V3-27：登记原片路径与内容身份（不写编辑行/修订），供未编辑来源的排版冻结绑定可按摘要取回。
+    ///
+    /// # Errors
+    /// SQL 失败。
+    pub fn ensure_source_binding(
+        &self,
+        binding: &crate::archive::SourceBinding,
+    ) -> Result<(), ArchiveError> {
+        let mut guard = self.connection()?;
+        let conn: &mut rusqlite::Connection = &mut guard;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| ArchiveError::Write("source_binding_begin"))?;
+        super::variants::ensure_source(&tx, binding)?;
+        tx.commit()
+            .map_err(|_| ArchiveError::Write("source_binding_commit"))
     }
 
     /// 删除一份作品／模板及其历史；已发布的库外对象由上层保留，不在此清理。

@@ -1118,7 +1118,7 @@ impl Archive {
     }
 }
 
-fn ensure_source(
+pub(crate) fn ensure_source(
     tx: &rusqlite::Transaction<'_>,
     binding: &SourceBinding,
 ) -> Result<(), ArchiveError> {
