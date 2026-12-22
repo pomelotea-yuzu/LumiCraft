@@ -685,8 +685,16 @@ impl EditorService {
             .ok_or(ServiceError::Fault("archive.detached"))?;
         if current_token.as_deref().is_none_or(str::is_empty) {
             let headers = archive.strict_headers(std::slice::from_ref(&current_binding))?;
-            if !matches!(headers.first(), Some(StrictHeader::NoRecord)) {
-                return Err(ServiceError::Stale("manifest.current"));
+            match headers.first() {
+                // 档库无该绑定记录：全新未保存方案，正常基线。
+                Some(StrictHeader::NoRecord) | None => {}
+                // token 空说明会话按"首次保存"打开；若档库记录的修订恰为本次接纳钉住的
+                // 会话修订，则是后台保存线程刚落盘的同一方案，而非外部陈旧记录，放行。
+                // 这消除「内存已 commit、档库写入与出片接纳竞态」导致的偶发误判。
+                Some(StrictHeader::Confirmed { revision, .. })
+                    if *revision == req.base_revision => {}
+                // 其余（含不可用）按陈旧清单拒绝，不回退、不猜。
+                _ => return Err(ServiceError::Stale("manifest.current")),
             }
         }
         // 这次只读事务就是非当前项的冻结截止点；安装批位之前的指针变化不再回读。
