@@ -1,6 +1,6 @@
 # 可选生成式处理服务选型（V3-25）
 
-2026-12-22 · 按[V3-25 提案](../../openspec/changes/2026-12-22-add-optional-generative-editing/proposal.md)与[设计](../../openspec/changes/2026-12-22-add-optional-generative-editing/design.md)评估本机与外部候选。本机环境为 Apple Silicon、macOS 27.2.1（26B131）、SDK 27.3。
+2026-12-22 · 按[V3-25 提案](../../openspec/changes/archive/2026-12-22-add-optional-generative-editing/proposal.md)与[设计](../../openspec/changes/archive/2026-12-22-add-optional-generative-editing/design.md)评估本机与外部候选。本机环境为 Apple Silicon、macOS 27.2.1（26B131）、SDK 27.3。
 
 **结论：首版只接入一家外部服务 OpenAI GPT Image API，默认停用，用户自备 API 密钥并由系统钥匙串保存。** 规划接通消除、局部替换、生成背景与扩图四项；首次真实结果核对需在正式偏好录入凭据后完成，本轮未取得真实回执，适配器的编排与对齐用测试回执验证。Apple Image Playground 在本机不可用，记为待解决；FLUX API 只保留调研结果。
 

@@ -17,4 +17,4 @@
 
 评估本机与外部方案的照片效果、操作覆盖、授权和数据处理条件。发布范围按实际通过验证的操作确定。缺少合适方案的操作单列待解决，常规取样修复、本地换底、裁剪与离线交付照常使用。批量生成、参考图上传、云端候选历史与 HDR 生成留待后续。
 
-规划依据见 [V3-25](../../../docs/engineering/v3-change-plan.md#阶段六-可选服务与本机交付)、[修复与消除](../../../docs/product/v3-positioning.md#212-修复与消除)和 [AI 与外部服务](../../../docs/product/v3-positioning.md#219-ai-与外部服务)。
+规划依据见 [V3-25](../../../../docs/engineering/v3-change-plan.md#阶段六-可选服务与本机交付)、[修复与消除](../../../../docs/product/v3-positioning.md#212-修复与消除)和 [AI 与外部服务](../../../../docs/product/v3-positioning.md#219-ai-与外部服务)。
