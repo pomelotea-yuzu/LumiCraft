@@ -546,6 +546,11 @@ pub fn validate_schema(path: &std::path::Path) -> Result<(), BackupError> {
 
     for (table, expected) in &allowed {
         if !catalog.iter().any(|(k, n, _)| k == "table" && n == table) {
+            // V3-25/26 archives have the same user_version but predate this
+            // additive table. Archive::open creates it when the restored library is attached.
+            if *table == "layout_confirmed_document" {
+                continue;
+            }
             return Err(BackupError::Schema("missing_table"));
         }
         let mut stmt = conn
@@ -651,6 +656,16 @@ mod tests {
                 .unwrap();
         }
         validate_schema(&db).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TABLE layout_confirmed_document;")
+            .unwrap();
+        validate_schema(&db).unwrap();
+        conn.execute_batch("DROP TABLE layout_asset;").unwrap();
+        assert_eq!(
+            validate_schema(&db).unwrap_err(),
+            BackupError::Schema("missing_table")
+        );
+        drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
