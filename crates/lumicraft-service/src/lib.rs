@@ -100,6 +100,16 @@ pub mod local_models_install;
 pub mod object_select;
 /// V3-20 · 参考图会话（外部只读文件、取景与取色）。
 pub mod reference_flow;
+/// V3-26 · 个人资源目录的统一投影与元数据操作。
+pub mod resource_library;
+/// V3-26 · 资源移除的影响预览与保留决策。
+pub mod resource_removal;
+/// V3-26 · 分享包预检与确认导入。
+pub mod share_import;
+/// V3-26 · 分享包的显式派生与发布清单。
+pub mod share_package;
+/// V3-26 · 选片缩略图可重建磁盘缓存。
+pub mod thumbnail_cache;
 pub mod version_snapshot;
 /// V3-13/R4 · 资源生效代次与候选身份绑定。
 pub use history_flow::{HistoryEntry, HistoryView};
