@@ -22,6 +22,8 @@ use crate::{append_line, sanitize_name};
 
 pub(crate) mod auto_mask;
 pub(crate) mod backup;
+/// V3-26 · 完整备份目录包与资源迁移命令。
+pub(crate) mod bundle;
 pub(crate) mod c32_trace;
 pub(crate) mod compare;
 /// C19 · 合成栈右栏命令。
@@ -68,6 +70,8 @@ pub(crate) mod recent;
 pub(crate) mod reference;
 /// V3-17 · 液化、脸形与身形命令。
 pub(crate) mod refine;
+/// V3-26 · 资源分享包命令。
+pub(crate) mod share;
 pub(crate) mod skin;
 pub(crate) mod variant;
 pub(crate) mod warp;

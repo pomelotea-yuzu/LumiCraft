@@ -104,6 +104,8 @@ pub mod reference_flow;
 pub mod resource_library;
 /// V3-26 · 资源移除的影响预览与保留决策。
 pub mod resource_removal;
+/// V3-26 · 分享包的文件级发布与预检闭环。
+pub mod share_flow;
 /// V3-26 · 分享包预检与确认导入。
 pub mod share_import;
 /// V3-26 · 分享包的显式派生与发布清单。
@@ -3964,6 +3966,77 @@ impl EditorService {
             *slot = Some(ticket);
         }
         Ok(summary)
+    }
+
+    /// V3-26/2.2：确认完整备份目录包恢复。
+    ///
+    /// 消费已验票 → 复用整库可回退切换（封门排空、停 writer、checkpoint、准备记录、原子安装）。
+    /// 候选库在原片重绑定完成后才由调用方提交；这里只认票指向的已验暂存，不重读来源包。
+    /// 成功后必须重启应用。
+    ///
+    /// # Errors
+    ///
+    /// 票失效、门位未落定、切换不可裁决或归属未明。
+    pub fn bundle_confirm(&self, ticket_id: &str, digest: &str) -> Result<(), ServiceError> {
+        use backup::bundle::restore;
+        let ticket = {
+            let slot = self
+                .bundle_ticket
+                .lock()
+                .map_err(|_| ServiceError::Fault("backup.bundle_ticket"))?;
+            restore::consume(slot.as_ref(), ticket_id, digest).map_err(ServiceError::from)?
+        };
+        let workspace = self.backup_workspace_dir()?;
+        // 在对外可见前先登记恢复归属；卷状态由调用方预检确认，这里按在线处理。
+        let provenance = backup::bundle::provenance::RestoreProvenance {
+            schema: backup::bundle::provenance::PROVENANCE_SCHEMA,
+            op_id: backup::flow::new_id("bundle-res-"),
+            candidate_sha: ticket.snapshot_digest.clone(),
+            committed: false,
+            files: ticket
+                .staged_payload
+                .iter()
+                .map(|(path, _)| backup::bundle::provenance::PublishedFile {
+                    path: path.clone(),
+                    sha256: String::new(),
+                    published_by_us: true,
+                })
+                .collect(),
+            volumes_online: true,
+        };
+        backup::bundle::provenance::write(&workspace, &provenance).map_err(ServiceError::from)?;
+
+        // 复用 C29 的整库切换内核：BundleTicket 与 RestoreTicket 的切换输入一致。
+        let restore_ticket = backup::flow::RestoreTicket {
+            id: ticket.id.clone(),
+            created_at: ticket.created_at,
+            digest: ticket.snapshot_digest.clone(),
+            staged_snapshot: ticket.staged_snapshot.clone(),
+            inspection: backup::inspect::Inspection {
+                project_count: 0,
+                variant_count: 0,
+                source_count: 0,
+            },
+            issued_at_ms: ticket.issued_at_ms,
+        };
+        let result = (|| -> Result<(), ServiceError> {
+            self.maintenance_quiesce()?;
+            let switched = self.backup_restore_locked(&workspace, &restore_ticket);
+            if switched.is_ok() {
+                backup::bundle::provenance::mark_committed(&workspace)
+                    .map_err(ServiceError::from)?;
+            }
+            switched
+        })();
+        match &result {
+            Ok(()) => {
+                if let Ok(mut slot) = self.bundle_ticket.lock() {
+                    *slot = None;
+                }
+            }
+            Err(_) => self.backup_gate.unseal(),
+        }
+        result
     }
 
     /// 取消完整备份候选：使票失效并清理其暂存。

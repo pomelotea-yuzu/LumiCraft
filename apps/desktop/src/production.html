@@ -1845,6 +1845,39 @@
         <button id="backup-dialog-close">关闭</button>
       </div>
       <p class="dlg-note" id="backup-note"></p>
+      <hr />
+      <p class="dlg-title">完整备份（跨盘／换机）</p>
+      <p class="dlg-note">目录包可带走编辑档库、受管素材与可选原片，恢复到另一位置或另一台 Mac。</p>
+      <div class="dlg-actions">
+        <button id="bundle-inventory">查看将带走的内容…</button>
+        <button id="bundle-create">创建完整备份…</button>
+        <button id="bundle-restore">从完整备份恢复…</button>
+      </div>
+      <p class="dlg-note" id="bundle-note"></p>
+    </div>
+  </div>
+  <!-- V3-26 完整备份：清单预览与一次性确认 -->
+  <div id="bundle-inventory-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="完整备份内容" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">将带走的内容</p>
+      <p class="dlg-note" id="bundle-inventory-meta"></p>
+      <p class="dlg-note" id="bundle-inventory-hint">返回后可创建完整备份，按需勾选携带原片。</p>
+      <div class="dlg-actions">
+        <button id="bundle-inventory-close">返回</button>
+      </div>
+    </div>
+  </div>
+  <div id="bundle-confirm-dialog" class="dialog-shell" role="dialog" aria-modal="true" aria-label="确认完整恢复" hidden>
+    <div class="dlg-card">
+      <p class="dlg-title">从完整备份恢复</p>
+      <p class="dlg-note" id="bundle-confirm-meta"></p>
+      <p class="dlg-note" id="bundle-confirm-impact"></p>
+      <p class="dlg-note" id="bundle-confirm-checks"></p>
+      <div class="dlg-actions">
+        <button id="bundle-confirm-cancel">取消</button>
+        <button id="bundle-confirm-apply">替换本机编辑档库并恢复</button>
+      </div>
+      <p class="dlg-note" id="bundle-confirm-note"></p>
     </div>
   </div>
   <!-- C29 恢复候选摘要与一次性确认 -->

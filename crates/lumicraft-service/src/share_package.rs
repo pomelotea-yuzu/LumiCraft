@@ -34,7 +34,8 @@ pub struct ShareItem {
 }
 
 /// 分享包的逐项选择。默认全不携带除版式/题签结构外的私人内容。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ShareSelection {
     /// 明确允许携带的可见文字节点 ID（模板）。
     pub keep_text_nodes: BTreeSet<u64>,
@@ -60,7 +61,8 @@ pub struct ShareDerivation {
 }
 
 /// 一个待派生的资源输入。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShareSource {
     pub id: String,
     pub category: ResourceCategory,

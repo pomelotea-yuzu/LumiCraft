@@ -4,6 +4,7 @@ import { invoke } from "./vendor/@tauri-apps/api/core.js";
 import { listen } from "./vendor/@tauri-apps/api/event.js";
 import { createLeaveRequests, createSaveStatus } from "./save_status.js";
 import { bindBackupDialogs } from "./backup_dialog_controller.js";
+import { bindBundleDialogs } from "./bundle_dialog_controller.js";
 import { createVersionWorkspace } from "./version_workspace.js";
 import { createComparisonController } from "./comparison_controller.js";
 import {
@@ -7542,6 +7543,7 @@ if (layerTreeEl.ungroup) {
 }
 
 bindBackupDialogs({ document, invoke, openTopLayer, closeTopLayer, status, adoptVariantReceipt });
+bindBundleDialogs({ document, invoke, openTopLayer, closeTopLayer, status });
 
 resizeSurfaces();
 // V3-03/1.2：按启动窗口宽度应用收纳规则并落布局状态。
