@@ -382,6 +382,13 @@ mod tests {
     }
 
     #[test]
+    fn template_document_carries_no_generative_items() {
+        let derived = derive_template(&work(), &TemplateSaveOptions::default());
+        let json = serde_json::to_string(&derived.document).unwrap();
+        assert!(!json.contains("generative"));
+    }
+
+    #[test]
     fn manual_override_can_be_kept() {
         let src = work();
         let derived = derive_template(

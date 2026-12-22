@@ -127,11 +127,7 @@ impl EditorService {
                 ledger.confirmed().skin.clone(),
                 ledger.confirmed().warp.clone(),
                 ledger.confirmed().makeup.clone(),
-                ledger
-                    .confirmed()
-                    .hdr
-                    .as_ref()
-                    .map(|_| ledger.confirmed().clone()),
+                Some(ledger.confirmed().clone()),
             )
         };
         let ids = resolve_scope(&group, &req.current_photo_id, &req.scope)?;
@@ -369,6 +365,10 @@ impl EditorService {
                     continue;
                 }
             };
+            if let Err(error) = self.resolve_generative_binding(&snapshot) {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                continue;
+            }
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,
@@ -933,6 +933,10 @@ impl EditorService {
                     continue;
                 }
             };
+            if let Err(error) = self.resolve_generative_binding(&snapshot) {
+                tickets.push(failed_ticket(entry, req, file_name, error.stable_code()));
+                continue;
+            }
             let plan = match crate::person::compile_plan_with_deps(
                 &snapshot,
                 target,

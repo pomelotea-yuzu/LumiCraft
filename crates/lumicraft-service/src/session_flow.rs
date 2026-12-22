@@ -847,6 +847,7 @@ impl EditorService {
     ) -> (EditLedger, ArchiveNote, bool, VariantIdentity) {
         let extent = session.source.effective_size;
         let kind = session.source.source_kind();
+        let placement_source = session.source.identity.as_hex();
         // V3-19：无档首次打开时，把实际 HDR 输入解释绑定到初始版本；
         // 首次未编辑即出片也取该分支。既有存档版本走原解释，不受这里影响。
         let initial_doc = match &session.source.hdr {
@@ -856,8 +857,11 @@ impl EditorService {
             _ => EditDocument::baseline(),
         };
         let baseline = |revision| {
+            let mut ledger =
+                EditLedger::new(initial_doc.clone(), revision, kind, extent, activation);
+            ledger.set_placement_source(placement_source.clone());
             (
-                EditLedger::new(initial_doc.clone(), revision, kind, extent, activation),
+                ledger,
                 ArchiveNote::Detached,
                 false,
                 VariantIdentity {
@@ -884,7 +888,7 @@ impl EditorService {
                     .load_history(binding, &record.variant_id)
                     .ok()
                     .flatten();
-                let ledger = match snapshot {
+                let mut ledger = match snapshot {
                     Some(history) => {
                         let to_restored = |step: crate::archive::HistoryStepRecord| {
                             crate::gesture::RestoredStep {
@@ -909,6 +913,7 @@ impl EditorService {
                     }
                     None => EditLedger::new(doc, record.revision, kind, extent, activation),
                 };
+                ledger.set_placement_source(placement_source);
                 (
                     ledger,
                     ArchiveNote::Restored {

@@ -226,12 +226,38 @@ impl PlacementBasis {
         mapping_key: &str,
         layer_key: &str,
     ) -> bool {
-        self.source_hex == source_hex
+        self.source_hex.eq_ignore_ascii_case(source_hex)
             && self.o_width == o_width
             && self.o_height == o_height
             && self.mapping_key == mapping_key
             && self.layer_key == layer_key
     }
+}
+
+/// 源到 O 映射摘要：构图角、裁框与构图扩展段共同决定原画面位置。
+#[must_use]
+pub fn placement_mapping_key(
+    framing: crate::Framing,
+    crop: Option<crate::CropRect>,
+    frame_extras: Option<&crate::FrameExtras>,
+) -> String {
+    crate::digest(&[
+        "framing".to_string(),
+        serde_json::to_string(&framing).unwrap_or_default(),
+        "crop".to_string(),
+        serde_json::to_string(&crop).unwrap_or_default(),
+        "frame_extras".to_string(),
+        serde_json::to_string(&frame_extras).unwrap_or_default(),
+    ])
+}
+
+/// 影响画面位置的图层结构摘要（含变换、层序、内容引用与关联）。
+#[must_use]
+pub fn placement_layer_key(tree: Option<&crate::LayerComposition>) -> String {
+    crate::digest(&[
+        "layers".to_string(),
+        serde_json::to_string(&tree).unwrap_or_default(),
+    ])
 }
 
 /// 一个已采用的生成补片；像素与覆盖保存在档库不可变对象中，不内联在文档里。
@@ -596,22 +622,50 @@ pub struct GenerativeBinding {
     pub patches: Vec<Option<GenerativePatchData>>,
     /// 生效扩展对象的全画幅像素与基础覆盖；未启用或无扩展时为 `None`。
     pub expansion: Option<GenerativePatchData>,
+    /// 与 `segment.patches` 对应：空间关系仍匹配的补片为 true，失配项按停用旁路。
+    pub placement_valid: Vec<bool>,
+    /// 扩展的放置依据是否仍匹配；失配时按停用处理并恢复原画幅。
+    pub expansion_placement_valid: bool,
 }
 
 impl GenerativeBinding {
-    /// 是否有生效补片。
+    /// 补片是否仍按当前空间关系放置（缺省视为有效）。
     #[must_use]
-    pub fn has_patches(&self) -> bool {
-        self.segment.patches.iter().any(|patch| patch.enabled)
+    pub fn patch_placed(&self, index: usize) -> bool {
+        self.placement_valid.get(index).copied().unwrap_or(true)
     }
 
-    /// 是否有生效的画幅扩展。
+    /// 扩展是否仍按当前空间关系放置。
+    #[must_use]
+    pub fn expansion_placed(&self) -> bool {
+        self.expansion_placement_valid
+    }
+
+    /// 是否有生效补片（含放置仍有效）。
+    #[must_use]
+    pub fn has_patches(&self) -> bool {
+        self.segment
+            .patches
+            .iter()
+            .enumerate()
+            .any(|(index, patch)| patch.enabled && self.patch_placed(index))
+    }
+
+    /// 是否有生效的画幅扩展（含放置仍有效）。
     #[must_use]
     pub fn has_expansion(&self) -> bool {
-        self.segment
-            .expansion
-            .as_ref()
-            .is_some_and(|expansion| expansion.enabled)
+        self.expansion_placed()
+            && self
+                .segment
+                .expansion
+                .as_ref()
+                .is_some_and(|expansion| expansion.enabled)
+    }
+
+    /// 当前空间关系下是否还有任何生效的生成项。
+    #[must_use]
+    pub fn is_effective(&self) -> bool {
+        self.has_patches() || self.has_expansion()
     }
 }
 
@@ -647,7 +701,7 @@ pub fn apply_patches(
         return Err(GenerativeError::ObjectShape);
     }
     for (index, patch) in binding.segment.patches.iter().enumerate() {
-        if !patch.enabled {
+        if !patch.enabled || !binding.patch_placed(index) {
             continue;
         }
         let data = binding
@@ -739,7 +793,7 @@ pub fn apply_expansion(
         .segment
         .expansion
         .as_ref()
-        .filter(|expansion| expansion.enabled)
+        .filter(|expansion| expansion.enabled && binding.expansion_placed())
     else {
         return Ok(None);
     };
@@ -933,6 +987,8 @@ mod tests {
                 samples: samples.into(),
             })],
             expansion: None,
+            placement_valid: vec![true],
+            expansion_placement_valid: true,
         }
     }
 
@@ -1023,6 +1079,8 @@ mod tests {
                 Some(data),
             ],
             expansion: None,
+            placement_valid: vec![true, true],
+            expansion_placement_valid: true,
         };
         let mut img = frame(64, 48, [0.0, 0.0, 1.0, 1.0]);
         apply_patches(&mut img, 64, 48, &binding).unwrap();
@@ -1066,6 +1124,8 @@ mod tests {
             },
             patches: vec![None],
             expansion: None,
+            placement_valid: vec![true],
+            expansion_placement_valid: true,
         };
         let mut img = frame(64, 48, [0.2, 0.2, 0.2, 1.0]);
         apply_patches(&mut img, 64, 48, &binding).unwrap();
@@ -1095,6 +1155,8 @@ mod tests {
             },
             patches: vec![None],
             expansion: None,
+            placement_valid: vec![true],
+            expansion_placement_valid: true,
         };
         assert_eq!(
             apply_patches(&mut img, 64, 48, &missing).unwrap_err(),

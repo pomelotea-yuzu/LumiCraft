@@ -74,6 +74,10 @@ mod generative_flow;
 mod generative_net;
 mod generative_openai;
 mod generative_package;
+pub use generative_flow::{
+    GenerativeAdoptView, GenerativeBackgroundAdoptView, GenerativeExpansionAdoptView,
+    GenerativePlacementConflict,
+};
 pub use generative_net::CurlGenerativeTransport;
 pub mod gesture;
 mod history_flow;
@@ -3883,6 +3887,38 @@ impl EditorService {
         let stage_name = format!("candidate-{}.sqlite3", backup::flow::new_id(""));
         let opened = backup::format::open_into_staging(candidate, &stage_dir, &stage_name)
             .map_err(backup::BackupError::from)?;
+        // V3-25：受支持的旧备份先在私有暂存副本上升级到当前结构再校验；
+        // 原备份文件不改写，票据摘要改绑迁移后的暂存快照。
+        let mut digest = opened.digest.clone();
+        if opened.header.db_version != crate::archive::ARCHIVE_USER_VERSION as u32 {
+            let from = i32::try_from(opened.header.db_version)
+                .map_err(|_| ServiceError::Backup(backup::BackupError::Rejected("db_version")))?;
+            let migrate = (|| -> Result<(), backup::BackupError> {
+                if from <= 0 {
+                    return Err(backup::BackupError::Rejected("db_version"));
+                }
+                let mut conn = rusqlite::Connection::open(&opened.staged_snapshot)
+                    .map_err(|_| backup::BackupError::Rejected("upgrade_open"))?;
+                crate::archive::migrate_to_current(&mut conn, &stage_dir, from)
+                    .map_err(|_| backup::BackupError::Rejected("upgrade_migrate"))?;
+                let busy: (i32, i32, i32) = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .map_err(|_| backup::BackupError::Rejected("upgrade_checkpoint"))?;
+                if busy.0 != 0 {
+                    return Err(backup::BackupError::Unsettled("upgrade_checkpoint_busy"));
+                }
+                conn.close()
+                    .map_err(|_| backup::BackupError::Rejected("upgrade_close"))?;
+                Ok(())
+            })();
+            if let Err(error) = migrate {
+                let _ = std::fs::remove_file(&opened.staged_snapshot);
+                return Err(ServiceError::Backup(error));
+            }
+            digest = backup::file_sha256(&opened.staged_snapshot).map_err(ServiceError::Backup)?;
+        }
         // 摘要不符是封装层的事；这里已核摘要，接着核结构与内容。任何失败都清理暂存。
         let validation = (|| -> Result<backup::inspect::Inspection, ServiceError> {
             backup::schema::validate_schema(&opened.staged_snapshot)
@@ -3899,7 +3935,7 @@ impl EditorService {
         let ticket = backup::flow::RestoreTicket {
             id: backup::flow::new_id("rst-"),
             created_at: opened.header.created_at,
-            digest: opened.digest,
+            digest,
             staged_snapshot: opened.staged_snapshot,
             inspection,
             issued_at_ms: backup::flow::now_ms(),

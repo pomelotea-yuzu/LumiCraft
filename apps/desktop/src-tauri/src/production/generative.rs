@@ -240,6 +240,18 @@ pub fn prod_generative_request_cancel(
     draft_json(&state, state.service.generative_request_cancel(draft_id))
 }
 
+/// 列出当前确认作品中因空间关系变更而将停用的生成项。
+#[tauri::command]
+pub fn prod_generative_placement_conflicts(
+    state: State<'_, ProdState>,
+) -> Result<serde_json::Value, String> {
+    let conflicts = state
+        .service
+        .generative_placement_conflicts()
+        .map_err(|error| state.fail(error))?;
+    serde_json::to_value(conflicts).map_err(|_| "service.generative.serialize".to_string())
+}
+
 /// 修边当前候选（不重新请求），推进候选代次使旧帧不能采用。
 #[tauri::command]
 pub fn prod_generative_draft_trim(

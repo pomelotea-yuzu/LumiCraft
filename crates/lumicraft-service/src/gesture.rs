@@ -344,6 +344,8 @@ pub struct EditLedger {
     /// 编辑上下文：切图、切工具／选区、取景或构图变化时推进。
     /// 它**不是**渲染代次：手势自身推进的 `render_generation` 不参与失效判定。
     edit_context: u64,
+    /// 当前会话原片身份（源摘要）；用于确认时核对生成项的空间放置依据。
+    placement_source_hex: String,
 }
 
 /// 禁编辑的成因（设计 §2「观察与编辑门禁」）。
@@ -407,7 +409,13 @@ impl EditLedger {
             next_step: 1,
             frozen_by: 0,
             edit_context: 0,
+            placement_source_hex: String::new(),
         }
+    }
+
+    /// 记录当前原片身份，供空间变更确认时核对生成项放置依据。
+    pub fn set_placement_source(&mut self, source_hex: String) {
+        self.placement_source_hex = source_hex;
     }
 
     /// V3-02：用存档恢复的历史重建账本。当前步、两栈及下一步序号都来自可靠存档，
@@ -652,10 +660,16 @@ impl EditLedger {
         if self.gesture.as_ref().is_some_and(|g| g.intent.is_some()) || self.pending.is_some() {
             return Err(LedgerError::GestureOwned);
         }
-        let normalized = document.normalized(self.extent);
+        let mut normalized = document.normalized(self.extent);
         normalized
             .validate(self.extent, self.source_kind)
             .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+        if self.disable_placement_conflicts(&mut normalized) {
+            normalized.schema = normalized.effective_schema();
+            normalized
+                .validate(self.extent, self.source_kind)
+                .map_err(|_| LedgerError::Document(DocumentError::Malformed))?;
+        }
         if self.gesture.is_none() {
             self.begin_gesture()?;
         }
@@ -967,7 +981,11 @@ impl EditLedger {
         Ok(self.commit_active(active))
     }
 
-    fn commit_active(&mut self, active: ActiveGesture) -> CommitOutcome {
+    fn commit_active(&mut self, mut active: ActiveGesture) -> CommitOutcome {
+        // V3-25：空间关系变更确认时，在同一修订步内停用失配的生成补片/扩展。
+        if self.disable_placement_conflicts(&mut active.draft) {
+            active.draft.schema = active.draft.effective_schema();
+        }
         let draft = active.draft.normalized(self.extent);
         let key = draft.content_key();
         if key == self.confirmed.content_key {
@@ -1005,6 +1023,65 @@ impl EditLedger {
             document: draft,
             changed: true,
         }
+    }
+
+    /// 在确认文档里停用空间依据失配的生成项；返回是否有变化。
+    fn disable_placement_conflicts(&self, document: &mut EditDocument) -> bool {
+        if self.placement_source_hex.is_empty() {
+            return false;
+        }
+        let Some(segment) = document.generative.as_mut() else {
+            return false;
+        };
+        let source = lumicraft_core::Extent::new(self.extent.0, self.extent.1);
+        let geometry = if document.crop.is_some() {
+            lumicraft_core::FrameGeometry::new_extras(
+                source,
+                document.framing,
+                document.crop,
+                document.frame_extras.clone(),
+            )
+        } else {
+            lumicraft_core::FrameGeometry::grid_of_extras(
+                source,
+                document.framing,
+                document.frame_extras.clone(),
+            )
+        };
+        let Ok(geometry) = geometry else {
+            return false;
+        };
+        let output = geometry.output();
+        let mapping_key = lumicraft_core::placement_mapping_key(
+            document.framing,
+            document.crop,
+            document.frame_extras.as_ref(),
+        );
+        let layer_key = lumicraft_core::placement_layer_key(document.layer_composition.as_ref());
+        let matches = |basis: &lumicraft_core::PlacementBasis| {
+            basis.matches(
+                &self.placement_source_hex,
+                output.width,
+                output.height,
+                &mapping_key,
+                &layer_key,
+            )
+        };
+        let mut changed = false;
+        for patch in &mut segment.patches {
+            if patch.enabled && !matches(&patch.basis) {
+                patch.enabled = false;
+                changed = true;
+            }
+        }
+        if let Some(expansion) = segment.expansion.as_mut()
+            && expansion.enabled
+            && !matches(&expansion.basis)
+        {
+            expansion.enabled = false;
+            changed = true;
+        }
+        changed
     }
 
     /// C14：把已经由档库事务落定的确切文档作为新确认头发布。

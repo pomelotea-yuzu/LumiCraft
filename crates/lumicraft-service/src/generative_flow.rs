@@ -223,6 +223,16 @@ pub struct GenerativeExpansionAdoptView {
     pub description: String,
 }
 
+/// 空间关系变更后受影响的已启用生成项（采用确认前供界面提示）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativePlacementConflict {
+    /// `patch` 或 `expansion`。
+    pub kind: String,
+    pub id: String,
+    pub object_id: String,
+}
+
 struct StateToken {
     activation: u64,
     variant_id: String,
@@ -248,9 +258,25 @@ impl EditorService {
             return Ok(None);
         }
         let archive = self.archive_handle().ok_or(ServiceError::NoSession)?;
+        let source_hex = snapshot.source.as_hex();
+        let mapping_key = lumicraft_core::placement_mapping_key(
+            snapshot.framing,
+            snapshot.crop,
+            snapshot.frame_extras.as_ref(),
+        );
+        let layer_key = lumicraft_core::placement_layer_key(snapshot.layer_composition.as_ref());
         let mut patches = Vec::with_capacity(segment.patches.len());
+        let mut placement_valid = Vec::with_capacity(segment.patches.len());
         for patch in &segment.patches {
-            if !patch.enabled {
+            let placed = patch.basis.matches(
+                source_hex,
+                patch.basis.o_width,
+                patch.basis.o_height,
+                &mapping_key,
+                &layer_key,
+            );
+            placement_valid.push(placed);
+            if !patch.enabled || !placed {
                 patches.push(None);
                 continue;
             }
@@ -271,37 +297,44 @@ impl EditorService {
                 samples: stored.samples.into(),
             }));
         }
-        let expansion = if let Some(expansion) = segment
-            .expansion
-            .as_ref()
-            .filter(|expansion| expansion.enabled)
-        {
-            let (final_w, final_h) = expansion
-                .final_size()
-                .ok_or_else(|| error("expansion_size"))?;
-            let stored = archive
-                .load_generative_object(&expansion.object_id)
-                .map_err(|_| error("object_corrupt"))?
-                .ok_or_else(|| error("object_missing"))?;
-            if stored.meta.kind != GENERATIVE_EXPANSION_OBJECT_KIND
-                || stored.meta.width != final_w
-                || stored.meta.height != final_h
-                || stored.meta.content_id != expansion.content_id
-            {
-                return Err(error("object_mismatch"));
+        let mut expansion = None;
+        let mut expansion_placement_valid = true;
+        if let Some(item) = segment.expansion.as_ref() {
+            let placed = item.basis.matches(
+                source_hex,
+                item.basis.o_width,
+                item.basis.o_height,
+                &mapping_key,
+                &layer_key,
+            );
+            expansion_placement_valid = placed;
+            if item.enabled && placed {
+                let (final_w, final_h) =
+                    item.final_size().ok_or_else(|| error("expansion_size"))?;
+                let stored = archive
+                    .load_generative_object(&item.object_id)
+                    .map_err(|_| error("object_corrupt"))?
+                    .ok_or_else(|| error("object_missing"))?;
+                if stored.meta.kind != GENERATIVE_EXPANSION_OBJECT_KIND
+                    || stored.meta.width != final_w
+                    || stored.meta.height != final_h
+                    || stored.meta.content_id != item.content_id
+                {
+                    return Err(error("object_mismatch"));
+                }
+                expansion = Some(GenerativePatchData {
+                    width: stored.meta.width,
+                    height: stored.meta.height,
+                    samples: stored.samples.into(),
+                });
             }
-            Some(GenerativePatchData {
-                width: stored.meta.width,
-                height: stored.meta.height,
-                samples: stored.samples.into(),
-            })
-        } else {
-            None
-        };
+        }
         Ok(Some(GenerativeBinding {
             segment: segment.clone(),
             patches,
             expansion,
+            placement_valid,
+            expansion_placement_valid,
         }))
     }
 
@@ -317,6 +350,103 @@ impl EditorService {
     ) -> Result<RenderPlan, ServiceError> {
         let binding = self.resolve_generative_binding(snapshot)?;
         Ok(plan.with_generative(binding))
+    }
+
+    /// 当前确认作品里因空间关系变更而将停用的生成项。
+    ///
+    /// # Errors
+    ///
+    /// 未打开作品、无会话或几何不可计算。
+    pub fn generative_placement_conflicts(
+        &self,
+    ) -> Result<Vec<GenerativePlacementConflict>, ServiceError> {
+        let (session, document) = {
+            let state = crate::lock(&self.state)?;
+            let session = Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?);
+            let ledger = state.ledger.as_ref().ok_or(ServiceError::NoSession)?;
+            (session, ledger.confirmed().clone())
+        };
+        Self::generative_placement_conflicts_for(&session, &document)
+    }
+
+    /// 对一份候选文档列出将因空间关系失配而停用的生成项（不改文档）。
+    ///
+    /// # Errors
+    ///
+    /// 未打开作品、无会话或几何不可计算。
+    pub fn generative_placement_conflicts_for_document(
+        &self,
+        document: &EditDocument,
+    ) -> Result<Vec<GenerativePlacementConflict>, ServiceError> {
+        let session = {
+            let state = crate::lock(&self.state)?;
+            Arc::clone(state.session.as_ref().ok_or(ServiceError::NoSession)?)
+        };
+        Self::generative_placement_conflicts_for(&session, document)
+    }
+
+    fn generative_placement_conflicts_for(
+        session: &crate::Session,
+        document: &EditDocument,
+    ) -> Result<Vec<GenerativePlacementConflict>, ServiceError> {
+        let Some(segment) = document.generative.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let extent = session.source.effective_size;
+        let source = Extent::new(extent.0, extent.1);
+        let geometry = if document.crop.is_some() {
+            lumicraft_core::FrameGeometry::new_extras(
+                source,
+                document.framing,
+                document.crop,
+                document.frame_extras.clone(),
+            )
+        } else {
+            lumicraft_core::FrameGeometry::grid_of_extras(
+                source,
+                document.framing,
+                document.frame_extras.clone(),
+            )
+        }
+        .map_err(ServiceError::Document)?;
+        let output = geometry.output();
+        let source_hex = session.source.identity.as_hex();
+        let mapping_key = lumicraft_core::placement_mapping_key(
+            document.framing,
+            document.crop,
+            document.frame_extras.as_ref(),
+        );
+        let layer_key = lumicraft_core::placement_layer_key(document.layer_composition.as_ref());
+        let matches = |basis: &lumicraft_core::PlacementBasis| {
+            basis.matches(
+                &source_hex,
+                output.width,
+                output.height,
+                &mapping_key,
+                &layer_key,
+            )
+        };
+        let mut conflicts = Vec::new();
+        for patch in &segment.patches {
+            if patch.enabled && !matches(&patch.basis) {
+                conflicts.push(GenerativePlacementConflict {
+                    kind: "patch".to_string(),
+                    id: patch.id.clone(),
+                    object_id: patch.object_id.clone(),
+                });
+            }
+        }
+        if let Some(expansion) = segment.expansion.as_ref()
+            && expansion.enabled
+            && !matches(&expansion.basis)
+        {
+            conflicts.push(GenerativePlacementConflict {
+                kind: "expansion".to_string(),
+                id: "expansion".to_string(),
+                object_id: expansion.object_id.clone(),
+            });
+        }
+        Ok(conflicts)
     }
 
     /// 整体替换当前方案的生成段（草稿链内，确认提交时成长一步历史）。
@@ -609,7 +739,7 @@ impl EditorService {
         };
         let expand = input.expand.unwrap_or_default();
         let inner_seam = input.inner_seam.unwrap_or(0);
-        let basis = placement_basis(&session, &document, work_size)?;
+        let basis = placement_basis(&session, &document, work_size);
         if input.operation == GenerativeOperation::Background {
             validate_background_subject(&document, input.subject_node_id, true)?;
         }
@@ -1845,28 +1975,18 @@ fn placement_basis(
     session: &crate::Session,
     document: &lumicraft_core::EditDocument,
     o_size: (u32, u32),
-) -> Result<lumicraft_core::PlacementBasis, ServiceError> {
-    let source_hex = session.source.identity.as_hex();
-    let mapping_key = lumicraft_core::digest(&[
-        "framing".to_string(),
-        serde_json::to_string(&document.framing)
-            .map_err(|_| ServiceError::Fault("generative.basis"))?,
-        "crop".to_string(),
-        serde_json::to_string(&document.crop).unwrap_or_default(),
-        "frame_extras".to_string(),
-        serde_json::to_string(&document.frame_extras).unwrap_or_default(),
-    ]);
-    let layer_key = lumicraft_core::digest(&[
-        "layers".to_string(),
-        serde_json::to_string(&document.layer_composition).unwrap_or_default(),
-    ]);
-    Ok(lumicraft_core::PlacementBasis {
-        source_hex,
+) -> lumicraft_core::PlacementBasis {
+    lumicraft_core::PlacementBasis {
+        source_hex: session.source.identity.as_hex(),
         o_width: o_size.0,
         o_height: o_size.1,
-        mapping_key,
-        layer_key,
-    })
+        mapping_key: lumicraft_core::placement_mapping_key(
+            document.framing,
+            document.crop,
+            document.frame_extras.as_ref(),
+        ),
+        layer_key: lumicraft_core::placement_layer_key(document.layer_composition.as_ref()),
+    }
 }
 
 fn draft_matches(

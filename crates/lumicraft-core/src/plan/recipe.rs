@@ -658,6 +658,8 @@ impl ImageRecipe {
                 .clone()
                 .map(|segment| crate::GenerativeBinding {
                     patches: vec![None; segment.patches.len()],
+                    placement_valid: vec![true; segment.patches.len()],
+                    expansion_placement_valid: true,
                     segment,
                     expansion: None,
                 }),

@@ -41,7 +41,57 @@ pub fn inspect(path: &std::path::Path) -> Result<Inspection, BackupError> {
     .map_err(|_| BackupError::Rejected("inspect_open"))?;
     check_budgets(&conn)?;
     check_version_combinations(&conn)?;
+    check_generative(&conn)?;
     check_relations(&conn)
+}
+
+/// V3-25：生成对象与分块的静态一致性（块不悬空、在网格内且载荷不超单块上限）。
+fn check_generative(conn: &Connection) -> Result<(), BackupError> {
+    const MAX_CHUNK_RAW: i64 = 256 * 256 * 16;
+    let bad_objects: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM generative_object
+              WHERE width <= 0 OR height <= 0 OR width > 65536 OR height > 65536
+                 OR width * height > 64000000
+                 OR chunk_size <> 256
+                 OR chunks_x <> (width + chunk_size - 1) / chunk_size
+                 OR chunks_y <> (height + chunk_size - 1) / chunk_size",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| BackupError::Rejected("generative_probe"))?;
+    if bad_objects > 0 {
+        return Err(BackupError::Rejected("generative_geometry"));
+    }
+    let orphan_chunks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM generative_chunk c
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM generative_object o WHERE o.object_id = c.object_id)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| BackupError::Rejected("generative_probe"))?;
+    if orphan_chunks > 0 {
+        return Err(BackupError::BrokenRef("generative_chunk"));
+    }
+    let bad_chunks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM generative_chunk c
+               LEFT JOIN generative_object o ON o.object_id = c.object_id
+              WHERE c.codec <> 'zlib'
+                 OR c.raw_len <= 0 OR c.raw_len > ?1
+                 OR c.chunk_x < 0 OR c.chunk_y < 0
+                 OR o.object_id IS NULL
+                 OR c.chunk_x >= o.chunks_x OR c.chunk_y >= o.chunks_y",
+            params![MAX_CHUNK_RAW],
+            |row| row.get(0),
+        )
+        .map_err(|_| BackupError::Rejected("generative_probe"))?;
+    if bad_chunks > 0 {
+        return Err(BackupError::Budget("generative_chunk"));
+    }
+    Ok(())
 }
 
 /// 物化前核对每行的可变长字段实长与尺寸乘积。用 `LENGTH()` 取字节数，不取正文。
@@ -335,6 +385,76 @@ mod tests {
             BackupError::BrokenRef("last_member")
         );
         std::fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[test]
+    fn generative_object_chunks_are_checked() {
+        let dir = temp("gen");
+        let db = minimal_db(&dir);
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO generative_object (object_id, kind, width, height, chunk_size, chunks_x, chunks_y, pixel_format, content_id, provider, model, request_id, provenance, created_at)
+                 VALUES ('o1', 'patch', 256, 256, 256, 1, 1, 'rgba_f32_linear_v1', 'c1', 'p', 'm', '', '', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO generative_chunk (object_id, chunk_x, chunk_y, codec, raw_len, data)
+                 VALUES ('o1', 0, 0, 'zlib', 16, X'00')",
+                [],
+            )
+            .unwrap();
+        }
+        inspect(&db).unwrap();
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO generative_chunk (object_id, chunk_x, chunk_y, codec, raw_len, data)
+                 VALUES ('gone', 0, 0, 'zlib', 16, X'00')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            inspect(&db).unwrap_err(),
+            BackupError::BrokenRef("generative_chunk")
+        );
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute("DELETE FROM generative_chunk WHERE object_id = 'gone'", [])
+                .unwrap();
+            conn.execute(
+                "UPDATE generative_chunk SET chunk_x = 1 WHERE object_id = 'o1'",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            inspect(&db).unwrap_err(),
+            BackupError::Budget("generative_chunk")
+        );
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE generative_chunk SET chunk_x = 0 WHERE object_id = 'o1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE generative_object SET chunk_size = 128 WHERE object_id = 'o1'",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            inspect(&db).unwrap_err(),
+            BackupError::Rejected("generative_geometry")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

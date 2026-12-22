@@ -136,6 +136,8 @@ fn red_binding() -> GenerativeBinding {
             samples: samples.into(),
         })],
         expansion: None,
+        placement_valid: vec![true],
+        expansion_placement_valid: true,
     }
 }
 
@@ -256,6 +258,8 @@ fn expansion_blends_after_patches_keeps_offset_and_matches_bands_and_fit() {
             height: final_h,
             samples: samples.into(),
         }),
+        placement_valid: vec![true],
+        expansion_placement_valid: true,
     };
     let mut snap = snapshot();
     snap.generative = Some(segment);

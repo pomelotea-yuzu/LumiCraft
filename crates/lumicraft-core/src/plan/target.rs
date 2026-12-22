@@ -558,15 +558,6 @@ impl RenderPlan {
         self
     }
 
-    /// V3-25：是否有生效生成段（生效补片或扩图）。正式分派据此走完整 O 格生产者。
-    #[must_use]
-    pub fn has_generative(&self) -> bool {
-        self.recipe
-            .generative
-            .as_ref()
-            .is_some_and(|binding| binding.segment.is_effective())
-    }
-
     /// V3-25：把生成补片的逐像素数据装配进执行配方。
     ///
     /// 段本体与对象内容身份已在快照派生时进入 [`Self::plan_id`]；这里只补执行所需的
@@ -577,6 +568,8 @@ impl RenderPlan {
             debug_assert_eq!(existing.segment, binding.segment);
             existing.patches = binding.patches;
             existing.expansion = binding.expansion;
+            existing.placement_valid = binding.placement_valid;
+            existing.expansion_placement_valid = binding.expansion_placement_valid;
         }
         self
     }
@@ -637,11 +630,14 @@ impl RenderPlan {
     /// 同 [`Self::geometry`]；扩图放置依据的 O 尺寸不符或尺寸溢出也拒绝。
     pub fn output_extent(&self, source: Extent) -> Result<Extent, crate::DocumentError> {
         let base = self.geometry(source)?.output();
-        let Some(expansion) = self
-            .recipe
-            .generative()
-            .and_then(|binding| binding.segment.expansion.as_ref())
-            .filter(|expansion| expansion.enabled)
+        let Some(binding) = self.recipe.generative() else {
+            return Ok(base);
+        };
+        let Some(expansion) = binding
+            .segment
+            .expansion
+            .as_ref()
+            .filter(|expansion| expansion.enabled && binding.expansion_placed())
         else {
             return Ok(base);
         };
@@ -649,6 +645,15 @@ impl RenderPlan {
             .output_extent((base.width, base.height))
             .map_err(crate::DocumentError::Generative)?;
         Ok(Extent::new(width, height))
+    }
+
+    /// V3-25：是否有实际生效的生成项（生效补片或扩图，且空间关系仍有效）。
+    #[must_use]
+    pub fn has_generative(&self) -> bool {
+        self.recipe
+            .generative
+            .as_ref()
+            .is_some_and(crate::GenerativeBinding::is_effective)
     }
 
     /// 阶段名序列，供诊断与"只调一次"审计使用；直接取注册契约的阶段名。

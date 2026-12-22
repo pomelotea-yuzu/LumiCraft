@@ -320,6 +320,69 @@ mod tests {
     }
 
     #[test]
+    fn generative_items_are_not_copied_by_segment_sync() {
+        use lumicraft_core::{
+            Framing, GENERATIVE_OBJECT_INTERPRETATION, GENERATIVE_SEGMENT_VERSION,
+            GenerativeOrigin, GenerativePatch, GenerativePatchKind, GenerativeRect,
+            GenerativeSegment, PlacementBasis,
+        };
+        let mut source = EditDocument::baseline();
+        source.framing = Framing {
+            quarter_turns: 0,
+            angle_tenths: 30,
+        };
+        source.generative = Some(GenerativeSegment {
+            version: GENERATIVE_SEGMENT_VERSION,
+            patches: vec![GenerativePatch {
+                id: "g1".to_string(),
+                kind: GenerativePatchKind::Erase,
+                enabled: true,
+                object_id: "obj-src".to_string(),
+                content_id: "content-src".to_string(),
+                interpretation: GENERATIVE_OBJECT_INTERPRETATION,
+                rect: GenerativeRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                },
+                blend_radius: 2,
+                edge_feather: 0,
+                basis: PlacementBasis {
+                    source_hex: "a".repeat(64),
+                    o_width: 100,
+                    o_height: 100,
+                    mapping_key: "map".to_string(),
+                    layer_key: "layers".to_string(),
+                },
+                origin: GenerativeOrigin {
+                    provider: "openai".to_string(),
+                    model: "m".to_string(),
+                    request_id: "r".to_string(),
+                },
+            }],
+            expansion: None,
+        });
+        let target = EditDocument::baseline();
+        let outcome = merge_segments(
+            &target,
+            &source,
+            SourceKind::Ordinary,
+            (100, 100),
+            (100, 100),
+            SegmentSyncOptions {
+                raw_develop: false,
+                geometry: true,
+            },
+        );
+        assert_eq!(outcome.document.framing.angle_tenths, 30);
+        assert!(
+            outcome.document.generative.is_none(),
+            "同步仅沿用现有参数/几何复用内容，不复制源生成项"
+        );
+    }
+
+    #[test]
     fn geometry_same_direction_copies_framing() {
         let mut source = EditDocument::baseline();
         source.framing = Framing {

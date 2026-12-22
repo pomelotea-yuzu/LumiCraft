@@ -332,6 +332,9 @@ impl EditorService {
             .init_history_if_missing(&binding, &entry.variant_id)
             .map_err(ServiceError::from)?;
         prepared.ledger = EditLedger::new(document, 1, kind, extent, activation);
+        prepared
+            .ledger
+            .set_placement_source(prepared.session.source.identity.as_hex());
         prepared.note = ArchiveNote::Restored { revision: 1 };
         prepared.identity = VariantIdentity {
             variant_id: entry.variant_id.clone(),

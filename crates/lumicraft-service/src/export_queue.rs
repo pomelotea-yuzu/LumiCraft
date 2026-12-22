@@ -496,6 +496,8 @@ impl EditorService {
             &snapshot,
             source.effective_size,
         )?;
+        // V3-25：续跑/重建票时同样解析生成对象；缺件只受阻该行，其余行继续。
+        let _generative = self.resolve_generative_binding(&snapshot)?;
         let (target, dimensions) = size.resolve(&snapshot, &source, format)?;
         if let Some(output) = &output {
             output.validate(format)?;

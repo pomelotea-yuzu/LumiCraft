@@ -509,6 +509,8 @@ impl EditorService {
         )?;
         lumicraft_core::binding_from_segment_ranges(snapshot.portrait.as_ref(), &ranges)
             .map_err(|_| ServiceError::Fault("portrait.range_missing"))?;
+        // V3-25：生成对象随预检解析；缺件/损坏按行受阻并指出原因。
+        let _generative = self.resolve_generative_binding(&snapshot)?;
         Ok(())
     }
 

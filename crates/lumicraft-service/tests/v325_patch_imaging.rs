@@ -15,6 +15,7 @@ use image::{DynamicImage, ImageFormat, RgbaImage};
 use lumicraft_core::{
     GENERATIVE_OBJECT_INTERPRETATION, GENERATIVE_SEGMENT_VERSION, GenerativeOrigin,
     GenerativePatch, GenerativePatchKind, GenerativeRect, GenerativeSegment, PlacementBasis,
+    placement_layer_key, placement_mapping_key,
 };
 use lumicraft_service::{EditorService, SaveState};
 
@@ -85,7 +86,27 @@ fn patch_object(
     (meta.object_id, meta.content_id, width, height, 80, 50)
 }
 
-fn patch_segment(object_id: &str, content_id: &str, enabled: bool) -> GenerativeSegment {
+fn valid_basis(service: &EditorService) -> PlacementBasis {
+    let document = service.document().unwrap();
+    PlacementBasis {
+        source_hex: service.current_binding().unwrap().sha256,
+        o_width: 240,
+        o_height: 160,
+        mapping_key: placement_mapping_key(
+            document.framing,
+            document.crop,
+            document.frame_extras.as_ref(),
+        ),
+        layer_key: placement_layer_key(document.layer_composition.as_ref()),
+    }
+}
+
+fn patch_segment(
+    service: &EditorService,
+    object_id: &str,
+    content_id: &str,
+    enabled: bool,
+) -> GenerativeSegment {
     GenerativeSegment {
         version: GENERATIVE_SEGMENT_VERSION,
         patches: vec![GenerativePatch {
@@ -103,13 +124,7 @@ fn patch_segment(object_id: &str, content_id: &str, enabled: bool) -> Generative
             },
             blend_radius: 8,
             edge_feather: 0,
-            basis: PlacementBasis {
-                source_hex: "photo".to_string(),
-                o_width: 240,
-                o_height: 160,
-                mapping_key: "mapping".to_string(),
-                layer_key: "layers".to_string(),
-            },
+            basis: valid_basis(service),
             origin: GenerativeOrigin {
                 provider: "openai".to_string(),
                 model: "gpt-image-2.5-sunburst".to_string(),
@@ -134,7 +149,7 @@ fn stored_patch_object_blends_in_preview_and_preserves_outside_pixels() {
     assert_eq!(stored.samples.len(), 80 * 60 * 4);
 
     service
-        .set_generative_segment(Some(patch_segment(&object_id, &content_id, true)))
+        .set_generative_segment(Some(patch_segment(&service, &object_id, &content_id, true)))
         .unwrap();
     service.commit().unwrap();
     assert!(matches!(
@@ -172,7 +187,12 @@ fn stored_patch_object_blends_in_preview_and_preserves_outside_pixels() {
 
     // 停用后恢复原画面（停用项保留数据与引用，不阻塞预览）。
     service
-        .set_generative_segment(Some(patch_segment(&object_id, &content_id, false)))
+        .set_generative_segment(Some(patch_segment(
+            &service,
+            &object_id,
+            &content_id,
+            false,
+        )))
         .unwrap();
     service.commit().unwrap();
     let disabled = service.export_preview(true).unwrap();
@@ -187,7 +207,7 @@ fn stored_patch_object_blends_in_preview_and_preserves_outside_pixels() {
 #[test]
 fn missing_or_mismatched_object_fails_closed_without_silent_skip() {
     let (service, _root) = setup("missing");
-    let missing = patch_segment("gen-nonexistent", "content-x", true);
+    let missing = patch_segment(&service, "gen-nonexistent", "content-x", true);
     service.set_generative_segment(Some(missing)).unwrap();
     service.commit().unwrap();
     let error = service.export_preview(true).unwrap_err();
@@ -197,14 +217,14 @@ fn missing_or_mismatched_object_fails_closed_without_silent_skip() {
     let (object_id, content_id, ..) = patch_object(&archive);
     // 内容摘要不符同样拒绝。
     service
-        .set_generative_segment(Some(patch_segment(&object_id, "deadbeef", true)))
+        .set_generative_segment(Some(patch_segment(&service, &object_id, "deadbeef", true)))
         .unwrap();
     service.commit().unwrap();
     let error = service.export_preview(true).unwrap_err();
     assert_eq!(error.stable_code(), "service.generative.object_mismatch");
     // 停用引用失联对象不阻塞预览。
     service
-        .set_generative_segment(Some(patch_segment("gen-gone", "x", false)))
+        .set_generative_segment(Some(patch_segment(&service, "gen-gone", "x", false)))
         .unwrap();
     service.commit().unwrap();
     assert!(service.export_preview(true).is_ok());

@@ -471,7 +471,7 @@ impl Composition {
     pub fn generative_active(&self) -> bool {
         self.generative
             .as_ref()
-            .is_some_and(|binding| binding.segment.is_effective())
+            .is_some_and(crate::GenerativeBinding::is_effective)
     }
 
     /// 没有构图角、没有裁剪也没有**生效**的局部调整时不需要重新读像素。

@@ -650,6 +650,7 @@ pub fn run() {
             production::generative::prod_generative_draft_prepare,
             production::generative::prod_generative_draft_view,
             production::generative::prod_generative_draft_cancel_confirmation,
+            production::generative::prod_generative_placement_conflicts,
             production::generative::prod_generative_draft_trim,
             production::generative::prod_generative_draft_discard,
             production::generative::prod_generative_send_confirm,
