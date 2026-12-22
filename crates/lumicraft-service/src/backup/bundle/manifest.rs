@@ -90,6 +90,8 @@ pub struct BundleInventory {
     pub snapshot: std::path::PathBuf,
     /// 快照的 SHA-256（小写十六进制）。
     pub snapshot_digest: String,
+    /// 快照文件字节数。
+    pub snapshot_bytes: u64,
     /// 快照的 `user_version`。
     pub db_version: u32,
     pub manifest: DependencyManifest,

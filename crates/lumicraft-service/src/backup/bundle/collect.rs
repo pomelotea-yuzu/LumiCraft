@@ -215,7 +215,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.items[0].status, PayloadStatus::ExternalReference);
-        assert!(plan.copies.is_empty());
+        assert_eq!(plan.copies.len(), 0);
     }
 
     #[test]

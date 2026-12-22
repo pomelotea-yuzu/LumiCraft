@@ -626,6 +626,8 @@ pub struct EditorService {
     backup_gate: backup::gate::WriteGate,
     /// C29 · 当前候选恢复票；取消、换选、过期与确认消费都由它仲裁。
     backup_ticket: Mutex<Option<backup::flow::RestoreTicket>>,
+    /// V3-26 · 当前完整备份目录包恢复票；与单文件备份票分开仲裁。
+    bundle_ticket: Mutex<Option<backup::bundle::restore::BundleTicket>>,
     trace: Arc<TraceLog>,
     /// 已接入的本机存档（`None` = 只读诊断路径）。
     archive: Mutex<Option<Arc<Archive>>>,
@@ -808,6 +810,7 @@ impl EditorService {
             exit: Mutex::new(exit_flow::ExitState::default()),
             backup_gate: backup::gate::WriteGate::new(),
             backup_ticket: Mutex::new(None),
+            bundle_ticket: Mutex::new(None),
             trace: Arc::new(TraceLog::new()),
             archive: Mutex::new(None),
             queue: Arc::new(SaveQueue::new()),
@@ -3856,9 +3859,13 @@ impl EditorService {
         let result = (|| -> Result<bm::BundleInventory, ServiceError> {
             let digest = backup::file_sha256(&snapshot).map_err(ServiceError::Backup)?;
             let manifest = bm::collect(&snapshot)?;
+            let snapshot_bytes = std::fs::metadata(&snapshot)
+                .map_err(|_| ServiceError::Backup(backup::BackupError::Io("bundle_meta")))?
+                .len();
             Ok(bm::BundleInventory {
                 snapshot,
                 snapshot_digest: digest,
+                snapshot_bytes,
                 db_version: crate::archive::ARCHIVE_USER_VERSION as u32,
                 manifest,
             })
@@ -3867,6 +3874,96 @@ impl EditorService {
             let _ = std::fs::remove_file(&cleanup);
         }
         result
+    }
+
+    /// V3-26/2.1：把一份已归集快照发布为完整备份目录包。
+    ///
+    /// `dest` 是用户选择的目录包路径（尚不存在），暂存根在应用数据根的 `backup-staging`
+    /// 下，与 `dest` 同卷由调用方（原生面板）保证。`include_originals` 决定是否携带原片，
+    /// `preferences` 是界面提供的偏好投影；只有白名单字段进入包。
+    ///
+    /// # Errors
+    ///
+    /// 无档库、归集规划／发布失败或目标被占。
+    pub fn bundle_publish(
+        &self,
+        dest: &Path,
+        include_originals: bool,
+        preferences: &std::collections::BTreeMap<String, String>,
+    ) -> Result<backup::bundle::package::PublishedBundle, ServiceError> {
+        use backup::bundle::{collect, package, preferences as prefs};
+        let inventory = self.bundle_inventory()?;
+        let workspace = self.backup_workspace_dir()?;
+        let data_root = workspace.parent().unwrap_or(&workspace);
+        let staging_root = workspace.join("backup-staging");
+        let plan = collect::plan(
+            &inventory.manifest,
+            data_root,
+            collect::CollectOptions { include_originals },
+        )?;
+        let carried = prefs::from_source(preferences);
+        let has_prefs = !carried.favorite_tools.is_empty()
+            || !carried.shortcuts.is_empty()
+            || carried.preferred_format.is_some()
+            || carried.theme.is_some()
+            || carried.export_format.is_some()
+            || carried.export_size.is_some();
+        let prefs_ref = has_prefs.then_some(&carried);
+        let result = package::publish(
+            dest,
+            &staging_root,
+            &inventory,
+            &plan,
+            prefs_ref,
+            package::PublishOptions {
+                created_at: backup::flow::now_secs(),
+            },
+        );
+        // 快照是归集时复制的临时件，发布成功与否都不再需要。
+        let _ = std::fs::remove_file(&inventory.snapshot);
+        result.map_err(ServiceError::from)
+    }
+
+    /// V3-26/2.2：对完整备份目录包做预检，签发一次性恢复票。
+    ///
+    /// 只产生展示摘要与票，不切换档库；声明缺件与外部引用不阻断，声明携带的载荷损坏则整包拒绝。
+    /// 换选使旧票失效并清理其暂存。
+    ///
+    /// # Errors
+    ///
+    /// 无数据目录、目录包损坏或不兼容、载荷校验失败。
+    pub fn bundle_precheck(
+        &self,
+        candidate: &Path,
+    ) -> Result<backup::bundle::restore::BundleCandidate, ServiceError> {
+        use backup::bundle::restore;
+        let workspace = self.backup_workspace_dir()?;
+        let staging_dir = workspace.join("backup-staging").join("restore");
+        let options = restore::PrecheckOptions {
+            staging_dir: staging_dir.clone(),
+            op_id: backup::flow::new_id("bundle-rs-"),
+            ticket_id: backup::flow::new_id("brst-"),
+        };
+        let (summary, ticket) =
+            restore::precheck(candidate, &options).map_err(ServiceError::from)?;
+        if let Ok(mut slot) = self.bundle_ticket.lock() {
+            if let Some(old) = slot.take() {
+                let _ =
+                    std::fs::remove_dir_all(old.staged_snapshot.parent().unwrap_or(&staging_dir));
+            }
+            *slot = Some(ticket);
+        }
+        Ok(summary)
+    }
+
+    /// 取消完整备份候选：使票失效并清理其暂存。
+    pub fn bundle_cancel(&self) {
+        if let Ok(mut slot) = self.bundle_ticket.lock()
+            && let Some(old) = slot.take()
+            && let Some(parent) = old.staged_snapshot.parent()
+        {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 
     /// 手动创建备份：一致快照 → 封装 v1 → 无覆盖发布。成功仅在文件已发布时回报。
