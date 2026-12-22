@@ -4,6 +4,8 @@
 
 ## 活动提案
 
+- [V3-27 · 本机安装与整体验证](2026-12-22-qualify-local-macos-delivery/proposal.md) · 当前 Mac 安装与升级、离线选片／修图／排版、恢复和并发使用验证。
+
 - [V3-26 · 完整备份与资源迁移](2026-12-22-migrate-workspaces-and-share-resources/proposal.md) · 完整档库与素材跨目录恢复、个人资源分享、缓存和占用管理。
 
 ## 已归档
