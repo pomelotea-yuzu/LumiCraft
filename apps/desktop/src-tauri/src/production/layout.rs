@@ -837,27 +837,40 @@ pub struct LayoutGlyphsReq {
     pub max_width: u32,
 }
 
+/// 解析 Core Text 辅助程序路径：显式注入优先，其次是随包资源；开发目录搜索只在显式开发模式开放。
+fn resolve_glyphs_binary() -> Option<PathBuf> {
+    if let Some(injected) = std::env::var_os("LUMICRAFT_CORETEXT_BIN") {
+        let path = PathBuf::from(injected);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    let mut candidates = Vec::new();
+    if let Some(contents) = exe_dir.parent() {
+        candidates.push(contents.join("Resources/resources/glyphs"));
+        candidates.push(contents.join("Resources/glyphs"));
+    }
+    candidates.push(exe_dir.join("glyphs"));
+    if crate::dev_mode() {
+        let mut dir = exe_dir;
+        for _ in 0..6 {
+            let Some(parent) = dir.parent() else { break };
+            dir = parent;
+            candidates.push(dir.join("apps/desktop/bin/glyphs"));
+        }
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
 #[tauri::command]
 pub fn prod_layout_glyphs(
     state: State<'_, ProdState>,
     req: LayoutGlyphsReq,
 ) -> Result<serde_json::Value, String> {
     use lumicraft_service::{CoreTextAssembler, GlyphAssembleRequest, ServiceError};
-    // 优先使用显式注入的二进制；否则找产品构建产物 bin/glyphs（npm run glyphs）。
-    let path = std::env::var_os("LUMICRAFT_CORETEXT_BIN")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            let exe = std::env::current_exe().ok()?;
-            let exe_dir = exe.parent()?;
-            // 打包布局：与可执行文件同级的 glyphs；dev 布局：向上找 apps/desktop/bin/glyphs。
-            let mut candidates = vec![exe_dir.join("glyphs")];
-            let mut dir = exe_dir;
-            for _ in 0..6 {
-                dir = dir.parent()?;
-                candidates.push(dir.join("apps/desktop/bin/glyphs"));
-            }
-            candidates.into_iter().find(|candidate| candidate.exists())
-        })
+    let path = resolve_glyphs_binary()
         .ok_or_else(|| ServiceError::Fault("layout_glyphs.assembler_unavailable").stable_code())?;
     let text = lumicraft_core::TextContent {
         lines: req.lines,
