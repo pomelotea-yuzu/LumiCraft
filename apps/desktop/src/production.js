@@ -922,6 +922,10 @@ const referenceView = createReferenceView({
   onColorSample: (sample) => {
     if (typeof applySampledColor === "function") applySampledColor(sample);
   },
+  onReferenceChanged: () => {
+    clearReferenceMatch();
+    scheduleViewportRefresh();
+  },
 });
 
 // V3-20：参考匹配面板——分析后逐项勾选并采用。
@@ -934,6 +938,13 @@ const matchEls = {
 };
 let matchAnalysis = null;
 let matchState = [];
+let matchRequest = 0;
+function clearReferenceMatch() {
+  matchRequest += 1;
+  matchAnalysis = null;
+  matchState = [];
+  matchEls.panel.hidden = true;
+}
 function renderMatchRows() {
   if (!matchEls.results) return;
   const frag = document.createDocumentFragment();
@@ -961,10 +972,17 @@ function renderMatchRows() {
   if (matchEls.adopt) matchEls.adopt.disabled = !anyAvailable(matchState);
 }
 matchEls.run?.addEventListener("click", async () => {
-  if (!referenceView.sessionId) { status("请先放入参考图"); return; }
+  const sessionId = referenceView.sessionId;
+  if (!sessionId || !state.sourceId) return;
+  clearReferenceMatch();
+  const request = matchRequest;
+  const activation = state.activationId;
+  const revision = state.revision;
   try {
-    matchAnalysis = await invoke("prod_reference_match_analyze", { req: { sessionId: referenceView.sessionId } });
-    matchState = matchRows(matchAnalysis);
+    const analysis = await invoke("prod_reference_match_analyze", { req: { sessionId } });
+    if (request !== matchRequest || activation !== state.activationId || revision !== state.revision) return;
+    matchAnalysis = { analysis, activation, revision };
+    matchState = matchRows(analysis);
     if (matchEls.panel) matchEls.panel.hidden = false;
     renderMatchRows();
     status("匹配建议已生成，可逐项勾选后采用");
@@ -972,17 +990,18 @@ matchEls.run?.addEventListener("click", async () => {
 });
 matchEls.adopt?.addEventListener("click", async () => {
   if (!matchAnalysis) return;
+  const { analysis, activation, revision } = matchAnalysis;
+  if (activation !== state.activationId || revision !== state.revision) {
+    clearReferenceMatch();
+    status("当前修法已变化，请重新匹配");
+    return;
+  }
   try {
-    await creativeStyleController.adoptReferenceMatch(matchAnalysis, selectionOf(matchState));
-    if (matchEls.panel) matchEls.panel.hidden = true;
-    status("已采用参考匹配");
+    await creativeStyleController.adoptReferenceMatch(analysis, selectionOf(matchState));
+    clearReferenceMatch();
   } catch (error) { fail(error?.message || String(error)); }
 });
-matchEls.cancel?.addEventListener("click", () => {
-  matchAnalysis = null;
-  matchState = [];
-  if (matchEls.panel) matchEls.panel.hidden = true;
-});
+matchEls.cancel?.addEventListener("click", clearReferenceMatch);
 
 // V3-04：显影面板（基础恢复/降噪/锐化 + 镜头/暗角/紫边）走专用命令，
 // 逐片初值由服务从解码器锁定；这里只做控件绑定与回填。
@@ -6678,6 +6697,7 @@ async function openPath(path) {
 
 /** 接纳后的唯一状态落地路径：单图与组图共用，不让组图走兼容旁路。 */
 async function adoptOpenInfo(info, path) {
+    clearReferenceMatch();
     const previousWorkspaceId = state.workspaceState?.workspaceId;
     if (state.gridOpen) gridScrollTop = gridSlotEl.scrollTop;
     // V3-05/2.1：一旦正式激活某张，就退出纯浏览态（进入修图会话）。

@@ -44,12 +44,12 @@ export function createReferenceView({
   status,
   fail,
   onColorSample,
+  onReferenceChanged,
 }) {
   const el = {
     pane: doc.getElementById("reference-pane"),
     openBtn: doc.getElementById("reference-open"),
     closeBtn: doc.getElementById("reference-close"),
-    fileInput: doc.getElementById("reference-file"),
     canvas: doc.getElementById("reference-canvas"),
     name: doc.getElementById("reference-name"),
     note: doc.getElementById("reference-note"),
@@ -78,6 +78,7 @@ export function createReferenceView({
       el.note.hidden = !info.interpretationNote;
     }
     show(true);
+    onReferenceChanged?.();
     status?.(`参考图已载入：${info.fileName || ""}`);
     await render("fit");
   }
@@ -90,6 +91,7 @@ export function createReferenceView({
     generation += 1;
     frameSize = null;
     show(false);
+    onReferenceChanged?.();
   }
 
   async function render(mode) {
@@ -125,7 +127,7 @@ export function createReferenceView({
     bound = true;
     el.openBtn?.addEventListener("click", async () => {
       try {
-        const result = await invoke("plugin:dialog|open", { filters: referenceFilters() });
+        const result = await invoke("plugin:dialog|open", { options: { filters: referenceFilters() } });
         const path = pickedPath(result);
         if (path) await openPath(path);
       } catch (error) {

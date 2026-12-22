@@ -835,6 +835,13 @@
     #style-browse-open { width: 100%; }
     #style-empty { color: var(--muted); font-size: 12px; line-height: 1.5; }
     #stage-main { flex: 1; min-height: 0; display: flex; flex-direction: row; }
+    #reference-pane {
+      flex: 0 0 min(38%, 360px); min-width: 0; overflow: auto;
+      padding: 10px; background: var(--surface); border-left: 1px solid var(--line);
+    }
+    #reference-name { overflow-wrap: anywhere; }
+    #reference-drop canvas { max-width: 100%; height: auto; cursor: crosshair; }
+    #match-results label { display: block; }
     #style-browser {
       width: 344px; flex: none; display: flex; flex-direction: column; min-height: 0;
       background: var(--surface); border-left: 1px solid var(--line);

@@ -138,25 +138,6 @@
       <div id="history-steps" role="list"></div>
     </div>
   </section>
-    <section id="reference-pane" data-open="0" aria-label="参考图对照" hidden>
-      <div id="reference-toolbar">
-        <button id="reference-open" type="button">放入参考图…</button>
-        <button id="reference-close" type="button">移除参考</button>
-        <strong id="reference-name">—</strong>
-        <span id="reference-note" class="tool-hint" hidden></span>
-      </div>
-      <div id="reference-drop" class="reference-drop">
-        <canvas id="reference-canvas" aria-label="参考图（只读）"></canvas>
-        <p class="tool-hint">点击参考图取色；拖入本机照片替换。参考图只读，不进入编辑历史。</p>
-      </div>
-      <div id="match-panel" hidden>
-        <button id="match-run" type="button">匹配明暗、色调与饱和度…</button>
-        <div id="match-results"></div>
-        <button id="match-adopt" type="button" disabled>采用所选</button>
-        <button id="match-cancel" type="button">取消</button>
-      </div>
-      <p id="reference-status" class="tool-hint" hidden></p>
-    </section>
     <section id="variant-pair" data-open="0" aria-label="并排比较">
       <div id="compare-toolbar">
         <label>左 <select id="compare-left" aria-label="比较左侧方案"></select></label>
@@ -270,6 +251,26 @@
           <button id="style-apply">应用</button>
           <button id="style-back">返回调整</button>
         </div>
+      </section>
+      <section id="reference-pane" aria-label="参考图对照" hidden>
+        <div class="tool-row">
+          <strong id="reference-name"></strong>
+          <button id="reference-close" type="button">移除参考</button>
+        </div>
+        <p id="reference-note" class="tool-hint" hidden></p>
+        <div id="reference-drop">
+          <canvas id="reference-canvas" aria-label="参考图（只读）"></canvas>
+          <p class="tool-hint">点击取色，或拖入本机照片替换参考图。</p>
+        </div>
+        <button id="match-run" type="button">匹配明暗、色调与饱和度…</button>
+        <div id="match-panel" hidden>
+          <div id="match-results"></div>
+          <div class="tool-row">
+            <button id="match-adopt" type="button" disabled>采用所选</button>
+            <button id="match-cancel" type="button">取消</button>
+          </div>
+        </div>
+        <p id="reference-status" class="tool-hint" role="status"></p>
       </section>
       </div>
       <div id="stage-footer">
@@ -566,6 +567,7 @@
           </details>
         </div>
         <div id="panel-style" hidden>
+          <button id="reference-open" type="button">放入参考图…</button>
           <input id="c10-name" placeholder="预设名称（1–64 字）" aria-label="预设名称" />
           <div class="dlg-actions">
             <button id="preset-save">按项命名保存…</button>
